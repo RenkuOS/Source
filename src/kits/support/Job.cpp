@@ -69,6 +69,22 @@ BJob::BJob(const BString& title)
 
 BJob::~BJob()
 {
+	// Unlink from the jobs on both sides, so that none keeps a pointer to us.
+	for (int32 i = fDependencies.CountItems() - 1; i >= 0; i--) {
+		BJob* dependency = fDependencies.ItemAt(i);
+		if (dependency != NULL)
+			dependency->fDependantJobs.RemoveItem(this);
+	}
+
+	for (int32 i = fDependantJobs.CountItems() - 1; i >= 0; i--) {
+		BJob* dependant = fDependantJobs.ItemAt(i);
+		int32 index = dependant->fDependencies.IndexOf(this);
+		if (index >= 0) {
+			// Leave a NULL behind instead of removing the entry: the dependant
+			// stays blocked, and a JobQueue sorts it by its dependency count.
+			dependant->fDependencies.ReplaceItem(index, NULL);
+		}
+	}
 }
 
 
@@ -195,7 +211,7 @@ BJob::AddDependency(BJob* job)
 status_t
 BJob::RemoveDependency(BJob* job)
 {
-	if (!fDependencies.HasItem(job))
+	if (job == NULL || !fDependencies.HasItem(job))
 		return B_ERROR;
 
 	if (fDependencies.RemoveItem(job) && job->fDependantJobs.RemoveItem(this))
