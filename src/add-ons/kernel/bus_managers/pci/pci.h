@@ -29,6 +29,7 @@ public:
 	status_t		AllocateResource(uint64 size, uint64 alignment, pci_resource_range& out, uint8 flags);
 	void			FreeResource(pci_resource_range resource);
 	status_t		ReserveResource(uint64 start, uint64 size, pci_resource_range& out);
+	bool			IsEmpty() const { return fResources.Count() == 0; }
 
 private:
 	void			_MergeResourcesAt(int lower, int upper);
@@ -63,6 +64,9 @@ struct PCIDev {
 	ht_mapping_info		ht_mapping;
 
 	pci_resource_range	bar[6];
+	pci_resource_range	window[3];
+		// bridge windows assigned by hot plug: memory, prefetchable, I/O
+	uint64				window_size[3];
 
 	// config space saved by PCI::SaveState() for a suspend to RAM
 	uint32				saved_header[16];
@@ -190,7 +194,24 @@ public:
 			status_t		SaveState(PCIBus *bus);
 			void			RestoreState(PCIBus *bus);
 
+			status_t		RescanHotplug(uint32* added, uint32* removed);
+
 private:
+			bool			_IsHotplugPort(PCIDev* dev, uint8* capability);
+			bool			_IsPortLinkUp(PCIDev* dev, uint8 capability);
+			void			_HotplugNumberBuses(uint8 domain, uint8 bus,
+								uint8& last, uint8 limit);
+			void			_HotplugDiscoverBus(PCIBus* bus);
+			void			_HotplugSizeBus(PCIBus* bus,
+								struct bus_needs& needs);
+			status_t		_HotplugAssignBus(PCIBus* bus);
+			void			_HotplugInitWindows(PCIDev* port);
+			status_t		_HotplugAdd(PCIDev* port);
+			void			_HotplugRelease(PCIBus* bus);
+			void			_HotplugRemove(PCIDev* port);
+			void			_HotplugScan(PCIBus* bus, uint32& added,
+								uint32& removed);
+
 			void			_EnumerateBus(uint8 domain, uint8 bus,
 								uint8 *subordinateBus = NULL, uint8 depth = 0,
 								uint8 maxBus = 0xff);
@@ -270,6 +291,9 @@ private:
 };
 
 extern PCI *gPCI;
+
+void pci_register_devices(device_node* root, PCIBus* bus);
+void pci_unregister_devices(device_node* root, PCIBus* bus);
 
 
 
