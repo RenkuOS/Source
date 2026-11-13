@@ -90,6 +90,10 @@ typedef struct CACHE_LINE_ALIGN cpu_ent {
 
 	// arch-specific stuff
 	arch_cpu_info 	arch;
+
+	// ID of running_thread, which contending mutex lockers compare with
+	// the holder without touching a Thread that may be gone.
+	thread_id		running_thread_id;
 } cpu_ent;
 
 
