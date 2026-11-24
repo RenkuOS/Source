@@ -1474,9 +1474,60 @@ mutex_wait(mutex* lock, InterruptsSpinLocker* locker, uint32 timeoutFlags,
 			}
 		}
 
-		// we need to fix the lock count
-		atomic_add(&lock->count, 1);
-		return error;
+		// We give up, and are out of the queue: our count goes back. Not
+		// while it is the only one (-1), though: then the holder has added
+		// its own in mutex_unlock() (which does not take the spinlock) and,
+		// having seen ours, is on its way to _mutex_unlock(). It would find
+		// nobody waiting and mark the mutex released for a thread that never
+		// comes: with the count back at 0 the next thread takes the mutex the
+		// fast way, and the one after that takes the released mark, so two
+		// hold it (#168). So that unlock gets its waiter: we have the mutex
+		// handed over, and give it up as any holder does. Looking at the
+		// count and giving ours back is one atomic step, as the holder's
+		// add can come in between.
+		while (true) {
+			int32 count = atomic_get(&lock->count);
+			if (count != -1) {
+				if (atomic_test_and_set(&lock->count, count + 1, count)
+						== count) {
+					return error;
+				}
+				continue;
+			}
+
+			if ((lock->flags & MUTEX_FLAG_RELEASED) != 0) {
+				// the unlock has come by meanwhile
+				lock->flags &= ~MUTEX_FLAG_RELEASED;
+				mutex_set_holder(lock);
+				locker->Unlock();
+				mutex_unlock(lock);
+				return error;
+			}
+
+			waiter.next = lock->waiters;
+			waiter.last = lock->waiters != NULL
+				? lock->waiters->last : &waiter;
+			waiter.acquired = false;
+			waiter.hand_off = true;
+			lock->waiters = &waiter;
+
+			thread_prepare_to_block(waiter.thread, 0, THREAD_BLOCK_TYPE_MUTEX,
+				lock);
+			locker->Unlock();
+			thread_block();
+
+			if (waiter.thread == NULL)
+				return B_ERROR;
+
+			locker->Lock();
+			mutex_settle_waiter(lock, &waiter);
+			if (!mutex_dequeue_waiter(lock, &waiter) && waiter.acquired) {
+				mutex_set_holder(lock);
+				locker->Unlock();
+				mutex_unlock(lock);
+				return error;
+			}
+		}
 	}
 }
 
