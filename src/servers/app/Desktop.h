@@ -245,6 +245,7 @@ public:
 			void				SetViewUnderMouse(const Window* window,
 									int32 viewToken);
 			int32				ViewUnderMouse(const Window* window);
+			void				UpdateButtonHover();
 
 			EventTarget*		KeyboardEventTarget();
 
@@ -334,6 +335,8 @@ private:
 			void				_SendFakeMouseMoved(Window* window = NULL);
 			bool				_DeskbarPointFor(const Window* window,
 									BPoint& point);
+			void				_SetButtonHover(Window* window, int32 tab,
+									int32 button);
 
 			Screen*				_DetermineScreenFor(BRect frame);
 			void				_RebuildClippingForAllWindows(
@@ -399,6 +402,8 @@ private:
 
 			Window*				fMouseEventWindow;
 			const Window*		fWindowUnderMouse;
+			Window*				fHoverWindow;
+				// whose decorator has a button lit up under the mouse
 			const Window*		fLockedFocusWindow;
 			int32				fViewUnderMouse;
 			BPoint				fLastMousePosition;
