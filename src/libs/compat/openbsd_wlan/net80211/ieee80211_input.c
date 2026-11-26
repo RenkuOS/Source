@@ -250,6 +250,18 @@ ieee80211_input_hwdecrypt(struct ieee80211com *ic, struct ieee80211_node *ni,
 	return m;
 }
 
+#ifdef __HAIKU__
+/* Data frames from ni must be decrypted, see ieee80211_inputm(). */
+static int
+ieee80211_roam_rx_protected(struct ieee80211com *ic,
+    const struct ieee80211_node *ni)
+{
+	return (ic->ic_flags & IEEE80211_F_WEPON) ||
+	    ((ic->ic_flags & IEEE80211_F_RSNON) &&
+	    (ni->ni_flags & IEEE80211_NODE_RXPROT));
+}
+#endif
+
 /*
  * Process a received frame.  The node associated with the sender
  * should be supplied.  If nothing was found in the node table then
@@ -443,9 +455,24 @@ ieee80211_inputm(struct ifnet *ifp, struct mbuf *m, struct ieee80211_node *ni,
 		ni->ni_inact = 0;
 
 #ifdef __HAIKU__
-		if (ownap && ic->ic_opmode == IEEE80211_M_STA)
-			ieee80211_roam_input(ic, ni, rxi->rxi_rssi);
-#endif
+		/*
+		 * Smooth the signal, start background scans from it: from
+		 * the beacons of our AP, and from its unicast data frames,
+		 * on a protected link once decrypted (below).
+		 */
+		if (ownap && ic->ic_opmode == IEEE80211_M_STA) {
+			if (type == IEEE80211_FC0_TYPE_MGT &&
+			    subtype == IEEE80211_FC0_SUBTYPE_BEACON)
+				ieee80211_roam_input(ic, ni, rxi->rxi_rssi,
+				    IEEE80211_ROAM_RX_BEACON);
+			else if (type == IEEE80211_FC0_TYPE_DATA &&
+			    (subtype & IEEE80211_FC0_SUBTYPE_NODATA) == 0 &&
+			    !IEEE80211_IS_MULTICAST(wh->i_addr1) &&
+			    !ieee80211_roam_rx_protected(ic, ni))
+				ieee80211_roam_input(ic, ni, rxi->rxi_rssi,
+				    IEEE80211_ROAM_RX_DATA);
+		}
+#else
 		if (ic->ic_state == IEEE80211_S_RUN && ic->ic_bgscan_start) {
 			/* Cancel or start background scan based on RSSI. */
 			if ((*ic->ic_node_checkrssi)(ic, ni))
@@ -456,6 +483,7 @@ ieee80211_inputm(struct ifnet *ifp, struct mbuf *m, struct ieee80211_node *ni,
 				timeout_add_msec(&ic->ic_bgscan_timeout,
 				    500 * (ic->ic_bgscan_fail + 1));
 		}
+#endif
 	}
 
 #ifndef IEEE80211_STA_ONLY
@@ -614,6 +642,13 @@ ieee80211_inputm(struct ifnet *ifp, struct mbuf *m, struct ieee80211_node *ni,
 					goto err;
 			}
 			wh = mtod(m, struct ieee80211_frame *);
+#ifdef __HAIKU__
+			if (ic->ic_opmode == IEEE80211_M_STA &&
+			    IEEE80211_ADDR_EQ(wh->i_addr2, ni->ni_bssid) &&
+			    !IEEE80211_IS_MULTICAST(wh->i_addr1))
+				ieee80211_roam_input(ic, ni, rxi->rxi_rssi,
+				    IEEE80211_ROAM_RX_DATA);
+#endif
 		} else if ((wh->i_fc[1] & IEEE80211_FC1_PROTECTED) ||
 		    (rxi->rxi_flags & IEEE80211_RXI_HWDEC)) {
 			/* frame encrypted but protection off for Rx */
