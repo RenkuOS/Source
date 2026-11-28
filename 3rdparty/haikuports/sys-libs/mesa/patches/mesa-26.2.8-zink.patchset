@@ -1,0 +1,242 @@
+From 38c312015a217e23a6e4590b0af9e020684b5844 Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Sat, 28 Nov 2026 21:06:47 +0100
+Subject: [PATCH 1/3] egl/haiku: build Zink into the Haiku EGL driver
+
+With zink among the gallium drivers, the Haiku EGL driver links it (and
+the driconf code it uses) next to the software rasterizers, so
+GALLIUM_DRIVER=zink runs OpenGL on a Vulkan driver through the same
+software winsys. inline_sw_helper.h used zink_create_screen() without
+including its header.
+
+Signed-off-by: atomozero <bernardi.andrea@gmail.com>
+---
+ src/egl/meson.build                                     | 4 ++++
+ src/gallium/auxiliary/target-helpers/inline_sw_helper.h | 4 ++++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/src/egl/meson.build b/src/egl/meson.build
+index 4e62ee4..474ff65 100644
+--- a/src/egl/meson.build
++++ b/src/egl/meson.build
+@@ -149,6 +149,10 @@ elif with_platform_haiku
+ 
+   link_for_egl += [libmesa, libgallium, libswhgl, libsthgl, libglapi]
+   deps_for_egl += [cpp.find_library('be'), driver_swrast]
++  if with_gallium_zink
++    # OpenGL on Vulkan, picked with GALLIUM_DRIVER=zink (sw_screen_create)
++    deps_for_egl += [driver_zink, idep_xmlconfig]
++  endif
+ elif with_platform_windows
+   c_args_for_egl += [
+     '-DEGLAPI=', '-DPUBLIC='
+diff --git a/src/gallium/auxiliary/target-helpers/inline_sw_helper.h b/src/gallium/auxiliary/target-helpers/inline_sw_helper.h
+index ddb67b3..1937459 100644
+--- a/src/gallium/auxiliary/target-helpers/inline_sw_helper.h
++++ b/src/gallium/auxiliary/target-helpers/inline_sw_helper.h
+@@ -29,6 +29,10 @@
+ #include "d3d12/d3d12_public.h"
+ #endif
+ 
++#ifdef GALLIUM_ZINK
++#include "zink/zink_public.h"
++#endif
++
+ static inline struct pipe_screen *
+ sw_screen_create_named(struct sw_winsys *winsys, const char *driver)
+ {
+-- 
+2.39.5
+
+
+From f0807da4e6210355bbbc4e568599d2fa00e0e918 Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Sat, 28 Nov 2026 21:32:15 +0100
+Subject: [PATCH 2/3] zink: only tear down the buffer cache if it was set up
+
+A screen that fails before zink_bo_init() still runs zink_bo_deinit(),
+which locked the mutex of a cache that was never initialised. A zeroed
+pthread mutex happens to work with glibc; on Haiku locking it trips an
+assertion in libroot, so the failed screen creation crashed the
+application instead of letting it fall back.
+
+Signed-off-by: atomozero <bernardi.andrea@gmail.com>
+---
+ src/gallium/drivers/zink/zink_bo.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/zink/zink_bo.c b/src/gallium/drivers/zink/zink_bo.c
+index a2bbc8e..5bf8647 100644
+--- a/src/gallium/drivers/zink/zink_bo.c
++++ b/src/gallium/drivers/zink/zink_bo.c
+@@ -1389,5 +1389,8 @@ zink_bo_deinit(struct zink_screen *screen)
+ {
+    if (screen->pb.bo_slabs.groups)
+       pb_slabs_deinit(&screen->pb.bo_slabs);
+-   pb_cache_deinit(&screen->pb.bo_cache);
++   /* a screen that failed before zink_bo_init() never had the cache (nor
++    * its mutex) set up; locking a zeroed mutex is not allowed everywhere */
++   if (screen->pb.bo_cache.buckets)
++      pb_cache_deinit(&screen->pb.bo_cache);
+ }
+-- 
+2.39.5
+
+
+From 7f1170c1ea7dcbf0ad2c001a7a3ce813750c7822 Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Sat, 28 Nov 2026 21:52:10 +0100
+Subject: [PATCH 3/3] egl/haiku: read zink's frames back into the view's
+ bitmaps
+
+zink only presents through Vulkan swapchains; with the software winsys
+of Haiku its flush_frontbuffer() does nothing and a BGLView stayed
+blank. When the screen is zink, swapping buffers waits for the frame,
+maps the back buffer and copies it into one of two bitmaps of the
+surface, which go to the view's BitmapHook as the software display
+targets do.
+
+Signed-off-by: atomozero <bernardi.andrea@gmail.com>
+---
+ src/egl/drivers/haiku/egl_haiku.cpp | 76 ++++++++++++++++++++++++++++-
+ 1 file changed, 74 insertions(+), 2 deletions(-)
+
+diff --git a/src/egl/drivers/haiku/egl_haiku.cpp b/src/egl/drivers/haiku/egl_haiku.cpp
+index f2f75c0..1188e8c 100644
+--- a/src/egl/drivers/haiku/egl_haiku.cpp
++++ b/src/egl/drivers/haiku/egl_haiku.cpp
+@@ -42,6 +42,7 @@
+ 
+ #include "pipe/p_context.h"
+ #include "pipe/p_defines.h"
++#include "util/u_inlines.h"
+ #include "state_tracker/st_context.h"
+ #include "util/u_atomic.h"
+ #include "mesa/glapi/glapi/glapi.h"
+@@ -50,6 +51,7 @@
+ #include "hgl_context.h"
+ 
+ #include <Bitmap.h>
++#include <string.h>
+ 
+ extern "C" {
+ #include "target-helpers/inline_sw_helper.h"
+@@ -69,6 +71,10 @@ _EGL_DRIVER_STANDARD_TYPECASTS(haiku_egl)
+ struct haiku_egl_display {
+    int ref_count;
+    struct hgl_display *disp;
++   /* The driver renders into its own memory (zink): the frames are read
++    * back into bitmaps of the surface instead of a software display
++    * target. */
++   bool read_back;
+ };
+ 
+ struct haiku_egl_config {
+@@ -84,6 +90,9 @@ struct haiku_egl_surface {
+    _EGLSurface base;
+    struct hgl_buffer *fb;
+    struct pipe_fence_handle *throttle_fence;
++   /* read_back: the two bitmaps the view shows in turn */
++   BBitmap *bitmaps[2];
++   int next_bitmap;
+ };
+ 
+ // #pragma mark EGLSurface
+@@ -179,6 +188,8 @@ haiku_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
+       BitmapHook *bitmapHook = (BitmapHook*)hgl_surf->fb->winsysContext;
+       if (bitmapHook != NULL)
+          bitmapHook->SetBitmap(NULL);
++      delete hgl_surf->bitmaps[0];
++      delete hgl_surf->bitmaps[1];
+ 
+       hgl_destroy_st_framebuffer(hgl_surf->fb);
+       free(surf);
+@@ -198,6 +209,56 @@ update_size(struct hgl_buffer *buffer)
+    }
+ }
+ 
++/*!	For a driver without a software display target (zink): copies the
++	rendered back buffer into the next bitmap of the surface and hands it
++	to the view, as the software winsys does with its display targets.
++*/
++static void
++haiku_read_back(struct haiku_egl_surface *hgl_surf, struct pipe_context *pipe,
++   struct pipe_resource *resource)
++{
++   BitmapHook *bitmapHook = (BitmapHook *)hgl_surf->fb->winsysContext;
++   if (bitmapHook == NULL || resource == NULL)
++      return;
++
++   const uint32_t width = resource->width0;
++   const uint32_t height = resource->height0;
++   BBitmap *&bitmap = hgl_surf->bitmaps[hgl_surf->next_bitmap];
++   if (bitmap != NULL && (bitmap->Bounds().IntegerWidth() + 1 != (int)width
++         || bitmap->Bounds().IntegerHeight() + 1 != (int)height)) {
++      if (bitmapHook->SetBitmap(NULL) != bitmap) {
++         // the view showed the other one: put it back
++         bitmapHook->SetBitmap(hgl_surf->bitmaps[!hgl_surf->next_bitmap]);
++      }
++      delete bitmap;
++      bitmap = NULL;
++   }
++   if (bitmap == NULL) {
++      bitmap = new BBitmap(BRect(0, 0, width - 1, height - 1), B_RGB32);
++      if (bitmap->InitCheck() != B_OK) {
++         delete bitmap;
++         bitmap = NULL;
++         return;
++      }
++   }
++
++   struct pipe_transfer *transfer;
++   const uint8_t *source = (const uint8_t *)pipe_texture_map(pipe, resource,
++      0, 0, PIPE_MAP_READ, 0, 0, width, height, &transfer);
++   if (source == NULL)
++      return;
++   uint8_t *dest = (uint8_t *)bitmap->Bits();
++   const uint32_t destStride = bitmap->BytesPerRow();
++   const uint32_t rowSize = MIN2(destStride, width * 4);
++   for (uint32_t y = 0; y < height; y++) {
++      memcpy(dest + y * destStride, source + y * transfer->stride, rowSize);
++   }
++   pipe_texture_unmap(pipe, transfer);
++
++   bitmapHook->SetBitmap(bitmap);
++   hgl_surf->next_bitmap = !hgl_surf->next_bitmap;
++}
++
+ static EGLBoolean
+ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
+ {
+@@ -231,8 +292,16 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
+ 
+    // flush back buffer and swap buffers if double buffering is used
+    if (backBuffer != NULL) {
+-      screen->flush_frontbuffer(screen, st->pipe, backBuffer, 0, 0,
+-                                buffer->winsysContext, 1, NULL);
++      if (hgl_dpy->read_back) {
++         // the frame has to be complete before the CPU copies it
++         if (new_fence != NULL) {
++            screen->fence_finish(screen, NULL, new_fence,
++                                 OS_TIMEOUT_INFINITE);
++         }
++         haiku_read_back(hgl_surf, st->pipe, backBuffer);
++      } else
++         screen->flush_frontbuffer(screen, st->pipe, backBuffer, 0, 0,
++                                   buffer->winsysContext, 1, NULL);
+       std::swap(frontBuffer, backBuffer);
+       p_atomic_inc(&buffer->base.stamp);
+    }
+@@ -345,6 +414,9 @@ haiku_initialize_impl(_EGLDisplay *disp, void *platformDisplay)
+    struct sw_winsys *winsys = hgl_create_sw_winsys();
+    struct pipe_screen *screen = sw_screen_create(winsys);
+    hgl_dpy->disp = hgl_create_display(screen);
++   // zink renders with Vulkan and only presents through Vulkan swapchains
++   hgl_dpy->read_back = screen != NULL
++      && strncmp(screen->get_name(screen), "zink", 4) == 0;
+ 
+    disp->ClientAPIs = 0;
+    if (_eglIsApiValid(EGL_OPENGL_API))
+-- 
+2.39.5
+

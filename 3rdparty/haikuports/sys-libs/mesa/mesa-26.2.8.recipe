@@ -9,7 +9,8 @@ LICENSE="MIT"
 REVISION="1"
 SOURCE_URI="https://mesa.freedesktop.org/archive/mesa-${portVersion}.tar.xz"
 CHECKSUM_SHA256="58878dbad3a4bf7ec29639f5db8e2905631a52169729282a2f2614adf3cecbcf"
-PATCHES="mesa-$portVersion.patchset"
+PATCHES="mesa-$portVersion.patchset
+	mesa-$portVersion-zink.patchset"
 
 ADDITIONAL_FILES="50_mesa.json"
 
@@ -53,7 +54,8 @@ REQUIRES_devel="
 
 SUMMARY_eglvnd="The Mesa glvnd rendering drivers for Haiku"
 DESCRIPTION_eglvnd="This glvnd rendering driver package provides \
-software pipe rendering (with LLVM-bosted performance)."
+software pipe rendering (with LLVM-bosted performance), and OpenGL on a \
+Vulkan driver through Zink (GALLIUM_DRIVER=zink)."
 
 PROVIDES_eglvnd="
 	mesa${secondaryArchSuffix}_eglvnd = $portVersion
@@ -144,7 +146,7 @@ BUILD()
 	meson build \
 		-Degl=enabled -Dglvnd=enabled -Dglx=disabled -Dplatforms=haiku \
 		-Dgallium-rusticl=false \
-		-Dgallium-drivers=llvmpipe \
+		-Dgallium-drivers=llvmpipe,zink \
 		-Dvulkan-drivers=$vulkanDrivers \
 		-Dvulkan-icd-dir=$addOnsDir/vulkan/icd.d \
 		--buildtype=debugoptimized \
