@@ -1,6 +1,6 @@
 /*
  * Copyright 2026, The RenkuOS authors.
- * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  */
 #ifndef POWERVR_DEVICE_H
 #define POWERVR_DEVICE_H

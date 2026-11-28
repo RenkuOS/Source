@@ -1,6 +1,6 @@
 /*
  * Copyright 2026, The RenkuOS authors.
- * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * Interface of the driver of the Imagination PowerVR BXE-4-32 GPU of the
  * StarFive JH7110 (Milk-V Mars, VisionFive 2): /dev/gpu/powervr_jh7110.

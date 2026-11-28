@@ -1,6 +1,6 @@
 /*
  * Copyright 2026, The RenkuOS authors.
- * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * Exercises the PowerVR BXE-4-32 driver of the JH7110 through its interface:
  * device information, a buffer mapped into the GPU address space, a compute

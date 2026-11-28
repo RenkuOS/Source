@@ -1,6 +1,6 @@
 /*
  * Copyright 2026, The RenkuOS authors.
- * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * The GPU side of the PowerVR BXE-4-32 driver: power, clocks and resets of
  * the JH7110, the MIPS firmware (loaded and started as Linux'
