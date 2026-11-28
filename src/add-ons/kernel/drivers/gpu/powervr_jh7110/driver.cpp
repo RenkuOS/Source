@@ -350,9 +350,15 @@ import_area(Client* client, area_id area, uint64 offset, uint64 size,
 		|| info.team != team_get_current_team_id()) {
 		return B_BAD_VALUE;
 	}
-	// pages that stay where they are
-	if (info.lock != B_FULL_LOCK && info.lock != B_CONTIGUOUS)
+	// Pages that stay where they are and that the team may write itself:
+	// the GPU writes them. Only B_FULL_LOCK areas qualify, as a clone of a
+	// B_CONTIGUOUS one is not mapped in. A read-only area, such as the
+	// commpage clone every team has, must not become writable through the
+	// GPU.
+	if (info.lock != B_FULL_LOCK || (info.protection & B_WRITE_AREA) == 0
+		|| (info.protection & B_KERNEL_AREA) != 0) {
 		return B_NOT_ALLOWED;
+	}
 	size = ROUNDUP(size, B_PAGE_SIZE);
 	if (size == 0 || offset % B_PAGE_SIZE != 0 || offset > info.size
 		|| size > info.size - offset) {
@@ -369,6 +375,19 @@ import_area(Client* client, area_id area, uint64 offset, uint64 size,
 		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, area);
 	if (buffer->kernelArea < 0)
 		return buffer->kernelArea;
+
+	// The team may have resized the area since get_area_info(); the clone
+	// now holds it. All its pages have to be there, as get_memory_map()
+	// panics on a page that is not mapped.
+	area_info cloneInfo;
+	if (get_area_info(buffer->kernelArea, &cloneInfo) != B_OK
+		|| cloneInfo.lock != B_FULL_LOCK
+		|| cloneInfo.ram_size < cloneInfo.size || offset > cloneInfo.size
+		|| size > cloneInfo.size - offset) {
+		delete_area(buffer->kernelArea);
+		return B_BAD_VALUE;
+	}
+
 	uint8* start = (uint8*)address + offset;
 	status_t status = lock_memory(start, size, 0);
 	if (status != B_OK) {

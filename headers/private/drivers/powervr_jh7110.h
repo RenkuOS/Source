@@ -85,9 +85,9 @@ struct powervr_create_buffer {
 
 // Makes [offset, offset + size) of an area of the caller's team a buffer, as
 // VK_EXT_external_memory_host imports: the driver clones the area, so its
-// pages stay with the GPU after the team deletes it. The area must keep its
-// pages in place (B_FULL_LOCK, B_CONTIGUOUS); the CPU caches are kept in
-// step as for the buffers the driver creates.
+// pages stay with the GPU after the team deletes it. The area must be a
+// B_FULL_LOCK one the team can write; the CPU caches are kept in step as
+// for the buffers the driver creates.
 struct powervr_import_area {
 	area_id		area;
 	uint32		reserved;

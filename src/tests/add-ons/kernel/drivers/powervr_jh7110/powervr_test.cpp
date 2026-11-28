@@ -16,6 +16,7 @@
  * stream through the client's page tables and completes.
  *
  *   powervr_test [jobs]
+ *   powervr_test import	only checks POWERVR_IMPORT_AREA
  *   powervr_test stats		only prints the device's counters
  *   powervr_test perf [s]	samples the GPU's performance counters every
  *							second for s seconds (default 10)
@@ -41,6 +42,7 @@ static const uint32 kStreamTerminate = 0x80000000;
 
 static const uint64 kRenderAddress = POWERVR_GENERAL_HEAP_BASE + 0x1000000;
 static const uint32 kRenderBufferSize = 1024 * 1024;
+static const uint64 kImportAddress = POWERVR_GENERAL_HEAP_BASE + 0x2000000;
 
 static int sFailures;
 static const char* sStep = "";
@@ -351,6 +353,119 @@ test_render_objects(int cycles)
 }
 
 
+static status_t
+import_area(int fd, area_id area, uint64 offset, uint64 size,
+	int32* _handle = NULL)
+{
+	powervr_import_area import;
+	memset(&import, 0, sizeof(import));
+	import.area = area;
+	import.offset = offset;
+	import.size = size;
+	status_t status = control(fd, POWERVR_IMPORT_AREA, &import,
+		sizeof(import));
+	if (status == B_OK) {
+		if (_handle != NULL)
+			*_handle = import.handle;
+		else
+			control(fd, POWERVR_DELETE_BUFFER, &import.handle,
+				sizeof(import.handle));
+	}
+	return status;
+}
+
+
+/*!	POWERVR_IMPORT_AREA takes a range of a B_FULL_LOCK area the team can
+	write, and nothing else: not a B_CONTIGUOUS one (its clone would not be
+	mapped in, and the kernel would panic), not a read-only one such as the
+	commpage, not another team's.
+*/
+static void
+test_import(int fd)
+{
+	const size_t size = 16 * B_PAGE_SIZE;
+	void* address;
+	area_id area = create_area("powervr_test import", &address,
+		B_ANY_ADDRESS, size, B_FULL_LOCK, B_READ_AREA | B_WRITE_AREA);
+	CHECK(area >= 0, "create_area: %s", strerror(area));
+
+	int32 handle = -1;
+	status_t status = import_area(fd, area, B_PAGE_SIZE, 4 * B_PAGE_SIZE,
+		&handle);
+	CHECK(status == B_OK, "IMPORT_AREA: %s", strerror(status));
+	if (status == B_OK) {
+		powervr_map_buffer map;
+		memset(&map, 0, sizeof(map));
+		map.handle = handle;
+		map.device_address = kImportAddress;
+		status = control(fd, POWERVR_MAP_BUFFER, &map, sizeof(map));
+		CHECK(status == B_OK, "MAP_BUFFER of an imported buffer: %s",
+			strerror(status));
+
+		// the team may delete its area; the driver keeps the pages
+		delete_area(area);
+		area = -1;
+
+		powervr_unmap_buffer unmap;
+		unmap.device_address = kImportAddress;
+		unmap.size = 0;
+		status = control(fd, POWERVR_UNMAP_BUFFER, &unmap, sizeof(unmap));
+		CHECK(status == B_OK, "UNMAP_BUFFER of an imported buffer: %s",
+			strerror(status));
+		status = control(fd, POWERVR_DELETE_BUFFER, &handle, sizeof(handle));
+		CHECK(status == B_OK, "DELETE_BUFFER of an imported buffer: %s",
+			strerror(status));
+	}
+	if (area >= 0) {
+		CHECK(import_area(fd, area, 0, size + B_PAGE_SIZE) == B_BAD_VALUE,
+			"IMPORT_AREA past the end of the area");
+		CHECK(import_area(fd, area, 100, B_PAGE_SIZE) == B_BAD_VALUE,
+			"IMPORT_AREA at an unaligned offset");
+		delete_area(area);
+	}
+
+	struct {
+		const char*	name;
+		uint32		lock;
+		uint32		protection;
+	} refused[] = {
+		{ "B_CONTIGUOUS", B_CONTIGUOUS, B_READ_AREA | B_WRITE_AREA },
+		{ "B_NO_LOCK", B_NO_LOCK, B_READ_AREA | B_WRITE_AREA },
+		{ "read-only", B_FULL_LOCK, B_READ_AREA },
+	};
+	for (size_t i = 0; i < B_COUNT_OF(refused); i++) {
+		// more than a page: a one page B_CONTIGUOUS area is B_FULL_LOCK
+		area = create_area("powervr_test refused", &address, B_ANY_ADDRESS,
+			4 * B_PAGE_SIZE, refused[i].lock, refused[i].protection);
+		if (area < 0)
+			continue;
+		status = import_area(fd, area, 0, B_PAGE_SIZE);
+		CHECK(status == B_NOT_ALLOWED, "IMPORT_AREA of a %s area: %s",
+			refused[i].name, strerror(status));
+		delete_area(area);
+	}
+
+	// the commpage: read-only for the team, shared by all of them
+	area_info info;
+	ssize_t cookie = 0;
+	while (get_next_area_info(B_CURRENT_TEAM, &cookie, &info) == B_OK) {
+		if (strcmp(info.name, "commpage") != 0)
+			continue;
+		status = import_area(fd, info.area, 0, B_PAGE_SIZE);
+		CHECK(status != B_OK, "IMPORT_AREA of the commpage succeeded");
+		break;
+	}
+
+	// an area of another team: the kernel's
+	ssize_t kernelCookie = 0;
+	if (get_next_area_info(B_SYSTEM_TEAM, &kernelCookie, &info) == B_OK) {
+		status = import_area(fd, info.area, 0, B_PAGE_SIZE);
+		CHECK(status == B_BAD_VALUE, "IMPORT_AREA of a kernel area: %s",
+			strerror(status));
+	}
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -360,6 +475,20 @@ main(int argc, char** argv)
 			return 1;
 		print_statistics(fd, "device");
 		close(fd);
+		return 0;
+	}
+
+	if (argc > 1 && strcmp(argv[1], "import") == 0) {
+		int fd = open(POWERVR_JH7110_DEVICE, O_RDWR);
+		if (fd < 0)
+			return 1;
+		test_import(fd);
+		close(fd);
+		if (sFailures > 0) {
+			printf("%d check(s) failed\n", sFailures);
+			return 1;
+		}
+		printf("all checks passed\n");
 		return 0;
 	}
 
@@ -650,8 +779,10 @@ main(int argc, char** argv)
 		sizeof(create.handle));
 	CHECK(status == B_OK, "DELETE_BUFFER: %s", strerror(status));
 
-	if (info.api_version >= 2)
+	if (info.api_version >= 2) {
 		test_render_objects(20);
+		test_import(fd);
+	}
 
 	print_statistics(fd, "at the end");
 	close(fd);
