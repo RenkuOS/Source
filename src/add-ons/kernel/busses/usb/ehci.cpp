@@ -15,6 +15,7 @@
 #include <USB3.h>
 #include <KernelExport.h>
 #include <debug.h>
+#include <util/atomic.h>
 
 #include "ehci.h"
 
@@ -1450,27 +1451,20 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 		result = _FillSplitIsochronous(transfer, splitRequest,
 			(uint32)packetsNeeded, currentFrame, bufferPhy, bandwidth,
 			usePacketLengths, filled);
-		if (result == B_OK && filled > 0) {
-			result = AddPendingIsochronousTransfer(transfer, NULL, filled - 1,
-				directionIn, bufferPhy, bufferLog, transfer->DataLength(),
-				splitRequest);
-		} else if (result == B_OK)
+		isochronous_transfer_data *data = NULL;
+		if (result == B_OK && filled == 0)
 			result = B_BAD_VALUE;
+		if (result == B_OK) {
+			data = new(std::nothrow) isochronous_transfer_data;
+			if (data == NULL)
+				result = B_NO_MEMORY;
+		}
+		if (result == B_OK && !LockIsochronous())
+			result = B_ERROR;
 		if (result != B_OK) {
 			TRACE_ERROR("failed to queue a split isochronous transfer: %s\n",
 				strerror(result));
-			if (LockIsochronous()) {
-				for (uint32 i = 0; i < filled; i++) {
-					ehci_sitd *sitd = splitRequest[i];
-					if (sitd->prev != NULL) {
-						UnlinkSITDescriptors(sitd, &fSitdEntries[sitd->frame]);
-						sitd->prev = sitd->next = NULL;
-					}
-				}
-				UnlockIsochronous();
-			}
-			// the controller may still be looking at the frames just left
-			snooze(2000);
+			delete data;
 			for (uint32 i = 0; i < filled; i++)
 				FreeDescriptor(splitRequest[i]);
 			delete[] splitRequest;
@@ -1478,7 +1472,33 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 			return result;
 		}
 
+		// Link the descriptors, list the transfer and move the anchor in one
+		// go under the isochronous lock: a cancel that runs in between would
+		// otherwise not find the transfer, return, and let its caller free
+		// what the controller is about to read and write.
+		data->transfer = transfer;
+		data->descriptors = NULL;
+		data->split_descriptors = splitRequest;
+		data->last_to_process = filled - 1;
+		data->incoming = directionIn;
+		data->is_active = true;
+		data->link = NULL;
+		data->buffer_phy = bufferPhy;
+		data->buffer_log = bufferLog;
+		data->buffer_size = transfer->DataLength();
+
+		for (uint32 i = 0; i < filled; i++) {
+			ehci_sitd *sitd = splitRequest[i];
+			LinkSITDescriptors(sitd, &fSitdEntries[sitd->frame]);
+		}
+		if (fLastIsochronousTransfer != NULL)
+			fLastIsochronousTransfer->link = data;
+		else if (fFirstIsochronousTransfer == NULL)
+			fFirstIsochronousTransfer = data;
+		fLastIsochronousTransfer = data;
 		SetIsoAnchor(pipe, currentFrame);
+		UnlockIsochronous();
+
 		release_sem_etc(fFinishIsochronousTransfersSem, 1,
 			B_DO_NOT_RESCHEDULE);
 		return B_OK;
@@ -3322,6 +3342,10 @@ EHCI::LinkITDescriptors(ehci_itd *itd, ehci_itd **_last)
 	itd->next = NULL;
 	itd->prev = last;
 	last->next = itd;
+	// the descriptor has to be complete in memory before the controller
+	// can reach it: shared memory is not strongly ordered on every
+	// architecture
+	memory_write_barrier();
 	last->next_phy = itd->this_phy;
 	*_last = itd;
 }
@@ -3335,6 +3359,8 @@ EHCI::LinkSITDescriptors(ehci_sitd *sitd, ehci_sitd **_last)
 	sitd->next = NULL;
 	sitd->prev = last;
 	last->next = sitd;
+	// as in LinkITDescriptors()
+	memory_write_barrier();
 	last->next_phy = sitd->this_phy;
 	*_last = sitd;
 }
@@ -3559,7 +3585,7 @@ EHCI::ClearIsoAnchor(Pipe *pipe)
 	transactions through the endpoint's transaction translator (EHCI 1.0,
 	3.4 and 4.12.3; USB 2.0, 11.18): one siTD per packet, one packet per
 	service interval, from \a currentFrame on. \a filled tells how many
-	descriptors were created and linked, also on error.
+	descriptors were created, also on error; they are not linked yet.
 */
 status_t
 EHCI::_FillSplitIsochronous(Transfer *transfer, ehci_sitd **descriptors,
@@ -3655,13 +3681,10 @@ EHCI::_FillSplitIsochronous(Transfer *transfer, ehci_sitd **descriptors,
 			| (dataLength == 0 || packet + 1 == descriptorCount
 				? EHCI_SITD_IOC : 0);
 
-		if (!LockIsochronous())
-			return B_ERROR;
+		// linked by the caller, all at once (see SubmitIsochronous())
 		uint16 virtualFrame
 			= currentFrame & (EHCI_VFRAMELIST_ENTRIES_COUNT - 1);
 		sitd->frame = virtualFrame;
-		LinkSITDescriptors(sitd, &fSitdEntries[virtualFrame]);
-		UnlockIsochronous();
 		filled++;
 
 		fFrameBandwidth[virtualFrame] -= bandwidth;
