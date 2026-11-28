@@ -263,9 +263,12 @@ create_buffer(Client* client, uint64 size, uint32 flags, Buffer** _buffer,
 		return B_NO_MEMORY;
 	ObjectDeleter<Buffer> bufferDeleter(buffer);
 
+	// Any pages: the GPU reaches 36 bit physical addresses through its MMU.
+	// A physical address limit would make the VM look for one contiguous
+	// run of pages, slow and bound to fail as memory fragments.
 	void* address;
 	buffer->kernelArea = create_area("powervr buffer", &address,
-		B_ANY_KERNEL_ADDRESS, size, B_32_BIT_FULL_LOCK,
+		B_ANY_KERNEL_ADDRESS, size, B_FULL_LOCK,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
 	if (buffer->kernelArea < 0)
 		return buffer->kernelArea;
@@ -289,9 +292,8 @@ create_buffer(Client* client, uint64 size, uint32 flags, Buffer** _buffer,
 	buffer->cpuAccessCount = 0;
 	buffer->mappingCount = 0;
 
-	// zeroed and out of the cache: a dirty line evicted later would land
-	// on what the GPU wrote
-	memset(address, 0, size);
+	// the VM cleared the pages through the cache: out of it, as a dirty line
+	// evicted later would land on what the GPU wrote
 	sync_buffer(buffer);
 
 	buffer->team = team_get_current_team_id();
