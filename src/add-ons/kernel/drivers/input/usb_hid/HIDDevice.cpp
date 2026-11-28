@@ -120,11 +120,21 @@ HIDDevice::HIDDevice(usb_device device, const usb_configuration_info *config,
 			return;
 		}
 
-		status_t result = gUSBModule->send_request(device,
-			USB_REQTYPE_INTERFACE_IN | USB_REQTYPE_STANDARD,
-			USB_REQUEST_GET_DESCRIPTOR,
-			B_USB_HID_DESCRIPTOR_REPORT << 8, interfaceIndex, descriptorLength,
-			reportDescriptor, &descriptorLength);
+		// A device that just came up may not answer at once, as a keyboard
+		// behind a hub on a Teclast X98 Air III does; Linux's
+		// hid_get_class_descriptor() tries 4 times as well.
+		const size_t requestLength = descriptorLength;
+		status_t result = B_ERROR;
+		for (int32 attempt = 0; attempt < 4 && result != B_OK; attempt++) {
+			if (attempt > 0)
+				snooze(50000);
+			descriptorLength = requestLength;
+			result = gUSBModule->send_request(device,
+				USB_REQTYPE_INTERFACE_IN | USB_REQTYPE_STANDARD,
+				USB_REQUEST_GET_DESCRIPTOR,
+				B_USB_HID_DESCRIPTOR_REPORT << 8, interfaceIndex,
+				requestLength, reportDescriptor, &descriptorLength);
+		}
 
 		TRACE("get report descriptor: result: 0x%08" B_PRIx32 "; length: %"
 			B_PRIuSIZE "\n", result, descriptorLength);
