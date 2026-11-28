@@ -1,7 +1,7 @@
 From 7ee43e18e4526d9a75fc1d2d520a94c73c5c3ad7 Mon Sep 17 00:00:00 2001
 From: atomozero <bernardi.andrea@gmail.com>
 Date: Sat, 28 Nov 2026 22:01:15 +0100
-Subject: [PATCH 1/3] pvr: GPU-only and uncached memory types on Haiku
+Subject: [PATCH 1/4] pvr: GPU-only and uncached memory types on Haiku
 
 The JH7110 is not cache coherent and the kernel driver keeps the CPU
 caches of every mapped, cached buffer in step with the GPU around each
@@ -100,7 +100,7 @@ index b4c8c9e..bbf5c45 100644
 From 4c7cceaf3b8c07ef5defcda8e1c7e00db8bb7694 Mon Sep 17 00:00:00 2001
 From: atomozero <bernardi.andrea@gmail.com>
 Date: Sat, 28 Nov 2026 22:31:28 +0100
-Subject: [PATCH 2/3] pvr: keep render target data sets for the next render of
+Subject: [PATCH 2/4] pvr: keep render target data sets for the next render of
  the same size
 
 Dynamic rendering gives every vkCmdBeginRendering() a render state of its
@@ -325,7 +325,7 @@ index c0e56aa..047d885 100644
 From 8d5bed590dcb4636a5443ca194145227fffa3b7e Mon Sep 17 00:00:00 2001
 From: atomozero <bernardi.andrea@gmail.com>
 Date: Sat, 28 Nov 2026 22:31:28 +0100
-Subject: [PATCH 3/3] pvr: keep the binaries of internal shaders
+Subject: [PATCH 3/4] pvr: keep the binaries of internal shaders
 
 The end of tile and load op shaders of a render come out the same render
 after render, but dynamic rendering builds and compiles them again for
@@ -548,6 +548,40 @@ index 7c86d01..523ada1 100644
     return shader;
  }
  
+-- 
+2.39.5
+
+
+From fedcaae39e609984b425c088b30a898de7d01428 Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Sun, 29 Nov 2026 00:09:55 +0100
+Subject: [PATCH 4/4] pvr: start a fresh render on a data set taken from the
+ cache
+
+A data set comes back to the cache with need_frag set when the render
+that used it was left suspended, or its fragment half was not
+submitted. The next render of the same size took it as the rest of that
+render and did not start a new one.
+
+Signed-off-by: atomozero <bernardi.andrea@gmail.com>
+---
+ src/imagination/vulkan/pvr_rt_dataset.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/imagination/vulkan/pvr_rt_dataset.c b/src/imagination/vulkan/pvr_rt_dataset.c
+index 05d1c93..596d85c 100644
+--- a/src/imagination/vulkan/pvr_rt_dataset.c
++++ b/src/imagination/vulkan/pvr_rt_dataset.c
+@@ -136,6 +136,9 @@ struct pvr_rt_dataset *pvr_rt_dataset_cache_get(struct pvr_device *device,
+           rt_dataset->samples == samples && rt_dataset->layers == layers) {
+          list_del(&rt_dataset->cache_link);
+          device->rt_dataset_cache_count--;
++         /* A render left suspended, or half submitted, set need_frag: the
++          * next render would then go on with it instead of starting. */
++         rt_dataset->need_frag = false;
+          found = rt_dataset;
+          break;
+       }
 -- 
 2.39.5
 
