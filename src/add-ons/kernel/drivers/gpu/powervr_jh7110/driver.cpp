@@ -83,6 +83,7 @@ struct Buffer : DoublyLinkedListLinkImpl<Buffer> {
 	uint32			mappingCount;
 	uint32			flags;			// POWERVR_BUFFER_*
 	int32			cpuAccessCount;	// with POWERVR_BUFFER_SYNC_WHEN_MAPPED
+	bool			imported;		// kernelArea clones an area of the team
 };
 
 struct Mapping : DoublyLinkedListLinkImpl<Mapping> {
@@ -291,6 +292,7 @@ create_buffer(Client* client, uint64 size, uint32 flags, Buffer** _buffer,
 	buffer->flags = flags;
 	buffer->cpuAccessCount = 0;
 	buffer->mappingCount = 0;
+	buffer->imported = false;
 
 	// the VM cleared the pages through the cache: out of it, as a dirty line
 	// evicted later would land on what the GPU wrote
@@ -334,10 +336,90 @@ create_buffer(Client* client, uint64 size, uint32 flags, Buffer** _buffer,
 }
 
 
+/*!	A buffer of [offset, offset + size) of an area of the team: the pages
+	of a clone of the area, wired, which the team can delete whenever it
+	likes; its own mapping and the others' (the app_server's of a bitmap)
+	stay.
+*/
+static status_t
+import_area(Client* client, area_id area, uint64 offset, uint64 size,
+	Buffer** _buffer)
+{
+	area_info info;
+	if (get_area_info(area, &info) != B_OK
+		|| info.team != team_get_current_team_id()) {
+		return B_BAD_VALUE;
+	}
+	// pages that stay where they are
+	if (info.lock != B_FULL_LOCK && info.lock != B_CONTIGUOUS)
+		return B_NOT_ALLOWED;
+	size = ROUNDUP(size, B_PAGE_SIZE);
+	if (size == 0 || offset % B_PAGE_SIZE != 0 || offset > info.size
+		|| size > info.size - offset) {
+		return B_BAD_VALUE;
+	}
+
+	Buffer* buffer = new(std::nothrow) Buffer;
+	if (buffer == NULL)
+		return B_NO_MEMORY;
+	ObjectDeleter<Buffer> bufferDeleter(buffer);
+
+	void* address;
+	buffer->kernelArea = clone_area("powervr imported buffer", &address,
+		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, area);
+	if (buffer->kernelArea < 0)
+		return buffer->kernelArea;
+	uint8* start = (uint8*)address + offset;
+	status_t status = lock_memory(start, size, 0);
+	if (status != B_OK) {
+		delete_area(buffer->kernelArea);
+		return status;
+	}
+
+	uint32 maxRuns = size / B_PAGE_SIZE;
+	buffer->runs = (physical_entry*)malloc(maxRuns * sizeof(physical_entry));
+	uint32 runCount = maxRuns;
+	status = buffer->runs != NULL
+		? get_memory_map_etc(B_CURRENT_TEAM, start, size, buffer->runs,
+			&runCount)
+		: B_NO_MEMORY;
+	if (status != B_OK) {
+		free(buffer->runs);
+		unlock_memory(start, size, 0);
+		delete_area(buffer->kernelArea);
+		return status;
+	}
+	buffer->runCount = runCount;
+	buffer->size = size;
+	buffer->kernelAddress = start;
+	buffer->userArea = -1;
+	buffer->team = team_get_current_team_id();
+	buffer->flags = 0;
+	buffer->cpuAccessCount = 0;
+	buffer->mappingCount = 0;
+	buffer->imported = true;
+
+	// what the team wrote, out of the cache
+	sync_buffer(buffer);
+
+	buffer->handle = ++client->nextHandle;
+	client->buffers.Add(buffer);
+	*_buffer = bufferDeleter.Detach();
+	return B_OK;
+}
+
+
 static void
 delete_buffer(Client* client, Buffer* buffer)
 {
 	client->buffers.Remove(buffer);
+	if (buffer->imported) {
+		unlock_memory(buffer->kernelAddress, buffer->size, 0);
+		delete_area(buffer->kernelArea);
+		free(buffer->runs);
+		delete buffer;
+		return;
+	}
 	vm_change_clones_to_null_areas(buffer->kernelArea);
 	if (buffer->userArea >= 0)
 		vm_delete_area(buffer->team, buffer->userArea, true);
@@ -1529,6 +1611,23 @@ powervr_control(void* cookie, uint32 op, void* buffer, size_t length)
 			request.size = created->size;
 			request.handle = created->handle;
 			request.area = created->userArea;
+			return copy_out(buffer, request);
+		}
+
+		case POWERVR_IMPORT_AREA:
+		{
+			powervr_import_area request;
+			status_t status = copy_in(request, buffer, length);
+			if (status != B_OK)
+				return status;
+			MutexLocker locker(sDevice->LockObject());
+			Buffer* imported;
+			status = import_area(client, request.area, request.offset,
+				request.size, &imported);
+			if (status != B_OK)
+				return status;
+			request.size = imported->size;
+			request.handle = imported->handle;
 			return copy_out(buffer, request);
 		}
 

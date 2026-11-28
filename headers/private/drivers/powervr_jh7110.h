@@ -48,6 +48,7 @@ enum {
 	POWERVR_SUBMIT_JOBS,
 	POWERVR_SET_BUFFER_CPU_ACCESS,
 	POWERVR_GET_PERF_COUNTERS,
+	POWERVR_IMPORT_AREA,
 };
 
 
@@ -80,7 +81,21 @@ struct powervr_create_buffer {
 	uint32		reserved;
 	void*		address;			// out
 };
-	// The pages are below 4 GB.
+	// Any pages: the GPU reaches 36 bit physical addresses.
+
+// Makes [offset, offset + size) of an area of the caller's team a buffer, as
+// VK_EXT_external_memory_host imports: the driver clones the area, so its
+// pages stay with the GPU after the team deletes it. The area must keep its
+// pages in place (B_FULL_LOCK, B_CONTIGUOUS); the CPU caches are kept in
+// step as for the buffers the driver creates.
+struct powervr_import_area {
+	area_id		area;
+	uint32		reserved;
+	uint64		offset;				// page aligned
+	uint64		size;				// rounded up to pages
+	int32		handle;				// out
+	uint32		reserved2;
+};
 
 struct powervr_map_buffer {
 	int32		handle;
