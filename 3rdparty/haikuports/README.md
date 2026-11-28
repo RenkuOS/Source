@@ -11,6 +11,7 @@ upstream as it is.
 | --- | --- |
 | `dev-util/spirv-llvm-translator` | `LLVMSPIRVLib`, which Mesa's OpenCL C compiler (`mesa_clc`) links |
 | `sys-devel/libclc` | the OpenCL C library `mesa_clc` compiles Mesa's internal kernels against |
+| `sys-libs/libglvnd` | `BGLView` without flicker; dispatch without `__thread` on Haiku |
 
 Mesa's PowerVR (`imagination`) Vulkan driver precompiles its internal
 shaders with `mesa_clc`, which needs both.
