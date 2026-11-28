@@ -1432,6 +1432,27 @@ AudioControlInterface::RouteClockSelectors()
 }
 
 
+/*!	Whether a volume control's range is in plain steps rather than in
+	1/256 dB: no volume control spans less than a decibel (see
+	AudioControlInterface::_CheckRawVolume()).
+*/
+static inline bool
+is_plain_step_range(int16 min, int16 max)
+{
+	return max > min && (int32)max - (int32)min < 256;
+}
+
+
+/*!	A volume in device units, rounded: with a scale of one unit per step, a
+	step that arrives as 31.9999 is 32, not 31.
+*/
+static inline int16
+round_volume(float value)
+{
+	return static_cast<int16>(value < 0 ? value - 0.5f : value + 0.5f);
+}
+
+
 void
 AudioControlInterface::InitHardwareGains()
 {
@@ -1517,6 +1538,15 @@ AudioControlInterface::InitHardwareGains()
 						max = swap;
 					}
 
+					// A range of plain steps has no 0 dB to go to: its raw 0
+					// is the lowest step, so the device keeps its value.
+					if (is_plain_step_range(min, max)) {
+						TRACE(INF, "FU%d ch%ld volume(R2): cur=%d min=%d"
+							" max=%d, plain steps, kept\n", unit->ID(),
+							(long)channel, (int)cur, (int)min, (int)max);
+						continue;
+					}
+
 					// Volume units are 1/256 dB; 0 means 0 dB (unity). Do
 					// not engage amplification beyond unity if offered.
 					int16 target = max > 0 ? 0 : max;
@@ -1579,6 +1609,15 @@ AudioControlInterface::InitHardwareGains()
 					int16 swap = min;
 					min = max;
 					max = swap;
+				}
+
+				// A range of plain steps has no 0 dB to go to: its raw 0 is
+				// the lowest step, so the device keeps its value.
+				if (is_plain_step_range(min, max)) {
+					TRACE(INF, "FU%d ch%ld volume: cur=%d min=%d max=%d,"
+						" plain steps, kept\n", unit->ID(), (long)channel,
+						(int)cur, (int)min, (int)max);
+					continue;
 				}
 
 				// Volume units are 1/256 dB; 0 means 0 dB (unity). Do not
@@ -1815,7 +1854,7 @@ AudioControlInterface::_CheckRawVolume(multi_mix_control& Control,
 	int16 current, int16 min, int16 max, int16 resolution, float& currentGain)
 {
 	if (CS_FROM_CTLID(Control.id) != USB_AUDIO_VOLUME_CONTROL
-		|| max <= min || (int32)max - (int32)min >= 256) {
+		|| !is_plain_step_range(min, max)) {
 		return;
 	}
 
@@ -2698,7 +2737,7 @@ AudioControlInterface::SetMix(multi_mix_value_info* Info)
 			case USB_AUDIO_AC_FEATURE_UNIT:
 				switch(CS_FROM_CTLID(Info->values[i].id)) {
 					case USB_AUDIO_VOLUME_CONTROL:
-						data = static_cast<int16>(Info->values[i].gain
+						data = round_volume(Info->values[i].gain
 							* _VolumeScale(Info->values[i].id));
 						length = 2;
 						TRACE(MIX, "Gain control %d; channel: %d; "
