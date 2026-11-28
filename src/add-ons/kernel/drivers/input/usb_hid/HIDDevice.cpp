@@ -30,6 +30,8 @@ HIDDevice::HIDDevice(usb_device device, const usb_configuration_info *config,
 		fInterfaceIndex(interfaceIndex),
 		fTransferScheduled(0),
 		fRetryDelay(0),
+		fFirstError(0),
+		fResetSent(false),
 		fTransferBufferSize(0),
 		fTransferBuffer(NULL),
 		fParentCookie(-1),
@@ -280,6 +282,23 @@ HIDDevice::MaybeScheduleTransfer(HIDReport*)
 	if (fRetryDelay > 0)
 		snooze(fRetryDelay);
 
+	// Errors for a second: the device itself does not answer any more (a
+	// keyboard behind a hub on a Teclast X98 Air III does that). Reset its
+	// port, as Linux's usbhid does; it then comes back as a new device, as
+	// after unplugging it.
+	if (fFirstError != 0 && system_time() - fFirstError >= 1000000
+		&& !fResetSent) {
+		usb_device hub;
+		uint8 port;
+		if (gUSBModule->get_device_parent(fDevice, &hub, &port) == B_OK) {
+			TRACE_ALWAYS("no report for a second, resetting the device\n");
+			fResetSent = true;
+			gUSBModule->reset_port(hub, port);
+			atomic_set(&fTransferScheduled, 0);
+			return B_DEV_NOT_READY;
+		}
+	}
+
 	TRACE("scheduling interrupt transfer of %lu bytes\n", fTransferBufferSize);
 	status_t result = gUSBModule->queue_interrupt(fInterruptPipe,
 		fTransferBuffer, fTransferBufferSize, _TransferCallback, this);
@@ -348,11 +367,14 @@ HIDDevice::_TransferCallback(void *cookie, status_t status, void *data,
 		return;
 	}
 
-	if (status == B_OK)
+	if (status == B_OK) {
 		device->fRetryDelay = 0;
-	else if (status != B_CANCELED) {
+		device->fFirstError = 0;
+	} else if (status != B_CANCELED) {
 		device->fRetryDelay = device->fRetryDelay == 0
 			? 13000 : min_c(device->fRetryDelay * 2, 100000);
+		if (device->fFirstError == 0)
+			device->fFirstError = system_time();
 	}
 
 	atomic_set(&device->fTransferScheduled, 0);
