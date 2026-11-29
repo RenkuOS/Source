@@ -9,8 +9,10 @@
 // bad input, a second descriptor, and that a killed team's allocations are
 // freed. With --gfx, it has the kernel start the 3D engine instead, runs
 // its ring and fence tests, and checks that the engine's memory is not the
-// allocator's and that the engine stays up after the last close. Exits with
-// 0 only if every check passed.
+// allocator's and that the engine stays up after the last close. With
+// --irq, it checks the engine's interrupts: fences waited for by interrupt,
+// their latency, no interrupt storm when idle, and two waiters at once.
+// Exits with 0 only if every check passed.
 //
 // The tests that need the render node's debug ioctls are
 // skipped if the driver was built without them (RADEON_GPU_DEBUG_IOCTLS,
@@ -898,13 +900,237 @@ test_gfx()
 }
 
 
+//	#pragma mark - --irq
+
+
+static const uint32 kIrqFences = 10000;
+static const uint32 kIrqBurstFences = 2000;
+static const uint64 kIrqEopSlack = 10;
+	// An EOP entry is counted when the interrupt handler drains the IH
+	// ring, which can lag the fence write a waiter sees (it checks the fence
+	// before sleeping). The test settles for 100 ms before reading the
+	// counts, so the slack only covers the last few entries of a drain that
+	// is still running; a missing interrupt per fence would be far more.
+static const uint64 kIrqIdleLimit = 10;
+	// interrupts in 3 s with nothing submitted: a storm is thousands
+
+
+// Runs RADEON_GPU_DEBUG_IRQ_TEST with "count" fences. Returns the ioctl's
+// status, or the request's if the ioctl went through.
+static status_t
+irq_test(int fd, uint32 count, radeon_gpu_debug_irq_test& request)
+{
+	memset(&request, 0, sizeof(request));
+	request.count = count;
+	status_t status = gpu_ioctl(fd, RADEON_GPU_DEBUG_IRQ_TEST, &request,
+		sizeof(request));
+	if (status == B_OK)
+		status = request.status;
+	return status;
+}
+
+
+static void
+print_irq_stats(const char* what, const radeon_gpu_debug_irq_test& stats)
+{
+	Log("%s: %" B_PRIu64 " interrupts, %" B_PRIu64 " IH entries, %" B_PRIu64
+		" overflows, %" B_PRIu64 " EOP, %" B_PRIu64 " VM faults, %" B_PRIu64
+		" unknown sources, %s", what, stats.interrupts, stats.ih_entries,
+		stats.ih_overflows, stats.eop_interrupts, stats.vm_faults,
+		stats.unknown_sources, stats.msi ? "MSI" : "legacy interrupt");
+}
+
+
+// Reads the cumulative counts (count 0) into "stats"; false on failure.
+static bool
+irq_stats(int fd, const char* what, radeon_gpu_debug_irq_test& stats)
+{
+	status_t status = irq_test(fd, 0, stats);
+	if (!Check(status == B_OK, false, "%s: IRQ_TEST count 0: %s", what,
+			strerror(status)))
+		return false;
+	print_irq_stats(what, stats);
+	return true;
+}
+
+
+// Checks that nothing went wrong between two readings: no new overflows,
+// VM faults or unknown sources.
+static void
+check_irq_clean(const char* what, const radeon_gpu_debug_irq_test& before,
+	const radeon_gpu_debug_irq_test& now)
+{
+	Check(now.ih_overflows == before.ih_overflows, true,
+		"%s: %" B_PRIu64 " new IH overflows", what,
+		now.ih_overflows - before.ih_overflows);
+	Check(now.vm_faults == before.vm_faults
+			&& now.unknown_sources == before.unknown_sources, true,
+		"%s: %" B_PRIu64 " new VM faults, %" B_PRIu64 " new unknown sources",
+		what, now.vm_faults - before.vm_faults,
+		now.unknown_sources - before.unknown_sources);
+}
+
+
+struct IrqBurst {
+	const char*					path;
+	status_t					status;
+	radeon_gpu_debug_irq_test	result;
+};
+
+
+static status_t
+irq_burst_thread(void* data)
+{
+	IrqBurst* burst = (IrqBurst*)data;
+	int fd = open(burst->path, O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		burst->status = errno;
+		return burst->status;
+	}
+	burst->status = irq_test(fd, kIrqBurstFences, burst->result);
+	close(fd);
+	return burst->status;
+}
+
+
+static int
+test_irq()
+{
+	char path[B_PATH_NAME_LENGTH];
+	int fd = open_node(path, sizeof(path));
+	if (fd < 0) {
+		Log("FAIL: no radeon_hd render node in " RADEON_GPU_DEVICE_DIRECTORY);
+		Log("1 checks, 1 failed");
+		return 1;
+	}
+	Log("opened %s", path);
+	if (!have_debug_ioctls(fd))
+		return skip_without_debug_ioctls(fd, "--irq");
+
+	// brings the engine up if needed
+	radeon_gpu_debug_irq_test base;
+	status_t status = irq_test(fd, 0, base);
+	if (!Check(status == B_OK, true, "IRQ_TEST count 0 (baseline): %s",
+			strerror(status))) {
+		close(fd);
+		Log("%d checks, %d failed", sChecks, sFailed);
+		return 1;
+	}
+	print_irq_stats("baseline", base);
+
+	// fences one by one, each waited for by interrupt
+	radeon_gpu_debug_irq_test run;
+	bigtime_t start = system_time();
+	status = irq_test(fd, kIrqFences, run);
+	bigtime_t elapsed = system_time() - start;
+	Check(status == B_OK && run.completed == kIrqFences, true,
+		"IRQ_TEST count %" B_PRIu32 ": %s, %" B_PRIu32 " completed in %"
+		B_PRId64 " ms", kIrqFences, strerror(status), run.completed,
+		elapsed / 1000);
+	Log("latency (submit to wake): min %" B_PRIu64 " us, avg %" B_PRIu64
+		" us, max %" B_PRIu64 " us", run.latency_min_us, run.latency_avg_us,
+		run.latency_max_us);
+
+	snooze(100000);
+	radeon_gpu_debug_irq_test after;
+	if (irq_stats(fd, "after the fences", after)) {
+		uint64 eop = after.eop_interrupts - base.eop_interrupts;
+		uint64 entries = after.ih_entries - base.ih_entries;
+		Check(eop + kIrqEopSlack >= kIrqFences, true, "%" B_PRIu64 " new EOP "
+			"entries for %" B_PRIu32 " fences (at least %" B_PRIu64 ")", eop,
+			kIrqFences, kIrqFences - kIrqEopSlack);
+		Check(entries >= eop, true, "%" B_PRIu64 " new IH entries, at least "
+			"the %" B_PRIu64 " EOP", entries, eop);
+		Log("%" B_PRIu64 " new interrupts for %" B_PRIu64 " new IH entries "
+			"(fewer means coalesced)", after.interrupts - base.interrupts,
+			entries);
+		check_irq_clean("after the fences", base, after);
+	}
+
+	// nothing submitted: next to no interrupts
+	radeon_gpu_debug_irq_test idleStart;
+	radeon_gpu_debug_irq_test idleEnd;
+	if (irq_stats(fd, "idle start", idleStart)) {
+		snooze(3000000);
+		if (irq_stats(fd, "idle end", idleEnd)) {
+			uint64 idle = idleEnd.interrupts - idleStart.interrupts;
+			Check(idle < kIrqIdleLimit, true, "idle: %" B_PRIu64 " interrupts "
+				"in 3 s (fewer than %" B_PRIu64 ")", idle, kIrqIdleLimit);
+			check_irq_clean("idle", base, idleEnd);
+		}
+	}
+
+	// two waiters at once, each on its own descriptor
+	radeon_gpu_debug_irq_test burstStart;
+	if (irq_stats(fd, "before the burst", burstStart)) {
+		static IrqBurst bursts[2];
+			// static: a thread that hangs may outlive this block
+		thread_id threads[2];
+		for (int i = 0; i < 2; i++) {
+			memset(&bursts[i], 0, sizeof(bursts[i]));
+			bursts[i].path = path;
+			bursts[i].status = B_ERROR;
+			threads[i] = spawn_thread(irq_burst_thread, "irq burst",
+				B_NORMAL_PRIORITY, &bursts[i]);
+			Check(threads[i] >= 0, false, "spawn_thread: %s",
+				strerror(threads[i]));
+		}
+		start = system_time();
+		for (int i = 0; i < 2; i++) {
+			if (threads[i] >= 0)
+				resume_thread(threads[i]);
+		}
+		for (int i = 0; i < 2; i++) {
+			if (threads[i] < 0)
+				continue;
+			status_t result;
+			status = wait_for_thread_etc(threads[i], B_RELATIVE_TIMEOUT,
+				60000000, &result);
+			if (status != B_OK) {
+				// leave it: the process exits at the end anyway
+				Check(false, true, "burst %d: still waiting after 60 s (%s)",
+					i + 1, strerror(status));
+				continue;
+			}
+			Check(bursts[i].status == B_OK
+					&& bursts[i].result.completed == kIrqBurstFences, true,
+				"burst %d: %s, %" B_PRIu32 " of %" B_PRIu32 " completed, "
+				"latency min %" B_PRIu64 " / avg %" B_PRIu64 " / max %" B_PRIu64
+				" us", i + 1, strerror(bursts[i].status),
+				bursts[i].result.completed, kIrqBurstFences,
+				bursts[i].result.latency_min_us,
+				bursts[i].result.latency_avg_us,
+				bursts[i].result.latency_max_us);
+		}
+		Log("burst: %" B_PRId64 " ms for both", (system_time() - start) / 1000);
+
+		snooze(100000);
+		radeon_gpu_debug_irq_test burstEnd;
+		if (irq_stats(fd, "after the burst", burstEnd)) {
+			uint64 eop = burstEnd.eop_interrupts - burstStart.eop_interrupts;
+			Check(eop + kIrqEopSlack >= 2 * kIrqBurstFences, true,
+				"burst: %" B_PRIu64 " new EOP entries for %" B_PRIu32
+				" fences (at least %" B_PRIu64 ")", eop, 2 * kIrqBurstFences,
+				2 * kIrqBurstFences - kIrqEopSlack);
+			check_irq_clean("after the burst", base, burstEnd);
+		}
+	}
+	close(fd);
+
+	Log("%d checks, %d failed", sChecks, sFailed);
+	return sFailed == 0 ? 0 : 1;
+}
+
+
 int
 main(int argc, char** argv)
 {
 	if (argc == 2 && strcmp(argv[1], "--gfx") == 0)
 		return test_gfx();
+	if (argc == 2 && strcmp(argv[1], "--irq") == 0)
+		return test_irq();
 	if (argc != 1) {
-		fprintf(stderr, "usage: %s [--gfx]\n", argv[0]);
+		fprintf(stderr, "usage: %s [--gfx | --irq]\n", argv[0]);
 		return 1;
 	}
 
