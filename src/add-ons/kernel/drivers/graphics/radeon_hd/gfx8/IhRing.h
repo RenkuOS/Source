@@ -48,12 +48,22 @@ public:
 		// The last vector counted as unknown, to tell a flood's source.
 		uint32		lastUnknownSource;
 		uint32		lastUnknownSrcData;
+		// CP privileged register (184) and instruction (185) faults, and
+		// the last one's vector fields (ring_id: me, pipe, queue).
+		uint64		privRegFaults;
+		uint64		privInstrFaults;
+		uint32		lastPrivSource;
+		uint32		lastPrivSrcData;
+		uint32		lastPrivRingId;
 	};
 
 	// Runs in interrupt context, once per end-of-pipe vector of gfx ring 0:
 	// it must not block, allocate or take a mutex (a spinlock or a
 	// ConditionVariable::NotifyAll() is fine).
 	typedef void (*EopHook)(void* cookie);
+	// The same, once per privileged register (184) or instruction (185)
+	// fault vector of the CP; `source` is the vector's source ID.
+	typedef void (*FaultHook)(void* cookie, uint32 source);
 
 	explicit					IhRing(Gpu& gpu);
 								~IhRing();
@@ -74,6 +84,8 @@ public:
 
 	// Call while stopped (before Start()); a NULL hook only counts.
 			void				SetEopHook(EopHook hook, void* cookie);
+	// Call while stopped (before Start()); a NULL hook only counts.
+			void				SetFaultHook(FaultHook hook, void* cookie);
 
 	// A snapshot; the counters may be mid-update.
 			void				GetStats(Stats& stats) const;
@@ -104,6 +116,8 @@ private:
 			bool				fFaultSeen;	// in this pass
 			EopHook				fEopHook;
 			void*				fEopCookie;
+			FaultHook			fFaultHook;
+			void*				fFaultCookie;
 			Stats				fStats;
 };
 

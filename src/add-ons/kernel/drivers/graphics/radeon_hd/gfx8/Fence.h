@@ -36,6 +36,8 @@ public:
 	// For IhRing::SetEopHook(): runs in interrupt context, wakes every
 	// waiter.
 	static	void				EopHook(void* cookie);
+	// Wakes every waiter (they re-check); safe in interrupt context.
+			void				NotifyAll() { fCondition.NotifyAll(); }
 
 	static	bool				HasPassed(uint32 signalled, uint32 sequence)
 									{ return (int32)(signalled - sequence)
@@ -48,9 +50,12 @@ public:
 
 	// Waits until `sequence` is signalled or `timeout` (microseconds)
 	// passes; returns B_OK or B_TIMED_OUT, and optionally how long it
-	// waited. Not from interrupt context.
+	// waited. With `abort`, it also returns B_INTERRUPTED once *abort is
+	// not 0 (checked after every wake; set it, then NotifyAll()). Not from
+	// interrupt context.
 			status_t			Wait(uint32 sequence, bigtime_t timeout,
-									bigtime_t* _waited = NULL);
+									bigtime_t* _waited = NULL,
+									int32* abort = NULL);
 
 private:
 			Gpu&				fGpu;

@@ -42,8 +42,10 @@ void invalidate_hdp(Gpu& gpu);
 // Logs the CP, RLC and VM state that explains a stuck ring.
 void dump_state(Gpu& gpu, Ring& ring, const char* why);
 
-// Waits until `count` dwords (plus the commit padding) fit in the ring.
-status_t ring_alloc(Gpu& gpu, Ring& ring, uint32 count);
+// Waits until `count` dwords (plus the commit padding) fit in the ring, at
+// most `timeout`; B_TIMED_OUT after it.
+status_t ring_alloc(Gpu& gpu, Ring& ring, uint32 count,
+	bigtime_t timeout = 1000000);
 
 // Pads the ring with NOPs and hands the new wptr to the CP.
 void ring_commit(Gpu& gpu, Ring& ring);
@@ -59,6 +61,23 @@ status_t fence_and_wait(Gpu& gpu, Ring& ring, const char* what,
 // sequence number is written. Returns the sequence number.
 status_t submit_fence(Gpu& gpu, Ring& ring, bool interrupt,
 	uint32& _sequence);
+
+// Emits the next kernel fence (an end-of-pipe write of its sequence number
+// to the fence dword, with the cache flushes of fence_and_wait()), without
+// committing; with `interrupt`, the CP raises an EOP interrupt once it is
+// written. Updates Ring::emitted. Returns the sequence number (12 dwords).
+uint32 emit_ring_fence(Ring& ring, bool interrupt);
+
+// Emits gfx_v8_0_ring_emit_fence_gfx() with AMDGPU_FENCE_FLAG_64BIT and
+// without an interrupt: once everything before it has finished and the
+// caches are flushed, the 64-bit `value` is written to MC `address`
+// (8-aligned). Its workaround EOP first writes the low dword of value - 1
+// (12 dwords).
+void emit_user_fence(Ring& ring, uint64 address, uint64 value);
+
+// Emits gfx_v8_0_ring_emit_pipeline_sync(): the PFP waits until the last
+// fence emitted so far has signalled (7 dwords).
+void emit_pipeline_sync(Ring& ring);
 
 // Emits gfx_v8_0_ring_emit_vm_flush(): the PFP writes the page table base
 // of VM context `vmid` and invalidates its TLB entries, waits for that and
@@ -87,9 +106,15 @@ status_t submit_indirect_buffer(Gpu& gpu, Ring& ring, Gmc& gmc, uint32 vmid,
 // The write-back dword the fences write their sequence number to.
 volatile uint32* fence_address(Ring& ring);
 
-// Switches the CP's gfx ring EOP (TIME_STAMP) interrupt on, and every other
-// CP_INT_CNTL_RING0 source off; or switches it off.
+// Switches the CP's gfx ring EOP (TIME_STAMP) and privileged register and
+// instruction fault interrupts on, and every other CP_INT_CNTL_RING0 source
+// off; or switches these off.
 void enable_eop_interrupt(Gpu& gpu, bool enable);
+
+// gfx_v8_0_ring_soft_recovery(): asks the SQ to kill every wave of `vmid`
+// (SQ_CMD, broadcast, CHECK_VMID). Linux repeats it until the hung fence
+// signals or 10 ms pass.
+void kill_waves(Gpu& gpu, uint32 vmid);
 
 }	// namespace gfx8
 

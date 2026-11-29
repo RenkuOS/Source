@@ -51,7 +51,12 @@ struct Ring {
 	GpuMemory	writeBack;		// rptr write-back and fence dwords
 	GpuMemory	clearState;		// the RLC's clear state buffer
 	uint32		wptr;			// in dwords
-	uint32		fenceSequence;
+	uint32		fenceSequence;	// the last fence emitted, (uint32)emitted
+	int64		emitted;		// the same as a 64-bit count that never
+								// wraps nor restarts; changed with
+								// atomic_set64() under the engine lock,
+								// before the fence is committed, and read
+								// with atomic_get64() without it
 };
 
 // Golden registers for Stoney, then RLC start and CP gfx ring 0. Allocates
