@@ -2807,6 +2807,7 @@ enum {
 	kCsSlotFreed,			// test 6's target
 	kCsSlotCopySource,		// test 7
 	kCsSlotCopyDestination,
+	kCsSlotUnmap,			// test 6b
 	kCsSlotUnmapped = 20
 };
 
@@ -2815,6 +2816,8 @@ static const uint32 kCsIbAlign = 8;
 // Dword offsets in the IB BOs (dwords 0-7999: tests 1-4)
 static const uint32 kCsWaitIb = 0x2000;
 static const uint32 kCsFreeIb = 0x2100;
+static const uint32 kCsUnmapIb = 0x2140;
+static const uint32 kCsRemapIb = 0x2180;
 static const uint32 kCsPrivilegedIb = 0x2200;
 static const uint32 kCsNopIb = 0x3c00;
 static const uint32 kCsWaitIndex = 0x3000;
@@ -2823,6 +2826,9 @@ static const bigtime_t kCsWait = 2000000;
 static const bigtime_t kCsLongWait = 10000000;
 	// longer than the hang timeout: what a test waits at most
 static const bigtime_t kCsHangLimit = RADEON_GPU_HANG_TIMEOUT_US + 1500000;
+static const bigtime_t kCsQuick = 50000;
+	// what BO_FREE and VA_UNMAP of busy memory may take
+static const uint64 kCsFreedSize = 64 * kKilobyte;
 static const int kCsPipelined = 1000;
 static const int kCsInterleaved = 100;
 static const int kCsCopies = 200;
@@ -2840,16 +2846,6 @@ struct CsClient {
 	Bo	poll;
 	Bo	fence;		// VRAM: the user fence at offset 0
 };
-
-// What test 6's thread does and reports.
-struct CsFree {
-	int				fd;
-	uint32			handle;
-	status_t		status;
-	bigtime_t		end;
-	volatile bool	done;
-};
-
 
 static int sSkipped;
 static int sBusyRetries;
@@ -3354,31 +3350,91 @@ test_cs_busy(CsClient& client)
 }
 
 
+// What a test 6b thread does (after `delay`) and reports.
+struct CsThread {
+	CsClient*		client;
+	bool			release;	// else VA_MAP of `handle` at `va`
+	uint32			handle;
+	uint64			va;
+	bigtime_t		delay;
+	status_t		status;
+	bigtime_t		end;		// when it returned (or released)
+	volatile bool	done;
+};
+
+
 static status_t
-cs_free_thread(void* data)
+cs_thread(void* data)
 {
-	CsFree* request = (CsFree*)data;
-	request->status = bo_free_raw(request->fd, request->handle);
-	request->end = system_time();
+	CsThread* request = (CsThread*)data;
+	snooze(request->delay);
+	if (request->release) {
+		request->end = system_time();
+		release_poll(*request->client);
+		request->status = B_OK;
+	} else {
+		request->status = va_map(request->client->fd, request->handle,
+			kVaReadWrite, request->va, 0, kPageSize);
+		request->end = system_time();
+	}
 	request->done = true;
 	return request->status;
+}
+
+
+// Starts a test 6b thread; the request must outlive it (static), since a
+// thread blocked in the kernel cannot be stopped.
+static thread_id
+start_cs_thread(CsThread& request, const char* what)
+{
+	request.status = B_ERROR;
+	request.end = 0;
+	request.done = false;
+	thread_id thread = spawn_thread(cs_thread, "cs test", B_NORMAL_PRIORITY,
+		&request);
+	if (Check(thread >= 0, false, "%s: spawn_thread: %s", what,
+			strerror(thread)))
+		resume_thread(thread);
+	return thread;
+}
+
+
+// Waits (bounded) for a test 6b thread; false if it is still blocked.
+static bool
+join_cs_thread(thread_id thread, const char* what)
+{
+	if (thread < 0)
+		return false;
+	status_t result;
+	status_t status = wait_for_thread_etc(thread, B_RELATIVE_TIMEOUT,
+		kCsLongWait, &result);
+	return Check(status == B_OK, false, "%s: still blocked after %" B_PRId64
+		" s", what, kCsLongWait / 1000000);
 }
 
 
 static void
 test_cs_free_busy(CsClient& client)
 {
-	Step("6: BO_FREE of a busy IB's target from a second thread");
+	Step("6: BO_FREE of a busy IB's target returns at once");
+	radeon_gpu_debug_stats base;
+	if (get_stats(client.fd, base) != B_OK)
+		return;
+
+	// VRAM, so that DEBUG_STATS shows when its memory is released.
 	Bo freed;
-	if (!bo_create(client.fd, kPageSize, 0, RADEON_GPU_DOMAIN_GTT, freed, "6")
+	if (!bo_create(client.fd, kCsFreedSize, 0, RADEON_GPU_DOMAIN_VRAM, freed,
+			"6")
 		|| !bo_map_cpu(client.fd, freed, "6")) {
 		bo_free(client.fd, freed, "6");
 		return;
 	}
+	radeon_gpu_debug_stats created;
 	status_t status = va_map(client.fd, freed.handle, kVaReadWrite,
-		va_slot(kCsSlotFreed), 0, kPageSize);
+		va_slot(kCsSlotFreed), 0, freed.size);
 	uint64 sequence;
 	if (!Check(status == B_OK, false, "6: VA_MAP: %s", strerror(status))
+		|| get_stats(client.fd, created) != B_OK
 		|| !submit_waiting_ib(client, kCsFreeIb, va_slot(kCsSlotFreed),
 			pattern(6, 0), sequence, "6")) {
 		bo_free(client.fd, freed, "6");
@@ -3390,45 +3446,172 @@ test_cs_free_busy(CsClient& client)
 	Check(status == B_OK && wait.busy == 1, true, "6: the IB waits: %s, busy %"
 		B_PRIu32, strerror(status), wait.busy);
 
-	// The thread may outlive this function if BO_FREE never returns.
-	static CsFree sFree;
-	sFree.fd = client.fd;
-	sFree.handle = freed.handle;
-	sFree.status = B_ERROR;
-	sFree.end = 0;
-	sFree.done = false;
-	thread_id thread = spawn_thread(cs_free_thread, "cs bo_free",
-		B_NORMAL_PRIORITY, &sFree);
-	if (!Check(thread >= 0, false, "6: spawn_thread: %s", strerror(thread))) {
-		release_poll(client);
-		cs_wait(client.fd, sequence, kCsWait, wait);
-		bo_free(client.fd, freed, "6");
+	bigtime_t start = system_time();
+	status = bo_free_raw(client.fd, freed.handle);
+	bigtime_t elapsed = system_time() - start;
+	uint32 handle = freed.handle;
+	area_id area = freed.area;
+	freed.handle = 0;
+	Check(status == B_OK && elapsed < kCsQuick, true, "6: BO_FREE while the "
+		"IB waits: %s after %" B_PRId64 " us (limit %" B_PRId64 ")",
+		strerror(status), elapsed, kCsQuick);
+
+	radeon_gpu_bo_map_cpu map;
+	status = bo_map_cpu_raw(client.fd, handle, map);
+	Check(status != B_OK, true, "6: BO_MAP_CPU of the freed handle at once: "
+		"%s", strerror(status));
+	status = bo_free_raw(client.fd, handle);
+	Check(status != B_OK, true, "6: BO_FREE of it again: %s",
+		strerror(status));
+	area_info info;
+	Check(get_area_info(area, &info) != B_OK, true, "6: its area is gone at "
+		"once");
+	radeon_gpu_debug_stats stats;
+	if (get_stats(client.fd, stats) == B_OK) {
+		Check(stats.free_bytes == created.free_bytes
+				&& stats.allocations == created.allocations, true,
+			"6: its memory stays allocated while the IB waits (free %"
+			B_PRIu64 " KB, %" B_PRIu32 " allocations; with it %" B_PRIu64
+			" KB, %" B_PRIu32 ")", stats.free_bytes / kKilobyte,
+			stats.allocations, created.free_bytes / kKilobyte,
+			created.allocations);
+	}
+
+	release_poll(client);
+	status = cs_wait(client.fd, sequence, kCsWait, wait);
+	Check(status == B_OK && wait.busy == 0 && wait.client_state == 0, true,
+		"6: released: WAIT %s, busy %" B_PRIu32 ", state %s",
+		strerror(status), wait.busy, state_name(wait.client_state));
+	// The next ioctl, this one, releases the BO's memory. The page table
+	// its VA_MAP may have added stays (tables are kept), so compare with
+	// the state while it existed, not with the one before it was made.
+	if (get_stats(client.fd, stats) == B_OK) {
+		Check(stats.free_bytes == created.free_bytes + freed.size
+				&& stats.allocations == created.allocations - 1, true,
+			"6: then released: free %" B_PRIu64 " KB, %" B_PRIu32
+			" allocations (with the BO: %" B_PRIu64 " KB, %" B_PRIu32
+			"; the BO %" B_PRIu64 " KB; before it: %" B_PRIu64 " KB)",
+			stats.free_bytes / kKilobyte, stats.allocations,
+			created.free_bytes / kKilobyte, created.allocations,
+			freed.size / kKilobyte, base.free_bytes / kKilobyte);
+	}
+	status = cs_submit(client.fd, cs_va(kCsSlotIbVram, kCsNopIb),
+		kCsIbAlign, handle, sequence);
+	Check(status != B_OK, true, "6: the freed handle as user fence: %s",
+		strerror(status));
+}
+
+
+static void
+test_cs_unmap_busy(CsClient& client)
+{
+	Step("6b: VA_UNMAP of a busy IB's target, mapping and submitting after");
+	Bo first;
+	Bo second;
+	if (!bo_create(client.fd, kPageSize, 0, RADEON_GPU_DOMAIN_GTT, first,
+			"6b")
+		|| !bo_map_cpu(client.fd, first, "6b")
+		|| !bo_create(client.fd, kPageSize, 0, RADEON_GPU_DOMAIN_GTT, second,
+			"6b")
+		|| !bo_map_cpu(client.fd, second, "6b")) {
+		bo_free(client.fd, first, "6b");
+		bo_free(client.fd, second, "6b");
 		return;
 	}
-	resume_thread(thread);
-	snooze(300000);
-	Check(!sFree.done, true, "6: BO_FREE blocks while the IB waits (%s after "
-		"300 ms)", sFree.done ? "returned" : "still blocked");
-
-	bigtime_t release = system_time();
-	release_poll(client);
-	status_t result;
-	status = wait_for_thread_etc(thread, B_RELATIVE_TIMEOUT, kCsLongWait,
-		&result);
-	freed.handle = 0;
-	if (!Check(status == B_OK, true, "6: BO_FREE returned after the release "
-			"(%s)", status == B_OK ? "yes" : "still blocked after 10 s"))
+	uint64 va = va_slot(kCsSlotUnmap);
+	uint32 value = pattern(6, 1);
+	first.cpu[0] = kBoPoison;
+	second.cpu[0] = kBoPoison;
+	status_t status = va_map(client.fd, first.handle, kVaReadWrite, va, 0,
+		kPageSize);
+	uint64 sequence;
+	if (!Check(status == B_OK, false, "6b: VA_MAP: %s", strerror(status))
+		|| !submit_waiting_ib(client, kCsUnmapIb, va, value, sequence,
+			"6b")) {
+		bo_free(client.fd, first, "6b");
+		bo_free(client.fd, second, "6b");
 		return;
-	Check(sFree.status == B_OK && sFree.end >= release, true, "6: BO_FREE: %s,"
-		" returned %" B_PRId64 " us after the release", strerror(sFree.status),
-		sFree.end - release);
+	}
+
+	radeon_gpu_wait wait;
 	status = cs_wait(client.fd, sequence, 0, wait);
-	Check(status == B_OK && wait.busy == 0, true, "6: the IB had finished "
-		"when BO_FREE returned: %s, busy %" B_PRIu32, strerror(status),
-		wait.busy);
-	area_info info;
-	Check(get_area_info(freed.area, &info) != B_OK, true, "6: the freed BO's "
-		"area is gone");
+	Check(status == B_OK && wait.busy == 1, true, "6b: the IB waits: %s, "
+		"busy %" B_PRIu32, strerror(status), wait.busy);
+
+	bigtime_t start = system_time();
+	status = va_unmap(client.fd, va, kPageSize);
+	bigtime_t elapsed = system_time() - start;
+	Check(status == B_OK && elapsed < kCsQuick, true, "6b: VA_UNMAP while "
+		"the IB waits: %s after %" B_PRId64 " us", strerror(status), elapsed);
+
+	radeon_gpu_debug_copy_test copy;
+	start = system_time();
+	status = copy_test(client.fd, va, va_slot(kCsSlotTarget), kPageSize,
+		copy);
+	elapsed = system_time() - start;
+	Check(status == B_BAD_ADDRESS && elapsed < kCsQuick, true, "6b: COPY_TEST"
+		" from the unmapped range: %s after %" B_PRId64 " us",
+		strerror(status), elapsed);
+
+	// VA_MAP over the dying range waits for the IB; so does any CS_SUBMIT.
+	static CsThread sMap;
+	sMap.client = &client;
+	sMap.release = false;
+	sMap.handle = second.handle;
+	sMap.va = va;
+	sMap.delay = 0;
+	thread_id mapThread = start_cs_thread(sMap, "6b: VA_MAP");
+	snooze(300000);
+	Check(!sMap.done, true, "6b: VA_MAP of another BO there blocks while "
+		"the IB waits (%s after 300 ms: %s)",
+		sMap.done ? "returned" : "still blocked", strerror(sMap.status));
+
+	static CsThread sRelease;
+	sRelease.client = &client;
+	sRelease.release = true;
+	sRelease.delay = 300000;
+	thread_id releaseThread = start_cs_thread(sRelease, "6b: release");
+	if (releaseThread < 0)
+		release_poll(client);
+	uint64 next;
+	start = system_time();
+	status = cs_submit(client.fd, cs_va(kCsSlotIbVram, kCsNopIb), kCsIbAlign,
+		0, next);
+	bigtime_t end = system_time();
+	join_cs_thread(releaseThread, "6b: the releasing thread");
+	Check(status == B_OK && sRelease.done && end >= sRelease.end, true,
+		"6b: CS_SUBMIT right after the unmap: %s, returned %" B_PRId64
+		" us after the release (%" B_PRId64 " ms after the call)",
+		strerror(status), end - sRelease.end, (end - start) / 1000);
+	status = cs_wait(client.fd, sequence, 0, wait);
+	Check(status == B_OK && wait.busy == 0, true, "6b: so the IB had "
+		"finished: %s, busy %" B_PRIu32, strerror(status), wait.busy);
+	if (!join_cs_thread(mapThread, "6b: VA_MAP")) {
+		bo_free(client.fd, first, "6b");
+		return;
+	}
+	Check(sMap.status == B_OK && sMap.end >= sRelease.end, true, "6b: VA_MAP"
+		" then succeeded: %s, %" B_PRId64 " us after the release",
+		strerror(sMap.status), sMap.end - sRelease.end);
+	Check(first.cpu[0] == value, true, "6b: the IB's write reached the "
+		"unmapped BO through the PTEs kept for it (%#" B_PRIx32 ")",
+		first.cpu[0]);
+
+	if (sMap.status == B_OK) {
+		uint32 packets[8];
+		uint32 count = write_memory(packets, 0, va, pattern(6, 2));
+		count = put_ib(client.ibVram, kCsRemapIb, packets, count);
+		status = cs_submit(client.fd, cs_va(kCsSlotIbVram, kCsRemapIb), count,
+			0, next);
+		if (status == B_OK)
+			status = cs_wait(client.fd, next, kCsWait, wait);
+		Check(status == B_OK && wait.busy == 0 && second.cpu[0] == pattern(6, 2)
+				&& first.cpu[0] == value, true, "6b: a write to the VA now "
+			"reaches the new BO (%#" B_PRIx32 ") and not the old (%#" B_PRIx32
+			"): %s", second.cpu[0], first.cpu[0], strerror(status));
+	}
+	bo_free(client.fd, first, "6b");
+	bo_free(client.fd, second, "6b");
 }
 
 
@@ -3798,6 +3981,8 @@ test_cs()
 	irq_step(client.fd, "5", haveIrq, irq);
 	test_cs_free_busy(client);
 	irq_step(client.fd, "6", haveIrq, irq);
+	test_cs_unmap_busy(client);
+	irq_step(client.fd, "6b", haveIrq, irq);
 	test_cs_close_busy(client, path);
 	irq_step(client.fd, "7", haveIrq, irq);
 	test_cs_rejects(client, path);
