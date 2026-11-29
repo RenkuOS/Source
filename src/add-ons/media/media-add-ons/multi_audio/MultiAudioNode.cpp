@@ -301,6 +301,8 @@ MultiAudioNode::MultiAudioNode(BMediaAddOn* addon, const char* name,
 	fThread(-1),
 	fDevice(device),
 	fWeb(NULL),
+	fBufferLabelsRate(0),
+	fBufferLabelsDefault(0),
 	fConfig()
 {
 	CALLED();
@@ -688,11 +690,13 @@ MultiAudioNode::RequestCompleted(const media_request_info& info)
 				cookie->oldBufferFrames);
 			if (_SetNodeBufferFrames(cookie->oldBufferFrames) == B_OK)
 				_RequestInputFormats(NULL, info.source);
+			_UpdateBufferFramesLabels();
 			return B_OK;
 		}
 
 		// TODO: If we have multiple connections, we should request to change
 		// the format back!
+		_UpdateBufferFramesLabels();
 	}
 
 	return B_OK;
@@ -1648,6 +1652,20 @@ MultiAudioNode::SetParameterValue(int32 id, bigtime_t performanceTime,
 	PRINT(("id: %" B_PRIi32 ", performance_time: %" B_PRIdBIGTIME
 		", size: %" B_PRIuSIZE "\n", id, performanceTime, size));
 
+	_SetParameterValue(id, value, size);
+
+	// A new rate, or a new buffer length, can change what the buffer size
+	// menu says.
+	if (id == PARAMETER_ID_INPUT_FREQUENCY
+		|| id == PARAMETER_ID_OUTPUT_FREQUENCY
+		|| id == PARAMETER_ID_BUFFER_FRAMES)
+		_UpdateBufferFramesLabels();
+}
+
+
+void
+MultiAudioNode::_SetParameterValue(int32 id, const void* value, size_t size)
+{
 	BParameter* parameter = NULL;
 	for (int32 i = 0; i < fWeb->CountParameters(); i++) {
 		parameter = fWeb->ParameterAt(i);
@@ -1839,24 +1857,30 @@ MultiAudioNode::MakeParameterWeb()
 		fDevice->MixControlInfo().control_count));
 
 	BParameterGroup* generalGroup = web->MakeGroup(B_TRANSLATE("General"));
+	// One group, not one per menu: the default media theme stacks a group's
+	// own parameters in a column but puts each sub-group in a column of its
+	// own, which made the buffer size a third column beside the frequencies
+	// and the window too narrow for its labels.
+	BParameterGroup* formatGroup = generalGroup->MakeGroup(
+		B_TRANSLATE("Format"));
 
 	const multi_description& description = fDevice->Description();
 
 	if ((description.output_rates & B_SR_SAME_AS_INPUT) != 0) {
-		_CreateFrequencyParameterGroup(generalGroup,
+		_CreateFrequencyParameter(formatGroup,
 			B_TRANSLATE("Input & Output"), PARAMETER_ID_INPUT_FREQUENCY,
 			description.input_rates);
 	} else {
-		_CreateFrequencyParameterGroup(generalGroup, B_TRANSLATE("Input"),
+		_CreateFrequencyParameter(formatGroup, B_TRANSLATE("Input"),
 			PARAMETER_ID_INPUT_FREQUENCY, description.input_rates);
-		_CreateFrequencyParameterGroup(generalGroup, B_TRANSLATE("Output"),
+		_CreateFrequencyParameter(formatGroup, B_TRANSLATE("Output"),
 			PARAMETER_ID_OUTPUT_FREQUENCY, description.output_rates);
 	}
 
 	// Without the parameter, a saved buffer length is not applied either
 	// (_ChangeBufferFrames()).
 	if (offers_buffer_frames(fDevice->Path()))
-		_CreateBufferFramesParameter(generalGroup);
+		_CreateBufferFramesParameter(formatGroup);
 
 	multi_mix_control* controls = fDevice->MixControlInfo().controls;
 
@@ -1980,10 +2004,9 @@ MultiAudioNode::_ProcessMux(BDiscreteParameter* parameter, int32 index)
 
 
 void
-MultiAudioNode::_CreateFrequencyParameterGroup(BParameterGroup* parentGroup,
+MultiAudioNode::_CreateFrequencyParameter(BParameterGroup* group,
 	const char* name, int32 parameterID, uint32 rateMask)
 {
-	BParameterGroup* group = parentGroup->MakeGroup(name);
 	BDiscreteParameter* frequencyParam = group->MakeDiscreteParameter(
 		parameterID, B_MEDIA_NO_TYPE,
 		BString(name) << B_TRANSLATE(" frequency:"),
@@ -2000,20 +2023,58 @@ MultiAudioNode::_CreateFrequencyParameterGroup(BParameterGroup* parentGroup,
 
 
 void
-MultiAudioNode::_CreateBufferFramesParameter(BParameterGroup* parentGroup)
+MultiAudioNode::_CreateBufferFramesParameter(BParameterGroup* group)
 {
-	BParameterGroup* group = parentGroup->MakeGroup(B_TRANSLATE("Buffer"));
 	BDiscreteParameter* parameter = group->MakeDiscreteParameter(
 		PARAMETER_ID_BUFFER_FRAMES, B_MEDIA_NO_TYPE,
 		B_TRANSLATE("Buffer size:"), B_GENERIC);
 
-	parameter->AddItem(0, B_TRANSLATE("Driver default"));
+	// Each length with how long it lasts at the output rate: the same frame
+	// count is 2.7 ms at 96 kHz and 5.8 ms at 44.1 kHz. That is the length
+	// of one buffer, not the latency, which depends on the driver and the
+	// device as well (docs/LATENCY.md measures it).
+	fBufferLabelsRate = fDevice->FormatInfo().output.rate;
+	fBufferLabelsDefault = fDevice->DefaultBufferFrames();
+	float rate = MultiAudio::convert_to_sample_rate(fBufferLabelsRate);
+
+	BString name;
+	if (fBufferLabelsDefault != 0 && rate > 0) {
+		name.SetToFormat(B_TRANSLATE("Driver default (%" B_PRIu32
+				" frames, %.1f ms)"), fBufferLabelsDefault,
+			fBufferLabelsDefault * 1000.0 / rate);
+	} else
+		name = B_TRANSLATE("Driver default");
+	parameter->AddItem(0, name);
 	for (size_t i = 0; i < B_COUNT_OF(kBufferFrameChoices); i++) {
-		BString name;
-		name.SetToFormat(B_TRANSLATE("%" B_PRIu32 " frames"),
-			kBufferFrameChoices[i]);
+		if (rate > 0) {
+			name.SetToFormat(B_TRANSLATE("%" B_PRIu32 " frames (%.1f ms)"),
+				kBufferFrameChoices[i],
+				kBufferFrameChoices[i] * 1000.0 / rate);
+		} else {
+			name.SetToFormat(B_TRANSLATE("%" B_PRIu32 " frames"),
+				kBufferFrameChoices[i]);
+		}
 		parameter->AddItem(kBufferFrameChoices[i], name);
 	}
+}
+
+
+/*!	Makes the parameter web again if the buffer size menu's labels are out
+	of date: the output rate changed, or the driver's default length became
+	known or changed with it. SetParameterWeb() deletes the old web and tells
+	watchers (Media preferences redraws on it).
+*/
+void
+MultiAudioNode::_UpdateBufferFramesLabels()
+{
+	if (fWeb == NULL || !offers_buffer_frames(fDevice->Path()))
+		return;
+	if (fDevice->FormatInfo().output.rate == fBufferLabelsRate
+		&& fDevice->DefaultBufferFrames() == fBufferLabelsDefault)
+		return;
+
+	fWeb = MakeParameterWeb();
+	SetParameterWeb(fWeb);
 }
 
 

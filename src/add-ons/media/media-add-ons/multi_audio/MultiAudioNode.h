@@ -263,13 +263,16 @@ private:
 									int32 index, int32& numParameters);
 			void 				_ProcessMux(BDiscreteParameter* parameter,
 									int32 index);
-			void				_CreateFrequencyParameterGroup(
-									BParameterGroup* parentGroup,
+			void				_CreateFrequencyParameter(
+									BParameterGroup* group,
 									const char* name, int32 parameterID,
 									uint32 rateMask);
 			void				_CreateBufferFramesParameter(
-									BParameterGroup* parentGroup);
+									BParameterGroup* group);
 			void				_ChangeBufferFrames(uint32 frames);
+			void				_SetParameterValue(int32 id,
+									const void* value, size_t size);
+			void				_UpdateBufferFramesLabels();
 			void				_RequestInputFormats(void* userData,
 									const media_source& except);
 
@@ -327,6 +330,10 @@ private:
 			thread_id			fThread;
 			MultiAudioDevice*	fDevice;
 			BParameterWeb*		fWeb;
+			// The output rate and the driver's default buffer length the
+			// buffer size menu was labelled for (_CreateBufferFramesParameter).
+			uint32				fBufferLabelsRate;
+			uint32				fBufferLabelsDefault;
 			BMessage			fConfig;
 				// the configuration this node was created with, kept up to
 				// date with every mix value set successfully; it stands in for
