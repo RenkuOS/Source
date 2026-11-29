@@ -109,6 +109,62 @@ public:
 	// and stops the RLC. The memory stays as it is.
 			void				Shutdown();
 
+	// --- Client address spaces (milestone 4a) ---------------------------
+	// The caller (the render node) holds the engine lock for all of these.
+	// Each client's GpuVm is built on GetGpu() with VaSize(), so that every
+	// context shares the one VA range Gmc allows.
+
+	// The first VMID clients get; VMID 1 stays with VmTest().
+	enum { kFirstClientVmid = 2 };
+
+	// The part of a client's address space it may map buffer objects into,
+	// [kClientVaStart, kClientVaEnd) (radeon_gpu_info::va_start/va_end).
+	// Below it, the first MB stays unmapped so that NULL-based accesses
+	// fault (Linux keeps 64 KB, AMDGPU_VA_RESERVED_BOTTOM). Above it, the
+	// top 2 MB (one page table) of VaSize() belong to the kernel: BindVm()
+	// maps the engine's copy IB page at kKernelVa there, since an IB runs
+	// in the VMID of its INDIRECT_BUFFER packet and must be mapped in it.
+	static const uint64			kClientVaStart = 1024 * 1024;
+	static const uint64			kKernelVaSize = 2 * 1024 * 1024;
+	static const uint64			kClientVaEnd
+									= GpuVm::kDefaultVaSize - kKernelVaSize;
+	static const uint64			kKernelVa = kClientVaEnd;
+
+			Gpu&				GetGpu() { return fGpu; }
+			uint64				VramSize() const { return fVramSize; }
+	// The VA size of every context, the test VM's included.
+	static	uint64				VaSize() { return GpuVm::kDefaultVaSize; }
+
+	// Brings the engine up as IrqTest() does if needed, maps the engine's
+	// copy IB page at kKernelVa in `vm` (read and execute; its page table
+	// comes from `vm`'s allocator), then reserves a free VMID
+	// (kFirstClientVmid-15) and points it at `vm`'s directory. `vm` must
+	// have been made with VaSize() and stay alive until UnbindVm(). B_BUSY
+	// if none is free, B_DEV_NOT_READY if the GMC or the IH isn't running
+	// or the engine is dead.
+			status_t			BindVm(GpuVm& vm, uint32& vmid);
+	// Points `vmid` back at the empty directory, invalidates its TLB and
+	// frees it. The caller makes sure the GPU no longer runs work for it.
+			void				UnbindVm(uint32 vmid);
+	// Invalidates `vmid`'s TLB after its page tables changed (a timeout of
+	// the ack is only logged). UnbindVm() and FlushVm() also work on a dead
+	// engine: they only touch the memory controller.
+			void				FlushVm(uint32 vmid);
+	// How many client VMIDs are free (0 once the engine is dead).
+			uint32				FreeVmids() const;
+
+	// Runs one IB in `vmid` (bound with BindVm()) that copies `size` bytes
+	// (a multiple of 4, at most kCopyTestMaxSize, the ranges not
+	// overlapping) from VA `src` to VA `dst` with CP DMA (DMA_DATA, in
+	// pieces of at most 1 MB), and waits for its fence by interrupt. The
+	// caller has checked the ranges are mapped. Brings the engine up again
+	// if someone else took it over. B_BAD_VALUE for bad arguments, B_ERROR
+	// if the copy raised a VM fault; a fence timeout makes the engine dead.
+	// The copy's writes are visible to the CPU when it returns B_OK.
+	static const uint64			kCopyTestMaxSize = 16 * 1024 * 1024;
+			status_t			CopyTest(uint32 vmid, uint64 src, uint64 dst,
+									uint64 size, bigtime_t& latency);
+
 			bool				IsRunning() const { return fRunning; }
 			bool				InterruptsRunning() const
 									{ return fIhRunning; }
@@ -127,6 +183,7 @@ private:
 	};
 
 			status_t			_Start(uint32& steps);
+			status_t			_BringUp(const char* what);
 			void				_InitGmc();
 			status_t			_SetUpVmTest();
 			status_t			_RunVmIb(const uint32* packets, uint32 count,
@@ -150,6 +207,9 @@ private:
 			status_t			fTestVmStatus;	// 1 until the first try
 			GpuMemory			fTestVram;
 			GpuMemory			fTestIb;
+			GpuMemory			fCopyIb;
+			uint32				fClientVmids;	// bit n: VMID n is bound
+			uint32				fFlushTimeouts;
 			area_id				fTestSystemArea;
 			volatile uint32*	fTestSystem;
 			phys_addr_t			fTestSystemPhys;
