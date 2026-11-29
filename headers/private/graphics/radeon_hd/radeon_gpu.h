@@ -100,7 +100,10 @@ struct radeon_gpu_debug_free {
 };
 
 
-// RADEON_GPU_DEBUG_STATS
+// RADEON_GPU_DEBUG_STATS: free_bytes, largest_free and allocations count
+// the memory of VRAM BOs that were freed (RADEON_GPU_BO_FREE) but whose
+// client's work has not finished yet as still in use, until the kernel
+// releases it.
 struct radeon_gpu_debug_stats {
 	uint64	managed_size;		// out: bytes the allocator manages
 	uint64	free_bytes;			// out
@@ -221,12 +224,15 @@ struct radeon_gpu_debug_vm_test {
 #define RADEON_GPU_BO_MAX_SIZE		(64 * 1024 * 1024)
 
 // The most GTT memory (locked system pages) one client may have; BO_CREATE
-// fails with B_NO_MEMORY beyond it.
+// fails with B_NO_MEMORY beyond it. Freed BOs count until their memory is
+// released (see RADEON_GPU_BO_FREE).
 #define RADEON_GPU_GTT_MAX_BYTES	(256 * 1024 * 1024)
 
 // RADEON_GPU_BO_CREATE: size is rounded up to 4 KB; alignment as for
 // RADEON_GPU_DEBUG_ALLOC (only applies to VRAM; GTT is page aligned). The
-// contents are zeroed.
+// contents are zeroed. If the memory is short while BOs the client freed
+// are still waiting for its work, it first waits for that work (up to the
+// hang timeout) and tries again.
 struct radeon_gpu_bo_create {
 	uint64	size;				// in
 	uint64	alignment;			// in
@@ -237,11 +243,17 @@ struct radeon_gpu_bo_create {
 	uint64	allocated_size;		// out: size after rounding
 };
 
-// RADEON_GPU_BO_FREE: unmaps the BO from the client's address space (all
-// its VA mappings) and from the team (its RADEON_GPU_BO_MAP_CPU area is
-// deleted), then frees it. First waits (up to the hang timeout) until the
-// client's last submission has finished; B_TIMED_OUT leaves the BO as it
-// was.
+// RADEON_GPU_BO_FREE: returns at once. The handle is invalid from then on,
+// the BO's VA mappings are gone (CS_SUBMIT and the copy test no longer
+// count them as mapped) and its RADEON_GPU_BO_MAP_CPU area is deleted. Its
+// PTEs and memory stay until the client's work submitted before the call
+// has finished, so that the GPU can still use it; then the kernel clears
+// the PTEs and releases the memory (also if the work hung and the engine
+// was stopped, except for a VRAM BO the stopped engine may still write a
+// user fence to: that stays allocated for the rest of the boot). Its VA
+// ranges can be mapped again once released (VA_MAP waits for that).
+// B_NO_MEMORY, leaving the BO as it was, only if the kernel cannot record
+// it.
 struct radeon_gpu_bo_free {
 	uint32	handle;				// in
 };
@@ -263,7 +275,10 @@ struct radeon_gpu_bo_map_cpu {
 // size non-zero, the range inside the BO and inside [va_start, va_end) of
 // radeon_gpu_info, and not overlap an existing mapping (B_BAD_VALUE /
 // B_BUSY for an overlap). A BO may be mapped several times. The TLB is
-// invalidated before the ioctl returns.
+// invalidated before the ioctl returns. A range that overlaps one still
+// waiting to be released after VA_UNMAP or BO_FREE is mapped once that has
+// happened: the call waits for the client's work submitted before the
+// unmap (up to the hang timeout; B_BUSY if it still hasn't finished).
 #define RADEON_GPU_VA_READ			0x1
 #define RADEON_GPU_VA_WRITE			0x2
 #define RADEON_GPU_VA_EXECUTE		0x4
@@ -276,8 +291,11 @@ struct radeon_gpu_va_map {
 };
 
 // RADEON_GPU_VA_UNMAP: removes the mapping that starts at `va` with exactly
-// `size` (B_ENTRY_NOT_FOUND otherwise), after waiting as BO_FREE does. Later accesses fault into the dummy
-// page; the TLB is invalidated before the ioctl returns.
+// `size` (B_ENTRY_NOT_FOUND otherwise) and returns at once: CS_SUBMIT and
+// the copy test no longer count it as mapped. Its PTEs stay until the
+// client's work submitted before the call has finished; then they are
+// cleared (later accesses fault into the dummy page) and the range can be
+// mapped again (VA_MAP waits for that).
 struct radeon_gpu_va_unmap {
 	uint64	va;					// in
 	uint64	size;				// in
@@ -312,9 +330,11 @@ struct radeon_gpu_debug_copy_test {
 // Sequence numbers are device-wide and 64-bit, never 0, increasing in
 // submission order; any client may wait for any of them.
 //
-// BO_FREE, VA_UNMAP and closing the descriptor first wait (up to the hang
-// timeout) until the client's last submission has finished, so that no
-// memory is freed while the GPU may still use it.
+// No memory is freed while the GPU may still use it. BO_FREE and VA_UNMAP
+// return at once, and the kernel keeps the PTEs and the memory until the
+// client's work submitted before them has finished. Closing the
+// descriptor first waits for all of the client's work (up to the hang
+// timeout).
 //
 // Hangs: a submission not finished after RADEON_GPU_HANG_TIMEOUT_US is a
 // hang, noticed by RADEON_GPU_WAIT, RADEON_GPU_CS_SUBMIT or a close. The
@@ -340,13 +360,17 @@ struct radeon_gpu_cs_ib {
 // RADEON_GPU_CS_SUBMIT: runs the IBs in order on gfx ring 0 in the client's
 // address space (B_NO_INIT before its first RADEON_GPU_VA_MAP). Returns once
 // the work is on the ring; `sequence` is signalled when all IBs have
-// finished and their writes are visible to the CPU. Optional user fence:
-// after the IBs the GPU writes the 64-bit sequence at `fence_offset` in
-// the BO `fence_handle`, which must be a VRAM BO (B_BAD_VALUE otherwise;
-// the ring cannot reach GTT); a signalled sequence implies the user fence
-// was written. B_DEV_NOT_READY once the engine is stopped (checked first),
-// B_NOT_ALLOWED once the client is guilty, B_BUSY if the ring stayed full
-// for the hang timeout while the GPU was still making progress (retry).
+// finished and their writes are visible to the CPU. If VA ranges unmapped
+// or freed (VA_UNMAP, BO_FREE) are still waiting for earlier work, it
+// first waits for that work (up to the hang timeout; B_BUSY, retry, if it
+// still hasn't finished), since the new work must not reach them.
+// Optional user fence: after the IBs the GPU writes the 64-bit sequence at
+// `fence_offset` in the BO `fence_handle`, which must be a VRAM BO
+// (B_BAD_VALUE otherwise; the ring cannot reach GTT); a signalled sequence
+// implies the user fence was written. B_DEV_NOT_READY once the engine is
+// stopped (checked first), B_NOT_ALLOWED once the client is guilty, B_BUSY
+// if the ring stayed full for the hang timeout while the GPU was still
+// making progress (retry).
 struct radeon_gpu_cs_submit {
 	uint64	ibs;				// in: user pointer to
 								// radeon_gpu_cs_ib[ib_count]

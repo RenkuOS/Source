@@ -1160,9 +1160,10 @@ Engine::_StopInterrupts()
 }
 
 
-/*!	Gives up on the engine until the next boot. If it was running, the CP
-	is halted and the RLC stopped (StopGfx()) after the state dump, so
-	that it no longer runs client work or touches memory. Every fence then reads as signalled: the
+/*!	Gives up on the engine until the next boot. The CP and the RLC are
+	left as they are after the state dump (halting a busy CP froze the
+	machine; a stuck CP touches no memory). Every fence then reads as
+	signalled: the
 	fence dword gets the last emitted sequence, and LastSignalled64()
 	returns LastSubmitted64() from now on; every waiter is woken.
 */
@@ -1179,12 +1180,14 @@ Engine::_Die(const char* why)
 	// touches no memory; the interrupts stay on, so the IH keeps draining.
 	fRunning = false;
 
+	// Dead first: a reader that sees the forced sequence must also see
+	// fDead, since the render node trusts no sequence signalled after it.
+	fDead = true;
+	__sync_synchronize();
 	if (fRing.writeBack.cpu != NULL) {
 		*fence_address(fRing) = fRing.fenceSequence;
 		flush_hdp(fGpu);
 	}
-	__sync_synchronize();
-	fDead = true;
 	atomic_add(&fResetCount, 1);
 	fFences.NotifyAll();
 }

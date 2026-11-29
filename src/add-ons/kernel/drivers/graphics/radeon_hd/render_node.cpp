@@ -19,6 +19,14 @@
 // (areas are created and deleted with at most the client's lock held).
 // Waits for submitted work (Engine::WaitSequence()) hold none of these: they
 // may take up to the hang timeout, and the engine recovers from a hang then.
+//
+// Freeing does not wait: RADEON_GPU_BO_FREE and RADEON_GPU_VA_UNMAP take
+// the BO or the mapping out of the client's view at once and leave what the
+// GPU may still reach (the PTEs, the memory) as zombies until the client's
+// work submitted before has signalled (see reap_zombies()).
+// No later work may reach them: RADEON_GPU_CS_SUBMIT first releases every
+// VA range zombie, waiting for it if needed, and RADEON_GPU_VA_MAP does not
+// map over one before it is released.
 
 
 #include "render_node.h"
@@ -92,6 +100,9 @@ struct radeon_engine {
 		// before the driver is unloaded
 		// holds a reference to the device (radeon_hd_acquire_device()), so
 		// that the register and frame buffer mappings it uses stay
+	int64			aliveSignalled;
+		// atomic: the last sequence seen signalled while the engine was
+		// alive (see alive_signalled())
 };
 
 
@@ -109,6 +120,22 @@ struct radeon_bo {
 	uint32			mappings;		// VA mappings of this BO
 	area_id			teamArea;		// RADEON_GPU_BO_MAP_CPU's, or -1
 	void*			teamAddress;
+	uint64			fenceSequence;
+		// the last RADEON_GPU_CS_SUBMIT that writes its user fence here, 0
+		// if none: the ring writes it by MC address, past any VMID
+};
+
+
+// Something the client freed that the GPU may still reach through work the
+// client submitted before: a VA range whose PTEs are still valid (va != 0;
+// client VAs start at Engine::kClientVaStart), or the memory of a BO
+// (va == 0; bo describes it, its mappings are range zombies of their own).
+// Released once `sequence` has signalled (reap_zombies()).
+struct radeon_zombie {
+	uint64			sequence;		// client->lastSubmitted when freed
+	uint64			va;
+	uint64			size;			// of the range
+	radeon_bo		bo;				// for memory
 };
 
 
@@ -146,7 +173,8 @@ struct radeon_client {
 	uint32			boCount;
 	uint32			boCapacity;
 	uint64			gttBytes;
-		// of its GTT BOs, at most RADEON_GPU_GTT_MAX_BYTES
+		// of its GTT BOs, at most RADEON_GPU_GTT_MAX_BYTES; zombies count
+		// until their memory is freed
 	radeon_va_mapping* mappings;
 		// sorted by va, none overlapping
 	uint32			mappingCount;
@@ -162,6 +190,15 @@ struct radeon_client {
 		// may reach (see wait_client_idle())
 	uint32			resetCountAtOpen;
 		// Engine::ResetCount() when it was opened (0 without the engine)
+	radeon_zombie*	zombies;
+		// in the order they were freed, so by sequence
+	uint32			zombieCount;
+	uint32			zombieCapacity;
+	uint32			zombieRanges;
+		// how many of them are VA ranges; they count against kMaxMappings
+	bool			leaked;
+		// BO memory was given up (see reap_zombies()): the gpu, whose
+		// allocator it came from, must stay
 };
 
 
@@ -396,12 +433,14 @@ next_handle(radeon_client* client)
 
 template<typename Type>
 static status_t
-reserve_slot(Type*& array, uint32 count, uint32& capacity)
+reserve_slots(Type*& array, uint32 needed, uint32& capacity)
 {
-	if (count < capacity)
+	if (needed <= capacity)
 		return B_OK;
 
-	uint32 newCapacity = capacity == 0 ? 16 : capacity * 2;
+	uint32 newCapacity = capacity == 0 ? 16 : capacity;
+	while (newCapacity < needed)
+		newCapacity *= 2;
 	Type* newArray = (Type*)realloc(array, newCapacity * sizeof(Type));
 	if (newArray == NULL)
 		return B_NO_MEMORY;
@@ -409,6 +448,14 @@ reserve_slot(Type*& array, uint32 count, uint32& capacity)
 	array = newArray;
 	capacity = newCapacity;
 	return B_OK;
+}
+
+
+template<typename Type>
+static status_t
+reserve_slot(Type*& array, uint32 count, uint32& capacity)
+{
+	return reserve_slots(array, count + 1, capacity);
 }
 
 
@@ -480,6 +527,7 @@ lock_engine(radeon_client* client, radeon_engine*& _engine)
 		if (info.engine != NULL) {
 			mutex_init(&info.engine->lock, "radeon_hd engine");
 			info.engine->engine = NULL;
+			info.engine->aliveSignalled = 0;
 		}
 	}
 	radeon_engine* engine = info.engine;
@@ -609,6 +657,80 @@ wait_client_idle(radeon_client* client)
 		}
 		mutex_lock(&client->lock);
 	}
+}
+
+
+/*!	Waits until `sequence` has signalled, bounded as wait_client_idle()
+	waits (B_TIMED_OUT after that). Called with client->lock held and
+	returns with it held, but releases it while waiting.
+*/
+static status_t
+wait_for_sequence(radeon_client* client, uint64 sequence)
+{
+	bigtime_t deadline = system_time() + RADEON_GPU_HANG_TIMEOUT_US
+		+ kIdleWaitMargin;
+
+	while (true) {
+		radeon_engine* engine = existing_engine(client);
+		if (engine == NULL)
+			return sequence == 0 ? B_OK : B_ERROR;
+
+		// Lock-free.
+		uint64 signalled = engine->engine->LastSignalled64();
+		if (signalled >= sequence)
+			return B_OK;
+		if (system_time() >= deadline) {
+			LOG("team %" B_PRId32 ": sequence %" B_PRIu64 " still not "
+				"signalled (last %" B_PRIu64 ") after the hang timeout\n",
+				client->team, sequence, signalled);
+			return B_TIMED_OUT;
+		}
+
+		mutex_unlock(&client->lock);
+		status_t status = engine->engine->WaitSequence(sequence, deadline);
+		if (status != B_OK && status != B_TIMED_OUT)
+			snooze(1000);
+		mutex_lock(&client->lock);
+	}
+}
+
+
+/*!	The last sequence known to have signalled while the engine was alive:
+	memory that work up to it reached may be freed. Sets `dead`.
+	Lock-free; may be called with any of the locks held.
+
+	Once the engine is dead, LastSignalled64() reports every sequence as
+	signalled (_Die() force-signals them so that waiters wake), but the CP
+	is left where it got stuck, mid-IB, and the rest of its ring (each
+	submission's user fence write, by MC address) is still ahead of it.
+	So a dead engine's word is not taken: only what was seen signalled
+	before it died counts. The engine is re-checked after reading the
+	sequence, so that a value read while _Die() runs is not taken either;
+	that needs _Die() to set fDead before it writes the forced sequence
+	(see the report of milestone 4c; otherwise a reader could, for a few
+	instructions, read the forced value with fDead still false).
+*/
+static uint64
+alive_signalled(radeon_engine* engine, bool& dead)
+{
+	gfx8::Engine* gfxEngine = engine->engine;
+	dead = gfxEngine->IsDead();
+	if (!dead) {
+		// LastSignalled64() ends with a memory barrier.
+		int64 signalled = (int64)gfxEngine->LastSignalled64();
+		dead = gfxEngine->IsDead();
+		if (!dead) {
+			int64 old = atomic_get64(&engine->aliveSignalled);
+			while (signalled > old) {
+				int64 previous = atomic_test_and_set64(
+					&engine->aliveSignalled, signalled, old);
+				if (previous == old)
+					break;
+				old = previous;
+			}
+		}
+	}
+	return (uint64)atomic_get64(&engine->aliveSignalled);
 }
 
 
@@ -744,37 +866,6 @@ map_bo_range(radeon_client* client, const radeon_bo& bo, uint64 va,
 }
 
 
-/*!	Removes every VA mapping of BO `handle` from the GPU and the table.
-	Can only fail if the engine object is missing, which it is not while
-	the client has a GpuVm (and without one there are no mappings).
-*/
-static status_t
-unmap_bo(radeon_client* client, radeon_bo& bo)
-{
-	if (bo.mappings == 0)
-		return B_OK;
-	if (client->vm == NULL)
-		return B_ERROR;
-
-	radeon_engine* engine;
-	status_t status = lock_engine(client, engine);
-	if (status != B_OK)
-		return status;
-
-	for (int32 i = client->mappingCount - 1; i >= 0; i--) {
-		radeon_va_mapping& mapping = client->mappings[i];
-		if (mapping.handle != bo.handle)
-			continue;
-		client->vm->Unmap(mapping.va, mapping.size);
-		remove_mapping(client, i);
-	}
-	engine->engine->FlushVm(client->vmid);
-
-	mutex_unlock(&engine->lock);
-	return B_OK;
-}
-
-
 /*!	Deletes the BO's area in the client's team, if it still exists there
 	(the team may be gone, or have exec()ed, taking its areas with it).
 */
@@ -789,14 +880,13 @@ unmap_bo_cpu(radeon_client* client, radeon_bo& bo)
 }
 
 
-/*!	Frees a BO that has no VA mappings left. */
+/*!	Returns a BO's memory: to the allocator (VRAM), or to the system (GTT).
+	The GPU must no longer reach it.
+*/
 static void
-free_bo(radeon_client* client, uint32 index)
+free_bo_memory(radeon_client* client, const radeon_bo& bo)
 {
 	radeon_gpu* gpu = client->gpu;
-	radeon_bo bo = client->bos[index];
-
-	unmap_bo_cpu(client, bo);
 
 	if (bo.domain == RADEON_GPU_DOMAIN_VRAM) {
 		mutex_lock(&gpu->lock);
@@ -812,8 +902,224 @@ free_bo(radeon_client* client, uint32 index)
 		free(bo.runs);
 		client->gttBytes -= bo.size;
 	}
+}
 
+
+/*!	Gives up a BO's memory that a stuck CP may still write a user fence to
+	(see reap_zombies()): it stays allocated (and counted) for the rest of
+	the boot, and so does the gpu whose allocator it came from.
+*/
+static void
+leak_bo_memory(radeon_client* client, const radeon_bo& bo)
+{
+	LOG("team %" B_PRId32 ": BO %" B_PRIu32 " (%#" B_PRIx64 " bytes) is "
+		"leaked: the dead engine may still write sequence %" B_PRIu64 " to "
+		"it\n", client->team, bo.handle, bo.size, bo.fenceSequence);
+	client->leaked = true;
+}
+
+
+/*!	Frees a BO that has no VA mappings left, at once: the GPU must no
+	longer reach it.
+*/
+static void
+free_bo(radeon_client* client, uint32 index)
+{
+	radeon_bo bo = client->bos[index];
+	unmap_bo_cpu(client, bo);
+	free_bo_memory(client, bo);
 	client->bos[index] = client->bos[--client->boCount];
+}
+
+
+/*!	Index of a VA range zombie that overlaps [va, va + size), or -1. A
+	linear search: zombies are usually few, since every ioctl reaps them.
+*/
+static int32
+find_zombie_range(const radeon_client* client, uint64 va, uint64 size)
+{
+	if (client->zombieRanges == 0)
+		return -1;
+	for (uint32 i = 0; i < client->zombieCount; i++) {
+		const radeon_zombie& zombie = client->zombies[i];
+		if (zombie.va != 0 && zombie.va < va + size
+			&& va < zombie.va + zombie.size)
+			return i;
+	}
+	return -1;
+}
+
+
+/*!	Whether the client has BO memory of `domain` waiting to be freed;
+	`sequence` is then the last of their sequences.
+*/
+static bool
+newest_memory_zombie(const radeon_client* client, uint32 domain,
+	uint64& sequence)
+{
+	for (int32 i = client->zombieCount - 1; i >= 0; i--) {
+		const radeon_zombie& zombie = client->zombies[i];
+		if (zombie.va == 0 && zombie.bo.domain == domain) {
+			sequence = zombie.sequence;
+			return true;
+		}
+	}
+	return false;
+}
+
+
+/*!	The sequence of the client's last VA range zombie (it has one). */
+static uint64
+newest_range_zombie(const radeon_client* client)
+{
+	for (int32 i = client->zombieCount - 1; i >= 0; i--) {
+		if (client->zombies[i].va != 0)
+			return client->zombies[i].sequence;
+	}
+	return 0;
+}
+
+
+static uint64
+oldest_range_zombie(const radeon_client* client)
+{
+	for (uint32 i = 0; i < client->zombieCount; i++) {
+		if (client->zombies[i].va != 0)
+			return client->zombies[i].sequence;
+	}
+	return 0;
+}
+
+
+static void
+add_zombie_range(radeon_client* client, uint64 sequence, uint64 va,
+	uint64 size)
+{
+	radeon_zombie& zombie = client->zombies[client->zombieCount++];
+	memset(&zombie, 0, sizeof(zombie));
+	zombie.sequence = sequence;
+	zombie.va = va;
+	zombie.size = size;
+	client->zombieRanges++;
+}
+
+
+/*!	Releases the zombies the GPU can no longer reach, without waiting:
+	those whose sequence has signalled (a prefix of the list, which is in
+	sequence order), or all of them once the engine is dead. First the PTEs
+	of every released range are cleared, then the VMID's TLB is invalidated
+	once (with the engine lock held), then the memory is freed (with only
+	the client's lock held): a BO's ranges are always released together
+	with or before its memory, since their sequences are not later.
+
+	A dead engine: its CP is left stuck mid-IB, maybe on something that
+	could still change (a WAIT_REG_MEM on memory), so it must be assumed
+	that it may run on. Everything it reaches through the client's VMID,
+	the IB it is fetching included, goes through the PTEs: once they are
+	cleared and the TLB is invalidated (which only needs the memory
+	controller, so it works on a dead engine), it reads the dummy page
+	and its writes go there, so that memory may be freed. What it reaches
+	past the VMID is the user fence its ring writes after each submission,
+	by MC address: a VRAM BO named as fence by a submission that was not
+	seen signalled before the engine died (alive_signalled()) is leaked
+	instead, never freed. (GTT BOs cannot be fences; page tables stay with
+	the GpuVm until render_free() unbinds the VMID.)
+
+	Called with client->lock held. B_ERROR, leaving the zombies as they
+	are, if the engine cannot be locked (cannot happen: ranges exist only
+	with a GpuVm, and so the engine object).
+*/
+static status_t
+reap_zombies(radeon_client* client)
+{
+	if (client->zombieCount == 0)
+		return B_OK;
+
+	uint64 signalled = 0;
+	bool dead = false;
+	radeon_engine* engine = existing_engine(client);
+	if (engine != NULL)
+		signalled = alive_signalled(engine, dead);
+
+	uint32 count = 0;
+	uint32 ranges = 0;
+	while (count < client->zombieCount
+		&& (dead || client->zombies[count].sequence <= signalled)) {
+		if (client->zombies[count].va != 0)
+			ranges++;
+		count++;
+	}
+	if (count == 0)
+		return B_OK;
+
+	if (ranges > 0) {
+		if (client->vm == NULL || lock_engine(client, engine) != B_OK)
+			return B_ERROR;
+		for (uint32 i = 0; i < count; i++) {
+			const radeon_zombie& zombie = client->zombies[i];
+			if (zombie.va != 0)
+				client->vm->Unmap(zombie.va, zombie.size);
+		}
+		engine->engine->FlushVm(client->vmid);
+		mutex_unlock(&engine->lock);
+	}
+
+	for (uint32 i = 0; i < count; i++) {
+		const radeon_zombie& zombie = client->zombies[i];
+		if (zombie.va != 0)
+			continue;
+		// Only possible once dead: a fence's submission is never later
+		// than the zombie's sequence.
+		if (zombie.bo.fenceSequence > signalled)
+			leak_bo_memory(client, zombie.bo);
+		else
+			free_bo_memory(client, zombie.bo);
+	}
+
+	client->zombieRanges -= ranges;
+	client->zombieCount -= count;
+	memmove(client->zombies, client->zombies + count,
+		client->zombieCount * sizeof(radeon_zombie));
+	return B_OK;
+}
+
+
+/*!	Takes BO `index` out of the client's view at once (its handle, its VA
+	mappings, its area in the team) and leaves its PTEs and memory as
+	zombies until the client's work submitted so far has signalled; if it
+	has, they are released before this returns. B_NO_MEMORY, changing
+	nothing, if the zombie list cannot grow.
+*/
+static status_t
+free_bo_deferred(radeon_client* client, uint32 index)
+{
+	radeon_bo& bo = client->bos[index];
+	status_t status = reserve_slots(client->zombies,
+		client->zombieCount + bo.mappings + 1, client->zombieCapacity);
+	if (status != B_OK)
+		return status;
+
+	uint64 sequence = client->lastSubmitted;
+	unmap_bo_cpu(client, bo);
+
+	for (int32 i = client->mappingCount - 1; i >= 0 && bo.mappings > 0;
+			i--) {
+		const radeon_va_mapping& mapping = client->mappings[i];
+		if (mapping.handle != bo.handle)
+			continue;
+		add_zombie_range(client, sequence, mapping.va, mapping.size);
+		remove_mapping(client, i);
+	}
+
+	radeon_zombie& zombie = client->zombies[client->zombieCount++];
+	memset(&zombie, 0, sizeof(zombie));
+	zombie.sequence = sequence;
+	zombie.bo = bo;
+	client->bos[index] = client->bos[--client->boCount];
+
+	// Fails only where it cannot; the zombies are then reaped later.
+	reap_zombies(client);
+	return B_OK;
 }
 
 
@@ -937,6 +1243,38 @@ get_info(radeon_client* client, void* buffer, size_t length)
 }
 
 
+/*!	Gets the memory of a new BO: from the carve-out allocator, zeroed
+	(VRAM), or locked system pages (GTT, within the client's
+	RADEON_GPU_GTT_MAX_BYTES). Called with client->lock held.
+*/
+static status_t
+allocate_bo_memory(radeon_client* client, radeon_bo& bo, uint64 alignment)
+{
+	radeon_gpu* gpu = client->gpu;
+
+	if (bo.domain == RADEON_GPU_DOMAIN_VRAM) {
+		mutex_lock(&gpu->lock);
+		status_t status = gpu->allocator.Allocate(bo.size, alignment,
+			bo.offset);
+		if (status == B_OK)
+			gpu->allocations++;
+		mutex_unlock(&gpu->lock);
+		if (status == B_OK) {
+			memset(client->info->shared_info->frame_buffer + bo.offset, 0,
+				bo.size);
+		}
+		return status;
+	}
+
+	if (client->gttBytes + bo.size > RADEON_GPU_GTT_MAX_BYTES)
+		return B_NO_MEMORY;
+	status_t status = create_gtt_memory(bo);
+	if (status == B_OK)
+		client->gttBytes += bo.size;
+	return status;
+}
+
+
 static status_t
 bo_create(radeon_client* client, void* buffer, size_t length)
 {
@@ -959,7 +1297,6 @@ bo_create(radeon_client* client, void* buffer, size_t length)
 			|| request.alignment > kMaxAlignment))
 		return B_BAD_VALUE;
 
-	radeon_gpu* gpu = client->gpu;
 	if (request.domain == RADEON_GPU_DOMAIN_VRAM) {
 		// The mode may have changed since the allocator was set up.
 		uint64 displayEnd = display_end(*client->info);
@@ -981,26 +1318,22 @@ bo_create(radeon_client* client, void* buffer, size_t length)
 
 	mutex_lock(&client->lock);
 
-	status = reserve_slot(client->bos, client->boCount, client->boCapacity);
+	status = allocate_bo_memory(client, bo, request.alignment);
+	uint64 sequence;
+	if (status == B_NO_MEMORY
+		&& newest_memory_zombie(client, bo.domain, sequence)) {
+		// Memory this client freed may only be waiting for its work to
+		// finish: wait for that (bounded) rather than fail, as when
+		// RADEON_GPU_BO_FREE waited itself. This drops the lock.
+		if (wait_for_sequence(client, sequence) == B_OK
+			&& reap_zombies(client) == B_OK)
+			status = allocate_bo_memory(client, bo, request.alignment);
+	}
 	if (status == B_OK) {
-		if (bo.domain == RADEON_GPU_DOMAIN_VRAM) {
-			mutex_lock(&gpu->lock);
-			status = gpu->allocator.Allocate(bo.size, request.alignment,
-				bo.offset);
-			if (status == B_OK)
-				gpu->allocations++;
-			mutex_unlock(&gpu->lock);
-			if (status == B_OK) {
-				memset(client->info->shared_info->frame_buffer + bo.offset, 0,
-					bo.size);
-			}
-		} else if (client->gttBytes + bo.size > RADEON_GPU_GTT_MAX_BYTES)
-			status = B_NO_MEMORY;
-		else {
-			status = create_gtt_memory(bo);
-			if (status == B_OK)
-				client->gttBytes += bo.size;
-		}
+		status = reserve_slot(client->bos, client->boCount,
+			client->boCapacity);
+		if (status != B_OK)
+			free_bo_memory(client, bo);
 	}
 	if (status == B_OK) {
 		bo.handle = next_handle(client);
@@ -1021,15 +1354,13 @@ bo_create(radeon_client* client, void* buffer, size_t length)
 	request._reserved = 0;
 	request.allocated_size = bo.size;
 	if (user_memcpy(buffer, &request, sizeof(request)) != B_OK) {
-		// The caller can't learn the handle, so take it back (after its
-		// other threads' work, which could have guessed it as a fence BO;
-		// if that doesn't finish, render_free() frees it).
+		// The caller can't learn the handle, so take it back (once its
+		// other threads' work, which could have guessed it, has finished;
+		// if the zombie list cannot grow, render_free() frees it).
 		mutex_lock(&client->lock);
-		if (wait_client_idle(client) == B_OK) {
-			int32 index = find_bo(client, bo.handle);
-			if (index >= 0 && client->bos[index].mappings == 0)
-				free_bo(client, index);
-		}
+		int32 index = find_bo(client, bo.handle);
+		if (index >= 0)
+			free_bo_deferred(client, index);
 		mutex_unlock(&client->lock);
 		return B_BAD_ADDRESS;
 	}
@@ -1054,23 +1385,14 @@ bo_free(radeon_client* client, void* buffer, size_t length)
 
 	mutex_lock(&client->lock);
 
-	// The GPU may still use it (through its mappings, or as a fence BO):
-	// wait for the client's work first. That drops the lock, so look the BO
-	// up again afterwards.
+	// The GPU may still use it (through its mappings, or as a fence BO)
+	// until the client's work has finished: its PTEs and memory stay until
+	// then, but the handle goes now.
 	int32 index = find_bo(client, request.handle);
 	if (index < 0)
 		status = B_BAD_VALUE;
 	else
-		status = wait_client_idle(client);
-	if (status == B_OK) {
-		index = find_bo(client, request.handle);
-		if (index < 0)
-			status = B_BAD_VALUE;
-		else
-			status = unmap_bo(client, client->bos[index]);
-	}
-	if (status == B_OK)
-		free_bo(client, index);
+		status = free_bo_deferred(client, index);
 
 	mutex_unlock(&client->lock);
 	return status;
@@ -1186,23 +1508,50 @@ va_map(radeon_client* client, void* buffer, size_t length)
 
 	mutex_lock(&client->lock);
 
-	int32 index = find_bo(client, request.handle);
-	if (index < 0 || request.offset >= client->bos[index].size
-		|| request.size > client->bos[index].size - request.offset) {
-		mutex_unlock(&client->lock);
-		return B_BAD_VALUE;
+	int32 index;
+	uint32 insert;
+	while (true) {
+		index = find_bo(client, request.handle);
+		if (index < 0 || request.offset >= client->bos[index].size
+			|| request.size > client->bos[index].size - request.offset) {
+			mutex_unlock(&client->lock);
+			return B_BAD_VALUE;
+		}
+
+		insert = lower_mapping(client, request.va);
+		if ((insert > 0 && client->mappings[insert - 1].va
+					+ client->mappings[insert - 1].size > request.va)
+			|| (insert < client->mappingCount
+				&& client->mappings[insert].va < request.va + request.size)) {
+			mutex_unlock(&client->lock);
+			return B_BUSY;
+		}
+
+		// A range the client unmapped or freed whose PTEs its earlier work
+		// may still use: wait for that work (bounded by the hang timeout;
+		// B_BUSY if it doesn't finish), release it, and check everything
+		// again, since waiting drops the lock.
+		int32 zombie = find_zombie_range(client, request.va, request.size);
+		if (zombie < 0)
+			break;
+		status = wait_for_sequence(client, client->zombies[zombie].sequence);
+		if (status == B_OK)
+			status = reap_zombies(client);
+		if (status != B_OK) {
+			mutex_unlock(&client->lock);
+			return B_BUSY;
+		}
 	}
 
-	uint32 insert = lower_mapping(client, request.va);
-	if ((insert > 0 && client->mappings[insert - 1].va
-				+ client->mappings[insert - 1].size > request.va)
-		|| (insert < client->mappingCount
-			&& client->mappings[insert].va < request.va + request.size)) {
-		mutex_unlock(&client->lock);
-		return B_BUSY;
+	// Dying ranges count against the limit until released: wait for them
+	// (oldest first) before refusing.
+	while (client->mappingCount + client->zombieRanges >= kMaxMappings
+		&& client->zombieRanges > 0) {
+		if (wait_for_sequence(client, oldest_range_zombie(client)) != B_OK
+			|| reap_zombies(client) != B_OK)
+			break;
 	}
-
-	if (client->mappingCount >= kMaxMappings)
+	if (client->mappingCount + client->zombieRanges >= kMaxMappings)
 		status = B_NO_MEMORY;
 	else {
 		status = reserve_slot(client->mappings, client->mappingCount,
@@ -1267,31 +1616,23 @@ va_unmap(radeon_client* client, void* buffer, size_t length)
 
 	mutex_lock(&client->lock);
 
-	// Wait for the client's work first (it may use the mapping); that drops
-	// the lock, so look the mapping up again after it (and before, so that
-	// a bad request doesn't wait).
+	// The client's work may still use the mapping: its PTEs stay (as a
+	// zombie, which VA_MAP doesn't map over) until that has finished, but
+	// the mapping goes now.
 	int32 index = find_exact_mapping(client, request.va, request.size);
-	if (index >= 0) {
-		status = wait_client_idle(client);
-		if (status != B_OK) {
-			mutex_unlock(&client->lock);
-			return status;
-		}
-		index = find_exact_mapping(client, request.va, request.size);
+	if (index < 0)
+		status = B_ENTRY_NOT_FOUND;
+	else {
+		status = reserve_slot(client->zombies, client->zombieCount,
+			client->zombieCapacity);
 	}
-	if (index < 0) {
-		mutex_unlock(&client->lock);
-		return B_ENTRY_NOT_FOUND;
-	}
-
-	// The engine object exists while the client has a GpuVm.
-	radeon_engine* engine;
-	status = lock_engine(client, engine);
 	if (status == B_OK) {
-		client->vm->Unmap(request.va, request.size);
-		engine->engine->FlushVm(client->vmid);
-		mutex_unlock(&engine->lock);
+		add_zombie_range(client, client->lastSubmitted, request.va,
+			request.size);
 		remove_mapping(client, index);
+		// Releases it now if that work has finished (it fails only where
+		// it cannot; it is then reaped later).
+		reap_zombies(client);
 	}
 
 	mutex_unlock(&client->lock);
@@ -1346,7 +1687,24 @@ cs_submit(radeon_client* client, void* buffer, size_t length)
 	// wait_client_idle().
 	mutex_lock(&client->lock);
 
-	if (client->vm == NULL)
+	// The PTEs of a range the client unmapped or freed stay valid until
+	// its earlier work has finished, and the new work could reach them
+	// (an IB may use any address of the VMID, not only what the checks
+	// below see): its memory would then be freed under it. So no
+	// submission is made while such a range exists: wait for that earlier
+	// work first (bounded; B_BUSY, retry, if it doesn't finish) and release
+	// it. Waiting drops the lock, and another thread may unmap meanwhile,
+	// hence the loop; the checks below come after it, in the same hold as
+	// the submission.
+	while (status == B_OK && client->zombieRanges > 0) {
+		status = reap_zombies(client);
+		if (status != B_OK || client->zombieRanges == 0)
+			break;
+		if (wait_for_sequence(client, newest_range_zombie(client)) != B_OK)
+			status = B_BUSY;
+	}
+
+	if (status == B_OK && client->vm == NULL)
 		status = B_NO_INIT;
 
 	for (uint32 i = 0; status == B_OK && i < request.ib_count; i++) {
@@ -1358,12 +1716,13 @@ cs_submit(radeon_client* client, void* buffer, size_t length)
 	// The ring writes the user fence in VMID 0, by MC address, which only
 	// reaches the carve-out.
 	uint64 fenceMc = 0;
+	int32 fenceIndex = -1;
 	if (status == B_OK && request.fence_handle != 0) {
-		int32 index = find_bo(client, request.fence_handle);
-		if (index < 0)
+		fenceIndex = find_bo(client, request.fence_handle);
+		if (fenceIndex < 0)
 			status = B_BAD_VALUE;
 		else {
-			const radeon_bo& bo = client->bos[index];
+			const radeon_bo& bo = client->bos[fenceIndex];
 			if (bo.domain != RADEON_GPU_DOMAIN_VRAM
 				|| request.fence_offset > bo.size - 8)
 				status = B_BAD_VALUE;
@@ -1385,8 +1744,11 @@ cs_submit(radeon_client* client, void* buffer, size_t length)
 				request.ib_count, fenceMc, sequence);
 			mutex_unlock(&engine->lock);
 		}
-		if (status == B_OK)
+		if (status == B_OK) {
 			client->lastSubmitted = sequence;
+			if (fenceIndex >= 0)
+				client->bos[fenceIndex].fenceSequence = sequence;
+		}
 	}
 
 	mutex_unlock(&client->lock);
@@ -1482,6 +1844,10 @@ gpu_wait(radeon_client* client, void* buffer, size_t length)
 		engine = existing_engine(client);
 	if (engine != NULL) {
 		gfx8::Engine* gfxEngine = engine->engine;
+		// Keeps what is known to have finished before any engine death up
+		// to date, for clients that don't reap often (see reap_zombies()).
+		bool dead;
+		alive_signalled(engine, dead);
 		request.signalled = gfxEngine->LastSignalled64();
 		request.submitted = gfxEngine->LastSubmitted64();
 		if (hasVm && gfxEngine->IsGuilty(vmid))
@@ -1928,14 +2294,17 @@ render_free(void* cookie)
 	// No ioctl can run any more, so no new submission either; the lock is
 	// only taken for form (wait_client_idle() wants it). First the client's
 	// work has to finish (the engine recovers from a hang within the
-	// timeout). Then the GPU address space goes (its VMID pointed back at
-	// the empty directory, so the GPU no longer reaches the BOs; the
-	// engine's IB page table in it comes from our allocator), then the BOs
-	// and their areas.
+	// timeout), which releases its zombies. Then the GPU address space goes
+	// (its VMID pointed back at the empty directory, so the GPU no longer
+	// reaches the BOs; the engine's IB page table in it comes from our
+	// allocator), then the BOs and their areas.
 	// If the work doesn't finish, or the VMID cannot be unbound, the page
-	// tables, the VMID and the BOs are leaked rather than freed while the
-	// GPU may use them, and so is the gpu (the allocator they came from):
-	// this client's reference to it is kept.
+	// tables, the VMID, the BOs and the zombies are leaked rather than freed
+	// while the GPU may use them, and so is the gpu (the allocator they came
+	// from): this client's reference to it is kept. So it is if the engine
+	// died with work of the client outstanding and a VRAM BO may still get
+	// a user fence written to it (see reap_zombies()); only those BOs are
+	// leaked then.
 	mutex_lock(&client->lock);
 	bool leak = false;
 	if (wait_client_idle(client) != B_OK) {
@@ -1944,11 +2313,25 @@ render_free(void* cookie)
 		leak = true;
 	}
 
+	uint32 zombies = client->zombieCount;
+	if (!leak && reap_zombies(client) != B_OK)
+		leak = true;
+
+	// What the dead engine's ring may still write to: user fences of
+	// submissions not seen signalled before it died. While the engine is
+	// alive, the wait above makes this cover every submission of the
+	// client.
+	uint64 signalled = 0;
+	radeon_engine* engine = existing_engine(client);
+	if (engine != NULL) {
+		bool dead;
+		signalled = alive_signalled(engine, dead);
+	}
+
 	uint32 vmid = client->vm != NULL ? client->vmid : 0;
 	uint32 mappings = client->mappingCount;
 	uint64 tableBytes = 0;
 	if (client->vm != NULL && !leak) {
-		radeon_engine* engine;
 		if (lock_engine(client, engine) == B_OK) {
 			engine->engine->UnbindVm(client->vmid);
 			tableBytes = client->vmAllocator->Bytes();
@@ -1962,12 +2345,14 @@ render_free(void* cookie)
 		}
 	}
 	if (leak) {
-		LOG("team %" B_PRId32 ": VMID %" B_PRIu32 ", its page tables and %"
-			B_PRIu32 " BOs are leaked\n", client->team, vmid,
-			client->boCount);
+		LOG("team %" B_PRId32 ": VMID %" B_PRIu32 ", its page tables, %"
+			B_PRIu32 " BOs and %" B_PRIu32 " zombies are leaked\n",
+			client->team, vmid, client->boCount, client->zombieCount);
 		for (uint32 i = 0; i < client->boCount; i++)
 			unmap_bo_cpu(client, client->bos[i]);
 		client->boCount = 0;
+		client->zombieCount = 0;
+		client->zombieRanges = 0;
 	}
 	client->vm = NULL;
 	client->vmAllocator = NULL;
@@ -1976,16 +2361,27 @@ render_free(void* cookie)
 	uint32 bos = client->boCount;
 	uint64 boBytes = 0;
 	while (client->boCount > 0) {
-		boBytes += client->bos[client->boCount - 1].size;
-		free_bo(client, client->boCount - 1);
+		uint32 index = client->boCount - 1;
+		radeon_bo& bo = client->bos[index];
+		boBytes += bo.size;
+		if (bo.fenceSequence > signalled) {
+			unmap_bo_cpu(client, bo);
+			leak_bo_memory(client, bo);
+			client->boCount--;
+		} else
+			free_bo(client, index);
 	}
+	if (client->leaked)
+		leak = true;
 	mutex_unlock(&client->lock);
 
-	if (vmid != 0 || bos > 0) {
+	if (vmid != 0 || bos > 0 || zombies > 0) {
 		LOG("client of team %" B_PRId32 ": %" B_PRIu32 " BOs (%" B_PRIu64
-			" KB) freed, %" B_PRIu32 " VA mappings and VMID %" B_PRIu32
-			" (%" B_PRIu64 " KB of page tables) released\n", client->team,
-			bos, boBytes / 1024, mappings, vmid, tableBytes / 1024);
+			" KB) freed, %" B_PRIu32 " VA mappings, %" B_PRIu32 " zombies and "
+			"VMID %" B_PRIu32 " (%" B_PRIu64 " KB of page tables) released%s\n",
+			client->team, bos, boBytes / 1024, mappings, zombies, vmid,
+			tableBytes / 1024,
+			client->leaked ? ", some BOs leaked" : "");
 	}
 
 	mutex_lock(&gpu->lock);
@@ -2016,6 +2412,7 @@ render_free(void* cookie)
 	free(client->allocations);
 	free(client->bos);
 	free(client->mappings);
+	free(client->zombies);
 	free(client);
 	return B_OK;
 }
@@ -2030,6 +2427,19 @@ render_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 	// inherited it across fork()).
 	if (team_get_current_team_id() != client->team)
 		return B_NOT_ALLOWED;
+
+	// Releases what the client freed and the GPU has finished with (a
+	// lock-free sequence check when there is nothing to release yet). Only
+	// if the lock is free: another thread of the client may hold it for
+	// long (a CS_SUBMIT waiting for ring space), and RADEON_GPU_WAIT must
+	// not wait behind it; a later ioctl reaps then.
+	// Not for RADEON_GPU_WAIT: releasing ranges takes the engine lock,
+	// which another client's CS_SUBMIT may hold while it waits for ring
+	// space.
+	if (op != RADEON_GPU_WAIT && mutex_trylock(&client->lock) == B_OK) {
+		reap_zombies(client);
+		mutex_unlock(&client->lock);
+	}
 
 	switch (op) {
 		case RADEON_GPU_GET_INFO:
