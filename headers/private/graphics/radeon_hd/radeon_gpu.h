@@ -10,8 +10,8 @@
 // descriptor is one client; everything it allocates is freed when it is
 // closed, which Haiku also does when the owning team dies.
 //
-// So far (milestone 1a) it only manages the GPU memory above the display's
-// part of the carve-out, through debug ioctls.
+// So far (milestone 1b) it manages the GPU memory above the display's
+// part of the carve-out and brings up the gfx engine, through debug ioctls.
 //
 // Clients must open the node with O_CLOEXEC: a descriptor inherited by a
 // spawned or forked team keeps the client (and its allocations) alive until
@@ -29,6 +29,13 @@
 // gfx8test; the kernel allocator owns the rest.
 #define RADEON_GPU_RESERVED_BYTES	(32 * 1024 * 1024)
 
+// The last part of the carve-out belongs to the kernel's gfx engine (its
+// firmware images, the SMU's table of contents and scratch, the clear state
+// buffer, the ring). Once the engine is up, the SMU, the RLC and the CP
+// keep these addresses for the rest of the boot, so this part is never
+// managed by the allocator, nor reused.
+#define RADEON_GPU_ENGINE_RESERVED_BYTES	(2 * 1024 * 1024)
+
 #define RADEON_GPU_IOCTL_VERSION	1
 
 
@@ -42,6 +49,7 @@ enum {
 	RADEON_GPU_DEBUG_ALLOC,
 	RADEON_GPU_DEBUG_FREE,
 	RADEON_GPU_DEBUG_STATS,
+	RADEON_GPU_DEBUG_GFX_TEST,
 };
 
 
@@ -82,6 +90,30 @@ struct radeon_gpu_debug_stats {
 	uint32	allocations;		// out: live allocations, all clients
 	uint32	client_allocations;	// out: live allocations of this client
 	uint32	clients;			// out: open render-node descriptors
+	uint32	_reserved;
+};
+
+
+// RADEON_GPU_DEBUG_GFX_TEST: brings up the gfx engine on the first call
+// (firmware through the SMU, unless it is loaded already; RLC; CP gfx ring
+// 0), then runs a ring test (scratch register) and a fence test (EOP write
+// to memory, polled). Later calls only re-run the two tests (after
+// restarting the RLC and the CP on the engine's memory if another program,
+// such as gfx8test, took them over). The engine stays up for the rest of
+// the boot, also when the last client closes; its memory is the
+// RADEON_GPU_ENGINE_RESERVED_BYTES region, not the allocator's. After a
+// failed SMU load, ring or fence test, every later call fails with
+// B_DEV_NOT_READY until the next boot. The ioctl returns `status`.
+#define RADEON_GPU_GFX_TEST_FIRMWARE	0x01
+#define RADEON_GPU_GFX_TEST_START		0x02
+#define RADEON_GPU_GFX_TEST_RING		0x04
+#define RADEON_GPU_GFX_TEST_FENCE		0x08
+
+struct radeon_gpu_debug_gfx_test {
+	uint32	flags;				// in: 0
+	uint32	result_steps;		// out: RADEON_GPU_GFX_TEST_* that passed
+	uint64	fence_us;			// out: fence test's EOP latency
+	int32	status;				// out
 	uint32	_reserved;
 };
 

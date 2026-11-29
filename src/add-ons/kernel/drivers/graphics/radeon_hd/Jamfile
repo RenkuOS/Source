@@ -13,6 +13,11 @@ if $(RADEON_GPU_DEBUG_IOCTLS) {
 	SubDirC++Flags [ FDefines RADEON_GPU_DEBUG_IOCTLS ] ;
 }
 
+# The gfx engine bring-up (gfx8/, moved from gfx8test) and the AMD register
+# headers it uses (gfx8/amd/, unchanged from Linux).
+SubDirHdrs $(SUBDIR) gfx8 amd ;
+SEARCH_SOURCE += [ FDirName $(SUBDIR) gfx8 ] ;
+
 KernelAddon radeon_hd :
 	driver.cpp
 	device.cpp
@@ -20,6 +25,12 @@ KernelAddon radeon_hd :
 	render_node.cpp
 	sensors.cpp
 	VramAllocator.cpp
+
+	# gfx8
+	Engine.cpp
+	GfxRing.cpp
+	Gpu.cpp
+	Smu8.cpp
 	: libgraphicscommon.a
 ;
 

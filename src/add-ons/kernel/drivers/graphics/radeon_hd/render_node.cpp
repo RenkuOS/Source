@@ -27,6 +27,7 @@
 #include "device.h"
 #include "driver.h"
 #include "VramAllocator.h"
+#include "gfx8/Engine.h"
 
 
 // The RADEON_GPU_DEBUG_* ioctls are for tests only: they are built if
@@ -60,6 +61,20 @@ struct radeon_gpu {
 	uint32			allocations;
 	int32			clients;
 		// changed under gLock, read atomically
+};
+
+
+// The gfx engine of a card, from the first RADEON_GPU_DEBUG_GFX_TEST until
+// the driver is unloaded (radeon_info::engine; created under gLock). It
+// outlives every radeon_gpu: once up, the engine stays up for the boot, and
+// its memory, the last RADEON_GPU_ENGINE_RESERVED_BYTES of the carve-out,
+// is never handed to the allocator.
+struct radeon_engine {
+	mutex			lock;
+		// engine
+	gfx8::Engine*	engine;
+		// holds a reference to the device (radeon_hd_acquire_device()), so
+		// that the register and frame buffer mappings it uses stay
 };
 
 
@@ -139,10 +154,12 @@ radeon_gpu_create(radeon_info& info)
 		" MB\n", fbLocation, mcBase, mcSize / (1024 * 1024),
 		memSize / (1024 * 1024), barSize / (1024 * 1024));
 
-	if (vramSize <= RADEON_GPU_RESERVED_BYTES) {
-		LOG("no render node: the carve-out (%" B_PRIu64 " bytes) does not "
-			"reach past the display's %d MB\n", vramSize,
-			RADEON_GPU_RESERVED_BYTES / (1024 * 1024));
+	if (vramSize <= RADEON_GPU_RESERVED_BYTES
+			+ RADEON_GPU_ENGINE_RESERVED_BYTES) {
+		LOG("no render node: the carve-out (%" B_PRIu64 " bytes) has no room "
+			"past the display's %d MB and the engine's %d MB\n", vramSize,
+			RADEON_GPU_RESERVED_BYTES / (1024 * 1024),
+			RADEON_GPU_ENGINE_RESERVED_BYTES / (1024 * 1024));
 		return B_NO_MEMORY;
 	}
 
@@ -162,7 +179,8 @@ radeon_gpu_create(radeon_info& info)
 		return B_NO_MEMORY;
 
 	status_t status = gpu->allocator.Init(RADEON_GPU_RESERVED_BYTES,
-		vramSize - RADEON_GPU_RESERVED_BYTES);
+		vramSize - RADEON_GPU_RESERVED_BYTES
+			- RADEON_GPU_ENGINE_RESERVED_BYTES);
 	if (status != B_OK) {
 		LOG("allocator init failed: %s\n", strerror(status));
 		delete gpu;
@@ -176,9 +194,11 @@ radeon_gpu_create(radeon_info& info)
 	gpu->clients = 0;
 
 	LOG("allocator over [%#x, %#" B_PRIx64 ") of the carve-out, %" B_PRIu64
-		" pages; display uses %" B_PRIu64 " bytes\n", RADEON_GPU_RESERVED_BYTES,
-		vramSize, gpu->allocator.FreeBytes() / VramAllocator::kPageSize,
-		displayEnd);
+		" pages; display uses %" B_PRIu64 " bytes; engine region [%#" B_PRIx64
+		", %#" B_PRIx64 ")\n", RADEON_GPU_RESERVED_BYTES,
+		vramSize - RADEON_GPU_ENGINE_RESERVED_BYTES,
+		gpu->allocator.FreeBytes() / VramAllocator::kPageSize, displayEnd,
+		vramSize - RADEON_GPU_ENGINE_RESERVED_BYTES, vramSize);
 
 	info.gpu = gpu;
 	return B_OK;
@@ -456,6 +476,82 @@ debug_stats(radeon_client* client, void* buffer, size_t length)
 }
 
 
+static status_t
+debug_gfx_test(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_debug_gfx_test));
+	if (status != B_OK)
+		return status;
+
+	radeon_gpu_debug_gfx_test request;
+	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (request.flags != 0)
+		return B_BAD_VALUE;
+
+	radeon_info& info = *client->info;
+	radeon_gpu* gpu = client->gpu;
+	uint32 steps = 0;
+	bigtime_t fenceTime = 0;
+
+	mutex_lock(&gLock);
+	if (info.engine == NULL) {
+		info.engine = new(std::nothrow) radeon_engine;
+		if (info.engine != NULL) {
+			mutex_init(&info.engine->lock, "radeon_hd engine");
+			info.engine->engine = NULL;
+		}
+	}
+	radeon_engine* engine = info.engine;
+	mutex_unlock(&gLock);
+	if (engine == NULL)
+		return B_NO_MEMORY;
+
+	mutex_lock(&engine->lock);
+
+	if (engine->engine == NULL) {
+		// The engine's own reference keeps the registers and the frame
+		// buffer mapped (at the same addresses) for as long as it exists.
+		status = radeon_hd_acquire_device(info);
+		if (status == B_OK) {
+			uint64 regionOffset
+				= gpu->vramSize - RADEON_GPU_ENGINE_RESERVED_BYTES;
+			engine->engine = new(std::nothrow) gfx8::Engine(
+				(volatile uint32*)info.registers,
+				info.shared_info->frame_buffer, gpu->vramGpuBase,
+				regionOffset, RADEON_GPU_ENGINE_RESERVED_BYTES);
+			if (engine->engine == NULL) {
+				radeon_hd_release_device(info);
+				status = B_NO_MEMORY;
+			} else {
+				LOG("gfx engine region at carve-out offset %#" B_PRIx64
+					" (MC %#" B_PRIx64 "), %d MB\n", regionOffset,
+					gpu->vramGpuBase + regionOffset,
+					RADEON_GPU_ENGINE_RESERVED_BYTES / (1024 * 1024));
+			}
+		}
+	}
+
+	if (status == B_OK)
+		status = engine->engine->Test(steps, fenceTime);
+
+	mutex_unlock(&engine->lock);
+
+	LOG("team %" B_PRId32 ": gfx test: steps %#" B_PRIx32 ", fence %" B_PRId64
+		" us: %s\n", client->team, steps, fenceTime, strerror(status));
+
+	request.result_steps = steps;
+	request.fence_us = fenceTime;
+	request.status = status;
+	request._reserved = 0;
+	if (user_memcpy(buffer, &request, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	return status;
+}
+
+
 #endif	// RADEON_GPU_DEBUG_IOCTLS
 
 
@@ -582,10 +678,13 @@ render_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			return debug_free(client, buffer, length);
 		case RADEON_GPU_DEBUG_STATS:
 			return debug_stats(client, buffer, length);
+		case RADEON_GPU_DEBUG_GFX_TEST:
+			return debug_gfx_test(client, buffer, length);
 #else
 		case RADEON_GPU_DEBUG_ALLOC:
 		case RADEON_GPU_DEBUG_FREE:
 		case RADEON_GPU_DEBUG_STATS:
+		case RADEON_GPU_DEBUG_GFX_TEST:
 			return B_NOT_SUPPORTED;
 #endif
 	}
@@ -646,4 +745,25 @@ radeon_gpu_has_render_node(const radeon_info& info)
 	}
 
 	return true;
+}
+
+
+void
+radeon_gpu_uninit_engine(radeon_info& info)
+{
+	radeon_engine* engine = info.engine;
+	if (engine == NULL)
+		return;
+	info.engine = NULL;
+
+	if (engine->engine != NULL) {
+		// The region is not freed (it never is): the SMU keeps the TOC's
+		// address in it.
+		engine->engine->Shutdown();
+		delete engine->engine;
+		radeon_hd_release_device(info);
+	}
+
+	mutex_destroy(&engine->lock);
+	delete engine;
 }
