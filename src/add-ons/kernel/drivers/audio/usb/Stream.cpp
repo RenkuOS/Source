@@ -64,6 +64,9 @@ Stream::Stream(Device* device, size_t interface, usb_interface_list* List)
 	fRequestedFrames(0),
 	fRealTime(0),
 	fFramesPlayed(0),
+	fCompletionSeq(0),
+	fExchangeSeq(0),
+	fWireSlot(0),
 	fLastCompleteTime(0),
 	fGapCount(0),
 	fMaxGap(0),
@@ -1227,6 +1230,11 @@ Stream::_Start()
 		// left over from a previous run (e.g. a sample-rate change stops and
 		// restarts the stream) so it does not corrupt the media server's timing.
 		atomic_set(&fProcessedBuffers, 0);
+		// Completion numbering and the transfer slots restart with the run:
+		// the loop at the end queues slots 0 to fBufferCount - 1.
+		fCompletionSeq = 0;
+		fExchangeSeq = 0;
+		fWireSlot = 0;
 
 		// Likewise drop any staged remainder and schedule state from a
 		// previous run.
@@ -1328,7 +1336,7 @@ Stream::_Start()
 			_QueueWarmup();
 
 		for (size_t i = 0; i < fBufferCount; i++)
-			result = _QueueNextTransfer(i, i == 0);
+			result = _QueueNextTransfer(i, i, i == 0);
 		fIsRunning = result == B_OK;
 	}
 	return result;
@@ -1361,13 +1369,13 @@ Stream::Stop()
 // be read here: it is user-mapped, and SMAP turns the access into a panic.
 // fKernelBuffers is a clone, so it maps the same pages.
 void
-Stream::_StageWireChunk(size_t queuedBuffer, bool staleSlot)
+Stream::_StageWireChunk(size_t mediaSlot, size_t wireSlot, bool staleSlot)
 {
 	size_t framesPerBuffer = fSamplesCount / fBufferCount;
 	size_t mediaChunkSize = fMediaSampleSize * framesPerBuffer;
 	size_t wireChunkSize = fWireSampleSize * framesPerBuffer;
-	uint8* mediaChunk = fKernelBuffers + mediaChunkSize * queuedBuffer;
-	uint8* wireChunk = fWireBuffers + wireChunkSize * queuedBuffer;
+	uint8* mediaChunk = fKernelBuffers + mediaChunkSize * mediaSlot;
+	uint8* wireChunk = fWireBuffers + wireChunkSize * wireSlot;
 
 	// DIAG (test_tone setting): put a generated 440Hz square wave on the wire
 	// instead of the media data, isolating the USB/device path from the
@@ -1424,7 +1432,7 @@ Stream::_StageWireChunk(size_t queuedBuffer, bool staleSlot)
 					mediaNonZero++;
 			TRACE(ISO, "%s stage: buffer %lu, nonzero media %lu/%lu,"
 				" feedback %s\n", fIsInput ? "rec" : "pb",
-				(unsigned long)queuedBuffer, (unsigned long)mediaNonZero,
+				(unsigned long)mediaSlot, (unsigned long)mediaNonZero,
 				(unsigned long)mediaChunkSize,
 				fUseImplicitFeedback ? "implicit"
 					: (fUseExplicitFeedback ? "explicit" : "none"));
@@ -1477,9 +1485,41 @@ Stream::_StageWireChunk(size_t queuedBuffer, bool staleSlot)
 }
 
 
-status_t
-Stream::_QueueNextTransfer(size_t queuedBuffer, bool start, bool staleSlot)
+/*!	The transfer slot a completion belongs to, from the buffer it was queued
+	with: the record scratch, the playback staging buffer (feedback-paced
+	playback) or the wire buffer. Transfers complete in the order they were
+	queued, so fWireSlot is the answer too, but only while every requeue
+	succeeds; a failed one drops its slot from the rotation, and counting
+	would then hand out the wrong slot for the rest of the run.
+*/
+size_t
+Stream::_CompletedSlot(void* data) const
 {
+	size_t stride;
+	const uint8* base;
+	if (fIsInput) {
+		base = fRecordScratch;
+		stride = fPacketsPerBuffer * fMaxPacketSize;
+	} else if (fUseImplicitFeedback || fUseExplicitFeedback) {
+		base = fPlaybackScratch;
+		stride = fPlaybackScratchStride;
+	} else {
+		base = fWireBuffers;
+		stride = fWireSampleSize * (fSamplesCount / fBufferCount);
+	}
+	const uint8* address = (const uint8*)data;
+	if (base == NULL || stride == 0 || address < base
+		|| address >= base + stride * fBufferCount)
+		return fWireSlot;
+	return (size_t)(address - base) / stride;
+}
+
+
+status_t
+Stream::_QueueNextTransfer(size_t mediaSlot, size_t queuedBuffer, bool start,
+	bool staleSlot)
+{
+	// queuedBuffer is the WIRE slot: everything the transfer itself uses.
 	usb_iso_packet_descriptor* descriptors
 		= fDescriptors + queuedBuffer * fPacketsPerBuffer;
 
@@ -1517,7 +1557,7 @@ Stream::_QueueNextTransfer(size_t queuedBuffer, bool start, bool staleSlot)
 			buffer, scratchSize, descriptors, fPacketsPerBuffer,
 			&fStartingFrame, isoFlags, Stream::_TransferCallback, this);
 	} else {
-		_StageWireChunk(queuedBuffer, staleSlot);
+		_StageWireChunk(mediaSlot, queuedBuffer, staleSlot);
 
 		if (fUseImplicitFeedback || fUseExplicitFeedback) {
 			// Assemble the outgoing transfer in the staging buffer: the
@@ -2283,6 +2323,41 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 	if (stream->fIsFeedbackSource)
 		stream->_PublishImplicitFeedback(delivered);
 
+	// Stamp the (frames, real_time) pair of each completion BEFORE publishing
+	// it: an exchange may take a completion the moment fProcessedBuffers
+	// shows it, and it reports that completion's own entry (see
+	// fCompletionTime in Stream.h). The atomic_add below orders these stores
+	// before the publication.
+	if (completed > 0) {
+		size_t bufferFrames = stream->fSamplesCount / stream->fBufferCount;
+		uint32 rate = stream->fAlternates[stream->fActiveAlternate]
+			->GetSamplingRate();
+		bigtime_t now = system_time();
+		// The frames already carried into the next record buffer arrived
+		// after the last completed one ended.
+		if (stream->fIsInput && stream->fCaptureFill > 0 && rate > 0
+			&& stream->fWireSampleSize > 0) {
+			now -= (bigtime_t)(stream->fCaptureFill
+				/ stream->fWireSampleSize) * 1000000 / rate;
+		}
+		// A capture transfer can complete several record buffers; each
+		// earlier one ended a buffer period before the next.
+		bigtime_t period = rate > 0
+			? (bigtime_t)bufferFrames * 1000000 / rate : 0;
+		for (size_t i = 0; i < completed; i++) {
+			int32 entry = (int32)((stream->fCompletionSeq + i)
+				% kCompletionRing);
+			stream->fCompletionFrames[entry] = stream->fFramesPlayed
+				+ (bigtime_t)((i + 1) * bufferFrames);
+			stream->fCompletionTime[entry]
+				= now - (bigtime_t)(completed - 1 - i) * period;
+		}
+		stream->fCompletionSeq += completed;
+		// Kept for anything that wants the latest pair.
+		stream->fFramesPlayed += (bigtime_t)(completed * bufferFrames);
+		stream->fRealTime = now;
+	}
+
 	// A capture transfer completes as many record buffers as the device
 	// filled (see _RepackCapture); playback always completes one.
 	int32 pending = atomic_add(&stream->fProcessedBuffers, (int32)completed)
@@ -2320,33 +2395,19 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 		&& pending >= (int32)stream->fBufferCount;
 	if (staleSlot)
 		stream->fMediaLateCount++;
-	// Update the (frames, real_time) pair together - see fFramesPlayed in
-	// Stream.h. Frames first: ExchangeBuffer re-reads fRealTime to detect a
-	// torn pair.
 	if (completed > 0) {
-		stream->fFramesPlayed += (bigtime_t)(completed
-			* (stream->fSamplesCount / stream->fBufferCount));
-		bigtime_t now = system_time();
-		// The frames already carried into the next record buffer arrived
-		// after the last completed one ended.
-		if (stream->fIsInput && stream->fCaptureFill > 0) {
-			uint32 rate = stream->fAlternates[stream->fActiveAlternate]
-				->GetSamplingRate();
-			if (rate > 0 && stream->fWireSampleSize > 0) {
-				now -= (bigtime_t)(stream->fCaptureFill
-					/ stream->fWireSampleSize) * 1000000 / rate;
-			}
-		}
-		stream->fRealTime = now;
-
 		release_sem_etc(stream->fDevice->fBuffersReadySem, (int32)completed,
 			B_DO_NOT_RESCHEDULE);
 	}
 
+	// Requeue the transfer slot that just completed (see fWireSlot), with the
+	// next media slot in it.
+	size_t wireSlot = stream->_CompletedSlot(data);
+	stream->fWireSlot = (wireSlot + 1) % stream->fBufferCount;
 	stream->fCurrentBuffer = (stream->fCurrentBuffer + 1)
 		% stream->fBufferCount;
-	status = stream->_QueueNextTransfer(stream->fCurrentBuffer, false,
-		staleSlot);
+	status = stream->_QueueNextTransfer(stream->fCurrentBuffer, wireSlot,
+		false, staleSlot);
 
 	atomic_add(&stream->fInsideNotify, -1);
 }
@@ -2973,17 +3034,22 @@ Stream::ExchangeBuffer(multi_buffer_info* Info)
 	if (atomic_get(&fProcessedBuffers) <= 0)
 		return false;
 
-	// Read the (real_time, frames) pair the callback publishes without
-	// tearing: single writer, so re-reading fRealTime is enough. Reported as
-	// absolute values (both taken at the same callback instant) instead of
-	// timestamp-now/increment-later, which skewed the pair by up to one
-	// buffer and made the node's drift estimate jitter (audible zero-fill
-	// bursts).
-	bigtime_t realTime, framesCount;
-	do {
-		realTime = fRealTime;
-		framesCount = fFramesPlayed;
-	} while (realTime != fRealTime);
+	// Report the (real_time, frames) pair as absolute values, both taken at
+	// the same callback instant: timestamp-now/increment-later skewed the
+	// pair by up to one buffer and made the node's drift estimate jitter
+	// (audible zero-fill bursts).
+	//
+	// Since 2026-11-20 it is the pair of the completion this exchange
+	// consumes, stamped before the completion was published (see
+	// fCompletionTime). The latest pair, read here before that, was wrong in
+	// both directions: stale when the callback had published a completion
+	// but not stamped it yet, and a newer completion's when completions had
+	// piled up. fProcessedBuffers > 0 means this completion's entry is
+	// written: the callback stores it before the atomic_add that publishes.
+	int32 entry = (int32)(fExchangeSeq % kCompletionRing);
+	fExchangeSeq++;
+	bigtime_t realTime = fCompletionTime[entry];
+	bigtime_t framesCount = fCompletionFrames[entry];
 
 	// Report the cycle by walking one completion per exchange instead of
 	// reading fCurrentBuffer: the callback releases the wake semaphore before
