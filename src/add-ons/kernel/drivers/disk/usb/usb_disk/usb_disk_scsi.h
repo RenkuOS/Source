@@ -122,4 +122,12 @@ typedef enum {
 #define SCSI_DEVICE_SPECIFIC_WRITE_PROTECT	0x80
 #define SCSI_MODE_SENSE_DISABLE_BLOCK_DESCRIPTORS 0x08
 
+// values reported through B_RAW_DEVICE_COMMAND, same as scsi_periph reports
+#define SCSI_DEVICE_STATUS_GOOD				0x00
+#define SCSI_DEVICE_STATUS_CHECK_CONDITION	0x02
+#define SCSI_CAM_REQ_CMP					0x01
+#define SCSI_CAM_REQ_CMP_ERR				0x04
+#define SCSI_CAM_CMD_TIMEOUT				0x0b
+#define SCSI_CAM_AUTOSNS_VALID				0x80
+
 #endif // _USB_DISK_SCSI_H_

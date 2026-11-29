@@ -24,6 +24,9 @@
 
 #define SYNC_SUPPORT_RELOAD			5
 
+#define USB_DISK_SENSE_SIZE			18
+#define USB_DISK_MAX_RAW_TRANSFER	(256 * 1024)
+
 struct IOScheduler;
 typedef struct device_lun_s device_lun;
 
@@ -89,6 +92,12 @@ struct device_lun_s {
 	char		vendor_name[8];
 	char		product_name[16];
 	char		product_revision[4];
+
+	// outcome of the most recent command other than REQUEST SENSE, kept for
+	// B_RAW_DEVICE_COMMAND; protected by the device's io_lock
+	uint8		last_csw_status;
+	bool		last_sense_valid;
+	uint8		last_sense[USB_DISK_SENSE_SIZE];
 };
 
 

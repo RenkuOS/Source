@@ -13,6 +13,7 @@
 #include <ByteOrder.h>
 #include <StackOrHeapArray.h>
 #include <Drivers.h>
+#include <device/scsi.h>
 #include <bus/USB.h>
 
 #include <stdio.h>
@@ -433,6 +434,10 @@ usb_disk_operation_bulk(device_lun *lun, uint8 *operation, size_t operationLengt
 	ASSERT_LOCKED_RECURSIVE(&lun->device->io_lock);
 
 	disk_device *device = lun->device;
+	if (operation[0] != SCSI_REQUEST_SENSE_6) {
+		lun->last_csw_status = USB_MASSBULK_CSW_STATUS_COMMAND_PASSED;
+		lun->last_sense_valid = false;
+	}
 	usb_massbulk_command_block_wrapper command;
 	command.signature = USB_MASSBULK_CBW_SIGNATURE;
 	command.tag = device->current_tag++;
@@ -544,6 +549,9 @@ usb_disk_operation_bulk(device_lun *lun, uint8 *operation, size_t operationLengt
 					*dataLength = transferedData;
 				}
 			}
+
+			if (operation[0] != SCSI_REQUEST_SENSE_6)
+				lun->last_csw_status = status.status;
 
 			if (status.status == USB_MASSBULK_CSW_STATUS_COMMAND_PASSED) {
 				// the operation is complete and has succeeded
@@ -665,6 +673,7 @@ usb_disk_request_sense(device_lun *lun, err_act *_action)
 	commandBlock[4] = dataLength;
 
 	scsi_request_sense_6_parameter parameter;
+	memset(&parameter, 0, sizeof(parameter));
 	status_t result = B_ERROR;
 	for (uint32 tries = 0; tries < 3; tries++) {
 		result = usb_disk_operation(lun, commandBlock, 6, &parameter,
@@ -678,6 +687,10 @@ usb_disk_request_sense(device_lun *lun, err_act *_action)
 			strerror(result));
 		return result;
 	}
+
+	STATIC_ASSERT(sizeof(parameter) == USB_DISK_SENSE_SIZE);
+	memcpy(lun->last_sense, &parameter, USB_DISK_SENSE_SIZE);
+	lun->last_sense_valid = true;
 
 	const char *label = NULL;
 	err_act action = err_act_fail;
@@ -1212,6 +1225,9 @@ usb_disk_attach(device_node *node, usb_device newDevice, void **cookie)
 		lun->media_present = true;
 		lun->media_changed = true;
 		lun->io_scheduler = NULL;
+		lun->last_csw_status = USB_MASSBULK_CSW_STATUS_COMMAND_PASSED;
+		lun->last_sense_valid = false;
+		memset(lun->last_sense, 0, sizeof(lun->last_sense));
 
 		memset(lun->vendor_name, 0, sizeof(lun->vendor_name));
 		memset(lun->product_name, 0, sizeof(lun->product_name));
@@ -1614,6 +1630,124 @@ handle_media_change(device_lun *lun, MutexLocker& locker)
 }
 
 
+/*!	Runs a command supplied by userland (B_RAW_DEVICE_COMMAND), like the
+	scsi_periph ioctl does for SCSI/ATAPI devices. The command is attempted
+	exactly once. Failures reported by the device are returned in the
+	command's status fields and sense data; only problems on our side (bad
+	arguments, no memory, bad addresses) are returned as an error.
+	The io_lock must be held.
+*/
+static status_t
+usb_disk_raw_command(device_lun *lun, raw_device_command *command)
+{
+	if (lun->device->is_ufi)
+		return B_DEV_INVALID_IOCTL;
+
+	if (command->command_length == 0
+		|| command->command_length > sizeof(command->command)
+		|| (lun->device->is_atapi
+			&& command->command_length > ATAPI_COMMAND_LENGTH)
+		|| command->data_length > USB_DISK_MAX_RAW_TRANSFER
+		|| (command->data_length != 0 && command->data == NULL)) {
+		return B_BAD_VALUE;
+	}
+
+	// The driver runs REQUEST SENSE itself after a failed command and returns
+	// the data as sense data; running it here would clobber that state.
+	if (command->command[0] == SCSI_REQUEST_SENSE_6)
+		return B_BAD_VALUE;
+
+	const bool dataIn = (command->flags & B_RAW_DEVICE_DATA_IN) != 0;
+	const bool dataOut = !dataIn && command->data_length != 0;
+	const bool userData = command->data != NULL
+		&& IS_USER_ADDRESS(command->data);
+	if (command->data != NULL && !userData && is_called_via_syscall())
+		return B_BAD_ADDRESS;
+
+	const bool userSense = command->sense_data != NULL
+		&& IS_USER_ADDRESS(command->sense_data);
+	if (command->sense_data != NULL && !userSense && is_called_via_syscall())
+		return B_BAD_ADDRESS;
+
+	// Always bounce through a kernel buffer; the transfer may block.
+	uint8 *buffer = NULL;
+	if (command->data_length != 0) {
+		buffer = (uint8 *)malloc(command->data_length);
+		if (buffer == NULL)
+			return B_NO_MEMORY;
+		if (dataOut) {
+			if (userData) {
+				if (user_memcpy(buffer, command->data, command->data_length)
+						!= B_OK) {
+					free(buffer);
+					return B_BAD_ADDRESS;
+				}
+			} else
+				memcpy(buffer, command->data, command->data_length);
+		} else
+			memset(buffer, 0, command->data_length);
+	}
+
+	uint8 commandBlock[sizeof(command->command)];
+	memcpy(commandBlock, command->command, sizeof(commandBlock));
+
+	size_t dataLength = command->data_length;
+	err_act action = err_act_ok;
+	status_t result = usb_disk_operation(lun, commandBlock,
+		command->command_length, buffer, &dataLength, dataIn, &action);
+
+	status_t status = B_OK;
+	if (result == B_OK) {
+		command->scsi_status = SCSI_DEVICE_STATUS_GOOD;
+		command->cam_status = SCSI_CAM_REQ_CMP;
+	} else if (lun->last_csw_status == USB_MASSBULK_CSW_STATUS_COMMAND_FAILED) {
+		command->scsi_status = SCSI_DEVICE_STATUS_CHECK_CONDITION;
+		command->cam_status = SCSI_CAM_REQ_CMP_ERR;
+		if (lun->last_sense_valid)
+			command->cam_status |= SCSI_CAM_AUTOSNS_VALID;
+	} else {
+		// The transfer or the transport itself failed; there is no SCSI
+		// status to report.
+		command->scsi_status = SCSI_DEVICE_STATUS_GOOD;
+		command->cam_status = (result == B_TIMED_OUT)
+			? SCSI_CAM_CMD_TIMEOUT : SCSI_CAM_REQ_CMP_ERR;
+		dataLength = 0;
+	}
+
+	size_t senseLength = 0;
+	if ((command->cam_status & SCSI_CAM_AUTOSNS_VALID) != 0
+		&& command->sense_data != NULL) {
+		senseLength = min_c(command->sense_data_length,
+			(size_t)USB_DISK_SENSE_SIZE);
+		if (userSense) {
+			if (user_memcpy(command->sense_data, lun->last_sense, senseLength)
+					!= B_OK) {
+				status = B_BAD_ADDRESS;
+			}
+		} else
+			memcpy(command->sense_data, lun->last_sense, senseLength);
+	}
+
+	if (status == B_OK && dataIn && dataLength != 0) {
+		if (userData) {
+			if (user_memcpy(command->data, buffer, dataLength) != B_OK)
+				status = B_BAD_ADDRESS;
+		} else
+			memcpy(command->data, buffer, dataLength);
+	}
+
+	free(buffer);
+
+	if ((command->flags & B_RAW_DEVICE_REPORT_RESIDUAL) != 0) {
+		// like scsi_periph, report the number of bytes actually used
+		command->data_length = dataLength;
+		command->sense_data_length = senseLength;
+	}
+
+	return status;
+}
+
+
 static status_t
 usb_disk_ioctl(void *cookie, uint32 op, void *buffer, size_t length)
 {
@@ -1827,6 +1961,34 @@ usb_disk_ioctl(void *cookie, uint32 op, void *buffer, size_t length)
 
 			iconData.icon_size = icon->icon_size;
 			return user_memcpy(buffer, &iconData, sizeof(device_icon));
+		}
+
+		case B_RAW_DEVICE_COMMAND:
+		{
+			if (length < sizeof(raw_device_command))
+				return B_BUFFER_OVERFLOW;
+
+			raw_device_command command;
+			raw_device_command *commandBuffer;
+			if (IS_USER_ADDRESS(buffer)) {
+				if (user_memcpy(&command, buffer, sizeof(command)) != B_OK)
+					return B_BAD_ADDRESS;
+				commandBuffer = &command;
+			} else if (is_called_via_syscall()) {
+				return B_BAD_ADDRESS;
+			} else
+				commandBuffer = (raw_device_command *)buffer;
+
+			status_t result = acquire_io_lock(lun->device, locker, ioLocker);
+			if (result != B_OK)
+				return result;
+
+			result = usb_disk_raw_command(lun, commandBuffer);
+			if (result == B_OK && commandBuffer == &command
+				&& user_memcpy(buffer, &command, sizeof(command)) != B_OK) {
+				result = B_BAD_ADDRESS;
+			}
+			return result;
 		}
 
 		case B_GET_DEVICE_NAME:
