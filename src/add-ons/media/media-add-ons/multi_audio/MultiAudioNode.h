@@ -258,6 +258,9 @@ private:
 	static	int32				_SenderThreadEntry(void* data);
 			void				_StartSender();
 			void				_StopSender();
+			uint32				_DefaultBufferLength();
+			uint32				_BufferLength(uint32 frames);
+			uint32				_OfferedBufferFrames(uint32 frames);
 			BBuffer*	 		_FillNextBuffer(multi_buffer_info& info,
 									node_output& output);
 			void				_UpdateTimeSource(multi_buffer_info& info,

@@ -142,6 +142,26 @@ MultiAudioDevice::SetBufferFrames(uint32 frames)
 }
 
 
+uint32
+MultiAudioDevice::BufferFramesFor(uint32 frames, uint32* recordFrames) const
+{
+	if (recordFrames != NULL)
+		*recordFrames = 0;
+	if (fDevice < 0)
+		return 0;
+	multi_buffer_frames query;
+	memset(&query, 0, sizeof(query));
+	query.request_frames = frames;
+	if (ioctl(fDevice, B_MULTI_GET_BUFFER_FRAMES, &query, sizeof(query))
+			!= 0)
+		return 0;
+	if (recordFrames != NULL)
+		*recordFrames = query.record_frames;
+	return query.playback_frames != 0
+		? query.playback_frames : query.record_frames;
+}
+
+
 status_t
 MultiAudioDevice::ForceStop()
 {

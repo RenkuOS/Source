@@ -40,8 +40,15 @@
 
 // The buffer lengths offered besides the driver's default, in frames. Shorter
 // buffers mean less latency and more wake-ups; the driver rounds a request to
-// what its hardware can do. Nothing below 128.
-static const uint32 kBufferFrameChoices[] = {128, 256, 512, 1024, 2048};
+// what its hardware can do. One step between each doubling up to 512, three
+// from there. These are the lengths asked for: a driver that answers
+// B_MULTI_GET_BUFFER_FRAMES (usb_audio) has the menu show what
+// it runs for each instead. usb_audio rounds a high-speed request down to
+// whole milliseconds, at least one (48 frames at 48 kHz: 64 runs 48, 640
+// runs 624), and caps it so its transfers fit the host controller's
+// schedule: 1152 frames at 48 kHz, its default (Stream::_HighSpeedPackets()).
+static const uint32 kBufferFrameChoices[] = {64, 128, 192, 256, 384, 512,
+	640, 768, 896, 1024, 1280, 1536, 1792, 2048};
 
 // Only these drivers get the choice: they round a request to a length their
 // hardware runs. hda passes any length straight to the controller. On an
@@ -52,6 +59,36 @@ static const uint32 kBufferFrameChoices[] = {128, 256, 512, 1024, 2048};
 // played cleanly, changed live too. Every other driver keeps its own default,
 // as before.
 static const char* const kBufferFramesDrivers[] = {"/dev/audio/hmulti/usb/"};
+
+
+// How long \a frames last at \a rate, for the buffer size menu: "24 ms" for a
+// whole number of milliseconds, which is what usb_audio runs, else to a
+// tenth ("1.5 ms").
+static BString
+buffer_duration(uint32 frames, float rate)
+{
+	double ms = frames * 1000.0 / rate;
+	double whole = floor(ms + 0.5);
+	BString text;
+	if (fabs(ms - whole) < 0.001)
+		text.SetToFormat(B_TRANSLATE("%.0f ms"), whole);
+	else
+		text.SetToFormat(B_TRANSLATE("%.1f ms"), ms);
+	return text;
+}
+
+
+// "; capture 768" when capture runs \a record frames per buffer and not the
+// \a playback frames of the item; empty when they are the same, or the
+// device does not record or cannot say.
+static BString
+capture_note(uint32 record, uint32 playback)
+{
+	BString text;
+	if (record != 0 && record != playback)
+		text.SetToFormat(B_TRANSLATE("; capture %" B_PRIu32), record);
+	return text;
+}
 
 
 static bool
@@ -1589,6 +1626,10 @@ MultiAudioNode::GetParameterValue(int32 id, bigtime_t* lastChange, void* value,
 		uint32 frames = fDevice->BufferFrames();
 		if (!offers_buffer_frames(fDevice->Path()) || *size < sizeof(frames))
 			return B_ERROR;
+		// As the menu offers it, so that it matches an item: after a rate
+		// change the length asked for can run as another one.
+		if (fDevice->BufferFramesFor(0) != 0)
+			frames = _OfferedBufferFrames(frames);
 
 		memcpy(value, &frames, sizeof(frames));
 		*size = sizeof(frames);
@@ -2068,28 +2109,97 @@ MultiAudioNode::_CreateBufferFramesParameter(BParameterGroup* group)
 	// of one buffer, not the latency, which depends on the driver and the
 	// device as well (docs/LATENCY.md measures it).
 	fBufferLabelsRate = fDevice->FormatInfo().output.rate;
-	fBufferLabelsDefault = fDevice->DefaultBufferFrames();
+	fBufferLabelsDefault = _DefaultBufferLength();
 	float rate = MultiAudio::convert_to_sample_rate(fBufferLabelsRate);
 
-	BString name;
+	// Capture can run shorter than playback (usb_audio: a capture transfer
+	// must fit one 128 KB block at the full packet size, 768 frames at 48 kHz
+	// on the RMX2); where it does, the item says so.
+	uint32 defaultRecord = 0;
+	fDevice->BufferFramesFor(0, &defaultRecord);
+	BString defaultName;
 	if (fBufferLabelsDefault != 0 && rate > 0) {
-		name.SetToFormat(B_TRANSLATE("Driver default (%" B_PRIu32
-				" frames, %.1f ms)"), fBufferLabelsDefault,
-			fBufferLabelsDefault * 1000.0 / rate);
+		defaultName.SetToFormat(B_TRANSLATE("Driver default (%" B_PRIu32
+				" frames, %s%s)"), fBufferLabelsDefault,
+			buffer_duration(fBufferLabelsDefault, rate).String(),
+			capture_note(defaultRecord, fBufferLabelsDefault).String());
 	} else
-		name = B_TRANSLATE("Driver default");
-	parameter->AddItem(0, name);
-	for (size_t i = 0; i < B_COUNT_OF(kBufferFrameChoices); i++) {
-		if (rate > 0) {
-			name.SetToFormat(B_TRANSLATE("%" B_PRIu32 " frames (%.1f ms)"),
-				kBufferFrameChoices[i],
-				kBufferFrameChoices[i] * 1000.0 / rate);
-		} else {
-			name.SetToFormat(B_TRANSLATE("%" B_PRIu32 " frames"),
-				kBufferFrameChoices[i]);
-		}
-		parameter->AddItem(kBufferFrameChoices[i], name);
+		defaultName = B_TRANSLATE("Driver default");
+
+	// Each choice is offered as the length the driver really runs for it,
+	// when the driver can say (B_MULTI_GET_BUFFER_FRAMES): usb_audio
+	// rounds to whole milliseconds and caps the length, so 64 frames runs 48
+	// at 48 kHz, and at 44.1 kHz only multiples of 441 exist. Choices that
+	// come out the same are offered once, and one that comes out at the
+	// default length is the default. The default goes where its length falls
+	// among the others; until its length is known, first.
+	bool defaultAdded = false;
+	if (fBufferLabelsDefault == 0) {
+		parameter->AddItem(0, defaultName);
+		defaultAdded = true;
 	}
+	uint32 lastAdded = 0;
+	BString name;
+	for (size_t i = 0; i < B_COUNT_OF(kBufferFrameChoices); i++) {
+		uint32 record = 0;
+		uint32 frames = fDevice->BufferFramesFor(kBufferFrameChoices[i],
+			&record);
+		if (frames == 0)
+			frames = kBufferFrameChoices[i];
+		if (frames == lastAdded || frames == fBufferLabelsDefault)
+			continue;
+		if (!defaultAdded && fBufferLabelsDefault < frames) {
+			parameter->AddItem(0, defaultName);
+			defaultAdded = true;
+		}
+		if (rate > 0) {
+			name.SetToFormat(B_TRANSLATE("%" B_PRIu32 " frames (%s%s)"),
+				frames, buffer_duration(frames, rate).String(),
+				capture_note(record, frames).String());
+		} else {
+			name.SetToFormat(B_TRANSLATE("%" B_PRIu32 " frames"), frames);
+		}
+		parameter->AddItem(frames, name);
+		lastAdded = frames;
+	}
+	if (!defaultAdded)
+		parameter->AddItem(0, defaultName);
+}
+
+
+/*!	The driver's default length at the current format: what it says it
+	would run for a request of 0, or else what it ran the last time it was
+	asked for its default at this rate. 0 if unknown.
+*/
+uint32
+MultiAudioNode::_DefaultBufferLength()
+{
+	uint32 frames = fDevice->BufferFramesFor(0);
+	return frames != 0 ? frames : fDevice->DefaultBufferFrames();
+}
+
+
+/*!	The length the driver runs for a request of \a frames: its own answer
+	if it gives one, else \a frames as asked.
+*/
+uint32
+MultiAudioNode::_BufferLength(uint32 frames)
+{
+	uint32 actual = fDevice->BufferFramesFor(frames);
+	return actual != 0 ? actual : frames;
+}
+
+
+/*!	\a frames as the buffer size menu offers it: the driver's length for it,
+	or 0 (the default) if that is the default length.
+*/
+uint32
+MultiAudioNode::_OfferedBufferFrames(uint32 frames)
+{
+	if (frames == 0)
+		return 0;
+	uint32 actual = _BufferLength(frames);
+	return actual == _DefaultBufferLength() ? 0 : actual;
 }
 
 
@@ -2104,7 +2214,7 @@ MultiAudioNode::_UpdateBufferFramesLabels()
 	if (fWeb == NULL || !offers_buffer_frames(fDevice->Path()))
 		return;
 	if (fDevice->FormatInfo().output.rate == fBufferLabelsRate
-		&& fDevice->DefaultBufferFrames() == fBufferLabelsDefault)
+		&& _DefaultBufferLength() == fBufferLabelsDefault)
 		return;
 
 	fWeb = MakeParameterWeb();
@@ -2124,12 +2234,21 @@ MultiAudioNode::_ChangeBufferFrames(uint32 frames)
 {
 	// The value can come from the settings file: take only the offered ones,
 	// on a device that offers them. (The parameter lookup in
-	// SetParameterValue() does not reject an id the web lacks.)
+	// SetParameterValue() does not reject an id the web lacks.) A driver
+	// that says what it runs for a request is offered every length it runs
+	// (see _CreateBufferFramesParameter()), so any length up to the longest
+	// choice is fine, as what the driver makes of it.
 	if (!offers_buffer_frames(fDevice->Path()))
 		return;
 	bool offered = frames == 0;
-	for (size_t i = 0; i < B_COUNT_OF(kBufferFrameChoices); i++)
-		offered |= frames == kBufferFrameChoices[i];
+	if (fDevice->BufferFramesFor(0) != 0) {
+		offered |= frames
+			<= kBufferFrameChoices[B_COUNT_OF(kBufferFrameChoices) - 1];
+		frames = _OfferedBufferFrames(frames);
+	} else {
+		for (size_t i = 0; i < B_COUNT_OF(kBufferFrameChoices); i++)
+			offered |= frames == kBufferFrameChoices[i];
+	}
 	if (!offered || frames == fDevice->BufferFrames())
 		return;
 
