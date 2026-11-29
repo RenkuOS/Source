@@ -28,8 +28,10 @@ KernelAddon radeon_hd :
 
 	# gfx8
 	Engine.cpp
+	Fence.cpp
 	GfxRing.cpp
 	Gpu.cpp
+	IhRing.cpp
 	Smu8.cpp
 	: libgraphicscommon.a
 ;

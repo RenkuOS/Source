@@ -476,24 +476,14 @@ debug_stats(radeon_client* client, void* buffer, size_t length)
 }
 
 
+/*!	Returns the card's engine with its lock held, creating it (and the
+	radeon_engine) if needed. The engine is not brought up here.
+*/
 static status_t
-debug_gfx_test(radeon_client* client, void* buffer, size_t length)
+lock_engine(radeon_client* client, radeon_engine*& _engine)
 {
-	status_t status = check_user_buffer(buffer, length,
-		sizeof(radeon_gpu_debug_gfx_test));
-	if (status != B_OK)
-		return status;
-
-	radeon_gpu_debug_gfx_test request;
-	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
-		return B_BAD_ADDRESS;
-	if (request.flags != 0)
-		return B_BAD_VALUE;
-
 	radeon_info& info = *client->info;
 	radeon_gpu* gpu = client->gpu;
-	uint32 steps = 0;
-	bigtime_t fenceTime = 0;
 
 	mutex_lock(&gLock);
 	if (info.engine == NULL) {
@@ -513,30 +503,56 @@ debug_gfx_test(radeon_client* client, void* buffer, size_t length)
 	if (engine->engine == NULL) {
 		// The engine's own reference keeps the registers and the frame
 		// buffer mapped (at the same addresses) for as long as it exists.
-		status = radeon_hd_acquire_device(info);
-		if (status == B_OK) {
-			uint64 regionOffset
-				= gpu->vramSize - RADEON_GPU_ENGINE_RESERVED_BYTES;
-			engine->engine = new(std::nothrow) gfx8::Engine(
-				(volatile uint32*)info.registers,
-				info.shared_info->frame_buffer, gpu->vramGpuBase,
-				regionOffset, RADEON_GPU_ENGINE_RESERVED_BYTES);
-			if (engine->engine == NULL) {
-				radeon_hd_release_device(info);
-				status = B_NO_MEMORY;
-			} else {
-				LOG("gfx engine region at carve-out offset %#" B_PRIx64
-					" (MC %#" B_PRIx64 "), %d MB\n", regionOffset,
-					gpu->vramGpuBase + regionOffset,
-					RADEON_GPU_ENGINE_RESERVED_BYTES / (1024 * 1024));
-			}
+		status_t status = radeon_hd_acquire_device(info);
+		if (status != B_OK) {
+			mutex_unlock(&engine->lock);
+			return status;
 		}
+
+		uint64 regionOffset = gpu->vramSize - RADEON_GPU_ENGINE_RESERVED_BYTES;
+		engine->engine = new(std::nothrow) gfx8::Engine(
+			(volatile uint32*)info.registers, info.shared_info->frame_buffer,
+			gpu->vramGpuBase, regionOffset, RADEON_GPU_ENGINE_RESERVED_BYTES,
+			info.pci, gPCI);
+		if (engine->engine == NULL) {
+			radeon_hd_release_device(info);
+			mutex_unlock(&engine->lock);
+			return B_NO_MEMORY;
+		}
+		LOG("gfx engine region at carve-out offset %#" B_PRIx64 " (MC %#"
+			B_PRIx64 "), %d MB\n", regionOffset,
+			gpu->vramGpuBase + regionOffset,
+			RADEON_GPU_ENGINE_RESERVED_BYTES / (1024 * 1024));
 	}
 
-	if (status == B_OK)
-		status = engine->engine->Test(steps, fenceTime);
+	_engine = engine;
+	return B_OK;
+}
 
-	mutex_unlock(&engine->lock);
+
+static status_t
+debug_gfx_test(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_debug_gfx_test));
+	if (status != B_OK)
+		return status;
+
+	radeon_gpu_debug_gfx_test request;
+	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (request.flags != 0)
+		return B_BAD_VALUE;
+
+	uint32 steps = 0;
+	bigtime_t fenceTime = 0;
+
+	radeon_engine* engine;
+	status = lock_engine(client, engine);
+	if (status == B_OK) {
+		status = engine->engine->Test(steps, fenceTime);
+		mutex_unlock(&engine->lock);
+	}
 
 	LOG("team %" B_PRId32 ": gfx test: steps %#" B_PRIx32 ", fence %" B_PRId64
 		" us: %s\n", client->team, steps, fenceTime, strerror(status));
@@ -545,6 +561,62 @@ debug_gfx_test(radeon_client* client, void* buffer, size_t length)
 	request.fence_us = fenceTime;
 	request.status = status;
 	request._reserved = 0;
+	if (user_memcpy(buffer, &request, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	return status;
+}
+
+
+static status_t
+debug_irq_test(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_debug_irq_test));
+	if (status != B_OK)
+		return status;
+
+	radeon_gpu_debug_irq_test request;
+	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (request.count > RADEON_GPU_IRQ_TEST_MAX_COUNT)
+		return B_BAD_VALUE;
+
+	gfx8::Engine::IrqTestResult result;
+	memset(&result, 0, sizeof(result));
+
+	radeon_engine* engine;
+	status = lock_engine(client, engine);
+	if (status == B_OK) {
+		status = engine->engine->IrqTest(request.count, result);
+		mutex_unlock(&engine->lock);
+	}
+
+	LOG("team %" B_PRId32 ": irq test: %" B_PRIu32 "/%" B_PRIu32 " fences, "
+		"latency %" B_PRId64 "/%" B_PRId64 "/%" B_PRId64 " us, %" B_PRIu64
+		" interrupts (%s), %" B_PRIu64 " entries, %" B_PRIu64 " EOP, %"
+		B_PRIu64 " overflows, %" B_PRIu64 " VM faults, %" B_PRIu64
+		" unknown (last src %" B_PRIu32 " data %#" B_PRIx32 "): %s\n",
+		client->team, result.completed, request.count,
+		result.latencyMin, result.latencyAvg, result.latencyMax,
+		result.stats.interrupts, result.stats.msi ? "MSI" : "legacy",
+		result.stats.entries, result.stats.eop, result.stats.overflows,
+		result.stats.vmFaults, result.stats.unknown,
+		result.stats.lastUnknownSource, result.stats.lastUnknownSrcData,
+		strerror(status));
+
+	request.completed = result.completed;
+	request.latency_min_us = result.latencyMin;
+	request.latency_avg_us = result.latencyAvg;
+	request.latency_max_us = result.latencyMax;
+	request.interrupts = result.stats.interrupts;
+	request.ih_entries = result.stats.entries;
+	request.ih_overflows = result.stats.overflows;
+	request.eop_interrupts = result.stats.eop;
+	request.vm_faults = result.stats.vmFaults;
+	request.unknown_sources = result.stats.unknown;
+	request.status = status;
+	request.msi = result.stats.msi ? 1 : 0;
 	if (user_memcpy(buffer, &request, sizeof(request)) != B_OK)
 		return B_BAD_ADDRESS;
 
@@ -680,11 +752,14 @@ render_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			return debug_stats(client, buffer, length);
 		case RADEON_GPU_DEBUG_GFX_TEST:
 			return debug_gfx_test(client, buffer, length);
+		case RADEON_GPU_DEBUG_IRQ_TEST:
+			return debug_irq_test(client, buffer, length);
 #else
 		case RADEON_GPU_DEBUG_ALLOC:
 		case RADEON_GPU_DEBUG_FREE:
 		case RADEON_GPU_DEBUG_STATS:
 		case RADEON_GPU_DEBUG_GFX_TEST:
+		case RADEON_GPU_DEBUG_IRQ_TEST:
 			return B_NOT_SUPPORTED;
 #endif
 	}

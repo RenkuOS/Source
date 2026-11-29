@@ -51,6 +51,19 @@ status_t fence_and_wait(Gpu& gpu, Ring& ring, const char* what,
 	bigtime_t* _elapsed = NULL);
 
 
+// Emits an end-of-pipe fence like fence_and_wait() and commits it, without
+// waiting; with `interrupt`, the CP raises an EOP interrupt once the
+// sequence number is written. Returns the sequence number.
+status_t submit_fence(Gpu& gpu, Ring& ring, bool interrupt,
+	uint32& _sequence);
+
+// The write-back dword the fences write their sequence number to.
+volatile uint32* fence_address(Ring& ring);
+
+// Switches the CP's gfx ring EOP (TIME_STAMP) interrupt on, and every other
+// CP_INT_CNTL_RING0 source off; or switches it off.
+void enable_eop_interrupt(Gpu& gpu, bool enable);
+
 }	// namespace gfx8
 
 

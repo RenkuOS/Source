@@ -50,6 +50,7 @@ enum {
 	RADEON_GPU_DEBUG_FREE,
 	RADEON_GPU_DEBUG_STATS,
 	RADEON_GPU_DEBUG_GFX_TEST,
+	RADEON_GPU_DEBUG_IRQ_TEST,
 };
 
 
@@ -115,6 +116,34 @@ struct radeon_gpu_debug_gfx_test {
 	uint64	fence_us;			// out: fence test's EOP latency
 	int32	status;				// out
 	uint32	_reserved;
+};
+
+
+// RADEON_GPU_DEBUG_IRQ_TEST: brings the gfx engine up as
+// RADEON_GPU_DEBUG_GFX_TEST does if it isn't running, then submits `count`
+// EOP fences on gfx ring 0 one at a time and waits for each by interrupt
+// (1 s each; at the first timeout it stops and reports B_TIMED_OUT). Fails
+// with B_DEV_NOT_READY if the interrupt handler ring (IH) isn't running,
+// which leaves the engine's fences polled. The IH statistics are
+// cumulative since the IH started. The ioctl returns `status`.
+#define RADEON_GPU_IRQ_TEST_MAX_COUNT	100000
+
+struct radeon_gpu_debug_irq_test {
+	uint32	count;				// in: fences to submit and wait for one by
+								// one (0 = only report the statistics), at
+								// most RADEON_GPU_IRQ_TEST_MAX_COUNT
+	uint32	completed;			// out
+	uint64	latency_min_us;		// out: submit to wake
+	uint64	latency_avg_us;		// out
+	uint64	latency_max_us;		// out
+	uint64	interrupts;			// out: interrupts the IH handler took
+	uint64	ih_entries;			// out: IH ring entries processed
+	uint64	ih_overflows;		// out: IH ring overflows
+	uint64	eop_interrupts;		// out: gfx ring EOP entries
+	uint64	vm_faults;			// out: VM fault entries
+	uint64	unknown_sources;	// out: entries from other sources
+	int32	status;				// out
+	uint32	msi;				// out: 1 if MSI is used
 };
 
 
