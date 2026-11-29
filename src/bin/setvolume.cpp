@@ -8,9 +8,11 @@
 #include <MediaRoster.h>
 #include <ParameterWeb.h>
 
+#include <fcntl.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 
 extern const char *__progname;
@@ -91,6 +93,14 @@ handleMicrophone(BMediaRoster *roster, int mute)
 			sProgramName);
 		delete web;
 		return 1;
+	}
+
+	// Light the microphone mute LED, if a driver publishes one
+	// (thinkpad_hkey does).
+	int led = open("/dev/misc/mic_mute_led", O_WRONLY);
+	if (led >= 0) {
+		write(led, mute ? "1" : "0", 1);
+		close(led);
 	}
 
 	printf("Microphone %s\n", mute ? "muted" : "unmuted");
