@@ -12,6 +12,9 @@
 // allocator's and that the engine stays up after the last close. With
 // --irq, it checks the engine's interrupts: fences waited for by interrupt,
 // their latency, no interrupt storm when idle, and two waiters at once.
+// With --vm, it runs the kernel's GPU virtual memory self-test: writes
+// through a page table in VMID 1, and a fault that must not stall the GPU,
+// repeated with interrupt fences in between.
 // Exits with 0 only if every check passed.
 //
 // The tests that need the render node's debug ioctls are
@@ -75,6 +78,15 @@ static void
 Log(const char* format, ...) __attribute__((format(printf, 1, 2)));
 
 
+// --vm: each step is written to disk before the next starts, so the last
+// line on the stick after a crash names the step that crashed.
+static bool sSyncSteps = false;
+
+
+static void
+Step(const char* format, ...) __attribute__((format(printf, 1, 2)));
+
+
 static void
 Log(const char* format, ...)
 {
@@ -100,6 +112,22 @@ Log(const char* format, ...)
 	fflush(stdout);
 	if (sDprintf >= 0)
 		write(sDprintf, line, length);
+}
+
+
+static void
+Step(const char* format, ...)
+{
+	if (!sSyncSteps)
+		return;
+
+	char line[256];
+	va_list args;
+	va_start(args, format);
+	vsnprintf(line, sizeof(line), format, args);
+	va_end(args);
+	Log("step: %s", line);
+	sync();
 }
 
 
@@ -1122,6 +1150,138 @@ test_irq()
 }
 
 
+//	#pragma mark - --vm
+
+
+static const uint32 kVmAllSteps = 0x3f;
+	// 1 GMC init, 2 VRAM write, 4 system write, 8 fault raised, 16 no stall
+	// after the fault, 32 fault cleared
+static const uint32 kVmFaultVmid = 1;
+static const uint64 kVmFaultPage = 0x900;
+	// the unmapped VA 0x900000 the second IB writes to
+static const int kVmRepeats = 20;
+static const uint32 kVmIrqFences = 100;
+
+
+// Runs RADEON_GPU_DEBUG_VM_TEST. Returns the ioctl's status, or the
+// request's if the ioctl went through.
+static status_t
+vm_test(int fd, radeon_gpu_debug_vm_test& request)
+{
+	memset(&request, 0, sizeof(request));
+	status_t status = gpu_ioctl(fd, RADEON_GPU_DEBUG_VM_TEST, &request,
+		sizeof(request));
+	if (status == B_OK)
+		status = request.status;
+	return status;
+}
+
+
+// Checks one VM_TEST's results. Logs only failures unless verbose is set.
+static bool
+check_vm_test(status_t status, const radeon_gpu_debug_vm_test& request,
+	bool verbose, const char* what)
+{
+	return Check(status == B_OK && request.result == kVmAllSteps
+			&& request.fault_vmid == kVmFaultVmid
+			&& request.fault_va >> 12 == kVmFaultPage, verbose,
+		"%s: %s, result %#" B_PRIx32 " (expected %#" B_PRIx32 "), fault at "
+		"%#" B_PRIx64 " (page %#" B_PRIx64 " expected) in VMID %" B_PRIu32
+		" (%" B_PRIu32 " expected), status %#" B_PRIx32, what,
+		strerror(status), request.result, kVmAllSteps, request.fault_va,
+		kVmFaultPage, request.fault_vmid, kVmFaultVmid, request.fault_status);
+}
+
+
+static int
+test_vm()
+{
+	Step("opening the render node");
+	char path[B_PATH_NAME_LENGTH];
+	int fd = open_node(path, sizeof(path));
+	if (fd < 0) {
+		Log("FAIL: no radeon_hd render node in " RADEON_GPU_DEVICE_DIRECTORY);
+		Log("1 checks, 1 failed");
+		return 1;
+	}
+	Log("opened %s", path);
+	if (!have_debug_ioctls(fd))
+		return skip_without_debug_ioctls(fd, "--vm");
+
+	radeon_gpu_debug_vm_test request;
+	Step("first VM_TEST");
+	status_t status = vm_test(fd, request);
+	if (!check_vm_test(status, request, true, "first VM_TEST")) {
+		close(fd);
+		Log("%d checks, %d failed", sChecks, sFailed);
+		return 1;
+	}
+	Log("first VM_TEST: mapped IB submit to fence %" B_PRIu64 " us, fault "
+		"status %#" B_PRIx32 ", %" B_PRIu64 " VM faults so far",
+		request.latency_us, request.fault_status, request.vm_faults);
+
+	// Repeated faults must neither stall the GPU nor stop the interrupt
+	// fences: an IRQ_TEST between the runs checks the latter.
+	uint64 vmFaults = request.vm_faults;
+	uint64 minLatency = ~0ULL;
+	uint64 maxLatency = 0;
+	int passed = 0;
+	int failedBefore = sFailed;
+	for (int i = 0; i < kVmRepeats; i++) {
+		char what[64];
+		snprintf(what, sizeof(what), "VM_TEST %d", i + 2);
+
+		radeon_gpu_debug_irq_test irq;
+		Step("IRQ_TEST before %s", what);
+		status = irq_test(fd, kVmIrqFences, irq);
+		Check(status == B_OK && irq.completed == kVmIrqFences, false,
+			"IRQ_TEST count %" B_PRIu32 " before %s: %s, %" B_PRIu32
+			" completed", kVmIrqFences, what, strerror(status), irq.completed);
+
+		Step("%s", what);
+		status = vm_test(fd, request);
+		if (!check_vm_test(status, request, false, what))
+			continue;
+		uint64 newFaults = request.vm_faults - vmFaults;
+		Check(request.vm_faults > vmFaults, false, "%s: VM faults %" B_PRIu64
+			", did not grow from %" B_PRIu64, what, request.vm_faults,
+			vmFaults);
+		// Each VM_TEST makes two faulting writes.
+		if (newFaults != 2) {
+			Log("%s: %" B_PRIu64 " new VM faults (2 expected)", what,
+				newFaults);
+		}
+		vmFaults = request.vm_faults;
+		passed++;
+		if (request.latency_us < minLatency)
+			minLatency = request.latency_us;
+		if (request.latency_us > maxLatency)
+			maxLatency = request.latency_us;
+	}
+	Check(sFailed == failedBefore, true, "%d more VM_TESTs, each after an "
+		"IRQ_TEST of %" B_PRIu32 " fences: %d checks failed", kVmRepeats,
+		kVmIrqFences, sFailed - failedBefore);
+	if (passed > 0) {
+		Log("mapped IB submit to fence: min %" B_PRIu64 " us, max %" B_PRIu64
+			" us", minLatency, maxLatency);
+	}
+
+	// and once more after the last fault
+	radeon_gpu_debug_irq_test irq;
+	Step("IRQ_TEST after the last fault");
+	status = irq_test(fd, kVmIrqFences, irq);
+	Check(status == B_OK && irq.completed == kVmIrqFences, true,
+		"IRQ_TEST count %" B_PRIu32 " after the last fault: %s, %" B_PRIu32
+		" completed", kVmIrqFences, strerror(status), irq.completed);
+	if (status == B_OK)
+		print_irq_stats("after the VM tests", irq);
+	close(fd);
+
+	Log("%d checks, %d failed", sChecks, sFailed);
+	return sFailed == 0 ? 0 : 1;
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -1129,8 +1289,12 @@ main(int argc, char** argv)
 		return test_gfx();
 	if (argc == 2 && strcmp(argv[1], "--irq") == 0)
 		return test_irq();
+	if (argc == 2 && strcmp(argv[1], "--vm") == 0) {
+		sSyncSteps = true;
+		return test_vm();
+	}
 	if (argc != 1) {
-		fprintf(stderr, "usage: %s [--gfx | --irq]\n", argv[0]);
+		fprintf(stderr, "usage: %s [--gfx | --irq | --vm]\n", argv[0]);
 		return 1;
 	}
 
