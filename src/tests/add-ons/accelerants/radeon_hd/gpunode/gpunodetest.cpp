@@ -19,7 +19,11 @@
 // and GPU mapping BOs, the kernel's GPU copy between them, a second
 // client's isolation, how fast the CPU reads and writes VRAM and GTT BOs,
 // that GTT is coherent with the GPU's writes, and that a dead team's BOs
-// and address space are freed.
+// and address space are freed. With --cs, it submits its own IBs: writes
+// checked by the CPU, user fences, many submissions in flight, two clients,
+// waiting and timeouts, freeing and closing while the GPU is busy, refused
+// input, and last a privileged register write and a hang, which may stop
+// the engine.
 // Exits with 0 only if every check passed.
 //
 // The tests that need the render node's debug ioctls are
@@ -85,8 +89,8 @@ static void
 Log(const char* format, ...) __attribute__((format(printf, 1, 2)));
 
 
-// --vm, --bo: each step is written to disk before the next starts, so the last
-// line on the stick after a crash names the step that crashed.
+// --vm, --bo, --cs: each step is written to disk before the next starts, so
+// the last line on the stick after a crash names the step that crashed.
 static bool sSyncSteps = false;
 
 
@@ -119,6 +123,19 @@ Log(const char* format, ...)
 	fflush(stdout);
 	if (sDprintf >= 0)
 		write(sDprintf, line, length);
+
+	// GPUNODE_LOG (set by gfx8-run.sh): every line straight to the stick,
+	// on disk before the test goes on, so a freeze loses nothing.
+	static int sLogFile = -2;
+	if (sLogFile == -2) {
+		const char* path = getenv("GPUNODE_LOG");
+		sLogFile = path != NULL
+			? open(path, O_WRONLY | O_CREAT | O_APPEND, 0644) : -1;
+	}
+	if (sLogFile >= 0) {
+		write(sLogFile, line, length);
+		fsync(sLogFile);
+	}
 }
 
 
@@ -133,6 +150,10 @@ Step(const char* format, ...)
 	va_start(args, format);
 	vsnprintf(line, sizeof(line), format, args);
 	va_end(args);
+	// Gives syslog_daemon time to write the kernel's lines of the previous
+	// step, which sync() then puts on disk.
+	snooze(250000);
+	sync();
 	Log("step: %s", line);
 	sync();
 }
@@ -2750,6 +2771,1115 @@ test_bo()
 }
 
 
+//	#pragma mark - --cs
+
+
+// PM4 type-3 packets for the client IBs, encoded as Linux v6.12
+// drivers/gpu/drm/amd/amdgpu/vid.h and gfx_v8_0.c (MIT) define and emit
+// them, and as gfx8test (gfx8/Ib.cpp, Vm.cpp) runs them on Stoney.
+static const uint32 kPacketWriteData = 0x37;
+static const uint32 kPacketWaitRegMem = 0x3c;
+static const uint32 kPacketDmaData = 0x50;
+static const uint32 kIbNop = 0xffff1000;
+	// PACKET3(PACKET3_NOP, 0x3fff): a one-dword NOP
+static const uint32 kWriteDataDstRegister = 0 << 8;
+static const uint32 kWriteDataDstMemory = 5 << 8;
+	// memory, async (direct); engine ME
+static const uint32 kWriteDataConfirm = 1 << 20;
+static const uint32 kWaitRegMemEqual = 3;
+static const uint32 kWaitRegMemMemory = 1 << 4;
+static const uint32 kWaitRegMemPollInterval = 4;
+	// gfx_v8_0_ring_emit_pipeline_sync()'s
+static const uint32 kDmaDataCpSync = 1u << 31;
+	// engine ME, source and destination by address (SEL 0)
+// Test 9a's privileged register (Linux gmc_8_1_d.h): VMID 1 belongs to the
+// kernel's VM test, which rewrites it on use, so a write that lands is
+// harmless.
+static const uint32 kRegVmContext1PageTableBase = 0x550;
+static const uint32 kPrivilegedValue = 0x0badc0de;
+
+// The test's GPU address space, in kBoVaSlot slots.
+enum {
+	kCsSlotIbVram = 0,		// 64 KB VRAM, READ | EXECUTE
+	kCsSlotIbGtt,			// 64 KB GTT, READ | EXECUTE
+	kCsSlotTarget,			// 64 KB GTT, READ | WRITE
+	kCsSlotPoll,			// 4 KB GTT, READ | WRITE: WAIT_REG_MEM's dword
+	kCsSlotFreed,			// test 6's target
+	kCsSlotCopySource,		// test 7
+	kCsSlotCopyDestination,
+	kCsSlotUnmapped = 20
+};
+
+static const uint64 kCsIbSize = 64 * kKilobyte;
+static const uint32 kCsIbAlign = 8;
+// Dword offsets in the IB BOs (dwords 0-7999: tests 1-4)
+static const uint32 kCsWaitIb = 0x2000;
+static const uint32 kCsFreeIb = 0x2100;
+static const uint32 kCsPrivilegedIb = 0x2200;
+static const uint32 kCsNopIb = 0x3c00;
+static const uint32 kCsWaitIndex = 0x3000;
+	// target dword of test 5
+static const bigtime_t kCsWait = 2000000;
+static const bigtime_t kCsLongWait = 10000000;
+	// longer than the hang timeout: what a test waits at most
+static const bigtime_t kCsHangLimit = RADEON_GPU_HANG_TIMEOUT_US + 1500000;
+static const int kCsPipelined = 1000;
+static const int kCsInterleaved = 100;
+static const int kCsCopies = 200;
+static const uint32 kCsRelease = 0x600d600d;
+static const uint32 kCsNever = 0x0dead0ff;
+static const uint32 kCsMarker = 0x4d41524b;
+static const uint32 kVaExecute = RADEON_GPU_VA_READ | RADEON_GPU_VA_EXECUTE;
+
+
+struct CsClient {
+	int	fd;
+	Bo	ibVram;
+	Bo	ibGtt;
+	Bo	target;
+	Bo	poll;
+	Bo	fence;		// VRAM: the user fence at offset 0
+};
+
+// What test 6's thread does and reports.
+struct CsFree {
+	int				fd;
+	uint32			handle;
+	status_t		status;
+	bigtime_t		end;
+	volatile bool	done;
+};
+
+
+static int sSkipped;
+static int sBusyRetries;
+
+
+static inline uint32
+packet3(uint32 opcode, uint32 count)
+{
+	// PACKET3(op, n): n is the number of dwords after the header, minus 1
+	return (3u << 30) | ((count & 0x3fff) << 16) | ((opcode & 0xff) << 8);
+}
+
+
+static inline uint64
+cs_va(int32 slot, uint32 dword = 0)
+{
+	return va_slot(slot) + dword * 4;
+}
+
+
+static uint32
+write_memory(uint32* packets, uint32 count, uint64 va, uint32 value)
+{
+	packets[count++] = packet3(kPacketWriteData, 3);
+	packets[count++] = kWriteDataDstMemory | kWriteDataConfirm;
+	packets[count++] = (uint32)va;
+	packets[count++] = (uint32)(va >> 32);
+	packets[count++] = value;
+	return count;
+}
+
+
+static uint32
+write_register(uint32* packets, uint32 count, uint32 reg, uint32 value)
+{
+	packets[count++] = packet3(kPacketWriteData, 3);
+	packets[count++] = kWriteDataDstRegister | kWriteDataConfirm;
+	packets[count++] = reg;
+	packets[count++] = 0;
+	packets[count++] = value;
+	return count;
+}
+
+
+// gfx_v8_0_wait_reg_mem(): the ME polls the dword at va until it equals
+// value.
+static uint32
+wait_memory(uint32* packets, uint32 count, uint64 va, uint32 value)
+{
+	packets[count++] = packet3(kPacketWaitRegMem, 5);
+	packets[count++] = kWaitRegMemEqual | kWaitRegMemMemory;
+	packets[count++] = (uint32)va;
+	packets[count++] = (uint32)(va >> 32);
+	packets[count++] = value;
+	packets[count++] = 0xffffffff;
+	packets[count++] = kWaitRegMemPollInterval;
+	return count;
+}
+
+
+// Puts the packets at dword `offset` of the IB BO, padded with NOPs to a
+// multiple of 8 dwords as Linux pads its IBs; returns the padded size.
+static uint32
+put_ib(const Bo& bo, uint32 offset, const uint32* packets, uint32 count)
+{
+	volatile uint32* ib = bo.cpu + offset;
+	uint32 i = 0;
+	for (; i < count; i++)
+		ib[i] = packets[i];
+	for (; i % kCsIbAlign != 0; i++)
+		ib[i] = kIbNop;
+	// drains the write-combining buffers of a VRAM mapping
+	__sync_synchronize();
+	return i;
+}
+
+
+static inline volatile uint64*
+user_fence(const CsClient& client)
+{
+	return (volatile uint64*)client.fence.cpu;
+}
+
+
+static void
+cs_close(CsClient& client)
+{
+	if (client.fd >= 0)
+		close(client.fd);
+	client.fd = -1;
+}
+
+
+// Opens a client with the BOs every test uses, mapped on the CPU and the
+// GPU, its IBs filled with NOPs.
+static bool
+cs_open(const char* path, CsClient& client, const char* what)
+{
+	memset(&client, 0, sizeof(client));
+	client.fd = open(path, O_RDWR | O_CLOEXEC);
+	if (!Check(client.fd >= 0, true, "%s: open %s: %s", what, path,
+			client.fd >= 0 ? "ok" : strerror(errno)))
+		return false;
+
+	const struct {
+		Bo*		bo;
+		uint64	size;
+		uint32	domain;
+		int32	slot;		// -1: not mapped on the GPU
+		uint32	flags;
+	} bos[] = {
+		{ &client.ibVram, kCsIbSize, RADEON_GPU_DOMAIN_VRAM, kCsSlotIbVram,
+			kVaExecute },
+		{ &client.ibGtt, kCsIbSize, RADEON_GPU_DOMAIN_GTT, kCsSlotIbGtt,
+			kVaExecute },
+		{ &client.target, 64 * kKilobyte, RADEON_GPU_DOMAIN_GTT,
+			kCsSlotTarget, kVaReadWrite },
+		{ &client.poll, kPageSize, RADEON_GPU_DOMAIN_GTT, kCsSlotPoll,
+			kVaReadWrite },
+		{ &client.fence, kPageSize, RADEON_GPU_DOMAIN_VRAM, -1, 0 },
+	};
+	for (size_t i = 0; i < sizeof(bos) / sizeof(bos[0]); i++) {
+		Bo& bo = *bos[i].bo;
+		if (!bo_create(client.fd, bos[i].size, 0, bos[i].domain, bo, what)
+			|| !bo_map_cpu(client.fd, bo, what)) {
+			cs_close(client);
+			return false;
+		}
+		if (bos[i].slot < 0)
+			continue;
+		status_t status = va_map(client.fd, bo.handle, bos[i].flags,
+			va_slot(bos[i].slot), 0, bo.size);
+		if (!Check(status == B_OK, false, "%s: VA_MAP of the %" B_PRIu64
+				" KB %s BO at %#" B_PRIx64 ": %s", what, bo.size / kKilobyte,
+				domain_name(bo.domain), va_slot(bos[i].slot),
+				strerror(status))) {
+			cs_close(client);
+			return false;
+		}
+	}
+
+	for (uint32 i = 0; i < kCsIbSize / 4; i++) {
+		client.ibVram.cpu[i] = kIbNop;
+		client.ibGtt.cpu[i] = kIbNop;
+	}
+	__sync_synchronize();
+	return true;
+}
+
+
+static status_t
+cs_submit(int fd, uint64 va, uint32 dwords, uint32 fenceHandle,
+	uint64& sequence)
+{
+	radeon_gpu_cs_ib ib = { va, dwords, 0 };
+	radeon_gpu_cs_submit request;
+	memset(&request, 0, sizeof(request));
+	request.ibs = (uint64)(addr_t)&ib;
+	request.ib_count = 1;
+	request.fence_handle = fenceHandle;
+	// B_BUSY: the ring is full but moving; retry for a bounded time.
+	bigtime_t start = system_time();
+	status_t status;
+	while ((status = gpu_ioctl(fd, RADEON_GPU_CS_SUBMIT, &request,
+			sizeof(request))) == B_BUSY
+		&& system_time() - start < kCsLongWait) {
+		sBusyRetries++;
+		snooze(1000);
+	}
+	sequence = request.sequence;
+	return status;
+}
+
+
+static status_t
+cs_wait(int fd, uint64 sequence, bigtime_t timeout, radeon_gpu_wait& wait,
+	bigtime_t* _elapsed = NULL)
+{
+	memset(&wait, 0, sizeof(wait));
+	wait.sequence = sequence;
+	wait.timeout = timeout;
+	bigtime_t start = system_time();
+	status_t status = gpu_ioctl(fd, RADEON_GPU_WAIT, &wait, sizeof(wait));
+	if (_elapsed != NULL)
+		*_elapsed = system_time() - start;
+	return status;
+}
+
+
+// The client state from a WAIT for sequence 0, or ~0 if that failed.
+static uint32
+client_state(int fd)
+{
+	radeon_gpu_wait wait;
+	status_t status = cs_wait(fd, 0, 0, wait);
+	if (status != B_OK) {
+		Log("WAIT for sequence 0: %s", strerror(status));
+		return ~0U;
+	}
+	return wait.client_state;
+}
+
+
+static const char*
+state_name(uint32 state)
+{
+	switch (state & (RADEON_GPU_CLIENT_GUILTY | RADEON_GPU_CLIENT_RESET)) {
+		case 0:
+			return "none";
+		case RADEON_GPU_CLIENT_GUILTY:
+			return "GUILTY";
+		case RADEON_GPU_CLIENT_RESET:
+			return "RESET";
+		default:
+			return "GUILTY|RESET";
+	}
+}
+
+
+// The IH statistics without counting a check: for after the tests that may
+// stop the engine.
+static bool
+irq_snapshot(int fd, const char* what, radeon_gpu_debug_irq_test& stats)
+{
+	status_t status = irq_test(fd, 0, stats);
+	if (status != B_OK) {
+		Log("%s: IRQ_TEST count 0: %s", what, strerror(status));
+		return false;
+	}
+	return true;
+}
+
+
+static void
+log_irq_delta(const char* what, const radeon_gpu_debug_irq_test& before,
+	const radeon_gpu_debug_irq_test& after)
+{
+	Log("%s: IH delta: %" B_PRIu64 " interrupts, %" B_PRIu64 " entries, %"
+		B_PRIu64 " EOP, %" B_PRIu64 " VM faults, %" B_PRIu64 " unknown "
+		"sources (where privileged faults, 184/185, count unless the kernel "
+		"names them), %" B_PRIu64 " overflows", what,
+		after.interrupts - before.interrupts,
+		after.ih_entries - before.ih_entries,
+		after.eop_interrupts - before.eop_interrupts,
+		after.vm_faults - before.vm_faults,
+		after.unknown_sources - before.unknown_sources,
+		after.ih_overflows - before.ih_overflows);
+}
+
+
+// Test 1 (and the check after the disruptive tests): an IB in VRAM or GTT
+// does a WRITE_DATA of `value` to target dword `index`; WAIT; the CPU
+// checks the value, the user fence and the sequence.
+static bool
+cs_basic(CsClient& client, bool gttIb, uint32 index, uint32 value,
+	const char* what)
+{
+	const Bo& ib = gttIb ? client.ibGtt : client.ibVram;
+	uint64 ibVa = va_slot(gttIb ? kCsSlotIbGtt : kCsSlotIbVram);
+	uint32 packets[8];
+	uint32 count = write_memory(packets, 0, cs_va(kCsSlotTarget, index),
+		value);
+	count = put_ib(ib, 0, packets, count);
+	volatile uint32* target = client.target.cpu;
+	target[index] = kBoPoison;
+	*user_fence(client) = 0;
+	__sync_synchronize();
+
+	bigtime_t start = system_time();
+	uint64 sequence = 0;
+	status_t status = cs_submit(client.fd, ibVa, count, client.fence.handle,
+		sequence);
+	if (!Check(status == B_OK, true, "%s: CS_SUBMIT of a %s IB: %s", what,
+			domain_name(ib.domain), strerror(status)))
+		return false;
+
+	radeon_gpu_wait wait;
+	status = cs_wait(client.fd, sequence, kCsWait, wait);
+	bigtime_t latency = system_time() - start;
+	uint32 written = target[index];
+	uint64 fence = *user_fence(client);
+	return Check(status == B_OK && sequence != 0 && wait.busy == 0
+			&& wait.client_state == 0 && wait.signalled >= sequence
+			&& written == value && fence == sequence, true,
+		"%s: %s IB, sequence %" B_PRIu64 ": WAIT %s, busy %" B_PRIu32
+		", state %s, signalled %" B_PRIu64 "; value %#" B_PRIx32
+		" (expected %#" B_PRIx32 "), user fence %" B_PRIu64 "; submit to "
+		"wake %" B_PRId64 " us", what, domain_name(ib.domain), sequence,
+		strerror(status), wait.busy, state_name(wait.client_state),
+		wait.signalled, written, value, fence, latency);
+}
+
+
+// Checks the IH statistics against the last reading, then keeps this one.
+static void
+irq_step(int fd, const char* what, bool& have,
+	radeon_gpu_debug_irq_test& last)
+{
+	radeon_gpu_debug_irq_test now;
+	if (!have || !irq_stats(fd, what, now))
+		return;
+	check_irq_clean(what, last, now);
+	last = now;
+}
+
+
+static void
+test_cs_pipeline(CsClient& client)
+{
+	Step("3: %d submissions, waiting for the last only", kCsPipelined);
+	volatile uint32* target = client.target.cpu;
+	for (int i = 0; i < kCsPipelined; i++) {
+		uint32 packets[8];
+		uint32 count = write_memory(packets, 0, cs_va(kCsSlotTarget, i),
+			pattern(3, i));
+		put_ib(client.ibVram, i * kCsIbAlign, packets, count);
+		target[i] = kBoPoison;
+	}
+	volatile uint64* fence = user_fence(client);
+	*fence = 0;
+	__sync_synchronize();
+
+	uint64 last = 0;
+	uint64 lastFence = 0;
+	int submitted = 0;
+	int notIncreasing = 0;
+	int fenceWrong = 0;
+	status_t status = B_OK;
+	bigtime_t start = system_time();
+	for (; submitted < kCsPipelined; submitted++) {
+		uint64 sequence;
+		status = cs_submit(client.fd, cs_va(kCsSlotIbVram,
+			submitted * kCsIbAlign), kCsIbAlign, client.fence.handle,
+			sequence);
+		if (status != B_OK)
+			break;
+		if (sequence <= last)
+			notIncreasing++;
+		last = sequence;
+		uint64 value = *fence;
+		if (value < lastFence || value > sequence)
+			fenceWrong++;
+		lastFence = value;
+	}
+	bigtime_t submitTime = system_time() - start;
+	Check(submitted == kCsPipelined, true, "3: %d of %d submitted (%s) in %"
+		B_PRId64 " ms", submitted, kCsPipelined, strerror(status),
+		submitTime / 1000);
+	Check(notIncreasing == 0, true, "3: sequences strictly increasing (%d "
+		"not), the last %" B_PRIu64, notIncreasing, last);
+	Check(fenceWrong == 0, true, "3: user fence monotonic and never ahead "
+		"of the submission (%d times not)", fenceWrong);
+	if (submitted == 0)
+		return;
+
+	radeon_gpu_wait wait;
+	status = cs_wait(client.fd, last, kCsLongWait, wait);
+	bigtime_t total = system_time() - start;
+	Check(status == B_OK && wait.busy == 0 && wait.client_state == 0, true,
+		"3: WAIT for the last: %s, busy %" B_PRIu32 ", state %s, %" B_PRId64
+		" ms after the first submission", strerror(status), wait.busy,
+		state_name(wait.client_state), total / 1000);
+
+	int wrong = 0;
+	int first = -1;
+	for (int i = 0; i < submitted; i++) {
+		if (target[i] != pattern(3, i)) {
+			if (wrong++ == 0)
+				first = i;
+		}
+	}
+	Check(wrong == 0, true, "3: all %d values present (%d wrong, the first "
+		"at %d: %#" B_PRIx32 ")", submitted, wrong, first,
+		first >= 0 ? target[first] : 0);
+	Check(*fence == last, true, "3: user fence %" B_PRIu64 " is the last "
+		"sequence %" B_PRIu64, *fence, last);
+}
+
+
+static void
+test_cs_two_clients(CsClient& a, const char* path)
+{
+	Step("4: two descriptors, interleaved submissions");
+	CsClient b;
+	if (!cs_open(path, b, "4: descriptor B"))
+		return;
+
+	CsClient* clients[2] = { &a, &b };
+	for (int k = 0; k < 2; k++) {
+		for (int i = 0; i < kCsInterleaved * 2; i++)
+			clients[k]->target.cpu[i] = kBoPoison;
+		for (int i = 0; i < kCsInterleaved; i++) {
+			uint32 packets[8];
+			uint32 count = write_memory(packets, 0, cs_va(kCsSlotTarget, i),
+				pattern(10 + k, i));
+			put_ib(clients[k]->ibVram, i * kCsIbAlign, packets, count);
+		}
+	}
+
+	uint64 last[2] = { 0, 0 };
+	int failed = 0;
+	status_t firstError = B_OK;
+	for (int i = 0; i < kCsInterleaved; i++) {
+		for (int k = 0; k < 2; k++) {
+			status_t status = cs_submit(clients[k]->fd,
+				cs_va(kCsSlotIbVram, i * kCsIbAlign), kCsIbAlign, 0, last[k]);
+			if (status != B_OK && failed++ == 0)
+				firstError = status;
+		}
+	}
+	Check(failed == 0, true, "4: %d interleaved submissions each, %d failed "
+		"(%s)", kCsInterleaved, failed, strerror(firstError));
+
+	radeon_gpu_wait wait;
+	status_t status = cs_wait(a.fd, last[1], kCsWait, wait);
+	Check(status == B_OK && wait.busy == 0, true, "4: descriptor A waited "
+		"for B's sequence %" B_PRIu64 ": %s, busy %" B_PRIu32, last[1],
+		strerror(status), wait.busy);
+	status = cs_wait(a.fd, last[0], 0, wait);
+	Check(status == B_OK && wait.busy == 0, true, "4: so A's own last, %"
+		B_PRIu64 ", has signalled: %s, busy %" B_PRIu32, last[0],
+		strerror(status), wait.busy);
+
+	for (int k = 0; k < 2; k++) {
+		const uint32* target = clients[k]->target.cpu;
+		int wrong = 0;
+		int stray = 0;
+		for (int i = 0; i < kCsInterleaved; i++) {
+			if (target[i] != pattern(10 + k, i))
+				wrong++;
+			if (target[kCsInterleaved + i] != kBoPoison)
+				stray++;
+		}
+		Check(wrong == 0 && stray == 0, true, "4: descriptor %c: %d of its %d "
+			"values wrong, %d writes past them", 'A' + k, wrong,
+			kCsInterleaved, stray);
+	}
+	cs_close(b);
+}
+
+
+// Puts and submits an IB that waits until the poll dword holds kCsRelease,
+// then writes `value` to `va`.
+static bool
+submit_waiting_ib(CsClient& client, uint32 offset, uint64 va, uint32 value,
+	uint64& sequence, const char* what)
+{
+	client.poll.cpu[0] = 0;
+	uint32 packets[16];
+	uint32 count = wait_memory(packets, 0, va_slot(kCsSlotPoll), kCsRelease);
+	count = write_memory(packets, count, va, value);
+	count = put_ib(client.ibVram, offset, packets, count);
+	status_t status = cs_submit(client.fd, cs_va(kCsSlotIbVram, offset),
+		count, 0, sequence);
+	return Check(status == B_OK, false, "%s: CS_SUBMIT: %s", what,
+		strerror(status));
+}
+
+
+static void
+release_poll(CsClient& client)
+{
+	((volatile uint32*)client.poll.cpu)[0] = kCsRelease;
+	__sync_synchronize();
+}
+
+
+static void
+test_cs_busy(CsClient& client)
+{
+	Step("5: WAIT_REG_MEM on a GTT dword: busy, timeout, release");
+	volatile uint32* target = client.target.cpu;
+	target[kCsWaitIndex] = kBoPoison;
+	uint32 value = pattern(5, 0);
+	uint64 sequence;
+	if (!submit_waiting_ib(client, kCsWaitIb,
+			cs_va(kCsSlotTarget, kCsWaitIndex), value, sequence, "5"))
+		return;
+
+	radeon_gpu_wait wait;
+	status_t status = cs_wait(client.fd, sequence, 0, wait);
+	Check(status == B_OK && wait.busy == 1, true, "5: WAIT with timeout 0: "
+		"%s, busy %" B_PRIu32 ", signalled %" B_PRIu64 ", submitted %"
+		B_PRIu64, strerror(status), wait.busy, wait.signalled,
+		wait.submitted);
+	bigtime_t elapsed;
+	status = cs_wait(client.fd, sequence, 100000, wait, &elapsed);
+	Check(status == B_OK && wait.busy == 1 && elapsed >= 100000, true,
+		"5: WAIT with timeout 100 ms: %s, busy %" B_PRIu32 " after %" B_PRId64
+		" us", strerror(status), wait.busy, elapsed);
+	Check(target[kCsWaitIndex] == kBoPoison, true, "5: the write after the "
+		"WAIT_REG_MEM has not happened yet");
+
+	release_poll(client);
+	status = cs_wait(client.fd, sequence, kCsWait, wait, &elapsed);
+	Check(status == B_OK && wait.busy == 0 && wait.client_state == 0, true,
+		"5: released: WAIT %s, busy %" B_PRIu32 ", state %s, after %" B_PRId64
+		" us", strerror(status), wait.busy, state_name(wait.client_state),
+		elapsed);
+	Check(target[kCsWaitIndex] == value, true, "5: then the write arrived (%#"
+		B_PRIx32 ")", target[kCsWaitIndex]);
+}
+
+
+static status_t
+cs_free_thread(void* data)
+{
+	CsFree* request = (CsFree*)data;
+	request->status = bo_free_raw(request->fd, request->handle);
+	request->end = system_time();
+	request->done = true;
+	return request->status;
+}
+
+
+static void
+test_cs_free_busy(CsClient& client)
+{
+	Step("6: BO_FREE of a busy IB's target from a second thread");
+	Bo freed;
+	if (!bo_create(client.fd, kPageSize, 0, RADEON_GPU_DOMAIN_GTT, freed, "6")
+		|| !bo_map_cpu(client.fd, freed, "6")) {
+		bo_free(client.fd, freed, "6");
+		return;
+	}
+	status_t status = va_map(client.fd, freed.handle, kVaReadWrite,
+		va_slot(kCsSlotFreed), 0, kPageSize);
+	uint64 sequence;
+	if (!Check(status == B_OK, false, "6: VA_MAP: %s", strerror(status))
+		|| !submit_waiting_ib(client, kCsFreeIb, va_slot(kCsSlotFreed),
+			pattern(6, 0), sequence, "6")) {
+		bo_free(client.fd, freed, "6");
+		return;
+	}
+
+	radeon_gpu_wait wait;
+	status = cs_wait(client.fd, sequence, 0, wait);
+	Check(status == B_OK && wait.busy == 1, true, "6: the IB waits: %s, busy %"
+		B_PRIu32, strerror(status), wait.busy);
+
+	// The thread may outlive this function if BO_FREE never returns.
+	static CsFree sFree;
+	sFree.fd = client.fd;
+	sFree.handle = freed.handle;
+	sFree.status = B_ERROR;
+	sFree.end = 0;
+	sFree.done = false;
+	thread_id thread = spawn_thread(cs_free_thread, "cs bo_free",
+		B_NORMAL_PRIORITY, &sFree);
+	if (!Check(thread >= 0, false, "6: spawn_thread: %s", strerror(thread))) {
+		release_poll(client);
+		cs_wait(client.fd, sequence, kCsWait, wait);
+		bo_free(client.fd, freed, "6");
+		return;
+	}
+	resume_thread(thread);
+	snooze(300000);
+	Check(!sFree.done, true, "6: BO_FREE blocks while the IB waits (%s after "
+		"300 ms)", sFree.done ? "returned" : "still blocked");
+
+	bigtime_t release = system_time();
+	release_poll(client);
+	status_t result;
+	status = wait_for_thread_etc(thread, B_RELATIVE_TIMEOUT, kCsLongWait,
+		&result);
+	freed.handle = 0;
+	if (!Check(status == B_OK, true, "6: BO_FREE returned after the release "
+			"(%s)", status == B_OK ? "yes" : "still blocked after 10 s"))
+		return;
+	Check(sFree.status == B_OK && sFree.end >= release, true, "6: BO_FREE: %s,"
+		" returned %" B_PRId64 " us after the release", strerror(sFree.status),
+		sFree.end - release);
+	status = cs_wait(client.fd, sequence, 0, wait);
+	Check(status == B_OK && wait.busy == 0, true, "6: the IB had finished "
+		"when BO_FREE returned: %s, busy %" B_PRIu32, strerror(status),
+		wait.busy);
+	area_info info;
+	Check(get_area_info(freed.area, &info) != B_OK, true, "6: the freed BO's "
+		"area is gone");
+}
+
+
+static void
+test_cs_close_busy(CsClient& client, const char* path)
+{
+	Step("7: %d CP DMA copies of 1 MB, closing at once", kCsCopies);
+	CsClient d;
+	if (!cs_open(path, d, "7"))
+		return;
+	Bo source;
+	Bo destination;
+	if (!bo_create(d.fd, kMegabyte, 0, RADEON_GPU_DOMAIN_VRAM, source, "7")
+		|| !bo_create(d.fd, kMegabyte, 0, RADEON_GPU_DOMAIN_VRAM, destination,
+			"7")) {
+		cs_close(d);
+		return;
+	}
+	status_t status = va_map(d.fd, source.handle, RADEON_GPU_VA_READ,
+		va_slot(kCsSlotCopySource), 0, kMegabyte);
+	if (status == B_OK) {
+		status = va_map(d.fd, destination.handle, kVaReadWrite,
+			va_slot(kCsSlotCopyDestination), 0, kMegabyte);
+	}
+	if (!Check(status == B_OK, false, "7: VA_MAP: %s", strerror(status))) {
+		cs_close(d);
+		return;
+	}
+
+	uint64 from = va_slot(kCsSlotCopySource);
+	uint64 to = va_slot(kCsSlotCopyDestination);
+	uint32 packets[8];
+	uint32 count = 0;
+	packets[count++] = packet3(kPacketDmaData, 5);
+	packets[count++] = kDmaDataCpSync;
+	packets[count++] = (uint32)from;
+	packets[count++] = (uint32)(from >> 32);
+	packets[count++] = (uint32)to;
+	packets[count++] = (uint32)(to >> 32);
+	packets[count++] = (uint32)kMegabyte;
+	count = put_ib(d.ibGtt, 0, packets, count);
+
+	int submitted = 0;
+	uint64 sequence = 0;
+	for (; submitted < kCsCopies; submitted++) {
+		status = cs_submit(d.fd, va_slot(kCsSlotIbGtt), count, 0, sequence);
+		if (status != B_OK)
+			break;
+	}
+	bigtime_t start = system_time();
+	cs_close(d);
+	bigtime_t closeTime = system_time() - start;
+	Check(submitted == kCsCopies, true, "7: %d of %d copies submitted (%s); "
+		"close took %" B_PRId64 " ms", submitted, kCsCopies, strerror(status),
+		closeTime / 1000);
+
+	radeon_gpu_wait wait;
+	status = cs_wait(client.fd, sequence, 0, wait);
+	Check(status == B_OK && wait.busy == 0, true, "7: the closed descriptor's "
+		"last copy (%" B_PRIu64 ") has signalled: %s, busy %" B_PRIu32,
+		sequence, strerror(status), wait.busy);
+	cs_basic(client, false, 7, pattern(7, 0), "7: afterwards");
+}
+
+
+static void
+test_cs_rejects(CsClient& client, const char* path)
+{
+	Step("8: CS_SUBMIT and WAIT refuse bad input");
+	enum { kFenceNone, kFenceVram, kFenceGtt, kFenceUnknown };
+	static const struct {
+		const char*	what;
+		int32		slot;
+		uint32		offset;		// bytes into the slot
+		uint32		dwords;
+		uint32		ibCount;
+		uint32		ibFlags;
+		uint32		flags;
+		int			fence;
+		uint32		fenceOffset;
+		uint32		reserved;	// index + 1 of _reserved[] set to 1, or 0
+		status_t	expected;
+		status_t	alternative;	// also accepted; kAnyError: any error
+	} kRejects[] = {
+		{ "unmapped IB address", kCsSlotUnmapped, 0, 8, 1, 0, 0, kFenceNone,
+			0, 0, B_BAD_ADDRESS, B_BAD_ADDRESS },
+		{ "IB mapped without EXECUTE", kCsSlotTarget, 0, 8, 1, 0, 0,
+			kFenceNone, 0, 0, B_BAD_ADDRESS, B_BAD_ADDRESS },
+		{ "IB running past its mapping", kCsSlotIbVram, kCsIbSize - 16, 8, 1,
+			0, 0, kFenceNone, 0, 0, B_BAD_ADDRESS, B_BAD_ADDRESS },
+		{ "IB address not 4-byte aligned", kCsSlotIbVram, kCsNopIb * 4 + 2,
+			8, 1, 0, 0, kFenceNone, 0, 0, B_BAD_VALUE, B_BAD_ADDRESS },
+		{ "0 dwords", kCsSlotIbVram, kCsNopIb * 4, 0, 1, 0, 0, kFenceNone, 0,
+			0, B_BAD_VALUE, B_BAD_VALUE },
+		{ "0x100000 dwords", kCsSlotIbVram, kCsNopIb * 4,
+			RADEON_GPU_CS_MAX_IB_DWORDS + 1, 1, 0, 0, kFenceNone, 0, 0,
+			B_BAD_VALUE, B_BAD_ADDRESS },
+		{ "ib_count 0", kCsSlotIbVram, kCsNopIb * 4, 8, 0, 0, 0, kFenceNone,
+			0, 0, B_BAD_VALUE, B_BAD_VALUE },
+		{ "ib_count 5", kCsSlotIbVram, kCsNopIb * 4, 8,
+			RADEON_GPU_CS_MAX_IBS + 1, 0, 0, kFenceNone, 0, 0, B_BAD_VALUE,
+			B_BAD_VALUE },
+		{ "IB flags 1", kCsSlotIbVram, kCsNopIb * 4, 8, 1, 1, 0, kFenceNone,
+			0, 0, B_BAD_VALUE, B_BAD_VALUE },
+		{ "flags 1", kCsSlotIbVram, kCsNopIb * 4, 8, 1, 0, 1, kFenceNone, 0,
+			0, B_BAD_VALUE, B_BAD_VALUE },
+		{ "_reserved[0] 1", kCsSlotIbVram, kCsNopIb * 4, 8, 1, 0, 0,
+			kFenceNone, 0, 1, B_BAD_VALUE, B_BAD_VALUE },
+		{ "_reserved[1] 1", kCsSlotIbVram, kCsNopIb * 4, 8, 1, 0, 0,
+			kFenceNone, 0, 2, B_BAD_VALUE, B_BAD_VALUE },
+		{ "user fence in a GTT BO", kCsSlotIbVram, kCsNopIb * 4, 8, 1, 0, 0,
+			kFenceGtt, 0, 0, B_BAD_VALUE, B_BAD_VALUE },
+		{ "user fence handle unknown", kCsSlotIbVram, kCsNopIb * 4, 8, 1, 0,
+			0, kFenceUnknown, 0, 0, B_BAD_VALUE, kAnyError },
+		{ "user fence offset 4", kCsSlotIbVram, kCsNopIb * 4, 8, 1, 0, 0,
+			kFenceVram, 4, 0, B_BAD_VALUE, B_BAD_VALUE },
+		{ "user fence offset at the BO's end", kCsSlotIbVram, kCsNopIb * 4,
+			8, 1, 0, 0, kFenceVram, kPageSize, 0, B_BAD_VALUE, B_BAD_VALUE },
+		{ "user fence offset past the BO", kCsSlotIbVram, kCsNopIb * 4, 8, 1,
+			0, 0, kFenceVram, 2 * kPageSize, 0, B_BAD_VALUE, B_BAD_VALUE },
+	};
+
+	radeon_gpu_wait wait;
+	status_t status = cs_wait(client.fd, 0, 0, wait);
+	uint64 submitted = wait.submitted;
+	Check(status == B_OK, false, "8: WAIT for sequence 0: %s",
+		strerror(status));
+
+	for (size_t i = 0; i < sizeof(kRejects) / sizeof(kRejects[0]); i++) {
+		const auto& reject = kRejects[i];
+		radeon_gpu_cs_ib ibs[RADEON_GPU_CS_MAX_IBS + 1];
+		for (int32 j = 0; j <= RADEON_GPU_CS_MAX_IBS; j++) {
+			ibs[j].va = cs_va(kCsSlotIbVram, kCsNopIb);
+			ibs[j].dwords = kCsIbAlign;
+			ibs[j].flags = 0;
+		}
+		ibs[0].va = va_slot(reject.slot) + reject.offset;
+		ibs[0].dwords = reject.dwords;
+		ibs[0].flags = reject.ibFlags;
+
+		radeon_gpu_cs_submit request;
+		memset(&request, 0, sizeof(request));
+		request.ibs = (uint64)(addr_t)ibs;
+		request.ib_count = reject.ibCount;
+		request.flags = reject.flags;
+		request.fence_handle = reject.fence == kFenceVram
+				? client.fence.handle
+			: reject.fence == kFenceGtt ? client.target.handle
+			: reject.fence == kFenceUnknown ? kBoUnknownHandle : 0;
+		request.fence_offset = reject.fenceOffset;
+		if (reject.reserved != 0)
+			request._reserved[reject.reserved - 1] = 1;
+		status = gpu_ioctl(client.fd, RADEON_GPU_CS_SUBMIT, &request,
+			sizeof(request));
+		Check(status == reject.expected || status == reject.alternative
+				|| (reject.alternative == kAnyError && status != B_OK), true,
+			"8: %s: %s (expected %s)", reject.what, strerror(status),
+			strerror(reject.expected));
+	}
+
+	radeon_gpu_cs_ib ib = { cs_va(kCsSlotIbVram, kCsNopIb), kCsIbAlign, 0 };
+	radeon_gpu_cs_submit request;
+	memset(&request, 0, sizeof(request));
+	request.ibs = (uint64)(addr_t)kKernelPointer;
+	request.ib_count = 1;
+	status = gpu_ioctl(client.fd, RADEON_GPU_CS_SUBMIT, &request,
+		sizeof(request));
+	Check(status == B_BAD_ADDRESS, true, "8: IB array at a kernel address: %s",
+		strerror(status));
+	request.ibs = (uint64)(addr_t)&ib;
+	status = gpu_ioctl(client.fd, RADEON_GPU_CS_SUBMIT, &request,
+		sizeof(request) - 8);
+	Check(status != B_OK, true, "8: CS_SUBMIT with a short length: %s",
+		strerror(status));
+
+	int fd = open(path, O_RDWR | O_CLOEXEC);
+	if (Check(fd >= 0, false, "8: open: %s", strerror(errno))) {
+		uint64 sequence;
+		status = cs_submit(fd, ib.va, ib.dwords, 0, sequence);
+		Check(status == B_NO_INIT, true, "8: CS_SUBMIT before any VA_MAP: %s",
+			strerror(status));
+		close(fd);
+	}
+
+	status = cs_wait(client.fd, submitted + 1000, 0, wait);
+	Check(status == B_BAD_VALUE, true, "8: WAIT for a sequence not issued "
+		"yet: %s", strerror(status));
+	status = cs_wait(client.fd, 0, 0, wait);
+	Check(status == B_OK && wait.submitted == submitted, true, "8: no "
+		"refused submission took a sequence (%" B_PRIu64 " before, %" B_PRIu64
+		" after)", submitted, wait.submitted);
+	cs_basic(client, false, 8, pattern(8, 0), "8: afterwards");
+}
+
+
+// Test 9a; returns false if the engine stopped.
+static bool
+test_cs_privileged(CsClient& client, const char* path)
+{
+	Step("9a: privileged register writes from a client IB");
+	CsClient p;
+	if (!cs_open(path, p, "9a"))
+		return true;
+
+	uint32 packets[24];
+	uint32 count = write_register(packets, 0, kRegVmContext1PageTableBase,
+		kPrivilegedValue);
+	count = write_memory(packets, count, va_slot(kCsSlotTarget), kCsMarker);
+	count = put_ib(p.ibVram, kCsPrivilegedIb, packets, count);
+	volatile uint32* target = p.target.cpu;
+	target[0] = kBoPoison;
+	Log("9a: IB: WRITE_DATA to register %#" B_PRIx32 " "
+		"(VM_CONTEXT1_PAGE_TABLE_BASE_ADDR) of %#" B_PRIx32 ", then "
+		"WRITE_DATA of a marker to memory", kRegVmContext1PageTableBase,
+		kPrivilegedValue);
+
+	radeon_gpu_debug_irq_test before;
+	radeon_gpu_debug_irq_test after;
+	bool haveBefore = irq_snapshot(client.fd, "9a", before);
+	uint64 sequence;
+	status_t status = cs_submit(p.fd, cs_va(kCsSlotIbVram, kCsPrivilegedIb),
+		count, p.fence.handle, sequence);
+	if (!Check(status == B_OK, true, "9a: CS_SUBMIT: %s", strerror(status))) {
+		cs_close(p);
+		return true;
+	}
+	radeon_gpu_wait wait;
+	bigtime_t elapsed;
+	status = cs_wait(p.fd, sequence, kCsLongWait, wait, &elapsed);
+	// the fault's interrupt may trail the fence
+	snooze(100000);
+	bool haveAfter = irq_snapshot(client.fd, "9a", after);
+	// read after the snooze, as the fault's interrupt sets it
+	uint32 state = client_state(p.fd);
+	if (state == ~0U)
+		state = wait.client_state;
+
+	bool guilty = (state & RADEON_GPU_CLIENT_GUILTY) != 0;
+	bool marker = target[0] == kCsMarker;
+	Log("9a: WAIT %s after %" B_PRId64 " ms: busy %" B_PRIu32 ", signalled %"
+		B_PRIu64 " (sequence %" B_PRIu64 "), client state %s (100 ms later:"
+		" %s); marker %s; user fence %" B_PRIu64, strerror(status),
+		elapsed / 1000, wait.busy, wait.signalled, sequence,
+		state_name(wait.client_state), state_name(state),
+		marker ? "written (the IB ran to its end)" : "not written",
+		*user_fence(p));
+	if (haveBefore && haveAfter)
+		log_irq_delta("9a", before, after);
+	Log("9a: whether the register changed is in the kernel's read-back: "
+		"check kernel.txt (radeon_hd:)");
+	Check(guilty, true, "9a: the privileged write made the client guilty "
+		"(%s)", guilty ? "the CP enforces them"
+			: marker ? "no fault: the write took effect or was dropped"
+			: "nothing happened");
+
+	uint64 dummy;
+	status = cs_submit(p.fd, cs_va(kCsSlotIbVram, kCsNopIb), kCsIbAlign, 0,
+		dummy);
+	if (guilty) {
+		Check(status == B_NOT_ALLOWED || status == B_DEV_NOT_READY, true,
+			"9a: CS_SUBMIT of the guilty client: %s", strerror(status));
+	} else
+		Log("9a: CS_SUBMIT afterwards: %s", strerror(status));
+
+	state = client_state(p.fd);
+	cs_close(p);
+	return state == ~0U || (state & RADEON_GPU_CLIENT_RESET) == 0;
+}
+
+
+static void
+test_cs_hang(const char* path)
+{
+	Step("10: a hang: WAIT_REG_MEM on a value never written");
+	CsClient h;
+	if (!cs_open(path, h, "10"))
+		return;
+
+	h.poll.cpu[0] = 0;
+	uint32 packets[8];
+	uint32 count = wait_memory(packets, 0, va_slot(kCsSlotPoll), kCsNever);
+	count = put_ib(h.ibVram, kCsWaitIb, packets, count);
+	bigtime_t start = system_time();
+	uint64 sequence;
+	status_t status = cs_submit(h.fd, cs_va(kCsSlotIbVram, kCsWaitIb), count,
+		0, sequence);
+	if (!Check(status == B_OK, true, "10: CS_SUBMIT: %s", strerror(status))) {
+		cs_close(h);
+		return;
+	}
+	radeon_gpu_wait wait;
+	status = cs_wait(h.fd, sequence, kCsLongWait, wait);
+	bigtime_t elapsed = system_time() - start;
+	uint32 both = RADEON_GPU_CLIENT_GUILTY | RADEON_GPU_CLIENT_RESET;
+	Check(status == B_OK && wait.busy == 0 && (wait.client_state & both)
+			== both && elapsed <= kCsHangLimit, true, "10: WAIT %s %" B_PRId64
+		" ms after the submission (limit %" B_PRId64 "): busy %" B_PRIu32
+		", client state %s, signalled %" B_PRIu64 " (sequence %" B_PRIu64 ")",
+		strerror(status), elapsed / 1000, kCsHangLimit / 1000, wait.busy,
+		state_name(wait.client_state), wait.signalled, sequence);
+	if (status != B_OK || wait.busy != 0) {
+		// No hang detection: let the IB finish rather than stay stuck.
+		((volatile uint32*)h.poll.cpu)[0] = kCsNever;
+		__sync_synchronize();
+		status = cs_wait(h.fd, sequence, kCsWait, wait);
+		Log("10: released the WAIT_REG_MEM from the CPU: WAIT %s, busy %"
+			B_PRIu32, strerror(status), wait.busy);
+	}
+
+	uint64 dummy;
+	status = cs_submit(h.fd, cs_va(kCsSlotIbVram, kCsNopIb), kCsIbAlign, 0,
+		dummy);
+	Check(status == B_NOT_ALLOWED || status == B_DEV_NOT_READY, true,
+		"10: CS_SUBMIT of the hung client: %s", strerror(status));
+	start = system_time();
+	cs_close(h);
+	Log("10: close took %" B_PRId64 " ms", (system_time() - start) / 1000);
+}
+
+
+static int
+test_cs()
+{
+	Step("opening the render node");
+	char path[B_PATH_NAME_LENGTH];
+	int fd = open_node(path, sizeof(path));
+	if (fd < 0) {
+		Log("FAIL: no radeon_hd render node in " RADEON_GPU_DEVICE_DIRECTORY);
+		Log("1 checks, 1 failed");
+		return 1;
+	}
+	Log("opened %s", path);
+	if (!have_debug_ioctls(fd))
+		return skip_without_debug_ioctls(fd, "--cs");
+	bool ok = test_bo_info(fd);
+	close(fd);
+	if (!ok) {
+		Log("%d checks, %d failed", sChecks, sFailed);
+		return 1;
+	}
+
+	Step("BOs and address space of the main descriptor");
+	CsClient client;
+	if (!cs_open(path, client, "main descriptor")) {
+		Log("%d checks, %d failed", sChecks, sFailed);
+		return 1;
+	}
+
+	// brings the engine up if needed
+	Step("IRQ_TEST count 0 (IH statistics)");
+	radeon_gpu_debug_irq_test irq;
+	bool haveIrq = irq_stats(client.fd, "IH before", irq);
+
+	Step("1: WRITE_DATA from a VRAM IB");
+	cs_basic(client, false, 1, pattern(1, 0), "1");
+	irq_step(client.fd, "1", haveIrq, irq);
+
+	Step("2: WRITE_DATA from a GTT IB");
+	cs_basic(client, true, 2, pattern(2, 0), "2");
+	irq_step(client.fd, "2", haveIrq, irq);
+
+	test_cs_pipeline(client);
+	irq_step(client.fd, "3", haveIrq, irq);
+	test_cs_two_clients(client, path);
+	irq_step(client.fd, "4", haveIrq, irq);
+	test_cs_busy(client);
+	irq_step(client.fd, "5", haveIrq, irq);
+	test_cs_free_busy(client);
+	irq_step(client.fd, "6", haveIrq, irq);
+	test_cs_close_busy(client, path);
+	irq_step(client.fd, "7", haveIrq, irq);
+	test_cs_rejects(client, path);
+	irq_step(client.fd, "8", haveIrq, irq);
+
+	// 9 and 10 may stop the engine for the rest of the boot.
+	if (!test_cs_privileged(client, path)) {
+		Log("engine stopped after the privileged test: 10 skipped");
+		sSkipped++;
+	} else {
+		Step("9a: a new descriptor afterwards");
+		CsClient fresh;
+		if (cs_open(path, fresh, "9a: new descriptor")) {
+			cs_basic(fresh, false, 9, pattern(9, 0), "9a: new descriptor");
+			cs_close(fresh);
+		}
+		test_cs_hang(path);
+	}
+
+	Step("after the last test: close, open, GET_INFO, BO_CREATE");
+	uint32 state = client_state(client.fd);
+	bool stopped = state != ~0U && (state & RADEON_GPU_CLIENT_RESET) != 0;
+	Log("the engine is %s (main descriptor's state %s)",
+		stopped ? "stopped" : "running", state_name(state));
+	if (stopped) {
+		// The main descriptor had a VM before the stop and is not guilty.
+		uint64 sequence;
+		status_t status = cs_submit(client.fd, cs_va(kCsSlotIbVram, kCsNopIb),
+			kCsIbAlign, 0, sequence);
+		Check(status == B_DEV_NOT_READY, true, "end: CS_SUBMIT on the main "
+			"descriptor with the engine stopped: %s", strerror(status));
+	}
+	bigtime_t start = system_time();
+	cs_close(client);
+	Log("closing the main descriptor took %" B_PRId64 " ms",
+		(system_time() - start) / 1000);
+
+	if (stopped) {
+		// A stopped engine takes no new address spaces: no cs_open().
+		fd = open(path, O_RDWR | O_CLOEXEC);
+		if (Check(fd >= 0, true, "end: open %s: %s", path,
+				fd >= 0 ? "ok" : strerror(errno))) {
+			radeon_gpu_info info;
+			memset(&info, 0, sizeof(info));
+			status_t status = gpu_ioctl(fd, RADEON_GPU_GET_INFO, &info,
+				sizeof(info));
+			Check(status == B_OK, true, "end: GET_INFO on a new descriptor: "
+				"%s", strerror(status));
+			Bo bo;
+			if (bo_create(fd, kPageSize, 0, RADEON_GPU_DOMAIN_GTT, bo,
+					"end")) {
+				Check(true, true, "end: BO_CREATE on a new descriptor");
+				status = va_map(fd, bo.handle, kVaReadWrite,
+					va_slot(kCsSlotTarget), 0, kPageSize);
+				Check(status == B_DEV_NOT_READY, true, "end: VA_MAP with the "
+					"engine stopped: %s", strerror(status));
+			}
+			close(fd);
+		}
+	} else {
+		CsClient last;
+		if (cs_open(path, last, "end")) {
+			radeon_gpu_info info;
+			memset(&info, 0, sizeof(info));
+			status_t status = gpu_ioctl(last.fd, RADEON_GPU_GET_INFO, &info,
+				sizeof(info));
+			Check(status == B_OK, true, "end: GET_INFO on a new descriptor: "
+				"%s", strerror(status));
+			cs_basic(last, false, 10, pattern(10, 0), "end");
+			cs_close(last);
+		}
+	}
+
+	Log("%d checks, %d failed", sChecks, sFailed);
+	if (sBusyRetries > 0)
+		Log("CS_SUBMIT returned B_BUSY (ring full) %d times", sBusyRetries);
+	if (sSkipped > 0)
+		Log("%d tests skipped (the engine stopped)", sSkipped);
+	return sFailed == 0 ? 0 : 1;
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -2765,8 +3895,13 @@ main(int argc, char** argv)
 		sSyncSteps = true;
 		return test_bo();
 	}
+	if (argc == 2 && strcmp(argv[1], "--cs") == 0) {
+		sSyncSteps = true;
+		return test_cs();
+	}
 	if (argc != 1) {
-		fprintf(stderr, "usage: %s [--gfx | --irq | --vm | --bo]\n", argv[0]);
+		fprintf(stderr, "usage: %s [--gfx | --irq | --vm | --bo | --cs]\n",
+			argv[0]);
 		return 1;
 	}
 
