@@ -5,6 +5,7 @@
 
 
 #include <dirent.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +38,22 @@ extern "C"
 
 
 struct iconv_functions* msdosfs_iconv;
+
+
+// With KDEBUG_LEVEL 2, the ASSERT in encodings.cpp calls the kernel's
+// panic(). This tool runs in userland without libkernelland_emu (see the
+// Jamfile), so it brings its own.
+extern "C" void
+panic(const char* format, ...)
+{
+	va_list args;
+	va_start(args, format);
+	fprintf(stderr, "fatfixname: ");
+	vfprintf(stderr, format, args);
+	fprintf(stderr, "\n");
+	va_end(args);
+	abort();
+}
 
 
 struct PathMap {

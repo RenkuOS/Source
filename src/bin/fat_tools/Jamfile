@@ -19,8 +19,14 @@ Application fatdumpdir :
 
 Application fatfixname :
 	fatfixname.cpp
+	convertutf.cpp
 	encodings.cpp
 	encodings_bsd.cpp
 	msdosfs_conv.c
-	: libkernelland_emu.so be [ TargetLibstdc++ ]
+	: be [ TargetLibstdc++ ]
 ;
+
+# The UTF-8/UTF-16 conversion is all fatfixname took from libkernelland_emu,
+# which is not installed with the system.
+SEARCH on [ FGristFiles convertutf.cpp ]
+	= [ FDirName $(HAIKU_TOP) src system kernel util ] ;
