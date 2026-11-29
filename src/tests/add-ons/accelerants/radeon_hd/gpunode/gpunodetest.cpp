@@ -1,0 +1,801 @@
+/*
+ * Copyright 2026, Ian Dumych, idumych@gmail.com.
+ * SPDX-License-Identifier: MIT
+ */
+
+
+// gpunodetest: tests the render node of radeon_hd (/dev/gpu/radeon_hd/<n>)
+// through its debug allocator ioctls: allocation patterns, the statistics,
+// bad input, a second descriptor, and that a killed team's allocations are
+// freed. Exits with 0 only if every check passed.
+//
+// The tests that need the render node's debug ioctls are
+// skipped if the driver was built without them (RADEON_GPU_DEBUG_IOCTLS,
+// see radeon_gpu.h).
+
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <OS.h>
+
+#include <radeon_gpu.h>
+
+
+static const uint64 kKilobyte = 1024;
+static const uint64 kMegabyte = 1024 * 1024;
+static const uint64 kPageSize = 4096;
+static const int32 kMaxAllocations = 256;
+
+#ifdef B_HAIKU_64_BIT
+static void* const kKernelPointer = (void*)(addr_t)0xffffffff80000000ULL;
+#else
+static void* const kKernelPointer = (void*)(addr_t)0x80000000UL;
+#endif
+
+
+struct Allocation {
+	uint32	handle;
+	uint64	size;		// rounded up to a page
+	uint64	offset;
+	uint64	gpuAddress;
+};
+
+struct AllocationList {
+	Allocation	items[kMaxAllocations];
+	int32		count;
+};
+
+// What the child of the team-death test reports through its pipe.
+struct ChildReport {
+	status_t				status;
+	radeon_gpu_debug_stats	stats;
+};
+
+
+static int sChecks;
+static int sFailed;
+static radeon_gpu_info sInfo;
+
+
+static void
+Log(const char* format, ...) __attribute__((format(printf, 1, 2)));
+
+
+static void
+Log(const char* format, ...)
+{
+	static int sDprintf = -2;
+	if (sDprintf == -2)
+		sDprintf = open("/dev/dprintf", O_WRONLY);
+
+	char line[512];
+	int length = snprintf(line, sizeof(line), "gpunode: ");
+
+	va_list args;
+	va_start(args, format);
+	vsnprintf(line + length, sizeof(line) - length - 1, format, args);
+	va_end(args);
+
+	length = strlen(line);
+	if (length == 0 || line[length - 1] != '\n') {
+		line[length++] = '\n';
+		line[length] = '\0';
+	}
+
+	fputs(line, stdout);
+	fflush(stdout);
+	if (sDprintf >= 0)
+		write(sDprintf, line, length);
+}
+
+
+// Counts a check; logs it only if it failed, unless verbose is set.
+static bool
+Check(bool ok, bool verbose, const char* format, ...)
+	__attribute__((format(printf, 3, 4)));
+
+
+static bool
+Check(bool ok, bool verbose, const char* format, ...)
+{
+	sChecks++;
+	if (!ok)
+		sFailed++;
+	if (ok && !verbose)
+		return ok;
+
+	char text[400];
+	va_list args;
+	va_start(args, format);
+	vsnprintf(text, sizeof(text), format, args);
+	va_end(args);
+	Log("%s: %s", ok ? "ok" : "FAIL", text);
+	return ok;
+}
+
+
+static inline uint64
+round_up(uint64 value, uint64 alignment)
+{
+	return (value + alignment - 1) / alignment * alignment;
+}
+
+
+static status_t
+gpu_ioctl(int fd, uint32 op, void* data, size_t size)
+{
+	if (ioctl(fd, op, data, size) < 0)
+		return errno;
+	return B_OK;
+}
+
+
+static status_t
+get_stats(int fd, radeon_gpu_debug_stats& stats)
+{
+	memset(&stats, 0, sizeof(stats));
+	status_t status = gpu_ioctl(fd, RADEON_GPU_DEBUG_STATS, &stats,
+		sizeof(stats));
+	Check(status == B_OK, false, "STATS: %s", strerror(status));
+	return status;
+}
+
+
+// The DEBUG_* ioctls exist only in a driver built with
+// RADEON_GPU_DEBUG_IOCTLS; without them, they return B_NOT_SUPPORTED.
+static bool
+have_debug_ioctls(int fd)
+{
+	radeon_gpu_debug_stats stats;
+	return gpu_ioctl(fd, RADEON_GPU_DEBUG_STATS, &stats, sizeof(stats))
+		!= B_NOT_SUPPORTED;
+}
+
+
+// Ends a test that needs the debug ioctls, which this driver doesn't have.
+static int
+skip_without_debug_ioctls(int fd, const char* what)
+{
+	close(fd);
+	Log("%s skipped (kernel built without debug ioctls)", what);
+	Log("%d checks, %d failed", sChecks, sFailed);
+	return sFailed == 0 ? 0 : 1;
+}
+
+
+static void
+print_stats(const char* what, const radeon_gpu_debug_stats& stats)
+{
+	Log("%s: managed %" B_PRIu64 " KB, free %" B_PRIu64 " KB, largest free %"
+		B_PRIu64 " KB, %" B_PRIu32 " allocations (%" B_PRIu32 " of this "
+		"descriptor), %" B_PRIu32 " clients", what,
+		stats.managed_size / kKilobyte, stats.free_bytes / kKilobyte,
+		stats.largest_free / kKilobyte, stats.allocations,
+		stats.client_allocations, stats.clients);
+}
+
+
+static int
+open_node(char* path, size_t pathSize)
+{
+	DIR* dir = opendir(RADEON_GPU_DEVICE_DIRECTORY);
+	if (dir == NULL)
+		return -1;
+
+	int fd = -1;
+	while (dirent* entry = readdir(dir)) {
+		if (strcmp(entry->d_name, ".") == 0
+			|| strcmp(entry->d_name, "..") == 0)
+			continue;
+		snprintf(path, pathSize, "%s/%s", RADEON_GPU_DEVICE_DIRECTORY,
+			entry->d_name);
+		fd = open(path, O_RDWR | O_CLOEXEC);
+		if (fd >= 0)
+			break;
+		Log("cannot open %s: %s", path, strerror(errno));
+	}
+	closedir(dir);
+	return fd;
+}
+
+
+// Allocates and checks the result against the node's managed range and
+// the other live allocations in the list, to which it is added.
+static status_t
+allocate(int fd, uint64 size, uint64 alignment, AllocationList& list,
+	bool expectSuccess = true)
+{
+	radeon_gpu_debug_alloc request;
+	memset(&request, 0, sizeof(request));
+	request.size = size;
+	request.alignment = alignment;
+	status_t status = gpu_ioctl(fd, RADEON_GPU_DEBUG_ALLOC, &request,
+		sizeof(request));
+	if (status != B_OK) {
+		if (expectSuccess) {
+			Check(false, false, "ALLOC %" B_PRIu64 " KB, alignment %" B_PRIu64
+				" KB: %s", size / kKilobyte, alignment / kKilobyte,
+				strerror(status));
+		}
+		return status;
+	}
+
+	uint64 rounded = round_up(size, kPageSize);
+	uint64 effectiveAlignment = alignment < kPageSize ? kPageSize
+		: round_up(alignment, kPageSize);
+	uint64 start = sInfo.managed_offset;
+	uint64 end = sInfo.managed_offset + sInfo.managed_size;
+
+	Check(request.handle != 0, false, "ALLOC returned handle 0");
+	Check(request.offset % effectiveAlignment == 0, false,
+		"offset %#" B_PRIx64 " not aligned to %#" B_PRIx64, request.offset,
+		effectiveAlignment);
+	Check(request.gpu_address % effectiveAlignment == 0, false,
+		"gpu address %#" B_PRIx64 " not aligned to %#" B_PRIx64,
+		request.gpu_address, effectiveAlignment);
+	Check(request.offset >= start && request.offset + rounded <= end
+			&& request.offset + rounded > request.offset, false,
+		"offset %#" B_PRIx64 " + %#" B_PRIx64 " outside [%#" B_PRIx64 ", %#"
+		B_PRIx64 ")", request.offset, rounded, start, end);
+	Check(request.gpu_address == sInfo.vram_gpu_base + request.offset, false,
+		"gpu address %#" B_PRIx64 " is not the carve-out base %#" B_PRIx64
+		" + offset %#" B_PRIx64, request.gpu_address, sInfo.vram_gpu_base,
+		request.offset);
+	for (int32 i = 0; i < list.count; i++) {
+		const Allocation& other = list.items[i];
+		Check(request.offset + rounded <= other.offset
+				|| other.offset + other.size <= request.offset, false,
+			"[%#" B_PRIx64 ", +%#" B_PRIx64 ") overlaps handle %" B_PRIu32
+			" at [%#" B_PRIx64 ", +%#" B_PRIx64 ")", request.offset, rounded,
+			other.handle, other.offset, other.size);
+		Check(request.handle != other.handle, false,
+			"handle %" B_PRIu32 " returned twice", request.handle);
+	}
+
+	if (list.count == kMaxAllocations) {
+		Check(false, true, "test: allocation list full, freeing handle %"
+			B_PRIu32, request.handle);
+		radeon_gpu_debug_free freeRequest = { request.handle };
+		gpu_ioctl(fd, RADEON_GPU_DEBUG_FREE, &freeRequest,
+			sizeof(freeRequest));
+		return B_NO_MEMORY;
+	}
+
+	Allocation& allocation = list.items[list.count++];
+	allocation.handle = request.handle;
+	allocation.size = rounded;
+	allocation.offset = request.offset;
+	allocation.gpuAddress = request.gpu_address;
+	return B_OK;
+}
+
+
+static status_t
+free_allocation(int fd, AllocationList& list, int32 index)
+{
+	radeon_gpu_debug_free request = { list.items[index].handle };
+	status_t status = gpu_ioctl(fd, RADEON_GPU_DEBUG_FREE, &request,
+		sizeof(request));
+	Check(status == B_OK, false, "FREE handle %" B_PRIu32 ": %s",
+		request.handle, strerror(status));
+
+	list.items[index] = list.items[--list.count];
+	return status;
+}
+
+
+static uint64
+live_bytes(const AllocationList& list)
+{
+	uint64 bytes = 0;
+	for (int32 i = 0; i < list.count; i++)
+		bytes += list.items[i].size;
+	return bytes;
+}
+
+
+static void
+check_stats(int fd, const char* what, const AllocationList& list,
+	const radeon_gpu_debug_stats& base)
+{
+	radeon_gpu_debug_stats stats;
+	if (get_stats(fd, stats) != B_OK)
+		return;
+	print_stats(what, stats);
+	uint64 expectedFree = base.free_bytes - live_bytes(list);
+	Check(stats.free_bytes == expectedFree, true,
+		"%s: free %" B_PRIu64 " KB, expected %" B_PRIu64 " KB", what,
+		stats.free_bytes / kKilobyte, expectedFree / kKilobyte);
+	Check(stats.allocations == base.allocations + list.count
+			&& stats.client_allocations
+				== base.client_allocations + list.count, true,
+		"%s: %" B_PRIu32 " allocations (%" B_PRIu32 " of this descriptor), "
+		"expected %" B_PRIu32, what, stats.allocations,
+		stats.client_allocations, base.allocations + list.count);
+	Check(stats.largest_free <= stats.free_bytes, false,
+		"%s: largest free %" B_PRIu64 " > free %" B_PRIu64, what,
+		stats.largest_free, stats.free_bytes);
+}
+
+
+//	#pragma mark - tests
+
+
+static void
+test_info(int fd)
+{
+	memset(&sInfo, 0, sizeof(sInfo));
+	status_t status = gpu_ioctl(fd, RADEON_GPU_GET_INFO, &sInfo,
+		sizeof(sInfo));
+	if (!Check(status == B_OK, true, "GET_INFO: %s", strerror(status)))
+		return;
+
+	Log("info: version %" B_PRIu32 ", pci 1002:%04" B_PRIx32 ", carve-out %"
+		B_PRIu64 " MB at MC %#" B_PRIx64 ", managed [%#" B_PRIx64 ", %#"
+		B_PRIx64 ") (%" B_PRIu64 " MB)", sInfo.version, sInfo.pci_device_id,
+		sInfo.vram_size / kMegabyte, sInfo.vram_gpu_base,
+		sInfo.managed_offset, sInfo.managed_offset + sInfo.managed_size,
+		sInfo.managed_size / kMegabyte);
+	Check(sInfo.version == RADEON_GPU_IOCTL_VERSION, true,
+		"info: version %" B_PRIu32 ", expected %d", sInfo.version,
+		RADEON_GPU_IOCTL_VERSION);
+	Check(sInfo.managed_offset >= RADEON_GPU_RESERVED_BYTES
+			&& sInfo.managed_size > 0
+			&& sInfo.managed_offset + sInfo.managed_size <= sInfo.vram_size,
+		true, "info: managed range inside the carve-out, above the display's "
+		"%d MB", RADEON_GPU_RESERVED_BYTES / (int)kMegabyte);
+	Check(sInfo.managed_offset % kPageSize == 0
+			&& sInfo.managed_size % kPageSize == 0, true,
+		"info: managed range is page aligned");
+}
+
+
+static void
+test_patterns(int fd, const radeon_gpu_debug_stats& base)
+{
+	static const struct {
+		uint64	size;
+		uint64	alignment;
+	} kPattern[] = {
+		{ 4 * kKilobyte, 4 * kKilobyte },
+		{ 16 * kMegabyte, 1 * kMegabyte },
+		{ 8 * kKilobyte, 64 * kKilobyte },
+		{ 1 * kMegabyte, 1 * kMegabyte },
+		{ 64 * kKilobyte, 0 },
+		{ 2 * kMegabyte, 256 * kKilobyte },
+		{ 12 * kKilobyte, 8 * kKilobyte },
+		{ 4 * kMegabyte, 1 * kMegabyte },
+		{ 256 * kKilobyte, 256 * kKilobyte },
+		{ 132 * kKilobyte, 4 * kKilobyte },
+		{ 8 * kMegabyte, 4 * kKilobyte },
+		{ 512 * kKilobyte, 512 * kKilobyte },
+		{ 20 * kKilobyte, 16 * kKilobyte },
+		{ 16 * kMegabyte, 4 * kKilobyte },
+		{ 3 * kMegabyte, 128 * kKilobyte },
+		{ 4 * kKilobyte, 1 * kMegabyte },
+		{ 1000, 4 * kKilobyte },
+			// not a page multiple: rounded up to 4 KB
+	};
+
+	static AllocationList list;
+	list.count = 0;
+
+	int failedBefore = sFailed;
+	for (size_t i = 0; i < B_COUNT_OF(kPattern); i++)
+		allocate(fd, kPattern[i].size, kPattern[i].alignment, list);
+	Check(sFailed == failedBefore, true, "pattern: %" B_PRId32 " allocations "
+		"of 4 KB..16 MB, alignment 4 KB..1 MB: aligned, in range, no overlap",
+		list.count);
+	check_stats(fd, "pattern", list, base);
+
+	// free every other one
+	for (int32 i = list.count - 1; i >= 0; i -= 2)
+		free_allocation(fd, list, i);
+	check_stats(fd, "pattern, half freed", list, base);
+
+	// fill the rest in 1 MB pieces
+	int32 patternCount = list.count;
+	status_t status = B_OK;
+	failedBefore = sFailed;
+	while (list.count < kMaxAllocations) {
+		status = allocate(fd, kMegabyte, 0, list, false);
+		if (status != B_OK)
+			break;
+	}
+	Check(status == B_NO_MEMORY && sFailed == failedBefore, true,
+		"fill: %" B_PRId32 " more MB until \"%s\", all checked",
+		list.count - patternCount, strerror(status));
+	radeon_gpu_debug_stats stats;
+	if (get_stats(fd, stats) == B_OK) {
+		print_stats("full", stats);
+		Check(stats.largest_free < kMegabyte, true,
+			"full: largest free %" B_PRIu64 " KB is below 1 MB",
+			stats.largest_free / kKilobyte);
+	}
+	check_stats(fd, "full", list, base);
+
+	while (list.count > 0)
+		free_allocation(fd, list, list.count - 1);
+	check_stats(fd, "all freed", list, base);
+	if (get_stats(fd, stats) == B_OK && base.allocations == 0) {
+		Check(stats.free_bytes == stats.managed_size
+				&& stats.largest_free == stats.managed_size, true,
+			"all freed: free and largest free are the whole %" B_PRIu64
+			" KB again", stats.managed_size / kKilobyte);
+	}
+}
+
+
+static void
+test_bad_input(int fd, const radeon_gpu_debug_stats& base)
+{
+	AllocationList* list = new AllocationList;
+	list->count = 0;
+
+	status_t status = allocate(fd, 0, 0, *list, false);
+	Check(status != B_OK, true, "ALLOC size 0 fails (%s)", strerror(status));
+	status = allocate(fd, kPageSize, 3, *list, false);
+	Check(status != B_OK, true, "ALLOC alignment 3 fails (%s)",
+		strerror(status));
+	status = allocate(fd, kPageSize, 3 * kPageSize, *list, false);
+	Check(status != B_OK, true, "ALLOC alignment 12 KB fails (%s)",
+		strerror(status));
+	status = allocate(fd, kPageSize, 1ULL << 40, *list, false);
+	Check(status != B_OK, true, "ALLOC alignment 1 TB fails (%s)",
+		strerror(status));
+	status = allocate(fd, sInfo.managed_size + kPageSize, 0, *list, false);
+	Check(status != B_OK, true, "ALLOC larger than the managed range fails "
+		"(%s)", strerror(status));
+	status = allocate(fd, ~0ULL - 100, 0, *list, false);
+	Check(status != B_OK, true, "ALLOC of 2^64 - 101 bytes fails (%s)",
+		strerror(status));
+
+	radeon_gpu_debug_free freeRequest = { 0 };
+	status = gpu_ioctl(fd, RADEON_GPU_DEBUG_FREE, &freeRequest,
+		sizeof(freeRequest));
+	Check(status != B_OK, true, "FREE handle 0 fails (%s)", strerror(status));
+	freeRequest.handle = 0x7fffffff;
+	status = gpu_ioctl(fd, RADEON_GPU_DEBUG_FREE, &freeRequest,
+		sizeof(freeRequest));
+	Check(status != B_OK, true, "FREE of an unknown handle fails (%s)",
+		strerror(status));
+
+	if (allocate(fd, kPageSize, 0, *list) == B_OK) {
+		freeRequest.handle = list->items[0].handle;
+		free_allocation(fd, *list, 0);
+		status = gpu_ioctl(fd, RADEON_GPU_DEBUG_FREE, &freeRequest,
+			sizeof(freeRequest));
+		Check(status != B_OK, true, "second FREE of a handle fails (%s)",
+			strerror(status));
+	}
+
+	static const struct {
+		uint32		op;
+		const char*	name;
+	} kOps[] = {
+		{ RADEON_GPU_GET_INFO, "GET_INFO" },
+		{ RADEON_GPU_DEBUG_ALLOC, "ALLOC" },
+		{ RADEON_GPU_DEBUG_FREE, "FREE" },
+		{ RADEON_GPU_DEBUG_STATS, "STATS" },
+	};
+	for (size_t i = 0; i < B_COUNT_OF(kOps); i++) {
+		status = gpu_ioctl(fd, kOps[i].op, NULL, 64);
+		Check(status != B_OK, true, "%s with a NULL pointer fails (%s)",
+			kOps[i].name, strerror(status));
+		status = gpu_ioctl(fd, kOps[i].op, kKernelPointer, 64);
+		Check(status != B_OK, true, "%s with a kernel pointer fails (%s)",
+			kOps[i].name, strerror(status));
+	}
+	status = gpu_ioctl(fd, RADEON_GPU_DEBUG_STATS + 100, &freeRequest,
+		sizeof(freeRequest));
+	Check(status != B_OK, true, "an unknown ioctl fails (%s)",
+		strerror(status));
+
+	// none of that may have leaked or freed anything
+	check_stats(fd, "after bad input", *list, base);
+	delete list;
+}
+
+
+static void
+test_second_descriptor(int fd, const char* path,
+	const radeon_gpu_debug_stats& base)
+{
+	AllocationList* list = new AllocationList;
+	AllocationList* list2 = new AllocationList;
+	list->count = 0;
+	list2->count = 0;
+
+	allocate(fd, 64 * kKilobyte, 0, *list);
+	allocate(fd, 64 * kKilobyte, 0, *list);
+
+	int fd2 = open(path, O_RDWR | O_CLOEXEC);
+	if (!Check(fd2 >= 0, true, "second open of %s (%s)", path,
+			fd2 >= 0 ? "ok" : strerror(errno))) {
+		while (list->count > 0)
+			free_allocation(fd, *list, list->count - 1);
+		delete list;
+		delete list2;
+		return;
+	}
+
+	radeon_gpu_debug_stats stats;
+	if (get_stats(fd2, stats) == B_OK) {
+		print_stats("second descriptor", stats);
+		Check(stats.client_allocations == 0
+				&& stats.allocations == base.allocations + 2
+				&& stats.clients == base.clients + 1, true,
+			"second descriptor: 0 of its own, %" B_PRIu32 " in all, %"
+			B_PRIu32 " clients", stats.allocations, stats.clients);
+	}
+
+	allocate(fd2, 128 * kKilobyte, 0, *list2);
+	// the first descriptor's allocations must not overlap it either
+	for (int32 i = 0; i < list->count && list2->count > 0; i++) {
+		const Allocation& a = list->items[i];
+		const Allocation& b = list2->items[0];
+		Check(a.offset + a.size <= b.offset || b.offset + b.size <= a.offset,
+			false, "allocations of two descriptors overlap");
+	}
+	if (get_stats(fd2, stats) == B_OK) {
+		Check(stats.client_allocations == 1
+				&& stats.allocations == base.allocations + 3, true,
+			"second descriptor: %" B_PRIu32 " of its own, %" B_PRIu32
+			" in all", stats.client_allocations, stats.allocations);
+	}
+	if (get_stats(fd, stats) == B_OK) {
+		Check(stats.client_allocations == base.client_allocations + 2, true,
+			"first descriptor still has %" B_PRIu32 " of its own",
+			stats.client_allocations);
+	}
+
+	// handles are per descriptor: one of the first's must not work on the
+	// second (pick one the second does not also have)
+	for (int32 i = 0; i < list->count && list2->count > 0; i++) {
+		if (list->items[i].handle == list2->items[0].handle)
+			continue;
+		radeon_gpu_debug_free request = { list->items[i].handle };
+		status_t status = gpu_ioctl(fd2, RADEON_GPU_DEBUG_FREE, &request,
+			sizeof(request));
+		Check(status != B_OK, true, "FREE of the first descriptor's handle "
+			"through the second fails (%s)", strerror(status));
+		break;
+	}
+
+	// closing the second frees what it still holds
+	close(fd2);
+	if (get_stats(fd, stats) == B_OK) {
+		print_stats("second descriptor closed", stats);
+		Check(stats.allocations == base.allocations + 2
+				&& stats.clients == base.clients
+				&& stats.free_bytes == base.free_bytes - live_bytes(*list),
+			true, "closing the second descriptor freed its allocation");
+	}
+
+	while (list->count > 0)
+		free_allocation(fd, *list, list->count - 1);
+	delete list;
+	delete list2;
+}
+
+
+static void
+child_main(const char* path, int reportFd)
+{
+	ChildReport report;
+	memset(&report, 0, sizeof(report));
+	report.status = B_ERROR;
+
+	int fd = open(path, O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		Log("child: cannot open %s: %s", path, strerror(errno));
+		report.status = errno;
+		write(reportFd, &report, sizeof(report));
+		_exit(1);
+	}
+
+	static const uint64 kSizes[] = {
+		8 * kMegabyte, 8 * kMegabyte, 8 * kMegabyte, 8 * kMegabyte,
+		4 * kMegabyte, 4 * kMegabyte
+	};
+	report.status = B_OK;
+	for (size_t i = 0; i < B_COUNT_OF(kSizes); i++) {
+		radeon_gpu_debug_alloc request;
+		memset(&request, 0, sizeof(request));
+		request.size = kSizes[i];
+		request.alignment = i % 2 == 0 ? kMegabyte : 0;
+		status_t status = gpu_ioctl(fd, RADEON_GPU_DEBUG_ALLOC, &request,
+			sizeof(request));
+		if (status != B_OK) {
+			Log("child: ALLOC %" B_PRIu64 " MB: %s", kSizes[i] / kMegabyte,
+				strerror(status));
+			report.status = status;
+		}
+	}
+	status_t status = gpu_ioctl(fd, RADEON_GPU_DEBUG_STATS, &report.stats,
+		sizeof(report.stats));
+	if (status != B_OK && report.status == B_OK)
+		report.status = status;
+	print_stats("child: holding 40 MB", report.stats);
+	write(reportFd, &report, sizeof(report));
+
+	// wait to be killed
+	while (true)
+		snooze(1000000);
+}
+
+
+static void
+test_team_death(int fd, const char* path, const radeon_gpu_debug_stats& base)
+{
+	static const uint64 kChildBytes = 40 * kMegabyte;
+	static const uint32 kChildAllocations = 6;
+
+	AllocationList* list = new AllocationList;
+	list->count = 0;
+	allocate(fd, 4 * kKilobyte, 0, *list);
+	allocate(fd, 64 * kKilobyte, 0, *list);
+
+	radeon_gpu_debug_stats before;
+	if (get_stats(fd, before) != B_OK) {
+		delete list;
+		return;
+	}
+
+	int pipeFds[2];
+	if (!Check(pipe(pipeFds) == 0, false, "pipe: %s", strerror(errno))) {
+		delete list;
+		return;
+	}
+
+	pid_t child = fork();
+	if (child == 0) {
+		// the child keeps only its own descriptor to the node
+		close(fd);
+		close(pipeFds[0]);
+		child_main(path, pipeFds[1]);
+		_exit(1);
+	}
+	close(pipeFds[1]);
+	if (!Check(child > 0, true, "fork: %s", child > 0 ? "ok"
+			: strerror(errno))) {
+		close(pipeFds[0]);
+		delete list;
+		return;
+	}
+
+	ChildReport report;
+	ssize_t bytesRead = 0;
+	while (bytesRead < (ssize_t)sizeof(report)) {
+		ssize_t result = read(pipeFds[0], (uint8*)&report + bytesRead,
+			sizeof(report) - bytesRead);
+		if (result <= 0) {
+			if (result < 0 && errno == EINTR)
+				continue;
+			break;
+		}
+		bytesRead += result;
+	}
+	close(pipeFds[0]);
+
+	if (Check(bytesRead == (ssize_t)sizeof(report) && report.status == B_OK,
+			true, "child allocated %" B_PRIu64 " MB in %" B_PRIu32 " pieces "
+			"(%s)", kChildBytes / kMegabyte, kChildAllocations,
+			bytesRead == (ssize_t)sizeof(report)
+				? strerror(report.status) : "no report")) {
+		Check(report.stats.client_allocations == kChildAllocations
+				&& report.stats.clients == before.clients + 1, true,
+			"child: %" B_PRIu32 " of its own, %" B_PRIu32 " clients",
+			report.stats.client_allocations, report.stats.clients);
+
+		radeon_gpu_debug_stats during;
+		if (get_stats(fd, during) == B_OK) {
+			print_stats("while the child holds them", during);
+			Check(during.allocations == before.allocations + kChildAllocations
+					&& during.client_allocations == before.client_allocations
+					&& during.clients == before.clients + 1
+					&& during.free_bytes == before.free_bytes - kChildBytes,
+				true, "while the child holds them: the counts include its "
+				"allocations, ours unchanged");
+		}
+	}
+
+	kill(child, SIGKILL);
+	int childStatus = 0;
+	pid_t waited;
+	do {
+		waited = waitpid(child, &childStatus, 0);
+	} while (waited < 0 && errno == EINTR);
+	Check(waited == child && WIFSIGNALED(childStatus)
+			&& WTERMSIG(childStatus) == SIGKILL, true,
+		"child killed with SIGKILL");
+
+	// The team's descriptors may be closed a little after waitpid() returns.
+	radeon_gpu_debug_stats after;
+	bigtime_t start = system_time();
+	bool restored = false;
+	while (true) {
+		if (get_stats(fd, after) != B_OK)
+			break;
+		restored = after.allocations == before.allocations
+			&& after.client_allocations == before.client_allocations
+			&& after.clients == before.clients
+			&& after.free_bytes == before.free_bytes
+			&& after.largest_free == before.largest_free;
+		if (restored || system_time() - start > 3000000)
+			break;
+		snooze(10000);
+	}
+	print_stats("after the child died", after);
+	Check(restored, true, "after the child died: allocations, clients and "
+		"free bytes back to ours (after %" B_PRId64 " ms)",
+		(system_time() - start) / 1000);
+
+	while (list->count > 0)
+		free_allocation(fd, *list, list->count - 1);
+	delete list;
+}
+
+
+int
+main()
+{
+	char path[B_PATH_NAME_LENGTH];
+	int fd = open_node(path, sizeof(path));
+	if (fd < 0) {
+		Log("FAIL: no radeon_hd render node in " RADEON_GPU_DEVICE_DIRECTORY
+			" (the driver is not loaded, or too old to publish one)");
+		Log("1 checks, 1 failed");
+		return 1;
+	}
+	Log("opened %s", path);
+
+	test_info(fd);
+	if (sFailed > 0) {
+		Log("%d checks, %d failed", sChecks, sFailed);
+		return 1;
+	}
+	if (!have_debug_ioctls(fd))
+		return skip_without_debug_ioctls(fd, "the allocator tests");
+
+	radeon_gpu_debug_stats base;
+	if (get_stats(fd, base) != B_OK) {
+		Log("%d checks, %d failed", sChecks, sFailed);
+		return 1;
+	}
+	print_stats("start", base);
+	Check(base.managed_size == sInfo.managed_size, true,
+		"STATS managed size matches GET_INFO");
+	Check(base.client_allocations == 0 && base.clients >= 1, true,
+		"start: this descriptor holds nothing, %" B_PRIu32 " clients",
+		base.clients);
+	Check(base.allocations == 0 && base.free_bytes == base.managed_size,
+		true, "start: nobody else holds memory");
+
+	test_patterns(fd, base);
+	test_bad_input(fd, base);
+	test_second_descriptor(fd, path, base);
+	test_team_death(fd, path, base);
+
+	radeon_gpu_debug_stats end;
+	if (get_stats(fd, end) == B_OK) {
+		print_stats("end", end);
+		Check(end.allocations == base.allocations
+				&& end.free_bytes == base.free_bytes
+				&& end.clients == base.clients, true,
+			"end: back to the start");
+	}
+	close(fd);
+
+	Log("%d checks, %d failed", sChecks, sFailed);
+	return sFailed == 0 ? 0 : 1;
+}
