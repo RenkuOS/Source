@@ -3334,12 +3334,15 @@ fat_volume_init(vnode* devvp, mount* bsdVolume, const uint64_t fatFlags, const c
 		RETURN_ERROR(status);
 
 	fatVolume->pm_BlkPerSec = fatVolume->pm_BytesPerSec / DEV_BSIZE;
+	// A volume larger than its partition is mounted read-only below
+	// ("volume extends past end of partition"), as that check intends; refusing
+	// it here made that check unreachable. Clusters past the end read as I/O
+	// errors, and nothing is written.
 	if (static_cast<off_t>(fatVolume->pm_HugeSectors * fatVolume->pm_BlkPerSec) * DEV_BSIZE
 		> dev->si_mediasize) {
 		INFORM("sector count exceeds media size (%" B_PRIdOFF " > %" B_PRIdOFF ")\n",
 			static_cast<off_t>(fatVolume->pm_HugeSectors) * fatVolume->pm_BlkPerSec * DEV_BSIZE,
 			dev->si_mediasize);
-		return B_BAD_VALUE;
 	}
 	uint8 SecPerClust = fatVolume->pm_bpb.bpbSecPerClust;
 
