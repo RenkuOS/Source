@@ -17,11 +17,14 @@
 //	radeon_gpu::lock	the carve-out allocator and the counters
 // gpu->lock is never held while taking another lock or calling into the VM
 // (areas are created and deleted with at most the client's lock held).
+// Waits for submitted work (Engine::WaitSequence()) hold none of these: they
+// may take up to the hang timeout, and the engine recovers from a hang then.
 
 
 #include "render_node.h"
 
 #include <new>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -30,6 +33,7 @@
 #include <kernel.h>
 #include <kernel/lock.h>
 #include <team.h>
+#include <util/atomic.h>
 #include <vm/vm.h>
 
 #include <radeon_gpu.h>
@@ -83,6 +87,9 @@ struct radeon_engine {
 	mutex			lock;
 		// engine
 	gfx8::Engine*	engine;
+		// set once, under lock, with atomic_pointer_set(), so that
+		// existing_engine() can read it without the lock; never cleared
+		// before the driver is unloaded
 		// holds a reference to the device (radeon_hd_acquire_device()), so
 		// that the register and frame buffer mappings it uses stay
 };
@@ -149,6 +156,12 @@ struct radeon_client {
 		// engine lock held
 	ClientVmAllocator* vmAllocator;
 	uint32			vmid;
+	uint64			lastSubmitted;
+		// the sequence of its last RADEON_GPU_CS_SUBMIT, 0 if none; set
+		// with lock held, in the same hold as the checks of what that work
+		// may reach (see wait_client_idle())
+	uint32			resetCountAtOpen;
+		// Engine::ResetCount() when it was opened (0 without the engine)
 };
 
 
@@ -486,15 +499,17 @@ lock_engine(radeon_client* client, radeon_engine*& _engine)
 		}
 
 		uint64 regionOffset = gpu->vramSize - RADEON_GPU_ENGINE_RESERVED_BYTES;
-		engine->engine = new(std::nothrow) gfx8::Engine(
+		gfx8::Engine* gfxEngine = new(std::nothrow) gfx8::Engine(
 			(volatile uint32*)info.registers, info.shared_info->frame_buffer,
 			gpu->vramGpuBase, gpu->vramSize, regionOffset,
 			RADEON_GPU_ENGINE_RESERVED_BYTES, info.pci, gPCI);
-		if (engine->engine == NULL) {
+		if (gfxEngine == NULL) {
 			radeon_hd_release_device(info);
 			mutex_unlock(&engine->lock);
 			return B_NO_MEMORY;
 		}
+		// Published only once constructed: see existing_engine().
+		atomic_pointer_set(&engine->engine, gfxEngine);
 		LOG("gfx engine region at carve-out offset %#" B_PRIx64 " (MC %#"
 			B_PRIx64 "), %d MB\n", regionOffset,
 			gpu->vramGpuBase + regionOffset,
@@ -503,6 +518,97 @@ lock_engine(radeon_client* client, radeon_engine*& _engine)
 
 	_engine = engine;
 	return B_OK;
+}
+
+
+/*!	Returns the card's radeon_engine if its engine object has been created
+	(without creating it), NULL otherwise. Both then stay (at the same
+	addresses) until the driver is unloaded, which cannot happen while a
+	render-node descriptor is open, so the caller may keep using them after
+	this returns. Takes no engine lock, so as not to wait behind a Submit()
+	that waits for ring space: the caller only uses what Engine.h allows
+	without the lock (WaitSequence() and the lock-free queries).
+*/
+static radeon_engine*
+existing_engine(radeon_client* client)
+{
+	mutex_lock(&gLock);
+	radeon_engine* engine = client->info->engine;
+	mutex_unlock(&gLock);
+	if (engine == NULL || atomic_pointer_get(&engine->engine) == NULL)
+		return NULL;
+	return engine;
+}
+
+
+// How much longer than the hang timeout a wait for a client's work may
+// take before its memory is given up as leaked: hang recovery (killing
+// waves for up to 10 ms, then stopping the engine) has to fit in.
+static const bigtime_t kIdleWaitMargin = 1000000;
+
+
+/*!	Waits until all work the client submitted has finished, so that memory
+	the GPU may reach through it (anything mapped in its VMID, its fence BOs
+	by MC address) can be unmapped and freed. Called with client->lock held
+	and returns with it held, but releases it while waiting, so the caller
+	has to look up again whatever it found before.
+
+	Why this is enough: cs_submit() checks what the work may reach, submits
+	it and records client->lastSubmitted all in one hold of client->lock.
+	When this returns B_OK, the lastSubmitted read since the lock was last
+	taken has signalled, and a later submission has to wait for the lock,
+	which the caller keeps until it has unmapped or freed what it wanted
+	to: that submission's checks no longer find that memory. Each time the
+	lock was dropped the loop starts over, since another thread of the
+	client may have submitted meanwhile.
+
+	Every submission signals within the hang timeout (the engine recovers
+	or stops, which signals everything), so each wait is bounded by it.
+	B_TIMED_OUT if the work still hasn't finished after that; the caller
+	must then not free anything the GPU may use. Another thread of the same
+	client that keeps submitting can keep this waiting, but only for that
+	client's own call.
+*/
+static status_t
+wait_client_idle(radeon_client* client)
+{
+	uint64 waitedFor = 0;
+	bigtime_t deadline = 0;
+
+	while (true) {
+		uint64 sequence = client->lastSubmitted;
+		if (sequence == 0)
+			return B_OK;
+
+		// The engine object exists once anything was submitted.
+		radeon_engine* engine = existing_engine(client);
+		if (engine == NULL)
+			return B_ERROR;
+
+		// Lock-free.
+		uint64 signalled = engine->engine->LastSignalled64();
+		if (signalled >= sequence)
+			return B_OK;
+
+		bigtime_t now = system_time();
+		if (sequence != waitedFor) {
+			waitedFor = sequence;
+			deadline = now + RADEON_GPU_HANG_TIMEOUT_US + kIdleWaitMargin;
+		} else if (now >= deadline) {
+			LOG("team %" B_PRId32 ": sequence %" B_PRIu64 " still not "
+				"signalled (last %" B_PRIu64 ") after the hang timeout\n",
+				client->team, sequence, signalled);
+			return B_TIMED_OUT;
+		}
+
+		mutex_unlock(&client->lock);
+		status_t status = engine->engine->WaitSequence(sequence, deadline);
+		if (status != B_OK && status != B_TIMED_OUT) {
+			// Interrupted, say: don't spin until the deadline.
+			snooze(1000);
+		}
+		mutex_lock(&client->lock);
+	}
 }
 
 
@@ -526,7 +632,6 @@ lower_mapping(const radeon_client* client, uint64 va)
 }
 
 
-#ifdef RADEON_GPU_DEBUG_IOCTLS
 /*!	Index of the mapping that contains `va`, or -1. */
 static int32
 find_mapping_at(const radeon_client* client, uint64 va)
@@ -539,10 +644,8 @@ find_mapping_at(const radeon_client* client, uint64 va)
 	const radeon_va_mapping& mapping = client->mappings[index - 1];
 	return va - mapping.va < mapping.size ? (int32)index - 1 : -1;
 }
-#endif
 
 
-#ifdef RADEON_GPU_DEBUG_IOCTLS
 /*!	Whether all of [va, va + size) is mapped, with `flag` in every mapping
 	it crosses.
 */
@@ -569,7 +672,19 @@ range_mapped(const radeon_client* client, uint64 va, uint64 size,
 	}
 	return false;
 }
-#endif
+
+
+/*!	Index of the mapping at exactly [va, va + size), or -1. */
+static int32
+find_exact_mapping(const radeon_client* client, uint64 va, uint64 size)
+{
+	uint32 index = lower_mapping(client, va);
+	if (client->vm == NULL || index >= client->mappingCount
+		|| client->mappings[index].va != va
+		|| client->mappings[index].size != size)
+		return -1;
+	return index;
+}
 
 
 static void
@@ -906,11 +1021,15 @@ bo_create(radeon_client* client, void* buffer, size_t length)
 	request._reserved = 0;
 	request.allocated_size = bo.size;
 	if (user_memcpy(buffer, &request, sizeof(request)) != B_OK) {
-		// The caller can't learn the handle, so take it back.
+		// The caller can't learn the handle, so take it back (after its
+		// other threads' work, which could have guessed it as a fence BO;
+		// if that doesn't finish, render_free() frees it).
 		mutex_lock(&client->lock);
-		int32 index = find_bo(client, bo.handle);
-		if (index >= 0)
-			free_bo(client, index);
+		if (wait_client_idle(client) == B_OK) {
+			int32 index = find_bo(client, bo.handle);
+			if (index >= 0 && client->bos[index].mappings == 0)
+				free_bo(client, index);
+		}
 		mutex_unlock(&client->lock);
 		return B_BAD_ADDRESS;
 	}
@@ -935,11 +1054,21 @@ bo_free(radeon_client* client, void* buffer, size_t length)
 
 	mutex_lock(&client->lock);
 
+	// The GPU may still use it (through its mappings, or as a fence BO):
+	// wait for the client's work first. That drops the lock, so look the BO
+	// up again afterwards.
 	int32 index = find_bo(client, request.handle);
 	if (index < 0)
 		status = B_BAD_VALUE;
 	else
-		status = unmap_bo(client, client->bos[index]);
+		status = wait_client_idle(client);
+	if (status == B_OK) {
+		index = find_bo(client, request.handle);
+		if (index < 0)
+			status = B_BAD_VALUE;
+		else
+			status = unmap_bo(client, client->bos[index]);
+	}
 	if (status == B_OK)
 		free_bo(client, index);
 
@@ -1138,10 +1267,19 @@ va_unmap(radeon_client* client, void* buffer, size_t length)
 
 	mutex_lock(&client->lock);
 
-	uint32 index = lower_mapping(client, request.va);
-	if (client->vm == NULL || index >= client->mappingCount
-		|| client->mappings[index].va != request.va
-		|| client->mappings[index].size != request.size) {
+	// Wait for the client's work first (it may use the mapping); that drops
+	// the lock, so look the mapping up again after it (and before, so that
+	// a bad request doesn't wait).
+	int32 index = find_exact_mapping(client, request.va, request.size);
+	if (index >= 0) {
+		status = wait_client_idle(client);
+		if (status != B_OK) {
+			mutex_unlock(&client->lock);
+			return status;
+		}
+		index = find_exact_mapping(client, request.va, request.size);
+	}
+	if (index < 0) {
 		mutex_unlock(&client->lock);
 		return B_ENTRY_NOT_FOUND;
 	}
@@ -1158,6 +1296,204 @@ va_unmap(radeon_client* client, void* buffer, size_t length)
 
 	mutex_unlock(&client->lock);
 	return status;
+}
+
+
+static status_t
+cs_submit(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_cs_submit));
+	if (status != B_OK)
+		return status;
+
+	radeon_gpu_cs_submit request;
+	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	if (request.ib_count == 0 || request.ib_count > RADEON_GPU_CS_MAX_IBS
+		|| request.flags != 0 || request._reserved[0] != 0
+		|| request._reserved[1] != 0 || (request.fence_offset & 7) != 0)
+		return B_BAD_VALUE;
+
+	// Everything from userland is copied before any lock is taken.
+	if ((addr_t)request.ibs != request.ibs)
+		return B_BAD_ADDRESS;
+	void* userIbs = (void*)(addr_t)request.ibs;
+	size_t ibsLength = request.ib_count * sizeof(radeon_gpu_cs_ib);
+	radeon_gpu_cs_ib ibs[RADEON_GPU_CS_MAX_IBS];
+	status = check_user_buffer(userIbs, ibsLength, ibsLength);
+	if (status != B_OK)
+		return status;
+	if (user_memcpy(ibs, userIbs, ibsLength) != B_OK)
+		return B_BAD_ADDRESS;
+
+	gfx8::Engine::SubmitIb submitIbs[RADEON_GPU_CS_MAX_IBS];
+	for (uint32 i = 0; i < request.ib_count; i++) {
+		const radeon_gpu_cs_ib& ib = ibs[i];
+		if ((ib.va & 3) != 0 || ib.dwords == 0
+			|| ib.dwords > RADEON_GPU_CS_MAX_IB_DWORDS || ib.flags != 0
+			|| ib.va > ~(uint64)0 - (uint64)ib.dwords * 4)
+			return B_BAD_VALUE;
+		submitIbs[i].va = ib.va;
+		submitIbs[i].dwords = ib.dwords;
+	}
+
+	uint64 sequence = 0;
+
+	// The checks of what the work may reach, the submission and recording
+	// lastSubmitted happen in one hold of the client's lock: see
+	// wait_client_idle().
+	mutex_lock(&client->lock);
+
+	if (client->vm == NULL)
+		status = B_NO_INIT;
+
+	for (uint32 i = 0; status == B_OK && i < request.ib_count; i++) {
+		if (!range_mapped(client, submitIbs[i].va,
+				(uint64)submitIbs[i].dwords * 4, RADEON_GPU_VA_EXECUTE))
+			status = B_BAD_ADDRESS;
+	}
+
+	// The ring writes the user fence in VMID 0, by MC address, which only
+	// reaches the carve-out.
+	uint64 fenceMc = 0;
+	if (status == B_OK && request.fence_handle != 0) {
+		int32 index = find_bo(client, request.fence_handle);
+		if (index < 0)
+			status = B_BAD_VALUE;
+		else {
+			const radeon_bo& bo = client->bos[index];
+			if (bo.domain != RADEON_GPU_DOMAIN_VRAM
+				|| request.fence_offset > bo.size - 8)
+				status = B_BAD_VALUE;
+			else {
+				fenceMc = client->gpu->vramGpuBase + bo.offset
+					+ request.fence_offset;
+			}
+		}
+	}
+
+	if (status == B_OK) {
+		// The engine object exists while the client has a GpuVm, and the
+		// client keeps its VMID until render_free(). Submit() refuses a
+		// dead engine (B_DEV_NOT_READY) and a guilty VMID (B_NOT_ALLOWED).
+		radeon_engine* engine;
+		status = lock_engine(client, engine);
+		if (status == B_OK) {
+			status = engine->engine->Submit(client->vmid, submitIbs,
+				request.ib_count, fenceMc, sequence);
+			mutex_unlock(&engine->lock);
+		}
+		if (status == B_OK)
+			client->lastSubmitted = sequence;
+	}
+
+	mutex_unlock(&client->lock);
+
+	if (status != B_OK) {
+		if (status != B_BAD_VALUE && status != B_BAD_ADDRESS
+			&& status != B_NO_INIT && status != B_NOT_ALLOWED
+			&& status != B_DEV_NOT_READY) {
+			LOG("team %" B_PRId32 ": submission of %" B_PRIu32 " IBs failed: "
+				"%s\n", client->team, request.ib_count, strerror(status));
+		}
+		return status;
+	}
+
+	// The work runs anyway if this fails; lastSubmitted still covers it.
+	if (user_memcpy((uint8*)buffer + offsetof(radeon_gpu_cs_submit, sequence),
+			&sequence, sizeof(sequence)) != B_OK)
+		return B_BAD_ADDRESS;
+	return B_OK;
+}
+
+
+/*!	The deadline (absolute system_time()) of a RADEON_GPU_WAIT; one that has
+	passed already means poll.
+*/
+static bigtime_t
+wait_deadline(const radeon_gpu_wait& request)
+{
+	if ((request.flags & RADEON_GPU_WAIT_ABSOLUTE) != 0)
+		return max_c(request.timeout, 0);
+
+	bigtime_t now = system_time();
+	if (request.timeout <= 0)
+		return now;
+	if (request.timeout >= B_INFINITE_TIMEOUT - now)
+		return B_INFINITE_TIMEOUT;
+	return now + request.timeout;
+}
+
+
+static status_t
+gpu_wait(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_wait));
+	if (status != B_OK)
+		return status;
+
+	radeon_gpu_wait request;
+	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+	if ((request.flags & ~(uint32)RADEON_GPU_WAIT_ABSOLUTE) != 0)
+		return B_BAD_VALUE;
+
+	bigtime_t deadline = wait_deadline(request);
+
+	// Without the engine object nothing has been submitted yet.
+	// The engine's queries here are lock-free, so a Submit() waiting for
+	// ring space doesn't hold this up.
+	radeon_engine* engine = existing_engine(client);
+	if (engine != NULL) {
+		if (request.sequence > engine->engine->LastSubmitted64())
+			return B_BAD_VALUE;
+	} else if (request.sequence != 0)
+		return B_BAD_VALUE;
+
+	// Neither lock is held while waiting: it may take up to the hang
+	// timeout, and the engine takes its lock itself to recover from a
+	// hang. The engine object stays until the driver is unloaded, and
+	// devfs keeps this descriptor (so the driver) while the ioctl runs.
+	if (engine != NULL && request.sequence != 0) {
+		status = engine->engine->WaitSequence(request.sequence, deadline);
+		if (status != B_OK && status != B_TIMED_OUT)
+			return status;
+	}
+
+	// The client keeps the VMID it got with its GpuVm until render_free(),
+	// which cannot run during an ioctl, so IsGuilty() is about this client.
+	// Read after the wait: another thread may have submitted meanwhile.
+	mutex_lock(&client->lock);
+	bool hasVm = client->vm != NULL;
+	uint32 vmid = client->vmid;
+	uint32 resetCountAtOpen = client->resetCountAtOpen;
+	mutex_unlock(&client->lock);
+
+	request.busy = 0;
+	request.signalled = 0;
+	request.submitted = 0;
+	request.client_state = 0;
+	request._reserved = 0;
+
+	if (engine == NULL)
+		engine = existing_engine(client);
+	if (engine != NULL) {
+		gfx8::Engine* gfxEngine = engine->engine;
+		request.signalled = gfxEngine->LastSignalled64();
+		request.submitted = gfxEngine->LastSubmitted64();
+		if (hasVm && gfxEngine->IsGuilty(vmid))
+			request.client_state |= RADEON_GPU_CLIENT_GUILTY;
+		if (gfxEngine->ResetCount() != resetCountAtOpen || gfxEngine->IsDead())
+			request.client_state |= RADEON_GPU_CLIENT_RESET;
+	}
+	request.busy = request.signalled < request.sequence ? 1 : 0;
+
+	if (user_memcpy(buffer, &request, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+	return B_OK;
 }
 
 
@@ -1556,6 +1892,14 @@ render_open(const char* name, uint32 /*flags*/, void** _cookie)
 		return status;
 	}
 
+	// For RADEON_GPU_CLIENT_RESET. Without the engine object yet, 0: a new
+	// engine has not been reset.
+	radeon_engine* engine = existing_engine(client);
+	if (engine != NULL) {
+		// Lock-free.
+		client->resetCountAtOpen = engine->engine->ResetCount();
+	}
+
 	LOG("open %s by team %" B_PRId32 ", %" B_PRId32 " clients\n", name,
 		client->team, clients);
 
@@ -1581,15 +1925,29 @@ render_free(void* cookie)
 	radeon_info& info = *client->info;
 	radeon_gpu* gpu = client->gpu;
 
-	// No ioctl can run any more; the lock is only taken for form. The
-	// GPU address space goes first (its VMID pointed back at the empty
-	// directory, so the GPU no longer reaches the BOs; the engine's IB page
-	// table in it comes from our allocator), then the BOs and their areas.
+	// No ioctl can run any more, so no new submission either; the lock is
+	// only taken for form (wait_client_idle() wants it). First the client's
+	// work has to finish (the engine recovers from a hang within the
+	// timeout). Then the GPU address space goes (its VMID pointed back at
+	// the empty directory, so the GPU no longer reaches the BOs; the
+	// engine's IB page table in it comes from our allocator), then the BOs
+	// and their areas.
+	// If the work doesn't finish, or the VMID cannot be unbound, the page
+	// tables, the VMID and the BOs are leaked rather than freed while the
+	// GPU may use them, and so is the gpu (the allocator they came from):
+	// this client's reference to it is kept.
 	mutex_lock(&client->lock);
+	bool leak = false;
+	if (wait_client_idle(client) != B_OK) {
+		LOG("team %" B_PRId32 ": its GPU work did not finish\n",
+			client->team);
+		leak = true;
+	}
+
 	uint32 vmid = client->vm != NULL ? client->vmid : 0;
 	uint32 mappings = client->mappingCount;
 	uint64 tableBytes = 0;
-	if (client->vm != NULL) {
+	if (client->vm != NULL && !leak) {
 		radeon_engine* engine;
 		if (lock_engine(client, engine) == B_OK) {
 			engine->engine->UnbindVm(client->vmid);
@@ -1599,14 +1957,20 @@ render_free(void* cookie)
 			delete client->vmAllocator;
 		} else {
 			// Cannot happen (the engine object exists while a GpuVm
-			// does); leak the tables rather than free what the GPU uses.
-			LOG("team %" B_PRId32 ": cannot unbind VMID %" B_PRIu32
-				", its page tables and BOs are leaked\n", client->team, vmid);
-			client->boCount = 0;
+			// does).
+			leak = true;
 		}
-		client->vm = NULL;
-		client->vmAllocator = NULL;
 	}
+	if (leak) {
+		LOG("team %" B_PRId32 ": VMID %" B_PRIu32 ", its page tables and %"
+			B_PRIu32 " BOs are leaked\n", client->team, vmid,
+			client->boCount);
+		for (uint32 i = 0; i < client->boCount; i++)
+			unmap_bo_cpu(client, client->bos[i]);
+		client->boCount = 0;
+	}
+	client->vm = NULL;
+	client->vmAllocator = NULL;
 	client->mappingCount = 0;
 
 	uint32 bos = client->boCount;
@@ -1639,10 +2003,12 @@ render_free(void* cookie)
 		"released, %" B_PRIu64 " pages free\n", client->team, released,
 		freePages);
 
-	mutex_lock(&gLock);
-	if (atomic_add(&gpu->clients, -1) == 1)
-		radeon_gpu_destroy(info);
-	mutex_unlock(&gLock);
+	if (!leak) {
+		mutex_lock(&gLock);
+		if (atomic_add(&gpu->clients, -1) == 1)
+			radeon_gpu_destroy(info);
+		mutex_unlock(&gLock);
+	}
 
 	radeon_hd_release_device(info);
 
@@ -1678,6 +2044,10 @@ render_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			return va_map(client, buffer, length);
 		case RADEON_GPU_VA_UNMAP:
 			return va_unmap(client, buffer, length);
+		case RADEON_GPU_CS_SUBMIT:
+			return cs_submit(client, buffer, length);
+		case RADEON_GPU_WAIT:
+			return gpu_wait(client, buffer, length);
 
 #ifdef RADEON_GPU_DEBUG_IOCTLS
 		case RADEON_GPU_DEBUG_ALLOC:
