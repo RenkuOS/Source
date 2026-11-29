@@ -257,6 +257,12 @@ Gpu::LoadFirmware(const char* name, Firmware& fw)
 		return B_BAD_DATA;
 	}
 
+	if (fw.headerMajor >= 1
+		&& headerSize >= sizeof(firmware_header_feature)) {
+		fw.featureVersion = B_LENDIAN_TO_HOST_INT32(
+			((const firmware_header_feature*)fw.data)->ucode_feature_version);
+	}
+
 	if (has_jump_table(name) && fw.headerMajor == 1
 		&& headerSize >= sizeof(gfx_firmware_header_v1_0)) {
 		const gfx_firmware_header_v1_0* gfxHeader
@@ -272,10 +278,11 @@ Gpu::LoadFirmware(const char* name, Firmware& fw)
 	}
 
 	Log("firmware: %s: %" B_PRIuSIZE " bytes, header v%" B_PRIu32 ".%"
-		B_PRIu32 ", ucode version %#" B_PRIx32 ", %" B_PRIu32 " bytes at %"
-		B_PRIu32 ", jump table %" B_PRIu32 " dwords at %" B_PRIu32, path,
-		fw.size, fw.headerMajor, fw.headerMinor, fw.ucodeVersion,
-		fw.ucodeSize, fw.ucodeOffset, fw.jtSize, fw.jtOffset);
+		B_PRIu32 ", ucode version %#" B_PRIx32 ", feature %" B_PRIu32 ", %"
+		B_PRIu32 " bytes at %" B_PRIu32 ", jump table %" B_PRIu32
+		" dwords at %" B_PRIu32, path, fw.size, fw.headerMajor,
+		fw.headerMinor, fw.ucodeVersion, fw.featureVersion, fw.ucodeSize,
+		fw.ucodeOffset, fw.jtSize, fw.jtOffset);
 	return B_OK;
 }
 

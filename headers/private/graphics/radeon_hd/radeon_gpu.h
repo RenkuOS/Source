@@ -62,6 +62,8 @@ enum {
 	// milestone 4b: command submission
 	RADEON_GPU_CS_SUBMIT,
 	RADEON_GPU_WAIT,
+	// device information
+	RADEON_GPU_QUERY_INFO,
 };
 
 
@@ -249,11 +251,9 @@ struct radeon_gpu_bo_create {
 // PTEs and memory stay until the client's work submitted before the call
 // has finished, so that the GPU can still use it; then the kernel clears
 // the PTEs and releases the memory (also if the work hung and the engine
-// was stopped, except for a VRAM BO the stopped engine may still write a
-// user fence to: that stays allocated for the rest of the boot). Its VA
-// ranges can be mapped again once released (VA_MAP waits for that).
-// B_NO_MEMORY, leaving the BO as it was, only if the kernel cannot record
-// it.
+// was stopped). Its VA ranges can be mapped again once released (VA_MAP
+// waits for that). B_NO_MEMORY, leaving the BO as it was, only if the
+// kernel cannot record it.
 struct radeon_gpu_bo_free {
 	uint32	handle;				// in
 };
@@ -365,19 +365,24 @@ struct radeon_gpu_cs_ib {
 // first waits for that work (up to the hang timeout; B_BUSY, retry, if it
 // still hasn't finished), since the new work must not reach them.
 // Optional user fence: after the IBs the GPU writes the 64-bit sequence at
-// `fence_offset` in the BO `fence_handle`, which must be a VRAM BO
-// (B_BAD_VALUE otherwise; the ring cannot reach GTT); a signalled sequence
-// implies the user fence was written. B_DEV_NOT_READY once the engine is
-// stopped (checked first), B_NOT_ALLOWED once the client is guilty, B_BUSY
-// if the ring stayed full for the hang timeout while the GPU was still
-// making progress (retry).
+// `fence_offset` in the BO `fence_handle`, VRAM or GTT. The write goes
+// through the client's own address space: some VA_MAP of that BO with
+// RADEON_GPU_VA_WRITE must cover [fence_offset,
+// fence_offset + 8) (B_BAD_VALUE otherwise; any such mapping will do, they
+// all reach the same memory). A kernel IB in the client's VMID writes it
+// (end-of-pipe, after the caches are flushed), then the ring writes the
+// kernel's fence, so a signalled sequence implies the user fence was
+// written. B_DEV_NOT_READY once the engine is stopped (checked first),
+// B_NOT_ALLOWED once the client is guilty, B_BUSY if the ring stayed full
+// for the hang timeout while the GPU was still making progress (retry).
 struct radeon_gpu_cs_submit {
 	uint64	ibs;				// in: user pointer to
 								// radeon_gpu_cs_ib[ib_count]
 	uint32	ib_count;			// in: 1..RADEON_GPU_CS_MAX_IBS
 	uint32	flags;				// in: 0
-	uint32	fence_handle;		// in: VRAM BO for the user fence, 0: none
-	uint32	fence_offset;		// in: 8-aligned, offset + 8 <= BO size
+	uint32	fence_handle;		// in: BO for the user fence, 0: none
+	uint32	fence_offset;		// in: 8-aligned, inside a writeable
+								// mapping of the BO
 	uint64	_reserved[2];		// in: 0
 	uint64	sequence;			// out
 };
@@ -404,6 +409,82 @@ struct radeon_gpu_wait {
 	uint64	submitted;			// out: last issued sequence (device-wide)
 	uint32	client_state;		// out: RADEON_GPU_CLIENT_*
 	uint32	_reserved;
+};
+
+// --- Device information ----------------------------------------------------
+//
+// RADEON_GPU_QUERY_INFO: what Mesa's ac_query_gpu_info() reads from Linux's
+// amdgpu (AMDGPU_INFO_DEV_INFO, AMDGPU_INFO_FW_VERSION and the register
+// reads of libdrm's amdgpu_query_gpu_info_init()), as this kernel set the
+// GPU up. Brings the gfx engine up as RADEON_GPU_VA_MAP does if it isn't
+// running (B_DEV_NOT_READY if it cannot). The register values are those
+// the kernel programmed or read when it last started the engine, not read
+// again for the call. A field the kernel does not know is 0.
+
+struct radeon_gpu_fw_version {
+	uint32	version;			// the file header's ucode_version
+	uint32	feature;			// its ucode_feature_version
+};
+
+struct radeon_gpu_device_info {
+	uint32	version;			// out: RADEON_GPU_IOCTL_VERSION
+	uint32	pci_device_id;		// out
+	uint32	pci_revision;		// out: PCI config space revision
+	uint32	pci_domain;			// out
+	uint32	pci_bus;			// out
+	uint32	pci_device;			// out
+	uint32	pci_function;		// out
+	uint32	chip_rev;			// out: internal revision (A0 = 0); 0, not
+								// read (see the driver)
+	uint32	chip_external_rev;	// out: Stoney: chip_rev + 0x61
+	uint32	_reserved0;
+
+	// Memory, bytes. VRAM is what BOs come from (radeon_gpu_info::
+	// managed_size); all of it is CPU visible.
+	uint64	vram_size;			// out
+	uint64	vram_visible_size;	// out
+	uint64	gtt_size;			// out: per client, RADEON_GPU_GTT_MAX_BYTES
+	uint64	max_bo_size;		// out: RADEON_GPU_BO_MAX_SIZE
+	uint64	va_start;			// out: as radeon_gpu_info
+	uint64	va_end;				// out
+	uint32	va_alignment;		// out: bytes (4096)
+	uint32	gpu_counter_freq;	// out: kHz, 0 (not known)
+	uint64	max_engine_clock;	// out: kHz, 0 (not known)
+	uint64	max_memory_clock;	// out: kHz, 0 (not known)
+
+	// Shader engines, arrays, CUs and render backends, as Linux's
+	// gfx_v8_0_get_cu_info() and gfx_v8_0_setup_rb() count them.
+	uint32	num_shader_engines;	// out
+	uint32	num_shader_arrays_per_engine;	// out
+	uint32	max_cu_per_sh;		// out
+	uint32	cu_active_number;	// out
+	uint32	cu_ao_mask;			// out: always-on CUs, as Linux
+	uint32	cu_bitmap[4][4];	// out: [SE][SH] active CUs
+	uint32	num_rb_pipes;		// out: render backends the chip has
+	uint32	enabled_rb_pipes_mask;	// out
+	uint32	backend_disable[4];	// out: CC_RB_BACKEND_DISABLE per SE
+	uint32	num_hw_gfx_contexts;	// out: CP_MAX_CONTEXT + 1
+	uint32	ce_ram_size;		// out: bytes
+
+	// Registers as programmed (read back after the kernel set them).
+	uint32	gb_addr_config;		// out: GB_ADDR_CONFIG
+	uint32	mc_arb_ramcfg;		// out: MC_ARB_RAMCFG
+	uint32	gb_tile_mode[32];	// out: GB_TILE_MODE0-31
+	uint32	gb_macrotile_mode[16];	// out: GB_MACROTILE_MODE0-15
+	uint32	pa_sc_raster_config[4];	// out: per SE
+	uint32	pa_sc_raster_config_1[4];	// out: per SE
+
+	// The firmware the kernel loaded (through the SMU), from the headers of
+	// the amdgpu firmware files it put in place.
+	struct radeon_gpu_fw_version	me;		// out
+	struct radeon_gpu_fw_version	pfp;	// out
+	struct radeon_gpu_fw_version	ce;		// out
+	struct radeon_gpu_fw_version	rlc;	// out
+	struct radeon_gpu_fw_version	mec;	// out
+	struct radeon_gpu_fw_version	sdma;	// out: SDMA0
+	uint32	smc_version;		// out: the SMU firmware header's Version
+								// word (bits 23:0: major.minor.patch)
+	uint32	_reserved1[2];
 };
 
 #endif	// RADEON_GPU_H

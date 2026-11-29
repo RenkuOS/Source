@@ -73,6 +73,7 @@ GpuVm::GpuVm(Gpu& gpu, Allocator& allocator, uint64 vramSize)
 	fVramSize(vramSize)
 {
 	memset(&fDirectory, 0, sizeof(fDirectory));
+	memset(&fKernelPage, 0, sizeof(fKernelPage));
 }
 
 
@@ -88,6 +89,32 @@ GpuVm::~GpuVm()
 	}
 	if (fDirectory.size != 0)
 		fAllocator.Free(fDirectory);
+	if (fKernelPage.size != 0)
+		fAllocator.Free(fKernelPage);
+}
+
+
+status_t
+GpuVm::AllocateKernelPage(Memory& page)
+{
+	if (fKernelPage.size != 0)
+		return B_BUSY;
+
+	status_t status = fAllocator.Allocate(kPageSize, kPageSize, fKernelPage);
+	if (status != B_OK || (fKernelPage.mc & (kPageSize - 1)) != 0
+		|| fKernelPage.size < kPageSize) {
+		if (status == B_OK) {
+			fAllocator.Free(fKernelPage);
+			status = B_BAD_DATA;
+		}
+		memset(&fKernelPage, 0, sizeof(fKernelPage));
+		return status;
+	}
+	memset(fKernelPage.cpu, 0, fKernelPage.size);
+	flush_hdp(fGpu);
+
+	page = fKernelPage;
+	return B_OK;
 }
 
 

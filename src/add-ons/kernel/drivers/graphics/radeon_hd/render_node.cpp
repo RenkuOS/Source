@@ -59,6 +59,11 @@
 #define LOG(x...) dprintf("radeon_hd: gpu: " x)
 
 
+// The same layout for 32- and 64-bit clients, with no padding to leak.
+static_assert(sizeof(radeon_gpu_device_info) == 520,
+	"radeon_gpu_device_info changed size");
+
+
 struct radeon_allocation {
 	uint64			offset;
 	uint64			size;
@@ -120,9 +125,6 @@ struct radeon_bo {
 	uint32			mappings;		// VA mappings of this BO
 	area_id			teamArea;		// RADEON_GPU_BO_MAP_CPU's, or -1
 	void*			teamAddress;
-	uint64			fenceSequence;
-		// the last RADEON_GPU_CS_SUBMIT that writes its user fence here, 0
-		// if none: the ring writes it by MC address, past any VMID
 };
 
 
@@ -196,9 +198,6 @@ struct radeon_client {
 	uint32			zombieCapacity;
 	uint32			zombieRanges;
 		// how many of them are VA ranges; they count against kMaxMappings
-	bool			leaked;
-		// BO memory was given up (see reap_zombies()): the gpu, whose
-		// allocator it came from, must stay
 };
 
 
@@ -596,8 +595,8 @@ static const bigtime_t kIdleWaitMargin = 1000000;
 
 
 /*!	Waits until all work the client submitted has finished, so that memory
-	the GPU may reach through it (anything mapped in its VMID, its fence BOs
-	by MC address) can be unmapped and freed. Called with client->lock held
+	the GPU may reach through it (anything mapped in its VMID, user fences
+	included) can be unmapped and freed. Called with client->lock held
 	and returns with it held, but releases it while waiting, so the caller
 	has to look up again whatever it found before.
 
@@ -702,7 +701,7 @@ wait_for_sequence(radeon_client* client, uint64 sequence)
 	Once the engine is dead, LastSignalled64() reports every sequence as
 	signalled (_Die() force-signals them so that waiters wake), but the CP
 	is left where it got stuck, mid-IB, and the rest of its ring (each
-	submission's user fence write, by MC address) is still ahead of it.
+	submission's IBs and user fence write) is still ahead of it.
 	So a dead engine's word is not taken: only what was seen signalled
 	before it died counts. The engine is re-checked after reading the
 	sequence, so that a value read while _Die() runs is not taken either;
@@ -809,6 +808,28 @@ find_exact_mapping(const radeon_client* client, uint64 va, uint64 size)
 }
 
 
+/*!	The client VA at which [offset, offset + size) of `bo` lies inside one
+	of its mappings with RADEON_GPU_VA_WRITE, or 0 if none covers it. Every
+	such mapping reaches the same memory, so the first one found will do.
+*/
+static uint64
+writeable_va(const radeon_client* client, const radeon_bo& bo,
+	uint64 offset, uint64 size)
+{
+	if (bo.mappings == 0)
+		return 0;
+	for (uint32 i = 0; i < client->mappingCount; i++) {
+		const radeon_va_mapping& mapping = client->mappings[i];
+		if (mapping.handle == bo.handle
+			&& (mapping.flags & RADEON_GPU_VA_WRITE) != 0
+			&& offset >= mapping.offset
+			&& offset + size <= mapping.offset + mapping.size)
+			return mapping.va + (offset - mapping.offset);
+	}
+	return 0;
+}
+
+
 static void
 remove_mapping(radeon_client* client, uint32 index)
 {
@@ -902,20 +923,6 @@ free_bo_memory(radeon_client* client, const radeon_bo& bo)
 		free(bo.runs);
 		client->gttBytes -= bo.size;
 	}
-}
-
-
-/*!	Gives up a BO's memory that a stuck CP may still write a user fence to
-	(see reap_zombies()): it stays allocated (and counted) for the rest of
-	the boot, and so does the gpu whose allocator it came from.
-*/
-static void
-leak_bo_memory(radeon_client* client, const radeon_bo& bo)
-{
-	LOG("team %" B_PRId32 ": BO %" B_PRIu32 " (%#" B_PRIx64 " bytes) is "
-		"leaked: the dead engine may still write sequence %" B_PRIu64 " to "
-		"it\n", client->team, bo.handle, bo.size, bo.fenceSequence);
-	client->leaked = true;
 }
 
 
@@ -1018,12 +1025,10 @@ add_zombie_range(radeon_client* client, uint64 sequence, uint64 va,
 	the IB it is fetching included, goes through the PTEs: once they are
 	cleared and the TLB is invalidated (which only needs the memory
 	controller, so it works on a dead engine), it reads the dummy page
-	and its writes go there, so that memory may be freed. What it reaches
-	past the VMID is the user fence its ring writes after each submission,
-	by MC address: a VRAM BO named as fence by a submission that was not
-	seen signalled before the engine died (alive_signalled()) is leaked
-	instead, never freed. (GTT BOs cannot be fences; page tables stay with
-	the GpuVm until render_free() unbinds the VMID.)
+	and its writes go there, so that memory may be freed. User fences are
+	written through the VMID too (the fence IB, Engine::Submit()), and
+	nothing of the client's is reached past it. (Page tables and the fence
+	IB page stay with the GpuVm until render_free() unbinds the VMID.)
 
 	Called with client->lock held. B_ERROR, leaving the zombies as they
 	are, if the engine cannot be locked (cannot happen: ranges exist only
@@ -1066,13 +1071,7 @@ reap_zombies(radeon_client* client)
 
 	for (uint32 i = 0; i < count; i++) {
 		const radeon_zombie& zombie = client->zombies[i];
-		if (zombie.va != 0)
-			continue;
-		// Only possible once dead: a fence's submission is never later
-		// than the zombie's sequence.
-		if (zombie.bo.fenceSequence > signalled)
-			leak_bo_memory(client, zombie.bo);
-		else
+		if (zombie.va == 0)
 			free_bo_memory(client, zombie.bo);
 	}
 
@@ -1238,6 +1237,105 @@ get_info(radeon_client* client, void* buffer, size_t length)
 	}
 
 	if (user_memcpy(buffer, &info, sizeof(info)) != B_OK)
+		return B_BAD_ADDRESS;
+	return B_OK;
+}
+
+
+static void
+copy_firmware_version(radeon_gpu_fw_version& version,
+	const gfx8::SmuMemory& firmware, uint32 image)
+{
+	version.version = firmware.images[image].fw.ucodeVersion;
+	version.feature = firmware.images[image].fw.featureVersion;
+}
+
+
+/*!	RADEON_GPU_QUERY_INFO. The engine part comes from Engine::QueryConfig(),
+	which brings the engine up if needed and reads no register for the
+	call: what it reports was read during the bring-up. The fields follow
+	Linux's drm_amdgpu_info_device and libdrm's amdgpu_gpu_info, which
+	Mesa's ac_query_gpu_info() fills from (Linux v6.12 amdgpu_kms.c,
+	gfx_v8_0.c, vi.c).
+*/
+static status_t
+query_info(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_device_info));
+	if (status != B_OK)
+		return status;
+
+	gfx8::GfxConfig config;
+	const gfx8::SmuMemory* firmware = NULL;
+	radeon_engine* engine;
+	status = lock_engine(client, engine);
+	if (status != B_OK)
+		return status;
+	status = engine->engine->QueryConfig(config, firmware);
+	mutex_unlock(&engine->lock);
+	if (status != B_OK)
+		return status;
+
+	const radeon_info& info = *client->info;
+	radeon_gpu_device_info out;
+	memset(&out, 0, sizeof(out));
+	out.version = RADEON_GPU_IOCTL_VERSION;
+	out.pci_device_id = info.pciID;
+	out.pci_revision = info.pci->revision;
+	// Haiku's pci_info has no domain: its bus numbers are system-wide.
+	out.pci_domain = 0;
+	out.pci_bus = info.pci->bus;
+	out.pci_device = info.pci->device;
+	out.pci_function = info.pci->function;
+	// Linux's vi_get_rev_id() reads ATI_REV_ID of CC_DRM_ID_STRAPS through
+	// the SMC on APUs, at an index our headers don't have, so chip_rev
+	// stays 0; vi_common_early_init() gives Stoney external_rev_id =
+	// rev_id + 0x61, which is what Mesa tells Stoney apart by.
+	out.chip_rev = 0;
+	out.chip_external_rev = out.chip_rev + 0x61;
+
+	// Fixed for the life of the gpu, no lock needed.
+	out.vram_size = client->gpu->allocator.Size();
+	out.vram_visible_size = out.vram_size;
+	out.gtt_size = RADEON_GPU_GTT_MAX_BYTES;
+	out.max_bo_size = RADEON_GPU_BO_MAX_SIZE;
+	out.va_start = gfx8::Engine::kClientVaStart;
+	out.va_end = gfx8::Engine::kClientVaEnd;
+	out.va_alignment = B_PAGE_SIZE;
+
+	out.num_shader_engines = config.numShaderEngines;
+	out.num_shader_arrays_per_engine = config.numShaderArraysPerEngine;
+	out.max_cu_per_sh = config.maxCuPerSh;
+	out.cu_active_number = config.cuActiveNumber;
+	out.cu_ao_mask = config.cuAoMask;
+	memcpy(out.cu_bitmap, config.cuBitmap, sizeof(out.cu_bitmap));
+	out.num_rb_pipes = config.numRbs;
+	out.enabled_rb_pipes_mask = config.activeRbs;
+	memcpy(out.backend_disable, config.rbBackendDisable,
+		sizeof(out.backend_disable));
+	out.num_hw_gfx_contexts = config.maxHwContexts;
+	out.ce_ram_size = config.ceRamSize;
+
+	out.gb_addr_config = config.gbAddrConfig;
+	out.mc_arb_ramcfg = config.mcArbRamcfg;
+	memcpy(out.gb_tile_mode, config.tileMode, sizeof(out.gb_tile_mode));
+	memcpy(out.gb_macrotile_mode, config.macrotileMode,
+		sizeof(out.gb_macrotile_mode));
+	memcpy(out.pa_sc_raster_config, config.rasterConfig,
+		sizeof(out.pa_sc_raster_config));
+	memcpy(out.pa_sc_raster_config_1, config.rasterConfig1,
+		sizeof(out.pa_sc_raster_config_1));
+
+	copy_firmware_version(out.me, *firmware, gfx8::kSmuImageMe);
+	copy_firmware_version(out.pfp, *firmware, gfx8::kSmuImagePfp);
+	copy_firmware_version(out.ce, *firmware, gfx8::kSmuImageCe);
+	copy_firmware_version(out.rlc, *firmware, gfx8::kSmuImageRlc);
+	copy_firmware_version(out.mec, *firmware, gfx8::kSmuImageMec);
+	copy_firmware_version(out.sdma, *firmware, gfx8::kSmuImageSdma);
+	out.smc_version = firmware->smuVersion;
+
+	if (user_memcpy(buffer, &out, sizeof(out)) != B_OK)
 		return B_BAD_ADDRESS;
 	return B_OK;
 }
@@ -1713,23 +1811,18 @@ cs_submit(radeon_client* client, void* buffer, size_t length)
 			status = B_BAD_ADDRESS;
 	}
 
-	// The ring writes the user fence in VMID 0, by MC address, which only
-	// reaches the carve-out.
-	uint64 fenceMc = 0;
-	int32 fenceIndex = -1;
+	// The fence IB writes the user fence through the client's VMID, so it
+	// needs a writeable mapping of it, VRAM or GTT alike.
+	uint64 fenceVa = 0;
 	if (status == B_OK && request.fence_handle != 0) {
-		fenceIndex = find_bo(client, request.fence_handle);
-		if (fenceIndex < 0)
+		int32 index = find_bo(client, request.fence_handle);
+		if (index < 0 || request.fence_offset > client->bos[index].size - 8)
 			status = B_BAD_VALUE;
 		else {
-			const radeon_bo& bo = client->bos[fenceIndex];
-			if (bo.domain != RADEON_GPU_DOMAIN_VRAM
-				|| request.fence_offset > bo.size - 8)
+			fenceVa = writeable_va(client, client->bos[index],
+				request.fence_offset, 8);
+			if (fenceVa == 0)
 				status = B_BAD_VALUE;
-			else {
-				fenceMc = client->gpu->vramGpuBase + bo.offset
-					+ request.fence_offset;
-			}
 		}
 	}
 
@@ -1741,14 +1834,11 @@ cs_submit(radeon_client* client, void* buffer, size_t length)
 		status = lock_engine(client, engine);
 		if (status == B_OK) {
 			status = engine->engine->Submit(client->vmid, submitIbs,
-				request.ib_count, fenceMc, sequence);
+				request.ib_count, fenceVa, sequence);
 			mutex_unlock(&engine->lock);
 		}
-		if (status == B_OK) {
+		if (status == B_OK)
 			client->lastSubmitted = sequence;
-			if (fenceIndex >= 0)
-				client->bos[fenceIndex].fenceSequence = sequence;
-		}
 	}
 
 	mutex_unlock(&client->lock);
@@ -1756,7 +1846,7 @@ cs_submit(radeon_client* client, void* buffer, size_t length)
 	if (status != B_OK) {
 		if (status != B_BAD_VALUE && status != B_BAD_ADDRESS
 			&& status != B_NO_INIT && status != B_NOT_ALLOWED
-			&& status != B_DEV_NOT_READY) {
+			&& status != B_DEV_NOT_READY && status != B_BUSY) {
 			LOG("team %" B_PRId32 ": submission of %" B_PRIu32 " IBs failed: "
 				"%s\n", client->team, request.ib_count, strerror(status));
 		}
@@ -2296,15 +2386,13 @@ render_free(void* cookie)
 	// work has to finish (the engine recovers from a hang within the
 	// timeout), which releases its zombies. Then the GPU address space goes
 	// (its VMID pointed back at the empty directory, so the GPU no longer
-	// reaches the BOs; the engine's IB page table in it comes from our
-	// allocator), then the BOs and their areas.
+	// reaches the BOs; the page table of the engine's IB pages and the
+	// client's fence IB page in it come from our allocator), then the BOs
+	// and their areas.
 	// If the work doesn't finish, or the VMID cannot be unbound, the page
 	// tables, the VMID, the BOs and the zombies are leaked rather than freed
 	// while the GPU may use them, and so is the gpu (the allocator they came
-	// from): this client's reference to it is kept. So it is if the engine
-	// died with work of the client outstanding and a VRAM BO may still get
-	// a user fence written to it (see reap_zombies()); only those BOs are
-	// leaked then.
+	// from): this client's reference to it is kept.
 	mutex_lock(&client->lock);
 	bool leak = false;
 	if (wait_client_idle(client) != B_OK) {
@@ -2317,17 +2405,7 @@ render_free(void* cookie)
 	if (!leak && reap_zombies(client) != B_OK)
 		leak = true;
 
-	// What the dead engine's ring may still write to: user fences of
-	// submissions not seen signalled before it died. While the engine is
-	// alive, the wait above makes this cover every submission of the
-	// client.
-	uint64 signalled = 0;
-	radeon_engine* engine = existing_engine(client);
-	if (engine != NULL) {
-		bool dead;
-		signalled = alive_signalled(engine, dead);
-	}
-
+	radeon_engine* engine;
 	uint32 vmid = client->vm != NULL ? client->vmid : 0;
 	uint32 mappings = client->mappingCount;
 	uint64 tableBytes = 0;
@@ -2362,26 +2440,17 @@ render_free(void* cookie)
 	uint64 boBytes = 0;
 	while (client->boCount > 0) {
 		uint32 index = client->boCount - 1;
-		radeon_bo& bo = client->bos[index];
-		boBytes += bo.size;
-		if (bo.fenceSequence > signalled) {
-			unmap_bo_cpu(client, bo);
-			leak_bo_memory(client, bo);
-			client->boCount--;
-		} else
-			free_bo(client, index);
+		boBytes += client->bos[index].size;
+		free_bo(client, index);
 	}
-	if (client->leaked)
-		leak = true;
 	mutex_unlock(&client->lock);
 
 	if (vmid != 0 || bos > 0 || zombies > 0) {
 		LOG("client of team %" B_PRId32 ": %" B_PRIu32 " BOs (%" B_PRIu64
 			" KB) freed, %" B_PRIu32 " VA mappings, %" B_PRIu32 " zombies and "
-			"VMID %" B_PRIu32 " (%" B_PRIu64 " KB of page tables) released%s\n",
+			"VMID %" B_PRIu32 " (%" B_PRIu64 " KB of page tables) released\n",
 			client->team, bos, boBytes / 1024, mappings, zombies, vmid,
-			tableBytes / 1024,
-			client->leaked ? ", some BOs leaked" : "");
+			tableBytes / 1024);
 	}
 
 	mutex_lock(&gpu->lock);
@@ -2458,6 +2527,8 @@ render_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			return cs_submit(client, buffer, length);
 		case RADEON_GPU_WAIT:
 			return gpu_wait(client, buffer, length);
+		case RADEON_GPU_QUERY_INFO:
+			return query_info(client, buffer, length);
 
 #ifdef RADEON_GPU_DEBUG_IOCTLS
 		case RADEON_GPU_DEBUG_ALLOC:

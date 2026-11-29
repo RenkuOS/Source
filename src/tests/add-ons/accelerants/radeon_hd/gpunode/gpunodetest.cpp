@@ -12,6 +12,8 @@
 // allocator's and that the engine stays up after the last close. With
 // --irq, it checks the engine's interrupts: fences waited for by interrupt,
 // their latency, no interrupt storm when idle, and two waiters at once.
+// With --info, it prints and checks what RADEON_GPU_QUERY_INFO reports
+// (registers as programmed, firmware versions, CUs and RBs).
 // With --vm, it runs the kernel's GPU virtual memory self-test: writes
 // through a page table in VMID 1, and a fault that must not stall the GPU,
 // repeated with interrupt fences in between. With --bo, it tests buffer
@@ -20,16 +22,16 @@
 // client's isolation, how fast the CPU reads and writes VRAM and GTT BOs,
 // that GTT is coherent with the GPU's writes, and that a dead team's BOs
 // and address space are freed. With --cs, it submits its own IBs: writes
-// checked by the CPU, user fences, many submissions in flight, two clients,
-// waiting and timeouts, freeing and closing while the GPU is busy, refused
-// input, and last a privileged register write and a hang, which may stop
-// the engine. With --draw, an ordinary client draws gfx8test's triangle
-// through the render node alone, into its own render target, which the CPU
-// checks against its own rasterisation: one draw, 100 frames, and two
-// clients at once.
+// checked by the CPU, user fences (in VRAM and GTT), many submissions in
+// flight, two clients, waiting and timeouts, freeing and closing while
+// the GPU is busy, refused input, and last a privileged register write
+// and a hang, which may stop the engine. With
+// --draw, an ordinary client draws gfx8test's triangle through the render
+// node alone, into its own render target, which the CPU checks against
+// its own rasterisation: one draw, 100 frames, and two clients at once.
 // Exits with 0 only if every check passed.
 //
-// The tests that need the render node's debug ioctls are
+// The tests that need the render node's debug ioctls (all but --info) are
 // skipped if the driver was built without them (RADEON_GPU_DEBUG_IOCTLS,
 // see radeon_gpu.h).
 
@@ -1182,6 +1184,226 @@ test_irq()
 			check_irq_clean("after the burst", base, burstEnd);
 		}
 	}
+	close(fd);
+
+	Log("%d checks, %d failed", sChecks, sFailed);
+	return sFailed == 0 ? 0 : 1;
+}
+
+
+//	#pragma mark - --info
+
+
+// What Mesa's Stoney record (src/amd/common/amdgpu_devices.c, "stoney",
+// mmr_regs) has for GB_TILE_MODE0-31 and GB_MACROTILE_MODE0-15: what its
+// back end assumes until it reads RADEON_GPU_QUERY_INFO.
+static const uint32 kMesaStoneyTileModes[32] = {
+	0x00800010, 0x00800810, 0x00801010, 0x00801810,
+	0x00802810, 0x00802808, 0x00802814, 0x00000000,
+	0x00000004, 0x02000008, 0x02000010, 0x06000014,
+	0x00000000, 0x02400008, 0x02400010, 0x02400030,
+	0x06400014, 0x00000000, 0x0040000c, 0x0100000c,
+	0x0100001c, 0x01000034, 0x01000024, 0x00000000,
+	0x0040001c, 0x01000020, 0x01000038, 0x02c00008,
+	0x02c00010, 0x06c00014, 0x00000000, 0x00000000
+};
+static const uint32 kMesaStoneyMacrotileModes[16] = {
+	0x000000a8, 0x000000a4, 0x00000090, 0x00000090,
+	0x00000090, 0x00000090, 0x00000090, 0x00000000,
+	0x000000ee, 0x000000ea, 0x000000e9, 0x000000e5,
+	0x000000e4, 0x000000e0, 0x00000090, 0x00000000
+};
+// GB_ADDR_CONFIG as gfx_v8_0_gpu_early_init() gives an APU:
+// CARRIZO_GB_ADDR_CONFIG_GOLDEN with ROW_SIZE (bits 29:28) 1 KB, or 2 KB
+// with an 8 GB DIMM map; Mesa's record has the 1 KB value.
+static const uint32 kStoneyGbAddrConfig = 0x02010001;
+static const uint32 kGbAddrConfigRowSizeMask = 0x30000000;
+
+
+static void
+log_fw(const char* name, const radeon_gpu_fw_version& fw)
+{
+	Log("info:   %-4s version %" B_PRIu32 " (%#" B_PRIx32 "), feature %"
+		B_PRIu32, name, fw.version, fw.version, fw.feature);
+}
+
+
+// RADEON_GPU_QUERY_INFO: prints what the kernel reports and checks it
+// against what it must be on Stoney.
+static void
+test_query_info(int fd)
+{
+	Step("QUERY_INFO");
+	radeon_gpu_device_info info;
+	memset(&info, 0, sizeof(info));
+	bigtime_t start = system_time();
+	status_t status = gpu_ioctl(fd, RADEON_GPU_QUERY_INFO, &info,
+		sizeof(info));
+	bigtime_t elapsed = system_time() - start;
+	if (!Check(status == B_OK, true, "QUERY_INFO (%d bytes): %s, %" B_PRId64
+			" us (brings the engine up if needed)", (int)sizeof(info),
+			strerror(status), elapsed))
+		return;
+
+	Log("info: version %" B_PRIu32 ", pci 1002:%04" B_PRIx32 " rev %#"
+		B_PRIx32 " at %" B_PRIu32 ":%" B_PRIu32 ":%" B_PRIu32 ".%" B_PRIu32
+		", chip_rev %" B_PRIu32 ", external %#" B_PRIx32, info.version,
+		info.pci_device_id, info.pci_revision, info.pci_domain, info.pci_bus,
+		info.pci_device, info.pci_function, info.chip_rev,
+		info.chip_external_rev);
+	Log("info: VRAM %" B_PRIu64 " MB (%" B_PRIu64 " MB visible), GTT %"
+		B_PRIu64 " MB, max BO %" B_PRIu64 " MB, VA [%#" B_PRIx64 ", %#"
+		B_PRIx64 ") aligned %" B_PRIu32 ", clocks %" B_PRIu64 "/%" B_PRIu64
+		" kHz, counter %" B_PRIu32 " kHz", info.vram_size / kMegabyte,
+		info.vram_visible_size / kMegabyte, info.gtt_size / kMegabyte,
+		info.max_bo_size / kMegabyte, info.va_start, info.va_end,
+		info.va_alignment, info.max_engine_clock, info.max_memory_clock,
+		info.gpu_counter_freq);
+	Log("info: %" B_PRIu32 " SE x %" B_PRIu32 " SH, %" B_PRIu32 " CUs per "
+		"SH at most, %" B_PRIu32 " active (bitmap %#" B_PRIx32 ", always on %#"
+		B_PRIx32 "), RBs %" B_PRIu32 " (enabled %#" B_PRIx32
+		", CC_RB_BACKEND_DISABLE %#010" B_PRIx32 "), %" B_PRIu32
+		" contexts, CE RAM %" B_PRIu32 " bytes", info.num_shader_engines,
+		info.num_shader_arrays_per_engine, info.max_cu_per_sh,
+		info.cu_active_number, info.cu_bitmap[0][0], info.cu_ao_mask,
+		info.num_rb_pipes, info.enabled_rb_pipes_mask,
+		info.backend_disable[0], info.num_hw_gfx_contexts, info.ce_ram_size);
+	Log("info: GB_ADDR_CONFIG %#010" B_PRIx32 ", MC_ARB_RAMCFG %#010" B_PRIx32
+		", PA_SC_RASTER_CONFIG %#010" B_PRIx32 "/%#010" B_PRIx32,
+		info.gb_addr_config, info.mc_arb_ramcfg, info.pa_sc_raster_config[0],
+		info.pa_sc_raster_config_1[0]);
+	for (int i = 0; i < 32; i += 8) {
+		Log("info: GB_TILE_MODE%d-%d: %08" B_PRIx32 " %08" B_PRIx32 " %08"
+			B_PRIx32 " %08" B_PRIx32 " %08" B_PRIx32 " %08" B_PRIx32 " %08"
+			B_PRIx32 " %08" B_PRIx32, i, i + 7, info.gb_tile_mode[i],
+			info.gb_tile_mode[i + 1], info.gb_tile_mode[i + 2],
+			info.gb_tile_mode[i + 3], info.gb_tile_mode[i + 4],
+			info.gb_tile_mode[i + 5], info.gb_tile_mode[i + 6],
+			info.gb_tile_mode[i + 7]);
+	}
+	for (int i = 0; i < 16; i += 8) {
+		Log("info: GB_MACROTILE_MODE%d-%d: %08" B_PRIx32 " %08" B_PRIx32
+			" %08" B_PRIx32 " %08" B_PRIx32 " %08" B_PRIx32 " %08" B_PRIx32
+			" %08" B_PRIx32 " %08" B_PRIx32, i, i + 7,
+			info.gb_macrotile_mode[i], info.gb_macrotile_mode[i + 1],
+			info.gb_macrotile_mode[i + 2], info.gb_macrotile_mode[i + 3],
+			info.gb_macrotile_mode[i + 4], info.gb_macrotile_mode[i + 5],
+			info.gb_macrotile_mode[i + 6], info.gb_macrotile_mode[i + 7]);
+	}
+	Log("info: firmware (SMU %02" B_PRIu32 ".%02" B_PRIu32 ".%02" B_PRIu32
+		", %#010" B_PRIx32 "):", (info.smc_version >> 16) & 0xff,
+		(info.smc_version >> 8) & 0xff, info.smc_version & 0xff,
+		info.smc_version);
+	log_fw("ME", info.me);
+	log_fw("PFP", info.pfp);
+	log_fw("CE", info.ce);
+	log_fw("RLC", info.rlc);
+	log_fw("MEC", info.mec);
+	log_fw("SDMA", info.sdma);
+
+	Check(info.version == RADEON_GPU_IOCTL_VERSION, true, "info: version %"
+		B_PRIu32 ", expected %d", info.version, RADEON_GPU_IOCTL_VERSION);
+	Check(info.pci_device_id == sInfo.pci_device_id
+			&& info.va_start == sInfo.va_start && info.va_end == sInfo.va_end
+			&& info.vram_size == sInfo.managed_size, true,
+		"info: PCI id, VA range and VRAM size agree with GET_INFO");
+	Check(info.chip_external_rev == info.chip_rev + 0x61, true,
+		"info: external revision %#" B_PRIx32 " is chip_rev + 0x61 (Stoney)",
+		info.chip_external_rev);
+	Check(info.gtt_size == RADEON_GPU_GTT_MAX_BYTES
+			&& info.max_bo_size == RADEON_GPU_BO_MAX_SIZE
+			&& info.va_alignment == kPageSize, true,
+		"info: GTT limit, max BO size and VA alignment as the header says");
+
+	Check(info.gb_tile_mode[8] == 0x4, true, "info: GB_TILE_MODE8 (linear "
+		"aligned) %#" B_PRIx32 ", expected 0x4", info.gb_tile_mode[8]);
+	Check((info.gb_addr_config & ~kGbAddrConfigRowSizeMask)
+			== kStoneyGbAddrConfig, true, "info: GB_ADDR_CONFIG %#010" B_PRIx32
+		" is Carrizo's golden value (row size aside), %s Mesa's %#010"
+		B_PRIx32, info.gb_addr_config,
+		info.gb_addr_config == kStoneyGbAddrConfig ? "exactly" : "NOT exactly",
+		kStoneyGbAddrConfig);
+	// The kernel, like Linux, never writes tile modes 7, 12, 17, 23 and
+	// macrotile mode 7: they keep the firmware's values, while Linux (and
+	// so Mesa's record) report 0 for them. Logged, not counted.
+	int tileDiffers = 0;
+	for (int i = 0; i < 32; i++) {
+		if (info.gb_tile_mode[i] != kMesaStoneyTileModes[i]) {
+			if (i != 7 && i != 12 && i != 17 && i != 23)
+				tileDiffers++;
+			Log("info: GB_TILE_MODE%d %#010" B_PRIx32 ", Mesa's record %#010"
+				B_PRIx32, i, info.gb_tile_mode[i], kMesaStoneyTileModes[i]);
+		}
+	}
+	for (int i = 0; i < 16; i++) {
+		if (info.gb_macrotile_mode[i] != kMesaStoneyMacrotileModes[i]) {
+			if (i != 7)
+				tileDiffers++;
+			Log("info: GB_MACROTILE_MODE%d %#010" B_PRIx32 ", Mesa's "
+				"record %#010" B_PRIx32, i, info.gb_macrotile_mode[i],
+				kMesaStoneyMacrotileModes[i]);
+		}
+	}
+	Check(tileDiffers == 0, true, "info: the 43 tile mode registers the "
+		"kernel sets match Mesa's Stoney record (%d differ)", tileDiffers);
+
+	uint32 cus = 0;
+	for (uint32 bitmap = info.cu_bitmap[0][0]; bitmap != 0; bitmap >>= 1)
+		cus += bitmap & 1;
+	Check(info.num_shader_engines == 1
+			&& info.num_shader_arrays_per_engine == 1
+			&& info.cu_active_number == cus && cus >= 1
+			&& cus <= info.max_cu_per_sh && info.enabled_rb_pipes_mask != 0
+			&& info.num_rb_pipes >= 1, true,
+		"info: 1 SE with 1 SH, %" B_PRIu32 " of %" B_PRIu32 " CUs active, RB "
+		"mask %#" B_PRIx32, info.cu_active_number, info.max_cu_per_sh,
+		info.enabled_rb_pipes_mask);
+	Check(info.num_hw_gfx_contexts == 8 && info.ce_ram_size == 32768, true,
+		"info: %" B_PRIu32 " hardware contexts and %" B_PRIu32 " bytes of CE "
+		"RAM (8 and 32768 expected)", info.num_hw_gfx_contexts,
+		info.ce_ram_size);
+
+	const struct {
+		const char*						name;
+		const radeon_gpu_fw_version&	fw;
+	} firmware[] = {
+		{ "ME", info.me }, { "PFP", info.pfp }, { "CE", info.ce },
+		{ "RLC", info.rlc }, { "MEC", info.mec }, { "SDMA", info.sdma }
+	};
+	for (size_t i = 0; i < B_COUNT_OF(firmware); i++) {
+		Check(firmware[i].fw.version != 0, true, "info: %s firmware version "
+			"%" B_PRIu32 " is not 0", firmware[i].name,
+			firmware[i].fw.version);
+	}
+	Check(info.smc_version != 0 && info.smc_version != 0xffffffff, true,
+		"info: SMU firmware version %#010" B_PRIx32 " looks sane",
+		info.smc_version);
+
+	status = gpu_ioctl(fd, RADEON_GPU_QUERY_INFO, &info, sizeof(info) - 8);
+	Check(status == B_BAD_VALUE, true, "info: QUERY_INFO with a short "
+		"length: %s", strerror(status));
+	status = gpu_ioctl(fd, RADEON_GPU_QUERY_INFO, kKernelPointer,
+		sizeof(info));
+	Check(status == B_BAD_ADDRESS, true, "info: QUERY_INFO to a kernel "
+		"address: %s", strerror(status));
+}
+
+
+static int
+test_query()
+{
+	char path[B_PATH_NAME_LENGTH];
+	int fd = open_node(path, sizeof(path));
+	if (fd < 0) {
+		Log("FAIL: no radeon_hd render node in " RADEON_GPU_DEVICE_DIRECTORY);
+		Log("1 checks, 1 failed");
+		return 1;
+	}
+	Log("opened %s", path);
+
+	test_info(fd);
+	if (sFailed == 0)
+		test_query_info(fd);
 	close(fd);
 
 	Log("%d checks, %d failed", sChecks, sFailed);
@@ -2819,6 +3041,8 @@ enum {
 	kCsSlotCopySource,		// test 7
 	kCsSlotCopyDestination,
 	kCsSlotUnmap,			// test 6b
+	kCsSlotFenceVram,		// 4 KB VRAM, READ | WRITE: the user fence
+	kCsSlotFenceGtt,		// 4 KB GTT, READ | WRITE: test 2b's user fence
 	kCsSlotUnmapped = 20
 };
 
@@ -2843,6 +3067,9 @@ static const uint64 kCsFreedSize = 64 * kKilobyte;
 static const int kCsPipelined = 1000;
 static const int kCsInterleaved = 100;
 static const int kCsCopies = 200;
+static const int kCsGttFences = 100;
+static const bigtime_t kCsFenceLagLimit = 100000;
+	// how long test 2b polls a user fence that WAIT returned before
 static const uint32 kCsRelease = 0x600d600d;
 static const uint32 kCsNever = 0x0dead0ff;
 static const uint32 kCsMarker = 0x4d41524b;
@@ -2856,6 +3083,7 @@ struct CsClient {
 	Bo	target;
 	Bo	poll;
 	Bo	fence;		// VRAM: the user fence at offset 0
+	Bo	fenceGtt;	// GTT: test 2b's user fence at offset 0
 };
 
 static int sSkipped;
@@ -2976,7 +3204,10 @@ cs_open(const char* path, CsClient& client, const char* what)
 			kCsSlotTarget, kVaReadWrite },
 		{ &client.poll, kPageSize, RADEON_GPU_DOMAIN_GTT, kCsSlotPoll,
 			kVaReadWrite },
-		{ &client.fence, kPageSize, RADEON_GPU_DOMAIN_VRAM, -1, 0 },
+		{ &client.fence, kPageSize, RADEON_GPU_DOMAIN_VRAM, kCsSlotFenceVram,
+			kVaReadWrite },
+		{ &client.fenceGtt, kPageSize, RADEON_GPU_DOMAIN_GTT,
+			kCsSlotFenceGtt, kVaReadWrite },
 	};
 	for (size_t i = 0; i < sizeof(bos) / sizeof(bos[0]); i++) {
 		Bo& bo = *bos[i].bo;
@@ -3112,7 +3343,7 @@ log_irq_delta(const char* what, const radeon_gpu_debug_irq_test& before,
 // checks the value, the user fence and the sequence.
 static bool
 cs_basic(CsClient& client, bool gttIb, uint32 index, uint32 value,
-	const char* what)
+	const char* what, bool gttFence = false)
 {
 	const Bo& ib = gttIb ? client.ibGtt : client.ibVram;
 	uint64 ibVa = va_slot(gttIb ? kCsSlotIbGtt : kCsSlotIbVram);
@@ -3122,12 +3353,14 @@ cs_basic(CsClient& client, bool gttIb, uint32 index, uint32 value,
 	count = put_ib(ib, 0, packets, count);
 	volatile uint32* target = client.target.cpu;
 	target[index] = kBoPoison;
-	*user_fence(client) = 0;
+	const Bo& fenceBo = gttFence ? client.fenceGtt : client.fence;
+	volatile uint64* userFence = (volatile uint64*)fenceBo.cpu;
+	*userFence = 0;
 	__sync_synchronize();
 
 	bigtime_t start = system_time();
 	uint64 sequence = 0;
-	status_t status = cs_submit(client.fd, ibVa, count, client.fence.handle,
+	status_t status = cs_submit(client.fd, ibVa, count, fenceBo.handle,
 		sequence);
 	if (!Check(status == B_OK, true, "%s: CS_SUBMIT of a %s IB: %s", what,
 			domain_name(ib.domain), strerror(status)))
@@ -3136,17 +3369,18 @@ cs_basic(CsClient& client, bool gttIb, uint32 index, uint32 value,
 	radeon_gpu_wait wait;
 	status = cs_wait(client.fd, sequence, kCsWait, wait);
 	bigtime_t latency = system_time() - start;
+	uint64 fence = *userFence;
 	uint32 written = target[index];
-	uint64 fence = *user_fence(client);
 	return Check(status == B_OK && sequence != 0 && wait.busy == 0
 			&& wait.client_state == 0 && wait.signalled >= sequence
 			&& written == value && fence == sequence, true,
 		"%s: %s IB, sequence %" B_PRIu64 ": WAIT %s, busy %" B_PRIu32
 		", state %s, signalled %" B_PRIu64 "; value %#" B_PRIx32
-		" (expected %#" B_PRIx32 "), user fence %" B_PRIu64 "; submit to "
-		"wake %" B_PRId64 " us", what, domain_name(ib.domain), sequence,
+		" (expected %#" B_PRIx32 "), %s user fence %" B_PRIu64 "; submit "
+		"to wake %" B_PRId64 " us", what, domain_name(ib.domain), sequence,
 		strerror(status), wait.busy, state_name(wait.client_state),
-		wait.signalled, written, value, fence, latency);
+		wait.signalled, written, value, domain_name(fenceBo.domain), fence,
+		latency);
 }
 
 
@@ -3160,6 +3394,78 @@ irq_step(int fd, const char* what, bool& have,
 		return;
 	check_irq_clean(what, last, now);
 	last = now;
+}
+
+
+// Test 2b: the user fence in a GTT BO, which the kernel's fence IB
+// writes through the client's address space. It must hold the sequence
+// as soon as WAIT returns, since the kernel's fence that wakes WAIT comes
+// after it on the ring and the fence IB's write is confirmed first: read at
+// once after WAIT, and if it doesn't, polled in a tight loop to see by how
+// much it trails (a failure either way).
+static void
+test_cs_gtt_fence(CsClient& client)
+{
+	Step("2b: user fence in GTT, %d submissions", kCsGttFences);
+	if (!cs_basic(client, false, 11, pattern(2, 1), "2b: first", true))
+		return;
+
+	volatile uint64* fence = (volatile uint64*)client.fenceGtt.cpu;
+	volatile uint32* target = client.target.cpu;
+	int late = 0;
+	int never = 0;
+	int wrongValue = 0;
+	bigtime_t worstLag = 0;
+	uint32 worstPolls = 0;
+	for (int i = 0; i < kCsGttFences; i++) {
+		uint32 packets[8];
+		uint32 count = write_memory(packets, 0, cs_va(kCsSlotTarget, 12),
+			pattern(2, i));
+		count = put_ib(client.ibVram, 0, packets, count);
+		target[12] = kBoPoison;
+		*fence = 0;
+		__sync_synchronize();
+
+		uint64 sequence = 0;
+		status_t status = cs_submit(client.fd, va_slot(kCsSlotIbVram), count,
+			client.fenceGtt.handle, sequence);
+		radeon_gpu_wait wait;
+		memset(&wait, 0, sizeof(wait));
+		if (status == B_OK)
+			status = cs_wait(client.fd, sequence, kCsWait, wait);
+		// at once: nothing between WAIT and this read
+		uint64 value = *fence;
+		if (!Check(status == B_OK && wait.busy == 0, true, "2b: submission "
+				"%d: CS_SUBMIT/WAIT %s, busy %" B_PRIu32, i, strerror(status),
+				wait.busy))
+			return;
+
+		if (value != sequence) {
+			late++;
+			bigtime_t start = system_time();
+			bigtime_t lag = 0;
+			uint32 polls = 0;
+			while ((value = *fence) != sequence) {
+				polls++;
+				lag = system_time() - start;
+				if (lag >= kCsFenceLagLimit)
+					break;
+			}
+			if (value != sequence)
+				never++;
+			if (lag > worstLag) {
+				worstLag = lag;
+				worstPolls = polls;
+			}
+		}
+		if (target[12] != pattern(2, i))
+			wrongValue++;
+	}
+	Check(late == 0 && wrongValue == 0, true, "2b: GTT user fence held the "
+		"sequence as soon as WAIT returned, %d submissions (%d times not, %d "
+		"of them not within %" B_PRId64 " ms, worst lag %" B_PRId64 " us / %"
+		B_PRIu32 " polls; %d IB writes missing)", kCsGttFences, late, never,
+		kCsFenceLagLimit / 1000, worstLag, worstPolls, wrongValue);
 }
 
 
@@ -3692,7 +3998,11 @@ static void
 test_cs_rejects(CsClient& client, const char* path)
 {
 	Step("8: CS_SUBMIT and WAIT refuse bad input");
-	enum { kFenceNone, kFenceVram, kFenceGtt, kFenceUnknown };
+	// The user fence may be in GTT too, but it must lie in a writeable
+	// mapping of the BO: a BO mapped READ | EXECUTE only (the GTT IB BO)
+	// and one not mapped at all are refused.
+	enum { kFenceNone, kFenceVram, kFenceNoWrite, kFenceUnmapped,
+		kFenceUnknown };
 	static const struct {
 		const char*	what;
 		int32		slot;
@@ -3733,8 +4043,12 @@ test_cs_rejects(CsClient& client, const char* path)
 			kFenceNone, 0, 1, B_BAD_VALUE, B_BAD_VALUE },
 		{ "_reserved[1] 1", kCsSlotIbVram, kCsNopIb * 4, 8, 1, 0, 0,
 			kFenceNone, 0, 2, B_BAD_VALUE, B_BAD_VALUE },
-		{ "user fence in a GTT BO", kCsSlotIbVram, kCsNopIb * 4, 8, 1, 0, 0,
-			kFenceGtt, 0, 0, B_BAD_VALUE, B_BAD_VALUE },
+		{ "user fence in a BO mapped without WRITE", kCsSlotIbVram,
+			kCsNopIb * 4, 8, 1, 0, 0, kFenceNoWrite, 0, 0, B_BAD_VALUE,
+			B_BAD_VALUE },
+		{ "user fence in a BO not mapped on the GPU", kCsSlotIbVram,
+			kCsNopIb * 4, 8, 1, 0, 0, kFenceUnmapped, 0, 0, B_BAD_VALUE,
+			B_BAD_VALUE },
 		{ "user fence handle unknown", kCsSlotIbVram, kCsNopIb * 4, 8, 1, 0,
 			0, kFenceUnknown, 0, 0, B_BAD_VALUE, kAnyError },
 		{ "user fence offset 4", kCsSlotIbVram, kCsNopIb * 4, 8, 1, 0, 0,
@@ -3744,6 +4058,11 @@ test_cs_rejects(CsClient& client, const char* path)
 		{ "user fence offset past the BO", kCsSlotIbVram, kCsNopIb * 4, 8, 1,
 			0, 0, kFenceVram, 2 * kPageSize, 0, B_BAD_VALUE, B_BAD_VALUE },
 	};
+
+	Bo unmapped;
+	if (!bo_create(client.fd, kPageSize, 0, RADEON_GPU_DOMAIN_GTT, unmapped,
+			"8"))
+		return;
 
 	radeon_gpu_wait wait;
 	status_t status = cs_wait(client.fd, 0, 0, wait);
@@ -3770,7 +4089,8 @@ test_cs_rejects(CsClient& client, const char* path)
 		request.flags = reject.flags;
 		request.fence_handle = reject.fence == kFenceVram
 				? client.fence.handle
-			: reject.fence == kFenceGtt ? client.target.handle
+			: reject.fence == kFenceNoWrite ? client.ibGtt.handle
+			: reject.fence == kFenceUnmapped ? unmapped.handle
 			: reject.fence == kFenceUnknown ? kBoUnknownHandle : 0;
 		request.fence_offset = reject.fenceOffset;
 		if (reject.reserved != 0)
@@ -3814,6 +4134,7 @@ test_cs_rejects(CsClient& client, const char* path)
 	Check(status == B_OK && wait.submitted == submitted, true, "8: no "
 		"refused submission took a sequence (%" B_PRIu64 " before, %" B_PRIu64
 		" after)", submitted, wait.submitted);
+	bo_free(client.fd, unmapped, "8");
 	cs_basic(client, false, 8, pattern(8, 0), "8: afterwards");
 }
 
@@ -3984,6 +4305,9 @@ test_cs()
 	cs_basic(client, true, 2, pattern(2, 0), "2");
 	irq_step(client.fd, "2", haveIrq, irq);
 
+	test_cs_gtt_fence(client);
+	irq_step(client.fd, "2b", haveIrq, irq);
+
 	test_cs_pipeline(client);
 	irq_step(client.fd, "3", haveIrq, irq);
 	test_cs_two_clients(client, path);
@@ -4131,7 +4455,8 @@ enum {
 	kDrawSlotIb = 0,		// GTT, READ | EXECUTE
 	kDrawSlotShaders,		// VRAM, READ | EXECUTE
 	kDrawSlotTarget,		// VRAM, READ | WRITE
-	kDrawSlotAux			// GTT, READ | WRITE: the IB's markers
+	kDrawSlotAux,			// GTT, READ | WRITE: the IB's markers
+	kDrawSlotFence			// VRAM, READ | WRITE: the user fence
 };
 
 // RB+ (Stoney has it) registers the gfx_8_0 headers lack, as in
@@ -4168,7 +4493,9 @@ struct DrawClient {
 	Bo				shaders;
 	Bo				target;
 	Bo				aux;
-	Bo				fence;		// VRAM: the user fence at offset 0
+	Bo				fence;		// VRAM: the user fence at offset 0, mapped
+								// writeable (the kernel writes it through
+								// the client's address space)
 	uint64			vsVa;
 	uint64			psVa;
 	DrawTriangle	triangle;
@@ -4611,7 +4938,8 @@ draw_open(const char* path, DrawClient& client, const char* name,
 			kDrawSlotTarget, kVaReadWrite },
 		{ &client.aux, kDrawAuxSize, RADEON_GPU_DOMAIN_GTT, kDrawSlotAux,
 			kVaReadWrite },
-		{ &client.fence, kPageSize, RADEON_GPU_DOMAIN_VRAM, -1, 0 },
+		{ &client.fence, kPageSize, RADEON_GPU_DOMAIN_VRAM, kDrawSlotFence,
+			kVaReadWrite },
 	};
 	for (size_t i = 0; i < B_COUNT_OF(bos); i++) {
 		if (!bo_create(client.fd, bos[i].size, 0, bos[i].domain,
@@ -5273,6 +5601,10 @@ main(int argc, char** argv)
 		return test_gfx();
 	if (argc == 2 && strcmp(argv[1], "--irq") == 0)
 		return test_irq();
+	if (argc == 2 && strcmp(argv[1], "--info") == 0) {
+		sSyncSteps = true;
+		return test_query();
+	}
 	if (argc == 2 && strcmp(argv[1], "--vm") == 0) {
 		sSyncSteps = true;
 		return test_vm();
@@ -5290,8 +5622,8 @@ main(int argc, char** argv)
 		return test_draw();
 	}
 	if (argc != 1) {
-		fprintf(stderr, "usage: %s [--gfx | --irq | --vm | --bo | --cs | "
-			"--draw]\n", argv[0]);
+		fprintf(stderr, "usage: %s [--gfx | --info | --irq | --vm | --bo | "
+			"--cs | --draw]\n", argv[0]);
 		return 1;
 	}
 

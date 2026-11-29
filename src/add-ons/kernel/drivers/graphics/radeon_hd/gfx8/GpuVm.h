@@ -95,6 +95,12 @@ public:
 	// dummy page once the TLB is invalidated); page tables are kept.
 			status_t			Unmap(uint64 va, uint64 size);
 
+	// Allocates one zeroed 4 KB page from the allocator for the kernel's
+	// own use in this address space (Engine's fence IB page); the
+	// destructor frees it, so it lives exactly as long as the address
+	// space. Mapping it is up to the caller. B_BUSY for a second call.
+			status_t			AllocateKernelPage(Memory& page);
+
 			uint64				PageDirectoryMc() const
 									{ return fDirectory.mc; }
 			uint64				VaPages() const { return fVaPages; }
@@ -107,6 +113,7 @@ private:
 			Gpu&				fGpu;
 			Allocator&			fAllocator;
 			Memory				fDirectory;
+			Memory				fKernelPage;	// size 0 if none
 			Memory*				fTables;		// one per PDE, size 0 if none
 			uint64				fVaPages;
 			uint64				fVramBase;		// system address of VRAM 0

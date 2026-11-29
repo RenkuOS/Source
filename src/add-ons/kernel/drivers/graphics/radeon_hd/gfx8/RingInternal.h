@@ -75,6 +75,15 @@ uint32 emit_ring_fence(Ring& ring, bool interrupt);
 // (12 dwords).
 void emit_user_fence(Ring& ring, uint64 address, uint64 value);
 
+// Builds the IB Engine::Submit() runs in a client's VMID after its IBs:
+// the two EOPs of emit_user_fence() to the client VA `va`, the real one
+// sending its 64-bit data only after the write is confirmed and without an
+// interrupt (INT_SEL 3, Mesa's EOP_INT_SEL_SEND_DATA_AFTER_WR_CONFIRM, as
+// RADV uses in user IBs), so that it has landed before the
+// kernel's fence after it on the ring. Pads it to 8 dwords; returns the
+// count (16). `ib` has room for 16 dwords.
+uint32 build_fence_ib(uint32* ib, uint64 va, uint64 value);
+
 // Emits gfx_v8_0_ring_emit_pipeline_sync(): the PFP waits until the last
 // fence emitted so far has signalled (7 dwords).
 void emit_pipeline_sync(Ring& ring);
