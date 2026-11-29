@@ -163,6 +163,20 @@ public:
 	Resampler*			fResampler;
 	int64				fRecordEnd;
 		// device frame count at the end of the last record buffer sent
+
+	// Recorded buffers on their way to the record sender thread. The output
+	// thread resamples each one in here and moves on; the sender gets a
+	// BBuffer and sends it. BBufferGroup::RequestBuffer() takes the Media
+	// Kit's SharedBufferList lock, shared by every team and taken with no
+	// timeout: called from the output thread it blocked for up to 1.4 s
+	// under load (HaikuBox, 2026-11-20), and playback stopped with it.
+	static const int32	kStageSlots = 16;
+	static const size_t	kStageSlotSize = 32768;
+	uint8*				fStage;
+	bigtime_t			fStageTime[kStageSlots];
+	int32				fStageHead;		// slots filled (output thread)
+	int32				fStageTail;		// slots sent (sender thread)
+	int32				fStageDrops;	// slots lost: the ring was full
 };
 
 
@@ -268,6 +282,10 @@ node_output::node_output(media_output& output, media_format preferredFormat)
 	fOldBufferCycle = -1;
 	fResampler = NULL;
 	fRecordEnd = -1;
+	fStage = (uint8*)malloc(kStageSlots * kStageSlotSize);
+	fStageHead = 0;
+	fStageTail = 0;
+	fStageDrops = 0;
 }
 
 
@@ -275,6 +293,7 @@ node_output::~node_output()
 {
 	CALLED();
 	delete fResampler;
+	free(fStage);
 }
 
 
@@ -289,6 +308,12 @@ MultiAudioNode::MultiAudioNode(BMediaAddOn* addon, const char* name,
 	BBufferProducer(B_MEDIA_RAW_AUDIO),
 	BMediaEventLooper(),
 	fBufferLock("multi audio buffers"),
+	fRecordLock("multi audio record"),
+	fSenderThread(-1),
+	fSenderSem(-1),
+	fQuitSender(0),
+	fRecycleHead(0),
+	fRecycleTail(0),
 	fInputPorts(NULL),
 	fInputPortCount(0),
 	fOutputPorts(NULL),
@@ -1059,6 +1084,7 @@ MultiAudioNode::SetBufferGroup(const media_source& forSource,
 	}
 
 	// Are we being passed the buffer group we're already using?
+	BAutolock recordLocker(fRecordLock);
 	if (newGroup == channel->fBufferGroup)
 		return B_OK;
 
@@ -1228,6 +1254,7 @@ MultiAudioNode::Disconnect(const media_source& what,
 		&& what == channel->fOutput.source) {
 		channel->fOutput.destination = media_destination::null;
 		channel->fOutput.format = channel->fPreferredFormat;
+		BAutolock recordLocker(fRecordLock);
 		delete channel->fBufferGroup;
 		channel->fBufferGroup = NULL;
 		fActiveOutputs--;
@@ -2290,7 +2317,7 @@ MultiAudioNode::_OutputThread()
 					if (queued != NULL) {
 						if (connected)
 							_WriteToRing(*input, queued, slotFrame);
-						queued->Recycle();
+						_DeferRecycle(queued);
 					}
 					queueHead++;
 					atomic_set(&input->fQueueHead, queueHead);
@@ -2327,6 +2354,14 @@ MultiAudioNode::_OutputThread()
 					//PRINT(("record_buffer_cycle ok\n"));
 
 					output->fBufferCycle = bufferInfo.record_buffer_cycle;
+
+					// Hand the buffer to the record sender if it can take it:
+					// no Media Kit call here (see node_output::fStage).
+					if (_StageRecord(bufferInfo, *output)) {
+						output->fOldBufferCycle
+							= bufferInfo.record_buffer_cycle;
+						continue;
+					}
 
 					// Get the next buffer of data
 					BBuffer* buffer = _FillNextBuffer(bufferInfo, *output);
@@ -2798,6 +2833,7 @@ MultiAudioNode::_StartOutputThreadIfNeeded()
 		return fThread;
 
 	resume_thread(fThread);
+	_StartSender();
 	return B_OK;
 }
 
@@ -2873,6 +2909,7 @@ MultiAudioNode::_StopOutputThread()
 
 	wait_for_thread(fThread, NULL);
 	fThread = -1;
+	_StopSender();
 
 	fDevice->ForceStop();
 
@@ -3014,6 +3051,7 @@ MultiAudioNode::_AllocateBuffers(node_output &channel)
 			"\n", fLatency, BufferDuration()));
 	PRINT(("\tcreating group of %" B_PRId32 " buffers, size = %" B_PRIuSIZE
 			"\n", count, size));
+	BAutolock recordLocker(fRecordLock);
 	channel.fBufferGroup = new BBufferGroup(size, count);
 }
 
@@ -3099,6 +3137,190 @@ MultiAudioNode::_UpdateTimeSource(multi_buffer_info& info, node_input& input)
 	// hits debugger() in its own team -- often media_addon_server.
 	PublishTime(fTimeComputer.PerformanceTime(), fTimeComputer.RealTime(),
 		1.0f);
+}
+
+
+/*!	Resamples the record buffer of this cycle into \a output's staging ring
+	for the record sender, with its start time. Returns false when the sender
+	cannot take it (not running, no resampler, or a buffer too large for a
+	slot), so the caller sends it itself. A full ring drops the buffer, and
+	counts it. Called from the output thread; takes no Media Kit lock.
+*/
+bool
+MultiAudioNode::_StageRecord(multi_buffer_info& info, node_output& output)
+{
+	size_t size = output.fOutput.format.u.raw_audio.buffer_size;
+	if (fSenderThread < 0 || output.fStage == NULL || output.fResampler == NULL
+		|| size == 0 || size > node_output::kStageSlotSize)
+		return false;
+
+	int32 head = output.fStageHead;
+	if (head - atomic_get(&output.fStageTail) >= node_output::kStageSlots) {
+		output.fStageDrops++;
+		return true;
+	}
+
+	uint8* slot = output.fStage
+		+ (head % node_output::kStageSlots) * node_output::kStageSlotSize;
+	uint32 channelCount = output.fOutput.format.u.raw_audio.channel_count;
+	size_t outputSampleSize = output.fOutput.format.u.raw_audio.format
+		& media_raw_audio_format::B_AUDIO_SIZE_MASK;
+	uint32 bufferSize = fDevice->BufferList().return_record_buffer_size;
+	size_t dstStride = channelCount * outputSampleSize;
+	uint32 channelId = output.fChannelId
+		- fDevice->Description().output_channel_count;
+	for (uint32 channel = 0; channel < channelCount; channel++) {
+		char* src = _RecordBuffer(output.fBufferCycle, channelId + channel);
+		size_t srcStride = _RecordStride(output.fBufferCycle,
+			channelId + channel);
+		output.fResampler->Resample(src, srcStride,
+			(char*)slot + channel * outputSampleSize, dstStride, bufferSize);
+	}
+	output.fStageTime[head % node_output::kStageSlots]
+		= _RecordStartTime(info, output);
+	atomic_set(&output.fStageHead, head + 1);
+	release_sem_etc(fSenderSem, 1, B_DO_NOT_RESCHEDULE);
+	return true;
+}
+
+
+/*!	Sends what the output thread staged, on the record sender thread.
+	Waiting here for the Media Kit's buffer lock delays recording only,
+	never playback.
+*/
+void
+MultiAudioNode::_SendStagedRecords()
+{
+	BAutolock recordLocker(fRecordLock);
+	for (int32 i = 0; i < fOutputs.CountItems(); i++) {
+		node_output* output = (node_output*)fOutputs.ItemAt(i);
+		if (output == NULL)
+			continue;
+		while (atomic_get(&output->fStageHead) - output->fStageTail > 0) {
+			int32 tail = output->fStageTail;
+			int32 slot = tail % node_output::kStageSlots;
+			size_t size = output->fOutput.format.u.raw_audio.buffer_size;
+			BBuffer* buffer = NULL;
+			if (output->fBufferGroup != NULL
+				&& output->fOutput.destination != media_destination::null
+				&& size <= node_output::kStageSlotSize) {
+				buffer = output->fBufferGroup->RequestBuffer(size,
+					BufferDuration());
+			}
+			if (buffer != NULL) {
+				memcpy(buffer->Data(),
+					output->fStage + slot * node_output::kStageSlotSize, size);
+				media_header* header = buffer->Header();
+				header->type = B_MEDIA_RAW_AUDIO;
+				header->size_used = size;
+				header->time_source = TimeSource()->ID();
+				header->start_time = output->fStageTime[slot];
+				status_t err = B_ERROR;
+				if (output->fOutputEnabled) {
+					err = SendBuffer(buffer, output->fOutput.source,
+						output->fOutput.destination);
+				}
+				if (err != B_OK)
+					buffer->Recycle();
+				else {
+					output->fSamplesSent += size
+						/ (output->fOutput.format.u.raw_audio.format
+							& media_raw_audio_format::B_AUDIO_SIZE_MASK);
+				}
+			}
+			atomic_set(&output->fStageTail, tail + 1);
+		}
+	}
+}
+
+
+/*!	Has the record sender recycle a producer's buffer the output thread is
+	done with. BBuffer::Recycle() takes the Media Kit's SharedBufferList lock
+	too: once the record requests were off the output thread, a Recycle()
+	there blocked it for 1.7 s under load (HaikuBox, 2026-11-20). Recycles
+	in place when the sender is not running or its queue is full.
+*/
+void
+MultiAudioNode::_DeferRecycle(BBuffer* buffer)
+{
+	int32 head = fRecycleHead;
+	if (fSenderThread < 0
+		|| head - atomic_get(&fRecycleTail) >= kRecycleSlots) {
+		buffer->Recycle();
+		return;
+	}
+	fRecycleRing[head % kRecycleSlots] = buffer;
+	atomic_set(&fRecycleHead, head + 1);
+	release_sem_etc(fSenderSem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+void
+MultiAudioNode::_RecycleDeferred()
+{
+	while (atomic_get(&fRecycleHead) - fRecycleTail > 0) {
+		fRecycleRing[fRecycleTail % kRecycleSlots]->Recycle();
+		atomic_set(&fRecycleTail, fRecycleTail + 1);
+	}
+}
+
+
+int32
+MultiAudioNode::_SenderThreadEntry(void* data)
+{
+	MultiAudioNode* node = (MultiAudioNode*)data;
+	while (atomic_get(&node->fQuitSender) == 0) {
+		acquire_sem_etc(node->fSenderSem, 1, B_RELATIVE_TIMEOUT, 100000);
+		node->_RecycleDeferred();
+		if (atomic_get(&node->fQuitSender) != 0)
+			break;
+		node->_SendStagedRecords();
+	}
+	node->_RecycleDeferred();
+	return 0;
+}
+
+
+void
+MultiAudioNode::_StartSender()
+{
+	if (fSenderThread >= 0)
+		return;
+	// Whatever a previous run left staged is stale.
+	for (int32 i = 0; i < fOutputs.CountItems(); i++) {
+		node_output* output = (node_output*)fOutputs.ItemAt(i);
+		if (output != NULL)
+			output->fStageTail = output->fStageHead;
+	}
+	fSenderSem = create_sem(0, "multi_audio record sender");
+	if (fSenderSem < 0)
+		return;
+	atomic_set(&fQuitSender, 0);
+	thread_id thread = spawn_thread(_SenderThreadEntry,
+		"multi_audio record sender", B_URGENT_PRIORITY, this);
+	if (thread < 0) {
+		delete_sem(fSenderSem);
+		fSenderSem = -1;
+		return;
+	}
+	resume_thread(thread);
+	fSenderThread = thread;
+}
+
+
+void
+MultiAudioNode::_StopSender()
+{
+	if (fSenderThread < 0)
+		return;
+	thread_id thread = fSenderThread;
+	fSenderThread = -1;
+	atomic_set(&fQuitSender, 1);
+	release_sem(fSenderSem);
+	status_t status;
+	wait_for_thread(thread, &status);
+	delete_sem(fSenderSem);
+	fSenderSem = -1;
 }
 
 
@@ -3588,6 +3810,7 @@ MultiAudioNode::_KeepOneFreeOutput(int32 port)
 			continue;
 
 		fOutputs.RemoveItem(i);
+		BAutolock recordLocker(fRecordLock);
 		delete output->fBufferGroup;
 		delete output;
 		freeJacks--;
@@ -3832,6 +4055,7 @@ MultiAudioNode::_SetNodeBufferFrames(uint32 frames)
 					/ ((raw.format & media_raw_audio_format::B_AUDIO_SIZE_MASK)
 						* raw.channel_count)
 					/ ((int32)(raw.frame_rate / 100))));
+				BAutolock recordLocker(fRecordLock);
 				delete channel->fBufferGroup;
 				channel->fBufferGroup = NULL;
 				_AllocateBuffers(*channel);

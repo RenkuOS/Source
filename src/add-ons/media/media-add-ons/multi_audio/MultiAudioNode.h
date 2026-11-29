@@ -250,6 +250,14 @@ private:
 
 			void	 			_AllocateBuffers(node_output& channel);
 			int32				_RecordBufferCount();
+			bool				_StageRecord(multi_buffer_info& info,
+									node_output& output);
+			void				_SendStagedRecords();
+			void				_DeferRecycle(BBuffer* buffer);
+			void				_RecycleDeferred();
+	static	int32				_SenderThreadEntry(void* data);
+			void				_StartSender();
+			void				_StopSender();
 			BBuffer*	 		_FillNextBuffer(multi_buffer_info& info,
 									node_output& output);
 			void				_UpdateTimeSource(multi_buffer_info& info,
@@ -296,6 +304,19 @@ private:
 			int32				fId;
 
 			BLocker				fBufferLock;
+			// Held by the record sender around RequestBuffer()/SendBuffer(),
+			// and wherever a record output's buffer group is replaced or
+			// deleted. Never taken by the output thread (see node_output).
+			BLocker				fRecordLock;
+			thread_id			fSenderThread;
+			sem_id				fSenderSem;
+			int32				fQuitSender;
+			// Producers' buffers the output thread is done with, recycled by
+			// the record sender (see _DeferRecycle()).
+	static	const int32			kRecycleSlots = 256;
+			BBuffer*			fRecycleRing[kRecycleSlots];
+			int32				fRecycleHead;
+			int32				fRecycleTail;
 
 			BList				fInputs;
 			TimeComputer		fTimeComputer;
