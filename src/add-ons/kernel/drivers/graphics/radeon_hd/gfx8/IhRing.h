@@ -35,10 +35,13 @@ public:
 		uint64		unknown;		// any other source
 		bool		msi;			// the handler runs on an MSI vector
 		// The last VM fault, as gmc_v8_0_process_interrupt() reads it:
-		// VM_CONTEXT1_PROTECTION_FAULT_STATUS/_ADDR (a page number) and the
-		// vector's own fields.
+		// VM_CONTEXT1_PROTECTION_FAULT_STATUS/_ADDR (a page number)/
+		// _MCCLIENT and the vector's own fields. The handler reads and
+		// clears these registers once per pass (later fault vectors of the
+		// pass are only counted) and skips them if they read 0/0.
 		uint32		lastFaultStatus;
 		uint32		lastFaultAddr;
+		uint32		lastFaultMcClient;
 		uint32		lastFaultSource;	// 146 or 147
 		uint32		lastFaultSrcData;
 		uint32		lastFaultVmid;
@@ -98,6 +101,7 @@ private:
 
 			uint32				fRptr;		// in bytes, owned by the handler
 			bool				fEopSeen;
+			bool				fFaultSeen;	// in this pass
 			EopHook				fEopHook;
 			void*				fEopCookie;
 			Stats				fStats;

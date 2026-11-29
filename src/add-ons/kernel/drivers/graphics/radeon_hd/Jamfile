@@ -30,7 +30,9 @@ KernelAddon radeon_hd :
 	Engine.cpp
 	Fence.cpp
 	GfxRing.cpp
+	Gmc.cpp
 	Gpu.cpp
+	GpuVm.cpp
 	IhRing.cpp
 	Smu8.cpp
 	: libgraphicscommon.a

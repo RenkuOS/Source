@@ -7,14 +7,17 @@
 // ring 0, and two tests on that ring. The sequences and values follow
 // Linux's CHIP_STONEY paths; the firmware is already loaded through the SMU.
 // Moved into radeon_hd from gfx8test, without its CP DMA fill and copy
-// tests.
+// tests. The indirect buffer and VM flush packets are gfx8test's (Ib.cpp,
+// Vm.cpp), which follow gfx_v8_0.c and gmc_v8_0.c.
 //
-// Ported-from: Linux v6.12 drivers/gpu/drm/amd/amdgpu/gfx_v8_0.c
+// Ported-from: Linux v6.12 drivers/gpu/drm/amd/amdgpu/gfx_v8_0.c, gmc_v8_0.c
 // Ported-from-license: MIT
 
 
 #include "Steps.h"
 #include "RingInternal.h"
+
+#include "Gmc.h"
 
 #include <new>
 #include <string.h>
@@ -53,6 +56,12 @@ static const uint32 kRingSize = 64 * 1024;
 static const uint32 kRingAlignMask = 0xff;
 	// gfx_v8_0_ring_funcs_gfx.align_mask
 static const uint32 kRingNop = PACKET3(PACKET3_NOP, 0x3fff);
+	// a type-3 NOP of count 0x3fff is one dword
+static const uint32 kIbAlignMask = 7;
+	// amdgpu_ring_generic_pad_ib pads IBs to 8 dwords, what the CP fetches
+	// at once
+static const uint32 kVmFlushDwords = 7 + 19;
+	// emit_pipeline_sync() and emit_vm_flush()
 
 // Dword offsets in Ring::writeBack.
 enum {
@@ -404,6 +413,112 @@ submit_fence(Gpu& gpu, Ring& ring, bool interrupt, uint32& _sequence)
 
 	uint32 sequence = ++ring.fenceSequence;
 	emit_fence(ring, ring.writeBack.gpu + kWbFence * 4, sequence, interrupt);
+	ring_commit(gpu, ring);
+	_sequence = sequence;
+	return B_OK;
+}
+
+
+// gfx_v8_0_ring_emit_pipeline_sync(): the PFP waits until the last fence
+// emitted so far has signalled, so that nothing still running uses the
+// page table the following VM flush replaces.
+static void
+emit_pipeline_sync(Ring& ring)
+{
+	uint64 address = ring.writeBack.gpu + kWbFence * 4;
+	ring_write(ring, PACKET3(PACKET3_WAIT_REG_MEM, 5));
+	ring_write(ring, WAIT_REG_MEM_MEM_SPACE(1) | WAIT_REG_MEM_FUNCTION(3)
+		| WAIT_REG_MEM_ENGINE(1));
+	ring_write(ring, (uint32)address & 0xfffffffc);
+	ring_write(ring, (uint32)(address >> 32));
+	ring_write(ring, ring.fenceSequence);
+	ring_write(ring, 0xffffffff);
+	ring_write(ring, 4);
+}
+
+
+// gfx_v8_0_ring_emit_wreg() on the gfx ring: a register write by the PFP.
+static void
+emit_wreg(Ring& ring, uint32 reg, uint32 value)
+{
+	ring_write(ring, PACKET3(PACKET3_WRITE_DATA, 3));
+	ring_write(ring, WRITE_DATA_ENGINE_SEL(1) | WR_CONFIRM);
+	ring_write(ring, reg);
+	ring_write(ring, 0);
+	ring_write(ring, value);
+}
+
+
+void
+emit_vm_flush(Ring& ring, uint32 vmid, uint64 pageDirectoryMc)
+{
+	// gmc_v8_0_emit_flush_gpu_tlb(): the context's page table base, then
+	// the invalidation of its TLB entries.
+	uint32 reg = vmid < 8 ? mmVM_CONTEXT0_PAGE_TABLE_BASE_ADDR + vmid
+		: mmVM_CONTEXT8_PAGE_TABLE_BASE_ADDR + vmid - 8;
+	emit_wreg(ring, reg, (uint32)(pageDirectoryMc >> 12));
+	emit_wreg(ring, mmVM_INVALIDATE_REQUEST, 1u << vmid);
+
+	// gfx_v8_0_ring_emit_vm_flush(): wait for the invalidation (function
+	// "always", as Linux), then make the PFP wait for the ME.
+	ring_write(ring, PACKET3(PACKET3_WAIT_REG_MEM, 5));
+	ring_write(ring, WAIT_REG_MEM_OPERATION(0) | WAIT_REG_MEM_FUNCTION(0)
+		| WAIT_REG_MEM_ENGINE(0));
+	ring_write(ring, mmVM_INVALIDATE_REQUEST);
+	ring_write(ring, 0);
+	ring_write(ring, 0);
+	ring_write(ring, 0);
+	ring_write(ring, 0x20);
+	ring_write(ring, PACKET3(PACKET3_PFP_SYNC_ME, 0));
+	ring_write(ring, 0);
+}
+
+
+void
+emit_indirect_buffer(Ring& ring, uint64 address, uint32 dwords, uint32 vmid)
+{
+	// gfx_v8_0_ring_emit_ib_gfx(): the DE's IB (not the CE's), its address
+	// dword aligned, the size in dwords and the VMID in the control dword.
+	ring_write(ring, PACKET3(PACKET3_INDIRECT_BUFFER, 2));
+	ring_write(ring, (uint32)address & 0xfffffffc);
+	ring_write(ring, (uint32)(address >> 32) & 0xffff);
+	ring_write(ring, dwords | (vmid << 24));
+}
+
+
+uint32
+pad_ib(uint32* ib, uint32 count)
+{
+	while ((count & kIbAlignMask) != 0)
+		ib[count++] = kRingNop;
+	return count;
+}
+
+
+status_t
+submit_indirect_buffer(Gpu& gpu, Ring& ring, Gmc& gmc, uint32 vmid,
+	uint64 address, uint32 dwords, uint32& _sequence)
+{
+	if (vmid >= Gmc::kVmidCount || dwords == 0 || dwords > 0xfffff)
+		return B_BAD_VALUE;
+	uint64 pageDirectoryMc = 0;
+	if (vmid != 0) {
+		pageDirectoryMc = gmc.DirectoryFor(vmid);
+		if (pageDirectoryMc == 0)
+			return B_BAD_VALUE;
+	}
+
+	status_t status = ring_alloc(gpu, ring, kVmFlushDwords + 4 + 12);
+	if (status != B_OK)
+		return status;
+
+	if (vmid != 0) {
+		emit_pipeline_sync(ring);
+		emit_vm_flush(ring, vmid, pageDirectoryMc);
+	}
+	emit_indirect_buffer(ring, address, dwords, vmid);
+	uint32 sequence = ++ring.fenceSequence;
+	emit_fence(ring, ring.writeBack.gpu + kWbFence * 4, sequence, true);
 	ring_commit(gpu, ring);
 	_sequence = sequence;
 	return B_OK;

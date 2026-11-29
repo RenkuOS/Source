@@ -512,8 +512,8 @@ lock_engine(radeon_client* client, radeon_engine*& _engine)
 		uint64 regionOffset = gpu->vramSize - RADEON_GPU_ENGINE_RESERVED_BYTES;
 		engine->engine = new(std::nothrow) gfx8::Engine(
 			(volatile uint32*)info.registers, info.shared_info->frame_buffer,
-			gpu->vramGpuBase, regionOffset, RADEON_GPU_ENGINE_RESERVED_BYTES,
-			info.pci, gPCI);
+			gpu->vramGpuBase, gpu->vramSize, regionOffset,
+			RADEON_GPU_ENGINE_RESERVED_BYTES, info.pci, gPCI);
 		if (engine->engine == NULL) {
 			radeon_hd_release_device(info);
 			mutex_unlock(&engine->lock);
@@ -617,6 +617,51 @@ debug_irq_test(radeon_client* client, void* buffer, size_t length)
 	request.unknown_sources = result.stats.unknown;
 	request.status = status;
 	request.msi = result.stats.msi ? 1 : 0;
+	if (user_memcpy(buffer, &request, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	return status;
+}
+
+
+static status_t
+debug_vm_test(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_debug_vm_test));
+	if (status != B_OK)
+		return status;
+
+	radeon_gpu_debug_vm_test request;
+	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (request.flags != 0)
+		return B_BAD_VALUE;
+
+	gfx8::Engine::VmTestResult result;
+	memset(&result, 0, sizeof(result));
+
+	radeon_engine* engine;
+	status = lock_engine(client, engine);
+	if (status == B_OK) {
+		status = engine->engine->VmTest(result);
+		mutex_unlock(&engine->lock);
+	}
+
+	LOG("team %" B_PRId32 ": vm test: result %#" B_PRIx32 ", fault VA %#"
+		B_PRIx64 " vmid %" B_PRIu32 " status %#" B_PRIx32 ", %" B_PRIu64
+		" VM faults, latency %" B_PRId64 " us: %s\n", client->team,
+		result.steps, result.faultVa, result.faultVmid, result.faultStatus,
+		result.vmFaults, result.latency, strerror(status));
+
+	request.result = result.steps;
+	request.fault_va = result.faultVa;
+	request.fault_vmid = result.faultVmid;
+	request.fault_status = result.faultStatus;
+	request.vm_faults = result.vmFaults;
+	request.latency_us = result.latency;
+	request.status = status;
+	request._reserved = 0;
 	if (user_memcpy(buffer, &request, sizeof(request)) != B_OK)
 		return B_BAD_ADDRESS;
 
@@ -754,12 +799,15 @@ render_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			return debug_gfx_test(client, buffer, length);
 		case RADEON_GPU_DEBUG_IRQ_TEST:
 			return debug_irq_test(client, buffer, length);
+		case RADEON_GPU_DEBUG_VM_TEST:
+			return debug_vm_test(client, buffer, length);
 #else
 		case RADEON_GPU_DEBUG_ALLOC:
 		case RADEON_GPU_DEBUG_FREE:
 		case RADEON_GPU_DEBUG_STATS:
 		case RADEON_GPU_DEBUG_GFX_TEST:
 		case RADEON_GPU_DEBUG_IRQ_TEST:
+		case RADEON_GPU_DEBUG_VM_TEST:
 			return B_NOT_SUPPORTED;
 #endif
 	}
