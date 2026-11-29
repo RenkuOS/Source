@@ -67,6 +67,7 @@ Stream::Stream(Device* device, size_t interface, usb_interface_list* List)
 	fCompletionSeq(0),
 	fExchangeSeq(0),
 	fWireSlot(0),
+	fClientSlack(1),
 	fLastCompleteTime(0),
 	fGapCount(0),
 	fMaxGap(0),
@@ -628,6 +629,23 @@ Stream::_SetupBuffers()
 		fSamplesCount = framesPerBuffer * fBufferCount;
 	}
 	TRACE(INF, "samplesCount:%d\n", fSamplesCount);
+
+	// The client's slack, in whole periods covering kMinClientSlack (see
+	// fClientSlack). A two-buffer stream (full speed) keeps its one period.
+	fClientSlack = fBufferCount > 1 ? fBufferCount - 1 : 1;
+	if (fBufferCount > 1 && samplingRate > 0) {
+		bigtime_t period = (bigtime_t)(fSamplesCount / fBufferCount) * 1000000
+			/ samplingRate;
+		if (period > 0) {
+			uint32 slack = (uint32)((kMinClientSlack + period - 1) / period);
+			if (slack < 1)
+				slack = 1;
+			if (slack < fClientSlack)
+				fClientSlack = slack;
+		}
+	}
+	TRACE(INF, "client slack: %u of %u buffers\n", (unsigned)fClientSlack,
+		(unsigned)fBufferCount);
 
 	// The mixer-facing buffer holds fSamplesCount frames at the media sample
 	// size (4-byte samples when packing).
@@ -2392,8 +2410,12 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 	// One expression, used for both the counter and the silencing below, so the
 	// number in the run summary always describes exactly the slots that were
 	// silenced -- they cannot drift apart later.
+	//
+	// With fClientSlack (2026-11-20) the slot staged now was handed out
+	// fClientSlack completions ago, so it is stale once more than that many
+	// are pending. At the old slack, fBufferCount - 1, that is the old test.
 	bool staleSlot = !stream->fIsInput
-		&& pending >= (int32)stream->fBufferCount;
+		&& pending > (int32)stream->fClientSlack;
 	if (staleSlot)
 		stream->fMediaLateCount++;
 	// Let the exchange thread run now, before this callback goes on (no
@@ -2412,8 +2434,19 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 	stream->fWireSlot = (wireSlot + 1) % stream->fBufferCount;
 	stream->fCurrentBuffer = (stream->fCurrentBuffer + 1)
 		% stream->fBufferCount;
-	status = stream->_QueueNextTransfer(stream->fCurrentBuffer, wireSlot,
-		false, staleSlot);
+	// The client fills slot cycle - 1 at the exchange for cycle, and
+	// fCurrentBuffer is the cycle just completed. Staging slot
+	// fCurrentBuffer - (fBufferCount - 1 - fClientSlack) sends each slot
+	// fClientSlack completions after it was handed out; with the old slack
+	// of fBufferCount - 1 that is fCurrentBuffer itself, as before.
+	size_t mediaSlot = stream->fCurrentBuffer;
+	if (!stream->fIsInput && stream->fClientSlack < stream->fBufferCount - 1) {
+		mediaSlot = (stream->fCurrentBuffer + stream->fBufferCount
+			- (stream->fBufferCount - 1 - stream->fClientSlack))
+			% stream->fBufferCount;
+	}
+	status = stream->_QueueNextTransfer(mediaSlot, wireSlot, false,
+		staleSlot);
 
 	atomic_add(&stream->fInsideNotify, -1);
 }
@@ -2650,13 +2683,14 @@ Stream::GetGlobalFormat(multi_format_info* Format)
 	// exchange (cycle - 1) starts playing return_playback_buffers - 1 periods
 	// after the reported frame count, as on a DMA ring. Here a slot is copied
 	// to the wire when it is requeued (_QueueNextTransfer), which happens
-	// fBufferCount - 1 completions after the client filled it, and the copy
-	// then waits behind the fBufferCount transfers in flight: fBufferCount - 1
-	// periods more than the contract. Capture needs nothing extra: a record
-	// slot is handed out the moment its last frame arrives.
+	// fClientSlack completions after the client filled it, and the copy then
+	// waits behind the transfers in flight: fClientSlack periods more than
+	// the contract (fBufferCount - 1 until 2026-11-20, see fClientSlack).
+	// Capture needs nothing extra: a record slot is handed out the moment
+	// its last frame arrives.
 	uint32 rate = fAlternates[fActiveAlternate]->GetSamplingRate();
 	if (!fIsInput && rate > 0 && fBufferCount > 1) {
-		Format->output_latency = (bigtime_t)(fBufferCount - 1)
+		Format->output_latency = (bigtime_t)fClientSlack
 			* (fSamplesCount / fBufferCount) * 1000000 / rate;
 	}
 	return B_OK;

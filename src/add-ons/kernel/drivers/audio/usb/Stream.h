@@ -269,6 +269,17 @@ protected:
 			// that started with fCurrentBuffer != fBufferCount - 1 requeued a
 			// slot whose transfer was still in flight.
 			size_t			fWireSlot;
+			// Completions between the exchange that hands the client a
+			// playback slot and the requeue that copies it to the wire: how
+			// late the client may run before a slot goes out unfilled. It was
+			// always fBufferCount - 1, three periods on a high-speed stream,
+			// and every one of them is playback latency (output_latency).
+			// It is now sized by time: enough periods to cover
+			// kMinClientSlack (see there for why that is more than the
+			// client's own lateness), at least 1, at most fBufferCount - 1.
+			// The fBufferCount transfers in flight are unchanged: they cover
+			// late completions, which this does not.
+			uint32			fClientSlack;
 			// Completion time of the previous transfer, for the gap detector
 			// below. Not part of the media node's timing.
 			bigtime_t		fLastCompleteTime;
