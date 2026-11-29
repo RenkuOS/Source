@@ -233,7 +233,20 @@ vlv_set_hdmi_clock(pipe_index pipeIndex, port_index portIndex,
 		__func__, pixelClock, clock.n, clock.m1, clock.m2, clock.p1, clock.p2,
 		clock.dot);
 
-	// Nothing to do when the PLL already runs at that clock, as after boot;
+	// The caller changes the timings: the pipe must be off for that, and the
+	// port too, so that the screen sees the new mode.
+	uint32 port = read32(portRegister);
+	write32(portRegister, port & ~DISPLAY_MONITOR_PORT_ENABLED);
+
+	uint32 pipeControl = INTEL_DISPLAY_A_PIPE_CONTROL
+		+ pipe * INTEL_DISPLAY_OFFSET;
+	write32(pipeControl, read32(pipeControl) & ~INTEL_PIPE_ENABLED);
+	for (int32 i = 0; i < 100
+		&& (read32(pipeControl) & PIPE_STATE_ENABLED) != 0; i++) {
+		snooze(1000);
+	}
+
+	// The PLL can stay when it already runs at that clock, as after boot;
 	// the firmware may have picked other dividers for it.
 	if ((read32(dpllRegister) & DPLL_VCO_ENABLE) != 0) {
 		uint32 current = dpio_read(DPIO_PLL(pipe, 3));
@@ -244,20 +257,12 @@ vlv_set_hdmi_clock(pipe_index pipeIndex, port_index portIndex,
 			uint32 vco = ((uint64)REFERENCE_CLOCK
 				* ((current >> DPIO_M1_SHIFT) & 0x7) * (current & 0xff)
 				+ n / 2) / n;
-			if ((vco + p / 2) / p == clock.dot)
+			if ((vco + p / 2) / p == clock.dot) {
+				write32(portRegister, port | DISPLAY_MONITOR_PORT_ENABLED);
+				read32(portRegister);
 				return B_OK;
+			}
 		}
-	}
-
-	uint32 port = read32(portRegister);
-	write32(portRegister, port & ~DISPLAY_MONITOR_PORT_ENABLED);
-
-	uint32 pipeControl = INTEL_DISPLAY_A_PIPE_CONTROL
-		+ pipe * INTEL_DISPLAY_OFFSET;
-	write32(pipeControl, read32(pipeControl) & ~INTEL_PIPE_ENABLED);
-	for (int32 i = 0; i < 100
-		&& (read32(pipeControl) & PIPE_STATE_ENABLED) != 0; i++) {
-		snooze(1000);
 	}
 
 	dpio_write(DPIO_PCS(channel, 0), 0);
