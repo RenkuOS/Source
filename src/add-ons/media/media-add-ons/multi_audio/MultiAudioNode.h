@@ -249,6 +249,7 @@ private:
 			void				_ReportDevicePresence(bool present);
 
 			void	 			_AllocateBuffers(node_output& channel);
+			int32				_RecordBufferCount();
 			BBuffer*	 		_FillNextBuffer(multi_buffer_info& info,
 									node_output& output);
 			void				_UpdateTimeSource(multi_buffer_info& info,

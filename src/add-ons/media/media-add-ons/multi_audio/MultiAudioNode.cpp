@@ -1077,7 +1077,7 @@ MultiAudioNode::SetBufferGroup(const media_source& forSource,
 		// we were passed a NULL group pointer; that means we construct
 		// our own buffer group to use from now on
 		size_t size = channel->fOutput.format.u.raw_audio.buffer_size;
-		int32 count = int32(fLatency / BufferDuration() + 1 + 1);
+		int32 count = _RecordBufferCount();
 		BBufferGroup* group = new BBufferGroup(size, count);
 		if (group == NULL || group->InitCheck() != B_OK) {
 			delete group;
@@ -1161,6 +1161,13 @@ MultiAudioNode::Connect(status_t error, const media_source& source,
 	channel->fOutput.format = format;
 	strlcpy(name, channel->fOutput.name, B_MEDIA_NAME_LENGTH);
 	fActiveOutputs++;
+
+	// A new consumer starts from the current cycle. The output thread keeps
+	// running while nothing is connected (a FireWire device always does), so
+	// the last cycle of an earlier connection is stale: compared with it, the
+	// first cycle can be taken for one already sent and held back.
+	channel->fOldBufferCycle = -1;
+	channel->fRecordEnd = -1;
 
 	// reset our buffer duration, etc. to avoid later calculations
 	bigtime_t duration = channel->fOutput.format.u.raw_audio.buffer_size * 10000
@@ -3000,15 +3007,48 @@ MultiAudioNode::_AllocateBuffers(node_output &channel)
 {
 	CALLED();
 
-	// allocate enough buffers to span our downstream latency, plus one
 	size_t size = channel.fOutput.format.u.raw_audio.buffer_size;
-	int32 count = int32(fLatency / BufferDuration() + 1 + 1);
+	int32 count = _RecordBufferCount();
 
 	PRINT(("\tlatency = %" B_PRIdBIGTIME ", buffer duration = %" B_PRIdBIGTIME
 			"\n", fLatency, BufferDuration()));
 	PRINT(("\tcreating group of %" B_PRId32 " buffers, size = %" B_PRIuSIZE
 			"\n", count, size));
 	channel.fBufferGroup = new BBufferGroup(size, count);
+}
+
+
+// How long a consumer may hold recorded buffers before one is lost, at the
+// least. The time the box stalled under load on 2026-11-19 was 55-75 ms.
+static const bigtime_t kMinRecordPoolTime = 200000;
+// The consumer's port takes 64 messages (BMediaNode), shared with its control
+// messages, and every buffer the pool holds can be queued there at once.
+static const int32 kMaxRecordPoolBuffers = 32;
+
+
+/*!	The number of buffers a record output sends from.
+
+	Enough to span the downstream latency plus one, as before, which for a
+	consumer that declares almost none, such as BMediaRecorder, is two
+	buffers. The consumer then has to return each one within a buffer period,
+	and under load an application that writes to disk from its hook does
+	not: there is no free buffer for the next recording, and it is lost.
+	Measured 2026-11-19 on the AudioFire12 under CPU and disk load: 81 buffers
+	lost in 3 minutes, every one for want of a free buffer, none skipped. So
+	the pool covers kMinRecordPoolTime as well.
+*/
+int32
+MultiAudioNode::_RecordBufferCount()
+{
+	bigtime_t duration = BufferDuration();
+	if (duration <= 0)
+		return 2;
+
+	int32 count = int32(fLatency / duration + 1 + 1);
+	int32 minimum = int32((kMinRecordPoolTime + duration - 1) / duration);
+	if (minimum > kMaxRecordPoolBuffers)
+		minimum = kMaxRecordPoolBuffers;
+	return count > minimum ? count : minimum;
 }
 
 
