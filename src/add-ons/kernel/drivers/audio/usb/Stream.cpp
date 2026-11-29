@@ -69,6 +69,8 @@ Stream::Stream(Device* device, size_t interface, usb_interface_list* List)
 	fMaxGap(0),
 	fMediaLateCount(0),
 	fErrorCount(0),
+	fOverflowCount(0),
+	fMaxPending(0),
 	fStartingFrame(0),
 	fNextStartFrame(0),
 	fFrameChainValid(false),
@@ -380,13 +382,16 @@ Stream::OnRemove()
 void
 Stream::_ReportRunHealth()
 {
-	if (fGapCount == 0 && fMediaLateCount == 0 && fErrorCount == 0)
+	if (fGapCount == 0 && fMediaLateCount == 0 && fErrorCount == 0
+		&& fOverflowCount == 0)
 		return;
 
 	TRACE(ERR, "%s run summary: %" B_PRIu32 " completion gaps (max %"
 		B_PRIdBIGTIME " us), %" B_PRIu32 " media-late requeues, %"
-		B_PRIu32 " transfer errors\n", fIsInput ? "rec" : "pb",
-		fGapCount, fMaxGap, fMediaLateCount, fErrorCount);
+		B_PRIu32 " transfer errors, %" B_PRIu32 " completions with more"
+		" than %" B_PRIu32 " buffers pending (max %" B_PRId32 ")\n",
+		fIsInput ? "rec" : "pb", fGapCount, fMaxGap, fMediaLateCount,
+		fErrorCount, fOverflowCount, fBufferCount, fMaxPending);
 }
 
 
@@ -1259,6 +1264,8 @@ Stream::_Start()
 		fMaxGap = 0;
 		fMediaLateCount = 0;
 		fErrorCount = 0;
+		fOverflowCount = 0;
+		fMaxPending = 0;
 
 		// ISODIAG counters are per-run, like everything above: a cumulative
 		// figure spanning several starts cannot be compared against a single
@@ -2280,8 +2287,12 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 	// filled (see _RepackCapture); playback always completes one.
 	int32 pending = atomic_add(&stream->fProcessedBuffers, (int32)completed)
 		+ (int32)completed;
-	if (pending > (int32)stream->fBufferCount)
-		TRACE(ERR, "Processed buffers overflow:%d\n", pending);
+	// Counted, never logged from here: see fOverflowCount.
+	if (pending > (int32)stream->fBufferCount) {
+		stream->fOverflowCount++;
+		if (pending > stream->fMaxPending)
+			stream->fMaxPending = pending;
+	}
 	// With EVERY buffer still unfetched, the buffer about to be requeued has not
 	// been refilled by the media server -- stale audio goes out with no error
 	// status. Counted; reported from Stop()/OnRemove().

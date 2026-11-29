@@ -262,6 +262,15 @@ protected:
 			bigtime_t		fMaxGap;
 			uint32			fMediaLateCount;
 			uint32			fErrorCount;
+			// Completions that left more processed buffers than the ring
+			// holds, and the deepest such backlog. This used to be a
+			// TRACE(ERR) per completion, i.e. a serial dprintf with interrupts
+			// off for ~6.5 ms, from the completion path: under load it fired
+			// on every completion, the CPU spent more time printing than a
+			// period lasts, the client could not catch up, and the machine
+			// stalled for up to 1.4 s (HaikuBox, 2026-11-20).
+			uint32			fOverflowCount;
+			int32			fMaxPending;
 
 			uint32			fStartingFrame;
 			// Chain isochronous transfers back-to-back on full-speed (UHCI)
