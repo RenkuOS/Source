@@ -17,8 +17,9 @@
 // repeated with interrupt fences in between. With --bo, it tests buffer
 // objects and the client's own GPU address space: creating, CPU mapping
 // and GPU mapping BOs, the kernel's GPU copy between them, a second
-// client's isolation, and that a dead team's BOs and address space are
-// freed.
+// client's isolation, how fast the CPU reads and writes VRAM and GTT BOs,
+// that GTT is coherent with the GPU's writes, and that a dead team's BOs
+// and address space are freed.
 // Exits with 0 only if every check passed.
 //
 // The tests that need the render node's debug ioctls are
@@ -33,6 +34,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
@@ -2332,6 +2334,170 @@ test_bo_gpu(int fd, const char* path, uint32 startVmids)
 }
 
 
+static const uint64 kSpeedBoSize = 4 * kMegabyte;
+static const int32 kSpeedSlotVram = 16;
+	// a 4 MB BO takes two slots: 16 and 17
+static const int32 kSpeedSlotGtt = 18;
+	// 18 and 19
+static const bigtime_t kSpeedMinTime = 100000;
+static const int kSpeedMaxPasses = 64;
+
+// cpu_speed() stores a byte it copied here, so that the copies cannot be
+// left out.
+static volatile uint8 sSpeedSink;
+
+
+// Bytes per microsecond to MB (2^20 bytes) per second.
+static inline uint64
+megabytes_per_second(uint64 bytes, bigtime_t time)
+{
+	return time > 0 ? bytes * 1000000 / ((uint64)time * kMegabyte) : 0;
+}
+
+
+// Copies the whole BO from (read) or to (write) ordinary memory with
+// memcpy(), as Mesa does with a mapped buffer, for at least
+// kSpeedMinTime, and returns MB/s.
+static uint64
+cpu_speed(const Bo& bo, uint8* host, bool read)
+{
+	int passes = 0;
+	bigtime_t start = system_time();
+	bigtime_t time;
+	do {
+		if (read)
+			memcpy(host, bo.cpu, bo.size);
+		else
+			memcpy(bo.cpu, host, bo.size);
+		__sync_synchronize();
+			// drains the write-combining buffers of VRAM mappings
+		passes++;
+		time = system_time() - start;
+	} while (time < kSpeedMinTime && passes < kSpeedMaxPasses);
+
+	sSpeedSink = host[bo.size - 1];
+
+	return megabytes_per_second(bo.size * passes, time);
+}
+
+
+// Not checks, only measured: how fast the CPU reads and writes a VRAM BO
+// (the BAR, write-combining) and a GTT BO (cached) through their
+// BO_MAP_CPU areas. Then a check that a GTT BO is coherent: the CPU
+// writes and reads each MB (so that its lines are in the CPU caches,
+// dirty), the GPU copies a pattern over it, and the CPU must read the
+// pattern without any cache flush, as Mesa reads back a frame.
+static void
+test_bo_speed(int fd)
+{
+	Step("BO_CREATE, BO_MAP_CPU and VA_MAP of 4 MB in VRAM and in GTT");
+	Bo vram;
+	Bo gtt;
+	memset(&vram, 0, sizeof(vram));
+	memset(&gtt, 0, sizeof(gtt));
+	vram.area = gtt.area = -1;
+	uint8* host = (uint8*)malloc(kSpeedBoSize);
+	bool ok = Check(host != NULL, true, "speed: %" B_PRIu64 " MB of memory",
+			kSpeedBoSize / kMegabyte)
+		&& bo_create(fd, kSpeedBoSize, 0, RADEON_GPU_DOMAIN_VRAM, vram,
+			"speed VRAM")
+		&& bo_map_cpu(fd, vram, "speed VRAM")
+		&& bo_create(fd, kSpeedBoSize, 0, RADEON_GPU_DOMAIN_GTT, gtt,
+			"speed GTT")
+		&& bo_map_cpu(fd, gtt, "speed GTT");
+	if (ok) {
+		status_t status = va_map(fd, vram.handle, kVaReadWrite,
+			va_slot(kSpeedSlotVram), 0, vram.size);
+		if (status == B_OK) {
+			status = va_map(fd, gtt.handle, kVaReadWrite,
+				va_slot(kSpeedSlotGtt), 0, gtt.size);
+		}
+		ok = Check(status == B_OK, false, "speed: VA_MAP of the 4 MB BOs: "
+			"%s", strerror(status));
+	}
+	if (!ok) {
+		bo_free(fd, gtt, "speed GTT");
+		bo_free(fd, vram, "speed VRAM");
+		free(host);
+		return;
+	}
+
+	Step("CPU speed of the VRAM and GTT mappings");
+	memset(host, 0x5a, kSpeedBoSize);
+	const Bo* bos[] = { &vram, &gtt };
+	for (size_t i = 0; i < B_COUNT_OF(bos); i++) {
+		uint64 write = cpu_speed(*bos[i], host, false);
+		uint64 read = cpu_speed(*bos[i], host, true);
+		Log("speed: CPU %s %" B_PRIu64 " MB: write %" B_PRIu64 " MB/s, "
+			"read %" B_PRIu64 " MB/s", domain_name(bos[i]->domain),
+			bos[i]->size / kMegabyte, write, read);
+	}
+
+	Step("GPU write, then CPU read of GTT without a cache flush");
+	const uint32 seed = 0x5eed;
+	const uint32 count = kSpeedBoSize / 4;
+	for (uint32 i = 0; i < count; i++)
+		vram.cpu[i] = pattern(seed, i);
+	__sync_synchronize();
+
+	static const uint64 kChunk = kMegabyte;
+		// the most COPY_TEST copies at once
+	uint32 wrong = 0;
+	uint32 first = 0;
+	uint32 firstValue = 0;
+	bigtime_t readTime = 0;
+	status_t status = B_OK;
+	for (uint64 offset = 0; offset < kSpeedBoSize && status == B_OK;
+			offset += kChunk) {
+		// Dirty in the CPU caches, and read back to keep them there.
+		poison(gtt, offset, kChunk);
+		if (not_poison(gtt, offset, kChunk) != 0) {
+			Log("speed: poisoning GTT at %" B_PRIu64 " KB did not stick",
+				offset / kKilobyte);
+		}
+
+		radeon_gpu_debug_copy_test request;
+		status = copy_test(fd, va_slot(kSpeedSlotVram) + offset,
+			va_slot(kSpeedSlotGtt) + offset, kChunk, request);
+		if (status != B_OK)
+			break;
+
+		bigtime_t start = system_time();
+		for (uint32 i = offset / 4; i < (offset + kChunk) / 4; i++) {
+			uint32 value = gtt.cpu[i];
+			if (value != pattern(seed, i) && wrong++ == 0) {
+				first = i;
+				firstValue = value;
+			}
+		}
+		readTime += system_time() - start;
+	}
+
+	char detail[160] = "";
+	if (wrong > 0) {
+		snprintf(detail, sizeof(detail), " (first at byte %#" B_PRIx32 ": %#"
+			B_PRIx32 ", expected %#" B_PRIx32 "%s)", first * 4, firstValue,
+			pattern(seed, first),
+			firstValue == kBoPoison ? ", the CPU's stale poison" : "");
+	}
+	if (status == B_OK) {
+		Log("speed: GPU write (COPY_TEST VRAM -> GTT), then CPU read of %"
+			B_PRIu64 " MB GTT: %" B_PRIu32 " of %" B_PRIu32 " dwords wrong%s, "
+			"read %" B_PRIu64 " MB/s", kSpeedBoSize / kMegabyte, wrong, count,
+			detail, megabytes_per_second(kSpeedBoSize, readTime));
+	} else {
+		Log("speed: COPY_TEST VRAM -> GTT failed: %s", strerror(status));
+	}
+	Check(status == B_OK && wrong == 0, false, "speed: GTT is coherent "
+		"with the GPU's writes: %s, %" B_PRIu32 " dwords wrong%s",
+		strerror(status), wrong, detail);
+
+	bo_free(fd, gtt, "speed GTT");
+	bo_free(fd, vram, "speed VRAM");
+	free(host);
+}
+
+
 static void
 bo_child_main(const char* path, int reportFd)
 {
@@ -2548,6 +2714,7 @@ test_bo()
 		print_stats("after the GPU tests", stats);
 	}
 
+	test_bo_speed(fd);
 	test_bo_fork(fd);
 	test_bo_team_death(fd, path);
 
