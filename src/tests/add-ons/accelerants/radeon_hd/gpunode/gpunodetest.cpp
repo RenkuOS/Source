@@ -7,7 +7,10 @@
 // gpunodetest: tests the render node of radeon_hd (/dev/gpu/radeon_hd/<n>)
 // through its debug allocator ioctls: allocation patterns, the statistics,
 // bad input, a second descriptor, and that a killed team's allocations are
-// freed. Exits with 0 only if every check passed.
+// freed. With --gfx, it has the kernel start the 3D engine instead, runs
+// its ring and fence tests, and checks that the engine's memory is not the
+// allocator's and that the engine stays up after the last close. Exits with
+// 0 only if every check passed.
 //
 // The tests that need the render node's debug ioctls are
 // skipped if the driver was built without them (RADEON_GPU_DEBUG_IOCTLS,
@@ -746,9 +749,165 @@ test_team_death(int fd, const char* path, const radeon_gpu_debug_stats& base)
 }
 
 
-int
-main()
+//	#pragma mark - --gfx
+
+
+static const uint32 kGfxAllSteps = 0xf;
+static const uint32 kGfxTestSteps = 0xc;
+	// ring and fence: what a call does once the engine is up
+static const int kGfxRepeats = 100;
+
+
+// Runs RADEON_GPU_DEBUG_GFX_TEST; checks the status and that the steps
+// include "steps". Logs only failures unless verbose is set.
+static bool
+gfx_test(int fd, uint32 steps, bool verbose, uint64& fenceMicroseconds,
+	const char* what)
 {
+	radeon_gpu_debug_gfx_test request;
+	memset(&request, 0, sizeof(request));
+	status_t status = gpu_ioctl(fd, RADEON_GPU_DEBUG_GFX_TEST, &request,
+		sizeof(request));
+	if (status == B_OK)
+		status = request.status;
+	fenceMicroseconds = request.fence_us;
+	return Check(status == B_OK && (request.result_steps & steps) == steps,
+		verbose, "%s: %s, steps %#" B_PRIx32 " (expected %#" B_PRIx32 "), "
+		"fence %" B_PRIu64 " us", what, strerror(status),
+		request.result_steps, steps, request.fence_us);
+}
+
+
+// Checks that the statistics are what they were before the first
+// GFX_TEST. This descriptor holds nothing in either; the totals are only
+// compared when no other client could have changed them.
+static void
+check_unchanged(const char* what, const radeon_gpu_debug_stats& before,
+	const radeon_gpu_debug_stats& now)
+{
+	Check(now.managed_size == before.managed_size
+			&& now.client_allocations == 0, true,
+		"%s: managed size unchanged (%" B_PRIu64 " KB), this descriptor "
+		"holds %" B_PRIu32 " allocations", what, now.managed_size / kKilobyte,
+		now.client_allocations);
+
+	if (before.clients != 1 || now.clients != 1) {
+		Log("%s: %" B_PRIu32 " clients (%" B_PRIu32 " before), totals not "
+			"compared", what, now.clients, before.clients);
+		return;
+	}
+	Check(now.allocations == before.allocations
+			&& now.free_bytes == before.free_bytes
+			&& now.largest_free == before.largest_free, true,
+		"%s: %" B_PRIu32 " allocations, %" B_PRIu64 " KB free, as before the "
+		"first GFX_TEST", what, now.allocations, now.free_bytes / kKilobyte);
+}
+
+
+static int
+test_gfx()
+{
+	char path[B_PATH_NAME_LENGTH];
+	int fd = open_node(path, sizeof(path));
+	if (fd < 0) {
+		Log("FAIL: no radeon_hd render node in " RADEON_GPU_DEVICE_DIRECTORY);
+		Log("1 checks, 1 failed");
+		return 1;
+	}
+	Log("opened %s", path);
+	if (!have_debug_ioctls(fd))
+		return skip_without_debug_ioctls(fd, "--gfx");
+
+	radeon_gpu_debug_stats start;
+	if (get_stats(fd, start) != B_OK) {
+		close(fd);
+		Log("%d checks, %d failed", sChecks, sFailed);
+		return 1;
+	}
+	print_stats("before GFX_TEST", start);
+
+	uint64 fence;
+	if (!gfx_test(fd, kGfxAllSteps, true, fence, "first GFX_TEST (firmware, "
+			"start, ring, fence)")) {
+		close(fd);
+		Log("%d checks, %d failed", sChecks, sFailed);
+		return 1;
+	}
+	Log("first fence: %" B_PRIu64 " us", fence);
+
+	uint64 minFence = ~0ULL;
+	uint64 maxFence = 0;
+	int failedBefore = sFailed;
+	for (int i = 0; i < kGfxRepeats; i++) {
+		char what[64];
+		snprintf(what, sizeof(what), "GFX_TEST %d", i + 2);
+		if (!gfx_test(fd, kGfxTestSteps, false, fence, what))
+			continue;
+		if (fence < minFence)
+			minFence = fence;
+		if (fence > maxFence)
+			maxFence = fence;
+	}
+	Check(sFailed == failedBefore, true, "%d more GFX_TESTs (ring, fence): "
+		"%d failed", kGfxRepeats, sFailed - failedBefore);
+	if (sFailed - failedBefore < kGfxRepeats) {
+		Log("fence: min %" B_PRIu64 " us, max %" B_PRIu64 " us", minFence,
+			maxFence);
+	}
+
+	// The engine's memory is its own region of the carve-out, outside the
+	// allocator: GFX_TEST must not change the statistics at all.
+	radeon_gpu_debug_stats running;
+	if (get_stats(fd, running) != B_OK) {
+		close(fd);
+		Log("%d checks, %d failed", sChecks, sFailed);
+		return 1;
+	}
+	print_stats("engine running", running);
+	check_unchanged("engine running", start, running);
+
+	// Closing the last client leaves the engine up for the rest of the
+	// boot: after reopening, it only re-runs the tests.
+	close(fd);
+	fd = open(path, O_RDWR | O_CLOEXEC);
+	if (!Check(fd >= 0, true, "reopen %s (%s)", path,
+			fd >= 0 ? "ok" : strerror(errno))) {
+		Log("%d checks, %d failed", sChecks, sFailed);
+		return 1;
+	}
+
+	radeon_gpu_debug_stats reopened;
+	if (get_stats(fd, reopened) == B_OK) {
+		print_stats("closed and reopened", reopened);
+		check_unchanged("closed and reopened", start, reopened);
+	}
+
+	if (gfx_test(fd, kGfxAllSteps, true, fence, "GFX_TEST after reopening "
+			"(engine still up)")) {
+		Log("fence after reopening: %" B_PRIu64 " us", fence);
+		radeon_gpu_debug_stats again;
+		if (get_stats(fd, again) == B_OK) {
+			print_stats("after reopening", again);
+			check_unchanged("after reopening", start, again);
+		}
+	}
+	close(fd);
+
+	Log("%d checks, %d failed", sChecks, sFailed);
+	return sFailed == 0 ? 0 : 1;
+}
+
+
+int
+main(int argc, char** argv)
+{
+	if (argc == 2 && strcmp(argv[1], "--gfx") == 0)
+		return test_gfx();
+	if (argc != 1) {
+		fprintf(stderr, "usage: %s [--gfx]\n", argv[0]);
+		return 1;
+	}
+
 	char path[B_PATH_NAME_LENGTH];
 	int fd = open_node(path, sizeof(path));
 	if (fd < 0) {
