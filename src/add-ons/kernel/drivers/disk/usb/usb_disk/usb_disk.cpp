@@ -1748,6 +1748,70 @@ usb_disk_raw_command(device_lun *lun, raw_device_command *command)
 }
 
 
+/*!	Reads CD audio frames for the cdda file system (B_SCSI_READ_CD), like
+	scsi_cd does for SCSI/ATAPI drives. The io_lock must be held.
+*/
+static status_t
+usb_disk_read_cd(device_lun *lun, const scsi_read_cd *readCD)
+{
+	if (readCD->buffer == NULL || readCD->buffer_length <= 0
+		|| (size_t)readCD->buffer_length > USB_DISK_MAX_RAW_TRANSFER) {
+		return B_BAD_VALUE;
+	}
+
+	// The first two seconds are lead-in, as in scsi_cd.
+	uint32 msf = (readCD->start_m * 60 + readCD->start_s) * 75
+		+ readCD->start_f;
+	uint32 length = (readCD->length_m * 60 + readCD->length_s) * 75
+		+ readCD->length_f;
+	if (msf < 2 * 75 || length == 0)
+		return B_BAD_VALUE;
+	uint32 lba = msf - 2 * 75;
+
+	// The buffer must hold exactly the frames asked for (2352 bytes each).
+	if ((uint64)length * 2352 != (uint64)readCD->buffer_length)
+		return B_BAD_VALUE;
+
+	const bool userBuffer = IS_USER_ADDRESS(readCD->buffer);
+	if (!userBuffer && is_called_via_syscall())
+		return B_BAD_ADDRESS;
+
+	uint8 *buffer = (uint8 *)malloc(readCD->buffer_length);
+	if (buffer == NULL)
+		return B_NO_MEMORY;
+
+	uint8 commandBlock[12];
+	memset(commandBlock, 0, sizeof(commandBlock));
+	commandBlock[0] = SCSI_READ_CD_12;
+	commandBlock[1] = 1 << 2;	// expected sector type: CD-DA
+	commandBlock[2] = lba >> 24;
+	commandBlock[3] = lba >> 16;
+	commandBlock[4] = lba >> 8;
+	commandBlock[5] = lba;
+	commandBlock[6] = length >> 16;
+	commandBlock[7] = length >> 8;
+	commandBlock[8] = length;
+	commandBlock[9] = 0x10;		// user data only
+
+	size_t dataLength = readCD->buffer_length;
+	status_t result = usb_disk_operation(lun, commandBlock,
+		sizeof(commandBlock), buffer, &dataLength, true);
+	if (result == B_OK && dataLength != (size_t)readCD->buffer_length)
+		result = B_IO_ERROR;
+
+	if (result == B_OK) {
+		if (userBuffer) {
+			if (user_memcpy(readCD->buffer, buffer, dataLength) != B_OK)
+				result = B_BAD_ADDRESS;
+		} else
+			memcpy(readCD->buffer, buffer, dataLength);
+	}
+
+	free(buffer);
+	return result;
+}
+
+
 static status_t
 usb_disk_ioctl(void *cookie, uint32 op, void *buffer, size_t length)
 {
@@ -1989,6 +2053,27 @@ usb_disk_ioctl(void *cookie, uint32 op, void *buffer, size_t length)
 				result = B_BAD_ADDRESS;
 			}
 			return result;
+		}
+
+		case B_SCSI_READ_CD:
+		{
+			if (length < sizeof(scsi_read_cd))
+				return B_BUFFER_OVERFLOW;
+
+			scsi_read_cd readCD;
+			if (IS_USER_ADDRESS(buffer)) {
+				if (user_memcpy(&readCD, buffer, sizeof(readCD)) != B_OK)
+					return B_BAD_ADDRESS;
+			} else if (is_called_via_syscall()) {
+				return B_BAD_ADDRESS;
+			} else
+				memcpy(&readCD, buffer, sizeof(readCD));
+
+			status_t result = acquire_io_lock(lun->device, locker, ioLocker);
+			if (result != B_OK)
+				return result;
+
+			return usb_disk_read_cd(lun, &readCD);
 		}
 
 		case B_GET_DEVICE_NAME:
