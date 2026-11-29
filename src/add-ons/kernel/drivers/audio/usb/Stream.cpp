@@ -2345,14 +2345,15 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 		bigtime_t period = rate > 0
 			? (bigtime_t)bufferFrames * 1000000 / rate : 0;
 		for (size_t i = 0; i < completed; i++) {
-			int32 entry = (int32)((stream->fCompletionSeq + i)
-				% kCompletionRing);
+			int32 entry = (int32)((uint64)(stream->fCompletionSeq + i)
+				& (kCompletionRing - 1));
 			stream->fCompletionFrames[entry] = stream->fFramesPlayed
 				+ (bigtime_t)((i + 1) * bufferFrames);
 			stream->fCompletionTime[entry]
 				= now - (bigtime_t)(completed - 1 - i) * period;
 		}
-		stream->fCompletionSeq += completed;
+		atomic_set64(&stream->fCompletionSeq,
+			stream->fCompletionSeq + (int64)completed);
 		// Kept for anything that wants the latest pair.
 		stream->fFramesPlayed += (bigtime_t)(completed * bufferFrames);
 		stream->fRealTime = now;
@@ -2395,10 +2396,15 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 		&& pending >= (int32)stream->fBufferCount;
 	if (staleSlot)
 		stream->fMediaLateCount++;
-	if (completed > 0) {
-		release_sem_etc(stream->fDevice->fBuffersReadySem, (int32)completed,
-			B_DO_NOT_RESCHEDULE);
-	}
+	// Let the exchange thread run now, before this callback goes on (no
+	// B_DO_NOT_RESCHEDULE, 2026-11-20). Host controllers finish transfers in
+	// bursts after a gap; kept off the CPU, the client could not refill its
+	// slot before the next callback of the same burst staged it, and every
+	// burst longer than the client's slack sent a slot unfilled. Callbacks
+	// run on the controller's finish thread (all four controllers), never in
+	// interrupt context, and a cancelled transfer never gets here.
+	if (completed > 0)
+		release_sem_etc(stream->fDevice->fBuffersReadySem, (int32)completed, 0);
 
 	// Requeue the transfer slot that just completed (see fWireSlot), with the
 	// next media slot in it.
@@ -3046,7 +3052,14 @@ Stream::ExchangeBuffer(multi_buffer_info* Info)
 	// but not stamped it yet, and a newer completion's when completions had
 	// piled up. fProcessedBuffers > 0 means this completion's entry is
 	// written: the callback stores it before the atomic_add that publishes.
-	int32 entry = (int32)(fExchangeSeq % kCompletionRing);
+	//
+	// A backlog deeper than the ring has overwritten the entry this exchange
+	// would read. Then skip to the oldest entry still intact: its pair is
+	// newer than the completion reported, but never one that runs backwards.
+	int64 completions = atomic_get64(&fCompletionSeq);
+	if (completions - fExchangeSeq > kCompletionRing)
+		fExchangeSeq = completions - kCompletionRing;
+	int32 entry = (int32)((uint64)fExchangeSeq & (kCompletionRing - 1));
 	fExchangeSeq++;
 	bigtime_t realTime = fCompletionTime[entry];
 	bigtime_t framesCount = fCompletionFrames[entry];

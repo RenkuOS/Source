@@ -251,7 +251,12 @@ protected:
 			// the completion; the exchange reads it after consuming it.
 			// fCompletionSeq is the callback's count, fExchangeSeq the
 			// exchange's; both restart with each run, like fProcessedBuffers.
-			static const int32 kCompletionRing = 64;
+			// A power of two. 64 was too few: a capture backlog of 65 was
+			// measured on 2026-11-20, and an overwritten entry handed the
+			// exchange a pair from 64 completions later, then one going
+			// backwards. 512 is over 2.5 s at 5 ms buffers; ExchangeBuffer
+			// still never reads an entry that has been overwritten.
+			static const int32 kCompletionRing = 512;
 			bigtime_t		fCompletionTime[kCompletionRing];
 			bigtime_t		fCompletionFrames[kCompletionRing];
 			int64			fCompletionSeq;
