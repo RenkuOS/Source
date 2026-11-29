@@ -399,6 +399,172 @@ Stream::_ReportRunHealth()
 }
 
 
+/*!	How packets fall at \a samplingRate on this stream's endpoint: how many
+	the host controller places in one 1 ms frame-list frame, how many make a
+	second (\a divisor), and how many make one whole pattern of packet sizes
+	(\a cadencePeriod).
+*/
+void
+Stream::_PacketGeometry(uint32 samplingRate, uint32* packetsPerFrame,
+	uint32* divisor, uint32* cadencePeriod) const
+{
+	const bool highSpeed = fDevice->fHighSpeed;
+
+	// The endpoint is serviced once every (1 << fDataInterval) microframes, and
+	// THAT - not the microframe - is the unit a packet has to fill. Sizing per
+	// microframe hands a device that asked for one service per millisecond
+	// eight packets instead, leaving its clock recovery to reassemble them.
+	// An adaptive sink with no feedback path (DN-HC4500) has no way to tell us
+	// it is losing lock, and degrades audibly over minutes on that diet - the
+	// onset time scales with how much we split up, but no split is clean.
+	//
+	// bInterval 1 (one microframe per service - the Hercules RMX2, the only
+	// high-speed device this code was previously exercised on) and every
+	// full-speed device keep their existing geometry bit for bit.
+	uint8 serviceShift = 0;
+	if (highSpeed) {
+		serviceShift = fDataInterval;
+		// An iTD spans 8 microframes, so one packet per frame-list frame is the
+		// sparsest the host controller schedules; a longer service interval
+		// still gets one packet per millisecond rather than a stalled stream.
+		if (serviceShift > 3)
+			serviceShift = 3;
+	}
+	// Packets the controller can place in one 1 ms frame-list frame.
+	*packetsPerFrame = highSpeed ? (8u >> serviceShift) : 1;
+	*divisor = highSpeed ? (8000u >> serviceShift) : 1000;
+
+	// Exact-rate cadence for non-feedback streams: with a fractional frame
+	// count per (micro)frame (44.1kHz full-speed: 44.1; high-speed: 5.5125)
+	// the packet sizes follow the floor-accumulator pattern (full-speed
+	// 44.1kHz: 9x44 + 1x45 per 10ms - byte-identical to what the Windows
+	// driver sends). A flat floor-sized stream is audibly slow and keeps
+	// rate-locking DACs muted entirely. The pattern repeats every
+	// divisor/gcd(rate, divisor) packets; buffers hold whole patterns so
+	// every buffer carries the same (whole) frame count.
+	*cadencePeriod = 1;
+	if (samplingRate % *divisor != 0) {
+		uint32 a = samplingRate, b = *divisor;
+		while (b != 0) {
+			uint32 t = a % b;
+			a = b;
+			b = t;
+		}
+		*cadencePeriod = *divisor / a;
+	}
+}
+
+
+/*!	The packets in each of \a bufferCount high-speed buffers for a request
+	of \a requestFrames frames (0: the default). 0 if no length works; then
+	\a log says why in the syslog.
+*/
+size_t
+Stream::_HighSpeedPackets(uint32 requestFrames, uint32 samplingRate,
+	uint32 packetsPerFrame, uint32 divisor, uint32 cadencePeriod,
+	uint32 bufferCount, bool log) const
+{
+	if (samplingRate == 0 || bufferCount == 0)
+		return 0;
+
+	// A buffer must span whole cadence periods (same whole audio-frame
+	// count per buffer) AND whole frame-list frames (packetsPerFrame
+	// packets per frame): a buffer ending mid-frame leaves the rest of
+	// that frame's microframes empty - a repeating hole in the stream.
+	// Round to the least common multiple of both. At one packet per frame
+	// the frame constraint is vacuous and only the cadence period binds.
+	uint32 packetAlign = cadencePeriod;
+	while (packetAlign % packetsPerFrame != 0)
+		packetAlign += cadencePeriod;
+
+	uint32 frames = requestFrames != 0 ? requestFrames : kSamplesBufferSize;
+	if (frames > kMaxRequestFrames)
+		frames = kMaxRequestFrames;
+	size_t packets = (size_t)frames * divisor / samplingRate;
+	packets -= packets % packetAlign;
+	if (packets < packetAlign)
+		packets = packetAlign;
+	if (packets > kMaxPacketsPerBuffer)
+		packets = kMaxPacketsPerBuffer - kMaxPacketsPerBuffer % packetAlign;
+
+	// Keep the whole in-flight window inside the host controller's
+	// isochronous horizon (see kMaxHighSpeedScheduleFrames): each frame
+	// carries packetsPerFrame packets, so a longer service interval means
+	// fewer, larger packets spanning the same wall-clock window.
+	size_t packetCap = kMaxHighSpeedScheduleFrames * packetsPerFrame
+		/ bufferCount;
+	packetCap -= packetCap % packetAlign;
+	if (packetCap >= packetAlign && packets > packetCap)
+		packets = packetCap;
+
+	// Keep a capture transfer inside the single block the USB stack can
+	// allocate (kMaxIsochronousTransferSize). Capture receives at full
+	// wMaxPacketSize stride, so its transfer is packets * fMaxPacketSize --
+	// NOT packets * packetSize, which is what every other bound here is
+	// reasoning about. A device with a large wMaxPacketSize and a 125 us
+	// service interval blows the limit while carrying very little audio,
+	// and before this cap existed that failed every start forever.
+	// Playback stages its real byte count, so it is left alone.
+	if (fIsInput && fMaxPacketSize > 0) {
+		size_t allocCap = kMaxIsochronousTransferSize / fMaxPacketSize;
+		allocCap -= allocCap % packetAlign;
+		if (allocCap < packetAlign) {
+			// One aligned group of packets already exceeds the limit;
+			// nothing this stream can ask for will ever be satisfied.
+			if (log) {
+				TRACE(ERR, "Capture packet stride %u x %lu exceeds the USB "
+					"stack's %lu-byte transfer limit.\n", fMaxPacketSize,
+					(unsigned long)packetAlign,
+					(unsigned long)kMaxIsochronousTransferSize);
+			}
+			return 0;
+		}
+		if (packets > allocCap)
+			packets = allocCap;
+	}
+
+	if (packets == 0 || packets > kMaxPacketsPerBuffer) {
+		if (log) {
+			TRACE(ERR, "No usable packet alignment (period %lu).\n",
+				(unsigned long)cadencePeriod);
+		}
+		return 0;
+	}
+	return packets;
+}
+
+
+/*!	The frames per buffer a request of \a requestFrames would give at the
+	current format: the same computation as _SetupBuffers(), changing
+	nothing. A full-speed stream ignores the request and keeps its length.
+	0 if unknown.
+*/
+uint32
+Stream::BufferFramesFor(uint32 requestFrames) const
+{
+	if (fAlternates.Count() <= 0
+		|| fActiveAlternate >= (size_t)fAlternates.Count())
+		return 0;
+	uint32 samplingRate = fAlternates[fActiveAlternate]->GetSamplingRate();
+	if (samplingRate == 0)
+		return 0;
+
+	if (!fDevice->fHighSpeed)
+		return fBufferCount > 0 ? fSamplesCount / fBufferCount : 0;
+
+	uint32 packetsPerFrame;
+	uint32 divisor;
+	uint32 cadencePeriod;
+	_PacketGeometry(samplingRate, &packetsPerFrame, &divisor, &cadencePeriod);
+	uint32 bufferCount = fBufferCount;
+	if (bufferCount == 0 || bufferCount > kMaxHighSpeedBuffers)
+		bufferCount = kMaxHighSpeedBuffers;
+	size_t packets = _HighSpeedPackets(requestFrames, samplingRate,
+		packetsPerFrame, divisor, cadencePeriod, bufferCount, false);
+	return (uint32)((size_t)samplingRate * packets / divisor);
+}
+
+
 status_t
 Stream::_SetupBuffers()
 {
@@ -432,29 +598,10 @@ Stream::_SetupBuffers()
 
 	const bool highSpeed = fDevice->fHighSpeed;
 
-	// The endpoint is serviced once every (1 << fDataInterval) microframes, and
-	// THAT - not the microframe - is the unit a packet has to fill. Sizing per
-	// microframe hands a device that asked for one service per millisecond
-	// eight packets instead, leaving its clock recovery to reassemble them.
-	// An adaptive sink with no feedback path (DN-HC4500) has no way to tell us
-	// it is losing lock, and degrades audibly over minutes on that diet - the
-	// onset time scales with how much we split up, but no split is clean.
-	//
-	// bInterval 1 (one microframe per service - the Hercules RMX2, the only
-	// high-speed device this code was previously exercised on) and every
-	// full-speed device keep their existing geometry bit for bit.
-	uint8 serviceShift = 0;
-	if (highSpeed) {
-		serviceShift = fDataInterval;
-		// An iTD spans 8 microframes, so one packet per frame-list frame is the
-		// sparsest the host controller schedules; a longer service interval
-		// still gets one packet per millisecond rather than a stalled stream.
-		if (serviceShift > 3)
-			serviceShift = 3;
-	}
-	// Packets the controller can place in one 1 ms frame-list frame.
-	const uint32 packetsPerFrame = highSpeed ? (8u >> serviceShift) : 1;
-	const uint32 divisor = highSpeed ? (8000u >> serviceShift) : 1000;
+	uint32 packetsPerFrame;
+	uint32 divisor;
+	uint32 cadencePeriod;
+	_PacketGeometry(samplingRate, &packetsPerFrame, &divisor, &cadencePeriod);
 
 	// data size pro 1 ms USB 1 frame or 1/8 ms USB 2 microframe.
 	// A packet must carry whole audio frames: a byte count truncated
@@ -472,26 +619,7 @@ Stream::_SetupBuffers()
 		return B_BAD_VALUE;
 	}
 
-	// Exact-rate cadence for non-feedback streams: with a fractional frame
-	// count per (micro)frame (44.1kHz full-speed: 44.1; high-speed: 5.5125)
-	// the packet sizes follow the floor-accumulator pattern (full-speed
-	// 44.1kHz: 9x44 + 1x45 per 10ms - byte-identical to what the Windows
-	// driver sends). A flat floor-sized stream is audibly slow and keeps
-	// rate-locking DACs muted entirely. The pattern repeats every
-	// divisor/gcd(rate, divisor) packets; buffers hold whole patterns so
-	// every buffer carries the same (whole) frame count.
-	uint32 remainder = samplingRate % divisor;
-	uint32 cadencePeriod = 1;
-	if (remainder != 0) {
-		uint32 a = samplingRate, b = divisor;
-		while (b != 0) {
-			uint32 t = a % b;
-			a = b;
-			b = t;
-		}
-		cadencePeriod = divisor / a;
-	}
-	fExtraFramePeriod = remainder != 0 ? cadencePeriod : 0;
+	fExtraFramePeriod = samplingRate % divisor != 0 ? cadencePeriod : 0;
 
 	// Restart the rate estimate whenever the format/rate changes, seeding it at
 	// the nominal rate. A capture feedback source then starts the playback
@@ -558,67 +686,10 @@ Stream::_SetupBuffers()
 		if (fBufferCount > kMaxHighSpeedBuffers)
 			fBufferCount = kMaxHighSpeedBuffers;
 
-		// A buffer must span whole cadence periods (same whole audio-frame
-		// count per buffer) AND whole frame-list frames (packetsPerFrame
-		// packets per frame): a buffer ending mid-frame leaves the rest of
-		// that frame's microframes empty - a repeating hole in the stream.
-		// Round to the least common multiple of both. At one packet per frame
-		// the frame constraint is vacuous and only the cadence period binds.
-		uint32 packetAlign = cadencePeriod;
-		while (packetAlign % packetsPerFrame != 0)
-			packetAlign += cadencePeriod;
-
-		uint32 frames = fRequestedFrames != 0 ? fRequestedFrames
-			: kSamplesBufferSize;
-		if (frames > kMaxRequestFrames)
-			frames = kMaxRequestFrames;
-		size_t packets = (size_t)frames * divisor / samplingRate;
-		packets -= packets % packetAlign;
-		if (packets < packetAlign)
-			packets = packetAlign;
-		if (packets > kMaxPacketsPerBuffer)
-			packets = kMaxPacketsPerBuffer - kMaxPacketsPerBuffer
-				% packetAlign;
-
-		// Keep the whole in-flight window inside the host controller's
-		// isochronous horizon (see kMaxHighSpeedScheduleFrames): each frame
-		// carries packetsPerFrame packets, so a longer service interval means
-		// fewer, larger packets spanning the same wall-clock window.
-		size_t packetCap = kMaxHighSpeedScheduleFrames * packetsPerFrame
-			/ fBufferCount;
-		packetCap -= packetCap % packetAlign;
-		if (packetCap >= packetAlign && packets > packetCap)
-			packets = packetCap;
-
-		// Keep a capture transfer inside the single block the USB stack can
-		// allocate (kMaxIsochronousTransferSize). Capture receives at full
-		// wMaxPacketSize stride, so its transfer is packets * fMaxPacketSize --
-		// NOT packets * packetSize, which is what every other bound here is
-		// reasoning about. A device with a large wMaxPacketSize and a 125 us
-		// service interval blows the limit while carrying very little audio,
-		// and before this cap existed that failed every start forever.
-		// Playback stages its real byte count, so it is left alone.
-		if (fIsInput && fMaxPacketSize > 0) {
-			size_t allocCap = kMaxIsochronousTransferSize / fMaxPacketSize;
-			allocCap -= allocCap % packetAlign;
-			if (allocCap < packetAlign) {
-				// One aligned group of packets already exceeds the limit;
-				// nothing this stream can ask for will ever be satisfied.
-				TRACE(ERR, "Capture packet stride %u x %lu exceeds the USB "
-					"stack's %lu-byte transfer limit.\n", fMaxPacketSize,
-					(unsigned long)packetAlign,
-					(unsigned long)kMaxIsochronousTransferSize);
-				return B_BAD_VALUE;
-			}
-			if (packets > allocCap)
-				packets = allocCap;
-		}
-
-		if (packets == 0 || packets > kMaxPacketsPerBuffer) {
-			TRACE(ERR, "No usable packet alignment (period %lu).\n",
-				cadencePeriod);
+		size_t packets = _HighSpeedPackets(fRequestedFrames, samplingRate,
+			packetsPerFrame, divisor, cadencePeriod, fBufferCount, true);
+		if (packets == 0)
 			return B_BAD_VALUE;
-		}
 
 		fPacketsPerBuffer = packets;
 		fDescriptorsCount = fPacketsPerBuffer * fBufferCount;

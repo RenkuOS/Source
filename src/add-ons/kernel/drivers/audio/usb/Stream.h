@@ -55,6 +55,8 @@ public:
 			bool			SupportsRateId(uint32 rateId);
 
 			status_t		GetBuffers(multi_buffer_list* List);
+			// B_MULTI_GET_BUFFER_FRAMES: what a request would give.
+			uint32			BufferFramesFor(uint32 requestFrames) const;
 
 			status_t		OnSetConfiguration(usb_device device,
 							const usb_configuration_info* config);
@@ -439,6 +441,13 @@ private:
 			status_t		_SetDeviceSamplingRate();
 			status_t		_ResolveEndpoints(usb_interface_info* interface);
 			status_t		_ArmClockAndActivate();
+			void			_PacketGeometry(uint32 samplingRate,
+								uint32* packetsPerFrame, uint32* divisor,
+								uint32* cadencePeriod) const;
+			size_t			_HighSpeedPackets(uint32 requestFrames,
+								uint32 samplingRate, uint32 packetsPerFrame,
+								uint32 divisor, uint32 cadencePeriod,
+								uint32 bufferCount, bool log) const;
 			status_t		_SetupBuffers();
 			// staleSlot: the media server has not refilled this buffer, so
 			// its contents are the previous rotation's audio. Silence goes on
