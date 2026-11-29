@@ -16,6 +16,14 @@ class MixerOutput;
 
 #define MAX_INPUT_SETTINGS	50
 
+// What a one-channel output plays: the stereo pair's left
+// channel, its right channel, or their average.
+enum {
+	MONO_OUTPUT_SUM = 0,
+	MONO_OUTPUT_LEFT = 1,
+	MONO_OUTPUT_RIGHT = 2
+};
+
 class MixerSettings {
 	public:
 										MixerSettings();
@@ -46,6 +54,9 @@ class MixerSettings {
 
 		bool							RefuseInputFormatChange();
 		void							SetRefuseInputFormatChange(bool yesno);
+
+		int								MonoOutputSource();
+		void							SetMonoOutputSource(int value);
 
 		void							SaveConnectionSettings(MixerInput *input);
 		void							LoadConnectionSettings(MixerInput *input);
@@ -83,6 +94,8 @@ class MixerSettings {
 		};
 	
 		volatile settings				fSettings;
+		// Saved on its own, as the settings struct's size is checked.
+		volatile int					fMonoOutputSource;
 
 		BMessage						fOutputSetting;
 		BMessage						fInputSetting[MAX_INPUT_SETTINGS];
