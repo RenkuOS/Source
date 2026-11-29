@@ -8,6 +8,15 @@
 // descriptor, sharing the card's radeon_gpu (the carve-out allocator).
 // Everything a client allocated is released in its free hook, which Haiku
 // also runs when the owning team dies.
+//
+// Locking order, outer to inner:
+//	radeon_client::lock	the client's buffer objects, VA mappings, GpuVm and
+//						its allocation table (changes; see radeon_gpu::lock)
+//	radeon_engine::lock	the engine and every GpuVm (lock_engine(), which
+//						takes gLock only briefly, before it)
+//	radeon_gpu::lock	the carve-out allocator and the counters
+// gpu->lock is never held while taking another lock or calling into the VM
+// (areas are created and deleted with at most the client's lock held).
 
 
 #include "render_node.h"
@@ -21,6 +30,7 @@
 #include <kernel.h>
 #include <kernel/lock.h>
 #include <team.h>
+#include <vm/vm.h>
 
 #include <radeon_gpu.h>
 
@@ -78,14 +88,127 @@ struct radeon_engine {
 };
 
 
+// A buffer object (radeon_gpu.h). VRAM: [offset, offset + size) of the
+// carve-out, from the allocator. GTT: a fully locked kernel area, zeroed by
+// the VM, whose physical runs the GPU maps.
+struct radeon_bo {
+	uint32			handle;
+	uint32			domain;			// RADEON_GPU_DOMAIN_*
+	uint64			size;
+	uint64			offset;			// VRAM: into the carve-out
+	area_id			kernelArea;		// GTT: the pages, else -1
+	physical_entry*	runs;			// GTT: their physical runs
+	uint32			runCount;
+	uint32			mappings;		// VA mappings of this BO
+	area_id			teamArea;		// RADEON_GPU_BO_MAP_CPU's, or -1
+	void*			teamAddress;
+};
+
+
+// [va, va + size) of the client's address space maps [offset, offset +
+// size) of BO `handle`.
+struct radeon_va_mapping {
+	uint64			va;
+	uint64			size;
+	uint64			offset;
+	uint32			handle;
+	uint32			flags;			// RADEON_GPU_VA_*
+};
+
+
+// The most VA mappings a client may have, which bounds the sorted array
+// (inserting is a memmove).
+static const uint32 kMaxMappings = 16384;
+
+
+class ClientVmAllocator;
+
+
 struct radeon_client {
 	radeon_info*	info;
 	radeon_gpu*		gpu;
 	team_id			team;
+	mutex			lock;
+		// see the top of the file
 	uint32			nextHandle;
 	radeon_allocation* allocations;
+		// changed with lock and gpu->lock held, read with either
 	uint32			allocationCount;
 	uint32			allocationCapacity;
+	radeon_bo*		bos;
+	uint32			boCount;
+	uint32			boCapacity;
+	uint64			gttBytes;
+		// of its GTT BOs, at most RADEON_GPU_GTT_MAX_BYTES
+	radeon_va_mapping* mappings;
+		// sorted by va, none overlapping
+	uint32			mappingCount;
+	uint32			mappingCapacity;
+	gfx8::GpuVm*	vm;
+		// made on the first RADEON_GPU_VA_MAP, bound to vmid; used with the
+		// engine lock held
+	ClientVmAllocator* vmAllocator;
+	uint32			vmid;
+};
+
+
+/*!	The client's page directory and tables, from the carve-out allocator.
+	Locks the gpu itself: GpuVm calls it with the engine lock held.
+*/
+class ClientVmAllocator : public gfx8::GpuVm::Allocator {
+public:
+	ClientVmAllocator(radeon_gpu* gpu, uint8* frameBuffer)
+		:
+		fGpu(gpu),
+		fFrameBuffer(frameBuffer),
+		fBytes(0)
+	{
+	}
+
+	virtual status_t Allocate(size_t size, size_t alignment,
+		gfx8::GpuVm::Memory& memory)
+	{
+		uint64 rounded = (size + VramAllocator::kPageSize - 1)
+			& ~(uint64)(VramAllocator::kPageSize - 1);
+		if (alignment < VramAllocator::kPageSize)
+			alignment = VramAllocator::kPageSize;
+
+		uint64 offset;
+		mutex_lock(&fGpu->lock);
+		status_t status = fGpu->allocator.Allocate(rounded, alignment, offset);
+		mutex_unlock(&fGpu->lock);
+		if (status != B_OK)
+			return status;
+
+		memory.cpu = fFrameBuffer + offset;
+		memory.mc = fGpu->vramGpuBase + offset;
+		memory.size = rounded;
+		fBytes += rounded;
+		return B_OK;
+	}
+
+	virtual void Free(const gfx8::GpuVm::Memory& memory)
+	{
+		mutex_lock(&fGpu->lock);
+		status_t status = fGpu->allocator.Free(memory.mc - fGpu->vramGpuBase,
+			memory.size);
+		mutex_unlock(&fGpu->lock);
+		if (status != B_OK) {
+			LOG("allocator refused to free page table at MC %#" B_PRIx64
+				" (%s)\n", memory.mc, strerror(status));
+		}
+		fBytes -= memory.size;
+	}
+
+	uint64 Bytes() const
+	{
+		return fBytes;
+	}
+
+private:
+	radeon_gpu*		fGpu;
+	uint8*			fFrameBuffer;
+	uint64			fBytes;
 };
 
 
@@ -218,10 +341,9 @@ radeon_gpu_destroy(radeon_info& info)
 }
 
 
-//	#pragma mark - client allocations (gpu->lock held)
+//	#pragma mark - client allocations (client->lock and gpu->lock held)
 
 
-#ifdef RADEON_GPU_DEBUG_IOCTLS
 static int32
 find_allocation(const radeon_client* client, uint32 handle)
 {
@@ -231,39 +353,58 @@ find_allocation(const radeon_client* client, uint32 handle)
 	}
 	return -1;
 }
-#endif
 
 
-#ifdef RADEON_GPU_DEBUG_IOCTLS
+static int32
+find_bo(const radeon_client* client, uint32 handle)
+{
+	for (uint32 i = 0; i < client->boCount; i++) {
+		if (client->bos[i].handle == handle)
+			return i;
+	}
+	return -1;
+}
+
+
+/*!	Debug allocations and BOs share the handles. Called with client->lock
+	held.
+*/
 static uint32
 next_handle(radeon_client* client)
 {
 	uint32 handle;
 	do {
 		handle = client->nextHandle++;
-	} while (handle == 0 || find_allocation(client, handle) >= 0);
+	} while (handle == 0 || find_allocation(client, handle) >= 0
+		|| find_bo(client, handle) >= 0);
 	return handle;
 }
-#endif
+
+
+template<typename Type>
+static status_t
+reserve_slot(Type*& array, uint32 count, uint32& capacity)
+{
+	if (count < capacity)
+		return B_OK;
+
+	uint32 newCapacity = capacity == 0 ? 16 : capacity * 2;
+	Type* newArray = (Type*)realloc(array, newCapacity * sizeof(Type));
+	if (newArray == NULL)
+		return B_NO_MEMORY;
+
+	array = newArray;
+	capacity = newCapacity;
+	return B_OK;
+}
 
 
 #ifdef RADEON_GPU_DEBUG_IOCTLS
 static status_t
 reserve_allocation_slot(radeon_client* client)
 {
-	if (client->allocationCount < client->allocationCapacity)
-		return B_OK;
-
-	uint32 capacity = client->allocationCapacity == 0
-		? 16 : client->allocationCapacity * 2;
-	radeon_allocation* allocations = (radeon_allocation*)realloc(
-		client->allocations, capacity * sizeof(radeon_allocation));
-	if (allocations == NULL)
-		return B_NO_MEMORY;
-
-	client->allocations = allocations;
-	client->allocationCapacity = capacity;
-	return B_OK;
+	return reserve_slot(client->allocations, client->allocationCount,
+		client->allocationCapacity);
 }
 #endif
 
@@ -306,171 +447,6 @@ check_user_buffer(void* buffer, size_t length, size_t expected)
 	if (buffer == NULL || !IS_USER_ADDRESS(buffer)
 		|| !IS_USER_ADDRESS((addr_t)buffer + length - 1)
 		|| (addr_t)buffer + length < (addr_t)buffer)
-		return B_BAD_ADDRESS;
-	return B_OK;
-}
-
-
-static status_t
-get_info(radeon_client* client, void* buffer, size_t length)
-{
-	status_t status = check_user_buffer(buffer, length,
-		sizeof(radeon_gpu_info));
-	if (status != B_OK)
-		return status;
-
-	radeon_gpu* gpu = client->gpu;
-	radeon_gpu_info info;
-	memset(&info, 0, sizeof(info));
-	info.version = RADEON_GPU_IOCTL_VERSION;
-	info.pci_device_id = client->info->pciID;
-	info.vram_size = gpu->vramSize;
-	info.vram_gpu_base = gpu->vramGpuBase;
-	info.managed_offset = RADEON_GPU_RESERVED_BYTES;
-	info.managed_size = gpu->allocator.Size();
-		// both fixed for the life of the gpu, no lock needed
-
-	if (user_memcpy(buffer, &info, sizeof(info)) != B_OK)
-		return B_BAD_ADDRESS;
-	return B_OK;
-}
-
-
-#ifdef RADEON_GPU_DEBUG_IOCTLS
-
-
-static status_t
-debug_alloc(radeon_client* client, void* buffer, size_t length)
-{
-	status_t status = check_user_buffer(buffer, length,
-		sizeof(radeon_gpu_debug_alloc));
-	if (status != B_OK)
-		return status;
-
-	radeon_gpu_debug_alloc request;
-	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
-		return B_BAD_ADDRESS;
-
-	radeon_gpu* gpu = client->gpu;
-	uint64 managedSize = gpu->allocator.Size();
-	if (request.size == 0 || request.size > managedSize)
-		return B_BAD_VALUE;
-	if (request.alignment != 0
-		&& ((request.alignment & (request.alignment - 1)) != 0
-			|| request.alignment > managedSize
-			|| request.alignment > kMaxAlignment))
-		return B_BAD_VALUE;
-
-	// The mode may have changed since the allocator was set up.
-	uint64 displayEnd = display_end(*client->info);
-	if (displayEnd > RADEON_GPU_RESERVED_BYTES) {
-		LOG("team %" B_PRId32 ": alloc refused, the display now uses %"
-			B_PRIu64 " bytes of the carve-out\n", client->team, displayEnd);
-		return B_NOT_ALLOWED;
-	}
-
-	uint64 size = (request.size + VramAllocator::kPageSize - 1)
-		& ~(uint64)(VramAllocator::kPageSize - 1);
-	uint64 offset = 0;
-	uint32 handle = 0;
-
-	mutex_lock(&gpu->lock);
-
-	status = reserve_allocation_slot(client);
-	if (status == B_OK)
-		status = gpu->allocator.Allocate(size, request.alignment, offset);
-	if (status == B_OK) {
-		handle = next_handle(client);
-		radeon_allocation& allocation
-			= client->allocations[client->allocationCount++];
-		allocation.offset = offset;
-		allocation.size = size;
-		allocation.handle = handle;
-		gpu->allocations++;
-	}
-	uint64 freePages = gpu->allocator.FreeBytes() / VramAllocator::kPageSize;
-
-	mutex_unlock(&gpu->lock);
-
-	if (status != B_OK) {
-		LOG("team %" B_PRId32 ": alloc size %#" B_PRIx64 " alignment %#"
-			B_PRIx64 " failed: %s, %" B_PRIu64 " pages free\n", client->team,
-			size, request.alignment, strerror(status), freePages);
-		return status;
-	}
-
-	LOG("team %" B_PRId32 ": alloc handle %" B_PRIu32 " offset %#" B_PRIx64
-		" size %#" B_PRIx64 ", %" B_PRIu64 " pages free\n", client->team,
-		handle, offset, size, freePages);
-
-	request.handle = handle;
-	request._reserved = 0;
-	request.offset = offset;
-	request.gpu_address = gpu->vramGpuBase + offset;
-
-	if (user_memcpy(buffer, &request, sizeof(request)) != B_OK) {
-		// The caller can't learn the handle, so take it back.
-		mutex_lock(&gpu->lock);
-		int32 index = find_allocation(client, handle);
-		if (index >= 0)
-			free_allocation(client, index, " (bad address)");
-		mutex_unlock(&gpu->lock);
-		return B_BAD_ADDRESS;
-	}
-
-	return B_OK;
-}
-
-
-static status_t
-debug_free(radeon_client* client, void* buffer, size_t length)
-{
-	status_t status = check_user_buffer(buffer, length,
-		sizeof(radeon_gpu_debug_free));
-	if (status != B_OK)
-		return status;
-
-	radeon_gpu_debug_free request;
-	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
-		return B_BAD_ADDRESS;
-	if (request.handle == 0)
-		return B_BAD_VALUE;
-
-	radeon_gpu* gpu = client->gpu;
-	mutex_lock(&gpu->lock);
-
-	int32 index = find_allocation(client, request.handle);
-	if (index >= 0)
-		free_allocation(client, index, "");
-
-	mutex_unlock(&gpu->lock);
-
-	return index >= 0 ? B_OK : B_BAD_VALUE;
-}
-
-
-static status_t
-debug_stats(radeon_client* client, void* buffer, size_t length)
-{
-	status_t status = check_user_buffer(buffer, length,
-		sizeof(radeon_gpu_debug_stats));
-	if (status != B_OK)
-		return status;
-
-	radeon_gpu* gpu = client->gpu;
-	radeon_gpu_debug_stats stats;
-	memset(&stats, 0, sizeof(stats));
-
-	mutex_lock(&gpu->lock);
-	stats.managed_size = gpu->allocator.Size();
-	stats.free_bytes = gpu->allocator.FreeBytes();
-	stats.largest_free = gpu->allocator.LargestFree();
-	stats.allocations = gpu->allocations;
-	stats.client_allocations = client->allocationCount;
-	mutex_unlock(&gpu->lock);
-	stats.clients = atomic_get(&gpu->clients);
-
-	if (user_memcpy(buffer, &stats, sizeof(stats)) != B_OK)
 		return B_BAD_ADDRESS;
 	return B_OK;
 }
@@ -526,6 +502,807 @@ lock_engine(radeon_client* client, radeon_engine*& _engine)
 	}
 
 	_engine = engine;
+	return B_OK;
+}
+
+
+//	#pragma mark - buffer objects and VA mappings (client->lock held)
+
+
+/*!	Index of the first mapping at or above `va`. */
+static uint32
+lower_mapping(const radeon_client* client, uint64 va)
+{
+	uint32 low = 0;
+	uint32 high = client->mappingCount;
+	while (low < high) {
+		uint32 middle = (low + high) / 2;
+		if (client->mappings[middle].va < va)
+			low = middle + 1;
+		else
+			high = middle;
+	}
+	return low;
+}
+
+
+#ifdef RADEON_GPU_DEBUG_IOCTLS
+/*!	Index of the mapping that contains `va`, or -1. */
+static int32
+find_mapping_at(const radeon_client* client, uint64 va)
+{
+	uint32 index = lower_mapping(client, va);
+	if (index < client->mappingCount && client->mappings[index].va == va)
+		return index;
+	if (index == 0)
+		return -1;
+	const radeon_va_mapping& mapping = client->mappings[index - 1];
+	return va - mapping.va < mapping.size ? (int32)index - 1 : -1;
+}
+#endif
+
+
+#ifdef RADEON_GPU_DEBUG_IOCTLS
+/*!	Whether all of [va, va + size) is mapped, with `flag` in every mapping
+	it crosses.
+*/
+static bool
+range_mapped(const radeon_client* client, uint64 va, uint64 size,
+	uint32 flag)
+{
+	if (size == 0 || va + size < va)
+		return false;
+	uint64 end = va + size;
+
+	int32 index = find_mapping_at(client, va);
+	while (index >= 0) {
+		const radeon_va_mapping& mapping = client->mappings[index];
+		if ((mapping.flags & flag) == 0)
+			return false;
+		uint64 mappingEnd = mapping.va + mapping.size;
+		if (mappingEnd >= end)
+			return true;
+		index++;
+		if ((uint32)index >= client->mappingCount
+			|| client->mappings[index].va != mappingEnd)
+			return false;
+	}
+	return false;
+}
+#endif
+
+
+static void
+remove_mapping(radeon_client* client, uint32 index)
+{
+	int32 bo = find_bo(client, client->mappings[index].handle);
+	if (bo >= 0)
+		client->bos[bo].mappings--;
+
+	memmove(&client->mappings[index], &client->mappings[index + 1],
+		(client->mappingCount - index - 1) * sizeof(radeon_va_mapping));
+	client->mappingCount--;
+}
+
+
+/*!	Writes the PTEs of [va, va + size) for [offset, offset + size) of `bo`.
+	Engine lock held. On failure, the caller unmaps the whole range.
+*/
+static status_t
+map_bo_range(radeon_client* client, const radeon_bo& bo, uint64 va,
+	uint64 offset, uint64 size, uint32 vaFlags)
+{
+	uint32 flags = 0;
+	if ((vaFlags & RADEON_GPU_VA_READ) != 0)
+		flags |= gfx8::GpuVm::kReadable;
+	if ((vaFlags & RADEON_GPU_VA_WRITE) != 0)
+		flags |= gfx8::GpuVm::kWriteable;
+	if ((vaFlags & RADEON_GPU_VA_EXECUTE) != 0)
+		flags |= gfx8::GpuVm::kExecutable;
+
+	if (bo.domain == RADEON_GPU_DOMAIN_VRAM) {
+		return client->vm->Map(va, bo.offset + offset, size,
+			flags | gfx8::GpuVm::kVram);
+	}
+
+	// GTT: the physical runs that [offset, offset + size) crosses.
+	flags |= gfx8::GpuVm::kSystem | gfx8::GpuVm::kSnooped;
+	uint64 runStart = 0;
+	for (uint32 i = 0; i < bo.runCount && size > 0; i++) {
+		uint64 runSize = bo.runs[i].size;
+		if (offset >= runStart + runSize) {
+			runStart += runSize;
+			continue;
+		}
+		uint64 skip = offset - runStart;
+		uint64 chunk = min_c(runSize - skip, size);
+		status_t status = client->vm->Map(va,
+			bo.runs[i].address + skip, chunk, flags);
+		if (status != B_OK)
+			return status;
+		va += chunk;
+		offset += chunk;
+		size -= chunk;
+		runStart += runSize;
+	}
+	return size == 0 ? B_OK : B_BAD_DATA;
+}
+
+
+/*!	Removes every VA mapping of BO `handle` from the GPU and the table.
+	Can only fail if the engine object is missing, which it is not while
+	the client has a GpuVm (and without one there are no mappings).
+*/
+static status_t
+unmap_bo(radeon_client* client, radeon_bo& bo)
+{
+	if (bo.mappings == 0)
+		return B_OK;
+	if (client->vm == NULL)
+		return B_ERROR;
+
+	radeon_engine* engine;
+	status_t status = lock_engine(client, engine);
+	if (status != B_OK)
+		return status;
+
+	for (int32 i = client->mappingCount - 1; i >= 0; i--) {
+		radeon_va_mapping& mapping = client->mappings[i];
+		if (mapping.handle != bo.handle)
+			continue;
+		client->vm->Unmap(mapping.va, mapping.size);
+		remove_mapping(client, i);
+	}
+	engine->engine->FlushVm(client->vmid);
+
+	mutex_unlock(&engine->lock);
+	return B_OK;
+}
+
+
+/*!	Deletes the BO's area in the client's team, if it still exists there
+	(the team may be gone, or have exec()ed, taking its areas with it).
+*/
+static void
+unmap_bo_cpu(radeon_client* client, radeon_bo& bo)
+{
+	if (bo.teamArea < 0)
+		return;
+	vm_delete_area(client->team, bo.teamArea, true);
+	bo.teamArea = -1;
+	bo.teamAddress = NULL;
+}
+
+
+/*!	Frees a BO that has no VA mappings left. */
+static void
+free_bo(radeon_client* client, uint32 index)
+{
+	radeon_gpu* gpu = client->gpu;
+	radeon_bo bo = client->bos[index];
+
+	unmap_bo_cpu(client, bo);
+
+	if (bo.domain == RADEON_GPU_DOMAIN_VRAM) {
+		mutex_lock(&gpu->lock);
+		status_t status = gpu->allocator.Free(bo.offset, bo.size);
+		gpu->allocations--;
+		mutex_unlock(&gpu->lock);
+		if (status != B_OK) {
+			LOG("team %" B_PRId32 ": allocator refused to free BO %" B_PRIu32
+				" (%s)\n", client->team, bo.handle, strerror(status));
+		}
+	} else {
+		delete_area(bo.kernelArea);
+		free(bo.runs);
+		client->gttBytes -= bo.size;
+	}
+
+	client->bos[index] = client->bos[--client->boCount];
+}
+
+
+/*!	Locks system pages for a GTT BO (zeroed: the VM clears the pages of a
+	new area) and collects their physical runs.
+*/
+static status_t
+create_gtt_memory(radeon_bo& bo)
+{
+	void* address;
+	area_id area = create_area("radeon_hd gtt bo", &address,
+		B_ANY_KERNEL_ADDRESS, bo.size, B_FULL_LOCK,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+	if (area < 0)
+		return area;
+
+	uint32 count = bo.size / B_PAGE_SIZE;
+	physical_entry* runs = (physical_entry*)malloc(
+		count * sizeof(physical_entry));
+	if (runs == NULL) {
+		delete_area(area);
+		return B_NO_MEMORY;
+	}
+
+	status_t status = get_memory_map_etc(B_CURRENT_TEAM, address, bo.size,
+		runs, &count);
+	if (status != B_OK) {
+		free(runs);
+		delete_area(area);
+		return status;
+	}
+
+	physical_entry* shrunk = (physical_entry*)realloc(runs,
+		count * sizeof(physical_entry));
+	if (shrunk != NULL)
+		runs = shrunk;
+
+	bo.kernelArea = area;
+	bo.runs = runs;
+	bo.runCount = count;
+	return B_OK;
+}
+
+
+/*!	Makes the client's address space and binds it to a VMID. Engine lock
+	held.
+*/
+static status_t
+create_client_vm(radeon_client* client, gfx8::Engine* engine)
+{
+	ClientVmAllocator* allocator = new(std::nothrow) ClientVmAllocator(
+		client->gpu, client->info->shared_info->frame_buffer);
+	if (allocator == NULL)
+		return B_NO_MEMORY;
+
+	gfx8::GpuVm* vm = new(std::nothrow) gfx8::GpuVm(engine->GetGpu(),
+		*allocator, engine->VramSize());
+	if (vm == NULL) {
+		delete allocator;
+		return B_NO_MEMORY;
+	}
+
+	uint32 vmid = 0;
+	status_t status = vm->Init(gfx8::Engine::VaSize());
+	if (status == B_OK)
+		status = engine->BindVm(*vm, vmid);
+	if (status != B_OK) {
+		LOG("team %" B_PRId32 ": no GPU address space: %s, %" B_PRIu32
+			" VMIDs free\n", client->team, strerror(status),
+			engine->FreeVmids());
+		delete vm;
+		delete allocator;
+		return status;
+	}
+
+	client->vm = vm;
+	client->vmAllocator = allocator;
+	client->vmid = vmid;
+	return B_OK;
+}
+
+
+static status_t
+get_info(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_info));
+	if (status != B_OK)
+		return status;
+
+	radeon_gpu* gpu = client->gpu;
+	radeon_gpu_info info;
+	memset(&info, 0, sizeof(info));
+	info.version = RADEON_GPU_IOCTL_VERSION;
+	info.pci_device_id = client->info->pciID;
+	info.vram_size = gpu->vramSize;
+	info.vram_gpu_base = gpu->vramGpuBase;
+	info.managed_offset = RADEON_GPU_RESERVED_BYTES;
+	info.managed_size = gpu->allocator.Size();
+		// both fixed for the life of the gpu, no lock needed
+	info.va_start = gfx8::Engine::kClientVaStart;
+	info.va_end = gfx8::Engine::kClientVaEnd;
+
+	// Without the engine object (nothing has used it yet), every client
+	// VMID is free; this does not create it.
+	info.vmids_free = 16 - gfx8::Engine::kFirstClientVmid;
+	mutex_lock(&gLock);
+	radeon_engine* engine = client->info->engine;
+	mutex_unlock(&gLock);
+	if (engine != NULL) {
+		// The radeon_engine lives until the driver is unloaded.
+		mutex_lock(&engine->lock);
+		if (engine->engine != NULL)
+			info.vmids_free = engine->engine->FreeVmids();
+		mutex_unlock(&engine->lock);
+	}
+
+	if (user_memcpy(buffer, &info, sizeof(info)) != B_OK)
+		return B_BAD_ADDRESS;
+	return B_OK;
+}
+
+
+static status_t
+bo_create(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_bo_create));
+	if (status != B_OK)
+		return status;
+
+	radeon_gpu_bo_create request;
+	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	if (request.flags != 0
+		|| (request.domain != RADEON_GPU_DOMAIN_VRAM
+			&& request.domain != RADEON_GPU_DOMAIN_GTT)
+		|| request.size == 0 || request.size > RADEON_GPU_BO_MAX_SIZE)
+		return B_BAD_VALUE;
+	if (request.alignment != 0
+		&& ((request.alignment & (request.alignment - 1)) != 0
+			|| request.alignment > kMaxAlignment))
+		return B_BAD_VALUE;
+
+	radeon_gpu* gpu = client->gpu;
+	if (request.domain == RADEON_GPU_DOMAIN_VRAM) {
+		// The mode may have changed since the allocator was set up.
+		uint64 displayEnd = display_end(*client->info);
+		if (displayEnd > RADEON_GPU_RESERVED_BYTES) {
+			LOG("team %" B_PRId32 ": BO refused, the display now uses %"
+				B_PRIu64 " bytes of the carve-out\n", client->team,
+				displayEnd);
+			return B_NOT_ALLOWED;
+		}
+	}
+
+	radeon_bo bo;
+	memset(&bo, 0, sizeof(bo));
+	bo.domain = request.domain;
+	bo.size = (request.size + VramAllocator::kPageSize - 1)
+		& ~(uint64)(VramAllocator::kPageSize - 1);
+	bo.kernelArea = -1;
+	bo.teamArea = -1;
+
+	mutex_lock(&client->lock);
+
+	status = reserve_slot(client->bos, client->boCount, client->boCapacity);
+	if (status == B_OK) {
+		if (bo.domain == RADEON_GPU_DOMAIN_VRAM) {
+			mutex_lock(&gpu->lock);
+			status = gpu->allocator.Allocate(bo.size, request.alignment,
+				bo.offset);
+			if (status == B_OK)
+				gpu->allocations++;
+			mutex_unlock(&gpu->lock);
+			if (status == B_OK) {
+				memset(client->info->shared_info->frame_buffer + bo.offset, 0,
+					bo.size);
+			}
+		} else if (client->gttBytes + bo.size > RADEON_GPU_GTT_MAX_BYTES)
+			status = B_NO_MEMORY;
+		else {
+			status = create_gtt_memory(bo);
+			if (status == B_OK)
+				client->gttBytes += bo.size;
+		}
+	}
+	if (status == B_OK) {
+		bo.handle = next_handle(client);
+		client->bos[client->boCount++] = bo;
+	}
+
+	mutex_unlock(&client->lock);
+
+	if (status != B_OK) {
+		LOG("team %" B_PRId32 ": %s BO of %#" B_PRIx64 " bytes failed: %s\n",
+			client->team,
+			bo.domain == RADEON_GPU_DOMAIN_VRAM ? "VRAM" : "GTT", bo.size,
+			strerror(status));
+		return status;
+	}
+
+	request.handle = bo.handle;
+	request._reserved = 0;
+	request.allocated_size = bo.size;
+	if (user_memcpy(buffer, &request, sizeof(request)) != B_OK) {
+		// The caller can't learn the handle, so take it back.
+		mutex_lock(&client->lock);
+		int32 index = find_bo(client, bo.handle);
+		if (index >= 0)
+			free_bo(client, index);
+		mutex_unlock(&client->lock);
+		return B_BAD_ADDRESS;
+	}
+
+	return B_OK;
+}
+
+
+static status_t
+bo_free(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_bo_free));
+	if (status != B_OK)
+		return status;
+
+	radeon_gpu_bo_free request;
+	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (request.handle == 0)
+		return B_BAD_VALUE;
+
+	mutex_lock(&client->lock);
+
+	int32 index = find_bo(client, request.handle);
+	if (index < 0)
+		status = B_BAD_VALUE;
+	else
+		status = unmap_bo(client, client->bos[index]);
+	if (status == B_OK)
+		free_bo(client, index);
+
+	mutex_unlock(&client->lock);
+	return status;
+}
+
+
+static status_t
+bo_map_cpu(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_bo_map_cpu));
+	if (status != B_OK)
+		return status;
+
+	radeon_gpu_bo_map_cpu request;
+	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (request.handle == 0)
+		return B_BAD_VALUE;
+
+	mutex_lock(&client->lock);
+
+	int32 index = find_bo(client, request.handle);
+	if (index < 0) {
+		mutex_unlock(&client->lock);
+		return B_BAD_VALUE;
+	}
+	radeon_bo& bo = client->bos[index];
+
+	if (bo.teamArea >= 0) {
+		// Still there? An exec() deletes the team's areas.
+		area_info areaInfo;
+		if (get_area_info(bo.teamArea, &areaInfo) != B_OK
+			|| areaInfo.team != client->team
+			|| areaInfo.address != bo.teamAddress) {
+			bo.teamArea = -1;
+			bo.teamAddress = NULL;
+		}
+	}
+
+	if (bo.teamArea < 0) {
+		// The area is created in the calling team (the client's: see
+		// render_ioctl()) by the kernel, B_KERNEL_AREA so that the team
+		// cannot delete, resize, clone or reprotect it, and not cloneable
+		// by other teams. VRAM: the frame buffer BAR, write-combined like
+		// the kernel's mapping of it. GTT: a clone of the kernel area,
+		// sharing its locked pages (kernel = true, so the source needn't
+		// be B_CLONEABLE_AREA).
+		void* address = NULL;
+		uint32 protection = B_READ_AREA | B_WRITE_AREA | B_KERNEL_AREA;
+		area_id area;
+		if (bo.domain == RADEON_GPU_DOMAIN_VRAM) {
+			// B_SHARED_AREA (as vm_clone_area() sets for GTT): fork() then
+			// shares the device cache instead of making the parent's
+			// mapping copy-on-write, which has no pages to copy; the
+			// child's copy has no PTEs and faults if touched.
+			area = vm_map_physical_memory(client->team, "radeon_hd bo",
+				&address, B_RANDOMIZED_ANY_ADDRESS | B_WRITE_COMBINING_MEMORY,
+				bo.size, protection | B_SHARED_AREA,
+				client->info->shared_info->frame_buffer_phys + bo.offset,
+				false);
+		} else {
+			area = vm_clone_area(client->team, "radeon_hd bo", &address,
+				B_RANDOMIZED_ANY_ADDRESS, protection, REGION_NO_PRIVATE_MAP,
+				bo.kernelArea, true);
+		}
+		if (area < 0) {
+			mutex_unlock(&client->lock);
+			LOG("team %" B_PRId32 ": cannot map BO %" B_PRIu32 " for the "
+				"CPU: %s\n", client->team, bo.handle, strerror(area));
+			return area;
+		}
+		bo.teamArea = area;
+		bo.teamAddress = address;
+	}
+
+	request.area = bo.teamArea;
+	request.address = (addr_t)bo.teamAddress;
+	request.size = bo.size;
+
+	mutex_unlock(&client->lock);
+
+	if (user_memcpy(buffer, &request, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+	return B_OK;
+}
+
+
+static status_t
+va_map(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_va_map));
+	if (status != B_OK)
+		return status;
+
+	radeon_gpu_va_map request;
+	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	const uint64 pageMask = VramAllocator::kPageSize - 1;
+	const uint64 vaStart = gfx8::Engine::kClientVaStart;
+	const uint64 vaEnd = gfx8::Engine::kClientVaEnd;
+	if (request.handle == 0
+		|| (request.flags & RADEON_GPU_VA_READ) == 0
+		|| (request.flags & ~(uint32)(RADEON_GPU_VA_READ | RADEON_GPU_VA_WRITE
+			| RADEON_GPU_VA_EXECUTE)) != 0
+		|| ((request.va | request.offset | request.size) & pageMask) != 0
+		|| request.size == 0
+		|| request.va < vaStart || request.va >= vaEnd
+		|| request.size > vaEnd - request.va)
+		return B_BAD_VALUE;
+
+	mutex_lock(&client->lock);
+
+	int32 index = find_bo(client, request.handle);
+	if (index < 0 || request.offset >= client->bos[index].size
+		|| request.size > client->bos[index].size - request.offset) {
+		mutex_unlock(&client->lock);
+		return B_BAD_VALUE;
+	}
+
+	uint32 insert = lower_mapping(client, request.va);
+	if ((insert > 0 && client->mappings[insert - 1].va
+				+ client->mappings[insert - 1].size > request.va)
+		|| (insert < client->mappingCount
+			&& client->mappings[insert].va < request.va + request.size)) {
+		mutex_unlock(&client->lock);
+		return B_BUSY;
+	}
+
+	if (client->mappingCount >= kMaxMappings)
+		status = B_NO_MEMORY;
+	else {
+		status = reserve_slot(client->mappings, client->mappingCount,
+			client->mappingCapacity);
+	}
+
+	radeon_engine* engine = NULL;
+	if (status == B_OK)
+		status = lock_engine(client, engine);
+	if (status != B_OK) {
+		mutex_unlock(&client->lock);
+		return status;
+	}
+
+	if (client->vm == NULL)
+		status = create_client_vm(client, engine->engine);
+	if (status == B_OK) {
+		radeon_bo& bo = client->bos[index];
+		status = map_bo_range(client, bo, request.va, request.offset,
+			request.size, request.flags);
+		if (status != B_OK)
+			client->vm->Unmap(request.va, request.size);
+		engine->engine->FlushVm(client->vmid);
+
+		if (status == B_OK) {
+			memmove(&client->mappings[insert + 1], &client->mappings[insert],
+				(client->mappingCount - insert) * sizeof(radeon_va_mapping));
+			radeon_va_mapping& mapping = client->mappings[insert];
+			mapping.va = request.va;
+			mapping.size = request.size;
+			mapping.offset = request.offset;
+			mapping.handle = request.handle;
+			mapping.flags = request.flags;
+			client->mappingCount++;
+			bo.mappings++;
+		}
+	}
+
+	mutex_unlock(&engine->lock);
+	mutex_unlock(&client->lock);
+
+	if (status != B_OK && status != B_BUSY) {
+		LOG("team %" B_PRId32 ": VA map of BO %" B_PRIu32 " at %#" B_PRIx64
+			" failed: %s\n", client->team, request.handle, request.va,
+			strerror(status));
+	}
+	return status;
+}
+
+
+static status_t
+va_unmap(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_va_unmap));
+	if (status != B_OK)
+		return status;
+
+	radeon_gpu_va_unmap request;
+	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	mutex_lock(&client->lock);
+
+	uint32 index = lower_mapping(client, request.va);
+	if (client->vm == NULL || index >= client->mappingCount
+		|| client->mappings[index].va != request.va
+		|| client->mappings[index].size != request.size) {
+		mutex_unlock(&client->lock);
+		return B_ENTRY_NOT_FOUND;
+	}
+
+	// The engine object exists while the client has a GpuVm.
+	radeon_engine* engine;
+	status = lock_engine(client, engine);
+	if (status == B_OK) {
+		client->vm->Unmap(request.va, request.size);
+		engine->engine->FlushVm(client->vmid);
+		mutex_unlock(&engine->lock);
+		remove_mapping(client, index);
+	}
+
+	mutex_unlock(&client->lock);
+	return status;
+}
+
+
+#ifdef RADEON_GPU_DEBUG_IOCTLS
+
+
+static status_t
+debug_alloc(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_debug_alloc));
+	if (status != B_OK)
+		return status;
+
+	radeon_gpu_debug_alloc request;
+	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	radeon_gpu* gpu = client->gpu;
+	uint64 managedSize = gpu->allocator.Size();
+	if (request.size == 0 || request.size > managedSize)
+		return B_BAD_VALUE;
+	if (request.alignment != 0
+		&& ((request.alignment & (request.alignment - 1)) != 0
+			|| request.alignment > managedSize
+			|| request.alignment > kMaxAlignment))
+		return B_BAD_VALUE;
+
+	// The mode may have changed since the allocator was set up.
+	uint64 displayEnd = display_end(*client->info);
+	if (displayEnd > RADEON_GPU_RESERVED_BYTES) {
+		LOG("team %" B_PRId32 ": alloc refused, the display now uses %"
+			B_PRIu64 " bytes of the carve-out\n", client->team, displayEnd);
+		return B_NOT_ALLOWED;
+	}
+
+	uint64 size = (request.size + VramAllocator::kPageSize - 1)
+		& ~(uint64)(VramAllocator::kPageSize - 1);
+	uint64 offset = 0;
+	uint32 handle = 0;
+
+	mutex_lock(&client->lock);
+	mutex_lock(&gpu->lock);
+
+	status = reserve_allocation_slot(client);
+	if (status == B_OK)
+		status = gpu->allocator.Allocate(size, request.alignment, offset);
+	if (status == B_OK) {
+		handle = next_handle(client);
+		radeon_allocation& allocation
+			= client->allocations[client->allocationCount++];
+		allocation.offset = offset;
+		allocation.size = size;
+		allocation.handle = handle;
+		gpu->allocations++;
+	}
+	uint64 freePages = gpu->allocator.FreeBytes() / VramAllocator::kPageSize;
+
+	mutex_unlock(&gpu->lock);
+	mutex_unlock(&client->lock);
+
+	if (status != B_OK) {
+		LOG("team %" B_PRId32 ": alloc size %#" B_PRIx64 " alignment %#"
+			B_PRIx64 " failed: %s, %" B_PRIu64 " pages free\n", client->team,
+			size, request.alignment, strerror(status), freePages);
+		return status;
+	}
+
+	LOG("team %" B_PRId32 ": alloc handle %" B_PRIu32 " offset %#" B_PRIx64
+		" size %#" B_PRIx64 ", %" B_PRIu64 " pages free\n", client->team,
+		handle, offset, size, freePages);
+
+	request.handle = handle;
+	request._reserved = 0;
+	request.offset = offset;
+	request.gpu_address = gpu->vramGpuBase + offset;
+
+	if (user_memcpy(buffer, &request, sizeof(request)) != B_OK) {
+		// The caller can't learn the handle, so take it back.
+		mutex_lock(&client->lock);
+		mutex_lock(&gpu->lock);
+		int32 index = find_allocation(client, handle);
+		if (index >= 0)
+			free_allocation(client, index, " (bad address)");
+		mutex_unlock(&gpu->lock);
+		mutex_unlock(&client->lock);
+		return B_BAD_ADDRESS;
+	}
+
+	return B_OK;
+}
+
+
+static status_t
+debug_free(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_debug_free));
+	if (status != B_OK)
+		return status;
+
+	radeon_gpu_debug_free request;
+	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (request.handle == 0)
+		return B_BAD_VALUE;
+
+	radeon_gpu* gpu = client->gpu;
+	mutex_lock(&client->lock);
+	mutex_lock(&gpu->lock);
+
+	int32 index = find_allocation(client, request.handle);
+	if (index >= 0)
+		free_allocation(client, index, "");
+
+	mutex_unlock(&gpu->lock);
+	mutex_unlock(&client->lock);
+
+	return index >= 0 ? B_OK : B_BAD_VALUE;
+}
+
+
+static status_t
+debug_stats(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_debug_stats));
+	if (status != B_OK)
+		return status;
+
+	radeon_gpu* gpu = client->gpu;
+	radeon_gpu_debug_stats stats;
+	memset(&stats, 0, sizeof(stats));
+
+	mutex_lock(&gpu->lock);
+	stats.managed_size = gpu->allocator.Size();
+	stats.free_bytes = gpu->allocator.FreeBytes();
+	stats.largest_free = gpu->allocator.LargestFree();
+	stats.allocations = gpu->allocations;
+	stats.client_allocations = client->allocationCount;
+	mutex_unlock(&gpu->lock);
+	stats.clients = atomic_get(&gpu->clients);
+
+	if (user_memcpy(buffer, &stats, sizeof(stats)) != B_OK)
+		return B_BAD_ADDRESS;
 	return B_OK;
 }
 
@@ -669,6 +1446,61 @@ debug_vm_test(radeon_client* client, void* buffer, size_t length)
 }
 
 
+static status_t
+debug_copy_test(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_debug_copy_test));
+	if (status != B_OK)
+		return status;
+
+	radeon_gpu_debug_copy_test request;
+	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (request.size == 0 || request.size > 1024 * 1024
+		|| (request.size & (VramAllocator::kPageSize - 1)) != 0)
+		return B_BAD_VALUE;
+
+	bigtime_t latency = 0;
+	uint32 vmid = 0;
+
+	mutex_lock(&client->lock);
+
+	if (client->vm == NULL
+		|| !range_mapped(client, request.src, request.size,
+			RADEON_GPU_VA_READ)
+		|| !range_mapped(client, request.dst, request.size,
+			RADEON_GPU_VA_WRITE)) {
+		status = B_BAD_ADDRESS;
+	} else {
+		// The client's lock keeps the mappings while the copy runs.
+		vmid = client->vmid;
+		radeon_engine* engine;
+		status = lock_engine(client, engine);
+		if (status == B_OK) {
+			status = engine->engine->CopyTest(vmid, request.src,
+				request.dst, request.size, latency);
+			mutex_unlock(&engine->lock);
+		}
+	}
+
+	mutex_unlock(&client->lock);
+
+	LOG("team %" B_PRId32 ": copy test VMID %" B_PRIu32 " %#" B_PRIx64
+		" -> %#" B_PRIx64 ", %#" B_PRIx64 " bytes, %" B_PRId64 " us: %s\n",
+		client->team, vmid, request.src, request.dst, request.size, latency,
+		strerror(status));
+
+	request.latency_us = latency;
+	request.vmid = vmid;
+	request.status = status;
+	if (user_memcpy(buffer, &request, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	return status;
+}
+
+
 #endif	// RADEON_GPU_DEBUG_IOCTLS
 
 
@@ -695,10 +1527,12 @@ render_open(const char* name, uint32 /*flags*/, void** _cookie)
 	client->info = &info;
 	client->team = team_get_current_team_id();
 	client->nextHandle = 1;
+	mutex_init(&client->lock, "radeon_hd gpu client");
 
 	// Brings up the shared device state if the display node isn't open.
 	status_t status = radeon_hd_acquire_device(info);
 	if (status != B_OK) {
+		mutex_destroy(&client->lock);
 		free(client);
 		return status;
 	}
@@ -717,6 +1551,7 @@ render_open(const char* name, uint32 /*flags*/, void** _cookie)
 		LOG("open by team %" B_PRId32 " failed: %s\n", client->team,
 			strerror(status));
 		radeon_hd_release_device(info);
+		mutex_destroy(&client->lock);
 		free(client);
 		return status;
 	}
@@ -746,6 +1581,49 @@ render_free(void* cookie)
 	radeon_info& info = *client->info;
 	radeon_gpu* gpu = client->gpu;
 
+	// No ioctl can run any more; the lock is only taken for form. The
+	// GPU address space goes first (its VMID pointed back at the empty
+	// directory, so the GPU no longer reaches the BOs; the engine's IB page
+	// table in it comes from our allocator), then the BOs and their areas.
+	mutex_lock(&client->lock);
+	uint32 vmid = client->vm != NULL ? client->vmid : 0;
+	uint32 mappings = client->mappingCount;
+	uint64 tableBytes = 0;
+	if (client->vm != NULL) {
+		radeon_engine* engine;
+		if (lock_engine(client, engine) == B_OK) {
+			engine->engine->UnbindVm(client->vmid);
+			tableBytes = client->vmAllocator->Bytes();
+			delete client->vm;
+			mutex_unlock(&engine->lock);
+			delete client->vmAllocator;
+		} else {
+			// Cannot happen (the engine object exists while a GpuVm
+			// does); leak the tables rather than free what the GPU uses.
+			LOG("team %" B_PRId32 ": cannot unbind VMID %" B_PRIu32
+				", its page tables and BOs are leaked\n", client->team, vmid);
+			client->boCount = 0;
+		}
+		client->vm = NULL;
+		client->vmAllocator = NULL;
+	}
+	client->mappingCount = 0;
+
+	uint32 bos = client->boCount;
+	uint64 boBytes = 0;
+	while (client->boCount > 0) {
+		boBytes += client->bos[client->boCount - 1].size;
+		free_bo(client, client->boCount - 1);
+	}
+	mutex_unlock(&client->lock);
+
+	if (vmid != 0 || bos > 0) {
+		LOG("client of team %" B_PRId32 ": %" B_PRIu32 " BOs (%" B_PRIu64
+			" KB) freed, %" B_PRIu32 " VA mappings and VMID %" B_PRIu32
+			" (%" B_PRIu64 " KB of page tables) released\n", client->team,
+			bos, boBytes / 1024, mappings, vmid, tableBytes / 1024);
+	}
+
 	mutex_lock(&gpu->lock);
 	uint32 released = client->allocationCount;
 	// One line each for the first few, then only the summary below: a
@@ -768,7 +1646,10 @@ render_free(void* cookie)
 
 	radeon_hd_release_device(info);
 
+	mutex_destroy(&client->lock);
 	free(client->allocations);
+	free(client->bos);
+	free(client->mappings);
 	free(client);
 	return B_OK;
 }
@@ -787,6 +1668,16 @@ render_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 	switch (op) {
 		case RADEON_GPU_GET_INFO:
 			return get_info(client, buffer, length);
+		case RADEON_GPU_BO_CREATE:
+			return bo_create(client, buffer, length);
+		case RADEON_GPU_BO_FREE:
+			return bo_free(client, buffer, length);
+		case RADEON_GPU_BO_MAP_CPU:
+			return bo_map_cpu(client, buffer, length);
+		case RADEON_GPU_VA_MAP:
+			return va_map(client, buffer, length);
+		case RADEON_GPU_VA_UNMAP:
+			return va_unmap(client, buffer, length);
 
 #ifdef RADEON_GPU_DEBUG_IOCTLS
 		case RADEON_GPU_DEBUG_ALLOC:
@@ -801,6 +1692,8 @@ render_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			return debug_irq_test(client, buffer, length);
 		case RADEON_GPU_DEBUG_VM_TEST:
 			return debug_vm_test(client, buffer, length);
+		case RADEON_GPU_DEBUG_COPY_TEST:
+			return debug_copy_test(client, buffer, length);
 #else
 		case RADEON_GPU_DEBUG_ALLOC:
 		case RADEON_GPU_DEBUG_FREE:
@@ -808,6 +1701,7 @@ render_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 		case RADEON_GPU_DEBUG_GFX_TEST:
 		case RADEON_GPU_DEBUG_IRQ_TEST:
 		case RADEON_GPU_DEBUG_VM_TEST:
+		case RADEON_GPU_DEBUG_COPY_TEST:
 			return B_NOT_SUPPORTED;
 #endif
 	}
