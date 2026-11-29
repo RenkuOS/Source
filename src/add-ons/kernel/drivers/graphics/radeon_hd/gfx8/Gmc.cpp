@@ -27,10 +27,21 @@
 
 #include "Gmc.h"
 
+#include <KernelExport.h>
+
 #include "RingInternal.h"
 
 #include "vid.h"
 #include "gmc_8_1_d.h"
+
+
+// clflush, as inline assembly: 32-bit x86 builds without SSE2 have no
+// __builtin_ia32_clflush, but every CPU with a GFX8 GPU has the instruction.
+static inline void
+flush_cache_line(const void* address)
+{
+	asm volatile("clflush %0" : "+m" (*(volatile char*)address));
+}
 
 
 // gfx8/amd has only gmc_8_1_d.h; the fields used here, from
@@ -116,6 +127,9 @@ Gmc::Gmc(Gpu& gpu)
 	fGpu(gpu),
 	fInitialized(false),
 	fVramBase(0),
+	fFaultPageArea(-1),
+	fFaultPage(NULL),
+	fFaultPagePhys(0),
 	fEnabled(0),
 	fVaStartPage(0),
 	fVaEndPage(kMaxVaPages - 1)
@@ -156,6 +170,37 @@ Gmc::Init()
 		if (status != B_OK) {
 			Log("gmc: no GPU memory for the dummy page and empty directory");
 			return status;
+		}
+
+		// Where faulting accesses go: a page of ordinary RAM, as Linux's
+		// adev->dummy_page_addr, never freed (the area is kept for the
+		// boot, like the Gmc). With ENABLE_DEFAULT_PAGE_OUT_TO_SYSTEM_MEMORY
+		// the MC sends them there as system memory requests; a page of
+		// the carve-out (as before) put them on that path into reserved
+		// memory just below the GPU's BAR, the suspect of build 16's reset.
+		if (fFaultPageArea < 0) {
+			void* address;
+			area_id area = create_area("radeon_hd gmc fault page", &address,
+				B_ANY_KERNEL_ADDRESS, B_PAGE_SIZE, B_32_BIT_CONTIGUOUS,
+				B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+			physical_entry entry;
+			if (area >= 0
+				&& get_memory_map(address, B_PAGE_SIZE, &entry, 1) == B_OK) {
+				fFaultPageArea = area;
+				fFaultPage = (volatile uint32*)address;
+				fFaultPagePhys = entry.address;
+				for (uint32 i = 0; i < B_PAGE_SIZE / 4; i++)
+					fFaultPage[i] = PACKET3(PACKET3_NOP, 0x3fff);
+				// The MC may read it without snooping: into DRAM now.
+				for (uint32 i = 0; i < B_PAGE_SIZE; i += 64)
+					flush_cache_line((void*)((addr_t)address + i));
+				__sync_synchronize();
+			} else {
+				if (area >= 0)
+					delete_area(area);
+				Log("gmc: no RAM page for faulting accesses");
+				return area < 0 ? area : B_ERROR;
+			}
 		}
 		// NOPs, as Vm.cpp proved: an IB fetch redirected here runs nothing.
 		volatile uint32* dummy = (volatile uint32*)fDummyPage.cpu;
@@ -343,8 +388,10 @@ Gmc::_SetUpTranslation()
 	// Faults: to the dummy page (its system address, as a VRAM PTE would
 	// hold it), without stalling; interrupts for every fault, not only the
 	// first (kCntl2, a plain write: the IH writes the same value back).
+	fGpu.Write(mmVM_CONTEXT0_PROTECTION_FAULT_DEFAULT_ADDR,
+		(uint32)(fFaultPagePhys >> 12));
 	fGpu.Write(mmVM_CONTEXT1_PROTECTION_FAULT_DEFAULT_ADDR,
-		(uint32)((fVramBase + (fDummyPage.gpu - fGpu.VramStart())) >> 12));
+		(uint32)(fFaultPagePhys >> 12));
 	fGpu.Write(mmVM_CONTEXT1_CNTL2, kCntl2);
 
 	// On for good: VMIDs without an address space fault on the empty
@@ -374,6 +421,43 @@ Gmc::_WriteBase(uint32 vmid, uint64 directoryMc)
 		: mmVM_CONTEXT8_PAGE_TABLE_BASE_ADDR + vmid - 8;
 	fGpu.Write(reg, (uint32)(directoryMc >> 12));
 	fDirectory[vmid] = directoryMc;
+}
+
+
+uint32
+Gmc::FaultPageDword(uint32 offset) const
+{
+	if (fFaultPage == NULL || offset >= B_PAGE_SIZE)
+		return 0;
+	// The GPU writes it without snooping, as far as we know: drop the
+	// cache line first.
+	flush_cache_line((void*)((addr_t)fFaultPage + offset));
+	__sync_synchronize();
+	return fFaultPage[offset / 4];
+}
+
+
+void
+Gmc::ResetFaultPageDword(uint32 offset)
+{
+	if (fFaultPage == NULL || offset >= B_PAGE_SIZE)
+		return;
+	fFaultPage[offset / 4] = PACKET3(PACKET3_NOP, 0x3fff);
+	flush_cache_line((void*)((addr_t)fFaultPage + offset));
+	__sync_synchronize();
+}
+
+
+void
+Gmc::LogFaultRegisters(const char* when)
+{
+	Log("gmc: %s: DEFAULT_ADDR 0x%08" B_PRIx32 " (want 0x%08" B_PRIx32 ") "
+		"VM_L2_CNTL 0x%08" B_PRIx32 " CNTL3 0x%08" B_PRIx32 " CONTEXT1_CNTL "
+		"0x%08" B_PRIx32 " CNTL2 0x%08" B_PRIx32 " L1_TLB 0x%08" B_PRIx32, when,
+		fGpu.Read(mmVM_CONTEXT1_PROTECTION_FAULT_DEFAULT_ADDR),
+		(uint32)(fFaultPagePhys >> 12), fGpu.Read(mmVM_L2_CNTL),
+		fGpu.Read(mmVM_L2_CNTL3), fGpu.Read(mmVM_CONTEXT1_CNTL),
+		fGpu.Read(mmVM_CONTEXT1_CNTL2), fGpu.Read(mmMC_VM_MX_L1_TLB_CNTL));
 }
 
 

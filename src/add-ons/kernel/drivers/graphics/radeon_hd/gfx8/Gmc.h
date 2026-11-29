@@ -110,6 +110,14 @@ public:
 
 			uint32				EnabledVmids() const { return fEnabled; }
 
+	// The dword at byte `offset` of the page faulting accesses go to
+	// (for the VM test: where its faulting write landed).
+			uint32				FaultPageDword(uint32 offset) const;
+	// Puts a NOP back there.
+			void				ResetFaultPageDword(uint32 offset);
+	// One log line of the fault-related MC registers as they are now.
+			void				LogFaultRegisters(const char* when);
+
 private:
 			void				_SetUpTranslation();
 			void				_WriteBase(uint32 vmid, uint64 directoryMc);
@@ -119,6 +127,9 @@ private:
 			bool				fInitialized;
 			uint64				fVramBase;		// system address of VRAM 0
 			GpuMemory			fDummyPage;
+			area_id				fFaultPageArea;
+			volatile uint32*	fFaultPage;
+			phys_addr_t			fFaultPagePhys;
 			GpuMemory			fEmptyDirectory;
 			uint32				fEnabled;		// bit n: VMID n has a context
 			uint64				fDirectory[kVmidCount];
