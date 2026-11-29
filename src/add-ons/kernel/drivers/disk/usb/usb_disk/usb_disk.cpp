@@ -483,6 +483,17 @@ usb_disk_operation_bulk(device_lun *lun, uint8 *operation, size_t operationLengt
 			if (device->status == B_DEV_STALLED) {
 				TRACE("stall while transfering data\n");
 				usb_disk_clear_halt(directionIn ? device->bulk_in : device->bulk_out);
+			} else if (device->status == B_OK) {
+				// The device ended the data stage early with a short packet.
+				// The Bulk-Only Transport allows this (see the Hi/Ho cases in
+				// the "Data Transport" section of the specification); the
+				// device then sends the command status wrapper, which says
+				// whether the command passed or failed. A reset here would
+				// throw that status away, and the retry in
+				// usb_disk_bulk_rw_with_retries() would send the same
+				// command again, so go on to the status stage instead.
+				TRACE("short data transfer: %" B_PRIuSIZE " of %" B_PRIuSIZE
+					" bytes\n", transferedData, *dataLength);
 			} else {
 				TRACE_ALWAYS("sending or receiving of the data failed: %s\n",
 					strerror(device->status));
