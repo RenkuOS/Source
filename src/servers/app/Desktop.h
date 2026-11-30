@@ -236,6 +236,8 @@ public:
 			Window*				MouseEventWindow() const
 									{ return fMouseEventWindow; }
 			void				SetMouseEventWindow(Window* window);
+			status_t			BeginWindowDrag(int32 clientToken,
+									team_id team);
 
 			void				SetViewUnderMouse(const Window* window,
 									int32 viewToken);
