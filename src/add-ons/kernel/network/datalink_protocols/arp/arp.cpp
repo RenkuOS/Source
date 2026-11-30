@@ -578,8 +578,11 @@ arp_update_local(arp_protocol* protocol)
 
 
 static status_t
-handle_arp_request(net_buffer *buffer, arp_header &header)
+handle_arp_request(net_buffer *buffer,
+	NetBufferHeaderReader<arp_header> &bufferHeader)
 {
+	arp_header &header = bufferHeader.Data();
+
 	MutexLocker locker(sCacheLock);
 
 	if (!sIgnoreReplies) {
@@ -619,6 +622,9 @@ handle_arp_request(net_buffer *buffer, arp_header &header)
 
 	buffer->msg_flags = 0;
 		// make sure this won't be a broadcast message
+
+	// The header may be a copy if it was not contiguous in the buffer.
+	bufferHeader.Sync();
 
 	gBufferModule->trim(buffer, sizeof(arp_header));
 	return entry->protocol->next->module->send_data(entry->protocol->next,
@@ -671,7 +677,7 @@ arp_receive(void *cookie, net_device *device, net_buffer *buffer)
 	switch (opcode) {
 		case ARP_OPCODE_REQUEST:
 			TRACE(("  got ARP request\n"));
-			if (handle_arp_request(buffer, header) == B_OK) {
+			if (handle_arp_request(buffer, bufferHeader) == B_OK) {
 				// the function will take care of the buffer if everything
 				// went well
 				return B_OK;
