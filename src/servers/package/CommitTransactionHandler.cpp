@@ -693,12 +693,34 @@ CommitTransactionHandler::_PrepareFirstBootPackages()
 			(int) count, transactionPath.Path());
 	}
 
+	int32 failedCount = 0;
 	for (int32 i = 0; i < count; i++) {
 		Package* package = fPackagesToActivate.ItemAt(i);
 		fAddedPackages.insert(package);
 		INFORM("Doing first boot processing #%d for package %s.\n",
 			(int) i, package->FileName().String());
-		_PreparePackageToActivate(package);
+		// One broken package must not stop first boot processing of the
+		// packages after it (their users, groups, settings, writable files,
+		// and post-install scripts). Log it and go on.
+		try {
+			_PreparePackageToActivate(package);
+		} catch (Exception& exception) {
+			failedCount++;
+			fCurrentPackage = NULL;
+			BCommitTransactionResult result;
+			exception.SetOnResult(result);
+			result.SetError(exception.Error());
+			if (result.ErrorPackage().IsEmpty())
+				result.SetErrorPackage(package->FileName());
+			ERROR("First boot processing of package %s failed, continuing"
+				" with the other packages: %s\n",
+				package->FileName().String(),
+				result.FullErrorMessage().String());
+		}
+	}
+	if (failedCount > 0) {
+		ERROR("First boot processing: %d of %d packages failed.\n",
+			(int)failedCount, (int)count);
 	}
 }
 
