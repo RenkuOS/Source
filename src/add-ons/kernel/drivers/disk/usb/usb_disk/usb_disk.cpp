@@ -1289,6 +1289,7 @@ usb_disk_attach(device_node *node, usb_device newDevice, void **cookie)
 		lun->should_sync = false;
 		lun->media_present = true;
 		lun->media_changed = true;
+		lun->last_media_status = B_DEV_NOT_READY;
 		lun->io_scheduler = NULL;
 		lun->last_csw_status = USB_MASSBULK_CSW_STATUS_COMMAND_PASSED;
 		lun->last_sense_valid = false;
@@ -1909,23 +1910,40 @@ usb_disk_ioctl(void *cookie, uint32 op, void *buffer, size_t length)
 				return result;
 
 			err_act action = err_act_ok;
-			status_t ready;
+			status_t ready = B_ERROR;
 			for (uint32 tries = 0; tries < 3; tries++) {
 				ready = usb_disk_test_unit_ready(lun, &action);
 				if (ready == B_OK || ready == B_DEV_NO_MEDIA
 					|| (action != err_act_retry
 						&& action != err_act_many_retries)) {
-					if (IS_USER_ADDRESS(buffer)) {
-						if (user_memcpy(buffer, &ready, sizeof(status_t)) != B_OK)
-							return B_BAD_ADDRESS;
-					} else if (is_called_via_syscall()) {
-						return B_BAD_ADDRESS;
-					} else
-						*(status_t *)buffer = ready;
 					break;
 				}
 				snooze(500000);
 			}
+
+			// The disk device manager rescans a device only when it reports
+			// B_DEV_MEDIA_CHANGED (KDiskDeviceManager::_CheckMediaStatus()).
+			// A CD drive is often still spinning the disc up when it is first
+			// scanned, or its unit attention was used up by another command,
+			// so report the change once when it becomes ready after having
+			// been anything else.
+			if (lun->device_type == B_CD) {
+				if (ready == B_OK && lun->last_media_status != B_OK
+					&& lun->last_media_status != B_DEV_MEDIA_CHANGED) {
+					ready = B_DEV_MEDIA_CHANGED;
+					lun->media_changed = true;
+				}
+				lun->last_media_status = ready;
+			}
+
+			// also when the retries ran out
+			if (IS_USER_ADDRESS(buffer)) {
+				if (user_memcpy(buffer, &ready, sizeof(status_t)) != B_OK)
+					return B_BAD_ADDRESS;
+			} else if (is_called_via_syscall()) {
+				return B_BAD_ADDRESS;
+			} else
+				*(status_t *)buffer = ready;
 			TRACE("B_GET_MEDIA_STATUS: 0x%08" B_PRIx32 "\n", ready);
 			return B_OK;
 		}

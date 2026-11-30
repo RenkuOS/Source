@@ -89,6 +89,7 @@ struct device_lun_s {
 	uint8		device_type;
 	bool		removable;
 	bool		write_protected;
+	status_t	last_media_status;	// last B_GET_MEDIA_STATUS result
 
 	char		vendor_name[8];
 	char		product_name[16];
