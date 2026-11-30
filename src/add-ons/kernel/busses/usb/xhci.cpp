@@ -3811,21 +3811,8 @@ XHCI::ResetEndpoint(bool preserve, xhci_endpoint* endpoint)
 }
 
 
-/*!	Takes an endpoint out of the Halted state right after the transfer that
-	halted it has completed. Called from the finisher thread, which may wait on
-	a command (the event thread may not: it is the one that processes the
-	command's completion).
-
-	A STALL -- or a babble or transaction error -- halts the endpoint, and only
-	a Reset Endpoint command leaves that state (XHCI 1.2 § 4.8.3 p163). The
-	failed transfer itself completes promptly with its error. If nothing resets
-	the endpoint at that point, the device's NEXT transfer is queued on a halted
-	endpoint, never runs, and waits out the whole control timeout (5 s,
-	Pipe.cpp) before CancelQueuedTransfers() finally resets it.
-
-	The ring is not cleared. The dequeue pointer is moved to where the next TD
-	will be (or already was) linked: after the reset it still points into the
-	halted TD, whose TRBs have just been freed.
+/*!	Whether an endpoint halted by an error other than a stall is worth a
+	reset, see FinishTransfers().
 */
 bool
 XHCI::_MayRecoverHaltedEndpoint(xhci_endpoint* endpoint)
@@ -3846,8 +3833,11 @@ XHCI::_MayRecoverHaltedEndpoint(xhci_endpoint* endpoint)
 	// A driver that waits before its next transfer, as usb_hid does after
 	// an error, keeps its endpoint through a longer outage; one that sends
 	// the next at once does not get this thread to spin.
+	// The default control endpoint is exempt: its transfers time out, so it
+	// cannot keep this thread busy, and a control request that fails twice
+	// in a row (one error per stage) would else be left halted at once.
 	const bigtime_t now = system_time();
-	if (endpoint->halt_errors >= XHCI_MAX_HALT_RECOVERIES
+	if (endpoint->id != 0 && endpoint->halt_errors >= XHCI_MAX_HALT_RECOVERIES
 		&& now - endpoint->last_halt_recovery < XHCI_HALT_RECOVERY_INTERVAL) {
 		TRACE_ALWAYS("endpoint %" B_PRIu32 " of slot %" B_PRIu8 " failed %d"
 			" transfers in a row, leaving it halted\n",
@@ -3862,15 +3852,35 @@ XHCI::_MayRecoverHaltedEndpoint(xhci_endpoint* endpoint)
 }
 
 
+/*!	Takes an endpoint out of the Halted state right after the transfer that
+	halted it has completed. Called from the finisher thread, which may wait on
+	a command (the event thread may not: it is the one that processes the
+	command's completion).
+
+	A STALL -- or a babble or transaction error -- halts the endpoint, and only
+	a Reset Endpoint command leaves that state (XHCI 1.2 § 4.8.3 p163). The
+	failed transfer itself completes promptly with its error. If nothing resets
+	the endpoint at that point, the device's NEXT transfer is queued on a halted
+	endpoint, never runs, and waits out the whole control timeout (5 s,
+	Pipe.cpp) before CancelQueuedTransfers() finally resets it.
+
+	The ring is not cleared. The dequeue pointer is moved to where the next TD
+	will be (or already was) linked: after the reset it still points into the
+	halted TD, whose TRBs have just been freed.
+*/
 void
 XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint)
 {
+	// PurgeEndpointRecovery() takes this lock after it set tearingDown, so
+	// the endpoint and its device stay while the commands run.
+	MutexLocker recoveryLocker(fRecoveryCommandLock);
 	MutexLocker endpointLocker(endpoint->lock);
-	if (endpoint->device == NULL
+	xhci_device* device = endpoint->device;
+	if (device == NULL || endpoint->tearingDown
 			|| _GetEndpointState(endpoint) != ENDPOINT_STATE_HALTED)
 		return;
 	const uint32 resume = endpoint->next;
-	const uint8 slot = endpoint->device->slot;
+	const uint8 slot = device->slot;
 
 	// Not held across the commands, as in CancelQueuedTransfers(). A halted
 	// endpoint posts no transfer events, but a submitter may link a new TD
@@ -3889,7 +3899,7 @@ XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint)
 		TRACE_ERROR("could not recover halted endpoint %" B_PRIu32 " on slot %"
 			B_PRIu8 ": %s\n", (uint32)endpoint->id + 1, slot, strerror(status));
 		if (status == B_TIMED_OUT)
-			endpoint->device->recovery_timed_out = true;
+			device->recovery_timed_out = true;
 		return;
 	}
 
