@@ -39,6 +39,7 @@ typedef struct acpi_ns_device_info {
 	acpi_device_module_info* acpi;
 	acpi_device acpi_cookie;
 	uint kelvin_offset;	// Initialized on first acpi_thermal_open() call.
+	char zone_name[5];	// ACPI name of the zone, e.g. "THM", or empty.
 } acpi_thermal_device_info;
 
 
@@ -64,6 +65,68 @@ guess_kelvin_offset(acpi_thermal_device_info* device)
 	device->kelvin_offset = 2732;
 	if (therm_info.critical_temp > 2732 && (therm_info.critical_temp % 5) == 1)
 		device->kelvin_offset = 2731;
+}
+
+
+/*!	Stores the last segment of an ACPI path such as "\_TZ_.THM_" as the
+	zone name, without the trailing underscores ACPI uses to pad names to
+	four characters.
+*/
+static void
+set_zone_name(acpi_thermal_device_info* device, const char* path)
+{
+	const char* segment = strrchr(path, '.');
+	if (segment != NULL)
+		segment++;
+	else
+		segment = path[0] == '\\' ? path + 1 : path;
+
+	strlcpy(device->zone_name, segment, sizeof(device->zone_name));
+
+	size_t length = strlen(device->zone_name);
+	while (length > 1 && device->zone_name[length - 1] == '_')
+		device->zone_name[--length] = '\0';
+}
+
+
+/*!	Returns the zone description from _STR. _STR is optional and most
+	firmware does not provide it for thermal zones, so fall back to the
+	zone's ACPI name.
+*/
+static status_t
+get_zone_name(acpi_thermal_device_info* device, char* name, size_t size)
+{
+	acpi_data buffer;
+	buffer.pointer = NULL;
+	buffer.length = ACPI_ALLOCATE_BUFFER;
+
+	if (device->acpi->evaluate_method(device->acpi_cookie, "_STR", NULL,
+			&buffer) == B_OK) {
+		acpi_object_type* object = (acpi_object_type*)buffer.pointer;
+		bool found = false;
+
+		if (object == NULL) {
+			// _STR returned nothing
+		} else if (object->object_type == ACPI_TYPE_STRING) {
+			strlcpy(name, object->string.string, size);
+			found = true;
+		} else if (object->object_type == ACPI_TYPE_BUFFER) {
+			ssize_t bytes = utf16le_to_utf8(object->buffer.buffer,
+				object->buffer.length / 2, name, size);
+			found = bytes >= 0 || bytes == B_NAME_TOO_LONG;
+		}
+
+		free(buffer.pointer);
+		if (found && name[0] != '\0')
+			return B_OK;
+	} else
+		free(buffer.pointer);
+
+	if (device->zone_name[0] == '\0')
+		return B_NAME_NOT_FOUND;
+
+	strlcpy(name, device->zone_name, size);
+	return B_OK;
 }
 
 
@@ -163,39 +226,14 @@ acpi_thermal_control(void* _cookie, uint32 op, void* arg, size_t len)
 
 	switch (op) {
 		case B_GET_DEVICE_NAME: {
-			acpi_data buffer;
+			char name[B_DEV_NAME_LENGTH];
 
-			buffer.pointer = NULL;
-			buffer.length = ACPI_ALLOCATE_BUFFER;
-
-			err = device->acpi->evaluate_method (device->acpi_cookie, "_STR",
-				NULL, &buffer);
-
-			if (err != B_OK) {
-				dprintf("acpi_thermal: could not get zone name: %s\n", strerror(err));
-				free(buffer.pointer);
+			err = get_zone_name(device, name, sizeof(name));
+			if (err != B_OK)
 				break;
-			}
 
-			acpi_object_type* object = (acpi_object_type*)buffer.pointer;
-			if (object->object_type == ACPI_TYPE_STRING) {
-				err = user_strlcpy((char*)arg, object->string.string, min(object->string.len, len));
-				free(buffer.pointer);
-			} else if (object->object_type == ACPI_TYPE_BUFFER) {
-				char utf8[256];
-				ssize_t bytes = utf16le_to_utf8(object->buffer.buffer, object->buffer.length / 2,
-					utf8, sizeof(utf8));
-				free(buffer.pointer);
-				if (bytes < 0) {
-					err = bytes;
-					break;
-				}
-
-				err = user_strlcpy((char*)arg, utf8, min((size_t)bytes, len));
-			}
-
-			if (err > 0)
-				err = B_OK;
+			ssize_t copied = user_strlcpy((char*)arg, name, len);
+			err = copied < 0 ? copied : B_OK;
 			break;
 		}
 		case drvOpGetThermalType: {
@@ -340,6 +378,7 @@ acpi_thermal_init_device(void* _cookie, void** cookie)
 	device_node* node = (device_node*)_cookie;
 	acpi_thermal_device_info* device;
 	device_node* parent;
+	const char* path;
 
 	device = (acpi_thermal_device_info*)calloc(1, sizeof(*device));
 	if (device == NULL)
@@ -350,6 +389,10 @@ acpi_thermal_init_device(void* _cookie, void** cookie)
 	parent = sDeviceManager->get_parent_node(node);
 	sDeviceManager->get_driver(parent, (driver_module_info**)&device->acpi,
 		(void**)&device->acpi_cookie);
+	if (sDeviceManager->get_attr_string(parent, ACPI_DEVICE_PATH_ITEM, &path,
+			false) == B_OK) {
+		set_zone_name(device, path);
+	}
 	sDeviceManager->put_node(parent);
 
 	*cookie = device;
