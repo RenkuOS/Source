@@ -218,6 +218,39 @@ set_sim(i2c_bus_cookie cookie, i2c_bus sim)
 }
 
 
+/*!	Ends a transfer that was left unfinished, so the next one can start.
+
+	When a read times out, the read commands that are still queued never get
+	a STOP. The controller then holds SCL low and waits for more commands
+	(MST_ON_HOLD), and IC_STATUS keeps reporting activity. Every later transfer
+	sees the activity and gives up with B_BUSY, so a device on this bus stops
+	working until reboot. Like Linux's __i2c_dw_disable(), abort the transfer
+	(the controller sends a STOP and flushes the TX FIFO), then disable the
+	controller, which also flushes the RX FIFO.
+*/
+static void
+recover_bus(pch_i2c_sim_info* bus)
+{
+	write32(bus->registers + PCH_IC_INTR_MASK, 0);
+
+	uint32 enable = read32(bus->registers + PCH_IC_ENABLE);
+	if ((enable & PCH_IC_ENABLE_ENABLE) != 0) {
+		write32(bus->registers + PCH_IC_ENABLE, enable | PCH_IC_ENABLE_ABORT);
+		// the controller clears the bit once the abort is done
+		for (int tries = 100; tries >= 0; tries--) {
+			if ((read32(bus->registers + PCH_IC_ENABLE)
+					& PCH_IC_ENABLE_ABORT) == 0) {
+				break;
+			}
+			snooze(100);
+		}
+	}
+
+	enable_device(bus, false);
+	read32(bus->registers + PCH_IC_CLR_INTR);
+}
+
+
 static status_t
 exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 	const void *cmdBuffer, size_t cmdLength, void* dataBuffer,
@@ -238,8 +271,15 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 	}
 
 	if ((status & PCH_IC_STATUS_ACTIVITY) != 0) {
-		bus->busy = 0;
-		return B_BUSY;
+		// a previous transfer was left on hold: end it and look again
+		ERROR("exec_command: bus stuck, raw intr stat %08" B_PRIx32
+			", recovering\n", read32(bus->registers + PCH_IC_RAW_INTR_STAT));
+		recover_bus(bus);
+		status = read32(bus->registers + PCH_IC_STATUS);
+		if ((status & PCH_IC_STATUS_ACTIVITY) != 0) {
+			bus->busy = 0;
+			return B_BUSY;
+		}
 	}
 
 	TRACE("exec_command: write slave address\n");
@@ -338,8 +378,11 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 
 				rxBytes = read32(bus->registers + PCH_IC_RXFLR);
 				if (rxBytes == 0) {
-					ERROR("exec_command timed out reading %" B_PRIuSIZE " bytes\n",
-						dataLength - readPos);
+					ERROR("exec_command timed out reading %" B_PRIuSIZE
+						" bytes, raw intr stat %08" B_PRIx32 "\n",
+						dataLength - readPos,
+						read32(bus->registers + PCH_IC_RAW_INTR_STAT));
+					recover_bus(bus);
 					bus->busy = 0;
 					return B_ERROR;
 				}
@@ -391,6 +434,7 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 				ERROR("exec_command timed out waiting for busy. Raw intr stat %08x TX ABORT SOURCE %08x\n",
 					read32(bus->registers + PCH_IC_RAW_INTR_STAT),
 					read32(bus->registers + PCH_IC_TX_ABRT_SOURCE));
+				recover_bus(bus);
 				break;
 			}
 		}
