@@ -1938,6 +1938,58 @@ usb_disk_read_cd(device_lun *lun, const scsi_read_cd *readCD)
 
 
 static status_t
+usb_disk_read_toc(device_lun *lun, uint8 *buffer, size_t allocationLength)
+{
+	uint8 commandBlock[12];
+	memset(commandBlock, 0, sizeof(commandBlock));
+	commandBlock[0] = SCSI_READ_TOC_10;
+	commandBlock[1] = 1 << 1;	// MSF addresses
+	commandBlock[2] = 0;		// format 0: the TOC
+	commandBlock[6] = 1;		// from track 1
+	commandBlock[7] = allocationLength >> 8;
+	commandBlock[8] = allocationLength;
+
+	size_t dataLength = allocationLength;
+	return usb_disk_operation(lun, commandBlock, 10, buffer, &dataLength,
+		true);
+}
+
+
+/*!	B_SCSI_GET_TOC, like scsi_cd's get_toc(): the TOC header first, then the
+	whole TOC (one 8-byte descriptor per track, plus the lead-out) in MSF form.
+	The io_lock must be held.
+*/
+static status_t
+usb_disk_get_toc(device_lun *lun, scsi_toc *userToc)
+{
+	scsi_toc toc;
+	memset(&toc, 0, sizeof(toc));
+
+	status_t result = usb_disk_read_toc(lun, toc.toc_data, 12);
+	if (result != B_OK)
+		return result;
+
+	uint8 firstTrack = toc.toc_data[2];
+	uint8 lastTrack = toc.toc_data[3];
+	if (lastTrack < firstTrack)
+		return B_IO_ERROR;
+	size_t length = 4 + ((size_t)lastTrack - firstTrack + 2) * 8;
+	length = min_c(length, sizeof(toc.toc_data));
+
+	result = usb_disk_read_toc(lun, toc.toc_data, length);
+	if (result != B_OK)
+		return result;
+
+	if (IS_USER_ADDRESS(userToc))
+		return user_memcpy(userToc, &toc, sizeof(toc));
+	if (is_called_via_syscall())
+		return B_BAD_ADDRESS;
+	memcpy(userToc, &toc, sizeof(toc));
+	return B_OK;
+}
+
+
+static status_t
 usb_disk_ioctl(void *cookie, uint32 op, void *buffer, size_t length)
 {
 	device_lun *lun = (device_lun *)cookie;
@@ -2042,6 +2094,7 @@ usb_disk_ioctl(void *cookie, uint32 op, void *buffer, size_t length)
 		}
 
 		case B_EJECT_DEVICE:
+		case B_SCSI_EJECT:
 		{
 			status_t result = acquire_io_lock(lun->device, locker, ioLocker);
 			if (result != B_OK)
@@ -2195,6 +2248,22 @@ usb_disk_ioctl(void *cookie, uint32 op, void *buffer, size_t length)
 				result = B_BAD_ADDRESS;
 			}
 			return result;
+		}
+
+		case B_SCSI_GET_TOC:
+		{
+			if (lun->device_type != B_CD)
+				return B_DEV_INVALID_IOCTL;
+			// a length of 0 is a three-argument ioctl(), as scsi_cd takes
+			if (buffer == NULL
+				|| (length != 0 && length < sizeof(scsi_toc))) {
+				return B_BAD_VALUE;
+			}
+
+			status_t result = acquire_io_lock(lun->device, locker, ioLocker);
+			if (result != B_OK)
+				return result;
+			return usb_disk_get_toc(lun, (scsi_toc *)buffer);
 		}
 
 		case B_SCSI_READ_CD:
