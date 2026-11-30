@@ -218,6 +218,40 @@ set_sim(i2c_bus_cookie cookie, i2c_bus sim)
 }
 
 
+/*!	Ends a transfer that the controller is still doing, so that it releases
+	the bus and the next transfer finds it idle: abort it (the controller
+	sends a STOP), drop the bytes left in the receive FIFO, and disable the
+	controller, which flushes both FIFOs. Without this, a read given up half
+	way leaves the controller holding the bus until the next reboot.
+*/
+static void
+recover_controller(pch_i2c_sim_info* bus)
+{
+	write32(bus->registers + PCH_IC_INTR_MASK, 0);
+
+	if ((read32(bus->registers + PCH_IC_ENABLE_STATUS)
+			& PCH_IC_ENABLE_ENABLE) != 0) {
+		write32(bus->registers + PCH_IC_ENABLE,
+			read32(bus->registers + PCH_IC_ENABLE) | PCH_IC_ENABLE_ABORT);
+		for (int tries = 100; tries > 0; tries--) {
+			if ((read32(bus->registers + PCH_IC_ENABLE)
+					& PCH_IC_ENABLE_ABORT) == 0) {
+				break;
+			}
+			snooze(100);
+		}
+	}
+
+	for (int tries = 64; tries > 0
+			&& read32(bus->registers + PCH_IC_RXFLR) > 0; tries--) {
+		read32(bus->registers + PCH_IC_DATA_CMD);
+	}
+
+	enable_device(bus, false);
+	read32(bus->registers + PCH_IC_CLR_INTR);
+}
+
+
 static status_t
 exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 	const void *cmdBuffer, size_t cmdLength, void* dataBuffer,
@@ -238,8 +272,13 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 	}
 
 	if ((status & PCH_IC_STATUS_ACTIVITY) != 0) {
-		bus->busy = 0;
-		return B_BUSY;
+		ERROR("exec_command: controller still active, recovering it\n");
+		recover_controller(bus);
+		status = read32(bus->registers + PCH_IC_STATUS);
+		if ((status & PCH_IC_STATUS_ACTIVITY) != 0) {
+			bus->busy = 0;
+			return B_BUSY;
+		}
 	}
 
 	TRACE("exec_command: write slave address\n");
@@ -309,40 +348,44 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 
 		// here read the data if needed
 		while (IS_READ_OP(op) && (txLimit == 0 || i == dataLength)) {
-			ConditionVariableEntry waiter;
-			bus->wait_read.Add(&waiter);
-
 			write32(bus->registers + PCH_IC_INTR_MASK,
 				PCH_IC_INTR_STAT_RX_FULL | PCH_IC_INTR_STAT_TX_ABRT);
 
-			uint32 rxBytes = read32(bus->registers + PCH_IC_RXFLR);
-			if (rxBytes == 0 && bus->error != B_OK) {
+			// Sleep until the interrupt handler wakes us up. A wake-up does
+			// not mean that bytes arrived: it can come from an RX_FULL that
+			// was already drained, and the bytes asked for then reach the
+			// FIFO a moment later. Look at the FIFO again after each wake-up,
+			// until the deadline.
+			bigtime_t deadline = system_time() + 500000L;
+			uint32 rxBytes;
+			status_t waitStatus = B_OK;
+			while (true) {
+				ConditionVariableEntry waiter;
+				bus->wait_read.Add(&waiter);
+
+				rxBytes = read32(bus->registers + PCH_IC_RXFLR);
+				if (rxBytes > 0 || bus->error != B_OK || waitStatus != B_OK)
+					break;
+
+				waitStatus = waiter.Wait(B_ABSOLUTE_TIMEOUT, deadline);
+			}
+
+			if (bus->error != B_OK) {
+				TRACE("exec_command: aborted, source %08" B_PRIx32 "\n",
+					bus->abort_source);
 				write32(bus->registers + PCH_IC_INTR_MASK, 0);
 				bus->busy = 0;
 				return bus->error;
 			}
 			if (rxBytes == 0) {
-				// sleep until wake up by intr handler
-				status_t waitStatus = waiter.Wait(B_RELATIVE_TIMEOUT, 500000L);
-				if (bus->error != B_OK) {
-					TRACE("exec_command: aborted, source %08" B_PRIx32 "\n",
-						bus->abort_source);
-					write32(bus->registers + PCH_IC_INTR_MASK, 0);
-					bus->busy = 0;
-					return bus->error;
-				}
-				if (waitStatus != B_OK)
-					ERROR("exec_command timed out waiting for read. Raw intr stat %08x TX ABORT SOURCE %08x\n",
-						read32(bus->registers + PCH_IC_RAW_INTR_STAT),
-						read32(bus->registers + PCH_IC_TX_ABRT_SOURCE));
-
-				rxBytes = read32(bus->registers + PCH_IC_RXFLR);
-				if (rxBytes == 0) {
-					ERROR("exec_command timed out reading %" B_PRIuSIZE " bytes\n",
-						dataLength - readPos);
-					bus->busy = 0;
-					return B_ERROR;
-				}
+				ERROR("exec_command timed out reading %" B_PRIuSIZE " bytes. "
+					"Raw intr stat %08" B_PRIx32 " TX ABORT SOURCE %08"
+					B_PRIx32 "\n", dataLength - readPos,
+					read32(bus->registers + PCH_IC_RAW_INTR_STAT),
+					read32(bus->registers + PCH_IC_TX_ABRT_SOURCE));
+				recover_controller(bus);
+				bus->busy = 0;
+				return B_TIMED_OUT;
 			}
 
 			for (; rxBytes > 0; rxBytes--) {
