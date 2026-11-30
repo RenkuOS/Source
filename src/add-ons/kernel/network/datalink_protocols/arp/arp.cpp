@@ -726,6 +726,18 @@ arp_timer(struct net_timer *timer, void *data)
 				break;
 			}
 
+			// The state was read before the lock was taken. If the entry was
+			// updated in the meantime it is no longer due for removal: making
+			// it permanent or local resets the state, and restarting its timer
+			// schedules it again (the timer thread sets due to -1 before it
+			// calls us). cancel_timer() does not stop a timer that is already
+			// running, so this is the only place to notice.
+			if ((entry->timer_state != ARP_STATE_REMOVE_FAILED
+					&& entry->timer_state != ARP_STATE_STALE)
+				|| entry->timer.due > 0) {
+				break;
+			}
+
 			sCache->Remove(entry);
 			locker.Unlock();
 
