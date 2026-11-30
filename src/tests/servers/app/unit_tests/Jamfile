@@ -11,6 +11,8 @@ UnitTestLib app_server_unit_tests.so :
 	IntRect.cpp
 	ScreenRotationTest.cpp
 	SimpleTransformTest.cpp
+	WindowLamp.cpp
+	WindowLampTest.cpp
 
 	: be [ TargetLibstdc++ ]
 	;

@@ -23,6 +23,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <syslog.h>
 
 #include <Debug.h>
@@ -37,6 +38,7 @@
 #include <Region.h>
 #include <Roster.h>
 
+#include <DeskbarPrivate.h>
 #include <PrivateScreen.h>
 #include <ServerProtocol.h>
 #include <ServerReadOnlyMemory.h>
@@ -77,6 +79,10 @@
 #else
 #	define STRACE(a) ;
 #endif
+
+
+// A window restored this long after the last click wasn't restored by it.
+static const bigtime_t kRestoreClickTimeout = 1000000;
 
 
 static inline float
@@ -445,6 +451,7 @@ Desktop::Desktop(uid_t userID, const char* targetScreen)
 	fViewUnderMouse(B_NULL_TOKEN),
 	fLastMousePosition(B_ORIGIN),
 	fLastMouseButtons(0),
+	fLastMouseDownTime(0),
 
 	fFocus(NULL),
 	fFront(NULL),
@@ -796,6 +803,8 @@ Desktop::SetLastMouseState(const BPoint& position, int32 buttons,
 	Window* windowUnderMouse)
 {
 	// The all-window-lock is write-locked.
+	if (buttons != 0 && fLastMouseButtons == 0)
+		fLastMouseDownTime = system_time();
 	fLastMousePosition = position;
 	fLastMouseButtons = buttons;
 
@@ -1378,6 +1387,18 @@ Desktop::ActivateWindow(Window* window)
 		// Unlike WindowAction(), this is called from the application itself,
 		// so we will just unminimize the window here.
 		window->SetMinimized(false);
+
+		// It pours out of the point that was clicked to restore it, such as
+		// its entry in the Deskbar. Without a click, as when the application
+		// restores it itself, it pours out of the Deskbar.
+		Compositor* compositor = GetCompositor();
+		if (compositor != NULL && DesktopSettings(this).CompositedLampEffect()) {
+			BPoint point = fLastMousePosition;
+			if (system_time() - fLastMouseDownTime > kRestoreClickTimeout)
+				_DeskbarPointFor(window, point);
+			compositor->StartRestoreLamp(window, point);
+		}
+
 		ShowWindow(window);
 	}
 
@@ -1620,6 +1641,15 @@ Desktop::MinimizeWindow(Window* window, bool minimize)
 		return;
 
 	if (minimize && !window->IsHidden()) {
+		// It pours into the Deskbar, or where it was minimized from if there
+		// is none.
+		Compositor* compositor = GetCompositor();
+		if (compositor != NULL && DesktopSettings(this).CompositedLampEffect()) {
+			BPoint point = fLastMousePosition;
+			_DeskbarPointFor(window, point);
+			compositor->StartMinimizeLamp(window, point);
+		}
+
 		HideWindow(window, true);
 		window->SetMinimized(minimize);
 		NotifyWindowMinimized(window, minimize);
@@ -1630,6 +1660,49 @@ Desktop::MinimizeWindow(Window* window, bool minimize)
 	}
 
 	UnlockAllWindows();
+}
+
+
+/*!	The point of the Deskbar nearest to \a window, a little inside it, for
+	the window to pour into as it is minimized. app_server doesn't know where
+	the window's own entry is. Returns false if the Deskbar can't be seen.
+	The window lock must be held.
+*/
+bool
+Desktop::_DeskbarPointFor(const Window* window, BPoint& point)
+{
+	static const float kInset = 8;
+
+	// Its main window is the largest one it shows; the others are menus and
+	// tool tips.
+	BRect deskbar;
+	float largest = -1;
+	for (Window* other = fAllWindows.FirstWindow(); other != NULL;
+			other = other->NextWindow(kAllWindowList)) {
+		if (other->IsHidden() || !other->InWorkspace(fCurrentWorkspace)
+			|| other->ServerWindow()->App() == NULL
+			|| strcasecmp(other->ServerWindow()->App()->Signature(),
+				kDeskbarSignature) != 0) {
+			continue;
+		}
+		const BRect frame = other->Frame();
+		const float area = frame.Width() * frame.Height();
+		if (area > largest) {
+			largest = area;
+			deskbar = frame;
+		}
+	}
+	if (largest < 0)
+		return false;
+
+	const BRect frame = window->Frame();
+	const BPoint middle((frame.left + frame.right) / 2,
+		(frame.top + frame.bottom) / 2);
+	deskbar.InsetBy(min_c(kInset, deskbar.Width() / 2),
+		min_c(kInset, deskbar.Height() / 2));
+	point.x = max_c(deskbar.left, min_c(middle.x, deskbar.right));
+	point.y = max_c(deskbar.top, min_c(middle.y, deskbar.bottom));
+	return true;
 }
 
 
