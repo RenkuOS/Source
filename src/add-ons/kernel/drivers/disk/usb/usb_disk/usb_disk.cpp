@@ -1780,6 +1780,19 @@ usb_disk_raw_command(device_lun *lun, raw_device_command *command)
 	lun->device->command_timeout = kDefaultCommandTimeout;
 	lun->device->pass_through = false;
 
+	// Closing a session, blanking or formatting changes what is on the
+	// disc, but the drive reports no medium change, as the disc never left
+	// it. Have the next B_GET_MEDIA_STATUS report one, so that the disk
+	// device manager scans the disc again. Not for the writes themselves,
+	// which would have it scan the disc in the middle of a burn.
+	if (result == B_OK && lun->device_type == B_CD
+		&& ((commandBlock[0] == SCSI_CLOSE_TRACK_SESSION_10
+				&& (commandBlock[2] & 0x07) >= 2)
+			|| commandBlock[0] == SCSI_BLANK_12
+			|| commandBlock[0] == SCSI_FORMAT_UNIT_6)) {
+		lun->last_media_status = B_DEV_NOT_READY;
+	}
+
 	status_t status = B_OK;
 	if (result == B_OK) {
 		command->scsi_status = SCSI_DEVICE_STATUS_GOOD;
