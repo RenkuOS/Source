@@ -385,6 +385,25 @@ arp_update_entry(in_addr_t protocolAddress, sockaddr_dl *hardwareAddress,
 			sStackModule->cancel_timer(&entry->timer);
 			entry->timer_state = ARP_NO_STATE;
 			entry->flags = (entry->flags & ~ARP_FLAG_REJECT) | flags;
+		} else {
+			// A mapping for the address lifts a reject that was not set
+			// permanently, be it learned from a packet (flags == 0) or set
+			// by the user without ARP_FLAG_REJECT (#18816).
+			if ((entry->flags & ARP_FLAG_PERMANENT) == 0
+				&& (flags & ARP_FLAG_REJECT) == 0) {
+				entry->flags &= ~ARP_FLAG_REJECT;
+			}
+
+			if ((flags & ARP_FLAG_PERMANENT) != 0
+				&& (entry->flags & ARP_FLAG_PERMANENT) == 0) {
+				// Like a local entry, a permanent one must not be removed
+				// by a pending reject or stale timer.
+				sStackModule->cancel_timer(&entry->timer);
+				entry->timer_state = ARP_NO_STATE;
+			}
+
+			entry->flags |= flags & (ARP_FLAG_PUBLISH | ARP_FLAG_PERMANENT
+				| ARP_FLAG_REJECT);
 		}
 
 		entry->hardware_address = *hardwareAddress;
