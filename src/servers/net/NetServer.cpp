@@ -99,6 +99,7 @@ private:
 									const BNetworkAddress* address = NULL,
 									const char* name = NULL);
 			void				_RememberNetwork(const BMessage& message);
+			void				_InterfaceConfigured(const char* device);
 			status_t			_LeaveNetwork(const BMessage& message);
 
 			status_t			_ConvertNetworkToSettings(BMessage& message);
@@ -195,6 +196,8 @@ NetServer::MessageReceived(BMessage* message)
 		case kMsgConfigureInterface:
 		{
 			status_t status = _ConfigureInterface(*message);
+			if (status == B_OK && message->GetBool("auto_configured", false))
+				_InterfaceConfigured(message->GetString("device", ""));
 
 			BMessage reply(B_REPLY);
 			reply.AddInt32("status", status);
@@ -215,8 +218,14 @@ NetServer::MessageReceived(BMessage* message)
 		case kMsgJoinNetwork:
 		{
 			status_t status = _JoinNetwork(*message);
-			if (status == B_OK)
+			if (status == B_OK) {
 				_RememberNetwork(*message);
+
+				AutoconfigLooper* looper
+					= _LooperForDevice(message->GetString("device", ""));
+				if (looper != NULL)
+					looper->PostMessage(kMsgUserJoiningNetwork);
+			}
 
 			BMessage reply(B_REPLY);
 			reply.AddInt32("status", status);
@@ -1163,6 +1172,16 @@ NetServer::_RememberNetwork(const BMessage& message)
 		fprintf(stderr, "%s: could not remember network \"%s\": %s\n",
 			Name(), name, strerror(status));
 	}
+}
+
+
+/*!	The DHCP client configured \a device: whatever network it is on works. */
+void
+NetServer::_InterfaceConfigured(const char* device)
+{
+	AutoconfigLooper* looper = _LooperForDevice(device);
+	if (looper != NULL)
+		looper->PostMessage(kMsgInterfaceConfigured);
 }
 
 
