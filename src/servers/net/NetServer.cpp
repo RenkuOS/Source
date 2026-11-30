@@ -109,6 +109,7 @@ private:
 			BNetworkSettings	fSettings;
 			LooperMap			fDeviceMap;
 			BMessenger			fServices;
+			std::map<std::string, BMessage> fPendingJoins;
 };
 
 
@@ -219,7 +220,8 @@ NetServer::MessageReceived(BMessage* message)
 		{
 			status_t status = _JoinNetwork(*message);
 			if (status == B_OK) {
-				_RememberNetwork(*message);
+				// remembered once DHCP configured the interface
+				fPendingJoins[message->GetString("device", "")] = *message;
 
 				AutoconfigLooper* looper
 					= _LooperForDevice(message->GetString("device", ""));
@@ -1139,8 +1141,8 @@ NetServer::_JoinNetwork(const BMessage& message, const BNetworkAddress* address,
 
 
 /*!	Adds a name-only persistent network entry for an interactively joined
-	network, so it is auto-joined later. The password is never stored here,
-	the wpa_supplicant keeps it in the keystore.
+	network that worked, so it is auto-joined later. The password is never
+	stored here, the wpa_supplicant keeps it in the keystore.
 */
 void
 NetServer::_RememberNetwork(const BMessage& message)
@@ -1179,6 +1181,13 @@ NetServer::_RememberNetwork(const BMessage& message)
 void
 NetServer::_InterfaceConfigured(const char* device)
 {
+	std::map<std::string, BMessage>::iterator pending
+		= fPendingJoins.find(device);
+	if (pending != fPendingJoins.end()) {
+		_RememberNetwork(pending->second);
+		fPendingJoins.erase(pending);
+	}
+
 	AutoconfigLooper* looper = _LooperForDevice(device);
 	if (looper != NULL)
 		looper->PostMessage(kMsgInterfaceConfigured);
