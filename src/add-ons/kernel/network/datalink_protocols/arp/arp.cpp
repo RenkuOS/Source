@@ -348,7 +348,10 @@ arp_entry::MarkValid()
 
 		memcpy(buffer->destination, &hardware_address,
 			hardware_address.sdl_len);
-		protocol->next->module->send_data(protocol->next, buffer);
+		status_t status = protocol->next->module->send_data(protocol->next,
+			buffer);
+		if (status < B_OK)
+			gBufferModule->free(buffer);
 	}
 }
 
