@@ -783,7 +783,12 @@ usb_disk_request_sense(device_lun *lun, err_act *_action)
 	} else if (parameter.sense_key == SCSI_SENSE_KEY_UNIT_ATTENTION
 		&& status != B_DEV_NO_MEDIA) {
 		lun->media_present = true;
-	} else if (status == B_DEV_NOT_READY || status == B_DEV_NO_MEDIA) {
+	} else if ((status == B_DEV_NOT_READY || status == B_DEV_NO_MEDIA)
+		&& parameter.sense_key != SCSI_SENSE_KEY_ILLEGAL_REQUEST) {
+		// An illegal request never means that the medium is gone, but the
+		// sense table maps some of its codes to B_DEV_NOT_READY, like 64/00
+		// "Illegal mode for this track", which a CD drive returns for a
+		// read that doesn't suit the track.
 		lun->media_present = false;
 		usb_disk_reset_capacity(lun);
 	} else if (status == B_READ_ONLY_DEVICE) {
