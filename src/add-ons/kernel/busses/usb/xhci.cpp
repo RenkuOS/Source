@@ -567,6 +567,26 @@ xhci_error_string(uint32 error)
 }
 
 
+/*!	Length of the next Normal TRB of a physical transfer, starting at
+	\a address, \a tdOffset bytes into the TD, with \a vecLeft bytes left
+	in its vector and \a fragmentLeft left in the fragment. A TRB must not
+	cross a max_burst_payload boundary of the TD (TD Fragment rule, XHCI 1.2
+	§ 4.11.7.1) nor a 64 KiB boundary in memory (§ 6.4.1.1). Once a TRB has
+	been cut short at a vector end or a 64 KiB boundary, the following ones
+	are cut at the next max_burst_payload boundary to line up again.
+*/
+static generic_size_t
+xhci_physical_trb_length(generic_addr_t address, generic_size_t tdOffset,
+	generic_size_t vecLeft, generic_size_t fragmentLeft,
+	generic_size_t maxBurstPayload)
+{
+	generic_size_t length = min_c(vecLeft, fragmentLeft);
+	length = min_c(length, maxBurstPayload - tdOffset % maxBurstPayload);
+	const generic_size_t toBoundary = 0x10000 - (address & 0xffff);
+	return min_c(length, toBoundary);
+}
+
+
 static status_t
 xhci_error_status(uint32 error, bool directionIn)
 {
@@ -1351,15 +1371,31 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 		trbSize = 0;
 		trbCount = 0;
 
-		for (size_t i = 0; i < transfer->VectorCount(); i++) {
+		// Only this fragment goes into the TD (USB_MAX_FRAGMENT_SIZE caps
+		// it; FinishTransfers() submits the rest). Vectors already consumed
+		// by AdvanceByFragment() are left with length 0 and must be skipped.
+		// Count exactly the TRBs the loop below will build.
+		generic_size_t left = transfer->FragmentLength();
+		for (size_t i = 0; i < transfer->VectorCount() && left > 0; i++) {
 			// There's an XHCI context parameter to indicate if the controller is
 			// 64-bit capable, but for consistency we require 32-bit DMA.
 			if ((transferVec[i].base + transferVec[i].length) > UINT32_MAX)
 				return B_BAD_VALUE;
 
-			trbCount += (transferVec[i].length + endpoint->max_burst_payload - 1)
-				/ endpoint->max_burst_payload;
+			generic_size_t offset = 0;
+			while (offset < transferVec[i].length && left > 0) {
+				generic_size_t length = xhci_physical_trb_length(
+					transferVec[i].base + offset,
+					transfer->FragmentLength() - left,
+					transferVec[i].length - offset, left,
+					endpoint->max_burst_payload);
+				offset += length;
+				left -= length;
+				trbCount++;
+			}
 		}
+		if (trbCount == 0)
+			return B_BAD_VALUE;
 	}
 
 	// Isochronous packets may differ in size, but WriteDescriptor() and
@@ -1393,10 +1429,13 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 				trbLength = (remaining < trbSize) ? remaining : trbSize;
 			}
 		} else {
+			while (transferVec->length == 0)
+				transferVec++;
 			address = transferVec->base + transferVecOffset;
-			trbLength = transferVec->length - transferVecOffset;
-			if (trbLength > endpoint->max_burst_payload)
-				trbLength = endpoint->max_burst_payload;
+			trbLength = xhci_physical_trb_length(address,
+				transfer->FragmentLength() - remaining,
+				transferVec->length - transferVecOffset, remaining,
+				endpoint->max_burst_payload);
 
 			transferVecOffset += trbLength;
 			if (transferVecOffset == transferVec->length) {
@@ -3355,7 +3394,9 @@ XHCI::HandleTransferComplete(xhci_trb* trb)
 		return;
 	}
 
-	TRACE_ERROR("TRB 0x%" B_PRIxPHYSADDR " was not found in the endpoint!\n", source);
+	TRACE_ERROR("TRB 0x%" B_PRIxPHYSADDR " was not found in the endpoint"
+		" (slot %" B_PRIu8 " endpoint %" B_PRIu8 ": %s)!\n", source, slot,
+		endpointNumber, xhci_error_string(eventCompletionCode));
 }
 
 
