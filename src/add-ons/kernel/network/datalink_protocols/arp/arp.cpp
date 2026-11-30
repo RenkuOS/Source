@@ -604,6 +604,30 @@ arp_remove_local(arp_protocol* protocol)
 }
 
 
+static void
+arp_remove_protocol_entries(arp_protocol* protocol)
+{
+	MutexLocker locker(sCacheLock);
+
+	AddressCache::Iterator iterator(sCache);
+	while (iterator.HasNext()) {
+		arp_entry* entry = iterator.Next();
+		if (entry->protocol != protocol)
+			continue;
+
+		sCache->Remove(entry);
+		entry->flags |= ARP_FLAG_REMOVED;
+		entry->protocol = NULL;
+
+		locker.Unlock();
+		delete entry;
+		locker.Lock();
+
+		iterator.Rewind();
+	}
+}
+
+
 /*!	Creates permanent local entries for all addresses of the interface belonging
 	to this protocol.
 	Returns an error if no entry could be added.
@@ -1033,12 +1057,20 @@ arp_init_protocol(net_interface* interface, net_domain* domain,
 
 	status = sStackModule->register_domain_device_handler(
 		interface->device, B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_IP), domain);
-	if (status != B_OK)
+	if (status != B_OK) {
+		sStackModule->unregister_device_handler(interface->device,
+			B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_ARP));
 		return status;
+	}
 
 	arp_protocol* protocol = new(std::nothrow) arp_protocol;
-	if (protocol == NULL)
+	if (protocol == NULL) {
+		sStackModule->unregister_device_handler(interface->device,
+			B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_IP));
+		sStackModule->unregister_device_handler(interface->device,
+			B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_ARP));
 		return B_NO_MEMORY;
+	}
 
 	memset(&protocol->hardware_address, 0, sizeof(sockaddr_dl));
 	protocol->local_address = 0;
@@ -1055,6 +1087,10 @@ arp_uninit_protocol(net_datalink_protocol *protocol)
 		B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_ARP));
 	sStackModule->unregister_device_handler(protocol->interface->device,
 		B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_IP));
+
+	// Cache entries keep a pointer to the protocol; remove them before it
+	// goes away. The handlers are gone, so no reply can add one back.
+	arp_remove_protocol_entries((arp_protocol*)protocol);
 
 	delete protocol;
 	return B_OK;
