@@ -592,9 +592,9 @@ usb_disk_operation_bulk(device_lun *lun, uint8 *operation, size_t operationLengt
 
 
 static status_t
-usb_disk_operation(device_lun *lun, uint8* operation, size_t opLength,
+usb_disk_operation_once(device_lun *lun, uint8* operation, size_t opLength,
 	const transfer_data& data, size_t *dataLength,
-	bool directionIn, err_act *_action = NULL)
+	bool directionIn, err_act *_action)
 {
 	if (lun->device->is_ufi) {
 		return usb_disk_operation_interrupt(lun, operation,
@@ -603,6 +603,66 @@ usb_disk_operation(device_lun *lun, uint8* operation, size_t opLength,
 		return usb_disk_operation_bulk(lun, operation, opLength,
 			data, dataLength, directionIn, _action);
 	}
+}
+
+
+/*!	Sends START UNIT to a unit that asked for it. Without the load/eject bit,
+	so that it doesn't close the tray of a CD drive.
+*/
+static status_t
+usb_disk_start_unit(device_lun *lun)
+{
+	uint8 commandBlock[12];
+	memset(commandBlock, 0, sizeof(commandBlock));
+	commandBlock[0] = SCSI_START_STOP_UNIT_6;
+	commandBlock[1] = lun->logical_unit_number << 5;
+	commandBlock[4] = 1;
+
+	transfer_data data;
+	data.vecs = NULL;
+	err_act action = err_act_ok;
+	return usb_disk_operation_once(lun, commandBlock, 6, data, NULL, false,
+		&action);
+}
+
+
+static status_t
+usb_disk_operation(device_lun *lun, uint8* operation, size_t opLength,
+	const transfer_data& data, size_t *dataLength,
+	bool directionIn, err_act *_action = NULL)
+{
+	// The callees set the action only on some errors. A start request left
+	// over from an earlier command must not count as this one's.
+	err_act action = _action != NULL ? *_action : err_act_ok;
+	if (action == err_act_start)
+		action = err_act_ok;
+	const size_t length = dataLength != NULL ? *dataLength : 0;
+	status_t result = usb_disk_operation_once(lun, operation, opLength, data,
+		dataLength, directionIn, &action);
+
+	// A stopped unit refuses commands with 04/02 "logical unit not ready,
+	// initializing command required" until it is started. Start it once and
+	// retry the command, as scsi_periph does for SCSI and ATAPI drives
+	// (periph_safe_exec()). Not for TEST UNIT READY: as in scsi_periph's media
+	// check, that only reports the unit not ready, so the media status poll
+	// never starts anything. Not for a raw command either: its caller gets
+	// the sense data and decides.
+	if (result != B_OK && action == err_act_start
+		&& !lun->device->pass_through
+		&& operation[0] != SCSI_TEST_UNIT_READY_6
+		&& operation[0] != SCSI_REQUEST_SENSE_6
+		&& operation[0] != SCSI_START_STOP_UNIT_6
+		&& usb_disk_start_unit(lun) == B_OK) {
+		if (dataLength != NULL)
+			*dataLength = length;
+		action = err_act_ok;
+		result = usb_disk_operation_once(lun, operation, opLength, data,
+			dataLength, directionIn, &action);
+	}
+
+	if (_action != NULL)
+		*_action = action;
+	return result;
 }
 
 
@@ -777,24 +837,16 @@ usb_disk_test_unit_ready(device_lun *lun, err_act *_action)
 	uint8 commandBlock[12];
 	memset(commandBlock, 0, sizeof(commandBlock));
 
-	if (lun->device->is_atapi) {
-		commandBlock[0] = SCSI_START_STOP_UNIT_6;
-		commandBlock[1] = lun->logical_unit_number << 5;
-		commandBlock[2] = 0;
-		commandBlock[3] = 0;
-		commandBlock[4] = 1;
-
-		result = usb_disk_operation(lun, commandBlock, 6, NULL, NULL, false,
-			_action);
-	} else {
-		commandBlock[0] = SCSI_TEST_UNIT_READY_6;
-		commandBlock[1] = lun->logical_unit_number << 5;
-		commandBlock[2] = 0;
-		commandBlock[3] = 0;
-		commandBlock[4] = 0;
-		result = usb_disk_operation(lun, commandBlock, 6, NULL, NULL, true,
-			_action);
-	}
+	// TEST UNIT READY for every device, ATAPI ones included, as scsi_periph
+	// polls SCSI and ATAPI drives. START UNIT here would spin the medium up
+	// once a second, and some drives don't report a pending unit attention
+	// to it, so a medium change would go unnoticed. A unit that needs
+	// starting is started by usb_disk_operation() when a command finds it
+	// stopped.
+	commandBlock[0] = SCSI_TEST_UNIT_READY_6;
+	commandBlock[1] = lun->logical_unit_number << 5;
+	result = usb_disk_operation(lun, commandBlock, 6, NULL, NULL, true,
+		_action);
 
 	if (result == B_DEV_INVALID_IOCTL) {
 		lun->device->tur_supported = false;
@@ -1120,6 +1172,7 @@ usb_disk_attach(device_node *node, usb_device newDevice, void **cookie)
 	device->tur_supported = true;
 	device->is_atapi = false;
 	device->is_ufi = false;
+	device->pass_through = false;
 	device->luns = NULL;
 
 	// scan through the interfaces to find our bulk-only data interface
@@ -1705,8 +1758,10 @@ usb_disk_raw_command(device_lun *lun, raw_device_command *command)
 
 	size_t dataLength = command->data_length;
 	err_act action = err_act_ok;
+	lun->device->pass_through = true;
 	status_t result = usb_disk_operation(lun, commandBlock,
 		command->command_length, buffer, &dataLength, dataIn, &action);
+	lun->device->pass_through = false;
 
 	status_t status = B_OK;
 	if (result == B_OK) {
