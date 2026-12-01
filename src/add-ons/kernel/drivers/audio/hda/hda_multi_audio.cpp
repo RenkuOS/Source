@@ -600,17 +600,19 @@ hda_create_record_path_controls(hda_multi* multi, uint32* index,
 	// The bound also protects against loops in the connection lists.
 	for (uint32 depth = 0; widget != NULL && depth < 8 && stages < 2;
 			depth++) {
-		int32 connection = max_c(widget->active_input, 0);
-
-		// A pin's output amplifier is on its playback side.
+		// A pin has a single input, and its output amplifier is on its
+		// playback side.
+		int32 connection = 0;
 		if (widget->type != WT_PIN_COMPLEX) {
+			connection = max_c(widget->active_input, 0);
 			hda_create_record_gain_control(multi, index, parent, *widget,
 				false, widget->capabilities.output_amplifier, 0, stages);
 		}
 		hda_create_record_gain_control(multi, index, parent, *widget, true,
 			widget->capabilities.input_amplifier, connection, stages);
 
-		if (widget->type == WT_PIN_COMPLEX || widget->num_inputs == 0)
+		if (widget->type == WT_PIN_COMPLEX
+			|| (uint32)connection >= widget->num_inputs)
 			break;
 		widget = hda_audio_group_get_widget(audioGroup,
 			widget->inputs[connection]);

@@ -104,7 +104,7 @@ static const struct {
 	{ 0x106b, 0x7200, CIRRUSLOGIC_VENDORID, 0x4208,
 		HDA_QUIRK_GPIO0, 0},						// MacBookAir 6,2
 	{ HDA_ALL, HDA_ALL, IDT_VENDORID, 0x76b2, HDA_QUIRK_GPIO0, 0},
-	{ HDA_ALL, HDA_ALL, PARALLELS_VENDORID, HDA_ALL,
+	{ HDA_ALL, HDA_ALL, PARALLELS_VENDORID, 0x0001,
 		HDA_QUIRK_RECORD_GAIN, 0},					// Parallels Desktop VM
 };
 
@@ -1476,9 +1476,10 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 			if (widget.capabilities.input_amplifier != 0) {
 				uint32 caps = widget.capabilities.input_amplifier;
 				uint32 gain = AMP_CAP_OFFSET(caps);
-				if (recordGain) {
-					gain += (AMP_CAP_NUM_STEPS(caps) - AMP_CAP_OFFSET(caps))
-						/ 2;
+				if (recordGain
+					&& AMP_CAP_NUM_STEPS(caps) > AMP_CAP_OFFSET(caps)) {
+					gain = (gain + (AMP_CAP_NUM_STEPS(caps)
+						- AMP_CAP_OFFSET(caps)) / 2) & AMP_GAIN_MASK;
 				}
 				TRACE("UNMUTE/SET INPUT GAIN widget %" B_PRIu32 " "
 					"(gain %" B_PRIu32 ")\n", widget.node_id, gain);
