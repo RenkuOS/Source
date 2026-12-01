@@ -31,6 +31,7 @@ public:
 	virtual	bool				QuitRequested();
 
 			bool				DownloadsInProgress();
+			void				RemoveFinishedDownloads();
 			void				SetMinimizeOnClose(bool minimize);
 
 private:

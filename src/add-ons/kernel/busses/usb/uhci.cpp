@@ -538,6 +538,7 @@ UHCI::UHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 		fFrameArea(-1),
 		fFrameList(NULL),
 		fFrameListPhysical(0),
+		fIsochronousEpoch(0),
 		fFrameBandwidth(NULL),
 		fFirstIsochronousDescriptor(NULL),
 		fLastIsochronousDescriptor(NULL),
@@ -2105,6 +2106,11 @@ UHCI::FinishIsochronousTransfers()
 	// skipped by the jump).
 	uint16 currentFrame = ReadReg16(UHCI_FRNUM) & (NUMBER_OF_FRAMES - 1);
 	bool idle = true;
+	// A controller reset restarts FRNUM at 0, and
+	// CancelAllIsochronousTransfers() drops every isochronous transfer, so
+	// currentFrame means nothing after one: start over from idle, exactly as
+	// after the list drains.
+	int32 epoch = atomic_get(&fIsochronousEpoch);
 
 	while (!fStopThreads) {
 		// Wait until a transfer has been queued and needs completing.
@@ -2116,6 +2122,11 @@ UHCI::FinishIsochronousTransfers()
 		// synchronously during pipe teardown instead.
 		if (fHostControllerHalted)
 			continue;
+
+		if (atomic_get(&fIsochronousEpoch) != epoch) {
+			epoch = atomic_get(&fIsochronousEpoch);
+			idle = true;
+		}
 
 		if (idle && LockIsochronous()) {
 			if (fFirstIsochronousTransfer != NULL) {
@@ -2166,6 +2177,13 @@ UHCI::FinishIsochronousTransfers()
 
 			if (fHostControllerHalted || fStopThreads)
 				break;
+
+			// Reset while we waited: the cursor is stale (see epoch).
+			if (atomic_get(&fIsochronousEpoch) != epoch) {
+				epoch = atomic_get(&fIsochronousEpoch);
+				idle = true;
+				break;
+			}
 
 			// Process the frame till it has no more isochronous descriptors.
 			while (!(fFrameList[currentFrame] & FRAMELIST_NEXT_IS_QH)) {
@@ -2348,23 +2366,8 @@ UHCI::RecoverFromHalt()
 		}
 	}
 
-	// UHCI's SubmitTransfer() doesn't actually support isochronous transfers
-	// (it unconditionally returns B_NOT_SUPPORTED for them), so
-	// fFirstIsochronousTransfer should always be empty here in practice.
-	// Clear it defensively anyway, mirroring the simpler cleanup the
-	// destructor already does for a full teardown.
-	if (LockIsochronous()) {
-		isochronous_transfer_data *isoTransfer = fFirstIsochronousTransfer;
-		fFirstIsochronousTransfer = NULL;
-		fLastIsochronousTransfer = NULL;
-		UnlockIsochronous();
-
-		while (isoTransfer != NULL) {
-			isochronous_transfer_data *next = isoTransfer->link;
-			delete isoTransfer;
-			isoTransfer = next;
-		}
-	}
+	// Isochronous transfers: see CancelAllIsochronousTransfers().
+	CancelAllIsochronousTransfers();
 
 	if (ControllerReset() < B_OK) {
 		TRACE_MODULE_ERROR("halt recovery: controller reset failed, giving "
@@ -2395,6 +2398,62 @@ UHCI::RecoverFromHalt()
 	fHostControllerHalted = false;
 
 	TRACE_ALWAYS("host controller halt recovery complete\n");
+}
+
+
+/*!	Takes every isochronous transfer off a controller that is about to be
+	reset, and completes it with B_CANCELED. Called from the finish thread
+	with the controller halted, so nothing is reading the frame list.
+
+	Done the way CancelQueuedIsochronousTransfers() does it on a halted
+	controller: detach every transfer and point every frame back at the
+	interrupt queue under the isochronous lock, then complete and free them
+	outside it. Dropping the list without callbacks would leave the client
+	waiting forever, and the TDs linked in the frame list, to be executed
+	from freed memory once the schedule restarts.
+*/
+void
+UHCI::CancelAllIsochronousTransfers()
+{
+	isochronous_transfer_data *isoTransfer = NULL;
+	if (LockIsochronous()) {
+		isoTransfer = fFirstIsochronousTransfer;
+		fFirstIsochronousTransfer = NULL;
+		fLastIsochronousTransfer = NULL;
+
+		for (int32 frame = 0; frame < NUMBER_OF_FRAMES; frame++) {
+			fFirstIsochronousDescriptor[frame] = NULL;
+			fLastIsochronousDescriptor[frame] = NULL;
+			fFrameBandwidth[frame] = MAX_AVAILABLE_BANDWIDTH;
+			fFrameList[frame] = fQueues[UHCI_INTERRUPT_QUEUE]->PhysicalAddress()
+				| FRAMELIST_NEXT_IS_QH;
+		}
+		atomic_set(&fLinkedIsoTDs, 0);
+		// The isochronous finisher's frame cursor is meaningless after the
+		// reset that follows (FRNUM restarts at 0): make it start over from
+		// idle.
+		atomic_add(&fIsochronousEpoch, 1);
+		UnlockIsochronous();
+	}
+
+	while (isoTransfer != NULL) {
+		isochronous_transfer_data *next = isoTransfer->link;
+
+		// A transfer already cancelled (is_active cleared) has had its
+		// callback skipped on purpose; only live ones are told.
+		if (isoTransfer->is_active)
+			isoTransfer->transfer->Finished(B_CANCELED, 0);
+
+		uint32 packetCount
+			= isoTransfer->transfer->IsochronousData()->packet_count;
+		for (uint32 i = 0; i < packetCount; i++)
+			FreeDescriptor(isoTransfer->descriptors[i]);
+
+		delete [] isoTransfer->descriptors;
+		delete isoTransfer->transfer;
+		delete isoTransfer;
+		isoTransfer = next;
+	}
 }
 
 

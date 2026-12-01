@@ -25,7 +25,7 @@ RemotePackageRepository HaikuPorts
 	intel_wifi_firmwares-2025_02_11-1
 	jasper_doc-2.0.33-2
 	ladspa_sdk_doc-1.17-1
-	libunistring_doc-1.3-1
+	libunistring_doc-1.5-1
 	libxml2_doc-2.15.3-1
 	meson-1.12.1-1
 	noto-20260201-1
@@ -60,14 +60,14 @@ RemotePackageRepository HaikuPorts
 	setuptools_python3.14-82.0.1-1
 	setuptools_python310-82.0.1-1
 	six-1.15.0-6
-	six_python310-1.15.0-6
+	six_python310-1.17.0-1
 	sounds_community-0.1-1
 	sounds_community_default-0.1-1
 	texi2html-1.82-2
 	tomli-2.0.1-6
 	tomli_python310-2.0.1-6
 	typing_extensions-4.12.2-2
-	typing_extensions_python310-4.12.2-2
+	typing_extensions_python310-4.12.2-3
 	wheel-0.47.0-1
 	wheel_python3.14-0.47.0-1
 	wheel_python310-0.47.0-1
@@ -82,9 +82,9 @@ RemotePackageRepository HaikuPorts
 	benchmark_devel-1.9.4-1
 	binutils-2.46.1-1
 	bison-3.8.2-1
-	brotli-1.2.0-1
-	brotli_devel-1.2.0-1
-	brotli_python310-1.2.0-1
+	brotli-1.2.1-2
+	brotli_devel-1.2.1-2
+	brotli_python310-1.2.1-2
 	bzip2-1.0.8-3
 	bzip2_devel-1.0.8-3
 	cdrtools-3.02~a09-2
@@ -98,8 +98,8 @@ RemotePackageRepository HaikuPorts
 	diffutils-3.12-1
 	doxygen-1.14.0-1
 	ed-1.22.4-1
-	expat-2.9.0-1
-	expat_devel-2.9.0-1
+	expat-2.10.0-1
+	expat_devel-2.10.0-1
 	fdk_aac-2.0.2-4
 	fdk_aac_devel-2.0.2-4
 	ffmpeg6-6.1.6-1
@@ -168,9 +168,9 @@ RemotePackageRepository HaikuPorts
 	gutenprint9-5.3.4-2
 	gutenprint9_devel-5.3.4-2
 	gzip-1.14-1
-	harfbuzz-14.5.1-1
-	harfbuzz_devel-14.5.1-1
-	harfbuzz_glib-14.5.1-1
+	harfbuzz-15.0.0-1
+	harfbuzz_devel-15.0.0-1
+	harfbuzz_glib-15.0.0-1
 	help2man-1.49.3-1
 	icu74-74.1-6
 	icu74_devel-74.1-6
@@ -190,9 +190,9 @@ RemotePackageRepository HaikuPorts
 	less-710-1
 	libass-0.17.5-2
 	libass_devel-0.17.5-2
-	libavif1.0-1.4.2-1
-	libavif1.0_devel-1.4.2-1
-	libavif1.0_tools-1.4.2-1
+	libavif1.0-1.4.2-2
+	libavif1.0_devel-1.4.2-2
+	libavif1.0_tools-1.4.2-2
 	libdvdcss-1.6.0-1
 	libdvdcss_devel-1.6.0-1
 	libdvdnav-7.0.0-1
@@ -205,8 +205,8 @@ RemotePackageRepository HaikuPorts
 	libffi_devel-3.4.6-1
 	libicns-0.8.1-9
 	libicns_devel-0.8.1-9
-	libiconv-1.18-1
-	libiconv_devel-1.18-1
+	libiconv-1.19.1-1
+	libiconv_devel-1.19.1-1
 	libidn-1.38-1
 	libidn_devel-1.38-1
 	libjpeg_turbo-3.1.4.1-1
@@ -224,8 +224,8 @@ RemotePackageRepository HaikuPorts
 	libpcre2-10.45-1
 	libpcre2_devel-10.45-1
 	libpcre_devel-8.45-3
-	libpng16-1.6.53-1
-	libpng16_devel-1.6.53-1
+	libpng16-1.6.59-1
+	libpng16_devel-1.6.59-1
 	libpsl-0.21.5-1
 	libpsl_devel-0.21.5-1
 	libraw-0.20.2-2
@@ -240,12 +240,12 @@ RemotePackageRepository HaikuPorts
 	libssh2_devel-1.11.1-1
 	libtheora-1.1.1-8
 	libtheora_devel-1.1.1-8
-	libtool-2.5.4-1
-	libtool_libltdl-2.5.4-1
+	libtool-2.6.2-1
+	libtool_libltdl-2.6.2-1
 	libunibreak-5.1-1
 	libunibreak_devel-5.1-1
-	libunistring-1.3-1
-	libunistring_devel-1.3-1
+	libunistring-1.5-1
+	libunistring_devel-1.5-1
 	libuv-1.52.1-1
 	libuv_devel-1.52.1-1
 	libvorbis-1.3.7-1
@@ -277,10 +277,10 @@ RemotePackageRepository HaikuPorts
 	mkdepend-1.7-5
 	mpc-1.2.1-2
 	mpc_devel-1.2.1-2
-	mpfr-4.2.0-3
+	mpfr-4.2.2-1
 	mpfr3-3.1.6-6
 	mpfr3_devel-3.1.6-6
-	mpfr_devel-4.2.0-3
+	mpfr_devel-4.2.2-1
 	mpg123-1.32.9-1
 	mpg123_devel-1.32.9-1
 	nano-9.1-1
@@ -296,7 +296,7 @@ RemotePackageRepository HaikuPorts
 	ninja_zsh-1.13.2-3
 	openjpeg-2.5.4-1
 	openjpeg_devel-2.5.4-1
-	openssh-10.6p1-1
+	openssh-10.6p2-2
 	openssl-1.1.1w-2
 	openssl3-3.5.9-1
 	openssl3_devel-3.5.9-1
@@ -311,11 +311,11 @@ RemotePackageRepository HaikuPorts
 	pkgconf_devel-1.5.3-2
 	pkgconfig-0.29.2-4
 	python3.10-3.10.22-1
-	python3.14-3.14.8-1
+	python3.14-3.14.10-1
 	qrencode_kdl-3.4.4-2
 	qrencode_kdl_devel-3.4.4-2
-	readline-8.3.006-1
-	readline_devel-8.3.006-1
+	readline-8.3.006-2
+	readline_devel-8.3.006-2
 	rhash-1.4.6-2
 	rhash_devel-1.4.6-2
 	sed-4.9-1
@@ -334,14 +334,14 @@ RemotePackageRepository HaikuPorts
 	tar-1.35-2
 	tcpdump-4.99.7-1
 	texinfo-7.2-1
-	tiff-4.7.0-1
-	tiff_devel-4.7.0-1
-	tiff_tools-4.7.0-1
+	tiff-4.7.2-1
+	tiff_devel-4.7.2-1
+	tiff_tools-4.7.2-1
 	unzip-6.10c23-6
-	vision-0.10.6-2
+	vision-0.10.6-3
 	wget-1.24.5-2
 	which-2.21-6
-	wpa_supplicant-2.11.haiku.1-1
+	wpa_supplicant-2.11.haiku.1-2
 	xz_utils-5.8.4-1
 	xz_utils_devel-5.8.4-1
 	yasm-1.3.0-5

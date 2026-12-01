@@ -146,7 +146,9 @@ set_frame_buffer_registers(uint32 offset, uint32 hStart)
 		if (sharedInfo.device_type.InGroup(INTEL_GROUP_HAS)
 			|| sharedInfo.device_type.InGroup(INTEL_GROUP_VLV)
 			|| sharedInfo.device_type.InGroup(INTEL_GROUP_CHV)
+			|| sharedInfo.device_type.InGroup(INTEL_GROUP_BDW)
 //			|| sharedInfo.device_type.InGroup(INTEL_GROUP_SKY)
+			|| sharedInfo.device_type.InGroup(INTEL_GROUP_KBY)
 			|| sharedInfo.device_type.InGroup(INTEL_GROUP_ALD)) {
 			uint32 offsetValue = ((uint32)mode.v_display_start << 16) | hStart;
 			write32(INTEL_DISPLAY_A_OFFSET_HAS + offset, offsetValue);
@@ -236,6 +238,57 @@ limit_modes_for_gen3_lvds(display_mode* mode)
 }
 
 
+// Scaled modes offered in addition to the EDID ones on a high-DPI internal
+// panel. The port runs the panel at its native timing and the panel fitter
+// scales, so these timings are only nominal.
+static const uint32 kScaledModeFlags = B_8_BIT_DAC | B_HARDWARE_CURSOR
+	| B_PARALLEL_ACCESS | B_DPMS | B_SUPPORTS_OVERLAYS | B_SCROLL;
+
+static const display_mode kScaledHighDPIModes[] = {
+	{{241500, 2560, 2608, 2640, 2720, 1440, 1443, 1448, 1481,
+		B_POSITIVE_HSYNC | B_POSITIVE_VSYNC}, B_RGB32, 2560, 1440, 0, 0,
+		kScaledModeFlags},
+	{{268500, 2560, 2608, 2640, 2720, 1600, 1603, 1609, 1646,
+		B_POSITIVE_HSYNC | B_POSITIVE_VSYNC}, B_RGB32, 2560, 1600, 0, 0,
+		kScaledModeFlags},
+	{{162000, 2048, 2074, 2154, 2250, 1152, 1155, 1160, 1200,
+		B_POSITIVE_HSYNC | B_POSITIVE_VSYNC}, B_RGB32, 2048, 1152, 0, 0,
+		kScaledModeFlags},
+	{{198000, 2304, 2336, 2368, 2440, 1296, 1299, 1304, 1350,
+		B_POSITIVE_HSYNC | B_POSITIVE_VSYNC}, B_RGB32, 2304, 1296, 0, 0,
+		kScaledModeFlags},
+};
+
+
+/*!	Returns whether the EDID the mode list is built from is that of a
+	high-DPI internal panel. Only then is a smaller mode scaled by the panel
+	fitter; an external monitor would be sent the nominal timings directly.
+*/
+static bool
+edid_is_high_dpi_internal_panel()
+{
+	const display_timing& panel = gInfo->shared_info->panel_timing;
+	if (!gInfo->has_edid || !gInfo->shared_info->got_vbt
+		|| panel.h_display < 3000) {
+		return false;
+	}
+
+	// The first detailed timing is the preferred, native one.
+	for (uint32 i = 0; i < EDID1_NUM_DETAILED_MONITOR_DESC; i++) {
+		const edid1_detailed_monitor& monitor
+			= gInfo->edid_info.detailed_monitor[i];
+		if (monitor.monitor_desc_type != EDID1_IS_DETAILED_TIMING)
+			continue;
+
+		const edid1_detailed_timing& timing = monitor.data.detailed_timing;
+		return timing.h_active == panel.h_display
+			&& timing.v_active == panel.v_display;
+	}
+
+	return false;
+}
+
+
 //! Lowest pixel clock limit (kHz) of the connected ports' sink paths, 0 if none
 static uint32
 max_port_pixel_clock()
@@ -250,12 +303,52 @@ max_port_pixel_clock()
 }
 
 
+//! Whether all connected ports have a PLL setting for the pixel clock (kHz)
+static bool
+ports_support_pixel_clock(uint32 pixelClock)
+{
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] != NULL && !gInfo->ports[i]->SupportsPixelClock(pixelClock))
+			return false;
+	}
+	return true;
+}
+
+
 static bool
 limit_modes_for_ports(display_mode* mode)
 {
 	uint32 limit = max_port_pixel_clock();
 	return limit == 0 || mode->timing.pixel_clock <= limit;
 }
+
+/*!	Valleyview cannot set a pixel clock yet (see DigitalPort::SetDisplayMode()),
+	so only the timing a pipe runs with from the firmware can be shown.
+*/
+static bool
+limit_modes_to_firmware_timing(display_mode* mode)
+{
+	if (!limit_modes_for_ports(mode))
+		return false;
+
+	for (uint32 pipe = 0; pipe < 2; pipe++) {
+		uint32 offset = pipe * INTEL_DISPLAY_OFFSET;
+		if ((read32(INTEL_DISPLAY_A_PIPE_CONTROL + offset) & INTEL_PIPE_ENABLED)
+				== 0) {
+			continue;
+		}
+		uint32 horizontal = read32(INTEL_DISPLAY_A_HTOTAL + offset);
+		uint32 vertical = read32(INTEL_DISPLAY_A_VTOTAL + offset);
+		if (mode->timing.h_display == (horizontal & 0xffff) + 1
+			&& mode->timing.h_total == (horizontal >> 16) + 1
+			&& mode->timing.v_display == (vertical & 0xffff) + 1
+			&& mode->timing.v_total == (vertical >> 16) + 1) {
+			return true;
+		}
+	}
+	return false;
+}
+
 
 /*!	Creates the initial mode list of the primary accelerant.
 	It's called from intel_init_accelerant().
@@ -325,10 +418,31 @@ create_mode_list(void)
 			supportedSpaces, colorSpaceCount, limitModes, &list, &count);
 	} else {
 		// Otherwise return the 'real' list of modes
+		check_display_mode_hook limitModes
+			= max_port_pixel_clock() != 0 ? limit_modes_for_ports : NULL;
+		if (gInfo->shared_info->device_type.InGroup(INTEL_GROUP_VLV))
+			limitModes = limit_modes_to_firmware_timing;
+
+		const display_mode* scaledModes = NULL;
+		uint32 scaledModeCount = 0;
+		if (edid_is_high_dpi_internal_panel()) {
+			scaledModes = kScaledHighDPIModes;
+			scaledModeCount = B_COUNT_OF(kScaledHighDPIModes);
+		}
+
 		gInfo->mode_list_area = create_display_modes("intel extreme modes",
-			gInfo->has_edid ? &gInfo->edid_info : NULL, NULL, 0,
-			supportedSpaces, colorSpaceCount,
-			max_port_pixel_clock() != 0 ? limit_modes_for_ports : NULL, &list, &count);
+			gInfo->has_edid ? &gInfo->edid_info : NULL, scaledModes,
+			scaledModeCount, supportedSpaces, colorSpaceCount, limitModes,
+			&list, &count);
+		if (gInfo->mode_list_area >= B_OK && count == 0
+			&& limitModes == limit_modes_to_firmware_timing) {
+			ERROR("%s: no EDID mode matches the firmware's timing\n", __func__);
+			delete_area(gInfo->mode_list_area);
+			gInfo->mode_list_area = create_display_modes("intel extreme modes",
+				gInfo->has_edid ? &gInfo->edid_info : NULL, NULL, 0,
+				supportedSpaces, colorSpaceCount, limit_modes_for_ports, &list,
+				&count);
+		}
 	}
 
 	if (gInfo->mode_list_area < B_OK)
@@ -493,6 +607,13 @@ intel_propose_display_mode(display_mode* target, const display_mode* low,
 	if (maxPixelClock != 0 && target->timing.pixel_clock > maxPixelClock) {
 		TRACE("%s: pixel clock %" B_PRIu32 " kHz above the port limit of %" B_PRIu32 " kHz\n",
 			__func__, target->timing.pixel_clock, maxPixelClock);
+		return B_BAD_VALUE;
+	}
+
+	// e.g. a TMDS clock the combo PHY's PLL has no dividers for
+	if (!ports_support_pixel_clock(target->timing.pixel_clock)) {
+		TRACE("%s: no PLL setting for a pixel clock of %" B_PRIu32 " kHz\n", __func__,
+			target->timing.pixel_clock);
 		return B_BAD_VALUE;
 	}
 
