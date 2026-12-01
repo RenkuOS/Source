@@ -1311,6 +1311,23 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 	// translator, with split transactions: one siTD per packet instead of
 	// iTDs, whose transactions are high speed only.
 	const bool split = pipe->Speed() != USB_SPEED_HIGHSPEED;
+
+	// The frames from the transfer's first descriptor to its last. All of
+	// them have to be within the virtual frame list ahead of the controller:
+	// a descriptor beyond it lands in a frame the controller is about to run
+	// (or in one the finisher walks), as the tables are indexed modulo their
+	// size. A full speed stream reaches that sooner, with a frame per packet.
+	uint32 spanFrames;
+	if (split) {
+		uint32 stride = pipe->Interval() > 1
+			? 1u << min_c(pipe->Interval() - 1, 5) : 1;
+		spanFrames = (uint32)(packetsNeeded - 1) * stride;
+	} else {
+		uint32 stride = pipe->Interval() > 1
+				&& (1u << (pipe->Interval() - 1)) > 8
+			? (1u << (pipe->Interval() - 1)) / 8 : 1;
+		spanFrames = (itdCount - 1) * stride;
+	}
 	ehci_itd **isoRequest = NULL;
 	ehci_sitd **splitRequest = NULL;
 	if (split)
@@ -1364,7 +1381,8 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 				& (EHCI_FRAMELIST_ENTRIES_COUNT - 1);
 			uint32 margin = (firstFree - now)
 				& (EHCI_FRAMELIST_ENTRIES_COUNT - 1);
-			if (ahead < margin || ahead >= EHCI_VFRAMELIST_ENTRIES_COUNT)
+			if (ahead < margin
+				|| ahead + spanFrames >= EHCI_VFRAMELIST_ENTRIES_COUNT)
 				anchor = -1;
 		}
 
@@ -1375,8 +1393,18 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 		// driver does not know which host controller is running.
 		if (fFirstIsochronousTransfer != NULL && anchor != -1)
 			currentFrame = anchor;
-		else
+		else {
 			currentFrame = firstFree;
+			uint32 margin = (firstFree - now)
+				& (EHCI_FRAMELIST_ENTRIES_COUNT - 1);
+			if (margin + spanFrames >= EHCI_VFRAMELIST_ENTRIES_COUNT) {
+				TRACE_ERROR("isochronous transfer of %" B_PRIu32 " frames "
+					"does not fit in the frame list\n", spanFrames + 1);
+				delete[] isoRequest;
+				delete[] splitRequest;
+				return B_BAD_VALUE;
+			}
+		}
 	} else {
 		// Find out if the frame number specified has enough bandwidth,
 		// otherwise find the first next available frame with enough bandwidth
@@ -3616,6 +3644,10 @@ EHCI::_FillSplitIsochronous(Transfer *transfer, ehci_sitd **descriptors,
 	// same time. Started in micro-frame 0 too, the IN packets of such a
 	// headset came back with a few bytes instead of 192, and the OUT
 	// packets reached it distorted.
+	// This placement was found by experiment, with one headset. There is
+	// no budget of the transaction translator's time (USB 2.0, 11.18) yet:
+	// two full speed streams behind one TT, or a larger OUT packet, can
+	// still collide with an IN packet.
 	uint32 inSMask = 0;
 	uint32 inCMask = 0;
 	if (directionIn) {
@@ -3690,9 +3722,11 @@ EHCI::_FillSplitIsochronous(Transfer *transfer, ehci_sitd **descriptors,
 		fFrameBandwidth[virtualFrame] -= bandwidth;
 		currentFrame = (currentFrame + frameStride)
 			& (EHCI_FRAMELIST_ENTRIES_COUNT - 1);
-		// IN packets keep their place in the buffer, see
-		// _ReadSplitIsochronous()
-		currentPhy += directionIn ? packetSize : length;
+		// Packets follow each other in the buffer, in both directions: an IN
+		// packet asks for its own request length, so one placed at the
+		// average size could overwrite the next one, or end past the buffer.
+		// _ReadSplitIsochronous() reads them back from the same places.
+		currentPhy += length;
 	}
 
 	return B_OK;
@@ -3712,8 +3746,6 @@ EHCI::_ReadSplitIsochronous(isochronous_transfer_data *transfer)
 	generic_io_vec *vector = transfer->transfer->Vector();
 	size_t vectorCount = transfer->transfer->VectorCount();
 	const bool physical = transfer->transfer->IsPhysical();
-	const size_t packetSize = transfer->transfer->DataLength()
-		/ isochronousData->packet_count;
 
 	size_t totalLength = 0;
 	size_t bufferOffset = 0;
@@ -3756,7 +3788,7 @@ EHCI::_ReadSplitIsochronous(isochronous_transfer_data *transfer)
 			}
 		}
 
-		bufferOffset += transfer->incoming ? packetSize : sitd->length;
+		bufferOffset += sitd->length;
 	}
 
 	return totalLength;
