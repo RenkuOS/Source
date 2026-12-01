@@ -87,6 +87,7 @@ All rights reserved.
 #include "MountMenu.h"
 #include "NavMenu.h"
 #include "Navigator.h"
+#include "BreadcrumbBar.h"
 #include "SidebarView.h"
 #include "OpenWithWindow.h"
 #include "PoseView.h"
@@ -428,6 +429,15 @@ BContainerWindow::_CreateLayout()
 
 	fCountContainer = new BGroupView(B_HORIZONTAL, 0);
 	fPoseContainer->GridLayout()->AddView(fCountContainer, 0, 2);
+
+	// the breadcrumb bar spans the full window width at the very
+	// bottom, like the macOS Finder path bar; only for normal folder
+	// windows, and only when enabled in the settings
+	if (ShouldAddMenus() && settings.ShowBreadcrumbBar()) {
+		fBreadcrumbBar = new BBreadcrumbBar();
+		fPoseContainer->GridLayout()->AddView(fBreadcrumbBar, 0, 3, 2);
+	} else
+		fBreadcrumbBar = NULL;
 }
 
 
@@ -443,6 +453,7 @@ BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags,
 	fBorderedView(NULL),
 	fVScrollBarContainer(NULL),
 	fCountContainer(NULL),
+	fBreadcrumbBar(NULL),
 	fShortcuts(NULL),
 	fContextMenu(NULL),
 	fPoseContextMenu(NULL),
@@ -1046,6 +1057,14 @@ BContainerWindow::UpdateTitle()
 
 	if (Navigator() != NULL)
 		Navigator()->UpdateLocation(TargetModel(), kActionUpdatePath);
+
+	if (fBreadcrumbBar != NULL) {
+		BPath path;
+		TargetModel()->GetPath(&path);
+		if (path.InitCheck() == B_OK)
+			fBreadcrumbBar->SetPath(path.Path());
+	}
+
 }
 
 

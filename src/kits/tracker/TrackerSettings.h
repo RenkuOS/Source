@@ -108,6 +108,10 @@ public:
 	void SetShowNavigator(bool);
 	bool ShowSidebar();
 	void SetShowSidebar(bool);
+	bool ShowBreadcrumbBar();
+	void SetShowBreadcrumbBar(bool);
+	bool ShowTabs();
+	void SetShowTabs(bool);
 
 	void RecentCounts(int32* applications, int32* documents,
 		int32* folders);
