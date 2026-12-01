@@ -88,6 +88,7 @@ All rights reserved.
 #include "NavMenu.h"
 #include "Navigator.h"
 #include "BreadcrumbBar.h"
+#include "TabBar.h"
 #include "SidebarView.h"
 #include "OpenWithWindow.h"
 #include "PoseView.h"
@@ -122,6 +123,9 @@ struct StaggerOneParams {
 
 
 BRect BContainerWindow::sNewWindRect;
+static filter_result NewTabKeyFilter(BMessage* message, BHandler** target,
+	BMessageFilter* filter);
+
 static int32 sWindowStaggerBy;
 
 LockingList<AddOnInfo, true>* BContainerWindow::fAddOnsList
@@ -397,12 +401,21 @@ BContainerWindow::_CreateLayout()
 	fMenuContainer = new BGroupView(B_HORIZONTAL, 0);
 	fRootLayout->AddView(fMenuContainer);
 
+	// macOS-style tab bar across the window top; folder windows only.
+	// it is inserted before the pose container so it spans the full
+	// window width above the file listing
+	TrackerSettings settings;
+	if (ShouldAddMenus() && settings.ShowTabs()) {
+		fTabBar = new BTabBar();
+		fRootLayout->AddView(fTabBar);
+	} else
+		fTabBar = NULL;
+
 	fPoseContainer = new BGridView(0.0, 0.0);
 
 	// normal folder windows get the macOS-style sidebar next to the
 	// pose view; the desktop window (ShouldAddMenus() == false) and
 	// file panels (no layout) do not
-	TrackerSettings settings;
 	if (ShouldAddMenus() && settings.ShowSidebar()) {
 		fSidebar = new BSidebarView();
 		BScrollView* sidebarScroll = new BScrollView("SidebarScroll",
@@ -454,6 +467,11 @@ BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags,
 	fVScrollBarContainer(NULL),
 	fCountContainer(NULL),
 	fBreadcrumbBar(NULL),
+	fTabBar(NULL),
+	fTabSessions(NULL),
+	fTabSessionCount(0),
+	fTabSessionCapacity(0),
+	fCurrentTabIndex(0),
 	fShortcuts(NULL),
 	fContextMenu(NULL),
 	fPoseContextMenu(NULL),
@@ -497,6 +515,11 @@ BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags,
 		_CreateLayout();
 
 	AddCommonFilter(new BMessageFilter(B_MOUSE_DOWN, ActivateWindowFilter));
+	if (fTabBar != NULL) {
+		// ctrl+letter shortcuts arrive as control characters, which the
+		// normal shortcut machinery does not match; see NewTabKeyFilter
+		AddCommonFilter(new BMessageFilter(B_KEY_DOWN, NewTabKeyFilter));
+	}
 
 	if (runIt)
 		Run();
@@ -1065,6 +1088,7 @@ BContainerWindow::UpdateTitle()
 			fBreadcrumbBar->SetPath(path.Path());
 	}
 
+	_SyncCurrentTab();
 }
 
 
@@ -1392,6 +1416,172 @@ BContainerWindow::ResizeToFit()
 }
 
 
+
+// filter for ctrl+n new-tab: control-modified letters arrive as control
+// characters (0x0e for ctrl+n) rather than as 'n', so the normal shortcut
+// machinery can miss them; match both forms here
+static filter_result
+NewTabKeyFilter(BMessage* message, BHandler** target, BMessageFilter*)
+{
+	if (message->what != B_KEY_DOWN)
+		return B_DISPATCH_MESSAGE;
+
+	int32 modifiers = 0;
+	message->FindInt32("modifiers", &modifiers);
+	if ((modifiers & B_CONTROL_KEY) == 0)
+		return B_DISPATCH_MESSAGE;
+
+	int8 byte = 0;
+	if (message->FindInt8("byte", &byte) != B_OK)
+		return B_DISPATCH_MESSAGE;
+
+	if (byte == 'n' || byte == 'N' || byte == 0x0e) {
+		BHandler* handler = target != NULL ? *target : NULL;
+		BView* view = dynamic_cast<BView*>(handler);
+		if (view != NULL && view->Window() != NULL) {
+			view->Window()->PostMessage(kNewTab);
+			return B_SKIP_MESSAGE;
+		}
+	}
+	return B_DISPATCH_MESSAGE;
+}
+
+
+// #pragma mark - tab sessions
+
+
+struct BContainerWindow::TabSession {
+	entry_ref directory;
+	BString title;
+};
+
+
+void
+BContainerWindow::_EnsureTabCapacity(int32 count)
+{
+	if (count <= fTabSessionCapacity)
+		return;
+	int32 newCapacity = count + 4;
+	TabSession* sessions = new(std::nothrow) TabSession[newCapacity];
+	if (sessions == NULL)
+		return;
+	for (int32 i = 0; i < fTabSessionCount; i++)
+		sessions[i] = fTabSessions[i];
+	delete[] fTabSessions;
+	fTabSessions = sessions;
+	fTabSessionCapacity = newCapacity;
+}
+
+
+void
+BContainerWindow::_SyncCurrentTab()
+{
+	// record the window's current location into the active session and
+	// reflect it in the tab bar; called after every directory change
+	if (fTabBar == NULL || TargetModel() == NULL)
+		return;
+
+	if (fTabSessionCount == 0) {
+		// lazy seed: the first sync after window construction creates
+		// the initial tab for the window's starting directory
+		_EnsureTabCapacity(1);
+		if (fTabSessionCapacity < 1)
+			return;
+		fTabSessionCount = 1;
+		fCurrentTabIndex = 0;
+		const entry_ref* initialRef = TargetModel()->EntryRef();
+		if (initialRef != NULL)
+			fTabSessions[0].directory = *initialRef;
+		fTabSessions[0].title = TargetModel()->Name();
+		fTabBar->AddTab(fTabSessions[0].title.String());
+		fTabBar->SetCurrentTab(0);
+	}
+
+	TabSession& session = fTabSessions[fCurrentTabIndex];
+	const entry_ref* ref = TargetModel()->EntryRef();
+	if (ref != NULL)
+		session.directory = *ref;
+	session.title = TargetModel()->Name();
+
+	fTabBar->SetTabTitle(fCurrentTabIndex, session.title.String());
+}
+
+
+void
+BContainerWindow::_NewTab()
+{
+	if (fTabBar == NULL || TargetModel() == NULL)
+		return;
+
+	_SyncCurrentTab();
+
+	_EnsureTabCapacity(fTabSessionCount + 1);
+	if (fTabSessionCount >= fTabSessionCapacity)
+		return;
+
+	// the new tab opens at the current location, like macOS Finder
+	TabSession& session = fTabSessions[fTabSessionCount++];
+	const entry_ref* ref = TargetModel()->EntryRef();
+	if (ref != NULL)
+		session.directory = *ref;
+	session.title = TargetModel()->Name();
+
+	fCurrentTabIndex = fTabSessionCount - 1;
+	fTabBar->AddTab(session.title.String());
+	fTabBar->SetCurrentTab(fCurrentTabIndex);
+}
+
+
+void
+BContainerWindow::_CloseTab(int32 index)
+{
+	if (fTabBar == NULL || index < 0 || index >= fTabSessionCount)
+		return;
+
+	if (fTabSessionCount <= 1) {
+		// closing the last tab closes the window, like macOS Finder
+		PostMessage(B_QUIT_REQUESTED);
+		return;
+	}
+
+	for (int32 i = index; i < fTabSessionCount - 1; i++)
+		fTabSessions[i] = fTabSessions[i + 1];
+	fTabSessionCount--;
+
+	fTabBar->RemoveTab(index);
+
+	if (index == fCurrentTabIndex) {
+		if (fCurrentTabIndex >= fTabSessionCount)
+			fCurrentTabIndex = fTabSessionCount - 1;
+		fTabBar->SetCurrentTab(fCurrentTabIndex);
+		entry_ref ref = fTabSessions[fCurrentTabIndex].directory;
+		SwitchDirectory(&ref);
+	} else if (index < fCurrentTabIndex) {
+		fCurrentTabIndex--;
+		fTabBar->SetCurrentTab(fCurrentTabIndex);
+	}
+}
+
+
+void
+BContainerWindow::_SwitchToTab(int32 index)
+{
+	if (fTabBar == NULL || index < 0 || index >= fTabSessionCount
+		|| index == fCurrentTabIndex)
+		return;
+
+	// stash the live location in the outgoing session, then adopt the
+	// target session's directory
+	_SyncCurrentTab();
+
+	fCurrentTabIndex = index;
+	fTabBar->SetCurrentTab(index);
+
+	entry_ref ref = fTabSessions[index].directory;
+	SwitchDirectory(&ref);
+}
+
+
 void
 BContainerWindow::MessageReceived(BMessage* message)
 {
@@ -1562,6 +1752,27 @@ BContainerWindow::MessageReceived(BMessage* message)
 			UpdateBackgroundImage();
 			break;
 
+		case kMsgTabSelected:
+		{
+			int32 index = -1;
+			if (message->FindInt32("index", &index) == B_OK)
+				_SwitchToTab(index);
+			break;
+		}
+
+		case kMsgTabNewRequested:
+		case kNewTab:
+			_NewTab();
+			break;
+
+		case kMsgTabCloseRequested:
+		{
+			int32 index = -1;
+			if (message->FindInt32("index", &index) == B_OK)
+				_CloseTab(index);
+			break;
+		}
+
 		case kSwitchDirectory:
 		{
 			entry_ref ref;
@@ -1583,6 +1794,7 @@ BContainerWindow::MessageReceived(BMessage* message)
 				be_app->PostMessage(message);
 			} else {
 				SwitchDirectory(&ref);
+				_SyncCurrentTab();
 
 				if (Navigator() != NULL) {
 					// update Navigation bar
@@ -1788,6 +2000,11 @@ BContainerWindow::AddFileMenu(BMenu* menu)
 	menu->AddItem(Shortcuts()->FindItem());
 	if (ShouldHaveNewFolderItem())
 		menu->AddItem(Shortcuts()->NewFolderItem());
+	if (fTabBar != NULL) {
+		// ctrl+n, mirroring the macOS Finder "New Tab" shortcut
+		menu->AddItem(new BMenuItem(B_TRANSLATE("New tab"),
+			new BMessage(kNewTab), 'N', B_CONTROL_KEY));
+	}
 	menu->AddSeparatorItem();
 
 	menu->AddItem(Shortcuts()->OpenItem());
