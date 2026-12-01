@@ -1087,6 +1087,16 @@ BContainerWindow::UpdateTitle()
 		SetTitle(TargetModel()->Name());
 	}
 
+	_NotifyLocationChanged();
+}
+
+
+// propagates the window's current location to all auxilliary views
+// that track it; extracted from UpdateTitle() which accumulated one
+// bolted-on notification per feature over time
+void
+BContainerWindow::_NotifyLocationChanged()
+{
 	if (Navigator() != NULL)
 		Navigator()->UpdateLocation(TargetModel(), kActionUpdatePath);
 
