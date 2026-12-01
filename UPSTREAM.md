@@ -48,6 +48,9 @@ before it's imported, never cherry-picked verbatim, and the rework is named in i
 | 2026-11-30 | `5f092542b6` | ipv4: Check that the mutex is locked only in IPv4Multicast. | Follow-up to `533cec96bc`: joining and leaving a group now expects the caller to hold the lock instead of taking it again |
 | 2026-11-30 | `be5f346940` | ipv4: Clear multicast states with the lock held. | Required with `5f092542b6`: a closing socket left its groups without holding the lock (upstream #20386) |
 | 2026-11-30 | `e6ecc742c1` | ipv4: UnblockSource/DropSSM must remove the source address | `IP_UNBLOCK_SOURCE` and `IP_DROP_SOURCE_MEMBERSHIP` added the source again instead of removing it, so an unblocked source stayed blocked and dropping the last source did not leave the group. IPv4 and IPv6. Our own change, merged upstream as Gerrit 11850 |
+| 2026-12-01 | `31add1ce44` | usb: give ehci/uhci/ohci a spinlock per controller instance. | OHCI's interrupt handler serialised on a function-static spinlock shared by every OHCI controller in the machine, so each one spun on an unrelated controller's lock with interrupts disabled. OHCI part only: EHCI and UHCI got the same change here in #37 (`698d1c3159`) |
+| 2026-12-01 | `82df65071e` | usb: process only hub descriptor requests as class | Fixes upstream #20399: every descriptor request to a hub went out as a class request, so a hub's device, configuration and string descriptors were asked for with the wrong request type |
+| 2026-12-01 | `aec85863ef` | ehci: fix the alignment check | The iTD/siTD alignment check tested a single bit, so a misaligned physical base could pass. It now tests the whole 32-byte alignment |
 
 ## Declined
 
