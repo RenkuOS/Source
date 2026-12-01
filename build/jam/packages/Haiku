@@ -225,6 +225,7 @@ AddDriversToPackage input :
 	wacom
 	;
 AddDriversToPackage power :
+	intel_cpu_thermal@x86,x86_64
 	intel_energy@x86,x86_64
 	;
 AddDriversToPackage misc :
