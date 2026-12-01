@@ -54,6 +54,8 @@ All rights reserved.
 #include <PopUpMenu.h>
 #include <Roster.h>
 #include <Screen.h>
+#include <ScrollView.h>
+#include <SplitView.h>
 #include <UnicodeChar.h>
 #include <Volume.h>
 #include <VolumeRoster.h>
@@ -85,6 +87,7 @@ All rights reserved.
 #include "MountMenu.h"
 #include "NavMenu.h"
 #include "Navigator.h"
+#include "SidebarView.h"
 #include "OpenWithWindow.h"
 #include "PoseView.h"
 #include "QueryContainerWindow.h"
@@ -443,7 +446,31 @@ BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags,
 		fRootLayout->AddView(fMenuContainer);
 
 		fPoseContainer = new BGridView(0.0, 0.0);
-		fRootLayout->AddView(fPoseContainer);
+
+		// normal folder windows get the macOS-style sidebar next to the
+		// pose view; the desktop window (ShouldAddMenus() == false) and
+		// file panels (no layout) do not
+		TrackerSettings settings;
+		if (ShouldAddMenus() && settings.ShowSidebar()) {
+			fSidebar = new BSidebarView();
+			BScrollView* sidebarScroll = new BScrollView("SidebarScroll",
+				fSidebar, 0, false, true, B_NO_BORDER);
+			sidebarScroll->SetExplicitMinSize(BSize(110.0f, B_SIZE_UNSET));
+			sidebarScroll->SetExplicitPreferredSize(
+				BSize(170.0f, B_SIZE_UNSET));
+			sidebarScroll->SetExplicitMaxSize(BSize(320.0f, B_SIZE_UNSET));
+
+			fSplitView = new BSplitView(B_HORIZONTAL, 0);
+			fSplitView->AddChild(sidebarScroll);
+			fSplitView->AddChild(fPoseContainer);
+			fSplitView->SetItemWeight(0, 0.0f, false);
+			fSplitView->SetItemWeight(1, 1.0f, false);
+			fRootLayout->AddView(fSplitView);
+		} else {
+			fSidebar = NULL;
+			fSplitView = NULL;
+			fRootLayout->AddView(fPoseContainer);
+		}
 
 		fBorderedView = new BorderedView;
 		fPoseContainer->GridLayout()->AddView(fBorderedView, 0, 1);
