@@ -134,6 +134,7 @@ const uint32 kEjectWhenUnmountingChanged = 'Ewum';
 const uint32 kWindowsShowFullPathChanged = 'Wsfp';
 const uint32 kSingleWindowBrowseChanged = 'Osmw';
 const uint32 kShowNavigatorChanged = 'Snvc';
+const uint32 kShowSidebarChanged = 'Ssbc';
 const uint32 kShowSelectionWhenInactiveChanged = 'Sswi';
 const uint32 kTransparentSelectionChanged = 'Trse';
 const uint32 kSortFolderNamesFirstChanged = 'Sfnf';
