@@ -54,6 +54,8 @@ All rights reserved.
 #include <PopUpMenu.h>
 #include <Roster.h>
 #include <Screen.h>
+#include <ScrollView.h>
+#include <SplitView.h>
 #include <UnicodeChar.h>
 #include <Volume.h>
 #include <VolumeRoster.h>
@@ -85,6 +87,8 @@ All rights reserved.
 #include "MountMenu.h"
 #include "NavMenu.h"
 #include "Navigator.h"
+#include "BreadcrumbBar.h"
+#include "SidebarView.h"
 #include "OpenWithWindow.h"
 #include "PoseView.h"
 #include "QueryContainerWindow.h"
@@ -380,6 +384,63 @@ AddMimeTypeString(BStringList& list, Model* model)
 //	#pragma mark - BContainerWindow
 
 
+void
+BContainerWindow::_CreateLayout()
+{
+	SetFlags(Flags() | B_AUTO_UPDATE_SIZE_LIMITS);
+
+	fRootLayout = new BGroupLayout(B_VERTICAL, 0);
+	fRootLayout->SetInsets(0);
+	SetLayout(fRootLayout);
+	fRootLayout->Owner()->AdoptSystemColors();
+
+	fMenuContainer = new BGroupView(B_HORIZONTAL, 0);
+	fRootLayout->AddView(fMenuContainer);
+
+	fPoseContainer = new BGridView(0.0, 0.0);
+
+	// normal folder windows get the macOS-style sidebar next to the
+	// pose view; the desktop window (ShouldAddMenus() == false) and
+	// file panels (no layout) do not
+	TrackerSettings settings;
+	if (ShouldAddMenus() && settings.ShowSidebar()) {
+		fSidebar = new BSidebarView();
+		BScrollView* sidebarScroll = new BScrollView("SidebarScroll",
+			fSidebar, 0, false, true, B_NO_BORDER);
+		sidebarScroll->SetExplicitMinSize(BSize(110.0f, B_SIZE_UNSET));
+		sidebarScroll->SetExplicitPreferredSize(
+			BSize(170.0f, B_SIZE_UNSET));
+		sidebarScroll->SetExplicitMaxSize(BSize(320.0f, B_SIZE_UNSET));
+
+		fSplitView = new BSplitView(B_HORIZONTAL, 0);
+		fSplitView->AddChild(sidebarScroll);
+		fSplitView->AddChild(fPoseContainer);
+		fSplitView->SetItemWeight(0, 0.0f, false);
+		fSplitView->SetItemWeight(1, 1.0f, false);
+		fRootLayout->AddView(fSplitView);
+	} else {
+		fSidebar = NULL;
+		fSplitView = NULL;
+		fRootLayout->AddView(fPoseContainer);
+	}
+
+	fBorderedView = new BorderedView;
+	fPoseContainer->GridLayout()->AddView(fBorderedView, 0, 1);
+
+	fCountContainer = new BGroupView(B_HORIZONTAL, 0);
+	fPoseContainer->GridLayout()->AddView(fCountContainer, 0, 2);
+
+	// the breadcrumb bar spans the full window width at the very
+	// bottom, like the macOS Finder path bar; only for normal folder
+	// windows, and only when enabled in the settings
+	if (ShouldAddMenus() && settings.ShowBreadcrumbBar()) {
+		fBreadcrumbBar = new BBreadcrumbBar();
+		fPoseContainer->GridLayout()->AddView(fBreadcrumbBar, 0, 3, 2);
+	} else
+		fBreadcrumbBar = NULL;
+}
+
+
 BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags, window_look look,
 	window_feel feel, uint32 windowFlags, uint32 workspace, bool useLayout, bool runIt)
 	:
@@ -392,6 +453,7 @@ BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags,
 	fBorderedView(NULL),
 	fVScrollBarContainer(NULL),
 	fCountContainer(NULL),
+	fBreadcrumbBar(NULL),
 	fShortcuts(NULL),
 	fContextMenu(NULL),
 	fPoseContextMenu(NULL),
@@ -431,26 +493,8 @@ BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags,
 		list->AddItem(this);
 	}
 
-	if (fUsesLayout) {
-		SetFlags(Flags() | B_AUTO_UPDATE_SIZE_LIMITS);
-
-		fRootLayout = new BGroupLayout(B_VERTICAL, 0);
-		fRootLayout->SetInsets(0);
-		SetLayout(fRootLayout);
-		fRootLayout->Owner()->AdoptSystemColors();
-
-		fMenuContainer = new BGroupView(B_HORIZONTAL, 0);
-		fRootLayout->AddView(fMenuContainer);
-
-		fPoseContainer = new BGridView(0.0, 0.0);
-		fRootLayout->AddView(fPoseContainer);
-
-		fBorderedView = new BorderedView;
-		fPoseContainer->GridLayout()->AddView(fBorderedView, 0, 1);
-
-		fCountContainer = new BGroupView(B_HORIZONTAL, 0);
-		fPoseContainer->GridLayout()->AddView(fCountContainer, 0, 2);
-	}
+	if (fUsesLayout)
+		_CreateLayout();
 
 	AddCommonFilter(new BMessageFilter(B_MOUSE_DOWN, ActivateWindowFilter));
 
@@ -1013,6 +1057,14 @@ BContainerWindow::UpdateTitle()
 
 	if (Navigator() != NULL)
 		Navigator()->UpdateLocation(TargetModel(), kActionUpdatePath);
+
+	if (fBreadcrumbBar != NULL) {
+		BPath path;
+		TargetModel()->GetPath(&path);
+		if (path.InitCheck() == B_OK)
+			fBreadcrumbBar->SetPath(path.Path());
+	}
+
 }
 
 
