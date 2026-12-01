@@ -548,7 +548,14 @@ MediaAddonServer::_ScanAddOnFlavors(BMediaAddOn* addon)
 	TRACE("%" B_PRId32 " old flavors, %" B_PRId32 " new flavors\n",
 		oldFlavorCount, newFlavorCount);
 
-	// during the first update (i == 0), the server removes old dormant_flavor_infos
+	// The first flavor registered tells the server to drop the add-on's old
+	// dormant_flavor_infos: the first one actually registered, not index 0.
+	// An add-on can refuse an index -- hmulti_audio keeps the slot of a
+	// departed device and refuses it -- and with index 0 refused the purge was
+	// never sent: every flavor ever seen stayed listed, so Media preferences
+	// offered an Edirol FA-101 that no longer existed beside the one that did,
+	// and the saved default kept matching the old one (2026-11-05).
+	bool purged = false;
 	for (int i = 0; i < newFlavorCount; i++) {
 		const flavor_info* flavorInfo;
 		TRACE("flavor %d:\n", i);
@@ -580,7 +587,7 @@ MediaAddonServer::_ScanAddOnFlavors(BMediaAddOn* addon)
 		// The server should remove previously registered "dormant_flavor_info"s
 		// during the first update, but after  the first iteration, we don't
 		// want the server to anymore remove old dormant_flavor_infos
-		message->purge_id = i == 0 ? addonID : 0;
+		message->purge_id = purged ? 0 : addonID;
 
 		message->type = dormantFlavorInfo.TypeCode();
 		message->flattened_size = flattenedSize;
@@ -591,7 +598,8 @@ MediaAddonServer::_ScanAddOnFlavors(BMediaAddOn* addon)
 		if (status != B_OK) {
 			ERROR("MediaAddonServer::_ScanAddOnFlavors: couldn't register "
 				"dormant node: %s\n", strerror(status));
-		}
+		} else
+			purged = true;
 
 		free(message);
 	}
