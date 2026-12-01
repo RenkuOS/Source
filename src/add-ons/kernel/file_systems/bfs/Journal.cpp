@@ -684,11 +684,10 @@ Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
 
 	journal->fUsed -= logEntry->Length();
 	journal->fEntries.Remove(logEntry);
-	mutex_unlock(&journal->fEntriesLock);
-
-	delete logEntry;
 
 	// update the superblock, and change the disk's state, if necessary
+	// (still under fEntriesLock, so that this cannot interleave with
+	// _WriteTransactionToLog() publishing a new entry)
 
 	if (update) {
 		if (superBlock.log_start == superBlock.log_end)
@@ -702,6 +701,9 @@ Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
 
 		journal->fVolume->LogStart() = superBlock.LogStart();
 	}
+	mutex_unlock(&journal->fEntriesLock);
+
+	delete logEntry;
 }
 
 
@@ -896,7 +898,22 @@ Journal::_WriteTransactionToLog()
 	logEntry->SetTransactionID(fTransactionID);
 #endif
 
-	// Update the log end pointer in the superblock
+	// The log entry must be on disk before the superblock points to it,
+	// or a crash could leave a log end that covers garbage, which would then
+	// be "replayed". If that call fails, we can't do anything about it anyway.
+	ioctl(fVolume->Device(), B_FLUSH_DRIVE_CACHE);
+
+	// Update the log end pointer in the superblock. Add the entry to the
+	// list at the same time, under the lock _TransactionWritten() holds: it
+	// moves the log start to the next listed entry, or to the log end if
+	// there is none, so the entry must never be missing from the list once
+	// the log end includes it, or the log start could skip over it.
+	// Holding the lock also keeps the superblock writes from both places
+	// from overlapping.
+
+	mutex_lock(&fEntriesLock);
+	fEntries.Add(logEntry);
+	fUsed += logEntry->Length();
 
 	fVolume->SuperBlock().flags = SUPER_BLOCK_DISK_DIRTY;
 	fVolume->SuperBlock().log_end = HOST_ENDIAN_TO_BFS_INT64(logPosition);
@@ -905,19 +922,14 @@ Journal::_WriteTransactionToLog()
 
 	fVolume->LogEnd() = logPosition;
 	T(LogEntry(logEntry, fVolume->LogEnd(), true));
+	mutex_unlock(&fEntriesLock);
 
-	// We need to flush the drives own cache here to ensure
-	// disk consistency.
-	// If that call fails, we can't do anything about it anyway
+	// The superblock must be on disk before any block of this transaction
+	// is written back in place (that can start once it has ended).
 	ioctl(fVolume->Device(), B_FLUSH_DRIVE_CACHE);
 
 	// at this point, we can finally end the transaction - we're in
 	// a guaranteed valid state
-
-	mutex_lock(&fEntriesLock);
-	fEntries.Add(logEntry);
-	fUsed += logEntry->Length();
-	mutex_unlock(&fEntriesLock);
 
 	if (detached) {
 		fTransactionID = cache_detach_sub_transaction(fVolume->BlockCache(),
