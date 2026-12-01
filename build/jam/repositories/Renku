@@ -7,6 +7,9 @@ MakeLocate $(haikuRepository)
 	: $(HAIKU_PACKAGE_REPOSITORIES_DIR_$(HAIKU_PACKAGING_ARCH)) ;
 
 local repoInfo = <repository-info-template>renku ;
+if $(HAIKU_PACKAGING_ARCH) = arm64 {
+	repoInfo = <repository-info-template>renku_arm64 ;
+}
 SEARCH on $(repoInfo) = $(HAIKU_TOP)/src/data/repository_infos ;
 
 local secondaryArchs = $(TARGET_PACKAGING_ARCHS[2-]) ;
