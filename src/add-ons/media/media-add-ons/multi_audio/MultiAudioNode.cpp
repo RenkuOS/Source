@@ -364,6 +364,7 @@ MultiAudioNode::MultiAudioNode(BMediaAddOn* addon, const char* name,
 	fDevice(device),
 	fWeb(NULL),
 	fBufferLabelsRate(0),
+	fBufferLabelsInputRate(0),
 	fBufferLabelsDefault(0),
 	fConfig()
 {
@@ -2109,6 +2110,7 @@ MultiAudioNode::_CreateBufferFramesParameter(BParameterGroup* group)
 	// of one buffer, not the latency, which depends on the driver and the
 	// device as well (docs/LATENCY.md measures it).
 	fBufferLabelsRate = fDevice->FormatInfo().output.rate;
+	fBufferLabelsInputRate = fDevice->FormatInfo().input.rate;
 	fBufferLabelsDefault = _DefaultBufferLength();
 	float rate = MultiAudio::convert_to_sample_rate(fBufferLabelsRate);
 
@@ -2205,8 +2207,9 @@ MultiAudioNode::_OfferedBufferFrames(uint32 frames)
 
 /*!	Makes the parameter web again if the buffer size menu's labels are out
 	of date: the output rate changed, or the driver's default length became
-	known or changed with it. SetParameterWeb() deletes the old web and tells
-	watchers (Media preferences redraws on it).
+	known or changed with it, or the input rate changed, which sets the
+	capture lengths the items show ("; capture 441"). SetParameterWeb()
+	deletes the old web and tells watchers (Media preferences redraws on it).
 */
 void
 MultiAudioNode::_UpdateBufferFramesLabels()
@@ -2214,6 +2217,7 @@ MultiAudioNode::_UpdateBufferFramesLabels()
 	if (fWeb == NULL || !offers_buffer_frames(fDevice->Path()))
 		return;
 	if (fDevice->FormatInfo().output.rate == fBufferLabelsRate
+		&& fDevice->FormatInfo().input.rate == fBufferLabelsInputRate
 		&& _DefaultBufferLength() == fBufferLabelsDefault)
 		return;
 
