@@ -34,6 +34,7 @@
 
 #include <Autolock.h>
 #include <Locker.h>
+#include <MediaNode.h>
 #include <Message.h>
 #include <OS.h>
 
@@ -192,6 +193,17 @@ NotificationManager::SendNotifications(BMessage *msg)
 	msg->what = what;
 
 	TRACE("NotificationManager::SendNotifications what %#lx\n", what);
+
+	// A physical node whose device was unplugged or came back (multi_audio's
+	// _ReportDevicePresence()). The default devices follow it. Only queued
+	// here: DefaultManager handles it on its rescan thread.
+	if (what == BMediaNode::B_NODE_IN_DISTRESS) {
+		bool present;
+		int32 nodeID;
+		if (msg->FindBool("device_present", &present) == B_OK
+			&& msg->FindInt32("be:node_id", &nodeID) == B_OK)
+			gNodeManager->DevicePresenceChanged(nodeID, present);
+	}
 
 	// Collect the receivers under the lock, send without it. Each send may
 	// take TIMEOUT when a receiver does not read its port, and CleanupTeam(),
