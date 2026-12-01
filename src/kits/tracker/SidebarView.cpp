@@ -159,7 +159,9 @@ BSidebarView::BSidebarView()
 	BListView("SidebarList", B_SINGLE_SELECTION_LIST),
 	fContextMenu(NULL),
 	fInitStatus(B_OK),
-	fNavigating(false)
+	fNavigating(false),
+	fDragCandidate(-1),
+	fDropTarget(-1)
 {
 	SetViewColor(ui_color(B_PANEL_BACKGROUND_COLOR));
 	SetLowColor(ui_color(B_LIST_BACKGROUND_COLOR));
@@ -265,7 +267,118 @@ BSidebarView::MouseDown(BPoint where)
 		}
 	}
 
+	SidebarItem* item = index >= 0
+		? dynamic_cast<SidebarItem*>(ItemAt(index)) : NULL;
+	if ((buttons & B_PRIMARY_MOUSE_BUTTON) != 0 && item != NULL
+		&& item->IsFavorite() && !item->IsHeader())
+		fDragCandidate = index;
+	else
+		fDragCandidate = -1;
+
 	BListView::MouseDown(where);
+}
+
+
+void
+BSidebarView::MouseMoved(BPoint where, uint32 transit,
+	const BMessage* dragMessage)
+{
+	if (fDragCandidate >= 0) {
+		int32 buttons = 0;
+		if (Window() != NULL && Window()->CurrentMessage() != NULL)
+			Window()->CurrentMessage()->FindInt32("buttons", &buttons);
+
+		if ((buttons & B_PRIMARY_MOUSE_BUTTON) == 0) {
+			// button released without MouseUp reaching us (e.g. the
+			// pointer left the view); cancel any pending drag
+			_ResetDragState();
+		} else {
+			int32 target = IndexOf(where);
+			if (target != fDropTarget && _IsValidDropTarget(target)) {
+				fDropTarget = target;
+				Invalidate();
+			} else if (target < 0 && fDropTarget >= 0) {
+				fDropTarget = -1;
+				Invalidate();
+			}
+		}
+	}
+	BListView::MouseMoved(where, transit, dragMessage);
+}
+
+
+void
+BSidebarView::MouseUp(BPoint where)
+{
+	if (fDragCandidate >= 0) {
+		int32 target = IndexOf(where);
+		if (_IsValidDropTarget(target) && target != fDragCandidate)
+			_MoveFavorite(fDragCandidate, target);
+		_ResetDragState();
+	}
+	BListView::MouseUp(where);
+}
+
+
+void
+BSidebarView::Draw(BRect updateRect)
+{
+	BListView::Draw(updateRect);
+
+	// insertion marker while reordering favorites
+	if (fDropTarget >= 0 && fDropTarget < CountItems()) {
+		BListItem* item = ItemAt(fDropTarget);
+		if (item != NULL) {
+			BRect frame = ItemFrame(fDropTarget);
+			SetHighColor(ui_color(B_CONTROL_HIGHLIGHT_COLOR));
+			StrokeLine(BPoint(frame.left + kEntryIndent, frame.top),
+				BPoint(frame.right - 4.0f, frame.top));
+			StrokeLine(BPoint(frame.left + kEntryIndent, frame.top + 1.0f),
+				BPoint(frame.right - 4.0f, frame.top + 1.0f));
+		}
+	}
+}
+
+
+bool
+BSidebarView::_IsValidDropTarget(int32 index) const
+{
+	if (index < 0)
+		return false;
+	SidebarItem* item = dynamic_cast<SidebarItem*>(ItemAt(index));
+	// reordering is only meaningful inside the Favourites section
+	return item != NULL && item->IsFavorite() && !item->IsHeader();
+}
+
+
+void
+BSidebarView::_MoveFavorite(int32 fromIndex, int32 toIndex)
+{
+	if (fromIndex == toIndex)
+		return;
+
+	fNavigating = true;
+	BListItem* item = RemoveItem(fromIndex);
+	if (item != NULL) {
+		if (!AddItem(item, toIndex))
+			delete item;
+		else
+			Select(toIndex);
+	}
+	fNavigating = false;
+	_SaveFavorites();
+	Invalidate();
+}
+
+
+void
+BSidebarView::_ResetDragState()
+{
+	bool hadTarget = fDropTarget >= 0;
+	fDragCandidate = -1;
+	fDropTarget = -1;
+	if (hadTarget)
+		Invalidate();
 }
 
 
