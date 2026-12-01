@@ -387,6 +387,10 @@ enum {
 	AS_SET_COMPOSITED_WOBBLINESS,
 	AS_GET_COMPOSITED_WOBBLINESS,
 
+	// Screen rotation, in degrees clockwise
+	AS_SCREEN_SET_ROTATION,
+	AS_SCREEN_GET_ROTATION,
+
 	// A window's contents from its compositor buffer, scaled into a bitmap
 	AS_GET_WINDOW_PREVIEW,
 

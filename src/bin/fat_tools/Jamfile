@@ -1,0 +1,32 @@
+SubDir HAIKU_TOP src bin fat_tools ;
+
+include [ FDirName $(HAIKU_TOP) src add-ons kernel file_systems fat JamCommon ] ;
+
+SEARCH_SOURCE += $(fatTop) ;
+SEARCH_SOURCE += [ FDirName $(fatTop) bsd fs msdosfs ] ;
+
+local defines = [ FDefines TOOL USER=1 ] ;
+SubDirCcFlags $(defines) ;
+SubDirC++Flags $(defines) ;
+
+UsePrivateKernelHeaders ;
+UseHeaders [ FDirName $(HAIKU_TOP) headers compatibility bsd ] : true ;
+
+Application fatdumpdir :
+	fatdumpdir.cpp
+	: libkernelland_emu.so [ TargetLibstdc++ ]
+;
+
+Application fatfixname :
+	fatfixname.cpp
+	convertutf.cpp
+	encodings.cpp
+	encodings_bsd.cpp
+	msdosfs_conv.c
+	: be [ TargetLibstdc++ ]
+;
+
+# The UTF-8/UTF-16 conversion is all fatfixname took from libkernelland_emu,
+# which is not installed with the system.
+SEARCH on [ FGristFiles convertutf.cpp ]
+	= [ FDirName $(HAIKU_TOP) src system kernel util ] ;

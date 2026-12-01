@@ -23,6 +23,7 @@
 #include <MediaAddOn.h>
 #include <MediaRoster.h>
 #include <MenuField.h>
+#include <ParameterWeb.h>
 #include <PopUpMenu.h>
 #include <String.h>
 #include <StringView.h>
@@ -30,6 +31,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "MediaWindow.h"
 
@@ -40,6 +42,51 @@
 #define MEDIA_DEFAULT_INPUT_CHANGE 'dich'
 #define MEDIA_DEFAULT_OUTPUT_CHANGE 'doch'
 #define MEDIA_SHOW_HIDE_VOLUME_CONTROL 'shvc'
+#define MEDIA_SHOW_SINGLE_CHANNELS 'shsc'
+#define MEDIA_MONO_OUTPUT_CHANGED 'mnoc'
+
+
+// The mixer's "Single-channel output plays:" parameter,
+// PARAM_ETC(100) in src/add-ons/media/media-add-ons/mixer/AudioMixer.cpp.
+// Its values are MONO_OUTPUT_SUM, _LEFT and _RIGHT (MixerSettings.h).
+static const int32 kMixerMonoOutputParameter = (100 << 16) | 0x4;
+
+
+// Reads the mixer's mono output setting into *value, or sets it to *value.
+static status_t
+mixer_mono_output(int32* value, bool set)
+{
+	BMediaRoster* roster = BMediaRoster::Roster();
+	media_node mixer;
+	status_t status = roster->GetAudioMixer(&mixer);
+	if (status != B_OK)
+		return status;
+
+	BParameterWeb* web = NULL;
+	status = roster->GetParameterWebFor(mixer, &web);
+	if (status == B_OK) {
+		status = B_NAME_NOT_FOUND;
+		for (int32 i = 0; i < web->CountParameters(); i++) {
+			BParameter* parameter = web->ParameterAt(i);
+			if (parameter->ID() != kMixerMonoOutputParameter
+				|| parameter->Type() != BParameter::B_DISCRETE_PARAMETER) {
+				continue;
+			}
+			if (set) {
+				status = parameter->SetValue(value, sizeof(int32),
+					system_time());
+			} else {
+				size_t size = sizeof(int32);
+				bigtime_t when;
+				status = parameter->GetValue(value, &size, &when);
+			}
+			break;
+		}
+		delete web;
+	}
+	roster->ReleaseNode(mixer);
+	return status;
+}
 
 
 SettingsView::SettingsView()
@@ -319,6 +366,13 @@ ChannelMenuItem::Invoke(BMessage* message)
 
 
 AudioSettingsView::AudioSettingsView()
+	:
+	fChannelMenu(NULL),
+	fVolumeCheckBox(NULL),
+	fSingleChannelsCheckBox(NULL),
+	fMonoMenu(NULL),
+	fMonoMenuField(NULL),
+	fHasChannelNode(false)
 {
 	BBox* defaultsBox = new BBox("defaults");
 	defaultsBox->SetLabel(B_TRANSLATE("Defaults"));
@@ -335,7 +389,9 @@ AudioSettingsView::AudioSettingsView()
 			B_USE_DEFAULT_SPACING)
 		.AddMenuField(inputMenuField, 0, 0, B_ALIGN_HORIZONTAL_UNSET, 1, 3, 1)
 		.AddMenuField(outputMenuField, 0, 1)
-		.AddMenuField(_MakeChannelMenu(), 2, 1);
+		.AddMenuField(_MakeChannelMenu(), 2, 1)
+		.Add(_MakeSingleChannelsCheckBox(), 2, 2, 2, 1)
+		.AddMenuField(_MakeMonoMenu(), 2, 3);
 
 	defaultsBox->AddChild(defaultsGridView);
 
@@ -358,6 +414,7 @@ AudioSettingsView::SetDefaultChannel(int32 channelID)
 		ChannelMenuItem* item = _ChannelMenuItemAt(i);
 		item->SetMarked(item->DestinationID() == channelID);
 	}
+	_UpdateMonoMenu();
 }
 
 
@@ -369,6 +426,8 @@ AudioSettingsView::AttachedToWindow()
 	BMessenger thisMessenger(this);
 	fChannelMenu->SetTargetForItems(thisMessenger);
 	fVolumeCheckBox->SetTarget(thisMessenger);
+	fSingleChannelsCheckBox->SetTarget(thisMessenger);
+	fMonoMenu->SetTargetForItems(thisMessenger);
 }
 
 
@@ -388,8 +447,27 @@ AudioSettingsView::MessageReceived(BMessage* message)
 					roster->SetAudioOutput(*item->Input());
 				} else
 					fprintf(stderr, "ChannelMenuItem not found\n");
+				_UpdateMonoMenu();
 			}
 			break;
+		case MEDIA_SHOW_SINGLE_CHANNELS:
+			if (fHasChannelNode)
+				_FillChannelMenu(&fChannelNodeInfo);
+			_UpdateMonoMenu();
+			break;
+		case MEDIA_MONO_OUTPUT_CHANGED:
+		{
+			int32 source;
+			if (message->FindInt32("source", &source) == B_OK) {
+				status_t status = mixer_mono_output(&source, true);
+				if (status != B_OK) {
+					fprintf(stderr, "Couldn't set the mixer's mono output: "
+						"%s\n", strerror(status));
+				}
+			}
+			_UpdateMonoMenu();
+			break;
+		}
 		case MEDIA_SHOW_HIDE_VOLUME_CONTROL:
 		{
 			if (fVolumeCheckBox->Value() == B_CONTROL_ON)
@@ -473,10 +551,89 @@ AudioSettingsView::_MakeVolumeCheckBox()
 }
 
 
+BCheckBox*
+AudioSettingsView::_MakeSingleChannelsCheckBox()
+{
+	// Off at every start; the current default is listed anyway.
+	fSingleChannelsCheckBox = new BCheckBox("singleChannelsCheckBox",
+		B_TRANSLATE("Show single channels"),
+		new BMessage(MEDIA_SHOW_SINGLE_CHANNELS));
+	return fSingleChannelsCheckBox;
+}
+
+
+BMenuField*
+AudioSettingsView::_MakeMonoMenu()
+{
+	static const struct {
+		int32		source;
+		const char*	label;
+	} kSources[] = {
+		// MONO_OUTPUT_SUM, _LEFT and _RIGHT in the mixer
+		{ 0, B_TRANSLATE_MARK("Left and right, mixed") },
+		{ 1, B_TRANSLATE_MARK("Left channel") },
+		{ 2, B_TRANSLATE_MARK("Right channel") }
+	};
+
+	fMonoMenu = new BPopUpMenu(B_TRANSLATE("<none>"));
+	fMonoMenu->SetLabelFromMarked(true);
+	for (size_t i = 0; i < sizeof(kSources) / sizeof(kSources[0]); i++) {
+		BMessage* message = new BMessage(MEDIA_MONO_OUTPUT_CHANGED);
+		message->AddInt32("source", kSources[i].source);
+		fMonoMenu->AddItem(new BMenuItem(B_TRANSLATE_NOCOLLECT(
+			kSources[i].label), message));
+	}
+
+	fMonoMenuField = new BMenuField("monoMenuField",
+		B_TRANSLATE("Mono output plays:"), fMonoMenu);
+	fMonoMenuField->Hide();
+	return fMonoMenuField;
+}
+
+
+// The mono output menu shows with the single channels, or while
+// one is the default, and is only enabled while one is the default: the
+// mixer's setting does nothing for a stereo output.
+void
+AudioSettingsView::_UpdateMonoMenu()
+{
+	ChannelMenuItem* item
+		= static_cast<ChannelMenuItem*>(fChannelMenu->FindMarked());
+	bool singleChannel = item != NULL
+		&& item->Input()->format.type == B_MEDIA_RAW_AUDIO
+		&& item->Input()->format.u.raw_audio.channel_count == 1;
+
+	int32 source;
+	bool known = mixer_mono_output(&source, false) == B_OK;
+	for (int32 i = 0; i < fMonoMenu->CountItems(); i++) {
+		BMenuItem* sourceItem = fMonoMenu->ItemAt(i);
+		int32 itemSource;
+		sourceItem->SetMarked(known
+			&& sourceItem->Message()->FindInt32("source", &itemSource) == B_OK
+			&& itemSource == source);
+	}
+	fMonoMenuField->SetEnabled(known && singleChannel);
+
+	bool visible = singleChannel
+		|| fSingleChannelsCheckBox->Value() == B_CONTROL_ON;
+	if (visible && fMonoMenuField->IsHidden(fMonoMenuField))
+		fMonoMenuField->Show();
+	else if (!visible && !fMonoMenuField->IsHidden(fMonoMenuField))
+		fMonoMenuField->Hide();
+}
+
+
 void
 AudioSettingsView::_FillChannelMenu(const dormant_node_info* nodeInfo)
 {
 	_EmptyMenu(fChannelMenu);
+
+	// Kept for refilling the menu when the single channels are shown.
+	fHasChannelNode = nodeInfo != NULL;
+	if (nodeInfo != NULL && nodeInfo != &fChannelNodeInfo)
+		fChannelNodeInfo = *nodeInfo;
+	if (!fHasChannelNode)
+		return;
 
 	BMediaRoster* roster = BMediaRoster::Roster();
 	media_node node;
@@ -503,14 +660,53 @@ AudioSettingsView::_FillChannelMenu(const dormant_node_info* nodeInfo)
 		if (err == B_OK) {
 			BMessage message(ML_DEFAULT_CHANNEL_CHANGED);
 
+			// List each output once. A multi_audio node keeps a spare free
+			// jack on every port that is connected, under the port's name,
+			// so the mixer on "output 0" made a second "output 0". The
+			// port's first jack comes first and keeps its id, so leave out
+			// every input whose name an earlier one has, except the current
+			// default. One-channel inputs are left out as well unless they
+			// are to be shown, also except the default.
+			bool showSingleChannels
+				= fSingleChannelsCheckBox->Value() == B_CONTROL_ON;
+			int32 defaultID = -1;
+			media_node defaultNode;
+			int32 id;
+			BString name;
+			if (roster->GetAudioOutput(&defaultNode, &id, &name) == B_OK
+				&& defaultNode.node == node.node) {
+				defaultID = id;
+			}
+
 			for (int32 i = 0; i < inputCount; i++) {
+				if (inputs[i].destination.id != defaultID) {
+					if (!showSingleChannels
+						&& inputs[i].format.type == B_MEDIA_RAW_AUDIO
+						&& inputs[i].format.u.raw_audio.channel_count == 1) {
+						continue;
+					}
+					bool listed = false;
+					for (int32 j = 0; j < fChannelMenu->CountItems(); j++) {
+						if (strcmp(_ChannelMenuItemAt(j)->Input()->name,
+								inputs[i].name) == 0) {
+							listed = true;
+							break;
+						}
+					}
+					if (listed)
+						continue;
+				}
+
 				media_input* input = new media_input();
 				*input = inputs[i];
 				ChannelMenuItem* channelItem = new ChannelMenuItem(input,
 					new BMessage(message));
 				fChannelMenu->AddItem(channelItem);
 
-				if (channelItem->DestinationID() == 0)
+				// The default, when it is on this node: the menu is
+				// refilled when the single channels are shown or hidden.
+				if (channelItem->DestinationID()
+						== (defaultID >= 0 ? defaultID : 0))
 					channelItem->SetMarked(true);
 			}
 		}
