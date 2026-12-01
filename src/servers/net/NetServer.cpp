@@ -972,14 +972,16 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 
 		if (status == B_OK
 			&& network.authentication_mode > B_NETWORK_AUTHENTICATION_NONE
-			&& !networkMessage.HasString("authentication")
+			&& !networkMessage.HasUInt32("authentication_mode")
 			&& !networkMessage.HasString("password")) {
 			// A name-only entry (see _RememberNetwork()) of a protected
 			// network: the wpa_supplicant has no password for it, or it would
-			// have stored the network with its authentication mode, so it
-			// could only ask the user for one. Its dialog keeps it from
-			// handling any event while it is open, which stalls a join that
-			// is in progress, and every auto-join retry would open another.
+			// have stored the network with its authentication mode (which
+			// BNetworkSettings keeps as "authentication_mode", converted from
+			// the "authentication" string of the file), so it could only ask
+			// the user for one. Its dialog keeps it from handling any event
+			// while it is open, which stalls a join that is in progress, and
+			// every auto-join retry would open another.
 			printf("auto join network \"%s\": skipped, no password\n",
 				network.name);
 			continue;
@@ -1171,8 +1173,7 @@ NetServer::_RememberNetwork(const BMessage& message)
 	// auto-join ask for the password again on every start.
 	if (!found && device.GetNetwork(name, network) == B_OK)
 		found = true;
-	if (!found
-		|| network.authentication_mode > B_NETWORK_AUTHENTICATION_NONE)
+	if (found && network.authentication_mode > B_NETWORK_AUTHENTICATION_NONE)
 		return;
 
 	uint32 cookie = 0;
