@@ -94,7 +94,7 @@ SidebarItem::Update(BView* owner, const BFont* font)
 void
 SidebarItem::DrawItem(BView* owner, BRect frame, bool complete)
 {
-	rgb_color base = ui_color(B_LIST_BACKGROUND_COLOR);
+	rgb_color base = ui_color(B_PANEL_BACKGROUND_COLOR);
 	rgb_color text = ui_color(B_LIST_ITEM_TEXT_COLOR);
 
 	if (IsSelected()) {
@@ -164,7 +164,7 @@ BSidebarView::BSidebarView()
 	fDropTarget(-1)
 {
 	SetViewColor(ui_color(B_PANEL_BACKGROUND_COLOR));
-	SetLowColor(ui_color(B_LIST_BACKGROUND_COLOR));
+	SetLowColor(ui_color(B_PANEL_BACKGROUND_COLOR));
 	SetFont(be_plain_font);
 	SetExplicitMinSize(BSize(150, B_SIZE_UNSET));
 	SetExplicitPreferredSize(BSize(170, B_SIZE_UNLIMITED));
