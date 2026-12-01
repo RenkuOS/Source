@@ -33,6 +33,7 @@ MixerInput::MixerInput(MixerCore* core, const media_input& input,
 	fMixerChannelInfo(0),
 	fMixerChannelCount(0),
 	fMixBuffer(NULL),
+	fStageBuffer(NULL),
 	fMixBufferFrameRate(0),
 	fMixBufferFrameCount(0),
 	fLastDataFrameWritten(-1),
@@ -88,6 +89,8 @@ MixerInput::~MixerInput()
 {
 	if (fMixBuffer)
 		rtm_free(fMixBuffer);
+	if (fStageBuffer)
+		rtm_free(fStageBuffer);
 	if (fRtmPool)
 		rtm_delete_pool(fRtmPool);
 	delete[] fInputChannelInfo;
@@ -255,6 +258,31 @@ MixerInput::BufferReceived(BBuffer* buffer)
 			out_frames2);
 
 		fLastDataFrameWritten = out_frames2 - 1;
+
+		if (fStageBuffer != NULL && out_frames <= fMixBufferFrameCount) {
+			// Resample the buffer in one piece and copy it into the
+			// ring in two. Resampling the two pieces separately gave
+			// the first in_frames1 = out_frames1 * in_frames / out_frames
+			// source frames, rounded down: the second piece then started up
+			// to a source frame early or late, a click at every wrap that hit
+			// a bad remainder (a 44.1 kHz sine mixed at 96 kHz: one every
+			// 0.16 s, 2026-11-06).
+			for (int i = 0; i < fInputChannelCount; i++) {
+				fResampler[i]->Resample(
+					reinterpret_cast<char*>(data)
+						+ i * bytes_per_sample(fInput.format.u.raw_audio),
+					bytes_per_frame(fInput.format.u.raw_audio), in_frames,
+					reinterpret_cast<char*>(fStageBuffer + i),
+					fInputChannelCount * sizeof(float), out_frames,
+					fInputChannelInfo[i].gain);
+			}
+			memcpy(fMixBuffer + offset * fInputChannelCount, fStageBuffer,
+				sizeof(float) * fInputChannelCount * out_frames1);
+			memcpy(fMixBuffer, fStageBuffer + out_frames1 * fInputChannelCount,
+				sizeof(float) * fInputChannelCount * out_frames2);
+			fLastDataAvailableTime = start + buffer_duration;
+			return;
+		}
 
 		// convert offset from frames into bytes
 		offset *= sizeof(float) * fInputChannelCount;
@@ -682,6 +710,10 @@ MixerInput::SetMixBufferFormat(int32 framerate, int32 frames)
 			rtm_free(fMixBuffer);
 			fMixBuffer = NULL;
 		}
+		if (fStageBuffer != NULL) {
+			rtm_free(fStageBuffer);
+			fStageBuffer = NULL;
+		}
 		for (int i = 0; i < fInputChannelCount; i++)
 			fInputChannelInfo[i].buffer_base = 0;
 		fMixBufferFrameCount = 0;
@@ -714,10 +746,13 @@ MixerInput::SetMixBufferFormat(int32 framerate, int32 frames)
 	fFractionalFrames = 0.0;
 
 	rtm_free(fMixBuffer);
+	rtm_free(fStageBuffer);
+	fStageBuffer = NULL;
 	rtm_delete_pool(fRtmPool);
 
 	int size = sizeof(float) * fInputChannelCount * fMixBufferFrameCount;
-	if (rtm_create_pool(&fRtmPool, size) != B_OK)
+	// room for the staging buffer too (and the pool's bookkeeping)
+	if (rtm_create_pool(&fRtmPool, 2 * size + 4096) != B_OK)
 		fRtmPool = NULL;
 
 	fMixBuffer = (float*)rtm_alloc(fRtmPool, size);
@@ -725,6 +760,9 @@ MixerInput::SetMixBufferFormat(int32 framerate, int32 frames)
 		return;
 
 	memset(fMixBuffer, 0, size);
+
+	// without it a straddling buffer is resampled in two pieces, as before
+	fStageBuffer = (float*)rtm_alloc(fRtmPool, size);
 
 	for (int i = 0; i < fInputChannelCount; i++)
 		fInputChannelInfo[i].buffer_base = &fMixBuffer[i];
