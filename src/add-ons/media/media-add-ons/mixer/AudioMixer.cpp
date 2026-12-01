@@ -27,6 +27,7 @@
 #include "MixerCore.h"
 #include "MixerInput.h"
 #include "MixerOutput.h"
+#include "MixerSettings.h"
 #include "MixerUtils.h"
 
 
@@ -1725,6 +1726,10 @@ AudioMixer::GetParameterValue(int32 id, bigtime_t *last_change, void *value,
 				*ioSize = sizeof(int32);
 				static_cast<int32 *>(value)[0] = fCore->Settings()->RefuseInputFormatChange();
 				break;
+			case 100:	// what a one-channel output plays
+				*ioSize = sizeof(int32);
+				static_cast<int32 *>(value)[0] = fCore->Settings()->MonoOutputSource();
+				break;
 			default:
 				ERROR("unhandled ETC 0x%08lx\n", id);
 				break;
@@ -1966,6 +1971,16 @@ AudioMixer::SetParameterValue(int32 id, bigtime_t when, const void *value,
 				if (size != sizeof(int32))
 					goto err;
 				fCore->Settings()->SetRefuseInputFormatChange(static_cast<const int32 *>(value)[0]);
+				break;
+			case 100:	// what a one-channel output plays
+						// (MONO_OUTPUT_SUM, _LEFT or _RIGHT)
+				if (size != sizeof(int32))
+					goto err;
+				fCore->Settings()->SetMonoOutputSource(static_cast<const int32 *>(value)[0]);
+				for (int32 i = 0; MixerOutput* output = fCore->OutputAt(i);
+						i++) {
+					output->UpdateMonoSources();
+				}
 				break;
 			default:
 				ERROR("unhandled ETC 0x%08lx\n", id);
@@ -2383,6 +2398,14 @@ AudioMixer::UpdateParameterWeb()
 		B_TRANSLATE("Resampling algorithm:"), B_INPUT_MUX);
 	dp->AddItem(0, B_TRANSLATE("Low quality (drop/repeat samples)"));
 	dp->AddItem(2, B_TRANSLATE("High quality (linear interpolation)"));
+
+	// Always here, so Media preferences can set it before it picks a
+	// one-channel output. Its id, PARAM_ETC(100), is used there.
+	dp = group->MakeDiscreteParameter(PARAM_ETC(100), B_MEDIA_RAW_AUDIO,
+		B_TRANSLATE("Single-channel output plays:"), B_INPUT_MUX);
+	dp->AddItem(MONO_OUTPUT_SUM, B_TRANSLATE("Left and right, mixed"));
+	dp->AddItem(MONO_OUTPUT_LEFT, B_TRANSLATE("Left channel"));
+	dp->AddItem(MONO_OUTPUT_RIGHT, B_TRANSLATE("Right channel"));
 
 	// Note: The following code is outcommented on purpose
 	// and is about to be modified at a later point
