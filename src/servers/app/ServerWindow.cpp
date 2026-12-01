@@ -209,8 +209,13 @@ ServerWindow::~ServerWindow()
 	if (!fWindow->IsOffscreenWindow()) {
 		fWindowAddedToDesktop = false;
 		fDesktop->RemoveWindow(fWindow.Get());
-		fDesktop = NULL;
+	} else {
+		// Offscreen windows are not in the Desktop, but their views can still
+		// register event listeners (BScrollBar does); do not leave a dangling
+		// EventTarget in the EventDispatcher.
+		fDesktop->EventDispatcher().RemoveTarget(EventTarget());
 	}
+	fDesktop = NULL;
 
 	if (App() != NULL) {
 		App()->RemoveWindow(this);
@@ -379,12 +384,14 @@ ServerWindow::_Hide()
 void
 ServerWindow::RequestRedraw()
 {
+	// The flag first: the message may be received right away, and the window
+	// thread only redraws when it finds the flag set.
+	atomic_add(&fRedrawRequested, 1);
+
 	PostMessage(AS_REDRAW, 0);
 		// we don't care if this fails - it's only a notification, and if
 		// it fails, there are obviously enough messages in the queue
 		// already
-
-	atomic_add(&fRedrawRequested, 1);
 }
 
 
@@ -4475,6 +4482,11 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		// There is nothing to draw to yet: the buffer gets its layout when
 		// the clipping is rebuilt, which comes first.
 		return;
+	} else if (fDesktop->HWInterface()->Rotation() != 0
+		&& (bufferState & B_DIRECT_MODE_MASK) != B_DIRECT_STOP) {
+		// The frame buffer isn't turned with the screen: a window that
+		// connected before the screen was rotated stays stopped.
+		return;
 	} else {
 		status = fDirectWindowInfo->SetState(
 			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
@@ -4630,6 +4642,13 @@ ServerWindow::_EnableDirectWindowMode()
 
 	if (fDesktop->HWInterface()->FrontBuffer() == NULL) {
 		// direct window mode not supported
+		return B_UNSUPPORTED;
+	}
+
+	if (fDesktop->HWInterface()->Rotation() != 0
+		&& fDesktop->GetCompositor() == NULL) {
+		// The frame buffer isn't turned, only the compositor can give the
+		// window something laid out like the screen.
 		return B_UNSUPPORTED;
 	}
 
