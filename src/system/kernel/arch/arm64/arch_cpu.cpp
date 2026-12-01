@@ -7,6 +7,7 @@
 #include <KernelExport.h>
 
 #include <arch/cpu.h>
+#include <arm64_isa_level.h>
 #include <boot/kernel_args.h>
 #include <commpage.h>
 #include <elf.h>
@@ -43,6 +44,36 @@ arch_cpu_init_percpu(kernel_args *args, int curr_cpu)
 	WRITE_SPECIALREG(TCR_EL1, tcr);
 
 	gCPU[curr_cpu].arch.mpidr = READ_SPECIALREG(MPIDR_EL1);
+	gCPU[curr_cpu].arch.midr = READ_SPECIALREG(MIDR_EL1);
+
+	// Generic names, as older assemblers lack ISAR2 and ZFR0; unallocated
+	// ID registers read as zero.
+	arm64_id_regs idRegs;
+	idRegs.isar0 = READ_SPECIALREG(S3_0_C0_C6_0);
+	idRegs.isar1 = READ_SPECIALREG(S3_0_C0_C6_1);
+	idRegs.isar2 = READ_SPECIALREG(S3_0_C0_C6_2);
+	idRegs.mmfr2 = READ_SPECIALREG(S3_0_C0_C7_2);
+	idRegs.pfr0 = READ_SPECIALREG(S3_0_C0_C4_0);
+	idRegs.pfr1 = READ_SPECIALREG(S3_0_C0_C4_1);
+	idRegs.zfr0 = READ_SPECIALREG(S3_0_C0_C4_4);
+	gCPU[curr_cpu].arch.isa_level = arm64_isa_level(&idRegs);
+	if (curr_cpu == 0) {
+		dprintf("arm64: MIDR %#" B_PRIx32 " ISAR0 %#" B_PRIx64 " ISAR1 %#"
+			B_PRIx64 " ISAR2 %#" B_PRIx64 " MMFR2 %#" B_PRIx64 " PFR0 %#"
+			B_PRIx64 " PFR1 %#" B_PRIx64 " ZFR0 %#" B_PRIx64 " -> ARMv%"
+			B_PRIu32 ".%" B_PRIu32 "-A\n", gCPU[curr_cpu].arch.midr,
+			idRegs.isar0, idRegs.isar1, idRegs.isar2, idRegs.mmfr2, idRegs.pfr0,
+			idRegs.pfr1, idRegs.zfr0, gCPU[curr_cpu].arch.isa_level >> 8,
+			gCPU[curr_cpu].arch.isa_level & 0xff);
+	}
+
+	// The OS lock is set on cold reset and blocks the software step
+	// exceptions used to single-step userland threads. Of MDSCR_EL1, only
+	// SS is ours; leave what the firmware set.
+	WRITE_SPECIALREG(OSLAR_EL1, 0);
+	WRITE_SPECIALREG(MDSCR_EL1, READ_SPECIALREG(MDSCR_EL1) & ~DBG_MDSCR_SS);
+	arm64_isb();
+	gCPU[curr_cpu].arch.user_single_step = false;
 
 	return 0;
 }
@@ -104,7 +135,6 @@ arch_cpu_sync_icache(void *address, size_t len)
 	uint64_t ctr_el0 = 0;
 	asm volatile ("mrs\t%0, ctr_el0":"=r" (ctr_el0));
 
-	uint64_t icache_line_size = 4 << (ctr_el0 & 0xF);
 	uint64_t dcache_line_size = 4 << ((ctr_el0 >> 16) & 0xF);
 	uint64_t addr = (uint64_t)address;
 	uint64_t end = addr + len;
@@ -116,12 +146,13 @@ arch_cpu_sync_icache(void *address, size_t len)
 
 	asm("dsb ish");
 
-	for (uint64_t address_icache = ROUNDDOWN(addr, icache_line_size);
-         address_icache < end; address_icache += icache_line_size) {
-		asm volatile ("ic ivau, %0" : : "r"(address_icache) : "memory");
-	}
-	asm("dsb ish");
-	asm("isb");
+	// Executable mappings are synchronized through the physical map, whose
+	// virtual address can have a different I-cache index from the execution
+	// address. Invalidate every alias in the inner-shareable domain. Another
+	// CPU can have an aliasing VIPT I-cache even when this CPU uses PIPT.
+	asm volatile("ic ialluis" : : : "memory");
+	asm volatile("dsb ish" : : : "memory");
+	asm volatile("isb" : : : "memory");
 }
 
 

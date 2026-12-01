@@ -27,7 +27,12 @@
  */
 
 
-#define MAX_NODE_INFOS 10
+// This listed 10 live physical nodes at most, and a device found after the
+// tenth was invisible here. A device republished under a new name gets a new
+// node and the old one lives on (the FA-101 makes one per channel count
+// change), so a machine had 11 physical outputs, the newest FA-101 the
+// eleventh, and the default stayed on HD Audio.
+#define MAX_NODE_INFOS 64
 #define MAX_INPUT_INFOS 10
 
 const uint32 kMsgHeader = 'sepx';
@@ -552,9 +557,17 @@ DefaultManager::_FindPhysical(volatile media_node_id *id, uint32 default_type,
 	// name carries the instance suffix -- "#2" -- that tells identical
 	// devices apart); else the first real device, as when nothing is saved,
 	// marked as a fallback so SaveState() keeps the preference.
+	//
+	// And between those two, the same name from an add-on with the same file
+	// name in another directory. The add-on's path is where it was installed,
+	// not what it is: when an update moved hmulti_audio.media_addon from
+	// system non-packaged into its package, the device saved as the default
+	// was "not present" at every boot until it was picked again.
 	media_node_id exactMatch = -1;
 	media_node_id nameMatch = -1;
 	int32 nameMatchIndex = -1;
+	media_node_id leafMatch = -1;
+	int32 leafMatchIndex = -1;
 	int32 firstReal = -1;
 
 	for (int i = 0; i < count; i++) {
@@ -601,10 +614,24 @@ DefaultManager::_FindPhysical(volatile media_node_id *id, uint32 default_type,
 		if (strcmp(dninfo.name, msgDninfo.name) != 0)
 			continue;
 		BPath path;
-		if (gDormantNodeManager->FindAddOnPath(&path, dninfo.addon) != B_OK
-			|| path != msgPath) {
-			syslog(LOG_DEBUG, "media_server: \"%s\" is from %s, not %s\n",
-				info[i].name, path.Path(), msgPath.Path());
+		if (gDormantNodeManager->FindAddOnPath(&path, dninfo.addon) != B_OK) {
+			syslog(LOG_DEBUG, "media_server: no add-on path for \"%s\"\n",
+				info[i].name);
+			continue;
+		}
+		if (path != msgPath) {
+			const char* leaf = path.Leaf();
+			const char* savedLeaf = msgPath.Leaf();
+			if (leaf != NULL && savedLeaf != NULL
+				&& strcmp(leaf, savedLeaf) == 0) {
+				if (leafMatch < 0) {
+					leafMatch = info[i].node.node;
+					leafMatchIndex = i;
+				}
+			} else {
+				syslog(LOG_DEBUG, "media_server: \"%s\" is from %s, not %s\n",
+					info[i].name, path.Path(), msgPath.Path());
+			}
 			continue;
 		}
 		if (dninfo.flavor_id == msgDninfo.flavor_id) {
@@ -617,11 +644,27 @@ DefaultManager::_FindPhysical(volatile media_node_id *id, uint32 default_type,
 		}
 	}
 
+	if (exactMatch < 0 && nameMatch < 0 && leafMatch >= 0) {
+		nameMatch = leafMatch;
+		nameMatchIndex = leafMatchIndex;
+		BPath path;
+		dormant_node_info dninfo;
+		if (fRoster->GetDormantNodeFor(info[leafMatchIndex].node, &dninfo)
+				== B_OK
+			&& gDormantNodeManager->FindAddOnPath(&path, dninfo.addon)
+				== B_OK) {
+			syslog(LOG_NOTICE, "media_server: default %s %s \"%s\" restored"
+				" from %s; it was saved from %s\n", isAudio ? "audio" : "video",
+				isInput ? "input" : "output", info[leafMatchIndex].name,
+				path.Path(), msgPath.Path());
+		}
+	}
+
 	const int32 typeIndex = _TypeIndex(default_type);
 
 	if (msg != NULL && (exactMatch >= 0 || nameMatch >= 0)) {
 		*id = exactMatch >= 0 ? exactMatch : nameMatch;
-		if (exactMatch < 0) {
+		if (exactMatch < 0 && nameMatch != leafMatch) {
 			syslog(LOG_NOTICE, "media_server: default %s %s \"%s\" restored by"
 				" name; its flavor id moved from %" B_PRId32 "\n",
 				isAudio ? "audio" : "video", isInput ? "input" : "output",
@@ -789,10 +832,15 @@ DefaultManager::_ConnectMixerToOutput()
 	if (fPhysicalAudioOutFromMixer.node != media_node::null) {
 		// Disconnect the old output. (The mixer should be in auto-stop mode,
 		// and stop the output on its own.)
+		// The old output may be gone already (its node released, which
+		// disconnected it): that must not keep the mixer from the new one.
 		status_t status = fRoster->Disconnect(fMixerToPhysicalAudioOut,
 			fPhysicalAudioOutFromMixer);
-		if (status != B_OK)
-			return status;
+		if (status != B_OK) {
+			syslog(LOG_NOTICE, "media_server: disconnecting the mixer from the"
+				" old output failed (%s); connecting it to the new one anyway\n",
+				strerror(status));
+		}
 
 		fMixerToPhysicalAudioOut.node = media_node::null;
 		fPhysicalAudioOutFromMixer.node = media_node::null;
@@ -849,10 +897,16 @@ DefaultManager::_ConnectMixerToOutput()
 		goto finish;
 	}
 
+	// Without the chosen input among the free ones, this went on with the
+	// last one it looked at -- for the FA-101 at 192 kHz, which has three
+	// outputs where the other rates have five, its jacks 5/6. The first is
+	// the one a device's main outputs are on.
+	input = inputs[0];
 	for (int32 i = 0; i < count; i++) {
-		input = inputs[i];
-		if (input.destination.id == fPhysicalAudioOutInputID)
+		if (inputs[i].destination.id == fPhysicalAudioOutInputID) {
+			input = inputs[i];
 			break;
+		}
 	}
 
 	for (int i = 0; i < 6; i++) {

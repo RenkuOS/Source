@@ -209,8 +209,13 @@ ServerWindow::~ServerWindow()
 	if (!fWindow->IsOffscreenWindow()) {
 		fWindowAddedToDesktop = false;
 		fDesktop->RemoveWindow(fWindow.Get());
-		fDesktop = NULL;
+	} else {
+		// Offscreen windows are not in the Desktop, but their views can still
+		// register event listeners (BScrollBar does); do not leave a dangling
+		// EventTarget in the EventDispatcher.
+		fDesktop->EventDispatcher().RemoveTarget(EventTarget());
 	}
+	fDesktop = NULL;
 
 	if (App() != NULL) {
 		App()->RemoveWindow(this);
@@ -379,12 +384,14 @@ ServerWindow::_Hide()
 void
 ServerWindow::RequestRedraw()
 {
+	// The flag first: the message may be received right away, and the window
+	// thread only redraws when it finds the flag set.
+	atomic_add(&fRedrawRequested, 1);
+
 	PostMessage(AS_REDRAW, 0);
 		// we don't care if this fails - it's only a notification, and if
 		// it fails, there are obviously enough messages in the queue
 		// already
-
-	atomic_add(&fRedrawRequested, 1);
 }
 
 

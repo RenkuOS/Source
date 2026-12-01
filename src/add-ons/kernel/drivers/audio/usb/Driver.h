@@ -55,6 +55,14 @@ const uint32 kSamplesBufferCount = 8;
 // below it: at most this many buffers, together bounded to
 // kMaxHighSpeedScheduleFrames frame-list frames.
 const uint32 kMaxHighSpeedBuffers = 4;
+// The least time between handing the client (multi_audio) a playback slot
+// and copying it to the wire; see Stream::fClientSlack. It covers the
+// client's own lateness: 740 us at worst under CPU and disk load on HaikuBox,
+// 2026-11-20. Bursts of completions (EHCI under load: up to three after a gap
+// of up to 12.4 ms) are covered by the completion callback waking the client
+// before it goes on to the next one. Until that change, 4 ms
+// sent 214 slots unfilled in one run at 256 frames; with it, none.
+const bigtime_t kMinClientSlack = 4000;
 const uint32 kMaxHighSpeedScheduleFrames = 96;
 // The USB stack hands each isochronous transfer's buffer out as ONE block from
 // its PhysicalMemoryAllocator, and the largest block that allocator can serve

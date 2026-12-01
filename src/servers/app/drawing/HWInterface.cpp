@@ -430,6 +430,15 @@ HWInterface::CancelPendingFrame()
 void
 HWInterface::_TakeCursorDamage(BRegion& update)
 {
+	// The cursor reaches past the edges of the screen. A rectangle wholly
+	// outside of it would end InvalidateRegion() before the rest of the frame
+	// has been copied.
+	RenderingBuffer* buffer = DrawingBuffer();
+	if (buffer != NULL) {
+		BRegion screen((BRect)buffer->Bounds());
+		fPendingCursorDamage.IntersectWith(&screen);
+	}
+
 	update.Include(&fPendingCursorDamage);
 	fPendingCursorDamage.MakeEmpty();
 	fFramePending = false;

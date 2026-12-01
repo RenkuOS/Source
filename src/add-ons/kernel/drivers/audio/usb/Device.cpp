@@ -669,6 +669,28 @@ Device::Control(uint32 op, void* buffer, size_t length)
 			TRACE(ERR, "B_MULTI_LIST_MIX_CONNECTIONS n/i\n");
 			return B_ERROR;
 
+		case B_MULTI_GET_BUFFER_FRAMES:
+		{
+			multi_buffer_frames query;
+			if (length < sizeof(query)
+				|| user_memcpy(&query, buffer, sizeof(query)) != B_OK)
+				return B_BAD_ADDRESS;
+			query.playback_frames = 0;
+			query.record_frames = 0;
+			for (int i = 0; i < fStreams.Count(); i++) {
+				uint32 frames = fStreams[i]->BufferFramesFor(
+					query.request_frames);
+				if (fStreams[i]->IsInput()) {
+					if (query.record_frames == 0)
+						query.record_frames = frames;
+				} else if (query.playback_frames == 0)
+					query.playback_frames = frames;
+			}
+			if (user_memcpy(buffer, &query, sizeof(query)) != B_OK)
+				return B_BAD_ADDRESS;
+			return B_OK;
+		}
+
 		case B_MULTI_GET_BUFFERS:
 			// Fill out the struct for the first time; doesn't start anything.
 		{
@@ -1006,7 +1028,7 @@ Device::_MultiGetDescription(multi_description* multiDescription)
 		USBTerminal.PushBack(fAudioControl.Find(fStreams[i]->TerminalLink()));
 
 		fAudioControl.GetChannelsDescription(Channels, &Description, USBTerminal,
-			fStreams[i]->IsInput());
+			fStreams[i]->IsInput(), fStreams[i]->ChannelCount());
 		fStreams[i]->GetFormatsAndRates(&Description);
 	}
 

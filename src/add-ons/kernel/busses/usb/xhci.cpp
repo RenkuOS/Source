@@ -26,6 +26,9 @@
 #include <vm/vm.h>
 
 #include "xhci.h"
+#ifdef __riscv
+#include "xhci_jh7110.h"
+#endif
 #include "xhci_isochronous.h"
 
 
@@ -239,6 +242,48 @@ init_device_acpi(device_node* node, xhci_pci_sim_info* bus)
 }
 
 
+#ifdef __riscv
+/*!	Device tree attachment: the USB controller of the StarFive JH7110, whose
+	glue (xhci_jh7110.cpp) brings it up and tells where its xHCI registers
+	are. Like the ACPI one, it is described by a synthetic pci_info.
+*/
+static status_t
+init_device_fdt(device_node* node, xhci_pci_sim_info* bus)
+{
+	device_node* fdtNode = gDeviceManager->get_parent_node(node);
+	phys_addr_t address;
+	uint64 length;
+	uint32 irq;
+	status_t status = jh7110_usb_init(fdtNode, &address, &length, &irq);
+	gDeviceManager->put_node(fdtNode);
+	if (status != B_OK)
+		return status;
+	if (irq == 0 || irq > 0xff) {
+		TRACE_MODULE_ERROR("FDT: interrupt %" B_PRIu32 " out of range\n", irq);
+		return B_DEVICE_NOT_FOUND;
+	}
+
+	pci_info* info = &bus->pciinfo;
+	memset(info, 0, sizeof(pci_info));
+	info->vendor_id = 0xffff;
+	info->device_id = 0xffff;
+	info->class_base = PCI_serial_bus;
+	info->class_sub = PCI_usb;
+	info->class_api = PCI_usb_xhci;
+	info->u.h0.base_registers[0] = (uint32)address;
+	info->u.h0.base_registers[1] = (uint32)(address >> 32);
+	info->u.h0.base_register_flags[0] = PCI_address_type_64;
+	info->u.h0.base_register_sizes[0] = length != 0 ? length : 0x10000;
+	info->u.h0.interrupt_line = irq;
+
+	bus->trb_prefetch_quirk = false;
+	bus->pci = NULL;
+	bus->device = NULL;
+	return B_OK;
+}
+#endif
+
+
 //	#pragma mark -
 
 
@@ -331,7 +376,21 @@ init_device(device_node* node, void** device_cookie)
 		device_node* parent = gDeviceManager->get_parent_node(node);
 		gDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &busName, false);
 		bool isACPI = busName != NULL && strcmp(busName, "acpi") == 0;
+		bool isFDT = busName != NULL && strcmp(busName, "fdt") == 0;
 		gDeviceManager->put_node(parent);
+#ifdef __riscv
+		if (isFDT) {
+			status_t status = init_device_fdt(node, bus);
+			if (status != B_OK) {
+				free(bus);
+				return status;
+			}
+			*device_cookie = bus;
+			return B_OK;
+		}
+#else
+		(void)isFDT;
+#endif
 		if (isACPI) {
 			status_t status = init_device_acpi(node, bus);
 			if (status != B_OK) {
@@ -422,6 +481,19 @@ supports_device(device_node* parent)
 		// Elsewhere xHCI controllers are only attached through PCI.
 		return 0.0f;
 	}
+
+#ifdef __riscv
+	if (strcmp(bus, "fdt") == 0) {
+		const char* compatible;
+		if (gDeviceManager->get_attr_string(parent, "fdt/compatible",
+				&compatible, false) == B_OK
+			&& strcmp(compatible, "starfive,jh7110-usb") == 0) {
+			TRACE_MODULE("JH7110 USB controller found!\n");
+			return 0.8f;
+		}
+		return 0.0f;
+	}
+#endif
 
 	if (strcmp(bus, "pci") != 0)
 		return 0.0f;
@@ -2090,6 +2162,9 @@ XHCI::AllocateDevice(Hub *parent, int8 hubAddress, uint8 hubPort,
 	ASSERT(endpoint0->td_list.IsEmpty());
 	endpoint0->used = 0;
 	endpoint0->next = 0;
+	endpoint0->halt_errors = 0;
+	endpoint0->last_halt_recovery = 0;
+	device->recovery_timed_out = false;
 	endpoint0->trbs = device->trbs;
 	endpoint0->trb_addr = device->trb_addr;
 
@@ -2348,6 +2423,8 @@ XHCI::_InsertEndpointForPipe(Pipe *pipe)
 		endpoint->lastFailedTrb = 0;
 		endpoint->failureCount = 0;
 		endpoint->validationCount = 0;
+		endpoint->halt_errors = 0;
+		endpoint->last_halt_recovery = 0;
 
 		endpoint->trbs = device->trbs + id * fRingStride;
 		endpoint->trb_addr = device->trb_addr
@@ -2932,6 +3009,9 @@ XHCI::ControllerHalt()
 }
 
 
+static const bigtime_t kResetTimeout = 10000000;
+
+
 status_t
 XHCI::ControllerReset()
 {
@@ -2939,12 +3019,15 @@ XHCI::ControllerReset()
 		ReadOpReg(XHCI_CMD), ReadOpReg(XHCI_STS));
 	WriteOpReg(XHCI_CMD, ReadOpReg(XHCI_CMD) | CMD_HCRST);
 
-	if (WaitOpBits(XHCI_CMD, CMD_HCRST, 0) != B_OK) {
-		TRACE_ERROR("ControllerReset() failed CMD_HCRST\n");
+	// The specification sets no limit for the reset; Linux waits up to
+	// 10 seconds for HCRST and for CNR.
+	if (WaitOpBits(XHCI_CMD, CMD_HCRST, 0, kResetTimeout) != B_OK) {
+		TRACE_ERROR("ControllerReset() failed CMD_HCRST, sts: 0x%" B_PRIx32
+			"\n", ReadOpReg(XHCI_STS));
 		return B_ERROR;
 	}
 
-	if (WaitOpBits(XHCI_STS, STS_CNR, 0) != B_OK) {
+	if (WaitOpBits(XHCI_STS, STS_CNR, 0, kResetTimeout) != B_OK) {
 		TRACE_ERROR("ControllerReset() failed STS_CNR\n");
 		return B_ERROR;
 	}
@@ -3806,6 +3889,47 @@ XHCI::ResetEndpoint(bool preserve, xhci_endpoint* endpoint)
 }
 
 
+/*!	Whether an endpoint halted by an error other than a stall is worth a
+	reset, see FinishTransfers().
+*/
+bool
+XHCI::_MayRecoverHaltedEndpoint(xhci_endpoint* endpoint)
+{
+	xhci_device* device = endpoint->device;
+	if (device == NULL || device->recovery_timed_out
+		|| _GetEndpointState(endpoint) != ENDPOINT_STATE_HALTED) {
+		return false;
+	}
+
+	const uint32 port = SLOT_1_RH_PORT_GET(
+		_ReadContext(&device->device_ctx->slot.dwslot1));
+	if (port >= 1 && port <= fPortCount
+		&& (ReadOpReg(XHCI_PORTSC(port - 1)) & PS_CCS) == 0) {
+		return false;
+	}
+
+	// A driver that waits before its next transfer, as usb_hid does after
+	// an error, keeps its endpoint through a longer outage; one that sends
+	// the next at once does not get this thread to spin.
+	// The default control endpoint is exempt: its transfers time out, so it
+	// cannot keep this thread busy, and a control request that fails twice
+	// in a row (one error per stage) would else be left halted at once.
+	const bigtime_t now = system_time();
+	if (endpoint->id != 0 && endpoint->halt_errors >= XHCI_MAX_HALT_RECOVERIES
+		&& now - endpoint->last_halt_recovery < XHCI_HALT_RECOVERY_INTERVAL) {
+		TRACE_ALWAYS("endpoint %" B_PRIu32 " of slot %" B_PRIu8 " failed %d"
+			" transfers in a row, leaving it halted\n",
+			(uint32)endpoint->id + 1, device->slot, endpoint->halt_errors + 1);
+		return false;
+	}
+
+	if (endpoint->halt_errors < 255)
+		endpoint->halt_errors++;
+	endpoint->last_halt_recovery = now;
+	return true;
+}
+
+
 /*!	Takes an endpoint out of the Halted state right after the transfer that
 	halted it has completed. Called from the finisher thread, which may wait on
 	a command (the event thread may not: it is the one that processes the
@@ -3825,12 +3949,16 @@ XHCI::ResetEndpoint(bool preserve, xhci_endpoint* endpoint)
 void
 XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint)
 {
+	// PurgeEndpointRecovery() takes this lock after it set tearingDown, so
+	// the endpoint and its device stay while the commands run.
+	MutexLocker recoveryLocker(fRecoveryCommandLock);
 	MutexLocker endpointLocker(endpoint->lock);
-	if (endpoint->device == NULL
+	xhci_device* device = endpoint->device;
+	if (device == NULL || endpoint->tearingDown
 			|| _GetEndpointState(endpoint) != ENDPOINT_STATE_HALTED)
 		return;
 	const uint32 resume = endpoint->next;
-	const uint8 slot = endpoint->device->slot;
+	const uint8 slot = device->slot;
 
 	// Not held across the commands, as in CancelQueuedTransfers(). A halted
 	// endpoint posts no transfer events, but a submitter may link a new TD
@@ -3848,6 +3976,8 @@ XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint)
 		// CancelQueuedTransfers(), which resets the endpoint as well.
 		TRACE_ERROR("could not recover halted endpoint %" B_PRIu32 " on slot %"
 			B_PRIu8 ": %s\n", (uint32)endpoint->id + 1, slot, strerror(status));
+		if (status == B_TIMED_OUT)
+			device->recovery_timed_out = true;
 		return;
 	}
 
@@ -4050,18 +4180,25 @@ XHCI::FinishTransfers()
 			// caller that immediately sends its next request finds a working
 			// endpoint. See _RecoverHaltedEndpoint().
 			//
-			// STALL only. Babble and transaction errors halt the endpoint too,
-			// but a transaction error is also what an unplug produces, in a
-			// burst: recovering those would send commands to a slot that is
-			// gone, each failing only after DoCommand()'s ~800 ms of timeouts,
-			// all on this thread. They keep the old path (the next transfer's
-			// timeout resets the endpoint).
-			if (completionCode == COMP_STALL
-					&& transfer->IsochronousData() == NULL) {
-				xhci_endpoint* endpoint = (xhci_endpoint*)
-					transfer->TransferPipe()->ControllerCookie();
-				if (endpoint != NULL)
+			// Babble and transaction errors halt the endpoint too, and
+			// usb_hid and the network drivers queue their next transfer
+			// without a timeout: after one glitch on the bus the device was
+			// silent until it was plugged in again. But an unplug produces
+			// them as well, in a burst, and each command to a slot that is
+			// gone fails only after DoCommand()'s ~800 ms of timeouts, all on
+			// this thread. So they are reset only while that is worth it, see
+			// _MayRecoverHaltedEndpoint().
+			xhci_endpoint* endpoint = (xhci_endpoint*)
+				transfer->TransferPipe()->ControllerCookie();
+			if (endpoint != NULL) {
+				if (completionCode == COMP_SUCCESS
+					|| completionCode == COMP_SHORT_PACKET) {
+					endpoint->halt_errors = 0;
+				} else if (transfer->IsochronousData() == NULL
+					&& (completionCode == COMP_STALL
+						|| _MayRecoverHaltedEndpoint(endpoint))) {
 					_RecoverHaltedEndpoint(endpoint);
+				}
 			}
 
 			size_t actualLength = transfer->FragmentLength();
@@ -4130,23 +4267,26 @@ XHCI::ReadOpReg(uint32 reg)
 
 
 inline status_t
-XHCI::WaitOpBits(uint32 reg, uint32 mask, uint32 expected)
+XHCI::WaitOpBits(uint32 reg, uint32 mask, uint32 expected, bigtime_t timeout)
 {
-	int loops = 0;
+	bigtime_t start = system_time();
+	bool reported = false;
 	uint32 value = ReadOpReg(reg);
 	while ((value & mask) != expected) {
 		snooze(1000);
 		value = ReadOpReg(reg);
-		if (loops == 100) {
+		bigtime_t waited = system_time() - start;
+		if (!reported && waited > 100000) {
 			TRACE("delay waiting on reg 0x%" B_PRIX32 " match 0x%" B_PRIX32
 				" (0x%" B_PRIX32 ")\n",	reg, expected, mask);
-		} else if (loops > 250) {
+			reported = true;
+		}
+		if (waited > timeout) {
 			TRACE_ERROR("timeout waiting on reg 0x%" B_PRIX32
-				" match 0x%" B_PRIX32 " (0x%" B_PRIX32 ")\n", reg, expected,
-				mask);
+				" match 0x%" B_PRIX32 " (0x%" B_PRIX32 "), value 0x%" B_PRIX32
+				"\n", reg, expected, mask, value);
 			return B_ERROR;
 		}
-		loops++;
 	}
 	return B_OK;
 }
