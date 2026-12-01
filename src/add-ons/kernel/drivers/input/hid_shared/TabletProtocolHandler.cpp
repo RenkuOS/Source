@@ -11,6 +11,7 @@
 
 #include "Driver.h"
 #include "TabletProtocolHandler.h"
+#include "TouchpadProtocolHandler.h"
 
 #include "HIDCollection.h"
 #include "HIDDevice.h"
@@ -152,6 +153,14 @@ TabletProtocolHandler::AddHandlers(HIDDevice &device, HIDCollection &collection,
 
 	for (uint32 i = 0; i < inputReportCount; i++) {
 		HIDReport *inputReport = inputReports[i];
+
+		// a Precision Touchpad belongs to TouchpadProtocolHandler: as a
+		// tablet, the pointer would jump to the spot touched on the pad
+		if (collection.UsagePage() == B_HID_USAGE_PAGE_DIGITIZER
+			&& collection.UsageID() == B_HID_UID_DIG_TOUCH_PAD
+			&& TouchpadProtocolHandler::IsPrecisionTouchpad(*inputReport)) {
+			continue;
+		}
 
 		// try to find at least an absolute x and y axis
 		HIDReportItem *xAxis = inputReport->FindItem(
