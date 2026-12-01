@@ -375,6 +375,7 @@ private:
 	void _SwitchToTab(int32 index);
 	void _NewTab();
 	void _CloseTab(int32 index);
+	void _NotifyLocationChanged();
 	void _SyncCurrentTab();
 	void _EnsureTabCapacity(int32 count);
 	void _UpdateSelectionMIMEInfo();
