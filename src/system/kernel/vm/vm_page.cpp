@@ -2345,7 +2345,13 @@ reserve_pages(uint32 missing, int priority, bool dontWait)
 			return 0;
 
 		if (sUnsatisfiedPageReservations == 0) {
-			missing -= free_cached_pages(missing, dontWait);
+			// Never wait for a page's cache lock here: every thread that
+			// reserves walks the cached queue from its head, so they queue on
+			// one cache's lock after another and mostly find the page gone
+			// once they get it. Pages of a locked cache are skipped, as the
+			// page daemon's full scan does; if too few are left, we wait for
+			// the daemon below.
+			missing -= free_cached_pages(missing, true);
 			if (missing == 0)
 				return 0;
 		}

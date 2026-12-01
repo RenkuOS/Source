@@ -72,6 +72,9 @@ private:
 			status_t	_NegotiateAudioOutputFormat(media_format* inOutFormat);
 
 			status_t	_NegotiateVideoOutputFormat(media_format* inOutFormat);
+			const AVCodec* _VideoCodec() const;
+			status_t	_AllocateCodecContext(const AVCodec* codec);
+			status_t	_OpenVideoCodec();
 
 			status_t	_DecodeAudio(void* outBuffer, int64* outFrameCount,
 							media_header* mediaHeader,
@@ -99,6 +102,11 @@ private:
 			status_t	_FlushOneVideoFrameFromDecoderBuffer();
 			void		_UpdateMediaHeaderForVideoFrame();
 			status_t	_DeinterlaceAndColorConvertVideoFrame();
+#if USE_SWS_FOR_COLOR_SPACE_CONVERSION
+			SwsContext*	_CreateSwsContext(int width, int height,
+							AVPixelFormat format);
+			status_t	_ScaleFrameThreaded(int width, int height);
+#endif
 
 			// video deinterlace filter graph
 			status_t	_InitFilterGraph(enum AVPixelFormat pixfmt,
@@ -118,10 +126,17 @@ private:
 
 			// FFmpeg related members
 			const AVCodec*		fCodec;
+			const AVCodec*		fContextCodec;
+									// fCodec, or the hardware decoder tried
+									// in its place
 			AVCodecContext*		fCodecContext;
 			SwrContext*			fResampleContext;
 			uint8_t*			fDecodedData;
 			size_t				fDecodedDataSizeInBytes;
+			uint8_t*			fConvertTarget;
+									// the caller's buffer while decoding a
+									// video frame in _DecodeVideo()
+			bool				fConvertedToTarget;
 			AVFrame*			fPostProcessedDecodedPicture;
 			AVFrame*			fRawDecodedPicture;
 			AVFrame*			fRawDecodedAudio;
