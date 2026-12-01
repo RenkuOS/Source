@@ -13,6 +13,7 @@
 
 class BBitmap;
 class BMessage;
+class BPopUpMenu;
 
 namespace BPrivate {
 
@@ -59,6 +60,7 @@ public:
 	virtual	void				AttachedToWindow();
 	virtual	void				DetachedFromWindow();
 	virtual	void				MessageReceived(BMessage* message);
+	virtual	void				MouseDown(BPoint where);
 	virtual	void				SelectionChanged();
 
 			status_t			InitCheck() const { return fInitStatus; }
@@ -70,10 +72,16 @@ private:
 			int32				_FirstLocationIndex() const;
 			void				_AddStandardEntry(int32& index,
 									const entry_ref& ref, const char* label);
+			status_t			_AddFavorite(const entry_ref& ref);
+			void				_RemoveFavoriteAt(int32 index);
+			void				_LoadFavorites();
+			status_t			_SaveFavorites() const;
 			void				_NavigateTo(const entry_ref& ref);
+			void				_ValidateFavorites();
 	static	BBitmap*			_IconForRef(const entry_ref& ref);
 
 private:
+			BPopUpMenu*			fContextMenu;
 			status_t			fInitStatus;
 			bool				fNavigating;
 };

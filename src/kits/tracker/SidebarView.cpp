@@ -10,12 +10,15 @@
 #include <Bitmap.h>
 #include <Directory.h>
 #include <Entry.h>
+#include <File.h>
 #include <FindDirectory.h>
 #include <Font.h>
+#include <MenuItem.h>
 #include <Message.h>
 #include <NodeInfo.h>
 #include <NodeMonitor.h>
 #include <Path.h>
+#include <PopUpMenu.h>
 #include <Size.h>
 #include <Volume.h>
 #include <VolumeRoster.h>
@@ -42,6 +45,10 @@ static const float kIconLabelGap = 6.0f;
 static const float kEntryIndent = 14.0f;
 static const float kLabelPadding = 4.0f;
 
+const uint32 kMsgSidebarRemoveFavorite = 'SBrf';
+
+static const char* kSidebarSettingsFile = "Tracker/sidebar";
+static const char* kFavoritesField = "favorite";
 
 
 // #pragma mark - SidebarItem
@@ -150,6 +157,7 @@ SidebarItem::DrawItem(BView* owner, BRect frame, bool complete)
 BSidebarView::BSidebarView()
 	:
 	BListView("SidebarList", B_SINGLE_SELECTION_LIST),
+	fContextMenu(NULL),
 	fInitStatus(B_OK),
 	fNavigating(false)
 {
@@ -163,6 +171,7 @@ BSidebarView::BSidebarView()
 
 BSidebarView::~BSidebarView()
 {
+	delete fContextMenu;
 }
 
 
@@ -205,9 +214,58 @@ BSidebarView::MessageReceived(BMessage* message)
 		}
 
 		default:
+		{
+			// accept dropped refs as new favorites; this covers
+			// B_SIMPLE_DATA as well as Tracker's own drag messages,
+			// both of which carry "refs" fields
+			entry_ref ref;
+			if (message->FindRef("refs", &ref) == B_OK) {
+				bool added = false;
+				for (int32 i = 0;
+					message->FindRef("refs", i, &ref) == B_OK; i++) {
+					if (_AddFavorite(ref) == B_OK)
+						added = true;
+				}
+				if (added)
+					_SaveFavorites();
+				break;
+			}
 			BListView::MessageReceived(message);
 			break;
+		}
 	}
+}
+
+
+void
+BSidebarView::MouseDown(BPoint where)
+{
+	int32 buttons = 0;
+	if (Window() != NULL && Window()->CurrentMessage() != NULL)
+		Window()->CurrentMessage()->FindInt32("buttons", &buttons);
+
+	int32 index = IndexOf(where);
+
+	if ((buttons & B_SECONDARY_MOUSE_BUTTON) != 0 && index >= 0) {
+		Select(index);
+		SidebarItem* item = dynamic_cast<SidebarItem*>(ItemAt(index));
+		if (item != NULL && item->IsFavorite() && !item->IsHeader()) {
+			if (fContextMenu == NULL) {
+				fContextMenu = new BPopUpMenu("SidebarContext", false, false);
+				fContextMenu->AddItem(new BMenuItem("Remove from Favourites",
+					new BMessage(kMsgSidebarRemoveFavorite)));
+			}
+			BMenuItem* picked = fContextMenu->Go(ConvertToScreen(where),
+				true, false, false);
+			if (picked != NULL && picked->Message() != NULL
+				&& picked->Message()->what == kMsgSidebarRemoveFavorite) {
+				_RemoveFavoriteAt(index);
+			}
+			return;
+		}
+	}
+
+	BListView::MouseDown(where);
 }
 
 
@@ -267,6 +325,7 @@ BSidebarView::_Populate()
 			kSidebarEntry, false));
 	}
 
+	_LoadFavorites();
 	_RebuildLocations();
 }
 
@@ -344,14 +403,151 @@ BSidebarView::_RebuildLocations()
 }
 
 
+// #pragma mark - favorites
 
 
+status_t
+BSidebarView::_AddFavorite(const entry_ref& ref)
+{
+	// only directories can be favourited meaningfully
+	BEntry entry(&ref, true);
+	if (entry.InitCheck() != B_OK || !entry.IsDirectory())
+		return B_BAD_VALUE;
+
+	// deduplicate by node reference
+	node_ref nodeRef;
+	if (entry.GetNodeRef(&nodeRef) != B_OK)
+		return B_ERROR;
+
+	for (int32 i = 0; i < CountItems(); i++) {
+		SidebarItem* item = dynamic_cast<SidebarItem*>(ItemAt(i));
+		if (item == NULL || !item->IsFavorite() || !item->HasRef())
+			continue;
+		BEntry existing(item->Ref(), true);
+		node_ref existingNode;
+		if (existing.GetNodeRef(&existingNode) == B_OK
+			&& existingNode == nodeRef)
+			return B_OK; // already present, not an error
+	}
+
+	// insert before the Locations header, i.e. at the end of Favourites
+	int32 insertIndex = CountItems();
+	for (int32 i = 0; i < CountItems(); i++) {
+		SidebarItem* item = dynamic_cast<SidebarItem*>(ItemAt(i));
+		if (item != NULL && item->IsHeader() && item->Label() == "Locations") {
+			insertIndex = i;
+			break;
+		}
+	}
+
+	BBitmap* icon = _IconForRef(ref);
+	SidebarItem* item = new(std::nothrow) SidebarItem(ref.name, &ref, icon,
+		kSidebarEntry, true);
+	if (item == NULL)
+		return B_NO_MEMORY;
+
+	fNavigating = true;
+	bool ok = AddItem(item, insertIndex);
+	fNavigating = false;
+	if (!ok) {
+		delete item;
+		return B_ERROR;
+	}
+	return B_OK;
+}
 
 
+void
+BSidebarView::_RemoveFavoriteAt(int32 index)
+{
+	SidebarItem* item = dynamic_cast<SidebarItem*>(ItemAt(index));
+	if (item == NULL || !item->IsFavorite())
+		return;
+
+	fNavigating = true;
+	delete RemoveItem(index);
+	fNavigating = false;
+	_SaveFavorites();
+}
 
 
+void
+BSidebarView::_LoadFavorites()
+{
+	BPath path;
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK
+		|| path.Append(kSidebarSettingsFile) != B_OK)
+		return;
+
+	BFile file(path.Path(), B_READ_ONLY);
+	if (file.InitCheck() != B_OK)
+		return;
+
+	BMessage settings;
+	if (settings.Unflatten(&file) != B_OK)
+		return;
+
+	entry_ref ref;
+	for (int32 i = 0; settings.FindRef(kFavoritesField, i, &ref) == B_OK;
+		i++) {
+		if (_AddFavorite(ref) == B_OK) {
+			// mark broken entries so the user can see stale favourites
+			SidebarItem* item = dynamic_cast<SidebarItem*>(
+				ItemAt(CountItems() - 1));
+			BEntry entry(&ref, true);
+			if (item != NULL && entry.InitCheck() == B_OK && !entry.Exists())
+				item->SetBroken(true);
+		}
+	}
+}
 
 
+status_t
+BSidebarView::_SaveFavorites() const
+{
+	BMessage settings;
+	for (int32 i = 0; i < CountItems(); i++) {
+		SidebarItem* item = dynamic_cast<SidebarItem*>(ItemAt(i));
+		if (item != NULL && item->IsFavorite() && item->HasRef())
+			settings.AddRef(kFavoritesField, item->Ref());
+	}
+
+	BPath path;
+	status_t status = find_directory(B_USER_SETTINGS_DIRECTORY, &path);
+	if (status != B_OK)
+		return status;
+	if ((status = path.Append("Tracker")) == B_OK) {
+		// make sure the directory exists; create_directory silently
+		// succeeds if it already does
+		create_directory(path.Path(), 0777);
+		status = path.Append("sidebar");
+	}
+	if (status != B_OK)
+		return status;
+
+	BFile file;
+	status = file.SetTo(path.Path(), B_WRITE_ONLY | B_CREATE_FILE
+		| B_ERASE_FILE);
+	if (status != B_OK)
+		return status;
+
+	return settings.Flatten(&file);
+}
+
+
+void
+BSidebarView::_ValidateFavorites()
+{
+	for (int32 i = 0; i < CountItems(); i++) {
+		SidebarItem* item = dynamic_cast<SidebarItem*>(ItemAt(i));
+		if (item == NULL || !item->IsFavorite() || !item->HasRef())
+			continue;
+		BEntry entry(item->Ref(), true);
+		bool broken = entry.InitCheck() != B_OK || !entry.Exists();
+		item->SetBroken(broken);
+	}
+	Invalidate();
+}
 
 
 // #pragma mark - navigation / icons
