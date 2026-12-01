@@ -46,6 +46,7 @@ All rights reserved.
 
 
 class BGridView;
+class BSplitView;
 class BGroupLayout;
 class BGroupView;
 class BPopUpMenu;
@@ -54,6 +55,7 @@ class BMenuBar;
 namespace BPrivate {
 
 class BNavigator;
+class BSidebarView;
 class BPoseView;
 class DraggableContainerIcon;
 class ModelMenuItem;
@@ -304,6 +306,8 @@ public:
 protected:
 	BGroupLayout* fRootLayout;
 	BGroupView* fMenuContainer;
+	BSidebarView* fSidebar;
+	BSplitView* fSplitView;
 	BGridView* fPoseContainer;
 	BorderedView* fBorderedView;
 	BGroupView* fVScrollBarContainer;
