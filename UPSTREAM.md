@@ -41,6 +41,13 @@ before it's imported, never cherry-picked verbatim, and the rework is named in i
 | 2026-11-30 | `6c10ad5bd4` | arp: free request_buffer when the cache entry is destroyed | An ARP entry deleted or flushed (`arp -d`, `arp -F`) while it was still resolving leaked the template request buffer it kept for retries. One line in the destructor. Our own change, merged upstream as Gerrit 11789 |
 | 2026-11-30 | `2cb66f4e2f` | arp: send ARP gratuitious announcement on interface address(es) change. | Fixes upstream #20358: after an IPv4 address was configured, other hosts and the router did not learn it until we sent them traffic, so the machine could not be reached first. One announcement when an address is set |
 | 2026-11-30 | `af754c7c26` | arp: Unify request buffer preparation. | Follow-up to `2cb66f4e2f`: the announcement code duplicated the resolve request code. Taken with it so `arp.cpp` matches upstream apart from our own changes |
+| 2026-11-30 | `8d43504781` | ipv4: initialize MulticastGroupInterface filter mode to include | A new multicast group's filter mode was never initialized, so whether joining worked, and whether the group was left again when it was dropped, depended on leftover memory. Our own change, merged upstream as Gerrit 11791 |
+| 2026-11-30 | `04c75f4b79` | ipv4: free IP_MULTICAST_IF address in protocol destructor | Every socket that set `IP_MULTICAST_IF` leaked the stored address when it was closed. Our own change, merged upstream as Gerrit 11827 |
+| 2026-11-30 | `533cec96bc` | ipv4: Acquire multicast lock in setsockopt. | Joining and leaving groups changed the shared multicast state without the lock the receive path holds while it walks that state, so a membership change racing an incoming multicast packet could corrupt it |
+| 2026-11-30 | `0d904b7833` | ipv4: Avoid leaking route references. | Every multicast join or leave without an explicit interface leaked a route reference, so that route could never be freed |
+| 2026-11-30 | `5f092542b6` | ipv4: Check that the mutex is locked only in IPv4Multicast. | Follow-up to `533cec96bc`: joining and leaving a group now expects the caller to hold the lock instead of taking it again |
+| 2026-11-30 | `be5f346940` | ipv4: Clear multicast states with the lock held. | Required with `5f092542b6`: a closing socket left its groups without holding the lock (upstream #20386) |
+| 2026-11-30 | `e6ecc742c1` | ipv4: UnblockSource/DropSSM must remove the source address | `IP_UNBLOCK_SOURCE` and `IP_DROP_SOURCE_MEMBERSHIP` added the source again instead of removing it, so an unblocked source stayed blocked and dropping the last source did not leave the group. IPv4 and IPv6. Our own change, merged upstream as Gerrit 11850 |
 
 ## Declined
 
