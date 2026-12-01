@@ -20,7 +20,9 @@ using namespace MultiAudio;
 
 MultiAudioDevice::MultiAudioDevice(const char* name, const char* path)
 	:
-	fBufferFrames(0)
+	fBufferFrames(0),
+	fDefaultBufferFrames(0),
+	fDefaultBufferFramesRate(0)
 {
 	CALLED();
 
@@ -137,6 +139,26 @@ MultiAudioDevice::SetBufferFrames(uint32 frames)
 		_GetBuffers();
 	}
 	return status;
+}
+
+
+uint32
+MultiAudioDevice::BufferFramesFor(uint32 frames, uint32* recordFrames) const
+{
+	if (recordFrames != NULL)
+		*recordFrames = 0;
+	if (fDevice < 0)
+		return 0;
+	multi_buffer_frames query;
+	memset(&query, 0, sizeof(query));
+	query.request_frames = frames;
+	if (ioctl(fDevice, B_MULTI_GET_BUFFER_FRAMES, &query, sizeof(query))
+			!= 0)
+		return 0;
+	if (recordFrames != NULL)
+		*recordFrames = query.record_frames;
+	return query.playback_frames != 0
+		? query.playback_frames : query.record_frames;
 }
 
 
@@ -334,6 +356,13 @@ MultiAudioDevice::_GetBuffers()
 		fprintf(stderr, "B_MULTI_GET_BUFFERS returned more buffers or "
 			"channels than were asked for\n");
 		return B_BAD_VALUE;
+	}
+
+	// The driver's default length depends on the rate for some drivers
+	// (usb_audio), so it is only known for the rate it was asked at.
+	if (fBufferFrames == 0) {
+		fDefaultBufferFrames = fBufferList.return_playback_buffer_size;
+		fDefaultBufferFramesRate = fFormatInfo.output.rate;
 	}
 
 	// A driver may derive its output and input latency from the buffer

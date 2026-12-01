@@ -10,8 +10,8 @@ UnitTestLib app_server_unit_tests.so :
 	GlassBlur.cpp
 	IntPoint.cpp
 	IntRect.cpp
-
 	GlassBlurTest.cpp
+	ScreenRotationTest.cpp
 	SimpleTransformTest.cpp
 
 	: be [ TargetLibstdc++ ]

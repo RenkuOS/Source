@@ -42,6 +42,18 @@ public:
 	// Frames per buffer to ask the driver for, 0 for its default.
 	uint32				BufferFrames() const { return fBufferFrames; }
 	status_t			SetBufferFrames(uint32 frames);
+	// The frames per buffer the driver would run for a request of \a frames
+	// (0: its default) at the current format, without changing anything;
+	// 0 if the driver cannot say (B_MULTI_GET_BUFFER_FRAMES). The record
+	// length, which can be shorter, goes to \a recordFrames (0: none).
+	uint32				BufferFramesFor(uint32 frames,
+							uint32* recordFrames = NULL) const;
+	// The driver's default length at the current output rate, from the last
+	// time it was asked for its default at that rate; 0 if it was not.
+	uint32				DefaultBufferFrames() const
+							{ return fDefaultBufferFramesRate
+								== fFormatInfo.output.rate
+								? fDefaultBufferFrames : 0; }
 
 	status_t			ForceStop();
 
@@ -53,6 +65,8 @@ private:
 	status_t 			fInitStatus;
 	int					fDevice;
 	uint32				fBufferFrames;
+	uint32				fDefaultBufferFrames;
+	uint32				fDefaultBufferFramesRate;
 	char				fPath[B_PATH_NAME_LENGTH];
 
 	multi_description	fDescription;
