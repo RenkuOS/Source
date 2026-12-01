@@ -79,6 +79,7 @@ Hub::Hub(Object *parent, int8 hubAddress, uint8 hubPort,
 		fPowerCycleAttempts[i] = 0;
 		fIgnoredUntil[i] = 0;
 		fRearmCount[i] = 0;
+		fReenumerate[i] = false;
 	}
 
 	if (!fInitOK) {
@@ -275,6 +276,14 @@ Hub::ResetPort(uint8 index)
 }
 
 
+void
+Hub::RequestReenumerate(uint8 index)
+{
+	if (index < fHubDescriptor.num_ports)
+		fReenumerate[index] = true;
+}
+
+
 status_t
 Hub::DisablePort(uint8 index)
 {
@@ -388,6 +397,18 @@ Hub::Explore(change_item **changeList)
 		status_t result = UpdatePortStatus(i);
 		if (result < B_OK)
 			continue;
+
+		if (fReenumerate[i]) {
+			// A driver asked for it through reset_port(): drop the device as
+			// if it was unplugged; it is set up again below, as a new one.
+			fReenumerate[i] = false;
+			if (fChildren[i] != NULL) {
+				TRACE_ALWAYS("port %" B_PRId32 ": setting the device up "
+					"again\n", i);
+				fChildren[i]->Changed(changeList, false);
+				fChildren[i] = NULL;
+			}
+		}
 
 #ifdef TRACE_USB
 		if (fPortStatus[i].change) {
