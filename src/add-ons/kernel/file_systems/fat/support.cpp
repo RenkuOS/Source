@@ -506,12 +506,15 @@ parse_bpb(msdosfsmount* volume, const bootsector* bootsector, bool dos33)
 		INFORM("sectors overflow\n");
 		status = B_BAD_VALUE;
 	}
+	// A volume that claims more sectors than its partition holds is
+	// mounted read-only by fat_volume_init(), not refused. Some devices size the
+	// partition as the whole disk although it starts at sector 63 (a Denon
+	// DN-HD2500 runs 63 sectors past the end).
 	if (volume->pm_mountp != NULL) {
 		if (static_cast<off_t>(volume->pm_HugeSectors) * volume->pm_BytesPerSec
 			> volume->pm_dev->si_mediasize) {
 			INFORM("sectors past end of vol:  %u sectors on a %" B_PRIdOFF "-byte volume\n",
 				volume->pm_HugeSectors, volume->pm_dev->si_mediasize);
-			status = B_BAD_VALUE;
 		}
 	}
 
