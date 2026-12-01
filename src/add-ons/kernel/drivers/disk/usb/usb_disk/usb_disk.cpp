@@ -34,6 +34,9 @@
 
 #define MAX_IO_BLOCKS					(256)
 
+static const bigtime_t kDefaultCommandTimeout = 10 * 1000 * 1000;
+static const bigtime_t kMaxCommandTimeout = 3600LL * 1000 * 1000;
+
 #define USB_DISK_DEVICE_MODULE_NAME		"drivers/disk/usb_disk/device_v1"
 #define USB_DISK_DRIVER_MODULE_NAME		"drivers/disk/usb_disk/driver_v1"
 #define USB_DISK_DEVICE_ID_GENERATOR	"usb_disk/device_id"
@@ -242,7 +245,7 @@ usb_disk_transfer_data(disk_device *device, bool directionIn, const transfer_dat
 	mutex_unlock(&device->lock);
 	do {
 		result = acquire_sem_etc(device->notify, 1, B_RELATIVE_TIMEOUT,
-			10 * 1000 * 1000);
+			device->command_timeout);
 		if (result == B_TIMED_OUT) {
 			// Cancel the transfer and collect the sem that should now be
 			// released through the callback on cancel. Handling of device
@@ -1173,6 +1176,7 @@ usb_disk_attach(device_node *node, usb_device newDevice, void **cookie)
 	device->is_atapi = false;
 	device->is_ufi = false;
 	device->pass_through = false;
+	device->command_timeout = kDefaultCommandTimeout;
 	device->luns = NULL;
 
 	// scan through the interfaces to find our bulk-only data interface
@@ -1759,10 +1763,35 @@ usb_disk_raw_command(device_lun *lun, raw_device_command *command)
 
 	size_t dataLength = command->data_length;
 	err_act action = err_act_ok;
+	// Burning tools give BLANK, CLOSE TRACK/SESSION and FORMAT UNIT minutes;
+	// at the default timeout the transfer would be cancelled and the device
+	// reset in the middle of the command. Use the caller's timeout for this
+	// one command, within bounds.
+	bigtime_t timeout = command->timeout;
+	if (timeout < kDefaultCommandTimeout)
+		timeout = kDefaultCommandTimeout;
+	if (timeout > kMaxCommandTimeout)
+		timeout = kMaxCommandTimeout;
+
 	lun->device->pass_through = true;
+	lun->device->command_timeout = timeout;
 	status_t result = usb_disk_operation(lun, commandBlock,
 		command->command_length, buffer, &dataLength, dataIn, &action);
+	lun->device->command_timeout = kDefaultCommandTimeout;
 	lun->device->pass_through = false;
+
+	// Closing a session, blanking or formatting changes what is on the
+	// disc, but the drive reports no medium change, as the disc never left
+	// it. Have the next B_GET_MEDIA_STATUS report one, so that the disk
+	// device manager scans the disc again. Not for the writes themselves,
+	// which would have it scan the disc in the middle of a burn.
+	if (result == B_OK && lun->device_type == B_CD
+		&& ((commandBlock[0] == SCSI_CLOSE_TRACK_SESSION_10
+				&& (commandBlock[2] & 0x07) >= 2)
+			|| commandBlock[0] == SCSI_BLANK_12
+			|| commandBlock[0] == SCSI_FORMAT_UNIT_6)) {
+		lun->last_media_status = B_DEV_NOT_READY;
+	}
 
 	status_t status = B_OK;
 	if (result == B_OK) {

@@ -55,6 +55,7 @@ typedef struct disk_device_s {
 	bool		is_atapi;
 	bool		is_ufi;
 	bool		pass_through;	// running a B_RAW_DEVICE_COMMAND
+	bigtime_t	command_timeout;	// for each transfer stage
 
 	// used to store callback information
 	sem_id		notify;
