@@ -35,6 +35,8 @@ struct IPv4Multicast {
 
 	static status_t JoinGroup(GroupInterface *);
 	static status_t LeaveGroup(GroupInterface *);
+	static net_interface *AcquireInterface(net_interface *);
+	static void ReleaseInterface(net_interface *);
 
 	static const in_addr &AddressFromSockAddr(const sockaddr *sockaddr)
 		{ return ((const sockaddr_in *)sockaddr)->sin_addr; }

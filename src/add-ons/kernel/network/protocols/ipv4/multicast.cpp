@@ -34,16 +34,21 @@ MulticastGroupInterface<Addressing>::MulticastGroupInterface(Filter *parent,
 	:
 	fParent(parent),
 	fMulticastAddress(address),
-	fInterface(interface),
+	fInterface(Addressing::AcquireInterface(interface)),
 	fFilterMode(kInclude)
 {
+	// fInterface is NULL if the interface is going away; GetState() checks.
 }
 
 
 template<typename Addressing>
 MulticastGroupInterface<Addressing>::~MulticastGroupInterface()
 {
+	if (fInterface == NULL)
+		return;
+
 	Clear();
+	Addressing::ReleaseInterface(fInterface);
 }
 
 
@@ -176,6 +181,11 @@ MulticastFilter<Addressing>::GetState(const AddressType &groupAddress,
 		state = new (nothrow) GroupInterface(this, groupAddress, interface);
 		if (state == NULL)
 			return B_NO_MEMORY;
+		if (state->Interface() == NULL) {
+			delete state;
+			state = NULL;
+			return B_DEVICE_NOT_FOUND;
+		}
 
 		status_t status = fStates.Insert(state);
 		if (status < B_OK) {
