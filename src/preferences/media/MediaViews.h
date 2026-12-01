@@ -141,7 +141,10 @@ protected:
 private:
 			BMenuField*			_MakeChannelMenu();
 			BCheckBox*			_MakeVolumeCheckBox();
+			BCheckBox*			_MakeSingleChannelsCheckBox();
+			BMenuField*			_MakeMonoMenu();
 			void				_FillChannelMenu(const dormant_node_info* info);
+			void				_UpdateMonoMenu();
 
 			void				_ShowDeskbarVolumeControl();
 			void				_HideDeskbarVolumeControl();
@@ -150,6 +153,14 @@ private:
 
 			BMenu*				fChannelMenu;
 			BCheckBox* 			fVolumeCheckBox;
+
+			// One-channel outputs are listed when this is on,
+			// and the mixer's mono output setting is shown with them.
+			BCheckBox*			fSingleChannelsCheckBox;
+			BMenu*				fMonoMenu;
+			BMenuField*			fMonoMenuField;
+			dormant_node_info	fChannelNodeInfo;
+			bool				fHasChannelNode;
 };
 
 

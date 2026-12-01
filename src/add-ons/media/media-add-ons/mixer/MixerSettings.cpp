@@ -234,6 +234,29 @@ MixerSettings::SetRefuseInputFormatChange(bool yesno)
 }
 
 
+int
+MixerSettings::MonoOutputSource()
+{
+	int temp;
+	fLocker->Lock();
+	temp = fMonoOutputSource;
+	fLocker->Unlock();
+	return temp;
+}
+
+
+void
+MixerSettings::SetMonoOutputSource(int value)
+{
+	if (value < MONO_OUTPUT_SUM || value > MONO_OUTPUT_RIGHT)
+		return;
+	fLocker->Lock();
+	fMonoOutputSource = value;
+	fLocker->Unlock();
+	StartDeferredSave();
+}
+
+
 void
 MixerSettings::SaveConnectionSettings(MixerInput *input)
 {
@@ -373,6 +396,7 @@ MixerSettings::Save()
 	msg.AddInt32("version", SETTINGS_VERSION);
 	msg.AddData("settings", B_RAW_TYPE, (void *)&fSettings, sizeof(fSettings));
 	msg.AddMessage("output", &fOutputSetting);
+	msg.AddInt32("mono output source", fMonoOutputSource);
 	for (int i = 0; i < MAX_INPUT_SETTINGS; i++)
 		msg.AddMessage("input", &fInputSetting[i]);
 
@@ -416,6 +440,7 @@ MixerSettings::Load()
 	fSettings.ResamplingAlgorithm = 2;
 	fSettings.RefuseOutputFormatChange = false;
 	fSettings.RefuseInputFormatChange = true;
+	fMonoOutputSource = MONO_OUTPUT_SUM;
 
 	// if we don't have a settings file, don't continue
 	if (!fSettingsFile) {
@@ -444,6 +469,13 @@ MixerSettings::Load()
 		fLocker->Unlock();
 		TRACE("MixerSettings: settings have wrong version\n");
 		return;
+	}
+
+	int32 monoOutputSource;
+	if (msg.FindInt32("mono output source", &monoOutputSource) == B_OK
+		&& monoOutputSource >= MONO_OUTPUT_SUM
+		&& monoOutputSource <= MONO_OUTPUT_RIGHT) {
+		fMonoOutputSource = monoOutputSource;
 	}
 
 	const void *data;
