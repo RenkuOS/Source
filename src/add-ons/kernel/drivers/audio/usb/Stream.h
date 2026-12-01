@@ -55,6 +55,8 @@ public:
 			bool			SupportsRateId(uint32 rateId);
 
 			status_t		GetBuffers(multi_buffer_list* List);
+			// B_MULTI_GET_BUFFER_FRAMES: what a request would give.
+			uint32			BufferFramesFor(uint32 requestFrames) const;
 
 			status_t		OnSetConfiguration(usb_device device,
 							const usb_configuration_info* config);
@@ -241,6 +243,45 @@ protected:
 			// reason. Never reset while the stream object lives: the node
 			// expects the count to be monotonic across stream restarts.
 			bigtime_t		fFramesPlayed;
+			// The (real_time, frames) pair of each completion, by completion
+			// number, so that ExchangeBuffer reports the pair of the
+			// completion it hands out. Reporting the latest pair, as it used
+			// to, gave a stale one whenever an exchange took a completion the
+			// callback had published but not yet stamped (it published
+			// first), and a newer one's whenever completions had piled up
+			// (2026-11-20). The callback writes an entry before it publishes
+			// the completion; the exchange reads it after consuming it.
+			// fCompletionSeq is the callback's count, fExchangeSeq the
+			// exchange's; both restart with each run, like fProcessedBuffers.
+			// A power of two. 64 was too few: a capture backlog of 65 was
+			// measured on 2026-11-20, and an overwritten entry handed the
+			// exchange a pair from 64 completions later, then one going
+			// backwards. 512 is over 2.5 s at 5 ms buffers; ExchangeBuffer
+			// still never reads an entry that has been overwritten.
+			static const int32 kCompletionRing = 512;
+			bigtime_t		fCompletionTime[kCompletionRing];
+			bigtime_t		fCompletionFrames[kCompletionRing];
+			int64			fCompletionSeq;
+			int64			fExchangeSeq;
+			// The transfer slot that completes next. Transfers complete in the
+			// order they were queued, and Start() queues slots 0 to
+			// fBufferCount - 1, so each completion frees this slot, and it is
+			// the one requeued. fCurrentBuffer is the MEDIA slot staged into
+			// it. Until 2026-11-20 one index served both, and a playback run
+			// that started with fCurrentBuffer != fBufferCount - 1 requeued a
+			// slot whose transfer was still in flight.
+			size_t			fWireSlot;
+			// Completions between the exchange that hands the client a
+			// playback slot and the requeue that copies it to the wire: how
+			// late the client may run before a slot goes out unfilled. It was
+			// always fBufferCount - 1, three periods on a high-speed stream,
+			// and every one of them is playback latency (output_latency).
+			// It is now sized by time: enough periods to cover
+			// kMinClientSlack (see there for why that is more than the
+			// client's own lateness), at least 1, at most fBufferCount - 1.
+			// The fBufferCount transfers in flight are unchanged: they cover
+			// late completions, which this does not.
+			uint32			fClientSlack;
 			// Completion time of the previous transfer, for the gap detector
 			// below. Not part of the media node's timing.
 			bigtime_t		fLastCompleteTime;
@@ -262,6 +303,15 @@ protected:
 			bigtime_t		fMaxGap;
 			uint32			fMediaLateCount;
 			uint32			fErrorCount;
+			// Completions that left more processed buffers than the ring
+			// holds, and the deepest such backlog. This used to be a
+			// TRACE(ERR) per completion, i.e. a serial dprintf with interrupts
+			// off for ~6.5 ms, from the completion path: under load it fired
+			// on every completion, the CPU spent more time printing than a
+			// period lasts, the client could not catch up, and the machine
+			// stalled for up to 1.4 s (HaikuBox, 2026-11-20).
+			uint32			fOverflowCount;
+			int32			fMaxPending;
 
 			uint32			fStartingFrame;
 			// Chain isochronous transfers back-to-back on full-speed (UHCI)
@@ -275,7 +325,7 @@ protected:
 			// Cycle value ExchangeBuffer reported last. Owned by the (single)
 			// exchange caller; advances one step per consumed completion, so
 			// it tracks the completion sequence exactly without racing the
-			// callback's fCurrentBuffer updates. Invariant:
+			// callback's fCurrentBuffer updates. Invariant, for playback:
 			// fLastReportedCycle + fProcessedBuffers == fCurrentBuffer (mod
 			// fBufferCount).
 			int32			fLastReportedCycle;
@@ -391,11 +441,22 @@ private:
 			status_t		_SetDeviceSamplingRate();
 			status_t		_ResolveEndpoints(usb_interface_info* interface);
 			status_t		_ArmClockAndActivate();
+			void			_PacketGeometry(uint32 samplingRate,
+								uint32* packetsPerFrame, uint32* divisor,
+								uint32* cadencePeriod) const;
+			size_t			_HighSpeedPackets(uint32 requestFrames,
+								uint32 samplingRate, uint32 packetsPerFrame,
+								uint32 divisor, uint32 cadencePeriod,
+								uint32 bufferCount, bool log) const;
 			status_t		_SetupBuffers();
 			// staleSlot: the media server has not refilled this buffer, so
 			// its contents are the previous rotation's audio. Silence goes on
 			// the wire instead of replaying it -- see _StageWireChunk.
-			status_t		_QueueNextTransfer(size_t buffer, bool start,
+			// mediaSlot: the client buffer to send (playback). wireSlot: the
+			// transfer slot (descriptors, wire and scratch buffers) to queue
+			// it in, which must be free -- see fWireSlot.
+			status_t		_QueueNextTransfer(size_t mediaSlot,
+								size_t wireSlot, bool start,
 								bool staleSlot = false);
 	static	void			_TransferCallback(void* cookie, status_t status,
 								void* data, size_t actualLength);
@@ -418,8 +479,9 @@ private:
 								size_t subframes);
 	static	void			_Unpack24(const uint8* wire, uint8* media,
 								size_t subframes);
-			void			_StageWireChunk(size_t queuedBuffer,
-								bool staleSlot);
+			void			_StageWireChunk(size_t mediaSlot,
+								size_t wireSlot, bool staleSlot);
+			size_t			_CompletedSlot(void* data) const;
 			void			_DumpDescriptors();
 			// ISODIAG: scan the completed transfer's iso descriptors for
 			// truncation and missed service. Input streams only; `scratch` is
