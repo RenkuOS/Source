@@ -814,6 +814,11 @@ usb_midi_read(driver_cookie* cookie, off_t position,
 	if (midiDevice == NULL || !midiDevice->active)
 		return B_ERROR;	/* already unplugged */
 
+	// Nothing to read into: return before taking a byte's semaphore count,
+	// which would leave the count one short of the ring buffer.
+	if (*num_bytes == 0)
+		return B_OK;
+
 	DPRINTF_DEBUG((MY_ID "usb_midi_read: (%" B_PRIuSIZE " byte buffer at %"
 		B_PRIdOFF " cookie %p)\n", *num_bytes, position, cookie));
 
@@ -838,8 +843,10 @@ usb_midi_read(driver_cookie* cookie, off_t position,
 
 		// how more byte(s) can we actually read?
 		int32 bytesCount = 0;
-		if (get_sem_count(cookie->sem_cb, &bytesCount) == B_BAD_SEM_ID)
-			break;
+		if (get_sem_count(cookie->sem_cb, &bytesCount) != B_OK
+			|| bytesCount < 0) {
+			bytesCount = 0;
+		}
 
 		bytesCount = MIN(bytesCount + 1, (int32)*num_bytes);
 		if (bytesCount > 1 // the first byte was "acquired" already
@@ -849,17 +856,24 @@ usb_midi_read(driver_cookie* cookie, off_t position,
 			// At this stage, failure can only be due to B_BAD_SEM_ID: device was removed between
 			// the initial acquire_sem() and this one.
 			// Can't be B_INTERRUPTED (no B_CAN_INTERRUPT flag), nor B_TIMED_OUT
-			// So, let's giving up.
-			break;
+			// The first byte is accounted for already: deliver it rather
+			// than drop it.
+			bytesCount = 1;
 		}
 
 		acquire_sem(midiDevice->sem_lock);
-		ring_buffer_user_read(port->rbuf, (uint8*)buf, bytesCount);
+		ssize_t bytesRead = ring_buffer_user_read(port->rbuf, (uint8*)buf,
+			bytesCount);
 		release_sem(midiDevice->sem_lock);
 
-		*num_bytes = bytesCount;
+		if (bytesRead < 0) {
+			*num_bytes = 0;
+			return bytesRead;
+		}
+		*num_bytes = bytesRead;
 
-		DPRINTF_DEBUG((MY_ID "%p: read %u byte(s)\n", cookie, bytesCount));
+		DPRINTF_DEBUG((MY_ID "%p: read %" B_PRIdSSIZE " byte(s)\n", cookie,
+			bytesRead));
 		return B_OK;
 	}
 
