@@ -30,6 +30,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "MediaWindow.h"
 
@@ -503,7 +504,35 @@ AudioSettingsView::_FillChannelMenu(const dormant_node_info* nodeInfo)
 		if (err == B_OK) {
 			BMessage message(ML_DEFAULT_CHANNEL_CHANGED);
 
+			// List each output once. A multi_audio node keeps a spare free
+			// jack on every port that is connected, under the port's name,
+			// so the mixer on "output 0" made a second "output 0". The
+			// port's first jack comes first and keeps its id, so leave out
+			// every input whose name an earlier one has, except the current
+			// default.
+			int32 defaultID = -1;
+			media_node defaultNode;
+			int32 id;
+			BString name;
+			if (roster->GetAudioOutput(&defaultNode, &id, &name) == B_OK
+				&& defaultNode.node == node.node) {
+				defaultID = id;
+			}
+
 			for (int32 i = 0; i < inputCount; i++) {
+				if (inputs[i].destination.id != defaultID) {
+					bool listed = false;
+					for (int32 j = 0; j < fChannelMenu->CountItems(); j++) {
+						if (strcmp(_ChannelMenuItemAt(j)->Input()->name,
+								inputs[i].name) == 0) {
+							listed = true;
+							break;
+						}
+					}
+					if (listed)
+						continue;
+				}
+
 				media_input* input = new media_input();
 				*input = inputs[i];
 				ChannelMenuItem* channelItem = new ChannelMenuItem(input,
