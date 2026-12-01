@@ -703,6 +703,8 @@ private:
 		bigtime_t						fIgnoredUntil[USB_MAX_PORT_COUNT];
 		uint8							fRearmCount[USB_MAX_PORT_COUNT];
 		uint8							fOverCurrentRepowers[USB_MAX_PORT_COUNT];
+
+		bool							_PortPowered(int32 index) const;
 };
 
 

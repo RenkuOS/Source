@@ -569,7 +569,19 @@ Hub::Explore(change_item **changeList)
 				fFailedAttempts[i] = 0;
 				fPowerCycleAttempts[i] = 0;
 				fRearmCount[i] = 0;
-				fOverCurrentRepowers[i] = 0;
+
+				// The hub cutting the power after an over-current disconnects
+				// the device too, and may report that here before the
+				// over-current is handled below: only a disconnect from a
+				// port that still has its power and no over-current clears
+				// the limit of the repowers, or a device that trips every
+				// time would never reach it.
+				if (_PortPowered(i)
+					&& (fPortStatus[i].status & PORT_STATUS_OVER_CURRENT) == 0
+					&& (fPortStatus[i].change & PORT_STATUS_OVER_CURRENT)
+						== 0) {
+					fOverCurrentRepowers[i] = 0;
+				}
 			}
 		}
 
@@ -597,9 +609,8 @@ Hub::Explore(change_item **changeList)
 				USB_REQUEST_CLEAR_FEATURE, C_PORT_OVER_CURRENT, i + 1,
 				0, NULL, 0, NULL);
 
-			uint16 status = fPortStatus[i].status;
-			if ((status & PORT_STATUS_OVER_CURRENT) == 0
-				&& (status & (PORT_STATUS_POWER | PORT_STATUS_SS_POWER)) == 0
+			if ((fPortStatus[i].status & PORT_STATUS_OVER_CURRENT) == 0
+				&& !_PortPowered(i)
 				&& fOverCurrentRepowers[i] < kMaxOverCurrentRepowers) {
 				fOverCurrentRepowers[i]++;
 				snooze(kOverCurrentCoolDown);
@@ -781,4 +792,19 @@ Hub::_DebouncePort(uint8 index)
 	}
 
 	return B_TIMED_OUT;
+}
+
+
+/*!	Whether port \a index has its power on. A USB 2 hub reports a low speed
+	device in the bit a SuperSpeed port uses for its power, so that bit only
+	counts on a SuperSpeed hub; the xHCI root hub reports each port with the
+	bit of its own speed.
+*/
+bool
+Hub::_PortPowered(int32 index) const
+{
+	uint16 bits = PORT_STATUS_POWER;
+	if (Speed() >= USB_SPEED_SUPERSPEED)
+		bits |= PORT_STATUS_SS_POWER;
+	return (fPortStatus[index].status & bits) != 0;
 }
