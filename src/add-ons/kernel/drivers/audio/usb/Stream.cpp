@@ -127,11 +127,34 @@ Stream::~Stream()
 }
 
 
+/*!	Highest sampling rate an alternate advertises, ignoring rates above the
+	max_rate setting. For a continuous range the list holds its bounds, so the
+	upper bound counts. Returns 0 if no rate is known yet (UAC2 reads its rates
+	from the clock source later).
+*/
+static uint32
+highest_rate(TypeIFormatDescriptor* format)
+{
+	uint32 highest = 0;
+	for (int32 i = 0; i < format->fSampleFrequencies.Count(); i++) {
+		uint32 rate = format->fSampleFrequencies[i];
+		if (gMaxRate != 0 && rate > gMaxRate)
+			continue;
+		if (rate > highest)
+			highest = rate;
+	}
+	return highest;
+}
+
+
 status_t
 Stream::_ChooseAlternate()
 {
-	// lookup alternate with maximal (ch * 100 + resolution)
+	// Look up the alternate with maximal (ch * 100 + resolution). On a tie take
+	// the one with the higher rate: the Logitech C920 offers 16, 24 and 32 kHz
+	// as three alternates of the same width, and the first one sounds dull.
 	uint16 maxChxRes = 0;
+	uint32 maxRate = 0;
 	for (int i = 0; i < fAlternates.Count(); i++) {
 		if (fAlternates[i]->Interface() == 0) {
 			TRACE(INF, "Ignore alternate %d - zero interface description.\n", i);
@@ -215,8 +238,10 @@ Stream::_ChooseAlternate()
 		}
 
 		uint16 chxRes = format->fNumChannels * 100 + format->fBitResolution;
-		if (chxRes > maxChxRes) {
+		uint32 rate = highest_rate(format);
+		if (chxRes > maxChxRes || (chxRes == maxChxRes && rate > maxRate)) {
 			maxChxRes = chxRes;
+			maxRate = rate;
 			fActiveAlternate = i;
 		}
 	}
