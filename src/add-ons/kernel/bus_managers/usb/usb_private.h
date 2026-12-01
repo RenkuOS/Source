@@ -672,6 +672,7 @@ virtual	status_t						GetDescriptor(uint8 descriptorType,
 		status_t						ResetPort(uint8 index);
 		status_t						DisablePort(uint8 index);
 		status_t						PowerCyclePort(uint8 index);
+		void							RequestReenumerate(uint8 index);
 
 		void							Explore(change_item **changeList);
 static	void							InterruptCallback(void *cookie,
@@ -702,6 +703,7 @@ private:
 		uint8							fPowerCycleAttempts[USB_MAX_PORT_COUNT];
 		bigtime_t						fIgnoredUntil[USB_MAX_PORT_COUNT];
 		uint8							fRearmCount[USB_MAX_PORT_COUNT];
+		bool							fReenumerate[USB_MAX_PORT_COUNT];
 };
 
 
