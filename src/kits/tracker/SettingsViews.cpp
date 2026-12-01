@@ -406,6 +406,7 @@ WindowsSettingsView::WindowsSettingsView()
 	fShowFullPathInTitleBarCheckBox(NULL),
 	fSingleWindowBrowseCheckBox(NULL),
 	fShowNavigatorCheckBox(NULL),
+	fShowSidebarCheckBox(NULL),
 	fOutlineSelectionCheckBox(NULL),
 	fSortFolderNamesFirstCheckBox(NULL),
 	fHideDotFilesCheckBox(NULL),
@@ -414,6 +415,7 @@ WindowsSettingsView::WindowsSettingsView()
 	fShowFullPathInTitleBar(kDefaultShowFullPathInTitleBar),
 	fSingleWindowBrowse(kDefaultSingleWindowBrowse),
 	fShowNavigator(kDefaultShowNavigator),
+	fShowSidebar(kDefaultShowSidebar),
 	fTransparentSelection(kDefaultTransparentSelection),
 	fSortFolderNamesFirst(kDefaultSortFolderNamesFirst),
 	fHideDotFiles(kDefaultHideDotFiles),
@@ -431,6 +433,10 @@ WindowsSettingsView::WindowsSettingsView()
 	fShowNavigatorCheckBox = new BCheckBox("",
 		B_TRANSLATE("Show navigator"),
 		new BMessage(kShowNavigatorChanged));
+
+	fShowSidebarCheckBox = new BCheckBox("",
+		B_TRANSLATE("Show sidebar"),
+		new BMessage(kShowSidebarChanged));
 
 	fOutlineSelectionCheckBox = new BCheckBox("",
 		B_TRANSLATE("Outline selection rectangle only"),
@@ -459,8 +465,9 @@ WindowsSettingsView::WindowsSettingsView()
 			.Add(fShowFullPathInTitleBarCheckBox)
 			.Add(fSingleWindowBrowseCheckBox)
 			.End()
-		.AddGroup(B_VERTICAL)
+		.AddGroup(B_VERTICAL, 0)
 			.Add(fShowNavigatorCheckBox)
+			.Add(fShowSidebarCheckBox)
 			.SetInsets(spacing * 2, 0, 0, 0)
 			.End()
 		.AddGroup(B_VERTICAL, 0)
@@ -480,6 +487,7 @@ WindowsSettingsView::AttachedToWindow()
 {
 	fSingleWindowBrowseCheckBox->SetTarget(this);
 	fShowNavigatorCheckBox->SetTarget(this);
+	fShowSidebarCheckBox->SetTarget(this);
 	fShowFullPathInTitleBarCheckBox->SetTarget(this);
 	fOutlineSelectionCheckBox->SetTarget(this);
 	fSortFolderNamesFirstCheckBox->SetTarget(this);
@@ -525,6 +533,12 @@ WindowsSettingsView::MessageReceived(BMessage* message)
 		case kShowNavigatorChanged:
 			settings.SetShowNavigator(fShowNavigatorCheckBox->Value() == 1);
 			tracker->SendNotices(kShowNavigatorChanged);
+			Window()->PostMessage(kSettingsContentsModified);
+			break;
+
+		case kShowSidebarChanged:
+			settings.SetShowSidebar(fShowSidebarCheckBox->Value() == 1);
+			tracker->SendNotices(kShowSidebarChanged);
 			Window()->PostMessage(kSettingsContentsModified);
 			break;
 
@@ -619,6 +633,11 @@ WindowsSettingsView::SetDefaults()
 		tracker->SendNotices(kShowNavigatorChanged);
 	}
 
+	if (settings.ShowSidebar() != kDefaultShowSidebar) {
+		settings.SetShowSidebar(kDefaultShowSidebar);
+		tracker->SendNotices(kShowSidebarChanged);
+	}
+
 	if (settings.TransparentSelection() != kDefaultTransparentSelection) {
 		settings.SetTransparentSelection(kDefaultTransparentSelection);
 		send_bool_notices(kTransparentSelectionChanged,
@@ -661,6 +680,7 @@ WindowsSettingsView::IsDefaultable() const
 	return settings.ShowFullPathInTitleBar() != kDefaultShowFullPathInTitleBar
 		|| settings.SingleWindowBrowse() != kDefaultSingleWindowBrowse
 		|| settings.ShowNavigator() != kDefaultShowNavigator
+		|| settings.ShowSidebar() != kDefaultShowSidebar
 		|| settings.TransparentSelection() != kDefaultTransparentSelection
 		|| settings.SortFolderNamesFirst() != kDefaultSortFolderNamesFirst
 		|| settings.HideDotFiles() != kDefaultHideDotFiles
@@ -686,6 +706,11 @@ WindowsSettingsView::Revert()
 	if (settings.SingleWindowBrowse() != fSingleWindowBrowse) {
 		settings.SetSingleWindowBrowse(fSingleWindowBrowse);
 		tracker->SendNotices(kSingleWindowBrowseChanged);
+	}
+
+	if (settings.ShowSidebar() != fShowSidebar) {
+		settings.SetShowSidebar(fShowSidebar);
+		tracker->SendNotices(kShowSidebarChanged);
 	}
 
 	if (settings.ShowNavigator() != fShowNavigator) {
@@ -737,6 +762,7 @@ WindowsSettingsView::ShowCurrentSettings()
 	fSingleWindowBrowseCheckBox->SetValue(settings.SingleWindowBrowse());
 	fShowNavigatorCheckBox->SetEnabled(settings.SingleWindowBrowse());
 	fShowNavigatorCheckBox->SetValue(settings.ShowNavigator());
+	fShowSidebarCheckBox->SetValue(settings.ShowSidebar());
 	fOutlineSelectionCheckBox->SetValue(settings.TransparentSelection()
 		? B_CONTROL_OFF : B_CONTROL_ON);
 	fSortFolderNamesFirstCheckBox->SetValue(settings.SortFolderNamesFirst());
@@ -755,6 +781,7 @@ WindowsSettingsView::RecordRevertSettings()
 	fShowFullPathInTitleBar = settings.ShowFullPathInTitleBar();
 	fSingleWindowBrowse = settings.SingleWindowBrowse();
 	fShowNavigator = settings.ShowNavigator();
+	fShowSidebar = settings.ShowSidebar();
 	fTransparentSelection = settings.TransparentSelection();
 	fSortFolderNamesFirst = settings.SortFolderNamesFirst();
 	fHideDotFiles = settings.HideDotFiles();
@@ -771,6 +798,7 @@ WindowsSettingsView::IsRevertable() const
 	return fShowFullPathInTitleBar != settings.ShowFullPathInTitleBar()
 		|| fSingleWindowBrowse != settings.SingleWindowBrowse()
 		|| fShowNavigator != settings.ShowNavigator()
+		|| fShowSidebar != settings.ShowSidebar()
 		|| fTransparentSelection != settings.TransparentSelection()
 		|| fSortFolderNamesFirst != settings.SortFolderNamesFirst()
 		|| fHideDotFiles != settings.HideDotFiles()

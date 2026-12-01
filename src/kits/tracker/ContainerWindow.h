@@ -46,6 +46,7 @@ All rights reserved.
 
 
 class BGridView;
+class BSplitView;
 class BGroupLayout;
 class BGroupView;
 class BPopUpMenu;
@@ -54,6 +55,9 @@ class BMenuBar;
 namespace BPrivate {
 
 class BNavigator;
+class BBreadcrumbBar;
+class BTabBar;
+class BSidebarView;
 class BPoseView;
 class DraggableContainerIcon;
 class ModelMenuItem;
@@ -304,10 +308,19 @@ public:
 protected:
 	BGroupLayout* fRootLayout;
 	BGroupView* fMenuContainer;
+	BSidebarView* fSidebar;
+	BSplitView* fSplitView;
 	BGridView* fPoseContainer;
 	BorderedView* fBorderedView;
 	BGroupView* fVScrollBarContainer;
 	BGroupView* fCountContainer;
+	BBreadcrumbBar* fBreadcrumbBar;
+	BTabBar* fTabBar;
+	struct TabSession;
+	TabSession* fTabSessions;
+	int32 fTabSessionCount;
+	int32 fTabSessionCapacity;
+	int32 fCurrentTabIndex;
 
 	TShortcuts*	fShortcuts;
 	BPopUpMenu* fContextMenu;
@@ -358,6 +371,13 @@ private:
 	friend int32 show_context_menu(void*);
 	friend class BackgroundView;
 
+	void _CreateLayout();
+	void _SwitchToTab(int32 index);
+	void _NewTab();
+	void _CloseTab(int32 index);
+	void _NotifyLocationChanged();
+	void _SyncCurrentTab();
+	void _EnsureTabCapacity(int32 count);
 	void _UpdateSelectionMIMEInfo();
 	void _AddFolderIcon();
 	void _PassMessageToAddOn(BMessage*);
