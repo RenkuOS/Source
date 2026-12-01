@@ -50,6 +50,11 @@ jobs:
       # Only ADDED files are checked. Everything already in the tree is
       # grandfathered by D3 ("MIT only, unless already used"), and demanding
       # headers on inherited files would fail on the first pull request.
+      #
+      # Haiku does not use SPDX tags: its files say "Distributed under the
+      # terms of the MIT License." in the header. A file imported from Haiku
+      # must keep its notice as it is, so that sentence in the first 25 lines
+      # counts as MIT. Anything else still needs the SPDX line.
       - name: SPDX identifier on added files
         run: |
           set -uo pipefail
@@ -64,7 +69,10 @@ jobs:
             [ -f "$f" ] || continue
             id="$(grep -m1 -o 'SPDX-License-Identifier:[[:space:]]*[^[:space:]*/]*' "$f" \
                   | sed 's/.*:[[:space:]]*//' || true)"
-            if [ -z "${id}" ]; then
+            if [ -z "${id}" ] \
+                && head -n 25 "$f" | grep -qiE 'Distributed under the terms of the MIT licen[cs]e'; then
+              echo "::notice file=$f,line=1::No SPDX-License-Identifier, but the header has an MIT notice (Haiku style). Treated as MIT."
+            elif [ -z "${id}" ]; then
               echo "::error file=$f,line=1::New file has no SPDX-License-Identifier. D3 requires one on new code."
               fail=1
             elif [ "${id}" != "MIT" ]; then
