@@ -1062,7 +1062,14 @@ Device::_MultiGetDescription(multi_description* multiDescription)
 					Description.input_rates, Description.output_rates);
 			}
 			Description.input_rates = common;
-			Description.output_rates = common;
+			// B_SR_SAME_AS_INPUT: the hmulti add-on then offers ONE "Input &
+			// Output" rate and sets both halves to it (MultiAudioNode.cpp; the
+			// stock ice1712 driver does the same). Without it the add-on keeps
+			// two rates, and a mismatch is still one click away: seen on the
+			// RMX2 2026-11-05, "Rate mismatch on shared clock 41: in 44100 /
+			// out 96000". The two SET_GLOBAL_FORMAT calls of a change (output,
+			// then input) are mismatched in between; the second one settles it.
+			Description.output_rates = common | B_SR_SAME_AS_INPUT;
 		} else {
 			// No rate both can do. Leave the lists alone rather than
 			// advertising nothing at all -- a device like that is already
