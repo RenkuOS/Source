@@ -47,7 +47,9 @@ HIDDevice::HIDDevice(uint16 descriptorAddress, i2c_device_interface* i2c,
 		fProtocolHandlerList(NULL),
 		fDescriptorAddress(descriptorAddress),
 		fI2C(i2c),
-		fI2CCookie(i2cCookie)
+		fI2CCookie(i2cCookie),
+		fInputThread(-1),
+		fStopInput(0)
 {
 	// fetch HID descriptor
 	fStatus = _FetchBuffer((uint8*)&fDescriptorAddress,
@@ -215,6 +217,16 @@ HIDDevice::HIDDevice(uint16 descriptorAddress, i2c_device_interface* i2c,
 		}
 	}
 
+	if (fInputReady != NULL) {
+		// With an input ready line, a thread reads each report as soon as
+		// the device has it, and the handlers wait for it with their own
+		// timeouts: movement_maker needs them to end a tap.
+		fInputThread = spawn_kernel_thread(_InputThread, "i2c_hid input",
+			B_REAL_TIME_DISPLAY_PRIORITY, this);
+		if (fInputThread >= 0)
+			resume_thread(fInputThread);
+	}
+
 	ProtocolHandler::AddHandlers(*this, fProtocolHandlerList,
 		fProtocolHandlerCount);
 	fStatus = B_OK;
@@ -228,6 +240,12 @@ HIDDevice::~HIDDevice()
 		ProtocolHandler *next = handler->NextHandler();
 		delete handler;
 		handler = next;
+	}
+
+	if (fInputThread >= 0) {
+		atomic_set(&fStopInput, 1);
+		status_t result;
+		wait_for_thread(fInputThread, &result);
 	}
 
 	free(fTransferBuffer);
@@ -270,6 +288,11 @@ HIDDevice::MaybeScheduleTransfer(HIDReport *report)
 	if (fRemoved)
 		return ENODEV;
 
+	if (fInputThread >= 0 && report->Type() == HID_REPORT_TYPE_INPUT) {
+		// the input thread reads the reports
+		return B_OK;
+	}
+
 	if (atomic_get_and_set(&fTransferScheduled, 1) != 0) {
 		// someone else already caused a transfer to be scheduled
 		return B_OK;
@@ -294,6 +317,16 @@ HIDDevice::MaybeScheduleTransfer(HIDReport *report)
 		}
 	}
 
+	return _FetchInput();
+}
+
+
+/*!	Reads an input report and hands it to the parser. The caller has set
+	fTransferScheduled, which is cleared here.
+*/
+status_t
+HIDDevice::_FetchInput()
+{
 	// An input report is read without writing the input register first
 	// (HID over I2C 1.0, section 6.1.3). Some devices accept the register,
 	// others, like the Goodix touchpad 27c6:01e0, then return no report.
@@ -317,6 +350,30 @@ HIDDevice::MaybeScheduleTransfer(HIDReport *report)
 	fParser.SetReport(status,
 		(uint8*)((addr_t)fTransferBuffer + 2), actualLength);
 
+	return B_OK;
+}
+
+
+/*!	Reads the reports while the device is open, as soon as its input ready
+	line says that it has one.
+*/
+/*static*/ status_t
+HIDDevice::_InputThread(void* cookie)
+{
+	HIDDevice* device = (HIDDevice*)cookie;
+	while (atomic_get(&device->fStopInput) == 0 && !device->fRemoved) {
+		if (atomic_get(&device->fOpenCount) == 0) {
+			snooze(100000);
+			continue;
+		}
+		if (!device->fInputReady->IsAsserted()
+			|| atomic_get_and_set(&device->fTransferScheduled, 1) != 0) {
+			snooze(kInputReadyPollInterval);
+			continue;
+		}
+		if (device->_FetchInput() != B_OK)
+			snooze(10000);
+	}
 	return B_OK;
 
 }
