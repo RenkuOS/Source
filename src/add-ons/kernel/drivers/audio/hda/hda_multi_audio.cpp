@@ -587,7 +587,8 @@ hda_create_record_gain_control(hda_multi* multi, uint32* index, int32 parent,
 	its active input towards the pin and uses the first two amplifiers on the
 	way, for example a capture selector's input amplifier ("Input") and the
 	output amplifier of the mux before it, which works as a mic boost
-	("Boost").
+	("Boost"). Then adds a "Source" menu for the first selector or mixer on
+	that path that has at least two pins to choose from.
 */
 static void
 hda_create_record_path_controls(hda_multi* multi, uint32* index,
@@ -613,6 +614,38 @@ hda_create_record_path_controls(hda_multi* multi, uint32* index,
 
 		if (widget->type == WT_PIN_COMPLEX
 			|| (uint32)connection >= widget->num_inputs)
+			break;
+		widget = hda_audio_group_get_widget(audioGroup,
+			widget->inputs[connection]);
+	}
+
+	// The source menu belongs to the first selector or mixer on the path
+	// that can choose between pins, which need not be the widget right in
+	// front of the converter.
+	widget = &converter;
+	for (uint32 depth = 0; widget != NULL && depth < 8; depth++) {
+		if (widget->type == WT_PIN_COMPLEX)
+			break;
+		if (widget->type == WT_AUDIO_SELECTOR
+			|| widget->type == WT_AUDIO_MIXER) {
+			uint32 sources = 0;
+			for (uint32 j = 0; j < widget->num_inputs; j++) {
+				if (hda_mux_lists_input(hda_audio_group_get_widget(audioGroup,
+						widget->inputs[j])))
+					sources++;
+			}
+			if (sources >= 2) {
+				TRACE("  create record source mux for nid %" B_PRIu32 "\n",
+					widget->node_id);
+				int32 group = hda_create_group_control(multi, index, parent,
+					S_null, "Source");
+				hda_create_mux_control(multi, index, group, *widget);
+				break;
+			}
+		}
+
+		int32 connection = max_c(widget->active_input, 0);
+		if ((uint32)connection >= widget->num_inputs)
 			break;
 		widget = hda_audio_group_get_widget(audioGroup,
 			widget->inputs[connection]);
