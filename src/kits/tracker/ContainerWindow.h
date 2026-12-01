@@ -55,6 +55,7 @@ class BMenuBar;
 namespace BPrivate {
 
 class BNavigator;
+class BBreadcrumbBar;
 class BSidebarView;
 class BPoseView;
 class DraggableContainerIcon;
@@ -312,6 +313,7 @@ protected:
 	BorderedView* fBorderedView;
 	BGroupView* fVScrollBarContainer;
 	BGroupView* fCountContainer;
+	BBreadcrumbBar* fBreadcrumbBar;
 
 	TShortcuts*	fShortcuts;
 	BPopUpMenu* fContextMenu;
