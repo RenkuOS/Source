@@ -41,6 +41,9 @@ before it's imported, never cherry-picked verbatim, and the rework is named in i
 | 2026-11-30 | `6c10ad5bd4` | arp: free request_buffer when the cache entry is destroyed | An ARP entry deleted or flushed (`arp -d`, `arp -F`) while it was still resolving leaked the template request buffer it kept for retries. One line in the destructor. Our own change, merged upstream as Gerrit 11789 |
 | 2026-11-30 | `2cb66f4e2f` | arp: send ARP gratuitious announcement on interface address(es) change. | Fixes upstream #20358: after an IPv4 address was configured, other hosts and the router did not learn it until we sent them traffic, so the machine could not be reached first. One announcement when an address is set |
 | 2026-11-30 | `af754c7c26` | arp: Unify request buffer preparation. | Follow-up to `2cb66f4e2f`: the announcement code duplicated the resolve request code. Taken with it so `arp.cpp` matches upstream apart from our own changes |
+| 2026-12-01 | `31add1ce44` | usb: give ehci/uhci/ohci a spinlock per controller instance. | OHCI's interrupt handler serialised on a function-static spinlock shared by every OHCI controller in the machine, so each one spun on an unrelated controller's lock with interrupts disabled. OHCI part only: EHCI and UHCI got the same change here in #37 (`698d1c3159`) |
+| 2026-12-01 | `82df65071e` | usb: process only hub descriptor requests as class | Fixes upstream #20399: every descriptor request to a hub went out as a class request, so a hub's device, configuration and string descriptors were asked for with the wrong request type |
+| 2026-12-01 | `aec85863ef` | ehci: fix the alignment check | The iTD/siTD alignment check tested a single bit, so a misaligned physical base could pass. It now tests the whole 32-byte alignment |
 
 ## Declined
 
