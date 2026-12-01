@@ -633,7 +633,7 @@ status_t
 Hub::GetDescriptor(uint8 descriptorType, uint8 index, uint16 languageID,
 	void *data, size_t dataLength, size_t *actualLength)
 {
-	if (descriptorType != USB_DESCRIPTOR_HUB_SS && descriptorType != USB_DESCRIPTOR_HUB) {
+	if (descriptorType != USB_DESCRIPTOR_SS_HUB && descriptorType != USB_DESCRIPTOR_HUB) {
 		return Device::GetDescriptor(descriptorType, index, languageID, data, dataLength,
 			actualLength);
 	}
