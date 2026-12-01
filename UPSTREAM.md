@@ -41,6 +41,8 @@ before it's imported, never cherry-picked verbatim, and the rework is named in i
 | 2026-11-30 | `6c10ad5bd4` | arp: free request_buffer when the cache entry is destroyed | An ARP entry deleted or flushed (`arp -d`, `arp -F`) while it was still resolving leaked the template request buffer it kept for retries. One line in the destructor. Our own change, merged upstream as Gerrit 11789 |
 | 2026-11-30 | `2cb66f4e2f` | arp: send ARP gratuitious announcement on interface address(es) change. | Fixes upstream #20358: after an IPv4 address was configured, other hosts and the router did not learn it until we sent them traffic, so the machine could not be reached first. One announcement when an address is set |
 | 2026-11-30 | `af754c7c26` | arp: Unify request buffer preparation. | Follow-up to `2cb66f4e2f`: the announcement code duplicated the resolve request code. Taken with it so `arp.cpp` matches upstream apart from our own changes |
+| 2026-12-01 | `bec555c259` | usb_midi: add support for reading more than one byte at once | `read()` on a USB MIDI port returned one byte per call, so a reader paid a kernel round trip for every MIDI byte. It now takes as many as are waiting. Conflict with #17's interruptible read resolved to upstream's code. Followed by our fix commit: a byte already counted is delivered instead of dropped when the device goes, the length returned is what was read, and a zero-length read returns at once |
+| 2026-12-01 | `ac9aaea72e` | usb_midi: fix regression I've introduced in hrev60248 | Follow-up to `bec555c259`, fixes upstream #20430 |
 
 ## Declined
 
