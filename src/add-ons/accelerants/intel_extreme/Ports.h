@@ -284,6 +284,9 @@ private:
 		uint32						_BufferControlBits();
 		void						_PowerUpLanes(uint32 laneCount);
 		bool						_ReadLiveLink();
+		bool						_KeepLitComboDpLink(
+										const display_timing& timing,
+										uint32 transcoder);
 		void						_DisablePort(uint32 transcoder);
 		status_t					_EnablePort(const display_timing& timing,
 										uint32 transcoder);
