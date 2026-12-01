@@ -588,11 +588,23 @@ Device::Control(uint32 op, void* buffer, size_t length)
 			if (user_memcpy(&info, buffer, sizeof(multi_mix_value_info)) != B_OK)
 				return B_BAD_ADDRESS;
 
+			// The count sizes the buffer below and comes straight from
+			// userland, as does the array pointer.
+			if (info.item_count < 0 || info.item_count > kMaxMixValues)
+				return B_BAD_VALUE;
+			if (!IS_USER_ADDRESS(info.values))
+				return B_BAD_ADDRESS;
+
 			multi_mix_value* originalValues = info.values;
 			size_t mixValueSize = info.item_count * sizeof(multi_mix_value);
-			multi_mix_value* values = (multi_mix_value*)alloca(mixValueSize);
-			if (user_memcpy(values, info.values, mixValueSize) != B_OK)
+			multi_mix_value* values
+				= (multi_mix_value*)malloc(max_c(mixValueSize, 1));
+			if (values == NULL)
+				return B_NO_MEMORY;
+			if (user_memcpy(values, info.values, mixValueSize) != B_OK) {
+				free(values);
 				return B_BAD_ADDRESS;
+			}
 			info.values = values;
 
 			status_t status;
@@ -600,10 +612,11 @@ Device::Control(uint32 op, void* buffer, size_t length)
 				status = _MultiGetMix(&info);
 			else
 				status = _MultiSetMix(&info);
-			if (status != B_OK)
-				return status;
 			// the multi_mix_value_info is not modified
-			return user_memcpy(originalValues, values, mixValueSize);
+			if (status == B_OK)
+				status = user_memcpy(originalValues, values, mixValueSize);
+			free(values);
+			return status;
 		}
 
 		case B_MULTI_LIST_MIX_CHANNELS:
@@ -655,6 +668,28 @@ Device::Control(uint32 op, void* buffer, size_t length)
 		case B_MULTI_LIST_MIX_CONNECTIONS:
 			TRACE(ERR, "B_MULTI_LIST_MIX_CONNECTIONS n/i\n");
 			return B_ERROR;
+
+		case B_MULTI_GET_BUFFER_FRAMES:
+		{
+			multi_buffer_frames query;
+			if (length < sizeof(query)
+				|| user_memcpy(&query, buffer, sizeof(query)) != B_OK)
+				return B_BAD_ADDRESS;
+			query.playback_frames = 0;
+			query.record_frames = 0;
+			for (int i = 0; i < fStreams.Count(); i++) {
+				uint32 frames = fStreams[i]->BufferFramesFor(
+					query.request_frames);
+				if (fStreams[i]->IsInput()) {
+					if (query.record_frames == 0)
+						query.record_frames = frames;
+				} else if (query.playback_frames == 0)
+					query.playback_frames = frames;
+			}
+			if (user_memcpy(buffer, &query, sizeof(query)) != B_OK)
+				return B_BAD_ADDRESS;
+			return B_OK;
+		}
 
 		case B_MULTI_GET_BUFFERS:
 			// Fill out the struct for the first time; doesn't start anything.
@@ -713,10 +748,10 @@ Device::Control(uint32 op, void* buffer, size_t length)
 
 		case B_MULTI_SET_BUFFERS:
 		{
-			// Our client (the multi_audio media add-on) clones our buffer
-			// areas into its team and tells us its base addresses here
+			// A client that clones our buffer areas into its team (the
+			// stock multi_audio add-on does not) tells us its addresses here
 			// (informational - the client reads/writes the pages through its
-			// clone; the driver reads them through the original area VA).
+			// clone; the driver accesses them through its kernel clone).
 			// The layout inside the area is unchanged - we only need
 			// buffer[0][0].base per direction.
 			multi_buffer_list list;
@@ -993,7 +1028,7 @@ Device::_MultiGetDescription(multi_description* multiDescription)
 		USBTerminal.PushBack(fAudioControl.Find(fStreams[i]->TerminalLink()));
 
 		fAudioControl.GetChannelsDescription(Channels, &Description, USBTerminal,
-			fStreams[i]->IsInput());
+			fStreams[i]->IsInput(), fStreams[i]->ChannelCount());
 		fStreams[i]->GetFormatsAndRates(&Description);
 	}
 

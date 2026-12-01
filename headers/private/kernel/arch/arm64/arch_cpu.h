@@ -74,6 +74,7 @@
 #define	CPU_IMPL_APM		0x50
 #define	CPU_IMPL_QUALCOMM	0x51
 #define	CPU_IMPL_MARVELL	0x56
+#define	CPU_IMPL_APPLE		0x61
 #define	CPU_IMPL_INTEL		0x69
 
 #define	CPU_PART_THUNDER	0x0A1
@@ -116,9 +117,27 @@
 #define	CPU_MATCH_RAW(mask, devid)			\
     (((mask) & PCPU_GET(midr)) == ((mask) & (devid)))
 
+/*
+ * Allwinner A64 erratum UNKNOWN1: the low bits of the generic timer counter
+ * are indeterminate while bit 10 or above rolls over, so a read can jump
+ * backward (7ff -> 000 -> 800) or forward (7ff -> fff -> 800). Like Linux,
+ * reject values whose low nine bits are all ones or all zeros, bounded by
+ * about three 24 MHz counter periods. On a sound counter this only costs a
+ * second read 2 times in 512.
+ */
+static inline uint64 arm64_read_counter(void)
+{
+	uint64 value;
+	int retries = 150;
+	do {
+		value = READ_SPECIALREG(cntvct_el0);
+	} while (((value + 1) & 0x1ff) <= 1 && --retries > 0);
+	return value;
+}
+
 static inline uint64 arm64_get_cyclecount(void)
 {
-	return READ_SPECIALREG(cntvct_el0);
+	return arm64_read_counter();
 }
 
 #define	ADDRESS_TRANSLATE_FUNC(stage)					\
@@ -149,7 +168,11 @@ namespace BKernel {
 
 typedef struct arch_cpu_info {
 	uint64						mpidr;
+	uint32						midr;
+	uint32						isa_level;
 	BKernel::Thread*			last_vfp_user;
+	bool						user_single_step;
+		// shadow of MDSCR_EL1.SS, to avoid (possibly trapping) rewrites
 } arch_cpu_info;
 #endif
 

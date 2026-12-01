@@ -26,6 +26,8 @@
 	After that the pins of all _AEI events trigger the interrupt of their
 	controller, and the event methods run in a thread when a pin changes
 	(for example when a USB OTG cable is plugged in or out).
+
+	A second module (baytrail_gpio.h) lets other drivers drive single pins.
 */
 
 
@@ -39,6 +41,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <baytrail_gpio.h>
 #include <lock.h>
 #include <arch/int.h>
 
@@ -165,6 +168,7 @@ struct gpio_controller {
 	uint32						eventCount;
 	uint32						eventMask[GPIO_INT_STATUS_WORDS];
 	int32						pending[GPIO_INT_STATUS_WORDS];
+	int32						stray[GPIO_INT_STATUS_WORDS];
 	sem_id						eventSem;
 	thread_id					eventThread;
 	volatile bool				stopEvents;
@@ -252,6 +256,29 @@ write_level(gpio_controller* controller, uint32 pin, uint32 level)
 		dprintf("baytrail_gpio: %s pin %" B_PRIu32 ": output enabled\n",
 			controller->community->name, pin);
 	}
+}
+
+
+/*!	Makes \a pin an output at \a level, or an input if \a output is false.
+*/
+static void
+configure_pin(gpio_controller* controller, uint32 pin, bool output,
+	bool level)
+{
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&sRegisterLock);
+
+	volatile uint32* val = pad_register(controller, pin, PAD_VAL);
+	uint32 value = *val & ~(PAD_VAL_LEVEL | PAD_VAL_OUTPUT_DISABLE
+		| PAD_VAL_INPUT_DISABLE);
+	if (!output)
+		value |= PAD_VAL_OUTPUT_DISABLE;
+	else if (level)
+		value |= PAD_VAL_LEVEL;
+	*val = value;
+
+	release_spinlock(&sRegisterLock);
+	restore_interrupts(state);
 }
 
 
@@ -406,8 +433,29 @@ gpio_interrupt(void* data)
 
 	acquire_spinlock(&sRegisterLock);
 	for (uint32 word = 0; word < GPIO_INT_STATUS_WORDS; word++) {
-		uint32 bits = *status_register(controller, word)
-			& controller->eventMask[word];
+		uint32 status = *status_register(controller, word);
+
+		// The firmware can leave the interrupt of a pin enabled that no
+		// event and no driver handles (a jack detect line, for example).
+		// Left alone, it keeps the shared interrupt of the controller
+		// asserted and the kernel turns that off, events and all. Mask such
+		// a pin, and tell the event thread to log it.
+		uint32 stray = status & ~controller->eventMask[word];
+		if (stray != 0) {
+			for (uint32 bit = 0; bit < 32; bit++) {
+				if ((stray & (1U << bit)) != 0
+					&& pad_in_range(controller, word * 32 + bit)) {
+					volatile uint32* conf0 = pad_register(controller,
+						word * 32 + bit, PAD_CONF0);
+					*conf0 &= ~PAD_CONF0_TRIGGER_MASK;
+				}
+			}
+			*status_register(controller, word) = stray;
+			atomic_or(&controller->stray[word], (int32)stray);
+			handled = true;
+		}
+
+		uint32 bits = status & controller->eventMask[word];
 		if (bits == 0)
 			continue;
 
@@ -442,6 +490,16 @@ gpio_event_thread(void* data)
 
 	while (acquire_sem(controller->eventSem) == B_OK
 		&& !controller->stopEvents) {
+		for (uint32 word = 0; word < GPIO_INT_STATUS_WORDS; word++) {
+			uint32 stray = (uint32)atomic_and(&controller->stray[word], 0);
+			for (uint32 bit = 0; bit < 32; bit++) {
+				if ((stray & (1U << bit)) != 0) {
+					dprintf("baytrail_gpio: %s pin %" B_PRIu32 ": interrupt "
+						"without a handler, masked\n",
+						controller->community->name, word * 32 + bit);
+				}
+			}
+		}
 		for (uint32 word = 0; word < GPIO_INT_STATUS_WORDS; word++) {
 			uint32 bits = (uint32)atomic_and(&controller->pending[word], 0);
 			if (bits == 0)
@@ -913,6 +971,76 @@ baytrail_gpio_uninit_driver(void* driverCookie)
 }
 
 
+//	#pragma mark - pins module
+
+
+static gpio_controller*
+find_controller(const char* community, uint32 pin)
+{
+	for (uint32 i = 0; i < B_COUNT_OF(kCommunities); i++) {
+		// a community by its name or by the _UID of its ACPI device
+		if (community == NULL || (strcmp(kCommunities[i].name, community) != 0
+				&& strcmp(kCommunities[i].uid, community) != 0)) {
+			continue;
+		}
+
+		gpio_controller* controller = sControllers[i];
+		if (controller == NULL || !pad_in_range(controller, pin))
+			return NULL;
+		return controller;
+	}
+	return NULL;
+}
+
+
+static status_t
+baytrail_gpio_set_output(const char* community, uint32 pin, bool high)
+{
+	gpio_controller* controller = find_controller(community, pin);
+	if (controller == NULL)
+		return B_ENTRY_NOT_FOUND;
+
+	configure_pin(controller, pin, true, high);
+	return B_OK;
+}
+
+
+static status_t
+baytrail_gpio_set_input(const char* community, uint32 pin)
+{
+	gpio_controller* controller = find_controller(community, pin);
+	if (controller == NULL)
+		return B_ENTRY_NOT_FOUND;
+
+	configure_pin(controller, pin, false, false);
+	return B_OK;
+}
+
+
+static status_t
+baytrail_gpio_get_level(const char* community, uint32 pin, bool* _high)
+{
+	gpio_controller* controller = find_controller(community, pin);
+	if (controller == NULL)
+		return B_ENTRY_NOT_FOUND;
+
+	*_high = read_level(controller, pin) != 0;
+	return B_OK;
+}
+
+
+static status_t
+baytrail_gpio_pins_std_ops(int32 op, ...)
+{
+	switch (op) {
+		case B_MODULE_INIT:
+		case B_MODULE_UNINIT:
+			return B_OK;
+	}
+	return B_ERROR;
+}
+
+
 module_dependency module_dependencies[] = {
 	{ B_DEVICE_MANAGER_MODULE_NAME, (module_info**)&sDeviceManager },
 	{}
@@ -936,7 +1064,21 @@ static driver_module_info sBaytrailGPIODriverModule = {
 };
 
 
+static baytrail_gpio_pins_module_info sBaytrailGPIOPinsModule = {
+	{
+		BAYTRAIL_GPIO_PINS_MODULE_NAME,
+		0,
+		baytrail_gpio_pins_std_ops
+	},
+
+	baytrail_gpio_set_output,
+	baytrail_gpio_set_input,
+	baytrail_gpio_get_level,
+};
+
+
 module_info* modules[] = {
 	(module_info*)&sBaytrailGPIODriverModule,
+	(module_info*)&sBaytrailGPIOPinsModule,
 	NULL
 };

@@ -23,6 +23,7 @@
 
 
 class BDiscreteParameter;
+class BParameter;
 class BParameterGroup;
 
 class node_input;
@@ -248,6 +249,18 @@ private:
 			void				_ReportDevicePresence(bool present);
 
 			void	 			_AllocateBuffers(node_output& channel);
+			int32				_RecordBufferCount();
+			bool				_StageRecord(multi_buffer_info& info,
+									node_output& output);
+			void				_SendStagedRecords();
+			void				_DeferRecycle(BBuffer* buffer);
+			void				_RecycleDeferred();
+	static	int32				_SenderThreadEntry(void* data);
+			void				_StartSender();
+			void				_StopSender();
+			uint32				_DefaultBufferLength();
+			uint32				_BufferLength(uint32 frames);
+			uint32				_OfferedBufferFrames(uint32 frames);
 			BBuffer*	 		_FillNextBuffer(multi_buffer_info& info,
 									node_output& output);
 			void				_UpdateTimeSource(multi_buffer_info& info,
@@ -262,13 +275,16 @@ private:
 									int32 index, int32& numParameters);
 			void 				_ProcessMux(BDiscreteParameter* parameter,
 									int32 index);
-			void				_CreateFrequencyParameterGroup(
-									BParameterGroup* parentGroup,
+			void				_CreateFrequencyParameter(
+									BParameterGroup* group,
 									const char* name, int32 parameterID,
 									uint32 rateMask);
 			void				_CreateBufferFramesParameter(
-									BParameterGroup* parentGroup);
+									BParameterGroup* group);
 			void				_ChangeBufferFrames(uint32 frames);
+			void				_SetParameterValue(int32 id,
+									const void* value, size_t size);
+			void				_UpdateBufferFramesLabels();
 			void				_RequestInputFormats(void* userData,
 									const media_source& except);
 
@@ -278,6 +294,12 @@ private:
 			void				_UpdateInternalLatency(
 									const media_format& format);
 
+			size_t				_MixValueSize(BParameter* parameter) const;
+			void				_RememberValue(int32 id, const void* value,
+									size_t size);
+			bool				_RememberedValue(int32 id, const void** _value,
+									ssize_t* _size) const;
+
 private:
 			status_t			fInitStatus;
 
@@ -285,6 +307,19 @@ private:
 			int32				fId;
 
 			BLocker				fBufferLock;
+			// Held by the record sender around RequestBuffer()/SendBuffer(),
+			// and wherever a record output's buffer group is replaced or
+			// deleted. Never taken by the output thread (see node_output).
+			BLocker				fRecordLock;
+			thread_id			fSenderThread;
+			sem_id				fSenderSem;
+			int32				fQuitSender;
+			// Producers' buffers the output thread is done with, recycled by
+			// the record sender (see _DeferRecycle()).
+	static	const int32			kRecycleSlots = 256;
+			BBuffer*			fRecycleRing[kRecycleSlots];
+			int32				fRecycleHead;
+			int32				fRecycleTail;
 
 			BList				fInputs;
 			TimeComputer		fTimeComputer;
@@ -320,7 +355,15 @@ private:
 			thread_id			fThread;
 			MultiAudioDevice*	fDevice;
 			BParameterWeb*		fWeb;
+			// The output rate and the driver's default buffer length the
+			// buffer size menu was labelled for (_CreateBufferFramesParameter).
+			uint32				fBufferLabelsRate;
+			uint32				fBufferLabelsDefault;
 			BMessage			fConfig;
+				// the configuration this node was created with, kept up to
+				// date with every mix value set successfully; it stands in for
+				// values the device cannot report (unplugged) when the
+				// configuration is saved
 };
 
 
