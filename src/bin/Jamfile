@@ -251,6 +251,7 @@ SubInclude HAIKU_TOP src bin bfs_tools ;
 SubInclude HAIKU_TOP src bin cddb_lookup ;
 SubInclude HAIKU_TOP src bin consoled ;
 SubInclude HAIKU_TOP src bin desklink ;
+SubInclude HAIKU_TOP src bin fat_tools ;
 SubInclude HAIKU_TOP src bin fwcontrol ;
 SubInclude HAIKU_TOP src bin hid_decode ;
 SubInclude HAIKU_TOP src bin i2c ;
@@ -274,6 +275,7 @@ SubInclude HAIKU_TOP src bin query ;
 SubInclude HAIKU_TOP src bin rc ;
 SubInclude HAIKU_TOP src bin screen_blanker ;
 SubInclude HAIKU_TOP src bin screenmode ;
+SubInclude HAIKU_TOP src bin sonyctl ;
 SubInclude HAIKU_TOP src bin writembr ;
 
 # debugging tools
