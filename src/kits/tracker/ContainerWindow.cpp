@@ -455,6 +455,12 @@ BContainerWindow::_CreateLayout()
 }
 
 
+struct BContainerWindow::TabSession {
+	entry_ref directory;
+	BString title;
+};
+
+
 BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags, window_look look,
 	window_feel feel, uint32 windowFlags, uint32 workspace, bool useLayout, bool runIt)
 	:
@@ -1450,12 +1456,6 @@ NewTabKeyFilter(BMessage* message, BHandler** target, BMessageFilter*)
 
 
 // #pragma mark - tab sessions
-
-
-struct BContainerWindow::TabSession {
-	entry_ref directory;
-	BString title;
-};
 
 
 void
