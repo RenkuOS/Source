@@ -55,8 +55,10 @@ printf(const char *format, ...)
 	if (length >= (int)sizeof(buffer))
 		length = sizeof(buffer) - 1;
 
-	_kern_write(STDERR_FILENO, -1, buffer, length);
+	if (length > (int)sizeof(buffer))
+		length = sizeof(buffer);
 
+	_kern_write(STDERR_FILENO, -1, buffer, length);
 	return length;
 }
 
