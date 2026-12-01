@@ -143,20 +143,6 @@ enable_device(pch_i2c_sim_info* bus, bool enable)
 }
 
 
-/*!	The IC_CLR_* registers are cleared by reading them (DesignWare databook).
-	The ACPI and PCI front-ends still write them, as they always did, until
-	the read has been tested on Intel PCH hardware.
-*/
-static inline void
-clear_interrupt(pch_i2c_sim_info* bus, uint32 reg)
-{
-	if (bus->clear_on_read)
-		read32(bus->registers + reg);
-	else
-		write32(bus->registers + reg, 0);
-}
-
-
 static int32
 pch_i2c_interrupt_handler(pch_i2c_sim_info* bus)
 {
@@ -167,40 +153,40 @@ pch_i2c_interrupt_handler(pch_i2c_sim_info* bus)
 	if (enable == 0)
 		return B_UNHANDLED_INTERRUPT;
 
+	// The IC_CLR_* registers are cleared by reading them (DesignWare
+	// databook); a write does nothing and leaves the interrupt pending.
 	uint32 status = read32(bus->registers + PCH_IC_INTR_STAT);
-	if (bus->abort_ends_transfer
-		&& (status & PCH_IC_INTR_STAT_TX_ABRT) != 0) {
+	if ((status & PCH_IC_INTR_STAT_TX_ABRT) != 0) {
 		// read the source before clearing the abort clears it too
 		bus->abort_source = read32(bus->registers + PCH_IC_TX_ABRT_SOURCE);
 		bus->error = B_IO_ERROR;
 	}
 	if ((status & PCH_IC_INTR_STAT_RX_UNDER) != 0)
-		clear_interrupt(bus, PCH_IC_CLR_RX_UNDER);
+		read32(bus->registers + PCH_IC_CLR_RX_UNDER);
 	if ((status & PCH_IC_INTR_STAT_RX_OVER) != 0)
-		clear_interrupt(bus, PCH_IC_CLR_RX_OVER);
+		read32(bus->registers + PCH_IC_CLR_RX_OVER);
 	if ((status & PCH_IC_INTR_STAT_TX_OVER) != 0)
-		clear_interrupt(bus, PCH_IC_CLR_TX_OVER);
+		read32(bus->registers + PCH_IC_CLR_TX_OVER);
 	if ((status & PCH_IC_INTR_STAT_RD_REQ) != 0)
-		clear_interrupt(bus, PCH_IC_CLR_RD_REQ);
+		read32(bus->registers + PCH_IC_CLR_RD_REQ);
 	if ((status & PCH_IC_INTR_STAT_TX_ABRT) != 0)
-		clear_interrupt(bus, PCH_IC_CLR_TX_ABRT);
+		read32(bus->registers + PCH_IC_CLR_TX_ABRT);
 	if ((status & PCH_IC_INTR_STAT_RX_DONE) != 0)
-		clear_interrupt(bus, PCH_IC_CLR_RX_DONE);
+		read32(bus->registers + PCH_IC_CLR_RX_DONE);
 	if ((status & PCH_IC_INTR_STAT_ACTIVITY) != 0)
-		clear_interrupt(bus, PCH_IC_CLR_ACTIVITY);
+		read32(bus->registers + PCH_IC_CLR_ACTIVITY);
 	if ((status & PCH_IC_INTR_STAT_STOP_DET) != 0)
-		clear_interrupt(bus, PCH_IC_CLR_STOP_DET);
+		read32(bus->registers + PCH_IC_CLR_STOP_DET);
 	if ((status & PCH_IC_INTR_STAT_START_DET) != 0)
-		clear_interrupt(bus, PCH_IC_CLR_START_DET);
+		read32(bus->registers + PCH_IC_CLR_START_DET);
 	if ((status & PCH_IC_INTR_STAT_GEN_CALL) != 0)
-		clear_interrupt(bus, PCH_IC_CLR_GEN_CALL);
+		read32(bus->registers + PCH_IC_CLR_GEN_CALL);
 
 	TRACE("pch_i2c_interrupt_handler %" B_PRIx32 "\n", status);
 
 	if ((status & ~PCH_IC_INTR_STAT_ACTIVITY) == 0)
 		return handled;
-	if (bus->abort_ends_transfer
-		&& (status & PCH_IC_INTR_STAT_TX_ABRT) != 0) {
+	if ((status & PCH_IC_INTR_STAT_TX_ABRT) != 0) {
 		// no acknowledge (no device at the address) or lost arbitration:
 		// the transfer is over. Mask everything, so that nothing can fire
 		// again before the waiter has seen the error, and wake it up.
@@ -260,12 +246,8 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 
 	TRACE("exec_command: write slave address\n");
 
-	// only the interrupt handler sets the error, and only when an abort ends
-	// the transfer: otherwise it stays B_OK, and TX_ABRT stays masked
 	bus->error = B_OK;
 	bus->abort_source = 0;
-	const uint32 abortMask
-		= bus->abort_ends_transfer ? PCH_IC_INTR_STAT_TX_ABRT : 0;
 	enable_device(bus, false);
 	write32(bus->registers + PCH_IC_CON,
 		read32(bus->registers + PCH_IC_CON) & ~PCH_IC_CON_10BIT_ADDR_MASTER);
@@ -333,7 +315,7 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 			bus->wait_read.Add(&waiter);
 
 			write32(bus->registers + PCH_IC_INTR_MASK,
-				PCH_IC_INTR_STAT_RX_FULL | abortMask);
+				PCH_IC_INTR_STAT_RX_FULL | PCH_IC_INTR_STAT_TX_ABRT);
 
 			uint32 rxBytes = read32(bus->registers + PCH_IC_RXFLR);
 			if (rxBytes == 0 && bus->error != B_OK) {
@@ -388,7 +370,7 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 		TRACE("exec_command: waiting busy condition\n");
 		while (bus->busy) {
 			write32(bus->registers + PCH_IC_INTR_MASK,
-				PCH_IC_INTR_STAT_STOP_DET | abortMask);
+				PCH_IC_INTR_STAT_STOP_DET | PCH_IC_INTR_STAT_TX_ABRT);
 
 			ConditionVariableEntry waiter;
 			bus->wait_busy.Add(&waiter);

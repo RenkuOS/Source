@@ -31,6 +31,7 @@
 #include <new>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <utility>
 
 
@@ -445,6 +446,11 @@ UdpDomainSupport::_BindEndpoint(UdpEndpoint *endpoint,
 status_t
 UdpDomainSupport::_Bind(UdpEndpoint *endpoint, const sockaddr *address)
 {
+	// ports below 1024 are for root, as for TCP (airos-works/haiku#130)
+	uint16 port = ntohs(AddressModule()->get_port(address));
+	if (port != 0 && port < 1024 && geteuid() != 0)
+		return B_PERMISSION_DENIED;
+
 	int socketOptions = endpoint->Socket()->options;
 
 	EndpointTable::Iterator it = fActiveEndpoints.GetIterator();
@@ -1402,6 +1408,7 @@ udp_error_received(net_error error, net_error_data* errorData, net_buffer* buffe
 			notifyError = EMSGSIZE;
 			break;
 		case B_NET_ERROR_PARAMETER_PROBLEM:
+		case B_NET_ERROR_UNREACH_BEYONDSCOPE:
 			notifyError = ENOPROTOOPT;
 			break;
 
@@ -1431,7 +1438,7 @@ udp_process_ancillary_data_no_container(net_protocol *protocol,
 	net_buffer* buffer, void *data, size_t dataSize)
 {
 	return protocol->next->module->process_ancillary_data_no_container(
-		protocol, buffer, data, dataSize);
+		protocol->next, buffer, data, dataSize);
 }
 
 
