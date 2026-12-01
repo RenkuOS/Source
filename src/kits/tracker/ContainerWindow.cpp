@@ -554,6 +554,7 @@ BContainerWindow::~BContainerWindow()
 		tracker->Unlock();
 	}
 
+	delete[] fTabSessions;
 	delete fTaskLoop;
 	delete fBackgroundImage;
 	delete fShortcuts;
