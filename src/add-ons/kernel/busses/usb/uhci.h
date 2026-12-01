@@ -125,6 +125,7 @@ private:
 		void						GlobalReset();
 		status_t					ControllerReset();
 		void						RecoverFromHalt();
+		void						CancelAllIsochronousTransfers();
 
 		// Interrupt functions
 static	int32						InterruptHandler(void *data);
@@ -229,6 +230,12 @@ inline	uint32						ReadReg32(uint32 reg);
 		area_id						fFrameArea;
 		uint32 *					fFrameList;
 		phys_addr_t					fFrameListPhysical;
+
+		// Bumped (under the isochronous lock) by
+		// CancelAllIsochronousTransfers(): the isochronous finisher's frame
+		// cursor is stale after one and must restart from idle, at the next
+		// stream's own start frame.
+		int32						fIsochronousEpoch;
 
 		// fFrameBandwidth[n] holds the available bandwidth
 		// of the nth frame in microseconds

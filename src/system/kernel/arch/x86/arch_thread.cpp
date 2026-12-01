@@ -188,6 +188,10 @@ arch_thread_init_tls(Thread *thread)
 {
 	thread->user_local_storage =
 		thread->user_stack_base + thread->user_stack_size;
+#ifdef __x86_64__
+	// Called by the thread itself, when it is new or has called exec().
+	x86_64_reset_user_segments(thread);
+#endif
 	return B_OK;
 }
 
@@ -200,10 +204,25 @@ arch_thread_context_switch(Thread* from, Thread* to)
 	cpuData->arch.tss.sp0 = to->kernel_stack_top;
 	x86_set_syscall_stack(to->kernel_stack_top);
 
+#ifdef __x86_64__
+	// Userland threads keep their own FS, DS and ES selectors. Kernel threads
+	// never use them.
+	if (from->user_local_storage != 0)
+		x86_save_tls_context(from);
+#endif
+
 	// set TLS GDT entry to the current thread - since this action is
 	// dependent on the current CPU, we have to do it here
+#ifdef __x86_64__
+	// A thread that exits is moved to the kernel team, and never returns to
+	// userland. Its selectors may be ones of its old team's LDT, which the
+	// kernel team does not have: loading them would fault.
+	if (to->user_local_storage != 0 && to->team != team_get_kernel_team())
+		x86_set_tls_context(to);
+#else
 	if (to->user_local_storage != 0)
 		x86_set_tls_context(to);
+#endif
 
 	X86PagingStructures* activePagingStructures
 		= cpuData->arch.active_paging_structures;
@@ -263,6 +282,12 @@ arch_store_fork_frame(struct arch_fork_arg* arg)
 
 	// we also want fork() to return 0 for the child
 	arg->iframe.ax = 0;
+
+#ifdef __x86_64__
+	// The child does not single-step: neither the parent's debugger nor its
+	// own SIGTRAP handler asked for it.
+	arg->iframe.flags &= ~(uint64)X86_EFLAGS_TRAP;
+#endif
 }
 
 
