@@ -103,6 +103,7 @@ public:
 	void SetTransparentSelection(bool);
 
 	bool SingleWindowBrowse();
+	bool SingleWindowBrowseActive();
 	void SetSingleWindowBrowse(bool);
 	bool ShowNavigator();
 	void SetShowNavigator(bool);

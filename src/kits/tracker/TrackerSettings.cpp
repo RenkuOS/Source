@@ -530,6 +530,13 @@ TrackerSettings::SingleWindowBrowse()
 }
 
 
+bool
+TrackerSettings::SingleWindowBrowseActive()
+{
+	return SingleWindowBrowse() || ModernWindowStyle();
+}
+
+
 void
 TrackerSettings::SetSingleWindowBrowse(bool enabled)
 {
