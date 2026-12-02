@@ -2531,6 +2531,26 @@ BPoseView::HandleIconModeMessage(BMessage* message)
 
 
 void
+BPoseView::HandleSortFolderNamesFirstChange(BMessage* message)
+{
+	if (ViewMode() == kListMode) {
+		TrackerSettings settings;
+		bool sortFolderNamesFirst;
+		if (message->FindBool("SortFolderNamesFirst",
+			&sortFolderNamesFirst) == B_OK) {
+			settings.SetSortFolderNamesFirst(sortFolderNamesFirst);
+		}
+		NameAttributeText::SetSortFolderNamesFirst(
+			settings.SortFolderNamesFirst());
+		RealNameAttributeText::SetSortFolderNamesFirst(
+			settings.SortFolderNamesFirst());
+		SortPoses();
+		Invalidate();
+	}
+}
+
+
+void
 BPoseView::HandleObserverNoticeChange(BMessage* message)
 {
 	int32 observerWhat;
@@ -2581,20 +2601,7 @@ BPoseView::HandleObserverNoticeChange(BMessage* message)
 			}
 
 			case kSortFolderNamesFirstChanged:
-				if (ViewMode() == kListMode) {
-					TrackerSettings settings;
-					bool sortFolderNamesFirst;
-					if (message->FindBool("SortFolderNamesFirst",
-						&sortFolderNamesFirst) == B_OK) {
-						settings.SetSortFolderNamesFirst(sortFolderNamesFirst);
-					}
-					NameAttributeText::SetSortFolderNamesFirst(
-						settings.SortFolderNamesFirst());
-					RealNameAttributeText::SetSortFolderNamesFirst(
-						settings.SortFolderNamesFirst());
-					SortPoses();
-					Invalidate();
-				}
+				HandleSortFolderNamesFirstChange(message);
 				break;
 
 			case kHideDotFilesChanged:
