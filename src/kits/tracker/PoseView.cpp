@@ -5607,193 +5607,226 @@ BPoseView::NoticeMetaMimeChanged(const BMessage* message)
 }
 
 
-bool
-BPoseView::FSNotification(const BMessage* message)
+void
+BPoseView::HandleEntryCreatedNotification(const BMessage* message)
 {
 	node_ref itemNode;
+	Model* targetModel = TargetModel();
+	TrackerSettings settings;
+
+	ASSERT(targetModel != NULL);
+
+	message->FindInt32("device", &itemNode.device);
+	node_ref dirNode;
+	dirNode.device = itemNode.device;
+	message->FindInt64("directory", (int64*)&dirNode.node);
+	message->FindInt64("node", (int64*)&itemNode.node);
+
+	int32 count = fBrokenLinks->CountItems();
+	bool createPose = true;
+	// Query windows can get notices on different dirNodes
+	// The Disks window can too
+	// So can the Desktop, as long as the integrate flag is on
+	if (targetModel != NULL && dirNode != *targetModel->NodeRef()
+		&& !targetModel->IsQuery()
+		&& !targetModel->IsVirtualDirectory()
+		&& !targetModel->IsRoot()
+		&& (!settings.ShowDisksIcon() || !IsVolumesRoot())) {
+		if (count == 0)
+			return;
+
+		createPose = false;
+	}
+
+	const char* name;
+	if (message->FindString("name", &name) != B_OK) {
+#if DEBUG
+		SERIAL_PRINT(("no name in entry creation message\n"));
+#endif
+		return;
+	}
+	if (count != 0) {
+		// basically, let's say we have a broken link :
+		// ./a_link -> ./some_folder/another_folder/a_target
+		// and that both some_folder and another_folder didn't
+		// exist yet. We are looking if the just created folder
+		// is 'some_folder' and watch it, expecting the creation of
+		// 'another_folder' later and then report the link as fixed.
+		Model* model = new Model(&dirNode, &itemNode, name);
+		if (model->IsDirectory()) {
+			BString createdPath(BPath(model->EntryRef()).Path());
+			BDirectory currentDir(targetModel->EntryRef());
+			BPath createdDir(model->EntryRef());
+			for (int32 i = 0; i < count; i++) {
+				BSymLink link(fBrokenLinks->ItemAt(i)->EntryRef());
+				BPath path;
+				link.MakeLinkedPath(&currentDir, &path);
+				BString pathStr(path.Path());
+				pathStr.Append("/");
+				if (pathStr.Compare(createdPath,
+					createdPath.Length()) == 0) {
+					if (pathStr[createdPath.Length()] != '/')
+						break;
+
+					StopWatchingParentsOf(fBrokenLinks->ItemAt(i)->EntryRef());
+					watch_node(&itemNode, B_WATCH_DIRECTORY, this);
+					break;
+				}
+			}
+		}
+		delete model;
+	}
+	if (createPose)
+		EntryCreated(&dirNode, &itemNode, name);
+
+	TryUpdatingBrokenLinks();
+}
+
+
+void
+BPoseView::HandleEntryRemovedNotification(const BMessage* message)
+{
+	node_ref itemNode;
+	Model* targetModel = TargetModel();
+
+	message->FindInt32("device", &itemNode.device);
+	message->FindInt64("node", (int64*)&itemNode.node);
+
+	// our window itself may be deleted
+	// we must check to see if this comes as a query
+	// notification or a node monitor notification because
+	// if it's a query notification then we're just being told we
+	// no longer match the query, so we don't want to close the window
+	// but it's a node monitor notification then that means our query
+	// file has been deleted so we close the window
+
+	if (message->what == B_NODE_MONITOR && targetModel != NULL
+		&& *(targetModel->NodeRef()) == itemNode) {
+		if (!targetModel->IsRoot()) {
+			// it is impossible to watch for ENTRY_REMOVED in
+			// "/" because the notification is ambiguous - the vnode
+			// is that of the volume but the device is of the parent
+			// not the same as the device of the volume that way we
+			// may get aliasing for volumes with vnodes of 1
+			// (currently the case for iso9660)
+			DisableSaveLocation();
+			Window()->Close();
+		}
+	} else {
+		int32 index;
+		BPose* pose = fPoseList->FindPose(&itemNode, &index);
+		if (pose == NULL) {
+			// couldn't find pose, first check if the node might be
+			// target of a symlink pose;
+			//
+			// What happens when a node and a symlink to it are in the
+			// same window?
+			// They get monitored twice, we get two notifications; the
+			// first one will get caught by the first FindPose, the
+			// second one by the DeepFindPose
+			//
+			pose = fPoseList->DeepFindPose(&itemNode, &index);
+			if (pose != NULL) {
+				DeleteSymLinkPoseTarget(&itemNode, pose, index);
+				return;
+			}
+		}
+
+		DeletePose(&itemNode);
+		TryUpdatingBrokenLinks();
+	}
+}
+
+
+void
+BPoseView::HandleDeviceMountedNotification(const BMessage* message)
+{
 	dev_t device;
 	Model* targetModel = TargetModel();
 	TrackerSettings settings;
 
+	if (message->FindInt32("new device", &device) != B_OK)
+		return;
+
+	BVolume volume(device);
+	if (volume.InitCheck() != B_OK)
+		return;
+
+	ASSERT(targetModel != NULL);
+	if (targetModel->IsRoot() // always create volume poses on root
+		|| ((IsVolumesRoot() && settings.MountVolumesOntoDesktop())
+			&& ((!volume.IsShared() || settings.MountSharedVolumesOntoDesktop())))) {
+		CreateVolumePose(&volume);
+	} else if (targetModel->IsTrash()) {
+		// add trash items from newly mounted volume
+		BDirectory trashDir;
+		BEntry entry;
+		if (FSGetTrashDir(&trashDir, volume.Device()) == B_OK
+			&& trashDir.GetEntry(&entry) == B_OK) {
+			Model model(&entry);
+			if (model.InitCheck() == B_OK)
+				AddPoses(&model);
+		}
+	}
+	TaskLoop* taskLoop = ContainerWindow()->DelayedTaskLoop();
+	ASSERT(taskLoop != NULL);
+	taskLoop->RunLater(NewMemberFunctionObject(
+		&BPoseView::TryUpdatingBrokenLinks, this), 500000);
+		// delay of 500000: wait for volumes to properly finish mounting
+		// without this in the Model::FinishSettingUpType a symlink
+		// to a volume would get initialized as a symlink to a directory
+		// because IsRootDirectory looks like returns false. Either
+		// there is a race condition or I was doing something wrong.
+}
+
+
+void
+BPoseView::HandleDeviceUnmountedNotification(const BMessage* message)
+{
+	dev_t device;
+	Model* targetModel = TargetModel();
+
+	if (message->FindInt32("device", &device) == B_OK) {
+		ASSERT(targetModel != NULL);
+		if (targetModel->NodeRef()->device == device) {
+			if (IsFilePanel()) {
+				// reset location to home directory
+				BMessage message(kSwitchToHome);
+				Window()->PostMessage(&message, this);
+			} else {
+				// close the window from a volume that is gone
+				DisableSaveLocation();
+				Window()->Close();
+			}
+		} else {
+			EachPoseAndModel(fPoseList, &PoseHandleDeviceUnmounted, this, device);
+		}
+	}
+}
+
+
+bool
+BPoseView::FSNotification(const BMessage* message)
+{
 	switch (message->GetInt32("opcode", 0)) {
 		case B_ENTRY_CREATED:
-		{
-			ASSERT(targetModel != NULL);
-
-			message->FindInt32("device", &itemNode.device);
-			node_ref dirNode;
-			dirNode.device = itemNode.device;
-			message->FindInt64("directory", (int64*)&dirNode.node);
-			message->FindInt64("node", (int64*)&itemNode.node);
-
-			int32 count = fBrokenLinks->CountItems();
-			bool createPose = true;
-			// Query windows can get notices on different dirNodes
-			// The Disks window can too
-			// So can the Desktop, as long as the integrate flag is on
-			if (targetModel != NULL && dirNode != *targetModel->NodeRef()
-				&& !targetModel->IsQuery()
-				&& !targetModel->IsVirtualDirectory()
-				&& !targetModel->IsRoot()
-				&& (!settings.ShowDisksIcon() || !IsVolumesRoot())) {
-				if (count == 0)
-					break;
-
-				createPose = false;
-			}
-
-			const char* name;
-			if (message->FindString("name", &name) != B_OK) {
-#if DEBUG
-				SERIAL_PRINT(("no name in entry creation message\n"));
-#endif
-				break;
-			}
-			if (count != 0) {
-				// basically, let's say we have a broken link :
-				// ./a_link -> ./some_folder/another_folder/a_target
-				// and that both some_folder and another_folder didn't
-				// exist yet. We are looking if the just created folder
-				// is 'some_folder' and watch it, expecting the creation of
-				// 'another_folder' later and then report the link as fixed.
-				Model* model = new Model(&dirNode, &itemNode, name);
-				if (model->IsDirectory()) {
-					BString createdPath(BPath(model->EntryRef()).Path());
-					BDirectory currentDir(targetModel->EntryRef());
-					BPath createdDir(model->EntryRef());
-					for (int32 i = 0; i < count; i++) {
-						BSymLink link(fBrokenLinks->ItemAt(i)->EntryRef());
-						BPath path;
-						link.MakeLinkedPath(&currentDir, &path);
-						BString pathStr(path.Path());
-						pathStr.Append("/");
-						if (pathStr.Compare(createdPath,
-							createdPath.Length()) == 0) {
-							if (pathStr[createdPath.Length()] != '/')
-								break;
-
-							StopWatchingParentsOf(fBrokenLinks->ItemAt(i)->EntryRef());
-							watch_node(&itemNode, B_WATCH_DIRECTORY, this);
-							break;
-						}
-					}
-				}
-				delete model;
-			}
-			if (createPose)
-				EntryCreated(&dirNode, &itemNode, name);
-
-			TryUpdatingBrokenLinks();
+			HandleEntryCreatedNotification(message);
 			break;
-		}
 
 		case B_ENTRY_MOVED:
 			return EntryMoved(message);
 			break;
 
 		case B_ENTRY_REMOVED:
-			message->FindInt32("device", &itemNode.device);
-			message->FindInt64("node", (int64*)&itemNode.node);
-
-			// our window itself may be deleted
-			// we must check to see if this comes as a query
-			// notification or a node monitor notification because
-			// if it's a query notification then we're just being told we
-			// no longer match the query, so we don't want to close the window
-			// but it's a node monitor notification then that means our query
-			// file has been deleted so we close the window
-
-			if (message->what == B_NODE_MONITOR && targetModel != NULL
-				&& *(targetModel->NodeRef()) == itemNode) {
-				if (!targetModel->IsRoot()) {
-					// it is impossible to watch for ENTRY_REMOVED in
-					// "/" because the notification is ambiguous - the vnode
-					// is that of the volume but the device is of the parent
-					// not the same as the device of the volume that way we
-					// may get aliasing for volumes with vnodes of 1
-					// (currently the case for iso9660)
-					DisableSaveLocation();
-					Window()->Close();
-				}
-			} else {
-				int32 index;
-				BPose* pose = fPoseList->FindPose(&itemNode, &index);
-				if (pose == NULL) {
-					// couldn't find pose, first check if the node might be
-					// target of a symlink pose;
-					//
-					// What happens when a node and a symlink to it are in the
-					// same window?
-					// They get monitored twice, we get two notifications; the
-					// first one will get caught by the first FindPose, the
-					// second one by the DeepFindPose
-					//
-					pose = fPoseList->DeepFindPose(&itemNode, &index);
-					if (pose != NULL) {
-						DeleteSymLinkPoseTarget(&itemNode, pose, index);
-						break;
-					}
-				}
-
-			 	DeletePose(&itemNode);
-				TryUpdatingBrokenLinks();
-			}
+			HandleEntryRemovedNotification(message);
 			break;
 
 		case B_DEVICE_MOUNTED:
-		{
-			if (message->FindInt32("new device", &device) != B_OK)
-				break;
-
-			BVolume volume(device);
-			if (volume.InitCheck() != B_OK)
-				break;
-
-			ASSERT(targetModel != NULL);
-			if (targetModel->IsRoot() // always create volume poses on root
-				|| ((IsVolumesRoot() && settings.MountVolumesOntoDesktop())
-					&& ((!volume.IsShared() || settings.MountSharedVolumesOntoDesktop())))) {
-				CreateVolumePose(&volume);
-			} else if (targetModel->IsTrash()) {
-				// add trash items from newly mounted volume
-				BDirectory trashDir;
-				BEntry entry;
-				if (FSGetTrashDir(&trashDir, volume.Device()) == B_OK
-					&& trashDir.GetEntry(&entry) == B_OK) {
-					Model model(&entry);
-					if (model.InitCheck() == B_OK)
-						AddPoses(&model);
-				}
-			}
-			TaskLoop* taskLoop = ContainerWindow()->DelayedTaskLoop();
-			ASSERT(taskLoop != NULL);
-			taskLoop->RunLater(NewMemberFunctionObject(
-				&BPoseView::TryUpdatingBrokenLinks, this), 500000);
-				// delay of 500000: wait for volumes to properly finish mounting
-				// without this in the Model::FinishSettingUpType a symlink
-				// to a volume would get initialized as a symlink to a directory
-				// because IsRootDirectory looks like returns false. Either
-				// there is a race condition or I was doing something wrong.
+			HandleDeviceMountedNotification(message);
 			break;
-		}
 
 		case B_DEVICE_UNMOUNTED:
-			if (message->FindInt32("device", &device) == B_OK) {
-				ASSERT(targetModel != NULL);
-				if (targetModel->NodeRef()->device == device) {
-					if (IsFilePanel()) {
-						// reset location to home directory
-						BMessage message(kSwitchToHome);
-						Window()->PostMessage(&message, this);
-					} else {
-						// close the window from a volume that is gone
-						DisableSaveLocation();
-						Window()->Close();
-					}
-				} else {
-					EachPoseAndModel(fPoseList, &PoseHandleDeviceUnmounted, this, device);
-				}
-			}
+			HandleDeviceUnmountedNotification(message);
 			break;
 
 		case B_STAT_CHANGED:

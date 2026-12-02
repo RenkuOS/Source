@@ -628,6 +628,10 @@ protected:
 	static void LaunchAppWithSelection(Model*, const BMessage*, bool checkTypes = true);
 
 	// node monitoring calls
+	void HandleEntryCreatedNotification(const BMessage*);
+	void HandleEntryRemovedNotification(const BMessage*);
+	void HandleDeviceMountedNotification(const BMessage*);
+	void HandleDeviceUnmountedNotification(const BMessage*);
 	virtual bool EntryMoved(const BMessage*);
 	virtual bool AttributeChanged(const BMessage*);
 	virtual bool NoticeMetaMimeChanged(const BMessage*);
