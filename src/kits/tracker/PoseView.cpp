@@ -8639,6 +8639,102 @@ BPoseView::DeleteSymLinkPoseTarget(const node_ref* itemNode, BPose* pose, int32 
 }
 
 
+void
+BPoseView::DetachDeletedPose(BPose* pose)
+{
+	if (pose->TargetModel()->IsSymLink()) {
+		fBrokenLinks->RemoveItem(pose->TargetModel());
+		StopWatchingParentsOf(pose->TargetModel()->EntryRef());
+		Model* target = pose->TargetModel()->LinkTo();
+		if (target != NULL)
+			watch_node(target->NodeRef(), B_STOP_WATCHING, this);
+	}
+
+	ASSERT(TargetModel() != NULL);
+
+	if (pose == fDropTarget)
+		fDropTarget = NULL;
+
+	if (pose == ActivePose())
+		CommitActivePose();
+
+	Window()->UpdateIfNeeded();
+
+	// remove it from list no matter what since it might be in list
+	// but not "selected" since selection is hidden
+	fSelectionList->RemoveItem(pose);
+	if (fSelectionPivotPose == pose)
+		fSelectionPivotPose = NULL;
+	if (fRealPivotPose == pose)
+		fRealPivotPose = NULL;
+
+	if (pose->IsSelected() && fSelectionChangedHook)
+		ContainerWindow()->SelectionChanged();
+}
+
+
+bool
+BPoseView::RemovePoseFromFilteredList(const node_ref* itemNode, int32& index)
+{
+	if (!IsFiltering())
+		return true;
+
+	bool visible = fFilteredPoseList->FindPose(itemNode, &index) != NULL;
+	if (visible)
+		fFilteredPoseList->RemoveItemAt(index);
+
+	return visible;
+}
+
+
+void
+BPoseView::InvalidateDeletedPose(BPose* pose, int32 index)
+{
+	BRect invalidRect;
+	if (ViewMode() == kListMode)
+		invalidRect = CalcPoseRectList(pose, index);
+	else
+		invalidRect = pose->CalcRect(this);
+
+	if (ViewMode() == kListMode)
+		CloseGapInList(&invalidRect);
+	else
+		RemoveFromExtent(invalidRect);
+
+	Invalidate(invalidRect);
+	UpdateCount();
+	UpdateScrollRange();
+	ResetPosePlacementHint();
+
+	if (ViewMode() == kListMode) {
+		BRect bounds(Bounds());
+		int32 index = (int32)(bounds.bottom / fListElemHeight);
+		BPose* pose = CurrentPoseList()->ItemAt(index);
+
+		if (pose == NULL && bounds.top > 0) {
+			// scroll up a little
+			_inherited::ScrollTo(bounds.left, std::max(bounds.top - fListElemHeight, 0.0f));
+		}
+	}
+}
+
+
+bool
+BPoseView::DeleteZombieModel(const node_ref* itemNode)
+{
+	// we might be getting a delete for an item in the zombie list
+	int32 index;
+	Model* zombie = FindZombie(itemNode, &index);
+	if (zombie == NULL)
+		return false;
+
+	PRINT(("deleting zombie model %s\n", zombie->Name()));
+	fZombieList->RemoveItemAt(index);
+	delete zombie;
+	return true;
+}
+
+
 bool
 BPoseView::DeletePose(const node_ref* itemNode, BPose* pose, int32 index)
 {
@@ -8649,89 +8745,22 @@ BPoseView::DeletePose(const node_ref* itemNode, BPose* pose, int32 index)
 
 	if (pose != NULL) {
 		fInsertedNodes.Remove(*itemNode);
-		if (pose->TargetModel()->IsSymLink()) {
-			fBrokenLinks->RemoveItem(pose->TargetModel());
-			StopWatchingParentsOf(pose->TargetModel()->EntryRef());
-			Model* target = pose->TargetModel()->LinkTo();
-			if (target != NULL)
-				watch_node(target->NodeRef(), B_STOP_WATCHING, this);
-		}
-
-		ASSERT(TargetModel() != NULL);
-
-		if (pose == fDropTarget)
-			fDropTarget = NULL;
-
-		if (pose == ActivePose())
-			CommitActivePose();
-
-		Window()->UpdateIfNeeded();
-
-		// remove it from list no matter what since it might be in list
-		// but not "selected" since selection is hidden
-		fSelectionList->RemoveItem(pose);
-		if (fSelectionPivotPose == pose)
-			fSelectionPivotPose = NULL;
-		if (fRealPivotPose == pose)
-			fRealPivotPose = NULL;
-
-		if (pose->IsSelected() && fSelectionChangedHook)
-			ContainerWindow()->SelectionChanged();
+		DetachDeletedPose(pose);
 
 		fPoseList->RemoveItemAt(index);
 
-		bool visible = true;
-		if (IsFiltering()) {
-			visible = fFilteredPoseList->FindPose(itemNode, &index) != NULL;
-			if (visible)
-				fFilteredPoseList->RemoveItemAt(index);
-		}
-
+		bool visible = RemovePoseFromFilteredList(itemNode, index);
 		fMimeTypeListIsDirty = true;
 
 		if (pose->HasLocation())
 			RemoveFromVSList(pose);
 
-		if (visible) {
-			BRect invalidRect;
-			if (ViewMode() == kListMode)
-				invalidRect = CalcPoseRectList(pose, index);
-			else
-				invalidRect = pose->CalcRect(this);
-
-			if (ViewMode() == kListMode)
-				CloseGapInList(&invalidRect);
-			else
-				RemoveFromExtent(invalidRect);
-
-			Invalidate(invalidRect);
-			UpdateCount();
-			UpdateScrollRange();
-			ResetPosePlacementHint();
-
-			if (ViewMode() == kListMode) {
-				BRect bounds(Bounds());
-				int32 index = (int32)(bounds.bottom / fListElemHeight);
-				BPose* pose = CurrentPoseList()->ItemAt(index);
-
-				if (pose == NULL && bounds.top > 0) {
-					// scroll up a little
-					_inherited::ScrollTo(bounds.left, std::max(bounds.top - fListElemHeight, 0.0f));
-				}
-			}
-		}
+		if (visible)
+			InvalidateDeletedPose(pose, index);
 
 		delete pose;
-	} else {
-		// we might be getting a delete for an item in the zombie list
-		Model* zombie = FindZombie(itemNode, &index);
-		if (zombie) {
-			PRINT(("deleting zombie model %s\n", zombie->Name()));
-			fZombieList->RemoveItemAt(index);
-			delete zombie;
-		} else
-			return false;
-	}
+	} else
+		return DeleteZombieModel(itemNode);
 
 	return true;
 }

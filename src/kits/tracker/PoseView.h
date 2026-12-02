@@ -778,6 +778,10 @@ protected:
 	void ExcludeTrashFromSelection();
 
 private:
+	void DetachDeletedPose(BPose* pose);
+	bool RemovePoseFromFilteredList(const node_ref* itemNode, int32& index);
+	void InvalidateDeletedPose(BPose* pose, int32 index);
+	bool DeleteZombieModel(const node_ref* itemNode);
 	void DrawOpenAnimation(BRect);
 
 	void MoveSelectionOrEntryToTrash(const entry_ref* ref, bool selectNext);
