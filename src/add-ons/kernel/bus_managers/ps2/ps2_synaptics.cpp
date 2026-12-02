@@ -675,6 +675,18 @@ synaptics_guest_detect_failed(ps2_dev *dev)
 		atomic_set(&sGuestReprobePending, 0);
 		return;
 	}
+
+	// The pad can lose its mode without an AA 00 (a spurious reset, see
+	// synaptics_resync()); it then no longer forwards guest bytes, and only
+	// touching the pad would bring the mode back. Restore it before the
+	// re-probe.
+	ps2_dev *pad = dev->parent_dev;
+	if ((atomic_get(&pad->flags) & PS2_FLAG_OPEN) != 0 && pad->cookie != NULL
+		&& atomic_test_and_set(
+			&((synaptics_cookie*)pad->cookie)->resync_pending, 1, 0) == 0) {
+		ps2_service_notify_synaptics_resync(pad);
+	}
+
 	sGuestReprobeDelay = min_c(5000000LL << attempt, 30000000LL);
 	INFO("SYNAPTICS: guest detection failed, re-probe %" B_PRId32 " in %"
 		B_PRId64 " s\n", attempt + 1, sGuestReprobeDelay / 1000000);
@@ -1188,7 +1200,7 @@ synaptics_resync(ps2_dev *dev)
 	sLastResync = now;
 	sResyncCount++;
 
-	INFO("SYNAPTICS: pad lost its mode (%" B_PRId32 " bad bytes), restoring "
+	INFO("SYNAPTICS: restoring the pad mode (%" B_PRId32 " bad bytes) "
 		"(%" B_PRId32 ")\n", cookie->bad_bytes, sResyncCount);
 
 	// No pass-through command may run between the bytes of the mode
