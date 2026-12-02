@@ -49,6 +49,7 @@ public:
 			void				StopOnErrorTest();
 			void				RequestCancelTest();
 			void				PostTest();
+			void				MalformedFramingTest();
 
 	static	void				AddTests(BTestSuite& suite);
 

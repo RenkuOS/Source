@@ -451,6 +451,8 @@ HttpIntegrationTest::AddTests(BTestSuite& parent)
 		testCaller->addThread("StopOnErrorTest", &HttpIntegrationTest::StopOnErrorTest);
 		testCaller->addThread("RequestCancelTest", &HttpIntegrationTest::RequestCancelTest);
 		testCaller->addThread("PostTest", &HttpIntegrationTest::PostTest);
+		testCaller->addThread(
+			"MalformedFramingTest", &HttpIntegrationTest::MalformedFramingTest);
 
 		suite.addTest(testCaller);
 		parent.addTest("HttpIntegrationTest", &suite);
@@ -710,6 +712,49 @@ HttpIntegrationTest::RequestCancelTest()
 	} catch (const BNetworkRequestError& e) {
 		CPPUNIT_ASSERT(e.Type() == BNetworkRequestError::Canceled);
 	}
+}
+
+
+static void
+assert_malformed_response_rejected(BHttpSession& session, const BUrl& baseUrl,
+	const char* path)
+{
+	auto request = BHttpRequest(BUrl(baseUrl, BString(path)));
+	auto result = session.Execute(std::move(request));
+	try {
+		result.Body();
+		BString message = "Expected malformed response to be rejected: ";
+		message << path;
+		CPPUNIT_FAIL(message.String());
+	} catch (const BNetworkRequestError& e) {
+		CPPUNIT_ASSERT_EQUAL(BNetworkRequestError::ProtocolError, e.Type());
+	}
+}
+
+
+void
+HttpIntegrationTest::MalformedFramingTest()
+{
+	assert_malformed_response_rejected(
+		fSession, fTestServer.BaseUrl(), "/malformed/content-length-negative");
+	assert_malformed_response_rejected(
+		fSession, fTestServer.BaseUrl(), "/malformed/content-length-garbage");
+	assert_malformed_response_rejected(
+		fSession, fTestServer.BaseUrl(), "/malformed/chunk-size-invalid");
+	assert_malformed_response_rejected(
+		fSession, fTestServer.BaseUrl(), "/malformed/transfer-encoding-unsupported");
+	assert_malformed_response_rejected(
+		fSession, fTestServer.BaseUrl(), "/malformed/te-content-length-conflict");
+	assert_malformed_response_rejected(
+		fSession, fTestServer.BaseUrl(), "/malformed/status-line-no-space");
+	assert_malformed_response_rejected(
+		fSession, fTestServer.BaseUrl(), "/malformed/decompression-bomb");
+
+	auto request = BHttpRequest(
+		BUrl(fTestServer.BaseUrl(), BString("/malformed/valid-chunked")));
+	auto result = fSession.Execute(std::move(request));
+	CPPUNIT_ASSERT(result.Body().text.has_value());
+	CPPUNIT_ASSERT_EQUAL(std::string_view("x"), result.Body().text.value().String());
 }
 
 
