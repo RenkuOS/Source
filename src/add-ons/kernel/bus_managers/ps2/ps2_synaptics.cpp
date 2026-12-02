@@ -642,7 +642,9 @@ query_capability(ps2_dev *dev)
 
 
 static int32 sGuestDetectRetries;
+static int32 sGuestReprobePending;
 static bigtime_t sGuestReprobeDelay;
+	// only written while no re-probe is pending
 
 
 static int32
@@ -651,6 +653,7 @@ guest_reprobe_thread(void *data)
 	// Delayed off the ps2 service thread, so queued hot-plug events keep
 	// being processed during the wait.
 	snooze(sGuestReprobeDelay);
+	atomic_set(&sGuestReprobePending, 0);
 	ps2_service_notify_device_republish((ps2_dev*)data);
 	return 0;
 }
@@ -663,9 +666,13 @@ synaptics_guest_detect_failed(ps2_dev *dev)
 	// AA 00 for a while (the "bad window"). Re-probe the guest a few times;
 	// the window often passes. On a ThinkPad X270 it lasted over 15 s, so
 	// wait longer each time: 5, 10, 20, then 30 s, about 2 minutes in all.
+	// A failure while a re-probe is already pending is covered by it.
+	if (atomic_test_and_set(&sGuestReprobePending, 1, 0) != 0)
+		return;
 	int32 attempt = atomic_add(&sGuestDetectRetries, 1);
 	if (attempt >= 6) {
 		atomic_add(&sGuestDetectRetries, -1);
+		atomic_set(&sGuestReprobePending, 0);
 		return;
 	}
 	sGuestReprobeDelay = min_c(5000000LL << attempt, 30000000LL);
@@ -675,6 +682,8 @@ synaptics_guest_detect_failed(ps2_dev *dev)
 		"ps2 guest re-probe", B_LOW_PRIORITY, dev);
 	if (thread >= 0)
 		resume_thread(thread);
+	else
+		atomic_set(&sGuestReprobePending, 0);
 }
 
 
@@ -875,6 +884,10 @@ passthrough_command(ps2_dev *dev, uint8 cmd, const uint8 *out, int outCount,
 			// it the device stays dead for the session. Re-probe later.
 			synaptics_guest_detect_failed(dev);
 		}
+	} else if (cmd == PS2_CMD_ENABLE && dev->active) {
+		// The guest works: a later bad window (after a resume, say) gets
+		// its full set of re-probes again.
+		atomic_set(&sGuestDetectRetries, 0);
 	}
 
 	mutex_unlock(&sGuestCommandLock);
