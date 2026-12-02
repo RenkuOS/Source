@@ -72,6 +72,7 @@ private:
 	BooleanValueSetting* fSingleWindowBrowse;
 	BooleanValueSetting* fShowNavigator;
 	BooleanValueSetting* fShowSidebar;
+	BooleanValueSetting* fModernWindowStyle;
 	BooleanValueSetting* fShowBreadcrumbBar;
 	BooleanValueSetting* fShowTabs;
 	BooleanValueSetting* fShowSelectionWhenInactive;
@@ -137,6 +138,7 @@ TTrackerState::TTrackerState()
 	fSingleWindowBrowse(NULL),
 	fShowNavigator(NULL),
 	fShowSidebar(NULL),
+	fModernWindowStyle(NULL),
 	fShowBreadcrumbBar(NULL),
 	fShowTabs(NULL),
 	fShowSelectionWhenInactive(NULL),
@@ -170,6 +172,7 @@ TTrackerState::TTrackerState(const TTrackerState&)
 	fSingleWindowBrowse(NULL),
 	fShowNavigator(NULL),
 	fShowSidebar(NULL),
+	fModernWindowStyle(NULL),
 	fShowBreadcrumbBar(NULL),
 	fShowTabs(NULL),
 	fShowSelectionWhenInactive(NULL),
@@ -235,6 +238,7 @@ TTrackerState::LoadSettingsIfNeeded()
 		= new BooleanValueSetting("SingleWindowBrowse", kDefaultSingleWindowBrowse));
 	Add(fShowNavigator = new BooleanValueSetting("ShowNavigator", kDefaultShowNavigator));
 	Add(fShowSidebar = new BooleanValueSetting("ShowSidebar", kDefaultShowSidebar));
+	Add(fModernWindowStyle = new BooleanValueSetting("ModernWindowStyle", kDefaultModernWindowStyle));
 	Add(fShowBreadcrumbBar = new BooleanValueSetting("ShowBreadcrumbBar", kDefaultShowBreadcrumbBar));
 	Add(fShowTabs = new BooleanValueSetting("ShowTabs", kDefaultShowTabs));
 	Add(fTransparentSelection
@@ -551,6 +555,20 @@ bool
 TrackerSettings::ShowSidebar()
 {
 	return gTrackerState.fShowSidebar->Value();
+}
+
+
+bool
+TrackerSettings::ModernWindowStyle()
+{
+	return gTrackerState.fModernWindowStyle->Value();
+}
+
+
+void
+TrackerSettings::SetModernWindowStyle(bool enabled)
+{
+	gTrackerState.fModernWindowStyle->SetValue(enabled);
 }
 
 

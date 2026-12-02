@@ -405,9 +405,15 @@ BContainerWindow::_CreateLayout()
 	// it is inserted before the pose container so it spans the full
 	// window width above the file listing
 	TrackerSettings settings;
-	if (ShouldAddMenus() && settings.ShowTabs()) {
+	bool modernStyle = settings.ModernWindowStyle();
+	if (ShouldAddMenus()) {
+		// the feature views are always created for folder windows so
+		// the window style can switch live; their visibility is gated
+		// on the modern style combined with the individual settings
 		fTabBar = new BTabBar();
 		fRootLayout->AddView(fTabBar);
+		if (!(modernStyle && settings.ShowTabs()))
+			fTabBar->Hide();
 	} else
 		fTabBar = NULL;
 
@@ -416,23 +422,26 @@ BContainerWindow::_CreateLayout()
 	// normal folder windows get the macOS-style sidebar next to the
 	// pose view; the desktop window (ShouldAddMenus() == false) and
 	// file panels (no layout) do not
-	if (ShouldAddMenus() && settings.ShowSidebar()) {
+	if (ShouldAddMenus()) {
 		fSidebar = new BSidebarView();
-		BScrollView* sidebarScroll = new BScrollView("SidebarScroll",
+		fSidebarScroll = new BScrollView("SidebarScroll",
 			fSidebar, 0, false, true, B_NO_BORDER);
-		sidebarScroll->SetExplicitMinSize(BSize(110.0f, B_SIZE_UNSET));
-		sidebarScroll->SetExplicitPreferredSize(
+		fSidebarScroll->SetExplicitMinSize(BSize(110.0f, B_SIZE_UNSET));
+		fSidebarScroll->SetExplicitPreferredSize(
 			BSize(170.0f, B_SIZE_UNSET));
-		sidebarScroll->SetExplicitMaxSize(BSize(320.0f, B_SIZE_UNSET));
+		fSidebarScroll->SetExplicitMaxSize(BSize(320.0f, B_SIZE_UNSET));
+		if (!(modernStyle && settings.ShowSidebar()))
+			fSidebarScroll->Hide();
 
 		fSplitView = new BSplitView(B_HORIZONTAL, 0);
-		fSplitView->AddChild(sidebarScroll);
+		fSplitView->AddChild(fSidebarScroll);
 		fSplitView->AddChild(fPoseContainer);
 		fSplitView->SetItemWeight(0, 0.0f, false);
 		fSplitView->SetItemWeight(1, 1.0f, false);
 		fRootLayout->AddView(fSplitView);
 	} else {
 		fSidebar = NULL;
+		fSidebarScroll = NULL;
 		fSplitView = NULL;
 		fRootLayout->AddView(fPoseContainer);
 	}
@@ -446,9 +455,11 @@ BContainerWindow::_CreateLayout()
 	// the breadcrumb bar spans the full window width at the very
 	// bottom, like the macOS Finder path bar; only for normal folder
 	// windows, and only when enabled in the settings
-	if (ShouldAddMenus() && settings.ShowBreadcrumbBar()) {
+	if (ShouldAddMenus()) {
 		fBreadcrumbBar = new BBreadcrumbBar();
 		fPoseContainer->GridLayout()->AddView(fBreadcrumbBar, 0, 3, 2);
+		if (!(modernStyle && settings.ShowBreadcrumbBar()))
+			fBreadcrumbBar->Hide();
 	} else
 		fBreadcrumbBar = NULL;
 }
@@ -474,6 +485,10 @@ BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags,
 	fCountContainer(NULL),
 	fBreadcrumbBar(NULL),
 	fTabBar(NULL),
+	fSidebarScroll(NULL),
+	fNewTabItem(NULL),
+	fStyleClassicItem(NULL),
+	fStyleModernItem(NULL),
 	fTabSessions(NULL),
 	fTabSessionCount(0),
 	fTabSessionCapacity(0),
@@ -536,6 +551,7 @@ BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags,
 		tracker->StartWatching(this, kWindowsShowFullPathChanged);
 		tracker->StartWatching(this, kSingleWindowBrowseChanged);
 		tracker->StartWatching(this, kShowNavigatorChanged);
+		tracker->StartWatching(this, kWindowStyleChanged);
 		tracker->Unlock();
 	}
 
@@ -556,6 +572,7 @@ BContainerWindow::~BContainerWindow()
 		tracker->StopWatching(this, kWindowsShowFullPathChanged);
 		tracker->StopWatching(this, kSingleWindowBrowseChanged);
 		tracker->StopWatching(this, kShowNavigatorChanged);
+		tracker->StopWatching(this, kWindowStyleChanged);
 		tracker->Unlock();
 	}
 
@@ -1089,6 +1106,53 @@ BContainerWindow::UpdateTitle()
 }
 
 
+void
+BContainerWindow::_UpdateStyleVisibility()
+{
+	if (!ShouldAddMenus())
+		return;
+
+	TrackerSettings settings;
+	bool modern = settings.ModernWindowStyle();
+
+	// each feature view is shown only in modern style and when its
+	// own setting is enabled; hiding a layout view removes it from
+	// the layout computation, so no re-parenting is needed
+	if (fSidebarScroll != NULL) {
+		bool show = modern && settings.ShowSidebar();
+		if (show && fSidebarScroll->IsHidden())
+			fSidebarScroll->Show();
+		else if (!show && !fSidebarScroll->IsHidden())
+			fSidebarScroll->Hide();
+	}
+
+	if (fBreadcrumbBar != NULL) {
+		bool show = modern && settings.ShowBreadcrumbBar();
+		if (show && fBreadcrumbBar->IsHidden())
+			fBreadcrumbBar->Show();
+		else if (!show && !fBreadcrumbBar->IsHidden())
+			fBreadcrumbBar->Hide();
+	}
+
+	if (fTabBar != NULL) {
+		bool show = modern && settings.ShowTabs() && fTabBar->CountTabs() > 1;
+		if (show && fTabBar->IsHidden())
+			fTabBar->Show();
+		else if (!show && !fTabBar->IsHidden())
+			fTabBar->Hide();
+	}
+
+	if (fNewTabItem != NULL)
+		fNewTabItem->SetEnabled(modern);
+
+	if (fStyleModernItem != NULL && fStyleClassicItem != NULL) {
+		fStyleModernItem->SetMarked(modern);
+		if (!modern)
+			fStyleClassicItem->SetMarked(true);
+	}
+}
+
+
 // propagates the window's current location to all auxilliary views
 // that track it; extracted from UpdateTitle() which accumulated one
 // bolted-on notification per feature over time
@@ -1452,6 +1516,9 @@ NewTabKeyFilter(BMessage* message, BHandler** target, BMessageFilter*)
 	if (message->FindInt8("byte", &byte) != B_OK)
 		return B_DISPATCH_MESSAGE;
 
+	if (!TrackerSettings().ModernWindowStyle())
+		return B_DISPATCH_MESSAGE;
+
 	if (byte == 'n' || byte == 'N' || byte == 0x0e) {
 		BHandler* handler = target != NULL ? *target : NULL;
 		BView* view = dynamic_cast<BView*>(handler);
@@ -1522,6 +1589,11 @@ void
 BContainerWindow::_NewTab()
 {
 	if (fTabBar == NULL || TargetModel() == NULL)
+		return;
+
+	// tabs are a modern-style feature; in classic mode the menu item
+	// is disabled and the shortcut filtered, this is the safety net
+	if (!TrackerSettings().ModernWindowStyle())
 		return;
 
 	_SyncCurrentTab();
@@ -1776,6 +1848,20 @@ BContainerWindow::MessageReceived(BMessage* message)
 			_NewTab();
 			break;
 
+		case kWindowStyleClassic:
+		case kWindowStyleModern:
+		{
+			bool modern = message->what == kWindowStyleModern;
+			TrackerSettings settings;
+			if (settings.ModernWindowStyle() != modern) {
+				settings.SetModernWindowStyle(modern);
+				TTracker* tracker = dynamic_cast<TTracker*>(be_app);
+				if (tracker != NULL)
+					tracker->SendNotices(kWindowStyleChanged);
+			}
+			break;
+		}
+
 		case kMsgTabCloseRequested:
 		{
 			int32 index = -1;
@@ -1926,6 +2012,10 @@ BContainerWindow::MessageReceived(BMessage* message)
 						SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowse());
 						break;
 
+					case kWindowStyleChanged:
+						_UpdateStyleVisibility();
+						break;
+
 					case kShowNavigatorChanged:
 						ShowNavigator(settings.ShowNavigator());
 						if (!IsPathWatchingEnabled() && settings.ShowNavigator())
@@ -2013,8 +2103,9 @@ BContainerWindow::AddFileMenu(BMenu* menu)
 		menu->AddItem(Shortcuts()->NewFolderItem());
 	if (fTabBar != NULL) {
 		// ctrl+n, mirroring the macOS Finder "New Tab" shortcut
-		menu->AddItem(new BMenuItem(B_TRANSLATE("New tab"),
-			new BMessage(kNewTab), 'N', B_CONTROL_KEY));
+		fNewTabItem = new BMenuItem(B_TRANSLATE("New tab"),
+			new BMessage(kNewTab), 'N', B_CONTROL_KEY);
+		menu->AddItem(fNewTabItem);
 	}
 	menu->AddSeparatorItem();
 
@@ -2081,6 +2172,22 @@ BContainerWindow::AddWindowMenu(BMenu* menu)
 	menu->AddItem(Shortcuts()->CloseItem());
 	menu->AddItem(Shortcuts()->CloseAllInWorkspaceItem());
 	menu->AddSeparatorItem();
+
+	// classic shows the plain original window, modern enables the
+	// sidebar, breadcrumb bar and tabs; radio-marked to the setting
+	BMenu* styleMenu = new BMenu(B_TRANSLATE("Style"));
+	styleMenu->SetRadioMode(true);
+	fStyleClassicItem = new BMenuItem(B_TRANSLATE("Classic"),
+		new BMessage(kWindowStyleClassic));
+	fStyleModernItem = new BMenuItem(B_TRANSLATE("Modern"),
+		new BMessage(kWindowStyleModern));
+	styleMenu->AddItem(fStyleClassicItem);
+	styleMenu->AddItem(fStyleModernItem);
+	if (TrackerSettings().ModernWindowStyle())
+		fStyleModernItem->SetMarked(true);
+	else
+		fStyleClassicItem->SetMarked(true);
+	menu->AddItem(styleMenu);
 
 	item = new BMenuItem(B_TRANSLATE("Preferences" B_UTF8_ELLIPSIS),
 		new BMessage(kShowSettingsWindow), ',');

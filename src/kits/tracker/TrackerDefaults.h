@@ -21,6 +21,7 @@ static const bool kDefaultShowFullPathInTitleBar = false;
 static const bool kDefaultSingleWindowBrowse = false;
 static const bool kDefaultShowNavigator = false;
 static const bool kDefaultShowSidebar = true;
+static const bool kDefaultModernWindowStyle = false;
 static const bool kDefaultShowBreadcrumbBar = true;
 static const bool kDefaultShowTabs = true;
 static const bool kDefaultTransparentSelection = true;

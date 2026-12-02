@@ -316,6 +316,10 @@ protected:
 	BGroupView* fCountContainer;
 	BBreadcrumbBar* fBreadcrumbBar;
 	BTabBar* fTabBar;
+	BScrollView* fSidebarScroll;
+	BMenuItem* fNewTabItem;
+	BMenuItem* fStyleClassicItem;
+	BMenuItem* fStyleModernItem;
 	struct TabSession;
 	TabSession* fTabSessions;
 	int32 fTabSessionCount;
@@ -376,6 +380,7 @@ private:
 	void _NewTab();
 	void _CloseTab(int32 index);
 	void _NotifyLocationChanged();
+	void _UpdateStyleVisibility();
 	void _SyncCurrentTab();
 	void _EnsureTabCapacity(int32 count);
 	void _UpdateSelectionMIMEInfo();

@@ -108,6 +108,8 @@ public:
 	void SetShowNavigator(bool);
 	bool ShowSidebar();
 	void SetShowSidebar(bool);
+	bool ModernWindowStyle();
+	void SetModernWindowStyle(bool);
 	bool ShowBreadcrumbBar();
 	void SetShowBreadcrumbBar(bool);
 	bool ShowTabs();
