@@ -336,6 +336,11 @@ public:
 	int32 SelectMatchingEntries(const BMessage*);
 	void ShowSelectionWindow();
 	void ClearSelection();
+	void ShowVisibleListModeSelection(bool show, BRect bounds,
+		const PoseList* poseList, int32 poseCount);
+	void ShowVisibleIconModeSelection(bool show, BRect bounds,
+		const PoseList* poseList, int32 poseCount);
+	void UpdateNonVisibleSelectionVisibility(bool show);
 	void ShowSelection(bool);
 	void AddRemovePoseFromSelection(BPose* pose, int32 index,
 		bool select);
@@ -688,7 +693,15 @@ protected:
 	bool WasClickInPath(const BPose*, int32 index, BPoint where) const;
 
 	// selection
+	void CollectPosesInSelectionRect(const PoseList* poseList,
+		BRect selectionRect, bool inListMode, int32 startIndex, BList* newList);
+	void RestoreUncoveredPoseSelection(const PoseList* poseList,
+		BList* oldList, BList* newList, BRect bounds, bool inListMode);
 	void SelectPoses(BRect, BList**);
+	void ExtendSelectionFromPivot(const PoseList* poseList, int32 poseCount,
+		BPoint where, bool extendSelection, BPose* pose);
+	void HandleDirectPoseSelection(const PoseList* poseList,
+		bool extendSelection, BPose* pose);
 	void AddRemoveSelectionRange(BPoint where, bool extendSelection, BPose* pose);
 
 	void _BeginSelectionRect(const BPoint& point, bool extendSelection);

@@ -8401,28 +8401,10 @@ BPoseView::GetDragRect(int32 poseIndex)
 
 
 void
-BPoseView::SelectPoses(BRect selectionRect, BList** oldList)
+BPoseView::CollectPosesInSelectionRect(const PoseList* poseList,
+	BRect selectionRect, bool inListMode, int32 startIndex, BList* newList)
 {
-	// TODO: This is a mess due to pose rect calculation and list management
-	// being different for list vs. icon modes. Refactoring needed.
-
-	const bool inListMode = (ViewMode() == kListMode);
-	const PoseList* poseList = CurrentPoseList();
 	const int32 poseCount = poseList->CountItems();
-
-	// collect all the poses which are enclosed inside the selection rect
-	BList* newList = new BList(poseCount);
-	BRect bounds(Bounds());
-
-	int32 startIndex;
-	if (inListMode)
-		startIndex = (int32)(selectionRect.top / fListElemHeight);
-	else
-		startIndex = FirstIndexAtOrBelow((int32)(selectionRect.top - IconPoseHeight()), true);
-
-	if (startIndex < 0)
-		startIndex = 0;
-
 	BPoint listLoc;
 	if (inListMode)
 		listLoc.Set(0, startIndex * fListElemHeight);
@@ -8462,12 +8444,18 @@ BPoseView::SelectPoses(BRect selectionRect, BList** oldList)
 				break;
 		}
 	}
+}
 
+
+void
+BPoseView::RestoreUncoveredPoseSelection(const PoseList* poseList,
+	BList* oldList, BList* newList, BRect bounds, bool inListMode)
+{
 	// take the old set of enclosed poses and invert selection state
 	// on those which are no longer enclosed
-	int32 count = (*oldList)->CountItems();
+	int32 count = oldList->CountItems();
 	for (int32 index = 0; index < count; index++) {
-		int32 oldIndex = (addr_t)(*oldList)->ItemAt(index);
+		int32 oldIndex = (addr_t)oldList->ItemAt(index);
 
 		if (!newList->HasItem((void*)(addr_t)oldIndex)) {
 			BPose* pose = poseList->ItemAt(oldIndex);
@@ -8475,7 +8463,7 @@ BPoseView::SelectPoses(BRect selectionRect, BList** oldList)
 
 			BRect poseRect;
 			if (inListMode) {
-				listLoc.Set(0, oldIndex * fListElemHeight);
+				BPoint listLoc(0, oldIndex * fListElemHeight);
 				poseRect = pose->CalcRect(listLoc, this);
 			} else {
 				poseRect = pose->CalcRect(this);
@@ -8485,9 +8473,124 @@ BPoseView::SelectPoses(BRect selectionRect, BList** oldList)
 				Invalidate(poseRect);
 		}
 	}
+}
+
+
+void
+BPoseView::SelectPoses(BRect selectionRect, BList** oldList)
+{
+	// TODO: This is a mess due to pose rect calculation and list management
+	// being different for list vs. icon modes. Refactoring needed.
+
+	const bool inListMode = (ViewMode() == kListMode);
+	const PoseList* poseList = CurrentPoseList();
+	const int32 poseCount = poseList->CountItems();
+
+	// collect all the poses which are enclosed inside the selection rect
+	BList* newList = new BList(poseCount);
+	BRect bounds(Bounds());
+
+	int32 startIndex;
+	if (inListMode)
+		startIndex = (int32)(selectionRect.top / fListElemHeight);
+	else
+		startIndex = FirstIndexAtOrBelow((int32)(selectionRect.top - IconPoseHeight()), true);
+
+	if (startIndex < 0)
+		startIndex = 0;
+
+	CollectPosesInSelectionRect(poseList, selectionRect, inListMode,
+		startIndex, newList);
+	RestoreUncoveredPoseSelection(poseList, *oldList, newList, bounds,
+		inListMode);
 
 	delete *oldList;
 	*oldList = newList;
+}
+
+
+void
+BPoseView::ExtendSelectionFromPivot(const PoseList* poseList, int32 poseCount,
+	BPoint where, bool extendSelection, BPose* pose)
+{
+	// multi pose extend/shrink current selection
+	bool select = !pose->IsSelected() || !extendSelection;
+		// This weird bit of logic causes the selection to always
+		// center around the pivot point, unless you choose to hold
+		// down COMMAND, which will unselect between the pivot and
+		// the most recently selected Pose.
+
+	if (!extendSelection) {
+		// Remember fSelectionPivotPose because ClearSelection() NULLs it
+		// and we need it to be preserved.
+		const BPose* savedPivotPose = fSelectionPivotPose;
+		ClearSelection();
+		fSelectionPivotPose = savedPivotPose;
+	}
+
+	if (ViewMode() == kListMode) {
+		int32 currentSelectedIndex = poseList->IndexOf(pose);
+		int32 lastSelectedIndex = poseList->IndexOf(fSelectionPivotPose);
+
+		int32 startRange;
+		int32 endRange;
+
+		if (lastSelectedIndex < currentSelectedIndex) {
+			startRange = lastSelectedIndex;
+			endRange = currentSelectedIndex;
+		} else {
+			startRange = currentSelectedIndex;
+			endRange = lastSelectedIndex;
+		}
+
+		for (int32 i = startRange; i <= endRange; i++)
+			AddRemovePoseFromSelection(poseList->ItemAt(i), i, select);
+	} else {
+		BRect selection(where, fSelectionPivotPose->Location(this));
+
+		// Things will get odd if we don't 'fix' the selection rect.
+		if (selection.left > selection.right)
+			std::swap(selection.left, selection.right);
+
+		if (selection.top > selection.bottom)
+			std::swap(selection.top, selection.bottom);
+
+		// If the selection rect is not at least 1 pixel high/wide, things
+		// are also not going to work out.
+		if (selection.IntegerWidth() < 1)
+			selection.right = selection.left + 1.0f;
+
+		if (selection.IntegerHeight() < 1)
+			selection.bottom = selection.top + 1.0f;
+
+		ASSERT(selection.IsValid());
+
+		for (int32 index = poseCount - 1; index >= 0; index--) {
+			BPose* currPose = poseList->ItemAt(index);
+			// TODO: works only in non-list mode?
+			if (selection.Intersects(currPose->CalcRect(this)))
+				AddRemovePoseFromSelection(currPose, index, select);
+		}
+	}
+}
+
+
+void
+BPoseView::HandleDirectPoseSelection(const PoseList* poseList,
+	bool extendSelection, BPose* pose)
+{
+	int32 index = poseList->IndexOf(pose);
+	if (!extendSelection) {
+		if (!pose->IsSelected()) {
+			// create new selection
+			ClearSelection();
+			AddRemovePoseFromSelection(pose, index, true);
+			fSelectionPivotPose = pose;
+		}
+	} else {
+		fMimeTypesInSelectionCache.MakeEmpty();
+		AddRemovePoseFromSelection(pose, index, !pose->IsSelected());
+	}
 }
 
 
@@ -8502,80 +8605,10 @@ BPoseView::AddRemoveSelectionRange(BPoint where, bool extendSelection, BPose* po
 	const PoseList* poseList = CurrentPoseList();
 	const int32 poseCount = poseList->CountItems();
 
-	if (fMultipleSelection && (modifiers() & B_SHIFT_KEY) != 0 && fSelectionPivotPose) {
-		// multi pose extend/shrink current selection
-		bool select = !pose->IsSelected() || !extendSelection;
-			// This weird bit of logic causes the selection to always
-			// center around the pivot point, unless you choose to hold
-			// down COMMAND, which will unselect between the pivot and
-			// the most recently selected Pose.
-
-		if (!extendSelection) {
-			// Remember fSelectionPivotPose because ClearSelection() NULLs it
-			// and we need it to be preserved.
-			const BPose* savedPivotPose = fSelectionPivotPose;
-			ClearSelection();
-			fSelectionPivotPose = savedPivotPose;
-		}
-
-		if (ViewMode() == kListMode) {
-			int32 currentSelectedIndex = poseList->IndexOf(pose);
-			int32 lastSelectedIndex = poseList->IndexOf(fSelectionPivotPose);
-
-			int32 startRange;
-			int32 endRange;
-
-			if (lastSelectedIndex < currentSelectedIndex) {
-				startRange = lastSelectedIndex;
-				endRange = currentSelectedIndex;
-			} else {
-				startRange = currentSelectedIndex;
-				endRange = lastSelectedIndex;
-			}
-
-			for (int32 i = startRange; i <= endRange; i++)
-				AddRemovePoseFromSelection(poseList->ItemAt(i), i, select);
-		} else {
-			BRect selection(where, fSelectionPivotPose->Location(this));
-
-			// Things will get odd if we don't 'fix' the selection rect.
-			if (selection.left > selection.right)
-				std::swap(selection.left, selection.right);
-
-			if (selection.top > selection.bottom)
-				std::swap(selection.top, selection.bottom);
-
-			// If the selection rect is not at least 1 pixel high/wide, things
-			// are also not going to work out.
-			if (selection.IntegerWidth() < 1)
-				selection.right = selection.left + 1.0f;
-
-			if (selection.IntegerHeight() < 1)
-				selection.bottom = selection.top + 1.0f;
-
-			ASSERT(selection.IsValid());
-
-			for (int32 index = poseCount - 1; index >= 0; index--) {
-				BPose* currPose = poseList->ItemAt(index);
-				// TODO: works only in non-list mode?
-				if (selection.Intersects(currPose->CalcRect(this)))
-					AddRemovePoseFromSelection(currPose, index, select);
-			}
-		}
-	} else {
-		int32 index = poseList->IndexOf(pose);
-		if (!extendSelection) {
-			if (!pose->IsSelected()) {
-				// create new selection
-				ClearSelection();
-				AddRemovePoseFromSelection(pose, index, true);
-				fSelectionPivotPose = pose;
-			}
-		} else {
-			fMimeTypesInSelectionCache.MakeEmpty();
-			AddRemovePoseFromSelection(pose, index, !pose->IsSelected());
-		}
-	}
+	if (fMultipleSelection && (modifiers() & B_SHIFT_KEY) != 0 && fSelectionPivotPose)
+		ExtendSelectionFromPivot(poseList, poseCount, where, extendSelection, pose);
+	else
+		HandleDirectPoseSelection(poseList, extendSelection, pose);
 
 	// If the list is empty, there cannot be a pivot pose,
 	// however if the list is not empty there must be a pivot
@@ -9345,6 +9378,73 @@ BPoseView::ClearSelection()
 
 
 void
+BPoseView::ShowVisibleListModeSelection(bool show, BRect bounds,
+	const PoseList* poseList, int32 poseCount)
+{
+	const int32 startIndex = (int32)(bounds.top / fListElemHeight);
+	BPoint loc(0, startIndex * fListElemHeight);
+
+	for (int32 index = startIndex; index < poseCount; index++) {
+		BPose* pose = poseList->ItemAt(index);
+		if (pose == NULL)
+			break;
+
+		if (fSelectionList->HasItem(pose)) {
+			if (pose->IsSelected() != show || fShowSelectionWhenInactive) {
+				if (!fShowSelectionWhenInactive)
+					pose->Select(show);
+
+				Invalidate(pose->CalcRect(loc, this, false));
+			}
+		}
+
+		loc.y += fListElemHeight;
+		if (loc.y > bounds.bottom)
+			break;
+	}
+}
+
+
+void
+BPoseView::ShowVisibleIconModeSelection(bool show, BRect bounds,
+	const PoseList* poseList, int32 poseCount)
+{
+	const int32 startIndex
+		= FirstIndexAtOrBelow((int32)(bounds.top - IconPoseHeight()), true);
+	for (int32 index = startIndex; index < poseCount; index++) {
+		BPose* pose = poseList->ItemAt(index);
+		if (pose == NULL)
+			break;
+
+		if (fSelectionList->HasItem(pose)) {
+			if (pose->IsSelected() != show || fShowSelectionWhenInactive) {
+				if (!fShowSelectionWhenInactive)
+					pose->Select(show);
+
+				Invalidate(pose->CalcRect(this));
+			}
+		}
+
+		if (pose->Location(this).y > bounds.bottom)
+			break;
+	}
+}
+
+
+void
+BPoseView::UpdateNonVisibleSelectionVisibility(bool show)
+{
+	// now set all other poses
+	int32 selectCount = CountSelected();
+	for (int32 index = 0; index < selectCount; index++) {
+		BPose* pose = fSelectionList->ItemAt(index);
+		if (pose->IsSelected() != show && !fShowSelectionWhenInactive)
+			pose->Select(show);
+	}
+}
+
+
+void
 BPoseView::ShowSelection(bool show)
 {
 	if (fSelectionVisible == show)
@@ -9361,57 +9461,12 @@ BPoseView::ShowSelection(bool show)
 	const PoseList* poseList = CurrentPoseList();
 	const int32 poseCount = poseList->CountItems();
 
-	if (ViewMode() == kListMode) {
-		const int32 startIndex = (int32)(bounds.top / fListElemHeight);
-		BPoint loc(0, startIndex * fListElemHeight);
+	if (ViewMode() == kListMode)
+		ShowVisibleListModeSelection(show, bounds, poseList, poseCount);
+	else
+		ShowVisibleIconModeSelection(show, bounds, poseList, poseCount);
 
-		for (int32 index = startIndex; index < poseCount; index++) {
-			BPose* pose = poseList->ItemAt(index);
-			if (pose == NULL)
-				break;
-
-			if (fSelectionList->HasItem(pose)) {
-				if (pose->IsSelected() != show || fShowSelectionWhenInactive) {
-					if (!fShowSelectionWhenInactive)
-						pose->Select(show);
-
-					Invalidate(pose->CalcRect(loc, this, false));
-				}
-			}
-
-			loc.y += fListElemHeight;
-			if (loc.y > bounds.bottom)
-				break;
-		}
-	} else {
-		const int32 startIndex
-			= FirstIndexAtOrBelow((int32)(bounds.top - IconPoseHeight()), true);
-		for (int32 index = startIndex; index < poseCount; index++) {
-			BPose* pose = poseList->ItemAt(index);
-			if (pose == NULL)
-				break;
-
-			if (fSelectionList->HasItem(pose)) {
-				if (pose->IsSelected() != show || fShowSelectionWhenInactive) {
-					if (!fShowSelectionWhenInactive)
-						pose->Select(show);
-
-					Invalidate(pose->CalcRect(this));
-				}
-			}
-
-			if (pose->Location(this).y > bounds.bottom)
-				break;
-		}
-	}
-
-	// now set all other poses
-	int32 selectCount = CountSelected();
-	for (int32 index = 0; index < selectCount; index++) {
-		BPose* pose = fSelectionList->ItemAt(index);
-		if (pose->IsSelected() != show && !fShowSelectionWhenInactive)
-			pose->Select(show);
-	}
+	UpdateNonVisibleSelectionVisibility(show);
 
 	// finally update fRealPivotPose/fSelectionPivotPose
 	if (!show) {
