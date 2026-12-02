@@ -500,6 +500,10 @@ protected:
 		BRect* boundsPointer = 0, bool forceDraw = false);
 	void CreateIconModePose(BPose* pose, PoseInfo* poseInfo, BRect viewBounds,
 		bool forceDraw);
+	BPoint ComputeIconScaleOffset(uint32 lastIconSize, bool iconSizeChanged) const;
+	void UpdateChromeForModeChange(uint32 oldMode, uint32 newMode);
+	void RemapPosesToNewMode(PoseList& newPoseList, bool checkLocations,
+		bool iconSizeChanged, bool mapIcons, BPoint oldGrid, BPoint oldOffset);
 	void CreateVolumePose(BVolume*);
 
 	virtual void CreateRootPose();

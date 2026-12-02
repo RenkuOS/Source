@@ -3192,6 +3192,77 @@ BPoseView::ReadExtendedPoseInfo(Model* model)
 }
 
 
+BPoint
+BPoseView::ComputeIconScaleOffset(uint32 lastIconSize, bool iconSizeChanged) const
+{
+	// Try to lock the center of the pose view when scaling icons, but not
+	// if we are the desktop.
+	if (IsDesktopView() || !iconSizeChanged)
+		return BPoint(0, 0);
+
+	// definitely changing the icon size, so we will need to scroll
+	BRect bounds(Bounds());
+	BPoint center(bounds.LeftTop());
+	center.x += bounds.Width() / 2.0;
+	center.y += bounds.Height() / 2.0;
+	// convert the center into "unscaled icon placement" space
+	float oldScale = lastIconSize / 32.0;
+	BPoint unscaledCenter(center.x / oldScale, center.y / oldScale);
+	// get the new center in "scaled icon placement" place
+	float newScale = fViewState->IconSize() / 32.0f;
+	BPoint newCenter(unscaledCenter.x * newScale,
+		unscaledCenter.y * newScale);
+	return newCenter - center;
+}
+
+
+void
+BPoseView::UpdateChromeForModeChange(uint32 oldMode, uint32 newMode)
+{
+	// toggle view layout between listmode and non-listmode, if necessary
+	BContainerWindow* window = ContainerWindow();
+	if (oldMode == kListMode) {
+		if (IsTypeAheadFiltering())
+			ClearTypeAheadFiltering();
+
+		if (window != NULL)
+			window->HideAttributesMenu();
+
+		fTitleView->Hide();
+	} else if (newMode == kListMode) {
+		if (window != NULL)
+			window->ShowAttributesMenu();
+
+		fTitleView->Show();
+	}
+}
+
+
+void
+BPoseView::RemapPosesToNewMode(PoseList& newPoseList, bool checkLocations,
+	bool iconSizeChanged, bool mapIcons, BPoint oldGrid, BPoint oldOffset)
+{
+	int32 poseCount = fPoseList->CountItems();
+	for (int32 index = 0; index < poseCount; index++) {
+		BPose* pose = fPoseList->ItemAt(index);
+		if (pose->HasLocation() == false) {
+			newPoseList.AddItem(pose);
+		} else if (checkLocations && !IsValidLocation(pose)) {
+			// this icon has a location, but needs to be remapped, because
+			// it is going out of view for example
+			RemoveFromVSList(pose);
+			newPoseList.AddItem(pose);
+		} else if (iconSizeChanged) {
+			// The pose location is still changed in view coordinates,
+			// so it needs to be changed anyways!
+			pose->SetSaveLocation();
+		} else if (mapIcons) {
+			MapToNewIconMode(pose, oldGrid, oldOffset);
+		}
+	}
+}
+
+
 void
 BPoseView::SetViewMode(uint32 newMode)
 {
@@ -3214,42 +3285,10 @@ BPoseView::SetViewMode(uint32 newMode)
 
 	fViewState->SetViewMode(newMode);
 
-	// Try to lock the center of the pose view when scaling icons, but not
-	// if we are the desktop.
-	BPoint scaleOffset(0, 0);
 	bool iconSizeChanged = newMode == kIconMode && oldMode == kIconMode;
-	if (!IsDesktopView() && iconSizeChanged) {
-		// definitely changing the icon size, so we will need to scroll
-		BRect bounds(Bounds());
-		BPoint center(bounds.LeftTop());
-		center.x += bounds.Width() / 2.0;
-		center.y += bounds.Height() / 2.0;
-		// convert the center into "unscaled icon placement" space
-		float oldScale = lastIconSize / 32.0;
-		BPoint unscaledCenter(center.x / oldScale, center.y / oldScale);
-		// get the new center in "scaled icon placement" place
-		float newScale = fViewState->IconSize() / 32.0f;
-		BPoint newCenter(unscaledCenter.x * newScale,
-			unscaledCenter.y * newScale);
-		scaleOffset = newCenter - center;
-	}
+	BPoint scaleOffset = ComputeIconScaleOffset(lastIconSize, iconSizeChanged);
 
-	// toggle view layout between listmode and non-listmode, if necessary
-	BContainerWindow* window = ContainerWindow();
-	if (oldMode == kListMode) {
-		if (IsTypeAheadFiltering())
-			ClearTypeAheadFiltering();
-
-		if (window != NULL)
-			window->HideAttributesMenu();
-
-		fTitleView->Hide();
-	} else if (newMode == kListMode) {
-		if (window != NULL)
-			window->ShowAttributesMenu();
-
-		fTitleView->Show();
-	}
+	UpdateChromeForModeChange(oldMode, newMode);
 
 	CommitActivePose();
 	SetIconPoseHeight();
@@ -3274,24 +3313,8 @@ BPoseView::SetViewMode(uint32 newMode)
 	PoseList newPoseList(30);
 
 	if (newMode != kListMode) {
-		int32 poseCount = fPoseList->CountItems();
-		for (int32 index = 0; index < poseCount; index++) {
-			BPose* pose = fPoseList->ItemAt(index);
-			if (pose->HasLocation() == false) {
-				newPoseList.AddItem(pose);
-			} else if (checkLocations && !IsValidLocation(pose)) {
-				// this icon has a location, but needs to be remapped, because
-				// it is going out of view for example
-				RemoveFromVSList(pose);
-				newPoseList.AddItem(pose);
-			} else if (iconSizeChanged) {
-				// The pose location is still changed in view coordinates,
-				// so it needs to be changed anyways!
-				pose->SetSaveLocation();
-			} else if (mapIcons) {
-				MapToNewIconMode(pose, oldGrid, oldOffset);
-			}
-		}
+		RemapPosesToNewMode(newPoseList, checkLocations, iconSizeChanged,
+			mapIcons, oldGrid, oldOffset);
 	}
 
 	// invalidate before anything else to avoid flickering, especially when
