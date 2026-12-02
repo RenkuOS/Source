@@ -6,10 +6,11 @@
 
 
 // Firmware loader for Intel Bluetooth controllers with the secure boot
-// loader (hardware variants 0x0b and 0x0c). After power-on, these
-// controllers run a boot loader that accepts only a few vendor commands.
-// The host sends the operational firmware from an .sfi file, boots it,
-// and then sends the device configuration from a .ddc file.
+// loader that report their version in the legacy format: hardware variants
+// 0x0b and 0x0c (8260, 8265) and 0x11 to 0x14 (9260, 9560, AX200, AX201).
+// After power-on, these controllers run a boot loader that accepts only a
+// few vendor commands. The host sends the operational firmware from an .sfi
+// file, boots it, and then sends the device configuration from a .ddc file.
 
 
 #include "h2intel.h"
@@ -36,6 +37,7 @@
 #define INTEL_OP_READ_VERSION		0xfc05
 #define INTEL_OP_SECURE_SEND		0xfc09
 #define INTEL_OP_READ_BOOT_PARAMS	0xfc0d
+#define INTEL_OP_WRITE_BOOT_PARAMS	0xfc0e
 #define INTEL_OP_WRITE_DDC			0xfc8b
 
 #define INTEL_EVENT_VENDOR			0xff
@@ -149,6 +151,7 @@ struct intel_loader {
 
 static const uint16 kIntelDevices[] = {
 	0x0a2b,		// Wireless 8260 and 8265
+	0x0026,		// Wi-Fi 6 AX201
 };
 
 
@@ -490,6 +493,58 @@ read_firmware_file(const char* name, uint8** _data, size_t* _size)
 }
 
 
+static bool
+supported_variant(uint8 variant)
+{
+	return variant == 0x0b || variant == 0x0c
+		|| (variant >= 0x11 && variant <= 0x14);
+}
+
+
+// The 0x0b and 0x0c files are named after the device revision from the
+// boot parameters. The later variants have one file for each combination
+// of CNVi and radio, named after the hardware and firmware revisions.
+static void
+firmware_name(char* name, size_t size, const intel_version& version,
+	const intel_boot_params& params, const char* suffix)
+{
+	if (version.hw_variant == 0x0b || version.hw_variant == 0x0c) {
+		snprintf(name, size, "ibt-%u-%u.%s", version.hw_variant,
+			B_LENDIAN_TO_HOST_INT16(params.dev_revid), suffix);
+	} else {
+		snprintf(name, size, "ibt-%u-%u-%u.%s", version.hw_variant,
+			version.hw_revision, version.fw_revision, suffix);
+	}
+}
+
+
+// From hardware variant 0x11 on, the boot address differs for each
+// product. The firmware file carries it in its Write Boot Params command,
+// a little endian 32 bit address followed by the firmware build number,
+// week and year.
+static uint32
+firmware_boot_address(const uint8* data, size_t size)
+{
+	size_t offset = SFI_HEADER_LENGTH;
+	while (offset + 3 <= size) {
+		uint16 opcode = data[offset] | (data[offset + 1] << 8);
+		uint8 length = data[offset + 2];
+		if (offset + 3 + length > size)
+			break;
+
+		if (opcode == INTEL_OP_WRITE_BOOT_PARAMS && length >= 4) {
+			const uint8* params = data + offset + 3;
+			return params[0] | (params[1] << 8) | (params[2] << 16)
+				| ((uint32)params[3] << 24);
+		}
+
+		offset += 3 + length;
+	}
+
+	return 0;
+}
+
+
 static status_t
 download_firmware(intel_loader* loader, const uint8* data, size_t size)
 {
@@ -593,8 +648,13 @@ setup_controller(intel_loader* loader)
 	if (status != B_OK)
 		return status;
 
+	ERROR("intel: hardware platform 0x%02x variant 0x%02x revision %u, "
+		"firmware variant 0x%02x revision %u\n", version.hw_platform,
+		version.hw_variant, version.hw_revision, version.fw_variant,
+		version.fw_revision);
+
 	if (version.hw_platform != INTEL_HW_PLATFORM
-		|| (version.hw_variant != 0x0b && version.hw_variant != 0x0c)) {
+		|| !supported_variant(version.hw_variant)) {
 		ERROR("intel: hardware platform 0x%02x variant 0x%02x not "
 			"supported\n", version.hw_platform, version.hw_variant);
 		return B_NOT_SUPPORTED;
@@ -631,8 +691,7 @@ setup_controller(intel_loader* loader)
 	}
 
 	char name[32];
-	snprintf(name, sizeof(name), "ibt-%u-%u.sfi", version.hw_variant,
-		B_LENDIAN_TO_HOST_INT16(params.dev_revid));
+	firmware_name(name, sizeof(name), version, params, "sfi");
 
 	uint8* firmware;
 	size_t size;
@@ -644,7 +703,14 @@ setup_controller(intel_loader* loader)
 		return B_BAD_DATA;
 	}
 
-	ERROR("intel: loading %s\n", name);
+	// The 0x0b and 0x0c variants boot from address 0, and their files do
+	// not say otherwise.
+	uint32 bootAddress = 0;
+	if (version.hw_variant != 0x0b && version.hw_variant != 0x0c)
+		bootAddress = firmware_boot_address(firmware, size);
+
+	ERROR("intel: loading %s, boot address 0x%08" B_PRIx32 "\n", name,
+		bootAddress);
 	bigtime_t start = system_time();
 	loader->downloadResult = -1;
 	status = download_firmware(loader, firmware, size);
@@ -663,10 +729,10 @@ setup_controller(intel_loader* loader)
 	ERROR("intel: firmware downloaded in %" B_PRIdBIGTIME " ms\n",
 		(system_time() - start) / 1000);
 
-	// For these hardware variants the boot address is 0. The controller
-	// sends no Command Complete event for the reset, only the bootup
-	// event from the new firmware.
-	intel_reset reset = { 0x00, 0x01, 0x00, 0x01, 0 };
+	// The controller sends no Command Complete event for the reset, only
+	// the bootup event from the new firmware.
+	intel_reset reset = { 0x00, 0x01, 0x00, 0x01,
+		B_HOST_TO_LENDIAN_INT32(bootAddress) };
 	loader->booted = false;
 	status = send_command(loader, INTEL_OP_RESET, &reset, sizeof(reset),
 		false);
@@ -678,8 +744,7 @@ setup_controller(intel_loader* loader)
 	}
 
 	// The controller works without the DDC settings, so this cannot fail.
-	snprintf(name, sizeof(name), "ibt-%u-%u.ddc", version.hw_variant,
-		B_LENDIAN_TO_HOST_INT16(params.dev_revid));
+	firmware_name(name, sizeof(name), version, params, "ddc");
 	write_ddc(loader, name);
 
 	status = read_version(loader, &version);
