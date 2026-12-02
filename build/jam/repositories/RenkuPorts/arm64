@@ -10,8 +10,8 @@ RemotePackageRepository RenkuPorts
 	# primary architecture (arm64)
 	glu-9.0.0-8
 	glu_devel-9.0.0-8
-	haikuwebkit-1.10.0-5
-	haikuwebkit_devel-1.10.0-5
+	haikuwebkit-1.10.0-6
+	haikuwebkit_devel-1.10.0-6
 	libexecinfo-1.1-6
 	libgpg_error-1.61-2
 	llvm12_libs-12.0.1-8
@@ -23,4 +23,7 @@ RemotePackageRepository RenkuPorts
 	# source packages
 	:
 	# debuginfo packages
+	:
+	# URL layout
+	plain
 	;
