@@ -683,6 +683,27 @@ protected:
 		const BMessage* dragMessage);
 	static void CollectSelectionMimeTypes(BContainerWindow* srcWindow,
 		BStringList* mimeTypeList);
+	static bool HandlePromisedCopyMoveDrop(BMessage* message, Model* targetModel,
+		BPose* targetPose, BPoseView* poseView, BView* view, BDirectory* targetDirectory,
+		BPoint dropPoint, uint32 buttons, bool canCopy);
+	static bool HandleForeignPromisedDrop(BMessage* message, Model* targetModel,
+		BPose* targetPose, BPoseView* poseView, BView* view, BDirectory* targetDirectory,
+		BPoint dropPoint, uint32 buttons, bool& accepted, bool& canCopy, bool& canMove,
+		bool& canLink);
+	static BList* CreateForeignDropPointList(BPoseView* poseView, BPoint dropPoint,
+		int32 count);
+	static bool HandleForeignRefsDrop(BMessage* message, Model* targetModel,
+		BPose* targetPose, BPoseView* poseView, BContainerWindow* window,
+		BPoint dropPoint, uint32 buttons, bool canCopy, bool canMove, bool canLink);
+	static bool HandleForeignTextDrop(BMessage* message, Model* targetModel,
+		BPose* targetPose, BPoseView* poseView, BDirectory* targetDirectory,
+		BPoint dropPoint);
+	static bool HandleForeignBitmapDrop(BMessage* message, Model* targetModel,
+		BPose* targetPose, BPoseView* poseView, BDirectory* targetDirectory,
+		BPoint dropPoint);
+	static bool HandleForeignDrop(BMessage* message, Model* targetModel,
+		BPose* targetPose, BPoseView* poseView, BView* view, BContainerWindow* window,
+		BPoint dropPoint, uint32 buttons);
 	static bool CanTrashForeignDrag(const Model*);
 	static bool CanCopyOrMoveForeignDrag(const Model*, const BMessage*);
 	static bool DragSelectionContains(const BPose* target, const BMessage* dragMessage);
