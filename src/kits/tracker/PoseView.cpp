@@ -57,6 +57,7 @@ All rights reserved.
 #include <fs_attr.h>
 #include <fs_info.h>
 #include <List.h>
+#include <Message.h>
 #include <Locale.h>
 #include <LongAndDragTrackingFilter.h>
 #include <MenuItem.h>
@@ -1115,8 +1116,8 @@ BPoseView::GetLayoutInfo(uint32 mode, BPoint* grid, BPoint* offset) const
 
 		case kIconMode:
 		{
-			const float gridOffset = ceilf(IconSizeInt() * 0.875f),
-				offsetValue = ceilf(IconSizeInt() * 0.625f);
+			const float gridOffset = ceilf(IconSizeInt() * 0.875f);
+			const float offsetValue = ceilf(IconSizeInt() * 0.625f);
 			grid->Set(IconSizeInt() + gridOffset, IconSizeInt() + gridOffset);
 			offset->Set(offsetValue, offsetValue);
 			break;
@@ -1139,7 +1140,8 @@ BPoseView::ScrollView(int32 type)
 	if (fVScrollBar == NULL)
 		return;
 
-	float max, min;
+	float max;
+	float min;
 	fVScrollBar->GetSteps(&min, &max);
 
 	switch (type) {
@@ -3478,7 +3480,8 @@ BPoseView::NewFileFromTemplate(const BMessage* message)
 	Model* targetModel = TargetModel();
 	ThrowOnAssert(targetModel != NULL);
 
-	entry_ref fileRef, templateRef;
+	entry_ref fileRef;
+	entry_ref templateRef;
 	node_ref destNodeRef;
 
 	BDirectory destDir(targetModel->NodeRef());
@@ -3508,7 +3511,8 @@ BPoseView::NewFileFromTemplate(const BMessage* message)
 
 		// copy the data from the template file
 		char buffer[1024];
-		ssize_t readResult, writeResult;
+		ssize_t readResult;
+		ssize_t writeResult;
 		do {
 			readResult = templateFile.Read(buffer, 1024);
 			if (readResult > 0) {
@@ -4132,7 +4136,8 @@ BPoseView::ScrollIntoView(BRect poseRect)
 	if (IsDesktopView())
 		return;
 
-	BPoint oldPos = Bounds().LeftTop(), newPos = oldPos;
+	BPoint oldPos = Bounds().LeftTop();
+	BPoint newPos = oldPos;
 
 	// In list mode, only scroll vertically
 	if (ViewMode() != kListMode) {
@@ -7833,19 +7838,23 @@ BPoseView::MakeDragBitmap(BRect dragRect, BPoint where, int32 poseIndex, BPoint&
 	bool fade = false;
 	if (inner.left > dragRect.left) {
 		inner.left = std::max(inner.left - fadeWidth, dragRect.left);
-		fade = fadeLeft = true;
+		fadeLeft = true;
+		fade = true;
 	}
 	if (inner.right < dragRect.right) {
 		inner.right = std::min(inner.right + fadeWidth, dragRect.right);
-		fade = fadeRight = true;
+		fadeRight = true;
+		fade = true;
 	}
 	if (inner.top > dragRect.top) {
 		inner.top = std::max(inner.top - fadeWidth, dragRect.top);
-		fade = fadeTop = true;
+		fadeTop = true;
+		fade = true;
 	}
 	if (inner.bottom < dragRect.bottom) {
 		inner.bottom = std::min(inner.bottom + fadeWidth, dragRect.bottom);
-		fade = fadeBottom = true;
+		fadeBottom = true;
+		fade = true;
 	}
 
 	// set the offset for the dragged bitmap (for the BView::DragMessage() call)
@@ -9389,6 +9398,8 @@ BPoseView::DrawViewCommon(const BRect& updateRect)
 		if (startIndex < 0)
 			startIndex = 0;
 
+		// zebra striping: rows alternate between the normal background
+		// and a slightly tinted variant, like the macOS Finder list view
 		BPoint location(0, startIndex * fListElemHeight);
 		for (int32 index = startIndex; index < poseCount; index++) {
 			pose = poseList->ItemAt(index);
@@ -9396,8 +9407,27 @@ BPoseView::DrawViewCommon(const BRect& updateRect)
 				break;
 
 			poseRect = pose->CalcRect(location, this, false);
-			if (updateRect.Intersects(poseRect))
-				pose->Draw(poseRect, updateRect, this, true);
+			if (updateRect.Intersects(poseRect)) {
+				if (!IsDesktopView() && (index % 2 != 0)) {
+					// paint the zebra stripe under the row; the pose draws
+					// its text with the low color over most of the row,
+					// so the stripe is applied after drawing instead
+					pose->Draw(poseRect, updateRect, this, true);
+					BRect rowRect(poseRect);
+					rowRect.right = Bounds().right;
+					PushState();
+					SetDrawingMode(B_OP_ALPHA);
+					SetBlendingMode(B_CONSTANT_ALPHA, B_ALPHA_COMPOSITE);
+					// translucent black: imperceptible over dark text,
+					// subtly darkens the light row background
+					rgb_color stripe = make_color(0, 0, 0, 18);
+					SetHighColor(stripe);
+					FillRect(rowRect & updateRect, B_SOLID_HIGH);
+					PopState();
+				} else {
+					pose->Draw(poseRect, updateRect, this, true);
+				}
+			}
 
 			location.y += fListElemHeight;
 			if (location.y >= updateRect.bottom)
