@@ -766,8 +766,6 @@ BPoseView::StringWidth(const char* str, int32 len) const
 void
 BPoseView::SavePoseLocations(BRect* frameIfDesktop)
 {
-	PoseInfo poseInfo;
-
 	if (!fSavePoseLocations)
 		return;
 
@@ -793,97 +791,109 @@ BPoseView::SavePoseLocations(BRect* frameIfDesktop)
 	int32 poseCount = fPoseList->CountItems();
 	for (int32 index = 0; index < poseCount; index++) {
 		BPose* pose = fPoseList->ItemAt(index);
-		if (pose->NeedsSaveLocation() && pose->HasLocation()) {
-			Model* model = pose->TargetModel();
-			poseInfo.fInvisible = false;
+		if (pose->NeedsSaveLocation() && pose->HasLocation())
+			SaveOnePoseLocation(pose, targetModel, isDesktop, frameIfDesktop);
+	}
+}
 
-			// Root and Trash pose are on the Desktop
-			if (model->IsRoot() || (model->IsTrash() && isDesktop))
-				poseInfo.fInitedDirectory = targetModel->NodeRef()->node;
-			else
-				poseInfo.fInitedDirectory = model->EntryRef()->directory;
 
-			// Trash pose should be invisible except on the Desktop
-			if (model->IsTrash() && !IsVolumesRoot())
-				poseInfo.fInvisible = true;
+// writes the position attributes of a single pose; extracted from
+// SavePoseLocations(), whose loop body mixed desktop special-casing,
+// extended pose info management and attribute serialization in one
+// deeply nested block
+void
+BPoseView::SaveOnePoseLocation(BPose* pose, Model* targetModel, bool isDesktop,
+	BRect* frameIfDesktop)
+{
+	PoseInfo poseInfo;
+	Model* model = pose->TargetModel();
+	poseInfo.fInvisible = false;
 
-			poseInfo.fLocation = pose->Location(this);
+	// Root and Trash pose are on the Desktop
+	if (model->IsRoot() || (model->IsTrash() && isDesktop))
+		poseInfo.fInitedDirectory = targetModel->NodeRef()->node;
+	else
+		poseInfo.fInitedDirectory = model->EntryRef()->directory;
 
-			ExtendedPoseInfo* extendedPoseInfo = NULL;
-			size_t extendedPoseInfoSize = 0;
-			ModelNodeLazyOpener opener(model, true);
+	// Trash pose should be invisible except on the Desktop
+	if (model->IsTrash() && !IsVolumesRoot())
+		poseInfo.fInvisible = true;
 
-			if (isDesktop) {
-				opener.OpenNode(true);
-				// if saving desktop icons, save an extended pose info too
-				extendedPoseInfo = ReadExtendedPoseInfo(model);
-					// read the pre-existing one
+	poseInfo.fLocation = pose->Location(this);
 
-				if (!extendedPoseInfo) {
-					// don't have one yet, allocate one
-					size_t size = ExtendedPoseInfo::Size(1);
-					extendedPoseInfo = (ExtendedPoseInfo*) new char[size];
+	ExtendedPoseInfo* extendedPoseInfo = NULL;
+	size_t extendedPoseInfoSize = 0;
+	ModelNodeLazyOpener opener(model, true);
 
-					memset((void*)extendedPoseInfo, 0, size);
-					extendedPoseInfo->fWorkspaces = 0xffffffff;
-					extendedPoseInfo->fInvisible = false;
-					extendedPoseInfo->fShowFromBootOnly = false;
-					extendedPoseInfo->fNumFrames = 0;
-				}
-				ASSERT(extendedPoseInfo != NULL);
+	if (isDesktop) {
+		opener.OpenNode(true);
+		// if saving desktop icons, save an extended pose info too
+		extendedPoseInfo = ReadExtendedPoseInfo(model);
+			// read the pre-existing one
 
-				extendedPoseInfo->SetLocationForFrame(pose->Location(this),
-					*frameIfDesktop);
-				extendedPoseInfoSize = extendedPoseInfo->Size();
+		if (!extendedPoseInfo) {
+			// don't have one yet, allocate one
+			size_t size = ExtendedPoseInfo::Size(1);
+			extendedPoseInfo = (ExtendedPoseInfo*) new char[size];
+
+			memset((void*)extendedPoseInfo, 0, size);
+			extendedPoseInfo->fWorkspaces = 0xffffffff;
+			extendedPoseInfo->fInvisible = false;
+			extendedPoseInfo->fShowFromBootOnly = false;
+			extendedPoseInfo->fNumFrames = 0;
+		}
+		ASSERT(extendedPoseInfo != NULL);
+
+		extendedPoseInfo->SetLocationForFrame(pose->Location(this),
+			*frameIfDesktop);
+		extendedPoseInfoSize = extendedPoseInfo->Size();
+	}
+
+	if (model->InitCheck() != B_OK) {
+		delete[] (char*)extendedPoseInfo;
+		return;
+	}
+
+	ASSERT(model != NULL);
+	ASSERT(model->InitCheck() == B_OK);
+	// special handling for "root" disks icon
+	// and Trash pose on Desktop directory
+	if (model->IsRoot() || (model->IsTrash() && isDesktop)) {
+		BDirectory deskDir;
+		if (FSGetDeskDir(&deskDir) == B_OK) {
+			const char* poseInfoAttr = model->IsTrash()
+				? kAttrTrashPoseInfo : kAttrDisksPoseInfo;
+			const char* poseInfoAttrForeign = model->IsTrash()
+				? kAttrTrashPoseInfoForeign : kAttrDisksPoseInfoForeign;
+			if (deskDir.WriteAttr(poseInfoAttr, B_RAW_TYPE, 0,
+				&poseInfo, sizeof(poseInfo)) == sizeof(poseInfo)) {
+				// nuke opposite endianness
+				deskDir.RemoveAttr(poseInfoAttrForeign);
 			}
 
-			if (model->InitCheck() != B_OK) {
-				delete[] (char*)extendedPoseInfo;
-				continue;
+			if (isDesktop && !model->IsTrash()
+				&& deskDir.WriteAttr(kAttrExtendedDisksPoseInfo, B_RAW_TYPE, 0,
+						extendedPoseInfo, extendedPoseInfoSize)
+					== (ssize_t)extendedPoseInfoSize) {
+				// nuke opposite endianness
+				deskDir.RemoveAttr(kAttrExtendedDisksPoseInfoForeign);
 			}
+		}
+	} else {
+		model->WriteAttrKillForeign(kAttrPoseInfo,
+			kAttrPoseInfoForeign, B_RAW_TYPE, 0, &poseInfo,
+			sizeof(poseInfo));
 
-			ASSERT(model != NULL);
-			ASSERT(model->InitCheck() == B_OK);
-			// special handling for "root" disks icon
-			// and Trash pose on Desktop directory
-			if (model->IsRoot() || (model->IsTrash() && isDesktop)) {
-				BDirectory deskDir;
-				if (FSGetDeskDir(&deskDir) == B_OK) {
-					const char* poseInfoAttr = model->IsTrash()
-						? kAttrTrashPoseInfo : kAttrDisksPoseInfo;
-					const char* poseInfoAttrForeign = model->IsTrash()
-						? kAttrTrashPoseInfoForeign : kAttrDisksPoseInfoForeign;
-					if (deskDir.WriteAttr(poseInfoAttr, B_RAW_TYPE, 0,
-						&poseInfo, sizeof(poseInfo)) == sizeof(poseInfo)) {
-						// nuke opposite endianness
-						deskDir.RemoveAttr(poseInfoAttrForeign);
-					}
-
-					if (isDesktop && !model->IsTrash()
-						&& deskDir.WriteAttr(kAttrExtendedDisksPoseInfo, B_RAW_TYPE, 0,
-								extendedPoseInfo, extendedPoseInfoSize)
-							== (ssize_t)extendedPoseInfoSize) {
-						// nuke opposite endianness
-						deskDir.RemoveAttr(kAttrExtendedDisksPoseInfoForeign);
-					}
-				}
-			} else {
-				model->WriteAttrKillForeign(kAttrPoseInfo,
-					kAttrPoseInfoForeign, B_RAW_TYPE, 0, &poseInfo,
-					sizeof(poseInfo));
-
-				if (isDesktop) {
-					model->WriteAttrKillForeign(kAttrExtendedPoseInfo,
-						kAttrExtendedPoseInfoForeign,
-						B_RAW_TYPE, 0, extendedPoseInfo,
-						extendedPoseInfoSize);
-				}
-			}
-
-			delete[] (char*)extendedPoseInfo;
-				// TODO: fix up this mess
+		if (isDesktop) {
+			model->WriteAttrKillForeign(kAttrExtendedPoseInfo,
+				kAttrExtendedPoseInfoForeign,
+				B_RAW_TYPE, 0, extendedPoseInfo,
+				extendedPoseInfoSize);
 		}
 	}
+
+	delete[] (char*)extendedPoseInfo;
+		// TODO: fix up this mess
 }
 
 
