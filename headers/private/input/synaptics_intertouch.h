@@ -7,6 +7,8 @@
 #define _SYNAPTICS_INTERTOUCH_H
 
 
+#include <ACPI.h>
+#include <driver_settings.h>
 #include <SupportDefs.h>
 
 
@@ -22,14 +24,22 @@
 	the PS/2 driver takes the pad back. It also takes it back when no answer
 	comes in time.
 
-	Both drivers only do this when "intertouch true" is set in the driver
-	settings file of the RMI4 driver,
-	~/config/settings/kernel/drivers/rmi4_smbus.
+	This is done for the touchpads in kSynapticsInterTouchPnpIds, unless
+	"intertouch false" is set in the driver settings file of the RMI4 driver,
+	~/config/settings/kernel/drivers/rmi4_smbus. "intertouch true" there
+	tries it for any InterTouch touchpad.
 */
 
 
 #define SYNAPTICS_INTERTOUCH_SETTINGS		"rmi4_smbus"
 #define SYNAPTICS_INTERTOUCH_PARAMETER		"intertouch"
+
+// The ACPI IDs of the PS/2 touchpads whose SMBus side is known to work
+// with the RMI4 driver.
+static const char* const kSynapticsInterTouchPnpIds[] = {
+	"LEN2050",	// ThinkPad X270 (TM3075-008)
+	NULL
+};
 
 #define SYNAPTICS_INTERTOUCH_HAND_OFF_PORT	"synaptics intertouch hand-off"
 #define SYNAPTICS_INTERTOUCH_REPLY_PORT		"synaptics intertouch reply"
@@ -50,6 +60,37 @@ typedef struct {
 	uint32	flags;
 	uint8	continued_capabilities[3];	// query 0x0C, for the log
 } synaptics_intertouch_info;
+
+
+/*!	Returns the ID from kSynapticsInterTouchPnpIds that ACPI lists, or NULL.
+*/
+static inline const char*
+synaptics_intertouch_known_pad(acpi_module_info* acpi)
+{
+	char path[128];
+	for (int i = 0; kSynapticsInterTouchPnpIds[i] != NULL; i++) {
+		if (acpi->get_device(kSynapticsInterTouchPnpIds[i], 0, path,
+				sizeof(path)) == B_OK)
+			return kSynapticsInterTouchPnpIds[i];
+	}
+	return NULL;
+}
+
+
+/*!	Returns whether InterTouch is to be used: as set in the driver settings,
+	or \a byDefault if they do not say.
+*/
+static inline bool
+synaptics_intertouch_wanted(bool byDefault)
+{
+	void* settings = load_driver_settings(SYNAPTICS_INTERTOUCH_SETTINGS);
+	if (settings == NULL)
+		return byDefault;
+	bool wanted = get_driver_boolean_parameter(settings,
+		SYNAPTICS_INTERTOUCH_PARAMETER, byDefault, true);
+	unload_driver_settings(settings);
+	return wanted;
+}
 
 
 #endif	// _SYNAPTICS_INTERTOUCH_H
