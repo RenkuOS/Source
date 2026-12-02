@@ -72,6 +72,11 @@ static const bigtime_t kCommandTimeout = 2000000;
 static const bigtime_t kDownloadTimeout = 5000000;
 static const bigtime_t kBootTimeout = 5000000;
 
+// A controller reset into its boot loader leaves the bus and comes back,
+// and the driver tries the download again when the stack opens it. Stop
+// after a few failed attempts in a row.
+static const int32 kMaxRecoveryResets = 3;
+
 
 struct intel_version {
 	uint8	status;
@@ -609,6 +614,71 @@ wait_for_vendor_event(intel_loader* loader, bool booting,
 }
 
 
+// After a failed download or boot, the controller may not accept another
+// download until it restarts its boot loader. The hard reset makes it
+// leave the bus and enumerate again, as Linux does it. The controller
+// holds the USB reset lines for up to 150 ms.
+// Counts the recovery resets in a row. The kernel unloads the driver when
+// the controller leaves the bus and nothing has it open, so the count is
+// kept in a small kernel area that outlives the driver. It is created by
+// the first reset.
+static int32*
+recovery_resets(bool create)
+{
+	static const char* kAreaName = "h2generic intel recovery resets";
+
+	void* address;
+	area_id area = find_area(kAreaName);
+	if (area >= 0) {
+		// Only trust an area of the kernel: user teams can name theirs
+		// the same.
+		area_info info;
+		if (get_area_info(area, &info) != B_OK || info.team != B_SYSTEM_TEAM)
+			return NULL;
+		return (int32*)info.address;
+	}
+	if (!create)
+		return NULL;
+
+	area = create_area(kAreaName, &address, B_ANY_KERNEL_ADDRESS, B_PAGE_SIZE,
+		B_FULL_LOCK, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+	if (area < 0)
+		return NULL;
+
+	memset(address, 0, B_PAGE_SIZE);
+	return (int32*)address;
+}
+
+
+// Returns false only when the controller was not reset because of too
+// many failures in a row. A controller that got the reset can leave the
+// bus before it answers, so a failed request does not mean that it was
+// not reset.
+static bool
+reset_to_bootloader(intel_loader* loader)
+{
+	int32* count = recovery_resets(true);
+	if (count == NULL || atomic_add(count, 1) >= kMaxRecoveryResets) {
+		ERROR("intel: firmware setup failed %" B_PRId32 " times in a row, "
+			"not resetting the controller again\n", kMaxRecoveryResets);
+		return false;
+	}
+
+	intel_reset reset = { 0x01, 0x01, 0x01, 0x00, 0 };
+	status_t status = send_command(loader, INTEL_OP_RESET, &reset,
+		sizeof(reset), false);
+	if (status != B_OK)
+		ERROR("intel: reset to the boot loader: %s\n", strerror(status));
+	else {
+		ERROR("intel: controller reset to its boot loader to retry the "
+			"download\n");
+	}
+
+	snooze(150000);
+	return true;
+}
+
+
 static void
 write_ddc(intel_loader* loader, const char* name)
 {
@@ -718,6 +788,7 @@ setup_controller(intel_loader* loader)
 	free(firmware);
 	if (status != B_OK) {
 		ERROR("intel: firmware download failed: %s\n", strerror(status));
+		reset_to_bootloader(loader);
 		return status;
 	}
 
@@ -725,6 +796,7 @@ setup_controller(intel_loader* loader)
 	if (status != B_OK || loader->downloadResult != 0) {
 		ERROR("intel: firmware not accepted (%s, result %" B_PRId32 ")\n",
 			strerror(status), loader->downloadResult);
+		reset_to_bootloader(loader);
 		return status != B_OK ? status : B_IO_ERROR;
 	}
 	ERROR("intel: firmware downloaded in %" B_PRIdBIGTIME " ms\n",
@@ -741,6 +813,7 @@ setup_controller(intel_loader* loader)
 		status = wait_for_vendor_event(loader, true, kBootTimeout);
 	if (status != B_OK) {
 		ERROR("intel: firmware did not boot: %s\n", strerror(status));
+		reset_to_bootloader(loader);
 		return status;
 	}
 
@@ -809,8 +882,12 @@ intel_load_firmware(bt_usb_dev* bdev)
 		status = start_rx(loader);
 	if (status == B_OK)
 		status = setup_controller(loader);
-	if (status == B_OK)
+	if (status == B_OK) {
+		int32* count = recovery_resets(false);
+		if (count != NULL)
+			atomic_set(count, 0);
 		set_event_mask(loader);
+	}
 
 	stop_rx(loader);
 
