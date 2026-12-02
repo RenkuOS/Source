@@ -9000,61 +9000,69 @@ BPoseView::IdentifySelection(bool force)
 
 
 void
+BPoseView::ClearVisiblePoseSelection()
+{
+	const PoseList* poseList = CurrentPoseList();
+	const int32 poseCount = poseList->CountItems();
+
+	if (CountSelected() == 0)
+		return;
+
+	// scan all visible poses first
+	BRect bounds(Bounds());
+
+	if (ViewMode() == kListMode) {
+		int32 startIndex = (int32)(bounds.top / fListElemHeight);
+		BPoint loc(0, startIndex * fListElemHeight);
+
+		const PoseList* poseList = CurrentPoseList();
+		int32 poseCount = poseList->CountItems();
+		for (int32 index = startIndex; index < poseCount; index++) {
+			BPose* pose = poseList->ItemAt(index);
+			if (pose->IsSelected()) {
+				pose->Select(false);
+				Invalidate(pose->CalcRect(loc, this, false));
+			}
+
+			loc.y += fListElemHeight;
+			if (loc.y > bounds.bottom)
+				break;
+		}
+	} else {
+		const int32 startIndex
+			= FirstIndexAtOrBelow((int32)(bounds.top - IconPoseHeight()), true);
+
+		for (int32 index = startIndex; index < poseCount; index++) {
+			BPose* pose = poseList->ItemAt(index);
+			if (pose != NULL) {
+				if (pose->IsSelected()) {
+					pose->Select(false);
+					Invalidate(pose->CalcRect(this));
+				}
+
+				if (pose->Location(this).y > bounds.bottom)
+					break;
+			}
+		}
+	}
+
+	// clear selection state in all poses
+	int32 selectCount = CountSelected();
+	for (int32 index = 0; index < selectCount; index++)
+		fSelectionList->ItemAt(index)->Select(false);
+
+	fSelectionList->MakeEmpty();
+}
+
+
+void
 BPoseView::ClearSelection()
 {
 	CommitActivePose();
 	fSelectionPivotPose = NULL;
 	fRealPivotPose = NULL;
 
-	const PoseList* poseList = CurrentPoseList();
-	const int32 poseCount = poseList->CountItems();
-
-	if (CountSelected() > 0) {
-		// scan all visible poses first
-		BRect bounds(Bounds());
-
-		if (ViewMode() == kListMode) {
-			int32 startIndex = (int32)(bounds.top / fListElemHeight);
-			BPoint loc(0, startIndex * fListElemHeight);
-
-			const PoseList* poseList = CurrentPoseList();
-			int32 poseCount = poseList->CountItems();
-			for (int32 index = startIndex; index < poseCount; index++) {
-				BPose* pose = poseList->ItemAt(index);
-				if (pose->IsSelected()) {
-					pose->Select(false);
-					Invalidate(pose->CalcRect(loc, this, false));
-				}
-
-				loc.y += fListElemHeight;
-				if (loc.y > bounds.bottom)
-					break;
-			}
-		} else {
-			const int32 startIndex
-				= FirstIndexAtOrBelow((int32)(bounds.top - IconPoseHeight()), true);
-
-			for (int32 index = startIndex; index < poseCount; index++) {
-				BPose* pose = poseList->ItemAt(index);
-				if (pose != NULL) {
-					if (pose->IsSelected()) {
-						pose->Select(false);
-						Invalidate(pose->CalcRect(this));
-					}
-
-					if (pose->Location(this).y > bounds.bottom)
-						break;
-				}
-			}
-		}
-
-		// clear selection state in all poses
-		int32 selectCount = CountSelected();
-		for (int32 index = 0; index < selectCount; index++)
-			fSelectionList->ItemAt(index)->Select(false);
-
-		fSelectionList->MakeEmpty();
-	}
+	ClearVisiblePoseSelection();
 
 	fMimeTypesInSelectionCache.MakeEmpty();
 }

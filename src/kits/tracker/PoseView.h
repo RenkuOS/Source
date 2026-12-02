@@ -519,6 +519,7 @@ protected:
 		BPoint dragStart, bool forceCopy, bool pinToGrid);
 	static bool CanMoveToDestination(Model* destFolder, bool forceCopy, bool createLink,
 		bool destIsTrash);
+	void ClearVisiblePoseSelection();
 	void CreateVolumePose(BVolume*);
 
 	virtual void CreateRootPose();
