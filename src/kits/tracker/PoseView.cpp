@@ -2293,6 +2293,70 @@ BPoseView::UpdateCount()
 
 
 void
+BPoseView::AddSelectionToClipboard(uint32 mode, bool clearClipboard)
+{
+	Model* targetModel = TargetModel();
+	if (targetModel != NULL) {
+		FSClipboardAddPoses(targetModel->NodeRef(), fSelectionList, mode,
+			clearClipboard);
+	}
+}
+
+
+void
+BPoseView::PasteAttributesFromClipboard()
+{
+	if (!be_clipboard->Lock())
+		return;
+
+	BMessage* data = be_clipboard->Data();
+	if (data != NULL) {
+		// find the attributes in the clipboard
+		const void* buffer;
+		ssize_t size;
+		if (data->FindData("application/tracker-columns",
+				B_MIME_TYPE, &buffer, &size) == B_OK) {
+			BMessage state;
+			if (state.Unflatten((const char*)buffer) == B_OK) {
+				// remove all current columns (one always stays)
+				BColumn* old;
+				while ((old = ColumnAt(0)) != NULL) {
+					if (!RemoveColumn(old, false))
+						break;
+				}
+
+				// add new columns
+				for (int32 index = 0; ; index++) {
+					BColumn* column
+						= BColumn::InstantiateFromMessage(state, index);
+					if (column == NULL)
+						break;
+
+					AddColumn(column);
+				}
+
+				// remove the last old one
+				RemoveColumn(old, false);
+
+				// set sorting mode
+				BViewState* viewState
+					= BViewState::InstantiateFromMessage(state);
+				if (viewState != NULL) {
+					SetPrimarySort(viewState->PrimarySort());
+					SetSecondarySort(viewState->SecondarySort());
+					SetReverseSort(viewState->ReverseSort());
+
+					SortPoses();
+					Invalidate();
+				}
+			}
+		}
+	}
+	be_clipboard->Unlock();
+}
+
+
+void
 BPoseView::MessageReceived(BMessage* message)
 {
 	if (message->WasDropped() && HandleMessageDropped(message))
@@ -2413,44 +2477,20 @@ BPoseView::MessageReceived(BMessage* message)
 		}
 
 		case B_CUT:
-		{
-			Model* targetModel = TargetModel();
-			if (targetModel != NULL) {
-				FSClipboardAddPoses(targetModel->NodeRef(), fSelectionList,
-					kMoveSelectionTo, true);
-			}
+			AddSelectionToClipboard(kMoveSelectionTo, true);
 			break;
-		}
 
 		case kCutMoreSelectionToClipboard:
-		{
-			Model* targetModel = TargetModel();
-			if (targetModel != NULL) {
-				FSClipboardAddPoses(targetModel->NodeRef(), fSelectionList,
-					kMoveSelectionTo, false);
-			}
+			AddSelectionToClipboard(kMoveSelectionTo, false);
 			break;
-		}
 
 		case B_COPY:
-		{
-			Model* targetModel = TargetModel();
-			if (targetModel != NULL) {
-				FSClipboardAddPoses(targetModel->NodeRef(), fSelectionList,
-					kCopySelectionTo, true);
-			}
+			AddSelectionToClipboard(kCopySelectionTo, true);
 			break;
-		}
 
 		case kCopyMoreSelectionToClipboard:
-		{
-			Model* targetModel = TargetModel();
-			if (targetModel != NULL) {
-				FSClipboardAddPoses(targetModel->NodeRef(), fSelectionList,
-					kCopySelectionTo, false);
-			}
+			AddSelectionToClipboard(kCopySelectionTo, false);
 			break;
-		}
 
 		case B_PASTE:
 			FSClipboardPaste(TargetModel());
@@ -2625,53 +2665,7 @@ BPoseView::MessageReceived(BMessage* message)
 			break;
 
 		case kPasteAttributes:
-			if (be_clipboard->Lock()) {
-				BMessage* data = be_clipboard->Data();
-				if (data != NULL) {
-					// find the attributes in the clipboard
-					const void* buffer;
-					ssize_t size;
-					if (data->FindData("application/tracker-columns",
-							B_MIME_TYPE, &buffer, &size) == B_OK) {
-						BMessage state;
-						if (state.Unflatten((const char*)buffer) == B_OK) {
-							// remove all current columns (one always stays)
-							BColumn* old;
-							while ((old = ColumnAt(0)) != NULL) {
-								if (!RemoveColumn(old, false))
-									break;
-							}
-
-							// add new columns
-							for (int32 index = 0; ; index++) {
-								BColumn* column
-									= BColumn::InstantiateFromMessage(state,
-										index);
-								if (column == NULL)
-									break;
-
-								AddColumn(column);
-							}
-
-							// remove the last old one
-							RemoveColumn(old, false);
-
-							// set sorting mode
-							BViewState* viewState
-								= BViewState::InstantiateFromMessage(state);
-							if (viewState != NULL) {
-								SetPrimarySort(viewState->PrimarySort());
-								SetSecondarySort(viewState->SecondarySort());
-								SetReverseSort(viewState->ReverseSort());
-
-								SortPoses();
-								Invalidate();
-							}
-						}
-					}
-				}
-				be_clipboard->Unlock();
-			}
+			PasteAttributesFromClipboard();
 			break;
 
 		case kArrangeBy:

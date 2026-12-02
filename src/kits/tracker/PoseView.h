@@ -121,6 +121,8 @@ public:
 	virtual void SavePoseLocations(BRect* frameIfDesktop = NULL);
 	void SaveOnePoseLocation(BPose* pose, Model* targetModel,
 		bool isDesktop, BRect* frameIfDesktop);
+	void AddSelectionToClipboard(uint32 mode, bool clearClipboard);
+	void PasteAttributesFromClipboard();
 	void DisableSaveLocation();
 
 	virtual void SaveState(BMessage&) const;
