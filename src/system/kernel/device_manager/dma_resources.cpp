@@ -773,6 +773,18 @@ DMAResource::RecycleBuffer(DMABuffer* buffer)
 }
 
 
+/*!	How many DMA buffers and bounce buffers are not in use: for the I/O
+	scheduler's report when it cannot start anything.
+*/
+void
+DMAResource::GetFreeBufferCounts(uint32& buffers, uint32& bounceBuffers)
+{
+	MutexLocker _(fLock);
+	buffers = fDMABuffers.Count();
+	bounceBuffers = fBounceBuffers.Count();
+}
+
+
 bool
 DMAResource::_NeedsBoundsBuffers() const
 {
