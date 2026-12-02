@@ -2025,6 +2025,85 @@ BPoseView::AddPosesThreadValid(const entry_ref* ref) const
 
 
 void
+BPoseView::InsertPoseWithVisualShift(PoseList* list, BPose* pose, int32 poseIndex,
+	const BRect& poseBounds, const BRect& viewBounds, float& listViewScrollBy,
+	bool& addedItem, bool& needToDraw)
+{
+	// The new pose may need to be placed where another pose already
+	// is. This code creates some rects where we either need to
+	// slide some already drawn poses down, or at least update the
+	// rect where the new pose is.
+	BRect srcRect(Extent());
+	srcRect.top = poseBounds.top;
+	srcRect = srcRect & viewBounds;
+	BRect destRect(srcRect);
+	destRect.OffsetBy(0, fListElemHeight);
+
+	// special case the addition of a pose that scrolls
+	// the extent into the view for the first time:
+	if (destRect.bottom > viewBounds.top
+		&& destRect.top > destRect.bottom) {
+		// make destRect valid
+		destRect.top = viewBounds.top;
+	}
+
+	// TODO: As long as either srcRect or destRect are valid, this
+	// will always be true because srcRect is built from viewBounds.
+	// Many times they are not valid, but most of the time they are,
+	// and in a folder with a lot of contents this causes a lot of
+	// unnecessary drawing. Hence the optimization above. This all
+	// just needs to be rethought completely. Similar code is in
+	// BPoseView::InsertPoseAfter.
+	if (srcRect.Intersects(viewBounds)
+		|| destRect.Intersects(viewBounds)) {
+		// The visual area is affected by the insertion.
+		// If items have been added above the visual area,
+		// delay the scrolling. srcRect.bottom holds the
+		// current Extent(). So if the bottom is still above
+		// the viewBounds top, it means the view is scrolled
+		// to show the area below the items that have already
+		// been added.
+		if (srcRect.top == viewBounds.top
+			&& srcRect.bottom >= viewBounds.top
+			&& poseIndex != 0) {
+			// if new pose above current view bounds, cache up
+			// the draw and do it later
+			listViewScrollBy += fListElemHeight;
+			needToDraw = false;
+		} else {
+			FinishPendingScroll(listViewScrollBy, viewBounds);
+			list->AddItem(pose, poseIndex);
+
+			fMimeTypeListIsDirty = true;
+			addedItem = true;
+			if (srcRect.IsValid() && !_ZebraStripingActive()) {
+				// Slide the already drawn bits down.
+				// (not with zebra striping: the shift is one row high,
+				// so every copied row would show the wrong stripe)
+				CopyBits(srcRect, destRect);
+				// Shrink the srcRect down to the just the part that
+				// needs to be redrawn.
+				srcRect.bottom = destRect.top;
+				SynchronousUpdate(srcRect);
+			} else if (srcRect.IsValid()) {
+				// repaint everything below the insertion, across the
+				// full width so the stripes past the columns go too
+				BRect repaint(srcRect);
+				repaint.bottom = destRect.bottom;
+				repaint.right = Bounds().right;
+				SynchronousUpdate(repaint);
+			} else {
+				// This is probably the bottom of the view or just
+				// got scrolled into view.
+				SynchronousUpdate(destRect);
+			}
+			needToDraw = false;
+		}
+	}
+}
+
+
+void
 BPoseView::AddPoseToList(PoseList* list, bool visibleList, bool insertionSort,
 	BPose* pose, BRect &viewBounds, float &listViewScrollBy, bool forceDraw,
 	int32* indexPtr)
@@ -2052,79 +2131,8 @@ BPoseView::AddPoseToList(PoseList* list, bool visibleList, bool insertionSort,
 			if (poseBounds.top > viewBounds.bottom) {
 				needToDraw = false;
 			} else {
-				// The new pose may need to be placed where another pose already
-				// is. This code creates some rects where we either need to
-				// slide some already drawn poses down, or at least update the
-				// rect where the new pose is.
-				BRect srcRect(Extent());
-				srcRect.top = poseBounds.top;
-				srcRect = srcRect & viewBounds;
-				BRect destRect(srcRect);
-				destRect.OffsetBy(0, fListElemHeight);
-
-				// special case the addition of a pose that scrolls
-				// the extent into the view for the first time:
-				if (destRect.bottom > viewBounds.top
-					&& destRect.top > destRect.bottom) {
-					// make destRect valid
-					destRect.top = viewBounds.top;
-				}
-
-				// TODO: As long as either srcRect or destRect are valid, this
-				// will always be true because srcRect is built from viewBounds.
-				// Many times they are not valid, but most of the time they are,
-				// and in a folder with a lot of contents this causes a lot of
-				// unnecessary drawing. Hence the optimization above. This all
-				// just needs to be rethought completely. Similar code is in
-				// BPoseView::InsertPoseAfter.
-				if (srcRect.Intersects(viewBounds)
-					|| destRect.Intersects(viewBounds)) {
-					// The visual area is affected by the insertion.
-					// If items have been added above the visual area,
-					// delay the scrolling. srcRect.bottom holds the
-					// current Extent(). So if the bottom is still above
-					// the viewBounds top, it means the view is scrolled
-					// to show the area below the items that have already
-					// been added.
-					if (srcRect.top == viewBounds.top
-						&& srcRect.bottom >= viewBounds.top
-						&& poseIndex != 0) {
-						// if new pose above current view bounds, cache up
-						// the draw and do it later
-						listViewScrollBy += fListElemHeight;
-						needToDraw = false;
-					} else {
-						FinishPendingScroll(listViewScrollBy, viewBounds);
-						list->AddItem(pose, poseIndex);
-
-						fMimeTypeListIsDirty = true;
-						addedItem = true;
-						if (srcRect.IsValid() && !_ZebraStripingActive()) {
-							// Slide the already drawn bits down.
-							// (not with zebra striping: the shift is one row
-							// high, so every copied row would show the wrong
-							// stripe)
-							CopyBits(srcRect, destRect);
-							// Shrink the srcRect down to the just the part that
-							// needs to be redrawn.
-							srcRect.bottom = destRect.top;
-							SynchronousUpdate(srcRect);
-						} else if (srcRect.IsValid()) {
-							// repaint everything below the insertion, across
-							// the full width so the stripes past the columns
-							// go too
-							BRect repaint(srcRect);
-							repaint.bottom = destRect.bottom;
-							repaint.right = Bounds().right;
-							SynchronousUpdate(repaint);
-						} else {
-							// This is probably the bottom of the view or just
-							// got scrolled into view.
-							SynchronousUpdate(destRect);
-						}
-						needToDraw = false;
-					}
-				}
+				InsertPoseWithVisualShift(list, pose, poseIndex, poseBounds,
+					viewBounds, listViewScrollBy, addedItem, needToDraw);
 			}
 		}
 	}
