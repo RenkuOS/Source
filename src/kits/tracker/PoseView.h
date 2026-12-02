@@ -498,6 +498,8 @@ protected:
 	virtual void CreatePoses(Model**models, PoseInfo* poseInfoArray, int32 count,
 		BPose** resultingPoses, bool insertionSort = true, int32* lastPoseIndexPointer = 0,
 		BRect* boundsPointer = 0, bool forceDraw = false);
+	void CreateIconModePose(BPose* pose, PoseInfo* poseInfo, BRect viewBounds,
+		bool forceDraw);
 	void CreateVolumePose(BVolume*);
 
 	virtual void CreateRootPose();

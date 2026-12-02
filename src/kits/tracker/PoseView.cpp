@@ -2041,6 +2041,56 @@ BPoseView::AddPoseToList(PoseList* list, bool visibleList, bool insertionSort,
 
 
 void
+BPoseView::CreateIconModePose(BPose* pose, PoseInfo* poseInfo, BRect viewBounds,
+	bool forceDraw)
+{
+	if (poseInfo->fInitedDirectory == -1LL || fAlwaysAutoPlace) {
+		if (pose->HasLocation())
+			RemoveFromVSList(pose);
+
+		PlacePose(pose, viewBounds);
+
+		// we set a flag in the pose here to signify that we were
+		// auto placed - after adding all poses to window, we're
+		// going to go back and make sure that the auto placed poses
+		// don't overlap previously positioned icons. If so, we'll
+		// move them to new positions.
+		if (!fAlwaysAutoPlace)
+			pose->SetAutoPlaced(true);
+
+		AddToVSList(pose);
+	}
+
+	// add item to list and draw if necessary
+	fPoseList->AddItem(pose);
+	fMimeTypeListIsDirty = true;
+
+	BRect poseBounds = pose->CalcRect(this);
+
+	if (fEnsurePosesVisible && !viewBounds.Intersects(poseBounds)) {
+		viewBounds.InsetBy(20, 20);
+		RemoveFromVSList(pose);
+		BPoint loc(pose->Location(this));
+		loc.ConstrainTo(viewBounds);
+		pose->SetLocation(loc, this);
+		pose->SetSaveLocation();
+		AddToVSList(pose);
+		poseBounds = pose->CalcRect(this);
+		viewBounds.InsetBy(-20, -20);
+	}
+
+	if (forceDraw && viewBounds.Intersects(poseBounds))
+		Invalidate(poseBounds);
+
+	// if this is the first item then we set extent here
+	if (!fExtent.IsValid())
+		fExtent = poseBounds;
+	else
+		AddToExtent(poseBounds);
+}
+
+
+void
 BPoseView::CreatePoses(Model** models, PoseInfo* poseInfoArray, int32 count,
 	BPose** resultingPoses, bool insertionSort, int32* lastPoseIndexPointer,
 	BRect* boundsPointer, bool forceDraw)
@@ -2091,8 +2141,6 @@ BPoseView::CreatePoses(Model** models, PoseInfo* poseInfoArray, int32 count,
 			AddToVSList(pose);
 		}
 
-		BRect poseBounds;
-
 		switch (ViewMode()) {
 			case kListMode:
 			{
@@ -2109,50 +2157,7 @@ BPoseView::CreatePoses(Model** models, PoseInfo* poseInfoArray, int32 count,
 
 			case kIconMode:
 			case kMiniIconMode:
-				if (poseInfo->fInitedDirectory == -1LL || fAlwaysAutoPlace) {
-					if (pose->HasLocation())
-						RemoveFromVSList(pose);
-
-					PlacePose(pose, viewBounds);
-
-					// we set a flag in the pose here to signify that we were
-					// auto placed - after adding all poses to window, we're
-					// going to go back and make sure that the auto placed poses
-					// don't overlap previously positioned icons. If so, we'll
-					// move them to new positions.
-					if (!fAlwaysAutoPlace)
-						pose->SetAutoPlaced(true);
-
-					AddToVSList(pose);
-				}
-
-				// add item to list and draw if necessary
-				fPoseList->AddItem(pose);
-				fMimeTypeListIsDirty = true;
-
-				poseBounds = pose->CalcRect(this);
-
-				if (fEnsurePosesVisible && !viewBounds.Intersects(poseBounds)) {
-					viewBounds.InsetBy(20, 20);
-					RemoveFromVSList(pose);
-					BPoint loc(pose->Location(this));
-					loc.ConstrainTo(viewBounds);
-					pose->SetLocation(loc, this);
-					pose->SetSaveLocation();
-					AddToVSList(pose);
-					poseBounds = pose->CalcRect(this);
-					viewBounds.InsetBy(-20, -20);
-				}
-
-				if (forceDraw && viewBounds.Intersects(poseBounds))
-					Invalidate(poseBounds);
-
-				// if this is the first item then we set extent here
-				if (!fExtent.IsValid())
-					fExtent = poseBounds;
-				else
-					AddToExtent(poseBounds);
-
+				CreateIconModePose(pose, poseInfo, viewBounds, forceDraw);
 				break;
 		}
 		if (model->IsSymLink())
