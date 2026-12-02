@@ -8,6 +8,9 @@
 
 #include "HttpProtocolTest.h"
 
+#include "HttpBuffer.h"
+#include "HttpParser.h"
+
 #include <cppunit/TestAssert.h>
 #include <cppunit/TestCaller.h>
 #include <cppunit/TestSuite.h>
@@ -31,6 +34,7 @@ using BPrivate::Network::BHttpMethod;
 using BPrivate::Network::BHttpRequest;
 using BPrivate::Network::BHttpResult;
 using BPrivate::Network::BHttpSession;
+using BPrivate::Network::BHttpStatus;
 using BPrivate::Network::BHttpTime;
 using BPrivate::Network::BHttpTimeFormat;
 using BPrivate::Network::BNetworkRequestError;
@@ -352,6 +356,98 @@ HttpProtocolTest::HttpTimeTest()
 }
 
 
+static void
+assert_parser_rejects_fields(const char* response)
+{
+	using BPrivate::Network::HttpBuffer;
+	using BPrivate::Network::HttpParser;
+
+	HttpBuffer buffer;
+	buffer << std::string_view(response);
+	HttpParser parser;
+	BHttpStatus status;
+	CPPUNIT_ASSERT(parser.ParseStatus(buffer, status));
+	BHttpFields fields;
+	try {
+		parser.ParseFields(buffer, fields);
+		CPPUNIT_FAIL("Expected malformed response fields to be rejected");
+	} catch (const BNetworkRequestError& e) {
+		CPPUNIT_ASSERT_EQUAL(BNetworkRequestError::ProtocolError, e.Type());
+	}
+}
+
+
+void
+HttpProtocolTest::HttpParserFramingTest()
+{
+	using BPrivate::Network::HttpBuffer;
+	using BPrivate::Network::HttpParser;
+
+	assert_parser_rejects_fields(
+		"HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\nx");
+	assert_parser_rejects_fields(
+		"HTTP/1.1 200 OK\r\nContent-Length: 1x\r\n\r\nx");
+	assert_parser_rejects_fields(
+		"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 1\r\n\r\nx");
+	assert_parser_rejects_fields(
+		"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\n1\r\nx\r\n0\r\n\r\n");
+
+	// A status line without a status code must be rejected.
+	{
+		HttpBuffer buffer;
+		buffer << std::string_view("HTTP/1.1\r\n\r\n");
+		HttpParser parser;
+		BHttpStatus status;
+		try {
+			parser.ParseStatus(buffer, status);
+			CPPUNIT_FAIL("Expected malformed status line to be rejected");
+		} catch (const BNetworkRequestError& e) {
+			CPPUNIT_ASSERT_EQUAL(BNetworkRequestError::ProtocolError, e.Type());
+		}
+	}
+
+	// Invalid chunk-size fields must be rejected.
+	{
+		HttpBuffer buffer;
+		buffer << std::string_view(
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n0\r\n\r\n");
+		HttpParser parser;
+		BHttpStatus status;
+		CPPUNIT_ASSERT(parser.ParseStatus(buffer, status));
+		BHttpFields fields;
+		CPPUNIT_ASSERT(parser.ParseFields(buffer, fields));
+		try {
+			parser.ParseBody(buffer, [](const std::byte*, size_t size) { return size; }, true);
+			CPPUNIT_FAIL("Expected invalid chunk size to be rejected");
+		} catch (const BNetworkRequestError& e) {
+			CPPUNIT_ASSERT_EQUAL(BNetworkRequestError::ProtocolError, e.Type());
+		}
+	}
+
+	// Valid mixed-case chunked coding and a chunk extension remain accepted.
+	{
+		HttpBuffer buffer;
+		buffer << std::string_view(
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n1;test=yes\r\nx\r\n0\r\n\r\n");
+		HttpParser parser;
+		BHttpStatus status;
+		CPPUNIT_ASSERT(parser.ParseStatus(buffer, status));
+		BHttpFields fields;
+		CPPUNIT_ASSERT(parser.ParseFields(buffer, fields));
+		std::string body;
+		auto result = parser.ParseBody(buffer,
+			[&body](const std::byte* data, size_t size) {
+				body.append(reinterpret_cast<const char*>(data), size);
+				return size;
+			},
+			true);
+		CPPUNIT_ASSERT_EQUAL(size_t(1), result);
+		CPPUNIT_ASSERT_EQUAL(std::string("x"), body);
+		CPPUNIT_ASSERT(parser.Complete());
+	}
+}
+
+
 /* static */ void
 HttpProtocolTest::AddTests(BTestSuite& parent)
 {
@@ -365,6 +461,8 @@ HttpProtocolTest::AddTests(BTestSuite& parent)
 		"HttpProtocolTest::HttpRequestTest", &HttpProtocolTest::HttpRequestTest));
 	suite.addTest(new CppUnit::TestCaller<HttpProtocolTest>(
 		"HttpProtocolTest::HttpTimeTest", &HttpProtocolTest::HttpTimeTest));
+	suite.addTest(new CppUnit::TestCaller<HttpProtocolTest>(
+		"HttpProtocolTest::HttpParserFramingTest", &HttpProtocolTest::HttpParserFramingTest));
 
 	parent.addTest("HttpProtocolTest", &suite);
 }

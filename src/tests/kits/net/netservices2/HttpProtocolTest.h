@@ -26,6 +26,7 @@ public:
 			void				HttpMethodTest();
 			void				HttpRequestTest();
 			void				HttpTimeTest();
+			void				HttpParserFramingTest();
 
 	static	void				AddTests(BTestSuite& suite);
 };
