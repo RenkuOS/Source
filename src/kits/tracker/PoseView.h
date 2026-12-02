@@ -125,6 +125,10 @@ public:
 	void CopyAttributesToClipboard();
 	void AddSelectionToClipboard(uint32 mode, bool clearClipboard);
 	void PasteAttributesFromClipboard();
+	void ClearPoseClipboardModes();
+	bool UpdatePoseClipboardMode(BPose* pose, const node_ref& node,
+		uint32 moveMode, int32& foundNodeIndex, const BRect& bounds,
+		bool fullInvalidateNeeded);
 	void HandleIconModeMessage(BMessage* message);
 	void HandleObserverNoticeChange(BMessage* message);
 	void HandleSelectAllMessage();

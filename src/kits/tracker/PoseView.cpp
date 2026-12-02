@@ -3488,6 +3488,50 @@ BPoseView::SetPosesClipboardMode(uint32 clipboardMode)
 
 
 void
+BPoseView::ClearPoseClipboardModes()
+{
+	int32 poseCount = fPoseList->CountItems();
+	for (int32 index = 0; index < poseCount; index++)
+		fPoseList->ItemAt(index)->SetClipboardMode(0);
+	SetHasPosesInClipboard(false);
+	fHasPosesInClipboard = false;
+}
+
+
+bool
+BPoseView::UpdatePoseClipboardMode(BPose* pose, const node_ref& node,
+	uint32 moveMode, int32& foundNodeIndex, const BRect& bounds,
+	bool fullInvalidateNeeded)
+{
+	pose->SetClipboardMode(moveMode);
+
+	if (!fullInvalidateNeeded) {
+		BPoint loc(0, 0);
+		if (ViewMode() == kListMode) {
+			if (IsFiltering())
+				pose = fFilteredPoseList->FindPose(&node, &foundNodeIndex);
+
+			if (pose != NULL) {
+				loc.y = foundNodeIndex * fListElemHeight;
+				if (loc.y <= bounds.bottom && loc.y >= bounds.top)
+					Invalidate(pose->CalcRect(loc, this, false));
+			}
+		} else {
+			BRect poseRect(pose->CalcRect(this));
+			if (bounds.Contains(poseRect.LeftTop())
+				|| bounds.Contains(poseRect.LeftBottom())
+				|| bounds.Contains(poseRect.RightBottom())
+				|| bounds.Contains(poseRect.RightTop())) {
+				Invalidate(poseRect);
+			}
+		}
+	}
+
+	return moveMode != 0;
+}
+
+
+void
 BPoseView::UpdatePosesClipboardModeFromClipboard(BMessage* clipboardReport)
 {
 	CommitActivePose();
@@ -3502,16 +3546,11 @@ BPoseView::UpdatePosesClipboardModeFromClipboard(BMessage* clipboardReport)
 	bool clearClipboard = clipboardReport->GetBool("clearClipboard", false);
 	if (clearClipboard && fHasPosesInClipboard) {
 		// clear all poses from clipboard, leave selection alone
-		int32 poseCount = fPoseList->CountItems();
-		for (int32 index = 0; index < poseCount; index++)
-			fPoseList->ItemAt(index)->SetClipboardMode(0);
-		SetHasPosesInClipboard(false);
+		ClearPoseClipboardModes();
 		fullInvalidateNeeded = true;
-		fHasPosesInClipboard = false;
 	}
 
 	BRect bounds(Bounds());
-	BPoint loc(0, 0);
 	bool hasPosesInClipboard = false;
 	int32 foundNodeIndex = 0;
 
@@ -3524,30 +3563,10 @@ BPoseView::UpdatePosesClipboardModeFromClipboard(BMessage* clipboardReport)
 			break;
 
 		if (clipNode->moveMode != pose->ClipboardMode() || pose->IsSelected()) {
-			pose->SetClipboardMode(clipNode->moveMode);
-
-			if (!fullInvalidateNeeded) {
-				if (ViewMode() == kListMode) {
-					if (IsFiltering())
-						pose = fFilteredPoseList->FindPose(&clipNode->node, &foundNodeIndex);
-
-					if (pose != NULL) {
-						loc.y = foundNodeIndex * fListElemHeight;
-						if (loc.y <= bounds.bottom && loc.y >= bounds.top)
-							Invalidate(pose->CalcRect(loc, this, false));
-					}
-				} else {
-					BRect poseRect(pose->CalcRect(this));
-					if (bounds.Contains(poseRect.LeftTop())
-						|| bounds.Contains(poseRect.LeftBottom())
-						|| bounds.Contains(poseRect.RightBottom())
-						|| bounds.Contains(poseRect.RightTop())) {
-						Invalidate(poseRect);
-					}
-				}
-			}
-			if (clipNode->moveMode)
+			if (UpdatePoseClipboardMode(pose, clipNode->node, clipNode->moveMode,
+				foundNodeIndex, bounds, fullInvalidateNeeded)) {
 				hasPosesInClipboard = true;
+			}
 		}
 	}
 
