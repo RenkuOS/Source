@@ -588,6 +588,13 @@ protected:
 	BPose* FindBestMatch(int32* index);
 	BPose* FindNextMatch(int32* index, bool reverse = false);
 
+	void HandleArrowKey(char key);
+	void HandlePageUpKey();
+	void HandlePageDownKey();
+	void HandleTabKey(const char* bytes, int32 count);
+	void HandleBackspaceKey();
+	void HandleTypeAheadKey(const char* bytes, char key);
+
 	// node monitoring calls
 	virtual void StartWatching();
 	virtual void StopWatching();

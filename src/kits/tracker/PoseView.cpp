@@ -6932,6 +6932,197 @@ BPoseView::ShowSelectionWindow()
 
 
 void
+BPoseView::HandleArrowKey(char key)
+{
+	int32 index;
+	BPose* pose = FindNearbyPose(key, &index);
+	if (pose == NULL)
+		return;
+
+	if (fMultipleSelection && (modifiers() & B_SHIFT_KEY) != 0) {
+		if (pose->IsSelected()) {
+			RemovePoseFromSelection(fSelectionList->LastItem());
+			fSelectionPivotPose = pose;
+			ScrollIntoView(pose, index);
+		} else
+			AddPoseToSelection(pose, index, true);
+	} else
+		SelectPose(pose, index);
+}
+
+
+void
+BPoseView::HandlePageUpKey()
+{
+	if (ViewMode() == kListMode) {
+		// Select first visible pose
+		int32 firstIndex = CurrentPoseList()->IndexOf(fSelectionList->FirstItem());
+		int32 index;
+		BPose* first = FirstVisiblePose(&index);
+		if (first != NULL) {
+			if (index == firstIndex) {
+				ScrollView(B_PAGE_UP);
+				first = FirstVisiblePose(&index);
+			}
+			MoveOrChangePoseSelection(index);
+		}
+	} else
+		ScrollView(B_PAGE_UP);
+}
+
+
+void
+BPoseView::HandlePageDownKey()
+{
+	if (ViewMode() == kListMode) {
+		// Select last visible pose
+		int32 lastIndex = CurrentPoseList()->IndexOf(fSelectionList->LastItem());
+		int32 index;
+		BPose* last = LastVisiblePose(&index);
+		if (last != NULL) {
+			if (index == lastIndex) {
+				ScrollView(B_PAGE_DOWN);
+				last = LastVisiblePose(&index);
+			}
+			MoveOrChangePoseSelection(index);
+		}
+	} else
+		ScrollView(B_PAGE_DOWN);
+}
+
+
+void
+BPoseView::HandleTabKey(const char* bytes, int32 count)
+{
+	if (IsFilePanel())
+		_inherited::KeyDown(bytes, count);
+	else {
+		if (ViewMode() == kListMode && TrackerSettings().TypeAheadFiltering())
+			return;
+
+		if (fSelectionList->IsEmpty())
+			sMatchString.Truncate(0);
+		else {
+			BPose* pose = fSelectionList->FirstItem();
+			sMatchString.SetTo(pose->TargetModel()->Name());
+		}
+
+		bool reverse
+			= (Window()->CurrentMessage()->FindInt32("modifiers") & B_SHIFT_KEY) != 0;
+		int32 index;
+		BPose* pose = FindNextMatch(&index, reverse);
+		if (pose == NULL) {
+			// wrap around
+			if (reverse)
+				sMatchString.SetTo(0x7f, 1);
+			else
+				sMatchString.Truncate(0);
+
+			pose = FindNextMatch(&index, reverse);
+		}
+
+		SelectPose(pose, index);
+	}
+}
+
+
+void
+BPoseView::HandleBackspaceKey()
+{
+	if (IsTypeAheadFiltering()) {
+		BString* lastString = fFilterStrings.LastItem();
+		if (lastString->Length() == 0) {
+			int32 stringCount = fFilterStrings.CountItems();
+			if (stringCount > 1)
+				delete fFilterStrings.RemoveItemAt(stringCount - 1);
+			else
+				return;
+		} else
+			lastString->TruncateChars(lastString->CountChars() - 1);
+
+		fCountView->RemoveFilterCharacter();
+		TypeAheadFilteringChanged();
+		return;
+	}
+
+	if (sMatchString.Length() == 0)
+		return;
+
+	// remove last char from the typeahead buffer
+	sMatchString.TruncateChars(sMatchString.CountChars() - 1);
+
+	fLastKeyTime = system_time();
+
+	fCountView->SetTypeAhead(sMatchString.String());
+
+	// select our new string
+	int32 index;
+	BPose* pose = FindBestMatch(&index);
+	if (pose == NULL)
+		return;
+
+	SelectPose(pose, index);
+}
+
+
+void
+BPoseView::HandleTypeAheadKey(const char* bytes, char key)
+{
+	// handle typeahead selection / filtering
+
+	if (ViewMode() == kListMode && TrackerSettings().TypeAheadFiltering()) {
+		if (key == ' ' && (modifiers() & B_SHIFT_KEY) != 0) {
+			if (fFilterStrings.LastItem()->Length() == 0)
+				return;
+
+			fFilterStrings.AddItem(new BString());
+			fCountView->AddFilterCharacter("|");
+			return;
+		}
+
+		fFilterStrings.LastItem()->AppendChars(bytes, 1);
+		fCountView->AddFilterCharacter(bytes);
+		TypeAheadFilteringChanged();
+		return;
+	}
+
+	bigtime_t doubleClickSpeed;
+	get_click_speed(&doubleClickSpeed);
+
+	// start watching
+	if (fKeyRunner == NULL) {
+		fKeyRunner = new BMessageRunner(this,
+			new BMessage(kCheckTypeahead), doubleClickSpeed);
+		if (fKeyRunner->InitCheck() != B_OK)
+			return;
+	}
+
+	// figure out the time at which the keypress happened
+	bigtime_t eventTime;
+	BMessage* message = Window()->CurrentMessage();
+	if (message == NULL || message->FindInt64("when", &eventTime) < B_OK)
+		eventTime = system_time();
+
+	// add char to existing matchString or start new match string
+	if (eventTime - fLastKeyTime < (doubleClickSpeed * 2))
+		sMatchString.AppendChars(bytes, 1);
+	else
+		sMatchString.SetToChars(bytes, 1);
+
+	fLastKeyTime = eventTime;
+
+	fCountView->SetTypeAhead(sMatchString.String());
+
+	int32 index;
+	BPose* pose = FindBestMatch(&index);
+	if (pose == NULL)
+		return;
+
+	SelectPose(pose, index);
+}
+
+
+void
 BPoseView::KeyDown(const char* bytes, int32 count)
 {
 	char key = bytes[0];
@@ -6941,24 +7132,8 @@ BPoseView::KeyDown(const char* bytes, int32 count)
 		case B_RIGHT_ARROW:
 		case B_UP_ARROW:
 		case B_DOWN_ARROW:
-		{
-			int32 index;
-			BPose* pose = FindNearbyPose(key, &index);
-			if (pose == NULL)
-				break;
-
-			if (fMultipleSelection && (modifiers() & B_SHIFT_KEY) != 0) {
-				if (pose->IsSelected()) {
-					RemovePoseFromSelection(fSelectionList->LastItem());
-					fSelectionPivotPose = pose;
-					ScrollIntoView(pose, index);
-				} else
-					AddPoseToSelection(pose, index, true);
-			} else
-				SelectPose(pose, index);
-
+			HandleArrowKey(key);
 			break;
-		}
 
 		case B_RETURN:
 			if (IsFiltering() && CountSelected() == 0)
@@ -6992,69 +7167,15 @@ BPoseView::KeyDown(const char* bytes, int32 count)
 			break;
 
 		case B_PAGE_UP:
-			if (ViewMode() == kListMode) {
-				// Select first visible pose
-				int32 firstIndex = CurrentPoseList()->IndexOf(fSelectionList->FirstItem());
-				int32 index;
-				BPose* first = FirstVisiblePose(&index);
-				if (first != NULL) {
-					if (index == firstIndex) {
-						ScrollView(B_PAGE_UP);
-						first = FirstVisiblePose(&index);
-					}
-					MoveOrChangePoseSelection(index);
-				}
-			} else
-				ScrollView(B_PAGE_UP);
+			HandlePageUpKey();
 			break;
 
 		case B_PAGE_DOWN:
-			if (ViewMode() == kListMode) {
-				// Select last visible pose
-				int32 lastIndex = CurrentPoseList()->IndexOf(fSelectionList->LastItem());
-				int32 index;
-				BPose* last = LastVisiblePose(&index);
-				if (last != NULL) {
-					if (index == lastIndex) {
-						ScrollView(B_PAGE_DOWN);
-						last = LastVisiblePose(&index);
-					}
-					MoveOrChangePoseSelection(index);
-				}
-			} else
-				ScrollView(B_PAGE_DOWN);
+			HandlePageDownKey();
 			break;
 
 		case B_TAB:
-			if (IsFilePanel())
-				_inherited::KeyDown(bytes, count);
-			else {
-				if (ViewMode() == kListMode && TrackerSettings().TypeAheadFiltering())
-					break;
-
-				if (fSelectionList->IsEmpty())
-					sMatchString.Truncate(0);
-				else {
-					BPose* pose = fSelectionList->FirstItem();
-					sMatchString.SetTo(pose->TargetModel()->Name());
-				}
-
-				bool reverse
-					= (Window()->CurrentMessage()->FindInt32("modifiers") & B_SHIFT_KEY) != 0;
-				int32 index;
-				BPose* pose = FindNextMatch(&index, reverse);
-				if (pose == NULL) {
-					// wrap around
-					if (reverse)
-						sMatchString.SetTo(0x7f, 1);
-					else
-						sMatchString.Truncate(0);
-
-					pose = FindNextMatch(&index, reverse);
-				}
-
-				SelectPose(pose, index);
-			}
+			HandleTabKey(bytes, count);
 			break;
 
 		case B_DELETE:
@@ -7064,42 +7185,8 @@ BPoseView::KeyDown(const char* bytes, int32 count)
 		}
 
 		case B_BACKSPACE:
-		{
-			if (IsTypeAheadFiltering()) {
-				BString* lastString = fFilterStrings.LastItem();
-				if (lastString->Length() == 0) {
-					int32 stringCount = fFilterStrings.CountItems();
-					if (stringCount > 1)
-						delete fFilterStrings.RemoveItemAt(stringCount - 1);
-					else
-						break;
-				} else
-					lastString->TruncateChars(lastString->CountChars() - 1);
-
-				fCountView->RemoveFilterCharacter();
-				TypeAheadFilteringChanged();
-				break;
-			}
-
-			if (sMatchString.Length() == 0)
-				break;
-
-			// remove last char from the typeahead buffer
-			sMatchString.TruncateChars(sMatchString.CountChars() - 1);
-
-			fLastKeyTime = system_time();
-
-			fCountView->SetTypeAhead(sMatchString.String());
-
-			// select our new string
-			int32 index;
-			BPose* pose = FindBestMatch(&index);
-			if (pose == NULL)
-				break;
-
-			SelectPose(pose, index);
+			HandleBackspaceKey();
 			break;
-		}
 
 		case B_FUNCTION_KEY:
 		{
@@ -7116,60 +7203,8 @@ BPoseView::KeyDown(const char* bytes, int32 count)
 			break;
 
 		default:
-		{
-			// handle typeahead selection / filtering
-
-			if (ViewMode() == kListMode && TrackerSettings().TypeAheadFiltering()) {
-				if (key == ' ' && (modifiers() & B_SHIFT_KEY) != 0) {
-					if (fFilterStrings.LastItem()->Length() == 0)
-						break;
-
-					fFilterStrings.AddItem(new BString());
-					fCountView->AddFilterCharacter("|");
-					break;
-				}
-
-				fFilterStrings.LastItem()->AppendChars(bytes, 1);
-				fCountView->AddFilterCharacter(bytes);
-				TypeAheadFilteringChanged();
-				break;
-			}
-
-			bigtime_t doubleClickSpeed;
-			get_click_speed(&doubleClickSpeed);
-
-			// start watching
-			if (fKeyRunner == NULL) {
-				fKeyRunner = new BMessageRunner(this,
-					new BMessage(kCheckTypeahead), doubleClickSpeed);
-				if (fKeyRunner->InitCheck() != B_OK)
-					return;
-			}
-
-			// figure out the time at which the keypress happened
-			bigtime_t eventTime;
-			BMessage* message = Window()->CurrentMessage();
-			if (message == NULL || message->FindInt64("when", &eventTime) < B_OK)
-				eventTime = system_time();
-
-			// add char to existing matchString or start new match string
-			if (eventTime - fLastKeyTime < (doubleClickSpeed * 2))
-				sMatchString.AppendChars(bytes, 1);
-			else
-				sMatchString.SetToChars(bytes, 1);
-
-			fLastKeyTime = eventTime;
-
-			fCountView->SetTypeAhead(sMatchString.String());
-
-			int32 index;
-			BPose* pose = FindBestMatch(&index);
-			if (pose == NULL)
-				break;
-
-			SelectPose(pose, index);
+			HandleTypeAheadKey(bytes, key);
 			break;
-		}
 	}
 }
 
