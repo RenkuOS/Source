@@ -35,19 +35,212 @@ All rights reserved.
 
 #include "Navigator.h"
 
+#include <Catalog.h>
 #include <ControlLook.h>
+#include <InterfaceDefs.h>
+#include <Messenger.h>
+#include <SpaceLayoutItem.h>
 #include <TextControl.h>
 #include <Window.h>
 
 #include "Bitmaps.h"
 #include "Commands.h"
 #include "FSUtils.h"
+#include "PoseView.h"
 #include "Tracker.h"
+#include "TrackerSettings.h"
+
+
+#undef B_TRANSLATION_CONTEXT
+#define B_TRANSLATION_CONTEXT "Navigator"
 
 
 namespace BPrivate {
 
 static const int32 kMaxHistory = 32;
+
+static const float kViewModeControlWidth = 86.0f;
+static const float kViewModeControlHeight = 22.0f;
+
+
+// Small segmented control for the three view modes Tracker actually
+// implements. The glyphs are drawn directly so no new bitmap resources
+// are needed; the control intentionally uses the same grey chrome as
+// the rest of the window.
+class ViewModeControl : public BView {
+public:
+	ViewModeControl(BHandler* target)
+		:
+		BView("ViewModeControl", B_WILL_DRAW),
+		fViewMode(kListMode)
+	{
+		fTarget.SetTo(target);
+		SetViewColor(ui_color(B_PANEL_BACKGROUND_COLOR));
+		SetLowColor(ui_color(B_PANEL_BACKGROUND_COLOR));
+		SetExplicitMinSize(BSize(kViewModeControlWidth,
+			kViewModeControlHeight));
+		SetExplicitPreferredSize(BSize(kViewModeControlWidth,
+			kViewModeControlHeight));
+		SetExplicitMaxSize(BSize(kViewModeControlWidth,
+			kViewModeControlHeight));
+		SetToolTip(B_TRANSLATE("View mode"));
+	}
+
+
+	void SetTarget(BHandler* target)
+	{
+		fTarget.SetTo(target);
+	}
+
+
+	void SetViewMode(uint32 viewMode)
+	{
+		if (viewMode == fViewMode)
+			return;
+		fViewMode = viewMode;
+		Invalidate();
+	}
+
+
+	virtual void Draw(BRect)
+	{
+		BRect bounds = Bounds();
+		rgb_color panelColor = ui_color(B_PANEL_BACKGROUND_COLOR);
+		rgb_color activeColor = tint_color(panelColor, B_LIGHTEN_1_TINT);
+		rgb_color borderColor = tint_color(panelColor, B_DARKEN_2_TINT);
+		rgb_color glyphColor = ui_color(B_PANEL_TEXT_COLOR);
+
+		SetLowColor(panelColor);
+		FillRect(bounds, B_SOLID_LOW);
+
+		float segmentWidth = bounds.Width() / 3.0f;
+		static const uint32 kModes[] = { kIconMode, kMiniIconMode, kListMode };
+
+		for (int32 segment = 0; segment < 3; segment++) {
+			BRect frame(bounds.left + segment * segmentWidth, bounds.top,
+				segment == 2 ? bounds.right
+					: bounds.left + (segment + 1) * segmentWidth,
+				bounds.bottom);
+
+			if (fViewMode == kModes[segment]) {
+				SetLowColor(activeColor);
+				FillRect(frame, B_SOLID_LOW);
+			}
+
+			SetHighColor(borderColor);
+			if (segment > 0) {
+				StrokeLine(BPoint(frame.left, frame.top),
+					BPoint(frame.left, frame.bottom));
+			}
+
+			_DrawGlyph(frame, kModes[segment], glyphColor);
+		}
+
+		SetHighColor(borderColor);
+		StrokeRect(bounds);
+	}
+
+
+	virtual void MouseDown(BPoint where)
+	{
+		if (!Bounds().Contains(where) || !fTarget.IsValid()) {
+			BView::MouseDown(where);
+			return;
+		}
+
+		int32 segment = (int32)(where.x / (Bounds().Width() / 3.0f));
+		if (segment < 0)
+			segment = 0;
+		if (segment > 2)
+			segment = 2;
+
+		static const uint32 kModes[] = { kIconMode, kMiniIconMode, kListMode };
+		uint32 mode = kModes[segment];
+		if (mode != fViewMode)
+			fTarget.SendMessage(mode);
+	}
+
+
+	virtual BSize MinSize()
+	{
+		return BSize(kViewModeControlWidth, kViewModeControlHeight);
+	}
+
+
+	virtual BSize PreferredSize()
+	{
+		return BSize(kViewModeControlWidth, kViewModeControlHeight);
+	}
+
+
+	virtual BSize MaxSize()
+	{
+		return BSize(kViewModeControlWidth, kViewModeControlHeight);
+	}
+
+private:
+	void _DrawGlyph(BRect frame, uint32 mode, rgb_color color)
+	{
+		SetHighColor(color);
+
+		float centerX = (frame.left + frame.right) / 2.0f;
+		float centerY = (frame.top + frame.bottom) / 2.0f;
+
+		switch (mode) {
+			case kIconMode:
+			{
+				float size = 4.0f;
+				float gap = 2.0f;
+				float left = centerX - size - gap / 2.0f;
+				float top = centerY - size - gap / 2.0f;
+				for (int32 y = 0; y < 2; y++) {
+					for (int32 x = 0; x < 2; x++) {
+						FillRect(BRect(left + x * (size + gap),
+							top + y * (size + gap),
+							left + x * (size + gap) + size,
+							top + y * (size + gap) + size), B_SOLID_HIGH);
+					}
+				}
+				break;
+			}
+
+			case kMiniIconMode:
+			{
+				float size = 2.0f;
+				float gap = 2.0f;
+				float left = centerX - (3.0f * size + 2.0f * gap) / 2.0f;
+				float top = centerY - (3.0f * size + 2.0f * gap) / 2.0f;
+				for (int32 y = 0; y < 3; y++) {
+					for (int32 x = 0; x < 3; x++) {
+						FillRect(BRect(left + x * (size + gap),
+							top + y * (size + gap),
+							left + x * (size + gap) + size,
+							top + y * (size + gap) + size), B_SOLID_HIGH);
+					}
+				}
+				break;
+			}
+
+			case kListMode:
+			{
+				float width = 15.0f;
+				float left = centerX - width / 2.0f;
+				float top = centerY - 5.0f;
+				for (int32 row = 0; row < 3; row++) {
+					float y = top + row * 5.0f;
+					FillRect(BRect(left, y, left + 2.0f, y + 2.0f),
+						B_SOLID_HIGH);
+					StrokeLine(BPoint(left + 5.0f, y + 1.0f),
+						BPoint(left + width, y + 1.0f));
+				}
+				break;
+			}
+		}
+	}
+
+	uint32 fViewMode;
+	BMessenger fTarget;
+};
 
 }
 
@@ -59,7 +252,9 @@ BNavigator::BNavigator(const Model* model)
 	:
 	BToolBar(),
 	fBackHistory(8),
-	fForwHistory(8)
+	fForwHistory(8),
+	fViewModeControl(NULL),
+	fModernPresentation(false)
 {
 	// Get initial path
 	model->GetPath(&fPath);
@@ -67,6 +262,8 @@ BNavigator::BNavigator(const Model* model)
 	fLocation = new BTextControl("Location", "", "",
 		new BMessage(kNavigatorCommandLocation));
 	fLocation->SetDivider(0);
+	fModernGlue = BSpaceLayoutItem::CreateGlue();
+	fModernGlue->SetVisible(false);
 
 	GroupLayout()->SetInsets(0.0f, 0.0f, B_USE_HALF_ITEM_INSETS, 1.0f);
 		// 1px bottom inset used for border
@@ -108,8 +305,19 @@ BNavigator::AttachedToWindow()
 	SetActionEnabled(kNavigatorCommandUp, false);
 	delete bmpUp;
 
+	GroupLayout()->AddItem(fModernGlue);
+
+	fViewModeControl = new ViewModeControl(Window() != NULL
+		? Window()->PoseView() : NULL);
+	fViewModeControl->Hide();
+	AddView(fViewModeControl);
+	if (Window() != NULL)
+		fViewModeControl->SetTarget(Window()->PoseView());
+
 	AddView(fLocation);
 	fLocation->SetTarget(this);
+
+	SetModernPresentation(TrackerSettings().ModernWindowStyle());
 }
 
 
@@ -118,6 +326,8 @@ BNavigator::AllAttached()
 {
 	// Inital setup of widget states
 	UpdateLocation(0, kActionSet);
+	if (Window() != NULL && Window()->PoseView() != NULL)
+		UpdateViewMode(Window()->PoseView()->ViewMode());
 }
 
 
@@ -133,6 +343,58 @@ BNavigator::Draw(BRect updateRect)
 		B_PLAIN_BORDER, flags, BControlLook::B_BOTTOM_BORDER);
 
 	_inherited::Draw(rect & updateRect);
+}
+
+
+void
+BNavigator::ResetLocation(const Model* model)
+{
+	if (model != NULL)
+		model->GetPath(&fPath);
+
+	fBackHistory.MakeEmpty();
+	fForwHistory.MakeEmpty();
+	UpdateLocation(NULL, kActionSet);
+}
+
+
+void
+BNavigator::UpdateViewMode(uint32 viewMode)
+{
+	if (fViewModeControl != NULL)
+		fViewModeControl->SetViewMode(viewMode);
+}
+
+
+void
+BNavigator::SetModernPresentation(bool modern)
+{
+	if (modern == fModernPresentation)
+		return;
+	fModernPresentation = modern;
+
+	// In modern windows the navigator is the compact toolbar: history
+	// plus view modes. The classic location entry and Up button remain
+	// available only in the classic navigator presentation.
+	SetActionVisible(kNavigatorCommandUp, !modern);
+
+	if (fViewModeControl != NULL) {
+		if (modern && fViewModeControl->IsHidden())
+			fViewModeControl->Show();
+		else if (!modern && !fViewModeControl->IsHidden())
+			fViewModeControl->Hide();
+	}
+
+	if (fLocation != NULL) {
+		if (modern)
+			fLocation->Hide();
+		else
+			fLocation->Show();
+	}
+
+	if (fModernGlue != NULL)
+		fModernGlue->SetVisible(modern);
+	InvalidateLayout();
 }
 
 

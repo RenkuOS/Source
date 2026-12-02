@@ -54,6 +54,8 @@ All rights reserved.
 #include <PopUpMenu.h>
 #include <Roster.h>
 #include <Screen.h>
+#include <ScrollView.h>
+#include <SplitView.h>
 #include <UnicodeChar.h>
 #include <Volume.h>
 #include <VolumeRoster.h>
@@ -85,6 +87,9 @@ All rights reserved.
 #include "MountMenu.h"
 #include "NavMenu.h"
 #include "Navigator.h"
+#include "BreadcrumbBar.h"
+#include "TabBar.h"
+#include "SidebarView.h"
 #include "OpenWithWindow.h"
 #include "PoseView.h"
 #include "QueryContainerWindow.h"
@@ -118,6 +123,9 @@ struct StaggerOneParams {
 
 
 BRect BContainerWindow::sNewWindRect;
+static filter_result NewTabKeyFilter(BMessage* message, BHandler** target,
+	BMessageFilter* filter);
+
 static int32 sWindowStaggerBy;
 
 LockingList<AddOnInfo, true>* BContainerWindow::fAddOnsList
@@ -380,6 +388,90 @@ AddMimeTypeString(BStringList& list, Model* model)
 //	#pragma mark - BContainerWindow
 
 
+void
+BContainerWindow::_CreateLayout()
+{
+	SetFlags(Flags() | B_AUTO_UPDATE_SIZE_LIMITS);
+
+	fRootLayout = new BGroupLayout(B_VERTICAL, 0);
+	fRootLayout->SetInsets(0);
+	SetLayout(fRootLayout);
+	fRootLayout->Owner()->AdoptSystemColors();
+
+	fMenuContainer = new BGroupView(B_HORIZONTAL, 0);
+	fRootLayout->AddView(fMenuContainer);
+
+	TrackerSettings settings;
+	bool modernStyle = settings.ModernWindowStyle();
+
+	fPoseContainer = new BGridView(0.0, 0.0);
+
+	// macOS-style tab bar at the top of the content area; folder
+	// windows only. Unlike the sidebar, it belongs to the right-hand
+	// pane and does not span the full window width.
+	if (ShouldAddMenus()) {
+		// the feature views are always created for folder windows so
+		// the window style can switch live; their visibility is gated
+		// on the modern style combined with the individual settings
+		fTabBar = new BTabBar();
+		fPoseContainer->GridLayout()->AddView(fTabBar, 0, 1, 2);
+		if (!(modernStyle && settings.ShowTabs()))
+			fTabBar->Hide();
+	} else
+		fTabBar = NULL;
+
+	// normal folder windows get the macOS-style sidebar next to the
+	// pose view; the desktop window (ShouldAddMenus() == false) and
+	// file panels (no layout) do not
+	if (ShouldAddMenus()) {
+		fSidebar = new BSidebarView();
+		fSidebarScroll = new BScrollView("SidebarScroll",
+			fSidebar, 0, false, true, B_NO_BORDER);
+		fSidebarScroll->SetExplicitMinSize(BSize(110.0f, B_SIZE_UNSET));
+		fSidebarScroll->SetExplicitPreferredSize(
+			BSize(170.0f, B_SIZE_UNSET));
+		fSidebarScroll->SetExplicitMaxSize(BSize(320.0f, B_SIZE_UNSET));
+		if (!(modernStyle && settings.ShowSidebar()))
+			fSidebarScroll->Hide();
+
+		fSplitView = new BSplitView(B_HORIZONTAL, 0);
+		fSplitView->AddChild(fSidebarScroll);
+		fSplitView->AddChild(fPoseContainer);
+		fSplitView->SetItemWeight(0, 0.0f, false);
+		fSplitView->SetItemWeight(1, 1.0f, false);
+		fRootLayout->AddView(fSplitView);
+	} else {
+		fSidebar = NULL;
+		fSidebarScroll = NULL;
+		fSplitView = NULL;
+		fRootLayout->AddView(fPoseContainer);
+	}
+
+	fBorderedView = new BorderedView;
+	fPoseContainer->GridLayout()->AddView(fBorderedView, 0, 2);
+
+	fCountContainer = new BGroupView(B_HORIZONTAL, 0);
+	fPoseContainer->GridLayout()->AddView(fCountContainer, 0, 3);
+
+	// the breadcrumb bar spans the full window width at the very
+	// bottom, like the macOS Finder path bar; only for normal folder
+	// windows, and only when enabled in the settings
+	if (ShouldAddMenus()) {
+		fBreadcrumbBar = new BBreadcrumbBar();
+		fPoseContainer->GridLayout()->AddView(fBreadcrumbBar, 0, 4, 2);
+		if (!(modernStyle && settings.ShowBreadcrumbBar()))
+			fBreadcrumbBar->Hide();
+	} else
+		fBreadcrumbBar = NULL;
+}
+
+
+struct BContainerWindow::TabSession {
+	entry_ref directory;
+	BString title;
+};
+
+
 BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags, window_look look,
 	window_feel feel, uint32 windowFlags, uint32 workspace, bool useLayout, bool runIt)
 	:
@@ -392,6 +484,16 @@ BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags,
 	fBorderedView(NULL),
 	fVScrollBarContainer(NULL),
 	fCountContainer(NULL),
+	fBreadcrumbBar(NULL),
+	fTabBar(NULL),
+	fSidebarScroll(NULL),
+	fNewTabItem(NULL),
+	fStyleClassicItem(NULL),
+	fStyleModernItem(NULL),
+	fTabSessions(NULL),
+	fTabSessionCount(0),
+	fTabSessionCapacity(0),
+	fCurrentTabIndex(0),
 	fShortcuts(NULL),
 	fContextMenu(NULL),
 	fPoseContextMenu(NULL),
@@ -431,28 +533,15 @@ BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags,
 		list->AddItem(this);
 	}
 
-	if (fUsesLayout) {
-		SetFlags(Flags() | B_AUTO_UPDATE_SIZE_LIMITS);
-
-		fRootLayout = new BGroupLayout(B_VERTICAL, 0);
-		fRootLayout->SetInsets(0);
-		SetLayout(fRootLayout);
-		fRootLayout->Owner()->AdoptSystemColors();
-
-		fMenuContainer = new BGroupView(B_HORIZONTAL, 0);
-		fRootLayout->AddView(fMenuContainer);
-
-		fPoseContainer = new BGridView(0.0, 0.0);
-		fRootLayout->AddView(fPoseContainer);
-
-		fBorderedView = new BorderedView;
-		fPoseContainer->GridLayout()->AddView(fBorderedView, 0, 1);
-
-		fCountContainer = new BGroupView(B_HORIZONTAL, 0);
-		fPoseContainer->GridLayout()->AddView(fCountContainer, 0, 2);
-	}
+	if (fUsesLayout)
+		_CreateLayout();
 
 	AddCommonFilter(new BMessageFilter(B_MOUSE_DOWN, ActivateWindowFilter));
+	if (fTabBar != NULL) {
+		// ctrl+letter shortcuts arrive as control characters, which the
+		// normal shortcut machinery does not match; see NewTabKeyFilter
+		AddCommonFilter(new BMessageFilter(B_KEY_DOWN, NewTabKeyFilter));
+	}
 
 	if (runIt)
 		Run();
@@ -463,6 +552,7 @@ BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags,
 		tracker->StartWatching(this, kWindowsShowFullPathChanged);
 		tracker->StartWatching(this, kSingleWindowBrowseChanged);
 		tracker->StartWatching(this, kShowNavigatorChanged);
+		tracker->StartWatching(this, kWindowStyleChanged);
 		tracker->Unlock();
 	}
 
@@ -483,9 +573,11 @@ BContainerWindow::~BContainerWindow()
 		tracker->StopWatching(this, kWindowsShowFullPathChanged);
 		tracker->StopWatching(this, kSingleWindowBrowseChanged);
 		tracker->StopWatching(this, kShowNavigatorChanged);
+		tracker->StopWatching(this, kWindowStyleChanged);
 		tracker->Unlock();
 	}
 
+	delete[] fTabSessions;
 	delete fTaskLoop;
 	delete fBackgroundImage;
 	delete fShortcuts;
@@ -623,14 +715,20 @@ BContainerWindow::CreatePoseView(Model* model)
 	fBorderedView->EnableBorderHighlight(false);
 
 	TrackerSettings settings;
-	if (settings.SingleWindowBrowse() && model->IsDirectory() && !PoseView()->IsFilePanel()) {
+	if (model->IsDirectory() && !PoseView()->IsFilePanel()) {
+		// The navigator is also the modern toolbar, so create it even
+		// when the classic navigator preference is off; visibility is
+		// controlled separately and can change live with the window style.
 		fNavigator = new BNavigator(model);
 		fPoseContainer->GridLayout()->AddView(fNavigator, 0, 0, 2);
-		if (!settings.ShowNavigator())
+		bool show = settings.ModernWindowStyle()
+			|| (settings.SingleWindowBrowse() && settings.ShowNavigator());
+		if (!show)
 			fNavigator->Hide();
 	}
 
-	SetPathWatchingEnabled(settings.ShowNavigator() || settings.ShowFullPathInTitleBar());
+	SetPathWatchingEnabled(settings.ModernWindowStyle() || settings.ShowNavigator()
+		|| settings.ShowFullPathInTitleBar());
 }
 
 
@@ -777,7 +875,7 @@ BContainerWindow::Init(const BMessage* message)
 
 	AddShortcut(B_DOWN_ARROW, B_COMMAND_KEY, new BMessage(kOpenSelection), PoseView());
 
-	SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowse());
+	SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowseActive());
 
 #if DEBUG
 	// add some debugging shortcuts
@@ -859,7 +957,7 @@ BContainerWindow::InitLayout()
 		fVScrollBarContainer->GroupLayout()->AddView(PoseView()->VScrollBar());
 		fVScrollBarContainer->GroupLayout()->SetInsets(-1, forFilePanel ? 0 : -1,
 			0, 0);
-		fPoseContainer->GridLayout()->AddView(fVScrollBarContainer, 1, 1);
+		fPoseContainer->GridLayout()->AddView(fVScrollBarContainer, 1, 2);
 	}
 	if (PoseView()->HScrollBar() != NULL) {
 		BGroupView* hScrollBarContainer = new BGroupView(B_VERTICAL, 0);
@@ -971,10 +1069,12 @@ BContainerWindow::SwitchDirectory(const entry_ref* ref)
 	RebuildAddOnMenus(fMenuBar);
 
 	TrackerSettings settings;
-	if (settings.ShowNavigator() || settings.ShowFullPathInTitleBar())
+	if (settings.ModernWindowStyle() || settings.ShowNavigator()
+		|| settings.ShowFullPathInTitleBar()) {
 		SetPathWatchingEnabled(true);
+	}
 
-	SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowse());
+	SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowseActive());
 
 	// Update draggable folder icon
 	if (ShouldHaveDraggableFolderIcon()) {
@@ -1011,8 +1111,84 @@ BContainerWindow::UpdateTitle()
 		SetTitle(TargetModel()->Name());
 	}
 
+	_NotifyLocationChanged();
+}
+
+
+void
+BContainerWindow::_UpdateStyleVisibility()
+{
+	if (!ShouldAddMenus())
+		return;
+
+	TrackerSettings settings;
+	bool modern = settings.ModernWindowStyle();
+
+	// each feature view is shown only in modern style and when its
+	// own setting is enabled; hiding a layout view removes it from
+	// the layout computation, so no re-parenting is needed
+	if (fSidebarScroll != NULL) {
+		bool show = modern && settings.ShowSidebar();
+		if (show && fSidebarScroll->IsHidden())
+			fSidebarScroll->Show();
+		else if (!show && !fSidebarScroll->IsHidden())
+			fSidebarScroll->Hide();
+	}
+
+	if (fBreadcrumbBar != NULL) {
+		bool show = modern && settings.ShowBreadcrumbBar();
+		if (show && fBreadcrumbBar->IsHidden())
+			fBreadcrumbBar->Show();
+		else if (!show && !fBreadcrumbBar->IsHidden())
+			fBreadcrumbBar->Hide();
+	}
+
+	if (fTabBar != NULL) {
+		bool show = modern && settings.ShowTabs() && fTabBar->CountTabs() > 1;
+		if (show && fTabBar->IsHidden())
+			fTabBar->Show();
+		else if (!show && !fTabBar->IsHidden())
+			fTabBar->Hide();
+	}
+
+	if (fNavigator != NULL) {
+		fNavigator->SetModernPresentation(modern);
+		bool show = modern
+			|| (settings.SingleWindowBrowse() && settings.ShowNavigator());
+		if (show && fNavigator->IsHidden())
+			fNavigator->Show();
+		else if (!show && !fNavigator->IsHidden())
+			fNavigator->Hide();
+	}
+
+	if (fNewTabItem != NULL)
+		fNewTabItem->SetEnabled(modern);
+
+	if (fStyleModernItem != NULL && fStyleClassicItem != NULL) {
+		fStyleModernItem->SetMarked(modern);
+		if (!modern)
+			fStyleClassicItem->SetMarked(true);
+	}
+}
+
+
+// propagates the window's current location to all auxilliary views
+// that track it; extracted from UpdateTitle() which accumulated one
+// bolted-on notification per feature over time
+void
+BContainerWindow::_NotifyLocationChanged()
+{
 	if (Navigator() != NULL)
 		Navigator()->UpdateLocation(TargetModel(), kActionUpdatePath);
+
+	if (fBreadcrumbBar != NULL) {
+		BPath path;
+		TargetModel()->GetPath(&path);
+		if (path.InitCheck() == B_OK)
+			fBreadcrumbBar->SetPath(path.Path());
+	}
+
+	_SyncCurrentTab();
 }
 
 
@@ -1106,6 +1282,9 @@ BContainerWindow::WorkspacesChanged(uint32, uint32)
 void
 BContainerWindow::ViewModeChanged(uint32 oldMode, uint32 newMode)
 {
+	if (Navigator() != NULL)
+		Navigator()->UpdateViewMode(newMode);
+
 	if (fBackgroundImage == NULL)
 		return;
 
@@ -1340,6 +1519,178 @@ BContainerWindow::ResizeToFit()
 }
 
 
+
+// filter for ctrl+n new-tab: control-modified letters arrive as control
+// characters (0x0e for ctrl+n) rather than as 'n', so the normal shortcut
+// machinery can miss them; match both forms here
+static filter_result
+NewTabKeyFilter(BMessage* message, BHandler** target, BMessageFilter*)
+{
+	if (message->what != B_KEY_DOWN)
+		return B_DISPATCH_MESSAGE;
+
+	int32 modifiers = 0;
+	message->FindInt32("modifiers", &modifiers);
+	if ((modifiers & B_CONTROL_KEY) == 0)
+		return B_DISPATCH_MESSAGE;
+
+	int8 byte = 0;
+	if (message->FindInt8("byte", &byte) != B_OK)
+		return B_DISPATCH_MESSAGE;
+
+	if (!TrackerSettings().ModernWindowStyle())
+		return B_DISPATCH_MESSAGE;
+
+	if (byte == 'n' || byte == 'N' || byte == 0x0e) {
+		BHandler* handler = target != NULL ? *target : NULL;
+		BView* view = dynamic_cast<BView*>(handler);
+		if (view != NULL && view->Window() != NULL) {
+			view->Window()->PostMessage(kNewTab);
+			return B_SKIP_MESSAGE;
+		}
+	}
+	return B_DISPATCH_MESSAGE;
+}
+
+
+// #pragma mark - tab sessions
+
+
+void
+BContainerWindow::_EnsureTabCapacity(int32 count)
+{
+	if (count <= fTabSessionCapacity)
+		return;
+	int32 newCapacity = count + 4;
+	TabSession* sessions = new(std::nothrow) TabSession[newCapacity];
+	if (sessions == NULL)
+		return;
+	for (int32 i = 0; i < fTabSessionCount; i++)
+		sessions[i] = fTabSessions[i];
+	delete[] fTabSessions;
+	fTabSessions = sessions;
+	fTabSessionCapacity = newCapacity;
+}
+
+
+void
+BContainerWindow::_SyncCurrentTab()
+{
+	// record the window's current location into the active session and
+	// reflect it in the tab bar; called after every directory change
+	if (fTabBar == NULL || TargetModel() == NULL)
+		return;
+
+	if (fTabSessionCount == 0) {
+		// lazy seed: the first sync after window construction creates
+		// the initial tab for the window's starting directory
+		_EnsureTabCapacity(1);
+		if (fTabSessionCapacity < 1)
+			return;
+		fTabSessionCount = 1;
+		fCurrentTabIndex = 0;
+		const entry_ref* initialRef = TargetModel()->EntryRef();
+		if (initialRef != NULL)
+			fTabSessions[0].directory = *initialRef;
+		fTabSessions[0].title = TargetModel()->Name();
+		fTabBar->AddTab(fTabSessions[0].title.String());
+		fTabBar->SetCurrentTab(0);
+	}
+
+	TabSession& session = fTabSessions[fCurrentTabIndex];
+	const entry_ref* ref = TargetModel()->EntryRef();
+	if (ref != NULL)
+		session.directory = *ref;
+	session.title = TargetModel()->Name();
+
+	fTabBar->SetTabTitle(fCurrentTabIndex, session.title.String());
+}
+
+
+void
+BContainerWindow::_NewTab()
+{
+	if (fTabBar == NULL || TargetModel() == NULL)
+		return;
+
+	// tabs are a modern-style feature; in classic mode the menu item
+	// is disabled and the shortcut filtered, this is the safety net
+	if (!TrackerSettings().ModernWindowStyle())
+		return;
+
+	_SyncCurrentTab();
+
+	_EnsureTabCapacity(fTabSessionCount + 1);
+	if (fTabSessionCount >= fTabSessionCapacity)
+		return;
+
+	// the new tab opens at the current location, like macOS Finder
+	TabSession& session = fTabSessions[fTabSessionCount++];
+	const entry_ref* ref = TargetModel()->EntryRef();
+	if (ref != NULL)
+		session.directory = *ref;
+	session.title = TargetModel()->Name();
+
+	fCurrentTabIndex = fTabSessionCount - 1;
+	fTabBar->AddTab(session.title.String());
+	fTabBar->SetCurrentTab(fCurrentTabIndex);
+}
+
+
+void
+BContainerWindow::_CloseTab(int32 index)
+{
+	if (fTabBar == NULL || index < 0 || index >= fTabSessionCount)
+		return;
+
+	if (fTabSessionCount <= 1) {
+		// closing the last tab closes the window, like macOS Finder
+		PostMessage(B_QUIT_REQUESTED);
+		return;
+	}
+
+	for (int32 i = index; i < fTabSessionCount - 1; i++)
+		fTabSessions[i] = fTabSessions[i + 1];
+	fTabSessionCount--;
+
+	fTabBar->RemoveTab(index);
+
+	if (index == fCurrentTabIndex) {
+		if (fCurrentTabIndex >= fTabSessionCount)
+			fCurrentTabIndex = fTabSessionCount - 1;
+		fTabBar->SetCurrentTab(fCurrentTabIndex);
+		entry_ref ref = fTabSessions[fCurrentTabIndex].directory;
+		SwitchDirectory(&ref);
+		if (Navigator() != NULL)
+			Navigator()->ResetLocation(TargetModel());
+	} else if (index < fCurrentTabIndex) {
+		fCurrentTabIndex--;
+		fTabBar->SetCurrentTab(fCurrentTabIndex);
+	}
+}
+
+
+void
+BContainerWindow::_SwitchToTab(int32 index)
+{
+	if (fTabBar == NULL || index < 0 || index >= fTabSessionCount
+		|| index == fCurrentTabIndex)
+		return;
+
+	// stash the live location in the outgoing session, then adopt the
+	// target session's directory
+	_SyncCurrentTab();
+
+	fCurrentTabIndex = index;
+	fTabBar->SetCurrentTab(index);
+
+	entry_ref ref = fTabSessions[index].directory;
+	SwitchDirectory(&ref);
+	if (Navigator() != NULL)
+		Navigator()->ResetLocation(TargetModel());
+}
+
+
 void
 BContainerWindow::MessageReceived(BMessage* message)
 {
@@ -1510,13 +1861,48 @@ BContainerWindow::MessageReceived(BMessage* message)
 			UpdateBackgroundImage();
 			break;
 
+		case kMsgTabSelected:
+		{
+			int32 index = -1;
+			if (message->FindInt32("index", &index) == B_OK)
+				_SwitchToTab(index);
+			break;
+		}
+
+		case kMsgTabNewRequested:
+		case kNewTab:
+			_NewTab();
+			break;
+
+		case kWindowStyleClassic:
+		case kWindowStyleModern:
+		{
+			bool modern = message->what == kWindowStyleModern;
+			TrackerSettings settings;
+			if (settings.ModernWindowStyle() != modern) {
+				settings.SetModernWindowStyle(modern);
+				TTracker* tracker = dynamic_cast<TTracker*>(be_app);
+				if (tracker != NULL)
+					tracker->SendNotices(kWindowStyleChanged);
+			}
+			break;
+		}
+
+		case kMsgTabCloseRequested:
+		{
+			int32 index = -1;
+			if (message->FindInt32("index", &index) == B_OK)
+				_CloseTab(index);
+			break;
+		}
+
 		case kSwitchDirectory:
 		{
 			entry_ref ref;
 			if (message->FindRef("refs", &ref) != B_OK)
 				break;
 
-			if (!PoseView()->IsFilePanel() && !TrackerSettings().SingleWindowBrowse()) {
+			if (!PoseView()->IsFilePanel() && !TrackerSettings().SingleWindowBrowseActive()) {
 				message->what = B_REFS_RECEIVED;
 				const node_ref* nodeRef = TargetModel()->NodeRef();
 
@@ -1531,6 +1917,7 @@ BContainerWindow::MessageReceived(BMessage* message)
 				be_app->PostMessage(message);
 			} else {
 				SwitchDirectory(&ref);
+				_SyncCurrentTab();
 
 				if (Navigator() != NULL) {
 					// update Navigation bar
@@ -1586,27 +1973,28 @@ BContainerWindow::MessageReceived(BMessage* message)
 							SetPathWatchingEnabled(true);
 						}
 						if (IsPathWatchingEnabled()
-							&& !(settings.ShowNavigator() || settings.ShowFullPathInTitleBar())) {
+							&& !(settings.ModernWindowStyle() || settings.ShowNavigator()
+								|| settings.ShowFullPathInTitleBar())) {
 							SetPathWatchingEnabled(false);
 						}
 						break;
 
 					case kSingleWindowBrowseChanged:
 						if (PoseView()->IsFilePanel() || PoseView()->IsDesktopView()) {
-							SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowse());
+							SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowseActive());
 							break;
 						}
 
-						if (settings.SingleWindowBrowse() && Navigator() == NULL
+						if (settings.SingleWindowBrowseActive() && Navigator() == NULL
 							&& TargetModel()->IsDirectory()) {
 							fNavigator = new BNavigator(TargetModel());
 							fPoseContainer->GridLayout()->AddView(fNavigator, 0, 0, 2);
 							fNavigator->Hide();
-							SetPathWatchingEnabled(settings.ShowNavigator()
-								|| settings.ShowFullPathInTitleBar());
+							SetPathWatchingEnabled(settings.ModernWindowStyle()
+								|| settings.ShowNavigator() || settings.ShowFullPathInTitleBar());
 						}
 
-						if (!settings.SingleWindowBrowse() && fWindowList != NULL) {
+						if (!settings.SingleWindowBrowseActive() && fWindowList != NULL) {
 							// close duplicate windows
 							int32 windowCount = fWindowList->CountItems();
 							BObjectList<BContainerWindow> containerList(windowCount);
@@ -1643,23 +2031,33 @@ BContainerWindow::MessageReceived(BMessage* message)
 							}
 						}
 
-						if (!settings.SingleWindowBrowse() && TargetModel()->IsDesktop()) {
+						if (!settings.SingleWindowBrowseActive() && TargetModel()->IsDesktop()) {
 							// close the "Desktop" window, but not the Desktop
 							this->Quit();
 						}
 
-						SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowse());
+						SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowseActive());
+						break;
+
+					case kWindowStyleChanged:
+						_UpdateStyleVisibility();
+						SetPathWatchingEnabled(settings.ModernWindowStyle()
+							|| settings.ShowNavigator() || settings.ShowFullPathInTitleBar());
+						SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowseActive());
 						break;
 
 					case kShowNavigatorChanged:
 						ShowNavigator(settings.ShowNavigator());
-						if (!IsPathWatchingEnabled() && settings.ShowNavigator())
+						if (!IsPathWatchingEnabled()
+							&& (settings.ModernWindowStyle() || settings.ShowNavigator())) {
 							SetPathWatchingEnabled(true);
+						}
 						if (IsPathWatchingEnabled()
-							&& !(settings.ShowNavigator() || settings.ShowFullPathInTitleBar())) {
+							&& !(settings.ModernWindowStyle() || settings.ShowNavigator()
+								|| settings.ShowFullPathInTitleBar())) {
 							SetPathWatchingEnabled(false);
 						}
-						SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowse());
+						SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowseActive());
 						break;
 
 					default:
@@ -1736,6 +2134,12 @@ BContainerWindow::AddFileMenu(BMenu* menu)
 	menu->AddItem(Shortcuts()->FindItem());
 	if (ShouldHaveNewFolderItem())
 		menu->AddItem(Shortcuts()->NewFolderItem());
+	if (fTabBar != NULL) {
+		// ctrl+n, mirroring the macOS Finder "New Tab" shortcut
+		fNewTabItem = new BMenuItem(B_TRANSLATE("New tab"),
+			new BMessage(kNewTab), 'N', B_CONTROL_KEY);
+		menu->AddItem(fNewTabItem);
+	}
 	menu->AddSeparatorItem();
 
 	menu->AddItem(Shortcuts()->OpenItem());
@@ -1801,6 +2205,22 @@ BContainerWindow::AddWindowMenu(BMenu* menu)
 	menu->AddItem(Shortcuts()->CloseItem());
 	menu->AddItem(Shortcuts()->CloseAllInWorkspaceItem());
 	menu->AddSeparatorItem();
+
+	// classic shows the plain original window, modern enables the
+	// sidebar, breadcrumb bar and tabs; radio-marked to the setting
+	BMenu* styleMenu = new BMenu(B_TRANSLATE("Style"));
+	styleMenu->SetRadioMode(true);
+	fStyleClassicItem = new BMenuItem(B_TRANSLATE("Classic"),
+		new BMessage(kWindowStyleClassic));
+	fStyleModernItem = new BMenuItem(B_TRANSLATE("Modern"),
+		new BMessage(kWindowStyleModern));
+	styleMenu->AddItem(fStyleClassicItem);
+	styleMenu->AddItem(fStyleModernItem);
+	if (TrackerSettings().ModernWindowStyle())
+		fStyleModernItem->SetMarked(true);
+	else
+		fStyleClassicItem->SetMarked(true);
+	menu->AddItem(styleMenu);
 
 	item = new BMenuItem(B_TRANSLATE("Preferences" B_UTF8_ELLIPSIS),
 		new BMessage(kShowSettingsWindow), ',');
@@ -4042,6 +4462,11 @@ BContainerWindow::ShowNavigator(bool show)
 {
 	if (PoseView()->IsDesktopView() || !TargetModel()->IsDirectory() || PoseView()->IsFilePanel())
 		return;
+
+	// In modern style the navigator is the toolbar and remains visible
+	// independently of the classic navigator preference.
+	if (TrackerSettings().ModernWindowStyle())
+		show = true;
 
 	if (show) {
 		if (Navigator() && !Navigator()->IsHidden())

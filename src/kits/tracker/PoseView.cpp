@@ -8373,7 +8373,7 @@ BPoseView::OpenSelection(BPose* clickedPose, int32* index)
 	TrackerSettings settings;
 
 	// get first selected pose in selection if none was clicked
-	if (settings.SingleWindowBrowse()
+	if (settings.SingleWindowBrowseActive()
 		&& !singleWindowBrowsePose
 		&& CountSelected() == 1
 		&& !IsFilePanel()) {
@@ -8381,7 +8381,7 @@ BPoseView::OpenSelection(BPose* clickedPose, int32* index)
 	}
 
 	// check if we can use the single window mode
-	if (settings.SingleWindowBrowse() && !IsDesktopView() && !IsFilePanel()
+	if (settings.SingleWindowBrowseActive() && !IsDesktopView() && !IsFilePanel()
 		&& (modifiers() & B_OPTION_KEY) == 0 && TargetModel()->IsDirectory()
 		&& singleWindowBrowsePose && singleWindowBrowsePose->ResolvedModel()
 		&& singleWindowBrowsePose->ResolvedModel()->IsDirectory()) {
@@ -8419,7 +8419,7 @@ BPoseView::OpenSelectionCommon(BPose* clickedPose, int32* poseIndex, bool openWi
 		// close parent window if option down and we're not the desktop
 		// and we're not in single window mode
 		if (dynamic_cast<TTracker*>(be_app) == NULL || (modifiers() & B_OPTION_KEY) == 0
-			|| IsFilePanel() || IsDesktopView() || TrackerSettings().SingleWindowBrowse()) {
+			|| IsFilePanel() || IsDesktopView() || TrackerSettings().SingleWindowBrowseActive()) {
 			continue;
 		}
 
@@ -8645,6 +8645,9 @@ BPoseView::SwitchDir(const entry_ref* newDirRef, AttributeStreamNode* node)
 		ResetOrigin();
 		ResetPosePlacementHint();
 	}
+
+	if (ViewMode() != oldMode && ContainerWindow() != NULL)
+		ContainerWindow()->ViewModeChanged(oldMode, ViewMode());
 
 	StartWatching();
 
@@ -9389,6 +9392,8 @@ BPoseView::DrawViewCommon(const BRect& updateRect)
 		if (startIndex < 0)
 			startIndex = 0;
 
+		// zebra striping: rows alternate between the normal background
+		// and a slightly tinted variant, like the macOS Finder list view
 		BPoint location(0, startIndex * fListElemHeight);
 		for (int32 index = startIndex; index < poseCount; index++) {
 			pose = poseList->ItemAt(index);
@@ -9396,8 +9401,27 @@ BPoseView::DrawViewCommon(const BRect& updateRect)
 				break;
 
 			poseRect = pose->CalcRect(location, this, false);
-			if (updateRect.Intersects(poseRect))
-				pose->Draw(poseRect, updateRect, this, true);
+			if (updateRect.Intersects(poseRect)) {
+				if (!IsDesktopView() && (index % 2 != 0)) {
+					// paint the zebra stripe under the row; the pose draws
+					// its text with the low color over most of the row,
+					// so the stripe is applied after drawing instead
+					pose->Draw(poseRect, updateRect, this, true);
+					BRect rowRect(poseRect);
+					rowRect.right = Bounds().right;
+					PushState();
+					SetDrawingMode(B_OP_ALPHA);
+					SetBlendingMode(B_CONSTANT_ALPHA, B_ALPHA_COMPOSITE);
+					// translucent black: imperceptible over dark text,
+					// subtly darkens the light row background
+					rgb_color stripe = make_color(0, 0, 0, 18);
+					SetHighColor(stripe);
+					FillRect(rowRect & updateRect, B_SOLID_HIGH);
+					PopState();
+				} else {
+					pose->Draw(poseRect, updateRect, this, true);
+				}
+			}
 
 			location.y += fListElemHeight;
 			if (location.y >= updateRect.bottom)
