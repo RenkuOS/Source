@@ -2376,6 +2376,43 @@ BPoseView::AddSelectionToClipboard(uint32 mode, bool clearClipboard)
 
 
 void
+BPoseView::ApplyClipboardColumnState(BMessage& state)
+{
+	// remove all current columns (one always stays)
+	BColumn* old;
+	while ((old = ColumnAt(0)) != NULL) {
+		if (!RemoveColumn(old, false))
+			break;
+	}
+
+	// add new columns
+	for (int32 index = 0; ; index++) {
+		BColumn* column
+			= BColumn::InstantiateFromMessage(state, index);
+		if (column == NULL)
+			break;
+
+		AddColumn(column);
+	}
+
+	// remove the last old one
+	RemoveColumn(old, false);
+
+	// set sorting mode
+	BViewState* viewState
+		= BViewState::InstantiateFromMessage(state);
+	if (viewState != NULL) {
+		SetPrimarySort(viewState->PrimarySort());
+		SetSecondarySort(viewState->SecondarySort());
+		SetReverseSort(viewState->ReverseSort());
+
+		SortPoses();
+		Invalidate();
+	}
+}
+
+
+void
 BPoseView::PasteAttributesFromClipboard()
 {
 	if (!be_clipboard->Lock())
@@ -2389,39 +2426,8 @@ BPoseView::PasteAttributesFromClipboard()
 		if (data->FindData("application/tracker-columns",
 				B_MIME_TYPE, &buffer, &size) == B_OK) {
 			BMessage state;
-			if (state.Unflatten((const char*)buffer) == B_OK) {
-				// remove all current columns (one always stays)
-				BColumn* old;
-				while ((old = ColumnAt(0)) != NULL) {
-					if (!RemoveColumn(old, false))
-						break;
-				}
-
-				// add new columns
-				for (int32 index = 0; ; index++) {
-					BColumn* column
-						= BColumn::InstantiateFromMessage(state, index);
-					if (column == NULL)
-						break;
-
-					AddColumn(column);
-				}
-
-				// remove the last old one
-				RemoveColumn(old, false);
-
-				// set sorting mode
-				BViewState* viewState
-					= BViewState::InstantiateFromMessage(state);
-				if (viewState != NULL) {
-					SetPrimarySort(viewState->PrimarySort());
-					SetSecondarySort(viewState->SecondarySort());
-					SetReverseSort(viewState->ReverseSort());
-
-					SortPoses();
-					Invalidate();
-				}
-			}
+			if (state.Unflatten((const char*)buffer) == B_OK)
+				ApplyClipboardColumnState(state);
 		}
 	}
 	be_clipboard->Unlock();
