@@ -305,6 +305,8 @@ BNavigator::AttachedToWindow()
 	SetActionEnabled(kNavigatorCommandUp, false);
 	delete bmpUp;
 
+	GroupLayout()->AddItem(fModernGlue);
+
 	fViewModeControl = new ViewModeControl(Window() != NULL
 		? Window()->PoseView() : NULL);
 	fViewModeControl->Hide();
@@ -312,7 +314,6 @@ BNavigator::AttachedToWindow()
 	if (Window() != NULL)
 		fViewModeControl->SetTarget(Window()->PoseView());
 
-	GroupLayout()->AddItem(fModernGlue);
 	AddView(fLocation);
 	fLocation->SetTarget(this);
 
