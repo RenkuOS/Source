@@ -642,6 +642,7 @@ query_capability(ps2_dev *dev)
 
 
 static int32 sGuestDetectRetries;
+static bigtime_t sGuestReprobeDelay;
 
 
 static int32
@@ -649,7 +650,7 @@ guest_reprobe_thread(void *data)
 {
 	// Delayed off the ps2 service thread, so queued hot-plug events keep
 	// being processed during the wait.
-	snooze(5000000);
+	snooze(sGuestReprobeDelay);
 	ps2_service_notify_device_republish((ps2_dev*)data);
 	return 0;
 }
@@ -660,14 +661,16 @@ synaptics_guest_detect_failed(ps2_dev *dev)
 {
 	// In some boots the pad answers every guest command with the synthetic
 	// AA 00 for a while (the "bad window"). Re-probe the guest a few times;
-	// the window often passes.
+	// the window often passes. On a ThinkPad X270 it lasted over 15 s, so
+	// wait longer each time: 5, 10, 20, then 30 s, about 2 minutes in all.
 	int32 attempt = atomic_add(&sGuestDetectRetries, 1);
-	if (attempt >= 3) {
+	if (attempt >= 6) {
 		atomic_add(&sGuestDetectRetries, -1);
 		return;
 	}
-	INFO("SYNAPTICS: guest detection failed, re-probe %" B_PRId32 " in 5 s\n",
-		attempt + 1);
+	sGuestReprobeDelay = min_c(5000000LL << attempt, 30000000LL);
+	INFO("SYNAPTICS: guest detection failed, re-probe %" B_PRId32 " in %"
+		B_PRId64 " s\n", attempt + 1, sGuestReprobeDelay / 1000000);
 	thread_id thread = spawn_kernel_thread(guest_reprobe_thread,
 		"ps2 guest re-probe", B_LOW_PRIORITY, dev);
 	if (thread >= 0)
