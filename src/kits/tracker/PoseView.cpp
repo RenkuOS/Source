@@ -4860,52 +4860,10 @@ BPoseView::HandleMessageDropped(BMessage* message)
 
 
 bool
-BPoseView::HandleDropCommon(BMessage* message, Model* targetModel, BPose* targetPose,
-	BView* view, BPoint dropPoint)
+BPoseView::HandlePromisedCopyMoveDrop(BMessage* message, Model* targetModel,
+	BPose* targetPose, BPoseView* poseView, BView* view, BDirectory* targetDirectory,
+	BPoint dropPoint, uint32 buttons, bool canCopy)
 {
-	uint32 buttons = (uint32)message->FindInt32("buttons");
-	uint32 moveMode = 0;
-
-	BContainerWindow* window = NULL;
-	BPoseView* poseView = dynamic_cast<BPoseView*>(view);
-	if (poseView != NULL)
-		window = poseView->ContainerWindow();
-
-	// look for srcWindow to determine whether drag was initiated in tracker
-	BContainerWindow* srcWindow = NULL;
-	status_t result = message->FindPointer("src_window", (void**)&srcWindow);
-	if (result != B_OK || srcWindow == NULL) {
-		// drag was from another app
-
-		if (targetModel == NULL && poseView != NULL)
-			targetModel = poseView->TargetModel();
-
-		// figure out if we dropped a file onto a directory and set
-		// the targetDirectory to it, else set it to this pose view
-		BDirectory targetDirectory;
-		if (targetModel != NULL && targetModel->IsDirectory())
-			targetDirectory.SetTo(targetModel->EntryRef());
-
-		if (targetModel != NULL && targetModel->IsRoot()) {
-			// don't drop anything into the root disk
-			return false;
-		}
-
-		bool canCopy;
-		bool canMove;
-		bool canErase;
-		bool canLink;
-		if (FindDragNDropAction(message, canCopy, canMove, canLink, canErase)) {
-			// new D&D protocol
-			// what action can the drag initiator do?
-			if (canErase && CanTrashForeignDrag(targetModel)) {
-				BMessage reply(B_TRASH_TARGET);
-				message->SendReply(&reply);
-				return true;
-			}
-
-			if ((canCopy || canMove)
-				&& CanCopyOrMoveForeignDrag(targetModel, message)) {
 				// handle the promise style drag&drop
 
 				// fish for specification of specialized menu items
@@ -4959,7 +4917,7 @@ BPoseView::HandleDropCommon(BMessage* message, Model* targetModel, BPose* target
 
 				char name[B_FILE_NAME_LENGTH];
 				BFile file;
-				if (CreateClippingFile(poseView, file, name, &targetDirectory, message,
+				if (CreateClippingFile(poseView, file, name, targetDirectory, message,
 					B_TRANSLATE("Untitled clipping"), targetPose == NULL, dropPoint) != B_OK) {
 					return false;
 				}
@@ -5006,24 +4964,72 @@ BPoseView::HandleDropCommon(BMessage* message, Model* targetModel, BPose* target
 
 				message->SendReply(&reply);
 				return true;
-			}
+}
+
+
+bool
+BPoseView::HandleForeignPromisedDrop(BMessage* message, Model* targetModel,
+	BPose* targetPose, BPoseView* poseView, BView* view, BDirectory* targetDirectory,
+	BPoint dropPoint, uint32 buttons, bool& accepted, bool& canCopy, bool& canMove,
+	bool& canLink)
+{
+	bool canErase;
+	if (!FindDragNDropAction(message, canCopy, canMove, canLink, canErase))
+		return false;
+
+	// new D&D protocol
+	// what action can the drag initiator do?
+	if (canErase && CanTrashForeignDrag(targetModel)) {
+		BMessage reply(B_TRASH_TARGET);
+		message->SendReply(&reply);
+		accepted = true;
+		return true;
+	}
+
+	if ((canCopy || canMove) && CanCopyOrMoveForeignDrag(targetModel, message)) {
+		accepted = HandlePromisedCopyMoveDrop(message, targetModel, targetPose,
+			poseView, view, targetDirectory, dropPoint, buttons, canCopy);
+		return true;
+	}
+
+	return false;
+}
+
+
+BList*
+BPoseView::CreateForeignDropPointList(BPoseView* poseView, BPoint dropPoint,
+	int32 count)
+{
+	BList* pointList = new BList(count);
+	// force the the icons to lay out in 5 columns
+	for (int32 index = 0; count; index++) {
+		for (int32 j = 0; count && j < 4; j++, count--) {
+			BPoint point(dropPoint + BPoint(j * poseView->fGrid.x,
+				index * poseView->fGrid.y));
+			pointList->AddItem(new BPoint(poseView->PinToGrid(point,
+				poseView->fGrid, poseView->fOffset)));
 		}
+	}
+	return pointList;
+}
 
-		if (message->HasRef("refs")) {
-			// TODO: decide here on copy, move or create symlink
-			// look for specific command or bring up popup
-			// Unify this with local drag&drop
 
+bool
+BPoseView::HandleForeignRefsDrop(BMessage* message, Model* targetModel,
+	BPose* targetPose, BPoseView* poseView, BContainerWindow* window,
+	BPoint dropPoint, uint32 buttons, bool canCopy, bool canMove, bool canLink)
+{
+	uint32 moveMode = 0;
 			if (!targetModel->IsDirectory() && !targetModel->IsVirtualDirectory()) {
 				// bail if we are not a directory
-				return false;
+			return false;
 			}
 
 			bool canRelativeLink = false;
 			if (!canCopy && !canMove && !canLink && window) {
 				if (SecondaryMouseButtonDown(modifiers(), buttons)) {
 					switch (window->ShowDropContextMenu(dropPoint,
-							srcWindow != NULL ? srcWindow->PoseView() : NULL)) {
+							NULL)) {
 						case kCreateRelativeLink:
 							canRelativeLink = true;
 							break;
@@ -5076,20 +5082,8 @@ BPoseView::HandleDropCommon(BMessage* message, Model* targetModel, BPose* target
 			int32 count = entryList->CountItems();
 			if (count != 0) {
 				BList* pointList = 0;
-				if (poseView != NULL && targetPose != NULL) {
-					// calculate a pointList to make the icons land
-					// were we dropped them
-					pointList = new BList(count);
-					// force the the icons to lay out in 5 columns
-					for (int32 index = 0; count; index++) {
-						for (int32 j = 0; count && j < 4; j++, count--) {
-							BPoint point(dropPoint + BPoint(j * poseView->fGrid.x,
-								index * poseView->fGrid.y));
-							pointList->AddItem(new BPoint(poseView->PinToGrid(point,
-								poseView->fGrid, poseView->fOffset)));
-						}
-					}
-				}
+				if (poseView != NULL && targetPose != NULL)
+					pointList = CreateForeignDropPointList(poseView, dropPoint, count);
 
 				// perform asynchronous copy
 				FSMoveToFolder(entryList, new BEntry(targetModel->EntryRef()),
@@ -5101,9 +5095,14 @@ BPoseView::HandleDropCommon(BMessage* message, Model* targetModel, BPose* target
 			// nothing to copy, list doesn't get consumed
 			delete entryList;
 			return true;
-		}
-		if (message->HasData(kPlainTextMimeType, B_MIME_TYPE)) {
-			// text dropped, make into a clipping file
+}
+
+
+bool
+BPoseView::HandleForeignTextDrop(BMessage* message, Model* targetModel,
+	BPose* targetPose, BPoseView* poseView, BDirectory* targetDirectory,
+	BPoint dropPoint)
+{
 			if (!targetModel->IsDirectory()) {
 				// bail if we are not a directory
 				return false;
@@ -5119,7 +5118,7 @@ BPoseView::HandleDropCommon(BMessage* message, Model* targetModel, BPose* target
 
 			char name[B_FILE_NAME_LENGTH];
 			BFile file;
-			if (CreateClippingFile(poseView, file, name, &targetDirectory,
+			if (CreateClippingFile(poseView, file, name, targetDirectory,
 					message, B_TRANSLATE("Untitled clipping"), !targetPose,
 					dropPoint) != B_OK) {
 				return false;
@@ -5131,7 +5130,7 @@ BPoseView::HandleDropCommon(BMessage* message, Model* targetModel, BPose* target
 				|| file.SetSize(textLength) != B_OK) {
 				// failed to write file, remove file and bail
 				file.Unset();
-				BEntry entry(&targetDirectory, name);
+				BEntry entry(targetDirectory, name);
 				entry.Remove();
 				PRINT(("error writing text into file %s\n", name));
 			}
@@ -5159,12 +5158,14 @@ BPoseView::HandleDropCommon(BMessage* message, Model* targetModel, BPose* target
 			info.SetType(kPlainTextMimeType);
 
 			return true;
-		}
+}
 
-		if (message->HasData(kBitmapMimeType, B_MESSAGE_TYPE)
-			|| message->HasData(kLargeIconType, B_MESSAGE_TYPE)
-			|| message->HasData(kMiniIconType, B_MESSAGE_TYPE)) {
-			// bitmap, make into a clipping file
+
+bool
+BPoseView::HandleForeignBitmapDrop(BMessage* message, Model* targetModel,
+	BPose* targetPose, BPoseView* poseView, BDirectory* targetDirectory,
+	BPoint dropPoint)
+{
 			if (!targetModel->IsDirectory()) {
 				// bail if we are not a directory
 				return false;
@@ -5180,7 +5181,7 @@ BPoseView::HandleDropCommon(BMessage* message, Model* targetModel, BPose* target
 			char name[B_FILE_NAME_LENGTH];
 
 			BFile file;
-			if (CreateClippingFile(poseView, file, name, &targetDirectory,
+			if (CreateClippingFile(poseView, file, name, targetDirectory,
 					message, B_TRANSLATE("Untitled bitmap"), targetPose == NULL,
 					dropPoint) != B_OK) {
 				return false;
@@ -5201,7 +5202,7 @@ BPoseView::HandleDropCommon(BMessage* message, Model* targetModel, BPose* target
 				|| file.SetSize(size) != B_OK) {
 				// failed to write file, remove file and bail
 				file.Unset();
-				BEntry entry(&targetDirectory, name);
+				BEntry entry(targetDirectory, name);
 				entry.Remove();
 				PRINT(("error writing bitmap into file %s\n", name));
 			}
@@ -5216,9 +5217,74 @@ BPoseView::HandleDropCommon(BMessage* message, Model* targetModel, BPose* target
 			info.SetType(kBitmapMimeType);
 
 			return true;
-		}
+}
 
+
+bool
+BPoseView::HandleForeignDrop(BMessage* message, Model* targetModel,
+	BPose* targetPose, BPoseView* poseView, BView* view, BContainerWindow* window,
+	BPoint dropPoint, uint32 buttons)
+{
+	// drag was from another app
+	if (targetModel == NULL && poseView != NULL)
+		targetModel = poseView->TargetModel();
+
+	// figure out if we dropped a file onto a directory and set
+	// the targetDirectory to it, else set it to this pose view
+	BDirectory targetDirectory;
+	if (targetModel != NULL && targetModel->IsDirectory())
+		targetDirectory.SetTo(targetModel->EntryRef());
+
+	if (targetModel != NULL && targetModel->IsRoot()) {
+		// don't drop anything into the root disk
 		return false;
+	}
+
+	bool accepted = false;
+	bool canCopy = false;
+	bool canMove = false;
+	bool canLink = false;
+	if (HandleForeignPromisedDrop(message, targetModel, targetPose,
+			poseView, view, &targetDirectory, dropPoint, buttons, accepted,
+			canCopy, canMove, canLink))
+		return accepted;
+
+	if (message->HasRef("refs"))
+		return HandleForeignRefsDrop(message, targetModel, targetPose,
+			poseView, window, dropPoint, buttons, canCopy, canMove, canLink);
+
+	if (message->HasData(kPlainTextMimeType, B_MIME_TYPE))
+		return HandleForeignTextDrop(message, targetModel, targetPose,
+			poseView, &targetDirectory, dropPoint);
+
+	if (message->HasData(kBitmapMimeType, B_MESSAGE_TYPE)
+		|| message->HasData(kLargeIconType, B_MESSAGE_TYPE)
+		|| message->HasData(kMiniIconType, B_MESSAGE_TYPE))
+		return HandleForeignBitmapDrop(message, targetModel, targetPose,
+			poseView, &targetDirectory, dropPoint);
+
+	return false;
+}
+
+
+bool
+BPoseView::HandleDropCommon(BMessage* message, Model* targetModel, BPose* targetPose,
+	BView* view, BPoint dropPoint)
+{
+	uint32 buttons = (uint32)message->FindInt32("buttons");
+	uint32 moveMode = 0;
+
+	BContainerWindow* window = NULL;
+	BPoseView* poseView = dynamic_cast<BPoseView*>(view);
+	if (poseView != NULL)
+		window = poseView->ContainerWindow();
+
+	// look for srcWindow to determine whether drag was initiated in tracker
+	BContainerWindow* srcWindow = NULL;
+	status_t result = message->FindPointer("src_window", (void**)&srcWindow);
+	if (result != B_OK || srcWindow == NULL) {
+		return HandleForeignDrop(message, targetModel, targetPose, poseView,
+			view, window, dropPoint, buttons);
 	}
 
 	ASSERT(srcWindow != NULL);
