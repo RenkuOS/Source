@@ -57,6 +57,7 @@ All rights reserved.
 #include <fs_attr.h>
 #include <fs_info.h>
 #include <List.h>
+#include <Message.h>
 #include <Locale.h>
 #include <LongAndDragTrackingFilter.h>
 #include <MenuItem.h>
@@ -765,8 +766,6 @@ BPoseView::StringWidth(const char* str, int32 len) const
 void
 BPoseView::SavePoseLocations(BRect* frameIfDesktop)
 {
-	PoseInfo poseInfo;
-
 	if (!fSavePoseLocations)
 		return;
 
@@ -792,97 +791,109 @@ BPoseView::SavePoseLocations(BRect* frameIfDesktop)
 	int32 poseCount = fPoseList->CountItems();
 	for (int32 index = 0; index < poseCount; index++) {
 		BPose* pose = fPoseList->ItemAt(index);
-		if (pose->NeedsSaveLocation() && pose->HasLocation()) {
-			Model* model = pose->TargetModel();
-			poseInfo.fInvisible = false;
+		if (pose->NeedsSaveLocation() && pose->HasLocation())
+			SaveOnePoseLocation(pose, targetModel, isDesktop, frameIfDesktop);
+	}
+}
 
-			// Root and Trash pose are on the Desktop
-			if (model->IsRoot() || (model->IsTrash() && isDesktop))
-				poseInfo.fInitedDirectory = targetModel->NodeRef()->node;
-			else
-				poseInfo.fInitedDirectory = model->EntryRef()->directory;
 
-			// Trash pose should be invisible except on the Desktop
-			if (model->IsTrash() && !IsVolumesRoot())
-				poseInfo.fInvisible = true;
+// writes the position attributes of a single pose; extracted from
+// SavePoseLocations(), whose loop body mixed desktop special-casing,
+// extended pose info management and attribute serialization in one
+// deeply nested block
+void
+BPoseView::SaveOnePoseLocation(BPose* pose, Model* targetModel, bool isDesktop,
+	BRect* frameIfDesktop)
+{
+	PoseInfo poseInfo;
+	Model* model = pose->TargetModel();
+	poseInfo.fInvisible = false;
 
-			poseInfo.fLocation = pose->Location(this);
+	// Root and Trash pose are on the Desktop
+	if (model->IsRoot() || (model->IsTrash() && isDesktop))
+		poseInfo.fInitedDirectory = targetModel->NodeRef()->node;
+	else
+		poseInfo.fInitedDirectory = model->EntryRef()->directory;
 
-			ExtendedPoseInfo* extendedPoseInfo = NULL;
-			size_t extendedPoseInfoSize = 0;
-			ModelNodeLazyOpener opener(model, true);
+	// Trash pose should be invisible except on the Desktop
+	if (model->IsTrash() && !IsVolumesRoot())
+		poseInfo.fInvisible = true;
 
-			if (isDesktop) {
-				opener.OpenNode(true);
-				// if saving desktop icons, save an extended pose info too
-				extendedPoseInfo = ReadExtendedPoseInfo(model);
-					// read the pre-existing one
+	poseInfo.fLocation = pose->Location(this);
 
-				if (!extendedPoseInfo) {
-					// don't have one yet, allocate one
-					size_t size = ExtendedPoseInfo::Size(1);
-					extendedPoseInfo = (ExtendedPoseInfo*) new char[size];
+	ExtendedPoseInfo* extendedPoseInfo = NULL;
+	size_t extendedPoseInfoSize = 0;
+	ModelNodeLazyOpener opener(model, true);
 
-					memset((void*)extendedPoseInfo, 0, size);
-					extendedPoseInfo->fWorkspaces = 0xffffffff;
-					extendedPoseInfo->fInvisible = false;
-					extendedPoseInfo->fShowFromBootOnly = false;
-					extendedPoseInfo->fNumFrames = 0;
-				}
-				ASSERT(extendedPoseInfo != NULL);
+	if (isDesktop) {
+		opener.OpenNode(true);
+		// if saving desktop icons, save an extended pose info too
+		extendedPoseInfo = ReadExtendedPoseInfo(model);
+			// read the pre-existing one
 
-				extendedPoseInfo->SetLocationForFrame(pose->Location(this),
-					*frameIfDesktop);
-				extendedPoseInfoSize = extendedPoseInfo->Size();
+		if (!extendedPoseInfo) {
+			// don't have one yet, allocate one
+			size_t size = ExtendedPoseInfo::Size(1);
+			extendedPoseInfo = (ExtendedPoseInfo*) new char[size];
+
+			memset((void*)extendedPoseInfo, 0, size);
+			extendedPoseInfo->fWorkspaces = 0xffffffff;
+			extendedPoseInfo->fInvisible = false;
+			extendedPoseInfo->fShowFromBootOnly = false;
+			extendedPoseInfo->fNumFrames = 0;
+		}
+		ASSERT(extendedPoseInfo != NULL);
+
+		extendedPoseInfo->SetLocationForFrame(pose->Location(this),
+			*frameIfDesktop);
+		extendedPoseInfoSize = extendedPoseInfo->Size();
+	}
+
+	if (model->InitCheck() != B_OK) {
+		delete[] (char*)extendedPoseInfo;
+		return;
+	}
+
+	ASSERT(model != NULL);
+	ASSERT(model->InitCheck() == B_OK);
+	// special handling for "root" disks icon
+	// and Trash pose on Desktop directory
+	if (model->IsRoot() || (model->IsTrash() && isDesktop)) {
+		BDirectory deskDir;
+		if (FSGetDeskDir(&deskDir) == B_OK) {
+			const char* poseInfoAttr = model->IsTrash()
+				? kAttrTrashPoseInfo : kAttrDisksPoseInfo;
+			const char* poseInfoAttrForeign = model->IsTrash()
+				? kAttrTrashPoseInfoForeign : kAttrDisksPoseInfoForeign;
+			if (deskDir.WriteAttr(poseInfoAttr, B_RAW_TYPE, 0,
+				&poseInfo, sizeof(poseInfo)) == sizeof(poseInfo)) {
+				// nuke opposite endianness
+				deskDir.RemoveAttr(poseInfoAttrForeign);
 			}
 
-			if (model->InitCheck() != B_OK) {
-				delete[] (char*)extendedPoseInfo;
-				continue;
+			if (isDesktop && !model->IsTrash()
+				&& deskDir.WriteAttr(kAttrExtendedDisksPoseInfo, B_RAW_TYPE, 0,
+						extendedPoseInfo, extendedPoseInfoSize)
+					== (ssize_t)extendedPoseInfoSize) {
+				// nuke opposite endianness
+				deskDir.RemoveAttr(kAttrExtendedDisksPoseInfoForeign);
 			}
+		}
+	} else {
+		model->WriteAttrKillForeign(kAttrPoseInfo,
+			kAttrPoseInfoForeign, B_RAW_TYPE, 0, &poseInfo,
+			sizeof(poseInfo));
 
-			ASSERT(model != NULL);
-			ASSERT(model->InitCheck() == B_OK);
-			// special handling for "root" disks icon
-			// and Trash pose on Desktop directory
-			if (model->IsRoot() || (model->IsTrash() && isDesktop)) {
-				BDirectory deskDir;
-				if (FSGetDeskDir(&deskDir) == B_OK) {
-					const char* poseInfoAttr = model->IsTrash()
-						? kAttrTrashPoseInfo : kAttrDisksPoseInfo;
-					const char* poseInfoAttrForeign = model->IsTrash()
-						? kAttrTrashPoseInfoForeign : kAttrDisksPoseInfoForeign;
-					if (deskDir.WriteAttr(poseInfoAttr, B_RAW_TYPE, 0,
-						&poseInfo, sizeof(poseInfo)) == sizeof(poseInfo)) {
-						// nuke opposite endianness
-						deskDir.RemoveAttr(poseInfoAttrForeign);
-					}
-
-					if (isDesktop && !model->IsTrash()
-						&& deskDir.WriteAttr(kAttrExtendedDisksPoseInfo, B_RAW_TYPE, 0,
-								extendedPoseInfo, extendedPoseInfoSize)
-							== (ssize_t)extendedPoseInfoSize) {
-						// nuke opposite endianness
-						deskDir.RemoveAttr(kAttrExtendedDisksPoseInfoForeign);
-					}
-				}
-			} else {
-				model->WriteAttrKillForeign(kAttrPoseInfo,
-					kAttrPoseInfoForeign, B_RAW_TYPE, 0, &poseInfo,
-					sizeof(poseInfo));
-
-				if (isDesktop) {
-					model->WriteAttrKillForeign(kAttrExtendedPoseInfo,
-						kAttrExtendedPoseInfoForeign,
-						B_RAW_TYPE, 0, extendedPoseInfo,
-						extendedPoseInfoSize);
-				}
-			}
-
-			delete[] (char*)extendedPoseInfo;
-				// TODO: fix up this mess
+		if (isDesktop) {
+			model->WriteAttrKillForeign(kAttrExtendedPoseInfo,
+				kAttrExtendedPoseInfoForeign,
+				B_RAW_TYPE, 0, extendedPoseInfo,
+				extendedPoseInfoSize);
 		}
 	}
+
+	delete[] (char*)extendedPoseInfo;
+		// TODO: fix up this mess
 }
 
 
@@ -1115,8 +1126,8 @@ BPoseView::GetLayoutInfo(uint32 mode, BPoint* grid, BPoint* offset) const
 
 		case kIconMode:
 		{
-			const float gridOffset = ceilf(IconSizeInt() * 0.875f),
-				offsetValue = ceilf(IconSizeInt() * 0.625f);
+			const float gridOffset = ceilf(IconSizeInt() * 0.875f);
+			const float offsetValue = ceilf(IconSizeInt() * 0.625f);
 			grid->Set(IconSizeInt() + gridOffset, IconSizeInt() + gridOffset);
 			offset->Set(offsetValue, offsetValue);
 			break;
@@ -1139,7 +1150,8 @@ BPoseView::ScrollView(int32 type)
 	if (fVScrollBar == NULL)
 		return;
 
-	float max, min;
+	float max;
+	float min;
 	fVScrollBar->GetSteps(&min, &max);
 
 	switch (type) {
@@ -1439,6 +1451,50 @@ class AutoLockingMessenger {
 };
 
 
+bool
+BPoseView::ShouldSkipDirent(const char* name, bool hideDotFiles)
+{
+	return (!hideDotFiles && (!strcmp(name, ".") || !strcmp(name, "..")))
+		|| (hideDotFiles && name[0] == '.');
+}
+
+
+bool
+BPoseView::ShouldSendPoseChunk(int32 count, int32 modelChunkIndex, bigtime_t now,
+	bigtime_t nextChunkTime)
+{
+	return count <= 0 || modelChunkIndex >= kMaxAddPosesChunk - 1
+		|| now > nextChunkTime;
+}
+
+
+bool
+BPoseView::ProcessNewPoseModel(BPoseView* view, Model* model, status_t result,
+	PoseInfo* poseInfo, int32& modelChunkIndex)
+{
+	if (result != B_OK) {
+		// failed to init pose, model is a zombie, add to zombie list
+		PRINT(("1 adding model %s to zombie list, error %s\n",
+			model->Name(), strerror(model->InitCheck())));
+		view->fZombieList->AddItem(model);
+		modelChunkIndex--;
+		return false;
+	}
+
+	view->ReadPoseInfo(model, poseInfo);
+
+	if (!PoseVisible(model, poseInfo)) {
+		modelChunkIndex--;
+		return false;
+	}
+
+	if (model->IsSymLink())
+		view->CreateSymlinkPoseTarget(model);
+
+	return true;
+}
+
+
 class failToLock { /* exception in AddPoses */ };
 
 
@@ -1506,11 +1562,8 @@ BPoseView::AddPosesTask(void* castToParams)
 			if (count > 0) {
 				ASSERT(count == 1);
 
-				if ((!hideDotFiles && (!strcmp(eptr->d_name, ".")
-					|| !strcmp(eptr->d_name, "..")))
-					|| (hideDotFiles && eptr->d_name[0] == '.')) {
+				if (ShouldSkipDirent(eptr->d_name, hideDotFiles))
 					continue;
-				}
 
 				dirNode.device = eptr->d_pdev;
 				dirNode.node = eptr->d_pino;
@@ -1551,36 +1604,16 @@ BPoseView::AddPosesTask(void* castToParams)
 				throw failToLock();
 			}
 
-			if (count > 0) {
-				// try to watch the model, no matter what
-
-				if (result != B_OK) {
-					// failed to init pose, model is a zombie, add to zombie
-					// list
-					PRINT(("1 adding model %s to zombie list, error %s\n",
-						model->Name(), strerror(model->InitCheck())));
-					view->fZombieList->AddItem(model);
-					modelChunkIndex--;
-					continue;
-				}
-
-				view->ReadPoseInfo(model,
-					&posesResult->fPoseInfos[modelChunkIndex]);
-
-				if (!PoseVisible(model,
-					&posesResult->fPoseInfos[modelChunkIndex])) {
-					modelChunkIndex--;
-					continue;
-				}
-
-				if (model->IsSymLink())
-					view->CreateSymlinkPoseTarget(model);
+			// try to watch the model, no matter what
+			if (count > 0
+				&& !ProcessNewPoseModel(view, model, result,
+					&posesResult->fPoseInfos[modelChunkIndex], modelChunkIndex)) {
+				continue;
 			}
 
 			bigtime_t now = system_time();
 
-			if (count <= 0 || modelChunkIndex >= kMaxAddPosesChunk - 1
-				|| now > nextChunkTime) {
+			if (ShouldSendPoseChunk(count, modelChunkIndex, now, nextChunkTime)) {
 				// keep getting models until we get <kMaxAddPosesChunk> of them
 				// or until 300000 runs out
 
@@ -2029,6 +2062,56 @@ BPoseView::AddPoseToList(PoseList* list, bool visibleList, bool insertionSort,
 
 
 void
+BPoseView::CreateIconModePose(BPose* pose, PoseInfo* poseInfo, BRect viewBounds,
+	bool forceDraw)
+{
+	if (poseInfo->fInitedDirectory == -1LL || fAlwaysAutoPlace) {
+		if (pose->HasLocation())
+			RemoveFromVSList(pose);
+
+		PlacePose(pose, viewBounds);
+
+		// we set a flag in the pose here to signify that we were
+		// auto placed - after adding all poses to window, we're
+		// going to go back and make sure that the auto placed poses
+		// don't overlap previously positioned icons. If so, we'll
+		// move them to new positions.
+		if (!fAlwaysAutoPlace)
+			pose->SetAutoPlaced(true);
+
+		AddToVSList(pose);
+	}
+
+	// add item to list and draw if necessary
+	fPoseList->AddItem(pose);
+	fMimeTypeListIsDirty = true;
+
+	BRect poseBounds = pose->CalcRect(this);
+
+	if (fEnsurePosesVisible && !viewBounds.Intersects(poseBounds)) {
+		viewBounds.InsetBy(20, 20);
+		RemoveFromVSList(pose);
+		BPoint loc(pose->Location(this));
+		loc.ConstrainTo(viewBounds);
+		pose->SetLocation(loc, this);
+		pose->SetSaveLocation();
+		AddToVSList(pose);
+		poseBounds = pose->CalcRect(this);
+		viewBounds.InsetBy(-20, -20);
+	}
+
+	if (forceDraw && viewBounds.Intersects(poseBounds))
+		Invalidate(poseBounds);
+
+	// if this is the first item then we set extent here
+	if (!fExtent.IsValid())
+		fExtent = poseBounds;
+	else
+		AddToExtent(poseBounds);
+}
+
+
+void
 BPoseView::CreatePoses(Model** models, PoseInfo* poseInfoArray, int32 count,
 	BPose** resultingPoses, bool insertionSort, int32* lastPoseIndexPointer,
 	BRect* boundsPointer, bool forceDraw)
@@ -2079,8 +2162,6 @@ BPoseView::CreatePoses(Model** models, PoseInfo* poseInfoArray, int32 count,
 			AddToVSList(pose);
 		}
 
-		BRect poseBounds;
-
 		switch (ViewMode()) {
 			case kListMode:
 			{
@@ -2097,50 +2178,7 @@ BPoseView::CreatePoses(Model** models, PoseInfo* poseInfoArray, int32 count,
 
 			case kIconMode:
 			case kMiniIconMode:
-				if (poseInfo->fInitedDirectory == -1LL || fAlwaysAutoPlace) {
-					if (pose->HasLocation())
-						RemoveFromVSList(pose);
-
-					PlacePose(pose, viewBounds);
-
-					// we set a flag in the pose here to signify that we were
-					// auto placed - after adding all poses to window, we're
-					// going to go back and make sure that the auto placed poses
-					// don't overlap previously positioned icons. If so, we'll
-					// move them to new positions.
-					if (!fAlwaysAutoPlace)
-						pose->SetAutoPlaced(true);
-
-					AddToVSList(pose);
-				}
-
-				// add item to list and draw if necessary
-				fPoseList->AddItem(pose);
-				fMimeTypeListIsDirty = true;
-
-				poseBounds = pose->CalcRect(this);
-
-				if (fEnsurePosesVisible && !viewBounds.Intersects(poseBounds)) {
-					viewBounds.InsetBy(20, 20);
-					RemoveFromVSList(pose);
-					BPoint loc(pose->Location(this));
-					loc.ConstrainTo(viewBounds);
-					pose->SetLocation(loc, this);
-					pose->SetSaveLocation();
-					AddToVSList(pose);
-					poseBounds = pose->CalcRect(this);
-					viewBounds.InsetBy(-20, -20);
-				}
-
-				if (forceDraw && viewBounds.Intersects(poseBounds))
-					Invalidate(poseBounds);
-
-				// if this is the first item then we set extent here
-				if (!fExtent.IsValid())
-					fExtent = poseBounds;
-				else
-					AddToExtent(poseBounds);
-
+				CreateIconModePose(pose, poseInfo, viewBounds, forceDraw);
 				break;
 		}
 		if (model->IsSymLink())
@@ -2281,6 +2319,248 @@ BPoseView::UpdateCount()
 
 
 void
+BPoseView::HandleAddNewPoses(BMessage* message)
+{
+	AddPosesResult* currentPoses;
+	entry_ref ref;
+	if (message->FindPointer("currentPoses",
+			reinterpret_cast<void**>(&currentPoses)) == B_OK
+		&& message->FindRef("ref", &ref) == B_OK) {
+		// check if CreatePoses should be called
+		// (abort if dir has been switched under normal
+		// circumstances, ignore in several special cases)
+		if (AddPosesThreadValid(&ref)) {
+			CreatePoses(currentPoses->fModels, currentPoses->fPoseInfos,
+				currentPoses->fCount, NULL, true, 0, 0, true);
+			currentPoses->ReleaseModels();
+		}
+		delete currentPoses;
+	}
+}
+
+
+void
+BPoseView::CopyAttributesToClipboard()
+{
+	if (!be_clipboard->Lock())
+		return;
+
+	be_clipboard->Clear();
+	BMessage* data = be_clipboard->Data();
+	if (data != NULL) {
+		// copy attributes to the clipboard
+		BMessage state;
+		SaveState(state);
+
+		BMallocIO stream;
+		ssize_t size;
+		if (state.Flatten(&stream, &size) == B_OK) {
+			data->AddData("application/tracker-columns",
+				B_MIME_TYPE, stream.Buffer(), size);
+			be_clipboard->Commit();
+		}
+	}
+	be_clipboard->Unlock();
+}
+
+
+void
+BPoseView::AddSelectionToClipboard(uint32 mode, bool clearClipboard)
+{
+	Model* targetModel = TargetModel();
+	if (targetModel != NULL) {
+		FSClipboardAddPoses(targetModel->NodeRef(), fSelectionList, mode,
+			clearClipboard);
+	}
+}
+
+
+void
+BPoseView::PasteAttributesFromClipboard()
+{
+	if (!be_clipboard->Lock())
+		return;
+
+	BMessage* data = be_clipboard->Data();
+	if (data != NULL) {
+		// find the attributes in the clipboard
+		const void* buffer;
+		ssize_t size;
+		if (data->FindData("application/tracker-columns",
+				B_MIME_TYPE, &buffer, &size) == B_OK) {
+			BMessage state;
+			if (state.Unflatten((const char*)buffer) == B_OK) {
+				// remove all current columns (one always stays)
+				BColumn* old;
+				while ((old = ColumnAt(0)) != NULL) {
+					if (!RemoveColumn(old, false))
+						break;
+				}
+
+				// add new columns
+				for (int32 index = 0; ; index++) {
+					BColumn* column
+						= BColumn::InstantiateFromMessage(state, index);
+					if (column == NULL)
+						break;
+
+					AddColumn(column);
+				}
+
+				// remove the last old one
+				RemoveColumn(old, false);
+
+				// set sorting mode
+				BViewState* viewState
+					= BViewState::InstantiateFromMessage(state);
+				if (viewState != NULL) {
+					SetPrimarySort(viewState->PrimarySort());
+					SetSecondarySort(viewState->SecondarySort());
+					SetReverseSort(viewState->ReverseSort());
+
+					SortPoses();
+					Invalidate();
+				}
+			}
+		}
+	}
+	be_clipboard->Unlock();
+}
+
+
+void
+BPoseView::HandleIconModeMessage(BMessage* message)
+{
+	int32 size = -1;
+	int32 scale;
+	if (message->FindInt32("size", &size) == B_OK) {
+		// Nothing else to do in this case.
+	} else if (message->FindInt32("scale", &scale) == B_OK
+		&& fViewState->ViewMode() == kIconMode) {
+		if (scale == 0 && (int32)UnscaledIconSizeInt() != 32) {
+			switch ((int32)UnscaledIconSizeInt()) {
+				case 40: size = 32; break;
+				case 48: size = 40; break;
+				case 64: size = 48; break;
+				case 96: size = 64; break;
+				case 128: size = 96; break;
+			}
+		} else if (scale == 1 && (int32)UnscaledIconSizeInt() != 128) {
+			switch ((int32)UnscaledIconSizeInt()) {
+				case 32: size = 40; break;
+				case 40: size = 48; break;
+				case 48: size = 64; break;
+				case 64: size = 96; break;
+				case 96: size = 128; break;
+			}
+		}
+	} else {
+		int32 iconSize = fViewState->LastIconSize();
+		if (iconSize < 32 || iconSize > 128) {
+			// uninitialized last icon size?
+			iconSize = 32;
+		}
+		size = iconSize;
+	}
+	if (size <= 0)
+		return;
+	if (size != (int32)UnscaledIconSizeInt())
+		fViewState->SetIconSize(size);
+	SetViewMode(message->what);
+}
+
+
+void
+BPoseView::HandleObserverNoticeChange(BMessage* message)
+{
+	int32 observerWhat;
+	if (message->FindInt32("be:observe_change_what", &observerWhat)
+			== B_OK) {
+		switch (observerWhat) {
+			case kDateFormatChanged:
+				UpdateDateColumns(message);
+				break;
+
+			case kVolumesOnDesktopChanged:
+				AdaptToVolumeChange(message);
+				break;
+
+			case kDesktopIntegrationChanged:
+				AdaptToDesktopIntegrationChange(message);
+				break;
+
+			case kShowSelectionWhenInactiveChanged:
+			{
+				// Updating the settings here will propagate
+				// setting changed from Tracker to all open
+				// file panels as well
+				bool showSelection;
+				if (message->FindBool("ShowSelectionWhenInactive",
+						&showSelection) == B_OK) {
+					fShowSelectionWhenInactive = showSelection;
+					TrackerSettings().SetShowSelectionWhenInactive(
+						fShowSelectionWhenInactive);
+				}
+				Invalidate();
+				break;
+			}
+
+			case kTransparentSelectionChanged:
+			{
+				bool transparentSelection;
+				if (message->FindBool("TransparentSelection",
+						&transparentSelection) == B_OK) {
+					fTransparentSelection = transparentSelection;
+					TrackerSettings().SetTransparentSelection(fTransparentSelection);
+				}
+				break;
+			}
+
+			case kSortFolderNamesFirstChanged:
+				if (ViewMode() == kListMode) {
+					TrackerSettings settings;
+					bool sortFolderNamesFirst;
+					if (message->FindBool("SortFolderNamesFirst",
+						&sortFolderNamesFirst) == B_OK) {
+						settings.SetSortFolderNamesFirst(sortFolderNamesFirst);
+					}
+					NameAttributeText::SetSortFolderNamesFirst(
+						settings.SortFolderNamesFirst());
+					RealNameAttributeText::SetSortFolderNamesFirst(
+						settings.SortFolderNamesFirst());
+					SortPoses();
+					Invalidate();
+				}
+				break;
+
+			case kHideDotFilesChanged:
+			{
+				TrackerSettings settings;
+				bool hideDotFiles;
+				if (message->FindBool("HideDotFiles", &hideDotFiles) == B_OK)
+					settings.SetHideDotFiles(hideDotFiles);
+
+				Refresh();
+				break;
+			}
+
+			case kTypeAheadFilteringChanged:
+			{
+				TrackerSettings settings;
+				bool typeAheadFilter;
+				if (message->FindBool("TypeAheadFiltering", &typeAheadFilter) == B_OK) {
+					settings.SetTypeAheadFiltering(typeAheadFilter);
+					if (IsTypeAheadFiltering() && !typeAheadFilter)
+						StopTypeAheadFiltering();
+				}
+				break;
+			}
+		}
+	}
+}
+
+
+void
 BPoseView::MessageReceived(BMessage* message)
 {
 	if (message->WasDropped() && HandleMessageDropped(message))
@@ -2291,25 +2571,8 @@ BPoseView::MessageReceived(BMessage* message)
 
 	switch (message->what) {
 		case kAddNewPoses:
-		{
-			AddPosesResult* currentPoses;
-			entry_ref ref;
-			if (message->FindPointer("currentPoses",
-					reinterpret_cast<void**>(&currentPoses)) == B_OK
-				&& message->FindRef("ref", &ref) == B_OK) {
-				// check if CreatePoses should be called
-				// (abort if dir has been switched under normal
-				// circumstances, ignore in several special cases)
-				if (AddPosesThreadValid(&ref)) {
-					CreatePoses(currentPoses->fModels,
-						currentPoses->fPoseInfos,
-						currentPoses->fCount, NULL, true, 0, 0, true);
-					currentPoses->ReleaseModels();
-				}
-				delete currentPoses;
-			}
+			HandleAddNewPoses(message);
 			break;
-		}
 
 		case kAddPosesCompleted:
 			AddPosesCompleted();
@@ -2332,46 +2595,9 @@ BPoseView::MessageReceived(BMessage* message)
 				pendingNodeMonitorCache.Add(message);
 			break;
 
-		case kIconMode: {
-			int32 size = -1;
-			int32 scale;
-			if (message->FindInt32("size", &size) == B_OK) {
-				// Nothing else to do in this case.
-			} else if (message->FindInt32("scale", &scale) == B_OK
-				&& fViewState->ViewMode() == kIconMode) {
-				if (scale == 0 && (int32)UnscaledIconSizeInt() != 32) {
-					switch ((int32)UnscaledIconSizeInt()) {
-						case 40: size = 32; break;
-						case 48: size = 40; break;
-						case 64: size = 48; break;
-						case 96: size = 64; break;
-						case 128: size = 96; break;
-					}
-				} else if (scale == 1 && (int32)UnscaledIconSizeInt() != 128) {
-					switch ((int32)UnscaledIconSizeInt()) {
-						case 32: size = 40; break;
-						case 40: size = 48; break;
-						case 48: size = 64; break;
-						case 64: size = 96; break;
-						case 96: size = 128; break;
-					}
-				}
-			} else {
-				int32 iconSize = fViewState->LastIconSize();
-				if (iconSize < 32 || iconSize > 128) {
-					// uninitialized last icon size?
-					iconSize = 32;
-				}
-				size = iconSize;
-			}
-			if (size <= 0)
-				break;
-			if (size != (int32)UnscaledIconSizeInt())
-				fViewState->SetIconSize(size);
-			SetViewMode(message->what);
+		case kIconMode:
+			HandleIconModeMessage(message);
 			break;
-		}
-
 		case kListMode:
 		case kMiniIconMode:
 			SetViewMode(message->what);
@@ -2401,44 +2627,20 @@ BPoseView::MessageReceived(BMessage* message)
 		}
 
 		case B_CUT:
-		{
-			Model* targetModel = TargetModel();
-			if (targetModel != NULL) {
-				FSClipboardAddPoses(targetModel->NodeRef(), fSelectionList,
-					kMoveSelectionTo, true);
-			}
+			AddSelectionToClipboard(kMoveSelectionTo, true);
 			break;
-		}
 
 		case kCutMoreSelectionToClipboard:
-		{
-			Model* targetModel = TargetModel();
-			if (targetModel != NULL) {
-				FSClipboardAddPoses(targetModel->NodeRef(), fSelectionList,
-					kMoveSelectionTo, false);
-			}
+			AddSelectionToClipboard(kMoveSelectionTo, false);
 			break;
-		}
 
 		case B_COPY:
-		{
-			Model* targetModel = TargetModel();
-			if (targetModel != NULL) {
-				FSClipboardAddPoses(targetModel->NodeRef(), fSelectionList,
-					kCopySelectionTo, true);
-			}
+			AddSelectionToClipboard(kCopySelectionTo, true);
 			break;
-		}
 
 		case kCopyMoreSelectionToClipboard:
-		{
-			Model* targetModel = TargetModel();
-			if (targetModel != NULL) {
-				FSClipboardAddPoses(targetModel->NodeRef(), fSelectionList,
-					kCopySelectionTo, false);
-			}
+			AddSelectionToClipboard(kCopySelectionTo, false);
 			break;
-		}
 
 		case B_PASTE:
 			FSClipboardPaste(TargetModel());
@@ -2592,74 +2794,11 @@ BPoseView::MessageReceived(BMessage* message)
 			break;
 
 		case kCopyAttributes:
-			if (be_clipboard->Lock()) {
-				be_clipboard->Clear();
-				BMessage* data = be_clipboard->Data();
-				if (data != NULL) {
-					// copy attributes to the clipboard
-					BMessage state;
-					SaveState(state);
-
-					BMallocIO stream;
-					ssize_t size;
-					if (state.Flatten(&stream, &size) == B_OK) {
-						data->AddData("application/tracker-columns",
-							B_MIME_TYPE, stream.Buffer(), size);
-						be_clipboard->Commit();
-					}
-				}
-				be_clipboard->Unlock();
-			}
+			CopyAttributesToClipboard();
 			break;
 
 		case kPasteAttributes:
-			if (be_clipboard->Lock()) {
-				BMessage* data = be_clipboard->Data();
-				if (data != NULL) {
-					// find the attributes in the clipboard
-					const void* buffer;
-					ssize_t size;
-					if (data->FindData("application/tracker-columns",
-							B_MIME_TYPE, &buffer, &size) == B_OK) {
-						BMessage state;
-						if (state.Unflatten((const char*)buffer) == B_OK) {
-							// remove all current columns (one always stays)
-							BColumn* old;
-							while ((old = ColumnAt(0)) != NULL) {
-								if (!RemoveColumn(old, false))
-									break;
-							}
-
-							// add new columns
-							for (int32 index = 0; ; index++) {
-								BColumn* column
-									= BColumn::InstantiateFromMessage(state,
-										index);
-								if (column == NULL)
-									break;
-
-								AddColumn(column);
-							}
-
-							// remove the last old one
-							RemoveColumn(old, false);
-
-							// set sorting mode
-							BViewState* viewState
-								= BViewState::InstantiateFromMessage(state);
-							if (viewState != NULL) {
-								SetPrimarySort(viewState->PrimarySort());
-								SetSecondarySort(viewState->SecondarySort());
-								SetReverseSort(viewState->ReverseSort());
-
-								SortPoses();
-								Invalidate();
-							}
-						}
-					}
-				}
-				be_clipboard->Unlock();
-			}
+			PasteAttributesFromClipboard();
 			break;
 
 		case kArrangeBy:
@@ -2733,93 +2872,8 @@ BPoseView::MessageReceived(BMessage* message)
 		}
 
 		case B_OBSERVER_NOTICE_CHANGE:
-		{
-			int32 observerWhat;
-			if (message->FindInt32("be:observe_change_what", &observerWhat)
-					== B_OK) {
-				switch (observerWhat) {
-					case kDateFormatChanged:
-						UpdateDateColumns(message);
-						break;
-
-					case kVolumesOnDesktopChanged:
-						AdaptToVolumeChange(message);
-						break;
-
-					case kDesktopIntegrationChanged:
-						AdaptToDesktopIntegrationChange(message);
-						break;
-
-					case kShowSelectionWhenInactiveChanged:
-					{
-						// Updating the settings here will propagate
-						// setting changed from Tracker to all open
-						// file panels as well
-						bool showSelection;
-						if (message->FindBool("ShowSelectionWhenInactive",
-								&showSelection) == B_OK) {
-							fShowSelectionWhenInactive = showSelection;
-							TrackerSettings().SetShowSelectionWhenInactive(
-								fShowSelectionWhenInactive);
-						}
-						Invalidate();
-						break;
-					}
-
-					case kTransparentSelectionChanged:
-					{
-						bool transparentSelection;
-						if (message->FindBool("TransparentSelection",
-								&transparentSelection) == B_OK) {
-							fTransparentSelection = transparentSelection;
-							TrackerSettings().SetTransparentSelection(fTransparentSelection);
-						}
-						break;
-					}
-
-					case kSortFolderNamesFirstChanged:
-						if (ViewMode() == kListMode) {
-							TrackerSettings settings;
-							bool sortFolderNamesFirst;
-							if (message->FindBool("SortFolderNamesFirst",
-								&sortFolderNamesFirst) == B_OK) {
-								settings.SetSortFolderNamesFirst(sortFolderNamesFirst);
-							}
-							NameAttributeText::SetSortFolderNamesFirst(
-								settings.SortFolderNamesFirst());
-							RealNameAttributeText::SetSortFolderNamesFirst(
-								settings.SortFolderNamesFirst());
-							SortPoses();
-							Invalidate();
-						}
-						break;
-
-					case kHideDotFilesChanged:
-					{
-						TrackerSettings settings;
-						bool hideDotFiles;
-						if (message->FindBool("HideDotFiles", &hideDotFiles) == B_OK)
-							settings.SetHideDotFiles(hideDotFiles);
-
-						Refresh();
-						break;
-					}
-
-					case kTypeAheadFilteringChanged:
-					{
-						TrackerSettings settings;
-						bool typeAheadFilter;
-						if (message->FindBool("TypeAheadFiltering", &typeAheadFilter) == B_OK) {
-							settings.SetTypeAheadFiltering(typeAheadFilter);
-							if (IsTypeAheadFiltering() && !typeAheadFilter)
-								StopTypeAheadFiltering();
-						}
-						break;
-					}
-				}
-			}
+			HandleObserverNoticeChange(message);
 			break;
-		}
 
 		default:
 			_inherited::MessageReceived(message);
@@ -3159,6 +3213,77 @@ BPoseView::ReadExtendedPoseInfo(Model* model)
 }
 
 
+BPoint
+BPoseView::ComputeIconScaleOffset(uint32 lastIconSize, bool iconSizeChanged) const
+{
+	// Try to lock the center of the pose view when scaling icons, but not
+	// if we are the desktop.
+	if (IsDesktopView() || !iconSizeChanged)
+		return BPoint(0, 0);
+
+	// definitely changing the icon size, so we will need to scroll
+	BRect bounds(Bounds());
+	BPoint center(bounds.LeftTop());
+	center.x += bounds.Width() / 2.0;
+	center.y += bounds.Height() / 2.0;
+	// convert the center into "unscaled icon placement" space
+	float oldScale = lastIconSize / 32.0;
+	BPoint unscaledCenter(center.x / oldScale, center.y / oldScale);
+	// get the new center in "scaled icon placement" place
+	float newScale = fViewState->IconSize() / 32.0f;
+	BPoint newCenter(unscaledCenter.x * newScale,
+		unscaledCenter.y * newScale);
+	return newCenter - center;
+}
+
+
+void
+BPoseView::UpdateChromeForModeChange(uint32 oldMode, uint32 newMode)
+{
+	// toggle view layout between listmode and non-listmode, if necessary
+	BContainerWindow* window = ContainerWindow();
+	if (oldMode == kListMode) {
+		if (IsTypeAheadFiltering())
+			ClearTypeAheadFiltering();
+
+		if (window != NULL)
+			window->HideAttributesMenu();
+
+		fTitleView->Hide();
+	} else if (newMode == kListMode) {
+		if (window != NULL)
+			window->ShowAttributesMenu();
+
+		fTitleView->Show();
+	}
+}
+
+
+void
+BPoseView::RemapPosesToNewMode(PoseList& newPoseList, bool checkLocations,
+	bool iconSizeChanged, bool mapIcons, BPoint oldGrid, BPoint oldOffset)
+{
+	int32 poseCount = fPoseList->CountItems();
+	for (int32 index = 0; index < poseCount; index++) {
+		BPose* pose = fPoseList->ItemAt(index);
+		if (pose->HasLocation() == false) {
+			newPoseList.AddItem(pose);
+		} else if (checkLocations && !IsValidLocation(pose)) {
+			// this icon has a location, but needs to be remapped, because
+			// it is going out of view for example
+			RemoveFromVSList(pose);
+			newPoseList.AddItem(pose);
+		} else if (iconSizeChanged) {
+			// The pose location is still changed in view coordinates,
+			// so it needs to be changed anyways!
+			pose->SetSaveLocation();
+		} else if (mapIcons) {
+			MapToNewIconMode(pose, oldGrid, oldOffset);
+		}
+	}
+}
+
+
 void
 BPoseView::SetViewMode(uint32 newMode)
 {
@@ -3181,42 +3306,10 @@ BPoseView::SetViewMode(uint32 newMode)
 
 	fViewState->SetViewMode(newMode);
 
-	// Try to lock the center of the pose view when scaling icons, but not
-	// if we are the desktop.
-	BPoint scaleOffset(0, 0);
 	bool iconSizeChanged = newMode == kIconMode && oldMode == kIconMode;
-	if (!IsDesktopView() && iconSizeChanged) {
-		// definitely changing the icon size, so we will need to scroll
-		BRect bounds(Bounds());
-		BPoint center(bounds.LeftTop());
-		center.x += bounds.Width() / 2.0;
-		center.y += bounds.Height() / 2.0;
-		// convert the center into "unscaled icon placement" space
-		float oldScale = lastIconSize / 32.0;
-		BPoint unscaledCenter(center.x / oldScale, center.y / oldScale);
-		// get the new center in "scaled icon placement" place
-		float newScale = fViewState->IconSize() / 32.0f;
-		BPoint newCenter(unscaledCenter.x * newScale,
-			unscaledCenter.y * newScale);
-		scaleOffset = newCenter - center;
-	}
+	BPoint scaleOffset = ComputeIconScaleOffset(lastIconSize, iconSizeChanged);
 
-	// toggle view layout between listmode and non-listmode, if necessary
-	BContainerWindow* window = ContainerWindow();
-	if (oldMode == kListMode) {
-		if (IsTypeAheadFiltering())
-			ClearTypeAheadFiltering();
-
-		if (window != NULL)
-			window->HideAttributesMenu();
-
-		fTitleView->Hide();
-	} else if (newMode == kListMode) {
-		if (window != NULL)
-			window->ShowAttributesMenu();
-
-		fTitleView->Show();
-	}
+	UpdateChromeForModeChange(oldMode, newMode);
 
 	CommitActivePose();
 	SetIconPoseHeight();
@@ -3241,24 +3334,8 @@ BPoseView::SetViewMode(uint32 newMode)
 	PoseList newPoseList(30);
 
 	if (newMode != kListMode) {
-		int32 poseCount = fPoseList->CountItems();
-		for (int32 index = 0; index < poseCount; index++) {
-			BPose* pose = fPoseList->ItemAt(index);
-			if (pose->HasLocation() == false) {
-				newPoseList.AddItem(pose);
-			} else if (checkLocations && !IsValidLocation(pose)) {
-				// this icon has a location, but needs to be remapped, because
-				// it is going out of view for example
-				RemoveFromVSList(pose);
-				newPoseList.AddItem(pose);
-			} else if (iconSizeChanged) {
-				// The pose location is still changed in view coordinates,
-				// so it needs to be changed anyways!
-				pose->SetSaveLocation();
-			} else if (mapIcons) {
-				MapToNewIconMode(pose, oldGrid, oldOffset);
-			}
-		}
+		RemapPosesToNewMode(newPoseList, checkLocations, iconSizeChanged,
+			mapIcons, oldGrid, oldOffset);
 	}
 
 	// invalidate before anything else to avoid flickering, especially when
@@ -3478,7 +3555,8 @@ BPoseView::NewFileFromTemplate(const BMessage* message)
 	Model* targetModel = TargetModel();
 	ThrowOnAssert(targetModel != NULL);
 
-	entry_ref fileRef, templateRef;
+	entry_ref fileRef;
+	entry_ref templateRef;
 	node_ref destNodeRef;
 
 	BDirectory destDir(targetModel->NodeRef());
@@ -3508,7 +3586,8 @@ BPoseView::NewFileFromTemplate(const BMessage* message)
 
 		// copy the data from the template file
 		char buffer[1024];
-		ssize_t readResult, writeResult;
+		ssize_t readResult;
+		ssize_t writeResult;
 		do {
 			readResult = templateFile.Read(buffer, 1024);
 			if (readResult > 0) {
@@ -4132,7 +4211,8 @@ BPoseView::ScrollIntoView(BRect poseRect)
 	if (IsDesktopView())
 		return;
 
-	BPoint oldPos = Bounds().LeftTop(), newPos = oldPos;
+	BPoint oldPos = Bounds().LeftTop();
+	BPoint newPos = oldPos;
 
 	// In list mode, only scroll vertically
 	if (ViewMode() != kListMode) {
@@ -5106,6 +5186,101 @@ BPoseView::MoveSelectionInto(Model* destFolder, BContainerWindow* srcWindow,
 
 
 void
+BPoseView::MoveSelectionWithinSameFolder(BPoseView* sourceView, BPoint dropPoint,
+	BPoint dragStart, bool forceCopy, bool pinToGrid)
+{
+	if (forceCopy) {
+		sourceView->DuplicateSelection(&dragStart, &dropPoint);
+		return;
+	}
+
+	if (sourceView->ViewMode() == kListMode) {
+		// can't move in list view
+		return;
+	}
+
+	BPoint delta = dropPoint - dragStart;
+	int32 selectCount = sourceView->CountSelected();
+	for (int32 index = 0; index < selectCount; index++) {
+		BPose* pose = sourceView->SelectionList()->ItemAt(index);
+
+		// remove pose from VSlist before changing location
+		// so that we "find" the correct pose to remove
+		// need to do this because bsearch uses top of pose
+		// to locate pose to remove
+		sourceView->RemoveFromVSList(pose);
+		BPoint loc(pose->Location(sourceView) + delta);
+		BRect oldBounds(pose->CalcRect(sourceView));
+		if (pinToGrid)
+			loc = sourceView->PinToGrid(loc, sourceView->fGrid, sourceView->fOffset);
+
+		// TODO: don't drop poses under desktop elements
+		//		 ie: replicants, deskbar
+		pose->MoveTo(loc, sourceView);
+
+		sourceView->RemoveFromExtent(oldBounds);
+		sourceView->AddToExtent(pose->CalcRect(sourceView));
+
+		// remove and reinsert pose to keep VSlist sorted
+		sourceView->AddToVSList(pose);
+	}
+}
+
+
+bool
+BPoseView::CanMoveToDestination(Model* destFolder, bool forceCopy, bool createLink,
+	bool destIsTrash)
+{
+	bool okToMove = true;
+
+	if (destFolder->IsRoot()) {
+		BAlert* alert = new BAlert("",
+			B_TRANSLATE("You must drop items on one of the disk icons "
+			"in the \"Disks\" window."), B_TRANSLATE("Cancel"), NULL, NULL,
+			B_WIDTH_AS_USUAL, B_WARNING_ALERT);
+		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
+		alert->Go();
+		okToMove = false;
+	}
+
+	// can't copy to read-only volume
+	BVolume destVolume(destFolder->NodeRef()->device);
+	if (destVolume.InitCheck() == B_OK && destVolume.IsReadOnly()) {
+		BAlert* alert = new BAlert("",
+			B_TRANSLATE("You can't move or copy items to read-only volumes."),
+			B_TRANSLATE("Cancel"), 0, 0, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
+		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
+		alert->Go();
+		okToMove = false;
+	}
+
+	// can't copy items into the trash
+	if (forceCopy && destIsTrash) {
+		BAlert* alert = new BAlert("",
+			B_TRANSLATE("Sorry, you can't copy items to the Trash."),
+			B_TRANSLATE("Cancel"), NULL, NULL, B_WIDTH_AS_USUAL,
+			B_WARNING_ALERT);
+		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
+		alert->Go();
+		okToMove = false;
+	}
+
+	// can't create symlinks into the trash
+	if (createLink && destIsTrash) {
+		BAlert* alert = new BAlert("",
+			B_TRANSLATE("Sorry, you can't create links in the Trash."),
+			B_TRANSLATE("Cancel"), NULL, NULL, B_WIDTH_AS_USUAL,
+			B_WARNING_ALERT);
+		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
+		alert->Go();
+		okToMove = false;
+	}
+
+	return okToMove;
+}
+
+
+void
 BPoseView::MoveSelectionInto(Model* destFolder, BContainerWindow* srcWindow,
 	BContainerWindow* destWindow, uint32 buttons, BPoint dropPoint, bool forceCopy,
 	bool forceMove, bool createLink, bool createRelativeLink, BPoint dragStart, bool pinToGrid)
@@ -5151,42 +5326,8 @@ BPoseView::MoveSelectionInto(Model* destFolder, BContainerWindow* srcWindow,
 	// same folder and not creating a link
 	if (*sourceView->TargetModel()->NodeRef() == *destFolder->NodeRef()
 		&& !(createLink || createRelativeLink)) {
-		if (forceCopy) {
-			sourceView->DuplicateSelection(&dragStart, &dropPoint);
-			return;
-		}
-
-		if (sourceView->ViewMode() == kListMode) {
-			// can't move in list view
-			return;
-		}
-
-		BPoint delta = dropPoint - dragStart;
-		int32 selectCount = sourceView->CountSelected();
-		for (int32 index = 0; index < selectCount; index++) {
-			BPose* pose = sourceView->SelectionList()->ItemAt(index);
-
-			// remove pose from VSlist before changing location
-			// so that we "find" the correct pose to remove
-			// need to do this because bsearch uses top of pose
-			// to locate pose to remove
-			sourceView->RemoveFromVSList(pose);
-			BPoint loc(pose->Location(sourceView) + delta);
-			BRect oldBounds(pose->CalcRect(sourceView));
-			if (pinToGrid)
-				loc = sourceView->PinToGrid(loc, sourceView->fGrid, sourceView->fOffset);
-
-			// TODO: don't drop poses under desktop elements
-			//		 ie: replicants, deskbar
-			pose->MoveTo(loc, sourceView);
-
-			sourceView->RemoveFromExtent(oldBounds);
-			sourceView->AddToExtent(pose->CalcRect(sourceView));
-
-			// remove and reinsert pose to keep VSlist sorted
-			sourceView->AddToVSList(pose);
-		}
-
+		MoveSelectionWithinSameFolder(sourceView, dropPoint, dragStart, forceCopy,
+			pinToGrid);
 		return;
 	}
 
@@ -5196,50 +5337,8 @@ BPoseView::MoveSelectionInto(Model* destFolder, BContainerWindow* srcWindow,
 	// perform asynchronous copy/move
 	forceCopy = forceCopy || (modifiers() & B_OPTION_KEY) != 0;
 
-	bool okToMove = true;
-
-	if (destFolder->IsRoot()) {
-		BAlert* alert = new BAlert("",
-			B_TRANSLATE("You must drop items on one of the disk icons "
-			"in the \"Disks\" window."), B_TRANSLATE("Cancel"), NULL, NULL,
-			B_WIDTH_AS_USUAL, B_WARNING_ALERT);
-		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
-		alert->Go();
-		okToMove = false;
-	}
-
-	// can't copy to read-only volume
-	BVolume destVolume(destFolder->NodeRef()->device);
-	if (destVolume.InitCheck() == B_OK && destVolume.IsReadOnly()) {
-		BAlert* alert = new BAlert("",
-			B_TRANSLATE("You can't move or copy items to read-only volumes."),
-			B_TRANSLATE("Cancel"), 0, 0, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
-		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
-		alert->Go();
-		okToMove = false;
-	}
-
-	// can't copy items into the trash
-	if (forceCopy && destIsTrash) {
-		BAlert* alert = new BAlert("",
-			B_TRANSLATE("Sorry, you can't copy items to the Trash."),
-			B_TRANSLATE("Cancel"), NULL, NULL, B_WIDTH_AS_USUAL,
-			B_WARNING_ALERT);
-		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
-		alert->Go();
-		okToMove = false;
-	}
-
-	// can't create symlinks into the trash
-	if (createLink && destIsTrash) {
-		BAlert* alert = new BAlert("",
-			B_TRANSLATE("Sorry, you can't create links in the Trash."),
-			B_TRANSLATE("Cancel"), NULL, NULL, B_WIDTH_AS_USUAL,
-			B_WARNING_ALERT);
-		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
-		alert->Go();
-		okToMove = false;
-	}
+	bool okToMove = CanMoveToDestination(destFolder, forceCopy, createLink,
+		destIsTrash);
 
 	if (okToMove) {
 		PoseList* selectionList = srcWindow->PoseView()->SelectionList();
@@ -5508,193 +5607,226 @@ BPoseView::NoticeMetaMimeChanged(const BMessage* message)
 }
 
 
-bool
-BPoseView::FSNotification(const BMessage* message)
+void
+BPoseView::HandleEntryCreatedNotification(const BMessage* message)
 {
 	node_ref itemNode;
+	Model* targetModel = TargetModel();
+	TrackerSettings settings;
+
+	ASSERT(targetModel != NULL);
+
+	message->FindInt32("device", &itemNode.device);
+	node_ref dirNode;
+	dirNode.device = itemNode.device;
+	message->FindInt64("directory", (int64*)&dirNode.node);
+	message->FindInt64("node", (int64*)&itemNode.node);
+
+	int32 count = fBrokenLinks->CountItems();
+	bool createPose = true;
+	// Query windows can get notices on different dirNodes
+	// The Disks window can too
+	// So can the Desktop, as long as the integrate flag is on
+	if (targetModel != NULL && dirNode != *targetModel->NodeRef()
+		&& !targetModel->IsQuery()
+		&& !targetModel->IsVirtualDirectory()
+		&& !targetModel->IsRoot()
+		&& (!settings.ShowDisksIcon() || !IsVolumesRoot())) {
+		if (count == 0)
+			return;
+
+		createPose = false;
+	}
+
+	const char* name;
+	if (message->FindString("name", &name) != B_OK) {
+#if DEBUG
+		SERIAL_PRINT(("no name in entry creation message\n"));
+#endif
+		return;
+	}
+	if (count != 0) {
+		// basically, let's say we have a broken link :
+		// ./a_link -> ./some_folder/another_folder/a_target
+		// and that both some_folder and another_folder didn't
+		// exist yet. We are looking if the just created folder
+		// is 'some_folder' and watch it, expecting the creation of
+		// 'another_folder' later and then report the link as fixed.
+		Model* model = new Model(&dirNode, &itemNode, name);
+		if (model->IsDirectory()) {
+			BString createdPath(BPath(model->EntryRef()).Path());
+			BDirectory currentDir(targetModel->EntryRef());
+			BPath createdDir(model->EntryRef());
+			for (int32 i = 0; i < count; i++) {
+				BSymLink link(fBrokenLinks->ItemAt(i)->EntryRef());
+				BPath path;
+				link.MakeLinkedPath(&currentDir, &path);
+				BString pathStr(path.Path());
+				pathStr.Append("/");
+				if (pathStr.Compare(createdPath,
+					createdPath.Length()) == 0) {
+					if (pathStr[createdPath.Length()] != '/')
+						break;
+
+					StopWatchingParentsOf(fBrokenLinks->ItemAt(i)->EntryRef());
+					watch_node(&itemNode, B_WATCH_DIRECTORY, this);
+					break;
+				}
+			}
+		}
+		delete model;
+	}
+	if (createPose)
+		EntryCreated(&dirNode, &itemNode, name);
+
+	TryUpdatingBrokenLinks();
+}
+
+
+void
+BPoseView::HandleEntryRemovedNotification(const BMessage* message)
+{
+	node_ref itemNode;
+	Model* targetModel = TargetModel();
+
+	message->FindInt32("device", &itemNode.device);
+	message->FindInt64("node", (int64*)&itemNode.node);
+
+	// our window itself may be deleted
+	// we must check to see if this comes as a query
+	// notification or a node monitor notification because
+	// if it's a query notification then we're just being told we
+	// no longer match the query, so we don't want to close the window
+	// but it's a node monitor notification then that means our query
+	// file has been deleted so we close the window
+
+	if (message->what == B_NODE_MONITOR && targetModel != NULL
+		&& *(targetModel->NodeRef()) == itemNode) {
+		if (!targetModel->IsRoot()) {
+			// it is impossible to watch for ENTRY_REMOVED in
+			// "/" because the notification is ambiguous - the vnode
+			// is that of the volume but the device is of the parent
+			// not the same as the device of the volume that way we
+			// may get aliasing for volumes with vnodes of 1
+			// (currently the case for iso9660)
+			DisableSaveLocation();
+			Window()->Close();
+		}
+	} else {
+		int32 index;
+		BPose* pose = fPoseList->FindPose(&itemNode, &index);
+		if (pose == NULL) {
+			// couldn't find pose, first check if the node might be
+			// target of a symlink pose;
+			//
+			// What happens when a node and a symlink to it are in the
+			// same window?
+			// They get monitored twice, we get two notifications; the
+			// first one will get caught by the first FindPose, the
+			// second one by the DeepFindPose
+			//
+			pose = fPoseList->DeepFindPose(&itemNode, &index);
+			if (pose != NULL) {
+				DeleteSymLinkPoseTarget(&itemNode, pose, index);
+				return;
+			}
+		}
+
+		DeletePose(&itemNode);
+		TryUpdatingBrokenLinks();
+	}
+}
+
+
+void
+BPoseView::HandleDeviceMountedNotification(const BMessage* message)
+{
 	dev_t device;
 	Model* targetModel = TargetModel();
 	TrackerSettings settings;
 
+	if (message->FindInt32("new device", &device) != B_OK)
+		return;
+
+	BVolume volume(device);
+	if (volume.InitCheck() != B_OK)
+		return;
+
+	ASSERT(targetModel != NULL);
+	if (targetModel->IsRoot() // always create volume poses on root
+		|| ((IsVolumesRoot() && settings.MountVolumesOntoDesktop())
+			&& ((!volume.IsShared() || settings.MountSharedVolumesOntoDesktop())))) {
+		CreateVolumePose(&volume);
+	} else if (targetModel->IsTrash()) {
+		// add trash items from newly mounted volume
+		BDirectory trashDir;
+		BEntry entry;
+		if (FSGetTrashDir(&trashDir, volume.Device()) == B_OK
+			&& trashDir.GetEntry(&entry) == B_OK) {
+			Model model(&entry);
+			if (model.InitCheck() == B_OK)
+				AddPoses(&model);
+		}
+	}
+	TaskLoop* taskLoop = ContainerWindow()->DelayedTaskLoop();
+	ASSERT(taskLoop != NULL);
+	taskLoop->RunLater(NewMemberFunctionObject(
+		&BPoseView::TryUpdatingBrokenLinks, this), 500000);
+		// delay of 500000: wait for volumes to properly finish mounting
+		// without this in the Model::FinishSettingUpType a symlink
+		// to a volume would get initialized as a symlink to a directory
+		// because IsRootDirectory looks like returns false. Either
+		// there is a race condition or I was doing something wrong.
+}
+
+
+void
+BPoseView::HandleDeviceUnmountedNotification(const BMessage* message)
+{
+	dev_t device;
+	Model* targetModel = TargetModel();
+
+	if (message->FindInt32("device", &device) == B_OK) {
+		ASSERT(targetModel != NULL);
+		if (targetModel->NodeRef()->device == device) {
+			if (IsFilePanel()) {
+				// reset location to home directory
+				BMessage message(kSwitchToHome);
+				Window()->PostMessage(&message, this);
+			} else {
+				// close the window from a volume that is gone
+				DisableSaveLocation();
+				Window()->Close();
+			}
+		} else {
+			EachPoseAndModel(fPoseList, &PoseHandleDeviceUnmounted, this, device);
+		}
+	}
+}
+
+
+bool
+BPoseView::FSNotification(const BMessage* message)
+{
 	switch (message->GetInt32("opcode", 0)) {
 		case B_ENTRY_CREATED:
-		{
-			ASSERT(targetModel != NULL);
-
-			message->FindInt32("device", &itemNode.device);
-			node_ref dirNode;
-			dirNode.device = itemNode.device;
-			message->FindInt64("directory", (int64*)&dirNode.node);
-			message->FindInt64("node", (int64*)&itemNode.node);
-
-			int32 count = fBrokenLinks->CountItems();
-			bool createPose = true;
-			// Query windows can get notices on different dirNodes
-			// The Disks window can too
-			// So can the Desktop, as long as the integrate flag is on
-			if (targetModel != NULL && dirNode != *targetModel->NodeRef()
-				&& !targetModel->IsQuery()
-				&& !targetModel->IsVirtualDirectory()
-				&& !targetModel->IsRoot()
-				&& (!settings.ShowDisksIcon() || !IsVolumesRoot())) {
-				if (count == 0)
-					break;
-
-				createPose = false;
-			}
-
-			const char* name;
-			if (message->FindString("name", &name) != B_OK) {
-#if DEBUG
-				SERIAL_PRINT(("no name in entry creation message\n"));
-#endif
-				break;
-			}
-			if (count != 0) {
-				// basically, let's say we have a broken link :
-				// ./a_link -> ./some_folder/another_folder/a_target
-				// and that both some_folder and another_folder didn't
-				// exist yet. We are looking if the just created folder
-				// is 'some_folder' and watch it, expecting the creation of
-				// 'another_folder' later and then report the link as fixed.
-				Model* model = new Model(&dirNode, &itemNode, name);
-				if (model->IsDirectory()) {
-					BString createdPath(BPath(model->EntryRef()).Path());
-					BDirectory currentDir(targetModel->EntryRef());
-					BPath createdDir(model->EntryRef());
-					for (int32 i = 0; i < count; i++) {
-						BSymLink link(fBrokenLinks->ItemAt(i)->EntryRef());
-						BPath path;
-						link.MakeLinkedPath(&currentDir, &path);
-						BString pathStr(path.Path());
-						pathStr.Append("/");
-						if (pathStr.Compare(createdPath,
-							createdPath.Length()) == 0) {
-							if (pathStr[createdPath.Length()] != '/')
-								break;
-
-							StopWatchingParentsOf(fBrokenLinks->ItemAt(i)->EntryRef());
-							watch_node(&itemNode, B_WATCH_DIRECTORY, this);
-							break;
-						}
-					}
-				}
-				delete model;
-			}
-			if (createPose)
-				EntryCreated(&dirNode, &itemNode, name);
-
-			TryUpdatingBrokenLinks();
+			HandleEntryCreatedNotification(message);
 			break;
-		}
 
 		case B_ENTRY_MOVED:
 			return EntryMoved(message);
 			break;
 
 		case B_ENTRY_REMOVED:
-			message->FindInt32("device", &itemNode.device);
-			message->FindInt64("node", (int64*)&itemNode.node);
-
-			// our window itself may be deleted
-			// we must check to see if this comes as a query
-			// notification or a node monitor notification because
-			// if it's a query notification then we're just being told we
-			// no longer match the query, so we don't want to close the window
-			// but it's a node monitor notification then that means our query
-			// file has been deleted so we close the window
-
-			if (message->what == B_NODE_MONITOR && targetModel != NULL
-				&& *(targetModel->NodeRef()) == itemNode) {
-				if (!targetModel->IsRoot()) {
-					// it is impossible to watch for ENTRY_REMOVED in
-					// "/" because the notification is ambiguous - the vnode
-					// is that of the volume but the device is of the parent
-					// not the same as the device of the volume that way we
-					// may get aliasing for volumes with vnodes of 1
-					// (currently the case for iso9660)
-					DisableSaveLocation();
-					Window()->Close();
-				}
-			} else {
-				int32 index;
-				BPose* pose = fPoseList->FindPose(&itemNode, &index);
-				if (pose == NULL) {
-					// couldn't find pose, first check if the node might be
-					// target of a symlink pose;
-					//
-					// What happens when a node and a symlink to it are in the
-					// same window?
-					// They get monitored twice, we get two notifications; the
-					// first one will get caught by the first FindPose, the
-					// second one by the DeepFindPose
-					//
-					pose = fPoseList->DeepFindPose(&itemNode, &index);
-					if (pose != NULL) {
-						DeleteSymLinkPoseTarget(&itemNode, pose, index);
-						break;
-					}
-				}
-
-			 	DeletePose(&itemNode);
-				TryUpdatingBrokenLinks();
-			}
+			HandleEntryRemovedNotification(message);
 			break;
 
 		case B_DEVICE_MOUNTED:
-		{
-			if (message->FindInt32("new device", &device) != B_OK)
-				break;
-
-			BVolume volume(device);
-			if (volume.InitCheck() != B_OK)
-				break;
-
-			ASSERT(targetModel != NULL);
-			if (targetModel->IsRoot() // always create volume poses on root
-				|| ((IsVolumesRoot() && settings.MountVolumesOntoDesktop())
-					&& ((!volume.IsShared() || settings.MountSharedVolumesOntoDesktop())))) {
-				CreateVolumePose(&volume);
-			} else if (targetModel->IsTrash()) {
-				// add trash items from newly mounted volume
-				BDirectory trashDir;
-				BEntry entry;
-				if (FSGetTrashDir(&trashDir, volume.Device()) == B_OK
-					&& trashDir.GetEntry(&entry) == B_OK) {
-					Model model(&entry);
-					if (model.InitCheck() == B_OK)
-						AddPoses(&model);
-				}
-			}
-			TaskLoop* taskLoop = ContainerWindow()->DelayedTaskLoop();
-			ASSERT(taskLoop != NULL);
-			taskLoop->RunLater(NewMemberFunctionObject(
-				&BPoseView::TryUpdatingBrokenLinks, this), 500000);
-				// delay of 500000: wait for volumes to properly finish mounting
-				// without this in the Model::FinishSettingUpType a symlink
-				// to a volume would get initialized as a symlink to a directory
-				// because IsRootDirectory looks like returns false. Either
-				// there is a race condition or I was doing something wrong.
+			HandleDeviceMountedNotification(message);
 			break;
-		}
 
 		case B_DEVICE_UNMOUNTED:
-			if (message->FindInt32("device", &device) == B_OK) {
-				ASSERT(targetModel != NULL);
-				if (targetModel->NodeRef()->device == device) {
-					if (IsFilePanel()) {
-						// reset location to home directory
-						BMessage message(kSwitchToHome);
-						Window()->PostMessage(&message, this);
-					} else {
-						// close the window from a volume that is gone
-						DisableSaveLocation();
-						Window()->Close();
-					}
-				} else {
-					EachPoseAndModel(fPoseList, &PoseHandleDeviceUnmounted, this, device);
-				}
-			}
+			HandleDeviceUnmountedNotification(message);
 			break;
 
 		case B_STAT_CHANGED:
@@ -5779,6 +5911,82 @@ BPoseView::EntryCreated(const node_ref* dirNode, const node_ref* itemNode,
 }
 
 
+void
+BPoseView::ResolveVolumeMoveNode(node_ref* itemNode, const node_ref& dirNode,
+	const char* name)
+{
+	// handle special case of notifying a name change for a volume
+	// - the notification is not enough, because the volume's device
+	// is different than that of the root directory; we have to do a
+	// lookup using the new volume name and get the volume device from there
+	StatStruct st;
+	// get the inode of the root and check if we got a notification on it
+	if (stat("/", &st) >= 0
+		&& st.st_dev == dirNode.device
+		&& st.st_ino == dirNode.node) {
+		BString buffer;
+		buffer << "/" << name;
+		if (stat(buffer.String(), &st) >= 0) {
+			// point the itemNode to the actual volume
+			itemNode->node = st.st_ino;
+			itemNode->device = st.st_dev;
+		}
+	}
+}
+
+
+bool
+BPoseView::HandleInPlaceEntryRename(const node_ref& itemNode,
+	const node_ref& dirNode, const char* name)
+{
+	int32 index;
+	BPose* pose = fPoseList->FindPose(&itemNode, &index);
+	int32 poseListIndex = index;
+	bool visible = true;
+	if (IsFiltering())
+		visible = fFilteredPoseList->FindPose(&itemNode, &index) != NULL;
+
+	if (pose != NULL) {
+		Model* poseModel = pose->TargetModel();
+		ASSERT(poseModel != NULL);
+		poseModel->UpdateEntryRef(&dirNode, name);
+
+		BPoint loc(0, index * fListElemHeight);
+		// if we get a rename then we need to assume that we might
+		// have missed some other attr changed notifications so we
+		// recheck all widgets
+		if (poseModel->OpenNode() == B_OK) {
+			pose->UpdateAllWidgets(index, loc, this);
+			poseModel->CloseNode();
+			_CheckPoseSortOrder(fPoseList, pose, poseListIndex);
+			if (IsFiltering()) {
+				if (!visible && FilterPose(pose)) {
+					BRect bounds = Bounds();
+					float scrollBy = 0;
+					AddPoseToList(fFilteredPoseList, true, true, pose, bounds, scrollBy, true);
+				} else if (visible && !FilterPose(pose))
+					RemoveFilteredPose(pose, index);
+				else if (visible)
+					_CheckPoseSortOrder(fFilteredPoseList, pose, index);
+			}
+		}
+	} else {
+		// also must watch for renames on zombies
+		Model* zombie = FindZombie(&itemNode, &index);
+		if (zombie) {
+			PRINT(("converting model %s from a zombie\n", zombie->Name()));
+			zombie->UpdateEntryRef(&dirNode, name);
+			pose = ConvertZombieToPose(zombie, index);
+		} else
+			return false;
+	}
+	if (pose != NULL)
+		pendingNodeMonitorCache.PoseCreatedOrMoved(this, pose);
+
+	return true;
+}
+
+
 bool
 BPoseView::EntryMoved(const BMessage* message)
 {
@@ -5796,23 +6004,7 @@ BPoseView::EntryMoved(const BMessage* message)
 	if (message->FindString("name", &name) != B_OK)
 		return true;
 
-	// handle special case of notifying a name change for a volume
-	// - the notification is not enough, because the volume's device
-	// is different than that of the root directory; we have to do a
-	// lookup using the new volume name and get the volume device from there
-	StatStruct st;
-	// get the inode of the root and check if we got a notification on it
-	if (stat("/", &st) >= 0
-		&& st.st_dev == dirNode.device
-		&& st.st_ino == dirNode.node) {
-		BString buffer;
-		buffer << "/" << name;
-		if (stat(buffer.String(), &st) >= 0) {
-			// point the dirNode to the actual volume
-			itemNode.node = st.st_ino;
-			itemNode.device = st.st_dev;
-		}
-	}
+	ResolveVolumeMoveNode(&itemNode, dirNode, name);
 
 	Model* targetModel = TargetModel();
 	ThrowOnAssert(targetModel != NULL);
@@ -5837,50 +6029,8 @@ BPoseView::EntryMoved(const BMessage* message)
 	if (oldDir == dirNode.node || targetModel->IsQuery()
 		|| targetModel->IsVirtualDirectory()) {
 		// rename or move of entry in this directory (or query)
-
-		int32 index;
-		BPose* pose = fPoseList->FindPose(&itemNode, &index);
-		int32 poseListIndex = index;
-		bool visible = true;
-		if (IsFiltering())
-			visible = fFilteredPoseList->FindPose(&itemNode, &index) != NULL;
-
-		if (pose != NULL) {
-			Model* poseModel = pose->TargetModel();
-			ASSERT(poseModel != NULL);
-			poseModel->UpdateEntryRef(&dirNode, name);
-
-			BPoint loc(0, index * fListElemHeight);
-			// if we get a rename then we need to assume that we might
-			// have missed some other attr changed notifications so we
-			// recheck all widgets
-			if (poseModel->OpenNode() == B_OK) {
-				pose->UpdateAllWidgets(index, loc, this);
-				poseModel->CloseNode();
-				_CheckPoseSortOrder(fPoseList, pose, poseListIndex);
-				if (IsFiltering()) {
-					if (!visible && FilterPose(pose)) {
-						BRect bounds = Bounds();
-						float scrollBy = 0;
-						AddPoseToList(fFilteredPoseList, true, true, pose, bounds, scrollBy, true);
-					} else if (visible && !FilterPose(pose))
-						RemoveFilteredPose(pose, index);
-					else if (visible)
-						_CheckPoseSortOrder(fFilteredPoseList, pose, index);
-				}
-			}
-		} else {
-			// also must watch for renames on zombies
-			Model* zombie = FindZombie(&itemNode, &index);
-			if (zombie) {
-				PRINT(("converting model %s from a zombie\n", zombie->Name()));
-				zombie->UpdateEntryRef(&dirNode, name);
-				pose = ConvertZombieToPose(zombie, index);
-			} else
-				return false;
-		}
-		if (pose != NULL)
-			pendingNodeMonitorCache.PoseCreatedOrMoved(this, pose);
+		if (!HandleInPlaceEntryRename(itemNode, dirNode, name))
+			return false;
 	} else if (oldDir == thisDirNode.node) {
 		DeletePose(&itemNode);
 	} else if (dirNode.node == thisDirNode.node) {
@@ -5972,20 +6122,9 @@ BPoseView::StopWatchingParentsOf(const entry_ref* ref)
 }
 
 
-bool
-BPoseView::AttributeChanged(const BMessage* message)
+void
+BPoseView::UpdateTargetDragIcon(const node_ref& itemNode, const char* attrName)
 {
-	ASSERT(ContainerWindow() != NULL);
-	ASSERT(CurrentPoseList() != NULL);
-
-	node_ref itemNode;
-	message->FindInt32("device", &itemNode.device);
-	message->FindInt64("node", (int64*)&itemNode.node);
-
-	const char* attrName;
-	if (message->FindString("attr", &attrName) != B_OK)
-		attrName = NULL;
-
 	Model* targetModel = TargetModel();
 	if (ContainerWindow()->ShouldHaveDraggableFolderIcon() && targetModel != NULL
 		&& *targetModel->NodeRef() == itemNode && targetModel->IsNodeOpen()
@@ -6001,9 +6140,113 @@ BPoseView::AttributeChanged(const BMessage* message)
 			}
 		}
 	}
+}
+
+
+void
+BPoseView::UpdatePoseForAttributeChange(BPose* pose, Model* poseModel,
+	const char* attrName, int32& index, const BMessage* message)
+{
+	attr_info info;
+	status_t result = B_OK;
+	for (int32 count = 0; count < 100; count++) {
+		// if node is busy, wait a little, it may be in the
+		// middle of mimeset and we wan't to pick up the changes
+		result = poseModel->OpenNode();
+		if (result == B_OK || result != B_BUSY)
+			break;
+
+		PRINT(("poseModel %s busy, retrying in a bit\n", poseModel->Name()));
+		snooze(10000);
+	}
+	if (result != B_OK) {
+		PRINT(("Cache Error %s\n", strerror(result)));
+		return;
+	}
+
+	bool visible = CurrentPoseList()->FindPose(poseModel->NodeRef(), &index) != NULL;
+	int32 poseListIndex = index;
+
+	BPoint poseLoc;
+	if (ViewMode() == kListMode)
+		poseLoc.Set(0, index * fListElemHeight);
+	else
+		poseLoc = pose->Location(this);
+
+	if (attrName != NULL) {
+		status_t infoStatus = B_ERROR;
+		memset(&info, 0, sizeof(attr_info));
+		if (poseModel->IconAttrChanged(attrName)) {
+			// set icon type manually in case attribute was removed
+			if (strcmp(attrName, kAttrIcon) == 0)
+				info.type = B_VECTOR_ICON_TYPE;
+			else if (strcmp(attrName, kAttrLargeIcon) == 0)
+				info.type = 'ICON';
+			else if (strcmp(attrName, kAttrMiniIcon) == 0)
+				info.type = 'MICN';
+			else if (strcmp(attrName, kAttrThumbnail) == 0)
+				info.type = B_RAW_TYPE;
+
+			info.size = 0;
+				// old size not needed, writing new attr
+			infoStatus = B_OK;
+		} else if (poseModel->Node() != NULL) {
+			// the call below might fail if the attribute has been removed
+			infoStatus = poseModel->Node()->GetAttrInfo(attrName, &info);
+		}
+
+		// update attr
+		pose->UpdateWidgetAndModel(attrName, infoStatus == B_OK ? info.type : 0,
+			index, poseLoc, this, visible);
+		if (strcmp(attrName, kAttrMIMEType) == 0)
+			RefreshMimeTypeList();
+	} else {
+		// update stat
+		pose->UpdateWidgetAndModel(0, 0, index, poseLoc, this, visible);
+	}
+	poseModel->CloseNode();
+
+	if (attrName != NULL) {
+		// note: the following code is wrong, because this sort of hashing
+		// may overlap and we get aliasing
+		uint32 attrHash = AttrHashString(attrName, info.type);
+		if (attrHash == PrimarySort() || attrHash == SecondarySort())
+			_CheckPoseSortOrder(CurrentPoseList(), pose, poseListIndex);
+	} else {
+		int32 fields;
+		if (message->FindInt32("fields", &fields) != B_OK)
+			return;
+
+		for (int i = sizeof(sAttrColumnMap) / sizeof(attr_column_relation); i--;) {
+			uint32 attrHash = sAttrColumnMap[i].attrHash;
+			if (attrHash == PrimarySort() || attrHash == SecondarySort()) {
+				if ((fields & sAttrColumnMap[i].fieldMask) != 0) {
+					_CheckPoseSortOrder(CurrentPoseList(), pose, poseListIndex);
+					break;
+				}
+			}
+		}
+	}
+}
+
+
+bool
+BPoseView::AttributeChanged(const BMessage* message)
+{
+	ASSERT(ContainerWindow() != NULL);
+	ASSERT(CurrentPoseList() != NULL);
+
+	node_ref itemNode;
+	message->FindInt32("device", &itemNode.device);
+	message->FindInt64("node", (int64*)&itemNode.node);
+
+	const char* attrName;
+	if (message->FindString("attr", &attrName) != B_OK)
+		attrName = NULL;
+
+	UpdateTargetDragIcon(itemNode, attrName);
 
 	int32 index;
-	attr_info info;
 	PoseList* posesFound = CurrentPoseList()->FindAllPoses(&itemNode);
 	int32 posesCount = posesFound->CountItems();
 	for (int i = 0; i < posesCount; i++) {
@@ -6015,85 +6258,7 @@ BPoseView::AttributeChanged(const BMessage* message)
 		}
 		ASSERT(poseModel != NULL);
 
-		status_t result = B_OK;
-		for (int32 count = 0; count < 100; count++) {
-			// if node is busy, wait a little, it may be in the
-			// middle of mimeset and we wan't to pick up the changes
-			result = poseModel->OpenNode();
-			if (result == B_OK || result != B_BUSY)
-				break;
-
-			PRINT(("poseModel %s busy, retrying in a bit\n", poseModel->Name()));
-			snooze(10000);
-		}
-		if (result != B_OK) {
-			PRINT(("Cache Error %s\n", strerror(result)));
-			continue;
-		}
-
-		bool visible = CurrentPoseList()->FindPose(poseModel->NodeRef(), &index) != NULL;
-		int32 poseListIndex = index;
-
-		BPoint poseLoc;
-		if (ViewMode() == kListMode)
-			poseLoc.Set(0, index * fListElemHeight);
-		else
-			poseLoc = pose->Location(this);
-
-		if (attrName != NULL) {
-			status_t infoStatus = B_ERROR;
-			memset(&info, 0, sizeof(attr_info));
-			if (poseModel->IconAttrChanged(attrName)) {
-				// set icon type manually in case attribute was removed
-				if (strcmp(attrName, kAttrIcon) == 0)
-					info.type = B_VECTOR_ICON_TYPE;
-				else if (strcmp(attrName, kAttrLargeIcon) == 0)
-					info.type = 'ICON';
-				else if (strcmp(attrName, kAttrMiniIcon) == 0)
-					info.type = 'MICN';
-				else if (strcmp(attrName, kAttrThumbnail) == 0)
-					info.type = B_RAW_TYPE;
-
-				info.size = 0;
-					// old size not needed, writing new attr
-				infoStatus = B_OK;
-			} else if (poseModel->Node() != NULL) {
-				// the call below might fail if the attribute has been removed
-				infoStatus = poseModel->Node()->GetAttrInfo(attrName, &info);
-			}
-
-			// update attr
-			pose->UpdateWidgetAndModel(attrName, infoStatus == B_OK ? info.type : 0,
-				index, poseLoc, this, visible);
-			if (strcmp(attrName, kAttrMIMEType) == 0)
-				RefreshMimeTypeList();
-		} else {
-			// update stat
-			pose->UpdateWidgetAndModel(0, 0, index, poseLoc, this, visible);
-		}
-		poseModel->CloseNode();
-
-		if (attrName != NULL) {
-			// note: the following code is wrong, because this sort of hashing
-			// may overlap and we get aliasing
-			uint32 attrHash = AttrHashString(attrName, info.type);
-			if (attrHash == PrimarySort() || attrHash == SecondarySort())
-				_CheckPoseSortOrder(CurrentPoseList(), pose, poseListIndex);
-		} else {
-			int32 fields;
-			if (message->FindInt32("fields", &fields) != B_OK)
-				continue;
-
-			for (int i = sizeof(sAttrColumnMap) / sizeof(attr_column_relation); i--;) {
-				uint32 attrHash = sAttrColumnMap[i].attrHash;
-				if (attrHash == PrimarySort() || attrHash == SecondarySort()) {
-					if ((fields & sAttrColumnMap[i].fieldMask) != 0) {
-						_CheckPoseSortOrder(CurrentPoseList(), pose, poseListIndex);
-						break;
-					}
-				}
-			}
-		}
+		UpdatePoseForAttributeChange(pose, poseModel, attrName, index, message);
 	}
 	delete posesFound;
 	if (posesCount == 0) {
@@ -7104,82 +7269,82 @@ LinesIntersect(float s1, float e1, float s2, float e2)
 
 
 BPose*
-BPoseView::FindNearbyPose(char arrowKey, int32* poseIndex)
+BPoseView::FindListModeNearbyPose(char arrowKey, BPose* selectedPose,
+	int32* poseIndex)
 {
 	int32 resultIndex = -1;
 	BPose* poseToSelect = NULL;
-	BPose* selectedPose = fSelectionList->LastItem();
+	PoseList* poseList = CurrentPoseList();
 
-	if (ViewMode() == kListMode) {
-		PoseList* poseList = CurrentPoseList();
-
-		switch (arrowKey) {
-			case B_UP_ARROW:
-			case B_LEFT_ARROW:
-				if (selectedPose) {
-					resultIndex = poseList->IndexOf(selectedPose) - 1;
-					poseToSelect = poseList->ItemAt(resultIndex);
-					if (poseToSelect == NULL && arrowKey == B_LEFT_ARROW) {
-						resultIndex = poseList->CountItems() - 1;
-						poseToSelect = poseList->LastItem();
-					}
-				} else {
+	switch (arrowKey) {
+		case B_UP_ARROW:
+		case B_LEFT_ARROW:
+			if (selectedPose) {
+				resultIndex = poseList->IndexOf(selectedPose) - 1;
+				poseToSelect = poseList->ItemAt(resultIndex);
+				if (poseToSelect == NULL && arrowKey == B_LEFT_ARROW) {
 					resultIndex = poseList->CountItems() - 1;
 					poseToSelect = poseList->LastItem();
 				}
-				break;
+			} else {
+				resultIndex = poseList->CountItems() - 1;
+				poseToSelect = poseList->LastItem();
+			}
+			break;
 
-			case B_DOWN_ARROW:
-			case B_RIGHT_ARROW:
-				if (selectedPose) {
-					resultIndex = poseList->IndexOf(selectedPose) + 1;
-					poseToSelect = poseList->ItemAt(resultIndex);
-					if (poseToSelect == NULL && arrowKey == B_RIGHT_ARROW) {
-						resultIndex = 0;
-						poseToSelect = poseList->FirstItem();
-					}
-				} else {
+		case B_DOWN_ARROW:
+		case B_RIGHT_ARROW:
+			if (selectedPose) {
+				resultIndex = poseList->IndexOf(selectedPose) + 1;
+				poseToSelect = poseList->ItemAt(resultIndex);
+				if (poseToSelect == NULL && arrowKey == B_RIGHT_ARROW) {
 					resultIndex = 0;
 					poseToSelect = poseList->FirstItem();
 				}
-				break;
-		}
-		*poseIndex = resultIndex;
-
-		return poseToSelect;
-	}
-
-	// must be in one of the icon modes
-
-	// handle case where there is no current selection
-	if (fSelectionList->IsEmpty()) {
-		// find the upper-left pose (I know it's ugly!)
-		poseToSelect = fVSPoseList->FirstItem();
-		for (int32 index = 0; ;index++) {
-			BPose* pose = fVSPoseList->ItemAt(++index);
-			if (pose == NULL)
-				break;
-
-			if (poseToSelect != NULL) {
-				BRect selectedBounds;
-				selectedBounds = poseToSelect->CalcRect(this);
-				BRect poseRect(pose->CalcRect(this));
-
-				if (poseRect.top > selectedBounds.top)
-					break;
-
-				if (poseRect.left < selectedBounds.left)
-					poseToSelect = pose;
+			} else {
+				resultIndex = 0;
+				poseToSelect = poseList->FirstItem();
 			}
-		}
+			break;
+	}
+	*poseIndex = resultIndex;
 
-		return poseToSelect;
+	return poseToSelect;
+}
+
+
+BPose*
+BPoseView::FindUpperLeftPose()
+{
+	BPose* poseToSelect = NULL;
+	// find the upper-left pose (I know it's ugly!)
+	poseToSelect = fVSPoseList->FirstItem();
+	for (int32 index = 0; ;index++) {
+		BPose* pose = fVSPoseList->ItemAt(++index);
+		if (pose == NULL)
+			break;
+
+		if (poseToSelect != NULL) {
+			BRect selectedBounds;
+			selectedBounds = poseToSelect->CalcRect(this);
+			BRect poseRect(pose->CalcRect(this));
+
+			if (poseRect.top > selectedBounds.top)
+				break;
+
+			if (poseRect.left < selectedBounds.left)
+				poseToSelect = pose;
+		}
 	}
 
-	BRect selectionRect;
-	if (selectedPose != NULL)
-		selectionRect = selectedPose->CalcRect(this);
+	return poseToSelect;
+}
 
+
+BPose*
+BPoseView::FindVisualNearbyPose(char arrowKey, const BRect& selectionRect)
+{
+	BPose* poseToSelect = NULL;
 	BRect bestRect;
 
 	// we're not in list mode so scan visually for pose to select
@@ -7233,6 +7398,30 @@ BPoseView::FindNearbyPose(char arrowKey, int32* poseIndex)
 				break;
 		}
 	}
+	return poseToSelect;
+}
+
+
+BPose*
+BPoseView::FindNearbyPose(char arrowKey, int32* poseIndex)
+{
+	BPose* poseToSelect = NULL;
+	BPose* selectedPose = fSelectionList->LastItem();
+
+	if (ViewMode() == kListMode)
+		return FindListModeNearbyPose(arrowKey, selectedPose, poseIndex);
+
+	// must be in one of the icon modes
+
+	// handle case where there is no current selection
+	if (fSelectionList->IsEmpty())
+		return FindUpperLeftPose();
+
+	BRect selectionRect;
+	if (selectedPose != NULL)
+		selectionRect = selectedPose->CalcRect(this);
+
+	poseToSelect = FindVisualNearbyPose(arrowKey, selectionRect);
 
 	if (poseToSelect != NULL)
 		return poseToSelect;
@@ -7833,19 +8022,23 @@ BPoseView::MakeDragBitmap(BRect dragRect, BPoint where, int32 poseIndex, BPoint&
 	bool fade = false;
 	if (inner.left > dragRect.left) {
 		inner.left = std::max(inner.left - fadeWidth, dragRect.left);
-		fade = fadeLeft = true;
+		fadeLeft = true;
+		fade = true;
 	}
 	if (inner.right < dragRect.right) {
 		inner.right = std::min(inner.right + fadeWidth, dragRect.right);
-		fade = fadeRight = true;
+		fadeRight = true;
+		fade = true;
 	}
 	if (inner.top > dragRect.top) {
 		inner.top = std::max(inner.top - fadeWidth, dragRect.top);
-		fade = fadeTop = true;
+		fadeTop = true;
+		fade = true;
 	}
 	if (inner.bottom < dragRect.bottom) {
 		inner.bottom = std::min(inner.bottom + fadeWidth, dragRect.bottom);
-		fade = fadeBottom = true;
+		fadeBottom = true;
+		fade = true;
 	}
 
 	// set the offset for the dragged bitmap (for the BView::DragMessage() call)
@@ -8861,61 +9054,69 @@ BPoseView::IdentifySelection(bool force)
 
 
 void
+BPoseView::ClearVisiblePoseSelection()
+{
+	const PoseList* poseList = CurrentPoseList();
+	const int32 poseCount = poseList->CountItems();
+
+	if (CountSelected() == 0)
+		return;
+
+	// scan all visible poses first
+	BRect bounds(Bounds());
+
+	if (ViewMode() == kListMode) {
+		int32 startIndex = (int32)(bounds.top / fListElemHeight);
+		BPoint loc(0, startIndex * fListElemHeight);
+
+		const PoseList* poseList = CurrentPoseList();
+		int32 poseCount = poseList->CountItems();
+		for (int32 index = startIndex; index < poseCount; index++) {
+			BPose* pose = poseList->ItemAt(index);
+			if (pose->IsSelected()) {
+				pose->Select(false);
+				Invalidate(pose->CalcRect(loc, this, false));
+			}
+
+			loc.y += fListElemHeight;
+			if (loc.y > bounds.bottom)
+				break;
+		}
+	} else {
+		const int32 startIndex
+			= FirstIndexAtOrBelow((int32)(bounds.top - IconPoseHeight()), true);
+
+		for (int32 index = startIndex; index < poseCount; index++) {
+			BPose* pose = poseList->ItemAt(index);
+			if (pose != NULL) {
+				if (pose->IsSelected()) {
+					pose->Select(false);
+					Invalidate(pose->CalcRect(this));
+				}
+
+				if (pose->Location(this).y > bounds.bottom)
+					break;
+			}
+		}
+	}
+
+	// clear selection state in all poses
+	int32 selectCount = CountSelected();
+	for (int32 index = 0; index < selectCount; index++)
+		fSelectionList->ItemAt(index)->Select(false);
+
+	fSelectionList->MakeEmpty();
+}
+
+
+void
 BPoseView::ClearSelection()
 {
 	CommitActivePose();
 	fSelectionPivotPose = NULL;
 	fRealPivotPose = NULL;
 
-	const PoseList* poseList = CurrentPoseList();
-	const int32 poseCount = poseList->CountItems();
-
-	if (CountSelected() > 0) {
-		// scan all visible poses first
-		BRect bounds(Bounds());
-
-		if (ViewMode() == kListMode) {
-			int32 startIndex = (int32)(bounds.top / fListElemHeight);
-			BPoint loc(0, startIndex * fListElemHeight);
-
-			const PoseList* poseList = CurrentPoseList();
-			int32 poseCount = poseList->CountItems();
-			for (int32 index = startIndex; index < poseCount; index++) {
-				BPose* pose = poseList->ItemAt(index);
-				if (pose->IsSelected()) {
-					pose->Select(false);
-					Invalidate(pose->CalcRect(loc, this, false));
-				}
-
-				loc.y += fListElemHeight;
-				if (loc.y > bounds.bottom)
-					break;
-			}
-		} else {
-			const int32 startIndex
-				= FirstIndexAtOrBelow((int32)(bounds.top - IconPoseHeight()), true);
-
-			for (int32 index = startIndex; index < poseCount; index++) {
-				BPose* pose = poseList->ItemAt(index);
-				if (pose != NULL) {
-					if (pose->IsSelected()) {
-						pose->Select(false);
-						Invalidate(pose->CalcRect(this));
-					}
-
-					if (pose->Location(this).y > bounds.bottom)
-						break;
-				}
-			}
-		}
-
-		// clear selection state in all poses
-		int32 selectCount = CountSelected();
-		for (int32 index = 0; index < selectCount; index++)
-			fSelectionList->ItemAt(index)->Select(false);
-
-		fSelectionList->MakeEmpty();
-	}
+	ClearVisiblePoseSelection();
 
 	fMimeTypesInSelectionCache.MakeEmpty();
 }
@@ -9389,6 +9590,8 @@ BPoseView::DrawViewCommon(const BRect& updateRect)
 		if (startIndex < 0)
 			startIndex = 0;
 
+		// zebra striping: rows alternate between the normal background
+		// and a slightly tinted variant, like the macOS Finder list view
 		BPoint location(0, startIndex * fListElemHeight);
 		for (int32 index = startIndex; index < poseCount; index++) {
 			pose = poseList->ItemAt(index);
@@ -9396,8 +9599,27 @@ BPoseView::DrawViewCommon(const BRect& updateRect)
 				break;
 
 			poseRect = pose->CalcRect(location, this, false);
-			if (updateRect.Intersects(poseRect))
-				pose->Draw(poseRect, updateRect, this, true);
+			if (updateRect.Intersects(poseRect)) {
+				if (!IsDesktopView() && (index % 2 != 0)) {
+					// paint the zebra stripe under the row; the pose draws
+					// its text with the low color over most of the row,
+					// so the stripe is applied after drawing instead
+					pose->Draw(poseRect, updateRect, this, true);
+					BRect rowRect(poseRect);
+					rowRect.right = Bounds().right;
+					PushState();
+					SetDrawingMode(B_OP_ALPHA);
+					SetBlendingMode(B_CONSTANT_ALPHA, B_ALPHA_COMPOSITE);
+					// translucent black: imperceptible over dark text,
+					// subtly darkens the light row background
+					rgb_color stripe = make_color(0, 0, 0, 18);
+					SetHighColor(stripe);
+					FillRect(rowRect & updateRect, B_SOLID_HIGH);
+					PopState();
+				} else {
+					pose->Draw(poseRect, updateRect, this, true);
+				}
+			}
 
 			location.y += fListElemHeight;
 			if (location.y >= updateRect.bottom)
