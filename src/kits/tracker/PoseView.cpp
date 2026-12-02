@@ -2608,6 +2608,126 @@ BPoseView::HandleObserverNoticeChange(BMessage* message)
 
 
 void
+BPoseView::HandleSelectAllMessage()
+{
+	// Select widget if there is an active one
+	BTextWidget* widget;
+	if (ActivePose() && ((widget = ActivePose()->ActiveWidget())) != 0)
+		widget->SelectAll(this);
+	else
+		SelectAll();
+}
+
+
+void
+BPoseView::HandleCancelMessage()
+{
+	if (FSClipboardHasRefs())
+		FSClipboardClear();
+	if (IsTypeAheadFiltering())
+		StopTypeAheadFiltering();
+}
+
+
+void
+BPoseView::HandleCancelSelectionToClipboardMessage()
+{
+	Model* targetModel = TargetModel();
+	if (targetModel != NULL) {
+		FSClipboardRemovePoses(targetModel->NodeRef(),
+			fSelectionList != NULL && CountSelected() > 0
+				? fSelectionList : fPoseList);
+	}
+}
+
+
+void
+BPoseView::HandleClipboardChangeMessage(BMessage* message)
+{
+	node_ref node;
+	message->FindInt32("device", &node.device);
+	message->FindInt64("directory", &node.node);
+
+	Model* targetModel = TargetModel();
+	if (targetModel != NULL && *targetModel->NodeRef() == node)
+		UpdatePosesClipboardModeFromClipboard(message);
+	else if (message->FindBool("clearClipboard")
+		&& HasPosesInClipboard()) {
+		// just remove all poses from clipboard
+		SetHasPosesInClipboard(false);
+		SetPosesClipboardMode(0);
+	}
+}
+
+
+void
+BPoseView::HandleMoveSelectionToTrashMessage()
+{
+	BView* view = Window()->CurrentFocus();
+	if (dynamic_cast<BTextView*>(view) != NULL) {
+		// send B_DELETE to BTextView
+		char bytes[1];
+		bytes[0] = B_DELETE;
+		view->KeyDown(bytes, 1);
+	} else {
+		// send file to Trash
+		DoMoveToTrash();
+	}
+}
+
+
+void
+BPoseView::HandleEditNameMessage()
+{
+	if (ActivePose() != NULL)
+		return;
+
+	BPose* pose = fSelectionList->FirstItem();
+	if (pose == NULL)
+		return;
+
+	BPoint poseLoc;
+	if (ViewMode() == kListMode)
+		poseLoc = BPoint(0, CurrentPoseList()->IndexOf(pose) * fListElemHeight);
+	else
+		poseLoc = pose->Location(this);
+
+	pose->EditFirstWidget(poseLoc, this);
+}
+
+
+void
+BPoseView::HandleArrangeByMessage(BMessage* message)
+{
+	uint32 attrHash;
+	if (message->FindInt32("attr_hash", (int32*)&attrHash) == B_OK) {
+		if (ColumnFor(attrHash) == NULL)
+			HandleAttrMenuItemSelected(message);
+
+		if (PrimarySort() == attrHash)
+			attrHash = 0;
+
+		SetPrimarySort(attrHash);
+		SetSecondarySort(0);
+		Cleanup(true);
+	}
+}
+
+
+void
+BPoseView::HandleCheckTypeaheadMessage()
+{
+	bigtime_t doubleClickSpeed;
+	get_click_speed(&doubleClickSpeed);
+	if (system_time() - fLastKeyTime > (doubleClickSpeed * 2)) {
+		fCountView->SetTypeAhead("");
+		delete fKeyRunner;
+		fKeyRunner = NULL;
+	}
+}
+
+
+void
 BPoseView::MessageReceived(BMessage* message)
 {
 	if (message->WasDropped() && HandleMessageDropped(message))
@@ -2663,15 +2783,8 @@ BPoseView::MessageReceived(BMessage* message)
 			break;
 
 		case B_SELECT_ALL:
-		{
-			// Select widget if there is an active one
-			BTextWidget* widget;
-			if (ActivePose() && ((widget = ActivePose()->ActiveWidget())) != 0)
-				widget->SelectAll(this);
-			else
-				SelectAll();
+			HandleSelectAllMessage();
 			break;
-		}
 
 		case B_CUT:
 			AddSelectionToClipboard(kMoveSelectionTo, true);
@@ -2698,40 +2811,16 @@ BPoseView::MessageReceived(BMessage* message)
 			break;
 
 		case B_CANCEL:
-			if (FSClipboardHasRefs())
-				FSClipboardClear();
-			if (IsTypeAheadFiltering())
-				StopTypeAheadFiltering();
+			HandleCancelMessage();
 			break;
 
 		case kCancelSelectionToClipboard:
-		{
-			Model* targetModel = TargetModel();
-			if (targetModel != NULL) {
-				FSClipboardRemovePoses(targetModel->NodeRef(),
-					fSelectionList != NULL && CountSelected() > 0
-						? fSelectionList : fPoseList);
-			}
+			HandleCancelSelectionToClipboardMessage();
 			break;
-		}
 
 		case kFSClipboardChanges:
-		{
-			node_ref node;
-			message->FindInt32("device", &node.device);
-			message->FindInt64("directory", &node.node);
-
-			Model* targetModel = TargetModel();
-			if (targetModel != NULL && *targetModel->NodeRef() == node)
-				UpdatePosesClipboardModeFromClipboard(message);
-			else if (message->FindBool("clearClipboard")
-				&& HasPosesInClipboard()) {
-				// just remove all poses from clipboard
-				SetHasPosesInClipboard(false);
-				SetPosesClipboardMode(0);
-			}
+			HandleClipboardChangeMessage(message);
 			break;
-		}
 
 		case kInvertSelection:
 			InvertSelection();
@@ -2762,19 +2851,8 @@ BPoseView::MessageReceived(BMessage* message)
 			break;
 
 		case kMoveSelectionToTrash:
-		{
-			BView* view = Window()->CurrentFocus();
-			if (dynamic_cast<BTextView*>(view) != NULL) {
-				// send B_DELETE to BTextView
-				char bytes[1];
-				bytes[0] = B_DELETE;
-				view->KeyDown(bytes, 1);
-			} else {
-				// send file to Trash
-				DoMoveToTrash();
-			}
+			HandleMoveSelectionToTrashMessage();
 			break;
-		}
 
 		case kCleanupAll:
 			Cleanup(true);
@@ -2818,23 +2896,8 @@ BPoseView::MessageReceived(BMessage* message)
 			break;
 
 		case kEditName:
-		{
-			if (ActivePose() != NULL)
-				break;
-
-			BPose* pose = fSelectionList->FirstItem();
-			if (pose == NULL)
-				break;
-
-			BPoint poseLoc;
-			if (ViewMode() == kListMode)
-				poseLoc = BPoint(0, CurrentPoseList()->IndexOf(pose) * fListElemHeight);
-			else
-				poseLoc = pose->Location(this);
-
-			pose->EditFirstWidget(poseLoc, this);
+			HandleEditNameMessage();
 			break;
-		}
 
 		case kOpenParentDir:
 			OpenParent();
@@ -2849,21 +2912,8 @@ BPoseView::MessageReceived(BMessage* message)
 			break;
 
 		case kArrangeBy:
-		{
-			uint32 attrHash;
-			if (message->FindInt32("attr_hash", (int32*)&attrHash) == B_OK) {
-				if (ColumnFor(attrHash) == NULL)
-					HandleAttrMenuItemSelected(message);
-
-				if (PrimarySort() == attrHash)
-					attrHash = 0;
-
-				SetPrimarySort(attrHash);
-				SetSecondarySort(0);
-				Cleanup(true);
-			}
+			HandleArrangeByMessage(message);
 			break;
-		}
 
 		case kArrangeReverseOrder:
 			SetReverseSort(!fViewState->ReverseSort());
@@ -2907,16 +2957,8 @@ BPoseView::MessageReceived(BMessage* message)
 #endif
 
 		case kCheckTypeahead:
-		{
-			bigtime_t doubleClickSpeed;
-			get_click_speed(&doubleClickSpeed);
-			if (system_time() - fLastKeyTime > (doubleClickSpeed * 2)) {
-				fCountView->SetTypeAhead("");
-				delete fKeyRunner;
-				fKeyRunner = NULL;
-			}
+			HandleCheckTypeaheadMessage();
 			break;
-		}
 
 		case B_OBSERVER_NOTICE_CHANGE:
 			HandleObserverNoticeChange(message);
