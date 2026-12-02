@@ -490,6 +490,11 @@ Inode::WriteLockInTransaction(Transaction& transaction)
 	rw_lock_write_lock(&Lock());
 	Node().flags |= HOST_ENDIAN_TO_BFS_INT32(INODE_IN_TRANSACTION);
 
+	// The index updates in the transaction change these, so they must be
+	// restored if it is aborted (see TransactionDone())
+	fTransactionOldSize = fOldSize;
+	fTransactionOldLastModified = fOldLastModified;
+
 	transaction.AddListener(this);
 }
 
@@ -1249,8 +1254,10 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 		// initializing the index failed - it will just update the live
 		// queries in this case
 		if (pos < length || (uint64)pos < (uint64)oldLength) {
-			index.Update(transaction, name, type, oldData, oldLength,
+			status = index.Update(transaction, name, type, oldData, oldLength,
 				indexBuffer, length, this);
+			if (status == B_BAD_INDEX)
+				status = B_OK;
 		}
 	}
 
@@ -1284,8 +1291,10 @@ Inode::RemoveAttribute(Transaction& transaction, const char* name)
 			uint32 length = smallData->DataSize();
 			if (length > MAX_INDEX_KEY_LENGTH)
 				length = MAX_INDEX_KEY_LENGTH;
-			index.Update(transaction, name, smallData->Type(),
+			status = index.Update(transaction, name, smallData->Type(),
 				smallData->Data(), length, NULL, 0, this);
+			if (status != B_OK && status != B_BAD_INDEX)
+				return status;
 		}
 	}
 
@@ -2575,6 +2584,10 @@ Inode::TransactionDone(bool success)
 		// Revert any changes made to the cached bfs_inode
 		// TODO: return code gets eaten
 		UpdateNodeFromDisk();
+
+		// The indices are reverted as well
+		fOldSize = fTransactionOldSize;
+		fOldLastModified = fTransactionOldLastModified;
 	}
 }
 
@@ -2883,12 +2896,28 @@ Inode::Create(Transaction& transaction, Inode* parent, const char* name,
 	inode->UpdateOldLastModified();
 
 	// The "size" & "last_modified" indices don't contain directories.
-	// If adding to these indices fails, the inode creation will not be
-	// harmed; they are considered less important than the "name" index.
+	// If adding to them fails (because the disk is full, for example), the
+	// creation must fail, too: a failed B+tree insertion may leave the index
+	// half changed, so the transaction must not be committed, and an inode
+	// missing from its indices could not be updated there later.
+	status_t indexStatus = B_OK;
 	if (inode->InSizeIndex())
-		index.InsertSize(transaction, inode);
-	if (inode->InLastModifiedIndex())
-		index.InsertLastModified(transaction, inode);
+		indexStatus = index.InsertSize(transaction, inode);
+	if ((indexStatus == B_OK || indexStatus == B_BAD_INDEX)
+		&& inode->InLastModifiedIndex()) {
+		indexStatus = index.InsertLastModified(transaction, inode);
+	}
+	if (indexStatus != B_OK && indexStatus != B_BAD_INDEX) {
+		// As above; the transaction will be aborted
+		if (inode->InNameIndex() && name != NULL)
+			index.RemoveName(transaction, name, inode);
+		if (tree)
+			tree->Remove(transaction, name, inode->ID());
+		else if (parent != NULL && (mode & S_ATTR_DIR) != 0)
+			parent->Node().attributes.SetTo(0, 0, 0);
+
+		RETURN_ERROR(indexStatus);
+	}
 
 	if (inode->NeedsFileCache()) {
 		inode->SetFileCache(file_cache_create(volume->ID(), inode->ID(),
