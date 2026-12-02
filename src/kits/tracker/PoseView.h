@@ -125,6 +125,8 @@ public:
 	void CopyAttributesToClipboard();
 	void AddSelectionToClipboard(uint32 mode, bool clearClipboard);
 	void PasteAttributesFromClipboard();
+	void HandleIconModeMessage(BMessage* message);
+	void HandleObserverNoticeChange(BMessage* message);
 	void DisableSaveLocation();
 
 	virtual void SaveState(BMessage&) const;

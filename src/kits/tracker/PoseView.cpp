@@ -2403,6 +2403,138 @@ BPoseView::PasteAttributesFromClipboard()
 
 
 void
+BPoseView::HandleIconModeMessage(BMessage* message)
+{
+	int32 size = -1;
+	int32 scale;
+	if (message->FindInt32("size", &size) == B_OK) {
+		// Nothing else to do in this case.
+	} else if (message->FindInt32("scale", &scale) == B_OK
+		&& fViewState->ViewMode() == kIconMode) {
+		if (scale == 0 && (int32)UnscaledIconSizeInt() != 32) {
+			switch ((int32)UnscaledIconSizeInt()) {
+				case 40: size = 32; break;
+				case 48: size = 40; break;
+				case 64: size = 48; break;
+				case 96: size = 64; break;
+				case 128: size = 96; break;
+			}
+		} else if (scale == 1 && (int32)UnscaledIconSizeInt() != 128) {
+			switch ((int32)UnscaledIconSizeInt()) {
+				case 32: size = 40; break;
+				case 40: size = 48; break;
+				case 48: size = 64; break;
+				case 64: size = 96; break;
+				case 96: size = 128; break;
+			}
+		}
+	} else {
+		int32 iconSize = fViewState->LastIconSize();
+		if (iconSize < 32 || iconSize > 128) {
+			// uninitialized last icon size?
+			iconSize = 32;
+		}
+		size = iconSize;
+	}
+	if (size <= 0)
+		return;
+	if (size != (int32)UnscaledIconSizeInt())
+		fViewState->SetIconSize(size);
+	SetViewMode(message->what);
+}
+
+
+void
+BPoseView::HandleObserverNoticeChange(BMessage* message)
+{
+	int32 observerWhat;
+	if (message->FindInt32("be:observe_change_what", &observerWhat)
+			== B_OK) {
+		switch (observerWhat) {
+			case kDateFormatChanged:
+				UpdateDateColumns(message);
+				break;
+
+			case kVolumesOnDesktopChanged:
+				AdaptToVolumeChange(message);
+				break;
+
+			case kDesktopIntegrationChanged:
+				AdaptToDesktopIntegrationChange(message);
+				break;
+
+			case kShowSelectionWhenInactiveChanged:
+			{
+				// Updating the settings here will propagate
+				// setting changed from Tracker to all open
+				// file panels as well
+				bool showSelection;
+				if (message->FindBool("ShowSelectionWhenInactive",
+						&showSelection) == B_OK) {
+					fShowSelectionWhenInactive = showSelection;
+					TrackerSettings().SetShowSelectionWhenInactive(
+						fShowSelectionWhenInactive);
+				}
+				Invalidate();
+				break;
+			}
+
+			case kTransparentSelectionChanged:
+			{
+				bool transparentSelection;
+				if (message->FindBool("TransparentSelection",
+						&transparentSelection) == B_OK) {
+					fTransparentSelection = transparentSelection;
+					TrackerSettings().SetTransparentSelection(fTransparentSelection);
+				}
+				break;
+			}
+
+			case kSortFolderNamesFirstChanged:
+				if (ViewMode() == kListMode) {
+					TrackerSettings settings;
+					bool sortFolderNamesFirst;
+					if (message->FindBool("SortFolderNamesFirst",
+						&sortFolderNamesFirst) == B_OK) {
+						settings.SetSortFolderNamesFirst(sortFolderNamesFirst);
+					}
+					NameAttributeText::SetSortFolderNamesFirst(
+						settings.SortFolderNamesFirst());
+					RealNameAttributeText::SetSortFolderNamesFirst(
+						settings.SortFolderNamesFirst());
+					SortPoses();
+					Invalidate();
+				}
+				break;
+
+			case kHideDotFilesChanged:
+			{
+				TrackerSettings settings;
+				bool hideDotFiles;
+				if (message->FindBool("HideDotFiles", &hideDotFiles) == B_OK)
+					settings.SetHideDotFiles(hideDotFiles);
+
+				Refresh();
+				break;
+			}
+
+			case kTypeAheadFilteringChanged:
+			{
+				TrackerSettings settings;
+				bool typeAheadFilter;
+				if (message->FindBool("TypeAheadFiltering", &typeAheadFilter) == B_OK) {
+					settings.SetTypeAheadFiltering(typeAheadFilter);
+					if (IsTypeAheadFiltering() && !typeAheadFilter)
+						StopTypeAheadFiltering();
+				}
+				break;
+			}
+		}
+	}
+}
+
+
+void
 BPoseView::MessageReceived(BMessage* message)
 {
 	if (message->WasDropped() && HandleMessageDropped(message))
@@ -2437,46 +2569,9 @@ BPoseView::MessageReceived(BMessage* message)
 				pendingNodeMonitorCache.Add(message);
 			break;
 
-		case kIconMode: {
-			int32 size = -1;
-			int32 scale;
-			if (message->FindInt32("size", &size) == B_OK) {
-				// Nothing else to do in this case.
-			} else if (message->FindInt32("scale", &scale) == B_OK
-				&& fViewState->ViewMode() == kIconMode) {
-				if (scale == 0 && (int32)UnscaledIconSizeInt() != 32) {
-					switch ((int32)UnscaledIconSizeInt()) {
-						case 40: size = 32; break;
-						case 48: size = 40; break;
-						case 64: size = 48; break;
-						case 96: size = 64; break;
-						case 128: size = 96; break;
-					}
-				} else if (scale == 1 && (int32)UnscaledIconSizeInt() != 128) {
-					switch ((int32)UnscaledIconSizeInt()) {
-						case 32: size = 40; break;
-						case 40: size = 48; break;
-						case 48: size = 64; break;
-						case 64: size = 96; break;
-						case 96: size = 128; break;
-					}
-				}
-			} else {
-				int32 iconSize = fViewState->LastIconSize();
-				if (iconSize < 32 || iconSize > 128) {
-					// uninitialized last icon size?
-					iconSize = 32;
-				}
-				size = iconSize;
-			}
-			if (size <= 0)
-				break;
-			if (size != (int32)UnscaledIconSizeInt())
-				fViewState->SetIconSize(size);
-			SetViewMode(message->what);
+		case kIconMode:
+			HandleIconModeMessage(message);
 			break;
-		}
-
 		case kListMode:
 		case kMiniIconMode:
 			SetViewMode(message->what);
@@ -2751,93 +2846,8 @@ BPoseView::MessageReceived(BMessage* message)
 		}
 
 		case B_OBSERVER_NOTICE_CHANGE:
-		{
-			int32 observerWhat;
-			if (message->FindInt32("be:observe_change_what", &observerWhat)
-					== B_OK) {
-				switch (observerWhat) {
-					case kDateFormatChanged:
-						UpdateDateColumns(message);
-						break;
-
-					case kVolumesOnDesktopChanged:
-						AdaptToVolumeChange(message);
-						break;
-
-					case kDesktopIntegrationChanged:
-						AdaptToDesktopIntegrationChange(message);
-						break;
-
-					case kShowSelectionWhenInactiveChanged:
-					{
-						// Updating the settings here will propagate
-						// setting changed from Tracker to all open
-						// file panels as well
-						bool showSelection;
-						if (message->FindBool("ShowSelectionWhenInactive",
-								&showSelection) == B_OK) {
-							fShowSelectionWhenInactive = showSelection;
-							TrackerSettings().SetShowSelectionWhenInactive(
-								fShowSelectionWhenInactive);
-						}
-						Invalidate();
-						break;
-					}
-
-					case kTransparentSelectionChanged:
-					{
-						bool transparentSelection;
-						if (message->FindBool("TransparentSelection",
-								&transparentSelection) == B_OK) {
-							fTransparentSelection = transparentSelection;
-							TrackerSettings().SetTransparentSelection(fTransparentSelection);
-						}
-						break;
-					}
-
-					case kSortFolderNamesFirstChanged:
-						if (ViewMode() == kListMode) {
-							TrackerSettings settings;
-							bool sortFolderNamesFirst;
-							if (message->FindBool("SortFolderNamesFirst",
-								&sortFolderNamesFirst) == B_OK) {
-								settings.SetSortFolderNamesFirst(sortFolderNamesFirst);
-							}
-							NameAttributeText::SetSortFolderNamesFirst(
-								settings.SortFolderNamesFirst());
-							RealNameAttributeText::SetSortFolderNamesFirst(
-								settings.SortFolderNamesFirst());
-							SortPoses();
-							Invalidate();
-						}
-						break;
-
-					case kHideDotFilesChanged:
-					{
-						TrackerSettings settings;
-						bool hideDotFiles;
-						if (message->FindBool("HideDotFiles", &hideDotFiles) == B_OK)
-							settings.SetHideDotFiles(hideDotFiles);
-
-						Refresh();
-						break;
-					}
-
-					case kTypeAheadFilteringChanged:
-					{
-						TrackerSettings settings;
-						bool typeAheadFilter;
-						if (message->FindBool("TypeAheadFiltering", &typeAheadFilter) == B_OK) {
-							settings.SetTypeAheadFiltering(typeAheadFilter);
-							if (IsTypeAheadFiltering() && !typeAheadFilter)
-								StopTypeAheadFiltering();
-						}
-						break;
-					}
-				}
-			}
+			HandleObserverNoticeChange(message);
 			break;
-		}
 
 		default:
 			_inherited::MessageReceived(message);
