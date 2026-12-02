@@ -128,6 +128,7 @@ public:
 	void CopyAttributesToClipboard();
 	void AddSelectionToClipboard(uint32 mode, bool clearClipboard);
 	void PasteAttributesFromClipboard();
+	void ApplyClipboardColumnState(BMessage& state);
 	void ClearPoseClipboardModes();
 	bool UpdatePoseClipboardMode(BPose* pose, const node_ref& node,
 		uint32 moveMode, int32& foundNodeIndex, const BRect& bounds,
