@@ -754,7 +754,9 @@ intersect_area(VMArea* area, addr_t& address, addr_t& size, addr_t& offset)
 	area, it is deleted. If it covers the beginning or the end, the area is
 	resized accordingly. If the range covers some part in the middle of the
 	area, it is split in two; in this case the second area is returned via
-	\a _secondArea (the variable is left untouched in the other cases).
+	\a _secondArea (the variable is left untouched in the other cases). The
+	pages behind the cut stay mapped, and their mappings and wired ranges move
+	to the second area.
 	The address space must be write locked.
 	The caller must ensure that no part of the given range is wired.
 */
@@ -910,8 +912,10 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 	const addr_t secondSize = area->Size() - offset - size;
 	const off_t secondCacheOffset = area->cache_offset + (secondBase - area->Base());
 
-	// unmap pages
-	unmap_pages(area, address, area->Size() - firstNewSize);
+	// Unmap the cut range only. The pages behind it stay mapped and move to
+	// the second area below: an I/O may have them wired (lock_memory_etc())
+	// and find them through the page tables while it runs.
+	unmap_pages(area, address, size);
 
 	// resize the area
 	status_t error = addressSpace->ResizeArea(area, firstNewSize,
@@ -1056,6 +1060,27 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 		// We need a cache reference for the new area.
 		cache->AcquireRefLocked();
 	}
+
+	// Hand the second area its mappings and wired ranges.
+	if (onlyCacheUser) {
+		// Pages of the source caches may be mapped too.
+		cacheChainLocker.LockAllSourceCaches();
+	}
+	if (area->wiring == B_NO_LOCK) {
+		VMTranslationMap* map = addressSpace->TranslationMap();
+		map->Lock();
+		for (VMAreaMappings::Iterator it = area->mappings.GetIterator();
+				vm_page_mapping* mapping = it.Next();) {
+			if (virtual_page_address(area, mapping->page) < secondBase)
+				continue;
+
+			it.Remove();
+			mapping->area = secondArea;
+			secondArea->mappings.Add(mapping);
+		}
+		map->Unlock();
+	}
+	area->TransferWiredRanges(secondArea, secondBase);
 
 	if (area->page_protections != NULL) {
 		// Copy the protection bits of the first area.
@@ -4957,6 +4982,7 @@ vm_wire_page(team_id team, addr_t address, bool writable,
 		addressSpace = VMAddressSpace::GetKernel();
 	if (addressSpace == NULL)
 		return B_ERROR;
+	info->addressSpace = addressSpace;
 
 	AddressSpaceReadLocker addressSpaceLocker(addressSpace, true);
 
@@ -5009,9 +5035,13 @@ vm_wire_page(team_id team, addr_t address, bool writable,
 
 		if (error != B_OK) {
 			// The page could not be mapped -- clean up.
+			addressSpaceLocker.Lock();
+			area = info->range.area;
+				// cut_area() may have moved the range to a new area
 			VMCache* cache = vm_area_get_locked_cache(area);
 			area->Unwire(&info->range);
 			cache->ReleaseRefAndUnlock();
+			addressSpaceLocker.Unlock();
 			addressSpace->Put();
 			return error;
 		}
@@ -5034,9 +5064,10 @@ void
 vm_unwire_page(VMPageWiringInfo* info)
 {
 	// lock the address space
-	VMArea* area = info->range.area;
-	AddressSpaceReadLocker addressSpaceLocker(area->address_space, false);
+	AddressSpaceReadLocker addressSpaceLocker(info->addressSpace, false);
 		// takes over our reference
+	VMArea* area = info->range.area;
+		// read under the lock: cut_area() may move the range to a new area
 
 	// lock the top cache
 	VMCache* cache = vm_area_get_locked_cache(area);
@@ -5188,6 +5219,8 @@ lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 					false, isUser, &page);
 
 				addressSpaceLocker.Lock();
+				area = range->area;
+					// cut_area() may have moved the range to a new area
 				cacheChainLocker.SetTo(vm_area_get_locked_cache(area));
 				cacheChainLocker.LockAllSourceCaches();
 				map->Lock();
