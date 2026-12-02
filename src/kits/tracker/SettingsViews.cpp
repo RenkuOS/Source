@@ -422,6 +422,7 @@ WindowsSettingsView::WindowsSettingsView()
 	fShowSidebarCheckBox(NULL),
 	fShowBreadcrumbBarCheckBox(NULL),
 	fShowTabsCheckBox(NULL),
+	fShowToolbarCheckBox(NULL),
 	fShowZebraStripesCheckBox(NULL),
 	fOutlineSelectionCheckBox(NULL),
 	fSortFolderNamesFirstCheckBox(NULL),
@@ -434,6 +435,7 @@ WindowsSettingsView::WindowsSettingsView()
 	fShowSidebar(kDefaultShowSidebar),
 	fShowBreadcrumbBar(kDefaultShowBreadcrumbBar),
 	fShowTabs(kDefaultShowTabs),
+	fShowToolbar(kDefaultShowToolbar),
 	fShowZebraStripes(kDefaultShowZebraStripes),
 	fTransparentSelection(kDefaultTransparentSelection),
 	fSortFolderNamesFirst(kDefaultSortFolderNamesFirst),
@@ -464,6 +466,10 @@ WindowsSettingsView::WindowsSettingsView()
 	fShowTabsCheckBox = new BCheckBox("",
 		B_TRANSLATE("Show tabs"),
 		new BMessage(kShowTabsChanged));
+
+	fShowToolbarCheckBox = new BCheckBox("",
+		B_TRANSLATE("Show view-mode toolbar"),
+		new BMessage(kShowToolbarChanged));
 
 	fShowZebraStripesCheckBox = new BCheckBox("",
 		B_TRANSLATE("Zebra-striping in list view"),
@@ -503,6 +509,7 @@ WindowsSettingsView::WindowsSettingsView()
 			.Add(fShowSidebarCheckBox)
 			.Add(fShowTabsCheckBox)
 			.Add(fShowBreadcrumbBarCheckBox)
+			.Add(fShowToolbarCheckBox)
 			.SetInsets(0, spacing, 0, 0)
 			.End()
 		.AddGroup(B_VERTICAL, 2)
@@ -528,6 +535,7 @@ WindowsSettingsView::AttachedToWindow()
 	fShowSidebarCheckBox->SetTarget(this);
 	fShowBreadcrumbBarCheckBox->SetTarget(this);
 	fShowTabsCheckBox->SetTarget(this);
+	fShowToolbarCheckBox->SetTarget(this);
 	fShowZebraStripesCheckBox->SetTarget(this);
 	fShowFullPathInTitleBarCheckBox->SetTarget(this);
 	fOutlineSelectionCheckBox->SetTarget(this);
@@ -593,6 +601,12 @@ WindowsSettingsView::MessageReceived(BMessage* message)
 		case kShowTabsChanged:
 			settings.SetShowTabs(fShowTabsCheckBox->Value() == 1);
 			tracker->SendNotices(kShowTabsChanged);
+			Window()->PostMessage(kSettingsContentsModified);
+			break;
+
+		case kShowToolbarChanged:
+			settings.SetShowToolbar(fShowToolbarCheckBox->Value() == 1);
+			tracker->SendNotices(kShowToolbarChanged);
 			Window()->PostMessage(kSettingsContentsModified);
 			break;
 
@@ -709,6 +723,11 @@ WindowsSettingsView::SetDefaults()
 		tracker->SendNotices(kShowTabsChanged);
 	}
 
+	if (settings.ShowToolbar() != kDefaultShowToolbar) {
+		settings.SetShowToolbar(kDefaultShowToolbar);
+		tracker->SendNotices(kShowToolbarChanged);
+	}
+
 	if (settings.ShowZebraStripes() != kDefaultShowZebraStripes) {
 		settings.SetShowZebraStripes(kDefaultShowZebraStripes);
 		tracker->SendNotices(kShowZebraStripesChanged);
@@ -759,6 +778,7 @@ WindowsSettingsView::IsDefaultable() const
 		|| settings.ShowSidebar() != kDefaultShowSidebar
 		|| settings.ShowBreadcrumbBar() != kDefaultShowBreadcrumbBar
 		|| settings.ShowTabs() != kDefaultShowTabs
+		|| settings.ShowToolbar() != kDefaultShowToolbar
 		|| settings.ShowZebraStripes() != kDefaultShowZebraStripes
 		|| settings.TransparentSelection() != kDefaultTransparentSelection
 		|| settings.SortFolderNamesFirst() != kDefaultSortFolderNamesFirst
@@ -800,6 +820,11 @@ WindowsSettingsView::Revert()
 	if (settings.ShowTabs() != fShowTabs) {
 		settings.SetShowTabs(fShowTabs);
 		tracker->SendNotices(kShowTabsChanged);
+	}
+
+	if (settings.ShowToolbar() != fShowToolbar) {
+		settings.SetShowToolbar(fShowToolbar);
+		tracker->SendNotices(kShowToolbarChanged);
 	}
 
 	if (settings.ShowZebraStripes() != fShowZebraStripes) {
@@ -859,6 +884,7 @@ WindowsSettingsView::ShowCurrentSettings()
 	fShowSidebarCheckBox->SetValue(settings.ShowSidebar());
 	fShowBreadcrumbBarCheckBox->SetValue(settings.ShowBreadcrumbBar());
 	fShowTabsCheckBox->SetValue(settings.ShowTabs());
+	fShowToolbarCheckBox->SetValue(settings.ShowToolbar());
 	fShowZebraStripesCheckBox->SetValue(settings.ShowZebraStripes());
 	fOutlineSelectionCheckBox->SetValue(settings.TransparentSelection()
 		? B_CONTROL_OFF : B_CONTROL_ON);
@@ -881,6 +907,7 @@ WindowsSettingsView::RecordRevertSettings()
 	fShowSidebar = settings.ShowSidebar();
 	fShowBreadcrumbBar = settings.ShowBreadcrumbBar();
 	fShowTabs = settings.ShowTabs();
+	fShowToolbar = settings.ShowToolbar();
 	fShowZebraStripes = settings.ShowZebraStripes();
 	fTransparentSelection = settings.TransparentSelection();
 	fSortFolderNamesFirst = settings.SortFolderNamesFirst();
@@ -901,6 +928,7 @@ WindowsSettingsView::IsRevertable() const
 		|| fShowSidebar != settings.ShowSidebar()
 		|| fShowBreadcrumbBar != settings.ShowBreadcrumbBar()
 		|| fShowTabs != settings.ShowTabs()
+		|| fShowToolbar != settings.ShowToolbar()
 		|| fShowZebraStripes != settings.ShowZebraStripes()
 		|| fTransparentSelection != settings.TransparentSelection()
 		|| fSortFolderNamesFirst != settings.SortFolderNamesFirst()

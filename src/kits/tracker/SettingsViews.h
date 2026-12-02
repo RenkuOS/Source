@@ -122,6 +122,7 @@ private:
 	BCheckBox* fShowSidebarCheckBox;
 	BCheckBox* fShowBreadcrumbBarCheckBox;
 	BCheckBox* fShowTabsCheckBox;
+	BCheckBox* fShowToolbarCheckBox;
 	BCheckBox* fShowZebraStripesCheckBox;
 	BCheckBox* fOutlineSelectionCheckBox;
 	BCheckBox* fSortFolderNamesFirstCheckBox;
@@ -135,6 +136,7 @@ private:
 	bool fShowSidebar;
 	bool fShowBreadcrumbBar;
 	bool fShowTabs;
+	bool fShowToolbar;
 	bool fShowZebraStripes;
 	bool fTransparentSelection;
 	bool fSortFolderNamesFirst;

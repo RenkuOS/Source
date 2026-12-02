@@ -103,6 +103,7 @@ public:
 	void SetTransparentSelection(bool);
 
 	bool SingleWindowBrowse();
+	bool SingleWindowBrowseActive();
 	void SetSingleWindowBrowse(bool);
 	bool ShowNavigator();
 	void SetShowNavigator(bool);
@@ -112,6 +113,8 @@ public:
 	void SetShowBreadcrumbBar(bool);
 	bool ShowTabs();
 	void SetShowTabs(bool);
+	bool ShowToolbar();
+	void SetShowToolbar(bool);
 	bool ShowZebraStripes();
 	void SetShowZebraStripes(bool);
 

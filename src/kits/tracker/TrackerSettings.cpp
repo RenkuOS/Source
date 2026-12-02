@@ -74,6 +74,7 @@ private:
 	BooleanValueSetting* fShowSidebar;
 	BooleanValueSetting* fShowBreadcrumbBar;
 	BooleanValueSetting* fShowTabs;
+	BooleanValueSetting* fShowToolbar;
 	BooleanValueSetting* fShowZebraStripes;
 	BooleanValueSetting* fShowSelectionWhenInactive;
 	BooleanValueSetting* fTransparentSelection;
@@ -140,6 +141,7 @@ TTrackerState::TTrackerState()
 	fShowSidebar(NULL),
 	fShowBreadcrumbBar(NULL),
 	fShowTabs(NULL),
+	fShowToolbar(NULL),
 	fShowZebraStripes(NULL),
 	fShowSelectionWhenInactive(NULL),
 	fTransparentSelection(NULL),
@@ -174,6 +176,7 @@ TTrackerState::TTrackerState(const TTrackerState&)
 	fShowSidebar(NULL),
 	fShowBreadcrumbBar(NULL),
 	fShowTabs(NULL),
+	fShowToolbar(NULL),
 	fShowZebraStripes(NULL),
 	fShowSelectionWhenInactive(NULL),
 	fTransparentSelection(NULL),
@@ -240,6 +243,7 @@ TTrackerState::LoadSettingsIfNeeded()
 	Add(fShowSidebar = new BooleanValueSetting("ShowSidebar", kDefaultShowSidebar));
 	Add(fShowBreadcrumbBar = new BooleanValueSetting("ShowBreadcrumbBar", kDefaultShowBreadcrumbBar));
 	Add(fShowTabs = new BooleanValueSetting("ShowTabs", kDefaultShowTabs));
+	Add(fShowToolbar = new BooleanValueSetting("ShowToolbar", kDefaultShowToolbar));
 	Add(fShowZebraStripes = new BooleanValueSetting("ShowZebraStripes", kDefaultShowZebraStripes));
 	Add(fTransparentSelection
 		= new BooleanValueSetting("TransparentSelection", kDefaultTransparentSelection));
@@ -530,6 +534,13 @@ TrackerSettings::SingleWindowBrowse()
 }
 
 
+bool
+TrackerSettings::SingleWindowBrowseActive()
+{
+	return SingleWindowBrowse() || ShowToolbar();
+}
+
+
 void
 TrackerSettings::SetSingleWindowBrowse(bool enabled)
 {
@@ -590,6 +601,20 @@ void
 TrackerSettings::SetShowTabs(bool enabled)
 {
 	gTrackerState.fShowTabs->SetValue(enabled);
+}
+
+
+bool
+TrackerSettings::ShowToolbar()
+{
+	return gTrackerState.fShowToolbar->Value();
+}
+
+
+void
+TrackerSettings::SetShowToolbar(bool enabled)
+{
+	gTrackerState.fShowToolbar->SetValue(enabled);
 }
 
 
