@@ -119,6 +119,14 @@ public:
 	void AddColumnList(BObjectList<BColumn>*list);
 	virtual void SaveColumnState(AttributeStreamNode*);
 	virtual void SavePoseLocations(BRect* frameIfDesktop = NULL);
+	void SaveOnePoseLocation(BPose* pose, Model* targetModel,
+		bool isDesktop, BRect* frameIfDesktop);
+	void HandleAddNewPoses(BMessage* message);
+	void CopyAttributesToClipboard();
+	void AddSelectionToClipboard(uint32 mode, bool clearClipboard);
+	void PasteAttributesFromClipboard();
+	void HandleIconModeMessage(BMessage* message);
+	void HandleObserverNoticeChange(BMessage* message);
 	void DisableSaveLocation();
 
 	virtual void SaveState(BMessage&) const;
@@ -490,6 +498,23 @@ protected:
 	virtual void CreatePoses(Model**models, PoseInfo* poseInfoArray, int32 count,
 		BPose** resultingPoses, bool insertionSort = true, int32* lastPoseIndexPointer = 0,
 		BRect* boundsPointer = 0, bool forceDraw = false);
+	void CreateIconModePose(BPose* pose, PoseInfo* poseInfo, BRect viewBounds,
+		bool forceDraw);
+	BPoint ComputeIconScaleOffset(uint32 lastIconSize, bool iconSizeChanged) const;
+	void UpdateChromeForModeChange(uint32 oldMode, uint32 newMode);
+	void RemapPosesToNewMode(PoseList& newPoseList, bool checkLocations,
+		bool iconSizeChanged, bool mapIcons, BPoint oldGrid, BPoint oldOffset);
+	void ResolveVolumeMoveNode(node_ref* itemNode, const node_ref& dirNode,
+		const char* name);
+	bool HandleInPlaceEntryRename(const node_ref& itemNode,
+		const node_ref& dirNode, const char* name);
+	void UpdateTargetDragIcon(const node_ref& itemNode, const char* attrName);
+	void UpdatePoseForAttributeChange(BPose* pose, Model* poseModel,
+		const char* attrName, int32& index, const BMessage* message);
+	BPose* FindListModeNearbyPose(char arrowKey, BPose* selectedPose,
+		int32* poseIndex);
+	BPose* FindUpperLeftPose();
+	BPose* FindVisualNearbyPose(char arrowKey, const BRect& selectionRect);
 	void CreateVolumePose(BVolume*);
 
 	virtual void CreateRootPose();
