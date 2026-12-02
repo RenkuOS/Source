@@ -2336,6 +2336,52 @@ BPoseView::UpdateCount()
 
 
 void
+BPoseView::HandleAddNewPoses(BMessage* message)
+{
+	AddPosesResult* currentPoses;
+	entry_ref ref;
+	if (message->FindPointer("currentPoses",
+			reinterpret_cast<void**>(&currentPoses)) == B_OK
+		&& message->FindRef("ref", &ref) == B_OK) {
+		// check if CreatePoses should be called
+		// (abort if dir has been switched under normal
+		// circumstances, ignore in several special cases)
+		if (AddPosesThreadValid(&ref)) {
+			CreatePoses(currentPoses->fModels, currentPoses->fPoseInfos,
+				currentPoses->fCount, NULL, true, 0, 0, true);
+			currentPoses->ReleaseModels();
+		}
+		delete currentPoses;
+	}
+}
+
+
+void
+BPoseView::CopyAttributesToClipboard()
+{
+	if (!be_clipboard->Lock())
+		return;
+
+	be_clipboard->Clear();
+	BMessage* data = be_clipboard->Data();
+	if (data != NULL) {
+		// copy attributes to the clipboard
+		BMessage state;
+		SaveState(state);
+
+		BMallocIO stream;
+		ssize_t size;
+		if (state.Flatten(&stream, &size) == B_OK) {
+			data->AddData("application/tracker-columns",
+				B_MIME_TYPE, stream.Buffer(), size);
+			be_clipboard->Commit();
+		}
+	}
+	be_clipboard->Unlock();
+}
+
+
+void
 BPoseView::AddSelectionToClipboard(uint32 mode, bool clearClipboard)
 {
 	Model* targetModel = TargetModel();
@@ -2410,25 +2456,8 @@ BPoseView::MessageReceived(BMessage* message)
 
 	switch (message->what) {
 		case kAddNewPoses:
-		{
-			AddPosesResult* currentPoses;
-			entry_ref ref;
-			if (message->FindPointer("currentPoses",
-					reinterpret_cast<void**>(&currentPoses)) == B_OK
-				&& message->FindRef("ref", &ref) == B_OK) {
-				// check if CreatePoses should be called
-				// (abort if dir has been switched under normal
-				// circumstances, ignore in several special cases)
-				if (AddPosesThreadValid(&ref)) {
-					CreatePoses(currentPoses->fModels,
-						currentPoses->fPoseInfos,
-						currentPoses->fCount, NULL, true, 0, 0, true);
-					currentPoses->ReleaseModels();
-				}
-				delete currentPoses;
-			}
+			HandleAddNewPoses(message);
 			break;
-		}
 
 		case kAddPosesCompleted:
 			AddPosesCompleted();
@@ -2687,24 +2716,7 @@ BPoseView::MessageReceived(BMessage* message)
 			break;
 
 		case kCopyAttributes:
-			if (be_clipboard->Lock()) {
-				be_clipboard->Clear();
-				BMessage* data = be_clipboard->Data();
-				if (data != NULL) {
-					// copy attributes to the clipboard
-					BMessage state;
-					SaveState(state);
-
-					BMallocIO stream;
-					ssize_t size;
-					if (state.Flatten(&stream, &size) == B_OK) {
-						data->AddData("application/tracker-columns",
-							B_MIME_TYPE, stream.Buffer(), size);
-						be_clipboard->Commit();
-					}
-				}
-				be_clipboard->Unlock();
-			}
+			CopyAttributesToClipboard();
 			break;
 
 		case kPasteAttributes:
