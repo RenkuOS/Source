@@ -132,6 +132,7 @@ public:
 		bool fullInvalidateNeeded);
 	void HandleIconModeMessage(BMessage* message);
 	void HandleObserverNoticeChange(BMessage* message);
+	void HandleSortFolderNamesFirstChange(BMessage* message);
 	void HandleSelectAllMessage();
 	void HandleCancelMessage();
 	void HandleCancelSelectionToClipboardMessage();
