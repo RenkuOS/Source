@@ -116,6 +116,7 @@ private:
 	volatile bool				fUpdateSettings;
 
 			bool				fIsTouchpad;
+			int32				fTouchpadSpeed;
 			TouchpadMovement	fTouchpadMovementMaker;
 			BMessage*			fTouchpadSettingsMessage;
 			BLocker				fTouchpadSettingsLock;
@@ -142,6 +143,7 @@ MouseDevice::MouseDevice(MouseInputDevice& target, const char* driverPath)
 	fActive(false),
 	fUpdateSettings(false),
 	fIsTouchpad(false),
+	fTouchpadSpeed(kDefaultTouchpadSettings.trackpad_speed),
 	fTouchpadSettingsMessage(NULL),
 	fTouchpadSettingsLock("Touchpad settings lock")
 {
@@ -605,6 +607,11 @@ MouseDevice::_UpdateSettings()
 	if (get_mouse_speed(fDeviceRef.name, &fSettings.accel.speed) != B_OK)
 		LOG_ERROR("error when get_mouse_speed\n");
 	else {
+		// A touchpad's speed is the one in its touchpad settings, which
+		// the Input preferences keep together with the input_server's; a
+		// touchpad they never set gets the touchpad default, not a mouse's.
+		if (fIsTouchpad)
+			fSettings.accel.speed = fTouchpadSpeed;
 		if (get_mouse_acceleration(fDeviceRef.name, &fSettings.accel.accel_factor) != B_OK)
 			LOG_ERROR("error when get_mouse_acceleration\n");
 		else {
@@ -665,9 +672,13 @@ MouseDevice::_UpdateTouchpadSettings(BMessage* message)
 		&settings.finger_click);
 	message->FindBool("software_button_areas",
 		&settings.software_button_areas);
+	message->FindInt32("trackpad_speed", &settings.trackpad_speed);
 
-	if (fIsTouchpad)
+	if (fIsTouchpad) {
 		fTouchpadMovementMaker.SetSettings(settings);
+		fTouchpadSpeed = settings.trackpad_speed;
+		fSettings.accel.speed = fTouchpadSpeed;
+	}
 
 	return B_OK;
 }

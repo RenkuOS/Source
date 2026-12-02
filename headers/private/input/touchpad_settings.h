@@ -52,7 +52,7 @@ const static touchpad_settings kDefaultTouchpadSettings = {
 	10,
 	20,
 	30,
-	65536,
+	185360,		// trackpad_speed: 8 * kTouchpadSpeedBase
 	65536,
 	false,
 	true,
@@ -62,5 +62,11 @@ const static touchpad_settings kDefaultTouchpadSettings = {
 };
 
 #define TOUCHPAD_SETTINGS_FILE "Touchpad_settings"
+
+// The Input preferences' trackpad speed slider runs from this speed at its
+// slow end through 64 times it at its fast end; the default, 8 times it, is
+// in the middle. Mice keep their own scale (8192 at the slow end): a
+// trackpad wants about 2.8 times a mouse's speed.
+static const int32 kTouchpadSpeedBase = 23170;
 
 #endif	/* TOUCHPAD_SETTINGS_H */

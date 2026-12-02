@@ -201,8 +201,9 @@ TouchpadPref::SaveSettings()
 void
 TouchpadPref::SetSpeed(int32 speed)
 {
-	int32 value = (int32)pow(2, speed * 6.0 / 1000) * 8192;
-		// slow = 8192, fast = 524287; taken from InputMouse.cpp
+	// slow = kTouchpadSpeedBase, middle (the default) 8 times it, fast 64
+	// times it
+	int32 value = (int32)(pow(2, speed * 6.0 / 1000) * kTouchpadSpeedBase);
 	if (set_mouse_speed(fTouchPad->Name(), value) == B_OK) {
 		fSettings.trackpad_speed = value;
 		UpdateRunningSettings();
