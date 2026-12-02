@@ -614,6 +614,9 @@ protected:
 		// returns rectangle that needs invalidating
 	void CloseGapInList(BRect* invalidRect);
 	int32 FirstIndexAtOrBelow(int32 y, bool constrainIndex = true) const;
+	void InsertPoseWithVisualShift(PoseList* list, BPose* pose, int32 poseIndex,
+		const BRect& poseBounds, const BRect& viewBounds, float& listViewScrollBy,
+		bool& addedItem, bool& needToDraw);
 	void AddToVSList(BPose*);
 	int32 RemoveFromVSList(const BPose*);
 	BPose* FindNearbyPose(char arrow, int32* index);
