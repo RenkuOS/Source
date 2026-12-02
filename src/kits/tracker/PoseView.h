@@ -44,6 +44,7 @@ All rights reserved.
 
 #include "AttributeStream.h"
 #include "ContainerWindow.h"
+#include "FSUtils.h"
 #include "Model.h"
 #include "PendingNodeMonitorCache.h"
 #include "PoseList.h"
@@ -502,6 +503,8 @@ protected:
 
 	// pose info read/write calls
 	void ReadPoseInfo(Model*, PoseInfo*);
+	ReadAttrResult ReadPoseInfoAttribute(Model* model, PoseInfo* poseInfo);
+	ReadAttrResult ReadRegularPoseInfoAttribute(Model* model, PoseInfo* poseInfo);
 	ExtendedPoseInfo* ReadExtendedPoseInfo(Model*);
 
 	void _CheckPoseSortOrder(PoseList* list, BPose*, int32 index);

@@ -3171,16 +3171,49 @@ BPoseView::HandleAttrMenuItemSelected(BMessage* message)
 const int32 kSanePoseLocation = 50000;
 
 
-void
-BPoseView::ReadPoseInfo(Model* model, PoseInfo* poseInfo)
+ReadAttrResult
+BPoseView::ReadRegularPoseInfoAttribute(Model* model, PoseInfo* poseInfo)
 {
-	BModelOpener opener(model);
-	if (model->Node() == NULL)
-		return;
-
+	ASSERT(model->IsNodeOpen());
+	time_t now = time(NULL);
 	ReadAttrResult result = kReadAttrFailed;
-	BEntry entry;
-	model->GetEntry(&entry);
+
+	for (int32 count = 10; count >= 0; count--) {
+		if (model->Node() == NULL)
+			break;
+
+		result = ReadAttr(model->Node(), kAttrPoseInfo, kAttrPoseInfoForeign,
+			B_RAW_TYPE, 0, poseInfo, sizeof(*poseInfo), &PoseInfo::EndianSwap);
+
+		if (result != kReadAttrFailed) {
+			// got it, bail
+			break;
+		}
+
+		// if we're in one of the icon modes and it's a newly created item
+		// then we're going to retry a few times to see if we can get some
+		// pose info to properly place the icon
+		if (ViewMode() == kListMode)
+			break;
+
+		const StatStruct* stat = model->StatBuf();
+		if (stat->st_crtime < now - 5 || stat->st_crtime > now)
+			break;
+
+		//PRINT(("retrying to read pose info for %s, %d\n",
+		//	model->Name(), count));
+
+		snooze(10000);
+	}
+
+	return result;
+}
+
+
+ReadAttrResult
+BPoseView::ReadPoseInfoAttribute(Model* model, PoseInfo* poseInfo)
+{
+	ReadAttrResult result = kReadAttrFailed;
 
 	// special case the "root" disks icon
 	// as well as the Trash on Desktop
@@ -3194,38 +3227,23 @@ BPoseView::ReadPoseInfo(Model* model, PoseInfo* poseInfo)
 			result = ReadAttr(&desktopDir, poseInfoAttr, poseInfoAttrForeign,
 				B_RAW_TYPE, 0, poseInfo, sizeof(*poseInfo), &PoseInfo::EndianSwap);
 		}
-	} else {
-		ASSERT(model->IsNodeOpen());
-		time_t now = time(NULL);
+	} else
+		result = ReadRegularPoseInfoAttribute(model, poseInfo);
 
-		for (int32 count = 10; count >= 0; count--) {
-			if (model->Node() == NULL)
-				break;
+	return result;
+}
 
-			result = ReadAttr(model->Node(), kAttrPoseInfo, kAttrPoseInfoForeign,
-				B_RAW_TYPE, 0, poseInfo, sizeof(*poseInfo), &PoseInfo::EndianSwap);
 
-			if (result != kReadAttrFailed) {
-				// got it, bail
-				break;
-			}
+void
+BPoseView::ReadPoseInfo(Model* model, PoseInfo* poseInfo)
+{
+	BModelOpener opener(model);
+	if (model->Node() == NULL)
+		return;
 
-			// if we're in one of the icon modes and it's a newly created item
-			// then we're going to retry a few times to see if we can get some
-			// pose info to properly place the icon
-			if (ViewMode() == kListMode)
-				break;
-
-			const StatStruct* stat = model->StatBuf();
-			if (stat->st_crtime < now - 5 || stat->st_crtime > now)
-				break;
-
-			//PRINT(("retrying to read pose info for %s, %d\n",
-			//	model->Name(), count));
-
-			snooze(10000);
-		}
-	}
+	ReadAttrResult result = ReadPoseInfoAttribute(model, poseInfo);
+	BEntry entry;
+	model->GetEntry(&entry);
 
 	if (result == kReadAttrFailed) {
 		poseInfo->fInitedDirectory = -1LL;
