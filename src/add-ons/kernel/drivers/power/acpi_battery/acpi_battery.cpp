@@ -18,6 +18,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <drivers/smbios.h>
 #include <kernel.h>
 
 #include "device/power_managment.h"
@@ -29,6 +30,7 @@ struct battery_driver_cookie {
 	acpi_device_module_info*	acpi;
 	acpi_device					acpi_cookie;
 	bool						absent;
+	bool						ignore_sta;
 };
 
 
@@ -93,6 +95,8 @@ battery_present(battery_driver_cookie* cookie)
 {
 	if (cookie->absent)
 		return false;
+	if (cookie->ignore_sta)
+		return true;
 
 	acpi_object_type* object = NULL;
 	status_t status = cookie->acpi->get_object(cookie->acpi_cookie, "_STA",
@@ -623,6 +627,27 @@ has_native_battery_pmic()
 }
 
 
+/*!	On Apple hardware the ACPI bus manager answers _OSI("Darwin"), and the
+	firmware then answers the battery's _STA for macOS, which reads the
+	battery through the SMC. There _STA cannot be trusted: on the
+	MacBookPro14,1 the battery was lost once _STA was checked, while _BIF
+	and _BST had always worked.
+*/
+static bool
+is_apple_hardware()
+{
+	smbios_module_info* smbios;
+	if (get_module(SMBIOS_MODULE_NAME, (module_info**)&smbios) != B_OK)
+		return false;
+
+	bool apple = smbios->match_vendor_product("Apple Inc.", NULL)
+		|| smbios->match_vendor_product("Apple Computer, Inc.", NULL);
+
+	put_module(SMBIOS_MODULE_NAME);
+	return apple;
+}
+
+
 static float
 acpi_battery_support(device_node *parent)
 {
@@ -680,6 +705,7 @@ acpi_battery_init_driver(device_node *node, void **driverCookie)
 	*driverCookie = device;
 
 	device->node = node;
+	device->ignore_sta = is_apple_hardware();
 
 	device_node *parent;
 	parent = sDeviceManager->get_parent_node(node);
