@@ -523,6 +523,12 @@ protected:
 	void UpdateTargetDragIcon(const node_ref& itemNode, const char* attrName);
 	void UpdatePoseForAttributeChange(BPose* pose, Model* poseModel,
 		const char* attrName, int32& index, const BMessage* message);
+	status_t OpenPoseModelNode(Model* poseModel);
+	void UpdatePoseWidgetsForAttributeChange(BPose* pose, Model* poseModel,
+		const char* attrName, int32 index, const BPoint& poseLoc, bool visible,
+		attr_info* info);
+	void CheckPoseSortOrderForAttributeChange(BPose* pose, const char* attrName,
+		const attr_info* info, const BMessage* message, int32 poseListIndex);
 	BPose* FindListModeNearbyPose(char arrowKey, BPose* selectedPose,
 		int32* poseIndex);
 	BPose* FindUpperLeftPose();

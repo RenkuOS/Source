@@ -6204,11 +6204,9 @@ BPoseView::UpdateTargetDragIcon(const node_ref& itemNode, const char* attrName)
 }
 
 
-void
-BPoseView::UpdatePoseForAttributeChange(BPose* pose, Model* poseModel,
-	const char* attrName, int32& index, const BMessage* message)
+status_t
+BPoseView::OpenPoseModelNode(Model* poseModel)
 {
-	attr_info info;
 	status_t result = B_OK;
 	for (int32 count = 0; count < 100; count++) {
 		// if node is busy, wait a little, it may be in the
@@ -6220,44 +6218,40 @@ BPoseView::UpdatePoseForAttributeChange(BPose* pose, Model* poseModel,
 		PRINT(("poseModel %s busy, retrying in a bit\n", poseModel->Name()));
 		snooze(10000);
 	}
-	if (result != B_OK) {
-		PRINT(("Cache Error %s\n", strerror(result)));
-		return;
-	}
 
-	bool visible = CurrentPoseList()->FindPose(poseModel->NodeRef(), &index) != NULL;
-	int32 poseListIndex = index;
+	return result;
+}
 
-	BPoint poseLoc;
-	if (ViewMode() == kListMode)
-		poseLoc.Set(0, index * fListElemHeight);
-	else
-		poseLoc = pose->Location(this);
 
+void
+BPoseView::UpdatePoseWidgetsForAttributeChange(BPose* pose, Model* poseModel,
+	const char* attrName, int32 index, const BPoint& poseLoc, bool visible,
+	attr_info* info)
+{
 	if (attrName != NULL) {
 		status_t infoStatus = B_ERROR;
-		memset(&info, 0, sizeof(attr_info));
+		memset(info, 0, sizeof(attr_info));
 		if (poseModel->IconAttrChanged(attrName)) {
 			// set icon type manually in case attribute was removed
 			if (strcmp(attrName, kAttrIcon) == 0)
-				info.type = B_VECTOR_ICON_TYPE;
+				info->type = B_VECTOR_ICON_TYPE;
 			else if (strcmp(attrName, kAttrLargeIcon) == 0)
-				info.type = 'ICON';
+				info->type = 'ICON';
 			else if (strcmp(attrName, kAttrMiniIcon) == 0)
-				info.type = 'MICN';
+				info->type = 'MICN';
 			else if (strcmp(attrName, kAttrThumbnail) == 0)
-				info.type = B_RAW_TYPE;
+				info->type = B_RAW_TYPE;
 
-			info.size = 0;
+			info->size = 0;
 				// old size not needed, writing new attr
 			infoStatus = B_OK;
 		} else if (poseModel->Node() != NULL) {
 			// the call below might fail if the attribute has been removed
-			infoStatus = poseModel->Node()->GetAttrInfo(attrName, &info);
+			infoStatus = poseModel->Node()->GetAttrInfo(attrName, info);
 		}
 
 		// update attr
-		pose->UpdateWidgetAndModel(attrName, infoStatus == B_OK ? info.type : 0,
+		pose->UpdateWidgetAndModel(attrName, infoStatus == B_OK ? info->type : 0,
 			index, poseLoc, this, visible);
 		if (strcmp(attrName, kAttrMIMEType) == 0)
 			RefreshMimeTypeList();
@@ -6265,12 +6259,17 @@ BPoseView::UpdatePoseForAttributeChange(BPose* pose, Model* poseModel,
 		// update stat
 		pose->UpdateWidgetAndModel(0, 0, index, poseLoc, this, visible);
 	}
-	poseModel->CloseNode();
+}
 
+
+void
+BPoseView::CheckPoseSortOrderForAttributeChange(BPose* pose, const char* attrName,
+	const attr_info* info, const BMessage* message, int32 poseListIndex)
+{
 	if (attrName != NULL) {
 		// note: the following code is wrong, because this sort of hashing
 		// may overlap and we get aliasing
-		uint32 attrHash = AttrHashString(attrName, info.type);
+		uint32 attrHash = AttrHashString(attrName, info->type);
 		if (attrHash == PrimarySort() || attrHash == SecondarySort())
 			_CheckPoseSortOrder(CurrentPoseList(), pose, poseListIndex);
 	} else {
@@ -6288,6 +6287,35 @@ BPoseView::UpdatePoseForAttributeChange(BPose* pose, Model* poseModel,
 			}
 		}
 	}
+}
+
+
+void
+BPoseView::UpdatePoseForAttributeChange(BPose* pose, Model* poseModel,
+	const char* attrName, int32& index, const BMessage* message)
+{
+	attr_info info;
+	status_t result = OpenPoseModelNode(poseModel);
+	if (result != B_OK) {
+		PRINT(("Cache Error %s\n", strerror(result)));
+		return;
+	}
+
+	bool visible = CurrentPoseList()->FindPose(poseModel->NodeRef(), &index) != NULL;
+	int32 poseListIndex = index;
+
+	BPoint poseLoc;
+	if (ViewMode() == kListMode)
+		poseLoc.Set(0, index * fListElemHeight);
+	else
+		poseLoc = pose->Location(this);
+
+	UpdatePoseWidgetsForAttributeChange(pose, poseModel, attrName, index,
+		poseLoc, visible, &info);
+	poseModel->CloseNode();
+
+	CheckPoseSortOrderForAttributeChange(pose, attrName, &info, message,
+		poseListIndex);
 }
 
 
