@@ -127,6 +127,14 @@ public:
 	void PasteAttributesFromClipboard();
 	void HandleIconModeMessage(BMessage* message);
 	void HandleObserverNoticeChange(BMessage* message);
+	void HandleSelectAllMessage();
+	void HandleCancelMessage();
+	void HandleCancelSelectionToClipboardMessage();
+	void HandleClipboardChangeMessage(BMessage* message);
+	void HandleMoveSelectionToTrashMessage();
+	void HandleEditNameMessage();
+	void HandleArrangeByMessage(BMessage* message);
+	void HandleCheckTypeaheadMessage();
 	void DisableSaveLocation();
 
 	virtual void SaveState(BMessage&) const;
