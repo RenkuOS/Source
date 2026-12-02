@@ -675,6 +675,11 @@ protected:
 
 	// background AddPoses task calls
 	static status_t AddPosesTask(void*);
+	static bool ShouldSkipDirent(const char* name, bool hideDotFiles);
+	static bool ProcessNewPoseModel(BPoseView* view, Model* model,
+		status_t result, PoseInfo* poseInfo, int32& modelChunkIndex);
+	static bool ShouldSendPoseChunk(int32 count, int32 modelChunkIndex,
+		bigtime_t now, bigtime_t nextChunkTime);
 	virtual void AddPosesCompleted();
 	virtual void CreateTrashPose();
 	bool IsValidAddPosesThread(thread_id) const;

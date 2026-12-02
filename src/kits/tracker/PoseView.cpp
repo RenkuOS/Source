@@ -1451,6 +1451,50 @@ class AutoLockingMessenger {
 };
 
 
+bool
+BPoseView::ShouldSkipDirent(const char* name, bool hideDotFiles)
+{
+	return (!hideDotFiles && (!strcmp(name, ".") || !strcmp(name, "..")))
+		|| (hideDotFiles && name[0] == '.');
+}
+
+
+bool
+BPoseView::ShouldSendPoseChunk(int32 count, int32 modelChunkIndex, bigtime_t now,
+	bigtime_t nextChunkTime)
+{
+	return count <= 0 || modelChunkIndex >= kMaxAddPosesChunk - 1
+		|| now > nextChunkTime;
+}
+
+
+bool
+BPoseView::ProcessNewPoseModel(BPoseView* view, Model* model, status_t result,
+	PoseInfo* poseInfo, int32& modelChunkIndex)
+{
+	if (result != B_OK) {
+		// failed to init pose, model is a zombie, add to zombie list
+		PRINT(("1 adding model %s to zombie list, error %s\n",
+			model->Name(), strerror(model->InitCheck())));
+		view->fZombieList->AddItem(model);
+		modelChunkIndex--;
+		return false;
+	}
+
+	view->ReadPoseInfo(model, poseInfo);
+
+	if (!PoseVisible(model, poseInfo)) {
+		modelChunkIndex--;
+		return false;
+	}
+
+	if (model->IsSymLink())
+		view->CreateSymlinkPoseTarget(model);
+
+	return true;
+}
+
+
 class failToLock { /* exception in AddPoses */ };
 
 
@@ -1518,11 +1562,8 @@ BPoseView::AddPosesTask(void* castToParams)
 			if (count > 0) {
 				ASSERT(count == 1);
 
-				if ((!hideDotFiles && (!strcmp(eptr->d_name, ".")
-					|| !strcmp(eptr->d_name, "..")))
-					|| (hideDotFiles && eptr->d_name[0] == '.')) {
+				if (ShouldSkipDirent(eptr->d_name, hideDotFiles))
 					continue;
-				}
 
 				dirNode.device = eptr->d_pdev;
 				dirNode.node = eptr->d_pino;
@@ -1563,36 +1604,16 @@ BPoseView::AddPosesTask(void* castToParams)
 				throw failToLock();
 			}
 
-			if (count > 0) {
-				// try to watch the model, no matter what
-
-				if (result != B_OK) {
-					// failed to init pose, model is a zombie, add to zombie
-					// list
-					PRINT(("1 adding model %s to zombie list, error %s\n",
-						model->Name(), strerror(model->InitCheck())));
-					view->fZombieList->AddItem(model);
-					modelChunkIndex--;
-					continue;
-				}
-
-				view->ReadPoseInfo(model,
-					&posesResult->fPoseInfos[modelChunkIndex]);
-
-				if (!PoseVisible(model,
-					&posesResult->fPoseInfos[modelChunkIndex])) {
-					modelChunkIndex--;
-					continue;
-				}
-
-				if (model->IsSymLink())
-					view->CreateSymlinkPoseTarget(model);
+			// try to watch the model, no matter what
+			if (count > 0
+				&& !ProcessNewPoseModel(view, model, result,
+					&posesResult->fPoseInfos[modelChunkIndex], modelChunkIndex)) {
+				continue;
 			}
 
 			bigtime_t now = system_time();
 
-			if (count <= 0 || modelChunkIndex >= kMaxAddPosesChunk - 1
-				|| now > nextChunkTime) {
+			if (ShouldSendPoseChunk(count, modelChunkIndex, now, nextChunkTime)) {
 				// keep getting models until we get <kMaxAddPosesChunk> of them
 				// or until 300000 runs out
 
