@@ -3754,6 +3754,89 @@ BPoseView::NewFolder(const BMessage* message)
 
 
 void
+BPoseView::CleanupAllPoses()
+{
+	// sort by sort field
+	SortPoses();
+
+	DisableScrollBars();
+	ClearExtent();
+	ClearSelection();
+	ScrollTo(B_ORIGIN);
+	UpdateScrollRange();
+	SetScrollBarsTo(B_ORIGIN);
+	ResetPosePlacementHint();
+
+	BRect viewBounds(Bounds());
+
+	// relocate all poses in list (reset vs list)
+	fVSPoseList->MakeEmpty();
+	int32 poseCount = fPoseList->CountItems();
+	for (int32 index = 0; index < poseCount; index++) {
+		BPose* pose = fPoseList->ItemAt(index);
+		PlacePose(pose, viewBounds);
+		AddToVSList(pose);
+	}
+
+	RecalcExtent();
+
+	// scroll icons into view so that leftmost icon is "fOffset" from left
+	UpdateScrollRange();
+	EnableScrollBars();
+
+	if (HScrollBar()) {
+		float min;
+		float max;
+		HScrollBar()->GetRange(&min, &max);
+		HScrollBar()->SetValue(min);
+	}
+
+	UpdateScrollRange();
+	Invalidate(viewBounds);
+}
+
+
+void
+BPoseView::CleanupPoseLocations()
+{
+	// clean up items to nearest locations
+	BRect viewBounds(Bounds());
+	int32 poseCount = fPoseList->CountItems();
+	for (int32 index = 0; index < poseCount; index++) {
+		BPose* pose = fPoseList->ItemAt(index);
+		BPoint location(pose->Location(this));
+		BPoint newLocation(PinToGrid(location, fGrid, fOffset));
+
+		bool intersectsDesktopElements = !IsValidLocation(pose);
+
+		// do we need to move pose to a grid location?
+		if (newLocation != location || intersectsDesktopElements) {
+			// remove pose from VSlist so it doesn't "bump" into itself
+			RemoveFromVSList(pose);
+
+			// try new grid location
+			BRect oldBounds(pose->CalcRect(this));
+			BRect poseBounds(oldBounds);
+			pose->MoveTo(newLocation, this);
+			if (SlotOccupied(oldBounds, viewBounds) || intersectsDesktopElements) {
+				ResetPosePlacementHint();
+				PlacePose(pose, viewBounds);
+				poseBounds = pose->CalcRect(this);
+			}
+
+			AddToVSList(pose);
+			AddToExtent(poseBounds);
+
+			if (viewBounds.Intersects(poseBounds))
+				Invalidate(poseBounds);
+			if (viewBounds.Intersects(oldBounds))
+				Invalidate(oldBounds);
+		}
+	}
+}
+
+
+void
 BPoseView::Cleanup(bool doAll)
 {
 	if (ViewMode() == kListMode)
@@ -3764,80 +3847,10 @@ BPoseView::Cleanup(bool doAll)
 		return;
 
 	// replace all icons from the top
-	if (doAll) {
-		// sort by sort field
-		SortPoses();
-
-		DisableScrollBars();
-		ClearExtent();
-		ClearSelection();
-		ScrollTo(B_ORIGIN);
-		UpdateScrollRange();
-		SetScrollBarsTo(B_ORIGIN);
-		ResetPosePlacementHint();
-
-		BRect viewBounds(Bounds());
-
-		// relocate all poses in list (reset vs list)
-		fVSPoseList->MakeEmpty();
-		int32 poseCount = fPoseList->CountItems();
-		for (int32 index = 0; index < poseCount; index++) {
-			BPose* pose = fPoseList->ItemAt(index);
-			PlacePose(pose, viewBounds);
-			AddToVSList(pose);
-		}
-
-		RecalcExtent();
-
-		// scroll icons into view so that leftmost icon is "fOffset" from left
-		UpdateScrollRange();
-		EnableScrollBars();
-
-		if (HScrollBar()) {
-			float min;
-			float max;
-			HScrollBar()->GetRange(&min, &max);
-			HScrollBar()->SetValue(min);
-		}
-
-		UpdateScrollRange();
-		Invalidate(viewBounds);
-	} else {
-		// clean up items to nearest locations
-		BRect viewBounds(Bounds());
-		int32 poseCount = fPoseList->CountItems();
-		for (int32 index = 0; index < poseCount; index++) {
-			BPose* pose = fPoseList->ItemAt(index);
-			BPoint location(pose->Location(this));
-			BPoint newLocation(PinToGrid(location, fGrid, fOffset));
-
-			bool intersectsDesktopElements = !IsValidLocation(pose);
-
-			// do we need to move pose to a grid location?
-			if (newLocation != location || intersectsDesktopElements) {
-				// remove pose from VSlist so it doesn't "bump" into itself
-				RemoveFromVSList(pose);
-
-				// try new grid location
-				BRect oldBounds(pose->CalcRect(this));
-				BRect poseBounds(oldBounds);
-				pose->MoveTo(newLocation, this);
-				if (SlotOccupied(oldBounds, viewBounds) || intersectsDesktopElements) {
-					ResetPosePlacementHint();
-					PlacePose(pose, viewBounds);
-					poseBounds = pose->CalcRect(this);
-				}
-
-				AddToVSList(pose);
-				AddToExtent(poseBounds);
-
-				if (viewBounds.Intersects(poseBounds))
-					Invalidate(poseBounds);
-				if (viewBounds.Intersects(oldBounds))
-					Invalidate(oldBounds);
-			}
-		}
-	}
+	if (doAll)
+		CleanupAllPoses();
+	else
+		CleanupPoseLocations();
 }
 
 

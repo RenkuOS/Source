@@ -541,6 +541,8 @@ protected:
 	static bool CanMoveToDestination(Model* destFolder, bool forceCopy, bool createLink,
 		bool destIsTrash);
 	void ClearVisiblePoseSelection();
+	void CleanupAllPoses();
+	void CleanupPoseLocations();
 	void CreateVolumePose(BVolume*);
 
 	virtual void CreateRootPose();
