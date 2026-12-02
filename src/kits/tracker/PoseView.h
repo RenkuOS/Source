@@ -511,6 +511,10 @@ protected:
 	void UpdateTargetDragIcon(const node_ref& itemNode, const char* attrName);
 	void UpdatePoseForAttributeChange(BPose* pose, Model* poseModel,
 		const char* attrName, int32& index, const BMessage* message);
+	BPose* FindListModeNearbyPose(char arrowKey, BPose* selectedPose,
+		int32* poseIndex);
+	BPose* FindUpperLeftPose();
+	BPose* FindVisualNearbyPose(char arrowKey, const BRect& selectionRect);
 	void CreateVolumePose(BVolume*);
 
 	virtual void CreateRootPose();

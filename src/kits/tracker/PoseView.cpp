@@ -7196,82 +7196,82 @@ LinesIntersect(float s1, float e1, float s2, float e2)
 
 
 BPose*
-BPoseView::FindNearbyPose(char arrowKey, int32* poseIndex)
+BPoseView::FindListModeNearbyPose(char arrowKey, BPose* selectedPose,
+	int32* poseIndex)
 {
 	int32 resultIndex = -1;
 	BPose* poseToSelect = NULL;
-	BPose* selectedPose = fSelectionList->LastItem();
+	PoseList* poseList = CurrentPoseList();
 
-	if (ViewMode() == kListMode) {
-		PoseList* poseList = CurrentPoseList();
-
-		switch (arrowKey) {
-			case B_UP_ARROW:
-			case B_LEFT_ARROW:
-				if (selectedPose) {
-					resultIndex = poseList->IndexOf(selectedPose) - 1;
-					poseToSelect = poseList->ItemAt(resultIndex);
-					if (poseToSelect == NULL && arrowKey == B_LEFT_ARROW) {
-						resultIndex = poseList->CountItems() - 1;
-						poseToSelect = poseList->LastItem();
-					}
-				} else {
+	switch (arrowKey) {
+		case B_UP_ARROW:
+		case B_LEFT_ARROW:
+			if (selectedPose) {
+				resultIndex = poseList->IndexOf(selectedPose) - 1;
+				poseToSelect = poseList->ItemAt(resultIndex);
+				if (poseToSelect == NULL && arrowKey == B_LEFT_ARROW) {
 					resultIndex = poseList->CountItems() - 1;
 					poseToSelect = poseList->LastItem();
 				}
-				break;
+			} else {
+				resultIndex = poseList->CountItems() - 1;
+				poseToSelect = poseList->LastItem();
+			}
+			break;
 
-			case B_DOWN_ARROW:
-			case B_RIGHT_ARROW:
-				if (selectedPose) {
-					resultIndex = poseList->IndexOf(selectedPose) + 1;
-					poseToSelect = poseList->ItemAt(resultIndex);
-					if (poseToSelect == NULL && arrowKey == B_RIGHT_ARROW) {
-						resultIndex = 0;
-						poseToSelect = poseList->FirstItem();
-					}
-				} else {
+		case B_DOWN_ARROW:
+		case B_RIGHT_ARROW:
+			if (selectedPose) {
+				resultIndex = poseList->IndexOf(selectedPose) + 1;
+				poseToSelect = poseList->ItemAt(resultIndex);
+				if (poseToSelect == NULL && arrowKey == B_RIGHT_ARROW) {
 					resultIndex = 0;
 					poseToSelect = poseList->FirstItem();
 				}
-				break;
-		}
-		*poseIndex = resultIndex;
-
-		return poseToSelect;
-	}
-
-	// must be in one of the icon modes
-
-	// handle case where there is no current selection
-	if (fSelectionList->IsEmpty()) {
-		// find the upper-left pose (I know it's ugly!)
-		poseToSelect = fVSPoseList->FirstItem();
-		for (int32 index = 0; ;index++) {
-			BPose* pose = fVSPoseList->ItemAt(++index);
-			if (pose == NULL)
-				break;
-
-			if (poseToSelect != NULL) {
-				BRect selectedBounds;
-				selectedBounds = poseToSelect->CalcRect(this);
-				BRect poseRect(pose->CalcRect(this));
-
-				if (poseRect.top > selectedBounds.top)
-					break;
-
-				if (poseRect.left < selectedBounds.left)
-					poseToSelect = pose;
+			} else {
+				resultIndex = 0;
+				poseToSelect = poseList->FirstItem();
 			}
-		}
+			break;
+	}
+	*poseIndex = resultIndex;
 
-		return poseToSelect;
+	return poseToSelect;
+}
+
+
+BPose*
+BPoseView::FindUpperLeftPose()
+{
+	BPose* poseToSelect = NULL;
+	// find the upper-left pose (I know it's ugly!)
+	poseToSelect = fVSPoseList->FirstItem();
+	for (int32 index = 0; ;index++) {
+		BPose* pose = fVSPoseList->ItemAt(++index);
+		if (pose == NULL)
+			break;
+
+		if (poseToSelect != NULL) {
+			BRect selectedBounds;
+			selectedBounds = poseToSelect->CalcRect(this);
+			BRect poseRect(pose->CalcRect(this));
+
+			if (poseRect.top > selectedBounds.top)
+				break;
+
+			if (poseRect.left < selectedBounds.left)
+				poseToSelect = pose;
+		}
 	}
 
-	BRect selectionRect;
-	if (selectedPose != NULL)
-		selectionRect = selectedPose->CalcRect(this);
+	return poseToSelect;
+}
 
+
+BPose*
+BPoseView::FindVisualNearbyPose(char arrowKey, const BRect& selectionRect)
+{
+	BPose* poseToSelect = NULL;
 	BRect bestRect;
 
 	// we're not in list mode so scan visually for pose to select
@@ -7325,6 +7325,30 @@ BPoseView::FindNearbyPose(char arrowKey, int32* poseIndex)
 				break;
 		}
 	}
+	return poseToSelect;
+}
+
+
+BPose*
+BPoseView::FindNearbyPose(char arrowKey, int32* poseIndex)
+{
+	BPose* poseToSelect = NULL;
+	BPose* selectedPose = fSelectionList->LastItem();
+
+	if (ViewMode() == kListMode)
+		return FindListModeNearbyPose(arrowKey, selectedPose, poseIndex);
+
+	// must be in one of the icon modes
+
+	// handle case where there is no current selection
+	if (fSelectionList->IsEmpty())
+		return FindUpperLeftPose();
+
+	BRect selectionRect;
+	if (selectedPose != NULL)
+		selectionRect = selectedPose->CalcRect(this);
+
+	poseToSelect = FindVisualNearbyPose(arrowKey, selectionRect);
 
 	if (poseToSelect != NULL)
 		return poseToSelect;
