@@ -5838,6 +5838,82 @@ BPoseView::EntryCreated(const node_ref* dirNode, const node_ref* itemNode,
 }
 
 
+void
+BPoseView::ResolveVolumeMoveNode(node_ref* itemNode, const node_ref& dirNode,
+	const char* name)
+{
+	// handle special case of notifying a name change for a volume
+	// - the notification is not enough, because the volume's device
+	// is different than that of the root directory; we have to do a
+	// lookup using the new volume name and get the volume device from there
+	StatStruct st;
+	// get the inode of the root and check if we got a notification on it
+	if (stat("/", &st) >= 0
+		&& st.st_dev == dirNode.device
+		&& st.st_ino == dirNode.node) {
+		BString buffer;
+		buffer << "/" << name;
+		if (stat(buffer.String(), &st) >= 0) {
+			// point the itemNode to the actual volume
+			itemNode->node = st.st_ino;
+			itemNode->device = st.st_dev;
+		}
+	}
+}
+
+
+bool
+BPoseView::HandleInPlaceEntryRename(const node_ref& itemNode,
+	const node_ref& dirNode, const char* name)
+{
+	int32 index;
+	BPose* pose = fPoseList->FindPose(&itemNode, &index);
+	int32 poseListIndex = index;
+	bool visible = true;
+	if (IsFiltering())
+		visible = fFilteredPoseList->FindPose(&itemNode, &index) != NULL;
+
+	if (pose != NULL) {
+		Model* poseModel = pose->TargetModel();
+		ASSERT(poseModel != NULL);
+		poseModel->UpdateEntryRef(&dirNode, name);
+
+		BPoint loc(0, index * fListElemHeight);
+		// if we get a rename then we need to assume that we might
+		// have missed some other attr changed notifications so we
+		// recheck all widgets
+		if (poseModel->OpenNode() == B_OK) {
+			pose->UpdateAllWidgets(index, loc, this);
+			poseModel->CloseNode();
+			_CheckPoseSortOrder(fPoseList, pose, poseListIndex);
+			if (IsFiltering()) {
+				if (!visible && FilterPose(pose)) {
+					BRect bounds = Bounds();
+					float scrollBy = 0;
+					AddPoseToList(fFilteredPoseList, true, true, pose, bounds, scrollBy, true);
+				} else if (visible && !FilterPose(pose))
+					RemoveFilteredPose(pose, index);
+				else if (visible)
+					_CheckPoseSortOrder(fFilteredPoseList, pose, index);
+			}
+		}
+	} else {
+		// also must watch for renames on zombies
+		Model* zombie = FindZombie(&itemNode, &index);
+		if (zombie) {
+			PRINT(("converting model %s from a zombie\n", zombie->Name()));
+			zombie->UpdateEntryRef(&dirNode, name);
+			pose = ConvertZombieToPose(zombie, index);
+		} else
+			return false;
+	}
+	if (pose != NULL)
+		pendingNodeMonitorCache.PoseCreatedOrMoved(this, pose);
+
+	return true;
+}
+
+
 bool
 BPoseView::EntryMoved(const BMessage* message)
 {
@@ -5855,23 +5931,7 @@ BPoseView::EntryMoved(const BMessage* message)
 	if (message->FindString("name", &name) != B_OK)
 		return true;
 
-	// handle special case of notifying a name change for a volume
-	// - the notification is not enough, because the volume's device
-	// is different than that of the root directory; we have to do a
-	// lookup using the new volume name and get the volume device from there
-	StatStruct st;
-	// get the inode of the root and check if we got a notification on it
-	if (stat("/", &st) >= 0
-		&& st.st_dev == dirNode.device
-		&& st.st_ino == dirNode.node) {
-		BString buffer;
-		buffer << "/" << name;
-		if (stat(buffer.String(), &st) >= 0) {
-			// point the dirNode to the actual volume
-			itemNode.node = st.st_ino;
-			itemNode.device = st.st_dev;
-		}
-	}
+	ResolveVolumeMoveNode(&itemNode, dirNode, name);
 
 	Model* targetModel = TargetModel();
 	ThrowOnAssert(targetModel != NULL);
@@ -5896,50 +5956,8 @@ BPoseView::EntryMoved(const BMessage* message)
 	if (oldDir == dirNode.node || targetModel->IsQuery()
 		|| targetModel->IsVirtualDirectory()) {
 		// rename or move of entry in this directory (or query)
-
-		int32 index;
-		BPose* pose = fPoseList->FindPose(&itemNode, &index);
-		int32 poseListIndex = index;
-		bool visible = true;
-		if (IsFiltering())
-			visible = fFilteredPoseList->FindPose(&itemNode, &index) != NULL;
-
-		if (pose != NULL) {
-			Model* poseModel = pose->TargetModel();
-			ASSERT(poseModel != NULL);
-			poseModel->UpdateEntryRef(&dirNode, name);
-
-			BPoint loc(0, index * fListElemHeight);
-			// if we get a rename then we need to assume that we might
-			// have missed some other attr changed notifications so we
-			// recheck all widgets
-			if (poseModel->OpenNode() == B_OK) {
-				pose->UpdateAllWidgets(index, loc, this);
-				poseModel->CloseNode();
-				_CheckPoseSortOrder(fPoseList, pose, poseListIndex);
-				if (IsFiltering()) {
-					if (!visible && FilterPose(pose)) {
-						BRect bounds = Bounds();
-						float scrollBy = 0;
-						AddPoseToList(fFilteredPoseList, true, true, pose, bounds, scrollBy, true);
-					} else if (visible && !FilterPose(pose))
-						RemoveFilteredPose(pose, index);
-					else if (visible)
-						_CheckPoseSortOrder(fFilteredPoseList, pose, index);
-				}
-			}
-		} else {
-			// also must watch for renames on zombies
-			Model* zombie = FindZombie(&itemNode, &index);
-			if (zombie) {
-				PRINT(("converting model %s from a zombie\n", zombie->Name()));
-				zombie->UpdateEntryRef(&dirNode, name);
-				pose = ConvertZombieToPose(zombie, index);
-			} else
-				return false;
-		}
-		if (pose != NULL)
-			pendingNodeMonitorCache.PoseCreatedOrMoved(this, pose);
+		if (!HandleInPlaceEntryRename(itemNode, dirNode, name))
+			return false;
 	} else if (oldDir == thisDirNode.node) {
 		DeletePose(&itemNode);
 	} else if (dirNode.node == thisDirNode.node) {

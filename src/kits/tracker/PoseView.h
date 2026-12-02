@@ -504,6 +504,10 @@ protected:
 	void UpdateChromeForModeChange(uint32 oldMode, uint32 newMode);
 	void RemapPosesToNewMode(PoseList& newPoseList, bool checkLocations,
 		bool iconSizeChanged, bool mapIcons, BPoint oldGrid, BPoint oldOffset);
+	void ResolveVolumeMoveNode(node_ref* itemNode, const node_ref& dirNode,
+		const char* name);
+	bool HandleInPlaceEntryRename(const node_ref& itemNode,
+		const node_ref& dirNode, const char* name);
 	void CreateVolumePose(BVolume*);
 
 	virtual void CreateRootPose();
