@@ -119,6 +119,10 @@ public:
 	void AddColumnList(BObjectList<BColumn>*list);
 	virtual void SaveColumnState(AttributeStreamNode*);
 	virtual void SavePoseLocations(BRect* frameIfDesktop = NULL);
+	void SaveOnePoseLocation(BPose* pose, Model* targetModel,
+		bool isDesktop, BRect* frameIfDesktop);
+	void AddSelectionToClipboard(uint32 mode, bool clearClipboard);
+	void PasteAttributesFromClipboard();
 	void DisableSaveLocation();
 
 	virtual void SaveState(BMessage&) const;
