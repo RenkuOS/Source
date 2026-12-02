@@ -553,7 +553,7 @@ CookieTest::PathMatchingTest()
 		{ "302-03=1; Path=\"/cookies/\"",
 			true, true, true, true, true },
 		{ "302-04=1; Path=\"/cookies/302\"",
-			true, false, true, true, true },
+			true, false, true, true, false },
 		{ "302-05=1; Path=\"/cookies/302/\"",
 			true, false, true, true, false },
 		{ "302-06=1; Path=\"/cookies/302/.\"",
@@ -652,6 +652,7 @@ CookieTest::DomainMatchingTest()
 		{ "304-21=1; Domain=\"\346\227\245\346\234\254\"", false },
 		{ "304-22=1; Domain=\"OPERA.COM\"", true },
 		{ "304-23=1; Domain=\"195.189.143.182\"", false },
+		{ "304-24=1; Domain=\"sub.testsuites.opera.com\"", false },
 	};
 
 	for (unsigned int i = 0; i < sizeof(tests) / sizeof(Test); i++)
@@ -688,7 +689,7 @@ CookieTest::MaxAgeParsingTest()
 		{ "305-05=1; Max-Age=\"10000\"", false },
 		{ "305-06=1; Max-Age=\"-1\"", true },
 		{ "305-07=1; Max-Age=\"0.5\"", true },
-		//{ "305-08=1; Max-Age=\"9999999999999999999999999\"", false }, // broken
+		{ "305-08=1; Max-Age=\"9999999999999999999999999\"", false },
 		{ "305-09=1; Max-Age=\"-9999999999999999999999999\"", true },
 		{ "305-10=1; Max-Age=\"+10000\"", false },
 		{ "305-11=1; Max-Age=\"Fri, 13-Dec-1901 20:45:52\"", true },
@@ -746,6 +747,10 @@ CookieTest::ExplodeTest()
 		{ "name=value; expires=Wed, 20-Feb-2013 20:00:00 UTC", "http://www.example.com/path/path",
 			{  true,    "name",  "value", "www.example.com", "/path",   false,   false,   false,
 				BDateTime(BDate(2013, 2, 20), BTime(20, 0, 0, 0)) } },
+		{ "name=value\n.evil=1", "http://www.example.com/path/path",
+			{  false,   "name",  "value", "www.example.com", "/path",   false,   false,   true,   BDateTime() } },
+		{ "name=value\t.evil=1", "http://www.example.com/path/path",
+			{  false,   "name",  "value", "www.example.com", "/path",   false,   false,   true,   BDateTime() } },
 		// Valid cookie with bad form
 		{ "name=  ;  domain   =example.com  ;path=/;  secure = yup  ; blahblah ;)", "http://www.example.com/path/path",
 			{  true,    "name",  "",   "example.com",   "/"    ,   true,    false,   true,   BDateTime() } },
