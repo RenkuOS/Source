@@ -4541,6 +4541,88 @@ BPoseView::CanCopyOrMoveForeignDrag(const Model* targetModel,
 
 
 bool
+BPoseView::CanHandleForeignDragSelection(const Model* target,
+	const BMessage* dragMessage)
+{
+	// handle a foreign drag
+	bool canCopy;
+	bool canMove;
+	bool canErase;
+	bool canLink;
+	FindDragNDropAction(dragMessage, canCopy, canMove, canLink, canErase);
+	if (canErase && CanTrashForeignDrag(target))
+		return true;
+
+	if (canCopy || canMove) {
+		if (CanCopyOrMoveForeignDrag(target, dragMessage))
+			return true;
+
+		// TODO: collect all mime types here and pass into
+		// target->IsDropTargetForList(mimeTypeList);
+	}
+
+	// handle an old style entry_refs only drag message
+	if (dragMessage->HasRef("refs")
+		&& (target->IsDirectory() || target->IsVirtualDirectory())) {
+		return true;
+	}
+
+	// handle simple text clipping drag&drop message
+	if (dragMessage->HasData(kPlainTextMimeType, B_MIME_TYPE)
+		&& target->IsDirectory()) {
+		return true;
+	}
+
+	// handle simple bitmap clipping drag&drop message
+	if (target->IsDirectory()
+		&& (dragMessage->HasData(kBitmapMimeType, B_MESSAGE_TYPE)
+			|| dragMessage->HasData(kLargeIconType, B_MESSAGE_TYPE)
+			|| dragMessage->HasData(kMiniIconType, B_MESSAGE_TYPE))) {
+		return true;
+	}
+
+	// TODO: check for a drag message full of refs, feed a list of their
+	// types to target->IsDropTargetForList(mimeTypeList);
+	return false;
+}
+
+
+void
+BPoseView::CollectSelectionMimeTypes(BContainerWindow* srcWindow,
+	BStringList* mimeTypeList)
+{
+	if (!mimeTypeList->IsEmpty())
+		return;
+
+	PoseList* selectionList = srcWindow->PoseView()->SelectionList();
+	if (selectionList->IsEmpty())
+		return;
+
+	// no cached data yet, build the cache
+	int32 selectCount = selectionList->CountItems();
+	for (int32 index = 0; index < selectCount; index++) {
+		// get the mime type of the model, following a possible symlink
+		BEntry entry(selectionList->ItemAt(index)->TargetModel()->EntryRef(), true);
+		if (entry.InitCheck() != B_OK)
+			continue;
+
+		BFile file(&entry, O_RDONLY);
+		BNodeInfo mime(&file);
+
+		if (mime.InitCheck() != B_OK)
+			continue;
+
+		char mimeType[B_MIME_TYPE_LENGTH];
+		mime.GetType(mimeType);
+
+		// add unique type string
+		if (!mimeTypeList->HasString(mimeType))
+			mimeTypeList->Add(mimeType);
+	}
+}
+
+
+bool
 BPoseView::CanHandleDragSelection(const Model* target,
 	const BMessage* dragMessage, bool ignoreTypes)
 {
@@ -4551,48 +4633,8 @@ BPoseView::CanHandleDragSelection(const Model* target,
 
 	BContainerWindow* srcWindow;
 	status_t result = dragMessage->FindPointer("src_window", (void**)&srcWindow);
-	if (result != B_OK || srcWindow == NULL) {
-		// handle a foreign drag
-		bool canCopy;
-		bool canMove;
-		bool canErase;
-		bool canLink;
-		FindDragNDropAction(dragMessage, canCopy, canMove, canLink, canErase);
-		if (canErase && CanTrashForeignDrag(target))
-			return true;
-
-		if (canCopy || canMove) {
-			if (CanCopyOrMoveForeignDrag(target, dragMessage))
-				return true;
-
-			// TODO: collect all mime types here and pass into
-			// target->IsDropTargetForList(mimeTypeList);
-		}
-
-		// handle an old style entry_refs only drag message
-		if (dragMessage->HasRef("refs")
-			&& (target->IsDirectory() || target->IsVirtualDirectory())) {
-			return true;
-		}
-
-		// handle simple text clipping drag&drop message
-		if (dragMessage->HasData(kPlainTextMimeType, B_MIME_TYPE)
-			&& target->IsDirectory()) {
-			return true;
-		}
-
-		// handle simple bitmap clipping drag&drop message
-		if (target->IsDirectory()
-			&& (dragMessage->HasData(kBitmapMimeType, B_MESSAGE_TYPE)
-				|| dragMessage->HasData(kLargeIconType, B_MESSAGE_TYPE)
-				|| dragMessage->HasData(kMiniIconType, B_MESSAGE_TYPE))) {
-			return true;
-		}
-
-		// TODO: check for a drag message full of refs, feed a list of their
-		// types to target->IsDropTargetForList(mimeTypeList);
-		return false;
-	}
+	if (result != B_OK || srcWindow == NULL)
+		return CanHandleForeignDragSelection(target, dragMessage);
 
 	ASSERT(srcWindow != NULL);
 
@@ -4601,33 +4643,7 @@ BPoseView::CanHandleDragSelection(const Model* target,
 		return false;
 
 	BStringList* mimeTypeList = srcWindow->PoseView()->MimeTypesInSelection();
-	if (mimeTypeList->IsEmpty()) {
-		PoseList* selectionList = srcWindow->PoseView()->SelectionList();
-		if (!selectionList->IsEmpty()) {
-			// no cached data yet, build the cache
-			int32 selectCount = selectionList->CountItems();
-
-			for (int32 index = 0; index < selectCount; index++) {
-				// get the mime type of the model, following a possible symlink
-				BEntry entry(selectionList->ItemAt(index)->TargetModel()->EntryRef(), true);
-				if (entry.InitCheck() != B_OK)
-					continue;
-
-				BFile file(&entry, O_RDONLY);
-				BNodeInfo mime(&file);
-
-				if (mime.InitCheck() != B_OK)
-					continue;
-
-				char mimeType[B_MIME_TYPE_LENGTH];
-				mime.GetType(mimeType);
-
-				// add unique type string
-				if (!mimeTypeList->HasString(mimeType))
-					mimeTypeList->Add(mimeType);
-			}
-		}
-	}
+	CollectSelectionMimeTypes(srcWindow, mimeTypeList);
 
 	return target->IsDropTargetForList(mimeTypeList);
 }

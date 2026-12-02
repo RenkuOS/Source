@@ -657,6 +657,10 @@ protected:
 	static bool FindDragNDropAction(const BMessage* dragMessage, bool& canCopy, bool& canMove,
 		bool& canLink, bool& canErase);
 
+	static bool CanHandleForeignDragSelection(const Model* target,
+		const BMessage* dragMessage);
+	static void CollectSelectionMimeTypes(BContainerWindow* srcWindow,
+		BStringList* mimeTypeList);
 	static bool CanTrashForeignDrag(const Model*);
 	static bool CanCopyOrMoveForeignDrag(const Model*, const BMessage*);
 	static bool DragSelectionContains(const BPose* target, const BMessage* dragMessage);
