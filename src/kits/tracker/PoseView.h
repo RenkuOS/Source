@@ -44,6 +44,7 @@ All rights reserved.
 
 #include "AttributeStream.h"
 #include "ContainerWindow.h"
+#include "FSUtils.h"
 #include "Model.h"
 #include "PendingNodeMonitorCache.h"
 #include "PoseList.h"
@@ -119,6 +120,33 @@ public:
 	void AddColumnList(BObjectList<BColumn>*list);
 	virtual void SaveColumnState(AttributeStreamNode*);
 	virtual void SavePoseLocations(BRect* frameIfDesktop = NULL);
+	void SaveOnePoseLocation(BPose* pose, Model* targetModel,
+		bool isDesktop, BRect* frameIfDesktop);
+	ExtendedPoseInfo* PrepareExtendedPoseInfo(BPose* pose, Model* model,
+		const BRect& frame, size_t& extendedPoseInfoSize);
+	void WritePoseLocationAttributes(Model* model, const PoseInfo& poseInfo,
+		const ExtendedPoseInfo* extendedPoseInfo, size_t extendedPoseInfoSize,
+		bool isDesktop);
+	void HandleAddNewPoses(BMessage* message);
+	void CopyAttributesToClipboard();
+	void AddSelectionToClipboard(uint32 mode, bool clearClipboard);
+	void PasteAttributesFromClipboard();
+	void ApplyClipboardColumnState(BMessage& state);
+	void ClearPoseClipboardModes();
+	bool UpdatePoseClipboardMode(BPose* pose, const node_ref& node,
+		uint32 moveMode, int32& foundNodeIndex, const BRect& bounds,
+		bool fullInvalidateNeeded);
+	void HandleIconModeMessage(BMessage* message);
+	void HandleObserverNoticeChange(BMessage* message);
+	void HandleSortFolderNamesFirstChange(BMessage* message);
+	void HandleSelectAllMessage();
+	void HandleCancelMessage();
+	void HandleCancelSelectionToClipboardMessage();
+	void HandleClipboardChangeMessage(BMessage* message);
+	void HandleMoveSelectionToTrashMessage();
+	void HandleEditNameMessage();
+	void HandleArrangeByMessage(BMessage* message);
+	void HandleCheckTypeaheadMessage();
 	void DisableSaveLocation();
 
 	virtual void SaveState(BMessage&) const;
@@ -308,6 +336,11 @@ public:
 	int32 SelectMatchingEntries(const BMessage*);
 	void ShowSelectionWindow();
 	void ClearSelection();
+	void ShowVisibleListModeSelection(bool show, BRect bounds,
+		const PoseList* poseList, int32 poseCount);
+	void ShowVisibleIconModeSelection(bool show, BRect bounds,
+		const PoseList* poseList, int32 poseCount);
+	void UpdateNonVisibleSelectionVisibility(bool show);
 	void ShowSelection(bool);
 	void AddRemovePoseFromSelection(BPose* pose, int32 index,
 		bool select);
@@ -475,6 +508,8 @@ protected:
 
 	// pose info read/write calls
 	void ReadPoseInfo(Model*, PoseInfo*);
+	ReadAttrResult ReadPoseInfoAttribute(Model* model, PoseInfo* poseInfo);
+	ReadAttrResult ReadRegularPoseInfoAttribute(Model* model, PoseInfo* poseInfo);
 	ExtendedPoseInfo* ReadExtendedPoseInfo(Model*);
 
 	void _CheckPoseSortOrder(PoseList* list, BPose*, int32 index);
@@ -490,6 +525,38 @@ protected:
 	virtual void CreatePoses(Model**models, PoseInfo* poseInfoArray, int32 count,
 		BPose** resultingPoses, bool insertionSort = true, int32* lastPoseIndexPointer = 0,
 		BRect* boundsPointer = 0, bool forceDraw = false);
+	bool RejectDuplicatePoseModel(Model* model, BPose** resultingPoses,
+		int32 modelIndex);
+	void CreateIconModePose(BPose* pose, PoseInfo* poseInfo, BRect viewBounds,
+		bool forceDraw);
+	BPoint ComputeIconScaleOffset(uint32 lastIconSize, bool iconSizeChanged) const;
+	void UpdateChromeForModeChange(uint32 oldMode, uint32 newMode);
+	void RemapPosesToNewMode(PoseList& newPoseList, bool checkLocations,
+		bool iconSizeChanged, bool mapIcons, BPoint oldGrid, BPoint oldOffset);
+	void ResolveVolumeMoveNode(node_ref* itemNode, const node_ref& dirNode,
+		const char* name);
+	bool HandleInPlaceEntryRename(const node_ref& itemNode,
+		const node_ref& dirNode, const char* name);
+	void UpdateTargetDragIcon(const node_ref& itemNode, const char* attrName);
+	void UpdatePoseForAttributeChange(BPose* pose, Model* poseModel,
+		const char* attrName, int32& index, const BMessage* message);
+	status_t OpenPoseModelNode(Model* poseModel);
+	void UpdatePoseWidgetsForAttributeChange(BPose* pose, Model* poseModel,
+		const char* attrName, int32 index, const BPoint& poseLoc, bool visible,
+		attr_info* info);
+	void CheckPoseSortOrderForAttributeChange(BPose* pose, const char* attrName,
+		const attr_info* info, const BMessage* message, int32 poseListIndex);
+	BPose* FindListModeNearbyPose(char arrowKey, BPose* selectedPose,
+		int32* poseIndex);
+	BPose* FindUpperLeftPose();
+	BPose* FindVisualNearbyPose(char arrowKey, const BRect& selectionRect);
+	static void MoveSelectionWithinSameFolder(BPoseView* sourceView, BPoint dropPoint,
+		BPoint dragStart, bool forceCopy, bool pinToGrid);
+	static bool CanMoveToDestination(Model* destFolder, bool forceCopy, bool createLink,
+		bool destIsTrash);
+	void ClearVisiblePoseSelection();
+	void CleanupAllPoses();
+	void CleanupPoseLocations();
 	void CreateVolumePose(BVolume*);
 
 	virtual void CreateRootPose();
@@ -552,11 +619,21 @@ protected:
 		// returns rectangle that needs invalidating
 	void CloseGapInList(BRect* invalidRect);
 	int32 FirstIndexAtOrBelow(int32 y, bool constrainIndex = true) const;
+	void InsertPoseWithVisualShift(PoseList* list, BPose* pose, int32 poseIndex,
+		const BRect& poseBounds, const BRect& viewBounds, float& listViewScrollBy,
+		bool& addedItem, bool& needToDraw);
 	void AddToVSList(BPose*);
 	int32 RemoveFromVSList(const BPose*);
 	BPose* FindNearbyPose(char arrow, int32* index);
 	BPose* FindBestMatch(int32* index);
 	BPose* FindNextMatch(int32* index, bool reverse = false);
+
+	void HandleArrowKey(char key);
+	void HandlePageUpKey();
+	void HandlePageDownKey();
+	void HandleTabKey(const char* bytes, int32 count);
+	void HandleBackspaceKey();
+	void HandleTypeAheadKey(const char* bytes, char key);
 
 	// node monitoring calls
 	virtual void StartWatching();
@@ -585,6 +662,10 @@ protected:
 	static bool FindDragNDropAction(const BMessage* dragMessage, bool& canCopy, bool& canMove,
 		bool& canLink, bool& canErase);
 
+	static bool CanHandleForeignDragSelection(const Model* target,
+		const BMessage* dragMessage);
+	static void CollectSelectionMimeTypes(BContainerWindow* srcWindow,
+		BStringList* mimeTypeList);
 	static bool CanTrashForeignDrag(const Model*);
 	static bool CanCopyOrMoveForeignDrag(const Model*, const BMessage*);
 	static bool DragSelectionContains(const BPose* target, const BMessage* dragMessage);
@@ -598,6 +679,10 @@ protected:
 	static void LaunchAppWithSelection(Model*, const BMessage*, bool checkTypes = true);
 
 	// node monitoring calls
+	void HandleEntryCreatedNotification(const BMessage*);
+	void HandleEntryRemovedNotification(const BMessage*);
+	void HandleDeviceMountedNotification(const BMessage*);
+	void HandleDeviceUnmountedNotification(const BMessage*);
 	virtual bool EntryMoved(const BMessage*);
 	virtual bool AttributeChanged(const BMessage*);
 	virtual bool NoticeMetaMimeChanged(const BMessage*);
@@ -608,7 +693,15 @@ protected:
 	bool WasClickInPath(const BPose*, int32 index, BPoint where) const;
 
 	// selection
+	void CollectPosesInSelectionRect(const PoseList* poseList,
+		BRect selectionRect, bool inListMode, int32 startIndex, BList* newList);
+	void RestoreUncoveredPoseSelection(const PoseList* poseList,
+		BList* oldList, BList* newList, BRect bounds, bool inListMode);
 	void SelectPoses(BRect, BList**);
+	void ExtendSelectionFromPivot(const PoseList* poseList, int32 poseCount,
+		BPoint where, bool extendSelection, BPose* pose);
+	void HandleDirectPoseSelection(const PoseList* poseList,
+		bool extendSelection, BPose* pose);
 	void AddRemoveSelectionRange(BPoint where, bool extendSelection, BPose* pose);
 
 	void _BeginSelectionRect(const BPoint& point, bool extendSelection);
@@ -645,6 +738,11 @@ protected:
 
 	// background AddPoses task calls
 	static status_t AddPosesTask(void*);
+	static bool ShouldSkipDirent(const char* name, bool hideDotFiles);
+	static bool ProcessNewPoseModel(BPoseView* view, Model* model,
+		status_t result, PoseInfo* poseInfo, int32& modelChunkIndex);
+	static bool ShouldSendPoseChunk(int32 count, int32 modelChunkIndex,
+		bigtime_t now, bigtime_t nextChunkTime);
 	virtual void AddPosesCompleted();
 	virtual void CreateTrashPose();
 	bool IsValidAddPosesThread(thread_id) const;
@@ -680,6 +778,10 @@ protected:
 	void ExcludeTrashFromSelection();
 
 private:
+	void DetachDeletedPose(BPose* pose);
+	bool RemovePoseFromFilteredList(const node_ref* itemNode, int32& index);
+	void InvalidateDeletedPose(BPose* pose, int32 index);
+	bool DeleteZombieModel(const node_ref* itemNode);
 	void DrawOpenAnimation(BRect);
 
 	void MoveSelectionOrEntryToTrash(const entry_ref* ref, bool selectNext);
