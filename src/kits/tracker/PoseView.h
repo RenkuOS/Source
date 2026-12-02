@@ -508,6 +508,9 @@ protected:
 		const char* name);
 	bool HandleInPlaceEntryRename(const node_ref& itemNode,
 		const node_ref& dirNode, const char* name);
+	void UpdateTargetDragIcon(const node_ref& itemNode, const char* attrName);
+	void UpdatePoseForAttributeChange(BPose* pose, Model* poseModel,
+		const char* attrName, int32& index, const BMessage* message);
 	void CreateVolumePose(BVolume*);
 
 	virtual void CreateRootPose();

@@ -6049,20 +6049,9 @@ BPoseView::StopWatchingParentsOf(const entry_ref* ref)
 }
 
 
-bool
-BPoseView::AttributeChanged(const BMessage* message)
+void
+BPoseView::UpdateTargetDragIcon(const node_ref& itemNode, const char* attrName)
 {
-	ASSERT(ContainerWindow() != NULL);
-	ASSERT(CurrentPoseList() != NULL);
-
-	node_ref itemNode;
-	message->FindInt32("device", &itemNode.device);
-	message->FindInt64("node", (int64*)&itemNode.node);
-
-	const char* attrName;
-	if (message->FindString("attr", &attrName) != B_OK)
-		attrName = NULL;
-
 	Model* targetModel = TargetModel();
 	if (ContainerWindow()->ShouldHaveDraggableFolderIcon() && targetModel != NULL
 		&& *targetModel->NodeRef() == itemNode && targetModel->IsNodeOpen()
@@ -6078,9 +6067,113 @@ BPoseView::AttributeChanged(const BMessage* message)
 			}
 		}
 	}
+}
+
+
+void
+BPoseView::UpdatePoseForAttributeChange(BPose* pose, Model* poseModel,
+	const char* attrName, int32& index, const BMessage* message)
+{
+	attr_info info;
+	status_t result = B_OK;
+	for (int32 count = 0; count < 100; count++) {
+		// if node is busy, wait a little, it may be in the
+		// middle of mimeset and we wan't to pick up the changes
+		result = poseModel->OpenNode();
+		if (result == B_OK || result != B_BUSY)
+			break;
+
+		PRINT(("poseModel %s busy, retrying in a bit\n", poseModel->Name()));
+		snooze(10000);
+	}
+	if (result != B_OK) {
+		PRINT(("Cache Error %s\n", strerror(result)));
+		return;
+	}
+
+	bool visible = CurrentPoseList()->FindPose(poseModel->NodeRef(), &index) != NULL;
+	int32 poseListIndex = index;
+
+	BPoint poseLoc;
+	if (ViewMode() == kListMode)
+		poseLoc.Set(0, index * fListElemHeight);
+	else
+		poseLoc = pose->Location(this);
+
+	if (attrName != NULL) {
+		status_t infoStatus = B_ERROR;
+		memset(&info, 0, sizeof(attr_info));
+		if (poseModel->IconAttrChanged(attrName)) {
+			// set icon type manually in case attribute was removed
+			if (strcmp(attrName, kAttrIcon) == 0)
+				info.type = B_VECTOR_ICON_TYPE;
+			else if (strcmp(attrName, kAttrLargeIcon) == 0)
+				info.type = 'ICON';
+			else if (strcmp(attrName, kAttrMiniIcon) == 0)
+				info.type = 'MICN';
+			else if (strcmp(attrName, kAttrThumbnail) == 0)
+				info.type = B_RAW_TYPE;
+
+			info.size = 0;
+				// old size not needed, writing new attr
+			infoStatus = B_OK;
+		} else if (poseModel->Node() != NULL) {
+			// the call below might fail if the attribute has been removed
+			infoStatus = poseModel->Node()->GetAttrInfo(attrName, &info);
+		}
+
+		// update attr
+		pose->UpdateWidgetAndModel(attrName, infoStatus == B_OK ? info.type : 0,
+			index, poseLoc, this, visible);
+		if (strcmp(attrName, kAttrMIMEType) == 0)
+			RefreshMimeTypeList();
+	} else {
+		// update stat
+		pose->UpdateWidgetAndModel(0, 0, index, poseLoc, this, visible);
+	}
+	poseModel->CloseNode();
+
+	if (attrName != NULL) {
+		// note: the following code is wrong, because this sort of hashing
+		// may overlap and we get aliasing
+		uint32 attrHash = AttrHashString(attrName, info.type);
+		if (attrHash == PrimarySort() || attrHash == SecondarySort())
+			_CheckPoseSortOrder(CurrentPoseList(), pose, poseListIndex);
+	} else {
+		int32 fields;
+		if (message->FindInt32("fields", &fields) != B_OK)
+			return;
+
+		for (int i = sizeof(sAttrColumnMap) / sizeof(attr_column_relation); i--;) {
+			uint32 attrHash = sAttrColumnMap[i].attrHash;
+			if (attrHash == PrimarySort() || attrHash == SecondarySort()) {
+				if ((fields & sAttrColumnMap[i].fieldMask) != 0) {
+					_CheckPoseSortOrder(CurrentPoseList(), pose, poseListIndex);
+					break;
+				}
+			}
+		}
+	}
+}
+
+
+bool
+BPoseView::AttributeChanged(const BMessage* message)
+{
+	ASSERT(ContainerWindow() != NULL);
+	ASSERT(CurrentPoseList() != NULL);
+
+	node_ref itemNode;
+	message->FindInt32("device", &itemNode.device);
+	message->FindInt64("node", (int64*)&itemNode.node);
+
+	const char* attrName;
+	if (message->FindString("attr", &attrName) != B_OK)
+		attrName = NULL;
+
+	UpdateTargetDragIcon(itemNode, attrName);
 
 	int32 index;
-	attr_info info;
 	PoseList* posesFound = CurrentPoseList()->FindAllPoses(&itemNode);
 	int32 posesCount = posesFound->CountItems();
 	for (int i = 0; i < posesCount; i++) {
@@ -6092,85 +6185,7 @@ BPoseView::AttributeChanged(const BMessage* message)
 		}
 		ASSERT(poseModel != NULL);
 
-		status_t result = B_OK;
-		for (int32 count = 0; count < 100; count++) {
-			// if node is busy, wait a little, it may be in the
-			// middle of mimeset and we wan't to pick up the changes
-			result = poseModel->OpenNode();
-			if (result == B_OK || result != B_BUSY)
-				break;
-
-			PRINT(("poseModel %s busy, retrying in a bit\n", poseModel->Name()));
-			snooze(10000);
-		}
-		if (result != B_OK) {
-			PRINT(("Cache Error %s\n", strerror(result)));
-			continue;
-		}
-
-		bool visible = CurrentPoseList()->FindPose(poseModel->NodeRef(), &index) != NULL;
-		int32 poseListIndex = index;
-
-		BPoint poseLoc;
-		if (ViewMode() == kListMode)
-			poseLoc.Set(0, index * fListElemHeight);
-		else
-			poseLoc = pose->Location(this);
-
-		if (attrName != NULL) {
-			status_t infoStatus = B_ERROR;
-			memset(&info, 0, sizeof(attr_info));
-			if (poseModel->IconAttrChanged(attrName)) {
-				// set icon type manually in case attribute was removed
-				if (strcmp(attrName, kAttrIcon) == 0)
-					info.type = B_VECTOR_ICON_TYPE;
-				else if (strcmp(attrName, kAttrLargeIcon) == 0)
-					info.type = 'ICON';
-				else if (strcmp(attrName, kAttrMiniIcon) == 0)
-					info.type = 'MICN';
-				else if (strcmp(attrName, kAttrThumbnail) == 0)
-					info.type = B_RAW_TYPE;
-
-				info.size = 0;
-					// old size not needed, writing new attr
-				infoStatus = B_OK;
-			} else if (poseModel->Node() != NULL) {
-				// the call below might fail if the attribute has been removed
-				infoStatus = poseModel->Node()->GetAttrInfo(attrName, &info);
-			}
-
-			// update attr
-			pose->UpdateWidgetAndModel(attrName, infoStatus == B_OK ? info.type : 0,
-				index, poseLoc, this, visible);
-			if (strcmp(attrName, kAttrMIMEType) == 0)
-				RefreshMimeTypeList();
-		} else {
-			// update stat
-			pose->UpdateWidgetAndModel(0, 0, index, poseLoc, this, visible);
-		}
-		poseModel->CloseNode();
-
-		if (attrName != NULL) {
-			// note: the following code is wrong, because this sort of hashing
-			// may overlap and we get aliasing
-			uint32 attrHash = AttrHashString(attrName, info.type);
-			if (attrHash == PrimarySort() || attrHash == SecondarySort())
-				_CheckPoseSortOrder(CurrentPoseList(), pose, poseListIndex);
-		} else {
-			int32 fields;
-			if (message->FindInt32("fields", &fields) != B_OK)
-				continue;
-
-			for (int i = sizeof(sAttrColumnMap) / sizeof(attr_column_relation); i--;) {
-				uint32 attrHash = sAttrColumnMap[i].attrHash;
-				if (attrHash == PrimarySort() || attrHash == SecondarySort()) {
-					if ((fields & sAttrColumnMap[i].fieldMask) != 0) {
-						_CheckPoseSortOrder(CurrentPoseList(), pose, poseListIndex);
-						break;
-					}
-				}
-			}
-		}
+		UpdatePoseForAttributeChange(pose, poseModel, attrName, index, message);
 	}
 	delete posesFound;
 	if (posesCount == 0) {
