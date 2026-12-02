@@ -405,8 +405,23 @@ public:
 		bool ignoreTypes);
 	virtual void DragSelectedPoses(const BPose* pose, BPoint, uint32 buttons);
 
+	BContainerWindow* FindDestinationDropPoint(Model* destFolder, BPoint& dropPoint,
+		int32& end);
+	void AutoPlaceNewDestinationPoses(BContainerWindow* destWindow, int32 start);
 	void MoveSelectionInto(Model* destFolder, BContainerWindow* srcWindow, bool forceCopy,
 		bool forceMove = false, bool createLink = false, bool relativeLink = false);
+	static bool ResolveDropContextMenuMode(BContainerWindow* destWindow,
+		BPoseView* sourceView, BPoint dropPoint, uint32 buttons, bool& forceMove,
+		bool& forceCopy, bool& createLink, bool& createRelativeLink);
+	static BList* CreateDropPointListForMove(BContainerWindow* destWindow,
+		BContainerWindow* srcWindow, BPoint dragStart, BPoint dropPoint,
+		PoseList* selectionList, bool pinToGrid);
+	static BObjectList<entry_ref, true>* CreateMoveSourceList(PoseList* selectionList,
+		BContainerWindow* srcWindow, int32 selectionSize, bool forceCopy, bool forceMove,
+		bool createRelativeLink, bool& createLink);
+	static uint32 MoveModeForSelection(const BObjectList<entry_ref, true>* srcList,
+		Model* destFolder, bool forceCopy, bool forceMove, bool createLink,
+		bool createRelativeLink);
 	static void MoveSelectionInto(Model* destFolder, BContainerWindow* srcWindow,
 		BContainerWindow* destWindow, uint32 buttons, BPoint dropPoint, bool forceCopy,
 		bool forceMove = false, bool createLink = false, bool relativeLink = false,

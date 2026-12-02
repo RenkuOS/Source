@@ -5278,18 +5278,10 @@ BPoseView::DragSelectionContains(const BPose* target,
  * menus potentially on a different view. Find the next available slot
  * to move/copy/link the poses to.
  */
-void
-BPoseView::MoveSelectionInto(Model* destFolder, BContainerWindow* srcWindow,
-	bool forceCopy, bool forceMove, bool createLink, bool relativeLink)
+BContainerWindow*
+BPoseView::FindDestinationDropPoint(Model* destFolder, BPoint& dropPoint,
+	int32& end)
 {
-	BPoint where;
-	uint32 buttons;
-	GetMouse(&where, &buttons);
-
-	int32 end = 0;
-	BPoint dropPoint(where);
-		// drop point is valid but not very helpful right now
-
 	// get destination view drop point in view coordinates if we can
 	BContainerWindow* destWindow = NULL;
 	TTracker* tracker = dynamic_cast<TTracker*>(be_app);
@@ -5319,28 +5311,54 @@ BPoseView::MoveSelectionInto(Model* destFolder, BContainerWindow* srcWindow,
 		}
 	}
 
+	return destWindow;
+}
+
+
+void
+BPoseView::AutoPlaceNewDestinationPoses(BContainerWindow* destWindow, int32 start)
+{
+	// auto-place new poses
+	if (destWindow == NULL || !destWindow->LockLooper())
+		return;
+
+	BPoseView* destPoseView = destWindow->PoseView();
+	if (destPoseView != NULL && destPoseView->ViewMode() != kListMode) {
+		int32 end = 0;
+		PoseList* poseList = destPoseView->CurrentPoseList();
+		if (poseList != NULL) {
+			end = poseList->CountItems();
+			for (int32 i = start; i < end; i++) {
+				BPose* pose = poseList->ItemAt(i);
+				if (pose != NULL)
+					pose->SetAutoPlaced(true);
+			}
+		}
+		if (end > start)
+			destPoseView->CheckAutoPlacedPoses();
+	}
+	destWindow->UnlockLooper();
+}
+
+
+void
+BPoseView::MoveSelectionInto(Model* destFolder, BContainerWindow* srcWindow,
+	bool forceCopy, bool forceMove, bool createLink, bool relativeLink)
+{
+	BPoint where;
+	uint32 buttons;
+	GetMouse(&where, &buttons);
+
+	int32 end = 0;
+	BPoint dropPoint(where);
+		// drop point is valid but not very helpful right now
+
+	BContainerWindow* destWindow = FindDestinationDropPoint(destFolder, dropPoint, end);
+
 	MoveSelectionInto(destFolder, srcWindow, destWindow, buttons, dropPoint,
 		forceCopy, forceMove, createLink, relativeLink, where - dropPoint);
 
-	// auto-place new poses
-	if (destWindow != NULL && destWindow->LockLooper()) {
-		BPoseView* destPoseView = destWindow->PoseView();
-		if (destPoseView != NULL && destPoseView->ViewMode() != kListMode) {
-			int32 start = end;
-			PoseList* poseList = destPoseView->CurrentPoseList();
-			if (poseList != NULL) {
-				end = poseList->CountItems();
-				for (int32 i = start; i < end; i++) {
-					BPose* pose = poseList->ItemAt(i);
-					if (pose != NULL)
-						pose->SetAutoPlaced(true);
-				}
-			}
-			if (end > start)
-				destPoseView->CheckAutoPlacedPoses();
-		}
-		destWindow->UnlockLooper();
-	}
+	AutoPlaceNewDestinationPoses(destWindow, end);
 }
 
 
@@ -5439,6 +5457,105 @@ BPoseView::CanMoveToDestination(Model* destFolder, bool forceCopy, bool createLi
 }
 
 
+bool
+BPoseView::ResolveDropContextMenuMode(BContainerWindow* destWindow,
+	BPoseView* sourceView, BPoint dropPoint, uint32 buttons, bool& forceMove,
+	bool& forceCopy, bool& createLink, bool& createRelativeLink)
+{
+	if (destWindow == NULL || !SecondaryMouseButtonDown(modifiers(), buttons))
+		return true;
+
+	BPoseView* poseView = sourceView;
+	switch (destWindow->ShowDropContextMenu(dropPoint, poseView)) {
+		case kCreateRelativeLink:
+			createRelativeLink = true;
+			break;
+
+		case kCreateLink:
+			createLink = true;
+			break;
+
+		case kMoveSelectionTo:
+			forceMove = true;
+			break;
+
+		case kCopySelectionTo:
+			forceCopy = true;
+			break;
+
+		case kCancelButton:
+		default:
+			// user canceled context menu
+			return false;
+	}
+
+	return true;
+}
+
+
+BList*
+BPoseView::CreateDropPointListForMove(BContainerWindow* destWindow,
+	BContainerWindow* srcWindow, BPoint dragStart, BPoint dropPoint,
+	PoseList* selectionList, bool pinToGrid)
+{
+	if (destWindow != NULL && destWindow->LockLooper()) {
+		// destination window is available e.g. drag and drop
+		BList* pointList = destWindow->PoseView()->GetDropPointList(dragStart, dropPoint,
+			selectionList, srcWindow->PoseView(), pinToGrid);
+		destWindow->UnlockLooper();
+		return pointList;
+	}
+
+	// destination window is closed e.g. Move to/Copy to/Link to
+	// pose positions will be offset by their position in the source window
+	return srcWindow->PoseView()->GetDropPointList(dragStart, dropPoint,
+		selectionList, srcWindow->PoseView(), pinToGrid);
+}
+
+
+BObjectList<entry_ref, true>*
+BPoseView::CreateMoveSourceList(PoseList* selectionList,
+	BContainerWindow* srcWindow, int32 selectionSize, bool forceCopy, bool forceMove,
+	bool createRelativeLink, bool& createLink)
+{
+	BObjectList<entry_ref, true>* srcList
+		= new BObjectList<entry_ref, true>(selectionSize);
+
+	if (srcWindow->TargetModel()->IsVirtualDirectory()) {
+		// resolve symlink and add the resulting entry_ref to the list
+		for (int32 i = 0; i < selectionSize; i++) {
+			Model* model = selectionList->ItemAt(i)->ResolvedModel();
+			if (model != NULL)
+				srcList->AddItem(new entry_ref(*(model->EntryRef())));
+		}
+		if (!(forceCopy || forceMove || createRelativeLink))
+			createLink = true;
+	} else
+		CopySelectionListToEntryRefList(selectionList, srcList);
+
+	return srcList;
+}
+
+
+uint32
+BPoseView::MoveModeForSelection(const BObjectList<entry_ref, true>* srcList,
+	Model* destFolder, bool forceCopy, bool forceMove, bool createLink,
+	bool createRelativeLink)
+{
+	if (forceCopy)
+		return kCopySelectionTo;
+	if (forceMove)
+		return kMoveSelectionTo;
+	if (createRelativeLink)
+		return kCreateRelativeLink;
+	if (createLink)
+		return kCreateLink;
+	if (!CheckDevicesEqual(srcList->ItemAt(0), destFolder))
+		return kCopySelectionTo;
+	return kMoveSelectionTo;
+}
+
+
 void
 BPoseView::MoveSelectionInto(Model* destFolder, BContainerWindow* srcWindow,
 	BContainerWindow* destWindow, uint32 buttons, BPoint dropPoint, bool forceCopy,
@@ -5456,31 +5573,9 @@ BPoseView::MoveSelectionInto(Model* destFolder, BContainerWindow* srcWindow,
 	if (sourceView->CountSelected() == 0)
 		return;
 
-	if (destWindow != NULL && SecondaryMouseButtonDown(modifiers(), buttons)) {
-		BPoseView* poseView = (srcWindow != NULL ? sourceView : NULL);
-		switch (destWindow->ShowDropContextMenu(dropPoint, poseView)) {
-			case kCreateRelativeLink:
-				createRelativeLink = true;
-				break;
-
-			case kCreateLink:
-				createLink = true;
-				break;
-
-			case kMoveSelectionTo:
-				forceMove = true;
-				break;
-
-			case kCopySelectionTo:
-				forceCopy = true;
-				break;
-
-			case kCancelButton:
-			default:
-				// user canceled context menu
-				return;
-		}
-	}
+	if (!ResolveDropContextMenuMode(destWindow, sourceView, dropPoint, buttons,
+			forceMove, forceCopy, createLink, createRelativeLink))
+		return;
 
 	// same folder and not creating a link
 	if (*sourceView->TargetModel()->NodeRef() == *destFolder->NodeRef()
@@ -5501,46 +5596,15 @@ BPoseView::MoveSelectionInto(Model* destFolder, BContainerWindow* srcWindow,
 
 	if (okToMove) {
 		PoseList* selectionList = srcWindow->PoseView()->SelectionList();
-		BList* pointList = NULL;
-		if (destWindow != NULL && destWindow->LockLooper()) {
-			// destination window is available e.g. drag and drop
-			pointList = destWindow->PoseView()->GetDropPointList(dragStart, dropPoint,
-				selectionList, srcWindow->PoseView(), pinToGrid);
-			destWindow->UnlockLooper();
-		} else {
-			// destination window is closed e.g. Move to/Copy to/Link to
-			// pose positions will be offset by their position in the source window
-			pointList = srcWindow->PoseView()->GetDropPointList(dragStart, dropPoint,
-				selectionList, srcWindow->PoseView(), pinToGrid);
-		}
+		BList* pointList = CreateDropPointListForMove(destWindow, srcWindow,
+			dragStart, dropPoint, selectionList, pinToGrid);
 		int32 selectionSize = srcWindow->PoseView()->CountSelected();
-		BObjectList<entry_ref, true>* srcList = new BObjectList<entry_ref, true>(selectionSize);
+		BObjectList<entry_ref, true>* srcList = CreateMoveSourceList(selectionList,
+			srcWindow, selectionSize, forceCopy, forceMove, createRelativeLink,
+			createLink);
 
-		if (srcWindow->TargetModel()->IsVirtualDirectory()) {
-			// resolve symlink and add the resulting entry_ref to the list
-			for (int32 i = 0; i < selectionSize; i++) {
-				Model* model = selectionList->ItemAt(i)->ResolvedModel();
-				if (model != NULL)
-					srcList->AddItem(new entry_ref(*(model->EntryRef())));
-			}
-			if (!(forceCopy || forceMove || createRelativeLink))
-				createLink = true;
-		} else
-			CopySelectionListToEntryRefList(selectionList, srcList);
-
-		uint32 moveMode;
-		if (forceCopy)
-			moveMode = kCopySelectionTo;
-		else if (forceMove)
-			moveMode = kMoveSelectionTo;
-		else if (createRelativeLink)
-			moveMode = kCreateRelativeLink;
-		else if (createLink)
-			moveMode = kCreateLink;
-		else if (!CheckDevicesEqual(srcList->ItemAt(0), destFolder))
-			moveMode = kCopySelectionTo;
-		else
-			moveMode = kMoveSelectionTo;
+		uint32 moveMode = MoveModeForSelection(srcList, destFolder, forceCopy,
+			forceMove, createLink, createRelativeLink);
 
 		// move will replace current selection
 		if (moveMode == kMoveSelectionTo && destWindow != NULL && destWindow->LockLooper()) {
