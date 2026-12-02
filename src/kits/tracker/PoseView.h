@@ -429,6 +429,8 @@ public:
 
 	bool UpdateDropTarget(BPoint, const BMessage*, bool trackingContextMenu);
 		// return true if drop target changed
+	void DrawDragBitmapPoses(BView* view, const PoseList* poseList,
+		BRect bounds, BRect inner, int32 startIndex, int32 poseCount);
 	void HiliteDropTarget(bool hiliteState);
 
 	static bool MenuTrackingHook(BMenu* menu, void* castToThis);

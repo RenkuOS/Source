@@ -8255,35 +8255,33 @@ BPoseView::DragSelectedPoses(const BPose* pose, BPoint where, uint32 buttons)
 }
 
 
-BBitmap*
-BPoseView::MakeDragBitmap(BRect dragRect, BPoint where, int32 poseIndex, BPoint& offset)
+struct DragBitmapFadeState {
+	DragBitmapFadeState()
+		:
+		top(false),
+		bottom(false),
+		left(false),
+		right(false),
+		any(false)
+	{
+	}
+
+	bool top;
+	bool bottom;
+	bool left;
+	bool right;
+	bool any;
+};
+
+
+static bool
+AdjustDragBitmapInnerRect(BRect& inner, const BRect& dragRect, float fadeWidth,
+	DragBitmapFadeState& fade)
 {
-	BRect bounds(Bounds());
-
-	int32 startIndex;
-	if (ViewMode() == kListMode)
-		startIndex = (int32)(bounds.top / fListElemHeight);
-	else
-		startIndex = FirstIndexAtOrBelow((int32)(bounds.top - IconPoseHeight()));
-
-	const PoseList* poseList = CurrentPoseList();
-	if (poseList == NULL)
-		return NULL;
-
-	int32 poseCount = poseList->CountItems();
-	if (poseCount == 0)
-		return NULL;
-
-	// Create a drag rectangle of the maximum drag size, centered around the cursor.
-	BRect inner(where.x - roundf(kTransparentDragThreshold.x / 2),
-		where.y - roundf(kTransparentDragThreshold.y / 2),
-		where.x + roundf(kTransparentDragThreshold.x / 2),
-		where.y + roundf(kTransparentDragThreshold.y / 2));
-
 	// This would mean the cursor is outside the selection rectangle, in which case a drag
 	// operation should not have been started.
 	if (!inner.Intersects(dragRect))
-		return NULL;
+		return false;
 
 	// Nudge the inner rectangle if it is outside the selection/drag rectangle.
 	// Otherwise, we end up wasting a part of its area for showing nothing at all.
@@ -8296,65 +8294,66 @@ BPoseView::MakeDragBitmap(BRect dragRect, BPoint where, int32 poseIndex, BPoint&
 	if (inner.top < dragRect.top)
 		inner.OffsetBy(0, dragRect.top - inner.top);
 
-	float fadeWidth = be_control_look->ComposeIconSize(32).Width();
-		// not an icon but make this bigger based on font-size
-
 	// If the selection is bigger than the specified limit, the
 	// contents will fade out when they come near the borders
-	bool fadeTop = false;
-	bool fadeBottom = false;
-	bool fadeLeft = false;
-	bool fadeRight = false;
-	bool fade = false;
 	if (inner.left > dragRect.left) {
 		inner.left = std::max(inner.left - fadeWidth, dragRect.left);
-		fadeLeft = true;
-		fade = true;
+		fade.left = true;
+		fade.any = true;
 	}
 	if (inner.right < dragRect.right) {
 		inner.right = std::min(inner.right + fadeWidth, dragRect.right);
-		fadeRight = true;
-		fade = true;
+		fade.right = true;
+		fade.any = true;
 	}
 	if (inner.top > dragRect.top) {
 		inner.top = std::max(inner.top - fadeWidth, dragRect.top);
-		fadeTop = true;
-		fade = true;
+		fade.top = true;
+		fade.any = true;
 	}
 	if (inner.bottom < dragRect.bottom) {
 		inner.bottom = std::min(inner.bottom + fadeWidth, dragRect.bottom);
-		fadeBottom = true;
-		fade = true;
+		fade.bottom = true;
+		fade.any = true;
 	}
 
-	// set the offset for the dragged bitmap (for the BView::DragMessage() call)
-	offset = where - BPoint(2, 1) - inner.LeftTop();
+	return true;
+}
 
-	BRect rect(inner);
-	rect.OffsetTo(B_ORIGIN);
 
-	BBitmap* bitmap = new BBitmap(rect, B_RGBA32, true);
-	bitmap->Lock();
-	BView* view = new BView(bitmap->Bounds(), "", B_FOLLOW_NONE, B_WILL_DRAW);
-	bitmap->AddChild(view);
+static void
+ApplyDragBitmapFade(BBitmap* bitmap, const BRect& rect, float fadeWidth,
+	const DragBitmapFadeState& fade)
+{
+	// fade out the contents if necessary
+	if (!fade.any)
+		return;
 
-	view->SetOrigin(B_ORIGIN);
+	uint32* bits = (uint32*)bitmap->Bits();
+	int32 width = bitmap->BytesPerRow() / 4;
 
-	BRect clipRect(view->Bounds());
-	BRegion newClip;
-	newClip.Set(clipRect);
-	view->ConstrainClippingRegion(&newClip);
+	if (fade.left)
+		FadeRGBA32Horizontal(bits, width, int32(rect.bottom), 0, int32(fadeWidth));
 
-	memset(bitmap->Bits(), 0, bitmap->BitsLength());
+	if (fade.right) {
+		FadeRGBA32Horizontal(bits, width, int32(rect.bottom), int32(rect.right),
+			int32(rect.right - fadeWidth));
+	}
 
-	view->SetDrawingMode(B_OP_ALPHA);
-	view->SetBlendingMode(B_CONSTANT_ALPHA, B_ALPHA_COMPOSITE);
-	uint8 alpha = fade ? 164 : 192; // set the level of opacity by value
-	if (HighColor().IsDark())
-		view->SetHighColor(0, 0, 0, alpha);
-	else
-		view->SetHighColor(255, 255, 255, alpha);
+	if (fade.top)
+		FadeRGBA32Vertical(bits, width, int32(rect.bottom), 0, int32(fadeWidth));
 
+	if (fade.bottom) {
+		FadeRGBA32Vertical(bits, width, int32(rect.bottom), int32(rect.bottom),
+			int32(rect.bottom - fadeWidth));
+	}
+}
+
+
+void
+BPoseView::DrawDragBitmapPoses(BView* view, const PoseList* poseList,
+	BRect bounds, BRect inner, int32 startIndex, int32 poseCount)
+{
 	BPoint offsetBy = B_ORIGIN;
 	BPoint rowLocation = B_ORIGIN;
 	if (ViewMode() == kListMode)
@@ -8382,34 +8381,74 @@ BPoseView::MakeDragBitmap(BRect dragRect, BPoint where, int32 poseIndex, BPoint&
 				break;
 		}
 	}
+}
+
+
+BBitmap*
+BPoseView::MakeDragBitmap(BRect dragRect, BPoint where, int32 poseIndex, BPoint& offset)
+{
+	BRect bounds(Bounds());
+
+	int32 startIndex;
+	if (ViewMode() == kListMode)
+		startIndex = (int32)(bounds.top / fListElemHeight);
+	else
+		startIndex = FirstIndexAtOrBelow((int32)(bounds.top - IconPoseHeight()));
+
+	const PoseList* poseList = CurrentPoseList();
+	if (poseList == NULL)
+		return NULL;
+
+	int32 poseCount = poseList->CountItems();
+	if (poseCount == 0)
+		return NULL;
+
+	// Create a drag rectangle of the maximum drag size, centered around the cursor.
+	BRect inner(where.x - roundf(kTransparentDragThreshold.x / 2),
+		where.y - roundf(kTransparentDragThreshold.y / 2),
+		where.x + roundf(kTransparentDragThreshold.x / 2),
+		where.y + roundf(kTransparentDragThreshold.y / 2));
+
+	float fadeWidth = be_control_look->ComposeIconSize(32).Width();
+		// not an icon but make this bigger based on font-size
+
+	DragBitmapFadeState fade;
+	if (!AdjustDragBitmapInnerRect(inner, dragRect, fadeWidth, fade))
+		return NULL;
+
+	// set the offset for the dragged bitmap (for the BView::DragMessage() call)
+	offset = where - BPoint(2, 1) - inner.LeftTop();
+
+	BRect rect(inner);
+	rect.OffsetTo(B_ORIGIN);
+
+	BBitmap* bitmap = new BBitmap(rect, B_RGBA32, true);
+	bitmap->Lock();
+	BView* view = new BView(bitmap->Bounds(), "", B_FOLLOW_NONE, B_WILL_DRAW);
+	bitmap->AddChild(view);
+
+	view->SetOrigin(B_ORIGIN);
+
+	BRect clipRect(view->Bounds());
+	BRegion newClip;
+	newClip.Set(clipRect);
+	view->ConstrainClippingRegion(&newClip);
+
+	memset(bitmap->Bits(), 0, bitmap->BitsLength());
+
+	view->SetDrawingMode(B_OP_ALPHA);
+	view->SetBlendingMode(B_CONSTANT_ALPHA, B_ALPHA_COMPOSITE);
+	uint8 alpha = fade.any ? 164 : 192; // set the level of opacity by value
+	if (HighColor().IsDark())
+		view->SetHighColor(0, 0, 0, alpha);
+	else
+		view->SetHighColor(255, 255, 255, alpha);
+
+	DrawDragBitmapPoses(view, poseList, bounds, inner, startIndex, poseCount);
 
 	view->Sync();
 
-	// fade out the contents if necessary
-	if (fade) {
-		uint32* bits = (uint32*)bitmap->Bits();
-		int32 width = bitmap->BytesPerRow() / 4;
-
-		if (fadeLeft) {
-			FadeRGBA32Horizontal(bits, width, int32(rect.bottom), 0,
-				int32(fadeWidth));
-		}
-
-		if (fadeRight) {
-			FadeRGBA32Horizontal(bits, width, int32(rect.bottom), int32(rect.right),
-				int32(rect.right - fadeWidth));
-		}
-
-		if (fadeTop) {
-			FadeRGBA32Vertical(bits, width, int32(rect.bottom), 0,
-				int32(fadeWidth));
-		}
-
-		if (fadeBottom) {
-			FadeRGBA32Vertical(bits, width, int32(rect.bottom), int32(rect.bottom),
-				int32(rect.bottom - fadeWidth));
-		}
-	}
+	ApplyDragBitmapFade(bitmap, rect, fadeWidth, fade);
 
 	bitmap->Unlock();
 	return bitmap;
