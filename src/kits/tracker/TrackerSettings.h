@@ -103,6 +103,7 @@ public:
 	void SetTransparentSelection(bool);
 
 	bool SingleWindowBrowse();
+	bool SingleWindowBrowseActive();
 	void SetSingleWindowBrowse(bool);
 	bool ShowNavigator();
 	void SetShowNavigator(bool);
@@ -114,6 +115,8 @@ public:
 	void SetShowBreadcrumbBar(bool);
 	bool ShowTabs();
 	void SetShowTabs(bool);
+	bool ShowToolbar();
+	void SetShowToolbar(bool);
 
 	void RecentCounts(int32* applications, int32* documents,
 		int32* folders);

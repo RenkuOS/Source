@@ -259,10 +259,14 @@ TFilePanel::TFilePanel(file_panel_mode mode, BMessenger* target, const BEntry* s
 	fBorderedView->GroupLayout()->SetInsets(1);
 
 	fPoseContainer = new BGridView(0.0, 0.0);
-	fPoseContainer->GridLayout()->AddView(fBorderedView, 0, 1);
+	// BContainerWindow::InitLayout() puts the horizontal scroll bar in
+	// grid row 1 and the pose view in row 2; the file panel shares that
+	// grid, so the list and the count bar must use the same rows or
+	// they collide with the scroll bar
+	fPoseContainer->GridLayout()->AddView(fBorderedView, 0, 2);
 
 	fCountContainer = new BGroupView(B_HORIZONTAL, 0);
-	fPoseContainer->GridLayout()->AddView(fCountContainer, 0, 2);
+	fPoseContainer->GridLayout()->AddView(fCountContainer, 0, 3);
 
 	fPoseView->SetRefFilter(filter);
 	if (!fIsSavePanel)

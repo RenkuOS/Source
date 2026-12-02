@@ -402,18 +402,19 @@ BContainerWindow::_CreateLayout()
 	fMenuContainer = new BGroupView(B_HORIZONTAL, 0);
 	fRootLayout->AddView(fMenuContainer);
 
-	// macOS-style tab bar across the window top; folder windows only.
-	// it is inserted before the pose container so it spans the full
-	// window width above the file listing
 	TrackerSettings settings;
+
+	fPoseContainer = new BGridView(0.0, 0.0);
+
+	// macOS-style tab bar at the top of the content area; folder
+	// windows only. Unlike the sidebar, it belongs to the right-hand
+	// pane and does not span the full window width.
 	if (ShouldAddMenus()) {
 		fTabBar = new BTabBar();
 		fTabBar->SetTabsEnabled(settings.ShowTabs());
-		fRootLayout->AddView(fTabBar);
+		fPoseContainer->GridLayout()->AddView(fTabBar, 0, 1, 2);
 	} else
 		fTabBar = NULL;
-
-	fPoseContainer = new BGridView(0.0, 0.0);
 
 	// normal folder windows get the macOS-style sidebar next to the
 	// pose view; the desktop window (ShouldAddMenus() == false) and
@@ -443,17 +444,17 @@ BContainerWindow::_CreateLayout()
 	}
 
 	fBorderedView = new BorderedView;
-	fPoseContainer->GridLayout()->AddView(fBorderedView, 0, 1);
+	fPoseContainer->GridLayout()->AddView(fBorderedView, 0, 2);
 
 	fCountContainer = new BGroupView(B_HORIZONTAL, 0);
-	fPoseContainer->GridLayout()->AddView(fCountContainer, 0, 2);
+	fPoseContainer->GridLayout()->AddView(fCountContainer, 0, 3);
 
 	// the breadcrumb bar spans the full window width at the very
 	// bottom, like the macOS Finder path bar; only for normal folder
 	// windows, and only when enabled in the settings
 	if (ShouldAddMenus()) {
 		fBreadcrumbBar = new BBreadcrumbBar();
-		fPoseContainer->GridLayout()->AddView(fBreadcrumbBar, 0, 3, 2);
+		fPoseContainer->GridLayout()->AddView(fBreadcrumbBar, 0, 4, 2);
 		if (!settings.ShowBreadcrumbBar())
 			fBreadcrumbBar->Hide();
 	} else
@@ -549,6 +550,7 @@ BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags,
 		tracker->StartWatching(this, kShowSidebarChanged);
 		tracker->StartWatching(this, kShowBreadcrumbBarChanged);
 		tracker->StartWatching(this, kShowTabsChanged);
+		tracker->StartWatching(this, kShowToolbarChanged);
 		tracker->Unlock();
 	}
 
@@ -572,6 +574,7 @@ BContainerWindow::~BContainerWindow()
 		tracker->StopWatching(this, kShowSidebarChanged);
 		tracker->StopWatching(this, kShowBreadcrumbBarChanged);
 		tracker->StopWatching(this, kShowTabsChanged);
+		tracker->StopWatching(this, kShowToolbarChanged);
 		tracker->Unlock();
 	}
 
@@ -713,14 +716,20 @@ BContainerWindow::CreatePoseView(Model* model)
 	fBorderedView->EnableBorderHighlight(false);
 
 	TrackerSettings settings;
-	if (settings.SingleWindowBrowse() && model->IsDirectory() && !PoseView()->IsFilePanel()) {
+	if (model->IsDirectory() && !PoseView()->IsFilePanel()) {
+		// The navigator is also the view-mode toolbar, so create it even
+		// when the classic navigator preference is off; visibility is
+		// controlled separately and can change live.
 		fNavigator = new BNavigator(model);
 		fPoseContainer->GridLayout()->AddView(fNavigator, 0, 0, 2);
-		if (!settings.ShowNavigator())
+		bool show = settings.ShowToolbar()
+			|| (settings.SingleWindowBrowse() && settings.ShowNavigator());
+		if (!show)
 			fNavigator->Hide();
 	}
 
-	SetPathWatchingEnabled(settings.ShowNavigator() || settings.ShowFullPathInTitleBar());
+	SetPathWatchingEnabled(settings.ShowToolbar() || settings.ShowNavigator()
+		|| settings.ShowFullPathInTitleBar());
 }
 
 
@@ -867,7 +876,7 @@ BContainerWindow::Init(const BMessage* message)
 
 	AddShortcut(B_DOWN_ARROW, B_COMMAND_KEY, new BMessage(kOpenSelection), PoseView());
 
-	SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowse());
+	SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowseActive());
 
 #if DEBUG
 	// add some debugging shortcuts
@@ -949,7 +958,7 @@ BContainerWindow::InitLayout()
 		fVScrollBarContainer->GroupLayout()->AddView(PoseView()->VScrollBar());
 		fVScrollBarContainer->GroupLayout()->SetInsets(-1, forFilePanel ? 0 : -1,
 			0, 0);
-		fPoseContainer->GridLayout()->AddView(fVScrollBarContainer, 1, 1);
+		fPoseContainer->GridLayout()->AddView(fVScrollBarContainer, 1, 2);
 	}
 	if (PoseView()->HScrollBar() != NULL) {
 		BGroupView* hScrollBarContainer = new BGroupView(B_VERTICAL, 0);
@@ -1061,10 +1070,12 @@ BContainerWindow::SwitchDirectory(const entry_ref* ref)
 	RebuildAddOnMenus(fMenuBar);
 
 	TrackerSettings settings;
-	if (settings.ShowNavigator() || settings.ShowFullPathInTitleBar())
+	if (settings.ShowToolbar() || settings.ShowNavigator()
+		|| settings.ShowFullPathInTitleBar()) {
 		SetPathWatchingEnabled(true);
+	}
 
-	SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowse());
+	SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowseActive());
 
 	// Update draggable folder icon
 	if (ShouldHaveDraggableFolderIcon()) {
@@ -1131,6 +1142,17 @@ BContainerWindow::_UpdateFeatureVisibility()
 
 	if (fTabBar != NULL)
 		fTabBar->SetTabsEnabled(settings.ShowTabs());
+
+	if (fNavigator != NULL) {
+		bool showToolbar = settings.ShowToolbar();
+		fNavigator->SetModernPresentation(showToolbar);
+		bool show = showToolbar
+			|| (settings.SingleWindowBrowse() && settings.ShowNavigator());
+		if (show && fNavigator->IsHidden())
+			fNavigator->Show();
+		else if (!show && !fNavigator->IsHidden())
+			fNavigator->Hide();
+	}
 
 	if (fNewTabItem != NULL)
 		fNewTabItem->SetEnabled(settings.ShowTabs());
@@ -1247,6 +1269,9 @@ BContainerWindow::WorkspacesChanged(uint32, uint32)
 void
 BContainerWindow::ViewModeChanged(uint32 oldMode, uint32 newMode)
 {
+	if (Navigator() != NULL)
+		Navigator()->UpdateViewMode(newMode);
+
 	if (fBackgroundImage == NULL)
 		return;
 
@@ -1619,6 +1644,8 @@ BContainerWindow::_CloseTab(int32 index)
 		fTabBar->SetCurrentTab(fCurrentTabIndex);
 		entry_ref ref = fTabSessions[fCurrentTabIndex].directory;
 		SwitchDirectory(&ref);
+		if (Navigator() != NULL)
+			Navigator()->ResetLocation(TargetModel());
 	} else if (index < fCurrentTabIndex) {
 		fCurrentTabIndex--;
 		fTabBar->SetCurrentTab(fCurrentTabIndex);
@@ -1646,6 +1673,9 @@ BContainerWindow::_SwitchToTab(int32 index)
 	// no longer exists. Do not associate that location with the target tab.
 	if (*TargetModel()->EntryRef() != ref)
 		return;
+
+	if (Navigator() != NULL)
+		Navigator()->ResetLocation(TargetModel());
 
 	fCurrentTabIndex = index;
 	fTabBar->SetCurrentTab(index);
@@ -1850,7 +1880,7 @@ BContainerWindow::MessageReceived(BMessage* message)
 			if (message->FindRef("refs", &ref) != B_OK)
 				break;
 
-			if (!PoseView()->IsFilePanel() && !TrackerSettings().SingleWindowBrowse()) {
+			if (!PoseView()->IsFilePanel() && !TrackerSettings().SingleWindowBrowseActive()) {
 				message->what = B_REFS_RECEIVED;
 				const node_ref* nodeRef = TargetModel()->NodeRef();
 
@@ -1921,27 +1951,28 @@ BContainerWindow::MessageReceived(BMessage* message)
 							SetPathWatchingEnabled(true);
 						}
 						if (IsPathWatchingEnabled()
-							&& !(settings.ShowNavigator() || settings.ShowFullPathInTitleBar())) {
+							&& !(settings.ShowToolbar() || settings.ShowNavigator()
+								|| settings.ShowFullPathInTitleBar())) {
 							SetPathWatchingEnabled(false);
 						}
 						break;
 
 					case kSingleWindowBrowseChanged:
 						if (PoseView()->IsFilePanel() || PoseView()->IsDesktopView()) {
-							SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowse());
+							SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowseActive());
 							break;
 						}
 
-						if (settings.SingleWindowBrowse() && Navigator() == NULL
+						if (settings.SingleWindowBrowseActive() && Navigator() == NULL
 							&& TargetModel()->IsDirectory()) {
 							fNavigator = new BNavigator(TargetModel());
 							fPoseContainer->GridLayout()->AddView(fNavigator, 0, 0, 2);
 							fNavigator->Hide();
-							SetPathWatchingEnabled(settings.ShowNavigator()
-								|| settings.ShowFullPathInTitleBar());
+							SetPathWatchingEnabled(settings.ShowToolbar()
+								|| settings.ShowNavigator() || settings.ShowFullPathInTitleBar());
 						}
 
-						if (!settings.SingleWindowBrowse() && fWindowList != NULL) {
+						if (!settings.SingleWindowBrowseActive() && fWindowList != NULL) {
 							// close duplicate windows
 							int32 windowCount = fWindowList->CountItems();
 							BObjectList<BContainerWindow> containerList(windowCount);
@@ -1978,12 +2009,13 @@ BContainerWindow::MessageReceived(BMessage* message)
 							}
 						}
 
-						if (!settings.SingleWindowBrowse() && TargetModel()->IsDesktop()) {
+						if (!settings.SingleWindowBrowseActive() && TargetModel()->IsDesktop()) {
 							// close the "Desktop" window, but not the Desktop
 							this->Quit();
 						}
 
-						SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowse());
+						SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowseActive());
+						_UpdateFeatureVisibility();
 						break;
 
 					case kShowSidebarChanged:
@@ -1992,15 +2024,26 @@ BContainerWindow::MessageReceived(BMessage* message)
 						_UpdateFeatureVisibility();
 						break;
 
+					case kShowToolbarChanged:
+						_UpdateFeatureVisibility();
+						SetPathWatchingEnabled(settings.ShowToolbar()
+							|| settings.ShowNavigator() || settings.ShowFullPathInTitleBar());
+						SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowseActive());
+						break;
+
 					case kShowNavigatorChanged:
 						ShowNavigator(settings.ShowNavigator());
-						if (!IsPathWatchingEnabled() && settings.ShowNavigator())
+						if (!IsPathWatchingEnabled()
+							&& (settings.ShowToolbar() || settings.ShowNavigator())) {
 							SetPathWatchingEnabled(true);
+						}
 						if (IsPathWatchingEnabled()
-							&& !(settings.ShowNavigator() || settings.ShowFullPathInTitleBar())) {
+							&& !(settings.ShowToolbar() || settings.ShowNavigator()
+								|| settings.ShowFullPathInTitleBar())) {
 							SetPathWatchingEnabled(false);
 						}
-						SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowse());
+						SetSingleWindowBrowseShortcuts(settings.SingleWindowBrowseActive());
+						_UpdateFeatureVisibility();
 						break;
 
 					default:
@@ -4426,6 +4469,11 @@ BContainerWindow::ShowNavigator(bool show)
 {
 	if (PoseView()->IsDesktopView() || !TargetModel()->IsDirectory() || PoseView()->IsFilePanel())
 		return;
+
+	// In modern style the navigator is the toolbar and remains visible
+	// independently of the classic navigator preference.
+	if (TrackerSettings().ShowToolbar())
+		show = true;
 
 	if (show) {
 		if (Navigator() && !Navigator()->IsHidden())

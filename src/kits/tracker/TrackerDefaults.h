@@ -24,6 +24,7 @@ static const bool kDefaultShowSidebar = false;
 static const bool kDefaultShowZebraStripes = false;
 static const bool kDefaultShowBreadcrumbBar = false;
 static const bool kDefaultShowTabs = false;
+static const bool kDefaultShowToolbar = false;
 static const bool kDefaultTransparentSelection = true;
 static const bool kDefaultSortFolderNamesFirst = true;
 static const bool kDefaultHideDotFiles = false;
