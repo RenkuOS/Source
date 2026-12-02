@@ -38,6 +38,7 @@
 #define INTEL_OP_SECURE_SEND		0xfc09
 #define INTEL_OP_READ_BOOT_PARAMS	0xfc0d
 #define INTEL_OP_WRITE_BOOT_PARAMS	0xfc0e
+#define INTEL_OP_SET_EVENT_MASK		0xfc52
 #define INTEL_OP_WRITE_DDC			0xfc8b
 
 #define INTEL_EVENT_VENDOR			0xff
@@ -758,6 +759,20 @@ setup_controller(intel_loader* loader)
 }
 
 
+// Enables a few Intel vendor events that are useful in normal operation,
+// as Linux does. None of them is a debug event. The stack ignores vendor
+// events, and the controller works without them, so this cannot fail.
+static void
+set_event_mask(intel_loader* loader)
+{
+	static const uint8 kMask[8] = { 0x87, 0x0c, 0, 0, 0, 0, 0, 0 };
+	status_t status = intel_command(loader, INTEL_OP_SET_EVENT_MASK, kMask,
+		sizeof(kMask), false);
+	if (status != B_OK)
+		ERROR("intel: cannot set the event mask: %s\n", strerror(status));
+}
+
+
 bool
 intel_needs_firmware(const usb_device_descriptor* descriptor)
 {
@@ -794,6 +809,8 @@ intel_load_firmware(bt_usb_dev* bdev)
 		status = start_rx(loader);
 	if (status == B_OK)
 		status = setup_controller(loader);
+	if (status == B_OK)
+		set_event_mask(loader);
 
 	stop_rx(loader);
 
