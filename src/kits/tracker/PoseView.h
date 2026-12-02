@@ -119,6 +119,26 @@ public:
 	void AddColumnList(BObjectList<BColumn>*list);
 	virtual void SaveColumnState(AttributeStreamNode*);
 	virtual void SavePoseLocations(BRect* frameIfDesktop = NULL);
+	void SaveOnePoseLocation(BPose* pose, Model* targetModel,
+		bool isDesktop, BRect* frameIfDesktop);
+	void HandleAddNewPoses(BMessage* message);
+	void CopyAttributesToClipboard();
+	void AddSelectionToClipboard(uint32 mode, bool clearClipboard);
+	void PasteAttributesFromClipboard();
+	void ClearPoseClipboardModes();
+	bool UpdatePoseClipboardMode(BPose* pose, const node_ref& node,
+		uint32 moveMode, int32& foundNodeIndex, const BRect& bounds,
+		bool fullInvalidateNeeded);
+	void HandleIconModeMessage(BMessage* message);
+	void HandleObserverNoticeChange(BMessage* message);
+	void HandleSelectAllMessage();
+	void HandleCancelMessage();
+	void HandleCancelSelectionToClipboardMessage();
+	void HandleClipboardChangeMessage(BMessage* message);
+	void HandleMoveSelectionToTrashMessage();
+	void HandleEditNameMessage();
+	void HandleArrangeByMessage(BMessage* message);
+	void HandleCheckTypeaheadMessage();
 	void DisableSaveLocation();
 
 	virtual void SaveState(BMessage&) const;
@@ -490,6 +510,28 @@ protected:
 	virtual void CreatePoses(Model**models, PoseInfo* poseInfoArray, int32 count,
 		BPose** resultingPoses, bool insertionSort = true, int32* lastPoseIndexPointer = 0,
 		BRect* boundsPointer = 0, bool forceDraw = false);
+	void CreateIconModePose(BPose* pose, PoseInfo* poseInfo, BRect viewBounds,
+		bool forceDraw);
+	BPoint ComputeIconScaleOffset(uint32 lastIconSize, bool iconSizeChanged) const;
+	void UpdateChromeForModeChange(uint32 oldMode, uint32 newMode);
+	void RemapPosesToNewMode(PoseList& newPoseList, bool checkLocations,
+		bool iconSizeChanged, bool mapIcons, BPoint oldGrid, BPoint oldOffset);
+	void ResolveVolumeMoveNode(node_ref* itemNode, const node_ref& dirNode,
+		const char* name);
+	bool HandleInPlaceEntryRename(const node_ref& itemNode,
+		const node_ref& dirNode, const char* name);
+	void UpdateTargetDragIcon(const node_ref& itemNode, const char* attrName);
+	void UpdatePoseForAttributeChange(BPose* pose, Model* poseModel,
+		const char* attrName, int32& index, const BMessage* message);
+	BPose* FindListModeNearbyPose(char arrowKey, BPose* selectedPose,
+		int32* poseIndex);
+	BPose* FindUpperLeftPose();
+	BPose* FindVisualNearbyPose(char arrowKey, const BRect& selectionRect);
+	static void MoveSelectionWithinSameFolder(BPoseView* sourceView, BPoint dropPoint,
+		BPoint dragStart, bool forceCopy, bool pinToGrid);
+	static bool CanMoveToDestination(Model* destFolder, bool forceCopy, bool createLink,
+		bool destIsTrash);
+	void ClearVisiblePoseSelection();
 	void CreateVolumePose(BVolume*);
 
 	virtual void CreateRootPose();
@@ -558,6 +600,13 @@ protected:
 	BPose* FindBestMatch(int32* index);
 	BPose* FindNextMatch(int32* index, bool reverse = false);
 
+	void HandleArrowKey(char key);
+	void HandlePageUpKey();
+	void HandlePageDownKey();
+	void HandleTabKey(const char* bytes, int32 count);
+	void HandleBackspaceKey();
+	void HandleTypeAheadKey(const char* bytes, char key);
+
 	// node monitoring calls
 	virtual void StartWatching();
 	virtual void StopWatching();
@@ -598,6 +647,10 @@ protected:
 	static void LaunchAppWithSelection(Model*, const BMessage*, bool checkTypes = true);
 
 	// node monitoring calls
+	void HandleEntryCreatedNotification(const BMessage*);
+	void HandleEntryRemovedNotification(const BMessage*);
+	void HandleDeviceMountedNotification(const BMessage*);
+	void HandleDeviceUnmountedNotification(const BMessage*);
 	virtual bool EntryMoved(const BMessage*);
 	virtual bool AttributeChanged(const BMessage*);
 	virtual bool NoticeMetaMimeChanged(const BMessage*);
@@ -645,6 +698,11 @@ protected:
 
 	// background AddPoses task calls
 	static status_t AddPosesTask(void*);
+	static bool ShouldSkipDirent(const char* name, bool hideDotFiles);
+	static bool ProcessNewPoseModel(BPoseView* view, Model* model,
+		status_t result, PoseInfo* poseInfo, int32& modelChunkIndex);
+	static bool ShouldSendPoseChunk(int32 count, int32 modelChunkIndex,
+		bigtime_t now, bigtime_t nextChunkTime);
 	virtual void AddPosesCompleted();
 	virtual void CreateTrashPose();
 	bool IsValidAddPosesThread(thread_id) const;
