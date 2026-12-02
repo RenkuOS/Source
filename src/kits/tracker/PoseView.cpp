@@ -5165,6 +5165,101 @@ BPoseView::MoveSelectionInto(Model* destFolder, BContainerWindow* srcWindow,
 
 
 void
+BPoseView::MoveSelectionWithinSameFolder(BPoseView* sourceView, BPoint dropPoint,
+	BPoint dragStart, bool forceCopy, bool pinToGrid)
+{
+	if (forceCopy) {
+		sourceView->DuplicateSelection(&dragStart, &dropPoint);
+		return;
+	}
+
+	if (sourceView->ViewMode() == kListMode) {
+		// can't move in list view
+		return;
+	}
+
+	BPoint delta = dropPoint - dragStart;
+	int32 selectCount = sourceView->CountSelected();
+	for (int32 index = 0; index < selectCount; index++) {
+		BPose* pose = sourceView->SelectionList()->ItemAt(index);
+
+		// remove pose from VSlist before changing location
+		// so that we "find" the correct pose to remove
+		// need to do this because bsearch uses top of pose
+		// to locate pose to remove
+		sourceView->RemoveFromVSList(pose);
+		BPoint loc(pose->Location(sourceView) + delta);
+		BRect oldBounds(pose->CalcRect(sourceView));
+		if (pinToGrid)
+			loc = sourceView->PinToGrid(loc, sourceView->fGrid, sourceView->fOffset);
+
+		// TODO: don't drop poses under desktop elements
+		//		 ie: replicants, deskbar
+		pose->MoveTo(loc, sourceView);
+
+		sourceView->RemoveFromExtent(oldBounds);
+		sourceView->AddToExtent(pose->CalcRect(sourceView));
+
+		// remove and reinsert pose to keep VSlist sorted
+		sourceView->AddToVSList(pose);
+	}
+}
+
+
+bool
+BPoseView::CanMoveToDestination(Model* destFolder, bool forceCopy, bool createLink,
+	bool destIsTrash)
+{
+	bool okToMove = true;
+
+	if (destFolder->IsRoot()) {
+		BAlert* alert = new BAlert("",
+			B_TRANSLATE("You must drop items on one of the disk icons "
+			"in the \"Disks\" window."), B_TRANSLATE("Cancel"), NULL, NULL,
+			B_WIDTH_AS_USUAL, B_WARNING_ALERT);
+		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
+		alert->Go();
+		okToMove = false;
+	}
+
+	// can't copy to read-only volume
+	BVolume destVolume(destFolder->NodeRef()->device);
+	if (destVolume.InitCheck() == B_OK && destVolume.IsReadOnly()) {
+		BAlert* alert = new BAlert("",
+			B_TRANSLATE("You can't move or copy items to read-only volumes."),
+			B_TRANSLATE("Cancel"), 0, 0, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
+		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
+		alert->Go();
+		okToMove = false;
+	}
+
+	// can't copy items into the trash
+	if (forceCopy && destIsTrash) {
+		BAlert* alert = new BAlert("",
+			B_TRANSLATE("Sorry, you can't copy items to the Trash."),
+			B_TRANSLATE("Cancel"), NULL, NULL, B_WIDTH_AS_USUAL,
+			B_WARNING_ALERT);
+		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
+		alert->Go();
+		okToMove = false;
+	}
+
+	// can't create symlinks into the trash
+	if (createLink && destIsTrash) {
+		BAlert* alert = new BAlert("",
+			B_TRANSLATE("Sorry, you can't create links in the Trash."),
+			B_TRANSLATE("Cancel"), NULL, NULL, B_WIDTH_AS_USUAL,
+			B_WARNING_ALERT);
+		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
+		alert->Go();
+		okToMove = false;
+	}
+
+	return okToMove;
+}
+
+
+void
 BPoseView::MoveSelectionInto(Model* destFolder, BContainerWindow* srcWindow,
 	BContainerWindow* destWindow, uint32 buttons, BPoint dropPoint, bool forceCopy,
 	bool forceMove, bool createLink, bool createRelativeLink, BPoint dragStart, bool pinToGrid)
@@ -5210,42 +5305,8 @@ BPoseView::MoveSelectionInto(Model* destFolder, BContainerWindow* srcWindow,
 	// same folder and not creating a link
 	if (*sourceView->TargetModel()->NodeRef() == *destFolder->NodeRef()
 		&& !(createLink || createRelativeLink)) {
-		if (forceCopy) {
-			sourceView->DuplicateSelection(&dragStart, &dropPoint);
-			return;
-		}
-
-		if (sourceView->ViewMode() == kListMode) {
-			// can't move in list view
-			return;
-		}
-
-		BPoint delta = dropPoint - dragStart;
-		int32 selectCount = sourceView->CountSelected();
-		for (int32 index = 0; index < selectCount; index++) {
-			BPose* pose = sourceView->SelectionList()->ItemAt(index);
-
-			// remove pose from VSlist before changing location
-			// so that we "find" the correct pose to remove
-			// need to do this because bsearch uses top of pose
-			// to locate pose to remove
-			sourceView->RemoveFromVSList(pose);
-			BPoint loc(pose->Location(sourceView) + delta);
-			BRect oldBounds(pose->CalcRect(sourceView));
-			if (pinToGrid)
-				loc = sourceView->PinToGrid(loc, sourceView->fGrid, sourceView->fOffset);
-
-			// TODO: don't drop poses under desktop elements
-			//		 ie: replicants, deskbar
-			pose->MoveTo(loc, sourceView);
-
-			sourceView->RemoveFromExtent(oldBounds);
-			sourceView->AddToExtent(pose->CalcRect(sourceView));
-
-			// remove and reinsert pose to keep VSlist sorted
-			sourceView->AddToVSList(pose);
-		}
-
+		MoveSelectionWithinSameFolder(sourceView, dropPoint, dragStart, forceCopy,
+			pinToGrid);
 		return;
 	}
 
@@ -5255,50 +5316,8 @@ BPoseView::MoveSelectionInto(Model* destFolder, BContainerWindow* srcWindow,
 	// perform asynchronous copy/move
 	forceCopy = forceCopy || (modifiers() & B_OPTION_KEY) != 0;
 
-	bool okToMove = true;
-
-	if (destFolder->IsRoot()) {
-		BAlert* alert = new BAlert("",
-			B_TRANSLATE("You must drop items on one of the disk icons "
-			"in the \"Disks\" window."), B_TRANSLATE("Cancel"), NULL, NULL,
-			B_WIDTH_AS_USUAL, B_WARNING_ALERT);
-		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
-		alert->Go();
-		okToMove = false;
-	}
-
-	// can't copy to read-only volume
-	BVolume destVolume(destFolder->NodeRef()->device);
-	if (destVolume.InitCheck() == B_OK && destVolume.IsReadOnly()) {
-		BAlert* alert = new BAlert("",
-			B_TRANSLATE("You can't move or copy items to read-only volumes."),
-			B_TRANSLATE("Cancel"), 0, 0, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
-		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
-		alert->Go();
-		okToMove = false;
-	}
-
-	// can't copy items into the trash
-	if (forceCopy && destIsTrash) {
-		BAlert* alert = new BAlert("",
-			B_TRANSLATE("Sorry, you can't copy items to the Trash."),
-			B_TRANSLATE("Cancel"), NULL, NULL, B_WIDTH_AS_USUAL,
-			B_WARNING_ALERT);
-		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
-		alert->Go();
-		okToMove = false;
-	}
-
-	// can't create symlinks into the trash
-	if (createLink && destIsTrash) {
-		BAlert* alert = new BAlert("",
-			B_TRANSLATE("Sorry, you can't create links in the Trash."),
-			B_TRANSLATE("Cancel"), NULL, NULL, B_WIDTH_AS_USUAL,
-			B_WARNING_ALERT);
-		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
-		alert->Go();
-		okToMove = false;
-	}
+	bool okToMove = CanMoveToDestination(destFolder, forceCopy, createLink,
+		destIsTrash);
 
 	if (okToMove) {
 		PoseList* selectionList = srcWindow->PoseView()->SelectionList();

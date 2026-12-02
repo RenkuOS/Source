@@ -515,6 +515,10 @@ protected:
 		int32* poseIndex);
 	BPose* FindUpperLeftPose();
 	BPose* FindVisualNearbyPose(char arrowKey, const BRect& selectionRect);
+	static void MoveSelectionWithinSameFolder(BPoseView* sourceView, BPoint dropPoint,
+		BPoint dragStart, bool forceCopy, bool pinToGrid);
+	static bool CanMoveToDestination(Model* destFolder, bool forceCopy, bool createLink,
+		bool destIsTrash);
 	void CreateVolumePose(BVolume*);
 
 	virtual void CreateRootPose();
