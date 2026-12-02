@@ -2111,6 +2111,24 @@ BPoseView::CreateIconModePose(BPose* pose, PoseInfo* poseInfo, BRect viewBounds,
 }
 
 
+bool
+BPoseView::RejectDuplicatePoseModel(Model* model, BPose** resultingPoses,
+	int32 modelIndex)
+{
+	if (fInsertedNodes.Contains(*(model->NodeRef())) || FindZombie(model->NodeRef())) {
+		StopWatchingNode(model->NodeRef());
+		delete model;
+		if (resultingPoses)
+			resultingPoses[modelIndex] = NULL;
+
+		return true;
+	}
+
+	fInsertedNodes.Add(*(model->NodeRef()));
+	return false;
+}
+
+
 void
 BPoseView::CreatePoses(Model** models, PoseInfo* poseInfoArray, int32 count,
 	BPose** resultingPoses, bool insertionSort, int32* lastPoseIndexPointer,
@@ -2132,15 +2150,8 @@ BPoseView::CreatePoses(Model** models, PoseInfo* poseInfoArray, int32 count,
 		Model* model = models[modelIndex];
 
 		// pose adopts model and deletes it when done
-		if (fInsertedNodes.Contains(*(model->NodeRef())) || FindZombie(model->NodeRef())) {
-			StopWatchingNode(model->NodeRef());
-			delete model;
-			if (resultingPoses)
-				resultingPoses[modelIndex] = NULL;
-
+		if (RejectDuplicatePoseModel(model, resultingPoses, modelIndex))
 			continue;
-		} else
-			fInsertedNodes.Add(*(model->NodeRef()));
 
 		if ((clipboardMode = FSClipboardFindNodeMode(model, !clipboardLocked, true)) != 0
 			&& !HasPosesInClipboard()) {
