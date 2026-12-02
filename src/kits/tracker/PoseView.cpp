@@ -797,65 +797,38 @@ BPoseView::SavePoseLocations(BRect* frameIfDesktop)
 }
 
 
-// writes the position attributes of a single pose; extracted from
-// SavePoseLocations(), whose loop body mixed desktop special-casing,
-// extended pose info management and attribute serialization in one
-// deeply nested block
-void
-BPoseView::SaveOnePoseLocation(BPose* pose, Model* targetModel, bool isDesktop,
-	BRect* frameIfDesktop)
+ExtendedPoseInfo*
+BPoseView::PrepareExtendedPoseInfo(BPose* pose, Model* model,
+	const BRect& frame, size_t& extendedPoseInfoSize)
 {
-	PoseInfo poseInfo;
-	Model* model = pose->TargetModel();
-	poseInfo.fInvisible = false;
+	// if saving desktop icons, save an extended pose info too
+	ExtendedPoseInfo* extendedPoseInfo = ReadExtendedPoseInfo(model);
+		// read the pre-existing one
 
-	// Root and Trash pose are on the Desktop
-	if (model->IsRoot() || (model->IsTrash() && isDesktop))
-		poseInfo.fInitedDirectory = targetModel->NodeRef()->node;
-	else
-		poseInfo.fInitedDirectory = model->EntryRef()->directory;
+	if (!extendedPoseInfo) {
+		// don't have one yet, allocate one
+		size_t size = ExtendedPoseInfo::Size(1);
+		extendedPoseInfo = (ExtendedPoseInfo*) new char[size];
 
-	// Trash pose should be invisible except on the Desktop
-	if (model->IsTrash() && !IsVolumesRoot())
-		poseInfo.fInvisible = true;
-
-	poseInfo.fLocation = pose->Location(this);
-
-	ExtendedPoseInfo* extendedPoseInfo = NULL;
-	size_t extendedPoseInfoSize = 0;
-	ModelNodeLazyOpener opener(model, true);
-
-	if (isDesktop) {
-		opener.OpenNode(true);
-		// if saving desktop icons, save an extended pose info too
-		extendedPoseInfo = ReadExtendedPoseInfo(model);
-			// read the pre-existing one
-
-		if (!extendedPoseInfo) {
-			// don't have one yet, allocate one
-			size_t size = ExtendedPoseInfo::Size(1);
-			extendedPoseInfo = (ExtendedPoseInfo*) new char[size];
-
-			memset((void*)extendedPoseInfo, 0, size);
-			extendedPoseInfo->fWorkspaces = 0xffffffff;
-			extendedPoseInfo->fInvisible = false;
-			extendedPoseInfo->fShowFromBootOnly = false;
-			extendedPoseInfo->fNumFrames = 0;
-		}
-		ASSERT(extendedPoseInfo != NULL);
-
-		extendedPoseInfo->SetLocationForFrame(pose->Location(this),
-			*frameIfDesktop);
-		extendedPoseInfoSize = extendedPoseInfo->Size();
+		memset((void*)extendedPoseInfo, 0, size);
+		extendedPoseInfo->fWorkspaces = 0xffffffff;
+		extendedPoseInfo->fInvisible = false;
+		extendedPoseInfo->fShowFromBootOnly = false;
+		extendedPoseInfo->fNumFrames = 0;
 	}
+	ASSERT(extendedPoseInfo != NULL);
 
-	if (model->InitCheck() != B_OK) {
-		delete[] (char*)extendedPoseInfo;
-		return;
-	}
+	extendedPoseInfo->SetLocationForFrame(pose->Location(this), frame);
+	extendedPoseInfoSize = extendedPoseInfo->Size();
+	return extendedPoseInfo;
+}
 
-	ASSERT(model != NULL);
-	ASSERT(model->InitCheck() == B_OK);
+
+void
+BPoseView::WritePoseLocationAttributes(Model* model, const PoseInfo& poseInfo,
+	const ExtendedPoseInfo* extendedPoseInfo, size_t extendedPoseInfoSize,
+	bool isDesktop)
+{
 	// special handling for "root" disks icon
 	// and Trash pose on Desktop directory
 	if (model->IsRoot() || (model->IsTrash() && isDesktop)) {
@@ -891,7 +864,51 @@ BPoseView::SaveOnePoseLocation(BPose* pose, Model* targetModel, bool isDesktop,
 				extendedPoseInfoSize);
 		}
 	}
+}
 
+
+// writes the position attributes of a single pose; extracted from
+// SavePoseLocations(), whose loop body mixed desktop special-casing,
+// extended pose info management and attribute serialization in one
+// deeply nested block
+void
+BPoseView::SaveOnePoseLocation(BPose* pose, Model* targetModel, bool isDesktop,
+	BRect* frameIfDesktop)
+{
+	PoseInfo poseInfo;
+	Model* model = pose->TargetModel();
+	poseInfo.fInvisible = false;
+
+	// Root and Trash pose are on the Desktop
+	if (model->IsRoot() || (model->IsTrash() && isDesktop))
+		poseInfo.fInitedDirectory = targetModel->NodeRef()->node;
+	else
+		poseInfo.fInitedDirectory = model->EntryRef()->directory;
+
+	// Trash pose should be invisible except on the Desktop
+	if (model->IsTrash() && !IsVolumesRoot())
+		poseInfo.fInvisible = true;
+
+	poseInfo.fLocation = pose->Location(this);
+
+	ExtendedPoseInfo* extendedPoseInfo = NULL;
+	size_t extendedPoseInfoSize = 0;
+	ModelNodeLazyOpener opener(model, true);
+
+	if (isDesktop) {
+		opener.OpenNode(true);
+		extendedPoseInfo = PrepareExtendedPoseInfo(pose, model,
+			*frameIfDesktop, extendedPoseInfoSize);
+	}
+	if (model->InitCheck() != B_OK) {
+		delete[] (char*)extendedPoseInfo;
+		return;
+	}
+
+	ASSERT(model != NULL);
+	ASSERT(model->InitCheck() == B_OK);
+	WritePoseLocationAttributes(model, poseInfo, extendedPoseInfo,
+		extendedPoseInfoSize, isDesktop);
 	delete[] (char*)extendedPoseInfo;
 		// TODO: fix up this mess
 }
