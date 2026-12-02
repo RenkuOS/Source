@@ -693,6 +693,8 @@ IOSchedulerSimple::_DumpStall(const Stall& stall, bool resourcesAvailable,
 	uint32 buffers = fDMAResource != NULL ? fDMAResource->BufferCount() : 0;
 	uint32 bounceBuffers = fDMAResource != NULL
 		? fDMAResource->BounceBufferCount() : 0;
+	// Init() allocates one operation per DMA buffer, or 16 without them.
+	uint32 operationTotal = fDMAResource != NULL ? buffers : 16;
 
 	dprintf("I/O scheduler %s %" B_PRId32 ": %" B_PRId64 " iterations in a "
 		"row started no operation (resources %s): %" B_PRId32 " active "
@@ -701,7 +703,7 @@ IOSchedulerSimple::_DumpStall(const Stall& stall, bool resourcesAvailable,
 		B_PRIu32 ", %" B_PRId32 " write blocks, %" B_PRId32 " pending\n",
 		Name(), ID(), stall.iterations,
 		resourcesAvailable ? "available" : "used up", owners,
-		fUnusedOperations.Count(), buffers, freeBuffers, buffers,
+		fUnusedOperations.Count(), operationTotal, freeBuffers, buffers,
 		freeBounceBuffers, bounceBuffers, fWriteBlocks.Count(),
 		fPendingOperations);
 
