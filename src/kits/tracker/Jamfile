@@ -77,6 +77,9 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			SettingsViews.cpp
 			Shortcuts.cpp
 			SlowMenu.cpp
+			BreadcrumbBar.cpp
+			TabBar.cpp
+			SidebarView.cpp
 			StatusWindow.cpp
 			TaskLoop.cpp
 			TemplatesMenu.cpp
