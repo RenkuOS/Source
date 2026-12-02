@@ -524,12 +524,20 @@ firmware_name(char* name, size_t size, const intel_version& version,
 }
 
 
+struct sfi_boot_params {
+	uint32	address;
+	uint8	build_num;
+	uint8	build_ww;
+	uint8	build_yy;
+};
+
+
 // From hardware variant 0x11 on, the boot address differs for each
 // product. The firmware file carries it in its Write Boot Params command,
 // a little endian 32 bit address followed by the firmware build number,
 // week and year.
-static uint32
-firmware_boot_address(const uint8* data, size_t size)
+static bool
+firmware_boot_params(const uint8* data, size_t size, sfi_boot_params* params)
 {
 	size_t offset = SFI_HEADER_LENGTH;
 	while (offset + 3 <= size) {
@@ -538,16 +546,20 @@ firmware_boot_address(const uint8* data, size_t size)
 		if (offset + 3 + length > size)
 			break;
 
-		if (opcode == INTEL_OP_WRITE_BOOT_PARAMS && length >= 4) {
-			const uint8* params = data + offset + 3;
-			return params[0] | (params[1] << 8) | (params[2] << 16)
-				| ((uint32)params[3] << 24);
+		if (opcode == INTEL_OP_WRITE_BOOT_PARAMS && length >= 7) {
+			const uint8* value = data + offset + 3;
+			params->address = value[0] | (value[1] << 8) | (value[2] << 16)
+				| ((uint32)value[3] << 24);
+			params->build_num = value[4];
+			params->build_ww = value[5];
+			params->build_yy = value[6];
+			return true;
 		}
 
 		offset += 3 + length;
 	}
 
-	return 0;
+	return false;
 }
 
 
@@ -711,6 +723,55 @@ write_ddc(intel_loader* loader, const char* name)
 }
 
 
+// The operational firmware may have been loaded by another system before
+// a warm reboot, or by an older version of the file. The 0x0b and 0x0c
+// files do not carry a version, but the later ones do: if it differs from
+// the running firmware, reset the controller to its boot loader, so that
+// the file is loaded when the device comes back on the bus. As in Linux,
+// the file wins even over a newer running firmware, so that the system
+// always runs the firmware it ships. Without the file, the running
+// firmware is kept.
+static status_t
+check_running_firmware(intel_loader* loader, const intel_version& version)
+{
+	if (version.hw_variant == 0x0b || version.hw_variant == 0x0c)
+		return B_OK;
+
+	// The file name of these variants does not use the boot parameters,
+	// which the operational firmware cannot report.
+	intel_boot_params unused = {};
+	char name[32];
+	firmware_name(name, sizeof(name), version, unused, "sfi");
+
+	uint8* firmware;
+	size_t size;
+	if (read_firmware_file(name, &firmware, &size) != B_OK)
+		return B_OK;
+
+	sfi_boot_params params;
+	bool found = size >= SFI_HEADER_LENGTH
+		&& firmware_boot_params(firmware, size, &params);
+	free(firmware);
+	if (!found)
+		return B_OK;
+
+	if (params.build_num == version.fw_build_num
+		&& params.build_ww == version.fw_build_ww
+		&& params.build_yy == version.fw_build_yy) {
+		return B_OK;
+	}
+
+	ERROR("intel: %s has build %u week %u %u, replacing the running "
+		"firmware\n", name, params.build_num, params.build_ww,
+		2000 + params.build_yy);
+	// Without the reset, the running firmware still works.
+	if (!reset_to_bootloader(loader))
+		return B_OK;
+
+	return B_BUSY;
+}
+
+
 static status_t
 setup_controller(intel_loader* loader)
 {
@@ -735,7 +796,7 @@ setup_controller(intel_loader* loader)
 		ERROR("intel: operational firmware build %u week %u %u is "
 			"running\n", version.fw_build_num, version.fw_build_ww,
 			2000 + version.fw_build_yy);
-		return B_OK;
+		return check_running_firmware(loader, version);
 	}
 
 	if (version.fw_variant != INTEL_FW_BOOTLOADER) {
@@ -777,8 +838,11 @@ setup_controller(intel_loader* loader)
 	// The 0x0b and 0x0c variants boot from address 0, and their files do
 	// not say otherwise.
 	uint32 bootAddress = 0;
-	if (version.hw_variant != 0x0b && version.hw_variant != 0x0c)
-		bootAddress = firmware_boot_address(firmware, size);
+	sfi_boot_params bootParams;
+	if (version.hw_variant != 0x0b && version.hw_variant != 0x0c
+		&& firmware_boot_params(firmware, size, &bootParams)) {
+		bootAddress = bootParams.address;
+	}
 
 	ERROR("intel: loading %s, boot address 0x%08" B_PRIx32 "\n", name,
 		bootAddress);
