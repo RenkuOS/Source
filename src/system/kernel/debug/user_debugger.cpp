@@ -1512,7 +1512,6 @@ profiling_event(timer* event)
 		return B_HANDLED_INTERRUPT;
 
 	debugInfo.profile.installed_timer = NULL;
-	debugInfo.profile.installed_timer = NULL;
 
 	if (profiling_do_sample()) {
 		// Check if the sample buffer needs to be flushed. We can't do it here,
@@ -1632,7 +1631,8 @@ broadcast_debugged_thread_message(Thread *nubThread, int32 code,
 	sample buffer, sampled on until it next left its CPU, and could never be
 	profiled again (B_DEBUG_START_PROFILER failed with B_BAD_VALUE).
 	A profiling timer still armed is left to fire or to be cancelled when its
-	thread leaves the CPU; with no sample buffer it does not rearm.
+	thread leaves the CPU; profiling_event() then finds samples NULL, so
+	profiling_do_sample() returns false and the timer is not rescheduled.
 */
 static void
 stop_team_profilers(Thread* nubThread)
