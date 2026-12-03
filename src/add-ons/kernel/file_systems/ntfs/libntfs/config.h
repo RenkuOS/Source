@@ -386,7 +386,7 @@ typedef bool BOOL;
 #define PACKAGE_URL ""
 
 /* Define to the version of this package. */
-#define PACKAGE_VERSION "2017.3.23"
+#define PACKAGE_VERSION "2026.11.30"
 
 /* POSIX ACL support */
 /* #undef POSIXACLS */
@@ -417,7 +417,7 @@ typedef bool BOOL;
 
 
 /* Version number of package */
-#define VERSION "2021.8.22"
+#define VERSION "2026.11.30"
 
 /* Define to 1 if this is a Windows OS */
 /* #undef WINDOWS */
