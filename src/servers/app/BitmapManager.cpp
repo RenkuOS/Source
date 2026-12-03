@@ -107,6 +107,14 @@ BitmapManager::CreateBitmap(ClientMemoryAllocator* allocator,
 
 	ServerBitmap* bitmap = new(std::nothrow) ServerBitmap(bounds, space, flags,
 		bytesPerRow);
+	if (bitmap != NULL && (bitmap->Width() <= 0 || bitmap->Height() <= 0
+			|| bitmap->BytesPerRow() <= 0 || bitmap->BitsLength() == 0
+			|| bitmap->BitsLength() > (uint32)INT32_MAX)) {
+		// The size does not fit the 32 bit sizes and offsets used when
+		// drawing the bitmap.
+		delete bitmap;
+		bitmap = NULL;
+	}
 	if (bitmap == NULL) {
 		if (overlayToken != NULL)
 			hwInterface.ReleaseOverlayChannel(overlayToken);
