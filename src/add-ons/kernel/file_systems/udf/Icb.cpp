@@ -27,9 +27,12 @@ DirectoryIterator::GetNextEntry(char *name, uint32 *length, ino_t *id)
 		"\n", name, *length, id, fPosition, Parent()->Length()));
 
 	status_t status = B_OK;
+	uint32 nameCapacity = *length;
 	if (fAtBeginning) {
 		TRACE(("DirectoryIterator::GetNextEntry: .\n"));
-		sprintf(name, ".");
+		if (nameCapacity < 2)
+			return B_BUFFER_OVERFLOW;
+		strlcpy(name, ".", nameCapacity);
 		*length = 1;
 		*id = Parent()->Id();
 		fAtBeginning = false;
@@ -52,23 +55,44 @@ DirectoryIterator::GetNextEntry(char *name, uint32 *length, ino_t *id)
 		status = Parent()->Read(offset, entry, &entryLength, &block);
 		if (!status && entryLength >= sizeof(file_id_descriptor)
 			&& entry->tag().init_check(block) == B_OK) {
-			PDUMP(entry);
-			offset += entry->total_length();
-
-			if (entry->is_parent()) {
-				TRACE(("DirectoryIterator::GetNextEntry: ..\n"));
-				sprintf(name, "..");
-				*length = 2;
+			uint32 structureLength = 38 + (uint32)entry->id_length()
+				+ entry->implementation_use_length();
+			uint32 totalLength = (structureLength + 3) & ~3UL;
+			if (structureLength < 38 || totalLength < structureLength
+				|| totalLength > entryLength || totalLength > kMaxFileIdSize) {
+				status = B_BAD_DATA;
 			} else {
-				UdfString string(entry->id(), entry->id_length());
-				TRACE(("DirectoryIterator::GetNextEntry: UfdString id == `%s', "
-					"length = %" B_PRIu32 "\n", string.Utf8(),
-					string.Utf8Length()));
-				DUMP(entry->icb());
-				sprintf(name, "%s", string.Utf8());
-				*length = string.Utf8Length();
+				PDUMP(entry);
+				offset += totalLength;
+
+				if (entry->is_parent()) {
+					TRACE(("DirectoryIterator::GetNextEntry: ..\n"));
+					if (nameCapacity < 3)
+						status = B_BUFFER_OVERFLOW;
+					else {
+						strlcpy(name, "..", nameCapacity);
+						*length = 2;
+					}
+				} else {
+					UdfString string(entry->id(), entry->id_length());
+					const char* utf8Name = string.Utf8();
+					uint32 utf8Length = string.Utf8Length();
+					TRACE(("DirectoryIterator::GetNextEntry: UfdString id == `%s', "
+						"length = %" B_PRIu32 "\n", utf8Name != NULL ? utf8Name : "",
+						utf8Length));
+					DUMP(entry->icb());
+					if (utf8Name == NULL)
+						status = B_BAD_DATA;
+					else if (utf8Length + 1 > nameCapacity)
+						status = B_BUFFER_OVERFLOW;
+					else {
+						strlcpy(name, utf8Name, nameCapacity);
+						*length = utf8Length;
+					}
+				}
+				if (status == B_OK)
+					*id = to_vnode_id(entry->icb());
 			}
-			*id = to_vnode_id(entry->icb());
 		}
 
 		if (!status)
