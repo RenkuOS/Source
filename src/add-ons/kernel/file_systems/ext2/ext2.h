@@ -95,7 +95,7 @@ struct ext2_super_block {
 
 	uint16 Magic() const { return B_LENDIAN_TO_HOST_INT16(magic); }
 	uint16 State() const { return B_LENDIAN_TO_HOST_INT16(state); }
-	uint32 RevisionLevel() const { return B_LENDIAN_TO_HOST_INT16(revision_level); }
+	uint32 RevisionLevel() const { return B_LENDIAN_TO_HOST_INT32(revision_level); }
 	uint32 BlockShift() const { return B_LENDIAN_TO_HOST_INT32(block_shift) + 10; }
 	uint32 NumInodes() const { return B_LENDIAN_TO_HOST_INT32(num_inodes); }
 	uint64 NumBlocks(bool has64bits) const
