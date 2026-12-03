@@ -59,6 +59,9 @@ enum {
 	RADEON_GPU_VA_MAP,
 	RADEON_GPU_VA_UNMAP,
 	RADEON_GPU_DEBUG_COPY_TEST,
+	// milestone 4b: command submission
+	RADEON_GPU_CS_SUBMIT,
+	RADEON_GPU_WAIT,
 };
 
 
@@ -236,8 +239,9 @@ struct radeon_gpu_bo_create {
 
 // RADEON_GPU_BO_FREE: unmaps the BO from the client's address space (all
 // its VA mappings) and from the team (its RADEON_GPU_BO_MAP_CPU area is
-// deleted), then frees it. Until command submission exists, nothing else
-// can still be using it.
+// deleted), then frees it. First waits (up to the hang timeout) until the
+// client's last submission has finished; B_TIMED_OUT leaves the BO as it
+// was.
 struct radeon_gpu_bo_free {
 	uint32	handle;				// in
 };
@@ -272,7 +276,7 @@ struct radeon_gpu_va_map {
 };
 
 // RADEON_GPU_VA_UNMAP: removes the mapping that starts at `va` with exactly
-// `size` (B_ENTRY_NOT_FOUND otherwise). Later accesses fault into the dummy
+// `size` (B_ENTRY_NOT_FOUND otherwise), after waiting as BO_FREE does. Later accesses fault into the dummy
 // page; the TLB is invalidated before the ioctl returns.
 struct radeon_gpu_va_unmap {
 	uint64	va;					// in
@@ -294,6 +298,88 @@ struct radeon_gpu_debug_copy_test {
 	uint64	latency_us;			// out: submit to fence wake
 	uint32	vmid;				// out: the client's VMID
 	int32	status;				// out
+};
+
+// --- Command submission (milestone 4b) ------------------------------------
+//
+// A client runs its own indirect buffers (IBs) on gfx ring 0, in its own
+// address space: the kernel writes the INDIRECT_BUFFER packets with the
+// client's VMID, so an IB can only reach what the client mapped. The GPU's
+// command processor refuses privileged register writes and instructions
+// from an IB in a client VMID; one makes the client guilty (as a hang
+// does).
+//
+// Sequence numbers are device-wide and 64-bit, never 0, increasing in
+// submission order; any client may wait for any of them.
+//
+// BO_FREE, VA_UNMAP and closing the descriptor first wait (up to the hang
+// timeout) until the client's last submission has finished, so that no
+// memory is freed while the GPU may still use it.
+//
+// Hangs: a submission not finished after RADEON_GPU_HANG_TIMEOUT_US is a
+// hang, noticed by RADEON_GPU_WAIT, RADEON_GPU_CS_SUBMIT or a close. The
+// kernel tries to kill the guilty client's shader waves; if the GPU still
+// doesn't finish, the engine is stopped for the rest of the boot (every
+// waiter wakes; CS_SUBMIT fails with B_DEV_NOT_READY). The client whose
+// work hung or faulted is guilty: its CS_SUBMIT fails with B_NOT_ALLOWED
+// from then on; other clients see RADEON_GPU_CLIENT_RESET if the engine
+// stopped.
+
+#define RADEON_GPU_HANG_TIMEOUT_US	(5 * 1000 * 1000)
+#define RADEON_GPU_CS_MAX_IBS		4
+#define RADEON_GPU_CS_MAX_IB_DWORDS	0xfffff
+
+struct radeon_gpu_cs_ib {
+	uint64	va;					// in: GPU VA, 4-byte aligned, inside the
+								// client's mappings with
+								// RADEON_GPU_VA_EXECUTE (else B_BAD_ADDRESS)
+	uint32	dwords;				// in: 1..RADEON_GPU_CS_MAX_IB_DWORDS
+	uint32	flags;				// in: 0
+};
+
+// RADEON_GPU_CS_SUBMIT: runs the IBs in order on gfx ring 0 in the client's
+// address space (B_NO_INIT before its first RADEON_GPU_VA_MAP). Returns once
+// the work is on the ring; `sequence` is signalled when all IBs have
+// finished and their writes are visible to the CPU. Optional user fence:
+// after the IBs the GPU writes the 64-bit sequence at `fence_offset` in
+// the BO `fence_handle`, which must be a VRAM BO (B_BAD_VALUE otherwise;
+// the ring cannot reach GTT); a signalled sequence implies the user fence
+// was written. B_DEV_NOT_READY once the engine is stopped (checked first),
+// B_NOT_ALLOWED once the client is guilty, B_BUSY if the ring stayed full
+// for the hang timeout while the GPU was still making progress (retry).
+struct radeon_gpu_cs_submit {
+	uint64	ibs;				// in: user pointer to
+								// radeon_gpu_cs_ib[ib_count]
+	uint32	ib_count;			// in: 1..RADEON_GPU_CS_MAX_IBS
+	uint32	flags;				// in: 0
+	uint32	fence_handle;		// in: VRAM BO for the user fence, 0: none
+	uint32	fence_offset;		// in: 8-aligned, offset + 8 <= BO size
+	uint64	_reserved[2];		// in: 0
+	uint64	sequence;			// out
+};
+
+// RADEON_GPU_WAIT: waits until `sequence` (any client's) has signalled or
+// the timeout passes; returns B_OK either way, with `busy` set if it
+// hasn't signalled. Sequence 0 only reports. B_BAD_VALUE for a sequence not
+// yet issued. Waiting is where hangs are noticed: a wait may end early
+// with the engine stopped (`client_state` says so, `busy` 0: a stopped
+// engine has signalled everything).
+#define RADEON_GPU_WAIT_ABSOLUTE	0x1		// timeout is a system_time()
+
+#define RADEON_GPU_CLIENT_GUILTY	0x1		// its work hung or faulted
+#define RADEON_GPU_CLIENT_RESET		0x2		// the engine stopped (or was
+											// reset) since this descriptor
+											// was opened
+struct radeon_gpu_wait {
+	uint64	sequence;			// in
+	int64	timeout;			// in: microseconds (or an absolute
+								// system_time()), 0 = poll
+	uint32	flags;				// in: RADEON_GPU_WAIT_*
+	uint32	busy;				// out: 1 if not signalled
+	uint64	signalled;			// out: last signalled sequence
+	uint64	submitted;			// out: last issued sequence (device-wide)
+	uint32	client_state;		// out: RADEON_GPU_CLIENT_*
+	uint32	_reserved;
 };
 
 #endif	// RADEON_GPU_H

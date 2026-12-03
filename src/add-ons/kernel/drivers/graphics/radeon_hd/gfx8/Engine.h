@@ -15,11 +15,18 @@
 // until the next boot. Once the engine passed its tests, it starts the
 // interrupt handler ring (IH) and its fences wake their waiters by
 // interrupt; without the IH they are polled. It also sets up the GPU's
-// virtual memory (Gmc); without it, the engine works in VMID 0 only. Not
-// thread-safe: the caller locks.
+// virtual memory (Gmc); without it, the engine works in VMID 0 only.
+//
+// Locking: the caller (the render node's engine lock) serializes every
+// method, except those marked "without the caller's lock". Inside, the
+// engine has its own lock (fLock, a recursive lock taken inside the
+// caller's): every method that puts packets on the ring or touches the CP
+// takes it, and so does WaitSequence() to recover from a hang, so that a
+// recovery from a waiter cannot run in the middle of a Submit().
 
 
 #include <PCI.h>
+#include <kernel/lock.h>
 
 #include "Fence.h"
 #include "Gmc.h"
@@ -165,6 +172,63 @@ public:
 			status_t			CopyTest(uint32 vmid, uint64 src, uint64 dst,
 									uint64 size, bigtime_t& latency);
 
+	// --- Command submission (milestone 4b) ------------------------------
+
+	struct SubmitIb {
+		uint64			va;			// in the client's VMID
+		uint32			dwords;
+	};
+
+	// Under the caller's lock. Puts `count` IBs on gfx ring 0 for `vmid`
+	// (bound with BindVm()): pipeline sync, VM flush, the IBs with the
+	// VMID in their INDIRECT_BUFFER packets, then, if `userFenceMc` is not
+	// 0, a 64-bit EOP write of the sequence there (MC address in the
+	// carve-out, 8-aligned), then the kernel fence with interrupt. Returns
+	// the device-wide 64-bit sequence. Waits for ring space at most until
+	// the hang timeout (then runs hang recovery and fails: B_BUSY if the
+	// engine survived and `vmid` isn't the guilty one). B_NOT_ALLOWED if
+	// `vmid` is guilty since its BindVm(), B_DEV_NOT_READY once dead,
+	// B_BAD_VALUE for an unbound VMID, a count of 0 or more than
+	// kMaxSubmitIbs, an IB of 0 or more than 0xfffff dwords or not 4-byte
+	// aligned, or a user fence not 8-aligned. At most 2^31 sequences may
+	// be outstanding; the ring holds far fewer.
+	enum { kMaxSubmitIbs = 4 };
+			status_t			Submit(uint32 vmid, const SubmitIb* ibs,
+									uint32 count, uint64 userFenceMc,
+									uint64& sequence);
+
+	// Without the caller's lock (it takes fLock itself only to recover
+	// from a hang); not interruptible by signals. Waits until `sequence`
+	// (64-bit, issued) has signalled or `deadline` (absolute
+	// system_time()) passes; B_OK or B_TIMED_OUT, at once for a deadline
+	// already past. Sequence 0 is B_OK; one not yet issued B_BAD_VALUE.
+	// Before each wait slice (at most kWaitSlice) it checks for a hang:
+	// the ring made no progress for kHangTimeout while work was
+	// outstanding, or the CP raised a privileged-access fault. Recovery
+	// (one thread at a time; the others re-check after it) marks the
+	// VMID of the hung (or faulting) submission guilty, kills its waves
+	// (SQ_CMD), and if that doesn't let the ring finish within 10 ms,
+	// stops the engine cleanly (halts the CP, signals every sequence,
+	// wakes everyone; dead from then on). Then it returns B_OK.
+	static const bigtime_t		kWaitSlice = 100000;
+			status_t			WaitSequence(uint64 sequence,
+									bigtime_t deadline);
+	// These five work with or without the caller's lock (lock-free).
+	// The last signalled and the last issued sequence; LastSignalled64()
+	// is LastSubmitted64() once the engine is dead.
+			uint64				LastSignalled64();
+			uint64				LastSubmitted64() const;
+	// The VMID whose work hung or faulted, sticky until the VMID is next
+	// bound: true if `vmid` was guilty since its last BindVm().
+			bool				IsGuilty(uint32 vmid) const;
+	// Counts engine stops (and, later, resets) since boot; a client
+	// compares it with the value at open for RADEON_GPU_CLIENT_RESET.
+			uint32				ResetCount() const;
+			bool				IsDead() const { return fDead; }
+
+	// How long the ring may make no progress with work outstanding.
+	static const bigtime_t		kHangTimeout = 5000000;
+
 			bool				IsRunning() const { return fRunning; }
 			bool				InterruptsRunning() const
 									{ return fIhRunning; }
@@ -182,6 +246,16 @@ private:
 				Gpu&			fGpu;
 	};
 
+	// What the engine knows of each outstanding fence, to blame a hang
+	// on a VMID. The ring holds at most 64 commits (each is padded to 256
+	// dwords), so older entries have always signalled.
+	struct Submission {
+		uint64			sequence;
+		bigtime_t		time;
+		uint32			vmid;		// 0: a kernel fence
+	};
+	enum { kSubmissionLogSize = 128 };
+
 			status_t			_Start(uint32& steps);
 			status_t			_BringUp(const char* what);
 			void				_InitGmc();
@@ -194,6 +268,15 @@ private:
 			void				_StartInterrupts();
 			void				_StopInterrupts();
 			void				_Die(const char* why);
+
+			void				_Submitted(uint32 vmid, bool wasIdle);
+			const Submission*	_FindSubmission(uint64 sequence) const;
+			const Submission*	_OldestOutstanding(uint64 signalled) const;
+			void				_NoteProgress(uint64 signalled);
+			void				_NoteRecovered();
+			bool				_HangSuspected(uint64 signalled);
+			void				_Recover(const char* why);
+	static	void				_PrivFaultHook(void* cookie, uint32 source);
 
 			Gpu					fGpu;
 			SmuMemory			fSmu;
@@ -215,8 +298,17 @@ private:
 			phys_addr_t			fTestSystemPhys;
 			pci_info*			fPci;
 			pci_module_info*	fPciModule;
+			recursive_lock		fLock;
+			Submission			fSubmissions[kSubmissionLogSize];
+			uint32				fSubmissionNext;
+			int64				fProgressSequence;	// atomic
+			int64				fProgressTime;		// atomic
+			int32				fPrivFault;			// atomic: source or 0
+			int64				fPrivFaultSequence;	// atomic
+			int32				fGuiltyVmids;		// atomic: bit n
+			int32				fResetCount;		// atomic
 			bool				fRunning;
-			bool				fDead;
+	volatile bool				fDead;
 			bool				fIhRunning;
 			bool				fGmcReady;
 };

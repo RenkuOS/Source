@@ -265,14 +265,14 @@ wait_memory(Gpu& gpu, volatile uint32* address, uint32 value,
 
 // Waits until `count` dwords (plus the commit padding) fit in the ring.
 status_t
-ring_alloc(Gpu& gpu, Ring& ring, uint32 count)
+ring_alloc(Gpu& gpu, Ring& ring, uint32 count, bigtime_t timeout)
 {
 	uint32 size = ring.buffer.size / 4;
 	uint32 need = count + kRingAlignMask + 1;
 	if (need >= size)
 		return B_BAD_VALUE;
 
-	bigtime_t end = system_time() + 1000000;
+	bigtime_t end = system_time() + timeout;
 	while (true) {
 		uint32 rptr = gpu.Read(mmCP_RB0_RPTR) & ring_mask(ring);
 		uint32 used = (ring.wptr - rptr) & ring_mask(ring);
@@ -375,24 +375,66 @@ build_clear_state(uint32* buffer, uint32 rasterConfig, uint32 rasterConfig1)
 
 
 // gfx_v8_0_ring_emit_fence_gfx(): a dummy EOP with seq - 1 (a cache flush
-// workaround), then the real one. 32-bit data; with `interrupt`, the real
-// one raises an EOP interrupt once the write is confirmed (INT_SEL(2), as
-// with AMDGPU_FENCE_FLAG_INT).
+// workaround, always 32-bit data), then the real one, 32-bit data
+// (DATA_SEL(1)) or 64-bit (DATA_SEL(2), AMDGPU_FENCE_FLAG_64BIT). With
+// `interrupt`, the real one raises an EOP interrupt once the write is
+// confirmed (INT_SEL(2), as with AMDGPU_FENCE_FLAG_INT). 12 dwords.
 static void
-emit_fence(Ring& ring, uint64 address, uint32 sequence, bool interrupt)
+emit_eop(Ring& ring, uint64 address, uint64 value, bool write64,
+	bool interrupt)
 {
 	for (int i = 0; i < 2; i++) {
 		bool last = i == 1;
+		uint64 data = last ? value : value - 1;
 		ring_write(ring, PACKET3(PACKET3_EVENT_WRITE_EOP, 4));
 		ring_write(ring, EOP_TCL1_ACTION_EN | EOP_TC_ACTION_EN
 			| EOP_TC_WB_ACTION_EN | EVENT_TYPE(CACHE_FLUSH_AND_INV_TS_EVENT)
 			| EVENT_INDEX(5));
 		ring_write(ring, (uint32)address & 0xfffffffc);
-		ring_write(ring, ((uint32)(address >> 32) & 0xffff) | DATA_SEL(1)
+		ring_write(ring, ((uint32)(address >> 32) & 0xffff)
+			| DATA_SEL(last && write64 ? 2 : 1)
 			| INT_SEL(last && interrupt ? 2 : 0));
-		ring_write(ring, last ? sequence : sequence - 1);
-		ring_write(ring, 0);
+		ring_write(ring, (uint32)data);
+		ring_write(ring, (uint32)(data >> 32));
 	}
+}
+
+
+static void
+emit_fence(Ring& ring, uint64 address, uint32 sequence, bool interrupt)
+{
+	// The upper dword is ignored with 32-bit data; Linux writes the upper
+	// half of its 64-bit sequence there, 0 for us as before.
+	emit_eop(ring, address, sequence, false, interrupt);
+}
+
+
+// The next kernel fence's sequence number: the 64-bit count is updated
+// before the fence can be committed, so that a reader without the engine
+// lock never sees the write-back ahead of it (see Ring::emitted).
+static uint32
+next_sequence(Ring& ring)
+{
+	int64 next = ring.emitted + 1;
+	atomic_set64(&ring.emitted, next);
+	ring.fenceSequence = (uint32)next;
+	return ring.fenceSequence;
+}
+
+
+uint32
+emit_ring_fence(Ring& ring, bool interrupt)
+{
+	uint32 sequence = next_sequence(ring);
+	emit_fence(ring, ring.writeBack.gpu + kWbFence * 4, sequence, interrupt);
+	return sequence;
+}
+
+
+void
+emit_user_fence(Ring& ring, uint64 address, uint64 value)
+{
+	emit_eop(ring, address, value, true, false);
 }
 
 
@@ -404,7 +446,7 @@ fence_and_wait(Gpu& gpu, Ring& ring, const char* what, bigtime_t* _elapsed)
 	if (status != B_OK)
 		return status;
 
-	uint32 sequence = ++ring.fenceSequence;
+	uint32 sequence = next_sequence(ring);
 	uint64 address = ring.writeBack.gpu + kWbFence * 4;
 	emit_fence(ring, address, sequence, false);
 	ring_commit(gpu, ring);
@@ -433,8 +475,7 @@ submit_fence(Gpu& gpu, Ring& ring, bool interrupt, uint32& _sequence)
 	if (status != B_OK)
 		return status;
 
-	uint32 sequence = ++ring.fenceSequence;
-	emit_fence(ring, ring.writeBack.gpu + kWbFence * 4, sequence, interrupt);
+	uint32 sequence = emit_ring_fence(ring, interrupt);
 	ring_commit(gpu, ring);
 	_sequence = sequence;
 	return B_OK;
@@ -444,7 +485,7 @@ submit_fence(Gpu& gpu, Ring& ring, bool interrupt, uint32& _sequence)
 // gfx_v8_0_ring_emit_pipeline_sync(): the PFP waits until the last fence
 // emitted so far has signalled, so that nothing still running uses the
 // page table the following VM flush replaces.
-static void
+void
 emit_pipeline_sync(Ring& ring)
 {
 	uint64 address = ring.writeBack.gpu + kWbFence * 4;
@@ -539,8 +580,7 @@ submit_indirect_buffer(Gpu& gpu, Ring& ring, Gmc& gmc, uint32 vmid,
 		emit_vm_flush(ring, vmid, pageDirectoryMc);
 	}
 	emit_indirect_buffer(ring, address, dwords, vmid);
-	uint32 sequence = ++ring.fenceSequence;
-	emit_fence(ring, ring.writeBack.gpu + kWbFence * 4, sequence, true);
+	uint32 sequence = emit_ring_fence(ring, true);
 	ring_commit(gpu, ring);
 	_sequence = sequence;
 	return B_OK;
@@ -554,18 +594,34 @@ fence_address(Ring& ring)
 }
 
 
-// gfx_v8_0_set_eop_interrupt_state() for ME 0 pipe 0 (the gfx ring); when
+// gfx_v8_0_set_eop_interrupt_state() for ME 0 pipe 0 (the gfx ring), and
+// gfx_v8_0_set_priv_reg_fault_state()/_priv_inst_fault_state(); when
 // enabling, every other CP_INT_CNTL_RING0 source is switched off.
 void
 enable_eop_interrupt(Gpu& gpu, bool enable)
 {
+	const uint32 sources = CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE_MASK
+		| CP_INT_CNTL_RING0__PRIV_REG_INT_ENABLE_MASK
+		| CP_INT_CNTL_RING0__PRIV_INSTR_INT_ENABLE_MASK;
 	if (enable) {
-		WRITE_LOGGED(gpu, CP_INT_CNTL_RING0,
-			CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE_MASK);
+		WRITE_LOGGED(gpu, CP_INT_CNTL_RING0, sources);
 	} else {
 		WRITE_LOGGED(gpu, CP_INT_CNTL_RING0, gpu.Read(mmCP_INT_CNTL_RING0)
-			& ~CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE_MASK);
+			& ~sources);
 	}
+}
+
+
+// gfx_v8_0_ring_soft_recovery()
+void
+kill_waves(Gpu& gpu, uint32 vmid)
+{
+	uint32 value = 0;
+	value = SET_FIELD(value, SQ_CMD, CMD, 0x03);
+	value = SET_FIELD(value, SQ_CMD, MODE, 0x01);
+	value = SET_FIELD(value, SQ_CMD, CHECK_VMID, 1);
+	value = SET_FIELD(value, SQ_CMD, VM_ID, vmid);
+	gpu.Write(mmSQ_CMD, value);
 }
 
 
@@ -928,8 +984,10 @@ cp_gfx_resume(Gpu& gpu, Ring& ring)
 status_t
 StartGfx(Gpu& gpu, Ring& ring)
 {
+	// The fence sequence goes on across restarts (Ring::emitted); the
+	// write-back is reset to it below, so whatever the CP was given before
+	// reads as signalled.
 	ring.wptr = 0;
-	ring.fenceSequence = 0;
 
 	Log("gfx: start: GRBM_STATUS 0x%08" B_PRIx32 " CP_ME_CNTL 0x%08" B_PRIx32
 		" CP_STAT 0x%08" B_PRIx32 " GB_ADDR_CONFIG 0x%08" B_PRIx32,
@@ -946,6 +1004,8 @@ StartGfx(Gpu& gpu, Ring& ring)
 		return status;
 	}
 	memset(ring.writeBack.cpu, 0, ring.writeBack.size);
+	*wb(ring, kWbFence) = ring.fenceSequence;
+	flush_hdp(gpu);
 	Log("gfx: ring at MC 0x%" B_PRIx64 " (%zu bytes), write-back at MC 0x%"
 		B_PRIx64, ring.buffer.gpu, ring.buffer.size, ring.writeBack.gpu);
 
@@ -1064,7 +1124,9 @@ TestFence(Gpu& gpu, Ring& ring, bigtime_t* _fenceTime)
 {
 	volatile uint32* data = wb(ring, kWbTestData);
 	*data = 0xcafedead;
-	*wb(ring, kWbFence) = 0;
+	// The fence dword stays: it never runs ahead of fenceSequence, so it
+	// cannot hold the fence below yet, and outstanding fences may still
+	// be waited for.
 	flush_hdp(gpu);
 
 	uint64 address = ring.writeBack.gpu + kWbTestData * 4;

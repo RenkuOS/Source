@@ -90,6 +90,8 @@
 #define VISLANDS30_IV_SRCID_GFX_PAGE_INV_FAULT	146
 #define VISLANDS30_IV_SRCID_GFX_MEM_PROT_FAULT	147
 #define VISLANDS30_IV_SRCID_CP_END_OF_PIPE		181
+#define VISLANDS30_IV_SRCID_CP_PRIV_REG_FAULT	184
+#define VISLANDS30_IV_SRCID_CP_PRIV_INSTR_FAULT	185
 
 
 namespace gfx8 {
@@ -117,7 +119,9 @@ IhRing::IhRing(Gpu& gpu)
 	fEopSeen(false),
 	fFaultSeen(false),
 	fEopHook(NULL),
-	fEopCookie(NULL)
+	fEopCookie(NULL),
+	fFaultHook(NULL),
+	fFaultCookie(NULL)
 {
 	fMemory.cpu = NULL;
 	fMemory.gpu = 0;
@@ -325,6 +329,14 @@ IhRing::SetEopHook(EopHook hook, void* cookie)
 
 
 void
+IhRing::SetFaultHook(FaultHook hook, void* cookie)
+{
+	fFaultHook = hook;
+	fFaultCookie = cookie;
+}
+
+
+void
 IhRing::GetStats(Stats& stats) const
 {
 	stats = fStats;
@@ -473,6 +485,22 @@ IhRing::_Decode()
 			fStats.lastFaultVmid = vmid;
 			break;
 		}
+
+		case VISLANDS30_IV_SRCID_CP_PRIV_REG_FAULT:
+		case VISLANDS30_IV_SRCID_CP_PRIV_INSTR_FAULT:
+			// gfx_v8_0_priv_reg_irq()/_priv_inst_irq(): Linux logs and
+			// treats it as a hang of the ring at once (drm_sched_fault());
+			// the hook only flags it, a waiter recovers.
+			if (srcId == VISLANDS30_IV_SRCID_CP_PRIV_REG_FAULT)
+				fStats.privRegFaults++;
+			else
+				fStats.privInstrFaults++;
+			fStats.lastPrivSource = srcId;
+			fStats.lastPrivSrcData = srcData;
+			fStats.lastPrivRingId = ringId;
+			if (fFaultHook != NULL)
+				fFaultHook(fFaultCookie, srcId);
+			break;
 
 		default:
 			fStats.unknown++;

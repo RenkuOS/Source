@@ -59,7 +59,8 @@ FenceTimeline::LastSignalled()
 
 
 status_t
-FenceTimeline::Wait(uint32 sequence, bigtime_t timeout, bigtime_t* _waited)
+FenceTimeline::Wait(uint32 sequence, bigtime_t timeout, bigtime_t* _waited,
+	int32* abort)
 {
 	bigtime_t start = system_time();
 	bigtime_t end = start + timeout;
@@ -75,6 +76,10 @@ FenceTimeline::Wait(uint32 sequence, bigtime_t timeout, bigtime_t* _waited)
 
 		if (IsSignalled(sequence))
 			break;
+		if (abort != NULL && atomic_get(abort) != 0) {
+			status = B_INTERRUPTED;
+			break;
+		}
 		if (system_time() >= end) {
 			status = B_TIMED_OUT;
 			break;
