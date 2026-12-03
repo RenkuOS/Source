@@ -923,7 +923,10 @@ ntfs_fuse_rm(struct lowntfs_context *ctx, ino_t parent, const char *name,
 	int res = 0, uname_len;
 	int ugname_len;
 	u64 iref;
-	ino_t ino;
+	ino_t ino = 0;
+	int* close_state = NULL;
+	u64 close_ghost = (u64)-1;
+	int is_directory = 0;
 	char ghostname[GHOSTLTH];
 #if !KERNELPERMS | (POSIXACLS & !KERNELACLS)
 	struct SECURITY_CONTEXT security;
@@ -970,6 +973,7 @@ ntfs_fuse_rm(struct lowntfs_context *ctx, ino_t parent, const char *name,
 		res = -errno;
 		goto exit;
 	}
+	is_directory = (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) != 0;
 
 #if defined(__sun) && defined (__SVR4)
 	/* on Solaris : deny unlinking directories */
@@ -1030,10 +1034,12 @@ ntfs_fuse_rm(struct lowntfs_context *ctx, ino_t parent, const char *name,
 	for (of=ctx->open_files; of; of = of->next) {
 		if ((of->ino == ino) && !(of->state & CLOSE_GHOST)) {
 #else
-	int* close_state = NULL;
 	if (!no_check_open) {
 		close_state = ntfs_haiku_get_close_state(ctx, ino);
 		if (close_state && (*close_state & CLOSE_GHOST) == 0) {
+			// Directories cannot use ghost hard links. Keep the vnode
+			// reference and mark it as unlinked after a successful delete.
+			if (!is_directory) {
 #endif
 			/* file was open, create a ghost in unlink parent */
 			ntfs_inode *gni;
@@ -1049,6 +1055,7 @@ ntfs_fuse_rm(struct lowntfs_context *ctx, ino_t parent, const char *name,
 			}
 			*close_state |= CLOSE_GHOST;
 			u64 ghost = ++ctx->latest_ghost;
+			close_ghost = ghost;
 
 			sprintf(ghostname,ghostformat,ghost);
 				/* Generate unicode filename. */
@@ -1091,6 +1098,9 @@ ntfs_fuse_rm(struct lowntfs_context *ctx, ino_t parent, const char *name,
 				res = -errno;
 				goto exit;
 			}
+#ifdef __HAIKU__
+			}
+#endif
 		}
 	}
 	if (!ni) {
@@ -1125,8 +1135,11 @@ exit:
 		res = -errno;
 out :
 #ifdef __HAIKU__
-	if (close_state)
-		ntfs_haiku_put_close_state(ctx, ino, -1);
+	if (close_state) {
+		if (res == 0 && is_directory)
+			*close_state |= CLOSE_UNLINKED;
+		ntfs_haiku_put_close_state(ctx, ino, close_ghost);
+	}
 #endif
 	free(uname);
 	return res;
