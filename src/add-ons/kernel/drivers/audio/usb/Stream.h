@@ -312,6 +312,12 @@ protected:
 			// stalled for up to 1.4 s (HaikuBox, 2026-11-20).
 			uint32			fOverflowCount;
 			int32			fMaxPending;
+			// Feedback-paced playback: capture packet sizes too far from this
+			// stream's own rate to be replayed (see _FillPlaybackPackets), and
+			// staged frames dropped because the remainder would have outgrown
+			// its space (see _QueueNextTransfer).
+			uint32			fMirroredRejected;
+			uint32			fCarryDroppedFrames;
 
 			uint32			fStartingFrame;
 			// Chain isochronous transfers back-to-back on full-speed (UHCI)
