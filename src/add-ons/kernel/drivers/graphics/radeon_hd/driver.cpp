@@ -947,6 +947,9 @@ uninit_driver(void)
 {
 	TRACE("%s\n", __func__);
 
+	for (int32 index = 0; gDeviceNames[index] != NULL; index++)
+		radeon_gpu_uninit_engine(*gDeviceInfo[index]);
+
 	mutex_destroy(&gLock);
 
 	// free device related structures

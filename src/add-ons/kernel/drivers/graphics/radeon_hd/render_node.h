@@ -17,5 +17,9 @@ extern device_hooks gRenderNodeHooks;
 
 bool radeon_gpu_has_render_node(const radeon_info& info);
 
+// Shuts the gfx engine down (if it was started) when the driver is
+// unloaded; called before gLock goes.
+void radeon_gpu_uninit_engine(radeon_info& info);
+
 
 #endif	// RENDER_NODE_H
