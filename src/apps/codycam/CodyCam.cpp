@@ -282,11 +282,12 @@ CodyCam::_SetUpNodes()
 	}
 
 	/* Connect The Nodes!!! */
+	// Leave the size to the camera: many offer no 320x240. The window
+	// scales whatever comes to its fixed size.
 	media_format format;
 	format.type = B_MEDIA_RAW_VIDEO;
-	media_raw_video_format vid_format = {0, 1, 0, 239, B_VIDEO_TOP_LEFT_RIGHT,
-		1, 1, {B_RGB32, VIDEO_SIZE_X, VIDEO_SIZE_Y, VIDEO_SIZE_X * 4, 0, 0}};
-	format.u.raw_video = vid_format;
+	format.u.raw_video = media_raw_video_format::wildcard;
+	format.u.raw_video.display.format = B_RGB32;
 
 	/* connect producer to consumer */
 	status = fMediaRoster->Connect(fProducerOut.source,
