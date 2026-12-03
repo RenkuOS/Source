@@ -1470,7 +1470,9 @@ TCPEndpoint::_UpdateReceiveBuffer()
 
 	// Round to the window shift and max segment size.
 	uint32 newWindowShifted = newWindowSize >> fReceiveWindowShift;
-	const uint32 maxSegmentShifted = fReceiveMaxSegmentSize >> fReceiveWindowShift;
+	// (a large window shift can make the shifted segment size 0)
+	const uint32 maxSegmentShifted
+		= max_c(fReceiveMaxSegmentSize >> fReceiveWindowShift, 1);
 	newWindowShifted = (newWindowShifted / maxSegmentShifted) * maxSegmentShifted;
 	newWindowSize = newWindowShifted << fReceiveWindowShift;
 
