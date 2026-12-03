@@ -677,7 +677,8 @@ EcGpeHandler(acpi_handle gpeDevice, uint32 gpeNumber, void* context)
 		acpi_status status = AcpiOsExecute(OSL_GPE_HANDLER, EcGpeQueryHandler,
 			context);
 		if (status != AE_OK) {
-			dprintf("EcGpeHandler: queuing GPE query handler failed\n");
+			// AcpiOsExecute() reports a full queue; the next SCI retries.
+			TRACE("queuing GPE query handler failed\n");
 			atomic_add(&sc->ec_sci_pending, -1);
 		}
 	}

@@ -870,11 +870,27 @@ AcpiOsExecute(ACPI_EXECUTE_TYPE type, ACPI_OSD_EXEC_CALLBACK  function,
 	// so that it runs after the notifications of the GPE method.
 	void* queue = type == OSL_NOTIFY_HANDLER ? gNotifyDPCHandle : gDPCHandle;
 
-	if (gDPC->queue_dpc(queue, function, context) != B_OK) {
+	// Report a full queue once until a request gets through it again, as
+	// this may be called for every event of a busy GPE, in interrupt context.
+	static int32 sQueueFull[2] = { 0, 0 };
+	int32* queueFull = &sQueueFull[queue == gNotifyDPCHandle ? 1 : 0];
+
+	status_t status = gDPC->queue_dpc(queue, function, context);
+	if (status != B_OK) {
 		DEBUG_FUNCTION_F("Serious failure in AcpiOsExecute! function: %p",
 			function);
-		return AE_BAD_PARAMETER;
+		if (status != B_NO_MEMORY)
+			return AE_BAD_PARAMETER;
+
+		if (atomic_get_and_set(queueFull, 1) == 0) {
+			dprintf("acpi: %s queue full, dropping deferred calls\n",
+				queue == gNotifyDPCHandle ? "notify" : "task");
+		}
+		return AE_NO_MEMORY;
 	}
+
+	if (atomic_get(queueFull) != 0)
+		atomic_set(queueFull, 0);
 	return AE_OK;
 }
 
