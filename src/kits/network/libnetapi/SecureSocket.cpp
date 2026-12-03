@@ -302,7 +302,7 @@ BSecureSocket::Private::_CreateContext()
 	// Use TLS-only version negotiation and require at least TLS 1.2. TLS 1.0
 	// and 1.1 are obsolete and must not be enabled merely because the runtime
 	// OpenSSL defaults still allow them.
-	sContext = SSL_CTX_new(TLS_client_method());
+	sContext = SSL_CTX_new(TLS_method());
 	if (sContext == NULL)
 		return;
 
@@ -601,6 +601,9 @@ BSecureSocket::_SetupCommon(const char* host)
 			|| X509_VERIFY_PARAM_set1_host(SSL_get0_param(fPrivate->fSSL), host, 0) != 1) {
 			SSL_free(fPrivate->fSSL);
 			fPrivate->fSSL = NULL;
+			// SSL_free() also released the BIO passed to SSL_set_bio(). Clear
+			// our pointer so the destructor does not free it a second time.
+			fPrivate->fBIO = NULL;
 			BSocket::Disconnect();
 			return B_ERROR;
 		}
