@@ -422,11 +422,13 @@ public:
 			if (status == B_OK) {
 				fCache->_SwapBlockBuild(fPageIndex, fSlotIndex, 1);
 			} else {
+				// Free the slot before giving back its reservation, so that
+				// the reservation never exceeds the free slots.
+				swap_slot_dealloc(fSlotIndex, 1);
+
 				AutoLocker<VMCache> locker(fCache);
 				fCache->fAllocatedSwapSize -= B_PAGE_SIZE;
-				locker.Unlock();
-
-				swap_slot_dealloc(fSlotIndex, 1);
+				fCache->_ReleaseUnusedSwapReservation();
 			}
 		}
 
@@ -577,6 +579,24 @@ VMAnonymousCache::_FreeSwapPageRange(off_t fromOffset, off_t toOffset,
 			swapBlock = NULL;
 		}
 	}
+
+	_ReleaseUnusedSwapReservation();
+}
+
+
+/*!	Gives the part of this cache's swap space reservation that is not backing
+	an allocated swap slot back to the global pool, so that other caches can
+	use it. Must be called whenever swap slots of this cache are freed.
+	The cache must be locked.
+*/
+void
+VMAnonymousCache::_ReleaseUnusedSwapReservation()
+{
+	if (fReservedSwapSize <= fAllocatedSwapSize)
+		return;
+
+	swap_space_unreserve(fReservedSwapSize - fAllocatedSwapSize);
+	fReservedSwapSize = fAllocatedSwapSize;
 }
 
 
@@ -889,6 +909,7 @@ VMAnonymousCache::Write(off_t offset, const generic_io_vec* vecs, size_t count,
 		const off_t reserved = swap_space_reserve(difference);
 		if (reserved != difference) {
 			swap_space_unreserve(reserved);
+			_ReleaseUnusedSwapReservation();
 			return B_ERROR;
 		}
 
@@ -932,11 +953,11 @@ VMAnonymousCache::Write(off_t offset, const generic_io_vec* vecs, size_t count,
 			status_t status = vfs_write_pages(swapFile->vnode, swapFile->cookie,
 				pos, vector, 1, flags, &length);
 			if (status != B_OK) {
+				swap_slot_dealloc(slotIndex, n);
+
 				locker.Lock();
 				fAllocatedSwapSize -= (off_t)pagesLeft * B_PAGE_SIZE;
-				locker.Unlock();
-
-				swap_slot_dealloc(slotIndex, n);
+				_ReleaseUnusedSwapReservation();
 				return status;
 			}
 
@@ -993,11 +1014,11 @@ VMAnonymousCache::WriteAsync(off_t offset, const generic_io_vec* vecs,
 		: new(std::nothrow) WriteCallback(this, _callback);
 	if (callback == NULL) {
 		if (newSlot) {
+			swap_slot_dealloc(slotIndex, 1);
+
 			AutoLocker<VMCache> locker(this);
 			fAllocatedSwapSize -= B_PAGE_SIZE;
-			locker.Unlock();
-
-			swap_slot_dealloc(slotIndex, 1);
+			_ReleaseUnusedSwapReservation();
 		}
 		_callback->IOFinished(B_NO_MEMORY, true, 0);
 		return B_NO_MEMORY;
@@ -1812,6 +1833,7 @@ swap_free_page_swap_space(vm_page* page)
 
 	swap_slot_dealloc(slotIndex, 1);
 	cache->fAllocatedSwapSize -= B_PAGE_SIZE;
+	cache->_ReleaseUnusedSwapReservation();
 	cache->_SwapBlockFree(page->cache_offset, 1);
 
 	return true;
