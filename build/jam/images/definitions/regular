@@ -14,7 +14,7 @@ SYSTEM_BIN += [ FFilterByBuildFeatures
 	dpms
 	fatfixname
 	FirstBootPrompt
-	<bin>i2c@x86,x86_64
+	<bin>i2c@x86,x86_64,riscv64
 	installsound
 	mail
 	mail2mbox
