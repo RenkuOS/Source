@@ -16,6 +16,9 @@
 namespace gfx8 {
 
 
+class Gmc;
+
+
 static inline uint32
 ring_mask(const Ring& ring)
 {
@@ -56,6 +59,30 @@ status_t fence_and_wait(Gpu& gpu, Ring& ring, const char* what,
 // sequence number is written. Returns the sequence number.
 status_t submit_fence(Gpu& gpu, Ring& ring, bool interrupt,
 	uint32& _sequence);
+
+// Emits gfx_v8_0_ring_emit_vm_flush(): the PFP writes the page table base
+// of VM context `vmid` and invalidates its TLB entries, waits for that and
+// syncs with the ME (19 dwords).
+void emit_vm_flush(Ring& ring, uint32 vmid, uint64 pageDirectoryMc);
+
+// Emits a PACKET3_INDIRECT_BUFFER (4 dwords) that runs `dwords` dwords at
+// `address`, an MC address for VMID 0 or a virtual one in VM context
+// `vmid`.
+void emit_indirect_buffer(Ring& ring, uint64 address, uint32 dwords,
+	uint32 vmid);
+
+// Pads an IB of `count` dwords with NOPs to a multiple of 8 dwords; returns
+// the new count. The buffer must have room for it.
+uint32 pad_ib(uint32* ib, uint32 count);
+
+// Runs an IB of `dwords` (padded) dwords at `address` in VMID `vmid`:
+// for a VMID other than 0, a pipeline sync on the last fence and a VM flush
+// to the VMID's page directory (Gmc::DirectoryFor()) first; then the IB and
+// an end-of-pipe fence with an interrupt. Commits without waiting and
+// returns the fence's sequence number. B_BAD_VALUE for a VMID that has no
+// address space.
+status_t submit_indirect_buffer(Gpu& gpu, Ring& ring, Gmc& gmc, uint32 vmid,
+	uint64 address, uint32 dwords, uint32& _sequence);
 
 // The write-back dword the fences write their sequence number to.
 volatile uint32* fence_address(Ring& ring);

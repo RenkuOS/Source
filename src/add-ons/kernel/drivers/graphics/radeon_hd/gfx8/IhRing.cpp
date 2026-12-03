@@ -1,6 +1,28 @@
 /*
  * Copyright 2026, Ian Dumych, idumych@gmail.com.
  * SPDX-License-Identifier: MIT
+ *
+ * Parts are ported from Linux, which carries this notice:
+ *
+ * Copyright 2014 Advanced Micro Devices, Inc.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ * and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+ * THE COPYRIGHT HOLDER(S) OR AUTHOR(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ * OTHER DEALINGS IN THE SOFTWARE.
  */
 
 
@@ -34,6 +56,7 @@
 
 #include <KernelExport.h>
 
+#include "Gmc.h"
 #include "RingInternal.h"
 
 #include "bif_5_0_d.h"
@@ -62,9 +85,6 @@
 // Linux v6.12 include/asic_reg/bif/bif_5_1_sh_mask.h
 #define INTERRUPT_CNTL__IH_DUMMY_RD_OVERRIDE_MASK	0x1
 #define INTERRUPT_CNTL__IH_REQ_NONSNOOP_EN_MASK		0x8
-
-// Linux v6.12 include/asic_reg/gmc/gmc_8_1_sh_mask.h
-#define VM_CONTEXT1_CNTL2__CLEAR_PROTECTION_FAULT_STATUS_ADDR_MASK	0x1
 
 // Linux v6.12 include/ivsrcid/ivsrcid_vislands30.h
 #define VISLANDS30_IV_SRCID_GFX_PAGE_INV_FAULT	146
@@ -95,6 +115,7 @@ IhRing::IhRing(Gpu& gpu)
 	fMsi(false),
 	fRptr(0),
 	fEopSeen(false),
+	fFaultSeen(false),
 	fEopHook(NULL),
 	fEopCookie(NULL)
 {
@@ -337,6 +358,7 @@ IhRing::_Handle()
 
 	fStats.interrupts++;
 	fEopSeen = false;
+	fFaultSeen = false;
 
 	// amdgpu_ih_process(), bounded to one ring's worth of vectors; with MSI
 	// RPTR_REARM brings us back for the rest, the legacy line stays
@@ -420,20 +442,37 @@ IhRing::_Decode()
 
 		case VISLANDS30_IV_SRCID_GFX_PAGE_INV_FAULT:
 		case VISLANDS30_IV_SRCID_GFX_MEM_PROT_FAULT:
+		{
 			// gmc_v8_0_process_interrupt(): read the fault, then reset its
-			// address and status.
+			// address and status. The handler is the only owner of these
+			// registers. Once per pass: the registers hold one fault, and
+			// a fault storm costs the rest of the pass only a count.
 			fStats.vmFaults++;
-			fStats.lastFaultAddr
-				= fGpu.Read(mmVM_CONTEXT1_PROTECTION_FAULT_ADDR);
-			fStats.lastFaultStatus
-				= fGpu.Read(mmVM_CONTEXT1_PROTECTION_FAULT_STATUS);
+			if (fFaultSeen)
+				break;
+			fFaultSeen = true;
+
+			uint32 addr = fGpu.Read(mmVM_CONTEXT1_PROTECTION_FAULT_ADDR);
+			uint32 status = fGpu.Read(mmVM_CONTEXT1_PROTECTION_FAULT_STATUS);
+			uint32 client
+				= fGpu.Read(mmVM_CONTEXT1_PROTECTION_FAULT_MCCLIENT);
+			// Plain writes of known values (Gmc::Init() programs kCntl2):
+			// pulse the clear, then back, so the next fault is recorded.
+			fGpu.Write(mmVM_CONTEXT1_CNTL2,
+				Gmc::kCntl2 | Gmc::kCntl2ClearFault);
+			fGpu.Write(mmVM_CONTEXT1_CNTL2, Gmc::kCntl2);
+
+			// Linux skips a vector whose registers were already clear.
+			if (addr == 0 && status == 0)
+				break;
+			fStats.lastFaultAddr = addr;
+			fStats.lastFaultStatus = status;
+			fStats.lastFaultMcClient = client;
 			fStats.lastFaultSource = srcId;
 			fStats.lastFaultSrcData = srcData;
 			fStats.lastFaultVmid = vmid;
-			fGpu.Modify(mmVM_CONTEXT1_CNTL2,
-				VM_CONTEXT1_CNTL2__CLEAR_PROTECTION_FAULT_STATUS_ADDR_MASK,
-				VM_CONTEXT1_CNTL2__CLEAR_PROTECTION_FAULT_STATUS_ADDR_MASK);
 			break;
+		}
 
 		default:
 			fStats.unknown++;

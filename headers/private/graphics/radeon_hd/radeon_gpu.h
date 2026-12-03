@@ -51,6 +51,7 @@ enum {
 	RADEON_GPU_DEBUG_STATS,
 	RADEON_GPU_DEBUG_GFX_TEST,
 	RADEON_GPU_DEBUG_IRQ_TEST,
+	RADEON_GPU_DEBUG_VM_TEST,
 };
 
 
@@ -144,6 +145,40 @@ struct radeon_gpu_debug_irq_test {
 	uint64	unknown_sources;	// out: entries from other sources
 	int32	status;				// out
 	uint32	msi;				// out: 1 if MSI is used
+};
+
+
+
+// RADEON_GPU_DEBUG_VM_TEST: brings the gfx engine up as
+// RADEON_GPU_DEBUG_IRQ_TEST does, then tests GPU virtual memory in VM
+// context 1 (VMID 1) on a test address space made once per boot from the
+// engine's region: an IB at VA 0x300000 writes to a VRAM page (VA 0x100000)
+// and a system page (VA 0x200000), which the CPU checks; a second IB
+// writes to the unmapped VA 0x900000, which must raise a VM fault (read
+// and cleared by the IH handler, for VMID 1 and page 0x900) that the dummy
+// page absorbs without stalling the CP. FAULT_CLEARED: after the IH's
+// clear the fault registers read 0, and a third IB's fault (VA 0xa00000) is
+// recorded afresh. VMID 1 points back at an empty page directory
+// afterwards. Fails with B_DEV_NOT_READY if the IH or the GMC isn't
+// running; if an IB's fence times out, the engine is dead until the next
+// boot. The ioctl returns `status` (B_ERROR if any step failed).
+#define RADEON_GPU_VM_TEST_GMC_INIT			0x01
+#define RADEON_GPU_VM_TEST_VRAM_WRITE		0x02
+#define RADEON_GPU_VM_TEST_SYSTEM_WRITE		0x04
+#define RADEON_GPU_VM_TEST_FAULT_RAISED		0x08
+#define RADEON_GPU_VM_TEST_NO_STALL			0x10
+#define RADEON_GPU_VM_TEST_FAULT_CLEARED	0x20
+
+struct radeon_gpu_debug_vm_test {
+	uint32	flags;				// in: 0
+	uint32	result;				// out: RADEON_GPU_VM_TEST_* that passed
+	uint64	fault_va;			// out: the fault's address (page aligned)
+	uint32	fault_vmid;			// out
+	uint32	fault_status;		// out: VM_CONTEXT1_PROTECTION_FAULT_STATUS
+	uint64	vm_faults;			// out: the IH's VM fault count after it
+	uint64	latency_us;			// out: mapped IB, submit to fence wake
+	int32	status;				// out
+	uint32	_reserved;
 };
 
 

@@ -14,14 +14,17 @@
 // failure that leaves the hardware in an unknown state, the engine is dead
 // until the next boot. Once the engine passed its tests, it starts the
 // interrupt handler ring (IH) and its fences wake their waiters by
-// interrupt; without the IH they are polled. Not thread-safe: the caller
-// locks.
+// interrupt; without the IH they are polled. It also sets up the GPU's
+// virtual memory (Gmc); without it, the engine works in VMID 0 only. Not
+// thread-safe: the caller locks.
 
 
 #include <PCI.h>
 
 #include "Fence.h"
+#include "Gmc.h"
 #include "Gpu.h"
+#include "GpuVm.h"
 #include "IhRing.h"
 #include "Steps.h"
 
@@ -49,15 +52,36 @@ public:
 		IhRing::Stats	stats;
 	};
 
+	// What VmTest() reports as passed (radeon_gpu_debug_vm_test::result).
+	enum {
+		kVmStepGmc			= 0x01,
+		kVmStepVramWrite	= 0x02,
+		kVmStepSystemWrite	= 0x04,
+		kVmStepFaultRaised	= 0x08,
+		kVmStepNoStall		= 0x10,
+		kVmStepFaultCleared	= 0x20
+	};
+
+	struct VmTestResult {
+		uint32			steps;
+		uint64			faultVa;
+		uint32			faultVmid;
+		uint32			faultStatus;
+		uint64			vmFaults;		// IhRing's count after the test
+		bigtime_t		latency;		// mapped IB: submit to wake
+	};
+
 	// The region is [regionOffset, regionOffset + regionSize) of the
 	// carve-out, which the CPU sees at frameBuffer and the GPU at
-	// vramStart. Both mappings, pci and the PCI module must stay valid
-	// while the Engine exists.
+	// vramStart, and whose usable size is vramSize. Both mappings, pci and
+	// the PCI module must stay valid while the Engine exists.
 								Engine(volatile uint32* registers,
 									uint8* frameBuffer, uint64 vramStart,
-									uint64 regionOffset, uint64 regionSize,
+									uint64 vramSize, uint64 regionOffset,
+									uint64 regionSize,
 									pci_info* pci,
 									pci_module_info* pciModule);
+								~Engine();
 
 	// Brings the engine up if it isn't running, or restarts the RLC and
 	// the CP on our memory if someone else took them over, then runs the
@@ -72,6 +96,15 @@ public:
 	// whenever the IH runs, also for count 0 and after a timeout.
 			status_t			IrqTest(uint32 count, IrqTestResult& result);
 
+	// Brings the engine up as IrqTest() does, then runs IBs in VM context 1
+	// on a test VM (made once per boot, from the engine's region): one that
+	// writes to a VRAM and a system page through their mappings, and two
+	// that write to unmapped addresses, which must each raise a fault
+	// (read and cleared by the IH) without stalling the CP. VMID 1 points
+	// back at the empty directory afterwards. Returns B_DEV_NOT_READY if
+	// the IH or the GMC isn't running.
+			status_t			VmTest(VmTestResult& result);
+
 	// For driver unload: stops the IH, waits briefly for the CP, halts it
 	// and stops the RLC. The memory stays as it is.
 			void				Shutdown();
@@ -81,7 +114,26 @@ public:
 									{ return fIhRunning; }
 
 private:
+	// GpuVm's memory from the engine's region, which is never freed.
+	class RegionAllocator : public GpuVm::Allocator {
+	public:
+								RegionAllocator(Gpu& gpu) : fGpu(gpu) {}
+		virtual	status_t		Allocate(size_t size, size_t alignment,
+									GpuVm::Memory& memory);
+		virtual	void			Free(const GpuVm::Memory& memory);
+
+	private:
+				Gpu&			fGpu;
+	};
+
 			status_t			_Start(uint32& steps);
+			void				_InitGmc();
+			status_t			_SetUpVmTest();
+			status_t			_RunVmIb(const uint32* packets, uint32 count,
+									uint32 offset, const char* what,
+									bigtime_t* _latency = NULL);
+			status_t			_RunFaultIb(uint64 va, uint32 offset,
+									const char* what, bool& _recorded);
 			void				_StartInterrupts();
 			void				_StopInterrupts();
 			void				_Die(const char* why);
@@ -91,11 +143,22 @@ private:
 			Ring				fRing;
 			FenceTimeline		fFences;
 			IhRing				fIh;
+			uint64				fVramSize;
+			Gmc					fGmc;
+			RegionAllocator		fVmAllocator;
+			GpuVm*				fTestVm;
+			status_t			fTestVmStatus;	// 1 until the first try
+			GpuMemory			fTestVram;
+			GpuMemory			fTestIb;
+			area_id				fTestSystemArea;
+			volatile uint32*	fTestSystem;
+			phys_addr_t			fTestSystemPhys;
 			pci_info*			fPci;
 			pci_module_info*	fPciModule;
 			bool				fRunning;
 			bool				fDead;
 			bool				fIhRunning;
+			bool				fGmcReady;
 };
 
 
