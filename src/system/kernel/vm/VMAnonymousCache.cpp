@@ -885,7 +885,7 @@ VMAnonymousCache::Write(off_t offset, const generic_io_vec* vecs, size_t count,
 	off_t totalSize = totalPages * B_PAGE_SIZE;
 	if ((fAllocatedSwapSize + totalSize) > fReservedSwapSize) {
 		// Reserve swap space for these pages.
-		const off_t difference = fReservedSwapSize - (fAllocatedSwapSize + totalSize);
+		const off_t difference = (fAllocatedSwapSize + totalSize) - fReservedSwapSize;
 		const off_t reserved = swap_space_reserve(difference);
 		if (reserved != difference) {
 			swap_space_unreserve(reserved);
