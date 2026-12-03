@@ -1578,7 +1578,8 @@ swap_file_delete(const char* path)
 	if (swapFile->bmp->free_slots < swapFileSize)
 		return B_ERROR;
 
-	if (vm_try_reserve_memory_or_swap(swapFileSize, VM_PRIORITY_SYSTEM, 5 * 1000 * 1000) != B_OK)
+	if (vm_try_reserve_memory_or_swap(swapFileSize * B_PAGE_SIZE, VM_PRIORITY_SYSTEM,
+			5 * 1000 * 1000) != B_OK)
 		return B_NO_MEMORY;
 
 	sSwapFileList.Remove(swapFile);
