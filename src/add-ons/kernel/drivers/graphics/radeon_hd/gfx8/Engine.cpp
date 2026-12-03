@@ -9,7 +9,9 @@
 #include <new>
 #include <string.h>
 
-#include <arch/x86/arch_cpuasm.h>
+#if defined(__i386__) || defined(__x86_64__)
+#	include <arch/x86/arch_cpuasm.h>
+#endif
 
 #include "RingInternal.h"
 
@@ -146,6 +148,7 @@ Engine::Engine(volatile uint32* registers, uint8* frameBuffer,
 	// northbridge machine-check bank 4 keeps the cause and address of a
 	// sync flood or MCE across a warm reset. Read-only; MCG_CAP says how
 	// many banks there are, so a missing bank is never read.
+#if defined(__i386__) || defined(__x86_64__)
 	uint64 mcgCap = x86_read_msr(0x179);
 	if ((mcgCap & 0xff) > 4) {
 		uint64 status = x86_read_msr(0x411);
@@ -153,6 +156,7 @@ Engine::Engine(volatile uint32* registers, uint8* frameBuffer,
 			status, (status >> 63) != 0 ? " (VALID)" : "",
 			(status >> 58) & 1 ? x86_read_msr(0x412) : 0);
 	}
+#endif
 }
 
 

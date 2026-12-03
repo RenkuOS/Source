@@ -1,6 +1,28 @@
 /*
  * Copyright 2026, Ian Dumych, idumych@gmail.com.
  * SPDX-License-Identifier: MIT
+ *
+ * Parts are ported from Linux, which carries this notice:
+ *
+ * Copyright 2014 Advanced Micro Devices, Inc.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ * and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+ * THE COPYRIGHT HOLDER(S) OR AUTHOR(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ * OTHER DEALINGS IN THE SOFTWARE.
  */
 
 
@@ -37,10 +59,17 @@
 
 // clflush, as inline assembly: 32-bit x86 builds without SSE2 have no
 // __builtin_ia32_clflush, but every CPU with a GFX8 GPU has the instruction.
+// GFX8 APUs only exist in x86 machines; radeon_hd is also built for other
+// architectures, where this is never reached.
 static inline void
 flush_cache_line(const void* address)
 {
+#if defined(__i386__) || defined(__x86_64__)
 	asm volatile("clflush %0" : "+m" (*(volatile char*)address));
+#else
+	(void)address;
+	__sync_synchronize();
+#endif
 }
 
 
