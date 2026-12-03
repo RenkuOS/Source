@@ -77,14 +77,39 @@ exfat_super_block::IsMagicValid()
 bool
 exfat_super_block::IsValid()
 {
-	// TODO: check some more values!
 	if (!IsMagicValid())
 		return false;
-	if (signature != 0xaa55)
+	if (B_LENDIAN_TO_HOST_INT16(signature) != 0xaa55)
 		return false;
 	if (jump_boot[0] != 0xeb || jump_boot[1] != 0x76 || jump_boot[2] != 0x90)
 		return false;
 	if (version_minor != 0 || version_major != 1)
+		return false;
+	if (BlockShift() < 9 || BlockShift() > 12)
+		return false;
+	if (BlocksPerClusterShift() > 25
+		|| BlockShift() + BlocksPerClusterShift() > 25)
+		return false;
+	if (FatCount() == 0 || FatCount() > 2)
+		return false;
+	if (NumBlocks() == 0 || ClusterCount() == 0 || FatLength() == 0)
+		return false;
+	if (RootDirCluster() < EXFAT_FIRST_DATA_CLUSTER
+		|| (uint64)RootDirCluster()
+			>= (uint64)ClusterCount() + EXFAT_FIRST_DATA_CLUSTER)
+		return false;
+
+	uint64 blockSize = 1ULL << BlockShift();
+	uint64 fatEntries = (uint64)FatLength() * blockSize / sizeof(cluster_t);
+	if (fatEntries < (uint64)ClusterCount() + EXFAT_FIRST_DATA_CLUSTER)
+		return false;
+	if ((uint64)FirstFatBlock() >= NumBlocks()
+		|| (uint64)FatLength() * FatCount() > NumBlocks() - FirstFatBlock())
+		return false;
+
+	uint64 clusterBlocks = (uint64)ClusterCount() << BlocksPerClusterShift();
+	if ((uint64)FirstDataBlock() >= NumBlocks()
+		|| clusterBlocks > NumBlocks() - FirstDataBlock())
 		return false;
 
 	return true;
@@ -170,6 +195,9 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	if (status != B_OK)
 		return status;
 
+	if (fSuperBlock.NumBlocks()
+			> ((((uint64)1 << 63) - 1) >> fSuperBlock.BlockShift()))
+		return B_BAD_VALUE;
 	off_t partitionSize = (off_t)fSuperBlock.NumBlocks()
 		<< fSuperBlock.BlockShift();
 	if (deviceSize < partitionSize)
@@ -265,15 +293,31 @@ Volume::ClusterToBlock(cluster_t cluster, fsblock_t &block)
 cluster_t
 Volume::NextCluster(cluster_t _cluster)
 {
+	if (_cluster < EXFAT_FIRST_DATA_CLUSTER
+		|| (uint64)_cluster
+			>= (uint64)SuperBlock().ClusterCount() + EXFAT_FIRST_DATA_CLUSTER)
+		return EXFAT_CLUSTER_END;
+
 	uint32 clusterPerBlock = fBlockSize / sizeof(cluster_t);
 	CachedBlock block(this);
-	fsblock_t blockNum = SuperBlock().FirstFatBlock()
+	fsblock_t blockNum = (fsblock_t)SuperBlock().FirstFatBlock()
 		+ _cluster / clusterPerBlock;
+	if (blockNum >= (uint64)SuperBlock().FirstFatBlock() + SuperBlock().FatLength())
+		return EXFAT_CLUSTER_END;
+
 	cluster_t *cluster = (cluster_t *)block.SetTo(blockNum);
+	if (cluster == NULL)
+		return EXFAT_CLUSTER_END;
 	cluster += _cluster % clusterPerBlock;
+	cluster_t next = B_LENDIAN_TO_HOST_INT32(*cluster);
 	TRACE("Volume::NextCluster() cluster %" B_PRIu32 " next %" B_PRIu32 "\n",
-		_cluster, *cluster);
-	return *cluster;
+		_cluster, next);
+	if (next != EXFAT_CLUSTER_END
+		&& (next < EXFAT_FIRST_DATA_CLUSTER
+			|| (uint64)next
+				>= (uint64)SuperBlock().ClusterCount() + EXFAT_FIRST_DATA_CLUSTER))
+		return EXFAT_CLUSTER_END;
+	return next;
 }
 
 

@@ -41,29 +41,40 @@ DataStream::~DataStream()
 status_t
 DataStream::FindBlock(off_t pos, off_t& physical, off_t *_length)
 {
-	if (pos >= fSize) {
-		TRACE("FindBlock: offset larger than size\n");
+	if (pos < 0 || pos >= fSize) {
+		TRACE("FindBlock: offset outside file\n");
 		return B_ENTRY_NOT_FOUND;
 	}
-	cluster_t clusterIndex = pos / kClusterSize;
-	uint32 offset = pos % kClusterSize;
+	uint64 clusterIndex = (uint64)pos / kClusterSize;
+	uint32 offset = (uint64)pos % kClusterSize;
 
 	cluster_t cluster = fInode->StartCluster();
-	for (uint32 i = 0; i < clusterIndex; i++)
+	for (uint64 i = 0; i < clusterIndex; i++) {
+		if (i >= fVolume->SuperBlock().ClusterCount())
+			return B_BAD_DATA;
 		cluster = fInode->NextCluster(cluster);
+		if (cluster == EXFAT_CLUSTER_END)
+			return B_BAD_DATA;
+	}
 	fsblock_t block;
 	if (fVolume->ClusterToBlock(cluster, block) != B_OK)
 		return B_BAD_DATA;
 	physical = block * kBlockSize + offset;
-	for (uint32 i = 0; i < 64; i++) {
-		cluster_t extentEnd = fInode->NextCluster(cluster);
-		if (extentEnd == EXFAT_CLUSTER_END || extentEnd == cluster + 1)
+
+	uint64 remainingClusters = ((uint64)fSize - 1) / kClusterSize
+		- clusterIndex + 1;
+	uint64 contiguousClusters = 1;
+	while (contiguousClusters < remainingClusters
+		&& contiguousClusters < fVolume->SuperBlock().ClusterCount()) {
+		cluster_t next = fInode->NextCluster(cluster);
+		if ((uint64)next != (uint64)cluster + 1)
 			break;
-		cluster = extentEnd;
+		cluster = next;
+		contiguousClusters++;
 	}
-	*_length = min_c((cluster - clusterIndex + 1) * kClusterSize - offset,
+	*_length = min_c((off_t)(contiguousClusters * kClusterSize - offset),
 		fSize - pos);
-	TRACE("inode %" B_PRIdINO ": cluster %" B_PRIu32 ", pos %" B_PRIdOFF ", %"
+	TRACE("inode %" B_PRIdINO ": cluster %" B_PRIu64 ", pos %" B_PRIdOFF ", %"
 		B_PRIdOFF "\n", fInode->ID(), clusterIndex, pos, physical);
 	return B_OK;
 }

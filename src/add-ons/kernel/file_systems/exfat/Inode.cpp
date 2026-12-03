@@ -117,8 +117,7 @@ status_t
 Inode::UpdateNodeFromDisk()
 {
 	DirectoryIterator iterator(this);
-	iterator.LookupEntry(this);
-	return B_OK;
+	return iterator.LookupEntry(this);
 }
 
 

@@ -63,6 +63,7 @@ private:
 			Inode* 				fInode;
 			CachedBlock			fBlock;
 			struct exfat_entry*	fCurrent;
+			uint32				fClusterChainCount;
 };
 
 
