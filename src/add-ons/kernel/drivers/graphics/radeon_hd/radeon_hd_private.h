@@ -51,6 +51,8 @@ struct radeon_info {
 	uint32			chipsetFlags;
 	uint8			dceMajor;
 	uint8			dceMinor;
+
+	struct radeon_gpu* gpu;		// render node state, gLock; see render_node.h
 };
 
 

@@ -1,0 +1,10 @@
+SubDir HAIKU_TOP src tests add-ons accelerants radeon_hd gpunode ;
+
+# gpunodetest: tests the render node of radeon_hd (/dev/gpu/radeon_hd/<n>)
+# through its debug allocator ioctls.
+
+UsePrivateHeaders [ FDirName graphics radeon_hd ] ;
+
+SimpleTest gpunodetest :
+	gpunodetest.cpp
+	;

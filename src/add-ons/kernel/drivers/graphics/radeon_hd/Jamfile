@@ -6,11 +6,20 @@ UsePrivateHeaders graphics kernel ;
 UsePrivateHeaders shared ;
 UsePrivateKernelHeaders ;
 
+# The render node's RADEON_GPU_DEBUG_* ioctls (radeon_gpu.h), which
+# gpunodetest uses, are only built if RADEON_GPU_DEBUG_IOCTLS is set, e.g.
+# "RADEON_GPU_DEBUG_IOCTLS = 1 ;" in UserBuildConfig. For development only.
+if $(RADEON_GPU_DEBUG_IOCTLS) {
+	SubDirC++Flags [ FDefines RADEON_GPU_DEBUG_IOCTLS ] ;
+}
+
 KernelAddon radeon_hd :
 	driver.cpp
 	device.cpp
 	radeon_hd.cpp
+	render_node.cpp
 	sensors.cpp
+	VramAllocator.cpp
 	: libgraphicscommon.a
 ;
 
