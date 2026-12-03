@@ -95,6 +95,13 @@ enum {
 
 // Stoney (gfx_v8_0_gpu_early_init)
 static const uint32 kMaxHwContexts = 8;
+static const uint32 kMaxShaderEngines = 1;
+static const uint32 kMaxShPerSe = 1;
+static const uint32 kMaxCuPerSh = 3;
+static const uint32 kMaxBackendsPerSe = 1;
+// gfx_v8_0_sw_init(): adev->gfx.ce_ram_size, what cp_gfx_start() gives the
+// CE partitions.
+static const uint32 kCeRamSize = 0x8000;
 static const uint32 kScPrimFifoSizeFrontend = 0x20;
 static const uint32 kScPrimFifoSizeBackend = 0x100;
 static const uint32 kScHizTileFifoSize = 0x30;
@@ -435,6 +442,27 @@ void
 emit_user_fence(Ring& ring, uint64 address, uint64 value)
 {
 	emit_eop(ring, address, value, true, false);
+}
+
+
+uint32
+build_fence_ib(uint32* ib, uint64 va, uint64 value)
+{
+	uint32 count = 0;
+	for (int i = 0; i < 2; i++) {
+		bool last = i == 1;
+		uint64 data = last ? value : value - 1;
+		ib[count++] = PACKET3(PACKET3_EVENT_WRITE_EOP, 4);
+		ib[count++] = EOP_TCL1_ACTION_EN | EOP_TC_ACTION_EN
+			| EOP_TC_WB_ACTION_EN | EVENT_TYPE(CACHE_FLUSH_AND_INV_TS_EVENT)
+			| EVENT_INDEX(5);
+		ib[count++] = (uint32)va & 0xfffffffc;
+		ib[count++] = ((uint32)(va >> 32) & 0xffff)
+			| DATA_SEL(last ? 2 : 1) | INT_SEL(last ? 3 : 0);
+		ib[count++] = (uint32)data;
+		ib[count++] = (uint32)(data >> 32);
+	}
+	return pad_ib(ib, count);
 }
 
 
@@ -854,10 +882,97 @@ tiling_mode_table_init(Gpu& gpu)
 }
 
 
+// What gfx_v8_0_setup_rb() and gfx_v8_0_get_cu_info() read for each SE and
+// SH (and cache for userland), without their writes: the raster configs
+// stay golden (gfx_v8_0_raster_config() gives Stoney 0, and it has all of
+// its one RB), and no CUs are disabled by the user (Linux's
+// amdgpu_disable_cu, empty by default). GRBM_GFX_INDEX is left at
+// broadcast, as constants_init() set it before. Called during the bring-up
+// with the CP halted, as Linux does it.
+static void
+read_config(Gpu& gpu, GfxConfig& config)
+{
+	config.gbAddrConfig = gpu.Read(mmGB_ADDR_CONFIG);
+	config.mcArbRamcfg = gpu.Read(mmMC_ARB_RAMCFG);
+	for (uint32 i = 0; i < 32; i++)
+		config.tileMode[i] = gpu.Read(mmGB_TILE_MODE0 + i);
+	for (uint32 i = 0; i < 16; i++)
+		config.macrotileMode[i] = gpu.Read(mmGB_MACROTILE_MODE0 + i);
+
+	// gfx_v8_0_get_cu_info(): APUs keep 2 CUs per SH always on.
+	const uint32 aoCuCount = 2;
+	const uint32 cuMask = (1u << kMaxCuPerSh) - 1;
+	const uint32 rbMask = (1u << (kMaxBackendsPerSe / kMaxShPerSe)) - 1;
+	config.cuActiveNumber = 0;
+	config.cuAoMask = 0;
+	config.activeRbs = 0;
+	for (uint32 se = 0; se < kMaxShaderEngines; se++) {
+		for (uint32 sh = 0; sh < kMaxShPerSe; sh++) {
+			select_se_sh(gpu, se, sh);
+
+			// gfx_v8_0_get_rb_active_bitmap()
+			uint32 disable = gpu.Read(mmCC_RB_BACKEND_DISABLE)
+				| gpu.Read(mmGC_USER_RB_BACKEND_DISABLE);
+			disable = (disable
+					& GC_USER_RB_BACKEND_DISABLE__BACKEND_DISABLE_MASK)
+				>> GC_USER_RB_BACKEND_DISABLE__BACKEND_DISABLE__SHIFT;
+			config.activeRbs |= (~disable & rbMask)
+				<< ((se * kMaxShPerSe + sh) * (kMaxBackendsPerSe / kMaxShPerSe));
+
+			// the "cache the values for userspace" part of setup_rb()
+			if (sh == 0) {
+				config.rbBackendDisable[se] = gpu.Read(mmCC_RB_BACKEND_DISABLE);
+				config.rasterConfig[se] = gpu.Read(mmPA_SC_RASTER_CONFIG);
+				config.rasterConfig1[se] = gpu.Read(mmPA_SC_RASTER_CONFIG_1);
+			}
+
+			// gfx_v8_0_get_cu_active_bitmap()
+			uint32 inactive = gpu.Read(mmCC_GC_SHADER_ARRAY_CONFIG)
+				| gpu.Read(mmGC_USER_SHADER_ARRAY_CONFIG);
+			inactive = (inactive & CC_GC_SHADER_ARRAY_CONFIG__INACTIVE_CUS_MASK)
+				>> CC_GC_SHADER_ARRAY_CONFIG__INACTIVE_CUS__SHIFT;
+			uint32 bitmap = ~inactive & cuMask;
+			config.cuBitmap[se][sh] = bitmap;
+
+			uint32 counter = 0;
+			uint32 aoBitmap = 0;
+			for (uint32 k = 0; k < kMaxCuPerSh; k++) {
+				if ((bitmap & (1u << k)) == 0)
+					continue;
+				if (counter < aoCuCount)
+					aoBitmap |= 1u << k;
+				counter++;
+			}
+			config.cuActiveNumber += counter;
+			if (se < 2 && sh < 2)
+				config.cuAoMask |= aoBitmap << (se * 16 + sh * 8);
+		}
+	}
+	select_se_sh(gpu, 0xffffffff, 0xffffffff);
+
+	config.numShaderEngines = kMaxShaderEngines;
+	config.numShaderArraysPerEngine = kMaxShPerSe;
+	config.maxCuPerSh = kMaxCuPerSh;
+	config.numRbs = kMaxBackendsPerSe * kMaxShaderEngines;
+	config.maxHwContexts = kMaxHwContexts;
+	config.ceRamSize = kCeRamSize;
+	config.valid = true;
+
+	Log("gfx: config: GB_ADDR_CONFIG 0x%08" B_PRIx32 ", MC_ARB_RAMCFG 0x%08"
+		B_PRIx32 ", CUs 0x%" B_PRIx32 " (%" B_PRIu32 " active, always on 0x%"
+		B_PRIx32 "), RBs 0x%" B_PRIx32 " (CC_RB_BACKEND_DISABLE 0x%08" B_PRIx32
+		"), PA_SC_RASTER_CONFIG 0x%08" B_PRIx32 "/0x%08" B_PRIx32,
+		config.gbAddrConfig, config.mcArbRamcfg, config.cuBitmap[0][0],
+		config.cuActiveNumber, config.cuAoMask, config.activeRbs,
+		config.rbBackendDisable[0], config.rasterConfig[0],
+		config.rasterConfig1[0]);
+}
+
+
 // gfx_v8_0_constants_init(), the parts the gfx ring needs. Stoney has one
 // SE with one SH and one RB, so the raster configs stay 0 (golden).
 static void
-constants_init(Gpu& gpu)
+constants_init(Gpu& gpu, GfxConfig& config)
 {
 	WRITE_LOGGED(gpu, GRBM_CNTL, SET_FIELD(gpu.Read(mmGRBM_CNTL), GRBM_CNTL,
 		READ_TIMEOUT, 0xff));
@@ -927,6 +1042,8 @@ constants_init(Gpu& gpu)
 	value = SET_FIELD(value, SPI_ARB_PRIORITY, PIPE_ORDER_TS2, 2);
 	value = SET_FIELD(value, SPI_ARB_PRIORITY, PIPE_ORDER_TS3, 2);
 	WRITE_LOGGED(gpu, SPI_ARB_PRIORITY, value);
+
+	read_config(gpu, config);
 }
 
 
@@ -1127,8 +1244,8 @@ cp_gfx_start(Gpu& gpu, Ring& ring)
 	// init the CE partitions
 	ring_write(ring, PACKET3(PACKET3_SET_BASE, 2));
 	ring_write(ring, PACKET3_BASE_INDEX(CE_PARTITION_BASE));
-	ring_write(ring, 0x8000);
-	ring_write(ring, 0x8000);
+	ring_write(ring, kCeRamSize);
+	ring_write(ring, kCeRamSize);
 
 	ring_commit(gpu, ring);
 	Log("gfx: start packets committed, %" B_PRIu32 " clear state dwords, "
@@ -1202,8 +1319,10 @@ cp_gfx_resume(Gpu& gpu, Ring& ring)
 
 
 status_t
-StartGfx(Gpu& gpu, Ring& ring)
+StartGfx(Gpu& gpu, Ring& ring, GfxConfig& config)
 {
+	memset(&config, 0, sizeof(config));
+
 	// The fence sequence goes on across restarts (Ring::emitted); the
 	// write-back is reset to it below, so whatever the CP was given before
 	// reads as signalled.
@@ -1244,7 +1363,7 @@ StartGfx(Gpu& gpu, Ring& ring)
 	program_register_sequence(gpu, "stoney_golden_common_all",
 		kStoneyGoldenCommonAll, B_COUNT_OF(kStoneyGoldenCommonAll));
 
-	constants_init(gpu);
+	constants_init(gpu, config);
 
 	status = rlc_resume(gpu, ring.clearState);
 	if (status != B_OK) {

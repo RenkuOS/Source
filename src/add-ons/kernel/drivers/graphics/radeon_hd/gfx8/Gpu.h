@@ -40,6 +40,7 @@ struct Firmware {
 	uint32		ucodeSize;		// ucode_size_bytes
 	uint32		headerMajor;
 	uint32		headerMinor;
+	uint32		featureVersion;	// ucode_feature_version, 0 if none
 	// for gfx firmware (struct gfx_firmware_header_v1_0): jump table
 	uint32		jtOffset;	// in dwords, 0 if none
 	uint32		jtSize;		// in dwords

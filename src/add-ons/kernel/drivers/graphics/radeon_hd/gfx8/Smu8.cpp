@@ -187,6 +187,10 @@ static const char* const kFirmwareFiles[FW_COUNT] = {
 // Kept in SmuMemory, which outlives a load.
 typedef SmuImage Image;
 static_assert(FW_COUNT == kSmuImageCount, "SmuMemory has room for each file");
+static_assert((int)FW_CE == kSmuImageCe && (int)FW_PFP == kSmuImagePfp
+	&& (int)FW_ME == kSmuImageMe && (int)FW_MEC == kSmuImageMec
+	&& (int)FW_RLC == kSmuImageRlc && (int)FW_SDMA == kSmuImageSdma,
+	"Steps.h names the images in the same order");
 
 
 static inline uint32
@@ -820,6 +824,7 @@ load_firmware(Gpu& gpu, SmuState& state, SmuMemory& memory,
 	Image* images = memory.images;
 
 	uint32 version = gpu.ReadSmc(kSmuVersion);
+	memory.smuVersion = version;
 	Log("smu: SMU firmware version %02" B_PRIu32 ".%02" B_PRIu32 ".%02"
 		B_PRIu32 " (0x%08" B_PRIx32 ")", (version >> 16) & 0xff,
 		(version >> 8) & 0xff, version & 0xff, version);

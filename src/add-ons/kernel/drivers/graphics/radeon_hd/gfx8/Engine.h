@@ -128,14 +128,17 @@ public:
 	// [kClientVaStart, kClientVaEnd) (radeon_gpu_info::va_start/va_end).
 	// Below it, the first MB stays unmapped so that NULL-based accesses
 	// fault (Linux keeps 64 KB, AMDGPU_VA_RESERVED_BOTTOM). Above it, the
-	// top 2 MB (one page table) of VaSize() belong to the kernel: BindVm()
-	// maps the engine's copy IB page at kKernelVa there, since an IB runs
-	// in the VMID of its INDIRECT_BUFFER packet and must be mapped in it.
+	// top 2 MB (one page table) of VaSize() belong to the kernel, since an
+	// IB runs in the VMID of its INDIRECT_BUFFER packet and must be mapped
+	// in it: BindVm() maps the engine's copy IB page, shared by every
+	// client, at kKernelVa, and the client's own fence IB page (from its
+	// VM, freed with it) at kFenceIbVa, both read and execute only.
 	static const uint64			kClientVaStart = 1024 * 1024;
 	static const uint64			kKernelVaSize = 2 * 1024 * 1024;
 	static const uint64			kClientVaEnd
 									= GpuVm::kDefaultVaSize - kKernelVaSize;
 	static const uint64			kKernelVa = kClientVaEnd;
+	static const uint64			kFenceIbVa = kKernelVa + B_PAGE_SIZE;
 
 			Gpu&				GetGpu() { return fGpu; }
 			uint64				VramSize() const { return fVramSize; }
@@ -143,12 +146,13 @@ public:
 	static	uint64				VaSize() { return GpuVm::kDefaultVaSize; }
 
 	// Brings the engine up as IrqTest() does if needed, maps the engine's
-	// copy IB page at kKernelVa in `vm` (read and execute; its page table
-	// comes from `vm`'s allocator), then reserves a free VMID
+	// copy IB page at kKernelVa in `vm` and a fence IB page of `vm`'s own
+	// (GpuVm::AllocateKernelPage()) at kFenceIbVa (read and execute; the
+	// page table comes from `vm`'s allocator), then reserves a free VMID
 	// (kFirstClientVmid-15) and points it at `vm`'s directory. `vm` must
-	// have been made with VaSize() and stay alive until UnbindVm(). B_BUSY
-	// if none is free, B_DEV_NOT_READY if the GMC or the IH isn't running
-	// or the engine is dead.
+	// have been made with VaSize(), bound only once, and stay alive until
+	// UnbindVm(). B_BUSY if no VMID is free, B_DEV_NOT_READY if the GMC or
+	// the IH isn't running or the engine is dead.
 			status_t			BindVm(GpuVm& vm, uint32& vmid);
 	// Points `vmid` back at the empty directory, invalidates its TLB and
 	// frees it. The caller makes sure the GPU no longer runs work for it.
@@ -181,21 +185,37 @@ public:
 
 	// Under the caller's lock. Puts `count` IBs on gfx ring 0 for `vmid`
 	// (bound with BindVm()): pipeline sync, VM flush, the IBs with the
-	// VMID in their INDIRECT_BUFFER packets, then, if `userFenceMc` is not
-	// 0, a 64-bit EOP write of the sequence there (MC address in the
-	// carve-out, 8-aligned), then the kernel fence with interrupt. Returns
-	// the device-wide 64-bit sequence. Waits for ring space at most until
-	// the hang timeout (then runs hang recovery and fails: B_BUSY if the
-	// engine survived and `vmid` isn't the guilty one). B_NOT_ALLOWED if
-	// `vmid` is guilty since its BindVm(), B_DEV_NOT_READY once dead,
-	// B_BAD_VALUE for an unbound VMID, a count of 0 or more than
-	// kMaxSubmitIbs, an IB of 0 or more than 0xfffff dwords or not 4-byte
-	// aligned, or a user fence not 8-aligned. At most 2^31 sequences may
-	// be outstanding; the ring holds far fewer.
+	// VMID in their INDIRECT_BUFFER packets, then, if `userFenceVa` is not
+	// 0, the fence IB (from the VMID's fence IB page, also in `vmid`) that
+	// writes the 64-bit sequence to that VA of `vmid` (8-aligned; the
+	// caller has checked it is mapped writeable) at end of pipe, then the
+	// kernel fence with interrupt. Returns the device-wide 64-bit
+	// sequence. Waits for ring space at most until the hang timeout (then
+	// runs hang recovery and fails: B_BUSY if the engine survived and
+	// `vmid` isn't the guilty one). B_NOT_ALLOWED if `vmid` is guilty
+	// since its BindVm(), B_DEV_NOT_READY once dead, B_BAD_VALUE for an
+	// unbound VMID, a count of 0 or more than kMaxSubmitIbs, an IB of 0 or
+	// more than 0xfffff dwords or not 4-byte aligned, or a user fence not
+	// 8-aligned. B_BUSY also if kFenceSlots sequences are outstanding (the
+	// ring holds fewer). At most 2^31 sequences may be outstanding.
 	enum { kMaxSubmitIbs = 4 };
 			status_t			Submit(uint32 vmid, const SubmitIb* ibs,
-									uint32 count, uint64 userFenceMc,
+									uint32 count, uint64 userFenceVa,
 									uint64& sequence);
+
+	// The fence IB page holds kFenceSlots IBs of kFenceSlotDwords dwords;
+	// sequence s uses slot s % kFenceSlots.
+	enum {
+		kFenceSlotDwords	= 16,
+		kFenceSlots			= B_PAGE_SIZE / (kFenceSlotDwords * 4)
+	};
+
+	// Under the caller's lock. Brings the engine up as BindVm() does if
+	// needed, then returns what StartGfx() last read back and the firmware
+	// the SMU load put in place (`firmware` points into the engine, valid
+	// for its lifetime; the header fields of each image stay).
+			status_t			QueryConfig(GfxConfig& config,
+									const SmuMemory*& firmware);
 
 	// Without the caller's lock (it takes fLock itself only to recover
 	// from a hang); not interruptible by signals. Waits until `sequence`
@@ -291,6 +311,9 @@ private:
 			GpuMemory			fTestVram;
 			GpuMemory			fTestIb;
 			GpuMemory			fCopyIb;
+			GpuVm::Memory		fFencePages[Gmc::kVmidCount];
+				// each bound client VMID's fence IB page (BindVm())
+			GfxConfig			fConfig;
 			uint32				fClientVmids;	// bit n: VMID n is bound
 			uint32				fFlushTimeouts;
 			area_id				fTestSystemArea;

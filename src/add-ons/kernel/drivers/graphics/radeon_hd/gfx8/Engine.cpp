@@ -68,6 +68,7 @@ const uint64 Engine::kClientVaStart;
 const uint64 Engine::kKernelVaSize;
 const uint64 Engine::kClientVaEnd;
 const uint64 Engine::kKernelVa;
+const uint64 Engine::kFenceIbVa;
 const uint64 Engine::kCopyTestMaxSize;
 const bigtime_t Engine::kWaitSlice;
 const bigtime_t Engine::kHangTimeout;
@@ -159,6 +160,8 @@ Engine::Engine(volatile uint32* registers, uint8* frameBuffer,
 	memset(&fTestVram, 0, sizeof(fTestVram));
 	memset(&fTestIb, 0, sizeof(fTestIb));
 	memset(&fCopyIb, 0, sizeof(fCopyIb));
+	memset(fFencePages, 0, sizeof(fFencePages));
+	memset(&fConfig, 0, sizeof(fConfig));
 	memset(fSubmissions, 0, sizeof(fSubmissions));
 	recursive_lock_init(&fLock, "radeon_hd gfx engine");
 
@@ -488,6 +491,22 @@ Engine::BindVm(GpuVm& vm, uint32& vmid)
 		return status;
 	}
 
+	// The client's own fence IB page: it comes from `vm`'s allocator and
+	// goes with `vm`. Not writeable through the VMID: the client's IBs
+	// cannot change what the kernel runs in it.
+	GpuVm::Memory fencePage;
+	status = vm.AllocateKernelPage(fencePage);
+	if (status == B_OK) {
+		status = vm.Map(kFenceIbVa, fencePage.mc - fGpu.VramStart(),
+			B_PAGE_SIZE, GpuVm::kVram | GpuVm::kReadable
+				| GpuVm::kExecutable);
+	}
+	if (status != B_OK) {
+		Log("engine: bind vm: cannot set up the fence IB page: %s",
+			strerror(status));
+		return status;
+	}
+
 	status = fGmc.EnableContext(free, vm.PageDirectoryMc(), 0,
 		vm.VaPages() - 1);
 	if (status != B_OK) {
@@ -498,6 +517,7 @@ Engine::BindVm(GpuVm& vm, uint32& vmid)
 	}
 
 	fClientVmids |= 1u << free;
+	fFencePages[free] = fencePage;
 	atomic_and(&fGuiltyVmids, ~(int32)(1u << free));
 	vmid = free;
 	return B_OK;
@@ -515,6 +535,7 @@ Engine::UnbindVm(uint32 vmid)
 	// Logs a missing ack itself.
 	fGmc.DisableContext(vmid);
 	fClientVmids &= ~(1u << vmid);
+	memset(&fFencePages[vmid], 0, sizeof(fFencePages[vmid]));
 }
 
 
@@ -657,15 +678,24 @@ Engine::CopyTest(uint32 vmid, uint64 src, uint64 dst, uint64 size,
 
 /*!	The ring gets, per submission: a pipeline sync on the last fence (7
 	dwords), the VM flush of `vmid` (19), an INDIRECT_BUFFER per IB with
-	the VMID in its control dword (4 each), the optional 64-bit user fence
-	EOP (12) and the kernel fence EOP with interrupt (12): 42 + 4 per IB
-	dwords, padded to 256 by ring_commit(). The order of the two fences is
-	that of amdgpu_ib_schedule(), so a signalled kernel fence implies the
-	user fence was written.
+	the VMID in its control dword (4 each), with a user fence one more for
+	the fence IB (4), and the kernel fence EOP with interrupt (12): 38 + 4
+	per IB dwords, padded to 256 by ring_commit(). The fence IB runs in the
+	client's VMID, so its EOP writes the client's VA (any memory the client
+	mapped writeable) and nothing else; it comes before the kernel fence,
+	as amdgpu_ib_schedule() orders the two, and its write is confirmed
+	before its EOP retires (build_fence_ib()), so a signalled kernel fence
+	implies the user fence was written.
+
+	The fence IB of sequence s is slot s % kFenceSlots of the VMID's fence
+	IB page. The ring holds about 64 commits (64 KB, 256 dwords each), but
+	its space frees as the CP fetches, not as fences signal, so the slot's
+	previous user, sequence s - kFenceSlots, may still be pending for a
+	moment: that is checked (B_BUSY: retry).
 */
 status_t
 Engine::Submit(uint32 vmid, const SubmitIb* ibs, uint32 count,
-	uint64 userFenceMc, uint64& sequence)
+	uint64 userFenceVa, uint64& sequence)
 {
 	sequence = 0;
 	RecursiveLocker locker(fLock);
@@ -674,7 +704,7 @@ Engine::Submit(uint32 vmid, const SubmitIb* ibs, uint32 count,
 		return B_DEV_NOT_READY;
 	if (vmid < kFirstClientVmid || vmid >= Gmc::kVmidCount
 		|| (fClientVmids & (1u << vmid)) == 0 || ibs == NULL || count == 0
-		|| count > kMaxSubmitIbs || (userFenceMc & 7) != 0) {
+		|| count > kMaxSubmitIbs || (userFenceVa & 7) != 0) {
 		return B_BAD_VALUE;
 	}
 	for (uint32 i = 0; i < count; i++) {
@@ -696,10 +726,11 @@ Engine::Submit(uint32 vmid, const SubmitIb* ibs, uint32 count,
 	if (status != B_OK)
 		return status;
 	uint64 pageDirectoryMc = fGmc.DirectoryFor(vmid);
-	if (pageDirectoryMc == 0)
+	const GpuVm::Memory& fencePage = fFencePages[vmid];
+	if (pageDirectoryMc == 0 || (userFenceVa != 0 && fencePage.size == 0))
 		return B_BAD_VALUE;
 
-	uint32 dwords = 7 + 19 + 4 * count + (userFenceMc != 0 ? 12 : 0) + 12;
+	uint32 dwords = 7 + 19 + 4 * count + (userFenceVa != 0 ? 4 : 0) + 12;
 	status = ring_alloc(fGpu, fRing, dwords, kHangTimeout);
 	if (status == B_TIMED_OUT) {
 		// A deep ring that still makes progress is not a hang.
@@ -716,17 +747,54 @@ Engine::Submit(uint32 vmid, const SubmitIb* ibs, uint32 count,
 	bool idle = LastSignalled64() >= LastSubmitted64();
 	uint64 next = (uint64)fRing.emitted + 1;
 
+	uint32 fenceSlot = 0;
+	uint32 fenceIbDwords = 0;
+	if (userFenceVa != 0) {
+		if (next > kFenceSlots && LastSignalled64() < next - kFenceSlots)
+			return B_BUSY;
+		fenceSlot = next % kFenceSlots;
+		uint32 ib[kFenceSlotDwords];
+		fenceIbDwords = build_fence_ib(ib, userFenceVa, next);
+		volatile uint32* slot = (volatile uint32*)fencePage.cpu
+			+ fenceSlot * kFenceSlotDwords;
+		for (uint32 i = 0; i < fenceIbDwords; i++)
+			slot[i] = ib[i];
+		// drains the write-combining buffers, then the HDP
+		flush_hdp(fGpu);
+	}
+
 	emit_pipeline_sync(fRing);
 	emit_vm_flush(fRing, vmid, pageDirectoryMc);
 	for (uint32 i = 0; i < count; i++)
 		emit_indirect_buffer(fRing, ibs[i].va, ibs[i].dwords, vmid);
-	if (userFenceMc != 0)
-		emit_user_fence(fRing, userFenceMc, next);
+	if (userFenceVa != 0) {
+		emit_indirect_buffer(fRing,
+			kFenceIbVa + fenceSlot * kFenceSlotDwords * 4, fenceIbDwords,
+			vmid);
+	}
 	emit_ring_fence(fRing, true);
 	ring_commit(fGpu, fRing);
 
 	_Submitted(vmid, idle);
 	sequence = next;
+	return B_OK;
+}
+
+
+status_t
+Engine::QueryConfig(GfxConfig& config, const SmuMemory*& firmware)
+{
+	RecursiveLocker locker(fLock);
+	firmware = NULL;
+
+	status_t status = _BringUp("query config");
+	if (status != B_OK)
+		return status;
+	if (!fConfig.valid)
+		return B_DEV_NOT_READY;
+
+	config = fConfig;
+	firmware = &fSmu;
 	return B_OK;
 }
 
@@ -856,7 +924,7 @@ Engine::_Start(uint32& steps)
 	}
 	steps |= kStepFirmware;
 
-	status = StartGfx(fGpu, fRing);
+	status = StartGfx(fGpu, fRing, fConfig);
 	if (status != B_OK) {
 		if (fRing.buffer.cpu == NULL || fRing.writeBack.cpu == NULL
 			|| fRing.clearState.cpu == NULL) {

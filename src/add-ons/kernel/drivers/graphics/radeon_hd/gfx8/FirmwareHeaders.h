@@ -61,6 +61,14 @@ struct gfx_firmware_header_v1_0 {
 	uint32	jt_size;					// in dwords
 };
 
+// What every header after version 1.0 of the gfx, rlc (v1.0, v2.0) and sdma
+// (v1.0) firmware starts with: the common header, then the feature version
+// (gfx_v8_0_init_microcode() and sdma_v3_0_init_microcode() read it there).
+struct firmware_header_feature {
+	struct common_firmware_header header;
+	uint32	ucode_feature_version;
+};
+
 
 }	// namespace gfx8
 
