@@ -340,6 +340,13 @@ fs_init_vnode(fs_volume* _volume, ino_t parent, ino_t nid, vnode** _vnode, bool 
 	if (ntfs_fuse_getstat(&volume->lowntfs, NULL, ni, &statbuf) != 0)
 		return errno;
 
+	if (parent == (ino_t)-1
+		&& (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) != 0) {
+		MFT_REF parentRef = ntfs_mft_get_parent_ref(ni);
+		if (parentRef != ERR_MREF(-1))
+			parent = MREF(parentRef);
+	}
+
 	node->inode = nid;
 	node->parent_inode = parent;
 	node->uid = statbuf.st_uid;
