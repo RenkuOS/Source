@@ -365,9 +365,10 @@ BNetworkCookieJar::Unflatten(type_code, const void* buffer, ssize_t size)
 		BString tempCookieLine;
 
 		int32 endOfLine = flattenedCookies.FindFirst('\n', 0);
-		if (endOfLine == -1)
+		if (endOfLine == -1) {
 			tempCookieLine = flattenedCookies;
-		else {
+			flattenedCookies.Truncate(0);
+		} else {
 			flattenedCookies.MoveInto(tempCookieLine, 0, endOfLine);
 			flattenedCookies.Remove(0, 1);
 		}

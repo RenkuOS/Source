@@ -322,6 +322,19 @@ CookieTest::PersistantTest()
 
 	cookie = _GetCookie(jar, url, "013-2");
 	CPPUNIT_ASSERT(cookie == NULL);
+
+	// A flattened jar does not need a newline after its last cookie.
+	static const char flattenedCookie[] =
+		"www.example.com\tTRUE\t/\tFALSE\t1893456000\tname\tvalue";
+	BNetworkCookieJar flattenedJar;
+	CPPUNIT_ASSERT_EQUAL(B_OK,
+		flattenedJar.Unflatten(B_ANY_TYPE, flattenedCookie,
+			sizeof(flattenedCookie) - 1));
+	BUrl flattenedUrl("http://www.example.com/", true);
+	const BNetworkCookie* flattened
+		= _GetCookie(flattenedJar, flattenedUrl, "name");
+	CPPUNIT_ASSERT(flattened != NULL);
+	CPPUNIT_ASSERT_EQUAL(BString("value"), flattened->Value());
 }
 
 
@@ -750,6 +763,12 @@ CookieTest::ExplodeTest()
 		{ "name=value\n.evil=1", "http://www.example.com/path/path",
 			{  false,   "name",  "value", "www.example.com", "/path",   false,   false,   true,   BDateTime() } },
 		{ "name=value\t.evil=1", "http://www.example.com/path/path",
+			{  false,   "name",  "value", "www.example.com", "/path",   false,   false,   true,   BDateTime() } },
+		{ "name=value; path=/\nevil", "http://www.example.com/path/path",
+			{  false,   "name",  "value", "www.example.com", "/path",   false,   false,   true,   BDateTime() } },
+		{ "name=value; path=/\revil", "http://www.example.com/path/path",
+			{  false,   "name",  "value", "www.example.com", "/path",   false,   false,   true,   BDateTime() } },
+		{ "name=value; path=/\tevil", "http://www.example.com/path/path",
 			{  false,   "name",  "value", "www.example.com", "/path",   false,   false,   true,   BDateTime() } },
 		// Valid cookie with bad form
 		{ "name=  ;  domain   =example.com  ;path=/;  secure = yup  ; blahblah ;)", "http://www.example.com/path/path",

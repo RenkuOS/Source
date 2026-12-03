@@ -249,6 +249,9 @@ BNetworkCookie::SetPath(const BString& to)
 	if (to[0] != '/' || to.Length() > 4096)
 		return B_BAD_DATA;
 
+	if (has_unsafe_cookie_character(to))
+		return B_BAD_DATA;
+
 	// Check that there aren't any "." or ".." segments in the path.
 	if (to.EndsWith("/.") || to.EndsWith("/.."))
 		return B_BAD_DATA;
@@ -473,7 +476,8 @@ BNetworkCookie::IsValid() const
 	// Control characters are not valid in cookie names or values. They are
 	// also unsafe in the tab-separated flattened cookie jar format.
 	if (has_unsafe_cookie_character(fName)
-		|| has_unsafe_cookie_character(fValue))
+		|| has_unsafe_cookie_character(fValue)
+		|| has_unsafe_cookie_character(fPath))
 		return false;
 
 	return fInitStatus == B_OK && HasName() && HasDomain();
