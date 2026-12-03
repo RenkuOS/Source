@@ -901,9 +901,14 @@ KMessage::_InitFromBuffer(bool sizeFromBuffer)
 		int32 fieldSize =  fieldHeader->headerSize;
 		if (fieldHeader->HasFixedElementSize()) {
 			// fixed element size
-			int32 dataSize = fieldHeader->elementSize
+			if (fieldHeader->elementSize < 0)
+				return B_BAD_DATA;
+			int64 dataSize = (int64)fieldHeader->elementSize
 				* fieldHeader->elementCount;
-			fieldSize = (uint8*)fieldHeader->Data() + dataSize - data;
+			if ((uint8*)fieldHeader->Data() - data + dataSize
+					> fieldHeader->fieldSize) {
+				return B_BAD_DATA;
+			}
 		} else {
 			// non-fixed element size
 			FieldValueHeader* valueHeader
@@ -915,7 +920,7 @@ KMessage::_InitFromBuffer(bool sizeFromBuffer)
 					return B_BAD_DATA;
 				uint8* value = (uint8*)valueHeader->Data();
 				remainingBytes = (uint8*)fBuffer + header->size - (uint8*)value;
-				if (remainingBytes < valueHeader->size)
+				if (valueHeader->size < 0 || remainingBytes < valueHeader->size)
 					return B_BAD_DATA;
 				fieldSize = value + valueHeader->size - data;
 				valueHeader = valueHeader->NextFieldValueHeader();
