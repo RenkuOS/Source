@@ -4509,7 +4509,17 @@ vm_try_reserve_internal(int64& pool, uint32 resource,
 			pool -= amount;
 			return B_OK;
 		}
-	} while (--retries > 0 && absoluteTimeout > system_time());
+
+		// Users wait their whole timeout: the OOM killer's victim takes
+		// longer to die than a few passes of the low resource handlers.
+		if (priority == VM_PRIORITY_USER) {
+			writeLocker.Unlock();
+			snooze_until(std::min(system_time() + 100000, absoluteTimeout),
+				B_SYSTEM_TIMEBASE);
+			writeLocker.Lock();
+		}
+	} while ((priority == VM_PRIORITY_USER || --retries > 0)
+		&& absoluteTimeout > system_time());
 
 	return B_NO_MEMORY;
 }

@@ -1071,9 +1071,12 @@ VMAnonymousCache::Fault(struct VMAddressSpace* aspace, off_t offset)
 				return B_BAD_HANDLER;
 
 			// try to commit additional memory
-			int priority = aspace == VMAddressSpace::Kernel()
-				? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER;
-			if (vm_try_reserve_memory_or_swap(B_PAGE_SIZE, priority, 0) != B_OK) {
+			// A user fault waits for the OOM killer to make room, as
+			// creating an area does.
+			const bool kernel = aspace == VMAddressSpace::Kernel();
+			int priority = kernel ? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER;
+			if (vm_try_reserve_memory_or_swap(B_PAGE_SIZE, priority,
+					kernel ? 0 : 1000000) != B_OK) {
 				dprintf("%p->VMAnonymousCache::Fault(): Failed to "
 					"reserve %d bytes of RAM.\n", this, (int)B_PAGE_SIZE);
 				return B_NO_MEMORY;
