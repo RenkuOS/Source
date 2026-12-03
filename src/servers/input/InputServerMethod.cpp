@@ -28,6 +28,7 @@
 // DEALINGS IN THE SOFTWARE.
 /*****************************************************************************/
 
+#include <Autolock.h>
 #include <InputServerMethod.h>
 #include <Menu.h>
 #include <Messenger.h>
@@ -170,6 +171,7 @@ static int32 sNextMethodCookie = 1;
 _BMethodAddOn_::_BMethodAddOn_(BInputServerMethod *method, const char *name,
 	const uchar *icon)
 	: fMethod(method),
+	fIconLock("input method icon"),
 	fVectorIcon(NULL),
 	fVectorIconSize(0),
 	fMenu(NULL),
@@ -215,19 +217,24 @@ _BMethodAddOn_::SetIcon(const uchar* icon)
 {	
 	CALLED();
 
-	if (icon != NULL)
-		memcpy(fIcon, icon, 16*16*1);
-	else
-		memset(fIcon, 0x1d, 16*16*1);
-
-	// the icon set last is the one shown
-	free(fVectorIcon);
-	fVectorIcon = NULL;
-	fVectorIconSize = 0;
-
 	BMessage msg(IS_UPDATE_ICON);
 	msg.AddInt32("cookie", fCookie);
-	msg.AddData("icon", B_RAW_TYPE, icon, 16*16*1);
+	{
+		BAutolock _(fIconLock);
+
+		if (icon != NULL)
+			memcpy(fIcon, icon, 16*16*1);
+		else
+			memset(fIcon, 0x1d, 16*16*1);
+
+		// the icon set last is the one shown
+		free(fVectorIcon);
+		fVectorIcon = NULL;
+		fVectorIconSize = 0;
+
+		msg.AddData("icon", B_RAW_TYPE, fIcon, 16*16*1);
+	}
+
 	if (((InputServer*)be_app)->MethodReplicant())
 		return ((InputServer*)be_app)->MethodReplicant()->SendMessage(&msg);
 	else
@@ -249,20 +256,25 @@ _BMethodAddOn_::SetVectorIcon(const uint8* data, size_t size)
 	} else
 		size = 0;
 
-	free(fVectorIcon);
-	fVectorIcon = copy;
-	fVectorIconSize = size;
+	BMessage msg(IS_UPDATE_ICON);
+	msg.AddInt32("cookie", fCookie);
+	{
+		BAutolock _(fIconLock);
+
+		free(fVectorIcon);
+		fVectorIcon = copy;
+		fVectorIconSize = size;
+
+		msg.AddData("icon", B_RAW_TYPE, fIcon, sizeof(fIcon));
+		if (fVectorIcon != NULL) {
+			msg.AddData("vector icon", B_VECTOR_ICON_TYPE, fVectorIcon,
+				fVectorIconSize);
+		}
+	}
 
 	if (((InputServer*)be_app)->MethodReplicant() == NULL)
 		return B_OK;
 
-	BMessage msg(IS_UPDATE_ICON);
-	msg.AddInt32("cookie", fCookie);
-	msg.AddData("icon", B_RAW_TYPE, fIcon, sizeof(fIcon));
-	if (fVectorIcon != NULL) {
-		msg.AddData("vector icon", B_VECTOR_ICON_TYPE, fVectorIcon,
-			fVectorIconSize);
-	}
 	return ((InputServer*)be_app)->MethodReplicant()->SendMessage(&msg);
 }
 
@@ -312,10 +324,14 @@ _BMethodAddOn_::AddMethod()
 	BMessage msg(IS_ADD_METHOD);
 	msg.AddInt32("cookie", fCookie);
 	msg.AddString("name", fName);
-	msg.AddData("icon", B_RAW_TYPE, fIcon, 16*16*1);
-	if (fVectorIcon != NULL) {
-		msg.AddData("vector icon", B_VECTOR_ICON_TYPE, fVectorIcon,
-			fVectorIconSize);
+	{
+		BAutolock _(fIconLock);
+
+		msg.AddData("icon", B_RAW_TYPE, fIcon, 16*16*1);
+		if (fVectorIcon != NULL) {
+			msg.AddData("vector icon", B_VECTOR_ICON_TYPE, fVectorIcon,
+				fVectorIconSize);
+		}
 	}
 	BMessage menuMsg;
 	if (fMenu != NULL)
