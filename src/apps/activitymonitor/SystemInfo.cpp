@@ -6,6 +6,8 @@
 
 #include "SystemInfo.h"
 
+#include <math.h>
+
 #include <NetworkInterface.h>
 #include <NetworkRoster.h>
 
@@ -21,7 +23,8 @@ SystemInfo::SystemInfo(SystemInfoHandler* handler)
 	fClipboardTextSize(0),
 	fMediaNodes(0),
 	fMediaConnections(0),
-	fMediaBuffers(0)
+	fMediaBuffers(0),
+	fHandler(handler)
 {
 	get_system_info(&fSystemInfo);
 	fCPUInfos = new cpu_info[fSystemInfo.cpu_count];
@@ -34,8 +37,6 @@ SystemInfo::SystemInfo(SystemInfoHandler* handler)
 		fMediaNodes = handler->MediaNodes();
 		fMediaConnections = handler->MediaConnections();
 		fMediaBuffers = handler->MediaBuffers();
-		fTemperature = handler->Temperature();
-		fThermalZone = handler->ThermalZone();
 	}
 }
 
@@ -245,3 +246,13 @@ SystemInfo::MediaBuffers() const
 }
 
 
+/*!	Reads the temperature of a thermal sensor, in °C. The sensors are only
+	read when asked for, as reading them can take some time.
+*/
+float
+SystemInfo::Temperature(int32 sensor) const
+{
+	if (fHandler == NULL)
+		return std::nanf("");
+	return fHandler->Temperature(sensor);
+}
