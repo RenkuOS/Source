@@ -389,8 +389,6 @@ HttpProtocolTest::HttpParserFramingTest()
 		"HTTP/1.1 200 OK\r\nContent-Length: 1x\r\n\r\nx");
 	assert_parser_rejects_fields(
 		"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 1\r\n\r\nx");
-	assert_parser_rejects_fields(
-		"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\n1\r\nx\r\n0\r\n\r\n");
 
 	// A status line without a status code must be rejected.
 	{
@@ -424,11 +422,13 @@ HttpProtocolTest::HttpParserFramingTest()
 		}
 	}
 
-	// Valid mixed-case chunked coding and a chunk extension remain accepted.
+	// Valid mixed-case chunked coding remains accepted. Content-Length is
+	// ignored when chunked framing is present, and whitespace before a chunk
+	// extension is part of the chunk-size grammar.
 	{
 		HttpBuffer buffer;
 		buffer << std::string_view(
-			"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n1;test=yes\r\nx\r\n0\r\n\r\n");
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\nContent-Length: 99\r\n\r\n1 ;test=yes\r\nx\r\n0\r\n\r\n");
 		HttpParser parser;
 		BHttpStatus status;
 		CPPUNIT_ASSERT(parser.ParseStatus(buffer, status));
@@ -842,8 +842,6 @@ HttpIntegrationTest::MalformedFramingTest()
 	assert_malformed_response_rejected(
 		fSession, fTestServer.BaseUrl(), "/malformed/transfer-encoding-unsupported");
 	assert_malformed_response_rejected(
-		fSession, fTestServer.BaseUrl(), "/malformed/te-content-length-conflict");
-	assert_malformed_response_rejected(
 		fSession, fTestServer.BaseUrl(), "/malformed/status-line-no-space");
 	assert_malformed_response_rejected(
 		fSession, fTestServer.BaseUrl(), "/malformed/decompression-bomb");
@@ -853,6 +851,14 @@ HttpIntegrationTest::MalformedFramingTest()
 	auto result = fSession.Execute(std::move(request));
 	CPPUNIT_ASSERT(result.Body().text.has_value());
 	CPPUNIT_ASSERT_EQUAL(std::string_view("x"), result.Body().text.value().String());
+
+	auto chunkedContentLengthRequest = BHttpRequest(
+		BUrl(fTestServer.BaseUrl(), BString("/valid/chunked-with-content-length")));
+	auto chunkedContentLengthResult
+		= fSession.Execute(std::move(chunkedContentLengthRequest));
+	CPPUNIT_ASSERT(chunkedContentLengthResult.Body().text.has_value());
+	CPPUNIT_ASSERT_EQUAL(std::string_view("x"),
+		chunkedContentLengthResult.Body().text.value().String());
 }
 
 

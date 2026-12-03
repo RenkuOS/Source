@@ -78,6 +78,8 @@ parse_chunk_size(const std::string& string, off_t& result)
 {
 	size_t end = string.find(';');
 	std::string digits = string.substr(0, end);
+	while (!digits.empty() && (digits.back() == ' ' || digits.back() == '\t'))
+		digits.pop_back();
 	if (digits.empty())
 		return false;
 
@@ -230,12 +232,12 @@ HttpParser::ParseFields(HttpBuffer& buffer, BHttpFields& fields)
 	} else if (auto header = fields.FindField("Transfer-Encoding"sv);
 			   header != fields.end()) {
 		// [3] If there is a Transfer-Encoding heading set to 'chunked'.
-		// Do not silently fall back to Content-Length for unsupported or
-		// conflicting framing metadata: that can desynchronize the message
-		// boundary from what the peer or an intermediary used.
+		// Reject repeated or unsupported transfer codings because those can
+		// desynchronize the message boundary. A Content-Length field sent
+		// alongside chunked coding is ignored as RFC 9112 section 6.3 requires;
+		// the chunked framing alone determines the body boundary.
 		if (fields.CountFields("Transfer-Encoding"sv) != 1
-			|| !is_chunked_transfer_encoding(std::string(header->Value()))
-			|| fields.CountFields("Content-Length"sv) != 0) {
+			|| !is_chunked_transfer_encoding(std::string(header->Value()))) {
 			throw BNetworkRequestError(__PRETTY_FUNCTION__,
 				BNetworkRequestError::ProtocolError,
 				"Unsupported or conflicting Transfer-Encoding fields");
@@ -638,6 +640,8 @@ private:
 	size_t fBytesWritten = 0;
 	size_t fTotalBytesWritten = 0;
 };
+
+HttpBodyDecompression::~HttpBodyDecompression() = default;
 
 
 /*!

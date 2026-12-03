@@ -236,12 +236,12 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                 b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n0\r\n\r\n',
             '/malformed/transfer-encoding-unsupported':
                 b'HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 1\r\n\r\nx',
-            '/malformed/te-content-length-conflict':
-                b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\n1\r\nx\r\n0\r\n\r\n',
+            '/valid/chunked-with-content-length':
+                b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 99\r\n\r\n1\r\nx\r\n0\r\n\r\n',
             '/malformed/status-line-no-space':
                 b'HTTP/1.1\r\n\r\n',
             '/malformed/valid-chunked':
-                b'HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n1;test=yes\r\nx\r\n0\r\n\r\n',
+                b'HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n1 ;test=yes\r\nx\r\n0\r\n\r\n',
         }
 
         response = responses.get(self.path)
