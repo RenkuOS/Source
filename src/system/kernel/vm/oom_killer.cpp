@@ -32,6 +32,7 @@
 #include <team.h>
 #include <util/AutoLock.h>
 #include <vm/vm.h>
+#include <vm/vm_page.h>
 #include <vm/vm_priv.h>
 #include <vm/VMAddressSpace.h>
 
@@ -39,6 +40,11 @@
 // Below this, users are as good as out of memory: one more large
 // allocation fails.
 static const off_t kKillLimit = 4 * VM_MEMORY_RESERVE_USER;
+
+// A thread that waits this long for a page means nothing frees pages
+// anymore, whatever the memory figure says: what fills RAM can't be paged
+// out (no swap, swap failing, zram refusing pages that don't compress).
+static const bigtime_t kPageStallLimit = 10000000;
 
 // Seen in QEMU: the free memory figure can still count a dead victim's
 // memory a moment after its address space is gone.
@@ -48,6 +54,8 @@ static const bigtime_t kSettleTime = 2000000;
 static const bigtime_t kVictimDeadline = 10000000;
 
 static team_id sLastVictim = -1;
+static bigtime_t sReclaimUntil = 0;
+	// until when teams waiting for memory may expect the victim's back
 static team_id sGivenUpVictim = -1;
 static bigtime_t sVictimDeadline = 0;
 static bigtime_t sSettledTime = 0;
@@ -219,19 +227,22 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 /*level*/)
 			if (victim->state < TEAM_STATE_SHUTDOWN)
 				kill_team(sLastVictim);
 			victim->ReleaseReference();
+			vm_page_hurry_team_waiters(sLastVictim);
 		} else if (VMAddressSpace* space = VMAddressSpace::Get(sLastVictim)) {
 			alive = true;
 			space->Put();
 		}
 
 		if (!alive) {
-			sLastVictim = -1;
 			sSettledTime = system_time() + kSettleTime;
+			atomic_set64(&sReclaimUntil, sSettledTime);
+			atomic_set(&sLastVictim, -1);
 		} else if (system_time() > sVictimDeadline) {
 			dprintf("oom_killer: team %" B_PRId32 " doesn't die, giving up on "
 				"it\n", sLastVictim);
 			sGivenUpVictim = sLastVictim;
-			sLastVictim = -1;
+			atomic_set64(&sReclaimUntil, 0);
+			atomic_set(&sLastVictim, -1);
 		} else
 			return;
 	}
@@ -239,8 +250,11 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 /*level*/)
 	// Not counting what blocked reservations ask for: one request that can
 	// never be met must not cost another team its life.
 	const off_t available = vm_available_memory();
-	if (available >= kKillLimit || system_time() < sSettledTime)
+	const bigtime_t pageStall = vm_page_longest_reservation_wait();
+	if ((available >= kKillLimit && pageStall < kPageStallLimit)
+		|| system_time() < sSettledTime) {
 		return;
+	}
 
 	// shortcut: counts only the cache each area maps, so memory shared with
 	// a fork() parent counts for nobody; good enough to find a hog.
@@ -269,15 +283,36 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 /*level*/)
 	if (victimID < 0)
 		return;
 
+	if (pageStall >= kPageStallLimit) {
+		dprintf("oom_killer: a thread has waited %" B_PRId64 " s for a page\n",
+			pageStall / 1000000);
+	}
 	dprintf("oom_killer: %" B_PRIdOFF " KiB left, killing team %" B_PRId32
 		" (%s), which holds %" B_PRIdOFF " KiB\n", available / 1024, victimID,
 		victimArgs, victimMemory / 1024);
 
 	if (kill_team(victimID) == B_OK) {
-		sLastVictim = victimID;
 		sVictimDeadline = system_time() + kVictimDeadline;
+		atomic_set64(&sReclaimUntil, sVictimDeadline);
+		atomic_set(&sLastVictim, victimID);
+		vm_page_hurry_team_waiters(victimID);
 		notify_killed(victimID, victimMemory, victimArgs);
 	}
+}
+
+
+/*!	Until when a request of \a team for memory may wait for the memory of
+	the team being killed to come back; 0 when there is nothing to wait for.
+	The victim itself never waits: it is to die.
+*/
+bigtime_t
+oom_killer_reclaim_deadline(team_id team)
+{
+	const team_id victim = atomic_get(&sLastVictim);
+	const bigtime_t until = atomic_get64(&sReclaimUntil);
+	if (team == victim || until <= system_time())
+		return 0;
+	return until;
 }
 
 
@@ -327,6 +362,7 @@ oom_killer_init(void)
 	}
 
 	// Lowest priority: the caches are emptied before anyone is killed.
-	register_low_resource_handler(&oom_killer, NULL, B_KERNEL_RESOURCE_MEMORY,
+	register_low_resource_handler(&oom_killer, NULL,
+		B_KERNEL_RESOURCE_MEMORY | B_KERNEL_RESOURCE_PAGES,
 		INT32_MIN);
 }

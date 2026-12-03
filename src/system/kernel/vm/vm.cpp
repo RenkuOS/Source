@@ -1745,8 +1745,13 @@ vm_create_anonymous_area(team_id team, const char *name, addr_t size,
 				status = B_WOULD_BLOCK;
 				goto err0;
 			}
-		} else
-			vm_page_reserve_pages(&reservation, reservedPages, priority);
+		} else if (!vm_page_reserve_pages_killable(&reservation,
+				reservedPages, priority)) {
+			// killed while waiting
+			reservedPages = 0;
+			status = B_INTERRUPTED;
+			goto err0;
+		}
 	}
 
 	if (wiring == B_CONTIGUOUS) {
@@ -4539,6 +4544,17 @@ vm_try_reserve_internal(int64& pool, uint32 resource,
 
 	if (absoluteTimeout <= system_time())
 		return B_NO_MEMORY;
+
+	// A user request that may wait at all waits for the memory of a team the
+	// OOM killer is killing, however long that takes.
+	// At most ten seconds more, since a page fault waits with locks held.
+	if (priority == VM_PRIORITY_USER) {
+		const bigtime_t reclaim = std::min(
+			oom_killer_reclaim_deadline(team_get_current_team_id()),
+			system_time() + 10000000);
+		if (reclaim > absoluteTimeout)
+			absoluteTimeout = reclaim;
+	}
 
 	// loop until we're out of retries or the timeout occurs
 	int32 retries = 3;

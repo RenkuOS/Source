@@ -14,6 +14,9 @@
 	servers directory ("/boot/system/servers/../../.."), which must not
 	pass for a server. With "bitmaps" it takes the memory as BBitmaps,
 	which app_server keeps for it, so the killer must blame the client.
+	With "wired" it locks the memory in RAM: with swap, the memory figure
+	stays high while nothing can free pages, so the killer must notice the
+	threads that wait for pages.
 
 	Run it on a test machine only: it drives the whole system out of memory.
 */
@@ -35,7 +38,8 @@
 
 
 static const size_t kChunk = 1024 * 1024;
-static const bigtime_t kTimeout = 120000000;
+// Filling RAM and swap takes time.
+static const bigtime_t kTimeout = 300000000;
 
 
 static void
@@ -78,18 +82,39 @@ hog_bitmaps()
 }
 
 
+static void
+hog_wired()
+{
+	size_t total = 0;
+	while (true) {
+		void* address;
+		if (create_area("oom wired hog", &address, B_ANY_ADDRESS, kChunk,
+				B_FULL_LOCK, B_READ_AREA | B_WRITE_AREA) < 0) {
+			snooze(10000);
+			continue;
+		}
+		total += kChunk;
+		if (total % (64 * kChunk) == 0)
+			printf("hog: %zu MiB wired\n", total / kChunk);
+	}
+}
+
+
 int
 main(int argc, char** argv)
 {
 	if (argc == 3 && strcmp(argv[1], "--hog") == 0) {
 		if (strcmp(argv[2], "bitmaps") == 0)
 			hog_bitmaps();
+		if (strcmp(argv[2], "wired") == 0)
+			hog_wired();
 		hog_memory();
 	}
 
 	const char* mode = argc > 1 ? argv[1] : "memory";
-	if (strcmp(mode, "memory") != 0 && strcmp(mode, "bitmaps") != 0) {
-		fprintf(stderr, "usage: %s [memory|bitmaps]\n", argv[0]);
+	if (strcmp(mode, "memory") != 0 && strcmp(mode, "bitmaps") != 0
+		&& strcmp(mode, "wired") != 0) {
+		fprintf(stderr, "usage: %s [memory|bitmaps|wired]\n", argv[0]);
 		return 2;
 	}
 
@@ -123,6 +148,11 @@ main(int argc, char** argv)
 	}
 
 	if (result == 0) {
+		// What the hog's threads wait for, to tell why it doesn't die.
+		char command[64];
+		snprintf(command, sizeof(command), "ps -a %d", (int)child);
+		fflush(stdout);
+		system(command);
 		kill(child, SIGKILL);
 		waitpid(child, &status, 0);
 		printf("FAIL: the %s hog was still alive after %d s\n", mode,
