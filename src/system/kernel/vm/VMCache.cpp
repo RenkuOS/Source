@@ -1034,7 +1034,10 @@ VMCache::RemoveArea(VMArea* area)
 
 	AutoLocker<VMCache> locker(this);
 
+	// vm_count_committed_memory() walks the list holding just this lock.
+	rw_lock_write_lock(&sAreaCacheLock);
 	areas.Remove(area);
+	rw_lock_write_unlock(&sAreaCacheLock);
 }
 
 

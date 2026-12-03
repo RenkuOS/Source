@@ -247,7 +247,7 @@ static const size_t kMemoryReserveForPriority[] = {
 static ObjectCache** sPageMappingsObjectCaches;
 static uint32 sPageMappingsMask;
 
-static rw_lock sAreaCacheLock = RW_LOCK_INITIALIZER("area->cache");
+rw_lock sAreaCacheLock = RW_LOCK_INITIALIZER("area->cache");
 
 static rw_spinlock sAvailableMemoryLock = B_RW_SPINLOCK_INITIALIZER;
 static int64 sAvailableMemory;
@@ -2475,6 +2475,55 @@ vm_area_get_locked_cache(VMArea* area)
 		// the cache changed in the meantime
 		cache->Unlock();
 	}
+}
+
+
+/*!	Tells \a count about the memory every RAM cache that areas map
+	directly has committed: once with the team of its oldest area (its
+	owner, which may be the kernel) and \a cloner -1, then once for every
+	other team with an area of it. Only takes locks that are never held
+	while waiting for memory, so it can be used when memory runs out.
+	\a count must not block.
+*/
+void
+vm_count_committed_memory(void (*count)(team_id owner, team_id cloner,
+	off_t committed, void* data), void* data)
+{
+	VMAreas::ReadLock();
+	rw_lock_read_lock(&sAreaCacheLock);
+
+	VMAreasTree::Iterator it = VMAreas::GetIterator();
+	while (VMArea* area = it.Next()) {
+		// New areas go to the head of the cache's area list.
+		VMCache* cache = area->cache;
+		if (cache->type != CACHE_TYPE_RAM || cache->areas.Last() != area)
+			continue;
+
+		const team_id owner = area->address_space->ID();
+		const off_t committed = cache->Commitment();
+		count(owner, -1, committed, data);
+
+		// Areas leave the list with sAreaCacheLock held for writing.
+		// shortcut: teams past the first few that share a cache aren't told.
+		team_id seen[8];
+		int32 seenCount = 0;
+		for (VMArea* clone = cache->areas.First(); clone != area;
+				clone = cache->areas.GetNext(clone)) {
+			const team_id team = clone->address_space->ID();
+			bool known = team == owner;
+			for (int32 i = 0; i < seenCount && !known; i++)
+				known = seen[i] == team;
+			if (known)
+				continue;
+			if (seenCount == B_COUNT_OF(seen))
+				break;
+			seen[seenCount++] = team;
+			count(owner, team, committed, data);
+		}
+	}
+
+	rw_lock_read_unlock(&sAreaCacheLock);
+	VMAreas::ReadUnlock();
 }
 
 
