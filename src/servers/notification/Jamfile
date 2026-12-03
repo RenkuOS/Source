@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src servers notification ;
 
-UsePrivateHeaders app notification ;
+UsePrivateHeaders app notification system ;
 
 Application notification_server :
 	AppGroupView.cpp
