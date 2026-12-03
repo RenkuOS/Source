@@ -1630,25 +1630,30 @@ va_map(radeon_client* client, void* buffer, size_t length)
 		// B_BUSY if it doesn't finish), release it, and check everything
 		// again, since waiting drops the lock.
 		int32 zombie = find_zombie_range(client, request.va, request.size);
-		if (zombie < 0)
-			break;
-		status = wait_for_sequence(client, client->zombies[zombie].sequence);
-		if (status == B_OK)
-			status = reap_zombies(client);
-		if (status != B_OK) {
-			mutex_unlock(&client->lock);
-			return B_BUSY;
+		if (zombie >= 0) {
+			status = wait_for_sequence(client,
+				client->zombies[zombie].sequence);
+			if (status == B_OK)
+				status = reap_zombies(client);
+			if (status != B_OK) {
+				mutex_unlock(&client->lock);
+				return B_BUSY;
+			}
+			continue;
 		}
+
+		// Dying ranges count against the limit until released: wait for the
+		// oldest before refusing, and check everything again, since waiting
+		// drops the lock.
+		if (client->mappingCount + client->zombieRanges >= kMaxMappings
+			&& client->zombieRanges > 0
+			&& wait_for_sequence(client, oldest_range_zombie(client)) == B_OK
+			&& reap_zombies(client) == B_OK) {
+			continue;
+		}
+		break;
 	}
 
-	// Dying ranges count against the limit until released: wait for them
-	// (oldest first) before refusing.
-	while (client->mappingCount + client->zombieRanges >= kMaxMappings
-		&& client->zombieRanges > 0) {
-		if (wait_for_sequence(client, oldest_range_zombie(client)) != B_OK
-			|| reap_zombies(client) != B_OK)
-			break;
-	}
 	if (client->mappingCount + client->zombieRanges >= kMaxMappings)
 		status = B_NO_MEMORY;
 	else {
