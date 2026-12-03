@@ -2442,6 +2442,12 @@ debug_nub_thread(void *)
 				area_info areaInfo;
 				if (result == B_OK)
 					result = get_area_info(sampleArea, &areaInfo);
+				// The samples are written from the timer interrupt: only take
+				// an area of the debugger team, as the profiler makes it.
+				if (result == B_OK && areaInfo.team
+						!= nubThread->team->debug_info.debugger_team) {
+					result = B_BAD_VALUE;
+				}
 
 				area_id clonedSampleArea = -1;
 				void* samples = NULL;
