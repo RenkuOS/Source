@@ -14,7 +14,12 @@
 // their latency, no interrupt storm when idle, and two waiters at once.
 // With --vm, it runs the kernel's GPU virtual memory self-test: writes
 // through a page table in VMID 1, and a fault that must not stall the GPU,
-// repeated with interrupt fences in between.
+// repeated with interrupt fences in between. With --bo, it tests buffer
+// objects and the client's own GPU address space: creating, CPU mapping
+// and GPU mapping BOs, the kernel's GPU copy between them, a second
+// client's isolation, how fast the CPU reads and writes VRAM and GTT BOs,
+// that GTT is coherent with the GPU's writes, and that a dead team's BOs
+// and address space are freed.
 // Exits with 0 only if every check passed.
 //
 // The tests that need the render node's debug ioctls are
@@ -27,7 +32,9 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
@@ -78,7 +85,7 @@ static void
 Log(const char* format, ...) __attribute__((format(printf, 1, 2)));
 
 
-// --vm: each step is written to disk before the next starts, so the last
+// --vm, --bo: each step is written to disk before the next starts, so the last
 // line on the stick after a crash names the step that crashed.
 static bool sSyncSteps = false;
 
@@ -1282,6 +1289,1467 @@ test_vm()
 }
 
 
+//	#pragma mark - --bo
+
+
+static const uint64 kBoVaSlot = 2 * kMegabyte;
+	// the test maps at most one BO (and a guard page) per 2 MB slot
+static const int32 kBoVaSlots = 32;
+static const uint32 kBoUnknownHandle = 0x7fffffff;
+static const uint32 kBoPoison = 0xdeadbeef;
+	// what a destination holds before a copy: "untouched" in a failure
+static const uint32 kBoFirstVmid = 2;
+static const uint32 kBoLastVmid = 15;
+static const int kBoRepeats = 20;
+static const uint32 kBoIrqFences = 100;
+static const status_t kAnyError = 1;
+	// copy_refused(): any error will do, the header names none
+static const uint32 kVaReadWrite = RADEON_GPU_VA_READ | RADEON_GPU_VA_WRITE;
+
+
+struct Bo {
+	uint32	handle;		// 0: none
+	uint32	domain;
+	uint64	size;		// allocated size
+	area_id	area;		// BO_MAP_CPU's area, or -1
+	uint32*	cpu;		// where it is mapped, or NULL
+};
+
+// What the child of the --bo team-death test reports through its pipe.
+struct BoChildReport {
+	status_t				status;
+	uint32					vmid;
+	uint32					vmidsFree;
+	radeon_gpu_debug_stats	stats;
+};
+
+
+static uint64 sVaBase;
+static int sCopies;
+static uint64 sCopyMinLatency = ~0ULL;
+static uint64 sCopyMaxLatency = 0;
+
+
+static inline uint64
+va_slot(int32 slot)
+{
+	return sVaBase + slot * kBoVaSlot;
+}
+
+
+static const char*
+domain_name(uint32 domain)
+{
+	return domain == RADEON_GPU_DOMAIN_VRAM ? "VRAM"
+		: domain == RADEON_GPU_DOMAIN_GTT ? "GTT" : "?";
+}
+
+
+static inline uint32
+pattern(uint32 seed, uint32 index)
+{
+	return (index * 2654435761U) ^ (seed * 0x01000193U) ^ (seed << 28);
+}
+
+
+// The address spaces still free, or ~0 if GET_INFO failed.
+static uint32
+vmids_free(int fd)
+{
+	radeon_gpu_info info;
+	memset(&info, 0, sizeof(info));
+	status_t status = gpu_ioctl(fd, RADEON_GPU_GET_INFO, &info, sizeof(info));
+	Check(status == B_OK, false, "GET_INFO: %s", strerror(status));
+	return status == B_OK ? info.vmids_free : ~0U;
+}
+
+
+// Polls until vmids_free() is "expected", for at most 3 s (a client's
+// address space may be released a little after its team is gone).
+static uint32
+wait_vmids_free(int fd, uint32 expected, bigtime_t& waited)
+{
+	bigtime_t start = system_time();
+	uint32 vmids;
+	while ((vmids = vmids_free(fd)) != expected && vmids != ~0U
+		&& system_time() - start < 3000000) {
+		snooze(10000);
+	}
+	waited = system_time() - start;
+	return vmids;
+}
+
+
+static status_t
+bo_create_raw(int fd, uint64 size, uint64 alignment, uint32 domain,
+	uint32 flags, radeon_gpu_bo_create& request)
+{
+	memset(&request, 0, sizeof(request));
+	request.size = size;
+	request.alignment = alignment;
+	request.domain = domain;
+	request.flags = flags;
+	return gpu_ioctl(fd, RADEON_GPU_BO_CREATE, &request, sizeof(request));
+}
+
+
+static status_t
+bo_free_raw(int fd, uint32 handle)
+{
+	radeon_gpu_bo_free request = { handle };
+	return gpu_ioctl(fd, RADEON_GPU_BO_FREE, &request, sizeof(request));
+}
+
+
+// Creates a BO and checks the result; logs only failures.
+static bool
+bo_create(int fd, uint64 size, uint64 alignment, uint32 domain, Bo& bo,
+	const char* what)
+{
+	memset(&bo, 0, sizeof(bo));
+	bo.area = -1;
+
+	radeon_gpu_bo_create request;
+	status_t status = bo_create_raw(fd, size, alignment, domain, 0, request);
+	if (!Check(status == B_OK, false, "%s: BO_CREATE %s, %" B_PRIu64
+			" bytes, alignment %" B_PRIu64 " KB: %s", what,
+			domain_name(domain), size, alignment / kKilobyte,
+			strerror(status))) {
+		return false;
+	}
+	Check(request.handle != 0, false, "%s: BO_CREATE returned handle 0",
+		what);
+	Check(request.allocated_size == round_up(size, kPageSize), false,
+		"%s: BO_CREATE of %" B_PRIu64 " bytes allocated %" B_PRIu64
+		", expected %" B_PRIu64, what, size, request.allocated_size,
+		round_up(size, kPageSize));
+
+	bo.handle = request.handle;
+	bo.domain = domain;
+	bo.size = request.allocated_size;
+	return true;
+}
+
+
+// Frees the BO and checks that its CPU mapping went with it.
+static void
+bo_free(int fd, Bo& bo, const char* what)
+{
+	if (bo.handle == 0)
+		return;
+	status_t status = bo_free_raw(fd, bo.handle);
+	Check(status == B_OK, false, "%s: BO_FREE handle %" B_PRIu32 ": %s",
+		what, bo.handle, strerror(status));
+	if (status == B_OK && bo.area >= 0) {
+		area_info info;
+		Check(get_area_info(bo.area, &info) != B_OK, true, "%s: area %"
+			B_PRId32 " of BO_MAP_CPU is gone after BO_FREE", what, bo.area);
+	}
+	bo.handle = 0;
+	bo.area = -1;
+	bo.cpu = NULL;
+}
+
+
+static status_t
+bo_map_cpu_raw(int fd, uint32 handle, radeon_gpu_bo_map_cpu& request)
+{
+	memset(&request, 0, sizeof(request));
+	request.handle = handle;
+	return gpu_ioctl(fd, RADEON_GPU_BO_MAP_CPU, &request, sizeof(request));
+}
+
+
+// Maps the BO into this team and checks the area; logs only failures.
+static bool
+bo_map_cpu(int fd, Bo& bo, const char* what)
+{
+	radeon_gpu_bo_map_cpu request;
+	status_t status = bo_map_cpu_raw(fd, bo.handle, request);
+	if (!Check(status == B_OK, false, "%s: BO_MAP_CPU of the %" B_PRIu64
+			" KB %s BO: %s", what, bo.size / kKilobyte, domain_name(bo.domain),
+			strerror(status))) {
+		return false;
+	}
+
+	area_info info;
+	memset(&info, 0, sizeof(info));
+	status_t areaStatus = get_area_info(request.area, &info);
+	if (!Check(areaStatus == B_OK && info.team == getpid()
+			&& (addr_t)info.address == request.address
+			&& info.size >= bo.size && request.size == bo.size
+			&& (info.protection & (B_READ_AREA | B_WRITE_AREA))
+				== (B_READ_AREA | B_WRITE_AREA), false,
+			"%s: BO_MAP_CPU area %" B_PRId32 " (%s): team %" B_PRId32
+			" (ours %" B_PRId32 "), address %p (returned %#" B_PRIx64 "), "
+			"area size %" B_PRIu64 ", returned size %" B_PRIu64 " (BO %"
+			B_PRIu64 "), protection %#" B_PRIx32, what, request.area,
+			strerror(areaStatus), info.team, (team_id)getpid(), info.address,
+			request.address, (uint64)info.size, request.size, bo.size,
+			info.protection)) {
+		return false;
+	}
+
+	bo.area = request.area;
+	bo.cpu = (uint32*)(addr_t)request.address;
+	return true;
+}
+
+
+static status_t
+va_map(int fd, uint32 handle, uint32 flags, uint64 va, uint64 offset,
+	uint64 size)
+{
+	radeon_gpu_va_map request;
+	memset(&request, 0, sizeof(request));
+	request.handle = handle;
+	request.flags = flags;
+	request.va = va;
+	request.offset = offset;
+	request.size = size;
+	return gpu_ioctl(fd, RADEON_GPU_VA_MAP, &request, sizeof(request));
+}
+
+
+static status_t
+va_unmap(int fd, uint64 va, uint64 size)
+{
+	radeon_gpu_va_unmap request;
+	memset(&request, 0, sizeof(request));
+	request.va = va;
+	request.size = size;
+	return gpu_ioctl(fd, RADEON_GPU_VA_UNMAP, &request, sizeof(request));
+}
+
+
+// Runs RADEON_GPU_DEBUG_COPY_TEST. Returns the ioctl's status, or the
+// request's if the ioctl went through.
+static status_t
+copy_test(int fd, uint64 src, uint64 dst, uint64 size,
+	radeon_gpu_debug_copy_test& request)
+{
+	memset(&request, 0, sizeof(request));
+	request.src = src;
+	request.dst = dst;
+	request.size = size;
+	status_t status = gpu_ioctl(fd, RADEON_GPU_DEBUG_COPY_TEST, &request,
+		sizeof(request));
+	if (status == B_OK)
+		status = request.status;
+	return status;
+}
+
+
+static void
+poison(const Bo& bo, uint64 offset, uint64 size)
+{
+	for (uint64 i = offset / 4; i < (offset + size) / 4; i++)
+		bo.cpu[i] = kBoPoison;
+}
+
+
+// Counts the dwords of [offset, offset + size) of the BO that are no
+// longer poison.
+static uint32
+not_poison(const Bo& bo, uint64 offset, uint64 size)
+{
+	uint32 count = 0;
+	for (uint64 i = offset / 4; i < (offset + size) / 4; i++) {
+		if (bo.cpu[i] != kBoPoison)
+			count++;
+	}
+	return count;
+}
+
+
+// Fills [srcOffset, srcOffset + size) of src with a pattern through the
+// CPU, poisons dst (and the page after the copy, if dst has one), has the
+// GPU copy srcVa to dstVa (which must map src at srcOffset and dst at 0),
+// and checks every dword on the CPU. "vmid" is the client's VMID: if 0, it
+// is set from this copy, else checked against it.
+static bool
+copy_check(int fd, const Bo& src, uint64 srcOffset, uint64 srcVa,
+	const Bo& dst, uint64 dstVa, uint64 size, uint32 seed, uint32& vmid,
+	bool verbose, const char* what)
+{
+	uint32 count = size / 4;
+	uint32* in = src.cpu + srcOffset / 4;
+	for (uint32 i = 0; i < count; i++)
+		in[i] = pattern(seed, i);
+	uint64 guard = dst.size >= size + kPageSize ? kPageSize : 0;
+	poison(dst, 0, size + guard);
+	__sync_synchronize();
+		// drains the write-combining buffers of VRAM mappings
+
+	radeon_gpu_debug_copy_test request;
+	status_t status = copy_test(fd, srcVa, dstVa, size, request);
+	if (!Check(status == B_OK, true, "%s: COPY_TEST %#" B_PRIx64 " -> %#"
+			B_PRIx64 ", %" B_PRIu64 " KB: %s (latency %" B_PRIu64 " us, vmid %"
+			B_PRIu32 ")", what, srcVa, dstVa, size / kKilobyte,
+			strerror(status), request.latency_us, request.vmid)) {
+		return false;
+	}
+
+	uint32 wrong = 0;
+	uint32 first = 0;
+	for (uint32 i = 0; i < count; i++) {
+		if (dst.cpu[i] != pattern(seed, i) && wrong++ == 0)
+			first = i;
+	}
+	uint32 pastEnd = not_poison(dst, size, guard);
+
+	char detail[160] = "";
+	if (wrong > 0) {
+		snprintf(detail, sizeof(detail), " (first at byte %#" B_PRIx32 ": %#"
+			B_PRIx32 ", expected %#" B_PRIx32 "%s)", first * 4,
+			dst.cpu[first], pattern(seed, first),
+			dst.cpu[first] == kBoPoison ? ", not written" : "");
+	}
+
+	if (vmid == 0) {
+		vmid = request.vmid;
+		Check(vmid >= kBoFirstVmid && vmid <= kBoLastVmid, true, "%s: the "
+			"client's vmid is %" B_PRIu32 " (%" B_PRIu32 "..%" B_PRIu32
+			" expected)", what, vmid, kBoFirstVmid, kBoLastVmid);
+	}
+
+	sCopies++;
+	if (request.latency_us < sCopyMinLatency)
+		sCopyMinLatency = request.latency_us;
+	if (request.latency_us > sCopyMaxLatency)
+		sCopyMaxLatency = request.latency_us;
+
+	return Check(wrong == 0 && pastEnd == 0 && request.vmid == vmid, verbose,
+		"%s: %" B_PRIu64 " KB %s -> %s in %" B_PRIu64 " us, vmid %" B_PRIu32
+		" (client's %" B_PRIu32 "): %" B_PRIu32 " of %" B_PRIu32 " dwords "
+		"wrong%s, %" B_PRIu32 " written past the end", what,
+		size / kKilobyte, domain_name(src.domain), domain_name(dst.domain),
+		request.latency_us, request.vmid, vmid, wrong, count, detail,
+		pastEnd);
+}
+
+
+// Checks that a copy fails with "expected" (or any error, for kAnyError)
+// and does not write [dstOffset, ...) of dst, if given.
+static void
+copy_refused(int fd, uint64 srcVa, uint64 dstVa, uint64 size,
+	status_t expected, const Bo* dst, uint64 dstOffset, const char* what)
+{
+	uint64 watched = 0;
+	if (dst != NULL) {
+		watched = size > kPageSize ? size : kPageSize;
+		if (watched > dst->size - dstOffset)
+			watched = dst->size - dstOffset;
+		poison(*dst, dstOffset, watched);
+	}
+
+	radeon_gpu_debug_copy_test request;
+	status_t status = copy_test(fd, srcVa, dstVa, size, request);
+	uint32 written = dst != NULL ? not_poison(*dst, dstOffset, watched) : 0;
+	Check((expected == kAnyError ? status != B_OK : status == expected)
+			&& written == 0, true, "COPY_TEST %s (%#" B_PRIx64 " -> %#"
+		B_PRIx64 ", %" B_PRIu64 " bytes) fails: %s (expected %s), %" B_PRIu32
+		" dwords of the destination written", what, srcVa, dstVa, size,
+		strerror(status), expected == kAnyError ? "an error"
+			: strerror(expected), written);
+}
+
+
+static void
+check_bo_stats(int fd, const radeon_gpu_debug_stats& base, const char* what)
+{
+	radeon_gpu_debug_stats stats;
+	if (get_stats(fd, stats) != B_OK)
+		return;
+	print_stats(what, stats);
+	Check(stats.free_bytes == base.free_bytes
+			&& stats.allocations == base.allocations
+			&& stats.client_allocations == base.client_allocations, true,
+		"%s: %" B_PRIu64 " KB free, %" B_PRIu32 " allocations (%" B_PRIu32
+		" of this descriptor), as at the start", what,
+		stats.free_bytes / kKilobyte, stats.allocations,
+		stats.client_allocations);
+}
+
+
+static bool
+same_totals(const radeon_gpu_debug_stats& a, const radeon_gpu_debug_stats& b)
+{
+	return a.allocations == b.allocations
+		&& a.client_allocations == b.client_allocations
+		&& a.clients == b.clients && a.free_bytes == b.free_bytes
+		&& a.largest_free == b.largest_free;
+}
+
+
+static bool
+test_bo_info(int fd)
+{
+	Step("GET_INFO");
+	test_info(fd);
+	if (sFailed > 0)
+		return false;
+
+	Log("info: GPU VA range [%#" B_PRIx64 ", %#" B_PRIx64 ") (%" B_PRIu64
+		" MB), %" B_PRIu32 " address spaces free", sInfo.va_start,
+		sInfo.va_end, (sInfo.va_end - sInfo.va_start) / kMegabyte,
+		sInfo.vmids_free);
+	sVaBase = round_up(sInfo.va_start, kBoVaSlot);
+	bool ok = Check(sInfo.va_start < sInfo.va_end
+			&& sInfo.va_start % kPageSize == 0
+			&& sInfo.va_end % kPageSize == 0, true,
+		"info: VA range is page aligned and not empty");
+	ok &= Check(sVaBase >= sInfo.va_start
+			&& sInfo.va_end >= sVaBase + kBoVaSlots * kBoVaSlot, true,
+		"info: VA range holds the test's %" B_PRId32 " MB from %#" B_PRIx64,
+		kBoVaSlots * (int32)(kBoVaSlot / kMegabyte), sVaBase);
+	ok &= Check(sInfo.vmids_free >= 1 && sInfo.vmids_free <= 14, true,
+		"info: %" B_PRIu32 " address spaces free (1..14 expected)",
+		sInfo.vmids_free);
+	return ok;
+}
+
+
+static void
+test_bo_bad_pointers(int fd)
+{
+	static const struct {
+		uint32		op;
+		const char*	name;
+	} kOps[] = {
+		{ RADEON_GPU_BO_CREATE, "BO_CREATE" },
+		{ RADEON_GPU_BO_FREE, "BO_FREE" },
+		{ RADEON_GPU_BO_MAP_CPU, "BO_MAP_CPU" },
+		{ RADEON_GPU_VA_MAP, "VA_MAP" },
+		{ RADEON_GPU_VA_UNMAP, "VA_UNMAP" },
+		{ RADEON_GPU_DEBUG_COPY_TEST, "COPY_TEST" },
+	};
+	static const size_t kSizes[] = {
+		sizeof(radeon_gpu_bo_create), sizeof(radeon_gpu_bo_free),
+		sizeof(radeon_gpu_bo_map_cpu), sizeof(radeon_gpu_va_map),
+		sizeof(radeon_gpu_va_unmap), sizeof(radeon_gpu_debug_copy_test),
+	};
+
+	Step("new ioctls with NULL and kernel pointers");
+	int failedBefore = sFailed;
+	for (size_t i = 0; i < B_COUNT_OF(kOps); i++) {
+		status_t status = gpu_ioctl(fd, kOps[i].op, NULL, kSizes[i]);
+		Check(status != B_OK, false, "%s with a NULL pointer: %s",
+			kOps[i].name, strerror(status));
+		status = gpu_ioctl(fd, kOps[i].op, kKernelPointer, kSizes[i]);
+		Check(status != B_OK, false, "%s with a kernel pointer: %s",
+			kOps[i].name, strerror(status));
+	}
+	Check(sFailed == failedBefore, true, "the %d new ioctls fail with NULL "
+		"and kernel pointers", (int)B_COUNT_OF(kOps));
+}
+
+
+static void
+test_bo_create(int fd, const radeon_gpu_debug_stats& base)
+{
+	static const struct {
+		uint64	size;
+		uint64	alignment;
+		uint32	domain;
+	} kBos[] = {
+		{ 4 * kKilobyte, 0, RADEON_GPU_DOMAIN_VRAM },
+		{ 1000, 0, RADEON_GPU_DOMAIN_VRAM },
+		{ 12 * kKilobyte + 1, 64 * kKilobyte, RADEON_GPU_DOMAIN_VRAM },
+		{ 4 * kMegabyte, kMegabyte, RADEON_GPU_DOMAIN_VRAM },
+		{ 4 * kKilobyte, 0, RADEON_GPU_DOMAIN_GTT },
+		{ 5000, 0, RADEON_GPU_DOMAIN_GTT },
+		{ 4 * kMegabyte, 0, RADEON_GPU_DOMAIN_GTT },
+		{ 64 * kKilobyte, kMegabyte, RADEON_GPU_DOMAIN_GTT },
+			// the alignment does not apply to GTT
+		{ RADEON_GPU_BO_MAX_SIZE, 0, RADEON_GPU_DOMAIN_GTT },
+	};
+	static const int32 kCount = B_COUNT_OF(kBos);
+
+	Step("BO_CREATE of %" B_PRId32 " BOs", kCount);
+	Bo bos[kCount];
+	uint64 vramBytes = 0;
+	int32 created = 0;
+	int32 vramCount = 0;
+	int failedBefore = sFailed;
+	for (int32 i = 0; i < kCount; i++) {
+		char what[32];
+		snprintf(what, sizeof(what), "BO %" B_PRId32, i + 1);
+		if (!bo_create(fd, kBos[i].size, kBos[i].alignment, kBos[i].domain,
+				bos[i], what)) {
+			continue;
+		}
+		created++;
+		if (kBos[i].domain == RADEON_GPU_DOMAIN_VRAM) {
+			vramBytes += bos[i].size;
+			vramCount++;
+		}
+		for (int32 j = 0; j < i; j++) {
+			Check(bos[j].handle != bos[i].handle, false, "handle %" B_PRIu32
+				" returned twice", bos[i].handle);
+		}
+	}
+	Check(sFailed == failedBefore, true, "BO_CREATE: %" B_PRId32 " BOs in "
+		"VRAM and GTT, 1000 bytes to 64 MB: sizes rounded up to 4 KB, handles "
+		"unique and not 0", created);
+
+	radeon_gpu_debug_stats stats;
+	if (get_stats(fd, stats) == B_OK) {
+		print_stats("BOs created", stats);
+		Check(stats.free_bytes == base.free_bytes - vramBytes, true,
+			"BOs created: %" B_PRIu64 " KB free, expected %" B_PRIu64 " KB "
+			"(the %" B_PRId32 " VRAM BOs take %" B_PRIu64 " KB of the "
+			"carve-out, the GTT BOs none)", stats.free_bytes / kKilobyte,
+			(base.free_bytes - vramBytes) / kKilobyte, vramCount,
+			vramBytes / kKilobyte);
+		Log("BOs created: %" B_PRIu32 " new allocations of this descriptor "
+			"for %" B_PRId32 " VRAM and %" B_PRId32 " GTT BOs",
+			stats.client_allocations - base.client_allocations, vramCount,
+			created - vramCount);
+	}
+
+	static const struct {
+		uint64		size;
+		uint64		alignment;
+		uint32		domain;
+		uint32		flags;
+		const char*	what;
+	} kBad[] = {
+		{ 0, 0, RADEON_GPU_DOMAIN_VRAM, 0, "of size 0" },
+		{ RADEON_GPU_BO_MAX_SIZE + 1, 0, RADEON_GPU_DOMAIN_GTT, 0,
+			"of 64 MB + 1 byte" },
+		{ RADEON_GPU_BO_MAX_SIZE + kPageSize, 0, RADEON_GPU_DOMAIN_VRAM, 0,
+			"of 64 MB + 4 KB in VRAM" },
+		{ ~0ULL - 100, 0, RADEON_GPU_DOMAIN_GTT, 0, "of 2^64 - 101 bytes" },
+		{ kPageSize, 0, 0, 0, "with domain 0" },
+		{ kPageSize, 0, RADEON_GPU_DOMAIN_VRAM | RADEON_GPU_DOMAIN_GTT, 0,
+			"with both domains" },
+		{ kPageSize, 0, 0x4, 0, "with domain 4" },
+		{ kPageSize, 0, RADEON_GPU_DOMAIN_VRAM, 1, "with flags 1" },
+		{ kPageSize, 0, RADEON_GPU_DOMAIN_GTT, 0x80000000,
+			"with flags 0x80000000" },
+		{ kPageSize, 3, RADEON_GPU_DOMAIN_VRAM, 0, "with alignment 3" },
+		{ kPageSize, 32 * kMegabyte, RADEON_GPU_DOMAIN_VRAM, 0,
+			"with alignment 32 MB" },
+	};
+	Step("BO_CREATE with bad arguments");
+	for (size_t i = 0; i < B_COUNT_OF(kBad); i++) {
+		radeon_gpu_bo_create request;
+		status_t status = bo_create_raw(fd, kBad[i].size, kBad[i].alignment,
+			kBad[i].domain, kBad[i].flags, request);
+		Check(status != B_OK, true, "BO_CREATE %s fails (%s)", kBad[i].what,
+			strerror(status));
+		if (status == B_OK)
+			bo_free_raw(fd, request.handle);
+	}
+
+	// a valid request, with the wrong length
+	static const ssize_t kLengthDelta[] = { -8, 8 };
+	for (size_t i = 0; i < B_COUNT_OF(kLengthDelta); i++) {
+		union {
+			radeon_gpu_bo_create	request;
+			uint8					bytes[sizeof(radeon_gpu_bo_create) + 8];
+		} buffer;
+		memset(&buffer, 0, sizeof(buffer));
+		buffer.request.size = kPageSize;
+		buffer.request.domain = RADEON_GPU_DOMAIN_GTT;
+		size_t length = sizeof(radeon_gpu_bo_create) + kLengthDelta[i];
+		status_t status = gpu_ioctl(fd, RADEON_GPU_BO_CREATE, &buffer, length);
+		Check(status != B_OK, true, "BO_CREATE with length %d instead of %d "
+			"fails (%s)", (int)length, (int)sizeof(radeon_gpu_bo_create),
+			strerror(status));
+		if (status == B_OK && buffer.request.handle != 0)
+			bo_free_raw(fd, buffer.request.handle);
+	}
+
+	Step("BO_FREE of bad handles");
+	status_t status = bo_free_raw(fd, 0);
+	Check(status != B_OK, true, "BO_FREE of handle 0 fails (%s)",
+		strerror(status));
+	status = bo_free_raw(fd, kBoUnknownHandle);
+	Check(status != B_OK, true, "BO_FREE of an unknown handle fails (%s)",
+		strerror(status));
+
+	Step("BO_FREE of the BOs");
+	uint32 freedHandle = 0;
+	for (int32 i = 0; i < kCount; i++) {
+		if (freedHandle == 0)
+			freedHandle = bos[i].handle;
+		bo_free(fd, bos[i], "BO_CREATE test");
+	}
+	if (freedHandle != 0) {
+		status = bo_free_raw(fd, freedHandle);
+		Check(status != B_OK, true, "second BO_FREE of a handle fails (%s)",
+			strerror(status));
+	}
+	check_bo_stats(fd, base, "BOs freed");
+}
+
+
+static void
+test_bo_cpu(int fd)
+{
+	static const struct {
+		uint64	size;
+		uint32	domain;
+	} kMaps[] = {
+		{ 4 * kKilobyte, RADEON_GPU_DOMAIN_VRAM },
+		{ 4 * kMegabyte, RADEON_GPU_DOMAIN_VRAM },
+		{ 4 * kKilobyte, RADEON_GPU_DOMAIN_GTT },
+		{ 4 * kMegabyte, RADEON_GPU_DOMAIN_GTT },
+	};
+
+	for (size_t i = 0; i < B_COUNT_OF(kMaps); i++) {
+		char what[64];
+		snprintf(what, sizeof(what), "BO_MAP_CPU of %" B_PRIu64 " KB %s",
+			kMaps[i].size / kKilobyte, domain_name(kMaps[i].domain));
+		Step("%s", what);
+
+		Bo bo;
+		if (!bo_create(fd, kMaps[i].size, 0, kMaps[i].domain, bo, what))
+			continue;
+		if (bo_map_cpu(fd, bo, what)) {
+			uint32 count = bo.size / 4;
+			uint32 nonZero = 0;
+			for (uint32 j = 0; j < count; j++) {
+				if (bo.cpu[j] != 0)
+					nonZero++;
+			}
+			for (uint32 j = 0; j < count; j++)
+				bo.cpu[j] = pattern(i + 1, j);
+			uint32 wrong = 0;
+			for (uint32 j = 0; j < count; j++) {
+				if (bo.cpu[j] != pattern(i + 1, j))
+					wrong++;
+			}
+
+			radeon_gpu_bo_map_cpu again;
+			status_t status = bo_map_cpu_raw(fd, bo.handle, again);
+			Check(nonZero == 0 && wrong == 0 && status == B_OK
+					&& again.area == bo.area
+					&& again.address == (addr_t)bo.cpu, true,
+				"%s: area %" B_PRId32 " at %p, %" B_PRIu32 " of %" B_PRIu32
+				" dwords not zeroed, %" B_PRIu32 " read back wrong; second "
+				"call: %s, area %" B_PRId32 " at %#" B_PRIx64, what, bo.area,
+				(void*)bo.cpu, nonZero, count, wrong, strerror(status), again.area,
+				again.address);
+		}
+		bo_free(fd, bo, what);
+	}
+
+	radeon_gpu_bo_map_cpu request;
+	status_t status = bo_map_cpu_raw(fd, kBoUnknownHandle, request);
+	Check(status != B_OK, true, "BO_MAP_CPU of an unknown handle fails (%s)",
+		strerror(status));
+}
+
+
+// The second client: maps its own BOs at the VAs where the first has C and
+// D, copies between them, and must neither touch D nor reach the first's
+// BOs by handle.
+static void
+test_bo_second_client(int fd, const char* path, uint32 startVmids,
+	uint32 vmid, Bo* firstBos, int32 firstCount, Bo& d)
+{
+	radeon_gpu_debug_stats before;
+	if (get_stats(fd, before) != B_OK)
+		return;
+
+	Step("second client: open, BOs, VA_MAP, COPY_TEST");
+	int fd2 = open(path, O_RDWR | O_CLOEXEC);
+	if (!Check(fd2 >= 0, true, "second open of %s (%s)", path,
+			fd2 >= 0 ? "ok" : strerror(errno))) {
+		return;
+	}
+
+	Bo f, g;
+	memset(&f, 0, sizeof(f));
+	memset(&g, 0, sizeof(g));
+	f.area = g.area = -1;
+	bool ok = bo_create(fd2, 64 * kKilobyte, 0, RADEON_GPU_DOMAIN_GTT, f,
+			"second client")
+		&& bo_create(fd2, 64 * kKilobyte, 0, RADEON_GPU_DOMAIN_GTT, g,
+			"second client")
+		&& bo_map_cpu(fd2, f, "second client")
+		&& bo_map_cpu(fd2, g, "second client");
+	if (ok) {
+		status_t status = va_map(fd2, f.handle, kVaReadWrite, va_slot(2), 0,
+			f.size);
+		ok = Check(status == B_OK, true, "second client: VA_MAP at %#" B_PRIx64
+			", where the first client has C: %s", va_slot(2),
+			strerror(status));
+		status = va_map(fd2, g.handle, kVaReadWrite, va_slot(3), 0, g.size);
+		ok &= Check(status == B_OK, true, "second client: VA_MAP at %#"
+			B_PRIx64 ", where the first client has D: %s", va_slot(3),
+			strerror(status));
+	}
+	if (ok) {
+		poison(d, 0, 128 * kKilobyte);
+		uint32 vmid2 = 0;
+		copy_check(fd2, f, 0, va_slot(2), g, va_slot(3), 64 * kKilobyte, 100,
+			vmid2, true, "second client");
+		Check(vmid2 != vmid, true, "second client: vmid %" B_PRIu32
+			", the first's is %" B_PRIu32, vmid2, vmid);
+		uint32 written = not_poison(d, 0, 128 * kKilobyte);
+		Check(written == 0, true, "second client's copy to its VA %#" B_PRIx64
+			" left the first client's D there alone (%" B_PRIu32 " dwords "
+			"written)", va_slot(3), written);
+		uint32 vmids = vmids_free(fd);
+		Check(vmids == startVmids - 2, true, "two clients with mappings: %"
+			B_PRIu32 " address spaces free (%" B_PRIu32 " expected)", vmids,
+			startVmids - 2);
+	}
+
+	// Handles are per descriptor: one of the second's must not work on the
+	// first (pick one the first does not also have).
+	uint32 foreign = 0;
+	for (int32 k = 0; k < 2 && foreign == 0; k++) {
+		uint32 handle = k == 0 ? f.handle : g.handle;
+		bool taken = handle == 0;
+		for (int32 i = 0; i < firstCount; i++)
+			taken |= firstBos[i].handle == handle;
+		if (!taken)
+			foreign = handle;
+	}
+	if (foreign != 0) {
+		radeon_gpu_bo_map_cpu mapRequest;
+		status_t mapStatus = bo_map_cpu_raw(fd, foreign, mapRequest);
+		status_t vaStatus = va_map(fd, foreign, kVaReadWrite, va_slot(8), 0,
+			kPageSize);
+		if (vaStatus == B_OK)
+			va_unmap(fd, va_slot(8), kPageSize);
+		status_t freeStatus = bo_free_raw(fd, foreign);
+		Check(mapStatus != B_OK && vaStatus != B_OK && freeStatus != B_OK,
+			true, "the second client's handle %" B_PRIu32 " on the first "
+			"descriptor: BO_MAP_CPU %s, VA_MAP %s, BO_FREE %s (all must fail)",
+			foreign, strerror(mapStatus), strerror(vaStatus),
+			strerror(freeStatus));
+	}
+	status_t status = va_unmap(fd2, va_slot(0), kMegabyte);
+	Check(status == B_ENTRY_NOT_FOUND, true, "second client: VA_UNMAP of the "
+		"first client's mapping of A fails (%s)", strerror(status));
+
+	Step("second client: close");
+	area_id areas[2] = { f.area, g.area };
+	close(fd2);
+	for (int32 i = 0; i < 2; i++) {
+		area_info info;
+		if (areas[i] >= 0) {
+			Check(get_area_info(areas[i], &info) != B_OK, true, "second "
+				"client closed: its BO_MAP_CPU area %" B_PRId32 " is gone",
+				areas[i]);
+		}
+	}
+	bigtime_t waited;
+	uint32 vmids = wait_vmids_free(fd, startVmids - 1, waited);
+	Check(vmids == startVmids - 1, true, "second client closed: %" B_PRIu32
+		" address spaces free (%" B_PRIu32 " expected, after %" B_PRId64
+		" ms)", vmids, startVmids - 1, waited / 1000);
+	radeon_gpu_debug_stats after;
+	if (get_stats(fd, after) == B_OK) {
+		print_stats("second client closed", after);
+		Check(same_totals(before, after), true, "second client closed: the "
+			"statistics are as before it opened");
+	}
+}
+
+
+static void
+test_bo_gpu(int fd, const char* path, uint32 startVmids)
+{
+	enum { A, B, C, D, E, kBoCount };
+	static const struct {
+		uint64		size;
+		uint32		domain;
+		const char*	name;
+	} kBos[kBoCount] = {
+		{ kMegabyte, RADEON_GPU_DOMAIN_VRAM, "A" },
+		{ kMegabyte, RADEON_GPU_DOMAIN_VRAM, "B" },
+		{ kMegabyte, RADEON_GPU_DOMAIN_GTT, "C" },
+		{ kMegabyte, RADEON_GPU_DOMAIN_GTT, "D" },
+		{ 64 * kKilobyte, RADEON_GPU_DOMAIN_GTT, "E" },
+	};
+
+	Step("BO_CREATE and BO_MAP_CPU of A, B (VRAM), C, D, E (GTT)");
+	Bo bos[kBoCount];
+	memset(bos, 0, sizeof(bos));
+	bool ok = true;
+	for (int32 i = 0; i < kBoCount && ok; i++) {
+		ok = bo_create(fd, kBos[i].size, 0, kBos[i].domain, bos[i],
+				kBos[i].name)
+			&& bo_map_cpu(fd, bos[i], kBos[i].name);
+	}
+	if (!Check(ok, true, "BOs A to E created and mapped on the CPU")) {
+		for (int32 i = 0; i < kBoCount; i++)
+			bo_free(fd, bos[i], kBos[i].name);
+		return;
+	}
+	Bo& a = bos[A];
+	Bo& b = bos[B];
+	Bo& c = bos[C];
+	Bo& d = bos[D];
+	Bo& e = bos[E];
+
+	// --- VA_MAP
+
+	static const uint64 k64K = 64 * kKilobyte;
+	const struct {
+		const Bo*	bo;
+		int32		slot;
+		uint32		flags;
+		uint64		offset;
+		uint64		size;
+		const char*	what;
+	} kMaps[] = {
+		{ &a, 0, kVaReadWrite, 0, kMegabyte, "A (VRAM)" },
+		{ &b, 1, kVaReadWrite, 0, kMegabyte, "B (VRAM)" },
+		{ &c, 2, kVaReadWrite, 0, kMegabyte, "C (GTT)" },
+		{ &d, 3, kVaReadWrite, 0, kMegabyte, "D (GTT)" },
+		{ &a, 4, RADEON_GPU_VA_READ, 0, kMegabyte, "A again, read-only" },
+		{ &c, 5, RADEON_GPU_VA_READ, k64K, k64K,
+			"64 KB of C from offset 64 KB, read-only" },
+	};
+	Step("VA_MAP of A, B, C, D, A again, part of C");
+	for (size_t i = 0; i < B_COUNT_OF(kMaps); i++) {
+		status_t status = va_map(fd, kMaps[i].bo->handle, kMaps[i].flags,
+			va_slot(kMaps[i].slot), kMaps[i].offset, kMaps[i].size);
+		ok &= Check(status == B_OK, true, "VA_MAP %s at %#" B_PRIx64 ": %s",
+			kMaps[i].what, va_slot(kMaps[i].slot), strerror(status));
+	}
+	uint32 vmids = vmids_free(fd);
+	Check(vmids == startVmids - 1, true, "after the first VA_MAP: %" B_PRIu32
+		" address spaces free (%" B_PRIu32 " expected)", vmids,
+		startVmids - 1);
+
+	const uint64 bad = va_slot(8);
+	const uint64 topPage = ~0ULL & ~(kPageSize - 1);
+	const uint64 belowStart = sInfo.va_start >= kPageSize
+		? sInfo.va_start - kPageSize : topPage;
+	const struct {
+		uint32		handle;
+		uint32		flags;
+		uint64		va;
+		uint64		offset;
+		uint64		size;
+		bool		overlap;
+		const char*	what;
+	} kBadMaps[] = {
+		{ e.handle, kVaReadWrite, bad + 0x800, 0, k64K, false,
+			"at an unaligned VA" },
+		{ e.handle, kVaReadWrite, bad, 0x800, 32 * kKilobyte, false,
+			"at an unaligned offset" },
+		{ e.handle, kVaReadWrite, bad, 0, 0x1800, false,
+			"of an unaligned size" },
+		{ e.handle, kVaReadWrite, bad, 0, 0, false, "of size 0" },
+		{ e.handle, kVaReadWrite, bad, 32 * kKilobyte, k64K, false,
+			"with offset + size beyond the BO" },
+		{ e.handle, kVaReadWrite, bad, k64K, kPageSize, false,
+			"at the BO's end" },
+		{ e.handle, kVaReadWrite, bad, topPage, kPageSize, false,
+			"at offset 2^64 - 4 KB" },
+		{ e.handle, kVaReadWrite, bad, kPageSize, topPage, false,
+			"of size 2^64 - 4 KB" },
+		{ e.handle, kVaReadWrite, sInfo.va_end, 0, kPageSize, false,
+			"at va_end" },
+		{ e.handle, kVaReadWrite, sInfo.va_end - kPageSize, 0, 8 * kKilobyte,
+			false, "across va_end" },
+		{ e.handle, kVaReadWrite, belowStart, 0, kPageSize, false,
+			"below va_start" },
+		{ e.handle, kVaReadWrite, topPage, 0, 8 * kKilobyte, false,
+			"wrapping around 2^64" },
+		{ e.handle, 0, bad, 0, kPageSize, false, "with flags 0" },
+		{ e.handle, RADEON_GPU_VA_WRITE, bad, 0, kPageSize, false,
+			"with WRITE but not READ" },
+		{ 0, kVaReadWrite, bad, 0, kPageSize, false, "of handle 0" },
+		{ kBoUnknownHandle, kVaReadWrite, bad, 0, kPageSize, false,
+			"of an unknown handle" },
+		{ e.handle, RADEON_GPU_VA_READ, va_slot(0), 0, kPageSize, true,
+			"at A's VA" },
+		{ e.handle, RADEON_GPU_VA_READ, va_slot(0) + 512 * kKilobyte, 0, k64K,
+			true, "inside A's mapping" },
+		{ e.handle, RADEON_GPU_VA_READ, va_slot(1) - 32 * kKilobyte, 0, k64K,
+			true, "across the start of B's mapping" },
+	};
+	Step("VA_MAP with bad arguments");
+	for (size_t i = 0; i < B_COUNT_OF(kBadMaps); i++) {
+		status_t status = va_map(fd, kBadMaps[i].handle, kBadMaps[i].flags,
+			kBadMaps[i].va, kBadMaps[i].offset, kBadMaps[i].size);
+		Check(kBadMaps[i].overlap
+				? status == B_BAD_VALUE || status == B_BUSY : status != B_OK,
+			true, "VA_MAP %s (va %#" B_PRIx64 ", offset %#" B_PRIx64 ", size %#"
+			B_PRIx64 ", flags %#" B_PRIx32 ") fails (%s)", kBadMaps[i].what,
+			kBadMaps[i].va, kBadMaps[i].offset, kBadMaps[i].size,
+			kBadMaps[i].flags, strerror(status));
+		if (status == B_OK)
+			va_unmap(fd, kBadMaps[i].va, kBadMaps[i].size);
+	}
+
+	// None of them may have left anything behind at the bad VA.
+	status_t status = va_map(fd, e.handle, kVaReadWrite, bad, 0, e.size);
+	Check(status == B_OK, true, "VA_MAP of E at %#" B_PRIx64 " after the bad "
+		"ones: %s", bad, strerror(status));
+
+	static const struct {
+		int32		slot;
+		uint64		offset;
+		uint64		size;
+		const char*	what;
+	} kBadUnmaps[] = {
+		{ 6, 0, kPageSize, "of a range never mapped" },
+		{ 0, 0, 512 * kKilobyte, "of half of A's mapping" },
+		{ 0, kPageSize, kMegabyte - kPageSize, "of A's mapping but its first "
+			"page" },
+	};
+	Step("VA_UNMAP with bad arguments");
+	for (size_t i = 0; i < B_COUNT_OF(kBadUnmaps); i++) {
+		status = va_unmap(fd, va_slot(kBadUnmaps[i].slot) + kBadUnmaps[i].offset,
+			kBadUnmaps[i].size);
+		Check(status == B_ENTRY_NOT_FOUND, true, "VA_UNMAP %s fails (%s)",
+			kBadUnmaps[i].what, strerror(status));
+	}
+	status = va_unmap(fd, bad, e.size);
+	Check(status == B_OK, true, "VA_UNMAP of E: %s", strerror(status));
+	status = va_unmap(fd, bad, e.size);
+	Check(status == B_ENTRY_NOT_FOUND, true, "second VA_UNMAP of E fails (%s)",
+		strerror(status));
+
+	if (!ok) {
+		Log("FAIL: the copy tests need the mappings above, skipped");
+		for (int32 i = 0; i < kBoCount; i++)
+			bo_free(fd, bos[i], kBos[i].name);
+		return;
+	}
+
+	// --- COPY_TEST
+
+	const struct {
+		const Bo*	src;
+		uint64		srcOffset;
+		int32		srcSlot;
+		const Bo*	dst;
+		int32		dstSlot;
+		uint64		size;
+		const char*	what;
+	} kCopies[] = {
+		{ &a, 0, 0, &c, 2, k64K, "VRAM -> GTT" },
+		{ &c, 0, 2, &a, 0, k64K, "GTT -> VRAM" },
+		{ &c, 0, 2, &d, 3, k64K, "GTT -> GTT" },
+		{ &a, 0, 0, &b, 1, k64K, "VRAM -> VRAM" },
+		{ &a, 0, 4, &d, 3, k64K, "A through its read-only second mapping" },
+		{ &c, k64K, 5, &b, 1, k64K, "C through its mapping at offset 64 KB" },
+		{ &a, 0, 0, &c, 2, kPageSize, "one page" },
+		{ &b, 0, 1, &d, 3, kMegabyte, "1 MB VRAM -> GTT" },
+		{ &d, 0, 3, &a, 0, kMegabyte, "1 MB GTT -> VRAM" },
+	};
+	uint32 vmid = 0;
+	for (size_t i = 0; i < B_COUNT_OF(kCopies); i++) {
+		Step("COPY_TEST %s", kCopies[i].what);
+		copy_check(fd, *kCopies[i].src, kCopies[i].srcOffset,
+			va_slot(kCopies[i].srcSlot), *kCopies[i].dst,
+			va_slot(kCopies[i].dstSlot), kCopies[i].size, i + 1, vmid, true,
+			kCopies[i].what);
+	}
+
+	const struct {
+		uint64		src;
+		uint64		dst;
+		uint64		size;
+		status_t	expected;
+		const Bo*	watched;
+		uint64		watchedOffset;
+		const char*	what;
+	} kRefused[] = {
+		{ va_slot(6), va_slot(3), k64K, B_BAD_ADDRESS, &d, 0,
+			"from an unmapped VA" },
+		{ va_slot(2), va_slot(4), k64K, B_BAD_ADDRESS, &a, 0,
+			"into A's read-only mapping" },
+		{ va_slot(5), va_slot(3), 2 * k64K, B_BAD_ADDRESS, &d, 0,
+			"from a range mapped only in part" },
+		{ va_slot(2), va_slot(3) + kMegabyte - kPageSize, 8 * kKilobyte,
+			B_BAD_ADDRESS, &d, kMegabyte - kPageSize,
+			"into a range mapped only in part" },
+		{ va_slot(2), va_slot(3), 0, kAnyError, &d, 0, "of 0 bytes" },
+		{ va_slot(2), va_slot(3), 2 * kKilobyte, kAnyError, &d, 0,
+			"of 2 KB" },
+		{ va_slot(2), va_slot(3), kMegabyte + kPageSize, kAnyError, &d, 0,
+			"of 1 MB + 4 KB" },
+	};
+	Step("COPY_TEST with bad arguments");
+	for (size_t i = 0; i < B_COUNT_OF(kRefused); i++) {
+		copy_refused(fd, kRefused[i].src, kRefused[i].dst, kRefused[i].size,
+			kRefused[i].expected, kRefused[i].watched,
+			kRefused[i].watchedOffset, kRefused[i].what);
+	}
+
+	// Repeated, with interrupt fences in between, for intermittent faults.
+	int failedBefore = sFailed;
+	for (int i = 0; i < kBoRepeats; i++) {
+		char what[64];
+		snprintf(what, sizeof(what), "copy %d of %d", i + 1, kBoRepeats);
+
+		radeon_gpu_debug_irq_test irq;
+		Step("IRQ_TEST before %s", what);
+		status = irq_test(fd, kBoIrqFences, irq);
+		Check(status == B_OK && irq.completed == kBoIrqFences, false,
+			"IRQ_TEST count %" B_PRIu32 " before %s: %s, %" B_PRIu32
+			" completed", kBoIrqFences, what, strerror(status), irq.completed);
+
+		Step("%s", what);
+		bool odd = i % 2 != 0;
+		copy_check(fd, odd ? a : c, 0, va_slot(odd ? 0 : 2), odd ? d : b,
+			va_slot(odd ? 3 : 1), 256 * kKilobyte, 1000 + i, vmid, false, what);
+	}
+	Check(sFailed == failedBefore, true, "%d more 256 KB copies, GTT -> VRAM "
+		"and VRAM -> GTT, each after an IRQ_TEST of %" B_PRIu32 " fences: %d "
+		"checks failed", kBoRepeats, kBoIrqFences, sFailed - failedBefore);
+
+	test_bo_second_client(fd, path, startVmids, vmid, bos, kBoCount, d);
+
+	Step("COPY_TEST after the second client closed");
+	copy_check(fd, b, 0, va_slot(1), c, va_slot(2), k64K, 200, vmid, true,
+		"after the second client closed");
+
+	// --- unmapping and freeing mapped BOs
+
+	Step("VA_UNMAP of D, then a copy into it");
+	status = va_unmap(fd, va_slot(3), kMegabyte);
+	Check(status == B_OK, true, "VA_UNMAP of D: %s", strerror(status));
+	copy_refused(fd, va_slot(2), va_slot(3), k64K, B_BAD_ADDRESS, &d, 0,
+		"into D after its VA_UNMAP");
+
+	Step("BO_FREE of C while it is mapped twice");
+	bo_free(fd, c, "C");
+	status = va_unmap(fd, va_slot(5), k64K);
+	Check(status == B_ENTRY_NOT_FOUND, true, "VA_UNMAP of C's second mapping "
+		"after BO_FREE fails (%s)", strerror(status));
+	copy_refused(fd, va_slot(2), va_slot(1), k64K, B_BAD_ADDRESS, &b, 0,
+		"from C after BO_FREE");
+	status = va_map(fd, e.handle, kVaReadWrite, va_slot(2), 0, e.size);
+	Check(status == B_OK, true, "VA_MAP of E where C was: %s",
+		strerror(status));
+
+	Step("BO_FREE of A, B, D, E");
+	for (int32 i = 0; i < kBoCount; i++)
+		bo_free(fd, bos[i], kBos[i].name);
+}
+
+
+static const uint64 kSpeedBoSize = 4 * kMegabyte;
+static const int32 kSpeedSlotVram = 16;
+	// a 4 MB BO takes two slots: 16 and 17
+static const int32 kSpeedSlotGtt = 18;
+	// 18 and 19
+static const bigtime_t kSpeedMinTime = 100000;
+static const int kSpeedMaxPasses = 64;
+
+// cpu_speed() stores a byte it copied here, so that the copies cannot be
+// left out.
+static volatile uint8 sSpeedSink;
+
+
+// Bytes per microsecond to MB (2^20 bytes) per second.
+static inline uint64
+megabytes_per_second(uint64 bytes, bigtime_t time)
+{
+	return time > 0 ? bytes * 1000000 / ((uint64)time * kMegabyte) : 0;
+}
+
+
+// Copies the whole BO from (read) or to (write) ordinary memory with
+// memcpy(), as Mesa does with a mapped buffer, for at least
+// kSpeedMinTime, and returns MB/s.
+static uint64
+cpu_speed(const Bo& bo, uint8* host, bool read)
+{
+	int passes = 0;
+	bigtime_t start = system_time();
+	bigtime_t time;
+	do {
+		if (read)
+			memcpy(host, bo.cpu, bo.size);
+		else
+			memcpy(bo.cpu, host, bo.size);
+		__sync_synchronize();
+			// drains the write-combining buffers of VRAM mappings
+		passes++;
+		time = system_time() - start;
+	} while (time < kSpeedMinTime && passes < kSpeedMaxPasses);
+
+	sSpeedSink = host[bo.size - 1];
+
+	return megabytes_per_second(bo.size * passes, time);
+}
+
+
+// Not checks, only measured: how fast the CPU reads and writes a VRAM BO
+// (the BAR, write-combining) and a GTT BO (cached) through their
+// BO_MAP_CPU areas. Then a check that a GTT BO is coherent: the CPU
+// writes and reads each MB (so that its lines are in the CPU caches,
+// dirty), the GPU copies a pattern over it, and the CPU must read the
+// pattern without any cache flush, as Mesa reads back a frame.
+static void
+test_bo_speed(int fd)
+{
+	Step("BO_CREATE, BO_MAP_CPU and VA_MAP of 4 MB in VRAM and in GTT");
+	Bo vram;
+	Bo gtt;
+	memset(&vram, 0, sizeof(vram));
+	memset(&gtt, 0, sizeof(gtt));
+	vram.area = gtt.area = -1;
+	uint8* host = (uint8*)malloc(kSpeedBoSize);
+	bool ok = Check(host != NULL, true, "speed: %" B_PRIu64 " MB of memory",
+			kSpeedBoSize / kMegabyte)
+		&& bo_create(fd, kSpeedBoSize, 0, RADEON_GPU_DOMAIN_VRAM, vram,
+			"speed VRAM")
+		&& bo_map_cpu(fd, vram, "speed VRAM")
+		&& bo_create(fd, kSpeedBoSize, 0, RADEON_GPU_DOMAIN_GTT, gtt,
+			"speed GTT")
+		&& bo_map_cpu(fd, gtt, "speed GTT");
+	if (ok) {
+		status_t status = va_map(fd, vram.handle, kVaReadWrite,
+			va_slot(kSpeedSlotVram), 0, vram.size);
+		if (status == B_OK) {
+			status = va_map(fd, gtt.handle, kVaReadWrite,
+				va_slot(kSpeedSlotGtt), 0, gtt.size);
+		}
+		ok = Check(status == B_OK, false, "speed: VA_MAP of the 4 MB BOs: "
+			"%s", strerror(status));
+	}
+	if (!ok) {
+		bo_free(fd, gtt, "speed GTT");
+		bo_free(fd, vram, "speed VRAM");
+		free(host);
+		return;
+	}
+
+	Step("CPU speed of the VRAM and GTT mappings");
+	memset(host, 0x5a, kSpeedBoSize);
+	const Bo* bos[] = { &vram, &gtt };
+	for (size_t i = 0; i < B_COUNT_OF(bos); i++) {
+		uint64 write = cpu_speed(*bos[i], host, false);
+		uint64 read = cpu_speed(*bos[i], host, true);
+		Log("speed: CPU %s %" B_PRIu64 " MB: write %" B_PRIu64 " MB/s, "
+			"read %" B_PRIu64 " MB/s", domain_name(bos[i]->domain),
+			bos[i]->size / kMegabyte, write, read);
+	}
+
+	Step("GPU write, then CPU read of GTT without a cache flush");
+	const uint32 seed = 0x5eed;
+	const uint32 count = kSpeedBoSize / 4;
+	for (uint32 i = 0; i < count; i++)
+		vram.cpu[i] = pattern(seed, i);
+	__sync_synchronize();
+
+	static const uint64 kChunk = kMegabyte;
+		// the most COPY_TEST copies at once
+	uint32 wrong = 0;
+	uint32 first = 0;
+	uint32 firstValue = 0;
+	bigtime_t readTime = 0;
+	status_t status = B_OK;
+	for (uint64 offset = 0; offset < kSpeedBoSize && status == B_OK;
+			offset += kChunk) {
+		// Dirty in the CPU caches, and read back to keep them there.
+		poison(gtt, offset, kChunk);
+		if (not_poison(gtt, offset, kChunk) != 0) {
+			Log("speed: poisoning GTT at %" B_PRIu64 " KB did not stick",
+				offset / kKilobyte);
+		}
+
+		radeon_gpu_debug_copy_test request;
+		status = copy_test(fd, va_slot(kSpeedSlotVram) + offset,
+			va_slot(kSpeedSlotGtt) + offset, kChunk, request);
+		if (status != B_OK)
+			break;
+
+		bigtime_t start = system_time();
+		for (uint32 i = offset / 4; i < (offset + kChunk) / 4; i++) {
+			uint32 value = gtt.cpu[i];
+			if (value != pattern(seed, i) && wrong++ == 0) {
+				first = i;
+				firstValue = value;
+			}
+		}
+		readTime += system_time() - start;
+	}
+
+	char detail[160] = "";
+	if (wrong > 0) {
+		snprintf(detail, sizeof(detail), " (first at byte %#" B_PRIx32 ": %#"
+			B_PRIx32 ", expected %#" B_PRIx32 "%s)", first * 4, firstValue,
+			pattern(seed, first),
+			firstValue == kBoPoison ? ", the CPU's stale poison" : "");
+	}
+	if (status == B_OK) {
+		Log("speed: GPU write (COPY_TEST VRAM -> GTT), then CPU read of %"
+			B_PRIu64 " MB GTT: %" B_PRIu32 " of %" B_PRIu32 " dwords wrong%s, "
+			"read %" B_PRIu64 " MB/s", kSpeedBoSize / kMegabyte, wrong, count,
+			detail, megabytes_per_second(kSpeedBoSize, readTime));
+	} else {
+		Log("speed: COPY_TEST VRAM -> GTT failed: %s", strerror(status));
+	}
+	Check(status == B_OK && wrong == 0, false, "speed: GTT is coherent "
+		"with the GPU's writes: %s, %" B_PRIu32 " dwords wrong%s",
+		strerror(status), wrong, detail);
+
+	bo_free(fd, gtt, "speed GTT");
+	bo_free(fd, vram, "speed VRAM");
+	free(host);
+}
+
+
+static void
+bo_child_main(const char* path, int reportFd)
+{
+	BoChildReport report;
+	memset(&report, 0, sizeof(report));
+	report.status = B_ERROR;
+
+	int fd = open(path, O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		Log("child: cannot open %s: %s", path, strerror(errno));
+		report.status = errno;
+		write(reportFd, &report, sizeof(report));
+		_exit(1);
+	}
+
+	int failedBefore = sFailed;
+	Bo vram, gtt;
+	if (bo_create(fd, kMegabyte, 0, RADEON_GPU_DOMAIN_VRAM, vram, "child")
+		&& bo_create(fd, kMegabyte, 0, RADEON_GPU_DOMAIN_GTT, gtt, "child")
+		&& bo_map_cpu(fd, vram, "child") && bo_map_cpu(fd, gtt, "child")) {
+		status_t status = va_map(fd, vram.handle, kVaReadWrite, va_slot(0), 0,
+			vram.size);
+		Check(status == B_OK, false, "child: VA_MAP: %s", strerror(status));
+		status = va_map(fd, gtt.handle, kVaReadWrite, va_slot(1), 0,
+			gtt.size);
+		Check(status == B_OK, false, "child: VA_MAP: %s", strerror(status));
+		copy_check(fd, gtt, 0, va_slot(1), vram, va_slot(0), kMegabyte, 300,
+			report.vmid, false, "child");
+	}
+	report.vmidsFree = vmids_free(fd);
+	get_stats(fd, report.stats);
+	if (sFailed == failedBefore)
+		report.status = B_OK;
+	write(reportFd, &report, sizeof(report));
+
+	// exit holding everything: the team's death must free it
+	_exit(0);
+}
+
+
+// fork() copies a team's areas, BO_MAP_CPU's included: the parent's VRAM
+// mapping must keep working afterwards (a copy-on-write device mapping
+// would fault on the next write).
+static void
+test_bo_fork(int fd)
+{
+	Step("fork with a VRAM BO mapped on the CPU");
+	Bo bo;
+	if (!bo_create(fd, 64 * kKilobyte, 0, RADEON_GPU_DOMAIN_VRAM, bo, "fork")
+		|| !bo_map_cpu(fd, bo, "fork")) {
+		bo_free(fd, bo, "fork");
+		return;
+	}
+	uint32 dwords = (uint32)(bo.size / 4);
+	for (uint32 i = 0; i < dwords; i++)
+		bo.cpu[i] = 0x5a000000 | i;
+
+	pid_t child = fork();
+	if (child == 0)
+		_exit(0);
+	int childStatus = 0;
+	if (child > 0)
+		waitpid(child, &childStatus, 0);
+	Check(child > 0, true, "fork with a mapped VRAM BO: %s",
+		child > 0 ? "ok" : strerror(errno));
+
+	Step("parent writes its VRAM BO after the fork");
+	uint32 bad = 0;
+	for (uint32 i = 0; i < dwords; i++) {
+		if (bo.cpu[i] != (0x5a000000 | i))
+			bad++;
+		bo.cpu[i] = 0xa5000000 | i;
+	}
+	for (uint32 i = 0; i < dwords; i++) {
+		if (bo.cpu[i] != (0xa5000000 | i))
+			bad++;
+	}
+	Check(bad == 0, true, "parent's VRAM BO mapping after fork: %" B_PRIu32
+		" wrong dwords of %" B_PRIu32, bad, dwords * 2);
+	bo_free(fd, bo, "fork");
+}
+
+
+static void
+test_bo_team_death(int fd, const char* path)
+{
+	Step("team death: fork a child that holds BOs and exits");
+	radeon_gpu_debug_stats before;
+	if (get_stats(fd, before) != B_OK)
+		return;
+	uint32 vmidsBefore = vmids_free(fd);
+
+	int pipeFds[2];
+	if (!Check(pipe(pipeFds) == 0, false, "pipe: %s", strerror(errno)))
+		return;
+
+	pid_t child = fork();
+	if (child == 0) {
+		// the child keeps only its own descriptor to the node
+		close(fd);
+		close(pipeFds[0]);
+		bo_child_main(path, pipeFds[1]);
+		_exit(1);
+	}
+	close(pipeFds[1]);
+	if (!Check(child > 0, true, "fork: %s", child > 0 ? "ok"
+			: strerror(errno))) {
+		close(pipeFds[0]);
+		return;
+	}
+
+	BoChildReport report;
+	ssize_t bytesRead = 0;
+	while (bytesRead < (ssize_t)sizeof(report)) {
+		ssize_t result = read(pipeFds[0], (uint8*)&report + bytesRead,
+			sizeof(report) - bytesRead);
+		if (result <= 0) {
+			if (result < 0 && errno == EINTR)
+				continue;
+			break;
+		}
+		bytesRead += result;
+	}
+	close(pipeFds[0]);
+
+	if (Check(bytesRead == (ssize_t)sizeof(report) && report.status == B_OK,
+			true, "child made a 1 MB VRAM and GTT BO, mapped both on the CPU "
+			"and the GPU, and copied between them (%s)",
+			bytesRead == (ssize_t)sizeof(report)
+				? strerror(report.status) : "no report")) {
+		print_stats("child: holding its BOs", report.stats);
+		Check(report.vmid != 0 && report.vmidsFree == vmidsBefore - 1
+				&& report.stats.clients == before.clients + 1
+				&& report.stats.allocations > before.allocations, true,
+			"child: vmid %" B_PRIu32 ", %" B_PRIu32 " address spaces free (%"
+			B_PRIu32 " expected), %" B_PRIu32 " clients, %" B_PRIu32
+			" allocations (%" B_PRIu32 " before)", report.vmid,
+			report.vmidsFree, vmidsBefore - 1, report.stats.clients,
+			report.stats.allocations, before.allocations);
+	}
+
+	int childStatus = 0;
+	pid_t waited;
+	do {
+		waited = waitpid(child, &childStatus, 0);
+	} while (waited < 0 && errno == EINTR);
+	Check(waited == child && WIFEXITED(childStatus)
+			&& WEXITSTATUS(childStatus) == 0, true,
+		"child exited without closing the node");
+
+	// The team's descriptors may be closed a little after waitpid() returns.
+	Step("team death: waiting for the cleanup");
+	radeon_gpu_debug_stats after;
+	memset(&after, 0, sizeof(after));
+	uint32 vmids = ~0U;
+	bigtime_t start = system_time();
+	bool restored = false;
+	while (true) {
+		if (get_stats(fd, after) != B_OK)
+			break;
+		vmids = vmids_free(fd);
+		restored = same_totals(before, after) && vmids == vmidsBefore;
+		if (restored || system_time() - start > 3000000)
+			break;
+		snooze(10000);
+	}
+	print_stats("after the child died", after);
+	Check(restored, true, "after the child died: allocations, clients and "
+		"free bytes as before, %" B_PRIu32 " address spaces free (%" B_PRIu32
+		" expected, after %" B_PRId64 " ms)", vmids, vmidsBefore,
+		(system_time() - start) / 1000);
+}
+
+
+static int
+test_bo()
+{
+	Step("opening the render node");
+	char path[B_PATH_NAME_LENGTH];
+	int fd = open_node(path, sizeof(path));
+	if (fd < 0) {
+		Log("FAIL: no radeon_hd render node in " RADEON_GPU_DEVICE_DIRECTORY);
+		Log("1 checks, 1 failed");
+		return 1;
+	}
+	Log("opened %s", path);
+	if (!have_debug_ioctls(fd))
+		return skip_without_debug_ioctls(fd, "--bo");
+
+	radeon_gpu_debug_stats base;
+	if (!test_bo_info(fd) || get_stats(fd, base) != B_OK) {
+		close(fd);
+		Log("%d checks, %d failed", sChecks, sFailed);
+		return 1;
+	}
+	print_stats("start", base);
+	uint32 startVmids = sInfo.vmids_free;
+
+	// brings the engine up if needed
+	Step("IRQ_TEST count 0 (IH statistics)");
+	radeon_gpu_debug_irq_test irqStart;
+	bool haveIrqStart = irq_stats(fd, "IH before", irqStart);
+
+	test_bo_bad_pointers(fd);
+	test_bo_create(fd, base);
+	test_bo_cpu(fd);
+	// no VA_MAP so far, so no page tables either
+	check_bo_stats(fd, base, "after the CPU tests");
+
+	test_bo_gpu(fd, path, startVmids);
+	radeon_gpu_debug_stats stats;
+	if (get_stats(fd, stats) == B_OK) {
+		// not checked: the client's page tables may still take memory
+		print_stats("after the GPU tests", stats);
+	}
+
+	test_bo_speed(fd);
+	test_bo_fork(fd);
+	test_bo_team_death(fd, path);
+
+	Step("IRQ_TEST count 0 (IH statistics)");
+	radeon_gpu_debug_irq_test irqEnd;
+	if (haveIrqStart && irq_stats(fd, "IH after", irqEnd))
+		check_irq_clean("--bo", irqStart, irqEnd);
+	if (sCopies > 0) {
+		Log("COPY_TEST submit to fence: min %" B_PRIu64 " us, max %" B_PRIu64
+			" us over %d copies", sCopyMinLatency, sCopyMaxLatency, sCopies);
+	}
+
+	// Closing releases the address space and everything else.
+	Step("closing and reopening the render node");
+	close(fd);
+	fd = open(path, O_RDWR | O_CLOEXEC);
+	if (Check(fd >= 0, true, "reopen %s (%s)", path,
+			fd >= 0 ? "ok" : strerror(errno))) {
+		bigtime_t waited;
+		uint32 vmids = wait_vmids_free(fd, startVmids, waited);
+		Check(vmids == startVmids, true, "closed and reopened: %" B_PRIu32
+			" address spaces free, as at the start (after %" B_PRId64 " ms)",
+			vmids, waited / 1000);
+		if (get_stats(fd, stats) == B_OK) {
+			print_stats("end", stats);
+			Check(same_totals(base, stats), true, "end: back to the start");
+		}
+		close(fd);
+	}
+
+	Log("%d checks, %d failed", sChecks, sFailed);
+	return sFailed == 0 ? 0 : 1;
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -1293,8 +2761,12 @@ main(int argc, char** argv)
 		sSyncSteps = true;
 		return test_vm();
 	}
+	if (argc == 2 && strcmp(argv[1], "--bo") == 0) {
+		sSyncSteps = true;
+		return test_bo();
+	}
 	if (argc != 1) {
-		fprintf(stderr, "usage: %s [--gfx | --irq | --vm]\n", argv[0]);
+		fprintf(stderr, "usage: %s [--gfx | --irq | --vm | --bo]\n", argv[0]);
 		return 1;
 	}
 

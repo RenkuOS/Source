@@ -52,6 +52,13 @@ enum {
 	RADEON_GPU_DEBUG_GFX_TEST,
 	RADEON_GPU_DEBUG_IRQ_TEST,
 	RADEON_GPU_DEBUG_VM_TEST,
+	// milestone 4a: buffer objects and the client's own GPU address space
+	RADEON_GPU_BO_CREATE,
+	RADEON_GPU_BO_FREE,
+	RADEON_GPU_BO_MAP_CPU,
+	RADEON_GPU_VA_MAP,
+	RADEON_GPU_VA_UNMAP,
+	RADEON_GPU_DEBUG_COPY_TEST,
 };
 
 
@@ -63,6 +70,12 @@ struct radeon_gpu_info {
 	uint64	vram_gpu_base;		// out: MC address of the carve-out
 	uint64	managed_offset;		// out: start of the kernel-managed part
 	uint64	managed_size;		// out
+	// the part of a client's GPU address space it may map buffer
+	// objects into (RADEON_GPU_VA_MAP), [va_start, va_end)
+	uint64	va_start;			// out
+	uint64	va_end;				// out
+	uint32	vmids_free;			// out: address spaces still available
+	uint32	_reserved;
 };
 
 
@@ -181,5 +194,106 @@ struct radeon_gpu_debug_vm_test {
 	uint32	_reserved;
 };
 
+
+// --- Buffer objects (milestone 4a) ----------------------------------------
+//
+// A buffer object (BO) is GPU memory owned by one client, named by a handle
+// that is only valid on that file descriptor (handles of BOs and of debug
+// allocations come from one counter and are never 0). It lives in the
+// carve-out ("VRAM", RADEON_GPU_DOMAIN_VRAM, from the same allocator as the
+// debug allocations) or in system memory pages locked for the GPU
+// ("GTT", RADEON_GPU_DOMAIN_GTT, not contiguous, mapped cached and snooped).
+// Closing the descriptor (or the team dying) frees every BO, unmaps it from
+// the GPU and from the team, and releases the client's address space.
+//
+// Each client has its own GPU address space (a VMID with its own page
+// tables), made on its first RADEON_GPU_VA_MAP; there are 14 (VMIDs 2-15;
+// VMID 1 stays with RADEON_GPU_DEBUG_VM_TEST), and VA_MAP fails with
+// B_BUSY while all are taken.
+
+#define RADEON_GPU_DOMAIN_VRAM		0x1
+#define RADEON_GPU_DOMAIN_GTT		0x2
+
+// The largest BO: 64 MB.
+#define RADEON_GPU_BO_MAX_SIZE		(64 * 1024 * 1024)
+
+// The most GTT memory (locked system pages) one client may have; BO_CREATE
+// fails with B_NO_MEMORY beyond it.
+#define RADEON_GPU_GTT_MAX_BYTES	(256 * 1024 * 1024)
+
+// RADEON_GPU_BO_CREATE: size is rounded up to 4 KB; alignment as for
+// RADEON_GPU_DEBUG_ALLOC (only applies to VRAM; GTT is page aligned). The
+// contents are zeroed.
+struct radeon_gpu_bo_create {
+	uint64	size;				// in
+	uint64	alignment;			// in
+	uint32	domain;				// in: one RADEON_GPU_DOMAIN_*
+	uint32	flags;				// in: 0
+	uint32	handle;				// out
+	uint32	_reserved;
+	uint64	allocated_size;		// out: size after rounding
+};
+
+// RADEON_GPU_BO_FREE: unmaps the BO from the client's address space (all
+// its VA mappings) and from the team (its RADEON_GPU_BO_MAP_CPU area is
+// deleted), then frees it. Until command submission exists, nothing else
+// can still be using it.
+struct radeon_gpu_bo_free {
+	uint32	handle;				// in
+};
+
+// RADEON_GPU_BO_MAP_CPU: maps the whole BO into the calling team, read and
+// write, and returns the area; a second call returns the same area. VRAM
+// BOs are mapped write-combining through the frame buffer BAR, GTT BOs
+// cached. The area belongs to the driver: the client must not delete,
+// resize or clone it, and it disappears with the BO.
+struct radeon_gpu_bo_map_cpu {
+	uint32	handle;				// in
+	int32	area;				// out
+	uint64	address;			// out: where it is mapped in the team
+	uint64	size;				// out
+};
+
+// RADEON_GPU_VA_MAP: maps [offset, offset + size) of the BO at `va` in the
+// client's GPU address space. va, offset and size must be 4 KB aligned,
+// size non-zero, the range inside the BO and inside [va_start, va_end) of
+// radeon_gpu_info, and not overlap an existing mapping (B_BAD_VALUE /
+// B_BUSY for an overlap). A BO may be mapped several times. The TLB is
+// invalidated before the ioctl returns.
+#define RADEON_GPU_VA_READ			0x1
+#define RADEON_GPU_VA_WRITE			0x2
+#define RADEON_GPU_VA_EXECUTE		0x4
+struct radeon_gpu_va_map {
+	uint32	handle;				// in
+	uint32	flags;				// in: RADEON_GPU_VA_*, at least READ
+	uint64	va;					// in
+	uint64	offset;				// in: into the BO
+	uint64	size;				// in
+};
+
+// RADEON_GPU_VA_UNMAP: removes the mapping that starts at `va` with exactly
+// `size` (B_ENTRY_NOT_FOUND otherwise). Later accesses fault into the dummy
+// page; the TLB is invalidated before the ioctl returns.
+struct radeon_gpu_va_unmap {
+	uint64	va;					// in
+	uint64	size;				// in
+};
+
+// RADEON_GPU_DEBUG_COPY_TEST: the kernel runs one IB in the client's
+// address space (its VMID) that copies `size` bytes from GPU VA `src` to
+// GPU VA `dst` with CP DMA (DMA_DATA), and waits for its fence by interrupt
+// (1 s). Proves that a client's mappings work until command submission
+// (milestone 4b) exists. size: 4 KB aligned, at most 1 MB; both ranges must
+// be mapped (src readable, dst writeable), else B_BAD_ADDRESS without
+// touching the GPU. Brings the engine up as RADEON_GPU_DEBUG_GFX_TEST does.
+// A fence timeout makes the engine dead. The ioctl returns `status`.
+struct radeon_gpu_debug_copy_test {
+	uint64	src;				// in: GPU VA
+	uint64	dst;				// in: GPU VA
+	uint64	size;				// in
+	uint64	latency_us;			// out: submit to fence wake
+	uint32	vmid;				// out: the client's VMID
+	int32	status;				// out
+};
 
 #endif	// RADEON_GPU_H

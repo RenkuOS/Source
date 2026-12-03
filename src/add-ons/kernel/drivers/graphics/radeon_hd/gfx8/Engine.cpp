@@ -31,9 +31,9 @@ namespace gfx8 {
 static const bigtime_t kIrqFenceTimeout = 1000000;
 static const bigtime_t kIrqTestDeadline = 20000000;	// 20 s
 
-// The VM test: VM context 1, 16 MB of address space, three mapped pages.
+// The VM test: VM context 1, the address space size of every context
+// (Gmc's range is shared), three mapped pages.
 static const uint32 kTestVmid = 1;
-static const uint64 kTestVaSize = 16 * 1024 * 1024;
 static const uint64 kTestVaVram = 0x100000;
 static const uint64 kTestVaSystem = 0x200000;
 static const uint64 kTestVaIb = 0x300000;
@@ -50,6 +50,25 @@ static const uint32 kTestIbFault = 256;
 static const uint32 kTestIbFault2 = 512;
 // How long a fault's interrupt may trail the fence after it.
 static const bigtime_t kFaultInterruptWait = 100000;
+
+// CopyTest(): what one DMA_DATA moves at most. The packet's BYTE_COUNT has
+// 21 bits on GFX8 (Linux's and Mesa's CP DMA limit is 2 MB - 1 bytes);
+// 1 MB pieces stay well below it.
+static const uint64 kCopyPiece = 1024 * 1024;
+static const uint32 kDmaDataDwords = 7;
+// The largest copy IB, padded to 8 dwords; it must fit the IB page.
+static const uint32 kCopyIbDwords
+	= (uint32)((Engine::kCopyTestMaxSize / kCopyPiece) * kDmaDataDwords + 8);
+
+
+const uint64 Engine::kClientVaStart;
+const uint64 Engine::kKernelVaSize;
+const uint64 Engine::kClientVaEnd;
+const uint64 Engine::kKernelVa;
+const uint64 Engine::kCopyTestMaxSize;
+
+static_assert(kCopyIbDwords <= B_PAGE_SIZE / 4,
+	"the largest copy IB fits the IB page");
 
 
 static uint32
@@ -107,6 +126,8 @@ Engine::Engine(volatile uint32* registers, uint8* frameBuffer,
 	fVmAllocator(fGpu),
 	fTestVm(NULL),
 	fTestVmStatus(1),
+	fClientVmids(0),
+	fFlushTimeouts(0),
 	fTestSystemArea(-1),
 	fTestSystem(NULL),
 	fTestSystemPhys(0),
@@ -121,6 +142,7 @@ Engine::Engine(volatile uint32* registers, uint8* frameBuffer,
 	memset(&fRing, 0, sizeof(fRing));
 	memset(&fTestVram, 0, sizeof(fTestVram));
 	memset(&fTestIb, 0, sizeof(fTestIb));
+	memset(&fCopyIb, 0, sizeof(fCopyIb));
 
 	// After a reset (build 16 rebooted during a VM fault test): AMD's
 	// northbridge machine-check bank 4 keeps the cause and address of a
@@ -406,6 +428,204 @@ Engine::VmTest(VmTestResult& result)
 	return (result.steps & all) == all ? B_OK : B_ERROR;
 }
 
+
+status_t
+Engine::BindVm(GpuVm& vm, uint32& vmid)
+{
+	vmid = 0;
+
+	status_t status = _BringUp("bind vm");
+	if (status != B_OK)
+		return status;
+
+	uint32 free = 0;
+	for (uint32 i = kFirstClientVmid; i < Gmc::kVmidCount; i++) {
+		if ((fClientVmids & (1u << i)) == 0) {
+			free = i;
+			break;
+		}
+	}
+	if (free == 0)
+		return B_BUSY;
+
+	// The copy IB page, for every client at the same VA. Mapping it again
+	// in a VM that was bound before writes the same PTE.
+	if (fCopyIb.size == 0) {
+		status = fGpu.Allocate(B_PAGE_SIZE, fCopyIb);
+		if (status != B_OK)
+			return status;
+	}
+	status = vm.Map(kKernelVa, fCopyIb.gpu - fGpu.VramStart(), B_PAGE_SIZE,
+		GpuVm::kVram | GpuVm::kReadable | GpuVm::kExecutable);
+	if (status != B_OK) {
+		Log("engine: bind vm: cannot map the copy IB page: %s",
+			strerror(status));
+		return status;
+	}
+
+	status = fGmc.EnableContext(free, vm.PageDirectoryMc(), 0,
+		vm.VaPages() - 1);
+	if (status != B_OK) {
+		Log("engine: bind vm: cannot give VMID %" B_PRIu32 " the directory "
+			"at MC %#" B_PRIx64 ": %s", free, vm.PageDirectoryMc(),
+			strerror(status));
+		return status;
+	}
+
+	fClientVmids |= 1u << free;
+	vmid = free;
+	return B_OK;
+}
+
+
+void
+Engine::UnbindVm(uint32 vmid)
+{
+	if (vmid < kFirstClientVmid || vmid >= Gmc::kVmidCount
+		|| (fClientVmids & (1u << vmid)) == 0) {
+		return;
+	}
+
+	// Logs a missing ack itself.
+	fGmc.DisableContext(vmid);
+	fClientVmids &= ~(1u << vmid);
+}
+
+
+void
+Engine::FlushVm(uint32 vmid)
+{
+	if (vmid < kFirstClientVmid || vmid >= Gmc::kVmidCount
+		|| (fClientVmids & (1u << vmid)) == 0) {
+		return;
+	}
+
+	if (fGmc.InvalidateMmio(vmid) == B_OK)
+		return;
+
+	// Linux never polls the ack; log the 1st, 2nd, 4th, ... timeout.
+	fFlushTimeouts++;
+	if ((fFlushTimeouts & (fFlushTimeouts - 1)) == 0) {
+		Log("engine: warning: VMID %" B_PRIu32 " TLB invalidation not "
+			"acknowledged (%" B_PRIu32 " time(s) so far)", vmid,
+			fFlushTimeouts);
+	}
+}
+
+
+uint32
+Engine::FreeVmids() const
+{
+	if (fDead)
+		return 0;
+
+	uint32 free = 0;
+	for (uint32 i = kFirstClientVmid; i < Gmc::kVmidCount; i++) {
+		if ((fClientVmids & (1u << i)) == 0)
+			free++;
+	}
+	return free;
+}
+
+
+/*!	The IB runs from the copy IB page, which BindVm() mapped at kKernelVa in
+	the client's VM: the CP fetches an IB, and the IB's DMA_DATA reads and
+	writes, through the VMID in the INDIRECT_BUFFER packet, while packets on
+	the ring itself run in VMID 0. So the copy cannot be put on the ring.
+
+	DMA_DATA as gfx8test's CP DMA copy (proven on Stoney) and Linux's vid.h
+	have it: the ME (ENGINE 0), source and destination memory addresses
+	(SRC_SEL/DST_SEL 0, through SAS/DAS: straight to memory, not the L2),
+	CP_SYNC on the last piece so that the CP waits for all of them before
+	the fence. The fence's EOP flushes and invalidates the caches; the HDP
+	read cache is invalidated after it for VRAM read through the BAR.
+
+	Ported-from: Linux v6.12 drivers/gpu/drm/amd/amdgpu/vid.h (DMA_DATA)
+	Ported-from-license: MIT
+*/
+status_t
+Engine::CopyTest(uint32 vmid, uint64 src, uint64 dst, uint64 size,
+	bigtime_t& latency)
+{
+	latency = 0;
+
+	if (vmid < kFirstClientVmid || vmid >= Gmc::kVmidCount
+		|| (fClientVmids & (1u << vmid)) == 0 || size == 0
+		|| size > kCopyTestMaxSize || ((src | dst | size) & 3) != 0
+		|| src > VaSize() - size || dst > VaSize() - size
+		|| (src < dst + size && dst < src + size)) {
+		return B_BAD_VALUE;
+	}
+
+	status_t status = _BringUp("copy test");
+	if (status != B_OK)
+		return status;
+
+	uint32 ib[kCopyIbDwords];
+	uint32 count = 0;
+	for (uint64 done = 0; done < size; done += kCopyPiece) {
+		uint64 piece = size - done < kCopyPiece ? size - done : kCopyPiece;
+		bool last = done + piece == size;
+		uint64 from = src + done;
+		uint64 to = dst + done;
+		ib[count++] = PACKET3(PACKET3_DMA_DATA, 5);
+		ib[count++] = PACKET3_DMA_DATA_ENGINE(0) | PACKET3_DMA_DATA_DST_SEL(0)
+			| PACKET3_DMA_DATA_SRC_SEL(0)
+			| (last ? PACKET3_DMA_DATA_CP_SYNC : 0);
+		ib[count++] = (uint32)from;
+		ib[count++] = (uint32)(from >> 32);
+		ib[count++] = (uint32)to;
+		ib[count++] = (uint32)(to >> 32);
+		ib[count++] = (uint32)piece;
+	}
+	count = pad_ib(ib, count);
+
+	volatile uint32* copyIb = (volatile uint32*)fCopyIb.cpu;
+	for (uint32 i = 0; i < count; i++)
+		copyIb[i] = ib[i];
+	// Also makes what the client wrote to VRAM through the BAR visible.
+	flush_hdp(fGpu);
+
+	IhRing::Stats before;
+	fIh.GetStats(before);
+
+	bigtime_t start = system_time();
+	uint32 sequence;
+	status = submit_indirect_buffer(fGpu, fRing, fGmc, vmid, kKernelVa,
+		count, sequence);
+	if (status != B_OK) {
+		Log("engine: copy test: cannot submit the IB: %s", strerror(status));
+		return status;
+	}
+
+	status = fFences.Wait(sequence, kIrqFenceTimeout);
+	latency = system_time() - start;
+	if (status != B_OK) {
+		Log("engine: copy test: fence %" B_PRIu32 " timed out, write-back "
+			"has %" B_PRIu32, sequence, fFences.LastSignalled());
+		_Die("a copy test IB did not finish");
+		return status;
+	}
+	invalidate_hdp(fGpu);
+
+	Log("engine: copy test: %" B_PRIu64 " bytes from VA %#" B_PRIx64 " to %#"
+		B_PRIx64 " in VMID %" B_PRIu32 ", fence %" B_PRIu32 " after %"
+		B_PRId64 " us", size, src, dst, vmid, sequence, latency);
+
+	// The caller checked the mappings; a fault means it got them wrong.
+	// (A fault's interrupt may trail the fence, so this can miss one.)
+	IhRing::Stats after;
+	fIh.GetStats(after);
+	if (after.vmFaults != before.vmFaults) {
+		Log("engine: copy test: %" B_PRIu64 " VM fault(s), last at page %#"
+			B_PRIx32 ", status %#" B_PRIx32, after.vmFaults - before.vmFaults,
+			after.lastFaultAddr, after.lastFaultStatus);
+		return B_ERROR;
+	}
+	return B_OK;
+}
+
+
 void
 Engine::Shutdown()
 {
@@ -448,6 +668,37 @@ Engine::_Start(uint32& steps)
 	}
 	steps |= kStepStart;
 	fRunning = true;
+	return B_OK;
+}
+
+
+/*!	What BindVm() and CopyTest() need: the engine up and ours (brought up or
+	restarted as IrqTest() does), the GMC set up and the IH running.
+*/
+status_t
+Engine::_BringUp(const char* what)
+{
+	if (fDead) {
+		Log("engine: dead since an earlier failure, not touching the GPU");
+		return B_DEV_NOT_READY;
+	}
+
+	if (!fRunning || !GfxIsOurs(fGpu, fRing)) {
+		uint32 steps;
+		bigtime_t fenceTime;
+		status_t status = Test(steps, fenceTime);
+		if (status != B_OK)
+			return status;
+	}
+
+	if (!fGmcReady) {
+		Log("engine: %s: the GMC is not set up", what);
+		return B_DEV_NOT_READY;
+	}
+	if (!fIhRunning) {
+		Log("engine: %s: the IH is not running", what);
+		return B_DEV_NOT_READY;
+	}
 	return B_OK;
 }
 
@@ -524,7 +775,7 @@ Engine::_SetUpVmTest()
 			status = B_NO_MEMORY;
 	}
 	if (status == B_OK)
-		status = fTestVm->Init(kTestVaSize);
+		status = fTestVm->Init(VaSize());
 
 	uint64 vramStart = fGpu.VramStart();
 	if (status == B_OK) {
