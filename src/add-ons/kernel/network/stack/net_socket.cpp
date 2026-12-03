@@ -1803,6 +1803,13 @@ socket_std_ops(int32 op, ...)
 }
 
 
+static team_id
+socket_get_owner(net_socket* socket)
+{
+	return ((net_socket_private*)socket)->owner;
+}
+
+
 net_socket_module_info gNetSocketModule = {
 	{
 		NET_SOCKET_MODULE_NAME,
@@ -1854,5 +1861,7 @@ net_socket_module_info gNetSocketModule = {
 	socket_send,
 	socket_setsockopt,
 	socket_shutdown,
-	socket_socketpair
+	socket_socketpair,
+
+	socket_get_owner
 };

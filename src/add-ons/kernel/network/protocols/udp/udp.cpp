@@ -10,6 +10,7 @@
 
 #include <net_buffer.h>
 #include <net_datalink.h>
+#include <net_policy.h>
 #include <net_protocol.h>
 #include <net_stack.h>
 
@@ -20,6 +21,7 @@
 
 #include <AutoDeleter.h>
 #include <KernelExport.h>
+#include <team.h>
 
 #include <NetBufferUtilities.h>
 #include <NetUtilities.h>
@@ -266,6 +268,10 @@ net_buffer_module_info *gBufferModule;
 net_datalink_module_info *gDatalinkModule;
 net_stack_module_info *gStackModule;
 net_socket_module_info *gSocketModule;
+static net_policy_module_info *sPolicyModule;
+	// NULL without a connection policy
+#define UDP_POLICY_WAIT		2000000		// 2 secs
+	// how long a sending program waits for the policy's answer
 
 
 // #pragma mark -
@@ -630,6 +636,15 @@ UdpDomainSupport::_DemuxUnicast(net_buffer* buffer)
 	if (endpoint == NULL) {
 		TRACE_DOMAIN("_DemuxUnicast(%p) - no matching endpoint found!", buffer);
 		return B_NAME_NOT_FOUND;
+	}
+
+	if (sPolicyModule != NULL) {
+		net_socket* socket = endpoint->Socket();
+		if (sPolicyModule->check_inbound(socket,
+				gSocketModule->get_owner(socket), buffer) != NET_POLICY_ALLOW) {
+			// refused, or not decided yet: dropped (the sender tries again)
+			return B_OK;
+		}
 	}
 
 	endpoint->StoreData(buffer);
@@ -1068,6 +1083,26 @@ UdpEndpoint::SendRoutedData(net_buffer *buffer, net_route *route)
 	if (status != B_OK)
 		return status;
 
+	if (sPolicyModule != NULL) {
+		// A program sending waits a little for the answer: one the decider
+		// knows at once then costs no lost datagram (a DNS query lost would
+		// cost seconds until the resolver asks again).
+		switch (sPolicyModule->check_outbound(fSocket,
+				team_get_current_team_id(), buffer->source,
+				buffer->destination,
+				gStackModule->is_syscall() ? UDP_POLICY_WAIT : 0)) {
+			case NET_POLICY_ALLOW:
+				break;
+			case NET_POLICY_DENY:
+				return B_NOT_ALLOWED;
+			case NET_POLICY_PENDING:
+				// not decided yet: dropped as if lost on the way, and
+				// asked about again when the program sends again
+				gBufferModule->free(buffer);
+				return B_OK;
+		}
+	}
+
 	buffer->protocol = IPPROTO_UDP;
 
 	// add and fill UDP-specific header:
@@ -1498,6 +1533,11 @@ init_udp()
 	if (status < B_OK)
 		goto err1;
 
+	if (get_module(NET_POLICY_MODULE_NAME, (module_info**)&sPolicyModule)
+			!= B_OK) {
+		sPolicyModule = NULL;
+	}
+
 	add_debugger_command("udp_endpoints", UdpEndpointManager::DumpEndpoints,
 		"lists all open UDP endpoints");
 
@@ -1519,6 +1559,8 @@ uninit_udp()
 	TRACE_EPM("uninit_udp()");
 	remove_debugger_command("udp_endpoints",
 		UdpEndpointManager::DumpEndpoints);
+	if (sPolicyModule != NULL)
+		put_module(NET_POLICY_MODULE_NAME);
 	delete sUdpEndpointManager;
 	return B_OK;
 }
