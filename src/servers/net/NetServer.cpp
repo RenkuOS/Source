@@ -99,6 +99,7 @@ private:
 									const BNetworkAddress* address = NULL,
 									const char* name = NULL);
 			void				_RememberNetwork(const BMessage& message);
+			void				_InterfaceConfigured(const char* device);
 			status_t			_LeaveNetwork(const BMessage& message);
 
 			status_t			_ConvertNetworkToSettings(BMessage& message);
@@ -108,6 +109,7 @@ private:
 			BNetworkSettings	fSettings;
 			LooperMap			fDeviceMap;
 			BMessenger			fServices;
+			std::map<std::string, BMessage> fPendingJoins;
 };
 
 
@@ -195,6 +197,8 @@ NetServer::MessageReceived(BMessage* message)
 		case kMsgConfigureInterface:
 		{
 			status_t status = _ConfigureInterface(*message);
+			if (status == B_OK && message->GetBool("auto_configured", false))
+				_InterfaceConfigured(message->GetString("device", ""));
 
 			BMessage reply(B_REPLY);
 			reply.AddInt32("status", status);
@@ -215,8 +219,15 @@ NetServer::MessageReceived(BMessage* message)
 		case kMsgJoinNetwork:
 		{
 			status_t status = _JoinNetwork(*message);
-			if (status == B_OK)
-				_RememberNetwork(*message);
+			if (status == B_OK) {
+				// remembered once DHCP configured the interface
+				fPendingJoins[message->GetString("device", "")] = *message;
+
+				AutoconfigLooper* looper
+					= _LooperForDevice(message->GetString("device", ""));
+				if (looper != NULL)
+					looper->PostMessage(kMsgUserJoiningNetwork);
+			}
 
 			BMessage reply(B_REPLY);
 			reply.AddInt32("status", status);
@@ -1130,8 +1141,8 @@ NetServer::_JoinNetwork(const BMessage& message, const BNetworkAddress* address,
 
 
 /*!	Adds a name-only persistent network entry for an interactively joined
-	network, so it is auto-joined later. The password is never stored here,
-	the wpa_supplicant keeps it in the keystore.
+	network that worked, so it is auto-joined later. The password is never
+	stored here, the wpa_supplicant keeps it in the keystore.
 */
 void
 NetServer::_RememberNetwork(const BMessage& message)
@@ -1163,6 +1174,23 @@ NetServer::_RememberNetwork(const BMessage& message)
 		fprintf(stderr, "%s: could not remember network \"%s\": %s\n",
 			Name(), name, strerror(status));
 	}
+}
+
+
+/*!	The DHCP client configured \a device: whatever network it is on works. */
+void
+NetServer::_InterfaceConfigured(const char* device)
+{
+	std::map<std::string, BMessage>::iterator pending
+		= fPendingJoins.find(device);
+	if (pending != fPendingJoins.end()) {
+		_RememberNetwork(pending->second);
+		fPendingJoins.erase(pending);
+	}
+
+	AutoconfigLooper* looper = _LooperForDevice(device);
+	if (looper != NULL)
+		looper->PostMessage(kMsgInterfaceConfigured);
 }
 
 
