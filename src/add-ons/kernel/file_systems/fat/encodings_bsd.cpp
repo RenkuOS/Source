@@ -363,6 +363,8 @@ label_to_fat(const u_char* utf8Label, uint8* fatLabel, msdosfsmount* volume)
 int
 label_from_fat(const uint8* fatLabel, u_char* utf8Label, msdosfsmount* volume)
 {
+	utf8Label[0] = '\0';
+
 	msdosfsmount* dummyVolume = NULL;
 	if (volume == NULL) {
 		volume = dummyVolume = new(std::nothrow) msdosfsmount;
