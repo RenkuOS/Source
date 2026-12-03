@@ -344,19 +344,22 @@ build_clear_state(uint32* buffer, uint32 rasterConfig, uint32 rasterConfig1)
 
 
 // gfx_v8_0_ring_emit_fence_gfx(): a dummy EOP with seq - 1 (a cache flush
-// workaround), then the real one. 32-bit data, no interrupt.
+// workaround), then the real one. 32-bit data; with `interrupt`, the real
+// one raises an EOP interrupt once the write is confirmed (INT_SEL(2), as
+// with AMDGPU_FENCE_FLAG_INT).
 static void
-emit_fence(Ring& ring, uint64 address, uint32 sequence)
+emit_fence(Ring& ring, uint64 address, uint32 sequence, bool interrupt)
 {
 	for (int i = 0; i < 2; i++) {
+		bool last = i == 1;
 		ring_write(ring, PACKET3(PACKET3_EVENT_WRITE_EOP, 4));
 		ring_write(ring, EOP_TCL1_ACTION_EN | EOP_TC_ACTION_EN
 			| EOP_TC_WB_ACTION_EN | EVENT_TYPE(CACHE_FLUSH_AND_INV_TS_EVENT)
 			| EVENT_INDEX(5));
 		ring_write(ring, (uint32)address & 0xfffffffc);
 		ring_write(ring, ((uint32)(address >> 32) & 0xffff) | DATA_SEL(1)
-			| INT_SEL(0));
-		ring_write(ring, i == 0 ? sequence - 1 : sequence);
+			| INT_SEL(last && interrupt ? 2 : 0));
+		ring_write(ring, last ? sequence : sequence - 1);
 		ring_write(ring, 0);
 	}
 }
@@ -372,7 +375,7 @@ fence_and_wait(Gpu& gpu, Ring& ring, const char* what, bigtime_t* _elapsed)
 
 	uint32 sequence = ++ring.fenceSequence;
 	uint64 address = ring.writeBack.gpu + kWbFence * 4;
-	emit_fence(ring, address, sequence);
+	emit_fence(ring, address, sequence, false);
 	ring_commit(gpu, ring);
 
 	bigtime_t start = system_time();
@@ -389,6 +392,43 @@ fence_and_wait(Gpu& gpu, Ring& ring, const char* what, bigtime_t* _elapsed)
 	if (_elapsed != NULL)
 		*_elapsed = elapsed;
 	return B_OK;
+}
+
+
+status_t
+submit_fence(Gpu& gpu, Ring& ring, bool interrupt, uint32& _sequence)
+{
+	status_t status = ring_alloc(gpu, ring, 12);
+	if (status != B_OK)
+		return status;
+
+	uint32 sequence = ++ring.fenceSequence;
+	emit_fence(ring, ring.writeBack.gpu + kWbFence * 4, sequence, interrupt);
+	ring_commit(gpu, ring);
+	_sequence = sequence;
+	return B_OK;
+}
+
+
+volatile uint32*
+fence_address(Ring& ring)
+{
+	return wb(ring, kWbFence);
+}
+
+
+// gfx_v8_0_set_eop_interrupt_state() for ME 0 pipe 0 (the gfx ring); when
+// enabling, every other CP_INT_CNTL_RING0 source is switched off.
+void
+enable_eop_interrupt(Gpu& gpu, bool enable)
+{
+	if (enable) {
+		WRITE_LOGGED(gpu, CP_INT_CNTL_RING0,
+			CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE_MASK);
+	} else {
+		WRITE_LOGGED(gpu, CP_INT_CNTL_RING0, gpu.Read(mmCP_INT_CNTL_RING0)
+			& ~CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE_MASK);
+	}
 }
 
 
