@@ -2178,6 +2178,33 @@ Desktop::WindowAt(BPoint where)
 }
 
 
+/*!	Starts dragging the window of \a team with \a clientToken, as if its title
+	tab had been grabbed. This is only done while the primary mouse button is
+	held down on one of the team's windows.
+*/
+status_t
+Desktop::BeginWindowDrag(int32 clientToken, team_id team)
+{
+	AutoWriteLocker _(fWindowLock);
+
+	Window* window = FindWindowByClientToken(clientToken, team);
+	if (window == NULL)
+		return B_BAD_VALUE;
+
+	if ((fLastMouseButtons & B_PRIMARY_MOUSE_BUTTON) == 0
+		|| fMouseEventWindow != NULL || !window->IsVisible()
+		|| !window->InWorkspace(fCurrentWorkspace)) {
+		return B_NOT_ALLOWED;
+	}
+
+	Window* underMouse = WindowAt(fLastMousePosition);
+	if (underMouse == NULL || underMouse->ServerWindow()->ClientTeam() != team)
+		return B_NOT_ALLOWED;
+
+	return window->BeginDrag(fLastMousePosition) ? B_OK : B_NOT_ALLOWED;
+}
+
+
 void
 Desktop::SetMouseEventWindow(Window* window)
 {
