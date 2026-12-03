@@ -39,6 +39,9 @@
 #define THERM_STATUS_READING_VALID		(1U << 31)
 #define THERM_STATUS_READOUT(x)			(((x) >> 16) & 0x7f)
 #define TEMPERATURE_TARGET_TJMAX(x)		(((x) >> 16) & 0xff)
+// how far below TjMax the processor starts to throttle: the readouts count
+// down from TjMax itself, so the offset does not enter the temperature
+#define TEMPERATURE_TARGET_TCC_OFFSET(x)	(((x) >> 24) & 0x3f)
 
 // a TjMax that is not reported, as Linux coretemp assumes
 #define DEFAULT_TJMAX					100
@@ -208,14 +211,16 @@ init_driver()
 	if (!is_supported_cpu())
 		return B_ERROR;
 
-	sTjMax = TEMPERATURE_TARGET_TJMAX(x86_read_msr(MSR_TEMPERATURE_TARGET));
+	uint64 target = x86_read_msr(MSR_TEMPERATURE_TARGET);
+	sTjMax = TEMPERATURE_TARGET_TJMAX(target);
 	if (sTjMax == 0) {
 		ERROR("TjMax not reported, assuming %d C\n", DEFAULT_TJMAX);
 		sTjMax = DEFAULT_TJMAX;
 	}
 	sHasPackageSensor = x86_check_feature(IA32_FEATURE_PTM, FEATURE_6_EAX);
 
-	dprintf("intel_cpu_thermal: TjMax %" B_PRIu32 " C, %s sensor\n", sTjMax,
+	dprintf("intel_cpu_thermal: TjMax %" B_PRIu32 " C, TCC offset %" B_PRIu32
+		" C, %s sensor\n", sTjMax, (uint32)TEMPERATURE_TARGET_TCC_OFFSET(target),
 		sHasPackageSensor ? "package" : "per core");
 	return B_OK;
 }
