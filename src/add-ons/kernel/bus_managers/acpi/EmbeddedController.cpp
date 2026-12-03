@@ -627,15 +627,31 @@ EcGpeQueryHandlerSub(struct acpi_ec_cookie *sc)
 }
 
 
+// How many queries EcGpeQueryHandler() runs before it lets the other work
+// on the ACPI task queue run.
+static const int32 kMaxQueriesPerRun = 16;
+
+
 static void
 EcGpeQueryHandler(void* context)
 {
 	struct acpi_ec_cookie* sc = (struct acpi_ec_cookie*)context;
 	int32 pending;
+	int32 queries = 0;
 
 	ASSERT(context != NULL);
 
 	do {
+		// An EC that raises events without pause would keep us here and
+		// starve the GPE methods queued behind us. Continue from a fresh
+		// queue entry instead; the pending count stays above zero, so
+		// EcGpeHandler() does not queue another one meanwhile.
+		if (++queries > kMaxQueriesPerRun
+			&& AcpiOsExecute(OSL_GPE_HANDLER, EcGpeQueryHandler, context)
+				== AE_OK) {
+			return;
+		}
+
 		// Read the current pending count
 		pending = atomic_get(&sc->ec_sci_pending);
 
