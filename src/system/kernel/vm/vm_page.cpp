@@ -2408,18 +2408,40 @@ reserve_pages(uint32 missing, int priority, bool dontWait)
 
 		sPageReservationWaiters.InsertBefore(otherWaiter, &waiter);
 
-		thread_prepare_to_block(waiter.thread, 0, THREAD_BLOCK_TYPE_OTHER,
-			"waiting for pages");
-
+		// Wake the daemon before preparing to block: WakeUp() may have to wait
+		// for the semaphore's mutex, and that wait would replace ours, so that
+		// its unlock ended our wait and thread_block() returned at once, with
+		// us still queued short of pages. We hold sPageDeficitLock, so no
+		// reservation can be handed to us in the meantime.
 		if (notifyDaemon)
 			sPageDaemonCondition.WakeUp();
+
+		thread_prepare_to_block(waiter.thread, 0, THREAD_BLOCK_TYPE_OTHER,
+			"waiting for pages");
 
 		pageDeficitLocker.Unlock();
 
 		low_resource(B_KERNEL_RESOURCE_PAGES, missing, B_RELATIVE_TIMEOUT, 0);
 		thread_block();
 
-		ASSERT(waiter.requested == waiter.reserved);
+		// Only wake_up_page_reservation_waiters() may end this wait, under
+		// sPageDeficitLock, once we have all our pages and are off the list.
+		// Should anything else wake us, we are still queued, with our waiter
+		// on this stack: wait again rather than go on without the pages.
+		pageDeficitLocker.Lock();
+		while (waiter.reserved != waiter.requested) {
+			static int32 sReported = 0;
+			if (atomic_add(&sReported, 1) < 8) {
+				dprintf("reserve_pages(): thread %" B_PRId32 " woken with %"
+					B_PRIu32 " of %" B_PRIu32 " pages; waiting again\n",
+					waiter.thread->id, waiter.reserved, waiter.requested);
+			}
+			thread_prepare_to_block(waiter.thread, 0, THREAD_BLOCK_TYPE_OTHER,
+				"waiting for pages");
+			pageDeficitLocker.Unlock();
+			thread_block();
+			pageDeficitLocker.Lock();
+		}
 		return 0;
 	}
 }
