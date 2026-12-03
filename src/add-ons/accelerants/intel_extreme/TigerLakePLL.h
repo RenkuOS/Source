@@ -13,6 +13,7 @@
 
 bool ComputeHdmiDpll(int freq, int* Pdiv, int* Qdiv, int* Kdiv, uint32* bestdco);
 bool ComputeDisplayPortDpll(int freq, int* Pdiv, int* Qdiv, int* Kdiv, uint32* bestdco);
+uint32 ComboDpllLinkRate(int which);
 
 status_t ProgramPLL(int which, int Pdiv, int Qdiv, int Kdiv, uint32 dcoKhz, uint32 ddiClockOff);
 
