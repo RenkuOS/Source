@@ -86,9 +86,34 @@ udf_identify_partition(int fd, partition_data *partition, void **_cookie)
 	partition_descriptor partitionDescriptors[kMaxPartitionDescriptors];
 	uint8 descriptorCount = kMaxPartitionDescriptors;
 	uint32 blockShift;
-	status_t error = udf_recognize(fd, partition->offset, partition->size,
-		partition->block_size, blockShift, primaryVolumeDescriptor,
-		logicalVolumeDescriptor, partitionDescriptors, descriptorCount);
+	uint32 blockSize = partition->block_size;
+	status_t error = B_BAD_VALUE;
+	bool validBlockSizeHint = blockSize != 0 && (blockSize & (blockSize - 1)) == 0;
+	if (validBlockSizeHint) {
+		error = udf_recognize(fd, partition->offset, partition->size,
+			blockSize, blockShift, primaryVolumeDescriptor,
+			logicalVolumeDescriptor, partitionDescriptors, descriptorCount);
+	}
+
+	if (!validBlockSizeHint) {
+		// The partition block size is not always meaningful for raw optical
+		// images, and another filesystem probe may have replaced it with a
+		// filesystem-specific value.  Try the standard sector sizes rather
+		// than rejecting the volume merely because that hint is unusable.
+		static const uint32 kFallbackBlockSizes[] = { 2048, 512, 1024, 4096 };
+		for (uint32 i = 0; i < sizeof(kFallbackBlockSizes)
+				/ sizeof(kFallbackBlockSizes[0]); i++) {
+			blockSize = kFallbackBlockSizes[i];
+			if (blockSize == partition->block_size)
+				continue;
+			descriptorCount = kMaxPartitionDescriptors;
+			error = udf_recognize(fd, partition->offset, partition->size,
+				blockSize, blockShift, primaryVolumeDescriptor,
+				logicalVolumeDescriptor, partitionDescriptors, descriptorCount);
+			if (error == B_OK)
+				break;
+		}
+	}
 	if (error != B_OK)
 		return -1;
 
