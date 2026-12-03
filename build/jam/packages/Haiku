@@ -492,6 +492,7 @@ AddDirectoryToPackage add-ons input_server methods ;
 
 AddFilesToPackage add-ons kernel network :
 	<net>notifications
+	<net>policy
 	stack
 	;
 AddFilesToPackage add-ons kernel network :
