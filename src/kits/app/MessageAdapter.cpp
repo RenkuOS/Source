@@ -254,6 +254,8 @@ MessageAdapter::ConvertToKMessage(const BMessage* from, KMessage& to)
 	BMessage::message_header* header = fromPrivate.GetMessageHeader();
 	uint8* data = fromPrivate.GetMessageData();
 
+	to.SetWhat(from->what);
+
 	// Iterate through the fields and import them in the target message
 	BMessage::field_header* field = fromPrivate.GetMessageFields();
 	for (uint32 i = 0; i < header->field_count; i++, field++) {
