@@ -1350,6 +1350,34 @@ hda_codec_delete_audio_group(hda_audio_group* audioGroup)
 }
 
 
+/*!	Returns whether \a widget is a converter a stream can use: an analog
+	stereo audio output or input with at least one sample format. Digital
+	converters, such as the ones of HDMI and DisplayPort codecs, are not
+	supported.
+*/
+static bool
+hda_widget_is_usable_converter(const hda_widget& widget)
+{
+	return (widget.type == WT_AUDIO_OUTPUT || widget.type == WT_AUDIO_INPUT)
+		&& (widget.capabilities.audio
+			& (AUDIO_CAP_STEREO | AUDIO_CAP_DIGITAL)) == AUDIO_CAP_STEREO
+		&& widget.d.io.formats != 0;
+}
+
+
+/*!	Returns whether \a audioGroup has a converter that a stream can use. */
+static bool
+hda_audio_group_has_usable_converter(hda_audio_group* audioGroup)
+{
+	for (uint32 i = 0; i < audioGroup->widget_count; i++) {
+		if (hda_widget_is_usable_converter(audioGroup->widgets[i]))
+			return true;
+	}
+
+	return false;
+}
+
+
 static status_t
 hda_codec_new_audio_group(hda_codec* codec, uint32 audioGroupNodeID)
 {
@@ -1374,6 +1402,12 @@ hda_codec_new_audio_group(hda_codec* codec, uint32 audioGroupNodeID)
 	if (status != B_OK)
 		goto err;
 
+	// Skip the group before touching its pins if no stream could use it
+	if (!hda_audio_group_has_usable_converter(audioGroup)) {
+		status = B_NOT_SUPPORTED;
+		goto err;
+	}
+
 	// Setup for worst-case scenario; we cannot find any output Pin Widgets
 	status = ENODEV;
 
@@ -1394,6 +1428,7 @@ hda_codec_new_audio_group(hda_codec* codec, uint32 audioGroupNodeID)
 	}
 
 err:
+	free(audioGroup->multi);
 	free(audioGroup->widgets);
 	free(audioGroup);
 	return status;
@@ -1498,9 +1533,7 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 		}
 
 		if (widget.type != type || (widget.flags & flags) == 0
-			|| (widget.capabilities.audio
-				& (AUDIO_CAP_STEREO | AUDIO_CAP_DIGITAL)) != AUDIO_CAP_STEREO
-			|| widget.d.io.formats == 0)
+			|| !hda_widget_is_usable_converter(widget))
 			continue;
 
 		if (count == 0) {
@@ -1556,6 +1589,7 @@ hda_codec_new(hda_controller* controller, uint32 codecAddress)
 	}
 
 	status_t status;
+	uint32 skippedAudioGroups = 0;
 
 	codec->controller = controller;
 	codec->addr = codecAddress;
@@ -1637,6 +1671,15 @@ hda_codec_new(hda_controller* controller, uint32 codecAddress)
 			}
 
 			status_t status = hda_codec_new_audio_group(codec, nodeID);
+			if (status == B_NOT_SUPPORTED) {
+				dprintf("hda: codec %" B_PRIu32 " (%04" B_PRIx16 ":%04"
+					B_PRIx16 "): audio function group %" B_PRIu32 " has no "
+					"analog stereo converter (HDMI/DisplayPort audio is not "
+					"supported), skipped\n", codecAddress,
+					response.vendor, response.device, nodeID);
+				skippedAudioGroups++;
+				continue;
+			}
 			if (status != B_OK) {
 				ERROR("Failed to setup new audio function group (%s)!\n",
 					strerror(status));
@@ -1653,6 +1696,12 @@ hda_codec_new(hda_controller* controller, uint32 codecAddress)
 		(uint32)codec->subsystem_id,
 		response.major, response.minor, response.revision, response.stepping,
 		codec->quirks);
+
+	if (codec->num_audio_groups == 0 && skippedAudioGroups > 0) {
+		// Nothing left to drive, and the unsolicited response handler expects
+		// an audio group
+		goto err;
+	}
 
 	codec->unsol_response_thread = spawn_kernel_thread(
 		(status_t(*)(void*))hda_codec_switch_handler,
