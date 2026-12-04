@@ -23,6 +23,8 @@
 device_manager_info* gDeviceManager;
 i2c_for_controller_interface* gI2c;
 acpi_module_info* gACPI;
+static int32 sACPIUsers;
+	// front-ends that hold the ACPI module, see pch_i2c_acpi_std_ops()
 static pci_module_info* sPCI;
 
 
@@ -749,12 +751,46 @@ uninit_bus(void* bus_cookie)
 }
 
 
+/*!	The std_ops of the ACPI and PCI front-ends. Both find the devices on
+	their bus through ACPI, so they need the ACPI module, as when it was a
+	dependency of the whole driver; a front-end fails to load without it.
+	The device tree front-end does not use ACPI, so that the driver also
+	loads on platforms that have none.
+	The module manager calls this with its lock held, so the count needs no
+	lock of its own.
+*/
+status_t
+pch_i2c_acpi_std_ops(int32 op, ...)
+{
+	switch (op) {
+		case B_MODULE_INIT:
+		{
+			acpi_module_info* acpi;
+			status_t status = get_module(B_ACPI_MODULE_NAME,
+				(module_info**)&acpi);
+			if (status != B_OK)
+				return status;
+			if (sACPIUsers++ == 0)
+				gACPI = acpi;
+			return B_OK;
+		}
+
+		case B_MODULE_UNINIT:
+			if (--sACPIUsers == 0)
+				gACPI = NULL;
+			put_module(B_ACPI_MODULE_NAME);
+			return B_OK;
+	}
+
+	return B_BAD_VALUE;
+}
+
+
 //	#pragma mark -
 
 
 module_dependency module_dependencies[] = {
 	{ B_DEVICE_MANAGER_MODULE_NAME, (module_info**)&gDeviceManager },
-	{ B_ACPI_MODULE_NAME, (module_info**)&gACPI },
 	{ I2C_FOR_CONTROLLER_MODULE_NAME, (module_info**)&gI2c },
 	{ B_PCI_MODULE_NAME, (module_info**)&sPCI },
 	{}
@@ -789,6 +825,7 @@ static i2c_sim_interface sPchI2cDeviceModule = {
 module_info* modules[] = {
 	(module_info* )&gPchI2cAcpiDevice,
 	(module_info* )&gPchI2cPciDevice,
+	(module_info* )&gPchI2cFdtDevice,
 	(module_info* )&sPchI2cDeviceModule,
 	NULL
 };

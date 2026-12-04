@@ -525,8 +525,12 @@ arp_set_local_entry(arp_protocol* protocol, const sockaddr* local)
 		// Gratuitous ARP Announcement
 		net_buffer* buffer = arp_prepare_request(protocol->interface->device,
 			inetAddress, inetAddress);
-		if (buffer != NULL)
-			protocol->next->module->send_data(protocol->next, buffer);
+		if (buffer != NULL) {
+			status_t status = protocol->next->module->send_data(protocol->next,
+				buffer);
+			if (status < B_OK)
+				gBufferModule->free(buffer);
+		}
 	}
 
 	arp_entry* entry;
@@ -787,6 +791,18 @@ arp_timer(struct net_timer *timer, void *data)
 			if ((entry->flags & ARP_FLAG_REMOVED) != 0) {
 				// The entry has already been removed, and is about to be
 				// deleted
+				break;
+			}
+
+			// The state was read before the lock was taken. If the entry was
+			// updated in the meantime it is no longer due for removal: making
+			// it permanent or local resets the state, and restarting its timer
+			// schedules it again (the timer thread sets due to -1 before it
+			// calls us). cancel_timer() does not stop a timer that is already
+			// running, so this is the only place to notice.
+			if ((entry->timer_state != ARP_STATE_REMOVE_FAILED
+					&& entry->timer_state != ARP_STATE_STALE)
+				|| entry->timer.due > 0) {
 				break;
 			}
 

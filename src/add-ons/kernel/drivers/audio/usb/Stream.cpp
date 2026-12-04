@@ -75,6 +75,8 @@ Stream::Stream(Device* device, size_t interface, usb_interface_list* List)
 	fErrorCount(0),
 	fOverflowCount(0),
 	fMaxPending(0),
+	fMirroredRejected(0),
+	fCarryDroppedFrames(0),
 	fStartingFrame(0),
 	fNextStartFrame(0),
 	fFrameChainValid(false),
@@ -411,6 +413,12 @@ Stream::OnRemove()
 void
 Stream::_ReportRunHealth()
 {
+	if (fMirroredRejected != 0 || fCarryDroppedFrames != 0) {
+		TRACE(ERR, "pb run summary: %" B_PRIu32 " capture packet sizes too"
+			" far from the playback rate to replay, %" B_PRIu32 " staged"
+			" frames dropped\n", fMirroredRejected, fCarryDroppedFrames);
+	}
+
 	if (fGapCount == 0 && fMediaLateCount == 0 && fErrorCount == 0
 		&& fOverflowCount == 0)
 		return;
@@ -1388,6 +1396,8 @@ Stream::_Start()
 		fErrorCount = 0;
 		fOverflowCount = 0;
 		fMaxPending = 0;
+		fMirroredRejected = 0;
+		fCarryDroppedFrames = 0;
 
 		// ISODIAG counters are per-run, like everything above: a cumulative
 		// figure spanning several starts cannot be compared against a single
@@ -1695,8 +1705,28 @@ Stream::_QueueNextTransfer(size_t mediaSlot, size_t queuedBuffer, bool start,
 				availableBytes / stride, stride, emitted);
 
 			size_t consumed = emitted * stride;
+			size_t carryStart = consumed;
 			fPlaybackCarryLength = availableBytes - consumed;
-			memcpy(fPlaybackCarry, scratch + consumed, fPlaybackCarryLength);
+
+			// The remainder has room for 8 x wMaxPacketSize (see
+			// _SetupBuffers), and the next transfer stages it in front of a
+			// whole media buffer in a slot with exactly that much to spare.
+			// A transfer normally sends all but less than one packet of what
+			// it staged, but one that runs out of packet descriptors first
+			// leaves more. When the device's packets are far smaller than
+			// this stream's rate needs, that is most of a buffer per
+			// transfer, and the remainder, unbounded, was copied past the end
+			// of the staging area: a kernel page fault on the host
+			// controller's completion thread. Keep the newest frames that fit
+			// and drop the oldest; the run summary counts them.
+			size_t carryLimit = 8 * (size_t)fMaxPacketSize / stride * stride;
+			if (fPlaybackCarryLength > carryLimit) {
+				size_t dropped = fPlaybackCarryLength - carryLimit;
+				fCarryDroppedFrames += dropped / stride;
+				carryStart += dropped;
+				fPlaybackCarryLength = carryLimit;
+			}
+			memcpy(fPlaybackCarry, scratch + carryStart, fPlaybackCarryLength);
 
 			// The per-second "pb sched" diagnostic that measured this path lived
 			// here (packets / bytes / carry / freqm / non-zero counts). It did
@@ -1706,10 +1736,12 @@ Stream::_QueueNextTransfer(size_t mediaSlot, size_t queuedBuffer, bool start,
 			// compared against a no_feedback control. See
 			// docs/NEXT-SESSION-usb-audio.md.
 			//
-			// It did leave one unfixed finding: fPlaybackCarryLength grows
-			// monotonically (~one frame per second, never draining) against a
-			// fixed 8 * wMaxPacketSize carry budget, so it overflows in roughly
-			// 8 minutes of continuous playback. Measured, not yet fixed.
+			// It also measured fPlaybackCarryLength growing monotonically
+			// (~one frame per second, never draining) against the fixed
+			// 8 * wMaxPacketSize carry budget, which it would outgrow in
+			// roughly 8 minutes of continuous playback. The bound above keeps
+			// that from writing past the staging area; the cause of the
+			// growth itself is not known.
 			status = gUSBModule->queue_isochronous(fStreamEndpoint,
 				scratch, consumed, descriptors, packetsCount,
 				&fStartingFrame, USB_ISO_ASAP,
@@ -1886,6 +1918,17 @@ Stream::_FillPlaybackPackets(usb_iso_packet_descriptor* descriptors,
 	} else
 		freqm = (uint32)atomic_get(&fCurrentFreq);
 
+	// The frame counts a mirrored packet may carry: this stream's nominal
+	// rate per service interval, in the same window freqm is clamped to,
+	// widened to whole frames, since a packet is a frame over or under the
+	// exact figure. A capture packet outside it is not clock drift but a
+	// capture stream at another rate (see the loop below). fNominalFreq is
+	// per microframe; a full-speed interval counts 1 ms frames.
+	uint32 intervalShift = fDataInterval + (fDevice->fHighSpeed ? 0 : 3);
+	uint32 mirroredMin = (uint32)((((uint64)fNominalFreq
+		- fNominalFreq / 128) << intervalShift) >> 16);
+	uint32 mirroredMax = (uint32)(((((uint64)fNominalFreq
+		+ fNominalFreq / 128) << intervalShift) + 0xffff) >> 16);
 
 	emitted = 0;
 	size_t count = 0;
@@ -1943,6 +1986,19 @@ Stream::_FillPlaybackPackets(usb_iso_packet_descriptor* descriptors,
 			// packet in its place so the interval alignment is kept -- also,
 			// an empty isochronous OUT packet cannot be queued on this stack.
 			fDevice->PopFeedbackPacket();
+			useMirrored = false;
+		}
+		if (useMirrored
+			&& (mirrored < mirroredMin || mirrored > mirroredMax)) {
+			// The capture stream runs at another rate: on a device whose
+			// input and output share a clock, a rate set on one direction
+			// only. Replaying its sizes would send a fraction or a multiple of
+			// the frames each interval needs at this stream's rate; a
+			// fraction left most of every buffer staged (see the carry bound
+			// in _QueueNextTransfer). Size the packet from the rate law, as
+			// for a missed interval.
+			fDevice->PopFeedbackPacket();
+			fMirroredRejected++;
 			useMirrored = false;
 		}
 		if (useMirrored) {

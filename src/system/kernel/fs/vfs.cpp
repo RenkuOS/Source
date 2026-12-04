@@ -2075,8 +2075,8 @@ get_root_vnode(bool kernel)
 	Neither the returned path nor the leaf name can be expected to be
 	canonical.
 
-	\param path The path to be analyzed. Must be able to store at least one
-		   additional character.
+	\param path The path to be analyzed. Must be a buffer of
+		   B_PATH_NAME_LENGTH bytes.
 	\param filename The buffer into which the leaf name will be written.
 		   Must be of size B_FILE_NAME_LENGTH at least.
 	\return \c B_OK, if everything went fine, \c B_NAME_TOO_LONG, if the leaf
@@ -2116,6 +2116,11 @@ get_dir_path_and_leaf(char* path, char* filename)
 
 		// normal leaf: replace the leaf portion of the path with a '.'
 		if (strlcpy(filename, last, B_FILE_NAME_LENGTH) >= B_FILE_NAME_LENGTH)
+			return B_NAME_TOO_LONG;
+
+		// "./" is one character longer than a one character leaf: it must
+		// still fit the B_PATH_NAME_LENGTH buffer of every caller.
+		if ((size_t)(last - path) + 3 > B_PATH_NAME_LENGTH)
 			return B_NAME_TOO_LONG;
 
 		last[0] = '.';

@@ -9,9 +9,13 @@
 #include "DateTime.h"
 #include <List.h>
 #include <Locker.h>
+#include <String.h>
+
+#include "HashMap.h"
+#include "HashString.h"
 
 class BFile;
-class BString;
+class BPath;
 
 
 class BrowsingHistoryItem {
@@ -66,6 +70,10 @@ public:
 			void				SetMaxHistoryItemAge(int32 days);
 			int32				MaxHistoryItemAge() const;
 
+	// Writes the history to disk if a save is pending. Called by the
+	// application when it receives MSG_SAVE_BROWSING_HISTORY.
+			void				SaveIfNeeded();
+
 private:
 								BrowsingHistory();
 	virtual						~BrowsingHistory();
@@ -75,16 +83,26 @@ private:
 									bool invoke);
 
 			void				_LoadSettings();
+			void				_ScheduleSave();
 			void				_SaveSettings();
+			bool				_SettingsPath(BPath& path) const;
 			bool				_OpenSettingsFile(BFile& file, uint32 mode);
 
 private:
+	typedef HashMap<HashString, BrowsingHistoryItem*> ItemMap;
+
 			BList				fHistoryItems;
+			ItemMap				fItemsByURL;
 			int32				fMaxHistoryItemAge;
 
 	static	BrowsingHistory		sDefaultInstance;
 			bool				fSettingsLoaded;
+			bool				fSaveScheduled;
 };
+
+
+// Sent to be_app to write out pending history changes.
+static const uint32 MSG_SAVE_BROWSING_HISTORY = 'svbh';
 
 
 #endif // BROWSING_HISTORY_H

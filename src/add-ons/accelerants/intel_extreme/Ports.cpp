@@ -26,6 +26,7 @@
 #include "FlexibleDisplayInterface.h"
 #include "PanelFitter.h"
 #include "TigerLakePLL.h"
+#include "ValleyViewPLL.h"
 
 #include <new>
 
@@ -1563,11 +1564,13 @@ DigitalPort::SetDisplayMode(display_mode* target, uint32 colorMode)
 	// Program general pipe config
 	fPipe->Configure(target);
 
-	// shortcut: there is no Valleyview DPLL programming (it sits behind the
-	// DPIO sideband), so keep the clock the firmware set up; the mode list
-	// only offers the firmware's mode there (create_mode_list()). Upgrade
-	// once compute_pll_divisors() handles Valleyview.
-	if (!gInfo->shared_info->device_type.InGroup(INTEL_GROUP_VLV)) {
+	if (gInfo->shared_info->device_type.InGroup(INTEL_GROUP_VLV)) {
+		// The Valleyview PLL and PHY sit behind the DPIO sideband.
+		status_t status = vlv_set_hdmi_clock(fPipe->Index(), PortIndex(),
+			_PortRegister(), target->timing.pixel_clock);
+		if (status != B_OK)
+			return status;
+	} else {
 		pll_divisors divisors;
 		compute_pll_divisors(&target->timing, &divisors, false);
 
@@ -1639,6 +1642,15 @@ HDMIPort::IsConnected()
 		return false;
 
 	return HasEDID();
+}
+
+
+uint32
+HDMIPort::MaxPixelClock()
+{
+	if (gInfo->shared_info->device_type.InGroup(INTEL_GROUP_VLV))
+		return VLV_HDMI_MAX_PIXEL_CLOCK;
+	return 0;
 }
 
 
@@ -3102,7 +3114,7 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 			ERROR("%s: enabling %s failed: %s\n", __func__, PortName(), strerror(status));
 			return status;
 		}
-	} else if (keepLink) {
+	} else if (keepLink || _KeepLitComboDpLink(hardwareTarget, transcoder)) {
 		// the DP link clock is fixed, the pixel clock is only expressed through M/N
 	} else {
 		// Tiger Lake
@@ -3566,6 +3578,58 @@ DigitalDisplayInterface::_ReadLiveLink()
 		}
 	}
 	return false;
+}
+
+
+/*!	On a Tiger Lake combo PHY port the BIOS lit for DP (an eDP panel, mostly),
+	keep the link it trained when the mode fits it, as Linux does when it keeps
+	the BIOS state (fastset): the link rate comes from the DPLL feeding the
+	port, the lane count from the transcoder. The link is not trained here:
+	the BIOS may have chosen an eDP 1.4 intermediate rate (3.24 Gbit/s) that
+	the generic DP PLL setting (2.7 Gbit/s) cannot replace without training.
+*/
+bool
+DigitalDisplayInterface::_KeepLitComboDpLink(const display_timing& timing,
+	uint32 transcoder)
+{
+	if (gInfo->shared_info->device_type.Generation() != 12
+		|| PortIndex() < INTEL_PORT_A || PortIndex() > INTEL_PORT_C
+		|| fPipe->TranscoderMode() != PIPE_DDI_MODE_DP_SST) {
+		return false;
+	}
+
+	const uint32 phy = PortIndex() - INTEL_PORT_A;
+	if ((read32(kComboPhyBufferControl[phy]) & DDI_BUF_CTL_ENABLE) == 0)
+		return false;
+
+	uint32 funcCtl = read32(ddi_func_ctl_register(transcoder));
+	if ((funcCtl & PIPE_DDI_FUNC_CTL_ENABLE) == 0)
+		return false;
+
+	uint32 clocks = read32(TGL_DPCLKA_CFGCR0);
+	uint32 dpll = (clocks >> (2 * phy)) & 3;
+	if ((clocks & kComboPhyClockOff[phy]) != 0 || dpll > 1)
+		return false;
+
+	uint32 linkRate = ComboDpllLinkRate(dpll);
+	uint32 lanes = ((funcCtl & PIPE_DDI_DP_WIDTH_MASK) >> PIPE_DDI_DP_WIDTH_SHIFT) + 1;
+	if (linkRate == 0) {
+		ERROR("%s: %s: DPLL %" B_PRIu32 " is not running\n", __func__, PortName(), dpll);
+		return false;
+	}
+
+	// 24 bits per pixel: 3 bytes per pixel clock, one byte per lane per link clock
+	if ((uint64)timing.pixel_clock * 3 > (uint64)linkRate * lanes) {
+		TRACE("%s: %s: the BIOS link (%" B_PRIu32 " kHz x %" B_PRIu32 ") is too slow for "
+			"%" B_PRIu32 " kHz\n", __func__, PortName(), linkRate, lanes, timing.pixel_clock);
+		return false;
+	}
+
+	fLinkRate = linkRate;
+	fLaneCount = lanes;
+	TRACE("%s: %s: keeping the BIOS DP link (DPLL %" B_PRIu32 ", %" B_PRIu32 " kHz x %"
+		B_PRIu32 ")\n", __func__, PortName(), dpll, fLinkRate, fLaneCount);
+	return true;
 }
 
 
