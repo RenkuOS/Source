@@ -1762,12 +1762,21 @@ TRoster::_HandleGetRecentEntries(BMessage* request)
 			typeError = fileTypes ? B_OK : B_NO_MEMORY;
 		}
 		if (!typeError) {
+			// all entries must be valid for the cleanup below
+			for (int i = 0; i < fileTypesCount; i++)
+				fileTypes[i] = NULL;
+
 			for (int i = 0; !error && i < fileTypesCount; i++) {
 				const char* type;
-				if (request->FindString("file type", i, &type) == B_OK) {
-					fileTypes[i] = new(nothrow) char[B_MIME_TYPE_LENGTH];
-					error = fileTypes[i] ? B_OK : B_NO_MEMORY;
-						// Yes, I do mean to use "error" here, not "typeError"
+				if (request->FindString("file type", i, &type) != B_OK
+					|| strlen(type) >= B_MIME_TYPE_LENGTH) {
+					error = B_BAD_VALUE;
+					break;
+				}
+				fileTypes[i] = new(nothrow) char[B_MIME_TYPE_LENGTH];
+				error = fileTypes[i] ? B_OK : B_NO_MEMORY;
+					// Yes, I do mean to use "error" here, not "typeError"
+				if (!error) {
 					BPrivate::Storage::to_lower(type, fileTypes[i]);
 						// Types are expected to be lowercase
 				}
@@ -1778,10 +1787,13 @@ TRoster::_HandleGetRecentEntries(BMessage* request)
 	if (!error) {
 		const char* sig;
 		error = request->FindString("app sig", &sig);
+		if (!error && strlen(sig) >= B_MIME_TYPE_LENGTH)
+			error = B_BAD_VALUE;
 		if (!error) {
 			appSig = new(nothrow) char[B_MIME_TYPE_LENGTH];
 			error = appSig ? B_OK : B_NO_MEMORY;
-			BPrivate::Storage::to_lower(sig, appSig);
+			if (!error)
+				BPrivate::Storage::to_lower(sig, appSig);
 		} else if (error == B_NAME_NOT_FOUND)
 			error = B_OK;
 	}
