@@ -63,6 +63,11 @@ void scheduler_on_thread_init(Thread* thread);
 */
 void scheduler_on_thread_destroy(Thread* thread);
 
+/*!	Called by an exiting thread with the lock of \a creator held: the team
+	that started it (its parent team, for a team's main thread).
+*/
+void scheduler_on_thread_exit(Thread* thread, Team* creator);
+
 /*!	Called in the early boot process to start thread scheduling on the
 	current CPU.
 	The function is called once for each CPU.
