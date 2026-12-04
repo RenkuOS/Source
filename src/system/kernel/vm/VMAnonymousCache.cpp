@@ -453,6 +453,31 @@ VMAnonymousCache::~VMAnonymousCache()
 	fNoSwapPages = NULL;
 
 	_FreeSwapPageRange(virtual_base, virtual_end, false);
+
+	if (fAllocatedSwapSize > 0) {
+		// Pages that were busy when the cache shrank, or whose swap write
+		// finished after they had been removed, can leave swap slots outside
+		// [virtual_base, virtual_end). Free those too, or the reservation
+		// given back below would no longer cover them.
+		WriteLocker locker(sSwapHashLock);
+		SwapHashTable::Iterator it = sSwapHashTable.GetIterator();
+		while (swap_block* swapBlock = it.Next()) {
+			if (swapBlock->key.cache != this)
+				continue;
+
+			for (uint32 i = 0; i < SWAP_BLOCK_PAGES; i++) {
+				if (swapBlock->swap_slots[i] == SWAP_SLOT_NONE)
+					continue;
+				swap_slot_dealloc(swapBlock->swap_slots[i], 1);
+				fAllocatedSwapSize -= B_PAGE_SIZE;
+			}
+
+			sSwapHashTable.RemoveUnchecked(swapBlock);
+			object_cache_free(sSwapBlockCache, swapBlock,
+				CACHE_DONT_WAIT_FOR_MEMORY | CACHE_DONT_LOCK_KERNEL_SPACE);
+		}
+	}
+
 	swap_space_unreserve(fReservedSwapSize);
 	vm_unreserve_memory_or_swap(fCommittedSize);
 }
