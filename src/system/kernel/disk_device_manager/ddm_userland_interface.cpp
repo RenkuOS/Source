@@ -700,17 +700,25 @@ _user_resize_partition(partition_id partitionID, int32* _changeCounter,
 	locker.Unlock();
 
 	// resize contents first, if shrinking
-	if (child->DiskSystem() && contentSize < child->ContentSize())
+	if (child->DiskSystem() && contentSize < child->ContentSize()) {
 		error = child->DiskSystem()->Resize(child, contentSize, DUMMY_JOB_ID);
+		if (error == B_OK)
+			child->SetContentSize(contentSize);
+	}
 
 	// resize the partition
-	if (error == B_OK && size != child->Size())
+	if (error == B_OK && size != child->Size()) {
 		error = diskSystem->ResizeChild(child, size, DUMMY_JOB_ID);
+		if (error == B_OK)
+			error = child->PublishSize();
+	}
 
 	// resize contents last, if growing
 	if (error == B_OK && child->DiskSystem()
 		&& contentSize > child->ContentSize()) {
 		error = child->DiskSystem()->Resize(child, contentSize, DUMMY_JOB_ID);
+		if (error == B_OK)
+			child->SetContentSize(contentSize);
 	}
 
 	// re-lock and unmark busy
