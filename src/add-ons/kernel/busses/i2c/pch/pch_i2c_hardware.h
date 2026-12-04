@@ -59,6 +59,8 @@
 #define PCH_IC_CLR_START_DET	0x64
 #define PCH_IC_CLR_GEN_CALL		0x68
 #define PCH_IC_ENABLE			0x6c
+#define PCH_IC_ENABLE_ENABLE		(1 << 0)
+#define PCH_IC_ENABLE_ABORT		(1 << 1)
 #define PCH_IC_STATUS			0x70
 #define PCH_IC_STATUS_ACTIVITY		0x1
 #define PCH_IC_TXFLR			0x74
