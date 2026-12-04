@@ -11,7 +11,6 @@
 #include <NetworkInterface.h>
 #include <OS.h>
 
-#include <atomic>
 #include <netinet/in.h>
 
 
@@ -83,7 +82,7 @@ private:
 			int					fSocket;
 			int					fWakeRead;
 			int					fWakeWrite;
-			std::atomic<int32>	fStop;
+			int32				fStop;
 			uint8				fMAC[6];
 			bool				fHaveMAC;
 			bool				fHaveDefaultRoute;

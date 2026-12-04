@@ -8,7 +8,6 @@
 
 #include "AutoconfigClient.h"
 
-#include <atomic>
 #include <netinet/in.h>
 
 
@@ -39,7 +38,7 @@ private:
 			int					fSocket;
 			int					fWakeRead;
 			int					fWakeWrite;
-			std::atomic<int32>	fStop;
+			int32				fStop;
 			uint8				fMAC[6];
 			uint32				fTransaction;
 			uint8				fExchange;
