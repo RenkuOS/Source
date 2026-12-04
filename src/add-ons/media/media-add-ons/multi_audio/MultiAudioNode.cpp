@@ -132,6 +132,17 @@ playback_buffer_bytes(uint32 frames, const media_format& format)
 }
 
 
+// The left channel of every stereo pair. A channel of a stereo bus with one of
+// these starts a bus port of its own (a stereo pair); any other joins the bus
+// before it. Only B_CHANNEL_LEFT used to count, so a quad device labelled
+// front L/R + rear L/R, both stereo buses (the Hercules DJ Console RMX, USB
+// channel config 0x33), became one 4-channel bus: the system mixer played its
+// stereo into both pairs, and the rear pair could not be chosen as an output.
+static const uint32 kStereoPairLeft = B_CHANNEL_LEFT | B_CHANNEL_REARLEFT
+	| B_CHANNEL_FRONT_LEFT_CENTER | B_CHANNEL_SIDE_LEFT
+	| B_CHANNEL_TOP_FRONT_LEFT | B_CHANNEL_TOP_BACK_LEFT;
+
+
 // This represents a hardware output.
 class node_input {
 public:
@@ -364,6 +375,7 @@ MultiAudioNode::MultiAudioNode(BMediaAddOn* addon, const char* name,
 	fDevice(device),
 	fWeb(NULL),
 	fBufferLabelsRate(0),
+	fBufferLabelsInputRate(0),
 	fBufferLabelsDefault(0),
 	fConfig()
 {
@@ -580,7 +592,7 @@ MultiAudioNode::NodeRegistered()
 			|| ((description.channels[currentId].designations
 					& B_CHANNEL_STEREO_BUS) != 0
 				&& ((description.channels[i].designations
-						& B_CHANNEL_LEFT) != 0
+						& kStereoPairLeft) != 0
 					|| (description.channels[i].designations
 						& B_CHANNEL_STEREO_BUS) == 0))
 			|| ((description.channels[currentId].designations
@@ -627,7 +639,7 @@ MultiAudioNode::NodeRegistered()
 			|| ((description.channels[currentId].designations
 					& B_CHANNEL_STEREO_BUS) != 0
 				&& ((description.channels[i].designations
-						& B_CHANNEL_LEFT) != 0
+						& kStereoPairLeft) != 0
 					|| (description.channels[i].designations
 						& B_CHANNEL_STEREO_BUS) == 0))
 			|| ((description.channels[currentId].designations
@@ -1916,8 +1928,13 @@ MultiAudioNode::_SetParameterValue(int32 id, const void* value, size_t size)
 		status_t status = fDevice->SetMix(&info);
 		if (status != B_OK)
 			fprintf(stderr, "Failed on DRIVER_SET_MIX\n");
-		else
+		else {
 			_RememberValue(id, value, expectedSize);
+			// let open views, such as the Media preferences, show the change
+			// made by another program (setvolume)
+			BroadcastNewParameterValue(TimeSource()->Now(), id,
+				const_cast<void*>(value), size);
+		}
 	}
 }
 
@@ -2109,6 +2126,7 @@ MultiAudioNode::_CreateBufferFramesParameter(BParameterGroup* group)
 	// of one buffer, not the latency, which depends on the driver and the
 	// device as well (docs/LATENCY.md measures it).
 	fBufferLabelsRate = fDevice->FormatInfo().output.rate;
+	fBufferLabelsInputRate = fDevice->FormatInfo().input.rate;
 	fBufferLabelsDefault = _DefaultBufferLength();
 	float rate = MultiAudio::convert_to_sample_rate(fBufferLabelsRate);
 
@@ -2205,8 +2223,9 @@ MultiAudioNode::_OfferedBufferFrames(uint32 frames)
 
 /*!	Makes the parameter web again if the buffer size menu's labels are out
 	of date: the output rate changed, or the driver's default length became
-	known or changed with it. SetParameterWeb() deletes the old web and tells
-	watchers (Media preferences redraws on it).
+	known or changed with it, or the input rate changed, which sets the
+	capture lengths the items show ("; capture 441"). SetParameterWeb()
+	deletes the old web and tells watchers (Media preferences redraws on it).
 */
 void
 MultiAudioNode::_UpdateBufferFramesLabels()
@@ -2214,6 +2233,7 @@ MultiAudioNode::_UpdateBufferFramesLabels()
 	if (fWeb == NULL || !offers_buffer_frames(fDevice->Path()))
 		return;
 	if (fDevice->FormatInfo().output.rate == fBufferLabelsRate
+		&& fDevice->FormatInfo().input.rate == fBufferLabelsInputRate
 		&& _DefaultBufferLength() == fBufferLabelsDefault)
 		return;
 

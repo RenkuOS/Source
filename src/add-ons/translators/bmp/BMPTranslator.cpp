@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <new>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -344,6 +345,11 @@ identify_bmp_header(BPositionIO *inSource, translator_info *outInfo,
 		// check if msheader is valid
 		if (msheader.width == 0 || msheader.height == 0)
 			return B_NO_TRANSLATOR;
+		// reject dimensions whose B_RGB32 data size does not fit in int32
+		if (msheader.width == INT32_MIN || msheader.height == INT32_MIN
+			|| (int64)abs(msheader.width) * 4 * abs(msheader.height)
+				> INT32_MAX)
+			return B_NO_TRANSLATOR;
 		if (msheader.planes != 1)
 			return B_NO_TRANSLATOR;
 		if ((msheader.bitsperpixel != 1 ||
@@ -364,6 +370,9 @@ identify_bmp_header(BPositionIO *inSource, translator_info *outInfo,
 		if (!msheader.imagesize && msheader.compression)
 			return B_NO_TRANSLATOR;
 		if (msheader.colorsimportant > msheader.colorsused)
+			return B_NO_TRANSLATOR;
+		if (msheader.bitsperpixel <= 8
+			&& msheader.colorsused > (1U << msheader.bitsperpixel))
 			return B_NO_TRANSLATOR;
 
 		if (outInfo) {
@@ -426,6 +435,8 @@ identify_bmp_header(BPositionIO *inSource, translator_info *outInfo,
 
 		// check if msheader is valid
 		if (os2header.width == 0 || os2header.height == 0)
+			return B_NO_TRANSLATOR;
+		if ((int64)os2header.width * 4 * os2header.height > INT32_MAX)
 			return B_NO_TRANSLATOR;
 		if (os2header.planes != 1)
 			return B_NO_TRANSLATOR;
@@ -1486,7 +1497,7 @@ translate_from_bmppalr_to_bits(BPositionIO *inSource,
 		if (count) {
 			// abort if all of the pixels in the row
 			// have already been drawn to
-			if (bmppixcol == msheader.width) {
+			if (bmppixcol >= msheader.width) {
 				rd = -1;
 				break;
 			}
@@ -1519,6 +1530,11 @@ translate_from_bmppalr_to_bits(BPositionIO *inSource,
 			switch (code) {
 				// end of line
 				case 0:
+					// ignore end of line codes after the last row
+					if (bmppixrow >= rowCount) {
+						bmppixcol = 0;
+						break;
+					}
 					// if there are columns remaing on this
 					// line, set them to the color at index zero
 					if (bmppixcol < msheader.width)
@@ -1603,7 +1619,7 @@ translate_from_bmppalr_to_bits(BPositionIO *inSource,
 				default:
 					// abort if all of the pixels in the row
 					// have already been drawn to
-					if (bmppixcol == msheader.width) {
+					if (bmppixcol >= msheader.width) {
 						rd = -1;
 						break;
 					}
@@ -1756,6 +1772,7 @@ BMPTranslator::translate_from_bmp(BPositionIO *inSource, uint32 outType,
 
 		// read in palette and/or skip non-BMP data
 		uint8 bmppalette[1024];
+		memset(bmppalette, 0, sizeof(bmppalette));
 		off_t nskip = 0;
 		if (msheader.bitsperpixel == 1 ||
 			msheader.bitsperpixel == 4 ||
@@ -1769,6 +1786,8 @@ BMPTranslator::translate_from_bmp(BPositionIO *inSource, uint32 outType,
 
 			if (!msheader.colorsused)
 				msheader.colorsused = 1 << msheader.bitsperpixel;
+			if (msheader.colorsused > 256)
+				return B_NO_TRANSLATOR;
 
 			if (inSource->Read(bmppalette, msheader.colorsused *
 				palBytesPerPixel) !=

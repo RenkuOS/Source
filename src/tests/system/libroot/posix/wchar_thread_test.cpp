@@ -7,9 +7,10 @@
 
 /*!	Concurrent use of distinct locales from several threads. Every thread
 	sets its own C or POSIX locale with newlocale()/uselocale(), then converts
-	a long string with mbstowcs()/wcstombs(). The shared mbstate_t holds the
-	ICU converter; without the lock the converters get mixed up and the
-	converted text comes back wrong or libroot crashes.
+	a long string with mbstowcs()/wcstombs() and every byte of it with
+	btowc(). The shared mbstate_t holds the ICU converter; without the lock
+	the converters get mixed up and the converted text comes back wrong or
+	libroot crashes.
 */
 
 
@@ -51,7 +52,11 @@ convert(void* data)
 		memset(narrow, 0, sizeof(narrow));
 		size_t w = mbstowcs(wide, kText, 256);
 		size_t n = wcstombs(narrow, wide, 256);
-		if (w != strlen(kText) || n != w || memcmp(narrow, kText, n) != 0) {
+		bool bytesOk = true;
+		for (const char* c = kText; *c != '\0'; c++)
+			bytesOk = bytesOk && btowc((unsigned char)*c) == (wint_t)*c;
+		if (w != strlen(kText) || n != w || memcmp(narrow, kText, n) != 0
+			|| !bytesOk) {
 			pthread_mutex_lock(&sFailureLock);
 			if (sFailures < 5)
 				printf("thread %ld round %d: w=%zu n=%zu\n", id, round, w, n);

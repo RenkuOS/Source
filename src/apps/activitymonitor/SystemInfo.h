@@ -63,8 +63,8 @@ public:
 			uint32		MediaConnections() const;
 			uint32		MediaBuffers() const;
 
-			float		Temperature() const { return fTemperature; }
-	const	BString&	ThermalZone() const { return fThermalZone; }
+			float		Temperature(int32 sensor) const;
+
 private:
 			void		_RetrieveNetwork();
 
@@ -80,8 +80,7 @@ private:
 	uint32				fMediaNodes;
 	uint32				fMediaConnections;
 	uint32				fMediaBuffers;
-	float				fTemperature;
-	BString				fThermalZone;
+	SystemInfoHandler*	fHandler;
 };
 
 #endif	// SYSTEM_INFO_H
