@@ -1169,6 +1169,32 @@ void nvme_ctrlr_detach(struct nvme_ctrlr *ctrlr)
 }
 
 /*
+ * Reset a controller that stopped completing commands.
+ */
+int nvme_ctrlr_reset_hung(struct nvme_ctrlr *ctrlr)
+{
+	int ret;
+
+	pthread_mutex_lock(&ctrlr->lock);
+
+	if (ctrlr->failed) {
+		/*
+		 * A previous reset failed: the queues stay disabled, so fail
+		 * whatever has been submitted since instead of leaving it queued.
+		 */
+		nvme_ctrlr_fail(ctrlr);
+		ret = -1;
+	} else {
+		nvme_crit("Resetting controller\n");
+		ret = nvme_ctrlr_reset(ctrlr);
+	}
+
+	pthread_mutex_unlock(&ctrlr->lock);
+
+	return ret;
+}
+
+/*
  * Get a controller feature.
  */
 int nvme_ctrlr_get_feature(struct nvme_ctrlr *ctrlr,
