@@ -31,6 +31,12 @@ private:
 				bool			inUse;
 			};
 
+			struct DnsRecord {
+				in6_addr		address;
+				bigtime_t		validUntil;
+				bool			inUse;
+			};
+
 			struct PrefixRecord {
 				in6_addr		prefix;
 				in6_addr		address;
@@ -51,8 +57,9 @@ private:
 									int hopLimit);
 			status_t			_ApplyDefaultRoute(const sockaddr_in6& from,
 									uint32 ifIndex);
-			void				_ApplyResolver(BMessage& resolver,
-									int32 nameservers);
+			void				_UpdateDnsServer(const in6_addr& address,
+									uint32 lifetime, bigtime_t now);
+			void				_ApplyResolver();
 			void				_BuildSlaacAddress(const in6_addr& prefix,
 									in6_addr& out) const;
 			BString				_ToString(const in6_addr& address) const;
@@ -83,6 +90,7 @@ private:
 			sockaddr_in6		fDefaultGateway;
 			RouterRecord		fRouters[4];
 			PrefixRecord		fPrefixes[8];
+			DnsRecord			fDnsServers[8];
 };
 
 

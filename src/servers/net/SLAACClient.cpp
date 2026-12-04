@@ -72,6 +72,7 @@ SLAACClient::SLAACClient(BMessenger target, const char* device)
 	memset(&fDefaultGateway, 0, sizeof(fDefaultGateway));
 	memset(fRouters, 0, sizeof(fRouters));
 	memset(fPrefixes, 0, sizeof(fPrefixes));
+	memset(fDnsServers, 0, sizeof(fDnsServers));
 
 	int pipeFds[2];
 	if (pipe(pipeFds) == 0) {
@@ -119,6 +120,14 @@ SLAACClient::~SLAACClient()
 		wait_for_thread(thread, &result);
 		LockLooper();
 	}
+	// Withdraw the resolver source owned by this client as well as the
+	// addresses and routes below.
+	BMessage withdrawal(kMsgConfigureResolver);
+	withdrawal.AddString("device", Device());
+	withdrawal.AddString(kResolverFieldSource, kResolverSourceSLAAC);
+	withdrawal.AddBool(kResolverFieldActive, false);
+	Target().SendMessage(&withdrawal);
+
 	// The client goes away with the link (AutoconfigLooper deletes it on
 	// link down): take its addresses, on-link routes and default route with
 	// it, so a network switch does not leave the old prefix behind.
@@ -500,12 +509,68 @@ SLAACClient::_ExpireRouters()
 
 
 void
-SLAACClient::_ApplyResolver(BMessage& resolver, int32 nameservers)
+SLAACClient::_UpdateDnsServer(const in6_addr& address, uint32 lifetime,
+	bigtime_t now)
 {
-	if (nameservers <= 0)
+	if (IN6_IS_ADDR_UNSPECIFIED(&address) || IN6_IS_ADDR_LOOPBACK(&address)
+		|| IN6_IS_ADDR_MULTICAST(&address))
 		return;
+
+	DnsRecord* slot = NULL;
+	DnsRecord* freeSlot = NULL;
+	for (int32 i = 0; i < 8; i++) {
+		if (fDnsServers[i].inUse
+			&& memcmp(&fDnsServers[i].address, &address, sizeof(address)) == 0) {
+			slot = &fDnsServers[i];
+			break;
+		}
+		if (!fDnsServers[i].inUse && freeSlot == NULL)
+			freeSlot = &fDnsServers[i];
+	}
+
+	if (lifetime == 0) {
+		if (slot == NULL)
+			return;
+		slot->inUse = false;
+		slot->validUntil = 0;
+		syslog(LOG_INFO, "slaac %s: RDNSS %s withdrawn\n", Device(),
+			_ToString(address).String());
+		return;
+	}
+
+	if (slot == NULL) {
+		slot = freeSlot;
+		if (slot == NULL) {
+			syslog(LOG_ERR, "slaac %s: RDNSS table full\n", Device());
+			return;
+		}
+		slot->address = address;
+		slot->inUse = true;
+	}
+	slot->validUntil = lifetime == 0xffffffff ? 0
+		: now + (bigtime_t)lifetime * 1000000;
+}
+
+
+void
+SLAACClient::_ApplyResolver()
+{
+	BMessage resolver(kMsgConfigureResolver);
 	resolver.AddString("device", Device());
-	resolver.AddInt32("nameserver_count", nameservers);
+	resolver.AddString(kResolverFieldSource, kResolverSourceSLAAC);
+	resolver.AddBool(kResolverFieldActive, true);
+	int32 nameservers = 0;
+	for (int32 i = 0; i < 8; i++) {
+		if (!fDnsServers[i].inUse)
+			continue;
+		BString text = _ToString(fDnsServers[i].address);
+		if (text.Length() == 0)
+			continue;
+		resolver.AddString("nameserver", text.String());
+		nameservers++;
+	}
+	if (nameservers > 0)
+		resolver.AddInt32("nameserver_count", nameservers);
 	Target().SendMessage(&resolver);
 }
 
@@ -551,6 +616,20 @@ SLAACClient::_ExpirePrefixes()
 			_ToString(fPrefixes[i].prefix).String(), fPrefixes[i].length);
 		_WithdrawPrefix(fPrefixes[i]);
 	}
+
+	bool dnsExpired = false;
+	for (int32 i = 0; i < 8; i++) {
+		if (!fDnsServers[i].inUse || fDnsServers[i].validUntil == 0
+			|| now < fDnsServers[i].validUntil)
+			continue;
+		syslog(LOG_INFO, "slaac %s: RDNSS %s expired\n", Device(),
+			_ToString(fDnsServers[i].address).String());
+		fDnsServers[i].inUse = false;
+		fDnsServers[i].validUntil = 0;
+		dnsExpired = true;
+	}
+	if (dnsExpired)
+		_ApplyResolver();
 }
 
 
@@ -776,8 +855,6 @@ SLAACClient::_ApplyAdvert(const uint8* buffer, ssize_t bytes,
 
 	bool havePrefix = false;
 	bool addedAddress = false;
-	BMessage resolver(kMsgConfigureResolver);
-	int32 nameservers = 0;
 	uint8 raFlags = ra->nd_ra_flags_reserved;
 	bool managed = (raFlags & ND_RA_FLAG_MANAGED) != 0;
 	bool other = (raFlags & ND_RA_FLAG_OTHER) != 0;
@@ -825,17 +902,17 @@ SLAACClient::_ApplyAdvert(const uint8* buffer, ssize_t bytes,
 				return prefixStatus;
 			if (autonomous && prefixStatus == B_OK && valid > 0)
 				addedAddress = true;
-		} else if (type == kRdnsOption && bytesLen >= 24) {
+		} else if (type == kRdnsOption && bytesLen >= 24
+			&& (bytesLen - 8) % 16 == 0) {
+			uint32 lifetime;
+			memcpy(&lifetime, option + 4, sizeof(lifetime));
+			lifetime = ntohl(lifetime);
 			const uint8* addr = option + 8;
 			const uint8* addrEnd = option + bytesLen;
 			while (addr + 16 <= addrEnd) {
 				in6_addr dns;
 				memcpy(&dns, addr, 16);
-				BString text = _ToString(dns);
-				if (text.Length() > 0) {
-					resolver.AddString("nameserver", text.String());
-					nameservers++;
-				}
+				_UpdateDnsServer(dns, lifetime, system_time());
 				addr += 16;
 			}
 		}
@@ -843,7 +920,7 @@ SLAACClient::_ApplyAdvert(const uint8* buffer, ssize_t bytes,
 		option += bytesLen;
 	}
 
-	_ApplyResolver(resolver, nameservers);
+	_ApplyResolver();
 
 	if (!havePrefix) {
 		syslog(LOG_INFO, "slaac %s: RA from %s M=%d O=%d without SLAAC /64 "

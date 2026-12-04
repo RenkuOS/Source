@@ -209,6 +209,13 @@ DHCPv6Client::~DHCPv6Client()
 		wait_for_thread(thread, &result);
 		LockLooper();
 	}
+	// Withdraw the resolver source owned by this client as well as the lease.
+	BMessage withdrawal(kMsgConfigureResolver);
+	withdrawal.AddString("device", Device());
+	withdrawal.AddString(kResolverFieldSource, kResolverSourceDHCPv6);
+	withdrawal.AddBool(kResolverFieldActive, false);
+	Target().SendMessage(&withdrawal);
+
 	// The client goes away with the link: its address goes with it, so a
 	// network switch does not leave the old lease on the interface.
 	_ForgetLease();
@@ -657,9 +664,15 @@ DHCPv6Client::_HandleReply(const uint8* packet, ssize_t bytes, uint32 ifIndex)
 		}
 	}
 
-	if (nameservers > 0) {
+	if (type == kReply) {
+		// A Reply is the complete committed state of this source. If DNS is
+		// absent now, net_server must drop the servers committed by an earlier
+		// reply instead of keeping them until the client is destroyed.
 		resolver.AddString("device", Device());
-		resolver.AddInt32("nameserver_count", nameservers);
+		resolver.AddString(kResolverFieldSource, kResolverSourceDHCPv6);
+		resolver.AddBool(kResolverFieldActive, true);
+		if (nameservers > 0)
+			resolver.AddInt32("nameserver_count", nameservers);
 		Target().SendMessage(&resolver);
 	}
 
