@@ -1344,6 +1344,12 @@ ReaderImplBase::ReadUnsignedLEB128(uint64& _value)
 		if ((byte & 0x80) == 0)
 			break;
 		shift += 7;
+		if (shift > 63) {
+			// the value doesn't fit into 64 bits
+			fErrorOutput->PrintError("Error: Invalid LEB128 value: too "
+				"many bytes\n");
+			return B_BAD_DATA;
+		}
 	}
 
 	_value = result;
