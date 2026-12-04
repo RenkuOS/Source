@@ -46,6 +46,11 @@ static const off_t kKillLimit = 4 * VM_MEMORY_RESERVE_USER;
 // out (no swap, swap failing, zram refusing pages that don't compress).
 static const bigtime_t kPageStallLimit = 10000000;
 
+// When less than this part of the RAM isn't wired, nothing worth having can
+// be paged out, while a team that wires memory, or small requests that are
+// still served, keep the other two triggers quiet.
+static const page_num_t kPageableShare = 16;
+
 // Seen in QEMU: the free memory figure can still count a dead victim's
 // memory a moment after its address space is gone.
 static const bigtime_t kSettleTime = 2000000;
@@ -251,7 +256,9 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 /*level*/)
 	// never be met must not cost another team its life.
 	const off_t available = vm_available_memory();
 	const bigtime_t pageStall = vm_page_longest_reservation_wait();
-	if ((available >= kKillLimit && pageStall < kPageStallLimit)
+	const page_num_t pageable = vm_page_num_pageable_pages();
+	const bool wiredFull = pageable < vm_page_num_pages() / kPageableShare;
+	if ((available >= kKillLimit && pageStall < kPageStallLimit && !wiredFull)
 		|| system_time() < sSettledTime) {
 		return;
 	}
@@ -283,6 +290,10 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 /*level*/)
 	if (victimID < 0)
 		return;
 
+	if (wiredFull) {
+		dprintf("oom_killer: only %" B_PRIuPHYSADDR " pages aren't wired\n",
+			pageable);
+	}
 	if (pageStall >= kPageStallLimit) {
 		dprintf("oom_killer: a thread has waited %" B_PRId64 " s for a page\n",
 			pageStall / 1000000);

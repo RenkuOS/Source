@@ -3359,6 +3359,21 @@ vm_page_num_free_pages(void)
 }
 
 
+/*!	The pages that aren't wired: in use but pageable, cached, modified or
+	free. Unlocked, so only roughly right. When this gets small, nothing
+	can be paged out to make room, whatever swap there is.
+*/
+page_num_t
+vm_page_num_pageable_pages(void)
+{
+	const int64 count = (int64)sActivePageQueue.Count()
+		+ sInactivePageQueue.Count() + ModifiedPageQueue::GlobalModifiedCount()
+		+ sCachedPageQueue.Count() + sFreePageQueue.Count()
+		+ sClearPageQueue.Count();
+	return count > 0 ? count : 0;
+}
+
+
 page_num_t
 vm_page_num_unused_pages(void)
 {

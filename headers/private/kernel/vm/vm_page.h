@@ -51,6 +51,7 @@ void vm_page_requeue(struct vm_page *page, bool tail, struct VMPageQueue** _queu
 // get some data about the number of pages in the system
 page_num_t vm_page_num_pages(void);
 page_num_t vm_page_num_free_pages(void);
+page_num_t vm_page_num_pageable_pages(void);
 bigtime_t vm_page_longest_reservation_wait(void);
 void vm_page_hurry_team_waiters(team_id team);
 bool vm_page_reserve_pages_killable(struct vm_page_reservation* reservation,
