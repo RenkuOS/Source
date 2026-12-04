@@ -49,6 +49,8 @@
 #define POP3_RETRIEVAL_TIMEOUT 60000000
 #define CRLF	"\r\n"
 
+static const int32 kMaxLineLength = 65536;
+
 
 static void
 NotHere(BStringList& that, BStringList& otherList, BStringList* results)
@@ -715,6 +717,9 @@ POP3Protocol::Delete(int32 index)
 size_t
 POP3Protocol::MessageSize(int32 index)
 {
+	if (index < 0 || (size_t)index >= fSizes.size())
+		return 0;
+
 	return fSizes[index];
 }
 
@@ -743,6 +748,11 @@ POP3Protocol::ReceiveLine(BString& line)
 
 		if (c == '\n' || bytesReceived == 0)
 			break;
+
+		if (length >= kMaxLineLength) {
+			// Don't let a server grow the line without limit
+			return B_BUFFER_OVERFLOW;
+		}
 
 		if (c == '\r') {
 			flag = true;

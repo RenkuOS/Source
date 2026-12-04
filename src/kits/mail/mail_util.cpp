@@ -138,6 +138,9 @@ handle_non_rfc2047_encoding(char **buffer, size_t *bufferLength,
 
 		if (convert_to_utf8(B_ISO1_CONVERSION, string, &length,dest,
 			&destLength, &state) == B_OK) {
+			// Like realloc(), replace the caller's buffer; it must have
+			// been allocated with malloc() (see mail_util.h).
+			free(string);
 			*buffer = dest;
 			*bufferLength = destBufferLength;
 			*sourceLength = destLength;
@@ -1450,10 +1453,19 @@ extract_from_header(const BString& header, const BString& field,
 		crPos++;
 	}
 
-	size_t bufferSize = target.Length();
-	char* buffer = target.LockBuffer(bufferSize);
-	size_t length = rfc2047_to_utf8(&buffer, &bufferSize, bufferSize);
-	target.UnlockBuffer(length);
+	// rfc2047_to_utf8() may replace the buffer, so it has to come from
+	// malloc() rather than from the BString.
+	size_t length = target.Length();
+	size_t bufferSize = length + 1;
+	char* buffer = (char*)malloc(bufferSize);
+	if (buffer == NULL)
+		return B_NO_MEMORY;
+	memcpy(buffer, target.String(), bufferSize);
+
+	ssize_t convertedLength = rfc2047_to_utf8(&buffer, &bufferSize, length);
+	if (convertedLength >= 0)
+		target.SetTo(buffer, convertedLength);
+	free(buffer);
 
 	trim_white_space(target);
 
