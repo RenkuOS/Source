@@ -1066,7 +1066,7 @@ JPEGTranslator::Decompress(BPositionIO* in, BPositionIO* out,
 	// parse EXIF data and add it ioExtension, if any
 	jpeg_marker_struct* marker = cinfo.marker_list;
 	while (marker != NULL) {
-		if (marker->marker == MARKER_EXIF
+		if (marker->marker == MARKER_EXIF && marker->data_length >= 6
 			&& !strncmp((char*)marker->data, "Exif", 4)) {
 			if (ioExtension != NULL) {
 				// Strip EXIF header from TIFF data
