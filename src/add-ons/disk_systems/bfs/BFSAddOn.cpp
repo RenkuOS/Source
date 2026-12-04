@@ -9,9 +9,13 @@
 #include "BFSAddOn.h"
 #include "InitializeParameterEditor.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <new>
+#include <unistd.h>
 
 #include <Directory.h>
+#include <fs_info.h>
 #include <List.h>
 #include <Path.h>
 #include <Volume.h>
@@ -38,7 +42,7 @@ static const uint32 kDiskSystemFlags =
 	0
 //	| B_DISK_SYSTEM_SUPPORTS_CHECKING
 //	| B_DISK_SYSTEM_SUPPORTS_REPAIRING
-//	| B_DISK_SYSTEM_SUPPORTS_RESIZING
+	| B_DISK_SYSTEM_SUPPORTS_RESIZING
 //	| B_DISK_SYSTEM_SUPPORTS_MOVING
 //	| B_DISK_SYSTEM_SUPPORTS_SETTING_CONTENT_NAME
 //	| B_DISK_SYSTEM_SUPPORTS_SETTING_CONTENT_PARAMETERS
@@ -48,7 +52,7 @@ static const uint32 kDiskSystemFlags =
 //	| B_DISK_SYSTEM_SUPPORTS_DEFRAGMENTING_WHILE_MOUNTED
 	| B_DISK_SYSTEM_SUPPORTS_CHECKING_WHILE_MOUNTED
 	| B_DISK_SYSTEM_SUPPORTS_REPAIRING_WHILE_MOUNTED
-//	| B_DISK_SYSTEM_SUPPORTS_RESIZING_WHILE_MOUNTED
+	| B_DISK_SYSTEM_SUPPORTS_RESIZING_WHILE_MOUNTED
 //	| B_DISK_SYSTEM_SUPPORTS_MOVING_WHILE_MOUNTED
 //	| B_DISK_SYSTEM_SUPPORTS_SETTING_CONTENT_NAME_WHILE_MOUNTED
 //	| B_DISK_SYSTEM_SUPPORTS_SETTING_CONTENT_PARAMETERS_WHILE_MOUNTED
@@ -226,6 +230,73 @@ uint32
 BFSPartitionHandle::SupportedOperations(uint32 mask)
 {
 	return kDiskSystemFlags & mask;
+}
+
+
+/*!	Reads the superblock of the mounted volume on \a partition.
+*/
+static status_t
+read_super_block(const BMutablePartition* partition,
+	disk_super_block& superBlock)
+{
+	fs_info info;
+	if (partition->VolumeID() < 0
+		|| fs_stat_dev(partition->VolumeID(), &info) != 0)
+		return B_NO_INIT;
+
+	FileDescriptorCloser fd(open(info.device_name, O_RDONLY));
+	if (!fd.IsSet())
+		return errno;
+
+	if (read_pos(fd.Get(), 512, &superBlock, sizeof(superBlock))
+			!= (ssize_t)sizeof(superBlock)
+		|| superBlock.Magic1() != (int32)SUPER_BLOCK_MAGIC1
+		|| superBlock.Magic2() != (int32)SUPER_BLOCK_MAGIC2
+		|| superBlock.Magic3() != (int32)SUPER_BLOCK_MAGIC3)
+		return B_BAD_DATA;
+
+	return B_OK;
+}
+
+
+/*!	A volume can grow, as far as its journal allows (see
+	bfs_max_grown_blocks()), but not shrink: that would mean moving files
+	whose IDs are their position on disk.
+*/
+status_t
+BFSPartitionHandle::ValidateResize(off_t* size)
+{
+	if (*size < Partition()->ContentSize())
+		return B_NOT_SUPPORTED;
+
+	// shortcut: the limit is known for mounted volumes only, as only they
+	// give a device to read the superblock from; for others the kernel
+	// refuses a size past it when the change is written.
+	disk_super_block superBlock;
+	if (read_super_block(Partition(), superBlock) == B_OK) {
+		const off_t blockSize = superBlock.BlockSize();
+		const off_t maxSize = bfs_max_grown_blocks(superBlock) * blockSize;
+		if (*size > maxSize)
+			*size = maxSize;
+		*size -= *size % blockSize;
+	}
+
+	return B_OK;
+}
+
+
+status_t
+BFSPartitionHandle::Resize(off_t size)
+{
+	off_t validated = size;
+	status_t status = ValidateResize(&validated);
+	if (status != B_OK)
+		return status;
+	if (validated != size)
+		return B_BAD_VALUE;
+
+	Partition()->SetContentSize(size);
+	return B_OK;
 }
 
 
