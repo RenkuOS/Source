@@ -78,6 +78,7 @@ public:
 			bool				CompositedDragTransparency() const;
 			bool				CompositedWobblyWindows() const;
 			uint8				CompositedWobbliness() const;
+			bool				CompositedLampEffect() const;
 			uint8				Hinting() const;
 			uint8				SubpixelAverageWeight() const;
 			bool				IsSubpixelOrderingRegular() const;
@@ -119,6 +120,7 @@ public:
 									bool transparent);
 			void				SetCompositedWobblyWindows(bool wobbly);
 			void				SetCompositedWobbliness(uint8 wobbliness);
+			void				SetCompositedLampEffect(bool lamp);
 			void				SetHinting(uint8 hinting);
 			void				SetSubpixelAverageWeight(uint8 averageWeight);
 			void				SetSubpixelOrderingRegular(
