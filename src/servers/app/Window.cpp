@@ -288,9 +288,11 @@ Window::SetClipping(BRegion* stillAvailableOnScreen)
 			settings.UIColor(B_PANEL_BACKGROUND_COLOR).IsDark(),
 			settings.UIColor(B_PANEL_TEXT_COLOR));
 
+		GetContentRegion(&fCompositeContentRegion);
+
 		fTransparentRegion.MakeEmpty();
 		if (IsTransparent()) {
-			GetContentRegion(&fTransparentRegion);
+			fTransparentRegion = fCompositeContentRegion;
 			fTransparentRegion.IntersectWith(&fCompositeRegion);
 		}
 
