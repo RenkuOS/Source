@@ -45,6 +45,7 @@ static const bigtime_t kTimeout = 300000000;
 static void
 hog_memory()
 {
+	const bigtime_t start = system_time();
 	size_t total = 0;
 	while (true) {
 		void* chunk = malloc(kChunk);
@@ -55,7 +56,8 @@ hog_memory()
 		memset(chunk, 0xa5, kChunk);
 		total += kChunk;
 		if (total % (64 * kChunk) == 0)
-			printf("hog: %zu MiB\n", total / kChunk);
+			printf("hog: %zu MiB at %d s\n", total / kChunk,
+				(int)((system_time() - start) / 1000000));
 	}
 }
 
@@ -104,6 +106,8 @@ int
 main(int argc, char** argv)
 {
 	if (argc == 3 && strcmp(argv[1], "--hog") == 0) {
+		// The hog is killed: what it printed must be out by then.
+		setvbuf(stdout, NULL, _IOLBF, 0);
 		if (strcmp(argv[2], "bitmaps") == 0)
 			hog_bitmaps();
 		if (strcmp(argv[2], "wired") == 0)
