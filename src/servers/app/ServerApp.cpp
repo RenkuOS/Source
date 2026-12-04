@@ -2537,13 +2537,16 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<float>(&falseBoldWidth);
 			link.Read<uint32>(&flags);
 
-			int32 numChars, numBytes;
-			link.Read<int32>(&numChars);
-			link.Read<int32>(&numBytes);
+			int32 numChars = 0;
+			int32 numBytes = 0;
+			status_t readStatus = link.Read<int32>(&numChars);
+			if (readStatus == B_OK)
+				readStatus = link.Read<int32>(&numBytes);
 
 			// one more byte to terminate the characters, so that reading
 			// them stops in the array
-			if ((uint32)numBytes >= INT32_MAX) {
+			if (readStatus != B_OK || numChars < 0
+				|| (uint32)numBytes >= INT32_MAX) {
 				fLink.StartMessage(B_BAD_DATA);
 				fLink.Flush();
 				break;
@@ -2556,7 +2559,11 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 			}
 
-			link.Read(charArray, numBytes);
+			if (numBytes > 0 && link.Read(charArray, numBytes) != B_OK) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
 			charArray[numBytes] = '\0';
 
 			ServerFont font;
@@ -2603,13 +2610,16 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<uint16>(&familyID);
 			link.Read<uint16>(&styleID);
 
-			int32 numChars, numBytes;
-			link.Read<int32>(&numChars);
-			link.Read<int32>(&numBytes);
+			int32 numChars = 0;
+			int32 numBytes = 0;
+			status_t readStatus = link.Read<int32>(&numChars);
+			if (readStatus == B_OK)
+				readStatus = link.Read<int32>(&numBytes);
 
 			// one more byte to terminate the characters, so that reading
 			// them stops in the array
-			if ((uint32)numBytes >= INT32_MAX) {
+			if (readStatus != B_OK || numChars < 0
+				|| (uint32)numBytes >= INT32_MAX) {
 				fLink.StartMessage(B_BAD_DATA);
 				fLink.Flush();
 				break;
@@ -2622,7 +2632,11 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 			}
 
-			link.Read(charArray, numBytes);
+			if (numBytes > 0 && link.Read(charArray, numBytes) != B_OK) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
 			charArray[numBytes] = '\0';
 
 			bool useFallbacks;
@@ -2662,15 +2676,16 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<uint16>(&familyID);
 			link.Read<uint16>(&styleID);
 
-			int32 numChars;
-			link.Read<int32>(&numChars);
-
-			uint32 numBytes;
-			link.Read<uint32>(&numBytes);
+			int32 numChars = 0;
+			uint32 numBytes = 0;
+			status_t readStatus = link.Read<int32>(&numChars);
+			if (readStatus == B_OK)
+				readStatus = link.Read<uint32>(&numBytes);
 
 			// one more byte to terminate the characters, so that reading
 			// them stops in the array
-			if ((uint32)numBytes >= INT32_MAX) {
+			if (readStatus != B_OK || numChars < 0
+				|| (uint32)numBytes >= INT32_MAX) {
 				fLink.StartMessage(B_BAD_DATA);
 				fLink.Flush();
 				break;
@@ -2683,7 +2698,11 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 			}
 
-			link.Read(charArray, numBytes);
+			if (numBytes > 0 && link.Read(charArray, numBytes) != B_OK) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
 			charArray[numBytes] = '\0';
 
 			ServerFont font;
@@ -2744,15 +2763,16 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			bool wantsOffsets;
 			link.Read<bool>(&wantsOffsets);
 
-			int32 numChars;
-			link.Read<int32>(&numChars);
-
-			uint32 numBytes;
-			link.Read<uint32>(&numBytes);
+			int32 numChars = 0;
+			uint32 numBytes = 0;
+			status_t readStatus = link.Read<int32>(&numChars);
+			if (readStatus == B_OK)
+				readStatus = link.Read<uint32>(&numBytes);
 
 			// one more byte to terminate the characters, so that reading
 			// them stops in the array
-			if ((uint32)numBytes >= INT32_MAX) {
+			if (readStatus != B_OK || numChars < 0
+				|| (uint32)numBytes >= INT32_MAX) {
 				fLink.StartMessage(B_BAD_DATA);
 				fLink.Flush();
 				break;
@@ -2771,7 +2791,12 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 			}
 
-			link.Read(charArray, numBytes);
+			if (numBytes > 0 && link.Read(charArray, numBytes) != B_OK) {
+				delete[] offsets;
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
 			charArray[numBytes] = '\0';
 
 			ServerFont font;
@@ -2843,15 +2868,16 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<float>(&delta.nonspace);
 			link.Read<float>(&delta.space);
 
-			int32 numChars;
-			link.Read<int32>(&numChars);
-
-			uint32 numBytes;
-			link.Read<uint32>(&numBytes);
+			int32 numChars = 0;
+			uint32 numBytes = 0;
+			status_t readStatus = link.Read<int32>(&numChars);
+			if (readStatus == B_OK)
+				readStatus = link.Read<uint32>(&numBytes);
 
 			// one more byte to terminate the characters, so that reading
 			// them stops in the array
-			if ((uint32)numBytes >= INT32_MAX) {
+			if (readStatus != B_OK || numChars < 0
+				|| (uint32)numBytes >= INT32_MAX) {
 				fLink.StartMessage(B_BAD_DATA);
 				fLink.Flush();
 				break;
@@ -2864,7 +2890,11 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 			}
 
-			link.Read(charArray, numBytes);
+			if (numBytes > 0 && link.Read(charArray, numBytes) != B_OK) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
 			charArray[numBytes] = '\0';
 
 			// figure out escapements
@@ -2940,15 +2970,16 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			escapement_delta delta;
 			link.Read<escapement_delta>(&delta);
 
-			int32 numChars;
-			link.Read<int32>(&numChars);
-
-			uint32 numBytes;
-			link.Read<uint32>(&numBytes);
+			int32 numChars = 0;
+			uint32 numBytes = 0;
+			status_t readStatus = link.Read<int32>(&numChars);
+			if (readStatus == B_OK)
+				readStatus = link.Read<uint32>(&numBytes);
 
 			// one more byte to terminate the characters, so that reading
 			// them stops in the array
-			if ((uint32)numBytes >= INT32_MAX) {
+			if (readStatus != B_OK || numChars < 0
+				|| (uint32)numBytes >= INT32_MAX) {
 				fLink.StartMessage(B_BAD_DATA);
 				fLink.Flush();
 				break;
@@ -2961,7 +2992,11 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 			}
 
-			link.Read(charArray, numBytes);
+			if (numBytes > 0 && link.Read(charArray, numBytes) != B_OK) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
 			charArray[numBytes] = '\0';
 
 			// figure out escapements

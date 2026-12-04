@@ -84,6 +84,9 @@ BShapeIterator::Iterate(BShape* shape)
 					points[2]);
 				points += 3;
 			}
+			// skip the points that do not make up a whole arc, as the
+			// other ops and Painter do
+			points += count % 3;
 		}
 
 		if ((op & OP_CLOSE) != 0)
