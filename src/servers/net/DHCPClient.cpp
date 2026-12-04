@@ -8,7 +8,6 @@
  *		Philippe Houdoin, <phoudoin at haiku-os dot org>
  */
 
-
 #include "DHCPClient.h"
 
 #include <Message.h>
@@ -33,7 +32,6 @@
 #include <Looper.h>
 
 #include "NetServer.h"
-
 
 // See RFC 2131 for DHCP, see RFC 1533 for BOOTP/DHCP options
 
@@ -138,10 +136,11 @@ struct dhcp_message {
 
 	bool HasOptions() const;
 	bool NextOption(dhcp_option_cookie& cookie, message_option& option,
-		const uint8*& data, size_t& size) const;
+		const uint8*& data, size_t& size, size_t receivedSize) const;
 	const uint8* FindOption(message_option which) const;
 	const uint8* LastOption() const;
 	message_type Type() const;
+	message_type Type(size_t receivedSize) const;
 
 	uint8* PrepareMessage(uint8 type);
 	uint8* PutOption(uint8* options, message_option option);
@@ -183,6 +182,34 @@ static const uint8 kRequestParameters[] = {
 	OPTION_DOMAIN_NAME
 };
 
+static bool
+is_valid_unicast_ipv4_address(const uint8* data)
+{
+	in_addr_t address;
+	memcpy(&address, data, sizeof(address));
+	uint32 host = ntohl(address);
+
+	// Reject this-net, loopback, multicast, reserved class-E, and the
+	// limited broadcast address. Subnet-directed broadcasts cannot be known
+	// before the offered mask is validated, but these ranges are never valid
+	// hosts, gateways, or resolvers on a LAN interface.
+	if ((host & 0xff000000) == 0
+		|| (host & 0xff000000) == 0x7f000000
+		|| (host & 0xf0000000) == 0xe0000000
+		|| (host & 0xf0000000) == 0xf0000000)
+		return false;
+	return true;
+}
+
+static bool
+is_valid_ipv4_netmask(const uint8* data)
+{
+	in_addr_t maskAddress;
+	memcpy(&maskAddress, data, sizeof(maskAddress));
+	uint32 mask = ntohl(maskAddress);
+	uint32 inverse = ~mask;
+	return (inverse & (inverse + 1)) == 0;
+}
 
 dhcp_message::dhcp_message(message_type type)
 {
@@ -194,17 +221,31 @@ dhcp_message::dhcp_message(message_type type)
 	FinishOptions(next);
 }
 
-
 bool
 dhcp_message::HasOptions() const
 {
 	return options_magic == htonl(OPTION_MAGIC);
 }
 
+static size_t
+field_bytes_left(size_t fieldOffset, size_t fieldSize, const uint8* field,
+	const uint8* next, size_t receivedSize)
+{
+	if (receivedSize > sizeof(dhcp_message))
+		receivedSize = sizeof(dhcp_message);
+	if (receivedSize <= fieldOffset)
+		return 0;
+
+	size_t available = std::min(fieldSize, receivedSize - fieldOffset);
+	if (next < field || next > field + available)
+		return 0;
+	return available - (size_t)(next - field);
+}
 
 bool
 dhcp_message::NextOption(dhcp_option_cookie& cookie,
-	message_option& option, const uint8*& data, size_t& size) const
+	message_option& option, const uint8*& data, size_t& size,
+	size_t receivedSize) const
 {
 	if (!HasOptions())
 		return false;
@@ -219,17 +260,20 @@ dhcp_message::NextOption(dhcp_option_cookie& cookie,
 	switch (cookie.state) {
 		case 1:
 			// options from "options"
-			bytesLeft = sizeof(options) - (cookie.next - options);
+			bytesLeft = field_bytes_left(offsetof(dhcp_message, options),
+				sizeof(options), options, cookie.next, receivedSize);
 			break;
 
 		case 2:
 			// options from "file"
-			bytesLeft = sizeof(file) - (cookie.next - file);
+			bytesLeft = field_bytes_left(offsetof(dhcp_message, file),
+				sizeof(file), file, cookie.next, receivedSize);
 			break;
 
 		case 3:
 			// options from "server_name"
-			bytesLeft = sizeof(server_name) - (cookie.next - server_name);
+			bytesLeft = field_bytes_left(offsetof(dhcp_message, server_name),
+				sizeof(server_name), server_name, cookie.next, receivedSize);
 			break;
 	}
 
@@ -242,7 +286,8 @@ dhcp_message::NextOption(dhcp_option_cookie& cookie,
 				case 2:
 					// options from "file" field
 					if (cookie.file_has_options) {
-						bytesLeft = sizeof(file);
+						bytesLeft = field_bytes_left(offsetof(dhcp_message, file),
+							sizeof(file), file, file, receivedSize);
 						cookie.next = file;
 					}
 					break;
@@ -250,17 +295,15 @@ dhcp_message::NextOption(dhcp_option_cookie& cookie,
 				case 3:
 					// options from "server_name" field
 					if (cookie.server_name_has_options) {
-						bytesLeft = sizeof(server_name);
+						bytesLeft = field_bytes_left(offsetof(dhcp_message, server_name),
+							sizeof(server_name), server_name, server_name, receivedSize);
 						cookie.next = server_name;
 					}
 					break;
 
 				default:
 					// no more place to look for options
-					// if last option is not OPTION_END,
-					// there is no space left for other option!
-					if (option != OPTION_END)
-						cookie.next = NULL;
+					cookie.next = NULL;
 					return false;
 			}
 
@@ -303,7 +346,6 @@ dhcp_message::NextOption(dhcp_option_cookie& cookie,
 	}
 }
 
-
 const uint8*
 dhcp_message::FindOption(message_option which) const
 {
@@ -311,7 +353,7 @@ dhcp_message::FindOption(message_option which) const
 	message_option option;
 	const uint8* data;
 	size_t size;
-	while (NextOption(cookie, option, data, size)) {
+		while (NextOption(cookie, option, data, size, sizeof(dhcp_message))) {
 		// iterate through all options
 		if (option == which)
 			return data;
@@ -320,7 +362,6 @@ dhcp_message::FindOption(message_option which) const
 	return NULL;
 }
 
-
 const uint8*
 dhcp_message::LastOption() const
 {
@@ -328,22 +369,27 @@ dhcp_message::LastOption() const
 	message_option option;
 	const uint8* data;
 	size_t size;
-	while (NextOption(cookie, option, data, size)) {
+		while (NextOption(cookie, option, data, size, sizeof(dhcp_message))) {
 		// iterate through all options
 	}
 
 	return cookie.next;
 }
 
-
 message_type
 dhcp_message::Type() const
+{
+	return Type(sizeof(dhcp_message));
+}
+
+message_type
+dhcp_message::Type(size_t receivedSize) const
 {
 	dhcp_option_cookie cookie;
 	message_option option;
 	const uint8* data;
 	size_t size;
-	while (NextOption(cookie, option, data, size)) {
+	while (NextOption(cookie, option, data, size, receivedSize)) {
 		if (option == OPTION_MESSAGE_TYPE) {
 			if (size != 1)
 				return DHCP_NONE;
@@ -353,7 +399,6 @@ dhcp_message::Type() const
 
 	return DHCP_NONE;
 }
-
 
 size_t
 dhcp_message::Size() const
@@ -369,7 +414,6 @@ dhcp_message::Size() const
 	return sizeof(dhcp_message) - sizeof(options) + last + 1 - options;
 }
 
-
 uint8*
 dhcp_message::PrepareMessage(uint8 type)
 {
@@ -380,7 +424,6 @@ dhcp_message::PrepareMessage(uint8 type)
 	return next;
 }
 
-
 uint8*
 dhcp_message::PutOption(uint8* options, message_option option)
 {
@@ -388,13 +431,11 @@ dhcp_message::PutOption(uint8* options, message_option option)
 	return options + 1;
 }
 
-
 uint8*
 dhcp_message::PutOption(uint8* options, message_option option, uint8 data)
 {
 	return PutOption(options, option, &data, 1);
 }
-
 
 uint8*
 dhcp_message::PutOption(uint8* options, message_option option, uint16 data)
@@ -402,13 +443,11 @@ dhcp_message::PutOption(uint8* options, message_option option, uint16 data)
 	return PutOption(options, option, (uint8*)&data, sizeof(data));
 }
 
-
 uint8*
 dhcp_message::PutOption(uint8* options, message_option option, uint32 data)
 {
 	return PutOption(options, option, (uint8*)&data, sizeof(data));
 }
-
 
 uint8*
 dhcp_message::PutOption(uint8* options, message_option option,
@@ -433,7 +472,6 @@ dhcp_message::PutOption(uint8* options, message_option option,
 	return options + 2 + size;
 }
 
-
 uint8*
 dhcp_message::FinishOptions(uint8* options)
 {
@@ -441,7 +479,6 @@ dhcp_message::FinishOptions(uint8* options)
 		return NULL;
 	return PutOption(options, OPTION_END);
 }
-
 
 /*static*/ const char*
 dhcp_message::TypeToString(message_type type)
@@ -463,7 +500,6 @@ dhcp_message::TypeToString(message_type type)
 	return "<unknown>";
 }
 
-
 void
 socket_timeout::UpdateSocket(int socket) const
 {
@@ -472,7 +508,6 @@ socket_timeout::UpdateSocket(int socket) const
 	value.tv_usec = timeout % 1000000;
 	setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &value, sizeof(value));
 }
-
 
 bool
 socket_timeout::Shift(int socket, bigtime_t stateMaxTime, const char* device)
@@ -501,9 +536,7 @@ socket_timeout::Shift(int socket, bigtime_t stateMaxTime, const char* device)
 	return true;
 }
 
-
 //	#pragma mark -
-
 
 DHCPClient::DHCPClient(BMessenger target, const char* device)
 	:
@@ -551,7 +584,6 @@ DHCPClient::DHCPClient(BMessenger target, const char* device)
 	}
 }
 
-
 DHCPClient::~DHCPClient()
 {
 	thread_id thread = fNegotiateThread;
@@ -583,7 +615,6 @@ DHCPClient::~DHCPClient()
 	close(socket);
 }
 
-
 status_t
 DHCPClient::Start()
 {
@@ -594,7 +625,6 @@ DHCPClient::Start()
 		B_NORMAL_PRIORITY, this);
 	return resume_thread(fNegotiateThread);
 }
-
 
 status_t
 DHCPClient::_NegotiatorThread(void* data)
@@ -611,7 +641,6 @@ DHCPClient::_NegotiatorThread(void* data)
 	closelog_thread();
 	return B_OK;
 }
-
 
 status_t
 DHCPClient::_Negotiate()
@@ -665,7 +694,7 @@ DHCPClient::_Negotiate()
 	if (fLeaseTime == 0)
 		fLeaseTime = previousLeaseTime;
 	if (fLeaseTime == 0)
-		fLeaseTime = 60;
+		fLeaseTime = 60 * 1000000LL;
 
 	if (fRenewalTime == 0)
 		fRenewalTime = fLeaseTime / 2;
@@ -699,14 +728,19 @@ DHCPClient::_Negotiate()
 	return status;
 }
 
-
 status_t
-DHCPClient::_GotMessage(dhcp_state& state, dhcp_message* message)
+DHCPClient::_GotMessage(dhcp_state& state, dhcp_message* message,
+	size_t receivedSize)
 {
+	message_type type = message->Type(receivedSize);
 	switch (state) {
 		case SELECTING:
-			if (message->Type() == DHCP_OFFER) {
+			if (type == DHCP_OFFER) {
 				state = REQUESTING;
+
+				if (!is_valid_unicast_ipv4_address(
+						reinterpret_cast<const uint8*>(&message->your_address)))
+					return B_BAD_VALUE;
 
 				fAssignedAddress = message->your_address;
 				syslog(LOG_INFO, "  your_address: %s\n",
@@ -720,7 +754,8 @@ DHCPClient::_GotMessage(dhcp_state& state, dhcp_message* message)
 				address.AddString("family", "inet");
 				address.AddString("address", _AddressToString(fAssignedAddress));
 				fResolverConfiguration.MakeEmpty();
-				_ParseOptions(*message, address, fResolverConfiguration);
+				_ParseOptions(*message, address, fResolverConfiguration,
+					receivedSize);
 
 				fConfiguration.AddMessage("address", &address);
 				return B_OK;
@@ -732,11 +767,12 @@ DHCPClient::_GotMessage(dhcp_state& state, dhcp_message* message)
 		case REBINDING:
 		case RENEWING:
 		case REQUESTING:
-			if (message->Type() == DHCP_ACK) {
+			if (type == DHCP_ACK) {
 				// TODO: we might want to configure the stuff, don't we?
 				BMessage address;
 				fResolverConfiguration.MakeEmpty();
-				_ParseOptions(*message, address, fResolverConfiguration);
+				_ParseOptions(*message, address, fResolverConfiguration,
+					receivedSize);
 					// TODO: currently, only lease time and DNS is updated this
 					// way
 
@@ -746,7 +782,7 @@ DHCPClient::_GotMessage(dhcp_state& state, dhcp_message* message)
 				return B_OK;
 			}
 
-			if (message->Type() == DHCP_NACK) {
+			if (type == DHCP_NACK) {
 				// server reject our request on previous assigned address
 				// back to square one...
 				fAssignedAddress = 0;
@@ -758,7 +794,6 @@ DHCPClient::_GotMessage(dhcp_state& state, dhcp_message* message)
 			return B_BAD_VALUE;
 	}
 }
-
 
 status_t
 DHCPClient::_StateTransition(int socket, dhcp_state& state)
@@ -820,28 +855,31 @@ DHCPClient::_StateTransition(int socket, dhcp_state& state)
 			continue;
 
 		dhcp_message* message = (dhcp_message*)buffer;
+		if (message->opcode != BOOT_REPLY
+			|| message->hardware_type != ARP_HARDWARE_TYPE_ETHER
+			|| message->hardware_address_length != discover.hardware_address_length)
+			continue;
 		if (message->transaction_id != htonl(fTransactionID)
 			|| !message->HasOptions()
 			|| memcmp(message->mac_address, discover.mac_address,
 				discover.hardware_address_length)) {
 			// this message is not for us
 			syslog(LOG_DEBUG, "%s: Ignoring %s not for us from %s\n",
-				Device(), dhcp_message::TypeToString(message->Type()),
+			Device(), dhcp_message::TypeToString(message->Type(bytesReceived)),
 				_AddressToString(from.sin_addr.s_addr).String());
 			continue;
 		}
 
 		syslog(LOG_DEBUG, "%s: Received %s from %s\n",
-			Device(), dhcp_message::TypeToString(message->Type()),
+			Device(), dhcp_message::TypeToString(message->Type(bytesReceived)),
 			_AddressToString(from.sin_addr.s_addr).String());
 
-		if (_GotMessage(state, message) == B_OK)
+		if (_GotMessage(state, message, (size_t)bytesReceived) == B_OK)
 			break;
 	}
 
 	return B_OK;
 }
-
 
 void
 DHCPClient::_RestartLease(bigtime_t leaseTime)
@@ -853,27 +891,27 @@ DHCPClient::_RestartLease(bigtime_t leaseTime)
 	fRunner = new BMessageRunner(this, &lease, leaseTime - system_time(), 1);
 }
 
-
 void
 DHCPClient::_ParseOptions(dhcp_message& message, BMessage& address,
-	BMessage& resolverConfiguration)
+	BMessage& resolverConfiguration, size_t receivedSize)
 {
 	dhcp_option_cookie cookie;
 	message_option option;
 	const uint8* data;
 	size_t size;
-	while (message.NextOption(cookie, option, data, size)) {
+	while (message.NextOption(cookie, option, data, size, receivedSize)) {
 		// iterate through all options
 		switch (option) {
 			case OPTION_ROUTER_ADDRESS:
-				if (size != 4)
+				if (size < 4 || size % 4 != 0
+					|| !is_valid_unicast_ipv4_address(data))
 					break;
 				syslog(LOG_DEBUG, "  gateway: %s\n",
 					_AddressToString(data).String());
 				address.AddString("gateway", _AddressToString(data));
 				break;
 			case OPTION_SUBNET_MASK:
-				if (size != 4)
+				if (size != 4 || !is_valid_ipv4_netmask(data))
 					break;
 				syslog(LOG_DEBUG, "  subnet: %s\n",
 					_AddressToString(data).String());
@@ -890,14 +928,22 @@ DHCPClient::_ParseOptions(dhcp_message& message, BMessage& address,
 			{
 				if (size == 0 || size % 4 != 0)
 					break;
+				int32 nameserverCount = 0;
 				for (uint32 i = 0; i < size / 4; i++) {
+					if (!is_valid_unicast_ipv4_address(&data[i * 4])) {
+						syslog(LOG_INFO, "  invalid nameserver[%d] ignored\n", i);
+						continue;
+					}
 					syslog(LOG_DEBUG, "  nameserver[%d]: %s\n", i,
 						_AddressToString(&data[i * 4]).String());
 					resolverConfiguration.AddString("nameserver",
 						_AddressToString(&data[i * 4]).String());
+					nameserverCount++;
 				}
-				resolverConfiguration.AddInt32("nameserver_count",
-					size / 4);
+				if (nameserverCount > 0) {
+					resolverConfiguration.AddInt32("nameserver_count",
+						nameserverCount);
+				}
 				break;
 			}
 			case OPTION_SERVER_ADDRESS:
@@ -918,20 +964,40 @@ DHCPClient::_ParseOptions(dhcp_message& message, BMessage& address,
 			}
 
 			case OPTION_ADDRESS_LEASE_TIME:
-				syslog(LOG_DEBUG, "  lease time: %lu seconds\n",
-					ntohl(*(uint32*)data));
-				fLeaseTime = ntohl(*(uint32*)data) * 1000000LL;
+			{
+				if (size != 4)
+					break;
+				uint32 lease;
+				memcpy(&lease, data, sizeof(lease));
+				lease = ntohl(lease);
+				if (lease == 0)
+					lease = 60;
+				syslog(LOG_DEBUG, "  lease time: %lu seconds\n", lease);
+				fLeaseTime = (bigtime_t)lease * 1000000LL;
 				break;
+			}
 			case OPTION_RENEWAL_TIME:
-				syslog(LOG_DEBUG, "  renewal time: %lu seconds\n",
-					ntohl(*(uint32*)data));
-				fRenewalTime = ntohl(*(uint32*)data) * 1000000LL;
+			{
+				if (size != 4)
+					break;
+				uint32 renewal;
+				memcpy(&renewal, data, sizeof(renewal));
+				renewal = ntohl(renewal);
+				syslog(LOG_DEBUG, "  renewal time: %lu seconds\n", renewal);
+				fRenewalTime = (bigtime_t)renewal * 1000000LL;
 				break;
+			}
 			case OPTION_REBINDING_TIME:
-				syslog(LOG_DEBUG, "  rebinding time: %lu seconds\n",
-					ntohl(*(uint32*)data));
-				fRebindingTime = ntohl(*(uint32*)data) * 1000000LL;
+			{
+				if (size != 4)
+					break;
+				uint32 rebinding;
+				memcpy(&rebinding, data, sizeof(rebinding));
+				rebinding = ntohl(rebinding);
+				syslog(LOG_DEBUG, "  rebinding time: %lu seconds\n", rebinding);
+				fRebindingTime = (bigtime_t)rebinding * 1000000LL;
 				break;
+			}
 
 			case OPTION_HOST_NAME:
 				syslog(LOG_DEBUG, "  host name: \"%.*s\"\n", (int)size,
@@ -965,7 +1031,6 @@ DHCPClient::_ParseOptions(dhcp_message& message, BMessage& address,
 		}
 	}
 }
-
 
 void
 DHCPClient::_PrepareMessage(dhcp_message& message, dhcp_state state)
@@ -1034,7 +1099,6 @@ DHCPClient::_PrepareMessage(dhcp_message& message, dhcp_state state)
 	message.FinishOptions(next);
 }
 
-
 bool
 DHCPClient::_TimeoutShift(int socket, dhcp_state& state,
 	socket_timeout& timeout)
@@ -1067,7 +1131,6 @@ DHCPClient::_TimeoutShift(int socket, dhcp_state& state,
 	return timeout.Shift(socket, stateMaxTime, Device());
 }
 
-
 /*static*/ BString
 DHCPClient::_AddressToString(const uint8* data)
 {
@@ -1075,14 +1138,12 @@ DHCPClient::_AddressToString(const uint8* data)
 	return target;
 }
 
-
 /*static*/ BString
 DHCPClient::_AddressToString(in_addr_t address)
 {
 	BString target = inet_ntoa(*(in_addr*)&address);
 	return target;
 }
-
 
 status_t
 DHCPClient::_SendMessage(int socket, dhcp_message& message,
@@ -1107,7 +1168,6 @@ DHCPClient::_SendMessage(int socket, dhcp_message& message,
 	return B_OK;
 }
 
-
 dhcp_state
 DHCPClient::_CurrentState() const
 {
@@ -1121,7 +1181,6 @@ DHCPClient::_CurrentState() const
 		return RENEWING;
 	return BOUND;
 }
-
 
 void
 DHCPClient::MessageReceived(BMessage* message)
