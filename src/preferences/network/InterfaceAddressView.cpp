@@ -12,6 +12,8 @@
 
 #include <stdio.h>
 
+#include <arpa/inet.h>
+
 #include <Button.h>
 #include <Catalog.h>
 #include <ControlLook.h>
@@ -35,6 +37,59 @@ const uint32 kModeAuto = 'iato';
 const uint32 kModeStatic = 'istc';
 const uint32 kModeDisabled = 'ioff';
 const uint32 kMsgApply = 'aply';
+
+
+static bool
+valid_address_text(int family, const char* text, BNetworkAddress* result)
+{
+	BString string(text);
+	string.Trim();
+	if (string.IsEmpty())
+		return false;
+
+	BNetworkAddress address;
+	if (address.SetTo(family, string.String(), (char*)NULL,
+			B_NO_ADDRESS_RESOLUTION) != B_OK || address.IsEmpty())
+		return false;
+
+	if (result != NULL)
+		*result = address;
+	return true;
+}
+
+
+static bool
+valid_ipv4_netmask(const BNetworkAddress& mask)
+{
+	if (mask.Family() != AF_INET)
+		return false;
+
+	const sockaddr_in& in = (const sockaddr_in&)mask.SockAddr();
+	uint32 inverse = ~ntohl(in.sin_addr.s_addr);
+	return (inverse & (inverse + 1)) == 0;
+}
+
+
+static bool
+valid_ipv6_netmask(const BNetworkAddress& mask)
+{
+	if (mask.Family() != AF_INET6)
+		return false;
+
+	const sockaddr_in6& in6 = (const sockaddr_in6&)mask.SockAddr();
+	bool zero = false;
+	for (int i = 0; i < 16; i++) {
+		uint8 byte = in6.sin6_addr.s6_addr[i];
+		for (int bit = 7; bit >= 0; bit--) {
+			bool one = (byte & (1 << bit)) != 0;
+			if (one && zero)
+				return false;
+			if (!one)
+				zero = true;
+		}
+	}
+	return true;
+}
 
 
 // #pragma mark - InterfaceAddressView
@@ -270,6 +325,9 @@ InterfaceAddressView::_SetModeField(uint32 mode)
 void
 InterfaceAddressView::_UpdateSettings()
 {
+	if (_Mode() == kModeStatic && !_ValidateStaticFields())
+		return;
+
 	BMessage interface;
 	fSettings.GetInterface(fInterface.Name(), interface);
 	BNetworkInterfaceSettings settings(interface);
@@ -298,6 +356,47 @@ InterfaceAddressView::_UpdateSettings()
 		fSettings.AddInterface(interface);
 	else
 		fprintf(stderr, "Could not add interface: %s\n", strerror(status));
+}
+
+
+bool
+InterfaceAddressView::_ValidateStaticFields()
+{
+	BNetworkAddress address;
+	BNetworkAddress mask;
+	bool validAddress = valid_address_text(fFamily, fAddressField->Text(),
+		&address);
+	bool validMask = valid_address_text(fFamily, fNetmaskField->Text(), &mask);
+	if (validMask) {
+		if (fFamily == AF_INET)
+			validMask = valid_ipv4_netmask(mask);
+		else if (fFamily == AF_INET6)
+			validMask = valid_ipv6_netmask(mask);
+	}
+
+	bool validGateway = true;
+	BNetworkAddress gateway;
+	BString gatewayText(fGatewayField->Text());
+	gatewayText.Trim();
+	if (!gatewayText.IsEmpty()) {
+		validGateway = valid_address_text(fFamily, gatewayText.String(),
+			&gateway);
+		if (validGateway && fFamily == AF_INET && validAddress && validMask) {
+			const sockaddr_in& addressIn = (const sockaddr_in&)address.SockAddr();
+			const sockaddr_in& maskIn = (const sockaddr_in&)mask.SockAddr();
+			const sockaddr_in& gatewayIn = (const sockaddr_in&)gateway.SockAddr();
+			uint32 network = ntohl(addressIn.sin_addr.s_addr)
+				& ntohl(maskIn.sin_addr.s_addr);
+			uint32 gatewayNetwork = ntohl(gatewayIn.sin_addr.s_addr)
+				& ntohl(maskIn.sin_addr.s_addr);
+			validGateway = network == gatewayNetwork;
+		}
+	}
+
+	fAddressField->MarkAsInvalid(!validAddress);
+	fNetmaskField->MarkAsInvalid(!validMask);
+	fGatewayField->MarkAsInvalid(!validGateway);
+	return validAddress && validMask && validGateway;
 }
 
 
