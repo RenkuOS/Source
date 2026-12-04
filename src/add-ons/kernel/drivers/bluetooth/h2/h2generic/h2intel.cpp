@@ -6,10 +6,11 @@
 
 
 // Firmware loader for Intel Bluetooth controllers with the secure boot
-// loader (hardware variants 0x0b and 0x0c). After power-on, these
-// controllers run a boot loader that accepts only a few vendor commands.
-// The host sends the operational firmware from an .sfi file, boots it,
-// and then sends the device configuration from a .ddc file.
+// loader that report their version in the legacy format: hardware variants
+// 0x0b and 0x0c (8260, 8265) and 0x11 to 0x14 (9260, 9560, AX200, AX201).
+// After power-on, these controllers run a boot loader that accepts only a
+// few vendor commands. The host sends the operational firmware from an .sfi
+// file, boots it, and then sends the device configuration from a .ddc file.
 
 
 #include "h2intel.h"
@@ -36,6 +37,8 @@
 #define INTEL_OP_READ_VERSION		0xfc05
 #define INTEL_OP_SECURE_SEND		0xfc09
 #define INTEL_OP_READ_BOOT_PARAMS	0xfc0d
+#define INTEL_OP_WRITE_BOOT_PARAMS	0xfc0e
+#define INTEL_OP_SET_EVENT_MASK		0xfc52
 #define INTEL_OP_WRITE_DDC			0xfc8b
 
 #define INTEL_EVENT_VENDOR			0xff
@@ -68,6 +71,11 @@
 static const bigtime_t kCommandTimeout = 2000000;
 static const bigtime_t kDownloadTimeout = 5000000;
 static const bigtime_t kBootTimeout = 5000000;
+
+// A controller reset into its boot loader leaves the bus and comes back,
+// and the driver tries the download again when the stack opens it. Stop
+// after a few failed attempts in a row.
+static const int32 kMaxRecoveryResets = 3;
 
 
 struct intel_version {
@@ -149,6 +157,7 @@ struct intel_loader {
 
 static const uint16 kIntelDevices[] = {
 	0x0a2b,		// Wireless 8260 and 8265
+	0x0026,		// Wi-Fi 6 AX201
 };
 
 
@@ -490,6 +499,70 @@ read_firmware_file(const char* name, uint8** _data, size_t* _size)
 }
 
 
+static bool
+supported_variant(uint8 variant)
+{
+	return variant == 0x0b || variant == 0x0c
+		|| (variant >= 0x11 && variant <= 0x14);
+}
+
+
+// The 0x0b and 0x0c files are named after the device revision from the
+// boot parameters. The later variants have one file for each combination
+// of CNVi and radio, named after the hardware and firmware revisions.
+static void
+firmware_name(char* name, size_t size, const intel_version& version,
+	const intel_boot_params& params, const char* suffix)
+{
+	if (version.hw_variant == 0x0b || version.hw_variant == 0x0c) {
+		snprintf(name, size, "ibt-%u-%u.%s", version.hw_variant,
+			B_LENDIAN_TO_HOST_INT16(params.dev_revid), suffix);
+	} else {
+		snprintf(name, size, "ibt-%u-%u-%u.%s", version.hw_variant,
+			version.hw_revision, version.fw_revision, suffix);
+	}
+}
+
+
+struct sfi_boot_params {
+	uint32	address;
+	uint8	build_num;
+	uint8	build_ww;
+	uint8	build_yy;
+};
+
+
+// From hardware variant 0x11 on, the boot address differs for each
+// product. The firmware file carries it in its Write Boot Params command,
+// a little endian 32 bit address followed by the firmware build number,
+// week and year.
+static bool
+firmware_boot_params(const uint8* data, size_t size, sfi_boot_params* params)
+{
+	size_t offset = SFI_HEADER_LENGTH;
+	while (offset + 3 <= size) {
+		uint16 opcode = data[offset] | (data[offset + 1] << 8);
+		uint8 length = data[offset + 2];
+		if (offset + 3 + length > size)
+			break;
+
+		if (opcode == INTEL_OP_WRITE_BOOT_PARAMS && length >= 7) {
+			const uint8* value = data + offset + 3;
+			params->address = value[0] | (value[1] << 8) | (value[2] << 16)
+				| ((uint32)value[3] << 24);
+			params->build_num = value[4];
+			params->build_ww = value[5];
+			params->build_yy = value[6];
+			return true;
+		}
+
+		offset += 3 + length;
+	}
+
+	return false;
+}
+
+
 static status_t
 download_firmware(intel_loader* loader, const uint8* data, size_t size)
 {
@@ -553,6 +626,71 @@ wait_for_vendor_event(intel_loader* loader, bool booting,
 }
 
 
+// After a failed download or boot, the controller may not accept another
+// download until it restarts its boot loader. The hard reset makes it
+// leave the bus and enumerate again, as Linux does it. The controller
+// holds the USB reset lines for up to 150 ms.
+// Counts the recovery resets in a row. The kernel unloads the driver when
+// the controller leaves the bus and nothing has it open, so the count is
+// kept in a small kernel area that outlives the driver. It is created by
+// the first reset.
+static int32*
+recovery_resets(bool create)
+{
+	static const char* kAreaName = "h2generic intel recovery resets";
+
+	void* address;
+	area_id area = find_area(kAreaName);
+	if (area >= 0) {
+		// Only trust an area of the kernel: user teams can name theirs
+		// the same.
+		area_info info;
+		if (get_area_info(area, &info) != B_OK || info.team != B_SYSTEM_TEAM)
+			return NULL;
+		return (int32*)info.address;
+	}
+	if (!create)
+		return NULL;
+
+	area = create_area(kAreaName, &address, B_ANY_KERNEL_ADDRESS, B_PAGE_SIZE,
+		B_FULL_LOCK, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+	if (area < 0)
+		return NULL;
+
+	memset(address, 0, B_PAGE_SIZE);
+	return (int32*)address;
+}
+
+
+// Returns false only when the controller was not reset because of too
+// many failures in a row. A controller that got the reset can leave the
+// bus before it answers, so a failed request does not mean that it was
+// not reset.
+static bool
+reset_to_bootloader(intel_loader* loader)
+{
+	int32* count = recovery_resets(true);
+	if (count == NULL || atomic_add(count, 1) >= kMaxRecoveryResets) {
+		ERROR("intel: firmware setup failed %" B_PRId32 " times in a row, "
+			"not resetting the controller again\n", kMaxRecoveryResets);
+		return false;
+	}
+
+	intel_reset reset = { 0x01, 0x01, 0x01, 0x00, 0 };
+	status_t status = send_command(loader, INTEL_OP_RESET, &reset,
+		sizeof(reset), false);
+	if (status != B_OK)
+		ERROR("intel: reset to the boot loader: %s\n", strerror(status));
+	else {
+		ERROR("intel: controller reset to its boot loader to retry the "
+			"download\n");
+	}
+
+	snooze(150000);
+	return true;
+}
+
+
 static void
 write_ddc(intel_loader* loader, const char* name)
 {
@@ -585,6 +723,55 @@ write_ddc(intel_loader* loader, const char* name)
 }
 
 
+// The operational firmware may have been loaded by another system before
+// a warm reboot, or by an older version of the file. The 0x0b and 0x0c
+// files do not carry a version, but the later ones do: if it differs from
+// the running firmware, reset the controller to its boot loader, so that
+// the file is loaded when the device comes back on the bus. As in Linux,
+// the file wins even over a newer running firmware, so that the system
+// always runs the firmware it ships. Without the file, the running
+// firmware is kept.
+static status_t
+check_running_firmware(intel_loader* loader, const intel_version& version)
+{
+	if (version.hw_variant == 0x0b || version.hw_variant == 0x0c)
+		return B_OK;
+
+	// The file name of these variants does not use the boot parameters,
+	// which the operational firmware cannot report.
+	intel_boot_params unused = {};
+	char name[32];
+	firmware_name(name, sizeof(name), version, unused, "sfi");
+
+	uint8* firmware;
+	size_t size;
+	if (read_firmware_file(name, &firmware, &size) != B_OK)
+		return B_OK;
+
+	sfi_boot_params params;
+	bool found = size >= SFI_HEADER_LENGTH
+		&& firmware_boot_params(firmware, size, &params);
+	free(firmware);
+	if (!found)
+		return B_OK;
+
+	if (params.build_num == version.fw_build_num
+		&& params.build_ww == version.fw_build_ww
+		&& params.build_yy == version.fw_build_yy) {
+		return B_OK;
+	}
+
+	ERROR("intel: %s has build %u week %u %u, replacing the running "
+		"firmware\n", name, params.build_num, params.build_ww,
+		2000 + params.build_yy);
+	// Without the reset, the running firmware still works.
+	if (!reset_to_bootloader(loader))
+		return B_OK;
+
+	return B_BUSY;
+}
+
+
 static status_t
 setup_controller(intel_loader* loader)
 {
@@ -593,8 +780,13 @@ setup_controller(intel_loader* loader)
 	if (status != B_OK)
 		return status;
 
+	ERROR("intel: hardware platform 0x%02x variant 0x%02x revision %u, "
+		"firmware variant 0x%02x revision %u\n", version.hw_platform,
+		version.hw_variant, version.hw_revision, version.fw_variant,
+		version.fw_revision);
+
 	if (version.hw_platform != INTEL_HW_PLATFORM
-		|| (version.hw_variant != 0x0b && version.hw_variant != 0x0c)) {
+		|| !supported_variant(version.hw_variant)) {
 		ERROR("intel: hardware platform 0x%02x variant 0x%02x not "
 			"supported\n", version.hw_platform, version.hw_variant);
 		return B_NOT_SUPPORTED;
@@ -604,7 +796,7 @@ setup_controller(intel_loader* loader)
 		ERROR("intel: operational firmware build %u week %u %u is "
 			"running\n", version.fw_build_num, version.fw_build_ww,
 			2000 + version.fw_build_yy);
-		return B_OK;
+		return check_running_firmware(loader, version);
 	}
 
 	if (version.fw_variant != INTEL_FW_BOOTLOADER) {
@@ -631,8 +823,7 @@ setup_controller(intel_loader* loader)
 	}
 
 	char name[32];
-	snprintf(name, sizeof(name), "ibt-%u-%u.sfi", version.hw_variant,
-		B_LENDIAN_TO_HOST_INT16(params.dev_revid));
+	firmware_name(name, sizeof(name), version, params, "sfi");
 
 	uint8* firmware;
 	size_t size;
@@ -644,13 +835,24 @@ setup_controller(intel_loader* loader)
 		return B_BAD_DATA;
 	}
 
-	ERROR("intel: loading %s\n", name);
+	// The 0x0b and 0x0c variants boot from address 0, and their files do
+	// not say otherwise.
+	uint32 bootAddress = 0;
+	sfi_boot_params bootParams;
+	if (version.hw_variant != 0x0b && version.hw_variant != 0x0c
+		&& firmware_boot_params(firmware, size, &bootParams)) {
+		bootAddress = bootParams.address;
+	}
+
+	ERROR("intel: loading %s, boot address 0x%08" B_PRIx32 "\n", name,
+		bootAddress);
 	bigtime_t start = system_time();
 	loader->downloadResult = -1;
 	status = download_firmware(loader, firmware, size);
 	free(firmware);
 	if (status != B_OK) {
 		ERROR("intel: firmware download failed: %s\n", strerror(status));
+		reset_to_bootloader(loader);
 		return status;
 	}
 
@@ -658,15 +860,16 @@ setup_controller(intel_loader* loader)
 	if (status != B_OK || loader->downloadResult != 0) {
 		ERROR("intel: firmware not accepted (%s, result %" B_PRId32 ")\n",
 			strerror(status), loader->downloadResult);
+		reset_to_bootloader(loader);
 		return status != B_OK ? status : B_IO_ERROR;
 	}
 	ERROR("intel: firmware downloaded in %" B_PRIdBIGTIME " ms\n",
 		(system_time() - start) / 1000);
 
-	// For these hardware variants the boot address is 0. The controller
-	// sends no Command Complete event for the reset, only the bootup
-	// event from the new firmware.
-	intel_reset reset = { 0x00, 0x01, 0x00, 0x01, 0 };
+	// The controller sends no Command Complete event for the reset, only
+	// the bootup event from the new firmware.
+	intel_reset reset = { 0x00, 0x01, 0x00, 0x01,
+		B_HOST_TO_LENDIAN_INT32(bootAddress) };
 	loader->booted = false;
 	status = send_command(loader, INTEL_OP_RESET, &reset, sizeof(reset),
 		false);
@@ -674,12 +877,12 @@ setup_controller(intel_loader* loader)
 		status = wait_for_vendor_event(loader, true, kBootTimeout);
 	if (status != B_OK) {
 		ERROR("intel: firmware did not boot: %s\n", strerror(status));
+		reset_to_bootloader(loader);
 		return status;
 	}
 
 	// The controller works without the DDC settings, so this cannot fail.
-	snprintf(name, sizeof(name), "ibt-%u-%u.ddc", version.hw_variant,
-		B_LENDIAN_TO_HOST_INT16(params.dev_revid));
+	firmware_name(name, sizeof(name), version, params, "ddc");
 	write_ddc(loader, name);
 
 	status = read_version(loader, &version);
@@ -690,6 +893,20 @@ setup_controller(intel_loader* loader)
 		version.fw_build_num, version.fw_build_ww,
 		2000 + version.fw_build_yy);
 	return B_OK;
+}
+
+
+// Enables a few Intel vendor events that are useful in normal operation,
+// as Linux does. None of them is a debug event. The stack ignores vendor
+// events, and the controller works without them, so this cannot fail.
+static void
+set_event_mask(intel_loader* loader)
+{
+	static const uint8 kMask[8] = { 0x87, 0x0c, 0, 0, 0, 0, 0, 0 };
+	status_t status = intel_command(loader, INTEL_OP_SET_EVENT_MASK, kMask,
+		sizeof(kMask), false);
+	if (status != B_OK)
+		ERROR("intel: cannot set the event mask: %s\n", strerror(status));
 }
 
 
@@ -729,6 +946,12 @@ intel_load_firmware(bt_usb_dev* bdev)
 		status = start_rx(loader);
 	if (status == B_OK)
 		status = setup_controller(loader);
+	if (status == B_OK) {
+		int32* count = recovery_resets(false);
+		if (count != NULL)
+			atomic_set(count, 0);
+		set_event_mask(loader);
+	}
 
 	stop_rx(loader);
 
