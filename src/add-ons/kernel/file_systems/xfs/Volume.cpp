@@ -125,8 +125,10 @@ Volume::Mount(const char *deviceName, uint32 flags)
 		return B_NO_MEMORY;
 
 	status = rootInode->Init();
-	if (status != B_OK)
+	if (status != B_OK) {
+		delete rootInode;
 		return status;
+	}
 
 	status = publish_vnode(FSVolume(), Root(),
 		(void*)rootInode, &gxfsVnodeOps, rootInode->Mode(), 0);

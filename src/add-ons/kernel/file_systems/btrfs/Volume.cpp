@@ -112,6 +112,7 @@ Volume::Volume(fs_volume* volume)
 Volume::~Volume()
 {
 	TRACE("Volume destructor.\n");
+	delete fChunk;
 }
 
 
@@ -167,9 +168,16 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	TRACE("block size %" B_PRIu32 "\n", fBlockSize);
 	TRACE("sector size %" B_PRIu32 "\n", fSectorSize);
 
+	uint32 arraySize
+		= B_LENDIAN_TO_HOST_INT32(fSuperBlock.system_chunk_array_size);
+	if (arraySize > sizeof(fSuperBlock.system_chunk_array)) {
+		ERROR("Volume::Mount(): bad system chunk array size\n");
+		return B_BAD_DATA;
+	}
+
 	uint8* start = (uint8*)&fSuperBlock.system_chunk_array[0];
-	uint8* end = (uint8*)&fSuperBlock.system_chunk_array[2048];
-	while (start < end) {
+	uint8* end = start + arraySize;
+	while (start + sizeof(btrfs_key) + sizeof(btrfs_chunk) <= end) {
 		btrfs_key* key = (btrfs_key*)start;
 		TRACE("system_chunk_array object_id 0x%" B_PRIx64 " offset 0x%"
 			B_PRIx64 " type 0x%x\n", key->ObjectID(), key->Offset(),
@@ -179,10 +187,26 @@ Volume::Mount(const char* deviceName, uint32 flags)
 		}
 
 		btrfs_chunk* chunk = (btrfs_chunk*)(key + 1);
+		size_t chunkSize = sizeof(btrfs_chunk)
+			+ chunk->StripeCount() * sizeof(btrfs_stripe);
+		if (chunk->StripeCount() == 0
+			|| chunkSize > (size_t)(end - (uint8*)chunk)) {
+			ERROR("Volume::Mount(): bad system chunk\n");
+			return B_BAD_DATA;
+		}
+
+		delete fChunk;
 		fChunk = new(std::nothrow) Chunk(chunk, key->Offset());
 		if (fChunk == NULL)
-			return B_ERROR;
-		start += sizeof(btrfs_key) + fChunk->Size();
+			return B_NO_MEMORY;
+		if (fChunk->InitCheck() != B_OK)
+			return fChunk->InitCheck();
+		start += sizeof(btrfs_key) + chunkSize;
+	}
+
+	if (fChunk == NULL) {
+		ERROR("Volume::Mount(): no system chunk found\n");
+		return B_BAD_DATA;
 	}
 
 	// check if the device size is large enough to hold the file system
@@ -203,14 +227,18 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	fChunkTree = new(std::nothrow) BTree(this);
 	if (fChunkTree == NULL)
 		return B_NO_MEMORY;
-	fChunkTree->SetRoot(fSuperBlock.ChunkRoot(), NULL);
+	status = fChunkTree->SetRoot(fSuperBlock.ChunkRoot(), NULL);
+	if (status != B_OK)
+		return status;
 	TRACE("Volume::Mount() chunk_root: %" B_PRIu64 " (physical block %" B_PRIu64
 		")\n", fSuperBlock.ChunkRoot(), fChunkTree->RootBlock());
 
 	fRootTree = new(std::nothrow) BTree(this);
 	if (fRootTree == NULL)
 		return B_NO_MEMORY;
-	fRootTree->SetRoot(fSuperBlock.Root(), NULL);
+	status = fRootTree->SetRoot(fSuperBlock.Root(), NULL);
+	if (status != B_OK)
+		return status;
 	TRACE("Volume::Mount() root: %" B_PRIu64 " (physical block %" B_PRIu64 ")\n",
 		fSuperBlock.Root(), fRootTree->RootBlock());
 
@@ -232,8 +260,10 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	fExtentTree = new(std::nothrow) BTree(this);
 	if (fExtentTree == NULL)
 		return B_NO_MEMORY;
-	fExtentTree->SetRoot(root->LogicalAddress(), NULL);
+	status = fExtentTree->SetRoot(root->LogicalAddress(), NULL);
 	free(root);
+	if (status != B_OK)
+		return status;
 
 	TRACE("Volume::Mount(): Searching fs root\n");
 	search_key.SetOffset(0);
@@ -248,8 +278,10 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	fFSTree = new(std::nothrow) BTree(this);
 	if (fFSTree == NULL)
 		return B_NO_MEMORY;
-	fFSTree->SetRoot(root->LogicalAddress(), NULL);
+	status = fFSTree->SetRoot(root->LogicalAddress(), NULL);
 	free(root);
+	if (status != B_OK)
+		return status;
 
 	TRACE("Volume::Mount(): Searching dev root\n");
 	search_key.SetOffset(0);
@@ -264,8 +296,10 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	fDevTree = new(std::nothrow) BTree(this);
 	if (fDevTree == NULL)
 		return B_NO_MEMORY;
-	fDevTree->SetRoot(root->LogicalAddress(), NULL);
+	status = fDevTree->SetRoot(root->LogicalAddress(), NULL);
 	free(root);
+	if (status != B_OK)
+		return status;
 
 	TRACE("Volume::Mount(): Searching checksum root\n");
 	search_key.SetOffset(0);
@@ -280,8 +314,10 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	fChecksumTree = new(std::nothrow) BTree(this);
 	if (fChecksumTree == NULL)
 		return B_NO_MEMORY;
-	fChecksumTree->SetRoot(root->LogicalAddress(), NULL);
+	status = fChecksumTree->SetRoot(root->LogicalAddress(), NULL);
 	free(root);
+	if (status != B_OK)
+		return status;
 
 	search_key.SetObjectID(-1);
 	search_key.SetType(0);
@@ -485,14 +521,43 @@ Volume::FindBlock(off_t logical, fsblock_t& physicalBlock)
 }
 
 
+/*!	Translates a logical address using the system chunk only. The chunk
+	tree itself lives in the system chunk, so its nodes are looked up here;
+	going through the chunk tree for them could recurse without end.
+*/
+status_t
+Volume::FindSystemBlock(off_t logical, fsblock_t& physicalBlock)
+{
+	if (fChunk == NULL)
+		return B_NO_INIT;
+
+	off_t physical;
+	status_t status = fChunk->FindBlock(logical, physical);
+	if (status != B_OK)
+		return status;
+	if (physical / fBlockSize >= NumBlocks())
+		return B_BAD_DATA;
+	physicalBlock = physical / fBlockSize;
+	return B_OK;
+}
+
+
 status_t
 Volume::FindBlock(off_t logical, off_t& physical)
 {
+	if (fChunk == NULL)
+		return B_NO_INIT;
+
 	if (fChunkTree == NULL
 		|| (logical >= (off_t)fChunk->Offset()
 			&& logical < (off_t)fChunk->End())) {
 		// try with fChunk
-		return fChunk->FindBlock(logical, physical);
+		status_t status = fChunk->FindBlock(logical, physical);
+		if (status != B_OK)
+			return status;
+		if (physical / fBlockSize >= NumBlocks())
+			return B_BAD_DATA;
+		return B_OK;
 	}
 
 	btrfs_key search_key;
@@ -500,17 +565,28 @@ Volume::FindBlock(off_t logical, off_t& physical)
 	search_key.SetType(BTRFS_KEY_TYPE_CHUNK_ITEM);
 	search_key.SetObjectID(BTRFS_OBJECT_ID_FIRST_CHUNK_TREE);
 	btrfs_chunk* chunk;
+	uint32 chunkSize;
 	BTree::Path path(fChunkTree);
 	status_t status = fChunkTree->FindPrevious(&path, search_key,
-		(void**)&chunk);
+		(void**)&chunk, &chunkSize);
 	if (status != B_OK)
 		return status;
+
+	// The chunk item must hold all of its stripes
+	if (chunkSize < sizeof(btrfs_chunk) || chunk->StripeCount() == 0
+		|| sizeof(btrfs_chunk) + chunk->StripeCount() * sizeof(btrfs_stripe)
+			> chunkSize) {
+		free(chunk);
+		return B_BAD_DATA;
+	}
 
 	Chunk _chunk(chunk, search_key.Offset());
 	free(chunk);
 	status = _chunk.FindBlock(logical, physical);
 	if (status != B_OK)
 			return status;
+	if (physical / fBlockSize >= NumBlocks())
+		return B_BAD_DATA;
 	TRACE("Volume::FindBlock(): logical: %" B_PRIdOFF ", physical: %" B_PRIdOFF
 		"\n", logical, physical);
 	return B_OK;

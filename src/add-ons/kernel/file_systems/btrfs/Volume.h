@@ -54,6 +54,10 @@ public:
 			uint32				BlockSize() const { return fBlockSize; }
 			ino_t				GetNextInodeID() { return ++fLargestInodeID; }
 			Chunk*				SystemChunk() const { return fChunk; }
+			BTree*				ChunkTree() const { return fChunkTree; }
+			off_t				NumBlocks() const
+									{ return fSuperBlock.TotalSize()
+										/ fBlockSize; }
 			Journal*			GetJournal() const { return fJournal; }
 			ExtentAllocator*	GetAllocator() const { return fExtentAllocator; }
 
@@ -71,6 +75,8 @@ public:
 
 			status_t			FindBlock(off_t logical, fsblock_t& physical);
 			status_t			FindBlock(off_t logical, off_t& physical);
+			status_t			FindSystemBlock(off_t logical,
+									fsblock_t& physical);
 			status_t			GetNewBlock(uint64& logical, fsblock_t& physical,
 									uint64 start = (uint64)-1,
 									uint64 flags = BTRFS_BLOCKGROUP_FLAG_METADATA);
