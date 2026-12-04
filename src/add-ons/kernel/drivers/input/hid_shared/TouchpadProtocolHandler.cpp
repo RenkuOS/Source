@@ -386,16 +386,13 @@ TouchpadProtocolHandler::_AddReport()
 
 /*!	The button a click of the pad stands for, chosen when the pad goes down,
 	as in the RMI4 driver: a finger in the bottom fifth presses the software
-	button under it, left, middle (the sixth in the centre) or right, even
-	while another finger rests on the pad. Otherwise two fingers are a right
-	click and three a middle one.
+	button under it, left, middle (the sixth in the centre) or right, also
+	while another finger rests on the pad. Otherwise one finger is a left
+	click, two fingers a right one and three a middle one.
 */
 uint8
 TouchpadProtocolHandler::_ClickButton(int count) const
 {
-	if (count < 2)
-		return kButtonLeft;
-
 	uint32 width = fMaxX - fMinX;
 	uint32 bottom = (fMaxY - fMinY) / 5;
 	for (int i = 0; i < count; i++) {
@@ -408,6 +405,8 @@ TouchpadProtocolHandler::_ClickButton(int count) const
 		return kButtonLeft;
 	}
 
+	if (count < 2)
+		return kButtonLeft;
 	return count >= 3 ? kButtonMiddle : kButtonRight;
 }
 
