@@ -237,6 +237,11 @@ read_write(scsi_periph_device_info *device, scsi_ccb *request,
 	err_res res;
 	int retries = 0;
 
+	// Only a successful transfer sets the count. The caller hands it to the
+	// I/O scheduler whatever the result, and a stale value there made a
+	// failed write look like a complete one.
+	*_bytesTransferred = 0;
+
 	do {
 		size_t numBytes;
 		bool isReadWrite10 = false;
@@ -529,6 +534,8 @@ status_t
 periph_io(scsi_periph_device_info *device, io_operation *operation,
 	size_t* _bytesTransferred)
 {
+	*_bytesTransferred = 0;
+
 	const uint32 blockSize = device->block_size;
 	if (blockSize == 0)
 		return B_BAD_VALUE;
