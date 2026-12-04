@@ -251,8 +251,19 @@ NetworkWindow::MessageReceived(BMessage* message)
 		}
 
 		case B_NETWORK_MONITOR:
+		{
+			int32 opcode = 0;
+			const char* interface = message->GetString("interface", NULL);
+			if (interface != NULL
+				&& message->FindInt32("opcode", &opcode) == B_OK) {
+				if (opcode == B_NETWORK_INTERFACE_ADDED)
+					_AddInterface(interface);
+				else if (opcode == B_NETWORK_INTERFACE_REMOVED)
+					_RemoveInterface(interface);
+			}
 			_BroadcastConfigurationUpdate(*message);
 			break;
+		}
 
 		case BNetworkSettings::kMsgInterfaceSettingsUpdated:
 		case BNetworkSettings::kMsgNetworkSettingsUpdated:
@@ -337,27 +348,110 @@ NetworkWindow::_ScanInterfaces()
 	BNetworkInterface interface;
 	uint32 cookie = 0;
 
-	while (roster.GetNextInterface(&cookie, interface) == B_OK) {
-		if ((interface.Flags() & IFF_LOOPBACK) != 0)
-			continue;
-
-		BNetworkDevice device(interface.Name());
-		BNetworkInterfaceType type = B_NETWORK_INTERFACE_TYPE_OTHER;
-
-		if (device.IsWireless())
-			type = B_NETWORK_INTERFACE_TYPE_WIFI;
-		else if (device.IsEthernet())
-			type = B_NETWORK_INTERFACE_TYPE_ETHERNET;
-
-		InterfaceListItem* item = new InterfaceListItem(interface.Name(), type);
-		item->SetExpanded(true);
-
-		fInterfaceItemMap.insert(std::pair<BString, InterfaceListItem*>(
-			BString(interface.Name()), item));
-		fListView->AddItem(item);
-	}
+	while (roster.GetNextInterface(&cookie, interface) == B_OK)
+		_AddInterface(interface.Name());
 
 	// TODO: Then consider those from the settings (for example, for USB)
+}
+
+
+void
+NetworkWindow::_AddInterface(const char* name)
+{
+	if (name == NULL || fInterfaceItemMap.find(name) != fInterfaceItemMap.end())
+		return;
+
+	BNetworkInterface interface(name);
+	if ((interface.Flags() & IFF_LOOPBACK) != 0)
+		return;
+
+	BNetworkDevice device(name);
+	BNetworkInterfaceType type = B_NETWORK_INTERFACE_TYPE_OTHER;
+
+	if (device.IsWireless())
+		type = B_NETWORK_INTERFACE_TYPE_WIFI;
+	else if (device.IsEthernet())
+		type = B_NETWORK_INTERFACE_TYPE_ETHERNET;
+
+	InterfaceListItem* interfaceItem = new InterfaceListItem(name, type);
+	interfaceItem->SetExpanded(true);
+
+	fInterfaceItemMap.insert(std::pair<BString, InterfaceListItem*>(
+		BString(name), interfaceItem));
+	fListView->AddItem(interfaceItem);
+
+	for (int32 index = 0; index < fAddOns.CountItems(); index++) {
+		BNetworkSettingsAddOn* addOn = fAddOns.ItemAt(index);
+		uint32 cookie = 0;
+		while (true) {
+			BNetworkSettingsItem* item = addOn->CreateNextInterfaceItem(
+				cookie, name);
+			if (item == NULL)
+				break;
+
+			fSettingsMap[item->ListItem()] = item;
+			fListView->AddUnder(item->ListItem(), interfaceItem);
+		}
+	}
+
+	fListView->SortItemsUnder(interfaceItem, true,
+		NetworkWindow::_CompareListItems);
+	fListView->SortItemsUnder(NULL, true,
+		NetworkWindow::_CompareTopLevelListItems);
+}
+
+
+void
+NetworkWindow::_RemoveInterface(const char* name)
+{
+	ItemMap::iterator found = fInterfaceItemMap.find(name);
+	if (found == fInterfaceItemMap.end())
+		return;
+
+	BListItem* interfaceItem = found->second;
+	fInterfaceItemMap.erase(found);
+
+	int32 selectedIndex = fListView->FullListCurrentSelection();
+	BListItem* selected = selectedIndex >= 0
+		? fListView->FullListItemAt(selectedIndex) : NULL;
+	bool selectionRemoved = selected == interfaceItem;
+
+	while (fListView->CountItemsUnder(interfaceItem, true) > 0) {
+		BListItem* child = fListView->ItemUnderAt(interfaceItem, true, 0);
+		if (child == NULL)
+			break;
+		if (selected == child)
+			selectionRemoved = true;
+
+		SettingsMap::iterator settingsFound = fSettingsMap.find(child);
+		BNetworkSettingsItem* settingsItem = settingsFound != fSettingsMap.end()
+			? settingsFound->second : NULL;
+		if (settingsItem != NULL) {
+			BView* view = settingsItem->View();
+			if (view != NULL && view->Parent() != NULL)
+				view->RemoveSelf();
+			fSettingsMap.erase(settingsFound);
+		}
+
+		fListView->RemoveItem(child);
+		if (settingsItem != NULL)
+			delete settingsItem;
+		else
+			delete child;
+	}
+
+	if (selectionRemoved) {
+		while (fAddOnShellView->CountChildren() > 0)
+			fAddOnShellView->ChildAt(0)->RemoveSelf();
+	}
+
+	fListView->RemoveItem(interfaceItem);
+	delete interfaceItem;
+
+	if (selectionRemoved && fListView->FullListCountItems() > 0) {
+		fListView->Select(0);
+		_SelectItem(fListView->FullListItemAt(0));
+	}
 }
 
 

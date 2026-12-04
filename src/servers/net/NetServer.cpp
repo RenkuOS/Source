@@ -604,6 +604,16 @@ is_valid_dns_server(const char* text)
 	if (zone >= 0) {
 		if (zone == 0 || zone == address.Length() - 1)
 			return false;
+
+		BString zoneText = address.String() + zone + 1;
+		if (zoneText.FindFirst('%') >= 0 || zoneText.Length() > 63)
+			return false;
+		for (int32 i = 0; i < zoneText.Length(); i++) {
+			unsigned char c = (unsigned char)zoneText[i];
+			if (c <= ' ' || c == 0x7f)
+				return false;
+		}
+
 		address.Truncate(zone);
 	}
 

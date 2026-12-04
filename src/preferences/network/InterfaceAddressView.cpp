@@ -14,6 +14,7 @@
 
 #include <arpa/inet.h>
 
+#include <Alert.h>
 #include <Button.h>
 #include <Catalog.h>
 #include <ControlLook.h>
@@ -325,8 +326,13 @@ InterfaceAddressView::_SetModeField(uint32 mode)
 void
 InterfaceAddressView::_UpdateSettings()
 {
-	if (_Mode() == kModeStatic && !_ValidateStaticFields())
+	if (_Mode() == kModeStatic && !_ValidateStaticFields()) {
+		BAlert* alert = new BAlert(B_TRANSLATE("Invalid network settings"),
+			B_TRANSLATE("The static address, netmask, or gateway is invalid. "
+				"Please correct the highlighted fields."), B_TRANSLATE("OK"));
+		alert->Go(NULL);
 		return;
+	}
 
 	BMessage interface;
 	fSettings.GetInterface(fInterface.Name(), interface);
@@ -350,12 +356,18 @@ InterfaceAddressView::_UpdateSettings()
 
 	interface.MakeEmpty();
 
-	// TODO: better error reporting!
 	status_t status = settings.GetMessage(interface);
 	if (status == B_OK)
-		fSettings.AddInterface(interface);
-	else
-		fprintf(stderr, "Could not add interface: %s\n", strerror(status));
+		status = fSettings.AddInterface(interface);
+
+	if (status != B_OK) {
+		BString text;
+		text.SetToFormat(B_TRANSLATE("Could not save the network settings: %s"),
+			strerror(status));
+		BAlert* alert = new BAlert(B_TRANSLATE("Network settings error"),
+			text.String(), B_TRANSLATE("OK"));
+		alert->Go(NULL);
+	}
 }
 
 
