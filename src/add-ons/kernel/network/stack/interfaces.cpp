@@ -1027,6 +1027,8 @@ Interface::CreateDomainDatalinkIfNeeded(net_domain* domain)
 		// The domain datalink can be created after the interface was already
 		// brought up for another address family. Bring it up as well.
 		status = datalink->first_info->interface_up(datalink->first_protocol);
+		if (status != B_OK)
+			put_domain_datalink_protocols(this, domain);
 	}
 	if (status == B_OK)
 		return B_OK;
