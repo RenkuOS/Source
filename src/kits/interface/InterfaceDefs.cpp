@@ -38,6 +38,7 @@
 #include <ApplicationPrivate.h>
 #include <AppMisc.h>
 #include <AppServerLink.h>
+#include <BitmapPrivate.h>
 #include <ColorConversion.h>
 #include <DecorInfo.h>
 #include <DefaultColors.h>
@@ -1888,6 +1889,39 @@ begin_window_drag(BWindow* window)
 	if (status != B_OK)
 		return status;
 
+	return code;
+}
+
+
+/*!	RenkuOS: copies what the compositor has of the window \a windowToken, its
+	contents without the decorator, into \a bitmap, scaled to fill it. Covered
+	and off-screen windows show their own contents.
+
+	The bitmap must be B_RGB32 or B_RGBA32, and have a server side, as bitmaps
+	without B_BITMAP_NO_SERVER_LINK do: app_server writes the pixels into it
+	directly. Fails with B_NOT_SUPPORTED if the desktop isn't composited, with
+	B_BAD_VALUE if there is no such window, and with B_NOT_ALLOWED if the
+	window has nothing to show right now, as when it is hidden.
+*/
+status_t
+get_window_preview(int32 windowToken, BBitmap* bitmap)
+{
+	if (bitmap == NULL || bitmap->InitCheck() != B_OK)
+		return B_BAD_VALUE;
+
+	int32 bitmapToken = BBitmap::Private(bitmap).ServerToken();
+	if (bitmapToken < 0)
+		return B_BAD_VALUE;
+
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_GET_WINDOW_PREVIEW);
+	link.Attach<int32>(windowToken);
+	link.Attach<int32>(bitmapToken);
+
+	int32 code;
+	status_t status = link.FlushWithReply(code);
+	if (status != B_OK)
+		return status;
 	return code;
 }
 
