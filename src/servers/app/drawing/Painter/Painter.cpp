@@ -2308,7 +2308,8 @@ Painter::_MakeGradient(Array& array, const BGradient& gradient) const
 		float dist = to->offset - from->offset;
 		GTRACE("Painter::_MakeGradient> dist = %f\n", dist);
 		// TODO: Review this... offset should better be on [0..1]
-		if (dist > 0) {
+		// A segment that lies wholly outside the array has nothing to fill.
+		if (dist > 0 && to->offset >= 0 && from->offset < arraySize) {
 			for (int j = clamp_gradient_offset(from->offset, arraySize);
 					j <= clamp_gradient_offset(to->offset, arraySize); j++) {
 				float f = (float)(to->offset - j) / (float)(dist + 1);

@@ -41,6 +41,7 @@ public:
 	inline	uint8*			Bits() const
 								{ return fBuffer; }
 	inline	uint32			BitsLength() const;
+			bool			HasValidSize() const;
 	inline	BRect			Bounds() const
 								{ return BRect(0, 0, fWidth - 1, fHeight - 1); }
 	inline	int32			Width() const
