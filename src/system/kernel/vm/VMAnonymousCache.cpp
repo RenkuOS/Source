@@ -1390,27 +1390,41 @@ VMAnonymousCache::_MergeSwapPages(VMAnonymousCache* source)
 			// block.
 			object_cache_free(sSwapBlockCache, sourceSwapBlock,
 				CACHE_DONT_WAIT_FOR_MEMORY | CACHE_DONT_LOCK_KERNEL_SPACE);
-		} else if (swapBlock == NULL) {
-			// We need to take over some of the source's swap pages and there's
-			// no swap block in the consumer cache. Just take over the source
-			// swap block.
-			sourceSwapBlock->key.cache = this;
-			locker.Lock();
-			sSwapHashTable.InsertUnchecked(sourceSwapBlock);
-			locker.Unlock();
 		} else {
-			// We need to take over some of the source's swap pages and there's
-			// already a swap block in the consumer cache. Copy the respective
-			// swap addresses and discard the source swap block.
-			for (uint32 i = 0; i < SWAP_BLOCK_PAGES; i++) {
-				if (sourceSwapBlock->swap_slots[i] != SWAP_SLOT_NONE)
-					swapBlock->swap_slots[i] = sourceSwapBlock->swap_slots[i];
-			}
+			// We need to take over some of the source's swap pages. Look the
+			// consumer's block up again: a swap write that finished since
+			// may have created it.
+			locker.Lock();
+			swapBlock = sSwapHashTable.Lookup(key);
+			if (swapBlock == NULL) {
+				// Just take over the source swap block.
+				sourceSwapBlock->key.cache = this;
+				sSwapHashTable.InsertUnchecked(sourceSwapBlock);
+			} else {
+				// Copy the respective swap addresses and discard the source
+				// swap block. The copied slots must be counted, or the block
+				// is freed while they are still in use.
+				for (uint32 i = 0; i < SWAP_BLOCK_PAGES; i++) {
+					swap_addr_t slotIndex = sourceSwapBlock->swap_slots[i];
+					if (slotIndex == SWAP_SLOT_NONE)
+						continue;
+					if (swapBlock->swap_slots[i] != SWAP_SLOT_NONE) {
+						swap_slot_dealloc(slotIndex, 1);
+						fAllocatedSwapSize -= B_PAGE_SIZE;
+						continue;
+					}
+					swapBlock->swap_slots[i] = slotIndex;
+					swapBlock->used++;
+				}
 
-			object_cache_free(sSwapBlockCache, sourceSwapBlock,
-				CACHE_DONT_WAIT_FOR_MEMORY | CACHE_DONT_LOCK_KERNEL_SPACE);
+				object_cache_free(sSwapBlockCache, sourceSwapBlock,
+					CACHE_DONT_WAIT_FOR_MEMORY | CACHE_DONT_LOCK_KERNEL_SPACE);
+			}
+			locker.Unlock();
 		}
 	}
+
+	_ReleaseUnusedSwapReservation();
 }
 
 
