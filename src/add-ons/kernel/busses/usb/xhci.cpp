@@ -2396,6 +2396,18 @@ XHCI::_InsertEndpointForPipe(Pipe *pipe)
 		return B_BAD_VALUE;
 
 	if (id > 0) {
+		// The default alternate setting of an interface with isochronous
+		// endpoints reserves no bandwidth, so they have a wMaxPacketSize
+		// of 0 (USB 2.0 § 5.6.3). They cannot move data, so they get no
+		// endpoint context and no controller cookie: transfers queued on
+		// them fail at once, and an alternate setting with bandwidth on
+		// the same endpoint is configured normally when selected.
+		if ((pipe->Type() & USB_OBJECT_ISO_PIPE) != 0
+			&& xhci_isochronous_packet_size(pipe->MaxPacketSize()) == 0) {
+			TRACE("endpoint %d has no bandwidth, not configuring it\n", id);
+			return B_OK;
+		}
+
 		uint32 devicedwslot0 = _ReadContext(&device->device_ctx->slot.dwslot0);
 		if (SLOT_0_NUM_ENTRIES_GET(devicedwslot0) == 1) {
 			uint32 inputdwslot0 = _ReadContext(&device->input_ctx->slot.dwslot0);
