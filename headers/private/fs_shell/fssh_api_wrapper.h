@@ -857,6 +857,7 @@
 /* block cache */
 #define block_cache_delete				fssh_block_cache_delete
 #define block_cache_create				fssh_block_cache_create
+#define block_cache_set_num_blocks		fssh_block_cache_set_num_blocks
 #define block_cache_sync				fssh_block_cache_sync
 #define block_cache_sync_etc			fssh_block_cache_sync_etc
 #define block_cache_discard				fssh_block_cache_discard
