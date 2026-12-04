@@ -10,6 +10,7 @@
 
 
 #include "NetServer.h"
+#include "IPv6Dad.h"
 
 #include <errno.h>
 #include <map>
@@ -500,6 +501,9 @@ NetServer::_ConfigureInterface(BMessage& message)
 		return B_BAD_VALUE;
 
 	bool startAutoConfig = false;
+	bool autoIPv4 = false;
+	bool autoIPv6 = false;
+	bool sawIPv6 = false;
 
 	int32 flags;
 	if (message.FindInt32("flags", &flags) != B_OK)
@@ -546,8 +550,15 @@ NetServer::_ConfigureInterface(BMessage& message)
 			&addressMessage) == B_OK; index++) {
 		BNetworkInterfaceAddressSettings addressSettings(addressMessage);
 
-		if (addressSettings.IsAutoConfigure())
+		if (addressSettings.Family() == AF_INET6)
+			sawIPv6 = true;
+		if (addressSettings.IsAutoConfigure()) {
 			startAutoConfig = true;
+			if (addressSettings.Family() == AF_INET6)
+				autoIPv6 = true;
+			else
+				autoIPv4 = true;
+		}
 
 		// set address/mask/broadcast/peer
 
@@ -643,12 +654,24 @@ NetServer::_ConfigureInterface(BMessage& message)
 		}
 	}
 
-	if (startAutoConfig) {
-		// start auto configuration
-		AutoconfigLooper* looper = new AutoconfigLooper(this, name);
-		looper->Run();
+	if (!sawIPv6)
+		autoIPv6 = true;
 
-		fDeviceMap[name] = looper;
+	// When automatic IPv6 configuration runs, SLAACClient creates the
+	// link-local address itself after duplicate-address detection. Static
+	// interfaces and interfaces without IPv6 configuration retain the legacy
+	// immediate link-local address.
+	if (!autoIPv6)
+		_ConfigureIPv6LinkLocal(name);
+
+	if (startAutoConfig || autoIPv6) {
+		// start auto configuration
+		if (_LooperForDevice(name) == NULL) {
+			AutoconfigLooper* looper = new AutoconfigLooper(this, name,
+				autoIPv4, autoIPv6);
+			looper->Run();
+			fDeviceMap[name] = looper;
+		}
 	}
 
 	return B_OK;
@@ -766,6 +789,13 @@ NetServer::_ConfigureDevice(const char* device)
 	address.AddString("family", "inet");
 	address.AddBool("auto_config", true);
 	interface.AddMessage("address", &address);
+
+	if (_IsValidFamily(AF_INET6)) {
+		BMessage address6;
+		address6.AddString("family", "inet6");
+		address6.AddBool("auto_config", true);
+		interface.AddMessage("address", &address6);
+	}
 
 	return _ConfigureInterface(interface);
 }
@@ -959,7 +989,7 @@ NetServer::_ConfigureIPv6LinkLocal(const char* name)
 		(uint16)0,
 		B_UNCONFIGURED_ADDRESS_FAMILIES);
 
-	if (interface.FindAddress(localLinkAddress) >= 0) {
+	if (ipv6_has_address(name, addressRaw)) {
 		// uhoh... already has a local link address
 
 		/*	TODO: Check for any local link scope addresses assigned to card
