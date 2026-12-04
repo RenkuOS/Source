@@ -172,6 +172,11 @@ struct PageReservationWaiter
 	uint32	dontTouch;		// reserve not to touch
 	uint32	requested;		// total pages requested
 	uint32	reserved;		// pages reserved so far
+	bigtime_t since;		// when it started waiting
+	ConditionVariable condition;
+		// Notified once the waiter has all its pages. Not thread_unblock():
+		// a killed waiter may already wait for something else (like
+		// sPageDeficitLock) when it is served, and must not be woken there.
 
 	bool operator<(const PageReservationWaiter& other) const
 	{
@@ -185,6 +190,14 @@ struct PageReservationWaiter
 
 typedef DoublyLinkedList<PageReservationWaiter> PageReservationWaiterList;
 static PageReservationWaiterList sPageReservationWaiters;
+static bigtime_t sLastReservationProgress;
+	// when a waiter last got pages
+
+// A thread being killed may take this many pages from the reserve, enough
+// for a page fault: it can then die and free its team's memory. A larger
+// request must be interruptible instead (vm_page_reserve_pages_killable()),
+// or it could hold the whole reserve while it waits for the rest.
+static const uint32 kDyingThreadReserveLimit = 32;
 
 
 static BinarySemaphore sPageDaemonCondition;
@@ -1441,12 +1454,13 @@ wake_up_page_reservation_waiters()
 
 		sUnsatisfiedPageReservations -= reserved;
 		waiter->reserved += reserved;
+		sLastReservationProgress = system_time();
 
 		if (waiter->reserved != waiter->requested)
 			return;
 
 		sPageReservationWaiters.Remove(waiter);
-		thread_unblock(waiter->thread, B_OK);
+		waiter->condition.NotifyAll(B_OK);
 	}
 }
 
@@ -2334,10 +2348,22 @@ page_daemon(void* /*unused*/)
 /*!	Returns how many pages could *not* be reserved.
 */
 static uint32
-reserve_pages(uint32 missing, int priority, bool dontWait)
+reserve_pages(uint32 missing, int priority, bool dontWait,
+	bool killable = false)
 {
 	const uint32 requested = missing;
-	const int32 dontTouch = kPageReserveForPriority[priority];
+	int32 dontTouch = kPageReserveForPriority[priority];
+
+	// A thread that is being killed may use the reserve for a small
+	// request: it frees its team's memory once it gets going, which may be
+	// the only way pages come back (the OOM killer's victim).
+	// (Early in the boot there is no thread, or no team, yet.)
+	Thread* thread = thread_get_current_thread();
+	if (requested <= kDyingThreadReserveLimit && thread != NULL
+		&& thread->team != NULL
+		&& thread_is_interrupted(thread, B_KILL_CAN_INTERRUPT)) {
+		dontTouch = 0;
+	}
 
 	while (true) {
 		missing -= reserve_some_pages(missing, dontTouch);
@@ -2376,6 +2402,7 @@ reserve_pages(uint32 missing, int priority, bool dontWait)
 		waiter.dontTouch = dontTouch;
 		waiter.requested = requested;
 		waiter.reserved = requested - missing;
+		waiter.since = system_time();
 
 		// insert ordered (i.e. after all waiters with higher or equal priority)
 		PageReservationWaiter* otherWaiter = NULL;
@@ -2408,8 +2435,9 @@ reserve_pages(uint32 missing, int priority, bool dontWait)
 
 		sPageReservationWaiters.InsertBefore(otherWaiter, &waiter);
 
-		thread_prepare_to_block(waiter.thread, 0, THREAD_BLOCK_TYPE_OTHER,
-			"waiting for pages");
+		waiter.condition.Init(&waiter, "waiting for pages");
+		ConditionVariableEntry entry;
+		waiter.condition.Add(&entry);
 
 		if (notifyDaemon)
 			sPageDaemonCondition.WakeUp();
@@ -2417,11 +2445,112 @@ reserve_pages(uint32 missing, int priority, bool dontWait)
 		pageDeficitLocker.Unlock();
 
 		low_resource(B_KERNEL_RESOURCE_PAGES, missing, B_RELATIVE_TIMEOUT, 0);
-		thread_block();
+		const status_t status
+			= entry.Wait(killable ? B_KILL_CAN_INTERRUPT : 0);
+
+		// Whoever served us holds the lock until it's done with the waiter,
+		// which lives on our stack.
+		pageDeficitLocker.Lock();
+		if (status != B_OK && waiter.reserved != waiter.requested) {
+			// Killed: give back what we have.
+			sPageReservationWaiters.Remove(&waiter);
+			sUnsatisfiedPageReservations
+				-= waiter.requested - waiter.reserved;
+			atomic_add(&sUnreservedFreePages, waiter.reserved);
+			wake_up_page_reservation_waiters();
+			return requested;
+		}
 
 		ASSERT(waiter.requested == waiter.reserved);
 		return 0;
 	}
+}
+
+
+/*!	Lets the threads of \a team that wait for pages have the reserve, and
+	serves them first: the team is being killed, and its threads can only
+	die once they have their pages (they wait uninterruptibly).
+*/
+void
+vm_page_hurry_team_waiters(team_id team)
+{
+	MutexLocker locker(sPageDeficitLock);
+
+	// Larger requests of a killed thread are interruptible, or not ours to
+	// speed up (see kDyingThreadReserveLimit).
+	PageReservationWaiter* oldHead = sPageReservationWaiters.Head();
+	PageReservationWaiterList hurried;
+	for (PageReservationWaiterList::Iterator it
+				= sPageReservationWaiters.GetIterator();
+			PageReservationWaiter* waiter = it.Next();) {
+		if (waiter->thread->team->id == team
+			&& waiter->requested <= kDyingThreadReserveLimit) {
+			it.Remove();
+			waiter->dontTouch = 0;
+			hurried.Add(waiter);
+		}
+	}
+	if (hurried.IsEmpty())
+		return;
+
+	// dontTouch 0 sorts first
+	while (PageReservationWaiter* waiter = hurried.RemoveTail())
+		sPageReservationWaiters.InsertBefore(sPageReservationWaiters.Head(),
+			waiter);
+
+	// Only the head waiter collects pages: give back what the one we
+	// displaced has, or it would sit there while the new head waits.
+	if (oldHead != sPageReservationWaiters.Head() && oldHead->reserved > 0) {
+		sUnsatisfiedPageReservations += oldHead->reserved;
+		atomic_add(&sUnreservedFreePages, oldHead->reserved);
+		oldHead->reserved = 0;
+	}
+	wake_up_page_reservation_waiters();
+}
+
+
+/*!	How long threads have waited for pages without any of them getting
+	one, 0 if none waits. Seconds of this mean that nothing frees pages
+	anymore: the OOM killer uses it. A slow but steady trickle of pages, or
+	a low priority thread waiting behind others that are served, doesn't
+	count.
+*/
+bigtime_t
+vm_page_longest_reservation_wait()
+{
+	MutexLocker locker(sPageDeficitLock);
+	bigtime_t oldest = 0;
+	for (PageReservationWaiterList::Iterator it
+				= sPageReservationWaiters.GetIterator();
+			PageReservationWaiter* waiter = it.Next();) {
+		if (oldest == 0 || waiter->since < oldest)
+			oldest = waiter->since;
+	}
+	if (oldest == 0)
+		return 0;
+	return system_time() - std::max(oldest, sLastReservationProgress);
+}
+
+
+/*!	Like vm_page_reserve_pages(), but gives up when the thread is killed
+	while waiting: returns \c false then, with nothing reserved. For large
+	requests that a team being killed shouldn't keep waiting for.
+*/
+bool
+vm_page_reserve_pages_killable(vm_page_reservation* reservation,
+	uint32 count, int priority)
+{
+	reservation->count = count;
+	if (count == 0)
+		return true;
+
+	TA(ReservePages(count));
+
+	if (reserve_pages(count, priority, false, true) != 0) {
+		reservation->count = 0;
+		return false;
+	}
+	return true;
 }
 
 
@@ -3233,6 +3362,21 @@ page_num_t
 vm_page_num_free_pages(void)
 {
 	int32 count = sUnreservedFreePages + sCachedPageQueue.Count();
+	return count > 0 ? count : 0;
+}
+
+
+/*!	The pages that aren't wired: in use but pageable, cached, modified or
+	free. Unlocked, so only roughly right. When this gets small, nothing
+	can be paged out to make room, whatever swap there is.
+*/
+page_num_t
+vm_page_num_pageable_pages(void)
+{
+	const int64 count = (int64)sActivePageQueue.Count()
+		+ sInactivePageQueue.Count() + ModifiedPageQueue::GlobalModifiedCount()
+		+ sCachedPageQueue.Count() + sFreePageQueue.Count()
+		+ sClearPageQueue.Count();
 	return count > 0 ? count : 0;
 }
 

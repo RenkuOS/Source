@@ -1803,6 +1803,8 @@ load_image_internal(char**& _flatArgs, size_t flatArgsSize, int32 argCount,
 		// args are owned by the team_arg structure now
 
 	team->SetArgs(path, teamArgs->flat_args + 1, argCount - 1);
+	if (oom_killer_protects(path))
+		atomic_or(&team->flags, TEAM_FLAG_OOM_PROTECTED);
 
 	// create a new io_context for this team
 	// remove any fds that have the CLOEXEC flag set (emulating BeOS behaviour)
@@ -2030,6 +2032,10 @@ exec_team_args(struct team_arg* teamArgs)
 	teamLocker.Unlock();
 
 	team->SetArgs(path, teamArgs->flat_args + 1, teamArgs->arg_count - 1);
+	if (oom_killer_protects(path))
+		atomic_or(&team->flags, TEAM_FLAG_OOM_PROTECTED);
+	else
+		atomic_and(&team->flags, ~TEAM_FLAG_OOM_PROTECTED);
 
 	// TODO: remove team resources if there are any left
 	// thread_atkernel_exit() might not be called at all
@@ -2227,6 +2233,7 @@ fork_team(void)
 
 	team->SetName(parentTeam->Name());
 	team->SetArgs(parentTeam->Args());
+	atomic_or(&team->flags, parentTeam->flags & TEAM_FLAG_OOM_PROTECTED);
 
 	team->commpage_address = parentTeam->commpage_address;
 

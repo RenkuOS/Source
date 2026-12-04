@@ -48,6 +48,12 @@ status_t vm_try_reserve_memory(uint64 bytes, int priority, bigtime_t timeout);
 void vm_unreserve_memory_or_swap(uint64 bytes);
 status_t vm_try_reserve_memory_or_swap(uint64 bytes, int priority, bigtime_t timeout);
 
+extern rw_lock sAreaCacheLock;
+	// protects area->cache and changes to a cache's area list
+
+void vm_count_committed_memory(void (*count)(team_id owner, team_id cloner,
+	off_t committed, void* data), void* data);
+
 void vm_debug_init();
 void vm_kernel_args_init_post_area(kernel_args* args);
 status_t vm_daemon_init(void);
