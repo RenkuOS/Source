@@ -119,7 +119,11 @@ dano_data_offset(const uint8 *fieldBuffer, ssize_t fieldSize,
 	if (strnlen(name, nameLength + 1) > nameLength)
 		return -1;
 
-	return pad_to_8(headerSize + nameLength + 1);
+	ssize_t offset = pad_to_8(headerSize + nameLength + 1);
+	if (offset > fieldSize)
+		return -1;
+
+	return offset;
 }
 
 
@@ -662,7 +666,7 @@ MessageAdapter::_UnflattenR5Message(uint32 format, BMessage *into,
 		reader(nameBuffer, nameLength);
 		nameBuffer[nameLength] = '\0';
 
-		if (itemCount <= 0)
+		if (itemCount < 0)
 			return B_BAD_DATA;
 
 		uint8 *buffer = (uint8 *)malloc(dataSize);
@@ -676,7 +680,7 @@ MessageAdapter::_UnflattenR5Message(uint32 format, BMessage *into,
 		const bool swapped = format != MESSAGE_FORMAT_R5;
 		uint8 *pointer = buffer;
 		int32 itemSize = 0;
-		if (fixedSize)
+		if (fixedSize && itemCount > 0)
 			itemSize = dataSize / itemCount;
 
 		for (int32 i = 0; i < itemCount; i++) {
@@ -701,8 +705,9 @@ MessageAdapter::_UnflattenR5Message(uint32 format, BMessage *into,
 			if (fixedSize)
 				pointer += itemSize;
 			else {
-				size_t padded = pad_to_8(itemSize + sizeof(int32))
-					- sizeof(int32);
+				// in size_t: itemSize + 4 may not fit in an int32
+				size_t padded = (((size_t)itemSize + sizeof(int32) + 7)
+					& ~(size_t)7) - sizeof(int32);
 				if (padded > (size_t)(end - pointer))
 					padded = end - pointer;
 				pointer += padded;

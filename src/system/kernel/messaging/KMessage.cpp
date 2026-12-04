@@ -901,8 +901,6 @@ KMessage::_InitFromBuffer(bool sizeFromBuffer)
 		int32 fieldSize =  fieldHeader->headerSize;
 		if (fieldHeader->HasFixedElementSize()) {
 			// fixed element size
-			if (fieldHeader->elementSize < 0)
-				return B_BAD_DATA;
 			int64 dataSize = (int64)fieldHeader->elementSize
 				* fieldHeader->elementCount;
 			if ((uint8*)fieldHeader->Data() - data + dataSize
