@@ -511,6 +511,47 @@ user_debug_finish_after_exec()
 }
 
 
+/*!	Removes the debugger of the current team, if one is installed.
+	Called by exec when the new image raises the team's effective user or
+	group ID, so that the old debugger cannot keep control of the more
+	privileged team. Must not be called by the nub thread itself.
+*/
+void
+user_debug_remove_debugger_for_exec()
+{
+	Team* team = thread_get_current_thread()->team;
+	if ((atomic_get(&team->debug_info.flags)
+			& B_TEAM_DEBUG_DEBUGGER_INSTALLED) == 0) {
+		return;
+	}
+
+	ConditionVariable debugChangeCondition;
+	debugChangeCondition.Init(team, "debug change condition");
+	prepare_debugger_change(team, debugChangeCondition);
+
+	InterruptsSpinLocker debugInfoLocker(team->debug_info.lock);
+
+	thread_id nubThread = -1;
+	port_id nubPort = -1;
+	if ((team->debug_info.flags & B_TEAM_DEBUG_DEBUGGER_INSTALLED) != 0) {
+		nubThread = team->debug_info.nub_thread;
+		nubPort = team->debug_info.nub_port;
+	}
+
+	debugInfoLocker.Unlock();
+
+	// Deleting the nub port makes the nub thread terminate and remove the
+	// debugger, as in _user_remove_team_debugger().
+	if (nubPort >= 0)
+		delete_port(nubPort);
+
+	finish_debugger_change(team);
+
+	if (nubThread >= 0)
+		wait_for_thread(nubThread, NULL);
+}
+
+
 void
 init_user_debug()
 {
