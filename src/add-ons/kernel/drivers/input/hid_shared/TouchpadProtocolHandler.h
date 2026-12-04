@@ -18,10 +18,12 @@ class HIDReport;
 class HIDReportItem;
 
 
-// A Windows Precision Touchpad: one input report with a contact count and a
-// finger collection per contact, each with a contact ID, a tip switch, a
-// confidence and absolute X and Y. The contacts are turned into the
-// touchpad_movement events of movement_maker, as the RMI4 driver does.
+// A Windows Precision Touchpad: an input report with a contact count and one
+// or more finger collections, each with a contact ID, a tip switch, a
+// confidence and absolute X and Y. A pad with fewer finger collections than
+// fingers on it sends a frame in several reports ("hybrid" mode). The contacts
+// of a frame are turned into one touchpad_movement event of movement_maker,
+// as the RMI4 driver does.
 class TouchpadProtocolHandler : public ProtocolHandler {
 public:
 								TouchpadProtocolHandler(HIDReport& report);
@@ -55,6 +57,7 @@ private:
 			void				_CollectContacts();
 			status_t			_ReadEvent(touchpad_movement* event,
 									bigtime_t timeout, uint32* cookie);
+			bool				_AddReport();
 			void				_MakeEvent(touchpad_movement* event);
 			uint8				_ClickButton(int count) const;
 
@@ -69,6 +72,13 @@ private:
 			uint32				fMinY;
 			uint32				fMaxY;
 			touchpad_specs		fSpecs;
+
+			// the frame being collected
+			finger				fFrame[kMaxContacts];
+			int					fFrameFingers;
+			uint32				fFrameExpected;
+			uint32				fFrameReceived;
+			bool				fFramePressed;
 
 			finger				fFingers[kMaxContacts];
 			int					fFingerCount;

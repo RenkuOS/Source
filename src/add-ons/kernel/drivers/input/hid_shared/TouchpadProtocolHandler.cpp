@@ -38,12 +38,17 @@ TouchpadProtocolHandler::TouchpadProtocolHandler(HIDReport& report)
 	fContactSlots(0),
 	fContactCount(NULL),
 	fButton(NULL),
+	fFrameFingers(0),
+	fFrameExpected(0),
+	fFrameReceived(0),
+	fFramePressed(false),
 	fFingerCount(0),
 	fActiveID(-1),
 	fClickButton(0),
 	fHasPendingEvent(false)
 {
 	memset(fContacts, 0, sizeof(fContacts));
+	memset(fFrame, 0, sizeof(fFrame));
 	memset(fFingers, 0, sizeof(fFingers));
 	_CollectContacts();
 
@@ -282,7 +287,8 @@ TouchpadProtocolHandler::_ReadEvent(touchpad_movement* event,
 	if (timeout >= 0 && timeout != B_INFINITE_TIMEOUT)
 		deadline = system_time() + timeout;
 
-	while (true) {
+	bool complete = false;
+	while (!complete) {
 		bigtime_t wait = B_INFINITE_TIMEOUT;
 		if (deadline != B_INFINITE_TIMEOUT) {
 			wait = deadline - system_time();
@@ -291,8 +297,13 @@ TouchpadProtocolHandler::_ReadEvent(touchpad_movement* event,
 		}
 
 		status_t result = fReport.WaitForReport(wait);
-		if (result == B_OK)
-			break;
+		if (result == B_OK) {
+			// a frame can take several reports; the one collected so far
+			// stays across a timeout
+			complete = _AddReport();
+			fReport.DoneProcessing();
+			continue;
+		}
 
 		if (fReport.Device()->IsRemoved())
 			return B_DEV_NOT_READY;
@@ -309,8 +320,67 @@ TouchpadProtocolHandler::_ReadEvent(touchpad_movement* event,
 	}
 
 	_MakeEvent(event);
-	fReport.DoneProcessing();
 	return B_OK;
+}
+
+
+/*!	Adds the contacts of the report that came in to the frame, and returns
+	whether the frame is complete. As in Linux's hid-multitouch, a contact
+	count other than 0 starts a frame of that many contacts, and later reports
+	with a count of 0 carry the rest of them. A count of 0 when no frame is
+	open is a frame of its own, with no contacts: only the button, or all
+	fingers lifted.
+*/
+bool
+TouchpadProtocolHandler::_AddReport()
+{
+	uint32 count = fContactSlots;
+	bool hasCount = false;
+	if (fContactCount != NULL && fContactCount->Extract() == B_OK
+		&& fContactCount->Valid()) {
+		count = fContactCount->Data();
+		hasCount = true;
+	}
+
+	if (!hasCount || count > 0 || fFrameReceived >= fFrameExpected) {
+		// a new frame; one that was still missing contacts is dropped
+		fFrameExpected = count;
+		fFrameReceived = 0;
+		fFrameFingers = 0;
+	}
+
+	// the button is reported in every report of the frame
+	if (fButton != NULL && fButton->Extract() == B_OK && fButton->Valid())
+		fFramePressed = (fButton->Data() & 1) != 0;
+
+	for (int i = 0; i < fContactSlots && fFrameReceived < fFrameExpected;
+			i++) {
+		contact& slot = fContacts[i];
+		fFrameReceived++;
+
+		// the fingers on the pad, palms (no confidence) left out
+		if (slot.tip->Extract() != B_OK || !slot.tip->Valid()
+			|| (slot.tip->Data() & 1) == 0) {
+			continue;
+		}
+		if (slot.confidence != NULL && slot.confidence->Extract() == B_OK
+			&& slot.confidence->Valid() && (slot.confidence->Data() & 1) == 0) {
+			continue;
+		}
+		if (slot.x->Extract() != B_OK || slot.y->Extract() != B_OK
+			|| fFrameFingers >= kMaxContacts) {
+			continue;
+		}
+
+		finger& f = fFrame[fFrameFingers++];
+		f.id = fFrameReceived - 1;
+		if (slot.id != NULL && slot.id->Extract() == B_OK && slot.id->Valid())
+			f.id = slot.id->Data();
+		f.x = min_c(max_c(slot.x->Data(), fMinX), fMaxX) - fMinX;
+		f.y = fMaxY - min_c(max_c(slot.y->Data(), fMinY), fMaxY);
+	}
+
+	return fFrameReceived >= fFrameExpected;
 }
 
 
@@ -345,39 +415,9 @@ TouchpadProtocolHandler::_ClickButton(int count) const
 void
 TouchpadProtocolHandler::_MakeEvent(touchpad_movement* event)
 {
-	uint32 reported = fContactSlots;
-	if (fContactCount != NULL && fContactCount->Extract() == B_OK
-		&& fContactCount->Valid() && fContactCount->Data() < reported) {
-		reported = fContactCount->Data();
-	}
-
-	// the fingers on the pad, palms (no confidence) left out
-	finger fingers[kMaxContacts];
-	int count = 0;
-	for (uint32 i = 0; i < reported; i++) {
-		contact& slot = fContacts[i];
-		if (slot.tip->Extract() != B_OK || !slot.tip->Valid()
-			|| (slot.tip->Data() & 1) == 0) {
-			continue;
-		}
-		if (slot.confidence != NULL && slot.confidence->Extract() == B_OK
-			&& slot.confidence->Valid() && (slot.confidence->Data() & 1) == 0) {
-			continue;
-		}
-		if (slot.x->Extract() != B_OK || slot.y->Extract() != B_OK)
-			continue;
-
-		finger& f = fingers[count++];
-		f.id = i;
-		if (slot.id != NULL && slot.id->Extract() == B_OK && slot.id->Valid())
-			f.id = slot.id->Data();
-		f.x = min_c(max_c(slot.x->Data(), fMinX), fMaxX) - fMinX;
-		f.y = fMaxY - min_c(max_c(slot.y->Data(), fMinY), fMaxY);
-	}
-
-	bool pressed = false;
-	if (fButton != NULL && fButton->Extract() == B_OK && fButton->Valid())
-		pressed = (fButton->Data() & 1) != 0;
+	finger* fingers = fFrame;
+	int count = fFrameFingers;
+	bool pressed = fFramePressed;
 
 	// The position is that of one finger, the active one: it stays the active
 	// one until it lifts, so that a thumb landing on the pad does not move
@@ -392,7 +432,7 @@ TouchpadProtocolHandler::_MakeEvent(touchpad_movement* event)
 		active = 0;
 	fActiveID = active >= 0 ? (int32)fingers[active].id : -1;
 
-	memcpy(fFingers, fingers, sizeof(fingers));
+	memcpy(fFingers, fingers, sizeof(fFingers));
 	fFingerCount = count;
 
 	// the pad is one button: which one is chosen when it goes down, and kept
