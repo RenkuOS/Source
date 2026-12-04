@@ -201,6 +201,13 @@ jobs:
                   "/tools/cross-tools-${SECONDARY}/bin/${SECONDARY_TRIPLE}-"
               fi
               ../configure "$@" --distro-compatibility default
+              # The x86_64 security-update packages are newer than the stable
+              # HaikuPorts build-packages snapshot. Reconstruct and stage the
+              # solver cache before the image build needs it, as image.yml does.
+              if [ "${ARCH}" = "x86_64" ]; then
+                jam -q -j"$(nproc)" "<build>package_repo"
+                (cd /src && .github/scripts/prepare-haikuports-security-repo.sh)
+              fi
               jam -q -j"$(nproc)" @nightly-anyboot
             '
           echo "seconds=$(( $(date +%s) - START ))" >> "$GITHUB_OUTPUT"
