@@ -355,6 +355,8 @@ DirectoryIterator::RemoveEntry(Transaction& transaction)
 	CachedBlock cached(fVolume);
 
 	uint8* block = cached.SetToWritable(transaction, fPhysicalBlock);
+	if (block == NULL)
+		return B_IO_ERROR;
 	uint32 maxSize = _MaxSize();
 
 	if (fDisplacement == 0) {
@@ -450,6 +452,8 @@ DirectoryIterator::_AllocateBestEntryInBlock(uint8 nameLength, uint16& pos,
 	TRACE("DirectoryIterator::_AllocateBestEntryInBlock()\n");
 	CachedBlock cached(fVolume);
 	const uint8* block = cached.SetTo(fPhysicalBlock);
+	if (block == NULL)
+		return B_IO_ERROR;
 
 	ASSERT(_CheckBlock(block) == B_OK);
 
