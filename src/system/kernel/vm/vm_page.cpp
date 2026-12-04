@@ -173,6 +173,10 @@ struct PageReservationWaiter
 	uint32	requested;		// total pages requested
 	uint32	reserved;		// pages reserved so far
 	bigtime_t since;		// when it started waiting
+	ConditionVariable condition;
+		// Notified once the waiter has all its pages. Not thread_unblock():
+		// a killed waiter may already wait for something else (like
+		// sPageDeficitLock) when it is served, and must not be woken there.
 
 	bool operator<(const PageReservationWaiter& other) const
 	{
@@ -1456,7 +1460,7 @@ wake_up_page_reservation_waiters()
 			return;
 
 		sPageReservationWaiters.Remove(waiter);
-		thread_unblock(waiter->thread, B_OK);
+		waiter->condition.NotifyAll(B_OK);
 	}
 }
 
@@ -2431,9 +2435,9 @@ reserve_pages(uint32 missing, int priority, bool dontWait,
 
 		sPageReservationWaiters.InsertBefore(otherWaiter, &waiter);
 
-		thread_prepare_to_block(waiter.thread,
-			killable ? B_KILL_CAN_INTERRUPT : 0, THREAD_BLOCK_TYPE_OTHER,
-			"waiting for pages");
+		waiter.condition.Init(&waiter, "waiting for pages");
+		ConditionVariableEntry entry;
+		waiter.condition.Add(&entry);
 
 		if (notifyDaemon)
 			sPageDaemonCondition.WakeUp();
@@ -2441,17 +2445,20 @@ reserve_pages(uint32 missing, int priority, bool dontWait,
 		pageDeficitLocker.Unlock();
 
 		low_resource(B_KERNEL_RESOURCE_PAGES, missing, B_RELATIVE_TIMEOUT, 0);
-		if (thread_block() != B_OK) {
-			// Killed: give back what we have, unless we got it all meanwhile.
-			pageDeficitLocker.Lock();
-			if (waiter.reserved != waiter.requested) {
-				sPageReservationWaiters.Remove(&waiter);
-				sUnsatisfiedPageReservations
-					-= waiter.requested - waiter.reserved;
-				atomic_add(&sUnreservedFreePages, waiter.reserved);
-				wake_up_page_reservation_waiters();
-				return requested;
-			}
+		const status_t status
+			= entry.Wait(killable ? B_KILL_CAN_INTERRUPT : 0);
+
+		// Whoever served us holds the lock until it's done with the waiter,
+		// which lives on our stack.
+		pageDeficitLocker.Lock();
+		if (status != B_OK && waiter.reserved != waiter.requested) {
+			// Killed: give back what we have.
+			sPageReservationWaiters.Remove(&waiter);
+			sUnsatisfiedPageReservations
+				-= waiter.requested - waiter.reserved;
+			atomic_add(&sUnreservedFreePages, waiter.reserved);
+			wake_up_page_reservation_waiters();
+			return requested;
 		}
 
 		ASSERT(waiter.requested == waiter.reserved);
