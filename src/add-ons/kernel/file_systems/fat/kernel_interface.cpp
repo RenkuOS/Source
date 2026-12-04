@@ -3659,8 +3659,12 @@ fat_volume_init(vnode* devvp, mount* bsdVolume, const uint64_t fatFlags,
 	fatVolume->pm_flags |= fatFlags;
 
 	status = read_label(fatVolume, dev->si_fd, bootsectorBuffer, dev->si_name);
-	if (status != B_OK)
+	if (status != B_OK) {
+		rw_lock_destroy(&fatVolume->pm_fatlock.haikuRW);
+		block_cache_delete(bsdVolume->mnt_cache, false);
+		bsdVolume->mnt_data = NULL;
 		RETURN_ERROR(status);
+	}
 
 	if (readOnly == true) {
 		fatVolume->pm_flags |= MSDOSFSMNT_RONLY;
