@@ -54,6 +54,7 @@ public:
 	virtual status_t PublishDevice();
 	virtual status_t UnpublishDevice();
 	virtual status_t RepublishDevice();
+			status_t PublishSize();
 	bool IsPublished() const;
 
 	void SetBusy(bool busy);
