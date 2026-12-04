@@ -52,6 +52,8 @@ private:
 #endif
 			status_t			_Reset();
 			status_t			_SetPower(uint8 power);
+			void				_WaitForResetResponse();
+			status_t			_FetchFeatureReport(HIDReport* report);
 			status_t			_WriteReport(uint8 type, uint8 id, void *data,
 									size_t reportSize);
 			status_t			_FetchBuffer(uint8* cmd, size_t cmdLength,
