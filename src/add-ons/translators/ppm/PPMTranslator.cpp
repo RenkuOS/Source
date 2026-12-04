@@ -24,6 +24,7 @@
 #include <TranslatorAddOn.h>
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -381,7 +382,7 @@ Translate(BPositionIO* inSource, const translator_info* /*inInfo*/,
 			err = write_comment(fsComment, outDestination);
 		if (err == B_OK) {
 			char data[40];
-			sprintf(data, "%d %d %d\n", width, height, max);
+			sprintf(data, "%d %d 255\n", width, height);
 			err = outDestination->Write(data, strlen(data));
 			if (err == (long) strlen(data))
 				err = 0;
@@ -736,9 +737,24 @@ read_ppm_header(BDataIO* inSource, int* width, int* rowbytes, int* height,
 				}
 				*scan = 0;
 			}
+			if (*scan > (INT_MAX - 9) / 10)
+				return B_NO_TRANSLATOR;
 			*scan = (*scan) * 10 + (ch[0] - '0');
 		} else if (isspace(ch[0])) {
 			if (scan) { /* are we done with one value? */
+				/* Reject sizes that would overflow the row size, and
+				 * maximum values that are zero or beyond 16 bits. */
+				if (scan == width
+					&& (*width < 1 || *width > (INT_MAX - 3) / 4))
+					return B_NO_TRANSLATOR;
+				if (scan == height && *height < 1)
+					return B_NO_TRANSLATOR;
+				if (scan == max && (*max < 1 || *max > 65535))
+					return B_NO_TRANSLATOR;
+				/* Raw files with more than 8 bits per sample use two
+				 * bytes per sample, which we do not support. */
+				if (scan == max && *max > 255 && !*ascii)
+					return B_NO_TRANSLATOR;
 				scan = NULL;
 				state = (enum scan_state)(state + 1);
 
@@ -861,10 +877,13 @@ read_ascii_line(BDataIO* in, int max, unsigned char* data, int rowbytes)
 		if (comment) {
 			if ((ch == '\n') || (ch == '\r'))
 				comment = false;
+			continue;
 		}
 		if (isdigit(ch)) {
 			dig = true;
 			val = val * 10 + (ch - '0');
+			if (val > max)
+				return B_NO_TRANSLATOR;
 		} else {
 			if (dig) {
 				*(data++) = val * 255 / max;
@@ -918,9 +937,13 @@ write_ascii_line(BDataIO* out, unsigned char* data, int rowbytes)
 static unsigned char*
 make_scale_data(int max)
 {
-	unsigned char* ptr = (unsigned char*) malloc(max);
-	for (int ix = 0; ix < max; ix++)
-		ptr[ix] = ix * 255 / max;
+	/* scale_data() indexes this table with byte values; samples above max
+	 * are invalid and are mapped to full intensity. */
+	unsigned char* ptr = (unsigned char*) malloc(256);
+	if (ptr == NULL)
+		return NULL;
+	for (int ix = 0; ix < 256; ix++)
+		ptr[ix] = ix >= max ? 255 : ix * 255 / max;
 	return ptr;
 }
 
@@ -953,8 +976,14 @@ copy_data(BDataIO* in, BDataIO* out, int rowbytes, int out_rowbytes, int height,
 		return B_NO_MEMORY;
 	}
 	unsigned char* scale = NULL;
-	if (max != 255 && in_space != B_GRAY1)
+	if (max != 255 && in_space != B_GRAY1) {
 		scale = make_scale_data(max);
+		if (scale == NULL) {
+			free(data);
+			free(out_data);
+			return B_NO_MEMORY;
+		}
+	}
 	status_t err = B_OK;
 	/*	There is no data format conversion, so we can just copy data.	*/
 	while ((height-- > 0) && !err) {
