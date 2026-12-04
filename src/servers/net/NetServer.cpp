@@ -12,6 +12,10 @@
 #include "NetServer.h"
 #include "IPv6Dad.h"
 
+#include <algorithm>
+#include <set>
+#include <vector>
+
 #include <errno.h>
 #include <map>
 #include <stdio.h>
@@ -62,6 +66,27 @@ using namespace BNetworkKit;
 typedef std::map<std::string, AutoconfigLooper*> LooperMap;
 
 
+struct ResolverSourceState {
+	std::vector<std::string> servers;
+	std::string domain;
+};
+
+
+struct InterfaceResolverState {
+	InterfaceResolverState()
+		:
+		order(0)
+	{
+	}
+
+	std::map<std::string, ResolverSourceState> sources;
+	uint32 order;
+};
+
+
+typedef std::map<std::string, InterfaceResolverState> ResolverStateMap;
+
+
 class NetServer : public BServer {
 public:
 								NetServer(status_t& status);
@@ -80,6 +105,9 @@ private:
 			status_t			_ConfigureInterface(BMessage& interface);
 			status_t			_ConfigureResolver(
 									BMessage& resolverConfiguration);
+			status_t			_WriteResolverConfiguration();
+			void				_RememberResolverInterface(const char* device);
+			void				_ClearResolverInterface(const char* device);
 			bool				_QuitLooperForDevice(const char* device);
 			AutoconfigLooper*	_LooperForDevice(const char* device);
 			status_t			_ConfigureDevice(const char* path);
@@ -110,6 +138,8 @@ private:
 			BNetworkSettings	fSettings;
 			LooperMap			fDeviceMap;
 			BMessenger			fServices;
+			ResolverStateMap	fResolverState;
+			uint32				fNextResolverOrder;
 			std::map<std::string, BMessage> fPendingJoins;
 };
 
@@ -147,6 +177,7 @@ NetServer::NetServer(status_t& error)
 	:
 	BServer(kNetServerSignature, false, &error)
 {
+	fNextResolverOrder = 1;
 }
 
 
@@ -403,6 +434,8 @@ NetServer::_RemoveInterface(const char* name)
 		return status;
 	}
 
+	_QuitLooperForDevice(name);
+	_ClearResolverInterface(name);
 	return B_OK;
 }
 
@@ -424,6 +457,8 @@ NetServer::_DisableInterface(const char* name)
 	}
 
 	fprintf(stderr, "%s: set %s interface down...\n", Name(), name);
+	_QuitLooperForDevice(name);
+	_ClearResolverInterface(name);
 	return B_OK;
 }
 
@@ -434,6 +469,8 @@ NetServer::_ConfigureInterface(BMessage& message)
 	const char* name;
 	if (message.FindString("device", &name) != B_OK)
 		return B_BAD_VALUE;
+
+	_RememberResolverInterface(name);
 
 	bool startAutoConfig = false;
 	bool autoIPv4 = false;
@@ -613,77 +650,332 @@ NetServer::_ConfigureInterface(BMessage& message)
 }
 
 
-status_t
-NetServer::_ConfigureResolver(BMessage& resolverConfiguration)
+static bool
+r5_copy_nameserver(const char* nameserver, const char* device, char* out,
+	size_t outSize)
 {
-	// Store resolver settings in resolv.conf file, while maintaining any
-	// user specified settings already present.
+	if (nameserver == NULL || nameserver[0] == '\0' || outSize == 0)
+		return false;
 
+	// A link-local RDNSS without a zone id is not usable. The resolver has
+	// no interface for a bare fe80:: address, so attach %<device> when we
+	// know the device and drop the address when we do not.
+	if (strncasecmp(nameserver, "fe80:", 5) == 0
+		&& strchr(nameserver, '%') == NULL) {
+		if (device == NULL || device[0] == '\0')
+			return false;
+		int length = snprintf(out, outSize, "%s%%%s", nameserver, device);
+		return length >= 0 && (size_t)length < outSize;
+	}
+
+	return strlcpy(out, nameserver, outSize) < outSize;
+}
+
+
+static bool
+valid_resolver_source(const char* source)
+{
+	return source != NULL
+		&& (strcmp(source, kResolverSourceDHCPv4) == 0
+			|| strcmp(source, kResolverSourceSLAAC) == 0
+			|| strcmp(source, kResolverSourceDHCPv6) == 0);
+}
+
+
+static bool
+valid_resolver_domain(const char* domain)
+{
+	if (domain == NULL)
+		return false;
+	size_t length = strlen(domain);
+	if (length == 0 || length > 253)
+		return false;
+	for (size_t i = 0; i < length; i++) {
+		unsigned char c = (unsigned char)domain[i];
+		if (c <= ' ' || c == 0x7f)
+			return false;
+	}
+	return true;
+}
+
+
+static bool
+valid_nameserver_text(const char* server)
+{
+	if (server == NULL)
+		return false;
+	size_t length = strlen(server);
+	if (length == 0 || length > 127)
+		return false;
+
+	std::string address(server);
+	size_t zone = address.find('%');
+	if (zone != std::string::npos) {
+		std::string zoneName = address.substr(zone + 1);
+		address.resize(zone);
+		if (zoneName.empty() || zoneName.length() > 63
+			|| zoneName.find('%') != std::string::npos)
+			return false;
+		for (size_t i = 0; i < zoneName.length(); i++) {
+			unsigned char c = (unsigned char)zoneName[i];
+			if (c <= ' ' || c == 0x7f)
+				return false;
+		}
+	}
+	if (address.empty() || address.length() >= INET6_ADDRSTRLEN)
+		return false;
+
+	char text[INET6_ADDRSTRLEN];
+	strlcpy(text, address.c_str(), sizeof(text));
+	in_addr ipv4;
+	in6_addr ipv6;
+	return inet_pton(AF_INET, text, &ipv4) == 1
+		|| inet_pton(AF_INET6, text, &ipv6) == 1;
+}
+
+
+static bool
+resolver_file_manually_owned(const char* path)
+{
+	FILE* file = fopen(path, "r");
+	if (file == NULL)
+		return false;
+	bool staticOnly = false;
+	bool generated = false;
+	bool records = false;
+	char line[192];
+	while (fgets(line, sizeof(line), file) != NULL) {
+		char* text = line;
+		while (*text == ' ' || *text == '\t')
+			text++;
+		if (strncmp(text, "# Static DNS Only", 17) == 0)
+			staticOnly = true;
+		else if (strncmp(text, "# Added automatically", 21) == 0
+			|| strncmp(text, "# Dynamic DNS entries", 21) == 0
+			|| strncmp(text, "# interface", 11) == 0
+			|| strncmp(text, "# End of automatic", 18) == 0)
+			generated = true;
+		else if (strncmp(text, "nameserver", 10) == 0
+			|| strncmp(text, "domain", 6) == 0)
+			records = true;
+	}
+	fclose(file);
+
+	// "# Static DNS Only" is the explicit manual mode. Before that convention
+	// existed, a hand-written resolver file did not necessarily have a marker;
+	// do not silently take ownership of such a file. Files written by the old
+	// block merger or by the Settings dynamic placeholder are generated files
+	// and may be replaced.
+	return staticOnly || (records && !generated);
+}
+
+
+typedef std::pair<std::string, const InterfaceResolverState*>
+	ResolverWriteEntry;
+
+
+static bool
+resolver_write_entry_less(const ResolverWriteEntry& left,
+	const ResolverWriteEntry& right)
+{
+	if (left.second->order != right.second->order)
+		return left.second->order < right.second->order;
+	return left.first < right.first;
+}
+
+
+status_t
+NetServer::_WriteResolverConfiguration()
+{
 	BPath path;
 	if (find_directory(B_SYSTEM_SETTINGS_DIRECTORY, &path) != B_OK
 		|| path.Append("network/resolv.conf") != B_OK)
 		return B_ERROR;
 
-	FILE* file = fopen(path.Path(), "r+");
-	// open existing resolv.conf if possible
-	if (file == NULL) {
-		// no existing resolv.conf, create a new one
-		file = fopen(path.Path(), "w");
-		if (file == NULL) {
-			fprintf(stderr, "Could not open resolv.conf: %s\n",
-				strerror(errno));
-			return errno;
-		}
-	} else {
-		// An existing resolv.conf was found, parse it for user settings
-		const char* staticDNS = "# Static DNS Only";
-		size_t sizeStaticDNS = strlen(staticDNS);
-		const char* dynamicDNS = "# Dynamic DNS entries";
-		size_t sizeDynamicDNS = strlen(dynamicDNS);
-		char resolveConfBuffer[80];
-		size_t sizeResolveConfBuffer = sizeof(resolveConfBuffer);
+	// Automatic state never replaces a manually owned resolver file.
+	if (resolver_file_manually_owned(path.Path()))
+		return B_OK;
 
-		while (fgets(resolveConfBuffer, sizeResolveConfBuffer, file)) {
-			if (strncmp(resolveConfBuffer, staticDNS, sizeStaticDNS) == 0) {
-				// If DNS is set to static only, don't modify
-				fclose(file);
-				return B_OK;
-			} else if (strncmp(resolveConfBuffer, dynamicDNS, sizeDynamicDNS)
-					== 0) {
-				// Overwrite existing dynamic entries
-				break;
-			}
-		}
+	char temporary[B_PATH_NAME_LENGTH + 8];
+	snprintf(temporary, sizeof(temporary), "%s.new", path.Path());
+	FILE* file = fopen(temporary, "w");
+	if (file == NULL)
+		return errno;
 
-		if (feof(file) != 0) {
-			// No static entries found, close and re-open as new file
-			fclose(file);
-			file = fopen(path.Path(), "w");
-			if (file == NULL) {
-				fprintf(stderr, "Could not open resolv.conf: %s\n",
-					strerror(errno));
-				return errno;
+	fprintf(file, "# Added automatically by net_server\n");
+	fprintf(file, "# Per-interface resolver state; do not edit while dynamic\n");
+
+	std::vector<ResolverWriteEntry> entries;
+	for (ResolverStateMap::const_iterator it = fResolverState.begin();
+			it != fResolverState.end(); ++it) {
+		if (!it->second.sources.empty())
+			entries.push_back(ResolverWriteEntry(it->first, &it->second));
+	}
+	std::sort(entries.begin(), entries.end(), resolver_write_entry_less);
+
+	// The ordering policy is deliberately in one place. Interface activation
+	// order is the compatibility policy for now; explicit metrics can replace
+	// this comparator later without changing the per-interface state model.
+	static const char* const sourceOrder[] = {
+		kResolverSourceDHCPv4,
+		kResolverSourceDHCPv6,
+		kResolverSourceSLAAC
+	};
+	std::set<std::string> writtenServers;
+	std::string domain;
+	int32 written = 0;
+	for (size_t i = 0; i < entries.size(); i++) {
+		const InterfaceResolverState& interfaceState = *entries[i].second;
+		for (size_t sourceIndex = 0;
+				sourceIndex < sizeof(sourceOrder) / sizeof(sourceOrder[0]);
+				sourceIndex++) {
+			std::map<std::string, ResolverSourceState>::const_iterator found
+				= interfaceState.sources.find(sourceOrder[sourceIndex]);
+			if (found == interfaceState.sources.end())
+				continue;
+			const ResolverSourceState& state = found->second;
+			bool opened = false;
+			for (size_t serverIndex = 0; serverIndex < state.servers.size()
+					&& written < 8; serverIndex++) {
+				const std::string& server = state.servers[serverIndex];
+				if (!writtenServers.insert(server).second)
+					continue;
+				if (!opened) {
+					fprintf(file, "# interface %s source %s\n",
+						entries[i].first.c_str(), found->first.c_str());
+					opened = true;
+				}
+				fprintf(file, "nameserver %s\n", server.c_str());
+				written++;
 			}
+			if (domain.empty() && !state.domain.empty())
+				domain = state.domain;
 		}
 	}
 
-	fprintf(file, "# Added automatically by DHCP\n");
+	if (!domain.empty())
+		fprintf(file, "domain %s\n", domain.c_str());
+	fprintf(file, "# End of automatic resolver configuration\n");
 
-	const char* nameserver;
-	for (int32 i = 0; resolverConfiguration.FindString("nameserver", i,
-			&nameserver) == B_OK; i++) {
-		fprintf(file, "nameserver %s\n", nameserver);
+	status_t writeError = B_OK;
+	if (fflush(file) != 0)
+		writeError = errno;
+	if (writeError == B_OK && fsync(fileno(file)) != 0)
+		writeError = errno;
+	if (fclose(file) != 0 && writeError == B_OK)
+		writeError = errno;
+	if (writeError == B_OK && rename(temporary, path.Path()) != 0)
+		writeError = errno;
+	if (writeError != B_OK) {
+		unlink(temporary);
+		fprintf(stderr, "Could not write resolv.conf: %s\n",
+			strerror(writeError));
+		return writeError;
 	}
-
-	const char* domain;
-	if (resolverConfiguration.FindString("domain", &domain) == B_OK)
-		fprintf(file, "domain %s\n", domain);
-
-	fprintf(file, "# End of automatic DHCP additions\n");
-
-	fclose(file);
-
 	return B_OK;
+}
+
+
+void
+NetServer::_RememberResolverInterface(const char* device)
+{
+	if (device == NULL || device[0] == '\0')
+		return;
+	if (fResolverState.find(device) != fResolverState.end())
+		return;
+	InterfaceResolverState state;
+	state.order = fNextResolverOrder++;
+	fResolverState.insert(std::make_pair(device, state));
+}
+
+
+void
+NetServer::_ClearResolverInterface(const char* device)
+{
+	if (device == NULL)
+		return;
+	ResolverStateMap::iterator found = fResolverState.find(device);
+	if (found == fResolverState.end())
+		return;
+	fResolverState.erase(found);
+	status_t status = _WriteResolverConfiguration();
+	if (status != B_OK) {
+		syslog(LOG_ERR, "net_server: resolver cleanup for %s failed: %s\n",
+			device, strerror(status));
+	}
+}
+
+
+status_t
+NetServer::_ConfigureResolver(BMessage& resolverConfiguration)
+{
+	const char* device = NULL;
+	const char* source = NULL;
+	if (resolverConfiguration.FindString("device", &device) != B_OK
+		|| device == NULL || device[0] == '\0'
+		|| resolverConfiguration.FindString(kResolverFieldSource, &source) != B_OK
+		|| !valid_resolver_source(source))
+		return B_BAD_VALUE;
+
+	bool active = true;
+	resolverConfiguration.FindBool(kResolverFieldActive, &active);
+
+	std::vector<std::string> servers;
+	std::set<std::string> seenServers;
+	if (active) {
+		const char* nameserver = NULL;
+		for (int32 i = 0; resolverConfiguration.FindString("nameserver", i,
+				&nameserver) == B_OK; i++) {
+			char copied[160];
+			if (!r5_copy_nameserver(nameserver, device, copied, sizeof(copied))
+				|| !valid_nameserver_text(copied))
+				continue;
+			if (seenServers.insert(copied).second
+				&& servers.size() < 8)
+				servers.push_back(copied);
+		}
+	}
+
+	std::string domain;
+	const char* domainText = NULL;
+	if (active && resolverConfiguration.FindString("domain", &domainText) == B_OK
+		&& valid_resolver_domain(domainText))
+		domain = domainText;
+
+	ResolverStateMap::iterator interfaceIt = fResolverState.find(device);
+	if (active && (!servers.empty() || !domain.empty())) {
+		if (interfaceIt == fResolverState.end()) {
+			_RememberResolverInterface(device);
+			interfaceIt = fResolverState.find(device);
+		}
+
+		ResolverSourceState next;
+		next.servers = servers;
+		next.domain = domain;
+		std::map<std::string, ResolverSourceState>::iterator sourceIt
+			= interfaceIt->second.sources.find(source);
+		if (sourceIt != interfaceIt->second.sources.end()
+			&& sourceIt->second.servers == next.servers
+			&& sourceIt->second.domain == next.domain) {
+			// Router advertisements repeat often. Identical state must not
+			// rewrite resolv.conf every time.
+			return B_OK;
+		}
+		interfaceIt->second.sources[source] = next;
+	} else {
+		if (interfaceIt == fResolverState.end())
+			return B_OK;
+		std::map<std::string, ResolverSourceState>::iterator sourceIt
+			= interfaceIt->second.sources.find(source);
+		if (sourceIt == interfaceIt->second.sources.end())
+			return B_OK;
+		interfaceIt->second.sources.erase(sourceIt);
+		// Keep the interface entry itself until the interface is disabled or
+		// removed. Its activation order remains stable across DHCP renewal or
+		// short DNS outages instead of depending on packet arrival order.
+	}
+
+	return _WriteResolverConfiguration();
 }
 
 
