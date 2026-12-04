@@ -2215,6 +2215,30 @@ devfs_rename_partition(const char* devicePath, const char* oldName,
 }
 
 
+/*!	Changes the size of a published partition, after its partitioning
+	system resized it. Open descriptors see the new size at once, which a
+	mounted file system needs to grow into it.
+*/
+extern "C" status_t
+devfs_set_partition_size(const char* devicePath, const char* name, off_t size)
+{
+	devfs_vnode* device;
+	status_t status = get_node_for_path(sDeviceFileSystem, devicePath, &device);
+	if (status != B_OK)
+		return status;
+
+	RecursiveLocker locker(sDeviceFileSystem->lock);
+	devfs_vnode* node = devfs_find_in_dir(device->parent, name);
+	if (node == NULL)
+		return B_ENTRY_NOT_FOUND;
+	if (!S_ISCHR(node->stream.type) || node->stream.u.dev.partition == NULL)
+		return B_BAD_VALUE;
+
+	node->stream.u.dev.partition->info.size = size;
+	return B_OK;
+}
+
+
 extern "C" status_t
 devfs_publish_directory(const char* path)
 {
