@@ -1119,6 +1119,28 @@ Journal::_TransactionDone(bool success)
 }
 
 
+/*!	Takes over the volume's new journal size; the journal must be locked
+	and empty.
+*/
+void
+Journal::LogResized()
+{
+	fLogSize = fVolume->Log().Length();
+	fMaxTransactionSize = fLogSize / 2 - 5;
+}
+
+
+/*!	Returns whether every log entry has been written back and freed, so
+	that the log holds nothing a replay would need.
+*/
+bool
+Journal::IsEmpty()
+{
+	MutexLocker _(fEntriesLock);
+	return fEntries.IsEmpty() && fVolume->LogStart() == fVolume->LogEnd();
+}
+
+
 status_t
 Journal::MoveLog(block_run newLog)
 {
