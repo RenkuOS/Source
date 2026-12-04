@@ -698,7 +698,7 @@ PowerVRDevice::_PrepareFirmware()
 	const fw_layout_entry* entries = (const fw_layout_entry*)
 		((const uint8*)header + header->header_len);
 	for (uint32 i = 0; i < header->layout_entry_num; i++) {
-		size_t end = entries[i].alloc_offset + entries[i].alloc_size;
+		size_t end = (size_t)entries[i].alloc_offset + entries[i].alloc_size;
 		if (entries[i].type == FW_CODE)
 			codeSize = max_c(codeSize, end);
 		else if (entries[i].type == FW_DATA)
@@ -729,27 +729,45 @@ PowerVRDevice::_PrepareFirmware()
 		return status;
 	fPageTable = (uint32*)pageTable;
 
+	// The image comes from a file: every offset and size in it is checked
+	// against the image and the layout, with 64 bit sums.
 	const elf32_header* elf = (const elf32_header*)fImage;
 	if (memcmp(elf->ident, "\177ELF", 4) != 0 || elf->machine != 8) {
 		POWERVR_TRACE("not a MIPS ELF image\n");
 		return B_BAD_DATA;
 	}
+	if (elf->phentsize < sizeof(elf32_program_header)
+		|| (uint64)elf->phoff + (uint64)elf->phnum * elf->phentsize
+			> fImageSize) {
+		POWERVR_TRACE("ELF program headers outside the image\n");
+		return B_BAD_DATA;
+	}
 	for (uint32 i = 0; i < elf->phnum; i++) {
 		const elf32_program_header* segment = (const elf32_program_header*)
-			(fImage + elf->phoff + i * elf->phentsize);
+			(fImage + elf->phoff + (size_t)i * elf->phentsize);
 		if (segment->type != 1)
 			continue;
+		if (segment->filesz > segment->memsz
+			|| (uint64)segment->offset + segment->filesz > fImageSize) {
+			POWERVR_TRACE("ELF segment %" B_PRIu32 " outside the image\n", i);
+			return B_BAD_DATA;
+		}
 		const fw_layout_entry* target = NULL;
 		for (uint32 e = 0; e < header->layout_entry_num; e++) {
-			if (segment->vaddr >= entries[e].base_addr
-				&& segment->vaddr + segment->memsz
-					<= entries[e].base_addr + entries[e].alloc_size) {
+			if ((entries[e].type == FW_CODE || entries[e].type == FW_DATA)
+				&& segment->vaddr >= entries[e].base_addr
+				&& (uint64)segment->vaddr + segment->memsz
+					<= (uint64)entries[e].base_addr + entries[e].alloc_size) {
 				target = &entries[e];
 				break;
 			}
 		}
-		if (target == NULL || segment->offset + segment->filesz > fImageSize)
+		if (target == NULL) {
+			POWERVR_TRACE("ELF segment %" B_PRIu32 " outside the layout\n", i);
 			return B_BAD_DATA;
+		}
+		// The segment fits in its layout entry, which fits in the code or
+		// data object (their sizes cover every entry of their type).
 		uint8* base = target->type == FW_CODE ? code : data;
 		memcpy(base + target->alloc_offset
 				+ (segment->vaddr - target->base_addr),
@@ -914,11 +932,15 @@ PowerVRDevice::Start()
 		return B_OK;
 
 	ReleaseMemory();
+	bool poweredUp = false;
+	bool firmwareStarted = false;
 	status_t status = _MapRegisters();
 	if (status == B_OK && fImage == NULL)
 		status = _LoadFirmware();
-	if (status == B_OK)
+	if (status == B_OK) {
 		status = _PowerUp();
+		poweredUp = status == B_OK;
+	}
 	if (status == B_OK && *(volatile uint64*)(fRegisters + 0x20)
 			!= EXPECTED_BVNC) {
 		POWERVR_TRACE("not a BXE-4-32: CORE_ID %#" B_PRIx64 "\n",
@@ -931,8 +953,11 @@ PowerVRDevice::Start()
 		status = fHeap.Init(FIRMWARE_MEMORY_SIZE);
 	if (status == B_OK)
 		status = _PrepareFirmware();
-	if (status == B_OK)
+	if (status == B_OK) {
+		// the MIPS may run from here on, even if the start fails later
+		firmwareStarted = true;
 		status = _StartFirmware();
+	}
 	if (status == B_OK) {
 		_Write32(CR_MIPS_WRAPPER_IRQ_CLEAR, 1);
 		_Write32(CR_MIPS_WRAPPER_IRQ_ENABLE, 1);
@@ -942,6 +967,12 @@ PowerVRDevice::Start()
 	if (status != B_OK) {
 		POWERVR_TRACE("start failed: %s\n", strerror(status));
 		Stop();
+		// fRunning is not set yet, so Stop() did not halt the firmware: do
+		// it here and hold the GPU in reset before its memory is freed
+		if (firmwareStarted && _StopFirmware() != B_OK)
+			POWERVR_TRACE("the firmware did not idle before the reset\n");
+		if (poweredUp)
+			_PowerDown();
 		ReleaseMemory();
 		return status;
 	}
