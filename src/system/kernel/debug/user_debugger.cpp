@@ -2443,9 +2443,11 @@ debug_nub_thread(void *)
 				if (result == B_OK)
 					result = get_area_info(sampleArea, &areaInfo);
 				// The samples are written from the timer interrupt: only take
-				// an area of the debugger team, as the profiler makes it.
-				if (result == B_OK && areaInfo.team
-						!= nubThread->team->debug_info.debugger_team) {
+				// a writable area of the debugger team, as the profiler makes
+				// it. The kernel's clone ignores the area's own protection.
+				if (result == B_OK && (areaInfo.team
+						!= nubThread->team->debug_info.debugger_team
+						|| (areaInfo.protection & B_WRITE_AREA) == 0)) {
 					result = B_BAD_VALUE;
 				}
 
