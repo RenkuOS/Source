@@ -1236,6 +1236,13 @@ Window::MouseDown(BMessage* message, BPoint where,
 }
 
 
+bool
+Window::BeginDrag(BPoint where)
+{
+	return fWindowBehaviour.IsSet() && fWindowBehaviour->BeginDrag(where);
+}
+
+
 void
 Window::MouseUp(BMessage* message, BPoint where, int32* _viewToken)
 {

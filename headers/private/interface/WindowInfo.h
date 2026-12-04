@@ -57,10 +57,18 @@ void do_minimize_team(BRect zoomRect, team_id app, bool zoom);
 
 // Haiku additions
 
+class BWindow;
+
 namespace BPrivate {
 
 status_t get_application_order(int32 workspace, team_id** _apps, int32* _count);
 status_t get_window_order(int32 workspace, int32** _tokens, int32* _count);
+
+// RenkuOS: for a window that draws its own title bar. Called while the primary
+// mouse button is held down on it, the window follows the pointer until the
+// button is released, as if dragged by a title tab. On any error the window
+// stays put, and the caller moves it itself.
+status_t begin_window_drag(BWindow* window);
 
 // RenkuOS: the window's contents, as the compositor has them, scaled into
 // the bitmap, which must be B_RGB32 or B_RGBA32 and known to app_server.

@@ -26,8 +26,15 @@
 
 
 static const uint32 kMsgReadyToRun = 'rdyr';
-static const bigtime_t kAutoJoinTimeout = 30000000LL;
-	// 30 seconds
+// How long an auto-join attempt may take before the next scan starts another
+// one. Each attempt that fails doubles it, so a network that cannot be joined
+// (wrong password, the supplicant asking for one) is not joined again every
+// few seconds.
+static const bigtime_t kMinAutoJoinTimeout = 60000000LL;
+static const bigtime_t kMaxAutoJoinTimeout = 300000000LL;
+// No auto-join while the user joins a network, for instance while he types
+// its password.
+static const bigtime_t kUserJoinTimeout = 120000000LL;
 
 
 AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device)
@@ -37,7 +44,9 @@ AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device)
 	fCurrentClient(NULL),
 	fLastMediaStatus(0),
 	fJoiningNetwork(false),
-	fJoinStarted(0)
+	fConfigured(false),
+	fJoinStarted(0),
+	fJoinTimeout(kMinAutoJoinTimeout)
 {
 	BMessage ready(kMsgReadyToRun);
 	PostMessage(&ready);
@@ -189,9 +198,12 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 				//_ConfigureIPv6();	// TODO: router advertisement and dhcpv6
 			} else if ((media & IFM_ACTIVE) == 0) {
 				_RemoveClient();
-				// A lost link may be re-joined on the next scan.
-				if ((fLastMediaStatus & IFM_ACTIVE) != 0)
+				// A link that worked may be re-joined on the next scan; one
+				// that never got an address (the WPA handshake failed) waits
+				// for the timeout of its attempt.
+				if (fConfigured)
 					fJoiningNetwork = false;
+				fConfigured = false;
 			}
 
 			fLastMediaStatus = media;
@@ -202,14 +214,16 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 		{
 			if ((fLastMediaStatus & IFM_ACTIVE) != 0
 				|| (fJoiningNetwork
-					&& system_time() - fJoinStarted < kAutoJoinTimeout)) {
+					&& system_time() - fJoinStarted < fJoinTimeout)) {
 				// We already have a link or are already joining.
 				break;
 			}
 
 			// One attempt in flight; if it has not produced a link within
-			// kAutoJoinTimeout (wrong network, supplicant gave up, ...),
-			// the next scan notification retries.
+			// fJoinTimeout (wrong network, supplicant gave up, ...), the
+			// next scan notification retries, after a longer wait.
+			if (fJoiningNetwork)
+				fJoinTimeout = min_c(fJoinTimeout * 2, kMaxAutoJoinTimeout);
 			fJoiningNetwork = true;
 			fJoinStarted = system_time();
 
@@ -236,6 +250,17 @@ AutoconfigLooper::MessageReceived(BMessage* message)
 
 		case B_NETWORK_MONITOR:
 			_NetworkMonitorNotification(message);
+			break;
+
+		case kMsgUserJoiningNetwork:
+			fJoiningNetwork = true;
+			fJoinStarted = system_time();
+			fJoinTimeout = max_c(fJoinTimeout, kUserJoinTimeout);
+			break;
+
+		case kMsgInterfaceConfigured:
+			fConfigured = true;
+			fJoinTimeout = kMinAutoJoinTimeout;
 			break;
 
 		default:

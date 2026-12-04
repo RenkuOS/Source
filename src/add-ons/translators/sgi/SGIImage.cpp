@@ -34,6 +34,7 @@
 /*****************************************************************************/
 
 #include <malloc.h>
+#include <new>
 #include <stdio.h>
 #include <string.h>
 
@@ -110,13 +111,24 @@ SGIImage::SetTo(BPositionIO* stream)
 //	_ReadLong();	// Minimum pixel
 //	_ReadLong();	// Maximum pixel
 
+	if (fWidth < 1 || fHeight < 1 || fChannelCount < 1 || fChannelCount > 4
+		|| fBytesPerChannel < 1 || fBytesPerChannel > 2
+		|| fCompression > SGI_COMP_RLE) {
+		fStream = NULL;
+		return B_NO_TRANSLATOR;
+	}
+
 	if (fCompression) {
 		// this stream is compressed; read the scanline tables...
 
 		fStream->Seek(512, SEEK_SET);
 
 		fOffsetTable	= (int32**)calloc(fChannelCount, sizeof(int32*));
+		if (fOffsetTable == NULL)
+			return B_NO_MEMORY;
 		fOffsetTable[0] = (int32*)calloc(fHeight * fChannelCount, sizeof(int32));
+		if (fOffsetTable[0] == NULL)
+			return B_NO_MEMORY;
 		for (uint32 i = 1; i < fChannelCount; i++)
 			fOffsetTable[i] = fOffsetTable[0] + i * fHeight;
 
@@ -125,7 +137,11 @@ SGIImage::SetTo(BPositionIO* stream)
 				fOffsetTable[i][j] = _ReadLong();
 
 		fLengthTable	= (int32**)calloc(fChannelCount, sizeof(int32*));
+		if (fLengthTable == NULL)
+			return B_NO_MEMORY;
 		fLengthTable[0] = (int32*)calloc(fHeight * fChannelCount, sizeof(int32));
+		if (fLengthTable[0] == NULL)
+			return B_NO_MEMORY;
 
 		for (int32 i = 1; i < fChannelCount; i ++)
 			fLengthTable[i] = fLengthTable[0] + i * fHeight;
@@ -334,19 +350,27 @@ SGIImage::ReadRow(void* row, int32 y, int32 z)
 		case SGI_COMP_RLE: {
 			int32 offset = fOffsetTable[z][y];
 			int32 rleLength = fLengthTable[z][y];
+			if (offset < 0 || rleLength <= 0)
+				return B_NO_TRANSLATOR;
 			fStream->Seek(offset, SEEK_SET);
-			uint8* rleBuffer = new uint8[rleLength];
-			fStream->Read(rleBuffer, rleLength);
+			uint8* rleBuffer = new(std::nothrow) uint8[rleLength];
+			if (rleBuffer == NULL)
+				return B_NO_MEMORY;
+			if (fStream->Read(rleBuffer, rleLength) != rleLength) {
+				delete[] rleBuffer;
+				return B_NO_TRANSLATOR;
+			}
 
 			if (fBytesPerChannel == 1) {
 //printf("reading 8 Bit RLE compressed row: %ld, channel: %ld\n", y, z);
 //				ret = _ReadRLE8((uint8*)row, fWidth);
-				ret = _ReadRLE8((uint8*)row, rleBuffer, fWidth);
+				ret = _ReadRLE8((uint8*)row, rleBuffer, rleLength, fWidth);
 			} else {
 //printf("reading 16 Bit RLE compressed row: %ld, channel: %ld\n", y, z);
 //				ret = _ReadRLE16((uint16*)row, fWidth);
 				if ((ret = swap_data(B_INT16_TYPE, rleBuffer, rleLength, B_SWAP_BENDIAN_TO_HOST)) >= B_OK)
-					ret = _ReadRLE16((uint16*)row, (uint16*)rleBuffer, fWidth);
+					ret = _ReadRLE16((uint16*)row, (uint16*)rleBuffer,
+						rleLength / 2, fWidth);
 			}
 			delete[] rleBuffer;
 			break;
@@ -679,7 +703,8 @@ SGIImage::_ReadRLE8(uint8* row, int32 numPixels) const
 // row			pointer to buffer for one row
 // numPixels	number of pixels that fit into row buffer
 ssize_t
-SGIImage::_ReadRLE8(uint8* row, uint8* rleBuffer, int32 numPixels) const
+SGIImage::_ReadRLE8(uint8* row, uint8* rleBuffer, int32 rleLength,
+	int32 numPixels) const
 {
 	int32 ch;			// current charater
 	uint32 count;		// RLE count
@@ -690,14 +715,20 @@ SGIImage::_ReadRLE8(uint8* row, uint8* rleBuffer, int32 numPixels) const
 
 	while (numPixels > 0) {
 
+		if ((int32)length >= rleLength)
+			return B_NO_TRANSLATOR;
 		ch = *rleBuffer ++;
 		length ++;
 
 		count = ch & 127;
 		if (count == 0)
 			break;
+		if (count > (uint32)numPixels)
+			return B_NO_TRANSLATOR;
 
 		if (ch & 128) {
+			if (count > rleLength - length)
+				return B_NO_TRANSLATOR;
 			for (uint32 i = 0; i < count; i++) {
 
 				*row = *rleBuffer ++;
@@ -707,6 +738,8 @@ SGIImage::_ReadRLE8(uint8* row, uint8* rleBuffer, int32 numPixels) const
 			}
 		} else {
 
+			if ((int32)length >= rleLength)
+				return B_NO_TRANSLATOR;
 			ch = *rleBuffer ++;
 			length ++;
 			for (uint32 i = 0; i < count; i++) {
@@ -849,7 +882,8 @@ SGIImage::_ReadRLE16(uint16* row, int32 numPixels) const
 // row			pointer to buffer for one row
 // numPixels	number of pixels that fit into row buffer
 ssize_t
-SGIImage::_ReadRLE16(uint16* row, uint16* rleBuffer, int32 numPixels) const
+SGIImage::_ReadRLE16(uint16* row, uint16* rleBuffer, int32 rleLength,
+	int32 numPixels) const
 {
 	int32 ch;			// current character
 	uint32 count;		// RLE count
@@ -860,14 +894,20 @@ SGIImage::_ReadRLE16(uint16* row, uint16* rleBuffer, int32 numPixels) const
 
 	while (numPixels > 0) {
 
+		if ((int32)length >= rleLength)
+			return B_NO_TRANSLATOR;
 		ch = *rleBuffer ++;
 		length ++;
 
 		count = ch & 127;
 		if (count == 0)
 			break;
+		if (count > (uint32)numPixels)
+			return B_NO_TRANSLATOR;
 
 		if (ch & 128) {
+			if (count > rleLength - length)
+				return B_NO_TRANSLATOR;
 			for (uint32 i = 0; i < count; i++) {
 
 				*row = B_HOST_TO_BENDIAN_INT16(*rleBuffer ++);
@@ -877,6 +917,8 @@ SGIImage::_ReadRLE16(uint16* row, uint16* rleBuffer, int32 numPixels) const
 			}
 		} else {
 
+			if ((int32)length >= rleLength)
+				return B_NO_TRANSLATOR;
 			ch = B_HOST_TO_BENDIAN_INT16(*rleBuffer ++);
 			length ++;
 			for (uint32 i = 0; i < count; i++) {

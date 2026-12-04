@@ -355,9 +355,11 @@ private:
 			thread_id			fThread;
 			MultiAudioDevice*	fDevice;
 			BParameterWeb*		fWeb;
-			// The output rate and the driver's default buffer length the
-			// buffer size menu was labelled for (_CreateBufferFramesParameter).
+			// The output and input rates and the driver's default buffer
+			// length the buffer size menu was labelled for
+			// (_CreateBufferFramesParameter()).
 			uint32				fBufferLabelsRate;
+			uint32				fBufferLabelsInputRate;
 			uint32				fBufferLabelsDefault;
 			BMessage			fConfig;
 				// the configuration this node was created with, kept up to

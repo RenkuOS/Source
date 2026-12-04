@@ -25,6 +25,7 @@ SimpleTest locale_test : locale_test.cpp ;
 SimpleTest locale_startup_race_test : locale_startup_race_test.c ;
 SimpleTest locale_thread_exit_test : locale_thread_exit_test.cpp
 	: [ TargetLibstdc++ ] ;
+SimpleTest malloc_usable_size_test : malloc_usable_size_test.c ;
 SimpleTest memalign_test : memalign_test.cpp : [ TargetLibsupc++ ] ;
 SimpleTest mprotect_test : mprotect_test.cpp ;
 SimpleTest pthread_key_exit_test : pthread_key_exit_test.c ;
@@ -49,6 +50,7 @@ SimpleTest init_rld_after_fork_test : init_rld_after_fork_test.cpp ;
 SimpleTest user_thread_fork_test : user_thread_fork_test.cpp ;
 SimpleTest fork_environ_test : fork_environ_test.c ;
 SimpleTest fork_signal_env_test : fork_signal_env_test.c ;
+SimpleTest heap_fork_threaded_init_test : heap_fork_threaded_init_test.cpp ;
 SimpleTest pthread_barrier_test : pthread_barrier_test.cpp ;
 SimpleTest pthread_clock_test : pthread_clock_test.cpp ;
 SimpleTest posix_spawn_test : posix_spawn_test.cpp ;

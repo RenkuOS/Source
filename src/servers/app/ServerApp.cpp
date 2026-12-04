@@ -3562,6 +3562,20 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			break;
 		}
 
+		case AS_BEGIN_WINDOW_DRAG:
+		{
+			// RenkuOS: the program drags one of its windows by a title bar
+			// of its own.
+			int32 clientToken;
+			status_t status = link.Read<int32>(&clientToken);
+			if (status == B_OK)
+				status = fDesktop->BeginWindowDrag(clientToken, fClientTeam);
+
+			fLink.StartMessage(status);
+			fLink.Flush();
+			break;
+		}
+
 		case AS_SCREEN_OBSERVER_START:
 		{
 			// RenkuOS: start following changes to the screen. The first
