@@ -130,8 +130,8 @@ RemotePackageRepository HaikuPorts
 	libdvdnav_devel-6.1.1-2
 	libdvdread-7.0.1-1
 	libdvdread_devel-7.0.1-1
-	libedit-20230828_3.1-1
-	libedit_devel-20230828_3.1-1
+	libedit-20260512_3.1-1
+	libedit_devel-20260512_3.1-1
 	libexecinfo-1.1-6
 	libffi-3.4.6-1
 	libgcrypt-1.12.2-1
