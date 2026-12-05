@@ -29,6 +29,9 @@ Stream::Stream(Device* device, size_t interface, usb_interface_list* List)
 	fStatus(B_NO_INIT),
 	fStartFailures(0),
 	fConsecutiveErrors(0),
+	fErrorRetries(0),
+	fErrorParkTime(0),
+	fGoodCompletions(0),
 	fErrorParked(0),
 	fUSBConfig(NULL),
 	fArmed(false),
@@ -609,6 +612,7 @@ Stream::_SetupBuffers()
 	// the Stop() below before any new endpoint is armed.
 	fStartFailures = 0;
 	atomic_set(&fErrorParked, 0);
+	atomic_set(&fErrorRetries, 0);
 
 	// allocate buffer for worst (maximal size) case
 	TypeIFormatDescriptor* format = static_cast<TypeIFormatDescriptor*>(
@@ -1224,6 +1228,7 @@ Stream::OnReattach(usb_device device, const usb_configuration_info* config)
 	// parked the stream died with the old device, so clear that too.
 	fStartFailures = 0;
 	atomic_set(&fErrorParked, 0);
+	atomic_set(&fErrorRetries, 0);
 
 	// The replugged device was power cycled and lost its sampling rate. R1
 	// rates are per endpoint, so each stream restores its own here. An R2
@@ -1390,6 +1395,7 @@ Stream::_Start()
 		fLastStageLog = 0;
 		fLastCompleteTime = 0;
 		atomic_set(&fConsecutiveErrors, 0);
+		atomic_set(&fGoodCompletions, 0);
 		fGapCount = 0;
 		fMaxGap = 0;
 		fMediaLateCount = 0;
@@ -1484,6 +1490,47 @@ Stream::Stop()
 	gUSBModule->cancel_queued_transfers(fStreamEndpoint);
 
 	return B_OK;
+}
+
+
+bigtime_t
+Stream::ErrorParkRetryIn()
+{
+	if (atomic_get(&fErrorParked) == 0 || fDevice->fRemoved
+		|| fStartFailures >= kMaxStartFailures
+		|| atomic_get(&fErrorRetries) >= kMaxErrorRetries
+		|| (gSkipInputStreams && fIsInput))
+		return B_INFINITE_TIMEOUT;
+
+	bigtime_t due = fErrorParkTime + kErrorRetryDelay;
+	bigtime_t now = system_time();
+	return due > now ? due - now : 0;
+}
+
+
+bool
+Stream::RetryAfterErrorPark()
+{
+	if (ErrorParkRetryIn() != 0)
+		return false;
+
+	// The dead run must be gone before the next Start() re-selects the
+	// alternate: that destroys the endpoints, and transfers still outstanding
+	// on them panic Pipe::~Pipe() (see fErrorParked). This is what a format
+	// change does too (_SetupBuffers() calls Stop()). The cap already cleared
+	// fIsRunning, so Stop() itself would not wait for completions still inside
+	// _TransferCallback(): wait for those here, then let Stop() cancel what is
+	// still queued.
+	while (atomic_get(&fInsideNotify) != 0)
+		snooze(100);
+	Stop();
+
+	int32 retry = atomic_add(&fErrorRetries, 1) + 1;
+	atomic_set(&fErrorParked, 0);
+	TRACE(ERR, "%s stream: starting again after transfer errors (retry %d of "
+		"%d)\n", fIsInput ? "input" : "output", (int)retry,
+		(int)kMaxErrorRetries);
+	return true;
 }
 
 
@@ -2424,6 +2471,7 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 	// tight enough on its own. The controller-side rate limit in
 	// xhci.cpp:HandleTransferComplete is what actually stops the livelock.
 	if (status != B_OK) {
+		atomic_set(&stream->fGoodCompletions, 0);
 		if (atomic_add(&stream->fConsecutiveErrors, 1) + 1
 				>= kMaxConsecutiveTransferErrors) {
 			// Stop the ring rather than this one buffer: fIsRunning is what the
@@ -2433,19 +2481,37 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 			// And park it, or the media node's next buffer exchange starts it
 			// straight back up -- through set_alt_interface(), which destroys
 			// endpoints this dead run still has transfers on, panicking in
-			// Pipe::~Pipe(). See fErrorParked.
+			// Pipe::~Pipe(). See fErrorParked. RetryAfterErrorPark() reaps
+			// those transfers before it lets the stream start again.
+			stream->fErrorParkTime = system_time();
 			atomic_set(&stream->fErrorParked, 1);
-			TRACE(ERR, "%s stream stopped after %d consecutive transfer "
-				"errors (last %#010x) -- the device is not completing "
-				"transfers; not re-queueing. It will not be retried until the "
-				"format changes or the device is replugged.\n",
-				stream->fIsInput ? "input" : "output",
-				(int)kMaxConsecutiveTransferErrors, (unsigned int)status);
+			int32 retries = atomic_get(&stream->fErrorRetries);
+			if (retries < kMaxErrorRetries) {
+				TRACE(ERR, "%s stream stopped after %d consecutive transfer "
+					"errors (last %#010x); retrying in %d ms (retry %d of "
+					"%d).\n", stream->fIsInput ? "input" : "output",
+					(int)kMaxConsecutiveTransferErrors, (unsigned int)status,
+					(int)(kErrorRetryDelay / 1000), (int)retries + 1,
+					(int)kMaxErrorRetries);
+			} else {
+				TRACE(ERR, "%s stream stopped after %d consecutive transfer "
+					"errors (last %#010x), %d retries failed -- the device is "
+					"not completing transfers; not re-queueing. It will not be "
+					"retried until the format changes or the device is "
+					"replugged.\n", stream->fIsInput ? "input" : "output",
+					(int)kMaxConsecutiveTransferErrors, (unsigned int)status,
+					(int)retries);
+			}
 			atomic_add(&stream->fInsideNotify, -1);
 			return;
 		}
-	} else
+	} else {
 		atomic_set(&stream->fConsecutiveErrors, 0);
+		// A run that has worked for a while earns the stream its retries back.
+		if (atomic_add(&stream->fGoodCompletions, 1) + 1
+				== kGoodCompletionsToResetRetries)
+			atomic_set(&stream->fErrorRetries, 0);
+	}
 
 	// Count completions arriving much later than one buffer duration: the
 	// completion path stalled and the endpoint ring may have run dry, an
