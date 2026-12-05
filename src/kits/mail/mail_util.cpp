@@ -1455,12 +1455,15 @@ extract_from_header(const BString& header, const BString& field,
 
 	// rfc2047_to_utf8() may replace the buffer, so it has to come from
 	// malloc() rather than from the BString.
+	// The buffer size given is the string length, as before: with one more,
+	// rfc2047_to_utf8() would let the converted text use the byte that holds
+	// the NUL.
 	size_t length = target.Length();
-	size_t bufferSize = length + 1;
-	char* buffer = (char*)malloc(bufferSize);
+	size_t bufferSize = length;
+	char* buffer = (char*)malloc(length + 1);
 	if (buffer == NULL)
 		return B_NO_MEMORY;
-	memcpy(buffer, target.String(), bufferSize);
+	memcpy(buffer, target.String(), length + 1);
 
 	ssize_t convertedLength = rfc2047_to_utf8(&buffer, &bufferSize, length);
 	if (convertedLength >= 0)

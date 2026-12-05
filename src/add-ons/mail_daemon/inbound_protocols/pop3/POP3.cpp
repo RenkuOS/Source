@@ -797,8 +797,13 @@ POP3Protocol::SendCommand(const char* cmd)
 	}
 
 	fLog = "";
-	int32 length = ReceiveLine(fLog);
-	if (length <= 0 || fLog.ICompare("+OK", 3) == 0)
+	ssize_t length = ReceiveLine(fLog);
+	if (length < 0) {
+		printf("POP3Protocol::SendCommand \"%s\" could not read the "
+			"reply: %s\n", cmd, strerror(length));
+		return length;
+	}
+	if (length == 0 || fLog.ICompare("+OK", 3) == 0)
 		return B_OK;
 
 	if (fLog.ICompare("-ERR", 4) == 0) {
@@ -847,7 +852,8 @@ POP3Protocol::_RetrieveUniqueIDs()
 
 	BString result;
 	int32 uidOffset;
-	while (ReceiveLine(result) > 0) {
+	ssize_t length;
+	while ((length = ReceiveLine(result)) > 0) {
 		if (result.ByteAt(0) == '.')
 			break;
 
@@ -855,11 +861,13 @@ POP3Protocol::_RetrieveUniqueIDs()
 		result.Remove(0, uidOffset);
 		fUniqueIDs.Add(result);
 	}
+	if (length < 0)
+		return length;
 
 	if (SendCommand("LIST" CRLF) != B_OK)
 		return B_ERROR;
 
-	while (ReceiveLine(result) > 0) {
+	while ((length = ReceiveLine(result)) > 0) {
 		if (result.ByteAt(0) == '.')
 			break;
 
@@ -873,6 +881,8 @@ POP3Protocol::_RetrieveUniqueIDs()
 		fTotalSize += size;
 		fSizes.push_back(size);
 	}
+	if (length < 0)
+		return length;
 
 	return B_OK;
 }
