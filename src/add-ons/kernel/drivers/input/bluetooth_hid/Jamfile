@@ -27,4 +27,5 @@ KernelAddon bluetooth_hid :
 	MouseProtocolHandler.cpp
 	MouseReportDecoder.cpp
 	TabletProtocolHandler.cpp
+	TouchpadProtocolHandler.cpp
 ;
