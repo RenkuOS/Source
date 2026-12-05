@@ -330,8 +330,12 @@ HIDDevice::_FetchInput()
 	// An input report is read without writing the input register first
 	// (HID over I2C 1.0, section 6.1.3). Some devices accept the register,
 	// others, like the Goodix touchpad 27c6:01e0, then return no report.
+	if (fInputReady != NULL)
+		fInputReady->BeginRead();
 	status_t status = _FetchBuffer(NULL, 0, fTransferBuffer,
 		fDescriptor.wMaxInputLength);
+	if (fInputReady != NULL)
+		fInputReady->EndRead();
 	if (status != B_OK) {
 		atomic_set(&fTransferScheduled, 0);
 		ERROR("failed to fetch HID report\n");
