@@ -168,6 +168,11 @@ CodyCam::QuitRequested()
 	_TearDownNodes();
 	snooze(100000);
 
+	if (fWindow != NULL && fWindow->Lock()) {
+		fWindow->Quit();
+		fWindow = NULL;
+	}
+
 	return true;
 }
 

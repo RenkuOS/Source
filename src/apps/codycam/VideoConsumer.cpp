@@ -107,14 +107,9 @@ VideoConsumer::~VideoConsumer()
 
 	Quit();
 
-	if (fWindow) {
-		puts(B_TRANSLATE("Locking the window"));
-		if (fWindow->Lock()) {
-			puts(B_TRANSLATE("Closing the window"));
-			fWindow->Close();
-			fWindow = NULL;
-		}
-	}
+	// The window is not ours to close: CodyCam sets up a new consumer for
+	// the same window when the camera or the video size changes.
+	fWindow = NULL;
 
 	// clean up ftp thread
 	// wait up to 30 seconds if ftp is in progress
