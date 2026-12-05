@@ -260,6 +260,19 @@ efi_gpt_validate_resize_child(partition_data* partition, partition_data* child,
 	if (child->offset + newSize > partition->offset + partition->size)
 		newSize = partition->offset + partition->size - child->offset;
 
+	// nor past the last usable block: on a disk that has grown since the
+	// table was written, the backup table lies before the disk's end
+	EFI::Header* header = (EFI::Header*)partition->content_cookie;
+	if (header != NULL) {
+		// the last usable block is still usable
+		off_t usableEnd = partition->offset
+			+ ((off_t)header->LastUsableBlock() + 1) * partition->block_size;
+		if (child->offset + newSize > usableEnd)
+			newSize = usableEnd - child->offset;
+		if (newSize < child->size)
+			newSize = child->size;
+	}
+
 	// make sure that the child doesn't overlap any sibling partitions
 	off_t newEnd = child->offset + newSize;
 	for (int32 i = 0; i < partition->child_count; i++) {
