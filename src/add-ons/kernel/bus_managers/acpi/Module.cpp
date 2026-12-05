@@ -90,6 +90,34 @@ get_device_status(const char* path)
 }
 
 
+/*!	Whether the device at \a path is a Control Method Battery (PNP0C0A),
+	by its _HID or one of its _CIDs.
+*/
+static bool
+is_battery(const char* path)
+{
+	ACPI_HANDLE handle;
+	ACPI_DEVICE_INFO* info;
+	if (AcpiGetHandle(NULL, (ACPI_STRING)path, &handle) != AE_OK
+		|| AcpiGetObjectInfo(handle, &info) != AE_OK) {
+		return false;
+	}
+
+	static const char* kBatteryID = "PNP0C0A";
+	bool battery = (info->Valid & ACPI_VALID_HID) != 0
+		&& strcmp(info->HardwareId.String, kBatteryID) == 0;
+	if (!battery && (info->Valid & ACPI_VALID_CID) != 0) {
+		for (uint32 i = 0; i < info->CompatibleIdList.Count; i++) {
+			if (strcmp(info->CompatibleIdList.Ids[i].String, kBatteryID) == 0)
+				battery = true;
+		}
+	}
+
+	AcpiOsFree(info);
+	return battery;
+}
+
+
 static status_t
 acpi_enumerate_child_devices(device_node* node, const char* root)
 {
@@ -110,8 +138,15 @@ acpi_enumerate_child_devices(device_node* node, const char* root)
 			case ACPI_TYPE_DEVICE: {
 				// Power resources have an _STA too, but it means on or off.
 				if (type == ACPI_TYPE_DEVICE || type == ACPI_TYPE_PROCESSOR) {
+					// A battery is the exception: whether it is there can
+					// change while the system runs, and the firmware then
+					// notifies the battery device, which needs its node for
+					// that; the battery driver checks presence itself. On
+					// the MacBookPro14,1 the battery's _STA said "not
+					// present" here, and the battery was lost.
 					uint32 status = get_device_status(result);
-					if ((status & ACPI_STA_DEVICE_PRESENT) == 0) {
+					if ((status & ACPI_STA_DEVICE_PRESENT) == 0
+						&& !is_battery(result)) {
 						// No node for an absent device, whose registers may
 						// not be backed. Its children can still be present
 						// if it is functioning (ACPI 6.3.7).
