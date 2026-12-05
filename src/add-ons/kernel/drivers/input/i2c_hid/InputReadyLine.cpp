@@ -9,6 +9,8 @@
 
 #include <KernelExport.h>
 
+#include <arch/int.h>
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -172,6 +174,48 @@ find_gpio_interrupt(ACPI_RESOURCE* resource, void* context)
 }
 
 
+struct extended_irq {
+	bool	found;
+	int32	irq;
+	uint8	triggering;
+	uint8	polarity;
+	uint8	shareable;
+};
+
+
+static acpi_status
+find_extended_irq(ACPI_RESOURCE* resource, void* context)
+{
+	extended_irq* irq = (extended_irq*)context;
+	if (irq->found)
+		return AE_OK;
+
+	if (resource->Type == ACPI_RESOURCE_TYPE_EXTENDED_IRQ) {
+		const ACPI_RESOURCE_EXTENDED_IRQ& data = resource->Data.ExtendedIrq;
+		// With a resource source, the number belongs to another interrupt
+		// controller and is not a global system interrupt.
+		if (data.InterruptCount == 0 || data.ResourceSource.StringLength != 0)
+			return AE_OK;
+		irq->irq = data.Interrupts[0];
+		irq->triggering = data.Triggering;
+		irq->polarity = data.Polarity;
+		irq->shareable = data.Shareable;
+		irq->found = true;
+	} else if (resource->Type == ACPI_RESOURCE_TYPE_IRQ) {
+		const ACPI_RESOURCE_IRQ& data = resource->Data.Irq;
+		if (data.InterruptCount == 0)
+			return AE_OK;
+		irq->irq = data.Interrupts[0];
+		irq->triggering = data.Triggering;
+		irq->polarity = data.Polarity;
+		irq->shareable = data.Shareable;
+		irq->found = true;
+	}
+
+	return AE_OK;
+}
+
+
 static acpi_status
 find_controller_memory(ACPI_RESOURCE* resource, void* context)
 {
@@ -217,7 +261,10 @@ InputReadyLine::InputReadyLine()
 	fArea(-1),
 	fPadConfig(NULL),
 	fStateMask(PADCFG0_GPIORXSTATE),
-	fActiveLow(true)
+	fActiveLow(true),
+	fIrq(-1),
+	fLevelTriggered(false),
+	fAsserted(0)
 {
 }
 
@@ -226,16 +273,23 @@ InputReadyLine::~InputReadyLine()
 {
 	if (fArea >= 0)
 		delete_area(fArea);
+	if (fIrq >= 0)
+		remove_io_interrupt_handler(fIrq, &_Interrupt, this);
 }
 
 
 status_t
-InputReadyLine::Init(acpi_module_info* acpi, acpi_handle device)
+InputReadyLine::Init(acpi_module_info* acpi, acpi_handle device,
+	bool allowInterrupt)
 {
 	gpio_interrupt interrupt = {};
 	if (acpi->walk_resources(device, (char*)"_CRS", find_gpio_interrupt,
 			&interrupt) != B_OK || !interrupt.found) {
-		return B_ENTRY_NOT_FOUND;
+		// Some devices (the touchpad of a Dell XPS 15 9560) have a plain
+		// interrupt instead of a GPIO one.
+		if (!allowInterrupt)
+			return B_ENTRY_NOT_FOUND;
+		return _InitInterrupt(acpi, device);
 	}
 
 	// The line must stay asserted while a report is ready.
@@ -357,9 +411,109 @@ InputReadyLine::Init(acpi_module_info* acpi, acpi_handle device)
 }
 
 
+/*!	Uses an Interrupt or Extended Interrupt resource as the line. The
+	handler only notes that the line was asserted; a level-triggered line is
+	masked until EndRead(), as it stays asserted until the report has been
+	read over I2C, which cannot be done in the handler. The line must not be
+	shared: the handler cannot tell whether the device raised it.
+*/
+status_t
+InputReadyLine::_InitInterrupt(acpi_module_info* acpi, acpi_handle device)
+{
+	extended_irq irq = {};
+	if (acpi->walk_resources(device, (char*)"_CRS", find_extended_irq, &irq)
+			!= B_OK || !irq.found) {
+		return B_ENTRY_NOT_FOUND;
+	}
+
+	if (irq.shareable != ACPI_EXCLUSIVE) {
+		TRACE_ALWAYS("IRQ %" B_PRId32 " is shared\n", irq.irq);
+		return B_NOT_SUPPORTED;
+	}
+
+	if (irq.polarity != ACPI_ACTIVE_LOW && irq.polarity != ACPI_ACTIVE_HIGH) {
+		TRACE_ALWAYS("IRQ %" B_PRId32 " has an unsupported polarity\n",
+			irq.irq);
+		return B_NOT_SUPPORTED;
+	}
+
+#if !defined(__i386__) && !defined(__x86_64__)
+	// arch_int_configure_io_interrupt() is only implemented on x86.
+	TRACE_ALWAYS("IRQ %" B_PRId32 " as input ready line is not supported on "
+		"this architecture\n", irq.irq);
+	return B_NOT_SUPPORTED;
+#endif
+
+	// Program the I/O APIC pin as _CRS describes it; the default for its
+	// number need not match.
+	fLevelTriggered = irq.triggering == ACPI_LEVEL_SENSITIVE;
+	const bool activeLow = irq.polarity == ACPI_ACTIVE_LOW;
+	if (fLevelTriggered) {
+		arch_int_configure_io_interrupt(irq.irq, B_LEVEL_TRIGGERED,
+			activeLow ? B_LOW_ACTIVE_POLARITY : B_HIGH_ACTIVE_POLARITY);
+	} else {
+		arch_int_configure_io_interrupt(irq.irq, B_EDGE_TRIGGERED,
+			activeLow ? B_FALLING_EDGE_POLARITY : B_RISING_EDGE_POLARITY);
+	}
+
+	// The handler may run as soon as it is installed.
+	fIrq = irq.irq;
+	status_t status = install_io_interrupt_handler(fIrq, &_Interrupt, this, 0);
+	if (status != B_OK) {
+		TRACE_ALWAYS("installing IRQ %" B_PRId32 " failed: %s\n", fIrq,
+			strerror(status));
+		fIrq = -1;
+		return status;
+	}
+
+	TRACE_ALWAYS("using %s-triggered IRQ %" B_PRId32 "\n",
+		fLevelTriggered ? "level" : "edge", fIrq);
+	return B_OK;
+}
+
+
+/*static*/ int32
+InputReadyLine::_Interrupt(void* data)
+{
+	InputReadyLine* line = (InputReadyLine*)data;
+	if (line->fLevelTriggered)
+		arch_int_disable_io_interrupt(line->fIrq);
+	atomic_set(&line->fAsserted, 1);
+	return B_HANDLED_INTERRUPT;
+}
+
+
+void
+InputReadyLine::BeginRead()
+{
+	// An edge that arrives during the read is the next report.
+	if (fIrq >= 0 && !fLevelTriggered)
+		atomic_set(&fAsserted, 0);
+}
+
+
+void
+InputReadyLine::EndRead()
+{
+	// If the device has another report ready, the line is still asserted
+	// and the interrupt fires again as soon as it is unmasked.
+	if (fIrq >= 0 && fLevelTriggered) {
+		atomic_set(&fAsserted, 0);
+		// The PIC functions expect interrupts to be disabled, as they are
+		// in the handler.
+		cpu_status state = disable_interrupts();
+		arch_int_enable_io_interrupt(fIrq);
+		restore_interrupts(state);
+	}
+}
+
+
 bool
 InputReadyLine::IsAsserted() const
 {
+	if (fIrq >= 0)
+		return fAsserted != 0;
+
 	bool high = (*fPadConfig & fStateMask) != 0;
 	return high != fActiveLow;
 }
