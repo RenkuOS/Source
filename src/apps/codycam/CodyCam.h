@@ -55,6 +55,7 @@ enum {
 	msg_control_win = 'ctlw',
 
 	msg_retry		= 'rtry',
+	msg_camera		= 'came',
 	msg_media_prefs	= 'mprf'
 };
 
@@ -112,6 +113,10 @@ private:
 			status_t		_SetUpNodes();
 			void			_TearDownNodes();
 			void			_ConnectCamera();
+			status_t		_FindCamera(media_node& node);
+			int32			_ListCameras(live_node_info* cameras,
+								int32 capacity);
+			void			_UpdateCameraMenu();
 
 			BMediaRoster*	fMediaRoster;
 			media_node		fTimeSourceNode;
@@ -141,6 +146,9 @@ public:
 			BView*			VideoView();
 			BStringView*	StatusLine();
 			void			SetVideoEnabled(bool enabled);
+			void			SetCameras(const BMessage& names,
+								const char* current);
+			const char*		CameraName() const;
 			void			ShowVideo();
 
 			void			ErrorAlert(const char*, status_t);
@@ -184,6 +192,7 @@ private:
 			Settings*		fSettings;
 
 			BMenu* 			fMenu;
+			BMenu*			fCameraMenu;
 
 			StringValueSetting*		fServerSetting;
 			StringValueSetting*		fLoginSetting;
@@ -192,6 +201,7 @@ private:
 			BooleanValueSetting*	fPassiveFtpSetting;
 			StringValueSetting*		fFilenameSetting;
 			StringValueSetting*		fImageFormatSettings;
+			StringValueSetting*		fCameraSetting;
 
 			EnumeratedStringValueSetting*	fUploadClientSetting;
 			EnumeratedStringValueSetting*	fCaptureRateSetting;

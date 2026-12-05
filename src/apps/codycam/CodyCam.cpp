@@ -153,6 +153,7 @@ CodyCam::_ConnectCamera()
 	if (connected)
 		fWindow->ShowVideo();
 	fWindow->SetVideoEnabled(connected);
+	_UpdateCameraMenu();
 
 	// the new video consumer starts with no settings
 	fWindow->ApplyControls();
@@ -255,7 +256,7 @@ CodyCam::_SetUpNodes()
 
 	/* find a video producer node */
 	INFO("CodyCam acquiring VideoInput node\n");
-	status = fMediaRoster->GetVideoInput(&fProducerNode);
+	status = _FindCamera(fProducerNode);
 	if (status != B_OK) {
 		fProducerNode = media_node::null;
 		BString text(B_TRANSLATE("No camera found.\n\n"
@@ -404,6 +405,83 @@ CodyCam::_SetUpNodes()
 }
 
 
+/*!	Lists the cameras: the live nodes that come from a physical input and
+	produce raw video. Returns how many were found.
+*/
+int32
+CodyCam::_ListCameras(live_node_info* cameras, int32 capacity)
+{
+	if (fMediaRoster == NULL)
+		return 0;
+
+	live_node_info nodes[32];
+	int32 count = B_COUNT_OF(nodes);
+	if (fMediaRoster->GetLiveNodes(nodes, &count, NULL, NULL, NULL,
+			B_BUFFER_PRODUCER | B_PHYSICAL_INPUT) != B_OK) {
+		return 0;
+	}
+
+	// sound inputs are physical inputs too
+	int32 found = 0;
+	for (int32 i = 0; i < count && found < capacity; i++) {
+		media_output outputs[8];
+		int32 outputCount = 0;
+		if (fMediaRoster->GetAllOutputsFor(nodes[i].node, outputs,
+				B_COUNT_OF(outputs), &outputCount) != B_OK) {
+			continue;
+		}
+		for (int32 j = 0; j < outputCount; j++) {
+			if (outputs[j].format.type == B_MEDIA_RAW_VIDEO) {
+				cameras[found++] = nodes[i];
+				break;
+			}
+		}
+	}
+	return found;
+}
+
+
+/*!	Gets the camera chosen in the Camera menu if it is there, otherwise the
+	video input of the Media preferences.
+*/
+status_t
+CodyCam::_FindCamera(media_node& node)
+{
+	const char* wanted = fWindow->CameraName();
+	if (wanted != NULL && wanted[0] != '\0') {
+		live_node_info cameras[16];
+		int32 count = _ListCameras(cameras, B_COUNT_OF(cameras));
+		for (int32 i = 0; i < count; i++) {
+			if (strcmp(cameras[i].name, wanted) == 0
+				&& fMediaRoster->GetNodeFor(cameras[i].node.node, &node)
+					== B_OK) {
+				return B_OK;
+			}
+		}
+	}
+	return fMediaRoster->GetVideoInput(&node);
+}
+
+
+void
+CodyCam::_UpdateCameraMenu()
+{
+	live_node_info cameras[16];
+	int32 count = _ListCameras(cameras, B_COUNT_OF(cameras));
+
+	BMessage names;
+	for (int32 i = 0; i < count; i++)
+		names.AddString("name", cameras[i].name);
+
+	live_node_info current;
+	if (fProducerNode == media_node::null
+		|| fMediaRoster->GetLiveNodeInfo(fProducerNode, &current) != B_OK) {
+		current.name[0] = '\0';
+	}
+	fWindow->SetCameras(names, current.name);
+}
+
+
 void
 CodyCam::_TearDownNodes()
 {
@@ -501,6 +579,11 @@ VideoWindow::VideoWindow(const char* title, window_type type,
 
 	menuBar->AddItem(fMenu);
 
+	// filled once the cameras are known
+	fCameraMenu = new BMenu(B_TRANSLATE("Camera"));
+	fCameraMenu->SetRadioMode(true);
+	menuBar->AddItem(fCameraMenu);
+
 	/* add some controls */
 	_BuildCaptureControls();
 
@@ -554,6 +637,16 @@ VideoWindow::MessageReceived(BMessage* message)
 	message->FindPointer((const char*)"source", (void**)&control);
 
 	switch (message->what) {
+		case msg_camera:
+		{
+			const char* name;
+			if (message->FindString("name", &name) == B_OK) {
+				fCameraSetting->ValueChanged(name);
+				be_app->PostMessage(msg_retry);
+			}
+			return;
+		}
+
 		case msg_media_prefs:
 			be_roster->Launch("application/x-vnd.Haiku-Media");
 			return;
@@ -900,6 +993,10 @@ VideoWindow::_SetUpSettings(const char* filename, const char* dirname)
 	fImageFormatSettings = new StringValueSetting("ImageFileFormat",
 		B_TRANSLATE("JPEG image"), B_TRANSLATE("image file format expected"));
 
+	// empty for the video input of the Media preferences
+	fCameraSetting = new StringValueSetting("Camera", "",
+		B_TRANSLATE("camera name expected"));
+
 	fCaptureRateSetting = new EnumeratedStringValueSetting("CaptureRate",
 		kCaptureRates[3].name, &CaptureRateAt,
 		B_TRANSLATE("capture rate expected"),
@@ -917,6 +1014,7 @@ VideoWindow::_SetUpSettings(const char* filename, const char* dirname)
 	fSettings->Add(fPassiveFtpSetting);
 	fSettings->Add(fFilenameSetting);
 	fSettings->Add(fImageFormatSettings);
+	fSettings->Add(fCameraSetting);
 	fSettings->Add(fCaptureRateSetting);
 	fSettings->Add(fUploadClientSetting);
 
@@ -952,6 +1050,37 @@ VideoWindow::_QuitSettings()
 
 	fSettings->SaveSettings();
 	delete fSettings;
+}
+
+
+void
+VideoWindow::SetCameras(const BMessage& names, const char* current)
+{
+	Lock();
+	fCameraMenu->RemoveItems(0, fCameraMenu->CountItems(), true);
+
+	const char* name;
+	for (int32 i = 0; names.FindString("name", i, &name) == B_OK; i++) {
+		BMessage* message = new BMessage(msg_camera);
+		message->AddString("name", name);
+		BMenuItem* item = new BMenuItem(name, message);
+		item->SetTarget(this);
+		item->SetMarked(strcmp(name, current) == 0);
+		fCameraMenu->AddItem(item);
+	}
+	if (fCameraMenu->CountItems() == 0) {
+		BMenuItem* item = new BMenuItem(B_TRANSLATE("No camera found"), NULL);
+		item->SetEnabled(false);
+		fCameraMenu->AddItem(item);
+	}
+	Unlock();
+}
+
+
+const char*
+VideoWindow::CameraName() const
+{
+	return fCameraSetting->Value();
 }
 
 
