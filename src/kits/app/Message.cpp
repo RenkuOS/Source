@@ -1187,16 +1187,30 @@ BMessage::_Reference()
 	fHeader->flags &= ~MESSAGE_FLAG_PASS_BY_AREA;
 
 	/* if there is no data at all we don't need the area */
-	if (fHeader->field_count == 0 && fHeader->data_size == 0)
+	if (fHeader->field_count == 0 && fHeader->data_size == 0) {
+		// Nothing was transferred to us then, and the id must not be
+		// deleted with this message.
+		fHeader->message_area = -1;
 		return B_OK;
+	}
 
 	area_info areaInfo;
 	status_t result = get_area_info(fHeader->message_area, &areaInfo);
 	if (result != B_OK)
 		return result;
 
-	if (areaInfo.team != BPrivate::current_team())
+	// The id comes from the sender: only take an area that _FlattenToArea()
+	// made and that was transferred to us, never one of our own (the heap,
+	// a stack, or the area of another message, which is made read-only
+	// below), since the area is deleted with the message.
+	uint64 neededSize = (uint64)fHeader->field_count * sizeof(field_header)
+		+ fHeader->data_size;
+	if (areaInfo.team != BPrivate::current_team()
+		|| strcmp(areaInfo.name, "BMessage data") != 0
+		|| (areaInfo.protection & B_WRITE_AREA) == 0
+		|| areaInfo.size < neededSize) {
 		return B_BAD_VALUE;
+	}
 
 	set_area_protection(fHeader->message_area, B_READ_AREA);
 
@@ -1270,25 +1284,98 @@ BMessage::_ValidateMessage()
 	if (fHeader == NULL)
 		return B_NO_INIT;
 
-	if (fHeader->field_count == 0)
+	// Everything below comes from the sender (or a file), and the rest of
+	// BMessage trusts it: check it all before it is used.
+	if (fHeader->hash_table_size != MESSAGE_BODY_HASH_TABLE_SIZE) {
+		MakeEmpty();
+		return B_BAD_VALUE;
+	}
+
+	const uint32 fieldCount = fHeader->field_count;
+	for (uint32 i = 0; i < MESSAGE_BODY_HASH_TABLE_SIZE; i++) {
+		int32 index = fHeader->hash_table[i];
+		if (index >= 0 && (uint32)index >= fieldCount) {
+			MakeEmpty();
+			return B_BAD_VALUE;
+		}
+	}
+
+	if (fieldCount == 0)
 		return B_OK;
 
-	if (fFields == NULL)
+	if (fFields == NULL || (fHeader->data_size > 0 && fData == NULL))
 		return B_NO_INIT;
 
-	for (uint32 i = 0; i < fHeader->field_count; i++) {
+	for (uint32 i = 0; i < fieldCount; i++) {
 		field_header* field = &fFields[i];
+		uint64 end = (uint64)field->offset + field->name_length
+			+ field->data_size;
 		if ((field->next_field >= 0
-				&& (uint32)field->next_field > fHeader->field_count)
-			|| (field->offset + field->name_length + field->data_size
-				> fHeader->data_size)) {
+				&& (uint32)field->next_field >= fieldCount)
+			|| end > fHeader->data_size
+			|| field->name_length == 0
+			|| fData[field->offset + field->name_length - 1] != '\0'
+			|| field->count == 0
+			|| !_ValidateFieldData(field)) {
 			// the message is corrupt
 			MakeEmpty();
 			return B_BAD_VALUE;
 		}
 	}
 
+	// The hash chains must end: no field may be reached twice.
+	for (uint32 i = 0; i < MESSAGE_BODY_HASH_TABLE_SIZE; i++) {
+		uint32 steps = 0;
+		for (int32 index = fHeader->hash_table[i]; index >= 0;
+				index = fFields[index].next_field) {
+			if (++steps > fieldCount) {
+				MakeEmpty();
+				return B_BAD_VALUE;
+			}
+		}
+	}
+
 	return B_OK;
+}
+
+
+bool
+BMessage::_ValidateFieldData(const field_header* field) const
+{
+	const uint8* items = fData + field->offset + field->name_length;
+	const uint32 size = field->data_size;
+
+	if ((field->flags & FIELD_FLAG_FIXED_SIZE) != 0) {
+		if (size % field->count != 0)
+			return false;
+		const uint32 itemSize = size / field->count;
+		if (field->type == B_STRING_TYPE) {
+			if (itemSize == 0)
+				return false;
+			for (uint32 i = 1; i <= field->count; i++) {
+				if (items[(uint64)i * itemSize - 1] != '\0')
+					return false;
+			}
+		}
+		return true;
+	}
+
+	// Each item is its size (uint32), then its data.
+	uint64 position = 0;
+	for (uint32 i = 0; i < field->count; i++) {
+		if (position + sizeof(uint32) > size)
+			return false;
+		uint32 itemSize;
+		memcpy(&itemSize, items + position, sizeof(uint32));
+		position += sizeof(uint32);
+		if (position + itemSize > size)
+			return false;
+		if (field->type == B_STRING_TYPE
+			&& (itemSize == 0 || items[position + itemSize - 1] != '\0'))
+			return false;
+		position += itemSize;
+	}
+	return true;
 }
 
 
@@ -1312,10 +1399,12 @@ status_t
 BMessage::Unflatten(const void* flatBuffer, size_t flatBufferSize)
 {
 	DEBUG_FUNCTION_ENTER;
-	if (flatBuffer == NULL)
+	if (flatBuffer == NULL || flatBufferSize < sizeof(uint32)
+		|| flatBufferSize > SSIZE_MAX)
 		return B_BAD_VALUE;
 
-	uint32 format = *(uint32*)flatBuffer;
+	uint32 format;
+	memcpy(&format, flatBuffer, sizeof(uint32));
 	if (format != MESSAGE_FORMAT_HAIKU) {
 		return BPrivate::MessageAdapter::Unflatten(format, this, flatBuffer,
 			(ssize_t)flatBufferSize);
@@ -1370,6 +1459,10 @@ BMessage::Unflatten(BDataIO* stream)
 		fHeader->message_area = -1;
 
 		if (fHeader->field_count > 0) {
+			if (fHeader->field_count > SSIZE_MAX / sizeof(field_header)) {
+				_InitHeader();
+				return B_BAD_VALUE;
+			}
 			ssize_t fieldsSize = fHeader->field_count * sizeof(field_header);
 			fFields = (field_header*)malloc(fieldsSize);
 			if (fFields == NULL) {
@@ -1378,8 +1471,12 @@ BMessage::Unflatten(BDataIO* stream)
 			}
 
 			status = stream->ReadExactly(fFields, fieldsSize);
-			if (status != B_OK)
+			if (status != B_OK) {
+				free(fFields);
+				fFields = NULL;
+				_InitHeader();
 				return status == B_PARTIAL_READ ? B_BAD_VALUE : status;
+			}
 		}
 
 		if (fHeader->data_size > 0) {
@@ -2499,6 +2596,8 @@ BMessage::Find##typeName(const char* name, int32 index, type* p) const		\
 	*p = type();															\
 	error = FindData(name, typeCode, index, (const void**)&ptr, &bytes);	\
 																			\
+	if (error == B_OK && bytes < (ssize_t)sizeof(type))						\
+		error = B_BAD_DATA;													\
 	if (error == B_OK)														\
 		memcpy((void *)p, ptr, sizeof(type));								\
 																			\
