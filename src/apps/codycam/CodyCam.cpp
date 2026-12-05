@@ -25,6 +25,7 @@
 #include <MenuItem.h>
 #include <Path.h>
 #include <PopUpMenu.h>
+#include <Roster.h>
 #include <scheduler.h>
 #include <TabView.h>
 #include <TextControl.h>
@@ -82,6 +83,7 @@ CodyCam::CodyCam()
 	BApplication("application/x-vnd.Haiku-CodyCam"),
 	fMediaRoster(NULL),
 	fVideoConsumer(NULL),
+	fConnected(false),
 	fWindow(NULL),
 	fPort(0),
 	fVideoControlWindow(NULL)
@@ -137,10 +139,23 @@ CodyCam::ReadyToRun()
 		B_NOT_ZOOMABLE | B_NOT_V_RESIZABLE
 		| B_AUTO_UPDATE_SIZE_LIMITS, &fPort);
 
-	if (_SetUpNodes() != B_OK)
-		fWindow->ToggleMenuOnOff();
+	_ConnectCamera();
+}
 
-	((VideoWindow*)fWindow)->ApplyControls();
+
+/*!	Connects the camera to the window, showing the video or what went
+	wrong, and enables the controls that need a camera accordingly.
+*/
+void
+CodyCam::_ConnectCamera()
+{
+	bool connected = _SetUpNodes() == B_OK;
+	if (connected)
+		fWindow->ShowVideo();
+	fWindow->SetVideoEnabled(connected);
+
+	// the new video consumer starts with no settings
+	fWindow->ApplyControls();
 }
 
 
@@ -202,6 +217,15 @@ CodyCam::MessageReceived(BMessage* message)
 			fVideoControlWindow = NULL;
 			break;
 
+		case msg_retry:
+			if (fVideoControlWindow != NULL) {
+				fVideoControlWindow->PostMessage(B_QUIT_REQUESTED);
+				fVideoControlWindow = NULL;
+			}
+			_TearDownNodes();
+			_ConnectCamera();
+			break;
+
 		default:
 			BApplication::MessageReceived(message);
 			break;
@@ -233,9 +257,11 @@ CodyCam::_SetUpNodes()
 	INFO("CodyCam acquiring VideoInput node\n");
 	status = fMediaRoster->GetVideoInput(&fProducerNode);
 	if (status != B_OK) {
-		BString text(B_TRANSLATE("Cannot find a video source.\n"
-			"You need a webcam to use %appname%."));
-		text.ReplaceFirst("%appname%", B_TRANSLATE_SYSTEM_NAME("CodyCam"));
+		fProducerNode = media_node::null;
+		BString text(B_TRANSLATE("No camera found.\n\n"
+			"Connect a webcam and choose \"Try again\". If it is already "
+			"connected, restarting the media services in the Media "
+			"preferences can help."));
 		fWindow->ErrorAlert(text, status);
 		return status;
 	}
@@ -297,6 +323,7 @@ CodyCam::_SetUpNodes()
 			"the video window"), status);
 		return status;
 	}
+	fConnected = true;
 
 
 	/* set time sources */
@@ -391,16 +418,23 @@ CodyCam::_TearDownNodes()
 		fMediaRoster->StopNode(fVideoConsumer->Node(), 0, true);
 
 		/* disconnect */
-		fMediaRoster->Disconnect(fProducerOut.node.node, fProducerOut.source,
-			fConsumerIn.node.node, fConsumerIn.destination);
-
-		if (fProducerNode != media_node::null) {
-			INFO("CodyCam releasing fProducerNode\n");
-			fMediaRoster->ReleaseNode(fProducerNode);
-			fProducerNode = media_node::null;
+		if (fConnected) {
+			fMediaRoster->Disconnect(fProducerOut.node.node,
+				fProducerOut.source, fConsumerIn.node.node,
+				fConsumerIn.destination);
+			fConnected = false;
 		}
+
 		fMediaRoster->ReleaseNode(fVideoConsumer->Node());
 		fVideoConsumer = NULL;
+		fPort = 0;
+	}
+
+	// a camera may be found without a window to show it in
+	if (fProducerNode != media_node::null) {
+		INFO("CodyCam releasing fProducerNode\n");
+		fMediaRoster->ReleaseNode(fProducerNode);
+		fProducerNode = media_node::null;
 	}
 }
 
@@ -475,7 +509,8 @@ VideoWindow::VideoWindow(const char* title, window_type type,
 	box->SetLayout(layout);
 	layout->SetInsets(2, 2, 2, 2);
 	box->AddChild(fVideoView);
-	box->AddChild(fErrorView);
+	box->AddChild(fErrorGroup);
+	fErrorGroup->Hide();
 
 	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
 		.Add(menuBar)
@@ -519,6 +554,10 @@ VideoWindow::MessageReceived(BMessage* message)
 	message->FindPointer((const char*)"source", (void**)&control);
 
 	switch (message->what) {
+		case msg_media_prefs:
+			be_roster->Launch("application/x-vnd.Haiku-Media");
+			return;
+
 		case msg_capture_now:
 			// with the current settings, like a timed capture
 			if (*fPortPtr)
@@ -632,6 +671,28 @@ VideoWindow::_BuildCaptureControls()
 
 	fErrorView = new BTextView("error");
 	fErrorView->SetViewColor(ui_color(B_PANEL_BACKGROUND_COLOR));
+
+	// what to do when there is no video: shown in its place
+	BButton* mediaButton = new BButton("Media preferences",
+		B_TRANSLATE("Media preferences" B_UTF8_ELLIPSIS),
+		new BMessage(msg_media_prefs));
+	mediaButton->SetTarget(this);
+	BButton* retryButton = new BButton("Try again", B_TRANSLATE("Try again"),
+		new BMessage(msg_retry));
+	retryButton->SetTarget(be_app);
+
+	fErrorGroup = new BGroupView("error group", B_VERTICAL);
+	BLayoutBuilder::Group<>(fErrorGroup)
+		.SetInsets(B_USE_SMALL_SPACING)
+		.Add(fErrorView)
+		.AddGroup(B_HORIZONTAL)
+			.AddGlue()
+			.Add(mediaButton)
+			.Add(retryButton)
+			.AddGlue()
+			.End();
+	fErrorGroup->SetExplicitMinSize(BSize(VIDEO_SIZE_X, VIDEO_SIZE_Y));
+	fErrorGroup->SetExplicitMaxSize(BSize(VIDEO_SIZE_X, VIDEO_SIZE_Y));
 
 	// Capture controls
 	BGridLayout* controlsLayout = new BGridLayout(B_USE_DEFAULT_SPACING,
@@ -792,13 +853,25 @@ VideoWindow::ErrorAlert(const char* message, status_t err)
 	fErrorView->MakeSelectable(false);
 	fErrorView->SetWordWrap(true);
 	fErrorView->SetAlignment(B_ALIGN_CENTER);
-	fErrorView->SetExplicitMinSize(BSize(VIDEO_SIZE_X, VIDEO_SIZE_Y));
-	fErrorView->SetExplicitMaxSize(BSize(VIDEO_SIZE_X, VIDEO_SIZE_Y));
-	fErrorView->Show();
-	fVideoView->Hide();
+	if (fErrorGroup->IsHidden(fErrorGroup))
+		fErrorGroup->Show();
+	if (!fVideoView->IsHidden(fVideoView))
+		fVideoView->Hide();
 	Unlock();
 
 	printf("%s\n%s [%" B_PRIx32 "]", message, strerror(err), err);
+}
+
+
+void
+VideoWindow::ShowVideo()
+{
+	Lock();
+	if (!fErrorGroup->IsHidden(fErrorGroup))
+		fErrorGroup->Hide();
+	if (fVideoView->IsHidden(fVideoView))
+		fVideoView->Show();
+	Unlock();
 }
 
 
@@ -883,20 +956,18 @@ VideoWindow::_QuitSettings()
 
 
 void
-VideoWindow::ToggleMenuOnOff()
+VideoWindow::SetVideoEnabled(bool enabled)
 {
-	BMenuItem* item = fMenu->FindItem(msg_video);
-	item->SetEnabled(!item->IsEnabled());
-
-	item = fMenu->FindItem(msg_start);
-	item->SetEnabled(!item->IsEnabled());
-
-	item = fMenu->FindItem(msg_stop);
-	item->SetEnabled(!item->IsEnabled());
-
-	item = fMenu->FindItem(msg_capture_now);
-	item->SetEnabled(!item->IsEnabled());
-	fCaptureNowButton->SetEnabled(item->IsEnabled());
+	Lock();
+	static const uint32 kVideoCommands[]
+		= { msg_video, msg_start, msg_stop, msg_capture_now };
+	for (size_t i = 0; i < B_COUNT_OF(kVideoCommands); i++) {
+		BMenuItem* item = fMenu->FindItem(kVideoCommands[i]);
+		if (item != NULL)
+			item->SetEnabled(enabled);
+	}
+	fCaptureNowButton->SetEnabled(enabled);
+	Unlock();
 }
 
 

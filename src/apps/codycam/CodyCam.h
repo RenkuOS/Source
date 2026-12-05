@@ -12,6 +12,7 @@
 #include <Application.h>
 #include <Box.h>
 #include <Button.h>
+#include <GroupView.h>
 #include <Catalog.h>
 #include <CheckBox.h>
 #include <Locale.h>
@@ -51,7 +52,10 @@ enum {
 	msg_setup		= 'setp',
 	msg_video		= 'vdeo',
 
-	msg_control_win = 'ctlw'
+	msg_control_win = 'ctlw',
+
+	msg_retry		= 'rtry',
+	msg_media_prefs	= 'mprf'
 };
 
 
@@ -107,6 +111,7 @@ public:
 private:
 			status_t		_SetUpNodes();
 			void			_TearDownNodes();
+			void			_ConnectCamera();
 
 			BMediaRoster*	fMediaRoster;
 			media_node		fTimeSourceNode;
@@ -114,6 +119,7 @@ private:
 			VideoConsumer*	fVideoConsumer;
 			media_output	fProducerOut;
 			media_input		fConsumerIn;
+			bool			fConnected;
 			VideoWindow*	fWindow;
 			port_id			fPort;
 			ControlWindow*	fVideoControlWindow;
@@ -134,7 +140,8 @@ public:
 
 			BView*			VideoView();
 			BStringView*	StatusLine();
-			void			ToggleMenuOnOff();
+			void			SetVideoEnabled(bool enabled);
+			void			ShowVideo();
 
 			void			ErrorAlert(const char*, status_t);
 
@@ -152,6 +159,7 @@ private:
 
 			BView*			fVideoView;
 			BTextView*		fErrorView;
+			BGroupView*		fErrorGroup;
 
 			BTextControl*	fFileName;
 			BBox*			fCaptureSetupBox;
