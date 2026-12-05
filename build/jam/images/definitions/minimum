@@ -102,6 +102,7 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 	setversion
 	setvolume
 	shutdown
+	statusled@riscv64
 	strace
 	su
 	sysinfo
