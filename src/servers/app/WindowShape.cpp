@@ -7,6 +7,7 @@
 #include "WindowShape.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 
 
@@ -25,6 +26,7 @@ static const uint8 kGlowAlpha = 160;
 
 
 static uint8* sCoverage[kMaxCornerRadius + 1];
+static pthread_once_t sCoverageOnce = PTHREAD_ONCE_INIT;
 static uint8 sShadowProfile[2 * kShadowMargin + 1];
 static bool sShadowProfileValid = false;
 
@@ -69,10 +71,12 @@ WindowShape::SetTo(const std::vector<Decorator::ShapeRect>& shape,
 			if (radius <= 0)
 				continue;
 
+			// The corners must lie on whole pixels, as the regions do: from
+			// fractional coordinates, a corner would cover radius + 1 pixels.
 			float left = kind == LEFT_TOP || kind == LEFT_BOTTOM
-				? rect.rect.left : rect.rect.right - radius + 1;
+				? floorf(rect.rect.left) : ceilf(rect.rect.right) - radius + 1;
 			float top = kind == LEFT_TOP || kind == RIGHT_TOP
-				? rect.rect.top : rect.rect.bottom - radius + 1;
+				? floorf(rect.rect.top) : ceilf(rect.rect.bottom) - radius + 1;
 
 			Corner corner;
 			corner.frame.Set(left, top, left + radius - 1, top + radius - 1);
@@ -149,15 +153,11 @@ WindowShape::Contains(const BPoint& where) const
 }
 
 
-/*static*/ const uint8*
-WindowShape::CoverageFor(int32 radius)
+/*!	Builds the coverage of a corner of the given radius.
+*/
+static uint8*
+build_coverage(int32 radius)
 {
-	if (radius <= 0 || radius > kMaxCornerRadius)
-		return NULL;
-
-	if (sCoverage[radius] != NULL)
-		return sCoverage[radius];
-
 	uint8* coverage = (uint8*)malloc(radius * radius);
 	if (coverage == NULL)
 		return NULL;
@@ -178,8 +178,28 @@ WindowShape::CoverageFor(int32 radius)
 		}
 	}
 
-	sCoverage[radius] = coverage;
 	return coverage;
+}
+
+
+static void
+build_all_coverages()
+{
+	for (int32 radius = 1; radius <= kMaxCornerRadius; radius++)
+		sCoverage[radius] = build_coverage(radius);
+}
+
+
+/*static*/ const uint8*
+WindowShape::CoverageFor(int32 radius)
+{
+	if (radius <= 0 || radius > kMaxCornerRadius)
+		return NULL;
+
+	// Window threads, the input thread and the compositor all get here:
+	// build the tables once, for all radii.
+	pthread_once(&sCoverageOnce, &build_all_coverages);
+	return sCoverage[radius];
 }
 
 
