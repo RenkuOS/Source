@@ -2588,7 +2588,7 @@ vm_clone_area(team_id team, const char* name, void** address,
 		cache->AcquireRefLocked();
 	}
 
-	if (newArea->wiring == B_FULL_LOCK) {
+	if (newArea->wiring == B_FULL_LOCK || newArea->wiring == B_CONTIGUOUS) {
 		// we need to map in everything at this point
 		if (sourceArea->cache_type == CACHE_TYPE_DEVICE) {
 			// we don't have actual pages to map but a physical area
@@ -6319,7 +6319,7 @@ _user_sync_memory(void* _address, size_t size, uint32 flags)
 		if (area == NULL)
 			return B_NO_MEMORY;
 
-		uint32 offset = address - area->Base();
+		addr_t offset = address - area->Base();
 		size_t rangeSize = min_c(area->Size() - offset, size);
 		offset += area->cache_offset;
 
@@ -6331,8 +6331,8 @@ _user_sync_memory(void* _address, size_t size, uint32 flags)
 
 		locker.Unlock();
 
-		uint32 firstPage = offset >> PAGE_SHIFT;
-		uint32 endPage = firstPage + (rangeSize >> PAGE_SHIFT);
+		addr_t firstPage = offset >> PAGE_SHIFT;
+		addr_t endPage = firstPage + (rangeSize >> PAGE_SHIFT);
 
 		// write the pages
 		if (cache->type == CACHE_TYPE_VNODE) {

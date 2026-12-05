@@ -7,6 +7,7 @@
 #include <ProxySecureSocket.h>
 
 #include <stdio.h>
+#include <string.h>
 
 
 BProxySecureSocket::BProxySecureSocket(const BNetworkAddress& proxy)
@@ -54,23 +55,71 @@ BProxySecureSocket::Connect(const BNetworkAddress& peer, bigtime_t timeout)
 	BString connectRequest;
 	connectRequest.SetToFormat("CONNECT %s:%d HTTP/1.0\r\n\r\n",
 		peer.HostName().String(), peer.Port());
-	BSocket::Write(connectRequest.String(), connectRequest.Length());
+	for (size_t offset = 0; offset < static_cast<size_t>(connectRequest.Length());) {
+		ssize_t written = BSocket::Write(connectRequest.String() + offset,
+			connectRequest.Length() - offset);
+		if (written <= 0)
+			return written == 0 ? B_ERROR : written;
+		offset += written;
+	}
 
-	char buffer[256];
-	ssize_t length = BSocket::Read(buffer, sizeof(buffer) - 1);
-	if (length <= 0)
-		return length;
+	// Read the complete CONNECT response header. A single read is not
+	// guaranteed to contain the full header, and the header must remain bounded
+	// so a hostile or broken proxy cannot make this loop consume unbounded
+	// memory or time.
+	char buffer[4097];
+	size_t length = 0;
+	char* headerEnd = NULL;
+	while (length < sizeof(buffer) - 1) {
+		ssize_t bytesRead = BSocket::Read(buffer + length, sizeof(buffer) - 1 - length);
+		if (bytesRead <= 0)
+			return bytesRead == 0 ? B_ERROR : bytesRead;
 
-	buffer[length] = '\0';
-	int httpStatus = 0;
-	int matches = sscanf(buffer, "HTTP/1.0 %d %*[^\r\n]\r\n\r\n", &httpStatus);
-	if (matches != 2)
+		length += bytesRead;
+		buffer[length] = '\0';
+		headerEnd = strstr(buffer, "\r\n\r\n");
+		if (headerEnd != NULL)
+			break;
+	}
+
+	if (headerEnd == NULL)
 		return B_BAD_DATA;
 
+	char* lineEnd = strstr(buffer, "\r\n");
+	if (lineEnd == NULL || lineEnd > headerEnd)
+		return B_BAD_DATA;
+
+	// Validate: HTTP/<digit(s)>.<digit(s)> SP <three digit status>
+	if (lineEnd - buffer < 10 || strncmp(buffer, "HTTP/", 5) != 0)
+		return B_BAD_DATA;
+
+	char* cursor = buffer + 5;
+	if (*cursor < '0' || *cursor > '9')
+		return B_BAD_DATA;
+	while (cursor < lineEnd && *cursor >= '0' && *cursor <= '9')
+		cursor++;
+	if (cursor >= lineEnd || *cursor != '.')
+		return B_BAD_DATA;
+	cursor++;
+	if (cursor >= lineEnd || *cursor < '0' || *cursor > '9')
+		return B_BAD_DATA;
+	while (cursor < lineEnd && *cursor >= '0' && *cursor <= '9')
+		cursor++;
+
+	if (lineEnd - cursor < 4 || *cursor != ' '
+		|| cursor[1] < '0' || cursor[1] > '9'
+		|| cursor[2] < '0' || cursor[2] > '9'
+		|| cursor[3] < '0' || cursor[3] > '9'
+		|| (lineEnd - cursor > 4 && cursor[4] != ' ')) {
+		return B_BAD_DATA;
+	}
+
+	int httpStatus = (cursor[1] - '0') * 100 + (cursor[2] - '0') * 10
+		+ cursor[3] - '0';
 	if (httpStatus < 200 || httpStatus > 299)
 		return B_BAD_VALUE;
 
-	return _SetupConnect();
+	return _SetupConnect(peer.HostName().String());
 }
 
 
