@@ -52,7 +52,11 @@ struct arch_thread {
 	struct iframe_stack	iframes;
 
 	struct iframe*	userFrame;
+	struct arch_fpu_context* userFPU;
+		// the VFP registers of userland saved on exception entry, while
+		// signals are handled; NULL after a syscall (they are live then)
 	uint32	oldR0;
+	uint32	oldR1;
 };
 
 struct arch_team {

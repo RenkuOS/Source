@@ -69,6 +69,8 @@ FUNCTION(arm_context_switch):
 	stmfd   sp!, { r0-r12, lr }
 	str	sp, [r0]
 	ldr	sp, [r1]
+	/* drop any exclusive access of the previous thread (ldrex/strex) */
+	clrex
 	ldmfd   sp!, { r0-r12, lr }
 	bx	lr
 FUNCTION_END(arm_context_switch)
@@ -265,7 +267,7 @@ FUNCTION(arch_return_to_userland):
 	mrs		ip, cpsr
 	bic		ip, ip, #(CPSR_MODE_MASK | CPSR_T | CPSR_F | CPSR_I)
 	orr		ip, ip, #(CPSR_MODE_USR | CPSR_F)
-	msr		spsr, ip
+	msr		spsr_fsxc, ip
 
 	// use system mode to load user mode SP and LR
 	ldr		r4, [r0, #IFRAME_usr_sp]
@@ -283,10 +285,16 @@ FUNCTION(arch_return_to_userland):
 	// load user mode entry point in LR
 	ldr		lr, [r0, #IFRAME_pc]
 
-	// load general purpose registers
-	mov		sp, r0
-	add		sp, sp, #4
-	ldmfd	sp!, { r0-r12 }
+	// The next exception from userland starts on the SVC stack: reset it to
+	// the top of the thread's kernel stack. The frame may sit deep inside it
+	// (exec(), fork()), and that whole call chain is dead from here on;
+	// leaving SP there leaks it on every exec() until the stack overflows.
+	mrc		p15, 0, ip, c13, c0, 4		// TPIDRPRW: current Thread*
+	ldr		sp, [ip, #THREAD_kernel_stack_top]
+
+	// load general purpose registers (base in the list, no writeback)
+	add		r0, r0, #4
+	ldmia	r0, { r0-r12 }
 
 	// jump to user mode entry point
 	movs	pc, lr
