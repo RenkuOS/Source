@@ -10,9 +10,12 @@
 
 #include <Errors.h>
 #include <NetBufferUtilities.h>
+#include <bluetooth/HCI/btHCI_command.h>
 
 #include "L2capEndpointManager.h"
 #include "SupportDefs.h"
+#include "l2cap_command.h"
+#include "l2cap_internal.h"
 #include "l2cap_signal.h"
 #include <btDebug.h>
 
@@ -54,6 +57,7 @@ L2capEndpoint::L2capEndpoint(net_socket* socket)
 
 	mutex_init(&fLock, "l2cap endpoint");
 	fCommandWait.Init(this, "l2cap endpoint command");
+	fSendWait.Init(this, "l2cap endpoint send");
 
 	// Set MTU and flow control settings to defaults
 	fChannelConfig.incoming_mtu = L2CAP_MTU_DEFAULT;
@@ -68,6 +72,10 @@ L2capEndpoint::L2capEndpoint(net_socket* socket)
 	fConfigState = {};
 	fConfigIdent = L2CAP_NULL_IDENT;
 	fConfigRetries = 0;
+	fConfigPending = false;
+	fSecurityDeadline = 0;
+	fSecurityAskAt = 0;
+	fPendingIdent = L2CAP_NULL_IDENT;
 
 	gStackModule->init_fifo(&fReceiveQueue, "l2cap recv", L2CAP_MTU_MAXIMUM);
 	gStackModule->init_fifo(&fSendQueue, "l2cap send", L2CAP_MTU_MAXIMUM);
@@ -82,6 +90,10 @@ L2capEndpoint::~L2capEndpoint()
 
 	gStackModule->cancel_timer(&fConfigTimer);
 	gStackModule->wait_for_timer(&fConfigTimer);
+	// the send timer goes off again while the device has no room: stopped
+	// before its queue goes away
+	gStackModule->cancel_timer(&fSendTimer);
+	gStackModule->wait_for_timer(&fSendTimer);
 
 	mutex_lock(&fLock);
 	mutex_destroy(&fLock);
@@ -89,10 +101,10 @@ L2capEndpoint::~L2capEndpoint()
 	ASSERT(fState == CLOSED);
 
 	fCommandWait.NotifyAll(B_ERROR);
+	fSendWait.NotifyAll(B_ERROR);
 
 	gStackModule->uninit_fifo(&fReceiveQueue);
 	gStackModule->uninit_fifo(&fSendQueue);
-	gStackModule->wait_for_timer(&fSendTimer);
 }
 
 
@@ -340,6 +352,43 @@ L2capEndpoint::Connect(const struct sockaddr* _address)
 	fConfigIdent = L2CAP_NULL_IDENT;
 	fConfigRetries = 0;
 
+	// Security mode 4: the channel of a service other than SDP opens on an
+	// encrypted link only. The server secures the links it opens; on a link
+	// the device opened nobody may, then we ask for it.
+	if (psm_needs_security(address->l2cap_psm) && !fConnection->encrypted) {
+		ERROR("l2cap: connecting to PSM %d waits for the link to be "
+			"secured\n", address->l2cap_psm);
+		_StartSecurity();
+		while (true) {
+			link_security security = _LinkSecurity();
+			if (security == LINK_SECURE)
+				break;
+			status_t error = B_OK;
+			if (security == LINK_NOT_SECURE) {
+				ERROR("l2cap: link not secured, channel to PSM %d refused\n",
+					address->l2cap_psm);
+				error = EACCES;
+			} else {
+				// not interrupted: a restarted connect() would find no
+				// request
+				status = fCommandWait.Wait(&fLock, B_RELATIVE_TIMEOUT, 100000);
+				if (status != B_OK && status != B_TIMED_OUT)
+					error = posix_error(status);
+				else if (fConnection == NULL)
+					error = ENOTCONN;
+				else if (system_time() >= timeout)
+					error = ETIMEDOUT;
+			}
+			if (error != B_OK) {
+				// the channel is not to be: its identifier is free again,
+				// unless the link went away meanwhile and LinkLost() did it
+				if (fChannelID != 0)
+					gL2capEndpointManager.UnbindFromChannel(this);
+				return error;
+			}
+		}
+	}
+
 	uint8 ident = btCoreData->allocate_command_ident(fConnection, this);
 	if (ident == L2CAP_NULL_IDENT)
 		return ENOBUFS;
@@ -445,6 +494,34 @@ L2capEndpoint::SendData(net_buffer* buffer)
 	if (buffer->size > fChannelConfig.outgoing_mtu)
 		return EMSGSIZE;
 
+	// A full queue made send() fail with ENOBUFS: a writer faster than the
+	// link, as an audio stream is, waits for room instead, as long as the
+	// socket allows.
+	bigtime_t timeout = socket->send.timeout;
+	if ((buffer->msg_flags & MSG_DONTWAIT) != 0)
+		timeout = 0;
+	bigtime_t deadline = B_INFINITE_TIMEOUT;
+	if (timeout != B_INFINITE_TIMEOUT && timeout != 0)
+		deadline = system_time() + timeout;
+	while (true) {
+		{
+			MutexLocker fifoLocker(fSendQueue.lock);
+			if (fSendQueue.current_bytes + buffer->size
+					<= fSendQueue.max_bytes)
+				break;
+		}
+		if (timeout == 0)
+			return B_WOULD_BLOCK;
+		status_t status = fSendWait.Wait(&fLock,
+			B_ABSOLUTE_TIMEOUT | B_CAN_INTERRUPT, deadline);
+		if (status == B_TIMED_OUT)
+			return B_WOULD_BLOCK;
+		if (status != B_OK)
+			return posix_error(status);
+		if (fState != OPEN)
+			return ENOTCONN;
+	}
+
 	status_t status = gStackModule->fifo_enqueue_buffer(&fSendQueue, buffer);
 	if (status != B_OK)
 		return status;
@@ -479,14 +556,82 @@ L2capEndpoint::_ConfigTimer(net_timer* timer, void* _endpoint)
 	if (!locker.IsLocked())
 		return;
 
+	if (endpoint->fState == WAIT_FOR_SECURITY) {
+		if (!endpoint->_SecurityWait()
+			|| !gSocketModule->has_parent(endpoint->socket))
+			return;
+
+		// Refused, and never accepted: nobody would ever close it, and it
+		// would keep a place of the listener's backlog. Aborted as TCP does
+		// it, taking a reference first and releasing it with the lock
+		// dropped: the parent's goes with set_aborted(), and the endpoint
+		// may be deleted with the last one.
+		net_socket* socket = endpoint->socket;
+		// the listener may be going away with its children
+		if (!gSocketModule->acquire_socket(socket))
+			return;
+		locker.Unlock();
+		gSocketModule->set_aborted(socket);
+		gSocketModule->release_socket(socket);
+		return;
+	}
 	if (endpoint->fState != CONFIGURATION)
 		return;
 
 	if (endpoint->fConfigState.out < ConfigState::SENT)
 		endpoint->_SendChannelConfig();
-	else if (endpoint->fConfigState.out == ConfigState::SENT
-		&& endpoint->fConfigRetries++ < 3)
-		endpoint->_SendChannelConfig();
+	else if (endpoint->fConfigState.out == ConfigState::SENT) {
+		if (endpoint->fConfigPending)
+			endpoint->_GiveUpConfiguration("still pending after ERTX");
+		else if (endpoint->fConfigRetries++ < 3)
+			endpoint->_SendChannelConfig();
+		else
+			endpoint->_GiveUpConfiguration("not answered");
+	}
+}
+
+
+/*!	The channel will not open: our configuration request was not answered,
+	or refused. A request still out kept the socket, until now for as long as
+	the channel lived; the one who waits for the channel learns it failed.
+*/
+void
+L2capEndpoint::_GiveUpConfiguration(const char* reason)
+{
+	ASSERT_LOCKED_MUTEX(&fLock);
+	ERROR("l2cap: configuration of channel %d %s, giving up\n", fChannelID,
+		reason);
+	gStackModule->cancel_timer(&fConfigTimer);
+	fConfigPending = false;
+
+	if (fConfigIdent != L2CAP_NULL_IDENT) {
+		// the reference is ours to release only if the ident was: its
+		// answer, coming at the same time, may have freed it
+		bool freed = fConnection != NULL
+			&& btCoreData->free_command_ident(fConnection, fConfigIdent);
+		fConfigIdent = L2CAP_NULL_IDENT;
+		// A channel not yet accepted may hold its socket by this reference
+		// alone: dropped here, from the timer, the socket went while still
+		// its parent's ("socket still has a parent!"). The parent's teardown
+		// frees it then.
+		if (freed && !gSocketModule->has_parent(socket))
+			gSocketModule->release_socket(socket);
+	}
+
+	// tell the other side, without waiting: it may be gone. The ident leads
+	// to no endpoint, the answer is dropped and frees it.
+	if (fConnection != NULL) {
+		uint8 ident = btCoreData->allocate_command_ident(fConnection, NULL);
+		if (ident != L2CAP_NULL_IDENT
+			&& send_l2cap_disconnection_req(fConnection, ident,
+				fDestinationChannelID, fChannelID) != B_OK) {
+			btCoreData->free_command_ident(fConnection, ident);
+		}
+	}
+
+	_MarkClosed();
+	socket->error = ETIMEDOUT;
+	fCommandWait.NotifyAll();
 }
 
 
@@ -512,8 +657,27 @@ L2capEndpoint::_SendQueued()
 	if (fState != OPEN)
 		return;
 
+	bool sent = false;
+	bool noRoom = false;
 	net_buffer* buffer;
-	while (gStackModule->fifo_dequeue_buffer(&fSendQueue, MSG_DONTWAIT, 0, &buffer) >= 0) {
+	while (true) {
+		// only what the device takes: what it refused was lost
+		{
+			MutexLocker fifoLocker(fSendQueue.lock);
+			net_buffer* next
+				= (net_buffer*)list_get_first_item(&fSendQueue.buffers);
+			if (next == NULL)
+				break;
+			if (!_DeviceHasRoom(next->size + sizeof(l2cap_basic_header))) {
+				noRoom = true;
+				break;
+			}
+		}
+		if (gStackModule->fifo_dequeue_buffer(&fSendQueue, MSG_DONTWAIT, 0,
+				&buffer) < 0)
+			break;
+		sent = true;
+
 		NetBufferPrepend<l2cap_basic_header> header(buffer);
 		if (header.Status() != B_OK) {
 			ERROR("%s: header could not be prepended!\n", __func__);
@@ -527,6 +691,34 @@ L2capEndpoint::_SendQueued()
 		buffer->type = fConnection->handle;
 		btDevices->PostACL(fConnection->ndevice->index, buffer);
 	}
+
+	if (noRoom)
+		gStackModule->set_timer(&fSendTimer, 5000);
+
+	if (sent) {
+		fSendWait.NotifyAll();
+		size_t room;
+		{
+			MutexLocker fifoLocker(fSendQueue.lock);
+			room = fSendQueue.max_bytes - fSendQueue.current_bytes;
+		}
+		gSocketModule->notify(socket, B_SELECT_WRITE, room);
+	}
+}
+
+
+bool
+L2capEndpoint::_DeviceHasRoom(size_t size)
+{
+	if (fConnection == NULL || fConnection->ndevice == NULL)
+		return true;
+	bluetooth_device* device = fConnection->ndevice;
+	int32 room = device->aclRoom;
+	if (room < 0 || device->mtu == 0)
+		return true;
+	// the HCI layer cuts it in packets of the device's size
+	int32 packets = (size + device->mtu - 1) / device->mtu;
+	return packets <= room;
 }
 
 
@@ -640,6 +832,21 @@ L2capEndpoint::_HandleConnectionReq(HciConnection* connection,
 	peer->l2cap_bdaddr = connection->destination;
 
 	endpoint->fDestinationChannelID = scid;
+
+	if (psm_needs_security(psm) && !connection->encrypted) {
+		// Security mode 4: "pending" until the link is encrypted, by the
+		// device or at our request, then the final answer (_SecurityWait())
+		ERROR("l2cap: channel %d to PSM %d waits for the link to be "
+			"secured\n", endpoint->fChannelID, psm);
+		endpoint->fState = WAIT_FOR_SECURITY;
+		endpoint->fPendingIdent = ident;
+		endpoint->_StartSecurity();
+		send_l2cap_connection_rsp(connection, ident, endpoint->fChannelID,
+			scid, l2cap_connection_rsp::RESULT_PENDING,
+			l2cap_connection_rsp::STATUS_AUTHENTICATION_PENDING);
+		gStackModule->set_timer(&endpoint->fConfigTimer, 100000);
+		return;
+	}
 
 	send_l2cap_connection_rsp(connection, ident, endpoint->fChannelID, scid,
 		l2cap_connection_rsp::RESULT_SUCCESS, 0);
@@ -778,8 +985,31 @@ L2capEndpoint::_HandleConfigurationReq(uint8 ident, uint16 flags,
 		fState = CONFIGURATION;
 	}
 
-	// Process options.
-	// TODO: Validate parameters!
+	// What we cannot take is answered with what we can, and nothing of the
+	// request is used: the other side sends a new one.
+	uint16 minimumMtu = L2CAP_MTU_MINIMUM;
+	bool mtuTooSmall = mtu != NULL && *mtu < L2CAP_MTU_MINIMUM;
+	l2cap_qos bestEffort;
+	bool guaranteed = flow != NULL
+		&& flow->service_type == HCI_SERVICE_TYPE_GUARANTEED;
+	if (guaranteed) {
+		// nothing here reserves bandwidth on the link
+		bestEffort = *flow;
+		bestEffort.service_type = HCI_SERVICE_TYPE_BEST_EFFORT;
+	}
+	if (mtuTooSmall || guaranteed) {
+		net_buffer* options = make_l2cap_configuration_options(
+			mtuTooSmall ? &minimumMtu : NULL, NULL,
+			guaranteed ? &bestEffort : NULL);
+		send_l2cap_configuration_rsp(fConnection, ident, fDestinationChannelID,
+			0, l2cap_configuration_rsp::RESULT_UNACCEPTABLE_PARAMS, options);
+		if (options != NULL)
+			gBufferModule->free(options);
+		return;
+	}
+
+	// Process options: any flush timeout will do, the data is sent with the
+	// controller's automatic flushing as asked.
 	if (mtu != NULL && *mtu != fChannelConfig.outgoing_mtu)
 		fChannelConfig.outgoing_mtu = *mtu;
 	if (flush_timeout != NULL && *flush_timeout != fChannelConfig.flush_timeout)
@@ -834,22 +1064,39 @@ L2capEndpoint::_HandleConfigurationRsp(uint8 ident, uint16 scid, uint16 flags,
 		&& (flags & L2CAP_CFG_FLAG_CONTINUATION) == 0)
 		fConfigIdent = L2CAP_NULL_IDENT;
 
-	// TODO: Validate parameters!
 	if (result == l2cap_configuration_rsp::RESULT_PENDING) {
-		// We will receive another CONFIGURATION_RSP later.
+		// The final answer comes later: no resending meanwhile, the ERTX
+		// timer of the specification (at most 300 s, 60 s here) instead.
+		fConfigPending = true;
+		gStackModule->set_timer(&fConfigTimer, 60000000);
 		return;
-	} else if (result == l2cap_configuration_rsp::RESULT_UNACCEPTABLE_PARAMS) {
-		// The acceptable parameters are specified in options.
+	}
+	fConfigPending = false;
+
+	if (result == l2cap_configuration_rsp::RESULT_UNACCEPTABLE_PARAMS) {
+		// The acceptable parameters are specified in options: taken only if
+		// valid, and not forever, as both sides could insist.
+		if ((mtu != NULL && *mtu < L2CAP_MTU_MINIMUM)
+			|| fConfigRetries++ >= 3) {
+			_GiveUpConfiguration("not agreed");
+			return;
+		}
 		if (mtu != NULL && *mtu != fChannelConfig.incoming_mtu)
 			fChannelConfig.incoming_mtu = *mtu;
 		if (flush_timeout != NULL && *flush_timeout != fChannelConfig.flush_timeout)
 			fChannelConfig.flush_timeout = *flush_timeout;
 	} else if (result == l2cap_configuration_rsp::RESULT_FLOW_SPEC_REJECTED) {
+		if (fConfigRetries++ >= 3) {
+			_GiveUpConfiguration("not agreed");
+			return;
+		}
 		if (flow != NULL)
 			fChannelConfig.outgoing_flow = *flow;
 	} else if (result != l2cap_configuration_rsp::RESULT_SUCCESS) {
-		ERROR("l2cap: unhandled configuration response! (result=%d)\n",
-			result);
+		// rejected, or an option it does not know: the channel will not
+		// open, as it stood it would hang until closed
+		ERROR("l2cap: configuration response %d\n", result);
+		_GiveUpConfiguration("refused");
 		return;
 	}
 
@@ -962,6 +1209,7 @@ L2capEndpoint::_MarkClosed()
 	socket->error = ENOTCONN;
 	gSocketModule->notify(socket, B_SELECT_ERROR, ENOTCONN);
 	_WakeReaders();
+	fSendWait.NotifyAll();
 
 	if (fChannelID != 0)
 		gL2capEndpointManager.UnbindFromChannel(this);
@@ -997,4 +1245,137 @@ L2capEndpoint::LinkLost()
 
 	_MarkClosed();
 	fCommandWait.NotifyAll();
+}
+
+
+/*!	The security level of a service (security mode 4) is a policy: level 2,
+	an encrypted link, for all but SDP, which needs none, and HID, at level 1
+	as Linux has it: input devices open their channels while they pair, and
+	ask for the security they need themselves.
+*/
+bool
+psm_needs_security(uint16 psm)
+{
+	switch (psm) {
+		case L2CAP_PSM_SDP:
+		case L2CAP_PSM_HID_CTRL:
+		case L2CAP_PSM_HID_INT:
+			return false;
+		default:
+			return true;
+	}
+}
+
+
+static void
+send_hci_command(HciConnection* connection, uint16 ocf, const void* params,
+	uint8 length)
+{
+	net_buffer* buffer = gBufferModule->create(16);
+	if (buffer == NULL)
+		return;
+	struct hci_command_header header;
+	header.opcode = B_HOST_TO_LENDIAN_INT16(PACK_OPCODE(OGF_LINK_CONTROL, ocf));
+	header.clen = length;
+	if (gBufferModule->append(buffer, &header, sizeof(header)) == B_OK
+		&& gBufferModule->append(buffer, params, length) == B_OK)
+		btDevices->PostCommand(connection->Hid, buffer);
+	// the driver copied it
+	gBufferModule->free(buffer);
+}
+
+
+void
+L2capEndpoint::_StartSecurity()
+{
+	bigtime_t now = system_time();
+	// a person may have to confirm the pairing
+	fSecurityDeadline = now + 60000000;
+	// the server, or the device, usually starts at once
+	fSecurityAskAt = now + 2000000;
+}
+
+
+/*!	Where the security of the link stands; asks for it when nobody does.
+	Called with the lock held, from a thread that may send.
+*/
+L2capEndpoint::link_security
+L2capEndpoint::_LinkSecurity()
+{
+	ASSERT_LOCKED_MUTEX(&fLock);
+
+	HciConnection* connection = fConnection;
+	if (connection == NULL)
+		return LINK_NOT_SECURE;
+	// encrypted after all, by a new pairing after a refused key
+	if (connection->encrypted)
+		return LINK_SECURE;
+	if (connection->securityFailed)
+		return LINK_NOT_SECURE;
+
+	bigtime_t now = system_time();
+	if (now >= fSecurityDeadline)
+		return LINK_NOT_SECURE;
+	if (now < fSecurityAskAt || now < connection->authenticatingUntil)
+		return LINK_SECURING;
+
+	if (connection->authenticated) {
+		// authenticated without encryption, as a device may leave it; asked
+		// again once, a command can get lost while another one runs
+		if (connection->encryptionRequests < 2) {
+			connection->encryptionRequests++;
+			struct hci_cp_set_conn_encrypt command;
+			command.handle = B_HOST_TO_LENDIAN_INT16(connection->handle);
+			command.encrypt = 1;
+			send_hci_command(connection, OCF_SET_CONN_ENCRYPT, &command,
+				sizeof(command));
+		}
+	} else if (connection->securityRequests < 2) {
+		// asked again once: a command can get lost while another one runs
+		connection->securityRequests++;
+		struct hci_cp_auth_requested command;
+		command.handle = B_HOST_TO_LENDIAN_INT16(connection->handle);
+		send_hci_command(connection, OCF_AUTH_REQUESTED, &command,
+			sizeof(command));
+	}
+	fSecurityAskAt = now + 5000000;
+	return LINK_SECURING;
+}
+
+
+/*!	The timer of a channel the device opened, while it waits for the
+	security of the link: the final answer to its request, once known.
+*/
+bool
+L2capEndpoint::_SecurityWait()
+{
+	ASSERT_LOCKED_MUTEX(&fLock);
+
+	link_security security = _LinkSecurity();
+	if (security == LINK_SECURING) {
+		gStackModule->set_timer(&fConfigTimer, 100000);
+		return false;
+	}
+
+	uint8 ident = fPendingIdent;
+	fPendingIdent = L2CAP_NULL_IDENT;
+
+	if (security == LINK_NOT_SECURE) {
+		ERROR("l2cap: link not secured, channel %d refused\n", fChannelID);
+		if (fConnection != NULL) {
+			send_l2cap_connection_rsp(fConnection, ident, fChannelID,
+				fDestinationChannelID,
+				l2cap_connection_rsp::RESULT_SECURITY_BLOCK, 0);
+		}
+		_MarkClosed();
+		return true;
+	}
+
+	ERROR("l2cap: link secured, channel %d accepted\n", fChannelID);
+	fState = CONFIGURATION;
+	send_l2cap_connection_rsp(fConnection, ident, fChannelID,
+		fDestinationChannelID, l2cap_connection_rsp::RESULT_SUCCESS, 0);
+	// as for a channel accepted at once
+	gStackModule->set_timer(&fConfigTimer, 200000);
+	return false;
 }
