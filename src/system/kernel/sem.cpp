@@ -767,9 +767,12 @@ switch_sem_etc(sem_id semToBeReleased, sem_id id, int32 count,
 		return B_NOT_ALLOWED;
 	}
 
-	// The count must not overflow (it can be negative with waiting threads).
-	if (sSems[slot].u.used.count < 0
-		&& count > INT32_MAX + sSems[slot].u.used.count) {
+	// What the waiting threads want, net_count - count, must stay in range,
+	// and B_RELEASE_ALL adds it to net_count when it wakes them, so that sum
+	// must fit, too.
+	if ((int64)sSems[slot].u.used.net_count
+			+ (sSems[slot].u.used.net_count - sSems[slot].u.used.count)
+			+ count > INT32_MAX) {
 		return B_BAD_VALUE;
 	}
 
@@ -911,6 +914,14 @@ release_sem_etc(sem_id id, int32 count, uint32 flags)
 		return B_NOT_ALLOWED;
 	}
 
+	// Neither counter may overflow: net_count >= count and net_count >= 0,
+	// so bounding net_count + count covers both. Check before changing
+	// anything.
+	if ((flags & B_RELEASE_ALL) == 0
+		&& count > INT32_MAX - sSems[slot].u.used.net_count) {
+		return B_BAD_VALUE;
+	}
+
 	KTRACE("release_sem_etc(sem: %ld, count: %ld, flags: 0x%lx)", id, count,
 		flags);
 
@@ -934,10 +945,6 @@ release_sem_etc(sem_id id, int32 count, uint32 flags)
 		// Don't release more than necessary -- there might be interrupted/
 		// timed out threads in the queue.
 		flags |= B_RELEASE_IF_WAITING_ONLY;
-	} else if (sSems[slot].u.used.count > 0
-		&& count > INT32_MAX - sSems[slot].u.used.count) {
-		// the count would overflow
-		return B_BAD_VALUE;
 	}
 
 	// Grab the scheduler lock, so thread_is_blocked() is reliable (due to
