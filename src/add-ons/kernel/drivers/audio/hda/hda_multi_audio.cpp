@@ -587,8 +587,7 @@ hda_create_record_gain_control(hda_multi* multi, uint32* index, int32 parent,
 	its active input towards the pin and uses the first two amplifiers on the
 	way, for example a capture selector's input amplifier ("Input") and the
 	output amplifier of the mux before it, which works as a mic boost
-	("Boost"). Then adds a "Source" menu for the first selector or mixer on
-	that path that has at least two pins to choose from.
+	("Boost").
 */
 static void
 hda_create_record_path_controls(hda_multi* multi, uint32* index,
@@ -618,13 +617,27 @@ hda_create_record_path_controls(hda_multi* multi, uint32* index,
 		widget = hda_audio_group_get_widget(audioGroup,
 			widget->inputs[connection]);
 	}
+}
 
-	// The source menu belongs to the first selector or mixer on the path
-	// that can choose between pins, which need not be the widget right in
-	// front of the converter.
-	widget = &converter;
+
+/*!	Publishes a "Source" menu for an ADC without an input amplifier, on the
+	first selector or mixer on its record path that can choose between at
+	least two pins, which need not be the widget right in front of the ADC.
+	The search stops at a widget that also feeds an output: choosing a source
+	there would change playback, and for a mixer set_mix() would mute every
+	other input, the DAC's too.
+*/
+static void
+hda_create_record_source_control(hda_multi* multi, uint32* index,
+	int32 parent, hda_widget& converter)
+{
+	hda_audio_group* audioGroup = multi->group;
+	hda_widget* widget = &converter;
+
+	// The bound also protects against loops in the connection lists.
 	for (uint32 depth = 0; widget != NULL && depth < 8; depth++) {
-		if (widget->type == WT_PIN_COMPLEX)
+		if (widget->type == WT_PIN_COMPLEX
+			|| (widget->flags & WIDGET_FLAG_OUTPUT_PATH) != 0)
 			break;
 		if (widget->type == WT_AUDIO_SELECTOR
 			|| widget->type == WT_AUDIO_MIXER) {
@@ -768,6 +781,18 @@ hda_create_controls_list(hda_multi* multi)
 			continue;
 		TRACE("  create mixer nid %" B_PRIu32 "\n", mixer->node_id);
 		hda_create_mux_control(multi, &index, parent2, *mixer);
+	}
+
+	// The source menus come last: multi_audio saves mixer values by control
+	// id, and the ids of the controls above must not move.
+	for (uint32 i = 0; i < audioGroup->widget_count; i++) {
+		hda_widget& widget = audioGroup->widgets[i];
+
+		if (widget.type == WT_AUDIO_INPUT
+			&& AMP_CAP_NUM_STEPS(widget.capabilities.input_amplifier) < 1
+			&& (widget.flags & WIDGET_FLAG_INPUT_PATH) != 0) {
+			hda_create_record_source_control(multi, &index, parent, widget);
+		}
 	}
 
 	multi->control_count = index;
