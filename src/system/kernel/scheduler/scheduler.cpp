@@ -24,6 +24,7 @@
 #include <kscheduler.h>
 #include <listeners.h>
 #include <load_tracking.h>
+#include <safemode.h>
 #include <scheduler_defs.h>
 #include <smp.h>
 #include <timer.h>
@@ -51,6 +52,7 @@ scheduler_mode_operations* gCurrentMode;
 
 bool gSingleCore;
 bool gTrackCoreLoad;
+bool gBurstScheduling;
 bool gTrackCPULoad;
 
 }	// namespace Scheduler
@@ -780,6 +782,12 @@ scheduler_init()
 	if (result != B_OK)
 		panic("scheduler_init: failed to initialize scheduler\n");
 
+	// "scheduler_burst false" in the kernel settings brings back the old
+	// penalty, one priority level per used-up quantum, cancelled by sleeping
+	gBurstScheduling = get_safemode_boolean("scheduler_burst", true);
+	dprintf("scheduler: burst-based priority penalty %s\n",
+		gBurstScheduling ? "on" : "off");
+
 	scheduler_set_operation_mode(SCHEDULER_MODE_LOW_LATENCY);
 
 	init_debug_commands();
@@ -791,6 +799,21 @@ scheduler_init()
 		"Analyzes scheduler tracing information for a given thread.\n"
 		"  <thread>  - ID of the thread.\n", 0);
 #endif
+}
+
+
+/*!	Folds an exiting thread's CPU bursts into the average its creator passes
+	on to the threads and teams it starts later (ThreadData::Init()).
+*/
+void
+scheduler_on_thread_exit(Thread* thread, Team* creator)
+{
+	if (!gBurstScheduling || creator == NULL)
+		return;
+
+	bigtime_t burst = thread->scheduler_data->BurstForInheritance();
+	int64 average = atomic_get64(&creator->scheduler_child_burst);
+	atomic_set64(&creator->scheduler_child_burst, (average * 3 + burst) / 4);
 }
 
 
