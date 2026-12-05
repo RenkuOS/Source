@@ -93,8 +93,11 @@ WindowShape::SetTo(const std::vector<Decorator::ShapeRect>& shape,
 	BRegion covered;
 	for (size_t i = 0; i < shape.size(); i++) {
 		BRegion opaque(shape[i].rect);
+		// Compare with the whole pixels the region covers, as the corners
+		// were snapped to them above.
+		const BRect bounds = opaque.Frame();
 		for (size_t k = 0; k < fCorners.size(); k++) {
-			if (shape[i].rect.Contains(fCorners[k].frame))
+			if (bounds.Contains(fCorners[k].frame))
 				opaque.Exclude(fCorners[k].frame);
 		}
 		covered.Include(&opaque);

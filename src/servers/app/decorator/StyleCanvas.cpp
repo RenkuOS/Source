@@ -222,8 +222,11 @@ private:
 		decor_rect destination)
 	{
 		DrawingEngine* engine = _Self(canvas)->_Engine();
+		// ServerBitmap::BitsLength() is an int32, so the bitmap's size in
+		// bytes (4 per pixel) must fit in one, too
 		if (engine == NULL || bits == NULL || width <= 0 || height <= 0
-			|| width > 32768 || bytesPerRow < width * 4)
+			|| width > 32768 || height > 32768 || bytesPerRow < width * 4
+			|| (int64)width * height > 0x1fffffff)
 			return;
 
 		BReference<UtilityBitmap> bitmap(new(std::nothrow) UtilityBitmap(
