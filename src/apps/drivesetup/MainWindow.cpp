@@ -2567,8 +2567,9 @@ MainWindow::_Resize(BDiskDevice* disk, partition_id selectedPartition)
 	BPath path;
 	if (name.IsEmpty() && partition->GetPath(&path) == B_OK)
 		name = path.Path();
-	BString text(B_TRANSLATE("Resize the partition \"%name%\" from "
-		"%oldSize% to %newSize%?\n\n"
+	// the sizes on their own line, so that they are never wrapped
+	BString text(B_TRANSLATE("Resize the partition \"%name%\"\n"
+		"from %oldSize% to %newSize%?\n\n"
 		"Resizing changes the partition and its file system on the disk. If "
 		"it is interrupted, data on the partition can be lost. Make sure you "
 		"have a backup before you continue."));
