@@ -307,6 +307,8 @@ notify_sem_select_events(struct sem_entry* sem, uint16 events)
 static void
 fill_sem_info(struct sem_entry* sem, sem_info* info, size_t size)
 {
+	// clear the bytes after the name, the info is copied to userland
+	memset(info, 0, sizeof(sem_info));
 	info->sem = sem->id;
 	info->team = sem->u.used.owner;
 	strlcpy(info->name, sem->u.used.name, sizeof(info->name));
@@ -771,6 +773,15 @@ switch_sem_etc(sem_id semToBeReleased, sem_id id, int32 count,
 		return B_NOT_ALLOWED;
 	}
 
+	// What the waiting threads want, net_count - count, must stay in range,
+	// and B_RELEASE_ALL adds it to net_count when it wakes them, so that sum
+	// must fit, too.
+	if ((int64)sSems[slot].u.used.net_count
+			+ (sSems[slot].u.used.net_count - sSems[slot].u.used.count)
+			+ count > INT32_MAX) {
+		return B_BAD_VALUE;
+	}
+
 	if (sSems[slot].u.used.count - count < 0) {
 		if ((flags & B_RELATIVE_TIMEOUT) != 0 && timeout <= 0) {
 			// immediate timeout
@@ -907,6 +918,14 @@ release_sem_etc(sem_id id, int32 count, uint32 flags)
 		dprintf("thread %" B_PRId32 " tried to release kernel semaphore.\n",
 			thread_get_current_thread_id());
 		return B_NOT_ALLOWED;
+	}
+
+	// Neither counter may overflow: net_count >= count and net_count >= 0,
+	// so bounding net_count + count covers both. Check before changing
+	// anything.
+	if ((flags & B_RELEASE_ALL) == 0
+		&& count > INT32_MAX - sSems[slot].u.used.net_count) {
+		return B_BAD_VALUE;
 	}
 
 	KTRACE("release_sem_etc(sem: %ld, count: %ld, flags: 0x%lx)", id, count,
@@ -1092,8 +1111,12 @@ _get_next_sem_info(team_id teamID, int32 *_cookie, struct sem_info *info,
 }
 
 
-status_t
-set_sem_owner(sem_id id, team_id newTeamID)
+/*!	Gives the semaphore to another team. With \a checkPermission, a caller
+	that isn't root may only give away semaphores of its own team, and not to
+	the kernel, which never frees them.
+*/
+static status_t
+set_sem_owner_etc(sem_id id, team_id newTeamID, bool checkPermission)
 {
 	if (sSemsActive == false)
 		return B_NO_MORE_SEMS;
@@ -1110,6 +1133,11 @@ set_sem_owner(sem_id id, team_id newTeamID)
 		return B_BAD_TEAM_ID;
 	BReference<Team> newTeamReference(newTeam, true);
 
+	bool restricted = checkPermission && geteuid() != 0;
+	team_id currentTeam = team_get_current_team_id();
+	if (restricted && newTeam->id == team_get_kernel_team_id())
+		return B_NOT_ALLOWED;
+
 	InterruptsSpinLocker semListLocker(sSemsSpinlock);
 	SpinLocker semLocker(sSems[slot].lock);
 
@@ -1118,11 +1146,21 @@ set_sem_owner(sem_id id, team_id newTeamID)
 		return B_BAD_SEM_ID;
 	}
 
+	if (restricted && sSems[slot].u.used.owner != currentTeam)
+		return B_NOT_ALLOWED;
+
 	list_remove_link(&sSems[slot].u.used.team_link);
 	list_add_item(&newTeam->sem_list, &sSems[slot].u.used.team_link);
 
 	sSems[slot].u.used.owner = newTeam->id;
 	return B_OK;
+}
+
+
+status_t
+set_sem_owner(sem_id id, team_id newTeamID)
+{
+	return set_sem_owner_etc(id, newTeamID, false);
 }
 
 
@@ -1295,5 +1333,5 @@ _user_get_next_sem_info(team_id team, int32 *userCookie, struct sem_info *userIn
 status_t
 _user_set_sem_owner(sem_id id, team_id team)
 {
-	return set_sem_owner(id, team);
+	return set_sem_owner_etc(id, team, true);
 }
