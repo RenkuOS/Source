@@ -2083,23 +2083,8 @@ exec_team_args(struct team_arg* teamArgs)
 	atomic_or(&team->flags, TEAM_FLAG_EXEC_DONE);
 
 	// Update user/group according to the executable's set-user/group-id
-	// permission.
-	team->Lock();
-	uid_t oldEffectiveUID = team->effective_uid;
-	gid_t oldEffectiveGID = team->effective_gid;
-	team->Unlock();
-
-	update_set_id_user_and_group(team, path);
-
-	// A debugger installed before the exec must not keep control over a team
-	// that has just changed its effective user or group ID.
-	team->Lock();
-	bool idsChanged = team->effective_uid != oldEffectiveUID
-		|| team->effective_gid != oldEffectiveGID;
-	team->Unlock();
-
-	if (idsChanged)
-		user_debug_remove_debugger_for_exec();
+	// permission, unless the team is being debugged.
+	user_debug_update_set_id_for_exec(path);
 
 	user_debug_team_exec();
 

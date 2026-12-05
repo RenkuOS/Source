@@ -29,6 +29,7 @@
 #include <thread.h>
 #include <thread_types.h>
 #include <user_debugger.h>
+#include <usergroup.h>
 #include <vm/vm.h>
 #include <vm/vm_types.h>
 
@@ -511,44 +512,29 @@ user_debug_finish_after_exec()
 }
 
 
-/*!	Removes the debugger of the current team, if one is installed.
-	Called by exec when the new image raises the team's effective user or
-	group ID, so that the old debugger cannot keep control of the more
-	privileged team. Must not be called by the nub thread itself.
+/*!	Applies the set-user/group-id bits of the executable \a path to the
+	exec'ing current team, unless a debugger is installed: then the bits are
+	ignored and the program runs with the IDs it had, as on other systems, so
+	that the debugger does not gain control over a more privileged team.
+	Holding the debugger change condition while deciding keeps a debugger
+	from being installed in between: install_team_debugger() checks the IDs
+	again once it holds the condition.
 */
 void
-user_debug_remove_debugger_for_exec()
+user_debug_update_set_id_for_exec(const char* path)
 {
 	Team* team = thread_get_current_thread()->team;
-	if ((atomic_get(&team->debug_info.flags)
-			& B_TEAM_DEBUG_DEBUGGER_INSTALLED) == 0) {
-		return;
-	}
 
 	ConditionVariable debugChangeCondition;
 	debugChangeCondition.Init(team, "debug change condition");
 	prepare_debugger_change(team, debugChangeCondition);
 
-	InterruptsSpinLocker debugInfoLocker(team->debug_info.lock);
-
-	thread_id nubThread = -1;
-	port_id nubPort = -1;
-	if ((team->debug_info.flags & B_TEAM_DEBUG_DEBUGGER_INSTALLED) != 0) {
-		nubThread = team->debug_info.nub_thread;
-		nubPort = team->debug_info.nub_port;
-	}
-
-	debugInfoLocker.Unlock();
-
-	// Deleting the nub port makes the nub thread terminate and remove the
-	// debugger, as in _user_remove_team_debugger().
-	if (nubPort >= 0)
-		delete_port(nubPort);
+	bool debugged = (atomic_get(&team->debug_info.flags)
+		& B_TEAM_DEBUG_DEBUGGER_INSTALLED) != 0;
+	if (!debugged)
+		update_set_id_user_and_group(team, path);
 
 	finish_debugger_change(team);
-
-	if (nubThread >= 0)
-		wait_for_thread(nubThread, NULL);
 }
 
 
@@ -2741,7 +2727,8 @@ install_team_debugger_init_debug_infos(Team *team, team_id debuggerTeam,
 
 static port_id
 install_team_debugger(team_id teamID, port_id debuggerPort,
-	thread_id causingThread, bool useDefault, bool dontReplace)
+	thread_id causingThread, bool useDefault, bool dontReplace,
+	bool checkPermission = false)
 {
 	TRACE(("install_team_debugger(team: %" B_PRId32 ", port: %" B_PRId32 ", "
 		"default: %d, dontReplace: %d)\n", teamID, debuggerPort, useDefault,
@@ -2771,6 +2758,8 @@ install_team_debugger(team_id teamID, port_id debuggerPort,
 		return B_NOT_ALLOWED;
 	}
 
+	uid_t callerUID = checkPermission ? geteuid() : 0;
+
 	// get the team
 	Team* team;
 	ConditionVariable debugChangeCondition;
@@ -2778,6 +2767,19 @@ install_team_debugger(team_id teamID, port_id debuggerPort,
 	error = prepare_debugger_change(teamID, debugChangeCondition, team);
 	if (error != B_OK)
 		return error;
+
+	if (checkPermission && callerUID != 0) {
+		// Check again now that we hold the debugger change condition: a
+		// set-id exec may have raised the team's IDs since the caller checked
+		// them. The exec decides under the same condition (see
+		// user_debug_update_set_id_for_exec()).
+		TeamLocker teamLocker(team);
+		if (team->effective_uid != callerUID) {
+			teamLocker.Unlock();
+			finish_debugger_change(team);
+			return B_PERMISSION_DENIED;
+		}
+	}
 
 	// check, if a debugger is already installed
 
@@ -3089,7 +3091,8 @@ _user_install_team_debugger(team_id teamID, port_id debuggerPort)
 	if (geteuid() != 0 && team_geteuid(teamID) != geteuid())
 		return B_PERMISSION_DENIED;
 
-	return install_team_debugger(teamID, debuggerPort, -1, false, false);
+	return install_team_debugger(teamID, debuggerPort, -1, false, false,
+		true);
 }
 
 
