@@ -323,10 +323,13 @@ receive_csw_interrupt(disk_device *device,
 	if (result != B_OK) {
 		TRACE_ALWAYS("waiting for the status interrupt failed: %s\n",
 			strerror(result));
-		// Cancel the transfer and collect the release that the callback
-		// does on cancel, so the semaphore count stays in sync.
+		// Cancel the transfers and collect the releases that the callback
+		// does for each of them, so the semaphore count stays in sync.
+		// Several interrupt transfers are usually queued.
 		gUSBModule->cancel_queued_transfers(device->interrupt);
-		acquire_sem_etc(device->interruptLock, 1, B_RELATIVE_TIMEOUT, 0);
+		while (acquire_sem_etc(device->interruptLock, 1, B_RELATIVE_TIMEOUT, 0)
+				== B_OK) {
+		}
 		return result;
 	}
 
@@ -972,11 +975,18 @@ usb_disk_reset_capacity(device_lun *lun)
 
 
 /*!	Returns whether the block size reported by the device is one we can
-	work with: a power of two between 512 bytes and 64 KiB.
+	work with: a power of two between 512 bytes and 64 KiB. Some optical
+	drives report 0, 2340 or 2352 for audio CDs; like Linux, these are
+	taken as 2048 for CD units, so that the disc stays usable.
 */
 static bool
-usb_disk_is_valid_block_size(uint32 blockSize)
+usb_disk_check_block_size(device_lun *lun, uint32 &blockSize)
 {
+	if (lun->device_type == B_CD
+		&& (blockSize == 0 || blockSize == 2340 || blockSize == 2352)) {
+		blockSize = 2048;
+	}
+
 	return blockSize >= 512 && blockSize <= 64 * 1024
 		&& (blockSize & (blockSize - 1)) == 0;
 }
@@ -1029,7 +1039,7 @@ usb_disk_update_capacity_16(device_lun *lun)
 	}
 
 	uint32 blockSize = B_BENDIAN_TO_HOST_INT32(parameter.logical_block_length);
-	if (!usb_disk_is_valid_block_size(blockSize)) {
+	if (!usb_disk_check_block_size(lun, blockSize)) {
 		TRACE_ALWAYS("device reported invalid block size %" B_PRIu32 "\n",
 			blockSize);
 		lun->media_present = false;
@@ -1099,7 +1109,7 @@ usb_disk_update_capacity(device_lun *lun)
 	uint32 blockSize = B_BENDIAN_TO_HOST_INT32(parameter.logical_block_length);
 	uint32 lastBlock
 		= B_BENDIAN_TO_HOST_INT32(parameter.last_logical_block_address);
-	if (lastBlock != UINT32_MAX && !usb_disk_is_valid_block_size(blockSize)) {
+	if (lastBlock != UINT32_MAX && !usb_disk_check_block_size(lun, blockSize)) {
 		// (a last block of UINT32_MAX means READ CAPACITY 16 is needed,
 		// and that will check the block size it reports)
 		TRACE_ALWAYS("device reported invalid block size %" B_PRIu32 "\n",
