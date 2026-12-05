@@ -303,8 +303,16 @@ l2cap_handle_info_req(HciConnection* conn, uint8 ident, net_buffer* buffer)
 	uint8 replyCode = 0;
 	switch (type) {
 		case l2cap_information_req::TYPE_CONNECTIONLESS_MTU:
+		case l2cap_information_req::TYPE_EXTENDED_FEATURES:
 			reply = make_l2cap_information_rsp(replyCode, type,
 				l2cap_information_rsp::RESULT_SUCCESS, L2CAP_MTU_DEFAULT);
+			break;
+
+		case l2cap_information_req::TYPE_FIXED_CHANNELS:
+			// none, as the extended features tell: not supported is the
+			// answer the specification expects
+			reply = make_l2cap_information_rsp(replyCode, type,
+				l2cap_information_rsp::RESULT_NOT_SUPPORTED, 0);
 			break;
 
 	    default:
