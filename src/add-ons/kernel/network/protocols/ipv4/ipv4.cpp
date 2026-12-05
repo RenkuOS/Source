@@ -56,6 +56,8 @@
 	// discard fragment after 60 seconds
 #define MAX_FRAGMENT_PACKETS	512
 	// packets being reassembled at the same time
+#define MAX_FRAGMENTS_PER_PACKET	64
+	// fragments kept for one reassembly context
 
 
 typedef DoublyLinkedList<struct net_buffer,
@@ -86,6 +88,8 @@ public:
 
 			const ipv4_packet_key& Key() const { return fKey; }
 			FragmentPacket*&	HashTableLink() { return fNext; }
+			bigtime_t			LastFragmentTime() const
+									{ return fLastFragmentTime; }
 
 	static	void				StaleTimer(struct net_timer* timer, void* data);
 	static	void				DeleteRemoved(FragmentPacket* packet);
@@ -97,6 +101,8 @@ private:
 			bool				fReceivedLastFragment;
 			int32				fBytesLeft;
 			FragmentList		fFragments;
+			uint32				fFragmentCount;
+			bigtime_t			fLastFragmentTime;
 			net_timer			fTimer;
 };
 
@@ -249,7 +255,9 @@ FragmentPacket::FragmentPacket(const ipv4_packet_key& key)
 	fKey(key),
 	fIndex(0),
 	fReceivedLastFragment(false),
-	fBytesLeft(IP_MAXPACKET)
+	fBytesLeft(IP_MAXPACKET),
+	fFragmentCount(0),
+	fLastFragmentTime(system_time())
 {
 	gStackModule->init_timer(&fTimer, FragmentPacket::StaleTimer, this);
 }
@@ -274,10 +282,12 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 {
 	// restart the timer
 	gStackModule->set_timer(&fTimer, FRAGMENT_TIMEOUT);
+	fLastFragmentTime = system_time();
 
 	if (start >= end) {
-		// invalid fragment
-		return B_BAD_DATA;
+		// Invalid fragment; consume it rather than leaking the buffer.
+		gBufferModule->free(buffer);
+		return B_OK;
 	}
 
 	// Search for a position in the list to insert the fragment
@@ -319,6 +329,12 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 		TRACE("    remove trailer %d bytes", end - next->fragment.start);
 		gBufferModule->remove_trailer(buffer, end - next->fragment.start);
 		end = next->fragment.start;
+	}
+
+	if (start >= end) {
+		// The overlapping parts already contain this fragment's data.
+		gBufferModule->free(buffer);
+		return B_OK;
 	}
 
 	// Now try if we can already merge the fragments together
@@ -384,11 +400,19 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 
 	// We couldn't merge the fragments, so we need to add it as is
 
+	if (fFragmentCount >= MAX_FRAGMENTS_PER_PACKET) {
+		// Do not let one reassembly context grow without bound. The
+		// context remains bounded and is still subject to its normal timeout.
+		gBufferModule->free(buffer);
+		return B_OK;
+	}
+
 	TRACE("    new fragment: %p, bytes %d-%d", buffer, start, end);
 
 	buffer->fragment.start = start;
 	buffer->fragment.end = end;
 	fFragments.InsertBefore(next, buffer);
+	fFragmentCount++;
 
 	// update length of the hole, if any
 	fBytesLeft -= end - start;
@@ -549,6 +573,27 @@ dump_ipv4_multicast(int argc, char** argv)
 }
 
 
+static void
+evict_oldest_fragment_packet()
+{
+	FragmentTable::Iterator iterator = sFragmentHash.GetIterator();
+	FragmentPacket* oldest = NULL;
+	FragmentPacket* packet;
+	while ((packet = iterator.Next()) != NULL) {
+		if (oldest == NULL
+			|| packet->LastFragmentTime() < oldest->LastFragmentTime()) {
+			oldest = packet;
+		}
+	}
+
+	if (oldest == NULL)
+		return;
+
+	sFragmentHash.Remove(oldest);
+	FragmentPacket::DeleteRemoved(oldest);
+}
+
+
 /*!	Attempts to re-assemble fragmented packets.
 	\return B_OK if everything went well; if it could reassemble the packet, \a _buffer
 		will point to its buffer, otherwise, it will be \c NULL.
@@ -572,7 +617,7 @@ reassemble_fragments(const ipv4_header &header, net_buffer** _buffer)
 	FragmentPacket* packet = sFragmentHash.Lookup(key);
 	if (packet == NULL) {
 		if (sFragmentHash.CountElements() >= MAX_FRAGMENT_PACKETS)
-			return B_NO_MEMORY;
+			evict_oldest_fragment_packet();
 
 		// New fragment packet
 		packet = new (std::nothrow) FragmentPacket(key);
@@ -1786,7 +1831,8 @@ ipv4_receive_data(net_buffer* buffer)
 	uint16 packetLength = header.TotalLength();
 	headerLength = header.HeaderLength();
 	if (packetLength > buffer->size
-		|| headerLength < sizeof(ipv4_header))
+		|| headerLength < sizeof(ipv4_header)
+		|| packetLength < headerLength)
 		return B_BAD_DATA;
 
 	if ((buffer->buffer_flags & NET_BUFFER_L3_CHECKSUM_VALID) == 0) {
