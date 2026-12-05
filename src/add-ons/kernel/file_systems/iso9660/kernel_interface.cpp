@@ -110,7 +110,7 @@ fs_scan_partition(int fd, partition_data* partition, void* _cookie)
 {
 	iso9660_info* info = (iso9660_info*)_cookie;
 
-	if (info->logical_block_size == 0
+	if (info->logical_block_size < 512
 		|| (info->logical_block_size & (info->logical_block_size - 1)) != 0
 		|| info->max_blocks <= 0)
 		return B_BAD_DATA;

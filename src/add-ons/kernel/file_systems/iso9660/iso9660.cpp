@@ -312,6 +312,8 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 	uint16 slNameSize = 0;
 	uint8 length = 0;
 	bool done = false;
+	bool useAltName = false;
+	status_t result = B_OK;
 
 	TRACE(("RR: Start of extensions at %p\n", buffer));
 
@@ -322,8 +324,10 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 		length = *(uint8*)(buffer + 2);
 		if (length == 0)
 			break;
-		if (length < 4 || buffer + length > end)
-			return B_BAD_DATA;
+		if (length < 4 || buffer + length > end) {
+			result = B_BAD_DATA;
+			goto out;
+		}
 
 		switch (((int)buffer[0] << 8) + buffer[1]) {
 			// Stat structure stuff
@@ -331,8 +335,10 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 			{
 				uint8 bytePos = 3;
 				TRACE(("RR: found PX, length %u\n", length));
-				if (length < 36)
-					return B_BAD_DATA;
+				if (length < 36) {
+					result = B_BAD_DATA;
+					goto out;
+				}
 				node->attr.pxVer = *(uint8*)(buffer + bytePos++);
 
 				// st_mode
@@ -385,8 +391,10 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 				TRACE(("Buffer is at %p\n", buffer));
 				TRACE(("Current length is %u\n", slNameSize));
 				//kernel_debugger("");
-				if (length < 5)
-					return B_BAD_DATA;
+				if (length < 5) {
+					result = B_BAD_DATA;
+					goto out;
+				}
 				node->attr.slVer = *(uint8*)(buffer + bytePos++);
 #if TRACE_ISO9660
 				uint8 slFlags = *(uint8*)(buffer + bytePos++);
@@ -396,12 +404,16 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 				++bytePos;
 #endif
 				while (!slDone && bytePos < length) {
-					if (bytePos + 2 > length)
-						return B_BAD_DATA;
+					if (bytePos + 2 > length) {
+						result = B_BAD_DATA;
+						goto out;
+					}
 					uint8 compFlag = *(uint8*)(buffer + bytePos++);
 					uint8 compLen = *(uint8*)(buffer + bytePos++);
-					if (bytePos + compLen > length)
-						return B_BAD_DATA;
+					if (bytePos + compLen > length) {
+						result = B_BAD_DATA;
+						goto out;
+					}
 
 					if (slName == NULL)
 						useSeparator = false;
@@ -422,8 +434,8 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 							newSlName = (char*)realloc(slName,
 								slNameSize + 1);
 							if (newSlName == NULL) {
-								free(slName);
-								return B_NO_MEMORY;
+								result = B_NO_MEMORY;
+								goto out;
 							}
 							slName = newSlName;
 
@@ -446,8 +458,8 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 							newSlName = (char*)realloc(slName,
 								slNameSize + 1);
 							if (newSlName == NULL) {
-								free(slName);
-								return B_NO_MEMORY;
+								result = B_NO_MEMORY;
+								goto out;
 							}
 							slName = newSlName;
 
@@ -460,8 +472,8 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 							newSlName = (char*)realloc(slName,
 								slNameSize + 1);
 							if (newSlName == NULL) {
-								free(slName);
-								return B_NO_MEMORY;
+								result = B_NO_MEMORY;
+								goto out;
 							}
 							slName = newSlName;
 
@@ -475,8 +487,8 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 							newSlName = (char*)realloc(slName,
 								slNameSize + 1);
 							if (newSlName == NULL) {
-								free(slName);
-								return B_NO_MEMORY;
+								result = B_NO_MEMORY;
+								goto out;
 							}
 							slName = newSlName;
 							memcpy(slName + addPos, "/", 1);
@@ -496,7 +508,6 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 					bytePos += compLen;
 					TRACE(("Current sl name is \'%s\'\n", slName));
 				}
-				node->attr.slName = slName;
 				TRACE(("InitNode = symlink name is \'%s\'\n", slName));
 				break;
 			}
@@ -508,13 +519,15 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 				uint8 flags = 0;
 				uint16 oldEnd = altNameSize;
 
-				if (length < 5)
-					return B_BAD_DATA;
+				if (length < 5) {
+					result = B_BAD_DATA;
+					goto out;
+				}
 				altNameSize += length - 5;
 				char* newAltName = (char*)realloc(altName, altNameSize + 1);
 				if (newAltName == NULL) {
-					free(altName);
-					return B_NO_MEMORY;
+					result = B_NO_MEMORY;
+					goto out;
 				}
 				altName = newAltName;
 
@@ -531,15 +544,9 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 				altName[altNameSize] = '\0';
 				TRACE(("RR: alt name is %s\n", altName));
 
-				// If the name is not continued in another record, update
-				// the record name.
-				if (!(flags & NM_CONTINUE)) {
-					// Get rid of the ISO name, replace with RR name.
-					if (node->name != NULL)
-						free(node->name);
-					node->name = altName;
-					node->name_length = altNameSize;
-				}
+				// If the name is not continued in another record, it replaces
+				// the ISO name when parsing completes successfully.
+				useAltName = !(flags & NM_CONTINUE);
 				break;
 			}
 
@@ -549,8 +556,10 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 				TRACE(("RR: found CL, length %u\n", length));
 				// Reinitialize the node with the information at the
 				// "." entry of the pointed to directory data
-				if (length < 12)
-					return B_BAD_DATA;
+				if (length < 12) {
+					result = B_BAD_DATA;
+					goto out;
+				}
 				node->startLBN[LSB_DATA] = *(uint32*)(buffer+4);
 				node->startLBN[MSB_DATA] = *(uint32*)(buffer+8);
 
@@ -572,8 +581,10 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 			case 'RE':
 				// Relocated directory, we should skip.
 				TRACE(("RR: found RE, length %u\n", length));
-				if (!relocated)
-					return B_UNSUPPORTED;
+				if (!relocated) {
+					result = B_UNSUPPORTED;
+					goto out;
+				}
 				break;
 
 			case 'TF':
@@ -587,7 +598,8 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 			case 'SF':
 				TRACE(("RR: found SF, sparse files not supported!\n"));
 				// TODO: support sparse files
-				return B_UNSUPPORTED;
+				result = B_UNSUPPORTED;
+				goto out;
 
 			default:
 				if (buffer[0] == '\0') {
@@ -599,6 +611,23 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 		}
 	}
 
+out:
+	if (result != B_OK) {
+		free(altName);
+		free(slName);
+		return result;
+	}
+
+	if (useAltName) {
+		if (node->name != NULL)
+			free(node->name);
+		node->name = altName;
+		node->name_length = altNameSize;
+	} else
+		free(altName);
+
+	free(node->attr.slName);
+	node->attr.slName = slName;
 	return B_OK;
 }
 
@@ -691,7 +720,7 @@ ISOMount(const char *path, uint32 flags, iso9660_volume **_newVolume,
 				TRACE(("ISO9660: volume->blockSize = %d\n", volume->logicalBlkSize[FS_DATA_FORMAT]));
 
 				uint16 logicalBlockSize = volume->logicalBlkSize[FS_DATA_FORMAT];
-				if (logicalBlockSize == 0
+				if (logicalBlockSize < 512
 					|| (logicalBlockSize & (logicalBlockSize - 1)) != 0) {
 					isISO = false;
 					break;
@@ -748,6 +777,8 @@ ISOMount(const char *path, uint32 flags, iso9660_volume **_newVolume,
 		// It isn't an ISO disk.
 		close(volume->fdOfSession);
 		close(volume->fd);
+		free(volume->rootDirRec.name);
+		free(volume->rootDirRec.attr.slName);
 		free(volume);
 
 		TRACE(("ISOMount: Not an ISO9660 volume!\n"));
@@ -805,6 +836,7 @@ ISOReadDirEnt(iso9660_volume *volume, dircookie *cookie, struct dirent *dirent,
 			if (cookie->pos + recordLength
 					> volume->logicalBlkSize[FS_DATA_FORMAT]) {
 				result = B_BAD_DATA;
+				block_cache_put(volume->fBlockCache, cacheBlock);
 				break;
 			}
 
@@ -814,8 +846,10 @@ ISOReadDirEnt(iso9660_volume *volume, dircookie *cookie, struct dirent *dirent,
 				&bytesRead);
 
 			// if we hit an entry that we don't support, we just skip it
-			if (result != B_OK && result != B_UNSUPPORTED)
+			if (result != B_OK && result != B_UNSUPPORTED) {
+				block_cache_put(volume->fBlockCache, cacheBlock);
 				break;
+			}
 
 			if (result == B_OK && (node.flags & ISO_IS_ASSOCIATED_FILE) == 0) {
 				size_t nameBufferSize = bufferSize - offsetof(struct dirent, d_name);
@@ -890,8 +924,10 @@ InitNode(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 		node->name = NULL;
 		node->attr.slName = NULL;
 		memset(node->attr.stat, 0, sizeof(node->attr.stat));
-	} else
+	} else {
 		free(node->attr.slName);
+		node->attr.slName = NULL;
+	}
 
 	node->extAttrRecLen = *(uint8*)buffer++;
 	TRACE(("InitNode - ext attr length is %d\n", (int)node->extAttrRecLen));
