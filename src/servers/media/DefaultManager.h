@@ -42,9 +42,11 @@ public:
 									int32 *input_id, node_type type);
 			status_t			Rescan();
 
-			// A physical node's device went away or came back.
+			// A physical node's device went away or came back. A device
+			// that is plugged in (for the first time or again) becomes the
+			// default output if it has one.
 			void				DevicePresenceChanged(media_node_id node,
-									bool present);
+									bool present, bool pluggedIn);
 
 			void				Dump();
 
@@ -73,7 +75,7 @@ private:
 			bool				_IsAbsent(media_node_id node) const;
 			void				_SetAbsent(media_node_id node, bool absent);
 			void				_HandlePresence(media_node_id node,
-									bool present);
+									bool present, bool pluggedIn);
 
 private:
 			volatile bool 		fMixerConnected;
@@ -112,10 +114,20 @@ private:
 			volatile media_node_id fAudioInAwayFrom;
 			bool				fAudioInAwayWasFallback;
 
+			// The audio output that was in use when a plugged in device took
+			// the sound over (fAudioOutPluggedIn): the sound goes back to it
+			// when that device is unplugged.
+			media_node_id		fAudioOutPluggedIn;
+			media_node_id		fAudioOutBefore;
+			int32				fAudioOutBeforeInputID;
+			char				fAudioOutBeforeInputName[B_MEDIA_NAME_LENGTH];
+			bool				fAudioOutBeforeWasFallback;
+
 			// Reports not yet handled by the rescan thread; fRescanLock.
 			struct PendingPresence {
 				media_node_id	node;
 				bool			present;
+				bool			pluggedIn;
 			};
 			PendingPresence		fPendingPresence[kMaxAbsentNodes];
 			int32				fPendingPresenceCount;
