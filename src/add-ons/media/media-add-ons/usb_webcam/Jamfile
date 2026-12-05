@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src add-ons media media-add-ons usb_webcam ;
 
-UsePrivateHeaders drivers ;
+UsePrivateHeaders drivers shared ;
 
 usbKitLibraryName = libdevice.so ;
 

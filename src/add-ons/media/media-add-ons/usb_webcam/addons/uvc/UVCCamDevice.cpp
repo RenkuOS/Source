@@ -558,8 +558,11 @@ UVCCamDevice::StartTransfer()
 status_t
 UVCCamDevice::StopTransfer()
 {
+	// The data pump stops its stream on the streaming endpoint, which
+	// selecting another alternate setting replaces.
+	status_t status = CamDevice::StopTransfer();
 	_SelectIdleAlternate();
-	return CamDevice::StopTransfer();
+	return status;
 }
 
 
@@ -722,12 +725,12 @@ UVCCamDevice::_SelectBestAlternate()
 			const BUSBEndpoint* endpoint = alternate->EndpointAt(j);
 			if (!endpoint->IsIsochronous() || !endpoint->IsInput())
 				continue;
-			if (fMaxPayloadTransferSize > endpoint->MaxPacketSize())
+			uint32 bandwidth = _IsochronousPayloadSize(endpoint);
+			if (fMaxPayloadTransferSize > bandwidth)
 				continue;
-			if (bestBandwidth != 0
-				&& bestBandwidth < endpoint->MaxPacketSize())
+			if (bestBandwidth != 0 && bestBandwidth < bandwidth)
 				continue;
-			bestBandwidth = endpoint->MaxPacketSize();
+			bestBandwidth = bandwidth;
 			endpointIndex = j;
 			alternateIndex = i;
 		}
