@@ -6,7 +6,6 @@
 #define _LOCALDEVICE_IMPL_H_
 
 #include <String.h>
-#include <string.h>
 
 #include <bluetooth/bluetooth.h>
 #include <bluetooth/L2CAP/btL2CAP.h>
@@ -14,6 +13,8 @@
 #include <bluetooth/RemoteDevice.h>
 #include <ObjectList.h>
 
+#include "BondStore.h"
+#include "DeviceCache.h"
 #include "LocalDeviceHandler.h"
 
 #include "HCIDelegate.h"
@@ -23,42 +24,41 @@
 
 struct ServerRemoteDevice
 {
-						ServerRemoteDevice()
-							:
-							clock_offset(0),
-							pscan_rep_mode(0),
-							link_type(0),
-							encryption_enabled(0),
-							handle(0),
-							conn_state(RemoteDevice::DISCONNECTED),
-							outgoing(false),
-							services_running(0)
-						{
-							memset(&bdaddr, 0, sizeof(bdaddr));
-							memset(classOfDevice, 0, sizeof(classOfDevice));
-							memset(&link_key, 0, sizeof(link_key));
-						}
-
 	bdaddr_t			bdaddr;
 	BString     		friendly_name;
 	uint16				clock_offset;
 	uint8				pscan_rep_mode;
 	uint8				classOfDevice[3];
-	linkkey_t			link_key;
 	uint8				link_type;
+		// the kind of the link, ACL or SCO
+	uint16				serviceClasses[16];
+	uint8				serviceClassCount;
+		// the classes of its SDP records (Audio Sink, HID...), as the
+		// device cache keeps them; 0 if unknown
 	uint8				encryption_enabled;
+	bool				keySizeChecked;
+		// the encryption key is long enough: the services may start
+	bool				autoPinTried;
+		// "0000" was offered for a legacy pairing, nobody typed it
+	bool				remoteIOKnown;
+	uint8				remoteIOCapability;
+	uint8				remoteAuthentication;
+		// what the device told of itself for a simple pairing
 
 	uint16				handle;
 	RemoteDevice::ConnectionState			conn_state;
 	BMessage			services;
 	bool				outgoing;
 		// we opened the connection, rather than the device
-	int32				services_running;
-		// a services thread reads the records of the device now
+	bool				announced;
+		// the user was told that the device is connected
 };
 
 // no link uses it: the handles go up to 0x0eff
 static const uint16 kInvalidHandle = 0xffff;
+
+// sent to the server when a command of the controller setup got no answer
+static const uint32 kMsgInitTimeout = 'btIT';
 
 typedef BObjectList<ServerRemoteDevice> RemoteDevicesList;
 
@@ -76,6 +76,10 @@ public:
 	void Unregister();
 
 	void HandleEvent(struct hci_event_header* event);
+
+	// Controller setup
+	void		StartInit();
+	void		InitTimeout(int32 step, int32 tries);
 
 	// Request handling
 	status_t 	ProcessSimpleRequest(BMessage* request);
@@ -98,13 +102,34 @@ public:
 	void				RemoveRemoteDevice(ServerRemoteDevice* rd);
 	RemoteDevicesList*	GetRemoteDevicesList();
 
+	// the bonds and the known devices of this controller; NULL until its
+	// address is known (Read BD_ADDR)
+	BondStore*			Bonds() const { return fBonds; }
+	DeviceCache*		Devices() const { return fDevices; }
+	bool				IsBonded(const bdaddr_t& address) const;
+	// the services of a device were read
+	void				ServicesRead(ServerRemoteDevice* rd);
+
+	// the user answered the confirmation of a pairing
+	void				UserConfirmationAnswer(const bdaddr_t& address,
+							bool accept);
+
 private:
 
 	RemoteDevicesList	fRemoteDevicesList;
+	BondStore*			fBonds;
+	DeviceCache*		fDevices;
 	bool				fDiscoverable;
+	int32				fInitStep;
+	int32				fInitTries;
+	uint8				fLmpVersion;
 
-	void SaveRemoteDevices();
-	void LoadRemoteDevices();
+	void _SendInitStep();
+	void _InitStepDone(uint16 opcode, uint8 status, const uint8* params,
+		size_t length);
+
+	void _AttachStores(const bdaddr_t& address);
+	void _RememberDevice(ServerRemoteDevice* rd);
 
 	void _LinkUp(ServerRemoteDevice* rd, uint16 handle);
 	void _LinkDown(ServerRemoteDevice* rd);
@@ -160,11 +185,18 @@ private:
 	void IOCapabilityResponse(struct hci_ev_io_capability_response* event,
 		BMessage* request);
 	void UserConfirmationRequest(struct hci_ev_user_confirmation_request* event, BMessage* request);
+	void UserPasskeyNotification(struct hci_ev_user_passkey_notification* event);
+	void UserPasskeyRequest(const bdaddr_t& address);
 	void SimplePairingComplete(struct hci_ev_simple_pairing_complete* event,
 		BMessage* request);
 	void AuthComplete(struct hci_ev_auth_complete* eventData, BMessage* request);
 
 	void EncryptChange(struct hci_ev_encrypt_change* eventData);
+	void EncryptionKeySize(const struct hci_rp_read_encryption_key_size* reply,
+		size_t length);
+	void _LinkSecured(ServerRemoteDevice* rd);
+	void _ForgetRejectedKey(ServerRemoteDevice* rd, uint8 reason);
+	bool _HasNoKeypad(ServerRemoteDevice* rd);
 };
 
 #endif
