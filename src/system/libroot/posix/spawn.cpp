@@ -499,6 +499,19 @@ process_file_actions(const posix_spawn_file_actions_t *_actions, int *errfd)
 }
 
 
+/*!	Reaps the child \a pid that reported an error and exits right after it.
+	Waiting without WNOHANG makes sure it does not stay a zombie: the caller
+	gets the error, and nobody else knows about the child.
+*/
+static void
+reap_failed_child(pid_t pid)
+{
+	// fails with ECHILD if SIGCHLD is ignored or another thread reaped it
+	while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+		;
+}
+
+
 static int
 spawn_using_fork(pid_t *_pid, const char *path,
 	const posix_spawn_file_actions_t *actions,
@@ -528,7 +541,7 @@ spawn_using_fork(pid_t *_pid, const char *path,
 		while (read(fds[0], &err, sizeof(err)) < 0 && errno == EINTR)
 			;
 		if (err != 0)
-			waitpid(pid, NULL, WNOHANG);
+			reap_failed_child(pid);
 		close(fds[0]);
 		return err;
 	}
