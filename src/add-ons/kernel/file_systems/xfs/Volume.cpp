@@ -133,10 +133,8 @@ Volume::Mount(const char *deviceName, uint32 flags)
 	ObjectDeleter<Inode> rootInodeDeleter(rootInode);
 
 	status = rootInode->Init();
-	if (status != B_OK) {
-		delete rootInode;
+	if (status != B_OK)
 		return status;
-	}
 
 	status = publish_vnode(FSVolume(), Root(),
 		(void*)rootInode, &gxfsVnodeOps, rootInode->Mode(), 0);

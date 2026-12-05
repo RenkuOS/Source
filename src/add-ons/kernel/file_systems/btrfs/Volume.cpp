@@ -104,7 +104,7 @@ Volume::Volume(fs_volume* volume)
 	:
 	fFSVolume(volume),
 	fFlags(0),
-	fChunk(NULL),
+	fSystemChunkCount(0),
 	fChunkTree(NULL)
 {
 	mutex_init(&fLock, "btrfs volume");
@@ -114,7 +114,7 @@ Volume::Volume(fs_volume* volume)
 Volume::~Volume()
 {
 	TRACE("Volume destructor.\n");
-	delete fChunk;
+	_DeleteSystemChunks();
 }
 
 
@@ -197,16 +197,20 @@ Volume::Mount(const char* deviceName, uint32 flags)
 			return B_BAD_DATA;
 		}
 
-		delete fChunk;
-		fChunk = new(std::nothrow) Chunk(chunk, key->Offset());
-		if (fChunk == NULL)
+		if (fSystemChunkCount >= kMaxSystemChunks) {
+			ERROR("Volume::Mount(): too many system chunks\n");
+			return B_BAD_DATA;
+		}
+		Chunk* systemChunk = new(std::nothrow) Chunk(chunk, key->Offset());
+		if (systemChunk == NULL)
 			return B_NO_MEMORY;
-		if (fChunk->InitCheck() != B_OK)
-			return fChunk->InitCheck();
+		fSystemChunks[fSystemChunkCount++] = systemChunk;
+		if (systemChunk->InitCheck() != B_OK)
+			return systemChunk->InitCheck();
 		start += sizeof(btrfs_key) + chunkSize;
 	}
 
-	if (fChunk == NULL) {
+	if (fSystemChunkCount == 0) {
 		ERROR("Volume::Mount(): no system chunk found\n");
 		return B_BAD_DATA;
 	}
@@ -466,7 +470,7 @@ status_t
 Volume::Unmount()
 {
 	TRACE("Volume::Unmount()\n");
-	delete fChunk;
+	_DeleteSystemChunks();
 	delete fRootTree;
 	delete fExtentTree;
 	delete fChunkTree;
@@ -475,7 +479,6 @@ Volume::Unmount()
 	delete fDevTree;
 	delete fJournal;
 	delete fExtentAllocator;
-	fChunk = NULL;
 	fRootTree = NULL;
 	fExtentTree = NULL;
 	fChunkTree = NULL;
@@ -525,6 +528,29 @@ Volume::FindBlock(off_t logical, fsblock_t& physicalBlock)
 }
 
 
+/*!	Returns the system chunk that holds \a logical, or NULL. */
+Chunk*
+Volume::_FindSystemChunk(off_t logical) const
+{
+	for (int32 i = 0; i < fSystemChunkCount; i++) {
+		if (logical >= (off_t)fSystemChunks[i]->Offset()
+			&& logical < (off_t)fSystemChunks[i]->End()) {
+			return fSystemChunks[i];
+		}
+	}
+	return NULL;
+}
+
+
+void
+Volume::_DeleteSystemChunks()
+{
+	for (int32 i = 0; i < fSystemChunkCount; i++)
+		delete fSystemChunks[i];
+	fSystemChunkCount = 0;
+}
+
+
 /*!	Translates a logical address using the system chunk only. The chunk
 	tree itself lives in the system chunk, so its nodes are looked up here;
 	going through the chunk tree for them could recurse without end.
@@ -532,11 +558,15 @@ Volume::FindBlock(off_t logical, fsblock_t& physicalBlock)
 status_t
 Volume::FindSystemBlock(off_t logical, fsblock_t& physicalBlock)
 {
-	if (fChunk == NULL)
+	if (fSystemChunkCount == 0)
 		return B_NO_INIT;
 
+	Chunk* systemChunk = _FindSystemChunk(logical);
+	if (systemChunk == NULL)
+		return B_BAD_DATA;
+
 	off_t physical;
-	status_t status = fChunk->FindBlock(logical, physical);
+	status_t status = systemChunk->FindBlock(logical, physical);
 	if (status != B_OK)
 		return status;
 	if (physical / fBlockSize >= NumBlocks())
@@ -549,14 +579,15 @@ Volume::FindSystemBlock(off_t logical, fsblock_t& physicalBlock)
 status_t
 Volume::FindBlock(off_t logical, off_t& physical)
 {
-	if (fChunk == NULL)
+	if (fSystemChunkCount == 0)
 		return B_NO_INIT;
 
-	if (fChunkTree == NULL
-		|| (logical >= (off_t)fChunk->Offset()
-			&& logical < (off_t)fChunk->End())) {
-		// try with fChunk
-		status_t status = fChunk->FindBlock(logical, physical);
+	Chunk* systemChunk = _FindSystemChunk(logical);
+	if (fChunkTree == NULL || systemChunk != NULL) {
+		// use the system chunk
+		if (systemChunk == NULL)
+			systemChunk = fSystemChunks[fSystemChunkCount - 1];
+		status_t status = systemChunk->FindBlock(logical, physical);
 		if (status != B_OK)
 			return status;
 		if (physical / fBlockSize >= NumBlocks())
