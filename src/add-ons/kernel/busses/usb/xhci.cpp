@@ -1323,12 +1323,19 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 			return B_BAD_VALUE;
 
 		// Each isochronous packet is a separate TD and may be shorter than the
-		// endpoint's max_burst_payload or max packet size.
+		// endpoint's max_burst_payload or max packet size. It may also be
+		// longer than one packet: a high speed endpoint moves up to three in
+		// a microframe, a SuperSpeed one up to its bytes per interval.
+		size_t maxIntervalLength
+			= pipe->MaxPacketSize() * (pipe->MaxBurst() + 1);
+		if (pipe->BytesPerInterval() > maxIntervalLength)
+			maxIntervalLength = pipe->BytesPerInterval();
+
 		trbSize = 0;
 		size_t totalLength = 0;
 		for (uint32 i = 0; i < isochronousData->packet_count; i++) {
 			size_t packetLength = isochronousData->packet_descriptors[i].request_length;
-			if (packetLength == 0 || packetLength > pipe->MaxPacketSize())
+			if (packetLength == 0 || packetLength > maxIntervalLength)
 				return B_BAD_VALUE;
 
 			totalLength += packetLength;
@@ -2746,18 +2753,7 @@ XHCI::ConfigureEndpoint(xhci_endpoint* ep, uint8 slot, uint8 number, uint8 type,
 	if ((type & USB_OBJECT_ISO_PIPE) == 0)
 		dwendpoint1 |= ENDPOINT_1_CERR(3);
 
-	// Assign maximum burst size. For USB3 devices this is passed in; for
-	// all other devices we compute it. (XHCI 1.2 § 4.8.2 p161.)
-	if (speed == USB_SPEED_HIGHSPEED && (type & (USB_OBJECT_INTERRUPT_PIPE
-			| USB_OBJECT_ISO_PIPE)) != 0) {
-		maxBurst = (maxPacketSize & 0x1800) >> 11;
-
-		// Bits 11 and 12 count the additional transactions, they are not
-		// part of the packet size. (USB 2.0 § 9.6.6.)
-		maxPacketSize &= 0x7ff;
-	} else if (speed < USB_SPEED_SUPERSPEED) {
-		maxBurst = 0;
-	}
+	// Assign maximum burst size. (XHCI 1.2 § 4.8.2 p161.)
 	dwendpoint1 |= ENDPOINT_1_MAXBURST(maxBurst);
 
 	// Assign maximum packet size, set the ring address, and set the
