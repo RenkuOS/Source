@@ -110,10 +110,15 @@ fs_scan_partition(int fd, partition_data* partition, void* _cookie)
 {
 	iso9660_info* info = (iso9660_info*)_cookie;
 
+	if (info->logical_block_size < 512
+		|| (info->logical_block_size & (info->logical_block_size - 1)) != 0
+		|| info->max_blocks <= 0)
+		return B_BAD_DATA;
+
 	partition->status = B_PARTITION_VALID;
 	partition->flags |= B_PARTITION_FILE_SYSTEM | B_PARTITION_READ_ONLY ;
-	partition->block_size = ISO_PVD_SIZE;
-	partition->content_size = ISO_PVD_SIZE * info->max_blocks;
+	partition->block_size = info->logical_block_size;
+	partition->content_size = (off_t)info->logical_block_size * info->max_blocks;
 	partition->content_name = strdup(info->PreferredName());
 
 	if (partition->content_name == NULL)
@@ -297,7 +302,13 @@ fs_walk(fs_volume* _volume, fs_vnode* _base, const char* file, ino_t* _vnodeID)
 			&& totalRead + blockBytesRead < dataLength
 			&& blockData[0] != 0
 			&& !done) {
-			initResult = InitNode(volume, &node, blockData, &bytesRead);
+			uint8 recordLength = (uint8)blockData[0];
+			if (blockBytesRead + recordLength
+					> volume->logicalBlkSize[FS_DATA_FORMAT]) {
+				initResult = B_BAD_DATA;
+				bytesRead = 0;
+			} else
+				initResult = InitNode(volume, &node, blockData, &bytesRead);
 			TRACE(("fs_walk - InitNode returned %s, filename %s, %u bytes "
 				"read\n", strerror(initResult), node.name, (unsigned)bytesRead));
 
