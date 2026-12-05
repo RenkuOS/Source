@@ -104,7 +104,7 @@ _BTextInput_::KeyDown(const char* bytes, int32 numBytes)
 			if (fPreviousText == NULL || strcmp(RealText(), fPreviousText) != 0) {
 				TextControl()->Invoke();
 				free(fPreviousText);
-				fPreviousText = strdup(Text());
+				fPreviousText = strdup(RealText());
 			}
 
 			SelectAll();
@@ -192,14 +192,18 @@ _BTextInput_::InsertText(const char* inText, int32 inLength,
 {
 	// Filter all line breaks, note that inText is not terminated.
 	if (fMasked) {
-        fRealText.Insert(inText, inLength, inOffset);
-        
-        // Generiamo una stringa finta di asterischi della stessa lunghezza
-        BString masked;
-        masked.Append(fMaskChar, inLength);
-        
-        BTextView::InsertText(masked.String(), inLength, inOffset, inRuns);
-    } else {
+		// The view shows one mask character for each character of the
+		// real text, so its offsets count characters, not bytes.
+		BString text(inText, inLength);
+		text.ReplaceAll('\n', ' ');
+		text.ReplaceAll('\r', ' ');
+		fRealText.Insert(text, fRealText.CountBytes(0, inOffset));
+
+		BString masked;
+		masked.Append(fMaskChar, text.CountChars());
+		BTextView::InsertText(masked.String(), masked.Length(), inOffset,
+			inRuns);
+	} else {
     	if (inLength == 1) {
 			if (*inText == '\n' || *inText == '\r')
 				BTextView::InsertText(" ", 1, inOffset, inRuns);
@@ -232,6 +236,14 @@ _BTextInput_::SetMasked(bool enable)
 
     fMasked = enable;
 
+	// Inline input replaces what it inserted by its length in bytes, which
+	// the masked text does not have: input methods use their own window
+	// while the text is masked.
+	if (fMasked)
+		SetFlags(Flags() & ~B_INPUT_METHOD_AWARE);
+	else
+		SetFlags(Flags() | B_INPUT_METHOD_AWARE);
+
     // 2. Blocchiamo temporaneamente l'invio di notifiche di modifica durante la ricostruzione
     // (evita che l'Installer creda che l'utente stia digitando)
     
@@ -243,7 +255,7 @@ _BTextInput_::SetMasked(bool enable)
     if (fMasked) {
         // Generiamo gli asterischi per la lunghezza del testo reale
         BString masked;
-        masked.Append(fMaskChar, fRealText.Length());
+        masked.Append(fMaskChar, fRealText.CountChars());
         BTextView::InsertText(masked.String(), masked.Length(), 0, NULL);
     } else {
         // Ripristiniamo il testo in chiaro
@@ -255,8 +267,10 @@ void
 _BTextInput_::DeleteText(int32 fromOffset, int32 toOffset)
 {
 	if (fMasked) {
-        fRealText.Remove(fromOffset, toOffset - fromOffset);
-    }
+		// the offsets count characters, see InsertText()
+		fRealText.Remove(fRealText.CountBytes(0, fromOffset),
+			fRealText.CountBytes(fromOffset, toOffset - fromOffset));
+	}
     
 	BTextView::DeleteText(fromOffset, toOffset);
 	
