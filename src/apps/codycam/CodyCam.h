@@ -26,7 +26,9 @@
 #include "VideoConsumer.h"
 
 
+class BDiscreteParameter;
 class BMediaRoster;
+class BParameterWeb;
 
 
 enum {
@@ -56,6 +58,7 @@ enum {
 
 	msg_retry		= 'rtry',
 	msg_camera		= 'came',
+	msg_resolution	= 'reso',
 	msg_media_prefs	= 'mprf'
 };
 
@@ -117,6 +120,9 @@ private:
 			int32			_ListCameras(live_node_info* cameras,
 								int32 capacity);
 			void			_UpdateCameraMenu();
+			BDiscreteParameter* _FindResolution(BParameterWeb* web);
+			void			_UpdateResolutionMenu();
+			void			_SetResolution(int32 value);
 
 			BMediaRoster*	fMediaRoster;
 			media_node		fTimeSourceNode;
@@ -149,6 +155,8 @@ public:
 			void			SetCameras(const BMessage& names,
 								const char* current);
 			const char*		CameraName() const;
+			void			SetResolutions(const BMessage& sizes,
+								int32 current);
 			void			ShowVideo();
 
 			void			ErrorAlert(const char*, status_t);
@@ -193,6 +201,7 @@ private:
 
 			BMenu* 			fMenu;
 			BMenu*			fCameraMenu;
+			BMenu*			fResolutionMenu;
 
 			StringValueSetting*		fServerSetting;
 			StringValueSetting*		fLoginSetting;

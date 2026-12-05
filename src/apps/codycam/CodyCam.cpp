@@ -20,6 +20,7 @@
 #include <MediaNode.h>
 #include <MediaRoster.h>
 #include <MediaTheme.h>
+#include <ParameterWeb.h>
 #include <Menu.h>
 #include <MenuBar.h>
 #include <MenuItem.h>
@@ -154,6 +155,7 @@ CodyCam::_ConnectCamera()
 		fWindow->ShowVideo();
 	fWindow->SetVideoEnabled(connected);
 	_UpdateCameraMenu();
+	_UpdateResolutionMenu();
 
 	// the new video consumer starts with no settings
 	fWindow->ApplyControls();
@@ -217,6 +219,14 @@ CodyCam::MessageReceived(BMessage* message)
 			// set our pointer to NULL
 			fVideoControlWindow = NULL;
 			break;
+
+		case msg_resolution:
+		{
+			int32 value;
+			if (message->FindInt32("value", &value) == B_OK)
+				_SetResolution(value);
+			break;
+		}
 
 		case msg_retry:
 			if (fVideoControlWindow != NULL) {
@@ -482,6 +492,75 @@ CodyCam::_UpdateCameraMenu()
 }
 
 
+/*!	The camera's sizes, published by usb_webcam as a discrete parameter of
+	kind B_RESOLUTION, or NULL. The parameter belongs to \a web.
+*/
+BDiscreteParameter*
+CodyCam::_FindResolution(BParameterWeb* web)
+{
+	for (int32 i = 0; i < web->CountParameters(); i++) {
+		BParameter* parameter = web->ParameterAt(i);
+		if (parameter->Type() == BParameter::B_DISCRETE_PARAMETER
+			&& strcmp(parameter->Kind(), B_RESOLUTION) == 0) {
+			return static_cast<BDiscreteParameter*>(parameter);
+		}
+	}
+	return NULL;
+}
+
+
+void
+CodyCam::_UpdateResolutionMenu()
+{
+	BMessage sizes;
+	int32 current = -1;
+
+	BParameterWeb* web = NULL;
+	if (fProducerNode != media_node::null
+		&& fMediaRoster->GetParameterWebFor(fProducerNode, &web) == B_OK
+		&& web != NULL) {
+		BDiscreteParameter* resolution = _FindResolution(web);
+		if (resolution != NULL) {
+			for (int32 i = 0; i < resolution->CountItems(); i++) {
+				sizes.AddString("name", resolution->ItemNameAt(i));
+				sizes.AddInt32("value", resolution->ItemValueAt(i));
+			}
+			size_t size = sizeof(current);
+			bigtime_t when;
+			if (resolution->GetValue(&current, &size, &when) != B_OK)
+				current = -1;
+		}
+	}
+	delete web;
+
+	fWindow->SetResolutions(sizes, current);
+}
+
+
+/*!	Chooses the size of the camera and reconnects, since the size is only
+	taken when connecting.
+*/
+void
+CodyCam::_SetResolution(int32 value)
+{
+	BParameterWeb* web = NULL;
+	if (fProducerNode == media_node::null
+		|| fMediaRoster->GetParameterWebFor(fProducerNode, &web) != B_OK
+		|| web == NULL) {
+		return;
+	}
+
+	BDiscreteParameter* resolution = _FindResolution(web);
+	status_t status = B_ERROR;
+	if (resolution != NULL)
+		status = resolution->SetValue(&value, sizeof(value), 0);
+	delete web;
+
+	if (status == B_OK)
+		PostMessage(msg_retry);
+}
+
+
 void
 CodyCam::_TearDownNodes()
 {
@@ -581,8 +660,12 @@ VideoWindow::VideoWindow(const char* title, window_type type,
 
 	// filled once the cameras are known
 	fCameraMenu = new BMenu(B_TRANSLATE("Camera"));
-	fCameraMenu->SetRadioMode(true);
 	menuBar->AddItem(fCameraMenu);
+
+	fResolutionMenu = new BMenu(B_TRANSLATE("Resolution"));
+	fResolutionMenu->SetRadioMode(true);
+	fResolutionMenu->SetEnabled(false);
+	fCameraMenu->AddItem(fResolutionMenu);
 
 	/* add some controls */
 	_BuildCaptureControls();
@@ -1057,6 +1140,8 @@ void
 VideoWindow::SetCameras(const BMessage& names, const char* current)
 {
 	Lock();
+	// keep the resolution submenu, which SetResolutions() fills
+	fCameraMenu->RemoveItem(fResolutionMenu);
 	fCameraMenu->RemoveItems(0, fCameraMenu->CountItems(), true);
 
 	const char* name;
@@ -1073,6 +1158,32 @@ VideoWindow::SetCameras(const BMessage& names, const char* current)
 		item->SetEnabled(false);
 		fCameraMenu->AddItem(item);
 	}
+
+	fCameraMenu->AddSeparatorItem();
+	fCameraMenu->AddItem(fResolutionMenu);
+	Unlock();
+}
+
+
+/*!	Lists the sizes the camera offers, when its driver tells them. */
+void
+VideoWindow::SetResolutions(const BMessage& sizes, int32 current)
+{
+	Lock();
+	fResolutionMenu->RemoveItems(0, fResolutionMenu->CountItems(), true);
+
+	const char* name;
+	int32 value;
+	for (int32 i = 0; sizes.FindString("name", i, &name) == B_OK
+			&& sizes.FindInt32("value", i, &value) == B_OK; i++) {
+		BMessage* message = new BMessage(msg_resolution);
+		message->AddInt32("value", value);
+		BMenuItem* item = new BMenuItem(name, message);
+		item->SetTarget(be_app);
+		item->SetMarked(value == current);
+		fResolutionMenu->AddItem(item);
+	}
+	fResolutionMenu->SetEnabled(fResolutionMenu->CountItems() > 0);
 	Unlock();
 }
 
