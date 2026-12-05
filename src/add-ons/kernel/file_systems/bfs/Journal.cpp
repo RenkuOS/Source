@@ -571,6 +571,12 @@ Journal::ReplayLog()
 	// Older versions could store a log end equal to the log size (when an
 	// entry ended exactly at the end of the log), so compare positions
 	// modulo the log size.
+	if (fLogSize == 0) {
+		// Only a damaged or crafted disk has a log of zero blocks; it can
+		// neither be replayed nor written. Volume::Mount() then mounts the
+		// volume read-only.
+		return B_BAD_DATA;
+	}
 	int32 logEnd = fVolume->LogEnd() % fLogSize;
 	if ((int32)(fVolume->LogStart() % fLogSize) == logEnd)
 		return B_OK;
@@ -635,7 +641,7 @@ Journal::CurrentTransactionSize() const
 bool
 Journal::CurrentTransactionTooLarge() const
 {
-	return CurrentTransactionSize() > fLogSize;
+	return CurrentTransactionSize() >= fLogSize;
 }
 
 
@@ -918,7 +924,7 @@ Journal::_WriteTransactionToLog()
 			fTransactionID, _TransactionWritten, logEntry);
 		fUnwrittenTransactions = 1;
 
-		if (status == B_OK && _TransactionSize() > fLogSize) {
+		if (status == B_OK && _TransactionSize() >= fLogSize) {
 			// If the transaction is too large after writing, there is no way to
 			// recover, so let this transaction fail.
 			dprintf("transaction too large (%d blocks, log size %d)!\n",
