@@ -167,6 +167,9 @@ void BluetoothServer::MessageReceived(BMessage* message)
 
 	BAutolock locker(fDevicesLock);
 
+	if (message->HasSpecifiers() && _HandleScripting(message))
+		return;
+
 	switch (message->what) {
 		case BT_MSG_ADD_DEVICE:
 		{
