@@ -196,12 +196,19 @@ process_options(tcp_segment_header &segment, net_buffer *buffer, size_t size)
 			return;
 		}
 
-		gBufferModule->read(buffer, sizeof(tcp_header), optionsBuffer, size);
+		if (gBufferModule->read(buffer, sizeof(tcp_header), optionsBuffer,
+				size) != B_OK) {
+			return;
+		}
 		option = (tcp_option *)optionsBuffer;
 	}
 
 	while (size > 0) {
 		int32 length = -1;
+		bool singleByteOption = option->kind == TCP_OPTION_END
+			|| option->kind == TCP_OPTION_NOP;
+		if (!singleByteOption && size < 2)
+			break;
 
 		switch (option->kind) {
 			case TCP_OPTION_END:
@@ -231,7 +238,8 @@ process_options(tcp_segment_header &segment, net_buffer *buffer, size_t size)
 					segment.options |= TCP_SACK_PERMITTED;
 				break;
 			case TCP_OPTION_SACK:
-				if (size >= option->length) {
+				if (option->length >= 2 && size >= option->length
+					&& (option->length - 2) % sizeof(tcp_sack) == 0) {
 					segment.options |= TCP_HAS_SACK;
 					segment.sackCount = min_c((option->length - 2)
 						/ sizeof(tcp_sack), MAX_SACK_BLKS);
@@ -247,7 +255,7 @@ process_options(tcp_segment_header &segment, net_buffer *buffer, size_t size)
 
 		if (length < 0) {
 			length = option->length;
-			if (length == 0 || length > (ssize_t)size)
+			if (length < 2 || length > (ssize_t)size)
 				break;
 		}
 
@@ -696,7 +704,7 @@ tcp_receive_data(net_buffer* buffer)
 	tcp_header& header = bufferHeader.Data();
 
 	uint16 headerLength = header.HeaderLength();
-	if (headerLength < sizeof(tcp_header))
+	if (headerLength < sizeof(tcp_header) || headerLength > buffer->size)
 		return B_BAD_DATA;
 
 	if ((buffer->buffer_flags & NET_BUFFER_L4_CHECKSUM_VALID) == 0) {
