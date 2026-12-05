@@ -171,7 +171,10 @@ public:
 
 private:
 			void			_EnumerateBus(uint8 domain, uint8 bus,
-								uint8 *subordinateBus = NULL);
+								uint8 *subordinateBus = NULL, uint8 depth = 0);
+			bool			_ScanBridgeTopology(uint8 domain, uint8 bus,
+								uint8 *highestBus, bool assignInvalid,
+								uint16 *nextBus);
 
 			void			_FixupDevices(uint8 domain, uint8 bus);
 
