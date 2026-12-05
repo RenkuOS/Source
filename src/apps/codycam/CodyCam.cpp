@@ -617,8 +617,14 @@ VideoWindow::VideoWindow(const char* title, window_type type,
 	strcpy(fFtpInfo.loginText, "login");
 	strcpy(fFtpInfo.passwordText, "password");
 	strcpy(fFtpInfo.directoryText, "directory");
+	fFtpInfo.localDirectoryText[0] = '\0';
+	fDirectoryIsLocal = false;
 
 	_SetUpSettings("codycam", "");
+	strlcpy(fFtpInfo.directoryText, fDirectorySetting->Value(),
+		sizeof(fFtpInfo.directoryText));
+	strlcpy(fFtpInfo.localDirectoryText, fLocalDirectorySetting->Value(),
+		sizeof(fFtpInfo.localDirectoryText));
 
 	BMenuBar* menuBar = new BMenuBar("menu bar");
 
@@ -797,9 +803,19 @@ VideoWindow::MessageReceived(BMessage* message)
 			break;
 
 		case msg_directory:
-			if (control != NULL) {
+			// the folder of the pictures for "Local", the one on the
+			// server otherwise
+			if (control != NULL && fDirectoryIsLocal) {
+				strlcpy(fFtpInfo.localDirectoryText,
+					((BTextControl*)control)->Text(),
+					sizeof(fFtpInfo.localDirectoryText));
+				fLocalDirectorySetting->ValueChanged(
+					fFtpInfo.localDirectoryText);
+			} else if (control != NULL) {
 				strlcpy(fFtpInfo.directoryText,
-					((BTextControl*)control)->Text(), 64);
+					((BTextControl*)control)->Text(),
+					sizeof(fFtpInfo.directoryText));
+				fDirectorySetting->ValueChanged(fFtpInfo.directoryText);
 				FTPINFO("directory = '%s'\n", fFtpInfo.directoryText);
 			}
 			break;
@@ -975,8 +991,14 @@ VideoWindow::_BuildCaptureControls()
 	// BeOS HideTyping() seems broken, it empties the text
 	fPassword->SetText(fPasswordSetting->Value());
 
-	fDirectory = new BTextControl("Directory", B_TRANSLATE("Directory:"),
-		fDirectorySetting->Value(), new BMessage(msg_directory));
+	BMenuItem* client = fUploadClientMenu->FindMarked();
+	fDirectoryIsLocal = client != NULL
+		&& fUploadClientMenu->IndexOf(client) == 2;
+	fDirectory = new BTextControl("Directory",
+		fDirectoryIsLocal ? B_TRANSLATE("Folder:") : B_TRANSLATE("Directory:"),
+		fDirectoryIsLocal
+			? fLocalDirectorySetting->Value() : fDirectorySetting->Value(),
+		new BMessage(msg_directory));
 	fDirectory->SetTarget(this);
 
 	fPassiveFtp = new BCheckBox("Passive FTP", B_TRANSLATE("Passive FTP"),
@@ -1068,6 +1090,14 @@ VideoWindow::_SetUpSettings(const char* filename, const char* dirname)
 	fDirectorySetting = new StringValueSetting("Directory", "web/images",
 		B_TRANSLATE("destination directory expected"));
 
+	BPath home;
+	if (find_directory(B_USER_DIRECTORY, &home) != B_OK)
+		home.SetTo("/boot/home");
+	fLocalDirectoryDefault.SetToFormat("%s/Pictures/CodyCam", home.Path());
+	fLocalDirectorySetting = new StringValueSetting("LocalDirectory",
+		fLocalDirectoryDefault.String(),
+		B_TRANSLATE("picture folder expected"));
+
 	fPassiveFtpSetting = new BooleanValueSetting("PassiveFtp", 1);
 
 	fFilenameSetting = new StringValueSetting("StillImageFilename",
@@ -1086,7 +1116,7 @@ VideoWindow::_SetUpSettings(const char* filename, const char* dirname)
 		"unrecognized capture rate specified");
 
 	fUploadClientSetting = new EnumeratedStringValueSetting("UploadClient",
-		B_TRANSLATE("FTP"), &UploadClientAt,
+		B_TRANSLATE("Local"), &UploadClientAt,
 		B_TRANSLATE("upload client name expected"),
 		B_TRANSLATE("unrecognized upload client specified"));
 
@@ -1094,6 +1124,7 @@ VideoWindow::_SetUpSettings(const char* filename, const char* dirname)
 	fSettings->Add(fLoginSetting);
 	fSettings->Add(fPasswordSetting);
 	fSettings->Add(fDirectorySetting);
+	fSettings->Add(fLocalDirectorySetting);
 	fSettings->Add(fPassiveFtpSetting);
 	fSettings->Add(fFilenameSetting);
 	fSettings->Add(fImageFormatSettings);
@@ -1112,8 +1143,18 @@ VideoWindow::_UploadClientChanged()
 	fServerName->SetEnabled(enableServerControls);
 	fLoginId->SetEnabled(enableServerControls);
 	fPassword->SetEnabled(enableServerControls);
-	fDirectory->SetEnabled(enableServerControls);
 	fPassiveFtp->SetEnabled(enableServerControls);
+
+	// The same field holds the folder of the pictures for "Local", and the
+	// directory on the server otherwise.
+	bool local = !enableServerControls;
+	if (local == fDirectoryIsLocal)
+		return;
+	fDirectoryIsLocal = local;
+	fDirectory->SetLabel(local
+		? B_TRANSLATE("Folder:") : B_TRANSLATE("Directory:"));
+	fDirectory->SetText(local
+		? fFtpInfo.localDirectoryText : fFtpInfo.directoryText);
 }
 
 
@@ -1123,7 +1164,10 @@ VideoWindow::_QuitSettings()
 	fServerSetting->ValueChanged(fServerName->Text());
 	fLoginSetting->ValueChanged(fLoginId->Text());
 	fPasswordSetting->ValueChanged(fFtpInfo.passwordText);
-	fDirectorySetting->ValueChanged(fDirectory->Text());
+	if (fDirectoryIsLocal)
+		fLocalDirectorySetting->ValueChanged(fDirectory->Text());
+	else
+		fDirectorySetting->ValueChanged(fDirectory->Text());
 	fPassiveFtpSetting->ValueChanged(fPassiveFtp->Value());
 	fFilenameSetting->ValueChanged(fFileName->Text());
 	fImageFormatSettings->ValueChanged(fImageFormatMenu->FindMarked()->Label());

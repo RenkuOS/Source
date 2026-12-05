@@ -20,6 +20,7 @@
 #include <MenuField.h>
 #include <StringView.h>
 #include <TextControl.h>
+#include <String.h>
 #include <Window.h>
 
 #include "Settings.h"
@@ -207,6 +208,9 @@ private:
 			StringValueSetting*		fLoginSetting;
 			StringValueSetting*		fPasswordSetting;
 			StringValueSetting*		fDirectorySetting;
+			StringValueSetting*		fLocalDirectorySetting;
+			BString					fLocalDirectoryDefault;
+			bool					fDirectoryIsLocal;
 			BooleanValueSetting*	fPassiveFtpSetting;
 			StringValueSetting*		fFilenameSetting;
 			StringValueSetting*		fImageFormatSettings;

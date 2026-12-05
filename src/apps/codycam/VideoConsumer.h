@@ -29,6 +29,9 @@ typedef struct {
 	char		loginText[64];
 	char		passwordText[64];
 	char		directoryText[64];
+		// on the server
+	char		localDirectoryText[B_PATH_NAME_LENGTH];
+		// where the pictures are kept
 } ftp_msg_info;
 
 #define FTP_INFO 0x60000001
@@ -120,9 +123,10 @@ public:
 
 			void 				UpdateFtpStatus(const char* status);
 
-			status_t 			LocalSave(char* filename, BBitmap* bitmap);
+			status_t 			LocalSave(const char* filename, BBitmap* bitmap);
 
-			status_t 			FtpSave(char* filename);
+			status_t 			FtpSave(const char* localPath,
+									const char* remoteName);
 
 private:
 			BStringView*		fStatusLine;
@@ -145,6 +149,8 @@ private:
 
 			BBitmap*			fFtpBitmap;
 			volatile bool		fTimeToFtp;
+			volatile bool		fCaptureRequested;
+			bool				fCaptureIsManual;
 			volatile bool		fFtpComplete;
 
 			bigtime_t			fRate;
@@ -157,6 +163,7 @@ private:
 			char				fLoginText[64];
 			char				fPasswordText[64];
 			char				fDirectoryText[64];
+			char				fLocalDirectoryText[B_PATH_NAME_LENGTH];
 };
 
 #endif	// VIDEO_CONSUMER_H
