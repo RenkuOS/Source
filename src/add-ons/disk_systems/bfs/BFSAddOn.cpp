@@ -15,11 +15,12 @@
 #include <unistd.h>
 
 #include <Directory.h>
-#include <fs_info.h>
 #include <List.h>
 #include <Path.h>
 #include <Volume.h>
 
+#include <DiskDevice.h>
+#include <DiskDeviceRoster.h>
 #include <DiskDeviceTypes.h>
 #include <MutablePartition.h>
 
@@ -239,12 +240,19 @@ static status_t
 read_super_block(const BMutablePartition* partition,
 	disk_super_block& superBlock)
 {
-	fs_info info;
-	if (partition->VolumeID() < 0
-		|| fs_stat_dev(partition->VolumeID(), &info) != 0)
-		return B_NO_INIT;
+	// the partition's device, mounted or not, through its ID
+	BDiskDeviceRoster roster;
+	BDiskDevice device;
+	BPartition* devicePartition;
+	BPath path;
+	status_t status = roster.GetPartitionWithID(partition->ID(),
+		&device, &devicePartition);
+	if (status == B_OK)
+		status = devicePartition->GetPath(&path);
+	if (status != B_OK)
+		return status;
 
-	FileDescriptorCloser fd(open(info.device_name, O_RDONLY));
+	FileDescriptorCloser fd(open(path.Path(), O_RDONLY));
 	if (!fd.IsSet())
 		return errno;
 
@@ -269,17 +277,18 @@ BFSPartitionHandle::ValidateResize(off_t* size)
 	if (*size < Partition()->ContentSize())
 		return B_NOT_SUPPORTED;
 
-	// shortcut: the limit is known for mounted volumes only, as only they
-	// give a device to read the superblock from; for others the kernel
-	// refuses a size past it when the change is written.
+	// Without the superblock there's no knowing how far the volume can grow;
+	// refuse rather than grow the partition and then fail on the volume.
 	disk_super_block superBlock;
-	if (read_super_block(Partition(), superBlock) == B_OK) {
-		const off_t blockSize = superBlock.BlockSize();
-		const off_t maxSize = bfs_max_grown_blocks(superBlock) * blockSize;
-		if (*size > maxSize)
-			*size = maxSize;
-		*size -= *size % blockSize;
-	}
+	status_t status = read_super_block(Partition(), superBlock);
+	if (status != B_OK)
+		return status;
+
+	const off_t blockSize = superBlock.BlockSize();
+	const off_t maxSize = bfs_max_grown_blocks(superBlock) * blockSize;
+	if (*size > maxSize)
+		*size = maxSize;
+	*size -= *size % blockSize;
 
 	return B_OK;
 }
