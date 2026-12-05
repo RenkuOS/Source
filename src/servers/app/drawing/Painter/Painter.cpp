@@ -2255,6 +2255,20 @@ Painter::_MakeGradient(const BGradient& gradient, int32 colorCount,
 }
 
 
+/*!	Returns the index of the gradient color array (of \a arraySize entries)
+	for a color stop's \a offset.
+*/
+static inline int
+clamp_gradient_offset(float offset, int arraySize)
+{
+	if (!(offset > 0))
+		return 0;
+	if (offset > arraySize - 1)
+		return arraySize - 1;
+	return (int)offset;
+}
+
+
 template<class Array>
 void
 Painter::_MakeGradient(Array& array, const BGradient& gradient) const
@@ -2270,10 +2284,14 @@ Painter::_MakeGradient(Array& array, const BGradient& gradient) const
 		first->color.blue, first->color.alpha);
 	agg::rgba8 lastColor(last->color.red, last->color.green,
 		last->color.blue, last->color.alpha);
-	for (int j = 0; j < (int)first->offset; j++)
+	// The offsets come from the client and are not checked anywhere else.
+	const int arraySize = (int)array.size();
+	for (int j = 0; j < clamp_gradient_offset(first->offset, arraySize); j++)
 		array[j] = firstColor;
-	for (int j = (int)last->offset + 1; j < (int)array.size(); j++)
+	for (int j = clamp_gradient_offset(last->offset, arraySize) + 1;
+			j < arraySize; j++) {
 		array[j] = lastColor;
+	}
 
 	for (int i = 0; i < stopCount - 1; i++) {
 		BGradient::ColorStop* from = gradient.ColorStopAtFast(i);
@@ -2290,8 +2308,10 @@ Painter::_MakeGradient(Array& array, const BGradient& gradient) const
 		float dist = to->offset - from->offset;
 		GTRACE("Painter::_MakeGradient> dist = %f\n", dist);
 		// TODO: Review this... offset should better be on [0..1]
-		if (dist > 0) {
-			for (int j = (int)from->offset; j <= (int)to->offset; j++) {
+		// A segment that lies wholly outside the array has nothing to fill.
+		if (dist > 0 && to->offset >= 0 && from->offset < arraySize) {
+			for (int j = clamp_gradient_offset(from->offset, arraySize);
+					j <= clamp_gradient_offset(to->offset, arraySize); j++) {
 				float f = (float)(to->offset - j) / (float)(dist + 1);
 				array[j] = toColor.gradient(fromColor, f);
 				GTRACE("Painter::_MakeGradient> array[%d](%d, %d, %d, %d)\n",

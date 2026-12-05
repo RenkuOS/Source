@@ -1065,7 +1065,8 @@ BBitmap::_InitObject(BRect bounds, color_space colorSpace, uint32 flags,
 	} else {
 		// bounds is in floats and might be valid but much larger than what we
 		// can handle the size could not be expressed in int32
-		double realSize = bounds.Width() * bounds.Height();
+		double realSize = ((double)bounds.Width() + 1)
+			* ((double)bounds.Height() + 1);
 		if (realSize > (double)(INT_MAX / 4)) {
 			fprintf(stderr, "bitmap bounds is much too large: "
 				"BRect(%.1f, %.1f, %.1f, %.1f)\n",
