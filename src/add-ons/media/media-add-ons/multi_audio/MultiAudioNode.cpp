@@ -372,6 +372,9 @@ MultiAudioNode::MultiAudioNode(BMediaAddOn* addon, const char* name,
 	fPlayFrame(-1),
 	fQuitThread(0),
 	fThread(-1),
+	fDeviceGone(0),
+	fQuitPresence(0),
+	fPresenceThread(-1),
 	fDevice(device),
 	fWeb(NULL),
 	fBufferLabelsRate(0),
@@ -457,6 +460,7 @@ MultiAudioNode::~MultiAudioNode()
 	fAddOn->GetConfigurationFor(this, NULL);
 
 	_StopOutputThread();
+	_StopPresenceWatch();
 	BMediaEventLooper::Quit();
 
 	delete[] fInputPorts;
@@ -2963,6 +2967,9 @@ MultiAudioNode::_StartOutputThreadIfNeeded()
 	if (fThread >= 0)
 		return B_OK;
 
+	// The output thread watches for the device itself.
+	_StopPresenceWatch();
+
 	PublishTime(-50, 0, 1.0f);
 
 	fQuitThread = 0;
@@ -3075,6 +3082,12 @@ MultiAudioNode::_StopOutputThread()
 	}
 	fPlayFrame = -1;
 
+	// Stopped while the device is unplugged, for instance because
+	// media_server moved the mixer to another output when we reported it
+	// gone: nothing would notice it come back.
+	if (atomic_get(&fDeviceGone) != 0)
+		_StartPresenceWatch();
+
 	return B_OK;
 }
 
@@ -3103,7 +3116,10 @@ MultiAudioNode::_EnterDeviceGone()
 			_FillWithZeros(*input);
 	}
 
-	_ReportDevicePresence(false);
+	// Once per absence: a restart of the output thread while the device is
+	// away comes through here again.
+	if (atomic_get_and_set(&fDeviceGone, 1) == 0)
+		_ReportDevicePresence(false);
 }
 
 
@@ -3136,7 +3152,67 @@ MultiAudioNode::_LeaveDeviceGone(bigtime_t goneSince)
 	fprintf(stderr, "multi_audio: device %s is back after %d ms\n",
 		fDevice->Path(), (int)((now - goneSince) / 1000));
 
+	atomic_set(&fDeviceGone, 0);
 	_ReportDevicePresence(true);
+}
+
+
+/*!	Watches an unplugged device while the output thread is stopped. */
+void
+MultiAudioNode::_StartPresenceWatch()
+{
+	// A watch that already saw the device come back has ended on its own.
+	_StopPresenceWatch();
+
+	atomic_set(&fQuitPresence, 0);
+	fPresenceThread = spawn_thread(_PresenceThreadEntry,
+		"multi_audio presence", B_LOW_PRIORITY, this);
+	if (fPresenceThread >= 0)
+		resume_thread(fPresenceThread);
+}
+
+
+void
+MultiAudioNode::_StopPresenceWatch()
+{
+	if (fPresenceThread < 0)
+		return;
+
+	atomic_set(&fQuitPresence, 1);
+	wait_for_thread(fPresenceThread, NULL);
+	fPresenceThread = -1;
+}
+
+
+int32
+MultiAudioNode::_PresenceThreadEntry(void* data)
+{
+	return static_cast<MultiAudioNode*>(data)->_PresenceThread();
+}
+
+
+int32
+MultiAudioNode::_PresenceThread()
+{
+	bigtime_t start = system_time();
+	while (atomic_get(&fQuitPresence) == 0) {
+		// 250 ms between probes, in steps short enough that a start of the
+		// output thread does not wait long for this one to go.
+		for (int32 i = 0; i < 5 && atomic_get(&fQuitPresence) == 0; i++)
+			snooze(50000);
+		if (atomic_get(&fQuitPresence) != 0)
+			break;
+
+		if (fDevice->Probe() == B_OK) {
+			fprintf(stderr, "multi_audio: device %s is back after %d ms of "
+				"watching (output stopped)\n", fDevice->Path(),
+				(int)((system_time() - start) / 1000));
+			atomic_set(&fDeviceGone, 0);
+			_ReportDevicePresence(true);
+			break;
+		}
+	}
+	return 0;
 }
 
 
@@ -3164,9 +3240,10 @@ MultiAudioNode::_DiscardQueuedInputs()
 /*!	Tells anyone watching this node (BMediaRoster::StartWatching()) that its
 	device went away or came back. B_NODE_IN_DISTRESS is the only node_error
 	that is not about a failed operation; the "device_present" field says
-	which transition this is. Nothing in the system consumes it yet: it is the
-	hook for a mixer fallback policy and for applications connected to the
-	node directly that would rather pause than play into silence.
+	which transition this is. media_server acts on it
+	(DefaultManager::DevicePresenceChanged()): it moves a default output or
+	input away from an unplugged device and back when it returns.
+	Applications connected to the node directly can watch for it too.
 */
 void
 MultiAudioNode::_ReportDevicePresence(bool present)

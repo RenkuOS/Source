@@ -55,8 +55,10 @@ btrfs_super_block::IsValid() const
 	if (SectorSize() < 512 || (SectorSize() & (SectorSize() - 1)) != 0)
 		return false;
 
-	if (BlockSize() < SectorSize() || (BlockSize() & (BlockSize() - 1)) != 0)
+	if (BlockSize() < SectorSize() || BlockSize() > 65536
+		|| (BlockSize() & (BlockSize() - 1)) != 0) {
 		return false;
+	}
 
 	if (TotalSize() == 0)
 		return false;
@@ -464,6 +466,7 @@ status_t
 Volume::Unmount()
 {
 	TRACE("Volume::Unmount()\n");
+	delete fChunk;
 	delete fRootTree;
 	delete fExtentTree;
 	delete fChunkTree;
@@ -472,6 +475,7 @@ Volume::Unmount()
 	delete fDevTree;
 	delete fJournal;
 	delete fExtentAllocator;
+	fChunk = NULL;
 	fRootTree = NULL;
 	fExtentTree = NULL;
 	fChunkTree = NULL;

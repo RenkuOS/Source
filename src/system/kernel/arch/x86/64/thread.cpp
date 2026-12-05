@@ -481,6 +481,8 @@ arch_thread_control(const char* subsystem, uint32 function, void* buffer,
 				|| user_memcpy(&base, buffer, sizeof(base)) < B_OK) {
 				return B_BAD_ADDRESS;
 			}
+			if (base > USER_TOP)
+				return B_BAD_VALUE;
 
 			// WRMSR faults in kernel mode on a non-canonical base. Every user
 			// address is canonical, and no other base is of use to userland.
@@ -843,6 +845,8 @@ arch_setup_signal_frame(Thread* thread, struct sigaction* action,
 	// Set up the iframe to execute the signal handler wrapper on our prepared
 	// stack. First argument points to the frame data.
 	addr_t* commPageAddress = (addr_t*)thread->team->commpage_address;
+	frame->cs = USER_CODE_SELECTOR;
+	frame->ss = USER_DATA_SELECTOR;
 	frame->user_sp = (addr_t)userStack;
 	arch_cpu_enable_user_access();
 	frame->ip = commPageAddress[COMMPAGE_ENTRY_X86_SIGNAL_HANDLER]
