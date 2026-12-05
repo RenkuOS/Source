@@ -68,6 +68,8 @@ private:
 			usbvc_interface_header_descriptor *fHeaderDescriptor;
 
 			const BUSBEndpoint*	fInterruptIn;
+			const BUSBConfiguration* fVideoConfiguration;
+				// the configuration with the video interfaces
 			uint32				fControlIndex;
 			uint16				fControlRequestIndex;
 			uint32				fStreamingIndex;

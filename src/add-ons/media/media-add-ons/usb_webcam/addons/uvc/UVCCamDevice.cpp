@@ -18,7 +18,6 @@
 usb_webcam_support_descriptor kSupportedDevices[] = {
 	// ofcourse we support a generic UVC device...
 	{{ USB_VIDEO_DEVICE_CLASS, USB_VIDEO_INTERFACE_VIDEOCONTROL_SUBCLASS, 0, 0, 0 }, "Generic UVC", "Video Class", "??" },
-	{{ 0xEF, 0x02, 0, 0, 0 }, "Miscellaneous device", "Interface association", "??" },
 	// ...whilst the following IDs were 'stolen' from a recent Linux driver:
 	{{ 0, 0, 0, 0x045e, 0x00f8, }, "Microsoft",     "Lifecam NX-6000",                 "??" },
 	{{ 0, 0, 0, 0x045e, 0x0723, }, "Microsoft",     "Lifecam VX-7000",                 "??" },
@@ -69,6 +68,7 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 	: CamDevice(_addon, _device),
 	fHeaderDescriptor(NULL),
 	fInterruptIn(NULL),
+	fVideoConfiguration(NULL),
 	fUncompressedFormatIndex(1),
 	fUncompressedFrameIndex(1),
 	fUncompressedFrameInterval(333333)
@@ -83,11 +83,13 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 
 	generic = (usb_descriptor*)buffer;
 
+	// The descriptors of every configuration can be read without setting
+	// it: setting each in turn left a device with several configurations
+	// in its last one.
 	for (uint32 i = 0; i < _device->CountConfigurations(); i++) {
 		config = _device->ConfigurationAt(i);
 		if (config == NULL)
 			continue;
-		_device->SetConfiguration(config);
 		for (uint32 j = 0; j < config->CountInterfaces(); j++) {
 			interface = config->InterfaceAt(j);
 			if (interface == NULL)
@@ -108,8 +110,10 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 					_ParseVideoControl((const usbvc_class_descriptor*)generic,
 						generic->generic.length);
 				}
+				if (fVideoConfiguration == NULL)
+					fVideoConfiguration = config;
 				for (uint32 k = 0; k < interface->CountEndpoints(); k++) {
-					const BUSBEndpoint* e = interface->EndpointAt(i);
+					const BUSBEndpoint* e = interface->EndpointAt(k);
 					if (e && e->IsInterrupt() && e->IsInput()) {
 						fInterruptIn = e;
 						break;
@@ -133,7 +137,7 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 				}
 
 				for (uint32 k = 0; k < interface->CountEndpoints(); k++) {
-					const BUSBEndpoint* e = interface->EndpointAt(i);
+					const BUSBEndpoint* e = interface->EndpointAt(k);
 					if (e && e->IsIsochronous() && e->IsInput()) {
 						fIsoIn = e;
 						break;
@@ -142,6 +146,11 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 			}
 		}
 	}
+
+	// Use the configuration of the camera, if it is not the active one
+	if (fVideoConfiguration != NULL
+		&& _device->ActiveConfiguration() != fVideoConfiguration)
+		_device->SetConfiguration(fVideoConfiguration);
 }
 
 
@@ -629,6 +638,8 @@ status_t
 UVCCamDevice::_ProbeCommitFormat()
 {
 	printf("UVCCamDevice::_ProbeCommitFormat()\n");
+	if (fDevice == NULL)
+		return B_NO_INIT;
 	printf("UVCCamDevice::fStreamingIndex = %" B_PRIu32 "\n", fStreamingIndex);
 
 	/*
@@ -714,7 +725,11 @@ status_t
 UVCCamDevice::_SelectBestAlternate()
 {
 	printf("UVCCamDevice::_SelectBestAlternate()\n");
+	if (fDevice == NULL)
+		return B_NO_INIT;
 	const BUSBConfiguration* config = fDevice->ActiveConfiguration();
+	if (config == NULL)
+		return B_NO_INIT;
 	const BUSBInterface* streaming = config->InterfaceAt(fStreamingIndex);
 	if (streaming == NULL)
 		return B_BAD_INDEX;
@@ -763,7 +778,13 @@ status_t
 UVCCamDevice::_SelectIdleAlternate()
 {
 	printf("UVCCamDevice::_SelectIdleAlternate()\n");
+	// after an unplug there is no device to set, and nothing to stream
+	fIsoIn = NULL;
+	if (fDevice == NULL)
+		return B_NO_INIT;
 	const BUSBConfiguration* config = fDevice->ActiveConfiguration();
+	if (config == NULL)
+		return B_NO_INIT;
 	const BUSBInterface* streaming = config->InterfaceAt(fStreamingIndex);
 	if (streaming == NULL)
 		return B_BAD_INDEX;
@@ -979,11 +1000,8 @@ UVCCamDevice::AddParameters(BParameterGroup* group, int32& index)
 
 	usb_descriptor* generic = (usb_descriptor*)buffer;
 
-	for (uint32 i = 0; i < fDevice->CountConfigurations(); i++) {
-		config = fDevice->ConfigurationAt(i);
-		if (config == NULL)
-			continue;
-		fDevice->SetConfiguration(config);
+	config = fVideoConfiguration;
+	if (config != NULL) {
 		for (uint32 j = 0; j < config->CountInterfaces(); j++) {
 			interface = config->InterfaceAt(j);
 			if (interface == NULL)

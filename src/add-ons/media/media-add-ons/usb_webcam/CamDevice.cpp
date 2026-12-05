@@ -116,6 +116,10 @@ CamDevice::GetDevice()
 void
 CamDevice::Unplugged()
 {
+	// The data pump reads the stream of fIsoIn under the lock, and the
+	// BUSBDevice is deleted when this returns. A read waits at most
+	// kIsochronousReadTimeout.
+	BAutolock lock(fLocker);
 	fDevice = NULL;
 	fBulkIn = NULL;
 	fIsoIn = NULL;
