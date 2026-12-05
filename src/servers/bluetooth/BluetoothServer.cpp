@@ -36,6 +36,7 @@ static const uint32 kMsgSetConnectable = 'stCn';
 static const uint32 kMsgAllowRoleSwitch = 'alRs';
 #include "Debug.h"
 #include "DeskbarReplicant.h"
+#include "HIDProfile.h"
 #include "LocalDeviceImpl.h"
 #include "SDPServer.h"
 #include "SDPClient.h"
@@ -147,6 +148,9 @@ void BluetoothServer::ReadyToRun(void)
 	status_t status = fSDPServer->Start();
 	if (status != B_OK)
 		TRACE_BT("BluetoothServer: Failed launching the SDP server thread\n");
+
+	if (HIDProfile::Listen() != B_OK)
+		TRACE_BT("BluetoothServer: Failed listening for HID devices\n");
 }
 
 
