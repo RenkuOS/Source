@@ -55,6 +55,18 @@ struct HciConnection : DoublyLinkedListLinkImpl<HciConnection> {
 
 	void (*disconnect_hook)(HciConnection*);
 
+	// Security of the link, followed from the events (security mode 4):
+	// L2CAP opens the channels of the services that need it only once the
+	// link is encrypted.
+	bool				encrypted;
+	bool				authenticated;
+	bool				securityFailed;
+	bigtime_t			authenticatingUntil;
+		// a pairing or an authentication is under way until then
+	uint8				securityRequests;
+	uint8				encryptionRequests;
+		// asked for by L2CAP, as nobody else did
+
 public:
 	mutex			fLock;
 	uint8			fNextIdent;
