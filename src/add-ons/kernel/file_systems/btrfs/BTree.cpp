@@ -737,7 +737,7 @@ BTree::RemoveEntries(Transaction& transaction, Path* path,
 		return status;
 
 	int slot = status;
-	int length = -sizeof(btrfs_entry) * num;
+	int length = -(int)sizeof(btrfs_entry) * num;
 	for (int i = 0; i < num; i++) {
 		uint32 itemSize;
 		path->GetEntry(slot + i, NULL, &_data[i], &itemSize);
