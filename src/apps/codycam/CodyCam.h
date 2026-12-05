@@ -11,6 +11,7 @@
 
 #include <Application.h>
 #include <Box.h>
+#include <Button.h>
 #include <Catalog.h>
 #include <CheckBox.h>
 #include <Locale.h>
@@ -41,6 +42,8 @@ enum {
 	msg_directory	= 'drct',
 	msg_passiveftp	= 'pasv',
 	msg_pswrd_text	= 'pstx',
+
+	msg_capture_now	= 'capn',
 
 	msg_start		= 'strt',
 	msg_stop		= 'stop',
@@ -164,6 +167,7 @@ private:
 			BTextControl*	fPassword;
 			BTextControl*	fDirectory;
 			BCheckBox*		fPassiveFtp;
+			BButton*		fCaptureNowButton;
 			BBox*			fStatusBox;
 			BStringView*	fStatusLine;
 

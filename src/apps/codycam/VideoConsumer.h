@@ -32,6 +32,8 @@ typedef struct {
 } ftp_msg_info;
 
 #define FTP_INFO 0x60000001
+	// capture a picture with the next frame, besides the timed ones
+#define CAPTURE_NOW 0x60000002
 
 class BStringView;
 

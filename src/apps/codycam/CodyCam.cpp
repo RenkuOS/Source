@@ -441,6 +441,13 @@ VideoWindow::VideoWindow(const char* title, window_type type,
 
 	fMenu->AddSeparatorItem();
 
+	menuItem = new BMenuItem(B_TRANSLATE("Take picture now"),
+		new BMessage(msg_capture_now), 'T');
+	menuItem->SetTarget(this);
+	fMenu->AddItem(menuItem);
+
+	fMenu->AddSeparatorItem();
+
 	menuItem = new BMenuItem(B_TRANSLATE("Start video"),
 		new BMessage(msg_start), 'A');
 	menuItem->SetTarget(be_app);
@@ -512,6 +519,12 @@ VideoWindow::MessageReceived(BMessage* message)
 	message->FindPointer((const char*)"source", (void**)&control);
 
 	switch (message->what) {
+		case msg_capture_now:
+			// with the current settings, like a timed capture
+			if (*fPortPtr)
+				write_port(*fPortPtr, CAPTURE_NOW, NULL, 0);
+			return;
+
 		case msg_filename:
 			if (control != NULL) {
 				strlcpy(fFtpInfo.fileNameText,
@@ -668,11 +681,16 @@ VideoWindow::_BuildCaptureControls()
 	fCaptureRateSelector = new BMenuField("Rate", B_TRANSLATE("Rate:"),
 		fCaptureRateMenu);
 
+	fCaptureNowButton = new BButton("Capture now",
+		B_TRANSLATE("Take picture now"), new BMessage(msg_capture_now));
+	fCaptureNowButton->SetTarget(this);
+
 	BLayoutBuilder::Grid<>(controlsLayout)
 		.AddTextControl(fFileName, 0, 0)
 		.AddMenuField(fImageFormatSelector, 0, 1)
 		.AddMenuField(fCaptureRateSelector, 0, 2)
-		.Add(BSpaceLayoutItem::CreateGlue(), 0, 3, 2, 1);
+		.Add(BSpaceLayoutItem::CreateGlue(), 0, 3, 2, 1)
+		.Add(fCaptureNowButton, 1, 4);
 
 	// FTP setup box
 	BGridLayout* ftpLayout = new BGridLayout(B_USE_DEFAULT_SPACING,
@@ -875,6 +893,10 @@ VideoWindow::ToggleMenuOnOff()
 
 	item = fMenu->FindItem(msg_stop);
 	item->SetEnabled(!item->IsEnabled());
+
+	item = fMenu->FindItem(msg_capture_now);
+	item->SetEnabled(!item->IsEnabled());
+	fCaptureNowButton->SetEnabled(item->IsEnabled());
 }
 
 

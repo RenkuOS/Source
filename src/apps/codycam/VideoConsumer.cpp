@@ -241,6 +241,11 @@ VideoConsumer::HandleMessage(int32 message, const void* data, size_t size)
 				EventQueue()->AddEvent(event);
 			}
 			break;
+
+		case CAPTURE_NOW:
+			// taken by the next frame, unless a picture is still being saved
+			fTimeToFtp = true;
+			break;
 	}
 
 	return B_OK;
