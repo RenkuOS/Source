@@ -2409,11 +2409,14 @@ BMessage::_SendMessage(port_id port, team_id portOwner, int32 token,
 error:
 	if (cachedReplyPort >= 0) {
 		// Reclaim ownership of cached port, if possible
-		if (!recreateCachedPort && set_port_owner(replyPort, team) == B_OK) {
-			// Flag as available
-			atomic_add(&sReplyPortInUse[cachedReplyPort], -1);
-		} else
+		if (recreateCachedPort
+			|| set_port_owner(replyPort, team) != B_OK) {
 			sReplyPorts[cachedReplyPort] = create_port(1, "tmp_rport");
+		}
+
+		// Flag as available again, whether or not the port was recreated;
+		// otherwise the slot would stay in use for good.
+		atomic_add(&sReplyPortInUse[cachedReplyPort], -1);
 
 		return result;
 	}
