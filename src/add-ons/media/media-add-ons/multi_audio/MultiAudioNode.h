@@ -247,6 +247,10 @@ private:
 			void				_LeaveDeviceGone(bigtime_t goneSince);
 			void				_DiscardQueuedInputs();
 			void				_ReportDevicePresence(bool present);
+	static	int32				_PresenceThreadEntry(void* data);
+			int32				_PresenceThread();
+			void				_StartPresenceWatch();
+			void				_StopPresenceWatch();
 
 			void	 			_AllocateBuffers(node_output& channel);
 			int32				_RecordBufferCount();
@@ -353,6 +357,12 @@ private:
 
 			int32				fQuitThread;
 			thread_id			fThread;
+			// Set while the device is unplugged (between the reports of
+			// _ReportDevicePresence()); the output thread or, while that is
+			// stopped, the presence thread watches for it to come back.
+			int32				fDeviceGone;
+			int32				fQuitPresence;
+			thread_id			fPresenceThread;
 			MultiAudioDevice*	fDevice;
 			BParameterWeb*		fWeb;
 			// The output and input rates and the driver's default buffer
