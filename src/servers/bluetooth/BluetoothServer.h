@@ -63,6 +63,11 @@ public:
 	virtual void AppActivated(bool act);
 	virtual void MessageReceived(BMessage *message);
 
+	// scripting, for hey and the like (Scripting.cpp)
+	virtual BHandler* ResolveSpecifier(BMessage* message, int32 index,
+		BMessage* specifier, int32 what, const char* property);
+	virtual status_t GetSupportedSuites(BMessage* data);
+
 	static int32 SDPServerThread(void* data);
 	
 	/* Messages reply */
@@ -95,6 +100,10 @@ private:
 	void				_RescanDevices();
 
 	LocalDeviceImpl*	LocateDelegateFromMessage(BMessage* message);
+
+	bool				_HandleScripting(BMessage* message);
+	ServerRemoteDevice*	_FindDevice(LocalDeviceImpl* local,
+							BMessage* specifier, int32 what);
 
 	void 				ShowWindow(BWindow* pWindow);
 

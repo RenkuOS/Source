@@ -16,6 +16,7 @@ Application bluetooth_server
 	LocalDeviceHandler.cpp
 	LocalDeviceImpl.cpp
 	Notifications.cpp
+	Scripting.cpp
 	SDPServer.cpp
 	SDPClient.cpp
 	: be network libbluetooth.so localestub
