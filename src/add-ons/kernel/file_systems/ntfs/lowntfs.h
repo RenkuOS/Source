@@ -32,7 +32,8 @@ enum {
 	CLOSE_COMPRESSED = 2,
 	CLOSE_ENCRYPTED = 4,
 	CLOSE_DMTIME = 8,
-	CLOSE_REPARSE = 16
+	CLOSE_REPARSE = 16,
+	CLOSE_UNLINKED = 32
 };
 
 u64 ntfs_fuse_inode_lookup(struct lowntfs_context *ctx, u64 parent, const char* name);
