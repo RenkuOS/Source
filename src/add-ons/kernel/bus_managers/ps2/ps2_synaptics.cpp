@@ -360,9 +360,15 @@ get_synaptics_movment(synaptics_cookie *cookie, touchpad_movement *_event, bigti
 			event_buffer[0], event_buffer[1], event_buffer[2], event_buffer[3], event_buffer[4],
 			event_buffer[5], wValue);
 
-		if (event.zPressure < MIN_PRESSURE)
+		if (event.zPressure < MIN_PRESSURE) {
+			// No finger. movement_maker takes a finger width of 0 for two
+			// fingers and 1 for three, so give a single finger's width, as
+			// for the lift reported below: with 0, lifting the finger
+			// cancelled every tap, and every press of a physical button
+			// below the pad became a right click when "Finger click" is on.
 			event.fingers = 0;
-		else if (wValue <= 1) {
+			event.fingerWidth = 4;
+		} else if (wValue <= 1) {
 			// Multiple fingers detected, report the finger count.
 			event.fingers = (1 << (2 + wValue)) - 1;
 
