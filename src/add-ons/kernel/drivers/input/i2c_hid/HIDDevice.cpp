@@ -47,7 +47,9 @@ HIDDevice::HIDDevice(uint16 descriptorAddress, i2c_device_interface* i2c,
 		fProtocolHandlerList(NULL),
 		fDescriptorAddress(descriptorAddress),
 		fI2C(i2c),
-		fI2CCookie(i2cCookie)
+		fI2CCookie(i2cCookie),
+		fInputThread(-1),
+		fStopInput(0)
 {
 	// fetch HID descriptor
 	fStatus = _FetchBuffer((uint8*)&fDescriptorAddress,
@@ -56,19 +58,6 @@ HIDDevice::HIDDevice(uint16 descriptorAddress, i2c_device_interface* i2c,
 		ERROR("failed to fetch HID descriptor\n");
 		return;
 	}
-
-#if 0
-	// _Reset needs fDescriptor to be able to send a reset command to the device, so we can do it
-	// only now after fetching the HID descriptor.
-	// But resetting here does not work: the HID report cannot be fetched after a report.
-	// For now, let's assume the BIOS has set up the device in a reasonable state and we don't need
-	// to do a reset.
-	fStatus = _Reset();
-	if (fStatus != B_OK) {
-		ERROR("failed to execute reset command\n");
-		return;
-	}
-#endif
 
 	// fetch HID Report descriptor
 
@@ -137,6 +126,15 @@ HIDDevice::HIDDevice(uint16 descriptorAddress, i2c_device_interface* i2c,
 		return;
 	}
 
+	// Reset the device, as the specification asks of the host before it
+	// uses it: some devices, like the Goodix touchpad 27c6:01e0, send no
+	// input report until then. The device answers with a report of length
+	// 0, which has to be read before anything else.
+	if (_Reset() == B_OK)
+		_WaitForResetResponse();
+	else
+		ERROR("failed to reset the device\n");
+
 	for (uint32 i = 0; i < fParser.CountReports(HID_REPORT_TYPE_FEATURE); i++) {
 		HIDReport *report = fParser.ReportAt(HID_REPORT_TYPE_FEATURE, i);
 
@@ -147,7 +145,7 @@ HIDDevice::HIDDevice(uint16 descriptorAddress, i2c_device_interface* i2c,
 			B_HID_UID_DIG_DEVICE_MODE);
 
 		if (deviceMode) {
-			status_t result = MaybeScheduleTransfer(report);
+			status_t result = _FetchFeatureReport(report);
 
 			if (result != B_OK)
 				continue;
@@ -163,6 +161,25 @@ HIDDevice::HIDDevice(uint16 descriptorAddress, i2c_device_interface* i2c,
 				if (result != B_OK)
 					TRACE_ALWAYS("Failed to set trackpad mode\n");
 			}
+		}
+
+		// A Windows Precision Touchpad reports contacts and the button only
+		// while its surface and button switches are on. They can be off
+		// after a reset, as on the Goodix touchpad 27c6:01e0.
+		HIDReportItem *surfaceSwitch = report->FindItem(
+			B_HID_USAGE_PAGE_DIGITIZER, B_HID_UID_DIG_SURFACE_SWITCH);
+		HIDReportItem *buttonSwitch = report->FindItem(
+			B_HID_USAGE_PAGE_DIGITIZER, B_HID_UID_DIG_BUTTON_SWITCH);
+
+		if ((surfaceSwitch != NULL || buttonSwitch != NULL)
+			&& _FetchFeatureReport(report) == B_OK) {
+			report->DoneProcessing();
+			if (surfaceSwitch != NULL)
+				surfaceSwitch->SetData(1);
+			if (buttonSwitch != NULL)
+				buttonSwitch->SetData(1);
+			if (report->SendReport() != B_OK)
+				TRACE_ALWAYS("Failed to turn the surface and button on\n");
 		}
 
 		// we do nothing with this value other than debugging
@@ -200,6 +217,16 @@ HIDDevice::HIDDevice(uint16 descriptorAddress, i2c_device_interface* i2c,
 		}
 	}
 
+	if (fInputReady != NULL) {
+		// With an input ready line, a thread reads each report as soon as
+		// the device has it, and the handlers wait for it with their own
+		// timeouts: movement_maker needs them to end a tap.
+		fInputThread = spawn_kernel_thread(_InputThread, "i2c_hid input",
+			B_REAL_TIME_DISPLAY_PRIORITY, this);
+		if (fInputThread >= 0)
+			resume_thread(fInputThread);
+	}
+
 	ProtocolHandler::AddHandlers(*this, fProtocolHandlerList,
 		fProtocolHandlerCount);
 	fStatus = B_OK;
@@ -215,6 +242,12 @@ HIDDevice::~HIDDevice()
 		handler = next;
 	}
 
+	if (fInputThread >= 0) {
+		atomic_set(&fStopInput, 1);
+		status_t result;
+		wait_for_thread(fInputThread, &result);
+	}
+
 	free(fTransferBuffer);
 	delete fInputReady;
 }
@@ -223,7 +256,8 @@ HIDDevice::~HIDDevice()
 status_t
 HIDDevice::Open(ProtocolHandler *handler, uint32 flags)
 {
-	atomic_add(&fOpenCount, 1);
+	if (atomic_add(&fOpenCount, 1) == 0)
+		_SetPower(I2C_HID_POWER_ON);
 
 	return B_OK;
 }
@@ -232,10 +266,10 @@ HIDDevice::Open(ProtocolHandler *handler, uint32 flags)
 status_t
 HIDDevice::Close(ProtocolHandler *handler)
 {
-	// TODO what's the use for fOpenCount? It's not referenced anywhere and this function powers
-	// the device off in any case.
-	atomic_add(&fOpenCount, -1);
-	_SetPower(I2C_HID_POWER_OFF);
+	// A device can be opened through several handlers (a touchpad is both a
+	// mouse and a tablet): power it off only when the last one is closed.
+	if (atomic_add(&fOpenCount, -1) == 1)
+		_SetPower(I2C_HID_POWER_OFF);
 
 	return B_OK;
 }
@@ -253,6 +287,11 @@ HIDDevice::MaybeScheduleTransfer(HIDReport *report)
 {
 	if (fRemoved)
 		return ENODEV;
+
+	if (fInputThread >= 0 && report->Type() == HID_REPORT_TYPE_INPUT) {
+		// the input thread reads the reports
+		return B_OK;
+	}
 
 	if (atomic_get_and_set(&fTransferScheduled, 1) != 0) {
 		// someone else already caused a transfer to be scheduled
@@ -278,8 +317,21 @@ HIDDevice::MaybeScheduleTransfer(HIDReport *report)
 		}
 	}
 
-	status_t status = _FetchBuffer((uint8*)&fDescriptor.wInputRegister,
-		sizeof(fDescriptor.wInputRegister), fTransferBuffer, fDescriptor.wMaxInputLength);
+	return _FetchInput();
+}
+
+
+/*!	Reads an input report and hands it to the parser. The caller has set
+	fTransferScheduled, which is cleared here.
+*/
+status_t
+HIDDevice::_FetchInput()
+{
+	// An input report is read without writing the input register first
+	// (HID over I2C 1.0, section 6.1.3). Some devices accept the register,
+	// others, like the Goodix touchpad 27c6:01e0, then return no report.
+	status_t status = _FetchBuffer(NULL, 0, fTransferBuffer,
+		fDescriptor.wMaxInputLength);
 	if (status != B_OK) {
 		atomic_set(&fTransferScheduled, 0);
 		ERROR("failed to fetch HID report\n");
@@ -298,6 +350,30 @@ HIDDevice::MaybeScheduleTransfer(HIDReport *report)
 	fParser.SetReport(status,
 		(uint8*)((addr_t)fTransferBuffer + 2), actualLength);
 
+	return B_OK;
+}
+
+
+/*!	Reads the reports while the device is open, as soon as its input ready
+	line says that it has one.
+*/
+/*static*/ status_t
+HIDDevice::_InputThread(void* cookie)
+{
+	HIDDevice* device = (HIDDevice*)cookie;
+	while (atomic_get(&device->fStopInput) == 0 && !device->fRemoved) {
+		if (atomic_get(&device->fOpenCount) == 0) {
+			snooze(100000);
+			continue;
+		}
+		if (!device->fInputReady->IsAsserted()
+			|| atomic_get_and_set(&device->fTransferScheduled, 1) != 0) {
+			snooze(kInputReadyPollInterval);
+			continue;
+		}
+		if (device->_FetchInput() != B_OK)
+			snooze(10000);
+	}
 	return B_OK;
 
 }
@@ -395,6 +471,41 @@ HIDDevice::_Reset()
 
 	snooze(10000);
 	return B_OK;
+}
+
+
+/*!	Reads input until the device answers the reset with a report of length 0,
+	for at most one second.
+*/
+void
+HIDDevice::_WaitForResetResponse()
+{
+	for (int tries = 0; tries < 200; tries++) {
+		status_t status = _FetchBuffer(NULL, 0, fTransferBuffer,
+			fDescriptor.wMaxInputLength);
+		if (status == B_OK && fTransferBuffer[0] == 0
+			&& fTransferBuffer[1] == 0) {
+			return;
+		}
+		snooze(5000);
+	}
+	TRACE_ALWAYS("no reset response from the device\n");
+}
+
+
+/*!	Reads a feature report with GET_REPORT, into the report's items.
+*/
+status_t
+HIDDevice::_FetchFeatureReport(HIDReport* report)
+{
+	// _FetchReport() reads into the transfer buffer: the length field, the
+	// report ID (two bytes for IDs 15 and up), and the report.
+	if (report->ReportSize() + 4 > (size_t)fDescriptor.wMaxInputLength)
+		return B_BUFFER_OVERFLOW;
+
+	// 3 is the feature report type of the GET_REPORT command, as in
+	// SendReport(); HID_REPORT_TYPE_FEATURE is a different value.
+	return _FetchReport(3, report->ID(), report->ReportSize());
 }
 
 

@@ -293,9 +293,21 @@ static void apps_ssl_info_callback(const SSL *s, int where, int ret)
 /* static */ void
 BSecureSocket::Private::_CreateContext()
 {
-	// "SSLv23" means "any SSL or TLS version". We disable SSL v2 and v3 below
-	// to keep only TLS 1.0 and above.
-	sContext = SSL_CTX_new(SSLv23_method());
+	X509_VERIFY_PARAM* verifyParam = NULL;
+#ifdef TRACE_SESSION_KEY
+	FILE *keylog = NULL;
+	const char *logpath = NULL;
+#endif
+
+	// Use TLS-only version negotiation and require at least TLS 1.2. TLS 1.0
+	// and 1.1 are obsolete and must not be enabled merely because the runtime
+	// OpenSSL defaults still allow them.
+	sContext = SSL_CTX_new(TLS_method());
+	if (sContext == NULL)
+		return;
+
+	if (SSL_CTX_set_min_proto_version(sContext, TLS1_2_VERSION) != 1)
+		goto fail;
 
 #if TRACE_SSL
 	// For debugging purposes: get all SSL messages to the standard error.
@@ -314,10 +326,12 @@ BSecureSocket::Private::_CreateContext()
 	// Setup cipher suites.
 	// Only accept reasonably secure ones ("HIGH") and disable some known
 	// broken stuff (https://wiki.openssl.org/index.php/SSL/TLS_Client)
-	SSL_CTX_set_cipher_list(sContext, "HIGH:!aNULL:!PSK:!SRP:!MD5:!RC4");
+	if (SSL_CTX_set_cipher_list(sContext, "HIGH:!aNULL:!PSK:!SRP:!MD5:!RC4") != 1)
+		goto fail;
 
 	// Setup certificate verification
-	SSL_CTX_set_default_verify_file(sContext);
+	if (SSL_CTX_set_default_verify_file(sContext) != 1)
+		goto fail;
 
 	// Setup certificate callback
 	// OpenSSL defaults to SSL_VERIFY_NONE, which will trust any certificate
@@ -330,22 +344,21 @@ BSecureSocket::Private::_CreateContext()
 	// recognized certificate is found in the chain, instead of validating the
 	// whole chain, then seeing if the root certificate is known.
 #ifdef X509_V_FLAG_TRUSTED_FIRST
-	X509_VERIFY_PARAM* verifyParam = X509_VERIFY_PARAM_new();
-	X509_VERIFY_PARAM_set_flags(verifyParam, X509_V_FLAG_TRUSTED_FIRST);
-	SSL_CTX_set1_param(sContext, verifyParam);
-
-	// TODO we need to free this after freeing the SSL context (which we
-	// currently never do)
-	// X509_VERIFY_PARAM_free(verifyParam);
+	verifyParam = SSL_CTX_get0_param(sContext);
+	if (verifyParam == NULL
+		|| X509_VERIFY_PARAM_set_flags(verifyParam, X509_V_FLAG_TRUSTED_FIRST) != 1) {
+		goto fail;
+	}
 #endif
 
 	// Get an unique index number for storing application data in SSL
 	// structs. We will store a pointer to the BSecureSocket class there.
 	sDataIndex = SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL);
+	if (sDataIndex < 0)
+		goto fail;
 
 #ifdef TRACE_SESSION_KEY
-	FILE *keylog = NULL;
-	const char *logpath = getenv("SSLKEYLOGFILE");
+	logpath = getenv("SSLKEYLOGFILE");
 	if (logpath)
 		keylog = fopen(logpath, "w+");
 	if (keylog) {
@@ -353,6 +366,11 @@ BSecureSocket::Private::_CreateContext()
 		sKeyLogBIO = BIO_new_fp(keylog, BIO_NOCLOSE);
 	}
 #endif
+	return;
+
+fail:
+	SSL_CTX_free(sContext);
+	sContext = NULL;
 }
 
 
@@ -561,7 +579,13 @@ BSecureSocket::_SetupCommon(const char* host)
 	if (fPrivate->fSSL != NULL)
 		SSL_free(fPrivate->fSSL);
 
-	fPrivate->fSSL = SSL_new(BSecureSocket::Private::Context());
+	SSL_CTX* context = BSecureSocket::Private::Context();
+	if (context == NULL) {
+		BSocket::Disconnect();
+		return B_NO_MEMORY;
+	}
+
+	fPrivate->fSSL = SSL_new(context);
 	if (fPrivate->fSSL == NULL) {
 		BSocket::Disconnect();
 		return B_NO_MEMORY;
@@ -573,8 +597,16 @@ BSecureSocket::_SetupCommon(const char* host)
 
 	SSL_set_ex_data(fPrivate->fSSL, Private::sDataIndex, this);
 	if (host != NULL && host[0] != '\0') {
-		SSL_set_tlsext_host_name(fPrivate->fSSL, host);
-		X509_VERIFY_PARAM_set1_host(SSL_get0_param(fPrivate->fSSL), host, 0);
+		if (SSL_set_tlsext_host_name(fPrivate->fSSL, host) != 1
+			|| X509_VERIFY_PARAM_set1_host(SSL_get0_param(fPrivate->fSSL), host, 0) != 1) {
+			SSL_free(fPrivate->fSSL);
+			fPrivate->fSSL = NULL;
+			// SSL_free() also released the BIO passed to SSL_set_bio(). Clear
+			// our pointer so the destructor does not free it a second time.
+			fPrivate->fBIO = NULL;
+			BSocket::Disconnect();
+			return B_ERROR;
+		}
 	}
 
 	return B_OK;

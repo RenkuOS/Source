@@ -142,6 +142,15 @@ NodeManager::RescanDefaultNodes()
 }
 
 
+/*!	A node reported that its device went away or came back. */
+void
+NodeManager::DevicePresenceChanged(media_node_id node, bool present)
+{
+	// Not under this lock: DefaultManager only queues it, under its own.
+	fDefaultManager->DevicePresenceChanged(node, present);
+}
+
+
 // #pragma mark - Live node management
 
 

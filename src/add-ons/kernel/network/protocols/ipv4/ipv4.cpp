@@ -54,6 +54,8 @@
 	// slots in the fragment packet's hash
 #define FRAGMENT_TIMEOUT		60000000LL
 	// discard fragment after 60 seconds
+#define MAX_FRAGMENT_PACKETS	512
+	// packets being reassembled at the same time
 #define MAX_FRAGMENT_MEMORY		(4 * 1024 * 1024)
 	// new fragments are dropped while this many bytes are queued
 #define FRAGMENT_OVERHEAD		256
@@ -91,6 +93,7 @@ public:
 			FragmentPacket*&	HashTableLink() { return fNext; }
 
 	static	void				StaleTimer(struct net_timer* timer, void* data);
+	static	void				DeleteRemoved(FragmentPacket* packet);
 
 private:
 			FragmentPacket*		fNext;
@@ -497,6 +500,21 @@ FragmentPacket::StaleTimer(struct net_timer* timer, void* data)
 }
 
 
+/*!	Deletes a \a packet that the caller removed from sFragmentHash, holding
+	sFragmentLock. If the packet's timer hook already runs, it waits for that
+	lock, and it deletes the packet itself.
+*/
+/*static*/ void
+FragmentPacket::DeleteRemoved(FragmentPacket* packet)
+{
+	gStackModule->cancel_timer(&packet->fTimer);
+	if (gStackModule->is_timer_running(&packet->fTimer))
+		return;
+
+	delete packet;
+}
+
+
 //	#pragma mark -
 
 
@@ -593,6 +611,9 @@ reassemble_fragments(const ipv4_header &header, net_buffer** _buffer)
 
 	FragmentPacket* packet = sFragmentHash.Lookup(key);
 	if (packet == NULL) {
+		if (sFragmentHash.CountElements() >= MAX_FRAGMENT_PACKETS)
+			return B_NO_MEMORY;
+
 		// New fragment packet
 		packet = new (std::nothrow) FragmentPacket(key);
 		if (packet == NULL)
@@ -631,7 +652,7 @@ reassemble_fragments(const ipv4_header &header, net_buffer** _buffer)
 			// anymore
 
 		status = packet->Reassemble(buffer);
-		delete packet;
+		FragmentPacket::DeleteRemoved(packet);
 
 		// _buffer does not change
 		return status;
