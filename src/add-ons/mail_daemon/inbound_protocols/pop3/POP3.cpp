@@ -49,6 +49,8 @@
 #define POP3_RETRIEVAL_TIMEOUT 60000000
 #define CRLF	"\r\n"
 
+static const int32 kMaxLineLength = 65536;
+
 
 static void
 NotHere(BStringList& that, BStringList& otherList, BStringList* results)
@@ -715,6 +717,9 @@ POP3Protocol::Delete(int32 index)
 size_t
 POP3Protocol::MessageSize(int32 index)
 {
+	if (index < 0 || (size_t)index >= fSizes.size())
+		return 0;
+
 	return fSizes[index];
 }
 
@@ -743,6 +748,11 @@ POP3Protocol::ReceiveLine(BString& line)
 
 		if (c == '\n' || bytesReceived == 0)
 			break;
+
+		if (length >= kMaxLineLength) {
+			// Don't let a server grow the line without limit
+			return B_BUFFER_OVERFLOW;
+		}
 
 		if (c == '\r') {
 			flag = true;
@@ -787,8 +797,13 @@ POP3Protocol::SendCommand(const char* cmd)
 	}
 
 	fLog = "";
-	int32 length = ReceiveLine(fLog);
-	if (length <= 0 || fLog.ICompare("+OK", 3) == 0)
+	ssize_t length = ReceiveLine(fLog);
+	if (length < 0) {
+		printf("POP3Protocol::SendCommand \"%s\" could not read the "
+			"reply: %s\n", cmd, strerror(length));
+		return length;
+	}
+	if (length == 0 || fLog.ICompare("+OK", 3) == 0)
 		return B_OK;
 
 	if (fLog.ICompare("-ERR", 4) == 0) {
@@ -837,7 +852,8 @@ POP3Protocol::_RetrieveUniqueIDs()
 
 	BString result;
 	int32 uidOffset;
-	while (ReceiveLine(result) > 0) {
+	ssize_t length;
+	while ((length = ReceiveLine(result)) > 0) {
 		if (result.ByteAt(0) == '.')
 			break;
 
@@ -845,11 +861,13 @@ POP3Protocol::_RetrieveUniqueIDs()
 		result.Remove(0, uidOffset);
 		fUniqueIDs.Add(result);
 	}
+	if (length < 0)
+		return length;
 
 	if (SendCommand("LIST" CRLF) != B_OK)
 		return B_ERROR;
 
-	while (ReceiveLine(result) > 0) {
+	while ((length = ReceiveLine(result)) > 0) {
 		if (result.ByteAt(0) == '.')
 			break;
 
@@ -863,6 +881,8 @@ POP3Protocol::_RetrieveUniqueIDs()
 		fTotalSize += size;
 		fSizes.push_back(size);
 	}
+	if (length < 0)
+		return length;
 
 	return B_OK;
 }
