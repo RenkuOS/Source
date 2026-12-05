@@ -738,8 +738,12 @@ ModifiedPageQueue::_PageWriter()
 		else
 			pagesSinceLastSuccessfulWrite = 0;
 
-		if (failedPages == 0 && numPages >= 8)
-			fLastAveragePageWriteDuration = (system_time() - runStart) / numPages;
+		if (failedPages == 0 && numPages >= 8) {
+			// At least 1 us: a device writing into its cache could measure
+			// 0, and a queue with an estimate of 0 would never wait
+			fLastAveragePageWriteDuration
+				= max_c((system_time() - runStart) / numPages, 1);
+		}
 
 		if (!IsOverQuota())
 			sUnderQuotaCondition.NotifyAll();
