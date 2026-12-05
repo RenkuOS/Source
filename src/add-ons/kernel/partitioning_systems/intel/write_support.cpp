@@ -309,6 +309,14 @@ validate_resize_child(partition_data* partition, partition_data* child,
 
 	if (nextSibling && (nextOffset < childOffset + *size))
 		*size = nextOffset - childOffset;
+
+	// the table stores the size in 32 bits of sectors
+	const off_t maxSize = (off_t)UINT32_MAX * partition->block_size;
+	if (*size > maxSize)
+		*size = maxSize;
+	if (*size < childSize)
+		*size = childSize;
+
 	*size = sector_align(*size, partition->block_size);
 	return true;
 }

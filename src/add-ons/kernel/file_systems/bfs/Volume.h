@@ -147,6 +147,13 @@ public:
 								uint32* _offset = NULL);
 	static	status_t		Identify(int fd, disk_super_block* superBlock);
 
+			// growing the volume
+	static	status_t		GrowUnmounted(int fd, off_t size);
+			status_t		Grow(off_t size);
+
+			// for the list of mounted volumes in kernel_interface.cpp
+			DoublyLinkedListLink<Volume> fMountedLink;
+
 private:
 			status_t		_EraseUnusedBootBlock();
 
