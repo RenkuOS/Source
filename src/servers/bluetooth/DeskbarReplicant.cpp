@@ -15,6 +15,7 @@
 #include <Catalog.h>
 #include <Deskbar.h>
 #include <IconUtils.h>
+#include <MediaRoster.h>
 #include <MenuItem.h>
 #include <Message.h>
 #include <MessageRunner.h>
@@ -24,6 +25,9 @@
 #include <Roster.h>
 #include <String.h>
 
+#include <bluetooth/LocalDevice.h>
+#include <bluetooth/RemoteDevice.h>
+#include <bluetooth/bdaddrUtils.h>
 #include <bluetoothserver_p.h>
 
 
@@ -33,6 +37,9 @@ status_t our_image(image_info& image);
 const uint32 kMsgOpenBluetoothPreferences = 'obtp';
 const uint32 kMsgQuitBluetoothServer = 'qbts';
 const uint32 kMsgPollConnections = 'pbtc';
+const uint32 kMsgDeviceInfo = 'dinf';
+const uint32 kMsgDeviceAudioOutput = 'daud';
+const uint32 kMsgDeviceDisconnect = 'ddsc';
 
 const char* kDeskbarItemName = "BluetoothServerReplicant";
 const char* kClassName = "DeskbarReplicant";
@@ -40,6 +47,112 @@ const char* kClassName = "DeskbarReplicant";
 
 #undef B_TRANSLATION_CONTEXT
 #define B_TRANSLATION_CONTEXT "BluetoothReplicant"
+
+
+namespace {
+
+
+/*!	The output the Bluetooth audio media add-on made of the device, which it
+	names after it.
+*/
+bool
+bluetooth_audio_output(const char* deviceName, media_node* _node)
+{
+	BMediaRoster* roster = BMediaRoster::Roster();
+	if (roster == NULL)
+		return false;
+
+	BString name;
+	name.SetToFormat("%s (Bluetooth)", deviceName);
+	live_node_info live[32];
+	int32 count = 32;
+	media_format format;
+	format.type = B_MEDIA_RAW_AUDIO;
+	if (roster->GetLiveNodes(live, &count, &format, NULL, NULL,
+			B_BUFFER_CONSUMER | B_PHYSICAL_OUTPUT) != B_OK) {
+		return false;
+	}
+	for (int32 i = 0; i < count; i++) {
+		if (name == live[i].name) {
+			*_node = live[i].node;
+			return true;
+		}
+	}
+	return false;
+}
+
+
+bool
+is_audio_output(const media_node& node)
+{
+	BMediaRoster* roster = BMediaRoster::Roster();
+	media_node current;
+	if (roster == NULL || roster->GetAudioOutput(&current) != B_OK)
+		return false;
+	bool isOutput = current.node == node.node;
+	roster->ReleaseNode(current);
+	return isOutput;
+}
+
+
+/*!	Where the sound goes when the speakers stop being the output: the first
+	output that is not Bluetooth speakers (the sound card), else any other.
+*/
+bool
+other_audio_output(const media_node& node, media_node* _other)
+{
+	BMediaRoster* roster = BMediaRoster::Roster();
+	live_node_info live[32];
+	int32 count = 32;
+	media_format format;
+	format.type = B_MEDIA_RAW_AUDIO;
+	if (roster == NULL || roster->GetLiveNodes(live, &count, &format, NULL,
+			NULL, B_BUFFER_CONSUMER | B_PHYSICAL_OUTPUT) != B_OK) {
+		return false;
+	}
+	int32 found = -1;
+	for (int32 i = 0; i < count; i++) {
+		if (live[i].node.node == node.node)
+			continue;
+		if (!BString(live[i].name).EndsWith(" (Bluetooth)")) {
+			found = i;
+			break;
+		}
+		if (found < 0)
+			found = i;
+	}
+	if (found < 0)
+		return false;
+	*_other = live[found].node;
+	return true;
+}
+
+
+/*!	Makes the speakers the audio output, or no longer: in a thread of its
+	own, as the media server may take a moment and the Deskbar waits for
+	nobody. The speakers stay connected either way.
+*/
+status_t
+toggle_audio_output(void* data)
+{
+	BString* deviceName = (BString*)data;
+	media_node node;
+	if (bluetooth_audio_output(deviceName->String(), &node)) {
+		BMediaRoster* roster = BMediaRoster::Roster();
+		if (!is_audio_output(node))
+			roster->SetAudioOutput(node);
+		else {
+			media_node other;
+			if (other_audio_output(node, &other))
+				roster->SetAudioOutput(other);
+		}
+	}
+	delete deviceName;
+	return B_OK;
+}
+
+
+}	// namespace
 
 
 //	#pragma mark -
@@ -190,6 +303,52 @@ DeskbarReplicant::MessageReceived(BMessage* msg)
 			_AskConnectedDevices();
 			break;
 
+		case kMsgDeviceAudioOutput:
+		{
+			media_node node;
+			if (bluetooth_audio_output(msg->GetString("name", ""), &node)) {
+				BString* name = new BString(msg->GetString("name", ""));
+				thread_id thread = spawn_thread(toggle_audio_output,
+					"bluetooth audio output", B_NORMAL_PRIORITY, name);
+				if (thread < 0 || resume_thread(thread) != B_OK)
+					delete name;
+				break;
+			}
+			// no output for it yet: the preferences tell what to do
+		}
+			// fall through
+		case kMsgDeviceInfo:
+		{
+			// the preferences show the device, and do the action
+			BMessage show(BT_MSG_SHOW_DEVICE);
+			show.AddString("address", msg->GetString("address", ""));
+			if (msg->what == kMsgDeviceAudioOutput)
+				show.AddString("action", "audio output");
+			if (be_roster->IsRunning(BLUETOOTH_APP_SIGNATURE))
+				BMessenger(BLUETOOTH_APP_SIGNATURE).SendMessage(&show);
+			else
+				be_roster->Launch(BLUETOOTH_APP_SIGNATURE, &show);
+			break;
+		}
+
+		case kMsgDeviceDisconnect:
+		{
+			bdaddr_t address = bdaddrUtils::FromString(
+				msg->GetString("address", ""));
+			LocalDevice* local = LocalDevice::GetLocalDevice();
+			if (local == NULL)
+				break;
+			BObjectList<RemoteDevice> devices
+				= RemoteDevice::GetRemoteDevices(local);
+			for (int32 i = 0; i < devices.CountItems(); i++) {
+				if (bdaddrUtils::Compare(
+						devices.ItemAt(i)->GetBluetoothAddress(), address))
+					devices.ItemAt(i)->Disconnect(false);
+			}
+			_AskConnectedDevices();
+			break;
+		}
+
 		case BT_MSG_GET_CONNECTED_DEVICES:
 		{
 			int32 after = 0;
@@ -228,13 +387,43 @@ DeskbarReplicant::_ShowMenu(BPoint where)
 {
 	BPopUpMenu* menu = new BPopUpMenu(B_EMPTY_STRING, false, false);
 
-	// the connected devices on top
+	// the connected devices on top, each with what can be done with it
 	const char* name;
 	for (int32 i = 0; fConnected.FindString("name", i, &name) == B_OK; i++) {
-		BMenuItem* item = new BMenuItem(name[0] != '\0' ? name
-			: B_TRANSLATE("Unnamed device"), NULL);
-		item->SetEnabled(false);
-		menu->AddItem(item);
+		BString label(name[0] != '\0' ? name : B_TRANSLATE("Unnamed device"));
+		int32 battery = fConnected.GetInt32("battery", i, -1);
+		if (battery >= 0)
+			label << " \xC2\xB7 " << battery << "%";
+		const char* address = fConnected.GetString("address", i, "");
+
+		BMenu* deviceMenu = new BMenu(label.String());
+		BMessage* info = new BMessage(kMsgDeviceInfo);
+		info->AddString("address", address);
+		deviceMenu->AddItem(new BMenuItem(B_TRANSLATE("Details" B_UTF8_ELLIPSIS),
+			info));
+		// speakers: by their services, or by the output the Bluetooth audio
+		// add-on made of them (the services of a device that connected by
+		// itself may not be read yet)
+		media_node node;
+		bool hasOutput = bluetooth_audio_output(name, &node);
+		if (hasOutput || fConnected.GetBool("audio sink", i, false)) {
+			// marked while it is the output: a click takes the sound to the
+			// sound card and back, the speakers stay connected
+			BMessage* output = new BMessage(kMsgDeviceAudioOutput);
+			output->AddString("name", name);
+			output->AddString("address", address);
+			BMenuItem* item = new BMenuItem(
+				B_TRANSLATE("Use as audio output"), output);
+			item->SetMarked(hasOutput && is_audio_output(node));
+			deviceMenu->AddItem(item);
+		}
+		deviceMenu->AddSeparatorItem();
+		BMessage* disconnect = new BMessage(kMsgDeviceDisconnect);
+		disconnect->AddString("address", address);
+		deviceMenu->AddItem(new BMenuItem(B_TRANSLATE("Disconnect"),
+			disconnect));
+		deviceMenu->SetTargetForItems(this);
+		menu->AddItem(deviceMenu);
 	}
 	if (menu->CountItems() == 0) {
 		BMenuItem* item = new BMenuItem(B_TRANSLATE("No device connected"),

@@ -1,4 +1,4 @@
-1	italian	x-vnd.Haiku-bluetooth_server	3418434903
+1	italian	x-vnd.Haiku-bluetooth_server	3365780737
 Stopping the Bluetooth server failed.	BluetoothReplicant		Arresto del server Bluetooth non riuscito.
 Bluetooth error	BluetoothReplicant		Errore bluetooth
 Settings…	BluetoothReplicant		Impostazioni…
@@ -18,3 +18,14 @@ Paired	Notifications		Associato
 %device% is paired and connects when it is switched on.	Notifications		%device% è associato e si collegherà da solo quando lo accendi.
 Pairing failed	Notifications		Associazione non riuscita
 %device% could not be paired. Put it in pairing mode and try again.	Notifications		Non è stato possibile associare %device%. Mettilo in modalità di associazione e riprova.
+Pair	Notifications		Associa
+%device% wants to pair.\n\nCheck that it shows the same number:\n\n%passkey%	Notifications		%device% chiede di associarsi.\n\nControlla che mostri lo stesso numero:\n\n%passkey%
+OK	Notifications		OK
+Cancel	Notifications		Annulla
+To pair %device%, type on it:\n\n%passkey%\n\nthen press Enter.	Notifications		Per associare %device%, digita su di esso:\n\n%passkey%\n\npoi premi Invio.
+Bluetooth pairing	Notifications		Associazione Bluetooth
+Details…	BluetoothReplicant		Dettagli…
+Use as audio output	BluetoothReplicant		Usa come uscita audio
+Disconnect	BluetoothReplicant		Disconnetti
+Pairing lost	Notifications		Associazione persa
+%device% no longer accepts this computer. Remove the computer from the device's own list if it has one, then pair it again.	Notifications		%device% non accetta più questo computer. Se il dispositivo ha un suo elenco di dispositivi associati, togli il computer da lì, poi associalo di nuovo.

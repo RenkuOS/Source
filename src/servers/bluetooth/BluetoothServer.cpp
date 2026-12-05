@@ -13,6 +13,8 @@
 #include <Entry.h>
 #include <Deskbar.h>
 #include <Directory.h>
+#include <File.h>
+#include <FindDirectory.h>
 #include <Message.h>
 #include <MessageRunner.h>
 #include <Path.h>
@@ -28,18 +30,23 @@
 #include <bluetooth/L2CAP/btL2CAP.h>
 #include <bluetooth/bluetooth.h>
 #include <bluetooth/bdaddrUtils.h>
+#include <bluetooth/LinkKeyUtils.h>
 
 #include "BluetoothServer.h"
+#include "HIDProfile.h"
 
 
-static const uint32 kMsgSetConnectable = 'stCn';
-static const uint32 kMsgAllowRoleSwitch = 'alRs';
 #include "Debug.h"
 #include "DeskbarReplicant.h"
-#include "HIDProfile.h"
 #include "LocalDeviceImpl.h"
+#include "Notifications.h"
 #include "SDPServer.h"
 #include "SDPClient.h"
+#include "SettingsFile.h"
+
+
+// a bond changed (BondStore::Listener): to the watchers, from the looper
+static const uint32 kMsgBondChanged = 'btBX';
 
 
 status_t
@@ -72,8 +79,16 @@ DispatchEvent(struct hci_event_header* header, int32 code, size_t size)
 BluetoothServer::BluetoothServer()
 	:
 	BApplication(BLUETOOTH_SIGNATURE),
-	fDevicesLock("bluetooth devices")
+	fDevicesLock("bluetooth devices"),
+	fStoresLock("bluetooth stores"),
+	fKeyVault(NULL),
+	fBondStores(2),
+	fDeviceCaches(2)
 {
+	BPath directory;
+	if (_StateDirectory(directory) == B_OK)
+		fKeyVault = new(std::nothrow) FileKeyVault(directory);
+
 	fDeviceManager = new DeviceManager();
 	fLocalDevicesList.MakeEmpty();
 	fWatchersList.MakeEmpty();
@@ -110,6 +125,14 @@ bool BluetoothServer::QuitRequested(void)
 		_RemoveLocalDevice(fLocalDevicesList.ItemAt(0));
 	fDevicesLock.Unlock();
 
+	// after the controllers, which borrow them
+	fStoresLock.Lock();
+	fDeviceCaches.MakeEmpty();
+	fBondStores.MakeEmpty();
+	delete fKeyVault;
+	fKeyVault = NULL;
+	fStoresLock.Unlock();
+
 	_RemoveDeskbarIcon();
 
 	fSDPServer->Stop();
@@ -131,26 +154,79 @@ void BluetoothServer::ArgvReceived(int32 argc, char **argv)
 }
 
 
+/*!	The server once stayed with two threads and answered nothing after it
+	was started again, and could not be made to do it again. The steps of
+	the start are logged when they take long, and a watchdog tells which
+	one has not ended after 10 s.
+*/
+static const char* volatile sStartStep = NULL;
+
+
+static status_t
+start_watchdog(void*)
+{
+	snooze(10000000);
+	const char* step = sStartStep;
+	if (step != NULL) {
+		syslog(LOG_WARNING, "bluetooth_server: starting, still in %s after "
+			"10 s\n", step);
+	}
+	return B_OK;
+}
+
+
+static void
+log_slow_step(const char* step, bigtime_t start)
+{
+	bigtime_t duration = system_time() - start;
+	if (duration > 2000000) {
+		syslog(LOG_WARNING, "bluetooth_server: starting, %s took %" B_PRId64
+			" ms\n", step, duration / 1000);
+	}
+}
+
+
 void BluetoothServer::ReadyToRun(void)
 {
+	thread_id watchdog = spawn_thread(start_watchdog,
+		"bluetooth start watchdog", B_LOW_PRIORITY, NULL);
+	if (watchdog >= 0)
+		resume_thread(watchdog);
+
+	sStartStep = "watching the devices";
+	bigtime_t start = system_time();
 	fDeviceManager->StartMonitoringDevice("bluetooth/h2");
 	fDeviceManager->StartMonitoringDevice("bluetooth/h3");
 	fDeviceManager->StartMonitoringDevice("bluetooth/h4");
 	fDeviceManager->StartMonitoringDevice("bluetooth/h5");
+	log_slow_step("watching the devices", start);
 
+	sStartStep = "the event listener";
+	start = system_time();
 	if (fEventListener2->Launch() != B_OK)
 		TRACE_BT("General: Bluetooth event listener failed\n");
 	else
 		TRACE_BT("General: Bluetooth event listener Ready\n");
+	log_slow_step("the event listener", start);
 
+	sStartStep = "the Deskbar icon";
+	start = system_time();
 	_InstallDeskbarIcon();
+	log_slow_step("the Deskbar icon", start);
 
+	sStartStep = "the SDP server";
+	start = system_time();
 	status_t status = fSDPServer->Start();
 	if (status != B_OK)
 		TRACE_BT("BluetoothServer: Failed launching the SDP server thread\n");
+	log_slow_step("the SDP server", start);
 
+	sStartStep = "listening for HID devices";
+	start = system_time();
 	if (HIDProfile::Listen() != B_OK)
 		TRACE_BT("BluetoothServer: Failed listening for HID devices\n");
+	log_slow_step("listening for HID devices", start);
+	sStartStep = NULL;
 }
 
 
@@ -203,20 +279,79 @@ void BluetoothServer::MessageReceived(BMessage* message)
 		}
 		break;
 
+		case BT_MSG_GET_BONDED_DEVICES:
+		{
+			BMessage reply(BT_MSG_GET_BONDED_DEVICES);
+			BAutolock locker(fStoresLock);
+			for (int32 i = 0; i < fBondStores.CountItems(); i++) {
+				BondStore* bonds = fBondStores.ItemAt(i);
+				DeviceCache* devices = DeviceCacheFor(bonds->Adapter());
+				BMessage described;
+				bonds->Describe(described);
+				BMessage bond;
+				for (int32 j = 0; described.FindMessage("bond", j, &bond)
+						== B_OK; j++) {
+					const void* data;
+					ssize_t size;
+					if (bond.FindData("address", B_RAW_TYPE, &data, &size)
+							!= B_OK || size != sizeof(bdaddr_t)) {
+						continue;
+					}
+					DeviceRecord record;
+					if (devices != NULL)
+						devices->Get(*(const bdaddr_t*)data, record);
+					BMessage device;
+					device.AddData("address", B_RAW_TYPE, data, size);
+					device.AddString("name", record.name);
+					device.AddData("class", B_RAW_TYPE, record.deviceClass,
+						sizeof(record.deviceClass));
+					for (uint8 k = 0; k < record.serviceClassCount; k++) {
+						device.AddUInt16("service class",
+							record.serviceClasses[k]);
+					}
+					reply.AddMessage("device", &device);
+				}
+			}
+			message->SendReply(&reply);
+			return;
+		}
+
+		case kMsgBondChanged:
+		{
+			BMessage notice(*message);
+			notice.what = BT_NOTICE_BONDS_CHANGED;
+			SendNotices(BT_NOTICE_BONDS_CHANGED, &notice);
+			break;
+		}
+
 		case kMsgRescanDevices:
 			_RescanDevices();
 			break;
 
-		case kMsgSetConnectable:
-		case kMsgAllowRoleSwitch:
+		case kMsgPairingConfirmation:
+		{
+			// the answer of the user to a pairing window
+			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
+			const bdaddr_t* address;
+			ssize_t size;
+			int32 which;
+			if (lDeviceImpl != NULL
+				&& message->FindData("bdaddr", B_ANY_TYPE,
+					(const void**)&address, &size) == B_OK
+				&& size == sizeof(bdaddr_t)
+				&& message->FindInt32("which", &which) == B_OK) {
+				lDeviceImpl->UserConfirmationAnswer(*address, which == 1);
+			}
+			break;
+		}
+
+		case kMsgInitTimeout:
 		{
 			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
-			if (lDeviceImpl == NULL)
-				return;
-			if (message->what == kMsgSetConnectable)
-				lDeviceImpl->SetConnectable();
-			else
-				lDeviceImpl->AllowRoleSwitch();
+			if (lDeviceImpl != NULL) {
+				lDeviceImpl->InitTimeout(message->GetInt32("step", -1),
+					message->GetInt32("tries", -1));
+			}
 			return;
 		}
 
@@ -290,10 +425,17 @@ void BluetoothServer::MessageReceived(BMessage* message)
 
 			const bdaddr_t* bdaddr;
 			ssize_t addr_size;
-			message->FindData("bdaddr", B_ANY_TYPE, (const void**)&bdaddr, &addr_size);
+			if (message->FindData("bdaddr", B_ANY_TYPE,
+					(const void**)&bdaddr, &addr_size) != B_OK
+				|| addr_size != sizeof(bdaddr_t)) {
+				break;
+			}
 
 			ServerRemoteDevice* rd = lDeviceImpl->RemoteDeviceByAddr(*bdaddr);
-			lDeviceImpl->RemoveRemoteDevice(rd);
+			if (rd != NULL)
+				lDeviceImpl->RemoveRemoteDevice(rd);
+			else if (lDeviceImpl->Bonds() != NULL)
+				lDeviceImpl->Bonds()->Remove(*bdaddr);
 		}
 		break;
 
@@ -331,6 +473,7 @@ void BluetoothServer::MessageReceived(BMessage* message)
 					sizeof(rd->classOfDevice));
 				device.AddUInt16("clock_offset", rd->clock_offset);
 				device.AddUInt8("pscan_rep_mode", rd->pscan_rep_mode);
+				device.AddBool("trusted", lDeviceImpl->IsBonded(rd->bdaddr));
 
 				reply.AddMessage("remote", &device);
 			}
@@ -353,9 +496,49 @@ void BluetoothServer::MessageReceived(BMessage* message)
 						rd->classOfDevice, sizeof(rd->classOfDevice));
 					reply.AddString("address",
 						bdaddrUtils::ToString(rd->bdaddr));
+					reply.AddInt32("battery",
+						HIDProfile::BatteryLevel(rd->bdaddr));
+					bool sink = false;
+					for (uint8 k = 0; k < rd->serviceClassCount; k++)
+						sink = sink || rd->serviceClasses[k] == 0x110b;
+					reply.AddBool("audio sink", sink);
 				}
 			}
 			reply.what = BT_MSG_GET_CONNECTED_DEVICES;
+			message->SendReply(&reply);
+			return;
+		}
+
+		case BT_MSG_GET_DEVICE_INFO:
+		{
+			const char* address;
+			if (message->FindString("address", &address) != B_OK)
+				break;
+			bdaddr_t bdaddr = bdaddrUtils::FromString(address);
+			for (int32 i = 0; i < fLocalDevicesList.CountItems(); i++) {
+				LocalDeviceImpl* local = fLocalDevicesList.ItemAt(i);
+				ServerRemoteDevice* rd = local->RemoteDeviceByAddr(bdaddr);
+				if (rd == NULL)
+					continue;
+				reply.AddString("name", rd->friendly_name);
+				reply.AddString("address", bdaddrUtils::ToString(rd->bdaddr));
+				reply.AddData("class_of_device", B_RAW_TYPE,
+					rd->classOfDevice, sizeof(rd->classOfDevice));
+				reply.AddInt8("connection state", (int8)rd->conn_state);
+				reply.AddBool("encrypted", rd->encryption_enabled != 0
+					&& rd->conn_state == RemoteDevice::CONNECTED);
+				BondRecord bond;
+				bool bonded = local->Bonds() != NULL
+					&& local->Bonds()->GetBond(rd->bdaddr, bond);
+				reply.AddBool("paired", bonded);
+				reply.AddUInt8("key type",
+					bonded ? bond.keyType : kLinkKeyUnknown);
+				for (uint8 k = 0; k < rd->serviceClassCount; k++)
+					reply.AddUInt16("service class", rd->serviceClasses[k]);
+				reply.AddInt32("battery", HIDProfile::BatteryLevel(rd->bdaddr));
+				break;
+			}
+			reply.what = BT_MSG_GET_DEVICE_INFO;
 			message->SendReply(&reply);
 			return;
 		}
@@ -440,15 +623,7 @@ BluetoothServer::_AddLocalDevice(const char* path)
 
 	/* TODO: This should be by user request only! */
 	lDeviceImpl->Launch();
-
-	// Commands sent right after the controller is opened, or right
-	// after another one, can get lost: one at a time, a bit later.
-	BMessage connectable(kMsgSetConnectable);
-	connectable.AddInt32("hci_id", lDeviceImpl->GetID());
-	BMessageRunner::StartSending(be_app_messenger, &connectable, 1000000, 1);
-	BMessage roleSwitch(kMsgAllowRoleSwitch);
-	roleSwitch.AddInt32("hci_id", lDeviceImpl->GetID());
-	BMessageRunner::StartSending(be_app_messenger, &roleSwitch, 1500000, 1);
+	lDeviceImpl->StartInit();
 }
 
 
@@ -518,18 +693,33 @@ BluetoothServer::_LocalDeviceByPath(const char* path)
 void
 BluetoothServer::StartServices(ServerRemoteDevice* rd)
 {
-	// One thread at a time per device: encryption goes on again after a
-	// pause (a role switch before Bluetooth 2.1 does that), and two threads
-	// filled the same services message at once.
-	if (atomic_test_and_set(&rd->services_running, 1, 0) != 0)
-		return;
-
 	thread_id thread = spawn_thread(_ServicesThread, "bluetooth services",
 		B_NORMAL_PRIORITY, rd);
 	if (thread >= 0)
 		resume_thread(thread);
-	else
-		atomic_set(&rd->services_running, 0);
+}
+
+
+/*!	Reads the services of a device that connected to us, which opens its
+	channels itself: what it offers is known all the same. A pair of speakers
+	paired when they connected was not known as such (an Audio Sink), and
+	the Deskbar offered no audio output for it.
+*/
+void
+BluetoothServer::ReadServices(ServerRemoteDevice* rd)
+{
+	thread_id thread = spawn_thread(_ReadServicesThread,
+		"bluetooth services", B_NORMAL_PRIORITY, rd);
+	if (thread >= 0)
+		resume_thread(thread);
+}
+
+
+/*static*/ status_t
+BluetoothServer::_ReadServicesThread(void* data)
+{
+	((BluetoothServer*)be_app)->DiscoverServices((ServerRemoteDevice*)data);
+	return B_OK;
 }
 
 
@@ -540,7 +730,6 @@ BluetoothServer::_ServicesThread(void* data)
 	BluetoothServer* server = (BluetoothServer*)be_app;
 	server->DiscoverServices(rd);
 	server->NotifyServices(rd);
-	atomic_set(&rd->services_running, 0);
 	return B_OK;
 }
 
@@ -556,6 +745,7 @@ BluetoothServer::DiscoverServices(ServerRemoteDevice* rd)
 		SDPClient sdpClient(rd);
 		if (sdpClient.Start() >= 0 && sdpClient.RequestServiceRecords() == B_OK) {
 			TRACE_BT("SDP: Service records loaded successfully\n");
+			_KeepServiceClasses(rd, sdpClient);
 			return;
 		}
 		TRACE_BT("SDP: Error service records could not be loaded\n");
@@ -563,6 +753,234 @@ BluetoothServer::DiscoverServices(ServerRemoteDevice* rd)
 	}
 
 	// rd->services.PrintToStream();
+}
+
+
+/*!	The service classes of the records just read are kept with the paired
+	device: the media add-on knows speakers by them (Audio Sink) without
+	asking them again.
+*/
+void
+BluetoothServer::_KeepServiceClasses(ServerRemoteDevice* rd,
+	SDPClient& client)
+{
+	uint16 classes[B_COUNT_OF(rd->serviceClasses)];
+	int32 count = client.ServiceClasses(classes, B_COUNT_OF(classes));
+	if (count == 0)
+		return;
+
+	BAutolock locker(fDevicesLock);
+	if (count == rd->serviceClassCount
+		&& memcmp(classes, rd->serviceClasses, count * sizeof(uint16)) == 0)
+		return;
+	memcpy(rd->serviceClasses, classes, count * sizeof(uint16));
+	rd->serviceClassCount = count;
+
+	for (int32 i = 0; i < fLocalDevicesList.CountItems(); i++) {
+		LocalDeviceImpl* local = fLocalDevicesList.ItemAt(i);
+		if (local->RemoteDeviceByAddr(rd->bdaddr) == rd) {
+			local->ServicesRead(rd);
+			break;
+		}
+	}
+}
+
+
+//	#pragma mark - bonds and known devices
+
+
+/*!	The bonds of an adapter, read when it is first asked for. The first
+	time an adapter has none, those of the file the server kept before
+	(Bluetooth_paired_devices) are taken in.
+*/
+BondStore*
+BluetoothServer::BondStoreFor(const bdaddr_t& adapter)
+{
+	BAutolock locker(fStoresLock);
+	for (int32 i = 0; i < fBondStores.CountItems(); i++) {
+		BondStore* bonds = fBondStores.ItemAt(i);
+		if (bdaddrUtils::Compare(bonds->Adapter(), adapter))
+			return bonds;
+	}
+
+	BPath directory;
+	if (fKeyVault == NULL || _StateDirectory(directory) != B_OK)
+		return NULL;
+	DeviceCache* devices = DeviceCacheFor(adapter);
+	if (devices == NULL)
+		return NULL;
+
+	BPath adapterDirectory;
+	BPath bondsFile;
+	bool firstTime = SettingsFile::AdapterDirectory(directory, adapter,
+			adapterDirectory) == B_OK
+		&& bondsFile.SetTo(adapterDirectory.Path(), "bonds") == B_OK
+		&& !BEntry(bondsFile.Path()).Exists();
+
+	BondStore* bonds = new(std::nothrow) BondStore(directory, adapter,
+		fKeyVault);
+	if (bonds == NULL || !fBondStores.AddItem(bonds)) {
+		delete bonds;
+		return NULL;
+	}
+	bonds->Load();
+	if (firstTime)
+		_ImportPairedDevicesFile(bonds, devices);
+	_RetirePairedDevicesFile();
+	bonds->SetListener(this);
+
+	// whoever waits for the bonds of the controllers (the Bluetooth audio
+	// add-on, which may have started before us) can ask for them now
+	BMessage loaded(kMsgBondChanged);
+	loaded.AddData("adapter", B_RAW_TYPE, &adapter, sizeof(bdaddr_t));
+	loaded.AddInt32("change", 3);
+	PostMessage(&loaded);
+	return bonds;
+}
+
+
+DeviceCache*
+BluetoothServer::DeviceCacheFor(const bdaddr_t& adapter)
+{
+	BAutolock locker(fStoresLock);
+	BPath directory;
+	if (_StateDirectory(directory) != B_OK)
+		return NULL;
+
+	for (int32 i = 0; i < fDeviceCaches.CountItems(); i++) {
+		DeviceCache* devices = fDeviceCaches.ItemAt(i);
+		if (bdaddrUtils::Compare(devices->Adapter(), adapter))
+			return devices;
+	}
+
+	DeviceCache* devices = new(std::nothrow) DeviceCache(directory, adapter);
+	if (devices == NULL || !fDeviceCaches.AddItem(devices)) {
+		delete devices;
+		return NULL;
+	}
+	devices->Load();
+	return devices;
+}
+
+
+void
+BluetoothServer::BondChanged(const bdaddr_t& adapter, const bdaddr_t& remote,
+	int32 change)
+{
+	// any thread may change a bond: the looper tells the watchers
+	BMessage message(kMsgBondChanged);
+	message.AddData("adapter", B_RAW_TYPE, &adapter, sizeof(bdaddr_t));
+	message.AddData("address", B_RAW_TYPE, &remote, sizeof(bdaddr_t));
+	message.AddInt32("change", change);
+	PostMessage(&message);
+}
+
+
+/*!	Where the server keeps its state: a folder of the system, as the bonds
+	belong to the adapters, not to a user.
+*/
+status_t
+BluetoothServer::_StateDirectory(BPath& path)
+{
+	status_t status = find_directory(B_SYSTEM_SETTINGS_DIRECTORY, &path, true);
+	if (status == B_OK)
+		status = path.Append("bluetooth");
+	if (status == B_OK) {
+		status = create_directory(path.Path(), 0755);
+		if (status == B_FILE_EXISTS)
+			status = B_OK;
+	}
+	return status;
+}
+
+
+/*!	Takes the paired devices of the file kept before the bond store: the
+	keys become bonds of this adapter (the file did not tell which adapter
+	they were of), and what is known of every device goes to the cache.
+	The server no longer writes the file; it is put aside afterwards (see
+	_RetirePairedDevicesFile()).
+*/
+void
+BluetoothServer::_ImportPairedDevicesFile(BondStore* bonds,
+	DeviceCache* devices)
+{
+	BPath path;
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK
+		|| path.Append("Bluetooth_paired_devices") != B_OK) {
+		return;
+	}
+	BFile file(path.Path(), B_READ_ONLY);
+	BMessage paired;
+	if (file.InitCheck() != B_OK || paired.Unflatten(&file) != B_OK)
+		return;
+
+	int32 bonded = 0;
+	int32 known = 0;
+	BMessage device;
+	for (int32 i = 0; paired.FindMessage("remote", i, &device) == B_OK; i++) {
+		const void* data;
+		ssize_t size;
+		if (device.FindData("bdaddr", B_ANY_TYPE, &data, &size) != B_OK
+			|| size != sizeof(bdaddr_t)) {
+			continue;
+		}
+
+		DeviceRecord record;
+		record.address = *(const bdaddr_t*)data;
+		record.name = device.GetString("name", "");
+		if (device.FindData("class_of_device", B_RAW_TYPE, &data, &size)
+				== B_OK && size == sizeof(record.deviceClass)) {
+			memcpy(record.deviceClass, data, size);
+		}
+		record.clockOffset = device.GetUInt16("clock_offset", 0);
+		record.pageScanRepetitionMode = device.GetUInt8("pscan_rep_mode", 0);
+		uint16 serviceClass;
+		while (record.serviceClassCount < B_COUNT_OF(record.serviceClasses)
+			&& device.FindUInt16("service class", record.serviceClassCount,
+				&serviceClass) == B_OK) {
+			record.serviceClasses[record.serviceClassCount++] = serviceClass;
+		}
+		devices->Update(record);
+		known++;
+
+		linkkey_t nullKey = LinkKeyUtils::NullKey();
+		if (device.FindData("link key", B_ANY_TYPE, &data, &size) == B_OK
+			&& size == sizeof(linkkey_t)
+			&& !LinkKeyUtils::Compare((linkkey_t*)data, &nullKey)
+			&& bonds->Import(record.address, *(const linkkey_t*)data,
+				device.GetUInt8("key type", kLinkKeyUnknown)) == B_OK) {
+			bonded++;
+		}
+	}
+	devices->Flush();
+
+	syslog(LOG_NOTICE, "bluetooth_server: %" B_PRId32 " bonds and %" B_PRId32
+		" devices taken from %s\n", bonded, known, path.Path());
+}
+
+
+/*!	Puts the file of the paired devices kept before the bond store aside,
+	once its content was taken in: as "Bluetooth_paired_devices.migrated",
+	which only its owner may read, as it holds link keys. Nothing reads it
+	any more.
+*/
+void
+BluetoothServer::_RetirePairedDevicesFile()
+{
+	BPath path;
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK
+		|| path.Append("Bluetooth_paired_devices") != B_OK) {
+		return;
+	}
+	BEntry entry(path.Path());
+	if (!entry.Exists())
+		return;
+
+	entry.SetPermissions(S_IRUSR | S_IWUSR);
+	if (entry.Rename("Bluetooth_paired_devices.migrated", true) == B_OK) {
+		syslog(LOG_NOTICE, "bluetooth_server: %s is no longer used, it is "
+			"now %s.migrated\n", path.Path(), path.Leaf());
+	}
 }
 
 
@@ -574,7 +992,11 @@ BluetoothServer::NotifyServices(ServerRemoteDevice* rd)
 
 	if (sdpClient.NotifyProfiles() == B_OK)
 		TRACE_BT("SDP: Notified the dedicated profile successfully\n");
-	else
+	else if (HIDProfile::ConnectKnown(rd->bdaddr) == B_OK) {
+		// the records could not be read this time, but the device is a known
+		// HID one
+		TRACE_BT("SDP: Connecting the known HID device\n");
+	} else
 		TRACE_BT("SDP: Error could not notify the dedicated profile\n");
 
 }
