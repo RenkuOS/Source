@@ -280,14 +280,22 @@ dhcp_message::NextOption(dhcp_option_cookie& cookie,
 			continue;
 		}
 
+		// The option header and data must fit in the field.
+		if (bytesLeft < 2 || cookie.next[1] > bytesLeft - 2) {
+			cookie.next = NULL;
+			return false;
+		}
+
 		size = cookie.next[1];
 		data = &cookie.next[2];
 		cookie.next += 2 + size;
 		bytesLeft -= 2 + size;
 
 		if (option == OPTION_OVERLOAD) {
-			cookie.file_has_options = data[0] & 1;
-			cookie.server_name_has_options = data[0] & 2;
+			if (size >= 1) {
+				cookie.file_has_options = data[0] & 1;
+				cookie.server_name_has_options = data[0] & 2;
+			}
 			continue;
 		}
 
@@ -831,6 +839,17 @@ DHCPClient::_ParseOptions(dhcp_message& message, BMessage& address,
 	const uint8* data;
 	size_t size;
 	while (message.NextOption(cookie, option, data, size)) {
+		// Addresses and times need 4 bytes.
+		if (size < 4 && (option == OPTION_ROUTER_ADDRESS
+				|| option == OPTION_SUBNET_MASK
+				|| option == OPTION_BROADCAST_ADDRESS
+				|| option == OPTION_SERVER_ADDRESS
+				|| option == OPTION_ADDRESS_LEASE_TIME
+				|| option == OPTION_RENEWAL_TIME
+				|| option == OPTION_REBINDING_TIME)) {
+			continue;
+		}
+
 		// iterate through all options
 		switch (option) {
 			case OPTION_ROUTER_ADDRESS:
