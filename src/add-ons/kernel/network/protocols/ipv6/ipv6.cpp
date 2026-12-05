@@ -1717,7 +1717,7 @@ ipv6_process_ancillary_data_no_container(net_protocol* _protocol,
 			IPv6Header header;
 			if (gBufferModule->restore_header(buffer, 0,
 					&header, sizeof(ip6_hdr)) == B_OK
-				&& header.ProtocolVersion() != IPV6_VERSION) {
+				&& header.ProtocolVersion() == IPV6_VERSION) {
 				// header is OK, take hoplimit from it
 				hopLimit = header.header.ip6_hlim;
 			}
