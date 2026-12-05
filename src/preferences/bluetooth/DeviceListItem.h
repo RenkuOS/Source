@@ -11,6 +11,8 @@
 
 #include "bluetooth/RemoteDevice.h"
 
+#include "DeviceIcon.h"
+
 namespace Bluetooth {
 
 
@@ -23,22 +25,33 @@ class DeviceListItem : public BListItem
 
 		void 			DrawItem(BView*, BRect, bool = false);
 		void 			Update(BView* owner, const BFont* font);
+		static float	IconSize();
 
 		static int 		Compare(const void* firstArg, const void* secondArg);
 		void 			SetDevice(RemoteDevice* bDevice);
 		RemoteDevice* 	Device() const;
+		// whether the device told its name; UpdateName() takes the one it
+		// told meanwhile (to a search, say), without asking it again
+		bool			HasName() const { return !fName.IsEmpty(); }
+		bool			UpdateName();
 
 		void 			SetConnectionState(RemoteDevice::ConnectionState connectionState);
+		void			SetShowAddress(bool showAddress)
+							{ fShowAddress = showAddress; }
 		RemoteDevice::ConnectionState 	GetConnectionState();
 
 	private:
+		void			_UpdateKind();
+
 		RemoteDevice*	fDevice;
 		bdaddr_t		fAddress;
 		DeviceClass		fClass;
+		device_kind		fKind;
 		BString			fName;
 		int32			fRSSI;
 
 		RemoteDevice::ConnectionState		fConnectionState;
+		bool			fShowAddress;
 };
 
 }

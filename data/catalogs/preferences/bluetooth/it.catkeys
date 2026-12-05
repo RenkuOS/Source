@@ -1,5 +1,5 @@
-1	italian	x-vnd.Haiku-BluetoothPrefs	305903693
-Laptop	Settings view		Laptop
+1	italian	x-vnd.Haiku-BluetoothPrefs	3792601994
+Laptop	Settings view		Portatile
 Only from trusted devices	Settings view		Solo da dispositivi affidabili
 15 secs	Settings view		15 secondi
 Quit	main		Esci
@@ -42,3 +42,78 @@ Handheld	Settings view		Palmare
  packets: 	Device View		 pacchetti: 
 About Bluetooth…	Window		Informazioni su Bluetooth…
 Starting scan…	Inquiry panel		Avvia scansione…
+Computer	Device kind		Computer
+Phone	Device kind		Telefono
+Audio	Device kind		Audio
+Keyboard	Device kind		Tastiera
+Mouse	Device kind		Mouse
+Gamepad	Device kind		Gamepad
+Device	Device kind		Dispositivo
+Connected	Device list		Connesso
+Connecting…	Device list		Connessione…
+Not connected	Device list		Non connesso
+Connect	Remote devices		Connetti
+Cancel	Remote devices		Annulla
+Pair	Inquiry panel		Associa
+Add device	Remote devices		Aggiungi
+Services	Device window		Servizi
+Hands-free	Device window		Vivavoce
+Headset	Device window		Auricolare
+Type:	Device window		Tipo:
+Connected, encrypted	Device window		Connesso, cifrato
+Dial-up networking	Device window		Connessione remota (DUN)
+OK	Device window		OK
+Connect	Device window		Connetti
+Forget the device	Device window		Dimentica il dispositivo
+Phone book	Device window		Rubrica
+Bluetooth	Device window		Bluetooth
+Connecting…	Device window		Connessione…
+Not known until connected	Device window		Noti dopo la connessione
+SIM access	Device window		Accesso alla SIM
+Messages	Device window		Messaggi
+The audio output of the system	Device window		Uscita audio del sistema
+Use as audio output	Device window		Usa come uscita audio
+Paired, without confirmation (Just Works)	Device window		Associato, senza conferma (Just Works)
+Paired, confirmed by number	Device window		Associato, confermato col codice numerico
+Disconnecting…	Device window		Disconnessione…
+Audio	Device window		Audio
+Speakers or headphones	Device window		Altoparlanti o cuffie
+Not connected	Device window		Non connesso
+The Bluetooth server does not know this device	Device window		Il server Bluetooth non conosce questo dispositivo
+Pairing:	Device window		Associazione:
+Speaker volume	Device window		Volume dell'altoparlante
+Disconnect	Device window		Disconnetti
+Device	Device window		Dispositivo
+Forget	Device window		Dimentica
+Paired	Device window		Associato
+Connected	Device window		Connesso
+%s could not be made the audio output: %s	Device window		Impossibile usare %s come uscita audio: %s
+Audio source	Device window		Sorgente audio
+Network	Device window		Rete
+Bluetooth device	Device window		Dispositivo Bluetooth
+Cancel	Device window		Annulla
+Address:	Device window		Indirizzo:
+Battery:	Device window		Batteria:
+Input device	Device window		Dispositivo di input
+Remote control	Device window		Telecomando
+Not an audio output yet: restart the media services	Device window		Non è ancora un'uscita audio: riavvia i servizi multimediali
+Forget %s?\n\nTo use it again, it has to be paired anew, and devices that keep the old pairing have to forget this computer too.	Device window		Dimenticare %s?\n\nPer usarlo di nuovo andrà associato da capo, e i dispositivi che conservano la vecchia associazione dovranno dimenticare anche questo computer.
+Forget…	Device window		Dimentica…
+Serial port	Device window		Porta seriale
+Not paired	Device window		Non associato
+File transfer	Device window		Trasferimento file
+Not the audio output	Device window		Non è l'uscita audio
+Paired (PIN code)	Device window		Associato (codice PIN)
+This computer doesn't seem to have Bluetooth support.	Inquiry panel		Questo computer non sembra avere il supporto Bluetooth.
+Make sure Bluetooth capabilities of the remote device are activated before starting the scan.	Inquiry panel		Prima di avviare la ricerca, assicurati che il Bluetooth del dispositivo remoto sia attivo.
+Cancel	Inquiry panel		Annulla
+The scan could not start	Inquiry panel		Impossibile avviare la ricerca
+Scanning progress:	Inquiry panel		Avanzamento della ricerca:
+Friendly name:	Settings view		Nome del computer:
+Scan finished	Inquiry panel		Ricerca terminata
+Scan	Inquiry panel		Cerca
+%secs% remaining	Inquiry panel		%secs% rimanenti
+Retrieving name of '%1'	Inquiry panel		Lettura del nome di '%1'
+Canceling scan…	Inquiry panel		Annullamento della ricerca…
+Input settings…	Device window		Impostazioni di input…
+The Input preferences could not be opened: %error%	Device window		Non è stato possibile aprire le preferenze Input: %error%
