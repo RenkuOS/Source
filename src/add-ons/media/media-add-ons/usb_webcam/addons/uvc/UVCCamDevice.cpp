@@ -70,7 +70,8 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 	fHeaderDescriptor(NULL),
 	fInterruptIn(NULL),
 	fUncompressedFormatIndex(1),
-	fUncompressedFrameIndex(1)
+	fUncompressedFrameIndex(1),
+	fUncompressedFrameInterval(333333)
 {
 	fDeframer = new UVCDeframer(this);
 	SetDataInput(fDeframer);
@@ -575,7 +576,7 @@ UVCCamDevice::SuggestVideoFrame(uint32& width, uint32& height)
 	// 320x240, so this is tried first here as a suggestion.
 	width = 320;
 	height = 240;
-	if (!AcceptVideoFrame(width, height)) {
+	if (AcceptVideoFrame(width, height) != B_OK) {
 		const usb_video_frame_descriptor* descriptor
 			= (const usb_video_frame_descriptor*)fUncompressedFrames.FirstItem();
 		width  = (*descriptor).width;
@@ -609,7 +610,10 @@ UVCCamDevice::AcceptVideoFrame(uint32& width, uint32& height)
 		const usb_video_frame_descriptor* descriptor
 			= (const usb_video_frame_descriptor*)fUncompressedFrames.ItemAt(i);
 		if ((*descriptor).width == width && (*descriptor).height == height) {
-			fUncompressedFrameIndex = i;
+			// The camera counts its frames from 1, and may not reach 30 frames
+			// per second at every size: ask for the rate it suggests.
+			fUncompressedFrameIndex = descriptor->frame_index;
+			fUncompressedFrameInterval = descriptor->default_frame_interval;
 			SetVideoFrame(BRect(0, 0, width - 1, height - 1));
 			return B_OK;
 		}
@@ -639,7 +643,7 @@ UVCCamDevice::_ProbeCommitFormat()
 	usb_video_probe_and_commit_controls request;
 	memset(&request, 0, sizeof(request));
 	request._hint.frame_interval = 1;
-	request.frame_interval = 333333;
+	request.frame_interval = fUncompressedFrameInterval;
 	request.format_index = fUncompressedFormatIndex;
 	request.frame_index = fUncompressedFrameIndex;
 	size_t length = fHeaderDescriptor->version > 0x100 ? 34 : 26;
@@ -1269,85 +1273,44 @@ UVCCamDevice::FillFrameBuffer(BBuffer* buffer, bigtime_t* stamp)
 		// TODO: The Video Producer only outputs B_RGB32.  This is OK for most
 		// applications.  This could be leveraged if applications can
 		// consume B_YUV422.
-		_DecodeColor((unsigned char*)buffer->Data(),
-			(unsigned char*)f->Buffer(), w, h);
+		_DecodeColor((uint8*)buffer->Data(), (const uint8*)f->Buffer(),
+			f->BufferLength(), w, h);
 	}
 	delete f;
 	return B_OK;
 }
 
 
+static inline uint8
+clip_color(int32 value)
+{
+	return value < 0 ? 0 : (value > 255 ? 255 : value);
+}
+
+
+/*!	Converts a YUY2 frame (Y0 U Y1 V for each two pixels, the only
+	uncompressed format UVCCamDevice selects) to B_RGB32 with the BT.601
+	coefficients. A frame shorter than width x height leaves the rest black.
+*/
 void
-UVCCamDevice::_DecodeColor(unsigned char* dst, unsigned char* src,
+UVCCamDevice::_DecodeColor(uint8* dst, const uint8* src, size_t srcLength,
 	int32 width, int32 height)
 {
-	long int i;
-	unsigned char* rawpt, * scanpt;
-	long int size;
+	size_t pairs = min_c(srcLength / 4, (size_t)width * height / 2);
+	for (size_t i = 0; i < pairs; i++, src += 4) {
+		int32 u = src[1] - 128;
+		int32 v = src[3] - 128;
+		int32 red = 409 * v + 128;
+		int32 green = -100 * u - 208 * v + 128;
+		int32 blue = 516 * u + 128;
 
-	rawpt = src;
-	scanpt = dst;
-	size = width*height;
-
-	for ( i = 0; i < size; i++ ) {
-	if ( (i/width) % 2 == 0 ) {
-		if ( (i % 2) == 0 ) {
-		/* B */
-		if ( (i > width) && ((i % width) > 0) ) {
-			*scanpt++ = (*(rawpt-width-1)+*(rawpt-width+1)
-				+ *(rawpt+width-1)+*(rawpt+width+1))/4;	/* R */
-			*scanpt++ = (*(rawpt-1)+*(rawpt+1)
-				+ *(rawpt+width)+*(rawpt-width))/4;	/* G */
-			*scanpt++ = *rawpt;					/* B */
-		} else {
-			/* first line or left column */
-			*scanpt++ = *(rawpt+width+1);		/* R */
-			*scanpt++ = (*(rawpt+1)+*(rawpt+width))/2;	/* G */
-			*scanpt++ = *rawpt;				/* B */
+		for (int32 j = 0; j < 2; j++) {
+			int32 y = 298 * (src[j * 2] - 16);
+			*dst++ = clip_color((y + blue) >> 8);
+			*dst++ = clip_color((y + green) >> 8);
+			*dst++ = clip_color((y + red) >> 8);
+			*dst++ = 255;
 		}
-		} else {
-		/* (B)G */
-		if ( (i > width) && ((i % width) < (width-1)) ) {
-			*scanpt++ = (*(rawpt+width)+*(rawpt-width))/2;	/* R */
-			*scanpt++ = *rawpt;					/* G */
-			*scanpt++ = (*(rawpt-1)+*(rawpt+1))/2;		/* B */
-		} else {
-			/* first line or right column */
-			*scanpt++ = *(rawpt+width);	/* R */
-			*scanpt++ = *rawpt;		/* G */
-			*scanpt++ = *(rawpt-1);	/* B */
-		}
-		}
-	} else {
-		if ( (i % 2) == 0 ) {
-		/* G(R) */
-		if ( (i < (width*(height-1))) && ((i % width) > 0) ) {
-			*scanpt++ = (*(rawpt-1)+*(rawpt+1))/2;		/* R */
-			*scanpt++ = *rawpt;					/* G */
-			*scanpt++ = (*(rawpt+width)+*(rawpt-width))/2;	/* B */
-		} else {
-			/* bottom line or left column */
-			*scanpt++ = *(rawpt+1);		/* R */
-			*scanpt++ = *rawpt;			/* G */
-			*scanpt++ = *(rawpt-width);		/* B */
-		}
-		} else {
-		/* R */
-		if ( i < (width*(height-1)) && ((i % width) < (width-1)) ) {
-			*scanpt++ = *rawpt;					/* R */
-			*scanpt++ = (*(rawpt-1)+*(rawpt+1)
-				+ *(rawpt-width)+*(rawpt+width))/4;	/* G */
-			*scanpt++ = (*(rawpt-width-1)+*(rawpt-width+1)
-				+ *(rawpt+width-1)+*(rawpt+width+1))/4;	/* B */
-		} else {
-			/* bottom line or right column */
-			*scanpt++ = *rawpt;				/* R */
-			*scanpt++ = (*(rawpt-1)+*(rawpt-width))/2;	/* G */
-			*scanpt++ = *(rawpt-width-1);		/* B */
-		}
-		}
-	}
-	rawpt++;
 	}
 }
 

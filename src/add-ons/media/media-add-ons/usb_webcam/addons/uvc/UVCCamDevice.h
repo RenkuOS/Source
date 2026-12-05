@@ -46,8 +46,8 @@ private:
 			status_t			_ProbeCommitFormat();
 			status_t			_SelectBestAlternate();
 			status_t			_SelectIdleAlternate();
-			void 				_DecodeColor(unsigned char *dst,
-									unsigned char *src, int32 width,
+			void				_DecodeColor(uint8* dst, const uint8* src,
+									size_t srcLength, int32 width,
 									int32 height);
 
 			void				_AddProcessingParameter(BParameterGroup* group,
@@ -73,6 +73,7 @@ private:
 			uint32				fStreamingIndex;
 			uint32				fUncompressedFormatIndex;
 			uint32				fUncompressedFrameIndex;
+			uint32				fUncompressedFrameInterval;
 			uint32				fMJPEGFormatIndex;
 			uint32				fMJPEGFrameIndex;
 			uint32				fMaxVideoFrameSize;
