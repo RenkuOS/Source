@@ -227,6 +227,11 @@ struct nvme_register_data {
 #define NVME_MODEL_NUMBER_LENGTH	NVME_MODEL_NUMBER_CHARACTERS + 1
 
 /**
+ * Length of the string for the firmware revision
+ */
+#define NVME_FIRMWARE_REVISION_LENGTH	NVME_FIRMWARE_REVISION_CHARACTERS + 1
+
+/**
  * @brief Controller information
  */
 struct nvme_ctrlr_stat {
@@ -290,6 +295,11 @@ struct nvme_ctrlr_stat {
 	 * Model number
 	 */
 	char			mn[NVME_MODEL_NUMBER_LENGTH];
+
+	/**
+	 * Firmware revision
+	 */
+	char			fr[NVME_FIRMWARE_REVISION_LENGTH];
 
 	/**
 	 * Maximum transfer size.
