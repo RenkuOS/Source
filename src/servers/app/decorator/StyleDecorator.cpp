@@ -164,7 +164,7 @@ StyleDecorator::~StyleDecorator()
 void
 StyleDecorator::Draw(BRect updateRect)
 {
-	if (!_HasStyle() || fTabList.CountItems() == 0)
+	if (!_HasStyle() || fTabList.CountItems() == 0 || _IsRoundedPanel())
 		return;
 
 	if (_StyleHas(offsetof(decor_style, draw) + sizeof(fStyle->draw))
@@ -330,6 +330,17 @@ StyleDecorator::_DrawFrame(BRect rect)
 
 	_SyncIn();
 	fStyle->draw_frame(&fWindow, fCanvas, to_decor_rect(rect));
+}
+
+
+//!	A rounded panel (B_ROUNDED_WINDOW) has no frame: its shadow shows its edge.
+bool
+StyleDecorator::_IsRoundedPanel() const
+{
+	return fTopTab != NULL && fTopTab->look == B_BORDERED_WINDOW_LOOK
+		&& (fTopTab->flags & B_ROUNDED_WINDOW) != 0
+		&& RoundedDecorator::IsActive(
+			const_cast<StyleDecorator*>(this)->GetDesktop());
 }
 
 
@@ -589,7 +600,7 @@ void
 StyleDecorator::_GetFootprint(BRegion* region)
 {
 	if (region == NULL || fTopTab == NULL
-		|| fTopTab->look == B_NO_BORDER_WINDOW_LOOK)
+		|| fTopTab->look == B_NO_BORDER_WINDOW_LOOK || _IsRoundedPanel())
 		return;
 
 	if (_HasStyle() && _StyleHas(offsetof(decor_style, footprint)
@@ -700,6 +711,10 @@ StyleDecorator::_SyncOut()
 	fTopBorder = to_rect(fWindow.top_border);
 	fRightBorder = to_rect(fWindow.right_border);
 	fBottomBorder = to_rect(fWindow.bottom_border);
+	if (_IsRoundedPanel()) {
+		fBorderWidth = 0;
+		fLeftBorder = fTopBorder = fRightBorder = fBottomBorder = BRect();
+	}
 	// Round all the borders the style has: a title bar can take the top
 	// border's place, and the sides can run past the top and the bottom.
 	// The compositor casts the window's shadow from this.
@@ -785,6 +800,15 @@ void
 StyleDecorator::GetRoundedShape(std::vector<Decorator::ShapeRect>& shape) const
 {
 	GetShape(shape);
+
+	// A bordered panel that asks for it is rounded as with other decorators,
+	// whatever the style does with bordered windows.
+	if (fTopTab->look == B_BORDERED_WINDOW_LOOK
+		&& (fTopTab->flags & B_ROUNDED_WINDOW) != 0) {
+		RoundedDecorator::RoundShape(shape, fTopTab->look, fTopTab->flags,
+			const_cast<StyleDecorator*>(this)->GetDesktop(), 0, 0);
+		return;
+	}
 	if (!_HasStyle() || !_StyleHas(offsetof(decor_style, rounded_shape)
 			+ sizeof(fStyle->rounded_shape))
 		|| fStyle->rounded_shape == NULL) {
