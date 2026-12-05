@@ -442,10 +442,84 @@ find_routing_table_entry(IRQRoutingTable& table, uint8 bus, uint8 device,
 }
 
 
+static const int kPCIBusCount = 256;
+static const int kPCIBusBitmapWords = kPCIBusCount / 32;
+
+
+struct pci_bus_scan_state {
+	uint8 busQueue[kPCIBusCount];
+	uint32 queuedBuses[kPCIBusBitmapWords];
+	uint32 parentValid[kPCIBusBitmapWords];
+	pci_address busParents[kPCIBusCount];
+	int queueHead;
+	int queueTail;
+};
+
+
+static bool
+pci_bus_marked(const uint32 bitmap[], uint8 bus)
+{
+	return (bitmap[bus / 32] & (1UL << (bus % 32))) != 0;
+}
+
+
+static void
+mark_pci_bus(uint32 bitmap[], uint8 bus)
+{
+	bitmap[bus / 32] |= 1UL << (bus % 32);
+}
+
+
+static bool
+queue_pci_bus(pci_bus_scan_state& scanState, uint8 bus,
+	const pci_address* parent)
+{
+	if (pci_bus_marked(scanState.queuedBuses, bus)
+		|| scanState.queueTail >= kPCIBusCount) {
+		return false;
+	}
+
+	if (parent != NULL) {
+		scanState.busParents[bus] = *parent;
+		mark_pci_bus(scanState.parentValid, bus);
+	}
+
+	mark_pci_bus(scanState.queuedBuses, bus);
+	scanState.busQueue[scanState.queueTail++] = bus;
+	return true;
+}
+
+
 static status_t
-ensure_all_functions_matched(pci_module_info* pci, uint8 bus,
-	IRQRoutingTable& matchedTable, IRQRoutingTable& unmatchedTable,
+build_pci_parent_chain(uint8 bus, const pci_bus_scan_state& scanState,
 	Vector<pci_address>& parents)
+{
+	uint32 chainSeen[kPCIBusBitmapWords] = {};
+	uint8 currentBus = bus;
+
+	while (pci_bus_marked(scanState.parentValid, currentBus)) {
+		if (pci_bus_marked(chainSeen, currentBus)) {
+			dprintf("invalid circular PCI parent chain for bus %u\n", bus);
+			return B_ERROR;
+		}
+		mark_pci_bus(chainSeen, currentBus);
+
+		const pci_address& parent = scanState.busParents[currentBus];
+		status_t status = parents.PushFront(parent);
+		if (status != B_OK)
+			return status;
+
+		currentBus = parent.bus;
+	}
+
+	return B_OK;
+}
+
+
+static status_t
+ensure_bus_functions_matched(pci_module_info* pci, uint8 bus,
+	IRQRoutingTable& matchedTable, IRQRoutingTable& unmatchedTable,
+	Vector<pci_address>& parents, pci_bus_scan_state& scanState)
 {
 	for (uint8 device = 0; device < kMaxPCIDeviceCount; device++) {
 		if (pci->read_pci_config(bus, device, 0, PCI_vendor_id, 2) == 0xffff) {
@@ -477,7 +551,10 @@ ensure_all_functions_matched(pci_module_info* pci, uint8 bus,
 					PCI_header_type, 1);
 			}
 
-			// if this is a bridge, recurse down
+			// If this is a bridge, queue its secondary bus for scanning. The
+			// scan is iterative and each bus is queued at most once, so a
+			// misprogrammed or circular bridge topology cannot overflow the
+			// kernel stack.
 			if ((headerType & PCI_header_type_mask)
 				== PCI_header_type_PCI_to_PCI_bridge) {
 
@@ -487,16 +564,19 @@ ensure_all_functions_matched(pci_module_info* pci, uint8 bus,
 				pciAddress.device = device;
 				pciAddress.function = function;
 
-				parents.PushBack(pciAddress);
-
 				uint8 secondaryBus = pci->read_pci_config(bus, device, function,
 					PCI_secondary_bus, 1);
 				if (secondaryBus != 0xff) {
-					ensure_all_functions_matched(pci, secondaryBus,
-						matchedTable, unmatchedTable, parents);
+					if (pci_bus_marked(scanState.queuedBuses, secondaryBus)) {
+						dprintf("ignoring PCI bridge %u:%u:%u with duplicate or "
+							"circular secondary bus %u\n", bus, device, function,
+							secondaryBus);
+					} else if (!queue_pci_bus(scanState, secondaryBus,
+						&pciAddress)) {
+						dprintf("too many PCI buses while scanning bus %u\n", bus);
+						return B_ERROR;
+					}
 				}
-
-				parents.PopBack();
 			}
 
 			uint8 interruptPin = pci->read_pci_config(bus, device, function,
@@ -607,18 +687,61 @@ ensure_all_functions_matched(pci_module_info* pci, uint8 bus,
 }
 
 
+struct irq_routing_scan_frame {
+	acpi_handle parent;
+	acpi_handle device;
+	uint8 currentBus;
+	bool rootBridge;
+	bool prepared;
+	void* counter;
+	char path[255];
+};
+
+
 static status_t
-read_irq_routing_table_recursive(acpi_module_info* acpi, pci_module_info* pci,
-	acpi_handle parent, acpi_handle device, uint8 currentBus,
-	IRQRoutingTable& table, IRQRoutingTable& unmatchedTable, bool rootBridge,
-	interrupt_available_check_function checkFunction)
+push_irq_routing_scan_frame(irq_routing_scan_frame** _frames, size_t& count,
+	size_t& capacity, acpi_handle parent, acpi_handle device, uint8 currentBus,
+	bool rootBridge)
 {
-	if (!rootBridge) {
+	if (count == capacity) {
+		size_t newCapacity = capacity != 0 ? capacity * 2 : 8;
+		irq_routing_scan_frame* newFrames
+			= (irq_routing_scan_frame*)realloc(*_frames,
+				newCapacity * sizeof(irq_routing_scan_frame));
+		if (newFrames == NULL)
+			return B_NO_MEMORY;
+
+		*_frames = newFrames;
+		capacity = newCapacity;
+	}
+
+	irq_routing_scan_frame& frame = (*_frames)[count++];
+	frame.parent = parent;
+	frame.device = device;
+	frame.currentBus = currentBus;
+	frame.rootBridge = rootBridge;
+	frame.prepared = false;
+	frame.counter = NULL;
+	frame.path[0] = '\0';
+	return B_OK;
+}
+
+
+static status_t
+prepare_irq_routing_scan_frame(acpi_module_info* acpi, pci_module_info* pci,
+	irq_routing_scan_frame& frame, IRQRoutingTable& table,
+	IRQRoutingTable& unmatchedTable,
+	interrupt_available_check_function checkFunction, bool& scanChildren)
+{
+	scanChildren = false;
+	uint8 currentBus = frame.currentBus;
+
+	if (!frame.rootBridge) {
 		// check if this actually is a bridge
 		uint64 value;
 		pci_address pciAddress;
 		pciAddress.bus = currentBus;
-		if (evaluate_integer(acpi, device, "_ADR", value) == B_OK) {
+		if (evaluate_integer(acpi, frame.device, "_ADR", value) == B_OK) {
 			pciAddress.device = (uint8)(value >> 16);
 			pciAddress.function = (uint8)value;
 		} else {
@@ -694,12 +817,13 @@ read_irq_routing_table_recursive(acpi_module_info* acpi, pci_module_info* pci,
 		// Everything below is now on the secondary bus.
 		TRACE("now scanning bus %u\n", secondaryBus);
 		currentBus = secondaryBus;
+		frame.currentBus = currentBus;
 	}
 
 	acpi_data buffer;
 	buffer.pointer = NULL;
 	buffer.length = ACPI_ALLOCATE_BUFFER;
-	status_t status = acpi->get_irq_routing_table(device, &buffer);
+	status_t status = acpi->get_irq_routing_table(frame.device, &buffer);
 	if (status == B_OK) {
 		TRACE("found irq routing table\n");
 
@@ -707,8 +831,8 @@ read_irq_routing_table_recursive(acpi_module_info* acpi, pci_module_info* pci,
 			= (acpi_pci_routing_table*)buffer.pointer;
 		while (acpiTable->Length) {
 			irq_routing_entry irqEntry;
-			status = handle_routing_table_entry(acpi, pci, parent, acpiTable,
-				currentBus, irqEntry);
+			status = handle_routing_table_entry(acpi, pci, frame.parent,
+				acpiTable, currentBus, irqEntry);
 			if (status == B_OK) {
 				if (irqEntry.source == NULL && !checkFunction(irqEntry.irq)) {
 					dprintf("hardwired irq %u not addressable\n", irqEntry.irq);
@@ -731,39 +855,109 @@ read_irq_routing_table_recursive(acpi_module_info* acpi, pci_module_info* pci,
 		TRACE("no irq routing table present\n");
 	}
 
-	// recurse down the ACPI child devices
+	// Prepare iteration over the ACPI child devices.
 	acpi_data pathBuffer;
 	pathBuffer.pointer = NULL;
 	pathBuffer.length = ACPI_ALLOCATE_BUFFER;
-	status = acpi->ns_handle_to_pathname(device, &pathBuffer);
+	status = acpi->ns_handle_to_pathname(frame.device, &pathBuffer);
 	if (status != B_OK) {
 		dprintf("failed to resolve handle to path\n");
 		return status;
 	}
 
-	char childName[255];
-	void* counter = NULL;
-	while (acpi->get_next_entry(ACPI_TYPE_DEVICE, (char*)pathBuffer.pointer,
-		childName, sizeof(childName), &counter) == B_OK) {
+	strlcpy(frame.path, (char*)pathBuffer.pointer, sizeof(frame.path));
+	free(pathBuffer.pointer);
+	frame.prepared = true;
+	scanChildren = true;
+	return B_OK;
+}
+
+
+static status_t
+ensure_all_functions_matched(pci_module_info* pci, uint8 rootBus,
+	IRQRoutingTable& matchedTable, IRQRoutingTable& unmatchedTable)
+{
+	pci_bus_scan_state scanState;
+	memset(&scanState, 0, sizeof(scanState));
+
+	if (!queue_pci_bus(scanState, rootBus, NULL))
+		return B_ERROR;
+
+	while (scanState.queueHead < scanState.queueTail) {
+		uint8 bus = scanState.busQueue[scanState.queueHead++];
+		Vector<pci_address> parents;
+		status_t status = build_pci_parent_chain(bus, scanState, parents);
+		if (status == B_OK) {
+			status = ensure_bus_functions_matched(pci, bus, matchedTable,
+				unmatchedTable, parents, scanState);
+		}
+		if (status != B_OK)
+			return status;
+	}
+
+	return B_OK;
+}
+
+
+static status_t
+read_irq_routing_table_recursive(acpi_module_info* acpi, pci_module_info* pci,
+	acpi_handle parent, acpi_handle device, uint8 currentBus,
+	IRQRoutingTable& table, IRQRoutingTable& unmatchedTable, bool rootBridge,
+	interrupt_available_check_function checkFunction)
+{
+	size_t capacity = 0;
+	size_t count = 0;
+	irq_routing_scan_frame* frames = NULL;
+	status_t scanStatus = push_irq_routing_scan_frame(&frames, count, capacity,
+		parent, device, currentBus, rootBridge);
+	if (scanStatus != B_OK)
+		return scanStatus;
+
+	while (count != 0) {
+		irq_routing_scan_frame& current = frames[count - 1];
+
+		if (!current.prepared) {
+			bool scanChildren;
+			status_t status = prepare_irq_routing_scan_frame(acpi, pci, current,
+				table, unmatchedTable, checkFunction, scanChildren);
+			if (status != B_OK) {
+				scanStatus = status;
+				goto out;
+			}
+			if (!scanChildren) {
+				count--;
+				continue;
+			}
+		}
+
+		char childName[255];
+		if (acpi->get_next_entry(ACPI_TYPE_DEVICE, current.path, childName,
+			sizeof(childName), &current.counter) != B_OK) {
+			count--;
+			continue;
+		}
 
 		acpi_handle childHandle;
-		status = acpi->get_handle(NULL, childName, &childHandle);
+		status_t status = acpi->get_handle(NULL, childName, &childHandle);
 		if (status != B_OK) {
 			dprintf("failed to get handle to child \"%s\"\n", childName);
-			break;
+			scanStatus = status;
+			goto out;
 		}
 
 		TRACE("recursing down to child \"%s\"\n", childName);
-		status = read_irq_routing_table_recursive(acpi, pci, device, childHandle,
-			currentBus, table, unmatchedTable, false, checkFunction);
-		if (status != B_OK)
-			break;
+		status = push_irq_routing_scan_frame(&frames, count, capacity,
+			current.device, childHandle, current.currentBus, false);
+		if (status != B_OK) {
+			scanStatus = status;
+			goto out;
+		}
 	}
 
-	free(pathBuffer.pointer);
-	return status;
+out:
+	free(frames);
+	return scanStatus;
 }
-
 
 static status_t
 read_irq_routing_table(acpi_module_info* acpi, IRQRoutingTable& table,
@@ -824,11 +1018,8 @@ read_irq_routing_table(acpi_module_info* acpi, IRQRoutingTable& table,
 	// Now go through all the PCI devices and verify that they have a routing
 	// table entry. For the devices without a match, we calculate their pins
 	// on the bridges and try to match these in the parent routing table. We
-	// do this recursively going up the tree until we find a match or arrive
-	// at the top.
-	Vector<pci_address> parents;
-	status = ensure_all_functions_matched(pci, rootBus, table, unmatchedTable,
-		parents);
+	// do this going up the tree until we find a match or arrive at the top.
+	status = ensure_all_functions_matched(pci, rootBus, table, unmatchedTable);
 
 	put_module(B_PCI_MODULE_NAME);
 	return status;

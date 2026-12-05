@@ -483,18 +483,60 @@ get_sdio_function(device_node* node, compat_sdio_device* device)
 }
 
 
+struct sdio_probe_frame {
+	device_node* parent;
+	device_node* child;
+};
+
+
+static status_t
+push_sdio_probe_frame(sdio_probe_frame*& frames, size_t& count,
+	size_t& capacity, device_node* parent)
+{
+	if (count == capacity) {
+		size_t newCapacity = capacity == 0 ? 16 : capacity * 2;
+		sdio_probe_frame* newFrames = (sdio_probe_frame*)realloc(frames,
+			newCapacity * sizeof(sdio_probe_frame));
+		if (newFrames == NULL)
+			return B_NO_MEMORY;
+		frames = newFrames;
+		capacity = newCapacity;
+	}
+
+	frames[count].parent = parent;
+	frames[count].child = NULL;
+	count++;
+	return B_OK;
+}
+
+
 /*!	Walks the device tree below \a parent and offers every SDIO function to
 	the drivers.
 */
-static void
+static status_t
 probe_sdio_nodes(device_node* parent, device_t root, driver_t* drivers[],
 	bool* _found)
 {
 	// An empty attribute list matches every child; NULL matches none.
 	const device_attr anyChild[] = { { NULL } };
-	device_node* node = NULL;
-	while (sDeviceManager->get_next_child_node(parent, anyChild, &node)
-			== B_OK) {
+	sdio_probe_frame* frames = NULL;
+	size_t count = 0;
+	size_t capacity = 0;
+	status_t status = push_sdio_probe_frame(frames, count, capacity, parent);
+
+	while (status == B_OK && count != 0) {
+		sdio_probe_frame& current = frames[count - 1];
+		status = sDeviceManager->get_next_child_node(current.parent, anyChild,
+			&current.child);
+		if (status == B_ENTRY_NOT_FOUND) {
+			count--;
+			status = B_OK;
+			continue;
+		}
+		if (status != B_OK)
+			break;
+
+		device_node* node = current.child;
 		compat_sdio_device probe;
 		if (get_sdio_function(node, &probe)) {
 			dprintf("sdio: function %u of %04x:%04x\n", probe.args.function,
@@ -522,8 +564,16 @@ probe_sdio_nodes(device_node* parent, device_t root, driver_t* drivers[],
 			}
 		}
 
-		probe_sdio_nodes(node, root, drivers, _found);
+		status = push_sdio_probe_frame(frames, count, capacity, node);
 	}
+
+	while (count != 0) {
+		count--;
+		if (frames[count].child != NULL)
+			sDeviceManager->put_node(frames[count].child);
+	}
+	free(frames);
+	return status;
 }
 
 
@@ -541,14 +591,14 @@ _fbsd_init_hardware_sdio(driver_t* drivers[])
 
 	bool found = false;
 	device_node* rootNode = sDeviceManager->get_root_node();
-	probe_sdio_nodes(rootNode, root, drivers, &found);
+	status_t scanStatus = probe_sdio_nodes(rootNode, root, drivers, &found);
 	sDeviceManager->put_node(rootNode);
 
 	device_delete_child(NULL, root);
 
-	if (found)
+	if (scanStatus == B_OK && found)
 		return B_OK;
 
 	uninit_sdio();
-	return B_NOT_SUPPORTED;
+	return scanStatus == B_OK ? B_NOT_SUPPORTED : scanStatus;
 }
