@@ -125,6 +125,8 @@ ps2_dev_detect_pointing(ps2_dev* dev, device_hooks** hooks)
 	status = ps2_reset_mouse(dev);
 	if (status != B_OK) {
 		INFO("ps2: reset after probe failed\n");
+		if (dev == &(ps2_device[PS2_DEVICE_SYN_PASSTHROUGH]))
+			synaptics_guest_detect_failed(dev);
 		return B_ERROR;
 	}
 
