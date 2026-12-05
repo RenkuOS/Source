@@ -470,6 +470,20 @@ hda_create_channel_control(hda_multi* multi, uint32* index, int32 parent,
 }
 
 
+/*!	Appends " <number>" to \a name, cutting the name short when the buffer
+	of \a size bytes cannot hold both.
+*/
+static void
+hda_append_number(char* name, size_t size, uint32 number)
+{
+	char suffix[12];
+	size_t suffixLength = snprintf(suffix, sizeof(suffix), " %" B_PRIu32,
+		number);
+	size_t length = min_c(strlen(name), size - 1 - suffixLength);
+	strlcpy(name + length, suffix, size - length);
+}
+
+
 static void
 hda_create_mux_control(hda_multi *multi, uint32 *index, int32 parent,
 	hda_widget& widget)
@@ -493,6 +507,7 @@ hda_create_mux_control(hda_multi *multi, uint32 *index, int32 parent,
 	strcpy(multi->controls[i].mix_control.name, "");
 	i++;
 	parent2 = control.mix_control.id;
+	uint32 first = i;
 
 	for (uint32 j = 0; j < widget.num_inputs; j++) {
 		hda_widget *input =
@@ -510,6 +525,21 @@ hda_create_mux_control(hda_multi *multi, uint32 *index, int32 parent,
 			multi->controls[i].mix_control.name,
 			sizeof(multi->controls[i].mix_control.name));
 		i++;
+	}
+
+	// Pins with identical configs (five "Speaker" on Parallels) would make
+	// entries nobody can tell apart; number them instead.
+	for (uint32 k = first; k < i; k++) {
+		char* name = multi->controls[k].mix_control.name;
+		size_t size = sizeof(multi->controls[k].mix_control.name);
+		uint32 number = 1;
+		for (uint32 j = k + 1; j < i; j++) {
+			char* other = multi->controls[j].mix_control.name;
+			if (strcmp(other, name) == 0)
+				hda_append_number(other, size, ++number);
+		}
+		if (number > 1)
+			hda_append_number(name, size, 1);
 	}
 
 	*index = i;
