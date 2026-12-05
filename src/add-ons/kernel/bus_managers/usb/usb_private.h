@@ -673,6 +673,7 @@ virtual	status_t						GetDescriptor(uint8 descriptorType,
 		status_t						DisablePort(uint8 index);
 		status_t						PowerCyclePort(uint8 index);
 		void							RequestReenumerate(uint8 index);
+		void							RequestHubReset(Hub* child);
 
 		void							Explore(change_item **changeList);
 static	void							InterruptCallback(void *cookie,
@@ -705,6 +706,8 @@ private:
 		uint8							fRearmCount[USB_MAX_PORT_COUNT];
 		uint8							fOverCurrentRepowers[USB_MAX_PORT_COUNT];
 		bool							fReenumerate[USB_MAX_PORT_COUNT];
+		uint8							fHubResets[USB_MAX_PORT_COUNT];
+		uint8							fStatusFailures;
 
 		bool							_PortPowered(int32 index) const;
 };
