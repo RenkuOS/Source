@@ -67,13 +67,13 @@ loopback_frame_init(struct net_interface*interface, net_domain* domain,
 		status = stack->register_domain_device_handler(
 			interface->device, B_NET_FRAME_TYPE_IPV4, domain);
 		if (status != B_OK)
-			return status;
+			goto err2;
 	}
 
 	protocol = new(std::nothrow) loopback_frame_protocol;
 	if (protocol == NULL) {
 		status = B_NO_MEMORY;
-		goto err2;
+		goto err3;
 	}
 
 	put_module(NET_STACK_MODULE_NAME);
@@ -81,6 +81,11 @@ loopback_frame_init(struct net_interface*interface, net_domain* domain,
 	*_protocol = protocol;
 	return B_OK;
 
+err3:
+	if (interface->device->type == IFT_TUNNEL) {
+		stack->unregister_device_handler(interface->device,
+			B_NET_FRAME_TYPE_IPV4);
+	}
 err2:
 	stack->unregister_device_deframer(interface->device);
 err1:
