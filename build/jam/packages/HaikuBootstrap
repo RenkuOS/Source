@@ -281,6 +281,7 @@ AddFilesToPackage add-ons input_server filters :
 
 AddFilesToPackage add-ons kernel network :
 	<net>notifications
+	<net>policy
 	stack
 	;
 AddFilesToPackage add-ons kernel network :
