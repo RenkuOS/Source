@@ -584,7 +584,7 @@ dosfs_write_fs_stat(fs_volume* volume, const struct fs_info* info, uint32 mask)
 		char bpbLabel[SHORT_TO_UTF8_SIZE];
 		int length
 			= label_from_fat(buffer + labelOffset, reinterpret_cast<uchar*>(bpbLabel), fatVolume);
-		if (strncmp(bpbLabel, memoryLabel, length) == 0) {
+		if (length >= 0 && strcmp(bpbLabel, memoryLabel) == 0) {
 			memcpy(buffer + labelOffset, fatLabel, LABEL_LENGTH);
 		} else {
 			INFORM("wfsstat: BPB position check failed\n");
@@ -613,7 +613,7 @@ dosfs_write_fs_stat(fs_volume* volume, const struct fs_info* info, uint32 mask)
 			char rootLabel[SHORT_TO_UTF8_SIZE];
 			int length = label_from_fat(label_direntry->deName, reinterpret_cast<uchar*>(rootLabel),
 				fatVolume);
-			if (strncmp(rootLabel, memoryLabel, length) == 0) {
+			if (length >= 0 && strcmp(rootLabel, memoryLabel) == 0) {
 				memcpy(label_direntry->deName, fatLabel, LABEL_LENGTH);
 			} else {
 				INFORM("wfsstat: root directory position check failed\n");
