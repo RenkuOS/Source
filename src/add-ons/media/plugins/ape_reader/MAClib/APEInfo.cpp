@@ -225,7 +225,9 @@ int CAPEInfo::GetInfo(APE_DECOMPRESS_FIELDS Field, int nParam1, int nParam2)
         }
         else 
         {
-            if (nFrame < 0 || nFrame >= m_APEFileInfo.nTotalFrames)
+            if (nFrame < 0 || nFrame >= m_APEFileInfo.nTotalFrames
+                || nFrame >= m_APEFileInfo.nSeekTableElements
+                || m_APEFileInfo.spSeekBitTable == NULL)
                 nRetVal = 0;
             else
                 nRetVal = m_APEFileInfo.spSeekBitTable[nFrame];
@@ -235,7 +237,8 @@ int CAPEInfo::GetInfo(APE_DECOMPRESS_FIELDS Field, int nParam1, int nParam2)
     case APE_INFO_SEEK_BYTE:
     {
         int nFrame = nParam1;
-        if (nFrame < 0 || nFrame >= m_APEFileInfo.nTotalFrames)
+        if (nFrame < 0 || nFrame >= m_APEFileInfo.nTotalFrames
+            || nFrame >= m_APEFileInfo.nSeekTableElements)
             nRetVal = 0;
         else
             nRetVal = m_APEFileInfo.spSeekByteTable[nFrame] + m_APEFileInfo.nJunkHeaderBytes;
