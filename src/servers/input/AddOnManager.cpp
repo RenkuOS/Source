@@ -401,13 +401,14 @@ AddOnManager::_UnregisterAddOn(BEntry& entry)
 		bool removed = false;
 		int32 cookie = 0;
 
+		method_info* removedInfo = NULL;
 		for (int32 i = fMethodList.CountItems(); i-- > 0;) {
 			method_info* info = fMethodList.ItemAt(i);
 			if (!strcmp(info->ref.name, ref.name)) {
 				// The lock order is: this add-on manager first, then
 				// gInputMethodListLocker. The event loop only takes the
 				// latter, so it cannot be filtering through the method
-				// while we delete it here.
+				// once it is out of the list.
 				BAutolock locker(InputServer::gInputMethodListLocker);
 				InputServer::gInputMethodList.RemoveItem(info->add_on);
 
@@ -418,10 +419,16 @@ AddOnManager::_UnregisterAddOn(BEntry& entry)
 				removed = true;
 				gInputServer->MethodRemoved(info->add_on);
 
-				delete fMethodList.RemoveItemAt(i);
+				removedInfo = fMethodList.RemoveItemAt(i);
 				break;
 			}
 		}
+
+		// Delete the method only after gInputMethodListLocker is released:
+		// some methods lock be_app in their destructor, and the looper
+		// thread takes gInputMethodListLocker while it holds be_app. Nothing
+		// points at the method any more.
+		delete removedInfo;
 
 		if (fMethodList.CountItems() <= 0) {
 			// we remove the method replicant
