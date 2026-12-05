@@ -30,12 +30,42 @@
 #define FLOW(x...)
 //#define FLOW(x...) dprintf(x)
 
+#define PCI_MAX_ENUMERATION_DEPTH 16
+
 
 PCI *gPCI;
 
 #if defined(__i386__) || defined(__x86_64__)
 static spinlock sEarlyConfigAccessLock = B_SPINLOCK_INITIALIZER;
 #endif
+
+
+static inline bool
+bus_number_used(const uint32 *usedBuses, uint32 bus)
+{
+	return (usedBuses[bus / 32] & (1UL << (bus % 32))) != 0;
+}
+
+
+static inline void
+mark_bus_number_used(uint32 *usedBuses, uint32 bus)
+{
+	usedBuses[bus / 32] |= 1UL << (bus % 32);
+}
+
+
+struct bridge_bus_windows {
+	bool present[256];
+	uint8 subordinate[256];
+};
+
+
+static bool
+is_valid_bridge_bus_window(uint8 bus, uint8 secondaryBus,
+	uint8 subordinateBus)
+{
+	return secondaryBus > bus && secondaryBus <= subordinateBus;
+}
 
 
 // #pragma mark bus manager exports
@@ -604,7 +634,15 @@ void
 PCI::InitBus(PCIBus *bus)
 {
 	if (fBusEnumeration) {
-		_EnumerateBus(bus->domain, 0);
+		_EnumerateBus(bus->domain, 0, NULL, 0,
+			_GetDomainData(bus->domain)->end_bus);
+	} else {
+		bridge_bus_windows windows = {};
+		if (_ScanBridgeTopology(bus->domain, 0, false, &windows)) {
+			dprintf("PCI: firmware left PCI bridges unassigned or circular, "
+				"repairing bus assignments\n");
+			_ScanBridgeTopology(bus->domain, 0, true, &windows);
+		}
 	}
 
 	if (1) {
@@ -785,6 +823,14 @@ PCI::InitDomainData(domain_data &data)
 
 	status = ctrl->get_max_bus_devices(ctrlCookie, &count);
 	data.max_bus_devices = (status == B_OK) ? count : 0;
+	data.start_bus = 0;
+	data.end_bus = 0xff;
+	if (ctrl->get_bus_range != NULL
+		&& ctrl->get_bus_range(ctrlCookie, &data.start_bus, &data.end_bus) == B_OK
+		&& data.start_bus > data.end_bus) {
+		data.start_bus = 0;
+		data.end_bus = 0xff;
+	}
 
 	pci_resource_range range;
 	for (uint32 j = 0; ctrl->get_range(ctrlCookie, j, &range) >= B_OK; j++)
@@ -867,8 +913,174 @@ PCI::_GetNthInfo(PCIBus *bus, long *currentIndex, long wantIndex,
 }
 
 
+bool
+PCI::_ScanBridgeTopology(uint8 domain, uint8 bus, bool assignInvalid,
+	bridge_bus_windows *windows)
+{
+	uint8 busQueue[256];
+	uint8 parentBus[256];
+	uint8 parentDevice[256];
+	uint8 parentFunction[256];
+	bool hasParent[256] = {};
+	uint32 queuedBuses[8] = {};
+	int queueHead = 0;
+	int queueTail = 0;
+	bool invalidTopology = false;
+
+	busQueue[queueTail++] = bus;
+	mark_bus_number_used(queuedBuses, bus);
+
+	while (queueHead < queueTail) {
+		uint8 currentBus = busQueue[queueHead++];
+		int maxBusDevices = _GetDomainData(domain)->max_bus_devices;
+
+		for (int dev = 0; dev < maxBusDevices; dev++) {
+			uint16 vendorID = ReadConfig(domain, currentBus, dev, 0,
+				PCI_vendor_id, 2);
+			if (vendorID == 0xffff)
+				continue;
+
+			int numFunctions = _NumFunctions(domain, currentBus, dev);
+			for (int function = 0; function < numFunctions; function++) {
+				uint16 deviceID = ReadConfig(domain, currentBus, dev, function,
+					PCI_device_id, 2);
+				if (deviceID == 0xffff)
+					continue;
+
+				uint8 baseClass = ReadConfig(domain, currentBus, dev, function,
+					PCI_class_base, 1);
+				uint8 subClass = ReadConfig(domain, currentBus, dev, function,
+					PCI_class_sub, 1);
+				uint8 headerType = ReadConfig(domain, currentBus, dev, function,
+					PCI_header_type, 1) & PCI_header_type_mask;
+				if (baseClass != PCI_bridge || subClass != PCI_pci
+					|| headerType != PCI_header_type_PCI_to_PCI_bridge) {
+					continue;
+				}
+
+				uint8 secondaryBus = ReadConfig(domain, currentBus, dev,
+					function, PCI_secondary_bus, 1);
+				uint8 subordinateBus = ReadConfig(domain, currentBus, dev,
+					function, PCI_subordinate_bus, 1);
+				bool valid = is_valid_bridge_bus_window(currentBus,
+					secondaryBus, subordinateBus);
+				bool duplicate = bus_number_used(queuedBuses, secondaryBus);
+				if (valid && duplicate)
+					valid = false;
+
+				if (!valid) {
+					invalidTopology = true;
+					if (!assignInvalid) {
+						dprintf("PCI: bridge %u:%u:%u has invalid bus window "
+							"[%u-%u] on bus %u\n", currentBus, dev, function,
+							secondaryBus, subordinateBus, currentBus);
+						continue;
+					}
+
+					uint8 limit = _GetDomainData(domain)->end_bus;
+					uint8 walkBus = currentBus;
+					for (int level = 0; level < 256 && hasParent[walkBus];
+							level++) {
+						uint8 ancestorSubordinate = ReadConfig(domain,
+							parentBus[walkBus], parentDevice[walkBus],
+							parentFunction[walkBus], PCI_subordinate_bus, 1);
+						if (ancestorSubordinate < limit)
+							limit = ancestorSubordinate;
+						walkBus = parentBus[walkBus];
+					}
+
+					uint32 unavailableBuses[8] = {};
+					if (windows != NULL) {
+						for (uint32 secondary = 1; secondary < 256;
+								secondary++) {
+							if (!windows->present[secondary])
+								continue;
+							uint8 end = windows->subordinate[secondary];
+							if (secondary <= currentBus && currentBus <= end)
+								continue;
+							for (uint32 number = secondary; number <= end;
+									number++) {
+								mark_bus_number_used(unavailableBuses, number);
+							}
+						}
+					}
+
+					uint32 childBusNumber = (uint32)currentBus + 1;
+					while (childBusNumber <= limit
+							&& bus_number_used(unavailableBuses, childBusNumber)) {
+						childBusNumber++;
+					}
+
+					uint32 availableEnd = childBusNumber;
+					while (availableEnd < limit
+							&& !bus_number_used(unavailableBuses, availableEnd + 1)) {
+						availableEnd++;
+					}
+
+					if (childBusNumber > limit || childBusNumber > 0xff) {
+						dprintf("PCI: no unused bus number inside bridge ancestors "
+							"for bridge %u:%u:%u\n", currentBus, dev, function);
+						continue;
+					}
+
+					uint8 childBus = (uint8)childBusNumber;
+					uint16 command = ReadConfig(domain, currentBus, dev,
+						function, PCI_command, 2);
+					WriteConfig(domain, currentBus, dev, function, PCI_command,
+						2, command & ~(PCI_command_io | PCI_command_memory
+							| PCI_command_master));
+					WriteConfig(domain, currentBus, dev, function,
+						PCI_primary_bus, 1, currentBus);
+					WriteConfig(domain, currentBus, dev, function,
+						PCI_secondary_bus, 1, childBus);
+					WriteConfig(domain, currentBus, dev, function,
+						PCI_subordinate_bus, 1, (uint8)availableEnd);
+					WriteConfig(domain, currentBus, dev, function, PCI_command,
+						2, command | PCI_command_io | PCI_command_memory
+						| PCI_command_master);
+
+					uint8 lastUsedBus = childBus;
+					_EnumerateBus(domain, childBus, &lastUsedBus, 0,
+						(uint8)availableEnd);
+					WriteConfig(domain, currentBus, dev, function,
+						PCI_subordinate_bus, 1, lastUsedBus);
+
+					if (windows != NULL) {
+						windows->present[childBus] = true;
+						windows->subordinate[childBus] = lastUsedBus;
+					}
+
+					dprintf("PCI: assigned bus window [%u-%u] to bridge "
+						"%u:%u:%u within available range [%u-%u]\n", childBus,
+						lastUsedBus, currentBus, dev, function, childBus,
+						(uint8)availableEnd);
+					continue;
+				}
+
+				if (windows != NULL) {
+					windows->present[secondaryBus] = true;
+					windows->subordinate[secondaryBus] = subordinateBus;
+				}
+
+				if (queueTail >= 256)
+					return true;
+				mark_bus_number_used(queuedBuses, secondaryBus);
+				busQueue[queueTail++] = secondaryBus;
+				parentBus[secondaryBus] = currentBus;
+				parentDevice[secondaryBus] = dev;
+				parentFunction[secondaryBus] = function;
+				hasParent[secondaryBus] = true;
+			}
+		}
+	}
+
+	return invalidTopology;
+}
+
+
 void
-PCI::_EnumerateBus(uint8 domain, uint8 bus, uint8 *subordinateBus)
+PCI::_EnumerateBus(uint8 domain, uint8 bus, uint8 *subordinateBus,
+	uint8 depth, uint8 maxBus)
 {
 	TRACE(("PCI: EnumerateBus: domain %u, bus %u\n", domain, bus));
 
@@ -963,11 +1175,24 @@ PCI::_EnumerateBus(uint8 domain, uint8 bus, uint8 *subordinateBus)
 			TRACE(("PCI: configuring PCI-PCI bridge: domain %u, bus %u, dev %u, func %u\n",
 				domain, bus, dev, function));
 
+			if (lastUsedBusNumber == 0xff || lastUsedBusNumber >= maxBus) {
+				dprintf("PCI: no bus number available for bridge %u:%u:%u\n",
+					bus, dev, function);
+				continue;
+			}
+
+			if (depth >= PCI_MAX_ENUMERATION_DEPTH) {
+				dprintf("PCI: enumeration depth limit reached at bridge %u:%u:%u\n",
+					bus, dev, function);
+				continue;
+			}
+
 			// open Scheunentor for enumerating the bus behind the bridge
 			WriteConfig(domain, bus, dev, function, PCI_primary_bus, 1, bus);
 			WriteConfig(domain, bus, dev, function, PCI_secondary_bus, 1,
 				lastUsedBusNumber + 1);
-			WriteConfig(domain, bus, dev, function, PCI_subordinate_bus, 1, 255);
+			WriteConfig(domain, bus, dev, function, PCI_subordinate_bus, 1,
+				maxBus);
 
 			// enable decoding (too early here?)
 			uint16 pcicmd;
@@ -984,7 +1209,8 @@ PCI::_EnumerateBus(uint8 domain, uint8 bus, uint8 *subordinateBus)
 				ReadConfig(domain, bus, dev, function, PCI_subordinate_bus, 1)));
 
 			// enumerate bus
-			_EnumerateBus(domain, lastUsedBusNumber + 1, &lastUsedBusNumber);
+			_EnumerateBus(domain, lastUsedBusNumber + 1, &lastUsedBusNumber,
+				depth + 1, maxBus);
 
 			// close Scheunentor
 			WriteConfig(domain, bus, dev, function, PCI_subordinate_bus, 1, lastUsedBusNumber);
@@ -1058,6 +1284,15 @@ PCI::_FixupDevices(uint8 domain, uint8 bus)
 
 			int busBehindBridge = ReadConfig(domain, bus, dev, function,
 				PCI_secondary_bus, 1);
+			int subordinateBus = ReadConfig(domain, bus, dev, function,
+				PCI_subordinate_bus, 1);
+			if (!is_valid_bridge_bus_window(bus, busBehindBridge,
+					subordinateBus)) {
+				dprintf("PCI: FixupDevices: ignoring bridge %u:%u:%u with invalid "
+					"bus window [%u-%u]\n", bus, dev, function, busBehindBridge,
+					subordinateBus);
+				continue;
+			}
 
 			TRACE(("PCI: FixupDevices: checking bus %d behind %04x:%04x\n",
 				busBehindBridge, vendorId, deviceId));
@@ -1396,6 +1631,15 @@ PCI::_DiscoverDevice(PCIBus *bus, uint8 dev, uint8 function)
 		&& headerType == PCI_header_type_PCI_to_PCI_bridge) {
 		uint8 secondaryBus = ReadConfig(bus->domain, bus->bus, dev, function,
 			PCI_secondary_bus, 1);
+		uint8 subordinateBus = ReadConfig(bus->domain, bus->bus, dev, function,
+			PCI_subordinate_bus, 1);
+		if (!is_valid_bridge_bus_window(bus->bus, secondaryBus,
+				subordinateBus)) {
+			dprintf("PCI: DiscoverDevice: ignoring bridge %u:%u:%u with invalid "
+				"bus window [%u-%u]\n", bus->bus, dev, function, secondaryBus,
+				subordinateBus);
+			return;
+		}
 		PCIBus *newBus = _CreateBus(newDev, bus->domain, secondaryBus);
 		_DiscoverBus(newBus);
 	}

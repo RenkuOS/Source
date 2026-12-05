@@ -94,6 +94,8 @@ typedef struct pci_controller_module_info {
 
 	status_t	(*finalize)(void *cookie);
 
+	status_t	(*get_bus_range)(void *cookie, uint8 *startBus, uint8 *endBus);
+
 } pci_controller_module_info;
 
 
