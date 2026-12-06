@@ -73,6 +73,10 @@ struct accelerant_info {
 
 	// Screen preferences "swap displays": pipe B shows the left half in combine mode
 	bool			swap_heads;
+
+	// Valleyview: the panel's backlight duty cycle while a monitor runs
+	// instead (0: the backlight is on)
+	uint32			vlv_panel_backlight;
 };
 
 
@@ -101,6 +105,9 @@ write32(uint32 encodedRegister, uint32 value)
 }
 
 void dump_registers(void);
+
+// cursor.cpp
+extern void vlv_update_cursor_b(void);
 
 // dpms.cpp
 extern void enable_display_plane(bool enable);
