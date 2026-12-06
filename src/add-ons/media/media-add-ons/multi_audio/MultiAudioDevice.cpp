@@ -170,6 +170,16 @@ MultiAudioDevice::ForceStop()
 
 
 status_t
+MultiAudioDevice::Probe()
+{
+	multi_format_info info;
+	memset(&info, 0, sizeof(info));
+	info.info_size = sizeof(info);
+	return get_global_format(fDevice, &info);
+}
+
+
+status_t
 MultiAudioDevice::_InitDriver()
 {
 	int num_outputs, num_inputs, num_channels;

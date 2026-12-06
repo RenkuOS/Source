@@ -145,6 +145,7 @@ class DCRaw {
 		image_meta_info fMeta;
 		image_data_info* fImages;
 		uint32		fNumImages;
+		uint32		fIFDDepth;
 
 		int32		fRawIndex;
 		int32		fThumbIndex;
