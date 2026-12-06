@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons kernel drivers power axp15060 ;
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateHeaders drivers device i2c ;
+UsePrivateKernelHeaders ;
+
+KernelAddon axp15060 :
+	axp15060.cpp
+	;
