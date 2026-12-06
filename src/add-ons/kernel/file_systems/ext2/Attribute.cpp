@@ -251,18 +251,22 @@ Attribute::_Find(const char* name, int32 index)
 	// try to find it in the small data region
 	if (fInode->HasExtraAttributes() 
 		&& recursive_lock_lock(&fInode->SmallDataLock()) == B_OK) {
-		off_t blockNum;
-		fVolume->GetInodeBlock(fInode->ID(), blockNum);
-		
-		if (blockNum != 0) {
-			fBlock.SetTo(blockNum);
+		off_t blockNum = 0;
+		if (fVolume->GetInodeBlock(fInode->ID(), blockNum) != B_OK)
+			blockNum = 0;
+
+		// the in-inode attributes start after the extra inode fields, and
+		// need at least room for their magic number
+		uint32 bodyOffset = EXT2_INODE_NORMAL_SIZE
+			+ fInode->Node().ExtraInodeSize();
+		if (blockNum != 0 && fBlock.SetTo(blockNum) != NULL
+			&& bodyOffset + sizeof(uint32) <= fVolume->InodeSize()) {
 			const uint8* start = fBlock.Block() 
 				+ fVolume->InodeBlockIndex(fInode->ID()) * fVolume->InodeSize();
 			const uint8* end = start + fVolume->InodeSize();
 			int32 count = 0;
-			if (_FindAttributeBody(start + EXT2_INODE_NORMAL_SIZE 
-				+ fInode->Node().ExtraInodeSize(), end, name, index, &count, 
-				&fBodyEntry) == B_OK)
+			if (_FindAttributeBody(start + bodyOffset, end, name, index,
+					&count, &fBodyEntry) == B_OK)
 				return B_OK;
 			index -= count;
 		}
@@ -273,10 +277,13 @@ Attribute::_Find(const char* name, int32 index)
 
 	// then, search in the attribute directory
 	if (fInode->Node().ExtendedAttributesBlock() != 0) {
-		fBlock.SetTo(fInode->Node().ExtendedAttributesBlock());
-		if (_FindAttributeBlock(fBlock.Block(), 
-			fBlock.Block() + fVolume->BlockSize(), name, index, NULL, 
-			&fBlockEntry) == B_OK)
+		// CachedBlock::SetTo() refuses block numbers outside of the volume
+		const uint8* block = fBlock.SetTo(
+			fInode->Node().ExtendedAttributesBlock());
+		if (block == NULL)
+			return B_BAD_DATA;
+		if (_FindAttributeBlock(block, block + fVolume->BlockSize(), name,
+				index, NULL, &fBlockEntry) == B_OK)
 			return B_OK;
 		fBlock.Unset();
 	}
@@ -321,8 +328,11 @@ Attribute::_FindAttribute(const uint8* start, const uint8* end, const char* name
 	int32 i = 0;
 	while (start < end) {
 		ext2_xattr_entry* entry = (ext2_xattr_entry*)start;
-		if (!entry->IsValid())
+		if ((size_t)(end - start) < ext2_xattr_entry::MinimumSize()
+			|| !entry->IsValid()
+			|| (size_t)(end - start) < entry->Length()) {
 			break;
+		}
 		
 		size_t length = EXT2_XATTR_NAME_LENGTH;
 		if ((name != NULL && _PrefixedName(entry, buffer, &length) == B_OK
