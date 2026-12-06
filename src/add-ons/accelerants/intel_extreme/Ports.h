@@ -181,6 +181,8 @@ virtual	uint32						Type() const
 										{ return INTEL_PORT_TYPE_HDMI; }
 
 virtual	bool						IsConnected();
+virtual	status_t					Power(bool enabled);
+virtual	pipe_index					PipePreference();
 
 virtual	uint32						MaxPixelClock();
 

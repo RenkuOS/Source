@@ -1638,10 +1638,54 @@ HDMIPort::IsConnected()
 	//  is only programmed for LVDS, DVI and VGA while we detect presence only for DP and HDMI.
 	//
 	//if ((read32(portRegister) & DISPLAY_MONITOR_PORT_DETECTED) == 0)
-	if ((read32(portRegister) & DISPLAY_MONITOR_PORT_ENABLED) == 0)
+	if (gInfo->shared_info->device_type.InGroup(INTEL_GROUP_VLV)) {
+		// The live hot plug level, so that a monitor the firmware did not
+		// light, or one plugged in later, counts too
+		if ((read32(INTEL_PORT_HOTPLUG_STATUS)
+				& PORT_HOTPLUG_LIVE_STATUS(PortIndex() - INTEL_PORT_B)) == 0) {
+			return false;
+		}
+	} else if ((read32(portRegister) & DISPLAY_MONITOR_PORT_ENABLED) == 0)
 		return false;
 
 	return HasEDID();
+}
+
+
+status_t
+HDMIPort::Power(bool enabled)
+{
+	if (!gInfo->shared_info->device_type.InGroup(INTEL_GROUP_VLV))
+		return DigitalPort::Power(enabled);
+
+	// Valleyview: the port is off while its plane is, so that a monitor
+	// sees no signal (and one that was pulled out gets none)
+	addr_t portRegister = _PortRegister();
+	if (!enabled) {
+		write32(portRegister,
+			read32(portRegister) & ~DISPLAY_MONITOR_PORT_ENABLED);
+	}
+
+	status_t status = DigitalPort::Power(enabled);
+	if (enabled && status == B_OK) {
+		write32(portRegister,
+			read32(portRegister) | DISPLAY_MONITOR_PORT_ENABLED);
+	}
+	read32(portRegister);
+	return status;
+}
+
+
+pipe_index
+HDMIPort::PipePreference()
+{
+	// Valleyview: the panel keeps pipe A, a port the firmware did not light
+	// gets pipe B
+	if (gInfo->shared_info->device_type.InGroup(INTEL_GROUP_VLV)
+		&& (read32(_PortRegister()) & DISPLAY_MONITOR_PORT_ENABLED) == 0) {
+		return INTEL_PIPE_B;
+	}
+	return DigitalPort::PipePreference();
 }
 
 

@@ -1304,6 +1304,19 @@ HWInterface::_NotifyScreenChanged()
 }
 
 
+void
+HWInterface::_NotifyDisplaysChanged()
+{
+	BList listeners(fListeners);
+	int32 count = listeners.CountItems();
+	for (int32 i = 0; i < count; i++) {
+		HWInterfaceListener* listener
+			= (HWInterfaceListener*)listeners.ItemAtFast(i);
+		listener->DisplaysChanged(this);
+	}
+}
+
+
 /*static*/ bool
 HWInterface::_IsValidMode(const display_mode& mode)
 {
