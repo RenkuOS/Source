@@ -1189,6 +1189,12 @@ TCPEndpoint::DelayedAcknowledge()
 	// "SHOULD" be for at least every second full-size segment. (RFC 5681 § 4.2)
 
 	bigtime_t delay = TCP_DELAYED_ACKNOWLEDGE_TIMEOUT;
+	if (IsLocal()) {
+		// The round trip on a local route takes microseconds: holding an
+		// acknowledgement back for the full timeout only stalls a sender
+		// that waits for it, for instance on a full send buffer.
+		delay = TCP_LOCAL_DELAYED_ACKNOWLEDGE_TIMEOUT;
+	}
 	if ((fReceiveNext - fLastAcknowledgeSent) >= (fReceiveMaxSegmentSize * 2)) {
 		// Trigger an immediate timeout rather than invoking Send directly,
 		// allowing multiple invocations to be coalesced.
@@ -1198,7 +1204,7 @@ TCPEndpoint::DelayedAcknowledge()
 	}
 
 	gStackModule->set_timer(&fDelayedAcknowledgeTimer, delay);
-	T(TimerSet(this, "delayed ack", TCP_DELAYED_ACKNOWLEDGE_TIMEOUT));
+	T(TimerSet(this, "delayed ack", delay));
 	return B_OK;
 }
 
