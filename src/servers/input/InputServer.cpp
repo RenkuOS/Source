@@ -726,6 +726,10 @@ InputServer::HandleSetModifierKey(BMessage* message, BMessage* reply)
 	int32 modifier, key;
 	if (message->FindInt32("modifier", &modifier) == B_OK
 		&& message->FindInt32("key", &key) == B_OK) {
+		// Key codes index the 128 bit key states.
+		if (key < 0 || key > 0x7f)
+			return B_BAD_VALUE;
+
 		switch (modifier) {
 			case B_CAPS_LOCK:
 				fKeys.caps_key = key;
@@ -972,6 +976,8 @@ InputServer::HandleGetSetMouseMap(BMessage* message, BMessage* reply)
 	mouse_map *map;
 	ssize_t size;
 	if (message->FindData("mousemap", B_RAW_TYPE, (const void**)&map, &size) == B_OK) {
+		if (size < (ssize_t)sizeof(mouse_map))
+			return B_BAD_VALUE;
 		if (settings == NULL) {
 			BList allSettings;
 			_RunningMiceSettings(allSettings);
@@ -1199,7 +1205,7 @@ InputServer::EnqueueMethodMessage(BMessage* message)
 status_t
 InputServer::SetNextMethod(bool direction)
 {
-	gInputMethodListLocker.Lock();
+	BAutolock lock(gInputMethodListLocker);
 
 	int32 index = gInputMethodList.IndexOf(fActiveMethod);
 	int32 oldIndex = index;
@@ -1220,8 +1226,6 @@ InputServer::SetNextMethod(bool direction)
 		method = (BInputServerMethod *)gInputMethodList.ItemAt(index);
 
 	SetActiveMethod(method);
-
-	gInputMethodListLocker.Unlock();
 	return B_OK;
 }
 
@@ -1688,6 +1692,8 @@ InputServer::_UpdateMouseAndKeys(EventList& events)
 					// this event isn't sent to the user
 					events.RemoveItemAt(index);
 					delete event;
+					// the next event is at this index now
+					index--;
 					continue;
 				}
 				break;

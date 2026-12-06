@@ -186,6 +186,22 @@ struct BTextView::LayoutData {
 };
 
 
+/*!	The UI text color, B_DOCUMENT_TEXT_COLOR, is given alpha 1 to tell it from
+	the same color given explicitly: text in it follows color changes. The
+	alpha isn't used to draw text, and flattened run arrays store 255.
+*/
+static const uint8 kUITextColorAlpha = 1;
+
+
+static rgb_color
+ui_text_color()
+{
+	rgb_color color = ui_color(B_DOCUMENT_TEXT_COLOR);
+	color.alpha = kUITextColorAlpha;
+	return color;
+}
+
+
 static const rgb_color kBlueInputColor = { 152, 203, 255, 255 };
 static const rgb_color kRedInputColor = { 255, 152, 152, 255 };
 
@@ -3267,7 +3283,7 @@ BTextView::_InitObject(BRect textRect, const BFont* initialFont,
 
 	_NormalizeFont(&font);
 
-	rgb_color documentTextColor = ui_color(B_DOCUMENT_TEXT_COLOR);
+	rgb_color documentTextColor = ui_text_color();
 
 	if (initialColor == NULL)
 		initialColor = &documentTextColor;
@@ -4625,6 +4641,10 @@ BTextView::_DrawLines(int32 startLine, int32 endLine, int32 startOffset,
 {
 	if (!Window())
 		return;
+
+	// Text in the UI text color follows it. Views get no B_COLORS_UPDATED
+	// hook of their own, only a redraw, so this is the place to catch up.
+	fStyles->SetUIColor(ui_text_color());
 
 	const BRect bounds(Bounds());
 

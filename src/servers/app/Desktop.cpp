@@ -1199,9 +1199,11 @@ Desktop::SetWorkspace(int32 index, bool moveFocusWindow)
 status_t
 Desktop::SetWorkspacesLayout(int32 newColumns, int32 newRows)
 {
-	int32 newCount = newColumns * newRows;
-	if (newCount < 1 || newCount > kMaxWorkspaces)
+	// Check each factor, so the product can't wrap around.
+	if (newColumns < 1 || newRows < 1 || newColumns > kMaxWorkspaces
+		|| newRows > kMaxWorkspaces || newColumns * newRows > kMaxWorkspaces)
 		return B_BAD_VALUE;
+	int32 newCount = newColumns * newRows;
 
 	if (!LockAllWindows())
 		return B_ERROR;
@@ -2175,6 +2177,33 @@ Desktop::WindowAt(BPoint where)
 	}
 
 	return NULL;
+}
+
+
+/*!	Starts dragging the window of \a team with \a clientToken, as if its title
+	tab had been grabbed. This is only done while the primary mouse button is
+	held down on one of the team's windows.
+*/
+status_t
+Desktop::BeginWindowDrag(int32 clientToken, team_id team)
+{
+	AutoWriteLocker _(fWindowLock);
+
+	Window* window = FindWindowByClientToken(clientToken, team);
+	if (window == NULL)
+		return B_BAD_VALUE;
+
+	if ((fLastMouseButtons & B_PRIMARY_MOUSE_BUTTON) == 0
+		|| fMouseEventWindow != NULL || !window->IsVisible()
+		|| !window->InWorkspace(fCurrentWorkspace)) {
+		return B_NOT_ALLOWED;
+	}
+
+	Window* underMouse = WindowAt(fLastMousePosition);
+	if (underMouse == NULL || underMouse->ServerWindow()->ClientTeam() != team)
+		return B_NOT_ALLOWED;
+
+	return window->BeginDrag(fLastMousePosition) ? B_OK : B_NOT_ALLOWED;
 }
 
 

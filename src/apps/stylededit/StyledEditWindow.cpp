@@ -511,13 +511,11 @@ StyledEditWindow::MessageReceived(BMessage* message)
 			if (message->FindData("color", B_RGB_COLOR_TYPE,
 					(const void**)&color, &colorLength) == B_OK
 				&& colorLength == sizeof(rgb_color)) {
-				/*
-				 * TODO: Ideally, when selecting the default color,
-				 * you wouldn't naively apply it; it shouldn't lose its nature.
-				 * When reloaded with a different default color, it should
-				 * reflect that different choice.
-				 */
-				_SetFontColor(color);
+				// The default color is the theme's, and BTextView keeps text
+				// in it following the theme when it is given alpha 1.
+				rgb_color uiColor = ui_color(B_DOCUMENT_TEXT_COLOR);
+				uiColor.alpha = 1;
+				_SetFontColor(message->GetBool("default") ? &uiColor : color);
 			}
 			break;
 		}
@@ -694,6 +692,9 @@ StyledEditWindow::MessageReceived(BMessage* message)
 void
 StyledEditWindow::MenusBeginning()
 {
+	// the default color is the theme's, which can change
+	fDefaultFontColorItem->SetColor(ui_color(B_DOCUMENT_TEXT_COLOR));
+
 	// update the font menu
 	// unselect the old values
 	if (fCurrentFontItem != NULL) {
@@ -724,10 +725,11 @@ StyledEditWindow::MenusBeginning()
 	rgb_color color = ui_color(B_DOCUMENT_TEXT_COLOR);
 	bool sameColor;
 	fTextView->GetFontAndColor(&font, &sameProperties, &color, &sameColor);
+	const bool themeColor = color.alpha == 1;
 	color.alpha = 255;
 
 	if (sameColor) {
-		if (fDefaultFontColorItem->Color() == color)
+		if (themeColor)
 			fDefaultFontColorItem->SetMarked(true);
 		else {
 			for (int i = 0; i < fFontColorMenu->CountItems(); i++) {

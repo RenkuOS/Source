@@ -41,6 +41,19 @@ AUTH_PATH_RE = re.compile(
     re.IGNORECASE)
 
 
+def gzip_compress_repeated_zeroes(size):
+    compressor = zlib.compressobj(9, zlib.DEFLATED, 31)
+    chunk = b'\0' * (1024 * 1024)
+    parts = []
+    remaining = size
+    while remaining > 0:
+        current = chunk if remaining >= len(chunk) else chunk[:remaining]
+        parts.append(compressor.compress(current))
+        remaining -= len(current)
+    parts.append(compressor.flush())
+    return b''.join(parts)
+
+
 class RequestHandler(http.server.BaseHTTPRequestHandler):
     """
     Any GET or POST request just gets echoed back to the sender. If the path
@@ -58,6 +71,10 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
     behaved.
     """
     def do_GET(self, write_response=True):
+        if self.path.startswith('/malformed/'):
+            self._malformed_response()
+            return
+
         authorized, extra_headers = self._authorize()
         if not authorized:
             return
@@ -198,6 +215,39 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(
             '{} not supported\r\n'.format(self.command).encode('utf-8'))
+
+    def _malformed_response(self):
+        if self.path == '/malformed/decompression-bomb':
+            compressed = gzip_compress_repeated_zeroes(64 * 1024 * 1024 + 1)
+            response = (
+                b'HTTP/1.1 200 OK\r\n'
+                + 'Content-Encoding: gzip\r\nContent-Length: {}\r\n\r\n'.format(
+                    len(compressed)).encode('utf-8')
+                + compressed)
+            self.wfile.write(response)
+            return
+
+        responses = {
+            '/malformed/content-length-negative':
+                b'HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\nx',
+            '/malformed/content-length-garbage':
+                b'HTTP/1.1 200 OK\r\nContent-Length: 1x\r\n\r\nx',
+            '/malformed/chunk-size-invalid':
+                b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n0\r\n\r\n',
+            '/malformed/transfer-encoding-unsupported':
+                b'HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 1\r\n\r\nx',
+            '/valid/chunked-with-content-length':
+                b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 99\r\n\r\n1\r\nx\r\n0\r\n\r\n',
+            '/malformed/status-line-no-space':
+                b'HTTP/1.1\r\n\r\n',
+            '/malformed/valid-chunked':
+                b'HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n1 ;test=yes\r\nx\r\n0\r\n\r\n',
+        }
+
+        response = responses.get(self.path)
+        if response is None:
+            response = b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n'
+        self.wfile.write(response)
 
     def _authorize(self):
         """

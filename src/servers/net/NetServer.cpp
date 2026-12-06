@@ -99,6 +99,7 @@ private:
 									const BNetworkAddress* address = NULL,
 									const char* name = NULL);
 			void				_RememberNetwork(const BMessage& message);
+			void				_InterfaceConfigured(const char* device);
 			status_t			_LeaveNetwork(const BMessage& message);
 
 			status_t			_ConvertNetworkToSettings(BMessage& message);
@@ -108,6 +109,7 @@ private:
 			BNetworkSettings	fSettings;
 			LooperMap			fDeviceMap;
 			BMessenger			fServices;
+			std::map<std::string, BMessage> fPendingJoins;
 };
 
 
@@ -195,6 +197,8 @@ NetServer::MessageReceived(BMessage* message)
 		case kMsgConfigureInterface:
 		{
 			status_t status = _ConfigureInterface(*message);
+			if (status == B_OK && message->GetBool("auto_configured", false))
+				_InterfaceConfigured(message->GetString("device", ""));
 
 			BMessage reply(B_REPLY);
 			reply.AddInt32("status", status);
@@ -215,8 +219,15 @@ NetServer::MessageReceived(BMessage* message)
 		case kMsgJoinNetwork:
 		{
 			status_t status = _JoinNetwork(*message);
-			if (status == B_OK)
-				_RememberNetwork(*message);
+			if (status == B_OK) {
+				// remembered once DHCP configured the interface
+				fPendingJoins[message->GetString("device", "")] = *message;
+
+				AutoconfigLooper* looper
+					= _LooperForDevice(message->GetString("device", ""));
+				if (looper != NULL)
+					looper->PostMessage(kMsgUserJoiningNetwork);
+			}
 
 			BMessage reply(B_REPLY);
 			reply.AddInt32("status", status);
@@ -970,6 +981,23 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 		} else if (networkMessage.FindString("name", &networkName) == B_OK)
 			status = device.GetNetwork(networkName, network);
 
+		if (status == B_OK
+			&& network.authentication_mode > B_NETWORK_AUTHENTICATION_NONE
+			&& !networkMessage.HasUInt32("authentication_mode")
+			&& !networkMessage.HasString("password")) {
+			// A name-only entry (see _RememberNetwork()) of a protected
+			// network: the wpa_supplicant has no password for it, or it would
+			// have stored the network with its authentication mode (which
+			// BNetworkSettings keeps as "authentication_mode", converted from
+			// the "authentication" string of the file), so it could only ask
+			// the user for one. Its dialog keeps it from handling any event
+			// while it is open, which stalls a join that is in progress, and
+			// every auto-join retry would open another.
+			printf("auto join network \"%s\": skipped, no password\n",
+				network.name);
+			continue;
+		}
+
 		if (status == B_OK) {
 			status = _JoinNetwork(message, mac != NULL ? &link : NULL,
 				network.name);
@@ -1130,22 +1158,33 @@ NetServer::_JoinNetwork(const BMessage& message, const BNetworkAddress* address,
 
 
 /*!	Adds a name-only persistent network entry for an interactively joined
-	network, so it is auto-joined later. The password is never stored here,
-	the wpa_supplicant keeps it in the keystore.
+	network that worked, so it is auto-joined later. The password is never
+	stored here, the wpa_supplicant keeps it in the keystore.
 */
 void
 NetServer::_RememberNetwork(const BMessage& message)
 {
 	const char* name = message.GetString("name", NULL);
 
+	BNetworkDevice device(message.GetString("device", ""));
 	wireless_network network;
 	BNetworkAddress address;
+	bool found = false;
 	if (name == NULL && message.FindFlat("address", &address) == B_OK
-		&& BNetworkDevice(message.GetString("device", "")).GetNetwork(address,
-			network) == B_OK) {
+		&& device.GetNetwork(address, network) == B_OK) {
 		name = network.name;
+		found = true;
 	}
 	if (name == NULL || name[0] == '\0')
+		return;
+
+	// A protected network is stored by the wpa_supplicant itself, with its
+	// authentication mode, when the user asks it to save the configuration;
+	// it keeps the password in its keyring. A name-only entry would only make
+	// auto-join ask for the password again on every start.
+	if (!found && device.GetNetwork(name, network) == B_OK)
+		found = true;
+	if (found && network.authentication_mode > B_NETWORK_AUTHENTICATION_NONE)
 		return;
 
 	uint32 cookie = 0;
@@ -1163,6 +1202,23 @@ NetServer::_RememberNetwork(const BMessage& message)
 		fprintf(stderr, "%s: could not remember network \"%s\": %s\n",
 			Name(), name, strerror(status));
 	}
+}
+
+
+/*!	The DHCP client configured \a device: whatever network it is on works. */
+void
+NetServer::_InterfaceConfigured(const char* device)
+{
+	std::map<std::string, BMessage>::iterator pending
+		= fPendingJoins.find(device);
+	if (pending != fPendingJoins.end()) {
+		_RememberNetwork(pending->second);
+		fPendingJoins.erase(pending);
+	}
+
+	AutoconfigLooper* looper = _LooperForDevice(device);
+	if (looper != NULL)
+		looper->PostMessage(kMsgInterfaceConfigured);
 }
 
 

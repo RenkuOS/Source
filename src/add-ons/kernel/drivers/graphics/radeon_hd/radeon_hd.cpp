@@ -17,6 +17,7 @@
 
 #include "atombios/atombios.h"
 #include "driver.h"
+#include "render_node.h"
 #include "utility.h"
 
 #include <unistd.h>
@@ -27,6 +28,7 @@
 #include <ACPI.h>
 #include <boot_item.h>
 #include <driver_settings.h>
+#include <radeon_gpu.h>
 #include <util/AreaKeeper.h>
 #include <util/kernel_cpp.h>
 #include <vm/vm.h>
@@ -878,6 +880,8 @@ radeon_hd_init(radeon_info &info)
 
 	info.shared_info->frame_buffer_area = info.framebuffer_area;
 	info.shared_info->frame_buffer_phys = fbAddr;
+	if (radeon_gpu_has_render_node(info))
+		info.shared_info->display_memory_size = RADEON_GPU_RESERVED_BYTES;
 
 	// Pass common information to accelerant
 	info.shared_info->deviceIndex = info.id;

@@ -48,10 +48,10 @@ static const char* const kThermalSuffix = "_thermal";
 static const char* const kFirstThermalDriver = "acpi_thermal";
 
 static const int kMaxBatteries = 4;
-static const int kMaxThermalZones = 8;
+static const int kMaxThermalZones = 16;
 static const int kMaxThermalDrivers = 8;
 static const int kMaxACAdapters = 2;
-static const int kMaxDevices = 8;
+static const int kMaxDevices = 16;
 
 static int sBatteryFDs[kMaxBatteries];
 static int sBatteryCount = 0;
@@ -98,13 +98,32 @@ usage()
 }
 
 
+/*!	Device nodes are named after their instance number: these are ordered by
+	value, so that "10" comes after "9". Other names are ordered as text.
+*/
+static bool
+name_comes_after(const BString& name, const BString& other)
+{
+	char* nameEnd;
+	char* otherEnd;
+	unsigned long number = strtoul(name.String(), &nameEnd, 10);
+	unsigned long otherNumber = strtoul(other.String(), &otherEnd, 10);
+	if (name.Length() > 0 && *nameEnd == '\0' && other.Length() > 0
+		&& *otherEnd == '\0' && number != otherNumber) {
+		return number > otherNumber;
+	}
+
+	return name > other;
+}
+
+
 static void
 sort_names(BString* names, int count)
 {
 	for (int index = 1; index < count; index++) {
 		BString value = names[index];
 		int position = index - 1;
-		while (position >= 0 && names[position] > value) {
+		while (position >= 0 && name_comes_after(names[position], value)) {
 			names[position + 1] = names[position];
 			position--;
 		}
@@ -568,14 +587,18 @@ print_status()
 		printf("  Battery:        not present\n");
 
 	for (int index = 0; index < sThermalCount; index++) {
+		// keeps the values aligned with two-digit zone numbers
+		char label[32];
+		snprintf(label, sizeof(label), "Thermal %d:", index);
+
 		float current = 0.0;
 		float critical = 0.0;
 		if (!read_thermal(sThermalFDs[index], current, critical)) {
-			printf("  Thermal %d:      unavailable\n", index);
+			printf("  %-16sunavailable\n", label);
 			continue;
 		}
 
-		printf("  Thermal %d:      %.1f C", index, current);
+		printf("  %-16s%.1f C", label, current);
 		if (critical > 0.0f)
 			printf(" (critical %.1f C)", critical);
 		printf("  [%s]\n", sThermalDrivers[index].String());

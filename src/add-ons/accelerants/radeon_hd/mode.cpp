@@ -354,6 +354,21 @@ is_mode_supported(display_mode* mode)
 		}
 	}
 
+	// With the render node, GPU clients own the memory above the display's
+	// part of the frame buffer, and the screen starts at offset 0.
+	if (info.display_memory_size != 0) {
+		uint32 bytesPerPixel = (get_mode_bpp(mode) + 7) / 8;
+		uint64 size = (uint64)display_crtc_pitch(mode->virtual_width,
+			bytesPerPixel) * bytesPerPixel * mode->virtual_height;
+		if (size > info.display_memory_size) {
+			TRACE("%s: rejecting %" B_PRIu32 "x%" B_PRIu32 ", its frame "
+				"buffer (%" B_PRIu64 " bytes) is over the display's %"
+				B_PRIu32 " bytes\n", __func__, (uint32)mode->virtual_width,
+				(uint32)mode->virtual_height, size, info.display_memory_size);
+			return false;
+		}
+	}
+
 	// Single-link TMDS tops out at 165 MHz, except that DCE6+ HDMI 1.3
 	// allows 340 MHz. Dual-link DVI and HDMI type B carry more (as Linux
 	// radeon_dvi_mode_valid()).

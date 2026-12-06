@@ -115,6 +115,9 @@ struct arp_entry {
 #define ARP_REJECT_TIMEOUT	20000000LL			// 20 seconds
 #define ARP_REQUEST_TIMEOUT	1000000LL			// 1 second
 
+#define ARP_MAX_ENTRIES		4096
+	// limit for entries that are not local, published or permanent
+
 struct arp_protocol : net_datalink_protocol {
 	sockaddr_dl	hardware_address;
 	in_addr_t	local_address;
@@ -239,6 +242,12 @@ arp_entry::Add(in_addr_t protocolAddress, sockaddr_dl *hardwareAddress,
 	uint32 flags)
 {
 	ASSERT_LOCKED_MUTEX(&sCacheLock);
+
+	// Do not let learned or pending entries grow the cache without bounds
+	if ((flags & (ARP_FLAG_LOCAL | ARP_FLAG_PUBLISH | ARP_FLAG_PERMANENT)) == 0
+		&& sCache->CountElements() >= ARP_MAX_ENTRIES) {
+		return NULL;
+	}
 
 	arp_entry *entry = new (std::nothrow) arp_entry;
 	if (entry == NULL)
@@ -525,8 +534,12 @@ arp_set_local_entry(arp_protocol* protocol, const sockaddr* local)
 		// Gratuitous ARP Announcement
 		net_buffer* buffer = arp_prepare_request(protocol->interface->device,
 			inetAddress, inetAddress);
-		if (buffer != NULL)
-			protocol->next->module->send_data(protocol->next, buffer);
+		if (buffer != NULL) {
+			status_t status = protocol->next->module->send_data(protocol->next,
+				buffer);
+			if (status < B_OK)
+				gBufferModule->free(buffer);
+		}
 	}
 
 	arp_entry* entry;
@@ -643,17 +656,23 @@ handle_arp_request(net_buffer *buffer,
 
 	MutexLocker locker(sCacheLock);
 
-	if (!sIgnoreReplies) {
-		arp_update_entry(header.protocol_sender,
-			(sockaddr_dl *)buffer->source, 0);
-			// remember the address of the sender as we might need it later
-	}
-
 	// check if this request is for us
 
 	arp_entry *entry = arp_entry::Lookup(header.protocol_target);
-	if (entry == NULL || entry->protocol == NULL
-		|| (entry->flags & (ARP_FLAG_LOCAL | ARP_FLAG_PUBLISH)) == 0) {
+	bool forUs = entry != NULL && entry->protocol != NULL
+		&& (entry->flags & (ARP_FLAG_LOCAL | ARP_FLAG_PUBLISH)) != 0;
+
+	// Remember the address of the sender as we might need it later. Only
+	// requests for us may create a new entry; others just refresh an
+	// existing one, so that requests between other hosts cannot fill
+	// the cache.
+	if (!sIgnoreReplies && (forUs
+			|| arp_entry::Lookup(header.protocol_sender) != NULL)) {
+		arp_update_entry(header.protocol_sender,
+			(sockaddr_dl *)buffer->source, 0);
+	}
+
+	if (!forUs) {
 		// We're not the one to answer this request
 		// TODO: instead of letting the other's request time-out, can we reply
 		//	failure somehow?
@@ -697,6 +716,12 @@ handle_arp_reply(net_buffer *buffer, arp_header &header)
 		return;
 
 	MutexLocker locker(sCacheLock);
+
+	// Only accept replies for addresses we know about (usually because we
+	// asked for them); unsolicited replies must not fill the cache.
+	if (arp_entry::Lookup(header.protocol_sender) == NULL)
+		return;
+
 	arp_update_entry(header.protocol_sender, (sockaddr_dl *)buffer->source, 0);
 }
 
@@ -787,6 +812,18 @@ arp_timer(struct net_timer *timer, void *data)
 			if ((entry->flags & ARP_FLAG_REMOVED) != 0) {
 				// The entry has already been removed, and is about to be
 				// deleted
+				break;
+			}
+
+			// The state was read before the lock was taken. If the entry was
+			// updated in the meantime it is no longer due for removal: making
+			// it permanent or local resets the state, and restarting its timer
+			// schedules it again (the timer thread sets due to -1 before it
+			// calls us). cancel_timer() does not stop a timer that is already
+			// running, so this is the only place to notice.
+			if ((entry->timer_state != ARP_STATE_REMOVE_FAILED
+					&& entry->timer_state != ARP_STATE_STALE)
+				|| entry->timer.due > 0) {
 				break;
 			}
 

@@ -12,8 +12,9 @@ SYSTEM_BIN += [ FFilterByBuildFeatures
 	clipboard
 	CortexAddOnHost
 	dpms
+	fatfixname
 	FirstBootPrompt
-	<bin>i2c@x86,x86_64
+	<bin>i2c@x86,x86_64,riscv64
 	installsound
 	mail
 	mail2mbox
@@ -282,6 +283,7 @@ SYSTEM_ADD_ONS_DRIVERS_AUDIO +=
 	es1370
 	hda
 	ice1712
+	intel_hdmi_lpe@x86,x86_64
 	usb_audio
 	sis7018
 ;
@@ -347,6 +349,7 @@ SYSTEM_ADD_ONS_DRIVERS_POWER += [ FFilterByBuildFeatures
 	acpi_lid@x86,x86_64
 	axp288@x86,x86_64
 	sony_snc@x86,x86_64
+	thinkpad_hkey@x86,x86_64
 ] ;
 
 SYSTEM_ADD_ONS_FILE_SYSTEMS +=

@@ -6,6 +6,8 @@
 #define SYSTEM_INFO_HANDLER_H
 
 
+#include <vector>
+
 #include <Handler.h>
 #include <String.h>
 
@@ -29,12 +31,21 @@ public:
 			uint32		MediaConnections() const;
 			uint32		MediaBuffers() const;
 
-			float		Temperature() const;
-	const	BString&	ThermalZone() const;
+	static	int32		CountThermalSensors();
+	static	const char*	ThermalSensorName(int32 index);
+			float		Temperature(int32 index) const;
 
 private:
+	struct thermal_sensor {
+		BString			path;
+		BString			name;
+	};
+	typedef std::vector<thermal_sensor> ThermalSensorList;
+
 			void		_UpdateClipboardData();
-	static	int			_OpenThermalSensor();
+	static	const ThermalSensorList& _ThermalSensors();
+	static	void		_AddThermalSensors(const char* directory,
+							ThermalSensorList& sensors);
 	static	float		_ReadTemperature(int fd);
 
 	uint32				fRunningApps;
@@ -44,8 +55,7 @@ private:
 	uint32				fMediaConnections;
 	uint32				fMediaBuffers;
 
-	int					fThermalFD;
-	BString				fThermalZoneName;
+	std::vector<int>	fThermalFDs;
 };
 
 #endif	// SYSTEM_INFO_HANDLER_H

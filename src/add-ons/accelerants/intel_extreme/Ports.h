@@ -182,6 +182,8 @@ virtual	uint32						Type() const
 
 virtual	bool						IsConnected();
 
+virtual	uint32						MaxPixelClock();
+
 protected:
 virtual addr_t						_PortRegister();
 };
@@ -284,6 +286,9 @@ private:
 		uint32						_BufferControlBits();
 		void						_PowerUpLanes(uint32 laneCount);
 		bool						_ReadLiveLink();
+		bool						_KeepLitComboDpLink(
+										const display_timing& timing,
+										uint32 transcoder);
 		void						_DisablePort(uint32 transcoder);
 		status_t					_EnablePort(const display_timing& timing,
 										uint32 transcoder);
