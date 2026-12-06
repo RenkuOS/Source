@@ -132,6 +132,14 @@ arch_start_kernel(addr_t kernelEntry)
 	serial_init();
 	serial_enable();
 
+	// Switch to the final page tables before starting the other CPUs.
+	// smp_boot_other_cpus() copies the trampoline to low memory, which the
+	// firmware's page tables may no longer let us write after
+	// ExitBootServices(): a MacBookPro14,1 hangs here otherwise.
+	// arch_enter_kernel() loads the same tables; they identity-map physical
+	// memory up to at least 4 GB and the end of RAM, which covers the loader.
+	asm volatile("movq %0, %%cr3" : : "r"(final_pml4) : "memory");
+
 	smp_boot_other_cpus(final_pml4, kernelEntry, (addr_t)&gKernelArgs);
 
 	// Enter the kernel!

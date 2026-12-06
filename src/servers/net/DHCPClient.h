@@ -5,21 +5,20 @@
  * Authors:
  *		Axel Dörfler, axeld@pinc-software.de
  */
+
 #ifndef DHCP_CLIENT_H
 #define DHCP_CLIENT_H
-
 
 #include "AutoconfigClient.h"
 
 #include <netinet/in.h>
+#include <stddef.h>
 
 #include <NetworkAddress.h>
-
 
 class BMessageRunner;
 struct dhcp_message;
 struct socket_timeout;
-
 
 enum dhcp_state {
 	INIT,
@@ -31,7 +30,6 @@ enum dhcp_state {
 	RENEWING,
 	REBINDING,
 };
-
 
 class DHCPClient : public AutoconfigClient {
 public:
@@ -47,11 +45,12 @@ private:
 	static	status_t			_NegotiatorThread(void* data);
 			status_t			_Negotiate();
 			status_t			_GotMessage(dhcp_state& state,
-									dhcp_message* message);
+									dhcp_message* message, size_t receivedSize);
 			status_t			_StateTransition(int socket, dhcp_state& state);
 			void				_ParseOptions(dhcp_message& message,
 									BMessage& address,
-									BMessage& resolverConfiguration);
+									BMessage& resolverConfiguration,
+									size_t receivedSize);
 			void				_PrepareMessage(dhcp_message& message,
 									dhcp_state state);
 			status_t			_SendMessage(int socket, dhcp_message& message,

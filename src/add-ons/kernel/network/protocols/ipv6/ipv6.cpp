@@ -57,6 +57,8 @@
 	// slots in the fragment packet's hash
 #define FRAGMENT_TIMEOUT		60000000LL
 	// discard fragment after 60 seconds [RFC 2460]
+#define MAX_FRAGMENT_PACKETS	512
+	// packets being reassembled at the same time
 
 
 struct IPv6Header {
@@ -103,6 +105,7 @@ public:
 			FragmentPacket*&	HashTableLink() { return fNext; }
 
 	static	void				StaleTimer(struct net_timer* timer, void* data);
+	static	void				DeleteRemoved(FragmentPacket* packet);
 
 private:
 			FragmentPacket*		fNext;
@@ -232,6 +235,9 @@ static net_protocol_module_info* sReceivingProtocol[256];
 static mutex sReceivingProtocolLock;
 
 
+static const int32 kMaxExtensionHeaders = 16;
+
+
 uint16
 IPv6Header::GetHeaderOffset(net_buffer* buffer, uint32 headerCode) const
 {
@@ -239,21 +245,40 @@ IPv6Header::GetHeaderOffset(net_buffer* buffer, uint32 headerCode) const
 	uint8 next = header.ip6_nxt;
 
 	// these are the extension headers that might be supported one day
-	while (next != headerCode
+	// (what follows ESP is encrypted, so the walk stops there)
+	for (int32 count = 0; next != headerCode
 		&& (next == IPPROTO_HOPOPTS
 			|| next == IPPROTO_ROUTING
 			|| next == IPPROTO_FRAGMENT
-			|| next == IPPROTO_ESP
 			|| next == IPPROTO_AH
-			|| next == IPPROTO_DSTOPTS)) {
+			|| next == IPPROTO_DSTOPTS); count++) {
 		struct ip6_ext extensionHeader;
-		status_t status = gBufferModule->read(buffer, offset,
-			&extensionHeader, sizeof(ip6_ext));
-		if (status != B_OK)
+		if (count >= kMaxExtensionHeaders
+			|| gBufferModule->read(buffer, offset, &extensionHeader,
+				sizeof(ip6_ext)) != B_OK) {
+			// Too many or truncated headers: nothing to deliver.
+			next = IPPROTO_NONE;
 			break;
+		}
+
+		// The length is in 8 byte units not counting the first 8 bytes,
+		// except for AH (4 byte units, not counting the first 8 bytes); the
+		// fragment header always has 8 bytes. A length of zero is valid.
+		uint32 length;
+		if (next == IPPROTO_FRAGMENT)
+			length = sizeof(struct ip6_frag);
+		else if (next == IPPROTO_AH)
+			length = (extensionHeader.ip6e_len + 2) * 4;
+		else
+			length = (extensionHeader.ip6e_len + 1) * 8;
+
+		if (offset + length > buffer->size) {
+			next = IPPROTO_NONE;
+			break;
+		}
 
 		next = extensionHeader.ip6e_nxt;
-		offset += extensionHeader.ip6e_len;
+		offset += length;
 	}
 
 	// were we looking for a specific header?
@@ -497,6 +522,21 @@ FragmentPacket::StaleTimer(struct net_timer* timer, void* data)
 }
 
 
+/*!	Deletes a \a packet that the caller removed from sFragmentHash, holding
+	sFragmentLock. If the packet's timer hook already runs, it waits for that
+	lock, and it deletes the packet itself.
+*/
+/*static*/ void
+FragmentPacket::DeleteRemoved(FragmentPacket* packet)
+{
+	gStackModule->cancel_timer(&packet->fTimer);
+	if (gStackModule->is_timer_running(&packet->fTimer))
+		return;
+
+	delete packet;
+}
+
+
 //	#pragma mark -
 
 
@@ -561,6 +601,9 @@ reassemble_fragments(const IPv6Header &header, net_buffer** _buffer,
 
 	FragmentPacket* packet = sFragmentHash.Lookup(key);
 	if (packet == NULL) {
+		if (sFragmentHash.CountElements() >= MAX_FRAGMENT_PACKETS)
+			return B_NO_MEMORY;
+
 		// New fragment packet
 		packet = new (std::nothrow) FragmentPacket(key);
 		if (packet == NULL)
@@ -595,7 +638,7 @@ reassemble_fragments(const IPv6Header &header, net_buffer** _buffer,
 			// anymore
 
 		status = packet->Reassemble(buffer);
-		delete packet;
+		FragmentPacket::DeleteRemoved(packet);
 
 		// _buffer does not change
 		return status;
@@ -1367,7 +1410,7 @@ ipv6_send_data(net_protocol* _protocol, net_buffer* buffer)
 
 	// handle IPV6_MULTICAST_IF
 	if (IN6_IS_ADDR_MULTICAST(&destination->sin6_addr)
-		&& protocol->multicast_address != NULL) {
+		&& protocol != NULL && protocol->multicast_address != NULL) {
 		net_interface_address* address = sDatalinkModule->get_interface_address(
 			protocol->multicast_address);
 		if (address == NULL || (address->interface->flags & IFF_UP) == 0) {
@@ -1467,8 +1510,13 @@ ipv6_receive_data(net_buffer* buffer)
 	if (header.ProtocolVersion() != IPV6_VERSION)
 		return B_BAD_TYPE;
 
-	uint16 packetLength = header.PayloadLength() + sizeof(ip6_hdr);
+	uint32 packetLength = header.PayloadLength() + sizeof(ip6_hdr);
 	if (packetLength > buffer->size)
+		return B_BAD_DATA;
+
+	// A multicast source is never valid (RFC 4291 2.7), and any reply or
+	// ICMP error would go to a multicast address.
+	if (IN6_IS_ADDR_MULTICAST(&header.Src()))
 		return B_BAD_DATA;
 
 	// lower layers notion of Broadcast or Multicast have no relevance to us
