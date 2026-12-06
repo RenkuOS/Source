@@ -1243,8 +1243,11 @@ PCI::_ReserveBARs(PCIBus *bus)
 			// Same for memory and prefetchable memory below.
 			if (ioLimit > ioBase) {
 				pci_resource_range range = {};
-				if (dev->parent->io_window.ReserveResource(ioBase, ioSize, range) == B_OK)
+				if (dev->parent->io_window.ReserveResource(
+						ioBase, ioSize, range) == B_OK) {
+					dev->child_io_window_reserved = true;
 					dev->child->io_window.FreeResource(range);
+				}
 			}
 
 			uint32 memBase = (((uint32)(dev->info.u.h1.memory_base & 0xfff0)) << 16);
@@ -1254,8 +1257,11 @@ PCI::_ReserveBARs(PCIBus *bus)
 			if (memLimit > memBase) {
 				pci_resource_range range = {};
 				if (dev->parent->memory_window.ReserveResource(
-						memBase, memSize, range) == B_OK)
+						memBase, memSize, range) == B_OK) {
+					dev->child_memory_window_reserved = true;
+					range.address_type &= ~PCI_address_prefetchable;
 					dev->child->memory_window.FreeResource(range);
+				}
 			}
 
 			uint64 prefetchBase = (((uint64)dev->info.u.h1.prefetchable_memory_base & 0xfff0) << 16)
@@ -1268,13 +1274,242 @@ PCI::_ReserveBARs(PCIBus *bus)
 			if (prefetchLimit > prefetchBase) {
 				pci_resource_range range = {};
 				if (dev->parent->memory_window.ReserveResource(
-						prefetchBase, prefetchSize, range) == B_OK)
+						prefetchBase, prefetchSize, range) == B_OK) {
+					range.address_type |= PCI_address_prefetchable;
 					dev->child->memory_window.FreeResource(range);
+				}
 			}
 
 			_ReserveBARs(dev->child);
 		}
 	}
+}
+
+
+static const uint64 kBridgeMemoryAlignment = 1ULL << 20;
+static const uint64 kBridgeIOAlignment = 1ULL << 12;
+
+
+static void
+add_bridge_requirement(uint64 &totalSize, uint64 &maxAlignment, uint64 size,
+	uint64 alignment, bool &overflow)
+{
+	if (overflow)
+		return;
+
+	uint64 mask = alignment - 1;
+	uint64 padding = (alignment - (totalSize & mask)) & mask;
+	if (~0ULL - totalSize < padding
+		|| ~0ULL - totalSize - padding < size) {
+		overflow = true;
+		totalSize = ~0ULL;
+		return;
+	}
+
+	totalSize += padding + size;
+	if (alignment > maxAlignment)
+		maxAlignment = alignment;
+}
+
+
+static bool
+round_up_power_of_two(uint64 value, uint64 alignment, uint64 &result)
+{
+	uint64 mask = alignment - 1;
+	if (~0ULL - value < mask)
+		return false;
+
+	result = (value + mask) & ~mask;
+	return true;
+}
+
+
+// Compute the bridge window size and base alignment needed for all
+// unassigned BARs below a bus. Resources are laid out in the same preorder
+// in which _AssignBARs() will later allocate them. Nested bridge windows
+// are included as single naturally aligned resources.
+void
+PCI::_ComputeBridgeRequirements(PCIBus *bus,
+	PCIBridgeResourceRequirements &requirements)
+{
+	requirements.memorySize = 0;
+	requirements.memoryAlignment = kBridgeMemoryAlignment;
+	requirements.ioSize = 0;
+	requirements.ioAlignment = kBridgeIOAlignment;
+	requirements.overflow = false;
+
+	for (PCIDev* dev = bus->child; dev; dev = dev->next) {
+		if (dev->child != NULL) {
+			PCIBridgeResourceRequirements childRequirements;
+			_ComputeBridgeRequirements(dev->child, childRequirements);
+			if (childRequirements.overflow)
+				requirements.overflow = true;
+
+			if (childRequirements.memorySize != 0
+				&& !dev->child_memory_window_reserved) {
+				uint64 windowSize;
+				if (!round_up_power_of_two(childRequirements.memorySize,
+						kBridgeMemoryAlignment, windowSize)) {
+					requirements.overflow = true;
+				} else {
+					add_bridge_requirement(requirements.memorySize,
+						requirements.memoryAlignment, windowSize,
+						childRequirements.memoryAlignment,
+						requirements.overflow);
+				}
+			}
+
+			if (childRequirements.ioSize != 0
+				&& !dev->child_io_window_reserved) {
+				uint64 windowSize;
+				if (!round_up_power_of_two(childRequirements.ioSize,
+						kBridgeIOAlignment, windowSize)) {
+					requirements.overflow = true;
+				} else {
+					add_bridge_requirement(requirements.ioSize,
+						requirements.ioAlignment, windowSize,
+						childRequirements.ioAlignment,
+						requirements.overflow);
+				}
+			}
+			continue;
+		}
+
+		for (int i = 0, next = 1; i < 6; i = next, next++) {
+			uint32 flags = dev->info.u.h0.base_register_flags[i];
+			uint64 address = dev->info.u.h0.base_registers_pci[i];
+			uint64 size = dev->info.u.h0.base_register_sizes[i];
+
+			if ((flags & PCI_address_type) == PCI_address_type_64) {
+				address |= (uint64)dev->info.u.h0.base_registers_pci[i + 1] << 32;
+				size |= (uint64)dev->info.u.h0.base_register_sizes[i + 1] << 32;
+				next++;
+			}
+
+			if (dev->bar[i].type != 0 || size == 0 || address != 0)
+				continue;
+
+			if ((flags & PCI_address_space) == 1) {
+				add_bridge_requirement(requirements.ioSize,
+					requirements.ioAlignment, size, size,
+					requirements.overflow);
+			} else {
+				add_bridge_requirement(requirements.memorySize,
+					requirements.memoryAlignment, size, size,
+					requirements.overflow);
+			}
+		}
+	}
+}
+
+
+void
+PCI::_AssignBridgeWindows(PCIDev *dev)
+{
+	PCIBridgeResourceRequirements requirements;
+	_ComputeBridgeRequirements(dev->child, requirements);
+	if (requirements.overflow) {
+		dprintf("PCI: bridge %02x:%02x.%u resource requirements overflow\n",
+			dev->bus, dev->device, dev->function);
+		return;
+	}
+
+	uint64 memoryWindowSize = 0;
+	uint64 ioWindowSize = 0;
+	if (requirements.memorySize != 0
+		&& !dev->child_memory_window_reserved
+		&& !round_up_power_of_two(requirements.memorySize,
+			kBridgeMemoryAlignment, memoryWindowSize)) {
+		requirements.memorySize = 0;
+	}
+	if (requirements.ioSize != 0
+		&& !dev->child_io_window_reserved
+		&& !round_up_power_of_two(requirements.ioSize,
+			kBridgeIOAlignment, ioWindowSize)) {
+		requirements.ioSize = 0;
+	}
+
+	// Allocate only a non-prefetchable memory window. Prefetchable memory
+	// remains usable through it, while the reverse is not true. Programming
+	// a separate prefetchable window is an optimization that requires a
+	// two-pass resource assignment.
+	pci_resource_range memoryRange = {};
+	bool memoryAllocated = false;
+	if (requirements.memorySize != 0
+		&& !dev->child_memory_window_reserved) {
+		memoryAllocated = dev->parent->memory_window.AllocateResource(
+			memoryWindowSize, requirements.memoryAlignment, memoryRange, 0) == B_OK;
+		if (memoryAllocated) {
+			uint64 end = memoryRange.pci_address + memoryRange.size - 1;
+			if (end > 0xffffffff) {
+				dev->parent->memory_window.FreeResource(memoryRange);
+				memoryAllocated = false;
+			}
+		}
+		if (!memoryAllocated) {
+			dprintf("PCI: could not allocate %" B_PRIu64 " bytes for memory "
+				"window of bridge %02x:%02x.%u\n", memoryWindowSize,
+				dev->bus, dev->device, dev->function);
+		}
+	}
+
+	pci_resource_range ioRange = {};
+	bool ioAllocated = false;
+	if (requirements.ioSize != 0
+		&& !dev->child_io_window_reserved) {
+		ioAllocated = dev->parent->io_window.AllocateResource(
+			ioWindowSize, requirements.ioAlignment, ioRange, 0) == B_OK;
+		if (ioAllocated) {
+			uint64 end = ioRange.pci_address + ioRange.size - 1;
+			uint64 maximumEnd = (ReadConfig(dev, PCI_io_base, 1) & 0x0f) == 1
+				? 0xffffffff : 0xffff;
+			if (end > maximumEnd) {
+				dev->parent->io_window.FreeResource(ioRange);
+				ioAllocated = false;
+			}
+		}
+		if (!ioAllocated) {
+			dprintf("PCI: could not allocate %" B_PRIu64 " bytes for I/O "
+				"window of bridge %02x:%02x.%u\n", ioWindowSize,
+				dev->bus, dev->device, dev->function);
+		}
+	}
+
+	if (!memoryAllocated && !ioAllocated)
+		return;
+
+	uint16 command = ReadConfig(dev, PCI_command, 2);
+	WriteConfig(dev, PCI_command, 2,
+		command & ~(PCI_command_io | PCI_command_memory));
+
+	if (memoryAllocated) {
+		uint64 end = memoryRange.pci_address + memoryRange.size - 1;
+		WriteConfig(dev, PCI_memory_base, 2,
+			(memoryRange.pci_address >> 16) & 0xfff0);
+		WriteConfig(dev, PCI_memory_limit, 2, (end >> 16) & 0xfff0);
+		dev->child->memory_window.FreeResource(memoryRange);
+		dprintf("PCI: assigned memory window 0x%" B_PRIx64 "-0x%" B_PRIx64
+			" to bridge %02x:%02x.%u\n", memoryRange.pci_address, end,
+			dev->bus, dev->device, dev->function);
+	}
+
+	if (ioAllocated) {
+		uint64 end = ioRange.pci_address + ioRange.size - 1;
+		uint8 baseType = ReadConfig(dev, PCI_io_base, 1) & 0x0f;
+		uint8 limitType = ReadConfig(dev, PCI_io_limit, 1) & 0x0f;
+		WriteConfig(dev, PCI_io_base, 1,
+			((ioRange.pci_address >> 8) & 0xf0) | baseType);
+		WriteConfig(dev, PCI_io_limit, 1,
+			((end >> 8) & 0xf0) | limitType);
+		WriteConfig(dev, PCI_io_base_upper16, 2, ioRange.pci_address >> 16);
+		WriteConfig(dev, PCI_io_limit_upper16, 2, end >> 16);
+		dev->child->io_window.FreeResource(ioRange);
+		dprintf("PCI: assigned I/O window 0x%" B_PRIx64 "-0x%" B_PRIx64
+			" to bridge %02x:%02x.%u\n", ioRange.pci_address, end,
+			dev->bus, dev->device, dev->function);
+	}
+
+	WriteConfig(dev, PCI_command, 2, command);
 }
 
 
@@ -1286,6 +1521,7 @@ PCI::_AssignBARs(PCIBus *bus)
 			// This is a bridge. We don't currently try to allocate
 			// resources for the bridge itself, so continue on
 			// to the bridge's children.
+			_AssignBridgeWindows(dev);
 			_AssignBARs(dev->child);
 			continue;
 		}
@@ -1440,6 +1676,8 @@ PCI::_CreateDevice(PCIBus *parent, uint8 device, uint8 function)
 	newDev->bus = parent->bus;
 	newDev->device = device;
 	newDev->function = function;
+	newDev->child_memory_window_reserved = false;
+	newDev->child_io_window_reserved = false;
 	memset(&newDev->info, 0, sizeof(newDev->info));
 
 	_ReadBasicInfo(newDev);
@@ -2711,12 +2949,18 @@ status_t
 PCIResourceWindow::AllocateResource(uint64 size, uint64 alignment,
 	pci_resource_range& newResource, uint8 flags)
 {
+	if (alignment == 0 || (alignment & (alignment - 1)) != 0)
+		return B_BAD_VALUE;
+
 	// Find an appropriately sized free range in this window
 	// that matches the requested prefetchability and
 	// is within the 32-bit address space (if required)
 	for (int i = 0; i < fResources.Count(); i++) {
-		uint64 resourceAddrAligned = (fResources[i].pci_address + alignment - 1)
-			& ~(alignment - 1);
+		uint64 alignmentMask = alignment - 1;
+		if (~0ULL - fResources[i].pci_address < alignmentMask)
+			continue;
+		uint64 resourceAddrAligned = (fResources[i].pci_address + alignmentMask)
+			& ~alignmentMask;
 		uint64 resourcePaddingSize = resourceAddrAligned - fResources[i].pci_address;
 		uint64 resourceUsableSize = fResources[i].size - resourcePaddingSize;
 		if (fResources[i].size > resourcePaddingSize
