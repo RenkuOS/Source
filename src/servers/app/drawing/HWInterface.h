@@ -74,6 +74,10 @@ public:
 
 	virtual	void				ScreenChanged(HWInterface* interface) {};
 		// Informs an upstream client of a changed screen configuration.
+
+	virtual	void				DisplaysChanged(HWInterface* interface) {};
+		// Informs an upstream client that a display was connected or
+		// disconnected; the mode list is new.
 };
 
 
@@ -141,6 +145,9 @@ public:
 	// it on the way to the screen, and is as wide as the screen is high when
 	// it is 90 or 270
 	virtual	status_t			SetRotation(int32 degrees);
+	virtual	bool				InternalPanelOn() const { return true; }
+								// whether a built-in panel (and its touch
+								// screen) shows the picture
 			int32				Rotation() const { return fRotation; }
 	static	bool				IsValidRotation(int32 degrees);
 	static	void				RotateMode(display_mode& mode, int32 degrees);
@@ -232,6 +239,8 @@ public:
 	// Listener support
 			bool				AddListener(HWInterfaceListener* listener);
 			void				RemoveListener(HWInterfaceListener* listener);
+			void				SetDisplaysListener(
+									HWInterfaceListener* listener);
 
 	// RenkuOS: screen observers. TakeScreenChanges() moves what changed
 	// since the last call into region, or sets all when the whole screen
@@ -264,6 +273,7 @@ protected:
 
 			void				_NotifyFrameBufferChanged();
 			void				_NotifyScreenChanged();
+			void				_NotifyDisplaysChanged();
 
 	static	bool				_IsValidMode(const display_mode& mode);
 
@@ -331,6 +341,8 @@ private:
 			BLocker				fListenerLock;
 				// ServerWindows add and remove listeners from their own
 				// threads
+			HWInterfaceListener* fDisplaysListener;
+				// the screen's listener; lives as long as this interface
 
 			BLocker				fScreenObserverLock;
 			BList				fScreenObservers;
