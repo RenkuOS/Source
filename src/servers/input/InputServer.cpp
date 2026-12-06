@@ -152,6 +152,8 @@ InputServer::InputServer()
 	fChars(NULL),
 	fScreen(B_MAIN_SCREEN_ID),
 	fRotation(0),
+	fInternalPanelOn(true),
+	fTouchPressed(false),
 	fEventQueueLock("input server event queue"),
 	fReplicantMessenger(NULL),
 	fInputMethodWindow(NULL),
@@ -583,6 +585,7 @@ InputServer::MessageReceived(BMessage* message)
 			int32 rotation;
 			if (message->FindInt32("rotation", &rotation) != B_OK)
 				rotation = 0;
+			fInternalPanelOn = message->GetBool("internal_panel_on", true);
 
 			if (frame == fFrame && rotation == fRotation)
 				break;
@@ -1762,6 +1765,19 @@ InputServer::_SanitizeEvents(EventList& events)
 						"\n", where.x, where.y, x, y));
 				} else if (event->FindFloat("x", &absX) == B_OK
 					&& event->FindFloat("y", &absY) == B_OK) {
+					if (event->GetBool("be:built_in_touch_screen", false)) {
+						// The picture of a dark panel is on another display,
+						// where its touch positions mean nothing. A touch that
+						// began while it was on still gets its release.
+						if (!fInternalPanelOn && !fTouchPressed) {
+							events.RemoveItemAt(index);
+							delete event;
+							index--;
+							continue;
+						}
+						fTouchPressed = event->GetInt32("buttons", 0) != 0;
+					}
+
 					// The device gives us absolute screen coords in range 0..1;
 					// convert them to absolute screen position
 					// (the message is supposed to contain the original
