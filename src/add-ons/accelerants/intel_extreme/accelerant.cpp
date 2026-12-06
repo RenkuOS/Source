@@ -627,6 +627,106 @@ intel_init_accelerant(int device)
 }
 
 
+//! Valleyview: the live hot plug level of HDMI port B or C
+static bool
+vlv_hdmi_live(port_index index)
+{
+	return (read32(INTEL_PORT_HOTPLUG_STATUS)
+		& PORT_HOTPLUG_LIVE_STATUS(index - INTEL_PORT_B)) != 0;
+}
+
+
+/*!	Valleyview: removes the HDMI ports that lost their monitor and adds those
+	that got one. A new port gets pipe B (see HDMIPort::PipePreference()), so
+	the panel keeps pipe A; with no port left, the panel's pipe is set up
+	again. Returns true when the ports changed; the mode list is new then.
+	The panel shows the picture while no port is connected.
+	shortcut: a monitor without EDID is asked again on every call (once a
+	second); remember the port when such monitors have to work.
+*/
+bool
+intel_update_connected_displays(bool* internalPanelOn)
+{
+	Autolock locker(gInfo->shared_info->accelerant_lock);
+
+	bool changed = false;
+	for (uint32 i = 0; i < gInfo->port_count;) {
+		Port* port = gInfo->ports[i];
+		// The live level first: IsConnected() traces, and this runs every second
+		if (port->Type() != INTEL_PORT_TYPE_HDMI
+			|| vlv_hdmi_live(port->PortIndex())) {
+			i++;
+			continue;
+		}
+
+		ERROR("%s: %s: monitor unplugged\n", __func__, port->PortName());
+		port->Power(false);
+		if (port->GetPipe() != NULL
+			&& port->GetPipe()->Index() == INTEL_PIPE_B) {
+			write32(INTEL_DISPLAY_B_PIPE_CONTROL,
+				read32(INTEL_DISPLAY_B_PIPE_CONTROL) & ~INTEL_PIPE_ENABLED);
+			vlv_update_cursor_b();
+		}
+		delete port;
+		gInfo->ports[i] = gInfo->ports[--gInfo->port_count];
+		changed = true;
+	}
+
+	// A monitor that is plugged in but switched off keeps the live level high
+	// and gives no EDID. Its DDC read runs under app_server's write lock, so
+	// it is tried again only every 10 seconds.
+	static bigtime_t sNextProbe[INTEL_PORT_C + 1];
+
+	for (int index = INTEL_PORT_B; index <= INTEL_PORT_C; index++) {
+		if (!vlv_hdmi_live((port_index)index)) {
+			sNextProbe[index] = 0;
+			continue;
+		}
+		if (gInfo->port_count >= MAX_PORTS
+			|| has_connected_port((port_index)index, INTEL_PORT_TYPE_HDMI)
+			|| system_time() < sNextProbe[index]) {
+			continue;
+		}
+
+		Port* port = new(std::nothrow) HDMIPort((port_index)index);
+		if (port == NULL)
+			break;
+		if (!port->IsConnected() || port->SetPipe(
+				gInfo->pipes[port->PipePreference() - 1]) != B_OK) {
+			delete port;
+			sNextProbe[index] = system_time() + 10000000;
+			continue;
+		}
+
+		// DSPARB splits the display FIFO between the pipes' planes
+		ERROR("%s: %s: monitor plugged in, pipe %c, DSPARB 0x%08" B_PRIx32
+			"\n", __func__, port->PortName(),
+			'A' + port->GetPipe()->Index() - INTEL_PIPE_A,
+			read32(0x0030 | REGS_NORTH_PLANE_CONTROL));
+		gInfo->ports[gInfo->port_count++] = port;
+		changed = true;
+	}
+
+	*internalPanelOn = gInfo->port_count == 0;
+	if (!changed)
+		return false;
+
+	vlv_configure_pipe_from_vbt();
+		// only does something when no port is left
+
+	delete_area(gInfo->mode_list_area);
+	gInfo->mode_list = NULL;
+	gInfo->has_edid = false;
+	if (create_mode_list() != B_OK) {
+		ERROR("%s: no new mode list\n", __func__);
+		gInfo->mode_list_area = -1;
+		gInfo->shared_info->mode_list_area = -1;
+		gInfo->shared_info->mode_count = 0;
+	}
+	return true;
+}
+
+
 ssize_t
 intel_accelerant_clone_info_size(void)
 {
