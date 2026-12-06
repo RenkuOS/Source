@@ -4131,7 +4131,7 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<int32>(&token);
 
 			BReference<ServerPicture> appendPicture(App()->GetPicture(token), true);
-			if (appendPicture != NULL) {
+			if (appendPicture != NULL && appendPicture.Get() != picture) {
 				//picture->SyncState(fCurrentView);
 				appendPicture->AppendPicture(picture);
 			}
