@@ -25,12 +25,14 @@
 
 #include <net_buffer.h>
 #include <net_datalink.h>
+#include <net_policy.h>
 #include <net_stat.h>
 #include <NetBufferUtilities.h>
 #include <NetUtilities.h>
 
 #include <lock.h>
 #include <low_resource_manager.h>
+#include <team.h>
 #include <tracing.h>
 #include <util/AutoLock.h>
 #include <util/list.h>
@@ -331,7 +333,9 @@ enum {
 	FLAG_WAS_ESTABLISHED		= 0x1000,
 		// this connection reached ESTABLISHED; only then does a send() once
 		// it is CLOSED fail with the pending error or EPIPE, not ENOTCONN
-	FLAG_DELETING				= 0x2000
+	FLAG_DELETING				= 0x2000,
+	FLAG_POLICY_PENDING			= 0x4000
+		// connect()'s SYN waits for the connection policy to decide
 };
 
 
@@ -451,6 +455,8 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fRoundTripStartSequence(0),
 	fRetransmitTimeout(TCP_SYN_RETRANSMIT_TIMEOUT),
 	fRetransmitInitialCount(0),
+	fPolicyTeam(-1),
+	fPolicyRecheck(0),
 	fReceivedTimestamp(0),
 	fCongestionWindow(0),
 	fSlowStartThreshold(0),
@@ -680,22 +686,41 @@ TCPEndpoint::Connect(const sockaddr* address)
 	fState = SYNCHRONIZE_SENT;
 	T(State(this));
 
-	// send SYN
-	status = _SendAcknowledge();
-	if (status != B_OK) {
-		_Close();
-		return status;
-	}
+	fPolicyTeam = team_get_current_team_id();
+	switch (_CheckPolicy()) {
+		case NET_POLICY_DENY:
+			_Close();
+			return ECONNREFUSED;
 
-	// If we are running over Loopback, after _SendQueued() returns we
-	// may be in ESTABLISHED already.
-	if (fState == ESTABLISHED) {
-		TRACE("  Connect() completed after _SendQueued()");
-		return B_OK;
+		case NET_POLICY_PENDING:
+			// Not decided yet: the SYN is held back, as if it had been lost,
+			// and _Retransmit() asks again. connect() waits as it would for
+			// a slow peer, or returns EINPROGRESS on a non-blocking socket.
+			fFlags |= FLAG_POLICY_PENDING;
+			fPolicyRecheck = TCP_POLICY_RECHECK_FIRST;
+			break;
+
+		default:
+			// send SYN
+			status = _SendAcknowledge();
+			if (status != B_OK) {
+				_Close();
+				return status;
+			}
+
+			// If we are running over Loopback, after _SendQueued() returns we
+			// may be in ESTABLISHED already.
+			if (fState == ESTABLISHED) {
+				TRACE("  Connect() completed after _SendQueued()");
+				return B_OK;
+			}
+			break;
 	}
 
 	fRetransmitInitialCount = 0;
-	gStackModule->set_timer(&fRetransmitTimer, fRetransmitTimeout);
+	gStackModule->set_timer(&fRetransmitTimer,
+		(fFlags & FLAG_POLICY_PENDING) != 0
+			? fPolicyRecheck : fRetransmitTimeout);
 
 	// wait until 3-way handshake is complete (if needed)
 	bigtime_t timeout = min_c(socket->send.timeout, TCP_CONNECTION_TIMEOUT);
@@ -1691,6 +1716,19 @@ TCPEndpoint::_ListenReceive(tcp_segment_header& segment, net_buffer* buffer)
 		return DROP;
 
 	// TODO: drop broadcast/multicast
+
+	if (gPolicyModule != NULL) {
+		switch (gPolicyModule->check_inbound(socket,
+				gSocketModule->get_owner(socket), buffer)) {
+			case NET_POLICY_DENY:
+				return DROP | RESET;
+			case NET_POLICY_PENDING:
+				// not decided yet: the peer sends its SYN again
+				return DROP;
+			default:
+				break;
+		}
+	}
 
 	// spawn new endpoint for accept()
 	net_socket* newSocket;
@@ -2818,6 +2856,37 @@ TCPEndpoint::_Retransmit()
 {
 	TRACE("Retransmit()");
 
+	if ((fFlags & FLAG_POLICY_PENDING) != 0) {
+		if (fState != SYNCHRONIZE_SENT) {
+			// a simultaneous open got here first: nothing to hold back
+			fFlags &= ~FLAG_POLICY_PENDING;
+		} else {
+			switch (_CheckPolicy()) {
+				case NET_POLICY_PENDING:
+					// soon at first (most answers come at once), then less
+					fPolicyRecheck = min_c(fPolicyRecheck * 2,
+						TCP_POLICY_RECHECK_TIMEOUT);
+					gStackModule->set_timer(&fRetransmitTimer, fPolicyRecheck);
+					return false;
+
+				case NET_POLICY_DENY:
+					fFlags &= ~FLAG_POLICY_PENDING;
+					// Refused: reported as a reset in this state would be,
+					// holding the reference the give-up arm below explains.
+					if (!gSocketModule->acquire_socket(socket))
+						return false;
+					_HandleReset(ECONNREFUSED);
+					return true;
+
+				default:
+					// Allowed: the SYN goes out now, as a first one.
+					fFlags &= ~FLAG_POLICY_PENDING;
+					fRetransmitInitialCount = 0;
+					break;
+			}
+		}
+	}
+
 	if (fState < ESTABLISHED && fRetransmitInitialCount < 4) {
 		fRetransmitTimeout = TCP_SYN_RETRANSMIT_TIMEOUT;
 		fCongestionWindow = fSendMaxSegmentSize;
@@ -2930,6 +2999,19 @@ TCPEndpoint::_ResetSlowStart()
 	fSlowStartThreshold = max_c((fSendMax - fSendUnacknowledged).Number() / 2,
 		2 * fSendMaxSegmentSize);
 	fCongestionWindow = fSendMaxSegmentSize;
+}
+
+
+/*!	What the connection policy says about the connection connect() starts.
+*/
+int
+TCPEndpoint::_CheckPolicy()
+{
+	if (gPolicyModule == NULL || (fFlags & FLAG_LOCAL) != 0)
+		return NET_POLICY_ALLOW;
+
+	return gPolicyModule->check_outbound(socket, fPolicyTeam,
+		*LocalAddress(), *PeerAddress(), 0);
 }
 
 
