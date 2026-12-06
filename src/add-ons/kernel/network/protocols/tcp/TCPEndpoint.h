@@ -107,6 +107,7 @@ private:
 			void		_UpdateTimestamps(tcp_segment_header& segment,
 							size_t segmentLength);
 			void		_UpdateReceiveBuffer();
+			void		_UpdateSendBuffer(uint32 flightSize);
 			void		_MarkEstablished();
 			status_t	_WaitForEstablished(MutexLocker& lock,
 							bigtime_t timeout);
@@ -194,6 +195,7 @@ private:
 
 	tcp_sequence	fReceiveSizingReference;
 	uint32			fReceiveSizingTimestamp;
+	uint32			fSendSizingTimestamp;
 
 	uint32			fCongestionWindow;
 	uint32			fSlowStartThreshold;
