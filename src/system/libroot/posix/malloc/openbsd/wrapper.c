@@ -59,6 +59,24 @@ malloc_arc4random_buf(void *_buf, size_t nbytes)
 #define arc4random_buf malloc_arc4random_buf
 
 
+/* issetugid() lives in libbsd; same check, so a set-ID process ignores
+ * MALLOC_OPTIONS. */
+static int
+malloc_issetugid()
+{
+	uid_t realUser, effectiveUser, savedUser;
+	gid_t realGroup, effectiveGroup, savedGroup;
+
+	if (getresuid(&realUser, &effectiveUser, &savedUser) != 0
+		|| getresgid(&realGroup, &effectiveGroup, &savedGroup) != 0) {
+		return 1;
+	}
+	return realUser != effectiveUser || realUser != savedUser
+		|| realGroup != effectiveGroup || realGroup != savedGroup;
+}
+#define issetugid malloc_issetugid
+
+
 static uint32_t
 malloc_arc4random_uniform(uint32_t upper_bound)
 {
