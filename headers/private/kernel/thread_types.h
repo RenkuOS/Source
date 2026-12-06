@@ -49,6 +49,8 @@ enum team_state {
 	// team has executed exec*()
 #define	TEAM_FLAG_DUMP_CORE	0x02
 	// a core dump is in progress
+#define	TEAM_FLAG_OOM_PROTECTED	0x04
+	// runs a system server; the OOM killer leaves it alone
 
 typedef enum job_control_state {
 	JOB_CONTROL_STATE_NONE,
