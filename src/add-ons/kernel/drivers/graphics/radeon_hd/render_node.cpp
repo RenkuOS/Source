@@ -609,10 +609,12 @@ static const bigtime_t kIdleWaitMargin = 1000000;
 	lock was dropped the loop starts over, since another thread of the
 	client may have submitted meanwhile.
 
-	Every submission signals within the hang timeout (the engine recovers
-	or stops, which signals everything), so each wait is bounded by it.
-	B_TIMED_OUT if the work still hasn't finished after that; the caller
-	must then not free anything the GPU may use. Another thread of the same
+	The engine signals some submission within the hang timeout as long as
+	work is outstanding (or recovers or stops, which signals everything),
+	but the client's last one may be queued behind others: the deadline
+	starts again whenever the signalled sequence moves, as the engine's
+	hang timer does. B_TIMED_OUT if nothing signalled for that long; the
+	caller must then not free anything the GPU may use. Another thread of the same
 	client that keeps submitting can keep this waiting, but only for that
 	client's own call.
 */
@@ -620,6 +622,7 @@ static status_t
 wait_client_idle(radeon_client* client)
 {
 	uint64 waitedFor = 0;
+	uint64 progress = 0;
 	bigtime_t deadline = 0;
 
 	while (true) {
@@ -638,8 +641,9 @@ wait_client_idle(radeon_client* client)
 			return B_OK;
 
 		bigtime_t now = system_time();
-		if (sequence != waitedFor) {
+		if (sequence != waitedFor || signalled != progress) {
 			waitedFor = sequence;
+			progress = signalled;
 			deadline = now + RADEON_GPU_HANG_TIMEOUT_US + kIdleWaitMargin;
 		} else if (now >= deadline) {
 			LOG("team %" B_PRId32 ": sequence %" B_PRIu64 " still not "
@@ -666,8 +670,8 @@ wait_client_idle(radeon_client* client)
 static status_t
 wait_for_sequence(radeon_client* client, uint64 sequence)
 {
-	bigtime_t deadline = system_time() + RADEON_GPU_HANG_TIMEOUT_US
-		+ kIdleWaitMargin;
+	uint64 progress = 0;
+	bigtime_t deadline = 0;
 
 	while (true) {
 		radeon_engine* engine = existing_engine(client);
@@ -678,7 +682,12 @@ wait_for_sequence(radeon_client* client, uint64 sequence)
 		uint64 signalled = engine->engine->LastSignalled64();
 		if (signalled >= sequence)
 			return B_OK;
-		if (system_time() >= deadline) {
+		// Restarted whenever the engine signals more, see wait_client_idle().
+		bigtime_t now = system_time();
+		if (deadline == 0 || signalled != progress) {
+			progress = signalled;
+			deadline = now + RADEON_GPU_HANG_TIMEOUT_US + kIdleWaitMargin;
+		} else if (now >= deadline) {
 			LOG("team %" B_PRId32 ": sequence %" B_PRIu64 " still not "
 				"signalled (last %" B_PRIu64 ") after the hang timeout\n",
 				client->team, sequence, signalled);
