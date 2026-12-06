@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include <KernelExport.h>
+#include <synaptics_intertouch.h>
 #include <util/AutoLock.h>
 
 #include "i801_smbus.h"
@@ -45,15 +46,6 @@ acpi_module_info* gACPI;
 static const uint16 kSupportedDevices[] = {
 	0x9d23,		// Sunrise Point-LP (6th/7th gen Core U/Y), Vol 1 table 2-1
 	0
-};
-
-
-// ACPI PnP IDs of PS/2 touchpads known to have a working SMBus
-// (InterTouch) side at address 0x2c. Windows binds the Synaptics SMBus
-// driver to the PCH SMBus on these systems.
-static const char* kInterTouchPnpIds[] = {
-	"LEN2050",	// ThinkPad X270
-	NULL
 };
 
 
@@ -473,23 +465,21 @@ scan_bus(i2c_bus_cookie cookie)
 
 	// A Synaptics InterTouch pad enumerates as a PS/2 device in ACPI; its
 	// SMBus side has no ACPI node. Register a device at 0x2c when ACPI
-	// lists one of the known touchpads. Whether the pad actually answers
-	// on SMBus is up to the peripheral driver to find out.
-	for (int i = 0; kInterTouchPnpIds[i] != NULL; i++) {
-		char path[128];
-		if (gACPI->get_device(kInterTouchPnpIds[i], 0, path, sizeof(path))
-				!= B_OK)
-			continue;
+	// lists one of the known touchpads, or when the settings ask for
+	// InterTouch on any touchpad. Whether the pad actually answers on SMBus
+	// is up to the peripheral driver to find out.
+	const char* knownPad = synaptics_intertouch_known_pad(gACPI);
+	if (!synaptics_intertouch_wanted(knownPad != NULL))
+		return B_OK;
 
-		TRACE_ALWAYS("%s at %s, registering SMBus device 0x%02x\n",
-			kInterTouchPnpIds[i], path, I801_SYNAPTICS_RMI4_ADDRESS);
+	TRACE_ALWAYS("%s, registering SMBus device 0x%02x\n",
+		knownPad != NULL ? knownPad : "InterTouch asked for",
+		I801_SYNAPTICS_RMI4_ADDRESS);
 
-		static char hid[] = I801_SYNAPTICS_RMI4_HID;
-		static char* cid[] = { hid, NULL };
-		return gI2c->register_device(bus->sim, I801_SYNAPTICS_RMI4_ADDRESS,
-			hid, cid, NULL);
-	}
-	return B_OK;
+	static char hid[] = I801_SYNAPTICS_RMI4_HID;
+	static char* cid[] = { hid, NULL };
+	return gI2c->register_device(bus->sim, I801_SYNAPTICS_RMI4_ADDRESS,
+		hid, cid, NULL);
 }
 
 

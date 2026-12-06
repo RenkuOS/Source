@@ -1514,19 +1514,14 @@ rmi4_device_init(rmi4_device* device)
 		return B_NO_MEMORY;
 	}
 
-	bool wanted = false;
-	void* settings = load_driver_settings(SYNAPTICS_INTERTOUCH_SETTINGS);
-	if (settings != NULL) {
-		wanted = get_driver_boolean_parameter(settings,
-			SYNAPTICS_INTERTOUCH_PARAMETER, false, true);
-		unload_driver_settings(settings);
-	}
-	if (!wanted) {
+	// The device only exists for a touchpad that is to use InterTouch, so
+	// only "intertouch false" turns it off.
+	if (!synaptics_intertouch_wanted(true)) {
 		// Any SMBus access while the PS/2 driver drives the pad disturbs
 		// it: stay off the bus.
 		TRACE_ALWAYS("InterTouch is off (\"" SYNAPTICS_INTERTOUCH_PARAMETER
-			" true\" in the " SYNAPTICS_INTERTOUCH_SETTINGS " driver settings "
-			"turns it on)\n");
+			" false\" in the " SYNAPTICS_INTERTOUCH_SETTINGS " driver "
+			"settings)\n");
 		return B_OK;
 	}
 
