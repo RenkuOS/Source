@@ -33,7 +33,8 @@ public:
 									int32 screen = B_MAIN_SCREEN_ID.id,
 									uint8* _allocationFlags = NULL);
 
-			ServerBitmap*		CloneFromClient(area_id clientArea,
+			ServerBitmap*		CloneFromClient(team_id clientTeam,
+									area_id clientArea,
 									size_t areaOffset, BRect bounds,
 									color_space space, uint32 flags,
 									int32 bytesPerRow = -1);
