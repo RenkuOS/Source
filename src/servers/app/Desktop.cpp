@@ -3910,6 +3910,36 @@ Desktop::ScreenChanged(Screen* screen)
 }
 
 
+/*!	A display was connected or disconnected. The screen gets what is stored
+	for the monitor connected now, as at boot: its mode and rotation, or the
+	preferred mode without rotation for a monitor that has nothing stored.
+*/
+void
+Desktop::DisplaysChanged(Screen* screen)
+{
+	AutoWriteLocker windowLocker(fWindowLock);
+
+	_SuspendDirectFrameBufferAccess();
+
+	monitor_info info;
+	bool hasInfo = screen->GetMonitorInfo(info) == B_OK;
+	screen_configuration* stored = fWorkspaces[0].StoredScreenConfiguration()
+		.BestFit(screen->ID(), hasInfo ? &info : NULL);
+	int32 rotation = stored != NULL ? stored->rotation : 0;
+
+	if (screen->Rotation() != rotation) {
+		AutoWriteLocker screenLocker(fScreenLock);
+		screen->SetRotation(rotation);
+	}
+
+	_SetCurrentWorkspaceConfiguration();
+	_ScreenChanged(screen);
+		// also for the input server, which ignores a dark panel's touch screen
+
+	_ResumeDirectFrameBufferAccess();
+}
+
+
 void
 Desktop::_ScreenChanged(Screen* screen)
 {
@@ -3921,7 +3951,8 @@ Desktop::_ScreenChanged(Screen* screen)
 
 	// update our cached screen region
 	fScreenRegion.Set(screen->Frame());
-	gInputManager->UpdateScreenBounds(screen->Frame(), screen->Rotation());
+	gInputManager->UpdateScreenBounds(screen->Frame(), screen->Rotation(),
+		screen->HWInterface()->InternalPanelOn());
 
 	BRegion background;
 	_RebuildClippingForAllWindows(background);
