@@ -200,6 +200,14 @@ jobs:
           echo "packages: $(ls "${DL}" | grep -c '\.hpkg$')"
           echo "pins changed from the tree's snapshot:"
           git diff --stat -- build/jam/repositories/HaikuPorts/arm64
+          # WebKit and the packages it needs come from the RenkuPorts
+          # repository. After arm64-pins.sh, so they stay out of HaikuPorts.
+          RP="$(grep -o 'https://[^ ]*' build/jam/repositories/RenkuPorts/arm64)"
+          for p in $(awk '/^\t[a-z0-9_.]+-[^ ]+-[0-9]+$/ {print $1}' \
+              build/jam/repositories/RenkuPorts/arm64); do
+            curl -fsSL --retry 5 -o "${DL}/${p}-arm64.hpkg" \
+              "${RP}/packages/${p}-arm64.hpkg"
+          done
 
       - name: Configure and build
         env:
