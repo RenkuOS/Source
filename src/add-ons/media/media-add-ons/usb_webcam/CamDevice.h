@@ -126,6 +126,11 @@ class CamDevice {
 									uint16 index, uint16 length, void* data);
 	virtual status_t	ProbeSensor();
 	CamSensor			*CreateSensor(const char *name);
+
+	static size_t		_IsochronousPayloadSize(
+							const BUSBEndpoint* endpoint);
+			void		_WriteStreamPackets(const uint8* data,
+							size_t length);
 		status_t		fInitStatus;
 		flavor_info		fFlavorInfo;
 		media_format	fMediaFormat;

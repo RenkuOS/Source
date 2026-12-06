@@ -19,6 +19,7 @@ public:
 					// BPositionIO interface
 					// write from usb transfers
 	virtual ssize_t				Write(const void *buffer, size_t size);
+	virtual void				PacketsLost();
 
 private:
 	void						_PrintBuffer(const void* buffer, size_t size);
