@@ -1071,9 +1071,13 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 		// Only send if there's less than half the window size remaining.
 		// TODO: This should use fReceiveWindow but that stays constant at present
 		// due to another TODO.
-		uint32 windowSizeRemaining = (fReceiveMaxAdvertised - fReceiveNext).Number();
-		if (fReceiveNext == (fReceiveMaxAdvertised + 1))
-			windowSizeRemaining = 0;
+		// The peer may have sent past the advertised edge (we accept what
+		// fits into the queue, and the advertised window is rounded down to
+		// the window shift), or the FIN took one more sequence number: then
+		// no window is left, instead of a wrapped-around huge one.
+		uint32 windowSizeRemaining = 0;
+		if (fReceiveNext < fReceiveMaxAdvertised)
+			windowSizeRemaining = (fReceiveMaxAdvertised - fReceiveNext).Number();
 		if (windowSizeRemaining <= (fReceiveQueue.Size() / 2))
 			_SendAcknowledge();
 	}
