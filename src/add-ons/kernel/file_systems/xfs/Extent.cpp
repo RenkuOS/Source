@@ -97,6 +97,20 @@ Extent::Init()
 	}
 
 	delete header;
+	if (status != B_OK)
+		return status;
+
+	// The leaf entries and the tail must fit in the block after the header
+	ExtentBlockTail* tail = BlockTail();
+	uint32 count = B_BENDIAN_TO_HOST_INT32(tail->count);
+	uint32 stale = B_BENDIAN_TO_HOST_INT32(tail->stale);
+	uint32 room = fInode->DirBlockSize() - sizeof(ExtentBlockTail)
+		- ExtentDataHeader::Size(fInode);
+	if (count > room / sizeof(ExtentLeafEntry) || stale > count) {
+		ERROR("Extent:Init(): Bad block tail!\n");
+		return B_BAD_DATA;
+	}
+
 	return status;
 }
 
@@ -177,20 +191,34 @@ Extent::GetNext(char* name, size_t* length, xfs_ino_t* ino)
 	// We don't read stale entries.
 	numberOfEntries -= numberOfStaleEntries;
 	TRACE("numberOfEntries:(%" B_PRId32 ")\n", numberOfEntries);
-	uint16 currentOffset = (char*)entry - fBlockBuffer;
+	uint32 currentOffset = (char*)entry - fBlockBuffer;
+	// Data entries end where the leaf entries start
+	uint32 endOffset = (char*)BlockFirstLeaf(BlockTail()) - fBlockBuffer;
 
 	for (int i = 0; i < numberOfEntries; i++) {
+		if (currentOffset + sizeof(ExtentUnusedEntry) > endOffset)
+			return B_ENTRY_NOT_FOUND;
+
 		ExtentUnusedEntry* unusedEntry = (ExtentUnusedEntry*)entry;
 
 		if (B_BENDIAN_TO_HOST_INT16(unusedEntry->freetag) == DIR2_FREE_TAG) {
 			TRACE("Unused entry found\n");
-			currentOffset += B_BENDIAN_TO_HOST_INT16(unusedEntry->length);
-			entry = (void*)
-				((char*)entry + B_BENDIAN_TO_HOST_INT16(unusedEntry->length));
+			uint16 unusedLength = B_BENDIAN_TO_HOST_INT16(unusedEntry->length);
+			if (unusedLength < sizeof(ExtentUnusedEntry)
+				|| currentOffset + unusedLength > endOffset) {
+				ERROR("Extent::GetNext(): bad unused entry\n");
+				return B_BAD_DATA;
+			}
+			currentOffset += unusedLength;
+			entry = (void*)((char*)entry + unusedLength);
 			i--;
 			continue;
 		}
 		ExtentDataEntry* dataEntry = (ExtentDataEntry*) entry;
+		if (currentOffset + EntrySize(dataEntry->namelen) > endOffset) {
+			ERROR("Extent::GetNext(): entry crosses block end\n");
+			return B_BAD_DATA;
+		}
 
 		if (fOffset >= currentOffset) {
 			entry = (void*)((char*)entry + EntrySize(dataEntry->namelen));
@@ -229,10 +257,12 @@ Extent::Lookup(const char* name, size_t length, xfs_ino_t* ino)
 	int numberOfLeafEntries = B_BENDIAN_TO_HOST_INT32(blockTail->count);
 	int left = 0;
 	int right = numberOfLeafEntries - 1;
+	uint32 endOffset = (char*)leafEntry - fBlockBuffer;
 
 	hashLowerBound<ExtentLeafEntry>(leafEntry, left, right, hashValueOfRequest);
 
-	while (B_BENDIAN_TO_HOST_INT32(leafEntry[left].hashval)
+	while (left < numberOfLeafEntries
+		&& B_BENDIAN_TO_HOST_INT32(leafEntry[left].hashval)
 			== hashValueOfRequest) {
 
 		uint32 address = B_BENDIAN_TO_HOST_INT32(leafEntry[left].address);
@@ -243,7 +273,11 @@ Extent::Lookup(const char* name, size_t length, xfs_ino_t* ino)
 
 		uint32 offset = GetOffsetFromAddress(address);
 		TRACE("offset:(%" B_PRIu32 ")\n", offset);
+		if (offset + sizeof(ExtentDataEntry) > endOffset)
+			return B_BAD_DATA;
 		ExtentDataEntry* entry = (ExtentDataEntry*)(fBlockBuffer + offset);
+		if (offset + EntrySize(entry->namelen) > endOffset)
+			return B_BAD_DATA;
 
 		if (xfs_name_comp(name, length, entry->name, entry->namelen)) {
 			*ino = B_BENDIAN_TO_HOST_INT64(entry->inumber);
