@@ -30,6 +30,8 @@ public:
 	void	MessageReceived(BMessage *message);
 
 private:
+	void					_EmptyList();
+
 	BStatusBar*				fScanProgress;
 	BButton*				fAddButton;
 	BButton*				fScanButton;

@@ -11,11 +11,13 @@ Application Bluetooth :
 	BluetoothSettings.cpp
 	BluetoothSettingsView.cpp
 	BluetoothWindow.cpp
+	DeviceIcon.cpp
 	DeviceListItem.cpp
+	DeviceWindow.cpp
 	ExtendedLocalDeviceView.cpp
 	InquiryPanel.cpp
 	RemoteDevicesView.cpp
-	: be shared libbluetooth.so [ TargetLibsupc++ ] localestub
+	: be media shared libbluetooth.so [ TargetLibsupc++ ] localestub
 	;
 
 DoCatalogs Bluetooth :
@@ -25,6 +27,9 @@ DoCatalogs Bluetooth :
 	BluetoothMain.cpp
 	BluetoothSettingsView.cpp
 	BluetoothWindow.cpp
+	DeviceIcon.cpp
+	DeviceListItem.cpp
+	DeviceWindow.cpp
 	ExtendedLocalDeviceView.cpp
 	InquiryPanel.cpp
 	RemoteDevicesView.cpp

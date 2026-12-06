@@ -69,8 +69,10 @@ public:
 	void
 	DeviceDiscovered(RemoteDevice* btDevice, DeviceClass cod)
 	{
+		DeviceListItem* item = new DeviceListItem(btDevice);
+		item->SetShowAddress(true);
 		BMessage* message = new BMessage(kMsgAddListDevice);
-		message->AddPointer("remoteItem", new DeviceListItem(btDevice));
+		message->AddPointer("remoteItem", item);
 		fInquiryPanel->PostMessage(message);
 	}
 
@@ -100,6 +102,7 @@ public:
 	InquiryStarted(status_t status)
 	{
 		BMessage* message = new BMessage(kMsgStart);
+		message->AddInt32("status", status);
 		fInquiryPanel->PostMessage(message);
 	}
 
@@ -137,7 +140,7 @@ InquiryPanel::InquiryPanel(BRect frame, LocalDevice* lDevice)
 		new BMessage(kMsgCancel), B_WILL_DRAW);
 	fCancelButton->SetEnabled(false);
 
-	fAddButton = new BButton("add", B_TRANSLATE("Add device to list"),
+	fAddButton = new BButton("add", B_TRANSLATE("Pair"),
 		new BMessage(kMsgAddToRemoteList), B_WILL_DRAW);
 	fAddButton->SetEnabled(false);
 
@@ -176,6 +179,10 @@ InquiryPanel::InquiryPanel(BRect frame, LocalDevice* lDevice)
 			.Add(fScanButton)
 		.End()
 	.End();
+
+	// the panel is opened to look for devices: start right away
+	if (fLocalDevice != NULL)
+		PostMessage(kMsgInquiry);
 }
 
 
@@ -189,6 +196,17 @@ InquiryPanel::MessageReceived(BMessage* message)
 
 	switch (message->what) {
 		case kMsgInquiry:
+			// one at a time: a second inquiry, asked for before the first one
+			// was confirmed (a double click), was refused by the controller
+			// and its refusal started the countdown again
+			if (fScanning || !fScanButton->IsEnabled())
+				break;
+			fScanButton->SetEnabled(false);
+
+			// emptied before the inquiry, not when it is confirmed: the first
+			// devices found may come before the confirmation, and were then
+			// taken away again a moment after they were shown
+			_EmptyList();
 
 			fDiscoveryAgent->StartInquiry(BT_GIAC, fDiscoveryListener, GetInquiryTime());
 
@@ -210,15 +228,26 @@ InquiryPanel::MessageReceived(BMessage* message)
 
 		case kMsgAddToRemoteList:
 		{
-			message->PrintToStream();
 			int32 index = fRemoteList->CurrentSelection(0);
-			DeviceListItem* item = (DeviceListItem*) fRemoteList->RemoveItem(index);;
+			DeviceListItem* item = (DeviceListItem*) fRemoteList->RemoveItem(index);
+			if (item == NULL)
+				break;
 
+			// a device stays in pairing mode only for a short time: stop the
+			// inquiry and pair it right away
+			if (fScanning)
+				fDiscoveryAgent->CancelInquiry(fDiscoveryListener);
+			fScanning = false;
+			fRetrieving = false;
+
+			item->SetShowAddress(false);
 			BMessage message(kMsgAddToRemoteList);
 			message.AddPointer("device", item);
+			message.AddBool("pair", true);
 
 			be_app->PostMessage(&message);
 			// TODO: all others listitems can be deleted
+			PostMessage(B_QUIT_REQUESTED);
 		}
 		break;
 
@@ -227,7 +256,19 @@ InquiryPanel::MessageReceived(BMessage* message)
 		break;
 
 		case kMsgStart:
-			fRemoteList->MakeEmpty();
+		{
+			int32 status = B_OK;
+			message->FindInt32("status", &status);
+			if (status != B_OK) {
+				// refused: one already runs, or the controller cannot
+				if (!fScanning) {
+					fScanProgress->SetTrailingText(
+						B_TRANSLATE("The scan could not start"));
+					fScanButton->SetEnabled(true);
+				}
+				break;
+			}
+		}
 			fScanProgress->Reset(B_TRANSLATE("Scanning progress:"));
 			fScanProgress->SetTo(1);
 			fScanProgress->SetTrailingText(B_TRANSLATE("Starting scan" B_UTF8_ELLIPSIS));
@@ -237,7 +278,9 @@ InquiryPanel::MessageReceived(BMessage* message)
 			fScanButton->SetEnabled(false);
 			fCancelButton->SetEnabled(true);
 
-			BMessageRunner::StartSending(fMessenger, fSecondsMessage, 1000000, timer);
+			// a few more: the end of the inquiry may get lost (kMsgSecond)
+			BMessageRunner::StartSending(fMessenger, fSecondsMessage, 1000000,
+				(int32)timer + 6);
 
 			scanningTime = 1;
 			fScanning = true;
@@ -272,6 +315,18 @@ InquiryPanel::MessageReceived(BMessage* message)
 		break;
 
 		case kMsgSecond:
+			if (fScanning && scanningTime >= timer + 5) {
+				// The controller ends an inquiry on its own: its end got lost
+				// (an event dropped, among the many results of a busy place).
+				// The panel stayed at "1 s remaining" for good; the inquiry is
+				// stopped and the names are read all the same.
+				PostMessage(kMsgCancel);
+				break;
+			}
+			if (fScanning && scanningTime >= timer) {
+				scanningTime++;
+				break;
+			}
 			if (fScanning && scanningTime < timer) {
 				// TODO should not be needed if SetMaxValue works...
 				fScanProgress->SetTo(scanningTime * 100 / timer);
@@ -340,9 +395,18 @@ InquiryPanel::MessageReceived(BMessage* message)
 
 
 void
+InquiryPanel::_EmptyList()
+{
+	while (BListItem* item = fRemoteList->RemoveItem((int32)0))
+		delete item;
+}
+
+
+void
 InquiryPanel::UpdateListStatus(void)
 {
-	if (fRemoteList->CurrentSelection() < 0 || fScanning || fRetrieving)
+	// the device can be paired as soon as it is found
+	if (fRemoteList->CurrentSelection() < 0)
 		fAddButton->SetEnabled(false);
 	else
 		fAddButton->SetEnabled(true);

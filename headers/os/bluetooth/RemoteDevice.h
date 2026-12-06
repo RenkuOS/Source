@@ -87,6 +87,8 @@ private:
 	int8        	fRSSI;
 	BString     	fFriendlyName;
 	bool        	fFriendlyNameIsComplete;
+	bool			fTrusted;
+		// in the padding after the one above: the size stays the same
 };
 
 }
