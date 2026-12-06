@@ -74,6 +74,7 @@ private:
 class HttpBodyParser
 {
 public:
+	virtual						~HttpBodyParser() = default;
 	virtual						BodyParseResult ParseBody(HttpBuffer& buffer,
 									HttpTransferFunction writeToBody, bool readEnd) = 0;
 
@@ -117,14 +118,17 @@ class HttpBodyDecompression : public HttpBodyParser
 {
 public:
 								HttpBodyDecompression(std::unique_ptr<HttpBodyParser> bodyParser);
+	virtual						~HttpBodyDecompression() override;
 	virtual	BodyParseResult		ParseBody(HttpBuffer& buffer, HttpTransferFunction writeToBody,
 									bool readEnd) override;
 
 	virtual	std::optional<off_t> TotalBodySize() const noexcept;
 
 private:
+			class OutputStream;
+
 			std::unique_ptr<HttpBodyParser> fBodyParser;
-			std::unique_ptr<BMallocIO> fDecompressorStorage;
+			std::unique_ptr<OutputStream> fOutputStream;
 			std::unique_ptr<BDataIO> fDecompressingStream;
 };
 

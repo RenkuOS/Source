@@ -54,6 +54,8 @@
 	// slots in the fragment packet's hash
 #define FRAGMENT_TIMEOUT		60000000LL
 	// discard fragment after 60 seconds
+#define MAX_FRAGMENT_PACKETS	512
+	// packets being reassembled at the same time
 
 
 typedef DoublyLinkedList<struct net_buffer,
@@ -86,6 +88,7 @@ public:
 			FragmentPacket*&	HashTableLink() { return fNext; }
 
 	static	void				StaleTimer(struct net_timer* timer, void* data);
+	static	void				DeleteRemoved(FragmentPacket* packet);
 
 private:
 			FragmentPacket*		fNext;
@@ -418,11 +421,25 @@ FragmentPacket::Reassemble(net_buffer* to)
 			status_t status;
 			if (to == fragment) {
 				status = gBufferModule->merge(fragment, buffer, false);
-				buffer = fragment;
+				if (status == B_OK)
+					buffer = fragment;
 			} else
 				status = gBufferModule->merge(buffer, fragment, true);
-			if (status != B_OK)
+
+			if (status != B_OK) {
+				// merge() frees neither buffer on failure. Put the ones we
+				// took back on the list, so that deleting the packet frees
+				// them, except for "to", which the caller frees. If "to"
+				// has not been taken yet, take it off the list for the
+				// same reason.
+				if (buffer != to)
+					fFragments.Add(buffer);
+				if (fragment != to)
+					fFragments.Add(fragment);
+				if (buffer != to && fragment != to)
+					fFragments.Remove(to);
 				return status;
+			}
 		} else
 			buffer = fragment;
 	}
@@ -452,6 +469,21 @@ FragmentPacket::StaleTimer(struct net_timer* timer, void* data)
 		sDomain->module->error_reply(NULL, packet->fFragments.First(),
 			B_NET_ERROR_REASSEMBLY_TIME_EXCEEDED, NULL);
 	}
+
+	delete packet;
+}
+
+
+/*!	Deletes a \a packet that the caller removed from sFragmentHash, holding
+	sFragmentLock. If the packet's timer hook already runs, it waits for that
+	lock, and it deletes the packet itself.
+*/
+/*static*/ void
+FragmentPacket::DeleteRemoved(FragmentPacket* packet)
+{
+	gStackModule->cancel_timer(&packet->fTimer);
+	if (gStackModule->is_timer_running(&packet->fTimer))
+		return;
 
 	delete packet;
 }
@@ -542,6 +574,20 @@ reassemble_fragments(const ipv4_header &header, net_buffer** _buffer)
 	net_buffer* buffer = *_buffer;
 	status_t status;
 
+	uint16 fragmentOffset = header.FragmentOffset();
+	// Computed in 32 bits: in 16 bits, start + length wraps for an offset
+	// near the end of the 64 KiB range. Checked before a packet is created,
+	// as a new packet only gets its timeout with its first fragment.
+	uint32 start = (uint32)(fragmentOffset & IP_FRAGMENT_OFFSET_MASK) << 3;
+	uint32 headerLength = header.HeaderLength();
+	uint32 totalLength = header.TotalLength();
+	if (totalLength < headerLength)
+		return B_BAD_DATA;
+	uint32 end = start + (totalLength - headerLength);
+	if (start >= end || end > IP_MAXPACKET)
+		return B_BAD_DATA;
+	bool lastFragment = (fragmentOffset & IP_MORE_FRAGMENTS) == 0;
+
 	struct ipv4_packet_key key;
 	key.source = (in_addr_t)header.source;
 	key.destination = (in_addr_t)header.destination;
@@ -553,6 +599,9 @@ reassemble_fragments(const ipv4_header &header, net_buffer** _buffer)
 
 	FragmentPacket* packet = sFragmentHash.Lookup(key);
 	if (packet == NULL) {
+		if (sFragmentHash.CountElements() >= MAX_FRAGMENT_PACKETS)
+			return B_NO_MEMORY;
+
 		// New fragment packet
 		packet = new (std::nothrow) FragmentPacket(key);
 		if (packet == NULL)
@@ -566,19 +615,15 @@ reassemble_fragments(const ipv4_header &header, net_buffer** _buffer)
 		}
 	}
 
-	uint16 fragmentOffset = header.FragmentOffset();
-	uint16 start = (fragmentOffset & IP_FRAGMENT_OFFSET_MASK) << 3;
-	uint16 end = start + header.TotalLength() - header.HeaderLength();
-	bool lastFragment = (fragmentOffset & IP_MORE_FRAGMENTS) == 0;
-
 	TRACE("   Received IPv4 %sfragment of size %d, offset %d.",
-		lastFragment ? "last ": "", end - start, start);
+		lastFragment ? "last ": "", (int)(end - start), (int)start);
 
 	// Remove header unless this is the first fragment
 	if (start != 0)
 		gBufferModule->remove_header(buffer, header.HeaderLength());
 
-	status = packet->AddFragment(start, end, buffer, lastFragment);
+	status = packet->AddFragment((uint16)start, (uint16)end, buffer,
+		lastFragment);
 	if (status != B_OK)
 		return status;
 
@@ -588,7 +633,7 @@ reassemble_fragments(const ipv4_header &header, net_buffer** _buffer)
 			// anymore
 
 		status = packet->Reassemble(buffer);
-		delete packet;
+		FragmentPacket::DeleteRemoved(packet);
 
 		// _buffer does not change
 		return status;
