@@ -726,6 +726,10 @@ InputServer::HandleSetModifierKey(BMessage* message, BMessage* reply)
 	int32 modifier, key;
 	if (message->FindInt32("modifier", &modifier) == B_OK
 		&& message->FindInt32("key", &key) == B_OK) {
+		// Key codes index the 128 bit key states.
+		if (key < 0 || key > 0x7f)
+			return B_BAD_VALUE;
+
 		switch (modifier) {
 			case B_CAPS_LOCK:
 				fKeys.caps_key = key;
