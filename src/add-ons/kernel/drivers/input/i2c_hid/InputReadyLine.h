@@ -20,16 +20,33 @@ public:
 								InputReadyLine();
 								~InputReadyLine();
 
+			// With allowInterrupt, a device without a GPIO interrupt may
+			// use a plain one, which requires BeginRead() and EndRead().
 			status_t			Init(acpi_module_info* acpi,
-									acpi_handle device);
+									acpi_handle device,
+									bool allowInterrupt = false);
 
 			bool				IsAsserted() const;
 
+			// For a line that is an interrupt rather than a GPIO pad: call
+			// BeginRead() before reading the input register, and EndRead()
+			// after it, whether the read worked or not.
+			void				BeginRead();
+			void				EndRead();
+
 private:
+			status_t			_InitInterrupt(acpi_module_info* acpi,
+									acpi_handle device);
+	static	int32				_Interrupt(void* data);
+
 			area_id				fArea;
 			volatile uint32*	fPadConfig;
 			uint32				fStateMask;
 			bool				fActiveLow;
+
+			int32				fIrq;
+			bool				fLevelTriggered;
+			int32				fAsserted;
 };
 
 
