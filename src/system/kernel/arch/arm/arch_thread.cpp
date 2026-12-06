@@ -16,6 +16,7 @@
 #include <arch_thread.h>
 
 #include <arch_cpu.h>
+#include <arch_cpu_defs.h>
 #include <arch/thread.h>
 #include <boot/stage2.h>
 #include <commpage.h>
@@ -30,6 +31,11 @@
 
 #include "ARMPagingStructures.h"
 #include "ARMVMTranslationMap.h"
+
+
+extern "C" void arm_kernel_exit_to_userland(Thread* thread, iframe* frame,
+	arch_fpu_context* fpu);
+
 
 //#define TRACE_ARCH_THREAD
 #ifdef TRACE_ARCH_THREAD
@@ -122,6 +128,10 @@ arch_thread_init_tls(Thread *thread)
 }
 
 
+// the paging structures each CPU currently uses, referenced
+static ARMPagingStructures* sActivePagingStructures[SMP_MAX_CPUS];
+
+
 void
 arm_swap_pgdir(uint32_t pageDirectoryAddress)
 {
@@ -140,21 +150,37 @@ arch_thread_context_switch(Thread *from, Thread *to)
 {
 	arm_set_tpidruro(to->user_local_storage);
 
-	VMAddressSpace *oldAddressSpace = from->team->address_space;
-	VMTranslationMap *oldTranslationMap = oldAddressSpace->TranslationMap();
-	phys_addr_t oldPageDirectoryAddress =
-		((ARMVMTranslationMap *)oldTranslationMap)->PagingStructures()->pgdir_phys;
+	// Keep track of which paging structures are active on this CPU: the
+	// translation maps only invalidate the TLB entries of user pages on the
+	// CPUs in their active_on_cpus set, so with an empty set changes to user
+	// mappings (like making the pages of a forking team copy-on-write) were
+	// never seen by the CPU running the team, until it switched teams.
+	int cpu = smp_get_current_cpu();
+	ARMPagingStructures* activePagingStructures
+		= sActivePagingStructures[cpu];
+	ARMPagingStructures* toPagingStructures
+		= ((ARMVMTranslationMap*)to->team->address_space->TranslationMap())
+			->PagingStructures();
 
-	VMAddressSpace *newAddressSpace = to->team->address_space;
-	VMTranslationMap *newTranslationMap = newAddressSpace->TranslationMap();
-	phys_addr_t newPageDirectoryAddress =
-		((ARMVMTranslationMap *)newTranslationMap)->PagingStructures()->pgdir_phys;
+	if (toPagingStructures != activePagingStructures) {
+		if (activePagingStructures != NULL)
+			activePagingStructures->active_on_cpus.ClearBitAtomic(cpu);
+		toPagingStructures->active_on_cpus.SetBitAtomic(cpu);
 
-	if (oldPageDirectoryAddress != newPageDirectoryAddress) {
-		TRACE("arch_thread_context_switch: swap pgdir: "
-			"0x%08" B_PRIxPHYSADDR " -> 0x%08" B_PRIxPHYSADDR "\n",
-			oldPageDirectoryAddress, newPageDirectoryAddress);
-		arm_swap_pgdir(newPageDirectoryAddress);
+		toPagingStructures->AddReference();
+		sActivePagingStructures[cpu] = toPagingStructures;
+
+		if (activePagingStructures == NULL
+			|| activePagingStructures->pgdir_phys
+				!= toPagingStructures->pgdir_phys) {
+			TRACE("arch_thread_context_switch: swap pgdir: "
+				"0x%08" B_PRIxPHYSADDR "\n", toPagingStructures->pgdir_phys);
+			arm_swap_pgdir(toPagingStructures->pgdir_phys);
+		}
+
+		// this CPU does not use the previous paging structures anymore
+		if (activePagingStructures != NULL)
+			activePagingStructures->RemoveReference();
 	}
 
 	TRACE("arch_thread_context_switch: %p(%s/%p) -> %p(%s/%p)\n",
@@ -191,20 +217,32 @@ arch_thread_enter_userspace(Thread *thread, addr_t entry,
 	// Copy the address of the stub that calls exit_thread() when the thread
 	// entry function returns to LR to act as the return address.
 	// The stub is inside commpage.
+	// The commpage is user memory: read it while page faults can still be
+	// handled, i.e. before disabling interrupts.
 	addr_t commPageAddress = (addr_t)thread->team->commpage_address;
+	addr_t threadExitAddress
+		= ((addr_t*)commPageAddress)[COMMPAGE_ENTRY_ARM_THREAD_EXIT]
+			+ commPageAddress;
 
 	disable_interrupts();
+
+	// No kernel frame survives the jump to userland. After an exec() the
+	// frame of the syscall that got us here is still on the iframe stack,
+	// since that syscall never returns: drop it, or every exec() leaks a slot
+	// and a few of them in a row make arm_push_iframe() panic.
+	thread->arch_info.iframes.index = 0;
 
 	// prepare the user iframe
 	iframe frame = {};
 	frame.r0 = (uint32)args1;
 	frame.r1 = (uint32)args2;
 	frame.usr_sp = stackTop;
-	frame.usr_lr = ((addr_t*)commPageAddress)[COMMPAGE_ENTRY_ARM_THREAD_EXIT]
-		+ commPageAddress;
+	frame.usr_lr = threadExitAddress;
 	frame.pc = entry;
 
-	// return to userland
+	// handle the signals sent before the thread started (like the
+	// SIGNAL_CONTINUE_THREAD of resume_thread()), then return to userland
+	arm_kernel_exit_to_userland(thread, &frame, NULL);
 	arch_return_to_userland(&frame);
 
 	// normally we don't get here
@@ -272,13 +310,21 @@ arch_setup_signal_frame(Thread *thread, struct sigaction *sa,
 	signalFrameData->context.uc_mcontext.r15  = frame->pc;
 	signalFrameData->context.uc_mcontext.cpsr = frame->spsr;
 
-	arm_save_fpu((arch_fpu_context*)&signalFrameData->context.uc_mcontext.d[0]);
+	// the registers of the interrupted code: saved by the exception entry
+	// (the kernel used them since), or live after a syscall
+	if (thread->arch_info.userFPU != NULL) {
+		memcpy(&signalFrameData->context.uc_mcontext.d[0],
+			thread->arch_info.userFPU, sizeof(arch_fpu_context));
+	} else
+		arm_save_fpu((arch_fpu_context*)&signalFrameData->context.uc_mcontext.d[0]);
 
 	// Fill in signalFrameData->context.uc_stack
 	signal_get_user_stack(frame->usr_sp, &signalFrameData->context.uc_stack);
 
-	// store oldR0 in syscall_restart_return_value
-	signalFrameData->syscall_restart_return_value = thread->arch_info.oldR0;
+	// store oldR0 and oldR1 (the syscall's first arguments, needed to
+	// restart it) in syscall_restart_return_value
+	signalFrameData->syscall_restart_return_value
+		= ((uint64)thread->arch_info.oldR1 << 32) | thread->arch_info.oldR0;
 
 	// get the stack to use -- that's either the current one or a special signal stack
 	uint8* userStack = get_signal_stack(thread, frame, sa,
@@ -304,6 +350,8 @@ arch_setup_signal_frame(Thread *thread, struct sigaction *sa,
 	frame->usr_sp = (addr_t)userStack;
 	frame->pc = signalHandlerAddr;
 	frame->r0 = frame->usr_sp;
+	// the handler wrapper is ARM code, even if a signal interrupted Thumb code
+	frame->spsr &= ~(CPSR_T | CPSR_IT_MASK);
 
 	return B_OK;
 }
@@ -319,7 +367,9 @@ arch_restore_signal_frame(struct signal_frame_data* signalFrameData)
 	}
 
 	thread_get_current_thread()->arch_info.oldR0
-		= signalFrameData->syscall_restart_return_value;
+		= (uint32)signalFrameData->syscall_restart_return_value;
+	thread_get_current_thread()->arch_info.oldR1
+		= (uint32)(signalFrameData->syscall_restart_return_value >> 32);
 
 	frame->r0     = signalFrameData->context.uc_mcontext.r0;
 	frame->r1     = signalFrameData->context.uc_mcontext.r1;
@@ -337,11 +387,15 @@ arch_restore_signal_frame(struct signal_frame_data* signalFrameData)
 	frame->usr_sp = signalFrameData->context.uc_mcontext.r13;
 	frame->usr_lr = signalFrameData->context.uc_mcontext.r14;
 	frame->pc     = signalFrameData->context.uc_mcontext.r15;
-	frame->spsr   = signalFrameData->context.uc_mcontext.cpsr;
+	// the CPSR comes from the user stack: only take what userland may change
+	frame->spsr   = (signalFrameData->context.uc_mcontext.cpsr
+		& CPSR_USER_MASK) | CPSR_MODE_USR;
 
 	arm_restore_fpu((arch_fpu_context*)&signalFrameData->context.uc_mcontext.d[0]);
 
-	return frame->r0;
+	// The syscall returns r0 and r1 (for 64 bit results): give both back, a
+	// signal may have interrupted userland code using r1.
+	return ((uint64)frame->r1 << 32) | frame->r0;
 }
 
 
@@ -373,5 +427,7 @@ void
 arch_restore_fork_frame(struct arch_fork_arg *arg)
 {
 	disable_interrupts();
+	arm_kernel_exit_to_userland(thread_get_current_thread(), &arg->frame,
+		NULL);
 	arch_return_to_userland(&arg->frame);
 }
