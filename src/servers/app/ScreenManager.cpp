@@ -43,6 +43,7 @@ public:
 
 private:
 virtual	void					ScreenChanged(HWInterface* interface);
+virtual	void					DisplaysChanged(HWInterface* interface);
 
 			ScreenManager&		fManager;
 			Screen*				fScreen;
@@ -62,6 +63,13 @@ void
 ScreenChangeListener::ScreenChanged(HWInterface* interface)
 {
 	fManager.ScreenChanged(fScreen);
+}
+
+
+void
+ScreenChangeListener::DisplaysChanged(HWInterface* interface)
+{
+	fManager.DisplaysChanged(fScreen);
 }
 
 
@@ -185,6 +193,19 @@ ScreenManager::ScreenChanged(Screen* screen)
 		screen_item* item = fScreenList.ItemAt(i);
 		if (item->screen.Get() == screen)
 			item->owner->ScreenChanged(screen);
+	}
+}
+
+
+void
+ScreenManager::DisplaysChanged(Screen* screen)
+{
+	BAutolock locker(this);
+
+	for (int32 i = 0; i < fScreenList.CountItems(); i++) {
+		screen_item* item = fScreenList.ItemAt(i);
+		if (item->screen.Get() == screen && item->owner != NULL)
+			item->owner->DisplaysChanged(screen);
 	}
 }
 
