@@ -1956,6 +1956,9 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 		action |= SEND_QUEUED;
 	}
 
+	// a duplicate acknowledgement must not change the window (RFC 5681)
+	const bool windowChanged = advertisedWindow != fSendWindow;
+
 	fSendWindow = advertisedWindow;
 	if (advertisedWindow > fSendMaxWindow)
 		fSendMaxWindow = advertisedWindow;
@@ -1971,7 +1974,7 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 			return DROP | IMMEDIATE_ACKNOWLEDGE;
 
 		if (segment.acknowledge == fSendUnacknowledged) {
-			if (buffer->size == 0 && advertisedWindow == fSendWindow
+			if (buffer->size == 0 && !windowChanged
 				&& (segment.flags & TCP_FLAG_FINISH) == 0 && fSendUnacknowledged != fSendMax) {
 				TRACE("Receive(): duplicate ack!");
 				_DuplicateAcknowledge(segment);
