@@ -28,6 +28,10 @@
 
 using namespace BPrivate::Storage::Sniffer;
 
+// Largest offset a range may end at. The range decides how much of a file
+// is read when sniffing, so it must stay within reason.
+static const int32 kMaxRangeEnd = 64 * 1024;
+
 
 // #pragma mark - helper functions
 
@@ -1143,6 +1147,8 @@ Range
 Parser::ParseRange()
 {
 	int32 start, end;
+	ssize_t startPos = -1;
+	ssize_t endPos = -1;
 	// LeftBracket
 	stream.Read(LeftBracket);
 	// Integer
@@ -1151,6 +1157,8 @@ Parser::ParseRange()
 		if (t->Type() == Integer) {
 			start = t->Int();
 			end = start; // In case we aren't given an explicit end
+			startPos = t->Pos();
+			endPos = startPos;
 		} else {
 			throw new Err("Sniffer pattern error: pattern offset expected", t->Pos());
 		}
@@ -1163,9 +1171,10 @@ Parser::ParseRange()
 			// Integer
 			{
 				const Token* t = stream.Get();
-				if (t->Type() == Integer)
+				if (t->Type() == Integer) {
 					end = t->Int();
-				else
+					endPos = t->Pos();
+				} else
 					ThrowUnexpectedTokenError(Integer, t);
 			}
 			// RightBracket
@@ -1179,6 +1188,15 @@ Parser::ParseRange()
 			ThrowUnexpectedTokenError(Colon, Integer, t);
 		}
 	}
+	// Offsets are read relative to the start of the file, and the range
+	// decides how much of the file is read.
+	if (start < 0)
+		throw new Err("Sniffer pattern error: negative pattern offset",
+			startPos);
+	if (end > kMaxRangeEnd)
+		throw new Err("Sniffer pattern error: pattern offset too large",
+			endPos);
+
 	Range range(start, end);
 	if (range.InitCheck() == B_OK)
 		return range;
