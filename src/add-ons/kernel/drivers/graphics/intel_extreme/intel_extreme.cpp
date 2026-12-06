@@ -596,10 +596,41 @@ intel_allocate_memory(intel_info &info, size_t size, size_t alignment,
 }
 
 
+/*!	Valleyview: polls the live hot plug level of the HDMI ports and logs
+	when a monitor is plugged in or out.
+	shortcut: polls every second; use the hot plug interrupt when the
+	accelerant has to react to it.
+*/
+static status_t
+vlv_hotplug_thread(void* data)
+{
+	intel_info& info = *(intel_info*)data;
+	uint32 last = 0;
+	bool first = true;
+
+	while (!info.hotplug_quit) {
+		uint32 live = read32(info, INTEL_PORT_HOTPLUG_STATUS)
+			& (PORT_HOTPLUG_LIVE_STATUS(0) | PORT_HOTPLUG_LIVE_STATUS(1));
+		for (int port = 0; port < 2; port++) {
+			uint32 bit = PORT_HOTPLUG_LIVE_STATUS(port);
+			if (first || ((live ^ last) & bit) != 0) {
+				ERROR("HDMI port %c: %s\n", 'B' + port,
+					(live & bit) != 0 ? "monitor plugged in" : "no monitor");
+			}
+		}
+		last = live;
+		first = false;
+		snooze(1000000);
+	}
+	return B_OK;
+}
+
+
 status_t
 intel_extreme_init(intel_info &info)
 {
 	CALLED();
+	info.hotplug_thread = -1;
 	info.aperture = gGART->map_aperture(info.pci->bus, info.pci->device,
 		info.pci->function, 0, &info.aperture_base);
 	if (info.aperture < B_OK) {
@@ -930,6 +961,14 @@ intel_extreme_init(intel_info &info)
 	}
 	TRACE("%s: hw_cdclk: %" B_PRIu32 " kHz\n", __func__, info.shared_info->hw_cdclk);
 
+	if (info.device_type.InGroup(INTEL_GROUP_VLV)) {
+		info.hotplug_quit = false;
+		info.hotplug_thread = spawn_kernel_thread(vlv_hotplug_thread,
+			"intel_extreme hotplug", B_LOW_PRIORITY, &info);
+		if (info.hotplug_thread >= 0)
+			resume_thread(info.hotplug_thread);
+	}
+
 	TRACE("%s: completed successfully!\n", __func__);
 	return B_OK;
 }
@@ -939,6 +978,13 @@ void
 intel_extreme_uninit(intel_info &info)
 {
 	CALLED();
+
+	if (info.hotplug_thread >= 0) {
+		info.hotplug_quit = true;
+		status_t result;
+		wait_for_thread(info.hotplug_thread, &result);
+		info.hotplug_thread = -1;
+	}
 
 	if (!info.fake_interrupts && info.shared_info->vblank_sem > 0) {
 		// disable interrupt generation
