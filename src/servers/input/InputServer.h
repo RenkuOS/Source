@@ -244,6 +244,8 @@ class InputServer : public BApplication {
 		BRect			fFrame;
 		int32			fRotation;
 			// of the screen, in degrees clockwise
+		bool			fInternalPanelOn;
+			// false: ignore the touch screen of the dark built-in panel
 
 		BLocker			fEventQueueLock;
 		EventList 		fEventQueue;
