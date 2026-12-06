@@ -2384,9 +2384,10 @@ TCPEndpoint::_ShouldSendSegment(tcp_segment_header& segment, uint32 length,
 		if (fReceiveNext == (fReceiveMaxAdvertised + 1))
 			window = 0;
 
-		// if we can advertise a window larger than twice the maximum segment
-		// size, or half the maximum buffer size we send a window update
-		if (window >= (fReceiveMaxSegmentSize << 1)
+		// if the window opened by at least the maximum segment size, or half
+		// the maximum buffer size, we send a window update (RFC 1122,
+		// 4.2.3.3: min(RCV.BUFF/2, Eff.snd.MSS))
+		if (window >= fReceiveMaxSegmentSize
 			|| window >= (socket->receive.buffer_size >> 1))
 			return true;
 	}
