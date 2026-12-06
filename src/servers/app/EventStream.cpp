@@ -113,12 +113,14 @@ InputServerStream::SendQuit()
 
 
 void
-InputServerStream::UpdateScreenBounds(BRect bounds, int32 rotation)
+InputServerStream::UpdateScreenBounds(BRect bounds, int32 rotation,
+	bool internalPanelOn)
 {
 	BMessage update(IS_SCREEN_BOUNDS_UPDATED);
 	update.AddRect("screen_bounds", bounds);
 	// for the devices that give their position on the screen
 	update.AddInt32("rotation", rotation);
+	update.AddBool("internal_panel_on", internalPanelOn);
 
 	fInputServer.SendMessage(&update);
 }
