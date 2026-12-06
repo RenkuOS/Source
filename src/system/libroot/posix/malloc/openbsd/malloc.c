@@ -559,22 +559,30 @@ omalloc_init(void)
 	/*
 	 * Default options
 	 */
+#ifdef __HAIKU__
+	/* 8 pools left many-threaded apps (WebKit's JIT) contending on them. */
+	mopts.malloc_mutexes = 16;
+#else
 	mopts.malloc_mutexes = 8;
-#ifndef __HAIKU__
 	mopts.def_malloc_junk = 1;
 #endif
 	mopts.def_maxcache = MALLOC_DEFAULT_CACHE;
 
-#ifndef __HAIKU__
 	for (i = 0; i < 3; i++) {
 		switch (i) {
 		case 0:
+#ifdef __HAIKU__
+			/* No vm.malloc_conf sysctl and no malloc_options: only the
+			 * environment, which __init_env() set up before __init_heap(). */
+			continue;
+#else
 			sb = sizeof(b);
 			j = sysctl(mib, 2, b, &sb, NULL, 0);
 			if (j != 0)
 				continue;
 			p = b;
 			break;
+#endif
 		case 1:
 			if (issetugid() == 0)
 				p = getenv("MALLOC_OPTIONS");
@@ -582,8 +590,12 @@ omalloc_init(void)
 				continue;
 			break;
 		case 2:
+#ifdef __HAIKU__
+			continue;
+#else
 			p = malloc_options;
 			break;
+#endif
 		default:
 			p = NULL;
 		}
@@ -606,7 +618,6 @@ omalloc_init(void)
 			}
 		}
 	}
-#endif
 
 #ifdef MALLOC_STATS
 	if (DO_STATS && (atexit(malloc_exit) == -1)) {
