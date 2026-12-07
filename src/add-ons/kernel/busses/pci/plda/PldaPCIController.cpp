@@ -166,6 +166,19 @@ PldaPCIController::ReadResourceInfo()
 	if (prop != NULL && propLen == 4)
 		fDomain = B_BENDIAN_TO_HOST_INT32(*(uint32*)prop);
 
+	prop = fdtModule->get_prop(fdtDev, "bus-range", &propLen);
+	if (prop != NULL && propLen == 8) {
+		uint32 busBeg = B_BENDIAN_TO_HOST_INT32(*((uint32*)prop + 0));
+		uint32 busEnd = B_BENDIAN_TO_HOST_INT32(*((uint32*)prop + 1));
+		if (busBeg <= busEnd && busEnd <= 0xff) {
+			fStartBusNumber = busBeg;
+			fEndBusNumber = busEnd;
+		} else {
+			dprintf("plda: ignoring invalid bus-range: %" B_PRIu32
+				" - %" B_PRIu32 "\n", busBeg, busEnd);
+		}
+	}
+
 	prop = fdtModule->get_prop(fdtDev, "ranges", &propLen);
 	if (prop == NULL) {
 		dprintf("plda: \"ranges\" property not found\n");
@@ -821,6 +834,33 @@ status_t
 PldaPCIController::GetMaxBusDevices(int32& count)
 {
 	count = 32;
+	return B_OK;
+}
+
+
+status_t
+PldaPCIController::GetBusRange(uint8& startBus, uint8& endBus)
+{
+	startBus = fStartBusNumber;
+	endBus = fEndBusNumber;
+
+	// The DT often describes the theoretical bus range of the root complex
+	// (commonly 0-255) rather than the number of buses that fit in the
+	// controller's ECAM-like configuration window. One megabyte is required
+	// per bus, so clamp the reported end bus to the mapped window. This is
+	// particularly important on JH7110, whose 16 MiB windows only contain
+	// buses 0-15 although the standard device tree uses bus-range 0-255.
+	uint64 busCount = fConfigSize >> 20;
+	if (busCount == 0) {
+		endBus = startBus;
+	} else {
+		uint64 configEndBus = busCount - 1;
+		if (configEndBus > 0xff)
+			configEndBus = 0xff;
+		if (endBus > configEndBus)
+			endBus = (uint8)configEndBus;
+	}
+
 	return B_OK;
 }
 
