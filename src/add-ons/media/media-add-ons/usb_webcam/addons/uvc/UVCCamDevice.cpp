@@ -607,6 +607,10 @@ find_frame(const BList& frames, uint32 width, uint32 height)
 // from the first parameter id). Its values are width << 16 | height.
 static const int32 kResolutionParameter = 32;
 
+// The time between the frames the producer sends, in the 100 ns units of
+// UVC: 5 frames per second (FIELD_RATE in Producer.cpp).
+static const uint32 kProducerFrameInterval = 2000000;
+
 
 static int32
 resolution_value(uint32 width, uint32 height)
@@ -739,11 +743,14 @@ UVCCamDevice::AcceptVideoFrame(uint32& width, uint32& height)
 		mjpeg = find_frame(fMJPEGFrames, width, height);
 
 	// Uncompressed frames need no decoding: they are taken unless the camera
-	// sends this size faster as MJPEG.
+	// sends this size as MJPEG only, or as uncompressed frames too slowly for
+	// the producer, which sends at most kProducerFrameInterval apart. A
+	// faster MJPEG stream gives it nothing more.
 	const usb_video_frame_descriptor* descriptor = uncompressed;
 	if (mjpeg != NULL && (uncompressed == NULL
-			|| mjpeg->default_frame_interval
-				< uncompressed->default_frame_interval)) {
+			|| (uncompressed->default_frame_interval > kProducerFrameInterval
+				&& mjpeg->default_frame_interval
+					< uncompressed->default_frame_interval))) {
 		descriptor = mjpeg;
 	}
 	if (descriptor == NULL) {
