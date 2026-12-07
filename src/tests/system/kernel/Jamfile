@@ -25,6 +25,7 @@ SimpleTest exec_from_thread_test : exec_from_thread_test.cpp ;
 SimpleTest fifo_poll_test : fifo_poll_test.cpp ;
 
 SimpleTest oom_killer_test : oom_killer_test.cpp : be [ TargetLibstdc++ ] ;
+Addon oom_killer_test_deskbar : oom_killer_test_deskbar.cpp : be ;
 
 SimpleTest fork_thread_exit_test : fork_thread_exit_test.cpp ;
 
