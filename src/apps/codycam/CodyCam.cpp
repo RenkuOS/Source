@@ -26,6 +26,7 @@
 #include <Menu.h>
 #include <MenuBar.h>
 #include <MenuItem.h>
+#include <MessageRunner.h>
 #include <NetworkAddress.h>
 #include <NetworkInterface.h>
 #include <NetworkRoster.h>
@@ -33,6 +34,7 @@
 #include <PopUpMenu.h>
 #include <Roster.h>
 #include <scheduler.h>
+#include <StringFormat.h>
 #include <TabView.h>
 #include <TextControl.h>
 #include <TimeSource.h>
@@ -636,7 +638,8 @@ VideoWindow::VideoWindow(const char* title, window_type type,
 	BWindow(BRect(50, 50, 50, 50), title, type, flags),
 	fPortPtr(consumerPort),
 	fVideoView(NULL),
-	fStreamServer(streamServer)
+	fStreamServer(streamServer),
+	fWebStatusRunner(NULL)
 {
 	fFtpInfo.port = 0;
 	fFtpInfo.rate = 0x7fffffff;
@@ -740,6 +743,7 @@ VideoWindow::VideoWindow(const char* title, window_type type,
 
 VideoWindow::~VideoWindow()
 {
+	delete fWebStatusRunner;
 	_QuitSettings();
 }
 
@@ -771,6 +775,10 @@ VideoWindow::MessageReceived(BMessage* message)
 
 		case msg_media_prefs:
 			be_roster->Launch("application/x-vnd.Haiku-Media");
+			return;
+
+		case msg_web_status:
+			_ShowWebStatus();
 			return;
 
 		case msg_capture_now:
@@ -1243,6 +1251,8 @@ void
 VideoWindow::_UpdateWebStream()
 {
 	if (fFtpInfo.uploadClient != kWebStreamClient) {
+		delete fWebStatusRunner;
+		fWebStatusRunner = NULL;
 		if (fStreamServer->IsRunning()) {
 			fStreamServer->Stop();
 			fStatusLine->SetText(B_TRANSLATE("Waiting" B_UTF8_ELLIPSIS));
@@ -1254,6 +1264,8 @@ VideoWindow::_UpdateWebStream()
 	if (!fStreamServer->IsRunning() || fStreamServer->Port() != port) {
 		status_t status = fStreamServer->Start(port);
 		if (status != B_OK) {
+			delete fWebStatusRunner;
+			fWebStatusRunner = NULL;
 			BString text;
 			text.SetToFormat(B_TRANSLATE("Cannot use port %" B_PRId32 ": %s"),
 				port, strerror(status));
@@ -1265,10 +1277,33 @@ VideoWindow::_UpdateWebStream()
 	BString address = local_address();
 	if (address.IsEmpty())
 		address = "localhost";
+	fWebAddress.SetToFormat("http://%s:%" B_PRId32 "/", address.String(),
+		port);
+	_ShowWebStatus();
+
+	// the number of viewers changes without telling
+	if (fWebStatusRunner == NULL) {
+		BMessage status(msg_web_status);
+		fWebStatusRunner = new BMessageRunner(BMessenger(this), &status,
+			1000000);
+	}
+}
+
+
+/*!	Shows the address of the web stream and how many watch it. */
+void
+VideoWindow::_ShowWebStatus()
+{
+	if (!fStreamServer->IsRunning())
+		return;
+
+	static BStringFormat format(B_TRANSLATE("Web stream at %address%, "
+		"{0, plural, one{# viewer} other{# viewers}}"));
 	BString text;
-	text.SetToFormat(B_TRANSLATE("Web stream at http://%s:%" B_PRId32 "/"),
-		address.String(), port);
-	fStatusLine->SetText(text.String());
+	format.Format(text, fStreamServer->CountClients());
+	text.ReplaceFirst("%address%", fWebAddress.String());
+	if (text != fStatusLine->Text())
+		fStatusLine->SetText(text.String());
 }
 
 

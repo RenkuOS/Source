@@ -28,6 +28,7 @@
 
 
 class BDiscreteParameter;
+class BMessageRunner;
 class WebStreamServer;
 class BMediaRoster;
 class BParameterWeb;
@@ -62,6 +63,7 @@ enum {
 	msg_camera		= 'came',
 	msg_resolution	= 'reso',
 	msg_photo_size	= 'psiz',
+	msg_web_status	= 'webu',
 	msg_media_prefs	= 'mprf'
 };
 
@@ -195,6 +197,7 @@ private:
 								const char* dirname);
 			void			_UploadClientChanged();
 			void			_UpdateWebStream();
+			void			_ShowWebStatus();
 			void			_QuitSettings();
 
 private:
@@ -223,6 +226,8 @@ private:
 			BCheckBox*		fPassiveFtp;
 			BButton*		fCaptureNowButton;
 			WebStreamServer*	fStreamServer;
+			BMessageRunner*	fWebStatusRunner;
+			BString			fWebAddress;
 			BBox*			fStatusBox;
 			BStringView*	fStatusLine;
 
