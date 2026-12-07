@@ -928,8 +928,10 @@ VideoWindow::_BuildCaptureControls()
 
 	// format menu
 	fImageFormatMenu = new BPopUpMenu(B_TRANSLATE("Image Format Menu"));
+	// the items send msg_translate, or they would send B_TRANSLATION_MENU
+	BMessage formatMessage(msg_translate);
 	BTranslationUtils::AddTranslationItems(fImageFormatMenu,
-		B_TRANSLATOR_BITMAP);
+		B_TRANSLATOR_BITMAP, &formatMessage);
 	fImageFormatMenu->SetTargetForItems(this);
 
 	if (fImageFormatSettings->Value()
