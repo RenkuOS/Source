@@ -2500,15 +2500,19 @@ vm_count_committed_memory(void (*count)(team_id owner, team_id cloner,
 	VMAreasTree::Iterator it = VMAreas::GetIterator();
 	while (VMArea* area = it.Next()) {
 		// New areas go to the head of the cache's area list.
+		// (The guarded heap inserts its areas here before setting the cache.)
 		VMCache* cache = area->cache;
-		if (cache->type != CACHE_TYPE_RAM || cache->areas.Last() != area)
+		if (cache == NULL || cache->type != CACHE_TYPE_RAM
+			|| cache->areas.Last() != area) {
 			continue;
+		}
 
 		const team_id owner = area->address_space->ID();
 		const off_t committed = cache->Commitment();
 		count(owner, -1, committed, data);
 
-		// Areas leave the list with sAreaCacheLock held for writing.
+		// Areas join and leave the list with sAreaCacheLock held for
+		// writing (VMCache::InsertAreaLocked(), RemoveArea()).
 		// shortcut: teams past the first few that share a cache aren't told.
 		team_id seen[8];
 		int32 seenCount = 0;
