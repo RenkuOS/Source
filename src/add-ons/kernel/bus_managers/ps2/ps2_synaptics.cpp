@@ -17,7 +17,6 @@
 #include <string.h>
 #include <stdlib.h>
 
-#include <driver_settings.h>
 #include <keyboard_mouse_driver.h>
 #include <synaptics_intertouch.h>
 
@@ -920,6 +919,8 @@ static const bigtime_t kInterTouchReplyTimeout = 30000000;
 // Set when the RMI4 driver could not drive the pad: from then on, the
 // probe keeps the pad on PS/2.
 static bool sInterTouchDeclined;
+static int32 sInterTouchHintLogged;
+static bool sInterTouchKnownPad;
 // The device given to the RMI4 driver, from the hand-over until it is taken
 // back. The PS/2 side then leaves it alone completely: its bytes (a pad
 // switching to SMBus may announce itself with AA 00) must not lead to a
@@ -937,14 +938,15 @@ synaptics_handed_over(ps2_dev* dev)
 static bool
 intertouch_wanted()
 {
-	bool wanted = false;
-	void* settings = load_driver_settings(SYNAPTICS_INTERTOUCH_SETTINGS);
-	if (settings != NULL) {
-		wanted = get_driver_boolean_parameter(settings,
-			SYNAPTICS_INTERTOUCH_PARAMETER, false, true);
-		unload_driver_settings(settings);
+	// by default only for touchpads whose SMBus side is known to work
+	const char* knownPad = NULL;
+	acpi_module_info* acpi;
+	if (get_module(B_ACPI_MODULE_NAME, (module_info**)&acpi) == B_OK) {
+		knownPad = synaptics_intertouch_known_pad(acpi);
+		put_module(B_ACPI_MODULE_NAME);
 	}
-	return wanted;
+	sInterTouchKnownPad = knownPad != NULL;
+	return synaptics_intertouch_wanted(sInterTouchKnownPad);
 }
 
 
@@ -1275,6 +1277,18 @@ synaptics_open(const char *name, uint32 flags, void **_cookie)
 		goto err3;
 	}
 	query_capability(dev);
+	if (sTouchpadInfo.capInterTouch && !sInterTouchDeclined
+		&& atomic_or(&sInterTouchHintLogged, 1) == 0) {
+		if (sInterTouchKnownPad) {
+			INFO("SYNAPTICS: InterTouch touchpad kept on PS/2, as the "
+				SYNAPTICS_INTERTOUCH_SETTINGS " driver settings ask\n");
+		} else {
+			INFO("SYNAPTICS: InterTouch touchpad kept on PS/2, it is not "
+				"known to work on SMBus (\"" SYNAPTICS_INTERTOUCH_PARAMETER
+				" true\" in the " SYNAPTICS_INTERTOUCH_SETTINGS " driver "
+				"settings tries it)\n");
+		}
+	}
 
 	// create pass through dev
 	if (sTouchpadInfo.capPassThrough) {
