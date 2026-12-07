@@ -29,6 +29,8 @@ public:
 									uint32 &height);
 	virtual status_t			AcceptVideoFrame(uint32 &width,
 									uint32 &height);
+	virtual status_t			PreferredVideoFrame(uint32 &width,
+									uint32 &height);
 	virtual void				AddParameters(BParameterGroup *group,
 									int32 &index);
 	virtual status_t			GetParameterValue(int32 id,
@@ -49,6 +51,9 @@ private:
 			status_t			_ProbeCommitFormat();
 			status_t			_SelectBestAlternate();
 			status_t			_SelectIdleAlternate();
+			bool				_CanDecodeMJPEG();
+			void				_AddResolutionParameter(
+									BParameterGroup* group);
 			void				_DecodeColor(uint8* dst, const uint8* src,
 									size_t srcLength, int32 width,
 									int32 height);
@@ -85,6 +90,11 @@ private:
 			uint32				fFormatIndex;
 			uint32				fFrameIndex;
 			uint32				fFrameInterval;
+			uint32				fPreferredWidth;
+			uint32				fPreferredHeight;
+				// the size chosen through the resolution parameter, used
+				// when the consumer leaves the size to the camera
+			bigtime_t			fResolutionChange;
 			bool				fCompressed;
 			bool				fJPEGTranslatorChecked;
 			bool				fHasJPEGTranslator;

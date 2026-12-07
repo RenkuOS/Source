@@ -234,6 +234,16 @@ CamDevice::AcceptVideoFrame(uint32 &width, uint32 &height)
 }
 
 
+/*!	The size chosen for the next connection, if the device lets one be
+	chosen.
+*/
+status_t
+CamDevice::PreferredVideoFrame(uint32 &width, uint32 &height)
+{
+	return B_NOT_SUPPORTED;
+}
+
+
 status_t
 CamDevice::SetVideoFrame(BRect frame)
 {
