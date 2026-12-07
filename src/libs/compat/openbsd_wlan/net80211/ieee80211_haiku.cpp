@@ -15,6 +15,7 @@ extern "C" {
 #include <sys/socket.h>
 #include <sys/sockio.h>
 #include <sys/endian.h>
+#include <sys/priv.h>
 #include <sys/errno.h>
 #include <sys/task.h>
 
@@ -40,6 +41,7 @@ void ieee80211_node2req(struct ieee80211com*, const struct ieee80211_node*,
 #include <shared.h>
 
 #include <ether_driver.h>
+#include <kernel.h>
 #include <NetworkDevice.h>
 #include <net_notifications.h>
 
@@ -182,6 +184,17 @@ wlan_control(void* cookie, uint32 op, void* arg, size_t length)
 
 	struct ieee80211req ireq;
 	if (user_memcpy(&ireq, arg, sizeof(struct ieee80211req)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	// Any user can open the device node: only those who may manage the
+	// interface may change it.
+	if (op == SIOCS80211 && priv_check(NULL, PRIV_NET80211_MANAGE) != 0)
+		return B_NOT_ALLOWED;
+
+	// i_data is chosen by the caller and must point to userland, as
+	// user_memcpy() alone would also accept kernel addresses. The requests
+	// below only access its first i_len bytes.
+	if (ireq.i_len != 0 && !is_user_address_range(ireq.i_data, ireq.i_len))
 		return B_BAD_ADDRESS;
 
 	switch (ireq.i_type) {
