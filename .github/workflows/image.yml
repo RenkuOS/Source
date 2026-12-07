@@ -241,6 +241,14 @@ jobs:
                   "/tools/cross-tools-${SECONDARY}/bin/${SECONDARY_TRIPLE}-"
               fi
               ../configure "$@" --distro-compatibility default ${NO_DOWNLOADS}
+              # The x86_64 security-update packages are newer than the stable
+              # HaikuPorts build-packages snapshot. Build the repository tool,
+              # then reconstruct and stage the solver cache before the image
+              # build needs it. See .github/scripts/prepare-haikuports-security-repo.sh.
+              if [ "${ARCH}" = "x86_64" ]; then
+                jam -q -j"$(nproc)" "<build>package_repo"
+                (cd /src && .github/scripts/prepare-haikuports-security-repo.sh)
+              fi
               jam -q -j"$(nproc)" "${TARGET}"
               # arm64 also ships an ISO, from the same objects. A failed ISO
               # does not hold back the disk image, which ships without it.
