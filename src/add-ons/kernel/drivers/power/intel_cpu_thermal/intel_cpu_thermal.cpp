@@ -66,6 +66,43 @@ struct core_readings {
 };
 
 
+/*!	Whether the SDM (volume 4, revision 093) lists MSR_TEMPERATURE_TARGET for
+	\a model, in the processor's own table or one its section says it
+	supports. It is not an architectural MSR, and reading it where it is
+	missing faults: the first Atoms (0x1c, 0x26, 0x27, 0x35, 0x36), Core 2 and
+	older do not have it, and neither do the models the SDM does not cover yet.
+*/
+static bool
+has_temperature_target(uint8 model)
+{
+	switch (model) {
+		// Nehalem, Westmere (table 2-15)
+		case 0x1a: case 0x1e: case 0x1f: case 0x2e:
+		case 0x25: case 0x2c: case 0x2f:
+		// Sandy Bridge, Ivy Bridge, Haswell, Broadwell (table 2-20)
+		case 0x2a: case 0x2d: case 0x3a: case 0x3e:
+		case 0x3c: case 0x3f: case 0x45: case 0x46:
+		case 0x3d: case 0x47: case 0x4f: case 0x56:
+		// Skylake and later (section 2.17, table 2-20)
+		case 0x4e: case 0x5e: case 0x55: case 0x8e: case 0x9e:
+		case 0x66: case 0xa5: case 0xa6: case 0x7e: case 0x6a: case 0x6c:
+		case 0x8c: case 0x8d: case 0x97: case 0x9a:
+		case 0xb7: case 0xba: case 0xbf:
+		case 0x8f: case 0xcf: case 0xad: case 0xae: case 0xaf:
+		case 0xaa: case 0xbd:
+		// Silvermont, Airmont, Goldmont (Plus), Tremont (table 2-6)
+		case 0x37: case 0x4a: case 0x4c: case 0x4d: case 0x5a: case 0x5d:
+		case 0x5c: case 0x5f: case 0x7a:
+		case 0x86: case 0x96: case 0x9c:
+		// Xeon Phi (table 2-61)
+		case 0x57: case 0x85:
+			return true;
+	}
+
+	return false;
+}
+
+
 static bool
 is_supported_cpu()
 {
@@ -73,9 +110,13 @@ is_supported_cpu()
 	if (cpu->arch.vendor != VENDOR_INTEL || cpu->arch.family != 6)
 		return false;
 
-	// MSR_TEMPERATURE_TARGET exists from Nehalem (model 0x1a) on
+	// A hypervisor reports the host's model, but may not let a guest read
+	// the thermal MSRs; the kernel has no read that survives the fault.
+	if (x86_check_feature(IA32_FEATURE_EXT_HYPERVISOR, FEATURE_EXT))
+		return false;
+
 	uint8 model = cpu->arch.model + (cpu->arch.extended_model << 4);
-	if (model < 0x1a)
+	if (!has_temperature_target(model))
 		return false;
 
 	return x86_check_feature(IA32_FEATURE_DTS, FEATURE_6_EAX);
