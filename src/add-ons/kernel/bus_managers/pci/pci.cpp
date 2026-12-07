@@ -1244,10 +1244,8 @@ PCI::_ReserveBARs(PCIBus *bus)
 			if (ioLimit > ioBase) {
 				pci_resource_range range = {};
 				if (dev->parent->io_window.ReserveResource(
-						ioBase, ioSize, range) == B_OK) {
-					dev->child_io_window_reserved = true;
+						ioBase, ioSize, range) == B_OK)
 					dev->child->io_window.FreeResource(range);
-				}
 			}
 
 			uint32 memBase = (((uint32)(dev->info.u.h1.memory_base & 0xfff0)) << 16);
@@ -1258,7 +1256,6 @@ PCI::_ReserveBARs(PCIBus *bus)
 				pci_resource_range range = {};
 				if (dev->parent->memory_window.ReserveResource(
 						memBase, memSize, range) == B_OK) {
-					dev->child_memory_window_reserved = true;
 					range.address_type &= ~PCI_address_prefetchable;
 					dev->child->memory_window.FreeResource(range);
 				}
@@ -1283,6 +1280,26 @@ PCI::_ReserveBARs(PCIBus *bus)
 			_ReserveBARs(dev->child);
 		}
 	}
+}
+
+
+static bool
+bridge_memory_window_empty(const PCIDev* dev)
+{
+	uint32 base = (uint32)(dev->info.u.h1.memory_base & 0xfff0) << 16;
+	uint32 limit = (uint32)(dev->info.u.h1.memory_limit & 0xfff0) << 16;
+	return base == 0 || base > limit;
+}
+
+
+static bool
+bridge_io_window_empty(const PCIDev* dev)
+{
+	uint32 base = (((uint32)(dev->info.u.h1.io_base & 0xf0)) << 8)
+		| (((uint32)dev->info.u.h1.io_base_upper16) << 16);
+	uint32 limit = (((uint32)(dev->info.u.h1.io_limit & 0xf0)) << 8)
+		| (((uint32)dev->info.u.h1.io_limit_upper16) << 16);
+	return base == 0 || base > limit;
 }
 
 
@@ -1346,7 +1363,7 @@ PCI::_ComputeBridgeRequirements(PCIBus *bus,
 				requirements.overflow = true;
 
 			if (childRequirements.memorySize != 0
-				&& !dev->child_memory_window_reserved) {
+				&& bridge_memory_window_empty(dev)) {
 				uint64 windowSize;
 				if (!round_up_power_of_two(childRequirements.memorySize,
 						kBridgeMemoryAlignment, windowSize)) {
@@ -1360,7 +1377,7 @@ PCI::_ComputeBridgeRequirements(PCIBus *bus,
 			}
 
 			if (childRequirements.ioSize != 0
-				&& !dev->child_io_window_reserved) {
+				&& bridge_io_window_empty(dev)) {
 				uint64 windowSize;
 				if (!round_up_power_of_two(childRequirements.ioSize,
 						kBridgeIOAlignment, windowSize)) {
@@ -1417,13 +1434,13 @@ PCI::_AssignBridgeWindows(PCIDev *dev)
 	uint64 memoryWindowSize = 0;
 	uint64 ioWindowSize = 0;
 	if (requirements.memorySize != 0
-		&& !dev->child_memory_window_reserved
+		&& bridge_memory_window_empty(dev)
 		&& !round_up_power_of_two(requirements.memorySize,
 			kBridgeMemoryAlignment, memoryWindowSize)) {
 		requirements.memorySize = 0;
 	}
 	if (requirements.ioSize != 0
-		&& !dev->child_io_window_reserved
+		&& bridge_io_window_empty(dev)
 		&& !round_up_power_of_two(requirements.ioSize,
 			kBridgeIOAlignment, ioWindowSize)) {
 		requirements.ioSize = 0;
@@ -1436,7 +1453,7 @@ PCI::_AssignBridgeWindows(PCIDev *dev)
 	pci_resource_range memoryRange = {};
 	bool memoryAllocated = false;
 	if (requirements.memorySize != 0
-		&& !dev->child_memory_window_reserved) {
+		&& bridge_memory_window_empty(dev)) {
 		memoryAllocated = dev->parent->memory_window.AllocateResource(
 			memoryWindowSize, requirements.memoryAlignment, memoryRange, 0) == B_OK;
 		if (memoryAllocated) {
@@ -1456,7 +1473,7 @@ PCI::_AssignBridgeWindows(PCIDev *dev)
 	pci_resource_range ioRange = {};
 	bool ioAllocated = false;
 	if (requirements.ioSize != 0
-		&& !dev->child_io_window_reserved) {
+		&& bridge_io_window_empty(dev)) {
 		ioAllocated = dev->parent->io_window.AllocateResource(
 			ioWindowSize, requirements.ioAlignment, ioRange, 0) == B_OK;
 		if (ioAllocated) {
@@ -1676,8 +1693,6 @@ PCI::_CreateDevice(PCIBus *parent, uint8 device, uint8 function)
 	newDev->bus = parent->bus;
 	newDev->device = device;
 	newDev->function = function;
-	newDev->child_memory_window_reserved = false;
-	newDev->child_io_window_reserved = false;
 	memset(&newDev->info, 0, sizeof(newDev->info));
 
 	_ReadBasicInfo(newDev);

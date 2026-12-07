@@ -64,8 +64,6 @@ struct PCIDev {
 
 	pci_resource_range	bar[6];
 
-	bool				child_memory_window_reserved;
-	bool				child_io_window_reserved;
 };
 
 
