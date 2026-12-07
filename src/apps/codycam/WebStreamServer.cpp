@@ -7,6 +7,7 @@
 #include "WebStreamServer.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
@@ -20,6 +21,20 @@
 #include <new>
 
 #include <String.h>
+
+#ifdef OPENSSL_ENABLED
+#	if defined(__GNUC__) && __GNUC__ < 3
+		// gcc 2 does not know the malloc attribute OpenSSL puts on its
+		// allocators
+#		define OSSL_CRYPTO_ALLOC
+#	endif
+#	include <openssl/err.h>
+#	include <openssl/evp.h>
+#	include <openssl/pem.h>
+#	include <openssl/rand.h>
+#	include <openssl/ssl.h>
+#	include <openssl/x509v3.h>
+#endif
 
 
 #ifndef MSG_NOSIGNAL
@@ -43,6 +58,19 @@ static const char* kPage =
 	"<body><img src=\"/stream\" alt=\"CodyCam\"></body></html>\n";
 
 
+#ifndef OPENSSL_ENABLED
+typedef struct ssl_st SSL;
+typedef struct ssl_ctx_st SSL_CTX;
+#endif
+
+
+/*!	A client, over HTTPS when it has an SSL session. */
+struct connection {
+	int					socket;
+	SSL*				ssl;
+};
+
+
 struct client_data {
 	WebStreamServer*	server;
 	int					socket;
@@ -50,15 +78,26 @@ struct client_data {
 
 
 static bool
-send_all(int socket, const void* data, size_t size)
+send_all(connection& client, const void* data, size_t size)
 {
 	const uint8* bytes = (const uint8*)data;
 	while (size > 0) {
-		ssize_t sent = send(socket, bytes, size, MSG_NOSIGNAL);
-		if (sent < 0 && errno == EINTR)
-			continue;
-		if (sent <= 0)
-			return false;
+		ssize_t sent;
+#ifdef OPENSSL_ENABLED
+		if (client.ssl != NULL) {
+			int length = size > 65536 ? 65536 : (int)size;
+			sent = SSL_write(client.ssl, bytes, length);
+			if (sent <= 0)
+				return false;
+		} else
+#endif
+		{
+			sent = send(client.socket, bytes, size, MSG_NOSIGNAL);
+			if (sent < 0 && errno == EINTR)
+				continue;
+			if (sent <= 0)
+				return false;
+		}
 		bytes += sent;
 		size -= sent;
 	}
@@ -67,10 +106,151 @@ send_all(int socket, const void* data, size_t size)
 
 
 static bool
-send_string(int socket, const char* text)
+send_string(connection& client, const char* text)
 {
-	return send_all(socket, text, strlen(text));
+	return send_all(client, text, strlen(text));
 }
+
+
+/*!	Receives what the client sent; 0 or less when it is gone or too slow. */
+static ssize_t
+receive(connection& client, void* buffer, size_t size)
+{
+#ifdef OPENSSL_ENABLED
+	if (client.ssl != NULL)
+		return SSL_read(client.ssl, buffer, (int)size);
+#endif
+	ssize_t bytes;
+	do {
+		bytes = recv(client.socket, buffer, size, 0);
+	} while (bytes < 0 && errno == EINTR);
+	return bytes;
+}
+
+
+#ifdef OPENSSL_ENABLED
+
+
+static bool
+add_extension(X509* certificate, int nid, const char* value)
+{
+	X509V3_CTX context;
+	X509V3_set_ctx_nodb(&context);
+	X509V3_set_ctx(&context, certificate, certificate, NULL, NULL, 0);
+	X509_EXTENSION* extension = X509V3_EXT_conf_nid(NULL, &context, nid,
+		value);
+	if (extension == NULL)
+		return false;
+	bool ok = X509_add_ext(certificate, extension, -1) == 1;
+	X509_EXTENSION_free(extension);
+	return ok;
+}
+
+
+/*!	Creates a private key and a certificate signed with it, for the name
+	"CodyCam" and \a address, and writes them to \a path, which only its
+	owner may read.
+*/
+static status_t
+create_certificate(const char* path, const char* address)
+{
+	EVP_PKEY* key = EVP_EC_gen("P-256");
+	X509* certificate = X509_new();
+	if (key == NULL || certificate == NULL) {
+		EVP_PKEY_free(key);
+		X509_free(certificate);
+		return B_NO_MEMORY;
+	}
+
+	// a random serial number, for browsers that remember an old certificate
+	unsigned char serial[8];
+	BIGNUM* number = NULL;
+	if (RAND_bytes(serial, sizeof(serial)) == 1) {
+		serial[0] &= 0x7f;
+		number = BN_bin2bn(serial, sizeof(serial), NULL);
+	}
+
+	BString names("DNS:localhost,IP:127.0.0.1");
+	if (address != NULL && address[0] != '\0')
+		names << ",IP:" << address;
+
+	X509_NAME* name = X509_get_subject_name(certificate);
+	bool ok = number != NULL
+		&& BN_to_ASN1_INTEGER(number, X509_get_serialNumber(certificate))
+			!= NULL
+		&& X509_set_version(certificate, 2) == 1
+		&& X509_gmtime_adj(X509_getm_notBefore(certificate), 0) != NULL
+		&& X509_time_adj_ex(X509_getm_notAfter(certificate), 3650, 0, NULL)
+			!= NULL
+		&& X509_set_pubkey(certificate, key) == 1
+		&& X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+			(const unsigned char*)"CodyCam", -1, -1, 0) == 1
+		&& X509_set_issuer_name(certificate, name) == 1
+		&& add_extension(certificate, NID_basic_constraints, "CA:FALSE")
+		&& add_extension(certificate, NID_key_usage,
+			"critical,digitalSignature")
+		&& add_extension(certificate, NID_ext_key_usage, "serverAuth")
+		&& add_extension(certificate, NID_subject_alt_name, names.String())
+		&& X509_sign(certificate, key, EVP_sha256()) > 0;
+	BN_free(number);
+
+	status_t status = ok ? B_OK : B_ERROR;
+	if (ok) {
+		int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		FILE* file = fd >= 0 ? fdopen(fd, "w") : NULL;
+		if (file == NULL) {
+			status = errno;
+			if (fd >= 0)
+				close(fd);
+		} else {
+			if (PEM_write_PrivateKey(file, key, NULL, NULL, 0, NULL, NULL)
+					!= 1
+				|| PEM_write_X509(file, certificate) != 1)
+				status = B_IO_ERROR;
+			if (fclose(file) != 0 && status == B_OK)
+				status = B_IO_ERROR;
+			if (status != B_OK)
+				unlink(path);
+		}
+	}
+
+	X509_free(certificate);
+	EVP_PKEY_free(key);
+	return status;
+}
+
+
+/*!	Sets up a context for HTTPS with the key and certificate in \a path,
+	which are created first when there are none.
+*/
+static status_t
+create_context(const char* path, const char* address, SSL_CTX*& _context)
+{
+	if (access(path, F_OK) != 0) {
+		status_t status = create_certificate(path, address);
+		if (status != B_OK)
+			return status;
+	}
+
+	SSL_CTX* context = SSL_CTX_new(TLS_server_method());
+	if (context == NULL)
+		return B_NO_MEMORY;
+
+	if (SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION) != 1
+		|| SSL_CTX_use_certificate_chain_file(context, path) != 1
+		|| SSL_CTX_use_PrivateKey_file(context, path, SSL_FILETYPE_PEM) != 1
+		|| SSL_CTX_check_private_key(context) != 1) {
+		ERR_clear_error();
+		SSL_CTX_free(context);
+		return B_BAD_DATA;
+	}
+
+	_context = context;
+	return B_OK;
+}
+
+
+#endif	// OPENSSL_ENABLED
 
 
 static void
@@ -92,6 +272,7 @@ add_timeout(struct timespec& when, bigtime_t timeout)
 WebStreamServer::WebStreamServer()
 	:
 	fSocket(-1),
+	fContext(NULL),
 	fPort(0),
 	fAcceptThread(-1),
 	fQuitting(false),
@@ -117,17 +298,49 @@ WebStreamServer::~WebStreamServer()
 }
 
 
+/*!	Whether the server can speak HTTPS. */
+/* static */ bool
+WebStreamServer::SupportsSecure()
+{
+#ifdef OPENSSL_ENABLED
+	return true;
+#else
+	return false;
+#endif
+}
+
+
+/*!	Starts the server on \a port, with HTTPS when there is a
+	\a certificateFile. A new certificate is made for the address of the
+	computer, \a hostAddress, if it is given.
+*/
 status_t
-WebStreamServer::Start(uint16 port)
+WebStreamServer::Start(uint16 port, const char* certificateFile,
+	const char* hostAddress)
 {
 	Stop();
 
 	// a client that goes away must not end the application
 	signal(SIGPIPE, SIG_IGN);
 
+	SSL_CTX* context = NULL;
+	if (certificateFile != NULL) {
+#ifdef OPENSSL_ENABLED
+		status_t status = create_context(certificateFile, hostAddress,
+			context);
+		if (status != B_OK)
+			return status;
+#else
+		return B_NOT_SUPPORTED;
+#endif
+	}
+
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
-	if (fd < 0)
-		return errno;
+	if (fd < 0) {
+		status_t status = errno;
+		_FreeContext(context);
+		return status;
+	}
 
 	int reuse = 1;
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
@@ -142,10 +355,12 @@ WebStreamServer::Start(uint16 port)
 		|| listen(fd, 4) < 0) {
 		status_t status = errno;
 		close(fd);
+		_FreeContext(context);
 		return status;
 	}
 
 	fQuitting = false;
+	fContext = context;
 	fSocket = fd;
 	fPort = port;
 	fAcceptThread = spawn_thread(&_AcceptThread, "web stream server",
@@ -154,6 +369,8 @@ WebStreamServer::Start(uint16 port)
 		status_t status = fAcceptThread;
 		close(fd);
 		fSocket = -1;
+		_FreeContext(context);
+		fContext = NULL;
 		return status;
 	}
 	resume_thread(fAcceptThread);
@@ -184,6 +401,19 @@ WebStreamServer::Stop()
 	while (fClientCount > 0)
 		pthread_cond_wait(&fClientsCondition, &fLock);
 	pthread_mutex_unlock(&fLock);
+
+	// no client uses it any more
+	_FreeContext(fContext);
+	fContext = NULL;
+}
+
+
+/* static */ void
+WebStreamServer::_FreeContext(void* context)
+{
+#ifdef OPENSSL_ENABLED
+	SSL_CTX_free((SSL_CTX*)context);
+#endif
 }
 
 
@@ -241,8 +471,12 @@ WebStreamServer::_Accept()
 		pthread_mutex_unlock(&fLock);
 
 		if (full) {
-			send_string(fd, "HTTP/1.0 503 Service Unavailable\r\n"
-				"Connection: close\r\n\r\n");
+			// over HTTPS, the client would not understand the answer
+			if (fContext == NULL) {
+				connection client = { fd, NULL };
+				send_string(client, "HTTP/1.0 503 Service Unavailable\r\n"
+					"Connection: close\r\n\r\n");
+			}
 			close(fd);
 			continue;
 		}
@@ -269,25 +503,53 @@ status_t
 WebStreamServer::_ClientThread(void* _data)
 {
 	client_data* data = (client_data*)_data;
-	data->server->_Serve(data->socket);
-	data->server->_RemoveClient(data->socket);
+	WebStreamServer* server = data->server;
+	int socket = data->socket;
 	delete data;
+
+	// a request, or the setup of HTTPS, that is not complete in 10 s is
+	// dropped
+	struct timeval timeout = { 10, 0 };
+	setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+
+	connection client = { socket, NULL };
+#ifdef OPENSSL_ENABLED
+	// the context lives until Stop() has seen all clients go
+	if (server->fContext != NULL) {
+		client.ssl = SSL_new((SSL_CTX*)server->fContext);
+		if (client.ssl == NULL || SSL_set_fd(client.ssl, socket) != 1
+			|| SSL_accept(client.ssl) != 1) {
+			SSL_free(client.ssl);
+			client.ssl = NULL;
+			client.socket = -1;
+		}
+		ERR_clear_error();
+	}
+#endif
+
+	if (client.socket >= 0)
+		server->_Serve(client);
+
+#ifdef OPENSSL_ENABLED
+	if (client.ssl != NULL) {
+		SSL_shutdown(client.ssl);
+		SSL_free(client.ssl);
+		ERR_clear_error();
+	}
+#endif
+	server->_RemoveClient(socket);
 	return B_OK;
 }
 
 
 void
-WebStreamServer::_Serve(int socket)
+WebStreamServer::_Serve(connection& client)
 {
-	// a request that is not complete in 10 s is dropped
-	struct timeval timeout = { 10, 0 };
-	setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-
 	char request[2048];
 	size_t length = 0;
 	while (length < sizeof(request) - 1) {
-		ssize_t bytes = recv(socket, request + length,
-			sizeof(request) - 1 - length, 0);
+		ssize_t bytes = receive(client, request + length,
+			sizeof(request) - 1 - length);
 		if (bytes <= 0)
 			return;
 		length += bytes;
@@ -302,7 +564,7 @@ WebStreamServer::_Serve(int socket)
 	if (sscanf(request, "%7s %255s", method, path) != 2)
 		return;
 	if (strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0) {
-		send_string(socket, "HTTP/1.0 405 Method Not Allowed\r\n"
+		send_string(client, "HTTP/1.0 405 Method Not Allowed\r\n"
 			"Allow: GET\r\nConnection: close\r\n\r\n");
 		return;
 	}
@@ -317,15 +579,15 @@ WebStreamServer::_Serve(int socket)
 			"Content-Length: %" B_PRIuSIZE "\r\n"
 			"Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
 			strlen(kPage));
-		if (send_string(socket, header.String())
+		if (send_string(client, header.String())
 			&& strcmp(method, "GET") == 0)
-			send_string(socket, kPage);
+			send_string(client, kPage);
 	} else if (strcmp(path, "/stream") == 0)
-		_SendStream(socket);
+		_SendStream(client);
 	else if (strcmp(path, "/snapshot.jpg") == 0)
-		_SendSnapshot(socket);
+		_SendSnapshot(client);
 	else {
-		send_string(socket, "HTTP/1.0 404 Not Found\r\n"
+		send_string(client, "HTTP/1.0 404 Not Found\r\n"
 			"Content-Type: text/plain\r\nConnection: close\r\n\r\n"
 			"Not found\n");
 	}
@@ -333,14 +595,14 @@ WebStreamServer::_Serve(int socket)
 
 
 bool
-WebStreamServer::_SendStream(int socket)
+WebStreamServer::_SendStream(connection& client)
 {
 	BString header;
 	header.SetToFormat("HTTP/1.0 200 OK\r\n"
 		"Content-Type: multipart/x-mixed-replace; boundary=%s\r\n"
 		"Cache-Control: no-cache\r\nPragma: no-cache\r\n"
 		"Connection: close\r\n\r\n", kBoundary);
-	if (!send_string(socket, header.String()))
+	if (!send_string(client, header.String()))
 		return false;
 
 	// only pictures newer than the last one are sent: it may be old
@@ -356,7 +618,7 @@ WebStreamServer::_SendStream(int socket)
 	while (ok && !fQuitting) {
 		if (!_WaitForFrame(sequence, kFrameTimeout))
 			continue;
-		ok = _SendFrame(socket, partHeader.String());
+		ok = _SendFrame(client, partHeader.String());
 	}
 
 	pthread_mutex_lock(&fLock);
@@ -367,7 +629,7 @@ WebStreamServer::_SendStream(int socket)
 
 
 bool
-WebStreamServer::_SendSnapshot(int socket)
+WebStreamServer::_SendSnapshot(connection& client)
 {
 	// a waiting client makes the pictures be encoded
 	pthread_mutex_lock(&fLock);
@@ -382,11 +644,11 @@ WebStreamServer::_SendSnapshot(int socket)
 	pthread_mutex_unlock(&fLock);
 
 	if (!haveFrame) {
-		return send_string(socket, "HTTP/1.0 503 Service Unavailable\r\n"
+		return send_string(client, "HTTP/1.0 503 Service Unavailable\r\n"
 			"Content-Type: text/plain\r\nConnection: close\r\n\r\n"
 			"No picture from the camera\n");
 	}
-	return _SendFrame(socket, "HTTP/1.0 200 OK\r\nContent-Type: image/jpeg\r\n"
+	return _SendFrame(client, "HTTP/1.0 200 OK\r\nContent-Type: image/jpeg\r\n"
 		"Cache-Control: no-cache\r\nConnection: close\r\n");
 }
 
@@ -417,7 +679,7 @@ WebStreamServer::_WaitForFrame(uint32& sequence, bigtime_t timeout)
 /*!	Sends the latest picture after \a header, to which its length is added.
 */
 bool
-WebStreamServer::_SendFrame(int socket, const char* header)
+WebStreamServer::_SendFrame(connection& client, const char* header)
 {
 	pthread_mutex_lock(&fLock);
 	size_t size = fFrameSize;
@@ -431,8 +693,8 @@ WebStreamServer::_SendFrame(int socket, const char* header)
 	BString lengthHeader;
 	lengthHeader.SetToFormat("%sContent-Length: %" B_PRIuSIZE "\r\n\r\n",
 		header, size);
-	bool ok = send_string(socket, lengthHeader.String())
-		&& send_all(socket, frame, size) && send_string(socket, "\r\n");
+	bool ok = send_string(client, lengthHeader.String())
+		&& send_all(client, frame, size) && send_string(client, "\r\n");
 	free(frame);
 	return ok;
 }

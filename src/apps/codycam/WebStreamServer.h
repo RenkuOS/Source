@@ -15,16 +15,28 @@
 	with the live picture, "/stream" the pictures as a multipart MJPEG stream,
 	and "/snapshot.jpg" the latest picture. The pictures are JPEG data handed
 	over by SetFrame(). All methods may be called from any thread.
+
+	With a certificate file, the server speaks HTTPS. The file holds the
+	private key and a self-signed certificate; it is created when it does not
+	exist yet.
 */
+struct connection;
+
+
 class WebStreamServer {
 public:
 								WebStreamServer();
 								~WebStreamServer();
 
-			status_t			Start(uint16 port);
+			status_t			Start(uint16 port,
+									const char* certificateFile = NULL,
+									const char* hostAddress = NULL);
 			void				Stop();
 			bool				IsRunning() const { return fSocket >= 0; }
+			bool				IsSecure() const { return fContext != NULL; }
 			uint16				Port() const { return fPort; }
+
+	static	bool				SupportsSecure();
 
 			int32				CountClients();
 				// the clients that wait for pictures
@@ -35,15 +47,19 @@ private:
 	static	status_t			_AcceptThread(void* self);
 	static	status_t			_ClientThread(void* data);
 			void				_Accept();
-			void				_Serve(int socket);
-			bool				_SendStream(int socket);
-			bool				_SendSnapshot(int socket);
+			void				_Serve(connection& client);
+			bool				_SendStream(connection& client);
+			bool				_SendSnapshot(connection& client);
 			bool				_WaitForFrame(uint32& sequence,
 									bigtime_t timeout);
-			bool				_SendFrame(int socket, const char* header);
+			bool				_SendFrame(connection& client,
+									const char* header);
 			void				_RemoveClient(int socket);
+	static	void				_FreeContext(void* context);
 
 			int					fSocket;
+			void*				fContext;
+				// the SSL_CTX for HTTPS
 			uint16				fPort;
 			thread_id			fAcceptThread;
 			volatile bool		fQuitting;

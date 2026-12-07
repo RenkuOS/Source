@@ -781,6 +781,11 @@ VideoWindow::MessageReceived(BMessage* message)
 			_ShowWebStatus();
 			return;
 
+		case msg_web_secure:
+			fWebSecureSetting->ValueChanged(fWebSecure->Value());
+			_UpdateWebStream();
+			return;
+
 		case msg_capture_now:
 			// with the current settings, like a timed capture; the web
 			// stream keeps no pictures
@@ -1075,14 +1080,22 @@ VideoWindow::_BuildCaptureControls()
 	fPassiveFtp->SetValue(fPassiveFtpSetting->Value());
 	fPassiveFtp->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
 
+	// next to the port, shown for the web stream only
+	fWebSecure = new BCheckBox("HTTPS", B_TRANSLATE("HTTPS"),
+		new BMessage(msg_web_secure));
+	fWebSecure->SetTarget(this);
+	fWebSecure->SetValue(fWebSecureSetting->Value());
+	fWebSecure->Hide();
 
 	BLayoutBuilder::Grid<>(ftpLayout)
-		.AddMenuField(fUploadClientSelector, 0, 0)
-		.AddTextControl(fServerName, 0, 1)
-		.AddTextControl(fLoginId, 0, 2)
-		.AddTextControl(fPassword, 0, 3)
+		.AddMenuField(fUploadClientSelector, 0, 0, B_ALIGN_HORIZONTAL_UNSET,
+			1, 2)
+		.AddTextControl(fServerName, 0, 1, B_ALIGN_HORIZONTAL_UNSET, 1, 2)
+		.AddTextControl(fLoginId, 0, 2, B_ALIGN_HORIZONTAL_UNSET, 1, 2)
+		.AddTextControl(fPassword, 0, 3, B_ALIGN_HORIZONTAL_UNSET, 1, 2)
 		.AddTextControl(fDirectory, 0, 4)
-		.Add(fPassiveFtp, 0, 5, 2, 1);
+		.Add(fWebSecure, 2, 4)
+		.Add(fPassiveFtp, 0, 5, 3, 1);
 
 	fStatusLine = new BStringView("Status Line",
 		B_TRANSLATE("Waiting" B_UTF8_ELLIPSIS));
@@ -1173,6 +1186,7 @@ VideoWindow::_SetUpSettings(const char* filename, const char* dirname)
 	fWebPortSetting = new ScalarValueSetting("WebStreamPort", 8080,
 		B_TRANSLATE("web stream port expected"),
 		B_TRANSLATE("web stream port out of range"), 1, 65535);
+	fWebSecureSetting = new BooleanValueSetting("WebStreamHTTPS", 0);
 
 	fFilenameSetting = new StringValueSetting("StillImageFilename",
 		"codycam.jpg", B_TRANSLATE("still image filename expected"));
@@ -1206,6 +1220,7 @@ VideoWindow::_SetUpSettings(const char* filename, const char* dirname)
 	fSettings->Add(fLocalDirectorySetting);
 	fSettings->Add(fPassiveFtpSetting);
 	fSettings->Add(fWebPortSetting);
+	fSettings->Add(fWebSecureSetting);
 	fSettings->Add(fFilenameSetting);
 	fSettings->Add(fImageFormatSettings);
 	fSettings->Add(fCameraSetting);
@@ -1261,24 +1276,40 @@ VideoWindow::_UpdateWebStream()
 	}
 
 	int32 port = fWebPortSetting->Value();
-	if (!fStreamServer->IsRunning() || fStreamServer->Port() != port) {
-		status_t status = fStreamServer->Start(port);
+	bool secure = fWebSecure->Value() == B_CONTROL_ON
+		&& WebStreamServer::SupportsSecure();
+	BString address = local_address();
+	if (!fStreamServer->IsRunning() || fStreamServer->Port() != port
+		|| fStreamServer->IsSecure() != secure) {
+		// the key and the certificate of HTTPS, made once and kept
+		BPath certificate;
+		status_t status = B_OK;
+		if (secure) {
+			status = find_directory(B_USER_SETTINGS_DIRECTORY, &certificate);
+			if (status == B_OK)
+				status = certificate.Append("CodyCam web stream.pem");
+		}
+		if (status == B_OK) {
+			status = fStreamServer->Start(port,
+				secure ? certificate.Path() : NULL,
+				address.IsEmpty() ? NULL : address.String());
+		}
 		if (status != B_OK) {
+			fStreamServer->Stop();
 			delete fWebStatusRunner;
 			fWebStatusRunner = NULL;
 			BString text;
-			text.SetToFormat(B_TRANSLATE("Cannot use port %" B_PRId32 ": %s"),
-				port, strerror(status));
+			text.SetToFormat(B_TRANSLATE("Cannot start the web stream on "
+				"port %" B_PRId32 ": %s"), port, strerror(status));
 			fStatusLine->SetText(text.String());
 			return;
 		}
 	}
 
-	BString address = local_address();
 	if (address.IsEmpty())
 		address = "localhost";
-	fWebAddress.SetToFormat("http://%s:%" B_PRId32 "/", address.String(),
-		port);
+	fWebAddress.SetToFormat("%s://%s:%" B_PRId32 "/",
+		fStreamServer->IsSecure() ? "https" : "http", address.String(), port);
 	_ShowWebStatus();
 
 	// the number of viewers changes without telling
@@ -1333,6 +1364,12 @@ VideoWindow::_UploadClientChanged()
 	if (local != fDirectoryIsLocal || web != fDirectoryIsPort) {
 		fDirectoryIsLocal = local;
 		fDirectoryIsPort = web;
+		if (WebStreamServer::SupportsSecure()) {
+			if (web)
+				fWebSecure->Show();
+			else if (!fWebSecure->IsHidden(fWebSecure))
+				fWebSecure->Hide();
+		}
 		if (web) {
 			BString port;
 			port << fWebPortSetting->Value();
