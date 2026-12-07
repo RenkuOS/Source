@@ -107,9 +107,9 @@ NotificationServer::_WatchOOMKiller(void* data)
 		const char* name = path.Leaf() != NULL ? path.Leaf() : killed.args;
 
 		BString content;
-		BStringFormat(B_TRANSLATE("%name% was quit because the computer ran "
-			"out of memory. It used {0, plural, other{# MiB}}."))
-			.Format(content, (int32)(killed.committed / (1024 * 1024)));
+		BStringFormat format(B_TRANSLATE("%name% was quit because the "
+			"computer ran out of memory. It used {0, plural, other{# MiB}}."));
+		format.Format(content, (int32)(killed.committed / (1024 * 1024)));
 		content.ReplaceFirst("%name%", name);
 
 		BNotification notification(B_IMPORTANT_NOTIFICATION);
