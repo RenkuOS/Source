@@ -328,10 +328,10 @@ oom_killer_reclaim_deadline(team_id team)
 
 
 /*!	Whether a team running the executable at \a path is left alone: system
-	servers, whose loss would take every application with them. Called when
-	a team is created or execs. The real location counts, so "..", links
-	and how the server was started can't make other programs look like one.
-	The servers directory is read-only.
+	servers, whose loss would take every application with them, and Tracker
+	and Deskbar, the desktop. Called when a team is created or execs. The
+	real location counts, so "..", links and how the server was started
+	can't make other programs look like one. /boot/system is read-only.
 	shortcut: the path is checked before the loader opens it, so swapping a
 	directory link in between could start another program protected; it
 	isn't a security boundary.
@@ -344,7 +344,10 @@ oom_killer_protects(const char* path)
 			!= B_OK) {
 		return false;
 	}
-	return strncmp(normalized.Path(), "/boot/system/servers/", 21) == 0;
+	const char* const kProtected = "/boot/system/servers/";
+	return strncmp(normalized.Path(), kProtected, strlen(kProtected)) == 0
+		|| strcmp(normalized.Path(), "/boot/system/Tracker") == 0
+		|| strcmp(normalized.Path(), "/boot/system/Deskbar") == 0;
 }
 
 
