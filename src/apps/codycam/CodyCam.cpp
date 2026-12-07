@@ -6,8 +6,10 @@
 
 
 #include "CodyCam.h"
+#include "WebStreamServer.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -24,6 +26,9 @@
 #include <Menu.h>
 #include <MenuBar.h>
 #include <MenuItem.h>
+#include <NetworkAddress.h>
+#include <NetworkInterface.h>
+#include <NetworkRoster.h>
 #include <Path.h>
 #include <PopUpMenu.h>
 #include <Roster.h>
@@ -94,7 +99,8 @@ CodyCam::CodyCam()
 	fConnected(false),
 	fWindow(NULL),
 	fPort(0),
-	fVideoControlWindow(NULL)
+	fVideoControlWindow(NULL),
+	fStreamServer(new WebStreamServer)
 {
 	int32 index = 0;
 	kCaptureRates[index++].name = B_TRANSLATE("Every 15 seconds");
@@ -121,6 +127,7 @@ CodyCam::CodyCam()
 	kUploadClients[index++] = B_TRANSLATE("FTP");
 	kUploadClients[index++] = B_TRANSLATE("SFTP");
 	kUploadClients[index++] = B_TRANSLATE("Local");
+	kUploadClients[index++] = B_TRANSLATE("Web stream");
 
 	BPath homeDir;
 	if (find_directory(B_USER_DIRECTORY, &homeDir) != B_OK)
@@ -141,6 +148,10 @@ CodyCam::~CodyCam()
 		fVideoConsumer = NULL;
 	}
 
+	// The server is not deleted: a consumer that is still going away may
+	// look at it. It is stopped, and goes with the application.
+	fStreamServer->Stop();
+
 	CALL("CodyCam::~CodyCam - EXIT\n");
 }
 
@@ -151,7 +162,7 @@ CodyCam::ReadyToRun()
 	fWindow = new VideoWindow(
 		(const char*) B_TRANSLATE_SYSTEM_NAME("CodyCam"), B_TITLED_WINDOW,
 		B_NOT_ZOOMABLE | B_NOT_V_RESIZABLE
-		| B_AUTO_UPDATE_SIZE_LIMITS, &fPort);
+		| B_AUTO_UPDATE_SIZE_LIMITS, &fPort, fStreamServer);
 
 	_ConnectCamera();
 }
@@ -299,6 +310,8 @@ CodyCam::_SetUpNodes()
 	fVideoConsumer = new VideoConsumer("CodyCam",
 		((VideoWindow*)fWindow)->VideoView(),
 		((VideoWindow*)fWindow)->StatusLine(), NULL, 0);
+	if (fVideoConsumer != NULL)
+		fVideoConsumer->SetStreamServer(fStreamServer);
 	if (fVideoConsumer == NULL) {
 		fWindow->ErrorAlert(B_TRANSLATE("Cannot create a video window"),
 			B_ERROR);
@@ -618,11 +631,12 @@ CodyCam::_TearDownNodes()
 
 
 VideoWindow::VideoWindow(const char* title, window_type type,
-		uint32 flags, port_id* consumerPort)
+		uint32 flags, port_id* consumerPort, WebStreamServer* streamServer)
 	:
 	BWindow(BRect(50, 50, 50, 50), title, type, flags),
 	fPortPtr(consumerPort),
-	fVideoView(NULL)
+	fVideoView(NULL),
+	fStreamServer(streamServer)
 {
 	fFtpInfo.port = 0;
 	fFtpInfo.rate = 0x7fffffff;
@@ -760,8 +774,9 @@ VideoWindow::MessageReceived(BMessage* message)
 			return;
 
 		case msg_capture_now:
-			// with the current settings, like a timed capture
-			if (*fPortPtr)
+			// with the current settings, like a timed capture; the web
+			// stream keeps no pictures
+			if (*fPortPtr && fFtpInfo.uploadClient != kWebStreamClient)
 				write_port(*fPortPtr, CAPTURE_NOW, NULL, 0);
 			return;
 
@@ -828,7 +843,13 @@ VideoWindow::MessageReceived(BMessage* message)
 		case msg_directory:
 			// the folder of the pictures for "Local", the one on the
 			// server otherwise
-			if (control != NULL && fDirectoryIsLocal) {
+			if (control != NULL && fDirectoryIsPort) {
+				// the port of the web stream
+				int32 port = atoi(((BTextControl*)control)->Text());
+				if (port > 0 && port <= 65535)
+					fWebPortSetting->ValueChanged(port);
+				_UpdateWebStream();
+			} else if (control != NULL && fDirectoryIsLocal) {
 				strlcpy(fFtpInfo.localDirectoryText,
 					((BTextControl*)control)->Text(),
 					sizeof(fFtpInfo.localDirectoryText));
@@ -1033,14 +1054,11 @@ VideoWindow::_BuildCaptureControls()
 	// BeOS HideTyping() seems broken, it empties the text
 	fPassword->SetText(fPasswordSetting->Value());
 
-	BMenuItem* client = fUploadClientMenu->FindMarked();
-	fDirectoryIsLocal = client != NULL
-		&& fUploadClientMenu->IndexOf(client) == 2;
-	fDirectory = new BTextControl("Directory",
-		fDirectoryIsLocal ? B_TRANSLATE("Folder:") : B_TRANSLATE("Directory:"),
-		fDirectoryIsLocal
-			? fLocalDirectorySetting->Value() : fDirectorySetting->Value(),
-		new BMessage(msg_directory));
+	// _UploadClientChanged() sets the field up for the chosen client
+	fDirectoryIsLocal = false;
+	fDirectoryIsPort = false;
+	fDirectory = new BTextControl("Directory", B_TRANSLATE("Directory:"),
+		fDirectorySetting->Value(), new BMessage(msg_directory));
 	fDirectory->SetTarget(this);
 
 	fPassiveFtp = new BCheckBox("Passive FTP", B_TRANSLATE("Passive FTP"),
@@ -1048,6 +1066,7 @@ VideoWindow::_BuildCaptureControls()
 	fPassiveFtp->SetTarget(this);
 	fPassiveFtp->SetValue(fPassiveFtpSetting->Value());
 	fPassiveFtp->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
+
 
 	BLayoutBuilder::Grid<>(ftpLayout)
 		.AddMenuField(fUploadClientSelector, 0, 0)
@@ -1143,6 +1162,10 @@ VideoWindow::_SetUpSettings(const char* filename, const char* dirname)
 
 	fPassiveFtpSetting = new BooleanValueSetting("PassiveFtp", 1);
 
+	fWebPortSetting = new ScalarValueSetting("WebStreamPort", 8080,
+		B_TRANSLATE("web stream port expected"),
+		B_TRANSLATE("web stream port out of range"), 1, 65535);
+
 	fFilenameSetting = new StringValueSetting("StillImageFilename",
 		"codycam.jpg", B_TRANSLATE("still image filename expected"));
 
@@ -1174,6 +1197,7 @@ VideoWindow::_SetUpSettings(const char* filename, const char* dirname)
 	fSettings->Add(fDirectorySetting);
 	fSettings->Add(fLocalDirectorySetting);
 	fSettings->Add(fPassiveFtpSetting);
+	fSettings->Add(fWebPortSetting);
 	fSettings->Add(fFilenameSetting);
 	fSettings->Add(fImageFormatSettings);
 	fSettings->Add(fCameraSetting);
@@ -1185,25 +1209,109 @@ VideoWindow::_SetUpSettings(const char* filename, const char* dirname)
 }
 
 
+/*!	An IPv4 address of this computer in its network, for the address of the
+	web stream, or an empty string.
+*/
+static BString
+local_address()
+{
+	BNetworkRoster& roster = BNetworkRoster::Default();
+	BNetworkInterface interface;
+	uint32 cookie = 0;
+	while (roster.GetNextInterface(&cookie, interface) == B_OK) {
+		if ((interface.Flags() & IFF_LOOPBACK) != 0
+			|| (interface.Flags() & IFF_UP) == 0) {
+			continue;
+		}
+		for (int32 i = 0; i < interface.CountAddresses(); i++) {
+			BNetworkInterfaceAddress address;
+			if (interface.GetAddressAt(i, address) == B_OK
+				&& address.Address().Family() == AF_INET
+				&& !address.Address().IsEmpty()) {
+				return address.Address().ToString();
+			}
+		}
+	}
+	return BString();
+}
+
+
+/*!	Starts or stops the web stream as the chosen client says, and shows
+	where it can be seen.
+*/
+void
+VideoWindow::_UpdateWebStream()
+{
+	if (fFtpInfo.uploadClient != kWebStreamClient) {
+		if (fStreamServer->IsRunning()) {
+			fStreamServer->Stop();
+			fStatusLine->SetText(B_TRANSLATE("Waiting" B_UTF8_ELLIPSIS));
+		}
+		return;
+	}
+
+	int32 port = fWebPortSetting->Value();
+	if (!fStreamServer->IsRunning() || fStreamServer->Port() != port) {
+		status_t status = fStreamServer->Start(port);
+		if (status != B_OK) {
+			BString text;
+			text.SetToFormat(B_TRANSLATE("Cannot use port %" B_PRId32 ": %s"),
+				port, strerror(status));
+			fStatusLine->SetText(text.String());
+			return;
+		}
+	}
+
+	BString address = local_address();
+	if (address.IsEmpty())
+		address = "localhost";
+	BString text;
+	text.SetToFormat(B_TRANSLATE("Web stream at http://%s:%" B_PRId32 "/"),
+		address.String(), port);
+	fStatusLine->SetText(text.String());
+}
+
+
 void
 VideoWindow::_UploadClientChanged()
 {
-	bool enableServerControls = fFtpInfo.uploadClient < 2;
+	int32 client = fFtpInfo.uploadClient;
+	bool enableServerControls = client < kLocalClient;
 	fServerName->SetEnabled(enableServerControls);
 	fLoginId->SetEnabled(enableServerControls);
 	fPassword->SetEnabled(enableServerControls);
 	fPassiveFtp->SetEnabled(enableServerControls);
 
-	// The same field holds the folder of the pictures for "Local", and the
-	// directory on the server otherwise.
-	bool local = !enableServerControls;
-	if (local == fDirectoryIsLocal)
-		return;
-	fDirectoryIsLocal = local;
-	fDirectory->SetLabel(local
-		? B_TRANSLATE("Folder:") : B_TRANSLATE("Directory:"));
-	fDirectory->SetText(local
-		? fFtpInfo.localDirectoryText : fFtpInfo.directoryText);
+	// The web stream keeps no pictures: it sends them as they come, in JPEG
+	bool web = client == kWebStreamClient;
+	fFileName->SetEnabled(!web);
+	fImageFormatSelector->SetEnabled(!web);
+	fCaptureRateSelector->SetEnabled(!web);
+	// the menu item is enabled while there is video
+	BMenuItem* captureItem = fMenu->FindItem(msg_capture_now);
+	fCaptureNowButton->SetEnabled(!web && captureItem != NULL
+		&& captureItem->IsEnabled());
+
+	// The same field holds the port for the web stream, the folder of the
+	// pictures for "Local", and the directory on the server otherwise.
+	bool local = client == kLocalClient;
+	if (local != fDirectoryIsLocal || web != fDirectoryIsPort) {
+		fDirectoryIsLocal = local;
+		fDirectoryIsPort = web;
+		if (web) {
+			BString port;
+			port << fWebPortSetting->Value();
+			fDirectory->SetLabel(B_TRANSLATE("Port:"));
+			fDirectory->SetText(port.String());
+		} else {
+			fDirectory->SetLabel(local
+				? B_TRANSLATE("Folder:") : B_TRANSLATE("Directory:"));
+			fDirectory->SetText(local
+				? fFtpInfo.localDirectoryText : fFtpInfo.directoryText);
+		}
+	}
+
+	_UpdateWebStream();
 }
 
 
@@ -1213,9 +1321,10 @@ VideoWindow::_QuitSettings()
 	fServerSetting->ValueChanged(fServerName->Text());
 	fLoginSetting->ValueChanged(fLoginId->Text());
 	fPasswordSetting->ValueChanged(fFtpInfo.passwordText);
+	// the port of the web stream is kept when it is entered
 	if (fDirectoryIsLocal)
 		fLocalDirectorySetting->ValueChanged(fDirectory->Text());
-	else
+	else if (!fDirectoryIsPort)
 		fDirectorySetting->ValueChanged(fDirectory->Text());
 	fPassiveFtpSetting->ValueChanged(fPassiveFtp->Value());
 	fFilenameSetting->ValueChanged(fFileName->Text());
@@ -1300,7 +1409,8 @@ VideoWindow::SetVideoEnabled(bool enabled)
 		if (item != NULL)
 			item->SetEnabled(enabled);
 	}
-	fCaptureNowButton->SetEnabled(enabled);
+	fCaptureNowButton->SetEnabled(enabled
+		&& fFtpInfo.uploadClient != kWebStreamClient);
 	Unlock();
 }
 

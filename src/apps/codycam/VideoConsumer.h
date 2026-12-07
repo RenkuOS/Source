@@ -41,6 +41,7 @@ typedef struct {
 #define CAPTURE_NOW 0x60000002
 
 class BStringView;
+class WebStreamServer;
 
 
 
@@ -50,6 +51,8 @@ public:
 									BStringView* statusLine, BMediaAddOn *addon,
 									const uint32 internalId);
 								~VideoConsumer();
+
+			void				SetStreamServer(WebStreamServer* server);
 
 /*	BMediaNode */
 public:
@@ -122,6 +125,9 @@ public:
 	static 	status_t 			FtpRun(void* data);
 
 			void 				FtpThread();
+	static	status_t			_StreamRun(void* data);
+			void				_EncodeStreamFrame();
+			void				_WaitForStreamFrame();
 
 			void 				UpdateFtpStatus(const char* status);
 
@@ -150,6 +156,12 @@ private:
 			BBuffer*			fBufferMap[3];
 
 			BBitmap*			fFtpBitmap;
+
+			WebStreamServer*	fStreamServer;
+			BBitmap*			fStreamBitmap;
+			thread_id			fStreamThread;
+			volatile bool		fStreamEncoding;
+			bigtime_t			fLastStreamFrame;
 			volatile bool		fTimeToFtp;
 			volatile bool		fCaptureRequested;
 			bool				fCaptureIsManual;

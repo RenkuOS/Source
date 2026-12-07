@@ -28,6 +28,7 @@
 
 
 class BDiscreteParameter;
+class WebStreamServer;
 class BMediaRoster;
 class BParameterWeb;
 
@@ -113,8 +114,13 @@ const char* kUploadClients[] = {
 	// NOTE: These are translated once the app catalog is loaded.
 	"FTP",
 	"SFTP",
-	"Local"
+	"Local",
+	"Web stream"
 };
+
+// the index of the clients that do not upload
+const int32 kLocalClient = 2;
+const int32 kWebStreamClient = 3;
 
 
 const int32 kUploadClientsCount = sizeof(kUploadClients) / sizeof(char*);
@@ -153,6 +159,7 @@ private:
 			VideoWindow*	fWindow;
 			port_id			fPort;
 			ControlWindow*	fVideoControlWindow;
+			WebStreamServer*	fStreamServer;
 };
 
 
@@ -160,7 +167,8 @@ class VideoWindow : public BWindow {
 public:
 							VideoWindow(const char* title,
 								window_type type, uint32 flags,
-								port_id* consumerport);
+								port_id* consumerport,
+								WebStreamServer* streamServer);
 							~VideoWindow();
 
 	virtual	bool			QuitRequested();
@@ -186,6 +194,7 @@ private:
 			void			_SetUpSettings(const char* filename,
 								const char* dirname);
 			void			_UploadClientChanged();
+			void			_UpdateWebStream();
 			void			_QuitSettings();
 
 private:
@@ -213,6 +222,7 @@ private:
 			BTextControl*	fDirectory;
 			BCheckBox*		fPassiveFtp;
 			BButton*		fCaptureNowButton;
+			WebStreamServer*	fStreamServer;
 			BBox*			fStatusBox;
 			BStringView*	fStatusLine;
 
@@ -231,7 +241,9 @@ private:
 			StringValueSetting*		fLocalDirectorySetting;
 			BString					fLocalDirectoryDefault;
 			bool					fDirectoryIsLocal;
+			bool					fDirectoryIsPort;
 			BooleanValueSetting*	fPassiveFtpSetting;
+			ScalarValueSetting*		fWebPortSetting;
 			StringValueSetting*		fFilenameSetting;
 			StringValueSetting*		fImageFormatSettings;
 			StringValueSetting*		fCameraSetting;

@@ -15,6 +15,8 @@
 
 #include <new>
 
+#include <DataIO.h>
+
 #include <Application.h>
 #include <BitmapStream.h>
 #include <Buffer.h>
@@ -30,11 +32,19 @@
 #include <String.h>
 #include <StringView.h>
 #include <TimeSource.h>
+#include <TranslatorFormats.h>
 #include <View.h>
 
 #include "FileUploadClient.h"
 #include "FtpClient.h"
 #include "SftpClient.h"
+#include "WebStreamServer.h"
+
+
+// the time between the pictures of the web stream: 5 per second
+static const bigtime_t kStreamInterval = 200000;
+// the upload client of the web stream, kWebStreamClient in CodyCam.h
+static const int32 kWebStreamUploadClient = 3;
 
 
 #undef B_TRANSLATION_CONTEXT
@@ -72,6 +82,12 @@ VideoConsumer::VideoConsumer(const char* name, BView* view,
 	fView(view),
 	fOurBuffers(false),
 	fBuffers(NULL),
+	fFtpBitmap(NULL),
+	fStreamServer(NULL),
+	fStreamBitmap(NULL),
+	fStreamThread(-1),
+	fStreamEncoding(false),
+	fLastStreamFrame(0),
 	fTimeToFtp(false),
 	fCaptureRequested(false),
 	fCaptureIsManual(false),
@@ -125,7 +141,20 @@ VideoConsumer::~VideoConsumer()
 	if (count == 30)
 		kill_thread(fFtpThread);
 
+	_WaitForStreamFrame();
+	delete fStreamBitmap;
+
 	DeleteBuffers();
+}
+
+
+/*!	The web stream server the pictures go to while somebody watches, or
+	NULL. It must stay valid for as long as this consumer exists.
+*/
+void
+VideoConsumer::SetStreamServer(WebStreamServer* server)
+{
+	fStreamServer = server;
 }
 
 /********************************
@@ -361,6 +390,10 @@ VideoConsumer::CreateBuffers(const media_format& withFormat)
 	fFtpBitmap = new BBitmap(BRect(0, 0, xSize - 1, ySize - 1), B_RGB32, false,
 		false);
 
+	_WaitForStreamFrame();
+	delete fStreamBitmap;
+	fStreamBitmap = new BBitmap(BRect(0, 0, xSize - 1, ySize - 1), B_RGB32);
+
 	FUNCTION("VideoConsumer::CreateBuffers - EXIT\n");
 	return status;
 }
@@ -426,6 +459,10 @@ VideoConsumer::Disconnected(const media_source& producer,
 		// disconnect the connection
 		fIn.source = media_source::null;
 		delete fFtpBitmap;
+		fFtpBitmap = NULL;
+		_WaitForStreamFrame();
+		delete fStreamBitmap;
+		fStreamBitmap = NULL;
 		fConnectionActive = false;
 	}
 
@@ -589,6 +626,10 @@ VideoConsumer::HandleEvent(const media_timed_event* event, bigtime_t lateness,
 					index = 0;
 				}
 
+				// the web stream keeps no pictures
+				if (fUploadClient == kWebStreamUploadClient)
+					fTimeToFtp = false;
+
 				if (fFtpComplete && fTimeToFtp) {
 					PROGRESS("VidConsumer::HandleEvent - "
 							 "SPAWNING FTP THREAD\n");
@@ -601,6 +642,25 @@ VideoConsumer::HandleEvent(const media_timed_event* event, bigtime_t lateness,
 					fFtpThread = spawn_thread(FtpRun, "Video Window Ftp",
 						B_NORMAL_PRIORITY, this);
 					resume_thread(fFtpThread);
+				}
+
+				// the web stream gets a picture at most every
+				// kStreamInterval, and only while somebody watches
+				if (fStreamServer != NULL && fStreamBitmap != NULL
+					&& fStreamBitmap->IsValid() && !fStreamEncoding
+					&& system_time() - fLastStreamFrame >= kStreamInterval
+					&& fStreamServer->CountClients() > 0) {
+					fLastStreamFrame = system_time();
+					memcpy(fStreamBitmap->Bits(), buffer->Data(),
+						min_c((size_t)fStreamBitmap->BitsLength(),
+							buffer->SizeUsed()));
+					fStreamEncoding = true;
+					fStreamThread = spawn_thread(_StreamRun,
+						"CodyCam web stream encoder", B_NORMAL_PRIORITY, this);
+					if (fStreamThread < 0)
+						fStreamEncoding = false;
+					else
+						resume_thread(fStreamThread);
 				}
 
 				if ((RunMode() == B_OFFLINE)
@@ -753,6 +813,49 @@ scaled_picture(const BBitmap* source, int32 width)
 	view->Sync();
 	bitmap->Unlock();
 	return bitmap;
+}
+
+
+status_t
+VideoConsumer::_StreamRun(void* data)
+{
+	((VideoConsumer*)data)->_EncodeStreamFrame();
+	return B_OK;
+}
+
+
+void
+VideoConsumer::_EncodeStreamFrame()
+{
+	// at the size of the pictures, which also makes encoding faster
+	BBitmap* scaled = scaled_picture(fStreamBitmap, fPhotoWidth);
+	BBitmap* bitmap = scaled != NULL ? scaled : fStreamBitmap;
+
+	BMallocIO output;
+	BBitmapStream input(bitmap);
+	status_t status = BTranslatorRoster::Default()->Translate(&input, NULL,
+		NULL, &output, B_JPEG_FORMAT);
+	input.DetachBitmap(&bitmap);
+	delete scaled;
+
+	if (status == B_OK)
+		fStreamServer->SetFrame(output.Buffer(), output.BufferLength());
+	fStreamEncoding = false;
+}
+
+
+/*!	Waits for the picture being encoded for the web stream, if any, so that
+	its bitmap can go.
+*/
+void
+VideoConsumer::_WaitForStreamFrame()
+{
+	if (fStreamThread < 0)
+		return;
+	status_t status;
+	wait_for_thread(fStreamThread, &status);
+	fStreamThread = -1;
+	fStreamEncoding = false;
 }
 
 
