@@ -110,6 +110,7 @@ typedef struct {
 	struct nvme_ns*			ns;
 	char					model_number[NVME_MODEL_NUMBER_LENGTH];
 	char					serial_number[NVME_SERIAL_NUMBER_LENGTH];
+	char					firmware_revision[NVME_FIRMWARE_REVISION_LENGTH];
 	uint64					capacity;
 	uint32					block_size;
 	uint32					max_io_blocks;
@@ -234,6 +235,7 @@ nvme_disk_init_device(void* _info, void** _cookie)
 	}
 
 	TRACE_ALWAYS("attached to NVMe device \"%s (%s)\"\n", cstat->mn, cstat->sn);
+	TRACE_ALWAYS("\tfirmware revision: %s\n", cstat->fr);
 	TRACE_ALWAYS("\tmaximum transfer size: %" B_PRIuSIZE "\n", cstat->max_xfer_size);
 	TRACE_ALWAYS("\tqpair count: %d\n", cstat->io_qpairs);
 
@@ -241,6 +243,8 @@ nvme_disk_init_device(void* _info, void** _cookie)
 	// Identify fields are padded with spaces and have no terminator.
 	strlcpy(info->model_number, cstat->mn, sizeof(info->model_number));
 	strlcpy(info->serial_number, cstat->sn, sizeof(info->serial_number));
+	strlcpy(info->firmware_revision, cstat->fr,
+		sizeof(info->firmware_revision));
 
 	// TODO: export more than just the first namespace!
 	info->ns = nvme_ns_open(info->ctrlr, cstat->ns_ids[0]);
@@ -1118,6 +1122,10 @@ nvme_disk_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 		case B_GET_DEVICE_SERIAL_NUMBER:
 			return user_strlcpy((char*)buffer, info->serial_number, length) >= 0
 				? B_OK : B_BAD_ADDRESS;
+
+		case B_GET_DEVICE_FIRMWARE_REVISION:
+			return user_strlcpy((char*)buffer, info->firmware_revision, length)
+				>= 0 ? B_OK : B_BAD_ADDRESS;
 
 		case B_GET_ICON_NAME:
 			return user_strlcpy((char*)buffer, "devices/drive-harddisk",
