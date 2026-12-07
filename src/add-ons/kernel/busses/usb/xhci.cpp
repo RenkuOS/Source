@@ -2792,9 +2792,14 @@ XHCI::ConfigureEndpoint(xhci_endpoint* ep, uint8 slot, uint8 number, uint8 type,
 		// fails every packet of a full-speed isochronous IN endpoint with
 		// "Bandwidth overrun" and sends nothing to an OUT one (a USB headset
 		// stays silent).
-		if (speed >= USB_SPEED_SUPERSPEED && bytesPerInterval != 0)
-			dwendpoint4 |= ENDPOINT_4_MAXESITPAYLOAD(bytesPerInterval);
-		else
+		//
+		// The Mult of a SuperSpeed isochronous endpoint is not programmed
+		// yet, so one burst per service interval is all it gets: more bytes
+		// per interval would not match the context.
+		if (speed >= USB_SPEED_SUPERSPEED && bytesPerInterval != 0) {
+			dwendpoint4 |= ENDPOINT_4_MAXESITPAYLOAD(
+				min_c(bytesPerInterval, ep->max_burst_payload));
+		} else
 			dwendpoint4 |= ENDPOINT_4_MAXESITPAYLOAD((maxBurst + 1) * maxPacketSize);
 	}
 
