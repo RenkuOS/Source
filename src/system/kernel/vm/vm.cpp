@@ -2801,8 +2801,20 @@ delete_area(VMAddressSpace* addressSpace, VMArea* area,
 			deletingAddressSpace, ignoreTopCachePageFlags);
 	}
 
-	if (!area->cache->temporary)
-		area->cache->WriteModified();
+	if (!area->cache->temporary) {
+		// UnmapArea() has moved the area's modified flags to its pages, so
+		// write back only the area's range, and only the pages marked
+		// modified. Pages still mapped elsewhere are written when those
+		// mappings go, or by the page writer. Asking every mapping of every
+		// page of the whole cache made each unmap cost O(pages * mappings).
+		VMCache* cache = area->cache;
+		cache->Lock();
+		vm_page_write_modified_page_range(cache,
+			area->cache_offset >> PAGE_SHIFT,
+			(area->cache_offset + area->Size() + B_PAGE_SIZE - 1) >> PAGE_SHIFT,
+			true);
+		cache->Unlock();
+	}
 
 	uint32 allocationFlags = addressSpace == VMAddressSpace::Kernel()
 		? HEAP_DONT_WAIT_FOR_MEMORY | HEAP_DONT_LOCK_KERNEL_SPACE : 0;
