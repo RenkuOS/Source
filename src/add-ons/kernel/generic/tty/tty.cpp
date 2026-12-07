@@ -1974,6 +1974,9 @@ tty_control(tty_cookie* cookie, uint32 op, void* buffer, size_t length)
 		case TCFLSH:
 		{
 			int value = (int)(uintptr_t)buffer;
+			if (value == 0 || (value & ~TCIOFLUSH) != 0)
+				return B_BAD_VALUE;
+
 			if (value & TCOFLUSH) {
 				struct tty* otherTTY = cookie->other_tty;
 				if (otherTTY->open_count <= 0)
@@ -1985,10 +1988,11 @@ tty_control(tty_cookie* cookie, uint32 op, void* buffer, size_t length)
 			if (value & TCIFLUSH)
 				clear_line_buffer(tty->input_buffer);
 
-			if (tty->service_func(tty, TTYFLUSH, &value, sizeof(value)))
-				return B_OK;
-
-			return B_ERROR;
+			// Let the driver flush its own buffers as well; a driver without
+			// any (like the pty one) doesn't handle TTYFLUSH, and the queues
+			// have been flushed all the same.
+			tty->service_func(tty, TTYFLUSH, &value, sizeof(value));
+			return B_OK;
 		}
 
 		case TIOCEXCL:
