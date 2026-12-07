@@ -823,8 +823,13 @@ arp_timer(struct net_timer *timer, void *data)
 
 		default:
 		{
-			if (entry->timer_state > ARP_STATE_LAST_REQUEST
-				|| entry->protocol == NULL)
+			// arp_remove_protocol_entries() can clear entry->protocol while
+			// this runs without sCacheLock, so read it only once. ~arp_entry()
+			// waits for this timer before the protocol is deleted, which keeps
+			// the local valid.
+			net_datalink_protocol* protocol
+				= atomic_pointer_get(&entry->protocol);
+			if (entry->timer_state > ARP_STATE_LAST_REQUEST || protocol == NULL)
 				break;
 
 			TRACE(("  send request for ARP entry %p!\n", entry));
@@ -848,8 +853,8 @@ arp_timer(struct net_timer *timer, void *data)
 			}
 
 			// we're trying to resolve the address, so keep sending requests
-			status_t status = entry->protocol->next->module->send_data(
-				entry->protocol->next, request);
+			status_t status = protocol->next->module->send_data(
+				protocol->next, request);
 			if (status < B_OK)
 				gBufferModule->free(request);
 
@@ -1089,7 +1094,9 @@ arp_uninit_protocol(net_datalink_protocol *protocol)
 		B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_IP));
 
 	// Cache entries keep a pointer to the protocol; remove them before it
-	// goes away. The handlers are gone, so no reply can add one back.
+	// goes away. Entries created from replies never get a protocol pointer,
+	// and senders, which create the resolving entries, are kept out by the
+	// reference to the interface they hold.
 	arp_remove_protocol_entries((arp_protocol*)protocol);
 
 	delete protocol;
