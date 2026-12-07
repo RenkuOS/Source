@@ -193,11 +193,21 @@ static PageReservationWaiterList sPageReservationWaiters;
 static bigtime_t sLastReservationProgress;
 	// when a waiter last got pages
 
-// A thread being killed may take this many pages from the reserve, enough
-// for a page fault: it can then die and free its team's memory. A larger
-// request must be interruptible instead (vm_page_reserve_pages_killable()),
-// or it could hold the whole reserve while it waits for the rest.
+// A thread being killed may take this many pages from the user reserve,
+// enough for a page fault: it can then die and free its team's memory. A
+// larger request must be interruptible instead
+// (vm_page_reserve_pages_killable()), or it could hold the whole reserve
+// while it waits for the rest.
 static const uint32 kDyingThreadReserveLimit = 32;
+
+// All dying threads of a team together take at most this many pages from
+// the user reserve, and never the system reserve below it: a team with many
+// threads faulting at once can't take what the page writer, swap I/O and
+// other system requests need. Half the user reserve leaves them the other
+// half; a page fault needs about five pages, so some fifty threads of a
+// team can fault their way out at once. The others wait like any user
+// thread until memory is freed.
+static const int32 kDyingTeamReserveBudget = VM_PAGE_RESERVE_USER / 2;
 
 
 static BinarySemaphore sPageDaemonCondition;
@@ -2345,6 +2355,28 @@ page_daemon(void* /*unused*/)
 }
 
 
+/*!	Charges \a count pages to the budget the dying threads of \a team have
+	in the user page reserve. Returns \c false, charging nothing, when that
+	would exceed kDyingTeamReserveBudget.
+*/
+static bool
+take_dying_reserve_budget(Team* team, uint32 count)
+{
+	if (atomic_add(&team->dying_reserve_pages, count) + (int32)count
+			<= kDyingTeamReserveBudget) {
+		return true;
+	}
+	atomic_add(&team->dying_reserve_pages, -(int32)count);
+	// Once the budget has run out, that is final.
+	if ((atomic_or(&team->dying_reserve_pages, TEAM_DYING_RESERVE_SPENT)
+			& TEAM_DYING_RESERVE_SPENT) == 0) {
+		dprintf("vm_page: team %" B_PRId32 " is dying and has used its page "
+			"reserve budget\n", team->id);
+	}
+	return false;
+}
+
+
 /*!	Returns how many pages could *not* be reserved.
 */
 static uint32
@@ -2354,21 +2386,30 @@ reserve_pages(uint32 missing, int priority, bool dontWait,
 	const uint32 requested = missing;
 	int32 dontTouch = kPageReserveForPriority[priority];
 
-	// A thread that is being killed may use the reserve for a small
+	// A thread that is being killed may use the user reserve for a small
 	// request: it frees its team's memory once it gets going, which may be
 	// the only way pages come back (the OOM killer's victim).
 	// (Early in the boot there is no thread, or no team, yet.)
 	Thread* thread = thread_get_current_thread();
-	if (requested <= kDyingThreadReserveLimit && thread != NULL
+	bool mayUseReserve = requested <= kDyingThreadReserveLimit
+		&& dontTouch > VM_PAGE_RESERVE_SYSTEM && thread != NULL
 		&& thread->team != NULL
-		&& thread_is_interrupted(thread, B_KILL_CAN_INTERRUPT)) {
-		dontTouch = 0;
-	}
+		&& thread_is_interrupted(thread, B_KILL_CAN_INTERRUPT);
 
 	while (true) {
 		missing -= reserve_some_pages(missing, dontTouch);
 		if (missing == 0)
 			return 0;
+
+		if (mayUseReserve) {
+			// Only what we can't get above the reserve counts against the
+			// team's budget.
+			mayUseReserve = false;
+			if (take_dying_reserve_budget(thread->team, missing)) {
+				dontTouch = VM_PAGE_RESERVE_SYSTEM;
+				continue;
+			}
+		}
 
 		if (sUnsatisfiedPageReservations == 0) {
 			// Never wait for a page's cache lock here: every thread that
@@ -2467,9 +2508,10 @@ reserve_pages(uint32 missing, int priority, bool dontWait,
 }
 
 
-/*!	Lets the threads of \a team that wait for pages have the reserve, and
-	serves them first: the team is being killed, and its threads can only
-	die once they have their pages (they wait uninterruptibly).
+/*!	Lets the threads of \a team that wait for pages have the user reserve,
+	within the team's budget (kDyingTeamReserveBudget), and serves them
+	before other user requests: the team is being killed, and its threads
+	can only die once they have their pages (they wait uninterruptibly).
 */
 void
 vm_page_hurry_team_waiters(team_id team)
@@ -2484,19 +2526,29 @@ vm_page_hurry_team_waiters(team_id team)
 				= sPageReservationWaiters.GetIterator();
 			PageReservationWaiter* waiter = it.Next();) {
 		if (waiter->thread->team->id == team
-			&& waiter->requested <= kDyingThreadReserveLimit) {
+			&& waiter->requested <= kDyingThreadReserveLimit
+			&& waiter->dontTouch > VM_PAGE_RESERVE_SYSTEM
+			&& take_dying_reserve_budget(waiter->thread->team,
+				waiter->requested)) {
 			it.Remove();
-			waiter->dontTouch = 0;
+			waiter->dontTouch = VM_PAGE_RESERVE_SYSTEM;
 			hurried.Add(waiter);
 		}
 	}
 	if (hurried.IsEmpty())
 		return;
 
-	// dontTouch 0 sorts first
-	while (PageReservationWaiter* waiter = hurried.RemoveTail())
-		sPageReservationWaiters.InsertBefore(sPageReservationWaiters.Head(),
-			waiter);
+	// They now sort with the system priority waiters.
+	while (PageReservationWaiter* waiter = hurried.RemoveHead()) {
+		PageReservationWaiter* otherWaiter = NULL;
+		for (PageReservationWaiterList::Iterator it
+					= sPageReservationWaiters.GetIterator();
+				(otherWaiter = it.Next()) != NULL;) {
+			if (*waiter < *otherWaiter)
+				break;
+		}
+		sPageReservationWaiters.InsertBefore(otherWaiter, waiter);
+	}
 
 	// Only the head waiter collects pages: give back what the one we
 	// displaced has, or it would sit there while the new head waits.

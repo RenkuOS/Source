@@ -441,6 +441,7 @@ Team::Team(team_id id, bool kernel)
 	num_threads = 0;
 	state = TEAM_STATE_BIRTH;
 	flags = 0;
+	dying_reserve_pages = 0;
 	io_context = NULL;
 	user_mutex_context = NULL;
 	realtime_sem_context = NULL;
@@ -521,6 +522,14 @@ Team::~Team()
 {
 	// get rid of all associated data
 	PrepareForDeletion();
+
+	if (dying_reserve_pages != 0) {
+		dprintf("team %" B_PRId32 ": its dying threads were allowed %"
+			B_PRId32 " pages of the page reserve%s\n", id,
+			dying_reserve_pages & ~TEAM_DYING_RESERVE_SPENT,
+			(dying_reserve_pages & TEAM_DYING_RESERVE_SPENT) != 0
+				? ", their whole budget" : "");
+	}
 
 	if (io_context != NULL)
 		vfs_put_io_context(io_context);
