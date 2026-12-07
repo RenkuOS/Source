@@ -216,7 +216,7 @@ master_open(const char *name, uint32 flags, void **_cookie)
 				break;
 		}
 		if (index >= (int32)kNumTTYs)
-			return ENOENT;
+			return ENOSPC;
 	} else if (gMasterTTYs[index] != NULL && gMasterTTYs[index]->ref_count != 0) {
 		// we're already open!
 		return B_BUSY;

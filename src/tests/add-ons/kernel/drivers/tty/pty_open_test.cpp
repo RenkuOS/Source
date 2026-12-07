@@ -109,6 +109,40 @@ run(const char* name, bool sessionLeader, int flags, bool expectControlling)
 }
 
 
+/*!	Opens leaders until none is left: that must fail with ENOSPC (as on
+	Linux), not with an error that says /dev/ptmx does not exist; after
+	closing them, opening one works again.
+*/
+static bool
+check_exhaustion()
+{
+	int leaders[1024];
+	int count = 0;
+	int error = 0;
+	while (count < 1024) {
+		int fd = posix_openpt(O_RDWR | O_NOCTTY);
+		if (fd < 0) {
+			error = errno;
+			break;
+		}
+		leaders[count++] = fd;
+	}
+	for (int i = 0; i < count; i++)
+		close(leaders[i]);
+
+	int again = posix_openpt(O_RDWR | O_NOCTTY);
+	if (again >= 0)
+		close(again);
+
+	bool ok = error == ENOSPC && again >= 0;
+	printf("%s all ptys in use: %d opened, then %s; after closing them, "
+		"open %s\n", ok ? "PASS" : "FAIL", count,
+		error != 0 ? strerror(error) : "no failure",
+		again >= 0 ? "works" : "fails");
+	return ok;
+}
+
+
 int
 main()
 {
@@ -121,6 +155,7 @@ main()
 		true, 0, true);
 	failed += !run("session leader, O_NOCTTY: opens, not controlling", true,
 		O_NOCTTY, false);
+	failed += !check_exhaustion();
 
 	printf("%d failed\n", failed);
 	return failed != 0;
