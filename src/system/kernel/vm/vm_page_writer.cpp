@@ -854,6 +854,14 @@ vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 
 		usedWrappers = 0;
 
+		if (page != NULL && !page->busy_io) {
+			// The cache removed the page while it was unlocked (the file
+			// shrank, for example): it has no cache to be written to any
+			// more. Done() frees it.
+			wrapper->Done(B_ERROR);
+			page = NULL;
+		}
+
 		if (page != NULL) {
 			transfer.SetTo(NULL, page, maxPages);
 			wrappers[usedWrappers++] = wrapper;
