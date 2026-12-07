@@ -19,6 +19,8 @@ typedef uint64 fsblock_t;		// filesystem block number
 
 #define EXT2_SUPER_BLOCK_OFFSET	1024
 
+#define EXT2_VOLUME_NAME_LENGTH	16
+
 struct ext2_super_block {
 	uint32	num_inodes;
 	uint32	num_blocks;
@@ -52,7 +54,7 @@ struct ext2_super_block {
 	uint32	incompatible_features;
 	uint32	read_only_features;
 	uint8	uuid[16];
-	char	name[16];
+	char	name[EXT2_VOLUME_NAME_LENGTH];
 	char	last_mount_point[64];
 	uint32	algorithm_usage_bitmap;
 	uint8	preallocated_blocks;
@@ -360,6 +362,7 @@ struct ext2_data_stream {
 
 #define EXT2_EXTENT_MAGIC			0xf30a
 #define EXT2_EXTENT_MAX_LENGTH		0x8000
+#define EXT2_EXTENT_MAX_DEPTH		5
 
 struct ext2_extent_header {
 	uint16 magic;
