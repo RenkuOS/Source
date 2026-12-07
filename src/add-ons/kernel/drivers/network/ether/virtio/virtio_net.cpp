@@ -103,6 +103,7 @@ typedef struct {
 	bool					promiscuous;
 	uint32					maxframesize;
 	ether_address_t			macaddr;
+	sem_id					linkStateSem;
 
 #define MAX_MULTI 128
 	uint32					multiCount;
@@ -137,6 +138,7 @@ static device_manager_info* sDeviceManager;
 static net_buffer_module_info* sBufferModule;
 
 
+static void virtio_net_configChanged(void* cookie);
 static void virtio_net_rxDone(void* driverCookie, void* cookie);
 static void virtio_net_txDone(void* driverCookie, void* cookie);
 
@@ -456,7 +458,8 @@ virtio_net_init_device(void* _info, void** _cookie)
 	info->ctrlPending = false;
 
 	// Setup interrupt
-	status = info->virtio->setup_interrupt(info->virtio_device, NULL, info);
+	status = info->virtio->setup_interrupt(info->virtio_device,
+		virtio_net_configChanged, info);
 	if (status != B_OK) {
 		ERROR("interrupt setup failed (%s)\n", strerror(status));
 		goto err6;
@@ -627,6 +630,16 @@ virtio_net_free(void* cookie)
 	virtio_net_drain_queues(info);
 	free(handle);
 	return B_OK;
+}
+
+
+static void
+virtio_net_configChanged(void* cookie)
+{
+	virtio_net_driver_info* info = (virtio_net_driver_info*)cookie;
+
+	if (info->linkStateSem >= 0)
+		release_sem_etc(info->linkStateSem, 1, B_DO_NOT_RESCHEDULE);
 }
 
 
@@ -928,6 +941,17 @@ virtio_net_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			}
 			return B_BAD_VALUE;
 		}
+		case ETHER_SET_LINK_STATE_SEM:
+		{
+			sem_id sem;
+			if (length != sizeof(sem))
+				return B_BAD_VALUE;
+			if (user_memcpy(&sem, buffer, sizeof(sem)) != B_OK)
+				return B_BAD_ADDRESS;
+			info->linkStateSem = sem;
+			return B_OK;
+		}
+
 		case ETHER_GET_LINK_STATE:
 		{
 			TRACE("ioctl: get link state\n");
@@ -1029,6 +1053,7 @@ virtio_net_init_driver(device_node* node, void** cookie)
 	memset((void*)info, 0, sizeof(*info));
 
 	info->node = node;
+	info->linkStateSem = -1;
 
 	*cookie = info;
 	return B_OK;
