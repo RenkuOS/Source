@@ -773,13 +773,26 @@ enter_userspace(Thread* thread, UserThreadEntryArguments* args)
 	} else {
 		// This is a fork()ed thread.
 
-		// Update select TLS values, do not clear the whole array.
-		arch_cpu_enable_user_access();
+		// Update select TLS values, do not clear the whole array. The TLS
+		// page is still shared copy-on-write with the parent, and the fault
+		// that copies it fails when memory is short. Go through
+		// user_memcpy(), so that this fails the thread instead of being an
+		// unhandled page fault in kernel space.
 		addr_t* userTls = (addr_t*)thread->user_local_storage;
-		ASSERT(userTls[TLS_BASE_ADDRESS_SLOT] == thread->user_local_storage);
-		userTls[TLS_THREAD_ID_SLOT] = tls[TLS_THREAD_ID_SLOT];
-		userTls[TLS_USER_THREAD_SLOT] = tls[TLS_USER_THREAD_SLOT];
-		arch_cpu_disable_user_access();
+#if KDEBUG
+		addr_t base;
+		if (user_memcpy(&base, &userTls[TLS_BASE_ADDRESS_SLOT], sizeof(base))
+				== B_OK) {
+			ASSERT(base == thread->user_local_storage);
+		}
+#endif
+		if (user_memcpy(&userTls[TLS_THREAD_ID_SLOT], &tls[TLS_THREAD_ID_SLOT],
+				sizeof(addr_t)) != B_OK
+			|| user_memcpy(&userTls[TLS_USER_THREAD_SLOT],
+				&tls[TLS_USER_THREAD_SLOT], sizeof(addr_t)) != B_OK) {
+			free(args->forkArgs);
+			return B_BAD_ADDRESS;
+		}
 
 		// Copy the fork args onto the stack and free them.
 		arch_fork_arg archArgs = *args->forkArgs;
