@@ -38,6 +38,7 @@
 #include <port.h>
 #include <team.h>
 #include <util/AutoLock.h>
+#include <util/DoublyLinkedList.h>
 #include <util/OpenHashTable.h>
 
 #include <net_buffer.h>
@@ -58,6 +59,12 @@
 	// Asked about this long ago and not answered: the question is asked
 	// again (the decider lost it, or it was replaced).
 #define ASK_AGAIN_AFTER		(45 * 1000000LL)
+	// A question that could not be sent (the decider's port was full) is
+	// forgotten this soon if nobody tries again.
+#define UNSENT_LIFETIME		(5 * 1000000LL)
+	// With the table full, it is searched for answers that ran out at most
+	// this often; otherwise the oldest entry makes room.
+#define SWEEP_INTERVAL		(1000000LL)
 	// With the decider gone, outbound flows are let through and remembered
 	// this long, so that what comes back to them over UDP is let in too.
 #define GONE_FLOW_LIFETIME	(120 * 1000000LL)
@@ -86,10 +93,10 @@ struct EntryKey {
 };
 
 
-struct Entry {
+struct Entry : DoublyLinkedListLinkImpl<Entry> {
 	EntryKey	key;
 	uint8		state;
-	bigtime_t	expires;	// 0: until flushed
+	bigtime_t	expires;	// 0: until flushed (answers only)
 	bigtime_t	asked;
 	Entry*		hash_next;
 };
@@ -125,6 +132,7 @@ struct EntryHashDefinition {
 };
 
 typedef BOpenHashTable<EntryHashDefinition> EntryTable;
+typedef DoublyLinkedList<Entry> EntryList;
 
 
 static net_buffer_module_info* sBufferModule;
@@ -132,6 +140,11 @@ static net_buffer_module_info* sBufferModule;
 static mutex sLock = MUTEX_INITIALIZER("net policy");
 static EntryTable* sEntries;
 static uint32 sEntryCount;
+static EntryList sPending;
+	// questions not answered, oldest first
+static EntryList sAnswered;
+	// answers, the one given or renewed longest ago first
+static bigtime_t sLastSweep;
 static decider_state sState = DECIDER_NONE;
 static port_id sPort = -1;
 static team_id sDecider = -1;
@@ -213,29 +226,31 @@ copy_address(sockaddr_storage& to, const sockaddr* from)
 // #pragma mark - entries
 
 
+static EntryList&
+list_of(Entry* entry)
+{
+	return entry->state == ENTRY_PENDING ? sPending : sAnswered;
+}
+
+
 static void
 remove_entry(Entry* entry)
 {
 	sEntries->RemoveUnchecked(entry);
+	list_of(entry).Remove(entry);
 	sEntryCount--;
 	delete entry;
 }
 
 
-/*!	Makes room by forgetting answers that ran out. */
 static void
-remove_expired(bigtime_t now)
+remove_expired(EntryList& list, bigtime_t now)
 {
-	Entry* entry = sEntries->Clear(true);
-	sEntryCount = 0;
+	Entry* entry = list.Head();
 	while (entry != NULL) {
-		Entry* next = entry->hash_next;
-		if (entry->expires != 0 && entry->expires <= now) {
-			delete entry;
-		} else {
-			sEntries->InsertUnchecked(entry);
-			sEntryCount++;
-		}
+		Entry* next = list.GetNext(entry);
+		if (entry->expires != 0 && entry->expires <= now)
+			remove_entry(entry);
 		entry = next;
 	}
 }
@@ -251,19 +266,47 @@ enum {
 static void
 remove_entries(int which)
 {
-	Entry* entry = sEntries->Clear(true);
-	sEntryCount = 0;
-	while (entry != NULL) {
-		Entry* next = entry->hash_next;
-		const bool pending = entry->state == ENTRY_PENDING;
-		if ((which == REMOVE_PENDING && !pending)
-			|| (which == REMOVE_ANSWERED && pending)) {
-			sEntries->InsertUnchecked(entry);
-			sEntryCount++;
-		} else
-			delete entry;
-		entry = next;
+	Entry* entry;
+	if (which != REMOVE_ANSWERED) {
+		while ((entry = sPending.Head()) != NULL)
+			remove_entry(entry);
 	}
+	if (which != REMOVE_PENDING) {
+		while ((entry = sAnswered.Head()) != NULL)
+			remove_entry(entry);
+	}
+}
+
+
+/*!	Makes room for one more entry. With the table full, answers that ran out
+	are forgotten first. Then the oldest question, which is asked again when
+	the connection is tried again; then the oldest answer, which the decider
+	is asked for again. A full table therefore never lets a connection
+	through undecided.
+*/
+static bool
+make_room(bigtime_t now)
+{
+	if (sEntryCount < MAX_ENTRIES)
+		return true;
+
+	if (now - sLastSweep >= SWEEP_INTERVAL) {
+		sLastSweep = now;
+		remove_expired(sPending, now);
+		remove_expired(sAnswered, now);
+		if (sEntryCount < MAX_ENTRIES)
+			return true;
+	}
+
+	Entry* oldest = sPending.Head();
+	if (oldest == NULL)
+		oldest = sAnswered.Head();
+	if (oldest == NULL)
+		return false;
+
+	TRACE("table full, forgetting an entry (state %d)\n", oldest->state);
+	remove_entry(oldest);
+	return true;
 }
 
 
@@ -280,12 +323,13 @@ lookup(const EntryKey& key, bigtime_t now)
 }
 
 
+/*!	Adds a question for \a key. It lasts UNSENT_LIFETIME until it is asked
+	(see ask()).
+*/
 static Entry*
 add_entry(const EntryKey& key, bigtime_t now)
 {
-	if (sEntryCount >= MAX_ENTRIES)
-		remove_expired(now);
-	if (sEntryCount >= MAX_ENTRIES)
+	if (!make_room(now))
 		return NULL;
 
 	Entry* entry = new(std::nothrow) Entry;
@@ -294,11 +338,23 @@ add_entry(const EntryKey& key, bigtime_t now)
 
 	entry->key = key;
 	entry->state = ENTRY_PENDING;
-	entry->expires = 0;
+	entry->expires = now + UNSENT_LIFETIME;
 	entry->asked = 0;
 	sEntries->InsertUnchecked(entry);
+	sPending.Add(entry);
 	sEntryCount++;
 	return entry;
+}
+
+
+/*!	Makes \a entry an answer (\a state) in force until \a expires. */
+static void
+set_answer(Entry* entry, uint8 state, bigtime_t expires)
+{
+	list_of(entry).Remove(entry);
+	entry->state = state;
+	entry->expires = expires;
+	sAnswered.Add(entry);
 }
 
 
@@ -329,11 +385,14 @@ tell_decider(int32 code, const void* data, size_t size)
 }
 
 
-/*!	Asks about \a entry, unless it was asked about a moment ago. */
+/*!	Asks about \a entry, unless it was asked about already. A question
+	asked lasts ASK_AGAIN_AFTER; after that it is gone (see lookup()), and
+	the next try asks again.
+*/
 static void
 ask(Entry* entry, const sockaddr* local, const sockaddr* peer, bigtime_t now)
 {
-	if (entry->asked != 0 && now - entry->asked < ASK_AGAIN_AFTER)
+	if (entry->asked != 0)
 		return;
 
 	net_policy_question question;
@@ -348,6 +407,7 @@ ask(Entry* entry, const sockaddr* local, const sockaddr* peer, bigtime_t now)
 	if (tell_decider(NET_POLICY_QUESTION, &question, sizeof(question))
 			== B_OK) {
 		entry->asked = now;
+		entry->expires = now + ASK_AGAIN_AFTER;
 	}
 		// on failure (a full port) it is asked again next time
 }
@@ -364,10 +424,8 @@ gone(Entry* entry, const EntryKey& key, bigtime_t now)
 
 	if (entry == NULL)
 		entry = add_entry(key, now);
-	if (entry != NULL) {
-		entry->state = ENTRY_ALLOW;
-		entry->expires = now + GONE_FLOW_LIFETIME;
-	}
+	if (entry != NULL)
+		set_answer(entry, ENTRY_ALLOW, now + GONE_FLOW_LIFETIME);
 	return NET_POLICY_ALLOW;
 }
 
@@ -394,9 +452,8 @@ decide(const EntryKey& key, const sockaddr* local, const sockaddr* peer,
 	if (entry == NULL) {
 		entry = add_entry(key, now);
 		if (entry == NULL) {
-			// out of room: fail the way a dead decider would
-			return key.direction == NET_POLICY_OUTBOUND
-				? NET_POLICY_ALLOW : NET_POLICY_DENY;
+			// out of memory: not known, as if the question went unanswered
+			return NET_POLICY_PENDING;
 		}
 	}
 
@@ -602,10 +659,9 @@ set_verdicts(void* buffer, size_t size)
 			status = B_NO_MEMORY;
 			break;
 		}
-		entry->state = verdict.verdict == NET_POLICY_VERDICT_ALLOW
-			? ENTRY_ALLOW : ENTRY_DENY;
-		entry->expires = verdict.seconds == 0
-			? 0 : now + verdict.seconds * 1000000LL;
+		set_answer(entry, verdict.verdict == NET_POLICY_VERDICT_ALLOW
+				? ENTRY_ALLOW : ENTRY_DENY,
+			verdict.seconds == 0 ? 0 : now + verdict.seconds * 1000000LL);
 	}
 
 	sVerdictCondition.NotifyAll();
