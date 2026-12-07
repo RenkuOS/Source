@@ -93,6 +93,7 @@ private:
 			void				_BringUpInterfaces();
 			void				_StartServices();
 			status_t			_HandleDeviceMonitor(BMessage* message);
+			status_t			_RestoreStaticRoutes(const char* name);
 
 			status_t			_AutoJoinNetwork(const BMessage& message);
 			status_t			_JoinNetwork(const BMessage& message,
@@ -152,6 +153,7 @@ NetServer::NetServer(status_t& error)
 NetServer::~NetServer()
 {
 	BPrivate::BPathMonitor::StopWatching("/dev/net", this);
+	BNetworkRoster::Default().StopWatching(this);
 }
 
 
@@ -164,6 +166,8 @@ NetServer::ReadyToRun()
 
 	BPrivate::BPathMonitor::StartWatching("/dev/net",
 		B_WATCH_FILES_ONLY | B_WATCH_RECURSIVELY, this);
+	BNetworkRoster::Default().StartWatching(this,
+		B_WATCH_NETWORK_INTERFACE_CHANGES);
 }
 
 
@@ -307,6 +311,27 @@ NetServer::MessageReceived(BMessage* message)
 			BHandler* handler = fServices.Target(NULL);
 			if (handler != NULL)
 				handler->MessageReceived(message);
+			break;
+		}
+
+		case B_NETWORK_MONITOR:
+		{
+			int32 opcode;
+			if (message->FindInt32("opcode", &opcode) != B_OK
+				|| opcode != B_NETWORK_INTERFACE_CHANGED)
+				break;
+
+			const char* name = NULL;
+			if (message->FindString("interface", &name) != B_OK
+				|| name == NULL)
+				break;
+
+			int32 oldFlags = 0;
+			int32 newFlags = 0;
+			message->FindInt32("old flags", &oldFlags);
+			message->FindInt32("new flags", &newFlags);
+			if ((oldFlags & IFF_UP) == 0 && (newFlags & IFF_UP) != 0)
+				_RestoreStaticRoutes(name);
 			break;
 		}
 
@@ -928,6 +953,46 @@ NetServer::_StartServices()
 		AddHandler(services);
 		fServices = BMessenger(services);
 	}
+}
+
+
+status_t
+NetServer::_RestoreStaticRoutes(const char* name)
+{
+	BMessage interface;
+	if (fSettings.GetInterface(name, interface) != B_OK)
+		return B_NAME_NOT_FOUND;
+
+	bool disabled = false;
+	if (interface.FindBool("disabled", &disabled) == B_OK && disabled)
+		return B_OK;
+
+	BNetworkInterface nic(name);
+	if (!nic.Exists() || (nic.Flags() & IFF_UP) == 0)
+		return B_OK;
+
+	BMessage addressMessage;
+	for (int32 index = 0; interface.FindMessage("address", index,
+			&addressMessage) == B_OK; index++) {
+		BNetworkInterfaceAddressSettings addressSettings(addressMessage);
+		if (addressSettings.IsAutoConfigure()
+			|| addressSettings.Gateway().IsEmpty())
+			continue;
+
+		BNetworkAddress current;
+		if (nic.GetDefaultGateway(addressSettings.Family(), current) == B_OK
+			&& current == addressSettings.Gateway())
+			continue;
+
+		nic.RemoveDefaultRoute(addressSettings.Family());
+		status_t status = nic.AddDefaultRoute(addressSettings.Gateway());
+		if (status != B_OK) {
+			fprintf(stderr, "%s: Could not restore route for %s: %s\n",
+				Name(), name, strerror(status));
+		}
+	}
+
+	return B_OK;
 }
 
 
