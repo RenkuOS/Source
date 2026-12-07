@@ -34,6 +34,15 @@ public:
 			bool			IsStartParked()
 								{ return fStartFailures >= kMaxStartFailures
 									|| atomic_get(&fErrorParked) != 0; }
+			// A stream the transfer-error cap parked is retried, a limited
+			// number of times; see kMaxErrorRetries. Both are called by the
+			// buffer exchange, with Device::fStreamLock held.
+			// RetryAfterErrorPark() reaps the dead run and unparks the stream
+			// when its retry is due, and returns whether it did.
+			// ErrorParkRetryIn() is the time until that retry is due (0 if it
+			// is due now), or B_INFINITE_TIMEOUT if none is coming.
+			bool			RetryAfterErrorPark();
+			bigtime_t		ErrorParkRetryIn();
 			void			OnRemove();
 
 			// UAC2 stream-start steps, for Device::_ArmStreams(), which runs
@@ -92,6 +101,21 @@ protected:
 	// not transfer. Ten is enough to ride out a transient and cheap to reach.
 	static const int32		kMaxConsecutiveTransferErrors = 10;
 
+	// A run the cap above stopped is started again kErrorRetryDelay later, up
+	// to kMaxErrorRetries times in a row. The errors are often transient: a
+	// device whose shared clock briefly ran at another rate than this stream
+	// (the RMX2 when its playback rate changed while capture ran, 2026-12-01)
+	// returns to normal once the rate is back, but the stream used to stay
+	// parked until the format changed or the device was replugged.
+	// kGoodCompletionsToResetRetries good completions in a row show the device
+	// works again and reset the count. A device that keeps failing still ends
+	// up parked for good, after kMaxErrorRetries more runs of
+	// kMaxConsecutiveTransferErrors errors each: the bound that stopped the
+	// 2026-08-11 error-flood livelock stays a bound.
+	static const int32		kMaxErrorRetries = 5;
+	static const int32		kErrorRetryDelay = 1000000;	// microseconds
+	static const int32		kGoodCompletionsToResetRetries = 100;
+
 			Device*			fDevice;
 			status_t		fStatus;
 
@@ -107,6 +131,15 @@ protected:
 			// atomically: the exchange side reads nothing here, and a torn
 			// count would defeat the bound it exists to enforce.
 			int32			fConsecutiveErrors;
+
+			// Retries of an error-parked stream since the last run that worked
+			// (see kMaxErrorRetries), when the stream was parked, and good
+			// completions in a row in the current run. fErrorParkTime is
+			// written before fErrorParked is set, and read after it is seen
+			// set, by atomic operations that order the two.
+			int32			fErrorRetries;
+			bigtime_t		fErrorParkTime;
+			int32			fGoodCompletions;
 
 			// Set when kMaxConsecutiveTransferErrors stops a running stream, so
 			// IsStartParked() reports it and the next buffer exchange does not
