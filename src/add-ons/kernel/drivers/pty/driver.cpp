@@ -280,22 +280,15 @@ slave_open(const char *name, uint32 flags, void **_cookie)
 	pid_t processID = getpid();
 	pid_t sessionID = getsid(processID);
 
-	if (gSlaveTTYs[index]->open_count == 0) {
-		// We only allow session leaders to open the tty initially.
-		if (makeControllingTTY && processID != sessionID)
-			return B_NOT_ALLOWED;
-	} else if (makeControllingTTY) {
-		// If already open, we allow only processes from the same session
-		// to open the tty again while becoming controlling tty
-		pid_t ttySession = gSlaveTTYs[index]->settings->session_id;
-		if (ttySession >= 0) {
-			makeControllingTTY = false;
-		} else {
-			// The tty is not associated with a session yet. The process needs
-			// to be a session leader.
-			if (makeControllingTTY && processID != sessionID)
-				return B_NOT_ALLOWED;
-		}
+	// Only a session leader can acquire a controlling tty, and only one that
+	// is not associated with a session yet. Anyone else still opens the tty,
+	// it just doesn't become their controlling tty (POSIX open(), "General
+	// Terminal Interface: The Controlling Terminal").
+	if (makeControllingTTY && processID != sessionID)
+		makeControllingTTY = false;
+	if (makeControllingTTY && gSlaveTTYs[index]->open_count != 0
+		&& gSlaveTTYs[index]->settings->session_id >= 0) {
+		makeControllingTTY = false;
 	}
 
 	if (gSlaveTTYs[index]->open_count == 0) {
