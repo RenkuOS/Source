@@ -162,6 +162,8 @@ Database::Delete(const char *type)
 		if (directory.InitCheck() == B_OK) {
 			size_t length = strlen(type);
 			char subType[B_PATH_NAME_LENGTH];
+			if (length + 1 + B_FILE_NAME_LENGTH > sizeof(subType))
+				return B_NAME_TOO_LONG;
 			memcpy(subType, type, length);
 			subType[length++] = '/';
 

@@ -967,7 +967,8 @@ DesktopSettingsPrivate::_ValidateWorkspacesLayout(int32& columns,
 	if (rows < 1)
 		rows = 1;
 
-	if (columns * rows > kMaxWorkspaces) {
+	if (columns > kMaxWorkspaces || rows > kMaxWorkspaces
+		|| columns * rows > kMaxWorkspaces) {
 		// Revert to defaults in case of invalid settings
 		columns = 2;
 		rows = 2;

@@ -8,6 +8,7 @@
 #include "VideoConsumer.h"
 
 #include <fcntl.h>
+#include <time.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -17,10 +18,14 @@
 #include <Buffer.h>
 #include <BufferGroup.h>
 #include <Catalog.h>
+#include <Directory.h>
+#include <FindDirectory.h>
 #include <Locale.h>
 #include <MediaRoster.h>
 #include <NodeInfo.h>
+#include <Path.h>
 #include <scheduler.h>
+#include <String.h>
 #include <StringView.h>
 #include <TimeSource.h>
 #include <View.h>
@@ -66,6 +71,8 @@ VideoConsumer::VideoConsumer(const char* name, BView* view,
 	fOurBuffers(false),
 	fBuffers(NULL),
 	fTimeToFtp(false),
+	fCaptureRequested(false),
+	fCaptureIsManual(false),
 	fFtpComplete(true),
 	fRate(1000000),
 	fImageFormat(0),
@@ -100,14 +107,9 @@ VideoConsumer::~VideoConsumer()
 
 	Quit();
 
-	if (fWindow) {
-		puts(B_TRANSLATE("Locking the window"));
-		if (fWindow->Lock()) {
-			puts(B_TRANSLATE("Closing the window"));
-			fWindow->Close();
-			fWindow = NULL;
-		}
-	}
+	// The window is not ours to close: CodyCam sets up a new consumer for
+	// the same window when the camera or the video size changes.
+	fWindow = NULL;
 
 	// clean up ftp thread
 	// wait up to 30 seconds if ftp is in progress
@@ -229,6 +231,8 @@ VideoConsumer::HandleMessage(int32 message, const void* data, size_t size)
 			strcpy(fLoginText, info->loginText);
 			strcpy(fPasswordText, info->passwordText);
 			strcpy(fDirectoryText, info->directoryText);
+			strlcpy(fLocalDirectoryText, info->localDirectoryText,
+				sizeof(fLocalDirectoryText));
 			// remove old user events
 			EventQueue()->FlushEvents(TimeSource()->Now(),
 				BTimedEventQueue::B_ALWAYS, true,
@@ -240,6 +244,12 @@ VideoConsumer::HandleMessage(int32 message, const void* data, size_t size)
 					BTimedEventQueue::B_USER_EVENT);
 				EventQueue()->AddEvent(event);
 			}
+			break;
+
+		case CAPTURE_NOW:
+			// taken by the next frame, unless a picture is still being saved
+			fCaptureRequested = true;
+			fTimeToFtp = true;
 			break;
 	}
 
@@ -579,6 +589,8 @@ VideoConsumer::HandleEvent(const media_timed_event* event, bigtime_t lateness,
 					PROGRESS("VidConsumer::HandleEvent - "
 							 "SPAWNING FTP THREAD\n");
 					fTimeToFtp = false;
+					fCaptureIsManual = fCaptureRequested;
+					fCaptureRequested = false;
 					fFtpComplete = false;
 					memcpy(fFtpBitmap->Bits(), buffer->Data(),
 						fFtpBitmap->BitsLength());
@@ -642,18 +654,89 @@ VideoConsumer::FtpRun(void* data)
 }
 
 
+/*!	The folder for the pictures: \a text with "~" for the home folder, or
+	~/Pictures/CodyCam if it is empty. It is created if it is missing.
+*/
+static status_t
+picture_folder(const char* text, BPath& folder)
+{
+	BPath home;
+	if (find_directory(B_USER_DIRECTORY, &home) != B_OK)
+		home.SetTo("/boot/home");
+
+	BString path(text);
+	path.Trim();
+	if (path.IsEmpty())
+		path.SetToFormat("%s/Pictures/CodyCam", home.Path());
+	else if (path == "~" || path.StartsWith("~/"))
+		path.Replace("~", home.Path(), 1);
+	else if (!path.StartsWith("/"))
+		path.Prepend("/").Prepend(home.Path());
+
+	status_t status = folder.SetTo(path.String());
+	if (status != B_OK)
+		return status;
+	status = create_directory(folder.Path(), 0755);
+	return status == B_FILE_EXISTS ? B_OK : status;
+}
+
+
+/*!	A picture taken on request gets the date and time in its name, so that
+	it does not replace the one before: "codycam.jpg" becomes
+	"codycam-2026-12-05-153012.jpg". The timed pictures keep the name as
+	it is, for a web page that shows the latest one.
+*/
+static BString
+picture_name(const char* fileName, bool manual)
+{
+	BString name(fileName);
+	if (name.IsEmpty())
+		name = "codycam.jpg";
+	if (!manual)
+		return name;
+
+	BString extension;
+	int32 dot = name.FindLast('.');
+	if (dot > 0) {
+		name.CopyInto(extension, dot, name.Length() - dot);
+		name.Truncate(dot);
+	}
+
+	time_t now = time(NULL);
+	struct tm local;
+	char stamp[32];
+	strftime(stamp, sizeof(stamp), "-%Y-%m-%d-%H%M%S", localtime_r(&now, &local));
+	name << stamp << extension;
+	return name;
+}
+
+
 void
 VideoConsumer::FtpThread()
 {
-	char fullPath[B_PATH_NAME_LENGTH];
 	FUNCTION("VideoConsumer::FtpThread\n");
-	if (fUploadClient == 2) {
-		// 64 + 64 = 128 max
-		snprintf(fullPath, B_PATH_NAME_LENGTH, "%s/%s", fDirectoryText,
-			fFileNameText);
-		LocalSave(fullPath, fFtpBitmap);
-	} else if (LocalSave(fFileNameText, fFtpBitmap) == B_OK)
-		FtpSave(fFileNameText);
+
+	BString name = picture_name(fFileNameText, fCaptureIsManual);
+	BPath folder;
+	BPath path;
+	if (picture_folder(fLocalDirectoryText, folder) != B_OK
+		|| path.SetTo(folder.Path(), name.String()) != B_OK) {
+		BString status;
+		status.SetToFormat(B_TRANSLATE("Cannot create the folder %s"),
+			fLocalDirectoryText);
+		UpdateFtpStatus(status.String());
+		fFtpComplete = true;
+		return;
+	}
+
+	if (LocalSave(path.Path(), fFtpBitmap) == B_OK) {
+		if (fUploadClient == 2) {
+			BString status;
+			status.SetToFormat(B_TRANSLATE("Saved %s"), path.Path());
+			UpdateFtpStatus(status.String());
+		} else
+			FtpSave(path.Path(), name.String());
+	}
 
 #if 0
 	// save a small version, too
@@ -688,42 +771,36 @@ VideoConsumer::UpdateFtpStatus(const char* status)
 
 
 status_t
-VideoConsumer::LocalSave(char* filename, BBitmap* bitmap)
+VideoConsumer::LocalSave(const char* filename, BBitmap* bitmap)
 {
-	BFile* output;
-
 	UpdateFtpStatus(B_TRANSLATE("Capturing Image" B_UTF8_ELLIPSIS));
 
 	/* save a local copy of the image in the requested format */
-	output = new BFile();
-	if (output->SetTo(filename, B_READ_WRITE | B_CREATE_FILE | B_ERASE_FILE)
-		== B_NO_ERROR) {
-		BBitmapStream input(bitmap);
-		status_t err = BTranslatorRoster::Default()->Translate(&input, NULL,
-			NULL, output, fImageFormat);
-		if (err == B_OK) {
-			err = SetFileType(output, fTranslator, fImageFormat);
-			if (err != B_OK)
-				UpdateFtpStatus(
-					B_TRANSLATE("Error setting type of output file"));
-		}
-		else
-			UpdateFtpStatus(B_TRANSLATE("Error writing output file"));
-
-		input.DetachBitmap(&bitmap);
-		output->Unset();
-		delete output;
-
-		return B_OK;
+	BFile output;
+	if (output.SetTo(filename, B_READ_WRITE | B_CREATE_FILE | B_ERASE_FILE)
+			!= B_OK) {
+		UpdateFtpStatus(B_TRANSLATE("Error creating output file"));
+		return B_ERROR;
 	}
 
-	UpdateFtpStatus(B_TRANSLATE("Error creating output file"));
-	return B_ERROR;
+	BBitmapStream input(bitmap);
+	status_t err = BTranslatorRoster::Default()->Translate(&input, NULL,
+		NULL, &output, fImageFormat);
+	input.DetachBitmap(&bitmap);
+	if (err != B_OK) {
+		UpdateFtpStatus(B_TRANSLATE("Error writing output file"));
+		return err;
+	}
+
+	// the picture is there even without its type
+	if (SetFileType(&output, fTranslator, fImageFormat) != B_OK)
+		UpdateFtpStatus(B_TRANSLATE("Error setting type of output file"));
+	return B_OK;
 }
 
 
 status_t
-VideoConsumer::FtpSave(char* filename)
+VideoConsumer::FtpSave(const char* localPath, const char* remoteName)
 {
 	FileUploadClient* ftp;
 
@@ -755,7 +832,7 @@ VideoConsumer::FtpSave(char* filename)
 			// cd to the desired directory
 			UpdateFtpStatus(B_TRANSLATE("Upload" B_UTF8_ELLIPSIS));
 
-			if (ftp->PutFile((string)filename, (string)"temp")) {
+			if (ftp->PutFile((string)localPath, (string)"temp")) {
 				// send the file to the server
 
 				ftp->Chmod((string)"temp", (string)"644");
@@ -763,7 +840,7 @@ VideoConsumer::FtpSave(char* filename)
 
 				UpdateFtpStatus(B_TRANSLATE("Renaming" B_UTF8_ELLIPSIS));
 
-				if (ftp->MoveFile((string)"temp", (string)filename)) {
+				if (ftp->MoveFile((string)"temp", (string)remoteName)) {
 					// change to the desired name
 					uint32 time = real_time_clock();
 					char s[80];

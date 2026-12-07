@@ -54,6 +54,12 @@
 	// slots in the fragment packet's hash
 #define FRAGMENT_TIMEOUT		60000000LL
 	// discard fragment after 60 seconds
+#define MAX_FRAGMENT_PACKETS	512
+	// packets being reassembled at the same time
+#define MAX_FRAGMENT_MEMORY		(4 * 1024 * 1024)
+	// new fragments are dropped while this many bytes are queued
+#define FRAGMENT_OVERHEAD		256
+	// estimated memory used by a fragment besides its data
 
 
 typedef DoublyLinkedList<struct net_buffer,
@@ -83,16 +89,20 @@ public:
 										&& fBytesLeft == 0; }
 
 			const ipv4_packet_key& Key() const { return fKey; }
+			net_timer&			Timer() { return fTimer; }
 			FragmentPacket*&	HashTableLink() { return fNext; }
 
 	static	void				StaleTimer(struct net_timer* timer, void* data);
+	static	void				DeleteRemoved(FragmentPacket* packet);
 
 private:
 			FragmentPacket*		fNext;
 			struct ipv4_packet_key fKey;
 			uint32				fIndex;
 			bool				fReceivedLastFragment;
+			uint16				fLastFragmentEnd;
 			int32				fBytesLeft;
+			int32				fMemory;
 			FragmentList		fFragments;
 			net_timer			fTimer;
 };
@@ -210,6 +220,8 @@ static RawSocketList sRawSockets;
 static mutex sRawSocketsLock;
 static mutex sFragmentLock;
 static FragmentTable sFragmentHash;
+static int32 sFragmentMemory;
+	// bytes held by all fragment packets, see MAX_FRAGMENT_MEMORY
 static mutex sMulticastGroupsLock;
 
 typedef MultiHashTable<MulticastStateHash> MulticastState;
@@ -246,7 +258,9 @@ FragmentPacket::FragmentPacket(const ipv4_packet_key& key)
 	fKey(key),
 	fIndex(0),
 	fReceivedLastFragment(false),
-	fBytesLeft(IP_MAXPACKET)
+	fLastFragmentEnd(0),
+	fBytesLeft(IP_MAXPACKET),
+	fMemory(0)
 {
 	gStackModule->init_timer(&fTimer, FragmentPacket::StaleTimer, this);
 }
@@ -262,6 +276,8 @@ FragmentPacket::~FragmentPacket()
 	while ((buffer = fFragments.RemoveHead()) != NULL) {
 		gBufferModule->free(buffer);
 	}
+
+	atomic_add(&sFragmentMemory, -fMemory);
 }
 
 
@@ -269,11 +285,23 @@ status_t
 FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 	bool lastFragment)
 {
-	// restart the timer
-	gStackModule->set_timer(&fTimer, FRAGMENT_TIMEOUT);
+	// The timer is started once when the packet is created; it is not
+	// restarted here, so that a trickle of fragments cannot keep a packet
+	// alive forever.
 
 	if (start >= end) {
 		// invalid fragment
+		return B_BAD_DATA;
+	}
+
+	// No data may lie beyond the end of the last fragment, and there can
+	// only be one last fragment
+	if (fReceivedLastFragment) {
+		if (end > fLastFragmentEnd
+			|| (lastFragment && end != fLastFragmentEnd))
+			return B_BAD_DATA;
+	} else if (lastFragment && !fFragments.IsEmpty()
+		&& fFragments.Last()->fragment.end > end) {
 		return B_BAD_DATA;
 	}
 
@@ -299,6 +327,14 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 		gBufferModule->free(buffer);
 		return B_OK;
 	}
+
+	// Limit the memory all incomplete packets may use together
+	int32 memory = (int32)buffer->size + FRAGMENT_OVERHEAD;
+	if (atomic_add(&sFragmentMemory, memory) + memory > MAX_FRAGMENT_MEMORY) {
+		atomic_add(&sFragmentMemory, -memory);
+		return ENOBUFS;
+	}
+	fMemory += memory;
 
 	fIndex = buffer->index;
 		// adopt the buffer's device index
@@ -333,6 +369,8 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 		TRACE("    merge previous: %s", strerror(status));
 		if (status != B_OK) {
 			fFragments.InsertBefore(next, previous);
+			fMemory -= memory;
+			atomic_add(&sFragmentMemory, -memory);
 			return status;
 		}
 
@@ -343,6 +381,7 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 
 		if (lastFragment && !fReceivedLastFragment) {
 			fReceivedLastFragment = true;
+			fLastFragmentEnd = end;
 			fBytesLeft -= IP_MAXPACKET - end;
 		}
 
@@ -361,6 +400,8 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 		if (status != B_OK) {
 			// Insert "next" at its previous position
 			fFragments.InsertBefore(afterNext, next);
+			fMemory -= memory;
+			atomic_add(&sFragmentMemory, -memory);
 			return status;
 		}
 
@@ -371,6 +412,7 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 
 		if (lastFragment && !fReceivedLastFragment) {
 			fReceivedLastFragment = true;
+			fLastFragmentEnd = end;
 			fBytesLeft -= IP_MAXPACKET - end;
 		}
 
@@ -392,6 +434,7 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 
 	if (lastFragment && !fReceivedLastFragment) {
 		fReceivedLastFragment = true;
+		fLastFragmentEnd = end;
 		fBytesLeft -= IP_MAXPACKET - end;
 	}
 
@@ -418,11 +461,25 @@ FragmentPacket::Reassemble(net_buffer* to)
 			status_t status;
 			if (to == fragment) {
 				status = gBufferModule->merge(fragment, buffer, false);
-				buffer = fragment;
+				if (status == B_OK)
+					buffer = fragment;
 			} else
 				status = gBufferModule->merge(buffer, fragment, true);
-			if (status != B_OK)
+
+			if (status != B_OK) {
+				// merge() frees neither buffer on failure. Put the ones we
+				// took back on the list, so that deleting the packet frees
+				// them, except for "to", which the caller frees. If "to"
+				// has not been taken yet, take it off the list for the
+				// same reason.
+				if (buffer != to)
+					fFragments.Add(buffer);
+				if (fragment != to)
+					fFragments.Add(fragment);
+				if (buffer != to && fragment != to)
+					fFragments.Remove(to);
 				return status;
+			}
 		} else
 			buffer = fragment;
 	}
@@ -452,6 +509,21 @@ FragmentPacket::StaleTimer(struct net_timer* timer, void* data)
 		sDomain->module->error_reply(NULL, packet->fFragments.First(),
 			B_NET_ERROR_REASSEMBLY_TIME_EXCEEDED, NULL);
 	}
+
+	delete packet;
+}
+
+
+/*!	Deletes a \a packet that the caller removed from sFragmentHash, holding
+	sFragmentLock. If the packet's timer hook already runs, it waits for that
+	lock, and it deletes the packet itself.
+*/
+/*static*/ void
+FragmentPacket::DeleteRemoved(FragmentPacket* packet)
+{
+	gStackModule->cancel_timer(&packet->fTimer);
+	if (gStackModule->is_timer_running(&packet->fTimer))
+		return;
 
 	delete packet;
 }
@@ -542,6 +614,20 @@ reassemble_fragments(const ipv4_header &header, net_buffer** _buffer)
 	net_buffer* buffer = *_buffer;
 	status_t status;
 
+	uint16 fragmentOffset = header.FragmentOffset();
+	// Computed in 32 bits: in 16 bits, start + length wraps for an offset
+	// near the end of the 64 KiB range. Checked before a packet is created,
+	// as a new packet only gets its timeout with its first fragment.
+	uint32 start = (uint32)(fragmentOffset & IP_FRAGMENT_OFFSET_MASK) << 3;
+	uint32 headerLength = header.HeaderLength();
+	uint32 totalLength = header.TotalLength();
+	if (totalLength < headerLength)
+		return B_BAD_DATA;
+	uint32 end = start + (totalLength - headerLength);
+	if (start >= end || end > IP_MAXPACKET)
+		return B_BAD_DATA;
+	bool lastFragment = (fragmentOffset & IP_MORE_FRAGMENTS) == 0;
+
 	struct ipv4_packet_key key;
 	key.source = (in_addr_t)header.source;
 	key.destination = (in_addr_t)header.destination;
@@ -553,6 +639,9 @@ reassemble_fragments(const ipv4_header &header, net_buffer** _buffer)
 
 	FragmentPacket* packet = sFragmentHash.Lookup(key);
 	if (packet == NULL) {
+		if (sFragmentHash.CountElements() >= MAX_FRAGMENT_PACKETS)
+			return B_NO_MEMORY;
+
 		// New fragment packet
 		packet = new (std::nothrow) FragmentPacket(key);
 		if (packet == NULL)
@@ -564,21 +653,20 @@ reassemble_fragments(const ipv4_header &header, net_buffer** _buffer)
 			delete packet;
 			return status;
 		}
+
+		// the packet is discarded if it is not complete in time
+		gStackModule->set_timer(&packet->Timer(), FRAGMENT_TIMEOUT);
 	}
 
-	uint16 fragmentOffset = header.FragmentOffset();
-	uint16 start = (fragmentOffset & IP_FRAGMENT_OFFSET_MASK) << 3;
-	uint16 end = start + header.TotalLength() - header.HeaderLength();
-	bool lastFragment = (fragmentOffset & IP_MORE_FRAGMENTS) == 0;
-
 	TRACE("   Received IPv4 %sfragment of size %d, offset %d.",
-		lastFragment ? "last ": "", end - start, start);
+		lastFragment ? "last ": "", (int)(end - start), (int)start);
 
 	// Remove header unless this is the first fragment
 	if (start != 0)
 		gBufferModule->remove_header(buffer, header.HeaderLength());
 
-	status = packet->AddFragment(start, end, buffer, lastFragment);
+	status = packet->AddFragment((uint16)start, (uint16)end, buffer,
+		lastFragment);
 	if (status != B_OK)
 		return status;
 
@@ -588,7 +676,7 @@ reassemble_fragments(const ipv4_header &header, net_buffer** _buffer)
 			// anymore
 
 		status = packet->Reassemble(buffer);
-		delete packet;
+		FragmentPacket::DeleteRemoved(packet);
 
 		// _buffer does not change
 		return status;
@@ -910,6 +998,28 @@ IPv4Multicast::LeaveGroup(IPv4GroupInterface* state)
 }
 
 
+net_interface*
+IPv4Multicast::AcquireInterface(net_interface* interface)
+{
+	net_interface* acquired = sDatalinkModule->get_interface(sDomain,
+		interface->index);
+	if (acquired != interface) {
+		// the interface is going away, or the index has been reused
+		sDatalinkModule->put_interface(acquired);
+		return NULL;
+	}
+
+	return acquired;
+}
+
+
+void
+IPv4Multicast::ReleaseInterface(net_interface* interface)
+{
+	sDatalinkModule->put_interface(interface);
+}
+
+
 static status_t
 ipv4_delta_group(IPv4GroupInterface* group, int option,
 	net_interface* interface, const in_addr* sourceAddr)
@@ -994,17 +1104,28 @@ generic_to_ipv4(int option)
 }
 
 
+/*!	Returns the interface the route to the given multicast group uses.
+	The caller gets a reference to the interface, and must release it with
+	put_interface().
+*/
 static net_interface*
 get_multicast_interface(ipv4_protocol* protocol, const in_addr* address)
 {
-	// TODO: this is broken and leaks references
 	sockaddr_in groupAddr;
 	net_route* route = sDatalinkModule->get_route(sDomain,
 		fill_sockaddr_in(&groupAddr, address ? address->s_addr : INADDR_ANY));
 	if (route == NULL)
 		return NULL;
 
-	return route->interface_address->interface;
+	net_interface* interface = NULL;
+	if (route->interface_address != NULL
+		&& route->interface_address->interface != NULL) {
+		interface = sDatalinkModule->get_interface(sDomain,
+			route->interface_address->interface->index);
+	}
+
+	sDatalinkModule->put_route(sDomain, route);
+	return interface;
 }
 
 
@@ -1025,8 +1146,10 @@ ipv4_delta_membership(ipv4_protocol* protocol, int option,
 	if (interface == NULL)
 		return B_DEVICE_NOT_FOUND;
 
-	return ipv4_delta_membership(protocol, option, interface,
+	status_t status = ipv4_delta_membership(protocol, option, interface,
 		groupAddr, sourceAddr);
+	sDatalinkModule->put_interface(interface);
+	return status;
 }
 
 
@@ -1041,7 +1164,6 @@ ipv4_generic_delta_membership(ipv4_protocol* protocol, int option,
 
 	const in_addr* groupAddr = &((const sockaddr_in*)_groupAddr)->sin_addr;
 
-	// TODO: this is broken and leaks references
 	net_interface* interface;
 	if (index == 0)
 		interface = get_multicast_interface(protocol, groupAddr);
@@ -1055,8 +1177,10 @@ ipv4_generic_delta_membership(ipv4_protocol* protocol, int option,
 	if (_sourceAddr != NULL)
 		sourceAddr = &((const sockaddr_in*)_sourceAddr)->sin_addr;
 
-	return ipv4_delta_membership(protocol, generic_to_ipv4(option), interface,
-		groupAddr, sourceAddr);
+	status_t status = ipv4_delta_membership(protocol,
+		generic_to_ipv4(option), interface, groupAddr, sourceAddr);
+	sDatalinkModule->put_interface(interface);
+	return status;
 }
 
 
@@ -1675,7 +1799,9 @@ ipv4_send_data(net_protocol* _protocol, net_buffer* buffer)
 		if (route == NULL)
 			return ENETUNREACH;
 
-		return sDatalinkModule->send_routed_data(route, buffer);
+		status_t status = sDatalinkModule->send_routed_data(route, buffer);
+		sDatalinkModule->put_route(sDomain, route);
+		return status;
 	}
 
 	return sDatalinkModule->send_data(protocol, sDomain, buffer);
@@ -1765,7 +1891,8 @@ ipv4_receive_data(net_buffer* buffer)
 	uint16 packetLength = header.TotalLength();
 	headerLength = header.HeaderLength();
 	if (packetLength > buffer->size
-		|| headerLength < sizeof(ipv4_header))
+		|| headerLength < sizeof(ipv4_header)
+		|| packetLength < headerLength)
 		return B_BAD_DATA;
 
 	if ((buffer->buffer_flags & NET_BUFFER_L3_CHECKSUM_VALID) == 0) {

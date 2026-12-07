@@ -1199,9 +1199,11 @@ Desktop::SetWorkspace(int32 index, bool moveFocusWindow)
 status_t
 Desktop::SetWorkspacesLayout(int32 newColumns, int32 newRows)
 {
-	int32 newCount = newColumns * newRows;
-	if (newCount < 1 || newCount > kMaxWorkspaces)
+	// Check each factor, so the product can't wrap around.
+	if (newColumns < 1 || newRows < 1 || newColumns > kMaxWorkspaces
+		|| newRows > kMaxWorkspaces || newColumns * newRows > kMaxWorkspaces)
 		return B_BAD_VALUE;
+	int32 newCount = newColumns * newRows;
 
 	if (!LockAllWindows())
 		return B_ERROR;

@@ -16,6 +16,7 @@
 
 #include <netinet/in.h>
 
+#include <new>
 #include <utility>
 
 
@@ -27,6 +28,10 @@ struct net_protocol;
 template<typename Addressing> class MulticastFilter;
 template<typename Addressing> class MulticastGroupInterface;
 
+// Limits on what a single socket may allocate
+static const int32 kMaxMulticastGroupsPerSocket = 20;
+static const int32 kMaxMulticastSourcesPerGroup = 64;
+
 // TODO move this elsewhere...
 struct IPv4Multicast {
 	typedef struct in_addr AddressType;
@@ -35,6 +40,10 @@ struct IPv4Multicast {
 
 	static status_t JoinGroup(GroupInterface *);
 	static status_t LeaveGroup(GroupInterface *);
+
+	// Returns a new reference to the given interface, or NULL
+	static net_interface *AcquireInterface(net_interface *interface);
+	static void ReleaseInterface(net_interface *interface);
 
 	static const in_addr &AddressFromSockAddr(const sockaddr *sockaddr)
 		{ return ((const sockaddr_in *)sockaddr)->sin_addr; }
@@ -61,12 +70,13 @@ public:
 		if (Has(address))
 			return B_OK;
 
-		ContainedAddress *container = new ContainedAddress();
+		ContainedAddress *container = new(std::nothrow) ContainedAddress();
 		if (container == NULL)
 			return B_NO_MEMORY;
 
 		container->address = address;
 		fAddresses.Add(container);
+		fCount++;
 
 		return B_OK;
 	}
@@ -79,6 +89,7 @@ public:
 
 		fAddresses.Remove(container);
 		delete container;
+		fCount--;
 	}
 
 	bool Has(const AddressType &address) const
@@ -87,6 +98,7 @@ public:
 	}
 
 	bool IsEmpty() const { return fAddresses.IsEmpty(); }
+	int Count() const { return fCount; }
 
 	void Clear()
 	{
@@ -157,6 +169,8 @@ public:
 	bool IsEmpty() const;
 	void Clear();
 
+	void SetJoined() { fJoined = true; }
+
 	FilterMode Mode() const { return fFilterMode; }
 	const AddressSet &Sources() const { return fAddresses; }
 
@@ -189,6 +203,7 @@ private:
 	AddressType fMulticastAddress;
 	net_interface *fInterface;
 	FilterMode fFilterMode;
+	bool fJoined;
 	AddressSet fAddresses;
 	MulticastGroupInterface* fLink;
 	MulticastGroupInterface* fMulticastGroupsLink;

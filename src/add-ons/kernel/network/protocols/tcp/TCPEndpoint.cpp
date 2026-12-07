@@ -1470,7 +1470,9 @@ TCPEndpoint::_UpdateReceiveBuffer()
 
 	// Round to the window shift and max segment size.
 	uint32 newWindowShifted = newWindowSize >> fReceiveWindowShift;
-	const uint32 maxSegmentShifted = fReceiveMaxSegmentSize >> fReceiveWindowShift;
+	// (a large window shift can make the shifted segment size 0)
+	const uint32 maxSegmentShifted
+		= max_c(fReceiveMaxSegmentSize >> fReceiveWindowShift, 1);
 	newWindowShifted = (newWindowShifted / maxSegmentShifted) * maxSegmentShifted;
 	newWindowSize = newWindowShifted << fReceiveWindowShift;
 
@@ -1620,7 +1622,6 @@ TCPEndpoint::_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 	// Reset local address, so we don't end up with an invalid address in case of failure
 	(*LocalAddress())->sa_len = 0;
 
-	// TODO: proper error handling!
 	if (ProtocolSocket::Open() != B_OK) {
 		T(Error(this, "opening failed", __LINE__));
 		return DROP;
@@ -1633,10 +1634,14 @@ TCPEndpoint::_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 
 	if (fManager->BindChild(this, buffer->destination) != B_OK) {
 		T(Error(this, "binding failed", __LINE__));
+		fState = CLOSED;
+		T(State(this));
 		return DROP;
 	}
 	if (_PrepareSendPath(buffer->source) != B_OK) {
 		T(Error(this, "prepare send faild", __LINE__));
+		fState = CLOSED;
+		T(State(this));
 		return DROP;
 	}
 
@@ -1694,8 +1699,12 @@ TCPEndpoint::_ListenReceive(tcp_segment_header& segment, net_buffer* buffer)
 		return DROP;
 	}
 
-	return ((TCPEndpoint *)newSocket->first_protocol)->_Spawn(this,
-		segment, buffer);
+	TCPEndpoint* child = (TCPEndpoint*)newSocket->first_protocol;
+	int32 action = child->_Spawn(this, segment, buffer);
+	// Defer set_aborted() until the child lock is released.
+	if (child->State() == CLOSED)
+		gSocketModule->set_aborted(newSocket);
+	return action;
 }
 
 
