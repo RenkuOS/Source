@@ -2356,6 +2356,12 @@ EHCI::FinishTransfers()
 					transfer->transfer->AdvanceByFragment(actualLength);
 					if (transfer->transfer->FragmentLength() > 0) {
 						FreeDescriptorChain(transfer->data_descriptor);
+						// Should filling in the next fragment fail, the queue
+						// head must not point to the chain just freed: it is
+						// freed with the queue head.
+						transfer->queue_head->element_log
+							= transfer->queue_head->stray_log;
+						transfer->data_descriptor = NULL;
 						status_t result = FillQueueWithData(
 							transfer->transfer,
 							transfer->queue_head,
@@ -2711,7 +2717,11 @@ EHCI::FreeQueueHead(ehci_qh *queueHead)
 	if (!queueHead)
 		return;
 
-	FreeDescriptorChain(queueHead->element_log);
+	// Until a transfer is filled in, and when filling it in failed, the
+	// element is the stray descriptor itself: freeing it as a chain too would
+	// free it twice.
+	if (queueHead->element_log != queueHead->stray_log)
+		FreeDescriptorChain(queueHead->element_log);
 	FreeDescriptor(queueHead->stray_log);
 	fStack->FreeChunk(queueHead, (phys_addr_t)queueHead->this_phy,
 		sizeof(ehci_qh));
@@ -2863,6 +2873,7 @@ EHCI::FillQueueWithRequest(Transfer *transfer, ehci_qh *queueHead,
 			if (prepareKernelAccess) {
 				result = transfer->PrepareKernelAccess();
 				if (result != B_OK) {
+					FreeDescriptorChain(dataDescriptor);
 					FreeDescriptor(setupDescriptor);
 					FreeDescriptor(statusDescriptor);
 					return result;
