@@ -1310,7 +1310,10 @@ XHCI::SubmitControlRequest(Transfer *transfer)
 status_t
 XHCI::SubmitNormalRequest(Transfer *transfer)
 {
-	TRACE("SubmitNormalRequest() length %" B_PRIuSIZE "\n", transfer->FragmentLength());
+	// FragmentLength() walks every vector; the fragment does not change
+	// while the TD is built, so read it once.
+	const generic_size_t fragmentLength = transfer->FragmentLength();
+	TRACE("SubmitNormalRequest() length %" B_PRIuSIZE "\n", fragmentLength);
 
 	Pipe *pipe = transfer->TransferPipe();
 	usb_isochronous_data *isochronousData = transfer->IsochronousData();
@@ -1354,7 +1357,7 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 			totalLength += packetLength;
 			trbSize = max_c(trbSize, packetLength);
 		}
-		if (totalLength != transfer->FragmentLength())
+		if (totalLength != fragmentLength)
 			return B_BAD_VALUE;
 	}
 
@@ -1363,7 +1366,7 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 	if (isochronousData != NULL)
 		trbCount = isochronousData->packet_count;
 	else
-		trbCount = (transfer->FragmentLength() + trbSize - 1) / trbSize;
+		trbCount = (fragmentLength + trbSize - 1) / trbSize;
 
 	generic_io_vec* transferVec = transfer->Vector();
 	generic_size_t transferVecOffset = 0;
@@ -1375,7 +1378,7 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 		// it; FinishTransfers() submits the rest). Vectors already consumed
 		// by AdvanceByFragment() are left with length 0 and must be skipped.
 		// Count exactly the TRBs the loop below will build.
-		generic_size_t left = transfer->FragmentLength();
+		generic_size_t left = fragmentLength;
 		for (size_t i = 0; i < transfer->VectorCount() && left > 0; i++) {
 			// There's an XHCI context parameter to indicate if the controller is
 			// 64-bit capable, but for consistency we require 32-bit DMA.
@@ -1386,7 +1389,7 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 			while (offset < transferVec[i].length && left > 0) {
 				generic_size_t length = xhci_physical_trb_length(
 					transferVec[i].base + offset,
-					transfer->FragmentLength() - left,
+					fragmentLength - left,
 					transferVec[i].length - offset, left,
 					endpoint->max_burst_payload);
 				offset += length;
@@ -1406,7 +1409,7 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 	// each packet's TRB into it at its cumulative offset.
 	xhci_td* td;
 	if (isochronousData != NULL)
-		td = CreateDescriptor(trbCount, 1, transfer->FragmentLength());
+		td = CreateDescriptor(trbCount, 1, fragmentLength);
 	else
 		td = CreateDescriptor(trbCount, trbCount, trbSize);
 	if (td == NULL)
@@ -1414,7 +1417,7 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 
 	// Normal Stage
 	const size_t maxPacketSize = pipe->MaxPacketSize();
-	size_t remaining = transfer->FragmentLength();
+	size_t remaining = fragmentLength;
 	size_t isochronousOffset = 0;
 	for (int32 i = 0; i < trbCount; i++) {
 		phys_addr_t address;
@@ -1433,7 +1436,7 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 				transferVec++;
 			address = transferVec->base + transferVecOffset;
 			trbLength = xhci_physical_trb_length(address,
-				transfer->FragmentLength() - remaining,
+				fragmentLength - remaining,
 				transferVec->length - transferVecOffset, remaining,
 				endpoint->max_burst_payload);
 
