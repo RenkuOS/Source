@@ -627,15 +627,31 @@ EcGpeQueryHandlerSub(struct acpi_ec_cookie *sc)
 }
 
 
+// How many queries EcGpeQueryHandler() runs before it lets the other work
+// on the ACPI task queue run.
+static const int32 kMaxQueriesPerRun = 16;
+
+
 static void
 EcGpeQueryHandler(void* context)
 {
 	struct acpi_ec_cookie* sc = (struct acpi_ec_cookie*)context;
 	int32 pending;
+	int32 queries = 0;
 
 	ASSERT(context != NULL);
 
 	do {
+		// An EC that raises events without pause would keep us here and
+		// starve the GPE methods queued behind us. Continue from a fresh
+		// queue entry instead; the pending count stays above zero, so
+		// EcGpeHandler() does not queue another one meanwhile.
+		if (++queries > kMaxQueriesPerRun
+			&& AcpiOsExecute(OSL_GPE_HANDLER, EcGpeQueryHandler, context)
+				== AE_OK) {
+			return;
+		}
+
 		// Read the current pending count
 		pending = atomic_get(&sc->ec_sci_pending);
 
@@ -645,7 +661,9 @@ EcGpeQueryHandler(void* context)
 		// Try to reset the pending count to zero. If this fails we
 		// know another GPE event has occurred while handling the
 		// current GPE event and need to loop.
-	} while (atomic_test_and_set(&sc->ec_sci_pending, 0, pending));
+		// atomic_test_and_set() returns the previous value, so the reset
+		// succeeded only if that value is the one we read above.
+	} while (atomic_test_and_set(&sc->ec_sci_pending, 0, pending) != pending);
 }
 
 
@@ -675,7 +693,8 @@ EcGpeHandler(acpi_handle gpeDevice, uint32 gpeNumber, void* context)
 		acpi_status status = AcpiOsExecute(OSL_GPE_HANDLER, EcGpeQueryHandler,
 			context);
 		if (status != AE_OK) {
-			dprintf("EcGpeHandler: queuing GPE query handler failed\n");
+			// AcpiOsExecute() reports a full queue; the next SCI retries.
+			TRACE("queuing GPE query handler failed\n");
 			atomic_add(&sc->ec_sci_pending, -1);
 		}
 	}
