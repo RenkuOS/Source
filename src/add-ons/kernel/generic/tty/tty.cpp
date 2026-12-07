@@ -773,8 +773,8 @@ reset_termios(struct termios& termios)
 	termios.c_cc[VEOF] = CTRL('D');
 	termios.c_cc[VEOL] = '\0';
 	termios.c_cc[VEOL2] = '\0';
-	termios.c_cc[VSTART] = CTRL('S');
-	termios.c_cc[VSTOP] = CTRL('Q');
+	termios.c_cc[VSTART] = CTRL('Q');
+	termios.c_cc[VSTOP] = CTRL('S');
 	termios.c_cc[VSUSP] = CTRL('Z');
 }
 
@@ -1930,18 +1930,41 @@ tty_control(tty_cookie* cookie, uint32 op, void* buffer, size_t length)
 
 		case TIOCSBRK:
 		case TIOCCBRK:
+		{
+			bool set = op == TIOCSBRK;
+			if (tty->service_func(tty, TTYSETBREAK, &set, sizeof(set)))
+				return B_OK;
+
+			return B_ERROR;
+		}
+
 		case TCSBRK:
 		{
-			bool set;
-			if (op == TIOCSBRK)
-				set = true;
-			else if (op == TIOCCBRK)
-				set = false;
-			else {
-				int value = (int)(uintptr_t)buffer;
-				set = value != 0;
+			// A non-zero argument means tcdrain(), zero tcsendbreak() (see
+			// libroot's termios.c).
+			if ((int)(uintptr_t)buffer != 0) {
+				// Wait until the output has been transmitted. On a pty,
+				// written data is handed to the other side as it is written,
+				// so there is nothing to wait for (as on Linux).
+				// TODO: On a serial port, wait until the driver has taken the
+				// queued output (it reads it in its interrupt handler) and
+				// its transmitter is empty. TTYOSYNC cannot be used for the
+				// latter as it is: its result does not tell "not empty" from
+				// "not supported".
+				return B_OK;
 			}
 
+			// Send a break: hold the line in break state for 0.25 s, as
+			// POSIX suggests (and Linux does) for a duration of 0.
+			bool set = true;
+			if (!tty->service_func(tty, TTYSETBREAK, &set, sizeof(set)))
+				return B_ERROR;
+
+			locker.Unlock();
+			snooze(250000);
+			locker.Lock();
+
+			set = false;
 			if (tty->service_func(tty, TTYSETBREAK, &set, sizeof(set)))
 				return B_OK;
 
