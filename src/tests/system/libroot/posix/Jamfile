@@ -12,6 +12,7 @@ TARGET_WARNING_C++FLAGS_$(TARGET_PACKAGING_ARCH)
 SimpleTest abort_test : abort_test.cpp ;
 SimpleTest SyslogTest : SyslogTest.cpp ;
 SimpleTest brk_test : brk_test.c ;
+SimpleTest brk_foreign_area_test : brk_foreign_area_test.c ;
 SimpleTest calloc_test : calloc_test.c ;
 SimpleTest <test>chmod : chmod.cpp ;
 SimpleTest clearenv : clearenv.cpp ;
