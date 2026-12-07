@@ -66,6 +66,13 @@ CaptureRateAt(int32 i)
 
 
 const char*
+PhotoSizeAt(int32 i)
+{
+	return (i >= 0 && i < kPhotoSizesCount) ? kPhotoSizes[i].name : NULL;
+}
+
+
+const char*
 UploadClientAt(int32 i)
 {
 	return (i >= 0 && i < kUploadClientsCount) ? kUploadClients[i] : NULL;
@@ -103,6 +110,12 @@ CodyCam::CodyCam()
 	kCaptureRates[index++].name = B_TRANSLATE("Every 8 hours");
 	kCaptureRates[index++].name = B_TRANSLATE("Every 24 hours");
 	kCaptureRates[index++].name = B_TRANSLATE("Never");
+
+	index = 0;
+	kPhotoSizes[index++].name = B_TRANSLATE("Like the camera");
+	kPhotoSizes[index++].name = B_TRANSLATE("1280 pixels wide");
+	kPhotoSizes[index++].name = B_TRANSLATE("640 pixels wide");
+	kPhotoSizes[index++].name = B_TRANSLATE("320 pixels wide");
 
 	index = 0;
 	kUploadClients[index++] = B_TRANSLATE("FTP");
@@ -617,6 +630,7 @@ VideoWindow::VideoWindow(const char* title, window_type type,
 	fFtpInfo.translator = 0;
 	fFtpInfo.passiveFtp = true;
 	fFtpInfo.uploadClient = 0;
+	fFtpInfo.photoWidth = 0;
 	strcpy(fFtpInfo.fileNameText, "filename");
 	strcpy(fFtpInfo.serverText, "server");
 	strcpy(fFtpInfo.loginText, "login");
@@ -775,6 +789,10 @@ VideoWindow::MessageReceived(BMessage* message)
 		case msg_translate:
 			message->FindInt32("be:type", (int32*)&(fFtpInfo.imageFormat));
 			message->FindInt32("be:translator", &(fFtpInfo.translator));
+			break;
+
+		case msg_photo_size:
+			message->FindInt32("width", &fFtpInfo.photoWidth);
 			break;
 
 		case msg_upl_client:
@@ -939,6 +957,22 @@ VideoWindow::_BuildCaptureControls()
 	fCaptureRateSelector = new BMenuField("Rate", B_TRANSLATE("Rate:"),
 		fCaptureRateMenu);
 
+	// the size of the pictures, which the camera's one is scaled down to
+	fPhotoSizeMenu = new BPopUpMenu(B_TRANSLATE("Picture Size Menu"));
+	for (int32 i = 0; i < kPhotoSizesCount; i++) {
+		BMessage* itemMessage = new BMessage(msg_photo_size);
+		itemMessage->AddInt32("width", kPhotoSizes[i].width);
+		fPhotoSizeMenu->AddItem(new BMenuItem(kPhotoSizes[i].name,
+			itemMessage));
+	}
+	fPhotoSizeMenu->SetTargetForItems(this);
+	BMenuItem* photoSize = fPhotoSizeMenu->FindItem(fPhotoSizeSetting->Value());
+	if (photoSize == NULL)
+		photoSize = fPhotoSizeMenu->ItemAt(0);
+	photoSize->SetMarked(true);
+	fPhotoSizeSelector = new BMenuField("Size", B_TRANSLATE("Size:"),
+		fPhotoSizeMenu);
+
 	fCaptureNowButton = new BButton("Capture now",
 		B_TRANSLATE("Take picture now"), new BMessage(msg_capture_now));
 	fCaptureNowButton->SetTarget(this);
@@ -946,9 +980,10 @@ VideoWindow::_BuildCaptureControls()
 	BLayoutBuilder::Grid<>(controlsLayout)
 		.AddTextControl(fFileName, 0, 0)
 		.AddMenuField(fImageFormatSelector, 0, 1)
-		.AddMenuField(fCaptureRateSelector, 0, 2)
-		.Add(BSpaceLayoutItem::CreateGlue(), 0, 3, 2, 1)
-		.Add(fCaptureNowButton, 1, 4);
+		.AddMenuField(fPhotoSizeSelector, 0, 2)
+		.AddMenuField(fCaptureRateSelector, 0, 3)
+		.Add(BSpaceLayoutItem::CreateGlue(), 0, 4, 2, 1)
+		.Add(fCaptureNowButton, 1, 5);
 
 	// FTP setup box
 	BGridLayout* ftpLayout = new BGridLayout(B_USE_DEFAULT_SPACING,
@@ -1036,6 +1071,7 @@ VideoWindow::ApplyControls()
 	fFileName->Invoke();
 	PostMessage(fImageFormatMenu->FindMarked()->Message());
 	PostMessage(fCaptureRateMenu->FindMarked()->Message());
+	PostMessage(fPhotoSizeMenu->FindMarked()->Message());
 	PostMessage(fUploadClientMenu->FindMarked()->Message());
 	fServerName->Invoke();
 	fLoginId->Invoke();
@@ -1120,6 +1156,11 @@ VideoWindow::_SetUpSettings(const char* filename, const char* dirname)
 		B_TRANSLATE("capture rate expected"),
 		"unrecognized capture rate specified");
 
+	fPhotoSizeSetting = new EnumeratedStringValueSetting("PictureSize",
+		kPhotoSizes[0].name, &PhotoSizeAt,
+		B_TRANSLATE("picture size expected"),
+		"unrecognized picture size specified");
+
 	fUploadClientSetting = new EnumeratedStringValueSetting("UploadClient",
 		B_TRANSLATE("Local"), &UploadClientAt,
 		B_TRANSLATE("upload client name expected"),
@@ -1135,6 +1176,7 @@ VideoWindow::_SetUpSettings(const char* filename, const char* dirname)
 	fSettings->Add(fImageFormatSettings);
 	fSettings->Add(fCameraSetting);
 	fSettings->Add(fCaptureRateSetting);
+	fSettings->Add(fPhotoSizeSetting);
 	fSettings->Add(fUploadClientSetting);
 
 	fSettings->TryReadingSettings();
@@ -1177,6 +1219,7 @@ VideoWindow::_QuitSettings()
 	fFilenameSetting->ValueChanged(fFileName->Text());
 	fImageFormatSettings->ValueChanged(fImageFormatMenu->FindMarked()->Label());
 	fCaptureRateSetting->ValueChanged(fCaptureRateMenu->FindMarked()->Label());
+	fPhotoSizeSetting->ValueChanged(fPhotoSizeMenu->FindMarked()->Label());
 	fUploadClientSetting->ValueChanged(
 		fUploadClientMenu->FindMarked()->Label());
 

@@ -13,6 +13,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <new>
+
 #include <Application.h>
 #include <BitmapStream.h>
 #include <Buffer.h>
@@ -78,6 +80,7 @@ VideoConsumer::VideoConsumer(const char* name, BView* view,
 	fImageFormat(0),
 	fTranslator(0),
 	fUploadClient(0),
+	fPhotoWidth(0),
 	fPassiveFtp(true)
 {
 	FUNCTION("VideoConsumer::VideoConsumer\n");
@@ -226,6 +229,7 @@ VideoConsumer::HandleMessage(int32 message, const void* data, size_t size)
 			fTranslator = info->translator;
 			fPassiveFtp = info->passiveFtp;
 			fUploadClient = info->uploadClient;
+			fPhotoWidth = info->photoWidth;
 			strcpy(fFileNameText, info->fileNameText);
 			strcpy(fServerText, info->serverText);
 			strcpy(fLoginText, info->loginText);
@@ -711,6 +715,47 @@ picture_name(const char* fileName, bool manual)
 }
 
 
+/*!	A copy of \a source scaled down to \a width pixels, keeping its aspect
+	ratio, or NULL when it is not wider than that or \a width is 0.
+*/
+static BBitmap*
+scaled_picture(const BBitmap* source, int32 width)
+{
+	BRect bounds = source->Bounds();
+	int32 sourceWidth = bounds.IntegerWidth() + 1;
+	if (width <= 0 || width >= sourceWidth)
+		return NULL;
+
+	int32 height = (int32)((int64)(bounds.IntegerHeight() + 1) * width
+		/ sourceWidth);
+	if (height < 1)
+		height = 1;
+
+	BRect frame(0, 0, width - 1, height - 1);
+	BBitmap* bitmap = new(std::nothrow) BBitmap(frame, B_RGB32, true);
+	if (bitmap == NULL || bitmap->InitCheck() != B_OK) {
+		delete bitmap;
+		return NULL;
+	}
+
+	BView* view = new(std::nothrow) BView(frame, "scaler", B_FOLLOW_NONE,
+		B_WILL_DRAW);
+	if (view == NULL) {
+		delete bitmap;
+		return NULL;
+	}
+	bitmap->AddChild(view);
+	if (!bitmap->Lock()) {
+		delete bitmap;
+		return NULL;
+	}
+	view->DrawBitmap(source, bounds, frame, B_FILTER_BITMAP_BILINEAR);
+	view->Sync();
+	bitmap->Unlock();
+	return bitmap;
+}
+
+
 void
 VideoConsumer::FtpThread()
 {
@@ -729,7 +774,11 @@ VideoConsumer::FtpThread()
 		return;
 	}
 
-	if (LocalSave(path.Path(), fFtpBitmap) == B_OK) {
+	BBitmap* scaled = scaled_picture(fFtpBitmap, fPhotoWidth);
+	status_t saved = LocalSave(path.Path(),
+		scaled != NULL ? scaled : fFtpBitmap);
+	delete scaled;
+	if (saved == B_OK) {
 		if (fUploadClient == 2) {
 			BString status;
 			status.SetToFormat(B_TRANSLATE("Saved %s"), path.Path());

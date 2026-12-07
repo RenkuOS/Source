@@ -60,6 +60,7 @@ enum {
 	msg_retry		= 'rtry',
 	msg_camera		= 'came',
 	msg_resolution	= 'reso',
+	msg_photo_size	= 'psiz',
 	msg_media_prefs	= 'mprf'
 };
 
@@ -89,6 +90,23 @@ capture_rate kCaptureRates[] = {
 
 
 const int32 kCaptureRatesCount = sizeof(kCaptureRates) / sizeof(capture_rate);
+
+
+struct photo_size {
+	const char*	name;
+	int32		width;
+		// 0 for the size of the camera
+};
+
+photo_size kPhotoSizes[] = {
+	// NOTE: These are translated once the app catalog is loaded.
+	{"Like the camera", 0 },
+	{"1280 pixels wide", 1280 },
+	{"640 pixels wide", 640 },
+	{"320 pixels wide", 320 }
+};
+
+const int32 kPhotoSizesCount = sizeof(kPhotoSizes) / sizeof(photo_size);
 
 
 const char* kUploadClients[] = {
@@ -182,6 +200,8 @@ private:
 			BBox*			fCaptureSetupBox;
 			BMenu*			fCaptureRateMenu;
 			BMenuField*		fCaptureRateSelector;
+			BMenu*			fPhotoSizeMenu;
+			BMenuField*		fPhotoSizeSelector;
 			BMenu*			fImageFormatMenu;
 			BMenuField*		fImageFormatSelector;
 			BMenu*			fUploadClientMenu;
@@ -218,6 +238,7 @@ private:
 
 			EnumeratedStringValueSetting*	fUploadClientSetting;
 			EnumeratedStringValueSetting*	fCaptureRateSetting;
+			EnumeratedStringValueSetting*	fPhotoSizeSetting;
 };
 
 

@@ -23,6 +23,8 @@ typedef struct {
 	uint32		imageFormat;
 	int32		translator;
 	int32		uploadClient;
+	int32		photoWidth;
+		// the width pictures are scaled down to, or 0
 	bool		passiveFtp;
 	char		fileNameText[64];
 	char		serverText[64];
@@ -157,6 +159,7 @@ private:
 			uint32				fImageFormat;
 			int32				fTranslator;
 			int32				fUploadClient;
+			int32				fPhotoWidth;
 			bool				fPassiveFtp;
 			char				fFileNameText[64];
 			char				fServerText[64];
