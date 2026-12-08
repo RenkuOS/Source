@@ -584,8 +584,13 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 	}
 
 	// create finisher service thread
+	// At xHCI's priority: the threads waiting for transfers are woken from
+	// here. Below the real-time priorities the scheduler lowers the
+	// effective priority of a thread that blocks before its quantum ends,
+	// as this one does after each batch, until busy threads of a lower
+	// priority keep it from running for a whole quantum.
 	fFinishThread = spawn_kernel_thread(FinishThread, "ehci finish thread",
-		B_NORMAL_PRIORITY, (void *)this);
+		B_URGENT_PRIORITY, (void *)this);
 	resume_thread(fFinishThread);
 
 	// Create semaphore the isochronous finisher thread will wait for
