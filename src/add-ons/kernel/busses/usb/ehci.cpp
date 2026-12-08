@@ -619,7 +619,7 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 
 	// create cleanup service thread
 	fCleanupThread = spawn_kernel_thread(CleanupThread, "ehci cleanup thread",
-		B_NORMAL_PRIORITY, (void *)this);
+		B_URGENT_PRIORITY, (void *)this);
 	resume_thread(fCleanupThread);
 
 	// set up interrupts or interrupt polling now that the controller is ready
@@ -635,7 +635,7 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 		// create and run the polling thread
 		TRACE_ALWAYS("enabling ehci polling\n");
 		fInterruptPollThread = spawn_kernel_thread(InterruptPollThread,
-			"ehci interrupt poll thread", B_NORMAL_PRIORITY, (void *)this);
+			"ehci interrupt poll thread", B_URGENT_PRIORITY, (void *)this);
 		resume_thread(fInterruptPollThread);
 	} else {
 		// Find the right interrupt vector, using MSIs if available.
