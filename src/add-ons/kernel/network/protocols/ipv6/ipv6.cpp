@@ -1337,6 +1337,11 @@ ipv6_send_routed_data(net_protocol* _protocol, struct net_route* route,
 	if (IN6_IS_ADDR_MULTICAST(&destination.sin6_addr))
 		buffer->msg_flags |= MSG_MCAST;
 
+	// The payload length field does not count the IPv6 header itself
+	// (RFC 8200, section 3), so a packet may be 40 bytes larger than this.
+	if (buffer->size > IPV6_MAXPACKET)
+		return EMSGSIZE;
+
 	uint16 dataLength = buffer->size;
 
 	// Add IPv6 header
@@ -1344,9 +1349,6 @@ ipv6_send_routed_data(net_protocol* _protocol, struct net_route* route,
 	NetBufferPrepend<ip6_hdr> header(buffer);
 	if (header.Status() != B_OK)
 		return header.Status();
-
-	if (buffer->size > 0xffff)
-		return EMSGSIZE;
 
 	uint32 flowinfo = 0;
 		// TODO: fill in the flow id from somewhere
