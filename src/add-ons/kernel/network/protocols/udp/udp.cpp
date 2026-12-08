@@ -851,9 +851,13 @@ UdpEndpointManager::Deframe(net_buffer* buffer)
 	TRACE_EPM("  Deframe(): data from %s to %s", source.AsString(true).Data(),
 		destination.AsString(true).Data());
 
-	uint16 udpLength = ntohs(header.udp_length);
-	if (udpLength > buffer->size) {
-		TRACE_EPM("  Deframe(): buffer is too short, expected %hu.",
+	uint32 udpLength = ntohs(header.udp_length);
+	// A zero length field is only legal for IPv6 jumbograms (RFC 2675), and
+	// the IPv6 layer has no Jumbo Payload support, so every zero-length
+	// datagram that reaches here is malformed and is rejected by the
+	// length check below.
+	if (udpLength < sizeof(udp_header) || udpLength > buffer->size) {
+		TRACE_EPM("  Deframe(): buffer is too short, expected %" B_PRIu32 ".",
 			udpLength);
 		return B_MISMATCHED_VALUES;
 	}
