@@ -1,0 +1,301 @@
+/*
+ * Copyright 2026, Ian Dumych, idumych@gmail.com.
+ * SPDX-License-Identifier: MIT
+ */
+
+
+/*!	Checks that the kernel kills a team that takes all memory and keeps it.
+
+	A child allocates and touches memory until allocations fail, then holds
+	on to it and keeps asking. Without an OOM killer it never ends; with one
+	it is killed and this process, which holds little, lives on.
+
+	The child runs this program again through a path into the system
+	servers directory ("/boot/system/servers/../../.."), which must not
+	pass for a server. With "bitmaps" it takes the memory as BBitmaps,
+	which app_server keeps for it, so the killer must blame the client.
+	With "wired" it locks the memory in RAM: with swap, the memory figure
+	stays high while nothing can free pages, so the killer must notice the
+	threads that wait for pages. With "threads" 256 threads fault at once, so
+	many of the victim's threads need pages to die; after a minute this
+	process asks for memory too. With "areas" a small
+	team clones and deletes areas all the time while the killer counts, and
+	must survive. With "deskbar" Deskbar first loads oom_killer_test_deskbar,
+	which makes it the largest team (without swap): the killer must take the
+	hog instead.
+
+	Run it on a test machine only: it drives the whole system out of memory.
+*/
+
+
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <new>
+
+#include <Application.h>
+#include <Bitmap.h>
+#include <Deskbar.h>
+#include <Entry.h>
+#include <OS.h>
+#include <Path.h>
+
+
+static const size_t kChunk = 1024 * 1024;
+// Filling RAM and swap takes time.
+static const bigtime_t kTimeout = 300000000;
+
+
+static void
+hog_memory()
+{
+	const bigtime_t start = system_time();
+	size_t total = 0;
+	while (true) {
+		void* chunk = malloc(kChunk);
+		if (chunk == NULL) {
+			snooze(10000);
+			continue;
+		}
+		memset(chunk, 0xa5, kChunk);
+		total += kChunk;
+		if (total % (64 * kChunk) == 0)
+			printf("hog: %zu MiB at %d s\n", total / kChunk,
+				(int)((system_time() - start) / 1000000));
+	}
+}
+
+
+static void
+hog_bitmaps()
+{
+	BApplication app("application/x-vnd.Renku-oom_killer_test");
+	size_t total = 0;
+	while (true) {
+		// 4 MiB each, in memory app_server shares with us
+		BBitmap* bitmap = new(std::nothrow) BBitmap(BRect(0, 0, 1023, 1023),
+			B_RGBA32);
+		if (bitmap == NULL || bitmap->InitCheck() != B_OK) {
+			delete bitmap;
+			snooze(10000);
+			continue;
+		}
+		memset(bitmap->Bits(), 0xa5, bitmap->BitsLength());
+		total += bitmap->BitsLength();
+		if (total % (64 * kChunk) == 0)
+			printf("hog: %zu MiB of bitmaps\n", total / kChunk);
+	}
+}
+
+
+static void
+hog_wired()
+{
+	size_t total = 0;
+	while (true) {
+		void* address;
+		if (create_area("oom wired hog", &address, B_ANY_ADDRESS, kChunk,
+				B_FULL_LOCK, B_READ_AREA | B_WRITE_AREA) < 0) {
+			snooze(10000);
+			continue;
+		}
+		total += kChunk;
+		if (total % (64 * kChunk) == 0)
+			printf("hog: %zu MiB wired\n", total / kChunk);
+	}
+}
+
+
+static status_t
+hog_thread(void*)
+{
+	hog_memory();
+	return B_OK;
+}
+
+
+static void
+hog_threads()
+{
+	for (int i = 0; i < 255; i++)
+		resume_thread(spawn_thread(&hog_thread, "hog", B_NORMAL_PRIORITY, NULL));
+	hog_memory();
+}
+
+
+static status_t
+churn_areas(void*)
+{
+	while (true) {
+		void* address;
+		const area_id area = create_area("oom churn", &address, B_ANY_ADDRESS,
+			16 * B_PAGE_SIZE, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+		if (area < 0) {
+			snooze(1000);
+			continue;
+		}
+		memset(address, 1, 16 * B_PAGE_SIZE);
+		area_id clones[4];
+		for (int i = 0; i < 4; i++) {
+			void* cloneAddress;
+			clones[i] = clone_area("oom churn clone", &cloneAddress,
+				B_ANY_ADDRESS, B_READ_AREA, area);
+		}
+		for (int i = 0; i < 4; i++)
+			delete_area(clones[i]);
+		delete_area(area);
+	}
+	return B_OK;
+}
+
+
+int
+main(int argc, char** argv)
+{
+	if (argc == 3 && strcmp(argv[1], "--hog") == 0) {
+		// The hog is killed: what it printed must be out by then.
+		setvbuf(stdout, NULL, _IOLBF, 0);
+		if (strcmp(argv[2], "bitmaps") == 0)
+			hog_bitmaps();
+		if (strcmp(argv[2], "wired") == 0)
+			hog_wired();
+		if (strcmp(argv[2], "threads") == 0)
+			hog_threads();
+		hog_memory();
+	}
+
+	const char* mode = argc > 1 ? argv[1] : "memory";
+	if (strcmp(mode, "memory") != 0 && strcmp(mode, "bitmaps") != 0
+		&& strcmp(mode, "wired") != 0 && strcmp(mode, "threads") != 0
+		&& strcmp(mode, "areas") != 0 && strcmp(mode, "deskbar") != 0) {
+		fprintf(stderr, "usage: %s [memory|bitmaps|wired|threads|areas|"
+			"deskbar]\n", argv[0]);
+		return 2;
+	}
+
+	image_info info;
+	int32 cookie = 0;
+	while (get_next_image_info(B_CURRENT_TEAM, &cookie, &info) == B_OK
+		&& info.type != B_APP_IMAGE) {
+	}
+
+	if (strcmp(mode, "deskbar") == 0) {
+		BPath addOn(info.name);
+		addOn.GetParent(&addOn);
+		addOn.Append("oom_killer_test_deskbar");
+		entry_ref ref;
+		get_ref_for_path(addOn.Path(), &ref);
+		system_info before;
+		get_system_info(&before);
+		// Fails on purpose once the add-on has taken its memory.
+		BDeskbar().AddItem(&ref);
+		system_info after;
+		get_system_info(&after);
+		printf("deskbar: loaded %s, free memory %d -> %d MiB\n", addOn.Path(),
+			(int)(before.free_memory / kChunk),
+			(int)(after.free_memory / kChunk));
+	}
+
+	pid_t churn = -1;
+	if (strcmp(mode, "areas") == 0) {
+		churn = fork();
+		if (churn == 0) {
+			for (int i = 0; i < 3; i++) {
+				resume_thread(spawn_thread(&churn_areas, "churn",
+					B_NORMAL_PRIORITY, NULL));
+			}
+			churn_areas(NULL);
+		}
+	}
+	char fakeServerPath[B_PATH_NAME_LENGTH];
+	snprintf(fakeServerPath, sizeof(fakeServerPath),
+		"/boot/system/servers/../../..%s", info.name);
+
+	fflush(stdout);
+	pid_t child = fork();
+	if (child < 0) {
+		fprintf(stderr, "fork: %s\n", strerror(errno));
+		return 2;
+	}
+	if (child == 0) {
+		execl(fakeServerPath, fakeServerPath, "--hog", mode, (char*)NULL);
+		fprintf(stderr, "exec %s: %s\n", fakeServerPath, strerror(errno));
+		_exit(2);
+	}
+
+	const bigtime_t start = system_time();
+	int status = 0;
+	pid_t result;
+	void* asked[64];
+	int askedCount = 0;
+	while ((result = waitpid(child, &status, WNOHANG)) == 0
+		&& system_time() - start < kTimeout) {
+		snooze(100000);
+		// With swap, so many threads mostly wait for pages and the hog
+		// hardly grows: ask for memory ourselves after a while, as another
+		// program would, so that the killer has to act.
+		if (strcmp(mode, "threads") == 0 && askedCount < 64
+			&& system_time() - start > 60000000) {
+			asked[askedCount] = malloc(16 * kChunk);
+			if (asked[askedCount] != NULL)
+				memset(asked[askedCount++], 0, 16 * kChunk);
+		}
+	}
+	if (askedCount > 0)
+		printf("asked for %d MiB while the hog lived\n", askedCount * 16);
+	while (askedCount > 0)
+		free(asked[--askedCount]);
+
+	if (result == 0) {
+		// What the hog's threads wait for, to tell why it doesn't die.
+		char command[64];
+		snprintf(command, sizeof(command), "ps -a %d", (int)child);
+		fflush(stdout);
+		system(command);
+		kill(child, SIGKILL);
+		waitpid(child, &status, 0);
+		printf("FAIL: the %s hog was still alive after %d s\n", mode,
+			(int)(kTimeout / 1000000));
+		return 1;
+	}
+
+	if (!WIFSIGNALED(status)
+		|| (WTERMSIG(status) != SIGKILL && WTERMSIG(status) != SIGKILLTHR)) {
+		printf("FAIL: the %s hog ended with status %#x, not killed\n", mode,
+			status);
+		return 1;
+	}
+
+	// The memory must be usable again. What a server kept for the hog, like
+	// app_server its bitmaps, comes back once the server notices.
+	void* check = NULL;
+	for (int i = 0; i < 100 && check == NULL; i++) {
+		check = malloc(64 * kChunk);
+		if (check == NULL)
+			snooze(100000);
+	}
+	if (check == NULL) {
+		printf("FAIL: no memory after the %s hog was killed\n", mode);
+		return 1;
+	}
+	memset(check, 0, 64 * kChunk);
+	free(check);
+
+	if (churn > 0) {
+		if (waitpid(churn, &status, WNOHANG) != 0) {
+			printf("FAIL: the area churn team died (status %#x)\n", status);
+			return 1;
+		}
+		kill(churn, SIGKILL);
+		waitpid(churn, &status, 0);
+	}
+
+	printf("PASS: the %s hog was killed after %d s (signal %d)\n", mode,
+		(int)((system_time() - start) / 1000000), WTERMSIG(status));
+	return 0;
+}
