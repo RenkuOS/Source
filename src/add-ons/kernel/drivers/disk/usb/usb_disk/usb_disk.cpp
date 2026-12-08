@@ -113,6 +113,9 @@ status_t	usb_disk_synchronize(device_lun *lun, bool force);
 disk_device_s::disk_device_s()
 	:
 	notify(-1),
+	command_status(B_OK),
+	command_length(0),
+	command_done(false),
 	interruptLock(-1)
 {
 	recursive_lock_init(&io_lock, "usb_disk i/o lock");
@@ -265,6 +268,95 @@ usb_disk_transfer_data(disk_device *device, bool directionIn, const transfer_dat
 	}
 
 	return B_OK;
+}
+
+
+static void
+usb_disk_command_callback(void *cookie, status_t status, void *data,
+	size_t actualLength)
+{
+	disk_device *device = (disk_device *)cookie;
+	device->command_status = status;
+	device->command_length = actualLength;
+	device->command_done = true;
+	release_sem(device->notify);
+}
+
+
+/*!	Sends the command block wrapper and queues the incoming data stage right
+	behind it, then waits for both. They go through different pipes, so the
+	data stage does not need to know how the command stage ended to get its
+	data toggle; the device answers the IN tokens with NAKs until it has the
+	command. This saves a round through the finish and this thread for each
+	command, and the device can start sending as soon as it is ready.
+	The command's outcome is left in command_status and command_length, the
+	data stage's in status and actual_length.
+*/
+static status_t
+usb_disk_send_command_and_receive(disk_device *device,
+	usb_massbulk_command_block_wrapper *command, const transfer_data& data)
+{
+	device->command_done = false;
+	status_t result = gUSBModule->queue_bulk(device->bulk_out, command,
+		sizeof(usb_massbulk_command_block_wrapper), usb_disk_command_callback,
+		device);
+	if (result != B_OK) {
+		TRACE_ALWAYS("failed to queue command block: %s\n", strerror(result));
+		return result;
+	}
+
+	status_t queueResult;
+	if (data.physical) {
+		queueResult = gUSBModule->queue_bulk_v_physical(device->bulk_in,
+			data.phys_vecs, data.vec_count, usb_disk_callback, device);
+	} else {
+		queueResult = gUSBModule->queue_bulk_v(device->bulk_in,
+			data.vecs, data.vec_count, usb_disk_callback, device);
+	}
+	if (queueResult != B_OK) {
+		TRACE_ALWAYS("failed to queue data transfer: %s\n",
+			strerror(queueResult));
+	}
+	int32 pending = queueResult == B_OK ? 2 : 1;
+
+	mutex_unlock(&device->lock);
+	bool dataCanceled = false;
+	result = B_OK;
+	while (pending > 0) {
+		result = acquire_sem_etc(device->notify, 1, B_RELATIVE_TIMEOUT,
+			device->command_timeout);
+		if (result == B_INTERRUPTED)
+			continue;
+		if (result == B_TIMED_OUT) {
+			// Cancel what is still queued, and collect the semaphore its
+			// callback releases on cancel.
+			gUSBModule->cancel_queued_transfers(device->bulk_out);
+			gUSBModule->cancel_queued_transfers(device->bulk_in);
+			while (pending-- > 0)
+				acquire_sem_etc(device->notify, 1, B_RELATIVE_TIMEOUT, 0);
+			break;
+		}
+		if (result != B_OK)
+			break;
+
+		pending--;
+		if (pending > 0 && device->command_done
+			&& device->command_status != B_OK && !dataCanceled) {
+			// The device did not get the command: the data stage would only
+			// wait for the timeout.
+			gUSBModule->cancel_queued_transfers(device->bulk_in);
+			dataCanceled = true;
+		}
+	}
+	mutex_lock(&device->lock);
+
+	if (result != B_OK) {
+		TRACE_ALWAYS("acquire_sem failed while waiting for command and data: "
+			"%s\n", strerror(result));
+		return result;
+	}
+
+	return queueResult;
 }
 
 
@@ -470,8 +562,19 @@ usb_disk_operation_bulk(device_lun *lun, uint8 *operation, size_t operationLengt
 	memset(command.command_block, 0, sizeof(command.command_block));
 	memcpy(command.command_block, operation, operationLength);
 
-	status_t result = usb_disk_transfer_data(device, false, &command,
-		sizeof(usb_massbulk_command_block_wrapper));
+	// Incoming data is queued together with the command, see
+	// usb_disk_send_command_and_receive(). Outgoing data shares the pipe with
+	// the command and waits for it.
+	const bool dataWithCommand = directionIn && data.vec_count != 0;
+	status_t result;
+	if (dataWithCommand)
+		result = usb_disk_send_command_and_receive(device, &command, data);
+	else {
+		result = usb_disk_transfer_data(device, false, &command,
+			sizeof(usb_massbulk_command_block_wrapper));
+		device->command_status = device->status;
+		device->command_length = device->actual_length;
+	}
 	if (result != B_OK) {
 		// The device may have taken the command block anyway; without a
 		// reset it then answers the next one with a stall.
@@ -479,11 +582,11 @@ usb_disk_operation_bulk(device_lun *lun, uint8 *operation, size_t operationLengt
 		return result;
 	}
 
-	if (device->status != B_OK ||
-		device->actual_length != sizeof(usb_massbulk_command_block_wrapper)) {
+	if (device->command_status != B_OK || device->command_length
+			!= sizeof(usb_massbulk_command_block_wrapper)) {
 		// sending the command block wrapper failed
 		TRACE_ALWAYS("sending the command block wrapper failed: %s\n",
-			strerror(device->status));
+			strerror(device->command_status));
 		usb_disk_reset_recovery(device, _action);
 		return B_IO_ERROR;
 	}
@@ -491,7 +594,8 @@ usb_disk_operation_bulk(device_lun *lun, uint8 *operation, size_t operationLengt
 	size_t transferedData = 0;
 	if (data.vec_count != 0) {
 		// we have data to transfer in a data stage
-		result = usb_disk_transfer_data(device, directionIn, data);
+		if (!dataWithCommand)
+			result = usb_disk_transfer_data(device, directionIn, data);
 		if (result != B_OK) {
 			// Timed out and cancelled in the middle of the data phase: the
 			// device is still in this command, waiting for or holding data.
