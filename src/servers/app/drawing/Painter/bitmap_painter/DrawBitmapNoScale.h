@@ -8,6 +8,7 @@
 #ifndef DRAW_BITMAP_NO_SCALE_H
 #define DRAW_BITMAP_NO_SCALE_H
 
+#include "DrawingMode.h"
 #include "IntPoint.h"
 #include "IntRect.h"
 #include "Painter.h"
@@ -93,8 +94,12 @@ public:
 				fRect.top    = max_c(baseRenderer.ymin(), top);
 				fRect.bottom = min_c(baseRenderer.ymax(), bottom);
 				if (fRect.top <= fRect.bottom) {
-					uint8* dstHandle = dst + fRect.top * dstBPR
-						+ fRect.left * 4;
+					// fRect is in renderer coordinates, the buffer may start
+					// at a renderer offset (alpha mask canvases)
+					int x = fRect.left;
+					int y = fRect.top;
+					baseRenderer.translate_to_base_ren(x, y);
+					uint8* dstHandle = dst + y * dstBPR + x * 4;
 					const uint8* srcHandle = src
 						+ (fRect.top  - offset.y) * srcBPR
 						+ (fRect.left - offset.x) * bytesPerSourcePixel;
@@ -210,6 +215,34 @@ struct Bgr32Alpha : public DrawBitmapNoScale<Bgr32Alpha>
 			src += 4;
 		}
 		memcpy(dst, buffer, bytes);
+	}
+};
+
+
+struct Bgr32AlphaComposite : public DrawBitmapNoScale<Bgr32AlphaComposite>
+{
+	static const bool kIndependentRows = true;
+
+	void BlendRow(uint8* dst, const uint8* src, int32 numPixels)
+	{
+		while (numPixels > 0) {
+			int32 opaque = 0;
+			while (opaque < numPixels && src[opaque * 4 + 3] == 255)
+				opaque++;
+			if (opaque > 0) {
+				memcpy(dst, src, opaque * 4);
+				dst += opaque * 4;
+				src += opaque * 4;
+				numPixels -= opaque;
+				continue;
+			}
+			// the same math as blend_color_hspan_alpha_pc() at full cover
+			if (src[3] != 0)
+				BLEND_COMPOSITE16(dst, src[2], src[1], src[0], src[3] * 255);
+			dst += 4;
+			src += 4;
+			numPixels--;
+		}
 	}
 };
 

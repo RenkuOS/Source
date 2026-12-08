@@ -126,6 +126,16 @@ Painter::BitmapPainter::Draw(const BRect& sourceRect,
 					fDestinationRect);
 				return;
 			}
+			// only whole pixel offsets sample like the generic path
+			if (fPainter->fDrawingMode == B_OP_ALPHA
+				&& fPainter->fAlphaSrcMode == B_PIXEL_ALPHA
+				&& fPainter->fAlphaFncMode == B_ALPHA_COMPOSITE
+				&& !fPainter->fSubpixelPrecise) {
+				DrawBitmapNoScale<Bgr32AlphaComposite> drawNoScale;
+				drawNoScale.Draw(fPainter->fInternal, fBitmap, 4, fOffset,
+					fDestinationRect);
+				return;
+			}
 		}
 
 		if (!_HasScale() && !_HasAffineTransform() && _HasAlphaMask()) {
