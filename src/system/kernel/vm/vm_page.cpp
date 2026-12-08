@@ -2424,24 +2424,7 @@ reserve_pages(uint32 missing, int priority, bool dontWait)
 		low_resource(B_KERNEL_RESOURCE_PAGES, missing, B_RELATIVE_TIMEOUT, 0);
 		thread_block();
 
-		// Only wake_up_page_reservation_waiters() may end this wait, under
-		// sPageDeficitLock, once we have all our pages and are off the list.
-		// Should anything else wake us, we are still queued, with our waiter
-		// on this stack: wait again rather than go on without the pages.
-		pageDeficitLocker.Lock();
-		while (waiter.reserved != waiter.requested) {
-			static int32 sReported = 0;
-			if (atomic_add(&sReported, 1) < 8) {
-				dprintf("reserve_pages(): thread %" B_PRId32 " woken with %"
-					B_PRIu32 " of %" B_PRIu32 " pages; waiting again\n",
-					waiter.thread->id, waiter.reserved, waiter.requested);
-			}
-			thread_prepare_to_block(waiter.thread, 0, THREAD_BLOCK_TYPE_OTHER,
-				"waiting for pages");
-			pageDeficitLocker.Unlock();
-			thread_block();
-			pageDeficitLocker.Lock();
-		}
+		ASSERT(waiter.requested == waiter.reserved);
 		return 0;
 	}
 }
