@@ -2408,11 +2408,15 @@ reserve_pages(uint32 missing, int priority, bool dontWait)
 
 		sPageReservationWaiters.InsertBefore(otherWaiter, &waiter);
 
-		thread_prepare_to_block(waiter.thread, 0, THREAD_BLOCK_TYPE_OTHER,
-			"waiting for pages");
-
+		// Wake the page daemon before preparing to block: WakeUp() locks a
+		// mutex, and blocking on it in between would use up our prepared wait.
+		// thread_block() would then return at once, with the reservation
+		// unsatisfied and the waiter still in the list.
 		if (notifyDaemon)
 			sPageDaemonCondition.WakeUp();
+
+		thread_prepare_to_block(waiter.thread, 0, THREAD_BLOCK_TYPE_OTHER,
+			"waiting for pages");
 
 		pageDeficitLocker.Unlock();
 
