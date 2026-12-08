@@ -75,7 +75,9 @@ struct generic_syscall : DoublyLinkedListLinkImpl<generic_syscall> {
 typedef DoublyLinkedList<generic_syscall> GenericSyscallList;
 
 
-static mutex sGenericSyscallLock = MUTEX_INITIALIZER("generic syscall");
+// Read locked while looking up and releasing a syscall, so that calls from
+// different threads don't wait for each other. Write locked to add or remove one.
+static rw_lock sGenericSyscallLock = RW_LOCK_INITIALIZER("generic syscall");
 static GenericSyscallList sGenericSyscalls;
 
 
@@ -92,7 +94,7 @@ static int dump_syscall_tracing(int argc, char** argv);
 static generic_syscall*
 find_generic_syscall(const char* subsystem)
 {
-	ASSERT_LOCKED_MUTEX(&sGenericSyscallLock);
+	ASSERT_READ_LOCKED_RW_LOCK(&sGenericSyscallLock);
 
 	GenericSyscallList::Iterator iterator = sGenericSyscalls.GetIterator();
 
@@ -129,7 +131,7 @@ _user_generic_syscall(const char* userSubsystem, uint32 function,
 		return B_NOT_ALLOWED;
 	}
 
-	MutexLocker locker(sGenericSyscallLock);
+	ReadLocker locker(sGenericSyscallLock);
 
 	generic_syscall* syscall = find_generic_syscall(subsystem);
 	if (syscall == NULL)
@@ -161,7 +163,7 @@ _user_generic_syscall(const char* userSubsystem, uint32 function,
 		generic_syscall* next;
 
 		if (syscall->valid) {
-			syscall->use_count++;
+			atomic_add(&syscall->use_count, 1);
 			locker.Unlock();
 
 			status_t status
@@ -169,7 +171,9 @@ _user_generic_syscall(const char* userSubsystem, uint32 function,
 
 			locker.Lock();
 
-			if (--syscall->use_count == 0)
+			// unregister_generic_syscall() holds the write lock while it checks
+			// use_count and starts to wait, so this can't slip in between
+			if (atomic_add(&syscall->use_count, -1) == 1)
 				syscall->unused_condition.NotifyAll();
 
 			if (status != B_BAD_HANDLER)
@@ -263,7 +267,7 @@ register_generic_syscall(const char* subsystem, syscall_hook hook,
 	if (hook == NULL)
 		return B_BAD_VALUE;
 
-	MutexLocker _(sGenericSyscallLock);
+	WriteLocker _(sGenericSyscallLock);
 
 	generic_syscall* previous = find_generic_syscall(subsystem);
 	if (previous != NULL) {
@@ -303,7 +307,7 @@ unregister_generic_syscall(const char* subsystem, uint32 version)
 	// TODO: we should only remove the syscall with the matching version
 
 	while (true) {
-		MutexLocker locker(sGenericSyscallLock);
+		WriteLocker locker(sGenericSyscallLock);
 
 		generic_syscall* syscall = find_generic_syscall(subsystem);
 		if (syscall == NULL)
@@ -311,7 +315,7 @@ unregister_generic_syscall(const char* subsystem, uint32 version)
 
 		syscall->valid = false;
 
-		if (syscall->use_count != 0) {
+		if (atomic_get(&syscall->use_count) != 0) {
 			// Wait until the syscall isn't in use anymore
 			ConditionVariableEntry entry;
 			syscall->unused_condition.Add(&entry);
