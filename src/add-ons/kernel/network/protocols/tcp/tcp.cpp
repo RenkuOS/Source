@@ -215,7 +215,8 @@ process_options(tcp_segment_header &segment, net_buffer *buffer, size_t size)
 			case TCP_OPTION_WINDOW_SHIFT:
 				if (option->length == 3 && size >= 3) {
 					segment.options |= TCP_HAS_WINDOW_SCALE;
-					segment.window_shift = option->window_shift;
+					segment.window_shift = min_c(option->window_shift,
+						TCP_MAX_WINDOW_SHIFT);
 				}
 				break;
 			case TCP_OPTION_TIMESTAMP:
