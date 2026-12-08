@@ -49,6 +49,11 @@ enum team_state {
 	// team has executed exec*()
 #define	TEAM_FLAG_DUMP_CORE	0x02
 	// a core dump is in progress
+#define	TEAM_FLAG_OOM_PROTECTED	0x04
+	// runs a system server; the OOM killer leaves it alone
+
+#define	TEAM_DYING_RESERVE_SPENT	(1 << 30)
+	// in Team::dying_reserve_pages
 
 typedef enum job_control_state {
 	JOB_CONTROL_STATE_NONE,
@@ -457,6 +462,9 @@ struct Team : TeamThreadIteratorEntry<team_id>, KernelReferenceable,
 	int				num_threads;	// number of threads in this team
 	int				state;			// current team state, see above
 	int32			flags;
+	int32			dying_reserve_pages;
+		// pages its dying threads took from the user page reserve, with
+		// TEAM_DYING_RESERVE_SPENT set once they may take no more
 	struct io_context *io_context;
 	struct user_mutex_context *user_mutex_context;
 	struct realtime_sem_context	*realtime_sem_context;

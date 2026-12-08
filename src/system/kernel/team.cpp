@@ -441,6 +441,7 @@ Team::Team(team_id id, bool kernel)
 	num_threads = 0;
 	state = TEAM_STATE_BIRTH;
 	flags = 0;
+	dying_reserve_pages = 0;
 	io_context = NULL;
 	user_mutex_context = NULL;
 	realtime_sem_context = NULL;
@@ -521,6 +522,14 @@ Team::~Team()
 {
 	// get rid of all associated data
 	PrepareForDeletion();
+
+	if (dying_reserve_pages != 0) {
+		dprintf("team %" B_PRId32 ": its dying threads were allowed %"
+			B_PRId32 " pages of the page reserve%s\n", id,
+			dying_reserve_pages & ~TEAM_DYING_RESERVE_SPENT,
+			(dying_reserve_pages & TEAM_DYING_RESERVE_SPENT) != 0
+				? ", their whole budget" : "");
+	}
 
 	if (io_context != NULL)
 		vfs_put_io_context(io_context);
@@ -1803,6 +1812,8 @@ load_image_internal(char**& _flatArgs, size_t flatArgsSize, int32 argCount,
 		// args are owned by the team_arg structure now
 
 	team->SetArgs(path, teamArgs->flat_args + 1, argCount - 1);
+	if (oom_killer_protects(path))
+		atomic_or(&team->flags, TEAM_FLAG_OOM_PROTECTED);
 
 	// create a new io_context for this team
 	// remove any fds that have the CLOEXEC flag set (emulating BeOS behaviour)
@@ -2030,6 +2041,10 @@ exec_team_args(struct team_arg* teamArgs)
 	teamLocker.Unlock();
 
 	team->SetArgs(path, teamArgs->flat_args + 1, teamArgs->arg_count - 1);
+	if (oom_killer_protects(path))
+		atomic_or(&team->flags, TEAM_FLAG_OOM_PROTECTED);
+	else
+		atomic_and(&team->flags, ~TEAM_FLAG_OOM_PROTECTED);
 
 	// TODO: remove team resources if there are any left
 	// thread_atkernel_exit() might not be called at all
@@ -2227,6 +2242,7 @@ fork_team(void)
 
 	team->SetName(parentTeam->Name());
 	team->SetArgs(parentTeam->Args());
+	atomic_or(&team->flags, parentTeam->flags & TEAM_FLAG_OOM_PROTECTED);
 
 	team->commpage_address = parentTeam->commpage_address;
 
