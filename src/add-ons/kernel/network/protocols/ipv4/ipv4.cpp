@@ -14,6 +14,7 @@
 #include <net_datalink.h>
 #include <net_datalink_protocol.h>
 #include <net_device.h>
+#include <net/if_types.h>
 #include <net_protocol.h>
 #include <net_stack.h>
 #include <NetBufferUtilities.h>
@@ -879,6 +880,33 @@ fill_sockaddr_in(sockaddr_in* target, in_addr_t address)
 	target->sin_port = 0;
 	target->sin_addr.s_addr = address;
 	return (sockaddr*)target;
+}
+
+
+static bool
+is_invalid_source_address(in_addr_t source, net_buffer* buffer)
+{
+	uint32 hostSource = ntohl(source);
+	if (IN_MULTICAST(hostSource) || source == INADDR_BROADCAST)
+		return true;
+
+	net_interface_address* interfaceAddress = buffer->interface_address;
+	if (interfaceAddress != NULL && interfaceAddress->destination != NULL
+		&& (interfaceAddress->interface->device->flags & IFF_BROADCAST) != 0) {
+		const sockaddr_in* broadcastAddress
+			= (const sockaddr_in*)interfaceAddress->destination;
+		if (broadcastAddress->sin_addr.s_addr == source)
+			return true;
+	}
+
+	if ((hostSource & 0xff000000) == ((uint32)IN_LOOPBACKNET << 24)) {
+		if (interfaceAddress == NULL
+			|| interfaceAddress->interface->device->type != IFT_LOOP
+			|| interfaceAddress->interface->device->index != buffer->index)
+			return true;
+	}
+
+	return false;
 }
 
 
@@ -1943,6 +1971,12 @@ ipv4_receive_data(net_buffer* buffer)
 	memcpy(buffer->destination, &destination, sizeof(sockaddr_in));
 
 	buffer->protocol = header.protocol;
+
+	if (is_invalid_source_address(header.source, buffer)) {
+		TRACE("  ipv4_receive_data(): invalid source address %x",
+			ntohl(header.source));
+		return B_BAD_DATA;
+	}
 
 	if (notForUs) {
 		TRACE("  ipv4_receive_data(): packet was not for us %x -> %x",
