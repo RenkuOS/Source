@@ -53,6 +53,7 @@ public:
 	inline	void		StopCPUTime();
 
 	inline	void		CancelPenalty();
+	inline	void		CreditSleep();
 	inline	bool		ShouldCancelPenalty() const;
 
 			bool		ChooseCoreAndCPU(CoreEntry*& targetCore,
@@ -251,10 +252,29 @@ ThreadData::CancelPenalty()
 	int32 oldPenalty = fPriorityPenalty;
 	fPriorityPenalty = 0;
 
+	if (!gSleeperPenalty) {
+		// a thread that slept long enough starts over in full
+		oldPenalty |= fAdditionalPenalty;
+		fAdditionalPenalty = 0;
+	}
+
 	if (oldPenalty != 0) {
 		TRACE("cancelling thread %ld penalty\n", fThread->id);
 		_ComputeEffectivePriority();
 	}
+}
+
+
+inline void
+ThreadData::CreditSleep()
+{
+	SCHEDULER_ENTER_FUNCTION();
+
+	// The time a thread used is counted against its quantum across sleeps.
+	// Take the time it slept off again, so that only a thread that runs for
+	// longer than it sleeps uses up its quantum and is penalized.
+	bigtime_t slept = system_time() - fWentSleep;
+	fTimeUsed = std::max(bigtime_t(0), fTimeUsed - slept);
 }
 
 
@@ -352,7 +372,8 @@ ThreadData::GoesAway()
 
 	ASSERT(fReady);
 
-	if (!HasQuantumEnded(false, false)) {
+	// (HasQuantumEnded() also accounts the time used)
+	if (!HasQuantumEnded(false, false) && gSleeperPenalty) {
 		fAdditionalPenalty++;
 		_ComputeEffectivePriority();
 	}
