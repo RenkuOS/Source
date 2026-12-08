@@ -593,6 +593,24 @@ extern int nvme_ctrlr_data(struct nvme_ctrlr *ctrlr,
 			   struct nvme_register_data *rdata);
 
 /**
+ * @brief Reset a controller that stopped completing commands
+ *
+ * @param ctrlr		Controller handle
+ *
+ * Disables all queues, resets and re-initializes the controller and
+ * re-creates the active I/O queue pairs. Every command that was queued or
+ * outstanding is completed with NVME_SC_ABORTED_BY_REQUEST (not retried):
+ * the caller must resubmit it. Features set with nvme_ctrlr_set_feature()
+ * return to their defaults.
+ *
+ * This function is thread safe.
+ *
+ * @return 0 on success and -1 if the controller could not be reset (it is
+ * then marked failed).
+ */
+extern int nvme_ctrlr_reset_hung(struct nvme_ctrlr *ctrlr);
+
+/**
  * @brief Get a specific feature of a controller
  *
  * @param ctrlr		Controller handle
