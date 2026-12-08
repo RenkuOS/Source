@@ -1,0 +1,382 @@
+/*
+ * Copyright 2026, Ian Dumych, idumych@gmail.com.
+ * SPDX-License-Identifier: MIT
+ */
+
+
+/*!	Kills the user team that holds the most memory when userland is about
+	to run out of it.
+
+	Userland allocations fail once less than VM_MEMORY_RESERVE_USER is left,
+	and from then on every team that asks for memory fails, including
+	app_server and Tracker. Killing the biggest team first keeps the rest of
+	the system alive. System servers are never killed: launch_daemon could
+	restart them, but every application would go with them.
+
+	Memory a server or the kernel shares with clients, like app_server's
+	area for a client's bitmaps, counts for those clients. Kernel heap memory
+	a team causes (port messages, socket buffers) is not counted for anyone.
+*/
+
+
+#include <stdint.h>
+#include <string.h>
+
+#include <KernelExport.h>
+#include <driver_settings.h>
+
+#include <fs/KPath.h>
+#include <low_resource_manager.h>
+#include <oom_killer_defs.h>
+#include <smp.h>
+#include <team.h>
+#include <util/AutoLock.h>
+#include <vm/vm.h>
+#include <vm/vm_page.h>
+#include <vm/vm_priv.h>
+#include <vm/VMAddressSpace.h>
+
+
+// Below this, users are as good as out of memory: one more large
+// allocation fails.
+static const off_t kKillLimit = 4 * VM_MEMORY_RESERVE_USER;
+
+// A thread that waits this long for a page means nothing frees pages
+// anymore, whatever the memory figure says: what fills RAM can't be paged
+// out (no swap, swap failing, zram refusing pages that don't compress).
+static const bigtime_t kPageStallLimit = 10000000;
+
+// When less than this part of the RAM isn't wired, nothing worth having can
+// be paged out, while a team that wires memory, or small requests that are
+// still served, keep the other two triggers quiet.
+static const page_num_t kPageableShare = 16;
+
+// Seen in QEMU: the free memory figure can still count a dead victim's
+// memory a moment after its address space is gone.
+static const bigtime_t kSettleTime = 2000000;
+
+// A victim stuck in an uninterruptible wait is given up on after this.
+static const bigtime_t kVictimDeadline = 10000000;
+
+static team_id sLastVictim = -1;
+static bigtime_t sReclaimUntil = 0;
+	// until when teams waiting for memory may expect the victim's back
+static team_id sGivenUpVictim = -1;
+static bigtime_t sVictimDeadline = 0;
+static bigtime_t sSettledTime = 0;
+
+
+static bool
+is_protected(Team* team)
+{
+	return team == team_get_kernel_team()
+		|| (atomic_get(&team->flags) & TEAM_FLAG_OOM_PROTECTED) != 0;
+}
+
+
+struct team_memory {
+	team_id	team;
+	off_t	committed;
+};
+
+// shortcut: teams past this many go uncounted; Renku has a few hundred at
+// most.
+static const int32 kMaxTeams = 1024;
+static team_memory sTeamMemory[kMaxTeams];
+
+
+static void
+add_memory(team_id team, off_t committed)
+{
+	// open addressing on the team ID
+	for (int32 i = 0; i < kMaxTeams; i++) {
+		team_memory& entry = sTeamMemory[(team + i) % kMaxTeams];
+		if (entry.team == team) {
+			entry.committed += committed;
+			return;
+		}
+		if (entry.team < 0) {
+			entry.team = team;
+			entry.committed = committed;
+			return;
+		}
+	}
+}
+
+
+// Memory a server or the kernel shares with a client, such as the area
+// app_server keeps a client's bitmaps in.
+struct proxy_memory {
+	team_id	owner;
+	team_id	client;
+	off_t	committed;
+};
+
+// shortcut: shared caches past this many stay with their owner.
+static const int32 kMaxProxies = 1024;
+static proxy_memory sProxyMemory[kMaxProxies];
+static int32 sProxyCount;
+
+
+static void
+count_cache(team_id owner, team_id cloner, off_t committed, void* /*data*/)
+{
+	if (cloner < 0)
+		add_memory(owner, committed);
+	else if (sProxyCount < kMaxProxies)
+		sProxyMemory[sProxyCount++] = { owner, cloner, committed };
+}
+
+
+static bool
+is_protected(team_id id)
+{
+	Team* team = Team::Get(id);
+	if (team == NULL)
+		return false;
+	const bool result = is_protected(team);
+	team->ReleaseReference();
+	return result;
+}
+
+
+/*!	Fills sTeamMemory with what each team holds. Memory a protected team
+	shares with unprotected ones counts in full for each of them: a client
+	that forks must not hide its bitmaps that way, and killing one of them
+	frees it once the others are gone too.
+*/
+static void
+count_team_memory()
+{
+	for (int32 i = 0; i < kMaxTeams; i++)
+		sTeamMemory[i].team = -1;
+	sProxyCount = 0;
+
+	vm_count_committed_memory(&count_cache, NULL);
+
+	// Teams are looked up only now, with the VM locks released.
+	for (int32 i = 0; i < sProxyCount; i++) {
+		const proxy_memory& proxy = sProxyMemory[i];
+		if (is_protected(proxy.owner) && !is_protected(proxy.client))
+			add_memory(proxy.client, proxy.committed);
+	}
+}
+
+
+// The last kill, for the notifier thread; a newer one replaces it.
+static spinlock sNotificationLock = B_SPINLOCK_INITIALIZER;
+static oom_killer_notification sNotification;
+static sem_id sNotifySem = -1;
+
+
+/*!	Tells notification_server about kills. A thread of its own, since
+	writing to a port allocates and can wait for memory, which the low
+	resource manager thread must not do.
+*/
+static status_t
+oom_notifier(void* /*data*/)
+{
+	while (acquire_sem(sNotifySem) == B_OK) {
+		oom_killer_notification notification;
+		{
+			InterruptsSpinLocker locker(sNotificationLock);
+			notification = sNotification;
+		}
+
+		// Only the protected team that made the port gets to hear it; port
+		// names aren't unique.
+		const port_id port = find_port(OOM_KILLER_PORT_NAME);
+		port_info info;
+		if (port < 0 || get_port_info(port, &info) != B_OK)
+			continue;
+		Team* owner = Team::Get(info.team);
+		if (owner == NULL)
+			continue;
+		const bool trusted = is_protected(owner);
+		owner->ReleaseReference();
+		if (trusted) {
+			write_port_etc(port, OOM_KILLER_TEAM_KILLED, &notification,
+				sizeof(notification), B_RELATIVE_TIMEOUT, 0);
+		}
+	}
+	return B_OK;
+}
+
+
+static void
+notify_killed(team_id team, off_t committed, const char* args)
+{
+	if (sNotifySem < 0)
+		return;
+
+	InterruptsSpinLocker locker(sNotificationLock);
+	sNotification.team = team;
+	sNotification.committed = committed;
+	strlcpy(sNotification.args, args, sizeof(sNotification.args));
+	locker.Unlock();
+
+	release_sem_etc(sNotifySem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+static void
+oom_killer(void* /*data*/, uint32 /*resources*/, int32 /*level*/)
+{
+	// Give the last victim time to die and hand its memory back. A team
+	// leaves the team list before its areas are deleted, so wait for its
+	// address space instead.
+	if (sLastVictim >= 0) {
+		bool alive = false;
+		if (Team* victim = Team::Get(sLastVictim)) {
+			alive = true;
+			if (victim->state < TEAM_STATE_SHUTDOWN)
+				kill_team(sLastVictim);
+			victim->ReleaseReference();
+			vm_page_hurry_team_waiters(sLastVictim);
+		} else if (VMAddressSpace* space = VMAddressSpace::Get(sLastVictim)) {
+			alive = true;
+			space->Put();
+		}
+
+		if (!alive) {
+			sSettledTime = system_time() + kSettleTime;
+			atomic_set64(&sReclaimUntil, sSettledTime);
+			atomic_set(&sLastVictim, -1);
+		} else if (system_time() > sVictimDeadline) {
+			dprintf("oom_killer: team %" B_PRId32 " doesn't die, giving up on "
+				"it\n", sLastVictim);
+			sGivenUpVictim = sLastVictim;
+			atomic_set64(&sReclaimUntil, 0);
+			atomic_set(&sLastVictim, -1);
+		} else
+			return;
+	}
+
+	// Not counting what blocked reservations ask for: one request that can
+	// never be met must not cost another team its life.
+	const off_t available = vm_available_memory();
+	const bigtime_t pageStall = vm_page_longest_reservation_wait();
+	const page_num_t pageable = vm_page_num_pageable_pages();
+	const bool wiredFull = pageable < vm_page_num_pages() / kPageableShare;
+	if ((available >= kKillLimit && pageStall < kPageStallLimit && !wiredFull)
+		|| system_time() < sSettledTime) {
+		return;
+	}
+
+	// shortcut: counts only the cache each area maps, so memory shared with
+	// a fork() parent counts for nobody; good enough to find a hog.
+	count_team_memory();
+
+	team_id victimID = -1;
+	off_t victimMemory = 0;
+	char victimArgs[64];
+	for (int32 i = 0; i < kMaxTeams; i++) {
+		const team_memory& entry = sTeamMemory[i];
+		if (entry.team < 0 || entry.team == sGivenUpVictim
+			|| entry.committed <= victimMemory)
+			continue;
+
+		Team* team = Team::Get(entry.team);
+		if (team == NULL)
+			continue;
+		if (!is_protected(team) && team->state < TEAM_STATE_SHUTDOWN) {
+			victimID = entry.team;
+			victimMemory = entry.committed;
+			strlcpy(victimArgs, team->Args(), sizeof(victimArgs));
+		}
+		team->ReleaseReference();
+	}
+
+	if (victimID < 0)
+		return;
+
+	if (wiredFull) {
+		dprintf("oom_killer: only %" B_PRIuPHYSADDR " pages aren't wired\n",
+			pageable);
+	}
+	if (pageStall >= kPageStallLimit) {
+		dprintf("oom_killer: a thread has waited %" B_PRId64 " s for a page\n",
+			pageStall / 1000000);
+	}
+	dprintf("oom_killer: %" B_PRIdOFF " KiB left, killing team %" B_PRId32
+		" (%s), which holds %" B_PRIdOFF " KiB\n", available / 1024, victimID,
+		victimArgs, victimMemory / 1024);
+
+	if (kill_team(victimID) == B_OK) {
+		sVictimDeadline = system_time() + kVictimDeadline;
+		atomic_set64(&sReclaimUntil, sVictimDeadline);
+		atomic_set(&sLastVictim, victimID);
+		vm_page_hurry_team_waiters(victimID);
+		notify_killed(victimID, victimMemory, victimArgs);
+	}
+}
+
+
+/*!	Until when a request of \a team for memory may wait for the memory of
+	the team being killed to come back; 0 when there is nothing to wait for.
+	The victim itself never waits: it is to die.
+*/
+bigtime_t
+oom_killer_reclaim_deadline(team_id team)
+{
+	const team_id victim = atomic_get(&sLastVictim);
+	const bigtime_t until = atomic_get64(&sReclaimUntil);
+	if (team == victim || until <= system_time())
+		return 0;
+	return until;
+}
+
+
+/*!	Whether a team running the executable at \a path is left alone: system
+	servers, whose loss would take every application with them, and Tracker
+	and Deskbar, the desktop. Called when a team is created or execs. The
+	real location counts, so "..", links and how the server was started
+	can't make other programs look like one. /boot/system is read-only.
+	shortcut: the path is checked before the loader opens it, so swapping a
+	directory link in between could start another program protected; it
+	isn't a security boundary.
+*/
+bool
+oom_killer_protects(const char* path)
+{
+	KPath normalized;
+	if (normalized.SetTo(path, KPath::NORMALIZE | KPath::TRAVERSE_LEAF_LINK)
+			!= B_OK) {
+		return false;
+	}
+	const char* const kProtected = "/boot/system/servers/";
+	return strncmp(normalized.Path(), kProtected, strlen(kProtected)) == 0
+		|| strcmp(normalized.Path(), "/boot/system/Tracker") == 0
+		|| strcmp(normalized.Path(), "/boot/system/Deskbar") == 0;
+}
+
+
+void
+oom_killer_init(void)
+{
+	// "oom_killer false" in the kernel settings file turns it off.
+	bool enabled = true;
+	if (void* handle = load_driver_settings("kernel")) {
+		enabled = get_driver_boolean_parameter(handle, "oom_killer", true,
+			true);
+		unload_driver_settings(handle);
+	}
+	dprintf("oom_killer: %s\n", enabled ? "on" : "off");
+	if (!enabled)
+		return;
+
+	sNotifySem = create_sem(0, "oom killer notifications");
+	if (sNotifySem >= 0) {
+		const thread_id thread = spawn_kernel_thread(&oom_notifier,
+			"oom killer notifier", B_LOW_PRIORITY, NULL);
+		if (thread < 0 || resume_thread(thread) != B_OK) {
+			delete_sem(sNotifySem);
+			sNotifySem = -1;
+		}
+	}
+
+	// Lowest priority: the caches are emptied before anyone is killed.
+	register_low_resource_handler(&oom_killer, NULL,
+		B_KERNEL_RESOURCE_MEMORY | B_KERNEL_RESOURCE_PAGES,
+		INT32_MIN);
+}

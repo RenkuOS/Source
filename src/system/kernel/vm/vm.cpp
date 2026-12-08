@@ -247,7 +247,7 @@ static const size_t kMemoryReserveForPriority[] = {
 static ObjectCache** sPageMappingsObjectCaches;
 static uint32 sPageMappingsMask;
 
-static rw_lock sAreaCacheLock = RW_LOCK_INITIALIZER("area->cache");
+rw_lock gAreaCacheLock = RW_LOCK_INITIALIZER("area->cache");
 
 static rw_spinlock sAvailableMemoryLock = B_RW_SPINLOCK_INITIALIZER;
 static int64 sAvailableMemory;
@@ -2061,8 +2061,13 @@ vm_create_anonymous_area(team_id team, const char *name, addr_t size,
 				status = B_WOULD_BLOCK;
 				goto err0;
 			}
-		} else
-			vm_page_reserve_pages(&reservation, reservedPages, priority);
+		} else if (!vm_page_reserve_pages_killable(&reservation,
+				reservedPages, priority)) {
+			// killed while waiting
+			reservedPages = 0;
+			status = B_INTERRUPTED;
+			goto err0;
+		}
 	}
 
 	if (wiring == B_CONTIGUOUS) {
@@ -2769,28 +2774,81 @@ vm_map_file(team_id aid, const char* name, void** address, uint32 addressSpec,
 VMCache*
 vm_area_get_locked_cache(VMArea* area)
 {
-	rw_lock_read_lock(&sAreaCacheLock);
+	rw_lock_read_lock(&gAreaCacheLock);
 
 	while (true) {
 		VMCache* cache = area->cache;
 
-		if (!cache->SwitchFromReadLock(&sAreaCacheLock)) {
+		if (!cache->SwitchFromReadLock(&gAreaCacheLock)) {
 			// cache has been deleted
-			rw_lock_read_lock(&sAreaCacheLock);
+			rw_lock_read_lock(&gAreaCacheLock);
 			continue;
 		}
 
-		rw_lock_read_lock(&sAreaCacheLock);
+		rw_lock_read_lock(&gAreaCacheLock);
 
 		if (cache == area->cache) {
 			cache->AcquireRefLocked();
-			rw_lock_read_unlock(&sAreaCacheLock);
+			rw_lock_read_unlock(&gAreaCacheLock);
 			return cache;
 		}
 
 		// the cache changed in the meantime
 		cache->Unlock();
 	}
+}
+
+
+/*!	Tells \a count about the memory every RAM cache that areas map
+	directly has committed: once with the team of its oldest area (its
+	owner, which may be the kernel) and \a cloner -1, then once for every
+	other team with an area of it. Only takes locks that are never held
+	while waiting for memory, so it can be used when memory runs out.
+	\a count must not block.
+*/
+void
+vm_count_committed_memory(void (*count)(team_id owner, team_id cloner,
+	off_t committed, void* data), void* data)
+{
+	VMAreas::ReadLock();
+	rw_lock_read_lock(&gAreaCacheLock);
+
+	VMAreasTree::Iterator it = VMAreas::GetIterator();
+	while (VMArea* area = it.Next()) {
+		// New areas go to the head of the cache's area list.
+		// (The guarded heap inserts its areas here before setting the cache.)
+		VMCache* cache = area->cache;
+		if (cache == NULL || cache->type != CACHE_TYPE_RAM
+			|| cache->areas.Last() != area) {
+			continue;
+		}
+
+		const team_id owner = area->address_space->ID();
+		const off_t committed = cache->Commitment();
+		count(owner, -1, committed, data);
+
+		// Areas join and leave the list with gAreaCacheLock held for
+		// writing (VMCache::InsertAreaLocked(), RemoveArea()).
+		// shortcut: teams past the first few that share a cache aren't told.
+		team_id seen[8];
+		int32 seenCount = 0;
+		for (VMArea* clone = cache->areas.First(); clone != area;
+				clone = cache->areas.GetNext(clone)) {
+			const team_id team = clone->address_space->ID();
+			bool known = team == owner;
+			for (int32 i = 0; i < seenCount && !known; i++)
+				known = seen[i] == team;
+			if (known)
+				continue;
+			if (seenCount == B_COUNT_OF(seen))
+				break;
+			seen[seenCount++] = team;
+			count(owner, team, committed, data);
+		}
+	}
+
+	rw_lock_read_unlock(&gAreaCacheLock);
+	VMAreas::ReadUnlock();
 }
 
 
@@ -3017,7 +3075,7 @@ vm_change_cache_of_clones(area_id areaId, struct VMCache* toCache)
 
 		unmap_pages(area, area->Base(), area->Size());
 
-		rw_lock_write_lock(&sAreaCacheLock);
+		rw_lock_write_lock(&gAreaCacheLock);
 
 		// We have to do this manually, because RemoveArea() expects
 		// to be called unlocked, so it can call ReleaseStoreRef().
@@ -3028,7 +3086,7 @@ vm_change_cache_of_clones(area_id areaId, struct VMCache* toCache)
 		toCache->InsertAreaLocked(area);
 		toCache->AcquireRefLocked();
 
-		rw_lock_write_unlock(&sAreaCacheLock);
+		rw_lock_write_unlock(&gAreaCacheLock);
 
 		cache->ReleaseRefLocked();
 		releaseStoreRefs++;
@@ -3228,9 +3286,9 @@ vm_copy_on_write_area(VMCache* lowerCache,
 	}
 
 	// transfer the lower cache areas to the upper cache
-	rw_lock_write_lock(&sAreaCacheLock);
+	rw_lock_write_lock(&gAreaCacheLock);
 	upperCache->TakeAreasFrom(lowerCache);
-	rw_lock_write_unlock(&sAreaCacheLock);
+	rw_lock_write_unlock(&gAreaCacheLock);
 
 	lowerCache->AddConsumer(upperCache);
 
@@ -4831,6 +4889,17 @@ vm_try_reserve_internal(int64& pool, uint32 resource,
 
 	if (absoluteTimeout <= system_time())
 		return B_NO_MEMORY;
+
+	// A user request that may wait at all waits for the memory of a team the
+	// OOM killer is killing, however long that takes.
+	// At most ten seconds more, since a page fault waits with locks held.
+	if (priority == VM_PRIORITY_USER) {
+		const bigtime_t reclaim = std::min(
+			oom_killer_reclaim_deadline(team_get_current_team_id()),
+			system_time() + 10000000);
+		if (reclaim > absoluteTimeout)
+			absoluteTimeout = reclaim;
+	}
 
 	// loop until we're out of retries or the timeout occurs
 	int32 retries = 3;
