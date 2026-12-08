@@ -255,11 +255,26 @@ decode_detailed_monitor(edid1_detailed_monitor *monitor,
 }
 
 
+/*!	Returns whether a CTA data block is the HDMI vendor-specific data block:
+	tag 3, at least 5 bytes, and IEEE OUI 0x000C03 (HDMI 1.4a section 8.3.2
+	and table 8-15, pp. 146-147).
+*/
+static bool
+is_hdmi_vsdb(const cta_data_block *dataBlock)
+{
+	return dataBlock->tag_code == 3 && dataBlock->length >= 5
+		&& dataBlock->vendor_specific.ouinum0 == 0x03
+		&& dataBlock->vendor_specific.ouinum1 == 0x0c
+		&& dataBlock->vendor_specific.ouinum2 == 0x00;
+}
+
+
 static void
 decode_cta_block(edid1_info *edid, const cta_raw *raw)
 {
 	const uint8 *block = (const uint8 *)raw;
 	unsigned int i, j;
+	bool hdmiKept = false;
 
 	edid->cta_block.tag = raw->tag;
 	edid->cta_block.revision = raw->revision;
@@ -277,15 +292,24 @@ decode_cta_block(edid1_info *edid, const cta_raw *raw)
 	if (raw->offset < 4 || raw->offset > EDID1_BLOCK_SIZE - 1)
 		return;
 
-	for (i = 4; i < raw->offset;) {
+	// The data block collection exists from revision 3 on. Only 8 data
+	// blocks fit in edid1_info, whose layout drivers share with their
+	// kernel side. If the HDMI vendor block comes after the 8th, it takes
+	// the last slot, so edid_is_hdmi_sink() still finds it.
+	for (i = 4; raw->revision >= 3 && i < raw->offset;) {
 		const cta_data_block *dataBlock = (const cta_data_block *)&block[i];
 		unsigned int size = dataBlock->length + 1;
+		unsigned int count = edid->cta_block.num_data_blocks;
 		if (i + size > raw->offset)
 			break;
-		if (edid->cta_block.num_data_blocks
-				< B_COUNT_OF(edid->cta_block.data_blocks)) {
-			memcpy(&edid->cta_block.data_blocks[
-					edid->cta_block.num_data_blocks++], dataBlock, size);
+		if (count < B_COUNT_OF(edid->cta_block.data_blocks)) {
+			memcpy(&edid->cta_block.data_blocks[count], dataBlock, size);
+			edid->cta_block.num_data_blocks++;
+			if (is_hdmi_vsdb(dataBlock))
+				hdmiKept = true;
+		} else if (!hdmiKept && is_hdmi_vsdb(dataBlock)) {
+			memcpy(&edid->cta_block.data_blocks[count - 1], dataBlock, size);
+			hdmiKept = true;
 		}
 		i += size;
 	}
@@ -395,8 +419,8 @@ edid_decode_blocks(edid1_info *edid, const edid1_raw *raw, uint32 blockCount)
 
 /*!	Returns whether the first CTA extension holds an HDMI vendor-specific
 	data block: tag 3, at least 5 bytes, and IEEE OUI 0x000C03 (HDMI 1.4a
-	section 8.3.2 and table 8-15, pp. 146-147). Only the data blocks that
-	edid_decode_blocks() kept are searched.
+	section 8.3.2 and table 8-15, pp. 146-147). decode_cta_block() keeps
+	that block even when the extension has more data blocks than fit.
 */
 bool
 edid_is_hdmi_sink(const edid1_info *edid)
@@ -407,11 +431,7 @@ edid_is_hdmi_sink(const edid1_info *edid)
 		return false;
 
 	for (i = 0; i < edid->cta_block.num_data_blocks; i++) {
-		const cta_data_block *dataBlock = &edid->cta_block.data_blocks[i];
-		if (dataBlock->tag_code == 3 && dataBlock->length >= 5
-			&& dataBlock->vendor_specific.ouinum0 == 0x03
-			&& dataBlock->vendor_specific.ouinum1 == 0x0c
-			&& dataBlock->vendor_specific.ouinum2 == 0x00)
+		if (is_hdmi_vsdb(&edid->cta_block.data_blocks[i]))
 			return true;
 	}
 
