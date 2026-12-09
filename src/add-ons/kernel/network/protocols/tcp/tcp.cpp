@@ -686,6 +686,9 @@ tcp_receive_data(net_buffer* buffer)
 		|| buffer->interface_address->domain == NULL)
 		return B_ERROR;
 
+	if ((buffer->msg_flags & (MSG_BCAST | MSG_MCAST)) != 0)
+		return B_BAD_DATA;
+
 	net_domain* domain = buffer->interface_address->domain;
 	net_address_module_info* addressModule = domain->address_module;
 
