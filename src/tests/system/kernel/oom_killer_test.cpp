@@ -231,6 +231,11 @@ main(int argc, char** argv)
 	snprintf(fakeServerPath, sizeof(fakeServerPath),
 		"/boot/system/servers/../../..%s", info.name);
 
+	// What is free before the hog starts must come back once it is killed.
+	system_info memory;
+	get_system_info(&memory);
+	const uint64 freeBefore = memory.free_memory;
+
 	fflush(stdout);
 	pid_t child = fork();
 	if (child < 0) {
@@ -271,19 +276,33 @@ main(int argc, char** argv)
 		return 1;
 	}
 
-	// The memory must be usable again. What a server kept for the hog, like
-	// app_server its bitmaps, comes back once the server notices.
-	void* check = NULL;
-	for (int i = 0; i < 100 && check == NULL; i++) {
-		check = malloc(64 * kChunk);
-		if (check == NULL)
-			snooze(100000);
+	// The memory must be usable again: most of what was free before the hog
+	// started must be free again. What a server kept for the hog, like
+	// app_server its bitmaps, comes back once the server notices. How much
+	// that is depends on the machine, and on Deskbar in "deskbar" mode.
+	uint64 freeAfter = 0;
+	for (int i = 0; i < 100; i++) {
+		get_system_info(&memory);
+		freeAfter = memory.free_memory;
+		if (freeAfter >= freeBefore / 4 * 3)
+			break;
+		snooze(100000);
 	}
-	if (check == NULL) {
-		printf("FAIL: no memory after the %s hog was killed\n", mode);
+	if (freeAfter < freeBefore / 4 * 3) {
+		printf("FAIL: %d of %d MiB free again after the %s hog was killed\n",
+			(int)(freeAfter / kChunk), (int)(freeBefore / kChunk), mode);
 		return 1;
 	}
-	memset(check, 0, 64 * kChunk);
+	size_t checkSize = freeAfter / 2 / kChunk * kChunk;
+	if (checkSize > 64 * kChunk)
+		checkSize = 64 * kChunk;
+	void* check = malloc(checkSize);
+	if (check == NULL) {
+		printf("FAIL: no %d MiB after the %s hog was killed\n",
+			(int)(checkSize / kChunk), mode);
+		return 1;
+	}
+	memset(check, 0, checkSize);
 	free(check);
 
 	if (sChurn > 0) {
