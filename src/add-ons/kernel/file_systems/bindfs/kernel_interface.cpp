@@ -5,6 +5,7 @@
 
 
 #include <new>
+#include <string.h>
 
 #include <fs_info.h>
 #include <fs_interface.h>
@@ -68,6 +69,19 @@
 		RETURN_ERROR(B_ERROR);										\
 	status_t error;													\
 	FETCH_SOURCE_NODE(source, sourceVolume, nodeID);
+
+
+/*!	Returns whether \a name should be hidden in directory \a dir.
+
+	The filter only applies to entries directly below the mount root. Deeper
+	directories are passed through unchanged.
+*/
+static bool
+is_name_filtered(Volume* volume, Node* dir, const char* name)
+{
+	return volume->IsFiltered() && dir == volume->RootNode()
+		&& !volume->IsAllowed(name);
+}
 
 
 // #pragma mark - Volume
@@ -155,6 +169,9 @@ bindfs_lookup(fs_volume* fsVolume, fs_vnode* fsDir, const char* entryName,
 
 	FUNCTION("volume: %p, dir: %p (%" B_PRIdINO "), entry: \"%s\"\n",
 		volume, node, node->ID(), entryName);
+
+	if (is_name_filtered(volume, node, entryName))
+		RETURN_ERROR(B_ENTRY_NOT_FOUND);
 
 	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
@@ -826,8 +843,51 @@ bindfs_read_dir(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie,
 
 	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
-	return sourceNode->ops->read_dir(sourceVolume, sourceNode, cookie, buffer,
-		bufferSize, _count);
+	if (!volume->IsFiltered() || node != volume->RootNode()) {
+		return sourceNode->ops->read_dir(sourceVolume, sourceNode, cookie,
+			buffer, bufferSize, _count);
+	}
+
+	// Drop filtered entries from the result. Since the caller must not see
+	// them at all, keep reading from the source until at least one entry
+	// remains or the directory is exhausted.
+	while (true) {
+		uint32 count = 0;
+		status_t status = sourceNode->ops->read_dir(sourceVolume, sourceNode,
+			cookie, buffer, bufferSize, &count);
+		if (status != B_OK)
+			return status;
+		if (count == 0) {
+			*_count = 0;
+			return B_OK;
+		}
+
+		char* base = (char*)buffer;
+		char* end = base + bufferSize;
+		char* read = base;
+		char* write = base;
+		uint32 kept = 0;
+
+		for (uint32 i = 0; i < count; i++) {
+			struct dirent* entry = (struct dirent*)read;
+			if (entry->d_reclen == 0 || read + entry->d_reclen > end)
+				return B_BAD_VALUE;
+
+			if (volume->IsAllowed(entry->d_name)) {
+				if (write != read)
+					memmove(write, read, entry->d_reclen);
+				write += entry->d_reclen;
+				kept++;
+			}
+
+			read += entry->d_reclen;
+		}
+
+		if (kept > 0) {
+			*_count = kept;
+			return B_OK;
+		}
+	}
 }
 
 
