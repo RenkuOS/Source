@@ -517,6 +517,19 @@ ServerWindow::ResyncDrawState()
 }
 
 
+/*!	Returns whether \a view, found by a token of the application, is a view
+	of this window. The view tokens are shared by all windows of the
+	application, so the view might belong to another window, which may be
+	deleting it: only compare the pointer with the views of this window.
+*/
+bool
+ServerWindow::_HasOwnView(View* view)
+{
+	View* topView = fWindow.IsSet() ? fWindow->TopView() : NULL;
+	return view != NULL && topView != NULL && topView->HasView(view);
+}
+
+
 View*
 ServerWindow::_CreateView(BPrivate::LinkReceiver& link, View** _parent)
 {
@@ -599,7 +612,7 @@ fDesktop->LockAllWindows();
 		View *parent;
 		if (App()->ViewTokens().GetToken(parentToken, B_HANDLER_TOKEN,
 				(void**)&parent) != B_OK
-			|| parent->Window()->ServerWindow() != this) {
+			|| !_HasOwnView(parent)) {
 			debug_printf("View token not found!\n");
 			parent = NULL;
 		}
@@ -993,11 +1006,13 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				Title()));
 
 			int32 size;
-			if (fWindow.IsSet() && link.Read<int32>(&size) == B_OK) {
-				char buffer[size];
-				if (link.Read(buffer, size) == B_OK) {
+			if (fWindow.IsSet() && link.Read<int32>(&size) == B_OK
+				&& size > 0) {
+				// The size comes from the client: no stack array of it.
+				BStackOrHeapArray<char, 1024> buffer(size);
+				if (buffer.IsValid() && link.Read(buffer, size) == B_OK) {
 					BMessage settings;
-					if (settings.Unflatten(buffer) == B_OK)
+					if (settings.Unflatten(buffer, size) == B_OK)
 						fDesktop->SetWindowDecoratorSettings(
 							fWindow.Get(), settings);
 				}
@@ -1138,7 +1153,7 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			View *current;
 			if (App()->ViewTokens().GetToken(token, B_HANDLER_TOKEN,
 					(void**)&current) != B_OK
-				|| current->Window()->ServerWindow() != this) {
+				|| !_HasOwnView(current)) {
 				// TODO: if this happens, we probably want to kill the app and
 				// clean up
 				debug_printf("ServerWindow %s: Message "
@@ -1275,7 +1290,7 @@ ServerWindow::_DispatchViewMessage(int32 code,
 			View *view;
 			if (App()->ViewTokens().GetToken(token, B_HANDLER_TOKEN,
 					(void**)&view) == B_OK
-				&& view->Window()->ServerWindow() == this) {
+				&& _HasOwnView(view)) {
 				View* parent = view->Parent();
 
 				DTRACE(("ServerWindow %s: AS_VIEW_DELETE view: %p, "
@@ -2336,8 +2351,8 @@ fDesktop->LockSingleWindow();
 			if (bufferSize > 0) {
 				char* buffer = new (nothrow) char[bufferSize];
 				BMessage dragMessage;
-				if (link.Read(buffer, bufferSize) == B_OK
-					&& dragMessage.Unflatten(buffer) == B_OK) {
+				if (buffer != NULL && link.Read(buffer, bufferSize) == B_OK
+					&& dragMessage.Unflatten(buffer, bufferSize) == B_OK) {
 						BReference<ServerBitmap> bitmap(
 							fServerApp->GetBitmap(bitmapToken), true);
 						// TODO: possible deadlock
@@ -2370,8 +2385,8 @@ fDesktop->LockSingleWindow();
 			if (bufferSize > 0) {
 				char* buffer = new (nothrow) char[bufferSize];
 				BMessage dragMessage;
-				if (link.Read(buffer, bufferSize) == B_OK
-					&& dragMessage.Unflatten(buffer) == B_OK) {
+				if (buffer != NULL && link.Read(buffer, bufferSize) == B_OK
+					&& dragMessage.Unflatten(buffer, bufferSize) == B_OK) {
 						// TODO: possible deadlock
 fDesktop->UnlockSingleWindow();
 						fDesktop->EventDispatcher().SetDragMessage(dragMessage,
@@ -4194,7 +4209,7 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<int32>(&token);
 
 			BReference<ServerPicture> appendPicture(App()->GetPicture(token), true);
-			if (appendPicture != NULL) {
+			if (appendPicture != NULL && appendPicture.Get() != picture) {
 				//picture->SyncState(fCurrentView);
 				appendPicture->AppendPicture(picture);
 			}

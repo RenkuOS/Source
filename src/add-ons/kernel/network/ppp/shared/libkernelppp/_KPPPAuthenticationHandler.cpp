@@ -167,7 +167,10 @@ _KPPPAuthenticationHandler::ParseAck(const KPPPConfigurePacket& ack)
 		else
 			return B_OK;
 				// no authentication needed
-	} else if (!fPeerAuthenticator
+	} else if (item->length < 4)
+		return B_ERROR;
+			// a corrupted item: its protocol would be read past its end
+	else if (!fPeerAuthenticator
 			|| ntohs(item->protocolNumber) != fPeerAuthenticator->ProtocolNumber())
 		return B_ERROR;
 			// this item was never requested
@@ -188,6 +191,9 @@ _KPPPAuthenticationHandler::ParseRequest(const KPPPConfigurePacket& request,
 	if (!item)
 		return B_OK;
 			// no authentication requested by peer (index > request.CountItems())
+	if (item->length < 4)
+		return B_ERROR;
+			// a corrupted item: its protocol would be read past its end
 	
 	TRACE("KPPPAuthHandler: ParseRequest(%X)\n", ntohs(item->protocolNumber));
 	

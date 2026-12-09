@@ -1291,7 +1291,18 @@ handle_signals(Thread* thread)
 
 		locker.Unlock();
 
-		setup_signal_frame(thread, &handler, signal, oldBlockMask);
+		if (setup_signal_frame(thread, &handler, signal, oldBlockMask)
+				!= B_OK) {
+			// The frame could not be written to the stack. Returning to the
+			// code that raised the signal would raise it again forever, so
+			// kill the team with SIGSEGV, as its handler could not run either.
+			{
+				InterruptsWriteSpinLocker teamLocker(thread->team_lock);
+				thread->team->SignalActionFor(SIGSEGV).sa_handler = SIG_DFL;
+			}
+			Signal segv(SIGSEGV, SEGV_ACCERR, EFAULT, thread->team->id);
+			send_signal_to_thread_forced(thread, segv);
+		}
 
 		// Reset sigsuspend_original_unblocked_mask. It would have been set by
 		// sigsuspend_internal(). In that case, above we set oldBlockMask
@@ -2492,7 +2503,8 @@ _user_set_signal_stack(const stack_t* newUserStack, stack_t* oldUserStack)
 				return B_NO_MEMORY;
 			if (onStack)
 				return B_NOT_ALLOWED;
-			if (!IS_USER_ADDRESS(newStack.ss_sp))
+			// The whole stack must be in userland.
+			if (!is_user_address_range(newStack.ss_sp, newStack.ss_size))
 				return B_BAD_VALUE;
 
 			thread->signal_stack_base = (addr_t)newStack.ss_sp;

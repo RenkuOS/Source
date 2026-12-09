@@ -287,10 +287,10 @@ display_end(const radeon_info& info)
 
 	frame_buffer_boot_info* boot
 		= (frame_buffer_boot_info*)get_boot_item(FRAME_BUFFER_BOOT_INFO, NULL);
-	uint64 mapped = (uint64)shared.frame_buffer_size * 1024;
-	if (boot != NULL && boot->physical_frame_buffer >= shared.frame_buffer_phys
-		&& boot->physical_frame_buffer < shared.frame_buffer_phys + mapped) {
-		uint64 bootEnd = boot->physical_frame_buffer - shared.frame_buffer_phys
+	uint64 mapped = (uint64)info.frame_buffer_size * 1024;
+	if (boot != NULL && boot->physical_frame_buffer >= info.frame_buffer_phys
+		&& boot->physical_frame_buffer < info.frame_buffer_phys + mapped) {
+		uint64 bootEnd = boot->physical_frame_buffer - info.frame_buffer_phys
 			+ (uint64)boot->bytes_per_row * boot->height;
 		end = max_c(end, bootEnd);
 	}
@@ -315,7 +315,7 @@ radeon_gpu_create(radeon_info& info)
 
 	// CONFIG_MEMSIZE, as radeon_hd_init() read it, and the frame buffer
 	// BAR, through which the CPU sees the carve-out.
-	uint64 memSize = (uint64)info.shared_info->graphics_memory_size * 1024;
+	uint64 memSize = (uint64)info.graphics_memory_size * 1024;
 	uint64 barSize = frame_buffer_bar_size(*info.pci);
 
 	uint64 vramSize = min_c(min_c(mcSize, memSize), barSize);
@@ -547,7 +547,7 @@ lock_engine(radeon_client* client, radeon_engine*& _engine)
 
 		uint64 regionOffset = gpu->vramSize - RADEON_GPU_ENGINE_RESERVED_BYTES;
 		gfx8::Engine* gfxEngine = new(std::nothrow) gfx8::Engine(
-			(volatile uint32*)info.registers, info.shared_info->frame_buffer,
+			(volatile uint32*)info.registers, info.frame_buffer,
 			gpu->vramGpuBase, gpu->vramSize, regionOffset,
 			RADEON_GPU_ENGINE_RESERVED_BYTES, info.pci, gPCI);
 		if (gfxEngine == NULL) {
@@ -1170,7 +1170,7 @@ static status_t
 create_client_vm(radeon_client* client, gfx8::Engine* engine)
 {
 	ClientVmAllocator* allocator = new(std::nothrow) ClientVmAllocator(
-		client->gpu, client->info->shared_info->frame_buffer);
+		client->gpu, client->info->frame_buffer);
 	if (allocator == NULL)
 		return B_NO_MEMORY;
 
@@ -1358,7 +1358,7 @@ allocate_bo_memory(radeon_client* client, radeon_bo& bo, uint64 alignment)
 			gpu->allocations++;
 		mutex_unlock(&gpu->lock);
 		if (status == B_OK) {
-			memset(client->info->shared_info->frame_buffer + bo.offset, 0,
+			memset(client->info->frame_buffer + bo.offset, 0,
 				bo.size);
 		}
 		return status;
@@ -1550,7 +1550,7 @@ bo_map_cpu(radeon_client* client, void* buffer, size_t length)
 			area = vm_map_physical_memory(client->team, "radeon_hd bo",
 				&address, B_RANDOMIZED_ANY_ADDRESS | B_WRITE_COMBINING_MEMORY,
 				bo.size, protection | B_SHARED_AREA,
-				client->info->shared_info->frame_buffer_phys + bo.offset,
+				client->info->frame_buffer_phys + bo.offset,
 				false);
 		} else {
 			area = vm_clone_area(client->team, "radeon_hd bo", &address,

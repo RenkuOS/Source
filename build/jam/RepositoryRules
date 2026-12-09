@@ -161,7 +161,7 @@ rule RemotePackageRepository repository : architecture : repositoryUrl
 	local packagesChecksumFile
 		= $(repository:G=repository-package-checksum)-checksum ;
 	local thisPackageRepositoryFile = [ Glob [ FDirName
-		$(HAIKU_BUILD_RULES_DIR) repositories HaikuPorts ] :
+		$(HAIKU_BUILD_RULES_DIR) repositories $(repository:G=) ] :
 			$(HAIKU_PACKAGING_ARCH) ] ;
 	MakeLocate $(packagesChecksumFile) : $(repositoriesDir) ;
 	Depends $(packagesChecksumFile) : $(thisPackageRepositoryFile) ;
@@ -196,7 +196,11 @@ rule RemotePackageRepository repository : architecture : repositoryUrl
 	}
 
 	# build the repository info file
+	# A repository with its own template (its name in lower case) uses that.
 	local repositoryInfoTemplate = <repository-info-template>haikuports ;
+	if [ Glob $(HAIKU_TOP)/src/data/repository_infos : $(repository:G=:L) ] {
+		repositoryInfoTemplate = <repository-info-template>$(repository:G=:L) ;
+	}
 	SEARCH on $(repositoryInfoTemplate)
 		= $(HAIKU_TOP)/src/data/repository_infos ;
 	PreprocessPackageOrRepositoryInfo $(repositoryInfo)
