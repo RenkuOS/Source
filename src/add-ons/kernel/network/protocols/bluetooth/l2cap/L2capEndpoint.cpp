@@ -1316,7 +1316,8 @@ L2capEndpoint::_LinkSecurity()
 	bigtime_t now = system_time();
 	if (now >= fSecurityDeadline)
 		return LINK_NOT_SECURE;
-	if (now < fSecurityAskAt || now < connection->authenticatingUntil)
+	if (now < fSecurityAskAt
+		|| now < atomic_get64(&connection->authenticatingUntil))
 		return LINK_SECURING;
 
 	if (connection->authenticated) {
