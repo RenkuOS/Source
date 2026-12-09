@@ -244,18 +244,21 @@ KPPPLCP::Receive(net_buffer *packet, uint16 protocolNumber)
 	if (bufferHeader.Status() < B_OK)
 		return bufferHeader.Status();
 
-	ppp_lcp_packet &data = bufferHeader.Data();
+	// The header may point into the packet, which the state machine frees
+	// (or sends): only these copies are used afterwards.
+	const uint8 code = bufferHeader->code;
+	const uint16 length = ntohs(bufferHeader->length);
+
+	if (length < 4)
+		return B_ERROR;
 
 	// remove padding
 
 	net_buffer *copy = gBufferModule->duplicate(packet);
 
-	if (ntohs(data.length) < 4)
-		return B_ERROR;
-
 	bool handled = true;
 
-	switch (data.code) {
+	switch (code) {
 		case PPP_CONFIGURE_REQUEST:
 			StateMachine().RCREvent(packet);
 			break;
@@ -306,12 +309,12 @@ KPPPLCP::Receive(net_buffer *packet, uint16 protocolNumber)
 	// Try to find LCP extensions that can handle this code.
 	// We must duplicate the packet in order to ask all handlers.
 	int32 index = 0;
-	KPPPLCPExtension *lcpExtension = LCPExtensionFor(data.code, &index);
-	for (; lcpExtension; lcpExtension = LCPExtensionFor(data.code, &(++index))) {
+	KPPPLCPExtension *lcpExtension = LCPExtensionFor(code, &index);
+	for (; lcpExtension; lcpExtension = LCPExtensionFor(code, &(++index))) {
 		if (!lcpExtension->IsEnabled())
 			continue;
 
-		result = lcpExtension->Receive(packet, data.code);
+		result = lcpExtension->Receive(packet, code);
 
 		// check return value and return it on error
 		if (result == B_OK)
