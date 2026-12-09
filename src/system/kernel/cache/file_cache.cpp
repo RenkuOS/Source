@@ -814,6 +814,11 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 		if (lastOffset > startOffset) {
 			// don't return the error, but treat this as a partial read/write
 			*_size = lastOffset - startOffset;
+
+			// unless cache_io() can retry the rest: a fault on the buffer
+			// may have failed only because it could not wait for a page
+			if (error == B_BUSY || error == B_BAD_ADDRESS)
+				return error;
 			return B_OK;
 		}
 
@@ -1034,6 +1039,10 @@ cache_io(void* ref, void* cookie, off_t offset, addr_t buffer,
 		}
 
 		if (status != B_OK) {
+			if (retrySize < lockSize) {
+				// do_cache_io() got part of the way
+				*_size += retrySize;
+			}
 			if (*_size != 0)
 				return B_OK;
 			return status;
