@@ -378,8 +378,12 @@ PostACL(hci_id hciId, net_buffer* buffer)
 			NetBufferPrepend<struct hci_acl_header> bufferHeader(curr_frame);
 			status_t status = bufferHeader.Status();
 			if (status < B_OK) {
+				// the rest would reach the other side as a packet with a
+				// hole: the whole packet is dropped
 				gBufferModule->free(curr_frame);
-				continue;
+				if (next_frame != NULL)
+					gBufferModule->free(next_frame);
+				return status;
 			}
 
 			bufferHeader->handle = pack_acl_handle_flags(handle, flag, 0);
