@@ -559,7 +559,7 @@ icmp6_error_reply(net_protocol* protocol, net_buffer* buffer, net_error error,
 
 	// Append IP header + 8 byte of the original datagram
 	status = gBufferModule->append_restored_header(reply, buffer, 0,
-		std::min(sizeof(ip6_hdr) + 8, sizeof(ip6_hdr) + header.ip6_plen));
+		std::min(sizeof(ip6_hdr) + 8, sizeof(ip6_hdr) + ntohs(header.ip6_plen)));
 	if (status == B_OK) {
 		net_domain* domain = get_domain(buffer);
 

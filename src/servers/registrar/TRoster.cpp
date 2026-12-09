@@ -623,12 +623,13 @@ TRoster::HandleSetSignature(BMessage* request)
 	const char* signature;
 	if (request->FindInt32("team", &team) != B_OK)
 		error = B_BAD_VALUE;
-	if (request->FindString("signature", &signature) != B_OK)
+	if (request->FindString("signature", &signature) != B_OK
+		|| strlen(signature) >= B_MIME_TYPE_LENGTH)
 		error = B_BAD_VALUE;
 	// find the app and set the signature
 	if (error == B_OK) {
 		if (RosterAppInfo* info = fRegisteredApps.InfoFor(team))
-			strcpy(info->signature, signature);
+			strlcpy(info->signature, signature, sizeof(info->signature));
 		else
 			SET_ERROR(error, B_REG_APP_NOT_REGISTERED);
 	}

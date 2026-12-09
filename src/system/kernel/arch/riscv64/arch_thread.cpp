@@ -252,6 +252,11 @@ arch_setup_signal_frame(Thread *thread, struct sigaction *sa,
 	uint8* userStack = get_signal_stack(thread, frame, sa,
 		sizeof(*signalFrameData));
 	// dprintf("  user stack: 0x%" B_PRIxADDR "\n", (addr_t)userStack);
+	// The stack pointer comes from userland, and user_memcpy() also copies
+	// to kernel addresses, so the frame must be checked to be in userland.
+	if (!is_user_address_range(userStack, sizeof(*signalFrameData)))
+		return B_BAD_ADDRESS;
+
 	status_t res = user_memcpy(userStack, signalFrameData,
 		sizeof(*signalFrameData));
 	if (res < B_OK)
