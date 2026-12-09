@@ -5230,6 +5230,14 @@ lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 
 			if (error != B_OK)
 				break;
+
+			if (writable) {
+				// The device writes to the page behind the page tables' back,
+				// so their modified flag won't tell. Without this, a clean
+				// page whose data is also in swap could be dropped after the
+				// I/O, and the old data read back from swap.
+				page->modified = true;
+			}
 		}
 
 		map->Unlock();
