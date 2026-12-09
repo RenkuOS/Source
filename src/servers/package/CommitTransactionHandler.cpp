@@ -36,6 +36,25 @@ using namespace BPackageKit::BPrivate;
 using BPackageKit::BTransactionIssue;
 
 
+// Package names in a transaction request are used as entry names in the
+// transaction and packages directories, so they must be plain entry names.
+static bool
+is_valid_package_entry_name(const BString& name)
+{
+	if (name.IsEmpty() || name == "." || name == ".."
+		|| name.FindFirst('/') >= 0) {
+		return false;
+	}
+
+	for (int32 i = 0; i < name.Length(); i++) {
+		uint8 c = (uint8)name.ByteAt(i);
+		if (c < 0x20 || c == 0x7f)
+			return false;
+	}
+	return true;
+}
+
+
 // #pragma mark - TransactionIssueBuilder
 
 
@@ -297,6 +316,12 @@ CommitTransactionHandler::_GetPackagesToDeactivate(
 
 	for (int32 i = 0; i < packagesToDeactivateCount; i++) {
 		BString packageName = packagesToDeactivate.StringAt(i);
+		if (!is_valid_package_entry_name(packageName)) {
+			WARN("Bad package activation request: malformed package name:"
+				" \"%s\"\n", packageName.String());
+			throw Exception(B_TRANSACTION_BAD_REQUEST)
+				.SetPackageName(packageName);
+		}
 		Package* package = fVolumeState->FindPackage(packageName);
 		if (package == NULL) {
 			throw Exception(B_TRANSACTION_NO_SUCH_PACKAGE)
@@ -330,6 +355,17 @@ CommitTransactionHandler::_ReadPackagesToActivate(
 		WARN("Bad package activation request: malformed transaction"
 			" directory name: \"%s\"\n", transactionDirectoryName.String());
 		throw Exception(B_TRANSACTION_BAD_REQUEST);
+	}
+
+	// check the package names -- they must be simple entry names
+	for (int32 i = 0; i < packagesToActivateCount; i++) {
+		BString packageName = packagesToActivate.StringAt(i);
+		if (!is_valid_package_entry_name(packageName)) {
+			WARN("Bad package activation request: malformed package name:"
+				" \"%s\"\n", packageName.String());
+			throw Exception(B_TRANSACTION_BAD_REQUEST)
+				.SetPackageName(packageName);
+		}
 	}
 
 	// open the directory
@@ -738,6 +774,17 @@ CommitTransactionHandler::_AddGroup(Package* package, const BString& groupName)
 	if ((error == 0 && groupFound != NULL) || error == ERANGE)
 		return;
 
+	// The name is passed to the shell, so it must not contain characters
+	// that can't be escaped.
+	if (!FSUtils::IsShellSafeString(groupName)) {
+		ERROR("Refusing to add group with invalid name \"%s\".\n",
+			groupName.String());
+		throw Exception(B_TRANSACTION_FAILED_TO_ADD_GROUP)
+			.SetPackageName(package->FileName())
+			.SetString1(groupName)
+			.SetSystemError(B_BAD_VALUE);
+	}
+
 	// add it
 	fAddedGroups.insert(groupName.String());
 
@@ -765,6 +812,24 @@ CommitTransactionHandler::_AddUser(Package* package, const BUser& user)
 		sizeof(buffer), &passwdFound);
 	if ((error == 0 && passwdFound != NULL) || error == ERANGE)
 		return;
+
+	// The user data are passed to the shell, so they must not contain
+	// characters that can't be escaped.
+	bool shellSafe = FSUtils::IsShellSafeString(user.Name())
+		&& FSUtils::IsShellSafeString(user.RealName())
+		&& FSUtils::IsShellSafeString(user.Home())
+		&& FSUtils::IsShellSafeString(user.Shell());
+	int32 groupCount = user.Groups().CountStrings();
+	for (int32 i = 0; shellSafe && i < groupCount; i++)
+		shellSafe = FSUtils::IsShellSafeString(user.Groups().StringAt(i));
+	if (!shellSafe) {
+		ERROR("Refusing to add user \"%s\" with invalid data.\n",
+			user.Name().String());
+		throw Exception(B_TRANSACTION_FAILED_TO_ADD_USER)
+			.SetPackageName(package->FileName())
+			.SetString1(user.Name())
+			.SetSystemError(B_BAD_VALUE);
+	}
 
 	// add it
 	fAddedUsers.insert(user.Name().String());
@@ -804,7 +869,6 @@ CommitTransactionHandler::_AddUser(Package* package, const BUser& user)
 	}
 
 	// add the supplementary groups
-	int32 groupCount = user.Groups().CountStrings();
 	for (int32 i = 1; i < groupCount; i++) {
 		commandLine = std::string("groupmod -A ")
 			+ FSUtils::ShellEscapeString(user.Name()).String()

@@ -13,6 +13,7 @@
 
 #include <errno.h>
 #include <map>
+#include <set>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string>
@@ -59,6 +60,16 @@ using namespace BNetworkKit;
 
 
 typedef std::map<std::string, AutoconfigLooper*> LooperMap;
+
+
+static std::string
+join_key(const char* device, const char* name)
+{
+	std::string key(device != NULL ? device : "");
+	key += '\n';
+	key += name != NULL ? name : "";
+	return key;
+}
 
 
 class NetServer : public BServer {
@@ -111,6 +122,7 @@ private:
 			LooperMap			fDeviceMap;
 			BMessenger			fServices;
 			std::map<std::string, BMessage> fPendingJoins;
+			std::set<std::string> fCanceledJoins;
 };
 
 
@@ -252,6 +264,34 @@ NetServer::MessageReceived(BMessage* message)
 		case kMsgAutoJoinNetwork:
 		{
 			_AutoJoinNetwork(*message);
+			break;
+		}
+
+		case kMsgWPAJoinNetworkReply:
+		{
+			status_t status;
+			if (message->FindInt32("status", &status) != B_OK)
+				break;
+
+			const char* device = message->GetString("device", NULL);
+			const char* name = message->GetString("name", NULL);
+			bool automatic = message->GetBool("automatic", false);
+			if (device == NULL || name == NULL || name[0] == '\0')
+				break;
+
+			// B_CANCELED means the user dismissed the password dialog.
+			// B_NOT_ALLOWED is used for an automatic join that has no usable
+			// credentials; retrying it would only produce the same failure.
+			if (status == B_CANCELED
+				|| (automatic && status == B_NOT_ALLOWED)) {
+				fCanceledJoins.insert(join_key(device, name));
+				syslog(LOG_INFO, "net_server: auto join of \"%s\" on %s "
+					"disabled until a user join\n", name, device);
+			} else if (!automatic && status == B_OK) {
+				fCanceledJoins.erase(join_key(device, name));
+				syslog(LOG_INFO, "net_server: auto join of \"%s\" on %s "
+					"re-enabled after user join\n", name, device);
+			}
 			break;
 		}
 
@@ -1064,6 +1104,13 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 		}
 
 		if (status == B_OK) {
+			if (fCanceledJoins.find(join_key(name, network.name))
+					!= fCanceledJoins.end()) {
+				printf("auto join network \"%s\" skipped after cancel\n",
+					network.name);
+				continue;
+			}
+
 			status = _JoinNetwork(message, mac != NULL ? &link : NULL,
 				network.name);
 			printf("auto join network \"%s\": %s\n", network.name,
@@ -1211,10 +1258,12 @@ NetServer::_JoinNetwork(const BMessage& message, const BNetworkAddress* address,
 		status = join.AddUInt32("authentication", network.authentication_mode);
 	if (status == B_OK && password != NULL)
 		status = join.AddString("password", password);
+	if (status == B_OK && message.what == kMsgAutoJoinNetwork)
+		status = join.AddBool("automatic", true);
 	if (status != B_OK)
 		return status;
 
-	status = wpaSupplicant.SendMessage(&join);
+	status = wpaSupplicant.SendMessage(&join, this);
 	if (status != B_OK)
 		return status;
 
