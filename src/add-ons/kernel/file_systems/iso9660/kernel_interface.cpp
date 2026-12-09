@@ -110,10 +110,15 @@ fs_scan_partition(int fd, partition_data* partition, void* _cookie)
 {
 	iso9660_info* info = (iso9660_info*)_cookie;
 
+	if (info->logical_block_size == 0
+		|| (info->logical_block_size & (info->logical_block_size - 1)) != 0
+		|| info->max_blocks <= 0)
+		return B_BAD_DATA;
+
 	partition->status = B_PARTITION_VALID;
 	partition->flags |= B_PARTITION_FILE_SYSTEM | B_PARTITION_READ_ONLY ;
-	partition->block_size = ISO_PVD_SIZE;
-	partition->content_size = ISO_PVD_SIZE * info->max_blocks;
+	partition->block_size = info->logical_block_size;
+	partition->content_size = (off_t)info->logical_block_size * info->max_blocks;
 	partition->content_name = strdup(info->PreferredName());
 
 	if (partition->content_name == NULL)
