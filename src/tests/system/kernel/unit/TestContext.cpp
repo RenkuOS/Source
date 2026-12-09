@@ -6,6 +6,9 @@
 
 #include "TestContext.h"
 
+#include <new>
+#include <stdlib.h>
+
 #include <util/AutoLock.h>
 
 #include "Test.h"
