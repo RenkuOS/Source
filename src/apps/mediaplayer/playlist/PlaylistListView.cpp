@@ -258,6 +258,7 @@ PlaylistListView::~PlaylistListView()
 	delete fPlaylistObserver;
 	fController->RemoveListener(fControllerObserver);
 	delete fControllerObserver;
+	delete fDropContextMenu;
 }
 
 
