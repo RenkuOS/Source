@@ -186,7 +186,7 @@ AutoconfigLooper::_ConfigureIPv4Failed()
 	address.AddString("address", string);
 	message.AddMessage("address", &address);
 
-	fTarget.SendMessage(&message);
+	fTarget.SendMessage(&message, this);
 }
 
 
