@@ -926,7 +926,8 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			if (link.Read<size_t>(&areaOffset) == B_OK) {
 				// TODO: choose the right HWInterface with regards to the
 				// screenID
-				bitmap.SetTo(gBitmapManager->CloneFromClient(clientArea, areaOffset,
+				bitmap.SetTo(gBitmapManager->CloneFromClient(ClientTeam(),
+					clientArea, areaOffset,
 					frame, colorSpace, flags, bytesPerRow), true);
 			}
 
@@ -1767,6 +1768,12 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 			}
 
+			if (offset > fontAreaInfo.size) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				delete_area(fontAreaCloneID);
+				break;
+			}
 			size_t fontMemorySize = fontAreaInfo.size - offset;
 
 			if (size == 0)
