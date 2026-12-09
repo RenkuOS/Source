@@ -12,4 +12,6 @@ HAIKU_REV=main
 # Still upstream: there is no RenkuOS/buildtools fork yet. Point this at ours
 # when there is one.
 BUILDTOOLS_REPO=https://github.com/haiku/buildtools.git
-BUILDTOOLS_REV=master
+# Held on the last commit before the GCC 15.3 merge (9ad08cb29e) until
+# main builds with GCC 15 (#716) and arm64 leaves gcc 13 (RenkuOSPorts #23).
+BUILDTOOLS_REV=33d46bf5c300bd34cd07c596431e4545c754ac03

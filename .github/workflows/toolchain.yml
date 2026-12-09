@@ -188,8 +188,10 @@ jobs:
 #
 # 2. The image tag encodes only the buildtools revision. If the haiku pin moves
 #    while buildtools does not, the tag is unchanged and the old image is
-#    overwritten. Fine while both track a branch; revisit if either is ever
-#    pinned to a SHA.
+#    overwritten. buildtools is now pinned to a SHA while haiku tracks main,
+#    so every weekly run overwrites the SHA tag with newer haiku headers: the
+#    tag names the compiler, not a fixed image. Add the haiku revision to the
+#    tag if a reproducible image is ever needed.
 #
 # Previously listed here and now fixed: build-toolchain.sh took its repository
 # URLs from hardcoded Gerrit paths and could not accept a commit SHA. Both are

@@ -606,16 +606,27 @@ f12_init(rmi4_device* device)
 	// Data 1: one 8 byte object per finger. The data registers are read as
 	// one block from the data base, up to the end of Data 1.
 	if (status == B_OK) {
+		// The sizes come from the device: stop adding them up before they
+		// can wrap around, as soon as the objects could no longer start
+		// within one SMBus block.
 		uint32 offset = 0;
+		bool tooFar = false;
 		item = NULL;
 		for (int i = 0; i < data->count; i++) {
 			if (data->items[i].reg == 1) {
 				item = &data->items[i];
 				break;
 			}
+			if (data->items[i].size > I2C_SMBUS_BLOCK_MAX - 8 - offset) {
+				tooFar = true;
+				break;
+			}
 			offset += data->items[i].size;
 		}
-		if (item == NULL || item->subpacketCount == 0) {
+		if (tooFar) {
+			TRACE_ALWAYS("F12 objects beyond one SMBus block\n");
+			status = B_NOT_SUPPORTED;
+		} else if (item == NULL || item->subpacketCount == 0) {
 			TRACE_ALWAYS("F12 reports no objects (data 1)\n");
 			status = B_NOT_SUPPORTED;
 		} else {

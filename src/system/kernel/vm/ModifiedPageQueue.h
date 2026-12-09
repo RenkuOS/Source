@@ -39,6 +39,8 @@ private:
 private:
 	static	ConditionVariable	sUnderQuotaCondition;
 	static	int64				sGlobalModifiedCount;
+	static	int32				sActiveQueueCount;
+									// queues with modified pages, as last reported
 			int64				fLastReportedModifiedCount = 0;
 
 	static	bigtime_t			sGlobalEstimatedWriteDuration;
