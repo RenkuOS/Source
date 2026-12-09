@@ -38,4 +38,8 @@ echo "	# source packages"
 list source | sed 's/_source-.*$//' | sed 's/^/	/'
 echo "	:"
 echo "	# debuginfo packages"
+echo "	:"
+# The server has no <url>/<sha256>/ snapshot directories.
+echo "	# URL layout"
+echo "	plain"
 echo "	;"
