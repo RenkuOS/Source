@@ -60,6 +60,8 @@
 	// new fragments are dropped while this many bytes are queued
 #define FRAGMENT_OVERHEAD		256
 	// estimated memory used by a fragment besides its data
+#define MAX_FRAGMENTS_PER_PACKET	64
+	// fragments kept for one reassembly context
 
 
 typedef DoublyLinkedList<struct net_buffer,
@@ -91,6 +93,8 @@ public:
 			const ipv4_packet_key& Key() const { return fKey; }
 			net_timer&			Timer() { return fTimer; }
 			FragmentPacket*&	HashTableLink() { return fNext; }
+			bigtime_t			LastFragmentTime() const
+									{ return fLastFragmentTime; }
 
 	static	void				StaleTimer(struct net_timer* timer, void* data);
 	static	void				DeleteRemoved(FragmentPacket* packet);
@@ -104,6 +108,8 @@ private:
 			int32				fBytesLeft;
 			int32				fMemory;
 			FragmentList		fFragments;
+			uint32				fFragmentCount;
+			bigtime_t			fLastFragmentTime;
 			net_timer			fTimer;
 };
 
@@ -257,7 +263,9 @@ FragmentPacket::FragmentPacket(const ipv4_packet_key& key)
 	fReceivedLastFragment(false),
 	fLastFragmentEnd(0),
 	fBytesLeft(IP_MAXPACKET),
-	fMemory(0)
+	fMemory(0),
+	fFragmentCount(0),
+	fLastFragmentTime(system_time())
 {
 	gStackModule->init_timer(&fTimer, FragmentPacket::StaleTimer, this);
 }
@@ -287,8 +295,9 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 	// alive forever.
 
 	if (start >= end) {
-		// invalid fragment
-		return B_BAD_DATA;
+		// Invalid fragment; consume it rather than leaking the buffer.
+		gBufferModule->free(buffer);
+		return B_OK;
 	}
 
 	// No data may lie beyond the end of the last fragment, and there can
@@ -349,6 +358,14 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 		TRACE("    remove trailer %d bytes", end - next->fragment.start);
 		gBufferModule->remove_trailer(buffer, end - next->fragment.start);
 		end = next->fragment.start;
+	}
+
+	if (start >= end) {
+		// The overlapping parts already contain this fragment's data.
+		fMemory -= memory;
+		atomic_add(&sFragmentMemory, -memory);
+		gBufferModule->free(buffer);
+		return B_OK;
 	}
 
 	// Now try if we can already merge the fragments together
@@ -420,11 +437,21 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 
 	// We couldn't merge the fragments, so we need to add it as is
 
+	if (fFragmentCount >= MAX_FRAGMENTS_PER_PACKET) {
+		// Do not let one reassembly context grow without bound. The
+		// context remains bounded and is still subject to its normal timeout.
+		fMemory -= memory;
+		atomic_add(&sFragmentMemory, -memory);
+		gBufferModule->free(buffer);
+		return B_OK;
+	}
+
 	TRACE("    new fragment: %p, bytes %d-%d", buffer, start, end);
 
 	buffer->fragment.start = start;
 	buffer->fragment.end = end;
 	fFragments.InsertBefore(next, buffer);
+	fFragmentCount++;
 
 	// update length of the hole, if any
 	fBytesLeft -= end - start;
@@ -600,6 +627,27 @@ dump_ipv4_multicast(int argc, char** argv)
 }
 
 
+static void
+evict_oldest_fragment_packet()
+{
+	FragmentTable::Iterator iterator = sFragmentHash.GetIterator();
+	FragmentPacket* oldest = NULL;
+	FragmentPacket* packet;
+	while ((packet = iterator.Next()) != NULL) {
+		if (oldest == NULL
+			|| packet->LastFragmentTime() < oldest->LastFragmentTime()) {
+			oldest = packet;
+		}
+	}
+
+	if (oldest == NULL)
+		return;
+
+	sFragmentHash.Remove(oldest);
+	FragmentPacket::DeleteRemoved(oldest);
+}
+
+
 /*!	Attempts to re-assemble fragmented packets.
 	\return B_OK if everything went well; if it could reassemble the packet, \a _buffer
 		will point to its buffer, otherwise, it will be \c NULL.
@@ -637,7 +685,7 @@ reassemble_fragments(const ipv4_header &header, net_buffer** _buffer)
 	FragmentPacket* packet = sFragmentHash.Lookup(key);
 	if (packet == NULL) {
 		if (sFragmentHash.CountElements() >= MAX_FRAGMENT_PACKETS)
-			return B_NO_MEMORY;
+			evict_oldest_fragment_packet();
 
 		// New fragment packet
 		packet = new (std::nothrow) FragmentPacket(key);
