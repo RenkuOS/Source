@@ -6,6 +6,7 @@
 
 #include "ImageCache.h"
 
+#include <limits.h>
 #include <new>
 
 #include <Autolock.h>
@@ -19,6 +20,10 @@
 #include <AutoDeleter.h>
 
 #include "ShowImageConstants.h"
+
+
+// BBitmap refuses bitmaps of more than about this many pixels
+static const int64 kMaxBitmapPixels = INT_MAX / 4;
 
 
 //#define TRACE_CACHE
@@ -261,6 +266,11 @@ ImageCache::_RetrieveImage(QueueEntry* queueEntry, CacheEntry** _entry)
 
 	// Translate image data and create a new ShowImage window
 
+	// let the translator decode a reduced image of a picture too large
+	// for a BBitmap (if it can)
+	if (ioExtension.AddInt64("bitmap:maxPixels", kMaxBitmapPixels) != B_OK)
+		return B_NO_MEMORY;
+
 	BBitmapStream outstream;
 
 	status = roster->Identify(&file, &ioExtension, &info, 0, NULL,
@@ -287,6 +297,8 @@ ImageCache::_RetrieveImage(QueueEntry* queueEntry, CacheEntry** _entry)
 	entry->bitmap = bitmap;
 	entry->type = info.name;
 	entry->mimeType = info.MIME;
+	entry->fullWidth = ioExtension.GetInt32("bitmap:fullWidth", 0);
+	entry->fullHeight = ioExtension.GetInt32("bitmap:fullHeight", 0);
 
 	// get the number of documents (pages) if it has been supplied
 	int32 documentCount = 0;
@@ -390,4 +402,9 @@ ImageCache::_BuildNotification(CacheEntry* entry, BMessage& message)
 	message.AddInt32("pageCount", entry->pageCount);
 	message.AddPointer("bitmap", (void*)entry->bitmap);
 	message.AddPointer("bitmapOwner", (void*)entry->bitmapOwner);
+	if (entry->fullWidth > 0 && entry->fullHeight > 0) {
+		// the bitmap is a reduced image of a larger picture
+		message.AddInt32("fullWidth", entry->fullWidth);
+		message.AddInt32("fullHeight", entry->fullHeight);
+	}
 }
