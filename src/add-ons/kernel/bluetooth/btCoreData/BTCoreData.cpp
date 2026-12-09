@@ -63,7 +63,7 @@ PostEvent(bluetooth_device* ndev, void* event, size_t size)
 			conn->encrypted = data->encrypt_mode != 0;
 			conn->authenticated = false;
 			conn->securityFailed = false;
-			conn->authenticatingUntil = 0;
+			atomic_set64(&conn->authenticatingUntil, 0);
 			conn->securityRequests = 0;
 			conn->encryptionRequests = 0;
 			TRACE("%s: Registered connection handle=%#x\n", __func__,
@@ -104,7 +104,7 @@ PostEvent(bluetooth_device* ndev, void* event, size_t size)
 					== HCI_EVENT_PIN_CODE_REQ
 				|| outgoingEvent->ecode == HCI_EVENT_USER_CONFIRMATION_REQUEST
 				? 60000000 : 10000000;
-			conn->authenticatingUntil = system_time() + duration;
+			atomic_set64(&conn->authenticatingUntil, system_time() + duration);
 			break;
 		}
 
@@ -118,7 +118,7 @@ PostEvent(bluetooth_device* ndev, void* event, size_t size)
 				ndev->index);
 			if (conn != NULL && data->status != BT_OK) {
 				conn->securityFailed = true;
-				conn->authenticatingUntil = 0;
+				atomic_set64(&conn->authenticatingUntil, 0);
 			}
 			break;
 		}
@@ -133,7 +133,7 @@ PostEvent(bluetooth_device* ndev, void* event, size_t size)
 				ndev->index);
 			if (conn == NULL)
 				break;
-			conn->authenticatingUntil = 0;
+			atomic_set64(&conn->authenticatingUntil, 0);
 			if (data->status == BT_OK) {
 				// after a refused key, a new pairing that succeeded
 				conn->authenticated = true;
@@ -153,7 +153,7 @@ PostEvent(bluetooth_device* ndev, void* event, size_t size)
 				ndev->index);
 			if (conn == NULL)
 				break;
-			conn->authenticatingUntil = 0;
+			atomic_set64(&conn->authenticatingUntil, 0);
 			if (data->status == BT_OK) {
 				conn->encrypted = data->encrypt != 0;
 				if (conn->encrypted)
@@ -175,7 +175,7 @@ PostEvent(bluetooth_device* ndev, void* event, size_t size)
 			if (conn != NULL && data[0] == BT_OK) {
 				conn->encrypted = true;
 				conn->securityFailed = false;
-				conn->authenticatingUntil = 0;
+				atomic_set64(&conn->authenticatingUntil, 0);
 			}
 			break;
 		}
