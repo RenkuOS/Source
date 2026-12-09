@@ -24,10 +24,20 @@
 	folder, too). All requests to the mounted path will be passed to the
 	corresponding node of the bound (source) filesystem.
 
-	TODO: node monitoring!
+	Mount parameters:
+	- "source": the folder to bind (required)
+	- "include": comma-separated list of patterns; only matching entries in
+	  the mount root are visible
+	- "exclude": comma-separated list of patterns; matching entries in the
+	  mount root are hidden
 
-	TODO: path filter, such that /dev can be bind-mounted with only a subset
-		  of entries
+	Patterns support '*' and '?'. The filter applies to names directly below
+	the mount root; once a directory is visible, its whole subtree is visible.
+	This makes it possible to expose a subset of /dev, for example:
+
+		source=/dev;include=null,zero,full,random,urandom,tty,ptmx,pt,tt,fd
+
+	TODO: node monitoring!
 
 	TODO: Since the source node IDs are used for our nodes, this doesn't work
 		  for source trees with submounts.
