@@ -1019,6 +1019,11 @@ cache_io(void* ref, void* cookie, off_t offset, addr_t buffer,
 		const uint32 lockFlags = doWrite ? 0 : B_READ_DEVICE;
 		const size_t lockSize = retrySize;
 		status = lock_memory((void*)retryBuffer, lockSize, lockFlags);
+		if (status != B_OK && status != B_NO_MEMORY) {
+			// The buffer cannot be used (e.g. it is read-only, and we are
+			// reading). Report that like any other bad buffer.
+			status = B_BAD_ADDRESS;
+		}
 
 		if (status == B_OK) {
 			thread_get_current_thread()->page_fault_waits_allowed--;
