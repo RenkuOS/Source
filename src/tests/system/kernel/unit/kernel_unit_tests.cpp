@@ -19,6 +19,7 @@
 #include "TestManager.h"
 #include "TestOutput.h"
 
+#include "LowResourceTests.h"
 #include "lock/LockTestSuite.h"
 
 
@@ -295,6 +296,7 @@ init_driver(void)
 
 	// register test suites
 	sTestManager->AddTest(create_lock_test_suite());
+	sTestManager->AddTest(create_low_resource_test_suite());
 
 	return B_OK;
 }
