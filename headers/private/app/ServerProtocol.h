@@ -391,6 +391,9 @@ enum {
 	AS_SCREEN_SET_ROTATION,
 	AS_SCREEN_GET_ROTATION,
 
+	// A window's contents from its compositor buffer, scaled into a bitmap
+	AS_GET_WINDOW_PREVIEW,
+
 	AS_LAST_CODE
 };
 
@@ -401,6 +404,13 @@ enum {
 	AS_SCREEN_OBSERVER_START	= 'RSos',
 	AS_SCREEN_OBSERVER_STOP		= 'RSoe',
 	AS_SCREEN_OBSERVER_READ		= 'RSor',
+};
+
+// RenkuOS: lets a window that draws its own title bar hand the drag that
+// begins there over to app_server. Takes the window's client token (int32),
+// and replies B_OK if the window now follows the pointer.
+enum {
+	AS_BEGIN_WINDOW_DRAG		= 'RSwd',
 };
 
 // bitmap allocation flags

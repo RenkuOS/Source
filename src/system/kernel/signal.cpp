@@ -1203,6 +1203,25 @@ handle_signals(Thread* thread)
 						continue;
 					}
 
+					if (!killTeam && thread == team->main_thread) {
+						// A real SIGKILLTHR sent to the main thread while an
+						// exec is handed over to it, e.g. by
+						// kill_thread(main), collapses with the hand-over's
+						// one, and the exec runs instead. We accept that
+						// outcome of the race: the exec ends the old image's
+						// main thread as well.
+						teamLocker.Lock();
+						bool execHandedOver = team->exec_args != NULL
+							&& !team->exit.initialized;
+						teamLocker.Unlock();
+
+						if (execHandedOver) {
+							signalHandledCaller.Done();
+							team_exec_handed_over();
+								// won't return
+						}
+					}
+
 					if (killTeam || thread == team->main_thread) {
 						// The signal is terminal for the team or the thread is
 						// the main thread. In either case the team is going
@@ -1272,7 +1291,18 @@ handle_signals(Thread* thread)
 
 		locker.Unlock();
 
-		setup_signal_frame(thread, &handler, signal, oldBlockMask);
+		if (setup_signal_frame(thread, &handler, signal, oldBlockMask)
+				!= B_OK) {
+			// The frame could not be written to the stack. Returning to the
+			// code that raised the signal would raise it again forever, so
+			// kill the team with SIGSEGV, as its handler could not run either.
+			{
+				InterruptsWriteSpinLocker teamLocker(thread->team_lock);
+				thread->team->SignalActionFor(SIGSEGV).sa_handler = SIG_DFL;
+			}
+			Signal segv(SIGSEGV, SEGV_ACCERR, EFAULT, thread->team->id);
+			send_signal_to_thread_forced(thread, segv);
+		}
 
 		// Reset sigsuspend_original_unblocked_mask. It would have been set by
 		// sigsuspend_internal(). In that case, above we set oldBlockMask
@@ -2033,9 +2063,12 @@ static status_t
 sigaction_internal(int signal, const struct sigaction* act,
 	struct sigaction* oldAction)
 {
-	if (signal < 1 || signal > MAX_SIGNAL_NUMBER
-		|| (SIGNAL_TO_MASK(signal) & ~BLOCKABLE_SIGNALS) != 0)
+	if (signal < 1 || signal > MAX_SIGNAL_NUMBER)
 		return B_BAD_VALUE;
+	if ((SIGNAL_TO_MASK(signal) & ~BLOCKABLE_SIGNALS) != 0
+		&& act != NULL && act->sa_handler != SIG_DFL) {
+		return B_BAD_VALUE;
+	}
 
 	// get and lock the team
 	Team* team = thread_get_current_thread()->team;
@@ -2470,7 +2503,8 @@ _user_set_signal_stack(const stack_t* newUserStack, stack_t* oldUserStack)
 				return B_NO_MEMORY;
 			if (onStack)
 				return B_NOT_ALLOWED;
-			if (!IS_USER_ADDRESS(newStack.ss_sp))
+			// The whole stack must be in userland.
+			if (!is_user_address_range(newStack.ss_sp, newStack.ss_size))
 				return B_BAD_VALUE;
 
 			thread->signal_stack_base = (addr_t)newStack.ss_sp;

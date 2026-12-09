@@ -6,6 +6,7 @@ UsePrivateKernelHeaders ;
 SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src system kernel cache ] ;
 SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src system kernel util ] ;
 UseHeaders [ FDirName $(HAIKU_TOP) src system kernel cache ] ;
+UseHeaders [ FDirName $(HAIKU_TOP) src system kernel device_manager ] ;
 
 StdBinCommands
 	cache_control.cpp
@@ -16,7 +17,7 @@ SimpleTest file_cache_resize_races_test :
 
 SimpleTest block_cache_test :
 	block_cache_test.cpp
-	: libkernelland_emu.so ;
+	: libkernelland_emu.so [ TargetLibsupc++ ] ;
 
 SimpleTest file_map_test :
 	file_map_test.cpp

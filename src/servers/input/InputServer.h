@@ -106,6 +106,8 @@ class _BMethodAddOn_ {
 	private:
 		BInputServerMethod* fMethod;
 		char* fName;
+		BLocker fIconLock;
+			// for the two icons: a method may set them from any thread
 		uchar fIcon[16*16*1];
 		uint8* fVectorIcon;
 		size_t fVectorIconSize;

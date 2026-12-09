@@ -214,6 +214,28 @@ BTextView::StyleBuffer::IsValidNullStyle() const
 }
 
 
+/*!	Every style in the UI text color, marked by its alpha (that of \a color),
+	takes \a color. Returns whether any did.
+*/
+bool
+BTextView::StyleBuffer::SetUIColor(const rgb_color& color)
+{
+	bool changed = false;
+	for (int32 i = 0; i < fStyleRecord.ItemCount(); i++) {
+		rgb_color& recordColor = fStyleRecord[i]->style.color;
+		if (recordColor.alpha == color.alpha && recordColor != color) {
+			recordColor = color;
+			changed = true;
+		}
+	}
+	if (fNullStyle.color.alpha == color.alpha && fNullStyle.color != color) {
+		fNullStyle.color = color;
+		changed = true;
+	}
+	return changed;
+}
+
+
 void
 BTextView::StyleBuffer::SyncNullStyle(int32 offset)
 {

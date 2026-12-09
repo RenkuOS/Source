@@ -1054,6 +1054,17 @@ DefaultWindowBehaviour::ModifiersChanged(int32 modifiers)
 
 
 bool
+DefaultWindowBehaviour::BeginDrag(BPoint where)
+{
+	if (fState.IsSet() || (fWindow->Flags() & B_NOT_MOVABLE) != 0)
+		return false;
+
+	_NextState(new(std::nothrow) DragState(*this, where, false, false));
+	return fState.IsSet();
+}
+
+
+bool
 DefaultWindowBehaviour::AlterDeltaForSnap(Window* window, BPoint& delta,
 	bigtime_t now)
 {

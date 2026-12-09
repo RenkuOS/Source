@@ -51,8 +51,11 @@ printf(const char *format, ...)
 	va_start(args, format);
 	int length = vsnprintf(buffer, sizeof(buffer), format, args);
 	va_end(args);
+	// vsnprintf() returns the length of the message, not of what it wrote
+	if (length >= (int)sizeof(buffer))
+		length = sizeof(buffer) - 1;
 
-	_kern_write(STDERR_FILENO, 0, buffer, length);
+	_kern_write(STDERR_FILENO, -1, buffer, length);
 
 	return length;
 }

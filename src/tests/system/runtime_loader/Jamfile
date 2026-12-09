@@ -4,3 +4,4 @@ UsePrivateHeaders runtime_loader ;
 UsePrivateSystemHeaders ;
 
 SimpleTest hook_test : hook_test.cpp ;
+SimpleTest runtime_loader_printf_test : runtime_loader_printf_test.cpp ;

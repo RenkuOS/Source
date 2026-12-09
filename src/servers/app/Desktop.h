@@ -53,6 +53,7 @@ class DrawingEngine;
 class Compositor;
 class HWInterface;
 class ServerApp;
+class ServerBitmap;
 class Window;
 class WorkspacesView;
 struct server_read_only_memory;
@@ -236,6 +237,8 @@ public:
 			Window*				MouseEventWindow() const
 									{ return fMouseEventWindow; }
 			void				SetMouseEventWindow(Window* window);
+			status_t			BeginWindowDrag(int32 clientToken,
+									team_id team);
 
 			void				SetViewUnderMouse(const Window* window,
 									int32 viewToken);
@@ -274,6 +277,9 @@ public:
 									BPrivate::LinkSender& sender);
 			void				WriteWindowOrder(int32 workspace,
 									BPrivate::LinkSender& sender);
+			status_t			GetWindowPreview(int32 windowToken,
+									ServerBitmap* bitmap, uint32 flags,
+									BRect& used);
 
 			//! The window lock must be held when accessing a window list!
 			WindowList&			CurrentWindows();

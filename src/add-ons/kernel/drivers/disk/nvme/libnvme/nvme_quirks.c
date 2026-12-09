@@ -73,6 +73,11 @@ static const struct nvme_quirk nvme_quirks[] = {
 		NVME_QUIRK_DELAY_AFTER_RDY
 	},
 	{
+		/* SK hynix PC300: hangs with APST (all I/O stops, no interrupts) */
+		{ 0x1c5c, 0x1285, NVME_PCI_ANY_ID, NVME_PCI_ANY_ID },
+		NVME_QUIRK_NO_APST
+	},
+	{
 		{ 0x0000, 0x0000, 0x0000, 0x0000 },
 		0
 	}

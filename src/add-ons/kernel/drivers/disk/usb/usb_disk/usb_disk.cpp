@@ -34,6 +34,9 @@
 
 #define MAX_IO_BLOCKS					(256)
 
+static const bigtime_t kDefaultCommandTimeout = 10 * 1000 * 1000;
+static const bigtime_t kMaxCommandTimeout = 3600LL * 1000 * 1000;
+
 #define USB_DISK_DEVICE_MODULE_NAME		"drivers/disk/usb_disk/device_v1"
 #define USB_DISK_DRIVER_MODULE_NAME		"drivers/disk/usb_disk/driver_v1"
 #define USB_DISK_DEVICE_ID_GENERATOR	"usb_disk/device_id"
@@ -242,7 +245,7 @@ usb_disk_transfer_data(disk_device *device, bool directionIn, const transfer_dat
 	mutex_unlock(&device->lock);
 	do {
 		result = acquire_sem_etc(device->notify, 1, B_RELATIVE_TIMEOUT,
-			10 * 1000 * 1000);
+			device->command_timeout);
 		if (result == B_TIMED_OUT) {
 			// Cancel the transfer and collect the sem that should now be
 			// released through the callback on cancel. Handling of device
@@ -422,6 +425,23 @@ usb_disk_operation_interrupt(device_lun *lun, uint8* operation,
 }
 
 
+/*!	Whether the last command was refused in a way a CD drive does routinely:
+	cdda's CD-TEXT read on a disc without CD-TEXT, file system probes reading
+	an audio track, libdvdcss probing a DVD. Mounting one audio CD logged
+	dozens of these.
+*/
+static bool
+usb_disk_routine_refusal(device_lun *lun)
+{
+	if (lun->device_type != B_CD || !lun->last_sense_valid)
+		return false;
+	uint8 key = lun->last_sense[2] & 0x0f;
+	return key == SCSI_SENSE_KEY_ILLEGAL_REQUEST
+		|| key == SCSI_SENSE_KEY_NOT_READY
+		|| key == SCSI_SENSE_KEY_UNIT_ATTENTION;
+}
+
+
 status_t
 usb_disk_operation_bulk(device_lun *lun, uint8 *operation, size_t operationLength,
 	const transfer_data& data, size_t *dataLength,
@@ -561,12 +581,17 @@ usb_disk_operation_bulk(device_lun *lun, uint8 *operation, size_t operationLengt
 					return B_ERROR;
 
 				// the operation is complete but has failed at the SCSI level
-				if (operation[0] != SCSI_TEST_UNIT_READY_6) {
+				result = usb_disk_request_sense(lun, _action);
+
+				// Logged once the sense data is in, so that refusals a raw
+				// command's caller gets as sense data, and those a CD drive
+				// gives routinely, stay out of the log.
+				if (operation[0] != SCSI_TEST_UNIT_READY_6
+					&& !device->pass_through
+					&& !usb_disk_routine_refusal(lun)) {
 					TRACE_ALWAYS("operation %#" B_PRIx8
 						" failed at the SCSI level\n", operation[0]);
 				}
-
-				result = usb_disk_request_sense(lun, _action);
 				return result == B_OK ? B_ERROR : result;
 			}
 		}
@@ -592,9 +617,9 @@ usb_disk_operation_bulk(device_lun *lun, uint8 *operation, size_t operationLengt
 
 
 static status_t
-usb_disk_operation(device_lun *lun, uint8* operation, size_t opLength,
+usb_disk_operation_once(device_lun *lun, uint8* operation, size_t opLength,
 	const transfer_data& data, size_t *dataLength,
-	bool directionIn, err_act *_action = NULL)
+	bool directionIn, err_act *_action)
 {
 	if (lun->device->is_ufi) {
 		return usb_disk_operation_interrupt(lun, operation,
@@ -603,6 +628,66 @@ usb_disk_operation(device_lun *lun, uint8* operation, size_t opLength,
 		return usb_disk_operation_bulk(lun, operation, opLength,
 			data, dataLength, directionIn, _action);
 	}
+}
+
+
+/*!	Sends START UNIT to a unit that asked for it. Without the load/eject bit,
+	so that it doesn't close the tray of a CD drive.
+*/
+static status_t
+usb_disk_start_unit(device_lun *lun)
+{
+	uint8 commandBlock[12];
+	memset(commandBlock, 0, sizeof(commandBlock));
+	commandBlock[0] = SCSI_START_STOP_UNIT_6;
+	commandBlock[1] = lun->logical_unit_number << 5;
+	commandBlock[4] = 1;
+
+	transfer_data data;
+	data.vecs = NULL;
+	err_act action = err_act_ok;
+	return usb_disk_operation_once(lun, commandBlock, 6, data, NULL, false,
+		&action);
+}
+
+
+static status_t
+usb_disk_operation(device_lun *lun, uint8* operation, size_t opLength,
+	const transfer_data& data, size_t *dataLength,
+	bool directionIn, err_act *_action = NULL)
+{
+	// The callees set the action only on some errors. A start request left
+	// over from an earlier command must not count as this one's.
+	err_act action = _action != NULL ? *_action : err_act_ok;
+	if (action == err_act_start)
+		action = err_act_ok;
+	const size_t length = dataLength != NULL ? *dataLength : 0;
+	status_t result = usb_disk_operation_once(lun, operation, opLength, data,
+		dataLength, directionIn, &action);
+
+	// A stopped unit refuses commands with 04/02 "logical unit not ready,
+	// initializing command required" until it is started. Start it once and
+	// retry the command, as scsi_periph does for SCSI and ATAPI drives
+	// (periph_safe_exec()). Not for TEST UNIT READY: as in scsi_periph's media
+	// check, that only reports the unit not ready, so the media status poll
+	// never starts anything. Not for a raw command either: its caller gets
+	// the sense data and decides.
+	if (result != B_OK && action == err_act_start
+		&& !lun->device->pass_through
+		&& operation[0] != SCSI_TEST_UNIT_READY_6
+		&& operation[0] != SCSI_REQUEST_SENSE_6
+		&& operation[0] != SCSI_START_STOP_UNIT_6
+		&& usb_disk_start_unit(lun) == B_OK) {
+		if (dataLength != NULL)
+			*dataLength = length;
+		action = err_act_ok;
+		result = usb_disk_operation_once(lun, operation, opLength, data,
+			dataLength, directionIn, &action);
+	}
+
+	if (_action != NULL)
+		*_action = action;
+	return result;
 }
 
 
@@ -700,7 +785,8 @@ usb_disk_request_sense(device_lun *lun, err_act *_action)
 		&status);
 
 	if (parameter.sense_key > SCSI_SENSE_KEY_NOT_READY
-		&& parameter.sense_key != SCSI_SENSE_KEY_UNIT_ATTENTION) {
+		&& parameter.sense_key != SCSI_SENSE_KEY_UNIT_ATTENTION
+		&& !lun->device->pass_through && !usb_disk_routine_refusal(lun)) {
 		TRACE_ALWAYS("request_sense: key: 0x%02x; asc: 0x%02x; ascq: "
 			"0x%02x; %s\n", parameter.sense_key,
 			parameter.additional_sense_code,
@@ -720,7 +806,12 @@ usb_disk_request_sense(device_lun *lun, err_act *_action)
 	} else if (parameter.sense_key == SCSI_SENSE_KEY_UNIT_ATTENTION
 		&& status != B_DEV_NO_MEDIA) {
 		lun->media_present = true;
-	} else if (status == B_DEV_NOT_READY || status == B_DEV_NO_MEDIA) {
+	} else if ((status == B_DEV_NOT_READY || status == B_DEV_NO_MEDIA)
+		&& parameter.sense_key != SCSI_SENSE_KEY_ILLEGAL_REQUEST) {
+		// An illegal request never means that the medium is gone, but the
+		// sense table maps some of its codes to B_DEV_NOT_READY, like 64/00
+		// "Illegal mode for this track", which a CD drive returns for a
+		// read that doesn't suit the track.
 		lun->media_present = false;
 		usb_disk_reset_capacity(lun);
 	} else if (status == B_READ_ONLY_DEVICE) {
@@ -777,24 +868,16 @@ usb_disk_test_unit_ready(device_lun *lun, err_act *_action)
 	uint8 commandBlock[12];
 	memset(commandBlock, 0, sizeof(commandBlock));
 
-	if (lun->device->is_atapi) {
-		commandBlock[0] = SCSI_START_STOP_UNIT_6;
-		commandBlock[1] = lun->logical_unit_number << 5;
-		commandBlock[2] = 0;
-		commandBlock[3] = 0;
-		commandBlock[4] = 1;
-
-		result = usb_disk_operation(lun, commandBlock, 6, NULL, NULL, false,
-			_action);
-	} else {
-		commandBlock[0] = SCSI_TEST_UNIT_READY_6;
-		commandBlock[1] = lun->logical_unit_number << 5;
-		commandBlock[2] = 0;
-		commandBlock[3] = 0;
-		commandBlock[4] = 0;
-		result = usb_disk_operation(lun, commandBlock, 6, NULL, NULL, true,
-			_action);
-	}
+	// TEST UNIT READY for every device, ATAPI ones included, as scsi_periph
+	// polls SCSI and ATAPI drives. START UNIT here would spin the medium up
+	// once a second, and some drives don't report a pending unit attention
+	// to it, so a medium change would go unnoticed. A unit that needs
+	// starting is started by usb_disk_operation() when a command finds it
+	// stopped.
+	commandBlock[0] = SCSI_TEST_UNIT_READY_6;
+	commandBlock[1] = lun->logical_unit_number << 5;
+	result = usb_disk_operation(lun, commandBlock, 6, NULL, NULL, true,
+		_action);
 
 	if (result == B_DEV_INVALID_IOCTL) {
 		lun->device->tur_supported = false;
@@ -822,6 +905,8 @@ usb_disk_inquiry(device_lun *lun)
 	status_t result = B_ERROR;
 	err_act action = err_act_ok;
 	for (uint32 tries = 0; tries < 3; tries++) {
+		// a failed try leaves dataLength at the bytes received
+		dataLength = sizeof(scsi_inquiry_6_parameter);
 		result = usb_disk_operation(lun, commandBlock, 6, &parameter,
 			&dataLength, true, &action);
 		if (result == B_OK || (action != err_act_retry
@@ -899,11 +984,16 @@ usb_disk_update_capacity_16(device_lun *lun)
 	// on the device or the device only clears the unit atention for capacity
 	// reads.
 	for (int32 i = 0; i < 5; i++) {
+		// a failed try leaves dataLength at the bytes received
+		dataLength = sizeof(scsi_read_capacity_16_parameter);
 		result = usb_disk_operation(lun, commandBlock, 16, &parameter,
 			&dataLength, true, &action);
 
+		// The sense table has "medium may have changed" (28/00) as
+		// err_act_fail, so retry that unit attention explicitly.
 		if (result == B_OK || (action != err_act_retry
-				&& action != err_act_many_retries)) {
+				&& action != err_act_many_retries
+				&& result != B_DEV_MEDIA_CHANGED)) {
 			break;
 		}
 	}
@@ -946,11 +1036,16 @@ usb_disk_update_capacity(device_lun *lun)
 	// on the device or the device only clears the unit atention for capacity
 	// reads.
 	for (int32 i = 0; i < 5; i++) {
+		// a failed try leaves dataLength at the bytes received
+		dataLength = sizeof(scsi_read_capacity_10_parameter);
 		result = usb_disk_operation(lun, commandBlock, 10, &parameter,
 			&dataLength, true, &action);
 
+		// The sense table has "medium may have changed" (28/00) as
+		// err_act_fail, so retry that unit attention explicitly.
 		if (result == B_OK || (action != err_act_retry
-				&& action != err_act_many_retries)) {
+				&& action != err_act_many_retries
+				&& result != B_DEV_MEDIA_CHANGED)) {
 			break;
 		}
 
@@ -1108,6 +1203,8 @@ usb_disk_attach(device_node *node, usb_device newDevice, void **cookie)
 	device->tur_supported = true;
 	device->is_atapi = false;
 	device->is_ufi = false;
+	device->pass_through = false;
+	device->command_timeout = kDefaultCommandTimeout;
 	device->luns = NULL;
 
 	// scan through the interfaces to find our bulk-only data interface
@@ -1224,6 +1321,7 @@ usb_disk_attach(device_node *node, usb_device newDevice, void **cookie)
 		lun->should_sync = false;
 		lun->media_present = true;
 		lun->media_changed = true;
+		lun->last_media_status = B_DEV_NOT_READY;
 		lun->io_scheduler = NULL;
 		lun->last_csw_status = USB_MASSBULK_CSW_STATUS_COMMAND_PASSED;
 		lun->last_sense_valid = false;
@@ -1693,8 +1791,35 @@ usb_disk_raw_command(device_lun *lun, raw_device_command *command)
 
 	size_t dataLength = command->data_length;
 	err_act action = err_act_ok;
+	// Burning tools give BLANK, CLOSE TRACK/SESSION and FORMAT UNIT minutes;
+	// at the default timeout the transfer would be cancelled and the device
+	// reset in the middle of the command. Use the caller's timeout for this
+	// one command, within bounds.
+	bigtime_t timeout = command->timeout;
+	if (timeout < kDefaultCommandTimeout)
+		timeout = kDefaultCommandTimeout;
+	if (timeout > kMaxCommandTimeout)
+		timeout = kMaxCommandTimeout;
+
+	lun->device->pass_through = true;
+	lun->device->command_timeout = timeout;
 	status_t result = usb_disk_operation(lun, commandBlock,
 		command->command_length, buffer, &dataLength, dataIn, &action);
+	lun->device->command_timeout = kDefaultCommandTimeout;
+	lun->device->pass_through = false;
+
+	// Closing a session, blanking or formatting changes what is on the
+	// disc, but the drive reports no medium change, as the disc never left
+	// it. Have the next B_GET_MEDIA_STATUS report one, so that the disk
+	// device manager scans the disc again. Not for the writes themselves,
+	// which would have it scan the disc in the middle of a burn.
+	if (result == B_OK && lun->device_type == B_CD
+		&& ((commandBlock[0] == SCSI_CLOSE_TRACK_SESSION_10
+				&& (commandBlock[2] & 0x07) >= 2)
+			|| commandBlock[0] == SCSI_BLANK_12
+			|| commandBlock[0] == SCSI_FORMAT_UNIT_6)) {
+		lun->last_media_status = B_DEV_NOT_READY;
+	}
 
 	status_t status = B_OK;
 	if (result == B_OK) {
@@ -1813,6 +1938,58 @@ usb_disk_read_cd(device_lun *lun, const scsi_read_cd *readCD)
 
 
 static status_t
+usb_disk_read_toc(device_lun *lun, uint8 *buffer, size_t allocationLength)
+{
+	uint8 commandBlock[12];
+	memset(commandBlock, 0, sizeof(commandBlock));
+	commandBlock[0] = SCSI_READ_TOC_10;
+	commandBlock[1] = 1 << 1;	// MSF addresses
+	commandBlock[2] = 0;		// format 0: the TOC
+	commandBlock[6] = 1;		// from track 1
+	commandBlock[7] = allocationLength >> 8;
+	commandBlock[8] = allocationLength;
+
+	size_t dataLength = allocationLength;
+	return usb_disk_operation(lun, commandBlock, 10, buffer, &dataLength,
+		true);
+}
+
+
+/*!	B_SCSI_GET_TOC, like scsi_cd's get_toc(): the TOC header first, then the
+	whole TOC (one 8-byte descriptor per track, plus the lead-out) in MSF form.
+	The io_lock must be held.
+*/
+static status_t
+usb_disk_get_toc(device_lun *lun, scsi_toc *userToc)
+{
+	scsi_toc toc;
+	memset(&toc, 0, sizeof(toc));
+
+	status_t result = usb_disk_read_toc(lun, toc.toc_data, 12);
+	if (result != B_OK)
+		return result;
+
+	uint8 firstTrack = toc.toc_data[2];
+	uint8 lastTrack = toc.toc_data[3];
+	if (lastTrack < firstTrack)
+		return B_IO_ERROR;
+	size_t length = 4 + ((size_t)lastTrack - firstTrack + 2) * 8;
+	length = min_c(length, sizeof(toc.toc_data));
+
+	result = usb_disk_read_toc(lun, toc.toc_data, length);
+	if (result != B_OK)
+		return result;
+
+	if (IS_USER_ADDRESS(userToc))
+		return user_memcpy(userToc, &toc, sizeof(toc));
+	if (is_called_via_syscall())
+		return B_BAD_ADDRESS;
+	memcpy(userToc, &toc, sizeof(toc));
+	return B_OK;
+}
+
+
+static status_t
 usb_disk_ioctl(void *cookie, uint32 op, void *buffer, size_t length)
 {
 	device_lun *lun = (device_lun *)cookie;
@@ -1842,23 +2019,40 @@ usb_disk_ioctl(void *cookie, uint32 op, void *buffer, size_t length)
 				return result;
 
 			err_act action = err_act_ok;
-			status_t ready;
+			status_t ready = B_ERROR;
 			for (uint32 tries = 0; tries < 3; tries++) {
 				ready = usb_disk_test_unit_ready(lun, &action);
 				if (ready == B_OK || ready == B_DEV_NO_MEDIA
 					|| (action != err_act_retry
 						&& action != err_act_many_retries)) {
-					if (IS_USER_ADDRESS(buffer)) {
-						if (user_memcpy(buffer, &ready, sizeof(status_t)) != B_OK)
-							return B_BAD_ADDRESS;
-					} else if (is_called_via_syscall()) {
-						return B_BAD_ADDRESS;
-					} else
-						*(status_t *)buffer = ready;
 					break;
 				}
 				snooze(500000);
 			}
+
+			// The disk device manager rescans a device only when it reports
+			// B_DEV_MEDIA_CHANGED (KDiskDeviceManager::_CheckMediaStatus()).
+			// A CD drive is often still spinning the disc up when it is first
+			// scanned, or its unit attention was used up by another command,
+			// so report the change once when it becomes ready after having
+			// been anything else.
+			if (lun->device_type == B_CD) {
+				if (ready == B_OK && lun->last_media_status != B_OK
+					&& lun->last_media_status != B_DEV_MEDIA_CHANGED) {
+					ready = B_DEV_MEDIA_CHANGED;
+					lun->media_changed = true;
+				}
+				lun->last_media_status = ready;
+			}
+
+			// also when the retries ran out
+			if (IS_USER_ADDRESS(buffer)) {
+				if (user_memcpy(buffer, &ready, sizeof(status_t)) != B_OK)
+					return B_BAD_ADDRESS;
+			} else if (is_called_via_syscall()) {
+				return B_BAD_ADDRESS;
+			} else
+				*(status_t *)buffer = ready;
 			TRACE("B_GET_MEDIA_STATUS: 0x%08" B_PRIx32 "\n", ready);
 			return B_OK;
 		}
@@ -1900,6 +2094,7 @@ usb_disk_ioctl(void *cookie, uint32 op, void *buffer, size_t length)
 		}
 
 		case B_EJECT_DEVICE:
+		case B_SCSI_EJECT:
 		{
 			status_t result = acquire_io_lock(lun->device, locker, ioLocker);
 			if (result != B_OK)
@@ -2053,6 +2248,22 @@ usb_disk_ioctl(void *cookie, uint32 op, void *buffer, size_t length)
 				result = B_BAD_ADDRESS;
 			}
 			return result;
+		}
+
+		case B_SCSI_GET_TOC:
+		{
+			if (lun->device_type != B_CD)
+				return B_DEV_INVALID_IOCTL;
+			// a length of 0 is a three-argument ioctl(), as scsi_cd takes
+			if (buffer == NULL
+				|| (length != 0 && length < sizeof(scsi_toc))) {
+				return B_BAD_VALUE;
+			}
+
+			status_t result = acquire_io_lock(lun->device, locker, ioLocker);
+			if (result != B_OK)
+				return result;
+			return usb_disk_get_toc(lun, (scsi_toc *)buffer);
 		}
 
 		case B_SCSI_READ_CD:

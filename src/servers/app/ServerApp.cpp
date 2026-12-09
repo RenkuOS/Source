@@ -926,7 +926,8 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			if (link.Read<size_t>(&areaOffset) == B_OK) {
 				// TODO: choose the right HWInterface with regards to the
 				// screenID
-				bitmap.SetTo(gBitmapManager->CloneFromClient(clientArea, areaOffset,
+				bitmap.SetTo(gBitmapManager->CloneFromClient(ClientTeam(),
+					clientArea, areaOffset,
 					frame, colorSpace, flags, bytesPerRow), true);
 			}
 
@@ -1767,6 +1768,12 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 			}
 
+			if (offset > fontAreaInfo.size) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				delete_area(fontAreaCloneID);
+				break;
+			}
 			size_t fontMemorySize = fontAreaInfo.size - offset;
 
 			if (size == 0)
@@ -2537,11 +2544,21 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<float>(&falseBoldWidth);
 			link.Read<uint32>(&flags);
 
-			int32 numChars, numBytes;
-			link.Read<int32>(&numChars);
-			link.Read<int32>(&numBytes);
+			int32 numChars = 0;
+			int32 numBytes = 0;
+			status_t readStatus = link.Read<int32>(&numChars);
+			if (readStatus == B_OK)
+				readStatus = link.Read<int32>(&numBytes);
 
-			BStackOrHeapArray<char, 256> charArray(numBytes);
+			// one more byte to terminate the characters, so that reading
+			// them stops in the array
+			if (readStatus != B_OK || numChars < 0
+				|| (uint32)numBytes >= INT32_MAX) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
+			BStackOrHeapArray<char, 256> charArray(numBytes + 1);
 			BStackOrHeapArray<BShape*, 64> shapes(numChars);
 			if (!charArray.IsValid() || !shapes.IsValid()) {
 				fLink.StartMessage(B_NO_MEMORY);
@@ -2549,7 +2566,12 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 			}
 
-			link.Read(charArray, numBytes);
+			if (numBytes > 0 && link.Read(charArray, numBytes) != B_OK) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
+			charArray[numBytes] = '\0';
 
 			ServerFont font;
 			status_t status = font.SetFamilyAndStyle(familyID, styleID,
@@ -2595,11 +2617,21 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<uint16>(&familyID);
 			link.Read<uint16>(&styleID);
 
-			int32 numChars, numBytes;
-			link.Read<int32>(&numChars);
-			link.Read<int32>(&numBytes);
+			int32 numChars = 0;
+			int32 numBytes = 0;
+			status_t readStatus = link.Read<int32>(&numChars);
+			if (readStatus == B_OK)
+				readStatus = link.Read<int32>(&numBytes);
 
-			BStackOrHeapArray<char, 256> charArray(numBytes);
+			// one more byte to terminate the characters, so that reading
+			// them stops in the array
+			if (readStatus != B_OK || numChars < 0
+				|| (uint32)numBytes >= INT32_MAX) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
+			BStackOrHeapArray<char, 256> charArray(numBytes + 1);
 			BStackOrHeapArray<bool, 256> hasArray(numChars);
 			if (!charArray.IsValid() || !hasArray.IsValid()) {
 				fLink.StartMessage(B_NO_MEMORY);
@@ -2607,7 +2639,12 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 			}
 
-			link.Read(charArray, numBytes);
+			if (numBytes > 0 && link.Read(charArray, numBytes) != B_OK) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
+			charArray[numBytes] = '\0';
 
 			bool useFallbacks;
 			link.Read<bool>(&useFallbacks);
@@ -2646,13 +2683,21 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<uint16>(&familyID);
 			link.Read<uint16>(&styleID);
 
-			int32 numChars;
-			link.Read<int32>(&numChars);
+			int32 numChars = 0;
+			uint32 numBytes = 0;
+			status_t readStatus = link.Read<int32>(&numChars);
+			if (readStatus == B_OK)
+				readStatus = link.Read<uint32>(&numBytes);
 
-			uint32 numBytes;
-			link.Read<uint32>(&numBytes);
-
-			BStackOrHeapArray<char, 256> charArray(numBytes);
+			// one more byte to terminate the characters, so that reading
+			// them stops in the array
+			if (readStatus != B_OK || numChars < 0
+				|| (uint32)numBytes >= INT32_MAX) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
+			BStackOrHeapArray<char, 256> charArray(numBytes + 1);
 			BStackOrHeapArray<edge_info, 64> edgeArray(numChars);
 			if (!charArray.IsValid() || !edgeArray.IsValid()) {
 				fLink.StartMessage(B_NO_MEMORY);
@@ -2660,7 +2705,12 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 			}
 
-			link.Read(charArray, numBytes);
+			if (numBytes > 0 && link.Read(charArray, numBytes) != B_OK) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
+			charArray[numBytes] = '\0';
 
 			ServerFont font;
 			status_t status = font.SetFamilyAndStyle(familyID, styleID,
@@ -2720,13 +2770,21 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			bool wantsOffsets;
 			link.Read<bool>(&wantsOffsets);
 
-			int32 numChars;
-			link.Read<int32>(&numChars);
+			int32 numChars = 0;
+			uint32 numBytes = 0;
+			status_t readStatus = link.Read<int32>(&numChars);
+			if (readStatus == B_OK)
+				readStatus = link.Read<uint32>(&numBytes);
 
-			uint32 numBytes;
-			link.Read<uint32>(&numBytes);
-
-			BStackOrHeapArray<char, 256> charArray(numBytes);
+			// one more byte to terminate the characters, so that reading
+			// them stops in the array
+			if (readStatus != B_OK || numChars < 0
+				|| (uint32)numBytes >= INT32_MAX) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
+			BStackOrHeapArray<char, 256> charArray(numBytes + 1);
 			BStackOrHeapArray<BPoint, 64> escapements(numChars);
 			BPoint* offsets = NULL;
 			if (wantsOffsets)
@@ -2740,7 +2798,13 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 			}
 
-			link.Read(charArray, numBytes);
+			if (numBytes > 0 && link.Read(charArray, numBytes) != B_OK) {
+				delete[] offsets;
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
+			charArray[numBytes] = '\0';
 
 			ServerFont font;
 			status_t status = font.SetFamilyAndStyle(familyID, styleID,
@@ -2811,13 +2875,21 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<float>(&delta.nonspace);
 			link.Read<float>(&delta.space);
 
-			int32 numChars;
-			link.Read<int32>(&numChars);
+			int32 numChars = 0;
+			uint32 numBytes = 0;
+			status_t readStatus = link.Read<int32>(&numChars);
+			if (readStatus == B_OK)
+				readStatus = link.Read<uint32>(&numBytes);
 
-			uint32 numBytes;
-			link.Read<uint32>(&numBytes);
-
-			BStackOrHeapArray<char, 256> charArray(numBytes);
+			// one more byte to terminate the characters, so that reading
+			// them stops in the array
+			if (readStatus != B_OK || numChars < 0
+				|| (uint32)numBytes >= INT32_MAX) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
+			BStackOrHeapArray<char, 256> charArray(numBytes + 1);
 			BStackOrHeapArray<float, 64> escapements(numChars);
 			if (!charArray.IsValid() || !escapements.IsValid()) {
 				fLink.StartMessage(B_NO_MEMORY);
@@ -2825,7 +2897,12 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 			}
 
-			link.Read(charArray, numBytes);
+			if (numBytes > 0 && link.Read(charArray, numBytes) != B_OK) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
+			charArray[numBytes] = '\0';
 
 			// figure out escapements
 
@@ -2900,13 +2977,21 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			escapement_delta delta;
 			link.Read<escapement_delta>(&delta);
 
-			int32 numChars;
-			link.Read<int32>(&numChars);
+			int32 numChars = 0;
+			uint32 numBytes = 0;
+			status_t readStatus = link.Read<int32>(&numChars);
+			if (readStatus == B_OK)
+				readStatus = link.Read<uint32>(&numBytes);
 
-			uint32 numBytes;
-			link.Read<uint32>(&numBytes);
-
-			BStackOrHeapArray<char, 256> charArray(numBytes);
+			// one more byte to terminate the characters, so that reading
+			// them stops in the array
+			if (readStatus != B_OK || numChars < 0
+				|| (uint32)numBytes >= INT32_MAX) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
+			BStackOrHeapArray<char, 256> charArray(numBytes + 1);
 			BStackOrHeapArray<BRect, 64> rectArray(numChars);
 			if (!charArray.IsValid() || !rectArray.IsValid()) {
 				fLink.StartMessage(B_NO_MEMORY);
@@ -2914,7 +2999,12 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 			}
 
-			link.Read(charArray, numBytes);
+			if (numBytes > 0 && link.Read(charArray, numBytes) != B_OK) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
+			charArray[numBytes] = '\0';
 
 			// figure out escapements
 
@@ -3562,6 +3652,20 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			break;
 		}
 
+		case AS_BEGIN_WINDOW_DRAG:
+		{
+			// RenkuOS: the program drags one of its windows by a title bar
+			// of its own.
+			int32 clientToken;
+			status_t status = link.Read<int32>(&clientToken);
+			if (status == B_OK)
+				status = fDesktop->BeginWindowDrag(clientToken, fClientTeam);
+
+			fLink.StartMessage(status);
+			fLink.Flush();
+			break;
+		}
+
 		case AS_SCREEN_OBSERVER_START:
 		{
 			// RenkuOS: start following changes to the screen. The first
@@ -3884,6 +3988,38 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			DesktopSettings settings(fDesktop);
 			fLink.StartMessage(B_OK);
 			fLink.Attach<uint8>(settings.CompositedWobbliness());
+			fLink.Flush();
+			break;
+		}
+		case AS_GET_WINDOW_PREVIEW:
+		{
+			// RenkuOS: draws a window's contents into one of the client's
+			// bitmaps, see BPrivate::get_window_preview().
+			//
+			// Attached:
+			//	1) int32 the window's server token
+			//	2) int32 the bitmap's server token
+			//	3) uint32 flags, BPrivate::WINDOW_PREVIEW_*
+			// Returns, on success:
+			//	1) BRect the part of the bitmap that was drawn
+			int32 windowToken = -1;
+			int32 bitmapToken = -1;
+			uint32 flags = 0;
+			link.Read<int32>(&windowToken);
+			link.Read<int32>(&bitmapToken);
+			link.Read<uint32>(&flags);
+
+			status_t status = B_BAD_VALUE;
+			BRect used;
+			BReference<ServerBitmap> bitmap(GetBitmap(bitmapToken), true);
+			if (bitmap != NULL) {
+				status = fDesktop->GetWindowPreview(windowToken, bitmap, flags,
+					used);
+			}
+
+			fLink.StartMessage(status);
+			if (status == B_OK)
+				fLink.Attach<BRect>(used);
 			fLink.Flush();
 			break;
 		}

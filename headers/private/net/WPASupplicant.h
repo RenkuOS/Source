@@ -14,6 +14,7 @@
 #define kMsgWPAStartWatching	'WPAw'
 #define kMsgWPAStopWatching		'WPAs'
 #define kMsgWPAJoinNetwork		'WPAj'
+#define kMsgWPAJoinNetworkReply	'WPAr'
 #define kMsgWPALeaveNetwork		'WPAl'
 
 
