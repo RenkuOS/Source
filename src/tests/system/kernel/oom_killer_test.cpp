@@ -17,8 +17,8 @@
 	With "wired" it locks the memory in RAM: with swap, the memory figure
 	stays high while nothing can free pages, so the killer must notice the
 	threads that wait for pages. With "threads" 256 threads fault at once, so
-	many of the victim's threads need pages to die; after a minute this
-	process asks for memory too. With "areas" a small
+	many of the victim's threads need pages to die; with swap they thrash
+	more than they grow, and the killer must notice that. With "areas" a small
 	team clones and deletes areas all the time while the killer counts, and
 	must survive. With "deskbar" Deskbar first loads oom_killer_test_deskbar,
 	which makes it the largest team (without swap): the killer must take the
@@ -231,25 +231,10 @@ main(int argc, char** argv)
 	const bigtime_t start = system_time();
 	int status = 0;
 	pid_t result;
-	void* asked[64];
-	int askedCount = 0;
 	while ((result = waitpid(child, &status, WNOHANG)) == 0
 		&& system_time() - start < kTimeout) {
 		snooze(100000);
-		// With swap, so many threads mostly wait for pages and the hog
-		// hardly grows: ask for memory ourselves after a while, as another
-		// program would, so that the killer has to act.
-		if (strcmp(mode, "threads") == 0 && askedCount < 64
-			&& system_time() - start > 60000000) {
-			asked[askedCount] = malloc(16 * kChunk);
-			if (asked[askedCount] != NULL)
-				memset(asked[askedCount++], 0, 16 * kChunk);
-		}
 	}
-	if (askedCount > 0)
-		printf("asked for %d MiB while the hog lived\n", askedCount * 16);
-	while (askedCount > 0)
-		free(asked[--askedCount]);
 
 	if (result == 0) {
 		// What the hog's threads wait for, to tell why it doesn't die.
