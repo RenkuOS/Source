@@ -20,11 +20,13 @@
 
 
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <KernelExport.h>
 #include <driver_settings.h>
 
+#include <cpu.h>
 #include <fs/KPath.h>
 #include <low_resource_manager.h>
 #include <oom_killer_defs.h>
@@ -57,6 +59,44 @@ static const bigtime_t kSettleTime = 2000000;
 
 // A victim stuck in an uninterruptible wait is given up on after this.
 static const bigtime_t kVictimDeadline = 10000000;
+
+// Thrashing: with swap, a team whose threads fault in parallel can keep the
+// system paging for many minutes. Memory can still be committed, and pages
+// come often enough that no wait reaches kPageStallLimit, but user threads
+// spend their time queued in page faults while the CPUs idle. Measured in
+// windows of kThrashWindow while memory is low; kThrashWindows of them in a
+// row that each show all of this mean thrashing:
+// - free and cached pages stayed below a few times the page daemon's target
+//   (kThrashFreeFactor);
+// - user threads spent at least as long in page faults as the window
+//   lasted (one waits all the time, on average), and kThrashWaitFactor
+//   times as long as the CPUs ran anything;
+// - a user page fault took kThrashFaultTime on average: threads queue for
+//   pages instead of getting them.
+// A heavy build keeps the CPUs busy and a file copy doesn't fault. A
+// program that streams through more memory than there is waits all the
+// time, but each fault is served quickly.
+static const bigtime_t kThrashWindow = 10000000;
+static const int32 kThrashWindows = 3;
+static const int32 kThrashFreeFactor = 4;
+static const int32 kThrashWaitFactor = 4;
+static const bigtime_t kThrashFaultTime = 10000;
+
+//#define TRACE_THRASH
+#ifdef TRACE_THRASH
+#	define TT(x...) dprintf("oom_killer: " x)
+#else
+#	define TT(x...) do {} while (false)
+#endif
+
+static bool sThrashDetection = true;
+static bigtime_t sThrashWindowStart = 0;
+static int64 sThrashWindowFaults;
+static bigtime_t sThrashWindowWait;
+static bigtime_t sThrashWindowBusy;
+static bool sThrashWindowFreeLow;
+static int32 sThrashingWindows = 0;
+	// windows in a row that thrashed
 
 static team_id sLastVictim = -1;
 static bigtime_t sReclaimUntil = 0;
@@ -219,6 +259,75 @@ notify_killed(team_id team, off_t committed, const char* args)
 }
 
 
+static bigtime_t
+cpu_busy_time()
+{
+	bigtime_t busy = 0;
+	for (int32 i = 0; i < smp_get_num_cpus(); i++)
+		busy += cpu_get_active_time(i);
+	return busy;
+}
+
+
+static void
+start_thrash_window(bigtime_t now)
+{
+	sThrashWindowStart = now;
+	vm_get_user_fault_stats(&sThrashWindowFaults, &sThrashWindowWait);
+	sThrashWindowBusy = cpu_busy_time();
+	sThrashWindowFreeLow = true;
+}
+
+
+/*!	Called whenever the OOM killer runs. Returns whether the system has
+	thrashed for the last kThrashWindows windows, and then says why in
+	\a why.
+*/
+static bool
+is_thrashing(char* why, size_t whySize)
+{
+	// This only runs while memory is low. A window that also spans a time
+	// it wasn't has its threads wait less, so it counts as thrashing less
+	// easily.
+	const bigtime_t now = system_time();
+	if (sThrashWindowStart == 0)
+		start_thrash_window(now);
+
+	const page_num_t freeLimit = kThrashFreeFactor
+		* (VM_PAGE_RESERVE_USER + vm_page_num_pages() / 1024);
+	if (vm_page_num_free_pages() >= freeLimit)
+		sThrashWindowFreeLow = false;
+
+	const bigtime_t elapsed = now - sThrashWindowStart;
+	if (elapsed < kThrashWindow)
+		return false;
+
+	int64 faults;
+	bigtime_t wait;
+	vm_get_user_fault_stats(&faults, &wait);
+	faults -= sThrashWindowFaults;
+	wait -= sThrashWindowWait;
+	const bigtime_t ran = cpu_busy_time() - sThrashWindowBusy;
+	const bigtime_t faultTime = faults > 0 ? wait / faults : 0;
+	const bool thrashing = sThrashWindowFreeLow && wait >= elapsed
+		&& wait >= kThrashWaitFactor * ran && faultTime >= kThrashFaultTime;
+	TT("%" B_PRId64 " ms: faults waited %" B_PRId64 " ms, CPUs ran %" B_PRId64
+		" ms, %" B_PRId64 " faults of %" B_PRId64 " us, free %s%s\n",
+		elapsed / 1000, wait / 1000, ran / 1000, faults, faultTime,
+		sThrashWindowFreeLow ? "low" : "ok", thrashing ? ", thrashing" : "");
+
+	sThrashingWindows = thrashing ? sThrashingWindows + 1 : 0;
+	if (sThrashingWindows >= kThrashWindows) {
+		snprintf(why, whySize, "in the last %" B_PRId64 " s, user threads "
+			"waited %" B_PRId64 " s in %" B_PRId64 " page faults while the "
+			"CPUs ran %" B_PRId64 " ms", elapsed / 1000000, wait / 1000000,
+			faults, ran / 1000);
+	}
+	start_thrash_window(now);
+	return sThrashingWindows >= kThrashWindows;
+}
+
+
 static void
 oom_killer(void* /*data*/, uint32 /*resources*/, int32 /*level*/)
 {
@@ -239,6 +348,9 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 /*level*/)
 		}
 
 		if (!alive) {
+			// What thrashed before is gone with the victim.
+			sThrashingWindows = 0;
+			start_thrash_window(system_time());
 			sSettledTime = system_time() + kSettleTime;
 			atomic_set64(&sReclaimUntil, sSettledTime);
 			atomic_set(&sLastVictim, -1);
@@ -258,7 +370,11 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 /*level*/)
 	const bigtime_t pageStall = vm_page_longest_reservation_wait();
 	const page_num_t pageable = vm_page_num_pageable_pages();
 	const bool wiredFull = pageable < vm_page_num_pages() / kPageableShare;
-	if ((available >= kKillLimit && pageStall < kPageStallLimit && !wiredFull)
+	char thrashWhy[128];
+	const bool thrashing = sThrashDetection
+		&& is_thrashing(thrashWhy, sizeof(thrashWhy));
+	if ((available >= kKillLimit && pageStall < kPageStallLimit && !wiredFull
+			&& !thrashing)
 		|| system_time() < sSettledTime) {
 		return;
 	}
@@ -294,6 +410,9 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 /*level*/)
 		dprintf("oom_killer: only %" B_PRIuPHYSADDR " pages aren't wired\n",
 			pageable);
 	}
+	if (thrashing) {
+		dprintf("oom_killer: the system thrashes: %s\n", thrashWhy);
+	}
 	if (pageStall >= kPageStallLimit) {
 		dprintf("oom_killer: a thread has waited %" B_PRId64 " s for a page\n",
 			pageStall / 1000000);
@@ -303,6 +422,7 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 /*level*/)
 		victimArgs, victimMemory / 1024);
 
 	if (kill_team(victimID) == B_OK) {
+		sThrashingWindows = 0;
 		sVictimDeadline = system_time() + kVictimDeadline;
 		atomic_set64(&sReclaimUntil, sVictimDeadline);
 		atomic_set(&sLastVictim, victimID);
@@ -359,9 +479,13 @@ oom_killer_init(void)
 	if (void* handle = load_driver_settings("kernel")) {
 		enabled = get_driver_boolean_parameter(handle, "oom_killer", true,
 			true);
+		// "oom_killer_thrash false" leaves thrashing systems alone.
+		sThrashDetection = get_driver_boolean_parameter(handle,
+			"oom_killer_thrash", true, true);
 		unload_driver_settings(handle);
 	}
-	dprintf("oom_killer: %s\n", enabled ? "on" : "off");
+	dprintf("oom_killer: %s%s\n", enabled ? "on" : "off",
+		enabled && !sThrashDetection ? ", thrash detection off" : "");
 	if (!enabled)
 		return;
 

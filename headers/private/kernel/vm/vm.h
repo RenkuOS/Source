@@ -143,6 +143,7 @@ status_t vm_put_physical_page_debug(addr_t vaddr, void* handle);
 
 void vm_get_info(system_info *info);
 uint32 vm_num_page_faults(void);
+void vm_get_user_fault_stats(int64* _faults, bigtime_t* _faultTime);
 off_t vm_available_memory(void);
 off_t vm_available_memory_debug(void);
 off_t vm_available_not_needed_memory(void);
