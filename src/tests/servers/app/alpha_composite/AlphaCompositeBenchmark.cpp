@@ -3,19 +3,34 @@
  * SPDX-License-Identifier: MIT
  */
 
-/*!	Times full-size FillRect() and unscaled DrawBitmap() calls in B_OP_ALPHA
-	with B_ALPHA_OVERLAY and B_ALPHA_COMPOSITE into an offscreen B_RGBA32
-	bitmap. Usage: AlphaCompositeBenchmark [width height iterations]
+/*!	Times full-size FillRect(), unscaled DrawBitmap() (also under a
+	translation transform, as WebKit draws) and DrawTiledBitmap() of a 6x6
+	partially transparent bitmap (WebKit's non-opaque fills) and of a 64x64
+	mixed one, in B_OP_ALPHA with B_ALPHA_OVERLAY and B_ALPHA_COMPOSITE into
+	an offscreen B_RGBA32 bitmap.
+	Usage: AlphaCompositeBenchmark [width height iterations]
 */
 
 
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <AffineTransform.h>
 #include <Application.h>
 #include <Bitmap.h>
 #include <OS.h>
 #include <View.h>
+
+
+static BBitmap*
+make_fill_tile()
+{
+	BBitmap* bitmap = new BBitmap(BRect(0, 0, 5, 5), B_RGBA32);
+	uint32* bits = (uint32*)bitmap->Bits();
+	for (size_t i = 0; i < bitmap->BitsLength() / 4; i++)
+		bits[i] = 0x80204080;
+	return bitmap;
+}
 
 
 static BBitmap*
@@ -40,9 +55,17 @@ make_source(BRect bounds, bool mixed)
 }
 
 
+enum draw_kind {
+	kFill,
+	kBitmap,
+	kTranslatedBitmap,
+	kTile
+};
+
+
 static void
 run(BView* view, alpha_function function, const char* name, int32 iterations,
-	BBitmap* opaque, BBitmap* mixed)
+	BBitmap* opaque, BBitmap* mixed, BBitmap* fillTile, BBitmap* mixedTile)
 {
 	BRect bounds = view->Bounds();
 	view->SetDrawingMode(B_OP_ALPHA);
@@ -50,13 +73,17 @@ run(BView* view, alpha_function function, const char* name, int32 iterations,
 
 	const struct {
 		const char*	label;
+		draw_kind	kind;
 		uint8		alpha;
 		BBitmap*	bitmap;
 	} tests[] = {
-		{ "FillRect alpha 255", 255, NULL },
-		{ "FillRect alpha 128", 128, NULL },
-		{ "DrawBitmap opaque", 0, opaque },
-		{ "DrawBitmap mixed", 0, mixed },
+		{ "FillRect alpha 255", kFill, 255, NULL },
+		{ "FillRect alpha 128", kFill, 128, NULL },
+		{ "DrawBitmap opaque", kBitmap, 0, opaque },
+		{ "DrawBitmap mixed", kBitmap, 0, mixed },
+		{ "DrawBitmap mixed +1", kTranslatedBitmap, 0, mixed },
+		{ "Tiled 6x6 alpha 128", kTile, 0, fillTile },
+		{ "Tiled 64x64 mixed", kTile, 0, mixedTile },
 	};
 
 	for (size_t t = 0; t < sizeof(tests) / sizeof(tests[0]); t++) {
@@ -67,16 +94,27 @@ run(BView* view, alpha_function function, const char* name, int32 iterations,
 		view->SetDrawingMode(B_OP_ALPHA);
 		view->Sync();
 
+		if (tests[t].kind == kTranslatedBitmap)
+			view->SetTransform(BAffineTransform::AffineTranslation(1, 1));
+
 		bigtime_t start = system_time();
 		for (int32 i = 0; i < iterations; i++) {
-			if (tests[t].bitmap != NULL) {
-				view->DrawBitmap(tests[t].bitmap, B_ORIGIN);
-			} else {
-				view->SetHighColor(i & 0xff, 80, 160, tests[t].alpha);
-				view->FillRect(bounds);
+			switch (tests[t].kind) {
+				case kFill:
+					view->SetHighColor(i & 0xff, 80, 160, tests[t].alpha);
+					view->FillRect(bounds);
+					break;
+				case kBitmap:
+				case kTranslatedBitmap:
+					view->DrawBitmap(tests[t].bitmap, B_ORIGIN);
+					break;
+				case kTile:
+					view->DrawTiledBitmapAsync(tests[t].bitmap, bounds);
+					break;
 			}
 		}
 		view->Sync();
+		view->SetTransform(B_AFFINE_IDENTITY_TRANSFORM);
 		bigtime_t elapsed = system_time() - start;
 		printf("%-9s %-20s %8.1f us/op\n", name, tests[t].label,
 			(double)elapsed / iterations);
@@ -104,16 +142,22 @@ main(int argc, char** argv)
 	target->AddChild(view);
 	BBitmap* opaque = make_source(bounds, false);
 	BBitmap* mixed = make_source(bounds, true);
+	BBitmap* fillTile = make_fill_tile();
+	BBitmap* mixedTile = make_source(BRect(0, 0, 63, 63), true);
 
 	printf("%" B_PRId32 "x%" B_PRId32 ", %" B_PRId32 " iterations\n", width,
 		height, iterations);
 	target->Lock();
-	run(view, B_ALPHA_OVERLAY, "overlay", iterations, opaque, mixed);
-	run(view, B_ALPHA_COMPOSITE, "composite", iterations, opaque, mixed);
+	run(view, B_ALPHA_OVERLAY, "overlay", iterations, opaque, mixed, fillTile,
+		mixedTile);
+	run(view, B_ALPHA_COMPOSITE, "composite", iterations, opaque, mixed,
+		fillTile, mixedTile);
 	target->Unlock();
 
 	delete opaque;
 	delete mixed;
+	delete fillTile;
+	delete mixedTile;
 	delete target;
 	return 0;
 }

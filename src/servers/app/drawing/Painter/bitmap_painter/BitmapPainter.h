@@ -9,6 +9,7 @@
 
 #include <AutoDeleter.h>
 
+#include "IntPoint.h"
 #include "Painter.h"
 
 
@@ -31,6 +32,8 @@ private:
 			bool				_HasScale();
 			bool				_HasAffineTransform();
 			bool				_HasAlphaMask();
+			bool				_IsWholePixel(IntPoint& offset,
+									BRect& destination);
 
 			void				_ConvertColorSpace(ObjectDeleter<BBitmap>&
 									convertedBitmapDeleter);
