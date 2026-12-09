@@ -529,11 +529,15 @@ Controller::SelectVideoTrack(int n)
 	if (fItem == NULL || !fItem->HasTrackSupplier())
 		return B_NO_INIT;
 
-	ObjectDeleter<VideoTrackSupplier> deleter(fVideoTrackSupplier);
-	fVideoTrackSupplier
+	// Keep the current supplier if the new one cannot be created: the video
+	// producer still reads from it.
+	VideoTrackSupplier* supplier
 		= fItem->GetTrackSupplier()->CreateVideoTrackForIndex(n);
-	if (fVideoTrackSupplier == NULL)
+	if (supplier == NULL)
 		return B_BAD_INDEX;
+
+	ObjectDeleter<VideoTrackSupplier> deleter(fVideoTrackSupplier);
+	fVideoTrackSupplier = supplier;
 
 	bigtime_t a = fAudioTrackSupplier ? fAudioTrackSupplier->Duration() : 0;
 	bigtime_t v = fVideoTrackSupplier->Duration();
