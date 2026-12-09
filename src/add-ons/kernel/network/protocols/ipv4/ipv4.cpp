@@ -14,6 +14,7 @@
 #include <net_datalink.h>
 #include <net_datalink_protocol.h>
 #include <net_device.h>
+#include <net/if_dl.h>
 #include <net/if_types.h>
 #include <net_protocol.h>
 #include <net_stack.h>
@@ -884,7 +885,8 @@ fill_sockaddr_in(sockaddr_in* target, in_addr_t address)
 
 
 static bool
-is_invalid_source_address(in_addr_t source, net_buffer* buffer)
+is_invalid_source_address(in_addr_t source, net_buffer* buffer,
+	bool wasLocallyDelivered)
 {
 	uint32 hostSource = ntohl(source);
 	if (IN_MULTICAST(hostSource) || source == INADDR_BROADCAST)
@@ -900,9 +902,11 @@ is_invalid_source_address(in_addr_t source, net_buffer* buffer)
 	}
 
 	if ((hostSource & 0xff000000) == ((uint32)IN_LOOPBACKNET << 24)) {
-		if (interfaceAddress == NULL
-			|| interfaceAddress->interface->device->type != IFT_LOOP
-			|| interfaceAddress->interface->device->index != buffer->index)
+		const sockaddr_dl* sourceLink = (const sockaddr_dl*)buffer->source;
+		if (!wasLocallyDelivered
+			&& (buffer->source == NULL || sourceLink->sdl_family != AF_LINK
+				|| sourceLink->sdl_type != IFT_LOOP
+				|| sourceLink->sdl_index != buffer->index))
 			return true;
 	}
 
@@ -1906,6 +1910,8 @@ ipv4_receive_data(net_buffer* buffer)
 
 	uint16 headerLength = 0;
 	{
+	bool wasLocallyDelivered = buffer->interface_address != NULL;
+
 	NetBufferHeaderReader<ipv4_header> bufferHeader(buffer);
 	if (bufferHeader.Status() != B_OK)
 		return bufferHeader.Status();
@@ -1966,17 +1972,17 @@ ipv4_receive_data(net_buffer* buffer)
 		}
 	}
 
+	if (is_invalid_source_address(header.source, buffer, wasLocallyDelivered)) {
+		TRACE("  ipv4_receive_data(): invalid source address %x",
+			ntohl(header.source));
+		return B_BAD_DATA;
+	}
+
 	// set net_buffer's source/destination address
 	fill_sockaddr_in((struct sockaddr_in*)buffer->source, header.source);
 	memcpy(buffer->destination, &destination, sizeof(sockaddr_in));
 
 	buffer->protocol = header.protocol;
-
-	if (is_invalid_source_address(header.source, buffer)) {
-		TRACE("  ipv4_receive_data(): invalid source address %x",
-			ntohl(header.source));
-		return B_BAD_DATA;
-	}
 
 	if (notForUs) {
 		TRACE("  ipv4_receive_data(): packet was not for us %x -> %x",

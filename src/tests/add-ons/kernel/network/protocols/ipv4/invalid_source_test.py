@@ -24,6 +24,20 @@ typedef uint32_t uint32;
 
 #define IFF_BROADCAST 0x2
 #define IFT_LOOP 24
+#define AF_LINK 4
+
+struct sockaddr_dl {
+	uint8_t sdl_len;
+	uint8_t sdl_family;
+	uint16_t sdl_e_type;
+	uint32_t sdl_index;
+	uint8_t sdl_type;
+	uint8_t sdl_nlen;
+	uint8_t sdl_alen;
+	uint8_t sdl_slen;
+	uint8_t sdl_data[46];
+};
+
 struct net_device {
 	uint32 flags;
 	uint32 type;
@@ -40,6 +54,7 @@ struct net_interface_address {
 };
 
 struct net_buffer {
+	sockaddr* source;
 	net_interface_address* interface_address;
 	uint32 index;
 };
@@ -80,29 +95,49 @@ main()
 	net_buffer buffer = {};
 
 	// Multicast and limited broadcast sources are always invalid.
-	assert(is_invalid_source_address(address("224.1"), &buffer));
-	assert(is_invalid_source_address(address("239.255.255.255"), &buffer));
-	assert(is_invalid_source_address(address("255.255.255.255"), &buffer));
-	assert(!is_invalid_source_address(address("10.2"), &buffer));
+	assert(is_invalid_source_address(address("224.1"), &buffer, false));
+	assert(is_invalid_source_address(address("239.255.255.255"), &buffer, false));
+	assert(is_invalid_source_address(address("255.255.255.255"), &buffer, false));
+	assert(!is_invalid_source_address(address("10.2"), &buffer, false));
 
 	// The directed broadcast address of a broadcast-capable receiving
 	// interface is invalid as a source, while a point-to-point peer is not.
 	buffer.interface_address = &ethernetAddress;
-	assert(is_invalid_source_address(address("10.255"), &buffer));
-	assert(!is_invalid_source_address(address("10.2"), &buffer));
+	assert(is_invalid_source_address(address("10.255"), &buffer, false));
+	assert(!is_invalid_source_address(address("10.2"), &buffer, false));
 	buffer.interface_address = &peerAddress;
-	assert(!is_invalid_source_address(address("10.2"), &buffer));
+	assert(!is_invalid_source_address(address("10.2"), &buffer, false));
 
-	// Loopback sources are valid only when they arrive on the loopback
-	// interface.
+	// Loopback sources are valid only when the receiving link-layer device
+	// is loopback. The destination interface address is intentionally not
+	// decisive: a local socket may use a loopback source to contact another
+	// local address owned by a non-loopback interface.
+	sockaddr_dl ethernetLink = {};
+	ethernetLink.sdl_family = AF_LINK;
+	ethernetLink.sdl_index = broadcastDevice.index;
+	sockaddr_dl loopLink = {};
+	loopLink.sdl_family = AF_LINK;
+	loopLink.sdl_type = IFT_LOOP;
+	loopLink.sdl_index = loopDevice.index;
+	sockaddr_in ipSource = {};
+
 	buffer.interface_address = NULL;
-	assert(is_invalid_source_address(address("127.1"), &buffer));
-	assert(is_invalid_source_address(address("127.255.255.255"), &buffer));
+	buffer.source = (sockaddr*)&ipSource;
+	assert(is_invalid_source_address(address("127.1"), &buffer, false));
+	assert(is_invalid_source_address(address("127.255.255.255"), &buffer, false));
 	buffer.interface_address = &loopbackAddress;
+	buffer.source = (sockaddr*)&ethernetLink;
 	buffer.index = broadcastDevice.index;
-	assert(is_invalid_source_address(address("127.0.0.1"), &buffer));
+	assert(is_invalid_source_address(address("127.1"), &buffer, false));
+	buffer.source = (sockaddr*)&loopLink;
+	buffer.index = broadcastDevice.index;
+	assert(is_invalid_source_address(address("127.1"), &buffer, false));
 	buffer.index = loopDevice.index;
-	assert(!is_invalid_source_address(address("127.0.0.1"), &buffer));
+	assert(!is_invalid_source_address(address("127.1"), &buffer, false));
+	buffer.interface_address = &ethernetAddress;
+	assert(!is_invalid_source_address(address("127.1"), &buffer, false));
+	buffer.source = (sockaddr*)&ipSource;
+	assert(!is_invalid_source_address(address("127.1"), &buffer, true));
 
 	printf("all IPv4 invalid-source checks passed\n");
 	return 0;
