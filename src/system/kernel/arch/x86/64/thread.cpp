@@ -817,8 +817,13 @@ arch_setup_signal_frame(Thread* thread, struct sigaction* action,
 		memcpy((void*)&signalFrameData->context.uc_mcontext.fpu, frame->fpu,
 			userFPUSaveLength);
 	} else {
-		memcpy((void*)&signalFrameData->context.uc_mcontext.fpu,
-			gInitialState.user_fpu_state, userFPUSaveLength);
+		// The user's FPU state isn't saved in a syscall frame, so use the
+		// initial one. Except for the x87 control word and MXCSR, which are
+		// callee-saved and so still the user's.
+		savefpu& fpu = signalFrameData->context.uc_mcontext.fpu;
+		memcpy((void*)&fpu, gInitialState.user_fpu_state, userFPUSaveLength);
+		asm volatile("fnstcw %0" : "=m" (fpu.fp_fxsave.control));
+		asm volatile("stmxcsr %0" : "=m" (fpu.fp_fxsave.mxcsr));
 	}
 
 	signalFrameData->context.uc_mcontext.fpu.fp_fxsave.fault_address = x86_read_cr2();
