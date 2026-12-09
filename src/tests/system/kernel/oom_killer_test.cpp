@@ -154,6 +154,20 @@ churn_areas(void*)
 }
 
 
+static pid_t sChurn = -1;
+
+
+static void
+stop_churn()
+{
+	if (sChurn > 0) {
+		kill(sChurn, SIGKILL);
+		waitpid(sChurn, NULL, 0);
+		sChurn = -1;
+	}
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -201,16 +215,17 @@ main(int argc, char** argv)
 			(int)(after.free_memory / kChunk));
 	}
 
-	pid_t churn = -1;
 	if (strcmp(mode, "areas") == 0) {
-		churn = fork();
-		if (churn == 0) {
+		sChurn = fork();
+		if (sChurn == 0) {
 			for (int i = 0; i < 3; i++) {
 				resume_thread(spawn_thread(&churn_areas, "churn",
 					B_NORMAL_PRIORITY, NULL));
 			}
 			churn_areas(NULL);
 		}
+		// A failed round must not leave it behind for the next one.
+		atexit(&stop_churn);
 	}
 	char fakeServerPath[B_PATH_NAME_LENGTH];
 	snprintf(fakeServerPath, sizeof(fakeServerPath),
@@ -271,13 +286,15 @@ main(int argc, char** argv)
 	memset(check, 0, 64 * kChunk);
 	free(check);
 
-	if (churn > 0) {
-		if (waitpid(churn, &status, WNOHANG) != 0) {
-			printf("FAIL: the area churn team died (status %#x)\n", status);
+	if (sChurn > 0) {
+		int churnStatus;
+		if (waitpid(sChurn, &churnStatus, WNOHANG) != 0) {
+			sChurn = -1;
+			printf("FAIL: the area churn team died (status %#x)\n",
+				churnStatus);
 			return 1;
 		}
-		kill(churn, SIGKILL);
-		waitpid(churn, &status, 0);
+		stop_churn();
 	}
 
 	printf("PASS: the %s hog was killed after %d s (signal %d)\n", mode,
