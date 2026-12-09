@@ -909,6 +909,13 @@ create_thread_user_stack(Team* team, Thread* thread, void* _stackBase,
 		if (stackSize < MIN_USER_STACK_SIZE)
 			return B_BAD_VALUE;
 
+		// The whole stack must be in userland.
+		if ((addr_t)stackBase + stackSize < (addr_t)stackBase
+			|| !IS_USER_ADDRESS((addr_t)stackBase + stackSize - 1)) {
+			return B_BAD_ADDRESS;
+		}
+
+		guardSize = 0;
 		stackSize -= TLS_SIZE;
 	} else {
 		// No user-defined stack -- allocate one. For non-main threads the stack
