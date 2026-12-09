@@ -7,7 +7,9 @@
 	translation transform, as WebKit draws) and DrawTiledBitmap() of a 6x6
 	partially transparent bitmap (WebKit's non-opaque fills) and of a 64x64
 	mixed one, in B_OP_ALPHA with B_ALPHA_OVERLAY and B_ALPHA_COMPOSITE into
-	an offscreen B_RGBA32 bitmap.
+	an offscreen B_RGBA32 bitmap. Also canvas clearRect()
+	(B_ALPHA_COMPOSITE_CLEAR, also translated) and a one pixel wide column
+	stretched bilinear across the view (ShadowBlur's edges).
 	Usage: AlphaCompositeBenchmark [width height iterations]
 */
 
@@ -59,7 +61,10 @@ enum draw_kind {
 	kFill,
 	kBitmap,
 	kTranslatedBitmap,
-	kTile
+	kTile,
+	kClear,
+	kTranslatedClear,
+	kStrip
 };
 
 
@@ -84,6 +89,9 @@ run(BView* view, alpha_function function, const char* name, int32 iterations,
 		{ "DrawBitmap mixed +1", kTranslatedBitmap, 0, mixed },
 		{ "Tiled 6x6 alpha 128", kTile, 0, fillTile },
 		{ "Tiled 64x64 mixed", kTile, 0, mixedTile },
+		{ "FillRect clear", kClear, 0, NULL },
+		{ "FillRect clear +1", kTranslatedClear, 0, NULL },
+		{ "Strip bilinear", kStrip, 0, mixed },
 	};
 
 	for (size_t t = 0; t < sizeof(tests) / sizeof(tests[0]); t++) {
@@ -94,8 +102,12 @@ run(BView* view, alpha_function function, const char* name, int32 iterations,
 		view->SetDrawingMode(B_OP_ALPHA);
 		view->Sync();
 
-		if (tests[t].kind == kTranslatedBitmap)
+		if (tests[t].kind == kTranslatedBitmap
+			|| tests[t].kind == kTranslatedClear) {
 			view->SetTransform(BAffineTransform::AffineTranslation(1, 1));
+		}
+		if (tests[t].kind == kClear || tests[t].kind == kTranslatedClear)
+			view->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_COMPOSITE_CLEAR);
 
 		bigtime_t start = system_time();
 		for (int32 i = 0; i < iterations; i++) {
@@ -111,10 +123,23 @@ run(BView* view, alpha_function function, const char* name, int32 iterations,
 				case kTile:
 					view->DrawTiledBitmapAsync(tests[t].bitmap, bounds);
 					break;
+				case kClear:
+				case kTranslatedClear:
+					view->FillRect(bounds);
+					break;
+				case kStrip:
+				{
+					float x = i % (int32)bounds.Width();
+					view->DrawBitmapAsync(tests[t].bitmap,
+						BRect(x, 0, x, bounds.bottom), bounds,
+						B_FILTER_BITMAP_BILINEAR);
+					break;
+				}
 			}
 		}
 		view->Sync();
 		view->SetTransform(B_AFFINE_IDENTITY_TRANSFORM);
+		view->SetBlendingMode(B_PIXEL_ALPHA, function);
 		bigtime_t elapsed = system_time() - start;
 		printf("%-9s %-20s %8.1f us/op\n", name, tests[t].label,
 			(double)elapsed / iterations);

@@ -8,6 +8,7 @@
 #ifndef DRAW_BITMAP_NO_SCALE_H
 #define DRAW_BITMAP_NO_SCALE_H
 
+#include "CompositeRow.h"
 #include "DrawingMode.h"
 #include "IntPoint.h"
 #include "IntRect.h"
@@ -155,11 +156,49 @@ private:
 		const int32 width = bitmap.width();
 		const int32 height = bitmap.height();
 		const int32 left = fRect.left;
+
+		// Narrow tiles (WebKit's 6x6 fill color) would give one short
+		// BlendRow() per tile width. Repeat the tile row into a buffer
+		// instead and blend up to kRunLength pixels per call; every
+		// BlendType that tiles blends pixel by pixel, so the result is
+		// the same.
+		static const int32 kNarrowTile = 32;
+		static const int32 kRunLength = 512;
+		// 2 KB of stack, also for wide tiles that do not use it
+		uint32 run[kRunLength];
+		const int32 rowWidth = fRect.right - left + 1;
+		const bool narrow = bytesPerSourcePixel == 4 && width < kNarrowTile
+			&& rowWidth > width;
+		const int32 runWidth = min_c(rowWidth, kRunLength);
+		// a multiple of the tile width keeps the phase from run[0]
+		const int32 period = runWidth == rowWidth
+			? runWidth : kRunLength - kRunLength % width;
+
 		for (; fRect.top <= fRect.bottom; fRect.top++) {
 			const uint8* srcRow
 				= bitmap.row_ptr(_Wrap(fRect.top - offset.y, height));
 			int32 sourceX = _Wrap(left - offset.x, width);
 			uint8* d = dstHandle;
+			if (narrow) {
+				// one tile period from sourceX, then doubled
+				int32 filled = width - sourceX;
+				memcpy(run, srcRow + sourceX * 4, filled * 4);
+				memcpy(run + filled, srcRow, sourceX * 4);
+				for (filled = width; filled < runWidth;) {
+					int32 count = min_c(filled, runWidth - filled);
+					memcpy(run + filled, run, count * 4);
+					filled += count;
+				}
+				for (fRect.left = left; fRect.left <= fRect.right;) {
+					int32 count = min_c(period, fRect.right - fRect.left + 1);
+					static_cast<BlendType*>(this)->BlendRow(d,
+						(const uint8*)run, count);
+					d += count * 4;
+					fRect.left += count;
+				}
+				dstHandle += dstBPR;
+				continue;
+			}
 			for (fRect.left = left; fRect.left <= fRect.right;) {
 				int32 count = min_c(width - sourceX,
 					fRect.right - fRect.left + 1);
@@ -290,24 +329,8 @@ struct Bgr32AlphaComposite : public DrawBitmapNoScale<Bgr32AlphaComposite>
 
 	void BlendRow(uint8* dst, const uint8* src, int32 numPixels)
 	{
-		while (numPixels > 0) {
-			int32 opaque = 0;
-			while (opaque < numPixels && src[opaque * 4 + 3] == 255)
-				opaque++;
-			if (opaque > 0) {
-				memcpy(dst, src, opaque * 4);
-				dst += opaque * 4;
-				src += opaque * 4;
-				numPixels -= opaque;
-				continue;
-			}
-			// the same math as blend_color_hspan_alpha_pc() at full cover
-			if (src[3] != 0)
-				BLEND_COMPOSITE16(dst, src[2], src[1], src[0], src[3] * 255);
-			dst += 4;
-			src += 4;
-			numPixels--;
-		}
+		// the same math as blend_color_hspan_alpha_pc() at full cover
+		composite_row(dst, src, numPixels);
 	}
 };
 
