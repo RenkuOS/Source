@@ -88,8 +88,29 @@ status_t
 ImageTrackVideoSupplier::ReadFrame(void* buffer, bigtime_t* performanceTime,
 	const media_raw_video_format& format, bool& wasCached)
 {
-	uint32	size = format.display.bytes_per_row * format.display.line_count;
-	memcpy(buffer, fBitmap->Bits(), size);
+	// The buffer has the format the nodes were connected with, which is not
+	// the size of the image when the image was selected as another video
+	// track: copy the part that fits.
+	color_space bitmapSpace = fBitmap->ColorSpace();
+	if ((format.display.format != B_RGB32 && format.display.format != B_RGBA32)
+		|| (bitmapSpace != B_RGB32 && bitmapSpace != B_RGBA32)) {
+		return B_MISMATCHED_VALUES;
+	}
+
+	uint32 lines = min_c(format.display.line_count,
+		(uint32)fBitmap->Bounds().IntegerHeight() + 1);
+	uint32 bitmapBytesPerRow = fBitmap->BytesPerRow();
+	uint32 rowBytes = min_c(format.display.bytes_per_row, bitmapBytesPerRow);
+	if (lines < format.display.line_count
+		|| rowBytes < format.display.bytes_per_row) {
+		// the image does not cover the whole frame, the rest is black
+		memset(buffer, 0, (size_t)format.display.bytes_per_row
+			* format.display.line_count);
+	}
+	for (uint32 line = 0; line < lines; line++) {
+		memcpy((uint8*)buffer + line * format.display.bytes_per_row,
+			(uint8*)fBitmap->Bits() + line * bitmapBytesPerRow, rowBytes);
+	}
 	return B_OK;
 }
 
