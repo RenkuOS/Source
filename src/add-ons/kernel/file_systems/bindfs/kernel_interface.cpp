@@ -499,6 +499,9 @@ bindfs_create_symlink(fs_volume* fsVolume, fs_vnode* fsNode, const char* name,
 			"name: %s, path: %s, mode: %x\n",
 		volume, node, node->ID(), name, path, mode);
 
+	if (is_name_filtered(volume, node, name))
+		RETURN_ERROR(B_NOT_ALLOWED);
+
 	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->create_symlink(sourceVolume, sourceNode, name, path,
@@ -517,6 +520,9 @@ bindfs_link(fs_volume* fsVolume, fs_vnode* fsNode, const char* name,
 			"name: %s, tonode: %p\n",
 		volume, node, node->ID(), name, toNode);
 
+	if (is_name_filtered(volume, node, name))
+		RETURN_ERROR(B_NOT_ALLOWED);
+
 	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->link(sourceVolume, sourceNode, name, toNode);
@@ -531,6 +537,9 @@ bindfs_unlink(fs_volume* fsVolume, fs_vnode* fsNode, const char* name)
 
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), name: %s\n",
 		volume, node, node->ID(), name);
+
+	if (is_name_filtered(volume, node, name))
+		RETURN_ERROR(B_ENTRY_NOT_FOUND);
 
 	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
@@ -549,6 +558,11 @@ bindfs_rename(fs_volume* fsVolume, fs_vnode* fromDir, const char* fromName,
 	FUNCTION("volume: %p, fromDir: %p (%" B_PRIdINO "), "
 			"from: %s, toDir: %p, to: %s\n",
 		volume, fromDir, fromNode->ID(), fromName, toDir, toName);
+
+	if (is_name_filtered(volume, fromNode, fromName))
+		RETURN_ERROR(B_ENTRY_NOT_FOUND);
+	if (is_name_filtered(volume, toNode, toName))
+		RETURN_ERROR(B_NOT_ALLOWED);
 
 	FETCH_SOURCE_VOLUME_AND_NODE(volume, fromNode->ID());
 	FETCH_SOURCE_NODE(toSource, sourceVolume, toNode->ID());
@@ -644,6 +658,9 @@ bindfs_create(fs_volume* fsVolume, fs_vnode* fsNode, const char* name,
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), "
 			"name: %s, openMode %#x, perms: %x\n",
 		volume, node, node->ID(), name, openMode, perms);
+
+	if (is_name_filtered(volume, node, name))
+		RETURN_ERROR(B_NOT_ALLOWED);
 
 	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
@@ -765,6 +782,9 @@ bindfs_create_dir(fs_volume* fsVolume, fs_vnode* fsNode, const char* name,
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), name: %s, perms: %x\n",
 		volume, node, node->ID(), name, perms);
 
+	if (is_name_filtered(volume, node, name))
+		RETURN_ERROR(B_NOT_ALLOWED);
+
 	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->create_dir(sourceVolume, sourceNode, name, perms);
@@ -779,6 +799,9 @@ bindfs_remove_dir(fs_volume* fsVolume, fs_vnode* fsNode, const char* name)
 
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), name: %s\n", volume, node,
 		node->ID(), name);
+
+	if (is_name_filtered(volume, node, name))
+		RETURN_ERROR(B_ENTRY_NOT_FOUND);
 
 	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
