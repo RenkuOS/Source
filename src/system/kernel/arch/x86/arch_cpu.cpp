@@ -111,6 +111,8 @@ static uint32 sCpuRendezvous;
 static uint32 sCpuRendezvous2;
 static uint32 sCpuRendezvous3;
 static vint32 sTSCSyncRendezvous;
+static int64 sTSCAdjustValue;
+static int32 sTSCAdjustReady;
 
 /* Some specials for the double fault handler */
 static addr_t sDoubleFaultStacks = 0;
@@ -1432,6 +1434,19 @@ x86_double_fault_get_cpu()
 //	#pragma mark -
 
 
+static bool
+has_tsc_adjust()
+{
+	cpuid_info cpuid;
+	get_current_cpuid(&cpuid, 0, 0);
+	if (cpuid.eax_0.max_eax < 7)
+		return false;
+
+	get_current_cpuid(&cpuid, 7, 0);
+	return (cpuid.regs.ebx & IA32_FEATURE_TSC_ADJUST) != 0;
+}
+
+
 status_t
 arch_cpu_preboot_init_percpu(kernel_args* args, int cpu)
 {
@@ -1446,7 +1461,25 @@ arch_cpu_preboot_init_percpu(kernel_args* args, int cpu)
 
 	// On SMP system we want to synchronize the CPUs' TSCs, so system_time()
 	// will return consistent values.
-	if (smp_get_num_cpus() > 1) {
+	if (smp_get_num_cpus() > 1 && has_tsc_adjust()) {
+		// Writing IA32_TSC on every CPU leaves the CPUs' TSCs apart by the
+		// time between their writes (in a VM additionally by how long each
+		// trapped WRMSR took), which makes system_time() go backwards when a
+		// thread moves between CPUs. IA32_TSC_ADJUST instead adds the same
+		// constant on every CPU no matter when it is written, so TSCs that are
+		// already in sync (invariant TSC synchronized by the firmware or the
+		// hypervisor) stay in sync. CPU 0 picks the value so that the TSC still
+		// starts at about 0.
+		if (cpu == 0) {
+			sTSCAdjustValue = (int64)x86_read_msr(IA32_MSR_TSC_ADJUST)
+				- (int64)x86_read_msr(IA32_MSR_TSC);
+			atomic_set(&sTSCAdjustReady, 1);
+		} else {
+			while (atomic_get(&sTSCAdjustReady) == 0)
+				arch_cpu_pause();
+		}
+		x86_write_msr(IA32_MSR_TSC_ADJUST, sTSCAdjustValue);
+	} else if (smp_get_num_cpus() > 1) {
 		// let the first CPU prepare the rendezvous point
 		if (cpu == 0)
 			sTSCSyncRendezvous = smp_get_num_cpus() - 1;

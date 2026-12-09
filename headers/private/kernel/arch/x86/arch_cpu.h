@@ -35,6 +35,7 @@
 
 // MSR registers (possibly Intel specific)
 #define IA32_MSR_TSC					0x10
+#define IA32_MSR_TSC_ADJUST				0x3b
 #define IA32_MSR_PLATFORM_ID			0x17
 #define IA32_MSR_APIC_BASE				0x1b
 #define IA32_MSR_SPEC_CTRL				0x48
