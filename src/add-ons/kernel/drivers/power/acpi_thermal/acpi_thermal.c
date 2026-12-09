@@ -29,6 +29,9 @@
 /* Base Namespace devices are published to */
 #define ACPI_THERMAL_BASENAME "power/acpi_thermal/%d"
 
+// _STA bit 0: the device is present (ACPI 6.5, section 6.3.7)
+#define STA_PRESENT 0x01
+
 // name of pnp generator of path ids
 #define ACPI_THERMAL_PATHID_GENERATOR "acpi_thermal/path_id"
 
@@ -161,19 +164,28 @@ acpi_thermal_read(void* _cookie, off_t position, void* buf, size_t* num_bytes)
 
 		acpi_thermal_control(device, drvOpGetThermalType, &therm_info, 0);
 
-		snprintf(str, max_len, "  Critical Temperature: %" B_PRIu32 ".%" B_PRIu32 " °C\n",
-				((therm_info.critical_temp - kelvinOffset) / 10),
+		string[0] = '\0';
+
+		// A temperature the device does not report reads as 0 Kelvin: leave
+		// it out rather than printing it below absolute zero. Thermal sensors
+		// have no _CRT, for instance.
+		if (therm_info.critical_temp > kelvinOffset) {
+			snprintf(str, max_len, "  Critical Temperature: %" B_PRIu32 ".%" B_PRIu32
+					" °C\n", ((therm_info.critical_temp - kelvinOffset) / 10),
 				((therm_info.critical_temp - kelvinOffset) % 10));
-		max_len -= strlen(str);
-		str += strlen(str);
+			max_len -= strlen(str);
+			str += strlen(str);
+		}
 
-		snprintf(str, max_len, "  Current Temperature: %" B_PRIu32 ".%" B_PRIu32 " °C\n",
-				((therm_info.current_temp - kelvinOffset) / 10),
+		if (therm_info.current_temp > kelvinOffset) {
+			snprintf(str, max_len, "  Current Temperature: %" B_PRIu32 ".%" B_PRIu32
+					" °C\n", ((therm_info.current_temp - kelvinOffset) / 10),
 				((therm_info.current_temp - kelvinOffset) % 10));
-		max_len -= strlen(str);
-		str += strlen(str);
+			max_len -= strlen(str);
+			str += strlen(str);
+		}
 
-		if (therm_info.hot_temp > 0) {
+		if (therm_info.hot_temp > kelvinOffset) {
 			snprintf(str, max_len, "  Hot Temperature: %" B_PRIu32 ".%" B_PRIu32 " °C\n",
 					((therm_info.hot_temp - kelvinOffset) / 10),
 					((therm_info.hot_temp - kelvinOffset) % 10));
@@ -300,6 +312,63 @@ acpi_thermal_free (void* cookie)
 //	#pragma mark - driver module API
 
 
+// Intel Dynamic Platform and Thermal Framework (DPTF) sensors: a device with
+// _TMP, like a thermal zone, for a spot of the board the embedded controller
+// measures (Linux int3403_thermal). On some laptops they are the only real
+// temperatures, the thermal zone returning a constant.
+static const char* const kThermalSensorIDs[] = {
+	"INT3403",
+	"INTC1043",
+	NULL
+};
+
+
+/*!	Whether \a parent is a DPTF sensor the firmware enabled, and that reports a
+	temperature: not every device of that ID does (a charger participant
+	shares it).
+*/
+static bool
+is_thermal_sensor(device_node* parent)
+{
+	const char* hid;
+	if (sDeviceManager->get_attr_string(parent, ACPI_DEVICE_HID_ITEM, &hid,
+			false) != B_OK) {
+		return false;
+	}
+
+	bool known = false;
+	for (int i = 0; kThermalSensorIDs[i] != NULL; i++) {
+		if (strcmp(hid, kThermalSensorIDs[i]) == 0)
+			known = true;
+	}
+	if (!known)
+		return false;
+
+	acpi_device_module_info* acpi;
+	acpi_device acpiDevice;
+	if (sDeviceManager->get_driver(parent, (driver_module_info**)&acpi,
+			(void**)&acpiDevice) != B_OK) {
+		return false;
+	}
+
+	acpi_object_type object;
+	acpi_data buffer;
+	buffer.pointer = &object;
+	buffer.length = sizeof(object);
+	if (acpi->evaluate_method(acpiDevice, "_STA", NULL, &buffer) == B_OK
+		&& object.object_type == ACPI_TYPE_INTEGER
+		&& (object.integer.integer & STA_PRESENT) == 0) {
+		return false;
+	}
+
+	buffer.pointer = &object;
+	buffer.length = sizeof(object);
+	return acpi->evaluate_method(acpiDevice, "_TMP", NULL, &buffer) == B_OK
+		&& object.object_type == ACPI_TYPE_INTEGER
+		&& object.integer.integer != 0;
+}
+
+
 static float
 acpi_thermal_support(device_node *parent)
 {
@@ -315,7 +384,11 @@ acpi_thermal_support(device_node *parent)
 
 	// check whether it's really a thermal Device
 	if (sDeviceManager->get_attr_uint32(parent, ACPI_DEVICE_TYPE_ITEM,
-			&device_type, false) != B_OK || device_type != ACPI_TYPE_THERMAL) {
+			&device_type, false) != B_OK) {
+		return 0.0;
+	}
+	if (device_type != ACPI_TYPE_THERMAL
+		&& (device_type != ACPI_TYPE_DEVICE || !is_thermal_sensor(parent))) {
 		return 0.0;
 	}
 
