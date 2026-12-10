@@ -43,6 +43,8 @@ struct VMAreaWiredRange : SinglyLinkedListLinkImpl<VMAreaWiredRange> {
 	size_t					size;
 	bool					writable;
 	bool					implicit;	// range created automatically
+	bool					wiringInProgress;
+		// lock_memory_etc() is still wiring the range's pages
 	VMAreaUnwiredWaiterList	waiters;
 
 	VMAreaWiredRange()
@@ -55,7 +57,8 @@ struct VMAreaWiredRange : SinglyLinkedListLinkImpl<VMAreaWiredRange> {
 		base(base),
 		size(size),
 		writable(writable),
-		implicit(implicit)
+		implicit(implicit),
+		wiringInProgress(false)
 	{
 	}
 
@@ -66,6 +69,7 @@ struct VMAreaWiredRange : SinglyLinkedListLinkImpl<VMAreaWiredRange> {
 		this->size = size;
 		this->writable = writable;
 		this->implicit = implicit;
+		this->wiringInProgress = false;
 	}
 
 	bool IntersectsWith(addr_t base, size_t size) const
@@ -80,6 +84,7 @@ typedef SinglyLinkedList<VMAreaWiredRange> VMAreaWiredRangeList;
 
 struct VMPageWiringInfo {
 	VMAreaWiredRange	range;
+	VMAddressSpace*		addressSpace;	// range.area's, referenced
 	phys_addr_t			physicalAddress;
 							// the actual physical address corresponding to
 							// the virtual address passed to vm_wire_page()
@@ -142,6 +147,7 @@ public:
 			bool				IsWired(addr_t base, size_t size) const;
 
 			void				Wire(VMAreaWiredRange* range);
+			void				TransferWiredRanges(VMArea* to, addr_t base);
 			void				Unwire(VMAreaWiredRange* range);
 			VMAreaWiredRange*	Unwire(addr_t base, size_t size, bool writable);
 

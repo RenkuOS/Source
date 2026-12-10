@@ -9,12 +9,14 @@ Application pkgman :
 	command_cleanup.cpp
 	command_drop_repo.cpp
 	command_full_sync.cpp
+	command_hold.cpp
 	command_info.cpp
 	command_install.cpp
 	command_list_repos.cpp
 	command_mark.cpp
 	command_update.cpp
 	command_refresh.cpp
+	command_reinstall.cpp
 	command_resolve_dependencies.cpp
 	command_search.cpp
 	command_uninstall.cpp

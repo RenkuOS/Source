@@ -1,5 +1,5 @@
 /*
- * Copyright 2001-2010 Haiku Inc. All rights reserved.
+ * Copyright 2001-2026 Haiku Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
  *
  * Authors:
@@ -12,17 +12,23 @@
 #include <stdio.h>
 
 #include <Alert.h>
-#include <Message.h>
+#include <Catalog.h>
 #include <Directory.h>
-#include <SupportKit.h>
-#include <String.h>
+#include <Message.h>
 #include <NetEndpoint.h>
+#include <String.h>
+#include <SupportKit.h>
 
 #include "SetupWindow.h"
 
 
-HPJetDirectPort::HPJetDirectPort(BDirectory* printer, BMessage *msg)
-	: fHost(""),
+#undef B_TRANSLATION_CONTEXT
+#define B_TRANSLATION_CONTEXT "HPJetDirectTransport"
+
+
+HPJetDirectPort::HPJetDirectPort(BDirectory* printer, BMessage* msg)
+	:
+	fHost(""),
 	fPort(9100),
 	fEndpoint(NULL),
 	fReady(B_ERROR)
@@ -32,8 +38,11 @@ HPJetDirectPort::HPJetDirectPort(BDirectory* printer, BMessage *msg)
 	if (printer->ReadAttrString("transport_address", &address) < 0
 		|| address.Length() == 0) {
 		SetupWindow *setup = new SetupWindow(printer);
-		if (setup->Go() == B_ERROR)
+		if (setup->Go() == B_ERROR) {
+			if (msg != NULL)
+				msg->what = 'canc';
 			return;
+		}
 	}
 
 	if (printer->ReadAttrString("transport_address", &address) < 0)
@@ -54,9 +63,11 @@ HPJetDirectPort::HPJetDirectPort(BDirectory* printer, BMessage *msg)
 
 	fEndpoint = new(std::nothrow) BNetEndpoint(SOCK_STREAM);
 	if (fEndpoint == NULL || (fReady = fEndpoint->InitCheck()) != B_OK) {
-		BAlert *alert = new BAlert("", "Fail to create the NetEndpoint!", "OK");
+		BAlert* alert = new BAlert("", B_TRANSLATE("Fail to create the NetEndpoint!"), kOKLabel);
 		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
 		alert->Go();
+		if (msg != NULL)
+			msg->what = 'canc';
 		delete fEndpoint;
 		fEndpoint = NULL;
 		return;
@@ -67,10 +78,12 @@ HPJetDirectPort::HPJetDirectPort(BDirectory* printer, BMessage *msg)
 			fHost.String(), fPort);
 		fReady = B_OK;
 	} else {
-		BAlert *alert = new BAlert("",
-			"Can't connect to HP JetDirect printer port!", "OK");
+		BAlert* alert
+			= new BAlert("", B_TRANSLATE("Can't connect to HP JetDirect printer port!"), kOKLabel);
 		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
 		alert->Go();
+		if (msg != NULL)
+			msg->what = 'canc';
 		fReady = B_ERROR;
 	}
 }

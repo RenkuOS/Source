@@ -36,6 +36,25 @@ using namespace BPackageKit::BPrivate;
 using BPackageKit::BTransactionIssue;
 
 
+// Package names in a transaction request are used as entry names in the
+// transaction and packages directories, so they must be plain entry names.
+static bool
+is_valid_package_entry_name(const BString& name)
+{
+	if (name.IsEmpty() || name == "." || name == ".."
+		|| name.FindFirst('/') >= 0) {
+		return false;
+	}
+
+	for (int32 i = 0; i < name.Length(); i++) {
+		uint8 c = (uint8)name.ByteAt(i);
+		if (c < 0x20 || c == 0x7f)
+			return false;
+	}
+	return true;
+}
+
+
 // #pragma mark - TransactionIssueBuilder
 
 
@@ -140,8 +159,9 @@ CommitTransactionHandler::CommitTransactionHandler(Volume* volume,
 CommitTransactionHandler::~CommitTransactionHandler()
 {
 	// Delete Package objects we created in case of error (on success
-	// fPackagesToActivate will be empty).
-	int32 count = fPackagesToActivate.CountItems();
+	// fPackagesToActivate will be empty). In first boot processing they are
+	// the ones of fVolumeState, deleted with it below.
+	int32 count = fFirstBootProcessing ? 0 : fPackagesToActivate.CountItems();
 	for (int32 i = 0; i < count; i++) {
 		Package* package = fPackagesToActivate.ItemAt(i);
 		if (fPackagesAlreadyAdded.find(package)
@@ -296,6 +316,12 @@ CommitTransactionHandler::_GetPackagesToDeactivate(
 
 	for (int32 i = 0; i < packagesToDeactivateCount; i++) {
 		BString packageName = packagesToDeactivate.StringAt(i);
+		if (!is_valid_package_entry_name(packageName)) {
+			WARN("Bad package activation request: malformed package name:"
+				" \"%s\"\n", packageName.String());
+			throw Exception(B_TRANSACTION_BAD_REQUEST)
+				.SetPackageName(packageName);
+		}
 		Package* package = fVolumeState->FindPackage(packageName);
 		if (package == NULL) {
 			throw Exception(B_TRANSACTION_NO_SUCH_PACKAGE)
@@ -329,6 +355,17 @@ CommitTransactionHandler::_ReadPackagesToActivate(
 		WARN("Bad package activation request: malformed transaction"
 			" directory name: \"%s\"\n", transactionDirectoryName.String());
 		throw Exception(B_TRANSACTION_BAD_REQUEST);
+	}
+
+	// check the package names -- they must be simple entry names
+	for (int32 i = 0; i < packagesToActivateCount; i++) {
+		BString packageName = packagesToActivate.StringAt(i);
+		if (!is_valid_package_entry_name(packageName)) {
+			WARN("Bad package activation request: malformed package name:"
+				" \"%s\"\n", packageName.String());
+			throw Exception(B_TRANSACTION_BAD_REQUEST)
+				.SetPackageName(packageName);
+		}
 	}
 
 	// open the directory
@@ -737,6 +774,17 @@ CommitTransactionHandler::_AddGroup(Package* package, const BString& groupName)
 	if ((error == 0 && groupFound != NULL) || error == ERANGE)
 		return;
 
+	// The name is passed to the shell, so it must not contain characters
+	// that can't be escaped.
+	if (!FSUtils::IsShellSafeString(groupName)) {
+		ERROR("Refusing to add group with invalid name \"%s\".\n",
+			groupName.String());
+		throw Exception(B_TRANSACTION_FAILED_TO_ADD_GROUP)
+			.SetPackageName(package->FileName())
+			.SetString1(groupName)
+			.SetSystemError(B_BAD_VALUE);
+	}
+
 	// add it
 	fAddedGroups.insert(groupName.String());
 
@@ -764,6 +812,24 @@ CommitTransactionHandler::_AddUser(Package* package, const BUser& user)
 		sizeof(buffer), &passwdFound);
 	if ((error == 0 && passwdFound != NULL) || error == ERANGE)
 		return;
+
+	// The user data are passed to the shell, so they must not contain
+	// characters that can't be escaped.
+	bool shellSafe = FSUtils::IsShellSafeString(user.Name())
+		&& FSUtils::IsShellSafeString(user.RealName())
+		&& FSUtils::IsShellSafeString(user.Home())
+		&& FSUtils::IsShellSafeString(user.Shell());
+	int32 groupCount = user.Groups().CountStrings();
+	for (int32 i = 0; shellSafe && i < groupCount; i++)
+		shellSafe = FSUtils::IsShellSafeString(user.Groups().StringAt(i));
+	if (!shellSafe) {
+		ERROR("Refusing to add user \"%s\" with invalid data.\n",
+			user.Name().String());
+		throw Exception(B_TRANSACTION_FAILED_TO_ADD_USER)
+			.SetPackageName(package->FileName())
+			.SetString1(user.Name())
+			.SetSystemError(B_BAD_VALUE);
+	}
 
 	// add it
 	fAddedUsers.insert(user.Name().String());
@@ -803,7 +869,6 @@ CommitTransactionHandler::_AddUser(Package* package, const BUser& user)
 	}
 
 	// add the supplementary groups
-	int32 groupCount = user.Groups().CountStrings();
 	for (int32 i = 1; i < groupCount; i++) {
 		commandLine = std::string("groupmod -A ")
 			+ FSUtils::ShellEscapeString(user.Name()).String()
@@ -884,6 +949,21 @@ CommitTransactionHandler::_AddGlobalWritableFiles(Package* package)
 }
 
 
+/*!	A package declares a global writable file it does not contain (seen with
+	less 451 for riscv64). That is a packaging error of that one file: it is
+	skipped, rather than failing the whole transaction -- in first boot
+	processing that would leave every later package unprocessed.
+*/
+void
+CommitTransactionHandler::_WarnMissingWritableFile(Package* package,
+	const BGlobalWritableFileInfo& file)
+{
+	WARN("Package %s declares the global writable file \"%s\", which it "
+		"does not contain: skipped.\n", package->FileName().String(),
+		file.Path().String());
+}
+
+
 void
 CommitTransactionHandler::_AddGlobalWritableFile(Package* package,
 	const BGlobalWritableFileInfo& file, const BDirectory& rootDirectory,
@@ -902,6 +982,10 @@ CommitTransactionHandler::_AddGlobalWritableFile(Package* package,
 
 		status_t error = stackSourceDirectory.SetTo(
 			&extractedFilesDirectory, sourceParentPath);
+		if (error == B_ENTRY_NOT_FOUND) {
+			_WarnMissingWritableFile(package, file);
+			return;
+		}
 		if (error != B_OK) {
 			throw Exception(B_TRANSACTION_FAILED_TO_OPEN_DIRECTORY)
 				.SetPath1(_GetPath(
@@ -912,6 +996,22 @@ CommitTransactionHandler::_AddGlobalWritableFile(Package* package,
 		}
 	} else {
 		sourceDirectory = &extractedFilesDirectory;
+	}
+
+	struct stat sourceStat;
+	const char* sourceLeaf = lastSlash != NULL
+		? lastSlash + 1 : file.Path().String();
+	status_t statError = sourceDirectory->GetStatFor(sourceLeaf, &sourceStat);
+	if (statError == B_ENTRY_NOT_FOUND) {
+		_WarnMissingWritableFile(package, file);
+		return;
+	}
+	if (statError != B_OK) {
+		throw Exception(B_TRANSACTION_FAILED_TO_ACCESS_ENTRY)
+			.SetPath1(_GetPath(FSUtils::Entry(*sourceDirectory, sourceLeaf),
+				file.Path()))
+			.SetPackageName(package->FileName())
+			.SetSystemError(statError);
 	}
 
 	// open parent directory of the target entry -- create, if necessary
@@ -1822,9 +1922,26 @@ CommitTransactionHandler::_ChangePackageActivationIOCtl(
 	const PackageSet& packagesToActivate,
 	const PackageSet& packagesToDeactivate)
 {
+	// A package replaced by a file of the same name (a reinstall) has to be
+	// reactivated: packagefs refuses to activate a name that is still active.
+	PackageSet packagesToReactivate;
+	PackageSet packagesReplaced;
+	for (PackageSet::iterator it = packagesToActivate.begin();
+		 it != packagesToActivate.end(); ++it) {
+		for (PackageSet::iterator oldIt = packagesToDeactivate.begin();
+			 oldIt != packagesToDeactivate.end(); ++oldIt) {
+			if ((*it)->FileName() == (*oldIt)->FileName()) {
+				packagesToReactivate.insert(*it);
+				packagesReplaced.insert(*oldIt);
+				break;
+			}
+		}
+	}
+
 	// compute the size of the allocation we need for the activation change
 	// request
-	int32 itemCount = packagesToActivate.size() + packagesToDeactivate.size();
+	int32 itemCount = packagesToActivate.size() + packagesToDeactivate.size()
+		- packagesReplaced.size();
 	size_t requestSize = sizeof(PackageFSActivationChangeRequest)
 		+ itemCount * sizeof(PackageFSActivationChangeItem);
 
@@ -1835,7 +1952,8 @@ CommitTransactionHandler::_ChangePackageActivationIOCtl(
 
 	for (PackageSet::iterator it = packagesToDeactivate.begin();
 		 it != packagesToDeactivate.end(); ++it) {
-		requestSize += (*it)->FileName().Length() + 1;
+		if (packagesReplaced.find(*it) == packagesReplaced.end())
+			requestSize += (*it)->FileName().Length() + 1;
 	}
 
 	// allocate and prepare the request
@@ -1852,14 +1970,20 @@ CommitTransactionHandler::_ChangePackageActivationIOCtl(
 
 	for (PackageSet::iterator it = packagesToActivate.begin();
 		it != packagesToActivate.end(); ++it, item++) {
-		_FillInActivationChangeItem(item, PACKAGE_FS_ACTIVATE_PACKAGE, *it,
-			nameBuffer);
+		bool reactivate
+			= packagesToReactivate.find(*it) != packagesToReactivate.end();
+		_FillInActivationChangeItem(item, reactivate
+				? PACKAGE_FS_REACTIVATE_PACKAGE : PACKAGE_FS_ACTIVATE_PACKAGE,
+			*it, nameBuffer);
 	}
 
 	for (PackageSet::iterator it = packagesToDeactivate.begin();
-		it != packagesToDeactivate.end(); ++it, item++) {
+		it != packagesToDeactivate.end(); ++it) {
+		if (packagesReplaced.find(*it) != packagesReplaced.end())
+			continue;
 		_FillInActivationChangeItem(item, PACKAGE_FS_DEACTIVATE_PACKAGE, *it,
 			nameBuffer);
+		item++;
 	}
 
 	// issue the request

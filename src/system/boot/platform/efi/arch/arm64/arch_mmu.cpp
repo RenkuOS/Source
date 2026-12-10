@@ -211,6 +211,19 @@ map_range(addr_t virt_addr, phys_addr_t phys_addr, size_t size, uint64_t flags)
 		return;
 	}
 
+	uint64 virt_offset = virt_addr % B_PAGE_SIZE;
+	uint64 phys_offset = phys_addr % B_PAGE_SIZE;
+
+	if (virt_offset != phys_offset) {
+		panic("map_range: page offset mismatch: virt=%#lx phys=%#lx size=%#lx",
+			(unsigned long)virt_addr, (unsigned long)phys_addr,
+			(unsigned long)size);
+	}
+
+	virt_addr -= virt_offset;
+	phys_addr -= phys_offset;
+	size = ROUNDUP(size + phys_offset, B_PAGE_SIZE);
+
 	uint64 address;
 	if (arch_mmu_is_kernel_address(virt_addr)) {
 		address = (uint64)sTTBR1;
@@ -218,7 +231,7 @@ map_range(addr_t virt_addr, phys_addr_t phys_addr, size_t size, uint64_t flags)
 		address = (uint64)sTTBR0;
 	}
 
-	map_region(virt_addr, phys_addr, PAGE_ALIGN(size),
+	map_region(virt_addr, phys_addr, size,
 		0, flags, reinterpret_cast<uint64*>(address));
 
 	if (arch_mmu_is_kernel_address(virt_addr)) {
@@ -263,7 +276,16 @@ arch_mmu_post_efi_setup(size_t memory_map_size,
 	}
 	gKernelArgs.arch_args.num_cacheable_memory_ranges = cacheableCount;
 
-	// Switch EFI to virtual mode, using the kernel pmap.
+	// GetMemoryMap leaves VirtualStart unset. Runtime regions are identity
+	// mapped in the transition page tables; passing zero virtual addresses
+	// would relocate every firmware runtime image onto the same address.
+	for (size_t offset = 0; offset < memory_map_size; offset += descriptor_size) {
+		efi_memory_descriptor* entry = (efi_memory_descriptor*)((addr_t)memory_map + offset);
+		if ((entry->Attribute & EFI_MEMORY_RUNTIME) != 0)
+			entry->VirtualStart = entry->PhysicalStart;
+	}
+
+	// Switch EFI to virtual mode using those identity mappings.
 	kRuntimeServices->SetVirtualAddressMap(memory_map_size, descriptor_size,
 		descriptor_version, memory_map);
 
@@ -338,10 +360,16 @@ arch_mmu_generate_post_efi_page_tables(size_t memory_map_size,
 			|| (entry->Type == EfiBootServicesData)
 			|| (entry->Type == EfiBootServicesCode)
 			|| (entry->Type == EfiReservedMemoryType)
-			)
+			) {
+			uint64 flags = ARMv8TranslationTableDescriptor::DefaultCodeAttribute
+				| currentMair.MaskOf(MAIR_NORMAL_WB);
+			if (entry->Type == EfiMemoryMappedIO || entry->Type == EfiMemoryMappedIOPortSpace) {
+				flags = ARMv8TranslationTableDescriptor::DefaultPeripheralAttribute
+					| currentMair.MaskOf(MAIR_DEVICE_nGnRnE);
+			}
 			map_range(entry->PhysicalStart, entry->PhysicalStart,
-				entry->NumberOfPages * B_PAGE_SIZE,
-				ARMv8TranslationTableDescriptor::DefaultCodeAttribute | currentMair.MaskOf(MAIR_NORMAL_WB));
+				entry->NumberOfPages * B_PAGE_SIZE, flags);
+		}
 	}
 
 	TRACE("Mapping \"next\" regions\n");
@@ -363,20 +391,47 @@ arch_mmu_generate_post_efi_page_tables(size_t memory_map_size,
 			| currentMair.MaskOf(MAIR_NORMAL_WB));
 	}
 
+	if (gKernelArgs.frame_buffer.enabled) {
+		// The kernel reaches the frame buffer through the physical map from
+		// its first instructions on (early on-screen debug output). Firmware
+		// often keeps it in reserved memory, outside of the RAM ranges mapped
+		// above, as the Qualcomm UEFI of the Radxa Dragon Q8B does.
+		addr_range frameBuffer = gKernelArgs.frame_buffer.physical_buffer;
+		bool mapped = false;
+		for (uint32 i = 0; i < gKernelArgs.num_physical_memory_ranges; i++) {
+			addr_range range = gKernelArgs.physical_memory_range[i];
+			if (frameBuffer.start >= range.start
+				&& frameBuffer.start + frameBuffer.size <= range.start + range.size) {
+				mapped = true;
+			}
+		}
+		if (!mapped && frameBuffer.size != 0) {
+			uint64 start = ROUNDDOWN(frameBuffer.start, B_PAGE_SIZE);
+			uint64 end = ROUNDUP(frameBuffer.start + frameBuffer.size, B_PAGE_SIZE);
+			map_range(KERNEL_PMAP_BASE + start, start, end - start,
+				ARMv8TranslationTableDescriptor::DefaultCodeAttribute
+				| currentMair.MaskOf(MAIR_NORMAL_NC));
+		}
+	}
+
 	if (gKernelArgs.arch_args.uart.kind[0] != 0) {
 		// Map uart because we want to use it during early boot.
 		uint64 regs_start = gKernelArgs.arch_args.uart.regs.start;
-		uint64 regs_size = ROUNDUP(gKernelArgs.arch_args.uart.regs.size, B_PAGE_SIZE);
-		uint64 base = get_next_virtual_address(regs_size);
+		uint64 regs_size = gKernelArgs.arch_args.uart.regs.size;
+
+		// The registers may not start on a page boundary,
+		// so keep that offset in the virtual address given to the kernel
+		uint64 regs_offset = regs_start % B_PAGE_SIZE;
+		uint64 base = get_next_virtual_address(ROUNDUP(regs_size + regs_offset, B_PAGE_SIZE));
 
 		map_range(regs_start, regs_start, regs_size,
 			ARMv8TranslationTableDescriptor::DefaultPeripheralAttribute |
 			currentMair.MaskOf(MAIR_DEVICE_nGnRnE));
-		map_range(base, regs_start, regs_size,
+		map_range(base + regs_offset, regs_start, regs_size,
 			ARMv8TranslationTableDescriptor::DefaultPeripheralAttribute |
 			currentMair.MaskOf(MAIR_DEVICE_nGnRnE));
 
-		gKernelArgs.arch_args.uart.regs.start = base;
+		gKernelArgs.arch_args.uart.regs.start = base + regs_offset;
 	}
 
 	sort_address_ranges(gKernelArgs.virtual_allocated_range,

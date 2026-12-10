@@ -59,9 +59,12 @@ remap_frame_buffer(framebuffer_info& info, addr_t physicalBase, uint32 width,
 	addr_t base = physicalBase;
 	size_t size = bytesPerRow * height;
 
+	// Write combining from the start: the kernel console uses memmove() and
+	// memset() on it as soon as frame_buffer_update() returns, and those
+	// fault on arm64 Device memory (B_UNCACHED_MEMORY).
 	area_id area = map_physical_memory("framebuffer buffer", base,
-		size, B_ANY_KERNEL_ADDRESS, B_READ_AREA | B_WRITE_AREA,
-		(void**)&frameBuffer);
+		size, B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY,
+		B_READ_AREA | B_WRITE_AREA, (void**)&frameBuffer);
 	if (area < 0)
 		return area;
 
@@ -69,10 +72,12 @@ remap_frame_buffer(framebuffer_info& info, addr_t physicalBase, uint32 width,
 		bytesPerRow);
 
 	vm_change_clones_to_null_areas(info.frame_buffer_area);
-	delete_area(info.frame_buffer_area);
+	if (info.owns_frame_buffer)
+		delete_area(info.frame_buffer_area);
 
 	info.frame_buffer = frameBuffer;
 	info.frame_buffer_area = area;
+	info.owns_frame_buffer = true;
 
 	// Turn on write combining for the area
 	vm_set_area_memory_type(area, base, B_WRITE_COMBINING_MEMORY);
@@ -105,10 +110,10 @@ framebuffer_init(framebuffer_info& info)
 		return info.shared_area;
 
 	vesa_shared_info& sharedInfo = *info.shared_info;
-
 	memset(&sharedInfo, 0, sizeof(vesa_shared_info));
 
 	info.frame_buffer_area = bufferInfo->area;
+	info.owns_frame_buffer = false;
 
 	remap_frame_buffer(info, bufferInfo->physical_frame_buffer,
 		bufferInfo->width, bufferInfo->height, bufferInfo->depth,
@@ -139,6 +144,9 @@ framebuffer_uninit(framebuffer_info& info)
 	dprintf(DEVICE_NAME": framebuffer_uninit()\n");
 
 	vm_change_clones_to_null_areas(info.frame_buffer_area);
-	delete_area(info.frame_buffer_area);
+	if (info.owns_frame_buffer) {
+		frame_buffer_update(0, 0, 0, 0, 0);
+		delete_area(info.frame_buffer_area);
+	}
 	delete_area(info.shared_area);
 }

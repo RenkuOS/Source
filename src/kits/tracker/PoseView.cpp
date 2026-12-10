@@ -231,6 +231,7 @@ BPoseView::BPoseView(Model* model, uint32 viewMode)
 	fCountView(NULL),
 	fListElemHeight(ceilf(be_plain_font->Size() * 1.65f)),
 	fListOffset(ceilf(be_control_look->DefaultLabelSpacing() * 3.3f)),
+	fPlainFontSize(be_plain_font->Size()),
 	fIconPoseHeight(0.0f),
 	fDropTarget(NULL),
 	fAlreadySelectedDropTarget(NULL),
@@ -1039,6 +1040,81 @@ BPoseView::IconSize() const
 }
 
 
+/*!	Lays the poses out again for the system's plain font, which their sizes and
+	truncated text come from.
+*/
+void
+BPoseView::FontsChanged()
+{
+	// All windows share these, and each comes to the same values.
+	be_plain_font->GetHeight(&sFontInfo);
+	sFontHeight = ceilf(sFontInfo.ascent + sFontInfo.descent) + 1;
+
+	fListElemHeight = ceilf(be_plain_font->Size() * 1.65f);
+	fListOffset = ceilf(be_control_look->DefaultLabelSpacing() * 3.3f);
+	fCachedIconSizeFrom = 0;
+	SetIconPoseHeight();
+	GetLayoutInfo(ViewMode(), &fGrid, &fOffset);
+	ResetPosePlacementHint();
+
+	// Columns are saved at the scale of the font in use: as they were, they would
+	// come back smaller or larger. Rounded either way, so that they don't creep
+	// wider with each change.
+	const float scale = be_plain_font->Size() / fPlainFontSize;
+	fPlainFontSize = be_plain_font->Size();
+	for (int32 c = 0; BColumn* column = ColumnAt(c); c++) {
+		column->SetOffset(roundf(column->Offset() * scale));
+		column->SetWidth(roundf(column->Width() * scale));
+	}
+
+	for (int32 i = 0; i < fPoseList->CountItems(); i++) {
+		BPose* pose = fPoseList->ItemAt(i);
+		for (int32 c = 0; BColumn* column = ColumnAt(c); c++) {
+			BTextWidget* widget = pose->WidgetFor(column->AttrHash());
+			if (widget != NULL)
+				widget->FontChanged();
+		}
+	}
+
+	UpdateScrollRange();
+	Invalidate();
+}
+
+
+float
+BPoseView::LabelWrapWidth() const
+{
+	if (ViewMode() != kIconMode)
+		return 0.0f;
+
+	// the room between one icon and the next, less a margin; no narrower than
+	// a handful of letters, under small icons
+	const float cell = IconSizeInt() + ceilf(IconSizeInt() * 0.875f);
+	return std::max(cell - 16, ceilf(be_plain_font->Size() * 7));
+}
+
+
+float
+BPoseView::MaxIconPoseHeight() const
+{
+	if (ViewMode() != kIconMode)
+		return IconPoseHeight() + 3;
+
+	return IconPoseHeight() + (kMaxLabelLines - 1) * LabelLineStep() + 3;
+}
+
+
+void
+BPoseView::LabelChanged(const BRect& rect)
+{
+	if (ViewMode() == kListMode)
+		return;
+
+	AddToExtent(rect);
+	UpdateScrollRange();
+}
+
+
 void
 BPoseView::SetIconPoseHeight()
 {
@@ -1075,8 +1151,15 @@ BPoseView::GetLayoutInfo(uint32 mode, BPoint* grid, BPoint* offset) const
 		{
 			const float gridOffset = ceilf(IconSizeInt() * 0.875f),
 				offsetValue = ceilf(IconSizeInt() * 0.625f);
-			grid->Set(IconSizeInt() + gridOffset, IconSizeInt() + gridOffset);
-			offset->Set(offsetValue, offsetValue);
+			// (under small icons the cells grow to hold a wrapped name)
+			const float labelWidth = std::max(IconSizeInt() + gridOffset - 16,
+				ceilf(be_plain_font->Size() * 7));
+			const float labelHeight = FontHeight() + (kMaxLabelLines - 1) * LabelLineStep();
+			grid->Set(std::max(IconSizeInt() + gridOffset, labelWidth + 16),
+				std::max(IconSizeInt() + gridOffset, IconSizeInt() + labelHeight + 4));
+			// (far enough in that a name in the first column is not cut off)
+			offset->Set(std::max(offsetValue, ceilf((labelWidth - IconSizeInt()) / 2) + 4),
+				offsetValue);
 			break;
 		}
 
@@ -2271,6 +2354,10 @@ BPoseView::MessageReceived(BMessage* message)
 
 		case kAddPosesCompleted:
 			AddPosesCompleted();
+			break;
+
+		case B_FONTS_UPDATED:
+			FontsChanged();
 			break;
 
 		case B_META_MIME_CHANGED:
@@ -3854,7 +3941,7 @@ BPoseView::SlotOccupied(BRect poseRect, BRect viewBounds) const
 	}
 
 	// search only nearby poses (vertically)
-	int32 index = FirstIndexAtOrBelow((int32)(poseRect.top - IconPoseHeight()));
+	int32 index = FirstIndexAtOrBelow((int32)(poseRect.top - MaxIconPoseHeight()));
 	int32 numPoses = fVSPoseList->CountItems();
 
 	while (index < numPoses && fVSPoseList->ItemAt(index)->Location(this).y
@@ -4395,7 +4482,7 @@ BPoseView::CreateClippingFile(BPoseView* poseView, BFile &result,
 	// try picking it up from the message
 	const char* suggestedName;
 	if (message && message->FindString("be:clip_name", &suggestedName) == B_OK)
-		strncpy(resultingName, suggestedName, B_FILE_NAME_LENGTH - 1);
+		strlcpy(resultingName, suggestedName, B_FILE_NAME_LENGTH);
 	else
 		strcpy(resultingName, fallbackName);
 
@@ -7743,7 +7830,7 @@ BPoseView::MakeDragBitmap(BRect dragRect, BPoint where, int32 poseIndex, BPoint&
 	if (ViewMode() == kListMode)
 		startIndex = (int32)(bounds.top / fListElemHeight);
 	else
-		startIndex = FirstIndexAtOrBelow((int32)(bounds.top - IconPoseHeight()));
+		startIndex = FirstIndexAtOrBelow((int32)(bounds.top - MaxIconPoseHeight()));
 
 	const PoseList* poseList = CurrentPoseList();
 	if (poseList == NULL)
@@ -7921,7 +8008,7 @@ BPoseView::GetDragRect(int32 poseIndex)
 	} else {
 		// get starting rect of clicked pose
 		dragRect = pose->CalcRect(this);
-		const int32 startIndex = FirstIndexAtOrBelow((int32)(bounds.top - IconPoseHeight()));
+		const int32 startIndex = FirstIndexAtOrBelow((int32)(bounds.top - MaxIconPoseHeight()));
 
 		for (int32 index = startIndex; index < poseCount; index++) {
 			pose = poseList->ItemAt(index);
@@ -7957,7 +8044,7 @@ BPoseView::SelectPoses(BRect selectionRect, BList** oldList)
 	if (inListMode)
 		startIndex = (int32)(selectionRect.top / fListElemHeight);
 	else
-		startIndex = FirstIndexAtOrBelow((int32)(selectionRect.top - IconPoseHeight()), true);
+		startIndex = FirstIndexAtOrBelow((int32)(selectionRect.top - MaxIconPoseHeight()), true);
 
 	if (startIndex < 0)
 		startIndex = 0;
@@ -8847,7 +8934,7 @@ BPoseView::ClearSelection()
 			}
 		} else {
 			const int32 startIndex
-				= FirstIndexAtOrBelow((int32)(bounds.top - IconPoseHeight()), true);
+				= FirstIndexAtOrBelow((int32)(bounds.top - MaxIconPoseHeight()), true);
 
 			for (int32 index = startIndex; index < poseCount; index++) {
 				BPose* pose = poseList->ItemAt(index);
@@ -8916,7 +9003,7 @@ BPoseView::ShowSelection(bool show)
 		}
 	} else {
 		const int32 startIndex
-			= FirstIndexAtOrBelow((int32)(bounds.top - IconPoseHeight()), true);
+			= FirstIndexAtOrBelow((int32)(bounds.top - MaxIconPoseHeight()), true);
 		for (int32 index = startIndex; index < poseCount; index++) {
 			BPose* pose = poseList->ItemAt(index);
 			if (pose == NULL)
@@ -9972,7 +10059,7 @@ BPoseView::FrameForPose(BPose* targetPose, bool convert, BRect* poseRect)
 				frameIsValid = false;
 		}
 	} else {
-		int32 startIndex = FirstIndexAtOrBelow((int32)(bounds.top - IconPoseHeight()), true);
+		int32 startIndex = FirstIndexAtOrBelow((int32)(bounds.top - MaxIconPoseHeight()), true);
 
 		for (int32 index = startIndex; index < poseCount; index++) {
 			BPose* pose = poseList->ItemAt(index);
@@ -10113,7 +10200,7 @@ BPoseView::HiliteDropTarget(bool hiliteState)
 				break;
 		}
 	} else {
-		int32 startIndex = FirstIndexAtOrBelow((int32)(bounds.top - IconPoseHeight()), true);
+		int32 startIndex = FirstIndexAtOrBelow((int32)(bounds.top - MaxIconPoseHeight()), true);
 
 		for (int32 index = startIndex; index < poseCount; index++) {
 			pose = poseList->ItemAt(index);

@@ -227,6 +227,11 @@ struct nvme_register_data {
 #define NVME_MODEL_NUMBER_LENGTH	NVME_MODEL_NUMBER_CHARACTERS + 1
 
 /**
+ * Length of the string for the firmware revision
+ */
+#define NVME_FIRMWARE_REVISION_LENGTH	NVME_FIRMWARE_REVISION_CHARACTERS + 1
+
+/**
  * @brief Controller information
  */
 struct nvme_ctrlr_stat {
@@ -290,6 +295,11 @@ struct nvme_ctrlr_stat {
 	 * Model number
 	 */
 	char			mn[NVME_MODEL_NUMBER_LENGTH];
+
+	/**
+	 * Firmware revision
+	 */
+	char			fr[NVME_FIRMWARE_REVISION_LENGTH];
 
 	/**
 	 * Maximum transfer size.
@@ -583,6 +593,24 @@ extern int nvme_ctrlr_data(struct nvme_ctrlr *ctrlr,
 			   struct nvme_register_data *rdata);
 
 /**
+ * @brief Reset a controller that stopped completing commands
+ *
+ * @param ctrlr		Controller handle
+ *
+ * Disables all queues, resets and re-initializes the controller and
+ * re-creates the active I/O queue pairs. Every command that was queued or
+ * outstanding is completed with NVME_SC_ABORTED_BY_REQUEST (not retried):
+ * the caller must resubmit it. Features set with nvme_ctrlr_set_feature()
+ * return to their defaults.
+ *
+ * This function is thread safe.
+ *
+ * @return 0 on success and -1 if the controller could not be reset (it is
+ * then marked failed).
+ */
+extern int nvme_ctrlr_reset_hung(struct nvme_ctrlr *ctrlr);
+
+/**
  * @brief Get a specific feature of a controller
  *
  * @param ctrlr		Controller handle
@@ -626,6 +654,41 @@ extern int nvme_ctrlr_set_feature(struct nvme_ctrlr *ctrlr,
 				  uint32_t cdw13, uint32_t cdw14, uint32_t cdw15,
 				  void *buf, uint32_t len,
 				  uint32_t *attributes);
+
+/**
+ * @brief Execute an admin command built by the caller, with a time limit
+ *
+ * @param ctrlr		Controller handle
+ * @param cmd		The command. Its CID, FUSE, PSDT, metadata pointer,
+ *			and data pointer are ignored and set here.
+ * @param buf		Data buffer, or NULL when len is 0. It must be
+ *			physically contiguous kernel memory.
+ * @param len		Data buffer size in bytes, at most the controller's
+ *			maximum transfer size (see nvme_ctrlr_stat()). The
+ *			caller must make it match what the opcode transfers.
+ * @param timeout_ms	How long to wait for the command, in milliseconds.
+ *			Must not be 0.
+ * @param cpl		Receives the completion queue entry on success
+ * @param buf_busy	Set to true if the controller may still access buf.
+ *			The caller must then never free or reuse it.
+ *
+ * The command is not retried, so cpl holds the drive's own status. If the
+ * command does not complete in time, an Abort is sent and the call waits
+ * a few more seconds for the command's own completion. This function is
+ * thread safe. It holds the controller lock for the whole wait, which
+ * delays other admin commands to this controller.
+ *
+ * @return 0 when the command completed (cpl may still report an error
+ * status), ETIMEDOUT when it did not complete in time, EINVAL for a bad
+ * timeout, buffer, or length, or another errno value when it could not be
+ * submitted.
+ */
+extern int nvme_ctrlr_passthrough_admin(struct nvme_ctrlr *ctrlr,
+					const struct nvme_cmd *cmd,
+					void *buf, uint32_t len,
+					uint32_t timeout_ms,
+					struct nvme_cpl *cpl,
+					bool *buf_busy);
 
 /**
  * @brief Attach the specified namespace to controllers

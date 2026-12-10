@@ -30,6 +30,20 @@ void x86_restart_syscall(struct iframe* frame);
 void x86_set_tls_context(Thread* thread);
 
 
+#ifdef __x86_64__
+bool x86_64_is_user_ip(uint64 cs, uint64 ip);
+void x86_64_sanitize_user_fpu_state(void* state);
+void x86_save_tls_context(Thread* thread);
+void x86_64_reset_user_segments(Thread* thread);
+
+// override empty macros
+#undef arch_team_delete_team_struct
+#undef arch_team_reset_for_exec
+void arch_team_delete_team_struct(Team* team);
+void arch_team_reset_for_exec(Team* team);
+#endif
+
+
 static inline Thread*
 arch_thread_get_current_thread(void)
 {

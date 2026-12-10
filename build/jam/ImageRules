@@ -1605,7 +1605,9 @@ rule BuildCDBootImageEFI image : bootfloppy : bootefi : extrafiles
 	Depends $(image) : $(bootfloppy) ;
 	Depends $(image) : $(bootefi) ;
 	Depends $(image) : $(extrafiles) ;
-	BOOTIMG on $(image) = $(bootfloppy) ;
+	if $(bootfloppy) {
+		BOOTIMG on $(image) = -b $(bootfloppy) -eltorito-alt-boot ;
+	}
 
 	if $(HAIKU_NIGHTLY_BUILD) = 1 {
 		VOLID on $(image) = haiku-nightly-$(TARGET_ARCH) ;
@@ -1620,8 +1622,8 @@ rule BuildCDBootImageEFI image : bootfloppy : bootefi : extrafiles
 actions BuildCDBootImageEFI1
 {
 	$(RM) $(<)
-	xorriso -as mkisofs -b $(BOOTIMG) -eltorito-alt-boot -no-emul-boot -e $(BOOTEFI) \
-		-r -J -V $(VOLID) -o $(<) $(>[1]) $(>[2]) $(>[3-])
+	xorriso -as mkisofs $(BOOTIMG) -no-emul-boot -e $(BOOTEFI) \
+		-r -J -V $(VOLID) -o $(<) $(>)
 }
 
 
@@ -1727,7 +1729,13 @@ actions BuildEfiSystemPartition1
 	echo "mkdir myfs/KEYS" | ${FATFS} $(<)
 	echo "mkdir myfs/EFI/BOOT" | ${FATFS} $(<)
 
-	echo "cp :${LOADER} myfs/EFI/BOOT/$(EFINAME)" | ${FATFS} $(<)
+	# Copy the loader without its attributes: fat_shell copies them first,
+	# FAT cannot store them, and the copy then stops before the data, which
+	# leaves an empty loader on the partition.
+	LOADERDATA="$(<).loader"
+	cat "${LOADER}" > "${LOADERDATA}"
+	echo "cp :${LOADERDATA} myfs/EFI/BOOT/$(EFINAME)" | ${FATFS} $(<)
+	$(RM) "${LOADERDATA}"
 	echo "cp :${EFIICON} myfs/.VolumeIcon.icns" | ${FATFS} $(<)
 
 	# Copy UEFI signing keys and a README for end users

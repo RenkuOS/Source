@@ -429,13 +429,20 @@ frame_buffer_update(addr_t baseAddress, int32 width, int32 height, int32 depth,
 		"depth = %ld, bytesPerRow = %ld)\n", (void*)baseAddress, width, height,
 		depth, bytesPerRow));
 
+#ifndef _BOOT_MODE
+	if (baseAddress == 0 && sBootInfo.frame_buffer != 0) {
+		// Try to restore the boot framebuffer, if we can.
+		return frame_buffer_update(sBootInfo.frame_buffer, sBootInfo.width,
+			sBootInfo.height, sBootInfo.depth, sBootInfo.bytes_per_row);
+	}
+#endif
+
 	mutex_lock(&sConsole.lock);
 
-	if (width <= 1920 || height <= 1080) {
+	if (width <= 1920 || height <= 1080)
 		sConsole.font = &smallFont;
-	} else {
+	else
 		sConsole.font = &bigFont;
-	}
 
 	sConsole.frame_buffer = baseAddress;
 	sConsole.width = width;
@@ -485,10 +492,13 @@ frame_buffer_console_init_post_vm(kernel_args* args)
 	if (!args->frame_buffer.enabled)
 		return B_OK;
 
+	// Not the default B_UNCACHED_MEMORY: console_blit() and console_clear()
+	// use memmove() and memset(), which fault on arm64 Device memory.
 	void* frameBuffer;
 	sConsole.area = map_physical_memory("frame buffer",
 		args->frame_buffer.physical_buffer.start,
-		args->frame_buffer.physical_buffer.size, B_ANY_KERNEL_ADDRESS,
+		args->frame_buffer.physical_buffer.size,
+		B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA,
 		&frameBuffer);
 	if (sConsole.area < 0)

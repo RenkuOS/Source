@@ -35,6 +35,7 @@
 #include <stdio.h>
 #include <strings.h>
 #include <stdlib.h>
+#include <string.h>
 #include <ctype.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -599,7 +600,9 @@ RecorderWindow::MessageReceived(BMessage * message)
 		break;
 	case UPDATE_TRACKSLIDER:
 		{
-			bigtime_t timestamp = fPlayTrack->CurrentTime();
+			bigtime_t timestamp;
+			if (message->FindInt64("time", &timestamp) != B_OK)
+				break;
 			fTrackSlider->SetMainTime(timestamp, false);
 			fScopeView->SetMainTime(timestamp);
 		}
@@ -728,6 +731,17 @@ RecorderWindow::Play(BMessage * message)
 		return;
 	}
 
+	const media_raw_audio_format& format = fPlayFormat.u.raw_audio;
+	size_t frameSize = (format.format & 0xf) * format.channel_count;
+	uint8 silence = format.format == media_raw_audio_format::B_AUDIO_UCHAR
+		? 0x80 : 0;
+	status_t err = fPlayBuffer.SetTo(format.buffer_size, frameSize, silence);
+	if (err != B_OK) {
+		ErrorAlert(B_TRANSLATE("Cannot get the file to play"), err);
+		StopPlaying();
+		return;
+	}
+
 	fPlayLimit = MIN(fPlayFrames, (off_t)(fTrackSlider->RightTime()
 		* fPlayFormat.u.raw_audio.frame_rate / 1000000LL));
 	fPlayTrack->SeekToTime(fTrackSlider->MainTime());
@@ -736,7 +750,7 @@ RecorderWindow::Play(BMessage * message)
 	// Create our internal Node which plays sound, and register it.
 	fPlayer = new BSoundPlayer(fAudioMixerNode, &fPlayFormat.u.raw_audio,
 		"Sound Player");
-	status_t err = fPlayer->InitCheck();
+	err = fPlayer->InitCheck();
 	if (err < B_OK)
 		return;
 
@@ -834,15 +848,21 @@ void
 RecorderWindow::Input(BMessage * message)
 {
 	//	User selected input from pop-up
-	const dormant_node_info * dni = 0;
+	const void* data = NULL;
 	ssize_t size = 0;
-	if (message->FindData("node", B_RAW_TYPE, (const void **)&dni, &size))
+	if (message->FindData("node", B_RAW_TYPE, &data, &size) != B_OK
+		|| size != sizeof(dormant_node_info))
 		return;		//	bad input selection message
 
+	// The data in a BMessage need not be aligned for its type: on ARM,
+	// reading the fields in place faulted for some inputs.
+	dormant_node_info dni;
+	memcpy((void*)&dni, data, sizeof(dni));
+
 	media_node_id node_id;
-	status_t error = fRoster->GetInstancesFor(dni->addon, dni->flavor_id, &node_id);
+	status_t error = fRoster->GetInstancesFor(dni.addon, dni.flavor_id, &node_id);
 	if (error != B_OK)
-		fRoster->InstantiateDormantNode(*dni, &fAudioInputNode);
+		fRoster->InstantiateDormantNode(dni, &fAudioInputNode);
 	else
 		fRoster->GetNodeFor(node_id, &fAudioInputNode);
 }
@@ -1243,24 +1263,42 @@ RecorderWindow::PlayFile(void * cookie, void * data, size_t size,
 {
 	//	Callback called from the SoundProducer when producing buffers.
 	RecorderWindow * window = (RecorderWindow *)cookie;
-	int32 frame_size = (window->fPlayFormat.u.raw_audio.format & 0xf) *
-		window->fPlayFormat.u.raw_audio.channel_count;
 
 	if ((window->fPlayFrame < window->fPlayLimit) || window->fLooping) {
 		if (window->fPlayFrame >= window->fPlayLimit) {
 			bigtime_t left = window->fTrackSlider->LeftTime();
 			window->fPlayTrack->SeekToTime(&left);
 			window->fPlayFrame = window->fPlayTrack->CurrentFrame();
+			window->fPlayBuffer.Clear();
 		}
-		int64 frames = 0;
-		window->fPlayTrack->ReadFrames(data, &frames);
-		window->fVUView->ComputeLevels(data, size / frame_size, format.format);
-		window->fPlayFrame += size/frame_size;
-		window->PostMessage(UPDATE_TRACKSLIDER);
+		int64 frames = window->fPlayBuffer.Fill(data, size, ReadPlayFrames,
+			window->fPlayTrack);
+		if (frames == 0) {
+			// The track ended before the frame count it announced.
+			window->fPlayLimit = window->fPlayFrame;
+			if (!window->fLooping)
+				window->PostMessage(STOP_PLAYING);
+			return;
+		}
+		window->fVUView->ComputeLevels(data, frames, format.format);
+		window->fPlayFrame += frames;
+
+		BMessage update(UPDATE_TRACKSLIDER);
+		update.AddInt64("time", (bigtime_t)(window->fPlayFrame * 1000000.0
+			/ window->fPlayFormat.u.raw_audio.frame_rate));
+		window->PostMessage(&update);
 	} else {
 		//	we're done!
+		window->fPlayBuffer.FillSilence(data, size);
 		window->PostMessage(STOP_PLAYING);
 	}
+}
+
+
+status_t
+RecorderWindow::ReadPlayFrames(void * cookie, void * buffer, int64 * frames)
+{
+	return ((BMediaTrack *)cookie)->ReadFrames(buffer, frames);
 }
 
 

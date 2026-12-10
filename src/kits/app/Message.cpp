@@ -142,7 +142,7 @@ handle_reply(port_id replyPort, int32* _code, bigtime_t timeout,
 	if (result < 0 || *_code != kPortMessageCode)
 		return result < 0 ? result : B_ERROR;
 
-	result = reply->Unflatten(buffer);
+	result = reply->Unflatten(buffer, size);
 	return result;
 }
 
@@ -326,8 +326,8 @@ BMessage::HasSameData(const BMessage& other, bool ignoreFieldOrder,
 		bool needsMemCompare = true;
 		if (deep && field->type == B_MESSAGE_TYPE) {
 			BMessage message, otherMessage;
-			if (message.Unflatten((const char*)data) == B_OK
-				&& otherMessage.Unflatten((const char*)otherData) == B_OK) {
+			if (message.Unflatten(data, field->data_size) == B_OK
+				&& otherMessage.Unflatten(otherData, otherField->data_size) == B_OK) {
 				if (!message.HasSameData(ignoreFieldOrder, deep))
 					return false;
 				needsMemCompare = false;
@@ -739,7 +739,7 @@ BMessage::_PrintToStream(const char* indent) const
 					snprintf(buffer, sizeof(buffer), "%s        ", indent);
 
 					BMessage message;
-					status_t result = message.Unflatten((const char*)pointer);
+					status_t result = message.Unflatten(pointer, size);
 					if (result != B_OK) {
 						printf("failed unflatten: %s\n", strerror(result));
 						break;
@@ -1068,7 +1068,7 @@ BMessage::Flatten(char* buffer, ssize_t size) const
 
 
 status_t
-BMessage::Flatten(BDataIO* stream, ssize_t* size) const
+BMessage::Flatten(BDataIO* stream, ssize_t* _size) const
 {
 	DEBUG_FUNCTION_ENTER;
 	if (stream == NULL)
@@ -1080,27 +1080,28 @@ BMessage::Flatten(BDataIO* stream, ssize_t* size) const
 	/* we have to sync the what code as it is a public member */
 	fHeader->what = what;
 
-	ssize_t result1 = stream->Write(fHeader, sizeof(message_header));
-	if (result1 != sizeof(message_header))
-		return result1 < 0 ? result1 : B_ERROR;
+	status_t status = stream->WriteExactly(fHeader, sizeof(message_header));
+	if (status != B_OK)
+		return status;
 
-	ssize_t result2 = 0;
+	size_t size = sizeof(message_header);
 	if (fHeader->field_count > 0) {
-		ssize_t fieldsSize = fHeader->field_count * sizeof(field_header);
-		result2 = stream->Write(fFields, fieldsSize);
-		if (result2 != fieldsSize)
-			return result2 < 0 ? result2 : B_ERROR;
+		const ssize_t fieldsSize = fHeader->field_count * sizeof(field_header);
+		status = stream->WriteExactly(fFields, fieldsSize);
+		if (status != B_OK)
+			return status;
+		size += fieldsSize;
 	}
 
-	ssize_t result3 = 0;
 	if (fHeader->data_size > 0) {
-		result3 = stream->Write(fData, fHeader->data_size);
-		if (result3 != (ssize_t)fHeader->data_size)
-			return result3 < 0 ? result3 : B_ERROR;
+		status = stream->WriteExactly(fData, fHeader->data_size);
+		if (status != B_OK)
+			return status;
+		size += fHeader->data_size;
 	}
 
-	if (size)
-		*size = result1 + result2 + result3;
+	if (_size != NULL)
+		*_size = size;
 
 	return B_OK;
 }
@@ -1186,16 +1187,30 @@ BMessage::_Reference()
 	fHeader->flags &= ~MESSAGE_FLAG_PASS_BY_AREA;
 
 	/* if there is no data at all we don't need the area */
-	if (fHeader->field_count == 0 && fHeader->data_size == 0)
+	if (fHeader->field_count == 0 && fHeader->data_size == 0) {
+		// Nothing was transferred to us then, and the id must not be
+		// deleted with this message.
+		fHeader->message_area = -1;
 		return B_OK;
+	}
 
 	area_info areaInfo;
 	status_t result = get_area_info(fHeader->message_area, &areaInfo);
 	if (result != B_OK)
 		return result;
 
-	if (areaInfo.team != BPrivate::current_team())
+	// The id comes from the sender: only take an area that _FlattenToArea()
+	// made and that was transferred to us, never one of our own (the heap,
+	// a stack, or the area of another message, which is made read-only
+	// below), since the area is deleted with the message.
+	uint64 neededSize = (uint64)fHeader->field_count * sizeof(field_header)
+		+ fHeader->data_size;
+	if (areaInfo.team != BPrivate::current_team()
+		|| strcmp(areaInfo.name, "BMessage data") != 0
+		|| (areaInfo.protection & B_WRITE_AREA) == 0
+		|| areaInfo.size < neededSize) {
 		return B_BAD_VALUE;
+	}
 
 	set_area_protection(fHeader->message_area, B_READ_AREA);
 
@@ -1269,25 +1284,98 @@ BMessage::_ValidateMessage()
 	if (fHeader == NULL)
 		return B_NO_INIT;
 
-	if (fHeader->field_count == 0)
+	// Everything below comes from the sender (or a file), and the rest of
+	// BMessage trusts it: check it all before it is used.
+	if (fHeader->hash_table_size != MESSAGE_BODY_HASH_TABLE_SIZE) {
+		MakeEmpty();
+		return B_BAD_VALUE;
+	}
+
+	const uint32 fieldCount = fHeader->field_count;
+	for (uint32 i = 0; i < MESSAGE_BODY_HASH_TABLE_SIZE; i++) {
+		int32 index = fHeader->hash_table[i];
+		if (index >= 0 && (uint32)index >= fieldCount) {
+			MakeEmpty();
+			return B_BAD_VALUE;
+		}
+	}
+
+	if (fieldCount == 0)
 		return B_OK;
 
-	if (fFields == NULL)
+	if (fFields == NULL || (fHeader->data_size > 0 && fData == NULL))
 		return B_NO_INIT;
 
-	for (uint32 i = 0; i < fHeader->field_count; i++) {
+	for (uint32 i = 0; i < fieldCount; i++) {
 		field_header* field = &fFields[i];
+		uint64 end = (uint64)field->offset + field->name_length
+			+ field->data_size;
 		if ((field->next_field >= 0
-				&& (uint32)field->next_field > fHeader->field_count)
-			|| (field->offset + field->name_length + field->data_size
-				> fHeader->data_size)) {
+				&& (uint32)field->next_field >= fieldCount)
+			|| end > fHeader->data_size
+			|| field->name_length == 0
+			|| fData[field->offset + field->name_length - 1] != '\0'
+			|| field->count == 0
+			|| !_ValidateFieldData(field)) {
 			// the message is corrupt
 			MakeEmpty();
 			return B_BAD_VALUE;
 		}
 	}
 
+	// The hash chains must end: no field may be reached twice.
+	for (uint32 i = 0; i < MESSAGE_BODY_HASH_TABLE_SIZE; i++) {
+		uint32 steps = 0;
+		for (int32 index = fHeader->hash_table[i]; index >= 0;
+				index = fFields[index].next_field) {
+			if (++steps > fieldCount) {
+				MakeEmpty();
+				return B_BAD_VALUE;
+			}
+		}
+	}
+
 	return B_OK;
+}
+
+
+bool
+BMessage::_ValidateFieldData(const field_header* field) const
+{
+	const uint8* items = fData + field->offset + field->name_length;
+	const uint32 size = field->data_size;
+
+	if ((field->flags & FIELD_FLAG_FIXED_SIZE) != 0) {
+		if (size % field->count != 0)
+			return false;
+		const uint32 itemSize = size / field->count;
+		if (field->type == B_STRING_TYPE) {
+			if (itemSize == 0)
+				return false;
+			for (uint32 i = 1; i <= field->count; i++) {
+				if (items[(uint64)i * itemSize - 1] != '\0')
+					return false;
+			}
+		}
+		return true;
+	}
+
+	// Each item is its size (uint32), then its data.
+	uint64 position = 0;
+	for (uint32 i = 0; i < field->count; i++) {
+		if (position + sizeof(uint32) > size)
+			return false;
+		uint32 itemSize;
+		memcpy(&itemSize, items + position, sizeof(uint32));
+		position += sizeof(uint32);
+		if (position + itemSize > size)
+			return false;
+		if (field->type == B_STRING_TYPE
+			&& (itemSize == 0 || items[position + itemSize - 1] != '\0'))
+			return false;
+		position += itemSize;
+	}
+	return true;
 }
 
 
@@ -1300,9 +1388,29 @@ BMessage::Unflatten(const char* flatBuffer)
 
 	uint32 format = *(uint32*)flatBuffer;
 	if (format != MESSAGE_FORMAT_HAIKU)
-		return BPrivate::MessageAdapter::Unflatten(format, this, flatBuffer);
+		return BPrivate::MessageAdapter::Unflatten(format, this, flatBuffer, -1);
 
 	BMemoryIO io(flatBuffer, SSIZE_MAX);
+	return Unflatten(&io);
+}
+
+
+status_t
+BMessage::Unflatten(const void* flatBuffer, size_t flatBufferSize)
+{
+	DEBUG_FUNCTION_ENTER;
+	if (flatBuffer == NULL || flatBufferSize < sizeof(uint32)
+		|| flatBufferSize > SSIZE_MAX)
+		return B_BAD_VALUE;
+
+	uint32 format;
+	memcpy(&format, flatBuffer, sizeof(uint32));
+	if (format != MESSAGE_FORMAT_HAIKU) {
+		return BPrivate::MessageAdapter::Unflatten(format, this, flatBuffer,
+			(ssize_t)flatBufferSize);
+	}
+
+	BMemoryIO io(flatBuffer, flatBufferSize);
 	return Unflatten(&io);
 }
 
@@ -1315,7 +1423,9 @@ BMessage::Unflatten(BDataIO* stream)
 		return B_BAD_VALUE;
 
 	uint32 format = 0;
-	stream->Read(&format, sizeof(uint32));
+	status_t status = stream->ReadExactly(&format, sizeof(uint32));
+	if (status != B_OK)
+		return status == B_PARTIAL_READ ? B_BAD_VALUE : status;
 	if (format != MESSAGE_FORMAT_HAIKU)
 		return BPrivate::MessageAdapter::Unflatten(format, this, stream);
 
@@ -1329,12 +1439,11 @@ BMessage::Unflatten(BDataIO* stream)
 
 	fHeader->format = format;
 	uint8* header = (uint8*)fHeader;
-	ssize_t result = stream->Read(header + sizeof(uint32),
+	status = stream->ReadExactly(header + sizeof(uint32),
 		sizeof(message_header) - sizeof(uint32));
-	if (result != sizeof(message_header) - sizeof(uint32)
-		|| (fHeader->flags & MESSAGE_FLAG_VALID) == 0) {
+	if (status != B_OK) {
 		_InitHeader();
-		return result < 0 ? result : B_BAD_VALUE;
+		return status == B_PARTIAL_READ ? B_BAD_VALUE : status;
 	}
 
 	what = fHeader->what;
@@ -1350,6 +1459,10 @@ BMessage::Unflatten(BDataIO* stream)
 		fHeader->message_area = -1;
 
 		if (fHeader->field_count > 0) {
+			if (fHeader->field_count > SSIZE_MAX / sizeof(field_header)) {
+				_InitHeader();
+				return B_BAD_VALUE;
+			}
 			ssize_t fieldsSize = fHeader->field_count * sizeof(field_header);
 			fFields = (field_header*)malloc(fieldsSize);
 			if (fFields == NULL) {
@@ -1357,9 +1470,13 @@ BMessage::Unflatten(BDataIO* stream)
 				return B_NO_MEMORY;
 			}
 
-			result = stream->Read(fFields, fieldsSize);
-			if (result != fieldsSize)
-				return result < 0 ? result : B_BAD_VALUE;
+			status = stream->ReadExactly(fFields, fieldsSize);
+			if (status != B_OK) {
+				free(fFields);
+				fFields = NULL;
+				_InitHeader();
+				return status == B_PARTIAL_READ ? B_BAD_VALUE : status;
+			}
 		}
 
 		if (fHeader->data_size > 0) {
@@ -1371,14 +1488,14 @@ BMessage::Unflatten(BDataIO* stream)
 				return B_NO_MEMORY;
 			}
 
-			result = stream->Read(fData, fHeader->data_size);
-			if (result != (ssize_t)fHeader->data_size) {
+			status = stream->ReadExactly(fData, fHeader->data_size);
+			if (status != B_OK) {
 				free(fData);
 				fData = NULL;
 				free(fFields);
 				fFields = NULL;
 				_InitHeader();
-				return result < 0 ? result : B_BAD_VALUE;
+				return status == B_PARTIAL_READ ? B_BAD_VALUE : status;
 			}
 		}
 	}
@@ -2421,7 +2538,7 @@ BMessage::_SendFlattenedMessage(void* data, int32 size, port_id port,
 	} else if (magic == MESSAGE_FORMAT_R5) {
 		uint8* header = (uint8*)data;
 		header += sizeof(uint32) /* magic */ + sizeof(uint32) /* checksum */
-			+ sizeof(ssize_t) /* flattenedSize */ + sizeof(int32) /* what */
+			+ sizeof(int32) /* flattenedSize */ + sizeof(int32) /* what */
 			+ sizeof(uint8) /* flags */;
 		*(int32*)header = token;
 	} else if (((KMessage::Header*)data)->magic
@@ -2479,6 +2596,8 @@ BMessage::Find##typeName(const char* name, int32 index, type* p) const		\
 	*p = type();															\
 	error = FindData(name, typeCode, index, (const void**)&ptr, &bytes);	\
 																			\
+	if (error == B_OK && bytes < (ssize_t)sizeof(type))						\
+		error = B_BAD_DATA;													\
 	if (error == B_OK)														\
 		memcpy((void *)p, ptr, sizeof(type));								\
 																			\
@@ -3054,13 +3173,13 @@ BMessage::FindMessage(const char* name, int32 index, BMessage* message) const
 	if (message == NULL)
 		return B_BAD_VALUE;
 
-	void* data = NULL;
+	const void* data = NULL;
 	ssize_t size = 0;
 	status_t error = FindData(name, B_MESSAGE_TYPE, index,
-		(const void**)&data, &size);
+		&data, &size);
 
 	if (error == B_OK)
-		error = message->Unflatten((const char*)data);
+		error = message->Unflatten(data, size);
 	else
 		*message = BMessage();
 
@@ -3081,10 +3200,10 @@ BMessage::FindFlat(const char* name, int32 index, BFlattenable* object) const
 	if (object == NULL)
 		return B_BAD_VALUE;
 
-	void* data = NULL;
+	const void* data = NULL;
 	ssize_t numBytes = 0;
 	status_t error = FindData(name, object->TypeCode(), index,
-		(const void**)&data, &numBytes);
+		&data, &numBytes);
 
 	if (error == B_OK)
 		error = object->Unflatten(object->TypeCode(), data, numBytes);

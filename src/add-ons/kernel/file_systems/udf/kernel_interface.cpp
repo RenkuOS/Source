@@ -464,9 +464,15 @@ udf_read_dir(fs_volume *_volume, fs_vnode *vnode, void *cookie,
 		return B_BAD_VALUE;
 	}
 
-	uint32 nameLength = bufferSize - offsetof(struct dirent, d_name);
+	// No name may be longer than B_FILE_NAME_LENGTH, even with a larger buffer.
+	uint32 nameLength;
 	ino_t id;
-	status_t status = iterator->GetNextEntry(dirent->d_name, &nameLength, &id);
+	status_t status;
+	do {
+		nameLength = min_c(bufferSize - offsetof(struct dirent, d_name),
+			(size_t)B_FILE_NAME_LENGTH);
+		status = iterator->GetNextEntry(dirent->d_name, &nameLength, &id);
+	} while (status == B_NAME_TOO_LONG);
 	if (!status) {
 		TRACE(("udf_read_dir: dirent->d_name = %s, length = %ld\n", dirent->d_name, nameLength));
 		*_num = 1;

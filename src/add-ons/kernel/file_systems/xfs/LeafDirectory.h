@@ -113,7 +113,7 @@ public:
 			void				FillMapEntry(int num, ExtentMapEntry* map);
 			status_t			FillBuffer(int type, char* buffer,
 									int howManyBlocksFurthur);
-			void				SearchAndFillDataMap(uint64 blockNo);
+			bool				SearchAndFillDataMap(uint64 blockNo);
 			ExtentLeafEntry*	FirstLeaf();
 			xfs_ino_t			GetIno();
 			uint32				GetOffsetFromAddress(uint32 address);

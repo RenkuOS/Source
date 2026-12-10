@@ -91,6 +91,12 @@
 #define NVME_QUIRK_DELAY_AFTER_RDY	0x8
 
 /*
+ * Some controllers stop completing commands after autonomous power state
+ * transitions: do not enable APST on them.
+ */
+#define NVME_QUIRK_NO_APST		0x10
+
+/*
  * Queues may consist of a contiguous block of physical
  * memory or optionally a non-contiguous set of physical
  * memory pages (defined by a Physical Region Pages List)
@@ -644,6 +650,13 @@ extern int nvme_admin_get_log_page(struct nvme_ctrlr *ctrlr,
 
 extern int nvme_admin_abort_cmd(struct nvme_ctrlr *ctrlr,
 				uint16_t cid, uint16_t sqid);
+
+extern int nvme_admin_passthrough(struct nvme_ctrlr *ctrlr,
+				  const struct nvme_cmd *cmd,
+				  void *buf, uint32_t len,
+				  uint32_t timeout_ms,
+				  struct nvme_cpl *cpl,
+				  bool *buf_busy);
 
 extern int nvme_admin_create_ioq(struct nvme_ctrlr *ctrlr,
 				 struct nvme_qpair *io_que,

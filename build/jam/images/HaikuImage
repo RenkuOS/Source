@@ -40,8 +40,16 @@ if $(HAIKU_BUILD_TYPE) = test {
 }
 
 if $(HAIKU_BUILD_TYPE) = regular {
+	if $(TARGET_ARCH) = x86_64 {
+		AddPackageFilesToHaikuImage system packages
+			: atheros10k_wifi_firmwares.hpkg : nameFromMetaInfo ;
+	}
+	AddPackageFilesToHaikuImage system packages
+		: intel_bluetooth_firmwares.hpkg : nameFromMetaInfo ;
 	AddPackageFilesToHaikuImage system packages : mediatek_wifi_firmwares.hpkg
 		: nameFromMetaInfo ;
+	AddPackageFilesToHaikuImage system packages
+		: realtek_rtw88_wifi_firmwares.hpkg : nameFromMetaInfo ;
 }
 
 # import what is shared by all images

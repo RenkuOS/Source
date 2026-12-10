@@ -23,10 +23,22 @@
 
 
 class BDiscreteParameter;
+class BParameter;
 class BParameterGroup;
 
 class node_input;
 class node_output;
+
+
+// One place a connection can go: a bus as the driver groups its channels
+// (the jacks this node always had), or a single channel. Every port keeps one
+// free jack, so it takes any number of connections (see _KeepOneFreeInput()).
+struct channel_port {
+	int32				channelId;
+		// first device channel, as in the driver's channel list
+	int32				channelCount;
+	char				name[B_MEDIA_NAME_LENGTH];
+};
 
 
 class MultiAudioNode : public BBufferConsumer, public BBufferProducer,
@@ -53,6 +65,8 @@ public:
 
 protected:
 	virtual	void				Preroll();
+	virtual	void				Stop(bigtime_t performanceTime,
+									bool immediate);
 	virtual	void				NodeRegistered();
 	virtual	status_t			RequestCompleted(
 									const media_request_info& info);
@@ -196,6 +210,17 @@ private:
 										.record_buffers
 											[cycle][channel].stride; }
 
+			void				_AddPort(channel_port* ports, int32 capacity,
+									int32& count, int32 channelId,
+									int32 channelCount, const char* name);
+			node_input*			_AddInput(int32 port, int32 id);
+			node_output*		_AddOutput(int32 port, int32 id);
+			void				_KeepOneFreeInput(int32 port);
+			void				_KeepOneFreeOutput(int32 port);
+			bool				_ChannelFed(int32 channel,
+									const node_input* except);
+			void				_SilenceChannel(int32 channel);
+
 			void				_WriteZeros(node_input& input,
 									uint32 bufferCycle);
 			void				_FillWithZeros(node_input& input);
@@ -206,7 +231,7 @@ private:
 			void				_WriteToRing(node_input& input,
 									BBuffer* buffer, int64 slotFrame);
 			void				_PlayFromRing(node_input& input,
-									int64 slotFrame);
+									int64 slotFrame, bool* fed);
 			bigtime_t			_RecordStartTime(
 									const multi_buffer_info& info,
 									node_output& output);
@@ -214,13 +239,32 @@ private:
 	static	int32				_OutputThreadEntry(void* data);
 			int32				_OutputThread();
 			status_t			_StartOutputThreadIfNeeded();
+			bool				_InUse() const;
+			void				_RunWhileInUse();
+			void				_StopWhenUnused();
 			status_t			_StopOutputThread();
 			void				_EnterDeviceGone();
 			void				_LeaveDeviceGone(bigtime_t goneSince);
 			void				_DiscardQueuedInputs();
 			void				_ReportDevicePresence(bool present);
+	static	int32				_PresenceThreadEntry(void* data);
+			int32				_PresenceThread();
+			void				_StartPresenceWatch();
+			void				_StopPresenceWatch();
 
 			void	 			_AllocateBuffers(node_output& channel);
+			int32				_RecordBufferCount();
+			bool				_StageRecord(multi_buffer_info& info,
+									node_output& output);
+			void				_SendStagedRecords();
+			void				_DeferRecycle(BBuffer* buffer);
+			void				_RecycleDeferred();
+	static	int32				_SenderThreadEntry(void* data);
+			void				_StartSender();
+			void				_StopSender();
+			uint32				_DefaultBufferLength();
+			uint32				_BufferLength(uint32 frames);
+			uint32				_OfferedBufferFrames(uint32 frames);
 			BBuffer*	 		_FillNextBuffer(multi_buffer_info& info,
 									node_output& output);
 			void				_UpdateTimeSource(multi_buffer_info& info,
@@ -235,13 +279,16 @@ private:
 									int32 index, int32& numParameters);
 			void 				_ProcessMux(BDiscreteParameter* parameter,
 									int32 index);
-			void				_CreateFrequencyParameterGroup(
-									BParameterGroup* parentGroup,
+			void				_CreateFrequencyParameter(
+									BParameterGroup* group,
 									const char* name, int32 parameterID,
 									uint32 rateMask);
 			void				_CreateBufferFramesParameter(
-									BParameterGroup* parentGroup);
+									BParameterGroup* group);
 			void				_ChangeBufferFrames(uint32 frames);
+			void				_SetParameterValue(int32 id,
+									const void* value, size_t size);
+			void				_UpdateBufferFramesLabels();
 			void				_RequestInputFormats(void* userData,
 									const media_source& except);
 
@@ -251,6 +298,12 @@ private:
 			void				_UpdateInternalLatency(
 									const media_format& format);
 
+			size_t				_MixValueSize(BParameter* parameter) const;
+			void				_RememberValue(int32 id, const void* value,
+									size_t size);
+			bool				_RememberedValue(int32 id, const void** _value,
+									ssize_t* _size) const;
+
 private:
 			status_t			fInitStatus;
 
@@ -258,12 +311,38 @@ private:
 			int32				fId;
 
 			BLocker				fBufferLock;
+			// Held by the record sender around RequestBuffer()/SendBuffer(),
+			// and wherever a record output's buffer group is replaced or
+			// deleted. Never taken by the output thread (see node_output).
+			BLocker				fRecordLock;
+			thread_id			fSenderThread;
+			sem_id				fSenderSem;
+			int32				fQuitSender;
+			// Producers' buffers the output thread is done with, recycled by
+			// the record sender (see _DeferRecycle()).
+	static	const int32			kRecycleSlots = 256;
+			BBuffer*			fRecycleRing[kRecycleSlots];
+			int32				fRecycleHead;
+			int32				fRecycleTail;
 
 			BList				fInputs;
 			TimeComputer		fTimeComputer;
 
 			bigtime_t 			fLatency;
 			BList				fOutputs;
+
+			channel_port*		fInputPorts;
+			int32				fInputPortCount;
+			channel_port*		fOutputPorts;
+			int32				fOutputPortCount;
+				// allocated in NodeRegistered(), two per device channel at
+				// most: a port per bus and one per channel of a bus
+			int32				fNextInputId;
+			int32				fNextOutputId;
+				// ids for the jacks added after NodeRegistered(); the first
+				// jack of each port keeps a fixed id, so a saved default
+				// output channel ("output 0" = id 0) still finds its jack
+
 			media_format 		fOutputPreferredFormat;
 			media_format 		fInputPreferredFormat;
 			int32				fActiveOutputs;
@@ -278,9 +357,25 @@ private:
 
 			int32				fQuitThread;
 			thread_id			fThread;
+			// Set while the device is unplugged (between the reports of
+			// _ReportDevicePresence()); the output thread or, while that is
+			// stopped, the presence thread watches for it to come back.
+			int32				fDeviceGone;
+			int32				fQuitPresence;
+			thread_id			fPresenceThread;
 			MultiAudioDevice*	fDevice;
 			BParameterWeb*		fWeb;
+			// The output and input rates and the driver's default buffer
+			// length the buffer size menu was labelled for
+			// (_CreateBufferFramesParameter()).
+			uint32				fBufferLabelsRate;
+			uint32				fBufferLabelsInputRate;
+			uint32				fBufferLabelsDefault;
 			BMessage			fConfig;
+				// the configuration this node was created with, kept up to
+				// date with every mix value set successfully; it stands in for
+				// values the device cannot report (unplugged) when the
+				// configuration is saved
 };
 
 

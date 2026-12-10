@@ -14,6 +14,10 @@
 
 #include "pch_i2c.h"
 
+extern "C" {
+#	include "amlcode.h"
+}
+
 
 struct {
 	const char* name;
@@ -40,12 +44,175 @@ struct {
 	{NULL, PCH_NONE}
 };
 
+struct pch_i2c_region_context {
+	// Must be the first member: ACPICA passes the handler context to the
+	// region handler and fills in the connection of the accessed field there.
+	ACPI_CONNECTION_INFO connection;
+	pch_i2c_sim_info* bus;
+};
+
 typedef struct {
 	pch_i2c_sim_info info;
 	acpi_device_module_info* acpi;
 	acpi_device device;
 
+	pch_i2c_region_context region;
+	bool region_handler_installed;
 } pch_i2c_acpi_sim_info;
+
+
+//	#pragma mark - ACPI GenericSerialBus operation region
+
+
+// Buffer of a GenericSerialBus field access: status, length, then the data
+// (ACPI 6.x, section 5.5.2.4.6.2).
+#define GSBUS_STATUS_OK			0x00
+#define GSBUS_STATUS_ERROR		0x01
+#define GSBUS_HEADER_SIZE		2
+
+
+/*!	Returns the 7-bit slave address of an I2cSerialBus descriptor, as found in
+	the AML byte stream of a Connection() (ACPI 6.x, section 6.4.3.8.2.1).
+*/
+static bool
+parse_i2c_connection(const uint8* descriptor, uint32 length,
+	i2c_addr* _address)
+{
+	// large resource, serial bus type 1 (I2C), 7-bit addressing
+	if (descriptor == NULL || length < 18 || descriptor[0] != 0x8e
+		|| descriptor[5] != 1 || (descriptor[7] & 1) != 0) {
+		return false;
+	}
+
+	uint16 address;
+	memcpy(&address, descriptor + 16, sizeof(uint16));
+	*_address = B_LENDIAN_TO_HOST_INT16(address);
+	return true;
+}
+
+
+static acpi_status
+gsbus_region_handler(uint32 function, acpi_physical_address address,
+	uint32 bitWidth, int* _value, void* handlerContext, void* regionContext)
+{
+	pch_i2c_region_context* context = (pch_i2c_region_context*)handlerContext;
+	uint8* buffer = (uint8*)_value;
+
+	i2c_addr slave;
+	if (!parse_i2c_connection(context->connection.Connection,
+			context->connection.Length, &slave)) {
+		ERROR("GenericSerialBus: unsupported connection\n");
+		return AE_BAD_PARAMETER;
+	}
+
+	size_t length;
+	switch (function >> 16) {
+		case AML_FIELD_ATTRIB_BYTE:
+			length = 1;
+			break;
+		case AML_FIELD_ATTRIB_WORD:
+			length = 2;
+			break;
+		case AML_FIELD_ATTRIB_BYTES:
+			length = context->connection.AccessLength;
+			break;
+		default:
+			ERROR("GenericSerialBus: access attribute %#" B_PRIx32
+				" not supported\n", function >> 16);
+			return AE_BAD_PARAMETER;
+	}
+	if (length == 0 || length > 32 || address > 0xff)
+		return AE_BAD_PARAMETER;
+
+	uint8* data = buffer + GSBUS_HEADER_SIZE;
+	uint8 command = (uint8)address;
+	status_t status;
+	if ((function & ACPI_IO_MASK) == ACPI_WRITE) {
+		uint8 out[33];
+		out[0] = command;
+		memcpy(out + 1, data, length);
+		status = pch_i2c_transfer(context->bus, I2C_OP_WRITE_STOP, slave,
+			out, length + 1, NULL, 0);
+	} else {
+		status = pch_i2c_transfer(context->bus, I2C_OP_READ_STOP, slave,
+			&command, 1, data, length);
+	}
+
+	TRACE("GenericSerialBus: %s %#x register %#x, %" B_PRIuSIZE
+		" bytes: %s\n", (function & ACPI_IO_MASK) == ACPI_WRITE ? "write"
+			: "read", slave, command, length, strerror(status));
+
+	buffer[0] = status == B_OK ? GSBUS_STATUS_OK : GSBUS_STATUS_ERROR;
+	buffer[1] = (uint8)length;
+	return status == B_OK ? AE_OK : AE_ERROR;
+}
+
+
+static acpi_status
+gsbus_region_setup(acpi_handle region, uint32 function, void* handlerContext,
+	void** regionContext)
+{
+	if (function == ACPI_REGION_DEACTIVATE)
+		*regionContext = NULL;
+	else
+		*regionContext = handlerContext;
+
+	return AE_OK;
+}
+
+
+static void
+install_region_handler(void* cookie)
+{
+	pch_i2c_acpi_sim_info* bus = (pch_i2c_acpi_sim_info*)cookie;
+
+	// Installing the handler runs the _REG methods of the regions: from now
+	// on AML code may access devices on this bus (for example a PMIC).
+	bus->region.bus = &bus->info;
+	if (bus->acpi->install_address_space_handler(bus->device,
+			ACPI_ADR_SPACE_GSBUS, gsbus_region_handler, gsbus_region_setup,
+			&bus->region) == B_OK) {
+		bus->region_handler_installed = true;
+	} else
+		ERROR("installing the GenericSerialBus region handler failed\n");
+}
+
+
+static void
+remove_region_handler(void* cookie)
+{
+	pch_i2c_acpi_sim_info* bus = (pch_i2c_acpi_sim_info*)cookie;
+	if (!bus->region_handler_installed)
+		return;
+
+	bus->acpi->remove_address_space_handler(bus->device, ACPI_ADR_SPACE_GSBUS,
+		gsbus_region_handler);
+	bus->region_handler_installed = false;
+}
+
+
+// Whether the firmware reports the controller as present and enabled.
+// Firmware often keeps the ACPI mode controller nodes in the namespace while
+// the controllers run in PCI mode, where the PCI variant of this driver
+// handles them. Such nodes should report themselves absent in _STA; their
+// fixed _CRS address decodes to nothing.
+static bool
+pch_i2c_acpi_is_enabled(acpi_device_module_info* acpi, acpi_device device)
+{
+	acpi_object_type object;
+	acpi_data buffer;
+	buffer.pointer = &object;
+	buffer.length = sizeof(object);
+
+	if (acpi->evaluate_method(device, "_STA", NULL, &buffer) != B_OK
+		|| object.object_type != ACPI_TYPE_INTEGER) {
+		// no _STA: the device is present and enabled (ACPI 6.5, 6.3.7)
+		return true;
+	}
+
+	const uint64 mask = ACPI_STA_DEVICE_PRESENT | ACPI_STA_DEVICE_ENABLED;
+	return (object.integer.integer & mask) == mask;
+}
 
 
 static status_t
@@ -161,10 +328,19 @@ init_device(device_node* node, void** device_cookie)
 		gDeviceManager->put_node(acpiParent);
 	}
 
+	if (!pch_i2c_acpi_is_enabled(acpi, device)) {
+		TRACE("skipping disabled I2C controller\n");
+		free(bus);
+		return B_DEVICE_NOT_FOUND;
+	}
+
 	bus->acpi = acpi;
 	bus->device = device;
 	bus->info.driver_node = node;
 	bus->info.scan_bus = acpi_scan_bus;
+	bus->info.bus_started = install_region_handler;
+	bus->info.bus_stopping = remove_region_handler;
+	bus->info.bus_hook_cookie = bus;
 
 	// Attach devices for I2C resources
 	struct pch_i2c_crs crs = {};
@@ -179,6 +355,22 @@ init_device(device_node* node, void** device_cookie)
 		TRACE("skipping non configured I2C devices\n");
 		free(bus);
 		return B_BAD_VALUE;
+	}
+
+	// Bay Trail and Cherry Trail: the bus to the PMIC is shared with the
+	// P-Unit, which ACPI marks with a _SEM method returning 1.
+	{
+		acpi_object_type object;
+		acpi_data buffer;
+		buffer.pointer = &object;
+		buffer.length = sizeof(object);
+		if (acpi->evaluate_method(device, "_SEM", NULL, &buffer) == B_OK
+			&& object.object_type == ACPI_TYPE_INTEGER
+			&& object.integer.integer == 1) {
+			dprintf("pch_i2c: bus at %#" B_PRIx32 " is shared with the "
+				"P-Unit (PMIC bus), using its semaphore\n", crs.addr_bas);
+			bus->info.punit_semaphore = true;
+		}
 	}
 
 	bus->info.base_addr = crs.addr_bas;
@@ -216,7 +408,6 @@ register_device(device_node* parent)
 static float
 supports_device(device_node* parent)
 {
-	CALLED();
 	const char* bus;
 
 	// make sure parent is a PCH I2C ACPI device node
@@ -228,8 +419,6 @@ supports_device(device_node* parent)
 	if (strcmp(bus, "acpi") != 0)
 		return 0.0f;
 
-	TRACE("found an acpi node\n");
-
 	// check whether it's really a device
 	uint32 device_type;
 	if (gDeviceManager->get_attr_uint32(parent, ACPI_DEVICE_TYPE_ITEM,
@@ -237,7 +426,6 @@ supports_device(device_node* parent)
 		|| device_type != ACPI_TYPE_DEVICE) {
 		return 0.0;
 	}
-	TRACE("found an acpi device\n");
 
 	// check whether it's a PCH I2C device
 	const char *name;
@@ -245,7 +433,6 @@ supports_device(device_node* parent)
 		false) != B_OK) {
 		return 0.0;
 	}
-	TRACE("found an acpi device hid %s\n", name);
 
 	size_t device = 0;
 
@@ -268,7 +455,7 @@ driver_module_info gPchI2cAcpiDevice = {
 	{
 		PCH_I2C_ACPI_DEVICE_MODULE_NAME,
 		0,
-		NULL
+		pch_i2c_acpi_std_ops
 	},
 
 	supports_device,

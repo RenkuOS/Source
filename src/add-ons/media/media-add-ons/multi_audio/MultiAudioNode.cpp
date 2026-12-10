@@ -10,6 +10,7 @@
 #include "MultiAudioNode.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,8 +40,15 @@
 
 // The buffer lengths offered besides the driver's default, in frames. Shorter
 // buffers mean less latency and more wake-ups; the driver rounds a request to
-// what its hardware can do. Nothing below 128.
-static const uint32 kBufferFrameChoices[] = {128, 256, 512, 1024, 2048};
+// what its hardware can do. One step between each doubling up to 512, three
+// from there. These are the lengths asked for: a driver that answers
+// B_MULTI_GET_BUFFER_FRAMES (usb_audio) has the menu show what
+// it runs for each instead. usb_audio rounds a high-speed request down to
+// whole milliseconds, at least one (48 frames at 48 kHz: 64 runs 48, 640
+// runs 624), and caps it so its transfers fit the host controller's
+// schedule: 1152 frames at 48 kHz, its default (Stream::_HighSpeedPackets()).
+static const uint32 kBufferFrameChoices[] = {64, 128, 192, 256, 384, 512,
+	640, 768, 896, 1024, 1280, 1536, 1792, 2048};
 
 // Only these drivers get the choice: they round a request to a length their
 // hardware runs. hda passes any length straight to the controller. On an
@@ -51,6 +59,36 @@ static const uint32 kBufferFrameChoices[] = {128, 256, 512, 1024, 2048};
 // played cleanly, changed live too. Every other driver keeps its own default,
 // as before.
 static const char* const kBufferFramesDrivers[] = {"/dev/audio/hmulti/usb/"};
+
+
+// How long \a frames last at \a rate, for the buffer size menu: "24 ms" for a
+// whole number of milliseconds, which is what usb_audio runs, else to a
+// tenth ("1.5 ms").
+static BString
+buffer_duration(uint32 frames, float rate)
+{
+	double ms = frames * 1000.0 / rate;
+	double whole = floor(ms + 0.5);
+	BString text;
+	if (fabs(ms - whole) < 0.001)
+		text.SetToFormat(B_TRANSLATE("%.0f ms"), whole);
+	else
+		text.SetToFormat(B_TRANSLATE("%.1f ms"), ms);
+	return text;
+}
+
+
+// "; capture 768" when capture runs \a record frames per buffer and not the
+// \a playback frames of the item; empty when they are the same, or the
+// device does not record or cannot say.
+static BString
+capture_note(uint32 record, uint32 playback)
+{
+	BString text;
+	if (record != 0 && record != playback)
+		text.SetToFormat(B_TRANSLATE("; capture %" B_PRIu32), record);
+	return text;
+}
 
 
 static bool
@@ -83,6 +121,28 @@ record_buffer_bytes(uint32 frames, const media_format& format)
 }
 
 
+// The same for a playback input: a producer sends its own channels only. The
+// node used to give every input the length of a stereo buffer, so a mono
+// input asked for twice the frames a buffer plays, and every buffer a mono
+// producer sent was refused as the wrong size.
+static size_t
+playback_buffer_bytes(uint32 frames, const media_format& format)
+{
+	return record_buffer_bytes(frames, format);
+}
+
+
+// The left channel of every stereo pair. A channel of a stereo bus with one of
+// these starts a bus port of its own (a stereo pair); any other joins the bus
+// before it. Only B_CHANNEL_LEFT used to count, so a quad device labelled
+// front L/R + rear L/R, both stereo buses (the Hercules DJ Console RMX, USB
+// channel config 0x33), became one 4-channel bus: the system mixer played its
+// stereo into both pairs, and the rear pair could not be chosen as an output.
+static const uint32 kStereoPairLeft = B_CHANNEL_LEFT | B_CHANNEL_REARLEFT
+	| B_CHANNEL_FRONT_LEFT_CENTER | B_CHANNEL_SIDE_LEFT
+	| B_CHANNEL_TOP_FRONT_LEFT | B_CHANNEL_TOP_BACK_LEFT;
+
+
 // This represents a hardware output.
 class node_input {
 public:
@@ -90,6 +150,10 @@ public:
 	~node_input();
 
 	int32				fChannelId;
+	int32				fPort;
+		// index in fInputPorts
+	bool				fClock;
+		// this jack's exchanges drive the time source, connected or not
 	media_input			fInput;
 	media_format 		fPreferredFormat;
 	media_format		fFormat;
@@ -121,6 +185,9 @@ public:
 	uint32				fRingFrames;
 	int64				fNextWriteFrame;
 		// where the last buffer written ended; -1 when there is none
+	int64				fLoopOffset;
+		// for our own capture played back here: how many frames later than
+		// recorded it plays (see _WriteToRing()); -1 until the first buffer
 };
 
 
@@ -131,6 +198,8 @@ public:
 	~node_output();
 
 	int32				fChannelId;
+	int32				fPort;
+		// index in fOutputPorts
 	media_output		fOutput;
 	media_format 		fPreferredFormat;
 
@@ -142,6 +211,20 @@ public:
 	Resampler*			fResampler;
 	int64				fRecordEnd;
 		// device frame count at the end of the last record buffer sent
+
+	// Recorded buffers on their way to the record sender thread. The output
+	// thread resamples each one in here and moves on; the sender gets a
+	// BBuffer and sends it. BBufferGroup::RequestBuffer() takes the Media
+	// Kit's SharedBufferList lock, shared by every team and taken with no
+	// timeout: called from the output thread it blocked for up to 1.4 s
+	// under load (HaikuBox, 2026-11-20), and playback stopped with it.
+	static const int32	kStageSlots = 16;
+	static const size_t	kStageSlotSize = 32768;
+	uint8*				fStage;
+	bigtime_t			fStageTime[kStageSlots];
+	int32				fStageHead;		// slots filled (output thread)
+	int32				fStageTail;		// slots sent (sender thread)
+	int32				fStageDrops;	// slots lost: the ring was full
 };
 
 
@@ -204,6 +287,9 @@ node_input::node_input(media_input& input, media_format preferredFormat)
 	CALLED();
 	fInput = input;
 	fPreferredFormat = preferredFormat;
+	fChannelId = 0;
+	fPort = -1;
+	fClock = false;
 	fBufferCycle = 1;
 	fOldBufferCycle = -1;
 	for (int32 i = 0; i < kInputQueueDepth; i++)
@@ -214,6 +300,7 @@ node_input::node_input(media_input& input, media_format preferredFormat)
 	fRing = NULL;
 	fRingFrames = 0;
 	fNextWriteFrame = -1;
+	fLoopOffset = -1;
 }
 
 
@@ -221,6 +308,7 @@ node_input::~node_input()
 {
 	CALLED();
 	free(fRing);
+	delete fResampler;
 }
 
 
@@ -235,16 +323,25 @@ node_output::node_output(media_output& output, media_format preferredFormat)
 	CALLED();
 	fOutput = output;
 	fPreferredFormat = preferredFormat;
+	fChannelId = 0;
+	fPort = -1;
+	fSamplesSent = 0;
 	fBufferCycle = 1;
 	fOldBufferCycle = -1;
 	fResampler = NULL;
 	fRecordEnd = -1;
+	fStage = (uint8*)malloc(kStageSlots * kStageSlotSize);
+	fStageHead = 0;
+	fStageTail = 0;
+	fStageDrops = 0;
 }
 
 
 node_output::~node_output()
 {
 	CALLED();
+	delete fResampler;
+	free(fStage);
 }
 
 
@@ -259,12 +356,30 @@ MultiAudioNode::MultiAudioNode(BMediaAddOn* addon, const char* name,
 	BBufferProducer(B_MEDIA_RAW_AUDIO),
 	BMediaEventLooper(),
 	fBufferLock("multi audio buffers"),
+	fRecordLock("multi audio record"),
+	fSenderThread(-1),
+	fSenderSem(-1),
+	fQuitSender(0),
+	fRecycleHead(0),
+	fRecycleTail(0),
+	fInputPorts(NULL),
+	fInputPortCount(0),
+	fOutputPorts(NULL),
+	fOutputPortCount(0),
+	fNextInputId(0),
+	fNextOutputId(0),
 	fActiveOutputs(0),
 	fPlayFrame(-1),
 	fQuitThread(0),
 	fThread(-1),
+	fDeviceGone(0),
+	fQuitPresence(0),
+	fPresenceThread(-1),
 	fDevice(device),
 	fWeb(NULL),
+	fBufferLabelsRate(0),
+	fBufferLabelsInputRate(0),
+	fBufferLabelsDefault(0),
 	fConfig()
 {
 	CALLED();
@@ -345,7 +460,11 @@ MultiAudioNode::~MultiAudioNode()
 	fAddOn->GetConfigurationFor(this, NULL);
 
 	_StopOutputThread();
+	_StopPresenceWatch();
 	BMediaEventLooper::Quit();
+
+	delete[] fInputPorts;
+	delete[] fOutputPorts;
 }
 
 
@@ -450,133 +569,141 @@ MultiAudioNode::NodeRegistered()
 		return;
 	}
 
-	node_input *currentInput = NULL;
-	int32 currentId = 0;
+	// The ports (see channel_port). First the buses, grouped from the
+	// driver's channel designations as before: their jacks keep the ids and
+	// names they always had ("output 0" is id 0), so a saved default output
+	// channel still finds its jack, and they are listed first because the
+	// media server looks for that jack among the first ten free inputs only.
+	// Then a port of its own for each channel of a bus of two or more, so
+	// every channel can be wired by itself. The first jack of port p has id p.
+	const multi_description& description = fDevice->Description();
+	int32 outputChannels = description.output_channel_count;
+	int32 inputChannels = description.input_channel_count;
 
-	for (int32 i = 0; i < fDevice->Description().output_channel_count; i++) {
-		if (currentInput == NULL
-			|| (fDevice->Description().channels[i].designations
-					& B_CHANNEL_MONO_BUS) != 0
-			|| ((fDevice->Description().channels[currentId].designations
+	int32 inputCapacity = 2 * outputChannels;
+	int32 outputCapacity = 2 * inputChannels;
+	fInputPorts = new(std::nothrow) channel_port[inputCapacity];
+	fOutputPorts = new(std::nothrow) channel_port[outputCapacity];
+	if (fInputPorts == NULL || fOutputPorts == NULL) {
+		ReportError(B_NODE_IN_DISTRESS);
+		return;
+	}
+
+	int32 currentId = 0;
+	for (int32 i = 0; i < outputChannels; i++) {
+		if (fInputPortCount == 0
+			|| (description.channels[i].designations & B_CHANNEL_MONO_BUS) != 0
+			|| ((description.channels[currentId].designations
 					& B_CHANNEL_STEREO_BUS) != 0
-				&& ((fDevice->Description().channels[i].designations
-						& B_CHANNEL_LEFT) != 0
-					|| (fDevice->Description().channels[i].designations
+				&& ((description.channels[i].designations
+						& kStereoPairLeft) != 0
+					|| (description.channels[i].designations
 						& B_CHANNEL_STEREO_BUS) == 0))
-			|| ((fDevice->Description().channels[currentId].designations
+			|| ((description.channels[currentId].designations
 					& B_CHANNEL_SURROUND_BUS) != 0
-				&& ((fDevice->Description().channels[i].designations
+				&& ((description.channels[i].designations
 						& B_CHANNEL_LEFT) != 0
-					|| (fDevice->Description().channels[i].designations
+					|| (description.channels[i].designations
 						& B_CHANNEL_SURROUND_BUS) == 0))) {
 			PRINT(("NodeRegistered(): creating an input for %" B_PRIi32 "\n",
 				i));
 			PRINT(("%" B_PRId32 "\t%d\t0x%" B_PRIx32 "\t0x%" B_PRIx32 "\n",
-				fDevice->Description().channels[i].channel_id,
-				fDevice->Description().channels[i].kind,
-				fDevice->Description().channels[i].designations,
-				fDevice->Description().channels[i].connectors));
+				description.channels[i].channel_id,
+				description.channels[i].kind,
+				description.channels[i].designations,
+				description.channels[i].connectors));
 
-			media_input* input = new media_input;
-
-			input->format = fOutputPreferredFormat;
-			input->destination.port = ControlPort();
-			input->destination.id = fInputs.CountItems();
-			input->node = Node();
-			sprintf(input->name, "output %" B_PRId32, input->destination.id);
-
-			currentInput = new node_input(*input, fOutputPreferredFormat);
-			currentInput->fPreferredFormat.u.raw_audio.channel_count = 1;
-			currentInput->fFormat = currentInput->fPreferredFormat;
-			currentInput->fInput.format = currentInput->fPreferredFormat;
-
-			delete currentInput->fResampler;
-			currentInput->fResampler = new
-				Resampler(currentInput->fPreferredFormat.AudioFormat(),
-					fOutputPreferredFormat.AudioFormat());
-
-			currentInput->fChannelId
-				= fDevice->Description().channels[i].channel_id;
-			fInputs.AddItem(currentInput);
-
+			char name[B_MEDIA_NAME_LENGTH];
+			snprintf(name, sizeof(name), "output %" B_PRId32, fInputPortCount);
+			_AddPort(fInputPorts, inputCapacity, fInputPortCount,
+				description.channels[i].channel_id, 1, name);
 			currentId = i;
 		} else {
 			PRINT(("NodeRegistered(): adding a channel\n"));
-			currentInput->fPreferredFormat.u.raw_audio.channel_count++;
-			currentInput->fFormat = currentInput->fPreferredFormat;
-			currentInput->fInput.format = currentInput->fPreferredFormat;
+			fInputPorts[fInputPortCount - 1].channelCount++;
 		}
-		currentInput->fInput.format.u.raw_audio.format
-			= media_raw_audio_format::wildcard.format;
+	}
+	int32 buses = fInputPortCount;
+	for (int32 bus = 0; bus < buses; bus++) {
+		if (fInputPorts[bus].channelCount < 2)
+			continue;
+		for (int32 i = 0; i < fInputPorts[bus].channelCount; i++) {
+			int32 channelId = fInputPorts[bus].channelId + i;
+			char name[B_MEDIA_NAME_LENGTH];
+			snprintf(name, sizeof(name), "playback %" B_PRId32, channelId + 1);
+			_AddPort(fInputPorts, inputCapacity, fInputPortCount, channelId,
+				1, name);
+		}
 	}
 
-	node_output *currentOutput = NULL;
 	currentId = 0;
-
-	for (int32 i = fDevice->Description().output_channel_count;
-			i < fDevice->Description().output_channel_count
-				+ fDevice->Description().input_channel_count; i++) {
-		if (currentOutput == NULL
-			|| (fDevice->Description().channels[i].designations
-					& B_CHANNEL_MONO_BUS) != 0
-			|| ((fDevice->Description().channels[currentId].designations
+	for (int32 i = outputChannels; i < outputChannels + inputChannels; i++) {
+		if (fOutputPortCount == 0
+			|| (description.channels[i].designations & B_CHANNEL_MONO_BUS) != 0
+			|| ((description.channels[currentId].designations
 					& B_CHANNEL_STEREO_BUS) != 0
-				&& ((fDevice->Description().channels[i].designations
-						& B_CHANNEL_LEFT) != 0
-					|| (fDevice->Description().channels[i].designations
+				&& ((description.channels[i].designations
+						& kStereoPairLeft) != 0
+					|| (description.channels[i].designations
 						& B_CHANNEL_STEREO_BUS) == 0))
-			|| ((fDevice->Description().channels[currentId].designations
+			|| ((description.channels[currentId].designations
 					& B_CHANNEL_SURROUND_BUS) != 0
-				&& ((fDevice->Description().channels[i].designations
+				&& ((description.channels[i].designations
 						& B_CHANNEL_LEFT) != 0
-					|| (fDevice->Description().channels[i].designations
+					|| (description.channels[i].designations
 						& B_CHANNEL_SURROUND_BUS) == 0))) {
 			PRINT(("NodeRegistered(): creating an output for %" B_PRIi32 "\n",
 				i));
 			PRINT(("%" B_PRId32 "\t%d\t0x%" B_PRIx32 "\t0x%" B_PRIx32 "\n",
-				fDevice->Description().channels[i].channel_id,
-				fDevice->Description().channels[i].kind,
-				fDevice->Description().channels[i].designations,
-				fDevice->Description().channels[i].connectors));
+				description.channels[i].channel_id,
+				description.channels[i].kind,
+				description.channels[i].designations,
+				description.channels[i].connectors));
 
-			media_output *output = new media_output;
-
-			output->format = fInputPreferredFormat;
-			output->destination = media_destination::null;
-			output->source.port = ControlPort();
-			output->source.id = fOutputs.CountItems();
-			output->node = Node();
-			sprintf(output->name, "input %" B_PRId32, output->source.id);
-
-			currentOutput = new node_output(*output, fInputPreferredFormat);
-			currentOutput->fPreferredFormat.u.raw_audio.channel_count = 1;
-			currentOutput->fOutput.format = currentOutput->fPreferredFormat;
-
-			delete currentOutput->fResampler;
-			currentOutput->fResampler = new
-				Resampler(fInputPreferredFormat.AudioFormat(),
-					currentOutput->fPreferredFormat.AudioFormat());
-
-			currentOutput->fChannelId
-				= fDevice->Description().channels[i].channel_id;
-			fOutputs.AddItem(currentOutput);
-
+			char name[B_MEDIA_NAME_LENGTH];
+			snprintf(name, sizeof(name), "input %" B_PRId32, fOutputPortCount);
+			_AddPort(fOutputPorts, outputCapacity, fOutputPortCount,
+				description.channels[i].channel_id, 1, name);
 			currentId = i;
 		} else {
 			PRINT(("NodeRegistered(): adding a channel\n"));
-			currentOutput->fPreferredFormat.u.raw_audio.channel_count++;
-			currentOutput->fOutput.format = currentOutput->fPreferredFormat;
+			fOutputPorts[fOutputPortCount - 1].channelCount++;
+		}
+	}
+	buses = fOutputPortCount;
+	for (int32 bus = 0; bus < buses; bus++) {
+		if (fOutputPorts[bus].channelCount < 2)
+			continue;
+		for (int32 i = 0; i < fOutputPorts[bus].channelCount; i++) {
+			int32 channelId = fOutputPorts[bus].channelId + i;
+			char name[B_MEDIA_NAME_LENGTH];
+			snprintf(name, sizeof(name), "capture %" B_PRId32,
+				channelId - outputChannels + 1);
+			_AddPort(fOutputPorts, outputCapacity, fOutputPortCount,
+				channelId, 1, name);
 		}
 	}
 
-	// Now that each output knows its channel count, size its buffers for it.
-	for (int32 i = 0; node_output* channel = (node_output*)fOutputs.ItemAt(i);
-			i++) {
-		channel->fPreferredFormat.u.raw_audio.buffer_size = record_buffer_bytes(
-			fDevice->BufferList().return_record_buffer_size,
-			channel->fPreferredFormat);
-		channel->fOutput.format = channel->fPreferredFormat;
+	// The first jack of each port. The first bus's jack drives the time
+	// source, as the jack of channel 0 did.
+	for (int32 port = 0; port < fInputPortCount; port++) {
+		node_input* input = _AddInput(port, port);
+		if (input == NULL || !fInputs.AddItem(input)) {
+			delete input;
+			break;
+		}
+		input->fClock = port == 0;
 	}
+	fNextInputId = fInputPortCount;
+
+	for (int32 port = 0; port < fOutputPortCount; port++) {
+		node_output* output = _AddOutput(port, port);
+		if (output == NULL || !fOutputs.AddItem(output)) {
+			delete output;
+			break;
+		}
+	}
+	fNextOutputId = fOutputPortCount;
 
 	// Set up our parameter web
 	fWeb = MakeParameterWeb();
@@ -641,11 +768,13 @@ MultiAudioNode::RequestCompleted(const media_request_info& info)
 				cookie->oldBufferFrames);
 			if (_SetNodeBufferFrames(cookie->oldBufferFrames) == B_OK)
 				_RequestInputFormats(NULL, info.source);
+			_UpdateBufferFramesLabels();
 			return B_OK;
 		}
 
 		// TODO: If we have multiple connections, we should request to change
 		// the format back!
+		_UpdateBufferFramesLabels();
 	}
 
 	return B_OK;
@@ -822,6 +951,10 @@ MultiAudioNode::Connected(const media_source& producer,
 	channel->fInput.format = with_format;
 	*out_input = channel->fInput;
 
+	// so that the next connection to this port finds a free jack
+	_KeepOneFreeInput(channel->fPort);
+
+	_RunWhileInUse();
 	return B_OK;
 }
 
@@ -840,9 +973,20 @@ MultiAudioNode::Disconnected(const media_source& producer,
 	channel->fInput.format = channel->fPreferredFormat;
 
 	BAutolock locker(fBufferLock);
-	_FillWithZeros(*channel);
+	// Silence the channels nothing else plays into; another jack of the same
+	// port or of an overlapping bus keeps its own.
+	for (uint32 i = 0; i < channel->fFormat.u.raw_audio.channel_count; i++) {
+		int32 id = channel->fChannelId + i;
+		if (!_ChannelFed(id, channel))
+			_SilenceChannel(id);
+	}
 	_ClearRing(*channel);
 	//GetFormat(&channel->fInput.format);
+
+	// may delete channel
+	_KeepOneFreeInput(channel->fPort);
+
+	_StopWhenUnused();
 }
 
 
@@ -993,6 +1137,7 @@ MultiAudioNode::SetBufferGroup(const media_source& forSource,
 	}
 
 	// Are we being passed the buffer group we're already using?
+	BAutolock recordLocker(fRecordLock);
 	if (newGroup == channel->fBufferGroup)
 		return B_OK;
 
@@ -1011,7 +1156,7 @@ MultiAudioNode::SetBufferGroup(const media_source& forSource,
 		// we were passed a NULL group pointer; that means we construct
 		// our own buffer group to use from now on
 		size_t size = channel->fOutput.format.u.raw_audio.buffer_size;
-		int32 count = int32(fLatency / BufferDuration() + 1 + 1);
+		int32 count = _RecordBufferCount();
 		BBufferGroup* group = new BBufferGroup(size, count);
 		if (group == NULL || group->InitCheck() != B_OK) {
 			delete group;
@@ -1096,6 +1241,13 @@ MultiAudioNode::Connect(status_t error, const media_source& source,
 	strlcpy(name, channel->fOutput.name, B_MEDIA_NAME_LENGTH);
 	fActiveOutputs++;
 
+	// A new consumer starts from the current cycle. The output thread keeps
+	// running while nothing is connected (a FireWire device always does), so
+	// the last cycle of an earlier connection is stale: compared with it, the
+	// first cycle can be taken for one already sent and held back.
+	channel->fOldBufferCycle = -1;
+	channel->fRecordEnd = -1;
+
 	// reset our buffer duration, etc. to avoid later calculations
 	bigtime_t duration = channel->fOutput.format.u.raw_audio.buffer_size * 10000
 		/ ((channel->fOutput.format.u.raw_audio.format
@@ -1107,8 +1259,13 @@ MultiAudioNode::Connect(status_t error, const media_source& source,
 
 	// Now that we're connected, we can determine our downstream latency.
 	// Do so, then make sure we get our events early enough.
+	// Asking our own port from its own thread would wait for ourselves
+	// until the roster gives up, so our own playback is asked directly.
 	media_node_id id;
-	FindLatencyFor(channel->fOutput.destination, &fLatency, &id);
+	if (channel->fOutput.destination.port == ControlPort())
+		GetLatencyFor(channel->fOutput.destination, &fLatency, &id);
+	else
+		FindLatencyFor(channel->fOutput.destination, &fLatency, &id);
 	PRINT(("\tdownstream latency = %" B_PRIdBIGTIME "\n", fLatency));
 
 	fInternalLatency = BufferDuration();
@@ -1123,7 +1280,11 @@ MultiAudioNode::Connect(status_t error, const media_source& source,
 	if (channel->fBufferGroup == NULL)
 		_AllocateBuffers(*channel);
 
+	// so that the next connection to this port finds a free jack
+	_KeepOneFreeOutput(channel->fPort);
+
 	_StartOutputThreadIfNeeded();
+	_RunWhileInUse();
 }
 
 
@@ -1146,9 +1307,15 @@ MultiAudioNode::Disconnect(const media_source& what,
 		&& what == channel->fOutput.source) {
 		channel->fOutput.destination = media_destination::null;
 		channel->fOutput.format = channel->fPreferredFormat;
+		BAutolock recordLocker(fRecordLock);
 		delete channel->fBufferGroup;
 		channel->fBufferGroup = NULL;
 		fActiveOutputs--;
+
+		// may delete channel
+		_KeepOneFreeOutput(channel->fPort);
+
+		_StopWhenUnused();
 	} else {
 		fprintf(stderr, "\tDisconnect() called with wrong source/destination ("
 			"%" B_PRId32 "/%" B_PRId32 "), ours is (%" B_PRId32 "/%" B_PRId32
@@ -1251,6 +1418,14 @@ MultiAudioNode::HandleEvent(const media_timed_event* event, bigtime_t lateness,
 		case BTimedEventQueue::B_HANDLE_BUFFER:
 			if (RunState() == BMediaEventLooper::B_STARTED)
 				_HandleBuffer(event, lateness, realTimeEvent);
+			else {
+				// Taking it out of the queue does not recycle it, so a
+				// stopped node would keep the producer's buffers for good
+				// and it would run out of them.
+				BBuffer* buffer = (BBuffer*)event->pointer;
+				if (buffer != NULL)
+					buffer->Recycle();
+			}
 			break;
 		case BTimedEventQueue::B_DATA_STATUS:
 			_HandleDataStatus(event, lateness, realTimeEvent);
@@ -1287,7 +1462,10 @@ MultiAudioNode::_HandleBuffer(const media_timed_event* event,
 	// buffer usually still makes its slot. The exchange beat drops whatever
 	// part of it is due before the slot it is filling (_WriteToRing).
 	// Lateness doesn't matter in offline mode or in recording mode.
-	if (RunMode() != B_OFFLINE && RunMode() != B_RECORDING && lateness > 0)
+	// Our own capture is always late by its start time; _WriteToRing()
+	// moves it.
+	if (RunMode() != B_OFFLINE && RunMode() != B_RECORDING && lateness > 0
+		&& channel->fInput.source.port != ControlPort())
 		NotifyLateProducer(channel->fInput.source, lateness, event->event_time);
 
 	{
@@ -1464,6 +1642,10 @@ MultiAudioNode::GetParameterValue(int32 id, bigtime_t* lastChange, void* value,
 		uint32 frames = fDevice->BufferFrames();
 		if (!offers_buffer_frames(fDevice->Path()) || *size < sizeof(frames))
 			return B_ERROR;
+		// As the menu offers it, so that it matches an item: after a rate
+		// change the length asked for can run as another one.
+		if (fDevice->BufferFramesFor(0) != 0)
+			frames = _OfferedBufferFrames(frames);
 
 		memcpy(value, &frames, sizeof(frames));
 		*size = sizeof(frames);
@@ -1487,6 +1669,7 @@ MultiAudioNode::GetParameterValue(int32 id, bigtime_t* lastChange, void* value,
 
 	multi_mix_value_info info;
 	multi_mix_value values[2];
+	memset(values, 0, sizeof(values));
 	info.values = values;
 	info.item_count = 0;
 	multi_mix_control* controls = fDevice->MixControlInfo().controls;
@@ -1513,7 +1696,10 @@ MultiAudioNode::GetParameterValue(int32 id, bigtime_t* lastChange, void* value,
 	if (info.item_count > 0) {
 		status_t status = fDevice->GetMix(&info);
 		if (status != B_OK) {
+			// Nothing was written to value, so B_OK would hand the caller
+			// whatever its buffer held, and *size would still claim all of it.
 			fprintf(stderr, "Failed on DRIVER_GET_MIX\n");
+			return status;
 		} else {
 			if (parameter->Type() == BParameter::B_CONTINUOUS_PARAMETER) {
 				((float*)value)[0] = values[0].gain;
@@ -1529,11 +1715,12 @@ MultiAudioNode::GetParameterValue(int32 id, bigtime_t* lastChange, void* value,
 						B_PRIi32 "]: %f\n", i, ((float*)value)[i]));
 				}
 			} else if (parameter->Type() == BParameter::B_DISCRETE_PARAMETER) {
-				BDiscreteParameter* discrete = (BDiscreteParameter*)parameter;
-				if (discrete->CountItems() <= 2)
-					((int32*)value)[0] = values[0].enable ? 1 : 0;
-				else
+				// By the control's kind, as _ProcessGroup() made the
+				// parameter: a mux with two inputs is still a mux.
+				if ((controls[id - 100].flags & B_MULTI_MIX_MUX) != 0)
 					((int32*)value)[0] = values[0].mux;
+				else
+					((int32*)value)[0] = values[0].enable ? 1 : 0;
 
 				*size = sizeof(int32);
 
@@ -1556,6 +1743,20 @@ MultiAudioNode::SetParameterValue(int32 id, bigtime_t performanceTime,
 	PRINT(("id: %" B_PRIi32 ", performance_time: %" B_PRIdBIGTIME
 		", size: %" B_PRIuSIZE "\n", id, performanceTime, size));
 
+	_SetParameterValue(id, value, size);
+
+	// A new rate, or a new buffer length, can change what the buffer size
+	// menu says.
+	if (id == PARAMETER_ID_INPUT_FREQUENCY
+		|| id == PARAMETER_ID_OUTPUT_FREQUENCY
+		|| id == PARAMETER_ID_BUFFER_FRAMES)
+		_UpdateBufferFramesLabels();
+}
+
+
+void
+MultiAudioNode::_SetParameterValue(int32 id, const void* value, size_t size)
+{
 	BParameter* parameter = NULL;
 	for (int32 i = 0; i < fWeb->CountParameters(); i++) {
 		parameter = fWeb->ParameterAt(i);
@@ -1616,7 +1817,7 @@ MultiAudioNode::SetParameterValue(int32 id, bigtime_t performanceTime,
 			media_format newFormat = channel->fInput.format;
 			newFormat.u.raw_audio.frame_rate = frameRate;
 			newFormat.u.raw_audio.buffer_size
-				= fOutputPreferredFormat.u.raw_audio.buffer_size;
+				= channel->fPreferredFormat.u.raw_audio.buffer_size;
 
 			int32 changeTag = 0;
 			status_t error = RequestFormatChange(channel->fInput.source,
@@ -1682,10 +1883,18 @@ MultiAudioNode::SetParameterValue(int32 id, bigtime_t performanceTime,
 
 	multi_mix_value_info info;
 	multi_mix_value values[2];
+	memset(values, 0, sizeof(values));
 	info.values = values;
 	info.item_count = 0;
 	multi_mix_control* controls = fDevice->MixControlInfo().controls;
 	int32 control_id = controls[id - 100].id;
+
+	// A saved configuration can hold values of the wrong size: until
+	// GetParameterValue() reported read errors, an unplugged device left the
+	// caller's whole buffer behind as the value. Do not apply those.
+	size_t expectedSize = _MixValueSize(parameter);
+	if (expectedSize == 0 || size != expectedSize)
+		return;
 
 	if (parameter->Type() == BParameter::B_CONTINUOUS_PARAMETER) {
 		for (uint32 i = 0; i < size / sizeof(float); i++) {
@@ -1707,22 +1916,29 @@ MultiAudioNode::SetParameterValue(int32 id, bigtime_t performanceTime,
 				"]: %" B_PRIi32 "\n", i, ((int32*)value)[i]));
 		}
 
-		BDiscreteParameter* discrete = (BDiscreteParameter*)parameter;
-		if (discrete->CountItems() <= 2) {
-			info.item_count = 1;
-			values[0].id = control_id;
-			values[0].enable = ((int32*)value)[0] == 1;
-		} else {
-			info.item_count = 1;
-			values[0].id = control_id;
+		// By the control's kind, as _ProcessGroup() made the parameter. A
+		// mux with two inputs was taken for an on/off switch here: only
+		// the one byte of `enable` was set, and the driver read `mux`,
+		// which shares it, with the other three bytes left from the stack.
+		info.item_count = 1;
+		values[0].id = control_id;
+		if ((controls[id - 100].flags & B_MULTI_MIX_MUX) != 0)
 			values[0].mux = ((uint32*)value)[0];
-		}
+		else
+			values[0].enable = ((int32*)value)[0] == 1;
 	}
 
 	if (info.item_count > 0) {
 		status_t status = fDevice->SetMix(&info);
 		if (status != B_OK)
 			fprintf(stderr, "Failed on DRIVER_SET_MIX\n");
+		else {
+			_RememberValue(id, value, expectedSize);
+			// let open views, such as the Media preferences, show the change
+			// made by another program (setvolume)
+			BroadcastNewParameterValue(TimeSource()->Now(), id,
+				const_cast<void*>(value), size);
+		}
 	}
 }
 
@@ -1737,24 +1953,30 @@ MultiAudioNode::MakeParameterWeb()
 		fDevice->MixControlInfo().control_count));
 
 	BParameterGroup* generalGroup = web->MakeGroup(B_TRANSLATE("General"));
+	// One group, not one per menu: the default media theme stacks a group's
+	// own parameters in a column but puts each sub-group in a column of its
+	// own, which made the buffer size a third column beside the frequencies
+	// and the window too narrow for its labels.
+	BParameterGroup* formatGroup = generalGroup->MakeGroup(
+		B_TRANSLATE("Format"));
 
 	const multi_description& description = fDevice->Description();
 
 	if ((description.output_rates & B_SR_SAME_AS_INPUT) != 0) {
-		_CreateFrequencyParameterGroup(generalGroup,
+		_CreateFrequencyParameter(formatGroup,
 			B_TRANSLATE("Input & Output"), PARAMETER_ID_INPUT_FREQUENCY,
 			description.input_rates);
 	} else {
-		_CreateFrequencyParameterGroup(generalGroup, B_TRANSLATE("Input"),
+		_CreateFrequencyParameter(formatGroup, B_TRANSLATE("Input"),
 			PARAMETER_ID_INPUT_FREQUENCY, description.input_rates);
-		_CreateFrequencyParameterGroup(generalGroup, B_TRANSLATE("Output"),
+		_CreateFrequencyParameter(formatGroup, B_TRANSLATE("Output"),
 			PARAMETER_ID_OUTPUT_FREQUENCY, description.output_rates);
 	}
 
 	// Without the parameter, a saved buffer length is not applied either
 	// (_ChangeBufferFrames()).
 	if (offers_buffer_frames(fDevice->Path()))
-		_CreateBufferFramesParameter(generalGroup);
+		_CreateBufferFramesParameter(formatGroup);
 
 	multi_mix_control* controls = fDevice->MixControlInfo().controls;
 
@@ -1878,10 +2100,9 @@ MultiAudioNode::_ProcessMux(BDiscreteParameter* parameter, int32 index)
 
 
 void
-MultiAudioNode::_CreateFrequencyParameterGroup(BParameterGroup* parentGroup,
+MultiAudioNode::_CreateFrequencyParameter(BParameterGroup* group,
 	const char* name, int32 parameterID, uint32 rateMask)
 {
-	BParameterGroup* group = parentGroup->MakeGroup(name);
 	BDiscreteParameter* frequencyParam = group->MakeDiscreteParameter(
 		parameterID, B_MEDIA_NO_TYPE,
 		BString(name) << B_TRANSLATE(" frequency:"),
@@ -1898,20 +2119,130 @@ MultiAudioNode::_CreateFrequencyParameterGroup(BParameterGroup* parentGroup,
 
 
 void
-MultiAudioNode::_CreateBufferFramesParameter(BParameterGroup* parentGroup)
+MultiAudioNode::_CreateBufferFramesParameter(BParameterGroup* group)
 {
-	BParameterGroup* group = parentGroup->MakeGroup(B_TRANSLATE("Buffer"));
 	BDiscreteParameter* parameter = group->MakeDiscreteParameter(
 		PARAMETER_ID_BUFFER_FRAMES, B_MEDIA_NO_TYPE,
 		B_TRANSLATE("Buffer size:"), B_GENERIC);
 
-	parameter->AddItem(0, B_TRANSLATE("Driver default"));
-	for (size_t i = 0; i < B_COUNT_OF(kBufferFrameChoices); i++) {
-		BString name;
-		name.SetToFormat(B_TRANSLATE("%" B_PRIu32 " frames"),
-			kBufferFrameChoices[i]);
-		parameter->AddItem(kBufferFrameChoices[i], name);
+	// Each length with how long it lasts at the output rate: the same frame
+	// count is 2.7 ms at 96 kHz and 5.8 ms at 44.1 kHz. That is the length
+	// of one buffer, not the latency, which depends on the driver and the
+	// device as well (docs/LATENCY.md measures it).
+	fBufferLabelsRate = fDevice->FormatInfo().output.rate;
+	fBufferLabelsInputRate = fDevice->FormatInfo().input.rate;
+	fBufferLabelsDefault = _DefaultBufferLength();
+	float rate = MultiAudio::convert_to_sample_rate(fBufferLabelsRate);
+
+	// Capture can run shorter than playback (usb_audio: a capture transfer
+	// must fit one 128 KB block at the full packet size, 768 frames at 48 kHz
+	// on the RMX2); where it does, the item says so.
+	uint32 defaultRecord = 0;
+	fDevice->BufferFramesFor(0, &defaultRecord);
+	BString defaultName;
+	if (fBufferLabelsDefault != 0 && rate > 0) {
+		defaultName.SetToFormat(B_TRANSLATE("Driver default (%" B_PRIu32
+				" frames, %s%s)"), fBufferLabelsDefault,
+			buffer_duration(fBufferLabelsDefault, rate).String(),
+			capture_note(defaultRecord, fBufferLabelsDefault).String());
+	} else
+		defaultName = B_TRANSLATE("Driver default");
+
+	// Each choice is offered as the length the driver really runs for it,
+	// when the driver can say (B_MULTI_GET_BUFFER_FRAMES): usb_audio
+	// rounds to whole milliseconds and caps the length, so 64 frames runs 48
+	// at 48 kHz, and at 44.1 kHz only multiples of 441 exist. Choices that
+	// come out the same are offered once, and one that comes out at the
+	// default length is the default. The default goes where its length falls
+	// among the others; until its length is known, first.
+	bool defaultAdded = false;
+	if (fBufferLabelsDefault == 0) {
+		parameter->AddItem(0, defaultName);
+		defaultAdded = true;
 	}
+	uint32 lastAdded = 0;
+	BString name;
+	for (size_t i = 0; i < B_COUNT_OF(kBufferFrameChoices); i++) {
+		uint32 record = 0;
+		uint32 frames = fDevice->BufferFramesFor(kBufferFrameChoices[i],
+			&record);
+		if (frames == 0)
+			frames = kBufferFrameChoices[i];
+		if (frames == lastAdded || frames == fBufferLabelsDefault)
+			continue;
+		if (!defaultAdded && fBufferLabelsDefault < frames) {
+			parameter->AddItem(0, defaultName);
+			defaultAdded = true;
+		}
+		if (rate > 0) {
+			name.SetToFormat(B_TRANSLATE("%" B_PRIu32 " frames (%s%s)"),
+				frames, buffer_duration(frames, rate).String(),
+				capture_note(record, frames).String());
+		} else {
+			name.SetToFormat(B_TRANSLATE("%" B_PRIu32 " frames"), frames);
+		}
+		parameter->AddItem(frames, name);
+		lastAdded = frames;
+	}
+	if (!defaultAdded)
+		parameter->AddItem(0, defaultName);
+}
+
+
+/*!	The driver's default length at the current format: what it says it
+	would run for a request of 0, or else what it ran the last time it was
+	asked for its default at this rate. 0 if unknown.
+*/
+uint32
+MultiAudioNode::_DefaultBufferLength()
+{
+	uint32 frames = fDevice->BufferFramesFor(0);
+	return frames != 0 ? frames : fDevice->DefaultBufferFrames();
+}
+
+
+/*!	The length the driver runs for a request of \a frames: its own answer
+	if it gives one, else \a frames as asked.
+*/
+uint32
+MultiAudioNode::_BufferLength(uint32 frames)
+{
+	uint32 actual = fDevice->BufferFramesFor(frames);
+	return actual != 0 ? actual : frames;
+}
+
+
+/*!	\a frames as the buffer size menu offers it: the driver's length for it,
+	or 0 (the default) if that is the default length.
+*/
+uint32
+MultiAudioNode::_OfferedBufferFrames(uint32 frames)
+{
+	if (frames == 0)
+		return 0;
+	uint32 actual = _BufferLength(frames);
+	return actual == _DefaultBufferLength() ? 0 : actual;
+}
+
+
+/*!	Makes the parameter web again if the buffer size menu's labels are out
+	of date: the output rate changed, or the driver's default length became
+	known or changed with it, or the input rate changed, which sets the
+	capture lengths the items show ("; capture 441"). SetParameterWeb()
+	deletes the old web and tells watchers (Media preferences redraws on it).
+*/
+void
+MultiAudioNode::_UpdateBufferFramesLabels()
+{
+	if (fWeb == NULL || !offers_buffer_frames(fDevice->Path()))
+		return;
+	if (fDevice->FormatInfo().output.rate == fBufferLabelsRate
+		&& fDevice->FormatInfo().input.rate == fBufferLabelsInputRate
+		&& _DefaultBufferLength() == fBufferLabelsDefault)
+		return;
+
+	fWeb = MakeParameterWeb();
+	SetParameterWeb(fWeb);
 }
 
 
@@ -1927,12 +2258,21 @@ MultiAudioNode::_ChangeBufferFrames(uint32 frames)
 {
 	// The value can come from the settings file: take only the offered ones,
 	// on a device that offers them. (The parameter lookup in
-	// SetParameterValue() does not reject an id the web lacks.)
+	// SetParameterValue() does not reject an id the web lacks.) A driver
+	// that says what it runs for a request is offered every length it runs
+	// (see _CreateBufferFramesParameter()), so any length up to the longest
+	// choice is fine, as what the driver makes of it.
 	if (!offers_buffer_frames(fDevice->Path()))
 		return;
 	bool offered = frames == 0;
-	for (size_t i = 0; i < B_COUNT_OF(kBufferFrameChoices); i++)
-		offered |= frames == kBufferFrameChoices[i];
+	if (fDevice->BufferFramesFor(0) != 0) {
+		offered |= frames
+			<= kBufferFrameChoices[B_COUNT_OF(kBufferFrameChoices) - 1];
+		frames = _OfferedBufferFrames(frames);
+	} else {
+		for (size_t i = 0; i < B_COUNT_OF(kBufferFrameChoices); i++)
+			offered |= frames == kBufferFrameChoices[i];
+	}
 	if (!offered || frames == fDevice->BufferFrames())
 		return;
 
@@ -2076,6 +2416,11 @@ MultiAudioNode::_OutputThread()
 		// Placed once per exchange, by the first connected input that needs it.
 		int64 slotFrame = -1;
 
+		// The channels an input has played into in this exchange: the next
+		// input on the same channel adds to it (see _PlayFromRing()).
+		bool fed[MAX_CHANNELS];
+		memset(fed, 0, sizeof(fed));
+
 		for (int32 i = 0; i < fInputs.CountItems(); i++) {
 			node_input* input = (node_input*)fInputs.ItemAt(i);
 
@@ -2085,7 +2430,7 @@ MultiAudioNode::_OutputThread()
 				&& (input->fOldBufferCycle != bufferInfo.playback_buffer_cycle
 					|| fDevice->BufferList().return_playback_buffers == 1)
 				&& (input->fInput.source != media_source::null
-					|| input->fChannelId == 0)) {
+					|| input->fClock)) {
 				//PRINT(("playback_buffer_cycle ok input: %li %ld\n", i, bufferInfo.playback_buffer_cycle));
 
 				input->fBufferCycle = (bufferInfo.playback_buffer_cycle - 1
@@ -2093,7 +2438,7 @@ MultiAudioNode::_OutputThread()
 					% fDevice->BufferList().return_playback_buffers;
 
 				// update the timesource
-				if (input->fChannelId == 0) {
+				if (input->fClock) {
 					//PRINT(("updating timesource\n"));
 					_UpdateTimeSource(bufferInfo, *input);
 				}
@@ -2115,13 +2460,13 @@ MultiAudioNode::_OutputThread()
 					if (queued != NULL) {
 						if (connected)
 							_WriteToRing(*input, queued, slotFrame);
-						queued->Recycle();
+						_DeferRecycle(queued);
 					}
 					queueHead++;
 					atomic_set(&input->fQueueHead, queueHead);
 				}
 				if (connected)
-					_PlayFromRing(*input, slotFrame);
+					_PlayFromRing(*input, slotFrame, fed);
 			} else {
 				//PRINT(("playback_buffer_cycle non ok input: %i\n", i));
 			}
@@ -2152,6 +2497,14 @@ MultiAudioNode::_OutputThread()
 					//PRINT(("record_buffer_cycle ok\n"));
 
 					output->fBufferCycle = bufferInfo.record_buffer_cycle;
+
+					// Hand the buffer to the record sender if it can take it:
+					// no Media Kit call here (see node_output::fStage).
+					if (_StageRecord(bufferInfo, *output)) {
+						output->fOldBufferCycle
+							= bufferInfo.record_buffer_cycle;
+						continue;
+					}
 
 					// Get the next buffer of data
 					BBuffer* buffer = _FillNextBuffer(bufferInfo, *output);
@@ -2366,6 +2719,7 @@ void
 MultiAudioNode::_ClearRing(node_input& input)
 {
 	input.fNextWriteFrame = -1;
+	input.fLoopOffset = -1;
 	if (input.fRing == NULL)
 		return;
 
@@ -2408,6 +2762,16 @@ MultiAudioNode::_WriteToRing(node_input& input, BBuffer* buffer,
 	double rate = fOutputPreferredFormat.u.raw_audio.frame_rate;
 	int64 frame = llround(buffer->Header()->start_time * rate / 1000000.0);
 
+	// Our own capture played back by this device, a monitoring loop: its
+	// buffers carry the time they were recorded, which is always past the
+	// slot playing now. They play a fixed time later instead, as in JACK:
+	// the first one a buffer past the current slot, the rest in step.
+	if (input.fInput.source.port == ControlPort()) {
+		if (input.fLoopOffset < 0)
+			input.fLoopOffset = max_c(slotFrame + bufferFrames - frame, 0);
+		frame += input.fLoopOffset;
+	}
+
 	// Producers stamp their buffers in whole microseconds, so a buffer can
 	// land a frame off where the previous one ended. Within a tenth of a
 	// buffer (the system mixer's tolerance for the same thing) it is the
@@ -2448,44 +2812,148 @@ MultiAudioNode::_WriteToRing(node_input& input, BBuffer* buffer,
 }
 
 
+/*!	Adds \a count samples at \a src, \a srcStride bytes apart, to those at
+	\a dst, \a dstStride bytes apart, in the device's sample \a format.
+	Integer samples clip at full scale.
+*/
+static void
+mix_samples(char* dst, size_t dstStride, const uint8* src, size_t srcStride,
+	uint32 count, uint32 format)
+{
+	for (; count > 0; count--, dst += dstStride, src += srcStride) {
+		switch (format) {
+			case media_raw_audio_format::B_AUDIO_FLOAT:
+			{
+				float a, b;
+				memcpy(&a, dst, sizeof(a));
+				memcpy(&b, src, sizeof(b));
+				a += b;
+				memcpy(dst, &a, sizeof(a));
+				break;
+			}
+			case media_raw_audio_format::B_AUDIO_DOUBLE:
+			{
+				double a, b;
+				memcpy(&a, dst, sizeof(a));
+				memcpy(&b, src, sizeof(b));
+				a += b;
+				memcpy(dst, &a, sizeof(a));
+				break;
+			}
+			case media_raw_audio_format::B_AUDIO_INT:
+			{
+				int32 a, b;
+				memcpy(&a, dst, sizeof(a));
+				memcpy(&b, src, sizeof(b));
+				int64 sum = (int64)a + b;
+				a = (int32)max_c(min_c(sum, (int64)INT32_MAX),
+					(int64)INT32_MIN);
+				memcpy(dst, &a, sizeof(a));
+				break;
+			}
+			case media_raw_audio_format::B_AUDIO_SHORT:
+			{
+				int16 a, b;
+				memcpy(&a, dst, sizeof(a));
+				memcpy(&b, src, sizeof(b));
+				int32 sum = (int32)a + b;
+				a = (int16)max_c(min_c(sum, (int32)INT16_MAX),
+					(int32)INT16_MIN);
+				memcpy(dst, &a, sizeof(a));
+				break;
+			}
+			case media_raw_audio_format::B_AUDIO_CHAR:
+			{
+				int32 sum = (int32)*(int8*)dst + *(const int8*)src;
+				*(int8*)dst = (int8)max_c(min_c(sum, (int32)INT8_MAX),
+					(int32)INT8_MIN);
+				break;
+			}
+			case media_raw_audio_format::B_AUDIO_UCHAR:
+			{
+				// unsigned, silence is 128
+				int32 sum = (int32)*(uint8*)dst - 128 + *src - 128;
+				*(uint8*)dst = (uint8)(max_c(min_c(sum, (int32)INT8_MAX),
+					(int32)INT8_MIN) + 128);
+				break;
+			}
+			default:
+				return;
+		}
+	}
+}
+
+
 /*!	Plays the slot starting at \a slotFrame from the ring of \a input into
 	the device buffer of this cycle, and empties that part of the ring, so a
 	slot nothing was written for plays silence.
+
+	A channel can have several inputs: the jacks of its own port, and those
+	of a bus it is part of. The first input to play into a channel in an
+	exchange replaces what the device buffer held, the others add to it;
+	\a fed says which channels have had their first input.
 */
 void
-MultiAudioNode::_PlayFromRing(node_input& input, int64 slotFrame)
+MultiAudioNode::_PlayFromRing(node_input& input, int64 slotFrame, bool* fed)
 {
-	if (input.fRing == NULL) {
-		_WriteZeros(input, input.fBufferCycle);
-		return;
-	}
-
 	uint32 channelCount = input.fFormat.u.raw_audio.channel_count;
-	size_t sampleSize = input.fFormat.u.raw_audio.format
-		& media_raw_audio_format::B_AUDIO_SIZE_MASK;
+	uint32 format = input.fFormat.u.raw_audio.format;
+	size_t sampleSize = format & media_raw_audio_format::B_AUDIO_SIZE_MASK;
 	size_t frameBytes = sampleSize * channelCount;
 	uint32 bufferFrames = fDevice->BufferList().return_playback_buffer_size;
-	uint64 mask = input.fRingFrames - 1;
-	uint8 silence = silence_byte(input.fFormat.u.raw_audio.format);
+	uint8 silence = silence_byte(format);
 
+	for (uint32 channel = 0; channel < channelCount; channel++) {
+		int32 id = input.fChannelId + channel;
+		if (id < 0 || id >= MAX_CHANNELS)
+			continue;
+		bool mix = fed[id];
+		fed[id] = true;
+
+		size_t stride = _PlaybackStride(input.fBufferCycle, id);
+		char* dst = _PlaybackBuffer(input.fBufferCycle, id);
+
+		if (input.fRing == NULL) {
+			// nothing to play: silence, unless another input played here
+			if (mix)
+				continue;
+			for (uint32 i = 0; i < bufferFrames; i++) {
+				memset(dst, silence, sampleSize);
+				dst += stride;
+			}
+			continue;
+		}
+
+		uint64 mask = input.fRingFrames - 1;
+		for (uint32 done = 0; done < bufferFrames;) {
+			uint32 index = (uint32)((uint64)(slotFrame + done) & mask);
+			uint32 count = min_c(bufferFrames - done,
+				input.fRingFrames - index);
+			const uint8* sample = input.fRing + index * frameBytes
+				+ channel * sampleSize;
+
+			if (mix) {
+				mix_samples(dst, stride, sample, frameBytes, count, format);
+				dst += count * stride;
+			} else {
+				for (uint32 i = 0; i < count; i++) {
+					memcpy(dst, sample, sampleSize);
+					dst += stride;
+					sample += frameBytes;
+				}
+			}
+			done += count;
+		}
+	}
+
+	if (input.fRing == NULL)
+		return;
+
+	uint64 mask = input.fRingFrames - 1;
 	for (uint32 done = 0; done < bufferFrames;) {
 		uint32 index = (uint32)((uint64)(slotFrame + done) & mask);
 		uint32 count = min_c(bufferFrames - done, input.fRingFrames - index);
-		uint8* ring = input.fRing + index * frameBytes;
-
-		for (uint32 channel = 0; channel < channelCount; channel++) {
-			size_t stride = _PlaybackStride(input.fBufferCycle,
-				input.fChannelId + channel);
-			char* dst = _PlaybackBuffer(input.fBufferCycle,
-				input.fChannelId + channel) + done * stride;
-			const uint8* sample = ring + channel * sampleSize;
-			for (uint32 i = 0; i < count; i++) {
-				memcpy(dst, sample, sampleSize);
-				dst += stride;
-				sample += frameBytes;
-			}
-		}
-		memset(ring, silence, count * frameBytes);
+		memset(input.fRing + index * frameBytes, silence, count * frameBytes);
 		done += count;
 	}
 }
@@ -2499,6 +2967,9 @@ MultiAudioNode::_StartOutputThreadIfNeeded()
 	if (fThread >= 0)
 		return B_OK;
 
+	// The output thread watches for the device itself.
+	_StopPresenceWatch();
+
 	PublishTime(-50, 0, 1.0f);
 
 	fQuitThread = 0;
@@ -2508,7 +2979,68 @@ MultiAudioNode::_StartOutputThreadIfNeeded()
 		return fThread;
 
 	resume_thread(fThread);
+	_StartSender();
 	return B_OK;
+}
+
+
+/*!	Whether anything is connected to us, to a playback jack or a capture
+	output (our own capture to our own playback counts).
+*/
+bool
+MultiAudioNode::_InUse() const
+{
+	if (fActiveOutputs > 0)
+		return true;
+	for (int32 i = 0; i < fInputs.CountItems(); i++) {
+		node_input* input = (node_input*)fInputs.ItemAt(i);
+		if (input->fInput.source != media_source::null)
+			return true;
+	}
+	return false;
+}
+
+
+/*!	A device runs while anything is connected to it, as a JACK or PipeWire
+	driver does: the first connection starts it, whoever made it. Before,
+	only the system mixer started it (when an application began to play
+	through it), so a node connected straight to the device got nothing
+	until then.
+*/
+void
+MultiAudioNode::_RunWhileInUse()
+{
+	if (RunState() == B_STARTED || !_InUse())
+		return;
+	BMediaEventLooper::Start(TimeSource()->Now());
+}
+
+
+/*!	The last connection is gone: stop, as the system mixer used to stop us
+	when its last application stopped playing.
+*/
+void
+MultiAudioNode::_StopWhenUnused()
+{
+	if (RunState() != B_STARTED || _InUse())
+		return;
+	BMediaEventLooper::Stop(0, true);
+}
+
+
+/*!	A Stop while anything is connected is ignored: the system mixer stops its
+	output when no application plays through it, and that silenced every
+	other node playing straight to the device (a DAW) and stopped the clock
+	they run on. We stop when the last connection goes (_StopWhenUnused()).
+*/
+void
+MultiAudioNode::Stop(bigtime_t performanceTime, bool immediate)
+{
+	if (_InUse()) {
+		PRINT(("MultiAudioNode::Stop: in use, keeps running\n"));
+		return;
+	}
+	BMediaEventLooper::Stop(performanceTime, immediate);
 }
 
 
@@ -2523,6 +3055,7 @@ MultiAudioNode::_StopOutputThread()
 
 	wait_for_thread(fThread, NULL);
 	fThread = -1;
+	_StopSender();
 
 	fDevice->ForceStop();
 
@@ -2548,6 +3081,12 @@ MultiAudioNode::_StopOutputThread()
 		_ClearRing(*input);
 	}
 	fPlayFrame = -1;
+
+	// Stopped while the device is unplugged, for instance because
+	// media_server moved the mixer to another output when we reported it
+	// gone: nothing would notice it come back.
+	if (atomic_get(&fDeviceGone) != 0)
+		_StartPresenceWatch();
 
 	return B_OK;
 }
@@ -2577,7 +3116,10 @@ MultiAudioNode::_EnterDeviceGone()
 			_FillWithZeros(*input);
 	}
 
-	_ReportDevicePresence(false);
+	// Once per absence: a restart of the output thread while the device is
+	// away comes through here again.
+	if (atomic_get_and_set(&fDeviceGone, 1) == 0)
+		_ReportDevicePresence(false);
 }
 
 
@@ -2610,7 +3152,67 @@ MultiAudioNode::_LeaveDeviceGone(bigtime_t goneSince)
 	fprintf(stderr, "multi_audio: device %s is back after %d ms\n",
 		fDevice->Path(), (int)((now - goneSince) / 1000));
 
+	atomic_set(&fDeviceGone, 0);
 	_ReportDevicePresence(true);
+}
+
+
+/*!	Watches an unplugged device while the output thread is stopped. */
+void
+MultiAudioNode::_StartPresenceWatch()
+{
+	// A watch that already saw the device come back has ended on its own.
+	_StopPresenceWatch();
+
+	atomic_set(&fQuitPresence, 0);
+	fPresenceThread = spawn_thread(_PresenceThreadEntry,
+		"multi_audio presence", B_LOW_PRIORITY, this);
+	if (fPresenceThread >= 0)
+		resume_thread(fPresenceThread);
+}
+
+
+void
+MultiAudioNode::_StopPresenceWatch()
+{
+	if (fPresenceThread < 0)
+		return;
+
+	atomic_set(&fQuitPresence, 1);
+	wait_for_thread(fPresenceThread, NULL);
+	fPresenceThread = -1;
+}
+
+
+int32
+MultiAudioNode::_PresenceThreadEntry(void* data)
+{
+	return static_cast<MultiAudioNode*>(data)->_PresenceThread();
+}
+
+
+int32
+MultiAudioNode::_PresenceThread()
+{
+	bigtime_t start = system_time();
+	while (atomic_get(&fQuitPresence) == 0) {
+		// 250 ms between probes, in steps short enough that a start of the
+		// output thread does not wait long for this one to go.
+		for (int32 i = 0; i < 5 && atomic_get(&fQuitPresence) == 0; i++)
+			snooze(50000);
+		if (atomic_get(&fQuitPresence) != 0)
+			break;
+
+		if (fDevice->Probe() == B_OK) {
+			fprintf(stderr, "multi_audio: device %s is back after %d ms of "
+				"watching (output stopped)\n", fDevice->Path(),
+				(int)((system_time() - start) / 1000));
+			atomic_set(&fDeviceGone, 0);
+			_ReportDevicePresence(true);
+			break;
+		}
+	}
+	return 0;
 }
 
 
@@ -2638,9 +3240,10 @@ MultiAudioNode::_DiscardQueuedInputs()
 /*!	Tells anyone watching this node (BMediaRoster::StartWatching()) that its
 	device went away or came back. B_NODE_IN_DISTRESS is the only node_error
 	that is not about a failed operation; the "device_present" field says
-	which transition this is. Nothing in the system consumes it yet: it is the
-	hook for a mixer fallback policy and for applications connected to the
-	node directly that would rather pause than play into silence.
+	which transition this is. media_server acts on it
+	(DefaultManager::DevicePresenceChanged()): it moves a default output or
+	input away from an unplugged device and back when it returns.
+	Applications connected to the node directly can watch for it too.
 */
 void
 MultiAudioNode::_ReportDevicePresence(bool present)
@@ -2657,15 +3260,49 @@ MultiAudioNode::_AllocateBuffers(node_output &channel)
 {
 	CALLED();
 
-	// allocate enough buffers to span our downstream latency, plus one
 	size_t size = channel.fOutput.format.u.raw_audio.buffer_size;
-	int32 count = int32(fLatency / BufferDuration() + 1 + 1);
+	int32 count = _RecordBufferCount();
 
 	PRINT(("\tlatency = %" B_PRIdBIGTIME ", buffer duration = %" B_PRIdBIGTIME
 			"\n", fLatency, BufferDuration()));
 	PRINT(("\tcreating group of %" B_PRId32 " buffers, size = %" B_PRIuSIZE
 			"\n", count, size));
+	BAutolock recordLocker(fRecordLock);
 	channel.fBufferGroup = new BBufferGroup(size, count);
+}
+
+
+// How long a consumer may hold recorded buffers before one is lost, at the
+// least. The time the box stalled under load on 2026-11-19 was 55-75 ms.
+static const bigtime_t kMinRecordPoolTime = 200000;
+// The consumer's port takes 64 messages (BMediaNode), shared with its control
+// messages, and every buffer the pool holds can be queued there at once.
+static const int32 kMaxRecordPoolBuffers = 32;
+
+
+/*!	The number of buffers a record output sends from.
+
+	Enough to span the downstream latency plus one, as before, which for a
+	consumer that declares almost none, such as BMediaRecorder, is two
+	buffers. The consumer then has to return each one within a buffer period,
+	and under load an application that writes to disk from its hook does
+	not: there is no free buffer for the next recording, and it is lost.
+	Measured 2026-11-19 on the AudioFire12 under CPU and disk load: 81 buffers
+	lost in 3 minutes, every one for want of a free buffer, none skipped. So
+	the pool covers kMinRecordPoolTime as well.
+*/
+int32
+MultiAudioNode::_RecordBufferCount()
+{
+	bigtime_t duration = BufferDuration();
+	if (duration <= 0)
+		return 2;
+
+	int32 count = int32(fLatency / duration + 1 + 1);
+	int32 minimum = int32((kMinRecordPoolTime + duration - 1) / duration);
+	if (minimum > kMaxRecordPoolBuffers)
+		minimum = kMaxRecordPoolBuffers;
+	return count > minimum ? count : minimum;
 }
 
 
@@ -2716,6 +3353,190 @@ MultiAudioNode::_UpdateTimeSource(multi_buffer_info& info, node_input& input)
 	// hits debugger() in its own team -- often media_addon_server.
 	PublishTime(fTimeComputer.PerformanceTime(), fTimeComputer.RealTime(),
 		1.0f);
+}
+
+
+/*!	Resamples the record buffer of this cycle into \a output's staging ring
+	for the record sender, with its start time. Returns false when the sender
+	cannot take it (not running, no resampler, or a buffer too large for a
+	slot), so the caller sends it itself. A full ring drops the buffer, and
+	counts it. Called from the output thread; takes no Media Kit lock.
+*/
+bool
+MultiAudioNode::_StageRecord(multi_buffer_info& info, node_output& output)
+{
+	size_t size = output.fOutput.format.u.raw_audio.buffer_size;
+	if (fSenderThread < 0 || output.fStage == NULL || output.fResampler == NULL
+		|| size == 0 || size > node_output::kStageSlotSize)
+		return false;
+
+	int32 head = output.fStageHead;
+	if (head - atomic_get(&output.fStageTail) >= node_output::kStageSlots) {
+		output.fStageDrops++;
+		return true;
+	}
+
+	uint8* slot = output.fStage
+		+ (head % node_output::kStageSlots) * node_output::kStageSlotSize;
+	uint32 channelCount = output.fOutput.format.u.raw_audio.channel_count;
+	size_t outputSampleSize = output.fOutput.format.u.raw_audio.format
+		& media_raw_audio_format::B_AUDIO_SIZE_MASK;
+	uint32 bufferSize = fDevice->BufferList().return_record_buffer_size;
+	size_t dstStride = channelCount * outputSampleSize;
+	uint32 channelId = output.fChannelId
+		- fDevice->Description().output_channel_count;
+	for (uint32 channel = 0; channel < channelCount; channel++) {
+		char* src = _RecordBuffer(output.fBufferCycle, channelId + channel);
+		size_t srcStride = _RecordStride(output.fBufferCycle,
+			channelId + channel);
+		output.fResampler->Resample(src, srcStride,
+			(char*)slot + channel * outputSampleSize, dstStride, bufferSize);
+	}
+	output.fStageTime[head % node_output::kStageSlots]
+		= _RecordStartTime(info, output);
+	atomic_set(&output.fStageHead, head + 1);
+	release_sem_etc(fSenderSem, 1, B_DO_NOT_RESCHEDULE);
+	return true;
+}
+
+
+/*!	Sends what the output thread staged, on the record sender thread.
+	Waiting here for the Media Kit's buffer lock delays recording only,
+	never playback.
+*/
+void
+MultiAudioNode::_SendStagedRecords()
+{
+	BAutolock recordLocker(fRecordLock);
+	for (int32 i = 0; i < fOutputs.CountItems(); i++) {
+		node_output* output = (node_output*)fOutputs.ItemAt(i);
+		if (output == NULL)
+			continue;
+		while (atomic_get(&output->fStageHead) - output->fStageTail > 0) {
+			int32 tail = output->fStageTail;
+			int32 slot = tail % node_output::kStageSlots;
+			size_t size = output->fOutput.format.u.raw_audio.buffer_size;
+			BBuffer* buffer = NULL;
+			if (output->fBufferGroup != NULL
+				&& output->fOutput.destination != media_destination::null
+				&& size <= node_output::kStageSlotSize) {
+				buffer = output->fBufferGroup->RequestBuffer(size,
+					BufferDuration());
+			}
+			if (buffer != NULL) {
+				memcpy(buffer->Data(),
+					output->fStage + slot * node_output::kStageSlotSize, size);
+				media_header* header = buffer->Header();
+				header->type = B_MEDIA_RAW_AUDIO;
+				header->size_used = size;
+				header->time_source = TimeSource()->ID();
+				header->start_time = output->fStageTime[slot];
+				status_t err = B_ERROR;
+				if (output->fOutputEnabled) {
+					err = SendBuffer(buffer, output->fOutput.source,
+						output->fOutput.destination);
+				}
+				if (err != B_OK)
+					buffer->Recycle();
+				else {
+					output->fSamplesSent += size
+						/ (output->fOutput.format.u.raw_audio.format
+							& media_raw_audio_format::B_AUDIO_SIZE_MASK);
+				}
+			}
+			atomic_set(&output->fStageTail, tail + 1);
+		}
+	}
+}
+
+
+/*!	Has the record sender recycle a producer's buffer the output thread is
+	done with. BBuffer::Recycle() takes the Media Kit's SharedBufferList lock
+	too: once the record requests were off the output thread, a Recycle()
+	there blocked it for 1.7 s under load (HaikuBox, 2026-11-20). Recycles
+	in place when the sender is not running or its queue is full.
+*/
+void
+MultiAudioNode::_DeferRecycle(BBuffer* buffer)
+{
+	int32 head = fRecycleHead;
+	if (fSenderThread < 0
+		|| head - atomic_get(&fRecycleTail) >= kRecycleSlots) {
+		buffer->Recycle();
+		return;
+	}
+	fRecycleRing[head % kRecycleSlots] = buffer;
+	atomic_set(&fRecycleHead, head + 1);
+	release_sem_etc(fSenderSem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+void
+MultiAudioNode::_RecycleDeferred()
+{
+	while (atomic_get(&fRecycleHead) - fRecycleTail > 0) {
+		fRecycleRing[fRecycleTail % kRecycleSlots]->Recycle();
+		atomic_set(&fRecycleTail, fRecycleTail + 1);
+	}
+}
+
+
+int32
+MultiAudioNode::_SenderThreadEntry(void* data)
+{
+	MultiAudioNode* node = (MultiAudioNode*)data;
+	while (atomic_get(&node->fQuitSender) == 0) {
+		acquire_sem_etc(node->fSenderSem, 1, B_RELATIVE_TIMEOUT, 100000);
+		node->_RecycleDeferred();
+		if (atomic_get(&node->fQuitSender) != 0)
+			break;
+		node->_SendStagedRecords();
+	}
+	node->_RecycleDeferred();
+	return 0;
+}
+
+
+void
+MultiAudioNode::_StartSender()
+{
+	if (fSenderThread >= 0)
+		return;
+	// Whatever a previous run left staged is stale.
+	for (int32 i = 0; i < fOutputs.CountItems(); i++) {
+		node_output* output = (node_output*)fOutputs.ItemAt(i);
+		if (output != NULL)
+			output->fStageTail = output->fStageHead;
+	}
+	fSenderSem = create_sem(0, "multi_audio record sender");
+	if (fSenderSem < 0)
+		return;
+	atomic_set(&fQuitSender, 0);
+	thread_id thread = spawn_thread(_SenderThreadEntry,
+		"multi_audio record sender", B_URGENT_PRIORITY, this);
+	if (thread < 0) {
+		delete_sem(fSenderSem);
+		fSenderSem = -1;
+		return;
+	}
+	resume_thread(thread);
+	fSenderThread = thread;
+}
+
+
+void
+MultiAudioNode::_StopSender()
+{
+	if (fSenderThread < 0)
+		return;
+	thread_id thread = fSenderThread;
+	fSenderThread = -1;
+	atomic_set(&fQuitSender, 1);
+	release_sem(fSenderSem);
+	status_t status;
+	wait_for_thread(thread, &status);
+	delete_sem(fSenderSem);
+	fSenderSem = -1;
 }
 
 
@@ -2860,6 +3681,18 @@ MultiAudioNode::GetConfigurationFor(BMessage* message)
 		if (err == B_OK && size > 0) {
 			message->AddInt32("parameterID", parameter->ID());
 			message->AddData("parameterData", B_RAW_TYPE, buffer, size, false);
+			continue;
+		}
+
+		// The device cannot tell (it is unplugged, say): keep the value last
+		// set, so that the user's setting survives until it is back.
+		const void* remembered;
+		ssize_t rememberedSize;
+		if (_RememberedValue(parameter->ID(), &remembered, &rememberedSize)
+			&& (size_t)rememberedSize == _MixValueSize(parameter)) {
+			message->AddInt32("parameterID", parameter->ID());
+			message->AddData("parameterData", B_RAW_TYPE, remembered,
+				rememberedSize, false);
 		} else {
 			PRINT(("parameter err: %s\n", strerror(err)));
 		}
@@ -2868,6 +3701,78 @@ MultiAudioNode::GetConfigurationFor(BMessage* message)
 	free(buffer);
 	PRINT_OBJECT(*message);
 	return B_OK;
+}
+
+
+/*!	Returns the size of the value of \a parameter if it is a mix control,
+	that is, one that SetParameterValue() hands to the driver; 0 otherwise.
+*/
+size_t
+MultiAudioNode::_MixValueSize(BParameter* parameter) const
+{
+	if (parameter->Type() == BParameter::B_CONTINUOUS_PARAMETER)
+		return parameter->CountChannels() == 2 ? 2 * sizeof(float) : sizeof(float);
+	if (parameter->Type() == BParameter::B_DISCRETE_PARAMETER)
+		return sizeof(int32);
+	return 0;
+}
+
+
+//!	Records \a value as the current one for parameter \a id in fConfig.
+void
+MultiAudioNode::_RememberValue(int32 id, const void* value, size_t size)
+{
+	int32 storedID;
+	for (int32 index = 0;
+			fConfig.FindInt32("parameterID", index, &storedID) == B_OK;
+			index++) {
+		if (storedID != id)
+			continue;
+
+		// Applying the configuration in the constructor passes values that
+		// live in fConfig itself; replacing those with themselves would read
+		// from the storage being replaced.
+		const void* stored;
+		ssize_t storedSize;
+		if (fConfig.FindData("parameterData", B_RAW_TYPE, index, &stored,
+				&storedSize) == B_OK
+			&& (size_t)storedSize == size && memcmp(stored, value, size) == 0) {
+			return;
+		}
+
+		fConfig.ReplaceData("parameterData", B_RAW_TYPE, index, value, size);
+		return;
+	}
+
+	// Keep "parameterID" and "parameterData" paired index by index.
+	if (fConfig.AddInt32("parameterID", id) != B_OK)
+		return;
+	if (fConfig.AddData("parameterData", B_RAW_TYPE, value, size, false)
+			!= B_OK) {
+		type_code type;
+		int32 count;
+		if (fConfig.GetInfo("parameterID", &type, &count) == B_OK)
+			fConfig.RemoveData("parameterID", count - 1);
+	}
+}
+
+
+//!	Finds the value fConfig holds for parameter \a id.
+bool
+MultiAudioNode::_RememberedValue(int32 id, const void** _value,
+	ssize_t* _size) const
+{
+	int32 storedID;
+	for (int32 index = 0;
+			fConfig.FindInt32("parameterID", index, &storedID) == B_OK;
+			index++) {
+		if (storedID == id) {
+			return fConfig.FindData("parameterData", B_RAW_TYPE, index, _value,
+				_size) == B_OK;
+		}
+	}
+
+	return false;
 }
 
 
@@ -2925,6 +3830,251 @@ MultiAudioNode::_FindInput(int32 destinationId)
 }
 
 
+void
+MultiAudioNode::_AddPort(channel_port* ports, int32 capacity, int32& count,
+	int32 channelId, int32 channelCount, const char* name)
+{
+	if (count >= capacity)
+		return;
+
+	channel_port& port = ports[count++];
+	port.channelId = channelId;
+	port.channelCount = channelCount;
+	strlcpy(port.name, name, sizeof(port.name));
+}
+
+
+/*!	A new jack of input port \a portIndex, not yet in fInputs. Its buffers
+	carry the port's channels only (see playback_buffer_bytes()).
+*/
+node_input*
+MultiAudioNode::_AddInput(int32 portIndex, int32 id)
+{
+	const channel_port& port = fInputPorts[portIndex];
+
+	media_input input;
+	input.format = fOutputPreferredFormat;
+	input.destination.port = ControlPort();
+	input.destination.id = id;
+	input.node = Node();
+	strlcpy(input.name, port.name, sizeof(input.name));
+
+	node_input* jack = new(std::nothrow) node_input(input,
+		fOutputPreferredFormat);
+	if (jack == NULL)
+		return NULL;
+
+	jack->fChannelId = port.channelId;
+	jack->fPort = portIndex;
+	jack->fPreferredFormat.u.raw_audio.channel_count = port.channelCount;
+	jack->fPreferredFormat.u.raw_audio.buffer_size = playback_buffer_bytes(
+		fDevice->BufferList().return_playback_buffer_size,
+		jack->fPreferredFormat);
+	jack->fFormat = jack->fPreferredFormat;
+	jack->fInput.format = jack->fPreferredFormat;
+	jack->fInput.format.u.raw_audio.format
+		= media_raw_audio_format::wildcard.format;
+
+	jack->fResampler = new(std::nothrow) Resampler(
+		jack->fPreferredFormat.AudioFormat(),
+		fOutputPreferredFormat.AudioFormat());
+	if (jack->fResampler == NULL) {
+		delete jack;
+		return NULL;
+	}
+	return jack;
+}
+
+
+/*!	A new jack of output port \a portIndex, not yet in fOutputs. */
+node_output*
+MultiAudioNode::_AddOutput(int32 portIndex, int32 id)
+{
+	const channel_port& port = fOutputPorts[portIndex];
+
+	media_output output;
+	output.format = fInputPreferredFormat;
+	output.destination = media_destination::null;
+	output.source.port = ControlPort();
+	output.source.id = id;
+	output.node = Node();
+	strlcpy(output.name, port.name, sizeof(output.name));
+
+	node_output* jack = new(std::nothrow) node_output(output,
+		fInputPreferredFormat);
+	if (jack == NULL)
+		return NULL;
+
+	jack->fChannelId = port.channelId;
+	jack->fPort = portIndex;
+	jack->fPreferredFormat.u.raw_audio.channel_count = port.channelCount;
+	jack->fPreferredFormat.u.raw_audio.buffer_size = record_buffer_bytes(
+		fDevice->BufferList().return_record_buffer_size,
+		jack->fPreferredFormat);
+	jack->fOutput.format = jack->fPreferredFormat;
+
+	jack->fResampler = new(std::nothrow) Resampler(
+		fInputPreferredFormat.AudioFormat(),
+		jack->fPreferredFormat.AudioFormat());
+	if (jack->fResampler == NULL) {
+		delete jack;
+		return NULL;
+	}
+	return jack;
+}
+
+
+/*!	A Media Kit input takes one connection. So that an input port takes any
+	number, it keeps exactly one free jack: one is added when its last free
+	jack is connected, and the extra ones go again when connections end. The
+	port's first jack is never removed, its id is fixed. All the jacks of a
+	port play into the same channels; _PlayFromRing() adds them up.
+
+	Called from the control thread, which is the only one that changes the
+	jack lists; the buffer lock keeps the output thread out meanwhile.
+*/
+void
+MultiAudioNode::_KeepOneFreeInput(int32 port)
+{
+	BAutolock locker(fBufferLock);
+
+	int32 freeJacks = 0;
+	int32 last = -1;
+	for (int32 i = 0; node_input* input = (node_input*)fInputs.ItemAt(i);
+			i++) {
+		if (input->fPort != port)
+			continue;
+		last = i;
+		if (input->fInput.source == media_source::null)
+			freeJacks++;
+	}
+	if (last < 0)
+		return;
+
+	if (freeJacks == 0) {
+		node_input* input = _AddInput(port, fNextInputId);
+		if (input == NULL || !fInputs.AddItem(input, last + 1)) {
+			fprintf(stderr, "multi_audio: no memory for another %s jack\n",
+				fInputPorts[port].name);
+			delete input;
+			return;
+		}
+		fNextInputId++;
+		return;
+	}
+
+	for (int32 i = fInputs.CountItems() - 1; i >= 0 && freeJacks > 1; i--) {
+		node_input* input = (node_input*)fInputs.ItemAt(i);
+		if (input->fPort != port || input->fInput.destination.id == port
+			|| input->fInput.source != media_source::null)
+			continue;
+
+		fInputs.RemoveItem(i);
+		// Buffers that arrived before its connection ended are still queued:
+		// the output thread only empties the queues of connected jacks.
+		int32 queueHead = atomic_get(&input->fQueueHead);
+		int32 queueTail = atomic_get(&input->fQueueTail);
+		for (; queueTail - queueHead > 0; queueHead++) {
+			BBuffer* queued = input->fQueue[queueHead % kInputQueueDepth];
+			if (queued != NULL)
+				queued->Recycle();
+		}
+		delete input;
+		freeJacks--;
+	}
+}
+
+
+/*!	The same for an output port: every jack of it sends the same channels,
+	each to its own consumer.
+*/
+void
+MultiAudioNode::_KeepOneFreeOutput(int32 port)
+{
+	BAutolock locker(fBufferLock);
+
+	int32 freeJacks = 0;
+	int32 last = -1;
+	for (int32 i = 0; node_output* output = (node_output*)fOutputs.ItemAt(i);
+			i++) {
+		if (output->fPort != port)
+			continue;
+		last = i;
+		if (output->fOutput.destination == media_destination::null)
+			freeJacks++;
+	}
+	if (last < 0)
+		return;
+
+	if (freeJacks == 0) {
+		node_output* output = _AddOutput(port, fNextOutputId);
+		if (output == NULL || !fOutputs.AddItem(output, last + 1)) {
+			fprintf(stderr, "multi_audio: no memory for another %s jack\n",
+				fOutputPorts[port].name);
+			delete output;
+			return;
+		}
+		fNextOutputId++;
+		return;
+	}
+
+	for (int32 i = fOutputs.CountItems() - 1; i >= 0 && freeJacks > 1;
+			i--) {
+		node_output* output = (node_output*)fOutputs.ItemAt(i);
+		if (output->fPort != port || output->fOutput.source.id == port
+			|| output->fOutput.destination != media_destination::null)
+			continue;
+
+		fOutputs.RemoveItem(i);
+		BAutolock recordLocker(fRecordLock);
+		delete output->fBufferGroup;
+		delete output;
+		freeJacks--;
+	}
+}
+
+
+/*!	Whether a connected input other than \a except plays into \a channel. */
+bool
+MultiAudioNode::_ChannelFed(int32 channel, const node_input* except)
+{
+	for (int32 i = 0; node_input* input = (node_input*)fInputs.ItemAt(i);
+			i++) {
+		if (input == except || input->fInput.source == media_source::null)
+			continue;
+		if (channel >= input->fChannelId && channel < input->fChannelId
+				+ (int32)input->fFormat.u.raw_audio.channel_count)
+			return true;
+	}
+	return false;
+}
+
+
+/*!	Silences \a channel in every playback buffer. Called with fBufferLock
+	held, for a channel nothing plays into any more: the output thread only
+	writes the channels of connected inputs.
+*/
+void
+MultiAudioNode::_SilenceChannel(int32 channel)
+{
+	const multi_buffer_list& list = fDevice->BufferList();
+	uint32 format = fOutputPreferredFormat.u.raw_audio.format;
+	size_t sampleSize = format & media_raw_audio_format::B_AUDIO_SIZE_MASK;
+	uint8 silence = silence_byte(format);
+
+	for (int32 cycle = 0; cycle < list.return_playback_buffers; cycle++) {
+		char* dst = _PlaybackBuffer(cycle, channel);
+		if (dst == NULL)
+			continue;
+		size_t stride = _PlaybackStride(cycle, channel);
+		for (uint32 i = 0; i < list.return_playback_buffer_size; i++) {
+			memset(dst, silence, sampleSize);
+			dst += stride;
+		}
+	}
+}
+
+
 /*static*/ status_t
 MultiAudioNode::_OutputThreadEntry(void* data)
 {
@@ -2965,17 +4115,17 @@ MultiAudioNode::_SetNodeInputFrameRate(float frameRate)
 
 	for (int32 i = 0; node_input* channel = (node_input*)fInputs.ItemAt(i);
 			i++) {
+		size_t size = playback_buffer_bytes(
+			fDevice->BufferList().return_playback_buffer_size,
+			channel->fPreferredFormat);
 		channel->fPreferredFormat.u.raw_audio.frame_rate = frameRate;
-		channel->fPreferredFormat.u.raw_audio.buffer_size
-			= fOutputPreferredFormat.u.raw_audio.buffer_size;
+		channel->fPreferredFormat.u.raw_audio.buffer_size = size;
 
 		channel->fFormat.u.raw_audio.frame_rate = frameRate;
-		channel->fFormat.u.raw_audio.buffer_size
-			= fOutputPreferredFormat.u.raw_audio.buffer_size;
+		channel->fFormat.u.raw_audio.buffer_size = size;
 
 		channel->fInput.format.u.raw_audio.frame_rate = frameRate;
-		channel->fInput.format.u.raw_audio.buffer_size
-			= fOutputPreferredFormat.u.raw_audio.buffer_size;
+		channel->fInput.format.u.raw_audio.buffer_size = size;
 
 		// ring positions are frames at the old rate
 		_AllocateRing(*channel);
@@ -3080,7 +4230,8 @@ MultiAudioNode::_SetNodeBufferFrames(uint32 frames)
 
 		for (int32 i = 0; node_input* channel = (node_input*)fInputs.ItemAt(i);
 				i++) {
-			size_t size = fOutputPreferredFormat.u.raw_audio.buffer_size;
+			size_t size = playback_buffer_bytes(
+				list.return_playback_buffer_size, channel->fPreferredFormat);
 			channel->fPreferredFormat.u.raw_audio.buffer_size = size;
 			channel->fFormat.u.raw_audio.buffer_size = size;
 			channel->fInput.format.u.raw_audio.buffer_size = size;
@@ -3120,10 +4271,16 @@ MultiAudioNode::_SetNodeBufferFrames(uint32 frames)
 					/ ((raw.format & media_raw_audio_format::B_AUDIO_SIZE_MASK)
 						* raw.channel_count)
 					/ ((int32)(raw.frame_rate / 100))));
+				BAutolock recordLocker(fRecordLock);
 				delete channel->fBufferGroup;
 				channel->fBufferGroup = NULL;
 				_AllocateBuffers(*channel);
 			}
+
+			// Our own playback took the new length above; asking our own
+			// port from here would wait for ourselves.
+			if (channel->fOutput.destination.port == ControlPort())
+				continue;
 
 			media_format format = channel->fOutput.format;
 			error = ChangeFormat(channel->fOutput.source,

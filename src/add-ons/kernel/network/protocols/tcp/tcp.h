@@ -295,6 +295,8 @@ enum tcp_segment_action {
 	IMMEDIATE_ACKNOWLEDGE	= (1 << 3),
 	SEND_QUEUED				= (1 << 4),
 	DELETED_ENDPOINT		= (1 << 5),
+	REDISPATCH				= (1 << 6),
+		// the endpoint retired, look up the segment's endpoint again
 };
 
 

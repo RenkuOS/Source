@@ -19,6 +19,7 @@
 #include <new>
 #include <stdio.h>
 
+#include <Autolock.h>
 #include <Debug.h>
 
 #include <DirectWindow.h>
@@ -28,16 +29,20 @@
 #include <WindowPrivate.h>
 
 #include "ClickTarget.h"
+#include "Compositor.h"
 #include "Decorator.h"
 #include "DecorManager.h"
+#include "DefaultDecorator.h"
 #include "Desktop.h"
 #include "DrawingEngine.h"
 #include "HWInterface.h"
 #include "MessagePrivate.h"
 #include "PortLink.h"
+#include "RoundedDecorator.h"
 #include "ServerApp.h"
 #include "ServerWindow.h"
 #include "WindowBehaviour.h"
+#include "WindowBuffer.h"
 #include "Workspace.h"
 #include "WorkspacesView.h"
 
@@ -54,6 +59,17 @@
 // IMPORTANT: nested LockSingleWindow()s are not supported (by MultiLocker)
 
 using std::nothrow;
+
+// How long the compositor keeps what the screen showed while a client redraws
+// part of its window. A client that takes longer is shown as it draws.
+static const bigtime_t kMaxUpdatingTime = 100000;
+
+// fDeferredUpdate
+enum {
+	kNoUpdateDeferred = 0,
+	kUpdateWaiting,
+	kUpdateDue
+};
 
 // if the background clearing is delayed until
 // the client draws the view, we have less flickering
@@ -119,7 +135,18 @@ Window::Window(const BRect& frame, const char *name,
 	fMinHeight(1),
 	fMaxHeight(32768),
 
-	fWorkspacesViewCount(0)
+	fWorkspacesViewCount(0),
+
+	fBufferReady(false),
+	fBufferLost(false),
+	fBufferKept(false),
+	fHasRoundedCorners(false),
+	fCompositeAlpha(255),
+	fDecoratorGeneration(0),
+	fUpdatingLock("window updating"),
+	fUpdatingSince(0),
+	fDeferredUpdate(kNoUpdateDeferred),
+	fUpdateFrame(0)
 {
 	_InitWindowStack();
 
@@ -176,6 +203,12 @@ Window::~Window()
 	DetachFromWindowStack(false);
 
 	gDecorManager.CleanupForWindow(this);
+
+	if (Compositor* compositor = fDesktop->GetCompositor())
+		compositor->ForgetWobble(this);
+
+	if (fBufferInterface.IsSet())
+		fDrawingEngine->SetHWInterface(NULL);
 }
 
 
@@ -197,11 +230,245 @@ Window::SetClipping(BRegion* stillAvailableOnScreen)
 
 	// start from full region (as if the window was fully visible)
 	GetFullRegion(&fVisibleRegion);
+
+	if (fBufferInterface.IsSet()) {
+		if (fBufferKept) {
+			// Shown again: the kept picture is old, so the window is redrawn
+			// before it is shown, as with a new buffer.
+			fBufferKept = false;
+			fBufferReady = false;
+		}
+
+		BRect previousBounds = fShape.Bounds();
+		bool wasReady = fBufferReady;
+
+		fCompositeRegion = fVisibleRegion;
+
+		// A window with direct access draws to its buffer itself, in screen
+		// coordinates, so its buffer is laid out like the screen. That is the
+		// drawing buffer, which is turned when the screen is rotated.
+		int32 screenWidth = 0;
+		int32 screenHeight = 0;
+		if (ServerWindow()->HasDirectFrameBufferAccess()) {
+			RenderingBuffer* screen
+				= fDesktop->HWInterface()->DrawingBuffer();
+			screenWidth = screen->Width();
+			screenHeight = screen->Height();
+		}
+		const WindowBuffer& buffer = fBufferInterface->Buffer();
+		bool relaidOut = buffer.ScreenWidth() != screenWidth
+			|| buffer.ScreenHeight() != screenHeight;
+		if (relaidOut) {
+			// As in ReleaseBuffer(), the Painter has to let go of the memory.
+			fDrawingEngine->SetHWInterface(NULL);
+			fBufferInterface->SetScreenLayout(screenWidth, screenHeight);
+			fDrawingEngine->SetHWInterface(fBufferInterface.Get());
+			fBufferReady = false;
+		}
+
+		BRect frame = fCompositeRegion.Frame();
+		bool hasBuffer = fBufferInterface->SetFrame(frame) == B_OK;
+
+		std::vector< ::Decorator::ShapeRect> shape;
+		bool hasRoundedCorners = false;
+		if (::Decorator* decorator = Decorator()) {
+			DefaultDecorator* standard = dynamic_cast<DefaultDecorator*>(decorator);
+			RoundedDecorator* rounded = dynamic_cast<RoundedDecorator*>(decorator);
+			if (standard != NULL && standard->HasRoundedCorners()) {
+				hasRoundedCorners = true;
+				standard->GetRoundedShape(shape);
+			} else if (rounded != NULL && RoundedDecorator::IsActive(fDesktop)) {
+				hasRoundedCorners = true;
+				rounded->GetRoundedShape(shape);
+			} else
+				decorator->GetShape(shape);
+		}
+		if (shape.empty()) {
+			::Decorator::ShapeRect rect = { fFrame, 0, 0, 0, 0 };
+			shape.push_back(rect);
+		}
+		DesktopSettings settings(fDesktop);
+		fShape.SetTo(shape, fCompositeRegion,
+			settings.CompositedShadows()
+				&& fLook != kDesktopWindowLook && fFeel != kDesktopWindowFeel
+				&& fLook != B_NO_BORDER_WINDOW_LOOK
+				&& (fFlags & kWindowScreenFlag) == 0,
+			settings.UIColor(B_PANEL_BACKGROUND_COLOR).IsDark(),
+			settings.UIColor(B_PANEL_TEXT_COLOR));
+
+		fTransparentRegion.MakeEmpty();
+		if (IsTransparent()) {
+			GetContentRegion(&fTransparentRegion);
+			fTransparentRegion.IntersectWith(&fCompositeRegion);
+		}
+
+		// Glass is for windows with a border. A window drawing directly to
+		// its buffer, or taking over the screen, is left as it is.
+		fGlassBorderRegion.MakeEmpty();
+		fGlassContentRegion.MakeEmpty();
+		if (fLook != kDesktopWindowLook && fFeel != kDesktopWindowFeel
+			&& fLook != B_NO_BORDER_WINDOW_LOOK
+			&& (fFlags & kWindowScreenFlag) == 0
+			&& !ServerWindow()->HasDirectFrameBufferAccess()) {
+			GetContentRegion(&fGlassContentRegion);
+			fGlassContentRegion.IntersectWith(&fCompositeRegion);
+			fGlassBorderRegion = fCompositeRegion;
+			fGlassBorderRegion.Exclude(&fGlassContentRegion);
+		}
+
+		// The buffer can't be drawn to above or left of the screen, but other
+		// windows don't matter anymore: the window draws everything else. In
+		// the screen layout, it ends where the screen does.
+		BRegion drawable(BRect(0, 0,
+			screenWidth > 0 ? screenWidth - 1 : 65535,
+			screenHeight > 0 ? screenHeight - 1 : 65535));
+		fVisibleRegion.IntersectWith(&drawable);
+		if (relaidOut)
+			ProcessDirtyRegion(fVisibleRegion);
+
+		if (!hasBuffer) {
+			// There is no memory for the window's buffer: nothing can draw
+			// to it, and it isn't shown, until a later change gets it some.
+			fVisibleRegion.MakeEmpty();
+			fBufferReady = false;
+			fBufferLost = true;
+
+			// What is behind the window is shown where it was.
+			if (wasReady)
+				fBufferInterface->InvalidateRegion(BRegion(previousBounds));
+		}
+
+		fVisibleContentRegionValid = false;
+		fEffectiveDrawingRegionValid = false;
+
+		// If the decorator has grown or shrunk at the left top corner, the
+		// contents of the buffer are in the wrong place.
+		BPoint offset = frame.LeftTop() - fFrame.LeftTop();
+		if (offset != fBufferOffset) {
+			fBufferOffset = offset;
+			if (fBufferReady)
+				ProcessDirtyRegion(fVisibleRegion);
+		}
+
+		// A new buffer after a lost one starts out empty.
+		if (hasBuffer && fBufferLost) {
+			fBufferLost = false;
+			ProcessDirtyRegion(fVisibleRegion);
+		}
+
+		// The decorator draws its border differently around a rounded corner.
+		if (hasRoundedCorners != fHasRoundedCorners) {
+			fHasRoundedCorners = hasRoundedCorners;
+			if (fBufferReady) {
+				BRegion border;
+				GetBorderRegion(&border);
+				ProcessDirtyRegion(border);
+			}
+		}
+		return;
+	}
+
 	// clip to region still available on screen
 	fVisibleRegion.IntersectWith(stillAvailableOnScreen);
 
 	fVisibleContentRegionValid = false;
 	fEffectiveDrawingRegionValid = false;
+}
+
+
+bool
+Window::ShapeContains(const BPoint& where) const
+{
+	if (!fBufferInterface.IsSet())
+		return true;
+	if (!fShape.Contains(where))
+		return false;
+
+	// What the window hasn't drawn at all can't be clicked.
+	if (fTransparentRegion.Contains(where) && fBufferReady) {
+		const WindowBuffer& buffer = fBufferInterface->Buffer();
+		int32 x = (int32)where.x;
+		int32 y = (int32)where.y;
+		if (buffer.InitCheck() == B_OK && x >= 0 && y >= 0
+			&& buffer.Frame().Contains(BPoint(x, y))) {
+			return buffer.PixelAt(x, y)[3] != 0;
+		}
+	}
+	return true;
+}
+
+
+/*!	The window lock must be held for writing.
+*/
+void
+Window::ReleaseBuffer(bool keepContents)
+{
+	if (!fBufferInterface.IsSet())
+		return;
+
+	if (keepContents && fBufferReady)
+		fBufferKept = true;
+	else {
+		// The Painter has to let go of the memory.
+		fDrawingEngine->SetHWInterface(NULL);
+		fBufferInterface->ReleaseBuffer();
+		fDrawingEngine->SetHWInterface(fBufferInterface.Get());
+
+		fBufferReady = false;
+		fBufferKept = false;
+	}
+
+	// Nothing can draw to the window until its clipping is rebuilt when it is
+	// shown.
+	fVisibleRegion.MakeEmpty();
+	fVisibleContentRegionValid = false;
+	fEffectiveDrawingRegionValid = false;
+}
+
+
+void
+Window::SetCompositeAlpha(uint8 alpha)
+{
+	if (alpha == fCompositeAlpha)
+		return;
+
+	fCompositeAlpha = alpha;
+
+	Compositor* compositor = fDesktop->GetCompositor();
+	if (compositor != NULL)
+		compositor->Composite(BRegion(fShape.Bounds()));
+}
+
+
+void
+Window::GetUpdatingRegion(BRegion* region)
+{
+	BAutolock _(fUpdatingLock);
+	if (fUpdatingRegion.CountRects() == 0
+		|| system_time() - fUpdatingSince > kMaxUpdatingTime) {
+		region->MakeEmpty();
+	} else
+		*region = fUpdatingRegion;
+}
+
+
+void
+Window::FramePresented(uint32 frame)
+{
+	if (atomic_get(&fDeferredUpdate) == kUpdateWaiting
+		&& (int32)(frame - fUpdateFrame) >= 0
+		&& atomic_test_and_set(&fDeferredUpdate, kUpdateDue, kUpdateWaiting)
+			== kUpdateWaiting) {
+		ServerWindow()->RequestRedraw();
+	}
+}
+
+
+void
+Window::SetBufferInterface(WindowBufferHWInterface* interface)
+{
+	fBufferInterface.SetTo(interface);
+	interface->SetWindow(this);
 }
 
 
@@ -298,6 +565,13 @@ Window::MoveBy(int32 x, int32 y, bool moveStack)
 		fCurrentUpdateSession->MoveBy(x, y);
 	if (fPendingUpdateSession->IsUsed())
 		fPendingUpdateSession->MoveBy(x, y);
+
+	// What the screen showed is somewhere else now: nothing can be kept.
+	if (fBufferInterface.IsSet()) {
+		BAutolock _(fUpdatingLock);
+		fUpdatingRegion.MakeEmpty();
+		fExposedRegion.MakeEmpty();
+	}
 
 	fEffectiveDrawingRegionValid = false;
 
@@ -630,6 +904,7 @@ Window::ReloadDecor()
 	if (stack->WindowAt(0) != this)
 		return true;
 
+	fDecoratorGeneration = gDecorManager.Generation();
 	if (fLook != B_NO_BORDER_WINDOW_LOOK) {
 		// we need a new decorator
 		decorator = gDecorManager.AllocateDecorator(this);
@@ -662,6 +937,9 @@ Window::ReloadDecor()
 		decorator->SetSettings(settings);
 
 	stack->SetDecorator(decorator);
+	// It must draw to the buffer that is shown when compositing.
+	if (fBufferInterface.IsSet())
+		decorator->SetDrawingEngine(stack->TopLayerWindow()->GetDrawingEngine());
 
 	fWindowBehaviour.SetTo(windowBehaviour);
 
@@ -774,6 +1052,11 @@ Window::ProcessDirtyRegion(const BRegion& dirtyRegion, const BRegion& exposeRegi
 void
 Window::RedrawDirtyRegion()
 {
+	if (atomic_test_and_set(&fDeferredUpdate, kNoUpdateDeferred, kUpdateDue)
+			== kUpdateDue) {
+		_SendUpdateMessage();
+	}
+
 	if (TopLayerStackWindow() != this) {
 		fDirtyRegion.MakeEmpty();
 		fExposeRegion.MakeEmpty();
@@ -793,6 +1076,14 @@ Window::RedrawDirtyRegion()
 
 		fRegionPool.Recycle(dirtyContentRegion);
 		fRegionPool.Recycle(exposeContentRegion);
+
+		if (fBufferInterface.IsSet() && !fBufferReady
+			&& fBufferInterface->Buffer().InitCheck() == B_OK) {
+			fBufferReady = true;
+			// including the shadow
+			BRegion bounds(fShape.Bounds());
+			fBufferInterface->InvalidateRegion(bounds);
+		}
 	}
 
 	// reset the dirty region, since
@@ -974,6 +1265,13 @@ Window::MouseDown(BMessage* message, BPoint where,
 }
 
 
+bool
+Window::BeginDrag(BPoint where)
+{
+	return fWindowBehaviour.IsSet() && fWindowBehaviour->BeginDrag(where);
+}
+
+
 void
 Window::MouseUp(BMessage* message, BPoint where, int32* _viewToken)
 {
@@ -1094,7 +1392,12 @@ Window::SetFocus(bool focus)
 		dirty = fRegionPool.GetRegion(decorator->GetFootprint());
 	if (dirty) {
 		dirty->IntersectWith(&fVisibleRegion);
-		fDesktop->MarkDirty(*dirty);
+		if (fBufferInterface.IsSet()) {
+			// Nothing has changed for any other window, but a stack's
+			// decorator is drawn by its top window.
+			TopLayerStackWindow()->ProcessDirtyRegion(*dirty);
+		} else
+			fDesktop->MarkDirty(*dirty);
 		fRegionPool.Recycle(dirty);
 	}
 
@@ -1313,6 +1616,7 @@ Window::SetLook(window_look look, BRegion* updateRegion)
 	::Decorator* decorator = Decorator();
 	if (decorator == NULL && look != B_NO_BORDER_WINDOW_LOOK) {
 		// we need a new decorator
+		fDecoratorGeneration = gDecorManager.Generation();
 		decorator = gDecorManager.AllocateDecorator(this);
 		fCurrentStack->SetDecorator(decorator);
 		if (IsFocus())
@@ -1363,6 +1667,14 @@ Window::SetFeel(window_feel feel)
 void
 Window::SetFlags(uint32 flags, BRegion* updateRegion)
 {
+	// Turning transparency on or off changes how the whole window is drawn.
+	if (((fFlags ^ flags) & B_TRANSPARENT_WINDOW) != 0
+		&& fBufferInterface.IsSet() && updateRegion != NULL) {
+		BRegion full;
+		GetFullRegion(&full);
+		updateRegion->Include(&full);
+	}
+
 	fOriginalFlags = flags;
 	fFlags = flags & ValidWindowFlags(fFeel);
 	if (!IsNormal())
@@ -1732,6 +2044,7 @@ Window::ValidWindowFlags()
 		| B_SAME_POSITION_IN_ALL_WORKSPACES
 		| B_AUTO_UPDATE_SIZE_LIMITS
 		| B_CLOSE_ON_ESCAPE
+		| B_TRANSPARENT_WINDOW
 		| B_NO_SERVER_SIDE_WINDOW_MODIFIERS
 		| kWindowScreenFlag
 		| kAcceptKeyboardFocusFlag;
@@ -1783,6 +2096,11 @@ Window::_TriggerContentRedraw(BRegion& dirty, const BRegion& expose)
 	_TransferToUpdateSession(&dirty);
 
 	if (expose.CountRects() > 0) {
+		if (fBufferInterface.IsSet()) {
+			BAutolock _(fUpdatingLock);
+			fExposedRegion.Include(&expose);
+		}
+
 		// draw exposed region background right now to avoid stamping artifacts
 		if (fDrawingEngine->LockParallelAccess()) {
 			bool copyToFrontEnabled = fDrawingEngine->CopyToFrontEnabled();
@@ -1962,6 +2280,22 @@ Window::BeginUpdate(BPrivate::PortLink& link)
 	// suppress back to front buffer copies in the drawing engine
 	fDrawingEngine->SetCopyToFrontEnabled(false);
 
+	// The background is drawn below, and the client draws on top of it. The
+	// compositor may draw the window in the meantime for other reasons, and
+	// would show the background alone: until the client is done, it keeps
+	// what was there, except where the background is new.
+	// A frame being drawn right now has to finish first.
+	Compositor* compositor = fBufferInterface.IsSet()
+		? fDesktop->GetCompositor() : NULL;
+	if (compositor != NULL && compositor->Lock()) {
+		BAutolock _(fUpdatingLock);
+		fUpdatingRegion = *dirty;
+		fUpdatingRegion.Exclude(&fExposedRegion);
+		fExposedRegion.MakeEmpty();
+		fUpdatingSince = system_time();
+		compositor->Unlock();
+	}
+
 	if (fDrawingEngine->LockParallelAccess()) {
 		fTopView->Draw(GetDrawingEngine(), dirty, &fContentRegion, true);
 
@@ -1977,7 +2311,14 @@ Window::EndUpdate()
 {
 	// NOTE: see comment in _BeginUpdate()
 
+	bool ended = fInUpdate;
+	BRegion shown;
 	if (fInUpdate) {
+		if (fBufferInterface.IsSet()) {
+			BAutolock _(fUpdatingLock);
+			fUpdatingRegion.MakeEmpty();
+		}
+
 		// re-enable copy to front
 		fDrawingEngine->SetCopyToFrontEnabled(true);
 
@@ -1988,6 +2329,7 @@ Window::EndUpdate()
 			dirty->IntersectWith(&VisibleContentRegion());
 
 			fDrawingEngine->CopyToFront(*dirty);
+			shown = *dirty;
 			fRegionPool.Recycle(dirty);
 		}
 
@@ -1996,9 +2338,24 @@ Window::EndUpdate()
 		fInUpdate = false;
 		fEffectiveDrawingRegionValid = false;
 	}
+	Compositor* compositor = fBufferInterface.IsSet()
+		? fDesktop->GetCompositor() : NULL;
 	if (fPendingUpdateSession->IsUsed()) {
-		// send this to client
-		_SendUpdateMessage();
+		if (ended && compositor != NULL && shown.CountRects() > 0) {
+			// The next update starts by clearing the window again: what was
+			// just drawn has to reach the screen first, or a window that
+			// draws all the time would never be seen.
+			fUpdateFrame = compositor->NextFrame();
+			atomic_set(&fDeferredUpdate, kUpdateWaiting);
+			// CopyToFront() has woken the compositor already, and the frame
+			// that shows what was drawn may have been presented before the
+			// update was waiting for it. This damage is only taken by a frame
+			// that starts from now on, which is at least fUpdateFrame.
+			compositor->Composite(shown);
+		} else {
+			// send this to client
+			_SendUpdateMessage();
+		}
 	} else {
 		fUpdateRequested = false;
 	}
@@ -2204,6 +2561,12 @@ Window::AddWindowToStack(Window* window)
 	}
 
 	window->SetLook(window->Look(), &dirty);
+	// Every window has its own buffer when compositing: the decorator must
+	// draw to the one that is shown.
+	if (fBufferInterface.IsSet() && decorator != NULL) {
+		decorator->SetDrawingEngine(
+			TopLayerStackWindow()->GetDrawingEngine());
+	}
 	fDesktop->RebuildAndRedrawAfterWindowChange(TopLayerStackWindow(), dirty);
 	window->SetFocus(window->IsFocus());
 	return true;
@@ -2250,10 +2613,21 @@ Window::MoveToTopStackLayer()
 	::Decorator* decorator = Decorator();
 	if (decorator == NULL)
 		return false;
+	bool wasOnTop = fCurrentStack->TopLayerWindow() == this;
 	decorator->SetDrawingEngine(GetDrawingEngine());
 	SetLook(Look(), NULL);
 	decorator->SetTopTab(PositionInStack());
-	return fCurrentStack->MoveToTopLayer(this);
+	bool moved = fCurrentStack->MoveToTopLayer(this);
+
+	// Only the top window of a stack draws, so a window that wasn't on top has
+	// an out of date buffer. This is called whenever a window is activated, and
+	// mostly there is nothing to do.
+	if (moved && !wasOnTop && fBufferInterface.IsSet()) {
+		BRegion full;
+		GetFullRegion(&full);
+		ProcessDirtyRegion(full);
+	}
+	return moved;
 }
 
 
@@ -2281,6 +2655,7 @@ Window::_InitWindowStack()
 {
 	fCurrentStack = NULL;
 	::Decorator* decorator = NULL;
+	fDecoratorGeneration = gDecorManager.Generation();
 	if (fLook != B_NO_BORDER_WINDOW_LOOK)
 		decorator = gDecorManager.AllocateDecorator(this);
 

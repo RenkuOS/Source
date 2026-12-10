@@ -76,6 +76,9 @@ struct smbios_structure_header {
 #define SMBIOS	"_SM_"
 #define SMBIOS3	"_SM3_"
 
+// Real structure tables are a few KiB; anything this large is not one.
+static const size_t kMaxStructureTableSize = 512 * 1024;
+
 enum {
 	SMBIOS_TYPE_BIOS 	= 0,
 	SMBIOS_TYPE_SYSTEM,
@@ -98,15 +101,26 @@ struct smbios_system {
 static bool
 smbios_match_vendor_product(const char* vendor, const char* product)
 {
-	if (vendor == NULL && product == NULL)
+	if (vendor == NULL && product == NULL) {
+		// It's not allowed to match neither vendor nor product, you need at least one
 		return false;
+	}
 
-	bool match = true;
-	if (vendor != NULL && sHardwareVendor != NULL)
-		match = strcmp(vendor, sHardwareVendor) == 0;
-	if (match && product != NULL && sHardwareProduct != NULL)
-		match = strcmp(product, sHardwareProduct) == 0;
-	return match;
+	if (vendor != NULL) {
+		if ((sHardwareVendor == NULL) || (strcmp(vendor, sHardwareVendor) != 0)) {
+			// Vendor does not match
+			return false;
+		}
+	}
+
+	if (product != NULL) {
+		if ((sHardwareProduct == NULL) || (strcmp(product, sHardwareProduct) != 0)) {
+			// Product does not match
+			return false;
+		}
+	}
+
+	return true;
 }
 
 
@@ -125,6 +139,47 @@ smbios_get_string(struct smbios_structure_header* table, uint8* tableEnd,
 		return (const char*)addr;
 
 	return NULL;
+}
+
+
+static uint8
+smbios_checksum(const void* data, size_t length)
+{
+	const uint8* bytes = (const uint8*)data;
+	uint8 sum = 0;
+	for (size_t i = 0; i < length; i++)
+		sum += bytes[i];
+	return sum;
+}
+
+
+/*!	Checks a 32-bit "_SM_" entry point found at \a entry, with \a available
+	bytes mapped from there on (DMTF DSP0134, 5.2.1).
+*/
+static bool
+smbios_entry_point_valid(struct smbios* entry, size_t available)
+{
+	// Some SMBIOS 2.1 firmware reports 0x1e instead of 0x1f.
+	if (entry->entry_point_length < 0x1e
+		|| entry->entry_point_length > available
+		|| smbios_checksum(entry, entry->entry_point_length) != 0)
+		return false;
+
+	// The intermediate "_DMI_" entry point has its own checksum over
+	// 15 bytes.
+	return memcmp(entry->dmi_anchor_string, "_DMI_", 5) == 0
+		&& smbios_checksum(entry->dmi_anchor_string, 15) == 0;
+}
+
+
+/*!	Checks a 64-bit "_SM3_" entry point (DMTF DSP0134, 5.2.2). */
+static bool
+smbios3_entry_point_valid(struct smbios3* entry, size_t available)
+{
+	return entry->entry_point_length >= sizeof(struct smbios3)
+		&& entry->entry_point_length <= available
+		&& smbios_checksum(entry, entry->entry_point_length) == 0
+		&& entry->version.major >= 3;
 }
 
 
@@ -156,30 +211,36 @@ smbios_scan()
 	struct smbios3 *smbios3 = NULL;
 	for (addr_t offset = 0; offset <= 0xffe0; offset += 0x10) {
 		void* p = (void*)(smBiosBase + offset);
-		if (memcmp(p, SMBIOS3, 5) == 0) {
+		if (memcmp(p, SMBIOS3, 5) == 0
+			&& smbios3_entry_point_valid((struct smbios3*)p, 0x10000 - offset)) {
 			smbios3 = (struct smbios3 *)p;
 			break;
-		} else if (memcmp(p, SMBIOS, 4) == 0) {
+		} else if (smbios == NULL && memcmp(p, SMBIOS, 4) == 0
+			&& smbios_entry_point_valid((struct smbios*)p, 0x10000 - offset)) {
 			smbios = (struct smbios *)p;
 		}
 	}
 
 	phys_addr_t tablePhysAddr = 0;
 	size_t tablePhysLength = 0;
-	void* table;
+	void* table = NULL;
 	status_t status;
 	uint8* tableEnd;
 
-	if (smbios != NULL) {
-		tablePhysAddr = smbios->structure_table;
-		tablePhysLength = smbios->structure_table_size;
-	} else if (smbios3 != NULL) {
+	if (smbios3 != NULL) {
 		tablePhysAddr = smbios3->structure_table;
 		tablePhysLength = smbios3->structure_table_size;
+	} else if (smbios != NULL) {
+		tablePhysAddr = smbios->structure_table;
+		tablePhysLength = smbios->structure_table_size;
 	}
 
-	if (tablePhysAddr == 0)
+	if (tablePhysAddr == 0 || tablePhysLength == 0
+		|| tablePhysLength > kMaxStructureTableSize) {
+		TRACE("smbios_scan: no usable entry point (table %#" B_PRIxPHYSADDR
+			", size %" B_PRIuSIZE ")\n", tablePhysAddr, tablePhysLength);
 		goto err;
+	}
 
 	table = malloc(tablePhysLength);
 	if (table == NULL)
@@ -222,6 +283,8 @@ smbios_scan()
 	TRACE("smbios_scan found vendor %s product %s\n", sHardwareVendor,
 		sHardwareProduct);
 err:
+	// Only the strings copied above are kept.
+	free(table);
 	delete_area(smbiosArea);
 }
 

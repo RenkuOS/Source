@@ -26,6 +26,7 @@
 #include "displayport.h"
 #include "encoder.h"
 #include "gpu.h"
+#include "hdmi.h"
 #include "pll.h"
 #include "utility.h"
 
@@ -211,6 +212,10 @@ radeon_set_display_mode(display_mode* mode)
 	}
 
 	// *** crtc and encoder prep
+	// From DCE 6 on, the pipe may be power gated; it has to be on to be set
+	// up, as in Linux's atombios_crtc_prepare().
+	if (gInfo->shared_info->dceMajor >= 6)
+		display_crtc_powergate(crtcID, ATOM_DISABLE);
 	encoder_output_lock(true);
 	display_crtc_lock(crtcID, ATOM_ENABLE);
 	radeon_dpms_set(crtcID, B_DPMS_OFF);
@@ -239,6 +244,11 @@ radeon_set_display_mode(display_mode* mode)
 	radeon_dpms_set(crtcID, B_DPMS_ON);
 	display_crtc_lock(crtcID, ATOM_DISABLE);
 	encoder_output_lock(false);
+
+	if (display_get_encoder_mode(connectorIndex) == ATOM_ENCODER_MODE_HDMI) {
+		hdmi_avi_infoframe_program(crtcID, mode);
+		hdmi_registers_dump(crtcID);
+	}
 
 	#ifdef TRACE_MODE
 	// for debugging
@@ -324,6 +334,40 @@ is_mode_supported(display_mode* mode)
 
 	radeon_shared_info &info = *gInfo->shared_info;
 	uint32 pixelClock = mode->timing.pixel_clock;
+
+	// A laptop panel only takes its native timing, and the driver can't
+	// scale smaller modes up to it yet: offer only that.
+	{
+		connector_info* panel = gConnector[gDisplay[crtid]->connectorIndex];
+		const display_mode& native = gDisplay[crtid]->preferredMode;
+		if ((panel->type == VIDEO_CONNECTOR_LVDS
+				|| panel->type == VIDEO_CONNECTOR_EDP)
+			&& native.virtual_width > 0
+			&& (mode->timing.h_display != native.timing.h_display
+				|| mode->timing.v_display != native.timing.v_display)) {
+			TRACE("%s: rejecting %" B_PRIu32 "x%" B_PRIu32 ", not the "
+				"panel's native %" B_PRIu32 "x%" B_PRIu32 "\n", __func__,
+				(uint32)mode->timing.h_display, (uint32)mode->timing.v_display,
+				(uint32)native.timing.h_display,
+				(uint32)native.timing.v_display);
+			return false;
+		}
+	}
+
+	// With the render node, GPU clients own the memory above the display's
+	// part of the frame buffer, and the screen starts at offset 0.
+	if (info.display_memory_size != 0) {
+		uint32 bytesPerPixel = (get_mode_bpp(mode) + 7) / 8;
+		uint64 size = (uint64)display_crtc_pitch(mode->virtual_width,
+			bytesPerPixel) * bytesPerPixel * mode->virtual_height;
+		if (size > info.display_memory_size) {
+			TRACE("%s: rejecting %" B_PRIu32 "x%" B_PRIu32 ", its frame "
+				"buffer (%" B_PRIu64 " bytes) is over the display's %"
+				B_PRIu32 " bytes\n", __func__, (uint32)mode->virtual_width,
+				(uint32)mode->virtual_height, size, info.display_memory_size);
+			return false;
+		}
+	}
 
 	// Single-link TMDS tops out at 165 MHz, except that DCE6+ HDMI 1.3
 	// allows 340 MHz. Dual-link DVI and HDMI type B carry more (as Linux

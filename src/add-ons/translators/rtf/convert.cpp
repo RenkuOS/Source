@@ -691,7 +691,7 @@ status_t convert_styled_text_to_rtf(
 		(size_t)txtheader.header.data_size - ntotalread);
 	nread = source->Read(buffer, nreed);
 	while (nread > 0) {
-		plainText << buffer;
+		plainText.Append(buffer, nread);
 
 		ntotalread += nread;
 		nreed = std::min((size_t)READ_BUFFER_SIZE,
@@ -727,9 +727,23 @@ status_t convert_styled_text_to_rtf(
 			return B_NO_TRANSLATOR;
 		}
 
-		uint8 unflattened[stylHeader.header.data_size];
-		source->Read(unflattened, stylHeader.header.data_size);
-		text_run_array *styles = BTextView::UnflattenRunArray(unflattened);
+		// The size comes from the file: keep it reasonable and read it
+		// into the heap.
+		if (stylHeader.header.data_size > 16 * 1024 * 1024)
+			return B_NO_TRANSLATOR;
+		uint8* unflattened = (uint8*)malloc(stylHeader.header.data_size);
+		if (unflattened == NULL)
+			return B_NO_MEMORY;
+		if (source->Read(unflattened, stylHeader.header.data_size)
+				!= (ssize_t)stylHeader.header.data_size) {
+			free(unflattened);
+			return B_NO_TRANSLATOR;
+		}
+		text_run_array *styles = BTextView::UnflattenRunArray(unflattened,
+			stylHeader.header.data_size, NULL);
+		free(unflattened);
+		if (styles == NULL)
+			return B_NO_TRANSLATOR;
 
 		// RTF needs us to mention font and color names in advance so
 		// we collect them in sets
@@ -789,15 +803,18 @@ status_t convert_styled_text_to_rtf(
 			rtfFile << "\\fs"
 				<< static_cast<int>(styles->runs[i].font.Size() * 2);
 
-			int length;
+			// The offsets come from the file: keep them in the text.
+			int32 textLength = plainText.Length();
+			int32 start = std::min(std::max(styles->runs[i].offset,
+				(int32)0), textLength);
+			int32 end = textLength;
 			if (i < styles->count - 1) {
-				length = styles->runs[i + 1].offset - styles->runs[i].offset;
-			} else {
-				length = plainText.Length() - styles->runs[i].offset;
+				end = std::min(std::max(styles->runs[i + 1].offset, start),
+					textLength);
 			}
 
 			BString segment;
-			plainText.CopyInto(segment, styles->runs[i].offset, length);
+			plainText.CopyInto(segment, start, end - start);
 
 			// Escape control structures
 			segment.CharacterEscape("\\{}", '\\');

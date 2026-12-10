@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+# SHA-256 of each package pinned in ./arm64, checked by
+# .github/scripts/renkuports-fetch.sh. Update it with the pins.
+b71fe8a8873985a06688419b23fe61479256490c1017c2c962d62ac8a7fa89d7  glu-9.0.0-8-arm64.hpkg
+9aeea45b256fc7c3b5c652c45f367ff851520d2092e75f9427bca6c6fdf5ab8f  glu_devel-9.0.0-8-arm64.hpkg
+99450366c9f98106e12926fe4bd437cbdfc0a18da94d94edf6eda77e030d893c  haikuwebkit-1.10.0-6-arm64.hpkg
+cd8e700b8d049188431cda76327868a754b9c41640653b687ea6cfbe2ca32a2d  haikuwebkit_devel-1.10.0-6-arm64.hpkg
+fbc903225e39cb8ca10651e39bbb2a0a9ad797f591ab98b29544ce2aa1b845d6  libexecinfo-1.1-6-arm64.hpkg
+f5c5d24b7d58f1405dfb9dc90772eaf4253b380fce85d60385378b8e40a4fb70  libgpg_error-1.61-2-arm64.hpkg
+8403f6912f1d32bdddaf6589248abb4f98a9edfe483cf2994a650db2d64796d2  llvm12_libs-12.0.1-8-arm64.hpkg
+37413c7b7139659a01fbd73ca3883bdf69b96157bbeeee7563576f1857f2ac7a  mesa-22.0.5-4-arm64.hpkg
+99c338759af3cefd458f8a0dd9e04ed0c8fce8bc77235627f6ffcc6bebd5134d  mesa_devel-22.0.5-4-arm64.hpkg
+38a0993d31642bf152389f9dbcc1311336ead810ea3c58dcf83cea862035e7e3  mesa_swpipe-22.0.5-4-arm64.hpkg
+a21f2084791e8ff82738c25cae7b8a37432a312b0041bd21e2e75df667f3fcb7  woff2-1.0.2-3-arm64.hpkg

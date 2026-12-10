@@ -529,14 +529,23 @@ get_priority(const char* path)
 	};
 	KPath pathBuffer;
 
-	for (uint32 index = 0; index < B_COUNT_OF(whichPath); index++) {
+	// The non-packaged directory lies inside the system one: look for the
+	// most specific directory first, or a driver installed there to replace
+	// a system one would only get the priority of the system directory.
+	for (int32 index = (int32)B_COUNT_OF(whichPath) - 1; index >= 0;
+			index--) {
 		if (__find_directory(whichPath[index], gBootDevice, false,
-			pathBuffer.LockBuffer(), pathBuffer.BufferSize()) == B_OK) {
+				pathBuffer.LockBuffer(), pathBuffer.BufferSize()) != B_OK) {
 			pathBuffer.UnlockBuffer();
-			if (strncmp(pathBuffer.Path(), path, pathBuffer.Length()) == 0)
-				return index;
-		} else
-			pathBuffer.UnlockBuffer();
+			continue;
+		}
+		pathBuffer.UnlockBuffer();
+
+		size_t length = pathBuffer.Length();
+		if (strncmp(pathBuffer.Path(), path, length) == 0
+			&& (path[length] == '/' || path[length] == '\0')) {
+			return index;
+		}
 	}
 
 	return -1;
@@ -1284,8 +1293,15 @@ LegacyDevice::InitDevice()
 	if (fDriver != NULL && fDriver->devices_used == 0
 		&& (fDriver->image < 0 || fDriver->binary_updated)) {
 		status_t status = reload_driver(fDriver);
-		if (status < B_OK)
+		if (status == B_OK && fRemovedFromParent) {
+			// the reloaded driver no longer publishes this device: its hooks
+			// belong to the image that was unloaded
+			status = ENODEV;
+		}
+		if (status < B_OK) {
+			fInitialized--;
 			return status;
+		}
 	}
 
 	if (fDriver != NULL)
@@ -1306,7 +1322,10 @@ LegacyDevice::UninitDevice()
 	if (fDriver != NULL) {
 		if (--fDriver->devices_used == 0 && fDriver->devices.IsEmpty())
 			unload_driver(fDriver);
-		fDriver = NULL;
+		// While the device is published, the next open has to count as a
+		// user of the driver again, or the driver could be reloaded under it
+		if (fRemovedFromParent)
+			fDriver = NULL;
 	}
 }
 

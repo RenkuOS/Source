@@ -284,6 +284,11 @@ arch_setup_signal_frame(Thread *thread, struct sigaction *sa,
 	uint8* userStack = get_signal_stack(thread, frame, sa,
 		sizeof(*signalFrameData));
 
+	// The stack pointer comes from userland, and user_memcpy() also copies
+	// to kernel addresses, so the frame must be checked to be in userland.
+	if (!is_user_address_range(userStack, sizeof(*signalFrameData)))
+		return B_BAD_ADDRESS;
+
 	// copy the signal frame data onto the stack
 	status_t res = user_memcpy(userStack, signalFrameData,
 		sizeof(*signalFrameData));
@@ -293,9 +298,11 @@ arch_setup_signal_frame(Thread *thread, struct sigaction *sa,
 	// prepare the user stack frame for a function call to the signal handler wrapper function
 	addr_t commpageAddr = (addr_t)thread->team->commpage_address;
 	addr_t signalHandlerAddr;
-	ASSERT(user_memcpy(&signalHandlerAddr,
+	res = user_memcpy(&signalHandlerAddr,
 		&((addr_t*)commpageAddr)[COMMPAGE_ENTRY_ARM_SIGNAL_HANDLER],
-		sizeof(signalHandlerAddr)) >= B_OK);
+		sizeof(signalHandlerAddr));
+	if (res < B_OK)
+		return res;
 	signalHandlerAddr += commpageAddr;
 
 	frame->usr_lr = frame->pc;

@@ -49,9 +49,14 @@
 #define PAGES_FLUSH_DURATION_LOCAL_QUOTA		(3 * 1000 * 1000)
 #define PAGES_FLUSH_DURATION_GLOBAL_QUOTA		(5 * 1000 * 1000)
 	// target maximum time needed to write out all modified pages, in one & all queues
+#define PAGE_WRITE_DURATION_UNMEASURED			1000
+	// assumed time to write a page (in microseconds) until a device's write
+	// speed has been measured (about 4 MB/s): before that, the quota would not
+	// limit its modified pages at all
 
 ConditionVariable ModifiedPageQueue::sUnderQuotaCondition;
 int64 ModifiedPageQueue::sGlobalModifiedCount = 0;
+int32 ModifiedPageQueue::sActiveQueueCount = 0;
 bigtime_t ModifiedPageQueue::sGlobalEstimatedWriteDuration = -1;
 
 
@@ -564,15 +569,21 @@ ModifiedPageQueue::_PageWriter()
 	page_num_t pagesSinceLastSuccessfulWrite = 0;
 
 	while (fWriterThread >= 0) {
-		if (queue.Count() < kNumPages) {
-			// wait the full amount when no one triggers us
-			if (!fPageWriterCondition.Wait(PAGES_FLUSH_DURATION_LOCAL_QUOTA, true))
-				continue;
+		if (queue.Count() < kNumPages && sUnderQuotaCondition.EntriesCount() == 0) {
+			// wait the full amount when nobody's waiting for us; on timeout
+			// we still write back, so modified pages reach the disk periodically
+			fPageWriterCondition.Wait(PAGES_FLUSH_DURATION_LOCAL_QUOTA, true);
 		}
 
 		page_num_t modifiedPages = queue.Count();
-		if (modifiedPages == 0)
+		if (modifiedPages == 0) {
+			if (!IsOverQuota()) {
+				// If write_modified_page_range() wrote out pages, or if
+				// modified pages were discarded, there could be waiters.
+				sUnderQuotaCondition.NotifyAll();
+			}
 			continue;
+		}
 
 		if (modifiedPages <= pagesSinceLastSuccessfulWrite) {
 			// We ran through the whole queue without being able to write a
@@ -727,8 +738,12 @@ ModifiedPageQueue::_PageWriter()
 		else
 			pagesSinceLastSuccessfulWrite = 0;
 
-		if (failedPages == 0 && numPages >= 8)
-			fLastAveragePageWriteDuration = (system_time() - runStart) / numPages;
+		if (failedPages == 0 && numPages >= 8) {
+			// At least 1 us: a device writing into its cache could measure
+			// 0, and a queue with an estimate of 0 would never wait
+			fLastAveragePageWriteDuration
+				= max_c((system_time() - runStart) / numPages, 1);
+		}
 
 		if (!IsOverQuota())
 			sUnderQuotaCondition.NotifyAll();
@@ -794,7 +809,9 @@ vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 
 	while (true) {
 		vm_page* page = it.Next();
-		if (page == NULL || page->cache_offset >= endPage) {
+		const bool atEnd = page == NULL || page->cache_offset >= endPage;
+		const uint32 nextOffset = atEnd ? endPage : page->cache_offset + 1;
+		if (atEnd) {
 			if (transferEmpty)
 				break;
 
@@ -846,11 +863,28 @@ vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 
 		usedWrappers = 0;
 
+		if (page != NULL && !page->busy_io) {
+			// The cache removed the page while it was unlocked (the file
+			// shrank, for example): it has no cache to be written to any
+			// more. Done() frees it.
+			wrapper->Done(B_ERROR);
+			page = NULL;
+		}
+
 		if (page != NULL) {
 			transfer.SetTo(NULL, page, maxPages);
 			wrappers[usedWrappers++] = wrapper;
 		} else
 			transferEmpty = true;
+
+		if (atEnd && transferEmpty)
+			break;
+
+		// The iterator already holds the page after this one, and that page
+		// may have left the cache while it was unlocked: a page that is not
+		// in the cache any more (no cache, maybe freed) would be written
+		// next. Look the position up again.
+		it = cache->pages.GetIterator(nextOffset, true, true);
 	}
 
 	if (wrapperPool != stackWrappersPool) {
@@ -920,12 +954,21 @@ vm_page_schedule_write_page_range(struct VMCache *cache, uint32 firstPage,
 ModifiedPageQueue::~ModifiedPageQueue()
 {
 	thread_id writerThread = fWriterThread;
-	if (writerThread < 0)
-		return;
+	if (writerThread >= 0) {
+		fWriterThread = -1;
+		fPageWriterCondition.WakeUp();
+		wait_for_thread(writerThread, NULL);
+	}
 
-	fWriterThread = -1;
-	fPageWriterCondition.WakeUp();
-	wait_for_thread(writerThread, NULL);
+	// withdraw what this queue last reported to the global quota
+	InterruptsSpinLocker _(fLock);
+	atomic_add64(&sGlobalModifiedCount, -fLastReportedModifiedCount);
+	atomic_add64(&sGlobalEstimatedWriteDuration,
+		-fLastReportedEstimatedWriteDuration);
+	if (fLastReportedModifiedCount != 0)
+		atomic_add(&sActiveQueueCount, -1);
+	fLastReportedModifiedCount = 0;
+	fLastReportedEstimatedWriteDuration = 0;
 }
 
 
@@ -938,7 +981,7 @@ ModifiedPageQueue::StartWriter(const char* name)
 	}
 
 	fPageWriterCondition.Init("pgwr");
-	fLastAveragePageWriteDuration = 0;
+	fLastAveragePageWriteDuration = PAGE_WRITE_DURATION_UNMEASURED;
 
 	char threadName[B_OS_NAME_LENGTH];
 	snprintf(threadName, sizeof(threadName), "page writer: %s", name);
@@ -959,6 +1002,8 @@ ModifiedPageQueue::IsOverQuota(page_num_t additionalPages)
 	bigtime_t estimatedWriteDuration = (fCount * fLastAveragePageWriteDuration);
 	if ((int64)fCount != fLastReportedModifiedCount
 			|| estimatedWriteDuration != fLastReportedEstimatedWriteDuration) {
+		if ((fCount == 0) != (fLastReportedModifiedCount == 0))
+			atomic_add(&sActiveQueueCount, fCount != 0 ? 1 : -1);
 		atomic_add64(&sGlobalModifiedCount, fCount - fLastReportedModifiedCount);
 		fLastReportedModifiedCount = fCount;
 
@@ -972,8 +1017,17 @@ ModifiedPageQueue::IsOverQuota(page_num_t additionalPages)
 			> PAGES_FLUSH_DURATION_LOCAL_QUOTA)
 		return true;
 
-	return ((atomic_get64(&sGlobalEstimatedWriteDuration) + additionalPagesDuration)
-		> PAGES_FLUSH_DURATION_GLOBAL_QUOTA);
+	bigtime_t globalDuration = atomic_get64(&sGlobalEstimatedWriteDuration);
+	if ((globalDuration + additionalPagesDuration)
+			<= PAGES_FLUSH_DURATION_GLOBAL_QUOTA)
+		return false;
+
+	// The global quota is exceeded. Only make this queue wait if it holds at
+	// least its fair share of that: a fast device with little to write must
+	// not wait until a slow one has written back all its pages.
+	int32 activeQueues = max_c(atomic_get(&sActiveQueueCount), 1);
+	return (estimatedWriteDuration + additionalPagesDuration) * activeQueues
+		>= globalDuration;
 }
 
 

@@ -11,14 +11,18 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+
+#include <algorithm>
+#include <ByteOrder.h>
 #include <ParameterWeb.h>
+#include <TranslatorFormats.h>
+#include <TranslatorRoster.h>
 #include <media/Buffer.h>
 
 
 usb_webcam_support_descriptor kSupportedDevices[] = {
 	// ofcourse we support a generic UVC device...
 	{{ USB_VIDEO_DEVICE_CLASS, USB_VIDEO_INTERFACE_VIDEOCONTROL_SUBCLASS, 0, 0, 0 }, "Generic UVC", "Video Class", "??" },
-	{{ 0xEF, 0x02, 0, 0, 0 }, "Miscellaneous device", "Interface association", "??" },
 	// ...whilst the following IDs were 'stolen' from a recent Linux driver:
 	{{ 0, 0, 0, 0x045e, 0x00f8, }, "Microsoft",     "Lifecam NX-6000",                 "??" },
 	{{ 0, 0, 0, 0x045e, 0x0723, }, "Microsoft",     "Lifecam VX-7000",                 "??" },
@@ -69,8 +73,19 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 	: CamDevice(_addon, _device),
 	fHeaderDescriptor(NULL),
 	fInterruptIn(NULL),
+	fVideoConfiguration(NULL),
 	fUncompressedFormatIndex(1),
-	fUncompressedFrameIndex(1)
+	fMJPEGFormatIndex(0),
+	fFormatIndex(1),
+	fFrameIndex(1),
+	fFrameInterval(333333),
+	fPreferredWidth(0),
+	fPreferredHeight(0),
+	fResolutionChange(0),
+	fCompressed(false),
+	fJPEGTranslatorChecked(false),
+	fHasJPEGTranslator(false),
+	fJPEGTranslator(0)
 {
 	fDeframer = new UVCDeframer(this);
 	SetDataInput(fDeframer);
@@ -82,11 +97,13 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 
 	generic = (usb_descriptor*)buffer;
 
+	// The descriptors of every configuration can be read without setting
+	// it: setting each in turn left a device with several configurations
+	// in its last one.
 	for (uint32 i = 0; i < _device->CountConfigurations(); i++) {
 		config = _device->ConfigurationAt(i);
 		if (config == NULL)
 			continue;
-		_device->SetConfiguration(config);
 		for (uint32 j = 0; j < config->CountInterfaces(); j++) {
 			interface = config->InterfaceAt(j);
 			if (interface == NULL)
@@ -107,8 +124,10 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 					_ParseVideoControl((const usbvc_class_descriptor*)generic,
 						generic->generic.length);
 				}
+				if (fVideoConfiguration == NULL)
+					fVideoConfiguration = config;
 				for (uint32 k = 0; k < interface->CountEndpoints(); k++) {
-					const BUSBEndpoint* e = interface->EndpointAt(i);
+					const BUSBEndpoint* e = interface->EndpointAt(k);
 					if (e && e->IsInterrupt() && e->IsInput()) {
 						fInterruptIn = e;
 						break;
@@ -132,7 +151,7 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 				}
 
 				for (uint32 k = 0; k < interface->CountEndpoints(); k++) {
-					const BUSBEndpoint* e = interface->EndpointAt(i);
+					const BUSBEndpoint* e = interface->EndpointAt(k);
 					if (e && e->IsIsochronous() && e->IsInput()) {
 						fIsoIn = e;
 						break;
@@ -141,6 +160,11 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 			}
 		}
 	}
+
+	// Use the configuration of the camera, if it is not the active one
+	if (fVideoConfiguration != NULL
+		&& _device->ActiveConfiguration() != fVideoConfiguration)
+		_device->SetConfiguration(fVideoConfiguration);
 }
 
 
@@ -558,8 +582,101 @@ UVCCamDevice::StartTransfer()
 status_t
 UVCCamDevice::StopTransfer()
 {
+	// The data pump stops its stream on the streaming endpoint, which
+	// selecting another alternate setting replaces.
+	status_t status = CamDevice::StopTransfer();
 	_SelectIdleAlternate();
-	return CamDevice::StopTransfer();
+	return status;
+}
+
+
+static const usb_video_frame_descriptor*
+find_frame(const BList& frames, uint32 width, uint32 height)
+{
+	for (int32 i = 0; i < frames.CountItems(); i++) {
+		const usb_video_frame_descriptor* descriptor
+			= (const usb_video_frame_descriptor*)frames.ItemAt(i);
+		if (descriptor->width == width && descriptor->height == height)
+			return descriptor;
+	}
+	return NULL;
+}
+
+
+// The resolution parameter comes after the processing unit controls (0 to 13
+// from the first parameter id). Its values are width << 16 | height.
+static const int32 kResolutionParameter = 32;
+
+// The time between the frames the producer sends, in the 100 ns units of
+// UVC: 5 frames per second (FIELD_RATE in Producer.cpp).
+static const uint32 kProducerFrameInterval = 2000000;
+
+
+static int32
+resolution_value(uint32 width, uint32 height)
+{
+	return (int32)((width << 16) | (height & 0xffff));
+}
+
+
+static int
+compare_frame_area(const void* _a, const void* _b)
+{
+	const usb_video_frame_descriptor* a
+		= *(const usb_video_frame_descriptor**)_a;
+	const usb_video_frame_descriptor* b
+		= *(const usb_video_frame_descriptor**)_b;
+	uint32 areaA = (uint32)a->width * a->height;
+	uint32 areaB = (uint32)b->width * b->height;
+	if (areaA != areaB)
+		return areaA < areaB ? -1 : 1;
+	return (int)a->width - (int)b->width;
+}
+
+
+bool
+UVCCamDevice::_CanDecodeMJPEG()
+{
+	return fMJPEGFrames.CountItems() > 0 && _FindJPEGTranslator();
+}
+
+
+/*!	Publishes the sizes the camera sends, uncompressed or as MJPEG when it
+	can be decoded, as a discrete parameter of kind B_RESOLUTION. Applications
+	such as CodyCam list them; the chosen size is used when the consumer then
+	connects without asking for a size.
+*/
+void
+UVCCamDevice::_AddResolutionParameter(BParameterGroup* group)
+{
+	BList frames(fUncompressedFrames);
+	if (_CanDecodeMJPEG())
+		frames.AddList(&fMJPEGFrames);
+	if (frames.IsEmpty())
+		return;
+	frames.SortItems(compare_frame_area);
+
+	BDiscreteParameter* resolution = group->MakeDiscreteParameter(
+		fFirstParameterID + kResolutionParameter, B_MEDIA_RAW_VIDEO,
+		"Resolution", B_RESOLUTION);
+	if (resolution == NULL)
+		return;
+
+	uint32 lastWidth = 0;
+	uint32 lastHeight = 0;
+	for (int32 i = 0; i < frames.CountItems(); i++) {
+		const usb_video_frame_descriptor* descriptor
+			= (const usb_video_frame_descriptor*)frames.ItemAt(i);
+		if (descriptor->width == lastWidth && descriptor->height == lastHeight)
+			continue;
+		lastWidth = descriptor->width;
+		lastHeight = descriptor->height;
+
+		char name[32];
+		snprintf(name, sizeof(name), "%" B_PRIu32 "x%" B_PRIu32,
+			(uint32)lastWidth, (uint32)lastHeight);
+		resolution->AddItem(resolution_value(lastWidth, lastHeight), name);
+	}
 }
 
 
@@ -569,14 +686,27 @@ UVCCamDevice::SuggestVideoFrame(uint32& width, uint32& height)
 	printf("UVCCamDevice::SuggestVideoFrame(%" B_PRIu32 ", %" B_PRIu32 ")\n", width, height);
 	// As in AcceptVideoFrame(), the suggestion should probably just be the
 	// first advertised uncompressed format, but current applications prefer
-	// 320x240, so this is tried first here as a suggestion.
+	// 320x240, so this is tried first here as a suggestion; a size chosen
+	// through the resolution parameter comes before it.
+	if (fPreferredWidth != 0) {
+		width = fPreferredWidth;
+		height = fPreferredHeight;
+		if (AcceptVideoFrame(width, height) == B_OK)
+			return B_OK;
+	}
 	width = 320;
 	height = 240;
-	if (!AcceptVideoFrame(width, height)) {
+	if (AcceptVideoFrame(width, height) != B_OK) {
 		const usb_video_frame_descriptor* descriptor
 			= (const usb_video_frame_descriptor*)fUncompressedFrames.FirstItem();
-		width  = (*descriptor).width;
-		height = (*descriptor).height;
+		if (descriptor == NULL) {
+			descriptor
+				= (const usb_video_frame_descriptor*)fMJPEGFrames.FirstItem();
+		}
+		if (descriptor == NULL)
+			return B_ERROR;
+		width = descriptor->width;
+		height = descriptor->height;
 	}
 	return B_OK;
 }
@@ -598,23 +728,56 @@ UVCCamDevice::AcceptVideoFrame(uint32& width, uint32& height)
 		return B_OK;
 		*/
 
-		width  = 320;
+		width = 320;
 		height = 240;
-	}
-
-	for (int i = 0; i<fUncompressedFrames.CountItems(); i++) {
-		const usb_video_frame_descriptor* descriptor
-			= (const usb_video_frame_descriptor*)fUncompressedFrames.ItemAt(i);
-		if ((*descriptor).width == width && (*descriptor).height == height) {
-			fUncompressedFrameIndex = i;
-			SetVideoFrame(BRect(0, 0, width - 1, height - 1));
-			return B_OK;
+		if (fPreferredWidth != 0) {
+			width = fPreferredWidth;
+			height = fPreferredHeight;
 		}
 	}
 
-	fprintf(stderr, "UVCCamDevice::AcceptVideoFrame() Invalid frame dimensions"
-		"\n");
-	return B_ERROR;
+	const usb_video_frame_descriptor* uncompressed
+		= find_frame(fUncompressedFrames, width, height);
+	const usb_video_frame_descriptor* mjpeg = NULL;
+	if (_CanDecodeMJPEG())
+		mjpeg = find_frame(fMJPEGFrames, width, height);
+
+	// Uncompressed frames need no decoding: they are taken unless the camera
+	// sends this size as MJPEG only, or as uncompressed frames too slowly for
+	// the producer, which sends at most kProducerFrameInterval apart. A
+	// faster MJPEG stream gives it nothing more.
+	const usb_video_frame_descriptor* descriptor = uncompressed;
+	if (mjpeg != NULL && (uncompressed == NULL
+			|| (uncompressed->default_frame_interval > kProducerFrameInterval
+				&& mjpeg->default_frame_interval
+					< uncompressed->default_frame_interval))) {
+		descriptor = mjpeg;
+	}
+	if (descriptor == NULL) {
+		fprintf(stderr, "UVCCamDevice::AcceptVideoFrame() Invalid frame"
+			" dimensions\n");
+		return B_ERROR;
+	}
+
+	// The camera counts its frames from 1, and may not reach 30 frames per
+	// second at every size: ask for the rate it suggests.
+	fCompressed = descriptor == mjpeg;
+	fFormatIndex = fCompressed ? fMJPEGFormatIndex : fUncompressedFormatIndex;
+	fFrameIndex = descriptor->frame_index;
+	fFrameInterval = descriptor->default_frame_interval;
+	SetVideoFrame(BRect(0, 0, width - 1, height - 1));
+	return B_OK;
+}
+
+
+status_t
+UVCCamDevice::PreferredVideoFrame(uint32& width, uint32& height)
+{
+	if (fPreferredWidth == 0)
+		return B_NOT_SUPPORTED;
+	width = fPreferredWidth;
+	height = fPreferredHeight;
+	return B_OK;
 }
 
 
@@ -622,6 +785,8 @@ status_t
 UVCCamDevice::_ProbeCommitFormat()
 {
 	printf("UVCCamDevice::_ProbeCommitFormat()\n");
+	if (fDevice == NULL)
+		return B_NO_INIT;
 	printf("UVCCamDevice::fStreamingIndex = %" B_PRIu32 "\n", fStreamingIndex);
 
 	/*
@@ -636,9 +801,9 @@ UVCCamDevice::_ProbeCommitFormat()
 	usb_video_probe_and_commit_controls request;
 	memset(&request, 0, sizeof(request));
 	request._hint.frame_interval = 1;
-	request.frame_interval = 333333;
-	request.format_index = fUncompressedFormatIndex;
-	request.frame_index = fUncompressedFrameIndex;
+	request.frame_interval = fFrameInterval;
+	request.format_index = fFormatIndex;
+	request.frame_index = fFrameIndex;
 	size_t length = fHeaderDescriptor->version > 0x100 ? 34 : 26;
 	size_t actualLength = fDevice->ControlTransfer(
 		USB_REQTYPE_CLASS | USB_REQTYPE_INTERFACE_OUT, USB_VIDEO_RC_SET_CUR,
@@ -707,7 +872,11 @@ status_t
 UVCCamDevice::_SelectBestAlternate()
 {
 	printf("UVCCamDevice::_SelectBestAlternate()\n");
+	if (fDevice == NULL)
+		return B_NO_INIT;
 	const BUSBConfiguration* config = fDevice->ActiveConfiguration();
+	if (config == NULL)
+		return B_NO_INIT;
 	const BUSBInterface* streaming = config->InterfaceAt(fStreamingIndex);
 	if (streaming == NULL)
 		return B_BAD_INDEX;
@@ -722,12 +891,12 @@ UVCCamDevice::_SelectBestAlternate()
 			const BUSBEndpoint* endpoint = alternate->EndpointAt(j);
 			if (!endpoint->IsIsochronous() || !endpoint->IsInput())
 				continue;
-			if (fMaxPayloadTransferSize > endpoint->MaxPacketSize())
+			uint32 bandwidth = _IsochronousPayloadSize(endpoint);
+			if (fMaxPayloadTransferSize > bandwidth)
 				continue;
-			if (bestBandwidth != 0
-				&& bestBandwidth < endpoint->MaxPacketSize())
+			if (bestBandwidth != 0 && bestBandwidth < bandwidth)
 				continue;
-			bestBandwidth = endpoint->MaxPacketSize();
+			bestBandwidth = bandwidth;
 			endpointIndex = j;
 			alternateIndex = i;
 		}
@@ -756,7 +925,13 @@ status_t
 UVCCamDevice::_SelectIdleAlternate()
 {
 	printf("UVCCamDevice::_SelectIdleAlternate()\n");
+	// after an unplug there is no device to set, and nothing to stream
+	fIsoIn = NULL;
+	if (fDevice == NULL)
+		return B_NO_INIT;
 	const BUSBConfiguration* config = fDevice->ActiveConfiguration();
+	if (config == NULL)
+		return B_NO_INIT;
 	const BUSBInterface* streaming = config->InterfaceAt(fStreamingIndex);
 	if (streaming == NULL)
 		return B_BAD_INDEX;
@@ -972,11 +1147,8 @@ UVCCamDevice::AddParameters(BParameterGroup* group, int32& index)
 
 	usb_descriptor* generic = (usb_descriptor*)buffer;
 
-	for (uint32 i = 0; i < fDevice->CountConfigurations(); i++) {
-		config = fDevice->ConfigurationAt(i);
-		if (config == NULL)
-			continue;
-		fDevice->SetConfiguration(config);
+	config = fVideoConfiguration;
+	if (config != NULL) {
 		for (uint32 j = 0; j < config->CountInterfaces(); j++) {
 			interface = config->InterfaceAt(j);
 			if (interface == NULL)
@@ -998,6 +1170,9 @@ UVCCamDevice::AddParameters(BParameterGroup* group, int32& index)
 			}
 		}
 	}
+
+	_AddResolutionParameter(group);
+	index = std::max(index, fFirstParameterID + kResolutionParameter + 1);
 }
 
 
@@ -1006,6 +1181,20 @@ UVCCamDevice::GetParameterValue(int32 id, bigtime_t* last_change, void* value,
 	size_t* size)
 {
 	printf("UVCCAmDevice::GetParameterValue(%" B_PRId32 ")\n", id - fFirstParameterID);
+	if (id - fFirstParameterID == kResolutionParameter) {
+		if (*size < sizeof(int32))
+			return B_BAD_VALUE;
+		uint32 width = fPreferredWidth;
+		uint32 height = fPreferredHeight;
+		if (width == 0 && VideoFrame().IsValid()) {
+			width = VideoFrame().IntegerWidth() + 1;
+			height = VideoFrame().IntegerHeight() + 1;
+		}
+		*(int32*)value = resolution_value(width, height);
+		*size = sizeof(int32);
+		*last_change = fResolutionChange;
+		return B_OK;
+	}
 	float* currValue;
 	int* currValueInt;
 	int16 data;
@@ -1126,6 +1315,23 @@ UVCCamDevice::SetParameterValue(int32 id, bigtime_t when, const void* value,
 	size_t size)
 {
 	printf("UVCCamDevice::SetParameterValue(%" B_PRId32 ")\n", id - fFirstParameterID);
+	if (id - fFirstParameterID == kResolutionParameter) {
+		if (value == NULL || size != sizeof(int32))
+			return B_BAD_VALUE;
+		uint32 width = (uint32)*(const int32*)value >> 16;
+		uint32 height = (uint32)*(const int32*)value & 0xffff;
+		if (find_frame(fUncompressedFrames, width, height) == NULL
+			&& (!_CanDecodeMJPEG()
+				|| find_frame(fMJPEGFrames, width, height) == NULL)) {
+			return B_BAD_VALUE;
+		}
+		// Taken when the video is connected again, as the size of a
+		// running stream cannot change.
+		fPreferredWidth = width;
+		fPreferredHeight = height;
+		fResolutionChange = when;
+		return B_OK;
+	}
 	switch (id - fFirstParameterID) {
 		case 0:
 			// debug_printf("\tBrightness:\n");
@@ -1266,89 +1472,143 @@ UVCCamDevice::FillFrameBuffer(BBuffer* buffer, bigtime_t* stamp)
 		// TODO: The Video Producer only outputs B_RGB32.  This is OK for most
 		// applications.  This could be leveraged if applications can
 		// consume B_YUV422.
-		_DecodeColor((unsigned char*)buffer->Data(),
-			(unsigned char*)f->Buffer(), w, h);
+		if (fCompressed) {
+			err = _DecodeMJPEG((uint8*)buffer->Data(),
+				(const uint8*)f->Buffer(), f->BufferLength(), w, h);
+		} else {
+			_DecodeColor((uint8*)buffer->Data(), (const uint8*)f->Buffer(),
+				f->BufferLength(), w, h);
+		}
 	}
 	delete f;
-	return B_OK;
+	return err;
 }
 
 
+static inline uint8
+clip_color(int32 value)
+{
+	return value < 0 ? 0 : (value > 255 ? 255 : value);
+}
+
+
+/*!	Converts a YUY2 frame (Y0 U Y1 V for each two pixels, the only
+	uncompressed format UVCCamDevice selects) to B_RGB32 with the BT.601
+	coefficients. A frame shorter than width x height leaves the rest black.
+*/
 void
-UVCCamDevice::_DecodeColor(unsigned char* dst, unsigned char* src,
+UVCCamDevice::_DecodeColor(uint8* dst, const uint8* src, size_t srcLength,
 	int32 width, int32 height)
 {
-	long int i;
-	unsigned char* rawpt, * scanpt;
-	long int size;
+	size_t pairs = min_c(srcLength / 4, (size_t)width * height / 2);
+	for (size_t i = 0; i < pairs; i++, src += 4) {
+		int32 u = src[1] - 128;
+		int32 v = src[3] - 128;
+		int32 red = 409 * v + 128;
+		int32 green = -100 * u - 208 * v + 128;
+		int32 blue = 516 * u + 128;
 
-	rawpt = src;
-	scanpt = dst;
-	size = width*height;
-
-	for ( i = 0; i < size; i++ ) {
-	if ( (i/width) % 2 == 0 ) {
-		if ( (i % 2) == 0 ) {
-		/* B */
-		if ( (i > width) && ((i % width) > 0) ) {
-			*scanpt++ = (*(rawpt-width-1)+*(rawpt-width+1)
-				+ *(rawpt+width-1)+*(rawpt+width+1))/4;	/* R */
-			*scanpt++ = (*(rawpt-1)+*(rawpt+1)
-				+ *(rawpt+width)+*(rawpt-width))/4;	/* G */
-			*scanpt++ = *rawpt;					/* B */
-		} else {
-			/* first line or left column */
-			*scanpt++ = *(rawpt+width+1);		/* R */
-			*scanpt++ = (*(rawpt+1)+*(rawpt+width))/2;	/* G */
-			*scanpt++ = *rawpt;				/* B */
+		for (int32 j = 0; j < 2; j++) {
+			int32 y = 298 * (src[j * 2] - 16);
+			*dst++ = clip_color((y + blue) >> 8);
+			*dst++ = clip_color((y + green) >> 8);
+			*dst++ = clip_color((y + red) >> 8);
+			*dst++ = 255;
 		}
-		} else {
-		/* (B)G */
-		if ( (i > width) && ((i % width) < (width-1)) ) {
-			*scanpt++ = (*(rawpt+width)+*(rawpt-width))/2;	/* R */
-			*scanpt++ = *rawpt;					/* G */
-			*scanpt++ = (*(rawpt-1)+*(rawpt+1))/2;		/* B */
-		} else {
-			/* first line or right column */
-			*scanpt++ = *(rawpt+width);	/* R */
-			*scanpt++ = *rawpt;		/* G */
-			*scanpt++ = *(rawpt-1);	/* B */
-		}
-		}
-	} else {
-		if ( (i % 2) == 0 ) {
-		/* G(R) */
-		if ( (i < (width*(height-1))) && ((i % width) > 0) ) {
-			*scanpt++ = (*(rawpt-1)+*(rawpt+1))/2;		/* R */
-			*scanpt++ = *rawpt;					/* G */
-			*scanpt++ = (*(rawpt+width)+*(rawpt-width))/2;	/* B */
-		} else {
-			/* bottom line or left column */
-			*scanpt++ = *(rawpt+1);		/* R */
-			*scanpt++ = *rawpt;			/* G */
-			*scanpt++ = *(rawpt-width);		/* B */
-		}
-		} else {
-		/* R */
-		if ( i < (width*(height-1)) && ((i % width) < (width-1)) ) {
-			*scanpt++ = *rawpt;					/* R */
-			*scanpt++ = (*(rawpt-1)+*(rawpt+1)
-				+ *(rawpt-width)+*(rawpt+width))/4;	/* G */
-			*scanpt++ = (*(rawpt-width-1)+*(rawpt-width+1)
-				+ *(rawpt+width-1)+*(rawpt+width+1))/4;	/* B */
-		} else {
-			/* bottom line or right column */
-			*scanpt++ = *rawpt;				/* R */
-			*scanpt++ = (*(rawpt-1)+*(rawpt-width))/2;	/* G */
-			*scanpt++ = *(rawpt-width-1);		/* B */
-		}
-		}
-	}
-	rawpt++;
 	}
 }
 
 
+
+
+/*!	MJPEG frames are decoded by the JPEG translator; without one, the camera
+	is only used with its uncompressed frames.
+*/
+bool
+UVCCamDevice::_FindJPEGTranslator()
+{
+	if (fJPEGTranslatorChecked)
+		return fHasJPEGTranslator;
+	fJPEGTranslatorChecked = true;
+
+	BTranslatorRoster* roster = BTranslatorRoster::Default();
+	translator_id* translators;
+	int32 count;
+	if (roster == NULL || roster->GetAllTranslators(&translators, &count)
+			!= B_OK) {
+		return false;
+	}
+
+	for (int32 i = 0; i < count && !fHasJPEGTranslator; i++) {
+		const translation_format* formats;
+		int32 formatCount;
+		if (roster->GetInputFormats(translators[i], &formats, &formatCount)
+				!= B_OK) {
+			continue;
+		}
+		for (int32 j = 0; j < formatCount; j++) {
+			if (formats[j].type == B_JPEG_FORMAT) {
+				fJPEGTranslator = translators[i];
+				fHasJPEGTranslator = true;
+				break;
+			}
+		}
+	}
+	delete[] translators;
+
+	return fHasJPEGTranslator;
+}
+
+
+/*!	Decodes an MJPEG frame to B_RGB32. A frame that is not a JPEG image of
+	the negotiated size is not used.
+*/
+status_t
+UVCCamDevice::_DecodeMJPEG(uint8* dst, const uint8* src, size_t srcLength,
+	int32 width, int32 height)
+{
+	if (srcLength < 4 || src[0] != 0xff || src[1] != 0xd8)
+		return B_BAD_DATA;
+
+	// The buffer keeps its memory from frame to frame.
+	BMemoryIO input(src, srcLength);
+	fDecodeBuffer.Seek(0, SEEK_SET);
+	status_t status = BTranslatorRoster::Default()->Translate(fJPEGTranslator,
+		&input, NULL, &fDecodeBuffer, B_TRANSLATOR_BITMAP);
+	if (status != B_OK)
+		return status;
+
+	size_t length = fDecodeBuffer.Position();
+	if (length < sizeof(TranslatorBitmap))
+		return B_BAD_DATA;
+
+	TranslatorBitmap header
+		= *(const TranslatorBitmap*)fDecodeBuffer.Buffer();
+	header.magic = B_BENDIAN_TO_HOST_INT32(header.magic);
+	header.bounds.right = B_BENDIAN_TO_HOST_FLOAT(header.bounds.right);
+	header.bounds.bottom = B_BENDIAN_TO_HOST_FLOAT(header.bounds.bottom);
+	header.rowBytes = B_BENDIAN_TO_HOST_INT32(header.rowBytes);
+	header.colors = (color_space)B_BENDIAN_TO_HOST_INT32(header.colors);
+
+	size_t lineLength = (size_t)width * 4;
+	if (header.magic != B_TRANSLATOR_BITMAP
+		|| header.bounds.right + 1 != width
+		|| header.bounds.bottom + 1 != height
+		|| (header.colors != B_RGB32 && header.colors != B_RGBA32)
+		|| header.rowBytes < lineLength
+		|| length - sizeof(header) < (size_t)header.rowBytes * height) {
+		return B_BAD_DATA;
+	}
+
+	const uint8* data = (const uint8*)fDecodeBuffer.Buffer() + sizeof(header);
+	for (int32 y = 0; y < height; y++) {
+		memcpy(dst, data, lineLength);
+		dst += lineLength;
+		data += header.rowBytes;
+	}
+
+	return B_OK;
+}
 
 
 UVCCamDeviceAddon::UVCCamDeviceAddon(WebCamMediaAddOn* webcam)
@@ -1367,7 +1627,6 @@ UVCCamDeviceAddon::~UVCCamDeviceAddon()
 const char *
 UVCCamDeviceAddon::BrandName()
 {
-	printf("UVCCamDeviceAddon::BrandName()\n");
 	return "USB Video Class";
 }
 

@@ -174,7 +174,9 @@ VMUserAddressSpace::InsertArea(VMArea* _area, size_t size,
 	switch (addressRestrictions->address_specification) {
 		case B_EXACT_ADDRESS:
 			searchBase = (addr_t)addressRestrictions->address;
-			searchEnd = (addr_t)addressRestrictions->address + (size - 1);
+			searchEnd = searchBase + (size - 1);
+			if (size == 0 || searchEnd < searchBase)
+				return B_BAD_ADDRESS;
 			break;
 
 		case B_BASE_ADDRESS:
@@ -563,7 +565,7 @@ VMUserAddressSpace::_InsertAreaSlot(addr_t start, addr_t size, addr_t end,
 
 	// do some sanity checking
 	if (start < fBase || size == 0 || end > fEndAddress
-		|| start + (size - 1) > end)
+		|| start + (size - 1) < start || start + (size - 1) > end)
 		return B_BAD_ADDRESS;
 
 	if (addressSpec == B_EXACT_ADDRESS && area->id != RESERVED_AREA_ID) {

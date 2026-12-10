@@ -251,7 +251,10 @@ update_int_load(int i)
 	compute_load(sVectors[i].last_measure_time, sVectors[i].last_measure_active,
 		sVectors[i].load, system_time());
 
-	if (oldLoad != sVectors[i].load)
+	// The vector can have been freed since its handlers ran: the vector lock
+	// isn't held here. free_io_interrupt_vectors() clears assigned_cpu with
+	// the load lock held, so it can't change under us.
+	if (oldLoad != sVectors[i].load && sVectors[i].assigned_cpu != NULL)
 		atomic_add(&sVectors[i].assigned_cpu->load, sVectors[i].load - oldLoad);
 
 	release_spinlock(&sVectors[i].load_lock);
@@ -274,6 +277,9 @@ io_interrupt_handler(int vector, interrupt_trigger_mode triggerMode)
 	ASSERT(sVectors[vector].type != INTERRUPT_TYPE_EXCEPTION
 		&& sVectors[vector].type != INTERRUPT_TYPE_SYSCALL);
 
+	cpu_ent* cpu = get_cpu_struct();
+
+	cpu->reschedule_disabled++;
 	if (!sVectors[vector].no_lock_vector)
 		acquire_spinlock(&sVectors[vector].vector_lock);
 
@@ -283,6 +289,7 @@ io_interrupt_handler(int vector, interrupt_trigger_mode triggerMode)
 		dprintf("unhandled io interrupt %d\n", vector);
 		if (!sVectors[vector].no_lock_vector)
 			release_spinlock(&sVectors[vector].vector_lock);
+		cpu->reschedule_disabled--;
 		return B_UNHANDLED_INTERRUPT;
 	}
 #endif
@@ -354,13 +361,13 @@ io_interrupt_handler(int vector, interrupt_trigger_mode triggerMode)
 
 	if (!sVectors[vector].no_lock_vector)
 		release_spinlock(&sVectors[vector].vector_lock);
+	cpu->reschedule_disabled--;
 
 	SpinLocker vectorLocker(sVectors[vector].load_lock);
 	bigtime_t deltaTime = system_time() - start;
 	sVectors[vector].last_measure_active += deltaTime;
 	vectorLocker.Unlock();
 
-	cpu_ent* cpu = get_cpu_struct();
 	if (sVectors[vector].type == INTERRUPT_TYPE_IRQ
 		|| sVectors[vector].type == INTERRUPT_TYPE_ICI
 		|| sVectors[vector].type == INTERRUPT_TYPE_LOCAL_IRQ) {
@@ -713,7 +720,11 @@ free_io_interrupt_vectors(int32 count, int32 startVector)
 			continue;
 		}
 
+		// An interrupt that came in just before its handler was removed can
+		// still be updating the load of this vector, without the vector lock.
+		SpinLocker loadLocker(vector.load_lock);
 		vector.assigned_cpu = NULL;
+		loadLocker.Unlock();
 		sAllocatedIOInterruptVectors[startVector + i] = false;
 	}
 }

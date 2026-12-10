@@ -328,9 +328,10 @@ enum {
 	FLAG_SEND_ERROR_REPORTED	= 0x800,
 		// a send() has reported the error that closed the connection; later
 		// ones fail with EPIPE (see _ClosedSendStatus())
-	FLAG_WAS_ESTABLISHED		= 0x1000
+	FLAG_WAS_ESTABLISHED		= 0x1000,
 		// this connection reached ESTABLISHED; only then does a send() once
 		// it is CLOSED fail with the pending error or EPIPE, not ENOTCONN
+	FLAG_DELETING				= 0x2000
 };
 
 
@@ -490,13 +491,22 @@ TCPEndpoint::~TCPEndpoint()
 		put_endpoint_manager(fManager);
 	}
 
-	mutex_destroy(&fLock);
+	// A hook the timer thread has already taken off its list is not stopped
+	// by cancel_timer(): it is about to lock fLock. Destroying the lock first
+	// left it locking a destroyed mutex, which a KDEBUG kernel panics on
+	// ("using uninitialized lock" in _RetransmitTimer). Mark the endpoint
+	// (the hooks return without re-arming anything), let any such hook run,
+	// and only then destroy the lock. Nothing else can reach the endpoint
+	// any more: it is unbound and its socket is gone.
+	fFlags |= FLAG_DELETING;
+	mutex_unlock(&fLock);
 
-	// we need to wait for all timers to return
 	gStackModule->wait_for_timer(&fRetransmitTimer);
 	gStackModule->wait_for_timer(&fPersistTimer);
 	gStackModule->wait_for_timer(&fDelayedAcknowledgeTimer);
 	gStackModule->wait_for_timer(&fTimeWaitTimer);
+
+	mutex_destroy(&fLock);
 
 	gDatalinkModule->put_route(Domain(), fRoute);
 }
@@ -1283,11 +1293,11 @@ TCPEndpoint::_MarkEstablished()
 status_t
 TCPEndpoint::_WaitForEstablished(MutexLocker &locker, bigtime_t timeout)
 {
-	// TODO: Checking for CLOSED seems correct, but breaks several neon tests.
-	// When investigating this, also have a look at _Close() and _HandleReset().
-	while (fState < ESTABLISHED/* && fState != CLOSED*/) {
+	while (fState < ESTABLISHED) {
 		if (socket->error != B_OK)
 			return socket->error;
+		if (fState == CLOSED)
+			return ECONNREFUSED;
 
 		status_t status = _WaitForCondition(fSendCondition, locker, timeout);
 		if (status < B_OK)
@@ -1460,7 +1470,9 @@ TCPEndpoint::_UpdateReceiveBuffer()
 
 	// Round to the window shift and max segment size.
 	uint32 newWindowShifted = newWindowSize >> fReceiveWindowShift;
-	const uint32 maxSegmentShifted = fReceiveMaxSegmentSize >> fReceiveWindowShift;
+	// (a large window shift can make the shifted segment size 0)
+	const uint32 maxSegmentShifted
+		= max_c(fReceiveMaxSegmentSize >> fReceiveWindowShift, 1);
 	newWindowShifted = (newWindowShifted / maxSegmentShifted) * maxSegmentShifted;
 	newWindowSize = newWindowShifted << fReceiveWindowShift;
 
@@ -1610,7 +1622,6 @@ TCPEndpoint::_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 	// Reset local address, so we don't end up with an invalid address in case of failure
 	(*LocalAddress())->sa_len = 0;
 
-	// TODO: proper error handling!
 	if (ProtocolSocket::Open() != B_OK) {
 		T(Error(this, "opening failed", __LINE__));
 		return DROP;
@@ -1623,10 +1634,14 @@ TCPEndpoint::_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 
 	if (fManager->BindChild(this, buffer->destination) != B_OK) {
 		T(Error(this, "binding failed", __LINE__));
+		fState = CLOSED;
+		T(State(this));
 		return DROP;
 	}
 	if (_PrepareSendPath(buffer->source) != B_OK) {
 		T(Error(this, "prepare send faild", __LINE__));
+		fState = CLOSED;
+		T(State(this));
 		return DROP;
 	}
 
@@ -1684,8 +1699,12 @@ TCPEndpoint::_ListenReceive(tcp_segment_header& segment, net_buffer* buffer)
 		return DROP;
 	}
 
-	return ((TCPEndpoint *)newSocket->first_protocol)->_Spawn(this,
-		segment, buffer);
+	TCPEndpoint* child = (TCPEndpoint*)newSocket->first_protocol;
+	int32 action = child->_Spawn(this, segment, buffer);
+	// Defer set_aborted() until the child lock is released.
+	if (child->State() == CLOSED)
+		gSocketModule->set_aborted(newSocket);
+	return action;
 }
 
 
@@ -1697,8 +1716,16 @@ TCPEndpoint::_SynchronizeSentReceive(tcp_segment_header &segment,
 
 	if ((segment.flags & TCP_FLAG_ACKNOWLEDGE) != 0
 		&& (fInitialSendSequence >= segment.acknowledge
-			|| fSendMax < segment.acknowledge))
+			|| fSendMax < segment.acknowledge)) {
+		// RFC 9293 section 3.10.7.3: an unacceptable ACK is answered with
+		// <SEQ=SEG.ACK><CTL=RST> (sent by tcp_receive_data(), as we stay in
+		// SYNCHRONIZE_SENT), unless it is itself a RST, which is just dropped.
+		// Either way the SYN is retransmitted: such a RST typically comes
+		// from a peer TIME_WAIT endpoint of an earlier connection.
+		if ((segment.flags & TCP_FLAG_RESET) != 0)
+			return DROP;
 		return DROP | RESET;
+	}
 
 	if (segment.flags & TCP_FLAG_RESET) {
 		_HandleReset(ECONNREFUSED);
@@ -2088,6 +2115,41 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 }
 
 
+/*!	Implements the TIME_WAIT reopen of RFC 6191 (as Linux does): a new SYN
+	whose timestamp is not older than the last one received and that is
+	beyond the old connection, by timestamp or sequence number, retires this
+	endpoint, so that tcp_receive_data() can hand the SYN to the listener.
+	Only an endpoint the user has closed can be retired, and only while its
+	2MSL timer is still pending, as cancelling it hands us the reference
+	Free() acquired for it, released by SegmentReceived() on return.
+*/
+bool
+TCPEndpoint::_RetireForSynchronize(tcp_segment_header& segment)
+{
+	if ((segment.flags & (TCP_FLAG_SYNCHRONIZE | TCP_FLAG_ACKNOWLEDGE
+			| TCP_FLAG_RESET)) != TCP_FLAG_SYNCHRONIZE
+		|| (fFlags & FLAG_CLOSED) == 0)
+		return false;
+
+	int32 timestampDelta = 0;
+	if ((fFlags & FLAG_OPTION_TIMESTAMP) != 0
+		&& (segment.options & TCP_HAS_TIMESTAMPS) != 0)
+		timestampDelta = (int32)(segment.timestamp_value - fReceivedTimestamp);
+
+	if (timestampDelta < 0 || (timestampDelta == 0
+			&& tcp_sequence(segment.sequence) <= fReceiveNext))
+		return false;
+
+	if (!gStackModule->cancel_timer(&fTimeWaitTimer))
+		return false;
+
+	fState = CLOSED;
+	T(State(this));
+	fFlags |= FLAG_DELETE_ON_CLOSE;
+	return true;
+}
+
+
 int32
 TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 {
@@ -2112,6 +2174,13 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 			segmentAction = _SynchronizeSentReceive(segment, buffer);
 			break;
 
+		case TIME_WAIT:
+			if (_RetireForSynchronize(segment)) {
+				segmentAction = REDISPATCH;
+				break;
+			}
+			// fall through
+
 		case SYNCHRONIZE_RECEIVED:
 		case ESTABLISHED:
 		case FINISH_RECEIVED:
@@ -2119,7 +2188,6 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 		case FINISH_SENT:
 		case FINISH_ACKNOWLEDGED:
 		case CLOSING:
-		case TIME_WAIT:
 		case CLOSED:
 			segmentAction = _Receive(segment, buffer);
 			break;
@@ -2135,8 +2203,10 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 		_SendQueued();
 
 	// handle RESET action separately to use actual connection
-	// to generate the segment information
-	if ((segmentAction & RESET) != 0 && _SendReset(true) == B_OK) {
+	// to generate the segment information; in SYNCHRONIZE_SENT, the reset
+	// answers an unacceptable ACK, so it is left to tcp_receive_data()
+	if ((segmentAction & RESET) != 0 && fState != SYNCHRONIZE_SENT
+		&& _SendReset(true) == B_OK) {
 		fState = CLOSED;
 		segmentAction &= ~RESET;
 	}
@@ -2924,7 +2994,8 @@ TCPEndpoint::_RetransmitTimer(net_timer* timer, void* _endpoint)
 	T(TimerTriggered(endpoint, "retransmit"));
 
 	MutexLocker locker(endpoint->fLock);
-	if (!locker.IsLocked() || gStackModule->is_timer_active(timer))
+	if (!locker.IsLocked() || gStackModule->is_timer_active(timer)
+		|| (endpoint->fFlags & FLAG_DELETING) != 0)
 		return;
 
 	if (!endpoint->_Retransmit())
@@ -2954,7 +3025,8 @@ TCPEndpoint::_PersistTimer(net_timer* timer, void* _endpoint)
 		return;
 
 	// the timer might not have been canceled early enough
-	if (endpoint->State() == CLOSED)
+	if (endpoint->State() == CLOSED
+		|| (endpoint->fFlags & FLAG_DELETING) != 0)
 		return;
 
 	endpoint->_SendQueued(true);
@@ -2972,7 +3044,8 @@ TCPEndpoint::_DelayedAcknowledgeTimer(net_timer* timer, void* _endpoint)
 		return;
 
 	// the timer might not have been canceled early enough
-	if (endpoint->State() == CLOSED)
+	if (endpoint->State() == CLOSED
+		|| (endpoint->fFlags & FLAG_DELETING) != 0)
 		return;
 
 	endpoint->_SendAcknowledge();
@@ -2986,7 +3059,7 @@ TCPEndpoint::_TimeWaitTimer(net_timer* timer, void* _endpoint)
 	T(TimerTriggered(endpoint, "time-wait"));
 
 	MutexLocker locker(endpoint->fLock);
-	if (!locker.IsLocked())
+	if (!locker.IsLocked() || (endpoint->fFlags & FLAG_DELETING) != 0)
 		return;
 
 	if ((endpoint->fFlags & FLAG_CLOSED) == 0) {

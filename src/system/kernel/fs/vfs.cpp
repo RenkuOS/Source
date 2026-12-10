@@ -1063,7 +1063,10 @@ static status_t
 dec_vnode_ref_count(struct vnode* vnode, bool alwaysFree, bool reenter)
 {
 	ReadLocker locker(sVnodeLock);
-	AutoLocker<Vnode> nodeLocker(vnode);
+	// Not AutoLocker(vnode): its NULL check makes GCC warn about a NULL vnode
+	// in the atomic_add() below when KDEBUG is off.
+	vnode->Lock();
+	AutoLocker<Vnode> nodeLocker(vnode, true);
 
 	const int32 oldRefCount = atomic_add(&vnode->ref_count, -1);
 	ASSERT_PRINT(oldRefCount > 0, "vnode %p\n", vnode);
@@ -2072,8 +2075,8 @@ get_root_vnode(bool kernel)
 	Neither the returned path nor the leaf name can be expected to be
 	canonical.
 
-	\param path The path to be analyzed. Must be able to store at least one
-		   additional character.
+	\param path The path to be analyzed. Must be a buffer of
+		   B_PATH_NAME_LENGTH bytes.
 	\param filename The buffer into which the leaf name will be written.
 		   Must be of size B_FILE_NAME_LENGTH at least.
 	\return \c B_OK, if everything went fine, \c B_NAME_TOO_LONG, if the leaf
@@ -2113,6 +2116,11 @@ get_dir_path_and_leaf(char* path, char* filename)
 
 		// normal leaf: replace the leaf portion of the path with a '.'
 		if (strlcpy(filename, last, B_FILE_NAME_LENGTH) >= B_FILE_NAME_LENGTH)
+			return B_NAME_TOO_LONG;
+
+		// "./" is one character longer than a one character leaf: it must
+		// still fit the B_PATH_NAME_LENGTH buffer of every caller.
+		if ((size_t)(last - path) + 3 > B_PATH_NAME_LENGTH)
 			return B_NAME_TOO_LONG;
 
 		last[0] = '.';
@@ -2922,18 +2930,17 @@ get_new_fd(struct fd_ops* ops, struct fs_mount* mount, struct vnode* vnode,
 	}
 
 	io_context* context = get_current_io_context(kernel);
+	WriteLocker contextLocker(context->lock);
 	fd = new_fd(context, descriptor);
 	if (fd < 0) {
+		contextLocker.Unlock();
 		descriptor->ops = NULL;
 		put_fd(descriptor);
 		return B_NO_MORE_FDS;
 	}
 
-	rw_lock_write_lock(&context->lock);
 	fd_set_close_on_exec(context, fd, (openMode & O_CLOEXEC) != 0);
 	fd_set_close_on_fork(context, fd, (openMode & O_CLOFORK) != 0);
-	rw_lock_write_unlock(&context->lock);
-
 	return fd;
 }
 
@@ -3246,12 +3253,11 @@ dump_mount(int argc, char** argv)
 		return 0;
 	}
 
-	ulong val = parse_expression(argv[1]);
-	uint32 id = val;
+	uint64 val = parse_expression(argv[1]);
 
-	struct fs_mount* mount = sMountsTable->Lookup(id);
+	struct fs_mount* mount = sMountsTable->Lookup(val);
 	if (mount == NULL) {
-		if (IS_USER_ADDRESS(id)) {
+		if (IS_USER_ADDRESS(val)) {
 			kprintf("fs_mount not found\n");
 			return 0;
 		}
@@ -3467,7 +3473,7 @@ dump_io_context(int argc, char** argv)
 }
 
 
-int
+static int
 dump_vnode_usage(int argc, char** argv)
 {
 	if (argc != 1) {
@@ -3484,6 +3490,7 @@ dump_vnode_usage(int argc, char** argv)
 		count - sUnusedVnodes);
 	return 0;
 }
+
 
 #endif	// ADD_DEBUGGER_COMMANDS
 
@@ -5047,6 +5054,7 @@ vfs_new_io_context(const io_context* parentContext, bool purgeCloseOnExec)
 		tableSize = DEFAULT_FD_TABLE_SIZE;
 
 	if (vfs_resize_fd_table(context, tableSize) != B_OK) {
+		contextLocker.Unlock();
 		free(context);
 		return NULL;
 	}
@@ -5080,8 +5088,8 @@ vfs_new_io_context(const io_context* parentContext, bool purgeCloseOnExec)
 
 			context->fds[i] = descriptor;
 			context->num_used_fds++;
-			atomic_add(&descriptor->ref_count, 1);
-			atomic_add(&descriptor->open_count, 1);
+			inc_fd_ref_count(descriptor);
+			inc_fd_open_count(descriptor);
 
 			if (closeOnExec)
 				fd_set_close_on_exec(context, i, true);
@@ -6451,16 +6459,15 @@ common_fcntl(int fd, int op, size_t argument, bool kernel)
 		case F_DUPFD_CLOEXEC:
 		case F_DUPFD_CLOFORK:
 		{
-			status = new_fd_etc(context, descriptor.Get(), (int)argument);
+			WriteLocker contextLocker(context->lock);
+			status = dup_fd_etc(context, descriptor.Get(), (int)argument);
 			if (status >= 0) {
-				rw_lock_write_lock(&context->lock);
 				if (op == F_DUPFD_CLOEXEC)
 					fd_set_close_on_exec(context, status, true);
 				else if (op == F_DUPFD_CLOFORK)
 					fd_set_close_on_fork(context, status, true);
-				rw_lock_write_unlock(&context->lock);
 
-				atomic_add(&descriptor->ref_count, 1);
+				inc_fd_ref_count(descriptor.Get());
 			}
 			break;
 		}
@@ -6754,10 +6761,6 @@ common_unlink(int fd, char* path, bool kernel)
 		status = FS_CALL(vnode.Get(), unlink, filename);
 	else
 		status = B_READ_ONLY_DEVICE;
-
-	// If nobody else is using this vnode, we don't want this removal
-	// to go through the vnode undertaker, so release it directly.
-	dec_vnode_ref_count(vnode.Detach(), true, false);
 
 	return status;
 }
@@ -9804,13 +9807,10 @@ _user_create_pipe(int* userFDs, int flags)
 	}
 
 	// Everything looks good so far. Open two FDs for reading respectively
-	// writing, O_NONBLOCK to avoid blocking on open with O_RDONLY
+	// writing, O_NONBLOCK to avoid blocking on open
 	int fds[2];
 	fds[0] = open_vnode(vnode, O_RDONLY | O_NONBLOCK | flags, false);
-	fds[1] = open_vnode(vnode, O_WRONLY | flags, false);
-	// Reset O_NONBLOCK if requested
-	if ((flags & O_NONBLOCK) == 0)
-		common_fcntl(fds[0], F_SETFL, flags & O_NONBLOCK, false);
+	fds[1] = open_vnode(vnode, O_WRONLY | O_NONBLOCK | flags, false);
 
 	FDCloser closer0(fds[0], false);
 	FDCloser closer1(fds[1], false);
@@ -9819,6 +9819,12 @@ _user_create_pipe(int* userFDs, int flags)
 
 	// copy FDs to userland
 	if (status == B_OK) {
+		// Reset O_NONBLOCK if requested
+		if ((flags & O_NONBLOCK) == 0) {
+			common_fcntl(fds[0], F_SETFL, flags & O_NONBLOCK, false);
+			common_fcntl(fds[1], F_SETFL, flags & O_NONBLOCK, false);
+		}
+
 		if (!IS_USER_ADDRESS(userFDs)
 			|| user_memcpy(userFDs, fds, sizeof(fds)) != B_OK) {
 			status = B_BAD_ADDRESS;
@@ -9829,6 +9835,12 @@ _user_create_pipe(int* userFDs, int flags)
 	if (status == B_OK) {
 		closer0.Detach();
 		closer1.Detach();
+	} else {
+		// release node references which aren't bound to a fd
+		if (fds[0] < 0)
+			put_vnode(vnode);
+		if (fds[1] < 0)
+			put_vnode(vnode);
 	}
 
 	return status;

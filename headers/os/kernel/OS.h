@@ -392,6 +392,7 @@ extern status_t		convert_to_pthread(thread_id thread, pthread_t *_thread);
 extern unsigned long real_time_clock(void);
 extern void			set_real_time_clock(unsigned long secsSinceJan1st1970);
 extern bigtime_t	real_time_clock_usecs(void);
+extern void			set_real_time_clock_usecs(bigtime_t usecsSinceJan1st1970);
 extern bigtime_t	system_time(void);
 						/* time since booting in microseconds */
 extern nanotime_t	system_time_nsecs(void);
@@ -537,7 +538,11 @@ enum cpu_vendor {
 	B_CPU_VENDOR_NEC,
 	B_CPU_VENDOR_HYGON,
 	B_CPU_VENDOR_SUN,
-	B_CPU_VENDOR_FUJITSU
+	B_CPU_VENDOR_FUJITSU,
+	B_CPU_VENDOR_SIFIVE,
+	B_CPU_VENDOR_ARM,
+	B_CPU_VENDOR_APPLE,
+	B_CPU_VENDOR_QUALCOMM
 };
 
 typedef struct {
@@ -547,6 +552,9 @@ typedef struct {
 typedef struct {
 	enum cpu_vendor			vendor;
 	uint32					cache_line_size;
+	uint32					isa_level;
+		/* arm64: (major << 8) | minor of ARMv<major>.<minor>-A; 0 if unknown.
+		   Fits the union's existing size on every architecture. */
 } cpu_topology_package_info;
 
 typedef struct {

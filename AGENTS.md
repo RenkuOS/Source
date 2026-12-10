@@ -55,9 +55,8 @@ As a general rule:
 
 - ~400 changed lines is routine.
 - 1,000 changed lines requires an explicit splitting plan or the appropriate approval.
-- Changes spanning more than two subsystems should normally be split.
 
-If a change genuinely requires touching multiple subsystems, explain why rather than silently expanding its scope.
+There is no limit on how many subsystems one change may touch. If a change touches several, say in the PR why they belong together. A reviewer may still ask for a split.
 
 ## Testing and Verification
 
@@ -238,7 +237,7 @@ As of September 2026:
 - `main` is protected.
 - One write-access approval is required.
 - Required CI includes policy checks, x86_64 build, and x86_64 boot.
-- 32-bit x86 is a planned Tier 1 target but is currently suspended from the CI matrix.
+- 32-bit x86 is a planned Tier 1 target. Since October 2026, every pull request builds and boots it as the `x86_gcc2h` hybrid. Since 2026-11-30, a failure there that the change causes blocks the merge.
 - `MAINTAINERS` and `CODEOWNERS` are not yet established.
 - Reviewer assignment is therefore not yet automatic.
 - Some proposed review rules are policy expectations rather than GitHub-enforced gates.
