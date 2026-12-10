@@ -8,6 +8,7 @@
 #include "MediaConverterWindow.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -831,6 +832,7 @@ MediaConverterWindow::SourceFileSelectionChanged()
 	// update duration text controls
 	fStartDurationTC->SetText("0");
 	fEndDurationTC->SetText(duration.String());
+	fFullEndText = duration;
 }
 
 
@@ -862,17 +864,30 @@ MediaConverterWindow::IsEnabled()
 }
 
 
-const char*
-MediaConverterWindow::StartDuration() const
+/*!	Returns the selected file and the start and end times (in microseconds)
+	the user chose for it; an end time of 0 means "to the end of the file".
+	Returns false if no file is selected.
+*/
+bool
+MediaConverterWindow::GetTrim(entry_ref* ref, bigtime_t* _start,
+	bigtime_t* _end)
 {
-	return fStartDurationTC->Text();
-}
+	BMediaFile* file;
+	if (GetSourceFileAt(fListView->CurrentSelection(), &file, ref) != B_OK)
+		return false;
 
+	int64 start = strtoll(fStartDurationTC->Text(), NULL, 10);
+	int64 end = strtoll(fEndDurationTC->Text(), NULL, 10);
+	if (fFullEndText == fEndDurationTC->Text()) {
+		// This is the length of the file, as filled in when it was
+		// selected. It is rounded down to milliseconds, so use the end of
+		// the file instead of cutting off its last frame.
+		end = 0;
+	}
 
-const char*
-MediaConverterWindow::EndDuration() const
-{
-	return fEndDurationTC->Text();
+	*_start = max_c(start, 0) * 1000;
+	*_end = max_c(end, 0) * 1000;
+	return true;
 }
 
 

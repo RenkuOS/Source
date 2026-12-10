@@ -34,6 +34,17 @@
 const char APP_SIGNATURE[] = "application/x-vnd.Haiku-MediaConverter";
 
 
+static int32
+progress_percent(bigtime_t time, bigtime_t start, bigtime_t stop)
+{
+	if (stop <= start)
+		return 0;
+
+	int64 percent = (time - start) * 100 / (stop - start);
+	return (int32)max_c(0, min_c(100, percent));
+}
+
+
 MediaConverterApp::MediaConverterApp()
 	:
 	BApplication(APP_SIGNATURE),
@@ -249,15 +260,16 @@ MediaConverterApp::_RunConvertEntry(void* castToMediaConverterApp)
 void
 MediaConverterApp::_RunConvert()
 {
-	bigtime_t start = 0;
-	bigtime_t end = 0;
+	// The start and end times belong to the file that is selected
+	entry_ref trimRef;
+	bigtime_t trimStart = 0;
+	bigtime_t trimEnd = 0;
+	bool trim = false;
 	int32 audioQuality = 75;
 	int32 videoQuality = 75;
 
 	if (fWin->Lock()) {
-		char *a;
-		start = strtoimax(fWin->StartDuration(), &a, 0) * 1000;
-		end = strtoimax(fWin->EndDuration(), &a, 0) * 1000;
+		trim = fWin->GetTrim(&trimRef, &trimStart, &trimEnd);
 		audioQuality = fWin->AudioQuality();
 		videoQuality = fWin->VideoQuality();
 		fWin->Unlock();
@@ -320,6 +332,12 @@ MediaConverterApp::_RunConvert()
 		}
 
 		if (outFile != NULL) {
+			bigtime_t start = 0;
+			bigtime_t end = 0;
+			if (trim && inRef == trimRef) {
+				start = trimStart;
+				end = trimEnd;
+			}
 			// _ConvertFile() deletes outFile
 			r = _ConvertFile(inFile, outFile, audioCodec, videoCodec,
 				audioQuality, videoQuality, start, end);
@@ -384,8 +402,6 @@ MediaConverterApp::_ConvertFile(BMediaFile* inFile, BMediaFile* outFile,
 	uint8* audioBuffer = NULL;
 
 	// gather the necessary format information and construct output tracks
-	int64 videoFrameCount = 0;
-	int64 audioFrameCount = 0;
 
 	status_t ret = B_OK;
 	bool multiTrack = false;
@@ -558,41 +574,43 @@ MediaConverterApp::_ConvertFile(BMediaFile* inFile, BMediaFile* outFile,
 	int64 framesRead;
 	media_header mh;
 	int32 lastPercent, currPercent;
-	float completePercent;
 	BString status;
 
-	int64 start;
-	int64 end;
-	int32 stat = 0;
+	if (endDuration != 0 && endDuration <= startDuration) {
+		// not a valid range: convert the whole file
+		startDuration = 0;
+		endDuration = 0;
+	}
 
 	// read video from source and write to destination, if necessary
 	if (outVidTrack != NULL) {
 		lastPercent = -1;
-		videoFrameCount = inVidTrack->CountFrames();
-		if (endDuration == 0 || endDuration < startDuration) {
-			start = 0;
-			end = videoFrameCount;
-		} else {
-			inVidTrack->SeekToTime(&endDuration, stat);
-			end = inVidTrack->CurrentFrame();
-			inVidTrack->SeekToTime(&startDuration, stat);
-			start = inVidTrack->CurrentFrame();
-			if (end > videoFrameCount)
-				end =  videoFrameCount;
-			if (start > end)
-				start = 0;
-		}
+		bigtime_t stop = endDuration > 0 ? endDuration : inVidTrack->Duration();
+		// This goes to the key frame before the start time. The frames up to
+		// the start time are decoded, but not written. Seek also for a start
+		// time of 0: the track may have been read already.
+		bigtime_t seekTime = startDuration;
+		inVidTrack->SeekToTime(&seekTime);
 
-		framesRead = 0;
-		for (int64 i = start; (i < end) && !fCancel; i += framesRead) {
-			if ((ret = inVidTrack->ReadFrames(videoBuffer, &framesRead,
-					&mh)) != B_OK) {
+		// Read until the end of the track: CountFrames() is only an
+		// estimate for some formats.
+		for (int64 i = 0; !fCancel; i += framesRead) {
+			ret = inVidTrack->ReadFrames(videoBuffer, &framesRead, &mh);
+			if (ret == B_LAST_BUFFER_ERROR) {
+				ret = B_OK;
+				break;
+			}
+			if (ret != B_OK) {
 				fprintf(stderr, "Error reading video frame %" B_PRId64 ": %s\n", i, strerror(ret));
 				status.SetToFormat(B_TRANSLATE("Error read video frame %" B_PRId64), i);
 				SetStatusMessage(status.String());
 
 				break;
 			}
+			if (endDuration > 0 && mh.start_time >= endDuration)
+				break;
+			if (mh.start_time < startDuration)
+				continue;
 
 			if ((ret = outVidTrack->WriteFrames(videoBuffer, framesRead,
 					mh.u.encoded_video.field_flags)) != B_OK) {
@@ -602,8 +620,7 @@ MediaConverterApp::_ConvertFile(BMediaFile* inFile, BMediaFile* outFile,
 
 				break;
 			}
-			completePercent = (float)(i - start) / (float)(end - start) * 100;
-			currPercent = (int32)completePercent;
+			currPercent = progress_percent(mh.start_time, startDuration, stop);
 			if (currPercent > lastPercent) {
 				lastPercent = currPercent;
 				BString data;
@@ -627,43 +644,55 @@ MediaConverterApp::_ConvertFile(BMediaFile* inFile, BMediaFile* outFile,
 	// read audio from source and write to destination, if necessary
 	if (outAudTrack != NULL) {
 		lastPercent = -1;
+		bigtime_t stop = endDuration > 0 ? endDuration : inAudTrack->Duration();
+		bigtime_t seekTime = startDuration;
+		inAudTrack->SeekToTime(&seekTime);
 
-		audioFrameCount =  inAudTrack->CountFrames();
+		// To cut at the start and end times inside a buffer
+		size_t frameSize = (raf->format
+			& media_raw_audio_format::B_AUDIO_SIZE_MASK) * raf->channel_count;
+		double framesPerMicrosecond = raf->frame_rate / 1000000.0;
 
-		if (endDuration == 0 || endDuration < startDuration) {
-			start = 0;
-			end = audioFrameCount;
-		} else {
-			inAudTrack->SeekToTime(&endDuration, stat);
-			end = inAudTrack->CurrentFrame();
-			inAudTrack->SeekToTime(&startDuration, stat);
-			start = inAudTrack->CurrentFrame();
-			if (end > audioFrameCount)
-				end = audioFrameCount;
-			if (start > end)
-				start = 0;
-		}
-
-		for (int64 i = start; (i < end) && !fCancel; i += framesRead) {
-			if ((ret = inAudTrack->ReadFrames(audioBuffer, &framesRead,
-				&mh)) != B_OK) {
+		for (int64 i = 0; !fCancel; i += framesRead) {
+			ret = inAudTrack->ReadFrames(audioBuffer, &framesRead, &mh);
+			if (ret == B_LAST_BUFFER_ERROR) {
+				ret = B_OK;
+				break;
+			}
+			if (ret != B_OK) {
 				fprintf(stderr, "Error reading audio frames: %s\n", strerror(ret));
 				status.SetToFormat(B_TRANSLATE("Error read audio frame %" B_PRId64), i);
 				SetStatusMessage(status.String());
 
 				break;
 			}
+			if (endDuration > 0 && mh.start_time >= endDuration)
+				break;
 
-			if ((ret = outAudTrack->WriteFrames(audioBuffer,
-				framesRead)) != B_OK) {
+			int64 first = 0;
+			int64 count = framesRead;
+			if (mh.start_time < startDuration) {
+				first = (int64)((startDuration - mh.start_time)
+					* framesPerMicrosecond);
+			}
+			if (endDuration > 0) {
+				int64 last = (int64)((endDuration - mh.start_time)
+					* framesPerMicrosecond);
+				if (last < count)
+					count = last;
+			}
+			if (first >= count)
+				continue;
+
+			if ((ret = outAudTrack->WriteFrames(audioBuffer + first * frameSize,
+				count - first)) != B_OK) {
 				fprintf(stderr, "Error writing audio frames: %s\n",	strerror(ret));
 				status.SetToFormat(B_TRANSLATE("Error writing audio frame %" B_PRId64), i);
 				SetStatusMessage(status.String());
 
 				break;
 			}
-			completePercent = (float)(i - start) / (float)(end - start) * 100;
-			currPercent = (int32)completePercent;
+			currPercent = progress_percent(mh.start_time, startDuration, stop);
 			if (currPercent > lastPercent) {
 				lastPercent = currPercent;
 				BString data;
