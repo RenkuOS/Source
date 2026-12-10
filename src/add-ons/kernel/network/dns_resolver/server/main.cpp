@@ -98,20 +98,52 @@ Serialize(char** _reply, uint32* _totalSize, const struct addrinfo* ai)
 }
 
 
-status_t
-GetAddrInfo(const char* buffer)
+static status_t
+ReplyError(status_t error)
 {
+	return write_port(gReplyPort, MsgError, &error, sizeof(error));
+}
+
+
+status_t
+GetAddrInfo(char* buffer, ssize_t size)
+{
+	// The request port can be written to by any process, so the message
+	// layout must be validated before parsing: it has to consist of two
+	// NUL-terminated strings followed by exactly one addrinfo hints struct.
+	if (size < (ssize_t)(2 + sizeof(struct addrinfo)))
+		return ReplyError(B_BAD_VALUE);
+
+	const char* nodeEnd = (const char*)memchr(buffer, '\0', size);
+	if (nodeEnd == NULL)
+		return ReplyError(B_BAD_VALUE);
+
 	const char* node = buffer[0] == '\0' ? NULL : buffer;
-	uint32 nodeSize = node != NULL ? strlen(node) + 1 : 1;
+	uint32 nodeSize = (uint32)(nodeEnd - buffer) + 1;
 
-	const char* service = buffer[nodeSize] == '\0' ? NULL : buffer + nodeSize;
-	uint32 serviceSize = service != NULL ? strlen(service) + 1 : 1;
+	ssize_t remaining = size - nodeSize;
+	if (remaining < (ssize_t)(1 + sizeof(struct addrinfo)))
+		return ReplyError(B_BAD_VALUE);
 
-	const struct addrinfo* hints
-		= reinterpret_cast<const addrinfo*>(buffer + nodeSize + serviceSize);
+	const char* serviceStart = buffer + nodeSize;
+	const char* serviceEnd = (const char*)memchr(serviceStart, '\0',
+		remaining);
+	if (serviceEnd == NULL)
+		return ReplyError(B_BAD_VALUE);
+
+	const char* service = serviceStart[0] == '\0' ? NULL : serviceStart;
+	uint32 serviceSize = (uint32)(serviceEnd - serviceStart) + 1;
+
+	if ((ssize_t)(nodeSize + serviceSize + sizeof(struct addrinfo)) != size)
+		return ReplyError(B_BAD_VALUE);
+
+	// copy the hints out of the message buffer, as their alignment within
+	// the message is not guaranteed
+	struct addrinfo hints;
+	memcpy(&hints, buffer + nodeSize + serviceSize, sizeof(hints));
 
 	struct addrinfo* ai;
-	status_t result = getaddrinfo(node, service, hints, &ai);
+	status_t result = getaddrinfo(node, service, &hints, &ai);
 	if (result != B_OK)
 		return write_port(gReplyPort, MsgError, &result, sizeof(result));
 
@@ -148,7 +180,7 @@ MainLoop()
 		status_t result;
 		switch (code) {
 			case MsgGetAddrInfo:
-				result = GetAddrInfo(reinterpret_cast<char*>(buffer));
+				result = GetAddrInfo(reinterpret_cast<char*>(buffer), size);
 				break;
 
 			default:
