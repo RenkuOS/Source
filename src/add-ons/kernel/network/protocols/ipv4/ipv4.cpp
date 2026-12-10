@@ -704,6 +704,11 @@ send_fragments(ipv4_protocol* protocol, struct net_route* route,
 	uint32 fragmentOffset = 0;
 	status_t status = B_OK;
 
+	// Reject before allocating anything: the fragment offset granularity
+	// requires the MTU to fit at least one 8-byte fragment besides the header.
+	if (mtu < (uint32)headerLength + 8)
+		return EMSGSIZE;
+
 	net_buffer* headerBuffer = gBufferModule->split(buffer, headerLength);
 	if (headerBuffer == NULL)
 		return B_NO_MEMORY;
