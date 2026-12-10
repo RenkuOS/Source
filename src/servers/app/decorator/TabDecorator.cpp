@@ -257,8 +257,8 @@ TabDecorator::_DoLayout()
 
 		case B_BORDERED_WINDOW_LOOK:
 			// a rounded panel has no frame: its shadow shows its edge
-			fBorderWidth = (fTopTab->flags & B_ROUNDED_WINDOW) != 0
-				&& RoundedDecorator::IsActive(GetDesktop()) ? 0 : 1;
+			fBorderWidth = RoundedDecorator::IsRoundedPanel(this,
+				fTopTab->look, fTopTab->flags) ? 0 : 1;
 			break;
 
 		default:

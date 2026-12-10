@@ -35,6 +35,17 @@ public:
 	// Whether there is a compositor to cut off corners, and the user wants that.
 	static	bool				IsActive(Desktop* desktop);
 
+	// Whether the compositor rounds the corners of the window a decorator
+	// decorates. If it does, and shape isn't NULL, gives it the rounded shape.
+	static	bool				RoundsCorners(Decorator* decorator,
+									std::vector<Decorator::ShapeRect>* shape
+										= NULL);
+
+	// Whether a decorator rounds a window as a panel (B_ROUNDED_WINDOW),
+	// which then has no frame.
+	static	bool				IsRoundedPanel(Decorator* decorator,
+									window_look look, uint32 flags);
+
 	// Gives a shape from Decorator::GetShape() the radii that go with a look.
 	static	void				RoundShape(
 									std::vector<Decorator::ShapeRect>& shape,

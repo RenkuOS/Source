@@ -337,10 +337,9 @@ StyleDecorator::_DrawFrame(BRect rect)
 bool
 StyleDecorator::_IsRoundedPanel() const
 {
-	return fTopTab != NULL && fTopTab->look == B_BORDERED_WINDOW_LOOK
-		&& (fTopTab->flags & B_ROUNDED_WINDOW) != 0
-		&& RoundedDecorator::IsActive(
-			const_cast<StyleDecorator*>(this)->GetDesktop());
+	return fTopTab != NULL
+		&& RoundedDecorator::IsRoundedPanel(
+			const_cast<StyleDecorator*>(this), fTopTab->look, fTopTab->flags);
 }
 
 

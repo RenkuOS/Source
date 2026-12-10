@@ -10,6 +10,7 @@
 
 #include <WindowPrivate.h>
 
+#include "DefaultDecorator.h"
 #include "Desktop.h"
 #include "DesktopSettings.h"
 #include "DrawingEngine.h"
@@ -29,6 +30,37 @@ RoundedDecorator::IsActive(Desktop* desktop)
 {
 	return desktop != NULL && desktop->GetCompositor() != NULL
 		&& DesktopSettings(desktop).CompositedRoundedCorners();
+}
+
+
+/*static*/ bool
+RoundedDecorator::RoundsCorners(Decorator* decorator,
+	std::vector<Decorator::ShapeRect>* shape)
+{
+	DefaultDecorator* standard = dynamic_cast<DefaultDecorator*>(decorator);
+	if (standard != NULL && standard->HasRoundedCorners()) {
+		if (shape != NULL)
+			standard->GetRoundedShape(*shape);
+		return true;
+	}
+
+	RoundedDecorator* rounded = dynamic_cast<RoundedDecorator*>(decorator);
+	if (rounded != NULL && IsActive(decorator->GetDesktop())) {
+		if (shape != NULL)
+			rounded->GetRoundedShape(*shape);
+		return true;
+	}
+
+	return false;
+}
+
+
+/*static*/ bool
+RoundedDecorator::IsRoundedPanel(Decorator* decorator, window_look look,
+	uint32 flags)
+{
+	return look == B_BORDERED_WINDOW_LOOK && (flags & B_ROUNDED_WINDOW) != 0
+		&& RoundsCorners(decorator);
 }
 
 
