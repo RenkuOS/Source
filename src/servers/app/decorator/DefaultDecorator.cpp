@@ -341,13 +341,13 @@ DefaultDecorator::_DrawFrame(BRect rect)
 					const int outer = (int)ceilf(fBorderWidth / 5.0f);
 					_DrawTabFoot(outer);
 
-					// grey along the bottom of the tab
+					// grey along the whole bottom of the tab
 					// (overwrites "white" from frame)
 					const int overdraw = (int)ceilf(fBorderWidth / 5.0f);
 					for (int i = outer; i < outer + overdraw; i++) {
 						fDrawingEngine->StrokeLine(
-							BPoint(fTitleBarRect.left + 2, fTitleBarRect.bottom + i),
-							BPoint(fTitleBarRect.right - 2, fTitleBarRect.bottom + i),
+							BPoint(fTitleBarRect.left, fTitleBarRect.bottom + i),
+							BPoint(fTitleBarRect.right, fTitleBarRect.bottom + i),
 							colors[2]);
 					}
 				}
@@ -414,13 +414,13 @@ DefaultDecorator::_DrawFrame(BRect rect)
 					const int outer = (int)ceilf(fBorderWidth / 3.0f);
 					_DrawTabFoot(outer);
 
-					// grey along the bottom of the tab
+					// grey along the whole bottom of the tab
 					// (overwrites "white" from frame)
 					const int overdraw = (int)ceilf(fBorderWidth / 5.0f);
 					for (int i = outer; i < outer + overdraw; i++) {
 						fDrawingEngine->StrokeLine(
-							BPoint(fTitleBarRect.left + 2, fTitleBarRect.bottom + i),
-							BPoint(fTitleBarRect.right - 2, fTitleBarRect.bottom + i),
+							BPoint(fTitleBarRect.left, fTitleBarRect.bottom + i),
+							BPoint(fTitleBarRect.right, fTitleBarRect.bottom + i),
 							colors[2]);
 					}
 				}
