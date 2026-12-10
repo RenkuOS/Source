@@ -615,8 +615,14 @@ reset_port(usb_device _hub, uint8 portIndex)
 	if (!object.IsSet() || (object->Type() & USB_OBJECT_HUB) == 0)
 		return B_DEV_INVALID_PIPE;
 
+	// As documented in USB3.h, the attached device goes away and comes
+	// back as a new one: the explore thread resets the port while it sets
+	// the device up again. A bare port reset would leave the device at
+	// address 0 while the stack still talks to its old address.
 	Hub *hub = (Hub *)object.Get();
-	return hub->ResetPort(portIndex);
+	hub->RequestReenumerate(portIndex);
+	gUSBStack->TriggerExplore();
+	return B_OK;
 }
 
 

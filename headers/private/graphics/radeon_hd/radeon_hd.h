@@ -233,6 +233,9 @@ struct radeon_shared_info {
 	area_id			frame_buffer_area;		// area of memory mapped FB
 	addr_t			frame_buffer_phys;		// card PCI BAR address of FB
 	uint32			frame_buffer_size;		// FB size mapped
+	uint32			display_memory_size;
+		// bytes from the start of the FB the screen must fit in, 0 if the
+		// whole FB; the render node hands out the memory above it
 
 	bool			has_edid;
 	edid1_info		edid_info;

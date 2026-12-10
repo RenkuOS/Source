@@ -99,6 +99,8 @@ public:
 			bool				CompositedWobblyWindows() const;
 			void				SetCompositedWobbliness(uint8 wobbliness);
 			uint8				CompositedWobbliness() const;
+			void				SetCompositedLampEffect(bool lamp);
+			bool				CompositedLampEffect() const;
 			void				SetHinting(uint8 hinting);
 			uint8				Hinting() const;
 			void				SetSubpixelAverageWeight(uint8 averageWeight);
@@ -138,6 +140,7 @@ private:
 			bool				fCompositedDragTransparency;
 			bool				fCompositedWobblyWindows;
 			uint8				fCompositedWobbliness;
+			bool				fCompositedLampEffect;
 			BString				fControlLook;
 
 			server_read_only_memory& fShared;

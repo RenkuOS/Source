@@ -42,6 +42,7 @@ extern "C" {
 #	include <sys/kernel.h>
 #	include <sys/mbuf.h>
 #	include <sys/bus.h>
+#	include <sys/priv.h>
 #	include <sys/sockio.h>
 
 #	include <net/if.h>
@@ -82,33 +83,35 @@ static net_notifications_module_info* sNotificationModule;
 /*
  * priv(9) NET80211 checks.
  * Return 0 if operation is allowed, E* (usually EPERM) otherwise.
+ * As on FreeBSD, only the superuser may read keys or manage the VAP; any user
+ * can open the device node, so the device does not limit this by itself.
  */
 int
 ieee80211_priv_check_vap_getkey(u_long cmd __unused,
      struct ieee80211vap *vap __unused, struct ifnet *ifp __unused)
 {
-	return 0;
+	return priv_check(NULL, PRIV_NET80211_GETKEY);
 }
 
 int
 ieee80211_priv_check_vap_manage(u_long cmd __unused,
      struct ieee80211vap *vap __unused, struct ifnet *ifp __unused)
 {
-	return 0;
+	return priv_check(NULL, PRIV_NET80211_MANAGE);
 }
 
 int
 ieee80211_priv_check_vap_setmac(u_long cmd __unused,
      struct ieee80211vap *vap __unused, struct ifnet *ifp __unused)
 {
-	return 0;
+	return priv_check(NULL, PRIV_NET80211_MANAGE);
 }
 
 int
 ieee80211_priv_check_create_vap(u_long cmd __unused,
     struct ieee80211vap *vap __unused, struct ifnet *ifp __unused)
 {
-	return 0;
+	return priv_check(NULL, PRIV_NET80211_MANAGE);
 }
 
 
@@ -240,10 +243,18 @@ wlan_control(void* cookie, uint32 op, void* arg, size_t length)
 			if (user_memcpy(&request, arg, sizeof(struct ieee80211req)) != B_OK)
 				return B_BAD_ADDRESS;
 
-			if (request.i_type == IEEE80211_IOC_HAIKU_COMPAT_WLAN_UP)
-				return wlan_open(cookie);
-			else if (request.i_type == IEEE80211_IOC_HAIKU_COMPAT_WLAN_DOWN)
+			if (request.i_type == IEEE80211_IOC_HAIKU_COMPAT_WLAN_UP
+				|| request.i_type == IEEE80211_IOC_HAIKU_COMPAT_WLAN_DOWN) {
+				// These change the interface state, so they are only valid
+				// as set requests, and only for those who may manage it.
+				if (op != SIOCS80211)
+					return B_BAD_VALUE;
+				if (priv_check(NULL, PRIV_NET80211_MANAGE) != 0)
+					return B_NOT_ALLOWED;
+				if (request.i_type == IEEE80211_IOC_HAIKU_COMPAT_WLAN_UP)
+					return wlan_open(cookie);
 				return wlan_close(cookie);
+			}
 
 			TRACE("wlan_control: %" B_PRIu32 ", %d\n", op, request.i_type);
 			status_t status = ifp->if_ioctl(ifp, op, (caddr_t)&request);

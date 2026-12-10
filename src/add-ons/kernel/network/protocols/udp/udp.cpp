@@ -632,7 +632,11 @@ UdpDomainSupport::_DemuxUnicast(net_buffer* buffer)
 		return B_NAME_NOT_FOUND;
 	}
 
-	endpoint->StoreData(buffer);
+	// A unicast datagram has a single recipient: hand the buffer itself to
+	// the socket instead of a clone. Enqueue() only takes it on success.
+	if (endpoint->Enqueue(buffer) != B_OK)
+		gBufferModule->free(buffer);
+
 	return B_OK;
 }
 
@@ -759,6 +763,10 @@ UdpEndpointManager::ReceiveData(net_buffer *buffer)
 		return status;
 	}
 
+	// On success, a unicast buffer belongs to the socket queue and may
+	// already have been read and freed, so decide this before the demux.
+	const bool broadcast = (buffer->msg_flags & MSG_BCAST) != 0;
+
 	status = domainSupport->DemuxIncomingBuffer(buffer);
 	if (status != B_OK) {
 		TRACE_EPM("  ReceiveData(): no endpoint.");
@@ -768,7 +776,9 @@ UdpEndpointManager::ReceiveData(net_buffer *buffer)
 		return B_ERROR;
 	}
 
-	gBufferModule->free(buffer);
+	// Broadcast delivery cloned the buffer for each socket.
+	if (broadcast)
+		gBufferModule->free(buffer);
 	return B_OK;
 }
 
@@ -1408,6 +1418,7 @@ udp_error_received(net_error error, net_error_data* errorData, net_buffer* buffe
 			notifyError = EMSGSIZE;
 			break;
 		case B_NET_ERROR_PARAMETER_PROBLEM:
+		case B_NET_ERROR_UNREACH_BEYONDSCOPE:
 			notifyError = ENOPROTOOPT;
 			break;
 
@@ -1437,7 +1448,7 @@ udp_process_ancillary_data_no_container(net_protocol *protocol,
 	net_buffer* buffer, void *data, size_t dataSize)
 {
 	return protocol->next->module->process_ancillary_data_no_container(
-		protocol, buffer, data, dataSize);
+		protocol->next, buffer, data, dataSize);
 }
 
 

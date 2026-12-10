@@ -23,6 +23,8 @@
 device_manager_info* gDeviceManager;
 i2c_for_controller_interface* gI2c;
 acpi_module_info* gACPI;
+static int32 sACPIUsers;
+	// front-ends that hold the ACPI module, see pch_i2c_acpi_std_ops()
 static pci_module_info* sPCI;
 
 
@@ -218,6 +220,44 @@ set_sim(i2c_bus_cookie cookie, i2c_bus sim)
 }
 
 
+/*!	Ends a transfer that was left unfinished, so the next one can start.
+
+	When a read times out, the read commands that are still queued never get
+	a STOP. The controller then holds SCL low and waits for more commands
+	(MST_ON_HOLD), and IC_STATUS keeps reporting activity. Every later transfer
+	sees the activity and gives up with B_BUSY, so a device on this bus stops
+	working until reboot. Like Linux's __i2c_dw_disable(), abort the transfer
+	(the controller sends a STOP and flushes the TX FIFO), drop the bytes left
+	in the receive FIFO, then disable the controller.
+*/
+static void
+recover_controller(pch_i2c_sim_info* bus)
+{
+	write32(bus->registers + PCH_IC_INTR_MASK, 0);
+
+	if ((read32(bus->registers + PCH_IC_ENABLE_STATUS)
+			& PCH_IC_ENABLE_ENABLE) != 0) {
+		write32(bus->registers + PCH_IC_ENABLE,
+			read32(bus->registers + PCH_IC_ENABLE) | PCH_IC_ENABLE_ABORT);
+		for (int tries = 100; tries > 0; tries--) {
+			if ((read32(bus->registers + PCH_IC_ENABLE)
+					& PCH_IC_ENABLE_ABORT) == 0) {
+				break;
+			}
+			snooze(100);
+		}
+	}
+
+	for (int tries = 64; tries > 0
+			&& read32(bus->registers + PCH_IC_RXFLR) > 0; tries--) {
+		read32(bus->registers + PCH_IC_DATA_CMD);
+	}
+
+	enable_device(bus, false);
+	read32(bus->registers + PCH_IC_CLR_INTR);
+}
+
+
 static status_t
 exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 	const void *cmdBuffer, size_t cmdLength, void* dataBuffer,
@@ -238,8 +278,15 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 	}
 
 	if ((status & PCH_IC_STATUS_ACTIVITY) != 0) {
-		bus->busy = 0;
-		return B_BUSY;
+		// a previous transfer was left on hold: end it and look again
+		ERROR("exec_command: bus stuck, raw intr stat %08" B_PRIx32
+			", recovering\n", read32(bus->registers + PCH_IC_RAW_INTR_STAT));
+		recover_controller(bus);
+		status = read32(bus->registers + PCH_IC_STATUS);
+		if ((status & PCH_IC_STATUS_ACTIVITY) != 0) {
+			bus->busy = 0;
+			return B_BUSY;
+		}
 	}
 
 	TRACE("exec_command: write slave address\n");
@@ -309,40 +356,44 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 
 		// here read the data if needed
 		while (IS_READ_OP(op) && (txLimit == 0 || i == dataLength)) {
-			ConditionVariableEntry waiter;
-			bus->wait_read.Add(&waiter);
-
 			write32(bus->registers + PCH_IC_INTR_MASK,
 				PCH_IC_INTR_STAT_RX_FULL | PCH_IC_INTR_STAT_TX_ABRT);
 
-			uint32 rxBytes = read32(bus->registers + PCH_IC_RXFLR);
-			if (rxBytes == 0 && bus->error != B_OK) {
+			// Sleep until the interrupt handler wakes us up. A wake-up does
+			// not mean that bytes arrived: it can come from an RX_FULL that
+			// was already drained, and the bytes asked for then reach the
+			// FIFO a moment later. Look at the FIFO again after each wake-up,
+			// until the deadline.
+			bigtime_t deadline = system_time() + 500000L;
+			uint32 rxBytes;
+			status_t waitStatus = B_OK;
+			while (true) {
+				ConditionVariableEntry waiter;
+				bus->wait_read.Add(&waiter);
+
+				rxBytes = read32(bus->registers + PCH_IC_RXFLR);
+				if (rxBytes > 0 || bus->error != B_OK || waitStatus != B_OK)
+					break;
+
+				waitStatus = waiter.Wait(B_ABSOLUTE_TIMEOUT, deadline);
+			}
+
+			if (bus->error != B_OK) {
+				TRACE("exec_command: aborted, source %08" B_PRIx32 "\n",
+					bus->abort_source);
 				write32(bus->registers + PCH_IC_INTR_MASK, 0);
 				bus->busy = 0;
 				return bus->error;
 			}
 			if (rxBytes == 0) {
-				// sleep until wake up by intr handler
-				status_t waitStatus = waiter.Wait(B_RELATIVE_TIMEOUT, 500000L);
-				if (bus->error != B_OK) {
-					TRACE("exec_command: aborted, source %08" B_PRIx32 "\n",
-						bus->abort_source);
-					write32(bus->registers + PCH_IC_INTR_MASK, 0);
-					bus->busy = 0;
-					return bus->error;
-				}
-				if (waitStatus != B_OK)
-					ERROR("exec_command timed out waiting for read. Raw intr stat %08x TX ABORT SOURCE %08x\n",
-						read32(bus->registers + PCH_IC_RAW_INTR_STAT),
-						read32(bus->registers + PCH_IC_TX_ABRT_SOURCE));
-
-				rxBytes = read32(bus->registers + PCH_IC_RXFLR);
-				if (rxBytes == 0) {
-					ERROR("exec_command timed out reading %" B_PRIuSIZE " bytes\n",
-						dataLength - readPos);
-					bus->busy = 0;
-					return B_ERROR;
-				}
+				ERROR("exec_command timed out reading %" B_PRIuSIZE " bytes. "
+					"Raw intr stat %08" B_PRIx32 " TX ABORT SOURCE %08"
+					B_PRIx32 "\n", dataLength - readPos,
+					read32(bus->registers + PCH_IC_RAW_INTR_STAT),
+					read32(bus->registers + PCH_IC_TX_ABRT_SOURCE));
+				recover_controller(bus);
+				bus->busy = 0;
+				return B_TIMED_OUT;
 			}
 
 			for (; rxBytes > 0; rxBytes--) {
@@ -391,6 +442,7 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 				ERROR("exec_command timed out waiting for busy. Raw intr stat %08x TX ABORT SOURCE %08x\n",
 					read32(bus->registers + PCH_IC_RAW_INTR_STAT),
 					read32(bus->registers + PCH_IC_TX_ABRT_SOURCE));
+				recover_controller(bus);
 				break;
 			}
 		}
@@ -749,12 +801,46 @@ uninit_bus(void* bus_cookie)
 }
 
 
+/*!	The std_ops of the ACPI and PCI front-ends. Both find the devices on
+	their bus through ACPI, so they need the ACPI module, as when it was a
+	dependency of the whole driver; a front-end fails to load without it.
+	The device tree front-end does not use ACPI, so that the driver also
+	loads on platforms that have none.
+	The module manager calls this with its lock held, so the count needs no
+	lock of its own.
+*/
+status_t
+pch_i2c_acpi_std_ops(int32 op, ...)
+{
+	switch (op) {
+		case B_MODULE_INIT:
+		{
+			acpi_module_info* acpi;
+			status_t status = get_module(B_ACPI_MODULE_NAME,
+				(module_info**)&acpi);
+			if (status != B_OK)
+				return status;
+			if (sACPIUsers++ == 0)
+				gACPI = acpi;
+			return B_OK;
+		}
+
+		case B_MODULE_UNINIT:
+			if (--sACPIUsers == 0)
+				gACPI = NULL;
+			put_module(B_ACPI_MODULE_NAME);
+			return B_OK;
+	}
+
+	return B_BAD_VALUE;
+}
+
+
 //	#pragma mark -
 
 
 module_dependency module_dependencies[] = {
 	{ B_DEVICE_MANAGER_MODULE_NAME, (module_info**)&gDeviceManager },
-	{ B_ACPI_MODULE_NAME, (module_info**)&gACPI },
 	{ I2C_FOR_CONTROLLER_MODULE_NAME, (module_info**)&gI2c },
 	{ B_PCI_MODULE_NAME, (module_info**)&sPCI },
 	{}
@@ -789,6 +875,7 @@ static i2c_sim_interface sPchI2cDeviceModule = {
 module_info* modules[] = {
 	(module_info* )&gPchI2cAcpiDevice,
 	(module_info* )&gPchI2cPciDevice,
+	(module_info* )&gPchI2cFdtDevice,
 	(module_info* )&sPchI2cDeviceModule,
 	NULL
 };

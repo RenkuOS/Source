@@ -352,6 +352,7 @@ SYSTEM_ADD_ONS_DRIVERS_POWER = [ FFilterByBuildFeatures
 		amd_thermal
 		pch_thermal
 	}@ # x86,x86_64
+	axp15060@riscv64
 	jh7110_thermal@riscv64
 ] ;
 
@@ -365,7 +366,7 @@ SYSTEM_ADD_ONS_BUS_MANAGERS = [ FFilterByBuildFeatures
 	agp_gart@x86,x86_64
 	ata
 	hyperv@x86,x86_64,arm64
-	i2c@x86,x86_64
+	i2c@x86,x86_64,riscv64
 	isa@x86,x86_64
 	mmc
 	scsi

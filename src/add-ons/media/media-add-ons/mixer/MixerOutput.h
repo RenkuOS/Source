@@ -52,6 +52,10 @@ class MixerOutput
 		bool							HasOutputChannelSource(int channel,
 															int source_type);
 	
+		// Map a one-channel output again, after the mixer's
+		// mono output setting changed.
+		void							UpdateMonoSources();
+
 		// The output can be muted
 		void							SetMuted(bool yesno);
 		bool							IsMuted();
@@ -92,6 +96,8 @@ class MixerOutput
 		void							UpdateByteOrderSwap();
 		void							UpdateOutputChannels();
 		void							AssignDefaultSources();
+		bool							IsMonoSetup();
+		void							AssignMonoSources();
 		void							DeleteResamplers();
 
 	private:

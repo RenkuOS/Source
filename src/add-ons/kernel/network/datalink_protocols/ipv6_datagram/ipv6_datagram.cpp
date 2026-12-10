@@ -24,6 +24,7 @@
 #include <netinet/in.h>
 #include <netinet6/in6.h>
 #include <netinet/icmp6.h>
+#include <netinet/ip6.h>
 #include <net/ethernet.h>
 #include <net/if.h>
 #include <net/if_types.h>
@@ -788,6 +789,22 @@ ndp_receive_data(net_buffer* buffer)
 	NetBufferHeaderReader<icmp6_hdr> icmp6Header(buffer);
 	if (icmp6Header.Status() < B_OK)
 		return icmp6Header.Status();
+
+	// RFC 4861 6.1 and 7.1: a neighbor discovery message has code 0 and a
+	// hop limit of 255, which only a node on the link itself can send. The
+	// IPv6 header is kept by ipv6_receive_data(); a message without it can't
+	// be checked, so it is dropped as well.
+	ip6_hdr ipHeader;
+	bool valid = icmp6Header->icmp6_code == 0
+		&& gBufferModule->stored_header_length(buffer)
+			>= (ssize_t)sizeof(ip6_hdr)
+		&& gBufferModule->restore_header(buffer, 0, &ipHeader,
+			sizeof(ip6_hdr)) == B_OK
+		&& ipHeader.ip6_hlim == 255;
+	if (!valid) {
+		gBufferModule->free(buffer);
+		return B_OK;
+	}
 
 	bool reuseBuffer = false;
 

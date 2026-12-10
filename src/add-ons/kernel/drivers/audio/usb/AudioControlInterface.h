@@ -8,7 +8,13 @@
 #define _AUDIO_CONTROL_INTERFACE_H_
 
 
+// Before <hmulti_audio.h>: that pulls in <Debug.h>, whose ASSERT the kernel's
+// <debug.h> (from <lock.h>, for Device::fStreamLock) would redefine, an error
+// under -Werror. In this order <Debug.h> keeps the kernel's definition.
+#include <lock.h>
+
 #include <USB3.h>
+#include <KernelExport.h>
 #include <hmulti_audio.h>
 #include <usb/USB_audio.h>
 #include <util/VectorMap.h>
@@ -328,7 +334,7 @@ public:
 								Vector<multi_channel_info>& Channels,
 								multi_description* Description,
 								Vector<_AudioControl*>& USBTerminals,
-								bool isForInput);
+								bool isForInput, uint32 streamChannels = 0);
 			uint32			GetBusChannelsDescription(
 								Vector<multi_channel_info>& Channels,
 								multi_description* Description);
@@ -344,7 +350,8 @@ protected:
 			uint32			GetTerminalChannels(
 								Vector<multi_channel_info>& Channels,
 								AudioChannelCluster* cluster,
-								channel_kind kind, uint32 connectors = 0);
+								channel_kind kind, uint32 connectors = 0,
+								uint32 channelCount = 0);
 
 			void			_HarvestRecordFeatureUnits(_AudioControl* rootControl,
 								AudioControlsMap& Map);
@@ -404,6 +411,26 @@ protected:
 			AudioControlsMap	fInputTerminals;
 			// volume controls that report plain steps rather than 1/256 dB
 			Vector<int32>	fRawVolumeControls;
+
+			// Values the media node set through SetMix(), replayed by
+			// InitHardwareGains() after a reattach, so a device replugged
+			// while open keeps the user's gain instead of the power-up
+			// default. Fixed size: SetMix() must not allocate, and a device
+			// has only a handful of controls.
+			struct SavedMixValue {
+				int32		id;
+				int16		data;
+				uint16		length;
+			};
+	static	const int32		kMaxSavedMixValues = 32;
+
+			void			_SaveMixValue(int32 id, int16 data,
+								uint16 length);
+			void			_RestoreMixValues();
+
+			spinlock		fSavedMixLock;
+			SavedMixValue	fSavedMix[kMaxSavedMixValues];
+			int32			fSavedMixCount;
 };
 
 

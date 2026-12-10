@@ -1,6 +1,7 @@
 SubDir HAIKU_TOP src add-ons kernel drivers input ;
 
 SubInclude HAIKU_TOP src add-ons kernel drivers input bluetooth_hid ;
+SubInclude HAIKU_TOP src add-ons kernel drivers input goodix_touch ;
 SubInclude HAIKU_TOP src add-ons kernel drivers input hyperv_hid ;
 SubInclude HAIKU_TOP src add-ons kernel drivers input hyperv_kbd ;
 SubInclude HAIKU_TOP src add-ons kernel drivers input i2c_elan ;
@@ -8,6 +9,7 @@ SubInclude HAIKU_TOP src add-ons kernel drivers input i2c_goodix ;
 SubInclude HAIKU_TOP src add-ons kernel drivers input i2c_hid ;
 SubInclude HAIKU_TOP src add-ons kernel drivers input ps2_hid ;
 SubInclude HAIKU_TOP src add-ons kernel drivers input rmi4_smbus ;
+SubInclude HAIKU_TOP src add-ons kernel drivers input soc_buttons ;
 SubInclude HAIKU_TOP src add-ons kernel drivers input usb_hid ;
 SubInclude HAIKU_TOP src add-ons kernel drivers input virtio_input ;
 SubInclude HAIKU_TOP src add-ons kernel drivers input wacom ;
