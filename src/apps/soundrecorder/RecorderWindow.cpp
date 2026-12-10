@@ -35,6 +35,7 @@
 #include <stdio.h>
 #include <strings.h>
 #include <stdlib.h>
+#include <string.h>
 #include <ctype.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -847,15 +848,21 @@ void
 RecorderWindow::Input(BMessage * message)
 {
 	//	User selected input from pop-up
-	const dormant_node_info * dni = 0;
+	const void* data = NULL;
 	ssize_t size = 0;
-	if (message->FindData("node", B_RAW_TYPE, (const void **)&dni, &size))
+	if (message->FindData("node", B_RAW_TYPE, &data, &size) != B_OK
+		|| size != sizeof(dormant_node_info))
 		return;		//	bad input selection message
 
+	// The data in a BMessage need not be aligned for its type: on ARM,
+	// reading the fields in place faulted for some inputs.
+	dormant_node_info dni;
+	memcpy((void*)&dni, data, sizeof(dni));
+
 	media_node_id node_id;
-	status_t error = fRoster->GetInstancesFor(dni->addon, dni->flavor_id, &node_id);
+	status_t error = fRoster->GetInstancesFor(dni.addon, dni.flavor_id, &node_id);
 	if (error != B_OK)
-		fRoster->InstantiateDormantNode(*dni, &fAudioInputNode);
+		fRoster->InstantiateDormantNode(dni, &fAudioInputNode);
 	else
 		fRoster->GetNodeFor(node_id, &fAudioInputNode);
 }

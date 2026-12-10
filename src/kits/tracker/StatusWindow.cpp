@@ -989,7 +989,7 @@ BStatusView::UpdateStatus(const char* curItem, off_t itemSize, bool optional)
 		// stash away the name of the item we are currently processing
 		// so we can show it when the time comes
 		strncpy(fPendingStatusString, curItem, 127);
-		fPendingStatusString[127] = '0';
+		fPendingStatusString[127] = '\0';
 	} else
 		SetToolTip((const char*)NULL);
 }

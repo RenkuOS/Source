@@ -13,6 +13,9 @@
 #include <MessageUtils.h>
 
 #include <stdlib.h>
+#include <string.h>
+
+#include <AutoDeleter.h>
 
 
 namespace BPrivate {
@@ -97,6 +100,30 @@ inline int32
 pad_to_8(int32 value)
 {
 	return (value + 7) & ~7;
+}
+
+
+/*!	Returns the offset of the data of a DANO field that starts with a
+	\a headerSize bytes header and a \a nameLength bytes name, in a
+	\a fieldSize bytes field, or -1 if they do not fit or the name is not
+	terminated.
+*/
+static ssize_t
+dano_data_offset(const uint8 *fieldBuffer, ssize_t fieldSize,
+	size_t headerSize, uint8 nameLength)
+{
+	if ((ssize_t)(headerSize + nameLength + 1) > fieldSize)
+		return -1;
+
+	const char *name = (const char *)fieldBuffer + headerSize;
+	if (strnlen(name, nameLength + 1) > nameLength)
+		return -1;
+
+	ssize_t offset = pad_to_8(headerSize + nameLength + 1);
+	if (offset > fieldSize)
+		return -1;
+
+	return offset;
 }
 
 
@@ -250,9 +277,15 @@ MessageAdapter::ConvertToKMessage(const BMessage* from, KMessage& to)
 	if (from == NULL)
 		return B_BAD_VALUE;
 
+	// make empty and init what of the target message
+	to.Unset();
+	to.SetWhat(from->what);
+
 	BMessage::Private fromPrivate(const_cast<BMessage*>(from));
 	BMessage::message_header* header = fromPrivate.GetMessageHeader();
 	uint8* data = fromPrivate.GetMessageData();
+
+	to.SetWhat(from->what);
 
 	// Iterate through the fields and import them in the target message
 	BMessage::field_header* field = fromPrivate.GetMessageFields();
@@ -278,6 +311,7 @@ MessageAdapter::ConvertToKMessage(const BMessage* from, KMessage& to)
 			}
 		}
 	}
+
 	return B_OK;
 }
 
@@ -382,7 +416,7 @@ MessageAdapter::_R5FlattenedSize(const BMessage *from)
 			flattenedSize += (miniData ? sizeof(uint8) : sizeof(uint32));
 
 		// data size
-		flattenedSize += (miniData ? sizeof(uint8) : sizeof(size_t));
+		flattenedSize += (miniData ? sizeof(uint8) : sizeof(int32));
 
 		// name length and name
 		flattenedSize += 1 + min_c(field->name_length - 1, 255);
@@ -393,8 +427,9 @@ MessageAdapter::_R5FlattenedSize(const BMessage *from)
 		else {
 			uint8 *source = data + field->offset + field->name_length;
 
+			// the items are stored with an uint32 size before them
 			for (uint32 i = 0; i < field->count; i++) {
-				ssize_t itemSize = *(ssize_t *)source + sizeof(ssize_t);
+				ssize_t itemSize = *(uint32 *)source + sizeof(uint32);
 				flattenedSize += pad_to_8(itemSize);
 				source += itemSize;
 			}
@@ -497,8 +532,8 @@ MessageAdapter::_FlattenR5Message(uint32 format, const BMessage *from,
 			*pointer = (uint8)field->data_size;
 			pointer++;
 		} else {
-			*(ssize_t *)pointer = field->data_size;
-			pointer += sizeof(ssize_t);
+			*(int32 *)pointer = field->data_size;
+			pointer += sizeof(int32);
 		}
 
 		// name
@@ -515,9 +550,11 @@ MessageAdapter::_FlattenR5Message(uint32 format, const BMessage *from,
 			memcpy(pointer, source, field->data_size);
 			pointer += field->data_size;
 		} else {
+			// the items are stored with an uint32 size before them, as in
+			// the R5 format
 			uint8 *previous = pointer;
 			for (uint32 i = 0; i < field->count; i++) {
-				ssize_t itemSize = *(ssize_t *)source + sizeof(ssize_t);
+				ssize_t itemSize = *(uint32 *)source + sizeof(uint32);
 				memcpy(pointer, source, itemSize);
 				ssize_t paddedSize = pad_to_8(itemSize);
 				memset(pointer + itemSize, 0, paddedSize - itemSize);
@@ -529,7 +566,7 @@ MessageAdapter::_FlattenR5Message(uint32 format, const BMessage *from,
 			if (flags & R5_FIELD_FLAG_MINI_DATA)
 				*fieldSize = (uint8)(pointer - previous);
 			else
-				*(ssize_t *)fieldSize = (pointer - previous);
+				*(int32 *)fieldSize = (pointer - previous);
 		}
 	}
 
@@ -639,63 +676,53 @@ MessageAdapter::_UnflattenR5Message(uint32 format, BMessage *into,
 		reader(nameBuffer, nameLength);
 		nameBuffer[nameLength] = '\0';
 
+		if (itemCount < 0)
+			return B_BAD_DATA;
+
 		uint8 *buffer = (uint8 *)malloc(dataSize);
-		uint8 *pointer = buffer;
+		if (buffer == NULL)
+			return B_NO_MEMORY;
+		MemoryDeleter bufferDeleter(buffer);
 		reader(buffer, dataSize);
 
-		status_t result = B_OK;
+		// the sizes come from the data: do not read past the buffer
+		const uint8 *end = buffer + dataSize;
+		const bool swapped = format != MESSAGE_FORMAT_R5;
+		uint8 *pointer = buffer;
 		int32 itemSize = 0;
-		if (fixedSize)
+		if (fixedSize && itemCount > 0)
 			itemSize = dataSize / itemCount;
 
-		if (format == MESSAGE_FORMAT_R5) {
-			for (int32 i = 0; i < itemCount; i++) {
-				if (!fixedSize) {
-					itemSize = *(int32 *)pointer;
-					pointer += sizeof(int32);
-				}
-
-				result = into->AddData(nameBuffer, type, pointer, itemSize,
-					fixedSize, itemCount);
-
-				if (result < B_OK) {
-					free(buffer);
-					return result;
-				}
-
-				if (fixedSize)
-					pointer += itemSize;
-				else {
-					pointer += pad_to_8(itemSize + sizeof(int32))
-						- sizeof(int32);
-				}
+		for (int32 i = 0; i < itemCount; i++) {
+			if (!fixedSize) {
+				if (end - pointer < (ssize_t)sizeof(int32))
+					return B_BAD_DATA;
+				itemSize = *(int32 *)pointer;
+				if (swapped)
+					itemSize = __swap_int32(itemSize);
+				pointer += sizeof(int32);
 			}
-		} else {
-			for (int32 i = 0; i < itemCount; i++) {
-				if (!fixedSize) {
-					itemSize = __swap_int32(*(int32 *)pointer);
-					pointer += sizeof(int32);
-				}
+			if (itemSize < 0 || end - pointer < itemSize)
+				return B_BAD_DATA;
 
+			if (swapped)
 				swap_data(type, pointer, itemSize, B_SWAP_ALWAYS);
-				result = into->AddData(nameBuffer, type, pointer, itemSize,
-					fixedSize, itemCount);
+			status_t result = into->AddData(nameBuffer, type, pointer,
+				itemSize, fixedSize, itemCount);
+			if (result < B_OK)
+				return result;
 
-				if (result < B_OK) {
-					free(buffer);
-					return result;
-				}
-
-				if (fixedSize)
-					pointer += itemSize;
-				else {
-					pointer += pad_to_8(itemSize + sizeof(int32))
-						- sizeof(int32);
-				}
+			if (fixedSize)
+				pointer += itemSize;
+			else {
+				// in size_t: itemSize + 4 may not fit in an int32
+				size_t padded = (((size_t)itemSize + sizeof(int32) + 7)
+					& ~(size_t)7) - sizeof(int32);
+				if (padded > (size_t)(end - pointer))
+					padded = end - pointer;
+				pointer += padded;
 			}
 		}
-
-		free(buffer);
 
 		// flags of next field or termination byte
 		reader(flags);
@@ -746,9 +773,12 @@ MessageAdapter::_UnflattenDanoMessage(uint32 format, BMessage *into,
 		fieldBuffer = (uint8 *)malloc(fieldSize);
 		if (fieldBuffer == NULL)
 			throw (status_t)B_NO_MEMORY;
+		MemoryDeleter fieldDeleter(fieldBuffer);
 
 		reader(fieldBuffer, fieldSize);
 
+		// The sizes and counts come from the data: check them against the
+		// field.
 		switch (sectionHeader.code) {
 			case SECTION_OFFSET_TABLE:
 			case SECTION_TARGET_INFORMATION:
@@ -759,14 +789,15 @@ MessageAdapter::_UnflattenDanoMessage(uint32 format, BMessage *into,
 
 			case SECTION_SINGLE_ITEM_DATA:
 			{
-				dano_single_item *field = (dano_single_item *)fieldBuffer;
-
-				int32 dataOffset = sizeof(dano_single_item)
-					+ field->name_length + 1;
-				dataOffset = pad_to_8(dataOffset);
-
-				if (offset + dataOffset + field->item_size > size)
+				if (fieldSize < (ssize_t)sizeof(dano_single_item))
 					return B_BAD_DATA;
+				dano_single_item *field = (dano_single_item *)fieldBuffer;
+				ssize_t dataOffset = dano_data_offset(fieldBuffer, fieldSize,
+					sizeof(dano_single_item), field->name_length);
+				if (dataOffset < 0 || field->item_size < 0
+					|| field->item_size > fieldSize - dataOffset) {
+					return B_BAD_DATA;
+				}
 
 				// support for fixed size is not possible with a single item
 				bool fixedSize = false;
@@ -790,37 +821,36 @@ MessageAdapter::_UnflattenDanoMessage(uint32 format, BMessage *into,
 
 				status_t result = into->AddData(field->name, field->type,
 					fieldBuffer + dataOffset, field->item_size, fixedSize);
-
-				if (result != B_OK) {
-					free(fieldBuffer);
-					throw result;
-				}
+				if (result != B_OK)
+					return result;
 				break;
 			}
 
 			case SECTION_FIXED_SIZE_ARRAY_DATA: {
+				if (fieldSize < (ssize_t)sizeof(dano_fixed_size_array))
+					return B_BAD_DATA;
 				dano_fixed_size_array *field
 					= (dano_fixed_size_array *)fieldBuffer;
+				ssize_t dataOffset = dano_data_offset(fieldBuffer, fieldSize,
+					sizeof(dano_fixed_size_array), field->name_length);
+				if (dataOffset < 0 || fieldSize - dataOffset < 8)
+					return B_BAD_DATA;
 
-				int32 dataOffset = sizeof(dano_fixed_size_array)
-					+ field->name_length + 1;
-				dataOffset = pad_to_8(dataOffset);
 				int32 count = *(int32 *)(fieldBuffer + dataOffset);
 				dataOffset += 8; /* count and padding */
 
-				if (offset + dataOffset + count * field->size_per_item > size)
+				if (count < 0 || (count > 0 && field->size_per_item <= 0)
+					|| (int64)count * field->size_per_item
+						> fieldSize - dataOffset) {
 					return B_BAD_DATA;
+				}
 
-				status_t result = B_OK;
 				for (int32 i = 0; i < count; i++) {
-					result = into->AddData(field->name, field->type,
+					status_t result = into->AddData(field->name, field->type,
 						fieldBuffer + dataOffset, field->size_per_item, true,
 						count);
-
-					if (result != B_OK) {
-						free(fieldBuffer);
-						throw result;
-					}
+					if (result != B_OK)
+						return result;
 
 					dataOffset += field->size_per_item;
 				}
@@ -828,38 +858,47 @@ MessageAdapter::_UnflattenDanoMessage(uint32 format, BMessage *into,
 			}
 
 			case SECTION_VARIABLE_SIZE_ARRAY_DATA: {
+				if (fieldSize < (ssize_t)sizeof(dano_variable_size_array))
+					return B_BAD_DATA;
 				dano_variable_size_array *field
 					= (dano_variable_size_array *)fieldBuffer;
+				ssize_t dataOffset = dano_data_offset(fieldBuffer, fieldSize,
+					sizeof(dano_variable_size_array), field->name_length);
+				if (dataOffset < 0 || fieldSize - dataOffset
+						< (ssize_t)(sizeof(int32) + sizeof(ssize_t))) {
+					return B_BAD_DATA;
+				}
 
-				int32 dataOffset = sizeof(dano_variable_size_array)
-					+ field->name_length + 1;
-				dataOffset = pad_to_8(dataOffset);
 				int32 count = *(int32 *)(fieldBuffer + dataOffset);
 				dataOffset += sizeof(int32);
 				ssize_t totalSize = *(ssize_t *)(fieldBuffer + dataOffset);
 				dataOffset += sizeof(ssize_t);
 
+				if (count < 0 || totalSize < 0
+					|| totalSize > fieldSize - dataOffset
+					|| (int64)count * (int64)sizeof(int32)
+						> fieldSize - dataOffset - totalSize) {
+					return B_BAD_DATA;
+				}
+
 				int32 *endPoints = (int32 *)(fieldBuffer + dataOffset
 					+ totalSize);
 
-				status_t result = B_OK;
 				for (int32 i = 0; i < count; i++) {
 					int32 itemOffset = (i > 0 ? pad_to_8(endPoints[i - 1]) : 0);
+					if (endPoints[i] < itemOffset || endPoints[i] > totalSize)
+						return B_BAD_DATA;
 
-					result = into->AddData(field->name, field->type,
+					status_t result = into->AddData(field->name, field->type,
 						fieldBuffer + dataOffset + itemOffset,
 						endPoints[i] - itemOffset, false, count);
-
-					if (result != B_OK) {
-						free(fieldBuffer);
-						throw result;
-					}
+					if (result != B_OK)
+						return result;
 				}
 				break;
 			}
 		}
 
-		free(fieldBuffer);
 		offset += sectionHeader.size;
 	}
 

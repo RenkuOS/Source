@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src tests servers input robustness ;
+
+UsePrivateHeaders input shared ;
+SubDirHdrs $(HAIKU_TOP) src add-ons input_server devices mouse ;
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons input_server devices mouse ] ;
+
+SimpleTest input_server_robustness_test :
+	input_server_robustness_test.cpp
+	movement_maker.cpp
+	: be [ TargetLibsupc++ ]
+;

@@ -23,6 +23,13 @@ WindowBehaviour::~WindowBehaviour()
 }
 
 
+bool
+WindowBehaviour::BeginDrag(BPoint where)
+{
+	return false;
+}
+
+
 void
 WindowBehaviour::ModifiersChanged(int32 modifiers)
 {

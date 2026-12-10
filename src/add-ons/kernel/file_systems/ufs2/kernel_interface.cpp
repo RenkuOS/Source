@@ -41,7 +41,9 @@ ufs2_identify_partition(int fd, partition_data *partition, void **_cookie)
 	if (status != B_OK)
 		return -1;
 
-	identify_cookie* cookie = new identify_cookie;
+	identify_cookie* cookie = new(std::nothrow) identify_cookie;
+	if (cookie == NULL)
+		return -1;
 	memcpy(&cookie->super_block, &superBlock, sizeof(ufs2_super_block));
 	*_cookie = cookie;
 
@@ -59,7 +61,9 @@ ufs2_scan_partition(int fd, partition_data *partition, void *_cookie)
 	partition->block_size = cookie->super_block.fs_bsize;
 	partition->content_size = cookie->super_block.fs_fsize
 		* cookie->super_block.fs_size;
-	partition->content_name = strdup(cookie->super_block.fs_volname);
+	// the on-disk name does not need to be null terminated
+	partition->content_name = strndup(cookie->super_block.fs_volname,
+		sizeof(cookie->super_block.fs_volname));
 	if (partition->content_name == NULL)
 		return B_NO_MEMORY;
 
@@ -124,7 +128,10 @@ ufs2_read_fs_info(fs_volume *_volume, struct fs_info *info)
 	info->total_blocks = volume->SuperBlock().fs_size;
 	info->free_blocks = volume->SuperBlock().fs_cstotal.cs_nbfree;
 
-	strlcpy(info->volume_name, volume->Name(), sizeof(info->volume_name));
+	// the on-disk name does not need to be null terminated
+	size_t nameLength = strnlen(volume->Name(), MAXVOLLEN);
+	memcpy(info->volume_name, volume->Name(), nameLength);
+	info->volume_name[nameLength] = '\0';
 	strlcpy(info->fsh_name, "UFS2", sizeof(info->fsh_name));
 
 	return B_OK;

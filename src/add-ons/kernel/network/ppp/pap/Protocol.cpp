@@ -338,12 +338,31 @@ PAP::RREvent(net_buffer *packet)
 		return;
 	ppp_lcp_packet &request = bufferheader.Data();
 	int32 length = ntohs(request.length);
-	uint8 *data = request.data;
-	uint8 *userLength = data;
-	uint8 *passwordLength = data + 1 + data[0];
 
+	// The lengths come from the peer: the request must hold its header, and
+	// it must be in the packet. Its data is read from a copy, as the header
+	// reader may only hold the header itself.
+	if (length < 6 || (uint32)length > packet->size) {
+		gBufferModule->free(packet);
+		return;
+	}
+
+	// two length bytes, and at most 255 bytes for each of the names
+	uint8 data[2 + 2 * 255];
+	int32 dataLength = min_c(length - 4, (int32)sizeof(data));
+	if (gBufferModule->read(packet, 4, data, dataLength) != B_OK) {
+		gBufferModule->free(packet);
+		return;
+	}
+
+	uint8 *userLength = data;
 	// make sure the length values are all okay
-	if (6 + *userLength + *passwordLength > length) {
+	if (2 + *userLength > dataLength) {
+		gBufferModule->free(packet);
+		return;
+	}
+	uint8 *passwordLength = data + 1 + data[0];
+	if (2 + *userLength + *passwordLength > dataLength) {
 		gBufferModule->free(packet);
 		return;
 	}
@@ -351,6 +370,10 @@ PAP::RREvent(net_buffer *packet)
 	char *peerUsername = (char*) userLength + 1,
 		*peerPassword = (char*) passwordLength + 1;
 	const char *username = Interface().Username(), *password = Interface().Password();
+	if (username == NULL)
+		username = "";
+	if (password == NULL)
+		password = "";
 
 	if (*userLength == strlen(username) && *passwordLength == strlen(password)
 			&& !strncmp(peerUsername, username, *userLength)
@@ -475,6 +498,32 @@ PAP::SendRequest()
 }
 
 
+/*!	Turns the request into a reply with an empty message: its header and a
+	message length of 0. It is written to the buffer itself, as the header
+	reader's copy has no room for the message length.
+*/
+static bool
+make_reply(net_buffer *packet, uint8 code)
+{
+	uint8 reply[5];
+	if (gBufferModule->read(packet, 0, reply, sizeof(reply)) != B_OK) {
+		gBufferModule->free(packet);
+		return false;
+	}
+
+	ppp_lcp_packet *header = (ppp_lcp_packet*) reply;
+	header->code = code;
+	header->length = htons(sizeof(reply));
+	reply[4] = 0;
+	if (gBufferModule->trim(packet, sizeof(reply)) != B_OK
+		|| gBufferModule->write(packet, 0, reply, sizeof(reply)) != B_OK) {
+		gBufferModule->free(packet);
+		return false;
+	}
+	return true;
+}
+
+
 bool
 PAP::SendAck(net_buffer *packet)
 {
@@ -483,17 +532,8 @@ PAP::SendAck(net_buffer *packet)
 	if (!packet)
 		return false;
 
-	NetBufferHeaderReader<ppp_lcp_packet> bufferheader(packet);
-	if (bufferheader.Status() != B_OK)
+	if (!make_reply(packet, PPP_CONFIGURE_ACK))
 		return false;
-	ppp_lcp_packet &ack = bufferheader.Data();
-
-	ack.code = PPP_CONFIGURE_ACK;
-	ack.length = htons(5);
-	ack.data[0] = 0;
-	gBufferModule->trim(packet, 5);
-
-	bufferheader.Sync();
 
 	return Interface().Send(packet, PAP_PROTOCOL) == B_OK;
 }
@@ -507,14 +547,8 @@ PAP::SendNak(net_buffer *packet)
 	if (!packet)
 		return false;
 
-	NetBufferHeaderReader<ppp_lcp_packet> bufferheader(packet);
-	if (bufferheader.Status() != B_OK)
+	if (!make_reply(packet, PPP_CONFIGURE_NAK))
 		return false;
-	ppp_lcp_packet &nak = bufferheader.Data();
-	nak.code = PPP_CONFIGURE_NAK;
-	nak.length = htons(5);
-	nak.data[0] = 0;
-	gBufferModule->trim(packet, 5);
 
 	return Interface().Send(packet, PAP_PROTOCOL) == B_OK;
 }
