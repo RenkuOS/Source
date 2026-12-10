@@ -597,6 +597,23 @@ AVCodecEncoder::_EncodeAudio(const uint8* buffer, size_t bufferSize,
 	int result;
 	if (buffer != NULL) {
 		av_frame_unref(fFrame);
+
+		// av_frame_unref() also cleared the sample format and the channel
+		// layout. The frame does not own the samples, so
+		// avcodec_send_frame() copies them, and it needs both to allocate
+		// the copy: without them every frame failed with EINVAL.
+		fFrame->format = fCodecContext->sample_fmt;
+		fFrame->sample_rate = fCodecContext->sample_rate;
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+		if (av_channel_layout_copy(&fFrame->ch_layout,
+				&fCodecContext->ch_layout) < 0) {
+			av_packet_free(&packet);
+			return B_NO_MEMORY;
+		}
+#else
+		fFrame->channel_layout = fCodecContext->channel_layout;
+		fFrame->channels = fCodecContext->channels;
+#endif
 		fFrame->nb_samples = frameCount;
 
 		int count = avcodec_fill_audio_frame(fFrame, get_channel_count(fCodecContext),
