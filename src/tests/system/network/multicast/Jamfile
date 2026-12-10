@@ -8,3 +8,6 @@ Application multicast :
 
 Application multicat : multicat.c : libnetwork.so ;
 Application multisend : multisend.c : libnetwork.so ;
+
+SimpleTest mcast_group_req_test : mcast_group_req_test.c
+	: $(TARGET_NETWORK_LIBS) ;
