@@ -57,6 +57,10 @@ public:
 
 	status_t			ForceStop();
 
+	// B_OK while the driver answers requests for this device. usb_audio
+	// refuses every request but the buffer exchange while it is unplugged.
+	status_t			Probe();
+
 private:
 	status_t			_InitDriver();
 	status_t			_GetBuffers();

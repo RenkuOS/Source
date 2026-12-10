@@ -175,6 +175,7 @@ private:
 			bool				_TabGroupShouldBeVisible() const;
 			void				_ShutdownTab(int32 index);
 			void				_TabChanged(int32 index);
+			void				_UpdateStopReloadButton(bool canStop);
 
 			status_t			_BookmarkPath(BPath& path) const;
 			void				_CreateBookmark(const BPath& path,
@@ -240,6 +241,7 @@ private:
 			BIconButton*		fBackButton;
 			BIconButton*		fForwardButton;
 			BIconButton*		fStopButton;
+			bool				fStopButtonStops;
 			BIconButton*		fHomeButton;
 			URLInputGroup*		fURLInputGroup;
 			BStringView*		fStatusText;

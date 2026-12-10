@@ -529,14 +529,23 @@ get_priority(const char* path)
 	};
 	KPath pathBuffer;
 
-	for (uint32 index = 0; index < B_COUNT_OF(whichPath); index++) {
+	// The non-packaged directory lies inside the system one: look for the
+	// most specific directory first, or a driver installed there to replace
+	// a system one would only get the priority of the system directory.
+	for (int32 index = (int32)B_COUNT_OF(whichPath) - 1; index >= 0;
+			index--) {
 		if (__find_directory(whichPath[index], gBootDevice, false,
-			pathBuffer.LockBuffer(), pathBuffer.BufferSize()) == B_OK) {
+				pathBuffer.LockBuffer(), pathBuffer.BufferSize()) != B_OK) {
 			pathBuffer.UnlockBuffer();
-			if (strncmp(pathBuffer.Path(), path, pathBuffer.Length()) == 0)
-				return index;
-		} else
-			pathBuffer.UnlockBuffer();
+			continue;
+		}
+		pathBuffer.UnlockBuffer();
+
+		size_t length = pathBuffer.Length();
+		if (strncmp(pathBuffer.Path(), path, length) == 0
+			&& (path[length] == '/' || path[length] == '\0')) {
+			return index;
+		}
 	}
 
 	return -1;

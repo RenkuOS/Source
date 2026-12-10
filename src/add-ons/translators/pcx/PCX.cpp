@@ -7,6 +7,7 @@
 
 #include "PCX.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,7 +51,11 @@ pcx_header::IsValid() const
 		&& (bitsPerPixel == 1 || bitsPerPixel == 4 || bitsPerPixel == 8)
 		&& (numPlanes == 1 || numPlanes == 3)
 		&& (bitsPerPixel == 8 || numPlanes == 1)
-		&& (bytesPerLine & 1) == 0;
+		&& (bytesPerLine & 1) == 0
+		&& bytesPerLine != 0
+		&& xMin <= xMax && yMin <= yMax
+		&& (uint32)(xMax - xMin + 1) * bitsPerPixel
+			<= (uint32)bytesPerLine * 8;
 }
 
 
@@ -84,16 +89,22 @@ convert_data_to_bits(pcx_header &header, StreamBuffer &source,
 
 	// allocate buffers
 	TempAllocator scanLineAllocator;
+	TempAllocator scanLinePointerAllocator;
 	TempAllocator paletteAllocator;
-	uint8 *scanLineData[height];
+	if ((uint64)scanLineLength * height > SIZE_MAX)
+		return B_NO_MEMORY;
+	uint8 *scanLineBuffer = (uint8 *)scanLineAllocator.Allocate(
+		(size_t)scanLineLength * height);
+	uint8 **scanLineData = (uint8 **)scanLinePointerAllocator.Allocate(
+		sizeof(uint8 *) * height);
 	uint8 *palette = (uint8 *)paletteAllocator.Allocate(3 * 256);
+	if (scanLineBuffer == NULL || scanLineData == NULL || palette == NULL)
+		return B_NO_MEMORY;
 	status_t status = B_OK;
 
 	for (uint32 row = 0; row < height; row++) {
 		TRACE("scanline %ld\n", row);
-		scanLineData[row] = (uint8 *)scanLineAllocator.Allocate(scanLineLength);
-		if (scanLineData[row] == NULL)
-			return B_NO_MEMORY;
+		scanLineData[row] = scanLineBuffer + (size_t)row * scanLineLength;
 		uint8 *line = scanLineData[row];
 		uint32 index = 0;
 		uint8 x;
@@ -104,7 +115,7 @@ convert_data_to_bits(pcx_header &header, StreamBuffer &source,
 			}
 			if ((x & 0xc0) == 0xc0) {
 				uint32 count = x & 0x3f;
-				if (index + count - 1 > scanLineLength) {
+				if (index + count > scanLineLength) {
 					status = B_BAD_DATA;
 					break;
 				}
@@ -271,8 +282,8 @@ PCX::convert_pcx_to_bits(BMessage *settings, BPositionIO &source, BPositionIO &t
 	if (!header.IsValid())
 		return B_BAD_VALUE;
 
-	uint16 width = header.xMax - header.xMin + 1;
-	uint16 height = header.yMax - header.yMin + 1;
+	uint32 width = header.xMax - header.xMin + 1;
+	uint32 height = header.yMax - header.yMin + 1;
 
 	TranslatorBitmap bitsHeader;
 	bitsHeader.magic = B_TRANSLATOR_BITMAP;
