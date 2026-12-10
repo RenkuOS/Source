@@ -1160,7 +1160,16 @@ discard_area_range(VMArea* area, addr_t address, addr_t size, bool kernel)
 	if (!intersect_area(area, address, size, offset))
 		return B_OK;
 
-	if (!kernel && (area->protection_max & B_WRITE_AREA) == 0)
+	// Userland can't touch kernel areas (the user area, the commpage). A
+	// protection_max of 0 means no restriction, as in vm_set_area_protection().
+	if (!kernel && ((area->protection & B_KERNEL_AREA) != 0
+		|| (area->protection_max != 0
+			&& (area->protection_max & B_WRITE_AREA) == 0))) {
+		return B_NOT_ALLOWED;
+	}
+
+	// Locked areas keep their pages, which a driver may be using.
+	if (area->wiring != B_NO_LOCK)
 		return B_NOT_ALLOWED;
 
 	VMCache* cache = vm_area_get_locked_cache(area);
@@ -1187,13 +1196,17 @@ discard_area_range(VMArea* area, addr_t address, addr_t size, bool kernel)
 		// See if the commitment can be shrunken after the pages are discarded.
 		const off_t areaCacheBase = area->Base() - area->cache_offset;
 		const off_t endAddress = address + size;
+		// like compute_area_page_commitment()
+		const uint32 commitProtection
+			= B_WRITE_AREA | (cache->source == NULL ? B_READ_AREA : 0);
 		for (off_t pageAddress = address; pageAddress < endAddress; pageAddress += B_PAGE_SIZE) {
 			if (cache->LookupPage(pageAddress - areaCacheBase) == NULL)
 				continue;
 
-			const bool isWritable
-				= (get_area_page_protection(area, pageAddress) & B_WRITE_AREA) != 0;
-			if (!isWritable)
+			const bool isCommitted
+				= (get_area_page_protection(area, pageAddress)
+					& commitProtection) != 0;
+			if (!isCommitted)
 				commitmentChange -= B_PAGE_SIZE;
 		}
 	}
