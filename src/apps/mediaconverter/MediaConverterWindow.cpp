@@ -751,9 +751,14 @@ MediaConverterWindow::AddSourceFile(BMediaFile* file, const entry_ref& ref)
 		return false;
 
 	if (!fOutputDirSpecified) {
+		// Follow the source file's folder only if it can be written to.
+		// Otherwise keep the current output folder: _SetOutputFolder()
+		// would show an alert for every file added from such a folder.
 		BEntry entry(&ref);
 		entry.GetParent(&entry);
-		_SetOutputFolder(entry);
+		BPath path;
+		if (entry.GetPath(&path) == B_OK && access(path.Path(), W_OK) == 0)
+			_SetOutputFolder(entry);
 	}
 
 	return true;
