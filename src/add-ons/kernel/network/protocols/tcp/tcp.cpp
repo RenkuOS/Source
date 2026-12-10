@@ -738,21 +738,28 @@ tcp_receive_data(net_buffer* buffer)
 		return B_ERROR;
 	}
 
-	int32 segmentAction = DROP;
+	int32 segmentAction;
 
-	TCPEndpoint* endpoint = endpointManager->FindConnection(
-		buffer->destination, buffer->source);
-	if (endpoint != NULL) {
-		segmentAction = endpoint->SegmentReceived(segment, buffer);
+	// A TIME_WAIT endpoint retired by a new SYN asks for a REDISPATCH, which
+	// normally finds the listener; it cannot ask twice, as it is now CLOSED.
+	do {
+		segmentAction = DROP;
 
-		// There are some states in which the socket could have been deleted
-		// while handling a segment. If this flag is set in segmentAction
-		// then we know the socket has been freed and can skip releasing
-		// the reference acquired in EndpointManager::FindConnection().
-		if ((segmentAction & DELETED_ENDPOINT) == 0)
-			gSocketModule->release_socket(endpoint->socket);
-	} else if ((segment.flags & TCP_FLAG_RESET) == 0)
-		segmentAction = DROP | RESET;
+		TCPEndpoint* endpoint = endpointManager->FindConnection(
+			buffer->destination, buffer->source);
+		if (endpoint != NULL) {
+			segmentAction = endpoint->SegmentReceived(segment, buffer);
+
+			// There are some states in which the socket could have been
+			// deleted while handling a segment. If this flag is set in
+			// segmentAction then we know the socket has been freed and can
+			// skip releasing the reference acquired in
+			// EndpointManager::FindConnection().
+			if ((segmentAction & DELETED_ENDPOINT) == 0)
+				gSocketModule->release_socket(endpoint->socket);
+		} else if ((segment.flags & TCP_FLAG_RESET) == 0)
+			segmentAction = DROP | RESET;
+	} while ((segmentAction & REDISPATCH) != 0);
 
 	if ((segmentAction & RESET) != 0) {
 		// send reset

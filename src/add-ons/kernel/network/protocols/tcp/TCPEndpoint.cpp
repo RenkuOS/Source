@@ -1293,11 +1293,11 @@ TCPEndpoint::_MarkEstablished()
 status_t
 TCPEndpoint::_WaitForEstablished(MutexLocker &locker, bigtime_t timeout)
 {
-	// TODO: Checking for CLOSED seems correct, but breaks several neon tests.
-	// When investigating this, also have a look at _Close() and _HandleReset().
-	while (fState < ESTABLISHED/* && fState != CLOSED*/) {
+	while (fState < ESTABLISHED) {
 		if (socket->error != B_OK)
 			return socket->error;
+		if (fState == CLOSED)
+			return ECONNREFUSED;
 
 		status_t status = _WaitForCondition(fSendCondition, locker, timeout);
 		if (status < B_OK)
@@ -1716,8 +1716,16 @@ TCPEndpoint::_SynchronizeSentReceive(tcp_segment_header &segment,
 
 	if ((segment.flags & TCP_FLAG_ACKNOWLEDGE) != 0
 		&& (fInitialSendSequence >= segment.acknowledge
-			|| fSendMax < segment.acknowledge))
+			|| fSendMax < segment.acknowledge)) {
+		// RFC 9293 section 3.10.7.3: an unacceptable ACK is answered with
+		// <SEQ=SEG.ACK><CTL=RST> (sent by tcp_receive_data(), as we stay in
+		// SYNCHRONIZE_SENT), unless it is itself a RST, which is just dropped.
+		// Either way the SYN is retransmitted: such a RST typically comes
+		// from a peer TIME_WAIT endpoint of an earlier connection.
+		if ((segment.flags & TCP_FLAG_RESET) != 0)
+			return DROP;
 		return DROP | RESET;
+	}
 
 	if (segment.flags & TCP_FLAG_RESET) {
 		_HandleReset(ECONNREFUSED);
@@ -2107,6 +2115,41 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 }
 
 
+/*!	Implements the TIME_WAIT reopen of RFC 6191 (as Linux does): a new SYN
+	whose timestamp is not older than the last one received and that is
+	beyond the old connection, by timestamp or sequence number, retires this
+	endpoint, so that tcp_receive_data() can hand the SYN to the listener.
+	Only an endpoint the user has closed can be retired, and only while its
+	2MSL timer is still pending, as cancelling it hands us the reference
+	Free() acquired for it, released by SegmentReceived() on return.
+*/
+bool
+TCPEndpoint::_RetireForSynchronize(tcp_segment_header& segment)
+{
+	if ((segment.flags & (TCP_FLAG_SYNCHRONIZE | TCP_FLAG_ACKNOWLEDGE
+			| TCP_FLAG_RESET)) != TCP_FLAG_SYNCHRONIZE
+		|| (fFlags & FLAG_CLOSED) == 0)
+		return false;
+
+	int32 timestampDelta = 0;
+	if ((fFlags & FLAG_OPTION_TIMESTAMP) != 0
+		&& (segment.options & TCP_HAS_TIMESTAMPS) != 0)
+		timestampDelta = (int32)(segment.timestamp_value - fReceivedTimestamp);
+
+	if (timestampDelta < 0 || (timestampDelta == 0
+			&& tcp_sequence(segment.sequence) <= fReceiveNext))
+		return false;
+
+	if (!gStackModule->cancel_timer(&fTimeWaitTimer))
+		return false;
+
+	fState = CLOSED;
+	T(State(this));
+	fFlags |= FLAG_DELETE_ON_CLOSE;
+	return true;
+}
+
+
 int32
 TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 {
@@ -2131,6 +2174,13 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 			segmentAction = _SynchronizeSentReceive(segment, buffer);
 			break;
 
+		case TIME_WAIT:
+			if (_RetireForSynchronize(segment)) {
+				segmentAction = REDISPATCH;
+				break;
+			}
+			// fall through
+
 		case SYNCHRONIZE_RECEIVED:
 		case ESTABLISHED:
 		case FINISH_RECEIVED:
@@ -2138,7 +2188,6 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 		case FINISH_SENT:
 		case FINISH_ACKNOWLEDGED:
 		case CLOSING:
-		case TIME_WAIT:
 		case CLOSED:
 			segmentAction = _Receive(segment, buffer);
 			break;
@@ -2154,8 +2203,10 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 		_SendQueued();
 
 	// handle RESET action separately to use actual connection
-	// to generate the segment information
-	if ((segmentAction & RESET) != 0 && _SendReset(true) == B_OK) {
+	// to generate the segment information; in SYNCHRONIZE_SENT, the reset
+	// answers an unacceptable ACK, so it is left to tcp_receive_data()
+	if ((segmentAction & RESET) != 0 && fState != SYNCHRONIZE_SENT
+		&& _SendReset(true) == B_OK) {
 		fState = CLOSED;
 		segmentAction &= ~RESET;
 	}
