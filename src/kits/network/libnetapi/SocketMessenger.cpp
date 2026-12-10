@@ -112,10 +112,9 @@ BSocketMessenger::BSocketMessenger(const BSocket& socket)
 
 	fPrivateData->fReplyReader = spawn_thread(&_MessageReader,
 		"Message Reader", B_NORMAL_PRIORITY, this);
-	if (fPrivateData->fReplyReader < 0)
+	if (fPrivateData->fReplyReader < 0) {
+		// Nothing was spawned; exit_thread() here would end the caller.
 		fInitStatus = fPrivateData->fReplyReader;
-	if (fInitStatus != B_OK) {
-		exit_thread(fPrivateData->fReplyReader);
 		fPrivateData->fReplyReader = -1;
 		return;
 	}
@@ -283,20 +282,18 @@ BSocketMessenger::_Init()
 status_t
 BSocketMessenger::_WaitForMessage(bigtime_t timeout)
 {
+	const bigtime_t deadline = timeout != B_INFINITE_TIMEOUT
+		? system_time() + timeout : B_INFINITE_TIMEOUT;
 	for (;;) {
 		status_t error = acquire_sem_etc(fPrivateData->fMessageWaiters, 1,
 			B_RELATIVE_TIMEOUT, timeout);
-		if (error == B_INTERRUPTED) {
-			if (timeout != B_INFINITE_TIMEOUT)
-				timeout -= system_time();
-			continue;
-		}
-		if (error != B_OK)
+		if (error != B_INTERRUPTED)
 			return error;
-		break;
-	}
 
-	return B_OK;
+		// Wait only for what is left of the original timeout.
+		if (timeout != B_INFINITE_TIMEOUT)
+			timeout = max_c(deadline - system_time(), 0);
+	}
 }
 
 
@@ -317,11 +314,9 @@ BSocketMessenger::_SendMessage(const BMessage& message)
 	if (error != B_OK)
 		return error;
 
-	ssize_t size = fSocket.Write(buffer, totalSize);
-	if (size < 0)
-		return size;
-
-	return B_OK;
+	// A stream socket may accept less than asked for; a partly sent message
+	// would leave the peer out of step.
+	return fSocket.WriteExactly(buffer, totalSize);
 }
 
 
@@ -332,13 +327,12 @@ BSocketMessenger::_ReadMessage(BMessage& _message)
 	if (error != B_OK)
 		return error;
 
+	// A stream socket delivers a large message in several pieces, so read
+	// until the whole header and message have arrived.
 	ssize_t size = 0;
-	ssize_t readSize = fSocket.Read(&size, sizeof(ssize_t));
-	if (readSize < 0)
-		return readSize;
-
-	if (readSize != sizeof(ssize_t))
-		return B_BAD_VALUE;
+	error = fSocket.ReadExactly(&size, sizeof(ssize_t));
+	if (error != B_OK)
+		return error;
 
 	if (size <= 0)
 		return B_MISMATCHED_VALUES;
@@ -348,14 +342,11 @@ BSocketMessenger::_ReadMessage(BMessage& _message)
 		return B_NO_MEMORY;
 
 	ArrayDeleter<char> bufferDeleter(buffer);
-	readSize = fSocket.Read(buffer, size);
-	if (readSize < 0)
-		return readSize;
+	error = fSocket.ReadExactly(buffer, size);
+	if (error != B_OK)
+		return error;
 
-	if (readSize != size)
-		return B_MISMATCHED_VALUES;
-
-	return _message.Unflatten(buffer);
+	return _message.Unflatten(buffer, size);
 }
 
 
