@@ -486,7 +486,7 @@ MediaConverterApp::_ConvertFile(BMediaFile* inFile, BMediaFile* outFile,
 					videoQualitySupport
 						= B_TRANSLATE("Video using parameters form settings");
 				} else if (outVidTrack->SetQuality(videoQuality / 100.0f)
-					>= B_OK) {
+					!= B_OK) {
 					videoQualitySupport
 						= B_TRANSLATE("Video quality not supported");
 				}
