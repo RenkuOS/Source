@@ -10,6 +10,7 @@
 #define REPLACE_WINDOW_H
 
 
+#include <Messenger.h>
 #include <Window.h>
 
 
@@ -45,7 +46,7 @@ class ReplaceWindow : public BWindow {
 		BButton			*fReplaceButton;
 		BButton			*fReplaceAllButton;
 		BButton			*fCancelButton;
-		BHandler		*fHandler;
+		BMessenger		fTarget;
 		bool			fUIchange;
 };
 

@@ -111,6 +111,11 @@ StyledEditWindow::Quit()
 {
 	_SwitchNodeMonitor(false);
 
+	// The Find and Replace windows work on this document only. They may
+	// have quit already, so do not touch them directly.
+	fFindWindowMessenger.SendMessage(B_QUIT_REQUESTED);
+	fReplaceWindowMessenger.SendMessage(B_QUIT_REQUESTED);
+
 	_SaveAttrs();
 	if (StyledEditApp* app = dynamic_cast<StyledEditApp*>(be_app))
 		app->CloseDocument();
@@ -242,6 +247,7 @@ StyledEditWindow::MessageReceived(BMessage* message)
 
 				fFindWindow = new FindWindow(findWindowFrame, this,
 					&fStringToFind, fCaseSensitive, fWrapAround, fBackSearch);
+				fFindWindowMessenger = BMessenger(fFindWindow);
 				fFindWindow->Show();
 
 			} else if (fFindWindow->IsHidden())
@@ -291,6 +297,7 @@ StyledEditWindow::MessageReceived(BMessage* message)
 				fReplaceWindow = new ReplaceWindow(replaceWindowFrame, this,
 					&fStringToFind, &fReplaceString, fCaseSensitive,
 					fWrapAround, fBackSearch);
+				fReplaceWindowMessenger = BMessenger(fReplaceWindow);
 				fReplaceWindow->Show();
 
 			} else if (fReplaceWindow->IsHidden())
