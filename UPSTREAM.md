@@ -56,6 +56,21 @@ before it's imported, never cherry-picked verbatim, and the rework is named in i
 | 2026-12-01 | `82df65071e` | usb: process only hub descriptor requests as class | Fixes upstream #20399: every descriptor request to a hub went out as a class request, so a hub's device, configuration and string descriptors were asked for with the wrong request type |
 | 2026-12-01 | `aec85863ef` | ehci: fix the alignment check | The iTD/siTD alignment check tested a single bit, so a misaligned physical base could pass. It now tests the whole 32-byte alignment |
 | 2026-12-03 | `f5a64ce619` | fat: Fix label handling | Follow-up to `d1c9025ab8`, which converts volume labels with the 8.3 file name code: a label of nine or more characters gets a dot after the eighth (`RENKUDIAG` became `RENKUDIA.G`) and spaces are dropped (`HAIKU ESP` became `HAIKUESP`), so `mountvolume` and scripts no longer find volumes by their name. Labels are now read as stored (`RENKUDIAG`, `HAIKU ESP`), not lowercased as before #736 (`renkudiag`), so mount points and scripts that use the lowercase name change once. Upstream #20496 |
+| 2026-11-30 | `a4afe8234e` | userlandfs: fix gcc15 error | Drops the template arguments from the `VectorIterator` constructor names, which GCC 15 rejects with `-Werror`. Fixes the netfs and userlandfs builds (#716) |
+| 2026-11-30 | `957a137954` | poorman: gcc15 complains about missing syslog function | GCC 15 rejects the call to `closelog()`, which was undeclared because the `syslog.h` include was commented out (#716) |
+| 2026-11-30 | `45aa18d022` | math.h: don't redefine NAN and INFINITY | Guards the two macros so `math.h` does not redefine them when GCC 15 headers have already defined them (#716) |
+| 2026-11-30 | `be6a3365c9` | libiconv: fix build with gcc15 | Adds a missing cast and drops an unprototyped `mbrtowc()` declaration, which C23 (the GCC 15 default) reads as taking no arguments (#716) |
+| 2026-11-30 | `74d9d06b40` | kernel/util: fix inet_ntop parameters style for gcc15 | Replaces the K&R definitions, which C23 removed (#716) |
+| 2026-11-30 | `14c29e9fb7` | libroot/musl: fix incompatible pointer type for gcc15 | Spells out the callback type in the `ftw()` cast, as `()` means no arguments in C23 (#716) |
+| 2026-11-30 | `7cc639f6bd` | kernel/slab: avoid potential NULL value passed to kprintf | Passes the string "NULL" instead of a null pointer to a `%s` (#716) |
+| 2026-11-30 | `18f5da1a8a` | net80211: define IEEE80211_CRYPTO_MODULE_ADD | Defines the macro as empty. Without it, GCC 15 reads its use in the CCMP code as an invalid declaration (#716) |
+| 2026-11-30 | `1a5add3e1c` | package kit: Add constructor to silence warning. | Initializes `fDeleting` in a constructor. Our tree has only its follow-up, `b4cc02675f` (#716) |
+| 2026-11-30 | `6247ecc5d7` | libnetservices2: gcc15 complains about missing virtual destructor | Adds a virtual destructor to `HttpRawBodyParser`. The one on `HttpBodyParser` came with `af9f7c296b1` (#716) |
+| 2026-11-30 | `c9881c8122` | libiconv: missing part to fix gcc15 build | Completes `be6a3365c9`: without `HAVE_WCHAR_T`, `iconv.h` declared the wide-character fallbacks with no parameters (#716) |
+| 2026-11-30 | `7c34ce5470` | aironetwifi: disable int conversion warning for gcc15 | Adds `-Wno-int-conversion` for this driver (#716) |
+| 2026-11-30 | `14fbf43015` | ArchitectureRules: disable error for warning unused-local-typedefs with gcc15 | Keeps the unused-local-typedefs warning from failing the kernel, kernel add-on, and boot loader builds (#716) |
+| 2026-11-30 | `091337982a` | gutenprint: disable warning for gcc15 | Adds `-Wno-sign-compare` for the C++ code of this driver (#716) |
+| 2026-11-30 | `bcd36485e0` | cortex: fix gcc15 warning: unused return value | Casts an intentionally ignored `remove()` result to void (#716) |
 
 ## Declined
 

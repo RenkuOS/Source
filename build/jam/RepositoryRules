@@ -116,13 +116,14 @@ rule RemoteRepositoryPackageFamily repository : packageBaseName
 
 rule RemoteRepositoryFetchPackage repository : package : fileName
 {
-	local baseUrl = [ on $(repository) return $(HAIKU_REPOSITORY_URL) ] ;
+	local baseUrl
+		= [ on $(repository) return $(HAIKU_REPOSITORY_DOWNLOAD_URL) ] ;
 	local packagesChecksumFile
 		= [ on $(repository)
 			return $(HAIKU_REPOSITORY_PACKAGES_CHECKSUM_FILE) ] ;
 
 	local downloadedFile = [ DownloadFile $(fileName)
-		: "$(baseUrl)/`cat $source`/packages/$(fileName)"
+		: "$(baseUrl)/packages/$(fileName)"
 		: $(packagesChecksumFile) ] ;
 	NoUpdate $(downloadedFile) ;
 		# Don't download the file again when something in the repository
@@ -132,8 +133,13 @@ rule RemoteRepositoryFetchPackage repository : package : fileName
 
 
 rule RemotePackageRepository repository : architecture : repositoryUrl
-	: anyPackages : packages : sourcePackages : debugInfoPackages
+	: anyPackages : packages : sourcePackages : debugInfoPackages : urlLayout
 {
+	# <urlLayout> "plain" fetches <repositoryUrl>/repo and
+	# <repositoryUrl>/packages/<file>, for servers that don't have the default
+	# layout, which puts both in a directory named after the SHA-256 of the
+	# repository definition file.
+
 	repository = $(repository:G=repository) ;
 
 	if ! $(HOST_EXTENDED_REGEX_SED) {
@@ -147,6 +153,12 @@ rule RemotePackageRepository repository : architecture : repositoryUrl
 		: RemoteRepositoryFetchPackage ;
 
 	HAIKU_REPOSITORY_URL on $(repository) = $(repositoryUrl) ;
+	if $(urlLayout) = plain {
+		HAIKU_REPOSITORY_DOWNLOAD_URL on $(repository) = $(repositoryUrl) ;
+	} else {
+		HAIKU_REPOSITORY_DOWNLOAD_URL on $(repository)
+			= "$(repositoryUrl)/`cat $source`" ;
+	}
 
 	PackageRepository $(repository) : $(architecture) : $(anyPackages)
 		: $(packages) : $(sourcePackages) : $(debugInfoPackages) ;
@@ -189,9 +201,10 @@ rule RemotePackageRepository repository : architecture : repositoryUrl
 			: $(packageFiles) ;
 	} else {
 		# download repository file
-		local repoUrl = [ on $(repository) return $(HAIKU_REPOSITORY_URL) ] ;
+		local repoUrl
+			= [ on $(repository) return $(HAIKU_REPOSITORY_DOWNLOAD_URL) ] ;
 		DownloadLocatedFile $(repositoryFile)
-			: "$(repoUrl)/`cat $source`/repo"
+			: "$(repoUrl)/repo"
 			: $(packagesChecksumFile) ;
 	}
 
