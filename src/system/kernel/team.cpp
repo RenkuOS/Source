@@ -3225,6 +3225,13 @@ team_is_visible(Team* team)
 }
 
 
+bool
+team_current_is_jailed(void)
+{
+	return thread_get_current_thread()->team->jail >= 0;
+}
+
+
 /*!	Removes the specified team from the global team hash, from its process
 	group, and from its parent.
 	It also moves all of its children to the kernel team.
