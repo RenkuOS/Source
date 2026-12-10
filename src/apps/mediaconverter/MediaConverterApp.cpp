@@ -264,86 +264,95 @@ MediaConverterApp::_RunConvert()
 	}
 
 	int32 srcIndex = 0;
-
-	BMediaFile *inFile(NULL), *outFile(NULL);
-	BEntry outEntry;
-	entry_ref inRef;
-	entry_ref outRef;
-	BPath path;
-	BString name;
+	int32 failed = 0;
 
 	while (!fCancel) {
-		if (fWin->Lock()) {
-			status_t r = fWin->GetSourceFileAt(srcIndex, &inFile, &inRef);
-			if (r == B_OK) {
-				media_codec_info* audioCodec;
-				media_codec_info* videoCodec;
-				media_file_format* fileFormat;
-				fWin->GetSelectedFormatInfo(&fileFormat, &audioCodec,
-					&videoCodec);
-				BDirectory directory = fWin->OutputDirectory();
-				fWin->Unlock();
-				outEntry = _CreateOutputFile(directory, &inRef, fileFormat);
+		BMediaFile* inFile = NULL;
+		entry_ref inRef;
+		media_codec_info* audioCodec = NULL;
+		media_codec_info* videoCodec = NULL;
+		media_file_format* fileFormat = NULL;
+		BDirectory directory;
 
-				// display file name
+		if (!fWin->Lock())
+			break;
+		status_t r = fWin->GetSourceFileAt(srcIndex, &inFile, &inRef);
+		if (r == B_OK) {
+			fWin->GetSelectedFormatInfo(&fileFormat, &audioCodec,
+				&videoCodec);
+			directory = fWin->OutputDirectory();
+		}
+		fWin->Unlock();
 
-				outEntry.GetPath(&path);
-				name.SetTo(path.Leaf());
-
-				if (outEntry.InitCheck() == B_OK) {
-					entry_ref outRef;
-					outEntry.GetRef(&outRef);
-					outFile = new BMediaFile(&outRef, fileFormat);
-
-					BString tmp(
-						B_TRANSLATE("Output file '%filename' created"));
-					tmp.ReplaceAll("%filename", name);
-					name = tmp;
-				} else {
-					BString tmp(B_TRANSLATE("Error creating '%filename'"));
-					tmp.ReplaceAll("%filename", name);
-					name = tmp;
-				}
-
-				if (fWin->Lock()) {
-					fWin->SetFileMessage(name.String());
-					fWin->Unlock();
-				}
-
-				if (outFile != NULL) {
-					r = _ConvertFile(inFile, outFile, audioCodec, videoCodec,
-						audioQuality, videoQuality, start, end);
-
-					// set mime
-					update_mime_info(path.Path(), false, false, false);
-
-					fWin->Lock();
-					if (r == B_OK) {
-						fWin->RemoveSourceFile(srcIndex);
-					} else {
-						srcIndex++;
-						BString error(
-							B_TRANSLATE("Error converting '%filename'"));
-						error.ReplaceAll("%filename", inRef.name);
-						fWin->SetStatusMessage(error.String());
-					}
-					fWin->Unlock();
-				}
-			} else {
-				srcIndex++;
-				BString error(
-					B_TRANSLATE("Error converting '%filename'"));
-				error.ReplaceAll("%filename", inRef.name);
-				fWin->SetStatusMessage(error.String());
-				fWin->Unlock();
-				break;
-			}
-		} else {
+		if (r != B_OK) {
+			// no more files
 			break;
 		}
+
+		BEntry outEntry;
+		if (fileFormat != NULL)
+			outEntry = _CreateOutputFile(directory, &inRef, fileFormat);
+
+		// display file name
+		BPath path;
+		BString name(inRef.name);
+		if (outEntry.GetPath(&path) == B_OK)
+			name = path.Leaf();
+
+		BMediaFile* outFile = NULL;
+		if (outEntry.InitCheck() == B_OK) {
+			entry_ref outRef;
+			outEntry.GetRef(&outRef);
+			outFile = new(std::nothrow) BMediaFile(&outRef, fileFormat);
+			if (outFile != NULL && outFile->InitCheck() != B_OK) {
+				delete outFile;
+				outFile = NULL;
+			}
+		}
+
+		BString message(outFile != NULL
+			? B_TRANSLATE("Output file '%filename' created")
+			: B_TRANSLATE("Error creating '%filename'"));
+		message.ReplaceAll("%filename", name);
+		if (fWin->Lock()) {
+			fWin->SetFileMessage(message.String());
+			fWin->Unlock();
+		}
+
+		if (outFile != NULL) {
+			// _ConvertFile() deletes outFile
+			r = _ConvertFile(inFile, outFile, audioCodec, videoCodec,
+				audioQuality, videoQuality, start, end);
+		} else
+			r = B_ERROR;
+
+		if (r == B_OK) {
+			// set mime
+			update_mime_info(path.Path(), false, false, false);
+		} else if (outEntry.InitCheck() == B_OK) {
+			// don't leave an incomplete file behind
+			outEntry.Remove();
+		}
+
+		if (!fWin->Lock())
+			break;
+		if (r == B_OK) {
+			fWin->RemoveSourceFile(srcIndex);
+		} else {
+			srcIndex++;
+			if (r != B_CANCELED) {
+				failed++;
+				BString error(B_TRANSLATE("Error converting '%filename'"));
+				error.ReplaceAll("%filename", inRef.name);
+				fWin->SetStatusMessage(error.String());
+			}
+		}
+		fWin->Unlock();
 	}
 
-	BMessenger(this).SendMessage(CONVERSION_DONE_MESSAGE);
+	BMessage done(CONVERSION_DONE_MESSAGE);
+	done.AddInt32("failed", failed);
+	BMessenger(this).SendMessage(&done);
 }
 
 
@@ -417,6 +426,8 @@ MediaConverterApp::_ConvertFile(BMediaFile* inFile, BMediaFile* outFile,
 				}
 			} else {
 				SetStatusMessage(B_TRANSLATE("Error creating track."));
+				ret = B_ERROR;
+				break;
 			}
 
 		} else if (inFormat.IsVideo() && (videoCodec != NULL)) {
@@ -497,6 +508,8 @@ MediaConverterApp::_ConvertFile(BMediaFile* inFile, BMediaFile* outFile,
 				}
 			} else {
 				SetStatusMessage(B_TRANSLATE("Error creating video."));
+				ret = B_ERROR;
+				break;
 			}
 		} else {
 			//  didn't do anything with the track
@@ -526,14 +539,20 @@ MediaConverterApp::_ConvertFile(BMediaFile* inFile, BMediaFile* outFile,
 		ret = B_CANCELED;
 	}
 
+	if (ret == B_OK)
+		ret = outFile->CommitHeader();
+
 	if (ret < B_OK) {
+		if (inVidTrack != NULL)
+			inFile->ReleaseTrack(inVidTrack);
+		if (inAudTrack != NULL)
+			inFile->ReleaseTrack(inAudTrack);
 		delete[] audioBuffer;
 		delete[] videoBuffer;
 		delete outFile;
 		return ret;
 	}
 
-	outFile->CommitHeader();
 	// this is where you would call outFile->AddCopyright(...)
 
 	int64 framesRead;
@@ -602,6 +621,9 @@ MediaConverterApp::_ConvertFile(BMediaFile* inFile, BMediaFile* outFile,
 		inFile->ReleaseTrack(inVidTrack);
 	}
 
+	// the audio track must not hide an error of the video track
+	status_t videoResult = ret;
+
 	// read audio from source and write to destination, if necessary
 	if (outAudTrack != NULL) {
 		lastPercent = -1;
@@ -660,11 +682,20 @@ MediaConverterApp::_ConvertFile(BMediaFile* inFile, BMediaFile* outFile,
 
 	}
 
-	outFile->CloseFile();
+	status_t closeResult = outFile->CloseFile();
 	delete outFile;
 
 	delete[] videoBuffer;
 	delete[] audioBuffer;
+
+	if (ret == B_OK)
+		ret = closeResult;
+	if (videoResult != B_OK)
+		ret = videoResult;
+	if (ret == B_OK && fCancel) {
+		// the file is incomplete
+		ret = B_CANCELED;
+	}
 
 	return ret;
 }

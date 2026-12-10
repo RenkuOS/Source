@@ -32,6 +32,7 @@
 #include <ScrollBar.h>
 #include <ScrollView.h>
 #include <Slider.h>
+#include <StringFormat.h>
 #include <StringView.h>
 #include <TextControl.h>
 
@@ -357,8 +358,19 @@ MediaConverterWindow::MessageReceived(BMessage* message)
 
 		case CONVERSION_DONE_MESSAGE:
 		{
-			SetStatusMessage(fCancelling ? B_TRANSLATE("Conversion cancelled")
-				: B_TRANSLATE("Conversion completed"));
+			int32 failed = message->GetInt32("failed", 0);
+			if (fCancelling)
+				SetStatusMessage(B_TRANSLATE("Conversion cancelled"));
+			else if (failed > 0) {
+				static BStringFormat format(B_TRANSLATE("{0, plural, "
+					"one{Conversion completed, # file could not be converted} "
+					"other{Conversion completed, # files could not be "
+					"converted}}"));
+				BString text;
+				format.Format(text, failed);
+				SetStatusMessage(text.String());
+			} else
+				SetStatusMessage(B_TRANSLATE("Conversion completed"));
 			fConverting = false;
 			fCancelling = false;
 			bool enable = CountSourceFiles() > 0;
