@@ -267,6 +267,38 @@ DefaultDecorator::_DrawFrameCorners(BRect rect)
 }
 
 
+/*!	The bottom row of the top tab lies on the outer line of the frame. When
+	the border is scaled up for a large font, that line is several pixels
+	thick: carry the tab on over the rest of it, so that the frame does not
+	show through below the tab.
+*/
+void
+DefaultDecorator::_DrawTabFoot(int32 rows)
+{
+	if (rows <= 1 || fTopTab == NULL || !fTopTab->tabRect.IsValid()
+		|| fTopTab->look == kLeftTitledWindowLook) {
+		return;
+	}
+
+	const BRect& tabRect = fTopTab->tabRect;
+	ComponentColors colors;
+	_GetComponentColors(COMPONENT_TAB, colors, fTopTab);
+
+	const BRect foot(tabRect.left, tabRect.bottom + 1, tabRect.right,
+		tabRect.bottom + rows - 1);
+	fDrawingEngine->FillRect(BRect(foot.left + 2, foot.top, foot.right - 2,
+		foot.bottom), colors[COLOR_TAB]);
+	fDrawingEngine->StrokeLine(foot.LeftTop(), foot.LeftBottom(),
+		colors[COLOR_TAB_FRAME_LIGHT]);
+	fDrawingEngine->StrokeLine(BPoint(foot.left + 1, foot.top),
+		BPoint(foot.left + 1, foot.bottom), colors[COLOR_TAB_BEVEL]);
+	fDrawingEngine->StrokeLine(BPoint(foot.right - 1, foot.top),
+		BPoint(foot.right - 1, foot.bottom), colors[COLOR_TAB_SHADOW]);
+	fDrawingEngine->StrokeLine(foot.RightTop(), foot.RightBottom(),
+		colors[COLOR_TAB_FRAME_DARK]);
+}
+
+
 void
 DefaultDecorator::_DrawFrame(BRect rect)
 {
@@ -305,10 +337,14 @@ DefaultDecorator::_DrawFrame(BRect rect)
 						colors[colorsIndex]);
 				}
 				if (fTitleBarRect.IsValid()) {
+					// the tab covers the outer line of the frame
+					const int outer = (int)ceilf(fBorderWidth / 5.0f);
+					_DrawTabFoot(outer);
+
 					// grey along the bottom of the tab
 					// (overwrites "white" from frame)
 					const int overdraw = (int)ceilf(fBorderWidth / 5.0f);
-					for (int i = 1; i <= overdraw; i++) {
+					for (int i = outer; i < outer + overdraw; i++) {
 						fDrawingEngine->StrokeLine(
 							BPoint(fTitleBarRect.left + 2, fTitleBarRect.bottom + i),
 							BPoint(fTitleBarRect.right - 2, fTitleBarRect.bottom + i),
@@ -374,10 +410,14 @@ DefaultDecorator::_DrawFrame(BRect rect)
 						colors[colorsIndex * 2]);
 				}
 				if (fTitleBarRect.IsValid() && fTopTab->look != kLeftTitledWindowLook) {
+					// the tab covers the outer line of the frame
+					const int outer = (int)ceilf(fBorderWidth / 3.0f);
+					_DrawTabFoot(outer);
+
 					// grey along the bottom of the tab
 					// (overwrites "white" from frame)
 					const int overdraw = (int)ceilf(fBorderWidth / 5.0f);
-					for (int i = 1; i <= overdraw; i++) {
+					for (int i = outer; i < outer + overdraw; i++) {
 						fDrawingEngine->StrokeLine(
 							BPoint(fTitleBarRect.left + 2, fTitleBarRect.bottom + i),
 							BPoint(fTitleBarRect.right - 2, fTitleBarRect.bottom + i),
