@@ -1020,6 +1020,36 @@ ipv6_delta_membership(ipv6_protocol* protocol, int option,
 }
 
 
+static int
+generic_to_ipv6(int option)
+{
+	switch (option) {
+		case MCAST_JOIN_GROUP:
+			return IPV6_JOIN_GROUP;
+		case MCAST_LEAVE_GROUP:
+			return IPV6_LEAVE_GROUP;
+	}
+
+	return -1;
+}
+
+
+static status_t
+ipv6_generic_delta_membership(ipv6_protocol* protocol, int option,
+	uint32 index, const sockaddr_storage* groupAddr)
+{
+	if (groupAddr->ss_family != AF_INET6)
+		return B_BAD_VALUE;
+
+	int mapped = generic_to_ipv6(option);
+	if (mapped < 0)
+		return B_NOT_SUPPORTED;
+
+	in6_addr group = ((const sockaddr_in6*)groupAddr)->sin6_addr;
+	return ipv6_delta_membership(protocol, mapped, index, &group, NULL);
+}
+
+
 static status_t
 get_int_option(void* target, size_t length, int value)
 {
@@ -1204,7 +1234,15 @@ ipv6_getsockopt(net_protocol* _protocol, int level, int option, void* value,
 		if (option == IPV6_RECVHOPLIMIT)
 			return get_int_option(value, *_length, protocol->receive_hoplimit);
 		if (option == IPV6_JOIN_GROUP
-			|| option == IPV6_LEAVE_GROUP)
+			|| option == IPV6_LEAVE_GROUP
+			|| option == MCAST_JOIN_GROUP
+			|| option == MCAST_LEAVE_GROUP
+			|| option == MCAST_BLOCK_SOURCE
+			|| option == MCAST_UNBLOCK_SOURCE
+			|| option == MCAST_JOIN_SOURCE_GROUP
+			|| option == MCAST_LEAVE_SOURCE_GROUP)
+			// RFC 3678, Section 4.1: these options are invalid with
+			// getsockopt()
 			return EOPNOTSUPP;
 
 		dprintf("IPv6::getsockopt(): get unknown option: %d\n", option);
@@ -1289,6 +1327,27 @@ ipv6_setsockopt(net_protocol* _protocol, int level, int option,
 
 			return ipv6_delta_membership(protocol, option,
 				mreq.ipv6mr_interface, &mreq.ipv6mr_multiaddr, NULL);
+		}
+		if (option == MCAST_JOIN_GROUP || option == MCAST_LEAVE_GROUP) {
+			bool isDgramOrRaw = protocol->socket->type == SOCK_DGRAM
+				|| protocol->socket->type == SOCK_RAW;
+			if (!isDgramOrRaw)
+				return B_NOT_SUPPORTED;
+			group_req greq;
+			if (length != sizeof(group_req))
+				return B_BAD_VALUE;
+			if (user_memcpy(&greq, value, sizeof(group_req)) != B_OK)
+				return B_BAD_ADDRESS;
+
+			return ipv6_generic_delta_membership(protocol, option,
+				greq.gr_interface, &greq.gr_group);
+		}
+		if (option == MCAST_BLOCK_SOURCE || option == MCAST_UNBLOCK_SOURCE
+			|| option == MCAST_JOIN_SOURCE_GROUP
+			|| option == MCAST_LEAVE_SOURCE_GROUP) {
+			// the IPv6 multicast filter does not implement source-specific
+			// operations yet
+			return B_NOT_SUPPORTED;
 		}
 
 		dprintf("IPv6::setsockopt(): set unknown option: %d\n", option);
