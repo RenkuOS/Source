@@ -495,6 +495,14 @@ MIMEManager::HandleSetParam(BMessage *message)
 				err = message->FindMessage("types", &types);
 				if (!err)
 					err = message->FindBool("full sync", &fullSync);
+				// Each supported type is installed as a path in the
+				// database, like the request's own type.
+				const char *supportedType;
+				for (int32 i = 0; !err && types.FindString("types", i,
+						&supportedType) == B_OK; i++) {
+					if (!is_valid_type(supportedType))
+						err = B_BAD_VALUE;
+				}
 				if (!err)
 					err = fDatabase.SetSupportedTypes(type, &types, fullSync);
 				break;
