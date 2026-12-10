@@ -346,6 +346,7 @@ DesktopSettingsPrivate::_Load()
 					== B_OK && glassOpacity >= 0 && glassOpacity <= 100) {
 				fCompositedGlassOpacity = glassOpacity;
 			}
+
 			bool lamp;
 			if (settings.FindBool("composited lamp effect", &lamp) == B_OK)
 				fCompositedLampEffect = lamp;
@@ -909,9 +910,6 @@ void
 DesktopSettingsPrivate::SetCompositedGlass(uint8 glass)
 {
 	fCompositedGlass = glass;
-DesktopSettingsPrivate::SetCompositedLampEffect(bool lamp)
-{
-	fCompositedLampEffect = lamp;
 	Save(kAppearanceSettings);
 }
 
@@ -935,6 +933,17 @@ uint8
 DesktopSettingsPrivate::CompositedGlassOpacity() const
 {
 	return fCompositedGlassOpacity;
+}
+
+
+void
+DesktopSettingsPrivate::SetCompositedLampEffect(bool lamp)
+{
+	fCompositedLampEffect = lamp;
+	Save(kAppearanceSettings);
+}
+
+
 bool
 DesktopSettingsPrivate::CompositedLampEffect() const
 {
@@ -1389,6 +1398,10 @@ void
 LockedDesktopSettings::SetCompositedGlassOpacity(uint8 opacity)
 {
 	fSettings->SetCompositedGlassOpacity(opacity);
+}
+
+
+void
 LockedDesktopSettings::SetCompositedLampEffect(bool lamp)
 {
 	fSettings->SetCompositedLampEffect(lamp);

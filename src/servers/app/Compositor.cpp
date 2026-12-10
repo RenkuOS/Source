@@ -1026,10 +1026,13 @@ Compositor::_GetGlassDamage(const BRegion& damage, BRegion& changed,
 		}
 
 		// A wobbling window has no glass, and hides nothing where its
-		// outline is.
+		// outline is. A restored window isn't drawn until it pours out of
+		// the point.
 		const Wobble* wobble = _WobbleFor(window);
-		if (wobble != NULL && wobble->ready && !wobble->flat)
+		if (wobble != NULL && ((wobble->ready && !wobble->flat)
+				|| (wobble->isLamp && !wobble->ready))) {
 			continue;
+		}
 
 		fGlassWindows.push_back(GlassWindow());
 		GlassWindow& entry = fGlassWindows.back();

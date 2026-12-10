@@ -4089,6 +4089,9 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			DesktopSettings settings(fDesktop);
 			fLink.StartMessage(B_OK);
 			fLink.Attach<uint8>(settings.CompositedGlassOpacity());
+			fLink.Flush();
+			break;
+		}
 		case AS_SET_COMPOSITED_LAMP_EFFECT:
 		{
 			bool lamp;
