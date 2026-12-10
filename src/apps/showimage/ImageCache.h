@@ -66,6 +66,7 @@ private:
 
 			status_t			_RetrieveImage(QueueEntry* entry,
 									CacheEntry** _entry);
+			void				_AddToCache(CacheEntry* entry);
 			void				_NotifyListeners(CacheEntry* entry,
 									QueueEntry* queueEntry);
 			void				_NotifyTarget(CacheEntry* entry,

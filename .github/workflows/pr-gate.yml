@@ -25,6 +25,9 @@ concurrency:
 jobs:
   build:
     name: build ${{ matrix.arch }}
+    # Tier 2 legs run to completion and report their failure in the job, but
+    # do not turn the required check red.
+    continue-on-error: ${{ matrix.tier2 }}
     runs-on: ubuntu-latest
     # Generous on purpose: the real figure is unmeasured (ci-design.md 11) and
     # the summary step below records it. The hard cap is 6 hours.
@@ -52,11 +55,27 @@ jobs:
             triple: x86_64-unknown-haiku
             secondary: ''
             secondary_triple: ''
+            target: '@nightly-anyboot'
+            tier2: false
           - arch: x86_gcc2h
             packaging: x86_gcc2
             triple: i586-pc-haiku
             secondary: x86
             secondary_triple: i586-pc-haiku
+            target: '@nightly-anyboot'
+            tier2: false
+          # Tier 2 (D-current state): arm64 builds and boots on every pull
+          # request so regressions are visible where they are introduced, but
+          # continue-on-error keeps the merge gate green while the architecture
+          # matures. The toolchain image is cross-compiler:arm64-* from
+          # toolchain.yml, which exists precisely so this leg can pull it.
+          - arch: arm64
+            packaging: arm64
+            triple: aarch64-unknown-haiku
+            secondary: ''
+            secondary_triple: ''
+            target: '@nightly-mmc'
+            tier2: true
 
     steps:
       - uses: actions/checkout@v4
@@ -156,6 +175,32 @@ jobs:
           echo "Build ${BUILD}, revision ${REV}"
           cat build/jam/UserBuildConfig
 
+      # arm64 packages come from our own repository, which keeps only the
+      # newest revision of each package. jam pins exact versions, so the pins
+      # are written from the release, and jam builds with --no-downloads
+      # from the packages put in its download directory. Same mechanism as
+      # image.yml. Runs after the branding so the revision stays clean.
+      - name: Fetch the arm64 packages
+        if: matrix.arch == 'arm64'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          DL="generated.${{ matrix.arch }}/download"
+          mkdir -p "${DL}" pkgs
+          gh release download arm64-packages --repo RenkuOS/RenkuOSPorts \
+            --pattern 'renkuosports-arm64-repo.tar*' --dir pkgs
+          ( cd pkgs && sha256sum -c renkuosports-arm64-repo.tar.sha256 )
+          tar -xf pkgs/renkuosports-arm64-repo.tar -C pkgs packages
+          mv pkgs/packages/*.hpkg "${DL}/"
+          rm -rf pkgs
+          # --no-downloads also stops the downloads in build/jam/packages, such
+          # as the MediaTek and Realtek firmware. Fetch each one here and check
+          # it against its pinned SHA-256, as jam would.
+          python3 .github/scripts/fetch-jam-downloads.py "${DL}"
+          .github/scripts/arm64-pins.sh "${DL}" > build/jam/repositories/HaikuPorts/arm64
+          echo "packages: $(ls "${DL}" | grep -c '\.hpkg$')"
+
       # The build fetches prebuilt dependency packages from the upstream Haiku
       # package repository, so it needs network and is not hermetic. Once D2
       # gives us our own signed repository this should point at that instead.
@@ -168,12 +213,15 @@ jobs:
           TRIPLE: ${{ matrix.triple }}
           SECONDARY: ${{ matrix.secondary }}
           SECONDARY_TRIPLE: ${{ matrix.secondary_triple }}
+          TARGET: ${{ matrix.target }}
+          NO_DOWNLOADS: ${{ matrix.arch == 'arm64' && '--no-downloads' || '' }}
         run: |
           set -euo pipefail
           START=$(date +%s)
           docker run --rm \
             -v "${PWD}:/src" -w /src \
             -e ARCH -e PACKAGING -e TRIPLE -e SECONDARY -e SECONDARY_TRIPLE \
+            -e TARGET -e NO_DOWNLOADS \
             -e HOME=/tmp -e TERM=dumb \
             -e HAIKU_REVISION -e HAIKU_IMAGE_LABEL -e RENKUOS_BUILD \
             "${IMAGE}" \
@@ -200,8 +248,8 @@ jobs:
                 set -- "$@" --cross-tools-prefix \
                   "/tools/cross-tools-${SECONDARY}/bin/${SECONDARY_TRIPLE}-"
               fi
-              ../configure "$@" --distro-compatibility default
-              jam -q -j"$(nproc)" @nightly-anyboot
+              ../configure "$@" --distro-compatibility default ${NO_DOWNLOADS}
+              jam -q -j"$(nproc)" "${TARGET}"
             '
           echo "seconds=$(( $(date +%s) - START ))" >> "$GITHUB_OUTPUT"
 
@@ -217,10 +265,16 @@ jobs:
         run: |
           set -uo pipefail
           ISO="$(find "generated.${{ matrix.arch }}" -maxdepth 1 -name '*anyboot*.iso' | head -1)"
+          if [ -z "${ISO}" ] && [ -f "generated.${{ matrix.arch }}/haiku-mmc.image" ]; then
+            # arm64 has no anyboot ISO in the pull-request build; the raw
+            # disk image is what its boot leg runs.
+            ISO="generated.${{ matrix.arch }}/haiku-mmc.image"
+          fi
           if [ -n "${ISO}" ]; then
             # The build emits haiku-nightly-anyboot.iso, which we must not ship
             # under that name. Rename to the RenkuOS convention.
-            WANT="generated.${{ matrix.arch }}/RenkuOS-${{ matrix.arch }}-$(date -u +%Y%m%d)-${{ steps.brand.outputs.build }}.iso"
+            EXT="${ISO##*.}"
+            WANT="generated.${{ matrix.arch }}/RenkuOS-${{ matrix.arch }}-$(date -u +%Y%m%d)-${{ steps.brand.outputs.build }}.${EXT}"
             mv "${ISO}" "${WANT}"
             ISO="${WANT}"
             echo "path=${ISO}" >> "$GITHUB_OUTPUT"
@@ -276,6 +330,7 @@ jobs:
   #     "launch_daemon started" never reaches serial. Do not assert on it.
   boot:
     name: boot ${{ matrix.arch }}
+    continue-on-error: ${{ matrix.tier2 }}
     needs: build
     # needs: waits for every build leg, and a job skipped for a failed need
     # counts as passing a required check. Without this, one arch's build
@@ -283,8 +338,9 @@ jobs:
     # An arch whose build failed still fails here, at the download.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    # Blocking. Two runs put the kernel banner at 5s under emulation, so the
+    timeout-minutes: ${{ matrix.minutes }}
+    # Blocking for the Tier 1 architectures: their continue-on-error is false.
+    # Two runs put the kernel banner at 5s under emulation, so the
     # timeouts below are measured rather than guessed and there is no longer a
     # reason to let a boot failure through.
     strategy:
@@ -293,8 +349,27 @@ jobs:
         include:
           - arch: x86_64
             qemu: qemu-system-x86_64
+            apt: qemu-system-x86
+            banner: 120
+            settle: 60
+            minutes: 20
+            tier2: false
           - arch: x86_gcc2h
             qemu: qemu-system-i386
+            apt: qemu-system-x86
+            banner: 120
+            settle: 60
+            minutes: 20
+            tier2: false
+          # Emulated arm64 is far slower: first-boot package processing runs
+          # after the banner. Same budget as the nightly boot check.
+          - arch: arm64
+            qemu: qemu-system-aarch64
+            apt: qemu-system-arm qemu-efi-aarch64
+            banner: 300
+            settle: 180
+            minutes: 30
+            tier2: true
 
     steps:
       - uses: actions/download-artifact@v4
@@ -304,19 +379,19 @@ jobs:
       - name: Install QEMU
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-x86
+          sudo apt-get install -y -qq ${{ matrix.apt }}
           ${{ matrix.qemu }} --version | head -1
 
       - name: Boot and watch the serial console
         id: boot
         env:
           # Generous because this is software emulation, not KVM.
-          BANNER_TIMEOUT: 120
-          SETTLE_SECONDS: 60
+          BANNER_TIMEOUT: ${{ matrix.banner }}
+          SETTLE_SECONDS: ${{ matrix.settle }}
         run: |
           set -uo pipefail
           # Matches the renamed artifact, not the build's own output name.
-          ISO="$(find . -maxdepth 2 -name 'RenkuOS-*.iso' | head -1)"
+          ISO="$(find . -maxdepth 2 -name 'RenkuOS-*.iso' -o -name 'RenkuOS-*.image' | head -1)"
           if [ -z "${ISO}" ]; then
             echo "::error::No RenkuOS image found in the artifact."
             find . -maxdepth 2 -type f | head -20
@@ -325,15 +400,35 @@ jobs:
           echo "Booting ${ISO} ($(du -h "${ISO}" | cut -f1)) under TCG"
           : > serial.log
 
-          ${{ matrix.qemu }} \
-            -machine pc \
-            -accel tcg,thread=multi \
-            -smp "$(nproc)" \
-            -m 2048 \
-            -cdrom "${ISO}" -boot d \
-            -display none \
-            -serial file:serial.log \
-            -no-reboot &
+          if [ "${{ matrix.arch }}" = arm64 ]; then
+            # No pc machine, no IDE cdrom: the virt machine boots the raw
+            # disk image from virtio-mmio block, behind the EDK2 firmware.
+            # Software emulation cannot spare the host's cores the way x86
+            # does, so 2 vcpus is the measured choice, not a default.
+            ${{ matrix.qemu }} \
+              -machine virt \
+              -cpu cortex-a72 \
+              -accel tcg,thread=multi \
+              -smp 2 \
+              -m 2048 \
+              -bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd \
+              -drive file="${ISO}",format=raw,if=none,id=d0 \
+              -device virtio-blk-device,drive=d0 \
+              -device ramfb \
+              -display none \
+              -serial file:serial.log \
+              -no-reboot &
+          else
+            ${{ matrix.qemu }} \
+              -machine pc \
+              -accel tcg,thread=multi \
+              -smp "$(nproc)" \
+              -m 2048 \
+              -cdrom "${ISO}" -boot d \
+              -display none \
+              -serial file:serial.log \
+              -no-reboot &
+          fi
           QEMU=$!
           # shellcheck disable=SC2064
           trap "kill ${QEMU} 2>/dev/null || true" EXIT

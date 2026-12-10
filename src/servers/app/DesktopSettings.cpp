@@ -93,6 +93,7 @@ DesktopSettingsPrivate::_SetDefaults()
 	fCompositedDragTransparency = COMPOSITED_DRAG_TRANSPARENCY_DEFAULT;
 	fCompositedWobblyWindows = COMPOSITED_WOBBLY_WINDOWS_DEFAULT;
 	fCompositedWobbliness = COMPOSITED_WOBBLINESS_DEFAULT;
+	fCompositedLampEffect = COMPOSITED_LAMP_EFFECT_DEFAULT;
 	gDefaultHintingMode = HINTING_MODE_ON;
 	gSubpixelAverageWeight = 120;
 	gSubpixelOrderingRGB = true;
@@ -332,6 +333,10 @@ DesktopSettingsPrivate::_Load()
 				fCompositedWobbliness = wobbliness;
 			}
 
+			bool lamp;
+			if (settings.FindBool("composited lamp effect", &lamp) == B_OK)
+				fCompositedLampEffect = lamp;
+
 			int8 averageWeight;
 			if (settings.FindInt8("subpixel average weight", &averageWeight)
 					== B_OK) {
@@ -505,6 +510,7 @@ DesktopSettingsPrivate::Save(uint32 mask)
 			settings.AddBool("composited wobbly windows",
 				fCompositedWobblyWindows);
 			settings.AddInt8("composited wobbliness", fCompositedWobbliness);
+			settings.AddBool("composited lamp effect", fCompositedLampEffect);
 			settings.AddInt8("subpixel average weight", gSubpixelAverageWeight);
 			settings.AddBool("subpixel ordering", gSubpixelOrderingRGB);
 
@@ -884,6 +890,21 @@ DesktopSettingsPrivate::CompositedWobbliness() const
 
 
 void
+DesktopSettingsPrivate::SetCompositedLampEffect(bool lamp)
+{
+	fCompositedLampEffect = lamp;
+	Save(kAppearanceSettings);
+}
+
+
+bool
+DesktopSettingsPrivate::CompositedLampEffect() const
+{
+	return fCompositedLampEffect;
+}
+
+
+void
 DesktopSettingsPrivate::SetSubpixelAntialiasing(bool subpix)
 {
 	gSubpixelAntialiasing = subpix;
@@ -967,7 +988,8 @@ DesktopSettingsPrivate::_ValidateWorkspacesLayout(int32& columns,
 	if (rows < 1)
 		rows = 1;
 
-	if (columns * rows > kMaxWorkspaces) {
+	if (columns > kMaxWorkspaces || rows > kMaxWorkspaces
+		|| columns * rows > kMaxWorkspaces) {
 		// Revert to defaults in case of invalid settings
 		columns = 2;
 		rows = 2;
@@ -1123,6 +1145,13 @@ uint8
 DesktopSettings::CompositedWobbliness() const
 {
 	return fSettings->CompositedWobbliness();
+}
+
+
+bool
+DesktopSettings::CompositedLampEffect() const
+{
+	return fSettings->CompositedLampEffect();
 }
 
 
@@ -1294,6 +1323,13 @@ void
 LockedDesktopSettings::SetCompositedWobbliness(uint8 wobbliness)
 {
 	fSettings->SetCompositedWobbliness(wobbliness);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedLampEffect(bool lamp)
+{
+	fSettings->SetCompositedLampEffect(lamp);
 }
 
 

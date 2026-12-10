@@ -2212,9 +2212,13 @@ em_if_multi_set(if_ctx_t ctx)
 static void
 em_if_timer(if_ctx_t ctx, uint16_t qid)
 {
+	struct e1000_softc *sc;
+
 	if (qid != 0)
 		return;
 
+	sc = iflib_get_softc(ctx);
+	atomic_set_32(&sc->phy_hang_check_pending, 1);
 	iflib_admin_intr_deferred(ctx);
 }
 
@@ -2226,6 +2230,7 @@ em_if_update_admin_status(if_ctx_t ctx)
 	device_t dev = iflib_get_dev(ctx);
 	u32 link_check, thstat, ctrl;
 	bool automasked = false;
+	bool timer_sample;
 
 	link_check = thstat = ctrl = 0;
 	/* Get the cached link value or read phy for real */
@@ -2318,6 +2323,27 @@ em_if_update_admin_status(if_ctx_t ctx)
 		iflib_link_state_change(ctx, LINK_STATE_DOWN, 0);
 	}
 	em_update_stats_counters(sc);
+	timer_sample =
+	    atomic_readandclear_32(&sc->phy_hang_check_pending) != 0;
+	/*
+	 * The 82574 PHY can enter a state in which both its receive error
+	 * and idle error counters saturate. Require two consecutive timer
+	 * samples before resetting, matching Intel's e1000e recovery policy
+	 * and avoiding a reset on a transient register sample.
+	 */
+	if (hw->mac.type == e1000_82574 && timer_sample) {
+		if (e1000_check_phy_82574(hw))
+			sc->phy_hang_count++;
+		else
+			sc->phy_hang_count = 0;
+		if (sc->phy_hang_count > 1) {
+			sc->phy_hang_count = 0;
+			device_printf(dev, "PHY appears hung; requesting reset\n");
+			iflib_request_reset(ctx);
+			iflib_admin_intr_deferred(ctx);
+			return;
+		}
+	}
 
 	/* Reset LAA into RAR[0] on 82571 */
 	if (hw->mac.type == e1000_82571 && e1000_get_laa_state_82571(hw))
@@ -3297,6 +3323,8 @@ em_reset(if_ctx_t ctx)
 	E1000_WRITE_REG(hw, E1000_VET, ETHERTYPE_VLAN);
 	e1000_get_phy_info(hw);
 	e1000_check_for_link(hw);
+	sc->phy_hang_count = 0;
+	atomic_set_32(&sc->phy_hang_check_pending, 0);
 }
 
 /*

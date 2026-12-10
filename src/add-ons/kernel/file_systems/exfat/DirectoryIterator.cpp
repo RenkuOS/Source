@@ -31,6 +31,7 @@ DirectoryIterator::DirectoryIterator(Inode* inode)
 	:
 	fOffset(-2),
 	fCluster(inode->StartCluster()),
+	fClusterCount(0),
 	fInode(inode),
 	fBlock(inode->GetVolume()),
 	fCurrent(NULL)
@@ -155,7 +156,9 @@ status_t
 DirectoryIterator::LookupEntry(EntryVisitor* visitor)
 {
 	fCluster = fInode->Cluster();
+	fClusterCount = 0;
 	fOffset = fInode->Offset();
+	fCurrent = NULL;
 
 	size_t utf16CodeUnitCount = EXFAT_FILENAME_MAX_LENGTH / sizeof(uint16);
 	uint16 utf16Name[utf16CodeUnitCount];
@@ -168,6 +171,8 @@ DirectoryIterator::Rewind()
 {
 	fOffset = -2;
 	fCluster = fInode->StartCluster();
+	fClusterCount = 0;
+	fCurrent = NULL;
 	return B_OK;
 }
 
@@ -177,8 +182,10 @@ DirectoryIterator::Iterate(EntryVisitor &visitor)
 {
 	fOffset = 0;
 	fCluster = fInode->StartCluster();
+	fClusterCount = 0;
+	fCurrent = NULL;
 
-	while (_NextEntry() != B_ENTRY_NOT_FOUND) {
+	while (_NextEntry() == B_OK) {
 		switch (fCurrent->type) {
 			case EXFAT_ENTRY_TYPE_BITMAP:
 				visitor.VisitBitmap(fCurrent);
@@ -276,11 +283,19 @@ DirectoryIterator::_NextEntry()
 			% (1 << fInode->GetVolume()->SuperBlock().BlocksPerClusterShift());
 		TRACE("DirectoryIterator::_NextEntry() init to block %" B_PRIu64 "\n",
 			block);
-		fCurrent = (struct exfat_entry*)fBlock.SetTo(block)
-			+ fOffset % fInode->GetVolume()->EntriesPerBlock();
+		fCurrent = (struct exfat_entry*)fBlock.SetTo(block);
+		if (fCurrent == NULL)
+			return B_IO_ERROR;
+		fCurrent += fOffset % fInode->GetVolume()->EntriesPerBlock();
 	} else if ((fOffset % fInode->GetVolume()->EntriesPerBlock()) == 0) {
 		fsblock_t block;
 		if ((fOffset % fInode->GetVolume()->EntriesPerCluster()) == 0) {
+			// a directory cannot have more clusters than the volume, which
+			// also stops cycles in the cluster chain
+			if (++fClusterCount
+					>= fInode->GetVolume()->SuperBlock().ClusterCount()) {
+				return B_BAD_DATA;
+			}
 			fCluster = fInode->NextCluster(fCluster);
 			if (fCluster == EXFAT_CLUSTER_END)
 				return B_ENTRY_NOT_FOUND;
@@ -292,6 +307,8 @@ DirectoryIterator::_NextEntry()
 
 		TRACE("DirectoryIterator::_NextEntry() block %" B_PRIu64 "\n", block);
 		fCurrent = (struct exfat_entry*)fBlock.SetTo(block);
+		if (fCurrent == NULL)
+			return B_IO_ERROR;
 	} else
 		fCurrent++;
 

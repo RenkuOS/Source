@@ -354,7 +354,14 @@ object_depot_store(object_depot* depot, void* object, uint32 flags)
 			interruptsLocker.Unlock();
 			readLocker.Unlock();
 
-			DepotMagazine* magazine = alloc_magazine(depot, flags);
+			// Never wait for memory here: this frees an object, and the
+			// thread freeing may be the one memory waits for (the low
+			// resource manager freeing vnodes held up the page writer, whose
+			// I/O request came from the same cache, and nothing could be
+			// written to swap any more). Without a magazine the object goes
+			// back to its slab.
+			DepotMagazine* magazine = alloc_magazine(depot,
+				flags | CACHE_DONT_WAIT_FOR_MEMORY);
 			if (magazine == NULL) {
 				depot->return_object(depot, depot->cookie, object, flags);
 				return;

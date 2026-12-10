@@ -1154,19 +1154,28 @@ vm_unmap_address_range(VMAddressSpace* addressSpace, addr_t address, addr_t size
 
 
 static status_t
-discard_area_range(VMArea* area, addr_t address, addr_t size)
+discard_area_range(VMArea* area, addr_t address, addr_t size, bool kernel)
 {
 	addr_t offset;
 	if (!intersect_area(area, address, size, offset))
 		return B_OK;
 
-	// If someone else uses the area's cache or it's not an anonymous cache, we
-	// can't discard.
+	if (!kernel && (area->protection_max & B_WRITE_AREA) == 0)
+		return B_NOT_ALLOWED;
+
 	VMCache* cache = vm_area_get_locked_cache(area);
 	VMCacheChainLocker cacheChainLocker(cache);
+
+	// Don't discard pages from non-anonymous caches.
+	if (cache->type != CACHE_TYPE_RAM)
+		return B_NOT_ALLOWED;
+	ASSERT(cache->temporary);
+
+	// TODO: If there are other consumers of the cache, we'd need to unmap those
+	// pages too.
 	if (cache->areas.First() != area || VMArea::CacheList::GetNext(area) != NULL
-		|| !cache->consumers.IsEmpty() || cache->type != CACHE_TYPE_RAM) {
-		return B_OK;
+		|| !cache->consumers.IsEmpty()) {
+		return B_NOT_SUPPORTED;
 	}
 
 	cacheChainLocker.LockAllSourceCaches();
@@ -1174,7 +1183,7 @@ discard_area_range(VMArea* area, addr_t address, addr_t size)
 	unmap_pages(area, address, size);
 
 	ssize_t commitmentChange = 0;
-	if (cache->temporary && !cache->CanOvercommit() && area->page_protections != NULL) {
+	if (!cache->CanOvercommit() && area->page_protections != NULL) {
 		// See if the commitment can be shrunken after the pages are discarded.
 		const off_t areaCacheBase = area->Base() - area->cache_offset;
 		const off_t endAddress = address + size;
@@ -1209,7 +1218,7 @@ discard_address_range(VMAddressSpace* addressSpace, addr_t address, addr_t size,
 	for (VMAddressSpace::AreaRangeIterator it
 		= addressSpace->GetAreaRangeIterator(address, size);
 			VMArea* area = it.Next();) {
-		status_t error = discard_area_range(area, address, size);
+		status_t error = discard_area_range(area, address, size, kernel);
 		if (error != B_OK)
 			return error;
 	}
@@ -1673,7 +1682,9 @@ vm_create_anonymous_area(team_id team, const char *name, addr_t size,
 			doReserveMemory = true;
 			break;
 		case B_ALREADY_WIRED:
-			ASSERT(gKernelStartup);
+			// Only for the kernel, while it starts.
+			if (!kernel || !gKernelStartup)
+				return B_BAD_VALUE;
 			// The used memory will already be accounted for.
 			reservedMemory = size;
 			break;
@@ -2588,7 +2599,7 @@ vm_clone_area(team_id team, const char* name, void** address,
 		cache->AcquireRefLocked();
 	}
 
-	if (newArea->wiring == B_FULL_LOCK) {
+	if (newArea->wiring == B_FULL_LOCK || newArea->wiring == B_CONTIGUOUS) {
 		// we need to map in everything at this point
 		if (sourceArea->cache_type == CACHE_TYPE_DEVICE) {
 			// we don't have actual pages to map but a physical area
@@ -5642,12 +5653,18 @@ transfer_area(area_id id, void** _address, uint32 addressSpec, team_id target,
 
 	area_id clonedArea = vm_clone_area(target, info.name, _address,
 		addressSpec, info.protection, REGION_NO_PRIVATE_MAP, id, kernel);
-	if (clonedArea < 0)
+	if (clonedArea < 0) {
+		// Don't leave the area cloneable by everyone.
+		if (!kernel)
+			vm_set_area_protection(id, info.protection, kernel);
 		return clonedArea;
+	}
 
 	status = vm_delete_area(info.team, id, kernel);
 	if (status != B_OK) {
 		vm_delete_area(target, clonedArea, kernel);
+		if (!kernel)
+			vm_set_area_protection(id, info.protection, kernel);
 		return status;
 	}
 
@@ -5874,6 +5891,9 @@ _user_transfer_area(area_id area, void** userAddress, uint32 addressSpec,
 		|| user_memcpy(&address, userAddress, sizeof(address)) < B_OK)
 		return B_BAD_ADDRESS;
 
+	if (addressSpec == B_EXACT_ADDRESS && IS_KERNEL_ADDRESS(address))
+		return B_BAD_VALUE;
+
 	area_id newArea = transfer_area(area, &address, addressSpec, target, false);
 	if (newArea < B_OK)
 		return newArea;
@@ -5906,6 +5926,9 @@ _user_clone_area(const char* userName, void** userAddress, uint32 addressSpec,
 		|| user_strlcpy(name, userName, sizeof(name)) < B_OK
 		|| user_memcpy(&address, userAddress, sizeof(address)) < B_OK)
 		return B_BAD_ADDRESS;
+
+	if (addressSpec == B_EXACT_ADDRESS && IS_KERNEL_ADDRESS(address))
+		return B_BAD_VALUE;
 
 	area_id clonedArea = vm_clone_area(VMAddressSpace::CurrentID(), name,
 		&address, addressSpec, protection, REGION_NO_PRIVATE_MAP, sourceArea,
@@ -5988,6 +6011,8 @@ _user_map_file(const char* userName, void** userAddress, uint32 addressSpec,
 	area_id area;
 
 	if ((protection & ~B_USER_AREA_FLAGS) != 0)
+		return B_BAD_VALUE;
+	if (mapping != REGION_PRIVATE_MAP && mapping != REGION_NO_PRIVATE_MAP)
 		return B_BAD_VALUE;
 
 	if (!IS_USER_ADDRESS(userName) || !IS_USER_ADDRESS(userAddress)
@@ -6319,7 +6344,7 @@ _user_sync_memory(void* _address, size_t size, uint32 flags)
 		if (area == NULL)
 			return B_NO_MEMORY;
 
-		uint32 offset = address - area->Base();
+		addr_t offset = address - area->Base();
 		size_t rangeSize = min_c(area->Size() - offset, size);
 		offset += area->cache_offset;
 
@@ -6331,8 +6356,8 @@ _user_sync_memory(void* _address, size_t size, uint32 flags)
 
 		locker.Unlock();
 
-		uint32 firstPage = offset >> PAGE_SHIFT;
-		uint32 endPage = firstPage + (rangeSize >> PAGE_SHIFT);
+		addr_t firstPage = offset >> PAGE_SHIFT;
+		addr_t endPage = firstPage + (rangeSize >> PAGE_SHIFT);
 
 		// write the pages
 		if (cache->type == CACHE_TYPE_VNODE) {

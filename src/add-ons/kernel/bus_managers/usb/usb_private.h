@@ -352,8 +352,6 @@ virtual	const char *					TypeName() const { return "pipe"; }
 		size_t							MaxPacketSize() const
 											{ return fMaxPacketSize; }
 		uint8							Interval() const { return fInterval; }
-
-		// SuperSpeed-only parameters
 		uint8							MaxBurst() const
 											{ return fMaxBurst; }
 		uint16							BytesPerInterval() const
@@ -703,7 +701,10 @@ private:
 		uint8							fPowerCycleAttempts[USB_MAX_PORT_COUNT];
 		bigtime_t						fIgnoredUntil[USB_MAX_PORT_COUNT];
 		uint8							fRearmCount[USB_MAX_PORT_COUNT];
+		uint8							fOverCurrentRepowers[USB_MAX_PORT_COUNT];
 		bool							fReenumerate[USB_MAX_PORT_COUNT];
+
+		bool							_PortPowered(int32 index) const;
 };
 
 

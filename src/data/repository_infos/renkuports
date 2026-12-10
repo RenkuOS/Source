@@ -1,0 +1,7 @@
+name RenkuPorts
+vendor "Haiku Project"
+summary "The RenkuPorts repository (for RenkuOS %HAIKU_VERSION_NO_REVISION%)"
+priority 1
+baseurl https://renkuports.druware.com/repo/%HAIKU_PACKAGING_ARCH%
+identifier tag:renkuos.org,2026:repositories/renkuosports/%HAIKU_PACKAGING_ARCH%
+architecture %HAIKU_PACKAGING_ARCH%

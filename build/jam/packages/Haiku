@@ -223,6 +223,9 @@ AddDriversToPackage dvb :
 	;
 AddDriversToPackage graphics
 	: $(SYSTEM_ADD_ONS_DRIVERS_GRAPHICS) ;
+AddDriversToPackage gpu :
+	powervr_jh7110@riscv64
+	;
 AddDriversToPackage input :
 	bluetooth_hid
 	ps2_hid
@@ -230,6 +233,7 @@ AddDriversToPackage input :
 	wacom
 	;
 AddDriversToPackage power :
+	intel_cpu_thermal@x86,x86_64
 	intel_energy@x86,x86_64
 	;
 AddDriversToPackage misc :

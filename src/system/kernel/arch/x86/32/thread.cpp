@@ -342,6 +342,13 @@ arch_setup_signal_frame(Thread* thread, struct sigaction* action,
 	uint8* userStack = get_signal_stack(thread, frame, action,
 		sizeof(*signalFrameData) + sizeof(stackFrame));
 
+	// The stack pointer comes from userland, and user_memcpy() also copies
+	// to kernel addresses, so the frame must be checked to be in userland.
+	if (!is_user_address_range(userStack,
+			sizeof(*signalFrameData) + sizeof(stackFrame))) {
+		return B_BAD_ADDRESS;
+	}
+
 	// copy the signal frame data onto the stack
 	signal_frame_data* userSignalFrameData
 		= (signal_frame_data*)(userStack + sizeof(stackFrame));
