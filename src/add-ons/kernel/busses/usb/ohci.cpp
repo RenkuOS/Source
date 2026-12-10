@@ -1927,33 +1927,40 @@ OHCI::_SwitchIsochronousEndpointTail(ohci_endpoint_descriptor *endpoint,
 void
 OHCI::_RemoveTransferFromEndpoint(transfer_data *transfer)
 {
-	// The transfer failed and the endpoint was halted. This means that the
-	// endpoint head pointer might point somewhere into the descriptor chain
-	// of this transfer. As we do not know if this transfer actually caused
-	// the halt on the endpoint we have to make sure this is the case. If we
-	// find the head to point to somewhere into the descriptor chain then
-	// simply advancing the head pointer to the link of the last transfer
-	// will bring the endpoint into a valid state again. This operation is
-	// safe as the endpoint is currently halted and we therefore can change
-	// the head pointer.
+	// The transfer failed and the endpoint was halted. While it is halted the
+	// controller does not touch it, so its head pointer can be changed here.
 	ohci_endpoint_descriptor *endpoint = transfer->endpoint;
+	uint32 head = endpoint->head_physical_descriptor;
+	if ((head & OHCI_ENDPOINT_HALTED) == 0)
+		return;
+
+	// On an error the controller retires the failed TD and moves the head to
+	// that TD's next pointer, then halts. If the head still points into this
+	// transfer, skip the rest of it; setting the head also clears the halt
+	// bit, which is stored in it.
 	ohci_general_td *descriptor = transfer->first_descriptor;
 	while (descriptor) {
-		if ((endpoint->head_physical_descriptor & OHCI_ENDPOINT_HEAD_MASK)
-			== descriptor->physical_address) {
-			// This descriptor caused the halt. Advance the head pointer. This
-			// will either move the head to the next valid transfer that can
-			// then be restarted, or it will move the head to the tail when
-			// there are no more transfer descriptors. Setting the head will
-			// also clear the halt state as it is stored in the first bit of
-			// the head pointer.
+		if ((head & OHCI_ENDPOINT_HEAD_MASK) == descriptor->physical_address) {
 			endpoint->head_physical_descriptor
 				= transfer->last_descriptor->next_physical_descriptor;
-			return;
+			break;
 		}
 
 		descriptor = (ohci_general_td *)descriptor->next_logical_descriptor;
 	}
+
+	// If the failed TD was the last one of the transfer, the head is already
+	// past it and only the halt bit has to go. Otherwise a stall on the last
+	// TD (a one-TD bulk read, a control status stage) leaves the endpoint
+	// halted for good and every later transfer on it times out.
+	if (descriptor == NULL)
+		endpoint->head_physical_descriptor = head & ~OHCI_ENDPOINT_HALTED;
+
+	// Restart list processing, as the transfer queued behind the halt may
+	// otherwise wait: the controller clears a "list filled" bit when it finds
+	// nothing runnable.
+	_WriteReg(OHCI_COMMAND_STATUS,
+		OHCI_CONTROL_LIST_FILLED | OHCI_BULK_LIST_FILLED);
 }
 
 
