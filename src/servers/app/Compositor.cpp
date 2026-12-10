@@ -1150,8 +1150,10 @@ Compositor::StartMinimizeLamp(Window* window, BPoint point)
 	{
 		BAutolock _(fWobbleLock);
 
-		// What it was doing before is over.
+		// What it was doing before is over: what it last drew has to go.
 		Wobble* wobble = _WobbleFor(window);
+		if (wobble != NULL && wobble->ready)
+			Composite(wobble->area);
 		if (wobble == NULL)
 			wobble = _NewWobble(window);
 		if (wobble == NULL)
@@ -1194,7 +1196,10 @@ Compositor::StartRestoreLamp(Window* window, BPoint point)
 	{
 		BAutolock _(fWobbleLock);
 
+		// What it was doing before is over: what it last drew has to go.
 		Wobble* wobble = _WobbleFor(window);
+		if (wobble != NULL && wobble->ready)
+			Composite(wobble->area);
 		if (wobble == NULL)
 			wobble = _NewWobble(window);
 		if (wobble == NULL)
