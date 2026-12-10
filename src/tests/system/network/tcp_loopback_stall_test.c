@@ -29,6 +29,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,6 +94,27 @@ sender(const struct sockaddr* address, socklen_t addressLength)
 }
 
 
+/*!	Called when nothing happened for kStallTimeout. If the sender is gone,
+	that is the real failure (connect() or send() failed, say), not a stall.
+	Returns true if it was reported.
+*/
+static bool
+report_sender_exit(const char* name, pid_t child, int connection,
+	long received)
+{
+	int status;
+	if (waitpid(child, &status, WNOHANG) != child)
+		return false;
+
+	printf("%s: FAIL: connection %d: the sender exited early (%s %d) at "
+		"%ld of %ld bytes\n", name, connection,
+		WIFEXITED(status) ? "exit status" : "signal",
+		WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status),
+		received, sSize);
+	return true;
+}
+
+
 static int
 run(int family)
 {
@@ -140,11 +162,23 @@ run(int family)
 	}
 
 	for (i = 0; i < sConnections; i++) {
-		int fd = accept(listenSocket, NULL, NULL);
+		struct pollfd listenFD = { listenSocket, POLLIN, 0 };
 		int one = 1;
 		long received = 0;
 		static char buffer[32768];
+		int fd;
 
+		// don't wait forever for a sender that never connects
+		if (poll(&listenFD, 1, kStallTimeout) == 0) {
+			if (!report_sender_exit(name, child, i, 0)) {
+				printf("%s: FAIL: connection %d was not made\n", name, i);
+				kill(child, SIGKILL);
+				waitpid(child, NULL, 0);
+			}
+			return 1;
+		}
+
+		fd = accept(listenSocket, NULL, NULL);
 		if (fd < 0) {
 			printf("%s: accept: %s\n", name, strerror(errno));
 			kill(child, SIGKILL);
@@ -160,6 +194,8 @@ run(int family)
 			if (result < 0 && errno == EINTR)
 				continue;
 			if (result == 0) {
+				if (report_sender_exit(name, child, i, received))
+					return 1;
 				printf("%s: FAIL: connection %d stalled at %ld of %ld "
 					"bytes\n", name, i, received, sSize);
 				kill(child, SIGKILL);
