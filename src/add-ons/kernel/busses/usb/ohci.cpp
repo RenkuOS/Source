@@ -1952,7 +1952,8 @@ OHCI::_RemoveTransferFromEndpoint(transfer_data *transfer)
 	// If the failed TD was the last one of the transfer, the head is already
 	// past it and only the halt bit has to go. Otherwise a stall on the last
 	// TD (a one-TD bulk read, a control status stage) leaves the endpoint
-	// halted for good and every later transfer on it times out.
+	// halted: the next transfer on it runs only after it times out and its
+	// cancel resets the head.
 	if (descriptor == NULL)
 		endpoint->head_physical_descriptor = head & ~OHCI_ENDPOINT_HALTED;
 
