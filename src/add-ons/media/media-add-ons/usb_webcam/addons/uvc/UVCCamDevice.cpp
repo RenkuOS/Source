@@ -18,7 +18,6 @@
 usb_webcam_support_descriptor kSupportedDevices[] = {
 	// ofcourse we support a generic UVC device...
 	{{ USB_VIDEO_DEVICE_CLASS, USB_VIDEO_INTERFACE_VIDEOCONTROL_SUBCLASS, 0, 0, 0 }, "Generic UVC", "Video Class", "??" },
-	{{ 0xEF, 0x02, 0, 0, 0 }, "Miscellaneous device", "Interface association", "??" },
 	// ...whilst the following IDs were 'stolen' from a recent Linux driver:
 	{{ 0, 0, 0, 0x045e, 0x00f8, }, "Microsoft",     "Lifecam NX-6000",                 "??" },
 	{{ 0, 0, 0, 0x045e, 0x0723, }, "Microsoft",     "Lifecam VX-7000",                 "??" },
@@ -69,8 +68,10 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 	: CamDevice(_addon, _device),
 	fHeaderDescriptor(NULL),
 	fInterruptIn(NULL),
+	fVideoConfiguration(NULL),
 	fUncompressedFormatIndex(1),
-	fUncompressedFrameIndex(1)
+	fUncompressedFrameIndex(1),
+	fUncompressedFrameInterval(333333)
 {
 	fDeframer = new UVCDeframer(this);
 	SetDataInput(fDeframer);
@@ -82,11 +83,13 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 
 	generic = (usb_descriptor*)buffer;
 
+	// The descriptors of every configuration can be read without setting
+	// it: setting each in turn left a device with several configurations
+	// in its last one.
 	for (uint32 i = 0; i < _device->CountConfigurations(); i++) {
 		config = _device->ConfigurationAt(i);
 		if (config == NULL)
 			continue;
-		_device->SetConfiguration(config);
 		for (uint32 j = 0; j < config->CountInterfaces(); j++) {
 			interface = config->InterfaceAt(j);
 			if (interface == NULL)
@@ -107,8 +110,10 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 					_ParseVideoControl((const usbvc_class_descriptor*)generic,
 						generic->generic.length);
 				}
+				if (fVideoConfiguration == NULL)
+					fVideoConfiguration = config;
 				for (uint32 k = 0; k < interface->CountEndpoints(); k++) {
-					const BUSBEndpoint* e = interface->EndpointAt(i);
+					const BUSBEndpoint* e = interface->EndpointAt(k);
 					if (e && e->IsInterrupt() && e->IsInput()) {
 						fInterruptIn = e;
 						break;
@@ -132,7 +137,7 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 				}
 
 				for (uint32 k = 0; k < interface->CountEndpoints(); k++) {
-					const BUSBEndpoint* e = interface->EndpointAt(i);
+					const BUSBEndpoint* e = interface->EndpointAt(k);
 					if (e && e->IsIsochronous() && e->IsInput()) {
 						fIsoIn = e;
 						break;
@@ -141,6 +146,11 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 			}
 		}
 	}
+
+	// Use the configuration of the camera, if it is not the active one
+	if (fVideoConfiguration != NULL
+		&& _device->ActiveConfiguration() != fVideoConfiguration)
+		_device->SetConfiguration(fVideoConfiguration);
 }
 
 
@@ -558,8 +568,11 @@ UVCCamDevice::StartTransfer()
 status_t
 UVCCamDevice::StopTransfer()
 {
+	// The data pump stops its stream on the streaming endpoint, which
+	// selecting another alternate setting replaces.
+	status_t status = CamDevice::StopTransfer();
 	_SelectIdleAlternate();
-	return CamDevice::StopTransfer();
+	return status;
 }
 
 
@@ -572,7 +585,7 @@ UVCCamDevice::SuggestVideoFrame(uint32& width, uint32& height)
 	// 320x240, so this is tried first here as a suggestion.
 	width = 320;
 	height = 240;
-	if (!AcceptVideoFrame(width, height)) {
+	if (AcceptVideoFrame(width, height) != B_OK) {
 		const usb_video_frame_descriptor* descriptor
 			= (const usb_video_frame_descriptor*)fUncompressedFrames.FirstItem();
 		width  = (*descriptor).width;
@@ -606,7 +619,10 @@ UVCCamDevice::AcceptVideoFrame(uint32& width, uint32& height)
 		const usb_video_frame_descriptor* descriptor
 			= (const usb_video_frame_descriptor*)fUncompressedFrames.ItemAt(i);
 		if ((*descriptor).width == width && (*descriptor).height == height) {
-			fUncompressedFrameIndex = i;
+			// The camera counts its frames from 1, and may not reach 30 frames
+			// per second at every size: ask for the rate it suggests.
+			fUncompressedFrameIndex = descriptor->frame_index;
+			fUncompressedFrameInterval = descriptor->default_frame_interval;
 			SetVideoFrame(BRect(0, 0, width - 1, height - 1));
 			return B_OK;
 		}
@@ -622,6 +638,8 @@ status_t
 UVCCamDevice::_ProbeCommitFormat()
 {
 	printf("UVCCamDevice::_ProbeCommitFormat()\n");
+	if (fDevice == NULL)
+		return B_NO_INIT;
 	printf("UVCCamDevice::fStreamingIndex = %" B_PRIu32 "\n", fStreamingIndex);
 
 	/*
@@ -636,7 +654,7 @@ UVCCamDevice::_ProbeCommitFormat()
 	usb_video_probe_and_commit_controls request;
 	memset(&request, 0, sizeof(request));
 	request._hint.frame_interval = 1;
-	request.frame_interval = 333333;
+	request.frame_interval = fUncompressedFrameInterval;
 	request.format_index = fUncompressedFormatIndex;
 	request.frame_index = fUncompressedFrameIndex;
 	size_t length = fHeaderDescriptor->version > 0x100 ? 34 : 26;
@@ -707,7 +725,11 @@ status_t
 UVCCamDevice::_SelectBestAlternate()
 {
 	printf("UVCCamDevice::_SelectBestAlternate()\n");
+	if (fDevice == NULL)
+		return B_NO_INIT;
 	const BUSBConfiguration* config = fDevice->ActiveConfiguration();
+	if (config == NULL)
+		return B_NO_INIT;
 	const BUSBInterface* streaming = config->InterfaceAt(fStreamingIndex);
 	if (streaming == NULL)
 		return B_BAD_INDEX;
@@ -722,12 +744,12 @@ UVCCamDevice::_SelectBestAlternate()
 			const BUSBEndpoint* endpoint = alternate->EndpointAt(j);
 			if (!endpoint->IsIsochronous() || !endpoint->IsInput())
 				continue;
-			if (fMaxPayloadTransferSize > endpoint->MaxPacketSize())
+			uint32 bandwidth = _IsochronousPayloadSize(endpoint);
+			if (fMaxPayloadTransferSize > bandwidth)
 				continue;
-			if (bestBandwidth != 0
-				&& bestBandwidth < endpoint->MaxPacketSize())
+			if (bestBandwidth != 0 && bestBandwidth < bandwidth)
 				continue;
-			bestBandwidth = endpoint->MaxPacketSize();
+			bestBandwidth = bandwidth;
 			endpointIndex = j;
 			alternateIndex = i;
 		}
@@ -756,7 +778,13 @@ status_t
 UVCCamDevice::_SelectIdleAlternate()
 {
 	printf("UVCCamDevice::_SelectIdleAlternate()\n");
+	// after an unplug there is no device to set, and nothing to stream
+	fIsoIn = NULL;
+	if (fDevice == NULL)
+		return B_NO_INIT;
 	const BUSBConfiguration* config = fDevice->ActiveConfiguration();
+	if (config == NULL)
+		return B_NO_INIT;
 	const BUSBInterface* streaming = config->InterfaceAt(fStreamingIndex);
 	if (streaming == NULL)
 		return B_BAD_INDEX;
@@ -972,11 +1000,8 @@ UVCCamDevice::AddParameters(BParameterGroup* group, int32& index)
 
 	usb_descriptor* generic = (usb_descriptor*)buffer;
 
-	for (uint32 i = 0; i < fDevice->CountConfigurations(); i++) {
-		config = fDevice->ConfigurationAt(i);
-		if (config == NULL)
-			continue;
-		fDevice->SetConfiguration(config);
+	config = fVideoConfiguration;
+	if (config != NULL) {
 		for (uint32 j = 0; j < config->CountInterfaces(); j++) {
 			interface = config->InterfaceAt(j);
 			if (interface == NULL)
@@ -1266,85 +1291,44 @@ UVCCamDevice::FillFrameBuffer(BBuffer* buffer, bigtime_t* stamp)
 		// TODO: The Video Producer only outputs B_RGB32.  This is OK for most
 		// applications.  This could be leveraged if applications can
 		// consume B_YUV422.
-		_DecodeColor((unsigned char*)buffer->Data(),
-			(unsigned char*)f->Buffer(), w, h);
+		_DecodeColor((uint8*)buffer->Data(), (const uint8*)f->Buffer(),
+			f->BufferLength(), w, h);
 	}
 	delete f;
 	return B_OK;
 }
 
 
+static inline uint8
+clip_color(int32 value)
+{
+	return value < 0 ? 0 : (value > 255 ? 255 : value);
+}
+
+
+/*!	Converts a YUY2 frame (Y0 U Y1 V for each two pixels, the only
+	uncompressed format UVCCamDevice selects) to B_RGB32 with the BT.601
+	coefficients. A frame shorter than width x height leaves the rest black.
+*/
 void
-UVCCamDevice::_DecodeColor(unsigned char* dst, unsigned char* src,
+UVCCamDevice::_DecodeColor(uint8* dst, const uint8* src, size_t srcLength,
 	int32 width, int32 height)
 {
-	long int i;
-	unsigned char* rawpt, * scanpt;
-	long int size;
+	size_t pairs = min_c(srcLength / 4, (size_t)width * height / 2);
+	for (size_t i = 0; i < pairs; i++, src += 4) {
+		int32 u = src[1] - 128;
+		int32 v = src[3] - 128;
+		int32 red = 409 * v + 128;
+		int32 green = -100 * u - 208 * v + 128;
+		int32 blue = 516 * u + 128;
 
-	rawpt = src;
-	scanpt = dst;
-	size = width*height;
-
-	for ( i = 0; i < size; i++ ) {
-	if ( (i/width) % 2 == 0 ) {
-		if ( (i % 2) == 0 ) {
-		/* B */
-		if ( (i > width) && ((i % width) > 0) ) {
-			*scanpt++ = (*(rawpt-width-1)+*(rawpt-width+1)
-				+ *(rawpt+width-1)+*(rawpt+width+1))/4;	/* R */
-			*scanpt++ = (*(rawpt-1)+*(rawpt+1)
-				+ *(rawpt+width)+*(rawpt-width))/4;	/* G */
-			*scanpt++ = *rawpt;					/* B */
-		} else {
-			/* first line or left column */
-			*scanpt++ = *(rawpt+width+1);		/* R */
-			*scanpt++ = (*(rawpt+1)+*(rawpt+width))/2;	/* G */
-			*scanpt++ = *rawpt;				/* B */
+		for (int32 j = 0; j < 2; j++) {
+			int32 y = 298 * (src[j * 2] - 16);
+			*dst++ = clip_color((y + blue) >> 8);
+			*dst++ = clip_color((y + green) >> 8);
+			*dst++ = clip_color((y + red) >> 8);
+			*dst++ = 255;
 		}
-		} else {
-		/* (B)G */
-		if ( (i > width) && ((i % width) < (width-1)) ) {
-			*scanpt++ = (*(rawpt+width)+*(rawpt-width))/2;	/* R */
-			*scanpt++ = *rawpt;					/* G */
-			*scanpt++ = (*(rawpt-1)+*(rawpt+1))/2;		/* B */
-		} else {
-			/* first line or right column */
-			*scanpt++ = *(rawpt+width);	/* R */
-			*scanpt++ = *rawpt;		/* G */
-			*scanpt++ = *(rawpt-1);	/* B */
-		}
-		}
-	} else {
-		if ( (i % 2) == 0 ) {
-		/* G(R) */
-		if ( (i < (width*(height-1))) && ((i % width) > 0) ) {
-			*scanpt++ = (*(rawpt-1)+*(rawpt+1))/2;		/* R */
-			*scanpt++ = *rawpt;					/* G */
-			*scanpt++ = (*(rawpt+width)+*(rawpt-width))/2;	/* B */
-		} else {
-			/* bottom line or left column */
-			*scanpt++ = *(rawpt+1);		/* R */
-			*scanpt++ = *rawpt;			/* G */
-			*scanpt++ = *(rawpt-width);		/* B */
-		}
-		} else {
-		/* R */
-		if ( i < (width*(height-1)) && ((i % width) < (width-1)) ) {
-			*scanpt++ = *rawpt;					/* R */
-			*scanpt++ = (*(rawpt-1)+*(rawpt+1)
-				+ *(rawpt-width)+*(rawpt+width))/4;	/* G */
-			*scanpt++ = (*(rawpt-width-1)+*(rawpt-width+1)
-				+ *(rawpt+width-1)+*(rawpt+width+1))/4;	/* B */
-		} else {
-			/* bottom line or right column */
-			*scanpt++ = *rawpt;				/* R */
-			*scanpt++ = (*(rawpt-1)+*(rawpt-width))/2;	/* G */
-			*scanpt++ = *(rawpt-width-1);		/* B */
-		}
-		}
-	}
-	rawpt++;
 	}
 }
 
