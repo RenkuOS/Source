@@ -872,7 +872,7 @@ BNetworkAddress::PrefixLength() const
 			ssize_t result = 0;
 			for (uint8 i = 0; i < sizeof(in6_addr); i++) {
 				for (uint8 j = 0; j < 8; j++) {
-					if (!(mask.sin6_addr.s6_addr[i] & (1 << j)))
+					if (!(mask.sin6_addr.s6_addr[i] & (0x80 >> j)))
 						return result;
 					result++;
 				}
@@ -1216,7 +1216,7 @@ BNetworkAddress::operator<(const BNetworkAddress& other) const
 			if (LinkLevelAddressLength() < other.LinkLevelAddressLength())
 				return true;
 			if (LinkLevelAddressLength() > other.LinkLevelAddressLength())
-				return true;
+				return false;
 
 			// TODO: could compare index, and name, too
 			compare = memcmp(LinkLevelAddress(), other.LinkLevelAddress(),
