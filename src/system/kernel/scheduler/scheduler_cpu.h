@@ -36,7 +36,7 @@ class PackageEntry;
 
 // The run queues. Holds the threads ready to run ordered by priority.
 // One queue per schedulable target per core. Additionally, each
-// logical processor has its sPinnedRunQueues used for scheduling
+// logical processor has a run queue (in CPUEntry) used for scheduling
 // pinned threads.
 class ThreadRunQueue : public RunQueue<ThreadData, THREAD_MAX_SET_PRIORITY> {
 public:
@@ -401,7 +401,10 @@ CoreEntry::GetLoad() const
 {
 	SCHEDULER_ENTER_FUNCTION();
 
-	ASSERT(fCPUCount > 0);
+	// (a thread still running on the core's last CPU while that is being
+	// disabled can ask, when it is rescheduled)
+	if (fCPUCount <= 0)
+		return 0;
 	return fLoad / fCPUCount;
 }
 
@@ -413,7 +416,10 @@ CoreEntry::GetUncappedLoad() const
 {
 	SCHEDULER_ENTER_FUNCTION();
 
-	ASSERT(fCPUCount > 0);
+	// (a thread still running on the core's last CPU while that is being
+	// disabled can ask, when it is rescheduled)
+	if (fCPUCount <= 0)
+		return 0;
 	return fLoad / fCPUCount;
 }
 

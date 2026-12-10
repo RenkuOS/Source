@@ -85,6 +85,10 @@ arch_smp_get_current_cpu(void)
 void
 arch_smp_init_other_cpus(void)
 {
+	if (sCpuEnableMethod == CpuEnableMethod::Psci && sPsciCallFn == NULL) {
+		dprintf("smp: CPUs use PSCI but no PSCI conduit was found\n");
+		sCpuEnableMethod = CpuEnableMethod::Unknown;
+	}
 	if (sCpuEnableMethod == CpuEnableMethod::Unknown)
 		sCpuCount = 1;
 	gKernelArgs.num_cpus = sCpuCount;
@@ -181,6 +185,7 @@ arch_smp_boot_other_cpus(addr_t ttbr1, uint64 kernelEntry, addr_t virtKernelArgs
 
 		switch (sCpuEnableMethod) {
 		case CpuEnableMethod::Psci:
+			ASSERT(sPsciCallFn != NULL);
 			sPsciCallFn(PSCI_CPU_ON, cpu->mpidr, (uint64)arm64_secondary_startup, 0);
 			break;
 		case CpuEnableMethod::SpinTable:

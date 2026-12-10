@@ -9,22 +9,53 @@
 
 #include "HWInterface.h"
 
+#include <algorithm>
 #include <new>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
 #include <Autolock.h>
+
 #include <vesa/vesa_info.h>
 
 #include "drawing_support.h"
 
 #include "DrawingEngine.h"
+#include "ParallelRows.h"
 #include "RenderingBuffer.h"
+#include "ScreenRotation.h"
 #include "SystemPalette.h"
 
 
 using std::nothrow;
+
+
+namespace {
+
+struct RowCopy {
+	uint8*			dst;
+	const uint8*	src;
+	uint32			dstBPR;
+	uint32			srcBPR;
+	int32			bytes;
+};
+
+
+static void
+copy_rows(void* cookie, int32 first, int32 count)
+{
+	const RowCopy& copy = *(const RowCopy*)cookie;
+	uint8* dst = copy.dst + (size_t)first * copy.dstBPR;
+	const uint8* src = copy.src + (size_t)first * copy.srcBPR;
+	for (int32 i = 0; i < count; i++) {
+		memcpy(dst, src, copy.bytes);
+		dst += copy.dstBPR;
+		src += copy.srcBPR;
+	}
+}
+
+}	// namespace
 
 
 HWInterfaceListener::HWInterfaceListener()
@@ -54,7 +85,9 @@ HWInterface::HWInterface()
 	fHardwareCursorEnabled(false),
 	fCursorLocation(0, 0),
 	fVGADevice(-1),
+	fRotation(0),
 	fListeners(20),
+	fListenerLock("hw interface listener lock"),
 	fScreenObserverLock("screen observer lock"),
 	fScreenObserverCount(0),
 	fCursorGeneration(0)
@@ -315,6 +348,27 @@ HWInterface::SetDragBitmap(const ServerBitmap* bitmap,
 }
 
 
+status_t
+HWInterface::SetRotation(int32 degrees)
+{
+	return degrees == 0 ? B_OK : B_NOT_SUPPORTED;
+}
+
+
+/*static*/ bool
+HWInterface::IsValidRotation(int32 degrees)
+{
+	return degrees == 0 || degrees == 90 || degrees == 180 || degrees == 270;
+}
+
+
+/*static*/ void
+HWInterface::RotateMode(display_mode& mode, int32 degrees)
+{
+	rotate_display_mode(mode, degrees);
+}
+
+
 // #pragma mark -
 
 
@@ -378,6 +432,15 @@ HWInterface::CancelPendingFrame()
 void
 HWInterface::_TakeCursorDamage(BRegion& update)
 {
+	// The cursor reaches past the edges of the screen. A rectangle wholly
+	// outside of it would end InvalidateRegion() before the rest of the frame
+	// has been copied.
+	RenderingBuffer* buffer = DrawingBuffer();
+	if (buffer != NULL) {
+		BRegion screen((BRect)buffer->Bounds());
+		fPendingCursorDamage.IntersectWith(&screen);
+	}
+
 	update.Include(&fPendingCursorDamage);
 	fPendingCursorDamage.MakeEmpty();
 	fFramePending = false;
@@ -566,6 +629,7 @@ HWInterface::ShowFloatingOverlays()
 bool
 HWInterface::AddListener(HWInterfaceListener* listener)
 {
+	BAutolock _(fListenerLock);
 	if (listener && !fListeners.HasItem(listener))
 		return fListeners.AddItem(listener);
 	return false;
@@ -575,6 +639,7 @@ HWInterface::AddListener(HWInterfaceListener* listener)
 void
 HWInterface::RemoveListener(HWInterfaceListener* listener)
 {
+	BAutolock _(fListenerLock);
 	fListeners.RemoveItem(listener);
 }
 
@@ -710,6 +775,11 @@ void
 HWInterface::_CopyToFront(uint8* src, uint32 srcBPR, int32 x, int32 y,
 	int32 right, int32 bottom) const
 {
+	if (fRotation != 0) {
+		_CopyToFrontRotated(src, srcBPR, x, y, right, bottom);
+		return;
+	}
+
 	RenderingBuffer* frontBuffer = FrontBuffer();
 
 	uint8* dst = (uint8*)frontBuffer->Bits();
@@ -725,6 +795,14 @@ HWInterface::_CopyToFront(uint8* src, uint32 srcBPR, int32 x, int32 y,
 			if (bytes > 0) {
 				// offset to left top pixel in dest buffer
 				dst += y * dstBPR + x * 4;
+				// large areas on several cores: frame buffers written
+				// without the CPU cache are slow to write from one
+				RowCopy copy = { dst, src, dstBPR, srcBPR, bytes };
+				int32 rows = bottom - y + 1;
+				if (parallel_rows(rows, (size_t)bytes * rows, copy_rows,
+						&copy)) {
+					break;
+				}
 				// copy
 				for (; y <= bottom; y++) {
 					// bytes is guaranteed to be multiple of 4
@@ -932,6 +1010,85 @@ HWInterface::_CopyToFront(uint8* src, uint32 srcBPR, int32 x, int32 y,
 }
 
 
+/*!	Like _CopyToFront(), for a rotated screen: \a x, \a y, \a right and
+	\a bottom are on the drawing buffer, which the rotation turns on the way to
+	the front buffer. A rotation is only set on a 32 bit front buffer.
+
+	Each row of the front buffer is written from left to right, as video memory
+	is fast at, while the source is read across its rows. It is read in tiles,
+	so that its cache lines are used for more than one pixel.
+*/
+void
+HWInterface::_CopyToFrontRotated(const uint8* src, uint32 srcBPR, int32 x,
+	int32 y, int32 right, int32 bottom) const
+{
+	RenderingBuffer* frontBuffer = FrontBuffer();
+	uint8* dst = (uint8*)frontBuffer->Bits();
+	uint32 dstBPR = frontBuffer->BytesPerRow();
+	int32 width = frontBuffer->Width();
+	int32 height = frontBuffer->Height();
+
+	if (fRotation != 90 && fRotation != 180 && fRotation != 270)
+		return;
+
+	// where the rectangle ends up on the front buffer
+	int32 left = x;
+	int32 top = y;
+	int32 dstRight = right;
+	int32 dstBottom = bottom;
+	rotate_rect(fRotation, width, height, left, top, dstRight, dstBottom);
+
+	// Each tile is turned into ordinary memory first and then written to the
+	// front buffer a row at a time: write-combined video memory is slow at
+	// the short, scattered writes turning it in place would make.
+	const int32 kTileRows = 16;
+	const int32 kTileColumns = 256;
+	uint32 tile[kTileRows * kTileColumns];
+
+	for (int32 tileTop = top; tileTop <= dstBottom; tileTop += kTileRows) {
+		int32 tileBottom = min_c(tileTop + kTileRows - 1, dstBottom);
+		for (int32 tileLeft = left; tileLeft <= dstRight;
+				tileLeft += kTileColumns) {
+			int32 count = min_c(tileLeft + kTileColumns - 1, dstRight)
+				- tileLeft + 1;
+
+			for (int32 row = tileTop; row <= tileBottom; row++) {
+				// the source of the row's first pixel, and the way to the
+				// next one
+				int32 sourceX = tileLeft;
+				int32 sourceY = row;
+				unrotate_point(fRotation, width, height, sourceX, sourceY);
+				ssize_t step;
+				switch (fRotation) {
+					case 90:
+						step = -(ssize_t)srcBPR;
+						break;
+					case 180:
+						step = -4;
+						break;
+					default:
+						step = srcBPR;
+						break;
+				}
+
+				const uint8* source = src + (sourceY - y) * (ssize_t)srcBPR
+					+ (sourceX - x) * 4;
+				uint32* target = tile + (row - tileTop) * kTileColumns;
+				for (int32 i = 0; i < count; i++) {
+					*target++ = *(const uint32*)source;
+					source += step;
+				}
+			}
+
+			for (int32 row = tileTop; row <= tileBottom; row++) {
+				memcpy((uint32*)(dst + row * dstBPR) + tileLeft,
+					tile + (row - tileTop) * kTileColumns, count * 4);
+			}
+		}
+	}
+}
+
+
 /*!	The object must be locked
 */
 IntRect
@@ -1128,7 +1285,11 @@ HWInterface::_NotifyFrameBufferChanged()
 {
 	_WholeScreenChanged();
 
-	BList listeners(fListeners);
+	BList listeners;
+	{
+		BAutolock _(fListenerLock);
+		listeners = fListeners;
+	}
 	int32 count = listeners.CountItems();
 	for (int32 i = 0; i < count; i++) {
 		HWInterfaceListener* listener
@@ -1141,7 +1302,11 @@ HWInterface::_NotifyFrameBufferChanged()
 void
 HWInterface::_NotifyScreenChanged()
 {
-	BList listeners(fListeners);
+	BList listeners;
+	{
+		BAutolock _(fListenerLock);
+		listeners = fListeners;
+	}
 	int32 count = listeners.CountItems();
 	for (int32 i = 0; i < count; i++) {
 		HWInterfaceListener* listener

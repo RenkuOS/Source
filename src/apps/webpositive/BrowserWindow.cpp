@@ -519,9 +519,10 @@ BrowserWindow::BrowserWindow(BRect frame, SettingsMessage* appSettings, const BS
 	fForwardButton->SetIcon(202);
 	fForwardButton->TrimIcon();
 
+	// Stop while the page loads, Reload otherwise.
 	fStopButton = new BIconButton("Stop", NULL, new BMessage(STOP));
-	fStopButton->SetIcon(204);
-	fStopButton->TrimIcon();
+	fStopButtonStops = true;
+	_UpdateStopReloadButton(false);
 
 	fHomeButton = new BIconButton("Home", NULL, new BMessage(HOME));
 	fHomeButton->SetIcon(206);
@@ -1579,6 +1580,10 @@ BrowserWindow::LoadProgress(float progress, BWebView* view)
 	else if (progress == 100 && !fLoadingProgressBar->IsHidden())
 		_ShowProgressBar(false);
 	fLoadingProgressBar->SetTo(progress);
+
+	// WebKit reports "can stop" only when notifications are resent, not when
+	// a load starts.
+	_UpdateStopReloadButton(progress < 100);
 }
 
 
@@ -1594,6 +1599,7 @@ BrowserWindow::LoadFailed(const BString& url, BWebView* view)
 	view->WebPage()->SetStatusMessage(status);
 	if (!fLoadingProgressBar->IsHidden())
 		fLoadingProgressBar->Hide();
+	_UpdateStopReloadButton(false);
 }
 
 
@@ -1786,7 +1792,7 @@ BrowserWindow::NavigationCapabilitiesChanged(bool canGoBackward,
 
 	fBackButton->SetEnabled(canGoBackward);
 	fForwardButton->SetEnabled(canGoForward);
-	fStopButton->SetEnabled(canStop);
+	_UpdateStopReloadButton(canStop);
 
 	fBackMenuItem->SetEnabled(canGoBackward);
 	fForwardMenuItem->SetEnabled(canGoForward);
@@ -1914,6 +1920,21 @@ void
 BrowserWindow::_TabChanged(int32 index)
 {
 	SetCurrentWebView(dynamic_cast<BWebView*>(fTabManager->ViewForTab(index)));
+}
+
+
+void
+BrowserWindow::_UpdateStopReloadButton(bool canStop)
+{
+	if (canStop == fStopButtonStops)
+		return;
+
+	fStopButtonStops = canStop;
+	fStopButton->SetIcon(canStop ? 204 : 205);
+	fStopButton->TrimIcon();
+	fStopButton->SetMessage(new BMessage(canStop ? STOP : RELOAD));
+	fStopButton->Invalidate();
+		// SetIcon() does not redraw the button.
 }
 
 

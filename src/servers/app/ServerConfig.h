@@ -35,6 +35,7 @@
 #define COMPOSITED_DRAG_TRANSPARENCY_DEFAULT false
 #define COMPOSITED_WOBBLY_WINDOWS_DEFAULT false
 #define COMPOSITED_WOBBLINESS_DEFAULT 50
+#define COMPOSITED_LAMP_EFFECT_DEFAULT false
 
 // These definitions provide the server something to use for default
 // system fonts.

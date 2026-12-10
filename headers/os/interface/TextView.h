@@ -228,6 +228,8 @@ public:
 									int32* _size = NULL);
 	static	text_run_array*		UnflattenRunArray(const void* data,
 									int32* _size = NULL);
+	static	text_run_array*		UnflattenRunArray(const void* data,
+									size_t dataSize, int32* _size);
 
 protected:
 	virtual	void				InsertText(const char* text, int32 length,

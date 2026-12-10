@@ -238,6 +238,57 @@ limit_modes_for_gen3_lvds(display_mode* mode)
 }
 
 
+// Scaled modes offered in addition to the EDID ones on a high-DPI internal
+// panel. The port runs the panel at its native timing and the panel fitter
+// scales, so these timings are only nominal.
+static const uint32 kScaledModeFlags = B_8_BIT_DAC | B_HARDWARE_CURSOR
+	| B_PARALLEL_ACCESS | B_DPMS | B_SUPPORTS_OVERLAYS | B_SCROLL;
+
+static const display_mode kScaledHighDPIModes[] = {
+	{{241500, 2560, 2608, 2640, 2720, 1440, 1443, 1448, 1481,
+		B_POSITIVE_HSYNC | B_POSITIVE_VSYNC}, B_RGB32, 2560, 1440, 0, 0,
+		kScaledModeFlags},
+	{{268500, 2560, 2608, 2640, 2720, 1600, 1603, 1609, 1646,
+		B_POSITIVE_HSYNC | B_POSITIVE_VSYNC}, B_RGB32, 2560, 1600, 0, 0,
+		kScaledModeFlags},
+	{{162000, 2048, 2074, 2154, 2250, 1152, 1155, 1160, 1200,
+		B_POSITIVE_HSYNC | B_POSITIVE_VSYNC}, B_RGB32, 2048, 1152, 0, 0,
+		kScaledModeFlags},
+	{{198000, 2304, 2336, 2368, 2440, 1296, 1299, 1304, 1350,
+		B_POSITIVE_HSYNC | B_POSITIVE_VSYNC}, B_RGB32, 2304, 1296, 0, 0,
+		kScaledModeFlags},
+};
+
+
+/*!	Returns whether the EDID the mode list is built from is that of a
+	high-DPI internal panel. Only then is a smaller mode scaled by the panel
+	fitter; an external monitor would be sent the nominal timings directly.
+*/
+static bool
+edid_is_high_dpi_internal_panel()
+{
+	const display_timing& panel = gInfo->shared_info->panel_timing;
+	if (!gInfo->has_edid || !gInfo->shared_info->got_vbt
+		|| panel.h_display < 3000) {
+		return false;
+	}
+
+	// The first detailed timing is the preferred, native one.
+	for (uint32 i = 0; i < EDID1_NUM_DETAILED_MONITOR_DESC; i++) {
+		const edid1_detailed_monitor& monitor
+			= gInfo->edid_info.detailed_monitor[i];
+		if (monitor.monitor_desc_type != EDID1_IS_DETAILED_TIMING)
+			continue;
+
+		const edid1_detailed_timing& timing = monitor.data.detailed_timing;
+		return timing.h_active == panel.h_display
+			&& timing.v_active == panel.v_display;
+	}
+
+	return false;
+}
+
+
 //! Lowest pixel clock limit (kHz) of the connected ports' sink paths, 0 if none
 static uint32
 max_port_pixel_clock()
@@ -339,10 +390,18 @@ create_mode_list(void)
 			supportedSpaces, colorSpaceCount, limitModes, &list, &count);
 	} else {
 		// Otherwise return the 'real' list of modes
+		const display_mode* scaledModes = NULL;
+		uint32 scaledModeCount = 0;
+		if (edid_is_high_dpi_internal_panel()) {
+			scaledModes = kScaledHighDPIModes;
+			scaledModeCount = B_COUNT_OF(kScaledHighDPIModes);
+		}
+
 		gInfo->mode_list_area = create_display_modes("intel extreme modes",
-			gInfo->has_edid ? &gInfo->edid_info : NULL, NULL, 0,
-			supportedSpaces, colorSpaceCount,
-			max_port_pixel_clock() != 0 ? limit_modes_for_ports : NULL, &list, &count);
+			gInfo->has_edid ? &gInfo->edid_info : NULL, scaledModes,
+			scaledModeCount, supportedSpaces, colorSpaceCount,
+			max_port_pixel_clock() != 0 ? limit_modes_for_ports : NULL, &list,
+			&count);
 	}
 
 	if (gInfo->mode_list_area < B_OK)

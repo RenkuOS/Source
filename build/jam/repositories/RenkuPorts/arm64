@@ -1,0 +1,29 @@
+# The arm64 packages the RenkuOSPorts repository in HaikuPorts/arm64 lacks:
+# WebKit and the mesa, glu and other packages it needs, for WebPositive.
+RemotePackageRepository RenkuPorts
+	: arm64
+	: https://renkuports.druware.com/repo/arm64
+	:
+	# architecture "any" packages
+	:
+	# repository architecture packages
+	# primary architecture (arm64)
+	glu-9.0.0-8
+	glu_devel-9.0.0-8
+	haikuwebkit-1.10.0-6
+	haikuwebkit_devel-1.10.0-6
+	libexecinfo-1.1-6
+	libgpg_error-1.61-2
+	llvm12_libs-12.0.1-8
+	mesa-22.0.5-4
+	mesa_devel-22.0.5-4
+	mesa_swpipe-22.0.5-4
+	woff2-1.0.2-3
+	:
+	# source packages
+	:
+	# debuginfo packages
+	:
+	# URL layout
+	plain
+	;

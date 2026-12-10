@@ -48,6 +48,7 @@ private:
 			BCheckBox*			fDragTransparencyCheckBox;
 			BCheckBox*			fWobblyCheckBox;
 			BSlider*			fWobblinessSlider;
+			BCheckBox*			fLampCheckBox;
 
 			bool				fSavedComposited;
 			bool				fSavedShadows;
@@ -55,6 +56,7 @@ private:
 			bool				fSavedDragTransparency;
 			bool				fSavedWobbly;
 			int32				fSavedWobbliness;
+			bool				fSavedLamp;
 };
 
 

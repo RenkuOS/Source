@@ -27,7 +27,32 @@ ufs2_super_block::IsMagicValid()
 bool
 ufs2_super_block::IsValid()
 {
-	return IsMagicValid();
+	if (!IsMagicValid())
+		return false;
+
+	// block and fragment sizes must be powers of two, with between one and
+	// eight fragments per block
+	if (fs_bsize < 4096 || fs_bsize > 65536
+		|| (fs_bsize & (fs_bsize - 1)) != 0
+		|| fs_fsize < 512 || fs_fsize > fs_bsize
+		|| (fs_fsize & (fs_fsize - 1)) != 0
+		|| fs_frag != fs_bsize / fs_fsize || fs_frag > 8) {
+		return false;
+	}
+
+	// these are used as divisors and shifts
+	if (fs_fragshift < 0 || fs_fragshift > 3
+		|| (1 << fs_fragshift) != fs_frag
+		|| fs_bshift < 12 || fs_bshift > 16
+		|| (1 << fs_bshift) != fs_bsize
+		|| fs_fshift < 9 || fs_fshift > 16
+		|| (1 << fs_fshift) != fs_fsize
+		|| fs_ipg == 0 || fs_fpg <= 0
+		|| fs_inopb == 0 || fs_inopb > (u_int32_t)fs_bsize) {
+		return false;
+	}
+
+	return true;
 }
 
 
@@ -116,8 +141,20 @@ Volume::Mount(const char *deviceName, uint32 flags)
 	TRACE("Valid super block\n");
 
 	fRootNode = new(std::nothrow) Inode(this, UFS2_ROOT);
-	status = publish_vnode(this->FSVolume(), UFS2_ROOT, (void*)fRootNode,
+	if (fRootNode == NULL)
+		return B_NO_MEMORY;
+
+	status = fRootNode->InitCheck();
+	if (status == B_OK) {
+		status = publish_vnode(this->FSVolume(), UFS2_ROOT, (void*)fRootNode,
 			&gufs2VnodeOps, fRootNode->Mode(), 0);
+	}
+	if (status != B_OK) {
+		ERROR("Could not publish the root node\n");
+		delete fRootNode;
+		fRootNode = NULL;
+		return status;
+	}
 
 	opener.Keep();
 	return B_OK;

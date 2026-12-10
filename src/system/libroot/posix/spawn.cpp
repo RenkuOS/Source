@@ -415,6 +415,9 @@ process_spawnattr(const posix_spawnattr_t *_attr)
 		action.sa_userdata = NULL;
 		sigemptyset(&action.sa_mask);
 		for (int i = 1; i <= MAX_SIGNAL_NUMBER; i++) {
+			// sigaction() rejects these, and they are always at SIG_DFL
+			if (i == SIGKILL || i == SIGKILLTHR || i == SIGSTOP)
+				continue;
 			if (sigismember(&attr->sigdefault, i) == 1
 				&& sigaction(i, &action, NULL) != 0) {
 				return errno;
@@ -496,6 +499,19 @@ process_file_actions(const posix_spawn_file_actions_t *_actions, int *errfd)
 }
 
 
+/*!	Reaps the child \a pid that reported an error and exits right after it.
+	Waiting without WNOHANG makes sure it does not stay a zombie: the caller
+	gets the error, and nobody else knows about the child.
+*/
+static void
+reap_failed_child(pid_t pid)
+{
+	// fails with ECHILD if SIGCHLD is ignored or another thread reaped it
+	while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+		;
+}
+
+
 static int
 spawn_using_fork(pid_t *_pid, const char *path,
 	const posix_spawn_file_actions_t *actions,
@@ -521,9 +537,11 @@ spawn_using_fork(pid_t *_pid, const char *path,
 		if (_pid != NULL)
 			*_pid = pid;
 		close(fds[1]);
-		read(fds[0], &err, sizeof(err));
+		// a signal must not hide the child's exec error
+		while (read(fds[0], &err, sizeof(err)) < 0 && errno == EINTR)
+			;
 		if (err != 0)
-			waitpid(pid, NULL, WNOHANG);
+			reap_failed_child(pid);
 		close(fds[0]);
 		return err;
 	}

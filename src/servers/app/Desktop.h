@@ -53,6 +53,7 @@ class DrawingEngine;
 class Compositor;
 class HWInterface;
 class ServerApp;
+class ServerBitmap;
 class Window;
 class WorkspacesView;
 struct server_read_only_memory;
@@ -132,6 +133,7 @@ public:
 			void				RevertScreenModes(uint32 workspaces);
 
 			status_t			SetBrightness(int32 id, float brightness);
+			status_t			SetScreenRotation(int32 id, int32 degrees);
 
 			MultiLocker&		ScreenLocker() { return fScreenLock; }
 
@@ -235,6 +237,8 @@ public:
 			Window*				MouseEventWindow() const
 									{ return fMouseEventWindow; }
 			void				SetMouseEventWindow(Window* window);
+			status_t			BeginWindowDrag(int32 clientToken,
+									team_id team);
 
 			void				SetViewUnderMouse(const Window* window,
 									int32 viewToken);
@@ -273,6 +277,12 @@ public:
 									BPrivate::LinkSender& sender);
 			void				WriteWindowOrder(int32 workspace,
 									BPrivate::LinkSender& sender);
+			// While at least one application asks for it, hidden windows and
+			// windows on other workspaces keep their last picture.
+			void				KeepWindowPreviews(bool keep);
+			status_t			GetWindowPreview(int32 windowToken,
+									ServerBitmap* bitmap, uint32 flags,
+									BRect& used);
 
 			//! The window lock must be held when accessing a window list!
 			WindowList&			CurrentWindows();
@@ -319,6 +329,8 @@ private:
 			bool				_CheckSendFakeMouseMoved(
 									const Window* lastWindowUnderMouse);
 			void				_SendFakeMouseMoved(Window* window = NULL);
+			bool				_DeskbarPointFor(const Window* window,
+									BPoint& point);
 
 			Screen*				_DetermineScreenFor(BRect frame);
 			void				_RebuildClippingForAllWindows(
@@ -388,6 +400,7 @@ private:
 			int32				fViewUnderMouse;
 			BPoint				fLastMousePosition;
 			int32				fLastMouseButtons;
+			bigtime_t			fLastMouseDownTime;
 
 			Window*				fFocus;
 			Window*				fFront;
@@ -399,6 +412,7 @@ private:
 
 			ObjectDeleter<Compositor>
 								fCompositor;
+			int32				fKeepWindowPreviews;
 };
 
 #endif	// DESKTOP_H

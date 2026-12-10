@@ -16,6 +16,12 @@
 
 class AutoconfigClient;
 
+
+// from the net_server: the user asked to join a network on this device
+static const uint32 kMsgUserJoiningNetwork = 'ujnw';
+// from the net_server: the interface got its address by DHCP
+static const uint32 kMsgInterfaceConfigured = 'ifcf';
+
 class AutoconfigLooper : public BLooper {
 public:
 								AutoconfigLooper(BMessenger target,
@@ -38,7 +44,9 @@ private:
 			AutoconfigClient*	fCurrentClient;
 			int32				fLastMediaStatus;
 			bool				fJoiningNetwork;
+			bool				fConfigured;
 			bigtime_t			fJoinStarted;
+			bigtime_t			fJoinTimeout;
 };
 
 #endif	// AUTOCONFIG_LOOPER_H

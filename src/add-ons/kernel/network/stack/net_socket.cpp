@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/sockio.h>
 #include <sys/time.h>
 
 #include <new>
@@ -94,6 +95,11 @@ static mutex sSocketLock;
 static mutex sParentLock;
 	// guards net_socket_private::parent for readers that do not hold the
 	// parent's lock; nothing else is locked while it is held
+
+// Limits for SO_SNDBUF and SO_RCVBUF set by applications. Values outside
+// this range are clamped, and a size of zero is never stored.
+static const int32 kMinSocketBufferSize = 1024;
+static const int32 kMaxSocketBufferSize = 2 * 1024 * 1024;
 
 
 net_socket_private::net_socket_private()
@@ -211,6 +217,17 @@ net_socket_private::IsChildOf(net_socket_private* parent)
 //	#pragma mark -
 
 
+static int32
+clamp_socket_buffer_size(int32 size)
+{
+	if (size < kMinSocketBufferSize)
+		return kMinSocketBufferSize;
+	if (size > kMaxSocketBufferSize)
+		return kMaxSocketBufferSize;
+	return size;
+}
+
+
 static status_t
 create_socket(int family, int type, int protocol, net_socket_private** _socket)
 {
@@ -260,7 +277,8 @@ add_ancillary_data(net_socket* socket, ancillary_data_container* container,
 		return B_NOT_SUPPORTED;
 
 	while (true) {
-		if (header->cmsg_len < CMSG_LEN(0) || header->cmsg_len > dataLen)
+		if (dataLen < sizeof(cmsghdr) || header->cmsg_len < CMSG_LEN(0)
+			|| header->cmsg_len > dataLen)
 			return B_BAD_VALUE;
 
 		status_t status = socket->first_info->add_ancillary_data(
@@ -532,6 +550,42 @@ socket_free(net_socket* _socket)
 }
 
 
+/*!	Whether \a op changes the network configuration (interfaces, addresses,
+	routes, media, packet capture, driver settings); only root may do that.
+	BSD-style requests that only pass data in (_IOW(), like the 802.11 ones of
+	the compat drivers) set values as well.
+*/
+static bool
+is_configuration_change(uint32 op)
+{
+	switch (op) {
+		case SIOCADDRT:
+		case SIOCDELRT:
+		case SIOCSIFADDR:
+		case SIOCSIFDSTADDR:
+		case SIOCSIFFLAGS:
+		case SIOCSIFBRDADDR:
+		case SIOCSIFNETMASK:
+		case SIOCSIFMETRIC:
+		case SIOCDIFADDR:
+		case SIOCAIFADDR:
+		case SIOCADDMULTI:
+		case SIOCDELMULTI:
+		case SIOCSIFMTU:
+		case SIOCSIFMEDIA:
+		case SIOCSPACKETCAP:
+		case SIOCCPACKETCAP:
+		case SIOCSDRVSPEC:
+		case SIOCSIFGENERIC:
+		case B_SOCKET_SET_ALIAS:
+			return true;
+	}
+
+	return (op & 0xe0000000) == 0x80000000;
+		// IOC_IN without IOC_OUT
+}
+
+
 /*!	Cuts the established connections a changed firewall rule now denies
 	(NET_FILTER_ABORT): shuts down every connected IP socket of \a team (or
 	of any team) whose peer matches \a remote.
@@ -605,6 +659,9 @@ socket_control(net_socket* socket, uint32 op, void* data, size_t length)
 			return abort.count;
 		return net_filter_copy_abort_out(data, &abort);
 	}
+
+	if (is_configuration_change(op) && !may_change_configuration())
+		return B_NOT_ALLOWED;
 
 	switch (op) {
 		case FIONREAD:
@@ -1726,14 +1783,16 @@ socket_set_option(net_socket* socket, int level, int option, const void* value,
 			if (length != sizeof(uint32))
 				return B_BAD_VALUE;
 
-			socket->send.buffer_size = *(const uint32*)value;
+			socket->send.buffer_size
+				= clamp_socket_buffer_size(*(const int32*)value);
 			return B_OK;
 
 		case SO_RCVBUF:
 			if (length != sizeof(uint32))
 				return B_BAD_VALUE;
 
-			socket->receive.buffer_size = *(const uint32*)value;
+			socket->receive.buffer_size
+				= clamp_socket_buffer_size(*(const int32*)value);
 			return B_OK;
 
 		case SO_SNDLOWAT:
@@ -1822,6 +1881,15 @@ int
 socket_setsockopt(net_socket* socket, int level, int option, const void* value,
 	int length)
 {
+	// Clamp the buffer sizes before any protocol sees them, so that no
+	// protocol sizes its queues from an unchecked value.
+	int clampedSize;
+	if (level == SOL_SOCKET && (option == SO_SNDBUF || option == SO_RCVBUF)
+		&& length == (int)sizeof(int)) {
+		clampedSize = clamp_socket_buffer_size(*(const int*)value);
+		value = &clampedSize;
+	}
+
 	return socket->first_protocol->module->setsockopt(socket->first_protocol,
 		level, option, value, length);
 }

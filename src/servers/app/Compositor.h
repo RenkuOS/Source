@@ -44,6 +44,15 @@ public:
 			// anywhere, and doesn't wait for anything.
 			void				Composite(const BRegion& damage);
 
+			// The frame that will show what is passed to Composite() from now
+			// on. Windows hear about each frame through FramePresented().
+			uint32				NextFrame();
+
+			// Held while a frame is drawn: what is changed with it held is
+			// seen by the next frame as a whole.
+			bool				Lock() { return fLock.Lock(); }
+			void				Unlock() { fLock.Unlock(); }
+
 			// Draws what is due right now, for reading back what is on the
 			// screen. No window lock may be held.
 			void				Flush();
@@ -69,6 +78,14 @@ public:
 			// has zoomed it, it wobbles into its new frame.
 			void				StartZoomWobble(Window* window,
 									uint8 wobbliness);
+			// The window is being minimized: it pours into the given point.
+			// To be called with all windows locked, before it is hidden.
+			void				StartMinimizeLamp(Window* window,
+									BPoint point);
+			// The window is being shown again, by a click at the given point:
+			// once it has drawn itself, it pours out of the point.
+			void				StartRestoreLamp(Window* window,
+									BPoint point);
 			// The window is going away.
 			void				ForgetWobble(Window* window);
 
@@ -77,6 +94,7 @@ private:
 			struct SceneEntry {
 				const Window*	window;
 				BRect			frame;
+				BPoint			origin;
 			};
 			struct Layer {
 				Window*			window;
@@ -96,6 +114,7 @@ private:
 			void				_WaitForFrame();
 			void				_CompositeDamage(BRegion* present = NULL);
 			void				_Composite(const BRegion& damage,
+									const BRegion& moved,
 									BRegion* present = NULL);
 			void				_Present(const BRegion& region);
 
@@ -125,7 +144,13 @@ private:
 
 			void				_ScheduleFrame();
 			bool				_StepWobbles();
+			bool				_StepLamp(Wobble* wobble, bigtime_t now,
+									BRegion& damage);
 			Wobble*				_WobbleFor(const Window* window) const;
+			Wobble*				_NewWobble(Window* window);
+			void				_WobbleMesh(const Wobble* wobble,
+									BPoint* points, int32& columns,
+									int32& rows) const;
 			void				_InitWobble(Wobble* wobble);
 			void				_InitWobbleMasks(Wobble* wobble);
 			bool				_WobbleBufferMoved(const Wobble* wobble,
@@ -147,6 +172,9 @@ private:
 
 			BLocker				fDamageLock;
 			BRegion				fDamage;
+			// What changed because windows moved, appeared or went away
+			BRegion				fMoved;
+			uint32				fFrame;
 			bool				fWakePending;
 			sem_id				fWakeSem;
 			thread_id			fThread;
