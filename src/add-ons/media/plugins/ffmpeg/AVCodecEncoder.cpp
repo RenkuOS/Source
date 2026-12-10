@@ -47,6 +47,7 @@ AVCodecEncoder::AVCodecEncoder(uint32 codecID, int bitRateScale)
 	fCodecInitStatus(CODEC_INIT_NEEDED),
 	fFrame(av_frame_alloc()),
 	fSwsContext(NULL),
+	fSwrContext(NULL),
 	fFramesWritten(0)
 {
 	TRACE("AVCodecEncoder::AVCodecEncoder()\n");
@@ -82,6 +83,7 @@ AVCodecEncoder::~AVCodecEncoder()
 
 	if (fSwsContext != NULL)
 		sws_freeContext(fSwsContext);
+	swr_free(&fSwrContext);
 
 #if LIBAVCODEC_VERSION_MAJOR >= 60
 	av_fifo_freep2(&fAudioFifo);
@@ -284,6 +286,7 @@ AVCodecEncoder::_Setup()
 		sws_freeContext(fSwsContext);
 		fSwsContext = NULL;
 	}
+	swr_free(&fSwrContext);
 
 	fCodecContext = avcodec_alloc_context3(fCodec);
 	if (fCodecContext == NULL)
@@ -362,21 +365,22 @@ AVCodecEncoder::_Setup()
 		rawBitRate = fCodecContext->sample_rate * get_channel_count(fCodecContext)
 			* (fInputFormat.u.raw_audio.format & media_raw_audio_format::B_AUDIO_SIZE_MASK) * 8;
 		// sample format
+		AVSampleFormat inputSampleFormat;
 		switch (fInputFormat.u.raw_audio.format) {
 			case media_raw_audio_format::B_AUDIO_FLOAT:
-				fCodecContext->sample_fmt = AV_SAMPLE_FMT_FLT;
+				inputSampleFormat = AV_SAMPLE_FMT_FLT;
 				break;
 			case media_raw_audio_format::B_AUDIO_DOUBLE:
-				fCodecContext->sample_fmt = AV_SAMPLE_FMT_DBL;
+				inputSampleFormat = AV_SAMPLE_FMT_DBL;
 				break;
 			case media_raw_audio_format::B_AUDIO_INT:
-				fCodecContext->sample_fmt = AV_SAMPLE_FMT_S32;
+				inputSampleFormat = AV_SAMPLE_FMT_S32;
 				break;
 			case media_raw_audio_format::B_AUDIO_SHORT:
-				fCodecContext->sample_fmt = AV_SAMPLE_FMT_S16;
+				inputSampleFormat = AV_SAMPLE_FMT_S16;
 				break;
 			case media_raw_audio_format::B_AUDIO_UCHAR:
-				fCodecContext->sample_fmt = AV_SAMPLE_FMT_U8;
+				inputSampleFormat = AV_SAMPLE_FMT_U8;
 				break;
 
 			case media_raw_audio_format::B_AUDIO_CHAR:
@@ -384,6 +388,8 @@ AVCodecEncoder::_Setup()
 				return B_MEDIA_BAD_FORMAT;
 				break;
 		}
+		fCodecContext->sample_fmt = encoder_sample_format(fCodec,
+			inputSampleFormat);
 #if LIBAVCODEC_VERSION_MAJOR >= 60
 		if (fInputFormat.u.raw_audio.channel_mask == 0) {
 			// guess the channel mask...
@@ -429,6 +435,19 @@ AVCodecEncoder::_Setup()
 			fCodecContext->channel_layout = fInputFormat.u.raw_audio.channel_mask;
 		}
 #endif
+
+		if (fCodecContext->sample_fmt != inputSampleFormat) {
+			// The codec does not take the samples as they come (AAC and
+			// AC-3, for example, only take planar ones): convert them.
+			if (swr_alloc_set_opts2(&fSwrContext, &fCodecContext->ch_layout,
+					fCodecContext->sample_fmt, fCodecContext->sample_rate,
+					&fCodecContext->ch_layout, inputSampleFormat,
+					fCodecContext->sample_rate, 0, NULL) < 0
+				|| swr_init(fSwrContext) < 0) {
+				swr_free(&fSwrContext);
+				return B_NO_INIT;
+			}
+		}
 	} else {
 		TRACE("  UNSUPPORTED MEDIA TYPE!\n");
 		return B_NOT_SUPPORTED;
@@ -616,8 +635,21 @@ AVCodecEncoder::_EncodeAudio(const uint8* buffer, size_t bufferSize,
 #endif
 		fFrame->nb_samples = frameCount;
 
-		int count = avcodec_fill_audio_frame(fFrame, get_channel_count(fCodecContext),
-			fCodecContext->sample_fmt, (const uint8_t*)buffer, bufferSize, 1);
+		int count;
+		if (fSwrContext != NULL) {
+			// Convert the samples into a buffer of the frame's own.
+			count = av_frame_get_buffer(fFrame, 0);
+			if (count == 0) {
+				count = swr_convert(fSwrContext, fFrame->extended_data,
+					frameCount, &buffer, frameCount);
+				if (count != frameCount)
+					count = -1;
+			}
+		} else {
+			count = avcodec_fill_audio_frame(fFrame,
+				get_channel_count(fCodecContext), fCodecContext->sample_fmt,
+				(const uint8_t*)buffer, bufferSize, 1);
+		}
 
 		if (count < 0) {
 			TRACE("  avcodec_encode_audio() failed filling data: %d\n", count);

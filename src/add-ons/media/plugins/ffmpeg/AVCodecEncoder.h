@@ -10,6 +10,7 @@
 
 extern "C" {
 	#include "avcodec.h"
+	#include "swresample.h"
 	#include "swscale.h"
 	#include "libavutil/fifo.h"
 }
@@ -93,6 +94,9 @@ private:
 #else
 			AVFifoBuffer*		fAudioFifo;
 #endif
+			// Converts the samples when the codec does not take them as
+			// they come (many only take planar formats).
+			SwrContext*			fSwrContext;
 
 			int64				fFramesWritten;
 
