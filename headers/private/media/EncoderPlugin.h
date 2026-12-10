@@ -90,6 +90,11 @@ public:
 
 	virtual status_t			Perform(perform_code code, void* data);
 
+	// Called after the last Encode(): writes out what the encoder still
+	// holds (a partial audio frame, delayed packets). Encode() may fail
+	// afterwards. Calling it more than once does nothing.
+	virtual	status_t			Flush();
+
 private:
 			ChunkWriter*		fChunkWriter;
 
@@ -101,7 +106,6 @@ private:
 	// FBC padding
 			uint32				fReserved[20];
 
-	virtual void				_ReservedEncoder1();
 	virtual void				_ReservedEncoder2();
 	virtual void				_ReservedEncoder3();
 	virtual void				_ReservedEncoder4();
