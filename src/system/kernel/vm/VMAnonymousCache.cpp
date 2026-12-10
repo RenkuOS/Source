@@ -882,6 +882,11 @@ VMAnonymousCache::Read(off_t offset, const generic_io_vec* vecs, size_t count,
 
 	for (uint32 i = 0, j = 0; i < count; i = j) {
 		swap_addr_t startSlotIndex = _SwapBlockGetAddress(pageIndex + i);
+		if (startSlotIndex == SWAP_SLOT_NONE) {
+			// The page has been moved to another cache (Adopt()) since the
+			// caller found it in swap.
+			return B_ENTRY_NOT_FOUND;
+		}
 		for (j = i + 1; j < count; j++) {
 			swap_addr_t slotIndex = _SwapBlockGetAddress(pageIndex + j);
 			if (slotIndex != startSlotIndex + j - i)

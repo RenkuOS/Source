@@ -750,6 +750,68 @@ intersect_area(VMArea* area, addr_t& address, addr_t& size, addr_t& offset)
 }
 
 
+/*!	Returns whether the page writer is writing any page of \a cache in the
+	given range. The cache must be locked.
+*/
+static bool
+has_pages_being_written(VMCache* cache, off_t offset, off_t size)
+{
+	const page_num_t endPage = (offset + size + B_PAGE_SIZE - 1) >> PAGE_SHIFT;
+
+	VMCachePagesTree::Iterator it = cache->pages.GetIterator(
+		offset >> PAGE_SHIFT, true, true);
+	for (vm_page* page = it.Next(); page != NULL && page->cache_offset < endPage;
+			page = it.Next()) {
+		if (page->busy && page->busy_io)
+			return true;
+	}
+
+	return false;
+}
+
+
+/*!	Waits until the page writer has finished writing the pages of \a cache in
+	the given range. The caller must hold a reference to the cache, but not its
+	lock, and should have blocked page writes in it.
+*/
+static void
+wait_for_page_writes(VMCache* cache, off_t offset, off_t size)
+{
+	const page_num_t startPage = offset >> PAGE_SHIFT;
+	const page_num_t endPage = (offset + size + B_PAGE_SIZE - 1) >> PAGE_SHIFT;
+
+	cache->Lock();
+
+	VMCachePagesTree::Iterator it = cache->pages.GetIterator(startPage, true,
+		true);
+	for (vm_page* page = it.Next(); page != NULL && page->cache_offset < endPage;
+			page = it.Next()) {
+		if (!page->busy || !page->busy_io)
+			continue;
+
+		cache->WaitForPageEvents(page, PAGE_EVENT_NOT_BUSY, true);
+
+		// The pages we passed can't have become busy_io again, but the tree
+		// may have changed.
+		it = cache->pages.GetIterator(startPage, true, true);
+	}
+
+	cache->Unlock();
+}
+
+
+/*!	Undoes BlockPageWrites() and releases the reference that came with it.
+	The cache must not be locked.
+*/
+static void
+unblock_page_writes(VMCache* cache)
+{
+	cache->Lock();
+	cache->UnblockPageWrites();
+	cache->ReleaseRefAndUnlock();
+}
+
+
 /*!	Cuts a piece out of an area. If the given cut range covers the complete
 	area, it is deleted. If it covers the beginning or the end, the area is
 	resized accordingly. If the range covers some part in the middle of the
@@ -759,10 +821,17 @@ intersect_area(VMArea* area, addr_t& address, addr_t& size, addr_t& offset)
 	to the second area.
 	The address space must be write locked.
 	The caller must ensure that no part of the given range is wired.
+	If the function had to unlock the address space to wait, it returns \c B_OK
+	without having changed anything, and sets \a _waited to \c true. The
+	caller must then start over, as \a area may be gone. \a _blockedCache
+	is the cache whose page writes the function blocked to wait (with a
+	reference), or \c NULL. The caller keeps it blocked while starting over,
+	and unblocks it with unblock_page_writes() when it's done.
 */
 static status_t
 cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
-	addr_t size, VMArea** _secondArea, bool kernel)
+	addr_t size, VMArea** _secondArea, bool kernel, bool& _waited,
+	VMCache*& _blockedCache)
 {
 	addr_t offset;
 	if (!intersect_area(area, address, size, offset))
@@ -911,6 +980,42 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 	const addr_t secondBase = address + size;
 	const addr_t secondSize = area->Size() - offset - size;
 	const off_t secondCacheOffset = area->cache_offset + (secondBase - area->Base());
+
+	if (onlyCacheUser
+		&& has_pages_being_written(cache, secondCacheOffset, secondSize)) {
+		// The pages behind the cut move to a new cache below (Adopt()), but a
+		// page the page writer is writing must not move: the writer finishes
+		// with it in this cache. We must not wait for it with the address
+		// space locked, though: the write may only complete after another
+		// I/O, whose completion needs this address space's lock (the I/O
+		// notifier unlocking the buffer of a read() or write() of this team,
+		// for instance). So unlock everything, wait while the page writer
+		// starts no new writes in this cache, and let the caller start over;
+		// the cache stays blocked until the caller is done.
+		// (Pages that a fault is reading in don't move either, but nobody
+		// needs to wait for those, see VMCache::Adopt().)
+		ASSERT_PRINT(addressSpace->IsWriteLockedOnce(),
+			"address space %p must be write locked exactly once",
+			addressSpace);
+
+		VMCache* previousBlockedCache = NULL;
+		if (_blockedCache != cache) {
+			cache->AcquireRefLocked();
+			cache->BlockPageWrites();
+			previousBlockedCache = _blockedCache;
+			_blockedCache = cache;
+		}
+		cacheChainLocker.Unlock();
+		addressSpace->WriteUnlock();
+
+		if (previousBlockedCache != NULL)
+			unblock_page_writes(previousBlockedCache);
+		wait_for_page_writes(cache, secondCacheOffset, secondSize);
+
+		addressSpace->WriteLock();
+		_waited = true;
+		return B_OK;
+	}
 
 	// Unmap the cut range only. The pages behind it stay mapped and move to
 	// the second area below: an I/O may have them wired (lock_memory_etc())
@@ -1112,8 +1217,35 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 }
 
 
+template<typename LockerType>
+static inline bool wait_if_address_range_is_wired(VMAddressSpace* addressSpace,
+	addr_t base, size_t size, LockerType* locker);
+
+
+/*!	A "locker" for wait_if_address_range_is_wired() that unlocks the given
+	write locked address space.
+*/
+struct AddressSpaceWriteUnlocker {
+	AddressSpaceWriteUnlocker(VMAddressSpace* addressSpace)
+		:
+		fAddressSpace(addressSpace)
+	{
+	}
+
+	void Unlock()
+	{
+		fAddressSpace->WriteUnlock();
+	}
+
+private:
+	VMAddressSpace*	fAddressSpace;
+};
+
+
 /*!	Deletes or cuts all areas in the given address range.
-	The address space must be write-locked.
+	The address space must be write-locked. The function may have to unlock it
+	temporarily; it is locked again when the function returns. The caller must
+	not hold any cache locks.
 	The caller must ensure that no part of the given range is wired.
 */
 status_t
@@ -1122,34 +1254,64 @@ vm_unmap_address_range(VMAddressSpace* addressSpace, addr_t address, addr_t size
 {
 	size = PAGE_ALIGN(size);
 
-	// Check, whether the caller is allowed to modify the concerned areas.
-	if (!kernel) {
+	// cut_area() may block page writes of a cache to wait for them; it stays
+	// blocked until we're done.
+	struct PageWritesUnblocker {
+		VMCache* cache = NULL;
+
+		~PageWritesUnblocker()
+		{
+			if (cache != NULL)
+				unblock_page_writes(cache);
+		}
+	} blocked;
+
+	bool waited = false;
+	while (true) {
+		// Check, whether the caller is allowed to modify the concerned areas.
+		if (!kernel) {
+			for (VMAddressSpace::AreaRangeIterator it
+					= addressSpace->GetAreaRangeIterator(address, size);
+				VMArea* area = it.Next();) {
+
+				if ((area->protection & B_KERNEL_AREA) != 0) {
+					dprintf("vm_unmap_address_range: team %" B_PRId32 " tried "
+						"to unmap range of kernel area %" B_PRId32 " (%s)\n",
+						team_get_current_team_id(), area->id, area->name);
+					return B_NOT_ALLOWED;
+				}
+			}
+		}
+
+		if (waited) {
+			// cut_area() had unlocked the address space, so the caller's
+			// check that the range isn't wired no longer holds.
+			AddressSpaceWriteUnlocker unlocker(addressSpace);
+			if (wait_if_address_range_is_wired(addressSpace, address, size,
+					&unlocker)) {
+				addressSpace->WriteLock();
+				continue;
+			}
+		}
+
+		waited = false;
 		for (VMAddressSpace::AreaRangeIterator it
 				= addressSpace->GetAreaRangeIterator(address, size);
 			VMArea* area = it.Next();) {
 
-			if ((area->protection & B_KERNEL_AREA) != 0) {
-				dprintf("vm_unmap_address_range: team %" B_PRId32 " tried to "
-					"unmap range of kernel area %" B_PRId32 " (%s)\n",
-					team_get_current_team_id(), area->id, area->name);
-				return B_NOT_ALLOWED;
-			}
+			status_t error = cut_area(addressSpace, area, address, size, NULL,
+				kernel, waited, blocked.cache);
+			if (error != B_OK)
+				return error;
+				// Failing after already messing with areas is ugly, but we
+				// can't do anything about it.
+			if (waited)
+				break;
 		}
+
+		if (!waited)
+			return B_OK;
 	}
-
-	for (VMAddressSpace::AreaRangeIterator it
-			= addressSpace->GetAreaRangeIterator(address, size);
-		VMArea* area = it.Next();) {
-
-		status_t error = cut_area(addressSpace, area, address, size, NULL,
-			kernel);
-		if (error != B_OK)
-			return error;
-			// Failing after already messing with areas is ugly, but we
-			// can't do anything about it.
-	}
-
-	return B_OK;
 }
 
 
@@ -1340,13 +1502,24 @@ vm_map_cache(VMAddressSpace* addressSpace, VMCache* cache, off_t offset,
 			&& (flags & CREATE_AREA_UNMAP_ADDRESS_RANGE) != 0) {
 		// temporarily unlock the current cache since it might be mapped to
 		// some existing area, and unmap_address_range also needs to lock that
-		// cache to delete the area.
+		// cache to delete the area. It may also have to wait for the page
+		// writer, which needs to lock the caches it writes pages of.
 		cache->Unlock();
+		if (sourceCache != NULL)
+			sourceCache->Unlock();
 		status = vm_unmap_address_range(addressSpace,
 			(addr_t)addressRestrictions->address, size, kernel);
 		cache->Lock();
+		if (sourceCache != NULL)
+			sourceCache->Lock();
 		if (status != B_OK)
 			goto err2;
+
+		// The address space may have been unlocked meanwhile.
+		if (addressSpace->IsBeingDeleted()) {
+			status = B_BAD_TEAM_ID;
+			goto err2;
+		}
 	}
 
 	status = addressSpace->InsertArea(area, size, addressRestrictions,
@@ -3980,6 +4153,19 @@ fault_get_page(PageFaultContext& context)
 
 			cache->Lock();
 			DEBUG_PAGE_ACCESS_START(page);
+
+			if (page->CacheRef() == NULL) {
+				// The area was cut meanwhile and VMCache::Adopt() removed the
+				// page from the cache instead of moving it with the others.
+				// Free it and retry: the data is in another cache now. The
+				// page goes back to our reservation, as we might need to
+				// allocate it again.
+				page->busy = false;
+				cache->FreeRemovedPage(page, &context.reservation);
+				cache->ReleaseRefAndUnlock();
+				context.restart = true;
+				return B_OK;
+			}
 
 			if (status < B_OK) {
 				// on error remove and free the page
