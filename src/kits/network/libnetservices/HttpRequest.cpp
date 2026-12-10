@@ -571,7 +571,7 @@ BHttpRequest::_MakeRequest()
 
 	_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Connection to %s on port %d.",
 		fUrl.Authority().String(), fRemoteAddr.Port());
-	status_t connectError = fSocket->Connect(fRemoteAddr);
+	status_t connectError = fSocket->Connect(fRemoteAddr, fTimeout);
 
 	if (connectError != B_OK) {
 		_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR, "Socket connection error %s",
@@ -624,7 +624,10 @@ BHttpRequest::_MakeRequest()
 			bytesRead = fSocket->Read(chunk, kHttpBufferSize);
 
 			if (bytesRead < 0) {
-				readError = bytesRead;
+				// The socket blocks, so B_WOULD_BLOCK means that nothing
+				// arrived within the timeout (SetTimeout()).
+				readError = bytesRead == B_WOULD_BLOCK
+					? B_TIMED_OUT : bytesRead;
 				break;
 			} else if (bytesRead == 0) {
 				// Check if we got the expected number of bytes.
