@@ -812,8 +812,14 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 
 	auto partial = [&](status_t error) -> status_t {
 		if (lastOffset > startOffset) {
-			// don't return the error, but treat this as a partial read/write
 			*_size = lastOffset - startOffset;
+
+			if (error == B_BUSY || error == B_BAD_ADDRESS) {
+				// cache_io may be able to retry after locking
+				return error;
+			}
+
+			// don't return the error, but treat this as a partial read/write
 			return B_OK;
 		}
 
@@ -1031,6 +1037,8 @@ cache_io(void* ref, void* cookie, off_t offset, addr_t buffer,
 		const uint32 lockFlags = doWrite ? 0 : B_READ_DEVICE;
 		const size_t lockSize = retrySize;
 		status = lock_memory((void*)retryBuffer, lockSize, lockFlags);
+		if (status == B_PERMISSION_DENIED)
+			status = B_BAD_ADDRESS;
 
 		if (status == B_OK) {
 			thread_get_current_thread()->page_fault_waits_allowed--;
@@ -1040,13 +1048,11 @@ cache_io(void* ref, void* cookie, off_t offset, addr_t buffer,
 			unlock_memory((void*)retryBuffer, lockSize, lockFlags);
 		}
 
-		if (status != B_OK) {
-			if (*_size != 0)
-				return B_OK;
-			return status;
-		}
+		if (status == B_OK || retrySize != lockSize)
+			*_size += retrySize;
 
-		*_size += retrySize;
+		if (status != B_OK && *_size != 0)
+			return B_OK;
 	}
 
 	return status;
