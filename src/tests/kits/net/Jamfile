@@ -1,5 +1,10 @@
 SubDir HAIKU_TOP src tests kits net ;
 
+UseHeaders [ FDirName $(HAIKU_TOP) headers os add-ons network_settings ] : true ;
+
+SimpleTest NetworkServiceSettingsTest : NetworkServiceSettingsTest.cpp
+	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be [ TargetLibstdc++ ] ;
+
 SimpleTest link_echo : link_echo.cpp : $(TARGET_NETWORK_LIBS) bnetapi be ;
 
 SimpleTest NetAddressTest : NetAddressTest.cpp
