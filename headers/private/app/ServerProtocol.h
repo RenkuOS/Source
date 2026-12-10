@@ -397,6 +397,9 @@ enum {
 	AS_KEEP_WINDOW_PREVIEWS,
 	AS_SET_COMPOSITED_LAMP_EFFECT,
 	AS_GET_COMPOSITED_LAMP_EFFECT,
+	// A screen of its own for a BWindowScreen that can't have the real one
+	AS_EMULATE_SCREEN,
+	AS_STOP_SCREEN_EMULATION,
 
 	AS_LAST_CODE
 };

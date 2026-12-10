@@ -52,6 +52,7 @@ class DecorAddOn;
 class DrawingEngine;
 class Compositor;
 class HWInterface;
+class ScreenEmulation;
 class ServerApp;
 class ServerBitmap;
 class Window;
@@ -139,6 +140,13 @@ public:
 
 			status_t			LockDirectScreen(team_id team);
 			status_t			UnlockDirectScreen(team_id team);
+			status_t			EmulateScreen(team_id team, uint32 width,
+									uint32 height, uint32 displayWidth,
+									uint32 displayHeight, color_space space,
+									area_id* _area);
+			void				StopScreenEmulation(team_id team);
+			bool				MapEmulatedScreenPoint(team_id team,
+									BPoint& where);
 			bool				IsDirectScreenLocked() const
 									{ return fDirectScreenTeam != -1; }
 
@@ -413,6 +421,11 @@ private:
 			ObjectDeleter<Compositor>
 								fCompositor;
 			int32				fKeepWindowPreviews;
+
+			// for a BWindowScreen that can't have the real screen
+			BLocker				fScreenEmulationLock;
+			ObjectDeleter<ScreenEmulation>
+								fScreenEmulation;
 };
 
 #endif	// DESKTOP_H
