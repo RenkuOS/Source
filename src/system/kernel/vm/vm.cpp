@@ -1166,6 +1166,10 @@ discard_area_range(VMArea* area, addr_t address, addr_t size, bool kernel)
 		return B_NOT_ALLOWED;
 	}
 
+	// Shared mappings (MAP_SHARED, cloned) keep their data.
+	if ((area->protection & B_SHARED_AREA) != 0)
+		return B_NOT_ALLOWED;
+
 	VMCache* cache = vm_area_get_locked_cache(area);
 	VMCacheChainLocker cacheChainLocker(cache);
 
@@ -1227,6 +1231,155 @@ discard_address_range(VMAddressSpace* addressSpace, addr_t address, addr_t size,
 	}
 
 	return B_OK;
+}
+
+
+/*!	Zeroes those pages of the given range that still show data of an
+	anonymous source cache after discard_address_range() dropped the area's
+	own pages. Such source caches only exist while the memory is shared
+	copy-on-write with a fork()ed team; for MADV_DONTNEED the old data must not
+	reappear. Pages of private file mappings are left alone: re-reading the file
+	is the expected result there.
+	Must be called without any locks held.
+*/
+static void
+zero_anonymous_source_pages(team_id team, addr_t address, addr_t size)
+{
+	const addr_t end = address + size;
+	for (addr_t pageAddress = address; pageAddress < end;
+			pageAddress += B_PAGE_SIZE) {
+		bool shadowed = false;
+		{
+			AddressSpaceReadLocker locker(team);
+			if (!locker.IsLocked())
+				return;
+
+			VMArea* area = locker.AddressSpace()->GetAreaRangeIterator(
+				pageAddress, end - pageAddress).Next();
+			if (area == NULL)
+				return;
+			pageAddress = std::max(pageAddress, area->Base());
+
+			VMCache* cache = vm_area_get_locked_cache(area);
+			VMCacheChainLocker cacheChainLocker(cache);
+			cacheChainLocker.LockAllSourceCaches();
+
+			VMCache* bottom = cache;
+			while (bottom->source != NULL)
+				bottom = bottom->source;
+			if (cache->source == NULL || bottom->type != CACHE_TYPE_RAM
+				|| (area->protection & B_SHARED_AREA) != 0) {
+				// nothing to do for the rest of this area
+				pageAddress = area->Base() + (area->Size() - B_PAGE_SIZE);
+				continue;
+			}
+
+			const off_t offset
+				= pageAddress - area->Base() + area->cache_offset;
+			for (VMCache* source = cache->source; source != NULL;
+					source = source->source) {
+				if (source->LookupPage(offset) != NULL
+					|| source->StoreHasPage(offset)) {
+					shadowed = true;
+					break;
+				}
+			}
+		}
+
+		// Goes through the regular fault path (copy-on-write). Fails for
+		// non-writable pages, which then keep their old content.
+		if (shadowed)
+			user_memset((void*)pageAddress, 0, B_PAGE_SIZE);
+	}
+}
+
+
+/*!	Maps fresh zeroed pages into the not yet populated parts of the given range
+	(MADV_WILLNEED), so that the first touch doesn't fault. Only private
+	anonymous memory without source caches is handled; other areas, pages that
+	already exist (or are swapped out) and inaccessible pages are skipped.
+	It's a hint: it gives up when memory isn't readily available.
+	Must be called without any locks held.
+*/
+static void
+populate_address_range(team_id team, addr_t address, addr_t size)
+{
+	// bound the work done with the locks held
+	const addr_t kChunkSize = 128 * B_PAGE_SIZE;
+	const addr_t end = address + size;
+
+	while (address < end) {
+		AddressSpaceReadLocker locker(team);
+		if (!locker.IsLocked())
+			return;
+		VMAddressSpace* addressSpace = locker.AddressSpace();
+
+		VMArea* area = addressSpace->GetAreaRangeIterator(address,
+			end - address).Next();
+		if (area == NULL)
+			return;
+
+		const addr_t start = std::max(address, area->Base());
+		const addr_t chunkEnd = std::min(std::min(end, start + kChunkSize),
+			area->Base() + area->Size());
+		address = chunkEnd;
+
+		if (area->wiring != B_NO_LOCK)
+			continue;
+
+		VMTranslationMap* map = addressSpace->TranslationMap();
+		const size_t reservePages = (chunkEnd - start) / B_PAGE_SIZE
+			+ map->MaxPagesNeededToMap(start, chunkEnd - 1);
+		vm_page_reservation reservation;
+		if (!vm_page_try_reserve_pages(&reservation, reservePages,
+				VM_PRIORITY_USER)) {
+			return;
+		}
+
+		AreaCacheLocker cacheLocker(area);
+		VMCache* cache = area->cache;
+		if (cache->source != NULL || cache->type != CACHE_TYPE_RAM) {
+			cacheLocker.Unlock();
+			vm_page_unreserve_pages(&reservation);
+			continue;
+		}
+
+		status_t status = B_OK;
+		for (addr_t pageAddress = start; pageAddress < chunkEnd;
+				pageAddress += B_PAGE_SIZE) {
+			const uint32 protection
+				= get_area_page_protection(area, pageAddress);
+			if ((protection & (B_READ_AREA | B_WRITE_AREA)) == 0)
+				continue;
+
+			const off_t offset
+				= pageAddress - area->Base() + area->cache_offset;
+			if (cache->LookupPage(offset) != NULL
+				|| cache->StoreHasPage(offset)) {
+				continue;
+			}
+
+			// commits memory for overcommitting caches, checks guard pages
+			status = cache->Fault(addressSpace, offset);
+			if (status != B_BAD_HANDLER)
+				break;
+
+			vm_page* page = vm_page_allocate_page(&reservation,
+				PAGE_STATE_ACTIVE | VM_PAGE_ALLOC_CLEAR);
+			cache->InsertPage(page, offset);
+			// if mapping fails, the page stays in the cache for a later fault
+			status = map_page(area, page, pageAddress, protection,
+				&reservation);
+			DEBUG_PAGE_ACCESS_END(page);
+			if (status != B_OK)
+				break;
+		}
+
+		cacheLocker.Unlock();
+		vm_page_unreserve_pages(&reservation);
+		if (status != B_OK && status != B_BAD_HANDLER)
+			return;
+	}
 }
 
 
@@ -6408,11 +6561,16 @@ _user_memory_advice(void* _address, size_t size, uint32 advice)
 		case MADV_NORMAL:
 		case MADV_SEQUENTIAL:
 		case MADV_RANDOM:
-		case MADV_WILLNEED:
-		case MADV_DONTNEED:
-			// TODO: Implement!
 			break;
 
+		case MADV_WILLNEED:
+			populate_address_range(team_get_current_team_id(), address, size);
+			break;
+
+		case MADV_DONTNEED:
+			// Linux semantics: private anonymous memory reads back as zeroes,
+			// private file mappings show the file content again, shared
+			// mappings are left untouched.
 		case MADV_FREE:
 		{
 			AddressSpaceWriteLocker locker;
@@ -6424,6 +6582,11 @@ _user_memory_advice(void* _address, size_t size, uint32 advice)
 					address, size, &locker));
 
 			discard_address_range(locker.AddressSpace(), address, size, false);
+			if (advice == MADV_DONTNEED) {
+				locker.Unlock();
+				zero_anonymous_source_pages(team_get_current_team_id(), address,
+					size);
+			}
 			break;
 		}
 

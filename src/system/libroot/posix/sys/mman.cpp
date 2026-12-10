@@ -190,7 +190,12 @@ madvise(void* address, size_t length, int advice)
 int
 posix_madvise(void* address, size_t length, int advice)
 {
-	return madvise(address, length, advice);
+	// POSIX advice must not change the memory content, unlike MADV_DONTNEED.
+	if (advice == POSIX_MADV_DONTNEED)
+		return 0;
+
+	// POSIX: return the error number, don't set errno
+	return _kern_memory_advice(address, length, advice);
 }
 
 
