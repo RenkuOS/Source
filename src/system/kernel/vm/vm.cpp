@@ -1160,8 +1160,11 @@ discard_area_range(VMArea* area, addr_t address, addr_t size, bool kernel)
 	if (!intersect_area(area, address, size, offset))
 		return B_OK;
 
-	if (!kernel && (area->protection_max & B_WRITE_AREA) == 0)
+	// a protection_max of 0 means no restriction, as in vm_set_area_protection()
+	if (!kernel && area->protection_max != 0
+		&& (area->protection_max & B_WRITE_AREA) == 0) {
 		return B_NOT_ALLOWED;
+	}
 
 	VMCache* cache = vm_area_get_locked_cache(area);
 	VMCacheChainLocker cacheChainLocker(cache);
