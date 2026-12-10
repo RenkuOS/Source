@@ -868,7 +868,7 @@ virtio_net_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				return B_BAD_VALUE;
 			if (user_memcpy(&value, buffer, sizeof(value)) != B_OK)
 				return B_BAD_ADDRESS;
-			info->nonblocking = value == 0;
+			info->nonblocking = value != 0;
 			return B_OK;
 		}
 		case ETHER_ADDMULTI:
