@@ -395,6 +395,9 @@ prepare_debugger_change(team_id teamID, ConditionVariable& condition,
 		BReference<Team> teamReference(team, true);
 		TeamLocker teamLocker(team, true);
 
+		if (!team_is_visible(team))
+			return B_BAD_TEAM_ID;
+
 		// don't allow messing with the kernel team
 		if (team == team_get_kernel_team())
 			return B_NOT_ALLOWED;
@@ -3166,6 +3169,9 @@ _user_debug_thread(thread_id threadID)
 		return B_BAD_THREAD_ID;
 	BReference<Thread> threadReference(thread, true);
 	ThreadLocker threadLocker(thread, true);
+
+	if (!team_is_visible(thread->team))
+		return B_BAD_THREAD_ID;
 
 	// we can't debug the kernel team
 	if (thread->team == team_get_kernel_team())

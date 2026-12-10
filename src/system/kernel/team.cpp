@@ -2909,6 +2909,9 @@ common_get_team_usage_info(team_id id, int32 who, team_usage_info* info,
 	BReference<Team> teamReference(team, true);
 	TeamLocker teamLocker(team, true);
 
+	if (!team_is_visible(team))
+		return B_BAD_TEAM_ID;
+
 	if ((flags & B_CHECK_PERMISSION) != 0) {
 		uid_t uid = geteuid();
 		if (uid != 0 && uid != team->effective_uid)
@@ -3206,6 +3209,19 @@ team_geteuid(team_id id)
 	if (team == NULL)
 		return (uid_t)-1;
 	return team->effective_uid;
+}
+
+
+/*!	Returns whether the current team may see the given team.
+
+	Unjailed teams see every team. Members of a jail only see teams in the
+	same jail.
+*/
+bool
+team_is_visible(Team* team)
+{
+	Team* current = thread_get_current_thread()->team;
+	return current->jail < 0 || current->jail == team->jail;
 }
 
 
@@ -3964,7 +3980,7 @@ wait_for_team(team_id id, status_t* _returnCode)
 	InterruptsReadSpinLocker teamsLocker(sTeamHashLock);
 
 	Team* team = team_get_team_struct_locked(id);
-	if (team == NULL)
+	if (team == NULL || !team_is_visible(team))
 		return B_BAD_TEAM_ID;
 
 	id = team->id;
@@ -3982,7 +3998,7 @@ kill_team(team_id id)
 	InterruptsReadSpinLocker teamsLocker(sTeamHashLock);
 
 	Team* team = team_get_team_struct_locked(id);
-	if (team == NULL)
+	if (team == NULL || !team_is_visible(team))
 		return B_BAD_TEAM_ID;
 
 	id = team->id;
@@ -4007,6 +4023,9 @@ _get_team_info(team_id id, team_info* info, size_t size)
 		return B_BAD_TEAM_ID;
 	BReference<Team> teamReference(team, true);
 
+	if (!team_is_visible(team))
+		return B_BAD_TEAM_ID;
+
 	// fill in the info
 	return fill_team_info(team, info, size);
 }
@@ -4024,10 +4043,15 @@ _get_next_team_info(int32* cookie, team_info* info, size_t size)
 	team_id lastTeamID = peek_next_thread_id();
 		// TODO: This is broken, since the id can wrap around!
 
-	// get next valid team
+	// get next valid team visible to the caller
 	Team* team = NULL;
-	while (slot < lastTeamID && !(team = team_get_team_struct_locked(slot)))
+	while (slot < lastTeamID) {
+		team = team_get_team_struct_locked(slot);
+		if (team != NULL && team_is_visible(team))
+			break;
+		team = NULL;
 		slot++;
+	}
 
 	if (team == NULL)
 		return B_BAD_TEAM_ID;
@@ -4629,6 +4653,9 @@ _user_get_extended_team_info(team_id teamID, uint32 flags, void* buffer,
 	if (team == NULL)
 		return B_BAD_TEAM_ID;
 	BReference<Team> teamReference(team, true);
+
+	if (!team_is_visible(team))
+		return B_BAD_TEAM_ID;
 
 	uid_t uid = geteuid();
 	if (uid != 0 && uid != team->effective_uid)

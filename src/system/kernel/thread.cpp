@@ -1277,6 +1277,9 @@ send_data_etc(thread_id id, int32 code, const void *buffer, size_t bufferSize,
 		return B_BAD_THREAD_ID;
 	BReference<Thread> targetReference(target, true);
 
+	if (!team_is_visible(target->team))
+		return B_BAD_THREAD_ID;
+
 	// get the write semaphore
 	ThreadLocker targetLocker(target);
 	sem_id cachedSem = target->msg.write_sem;
@@ -2657,6 +2660,11 @@ wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeout,
 
 	Thread* thread = Thread::GetAndLock(id);
 	if (thread != NULL) {
+		if (!team_is_visible(thread->team)) {
+			thread->UnlockAndReleaseReference();
+			return B_BAD_THREAD_ID;
+		}
+
 		// remember the semaphore we have to wait on and place our death entry
 		exitSem = thread->exit.sem;
 		if (exitSem >= 0)
@@ -3202,6 +3210,10 @@ thread_check_permissions(const Thread* currentThread, const Thread* thread,
 	if (thread->team->id == team_get_kernel_team_id())
 		return false;
 
+	if (currentThread->team->jail >= 0
+			&& currentThread->team->jail != thread->team->jail)
+		return false;
+
 	if (thread->team == currentThread->team
 			|| currentThread->team->effective_uid == 0
 			|| thread->team->real_uid == currentThread->team->real_uid)
@@ -3401,6 +3413,9 @@ _get_thread_info(thread_id id, thread_info *info, size_t size)
 	BReference<Thread> threadReference(thread, true);
 	ThreadLocker threadLocker(thread, true);
 
+	if (!team_is_visible(thread->team))
+		return B_BAD_THREAD_ID;
+
 	// fill the info -- also requires the scheduler lock to be held
 	InterruptsSpinLocker locker(thread->scheduler_lock);
 
@@ -3425,6 +3440,9 @@ _get_next_thread_info(team_id teamID, int32 *_cookie, thread_info *info,
 		return B_BAD_VALUE;
 	BReference<Team> teamReference(team, true);
 	TeamLocker teamLocker(team, true);
+
+	if (!team_is_visible(team))
+		return B_BAD_VALUE;
 
 	Thread* thread = NULL;
 
@@ -3488,7 +3506,7 @@ find_thread(const char* name)
 
 	for (ThreadHashTable::Iterator it = sThreadHash.GetIterator();
 			Thread* thread = it.Next();) {
-		if (!thread->visible)
+		if (!thread->visible || !team_is_visible(thread->team))
 			continue;
 
 		if (strcmp(thread->name, name) == 0)
@@ -3545,6 +3563,9 @@ thread_set_thread_priority(thread_id id, int32 priority, bool kernel)
 		return B_BAD_THREAD_ID;
 	BReference<Thread> threadReference(thread, true);
 	ThreadLocker threadLocker(thread, true);
+
+	if (!team_is_visible(thread->team))
+		return B_BAD_THREAD_ID;
 
 	// check whether the change is allowed
 	if (thread_is_idle_thread(thread) || !thread_check_permissions(
@@ -4153,6 +4174,8 @@ _user_get_thread_affinity(thread_id id, void* userMask, size_t userMaskSize)
 
 		if (thread->team == team_get_kernel_team())
 			return B_NOT_ALLOWED;
+		if (!team_is_visible(thread->team))
+			return B_BAD_THREAD_ID;
 		if (thread->team != thread_get_current_thread()->team && geteuid() != 0)
 			return B_NOT_ALLOWED;
 
@@ -4204,6 +4227,8 @@ _user_set_thread_affinity(thread_id id, const void* userMask, size_t size)
 
 	if (thread->team == team_get_kernel_team())
 		return B_NOT_ALLOWED;
+	if (!team_is_visible(thread->team))
+		return B_BAD_THREAD_ID;
 	if (thread->team != thread_get_current_thread()->team && geteuid() != 0)
 		return B_NOT_ALLOWED;
 

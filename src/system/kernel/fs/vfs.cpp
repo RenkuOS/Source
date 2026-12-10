@@ -50,6 +50,7 @@
 #include <StackOrHeapArray.h>
 #include <syscalls.h>
 #include <syscall_restart.h>
+#include <team.h>
 #include <tracing.h>
 #include <usergroup.h>
 #include <util/atomic.h>
@@ -8484,6 +8485,9 @@ _kern_get_next_fd_info(team_id teamID, uint32* _cookie, fd_info* info,
 	if (team == NULL)
 		return B_BAD_TEAM_ID;
 	BReference<Team> teamReference(team, true);
+
+	if (!team_is_visible(team))
+		return B_BAD_TEAM_ID;
 
 	// now that we have a team reference, its I/O context won't go away
 	const io_context* context = team->io_context;
