@@ -116,7 +116,9 @@ disk_device_s::disk_device_s()
 	command_status(B_OK),
 	command_length(0),
 	command_done(false),
-	interruptLock(-1)
+	interruptLock(-1),
+	interruptStatus(B_OK),
+	interruptLength(0)
 {
 	recursive_lock_init(&io_lock, "usb_disk i/o lock");
 	mutex_init(&lock, "usb_disk device lock");
@@ -380,23 +382,15 @@ static void
 callback_interrupt(void* cookie, int32 status, void* data, size_t length)
 {
 	disk_device* device = (disk_device*)cookie;
-	// We release the lock even if the interrupt is invalid. This way there
-	// is at least a chance for the driver to terminate properly.
+
+	// Only receive_csw_interrupt() queues the status transfer, once per
+	// command: an interrupt endpoint keeps its data until the host asks for
+	// it. Queuing the next one here as well left one more transfer pending
+	// after every command, until the controller refused more (xHCI takes 8
+	// per endpoint) and a status could be collected by the wrong command.
+	device->interruptStatus = status;
+	device->interruptLength = length;
 	release_sem(device->interruptLock);
-
-	if (length != 2) {
-		TRACE_ALWAYS("interrupt of length %" B_PRIuSIZE "! (expected 2)\n",
-			length);
-		// In this case we do not reschedule the interrupt. This means the
-		// driver will be locked. The interrupt should perhaps be scheduled
-		// when starting a transfer instead. But getting there means something
-		// is really broken, so...
-		return;
-	}
-
-	// Reschedule the interrupt for next time
-	gUSBModule->queue_interrupt(device->interrupt, device->interruptBuffer, 2,
-		callback_interrupt, cookie);
 }
 
 
@@ -406,23 +400,43 @@ receive_csw_interrupt(disk_device *device,
 {
 	TRACE("Waiting for result...\n");
 
-	gUSBModule->queue_interrupt(device->interrupt,
-			device->interruptBuffer, 2, callback_interrupt, device);
-
-	// Don't wait forever for a device that never answers.
-	status_t result = acquire_sem_etc(device->interruptLock, 1,
-		B_RELATIVE_TIMEOUT, device->command_timeout);
+	status_t result = gUSBModule->queue_interrupt(device->interrupt,
+		device->interruptBuffer, 2, callback_interrupt, device);
 	if (result != B_OK) {
-		TRACE_ALWAYS("waiting for the status interrupt failed: %s\n",
+		TRACE_ALWAYS("failed to queue the status interrupt: %s\n",
 			strerror(result));
-		// Cancel the transfers and collect the releases that the callback
-		// does for each of them, so the semaphore count stays in sync.
-		// Several interrupt transfers are usually queued.
+		return result;
+	}
+
+	// Wait without the device lock, as the data stage does, so a removal
+	// can cancel the transfer.
+	mutex_unlock(&device->lock);
+	// Don't wait forever for a device that never answers.
+	result = acquire_sem_etc(device->interruptLock, 1, B_RELATIVE_TIMEOUT,
+		device->command_timeout);
+	if (result != B_OK) {
+		// Cancelling calls callback_interrupt(), which releases the
+		// semaphore; collect that release (or one from a transfer that
+		// ended just as the wait timed out), so the next wait starts at 0.
 		gUSBModule->cancel_queued_transfers(device->interrupt);
 		while (acquire_sem_etc(device->interruptLock, 1, B_RELATIVE_TIMEOUT, 0)
 				== B_OK) {
 		}
+	}
+	mutex_lock(&device->lock);
+
+	if (result != B_OK) {
+		TRACE_ALWAYS("waiting for the status interrupt failed: %s\n",
+			strerror(result));
 		return result;
+	}
+
+	if (device->interruptStatus != B_OK)
+		return device->interruptStatus;
+	if (device->interruptLength != 2) {
+		TRACE_ALWAYS("interrupt of length %" B_PRIuSIZE "! (expected 2)\n",
+			device->interruptLength);
+		return B_IO_ERROR;
 	}
 
 	status->status = device->interruptBuffer[0];
@@ -510,12 +524,13 @@ usb_disk_operation_interrupt(device_lun *lun, uint8* operation,
 	if (operation[0] != SCSI_REQUEST_SENSE_6) {
 		interrupt_status_wrapper status;
 		result = receive_csw_interrupt(device, &status);
-		if (result != B_OK) {
-			// in case of a stall or error clear the stall and try again
-			TRACE("Error receiving interrupt: %s. Retrying...\n",
-				strerror(result));
-			usb_disk_clear_halt(device->bulk_in);
-			result = receive_csw_interrupt(device, &status);
+		if (result == B_DEV_STALLED) {
+			// The interrupt pipe stalled: clear that pipe and go on to
+			// REQUEST SENSE, which decides the result. The status bytes are
+			// not used.
+			TRACE("stall on the status interrupt\n");
+			usb_disk_clear_halt(device->interrupt);
+			result = B_OK;
 		}
 
 		if (result != B_OK) {
