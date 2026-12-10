@@ -317,7 +317,21 @@ receive_csw_interrupt(disk_device *device,
 	gUSBModule->queue_interrupt(device->interrupt,
 			device->interruptBuffer, 2, callback_interrupt, device);
 
-	acquire_sem(device->interruptLock);
+	// Don't wait forever for a device that never answers.
+	status_t result = acquire_sem_etc(device->interruptLock, 1,
+		B_RELATIVE_TIMEOUT, device->command_timeout);
+	if (result != B_OK) {
+		TRACE_ALWAYS("waiting for the status interrupt failed: %s\n",
+			strerror(result));
+		// Cancel the transfers and collect the releases that the callback
+		// does for each of them, so the semaphore count stays in sync.
+		// Several interrupt transfers are usually queued.
+		gUSBModule->cancel_queued_transfers(device->interrupt);
+		while (acquire_sem_etc(device->interruptLock, 1, B_RELATIVE_TIMEOUT, 0)
+				== B_OK) {
+		}
+		return result;
+	}
 
 	status->status = device->interruptBuffer[0];
 	status->misc = device->interruptBuffer[1];
@@ -960,6 +974,24 @@ usb_disk_reset_capacity(device_lun *lun)
 }
 
 
+/*!	Returns whether the block size reported by the device is one we can
+	work with: a power of two between 512 bytes and 64 KiB. Some optical
+	drives report 0, 2340 or 2352 for audio CDs; like Linux, these are
+	taken as 2048 for CD units, so that the disc stays usable.
+*/
+static bool
+usb_disk_check_block_size(device_lun *lun, uint32 &blockSize)
+{
+	if (lun->device_type == B_CD
+		&& (blockSize == 0 || blockSize == 2340 || blockSize == 2352)) {
+		blockSize = 2048;
+	}
+
+	return blockSize >= 512 && blockSize <= 64 * 1024
+		&& (blockSize & (blockSize - 1)) == 0;
+}
+
+
 static status_t
 usb_disk_update_capacity_16(device_lun *lun)
 {
@@ -1006,9 +1038,19 @@ usb_disk_update_capacity_16(device_lun *lun)
 		return result;
 	}
 
+	uint32 blockSize = B_BENDIAN_TO_HOST_INT32(parameter.logical_block_length);
+	if (!usb_disk_check_block_size(lun, blockSize)) {
+		TRACE_ALWAYS("device reported invalid block size %" B_PRIu32 "\n",
+			blockSize);
+		lun->media_present = false;
+		lun->media_changed = false;
+		usb_disk_reset_capacity(lun);
+		return B_BAD_DATA;
+	}
+
 	lun->media_present = true;
 	lun->media_changed = false;
-	lun->block_size = B_BENDIAN_TO_HOST_INT32(parameter.logical_block_length);
+	lun->block_size = blockSize;
 	lun->physical_block_size = lun->block_size;
 	lun->block_count =
 		B_BENDIAN_TO_HOST_INT64(parameter.last_logical_block_address) + 1;
@@ -1064,13 +1106,26 @@ usb_disk_update_capacity(device_lun *lun)
 		return result;
 	}
 
+	uint32 blockSize = B_BENDIAN_TO_HOST_INT32(parameter.logical_block_length);
+	uint32 lastBlock
+		= B_BENDIAN_TO_HOST_INT32(parameter.last_logical_block_address);
+	if (lastBlock != UINT32_MAX && !usb_disk_check_block_size(lun, blockSize)) {
+		// (a last block of UINT32_MAX means READ CAPACITY 16 is needed,
+		// and that will check the block size it reports)
+		TRACE_ALWAYS("device reported invalid block size %" B_PRIu32 "\n",
+			blockSize);
+		lun->media_present = false;
+		lun->media_changed = false;
+		usb_disk_reset_capacity(lun);
+		return B_BAD_DATA;
+	}
+
 	lun->media_present = true;
 	lun->media_changed = false;
-	lun->block_size = B_BENDIAN_TO_HOST_INT32(parameter.logical_block_length);
+	lun->block_size = blockSize;
 	lun->physical_block_size = lun->block_size;
-	lun->block_count =
-		B_BENDIAN_TO_HOST_INT32(parameter.last_logical_block_address) + 1;
-	if (lun->block_count == 0) {
+	lun->block_count = (uint64)lastBlock + 1;
+	if (lastBlock == UINT32_MAX) {
 		// try SCSI_READ_CAPACITY_16
 		result = usb_disk_update_capacity_16(lun);
 		if (result != B_OK)
@@ -1101,9 +1156,15 @@ usb_disk_update_capacity(device_lun *lun)
 	}
 
 	if (lun->io_scheduler == NULL) {
+		// the block size was checked above, but make sure that the maximum
+		// transfer size cannot overflow anyway
+		uint64 maxTransferSize = (uint64)lun->block_size * MAX_IO_BLOCKS;
+		if (lun->block_size == 0 || maxTransferSize > UINT32_MAX)
+			return B_BAD_DATA;
+
 		dma_restrictions restrictions = {};
 		restrictions.high_address = UINT32_MAX;
-		restrictions.max_transfer_size = (lun->block_size * MAX_IO_BLOCKS);
+		restrictions.max_transfer_size = maxTransferSize;
 
 		DMAResource* dmaResource = new DMAResource;
 		result = dmaResource->Init(restrictions, lun->block_size, 1, 1);
