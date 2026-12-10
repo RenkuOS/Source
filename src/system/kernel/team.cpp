@@ -168,6 +168,9 @@ static mutex sOrphanedCheckLock
 static int32 sMaxTeams = 2048;
 static int32 sUsedTeams = 1;
 
+// ID source for team jails. 0 is never used, -1 means "not jailed".
+static int32 sNextJailID = 1;
+
 static TeamNotificationService sNotificationService;
 
 static const size_t kTeamUserDataReservedSize	= 128 * B_PAGE_SIZE;
@@ -487,6 +490,7 @@ Team::Team(team_id id, bool kernel)
 	saved_set_uid = real_uid = effective_uid = -1;
 	saved_set_gid = real_gid = effective_gid = -1;
 	syscall_groups = B_SYSCALL_GROUP_ALL;
+	jail = -1;
 
 	// exit status -- setting initialized to false suffices
 	exit.initialized = false;
@@ -1781,9 +1785,10 @@ load_image_internal(char**& _flatArgs, size_t flatArgsSize, int32 argCount,
 	parent->LockTeamAndProcessGroup();
 	team->Lock();
 
-	// inherit the parent's user/group
+	// inherit the parent's user/group and jail
 	inherit_parent_user_and_group(team, parent);
 	team->syscall_groups = atomic_get(&parent->syscall_groups);
+	team->jail = parent->jail;
 
 	// get a reference to the parent's I/O context -- we need it to create ours
 	parentIOContext = (parent->id == B_SYSTEM_TEAM) ? NULL : parent->io_context;
@@ -2232,9 +2237,10 @@ fork_team(void)
 
 	team->commpage_address = parentTeam->commpage_address;
 
-	// Inherit the parent's user/group.
+	// Inherit the parent's user/group and jail.
 	inherit_parent_user_and_group(team, parentTeam);
 	team->syscall_groups = atomic_get(&parentTeam->syscall_groups);
+	team->jail = parentTeam->jail;
 
 	// inherit signal handlers
 	team->InheritSignalActions(parentTeam);
@@ -4506,6 +4512,22 @@ _user_exit_team(status_t returnValue)
 	// thread (if that's not already this one), which will take the team down.
 	Signal signal(SIGKILL, SI_USER, B_OK, team->id);
 	send_signal_to_thread(thread, signal, 0);
+}
+
+
+status_t
+_user_enter_team_jail(void)
+{
+	Thread* thread = thread_get_current_thread();
+	Team* team = thread->team;
+
+	// Only the main thread may jail the team, and only once.
+	if (team->main_thread == NULL || team->main_thread != thread
+			|| team->jail >= 0)
+		return B_NOT_ALLOWED;
+
+	team->jail = atomic_add(&sNextJailID, 1);
+	return B_OK;
 }
 
 

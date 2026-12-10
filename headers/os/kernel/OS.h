@@ -271,6 +271,9 @@ extern status_t		_get_team_info(team_id id, team_info *info, size_t size);
 extern status_t		_get_next_team_info(int32 *cookie, team_info *info,
 						size_t size);
 
+/* Restricts the current team to a new jail; descendants inherit it. */
+extern status_t		enter_team_jail(void);
+
 #define get_team_info(id, info) \
 	_get_team_info((id), (info), sizeof(*(info)))
 

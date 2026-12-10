@@ -452,6 +452,8 @@ struct Team : TeamThreadIteratorEntry<team_id>, KernelReferenceable,
 	// team's lock, and the team's parent's lock
 	pid_t			group_id;
 	pid_t			session_id;
+	int32			jail;			// -1, or the ID of the jail this team
+									// belongs to (immutable after set)
 	ProcessGroup	*group;
 
 	int				num_threads;	// number of threads in this team
