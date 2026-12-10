@@ -1812,14 +1812,22 @@ ipv4_get_multicast_interface_address(net_protocol* _protocol,
 		return B_OK;
 	}
 
-	MutexLocker _(sMulticastGroupsLock);
-		// setsockopt() replaces multicast_address with this lock held
-
-	if (protocol->multicast_address == NULL)
-		return B_OK;
+	// setsockopt() replaces multicast_address with sMulticastGroupsLock
+	// held. Only copy it under the lock: the interface address must not be
+	// looked up and released with that lock held, since releasing the last
+	// reference to an interface takes its device's receive lock, while
+	// deliver_multicast() takes sMulticastGroupsLock with that one held.
+	sockaddr_in multicastAddress;
+	{
+		MutexLocker _(sMulticastGroupsLock);
+		if (protocol->multicast_address == NULL)
+			return B_OK;
+		memcpy(&multicastAddress, protocol->multicast_address,
+			sizeof(multicastAddress));
+	}
 
 	net_interface_address* address = sDatalinkModule->get_interface_address(
-		protocol->multicast_address);
+		(sockaddr*)&multicastAddress);
 	if (address == NULL || (address->interface->flags & IFF_UP) == 0) {
 		sDatalinkModule->put_interface_address(address);
 		return EADDRNOTAVAIL;
