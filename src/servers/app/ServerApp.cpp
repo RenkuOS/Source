@@ -2232,14 +2232,14 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<float>(&size);
 			link.Read<uint8>(&spacing);
 			int32 numStrings;
-			if (link.Read<int32>(&numStrings) != B_OK) {
+			if (link.Read<int32>(&numStrings) != B_OK || numStrings < 0) {
 				// this results in a B_BAD_VALUE return
 				numStrings = 0;
 				size = 0.0f;
 			}
 
 			BStackOrHeapArray<float, 64> widthArray(numStrings);
-			BStackOrHeapArray<int32, 64> lengthArray(numStrings);
+			BStackOrHeapArray<size_t, 64> lengthArray(numStrings);
 			BStackOrHeapArray<char*, 64> stringArray(numStrings);
 			if (!widthArray.IsValid() || !lengthArray.IsValid()
 				|| !stringArray.IsValid()) {
@@ -2250,8 +2250,15 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			for (int32 i = 0; i < numStrings; i++) {
 				// This version of ReadString allocates the strings, we free
-				// them below
-				link.ReadString(&stringArray[i], (size_t *)&lengthArray[i]);
+				// them below. It writes a size_t length, and leaves the
+				// string alone when it fails.
+				stringArray[i] = NULL;
+				lengthArray[i] = 0;
+				if (link.ReadString(&stringArray[i], &lengthArray[i]) != B_OK) {
+					free(stringArray[i]);
+					stringArray[i] = NULL;
+					lengthArray[i] = 0;
+				}
 			}
 
 			ServerFont font;
@@ -2264,7 +2271,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				font.SetSpacing(spacing);
 
 				for (int32 i = 0; i < numStrings; i++) {
-					if (!stringArray[i] || lengthArray[i] <= 0)
+					if (!stringArray[i] || lengthArray[i] == 0)
 						widthArray[i] = 0.0;
 					else {
 						widthArray[i] = font.StringWidth(stringArray[i],
