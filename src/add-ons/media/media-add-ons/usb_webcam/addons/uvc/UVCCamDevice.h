@@ -10,6 +10,9 @@
 
 #include "CamDevice.h"
 #include "USB_video.h"
+
+#include <DataIO.h>
+#include <TranslationDefs.h>
 #include <usb/USB_video.h>
 
 
@@ -49,6 +52,10 @@ private:
 			void				_DecodeColor(uint8* dst, const uint8* src,
 									size_t srcLength, int32 width,
 									int32 height);
+			bool				_FindJPEGTranslator();
+			status_t			_DecodeMJPEG(uint8* dst, const uint8* src,
+									size_t srcLength, int32 width,
+									int32 height);
 
 			void				_AddProcessingParameter(BParameterGroup* group,
 									int32 index,
@@ -74,10 +81,15 @@ private:
 			uint16				fControlRequestIndex;
 			uint32				fStreamingIndex;
 			uint32				fUncompressedFormatIndex;
-			uint32				fUncompressedFrameIndex;
-			uint32				fUncompressedFrameInterval;
 			uint32				fMJPEGFormatIndex;
-			uint32				fMJPEGFrameIndex;
+			uint32				fFormatIndex;
+			uint32				fFrameIndex;
+			uint32				fFrameInterval;
+			bool				fCompressed;
+			bool				fJPEGTranslatorChecked;
+			bool				fHasJPEGTranslator;
+			translator_id		fJPEGTranslator;
+			BMallocIO			fDecodeBuffer;
 			uint32				fMaxVideoFrameSize;
 			uint32				fMaxPayloadTransferSize;
 
