@@ -24,6 +24,7 @@
 #include "ServerApp.h"
 
 #include <new>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <syslog.h>
@@ -4312,6 +4313,10 @@ ServerApp::_CreateWindow(int32 code, BPrivate::LinkReceiver& link,
 		link.Read<int32>(&bitmapToken);
 
 	link.Read<BRect>(&frame);
+	// Windows lie on whole pixels; BWindow rounds its frame, other clients
+	// may not.
+	frame.Set(roundf(frame.left), roundf(frame.top), roundf(frame.right),
+		roundf(frame.bottom));
 	link.Read<uint32>(&look);
 	link.Read<uint32>(&feel);
 	link.Read<uint32>(&flags);
