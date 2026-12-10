@@ -976,14 +976,39 @@ ipv6_delta_membership(ipv6_protocol* protocol, int option,
 }
 
 
+static net_interface*
+get_multicast_interface(const in6_addr* groupAddr)
+{
+	// an interface index of 0 means the default multicast interface, which
+	// is the interface of the route to the group address
+	sockaddr_in6 group;
+	net_route* route = sDatalinkModule->get_route(sDomain,
+		fill_sockaddr_in6(&group, *groupAddr));
+	if (route == NULL)
+		return NULL;
+
+	net_interface* interface = NULL;
+	if (route->interface_address != NULL
+		&& route->interface_address->interface != NULL) {
+		interface = sDatalinkModule->get_interface(sDomain,
+			route->interface_address->interface->index);
+	}
+
+	sDatalinkModule->put_route(sDomain, route);
+	return interface;
+}
+
+
 static status_t
 ipv6_delta_membership(ipv6_protocol* protocol, int option,
 	uint32 interfaceIndex, in6_addr* groupAddr, in6_addr* sourceAddr)
 {
 	net_interface* interface;
 
-	// TODO: can the interface be unspecified?
-	interface = sDatalinkModule->get_interface(sDomain, interfaceIndex);
+	if (interfaceIndex == 0)
+		interface = get_multicast_interface(groupAddr);
+	else
+		interface = sDatalinkModule->get_interface(sDomain, interfaceIndex);
 
 	if (interface == NULL)
 		return B_DEVICE_NOT_FOUND;
