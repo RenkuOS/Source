@@ -395,6 +395,8 @@ enum {
 	AS_GET_WINDOW_PREVIEW,
 	// Hidden windows and windows on other workspaces keep their last picture
 	AS_KEEP_WINDOW_PREVIEWS,
+	AS_SET_COMPOSITED_LAMP_EFFECT,
+	AS_GET_COMPOSITED_LAMP_EFFECT,
 
 	AS_LAST_CODE
 };

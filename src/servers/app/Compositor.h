@@ -78,6 +78,14 @@ public:
 			// has zoomed it, it wobbles into its new frame.
 			void				StartZoomWobble(Window* window,
 									uint8 wobbliness);
+			// The window is being minimized: it pours into the given point.
+			// To be called with all windows locked, before it is hidden.
+			void				StartMinimizeLamp(Window* window,
+									BPoint point);
+			// The window is being shown again, by a click at the given point:
+			// once it has drawn itself, it pours out of the point.
+			void				StartRestoreLamp(Window* window,
+									BPoint point);
 			// The window is going away.
 			void				ForgetWobble(Window* window);
 
@@ -136,7 +144,13 @@ private:
 
 			void				_ScheduleFrame();
 			bool				_StepWobbles();
+			bool				_StepLamp(Wobble* wobble, bigtime_t now,
+									BRegion& damage);
 			Wobble*				_WobbleFor(const Window* window) const;
+			Wobble*				_NewWobble(Window* window);
+			void				_WobbleMesh(const Wobble* wobble,
+									BPoint* points, int32& columns,
+									int32& rows) const;
 			void				_InitWobble(Wobble* wobble);
 			void				_InitWobbleMasks(Wobble* wobble);
 			bool				_WobbleBufferMoved(const Wobble* wobble,
