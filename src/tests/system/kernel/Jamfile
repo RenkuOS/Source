@@ -29,6 +29,8 @@ SimpleTest fork_thread_exit_test : fork_thread_exit_test.cpp ;
 SimpleTest signal_fpu_test : signal_fpu_test.cpp ;
 SimpleTest signal_suspend_resume_test : signal_suspend_resume_test.cpp ;
 
+SimpleTest mlock_race_test : mlock_race_test.c ;
+
 if $(TARGET_ARCH) = x86_64 {
 	UsePrivateSystemHeaders ;
 	UsePrivateHeaders libroot ;

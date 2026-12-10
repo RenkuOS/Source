@@ -31,9 +31,6 @@ Configuring
 
     KERN: PCI: [dom 0, bus  5] bus   5, device  0, function  0: vendor 9710, device 9922, revision 00
     KERN: PCI:   class_base 07, class_function 00, class_api 02
-    KERN: PCI:   vendor 9710: MosChip Semiconductor Technology Ltd.
-    KERN: PCI:   device 9922: MCS9922 PCIe Multi-I/O Controller
-    KERN: PCI:   info: Communication controller (Serial controller, 16550)
     KERN: PCI:   line_size 10, latency 00, header_type 80, BIST 00
     KERN: PCI:   ROM base host 00000000, pci 00000000, size 00000000
     KERN: PCI:   cardbus_CIS 00000000, subsystem_id 1000, subsystem_vendor_id a000

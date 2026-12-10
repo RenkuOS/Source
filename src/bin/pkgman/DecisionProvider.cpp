@@ -38,22 +38,27 @@ DecisionProvider::YesNoDecisionNeeded(const BString& description,
 		}
 
 		char buffer[32];
-		if (fgets(buffer, 32, stdin)) {
-			if (haveDefault &&  (buffer[0] == '\n' || buffer[0] == '\0'))
-				return defaultChoice == yes;
-			int length = strlen(buffer);
-			for (int i = 1; i <= length; ++i) {
-				if (yes.ICompare(buffer, i) == 0) {
-					if (no.ICompare(buffer, i) != 0)
-						return true;
-				} else if (no.Compare(buffer, i) == 0) {
-					if (yes.ICompare(buffer, i) != 0)
-						return false;
-				} else
-					break;
-			}
-			fprintf(stderr, "*** please enter '%s' or '%s'\n", yes.String(),
-				no.String());
+		if (fgets(buffer, 32, stdin) == NULL) {
+			// No more input (closed or redirected stdin): asking again would
+			// loop forever, so take the default, or "no" without one.
+			printf("\n");
+			return haveDefault && defaultChoice == yes;
 		}
+
+		if (haveDefault &&  (buffer[0] == '\n' || buffer[0] == '\0'))
+			return defaultChoice == yes;
+		int length = strlen(buffer);
+		for (int i = 1; i <= length; ++i) {
+			if (yes.ICompare(buffer, i) == 0) {
+				if (no.ICompare(buffer, i) != 0)
+					return true;
+			} else if (no.Compare(buffer, i) == 0) {
+				if (yes.ICompare(buffer, i) != 0)
+					return false;
+			} else
+				break;
+		}
+		fprintf(stderr, "*** please enter '%s' or '%s'\n", yes.String(),
+			no.String());
 	}
 }

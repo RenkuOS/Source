@@ -44,6 +44,8 @@ const int kIconStripeWidth			= 32;
 
 // One of the action buttons, with its "index"
 const uint32 kActionClicked			= 'nsAc';
+// How long to wait for room in the port of an action's target
+const bigtime_t kActionSendTimeout	= 500000;
 
 property_info message_prop_list[] = {
 	{ "type", {B_GET_PROPERTY, B_SET_PROPERTY, 0},
@@ -183,7 +185,10 @@ NotificationView::MessageReceived(BMessage* msg)
 			if (action != NULL) {
 				BMessage message(*action);
 				BMessenger target = fNotification->ActionTargetAt(index);
-				target.SendMessage(&message);
+				// Don't wait on a target that does not read its port: this
+				// thread draws every notification.
+				target.SendMessage(&message, (BHandler*)NULL,
+					kActionSendTimeout);
 			}
 
 			BMessage remove(kRemoveView);

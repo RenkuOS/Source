@@ -14,7 +14,7 @@
 #define atomic_fetchadd_32(ptr, val) atomic_add((int32*)ptr, val)
 #define atomic_add_32(ptr, val)		(void)atomic_add((int32*)ptr, val)
 #define atomic_subtract_32(ptr, val) (void)atomic_add((int32*)ptr, -val)
-#define atomic_readandclear_32(ptr) atomic_set((int32*)ptr, 0)
+#define atomic_readandclear_32(ptr) atomic_get_and_set((int32*)ptr, 0)
 #define atomic_cmpset_32(ptr, old, new) \
 	(atomic_test_and_set((int32*)ptr, new, old) == old)
 

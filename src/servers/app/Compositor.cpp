@@ -19,6 +19,7 @@
 #include "ServerWindow.h"
 #include "Window.h"
 #include "WindowBuffer.h"
+#include "WindowLamp.h"
 #include "WindowShape.h"
 #include "WindowWobble.h"
 
@@ -45,6 +46,10 @@ static const int64 kMinBandedPixels = 256 * 256;
 // How long to wait for an application to zoom its window
 static const bigtime_t kZoomTimeout = 500000;
 
+// How long a restored window may take to draw itself before it pours out of
+// the point it was restored from
+static const bigtime_t kRestoreTimeout = 500000;
+
 // A wobbling window is drawn as a mesh of cells about this many pixels wide.
 static const int32 kWobbleCell = 24;
 static const int32 kMaxWobbleCells = 48;
@@ -61,6 +66,16 @@ struct Compositor::Wobble {
 	bool				released;
 	BPoint				grab;
 	uint8				wobbliness;
+
+	// Pouring into a point as it is minimized, or out of it as it is
+	// restored, instead of wobbling. A minimized window is hidden, and its
+	// buffer gone: it is drawn from a copy of it.
+	bool				isLamp;
+	WindowLamp			lamp;
+	BPoint				lampPoint;
+	bigtime_t			lampDeadline;
+	std::vector<uint8>	snapshot;
+	uint32				snapshotBytesPerRow;
 
 	// Waiting for the application to zoom the window, which was here
 	bool				zooming;
@@ -96,6 +111,10 @@ struct Compositor::Wobble {
 };
 
 
+// Glass takes in what is behind it up to this many pixels away.
+static const int32 kBlurReach = GlassBlur::kReach;
+
+
 Compositor::Compositor(Desktop* desktop)
 	:
 	fDesktop(desktop),
@@ -117,6 +136,9 @@ Compositor::Compositor(Desktop* desktop)
 	fBandCount(0),
 	fNextBand(0),
 	fWobbleLock("compositor wobble"),
+	fGlass(0),
+	fGlassOpacity(100),
+	fBandHasGlass(false),
 	fSceneBits(NULL),
 	fSceneWidth(0),
 	fSceneHeight(0)
@@ -408,13 +430,24 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 
 	RenderingBuffer* target = interface->DrawingBuffer();
 
-	BRegion remaining(damage);
+	BAutolock wobbleLocker(fWobbleLock);
+
+	// Glass needs more of what is behind it to be drawn again than what
+	// changes. What doesn't change is put back afterwards.
+	BRegion changed;
+	BRegion remaining;
+	BRegion glassReach;
+	_GetGlassDamage(damage, changed, remaining, glassReach);
 	BRegion bounds((BRect)target->Bounds());
+	changed.IntersectWith(&bounds);
 	remaining.IntersectWith(&bounds);
 
-	BRegion screenDamage(remaining);
+	BRegion keep(remaining);
+	keep.Exclude(&changed);
+	if (keep.CountRects() > 0)
+		_SavePixels(target, keep, fSavedPixels);
 
-	BAutolock wobbleLocker(fWobbleLock);
+	BRegion screenDamage(remaining);
 
 	// What windows are drawing again right now is left as it is on the screen
 	BRegion held;
@@ -425,6 +458,37 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 	WindowList& windows = fDesktop->CurrentWindows();
 	int32 workspace = fDesktop->CurrentWorkspace();
 	size_t layerCount = 0;
+	size_t glassIndex = 0;
+
+	// Windows that pour into a point as they are minimized are hidden
+	// already, and go over everything else.
+	for (size_t i = 0; i < fWobbles.size(); i++) {
+		Wobble* wobble = fWobbles[i];
+		if (!wobble->isLamp || !wobble->ready || wobble->snapshot.empty()
+			|| !remaining.Intersects(wobble->bounds)) {
+			continue;
+		}
+
+		if (layerCount == fLayers.size()) {
+			Layer* layer = new(std::nothrow) Layer;
+			if (layer == NULL)
+				break;
+			fLayers.push_back(layer);
+		}
+
+		Layer* layer = fLayers[layerCount];
+		layer->region = remaining;
+		layer->region.IntersectWith(&wobble->area);
+		layer->shadow.MakeEmpty();
+		if (layer->region.CountRects() == 0)
+			continue;
+
+		layer->window = wobble->window;
+		layer->alpha = 255;
+		layer->wobble = wobble;
+		layerCount++;
+	}
+
 	for (Window* window = windows.LastWindow();
 			window != NULL && remaining.CountRects() > 0;
 			window = window->PreviousWindow(workspace)) {
@@ -438,6 +502,9 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 
 		const WindowShape& shape = window->Shape();
 		Wobble* wobble = _WobbleFor(window);
+		// A restored window is drawn once it pours out of the point.
+		if (wobble != NULL && wobble->isLamp && !wobble->ready)
+			continue;
 		if (wobble != NULL && (!wobble->ready || wobble->flat))
 			wobble = NULL;
 
@@ -504,20 +571,35 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 		layer->window = window;
 		layer->alpha = window->CompositeAlpha();
 		layer->wobble = wobble;
+		layer->tintAlpha = (uint32)fGlassOpacity * 255 / 100
+			* layer->alpha / 255;
+		layer->glass.MakeEmpty();
+		layer->tinted.MakeEmpty();
+		// A wobbling window isn't where its outline is: it has no glass.
+		if (wobble == NULL) {
+			const GlassWindow* glass = _GlassFor(window, glassIndex);
+			if (glass != NULL) {
+				layer->glass = glass->glass;
+				layer->tinted = glass->tinted;
+			}
+		}
 		layerCount++;
 
-		// Only what hides everything behind it ends the search here.
+		// Only what hides everything behind it ends the search here. Within
+		// the reach of glass, what is behind is drawn all the same: the glass
+		// is blurred from it before the window covers it again.
 		if (layer->alpha == 255 && wobble == NULL) {
-			if (window->IsTransparent()) {
-				BRegion opaque(shape.OpaqueRegion());
+			BRegion opaque(shape.OpaqueRegion());
+			if (window->IsTransparent())
 				opaque.Exclude(&window->TransparentRegion());
-				remaining.Exclude(&opaque);
-			} else
-				remaining.Exclude(&shape.OpaqueRegion());
+			opaque.Exclude(&layer->tinted);
+			opaque.Exclude(&glassReach);
+			remaining.Exclude(&opaque);
 		}
 	}
 
 	// What each window that isn't wobbling is drawn with
+	fBandHasGlass = false;
 	for (size_t i = 0; i < layerCount; i++) {
 		Layer* layer = fLayers[i];
 		layer->opaque = layer->region;
@@ -525,6 +607,11 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 		layer->edge.MakeEmpty();
 		if (layer->wobble != NULL)
 			continue;
+
+		layer->glass.IntersectWith(&layer->region);
+		layer->tinted.IntersectWith(&layer->region);
+		if (layer->glass.CountRects() > 0)
+			fBandHasGlass = true;
 
 		Window* window = layer->window;
 		const WindowShape& shape = window->Shape();
@@ -543,6 +630,15 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 			for (size_t c = 0; c < corners.size(); c++)
 				WindowShape::CoverageFor(corners[c].radius);
 		}
+
+		// The corners are drawn by their coverage, over what is behind them:
+		// blurred where they cover it, as it is where they don't, or the blur
+		// would show where they are cut off. The clear parts are drawn as they
+		// are, over the blur where they are glass.
+		layer->clear.Exclude(&layer->edge);
+		layer->tinted.Exclude(&layer->clear);
+		layer->tinted.Exclude(&layer->edge);
+		layer->opaque.Exclude(&layer->tinted);
 	}
 
 	// Then draw them from the back to the front.
@@ -557,12 +653,15 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 	bool cursorLocked = interface->LockFloatingOverlays();
 	_DrawBands(screenDamage);
 
+	if (keep.CountRects() > 0)
+		_RestorePixels(target, keep, fSavedPixels);
+
 	if (present != NULL) {
-		present->Include(&screenDamage);
-		if (screenDamage.CountRects() > 0)
+		present->Include(&changed);
+		if (changed.CountRects() > 0)
 			interface->SetFramePending();
 	} else
-		interface->InvalidateRegion(screenDamage);
+		interface->InvalidateRegion(changed);
 	if (cursorLocked)
 		interface->UnlockFloatingOverlays();
 
@@ -617,9 +716,11 @@ Compositor::_DrawBands(const BRegion& damage)
 			* (rect.bottom - rect.top + 1);
 	}
 
+	// Glass reads what is drawn around it, which may be in the band of
+	// another thread.
 	int32 bandCount = min_c((int32)(fHelpers.size() + 1) * kBandsPerThread,
 		height / kMinBandHeight);
-	if (bandCount < 2 || pixels < kMinBandedPixels) {
+	if (bandCount < 2 || pixels < kMinBandedPixels || fBandHasGlass) {
 		_DrawBand(bounds, fShadowColumns);
 		return;
 	}
@@ -680,6 +781,20 @@ Compositor::_DrawBand(const BRect& band, std::vector<uint8>& shadowColumns)
 			continue;
 		}
 
+		part.IntersectWith(&layer->glass);
+		if (part.CountRects() > 0) {
+			// Only drawn without bands, see _DrawBands(). Before its own
+			// shadow, which the window's glass would take in otherwise.
+			BRegion edge(part);
+			edge.IntersectWith(&layer->edge);
+			if (edge.CountRects() > 0)
+				_SavePixels(target, edge, fEdgePixels);
+			_Blur(target, part);
+			if (edge.CountRects() > 0)
+				_MixEdges(target, window, edge, fEdgePixels);
+		}
+
+		part = clip;
 		part.IntersectWith(&layer->shadow);
 		if (part.CountRects() > 0)
 			_DrawShadow(target, window, part, shadowColumns);
@@ -691,8 +806,20 @@ Compositor::_DrawBand(const BRect& band, std::vector<uint8>& shadowColumns)
 
 		part = clip;
 		part.IntersectWith(&layer->edge);
-		if (part.CountRects() > 0)
-			_BlendEdges(target, window, part, layer->alpha);
+		if (part.CountRects() > 0) {
+			_BlendEdges(target, window, part,
+				layer->tinted.CountRects() > 0
+					? layer->tintAlpha : layer->alpha);
+		}
+
+		part = clip;
+		part.IntersectWith(&layer->tinted);
+		if (part.CountRects() > 0) {
+			if (layer->tintAlpha == 255)
+				_Copy(target, window, part);
+			else
+				_Blend(target, window, part, layer->tintAlpha);
+		}
 
 		part = clip;
 		part.IntersectWith(&layer->opaque);
@@ -799,6 +926,343 @@ Compositor::SceneChanged()
 		fMoved.Include(&moved);
 	}
 	Composite(damage);
+}
+
+
+void
+Compositor::SetGlass(uint8 glass, uint8 opacity)
+{
+	BAutolock _(fLock);
+	fGlass = glass;
+	fGlassOpacity = min_c(opacity, 100);
+}
+
+
+/*!	Finds out which parts of \a window are glass, and which of them are
+	turned to glass by the setting rather than by the window's own alpha.
+*/
+void
+Compositor::_GetGlass(Window* window, BRegion& glass, BRegion& tinted) const
+{
+	glass.MakeEmpty();
+	tinted.MakeEmpty();
+	if (fGlass == 0)
+		return;
+
+	// What the setting turns to glass is laid over the blur, which it would
+	// hide when fully opaque.
+	if (fGlassOpacity < 100) {
+		tinted = window->GlassBorderRegion();
+		if (fGlass == 2 && !window->IsTransparent())
+			tinted.Include(&window->GlassContentRegion());
+	}
+	glass = tinted;
+
+	// A window that draws with alpha decides itself what is opaque.
+	if (fGlass == 2 && window->IsTransparent())
+		glass.Include(&window->GlassContentRegion());
+}
+
+
+static void
+extend_region(BRegion& region, int32 by)
+{
+	BRegion extended;
+	int32 count = region.CountRects();
+	for (int32 i = 0; i < count; i++) {
+		BRect rect = region.RectAt(i);
+		rect.InsetBy(-by, -by);
+		extended.Include(rect);
+	}
+	region = extended;
+}
+
+
+static BRect
+extend_frame(const BRect& frame, int32 by)
+{
+	BRect extended(frame);
+	extended.InsetBy(-by, -by);
+	return extended;
+}
+
+
+/*!	Finds out what has to be drawn again for \a damage when there is glass.
+
+	A pixel of glass changes when anything behind it changes within the reach
+	of the blur: \a changed is the damage and those pixels. Going from the
+	back to the front, the glass of one window can change that of another one
+	in front of it, but not its own.
+
+	To draw a pixel of glass, everything within that reach has to be drawn as
+	well, up to the window it belongs to, and with it the glass behind that
+	is there: \a glassReach is what is around the glass to be drawn, and
+	\a drawn is \a changed and that. What is only in \a drawn doesn't change,
+	and is put back as it was after it has been drawn.
+
+	Glass that is hidden doesn't count, unless glass in front of it blurs it.
+	Only the windows that are close enough to the damage for that to matter
+	are looked at closely.
+*/
+void
+Compositor::_GetGlassDamage(const BRegion& damage, BRegion& changed,
+	BRegion& drawn, BRegion& glassReach)
+{
+	changed = damage;
+	drawn = damage;
+	glassReach.MakeEmpty();
+	fGlassWindows.clear();
+	if (fGlass == 0 || damage.CountRects() == 0)
+		return;
+
+	// The windows that can have glass, from the front to the back
+	WindowList& windows = fDesktop->CurrentWindows();
+	int32 workspace = fDesktop->CurrentWorkspace();
+	for (Window* window = windows.LastWindow(); window != NULL;
+			window = window->PreviousWindow(workspace)) {
+		if (window->IsHidden() || !window->IsBufferReady()
+			|| window->TopLayerStackWindow() != window) {
+			continue;
+		}
+
+		// A wobbling window has no glass, and hides nothing where its
+		// outline is. A restored window isn't drawn until it pours out of
+		// the point.
+		const Wobble* wobble = _WobbleFor(window);
+		if (wobble != NULL && ((wobble->ready && !wobble->flat)
+				|| (wobble->isLamp && !wobble->ready))) {
+			continue;
+		}
+
+		fGlassWindows.push_back(GlassWindow());
+		GlassWindow& entry = fGlassWindows.back();
+		entry.window = window;
+		entry.bounds = window->Shape().Bounds();
+		entry.nearby = false;
+	}
+
+	// Which of them are nearby, by their frames: from the back to the front,
+	// what changes can reach as far as the windows in front of it, and from
+	// the front to the back, what is drawn for that as far as those behind.
+	BRect reach = extend_frame(damage.Frame(), kBlurReach);
+	for (size_t i = fGlassWindows.size(); i-- > 0;) {
+		const BRect& bounds = fGlassWindows[i].bounds;
+		if (bounds.Intersects(reach))
+			reach = reach | extend_frame(bounds & reach, kBlurReach);
+	}
+	for (size_t i = 0; i < fGlassWindows.size(); i++) {
+		GlassWindow& entry = fGlassWindows[i];
+		if (!entry.bounds.Intersects(reach))
+			continue;
+
+		entry.nearby = true;
+		reach = reach | extend_frame(entry.bounds & reach, kBlurReach);
+	}
+
+	// From the front to the back, the glass that matters: hidden glass only
+	// where glass in between blurs it.
+	BRegion hidden;
+	bool hasGlass = false;
+	for (size_t i = 0; i < fGlassWindows.size(); i++) {
+		GlassWindow& entry = fGlassWindows[i];
+		if (!entry.nearby)
+			continue;
+
+		Window* window = entry.window;
+		_GetGlass(window, entry.glass, entry.tinted);
+		entry.glass.IntersectWith(&window->CompositeRegion());
+		entry.visible = entry.glass;
+		entry.visible.Exclude(&hidden);
+
+		if (window->CompositeAlpha() == 255) {
+			BRegion opaque(window->Shape().OpaqueRegion());
+			if (window->IsTransparent())
+				opaque.Exclude(&window->TransparentRegion());
+			opaque.Exclude(&entry.tinted);
+			hidden.Include(&opaque);
+		}
+		if (entry.visible.CountRects() > 0) {
+			BRegion around(entry.visible);
+			extend_region(around, kBlurReach);
+			hidden.Exclude(&around);
+			hasGlass = true;
+		}
+	}
+	if (!hasGlass)
+		return;
+
+	for (size_t i = fGlassWindows.size(); i-- > 0;) {
+		const GlassWindow& entry = fGlassWindows[i];
+		if (entry.visible.CountRects() == 0)
+			continue;
+
+		BRegion part(changed);
+		extend_region(part, kBlurReach);
+		part.IntersectWith(&entry.visible);
+		changed.Include(&part);
+	}
+
+	// From the front to the back, so that what is drawn of the glass of one
+	// window to be blurred by another one is drawn right as well.
+	drawn = changed;
+	for (size_t i = 0; i < fGlassWindows.size(); i++) {
+		BRegion around(drawn);
+		around.IntersectWith(&fGlassWindows[i].visible);
+		if (around.CountRects() == 0)
+			continue;
+		extend_region(around, kBlurReach);
+		drawn.Include(&around);
+		glassReach.Include(&around);
+	}
+}
+
+
+/*!	The glass of \a window, as found by _GetGlassDamage(), if it is close
+	enough to the damage to matter. The windows are looked up from the front
+	to the back, from \a index on.
+*/
+const Compositor::GlassWindow*
+Compositor::_GlassFor(const Window* window, size_t& index) const
+{
+	for (size_t i = index; i < fGlassWindows.size(); i++) {
+		if (fGlassWindows[i].window != window)
+			continue;
+
+		index = i + 1;
+		return fGlassWindows[i].nearby ? &fGlassWindows[i] : NULL;
+	}
+	return NULL;
+}
+
+
+void
+Compositor::_SavePixels(RenderingBuffer* target, const BRegion& region,
+	std::vector<uint32>& pixels)
+{
+	size_t total = 0;
+	int32 count = region.CountRects();
+	for (int32 i = 0; i < count; i++) {
+		clipping_rect rect = region.RectAtInt(i);
+		total += (size_t)(rect.right - rect.left + 1)
+			* (rect.bottom - rect.top + 1);
+	}
+	pixels.resize(total);
+
+	uint8* bits = (uint8*)target->Bits();
+	uint32 bytesPerRow = target->BytesPerRow();
+	uint32* saved = total > 0 ? &pixels[0] : NULL;
+	for (int32 i = 0; i < count; i++) {
+		clipping_rect rect = region.RectAtInt(i);
+		int32 width = rect.right - rect.left + 1;
+		for (int32 y = rect.top; y <= rect.bottom; y++) {
+			memcpy(saved, bits + y * bytesPerRow + rect.left * 4,
+				(size_t)width * 4);
+			saved += width;
+		}
+	}
+}
+
+
+//!	Puts back what _SavePixels() kept of the same \a region.
+void
+Compositor::_RestorePixels(RenderingBuffer* target, const BRegion& region,
+	const std::vector<uint32>& pixels)
+{
+	uint8* bits = (uint8*)target->Bits();
+	uint32 bytesPerRow = target->BytesPerRow();
+	const uint32* saved = pixels.empty() ? NULL : &pixels[0];
+	int32 count = region.CountRects();
+	for (int32 i = 0; i < count; i++) {
+		clipping_rect rect = region.RectAtInt(i);
+		int32 width = rect.right - rect.left + 1;
+		for (int32 y = rect.top; y <= rect.bottom; y++) {
+			memcpy(bits + y * bytesPerRow + rect.left * 4, saved,
+				(size_t)width * 4);
+			saved += width;
+		}
+	}
+}
+
+
+/*!	Blurs what has been drawn in \a region. What is drawn around it, within
+	the reach of the blur, is taken in as well, but left as it is.
+*/
+void
+Compositor::_Blur(RenderingBuffer* target, const BRegion& region)
+{
+	int32 count = region.CountRects();
+	fBlurRects.resize(count);
+	for (int32 i = 0; i < count; i++)
+		fBlurRects[i] = region.RectAtInt(i);
+	if (count == 0)
+		return;
+
+	fGlassBlur.Blur((uint8*)target->Bits(), target->BytesPerRow(),
+		target->Width(), target->Height(), &fBlurRects[0], count);
+}
+
+
+//!	How much of the pixel at \a x, \a y the corners of \a shape cover.
+static uint8
+edge_coverage(const WindowShape& shape, int32 x, int32 y)
+{
+	const std::vector<WindowShape::Corner>& corners = shape.Corners();
+	for (size_t c = 0; c < corners.size(); c++) {
+		const WindowShape::Corner& corner = corners[c];
+		if (x < corner.frame.left || x > corner.frame.right
+			|| y < corner.frame.top || y > corner.frame.bottom) {
+			continue;
+		}
+
+		const uint8* coverage = WindowShape::CoverageFor(corner.radius);
+		if (coverage == NULL)
+			return 255;
+
+		int32 row = y - (int32)corner.frame.top;
+		if (corner.kind == WindowShape::LEFT_BOTTOM
+			|| corner.kind == WindowShape::RIGHT_BOTTOM) {
+			row = corner.radius - 1 - row;
+		}
+		int32 column = x - (int32)corner.frame.left;
+		if (corner.kind == WindowShape::RIGHT_TOP
+			|| corner.kind == WindowShape::RIGHT_BOTTOM) {
+			column = corner.radius - 1 - column;
+		}
+		return coverage[row * corner.radius + column];
+	}
+	return 255;
+}
+
+
+/*!	Goes from what is behind a window's corners as it is, \a sharp, as kept
+	by _SavePixels() for the same \a region, to its blur, by how much of each
+	pixel the corners cover.
+*/
+void
+Compositor::_MixEdges(RenderingBuffer* target, Window* window,
+	const BRegion& region, const std::vector<uint32>& sharp)
+{
+	const WindowShape& shape = window->Shape();
+	uint8* bits = (uint8*)target->Bits();
+	uint32 bytesPerRow = target->BytesPerRow();
+	const uint8* saved = (const uint8*)&sharp[0];
+
+	int32 count = region.CountRects();
+	for (int32 i = 0; i < count; i++) {
+		clipping_rect rect = region.RectAtInt(i);
+		for (int32 y = rect.top; y <= rect.bottom; y++) {
+			uint8* dst = bits + y * bytesPerRow + rect.left * 4;
+			for (int32 x = rect.left; x <= rect.right; x++) {
+				uint32 cover = edge_coverage(shape, x, y);
+				uint32 inverse = 255 - cover;
+				dst[0] = (dst[0] * cover + saved[0] * inverse + 127) / 255;
+				dst[1] = (dst[1] * cover + saved[1] * inverse + 127) / 255;
+				dst[2] = (dst[2] * cover + saved[2] * inverse + 127) / 255;
+				saved += 4;
+				dst += 4;
+			}
+		}
+	}
 }
 
 
@@ -1184,6 +1648,28 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 // #pragma mark - wobbling windows
 
 
+/*!	Adds a wobble for \a window, not yet started. The wobble lock must be
+	held.
+*/
+Compositor::Wobble*
+Compositor::_NewWobble(Window* window)
+{
+	Wobble* wobble = new(std::nothrow) Wobble;
+	if (wobble == NULL)
+		return NULL;
+
+	wobble->window = window;
+	wobble->ready = false;
+	wobble->isLamp = false;
+	wobble->zooming = false;
+	wobble->grabPending = false;
+	wobble->released = false;
+	wobble->flat = false;
+	fWobbles.push_back(wobble);
+	return wobble;
+}
+
+
 void
 Compositor::StartWobble(Window* window, BPoint grab, uint8 wobbliness)
 {
@@ -1191,16 +1677,12 @@ Compositor::StartWobble(Window* window, BPoint grab, uint8 wobbliness)
 		BAutolock _(fWobbleLock);
 
 		Wobble* wobble = _WobbleFor(window);
-		if (wobble == NULL) {
-			wobble = new(std::nothrow) Wobble;
-			if (wobble == NULL)
-				return;
-
-			wobble->window = window;
-			wobble->ready = false;
-			wobble->zooming = false;
-			fWobbles.push_back(wobble);
-		}
+		if (wobble != NULL && wobble->isLamp)
+			return;
+		if (wobble == NULL)
+			wobble = _NewWobble(window);
+		if (wobble == NULL)
+			return;
 
 		wobble->grab = grab;
 		wobble->wobbliness = wobbliness;
@@ -1222,19 +1704,15 @@ Compositor::StartZoomWobble(Window* window, uint8 wobbliness)
 		if (_WobbleFor(window) != NULL)
 			return;
 
-		Wobble* wobble = new(std::nothrow) Wobble;
+		Wobble* wobble = _NewWobble(window);
 		if (wobble == NULL)
 			return;
 
-		wobble->window = window;
-		wobble->ready = false;
-		wobble->grabPending = false;
 		wobble->released = true;
 		wobble->wobbliness = wobbliness;
 		wobble->zooming = true;
 		wobble->zoomFrom = window->Shape().Bounds();
 		wobble->zoomDeadline = system_time() + kZoomTimeout;
-		fWobbles.push_back(wobble);
 	}
 
 	_ScheduleFrame();
@@ -1249,6 +1727,92 @@ Compositor::ReleaseWobble(Window* window)
 	Wobble* wobble = _WobbleFor(window);
 	if (wobble != NULL)
 		wobble->released = true;
+}
+
+
+/*!	The window is about to be hidden as it is minimized: it pours into the
+	point instead of vanishing. Its buffer is copied now, as it goes away when
+	it is hidden. All windows must be locked.
+*/
+void
+Compositor::StartMinimizeLamp(Window* window, BPoint point)
+{
+	if (window->IsHidden() || !window->IsBufferReady())
+		return;
+
+	const WindowBuffer& buffer = window->BufferInterface()->Buffer();
+	if (buffer.InitCheck() != B_OK)
+		return;
+
+	{
+		BAutolock _(fWobbleLock);
+
+		// What it was doing before is over: what it last drew has to go.
+		Wobble* wobble = _WobbleFor(window);
+		if (wobble != NULL && wobble->ready)
+			Composite(wobble->area);
+		if (wobble == NULL)
+			wobble = _NewWobble(window);
+		if (wobble == NULL)
+			return;
+
+		wobble->isLamp = true;
+		wobble->zooming = false;
+		wobble->grabPending = false;
+		wobble->released = false;
+		_InitWobbleMasks(wobble);
+
+		const BRect bufferFrame = buffer.Frame();
+		const uint32 rowBytes = (uint32)wobble->bufferWidth * 4;
+		wobble->snapshotBytesPerRow = rowBytes;
+		wobble->snapshot.resize((size_t)rowBytes * wobble->bufferHeight);
+		const uint8* source = buffer.PixelAt((int32)bufferFrame.left,
+			(int32)bufferFrame.top);
+		for (int32 y = 0; y < wobble->bufferHeight; y++) {
+			memcpy(&wobble->snapshot[(size_t)y * rowBytes],
+				source + (size_t)y * buffer.BytesPerRow(), rowBytes);
+		}
+
+		wobble->lamp.SetTo(window->Shape().Bounds(), point, true,
+			system_time());
+		wobble->flat = false;
+		_UpdateWobbleArea(wobble);
+		wobble->ready = true;
+	}
+
+	_ScheduleFrame();
+}
+
+
+/*!	The window has been shown again after it was minimized: once it has
+	drawn itself, it pours out of the point.
+*/
+void
+Compositor::StartRestoreLamp(Window* window, BPoint point)
+{
+	{
+		BAutolock _(fWobbleLock);
+
+		// What it was doing before is over: what it last drew has to go.
+		Wobble* wobble = _WobbleFor(window);
+		if (wobble != NULL && wobble->ready)
+			Composite(wobble->area);
+		if (wobble == NULL)
+			wobble = _NewWobble(window);
+		if (wobble == NULL)
+			return;
+
+		wobble->ready = false;
+		wobble->isLamp = true;
+		wobble->zooming = false;
+		wobble->grabPending = false;
+		wobble->released = false;
+		wobble->snapshot.clear();
+		wobble->lampPoint = point;
+		wobble->lampDeadline = system_time() + kRestoreTimeout;
+	}
+
+	_ScheduleFrame();
 }
 
 
@@ -1297,6 +1861,16 @@ Compositor::_StepWobbles()
 
 	for (size_t i = 0; i < fWobbles.size();) {
 		Wobble* wobble = fWobbles[i];
+
+		if (wobble->isLamp) {
+			if (_StepLamp(wobble, now, damage))
+				i++;
+			else {
+				delete wobble;
+				fWobbles.erase(fWobbles.begin() + i);
+			}
+			continue;
+		}
 
 		Window* window = windows.FirstWindow();
 		while (window != NULL && window != wobble->window)
@@ -1376,6 +1950,50 @@ Compositor::_StepWobbles()
 }
 
 
+/*!	Moves a window that pours into or out of a point on, and notes what has
+	to be drawn again. Returns false once it is over. The wobble lock must be
+	held.
+*/
+bool
+Compositor::_StepLamp(Wobble* wobble, bigtime_t now, BRegion& damage)
+{
+	Window* window = wobble->window;
+	const bool minimizing = !wobble->snapshot.empty();
+
+	if (!wobble->ready) {
+		// A restored window pours out once it has been shown, and has drawn
+		// itself.
+		if (now >= wobble->lampDeadline)
+			return false;
+		if (window->IsHidden() || !window->IsBufferReady())
+			return true;
+		_InitWobble(wobble);
+		damage.Include(&wobble->area);
+		return true;
+	}
+
+	// Shown again while it poured into the point, or hidden again while it
+	// poured out of it
+	if (window->IsHidden() != minimizing) {
+		damage.Include(&wobble->area);
+		damage.Include(wobble->lamp.Frame());
+		return false;
+	}
+
+	damage.Include(&wobble->area);
+	if (!wobble->lamp.Step(now)) {
+		// From now on, a restored window is drawn as it is.
+		if (!minimizing)
+			damage.Include(wobble->lamp.Frame());
+		return false;
+	}
+
+	_UpdateWobbleArea(wobble);
+	damage.Include(&wobble->area);
+	return true;
+}
+
+
 Compositor::Wobble*
 Compositor::_WobbleFor(const Window* window) const
 {
@@ -1396,7 +2014,10 @@ Compositor::_InitWobble(Wobble* wobble)
 	const BRect frame = window->Shape().Bounds();
 	_InitWobbleMasks(wobble);
 
-	if (wobble->zooming) {
+	if (wobble->isLamp) {
+		// It pours out of the point it was restored from.
+		wobble->lamp.SetTo(frame, wobble->lampPoint, false, system_time());
+	} else if (wobble->zooming) {
 		// It starts out where it was before, and is pulled into its new
 		// frame.
 		wobble->model.SetTo(wobble->zoomFrom, wobble->zoomFrom.LeftTop(),
@@ -1416,8 +2037,9 @@ Compositor::_InitWobble(Wobble* wobble)
 
 /*!	The corners of the cells a wobbling window is drawn with, on the screen.
 */
+template<typename Model>
 static void
-wobble_mesh(const WindowWobble& model, int32 width, int32 height,
+wobble_mesh(const Model& model, int32 width, int32 height,
 	BPoint* points, int32& columns, int32& rows)
 {
 	columns = max_c(4, min_c(kMaxWobbleCells, width / kWobbleCell));
@@ -1428,6 +2050,23 @@ wobble_mesh(const WindowWobble& model, int32 width, int32 height,
 			points[row * (columns + 1) + column] = model.PointAt(
 				(float)column / columns, (float)row / rows);
 		}
+	}
+}
+
+
+/*!	The corners of the cells \a wobble is drawn with now, along its springs
+	or its funnel.
+*/
+void
+Compositor::_WobbleMesh(const Wobble* wobble, BPoint* points, int32& columns,
+	int32& rows) const
+{
+	if (wobble->isLamp) {
+		wobble_mesh(wobble->lamp, wobble->width, wobble->height, points,
+			columns, rows);
+	} else {
+		wobble_mesh(wobble->model, wobble->width, wobble->height, points,
+			columns, rows);
 	}
 }
 
@@ -1449,8 +2088,7 @@ Compositor::_UpdateWobbleArea(Wobble* wobble)
 
 	BPoint points[(kMaxWobbleCells + 1) * (kMaxWobbleCells + 1)];
 	int32 columns, rows;
-	wobble_mesh(wobble->model, wobble->width, wobble->height, points, columns,
-		rows);
+	_WobbleMesh(wobble, points, columns, rows);
 
 	const int32 blockColumns = (columns + 7) / 8;
 	const int32 blockRows = (rows + 7) / 8;
@@ -1648,25 +2286,33 @@ void
 Compositor::_DrawWobble(RenderingBuffer* target, Window* window,
 	const Wobble* wobble, const BRegion& region, uint8 alpha)
 {
-	const WindowBuffer& buffer = window->BufferInterface()->Buffer();
-	if (buffer.InitCheck() != B_OK)
-		return;
+	const uint8* pixels = NULL;
+	uint32 bytesPerRow = 0;
+	if (!wobble->snapshot.empty()) {
+		// A minimized window, which has no buffer anymore
+		pixels = &wobble->snapshot[0];
+		bytesPerRow = wobble->snapshotBytesPerRow;
+	} else {
+		const WindowBuffer& buffer = window->BufferInterface()->Buffer();
+		if (buffer.InitCheck() != B_OK)
+			return;
 
-	// The window has changed size, and the springs stop in the next frame.
-	BRect bufferFrame = buffer.Frame();
-	if (bufferFrame.IntegerWidth() + 1 != wobble->bufferWidth
-		|| bufferFrame.IntegerHeight() + 1 != wobble->bufferHeight) {
-		return;
+		// The window has changed size, and the springs stop in the next
+		// frame.
+		BRect bufferFrame = buffer.Frame();
+		if (bufferFrame.IntegerWidth() + 1 != wobble->bufferWidth
+			|| bufferFrame.IntegerHeight() + 1 != wobble->bufferHeight) {
+			return;
+		}
+
+		pixels = buffer.PixelAt((int32)bufferFrame.left,
+			(int32)bufferFrame.top);
+		bytesPerRow = buffer.BytesPerRow();
 	}
-
-	const uint8* pixels = buffer.PixelAt((int32)bufferFrame.left,
-		(int32)bufferFrame.top);
-	const uint32 bytesPerRow = buffer.BytesPerRow();
 
 	BPoint points[(kMaxWobbleCells + 1) * (kMaxWobbleCells + 1)];
 	int32 columns, rows;
-	wobble_mesh(wobble->model, wobble->width, wobble->height, points, columns,
-		rows);
+	_WobbleMesh(wobble, points, columns, rows);
 
 	int32 count = region.CountRects();
 	for (int32 i = 0; i < count; i++) {

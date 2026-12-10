@@ -31,6 +31,7 @@ static const int32 kMsgRoundedCorners = 'cmpr';
 static const int32 kMsgDragTransparency = 'cmpt';
 static const int32 kMsgWobbly = 'cmpo';
 static const int32 kMsgWobbliness = 'cmpl';
+static const int32 kMsgLamp = 'cmpm';
 
 // What app_server uses until it is told otherwise
 static const bool kDefaultComposited = false;
@@ -39,6 +40,7 @@ static const bool kDefaultRoundedCorners = true;
 static const bool kDefaultDragTransparency = false;
 static const bool kDefaultWobbly = false;
 static const int32 kDefaultWobbliness = 50;
+static const bool kDefaultLamp = false;
 
 
 CompositorSettingsView::CompositorSettingsView(const char* name)
@@ -53,6 +55,7 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 		kDefaultDragTransparency);
 	fSavedWobbly = _Get(AS_GET_COMPOSITED_WOBBLY_WINDOWS, kDefaultWobbly);
 	fSavedWobbliness = _GetWobbliness();
+	fSavedLamp = _Get(AS_GET_COMPOSITED_LAMP_EFFECT, kDefaultLamp);
 
 	fCompositedCheckBox = new BCheckBox("composited",
 		B_TRANSLATE("Compositor (after a restart)"),
@@ -74,12 +77,16 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 		B_TRANSLATE("More"));
 	fWobblinessSlider->SetHashMarks(B_HASH_MARKS_BOTTOM);
 	fWobblinessSlider->SetHashMarkCount(5);
+	fLampCheckBox = new BCheckBox("lamp",
+		B_TRANSLATE("Lava lamp effect when minimizing"),
+		new BMessage(kMsgLamp));
 
 	fShadowsCheckBox->SetValue(fSavedShadows);
 	fRoundedCornersCheckBox->SetValue(fSavedRoundedCorners);
 	fDragTransparencyCheckBox->SetValue(fSavedDragTransparency);
 	fWobblyCheckBox->SetValue(fSavedWobbly);
 	fWobblinessSlider->SetValue(fSavedWobbliness);
+	fLampCheckBox->SetValue(fSavedLamp);
 	_SetComposited(fSavedComposited);
 
 	BLayoutBuilder::Group<>(this, B_VERTICAL, B_USE_DEFAULT_SPACING)
@@ -93,6 +100,7 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 				.Add(fWobblinessSlider)
 				.SetInsets(B_USE_WINDOW_SPACING, 0, 0, 0)
 				.End()
+			.Add(fLampCheckBox)
 			.SetInsets(B_USE_WINDOW_SPACING, 0, 0, 0)
 			.End()
 		.AddGlue()
@@ -116,6 +124,7 @@ CompositorSettingsView::AttachedToWindow()
 	fDragTransparencyCheckBox->SetTarget(this);
 	fWobblyCheckBox->SetTarget(this);
 	fWobblinessSlider->SetTarget(this);
+	fLampCheckBox->SetTarget(this);
 }
 
 
@@ -161,6 +170,12 @@ CompositorSettingsView::MessageReceived(BMessage* message)
 			Window()->PostMessage(kMsgUpdate);
 			break;
 
+		case kMsgLamp:
+			_Set(AS_SET_COMPOSITED_LAMP_EFFECT,
+				fLampCheckBox->Value() == B_CONTROL_ON);
+			Window()->PostMessage(kMsgUpdate);
+			break;
+
 		default:
 			BView::MessageReceived(message);
 			break;
@@ -179,7 +194,8 @@ CompositorSettingsView::IsDefaultable()
 		|| (fDragTransparencyCheckBox->Value() == B_CONTROL_ON)
 			!= kDefaultDragTransparency
 		|| (fWobblyCheckBox->Value() == B_CONTROL_ON) != kDefaultWobbly
-		|| fWobblinessSlider->Value() != kDefaultWobbliness;
+		|| fWobblinessSlider->Value() != kDefaultWobbliness
+		|| (fLampCheckBox->Value() == B_CONTROL_ON) != kDefaultLamp;
 }
 
 
@@ -197,6 +213,7 @@ CompositorSettingsView::SetDefaults()
 		kDefaultWobbly);
 	_SetWobbliness(kDefaultWobbliness);
 	_UpdateWobbliness();
+	_SetOption(fLampCheckBox, AS_SET_COMPOSITED_LAMP_EFFECT, kDefaultLamp);
 }
 
 
@@ -210,7 +227,8 @@ CompositorSettingsView::IsRevertable()
 		|| (fDragTransparencyCheckBox->Value() == B_CONTROL_ON)
 			!= fSavedDragTransparency
 		|| (fWobblyCheckBox->Value() == B_CONTROL_ON) != fSavedWobbly
-		|| fWobblinessSlider->Value() != fSavedWobbliness;
+		|| fWobblinessSlider->Value() != fSavedWobbliness
+		|| (fLampCheckBox->Value() == B_CONTROL_ON) != fSavedLamp;
 }
 
 
@@ -231,6 +249,7 @@ CompositorSettingsView::Revert()
 		fSavedWobbly);
 	_SetWobbliness(fSavedWobbliness);
 	_UpdateWobbliness();
+	_SetOption(fLampCheckBox, AS_SET_COMPOSITED_LAMP_EFFECT, fSavedLamp);
 }
 
 
@@ -259,6 +278,7 @@ CompositorSettingsView::_SetComposited(bool composited)
 	fRoundedCornersCheckBox->SetEnabled(composited);
 	fDragTransparencyCheckBox->SetEnabled(composited);
 	fWobblyCheckBox->SetEnabled(composited);
+	fLampCheckBox->SetEnabled(composited);
 	_UpdateWobbliness();
 }
 

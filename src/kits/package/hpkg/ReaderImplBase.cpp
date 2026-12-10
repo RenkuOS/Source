@@ -88,6 +88,13 @@ ReaderImplBase::AttributeHandlerContext::ErrorOccurred()
 // #pragma mark - AttributeHandler
 
 
+ReaderImplBase::AttributeHandler::AttributeHandler()
+	:
+	fDeleting(false)
+{
+}
+
+
 ReaderImplBase::AttributeHandler::~AttributeHandler()
 {
 }
@@ -123,10 +130,7 @@ ReaderImplBase::AttributeHandler::NotifyDone(
 void*
 ReaderImplBase::AttributeHandler::operator new(size_t size, AttributeHandlerContext* context)
 {
-	AttributeHandler* handler = (AttributeHandler*)context->handlersAllocator.Allocate(size);
-	if (handler != NULL)
-		handler->fDeleting = false;
-	return handler;
+	return context->handlersAllocator.Allocate(size);
 }
 
 
@@ -1344,6 +1348,12 @@ ReaderImplBase::ReadUnsignedLEB128(uint64& _value)
 		if ((byte & 0x80) == 0)
 			break;
 		shift += 7;
+		if (shift > 63) {
+			// the value doesn't fit into 64 bits
+			fErrorOutput->PrintError("Error: Invalid LEB128 value: too "
+				"many bytes\n");
+			return B_BAD_DATA;
+		}
 	}
 
 	_value = result;

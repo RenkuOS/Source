@@ -134,12 +134,9 @@ fd_set_close_on_fork(struct io_context* context, int fd, bool closeFD)
 }
 
 
-/*!	Searches a free slot in the FD table of the provided I/O context, and
-	inserts the specified descriptor into it.
-*/
-int
-new_fd_etc(struct io_context* context, struct file_descriptor* descriptor,
-	int firstIndex)
+static int
+insert_fd(struct io_context* context, struct file_descriptor* descriptor,
+	int firstIndex, bool duplicate)
 {
 	int fd = -1;
 	uint32 i;
@@ -158,13 +155,49 @@ new_fd_etc(struct io_context* context, struct file_descriptor* descriptor,
 	if (fd < 0)
 		return B_NO_MORE_FDS;
 
+	if (duplicate) {
+		// The descriptor was looked up without holding the lock of its
+		// slot, so it may have been closed since: its close hook has run
+		// once its open count dropped to 0, and it must not be opened again.
+		int32 openCount;
+		do {
+			openCount = atomic_get(&descriptor->open_count);
+			if (openCount <= 0)
+				return B_FILE_ERROR;
+		} while (atomic_test_and_set(&descriptor->open_count, openCount + 1,
+			openCount) != openCount);
+	} else
+		atomic_add(&descriptor->open_count, 1);
+
 	TFD(NewFD(context, fd, descriptor));
 
 	context->fds[fd] = descriptor;
 	context->num_used_fds++;
-	atomic_add(&descriptor->open_count, 1);
 
 	return fd;
+}
+
+
+/*!	Searches a free slot in the FD table of the provided I/O context, and
+	inserts the specified descriptor into it.
+*/
+int
+new_fd_etc(struct io_context* context, struct file_descriptor* descriptor,
+	int firstIndex)
+{
+	return insert_fd(context, descriptor, firstIndex, false);
+}
+
+
+/*!	Like new_fd_etc(), for an open descriptor that is to be duplicated
+	(dup(), fcntl(F_DUPFD)): fails with \c B_FILE_ERROR if the descriptor has
+	been closed since it was looked up.
+*/
+int
+dup_fd_etc(struct io_context* context, struct file_descriptor* descriptor,
+	int firstIndex)
+{
+	return insert_fd(context, descriptor, firstIndex, true);
 }
 
 
@@ -375,7 +408,7 @@ dup_fd(int fd, bool kernel)
 		return B_FILE_ERROR;
 
 	// now put the fd in place
-	status = new_fd(context, descriptor);
+	status = dup_fd_etc(context, descriptor, 0);
 	if (status < 0) {
 		put_fd(descriptor);
 	} else {
@@ -481,7 +514,7 @@ dup_foreign_fd(team_id fromTeam, int fd, bool kernel)
 	FileDescriptorPutter descriptorPutter(descriptor);
 
 	// create a new FD in the target I/O context
-	int result = new_fd(get_current_io_context(kernel), descriptor);
+	int result = dup_fd_etc(get_current_io_context(kernel), descriptor, 0);
 	if (result >= 0) {
 		// the descriptor reference belongs to the slot, now
 		descriptorPutter.Detach();

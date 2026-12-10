@@ -41,23 +41,32 @@ BShapeIterator::Iterate(BShape* shape)
 {
 	shape_data* data = (shape_data*)shape->fPrivateData;
 	BPoint* points = data->ptList;
+	// the data may come from an archive or another team: do not read past
+	// the points
+	const BPoint* pointsEnd = points + max_c(data->ptCount, 0);
 
 	for (int32 i = 0; i < data->opCount; i++) {
 		int32 op = data->opList[i] & 0xFF000000;
 
 		if ((op & OP_MOVETO) != 0) {
+			if (pointsEnd - points < 1)
+				return B_BAD_DATA;
 			IterateMoveTo(points);
 			points++;
 		}
 
 		if ((op & OP_LINETO) != 0) {
 			int32 count = data->opList[i] & 0x00FFFFFF;
+			if (pointsEnd - points < count)
+				return B_BAD_DATA;
 			IterateLineTo(count, points);
 			points += count;
 		}
 
 		if ((op & OP_BEZIERTO) != 0) {
 			int32 count = data->opList[i] & 0x00FFFFFF;
+			if (pointsEnd - points < count)
+				return B_BAD_DATA;
 			IterateBezierTo(count / 3, points);
 			points += count;
 		}
@@ -66,6 +75,8 @@ BShapeIterator::Iterate(BShape* shape)
 			|| (op & OP_SMALL_ARC_TO_CW) != 0
 			|| (op & OP_SMALL_ARC_TO_CCW) != 0) {
 			int32 count = data->opList[i] & 0x00FFFFFF;
+			if (pointsEnd - points < count)
+				return B_BAD_DATA;
 			for (int32 i = 0; i < count / 3; i++) {
 				IterateArcTo(points[0].x, points[0].y, points[1].x,
 					op & (OP_LARGE_ARC_TO_CW | OP_LARGE_ARC_TO_CCW),
@@ -73,6 +84,9 @@ BShapeIterator::Iterate(BShape* shape)
 					points[2]);
 				points += 3;
 			}
+			// skip the points that do not make up a whole arc, as the
+			// other ops and Painter do
+			points += count % 3;
 		}
 
 		if ((op & OP_CLOSE) != 0)

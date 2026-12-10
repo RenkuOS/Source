@@ -49,18 +49,31 @@ KPPPConfigurePacket::KPPPConfigurePacket(net_buffer *packet)
 		return;
 			// there are no items (or one corrupted item)
 
+	// The items are read from a copy: the header reader only holds the
+	// header itself when the buffer is not contiguous.
+	uint8 *data = (uint8*)malloc(length);
+	if (data == NULL)
+		return;
+	if (gBufferModule->read(packet, 0, data, length) != B_OK) {
+		free(data);
+		return;
+	}
+
+	const int32 itemsLength = length - 4;
 	int32 position = 0;
 	ppp_configure_item *item;
 
-	while (position < length - 4) {
-		item = (ppp_configure_item*) (header.data + position);
-		if (item->length < 2)
-			return;
+	while (position + 2 <= itemsLength) {
+		item = (ppp_configure_item*) (data + 4 + position);
+		if (item->length < 2 || item->length > itemsLength - position)
+			break;
 				// found a corrupted item
 
 		position += item->length;
 		AddItem(item);
 	}
+
+	free(data);
 }
 
 
@@ -105,6 +118,8 @@ KPPPConfigurePacket::AddItem(const ppp_configure_item *item, int32 index)
 		return false;
 
 	ppp_configure_item *add = (ppp_configure_item*) malloc(item->length);
+	if (add == NULL)
+		return false;
 	memcpy(add, item, item->length);
 
 	bool status;
@@ -193,14 +208,23 @@ KPPPConfigurePacket::ToNetBuffer(uint32 MRU)
 	header->code = Code();
 	header->id = ID();
 
-	uint16 length = 0;
+	// the items and the 4 byte header must fit in the MRU, and in the
+	// buffer allocated above
+	size_t space = MRU < 1492 ? MRU : 1492;
+	if (space < 4) {
+		gBufferModule->free(buffer);
+		return NULL;
+	}
+	space -= 4;
+
+	size_t length = 0;
 	ppp_configure_item *item;
 
 	for (int32 index = 0; index < CountItems(); index++) {
 		item = ItemAt(index);
 
-		// make sure we have enough space left
-		if (MRU - length < item->length) {
+		// make sure we have enough space left (length never exceeds space)
+		if (item->length > space - length) {
 			gBufferModule->free(buffer);
 			return NULL;
 		}
@@ -210,7 +234,7 @@ KPPPConfigurePacket::ToNetBuffer(uint32 MRU)
 	}
 
 	length += 4;
-	header->length = htons(length);
+	header->length = htons((uint16)length);
 
 	status = gBufferModule->trim(buffer, length);
 	if (status < B_OK) {

@@ -304,6 +304,7 @@ PrinterItem::PrinterItem(PrintersWindow* window, const BDirectory& node,
 	_GetStringProperty(PSRV_PRINTER_ATTR_PRT_NAME, fName);
 	_GetStringProperty(PSRV_PRINTER_ATTR_COMMENTS, fComments);
 	_GetStringProperty(PSRV_PRINTER_ATTR_TRANSPORT, fTransport);
+	fTransport = TransportLabel(fTransport);
 	_GetStringProperty(PSRV_PRINTER_ATTR_TRANSPORT_ADDR, fTransportAddress);
 	_GetStringProperty(PSRV_PRINTER_ATTR_DRV_NAME, fDriverName);
 
@@ -518,6 +519,8 @@ PrinterItem::UpdatePendingJobs()
 		"=1{1 pending job}"
 		"other{# pending jobs}}"));
 
+	// Format() appends to the string it is given
+	fPendingJobs.Truncate(0);
 	format.Format(fPendingJobs, pendingJobs);
 }
 
