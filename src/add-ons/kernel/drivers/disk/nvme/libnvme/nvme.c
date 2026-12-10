@@ -259,15 +259,18 @@ int nvme_ctrlr_stat(struct nvme_ctrlr *ctrlr, struct nvme_ctrlr_stat *cstat)
 
 	memset(cstat, 0, sizeof(struct nvme_ctrlr_stat));
 
-	/* Controller serial and model number */
+	/* Controller serial and model number, firmware revision */
 	strncpy(cstat->sn, (char *)ctrlr->cdata.sn,
 		NVME_SERIAL_NUMBER_LENGTH - 1);
 	strncpy(cstat->mn, (char *)ctrlr->cdata.mn,
 		NVME_MODEL_NUMBER_LENGTH - 1);
+	strncpy(cstat->fr, (char *)ctrlr->cdata.fr,
+		NVME_FIRMWARE_REVISION_LENGTH - 1);
 
 	/* Remove heading and trailling spaces */
 	nvme_str_trim(cstat->sn);
 	nvme_str_trim(cstat->mn);
+	nvme_str_trim(cstat->fr);
 
 	/* PCI device info */
 	cstat->vendor_id = pdev->vendor_id;

@@ -26,6 +26,7 @@ public:
 			void				HttpMethodTest();
 			void				HttpRequestTest();
 			void				HttpTimeTest();
+			void				HttpParserFramingTest();
 
 	static	void				AddTests(BTestSuite& suite);
 };
@@ -49,6 +50,7 @@ public:
 			void				StopOnErrorTest();
 			void				RequestCancelTest();
 			void				PostTest();
+			void				MalformedFramingTest();
 
 	static	void				AddTests(BTestSuite& suite);
 

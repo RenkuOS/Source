@@ -161,13 +161,17 @@ send_syslog_message(syslog_context *context, int priority, const char *text,
 	message.priority = priority;
 	strcpy(message.ident, context->ident);
 
-	int length = vsnprintf(message.message, sizeof(buffer)
-		- sizeof(syslog_message), text, args);
-	if (message.message + length - buffer < (int32)sizeof(buffer)) {
-		if (length == 0 || message.message[length - 1] != '\n')
-			message.message[length++] = '\n';
-	} else
-		buffer[length - 1] = '\n';
+	const int maxLength = sizeof(buffer) - sizeof(syslog_message);
+	int length = vsnprintf(message.message, maxLength, text, args);
+	if (length < 0)
+		length = 0;
+	else if (length >= maxLength)
+		length = maxLength - 1;
+
+	// The clamped length always leaves room for one more byte: the newline
+	// may replace the terminating null, which the daemon adds back.
+	if (length == 0 || message.message[length - 1] != '\n')
+		message.message[length++] = '\n';
 
 	status_t status;
 	do {

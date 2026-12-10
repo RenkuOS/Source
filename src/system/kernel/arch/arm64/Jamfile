@@ -3,6 +3,7 @@ SubDir HAIKU_TOP src system kernel arch arm64 ;
 SubDirHdrs $(HAIKU_TOP) src add-ons kernel bus_managers acpi acpica include ;
 SubDirHdrs $(SUBDIR) $(DOTDOT) generic ;
 UsePrivateKernelHeaders ;
+UsePrivateHeaders shared ;
 
 SEARCH_SOURCE += [ FDirName $(SUBDIR) $(DOTDOT) generic ] ;
 SEARCH_SOURCE += [ FDirName $(SUBDIR) $(DOTDOT) arm ] ;
@@ -47,6 +48,7 @@ KernelMergeObject kernel_arch_arm64.o :
 	:
 ;
 
+DEFINES on [ FGristFiles asm_offsets.h ] += $(TARGET_KERNEL_DEFINES) ;
 CreateAsmStructOffsetsHeader asm_offsets.h : asm_offsets.cpp : $(TARGET_KERNEL_ARCH) ;
 
 # syscall headers are generated on the fly, so we need a explicit dependency.

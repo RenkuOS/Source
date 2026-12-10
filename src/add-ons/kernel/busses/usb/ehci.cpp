@@ -763,9 +763,8 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 
 		sitdPhysicalBase += sizeof(sitd_entry);
 		itdPhysicalBase += sizeof(itd_entry);
-		if ((sitdPhysicalBase & 0x10) != 0 || (itdPhysicalBase & 0x10) != 0)
-			panic("physical base for entry %" B_PRId32 " not aligned on 32\n",
-				i);
+		if ((sitdPhysicalBase % 32) != 0 || (itdPhysicalBase % 32) != 0)
+			panic("physical base for entry %" B_PRId32 " not aligned on 32\n", i);
 	}
 
 	// build flat interrupt tree
@@ -1246,9 +1245,14 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 	packetSize /= isochronousData->packet_count;
 	uint16 currentFrame;
 
-	if (packetSize > pipe->MaxPacketSize()) {
-		TRACE_ERROR(
-			"isochronous packetSize is bigger than pipe MaxPacketSize\n");
+	// A high bandwidth endpoint moves up to three packets in a microframe:
+	// that is what one of its iTD transactions may carry.
+	const size_t maxTransactionSize
+		= pipe->MaxPacketSize() * (pipe->MaxBurst() + 1);
+	if (packetSize > maxTransactionSize) {
+		TRACE_ERROR("isochronous packetSize %" B_PRIuSIZE " is bigger than "
+			"the %" B_PRIuSIZE " bytes the pipe moves in a microframe\n",
+			packetSize, maxTransactionSize);
 		return B_BAD_VALUE;
 	}
 
@@ -1276,7 +1280,7 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 				maxLength = length;
 		}
 		usePacketLengths = lengthSum == transfer->DataLength()
-			&& lengthSum > 0 && maxLength <= pipe->MaxPacketSize();
+			&& lengthSum > 0 && maxLength <= maxTransactionSize;
 	}
 
 	status_t result = transfer->InitKernelAccess();
@@ -1491,8 +1495,7 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 			| EHCI_ITD_ADDRESS(pipe->DeviceAddress());
 		itd->buffer_phy[1] |= EHCI_ITD_MAXPACKETSIZE(pipe->MaxPacketSize())
 				| EHCI_ITD_DIR(directionIn);
-		itd->buffer_phy[2]
-			|= EHCI_ITD_MUL((pipe->MaxPacketSize() >> EHCI_ITD_MAXPACKETSIZE_LENGTH) + 1);
+		itd->buffer_phy[2] |= EHCI_ITD_MUL(pipe->MaxBurst() + 1);
 
 		TRACE("isochronous filled itd buffer_phy[0,1,2] 0x%" B_PRIx32 ", 0x%"
 			B_PRIx32 " 0x%" B_PRIx32 "\n",

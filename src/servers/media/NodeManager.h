@@ -69,6 +69,8 @@ public:
 									media_node_id* _nodeID, char* inputName,
 									int32* _inputID);
 			status_t			RescanDefaultNodes();
+			void				DevicePresenceChanged(media_node_id node,
+									bool present);
 
 	// Management of live nodes
 			status_t			RegisterNode(media_addon_id addOnID,

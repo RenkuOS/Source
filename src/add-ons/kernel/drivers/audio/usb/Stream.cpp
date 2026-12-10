@@ -29,6 +29,9 @@ Stream::Stream(Device* device, size_t interface, usb_interface_list* List)
 	fStatus(B_NO_INIT),
 	fStartFailures(0),
 	fConsecutiveErrors(0),
+	fErrorRetries(0),
+	fErrorParkTime(0),
+	fGoodCompletions(0),
 	fErrorParked(0),
 	fUSBConfig(NULL),
 	fArmed(false),
@@ -64,11 +67,19 @@ Stream::Stream(Device* device, size_t interface, usb_interface_list* List)
 	fRequestedFrames(0),
 	fRealTime(0),
 	fFramesPlayed(0),
+	fCompletionSeq(0),
+	fExchangeSeq(0),
+	fWireSlot(0),
+	fClientSlack(1),
 	fLastCompleteTime(0),
 	fGapCount(0),
 	fMaxGap(0),
 	fMediaLateCount(0),
 	fErrorCount(0),
+	fOverflowCount(0),
+	fMaxPending(0),
+	fMirroredRejected(0),
+	fCarryDroppedFrames(0),
 	fStartingFrame(0),
 	fNextStartFrame(0),
 	fFrameChainValid(false),
@@ -121,11 +132,34 @@ Stream::~Stream()
 }
 
 
+/*!	Highest sampling rate an alternate advertises, ignoring rates above the
+	max_rate setting. For a continuous range the list holds its bounds, so the
+	upper bound counts. Returns 0 if no rate is known yet (UAC2 reads its rates
+	from the clock source later).
+*/
+static uint32
+highest_rate(TypeIFormatDescriptor* format)
+{
+	uint32 highest = 0;
+	for (int32 i = 0; i < format->fSampleFrequencies.Count(); i++) {
+		uint32 rate = format->fSampleFrequencies[i];
+		if (gMaxRate != 0 && rate > gMaxRate)
+			continue;
+		if (rate > highest)
+			highest = rate;
+	}
+	return highest;
+}
+
+
 status_t
 Stream::_ChooseAlternate()
 {
-	// lookup alternate with maximal (ch * 100 + resolution)
+	// Look up the alternate with maximal (ch * 100 + resolution). On a tie take
+	// the one with the higher rate: the Logitech C920 offers 16, 24 and 32 kHz
+	// as three alternates of the same width, and the first one sounds dull.
 	uint16 maxChxRes = 0;
+	uint32 maxRate = 0;
 	for (int i = 0; i < fAlternates.Count(); i++) {
 		if (fAlternates[i]->Interface() == 0) {
 			TRACE(INF, "Ignore alternate %d - zero interface description.\n", i);
@@ -209,8 +243,10 @@ Stream::_ChooseAlternate()
 		}
 
 		uint16 chxRes = format->fNumChannels * 100 + format->fBitResolution;
-		if (chxRes > maxChxRes) {
+		uint32 rate = highest_rate(format);
+		if (chxRes > maxChxRes || (chxRes == maxChxRes && rate > maxRate)) {
 			maxChxRes = chxRes;
+			maxRate = rate;
 			fActiveAlternate = i;
 		}
 	}
@@ -380,47 +416,34 @@ Stream::OnRemove()
 void
 Stream::_ReportRunHealth()
 {
-	if (fGapCount == 0 && fMediaLateCount == 0 && fErrorCount == 0)
+	if (fMirroredRejected != 0 || fCarryDroppedFrames != 0) {
+		TRACE(ERR, "pb run summary: %" B_PRIu32 " capture packet sizes too"
+			" far from the playback rate to replay, %" B_PRIu32 " staged"
+			" frames dropped\n", fMirroredRejected, fCarryDroppedFrames);
+	}
+
+	if (fGapCount == 0 && fMediaLateCount == 0 && fErrorCount == 0
+		&& fOverflowCount == 0)
 		return;
 
 	TRACE(ERR, "%s run summary: %" B_PRIu32 " completion gaps (max %"
 		B_PRIdBIGTIME " us), %" B_PRIu32 " media-late requeues, %"
-		B_PRIu32 " transfer errors\n", fIsInput ? "rec" : "pb",
-		fGapCount, fMaxGap, fMediaLateCount, fErrorCount);
+		B_PRIu32 " transfer errors, %" B_PRIu32 " completions with more"
+		" than %" B_PRIu32 " buffers pending (max %" B_PRId32 ")\n",
+		fIsInput ? "rec" : "pb", fGapCount, fMaxGap, fMediaLateCount,
+		fErrorCount, fOverflowCount, fBufferCount, fMaxPending);
 }
 
 
-status_t
-Stream::_SetupBuffers()
+/*!	How packets fall at \a samplingRate on this stream's endpoint: how many
+	the host controller places in one 1 ms frame-list frame, how many make a
+	second (\a divisor), and how many make one whole pattern of packet sizes
+	(\a cadencePeriod).
+*/
+void
+Stream::_PacketGeometry(uint32 samplingRate, uint32* packetsPerFrame,
+	uint32* divisor, uint32* cadencePeriod) const
 {
-	// The geometry that could not be started is about to be replaced, so a
-	// parked stream is unparked here: picking a different rate or format in
-	// Media Preferences is exactly how a user recovers one. That covers both
-	// park reasons -- a start that never succeeded, and a run the transfer-error
-	// cap killed (fErrorParked); the transfers of that dead run are reaped by
-	// the Stop() below before any new endpoint is armed.
-	fStartFailures = 0;
-	atomic_set(&fErrorParked, 0);
-
-	// allocate buffer for worst (maximal size) case
-	TypeIFormatDescriptor* format = static_cast<TypeIFormatDescriptor*>(
-		fAlternates[fActiveAlternate]->Format());
-
-	uint32 samplingRate = fAlternates[fActiveAlternate]->GetSamplingRate();
-
-	// The device streams format->fSubframeSize bytes per sample on the wire.
-	// The media kit has no 3-byte sample type, so for packed 24-bit devices
-	// (subframe 3) it hands us 4-byte samples (B_AUDIO_INT). In that case we
-	// size the mixer-facing buffer for 4-byte samples and convert 4<->3 per
-	// transfer. For 16-bit (subframe 2) and 32-bit / 24-in-32 (subframe 4)
-	// devices the two sizes are equal and nothing changes.
-	fStreamChannels = format->fNumChannels;
-	fNeedsPacking = (format->fSubframeSize == 3);
-	uint8 mediaSubframe = fNeedsPacking ? 4 : format->fSubframeSize;
-	fWireSampleSize = format->fNumChannels * format->fSubframeSize;
-	fMediaSampleSize = format->fNumChannels * mediaSubframe;
-	uint32 sampleSize = fWireSampleSize;	// wire bytes per audio frame
-
 	const bool highSpeed = fDevice->fHighSpeed;
 
 	// The endpoint is serviced once every (1 << fDataInterval) microframes, and
@@ -444,8 +467,178 @@ Stream::_SetupBuffers()
 			serviceShift = 3;
 	}
 	// Packets the controller can place in one 1 ms frame-list frame.
-	const uint32 packetsPerFrame = highSpeed ? (8u >> serviceShift) : 1;
-	const uint32 divisor = highSpeed ? (8000u >> serviceShift) : 1000;
+	*packetsPerFrame = highSpeed ? (8u >> serviceShift) : 1;
+	*divisor = highSpeed ? (8000u >> serviceShift) : 1000;
+
+	// Exact-rate cadence for non-feedback streams: with a fractional frame
+	// count per (micro)frame (44.1kHz full-speed: 44.1; high-speed: 5.5125)
+	// the packet sizes follow the floor-accumulator pattern (full-speed
+	// 44.1kHz: 9x44 + 1x45 per 10ms - byte-identical to what the Windows
+	// driver sends). A flat floor-sized stream is audibly slow and keeps
+	// rate-locking DACs muted entirely. The pattern repeats every
+	// divisor/gcd(rate, divisor) packets; buffers hold whole patterns so
+	// every buffer carries the same (whole) frame count.
+	*cadencePeriod = 1;
+	if (samplingRate % *divisor != 0) {
+		uint32 a = samplingRate, b = *divisor;
+		while (b != 0) {
+			uint32 t = a % b;
+			a = b;
+			b = t;
+		}
+		*cadencePeriod = *divisor / a;
+	}
+}
+
+
+/*!	The packets in each of \a bufferCount high-speed buffers for a request
+	of \a requestFrames frames (0: the default). 0 if no length works; then
+	\a log says why in the syslog.
+*/
+size_t
+Stream::_HighSpeedPackets(uint32 requestFrames, uint32 samplingRate,
+	uint32 packetsPerFrame, uint32 divisor, uint32 cadencePeriod,
+	uint32 bufferCount, bool log) const
+{
+	if (samplingRate == 0 || bufferCount == 0)
+		return 0;
+
+	// A buffer must span whole cadence periods (same whole audio-frame
+	// count per buffer) AND whole frame-list frames (packetsPerFrame
+	// packets per frame): a buffer ending mid-frame leaves the rest of
+	// that frame's microframes empty - a repeating hole in the stream.
+	// Round to the least common multiple of both. At one packet per frame
+	// the frame constraint is vacuous and only the cadence period binds.
+	uint32 packetAlign = cadencePeriod;
+	while (packetAlign % packetsPerFrame != 0)
+		packetAlign += cadencePeriod;
+
+	uint32 frames = requestFrames != 0 ? requestFrames : kSamplesBufferSize;
+	if (frames > kMaxRequestFrames)
+		frames = kMaxRequestFrames;
+	size_t packets = (size_t)frames * divisor / samplingRate;
+	packets -= packets % packetAlign;
+	if (packets < packetAlign)
+		packets = packetAlign;
+	if (packets > kMaxPacketsPerBuffer)
+		packets = kMaxPacketsPerBuffer - kMaxPacketsPerBuffer % packetAlign;
+
+	// Keep the whole in-flight window inside the host controller's
+	// isochronous horizon (see kMaxHighSpeedScheduleFrames): each frame
+	// carries packetsPerFrame packets, so a longer service interval means
+	// fewer, larger packets spanning the same wall-clock window.
+	size_t packetCap = kMaxHighSpeedScheduleFrames * packetsPerFrame
+		/ bufferCount;
+	packetCap -= packetCap % packetAlign;
+	if (packetCap >= packetAlign && packets > packetCap)
+		packets = packetCap;
+
+	// Keep a capture transfer inside the single block the USB stack can
+	// allocate (kMaxIsochronousTransferSize). Capture receives at full
+	// wMaxPacketSize stride, so its transfer is packets * fMaxPacketSize --
+	// NOT packets * packetSize, which is what every other bound here is
+	// reasoning about. A device with a large wMaxPacketSize and a 125 us
+	// service interval blows the limit while carrying very little audio,
+	// and before this cap existed that failed every start forever.
+	// Playback stages its real byte count, so it is left alone.
+	if (fIsInput && fMaxPacketSize > 0) {
+		size_t allocCap = kMaxIsochronousTransferSize / fMaxPacketSize;
+		allocCap -= allocCap % packetAlign;
+		if (allocCap < packetAlign) {
+			// One aligned group of packets already exceeds the limit;
+			// nothing this stream can ask for will ever be satisfied.
+			if (log) {
+				TRACE(ERR, "Capture packet stride %u x %lu exceeds the USB "
+					"stack's %lu-byte transfer limit.\n", fMaxPacketSize,
+					(unsigned long)packetAlign,
+					(unsigned long)kMaxIsochronousTransferSize);
+			}
+			return 0;
+		}
+		if (packets > allocCap)
+			packets = allocCap;
+	}
+
+	if (packets == 0 || packets > kMaxPacketsPerBuffer) {
+		if (log) {
+			TRACE(ERR, "No usable packet alignment (period %lu).\n",
+				(unsigned long)cadencePeriod);
+		}
+		return 0;
+	}
+	return packets;
+}
+
+
+/*!	The frames per buffer a request of \a requestFrames would give at the
+	current format: the same computation as _SetupBuffers(), changing
+	nothing. A full-speed stream ignores the request and keeps its length.
+	0 if unknown.
+*/
+uint32
+Stream::BufferFramesFor(uint32 requestFrames) const
+{
+	if (fAlternates.Count() <= 0
+		|| fActiveAlternate >= (size_t)fAlternates.Count())
+		return 0;
+	uint32 samplingRate = fAlternates[fActiveAlternate]->GetSamplingRate();
+	if (samplingRate == 0)
+		return 0;
+
+	if (!fDevice->fHighSpeed)
+		return fBufferCount > 0 ? fSamplesCount / fBufferCount : 0;
+
+	uint32 packetsPerFrame;
+	uint32 divisor;
+	uint32 cadencePeriod;
+	_PacketGeometry(samplingRate, &packetsPerFrame, &divisor, &cadencePeriod);
+	uint32 bufferCount = fBufferCount;
+	if (bufferCount == 0 || bufferCount > kMaxHighSpeedBuffers)
+		bufferCount = kMaxHighSpeedBuffers;
+	size_t packets = _HighSpeedPackets(requestFrames, samplingRate,
+		packetsPerFrame, divisor, cadencePeriod, bufferCount, false);
+	return (uint32)((size_t)samplingRate * packets / divisor);
+}
+
+
+status_t
+Stream::_SetupBuffers()
+{
+	// The geometry that could not be started is about to be replaced, so a
+	// parked stream is unparked here: picking a different rate or format in
+	// Media Preferences is exactly how a user recovers one. That covers both
+	// park reasons -- a start that never succeeded, and a run the transfer-error
+	// cap killed (fErrorParked); the transfers of that dead run are reaped by
+	// the Stop() below before any new endpoint is armed.
+	fStartFailures = 0;
+	atomic_set(&fErrorParked, 0);
+	atomic_set(&fErrorRetries, 0);
+
+	// allocate buffer for worst (maximal size) case
+	TypeIFormatDescriptor* format = static_cast<TypeIFormatDescriptor*>(
+		fAlternates[fActiveAlternate]->Format());
+
+	uint32 samplingRate = fAlternates[fActiveAlternate]->GetSamplingRate();
+
+	// The device streams format->fSubframeSize bytes per sample on the wire.
+	// The media kit has no 3-byte sample type, so for packed 24-bit devices
+	// (subframe 3) it hands us 4-byte samples (B_AUDIO_INT). In that case we
+	// size the mixer-facing buffer for 4-byte samples and convert 4<->3 per
+	// transfer. For 16-bit (subframe 2) and 32-bit / 24-in-32 (subframe 4)
+	// devices the two sizes are equal and nothing changes.
+	fStreamChannels = format->fNumChannels;
+	fNeedsPacking = (format->fSubframeSize == 3);
+	uint8 mediaSubframe = fNeedsPacking ? 4 : format->fSubframeSize;
+	fWireSampleSize = format->fNumChannels * format->fSubframeSize;
+	fMediaSampleSize = format->fNumChannels * mediaSubframe;
+	uint32 sampleSize = fWireSampleSize;	// wire bytes per audio frame
+
+	const bool highSpeed = fDevice->fHighSpeed;
+
+	uint32 packetsPerFrame;
+	uint32 divisor;
+	uint32 cadencePeriod;
+	_PacketGeometry(samplingRate, &packetsPerFrame, &divisor, &cadencePeriod);
 
 	// data size pro 1 ms USB 1 frame or 1/8 ms USB 2 microframe.
 	// A packet must carry whole audio frames: a byte count truncated
@@ -463,26 +656,7 @@ Stream::_SetupBuffers()
 		return B_BAD_VALUE;
 	}
 
-	// Exact-rate cadence for non-feedback streams: with a fractional frame
-	// count per (micro)frame (44.1kHz full-speed: 44.1; high-speed: 5.5125)
-	// the packet sizes follow the floor-accumulator pattern (full-speed
-	// 44.1kHz: 9x44 + 1x45 per 10ms - byte-identical to what the Windows
-	// driver sends). A flat floor-sized stream is audibly slow and keeps
-	// rate-locking DACs muted entirely. The pattern repeats every
-	// divisor/gcd(rate, divisor) packets; buffers hold whole patterns so
-	// every buffer carries the same (whole) frame count.
-	uint32 remainder = samplingRate % divisor;
-	uint32 cadencePeriod = 1;
-	if (remainder != 0) {
-		uint32 a = samplingRate, b = divisor;
-		while (b != 0) {
-			uint32 t = a % b;
-			a = b;
-			b = t;
-		}
-		cadencePeriod = divisor / a;
-	}
-	fExtraFramePeriod = remainder != 0 ? cadencePeriod : 0;
+	fExtraFramePeriod = samplingRate % divisor != 0 ? cadencePeriod : 0;
 
 	// Restart the rate estimate whenever the format/rate changes, seeding it at
 	// the nominal rate. A capture feedback source then starts the playback
@@ -549,67 +723,10 @@ Stream::_SetupBuffers()
 		if (fBufferCount > kMaxHighSpeedBuffers)
 			fBufferCount = kMaxHighSpeedBuffers;
 
-		// A buffer must span whole cadence periods (same whole audio-frame
-		// count per buffer) AND whole frame-list frames (packetsPerFrame
-		// packets per frame): a buffer ending mid-frame leaves the rest of
-		// that frame's microframes empty - a repeating hole in the stream.
-		// Round to the least common multiple of both. At one packet per frame
-		// the frame constraint is vacuous and only the cadence period binds.
-		uint32 packetAlign = cadencePeriod;
-		while (packetAlign % packetsPerFrame != 0)
-			packetAlign += cadencePeriod;
-
-		uint32 frames = fRequestedFrames != 0 ? fRequestedFrames
-			: kSamplesBufferSize;
-		if (frames > kMaxRequestFrames)
-			frames = kMaxRequestFrames;
-		size_t packets = (size_t)frames * divisor / samplingRate;
-		packets -= packets % packetAlign;
-		if (packets < packetAlign)
-			packets = packetAlign;
-		if (packets > kMaxPacketsPerBuffer)
-			packets = kMaxPacketsPerBuffer - kMaxPacketsPerBuffer
-				% packetAlign;
-
-		// Keep the whole in-flight window inside the host controller's
-		// isochronous horizon (see kMaxHighSpeedScheduleFrames): each frame
-		// carries packetsPerFrame packets, so a longer service interval means
-		// fewer, larger packets spanning the same wall-clock window.
-		size_t packetCap = kMaxHighSpeedScheduleFrames * packetsPerFrame
-			/ fBufferCount;
-		packetCap -= packetCap % packetAlign;
-		if (packetCap >= packetAlign && packets > packetCap)
-			packets = packetCap;
-
-		// Keep a capture transfer inside the single block the USB stack can
-		// allocate (kMaxIsochronousTransferSize). Capture receives at full
-		// wMaxPacketSize stride, so its transfer is packets * fMaxPacketSize --
-		// NOT packets * packetSize, which is what every other bound here is
-		// reasoning about. A device with a large wMaxPacketSize and a 125 us
-		// service interval blows the limit while carrying very little audio,
-		// and before this cap existed that failed every start forever.
-		// Playback stages its real byte count, so it is left alone.
-		if (fIsInput && fMaxPacketSize > 0) {
-			size_t allocCap = kMaxIsochronousTransferSize / fMaxPacketSize;
-			allocCap -= allocCap % packetAlign;
-			if (allocCap < packetAlign) {
-				// One aligned group of packets already exceeds the limit;
-				// nothing this stream can ask for will ever be satisfied.
-				TRACE(ERR, "Capture packet stride %u x %lu exceeds the USB "
-					"stack's %lu-byte transfer limit.\n", fMaxPacketSize,
-					(unsigned long)packetAlign,
-					(unsigned long)kMaxIsochronousTransferSize);
-				return B_BAD_VALUE;
-			}
-			if (packets > allocCap)
-				packets = allocCap;
-		}
-
-		if (packets == 0 || packets > kMaxPacketsPerBuffer) {
-			TRACE(ERR, "No usable packet alignment (period %lu).\n",
-				cadencePeriod);
+		size_t packets = _HighSpeedPackets(fRequestedFrames, samplingRate,
+			packetsPerFrame, divisor, cadencePeriod, fBufferCount, true);
+		if (packets == 0)
 			return B_BAD_VALUE;
-		}
 
 		fPacketsPerBuffer = packets;
 		fDescriptorsCount = fPacketsPerBuffer * fBufferCount;
@@ -620,6 +737,23 @@ Stream::_SetupBuffers()
 		fSamplesCount = framesPerBuffer * fBufferCount;
 	}
 	TRACE(INF, "samplesCount:%d\n", fSamplesCount);
+
+	// The client's slack, in whole periods covering kMinClientSlack (see
+	// fClientSlack). A two-buffer stream (full speed) keeps its one period.
+	fClientSlack = fBufferCount > 1 ? fBufferCount - 1 : 1;
+	if (fBufferCount > 1 && samplingRate > 0) {
+		bigtime_t period = (bigtime_t)(fSamplesCount / fBufferCount) * 1000000
+			/ samplingRate;
+		if (period > 0) {
+			uint32 slack = (uint32)((kMinClientSlack + period - 1) / period);
+			if (slack < 1)
+				slack = 1;
+			if (slack < fClientSlack)
+				fClientSlack = slack;
+		}
+	}
+	TRACE(INF, "client slack: %u of %u buffers\n", (unsigned)fClientSlack,
+		(unsigned)fBufferCount);
 
 	// The mixer-facing buffer holds fSamplesCount frames at the media sample
 	// size (4-byte samples when packing).
@@ -1094,6 +1228,7 @@ Stream::OnReattach(usb_device device, const usb_configuration_info* config)
 	// parked the stream died with the old device, so clear that too.
 	fStartFailures = 0;
 	atomic_set(&fErrorParked, 0);
+	atomic_set(&fErrorRetries, 0);
 
 	// The replugged device was power cycled and lost its sampling rate. R1
 	// rates are per endpoint, so each stream restores its own here. An R2
@@ -1222,6 +1357,11 @@ Stream::_Start()
 		// left over from a previous run (e.g. a sample-rate change stops and
 		// restarts the stream) so it does not corrupt the media server's timing.
 		atomic_set(&fProcessedBuffers, 0);
+		// Completion numbering and the transfer slots restart with the run:
+		// the loop at the end queues slots 0 to fBufferCount - 1.
+		fCompletionSeq = 0;
+		fExchangeSeq = 0;
+		fWireSlot = 0;
 
 		// Likewise drop any staged remainder and schedule state from a
 		// previous run.
@@ -1255,10 +1395,15 @@ Stream::_Start()
 		fLastStageLog = 0;
 		fLastCompleteTime = 0;
 		atomic_set(&fConsecutiveErrors, 0);
+		atomic_set(&fGoodCompletions, 0);
 		fGapCount = 0;
 		fMaxGap = 0;
 		fMediaLateCount = 0;
 		fErrorCount = 0;
+		fOverflowCount = 0;
+		fMaxPending = 0;
+		fMirroredRejected = 0;
+		fCarryDroppedFrames = 0;
 
 		// ISODIAG counters are per-run, like everything above: a cumulative
 		// figure spanning several starts cannot be compared against a single
@@ -1321,7 +1466,7 @@ Stream::_Start()
 			_QueueWarmup();
 
 		for (size_t i = 0; i < fBufferCount; i++)
-			result = _QueueNextTransfer(i, i == 0);
+			result = _QueueNextTransfer(i, i, i == 0);
 		fIsRunning = result == B_OK;
 	}
 	return result;
@@ -1348,19 +1493,60 @@ Stream::Stop()
 }
 
 
+bigtime_t
+Stream::ErrorParkRetryIn()
+{
+	if (atomic_get(&fErrorParked) == 0 || fDevice->fRemoved
+		|| fStartFailures >= kMaxStartFailures
+		|| atomic_get(&fErrorRetries) >= kMaxErrorRetries
+		|| (gSkipInputStreams && fIsInput))
+		return B_INFINITE_TIMEOUT;
+
+	bigtime_t due = fErrorParkTime + kErrorRetryDelay;
+	bigtime_t now = system_time();
+	return due > now ? due - now : 0;
+}
+
+
+bool
+Stream::RetryAfterErrorPark()
+{
+	if (ErrorParkRetryIn() != 0)
+		return false;
+
+	// The dead run must be gone before the next Start() re-selects the
+	// alternate: that destroys the endpoints, and transfers still outstanding
+	// on them panic Pipe::~Pipe() (see fErrorParked). This is what a format
+	// change does too (_SetupBuffers() calls Stop()). The cap already cleared
+	// fIsRunning, so Stop() itself would not wait for completions still inside
+	// _TransferCallback(): wait for those here, then let Stop() cancel what is
+	// still queued.
+	while (atomic_get(&fInsideNotify) != 0)
+		snooze(100);
+	Stop();
+
+	int32 retry = atomic_add(&fErrorRetries, 1) + 1;
+	atomic_set(&fErrorParked, 0);
+	TRACE(ERR, "%s stream: starting again after transfer errors (retry %d of "
+		"%d)\n", fIsInput ? "input" : "output", (int)retry,
+		(int)kMaxErrorRetries);
+	return true;
+}
+
+
 // Build the wire chunk for an outgoing buffer at queue time, reading the mixer
 // area through fKernelBuffers. This runs in the USB finisher thread and, for
 // the first buffers, in the thread that starts the stream. fBuffers must not
 // be read here: it is user-mapped, and SMAP turns the access into a panic.
 // fKernelBuffers is a clone, so it maps the same pages.
 void
-Stream::_StageWireChunk(size_t queuedBuffer, bool staleSlot)
+Stream::_StageWireChunk(size_t mediaSlot, size_t wireSlot, bool staleSlot)
 {
 	size_t framesPerBuffer = fSamplesCount / fBufferCount;
 	size_t mediaChunkSize = fMediaSampleSize * framesPerBuffer;
 	size_t wireChunkSize = fWireSampleSize * framesPerBuffer;
-	uint8* mediaChunk = fKernelBuffers + mediaChunkSize * queuedBuffer;
-	uint8* wireChunk = fWireBuffers + wireChunkSize * queuedBuffer;
+	uint8* mediaChunk = fKernelBuffers + mediaChunkSize * mediaSlot;
+	uint8* wireChunk = fWireBuffers + wireChunkSize * wireSlot;
 
 	// DIAG (test_tone setting): put a generated 440Hz square wave on the wire
 	// instead of the media data, isolating the USB/device path from the
@@ -1417,7 +1603,7 @@ Stream::_StageWireChunk(size_t queuedBuffer, bool staleSlot)
 					mediaNonZero++;
 			TRACE(ISO, "%s stage: buffer %lu, nonzero media %lu/%lu,"
 				" feedback %s\n", fIsInput ? "rec" : "pb",
-				(unsigned long)queuedBuffer, (unsigned long)mediaNonZero,
+				(unsigned long)mediaSlot, (unsigned long)mediaNonZero,
 				(unsigned long)mediaChunkSize,
 				fUseImplicitFeedback ? "implicit"
 					: (fUseExplicitFeedback ? "explicit" : "none"));
@@ -1470,9 +1656,41 @@ Stream::_StageWireChunk(size_t queuedBuffer, bool staleSlot)
 }
 
 
-status_t
-Stream::_QueueNextTransfer(size_t queuedBuffer, bool start, bool staleSlot)
+/*!	The transfer slot a completion belongs to, from the buffer it was queued
+	with: the record scratch, the playback staging buffer (feedback-paced
+	playback) or the wire buffer. Transfers complete in the order they were
+	queued, so fWireSlot is the answer too, but only while every requeue
+	succeeds; a failed one drops its slot from the rotation, and counting
+	would then hand out the wrong slot for the rest of the run.
+*/
+size_t
+Stream::_CompletedSlot(void* data) const
 {
+	size_t stride;
+	const uint8* base;
+	if (fIsInput) {
+		base = fRecordScratch;
+		stride = fPacketsPerBuffer * fMaxPacketSize;
+	} else if (fUseImplicitFeedback || fUseExplicitFeedback) {
+		base = fPlaybackScratch;
+		stride = fPlaybackScratchStride;
+	} else {
+		base = fWireBuffers;
+		stride = fWireSampleSize * (fSamplesCount / fBufferCount);
+	}
+	const uint8* address = (const uint8*)data;
+	if (base == NULL || stride == 0 || address < base
+		|| address >= base + stride * fBufferCount)
+		return fWireSlot;
+	return (size_t)(address - base) / stride;
+}
+
+
+status_t
+Stream::_QueueNextTransfer(size_t mediaSlot, size_t queuedBuffer, bool start,
+	bool staleSlot)
+{
+	// queuedBuffer is the WIRE slot: everything the transfer itself uses.
 	usb_iso_packet_descriptor* descriptors
 		= fDescriptors + queuedBuffer * fPacketsPerBuffer;
 
@@ -1510,7 +1728,7 @@ Stream::_QueueNextTransfer(size_t queuedBuffer, bool start, bool staleSlot)
 			buffer, scratchSize, descriptors, fPacketsPerBuffer,
 			&fStartingFrame, isoFlags, Stream::_TransferCallback, this);
 	} else {
-		_StageWireChunk(queuedBuffer, staleSlot);
+		_StageWireChunk(mediaSlot, queuedBuffer, staleSlot);
 
 		if (fUseImplicitFeedback || fUseExplicitFeedback) {
 			// Assemble the outgoing transfer in the staging buffer: the
@@ -1534,8 +1752,28 @@ Stream::_QueueNextTransfer(size_t queuedBuffer, bool start, bool staleSlot)
 				availableBytes / stride, stride, emitted);
 
 			size_t consumed = emitted * stride;
+			size_t carryStart = consumed;
 			fPlaybackCarryLength = availableBytes - consumed;
-			memcpy(fPlaybackCarry, scratch + consumed, fPlaybackCarryLength);
+
+			// The remainder has room for 8 x wMaxPacketSize (see
+			// _SetupBuffers), and the next transfer stages it in front of a
+			// whole media buffer in a slot with exactly that much to spare.
+			// A transfer normally sends all but less than one packet of what
+			// it staged, but one that runs out of packet descriptors first
+			// leaves more. When the device's packets are far smaller than
+			// this stream's rate needs, that is most of a buffer per
+			// transfer, and the remainder, unbounded, was copied past the end
+			// of the staging area: a kernel page fault on the host
+			// controller's completion thread. Keep the newest frames that fit
+			// and drop the oldest; the run summary counts them.
+			size_t carryLimit = 8 * (size_t)fMaxPacketSize / stride * stride;
+			if (fPlaybackCarryLength > carryLimit) {
+				size_t dropped = fPlaybackCarryLength - carryLimit;
+				fCarryDroppedFrames += dropped / stride;
+				carryStart += dropped;
+				fPlaybackCarryLength = carryLimit;
+			}
+			memcpy(fPlaybackCarry, scratch + carryStart, fPlaybackCarryLength);
 
 			// The per-second "pb sched" diagnostic that measured this path lived
 			// here (packets / bytes / carry / freqm / non-zero counts). It did
@@ -1545,10 +1783,12 @@ Stream::_QueueNextTransfer(size_t queuedBuffer, bool start, bool staleSlot)
 			// compared against a no_feedback control. See
 			// docs/NEXT-SESSION-usb-audio.md.
 			//
-			// It did leave one unfixed finding: fPlaybackCarryLength grows
-			// monotonically (~one frame per second, never draining) against a
-			// fixed 8 * wMaxPacketSize carry budget, so it overflows in roughly
-			// 8 minutes of continuous playback. Measured, not yet fixed.
+			// It also measured fPlaybackCarryLength growing monotonically
+			// (~one frame per second, never draining) against the fixed
+			// 8 * wMaxPacketSize carry budget, which it would outgrow in
+			// roughly 8 minutes of continuous playback. The bound above keeps
+			// that from writing past the staging area; the cause of the
+			// growth itself is not known.
 			status = gUSBModule->queue_isochronous(fStreamEndpoint,
 				scratch, consumed, descriptors, packetsCount,
 				&fStartingFrame, USB_ISO_ASAP,
@@ -1725,6 +1965,17 @@ Stream::_FillPlaybackPackets(usb_iso_packet_descriptor* descriptors,
 	} else
 		freqm = (uint32)atomic_get(&fCurrentFreq);
 
+	// The frame counts a mirrored packet may carry: this stream's nominal
+	// rate per service interval, in the same window freqm is clamped to,
+	// widened to whole frames, since a packet is a frame over or under the
+	// exact figure. A capture packet outside it is not clock drift but a
+	// capture stream at another rate (see the loop below). fNominalFreq is
+	// per microframe; a full-speed interval counts 1 ms frames.
+	uint32 intervalShift = fDataInterval + (fDevice->fHighSpeed ? 0 : 3);
+	uint32 mirroredMin = (uint32)((((uint64)fNominalFreq
+		- fNominalFreq / 128) << intervalShift) >> 16);
+	uint32 mirroredMax = (uint32)(((((uint64)fNominalFreq
+		+ fNominalFreq / 128) << intervalShift) + 0xffff) >> 16);
 
 	emitted = 0;
 	size_t count = 0;
@@ -1782,6 +2033,19 @@ Stream::_FillPlaybackPackets(usb_iso_packet_descriptor* descriptors,
 			// packet in its place so the interval alignment is kept -- also,
 			// an empty isochronous OUT packet cannot be queued on this stack.
 			fDevice->PopFeedbackPacket();
+			useMirrored = false;
+		}
+		if (useMirrored
+			&& (mirrored < mirroredMin || mirrored > mirroredMax)) {
+			// The capture stream runs at another rate: on a device whose
+			// input and output share a clock, a rate set on one direction
+			// only. Replaying its sizes would send a fraction or a multiple of
+			// the frames each interval needs at this stream's rate; a
+			// fraction left most of every buffer staged (see the carry bound
+			// in _QueueNextTransfer). Size the packet from the rate law, as
+			// for a missed interval.
+			fDevice->PopFeedbackPacket();
+			fMirroredRejected++;
 			useMirrored = false;
 		}
 		if (useMirrored) {
@@ -2207,6 +2471,7 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 	// tight enough on its own. The controller-side rate limit in
 	// xhci.cpp:HandleTransferComplete is what actually stops the livelock.
 	if (status != B_OK) {
+		atomic_set(&stream->fGoodCompletions, 0);
 		if (atomic_add(&stream->fConsecutiveErrors, 1) + 1
 				>= kMaxConsecutiveTransferErrors) {
 			// Stop the ring rather than this one buffer: fIsRunning is what the
@@ -2216,19 +2481,37 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 			// And park it, or the media node's next buffer exchange starts it
 			// straight back up -- through set_alt_interface(), which destroys
 			// endpoints this dead run still has transfers on, panicking in
-			// Pipe::~Pipe(). See fErrorParked.
+			// Pipe::~Pipe(). See fErrorParked. RetryAfterErrorPark() reaps
+			// those transfers before it lets the stream start again.
+			stream->fErrorParkTime = system_time();
 			atomic_set(&stream->fErrorParked, 1);
-			TRACE(ERR, "%s stream stopped after %d consecutive transfer "
-				"errors (last %#010x) -- the device is not completing "
-				"transfers; not re-queueing. It will not be retried until the "
-				"format changes or the device is replugged.\n",
-				stream->fIsInput ? "input" : "output",
-				(int)kMaxConsecutiveTransferErrors, (unsigned int)status);
+			int32 retries = atomic_get(&stream->fErrorRetries);
+			if (retries < kMaxErrorRetries) {
+				TRACE(ERR, "%s stream stopped after %d consecutive transfer "
+					"errors (last %#010x); retrying in %d ms (retry %d of "
+					"%d).\n", stream->fIsInput ? "input" : "output",
+					(int)kMaxConsecutiveTransferErrors, (unsigned int)status,
+					(int)(kErrorRetryDelay / 1000), (int)retries + 1,
+					(int)kMaxErrorRetries);
+			} else {
+				TRACE(ERR, "%s stream stopped after %d consecutive transfer "
+					"errors (last %#010x), %d retries failed -- the device is "
+					"not completing transfers; not re-queueing. It will not be "
+					"retried until the format changes or the device is "
+					"replugged.\n", stream->fIsInput ? "input" : "output",
+					(int)kMaxConsecutiveTransferErrors, (unsigned int)status,
+					(int)retries);
+			}
 			atomic_add(&stream->fInsideNotify, -1);
 			return;
 		}
-	} else
+	} else {
 		atomic_set(&stream->fConsecutiveErrors, 0);
+		// A run that has worked for a while earns the stream its retries back.
+		if (atomic_add(&stream->fGoodCompletions, 1) + 1
+				== kGoodCompletionsToResetRetries)
+			atomic_set(&stream->fErrorRetries, 0);
+	}
 
 	// Count completions arriving much later than one buffer duration: the
 	// completion path stalled and the endpoint ring may have run dry, an
@@ -2276,12 +2559,52 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 	if (stream->fIsFeedbackSource)
 		stream->_PublishImplicitFeedback(delivered);
 
+	// Stamp the (frames, real_time) pair of each completion BEFORE publishing
+	// it: an exchange may take a completion the moment fProcessedBuffers
+	// shows it, and it reports that completion's own entry (see
+	// fCompletionTime in Stream.h). The atomic_add below orders these stores
+	// before the publication.
+	if (completed > 0) {
+		size_t bufferFrames = stream->fSamplesCount / stream->fBufferCount;
+		uint32 rate = stream->fAlternates[stream->fActiveAlternate]
+			->GetSamplingRate();
+		bigtime_t now = system_time();
+		// The frames already carried into the next record buffer arrived
+		// after the last completed one ended.
+		if (stream->fIsInput && stream->fCaptureFill > 0 && rate > 0
+			&& stream->fWireSampleSize > 0) {
+			now -= (bigtime_t)(stream->fCaptureFill
+				/ stream->fWireSampleSize) * 1000000 / rate;
+		}
+		// A capture transfer can complete several record buffers; each
+		// earlier one ended a buffer period before the next.
+		bigtime_t period = rate > 0
+			? (bigtime_t)bufferFrames * 1000000 / rate : 0;
+		for (size_t i = 0; i < completed; i++) {
+			int32 entry = (int32)((uint64)(stream->fCompletionSeq + i)
+				& (kCompletionRing - 1));
+			stream->fCompletionFrames[entry] = stream->fFramesPlayed
+				+ (bigtime_t)((i + 1) * bufferFrames);
+			stream->fCompletionTime[entry]
+				= now - (bigtime_t)(completed - 1 - i) * period;
+		}
+		atomic_set64(&stream->fCompletionSeq,
+			stream->fCompletionSeq + (int64)completed);
+		// Kept for anything that wants the latest pair.
+		stream->fFramesPlayed += (bigtime_t)(completed * bufferFrames);
+		stream->fRealTime = now;
+	}
+
 	// A capture transfer completes as many record buffers as the device
 	// filled (see _RepackCapture); playback always completes one.
 	int32 pending = atomic_add(&stream->fProcessedBuffers, (int32)completed)
 		+ (int32)completed;
-	if (pending > (int32)stream->fBufferCount)
-		TRACE(ERR, "Processed buffers overflow:%d\n", pending);
+	// Counted, never logged from here: see fOverflowCount.
+	if (pending > (int32)stream->fBufferCount) {
+		stream->fOverflowCount++;
+		if (pending > stream->fMaxPending)
+			stream->fMaxPending = pending;
+	}
 	// With EVERY buffer still unfetched, the buffer about to be requeued has not
 	// been refilled by the media server -- stale audio goes out with no error
 	// status. Counted; reported from Stop()/OnRemove().
@@ -2305,36 +2628,42 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 	// One expression, used for both the counter and the silencing below, so the
 	// number in the run summary always describes exactly the slots that were
 	// silenced -- they cannot drift apart later.
+	//
+	// With fClientSlack (2026-11-20) the slot staged now was handed out
+	// fClientSlack completions ago, so it is stale once more than that many
+	// are pending. At the old slack, fBufferCount - 1, that is the old test.
 	bool staleSlot = !stream->fIsInput
-		&& pending >= (int32)stream->fBufferCount;
+		&& pending > (int32)stream->fClientSlack;
 	if (staleSlot)
 		stream->fMediaLateCount++;
-	// Update the (frames, real_time) pair together - see fFramesPlayed in
-	// Stream.h. Frames first: ExchangeBuffer re-reads fRealTime to detect a
-	// torn pair.
-	if (completed > 0) {
-		stream->fFramesPlayed += (bigtime_t)(completed
-			* (stream->fSamplesCount / stream->fBufferCount));
-		bigtime_t now = system_time();
-		// The frames already carried into the next record buffer arrived
-		// after the last completed one ended.
-		if (stream->fIsInput && stream->fCaptureFill > 0) {
-			uint32 rate = stream->fAlternates[stream->fActiveAlternate]
-				->GetSamplingRate();
-			if (rate > 0 && stream->fWireSampleSize > 0) {
-				now -= (bigtime_t)(stream->fCaptureFill
-					/ stream->fWireSampleSize) * 1000000 / rate;
-			}
-		}
-		stream->fRealTime = now;
+	// Let the exchange thread run now, before this callback goes on (no
+	// B_DO_NOT_RESCHEDULE, 2026-11-20). Host controllers finish transfers in
+	// bursts after a gap; kept off the CPU, the client could not refill its
+	// slot before the next callback of the same burst staged it, and every
+	// burst longer than the client's slack sent a slot unfilled. Callbacks
+	// run on the controller's finish thread (all four controllers), never in
+	// interrupt context, and a cancelled transfer never gets here.
+	if (completed > 0)
+		release_sem_etc(stream->fDevice->fBuffersReadySem, (int32)completed, 0);
 
-		release_sem_etc(stream->fDevice->fBuffersReadySem, (int32)completed,
-			B_DO_NOT_RESCHEDULE);
-	}
-
+	// Requeue the transfer slot that just completed (see fWireSlot), with the
+	// next media slot in it.
+	size_t wireSlot = stream->_CompletedSlot(data);
+	stream->fWireSlot = (wireSlot + 1) % stream->fBufferCount;
 	stream->fCurrentBuffer = (stream->fCurrentBuffer + 1)
 		% stream->fBufferCount;
-	status = stream->_QueueNextTransfer(stream->fCurrentBuffer, false,
+	// The client fills slot cycle - 1 at the exchange for cycle, and
+	// fCurrentBuffer is the cycle just completed. Staging slot
+	// fCurrentBuffer - (fBufferCount - 1 - fClientSlack) sends each slot
+	// fClientSlack completions after it was handed out; with the old slack
+	// of fBufferCount - 1 that is fCurrentBuffer itself, as before.
+	size_t mediaSlot = stream->fCurrentBuffer;
+	if (!stream->fIsInput && stream->fClientSlack < stream->fBufferCount - 1) {
+		mediaSlot = (stream->fCurrentBuffer + stream->fBufferCount
+			- (stream->fBufferCount - 1 - stream->fClientSlack))
+			% stream->fBufferCount;
+	}
+	status = stream->_QueueNextTransfer(mediaSlot, wireSlot, false,
 		staleSlot);
 
 	atomic_add(&stream->fInsideNotify, -1);
@@ -2572,13 +2901,14 @@ Stream::GetGlobalFormat(multi_format_info* Format)
 	// exchange (cycle - 1) starts playing return_playback_buffers - 1 periods
 	// after the reported frame count, as on a DMA ring. Here a slot is copied
 	// to the wire when it is requeued (_QueueNextTransfer), which happens
-	// fBufferCount - 1 completions after the client filled it, and the copy
-	// then waits behind the fBufferCount transfers in flight: fBufferCount - 1
-	// periods more than the contract. Capture needs nothing extra: a record
-	// slot is handed out the moment its last frame arrives.
+	// fClientSlack completions after the client filled it, and the copy then
+	// waits behind the transfers in flight: fClientSlack periods more than
+	// the contract (fBufferCount - 1 until 2026-11-20, see fClientSlack).
+	// Capture needs nothing extra: a record slot is handed out the moment
+	// its last frame arrives.
 	uint32 rate = fAlternates[fActiveAlternate]->GetSamplingRate();
 	if (!fIsInput && rate > 0 && fBufferCount > 1) {
-		Format->output_latency = (bigtime_t)(fBufferCount - 1)
+		Format->output_latency = (bigtime_t)fClientSlack
 			* (fSamplesCount / fBufferCount) * 1000000 / rate;
 	}
 	return B_OK;
@@ -2962,17 +3292,29 @@ Stream::ExchangeBuffer(multi_buffer_info* Info)
 	if (atomic_get(&fProcessedBuffers) <= 0)
 		return false;
 
-	// Read the (real_time, frames) pair the callback publishes without
-	// tearing: single writer, so re-reading fRealTime is enough. Reported as
-	// absolute values (both taken at the same callback instant) instead of
-	// timestamp-now/increment-later, which skewed the pair by up to one
-	// buffer and made the node's drift estimate jitter (audible zero-fill
-	// bursts).
-	bigtime_t realTime, framesCount;
-	do {
-		realTime = fRealTime;
-		framesCount = fFramesPlayed;
-	} while (realTime != fRealTime);
+	// Report the (real_time, frames) pair as absolute values, both taken at
+	// the same callback instant: timestamp-now/increment-later skewed the
+	// pair by up to one buffer and made the node's drift estimate jitter
+	// (audible zero-fill bursts).
+	//
+	// Since 2026-11-20 it is the pair of the completion this exchange
+	// consumes, stamped before the completion was published (see
+	// fCompletionTime). The latest pair, read here before that, was wrong in
+	// both directions: stale when the callback had published a completion
+	// but not stamped it yet, and a newer completion's when completions had
+	// piled up. fProcessedBuffers > 0 means this completion's entry is
+	// written: the callback stores it before the atomic_add that publishes.
+	//
+	// A backlog deeper than the ring has overwritten the entry this exchange
+	// would read. Then skip to the oldest entry still intact: its pair is
+	// newer than the completion reported, but never one that runs backwards.
+	int64 completions = atomic_get64(&fCompletionSeq);
+	if (completions - fExchangeSeq > kCompletionRing)
+		fExchangeSeq = completions - kCompletionRing;
+	int32 entry = (int32)((uint64)fExchangeSeq & (kCompletionRing - 1));
+	fExchangeSeq++;
+	bigtime_t realTime = fCompletionTime[entry];
+	bigtime_t framesCount = fCompletionFrames[entry];
 
 	// Report the cycle by walking one completion per exchange instead of
 	// reading fCurrentBuffer: the callback releases the wake semaphore before

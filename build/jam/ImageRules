@@ -1729,7 +1729,13 @@ actions BuildEfiSystemPartition1
 	echo "mkdir myfs/KEYS" | ${FATFS} $(<)
 	echo "mkdir myfs/EFI/BOOT" | ${FATFS} $(<)
 
-	echo "cp :${LOADER} myfs/EFI/BOOT/$(EFINAME)" | ${FATFS} $(<)
+	# Copy the loader without its attributes: fat_shell copies them first,
+	# FAT cannot store them, and the copy then stops before the data, which
+	# leaves an empty loader on the partition.
+	LOADERDATA="$(<).loader"
+	cat "${LOADER}" > "${LOADERDATA}"
+	echo "cp :${LOADERDATA} myfs/EFI/BOOT/$(EFINAME)" | ${FATFS} $(<)
+	$(RM) "${LOADERDATA}"
 	echo "cp :${EFIICON} myfs/.VolumeIcon.icns" | ${FATFS} $(<)
 
 	# Copy UEFI signing keys and a README for end users

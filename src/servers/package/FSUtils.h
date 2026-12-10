@@ -196,6 +196,7 @@ public:
 public:
 	static	BString				ShellEscapeString(const BString& string);
 									// throw std::bad_alloc
+	static	bool				IsShellSafeString(const BString& string);
 
 	static	status_t			OpenSubDirectory(
 									const BDirectory& baseDirectory,

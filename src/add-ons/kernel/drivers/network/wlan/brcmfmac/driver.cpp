@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sockio.h>
+#include <unistd.h>
 
 #include <ACPI.h>
 #include "acpi.h"
@@ -544,6 +545,19 @@ brcmf_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			ieee80211req request;
 			if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
 				return B_BAD_ADDRESS;
+
+			// Any user can open the device node: only root may change the
+			// configuration or hand us keys, as through the network stack.
+			if (op == SIOCS80211 && geteuid() != 0)
+				return B_NOT_ALLOWED;
+
+			// i_data is chosen by the caller, and user_memcpy() alone would
+			// also accept a kernel address. The handlers only access the
+			// first i_len bytes of it.
+			if (request.i_len != 0
+				&& !is_user_address_range(request.i_data, request.i_len)) {
+				return B_BAD_ADDRESS;
+			}
 
 			status_t status;
 			if (op == SIOCG80211)
