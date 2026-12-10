@@ -306,6 +306,13 @@ AVCodecEncoder::Flush()
 	status_t status = B_OK;
 	int result;
 	while ((result = avcodec_receive_packet(fCodecContext, packet)) == 0) {
+		if (packet->size == 0) {
+			// FLAC ends with a packet that only carries side data (its
+			// final STREAMINFO), timed at the end of the stream; the writer
+			// takes no side data, and muxers like AVI refuse its time stamp.
+			av_packet_unref(packet);
+			continue;
+		}
 		info.start_time = packet->pts;
 		info.flags = (packet->flags & AV_PKT_FLAG_KEY) != 0
 			? B_MEDIA_KEY_FRAME : 0;
@@ -580,9 +587,18 @@ AVCodecEncoder::_Setup()
 		// which the writer writes before the first Encode(). A parameter
 		// change runs this again and passes the new data. If the codec
 		// cannot be opened, Encode() fails, as before.
-		if (_OpenCodecIfNeeded() && fCodecContext->extradata_size > 0) {
-			WriteTrackInfo(kCodecHeaderTrackInfo, fCodecContext->extradata,
-				fCodecContext->extradata_size);
+		if (_OpenCodecIfNeeded()) {
+			if (fCodecContext->extradata_size > 0) {
+				WriteTrackInfo(kCodecHeaderTrackInfo, fCodecContext->extradata,
+					fCodecContext->extradata_size);
+			}
+			// Some file formats derive the stream's time base from it, and
+			// it is not fixed for every codec (FLAC).
+			if (fCodecContext->frame_size > 0) {
+				WriteTrackInfo(kCodecFrameSizeTrackInfo,
+					&fCodecContext->frame_size,
+					sizeof(fCodecContext->frame_size));
+			}
 		}
 		return B_OK;
 	}

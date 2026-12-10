@@ -337,6 +337,16 @@ AVFormatWriter::StreamCookie::AddTrackInfo(uint32 code,
 
 	BAutolock _(fStreamLock);
 
+	if (code == kCodecFrameSizeTrackInfo) {
+		// The encoder's frame size. The AVI muxer derives the stream's time
+		// base from it; without it, FLAC got a time base of one sample and
+		// an empty chunk for every sample between two packets.
+		if (data == NULL || size != sizeof(int) || *(const int*)data < 0)
+			return B_BAD_VALUE;
+		fStream->codecpar->frame_size = *(const int*)data;
+		return B_OK;
+	}
+
 	if (code != kCodecHeaderTrackInfo)
 		return B_NOT_SUPPORTED;
 
@@ -577,7 +587,7 @@ AVFormatWriter::AddTrackInfo(void* _cookie, uint32 code,
 
 	StreamCookie* cookie = reinterpret_cast<StreamCookie*>(_cookie);
 
-	if (code == kCodecHeaderTrackInfo) {
+	if (code == kCodecHeaderTrackInfo || code == kCodecFrameSizeTrackInfo) {
 		// Goes into the file header, so it is only taken before that is
 		// written.
 		if (fCodecOpened)

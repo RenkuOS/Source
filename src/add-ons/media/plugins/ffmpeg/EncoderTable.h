@@ -28,6 +28,9 @@ struct EncoderDescription {
 // Track info code with which AVCodecEncoder passes its codec's header data
 // (AVCodecContext::extradata) to AVFormatWriter for the file header.
 static const uint32 kCodecHeaderTrackInfo = 'ffxd';
+// Track info code with which AVCodecEncoder passes its audio codec's frame
+// size (AVCodecContext::frame_size, an int) to AVFormatWriter.
+static const uint32 kCodecFrameSizeTrackInfo = 'ffxf';
 
 
 extern const EncoderDescription gEncoderTable[];
