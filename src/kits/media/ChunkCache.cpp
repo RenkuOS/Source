@@ -74,19 +74,21 @@ ChunkCache::NextChunk(Reader* reader, void* cookie)
 {
 	ASSERT(IsLocked());
 
-	chunk_buffer* chunk = NULL;
-
 	if (fChunkCache.empty()) {
 		TRACE("ChunkCache is empty, going direct to reader\n");
-		if (ReadNextChunk(reader, cookie)) {
-			return NextChunk(reader, cookie);
-		}
-	} else {
-		chunk = fChunkCache.front();
-		fChunkCache.pop();
-		
-		release_sem(fWaitSem);
+		// ReadNextChunk() also queues a chunk carrying the reader's error,
+		// B_LAST_BUFFER_ERROR at the end of the stream, which has to reach
+		// the caller as well. The cache stays empty only if no chunk could
+		// be allocated.
+		ReadNextChunk(reader, cookie);
+		if (fChunkCache.empty())
+			return NULL;
 	}
+
+	chunk_buffer* chunk = fChunkCache.front();
+	fChunkCache.pop();
+
+	release_sem(fWaitSem);
 
 	return chunk;
 }
