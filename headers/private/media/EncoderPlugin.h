@@ -22,6 +22,9 @@ public:
 	virtual	status_t			WriteChunk(const void* chunkBuffer,
 									size_t chunkSize,
 									media_encode_info* encodeInfo) = 0;
+	virtual	status_t			AddTrackInfo(uint32 code, const void* data,
+									size_t size, uint32 flags)
+										{ return B_NOT_SUPPORTED; }
 };
 
 
@@ -76,6 +79,12 @@ public:
 			status_t			WriteChunk(const void* chunkBuffer,
 									size_t chunkSize,
 									media_encode_info* encodeInfo);
+
+	// Passes track info to the writer of the encoder's stream, for example
+	// codec header data the file format needs in its header. The writer
+	// must get it before its CommitHeader().
+			status_t			WriteTrackInfo(uint32 code, const void* data,
+									size_t size, uint32 flags = 0);
 
 			void				SetChunkWriter(ChunkWriter* writer);
 
