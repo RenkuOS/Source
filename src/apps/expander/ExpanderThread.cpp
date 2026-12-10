@@ -109,33 +109,40 @@ ExpanderThread::ExecuteUnit(void)
 	// read output and error from command
 	// send it to window
 
+	// Read everything there is, in messages of up to 50 lines, and only
+	// wait when there was nothing: reading 50 lines every 100 ms made
+	// large archives take several times longer than the command itself.
+	bool readSomething = false;
 	BMessage message('outp');
-	bool outputAdded = false;
-	for (int32 i = 0; i < 50; i++) {
-		char* output_string = fgets(fExpanderOutputBuffer , LINE_MAX,
-			fExpanderOutput);
-		if (output_string == NULL)
-			break;
-
-		message.AddString("output", output_string);
-		outputAdded = true;
+	int32 lines = 0;
+	while (fgets(fExpanderOutputBuffer, LINE_MAX, fExpanderOutput) != NULL) {
+		message.AddString("output", fExpanderOutputBuffer);
+		readSomething = true;
+		if (++lines == 50) {
+			fWindowMessenger->SendMessage(&message);
+			message.MakeEmpty();
+			lines = 0;
+		}
 	}
-	if (outputAdded)
+	if (lines > 0)
 		fWindowMessenger->SendMessage(&message);
 
 	if (feof(fExpanderOutput))
 		return EOF;
 
-	char* error_string = fgets(fExpanderOutputBuffer, LINE_MAX,
-		fExpanderError);
-	if (error_string != NULL && strcmp(error_string, "\n")) {
-		BMessage message('errp');
-		message.AddString("error", error_string);
-		fWindowMessenger->SendMessage(&message);
+	// one error line at a time: each one can stop the command for an alert
+	if (fgets(fExpanderOutputBuffer, LINE_MAX, fExpanderError) != NULL) {
+		readSomething = true;
+		if (strcmp(fExpanderOutputBuffer, "\n") != 0) {
+			BMessage error('errp');
+			error.AddString("error", fExpanderOutputBuffer);
+			fWindowMessenger->SendMessage(&error);
+		}
 	}
 
-	// streams are non blocking, sleep every 100ms
-	snooze(100000);
+	// the streams are non-blocking
+	if (!readSomething)
+		snooze(100000);
 
 	return B_OK;
 }
