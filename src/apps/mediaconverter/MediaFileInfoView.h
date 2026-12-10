@@ -34,7 +34,7 @@ class MediaFileInfoView : public BView {
 	virtual void				AttachedToWindow();
 
 	public:
-			void				Update(BMediaFile* file, entry_ref* ref);
+			void				Update(const entry_ref* ref);
 			bigtime_t			Duration() const
 									{ return fInfo.useconds; }
 
@@ -51,7 +51,7 @@ class MediaFileInfoView : public BView {
 			float				fNoFileLabelWidth;
 			float				fLineHeight;
 			entry_ref			fRef;
-			BMediaFile*			fMediaFile;
+			bool				fHasFile;
 			MediaFileInfo		fInfo;
 };
 
