@@ -874,8 +874,13 @@ bindfs_read_dir(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie,
 	// Drop filtered entries from the result. Since the caller must not see
 	// them at all, keep reading from the source until at least one entry
 	// remains or the directory is exhausted.
+	//
+	// *_count is an in/out parameter: the caller passes the maximum number of
+	// entries it wants, and the source file system must not return more. Keep
+	// that limit for every batch, since "count" is reset per source call.
+	uint32 maxCount = *_count;
 	while (true) {
-		uint32 count = 0;
+		uint32 count = maxCount;
 		status_t status = sourceNode->ops->read_dir(sourceVolume, sourceNode,
 			cookie, buffer, bufferSize, &count);
 		if (status != B_OK)
