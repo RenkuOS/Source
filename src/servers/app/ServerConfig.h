@@ -39,6 +39,7 @@
 // opacity, in percent, is how much of a window is laid over the blur.
 #define COMPOSITED_GLASS_DEFAULT 0
 #define COMPOSITED_GLASS_OPACITY_DEFAULT 70
+#define COMPOSITED_LAMP_EFFECT_DEFAULT false
 
 // These definitions provide the server something to use for default
 // system fonts.

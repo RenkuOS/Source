@@ -95,6 +95,7 @@ DesktopSettingsPrivate::_SetDefaults()
 	fCompositedWobbliness = COMPOSITED_WOBBLINESS_DEFAULT;
 	fCompositedGlass = COMPOSITED_GLASS_DEFAULT;
 	fCompositedGlassOpacity = COMPOSITED_GLASS_OPACITY_DEFAULT;
+	fCompositedLampEffect = COMPOSITED_LAMP_EFFECT_DEFAULT;
 	gDefaultHintingMode = HINTING_MODE_ON;
 	gSubpixelAverageWeight = 120;
 	gSubpixelOrderingRGB = true;
@@ -346,6 +347,10 @@ DesktopSettingsPrivate::_Load()
 				fCompositedGlassOpacity = glassOpacity;
 			}
 
+			bool lamp;
+			if (settings.FindBool("composited lamp effect", &lamp) == B_OK)
+				fCompositedLampEffect = lamp;
+
 			int8 averageWeight;
 			if (settings.FindInt8("subpixel average weight", &averageWeight)
 					== B_OK) {
@@ -522,6 +527,7 @@ DesktopSettingsPrivate::Save(uint32 mask)
 			settings.AddInt8("composited glass", fCompositedGlass);
 			settings.AddInt8("composited glass opacity",
 				fCompositedGlassOpacity);
+			settings.AddBool("composited lamp effect", fCompositedLampEffect);
 			settings.AddInt8("subpixel average weight", gSubpixelAverageWeight);
 			settings.AddBool("subpixel ordering", gSubpixelOrderingRGB);
 
@@ -931,6 +937,21 @@ DesktopSettingsPrivate::CompositedGlassOpacity() const
 
 
 void
+DesktopSettingsPrivate::SetCompositedLampEffect(bool lamp)
+{
+	fCompositedLampEffect = lamp;
+	Save(kAppearanceSettings);
+}
+
+
+bool
+DesktopSettingsPrivate::CompositedLampEffect() const
+{
+	return fCompositedLampEffect;
+}
+
+
+void
 DesktopSettingsPrivate::SetSubpixelAntialiasing(bool subpix)
 {
 	gSubpixelAntialiasing = subpix;
@@ -1014,7 +1035,8 @@ DesktopSettingsPrivate::_ValidateWorkspacesLayout(int32& columns,
 	if (rows < 1)
 		rows = 1;
 
-	if (columns * rows > kMaxWorkspaces) {
+	if (columns > kMaxWorkspaces || rows > kMaxWorkspaces
+		|| columns * rows > kMaxWorkspaces) {
 		// Revert to defaults in case of invalid settings
 		columns = 2;
 		rows = 2;
@@ -1184,6 +1206,13 @@ uint8
 DesktopSettings::CompositedGlassOpacity() const
 {
 	return fSettings->CompositedGlassOpacity();
+}
+
+
+bool
+DesktopSettings::CompositedLampEffect() const
+{
+	return fSettings->CompositedLampEffect();
 }
 
 
@@ -1369,6 +1398,13 @@ void
 LockedDesktopSettings::SetCompositedGlassOpacity(uint8 opacity)
 {
 	fSettings->SetCompositedGlassOpacity(opacity);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedLampEffect(bool lamp)
+{
+	fSettings->SetCompositedLampEffect(lamp);
 }
 
 

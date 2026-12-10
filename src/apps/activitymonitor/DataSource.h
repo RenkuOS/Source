@@ -27,6 +27,7 @@ public:
 
 	virtual DataSource*	Copy() const;
 	virtual DataSource*	CopyForCPU(int32 cpu) const;
+	virtual DataSource*	CopyForInstance(int32 instance) const;
 
 			int64		Minimum() const;
 			int64		Maximum() const;
@@ -51,6 +52,10 @@ public:
 	virtual bool		PerCPU() const;
 	virtual bool		MultiCPUOnly() const;
 	virtual bool		Primary() const;
+
+	// A source can be shown several times, once per CPU or per sensor.
+	virtual int32		CountInstances() const;
+	virtual int32		Instance() const;
 
 	static int32		CountSources();
 	static const DataSource* SourceAt(int32 index);
@@ -297,10 +302,11 @@ private:
 
 class ThermalDataSource : public DataSource {
 public:
-						ThermalDataSource();
+						ThermalDataSource(int32 sensor = 0);
 	virtual				~ThermalDataSource();
 
 	virtual DataSource*	Copy() const;
+	virtual DataSource*	CopyForInstance(int32 instance) const;
 
 	virtual void		Print(BString& text, int64 value) const;
 	virtual	int64		NextValue(SystemInfo& info);
@@ -310,8 +316,13 @@ public:
 	virtual const char*	Label() const;
 	virtual const char*	ShortLabel() const;
 
+	virtual int32		CountInstances() const;
+	virtual int32		Instance() const;
+
 private:
+	int32				fSensor;
 	BString				fLabel;
+	BString				fShortLabel;
 };
 
 

@@ -34,6 +34,7 @@ static const int32 kMsgRoundedCorners = 'cmpr';
 static const int32 kMsgDragTransparency = 'cmpt';
 static const int32 kMsgWobbly = 'cmpo';
 static const int32 kMsgWobbliness = 'cmpl';
+static const int32 kMsgLamp = 'cmpm';
 static const int32 kMsgGlass = 'cmpg';
 static const int32 kMsgGlassOpacity = 'cmpa';
 
@@ -44,6 +45,7 @@ static const bool kDefaultRoundedCorners = true;
 static const bool kDefaultDragTransparency = false;
 static const bool kDefaultWobbly = false;
 static const int32 kDefaultWobbliness = 50;
+static const bool kDefaultLamp = false;
 static const int32 kDefaultGlass = 0;
 static const int32 kDefaultGlassOpacity = 70;
 
@@ -60,6 +62,7 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 		kDefaultDragTransparency);
 	fSavedWobbly = _Get(AS_GET_COMPOSITED_WOBBLY_WINDOWS, kDefaultWobbly);
 	fSavedWobbliness = _GetWobbliness();
+	fSavedLamp = _Get(AS_GET_COMPOSITED_LAMP_EFFECT, kDefaultLamp);
 	fSavedGlass = _GetValue(AS_GET_COMPOSITED_GLASS, kDefaultGlass);
 	fSavedGlassOpacity = _GetValue(AS_GET_COMPOSITED_GLASS_OPACITY,
 		kDefaultGlassOpacity);
@@ -84,6 +87,9 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 		B_TRANSLATE("More"));
 	fWobblinessSlider->SetHashMarks(B_HASH_MARKS_BOTTOM);
 	fWobblinessSlider->SetHashMarkCount(5);
+	fLampCheckBox = new BCheckBox("lamp",
+		B_TRANSLATE("Lava lamp effect when minimizing"),
+		new BMessage(kMsgLamp));
 
 	// In the order of the values app_server takes
 	BPopUpMenu* glassMenu = new BPopUpMenu("glass");
@@ -112,6 +118,7 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 	fDragTransparencyCheckBox->SetValue(fSavedDragTransparency);
 	fWobblyCheckBox->SetValue(fSavedWobbly);
 	fWobblinessSlider->SetValue(fSavedWobbliness);
+	fLampCheckBox->SetValue(fSavedLamp);
 	if (BMenuItem* item = glassMenu->ItemAt(fSavedGlass))
 		item->SetMarked(true);
 	fGlassOpacitySlider->SetValue(fSavedGlassOpacity);
@@ -128,6 +135,7 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 				.Add(fWobblinessSlider)
 				.SetInsets(B_USE_WINDOW_SPACING, 0, 0, 0)
 				.End()
+			.Add(fLampCheckBox)
 			.AddGroup(B_HORIZONTAL)
 				.Add(fGlassMenuField)
 				.AddGlue()
@@ -159,6 +167,7 @@ CompositorSettingsView::AttachedToWindow()
 	fDragTransparencyCheckBox->SetTarget(this);
 	fWobblyCheckBox->SetTarget(this);
 	fWobblinessSlider->SetTarget(this);
+	fLampCheckBox->SetTarget(this);
 	fGlassMenuField->Menu()->SetTargetForItems(this);
 	fGlassOpacitySlider->SetTarget(this);
 }
@@ -206,6 +215,12 @@ CompositorSettingsView::MessageReceived(BMessage* message)
 			Window()->PostMessage(kMsgUpdate);
 			break;
 
+		case kMsgLamp:
+			_Set(AS_SET_COMPOSITED_LAMP_EFFECT,
+				fLampCheckBox->Value() == B_CONTROL_ON);
+			Window()->PostMessage(kMsgUpdate);
+			break;
+
 		case kMsgGlass:
 		{
 			int32 glass;
@@ -240,6 +255,7 @@ CompositorSettingsView::IsDefaultable()
 			!= kDefaultDragTransparency
 		|| (fWobblyCheckBox->Value() == B_CONTROL_ON) != kDefaultWobbly
 		|| fWobblinessSlider->Value() != kDefaultWobbliness
+		|| (fLampCheckBox->Value() == B_CONTROL_ON) != kDefaultLamp
 		|| fGlassMenuField->Menu()->FindMarkedIndex() != kDefaultGlass
 		|| fGlassOpacitySlider->Value() != kDefaultGlassOpacity;
 }
@@ -259,6 +275,7 @@ CompositorSettingsView::SetDefaults()
 		kDefaultWobbly);
 	_SetWobbliness(kDefaultWobbliness);
 	_UpdateWobbliness();
+	_SetOption(fLampCheckBox, AS_SET_COMPOSITED_LAMP_EFFECT, kDefaultLamp);
 	_SetGlass(kDefaultGlass);
 	_SetGlassOpacity(kDefaultGlassOpacity);
 }
@@ -275,6 +292,7 @@ CompositorSettingsView::IsRevertable()
 			!= fSavedDragTransparency
 		|| (fWobblyCheckBox->Value() == B_CONTROL_ON) != fSavedWobbly
 		|| fWobblinessSlider->Value() != fSavedWobbliness
+		|| (fLampCheckBox->Value() == B_CONTROL_ON) != fSavedLamp
 		|| fGlassMenuField->Menu()->FindMarkedIndex() != fSavedGlass
 		|| fGlassOpacitySlider->Value() != fSavedGlassOpacity;
 }
@@ -297,6 +315,7 @@ CompositorSettingsView::Revert()
 		fSavedWobbly);
 	_SetWobbliness(fSavedWobbliness);
 	_UpdateWobbliness();
+	_SetOption(fLampCheckBox, AS_SET_COMPOSITED_LAMP_EFFECT, fSavedLamp);
 	_SetGlass(fSavedGlass);
 	_SetGlassOpacity(fSavedGlassOpacity);
 }
@@ -327,6 +346,7 @@ CompositorSettingsView::_SetComposited(bool composited)
 	fRoundedCornersCheckBox->SetEnabled(composited);
 	fDragTransparencyCheckBox->SetEnabled(composited);
 	fWobblyCheckBox->SetEnabled(composited);
+	fLampCheckBox->SetEnabled(composited);
 	fGlassMenuField->SetEnabled(composited);
 	_UpdateWobbliness();
 	_UpdateGlass();

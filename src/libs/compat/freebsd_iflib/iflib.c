@@ -5485,6 +5485,9 @@ iflib_device_register(device_t dev, void *sc, if_shared_ctx_t sctx, if_ctx_t *ct
 fail_detach:
 	ether_ifdetach(ctx->ifc_ifp);
 fail_queues:
+	if (ctx->ifc_softc_ctx.isc_intr != IFLIB_INTR_MSIX)
+		iflib_irq_free(ctx, &ctx->ifc_legacy_irq);
+
 	taskqueue_free(ctx->ifc_tq);
 	iflib_tqg_detach(ctx);
 	iflib_tx_structures_free(ctx);
@@ -5550,6 +5553,9 @@ iflib_device_deregister(if_ctx_t ctx)
 	iflib_stop(ctx);
 	CTX_UNLOCK(ctx);
 
+	if (ctx->ifc_softc_ctx.isc_intr != IFLIB_INTR_MSIX)
+		iflib_irq_free(ctx, &ctx->ifc_legacy_irq);
+
 	iflib_rem_pfil(ctx);
 	if (ctx->ifc_led_dev != NULL)
 		led_destroy(ctx->ifc_led_dev);
@@ -5600,6 +5606,7 @@ iflib_tqg_detach(if_ctx_t ctx)
 			taskqgroup_detach(tqg, &txq->ift_task);
 	}
 	for (i = 0, rxq = ctx->ifc_rxqs; i < NRXQSETS(ctx); i++, rxq++) {
+		callout_drain(&rxq->ifr_watchdog);
 		if (rxq->ifr_task.gt_uniq != NULL)
 			taskqgroup_detach(tqg, &rxq->ifr_task);
 	}
@@ -5609,9 +5616,6 @@ static void
 iflib_free_intr_mem(if_ctx_t ctx)
 {
 
-	if (ctx->ifc_softc_ctx.isc_intr != IFLIB_INTR_MSIX) {
-		iflib_irq_free(ctx, &ctx->ifc_legacy_irq);
-	}
 	if (ctx->ifc_softc_ctx.isc_intr != IFLIB_INTR_LEGACY) {
 		pci_release_msi(ctx->ifc_dev);
 	}
@@ -6464,12 +6468,16 @@ iflib_irq_free(if_ctx_t ctx, if_irq_t irq)
 		return;
 #endif
 
-	if (irq->ii_tag)
+	if (irq->ii_tag) {
 		bus_teardown_intr(ctx->ifc_dev, irq->ii_res, irq->ii_tag);
+		irq->ii_tag = NULL;
+	}
 
-	if (irq->ii_res)
+	if (irq->ii_res) {
 		bus_release_resource(ctx->ifc_dev, SYS_RES_IRQ,
 		    rman_get_rid(irq->ii_res), irq->ii_res);
+		irq->ii_res = NULL;
+	}
 }
 
 static int
@@ -6795,7 +6803,8 @@ msi:
 		device_printf(dev, "Using an MSI interrupt\n");
 		scctx->isc_intr = IFLIB_INTR_MSI;
 	} else {
-		scctx->isc_vectors = 1;
+		vectors = 1;
+		scctx->isc_vectors = vectors;
 		device_printf(dev, "Using a Legacy interrupt\n");
 		scctx->isc_intr = IFLIB_INTR_LEGACY;
 	}

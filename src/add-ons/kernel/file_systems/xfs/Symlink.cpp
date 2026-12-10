@@ -19,7 +19,7 @@ Symlink::Symlink(Inode* inode)
 
 Symlink::~Symlink()
 {
-	delete fSymlinkBuffer;
+	delete[] fSymlinkBuffer;
 }
 
 
@@ -51,7 +51,7 @@ Symlink::_FillBuffer()
 	if (fMap.br_state != 0)
 		return B_BAD_VALUE;
 
-	int len = fInode->DirBlockSize();
+	int len = fInode->BlockSize();
 	fSymlinkBuffer = new(std::nothrow) char[len];
 	if (fSymlinkBuffer == NULL)
 		return B_NO_MEMORY;

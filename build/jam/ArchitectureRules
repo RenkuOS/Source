@@ -189,7 +189,7 @@ rule ArchitectureSetup architecture
 		libraryGrist = $(architecture) ;
 	}
 	local i ;
-	for i in be bnetapi debug device game locale mail media midi midi2
+	for i in be bluetooth bnetapi debug device game locale mail media midi midi2
 			network package root screensaver textencoding tracker
 			translation z {
 		local library = lib$(i).so ;
@@ -357,7 +357,8 @@ rule KernelArchitectureSetup architecture
 		;
 
 	# C/C++ flags
-	local ccBaseFlags = -ffreestanding -finline -fno-semantic-interposition ;
+	local ccBaseFlags = -ffreestanding -finline -fno-semantic-interposition
+		-Wno-error=unused-local-typedefs ;
 
 	# Since GCC 13, autovectorization generates code which causes problems
 	# in various virtual machines (bare metal is apparently unaffected.)
@@ -373,7 +374,7 @@ rule KernelArchitectureSetup architecture
 	HAIKU_KERNEL_CCFLAGS = $(HAIKU_CCFLAGS_$(architecture)) $(ccBaseFlags) ;
 	HAIKU_KERNEL_C++FLAGS = $(HAIKU_C++FLAGS_$(architecture)) $(c++BaseFlags) ;
 	HAIKU_KERNEL_PIC_CCFLAGS = ;
-	HAIKU_KERNEL_PIC_LINKFLAGS = -Bsymbolic-functions ;
+	HAIKU_KERNEL_PIC_LINKFLAGS = -Bsymbolic-functions --hash-style=sysv ;
 	HAIKU_KERNEL_ADDON_LINKFLAGS = -Bsymbolic-functions -Wl,--hash-style=sysv ;
 
 	if $(HAIKU_CC_IS_CLANG_$(architecture)) = 1 {
@@ -386,7 +387,7 @@ rule KernelArchitectureSetup architecture
 	HAIKU_BOOT_C++FLAGS = $(HAIKU_C++FLAGS_$(architecture)) $(c++BaseFlags) ;
 	HAIKU_BOOT_OPTIM = -Os ;
 	HAIKU_BOOT_LINKFLAGS = UNUSED ;
-	HAIKU_BOOT_LDFLAGS = -Bstatic ;
+	HAIKU_BOOT_LDFLAGS = -Bstatic --hash-style=sysv ;
 
 	# Any special kernel base addresses
 	if $(HAIKU_BOOT_LOADER_BASE) {

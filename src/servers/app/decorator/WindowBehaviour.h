@@ -33,6 +33,11 @@ public:
 
 	virtual	void				ModifiersChanged(int32 modifiers);
 
+	/*! The window shall follow the pointer, which is at \a where, until the
+	primary mouse button is released.
+	\return false if the window can't be dragged now. */
+	virtual	bool				BeginDrag(BPoint where);
+
 			bool				IsDragging() const { return fIsDragging; }
 			bool				IsResizing() const { return fIsResizing; }
 

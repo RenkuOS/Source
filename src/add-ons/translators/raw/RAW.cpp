@@ -37,6 +37,7 @@
 
 
 static const uint32 kImageBufferCount = 10;
+static const uint32 kMaxIFDDepth = 8;
 static const uint32 kDecodeBufferCount = 2048;
 
 const double xyz_rgb[3][3] = {			/* XYZ from RGB */
@@ -114,6 +115,7 @@ DCRaw::DCRaw(BPositionIO& stream)
 	:
 	fRead(stream),
 	fNumImages(0),
+	fIFDDepth(0),
 	fRawIndex(-1),
 	fThumbIndex(-1),
 	fDNGVersion(0),
@@ -180,7 +182,7 @@ DCRaw::~DCRaw()
 int32
 DCRaw::_AllocateImage()
 {
-	if (fNumImages + 1 == kImageBufferCount)
+	if (fNumImages + 1 >= kImageBufferCount)
 		throw (status_t)B_ERROR;
 
 	return fNumImages++;
@@ -513,7 +515,7 @@ DCRaw::_ParseManufacturerTag(off_t baseOffset)
 			fUniqueID = fRead.Next<uint32>();
 		if (tag.tag == 0x11) {
 			if (_ParseTIFFImageFileDirectory(baseOffset, fRead.Next<uint32>())
-					== B_OK)
+					== B_OK && fNumImages < kImageBufferCount)
 				fNumImages++;
 		}
 		if (tag.tag == 0x14 && tag.length == 2560 && tag.type == 7) {
@@ -2849,6 +2851,10 @@ DCRaw::_ParseTIFFImageFileDirectory(off_t baseOffset, uint32 offset)
 		}
 	}
 
+	// guard against too many images and self-referencing IFDs
+	if (fNumImages >= kImageBufferCount || fIFDDepth >= kMaxIFDDepth)
+		return B_BAD_DATA;
+
 	fRead.Seek(baseOffset + offset, SEEK_SET);
 
 	uint16 tags;
@@ -2857,6 +2863,7 @@ DCRaw::_ParseTIFFImageFileDirectory(off_t baseOffset, uint32 offset)
 		return B_BAD_DATA;
 
 	image_data_info& image = fImages[fNumImages];
+	fIFDDepth++;
 
 	while (tags--) {
 		off_t nextOffset;
@@ -2997,7 +3004,8 @@ DCRaw::_ParseTIFFImageFileDirectory(off_t baseOffset, uint32 offset)
 					off_t nextOffset = fRead.Position() + sizeof(uint32);
 
 					fRead.Seek(fRead.Next<uint32>() + baseOffset, SEEK_SET);
-					if (_ParseTIFFImageFileDirectory(baseOffset) != B_OK)
+					if (_ParseTIFFImageFileDirectory(baseOffset) != B_OK
+						|| fNumImages >= kImageBufferCount)
 						break;
 
 					fNumImages++;
@@ -3328,6 +3336,7 @@ DCRaw::_ParseTIFFImageFileDirectory(off_t baseOffset, uint32 offset)
 		}
 	}
 
+	fIFDDepth--;
 	return B_OK;
 }
 
@@ -3345,6 +3354,8 @@ DCRaw::_ParseTIFFImageFileDirectory(off_t baseOffset)
 		if (status < B_OK)
 			return status;
 
+		if (fNumImages >= kImageBufferCount)
+			break;
 		fNumImages++;
 	}
 

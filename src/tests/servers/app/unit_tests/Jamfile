@@ -13,6 +13,8 @@ UnitTestLib app_server_unit_tests.so :
 	GlassBlurTest.cpp
 	ScreenRotationTest.cpp
 	SimpleTransformTest.cpp
+	WindowLamp.cpp
+	WindowLampTest.cpp
 
 	: be [ TargetLibstdc++ ]
 	;

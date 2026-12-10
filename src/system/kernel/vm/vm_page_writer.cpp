@@ -49,9 +49,14 @@
 #define PAGES_FLUSH_DURATION_LOCAL_QUOTA		(3 * 1000 * 1000)
 #define PAGES_FLUSH_DURATION_GLOBAL_QUOTA		(5 * 1000 * 1000)
 	// target maximum time needed to write out all modified pages, in one & all queues
+#define PAGE_WRITE_DURATION_UNMEASURED			1000
+	// assumed time to write a page (in microseconds) until a device's write
+	// speed has been measured (about 4 MB/s): before that, the quota would not
+	// limit its modified pages at all
 
 ConditionVariable ModifiedPageQueue::sUnderQuotaCondition;
 int64 ModifiedPageQueue::sGlobalModifiedCount = 0;
+int32 ModifiedPageQueue::sActiveQueueCount = 0;
 bigtime_t ModifiedPageQueue::sGlobalEstimatedWriteDuration = -1;
 
 
@@ -733,8 +738,12 @@ ModifiedPageQueue::_PageWriter()
 		else
 			pagesSinceLastSuccessfulWrite = 0;
 
-		if (failedPages == 0 && numPages >= 8)
-			fLastAveragePageWriteDuration = (system_time() - runStart) / numPages;
+		if (failedPages == 0 && numPages >= 8) {
+			// At least 1 us: a device writing into its cache could measure
+			// 0, and a queue with an estimate of 0 would never wait
+			fLastAveragePageWriteDuration
+				= max_c((system_time() - runStart) / numPages, 1);
+		}
 
 		if (!IsOverQuota())
 			sUnderQuotaCondition.NotifyAll();
@@ -854,6 +863,14 @@ vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 
 		usedWrappers = 0;
 
+		if (page != NULL && !page->busy_io) {
+			// The cache removed the page while it was unlocked (the file
+			// shrank, for example): it has no cache to be written to any
+			// more. Done() frees it.
+			wrapper->Done(B_ERROR);
+			page = NULL;
+		}
+
 		if (page != NULL) {
 			transfer.SetTo(NULL, page, maxPages);
 			wrappers[usedWrappers++] = wrapper;
@@ -937,12 +954,21 @@ vm_page_schedule_write_page_range(struct VMCache *cache, uint32 firstPage,
 ModifiedPageQueue::~ModifiedPageQueue()
 {
 	thread_id writerThread = fWriterThread;
-	if (writerThread < 0)
-		return;
+	if (writerThread >= 0) {
+		fWriterThread = -1;
+		fPageWriterCondition.WakeUp();
+		wait_for_thread(writerThread, NULL);
+	}
 
-	fWriterThread = -1;
-	fPageWriterCondition.WakeUp();
-	wait_for_thread(writerThread, NULL);
+	// withdraw what this queue last reported to the global quota
+	InterruptsSpinLocker _(fLock);
+	atomic_add64(&sGlobalModifiedCount, -fLastReportedModifiedCount);
+	atomic_add64(&sGlobalEstimatedWriteDuration,
+		-fLastReportedEstimatedWriteDuration);
+	if (fLastReportedModifiedCount != 0)
+		atomic_add(&sActiveQueueCount, -1);
+	fLastReportedModifiedCount = 0;
+	fLastReportedEstimatedWriteDuration = 0;
 }
 
 
@@ -955,7 +981,7 @@ ModifiedPageQueue::StartWriter(const char* name)
 	}
 
 	fPageWriterCondition.Init("pgwr");
-	fLastAveragePageWriteDuration = 0;
+	fLastAveragePageWriteDuration = PAGE_WRITE_DURATION_UNMEASURED;
 
 	char threadName[B_OS_NAME_LENGTH];
 	snprintf(threadName, sizeof(threadName), "page writer: %s", name);
@@ -976,6 +1002,8 @@ ModifiedPageQueue::IsOverQuota(page_num_t additionalPages)
 	bigtime_t estimatedWriteDuration = (fCount * fLastAveragePageWriteDuration);
 	if ((int64)fCount != fLastReportedModifiedCount
 			|| estimatedWriteDuration != fLastReportedEstimatedWriteDuration) {
+		if ((fCount == 0) != (fLastReportedModifiedCount == 0))
+			atomic_add(&sActiveQueueCount, fCount != 0 ? 1 : -1);
 		atomic_add64(&sGlobalModifiedCount, fCount - fLastReportedModifiedCount);
 		fLastReportedModifiedCount = fCount;
 
@@ -989,8 +1017,17 @@ ModifiedPageQueue::IsOverQuota(page_num_t additionalPages)
 			> PAGES_FLUSH_DURATION_LOCAL_QUOTA)
 		return true;
 
-	return ((atomic_get64(&sGlobalEstimatedWriteDuration) + additionalPagesDuration)
-		> PAGES_FLUSH_DURATION_GLOBAL_QUOTA);
+	bigtime_t globalDuration = atomic_get64(&sGlobalEstimatedWriteDuration);
+	if ((globalDuration + additionalPagesDuration)
+			<= PAGES_FLUSH_DURATION_GLOBAL_QUOTA)
+		return false;
+
+	// The global quota is exceeded. Only make this queue wait if it holds at
+	// least its fair share of that: a fast device with little to write must
+	// not wait until a slow one has written back all its pages.
+	int32 activeQueues = max_c(atomic_get(&sActiveQueueCount), 1);
+	return (estimatedWriteDuration + additionalPagesDuration) * activeQueues
+		>= globalDuration;
 }
 
 

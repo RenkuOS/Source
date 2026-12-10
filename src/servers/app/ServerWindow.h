@@ -113,6 +113,7 @@ public:
 									{ _UpdateCurrentDrawingRegion(); };
 
 private:
+			bool				_HasOwnView(View* view);
 			View*				_CreateView(BPrivate::LinkReceiver &link,
 									View **_parent);
 

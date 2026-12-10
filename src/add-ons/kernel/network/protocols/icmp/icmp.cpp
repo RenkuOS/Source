@@ -698,17 +698,18 @@ icmp_error_reply(net_protocol* protocol, net_buffer* buffer, net_error error,
 	if (status == B_OK) {
 		net_domain* domain = get_domain(buffer);
 		if (domain == NULL)
-			return B_ERROR;
+			status = B_ERROR;
+		else {
+			*ICMPChecksumField(reply)
+				= gBufferModule->checksum(reply, 0, reply->size, true);
 
-		*ICMPChecksumField(reply)
-			= gBufferModule->checksum(reply, 0, reply->size, true);
+			reply->protocol = IPPROTO_ICMP;
 
-		reply->protocol = IPPROTO_ICMP;
+			TRACE("  send ICMP message %p to %s\n", reply, AddressString(
+					domain->address_module, reply->destination, true).Data());
 
-		TRACE("  send ICMP message %p to %s\n", reply, AddressString(
-				domain->address_module, reply->destination, true).Data());
-
-		status = domain->module->send_data(NULL, reply);
+			status = domain->module->send_data(NULL, reply);
+		}
 	}
 	if (status != B_OK)
 		gBufferModule->free(reply);

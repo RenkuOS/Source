@@ -32,6 +32,7 @@
 
 extern char* gDeviceNames[];
 extern radeon_info* gDeviceInfo[];
+extern char* gRenderNodeNames[];
 extern pci_module_info* gPCI;
 extern mutex gLock;
 

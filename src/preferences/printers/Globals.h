@@ -15,6 +15,7 @@
 
 BString ActivePrinterName();
 status_t GetPrinterServerMessenger(BMessenger& msgr);
+BString TransportLabel(const BString& transport);
 
 #endif // GLOBALS_H
 
