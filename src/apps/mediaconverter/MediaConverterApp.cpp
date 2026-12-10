@@ -196,15 +196,18 @@ BEntry
 MediaConverterApp::_CreateOutputFile(BDirectory directory,
 	entry_ref* ref, media_file_format* outputFormat)
 {
-	BString name(ref->name);
-	// create output file name
-	int32 extIndex = name.FindLast('.');
-	if (extIndex != B_ERROR)
-		name.Truncate(extIndex + 1);
-	else
-		name.Append(".");
+	// create output file name: the input's name with the format's extension
+	BString baseName(ref->name);
+	int32 extIndex = baseName.FindLast('.');
+	if (extIndex > 0)
+		baseName.Truncate(extIndex);
 
-	name.Append(outputFormat->file_extension);
+	BString extension;
+	if (outputFormat->file_extension[0] != '\0')
+		extension << "." << outputFormat->file_extension;
+
+	BString name(baseName);
+	name << extension;
 
 	BEntry directoryEntry;
 	directory.GetEntry(&directoryEntry);
@@ -222,13 +225,11 @@ MediaConverterApp::_CreateOutputFile(BDirectory directory,
 	BEntry outEntry;
 
 	if (inEntry.InitCheck() == B_OK) {
-		// ensure that output name is unique
-		int32 len = name.Length();
-		int32 i = 1;
-		while (directory.Contains(name.String())) {
-			name.Truncate(len);
-			name << " " << i;
-			i++;
+		// ensure that output name is unique; the number goes before the
+		// extension, so the file keeps it
+		for (int32 i = 1; directory.Contains(name.String()); i++) {
+			name = baseName;
+			name << " " << i << extension;
 		}
 		outEntry.SetTo(&directory, name.String());
 	}
