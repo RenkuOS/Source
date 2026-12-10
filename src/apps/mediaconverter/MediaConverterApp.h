@@ -51,6 +51,8 @@ class MediaConverterApp : public BApplication {
 			thread_id			fConvertThreadID;
 			bool				fConverting;
 	volatile bool				fCancel;
+			bool				fDirectoryAlertShown;
+			bool				fMultiTrackAlertShown;
 };
 
 #endif // MEDIA_CONVERTER_APP_H
