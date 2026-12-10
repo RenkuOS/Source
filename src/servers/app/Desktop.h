@@ -256,6 +256,7 @@ public:
 			void				Redraw();
 			void				RedrawBackground();
 			void				WindowShapesChanged();
+			void				RoundedCornersChanged();
 
 			bool				ReloadDecor(DecorAddOn* oldDecor);
 
