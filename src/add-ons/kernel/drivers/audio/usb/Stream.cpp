@@ -29,6 +29,9 @@ Stream::Stream(Device* device, size_t interface, usb_interface_list* List)
 	fStatus(B_NO_INIT),
 	fStartFailures(0),
 	fConsecutiveErrors(0),
+	fErrorRetries(0),
+	fErrorParkTime(0),
+	fGoodCompletions(0),
 	fErrorParked(0),
 	fUSBConfig(NULL),
 	fArmed(false),
@@ -75,6 +78,8 @@ Stream::Stream(Device* device, size_t interface, usb_interface_list* List)
 	fErrorCount(0),
 	fOverflowCount(0),
 	fMaxPending(0),
+	fMirroredRejected(0),
+	fCarryDroppedFrames(0),
 	fStartingFrame(0),
 	fNextStartFrame(0),
 	fFrameChainValid(false),
@@ -411,6 +416,12 @@ Stream::OnRemove()
 void
 Stream::_ReportRunHealth()
 {
+	if (fMirroredRejected != 0 || fCarryDroppedFrames != 0) {
+		TRACE(ERR, "pb run summary: %" B_PRIu32 " capture packet sizes too"
+			" far from the playback rate to replay, %" B_PRIu32 " staged"
+			" frames dropped\n", fMirroredRejected, fCarryDroppedFrames);
+	}
+
 	if (fGapCount == 0 && fMediaLateCount == 0 && fErrorCount == 0
 		&& fOverflowCount == 0)
 		return;
@@ -601,6 +612,7 @@ Stream::_SetupBuffers()
 	// the Stop() below before any new endpoint is armed.
 	fStartFailures = 0;
 	atomic_set(&fErrorParked, 0);
+	atomic_set(&fErrorRetries, 0);
 
 	// allocate buffer for worst (maximal size) case
 	TypeIFormatDescriptor* format = static_cast<TypeIFormatDescriptor*>(
@@ -1216,6 +1228,7 @@ Stream::OnReattach(usb_device device, const usb_configuration_info* config)
 	// parked the stream died with the old device, so clear that too.
 	fStartFailures = 0;
 	atomic_set(&fErrorParked, 0);
+	atomic_set(&fErrorRetries, 0);
 
 	// The replugged device was power cycled and lost its sampling rate. R1
 	// rates are per endpoint, so each stream restores its own here. An R2
@@ -1382,12 +1395,15 @@ Stream::_Start()
 		fLastStageLog = 0;
 		fLastCompleteTime = 0;
 		atomic_set(&fConsecutiveErrors, 0);
+		atomic_set(&fGoodCompletions, 0);
 		fGapCount = 0;
 		fMaxGap = 0;
 		fMediaLateCount = 0;
 		fErrorCount = 0;
 		fOverflowCount = 0;
 		fMaxPending = 0;
+		fMirroredRejected = 0;
+		fCarryDroppedFrames = 0;
 
 		// ISODIAG counters are per-run, like everything above: a cumulative
 		// figure spanning several starts cannot be compared against a single
@@ -1474,6 +1490,47 @@ Stream::Stop()
 	gUSBModule->cancel_queued_transfers(fStreamEndpoint);
 
 	return B_OK;
+}
+
+
+bigtime_t
+Stream::ErrorParkRetryIn()
+{
+	if (atomic_get(&fErrorParked) == 0 || fDevice->fRemoved
+		|| fStartFailures >= kMaxStartFailures
+		|| atomic_get(&fErrorRetries) >= kMaxErrorRetries
+		|| (gSkipInputStreams && fIsInput))
+		return B_INFINITE_TIMEOUT;
+
+	bigtime_t due = fErrorParkTime + kErrorRetryDelay;
+	bigtime_t now = system_time();
+	return due > now ? due - now : 0;
+}
+
+
+bool
+Stream::RetryAfterErrorPark()
+{
+	if (ErrorParkRetryIn() != 0)
+		return false;
+
+	// The dead run must be gone before the next Start() re-selects the
+	// alternate: that destroys the endpoints, and transfers still outstanding
+	// on them panic Pipe::~Pipe() (see fErrorParked). This is what a format
+	// change does too (_SetupBuffers() calls Stop()). The cap already cleared
+	// fIsRunning, so Stop() itself would not wait for completions still inside
+	// _TransferCallback(): wait for those here, then let Stop() cancel what is
+	// still queued.
+	while (atomic_get(&fInsideNotify) != 0)
+		snooze(100);
+	Stop();
+
+	int32 retry = atomic_add(&fErrorRetries, 1) + 1;
+	atomic_set(&fErrorParked, 0);
+	TRACE(ERR, "%s stream: starting again after transfer errors (retry %d of "
+		"%d)\n", fIsInput ? "input" : "output", (int)retry,
+		(int)kMaxErrorRetries);
+	return true;
 }
 
 
@@ -1695,8 +1752,28 @@ Stream::_QueueNextTransfer(size_t mediaSlot, size_t queuedBuffer, bool start,
 				availableBytes / stride, stride, emitted);
 
 			size_t consumed = emitted * stride;
+			size_t carryStart = consumed;
 			fPlaybackCarryLength = availableBytes - consumed;
-			memcpy(fPlaybackCarry, scratch + consumed, fPlaybackCarryLength);
+
+			// The remainder has room for 8 x wMaxPacketSize (see
+			// _SetupBuffers), and the next transfer stages it in front of a
+			// whole media buffer in a slot with exactly that much to spare.
+			// A transfer normally sends all but less than one packet of what
+			// it staged, but one that runs out of packet descriptors first
+			// leaves more. When the device's packets are far smaller than
+			// this stream's rate needs, that is most of a buffer per
+			// transfer, and the remainder, unbounded, was copied past the end
+			// of the staging area: a kernel page fault on the host
+			// controller's completion thread. Keep the newest frames that fit
+			// and drop the oldest; the run summary counts them.
+			size_t carryLimit = 8 * (size_t)fMaxPacketSize / stride * stride;
+			if (fPlaybackCarryLength > carryLimit) {
+				size_t dropped = fPlaybackCarryLength - carryLimit;
+				fCarryDroppedFrames += dropped / stride;
+				carryStart += dropped;
+				fPlaybackCarryLength = carryLimit;
+			}
+			memcpy(fPlaybackCarry, scratch + carryStart, fPlaybackCarryLength);
 
 			// The per-second "pb sched" diagnostic that measured this path lived
 			// here (packets / bytes / carry / freqm / non-zero counts). It did
@@ -1706,10 +1783,12 @@ Stream::_QueueNextTransfer(size_t mediaSlot, size_t queuedBuffer, bool start,
 			// compared against a no_feedback control. See
 			// docs/NEXT-SESSION-usb-audio.md.
 			//
-			// It did leave one unfixed finding: fPlaybackCarryLength grows
-			// monotonically (~one frame per second, never draining) against a
-			// fixed 8 * wMaxPacketSize carry budget, so it overflows in roughly
-			// 8 minutes of continuous playback. Measured, not yet fixed.
+			// It also measured fPlaybackCarryLength growing monotonically
+			// (~one frame per second, never draining) against the fixed
+			// 8 * wMaxPacketSize carry budget, which it would outgrow in
+			// roughly 8 minutes of continuous playback. The bound above keeps
+			// that from writing past the staging area; the cause of the
+			// growth itself is not known.
 			status = gUSBModule->queue_isochronous(fStreamEndpoint,
 				scratch, consumed, descriptors, packetsCount,
 				&fStartingFrame, USB_ISO_ASAP,
@@ -1886,6 +1965,17 @@ Stream::_FillPlaybackPackets(usb_iso_packet_descriptor* descriptors,
 	} else
 		freqm = (uint32)atomic_get(&fCurrentFreq);
 
+	// The frame counts a mirrored packet may carry: this stream's nominal
+	// rate per service interval, in the same window freqm is clamped to,
+	// widened to whole frames, since a packet is a frame over or under the
+	// exact figure. A capture packet outside it is not clock drift but a
+	// capture stream at another rate (see the loop below). fNominalFreq is
+	// per microframe; a full-speed interval counts 1 ms frames.
+	uint32 intervalShift = fDataInterval + (fDevice->fHighSpeed ? 0 : 3);
+	uint32 mirroredMin = (uint32)((((uint64)fNominalFreq
+		- fNominalFreq / 128) << intervalShift) >> 16);
+	uint32 mirroredMax = (uint32)(((((uint64)fNominalFreq
+		+ fNominalFreq / 128) << intervalShift) + 0xffff) >> 16);
 
 	emitted = 0;
 	size_t count = 0;
@@ -1943,6 +2033,19 @@ Stream::_FillPlaybackPackets(usb_iso_packet_descriptor* descriptors,
 			// packet in its place so the interval alignment is kept -- also,
 			// an empty isochronous OUT packet cannot be queued on this stack.
 			fDevice->PopFeedbackPacket();
+			useMirrored = false;
+		}
+		if (useMirrored
+			&& (mirrored < mirroredMin || mirrored > mirroredMax)) {
+			// The capture stream runs at another rate: on a device whose
+			// input and output share a clock, a rate set on one direction
+			// only. Replaying its sizes would send a fraction or a multiple of
+			// the frames each interval needs at this stream's rate; a
+			// fraction left most of every buffer staged (see the carry bound
+			// in _QueueNextTransfer). Size the packet from the rate law, as
+			// for a missed interval.
+			fDevice->PopFeedbackPacket();
+			fMirroredRejected++;
 			useMirrored = false;
 		}
 		if (useMirrored) {
@@ -2368,6 +2471,7 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 	// tight enough on its own. The controller-side rate limit in
 	// xhci.cpp:HandleTransferComplete is what actually stops the livelock.
 	if (status != B_OK) {
+		atomic_set(&stream->fGoodCompletions, 0);
 		if (atomic_add(&stream->fConsecutiveErrors, 1) + 1
 				>= kMaxConsecutiveTransferErrors) {
 			// Stop the ring rather than this one buffer: fIsRunning is what the
@@ -2377,19 +2481,37 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 			// And park it, or the media node's next buffer exchange starts it
 			// straight back up -- through set_alt_interface(), which destroys
 			// endpoints this dead run still has transfers on, panicking in
-			// Pipe::~Pipe(). See fErrorParked.
+			// Pipe::~Pipe(). See fErrorParked. RetryAfterErrorPark() reaps
+			// those transfers before it lets the stream start again.
+			stream->fErrorParkTime = system_time();
 			atomic_set(&stream->fErrorParked, 1);
-			TRACE(ERR, "%s stream stopped after %d consecutive transfer "
-				"errors (last %#010x) -- the device is not completing "
-				"transfers; not re-queueing. It will not be retried until the "
-				"format changes or the device is replugged.\n",
-				stream->fIsInput ? "input" : "output",
-				(int)kMaxConsecutiveTransferErrors, (unsigned int)status);
+			int32 retries = atomic_get(&stream->fErrorRetries);
+			if (retries < kMaxErrorRetries) {
+				TRACE(ERR, "%s stream stopped after %d consecutive transfer "
+					"errors (last %#010x); retrying in %d ms (retry %d of "
+					"%d).\n", stream->fIsInput ? "input" : "output",
+					(int)kMaxConsecutiveTransferErrors, (unsigned int)status,
+					(int)(kErrorRetryDelay / 1000), (int)retries + 1,
+					(int)kMaxErrorRetries);
+			} else {
+				TRACE(ERR, "%s stream stopped after %d consecutive transfer "
+					"errors (last %#010x), %d retries failed -- the device is "
+					"not completing transfers; not re-queueing. It will not be "
+					"retried until the format changes or the device is "
+					"replugged.\n", stream->fIsInput ? "input" : "output",
+					(int)kMaxConsecutiveTransferErrors, (unsigned int)status,
+					(int)retries);
+			}
 			atomic_add(&stream->fInsideNotify, -1);
 			return;
 		}
-	} else
+	} else {
 		atomic_set(&stream->fConsecutiveErrors, 0);
+		// A run that has worked for a while earns the stream its retries back.
+		if (atomic_add(&stream->fGoodCompletions, 1) + 1
+				== kGoodCompletionsToResetRetries)
+			atomic_set(&stream->fErrorRetries, 0);
+	}
 
 	// Count completions arriving much later than one buffer duration: the
 	// completion path stalled and the endpoint ring may have run dry, an

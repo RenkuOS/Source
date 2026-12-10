@@ -187,6 +187,98 @@ ComputeHdmiDpll(int freq, int* Pdiv, int* Qdiv, int* Kdiv, uint32* bestdco)
  * icl_dp_combo_pll_*_values). BIOSes with a 38.4MHz reference program half the DCO fraction
  * (display WA #22010492432), which reads back as ~8090MHz; ProgramPLL() applies that WA.
  */
+/*!	The link clock a running combo PHY DPLL generates, in kHz (270000 for a
+	2.7 Gbit/s DP link), read back from its registers like Linux
+	icl_ddi_combo_pll_get_freq(). 0 if the DPLL is not enabled and locked, or
+	if its dividers make no sense.
+*/
+uint32
+ComboDpllLinkRate(int which)
+{
+	uint32 enableRegister;
+	uint32 cfgcr0Register;
+	uint32 cfgcr1Register;
+	switch (which) {
+		case 0:
+			enableRegister = TGL_DPLL0_ENABLE;
+			cfgcr0Register = TGL_DPLL0_CFGCR0;
+			cfgcr1Register = TGL_DPLL0_CFGCR1;
+			break;
+		case 1:
+			enableRegister = TGL_DPLL1_ENABLE;
+			cfgcr0Register = TGL_DPLL1_CFGCR0;
+			cfgcr1Register = TGL_DPLL1_CFGCR1;
+			break;
+		default:
+			return 0;
+	}
+
+	uint32 enable = read32(enableRegister);
+	if ((enable & TGL_DPLL_ENABLE) == 0 || (enable & TGL_DPLL_LOCK) == 0)
+		return 0;
+
+	uint32 cfgcr0 = read32(cfgcr0Register);
+	uint32 cfgcr1 = read32(cfgcr1Register);
+
+	uint32 pdiv;
+	switch (cfgcr1 & TGL_DPLL_PDIV) {
+		case TGL_DPLL_PDIV_2:
+			pdiv = 2;
+			break;
+		case TGL_DPLL_PDIV_3:
+			pdiv = 3;
+			break;
+		case TGL_DPLL_PDIV_5:
+			pdiv = 5;
+			break;
+		case TGL_DPLL_PDIV_7:
+			pdiv = 7;
+			break;
+		default:
+			return 0;
+	}
+
+	uint32 kdiv;
+	switch (cfgcr1 & TGL_DPLL_KDIV) {
+		case TGL_DPLL_KDIV_1:
+			kdiv = 1;
+			break;
+		case TGL_DPLL_KDIV_2:
+			kdiv = 2;
+			break;
+		case TGL_DPLL_KDIV_3:
+			kdiv = 3;
+			break;
+		default:
+			return 0;
+	}
+
+	uint32 qdiv = 1;
+	if ((cfgcr1 & TGL_DPLL_QDIV_ENABLE) != 0) {
+		qdiv = (cfgcr1 & TGL_DPLL_QDIV_RATIO) >> TGL_DPLL_QDIV_RATIO_SHIFT;
+		if (qdiv == 0)
+			return 0;
+	}
+
+	// The DPLL divides a 38.4 MHz reference by two, and on Gen12 the BIOS
+	// programs half the DCO fraction then (see ProgramPLL()).
+	uint32 referenceKhz = gInfo->shared_info->pll_info.reference_frequency;
+	bool doubleFraction = false;
+	if (referenceKhz == 38400) {
+		referenceKhz = 19200;
+		doubleFraction = gInfo->shared_info->device_type.Generation() >= 12;
+	}
+
+	uint64 dcoKhz = (uint64)(cfgcr0 & TGL_DPLL_DCO_INTEGER) * referenceKhz;
+	uint64 fraction = (cfgcr0 & TGL_DPLL_DCO_FRACTION) >> TGL_DPLL_DCO_FRACTION_SHIFT;
+	if (doubleFraction)
+		fraction *= 2;
+	dcoKhz += fraction * referenceKhz / 0x8000;
+
+	return dcoKhz / (pdiv * qdiv * kdiv * 5);
+}
+
+
 bool
 ComputeDisplayPortDpll(int freq, int* Pdiv, int* Qdiv, int* Kdiv, uint32* bestdco)
 {

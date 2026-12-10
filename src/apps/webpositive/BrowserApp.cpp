@@ -315,6 +315,9 @@ BrowserApp::MessageReceived(BMessage* message)
 		// Accessing the default instance will load the history from disk.
 		BrowsingHistory::DefaultInstance();
 		break;
+	case MSG_SAVE_BROWSING_HISTORY:
+		BrowsingHistory::DefaultInstance()->SaveIfNeeded();
+		break;
 	case B_SILENT_RELAUNCH:
 		_CreateNewPage("");
 		break;

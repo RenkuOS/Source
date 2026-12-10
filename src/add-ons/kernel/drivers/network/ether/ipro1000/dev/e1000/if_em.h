@@ -543,6 +543,8 @@ struct e1000_softc {
 	u32			pba;
 	int			link_mask;
 	int			tso_automasked;
+	u32			phy_hang_count;
+	u32			phy_hang_check_pending;
 
 	u64			que_mask;
 

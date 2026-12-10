@@ -19,6 +19,7 @@
 #include "ServerWindow.h"
 #include "Window.h"
 #include "WindowBuffer.h"
+#include "WindowLamp.h"
 #include "WindowShape.h"
 #include "WindowWobble.h"
 
@@ -45,6 +46,10 @@ static const int64 kMinBandedPixels = 256 * 256;
 // How long to wait for an application to zoom its window
 static const bigtime_t kZoomTimeout = 500000;
 
+// How long a restored window may take to draw itself before it pours out of
+// the point it was restored from
+static const bigtime_t kRestoreTimeout = 500000;
+
 // A wobbling window is drawn as a mesh of cells about this many pixels wide.
 static const int32 kWobbleCell = 24;
 static const int32 kMaxWobbleCells = 48;
@@ -61,6 +66,16 @@ struct Compositor::Wobble {
 	bool				released;
 	BPoint				grab;
 	uint8				wobbliness;
+
+	// Pouring into a point as it is minimized, or out of it as it is
+	// restored, instead of wobbling. A minimized window is hidden, and its
+	// buffer gone: it is drawn from a copy of it.
+	bool				isLamp;
+	WindowLamp			lamp;
+	BPoint				lampPoint;
+	bigtime_t			lampDeadline;
+	std::vector<uint8>	snapshot;
+	uint32				snapshotBytesPerRow;
 
 	// Waiting for the application to zoom the window, which was here
 	bool				zooming;
@@ -425,6 +440,36 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 	WindowList& windows = fDesktop->CurrentWindows();
 	int32 workspace = fDesktop->CurrentWorkspace();
 	size_t layerCount = 0;
+
+	// Windows that pour into a point as they are minimized are hidden
+	// already, and go over everything else.
+	for (size_t i = 0; i < fWobbles.size(); i++) {
+		Wobble* wobble = fWobbles[i];
+		if (!wobble->isLamp || !wobble->ready || wobble->snapshot.empty()
+			|| !remaining.Intersects(wobble->bounds)) {
+			continue;
+		}
+
+		if (layerCount == fLayers.size()) {
+			Layer* layer = new(std::nothrow) Layer;
+			if (layer == NULL)
+				break;
+			fLayers.push_back(layer);
+		}
+
+		Layer* layer = fLayers[layerCount];
+		layer->region = remaining;
+		layer->region.IntersectWith(&wobble->area);
+		layer->shadow.MakeEmpty();
+		if (layer->region.CountRects() == 0)
+			continue;
+
+		layer->window = wobble->window;
+		layer->alpha = 255;
+		layer->wobble = wobble;
+		layerCount++;
+	}
+
 	for (Window* window = windows.LastWindow();
 			window != NULL && remaining.CountRects() > 0;
 			window = window->PreviousWindow(workspace)) {
@@ -438,6 +483,9 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 
 		const WindowShape& shape = window->Shape();
 		Wobble* wobble = _WobbleFor(window);
+		// A restored window is drawn once it pours out of the point.
+		if (wobble != NULL && wobble->isLamp && !wobble->ready)
+			continue;
 		if (wobble != NULL && (!wobble->ready || wobble->flat))
 			wobble = NULL;
 
@@ -1184,6 +1232,28 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 // #pragma mark - wobbling windows
 
 
+/*!	Adds a wobble for \a window, not yet started. The wobble lock must be
+	held.
+*/
+Compositor::Wobble*
+Compositor::_NewWobble(Window* window)
+{
+	Wobble* wobble = new(std::nothrow) Wobble;
+	if (wobble == NULL)
+		return NULL;
+
+	wobble->window = window;
+	wobble->ready = false;
+	wobble->isLamp = false;
+	wobble->zooming = false;
+	wobble->grabPending = false;
+	wobble->released = false;
+	wobble->flat = false;
+	fWobbles.push_back(wobble);
+	return wobble;
+}
+
+
 void
 Compositor::StartWobble(Window* window, BPoint grab, uint8 wobbliness)
 {
@@ -1191,16 +1261,12 @@ Compositor::StartWobble(Window* window, BPoint grab, uint8 wobbliness)
 		BAutolock _(fWobbleLock);
 
 		Wobble* wobble = _WobbleFor(window);
-		if (wobble == NULL) {
-			wobble = new(std::nothrow) Wobble;
-			if (wobble == NULL)
-				return;
-
-			wobble->window = window;
-			wobble->ready = false;
-			wobble->zooming = false;
-			fWobbles.push_back(wobble);
-		}
+		if (wobble != NULL && wobble->isLamp)
+			return;
+		if (wobble == NULL)
+			wobble = _NewWobble(window);
+		if (wobble == NULL)
+			return;
 
 		wobble->grab = grab;
 		wobble->wobbliness = wobbliness;
@@ -1222,19 +1288,15 @@ Compositor::StartZoomWobble(Window* window, uint8 wobbliness)
 		if (_WobbleFor(window) != NULL)
 			return;
 
-		Wobble* wobble = new(std::nothrow) Wobble;
+		Wobble* wobble = _NewWobble(window);
 		if (wobble == NULL)
 			return;
 
-		wobble->window = window;
-		wobble->ready = false;
-		wobble->grabPending = false;
 		wobble->released = true;
 		wobble->wobbliness = wobbliness;
 		wobble->zooming = true;
 		wobble->zoomFrom = window->Shape().Bounds();
 		wobble->zoomDeadline = system_time() + kZoomTimeout;
-		fWobbles.push_back(wobble);
 	}
 
 	_ScheduleFrame();
@@ -1249,6 +1311,92 @@ Compositor::ReleaseWobble(Window* window)
 	Wobble* wobble = _WobbleFor(window);
 	if (wobble != NULL)
 		wobble->released = true;
+}
+
+
+/*!	The window is about to be hidden as it is minimized: it pours into the
+	point instead of vanishing. Its buffer is copied now, as it goes away when
+	it is hidden. All windows must be locked.
+*/
+void
+Compositor::StartMinimizeLamp(Window* window, BPoint point)
+{
+	if (window->IsHidden() || !window->IsBufferReady())
+		return;
+
+	const WindowBuffer& buffer = window->BufferInterface()->Buffer();
+	if (buffer.InitCheck() != B_OK)
+		return;
+
+	{
+		BAutolock _(fWobbleLock);
+
+		// What it was doing before is over: what it last drew has to go.
+		Wobble* wobble = _WobbleFor(window);
+		if (wobble != NULL && wobble->ready)
+			Composite(wobble->area);
+		if (wobble == NULL)
+			wobble = _NewWobble(window);
+		if (wobble == NULL)
+			return;
+
+		wobble->isLamp = true;
+		wobble->zooming = false;
+		wobble->grabPending = false;
+		wobble->released = false;
+		_InitWobbleMasks(wobble);
+
+		const BRect bufferFrame = buffer.Frame();
+		const uint32 rowBytes = (uint32)wobble->bufferWidth * 4;
+		wobble->snapshotBytesPerRow = rowBytes;
+		wobble->snapshot.resize((size_t)rowBytes * wobble->bufferHeight);
+		const uint8* source = buffer.PixelAt((int32)bufferFrame.left,
+			(int32)bufferFrame.top);
+		for (int32 y = 0; y < wobble->bufferHeight; y++) {
+			memcpy(&wobble->snapshot[(size_t)y * rowBytes],
+				source + (size_t)y * buffer.BytesPerRow(), rowBytes);
+		}
+
+		wobble->lamp.SetTo(window->Shape().Bounds(), point, true,
+			system_time());
+		wobble->flat = false;
+		_UpdateWobbleArea(wobble);
+		wobble->ready = true;
+	}
+
+	_ScheduleFrame();
+}
+
+
+/*!	The window has been shown again after it was minimized: once it has
+	drawn itself, it pours out of the point.
+*/
+void
+Compositor::StartRestoreLamp(Window* window, BPoint point)
+{
+	{
+		BAutolock _(fWobbleLock);
+
+		// What it was doing before is over: what it last drew has to go.
+		Wobble* wobble = _WobbleFor(window);
+		if (wobble != NULL && wobble->ready)
+			Composite(wobble->area);
+		if (wobble == NULL)
+			wobble = _NewWobble(window);
+		if (wobble == NULL)
+			return;
+
+		wobble->ready = false;
+		wobble->isLamp = true;
+		wobble->zooming = false;
+		wobble->grabPending = false;
+		wobble->released = false;
+		wobble->snapshot.clear();
+		wobble->lampPoint = point;
+		wobble->lampDeadline = system_time() + kRestoreTimeout;
+	}
+
+	_ScheduleFrame();
 }
 
 
@@ -1297,6 +1445,16 @@ Compositor::_StepWobbles()
 
 	for (size_t i = 0; i < fWobbles.size();) {
 		Wobble* wobble = fWobbles[i];
+
+		if (wobble->isLamp) {
+			if (_StepLamp(wobble, now, damage))
+				i++;
+			else {
+				delete wobble;
+				fWobbles.erase(fWobbles.begin() + i);
+			}
+			continue;
+		}
 
 		Window* window = windows.FirstWindow();
 		while (window != NULL && window != wobble->window)
@@ -1376,6 +1534,50 @@ Compositor::_StepWobbles()
 }
 
 
+/*!	Moves a window that pours into or out of a point on, and notes what has
+	to be drawn again. Returns false once it is over. The wobble lock must be
+	held.
+*/
+bool
+Compositor::_StepLamp(Wobble* wobble, bigtime_t now, BRegion& damage)
+{
+	Window* window = wobble->window;
+	const bool minimizing = !wobble->snapshot.empty();
+
+	if (!wobble->ready) {
+		// A restored window pours out once it has been shown, and has drawn
+		// itself.
+		if (now >= wobble->lampDeadline)
+			return false;
+		if (window->IsHidden() || !window->IsBufferReady())
+			return true;
+		_InitWobble(wobble);
+		damage.Include(&wobble->area);
+		return true;
+	}
+
+	// Shown again while it poured into the point, or hidden again while it
+	// poured out of it
+	if (window->IsHidden() != minimizing) {
+		damage.Include(&wobble->area);
+		damage.Include(wobble->lamp.Frame());
+		return false;
+	}
+
+	damage.Include(&wobble->area);
+	if (!wobble->lamp.Step(now)) {
+		// From now on, a restored window is drawn as it is.
+		if (!minimizing)
+			damage.Include(wobble->lamp.Frame());
+		return false;
+	}
+
+	_UpdateWobbleArea(wobble);
+	damage.Include(&wobble->area);
+	return true;
+}
+
+
 Compositor::Wobble*
 Compositor::_WobbleFor(const Window* window) const
 {
@@ -1396,7 +1598,10 @@ Compositor::_InitWobble(Wobble* wobble)
 	const BRect frame = window->Shape().Bounds();
 	_InitWobbleMasks(wobble);
 
-	if (wobble->zooming) {
+	if (wobble->isLamp) {
+		// It pours out of the point it was restored from.
+		wobble->lamp.SetTo(frame, wobble->lampPoint, false, system_time());
+	} else if (wobble->zooming) {
 		// It starts out where it was before, and is pulled into its new
 		// frame.
 		wobble->model.SetTo(wobble->zoomFrom, wobble->zoomFrom.LeftTop(),
@@ -1416,8 +1621,9 @@ Compositor::_InitWobble(Wobble* wobble)
 
 /*!	The corners of the cells a wobbling window is drawn with, on the screen.
 */
+template<typename Model>
 static void
-wobble_mesh(const WindowWobble& model, int32 width, int32 height,
+wobble_mesh(const Model& model, int32 width, int32 height,
 	BPoint* points, int32& columns, int32& rows)
 {
 	columns = max_c(4, min_c(kMaxWobbleCells, width / kWobbleCell));
@@ -1428,6 +1634,23 @@ wobble_mesh(const WindowWobble& model, int32 width, int32 height,
 			points[row * (columns + 1) + column] = model.PointAt(
 				(float)column / columns, (float)row / rows);
 		}
+	}
+}
+
+
+/*!	The corners of the cells \a wobble is drawn with now, along its springs
+	or its funnel.
+*/
+void
+Compositor::_WobbleMesh(const Wobble* wobble, BPoint* points, int32& columns,
+	int32& rows) const
+{
+	if (wobble->isLamp) {
+		wobble_mesh(wobble->lamp, wobble->width, wobble->height, points,
+			columns, rows);
+	} else {
+		wobble_mesh(wobble->model, wobble->width, wobble->height, points,
+			columns, rows);
 	}
 }
 
@@ -1449,8 +1672,7 @@ Compositor::_UpdateWobbleArea(Wobble* wobble)
 
 	BPoint points[(kMaxWobbleCells + 1) * (kMaxWobbleCells + 1)];
 	int32 columns, rows;
-	wobble_mesh(wobble->model, wobble->width, wobble->height, points, columns,
-		rows);
+	_WobbleMesh(wobble, points, columns, rows);
 
 	const int32 blockColumns = (columns + 7) / 8;
 	const int32 blockRows = (rows + 7) / 8;
@@ -1648,25 +1870,33 @@ void
 Compositor::_DrawWobble(RenderingBuffer* target, Window* window,
 	const Wobble* wobble, const BRegion& region, uint8 alpha)
 {
-	const WindowBuffer& buffer = window->BufferInterface()->Buffer();
-	if (buffer.InitCheck() != B_OK)
-		return;
+	const uint8* pixels = NULL;
+	uint32 bytesPerRow = 0;
+	if (!wobble->snapshot.empty()) {
+		// A minimized window, which has no buffer anymore
+		pixels = &wobble->snapshot[0];
+		bytesPerRow = wobble->snapshotBytesPerRow;
+	} else {
+		const WindowBuffer& buffer = window->BufferInterface()->Buffer();
+		if (buffer.InitCheck() != B_OK)
+			return;
 
-	// The window has changed size, and the springs stop in the next frame.
-	BRect bufferFrame = buffer.Frame();
-	if (bufferFrame.IntegerWidth() + 1 != wobble->bufferWidth
-		|| bufferFrame.IntegerHeight() + 1 != wobble->bufferHeight) {
-		return;
+		// The window has changed size, and the springs stop in the next
+		// frame.
+		BRect bufferFrame = buffer.Frame();
+		if (bufferFrame.IntegerWidth() + 1 != wobble->bufferWidth
+			|| bufferFrame.IntegerHeight() + 1 != wobble->bufferHeight) {
+			return;
+		}
+
+		pixels = buffer.PixelAt((int32)bufferFrame.left,
+			(int32)bufferFrame.top);
+		bytesPerRow = buffer.BytesPerRow();
 	}
-
-	const uint8* pixels = buffer.PixelAt((int32)bufferFrame.left,
-		(int32)bufferFrame.top);
-	const uint32 bytesPerRow = buffer.BytesPerRow();
 
 	BPoint points[(kMaxWobbleCells + 1) * (kMaxWobbleCells + 1)];
 	int32 columns, rows;
-	wobble_mesh(wobble->model, wobble->width, wobble->height, points, columns,
-		rows);
+	_WobbleMesh(wobble, points, columns, rows);
 
 	int32 count = region.CountRects();
 	for (int32 i = 0; i < count; i++) {

@@ -511,6 +511,12 @@ create_sem_etc(int32 count, const char* name, team_id owner)
 		sem->u.used.name = tempName;
 		sem->u.used.owner = team->id;
 		sem->u.used.select_infos = NULL;
+		sem->u.used.last_acquirer = 0;
+#if DEBUG_SEM_LAST_ACQUIRER
+		sem->u.used.last_acquire_count = 0;
+		sem->u.used.last_releaser = 0;
+		sem->u.used.last_release_count = 0;
+#endif
 		id = sem->id;
 
 		list_add_item(&team->sem_list, &sem->u.used.team_link);
@@ -645,7 +651,7 @@ remove_thread_from_sem(queued_thread *entry, struct sem_entry *sem)
 void
 sem_delete_owned_sems(Team* team)
 {
-	while (true) {
+	while (!list_is_empty(&team->sem_list)) {
 		char* name;
 
 		{
@@ -653,8 +659,7 @@ sem_delete_owned_sems(Team* team)
 			InterruptsLocker _;
 			SpinLocker semListLocker(sSemsSpinlock);
 			sem_entry* sem = (sem_entry*)list_remove_head_item(&team->sem_list);
-			if (sem == NULL)
-				break;
+			ASSERT(sem != NULL);
 
 			// delete the semaphore
 			SpinLocker semLocker(sem->lock);

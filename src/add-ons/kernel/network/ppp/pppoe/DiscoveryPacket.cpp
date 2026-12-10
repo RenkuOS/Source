@@ -42,16 +42,37 @@ DiscoveryPacket::DiscoveryPacket(net_buffer *packet, uint32 start)
 			// there are no tags (or one corrupted tag)
 	}
 	
+	// The tags are read from a copy: the header reader only holds the header
+	// itself when the buffer is not contiguous.
+	uint8 *tags = (uint8*)malloc(length > 0 ? length : 1);
+	if (tags == NULL) {
+		fInitStatus = B_NO_MEMORY;
+		return;
+	}
+	if (gBufferModule->read(packet, PPPoE_HEADER_SIZE, tags, length) != B_OK) {
+		free(tags);
+		fInitStatus = B_ERROR;
+		return;
+	}
+
 	int32 position = 0;
 	pppoe_tag *tag;
 	
-	while(position <= length - 4) {
-		tag = (pppoe_tag*) (header.data + position);
-		position += ntohs(tag->length) + 4;
+	while(position + 4 <= length) {
+		tag = (pppoe_tag*) (tags + position);
+		uint16 tagLength = ntohs(tag->length);
+
+		// the tag must lie within the payload
+		if (tagLength > length - position - 4) {
+			dprintf("PPPoE: tag longer than the packet\n");
+			break;
+		}
+		position += tagLength + 4;
 		
-		AddTag(ntohs(tag->type), tag->data, ntohs(tag->length));
+		AddTag(ntohs(tag->type), tag->data, tagLength);
 	}
 	
+	free(tags);
 	fInitStatus = B_OK;
 }
 
@@ -67,6 +88,8 @@ bool
 DiscoveryPacket::AddTag(uint16 type, const void *data, uint16 length, int32 index)
 {
 	pppoe_tag *add = (pppoe_tag*) malloc(length + 4);
+	if (add == NULL)
+		return false;
 	add->type = type;
 	add->length = length;
 	memcpy(add->data, data, length);
@@ -134,10 +157,13 @@ DiscoveryPacket::ToNetBuffer(uint32 MTU)
 		return NULL;
 	}
 
+	const size_t kPacketSize = 1492;
 	pppoe_header *header ;
-	status_t status = gBufferModule->append_size(packet, 1492, (void **)&header);
+	status_t status = gBufferModule->append_size(packet, kPacketSize,
+		(void **)&header);
 	if (status != B_OK) {
 		dprintf("append size failure\n");
+		gBufferModule->free(packet);
 		return NULL;
 	}
 	
@@ -146,14 +172,19 @@ DiscoveryPacket::ToNetBuffer(uint32 MTU)
 	header->code = Code();
 	header->sessionID = SessionID();
 	
-	uint16 length = 0;
+	// the tags go behind the header, in the packet as allocated above
+	size_t space = kPacketSize - PPPoE_HEADER_SIZE;
+	if (MTU < space)
+		space = MTU;
+	size_t length = 0;
 	pppoe_tag *tag;
 	
 	for(int32 index = 0; index < CountTags(); index++) {
 		tag = TagAt(index);
 		
-		// make sure we have enough space left
-		if(MTU - length < tag->length) {
+		// make sure we have enough space left, for the tag header as well
+		// (length never exceeds space)
+		if((size_t)tag->length + 4 > space - length) {
 			gBufferModule->free(packet);
 			return NULL;
 		}
@@ -166,10 +197,11 @@ DiscoveryPacket::ToNetBuffer(uint32 MTU)
 		length += tag->length;
 	}
 	
-	header->length = htons(length);
+	header->length = htons((uint16)length);
 	status = gBufferModule->trim(packet, length + PPPoE_HEADER_SIZE);
 	if (status != B_OK) {
 		dprintf("trim buffer failure\n");
+		gBufferModule->free(packet);
 		return NULL;
 	}
 
