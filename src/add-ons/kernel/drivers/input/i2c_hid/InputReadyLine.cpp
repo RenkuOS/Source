@@ -82,6 +82,26 @@ static const pad_group kAlderLakePGroups[] = {
 	{ 0x160, 8, 3, 0 },		// GPP_R
 };
 
+// INT34C5: Tiger Lake-LP. The same layout as the Alder Lake-P one above, with
+// the GPP_U and vGPIO groups that the Alder Lake-P table leaves out. Taken
+// from the GPCL table (pad count, offset of the first pad, ACPI GPIO base) and
+// the GPI0 _CRS (communities 0, 1, 4 and 5, in that order) in the DSDT of a
+// Huawei MateBook X Pro (MACHD-WFE9); the pads are 16 bytes apart there too.
+static const pad_group kTigerLakeLPGroups[] = {
+	{ 0x000, 26, 0, 0 },	// GPP_B
+	{ 0x020, 16, 0, 26 },	// GPP_T
+	{ 0x040, 25, 0, 42 },	// GPP_A
+	{ 0x060, 8, 1, 0 },		// GPP_S
+	{ 0x080, 24, 1, 8 },	// GPP_H
+	{ 0x0a0, 21, 1, 32 },	// GPP_D
+	{ 0x0c0, 24, 1, 53 },	// GPP_U
+	{ 0x0e0, 27, 1, 77 },	// vGPIO
+	{ 0x100, 24, 2, 0 },	// GPP_C
+	{ 0x120, 25, 2, 24 },	// GPP_F
+	{ 0x140, 25, 2, 55 },	// GPP_E
+	{ 0x160, 8, 3, 0 },		// GPP_R
+};
+
 // AMD controllers have a single bank of pins, numbered from 0.
 static const pad_group kAMDGroups[] = {
 	{ 0, 256, 0, 0 },
@@ -108,6 +128,8 @@ static const struct {
 		B_COUNT_OF(kSunrisePointLPGroups), 0x400, 8 },
 	{ "INTC1055", GPIO_INTEL, kAlderLakePGroups,
 		B_COUNT_OF(kAlderLakePGroups), PAD_CONFIG_FROM_PADBAR, 16 },
+	{ "INT34C5", GPIO_INTEL, kTigerLakeLPGroups,
+		B_COUNT_OF(kTigerLakeLPGroups), PAD_CONFIG_FROM_PADBAR, 16 },
 	{ "AMD0030", GPIO_AMD, kAMDGroups, B_COUNT_OF(kAMDGroups), 0, 4 },
 	{ "AMDI0030", GPIO_AMD, kAMDGroups, B_COUNT_OF(kAMDGroups), 0, 4 },
 };

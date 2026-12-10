@@ -304,8 +304,10 @@ AllocationBlockGroup::Free(Transaction& transaction, uint32 start,
 		return B_BAD_VALUE;
 
 	_LockInTransaction(transaction);
-	if (fGroupDescriptor->Flags() & EXT2_BLOCK_GROUP_BLOCK_UNINIT)
-		panic("AllocationBlockGroup::Free() can't free blocks if uninit\n");
+	if (fGroupDescriptor->Flags() & EXT2_BLOCK_GROUP_BLOCK_UNINIT) {
+		ERROR("AllocationBlockGroup::Free() can't free blocks if uninit\n");
+		return B_BAD_DATA;
+	}
 
 	BitmapBlock block(fVolume, fNumBits);
 
@@ -812,15 +814,16 @@ BlockAllocator::Free(Transaction& transaction, fsblock_t start, uint32 length)
 		length);
 	MutexLocker lock(fLock);
 
+	// the range may come from corrupted on-disk data
 	if (start <= fFirstBlock) {
-		panic("Trying to free superblock!\n");
-		return B_BAD_VALUE;
+		ERROR("BlockAllocator::Free(): trying to free superblock!\n");
+		return B_BAD_DATA;
 	}
 
 	if (length == 0)
 		return B_OK;
-	if (start > fNumBlocks || length > fNumBlocks)
-		return B_BAD_VALUE;
+	if (start >= fNumBlocks || length > fNumBlocks - start)
+		return B_BAD_DATA;
 
 	TRACE("BlockAllocator::Free(): first block: %" B_PRIu64
 		", blocks per group: %" B_PRIu32 "\n", fFirstBlock, fBlocksPerGroup);
@@ -829,11 +832,12 @@ BlockAllocator::Free(Transaction& transaction, fsblock_t start, uint32 length)
 	off_t end = start + length - 1;
 
 	uint32 group = start / fBlocksPerGroup;
-	if (group >= fNumGroups) {
-		panic("BlockAllocator::Free() group %" B_PRIu32 " too big (fNumGroups "
-			"%" B_PRIu32 ")\n", group, fNumGroups);
-	}
 	uint32 lastGroup = end / fBlocksPerGroup;
+	if (group >= fNumGroups || lastGroup >= fNumGroups) {
+		ERROR("BlockAllocator::Free() group %" B_PRIu32 " too big (fNumGroups "
+			"%" B_PRIu32 ")\n", lastGroup, fNumGroups);
+		return B_BAD_DATA;
+	}
 	start = start % fBlocksPerGroup;
 
 	if (group == lastGroup)

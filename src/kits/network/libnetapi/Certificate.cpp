@@ -8,6 +8,8 @@
 
 #include <String.h>
 
+#include <time.h>
+
 #include "CertificatePrivate.h"
 
 
@@ -17,31 +19,35 @@
 #include <openssl/x509v3.h>
 
 
+extern "C" time_t timegm(struct tm* tm);
+
+
 static time_t
-parse_ASN1(ASN1_GENERALIZEDTIME *asn1)
+parse_ASN1(const ASN1_TIME* asn1)
 {
-	// Get the raw string data out of the ASN1 container. It looks like this:
-	// "YYMMDDHHMMSSZ"
-	struct tm time;
+	if (asn1 == NULL)
+		return B_BAD_DATA;
 
-	if (sscanf((char*)asn1->data, "%2d%2d%2d%2d%2d%2d", &time.tm_year,
-			&time.tm_mon, &time.tm_mday, &time.tm_hour, &time.tm_min,
-			&time.tm_sec) == 6) {
+	// Certificates use either ASN1_UTCTIME or ASN1_GENERALIZEDTIME depending
+	// on the represented year. Let OpenSSL parse either format instead of
+	// assuming a two-digit year, then interpret the result as UTC.
+	struct tm time = {};
+	if (ASN1_TIME_to_tm(asn1, &time) != 1)
+		return B_BAD_DATA;
 
-		// Month is 0 based, and year is 1900-based for mktime.
-		time.tm_year += 100;
-		time.tm_mon -= 1;
-
-		return mktime(&time);
-	}
-	return B_BAD_DATA;
+	return timegm(&time);
 }
 
 
 static BString
 decode_X509_NAME(X509_NAME* name)
 {
+	if (name == NULL)
+		return BString();
+
 	char* buffer = X509_NAME_oneline(name, NULL, 0);
+	if (buffer == NULL)
+		return BString();
 
 	BString result(buffer);
 	OPENSSL_free(buffer);
@@ -142,7 +148,13 @@ BString
 BCertificate::String() const
 {
 	BIO *buffer = BIO_new(BIO_s_mem());
-	X509_print_ex(buffer, fPrivate->fX509, XN_FLAG_COMPAT, X509_FLAG_COMPAT);
+	if (buffer == NULL)
+		return BString();
+
+	if (X509_print_ex(buffer, fPrivate->fX509, XN_FLAG_COMPAT, X509_FLAG_COMPAT) != 1) {
+		BIO_free(buffer);
+		return BString();
+	}
 
 	char* pointer;
 	long length = BIO_get_mem_data(buffer, &pointer);

@@ -839,8 +839,13 @@ TIFFTranslator::translate_from_tiff(BPositionIO *inSource, BMessage *ioExtension
 			result = B_NO_TRANSLATOR;
 			break;
 		}
-		size_t npixels = 0;
-		npixels = width * height;
+		// The raster must have pixels, and its size in bytes must fit in
+		// 32 bits, as the code below computes offsets in uint32.
+		if (width == 0 || height == 0 || width > 0x3fffffffUL / height) {
+			result = B_NO_TRANSLATOR;
+			break;
+		}
+		size_t npixels = (size_t)width * height;
 		praster = static_cast<uint32 *>(_TIFFmalloc(npixels * 4));
 		if (praster && TIFFReadRGBAImage(ptif, width, height, (TIFF_UINT32_TYPE*)praster, 0)) {
 			if (!bdataonly) {

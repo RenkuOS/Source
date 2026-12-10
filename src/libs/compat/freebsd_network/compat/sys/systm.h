@@ -69,20 +69,11 @@ void wakeup_one(void *);
 #endif
 
 
-static inline int
-copyin(const void * __restrict udaddr, void * __restrict kaddr,
-	size_t len)
-{
-	return user_memcpy(kaddr, udaddr, len);
-}
-
-
-static inline int
-copyout(const void * __restrict kaddr, void * __restrict udaddr,
-	size_t len)
-{
-	return user_memcpy(udaddr, kaddr, len);
-}
+/* These fail with EFAULT unless the user range lies entirely in userland. */
+int copyin(const void * __restrict udaddr, void * __restrict kaddr,
+	size_t len);
+int copyout(const void * __restrict kaddr, void * __restrict udaddr,
+	size_t len);
 
 
 static inline void log(int level, const char *fmt, ...) { }

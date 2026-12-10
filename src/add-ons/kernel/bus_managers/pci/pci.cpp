@@ -1292,10 +1292,12 @@ PCI::_AssignBARs(PCIBus *bus)
 
 		for (int i = 0, next = 1; i < 6; i = next, next++) {
 			uint32 flags = dev->info.u.h0.base_register_flags[i];
+			uint64 address = dev->info.u.h0.base_registers_pci[i];
 			uint64 size = dev->info.u.h0.base_register_sizes[i];
 			pci_resource_range& resource = dev->bar[i];
 
 			if ((flags & PCI_address_type) == PCI_address_type_64) {
+				address |= (uint64)dev->info.u.h0.base_registers_pci[i + 1] << 32;
 				size |= (uint64)dev->info.u.h0.base_register_sizes[i + 1] << 32;
 				next++;
 			}
@@ -1303,6 +1305,18 @@ PCI::_AssignBARs(PCIBus *bus)
 			// BAR was already assigned or does not need any space allocated
 			if (resource.type != 0 || size == 0)
 				continue;
+
+			// The firmware programmed this BAR outside the windows of the
+			// host bridge, so _ReserveBARs could not reserve it. Leave it
+			// where it is: it can be a fixed platform resource that the
+			// firmware itself keeps using, like the SPI flash controller of
+			// Intel PCHs.
+			if (address != 0) {
+				dprintf("PCI: BAR %d of %02x:%02x.%u at 0x%" B_PRIx64
+					" is outside the host bridge windows, keeping it\n",
+					i, dev->bus, dev->device, dev->function, address);
+				continue;
+			}
 
 			PCIResourceWindow* window;
 			if ((flags & PCI_address_space) == 1)

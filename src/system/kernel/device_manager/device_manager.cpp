@@ -339,13 +339,45 @@ publish_directories(const char* subPath)
 }
 
 
+/*!	Returns whether \a node is \a parent or one of its descendants.
+	The cookies of the syscall below are node and attribute pointers that
+	come back from userland: they are only used once found in the tree.
+	sLock must be held.
+*/
+static bool
+is_known_node(const device_node* parent, const device_node* node)
+{
+	if (parent == node)
+		return true;
+
+	NodeList::ConstIterator iterator = parent->Children().GetIterator();
+	while (iterator.HasNext()) {
+		if (is_known_node(iterator.Next(), node))
+			return true;
+	}
+	return false;
+}
+
+
+static device_node*
+known_node(device_node_cookie cookie)
+{
+	device_node* node = (device_node*)cookie;
+	if (node == NULL || sRootNode == NULL || !is_known_node(sRootNode, node))
+		return NULL;
+	return node;
+}
+
+
 static status_t
 control_device_manager(const char* subsystem, uint32 function, void* buffer,
 	size_t bufferSize)
 {
-	// TODO: this function passes pointers to userland, and uses pointers
-	// to device nodes that came from userland - this is completely unsafe
-	// and should be changed.
+	// The cookies are pointers to device nodes and attributes. Those coming
+	// from userland are checked against the tree, under the lock that keeps
+	// the tree from changing meanwhile.
+	RecursiveLocker locker(sLock);
+
 	switch (function) {
 		case DM_GET_ROOT:
 		{
@@ -371,7 +403,9 @@ control_device_manager(const char* subsystem, uint32 function, void* buffer,
 			if (user_memcpy(&cookie, buffer, sizeof(device_node_cookie)) < B_OK)
 				return B_BAD_ADDRESS;
 
-			device_node* node = (device_node*)cookie;
+			device_node* node = known_node(cookie);
+			if (node == NULL)
+				return B_BAD_VALUE;
 			NodeList::ConstIterator iterator = node->Children().GetIterator();
 
 			if (!iterator.HasNext()) {
@@ -395,7 +429,9 @@ control_device_manager(const char* subsystem, uint32 function, void* buffer,
 			if (user_memcpy(&cookie, buffer, sizeof(device_node_cookie)) < B_OK)
 				return B_BAD_ADDRESS;
 
-			device_node* last = (device_node*)cookie;
+			device_node* last = known_node(cookie);
+			if (last == NULL)
+				return B_BAD_VALUE;
 			if (!last->Parent())
 				return B_ENTRY_NOT_FOUND;
 
@@ -429,15 +465,22 @@ control_device_manager(const char* subsystem, uint32 function, void* buffer,
 			if (user_memcpy(&attrInfo, buffer, sizeof(device_attr_info)) < B_OK)
 				return B_BAD_ADDRESS;
 
-			device_node* node = (device_node*)attrInfo.node_cookie;
+			device_node* node = known_node(attrInfo.node_cookie);
+			if (node == NULL)
+				return B_BAD_VALUE;
 			device_attr* last = (device_attr*)attrInfo.cookie;
 			AttributeList::Iterator iterator = node->Attributes().GetIterator();
 			// skip those we already traversed
-			while (iterator.HasNext() && last != NULL) {
-				device_attr* attr = iterator.Next();
-
-				if (attr == last)
-					break;
+			if (last != NULL) {
+				bool found = false;
+				while (iterator.HasNext()) {
+					if (iterator.Next() == last) {
+						found = true;
+						break;
+					}
+				}
+				if (!found)
+					return B_BAD_VALUE;
 			}
 
 			if (!iterator.HasNext()) {
@@ -502,7 +545,7 @@ control_device_manager(const char* subsystem, uint32 function, void* buffer,
 			if (user_memcpy(&attrInfo, buffer, sizeof(device_attr_info)) < B_OK)
 				return B_BAD_ADDRESS;
 
-			device_node* node = (device_node*)attrInfo.node_cookie;
+			device_node* node = known_node(attrInfo.node_cookie);
 			if (node == NULL)
 				return B_BAD_VALUE;
 
@@ -2161,6 +2204,9 @@ device_node::UninitUnusedDriver()
 void
 device_node::DeviceRemoved()
 {
+	if ((fFlags & NODE_FLAG_DEVICE_REMOVED) != 0)
+		return;
+
 	// notify children
 	NodeList::ConstIterator iterator = Children().GetIterator();
 	while (iterator.HasNext()) {

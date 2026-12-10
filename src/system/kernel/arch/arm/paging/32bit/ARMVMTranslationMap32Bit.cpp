@@ -212,6 +212,13 @@ ARMVMTranslationMap32Bit::Map(addr_t va, phys_addr_t pa, uint32 attributes,
 		"virtual address: %#" B_PRIxADDR ", existing pte: %#" B_PRIx32, va,
 		pt[index]);
 
+	// The page may have been written through the data cache, and the
+	// instruction caches may still hold what was at this physical address
+	// before. Done before the entry is written: once it is, another CPU
+	// running this team can fetch from the page.
+	if ((attributes & (B_EXECUTE_AREA | B_KERNEL_EXECUTE_AREA)) != 0)
+		arm_sync_icache_page(pa);
+
 	ARMPagingMethod32Bit::PutPageTableEntryInTable(&pt[index], pa, attributes,
 		memoryType, fIsKernelMap);
 
@@ -516,6 +523,8 @@ ARMVMTranslationMap32Bit::Protect(addr_t start, addr_t end, uint32 attributes,
 		attributes);
 
 	uint32 newProtectionFlags = ARMPagingMethod32Bit::AttributesToPageTableEntryFlags(attributes);
+	const bool executable
+		= (attributes & (B_EXECUTE_AREA | B_KERNEL_EXECUTE_AREA)) != 0;
 	uint32 newMemoryTypeFlags = ARMPagingMethod32Bit::MemoryTypeToPageTableEntryFlags(memoryType);
 
 	page_directory_entry *pd = fPagingStructures->pgdir_virt;
@@ -544,6 +553,13 @@ ARMVMTranslationMap32Bit::Protect(addr_t start, addr_t end, uint32 attributes,
 			}
 
 			TRACE("protect_tmap: protect page 0x%lx\n", start);
+
+			// Code may just have been written to a page that becomes
+			// executable (e.g. by the kernel add-on loader). Done before the
+			// entry allows execution, like in Map(); a page that was already
+			// executable has been made coherent then.
+			if (executable && (entry & ARM_MMU_L2_FLAG_XN) != 0)
+				arm_sync_icache_page(entry & ARM_PTE_ADDRESS_MASK);
 
 			// set the new protection flags -- we want to do that atomically,
 			// without changing the accessed or dirty flag
