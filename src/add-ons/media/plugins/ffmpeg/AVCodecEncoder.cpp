@@ -354,6 +354,33 @@ set_channel_count(AVCodecContext* context, int count)
 }
 
 
+//! Returns whether \a codec takes audio at \a sampleRate.
+static bool
+codec_takes_sample_rate(const AVCodec* codec, int sampleRate)
+{
+	const int* rates = NULL;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 13, 100)
+	const void* configs = NULL;
+	int count = 0;
+	if (avcodec_get_supported_config(NULL, codec, AV_CODEC_CONFIG_SAMPLE_RATE,
+			0, &configs, &count) >= 0) {
+		rates = (const int*)configs;
+	}
+#else
+	rates = codec->supported_samplerates;
+#endif
+	// Codecs that do not list their rates take any
+	if (rates == NULL)
+		return true;
+
+	for (int i = 0; rates[i] != 0; i++) {
+		if (rates[i] == sampleRate)
+			return true;
+	}
+	return false;
+}
+
+
 status_t
 AVCodecEncoder::_Setup()
 {
@@ -446,6 +473,15 @@ AVCodecEncoder::_Setup()
 		TRACE("  B_MEDIA_RAW_AUDIO\n");
 		// frame rate
 		fCodecContext->sample_rate = (int)fInputFormat.u.raw_audio.frame_rate;
+		// The samples are not resampled: refuse a rate the codec does not take
+		// (libmp3lame goes up to 48 kHz) now, rather than when the codec is
+		// opened at the first frame.
+		if (fCodec != NULL
+			&& !codec_takes_sample_rate(fCodec, fCodecContext->sample_rate)) {
+			fprintf(stderr, "AVCodecEncoder: %s does not take audio at %d Hz\n",
+				fCodec->name, fCodecContext->sample_rate);
+			return B_MEDIA_BAD_FORMAT;
+		}
 		// channels
 		set_channel_count(fCodecContext, fInputFormat.u.raw_audio.channel_count);
 		// raw bitrate
