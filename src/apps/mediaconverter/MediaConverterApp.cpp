@@ -84,7 +84,6 @@ MediaConverterApp::MessageReceived(BMessage *msg)
 		case CONVERSION_DONE_MESSAGE:
 			fCancel = false;
 			fConverting = false;
-			DetachCurrentMessage();
 			BMessenger(fWin).SendMessage(msg);
 			break;
 

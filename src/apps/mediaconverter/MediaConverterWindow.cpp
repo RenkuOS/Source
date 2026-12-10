@@ -430,8 +430,6 @@ MediaConverterWindow::MessageReceived(BMessage* message)
 
 		case B_REFS_RECEIVED:
 			// Media Files Seleced by Open Panel
-			DetachCurrentMessage();
-			message->what = B_REFS_RECEIVED;
 			BMessenger(be_app).SendMessage(message);
 			// fall through
 
