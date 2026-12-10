@@ -19,6 +19,9 @@ SimpleTest http_request_timeout_test : http_request_timeout_test.cpp
 	: be libnetservices.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
 	[ TargetLibstdc++ ] ;
 
+SimpleTest NetworkAddressBracketTest : NetworkAddressBracketTest.cpp
+	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be ;
+
 SubInclude HAIKU_TOP src tests kits net cookie ;
 HaikuSubInclude libnetapi ;
 SubInclude HAIKU_TOP src tests kits net netservices2 ;
