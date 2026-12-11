@@ -244,7 +244,9 @@ TBarApp::SaveSettings()
 }
 
 
-void
+/*!	Returns the minimum window width at 100%.
+*/
+float
 TBarApp::_InitMetrics()
 {
 	sIconGap = ceilf(be_control_look->DefaultLabelSpacing() / 3.0f);
@@ -283,14 +285,29 @@ TBarApp::_InitMetrics()
 		gMaximumWindowWidth = std::max(gMaximumWindowWidth,
 			roundf((minimumWidth * 2 + 1) * scale) - 1);
 		gMinimumTrayWidth = gMinimumWindowWidth - kGutter - gDragRegionWidth;
+		return minimumWidth;
 	}
+
+	return gMinimumWindowWidth;
+}
+
+
+/*!	Returns \a width, set when the minimum width was \a oldMinimumWidth,
+	for the current minimum width. Widths cover a pixel more, so that the
+	bar covers exactly twice as many pixels at 200%.
+*/
+static float
+scaled_width(float width, float oldMinimumWidth)
+{
+	return roundf((width + 1) * (gMinimumWindowWidth + 1)
+		/ (oldMinimumWidth + 1)) - 1;
 }
 
 
 void
 TBarApp::InitSettings()
 {
-	_InitMetrics();
+	const float minimumWidth = _InitMetrics();
 
 	// defaults
 	desk_settings settings;
@@ -356,9 +373,10 @@ TBarApp::InitSettings()
 				fDefaultSettings.state);
 			settings.width = prefs.GetFloat("width",
 				fDefaultSettings.width);
-			// a width saved at another scale, as on a scale change
-			settings.width = roundf(settings.width * gMinimumWindowWidth
-				/ prefs.GetFloat("minimum width", gMinimumWindowWidth));
+			// a width saved at another scale, as on a scale change; one
+			// saved without its minimum width was saved at 100%
+			settings.width = scaled_width(settings.width,
+				prefs.GetFloat("minimum width", minimumWidth));
 			settings.switcherLoc = prefs.GetPoint("switcherLoc",
 				fDefaultSettings.switcherLoc);
 			settings.showClock = prefs.GetBool("showClock",
@@ -735,8 +753,8 @@ TBarApp::MessageReceived(BMessage* message)
 			if (scaled) {
 				// keep the width the user dragged the bar to, at the new
 				// scale
-				fSettings.width = std::clamp(roundf(fSettings.width
-					* gMinimumWindowWidth / oldMinimumWidth),
+				fSettings.width = std::clamp(
+					scaled_width(fSettings.width, oldMinimumWidth),
 					gMinimumWindowWidth, gMaximumWindowWidth);
 
 				ResizeTeamIcons();
