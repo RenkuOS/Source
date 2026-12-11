@@ -256,7 +256,10 @@ TBarWindow::FrameResized(float width, float height)
 
 	bool setToHiddenSize = fBarApp->Settings()->autoHide
 		&& fBarView->IsHidden() && !fBarView->DragRegion()->IsDragging();
-	if (!setToHiddenSize) {
+	// Only the user's dragging sets the width. Deskbar resizes the window
+	// itself to the width setting, and a notice of that may come after the
+	// setting changed again, as with a scale change: it would set it back.
+	if (!setToHiddenSize && fBarView->IsResizing()) {
 		// constrain within limits
 		float newWidth;
 		if (width < gMinimumWindowWidth)
