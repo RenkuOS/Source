@@ -34,6 +34,8 @@
 
 	Patterns support '*' and '?'. The filter applies to names directly below
 	the mount root; once a directory is visible, its whole subtree is visible.
+	Hidden directories are also rejected by get_vnode(), so they cannot be
+	opened by (device, inode) and their subtrees remain unreachable.
 	This makes it possible to expose a subset of /dev, for example:
 
 		source=/dev;include=null,zero,full,random,urandom,tty,ptmx,pt,tt,fd
@@ -81,6 +83,146 @@ is_name_filtered(Volume* volume, Node* dir, const char* name)
 {
 	return volume->IsFiltered() && dir == volume->RootNode()
 		&& !volume->IsAllowed(name);
+}
+
+
+/*!	Returns the name of \a childNode, whose source ID is \a childID and which
+	is an entry in \a parentNode.
+*/
+static status_t
+get_source_child_name(fs_volume* sourceVolume, fs_vnode* parentNode,
+	fs_vnode* childNode, ino_t childID, char* buffer, size_t bufferSize)
+{
+	// Prefer the optional hook, which is cheap and does not require read
+	// access to the parent directory.
+	if (childNode->ops->get_vnode_name != NULL) {
+		status_t error = childNode->ops->get_vnode_name(sourceVolume,
+			childNode, buffer, bufferSize);
+		if (error == B_OK)
+			return B_OK;
+	}
+
+	// Several file systems do not implement get_vnode_name(). Fall back to
+	// looking the child up by its ID in the parent directory.
+	if (parentNode->ops->open_dir == NULL
+		|| parentNode->ops->read_dir == NULL
+		|| parentNode->ops->close_dir == NULL)
+		return B_NOT_SUPPORTED;
+
+	void* cookie;
+	status_t error = parentNode->ops->open_dir(sourceVolume, parentNode,
+		&cookie);
+	if (error != B_OK)
+		return error;
+
+	char entryBuffer[sizeof(struct dirent) + B_FILE_NAME_LENGTH + 1];
+	while (true) {
+		uint32 count = 1;
+		error = parentNode->ops->read_dir(sourceVolume, parentNode, cookie,
+			(struct dirent*)entryBuffer, sizeof(entryBuffer), &count);
+		if (error != B_OK)
+			break;
+		if (count == 0) {
+			error = B_ENTRY_NOT_FOUND;
+			break;
+		}
+
+		struct dirent* entry = (struct dirent*)entryBuffer;
+		if (entry->d_reclen == 0 || entry->d_reclen > sizeof(entryBuffer)) {
+			error = B_BAD_VALUE;
+			break;
+		}
+		if (entry->d_ino == childID) {
+			if (strlcpy(buffer, entry->d_name, bufferSize) >= bufferSize)
+				error = B_NAME_TOO_LONG;
+			else
+				error = B_OK;
+			break;
+		}
+	}
+
+	parentNode->ops->close_dir(sourceVolume, parentNode, cookie);
+	return error;
+}
+
+
+/*!	Returns whether the source directory \a sourceNode may be exposed through
+	this bind mount.
+
+	The filter is applied to the names directly below the mount root, but a
+	hidden directory's whole subtree must be unreachable as well: without
+	this check, a directory could be opened by (device, inode) alone, without
+	a lookup, and its descendants could then be accessed through it. Walk up
+	via ".." until the mount root or the file system root is reached, and
+	check the name of the mount root's child.
+*/
+static bool
+is_source_directory_visible(Volume* volume, fs_volume* sourceVolume,
+	fs_vnode* sourceNode, ino_t vnid)
+{
+	if (!volume->IsFiltered())
+		return true;
+
+	ino_t rootID = volume->RootNode()->ID();
+	if (vnid == rootID)
+		return true;
+
+	ino_t currentID = vnid;
+	fs_vnode* currentNode = sourceNode;
+	VnodePutter currentVnodePutter;
+
+	// A path cannot have more components than this, so a tree that is deeper
+	// is either corrupted or contains a loop. In either case, don't expose it.
+	for (int depth = 0; depth < B_PATH_NAME_LENGTH; depth++) {
+		ino_t parentID;
+		status_t error = currentNode->ops->lookup(sourceVolume, currentNode,
+			"..", &parentID);
+		if (error != B_OK)
+			return false;
+
+		// lookup() gave us a reference to the parent vnode, which we don't
+		// need unless we continue walking upwards.
+		vnode* parentVnode;
+		if (vfs_lookup_vnode(sourceVolume->id, parentID, &parentVnode) == B_OK)
+			vfs_put_vnode(parentVnode);
+
+		if (parentID == currentID) {
+			// We reached the source file system's root without encountering
+			// the mount root, so this node is not part of the bind mount.
+			return false;
+		}
+
+		if (parentID == rootID) {
+			// The current node is a direct child of the mount root.
+			vnode* rootVnode;
+			error = vfs_get_vnode(sourceVolume->id, rootID, true, &rootVnode);
+			if (error != B_OK)
+				return false;
+			VnodePutter rootVnodePutter(rootVnode);
+			fs_vnode* rootNode = vfs_fsnode_for_vnode(rootVnode);
+			if (rootNode == NULL)
+				return false;
+
+			char name[B_FILE_NAME_LENGTH + 1];
+			error = get_source_child_name(sourceVolume, rootNode, currentNode,
+				currentID, name, sizeof(name));
+			if (error != B_OK)
+				return false;
+
+			return volume->IsAllowed(name);
+		}
+
+		error = vfs_get_vnode(sourceVolume->id, parentID, true, &parentVnode);
+		if (error != B_OK)
+			return false;
+		currentVnodePutter.SetTo(parentVnode);
+		currentNode = vfs_fsnode_for_vnode(parentVnode);
+		if (currentNode == NULL)
+			return false;
+		currentID = parentID;
+	}
+
+	return false;
 }
 
 
@@ -202,6 +344,14 @@ bindfs_get_vnode(fs_volume* fsVolume, ino_t vnid, fs_vnode* fsNode,
 
 	struct stat st;
 	error = sourceNode->ops->read_stat(sourceVolume, sourceNode, &st);
+	if (error != B_OK)
+		RETURN_ERROR(error);
+
+	if (S_ISDIR(st.st_mode)
+		&& !is_source_directory_visible(volume, sourceVolume, sourceNode,
+			vnid)) {
+		RETURN_ERROR(B_ENTRY_NOT_FOUND);
+	}
 
 	Node* node = new(std::nothrow) Node(vnid, st.st_mode);
 	if (node == NULL)
