@@ -158,7 +158,7 @@ event_complete(void* cookie, status_t status, void* data, size_t actual_len)
 
 	// a transfer lost: where the events stand is not known any more
 	if (status != B_OK)
-		bdev->eventSkip = 0;
+		bdev->eventPartLength = 0;
 	if (status != B_OK && start_rx_recovery(bdev, data, true))
 		return;
 	if (status != B_OK || actual_len == 0)

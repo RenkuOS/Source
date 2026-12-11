@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, Andrea Bernardi
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  */
 #ifndef _H2FLOW_H_
 #define _H2FLOW_H_

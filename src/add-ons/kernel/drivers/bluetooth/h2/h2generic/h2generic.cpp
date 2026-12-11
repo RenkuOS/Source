@@ -634,8 +634,14 @@ device_close(void* cookie)
 	// that completed on a device already freed.
 	atomic_set(&bdev->txQuit, 1);
 	// the device goes with UnregisterDriver(): forgotten before, as the
-	// events still coming in set its MTU and the room for ACL packets
+	// events still coming in set its MTU and the room for ACL packets. They
+	// do it under the flow lock, so none of them still writes to it once
+	// it is forgotten here.
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&bdev->aclFlowLock);
 	bdev->ndev = NULL;
+	release_spinlock(&bdev->aclFlowLock);
+	restore_interrupts(state);
 	if (btDevices != NULL)
 		btDevices->UnregisterDriver(bdev->hdev);
 	acl_flow_uninit(bdev);

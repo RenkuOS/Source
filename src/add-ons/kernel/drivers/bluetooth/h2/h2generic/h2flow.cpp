@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, Andrea Bernardi
  * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
  */
 
 
@@ -46,9 +47,10 @@ static const uint8 kEventSimplePairingComplete = 0x36;
 
 static const uint8 kEventConnectionComplete = 0x03;
 static const uint8 kEventUserPasskeyRequest = 0x34;
-// events that carry link keys: never written to the syslog
+// events that carry link keys or a passkey: never written to the syslog
 static const uint8 kEventReturnLinkKeys = 0x15;
 static const uint8 kEventLinkKeyNotification = 0x18;
+static const uint8 kEventUserPasskeyNotification = 0x3b;
 
 // how long ACL data waits at most for a link to be secured: the controllers
 // between them answer in a second or two, a person typing a PIN or checking
@@ -191,7 +193,7 @@ acl_flow_init(bt_usb_dev* bdev)
 	bdev->cmdCredits = 1;
 	bdev->cmdSentAt = 0;
 	bdev->cmdRetried = NULL;
-	bdev->eventSkip = 0;
+	bdev->eventPartLength = 0;
 	bdev->aclNoCreditsSince = 0;
 	bdev->aclStarvedTold = false;
 	memset(bdev->aclLinks, 0, sizeof(bdev->aclLinks));
@@ -489,16 +491,21 @@ acl_flow_event(bt_usb_dev* bdev, const void* data, size_t length)
 	// a Number Of Completed Packets missed this way is room lost for good.
 	const uint8* event = (const uint8*)data;
 
-	// the rest of an event the previous transfer cut: not one of its own
-	if (bdev->eventSkip < 0 && length > 0) {
-		// its length came now: the parameters follow
-		bdev->eventSkip = 1 + event[0];
-	}
-	if (bdev->eventSkip > 0) {
-		size_t skip = min_c((size_t)bdev->eventSkip, length);
-		bdev->eventSkip -= skip;
-		event += skip;
-		length -= skip;
+	// the rest of an event the previous transfer cut: put together, then
+	// handled as the others
+	while (bdev->eventPartLength > 0 && length > 0) {
+		size_t have = bdev->eventPartLength;
+		size_t wanted = have < 2 ? 2 - have : 2 + bdev->eventPart[1] - have;
+		size_t take = min_c(wanted, length);
+		memcpy(bdev->eventPart + have, event, take);
+		bdev->eventPartLength += take;
+		event += take;
+		length -= take;
+		if (bdev->eventPartLength >= 2
+			&& bdev->eventPartLength == (size_t)2 + bdev->eventPart[1]) {
+			acl_flow_one_event(bdev, bdev->eventPart);
+			bdev->eventPartLength = 0;
+		}
 	}
 
 	while (length >= 2 && length >= (size_t)2 + event[1]) {
@@ -506,10 +513,11 @@ acl_flow_event(bt_usb_dev* bdev, const void* data, size_t length)
 		length -= 2 + event[1];
 		event += 2 + event[1];
 	}
-	if (length >= 2)
-		bdev->eventSkip = 2 + event[1] - length;
-	else if (length == 1)
-		bdev->eventSkip = -1;
+	if (length > 0) {
+		// shorter than its header says, so it fits
+		memcpy(bdev->eventPart, event, length);
+		bdev->eventPartLength = length;
+	}
 }
 
 
@@ -531,7 +539,8 @@ acl_flow_one_event(bt_usb_dev* bdev, const uint8* event)
 			line[0] = '\0';
 			// of an event with a key, the address only (the first one)
 			uint8 shown = 12;
-			if (event[0] == kEventLinkKeyNotification)
+			if (event[0] == kEventLinkKeyNotification
+				|| event[0] == kEventUserPasskeyNotification)
 				shown = 6;
 			else if (event[0] == kEventReturnLinkKeys)
 				shown = 1;

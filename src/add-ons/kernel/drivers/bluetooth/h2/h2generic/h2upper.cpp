@@ -92,16 +92,37 @@ tx_take_acl(bt_usb_dev* bdev)
 }
 
 
+/*!	Whether an ACL packet starts an L2CAP signaling packet (channel 1). */
+static bool
+is_l2cap_signaling(net_buffer* nbuf)
+{
+	// the ACL header: handle and flags, length; the L2CAP one: length, CID
+	uint8 header[8];
+	if (nbuf->size < sizeof(header)
+		|| nb->read(nbuf, 0, header, sizeof(header)) != B_OK)
+		return false;
+	// a continuing fragment (packet boundary 01) has no L2CAP header
+	if (((header[1] >> 4) & 0x3) == 0x1)
+		return false;
+	return (header[6] | header[7] << 8) == 0x0001;
+}
+
+
 /*!	Tells L2CAP how many more ACL packets the driver takes: it waits instead
 	of having them dropped.
 */
 static void
 update_acl_room(bt_usb_dev* bdev)
 {
+	// device_close() forgets ndev under this lock before it is freed
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&bdev->aclFlowLock);
 	if (bdev->ndev != NULL) {
 		bdev->ndev->aclRoom = max_c(0,
 			kMaxQueuedAclPackets - atomic_get(&bdev->aclQueued));
 	}
+	release_spinlock(&bdev->aclFlowLock);
+	restore_interrupts(state);
 }
 
 
@@ -249,11 +270,13 @@ send_packet(hci_id hid, bt_packet_t type, net_buffer* nbuf)
 
 		switch (type) {
 			case BT_ACL:
-				// L2CAP waits for room (aclRoom), its signaling does not:
-				// should the controller stop taking packets, they must not
-				// pile up here until the memory runs out. Nobody frees a
-				// packet that was refused, so it is dropped here.
-				if (atomic_get(&bdev->aclQueued) >= kMaxQueuedAclPackets) {
+				// Should the controller stop taking packets, the data must
+				// not pile up here until the memory runs out: past the limit
+				// it is dropped (nobody frees a packet that was refused).
+				// L2CAP signaling never is: it is little, and a lost request
+				// or answer leaves a channel half open.
+				if (atomic_get(&bdev->aclQueued) >= kMaxQueuedAclPackets
+					&& !is_l2cap_signaling(nbuf)) {
 					static int32 sDropped = 0;
 					int32 dropped = atomic_add(&sDropped, 1) + 1;
 					if (dropped <= 10 || dropped % 1000 == 0) {

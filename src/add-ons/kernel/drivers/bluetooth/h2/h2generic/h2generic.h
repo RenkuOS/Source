@@ -149,8 +149,8 @@ struct bt_usb_dev {
 	int32			cmdCredits;		// commands the controller takes now
 	bigtime_t		cmdSentAt;
 	void*			cmdRetried;		// the command sent again once
-	int32			eventSkip;		// bytes of an event cut by a transfer,
-									// -1: its length byte is still to come
+	uint8			eventPart[2 + 255];	// an event cut by a transfer,
+	size_t			eventPartLength;	// waiting for the rest
 	bigtime_t		aclNoCreditsSince;
 	bool			aclStarvedTold;		// no credits for long, told
 	int32			aclSent;		// for the syslog: ACL packets sent,
