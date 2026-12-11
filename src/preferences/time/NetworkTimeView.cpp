@@ -270,6 +270,50 @@ Settings::_GetPath(BPath& path)
 }
 
 
+//	#pragma mark - NetworkTimeView::SizingLayout
+
+
+/*!	Sizes the buttons after a font change before it computes its sizes, when
+	the text control they are as high as has its new font.
+*/
+class NetworkTimeView::SizingLayout : public BGroupLayout {
+public:
+	SizingLayout(NetworkTimeView* view)
+		:
+		BGroupLayout(B_VERTICAL, B_USE_DEFAULT_SPACING),
+		fView(view)
+	{
+	}
+
+	virtual BSize BaseMinSize()
+	{
+		_SizeButtons();
+		return BGroupLayout::BaseMinSize();
+	}
+
+	virtual BSize BaseMaxSize()
+	{
+		_SizeButtons();
+		return BGroupLayout::BaseMaxSize();
+	}
+
+	virtual BSize BasePreferredSize()
+	{
+		_SizeButtons();
+		return BGroupLayout::BasePreferredSize();
+	}
+
+private:
+	void _SizeButtons()
+	{
+		if (fView->fSizeButtons)
+			fView->_SizeButtons();
+	}
+
+	NetworkTimeView* fView;
+};
+
+
 //	#pragma mark - NetworkTimeView
 
 
@@ -287,7 +331,8 @@ NetworkTimeView::NetworkTimeView(const char* name)
 	fSynchronizeButton(NULL),
 	fTextColor(ui_color(B_CONTROL_TEXT_COLOR)),
 	fInvalidColor(ui_color(B_FAILURE_COLOR)),
-	fUpdateThread(-1)
+	fUpdateThread(-1),
+	fSizeButtons(false)
 {
 	fSettings.Load();
 	_InitView();
@@ -312,13 +357,18 @@ NetworkTimeView::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
 		case B_FONTS_UPDATED:
-			// once the text control has its new font
+			// The text control hears about it after us: size the buttons
+			// once it has its new font, when the layout computes its size
+			// (before the window takes its new size limits), or else from
+			// the message.
+			fSizeButtons = true;
 			Looper()->PostMessage(kMsgSizeButtons, this);
 			BGroupView::MessageReceived(message);
 			break;
 
 		case kMsgSizeButtons:
-			_SizeButtons();
+			if (fSizeButtons)
+				_SizeButtons();
 			break;
 
 		case kMsgSetDefaultServer:
@@ -509,7 +559,8 @@ NetworkTimeView::_InitView()
 	fSynchronizeButton = new BButton("update", B_TRANSLATE("Synchronize"),
 		new BMessage(kMsgSynchronize));
 
-	BLayoutBuilder::Group<>(this, B_VERTICAL)
+	SetLayout(new SizingLayout(this));
+	BLayoutBuilder::Group<>(GroupLayout())
 		.AddGroup(B_VERTICAL, B_USE_SMALL_SPACING)
 			.AddGroup(B_HORIZONTAL, B_USE_SMALL_SPACING)
 				.Add(fServerTextControl)
@@ -570,6 +621,8 @@ NetworkTimeView::_DoneSynchronizing()
 void
 NetworkTimeView::_SizeButtons()
 {
+	fSizeButtons = false;
+
 	float buttonWidth = fServerTextControl->MinSize().Height();
 	fAddButton->SetExplicitSize(BSize(buttonWidth, buttonWidth));
 	fRemoveButton->SetExplicitSize(BSize(buttonWidth, buttonWidth));

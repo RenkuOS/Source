@@ -82,6 +82,8 @@ public:
 
 			bool			CheckCanRevert();
 private:
+			class SizingLayout;
+
 			void			_InitView();
 			void			_UpdateServerList();
 			void			_DoneSynchronizing();
@@ -104,6 +106,7 @@ private:
 			rgb_color		fInvalidColor;
 
 			thread_id		fUpdateThread;
+			bool			fSizeButtons;
 };
 
 
