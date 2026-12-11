@@ -531,16 +531,19 @@ TBarView::PlaceTray(bool vertSwap, bool leftSwap)
 		if (fResizeControl->IsHidden())
 			fResizeControl->Show();
 
+		// the gutter at 100%, scaled, as TDragRegion's borders
+		const float top = std::max((float)kGutter,
+			roundf(kGutter * ui_scale()));
 		if (Left()) {
 			// move replicant tray past dragger width on left
 			// also down 1px so it won't cover the border
-			fReplicantTray->MoveTo(gDragWidth + kGutter, kGutter);
+			fReplicantTray->MoveTo(gDragWidth + kGutter, top);
 
 			// shrink width by same amount
 			fReplicantTray->ResizeBy(-(gDragWidth + kGutter), 0);
 		} else {
 			// move replicant tray down 1px so it won't cover the border
-			fReplicantTray->MoveTo(0, kGutter);
+			fReplicantTray->MoveTo(0, top);
 		}
 
 		statusLoc.x = 0;
@@ -568,13 +571,16 @@ TBarView::PlaceTray(bool vertSwap, bool leftSwap)
 
 	fDragRegion->MoveTo(statusLoc);
 
-	// make room for top and bottom border
-	fResizeControl->ResizeTo(gDragWidth, fDragRegion->Bounds().Height() - 2);
+	// make room for top and bottom border, at 100% scaled when vertical
+	const float border = Vertical()
+		? std::max(1.0f, roundf(ui_scale())) : 1.0f;
+	fResizeControl->ResizeTo(gDragWidth,
+		fDragRegion->Bounds().Height() - 2 * border);
 
 	if (Vertical()) {
 		// move resize control into place based on width setting
 		fResizeControl->MoveTo(
-			Left() ? fBarApp->Settings()->width - gDragWidth : 0, 1);
+			Left() ? fBarApp->Settings()->width - gDragWidth : 0, border);
 		if (fResizeControl->IsHidden())
 			fResizeControl->Show();
 	} else {
@@ -671,6 +677,10 @@ TBarView::GetPreferredWindowSize(BRect screenFrame, float* width,
 				// top left or right
 				windowHeight += fExpandoMenuBar->Bounds().Height();
 					// use Height() here, not bottom so view can be scrolled
+
+				// That leaves out the menu bar's last pixel at 100%, which
+				// is scaled as the rest.
+				windowHeight -= std::max(1.0f, roundf(ui_scale())) - 1;
 			}
 		}
 
@@ -1327,18 +1337,30 @@ TBarView::TeamMenuItemHeight() const
 	labelHeight = labelHeight < minHeight ? minHeight
 		: ceilf(labelHeight * 1.1f);
 
+	float height;
 	if (fBarApp->Settings()->hideLabels && iconSize > B_MINI_ICON) {
 		// height is determined based solely on icon size
-		return iconOnlyHeight;
+		height = iconOnlyHeight;
 	} else if (!Vertical() || (Vertical() && iconSize <= large)) {
 		// horizontal or vertical with label on same row as icon:
 		// height based on icon size or font size, whichever is bigger
-		return std::max(iconOnlyHeight, labelHeight);
+		height = std::max(iconOnlyHeight, labelHeight);
 	} else if (Vertical() && iconSize > large) {
 		// vertical with label below icon: height based on icon and label
-		return ceilf(iconOnlyHeight + labelHeight);
+		height = ceilf(iconOnlyHeight + labelHeight);
 	} else {
 		// height is determined based solely on label height
-		return labelHeight;
+		height = labelHeight;
 	}
+
+	const float scale = ui_scale();
+	if (scale != 1.0f) {
+		// An item covers one pixel more than its height: that is scaled with
+		// the height at 100%, so that the items are exactly twice as high
+		// at 200%.
+		height = std::max(height, roundf((roundf(height / scale) + 1)
+			* scale) - 1);
+	}
+
+	return height;
 }
