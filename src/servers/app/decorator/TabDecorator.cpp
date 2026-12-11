@@ -362,28 +362,35 @@ TabDecorator::_DoTabLayout()
 		// In this case the text and close/zoom rects
 		tab->textOffset = _DefaultTextOffset();
 
+		// The tab is as high as at 100%, scaled, so that it covers twice as
+		// many pixels at 200%. fBorderWidth is the border at 100% scaled and
+		// truncated, which this undoes.
+		ServerFont font(fDrawState.Font());
+		font.SetSize(font.Size() / gUIScale);
 		font_height fontHeight;
-		fDrawState.Font().GetHeight(fontHeight);
+		font.GetHeight(fontHeight);
+		const float borderWidth = ceilf(fBorderWidth / gUIScale - 0.01f);
 
 		if (tab->look != kLeftTitledWindowLook) {
+			float height = ceilf(fontHeight.ascent + fontHeight.descent
+				+ borderWidth * 1.4f);
+			// a floating window's tab is smaller
+			if (tab->look == B_FLOATING_WINDOW_LOOK)
+				height -= 4;
+			height = roundf((height + 1) * gUIScale) - 1;
+
 			const float spacing = fBorderWidth * 1.4f;
 			tabRect.Set(fFrame.left - fBorderWidth,
-				fFrame.top - fBorderWidth
-					- ceilf(fontHeight.ascent + fontHeight.descent + spacing),
+				fFrame.top - fBorderWidth - height,
 				((fFrame.right - fFrame.left) < (spacing * 5) ?
 					fFrame.left + (spacing * 5) : fFrame.right) + fBorderWidth,
 				fFrame.top - fBorderWidth);
 		} else {
-			tabRect.Set(fFrame.left - fBorderWidth
-				- ceilf(fontHeight.ascent + fontHeight.descent + fBorderWidth),
-					fFrame.top - fBorderWidth, fFrame.left - fBorderWidth,
+			const float width = roundf((ceilf(fontHeight.ascent
+				+ fontHeight.descent + borderWidth) + 1) * gUIScale) - 1;
+			tabRect.Set(fFrame.left - fBorderWidth - width,
+				fFrame.top - fBorderWidth, fFrame.left - fBorderWidth,
 				fFrame.bottom + fBorderWidth);
-		}
-
-		// format tab rect for a floating window - make the rect smaller
-		if (tab->look == B_FLOATING_WINDOW_LOOK) {
-			tabRect.InsetBy(0, 2);
-			tabRect.OffsetBy(0, 2);
 		}
 
 		float offset;
