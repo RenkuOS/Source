@@ -49,6 +49,7 @@ unscaled_size(float size)
 
 DesktopSettingsPrivate::DesktopSettingsPrivate(server_read_only_memory* shared)
 	:
+	fFontSettingsLoadStatus(B_NO_INIT),
 	fShared(*shared)
 {
 	// if the on-disk settings are not complete, the defaults will be kept
@@ -228,6 +229,7 @@ DesktopSettingsPrivate::_Load()
 				uiScale = 0.0f;
 
 			gFontManager->Unlock();
+			fFontSettingsLoadStatus = B_OK;
 		} else
 			fFontSettingsLoadStatus = EWOULDBLOCK;
 	} else
