@@ -53,21 +53,83 @@ Volume::~Volume()
 }
 
 
+/*!	Returns the value of the parameter \a name.
+
+	Unlike get_driver_parameter(), this joins all values of the parameter,
+	separated by commas. The driver settings parser splits values at
+	unescaped whitespace, so "include=null, zero" is parsed as the values
+	"null," and "zero"; both are part of the list.
+*/
+static status_t
+get_list_parameter(void* handle, const char* name, char** _value)
+{
+	const driver_settings* settings = get_driver_settings(handle);
+	if (settings == NULL)
+		return B_BAD_VALUE;
+
+	struct driver_parameter* parameter = NULL;
+	for (int32 i = settings->parameter_count; i-- > 0;) {
+		if (strcmp(settings->parameters[i].name, name) == 0) {
+			parameter = &settings->parameters[i];
+			break;
+		}
+	}
+
+	if (parameter == NULL || parameter->value_count <= 0) {
+		*_value = NULL;
+		return B_OK;
+	}
+
+	size_t length = parameter->value_count;
+		// separators plus the terminating null byte
+	for (int32 i = 0; i < parameter->value_count; i++)
+		length += strlen(parameter->values[i]);
+
+	char* value = (char*)malloc(length);
+	if (value == NULL)
+		return B_NO_MEMORY;
+
+	char* dest = value;
+	for (int32 i = 0; i < parameter->value_count; i++) {
+		if (i > 0 && (dest == value || dest[-1] != ','))
+			*dest++ = ',';
+		size_t valueLength = strlen(parameter->values[i]);
+		memcpy(dest, parameter->values[i], valueLength);
+		dest += valueLength;
+	}
+	*dest = '\0';
+
+	*_value = value;
+	return B_OK;
+}
+
+
 status_t
 Volume::Mount(const char* parameterString)
 {
 	const char* source = NULL;
-	const char* include = NULL;
-	const char* exclude = NULL;
+	char* include = NULL;
+	char* exclude = NULL;
+	MemoryDeleter includeDeleter;
+	MemoryDeleter excludeDeleter;
+
 	DriverSettingsUnloader parametersHandle(
 		parse_driver_settings_string(parameterString));
 	if (parametersHandle.IsSet()) {
 		source = get_driver_parameter(
 			parametersHandle.Get(), "source", NULL, NULL);
-		include = get_driver_parameter(
-			parametersHandle.Get(), "include", NULL, NULL);
-		exclude = get_driver_parameter(
-			parametersHandle.Get(), "exclude", NULL, NULL);
+
+		status_t error = get_list_parameter(parametersHandle.Get(), "include",
+			&include);
+		if (error != B_OK)
+			RETURN_ERROR(error);
+		includeDeleter.SetTo(include);
+
+		error = get_list_parameter(parametersHandle.Get(), "exclude",
+			&exclude);
+		if (error != B_OK)
+			RETURN_ERROR(error);
+		excludeDeleter.SetTo(exclude);
 	}
 	if (source == NULL || source[0] == '\0') {
 		ERROR("need source folder ('source' parameter)!\n");
