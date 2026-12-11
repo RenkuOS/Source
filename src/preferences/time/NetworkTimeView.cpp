@@ -626,7 +626,11 @@ NetworkTimeView::_SizeButtons()
 	float buttonWidth = fServerTextControl->MinSize().Height();
 	fAddButton->SetExplicitSize(BSize(buttonWidth, buttonWidth));
 	fRemoveButton->SetExplicitSize(BSize(buttonWidth, buttonWidth));
-	fServerListView->SetExplicitMinSize(BSize(B_SIZE_UNSET, buttonWidth * 4));
+	// four buttons high at 100%, scaled, as a height covers one pixel more
+	const float scale = ui_scale();
+	const float listHeight = ((buttonWidth + 1) / scale - 1) * 4;
+	fServerListView->SetExplicitMinSize(BSize(B_SIZE_UNSET,
+		roundf((listHeight + 1) * scale) - 1));
 }
 
 
