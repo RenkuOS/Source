@@ -39,7 +39,7 @@ jobs:
   image:
     uses: ./.github/workflows/image.yml
     with:
-      arches: 'x86_64 x86_gcc2h arm64'
+      arches: 'x86_64 arm64'
       build_prefix: build
 
   publish:
@@ -57,7 +57,7 @@ jobs:
           set -uo pipefail
           mkdir -p staging
           published=""
-          for arch in x86_64 x86_gcc2h arm64; do
+          for arch in x86_64 arm64; do
             if gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" \
                  --name "boot-pass-${arch}" --dir "/tmp/pass-${arch}" 2>/dev/null; then
               gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" \
@@ -71,8 +71,8 @@ jobs:
               echo "including ${arch}"
               # The system package repository of the same build, for mirrors
               # to fetch without a GitHub token. The artifact holds one
-              # directory, named for the packaging architecture (x86_gcc2 for
-              # x86_gcc2h). The tar has the same layout as RenkuOSPorts'
+              # directory, named for the packaging architecture. The tar has
+              # the same layout as RenkuOSPorts'
               # renkuosports-arm64-repo.tar, so fetch-repo.sh can serve it
               # with REPO_TAR set to its name.
               if gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" \
@@ -121,7 +121,7 @@ jobs:
             echo ""
             echo "| For | Download | Then |"
             echo "|---|---|---|"
-            for arch in x86_64 x86_gcc2h arm64; do
+            for arch in x86_64 arm64; do
               for f in staging/RenkuOS-"${arch}"-*; do
                 [ -e "$f" ] || continue
                 name="$(basename "$f")"
@@ -131,8 +131,6 @@ jobs:
                 case "${arch}" in
                   x86_64) who="64-bit PC (most computers)"
                           how="Write it to a USB stick, or boot it in a virtual machine" ;;
-                  x86_gcc2h) who="32-bit PC"
-                             how="Write it to a USB stick, or boot it in a virtual machine" ;;
                   arm64) case "${name}" in
                            *.iso) who="ARM64, from a CD (e.g. Parallels Desktop on Apple Silicon)"
                                   how="Boot it from a virtual CD; it is EFI-only"
@@ -177,8 +175,6 @@ jobs:
             echo "| Architectures | ${{ steps.collect.outputs.arches }} |"
             echo "| Built | $(date -u '+%Y-%m-%d %H:%M UTC') |"
             echo ""
-            echo "\`x86_gcc2h\` is the 32-bit image: gcc2 for the system, GCC 13 for x86"
-            echo "secondary packages."
             if [ -n "${ARM64_IMAGE:-}${ARM64_ISO:-}" ]; then
               echo "The arm64 images are built from the RenkuOSPorts arm64 packages."
             fi
@@ -192,9 +188,8 @@ jobs:
               echo ""
               echo "You do not need these to run RenkuOS. Each \`renkuos-<arch>-repo.tar\` is the"
               echo "system package repository of the same build (\`repo\`, \`repo.info\`,"
-              echo "\`repo.sha256\`, and \`packages/\`), named for the packaging architecture"
-              echo "(\`x86_gcc2\` for \`x86_gcc2h\`). Its name does not change, so its URL always"
-              echo "gives the newest one."
+              echo "\`repo.sha256\`, and \`packages/\`), named for the packaging architecture."
+              echo "Its name does not change, so its URL always gives the newest one."
             fi
           } > notes.md
 

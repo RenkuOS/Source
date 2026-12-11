@@ -33,15 +33,10 @@ jobs:
     # the summary step below records it. The hard cap is 6 hours.
     timeout-minutes: 240
     strategy:
-      # INTERIM — 32-bit x86 is built as the x86_gcc2h hybrid, 2026-10-07.
-      # Pure x86 has no upstream package snapshot to build against; see the
-      # matrix comment in toolchain.yml and x86-ci-research.md 11.
-      #
-      # BLOCKING: a change that breaks the x86_gcc2h build or boot does not
-      # merge (REVIEW.md, "Current state"). These legs catch C++ that gcc 2.95
-      # cannot compile, which a contributor who only builds x86_64 will not
-      # see. Branch protection matches checks by name, so renaming an arch
-      # needs a settings change too.
+      # 32-bit x86 is not built: the x86_gcc2h hybrid was dropped, and pure
+      # x86 has no upstream package snapshot to build against (see the matrix
+      # comment in toolchain.yml). Branch protection matches checks by name,
+      # so adding or removing an arch needs a settings change too.
       #
       #   arch       names the job, artifacts, ISO, and toolchain image tag
       #   packaging  the primary packaging architecture: object directories
@@ -55,13 +50,6 @@ jobs:
             triple: x86_64-unknown-haiku
             secondary: ''
             secondary_triple: ''
-            target: '@nightly-anyboot'
-            tier2: false
-          - arch: x86_gcc2h
-            packaging: x86_gcc2
-            triple: i586-pc-haiku
-            secondary: x86
-            secondary_triple: i586-pc-haiku
             target: '@nightly-anyboot'
             tier2: false
           # Tier 2 (D-current state): arm64 builds and boots on every pull
@@ -355,13 +343,6 @@ jobs:
         include:
           - arch: x86_64
             qemu: qemu-system-x86_64
-            apt: qemu-system-x86
-            banner: 120
-            settle: 60
-            minutes: 20
-            tier2: false
-          - arch: x86_gcc2h
-            qemu: qemu-system-i386
             apt: qemu-system-x86
             banner: 120
             settle: 60
