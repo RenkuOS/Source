@@ -206,10 +206,7 @@ struct ipv6_protocol : net_protocol {
 	{
 	}
 
-	~ipv6_protocol()
-	{
-		delete raw;
-	}
+	~ipv6_protocol();
 
 	RawSocket	*raw;
 	uint8		service_type;
@@ -976,7 +973,7 @@ fill_sockaddr_in6(sockaddr_in6* target, const in6_addr &address)
 status_t
 IPv6Multicast::JoinGroup(IPv6GroupInterface* state)
 {
-	MutexLocker _(sMulticastGroupsLock);
+	ASSERT_LOCKED_MUTEX(&sMulticastGroupsLock);
 
 	sockaddr_in6 groupAddr;
 	status_t status = sDatalinkModule->join_multicast(state->Interface(),
@@ -992,13 +989,35 @@ IPv6Multicast::JoinGroup(IPv6GroupInterface* state)
 status_t
 IPv6Multicast::LeaveGroup(IPv6GroupInterface* state)
 {
-	MutexLocker _(sMulticastGroupsLock);
+	ASSERT_LOCKED_MUTEX(&sMulticastGroupsLock);
 
 	sMulticastState->Remove(state);
 
 	sockaddr_in6 groupAddr;
 	return sDatalinkModule->leave_multicast(state->Interface(), sDomain,
 		fill_sockaddr_in6(&groupAddr, state->Address()));
+}
+
+
+net_interface*
+IPv6Multicast::AcquireInterface(net_interface* interface)
+{
+	net_interface* acquired = sDatalinkModule->get_interface(sDomain,
+		interface->index);
+	if (acquired != interface) {
+		// the interface is going away, or the index has been reused
+		sDatalinkModule->put_interface(acquired);
+		return NULL;
+	}
+
+	return acquired;
+}
+
+
+void
+IPv6Multicast::ReleaseInterface(net_interface* interface)
+{
+	sDatalinkModule->put_interface(interface);
 }
 
 
@@ -1043,6 +1062,8 @@ ipv6_delta_membership(ipv6_protocol* protocol, int option,
 	net_interface* interface, const in6_addr* groupAddr,
 	const in6_addr* sourceAddr)
 {
+	MutexLocker _(sMulticastGroupsLock);
+
 	IPv6MulticastFilter &filter = protocol->multicast_filter;
 	IPv6GroupInterface* state = NULL;
 	status_t status = B_OK;
@@ -1069,20 +1090,47 @@ ipv6_delta_membership(ipv6_protocol* protocol, int option,
 }
 
 
+static net_interface*
+get_multicast_interface(const in6_addr* groupAddr)
+{
+	// an interface index of 0 means the default multicast interface, which
+	// is the interface of the route to the group address
+	sockaddr_in6 group;
+	net_route* route = sDatalinkModule->get_route(sDomain,
+		fill_sockaddr_in6(&group, *groupAddr));
+	if (route == NULL)
+		return NULL;
+
+	net_interface* interface = NULL;
+	if (route->interface_address != NULL
+		&& route->interface_address->interface != NULL) {
+		interface = sDatalinkModule->get_interface(sDomain,
+			route->interface_address->interface->index);
+	}
+
+	sDatalinkModule->put_route(sDomain, route);
+	return interface;
+}
+
+
 static status_t
 ipv6_delta_membership(ipv6_protocol* protocol, int option,
 	uint32 interfaceIndex, in6_addr* groupAddr, in6_addr* sourceAddr)
 {
 	net_interface* interface;
 
-	// TODO: can the interface be unspecified?
-	interface = sDatalinkModule->get_interface(sDomain, interfaceIndex);
+	if (interfaceIndex == 0)
+		interface = get_multicast_interface(groupAddr);
+	else
+		interface = sDatalinkModule->get_interface(sDomain, interfaceIndex);
 
 	if (interface == NULL)
 		return B_DEVICE_NOT_FOUND;
 
-	return ipv6_delta_membership(protocol, option, interface,
+	status_t status = ipv6_delta_membership(protocol, option, interface,
 		groupAddr, sourceAddr);
+	sDatalinkModule->put_interface(interface);
+	return status;
 }
 
 
@@ -1168,6 +1216,16 @@ ipv6_open(net_protocol* _protocol)
 	MutexLocker locker(sRawSocketsLock);
 	sRawSockets.Add(raw);
 	return B_OK;
+}
+
+
+ipv6_protocol::~ipv6_protocol()
+{
+	delete raw;
+	delete multicast_address;
+
+	MutexLocker _(sMulticastGroupsLock);
+	multicast_filter.ClearStates();
 }
 
 
