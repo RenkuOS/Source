@@ -15,6 +15,8 @@
 
 #include <TextControl.h>
 
+#include <algorithm>
+
 #include <string.h>
 
 #include <AbstractLayoutItem.h>
@@ -152,6 +154,17 @@ struct BTextControl::LayoutData {
 
 static const int32 kFrameMargin = 2;
 static const int32 kLabelInputSpacing = 3;
+
+
+/*!	Returns the room around the text view: the frame drawn around it, which
+	is kFrameMargin pixels wide, and with the user interface scale above 1,
+	some of the text view's background between the two.
+*/
+static float
+frame_margin()
+{
+	return std::max((float)kFrameMargin, roundf(kFrameMargin * ui_scale()));
+}
 
 
 // #pragma mark - BTextControl
@@ -357,7 +370,18 @@ BTextControl::Draw(BRect updateRect)
 	bool active = fText->IsFocus() && Window()->IsActive();
 
 	BRect rect = fText->Frame();
-	rect.InsetBy(-2, -2);
+	float margin = frame_margin();
+	if (margin > kFrameMargin) {
+		BRect background = rect.InsetByCopy(kFrameMargin - margin,
+			kFrameMargin - margin);
+		BRegion ring(background);
+		ring.Exclude(rect);
+		PushState();
+		SetHighColor(fText->ViewColor());
+		FillRegion(&ring);
+		PopState();
+	}
+	rect.InsetBy(-margin, -margin);
 
 	rgb_color base = ViewColor();
 	rgb_color text = HighColor();
@@ -408,13 +432,13 @@ BTextControl::FrameResized(float width, float height)
 	if (bounds.Width() > fLayoutData->previous_width) {
 		// invalidate the region between the old and the new right border
 		BRect rect = bounds;
-		rect.left += fLayoutData->previous_width - kFrameMargin;
+		rect.left += fLayoutData->previous_width - frame_margin();
 		rect.right--;
 		Invalidate(rect);
 	} else if (bounds.Width() < fLayoutData->previous_width) {
 		// invalidate the region of the new right border
 		BRect rect = bounds;
-		rect.left = rect.right - kFrameMargin;
+		rect.left = rect.right - frame_margin();
 		Invalidate(rect);
 	}
 
@@ -423,7 +447,7 @@ BTextControl::FrameResized(float width, float height)
 	if (bounds.Height() > fLayoutData->previous_height) {
 		// invalidate the region between the old and the new bottom border
 		BRect rect = bounds;
-		rect.top += fLayoutData->previous_height - kFrameMargin;
+		rect.top += fLayoutData->previous_height - frame_margin();
 		rect.bottom--;
 		Invalidate(rect);
 		// invalidate label area
@@ -433,7 +457,7 @@ BTextControl::FrameResized(float width, float height)
 	} else if (bounds.Height() < fLayoutData->previous_height) {
 		// invalidate the region of the new bottom border
 		BRect rect = bounds;
-		rect.top = rect.bottom - kFrameMargin;
+		rect.top = rect.bottom - frame_margin();
 		Invalidate(rect);
 		// invalidate label area
 		rect = bounds;
@@ -912,7 +936,7 @@ BTextControl::DoLayout()
 	}
 
 	// place the text view and set the divider
-	textFrame.InsetBy(kFrameMargin, kFrameMargin);
+	textFrame.InsetBy(frame_margin(), frame_margin());
 	BLayoutUtils::AlignInFrame(fText, textFrame);
 	fText->SetTextRect(textFrame.OffsetToCopy(B_ORIGIN));
 
@@ -920,7 +944,7 @@ BTextControl::DoLayout()
 
 	// invalidate dirty region
 	dirty = dirty | fText->Frame();
-	dirty.InsetBy(-kFrameMargin, -kFrameMargin);
+	dirty.InsetBy(-frame_margin(), -frame_margin());
 
 	Invalidate(dirty);
 }
@@ -1142,7 +1166,7 @@ BTextControl::_InitText(const char* initialText, const BMessage* archive)
 		BRect frame(fDivider, bounds.top, bounds.right, bounds.bottom);
 		// we are stroking the frame around the text view, which
 		// is 2 pixels wide
-		frame.InsetBy(kFrameMargin, kFrameMargin);
+		frame.InsetBy(frame_margin(), frame_margin());
 		BRect textRect(frame.OffsetToCopy(B_ORIGIN));
 
 		fText = new BPrivate::_BTextInput_(frame, textRect,
@@ -1204,7 +1228,7 @@ BTextControl::_LayoutTextView()
 
 	// we are stroking the frame around the text view, which
 	// is 2 pixels wide
-	frame.InsetBy(kFrameMargin, kFrameMargin);
+	frame.InsetBy(frame_margin(), frame_margin());
 	fText->MoveTo(frame.left, frame.top);
 	fText->ResizeTo(frame.Width(), frame.Height());
 
@@ -1290,8 +1314,8 @@ BTextControl::_ValidateLayoutData()
 
 	// compute our minimal (== preferred) size
 	BSize min(fLayoutData->text_view_min);
-	min.width += 2 * kFrameMargin;
-	min.height += 2 * kFrameMargin;
+	min.width += 2 * frame_margin();
+	min.height += 2 * frame_margin();
 
 	if (divider > 0)
 		min.width += divider;
@@ -1508,8 +1532,8 @@ BTextControl::TextViewLayoutItem::BaseMinSize()
 	fParent->_ValidateLayoutData();
 
 	BSize size = fParent->fLayoutData->text_view_min;
-	size.width += 2 * kFrameMargin;
-	size.height += 2 * kFrameMargin;
+	size.width += 2 * frame_margin();
+	size.height += 2 * frame_margin();
 
 	return size;
 }
