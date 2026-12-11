@@ -30,6 +30,7 @@
 #include <Autolock.h>
 #include <Locker.h>
 #include <PropertyInfo.h>
+#include <Referenceable.h>
 #include <String.h>
 
 #include <bluetooth/bdaddrUtils.h>
@@ -43,6 +44,7 @@
 #include "HIDProfile.h"
 
 
+using Bluetooth::DeviceClass;
 using Bluetooth::DiscoveryAgent;
 using Bluetooth::DiscoveryListener;
 using Bluetooth::LocalDevice;
@@ -85,11 +87,31 @@ static property_info sProperties[] = {
 namespace {
 
 
+// The devices found by a scan, for "Pair": a pairing in progress keeps them.
+class ScanResult : public BReferenceable {
+public:
+	ScanResult(hci_id id)
+		:
+		fID(id)
+	{
+	}
+
+	hci_id							ID() const { return fID; }
+	BObjectList<RemoteDevice, true>&	Devices() { return fDevices; }
+
+private:
+	hci_id							fID;
+	BObjectList<RemoteDevice, true>	fDevices;
+};
+
+
 class ScanListener : public DiscoveryListener {
 public:
-	ScanListener()
+	ScanListener(ScanResult* result)
 		:
-		fDone(create_sem(0, "bluetooth scan"))
+		fDone(create_sem(0, "bluetooth scan")),
+		fStatus(B_TIMED_OUT),
+		fResult(result)
 	{
 	}
 
@@ -98,32 +120,75 @@ public:
 		delete_sem(fDone);
 	}
 
+	virtual void DeviceDiscovered(RemoteDevice* device, DeviceClass)
+	{
+		// the kit keeps but never deletes them: the result takes them
+		fResult->Devices().AddItem(device);
+	}
+
+	virtual void InquiryStarted(status_t status)
+	{
+		// the HCI status of the inquiry command: no inquiry, no completion
+		if (status != BT_OK) {
+			fStatus = B_ERROR;
+			release_sem(fDone);
+		}
+	}
+
 	virtual void InquiryResponse(int type)
 	{
+		if (type == BT_INQUIRY_COMPLETED)
+			fStatus = B_OK;
+		else if (type == BT_INQUIRY_TERMINATED)
+			fStatus = B_CANCELED;
+		else
+			fStatus = B_ERROR;
 		release_sem(fDone);
 	}
 
 	status_t Wait(bigtime_t timeout)
 	{
-		return acquire_sem_etc(fDone, 1, B_RELATIVE_TIMEOUT, timeout);
+		status_t status = acquire_sem_etc(fDone, 1, B_RELATIVE_TIMEOUT,
+			timeout);
+		return status == B_OK ? fStatus : status;
 	}
 
 private:
-	sem_id	fDone;
+	sem_id		fDone;
+	status_t	fStatus;
+	ScanResult*	fResult;
 };
 
 
-// the devices found by the last scan, for "Pair"; their listener keeps them
 BLocker sScanLock("bluetooth scan");
-ScanListener* sLastScan = NULL;
-BObjectList<RemoteDevice> sLastDevices;
+ScanResult* sLastScan = NULL;
+
+
+// The kit's LocalDevice and DiscoveryAgent cannot be deleted from here,
+// their destructors are private, and the devices found by a scan point to
+// the LocalDevice: one of each is kept, and replaced when the controller is.
+BLocker sLocalDeviceLock("bluetooth scripting");
+LocalDevice* sLocalDevice = NULL;
+DiscoveryAgent* sDiscoveryAgent = NULL;
 
 
 LocalDevice*
-ScriptingLocalDevice()
+ScriptingLocalDevice(hci_id id, DiscoveryAgent** _agent = NULL)
 {
 	// the kit talks to the server: only from a thread other than its looper
-	static LocalDevice* sLocalDevice = LocalDevice::GetLocalDevice();
+	BAutolock locker(sLocalDeviceLock);
+	if (sLocalDevice == NULL || sLocalDevice->ID() != id) {
+		LocalDevice* local = LocalDevice::GetLocalDevice(id);
+		if (local == NULL)
+			return NULL;
+		sLocalDevice = local;
+		sDiscoveryAgent = NULL;
+	}
+	if (_agent != NULL) {
+		if (sDiscoveryAgent == NULL)
+			sDiscoveryAgent = sLocalDevice->GetDiscoveryAgent();
+		*_agent = sDiscoveryAgent;
+	}
 	return sLocalDevice;
 }
 
@@ -175,57 +240,73 @@ SendReply(BMessage* message, BMessage& reply, status_t status)
 }
 
 
+struct ScanRequest {
+	BMessage*	message;
+	hci_id		id;
+};
+
+
 status_t
 ScanThread(void* data)
 {
-	BMessage* message = (BMessage*)data;
+	ScanRequest* request = (ScanRequest*)data;
 	BMessage reply;
-	status_t status = B_ERROR;
-	BObjectList<RemoteDevice> found;
+	status_t status = B_DEV_NOT_READY;
 
-	LocalDevice* local = ScriptingLocalDevice();
-	ScanListener* listener = new(std::nothrow) ScanListener;
-	if (local != NULL && listener != NULL) {
-		DiscoveryAgent* agent = local->GetDiscoveryAgent();
+	DiscoveryAgent* agent = NULL;
+	ScanResult* result = NULL;
+	ScanListener* listener = NULL;
+	if (ScriptingLocalDevice(request->id, &agent) != NULL && agent != NULL) {
+		result = new(std::nothrow) ScanResult(request->id);
+		if (result != NULL)
+			listener = new(std::nothrow) ScanListener(result);
+		status = listener != NULL ? B_OK : B_NO_MEMORY;
+	}
+	if (status == B_OK) {
 		// 8 units of 1.28 s
 		status = agent->StartInquiry(BT_GIAC, listener, 8);
-		if (status == B_OK && listener->Wait(20000000) == B_OK) {
-			Bluetooth::RemoteDevicesList devices = agent->RetrieveDevices(0);
-			for (int32 i = 0; i < devices.CountItems(); i++) {
-				RemoteDevice* device = devices.ItemAt(i);
-				found.AddItem(device);
-				BString address = bdaddrUtils::ToString(
-					device->GetBluetoothAddress());
-				BString name = device->GetFriendlyName();
-				BString line;
-				line << i << ": " << (name.IsEmpty() ? address : name)
-					<< " (" << address << ")";
-				reply.AddString("result", line);
-			}
-		} else if (status == B_OK)
-			status = B_TIMED_OUT;
 	}
+	if (status == B_OK)
+		status = listener->Wait(20000000);
 
-	if (status == B_OK) {
-		BAutolock locker(sScanLock);
-		if (sLastScan != NULL && sLastScan->Lock())
-			sLastScan->Quit();
-		sLastScan = listener;
-		sLastDevices.MakeEmpty();
-		sLastDevices.AddList(&found);
-	} else if (listener != NULL && listener->Lock())
+	// stop the listener before using the devices it made
+	if (listener != NULL && listener->Lock())
 		listener->Quit();
 
-	SendReply(message, reply, status);
-	delete message;
+	if (status == B_OK) {
+		BObjectList<RemoteDevice, true>& devices = result->Devices();
+		for (int32 i = 0; i < devices.CountItems(); i++) {
+			RemoteDevice* device = devices.ItemAt(i);
+			BString address = bdaddrUtils::ToString(
+				device->GetBluetoothAddress());
+			BString name = device->GetFriendlyName();
+			BString line;
+			line << i << ": " << (name.IsEmpty() ? address : name)
+				<< " (" << address << ")";
+			reply.AddString("result", line);
+		}
+
+		BAutolock locker(sScanLock);
+		if (sLastScan != NULL)
+			sLastScan->ReleaseReference();
+		sLastScan = result;
+	} else if (result != NULL)
+		result->ReleaseReference();
+
+	SendReply(request->message, reply, status);
+	delete request->message;
+	delete request;
 	return B_OK;
 }
 
 
 struct ConnectRequest {
 	BMessage*		message;
+	hci_id			id;
 	RemoteDevice*	device;
-		// NULL: a paired device, made from description
+	ScanResult*		scan;
+		// device is one of its devices; NULL: a paired device, made from
+		// description
 	BMessage		description;
 };
 
@@ -235,16 +316,24 @@ ConnectThread(void* data)
 {
 	ConnectRequest* request = (ConnectRequest*)data;
 	BMessage reply;
-	status_t status = B_NO_MEMORY;
+	status_t status = B_DEV_NOT_READY;
 	RemoteDevice* device = request->device;
-	if (device == NULL) {
-		device = RemoteDevice::ParseRemoteDevice(ScriptingLocalDevice(),
-			&request->description);
+	if (request->scan == NULL) {
+		LocalDevice* local = ScriptingLocalDevice(request->id);
+		if (local != NULL) {
+			device = RemoteDevice::ParseRemoteDevice(local,
+				&request->description);
+		}
 	}
 	if (device != NULL)
 		status = device->Connect();
 	if (status == B_OK)
 		reply.AddString("result", "connecting");
+
+	if (request->scan != NULL)
+		request->scan->ReleaseReference();
+	else
+		delete device;
 	SendReply(request->message, reply, status);
 	delete request->message;
 	delete request;
@@ -253,14 +342,16 @@ ConnectThread(void* data)
 
 
 status_t
-StartConnecting(BMessage* message, RemoteDevice* device,
-	const BMessage* description = NULL)
+StartConnecting(BMessage* message, hci_id id, ScanResult* scan,
+	RemoteDevice* device, const BMessage* description = NULL)
 {
 	ConnectRequest* request = new(std::nothrow) ConnectRequest;
 	if (request == NULL)
 		return B_NO_MEMORY;
 	request->message = message;
+	request->id = id;
 	request->device = device;
+	request->scan = scan;
 	if (description != NULL)
 		request->description = *description;
 
@@ -315,8 +406,10 @@ BluetoothServer::_FindDevice(LocalDeviceImpl* local, BMessage* specifier,
 	}
 
 	const char* name;
-	if (what != B_NAME_SPECIFIER || specifier->FindString("name", &name) != B_OK)
+	if (what != B_NAME_SPECIFIER
+		|| specifier->FindString("name", &name) != B_OK) {
 		return NULL;
+	}
 	for (int32 i = 0; i < devices->CountItems(); i++) {
 		ServerRemoteDevice* device = devices->ItemAt(i);
 		if (MatchesName(device->friendly_name, device->bdaddr, name))
@@ -401,20 +494,30 @@ BluetoothServer::_HandleScripting(BMessage* message)
 		} else
 			reply.AddBool("result", local->IsDiscoverable());
 	} else if (name == "Scan") {
-		BMessage* detached = DetachCurrentMessage();
+		ScanRequest* request = new(std::nothrow) ScanRequest;
+		if (request == NULL) {
+			SendReply(message, reply, B_NO_MEMORY);
+			return true;
+		}
+		request->message = DetachCurrentMessage();
+		request->id = local->GetID();
 		thread_id thread = spawn_thread(ScanThread, "bluetooth scan",
-			B_NORMAL_PRIORITY, detached);
+			B_NORMAL_PRIORITY, request);
 		if (thread >= 0 && resume_thread(thread) == B_OK)
 			return true;
-		SendReply(detached, reply, thread < 0 ? thread : B_ERROR);
-		delete detached;
+		SendReply(request->message, reply, thread < 0 ? thread : B_ERROR);
+		delete request->message;
+		delete request;
 		return true;
 	} else if (name == "Pair") {
 		RemoteDevice* device = NULL;
+		ScanResult* scan = NULL;
 		{
 			BAutolock locker(sScanLock);
-			if (sLastScan != NULL) {
-				BObjectList<RemoteDevice>& devices = sLastDevices;
+			// a scan made with a controller that has gone since is useless
+			if (sLastScan != NULL && sLastScan->ID() == local->GetID()) {
+				BObjectList<RemoteDevice, true>& devices
+					= sLastScan->Devices();
 				const char* wanted;
 				if (what == B_INDEX_SPECIFIER)
 					device = devices.ItemAt(specifier.GetInt32("index", -1));
@@ -426,15 +529,20 @@ BluetoothServer::_HandleScripting(BMessage* message)
 							device = candidate;
 					}
 				}
+				if (device != NULL) {
+					scan = sLastScan;
+					scan->AcquireReference();
+				}
 			}
 		}
 		if (device == NULL)
 			status = B_NAME_NOT_FOUND;
 		else {
 			BMessage* detached = DetachCurrentMessage();
-			status = StartConnecting(detached, device);
+			status = StartConnecting(detached, local->GetID(), scan, device);
 			if (status == B_OK)
 				return true;
+			scan->ReleaseReference();
 			SendReply(detached, reply, status);
 			delete detached;
 			return true;
@@ -457,7 +565,8 @@ BluetoothServer::_HandleScripting(BMessage* message)
 				device->classOfDevice, sizeof(device->classOfDevice));
 			description.AddString("name", device->friendly_name);
 			BMessage* detached = DetachCurrentMessage();
-			status = StartConnecting(detached, NULL, &description);
+			status = StartConnecting(detached, local->GetID(), NULL, NULL,
+				&description);
 			if (status == B_OK)
 				return true;
 			SendReply(detached, reply, status);
