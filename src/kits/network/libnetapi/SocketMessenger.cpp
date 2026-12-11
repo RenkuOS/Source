@@ -21,6 +21,10 @@
 static const char* kReplySenderIDField = "socket_messenger:sender_reply_id";
 static const char* kReplyReceiverIDField = "socket_messenger:reply_id";
 
+// The largest message sent or accepted. The size on the wire comes from
+// the peer, so it is checked before anything is allocated for it.
+static const ssize_t kMaxMessageSize = 64 * 1024 * 1024;
+
 
 // #pragma mark - BSocketMessenger::Private
 
@@ -323,6 +327,8 @@ status_t
 BSocketMessenger::_SendMessage(const BMessage& message)
 {
 	ssize_t flatSize = message.FlattenedSize();
+	if (flatSize > kMaxMessageSize)
+		return B_BUFFER_OVERFLOW;
 	ssize_t totalSize = flatSize + sizeof(ssize_t);
 
 	char* buffer = new(std::nothrow) char[totalSize];
@@ -358,7 +364,7 @@ BSocketMessenger::_ReadMessage(BMessage& _message)
 	if (error != B_OK)
 		return error;
 
-	if (size <= 0)
+	if (size <= 0 || size > kMaxMessageSize)
 		return B_MISMATCHED_VALUES;
 
 	char* buffer = new(std::nothrow) char[size];
