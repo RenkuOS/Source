@@ -40,6 +40,7 @@
 #include <PathMonitor.h>
 #include <Roster.h>
 #include <Server.h>
+#include <String.h>
 #include <TextView.h>
 #include <FindDirectory.h>
 
@@ -655,77 +656,151 @@ NetServer::_ConfigureInterface(BMessage& message)
 }
 
 
+static bool
+is_valid_dns_server(const char* text)
+{
+	BString server(text);
+	server.Trim();
+	if (server.IsEmpty() || server.Length() > 255)
+		return false;
+
+	BString address = server;
+	int32 zone = address.FindFirst('%');
+	if (zone >= 0) {
+		if (zone == 0 || zone == address.Length() - 1)
+			return false;
+
+		BString zoneText = address.String() + zone + 1;
+		if (zoneText.FindFirst('%') >= 0 || zoneText.Length() > 63)
+			return false;
+		for (int32 i = 0; i < zoneText.Length(); i++) {
+			unsigned char c = (unsigned char)zoneText[i];
+			if (c <= ' ' || c == 0x7f)
+				return false;
+		}
+
+		address.Truncate(zone);
+	}
+
+	BNetworkAddress parsed;
+	return parsed.SetTo(AF_INET, address.String(), (char*)NULL,
+			B_NO_ADDRESS_RESOLUTION) == B_OK
+		|| parsed.SetTo(AF_INET6, address.String(), (char*)NULL,
+			B_NO_ADDRESS_RESOLUTION) == B_OK;
+}
+
+
+static bool
+is_valid_dns_domain(const char* domain)
+{
+	size_t length = strlen(domain);
+	if (length > 253)
+		return false;
+
+	for (size_t i = 0; i < length; i++) {
+		unsigned char c = (unsigned char)domain[i];
+		if (c <= ' ' || c == 0x7f)
+			return false;
+	}
+	return true;
+}
+
+
+static status_t
+write_resolv_conf_atomically(const BPath& path, const BString& content)
+{
+	BString temporary = path.Path();
+	temporary << ".tmp";
+
+	FILE* file = fopen(temporary.String(), "w");
+	if (file == NULL)
+		return errno;
+
+	status_t status = B_OK;
+	size_t length = content.Length();
+	if (fwrite(content.String(), 1, length, file) != length)
+		status = errno != 0 ? errno : B_ERROR;
+	if (status == B_OK && fflush(file) != 0)
+		status = errno;
+	if (status == B_OK && fsync(fileno(file)) != 0)
+		status = errno;
+	if (fclose(file) != 0 && status == B_OK)
+		status = errno;
+
+	if (status != B_OK) {
+		unlink(temporary.String());
+		return status;
+	}
+
+	if (rename(temporary.String(), path.Path()) != 0) {
+		status = errno;
+		unlink(temporary.String());
+		return status;
+	}
+	return B_OK;
+}
+
+
 status_t
 NetServer::_ConfigureResolver(BMessage& resolverConfiguration)
 {
-	// Store resolver settings in resolv.conf file, while maintaining any
-	// user specified settings already present.
+	// Store resolver settings in resolv.conf atomically. When a dynamic-DNS
+	// marker exists, preserve the user-maintained prefix up to that marker.
 
 	BPath path;
 	if (find_directory(B_SYSTEM_SETTINGS_DIRECTORY, &path) != B_OK
 		|| path.Append("network/resolv.conf") != B_OK)
 		return B_ERROR;
 
-	FILE* file = fopen(path.Path(), "r+");
-	// open existing resolv.conf if possible
-	if (file == NULL) {
-		// no existing resolv.conf, create a new one
-		file = fopen(path.Path(), "w");
-		if (file == NULL) {
-			fprintf(stderr, "Could not open resolv.conf: %s\n",
-				strerror(errno));
-			return errno;
-		}
-	} else {
-		// An existing resolv.conf was found, parse it for user settings
-		const char* staticDNS = "# Static DNS Only";
-		size_t sizeStaticDNS = strlen(staticDNS);
-		const char* dynamicDNS = "# Dynamic DNS entries";
-		size_t sizeDynamicDNS = strlen(dynamicDNS);
-		char resolveConfBuffer[80];
-		size_t sizeResolveConfBuffer = sizeof(resolveConfBuffer);
+	const char* staticDNS = "# Static DNS Only";
+	const char* dynamicDNS = "# Dynamic DNS entries";
+	BString content;
+	bool dynamicEntries = false;
 
-		while (fgets(resolveConfBuffer, sizeResolveConfBuffer, file)) {
-			if (strncmp(resolveConfBuffer, staticDNS, sizeStaticDNS) == 0) {
-				// If DNS is set to static only, don't modify
-				fclose(file);
+	FILE* input = fopen(path.Path(), "r");
+	if (input != NULL) {
+		char line[256];
+		while (fgets(line, sizeof(line), input) != NULL) {
+			if (strncmp(line, staticDNS, strlen(staticDNS)) == 0) {
+				fclose(input);
 				return B_OK;
-			} else if (strncmp(resolveConfBuffer, dynamicDNS, sizeDynamicDNS)
-					== 0) {
-				// Overwrite existing dynamic entries
+			}
+
+			content << line;
+			if (strncmp(line, dynamicDNS, strlen(dynamicDNS)) == 0) {
+				dynamicEntries = true;
 				break;
 			}
 		}
-
-		if (feof(file) != 0) {
-			// No static entries found, close and re-open as new file
-			fclose(file);
-			file = fopen(path.Path(), "w");
-			if (file == NULL) {
-				fprintf(stderr, "Could not open resolv.conf: %s\n",
-					strerror(errno));
-				return errno;
-			}
-		}
+		fclose(input);
 	}
+	if (!dynamicEntries)
+		content.Truncate(0);
 
-	fprintf(file, "# Added automatically by DHCP\n");
+	content << "# Added automatically by DHCP\n";
 
+	int32 nameserverCount = 0;
 	const char* nameserver;
 	for (int32 i = 0; resolverConfiguration.FindString("nameserver", i,
 			&nameserver) == B_OK; i++) {
-		fprintf(file, "nameserver %s\n", nameserver);
+		BString server(nameserver);
+		server.Trim();
+		if (!is_valid_dns_server(server.String()))
+			return B_BAD_VALUE;
+		if (++nameserverCount > 8)
+			return B_BAD_VALUE;
+		content << "nameserver " << server << "\n";
 	}
 
 	const char* domain;
-	if (resolverConfiguration.FindString("domain", &domain) == B_OK)
-		fprintf(file, "domain %s\n", domain);
+	if (resolverConfiguration.FindString("domain", &domain) == B_OK) {
+		if (!is_valid_dns_domain(domain))
+			return B_BAD_VALUE;
+		content << "domain " << domain << "\n";
+	}
 
-	fprintf(file, "# End of automatic DHCP additions\n");
-
-	fclose(file);
-
-	return B_OK;
+	content << "# End of automatic DHCP additions\n";
+	return write_resolv_conf_atomically(path, content);
 }
 
 
