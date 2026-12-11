@@ -1037,8 +1037,8 @@ ProcessGroup::Get(pid_t id)
 {
 	InterruptsSpinLocker groupHashLocker(sGroupHashLock);
 	ProcessGroup* group = sGroupHash.Lookup(id);
-	if (group != NULL)
-		group->AcquireReference();
+	if (group == NULL || !group->TryAcquireReference())
+		return NULL;
 	return group;
 }
 
@@ -1479,7 +1479,8 @@ copy_user_process_args(const char* const* userFlatArgs, size_t flatArgsSize,
 
 	// check and relocate the array
 	status_t error = B_OK;
-	const char* stringBase = (char*)flatArgs + argCount + envCount + 2;
+	// the strings follow the two NULL terminated pointer arrays
+	const char* stringBase = (char*)(flatArgs + argCount + envCount + 2);
 	const char* stringEnd = (char*)flatArgs + flatArgsSize;
 	for (int32 i = 0; i < argCount + envCount + 2; i++) {
 		if (i == argCount || i == argCount + envCount + 1) {
@@ -2082,8 +2083,8 @@ exec_team_args(struct team_arg* teamArgs)
 	atomic_or(&team->flags, TEAM_FLAG_EXEC_DONE);
 
 	// Update user/group according to the executable's set-user/group-id
-	// permission.
-	update_set_id_user_and_group(team, path);
+	// permission, unless the team is being debugged.
+	user_debug_update_set_id_for_exec(path);
 
 	user_debug_team_exec();
 
@@ -2863,7 +2864,10 @@ orphaned_process_group_check()
 			return;
 
 		group->UnsetOrphanedCheck();
-		BReference<ProcessGroup> groupReference(group);
+
+		if (!group->TryAcquireReference())
+			continue;
+		BReference<ProcessGroup> groupReference(group, true);
 
 		orphanedCheckLocker.Unlock();
 
@@ -4340,7 +4344,7 @@ _user_setpgid(pid_t processID, pid_t groupID)
 		// If we created a new process group, publish it now.
 		if (newGroup) {
 			InterruptsSpinLocker groupHashLocker(sGroupHashLock);
-			if (sGroupHash.Lookup(groupID)) {
+			if (sGroupHash.Lookup(groupID) != NULL) {
 				// A group with the group ID appeared since we first checked.
 				// Back to square one.
 				continue;
@@ -4393,6 +4397,13 @@ _user_setsid(void)
 	// the team must not already be a process group leader
 	if (is_process_group_leader(team))
 		return B_NOT_ALLOWED;
+
+	// if the team created a process group before, it could still exist
+	{
+		InterruptsSpinLocker groupHashLocker(sGroupHashLock);
+		if (sGroupHash.Lookup(team->id) != NULL)
+			return B_NOT_ALLOWED;
+	}
 
 	// remove the team from the old and add it to the new process group
 	remove_team_from_group(team);

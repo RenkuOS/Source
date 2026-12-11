@@ -576,8 +576,20 @@ BSecureSocket::_SetupCommon(const char* host)
 	// Do this only after BSocket::Connect has checked wether we're already
 	// connected. We don't want to kill an existing SSL session, as that would
 	// likely crash the protocol loop for it.
-	if (fPrivate->fSSL != NULL)
+	if (fPrivate->fSSL != NULL) {
+		// SSL_free() also frees the BIO given to SSL_set_bio(): a new
+		// connection needs a new one.
 		SSL_free(fPrivate->fSSL);
+		fPrivate->fSSL = NULL;
+		fPrivate->fBIO = NULL;
+	}
+	if (fPrivate->fBIO == NULL) {
+		fPrivate->fBIO = BIO_new(BIO_s_socket());
+		if (fPrivate->fBIO == NULL) {
+			BSocket::Disconnect();
+			return B_NO_MEMORY;
+		}
+	}
 
 	SSL_CTX* context = BSecureSocket::Private::Context();
 	if (context == NULL) {

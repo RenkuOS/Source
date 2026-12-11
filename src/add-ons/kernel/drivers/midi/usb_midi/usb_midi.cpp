@@ -219,9 +219,14 @@ interpret_midi_buffer(usbmidi_device_info* midiDevice)
 			DPRINTF_ERR((MY_ID "received data for port %d but it is closed!\n",
 				packet->cn));
 		} else {
-			ring_buffer_write(port->rbuf, packet->midi, pktlen);
-			release_sem_etc(port->open_fd->sem_cb, pktlen,
-				B_DO_NOT_RESCHEDULE);
+			// Count only what fit in the ring: a reader woken for more
+			// would get 0 bytes.
+			size_t written = ring_buffer_write(port->rbuf, packet->midi,
+				pktlen);
+			if (written > 0) {
+				release_sem_etc(port->open_fd->sem_cb, written,
+					B_DO_NOT_RESCHEDULE);
+			}
 		}
 
 		packet++;

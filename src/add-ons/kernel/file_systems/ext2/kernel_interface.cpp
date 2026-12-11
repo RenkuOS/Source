@@ -75,11 +75,13 @@ ext2_scan_partition(int fd, partition_data *partition, void *_cookie)
 	partition->status = B_PARTITION_VALID;
 	partition->flags |= B_PARTITION_FILE_SYSTEM;
 	partition->content_size = cookie->super_block.NumBlocks(
-		(cookie->super_block.CompatibleFeatures()
+		(cookie->super_block.IncompatibleFeatures()
 			& EXT2_INCOMPATIBLE_FEATURE_64BIT) != 0)
 			<< cookie->super_block.BlockShift();
 	partition->block_size = 1UL << cookie->super_block.BlockShift();
-	partition->content_name = strdup(cookie->super_block.name);
+	// the on-disk name does not need to be null terminated
+	partition->content_name = strndup(cookie->super_block.name,
+		sizeof(cookie->super_block.name));
 	if (partition->content_name == NULL)
 		return B_NO_MEMORY;
 
@@ -150,7 +152,10 @@ ext2_read_fs_info(fs_volume* _volume, struct fs_info* info)
 	info->free_blocks = volume->NumFreeBlocks();
 
 	// Volume name
-	strlcpy(info->volume_name, volume->Name(), sizeof(info->volume_name));
+	// the on-disk name does not need to be null terminated
+	size_t nameLength = strnlen(volume->Name(), EXT2_VOLUME_NAME_LENGTH);
+	memcpy(info->volume_name, volume->Name(), nameLength);
+	info->volume_name[nameLength] = '\0';
 
 	// File system name
 	if (volume->HasExtentsFeature())
@@ -389,9 +394,12 @@ ext2_get_file_map(fs_volume* _volume, fs_vnode* _node, off_t offset,
 		if (status != B_OK)
 			return status;
 
-		if (block > volume->NumBlocks()) {
-			panic("ext2_get_file_map() found block %" B_PRIu64 " for offset %"
+		// 'block' is 0 for sparse blocks
+		if (count == 0 || (block != 0 && (block >= volume->NumBlocks()
+				|| count > volume->NumBlocks() - block))) {
+			ERROR("ext2_get_file_map() found block %" B_PRIu64 " for offset %"
 				B_PRIdOFF "\n", block, offset);
+			return B_BAD_DATA;
 		}
 
 		off_t blockOffset = block << volume->BlockShift();
@@ -481,49 +489,6 @@ ext2_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 
 	Volume* volume = (Volume*)_volume->private_volume;
 	switch (cmd) {
-		case 56742:
-		{
-			TRACE("ioctl: Test the block allocator\n");
-			// Test the block allocator
-			TRACE("ioctl: Creating transaction\n");
-			Transaction transaction(volume->GetJournal());
-			TRACE("ioctl: Creating cached block\n");
-			CachedBlock cached(volume);
-			uint32 blocksPerGroup = volume->BlocksPerGroup();
-			uint32 blockSize  = volume->BlockSize();
-			uint32 firstBlock = volume->FirstDataBlock();
-			fsblock_t start = 0;
-			uint32 group = 0;
-			uint32 length;
-
-			TRACE("ioctl: blocks per group: %" B_PRIu32 ", block size: %"
-				B_PRIu32 ", first block: %" B_PRIu32 ", start: %" B_PRIu64
-				", group: %" B_PRIu32 "\n", blocksPerGroup,
-				blockSize, firstBlock, start, group);
-
-			while (volume->AllocateBlocks(transaction, 1, 2048, group, start,
-					length) == B_OK) {
-				TRACE("ioctl: Allocated blocks in group %" B_PRIu32 ": %"
-					B_PRIu64 "-%" B_PRIu64 "\n", group, start, start + length);
-				off_t blockNum = start + group * blocksPerGroup - firstBlock;
-
-				for (uint32 i = 0; i < length; ++i) {
-					uint8* block = cached.SetToWritable(transaction, blockNum);
-					memset(block, 0, blockSize);
-					blockNum++;
-				}
-
-				TRACE("ioctl: Blocks cleared\n");
-
-				transaction.Done();
-				transaction.Start(volume->GetJournal());
-			}
-
-			TRACE("ioctl: Done\n");
-
-			return B_OK;
-		}
-
 		case FIOSEEKDATA:
 		case FIOSEEKHOLE:
 		{

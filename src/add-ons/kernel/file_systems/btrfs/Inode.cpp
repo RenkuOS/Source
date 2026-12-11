@@ -262,7 +262,9 @@ Inode::ReadAt(off_t pos, uint8* buffer, size_t* _length)
 			return file_cache_read(FileCache(), NULL, pos, buffer, _length);
 		else if (compression == BTRFS_EXTENT_COMPRESS_ZLIB
 			|| compression == BTRFS_EXTENT_COMPRESS_ZSTD) {
-			panic("compression type %d not supported for regular extent\n", compression);
+			ERROR("compression type %d not supported for regular extent\n",
+				compression);
+			return B_NOT_SUPPORTED;
 		} else
 			ERROR("unknown extent compression; %d\n", compression);
 		return B_BAD_DATA;

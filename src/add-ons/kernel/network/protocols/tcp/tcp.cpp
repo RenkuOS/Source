@@ -205,6 +205,10 @@ process_options(tcp_segment_header &segment, net_buffer *buffer, size_t size)
 	while (size > 0) {
 		int32 length = -1;
 
+		// every option but END and NOP has a length byte
+		if (option->kind > TCP_OPTION_NOP && size < 2)
+			break;
+
 		switch (option->kind) {
 			case TCP_OPTION_END:
 			case TCP_OPTION_NOP:
@@ -217,7 +221,9 @@ process_options(tcp_segment_header &segment, net_buffer *buffer, size_t size)
 			case TCP_OPTION_WINDOW_SHIFT:
 				if (option->length == 3 && size >= 3) {
 					segment.options |= TCP_HAS_WINDOW_SCALE;
-					segment.window_shift = option->window_shift;
+					// RFC 7323 2.3: a larger shift is used as 14
+					segment.window_shift = min_c(option->window_shift,
+						TCP_MAX_WINDOW_SHIFT);
 				}
 				break;
 			case TCP_OPTION_TIMESTAMP:
@@ -233,7 +239,7 @@ process_options(tcp_segment_header &segment, net_buffer *buffer, size_t size)
 					segment.options |= TCP_SACK_PERMITTED;
 				break;
 			case TCP_OPTION_SACK:
-				if (size >= option->length) {
+				if (option->length >= 2 && size >= option->length) {
 					segment.options |= TCP_HAS_SACK;
 					segment.sackCount = min_c((option->length - 2)
 						/ sizeof(tcp_sack), MAX_SACK_BLKS);
@@ -688,6 +694,9 @@ tcp_receive_data(net_buffer* buffer)
 		|| buffer->interface_address->domain == NULL)
 		return B_ERROR;
 
+	if ((buffer->msg_flags & (MSG_BCAST | MSG_MCAST)) != 0)
+		return B_BAD_DATA;
+
 	net_domain* domain = buffer->interface_address->domain;
 	net_address_module_info* addressModule = domain->address_module;
 
@@ -698,7 +707,7 @@ tcp_receive_data(net_buffer* buffer)
 	tcp_header& header = bufferHeader.Data();
 
 	uint16 headerLength = header.HeaderLength();
-	if (headerLength < sizeof(tcp_header))
+	if (headerLength < sizeof(tcp_header) || headerLength > buffer->size)
 		return B_BAD_DATA;
 
 	if ((buffer->buffer_flags & NET_BUFFER_L4_CHECKSUM_VALID) == 0) {
@@ -731,21 +740,28 @@ tcp_receive_data(net_buffer* buffer)
 		return B_ERROR;
 	}
 
-	int32 segmentAction = DROP;
+	int32 segmentAction;
 
-	TCPEndpoint* endpoint = endpointManager->FindConnection(
-		buffer->destination, buffer->source);
-	if (endpoint != NULL) {
-		segmentAction = endpoint->SegmentReceived(segment, buffer);
+	// A TIME_WAIT endpoint retired by a new SYN asks for a REDISPATCH, which
+	// normally finds the listener; it cannot ask twice, as it is now CLOSED.
+	do {
+		segmentAction = DROP;
 
-		// There are some states in which the socket could have been deleted
-		// while handling a segment. If this flag is set in segmentAction
-		// then we know the socket has been freed and can skip releasing
-		// the reference acquired in EndpointManager::FindConnection().
-		if ((segmentAction & DELETED_ENDPOINT) == 0)
-			gSocketModule->release_socket(endpoint->socket);
-	} else if ((segment.flags & TCP_FLAG_RESET) == 0)
-		segmentAction = DROP | RESET;
+		TCPEndpoint* endpoint = endpointManager->FindConnection(
+			buffer->destination, buffer->source);
+		if (endpoint != NULL) {
+			segmentAction = endpoint->SegmentReceived(segment, buffer);
+
+			// There are some states in which the socket could have been
+			// deleted while handling a segment. If this flag is set in
+			// segmentAction then we know the socket has been freed and can
+			// skip releasing the reference acquired in
+			// EndpointManager::FindConnection().
+			if ((segmentAction & DELETED_ENDPOINT) == 0)
+				gSocketModule->release_socket(endpoint->socket);
+		} else if ((segment.flags & TCP_FLAG_RESET) == 0)
+			segmentAction = DROP | RESET;
+	} while ((segmentAction & REDISPATCH) != 0);
 
 	if ((segmentAction & RESET) != 0) {
 		// send reset

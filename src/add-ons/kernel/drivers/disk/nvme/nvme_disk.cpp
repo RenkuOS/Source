@@ -41,6 +41,10 @@ extern "C" {
 #define TRACE_ERROR(x...)	dprintf("\33[33mnvme_disk:\33[0m " x)
 #define CALLED() 			TRACE("CALLED %s\n", __PRETTY_FUNCTION__)
 
+// A command that has not completed after this time is considered lost, and
+// the controller is reset (Linux uses the same default I/O timeout).
+#define NVME_COMMAND_TIMEOUT	(30 * 1000 * 1000)
+
 
 static const uint8 kDriveIcon[] = {
 	0x6e, 0x63, 0x69, 0x66, 0x08, 0x03, 0x01, 0x00, 0x00, 0x02, 0x00, 0x16,
@@ -110,6 +114,7 @@ typedef struct {
 	struct nvme_ns*			ns;
 	char					model_number[NVME_MODEL_NUMBER_LENGTH];
 	char					serial_number[NVME_SERIAL_NUMBER_LENGTH];
+	char					firmware_revision[NVME_FIRMWARE_REVISION_LENGTH];
 	uint64					capacity;
 	uint32					block_size;
 	uint32					max_io_blocks;
@@ -125,6 +130,15 @@ typedef struct {
 
 	ConditionVariable		interrupt;
 	int32					polling;
+
+	mutex					reset_lock;
+	int32					reset_count;
+
+	// features set at init, and again after a controller reset
+	bool					interrupt_coalescing_set;
+	uint32					interrupt_coalescing;
+	uint64*					apst_table;
+	bool					apst_enable;
 
 	struct qpair_info {
 		struct nvme_qpair*	qpair;
@@ -178,6 +192,32 @@ nvme_disk_set_capacity(nvme_disk_driver_info* info, uint64 capacity,
 
 
 static int32 nvme_interrupt_handler(void* _info);
+
+
+/*!	Sets the controller features the driver uses: once at init, and again
+	after a controller reset, which returns them to their defaults.
+	Returns the result of setting the APST table (0 if there is none).
+*/
+static int
+set_controller_features(nvme_disk_driver_info* info)
+{
+	if (info->interrupt_coalescing_set) {
+		nvme_ctrlr_set_feature(info->ctrlr, false,
+			NVME_FEAT_INTERRUPT_COALESCING, info->interrupt_coalescing,
+			0, 0, 0, 0, NULL, 0, NULL);
+	}
+
+	if (info->apst_table == NULL)
+		return 0;
+
+	int err = nvme_ctrlr_set_feature(info->ctrlr, false,
+		NVME_FEAT_AUTONOMOUS_POWER_STATE_TRANSITION,
+		info->apst_enable ? 1 : 0, 0, 0, 0, 0, info->apst_table,
+		32 * sizeof(uint64), NULL);
+	if (err != 0)
+		TRACE_ERROR("failed to set apst table!\n");
+	return err;
+}
 
 
 static status_t
@@ -234,6 +274,7 @@ nvme_disk_init_device(void* _info, void** _cookie)
 	}
 
 	TRACE_ALWAYS("attached to NVMe device \"%s (%s)\"\n", cstat->mn, cstat->sn);
+	TRACE_ALWAYS("\tfirmware revision: %s\n", cstat->fr);
 	TRACE_ALWAYS("\tmaximum transfer size: %" B_PRIuSIZE "\n", cstat->max_xfer_size);
 	TRACE_ALWAYS("\tqpair count: %d\n", cstat->io_qpairs);
 
@@ -241,6 +282,8 @@ nvme_disk_init_device(void* _info, void** _cookie)
 	// Identify fields are padded with spaces and have no terminator.
 	strlcpy(info->model_number, cstat->mn, sizeof(info->model_number));
 	strlcpy(info->serial_number, cstat->sn, sizeof(info->serial_number));
+	strlcpy(info->firmware_revision, cstat->fr,
+		sizeof(info->firmware_revision));
 
 	// TODO: export more than just the first namespace!
 	info->ns = nvme_ns_open(info->ctrlr, cstat->ns_ids[0]);
@@ -296,12 +339,18 @@ nvme_disk_init_device(void* _info, void** _cookie)
 		info->polling = 0;
 	}
 	info->interrupt.Init(info, "nvme_disk interrupt");
+	mutex_init(&info->reset_lock, "nvme controller reset");
+	info->reset_count = 0;
 	install_io_interrupt_handler(irq, nvme_interrupt_handler, (void*)info, B_NO_HANDLED_INFO);
+
+	info->interrupt_coalescing_set = false;
+	info->apst_table = NULL;
+	info->apst_enable = false;
 
 	if (info->ctrlr->feature_supported[NVME_FEAT_INTERRUPT_COALESCING]) {
 		uint32 microseconds = 16, threshold = 32;
-		nvme_ctrlr_set_feature(info->ctrlr, false, NVME_FEAT_INTERRUPT_COALESCING,
-			((microseconds / 100) << 8) | threshold, 0, 0, 0, 0, NULL, 0, NULL);
+		info->interrupt_coalescing = ((microseconds / 100) << 8) | threshold;
+		info->interrupt_coalescing_set = true;
 	}
 
 	if (info->ctrlr->feature_supported[NVME_FEAT_AUTONOMOUS_POWER_STATE_TRANSITION]) {
@@ -361,17 +410,19 @@ nvme_disk_init_device(void* _info, void** _cookie)
 				TRACE_ALWAYS("\t%" B_PRIx64 " %" B_PRIx64" %" B_PRIx64" %" B_PRIx64 "\n",
 					table[i * 4], table[i * 4 + 1], table[i * 4 + 2], table[i * 4 + 3]);
 			}
-			int err = nvme_ctrlr_set_feature(info->ctrlr, false,
-				NVME_FEAT_AUTONOMOUS_POWER_STATE_TRANSITION,
-				(firstStateSet || secondStateSet) ? 1 : 0, 0, 0, 0, 0, table, tableSize, NULL);
-			if (err != 0)
-				TRACE_ERROR("failed to set apst table!\n");
-			else
-				TRACE_ALWAYS("\t=> feature apst table set\n");
-
-			free(table);
+			bool enableAPST = firstStateSet || secondStateSet;
+			if ((info->ctrlr->quirks & NVME_QUIRK_NO_APST) != 0) {
+				// the controller hangs with APST; make sure it is off
+				TRACE_ALWAYS("\t=> apst disabled for this controller (quirk)\n");
+				enableAPST = false;
+			}
+			info->apst_table = table;
+			info->apst_enable = enableAPST;
 		}
 	}
+
+	if (set_controller_features(info) == 0 && info->apst_table != NULL)
+		TRACE_ALWAYS("\t=> feature apst table set\n");
 
 	// allocate qpairs
 	uint32 try_qpairs = cstat->io_qpairs;
@@ -450,9 +501,11 @@ nvme_disk_uninit_device(void* _cookie)
 		nvme_interrupt_handler, (void*)info);
 
 	rw_lock_destroy(&info->rounded_write_lock);
+	mutex_destroy(&info->reset_lock);
 
 	nvme_ns_close(info->ns);
 	nvme_ctrlr_close(info->ctrlr);
+	free(info->apst_table);
 
 	// TODO: Deallocate MSI(-X).
 	// TODO: Deallocate PCI.
@@ -525,13 +578,71 @@ io_finished_callback(status_t* status, const struct nvme_cpl* cpl)
 }
 
 
+/*!	Resets the controller after a command did not complete in time, unless
+	another thread has already reset it since \a resetCount was read.
+	Returns whether the controller was reset (or found failed) by this call.
+	Afterwards, every command that was queued or outstanding has been
+	completed with an error.
+*/
+static bool
+reset_hung_controller(nvme_disk_driver_info* info, int32 resetCount)
+{
+	MutexLocker locker(info->reset_lock);
+	if (atomic_get(&info->reset_count) != resetCount)
+		return false;
+
+	// The count is odd while a reset is in progress, so a request that was
+	// pending or submitted at any time during the reset sees it changed.
+	atomic_add(&info->reset_count, 1);
+
+	TRACE_ERROR("command timed out, resetting the controller\n");
+	if (nvme_ctrlr_reset_hung(info->ctrlr) != 0) {
+		TRACE_ERROR("controller reset failed!\n");
+	} else {
+		TRACE_ALWAYS("controller reset\n");
+
+		// libnvme re-enables the I/O queue pairs on their next use, which
+		// completes the commands that were pending before the reset with an
+		// error. Do that now, so that no old command is still pending when
+		// its request is resubmitted.
+		for (uint32 i = 0; i < info->qpair_count; i++)
+			nvme_qpair_poll(info->qpairs[i].qpair, 0);
+
+		set_controller_features(info);
+	}
+
+	atomic_add(&info->reset_count, 1);
+	return true;
+}
+
+
+/*!	Returns whether the controller was reset (or a reset began) after
+	\a resetCount was read. Waits for a reset in progress to finish first, so
+	that a request it aborted is not resubmitted before the reset is done.
+*/
+static bool
+was_reset_since(nvme_disk_driver_info* info, int32 resetCount)
+{
+	MutexLocker locker(info->reset_lock);
+	return atomic_get(&info->reset_count) != resetCount;
+}
+
+
+/*!	Waits for the command that sets \a status. \a resetCount is the
+	controller's reset count from before the command was submitted.
+	If the command does not complete within NVME_COMMAND_TIMEOUT, the
+	controller is reset, which completes the command with an error; the
+	caller can tell from the changed reset count that it may resubmit it.
+*/
 static void
-await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair, status_t& status)
+await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair,
+	status_t& status, int32 resetCount)
 {
 	CALLED();
 
 	ConditionVariableEntry entry;
 	int timeouts = 0;
+	bigtime_t deadline = system_time() + NVME_COMMAND_TIMEOUT;
 	while (status == EINPROGRESS) {
 		info->interrupt.Add(&entry);
 
@@ -543,7 +654,8 @@ await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair, status_t& st
 		if (info->polling > 0) {
 			entry.Wait(B_RELATIVE_TIMEOUT, min_c(5 * 1000 * 1000,
 				(1 << timeouts) * 1000));
-			timeouts++;
+			if (timeouts < 12)
+				timeouts++;
 		} else if (entry.Wait(B_RELATIVE_TIMEOUT, 5 * 1000 * 1000) != B_OK) {
 			// This should never happen, as we are woken up on every interrupt
 			// no matter the qpair or transfer within; so if it does occur,
@@ -551,11 +663,6 @@ await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair, status_t& st
 			// generate interrupts at all.
 
 			TRACE_ERROR("timed out waiting for interrupt!\n");
-			if (timeouts++ >= 3) {
-				nvme_qpair_fail(qpair);
-				status = B_TIMED_OUT;
-				return;
-			}
 
 			info->polling++;
 			if (info->polling > 0) {
@@ -564,6 +671,25 @@ await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair, status_t& st
 		}
 
 		nvme_qpair_poll(qpair, 0);
+
+		if (status != EINPROGRESS || system_time() < deadline)
+			continue;
+
+		// The controller has not completed the command in time; it has
+		// probably stopped processing commands altogether.
+		if (reset_hung_controller(info, resetCount)) {
+			// The reset completed all commands it knew about. If this one
+			// is still pending, no queue holds it anymore.
+			if (status == EINPROGRESS)
+				status = B_TIMED_OUT;
+			return;
+		}
+
+		// Another thread reset the controller after this command had been
+		// submitted (it would have completed otherwise): give the command
+		// the full time on the reset controller.
+		resetCount = atomic_get(&info->reset_count);
+		deadline = system_time() + NVME_COMMAND_TIMEOUT;
 	}
 }
 
@@ -621,31 +747,47 @@ ior_next_sge(nvme_io_request* request, uint64_t* address, uint32_t* length)
 static status_t
 do_nvme_io_request(nvme_disk_driver_info* info, nvme_io_request* request)
 {
-	request->status = EINPROGRESS;
+	for (int attempt = 0; ; attempt++) {
+		int32 resetCount = atomic_get(&info->reset_count);
+		request->status = EINPROGRESS;
 
-	qpair_info* qpinfo = get_qpair(info);
-	int ret = -1;
-	if (request->write) {
-		ret = nvme_ns_writev(info->ns, qpinfo->qpair, request->lba_start,
-			request->lba_count, (nvme_cmd_cb)io_finished_callback, request,
-			0, (nvme_req_reset_sgl_cb)ior_reset_sgl,
-			(nvme_req_next_sge_cb)ior_next_sge);
-	} else {
-		ret = nvme_ns_readv(info->ns, qpinfo->qpair, request->lba_start,
-			request->lba_count, (nvme_cmd_cb)io_finished_callback, request,
-			0, (nvme_req_reset_sgl_cb)ior_reset_sgl,
-			(nvme_req_next_sge_cb)ior_next_sge);
+		qpair_info* qpinfo = get_qpair(info);
+		int ret = -1;
+		if (request->write) {
+			ret = nvme_ns_writev(info->ns, qpinfo->qpair, request->lba_start,
+				request->lba_count, (nvme_cmd_cb)io_finished_callback, request,
+				0, (nvme_req_reset_sgl_cb)ior_reset_sgl,
+				(nvme_req_next_sge_cb)ior_next_sge);
+		} else {
+			ret = nvme_ns_readv(info->ns, qpinfo->qpair, request->lba_start,
+				request->lba_count, (nvme_cmd_cb)io_finished_callback, request,
+				0, (nvme_req_reset_sgl_cb)ior_reset_sgl,
+				(nvme_req_next_sge_cb)ior_next_sge);
+		}
+		if (ret != 0) {
+			TRACE_ERROR("attempt to queue %s I/O at LBA %" B_PRIdOFF " of %"
+				B_PRIuSIZE " blocks failed!\n", request->write ? "write" : "read",
+				request->lba_start, request->lba_count);
+
+			request->lba_count = 0;
+			return ret;
+		}
+
+		await_status(info, qpinfo->qpair, request->status, resetCount);
+
+		if (request->status != B_OK && attempt == 0
+			&& was_reset_since(info, resetCount)) {
+			// The controller was reset while the request was pending, which
+			// aborted it: submit it once more. (Reads and writes of the same
+			// data can safely be repeated.)
+			TRACE_ALWAYS("resubmitting %s at LBA %" B_PRIdOFF " of %" B_PRIuSIZE
+				" blocks after a controller reset\n",
+				request->write ? "write" : "read", request->lba_start,
+				request->lba_count);
+			continue;
+		}
+		break;
 	}
-	if (ret != 0) {
-		TRACE_ERROR("attempt to queue %s I/O at LBA %" B_PRIdOFF " of %" B_PRIuSIZE
-			" blocks failed!\n", request->write ? "write" : "read",
-			request->lba_start, request->lba_count);
-
-		request->lba_count = 0;
-		return ret;
-	}
-
-	await_status(info, qpinfo->qpair, request->status);
 
 	if (request->status != B_OK) {
 		TRACE_ERROR("%s at LBA %" B_PRIdOFF " of %" B_PRIuSIZE
@@ -987,16 +1129,25 @@ static status_t
 nvme_disk_flush(nvme_disk_driver_info* info)
 {
 	CALLED();
-	status_t status = EINPROGRESS;
 
-	qpair_info* qpinfo = get_qpair(info);
-	int ret = nvme_ns_flush(info->ns, qpinfo->qpair,
-		(nvme_cmd_cb)io_finished_callback, &status);
-	if (ret != 0)
-		return ret;
+	for (int attempt = 0; ; attempt++) {
+		int32 resetCount = atomic_get(&info->reset_count);
+		status_t status = EINPROGRESS;
 
-	await_status(info, qpinfo->qpair, status);
-	return status;
+		qpair_info* qpinfo = get_qpair(info);
+		int ret = nvme_ns_flush(info->ns, qpinfo->qpair,
+			(nvme_cmd_cb)io_finished_callback, &status);
+		if (ret != 0)
+			return ret;
+
+		await_status(info, qpinfo->qpair, status, resetCount);
+
+		// a flush aborted by a controller reset is simply repeated
+		if (status != B_OK && attempt == 0
+			&& was_reset_since(info, resetCount))
+			continue;
+		return status;
+	}
 }
 
 
@@ -1056,13 +1207,14 @@ nvme_disk_trim(nvme_disk_driver_info* info, fs_trim_data* trimData)
 		trimmingSize += length;
 	}
 
+	int32 resetCount = atomic_get(&info->reset_count);
 	status_t status = EINPROGRESS;
 	qpair_info* qpair = get_qpair(info);
 	if (nvme_ns_deallocate(info->ns, qpair->qpair, dsmRanges, trimData->range_count,
 			(nvme_cmd_cb)io_finished_callback, &status) != 0)
 		return B_IO_ERROR;
 
-	await_status(info, qpair->qpair, status);
+	await_status(info, qpair->qpair, status, resetCount);
 	if (status != B_OK)
 		return status;
 
@@ -1112,6 +1264,10 @@ nvme_disk_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 		case B_GET_DEVICE_SERIAL_NUMBER:
 			return user_strlcpy((char*)buffer, info->serial_number, length) >= 0
 				? B_OK : B_BAD_ADDRESS;
+
+		case B_GET_DEVICE_FIRMWARE_REVISION:
+			return user_strlcpy((char*)buffer, info->firmware_revision, length)
+				>= 0 ? B_OK : B_BAD_ADDRESS;
 
 		case B_GET_ICON_NAME:
 			return user_strlcpy((char*)buffer, "devices/drive-harddisk",

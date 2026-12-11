@@ -413,6 +413,12 @@ log_state(axp288_device* device)
 		status[3] == AXP288_IC_TYPE_AXP288C ? " (AXP288C)" : "",
 		status[0], status[1], status[2]);
 
+	// The reason bits stay set until written 1; clear them so that the
+	// firmware and the next boot see only what happens from now on, as
+	// Linux does (axp288_extcon_log_rsi()).
+	if (status[2] != 0)
+		write_register(device, AXP288_POWER_REASON, status[2]);
+
 	device->lastChargerStatus = status[1];
 	read_registers(device, AXP288_CAPACITY, &device->lastCapacity, 1);
 }

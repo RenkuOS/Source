@@ -12,11 +12,24 @@
 
 #include <OS.h>
 #include <Autolock.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <AutoDeleter.h>
 
 //#define DEBUG_WRITE_DUMP
 //#define DEBUG_DISCARD_DATA
 //#define DEBUG_READ_DUMP
 //#define DEBUG_DISCARD_INPUT
+
+// The isochronous stream: 4 transfers of 32 packets queued, 4 ms each at
+// high speed, and a megabyte held for the reader, over 40 ms of the fastest
+// high speed endpoint (3 x 1024 bytes per microframe).
+static const uint32 kIsochronousPackets = 32;
+static const uint32 kIsochronousTransfers = 4;
+static const size_t kIsochronousStreamBuffer = 1024 * 1024;
+static const size_t kIsochronousReadBuffer = 64 * 1024;
+static const bigtime_t kIsochronousReadTimeout = 100000;
 
 #undef B_WEBCAM_DECLARE_SENSOR
 #define B_WEBCAM_DECLARE_SENSOR(sensorclass,sensorname) \
@@ -103,6 +116,10 @@ CamDevice::GetDevice()
 void
 CamDevice::Unplugged()
 {
+	// The data pump reads the stream of fIsoIn under the lock, and the
+	// BUSBDevice is deleted when this returns. A read waits at most
+	// kIsochronousReadTimeout.
+	BAutolock lock(fLocker);
 	fDevice = NULL;
 	fBulkIn = NULL;
 	fIsoIn = NULL;
@@ -214,6 +231,16 @@ CamDevice::AcceptVideoFrame(uint32 &width, uint32 &height)
 		return err;
 	SetVideoFrame(BRect(0, 0, width - 1, height - 1));
 	return B_OK;
+}
+
+
+/*!	The size chosen for the next connection, if the device lets one be
+	chosen.
+*/
+status_t
+CamDevice::PreferredVideoFrame(uint32 &width, uint32 &height)
+{
+	return B_NOT_SUPPORTED;
 }
 
 
@@ -564,55 +591,59 @@ CamDevice::DataPumpThread()
 	}
 #ifdef SUPPORT_ISO
 	else if (SupportsIsochronous()) {
-		int numPacketDescriptors = 16;
-		usb_iso_packet_descriptor packetDescriptors[numPacketDescriptors];
-		
-		// Initialize packetDescriptor request lengths
-		for (int i = 0; i<numPacketDescriptors; i++)
-			packetDescriptors[i].request_length = 256;	
+		// A stream keeps transfers queued on the endpoint, so nothing the
+		// camera sends between two reads is lost: one IsochronousTransfer()
+		// at a time let the controller find no transfer to fill, and xHCI
+		// reports such an overrun as a failure of the next transfer.
+		uint8* buffer = (uint8*)malloc(kIsochronousReadBuffer);
+		if (buffer == NULL)
+			return B_NO_MEMORY;
+		MemoryDeleter bufferDeleter(buffer);
+
+		{
+			BAutolock lock(fLocker);
+			if (!lock.IsLocked() || fIsoIn == NULL)
+				return B_ERROR;
+			status_t status = fIsoIn->StartIsochronousStream(
+				_IsochronousPayloadSize(fIsoIn), kIsochronousPackets,
+				kIsochronousTransfers, kIsochronousStreamBuffer);
+			if (status != B_OK) {
+				PRINT((CH ": IsoIn stream: %s" CT, strerror(status)));
+				return status;
+			}
+		}
 
 		while (fTransferEnabled) {
 			ssize_t len = -1;
-			BAutolock lock(fLocker);
-			if (!lock.IsLocked())
-				break;
-			if (!fIsoIn)
-				break;
+			{
+				BAutolock lock(fLocker);
+				if (!lock.IsLocked())
+					break;
+				if (!fIsoIn)
+					break;
 #ifndef DEBUG_DISCARD_INPUT
-			len = fIsoIn->IsochronousTransfer(fBuffer, fBufferLen, packetDescriptors,
-				numPacketDescriptors);
+				len = fIsoIn->ReadIsochronousStream(buffer,
+					kIsochronousReadBuffer, kIsochronousReadTimeout);
 #endif
+			}
 
-			//PRINT((CH ": got %d bytes" CT, len));
-#ifdef DEBUG_WRITE_DUMP
-			write(fDumpFD, fBuffer, len);
-#endif
-#ifdef DEBUG_READ_DUMP
-			if ((len = read(fDumpFD, fBuffer, fBufferLen)) < fBufferLen)
-				lseek(fDumpFD, 0LL, SEEK_SET);
-#endif
-
-			if (len <= 0) {
-				PRINT((CH ": IsoIn: %s" CT, strerror(len)));
+			if (len == B_TIMED_OUT)
 				continue;
+			if (len < 0) {
+				// the stream has ended, for example because the camera
+				// was unplugged
+				PRINT((CH ": IsoIn: %s" CT, strerror(len)));
+				break;
 			}
 
 #ifndef DEBUG_DISCARD_DATA
-			if (fDataInput) {
-				int fBufferIndex = 0;
-				for (int i = 0; i < numPacketDescriptors; i++) {
-					int actual_length = ((usb_iso_packet_descriptor)
-						packetDescriptors[i]).actual_length;
-					if (actual_length > 0) {
-						fDataInput->Write(&fBuffer[fBufferIndex],
-							actual_length);
-					}
-					fBufferIndex += actual_length;
-				}				
-			}
+			_WriteStreamPackets(buffer, len);
 #endif
-			//snooze(2000);
 		}
+
+		BAutolock lock(fLocker);
+		if (lock.IsLocked() && fIsoIn != NULL)
+			fIsoIn->StopIsochronousStream();
 	}
 #endif
 	else {
@@ -628,6 +659,48 @@ CamDevice::_DataPumpThread(void *_this)
 {
 	CamDevice *dev = (CamDevice *)_this;
 	return dev->DataPumpThread();
+}
+
+
+/*!	What an isochronous endpoint moves in one service interval: a high
+	speed endpoint can move up to two more packets per microframe (bits 11
+	and 12 of wMaxPacketSize).
+*/
+/*static*/ size_t
+CamDevice::_IsochronousPayloadSize(const BUSBEndpoint* endpoint)
+{
+	uint16 maxPacketSize = endpoint->MaxPacketSize();
+	return (maxPacketSize & 0x7ff) * (((maxPacketSize >> 11) & 0x3) + 1);
+}
+
+
+/*!	Hands the packets read from the isochronous stream to the data input
+	one by one: each one starts with its own payload header. When packets
+	were lost, or one came with an error, the frame being assembled is
+	incomplete.
+*/
+void
+CamDevice::_WriteStreamPackets(const uint8* data, size_t length)
+{
+	size_t offset = 0;
+	while (offset + sizeof(usb_stream_packet_header) <= length) {
+		usb_stream_packet_header header;
+		memcpy(&header, data + offset, sizeof(header));
+		offset += sizeof(header);
+		if (header.length > length - offset)
+			break;
+
+		if ((header.flags & (B_USB_STREAM_PACKET_GAP
+				| B_USB_STREAM_PACKET_ERROR)) != 0 && fDeframer != NULL) {
+			fDeframer->PacketsLost();
+		}
+		if ((header.flags & B_USB_STREAM_PACKET_ERROR) == 0
+			&& fDataInput != NULL) {
+			fDataInput->Write(data + offset, header.length);
+		}
+
+		offset += header.length;
+	}
 }
 
 

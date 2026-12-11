@@ -154,12 +154,25 @@ public:
 									{ return fBufferInterface.IsSet()
 										&& (fFlags & B_TRANSPARENT_WINDOW)
 											!= 0; }
+			// The parts of the window that can be turned to glass by the glass
+			// setting: its border and tab, and its content area. Both are
+			// empty for windows that are never glass, such as the desktop.
+			const BRegion&		GlassBorderRegion() const
+									{ return fGlassBorderRegion; }
+			const BRegion&		GlassContentRegion() const
+									{ return fGlassContentRegion; }
 			// The part of the window that is transparent, its content area.
 			const BRegion&		TransparentRegion() const
 									{ return fTransparentRegion; }
 			// When the window can't be seen for a while, its buffer can go. It
 			// comes back on its own when the window is shown and drawn again.
-			void				ReleaseBuffer();
+			// With \a keepContents, the buffer and its last picture stay, for
+			// window previews, but nothing draws to it until it is shown.
+			void				ReleaseBuffer(bool keepContents = false);
+			bool				IsBufferKept() const { return fBufferKept; }
+			// Where the buffer starts, relative to the window's frame, when its
+			// clipping was last set.
+			BPoint				BufferOffset() const { return fBufferOffset; }
 			// When compositing, how much of what is behind the window shows
 			// through it: 255 is opaque. Used while the window is dragged.
 			void				SetCompositeAlpha(uint8 alpha);
@@ -510,12 +523,15 @@ private:
 			BPoint				fBufferOffset;
 			bool				fBufferReady;
 			bool				fBufferLost;
+			bool				fBufferKept;
 			bool				fHasRoundedCorners;
 			uint8				fCompositeAlpha;
 			BRegion				fTransparentRegion;
 
 			// After those, for the same reason.
 			uint32				fDecoratorGeneration;
+			BRegion				fGlassBorderRegion;
+			BRegion				fGlassContentRegion;
 
 			// What the client is redrawing right now, and since when, for
 			// GetUpdatingRegion(); the compositor reads it with the window

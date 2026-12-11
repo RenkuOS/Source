@@ -84,7 +84,7 @@ LeafDirectory::IsLeafType()
 {
 	bool status = true;
 	if (fInode->BlockCount() == 1
-		|| fInode->DataExtentsCount() == 1
+		|| fInode->DataExtentsCount() < 2
 		|| (uint64) fInode->Size() !=
 			(fInode->BlockCount() - 1) * fInode->DirBlockSize())
 		status = false;
@@ -209,7 +209,7 @@ LeafDirectory::EntrySize(int len) const
 }
 
 
-void
+bool
 LeafDirectory::SearchAndFillDataMap(uint64 blockNo)
 {
 	int len = fInode->DataExtentsCount();
@@ -219,8 +219,9 @@ LeafDirectory::SearchAndFillDataMap(uint64 blockNo)
 		if (fDataMap->br_startoff <= blockNo
 			&& (blockNo <= fDataMap->br_startoff + fDataMap->br_blockcount - 1))
 			// Map found
-			return;
+			return true;
 	}
+	return false;
 }
 
 
@@ -258,8 +259,9 @@ LeafDirectory::GetNext(char* name, size_t* length, xfs_ino_t* ino)
 		// This gets us a little faster to the next entry
 
 	uint32 curDirectorySize = fInode->Size();
+	uint32 blockSize = fInode->DirBlockSize();
 
-	while (fOffset != curDirectorySize) {
+	while (fOffset < curDirectorySize) {
 		blockNoFromAddress = BLOCKNO_FROM_ADDRESS(fOffset, volume);
 
 		TRACE("fOffset:(%" B_PRIu32 "), blockNoFromAddress:(%" B_PRIu32 ")\n",
@@ -279,7 +281,15 @@ LeafDirectory::GetNext(char* name, size_t* length, xfs_ino_t* ino)
 			fCurBlockNumber = blockNoFromAddress;
 		} else if (fCurBlockNumber != blockNoFromAddress) {
 			// When the block isn't mapped in the current data map entry
-			SearchAndFillDataMap(blockNoFromAddress);
+			if (!SearchAndFillDataMap(blockNoFromAddress)) {
+				// Not mapped, skip to the next directory block
+				uint64 nextOffset
+					= ((uint64)blockNoFromAddress + 1) * blockSize;
+				if (nextOffset >= curDirectorySize)
+					return B_ENTRY_NOT_FOUND;
+				fOffset = nextOffset;
+				continue;
+			}
 			status = FillBuffer(DATA, fDataBuffer,
 				blockNoFromAddress - fDataMap->br_startoff);
 			if (status != B_OK)
@@ -289,18 +299,34 @@ LeafDirectory::GetNext(char* name, size_t* length, xfs_ino_t* ino)
 			fCurBlockNumber = blockNoFromAddress;
 		}
 
+		// Entries must not run past the end of the directory block
+		uint32 entryOffset = (char*)entry - fDataBuffer;
+		if (entryOffset + sizeof(ExtentUnusedEntry) > blockSize) {
+			ERROR("LeafDirectory::GetNext(): entry past block end\n");
+			return B_BAD_DATA;
+		}
+
 		ExtentUnusedEntry* unusedEntry = (ExtentUnusedEntry*)entry;
 
 		if (B_BENDIAN_TO_HOST_INT16(unusedEntry->freetag) == DIR2_FREE_TAG) {
 			TRACE("Unused entry found\n");
-			fOffset = fOffset + B_BENDIAN_TO_HOST_INT16(unusedEntry->length);
-			entry = (void*)
-				((char*)entry + B_BENDIAN_TO_HOST_INT16(unusedEntry->length));
+			uint16 unusedLength = B_BENDIAN_TO_HOST_INT16(unusedEntry->length);
+			if (unusedLength < sizeof(ExtentUnusedEntry)
+				|| entryOffset + unusedLength > blockSize) {
+				ERROR("LeafDirectory::GetNext(): bad unused entry\n");
+				return B_BAD_DATA;
+			}
+			fOffset = fOffset + unusedLength;
+			entry = (void*)((char*)entry + unusedLength);
 			continue;
 		}
 		ExtentDataEntry* dataEntry = (ExtentDataEntry*) entry;
+		if (entryOffset + EntrySize(dataEntry->namelen) > blockSize) {
+			ERROR("LeafDirectory::GetNext(): entry crosses block end\n");
+			return B_BAD_DATA;
+		}
 
-		uint16 currentOffset = (char*)dataEntry - fDataBuffer;
+		uint32 currentOffset = entryOffset;
 		TRACE("GetNext: fOffset:(%" B_PRIu32 "), currentOffset:(%" B_PRIu16 ")\n",
 			BLOCKOFFSET_FROM_ADDRESS(fOffset, fInode), currentOffset);
 
@@ -350,14 +376,23 @@ LeafDirectory::Lookup(const char* name, size_t length, xfs_ino_t* ino)
 		return B_NO_MEMORY;
 
 	int numberOfLeafEntries = leafHeader->Count();
+	delete leafHeader;
 	TRACE("numberOfLeafEntries:(%" B_PRId32 ")\n", numberOfLeafEntries);
+	uint32 blockSize = fInode->DirBlockSize();
+	if ((uint32)numberOfLeafEntries
+			> (blockSize - ExtentLeafHeader::Size(fInode))
+				/ sizeof(ExtentLeafEntry)) {
+		ERROR("LeafDirectory::Lookup(): bad leaf entry count\n");
+		return B_BAD_DATA;
+	}
 	int left = 0;
 	int right = numberOfLeafEntries - 1;
 	Volume* volume = fInode->GetVolume();
 
 	hashLowerBound<ExtentLeafEntry>(leafEntry, left, right, hashValueOfRequest);
 
-	while (B_BENDIAN_TO_HOST_INT32(leafEntry[left].hashval)
+	while (left < numberOfLeafEntries
+		&& B_BENDIAN_TO_HOST_INT32(leafEntry[left].hashval)
 			== hashValueOfRequest) {
 
 		uint32 address = B_BENDIAN_TO_HOST_INT32(leafEntry[left].address);
@@ -371,8 +406,9 @@ LeafDirectory::Lookup(const char* name, size_t length, xfs_ino_t* ino)
 
 		TRACE("DataBlockNumber:(%" B_PRIu32 "), offset:(%" B_PRIu32 ")\n", dataBlockNumber, offset);
 		if (dataBlockNumber != fCurBlockNumber) {
+			if (!SearchAndFillDataMap(dataBlockNumber))
+				return B_BAD_DATA;
 			fCurBlockNumber = dataBlockNumber;
-			SearchAndFillDataMap(dataBlockNumber);
 			status = FillBuffer(DATA, fDataBuffer,
 				dataBlockNumber - fDataMap->br_startoff);
 			if (status != B_OK)
@@ -380,7 +416,11 @@ LeafDirectory::Lookup(const char* name, size_t length, xfs_ino_t* ino)
 		}
 
 		TRACE("offset:(%" B_PRIu32 ")\n", offset);
+		if (offset + sizeof(ExtentDataEntry) > blockSize)
+			return B_BAD_DATA;
 		ExtentDataEntry* entry = (ExtentDataEntry*)(fDataBuffer + offset);
+		if (offset + EntrySize(entry->namelen) > blockSize)
+			return B_BAD_DATA;
 
 		if (xfs_name_comp(name, length, entry->name, entry->namelen)) {
 			*ino = B_BENDIAN_TO_HOST_INT64(entry->inumber);
@@ -389,8 +429,6 @@ LeafDirectory::Lookup(const char* name, size_t length, xfs_ino_t* ino)
 		}
 		left++;
 	}
-
-	delete leafHeader;
 
 	return B_ENTRY_NOT_FOUND;
 }

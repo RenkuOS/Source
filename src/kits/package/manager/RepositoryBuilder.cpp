@@ -124,11 +124,12 @@ BRepositoryBuilder::AddPackage(const BPackageInfo& info,
 {
 	status_t error = fRepository.AddPackage(info, _package);
 	if (error != B_OK) {
-		DIE(error, "failed to add %s to %s repository",
+		DIE(error, "failed to add %s to %s repository (%s)",
 			packageErrorName != NULL
 				? packageErrorName
 				: (BString("package ") << info.Name()).String(),
-			fErrorName.String());
+			fErrorName.String(),
+			strerror(error));
 	}
 	return *this;
 }
@@ -197,8 +198,8 @@ BRepositoryBuilder::AddPackages(BPackageInstallationLocation location,
 {
 	status_t error = fRepository.AddPackages(location);
 	if (error != B_OK) {
-		DIE(error, "failed to add %s packages to %s repository",
-			locationErrorName, fErrorName.String());
+		DIE(error, "failed to add %s packages by location to %s repository (%s)",
+			locationErrorName, fErrorName.String(), strerror(error));
 	}
 	return *this;
 }

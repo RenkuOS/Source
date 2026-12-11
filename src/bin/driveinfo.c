@@ -86,6 +86,26 @@ static void dump_partition(int dev)
 	printf("device:\t%s\n", partition.device);
 }
 
+#ifdef __HAIKU__
+static void dump_identity_string(int dev, int op, const char *label)
+{
+	char buffer[256];
+	if (ioctl(dev, op, buffer, sizeof(buffer)) < 0)
+		return;
+		/* not every driver reports these */
+	buffer[sizeof(buffer) - 1] = '\0';
+	printf("%s:\t%s\n", label, buffer);
+}
+
+static void dump_identity(int dev)
+{
+	dump_identity_string(dev, B_GET_DEVICE_NAME, "name");
+	dump_identity_string(dev, B_GET_DEVICE_SERIAL_NUMBER, "serial number");
+	dump_identity_string(dev, B_GET_DEVICE_FIRMWARE_REVISION,
+		"firmware revision");
+}
+#endif
+
 static void dump_misc(int dev)
 {
 	char path[B_PATH_NAME_LENGTH];
@@ -115,6 +135,10 @@ int main(int argc, char **argv)
 		perror("open");
 		return 1;
 	}
+#ifdef __HAIKU__
+	dump_identity(dev);
+	puts("");
+#endif
 	dump_dev_size(dev);
 	puts("");
 	dump_bios_id(dev);

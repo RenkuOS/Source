@@ -157,6 +157,9 @@ private:
 									const BPackageInfo& info);
 
 			void				_UninstallPackages(PackageList& packages);
+			void				_CheckSystemPackagesKept(
+									const PackageList& packages,
+									int32 requestedCount);
 			void				_AddOrphanedPackages(PackageList& packages);
 			void				_GetPackageNames(
 									const BSolverPackageSpecifierList& packages,
