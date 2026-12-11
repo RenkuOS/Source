@@ -36,7 +36,10 @@ All rights reserved.
 
 #include "BarApp.h"
 
+#include <algorithm>
+
 #include <locale.h>
+#include <math.h>
 #include <strings.h>
 
 #include <AppFileInfo.h>
@@ -241,9 +244,8 @@ TBarApp::SaveSettings()
 
 
 void
-TBarApp::InitSettings()
+TBarApp::_InitMetrics()
 {
-	// compute metrics
 	sIconGap = ceilf(be_control_look->DefaultLabelSpacing() / 3.0f);
 
 	gDragRegionWidth = be_control_look->ComposeSpacing(B_USE_HALF_ITEM_SPACING);
@@ -261,6 +263,13 @@ TBarApp::InitSettings()
 
 	gMinimumWindowWidth = kGutter + gMinimumTrayWidth + gDragRegionWidth;
 	gMaximumWindowWidth = gMinimumWindowWidth * 2;
+}
+
+
+void
+TBarApp::InitSettings()
+{
+	_InitMetrics();
 
 	// defaults
 	desk_settings settings;
@@ -683,6 +692,28 @@ TBarApp::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case kScaleChanged:
+		{
+			const float oldMinimumWidth = gMinimumWindowWidth;
+			_InitMetrics();
+			if (gMinimumWindowWidth == oldMinimumWidth)
+				break;
+
+			// keep the width the user dragged the bar to, at the new scale
+			fSettings.width = std::clamp(roundf(fSettings.width
+				* gMinimumWindowWidth / oldMinimumWidth), gMinimumWindowWidth,
+				gMaximumWindowWidth);
+
+			ResizeTeamIcons();
+
+			fBarWindow->Lock();
+			fBarView->UpdateTabHeight();
+			fBarView->ReplicantTray()->ScaleChanged();
+			fBarView->UpdatePlacement();
+			fBarWindow->Unlock();
+			break;
+		}
+
 		case 'TASK':
 			fSwitcherMessenger.SendMessage(message);
 			break;
@@ -818,11 +849,8 @@ TBarApp::FetchTeamIcon(team_id team, int32 size)
 			BBitmap* icon = barInfo->icon;
 
 			// restore icon pointer back to setting
-			if (size != fSettings.iconSize) {
-				int32 index = (fSettings.iconSize - kMinimumIconSize)
-					/ kIconSizeInterval;
-				barInfo->icon = barInfo->iconCache[index];
-			}
+			if (size != fSettings.iconSize)
+				_CacheTeamIcon(barInfo);
 
 			return icon;
 		}
@@ -1000,14 +1028,8 @@ TBarApp::ResizeTeamIcons()
 int32
 TBarApp::TeamIconSize()
 {
-	static int32 iconSize = 0, composed = 0;
-	int32 saved = fSettings.iconSize;
-	if (iconSize != saved) {
-		composed = be_control_look->ComposeIconSize(saved).IntegerWidth() + 1;
-		iconSize = saved;
-	}
-
-	return composed;
+	return be_control_look->ComposeIconSize(fSettings.iconSize).IntegerWidth()
+		+ 1;
 }
 
 
@@ -1058,15 +1080,19 @@ TBarApp::_CacheTeamIcon(BarTeamInfo* barInfo, int32 size)
 	if (barInfo == NULL || size < kMinimumIconSize)
 		return B_BAD_VALUE;
 
-	// icon index based on icon size
-	const int32 index = (size - kMinimumIconSize) / kIconSizeInterval;
+	// icon index based on the size in pixels, which follows the scale
+	int32 composed = be_control_look->ComposeIconSize(size).IntegerWidth() + 1;
+	// shortcut: sizes past kMaximumIconSize share the last slot (and leak the
+	// bitmap they replace), fine until the cache holds scaled sizes
+	const int32 index = std::min((composed - kMinimumIconSize)
+		/ kIconSizeInterval, kIconCacheCount - 1);
 
 	// first look in the icon cache
 	barInfo->icon = barInfo->iconCache[index];
-	if (barInfo->icon != NULL)
+	if (barInfo->icon != NULL
+		&& barInfo->icon->Bounds().IntegerWidth() + 1 == composed) {
 		return B_OK;
-
-	int32 composed = be_control_look->ComposeIconSize(size).IntegerWidth() + 1;
+	}
 	BRect iconRect = BRect(0, 0, composed - 1, composed - 1);
 	BBitmap* icon = new BBitmap(iconRect, B_RGBA32);
 
@@ -1122,15 +1148,15 @@ TBarApp::_CacheWindowIcon(WindowIconCache* winCache)
 	if (winCache == NULL)
 		return B_BAD_VALUE;
 
-	// clip font size
-	int32 fontSize = (int32)floorf(be_plain_font->Size());
-	if (fontSize < kMinimumFontSize)
-		fontSize = kMinimumFontSize;
-	if (fontSize > kMaximumFontSize)
-		fontSize = kMaximumFontSize;
+	// icon index based on the icon size, clipped to the cache
+	const BSize iconSize = be_control_look->ComposeIconSize(B_MINI_ICON);
+	int32 pixels = iconSize.IntegerWidth() + 1;
+	if (pixels < kMinimumFontSize)
+		pixels = kMinimumFontSize;
+	if (pixels > kMaximumFontSize)
+		pixels = kMaximumFontSize;
 
-	// icon index based on font size
-	const int32 index = (fontSize - kMinimumFontSize) / kFontSizeInterval;
+	const int32 index = (pixels - kMinimumFontSize) / kFontSizeInterval;
 
 	// first look in the icon cache
 	winCache->icon = winCache->iconCache[index];
@@ -1144,9 +1170,8 @@ TBarApp::_CacheWindowIcon(WindowIconCache* winCache)
 	// icon wasn't in cache, get vector icon from resource and cache it
 	data = (uint8*)AppResSet()->FindResource(B_VECTOR_ICON_TYPE, id, &size);
 	if (data != NULL && size > 0) {
-		// seems valid, scale bitmap according to font size
-		BBitmap* icon = new(std::nothrow) BBitmap(
-			BRect(B_ORIGIN, be_control_look->ComposeIconSize(B_MINI_ICON)),
+		// seems valid, scale bitmap according to the user interface scale
+		BBitmap* icon = new(std::nothrow) BBitmap(BRect(B_ORIGIN, iconSize),
 			B_RGBA32);
 		if (icon != NULL && icon->InitCheck() == B_OK
 			&& BIconUtils::GetVectorIcon(const_cast<const uint8*>(data),

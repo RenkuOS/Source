@@ -151,18 +151,7 @@ TBarView::TBarView(BRect frame, bool vertical, bool left, bool top,
 	fMouseFilter(NULL),
 	fTabHeight(kMenuBarHeight)
 {
-	// get window tab height
-	BWindow* tmpWindow = new(std::nothrow) BWindow(BRect(), NULL,
-		B_TITLED_WINDOW, 0);
-	if (tmpWindow != NULL) {
-		BMessage settings;
-		if (tmpWindow->GetDecoratorSettings(&settings) == B_OK) {
-			BRect tabRect;
-			if (settings.FindRect("tab frame", &tabRect) == B_OK)
-				fTabHeight = tabRect.Height();
-		}
-		delete tmpWindow;
-	}
+	UpdateTabHeight();
 
 	// determine the initial Be menu size
 	// (will be updated later)
@@ -449,6 +438,26 @@ TBarView::MouseUp(BPoint where)
 	fMouseDownOutside = false;
 
 	BView::MouseUp(where);
+}
+
+
+/*!	Measures the window tab, which the Deskbar menu matches. Its height
+	follows the user interface scale.
+*/
+void
+TBarView::UpdateTabHeight()
+{
+	BWindow* tmpWindow = new(std::nothrow) BWindow(BRect(), NULL,
+		B_TITLED_WINDOW, 0);
+	if (tmpWindow != NULL) {
+		BMessage settings;
+		if (tmpWindow->GetDecoratorSettings(&settings) == B_OK) {
+			BRect tabRect;
+			if (settings.FindRect("tab frame", &tabRect) == B_OK)
+				fTabHeight = tabRect.Height();
+		}
+		delete tmpWindow;
+	}
 }
 
 
