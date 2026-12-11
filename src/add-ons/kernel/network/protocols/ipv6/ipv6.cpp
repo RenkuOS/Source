@@ -784,6 +784,11 @@ send_fragments(ipv6_protocol* protocol, struct net_route* route,
 	uint32 fragmentOffset = 0;
 	status_t status = B_OK;
 
+	// Reject before allocating anything: the fragment offset granularity
+	// requires the MTU to fit at least one 8-byte fragment besides the header.
+	if (mtu < (uint32)headersLength + sizeof(ip6_frag) + 8)
+		return EMSGSIZE;
+
 	// TODO: this is rather inefficient
 	net_buffer* headerBuffer = gBufferModule->clone(buffer, false);
 	if (headerBuffer == NULL)
