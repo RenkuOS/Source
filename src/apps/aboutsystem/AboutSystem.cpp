@@ -184,6 +184,7 @@ public:
 							AboutWindow();
 
 	virtual	bool			QuitRequested();
+	virtual	void			MessageReceived(BMessage* message);
 
 			AboutView*		fAboutView;
 };
@@ -319,6 +320,7 @@ public:
 	virtual void			MessageReceived(BMessage* message);
 	virtual void			MouseDown(BPoint where);
 
+			void			FontsUpdated();
 			void			AddCopyrightEntry(const char* name,
 								const char* text,
 								const StringVector& licenses,
@@ -426,6 +428,27 @@ AboutWindow::QuitRequested()
 {
 	be_app->PostMessage(B_QUIT_REQUESTED);
 	return true;
+}
+
+
+void
+AboutWindow::MessageReceived(BMessage* message)
+{
+	if (message->what == B_FONTS_UPDATED) {
+		// The window gets this after all its views have their new fonts.
+		// One that shrinks has done so already and is laid out next: the
+		// sizes have to be the new ones by then, or it stays as large as
+		// they were. One that grows does so after this, then the sizes
+		// follow as well.
+		float ratio;
+		if (message->FindFloat("be:ui scale ratio", &ratio) == B_OK
+			&& ratio < 1)
+			fAboutView->FontsUpdated();
+		else
+			PostMessage(kMsgUpdateSizes, fAboutView);
+	}
+
+	BWindow::MessageReceived(message);
 }
 
 
@@ -1349,6 +1372,19 @@ AboutView::_UpdateSizes()
 }
 
 
+/*!	Sizes the views again for new fonts. Called by the window once all views
+	have them: the sizes the window is laid out with have to be the new ones
+	already, or a window that shrinks stays as large as they were.
+*/
+void
+AboutView::FontsUpdated()
+{
+	fCachedMinWidth = kSysInfoMinWidth;
+	fCachedMinHeight = kSysInfoMinHeight;
+	_UpdateSizes();
+}
+
+
 void
 AboutView::MouseDown(BPoint where)
 {
@@ -1369,7 +1405,7 @@ AboutView::Pulse()
 {
 	// sys-info handles height because it may be a replicant
 	float insets = be_control_look->DefaultLabelSpacing() * 2;
-	float logoViewHeight = fLogoView->Bounds().Height();
+	float logoViewHeight = fLogoView->MinSize().Height();
 	float sysInfoViewHeight = fSysInfoView->MinHeight() + insets;
 	float newHeight = logoViewHeight + sysInfoViewHeight;
 	if (newHeight != fCachedMinHeight) {
@@ -1446,15 +1482,13 @@ AboutView::MessageReceived(BMessage* message)
 				fCreditsView->FreeRunArray(runArray);
 			}
 
-			// once the child views have their new fonts
-			fCachedMinWidth = kSysInfoMinWidth;
-			fCachedMinHeight = kSysInfoMinHeight;
-			Looper()->PostMessage(kMsgUpdateSizes, this);
+			// The sizes follow in FontsUpdated(), once the child views have
+			// their new fonts.
 			break;
 		}
 
 		case kMsgUpdateSizes:
-			_UpdateSizes();
+			FontsUpdated();
 			break;
 
 		case kMsgScrollCreditsView:
