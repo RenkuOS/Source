@@ -1089,7 +1089,9 @@ BApplication::DispatchMessage(BMessage* message, BHandler* handler)
 		}
 
 		case B_CONTROL_LOOK_UPDATED:
-			if (!BPrivate::update_control_look())
+			// app_server also sends it when the window decorator changed
+			if (!BPrivate::update_control_look()
+				&& !message->GetBool("be:decorator"))
 				break;
 			// fall through
 		case B_FONTS_UPDATED:

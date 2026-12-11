@@ -700,18 +700,29 @@ TBarApp::MessageReceived(BMessage* message)
 		{
 			const float oldMinimumWidth = gMinimumWindowWidth;
 			_InitMetrics();
-			if (gMinimumWindowWidth == oldMinimumWidth)
+			const bool scaled = gMinimumWindowWidth != oldMinimumWidth;
+
+			// a new decorator can have another tab height
+			fBarWindow->Lock();
+			const float oldTabHeight = fBarView->TabHeight();
+			fBarView->UpdateTabHeight();
+			const bool tabChanged = fBarView->TabHeight() != oldTabHeight;
+			fBarWindow->Unlock();
+
+			if (!scaled && !tabChanged)
 				break;
 
-			// keep the width the user dragged the bar to, at the new scale
-			fSettings.width = std::clamp(roundf(fSettings.width
-				* gMinimumWindowWidth / oldMinimumWidth), gMinimumWindowWidth,
-				gMaximumWindowWidth);
+			if (scaled) {
+				// keep the width the user dragged the bar to, at the new
+				// scale
+				fSettings.width = std::clamp(roundf(fSettings.width
+					* gMinimumWindowWidth / oldMinimumWidth),
+					gMinimumWindowWidth, gMaximumWindowWidth);
 
-			ResizeTeamIcons();
+				ResizeTeamIcons();
+			}
 
 			fBarWindow->Lock();
-			fBarView->UpdateTabHeight();
 			// app_server would hold the bar to the old scale's limits
 			fBarWindow->SetSizeLimits();
 			fBarView->ReplicantTray()->ScaleChanged();
