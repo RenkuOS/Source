@@ -780,6 +780,11 @@ SysInfoView::CacheInitialSize()
 	SetExplicitMinSize(BSize(fCachedMinWidth, B_SIZE_UNSET));
 	SetExplicitMaxSize(BSize(fCachedMinWidth, fCachedMinHeight));
 	fUptimeView->SetExplicitMaxSize(BSize(fCachedMinWidth - insets, uptimeHeight));
+
+	// The dragger is a layout item too: its size would otherwise be whatever
+	// it was given first, too small for the handle once the scale grows.
+	float draggerSize = ceilf(8 * ui_scale()) - 1;
+	fDragger->SetExplicitSize(BSize(draggerSize, draggerSize));
 }
 
 
@@ -979,6 +984,7 @@ SysInfoView::_CreateDragger()
 	popUp->AddItem(new BMenuItem(B_TRANSLATE("Remove replicant"),
 		new BMessage(kDeleteReplicant)));
 	fDragger->SetPopUp(popUp);
+	fDragger->SetExplicitAlignment(BAlignment(B_ALIGN_RIGHT, B_ALIGN_BOTTOM));
 	AddChild(fDragger, ChildAt(0));
 }
 
