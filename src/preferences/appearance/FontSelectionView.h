@@ -45,6 +45,8 @@ public:
 			void				UpdateFontsMenu();
 
 private:
+			void				_GetSystemFont(BFont& font) const;
+			void				_FollowSystemFont();
 			void				_SelectCurrentFont(bool select);
 			void				_SelectCurrentSize();
 			void				_UpdateFontPreview();
@@ -66,6 +68,9 @@ protected:
 
 			BFont				fSavedFont;
 			BFont				fCurrentFont;
+			// the fonts this view sent that the system hasn't caught up with
+			BFont				fSentFonts[8];
+			int32				fSentCount;
 };
 
 #endif	// FONT_SELECTION_VIEW_H
