@@ -1229,6 +1229,12 @@ _user_getsockopt(int socket, int level, int option, void *userValue,
 	if (user_memcpy(userValue, value, min_c(length, userLength)) != B_OK)
 		return B_BAD_ADDRESS;
 
+	// update the value-result length parameter, clamped to what was
+	// actually copied into the caller's buffer
+	socklen_t copiedLength = min_c(length, userLength);
+	if (user_memcpy(_length, &copiedLength, sizeof(socklen_t)) != B_OK)
+		return B_BAD_ADDRESS;
+
 	return B_OK;
 }
 
