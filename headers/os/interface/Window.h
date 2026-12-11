@@ -367,6 +367,9 @@ private:
 
 			void				_GetDecoratorSize(float* _borderWidth,
 									float* _tabHeight) const;
+			void				_ScaleFrame(BRect frame, float ratio,
+									bool updateSizeLimits);
+			void				_ScaleFrameDone();
 			void				_SendShowOrHideMessage();
 			void				_PropagateMessageToChildViews(BMessage*);
 
@@ -411,8 +414,10 @@ private:
 			::BPrivate::PortLink* fLink;
 			BMessageRunner*		fPulseRunner;
 			BRect				fPreviousFrame;
+			BRect				fScaleFrame;
+			BRect				fScaleTakenFrame;
 
-			uint32				_reserved[9];
+			uint32				_reserved[1];
 };
 
 
