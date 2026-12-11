@@ -512,7 +512,7 @@ MediaConverterWindow::MessageReceived(BMessage* message)
 
 			buffer.SetToFormat(B_TRANSLATE("Video quality: %s"), data.String());
 			fVideoQualitySlider->SetLabel(buffer.String());
-			fVideoQuality = (int)percentValue;
+			fVideoQuality = value;
 			break;
 		}
 
@@ -529,7 +529,7 @@ MediaConverterWindow::MessageReceived(BMessage* message)
 
 			buffer.SetToFormat(B_TRANSLATE("Audio quality: %s"), data.String());
 			fAudioQualitySlider->SetLabel(buffer.String());
-			fAudioQuality = (int)percentValue;
+			fAudioQuality = value;
 			break;
 		}
 
@@ -973,7 +973,6 @@ MediaConverterWindow::_UpdateLabels()
 			data.SetToFormat("%d%%", (int8)fVideoQuality);
 
 		buffer.SetToFormat(B_TRANSLATE("Video quality: %s"), data.String());
-		fVideoQuality = (int)percentValue;
 		fVideoQualitySlider->SetLabel(buffer.String());
 		fVideoQualitySlider->SetLimitLabels(B_TRANSLATE("Low"), B_TRANSLATE("High"));
 	}
@@ -988,7 +987,6 @@ MediaConverterWindow::_UpdateLabels()
 		}
 
 		buffer.SetToFormat(B_TRANSLATE("Audio quality: %s"), data.String());
-		fAudioQuality = (int)percentValue;
 		fAudioQualitySlider->SetLabel(buffer.String());
 		fAudioQualitySlider->SetLimitLabels(B_TRANSLATE("Low"), B_TRANSLATE("High"));
 	}
