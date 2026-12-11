@@ -90,6 +90,30 @@ StatusView::AttachedToWindow()
 
 
 void
+StatusView::MessageReceived(BMessage* message)
+{
+	if (message->what == B_FONTS_UPDATED) {
+		// the font is sized to fit the scroll bar next to it
+		SetFont(be_plain_font);
+		BPrivate::AdoptScrollBarFontSize(this);
+
+		// The scroll view has just put the scroll bar across its whole
+		// width again: make room for this view as before.
+		BScrollBar* scrollBar = fScrollView->ScrollBar(B_HORIZONTAL);
+		scrollBar->ResizeBy(-fPreferredSize.width, 0);
+		scrollBar->MoveBy(fPreferredSize.width, 0);
+		fCellWidth[kPositionCell] = 0;
+			// only grows otherwise
+		ResizeToPreferred();
+		MoveTo(0, scrollBar->Frame().top);
+		Invalidate();
+	}
+
+	BView::MessageReceived(message);
+}
+
+
+void
 StatusView::GetPreferredSize(float* _width, float* _height)
 {
 	_ValidatePreferredSize();
