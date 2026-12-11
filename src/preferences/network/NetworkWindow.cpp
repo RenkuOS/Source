@@ -170,13 +170,7 @@ NetworkWindow::NetworkWindow()
 		// Call this manually, so that CenterOnScreen() below already
 		// knows the final window size.
 
-	// Set size of the list view from its contents
-	float width;
-	float height;
-	fListView->GetPreferredSize(&width, &height);
-	width += 2 * be_control_look->DefaultItemSpacing();
-	fListView->SetExplicitSize(BSize(width, B_SIZE_UNSET));
-	fListView->SetExplicitMinSize(BSize(width, std::min(height, 400.f)));
+	_UpdateListSize();
 
 	CenterOnScreen();
 
@@ -263,6 +257,10 @@ NetworkWindow::MessageReceived(BMessage* message)
 		case kMsgSettingsItemUpdated:
 			// TODO: update list item
 			_UpdateRevertButton();
+			break;
+
+		case B_FONTS_UPDATED:
+			_UpdateListSize();
 			break;
 
 		default:
@@ -587,6 +585,20 @@ NetworkWindow::_UpdateRevertButton()
 	}
 
 	fRevertButton->SetEnabled(enabled);
+}
+
+
+void
+NetworkWindow::_UpdateListSize()
+{
+	// Set size of the list view from its contents
+	float width;
+	float height;
+	fListView->GetPreferredSize(&width, &height);
+	width += 2 * be_control_look->DefaultItemSpacing();
+	fListView->SetExplicitSize(BSize(width, B_SIZE_UNSET));
+	fListView->SetExplicitMinSize(BSize(width,
+		std::min(height, 400 * ui_scale())));
 }
 
 
