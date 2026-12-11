@@ -6840,8 +6840,9 @@ scale_layout(BLayout* layout, float ratio)
 	for (int32 i = 0; BLayoutItem* item = layout->ItemAt(i); i++) {
 		BLayout* nested = dynamic_cast<BLayout*>(item);
 		if (nested != NULL) {
-			// a view's own layout is scaled by that view
-			if (nested->Owner() == layout->Owner())
+			// a view's own layout is scaled by that view, a layout nested in
+			// this one has no owner
+			if (nested->Owner() == NULL)
 				scale_layout(nested, ratio);
 		} else if (BSpaceLayoutItem* space
 				= dynamic_cast<BSpaceLayoutItem*>(item)) {
