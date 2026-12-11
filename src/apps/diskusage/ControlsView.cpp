@@ -10,10 +10,12 @@
 
 #include "ControlsView.h"
 
+#include <math.h>
 #include <string.h>
 
 #include <Bitmap.h>
 #include <Box.h>
+#include <ControlLook.h>
 #include <TabView.h>
 #include <NodeMonitor.h>
 #include <Path.h>
@@ -44,31 +46,39 @@ public:
 	virtual	void				DrawFocusMark(BView* owner, BRect frame);
 
 private:
+			void				_UpdateIcon();
+
 			BBitmap*			fIcon;
 			BVolume*			fVolume;
 };
 
 
+//!	The room around the icon and the label, at the scale.
+static float
+small_margin()
+{
+	return roundf(kSmallHMargin * ui_scale());
+}
+
+
 VolumeTab::VolumeTab(BVolume* volume)
 	:
 	BTab(),
-	fIcon(new BBitmap(BRect(0, 0, 15, 15), B_RGBA32)),
+	fIcon(NULL),
 	fVolume(volume)
 {
-	if (fVolume->GetIcon(fIcon, B_MINI_ICON) < B_OK) {
-		delete fIcon;
-		fIcon = NULL;
-	}
+	_UpdateIcon();
 }
 
 
 float
 VolumeTab::IconWidth() const
 {
-	if (fIcon != NULL)
+	if (fIcon != NULL) {
 		// add a small margin
-		return fIcon->Bounds().Width() + kSmallHMargin;
-	else
+		return be_control_look->ComposeIconSize(B_MINI_ICON).Width()
+			+ small_margin();
+	} else
 		return 0.0f;
 }
 
@@ -76,9 +86,12 @@ VolumeTab::IconWidth() const
 void
 VolumeTab::DrawLabel(BView* owner, BRect frame)
 {
+	// the icon follows the scale
+	_UpdateIcon();
+
 	owner->SetDrawingMode(B_OP_OVER);
 	if (fIcon != NULL) {
-		owner->MovePenTo(frame.left + kSmallHMargin,
+		owner->MovePenTo(frame.left + small_margin(),
 			(frame.top + frame.bottom - fIcon->Bounds().Height()) / 2.0);
 		owner->DrawBitmap(fIcon);
 	}
@@ -88,11 +101,11 @@ VolumeTab::DrawLabel(BView* owner, BRect frame)
 	BString label = Label();
 
 	owner->TruncateString(&label, B_TRUNCATE_END,
-		frame.Width() - IconWidth() - kSmallHMargin);
+		frame.Width() - IconWidth() - small_margin());
 
 	owner->SetHighColor(ui_color(B_CONTROL_TEXT_COLOR));
 	owner->DrawString(label,
-		BPoint(frame.left + IconWidth() + kSmallHMargin,
+		BPoint(frame.left + IconWidth() + small_margin(),
 			(frame.top + frame.bottom - fh.ascent - fh.descent) / 2.0
 				+ fh.ascent));
 }
@@ -110,6 +123,23 @@ VolumeTab::~VolumeTab()
 {
 	delete fIcon;
 	delete fVolume;
+}
+
+
+void
+VolumeTab::_UpdateIcon()
+{
+	BRect bounds(B_ORIGIN, be_control_look->ComposeIconSize(B_MINI_ICON));
+	if (fIcon != NULL && fIcon->Bounds() == bounds)
+		return;
+
+	delete fIcon;
+	fIcon = new BBitmap(bounds, B_RGBA32);
+	if (fIcon->InitCheck() != B_OK || fVolume->GetIcon(fIcon,
+			(icon_size)(bounds.IntegerWidth() + 1)) != B_OK) {
+		delete fIcon;
+		fIcon = NULL;
+	}
 }
 
 
@@ -159,6 +189,8 @@ ControlsView::VolumeTabView::TabFrame(int32 index) const
 	float width = 0.0f;
 	float minStringWidth = StringWidth("Haiku");
 	int32 countTabs = CountTabs();
+	// as BTabView has it: the tab's look takes some of it
+	const float padding = ceilf(be_control_look->DefaultLabelSpacing() * 3.3f);
 
 	// calculate the total width if no truncation is made at all
 	float averageWidth = Frame().Width() / countTabs;
@@ -170,7 +202,7 @@ ControlsView::VolumeTabView::TabFrame(int32 index) const
 		if (tabLabelWidth < minStringWidth)
 			tabLabelWidth = minStringWidth;
 
-		float tabWidth = tabLabelWidth + 3.0f * kSmallHMargin
+		float tabWidth = tabLabelWidth + padding
 			+ ((VolumeTab*)TabAt(i))->IconWidth();
 		margins[i] = tabWidth - averageWidth;
 		width += tabWidth;
@@ -181,8 +213,7 @@ ControlsView::VolumeTabView::TabFrame(int32 index) const
 
 	if (toShave > 0.0f) {
 		// the thinest a tab can be to hold the minimum string
-		float minimumMargin = minStringWidth + 3.0f * kSmallHMargin
-			- averageWidth;
+		float minimumMargin = minStringWidth + padding - averageWidth;
 
 		float averageToShave;
 		float oldToShave;
