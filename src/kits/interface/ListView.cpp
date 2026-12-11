@@ -260,10 +260,14 @@ BListView::AllDetached()
 void
 BListView::FrameResized(float newWidth, float newHeight)
 {
+	_UpdateScrollAnchor();
+
 	_FixupScrollBar();
 
 	// notify items of new width.
 	_UpdateItems();
+
+	_ScrollToAnchor();
 }
 
 
@@ -873,31 +877,10 @@ BListView::SetFont(const BFont* font, uint32 mask)
 	if (Window() != NULL && !Window()->InViewTransaction()) {
 		// The item heights change with the font: keep the item at the top
 		// where it is, rather than the scroll offset in pixels.
-		const BRect bounds = Bounds();
-		const int32 topIndex = IndexOf(bounds.LeftTop());
-		BListItem* topItem = ItemAt(topIndex);
-		float topPart = 0;
-		if (topItem != NULL && topItem->Height() > 0)
-			topPart = (bounds.top - topItem->Top()) / topItem->Height();
-
+		_UpdateScrollAnchor();
 		_UpdateItems();
-
-		const float top = topItem != NULL
-			? topItem->Top() + topPart * topItem->Height() : bounds.top;
-		if (top != bounds.top) {
-			_FixupScrollBar();
-
-			// The view may be about to get the size for the new font, too,
-			// which calls _FixupScrollBar() again.
-			BScrollBar* scrollBar = ScrollBar(B_VERTICAL);
-			float min, max;
-			if (scrollBar != NULL) {
-				scrollBar->GetRange(&min, &max);
-				if (max < top)
-					scrollBar->SetRange(min, top);
-			}
-			ScrollTo(BPoint(bounds.left, top));
-		}
+		_FixupScrollBar();
+		_ScrollToAnchor();
 	}
 }
 
@@ -1641,6 +1624,8 @@ BListView::_InitObject(list_view_type type)
 	fAnchorIndex = -1;
 	fSelectMessage = NULL;
 	fScrollView = NULL;
+	fScrollAnchorIndex = -1;
+	fScrollAnchorPart = 0;
 
 	fTrack = new track_data;
 	fTrack->drag_start = B_ORIGIN;
@@ -1735,6 +1720,58 @@ BListView::_UpdateItems()
 		ItemAt(i)->SetTop((i > 0) ? ItemAt(i - 1)->Bottom() + 1.0 : 0.0);
 		ItemAt(i)->Update(this, &font);
 	}
+}
+
+
+/*!	Returns where the remembered top item puts the top of the view, within
+	the scroll range.
+*/
+float
+BListView::_ScrollAnchorTop() const
+{
+	BListItem* item = ItemAt(fScrollAnchorIndex);
+	if (item == NULL)
+		return Bounds().top;
+
+	float top = item->Top() + fScrollAnchorPart * item->Height();
+
+	BScrollBar* scrollBar = ScrollBar(B_VERTICAL);
+	if (scrollBar != NULL) {
+		float min, max;
+		scrollBar->GetRange(&min, &max);
+		top = std::max(min, std::min(max, top));
+	}
+	return roundf(top);
+}
+
+
+/*!	Remembers the item at the top of the view, and how much of it is
+	scrolled out, so that the view can keep it there when the item heights
+	or its own size change. A remembered item is kept while the view still
+	shows it there: it does not drift by the rounding to whole pixels, nor
+	get lost while the view is briefly too large to scroll.
+*/
+void
+BListView::_UpdateScrollAnchor()
+{
+	const float top = Bounds().top;
+	if (ItemAt(fScrollAnchorIndex) != NULL && _ScrollAnchorTop() == top)
+		return;
+
+	fScrollAnchorIndex = IndexOf(BPoint(0, top));
+	fScrollAnchorPart = 0;
+
+	BListItem* item = ItemAt(fScrollAnchorIndex);
+	if (item != NULL && item->Height() > 0)
+		fScrollAnchorPart = (top - item->Top()) / item->Height();
+}
+
+
+void
+BListView::_ScrollToAnchor()
+{
+	if (ItemAt(fScrollAnchorIndex) != NULL)
+		ScrollTo(BPoint(Bounds().left, _ScrollAnchorTop()));
 }
 
 
