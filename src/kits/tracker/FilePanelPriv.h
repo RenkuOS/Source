@@ -150,6 +150,7 @@ protected:
 private:
 	bool SwitchDirToDesktopIfNeeded(entry_ref &ref);
 	void AdjustButton();
+	void PlaceControls();
 	bool SelectChildInParent(const entry_ref* parent, const node_ref* child);
 	void OpenSelectionCommon(BMessage*);
 
