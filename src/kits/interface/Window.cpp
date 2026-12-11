@@ -17,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <algorithm>
+
 #include <Application.h>
 #include <AppMisc.h>
 #include <AppServerLink.h>
@@ -73,6 +75,16 @@
 #define _ZOOM_				'_WZO'
 #define _SEND_BEHIND_		'_WSB'
 #define _SEND_TO_FRONT_		'_WSF'
+
+static const uint32 kMsgScaleFrame = '_WSc';
+
+
+//! A size limit in pixels at a new user interface scale; "none" stays so.
+static float
+scaled_limit(float limit, float ratio)
+{
+	return limit > 0 && limit < 32768 ? roundf(limit * ratio) : limit;
+}
 
 
 void do_minimize_team(BRect zoomRect, team_id team, bool zoom);
@@ -1375,7 +1387,68 @@ FrameMoved(origin);
 		case B_FONTS_UPDATED:
 		{
 			fTopView->_FontsUpdated(message);
+
+			BRect frame = Frame();
 			target->MessageReceived(message);
+
+			// With the scale, a window keeps its size in scaled units, as if
+			// it had been opened at the new scale, unless the application
+			// sized it itself. Once the views have taken their new sizes.
+			float ratio;
+			if (message->FindFloat("be:ui scale ratio", &ratio) == B_OK
+				&& frame == Frame()
+				&& (fLook == B_TITLED_WINDOW_LOOK
+					|| fLook == B_DOCUMENT_WINDOW_LOOK
+					|| fLook == B_FLOATING_WINDOW_LOOK
+					|| fLook == B_MODAL_WINDOW_LOOK)) {
+				// one still waiting takes this change, too
+				BMessageQueue* queue = MessageQueue();
+				queue->Lock();
+				BMessage* pending = queue->FindMessage(kMsgScaleFrame, 0);
+				float pendingRatio;
+				bool merged = pending != NULL
+					&& pending->FindFloat("ratio", &pendingRatio) == B_OK
+					&& pending->ReplaceFloat("ratio", pendingRatio * ratio)
+						== B_OK;
+				queue->Unlock();
+
+				if (!merged) {
+					BMessage scale(kMsgScaleFrame);
+					scale.AddFloat("ratio", ratio);
+					scale.AddRect("frame", frame);
+					PostMessage(&scale, this);
+				}
+			}
+			break;
+		}
+
+		case kMsgScaleFrame:
+		{
+			float ratio;
+			BRect frame;
+			if (message->FindFloat("ratio", &ratio) != B_OK
+				|| message->FindRect("frame", &frame) != B_OK) {
+				break;
+			}
+
+			if ((fFlags & B_AUTO_UPDATE_SIZE_LIMITS) != 0)
+				UpdateSizeLimits();
+			else {
+				// limits in pixels, set by the application
+				float minWidth, maxWidth, minHeight, maxHeight;
+				GetSizeLimits(&minWidth, &maxWidth, &minHeight, &maxHeight);
+				SetSizeLimits(scaled_limit(minWidth, ratio),
+					scaled_limit(maxWidth, ratio),
+					scaled_limit(minHeight, ratio),
+					scaled_limit(maxHeight, ratio));
+			}
+			BRect screen = BScreen(this).Frame();
+			ResizeTo(
+				std::min(roundf((frame.Width() + 1) * ratio) - 1,
+					screen.Width()),
+				std::min(roundf((frame.Height() + 1) * ratio) - 1,
+					screen.Height()));
+			MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
 			break;
 		}
 
