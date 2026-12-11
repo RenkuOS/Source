@@ -90,7 +90,8 @@ HaikuControlLook::DefaultLabelSpacing() const
 float
 HaikuControlLook::DefaultItemSpacing() const
 {
-	return ceilf(10.2f * ui_scale());
+	// the spacing at 100%, scaled, so that it is twice as large at 200%
+	return roundf(ceilf(10.2f) * ui_scale());
 }
 
 
@@ -2367,6 +2368,41 @@ HaikuControlLook::DrawLabel(BView* view, const char* label, const rgb_color& bas
 }
 
 
+/*!	Whether BFont::TruncateString() with B_TRUNCATE_END would change \a string,
+	decided as it does, with one server round trip instead of its two.
+*/
+static bool
+needs_end_truncation(const BFont& font, const BString& string, float width)
+{
+	int32 charCount = string.CountChars();
+	if (charCount == 0)
+		return false;
+
+	float* escapements = new(std::nothrow) float[charCount];
+	if (escapements == NULL)
+		return true;
+
+	font.GetEscapements(string.String(), charCount, NULL, escapements);
+
+	// as truncate_string() measures it
+	width += 1.f / 128;
+	const float fontSize = font.Size();
+	float totalWidth = 0;
+	bool truncate = false;
+	for (int32 i = 0; i < charCount; i++) {
+		float charWidth = escapements[i] * fontSize;
+		if (totalWidth + charWidth > width) {
+			truncate = true;
+			break;
+		}
+		totalWidth += charWidth;
+	}
+
+	delete[] escapements;
+	return truncate;
+}
+
+
 void
 HaikuControlLook::DrawLabel(BView* view, const char* label, const BBitmap* icon,
 	BRect rect, const BRect& updateRect, const rgb_color& base, uint32 flags,
@@ -2408,7 +2444,8 @@ HaikuControlLook::DrawLabel(BView* view, const char* label, const BBitmap* icon,
 	BFont font;
 	view->GetFont(&font);
 
-	font.TruncateString(&truncatedLabel, B_TRUNCATE_END, availableWidth);
+	if (needs_end_truncation(font, truncatedLabel, availableWidth))
+		font.TruncateString(&truncatedLabel, B_TRUNCATE_END, availableWidth);
 	width += ceilf(font.StringWidth(truncatedLabel.String()));
 
 	font_height fontHeight;

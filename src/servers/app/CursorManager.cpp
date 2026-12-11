@@ -32,7 +32,8 @@
 
 CursorManager::CursorManager()
 	:
-	BLocker("CursorManager")
+	BLocker("CursorManager"),
+	fScale(0)
 {
 }
 
@@ -43,11 +44,17 @@ CursorManager::~CursorManager()
 }
 
 
-void
+/*!	\brief Draws the system cursors at the given scale.
+	\return \c true if they were drawn, \c false if they already had it.
+*/
+bool
 CursorManager::InitializeCursors(float scale)
 {
 	if (scale < 1.0)
 		scale = 1.0;
+	if (scale == fScale)
+		return false;
+	fScale = scale;
 
 	const BPoint kHandHotspot(1, 1);
 	const BPoint kResizeHotspot(8, 8);
@@ -99,6 +106,7 @@ CursorManager::InitializeCursors(float scale)
 		const StandardCursor& info = standardCursors[i];
 		_InitCursor(info.member, info.id, info.data, info.dataLength, info.hotspot, scale);
 	}
+	return true;
 }
 
 
@@ -387,6 +395,20 @@ CursorManager::FindCursor(int32 token)
 	Unlock();
 
 	return cursor;
+}
+
+
+/*!	\brief Returns the cursor that took the place of \a cursor, for example
+	a system cursor drawn again at a new scale, or \a cursor itself.
+*/
+ServerCursor*
+CursorManager::CurrentCursorFor(ServerCursor* cursor)
+{
+	if (cursor == NULL || cursor->Token() < 0)
+		return cursor;
+
+	ServerCursor* current = FindCursor(cursor->Token());
+	return current != NULL ? current : cursor;
 }
 
 
