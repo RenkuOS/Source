@@ -14,6 +14,7 @@
 #include "MainWindow.h"
 
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -775,8 +776,15 @@ MainWindow::QuitRequested()
 status_t
 MainWindow::StoreSettings(BMessage* archive) const
 {
-	if (archive->ReplaceRect("window frame", Frame()) < B_OK)
-		archive->AddRect("window frame", Frame());
+	// the size at 100%, the position on screen
+	BRect frame = Frame();
+	const float scaling = ui_scale();
+	frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+	frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+	if (archive->ReplaceRect("window frame", frame) < B_OK)
+		archive->AddRect("window frame", frame);
+	if (archive->ReplaceBool("window size at 100%", true) < B_OK)
+		archive->AddBool("window size at 100%", true);
 
 	BMessage columnSettings;
 	fListView->SaveState(&columnSettings);
@@ -792,6 +800,14 @@ MainWindow::RestoreSettings(BMessage* archive)
 {
 	BRect frame;
 	if (archive->FindRect("window frame", &frame) == B_OK) {
+		if (archive->GetBool("window size at 100%")) {
+			// the size is saved at 100%, older settings have it in pixels
+			const float scaling = ui_scale();
+			frame.right = roundf(frame.left
+				+ (frame.Width() + 1) * scaling - 1);
+			frame.bottom = roundf(frame.top
+				+ (frame.Height() + 1) * scaling - 1);
+		}
 		BScreen screen(this);
 		if (frame.Intersects(screen.Frame())) {
 			MoveTo(frame.LeftTop());
