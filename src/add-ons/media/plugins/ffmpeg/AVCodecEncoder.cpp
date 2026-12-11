@@ -617,31 +617,25 @@ AVCodecEncoder::_Setup()
 		fCodecContext->mb_decision = 2;
 	}
 
-	if (fInputFormat.type == B_MEDIA_RAW_AUDIO) {
-		// Open audio codecs now: some file formats store the codec's header
-		// data (FLAC STREAMINFO, AAC AudioSpecificConfig) in their header,
-		// which the writer writes before the first Encode(). A parameter
-		// change runs this again and passes the new data. If the codec
-		// cannot be opened, Encode() fails, as before.
-		if (_OpenCodecIfNeeded()) {
-			if (fCodecContext->extradata_size > 0) {
-				WriteTrackInfo(kCodecHeaderTrackInfo, fCodecContext->extradata,
-					fCodecContext->extradata_size);
-			}
-			// Some file formats derive the stream's time base from it, and
-			// it is not fixed for every codec (FLAC).
-			if (fCodecContext->frame_size > 0) {
-				WriteTrackInfo(kCodecFrameSizeTrackInfo,
-					&fCodecContext->frame_size,
-					sizeof(fCodecContext->frame_size));
-			}
+	// Open the codec now: some file formats store the codec's header data
+	// (FLAC STREAMINFO, AAC AudioSpecificConfig, the Vorbis and Theora
+	// headers) in their header, which the writer writes before the first
+	// Encode(). A parameter change runs this again and passes the new data.
+	// If the codec cannot be opened, Encode() fails, as before.
+	if (_OpenCodecIfNeeded()) {
+		if (fCodecContext->extradata_size > 0) {
+			WriteTrackInfo(kCodecHeaderTrackInfo, fCodecContext->extradata,
+				fCodecContext->extradata_size);
 		}
-		return B_OK;
+		// Some file formats derive an audio stream's time base from it, and
+		// it is not fixed for every codec (FLAC).
+		if (fInputFormat.type == B_MEDIA_RAW_AUDIO
+			&& fCodecContext->frame_size > 0) {
+			WriteTrackInfo(kCodecFrameSizeTrackInfo,
+				&fCodecContext->frame_size,
+				sizeof(fCodecContext->frame_size));
+		}
 	}
-
-	// Unfortunately, we may fail later, when we try to open the codec
-	// for real... but we need to delay this because we still allow
-	// parameter/quality changes.
 	return B_OK;
 }
 
@@ -657,7 +651,12 @@ AVCodecEncoder::_OpenCodecIfNeeded()
 
 	fCodecContext->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
 
-	// Some codecs need this to be set before open
+	// Some codecs need this to be set before open. A codec context opened
+	// before (the parameters changed) left its buffers in the frame; the
+	// video frame counter (pts) set by _Setup() stays.
+	int64_t pts = fFrame->pts;
+	av_frame_unref(fFrame);
+	fFrame->pts = pts;
 	fFrame->format = fCodecContext->pix_fmt;
 	fFrame->width = fCodecContext->width;
 	fFrame->height = fCodecContext->height;
