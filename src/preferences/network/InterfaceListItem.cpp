@@ -138,6 +138,18 @@ void
 InterfaceListItem::Update(BView* owner, const BFont* font)
 {
 	BListItem::Update(owner, font);
+
+	// The icons follow the scale
+	if (fIcon == NULL || fIcon->Bounds().Size()
+			!= be_control_look->ComposeIconSize(B_LARGE_ICON)) {
+		delete fIcon;
+		delete fIconOffline;
+		delete fIconPending;
+		delete fIconOnline;
+		fIcon = fIconOffline = fIconPending = fIconOnline = NULL;
+		_Init();
+	}
+
 	font_height height;
 	font->GetHeight(&height);
 
@@ -149,7 +161,7 @@ InterfaceListItem::Update(BView* owner, const BFont* font)
 
 	_UpdateState();
 
-	SetWidth(fIcon->Bounds().Width() + 36
+	SetWidth(fIcon->Bounds().Width() + 36 * ui_scale()
 		+ be_control_look->DefaultLabelSpacing()
 		+ be_bold_font->StringWidth(fDeviceName.String())
 		+ owner->StringWidth(_StateText()));
