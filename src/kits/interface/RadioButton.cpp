@@ -260,7 +260,8 @@ BRadioButton::GetPreferredSize(float* _width, float* _height)
 		width += be_control_look->DefaultLabelSpacing()
 			+ ceilf(StringWidth(label));
 		height = std::max(height,
-			ceilf(6.0f + fontHeight.ascent + fontHeight.descent));
+			ceilf(6.0f * ui_scale() + fontHeight.ascent
+				+ fontHeight.descent));
 	}
 
 	if (_width != NULL)
@@ -514,8 +515,11 @@ BRect
 BRadioButton::_KnobFrame(const font_height& fontHeight) const
 {
 	// Same as BCheckBox...
-	return BRect(0.0f, 2.0f, ceilf(3.0f + fontHeight.ascent),
-		ceilf(5.0f + fontHeight.ascent));
+	// the fixed parts grow with the user interface scale
+	const float scale = ui_scale();
+	const float top = roundf(2.0f * scale);
+	return BRect(0.0f, top, ceilf(3.0f * scale + fontHeight.ascent),
+		ceilf(top + 3.0f * scale + fontHeight.ascent));
 }
 
 
