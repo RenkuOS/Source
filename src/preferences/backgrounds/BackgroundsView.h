@@ -35,6 +35,7 @@
 #define SETTINGS_FILE		"Backgrounds_settings"
 
 
+class BSpaceLayoutItem;
 class ImageFilePanel;
 
 
@@ -140,6 +141,7 @@ protected:
 			void				_UpdatePreview();
 			void				_UpdateButtons();
 			void				_SetDesktop(bool isDesktop);
+			float				_PreviewStrutHeight();
 			void				_AddRecentFolder(BPath path,
 									bool notifyApp = false);
 
@@ -152,6 +154,9 @@ protected:
 			BackgroundImage::Mode	_FindPlacementMode();
 
 			BColorControl*		fPicker;
+			BBox*				fPreviewBox;
+			BBox*				fRightBox;
+			BSpaceLayoutItem*	fPreviewStrut;
 			BButton*			fApply;
 			BButton*			fRevert;
 			BCheckBox*			fIconLabelOutline;
