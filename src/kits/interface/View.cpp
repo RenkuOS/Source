@@ -6834,6 +6834,11 @@ scale_change::Scale(float spacing) const
 		// B_USE_BORDER_SPACING either: it stays at 1 pixel, as would an
 		// inset of 1 the application set.
 
+	// A pixel, as an inset of -1 that lets a border overlap its parent's,
+	// is one at any scale, as in a new window.
+	if (fabsf(spacing) <= 1)
+		return spacing;
+
 	if (spacing > 0 && oldItemSpacing > 0 && itemSpacing > 0) {
 		for (size_t i = 0; i < B_COUNT_OF(kSpacings); i++) {
 			if (spacing == BPrivate::compose_spacing(kSpacings[i],
