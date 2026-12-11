@@ -40,6 +40,7 @@ public:
 
 
 private:
+			void				_UpdateLabelColumn();
 			void				_UpdateScaleLabel();
 
 			BSlider*			fScaleSlider;
