@@ -84,6 +84,11 @@ BMediaTrack::~BMediaTrack()
 {
 	CALLED();
 
+	// Write out what the encoder still holds, for a track released without
+	// Flush() or CloseFile() (a second Flush() does nothing).
+	if (fWriter != NULL && fEncoder != NULL)
+		fEncoder->Flush();
+
 	gPluginManager.DestroyDecoder(fRawDecoder);
 	gPluginManager.DestroyDecoder(fDecoder);
 	gPluginManager.DestroyEncoder(fEncoder);
@@ -687,6 +692,14 @@ BMediaTrack::Flush()
 {
 	if (fWriter == NULL)
 		return B_NO_INIT;
+
+	// The encoder may still hold data (the last partial audio frame,
+	// delayed packets); it has to reach the writer first.
+	if (fEncoder != NULL) {
+		status_t status = fEncoder->Flush();
+		if (status != B_OK)
+			return status;
+	}
 
 	return fWriter->Flush();
 }

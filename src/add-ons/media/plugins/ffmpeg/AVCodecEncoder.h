@@ -42,9 +42,8 @@ public:
 	virtual status_t			Encode(const void* buffer, int64 frameCount,
 									media_encode_info* info);
 
-	// TODO: Turns out we need Flush() after all. We buffer encoded audio
-	// in a FIFO, since the user suggested buffer size may not fit the
-	// codec buffer size.
+	// Encodes what is left in the audio FIFO and drains the codec.
+	virtual	status_t			Flush();
 
 private:
 			void				_Init();
@@ -99,6 +98,7 @@ private:
 			SwrContext*			fSwrContext;
 
 			int64				fFramesWritten;
+			bool				fFlushed;
 
 			uint8*				fChunkBuffer;
 };

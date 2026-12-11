@@ -48,7 +48,8 @@ AVCodecEncoder::AVCodecEncoder(uint32 codecID, int bitRateScale)
 	fFrame(av_frame_alloc()),
 	fSwsContext(NULL),
 	fSwrContext(NULL),
-	fFramesWritten(0)
+	fFramesWritten(0),
+	fFlushed(false)
 {
 	TRACE("AVCodecEncoder::AVCodecEncoder()\n");
 	_Init();
@@ -236,12 +237,95 @@ AVCodecEncoder::Encode(const void* buffer, int64 frameCount,
 	if (!_OpenCodecIfNeeded())
 		return B_NO_INIT;
 
+	// A drained codec takes no more frames
+	if (fFlushed)
+		return B_NOT_ALLOWED;
+
 	if (fInputFormat.type == B_MEDIA_RAW_AUDIO)
 		return _EncodeAudio(buffer, frameCount, info);
 	else if (fInputFormat.type == B_MEDIA_RAW_VIDEO)
 		return _EncodeVideo(buffer, frameCount, info);
 	else
 		return B_NO_INIT;
+}
+
+
+status_t
+AVCodecEncoder::Flush()
+{
+	TRACE("AVCodecEncoder::Flush()\n");
+
+	// Video encoders are not drained yet: those in the encoder table do not
+	// hold frames back as they are set up here.
+	if (fFlushed || fInputFormat.type != B_MEDIA_RAW_AUDIO
+		|| fCodecInitStatus != CODEC_INIT_DONE) {
+		return B_OK;
+	}
+	fFlushed = true;
+
+	media_encode_info info;
+
+	// Encode the samples left in the FIFO, less than one codec frame, as a
+	// last short frame. FFmpeg pads it for codecs that need full frames.
+	if (fCodecContext->frame_size > 1) {
+		size_t inputFrameSize = (fInputFormat.u.raw_audio.format
+				& media_raw_audio_format::B_AUDIO_SIZE_MASK)
+			* fInputFormat.u.raw_audio.channel_count;
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+		size_t left = av_fifo_can_read(fAudioFifo);
+#else
+		size_t left = av_fifo_size(fAudioFifo);
+#endif
+		int64 frameCount = left / inputFrameSize;
+		if (frameCount > 0) {
+			size_t bufferSize = frameCount * inputFrameSize;
+			uint8* buffer = new(std::nothrow) uint8[bufferSize];
+			if (buffer == NULL)
+				return B_NO_MEMORY;
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+			av_fifo_read(fAudioFifo, buffer, bufferSize);
+#else
+			av_fifo_generic_read(fAudioFifo, buffer, bufferSize, NULL);
+#endif
+			status_t status = _EncodeAudio(buffer, bufferSize, frameCount,
+				&info);
+			delete[] buffer;
+			if (status != B_OK)
+				return status;
+		}
+	}
+
+	// Drain the codec: write every packet it still holds.
+	if (avcodec_send_frame(fCodecContext, NULL) < 0)
+		return B_ERROR;
+
+	AVPacket* packet = av_packet_alloc();
+	if (packet == NULL)
+		return B_NO_MEMORY;
+
+	status_t status = B_OK;
+	int result;
+	while ((result = avcodec_receive_packet(fCodecContext, packet)) == 0) {
+		if (packet->size == 0) {
+			// FLAC ends with a packet that only carries side data (its
+			// final STREAMINFO), timed at the end of the stream; the writer
+			// takes no side data, and muxers like AVI refuse its time stamp.
+			av_packet_unref(packet);
+			continue;
+		}
+		info.start_time = packet->pts;
+		info.flags = (packet->flags & AV_PKT_FLAG_KEY) != 0
+			? B_MEDIA_KEY_FRAME : 0;
+		status = WriteChunk(packet->data, packet->size, &info);
+		av_packet_unref(packet);
+		if (status != B_OK)
+			break;
+	}
+	av_packet_free(&packet);
+
+	if (status == B_OK && result != AVERROR_EOF)
+		status = B_ERROR;
+	return status;
 }
 
 
@@ -293,6 +377,7 @@ AVCodecEncoder::_Setup()
 		return B_NO_INIT;
 	// A new context, which has to be opened again
 	fCodecInitStatus = CODEC_INIT_NEEDED;
+	fFlushed = false;
 
 	if (fInputFormat.type == B_MEDIA_RAW_VIDEO) {
 		TRACE("  B_MEDIA_RAW_VIDEO\n");
@@ -502,9 +587,18 @@ AVCodecEncoder::_Setup()
 		// which the writer writes before the first Encode(). A parameter
 		// change runs this again and passes the new data. If the codec
 		// cannot be opened, Encode() fails, as before.
-		if (_OpenCodecIfNeeded() && fCodecContext->extradata_size > 0) {
-			WriteTrackInfo(kCodecHeaderTrackInfo, fCodecContext->extradata,
-				fCodecContext->extradata_size);
+		if (_OpenCodecIfNeeded()) {
+			if (fCodecContext->extradata_size > 0) {
+				WriteTrackInfo(kCodecHeaderTrackInfo, fCodecContext->extradata,
+					fCodecContext->extradata_size);
+			}
+			// Some file formats derive the stream's time base from it, and
+			// it is not fixed for every codec (FLAC).
+			if (fCodecContext->frame_size > 0) {
+				WriteTrackInfo(kCodecFrameSizeTrackInfo,
+					&fCodecContext->frame_size,
+					sizeof(fCodecContext->frame_size));
+			}
 		}
 		return B_OK;
 	}
