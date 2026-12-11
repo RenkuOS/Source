@@ -30,6 +30,7 @@ if $(HAIKU_BUILD_TYPE) = regular {
 	packages += IntelBluetoothFirmwares ;
 	packages += MediatekWifiFirmwares ;
 	packages += RealtekRtw88WifiFirmwares ;
+	packages += IntelSofBaytrailFirmware ;
 }
 
 local archDependentPackages =
