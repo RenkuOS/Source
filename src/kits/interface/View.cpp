@@ -210,6 +210,7 @@ ViewState::ViewState()
 	font_family_source = kPlainSystemFont;
 	font_size_source = kPlainSystemFont;
 	font_own_face = false;
+	recent_font_count = 0;
 	font_aliasing = false;
 
 	parent_composite_transform.Reset();
@@ -224,6 +225,79 @@ ViewState::ViewState()
 	valid_flags = ~B_VIEW_CLIP_REGION_BIT;
 
 	archiving_flags = B_VIEW_FRAME_BIT | B_VIEW_RESIZE_BIT;
+}
+
+
+/*!	Remembers the font as it is now, and which system font it follows, so
+	that setting it again later can follow that again.
+*/
+void
+ViewState::RememberFont()
+{
+	recent_font current;
+	current.family_and_style = font.FamilyAndStyle();
+	current.size = font.Size();
+	current.face = font.Face();
+	current.family_source = font_family_source;
+	current.size_source = font_size_source;
+	current.own_face = font_own_face;
+
+	if (recent_font_count > 0) {
+		const recent_font& last = recent_fonts[0];
+		if (last.family_and_style == current.family_and_style
+			&& last.size == current.size && last.face == current.face
+			&& last.family_source == current.family_source
+			&& last.size_source == current.size_source
+			&& last.own_face == current.own_face) {
+			return;
+		}
+	}
+
+	const int32 capacity = B_COUNT_OF(recent_fonts);
+	if (recent_font_count < capacity)
+		recent_font_count++;
+	for (int32 i = recent_font_count - 1; i > 0; i--)
+		recent_fonts[i] = recent_fonts[i - 1];
+	recent_fonts[0] = current;
+}
+
+
+/*!	Finds which system font the parts of  font in  mask followed when the
+	view last had them. Parts it didn't have recently follow none.
+*/
+void
+ViewState::FindRecentFont(const BFont& font, uint32 mask, uint8& familySource,
+	uint8& sizeSource, bool& ownFace) const
+{
+	familySource = kNoSystemFont;
+	sizeSource = kNoSystemFont;
+	ownFace = true;
+
+	bool familyFound = (mask & B_FONT_FAMILY_AND_STYLE) == 0;
+	bool sizeFound = (mask & B_FONT_SIZE) == 0;
+	bool faceFound = (mask & B_FONT_FACE) == 0;
+	for (int32 i = 0; i < recent_font_count; i++) {
+		// what followed a system font that has changed since doesn't count
+		const recent_font& recent = recent_fonts[i];
+		const BFont* family = system_font_from(recent.family_source);
+		const BFont* size = system_font_from(recent.size_source);
+		if (!familyFound
+			&& recent.family_and_style == font.FamilyAndStyle()
+			&& (family == NULL || family->FamilyAndStyle() >> 16
+				== recent.family_and_style >> 16)) {
+			familySource = recent.family_source;
+			familyFound = true;
+		}
+		if (!sizeFound && recent.size == font.Size()
+			&& (size == NULL || size->Size() == recent.size)) {
+			sizeSource = recent.size_source;
+			sizeFound = true;
+		}
+		if (!faceFound && recent.face == font.Face()) {
+			ownFace = recent.own_face;
+			faceFound = true;
+		}
+	}
 }
 
 
@@ -2896,13 +2970,27 @@ BView::SetFont(const BFont* font, uint32 mask)
 
 	// Only a system font passed as such is followed from now on. A copy of one
 	// could be a font the application chose, and only an application can know.
-	const uint8 source = system_font_source_of(font);
+	// But the parts of a font the view had a moment ago follow what they
+	// followed then: that is how a font saved with GetFont() is restored.
+	if (fOwner != NULL && !fState->IsValid(B_VIEW_FONT_BIT)) {
+		BFont current;
+		GetFont(&current);
+	}
+	fState->RememberFont();
+
+	uint8 familySource = system_font_source_of(font);
+	uint8 sizeSource = familySource;
+	bool ownFace = familySource == BPrivate::kNoSystemFont;
+	if (familySource == BPrivate::kNoSystemFont) {
+		fState->FindRecentFont(*font, mask, familySource, sizeSource,
+			ownFace);
+	}
 	if ((mask & B_FONT_FAMILY_AND_STYLE) != 0)
-		fState->font_family_source = source;
+		fState->font_family_source = familySource;
 	if ((mask & B_FONT_SIZE) != 0)
-		fState->font_size_source = source;
+		fState->font_size_source = sizeSource;
 	if ((mask & B_FONT_FACE) != 0)
-		fState->font_own_face = source == BPrivate::kNoSystemFont;
+		fState->font_own_face = ownFace;
 
 	if (mask == B_FONT_ALL) {
 		fState->font = *font;
