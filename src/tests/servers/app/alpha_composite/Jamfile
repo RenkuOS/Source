@@ -1,0 +1,9 @@
+SubDir HAIKU_TOP src tests servers app alpha_composite ;
+
+SimpleTest AlphaCompositeExactTest :
+	AlphaCompositeExactTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
+
+SimpleTest AlphaCompositeBenchmark :
+	AlphaCompositeBenchmark.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
