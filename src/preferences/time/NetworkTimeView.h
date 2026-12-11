@@ -35,6 +35,7 @@ static const uint32 kMsgSynchronize = 'sync';
 static const uint32 kMsgStopSynchronization = 'stps';
 static const uint32 kMsgSynchronizationResult = 'syrs';
 static const uint32 kMsgNetworkTimeChange = 'ntch';
+static const uint32 kMsgSizeButtons = 'szbt';
 
 
 class Settings {
@@ -85,6 +86,7 @@ private:
 			void			_UpdateServerList();
 			void			_DoneSynchronizing();
 			bool			_IsValidServerName(const char* serverName);
+			void			_SizeButtons();
 
 			Settings		fSettings;
 
