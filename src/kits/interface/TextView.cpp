@@ -839,9 +839,14 @@ BTextView::FrameResized(float newWidth, float newHeight)
 {
 	BView::FrameResized(newWidth, newHeight);
 
-	// frame resized in _AutoResize() instead
-	if (fResizable)
+	if (fResizable) {
+		// Following the text, it resized its container in _AutoResize()
+		// itself. Without one its parent resized it, and the text rect
+		// follows, as in DoLayout().
+		if (fContainerView == NULL && (Flags() & B_SUPPORTS_LAYOUT) == 0)
+			_ResetTextRect();
 		return;
+	}
 
 	if (fWrap) {
 		// recalculate line breaks
