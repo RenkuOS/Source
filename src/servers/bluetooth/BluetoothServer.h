@@ -84,6 +84,9 @@ public:
 
     LocalDeviceImpl*    LocateLocalDeviceImpl(hci_id hid);
 
+	bool				LinkSecurity(const bdaddr_t& address, bool& bonded,
+							bool& encrypted, bool authenticate);
+
 	/*!	The local devices and their remote devices are used by the looper
 		and by the thread that receives the events of the controllers:
 		both hold this lock while they do.

@@ -28,6 +28,7 @@
 #include <bluetooth/L2CAP/btL2CAP.h>
 #include <bluetooth/bluetooth.h>
 #include <bluetooth/bdaddrUtils.h>
+#include <bluetooth/LinkKeyUtils.h>
 
 #include "BluetoothServer.h"
 
@@ -593,6 +594,36 @@ BluetoothServer::LocateDelegateFromMessage(BMessage* message)
 		return NULL;
 
 	return LocateLocalDeviceImpl(hid);
+}
+
+
+/*!	Whether there is a link to \a address; \a bonded tells whether we have
+	the key of the device, \a encrypted whether the link is encrypted. With
+	\a authenticate, the link of a bonded device that is not encrypted is
+	authenticated, which turns the encryption on.
+*/
+bool
+BluetoothServer::LinkSecurity(const bdaddr_t& address, bool& bonded,
+	bool& encrypted, bool authenticate)
+{
+	BAutolock locker(fDevicesLock);
+
+	bonded = false;
+	encrypted = false;
+	linkkey_t nullKey = LinkKeyUtils::NullKey();
+	for (int32 i = 0; i < fLocalDevicesList.CountItems(); i++) {
+		LocalDeviceImpl* device = fLocalDevicesList.ItemAt(i);
+		ServerRemoteDevice* rd = device->RemoteDeviceByAddr(address);
+		if (rd == NULL || rd->conn_state != RemoteDevice::CONNECTED)
+			continue;
+
+		bonded = !LinkKeyUtils::Compare(&rd->link_key, &nullKey);
+		encrypted = rd->encryption_enabled != 0;
+		if (authenticate && bonded && !encrypted)
+			device->Authenticate(rd->handle);
+		return true;
+	}
+	return false;
 }
 
 
