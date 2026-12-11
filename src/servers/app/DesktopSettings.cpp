@@ -1301,7 +1301,8 @@ DesktopSettings::ControlLook() const
 LockedDesktopSettings::LockedDesktopSettings(Desktop* desktop)
 	:
 	DesktopSettings(desktop),
-	fDesktop(desktop)
+	fDesktop(desktop),
+	fFontsChanged(false)
 {
 #if DEBUG
 	if (desktop->fWindowLock.IsReadLocked())
@@ -1315,6 +1316,11 @@ LockedDesktopSettings::LockedDesktopSettings(Desktop* desktop)
 LockedDesktopSettings::~LockedDesktopSettings()
 {
 	fDesktop->UnlockAllWindows();
+
+	// Not while holding the lock: a window whose port is full can only drain
+	// it once it gets the lock itself.
+	if (fFontsChanged)
+		fDesktop->BroadcastToAllWindows(AS_SYSTEM_FONT_CHANGED);
 }
 
 
@@ -1329,7 +1335,7 @@ void
 LockedDesktopSettings::SetDefaultBoldFont(const ServerFont &font)
 {
 	fSettings->SetDefaultBoldFont(font);
-	fDesktop->BroadcastToAllWindows(AS_SYSTEM_FONT_CHANGED);
+	fFontsChanged = true;
 }
 
 
@@ -1348,7 +1354,7 @@ LockedDesktopSettings::SetUIScale(float scale)
 	if (gUIScale == old)
 		return false;
 
-	fDesktop->BroadcastToAllWindows(AS_SYSTEM_FONT_CHANGED);
+	fFontsChanged = true;
 	return true;
 }
 

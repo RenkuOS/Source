@@ -26,6 +26,8 @@
 #include <strings.h>
 #include <syslog.h>
 
+#include <vector>
+
 #include <Debug.h>
 #include <debugger.h>
 #include <DirectWindow.h>
@@ -697,11 +699,21 @@ Desktop::SendMessageToAllClients(BMessage* message)
 void
 Desktop::BroadcastToAllWindows(int32 code)
 {
-	AutoReadLocker _(fWindowLock);
+	// Post without holding the lock: a window thread waiting for it cannot
+	// drain its port, and a full port would block us forever.
+	std::vector<port_id> ports;
+	{
+		AutoReadLocker _(fWindowLock);
+		for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+				window = window->NextWindow(kAllWindowList)) {
+			ports.push_back(window->ServerWindow()->MessagePort());
+		}
+	}
 
-	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
-			window = window->NextWindow(kAllWindowList)) {
-		window->ServerWindow()->PostMessage(code);
+	for (port_id port : ports) {
+		BPrivate::LinkSender link(port);
+		link.StartMessage(code);
+		link.Flush();
 	}
 }
 
