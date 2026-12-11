@@ -27,6 +27,7 @@ DeviceListItem::DeviceListItem(RemoteDevice* bDevice)
 	:
 	BListItem(),
 	fDevice(bDevice),
+	fAudioSink(false),
 	fConnectionState(RemoteDevice::DISCONNECTED),
 	fShowAddress(false)
 {
@@ -75,23 +76,37 @@ void
 DeviceListItem::_UpdateKind()
 {
 	fKind = DeviceKind(fClass.MajorDeviceClass(), fClass.MinorDeviceClass());
+	if (fKind == DEVICE_KIND_OTHER && fAudioSink)
+		fKind = DEVICE_KIND_AUDIO;
+}
+
+
+void
+DeviceListItem::RequestKind(BHandler* replyTo)
+{
 	if (fKind != DEVICE_KIND_OTHER)
 		return;
 
+	// not waiting for the answer: the server may be busy with an inquiry
 	BMessage request(BT_MSG_GET_DEVICE_INFO);
 	request.AddString("address", bdaddrUtils::ToString(fAddress));
-	BMessage info;
-	if (BMessenger(BLUETOOTH_SIGNATURE).SendMessage(&request, &info, 500000,
-			500000) != B_OK)
-		return;
+	BMessenger(BLUETOOTH_SIGNATURE).SendMessage(&request, replyTo, 500000);
+}
+
+
+bool
+DeviceListItem::SetServices(const BMessage& info)
+{
 	uint16 serviceClass;
 	for (int32 i = 0; info.FindUInt16("service class", i, &serviceClass)
 			== B_OK; i++) {
-		if (serviceClass == 0x110b) {
-			fKind = DEVICE_KIND_AUDIO;
-			return;
-		}
+		if (serviceClass == 0x110b)
+			fAudioSink = true;
 	}
+
+	device_kind kind = fKind;
+	_UpdateKind();
+	return fKind != kind;
 }
 
 

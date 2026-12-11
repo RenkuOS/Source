@@ -40,6 +40,7 @@ public:
 
 private:
 			void				_Update();
+			void				_UpdateFrom(const BMessage* reply);
 			void				_UpdateAudio(bool connected);
 			bool				_FindOutput(media_node* node,
 									BString* outputName);
@@ -75,6 +76,10 @@ private:
 			BButton*			fConnectButton;
 			BButton*			fForgetButton;
 			BMessageRunner*		fPoller;
+			bigtime_t			fRequestSent;
+			bool				fInfoKnown;
+			bool				fUseAsOutput;
+				// asked for before the server told the name of the device
 };
 
 

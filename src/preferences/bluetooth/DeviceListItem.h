@@ -35,6 +35,13 @@ class DeviceListItem : public BListItem
 		bool			HasName() const { return !fName.IsEmpty(); }
 		bool			UpdateName();
 
+		// a device whose class says nothing may still be known by its
+		// services: RequestKind() asks the server for them, the reply
+		// (BT_MSG_GET_DEVICE_INFO) goes to replyTo and then to SetServices(),
+		// which returns whether the kind changed
+		void			RequestKind(BHandler* replyTo);
+		bool			SetServices(const BMessage& info);
+
 		void 			SetConnectionState(RemoteDevice::ConnectionState connectionState);
 		void			SetShowAddress(bool showAddress)
 							{ fShowAddress = showAddress; }
@@ -47,6 +54,7 @@ class DeviceListItem : public BListItem
 		bdaddr_t		fAddress;
 		DeviceClass		fClass;
 		device_kind		fKind;
+		bool			fAudioSink;
 		BString			fName;
 		int32			fRSSI;
 

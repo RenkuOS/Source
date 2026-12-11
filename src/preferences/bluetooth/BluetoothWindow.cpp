@@ -89,6 +89,9 @@ BluetoothWindow::StartWatchingServer()
 	BMessage watchReq = BMessage(BT_START_WATCHING_CONNECTIONS);
 	watchReq.AddMessenger("messenger", BMessenger(this));
 	BMessenger(BLUETOOTH_SIGNATURE).SendMessage(&watchReq);
+
+	// the list follows the bonds: a device forgotten elsewhere leaves it
+	StartWatching(BMessenger(BLUETOOTH_SIGNATURE), BT_NOTICE_BONDS_CHANGED);
 }
 
 
@@ -98,6 +101,8 @@ BluetoothWindow::StopWatchingServer()
 	BMessage stopWatchReq = BMessage(BT_STOP_WATCHING_CONNECTIONS);
 	stopWatchReq.AddMessenger("messenger", BMessenger(this));
 	BMessenger(BLUETOOTH_SIGNATURE).SendMessage(&stopWatchReq);
+
+	StopWatching(BMessenger(BLUETOOTH_SIGNATURE), BT_NOTICE_BONDS_CHANGED);
 }
 
 
@@ -115,6 +120,7 @@ BluetoothWindow::MessageReceived(BMessage* message)
 		case BT_MSG_CONN_COMPLETED:
 		case BT_MSG_CONN_FAILED:
 		case BT_MSG_DISCONN_COMPLETED:
+		case B_OBSERVER_NOTICE_CHANGE:
 		{
 			fRemoteDevices->MessageReceived(message);
 		}
@@ -166,6 +172,7 @@ BluetoothWindow::MessageReceived(BMessage* message)
 			break;
 
 		case kMsgAddToRemoteList:
+		case kMsgDeviceForgotten:
 			PostMessage(message, fRemoteDevices);
 			break;
 

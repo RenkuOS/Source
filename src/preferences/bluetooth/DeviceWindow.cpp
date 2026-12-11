@@ -12,6 +12,7 @@
 #include <algorithm>
 
 #include <Alert.h>
+#include <Application.h>
 #include <Box.h>
 #include <Button.h>
 #include <Catalog.h>
@@ -35,6 +36,7 @@
 #include <bluetoothserver_p.h>
 
 #include "DeviceIcon.h"
+#include "defs.h"
 
 
 #undef B_TRANSLATION_CONTEXT
@@ -150,7 +152,10 @@ DeviceWindow::DeviceWindow(const char* address)
 	fConnected(false),
 	fAudioSink(false),
 	fVolumeTouched(0),
-	fPoller(NULL)
+	fPoller(NULL),
+	fRequestSent(0),
+	fInfoKnown(false),
+	fUseAsOutput(false)
 {
 	fIcon = new DeviceIconView();
 	fNameView = new BStringView("name", "");
@@ -270,6 +275,11 @@ DeviceWindow::MessageReceived(BMessage* message)
 			_Update();
 			break;
 
+		case BT_MSG_GET_DEVICE_INFO:
+			fRequestSent = 0;
+			_UpdateFrom(message);
+			break;
+
 		case kMsgAudioOutput:
 			UseAsAudioOutput();
 			break;
@@ -298,20 +308,38 @@ DeviceWindow::MessageReceived(BMessage* message)
 }
 
 
+/*!	Asks the server what it knows of the device, without waiting: the reply
+	comes to MessageReceived(). One request at a time, unless the server
+	did not answer the last one for long.
+*/
 void
 DeviceWindow::_Update()
 {
+	if (fRequestSent != 0 && system_time() - fRequestSent < 5000000)
+		return;
+
 	BMessage request(BT_MSG_GET_DEVICE_INFO);
 	request.AddString("address", fAddress);
-	BMessage info;
-	if (BMessenger(BLUETOOTH_SIGNATURE).SendMessage(&request, &info, 1000000,
-			1000000) != B_OK || !info.HasString("name")) {
+	if (BMessenger(BLUETOOTH_SIGNATURE).SendMessage(&request, this, 1000000)
+			!= B_OK) {
+		_UpdateFrom(NULL);
+		return;
+	}
+	fRequestSent = system_time();
+}
+
+
+void
+DeviceWindow::_UpdateFrom(const BMessage* reply)
+{
+	if (reply == NULL || !reply->HasString("name")) {
 		fStatusView->SetText(B_TRANSLATE("The Bluetooth server does not "
 			"know this device"));
 		fConnectButton->SetEnabled(false);
 		fForgetButton->SetEnabled(false);
 		return;
 	}
+	const BMessage& info = *reply;
 
 	fName = info.GetString("name", "");
 	BString title(fName.IsEmpty() ? fAddress : fName);
@@ -404,6 +432,12 @@ DeviceWindow::_Update()
 	fForgetButton->SetEnabled(true);
 
 	_UpdateAudio(fConnected);
+
+	fInfoKnown = true;
+	if (fUseAsOutput) {
+		fUseAsOutput = false;
+		UseAsAudioOutput();
+	}
 }
 
 
@@ -480,6 +514,12 @@ DeviceWindow::_FindOutput(media_node* node, BString* outputName)
 void
 DeviceWindow::UseAsAudioOutput()
 {
+	if (!fInfoKnown) {
+		// the output is named after the device: wait for its name
+		fUseAsOutput = true;
+		return;
+	}
+
 	BString outputName;
 	outputName.SetToFormat("%s (Bluetooth)", fName.String());
 	BMediaRoster* roster = BMediaRoster::Roster();
@@ -617,6 +657,12 @@ DeviceWindow::_Forget()
 			break;
 		}
 	}
+
+	// a device without a bond leaves the list only this way
+	BMessage forgotten(kMsgDeviceForgotten);
+	forgotten.AddString("address", fAddress);
+	be_app->PostMessage(&forgotten);
+
 	PostMessage(B_QUIT_REQUESTED);
 }
 

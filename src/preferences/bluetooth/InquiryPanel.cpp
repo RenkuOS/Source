@@ -223,8 +223,29 @@ InquiryPanel::MessageReceived(BMessage* message)
 			message->FindPointer("remoteItem", (void **)&listItem);
 
 			fRemoteList->AddItem(listItem);
+			listItem->RequestKind(this);
 		}
 		break;
+
+		case BT_MSG_GET_DEVICE_INFO:
+		{
+			// the services of a device, asked for by DeviceListItem
+			const char* address;
+			if (message->FindString("address", &address) != B_OK)
+				break;
+			bdaddr_t bdaddr = bdaddrUtils::FromString(address);
+			for (int32 i = 0; i < fRemoteList->CountItems(); i++) {
+				DeviceListItem* item
+					= static_cast<DeviceListItem*>(fRemoteList->ItemAt(i));
+				if (bdaddrUtils::Compare(item->Device()->GetBluetoothAddress(),
+						bdaddr)) {
+					if (item->SetServices(*message))
+						fRemoteList->InvalidateItem(i);
+					break;
+				}
+			}
+			break;
+		}
 
 		case kMsgAddToRemoteList:
 		{

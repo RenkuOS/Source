@@ -23,7 +23,8 @@
 
 BluetoothApplication::BluetoothApplication()
 	:
-	BApplication(BLUETOOTH_APP_SIGNATURE)
+	BApplication(BLUETOOTH_APP_SIGNATURE),
+	fWindow(NULL)
 {
 }
 
@@ -73,7 +74,9 @@ BluetoothApplication::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
 		case kMsgAddToRemoteList:
-			fWindow->PostMessage(message);
+		case kMsgDeviceForgotten:
+			if (fWindow != NULL)
+				fWindow->PostMessage(message);
 			break;
 
 		case BT_MSG_SHOW_DEVICE:

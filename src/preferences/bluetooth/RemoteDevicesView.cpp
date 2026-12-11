@@ -44,6 +44,11 @@ static const uint32 kMsgCancelConn = 'cnDv';
 static const uint32 kMsgConnectToggle = 'ctDv';
 static const uint32 kMsgDeviceDetails = 'dtDv';
 //static const uint32 kMsgBlockDevice = 'blDv';
+
+// the "change" of BT_NOTICE_BONDS_CHANGED
+static const int32 kBondMade = 0;
+static const int32 kBondRemoved = 2;
+static const int32 kBondsRead = 3;
 //static const uint32 kMsgRefreshDevices = 'rfDv';
 
 
@@ -261,6 +266,7 @@ RemoteDevicesView::MessageReceived(BMessage* message)
 				device->UpdateName();
 				fDeviceList->AddItem((BListItem*)device);
 				fDeviceList->Invalidate();
+				device->RequestKind(this);
 			} else {
 				delete device;
 			}
@@ -318,6 +324,7 @@ RemoteDevicesView::MessageReceived(BMessage* message)
 					&& !fConnectingDeviceItem->HasName() && remote != NULL) {
 					fConnectingDeviceItem->SetDevice(remote);
 				}
+				fConnectingDeviceItem->RequestKind(this);
 				fDeviceList->InvalidateItem(
 					fDeviceList->IndexOf(fConnectingDeviceItem));
 			} else
@@ -380,6 +387,49 @@ RemoteDevicesView::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case BT_MSG_GET_DEVICE_INFO:
+		{
+			// the services of a device, asked for by DeviceListItem
+			const char* address;
+			if (message->FindString("address", &address) != B_OK)
+				break;
+			DeviceListItem* device
+				= _FindItem(bdaddrUtils::FromString(address));
+			if (device != NULL && device->SetServices(*message))
+				fDeviceList->InvalidateItem(fDeviceList->IndexOf(device));
+			break;
+		}
+
+		case kMsgDeviceForgotten:
+		{
+			const char* address;
+			if (message->FindString("address", &address) == B_OK)
+				_RemoveDevice(bdaddrUtils::FromString(address));
+			break;
+		}
+
+		case B_OBSERVER_NOTICE_CHANGE:
+		{
+			if (message->GetInt32(B_OBSERVE_WHAT_CHANGE, 0)
+					!= BT_NOTICE_BONDS_CHANGED) {
+				break;
+			}
+
+			int32 change = message->GetInt32("change", -1);
+			const void* address;
+			ssize_t size;
+			if (change == kBondRemoved
+				&& message->FindData("address", B_RAW_TYPE, &address, &size)
+					== B_OK && size == sizeof(bdaddr_t)) {
+				_RemoveDevice(*(const bdaddr_t*)address);
+			} else if (change == kBondMade || change == kBondsRead) {
+				// a device that paired with us, or the bonds of a
+				// controller that just started
+				LoadRemoteDevices();
+			}
+			break;
+		}
+
 		case kMsgConnectToggle:
 		{
 			DeviceListItem* device = static_cast<DeviceListItem*>(fDeviceList
@@ -435,6 +485,36 @@ RemoteDevicesView::DeviceSelected()
 
 	// the states are shown in the list too
 	fDeviceList->Invalidate();
+}
+
+
+DeviceListItem*
+RemoteDevicesView::_FindItem(const bdaddr_t& address)
+{
+	for (int32 i = 0; i < fDeviceList->CountItems(); i++) {
+		DeviceListItem* item
+			= static_cast<DeviceListItem*>(fDeviceList->ItemAt(i));
+		if (bdaddrUtils::Compare(item->Device()->GetBluetoothAddress(),
+				address)) {
+			return item;
+		}
+	}
+	return NULL;
+}
+
+
+void
+RemoteDevicesView::_RemoveDevice(const bdaddr_t& address)
+{
+	DeviceListItem* item = _FindItem(address);
+	if (item == NULL)
+		return;
+
+	if (item == fConnectingDeviceItem)
+		fConnectingDeviceItem = NULL;
+	fDeviceList->RemoveItem(item);
+	delete item;
+	DeviceSelected();
 }
 
 

@@ -60,6 +60,10 @@ protected:
 	BScrollView*	fScrollView;
 
 	DeviceListItem* fConnectingDeviceItem;
+
+private:
+	DeviceListItem*	_FindItem(const bdaddr_t& address);
+	void			_RemoveDevice(const bdaddr_t& address);
 };
 
 #endif
