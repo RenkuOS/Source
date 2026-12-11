@@ -8,6 +8,9 @@ SimpleTest NetworkAddressResolverCacheTest : NetworkAddressResolverCacheTest.cpp
 SimpleTest NetAddressTest : NetAddressTest.cpp
 	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) ;
 
+SimpleTest NetworkAddressBoundsTest : NetworkAddressBoundsTest.cpp
+	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be ;
+
 SimpleTest NetEndpointTest : NetEndpointTest.cpp
 	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be [ TargetLibsupc++ ] ;
 
