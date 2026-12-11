@@ -101,6 +101,9 @@ public:
 	virtual	void		BondChanged(const bdaddr_t& adapter,
 							const bdaddr_t& remote, int32 change);
 
+	bool				LinkSecurity(const bdaddr_t& address, bool& bonded,
+							bool& encrypted, bool authenticate);
+
 	/*!	The local devices and their remote devices are used by the looper
 		and by the thread that receives the events of the controllers:
 		both hold this lock while they do.

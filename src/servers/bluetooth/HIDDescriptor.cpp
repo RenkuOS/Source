@@ -6,10 +6,15 @@
 
 #include "HIDDescriptor.h"
 
+#include <bluetooth_hid.h>
+
 
 // SDP attribute HIDDescriptorList and its report descriptor type
 #define HID_DESCRIPTOR_LIST		"0x0206"
 #define HID_DESCRIPTOR_REPORT	0x22
+
+// no report the driver takes has more bits
+static const uint32 kMaxReportBits = BLUETOOTH_HID_MAX_REPORT * 8;
 
 
 /*!	Reads the header of an SDP data element: \a type gets the type, \a length
@@ -125,7 +130,9 @@ HIDDescriptor::FindBatteryReport(const uint8* descriptor, size_t length)
 	int32 logicalMaximum = 0;
 	uint32 usages[16];
 	int32 usageCount = 0;
-	// the bits used so far in every report, by report ID
+	// the bits used so far in every report, by report ID: the descriptor
+	// comes from the device, they stop at kMaxReportBits instead of
+	// wrapping around
 	uint32 offsets[256] = {};
 
 	size_t i = 0;
@@ -178,16 +185,25 @@ HIDDescriptor::FindBatteryReport(const uint8* descriptor, size_t length)
 			case 0x80:	// input
 			{
 				for (int32 u = 0; u < usageCount; u++) {
-					if (usagePage == 0x06 && usages[u] == 0x20
-						&& battery.id < 0) {
-						battery.id = reportID;
-						battery.bitOffset = offsets[reportID]
-							+ u * reportSize;
-						battery.bitSize = reportSize;
-						battery.maximum = logicalMaximum;
+					if (usagePage != 0x06 || usages[u] != 0x20
+						|| battery.id >= 0) {
+						continue;
 					}
+					uint64 bitOffset = offsets[reportID]
+						+ (uint64)u * reportSize;
+					if (reportSize == 0 || reportSize > 32
+						|| bitOffset + reportSize > kMaxReportBits) {
+						continue;
+					}
+					battery.id = reportID;
+					battery.bitOffset = bitOffset;
+					battery.bitSize = reportSize;
+					battery.maximum = logicalMaximum;
 				}
-				offsets[reportID] += reportSize * reportCount;
+				uint64 offset = offsets[reportID]
+					+ (uint64)reportSize * reportCount;
+				offsets[reportID] = offset < kMaxReportBits
+					? offset : kMaxReportBits;
 				usageCount = 0;
 				break;
 			}
@@ -203,4 +219,26 @@ HIDDescriptor::FindBatteryReport(const uint8* descriptor, size_t length)
 	}
 
 	return battery;
+}
+
+
+/*!	Reads \a bitSize bits, at most 32, at \a bitOffset of a report of
+	\a length bytes. Fails if they are not all in the report.
+*/
+bool
+HIDDescriptor::ReadBits(const uint8* report, size_t length, uint32 bitOffset,
+	uint32 bitSize, uint32& value)
+{
+	if (bitSize == 0 || bitSize > 32
+		|| (uint64)bitOffset + bitSize > (uint64)length * 8) {
+		return false;
+	}
+
+	value = 0;
+	for (uint32 bit = 0; bit < bitSize; bit++) {
+		uint64 position = (uint64)bitOffset + bit;
+		if ((report[position / 8] >> (position % 8)) & 1)
+			value |= (uint32)1 << bit;
+	}
+	return true;
 }
