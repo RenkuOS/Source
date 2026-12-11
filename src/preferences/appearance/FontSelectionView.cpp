@@ -127,7 +127,10 @@ FontSelectionView::FontSelectionView(const char* name,
 		.SetInsets(B_USE_SMALL_SPACING)
 		.View());
 
-	BLayoutBuilder::Grid<>(this, 5, 5)
+	// at 100%, so that a new view matches one that lived through a scale
+	// change
+	const float spacing = 5 * ui_scale();
+	BLayoutBuilder::Grid<>(this, spacing, spacing)
 		// add fonts menu and font size spinner
 		.Add(fFontsMenuField->CreateLabelLayoutItem(), 0, 0)
 		.Add(fFontsMenuField->CreateMenuBarLayoutItem(), 1, 0)
