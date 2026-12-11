@@ -354,14 +354,56 @@ BScrollView::MessageReceived(BMessage* message)
 {
 	if (message->what == B_FONTS_UPDATED && GetLayout() == NULL) {
 		// The scroll bars' width follows the scale: make room for it, with
-		// or without layout.
+		// or without layout. An application may have moved a scroll bar's
+		// ends to put a view of its own beside it; that is kept, in scaled
+		// units, as the window will grow by the same ratio.
+		float ratio;
+		if (message->FindFloat("be:ui scale ratio", &ratio) != B_OK)
+			ratio = 1;
+
+		BRect oldHorizontal, oldVertical;
+		if (fHorizontalScrollBar != NULL)
+			oldHorizontal = fHorizontalScrollBar->Frame();
+		if (fVerticalScrollBar != NULL)
+			oldVertical = fVerticalScrollBar->Frame();
+
 		BRect innerFrame = _InnerFrame();
 		if (fTarget != NULL) {
 			fTarget->MoveTo(innerFrame.left, innerFrame.top);
 			fTarget->ResizeTo(innerFrame.Width(), innerFrame.Height());
 		}
+
 		_AlignScrollBars(fHorizontalScrollBar != NULL,
 			fVerticalScrollBar != NULL, innerFrame);
+
+		// Before, a bar placed by the scroll view ended where the other bar
+		// began, at its old width: what differs from that is the
+		// application's.
+		if (fHorizontalScrollBar != NULL) {
+			BRect frame = fHorizontalScrollBar->Frame();
+			float alignedRight = frame.right;
+			if (fVerticalScrollBar != NULL) {
+				alignedRight += fVerticalScrollBar->Frame().Width()
+					- oldVertical.Width();
+			}
+			frame.left += roundf((oldHorizontal.left - frame.left) * ratio);
+			frame.right -= roundf((alignedRight - oldHorizontal.right) * ratio);
+			fHorizontalScrollBar->MoveTo(frame.LeftTop());
+			fHorizontalScrollBar->ResizeTo(frame.Width(), frame.Height());
+		}
+		if (fVerticalScrollBar != NULL) {
+			BRect frame = fVerticalScrollBar->Frame();
+			float alignedBottom = frame.bottom;
+			if (fHorizontalScrollBar != NULL) {
+				alignedBottom += fHorizontalScrollBar->Frame().Height()
+					- oldHorizontal.Height();
+			}
+			frame.top += roundf((oldVertical.top - frame.top) * ratio);
+			frame.bottom -= roundf((alignedBottom - oldVertical.bottom)
+				* ratio);
+			fVerticalScrollBar->MoveTo(frame.LeftTop());
+			fVerticalScrollBar->ResizeTo(frame.Width(), frame.Height());
+		}
 	}
 
 	BView::MessageReceived(message);
