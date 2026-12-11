@@ -352,6 +352,18 @@ BScrollView::FrameResized(float newWidth, float newHeight)
 void
 BScrollView::MessageReceived(BMessage* message)
 {
+	if (message->what == B_FONTS_UPDATED && GetLayout() == NULL) {
+		// The scroll bars' width follows the scale: make room for it, with
+		// or without layout.
+		BRect innerFrame = _InnerFrame();
+		if (fTarget != NULL) {
+			fTarget->MoveTo(innerFrame.left, innerFrame.top);
+			fTarget->ResizeTo(innerFrame.Width(), innerFrame.Height());
+		}
+		_AlignScrollBars(fHorizontalScrollBar != NULL,
+			fVerticalScrollBar != NULL, innerFrame);
+	}
+
 	BView::MessageReceived(message);
 }
 
