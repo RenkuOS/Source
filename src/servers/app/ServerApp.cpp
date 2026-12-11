@@ -729,6 +729,13 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			fLink.StartMessage(error);
 			fLink.Flush();
 
+			if (error == B_OK) {
+				// Applications that size things after the window tab or
+				// borders measure them again.
+				BMessage update(B_CONTROL_LOOK_UPDATED);
+				update.AddBool("be:decorator", true);
+				fDesktop->SendMessageToAllClients(&update);
+			}
 			break;
 		}
 
