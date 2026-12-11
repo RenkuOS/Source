@@ -160,6 +160,9 @@ FontView::MessageReceived(BMessage* message)
 			break;
 
 		case B_FONTS_UPDATED:
+			// the scale may have been changed elsewhere
+			fScaleSlider->SetValue((int32)roundf(ui_scale() * 100 / kScaleStep));
+			_UpdateScaleLabel();
 			// the labels' width follows the scale
 			_UpdateLabelColumn();
 			break;
