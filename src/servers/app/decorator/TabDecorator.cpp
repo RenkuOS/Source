@@ -235,8 +235,7 @@ TabDecorator::_DoLayout()
 
 	bool hasTab = false;
 
-	// TODO: Put this computation somewhere more central!
-	const float scaleFactor = max_c(fDrawState.Font().Size() / 12.0f, 1.0f);
+	const float scaleFactor = gUIScale;
 
 	switch ((int)fTopTab->look) {
 		case B_MODAL_WINDOW_LOOK:
