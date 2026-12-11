@@ -51,6 +51,21 @@ ShowImageStatusView::AttachedToWindow()
 
 
 void
+ShowImageStatusView::MessageReceived(BMessage* message)
+{
+	if (message->what == B_FONTS_UPDATED) {
+		// the font is sized to fit the scroll bar next to it
+		SetFont(be_plain_font);
+		BPrivate::AdoptScrollBarFontSize(this);
+		ResizeToPreferred();
+		Invalidate();
+	}
+
+	BView::MessageReceived(message);
+}
+
+
+void
 ShowImageStatusView::GetPreferredSize(float* _width, float* _height)
 {
 	_ValidatePreferredSize();
