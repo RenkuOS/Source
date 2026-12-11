@@ -426,6 +426,15 @@ AVCodecEncoder::_Setup()
 		fCodecContext->height = fInputFormat.u.raw_video.display.line_count;
 		fCodecContext->gop_size = 12;
 
+		// Let the encoders that can (MPEG-1/2/4, MJPEG, DV) split each frame
+		// into slices encoded on all CPUs; FFmpeg's default is one thread.
+		// Not frame threading: it holds frames back, and video encoders are
+		// not drained at the end of the stream.
+		system_info info;
+		get_system_info(&info);
+		fCodecContext->thread_count = info.cpu_count;
+		fCodecContext->thread_type = FF_THREAD_SLICE;
+
 		// TODO: Fix pixel format or setup conversion method...
 		if (fCodec->pix_fmts != NULL) {
 			for (int i = 0; fCodec->pix_fmts[i] != AV_PIX_FMT_NONE; i++) {
