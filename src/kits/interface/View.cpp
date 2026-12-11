@@ -6675,6 +6675,11 @@ BView::_ResizeBy(int32 deltaWidth, int32 deltaHeight)
 
 	// layout the children
 	if ((fFlags & B_SUPPORTS_LAYOUT) != 0) {
+		// The app_server has already moved the children by their resizing
+		// modes; follow it, or a layout placing a child where it was before
+		// would see nothing to change, and leave it where the server put it.
+		for (BView* child = fFirstChild; child; child = child->fNextSibling)
+			child->_ParentResizedBy(deltaWidth, deltaHeight);
 		Relayout();
 	} else {
 		for (BView* child = fFirstChild; child; child = child->fNextSibling)
