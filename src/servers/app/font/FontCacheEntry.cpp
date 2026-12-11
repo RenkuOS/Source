@@ -399,7 +399,9 @@ FontCacheEntry::GenerateSignature(char* signature, size_t signatureSize,
 	bool hinting = font.Hinting();
 	uint8 averageWeight = gSubpixelAverageWeight;
 
-	snprintf(signature, signatureSize, "%" B_PRId32 ",%p,%u,%d,%d,%.1f,%d,%d",
+	// The whole size: sizes that round alike can still differ in the
+	// pixel size and the advances the engine takes from them.
+	snprintf(signature, signatureSize, "%" B_PRId32 ",%p,%u,%d,%d,%.9g,%d,%d",
 		font.GetFamilyAndStyle(), font.Manager(), charMap,
 		font.Face(), int(renderingType), font.Size(), hinting, averageWeight);
 }
