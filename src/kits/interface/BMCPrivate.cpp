@@ -269,12 +269,13 @@ _BMCMenuBar_::MessageReceived(BMessage* message)
 	switch (message->what) {
 		case B_FONTS_UPDATED:
 		{
-			// the side margins follow the scale
-			float top, bottom;
-			GetItemMargins(NULL, &top, NULL, &bottom);
+			// the margins follow the font and the scale, set as by
+			// BMenuBar::_InitData() and _Init()
+			float topBottom = be_plain_font->Size() / 6.0f;
 			float spacing = be_control_look->DefaultLabelSpacing();
-			SetItemMargins(spacing, top, spacing
-				+ (fShowPopUpMarker ? pop_up_indicator_width() : 0), bottom);
+			SetItemMargins(spacing, topBottom + 1, spacing
+				+ (fShowPopUpMarker ? pop_up_indicator_width() : 0),
+				topBottom - 1);
 			BMenuBar::MessageReceived(message);
 			break;
 		}
