@@ -29,6 +29,8 @@
 
 #include <binary_compatibility/Interface.h>
 
+#include "TextInput.h"
+
 
 //! A size in pixels at 100%, at the user interface scale.
 static inline float
@@ -1732,18 +1734,30 @@ BSlider::_ValidateMinSize()
 		if (labelWidth > width)
 			width = labelWidth;
 
-		if (width < 32.0f)
-			width = 32.0f;
+		width = std::max(width, scaled(32.0f));
 
 		if (MinLimitLabel() || MaxLimitLabel())
 			rows++;
 
 		height += rows * (ceilf(fontHeight.ascent)
 			+ ceilf(fontHeight.descent) + scaled(4.0));
+
+		const float scale = ui_scale();
+		if (scale != 1.0f) {
+			// at least the height at 100%, scaled
+			BFont font;
+			GetFont(&font);
+			font.SetSize(font.Size() / scale);
+			font_height fontHeight100;
+			font.GetHeight(&fontHeight100);
+			height = std::max(height, scale_layout_size(12.0f + fBarThickness
+				+ rows * (ceilf(fontHeight100.ascent)
+					+ ceilf(fontHeight100.descent) + 4.0f)));
+		}
 	} else {
 		// B_VERTICAL
-		width = scaled(12.0f + fBarThickness);
-		height = 32.0f;
+		width = scale_layout_size(12.0f + fBarThickness);
+		height = scaled(32.0f);
 
 		float lineHeightNoLeading = ceilf(fontHeight.ascent)
 			+ ceilf(fontHeight.descent);
