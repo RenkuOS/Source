@@ -111,13 +111,25 @@ BCheckBox::Draw(BRect updateRect)
 	if (fOutlined)
 		flags |= BControlLook::B_CLICKED;
 
-	BRect checkBoxRect(_CheckBoxFrame());
+	font_height fontHeight;
+	GetFontHeight(&fontHeight);
+
+	BRect checkBoxRect(_CheckBoxFrame(fontHeight));
 	BRect rect(checkBoxRect);
 	be_control_look->DrawCheckBox(this, rect, updateRect, base, flags);
 
 	BRect labelRect(Bounds());
 	labelRect.left = checkBoxRect.right + 1
 		+ be_control_look->DefaultLabelSpacing();
+	if (ui_scale() != 1.0f && Label() != NULL
+		&& IconBitmap(B_INACTIVE_ICON_BITMAP) == NULL) {
+		// Centre the label as without the pixels that make the height
+		// exactly scaled, so that it stays level with the box.
+		labelRect.bottom -= std::max(0.0f, _ValidatePreferredSize().height
+			- std::max(checkBoxRect.bottom + checkBoxRect.top,
+				ceilf(6.0f * ui_scale() + fontHeight.ascent
+					+ fontHeight.descent)));
+	}
 
 	const BBitmap* icon = IconBitmap(
 		B_INACTIVE_ICON_BITMAP | (IsEnabled() ? 0 : B_DISABLED_ICON_BITMAP));
