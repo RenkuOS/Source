@@ -240,8 +240,12 @@ BackgroundsView::BackgroundsView()
 
 	fPreviewBox = previewBox;
 	fRightBox = rightbox;
-	fPreviewStrut = BSpaceLayoutItem::CreateVerticalStrut(
-		_PreviewStrutHeight());
+	const float strutHeight = _PreviewStrutHeight();
+	fPreviewStrut = BSpaceLayoutItem::CreateVerticalStrut(strutHeight);
+	// the exact pixels, without the pixel a strut adds scaled
+	fPreviewStrut->SetExplicitMinSize(BSize(B_SIZE_UNSET, strutHeight));
+	fPreviewStrut->SetExplicitMaxSize(BSize(B_SIZE_UNSET, strutHeight));
+	fPreviewStrut->SetExplicitPreferredSize(BSize(B_SIZE_UNSET, strutHeight));
 
 	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
 		.SetInsets(B_USE_WINDOW_SPACING)
