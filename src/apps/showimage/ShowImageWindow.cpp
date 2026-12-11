@@ -1782,10 +1782,13 @@ ShowImageWindow::QuitRequested()
 
 	ShowImageSettings* settings = my_app->Settings();
 	if (settings->Lock()) {
-		if (fFullScreen)
-			settings->SetRect("WindowFrame", fWindowFrame);
-		else
-			settings->SetRect("WindowFrame", Frame());
+		// the size at 100%, the position on screen
+		BRect frame = fFullScreen ? fWindowFrame : Frame();
+		const float scaling = ui_scale();
+		frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+		frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+		settings->SetRect("WindowFrame", frame);
+		settings->SetBool("WindowSizeAt100%", true);
 		settings->Unlock();
 	}
 
