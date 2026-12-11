@@ -136,7 +136,10 @@ BackgroundsView::BackgroundsView()
 					.End()
 				.AddGlue()
 				.End()
-			.AddStrut(be_control_look->DefaultItemSpacing() * 2)
+			// two struts: a layout scaled with the user interface scale
+			// then keeps the spacing one made at that scale has
+			.AddStrut(B_USE_ITEM_SPACING)
+			.AddStrut(B_USE_ITEM_SPACING)
 			.AddGroup(B_HORIZONTAL)
 				.Add(fXPlacementText)
 				.Add(fYPlacementText)
@@ -1347,76 +1350,81 @@ FramePart::Draw(BRect rect)
 	SetDrawingMode(B_OP_COPY);
 	SetHighColor(Parent()->ViewColor());
 
+	// the bounds in the pixels of the 100% frame, which is drawn larger
+	float scale = ui_scale();
+	BRect extent(0, 0, (Bounds().Width() + 1) / scale - 1,
+		(Bounds().Height() + 1) / scale - 1);
+
 	if (fIsDesktop) {
 		switch (fFramePart) {
 			case FRAME_TOP_LEFT:
 				FillRect(rect);
 				SetHighColor(160, 160, 160);
-				FillRoundRect(BRect(0, 0, 8, 8), 3, 3);
+				_FillRoundRect(BRect(0, 0, 8, 8), 3);
 				SetHighColor(96, 96, 96);
-				StrokeRoundRect(BRect(0, 0, 8, 8), 3, 3);
+				_StrokeRoundRect(BRect(0, 0, 8, 8), 3);
 				break;
 
 			case FRAME_TOP:
 				SetHighColor(160, 160, 160);
-				FillRect(BRect(0, 1, rect.right, 3));
+				_Fill(BRect(0, 1, extent.right, 3));
 				SetHighColor(96, 96, 96);
-				StrokeLine(BPoint(0, 0), BPoint(rect.right, 0));
+				_Line(BPoint(0, 0), BPoint(extent.right, 0));
 				SetHighColor(0, 0, 0);
-				StrokeLine(BPoint(0, 4), BPoint(rect.right, 4));
+				_Line(BPoint(0, 4), BPoint(extent.right, 4));
 				break;
 
 			case FRAME_TOP_RIGHT:
 				FillRect(rect);
 				SetHighColor(160, 160, 160);
-				FillRoundRect(BRect(-4, 0, 4, 8), 3, 3);
+				_FillRoundRect(BRect(-4, 0, 4, 8), 3);
 				SetHighColor(96, 96, 96);
-				StrokeRoundRect(BRect(-4, 0, 4, 8), 3, 3);
+				_StrokeRoundRect(BRect(-4, 0, 4, 8), 3);
 				break;
 
 			case FRAME_LEFT_SIDE:
 				SetHighColor(160, 160, 160);
-				FillRect(BRect(1, 0, 3, rect.bottom));
+				_Fill(BRect(1, 0, 3, extent.bottom));
 				SetHighColor(96, 96, 96);
-				StrokeLine(BPoint(0, 0), BPoint(0, rect.bottom));
+				_Line(BPoint(0, 0), BPoint(0, extent.bottom));
 				SetHighColor(0, 0, 0);
-				StrokeLine(BPoint(4, 0), BPoint(4, rect.bottom));
+				_Line(BPoint(4, 0), BPoint(4, extent.bottom));
 				break;
 
 			case FRAME_RIGHT_SIDE:
 				SetHighColor(160, 160, 160);
-				FillRect(BRect(1, 0, 3, rect.bottom));
+				_Fill(BRect(1, 0, 3, extent.bottom));
 				SetHighColor(0, 0, 0);
-				StrokeLine(BPoint(0, 0), BPoint(0, rect.bottom));
+				_Line(BPoint(0, 0), BPoint(0, extent.bottom));
 				SetHighColor(96, 96, 96);
-				StrokeLine(BPoint(4, 0), BPoint(4, rect.bottom));
+				_Line(BPoint(4, 0), BPoint(4, extent.bottom));
 				break;
 
 			case FRAME_BOTTOM_LEFT:
 				FillRect(rect);
 				SetHighColor(160, 160, 160);
-				FillRoundRect(BRect(0, -4, 8, 4), 3, 3);
+				_FillRoundRect(BRect(0, -4, 8, 4), 3);
 				SetHighColor(96, 96, 96);
-				StrokeRoundRect(BRect(0, -4, 8, 4), 3, 3);
+				_StrokeRoundRect(BRect(0, -4, 8, 4), 3);
 				break;
 
 			case FRAME_BOTTOM:
 				SetHighColor(160, 160, 160);
-				FillRect(BRect(0, 1, rect.right, 3));
+				_Fill(BRect(0, 1, extent.right, 3));
 				SetHighColor(0, 0, 0);
-				StrokeLine(BPoint(0, 0), BPoint(rect.right, 0));
+				_Line(BPoint(0, 0), BPoint(extent.right, 0));
 				SetHighColor(96, 96, 96);
-				StrokeLine(BPoint(0, 4), BPoint(rect.right, 4));
+				_Line(BPoint(0, 4), BPoint(extent.right, 4));
 				SetHighColor(228, 0, 0);
-				StrokeLine(BPoint(5, 2), BPoint(7, 2));
+				_Line(BPoint(5, 2), BPoint(7, 2));
 				break;
 
 			case FRAME_BOTTOM_RIGHT:
 				FillRect(rect);
 				SetHighColor(160, 160, 160);
-				FillRoundRect(BRect(-4, -4, 4, 4), 3, 3);
+				_FillRoundRect(BRect(-4, -4, 4, 4), 3);
 				SetHighColor(96, 96, 96);
-				StrokeRoundRect(BRect(-4, -4, 4, 4), 3, 3);
+				_StrokeRoundRect(BRect(-4, -4, 4, 4), 3);
 				break;
 
 			default:
@@ -1426,97 +1434,97 @@ FramePart::Draw(BRect rect)
 		switch (fFramePart) {
 			case FRAME_TOP_LEFT:
 				SetHighColor(152, 152, 152);
-				StrokeLine(BPoint(0, 0), BPoint(0, 12));
-				StrokeLine(BPoint(0, 0), BPoint(4, 0));
-				StrokeLine(BPoint(3, 12), BPoint(3, 12));
+				_Line(BPoint(0, 0), BPoint(0, 12));
+				_Line(BPoint(0, 0), BPoint(4, 0));
+				_Line(BPoint(3, 12), BPoint(3, 12));
 				SetHighColor(255, 203, 0);
-				FillRect(BRect(1, 1, 3, 9));
+				_Fill(BRect(1, 1, 3, 9));
 				SetHighColor(240, 240, 240);
-				StrokeLine(BPoint(1, 12), BPoint(1, 10));
-				StrokeLine(BPoint(2, 10), BPoint(3, 10));
+				_Line(BPoint(1, 12), BPoint(1, 10));
+				_Line(BPoint(2, 10), BPoint(3, 10));
 				SetHighColor(200, 200, 200);
-				StrokeLine(BPoint(2, 12), BPoint(2, 11));
-				StrokeLine(BPoint(3, 11), BPoint(3, 11));
+				_Line(BPoint(2, 12), BPoint(2, 11));
+				_Line(BPoint(3, 11), BPoint(3, 11));
 				break;
 
 			case FRAME_TOP:
-				FillRect(BRect(54, 0, rect.right, 8));
+				_Fill(BRect(54, 0, extent.right, 8));
 				SetHighColor(255, 203, 0);
-				FillRect(BRect(0, 1, 52, 9));
+				_Fill(BRect(0, 1, 52, 9));
 				SetHighColor(152, 152, 152);
-				StrokeLine(BPoint(0, 0), BPoint(53, 0));
-				StrokeLine(BPoint(53, 1), BPoint(53, 9));
-				StrokeLine(BPoint(54, 9), BPoint(rect.right, 9));
+				_Line(BPoint(0, 0), BPoint(53, 0));
+				_Line(BPoint(53, 1), BPoint(53, 9));
+				_Line(BPoint(54, 9), BPoint(extent.right, 9));
 				SetHighColor(240, 240, 240);
-				StrokeLine(BPoint(0, 10), BPoint(rect.right, 10));
+				_Line(BPoint(0, 10), BPoint(extent.right, 10));
 				SetHighColor(200, 200, 200);
-				StrokeLine(BPoint(0, 11), BPoint(rect.right, 11));
+				_Line(BPoint(0, 11), BPoint(extent.right, 11));
 				SetHighColor(152, 152, 152);
-				StrokeLine(BPoint(0, 12), BPoint(rect.right, 12));
+				_Line(BPoint(0, 12), BPoint(extent.right, 12));
 				break;
 
 			case FRAME_TOP_RIGHT:
-				FillRect(BRect(0, 0, 3, 8));
+				_Fill(BRect(0, 0, 3, 8));
 				SetHighColor(152, 152, 152);
-				StrokeLine(BPoint(0, 12), BPoint(0, 12));
-				StrokeLine(BPoint(0, 9), BPoint(3, 9));
-				StrokeLine(BPoint(3, 12), BPoint(3, 9));
+				_Line(BPoint(0, 12), BPoint(0, 12));
+				_Line(BPoint(0, 9), BPoint(3, 9));
+				_Line(BPoint(3, 12), BPoint(3, 9));
 				SetHighColor(240, 240, 240);
-				StrokeLine(BPoint(0, 10), BPoint(2, 10));
-				StrokeLine(BPoint(1, 12), BPoint(1, 12));
+				_Line(BPoint(0, 10), BPoint(2, 10));
+				_Line(BPoint(1, 12), BPoint(1, 12));
 				SetHighColor(200, 200, 200);
-				StrokeLine(BPoint(2, 12), BPoint(2, 12));
-				StrokeLine(BPoint(0, 11), BPoint(2, 11));
+				_Line(BPoint(2, 12), BPoint(2, 12));
+				_Line(BPoint(0, 11), BPoint(2, 11));
 				break;
 
 			case FRAME_LEFT_SIDE:
 			case FRAME_RIGHT_SIDE:
 				SetHighColor(152, 152, 152);
-				StrokeLine(BPoint(0, 0), BPoint(0, rect.bottom));
+				_Line(BPoint(0, 0), BPoint(0, extent.bottom));
 				SetHighColor(240, 240, 240);
-				StrokeLine(BPoint(1, 0), BPoint(1, rect.bottom));
+				_Line(BPoint(1, 0), BPoint(1, extent.bottom));
 				SetHighColor(200, 200, 200);
-				StrokeLine(BPoint(2, 0), BPoint(2, rect.bottom));
+				_Line(BPoint(2, 0), BPoint(2, extent.bottom));
 				SetHighColor(152, 152, 152);
-				StrokeLine(BPoint(3, 0), BPoint(3, rect.bottom));
+				_Line(BPoint(3, 0), BPoint(3, extent.bottom));
 				break;
 
 			case FRAME_BOTTOM_LEFT:
 				SetHighColor(152, 152, 152);
-				StrokeLine(BPoint(0, 0), BPoint(0, 3));
-				StrokeLine(BPoint(0, 3), BPoint(3, 3));
-				StrokeLine(BPoint(3, 0), BPoint(3, 0));
+				_Line(BPoint(0, 0), BPoint(0, 3));
+				_Line(BPoint(0, 3), BPoint(3, 3));
+				_Line(BPoint(3, 0), BPoint(3, 0));
 				SetHighColor(240, 240, 240);
-				StrokeLine(BPoint(1, 0), BPoint(1, 2));
-				StrokeLine(BPoint(3, 1), BPoint(3, 1));
+				_Line(BPoint(1, 0), BPoint(1, 2));
+				_Line(BPoint(3, 1), BPoint(3, 1));
 				SetHighColor(200, 200, 200);
-				StrokeLine(BPoint(2, 0), BPoint(2, 2));
-				StrokeLine(BPoint(3, 2), BPoint(3, 2));
+				_Line(BPoint(2, 0), BPoint(2, 2));
+				_Line(BPoint(3, 2), BPoint(3, 2));
 				break;
 
 			case FRAME_BOTTOM:
 				SetHighColor(152, 152, 152);
-				StrokeLine(BPoint(0, 0), BPoint(rect.right, 0));
+				_Line(BPoint(0, 0), BPoint(extent.right, 0));
 				SetHighColor(240, 240, 240);
-				StrokeLine(BPoint(0, 1), BPoint(rect.right, 1));
+				_Line(BPoint(0, 1), BPoint(extent.right, 1));
 				SetHighColor(200, 200, 200);
-				StrokeLine(BPoint(0, 2), BPoint(rect.right, 2));
+				_Line(BPoint(0, 2), BPoint(extent.right, 2));
 				SetHighColor(152, 152, 152);
-				StrokeLine(BPoint(0, 3), BPoint(rect.right, 3));
+				_Line(BPoint(0, 3), BPoint(extent.right, 3));
 				break;
 
 			case FRAME_BOTTOM_RIGHT:
 				SetHighColor(152, 152, 152);
-				StrokeLine(BPoint(0, 0), BPoint(0, 0));
+				_Line(BPoint(0, 0), BPoint(0, 0));
 				SetHighColor(240, 240, 240);
-				StrokeLine(BPoint(1, 0), BPoint(1, 1));
-				StrokeLine(BPoint(0, 1), BPoint(0, 1));
+				_Line(BPoint(1, 0), BPoint(1, 1));
+				_Line(BPoint(0, 1), BPoint(0, 1));
 				SetHighColor(200, 200, 200);
-				StrokeLine(BPoint(2, 0), BPoint(2, 2));
-				StrokeLine(BPoint(0, 2), BPoint(1, 2));
+				_Line(BPoint(2, 0), BPoint(2, 2));
+				_Line(BPoint(0, 2), BPoint(1, 2));
 				SetHighColor(152, 152, 152);
-				StrokeLine(BPoint(3, 0), BPoint(3, 3));
-				StrokeLine(BPoint(0, 3), BPoint(2, 3));
+				_Line(BPoint(3, 0), BPoint(3, 3));
+				_Line(BPoint(0, 3), BPoint(2, 3));
 				break;
 
 			default:
@@ -1525,6 +1533,18 @@ FramePart::Draw(BRect rect)
 	}
 
 	SetHighColor(color);
+}
+
+
+void
+FramePart::MessageReceived(BMessage* message)
+{
+	if (message->what == B_FONTS_UPDATED) {
+		_SetSizeAndAlignment();
+		Invalidate();
+	}
+
+	BView::MessageReceived(message);
 }
 
 
@@ -1538,49 +1558,121 @@ FramePart::SetDesktop(bool isDesktop)
 }
 
 
+/*!	Returns the size of a part of the frame that is \a size wide at 100%,
+	as BSize counts it: one less than the pixels.
+*/
+float
+FramePart::_Scaled(float size) const
+{
+	return roundf((size + 1) * ui_scale()) - 1;
+}
+
+
+//!	Returns the pixels \a rect of the 100% frame covers at the scale.
+BRect
+FramePart::_Scaled(BRect rect) const
+{
+	float scale = ui_scale();
+	return BRect(roundf(rect.left * scale), roundf(rect.top * scale),
+		roundf((rect.right + 1) * scale) - 1,
+		roundf((rect.bottom + 1) * scale) - 1);
+}
+
+
+void
+FramePart::_Line(BPoint start, BPoint end)
+{
+	if (ui_scale() == 1.0f) {
+		StrokeLine(start, end);
+		return;
+	}
+
+	// the lines are all horizontal or vertical
+	FillRect(_Scaled(BRect(std::min(start.x, end.x), std::min(start.y, end.y),
+		std::max(start.x, end.x), std::max(start.y, end.y))));
+}
+
+
+void
+FramePart::_Fill(BRect rect)
+{
+	FillRect(ui_scale() == 1.0f ? rect : _Scaled(rect));
+}
+
+
+void
+FramePart::_FillRoundRect(BRect rect, float radius)
+{
+	float scale = ui_scale();
+	if (scale == 1.0f)
+		FillRoundRect(rect, radius, radius);
+	else
+		FillRoundRect(_Scaled(rect), radius * scale, radius * scale);
+}
+
+
+void
+FramePart::_StrokeRoundRect(BRect rect, float radius)
+{
+	float scale = ui_scale();
+	if (scale == 1.0f) {
+		StrokeRoundRect(rect, radius, radius);
+		return;
+	}
+
+	float penSize = std::max(1.0f, roundf(scale));
+	float oldPenSize = PenSize();
+	SetPenSize(penSize);
+	BRect scaled = _Scaled(rect);
+	scaled.InsetBy((penSize - 1) / 2, (penSize - 1) / 2);
+	StrokeRoundRect(scaled, radius * scale, radius * scale);
+	SetPenSize(oldPenSize);
+}
+
+
 void
 FramePart::_SetSizeAndAlignment()
 {
 	if (fIsDesktop) {
 		switch (fFramePart) {
 			case FRAME_TOP_LEFT:
-				SetExplicitMinSize(BSize(4, 4));
-				SetExplicitMaxSize(BSize(4, 4));
+				SetExplicitMinSize(BSize(_Scaled(4), _Scaled(4)));
+				SetExplicitMaxSize(BSize(_Scaled(4), _Scaled(4)));
 				break;
 
 			case FRAME_TOP:
-				SetExplicitMinSize(BSize(1, 4));
-				SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, 4));
+				SetExplicitMinSize(BSize(1, _Scaled(4)));
+				SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, _Scaled(4)));
 				break;
 
 			case FRAME_TOP_RIGHT:
-				SetExplicitMinSize(BSize(4, 4));
-				SetExplicitMaxSize(BSize(4, 4));
+				SetExplicitMinSize(BSize(_Scaled(4), _Scaled(4)));
+				SetExplicitMaxSize(BSize(_Scaled(4), _Scaled(4)));
 				break;
 
 			case FRAME_LEFT_SIDE:
-				SetExplicitMinSize(BSize(4, 1));
-				SetExplicitMaxSize(BSize(4, B_SIZE_UNLIMITED));
+				SetExplicitMinSize(BSize(_Scaled(4), 1));
+				SetExplicitMaxSize(BSize(_Scaled(4), B_SIZE_UNLIMITED));
 				break;
 
 			case FRAME_RIGHT_SIDE:
-				SetExplicitMinSize(BSize(4, 1));
-				SetExplicitMaxSize(BSize(4, B_SIZE_UNLIMITED));
+				SetExplicitMinSize(BSize(_Scaled(4), 1));
+				SetExplicitMaxSize(BSize(_Scaled(4), B_SIZE_UNLIMITED));
 				break;
 
 			case FRAME_BOTTOM_LEFT:
-				SetExplicitMinSize(BSize(4, 4));
-				SetExplicitMaxSize(BSize(4, 4));
+				SetExplicitMinSize(BSize(_Scaled(4), _Scaled(4)));
+				SetExplicitMaxSize(BSize(_Scaled(4), _Scaled(4)));
 				break;
 
 			case FRAME_BOTTOM:
-				SetExplicitMinSize(BSize(1, 4));
-				SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, 4));
+				SetExplicitMinSize(BSize(1, _Scaled(4)));
+				SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, _Scaled(4)));
 				break;
 
 			case FRAME_BOTTOM_RIGHT:
-				SetExplicitMaxSize(BSize(4, 4));
-				SetExplicitMinSize(BSize(4, 4));
+				SetExplicitMaxSize(BSize(_Scaled(4), _Scaled(4)));
+				SetExplicitMinSize(BSize(_Scaled(4), _Scaled(4)));
 				break;
 
 			default:
@@ -1589,43 +1681,43 @@ FramePart::_SetSizeAndAlignment()
 	} else {
 		switch (fFramePart) {
 			case FRAME_TOP_LEFT:
-				SetExplicitMinSize(BSize(3, 12));
-				SetExplicitMaxSize(BSize(3, 12));
+				SetExplicitMinSize(BSize(_Scaled(3), _Scaled(12)));
+				SetExplicitMaxSize(BSize(_Scaled(3), _Scaled(12)));
 				break;
 
 			case FRAME_TOP:
-				SetExplicitMinSize(BSize(1, 12));
-				SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, 12));
+				SetExplicitMinSize(BSize(1, _Scaled(12)));
+				SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, _Scaled(12)));
 				break;
 
 			case FRAME_TOP_RIGHT:
-				SetExplicitMinSize(BSize(3, 12));
-				SetExplicitMaxSize(BSize(3, 12));
+				SetExplicitMinSize(BSize(_Scaled(3), _Scaled(12)));
+				SetExplicitMaxSize(BSize(_Scaled(3), _Scaled(12)));
 				break;
 
 			case FRAME_LEFT_SIDE:
-				SetExplicitMinSize(BSize(3, 1));
-				SetExplicitMaxSize(BSize(3, B_SIZE_UNLIMITED));
+				SetExplicitMinSize(BSize(_Scaled(3), 1));
+				SetExplicitMaxSize(BSize(_Scaled(3), B_SIZE_UNLIMITED));
 				break;
 
 			case FRAME_RIGHT_SIDE:
-				SetExplicitMinSize(BSize(3, 1));
-				SetExplicitMaxSize(BSize(3, B_SIZE_UNLIMITED));
+				SetExplicitMinSize(BSize(_Scaled(3), 1));
+				SetExplicitMaxSize(BSize(_Scaled(3), B_SIZE_UNLIMITED));
 				break;
 
 			case FRAME_BOTTOM_LEFT:
-				SetExplicitMinSize(BSize(3, 3));
-				SetExplicitMaxSize(BSize(3, 3));
+				SetExplicitMinSize(BSize(_Scaled(3), _Scaled(3)));
+				SetExplicitMaxSize(BSize(_Scaled(3), _Scaled(3)));
 				break;
 
 			case FRAME_BOTTOM:
-				SetExplicitMinSize(BSize(1, 3));
-				SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, 3));
+				SetExplicitMinSize(BSize(1, _Scaled(3)));
+				SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, _Scaled(3)));
 				break;
 
 			case FRAME_BOTTOM_RIGHT:
-				SetExplicitMaxSize(BSize(3, 3));
-				SetExplicitMinSize(BSize(3, 3));
+				SetExplicitMaxSize(BSize(_Scaled(3), _Scaled(3)));
+				SetExplicitMinSize(BSize(_Scaled(3), _Scaled(3)));
 				break;
 
 			default:
