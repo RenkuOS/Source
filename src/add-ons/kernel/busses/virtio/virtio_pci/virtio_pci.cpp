@@ -136,6 +136,15 @@ legacy_write_32(virtio_pci_sim_info* bus, addr_t address, uint32 value)
 }
 
 
+static void
+modern_write_64(addr_t address, uint64 value)
+{
+	volatile uint32* reg = (volatile uint32*)address;
+	reg[0] = (uint32)value;
+	reg[1] = (uint32)(value >> 32);
+}
+
+
 static status_t
 virtio_pci_find_capability(virtio_pci_sim_info* bus, uint8 cfgType,
 	void* buffer, size_t size)
@@ -318,16 +327,16 @@ write_guest_features(void* cookie, uint64 features)
 	virtio_pci_sim_info* bus = (virtio_pci_sim_info*)cookie;
 	if (bus->virtio1) {
 		volatile uint32 *select = (uint32*)(bus->commonCfgAddr
-			+ offsetof(struct virtio_pci_common_cfg, device_feature_select));
+			+ offsetof(struct virtio_pci_common_cfg, driver_feature_select));
 		volatile uint32 *feature = (uint32*)(bus->commonCfgAddr
-			+ offsetof(struct virtio_pci_common_cfg, device_feature));
+			+ offsetof(struct virtio_pci_common_cfg, driver_feature));
 		*select = 0;
-		*feature = features & 0xffffffff;
+		*feature = (uint32)features;
 		*select = 1;
-		*feature = (features >> 32) ;
+		*feature = (uint32)(features >> 32);
 	} else {
 		legacy_write_32(bus, bus->base_addr
-			+ VIRTIO_PCI_GUEST_FEATURES, features);
+			+ VIRTIO_PCI_GUEST_FEATURES, (uint32)features);
 	}
 	return B_OK;
 }
@@ -499,15 +508,12 @@ setup_queue(void* cookie, uint16 queue, phys_addr_t phy, phys_addr_t phyAvail,
 			+ offsetof(struct virtio_pci_common_cfg, queue_select));
 		*queueSelect = queue;
 
-		volatile uint64* queueDesc = (volatile uint64*)(bus->commonCfgAddr
-			+ offsetof(struct virtio_pci_common_cfg, queue_desc));
-		*queueDesc = phy;
-		volatile uint64* queueAvail = (volatile uint64*)(bus->commonCfgAddr
-			+ offsetof(struct virtio_pci_common_cfg, queue_avail));
-		*queueAvail = phyAvail;
-		volatile uint64* queueUsed = (volatile uint64*)(bus->commonCfgAddr
-			+ offsetof(struct virtio_pci_common_cfg, queue_used));
-		*queueUsed = phyUsed;
+		modern_write_64(bus->commonCfgAddr
+			+ offsetof(struct virtio_pci_common_cfg, queue_desc), phy);
+		modern_write_64(bus->commonCfgAddr
+			+ offsetof(struct virtio_pci_common_cfg, queue_avail), phyAvail);
+		modern_write_64(bus->commonCfgAddr
+			+ offsetof(struct virtio_pci_common_cfg, queue_used), phyUsed);
 		volatile uint16* queueEnable = (volatile uint16*)(bus->commonCfgAddr
 			+ offsetof(struct virtio_pci_common_cfg, queue_enable));
 		*queueEnable = 1;
