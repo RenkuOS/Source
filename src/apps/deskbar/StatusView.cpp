@@ -1443,9 +1443,12 @@ TDragRegion::GetPreferredSize(float* width, float* height)
 	else
 		*width += 6;
 
-	if (fBarView->Vertical() && !fBarView->MiniState())
-		*height += 3; // add a pixel for an extra border on top
-	else
+	if (fBarView->Vertical()) {
+		// add a pixel for an extra border on top, not in mini mode; these
+		// are pixels at 100%, scaled, as is the tray's offset in PlaceTray()
+		const float borders = fBarView->MiniState() ? 2 : 3;
+		*height += std::max(borders, roundf(borders * ui_scale()));
+	} else
 		*height += 2; // all other modes have a 1px border on top and bottom
 }
 

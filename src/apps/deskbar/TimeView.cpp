@@ -193,8 +193,10 @@ TTimeView::GetPreferredSize(float* width, float* height)
 	// set the height based on the font size
 	font_height fontHeight;
 	GetFontHeight(&fontHeight);
-	fHeight = fontHeight.ascent + fontHeight.descent - 2;
-		// reduce height by 2px so that clock doesn't draw on top of border
+	fHeight = fontHeight.ascent + fontHeight.descent
+		- std::max(2.0f, roundf(2 * ui_scale()));
+		// reduce height by 2px (at 100%, scaled) so that clock doesn't draw
+		// on top of border
 
 	if (Vertical()) {
 		float appWidth = static_cast<TBarApp*>(be_app)->Settings()->width;
