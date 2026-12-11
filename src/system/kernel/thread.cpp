@@ -3144,8 +3144,12 @@ user_unblock_thread(thread_id threadID, status_t status)
 	BReference<Thread> threadReference(thread, true);
 	ThreadLocker threadLocker(thread, true);
 
-	if (thread->user_thread == NULL)
+	// The thread's user_thread is only accessible in its own team's address
+	// space, so only threads of the caller's team can be unblocked.
+	if (thread->user_thread == NULL
+		|| thread->team != thread_get_current_thread()->team) {
 		return B_NOT_ALLOWED;
+	}
 
 	InterruptsSpinLocker locker(thread->scheduler_lock);
 
