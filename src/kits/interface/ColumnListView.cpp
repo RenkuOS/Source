@@ -305,6 +305,7 @@ public:
 			list_view_type		SelectionMode() const;
 			void				SetMouseTrackingEnabled(bool);
 			void				FixScrollBar(bool scrollToFit);
+			void				ScaleRows(float ratio);
 			void				SetEditMode(bool state)
 									{ fEditMode = state; }
 
@@ -701,6 +702,19 @@ BRow::ValidateField(const BField* field, int32 logicalFieldIndex) const
 			debugger(dbmessage.String());
 		}
 	}
+}
+
+
+/*!	A column width changed by a ratio of the user interface scale. What is
+	within float precision of a whole pixel is that pixel, so that widths
+	don't drift over many changes.
+*/
+static float
+scaled_width(float width, float ratio)
+{
+	width *= ratio;
+	float rounded = roundf(width);
+	return fabsf(width - rounded) < 0.01f ? rounded : width;
 }
 
 
@@ -1836,6 +1850,25 @@ BColumnListView::MessageReceived(BMessage* message)
 	} else if (message->what == B_COLORS_UPDATED) {
 		// Todo: Is it worthwhile to optimize this?
 		_UpdateColors();
+	} else if (message->what == B_FONTS_UPDATED) {
+		// The title's height and the scroll bars' width follow the font;
+		// without layout, nothing else places them again.
+		if ((Flags() & B_SUPPORTS_LAYOUT) == 0)
+			_LayoutChildren();
+
+		// With the user interface scale, the columns keep their widths in
+		// scaled units, as the window does. They aren't rounded, so that
+		// they come back exactly.
+		float ratio;
+		if (message->FindFloat("be:ui scale ratio", &ratio) == B_OK) {
+			for (int32 i = 0; BColumn* column = ColumnAt(i); i++) {
+				column->fWidth = scaled_width(column->fWidth, ratio);
+				column->fMinWidth = scaled_width(column->fMinWidth, ratio);
+				column->fMaxWidth = scaled_width(column->fMaxWidth, ratio);
+			}
+			fTitleView->Invalidate();
+			fOutlineView->ScaleRows(ratio);
+		}
 	}
 
 	BView::MessageReceived(message);
@@ -2032,11 +2065,14 @@ BColumnListView::SaveState(BMessage* message)
 {
 	message->MakeEmpty();
 
+	// the widths at 100%, so that they come back at another scale
+	const float scale = ui_scale();
 	for (int32 i = 0; BColumn* column = (BColumn*)fColumns.ItemAt(i); i++) {
 		message->AddInt32("ID", column->fFieldID);
-		message->AddFloat("width", column->fWidth);
+		message->AddFloat("width", scaled_width(column->fWidth, 1 / scale));
 		message->AddBool("visible", column->fVisible);
 	}
+	message->AddBool("widths at 100%", true);
 
 	message->AddBool("sortingenabled", fSortingEnabled);
 
@@ -2053,6 +2089,9 @@ BColumnListView::SaveState(BMessage* message)
 void
 BColumnListView::LoadState(BMessage* message)
 {
+	// older states have the widths in pixels
+	const float scale = message->GetBool("widths at 100%") ? ui_scale() : 1;
+
 	int32 id;
 	for (int i = 0; message->FindInt32("ID", i, &id) == B_OK; i++) {
 		for (int j = 0; BColumn* column = (BColumn*)fColumns.ItemAt(j); j++) {
@@ -2061,7 +2100,7 @@ BColumnListView::LoadState(BMessage* message)
 				MoveColumn(column, i);
 				float width;
 				if (message->FindFloat("width", i, &width) == B_OK)
-					column->SetWidth(width);
+					column->SetWidth(scaled_width(width, scale));
 				bool visible;
 				if (message->FindBool("visible", i, &visible) == B_OK)
 					column->SetVisible(visible);
@@ -2110,11 +2149,13 @@ BColumnListView::Refresh()
 BSize
 BColumnListView::MinSize()
 {
+	// sizes at 100%, scaled as BSpaceLayoutItem scales struts
+	const float scale = ui_scale();
 	BSize size;
-	size.width = 100;
+	size.width = roundf(101 * scale) - 1;
 	size.height = std::max(kMinTitleHeight,
 		ceilf(be_plain_font->Size() * kTitleSpacing))
-		+ 4 * B_H_SCROLL_BAR_HEIGHT;
+		+ roundf((4 * B_H_SCROLL_BAR_HEIGHT + 1) * scale) - 1;
 	if (!fHorizontalScrollBar->IsHidden())
 		size.height += fHorizontalScrollBar->Frame().Height() + 1;
 	// TODO: Take border size into account
@@ -2177,6 +2218,13 @@ BColumnListView::DoLayout()
 	if ((Flags() & B_SUPPORTS_LAYOUT) == 0)
 		return;
 
+	_LayoutChildren();
+}
+
+
+void
+BColumnListView::_LayoutChildren()
+{
 	BRect titleRect;
 	BRect outlineRect;
 	BRect vScrollBarRect;
@@ -3225,6 +3273,10 @@ TitleView::MouseUp(BPoint position)
 void
 TitleView::FrameResized(float width, float height)
 {
+	// the titles are drawn as high as the view
+	if (height != fVisibleRect.Height())
+		Invalidate();
+
 	fVisibleRect.right = fVisibleRect.left + width;
 	fVisibleRect.bottom = fVisibleRect.top + height;
 	FixScrollBar(true);
@@ -4889,6 +4941,45 @@ OutlineView::AddRow(BRow* row, int32 Index, BRow* parentRow)
 	if (parentRow && parentRow->fChildList->CountItems() == 1
 		&& FindVisibleRect(parentRow, &parentRect))
 		Invalidate(parentRect);
+}
+
+
+/*!	Changes the rows' heights by the \a ratio of a change of the user
+	interface scale. Rows of the default height take the default height of
+	the new font, as new rows do; others cover the pixels they covered,
+	scaled.
+*/
+void
+OutlineView::ScaleRows(float ratio)
+{
+	const float oldDefault = std::max(kMinRowHeight,
+		ceilf(be_plain_font->Size() / ratio * kRowSpacing));
+	const float newDefault = std::max(kMinRowHeight,
+		ceilf(be_plain_font->Size() * kRowSpacing));
+
+	float maxHeight = 0;
+	for (RecursiveOutlineIterator iterator(&fRows, false);
+			BRow* row = iterator.CurrentRow(); iterator.GoToNext()) {
+		row->fHeight = row->fHeight == oldDefault ? newDefault
+			: roundf((row->fHeight + 1) * ratio) - 1;
+		maxHeight = std::max(maxHeight, row->fHeight);
+	}
+
+	fItemsHeight = 0;
+	for (RecursiveOutlineIterator iterator(&fRows);
+			BRow* row = iterator.CurrentRow(); iterator.GoToNext()) {
+		fItemsHeight += row->Height() + 1;
+	}
+
+#ifdef DOUBLE_BUFFERED_COLUMN_RESIZE
+	ResizeBufferView()->UpdateMaxHeight(maxHeight);
+#endif
+
+	if (fFocusRow != NULL)
+		FindRect(fFocusRow, &fFocusRowRect);
+
+	FixScrollBar(false);
+	Invalidate();
 }
 
 

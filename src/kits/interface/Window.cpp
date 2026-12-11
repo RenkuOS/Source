@@ -3379,6 +3379,20 @@ void
 BWindow::_ScaleFrameDone()
 {
 	Layout(false);
+
+	// A window that shrinks does so before its views take their new sizes,
+	// within its old size limits scaled. Text doesn't scale exactly, so a
+	// minimum may now be smaller than that: a side held larger than meant
+	// takes the size it was meant to have, or a window at its minimum would
+	// grow a little with every change.
+	float width = roundf(fScaleFrame.Width());
+	float height = roundf(fScaleFrame.Height());
+	if (Frame().Width() > width || Frame().Height() > height) {
+		ResizeTo(std::min(Frame().Width(), width),
+			std::min(Frame().Height(), height));
+		Layout(false);
+	}
+
 	MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
 	fScaleTakenFrame = Frame();
 }
