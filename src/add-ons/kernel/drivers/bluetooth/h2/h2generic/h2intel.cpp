@@ -626,28 +626,37 @@ wait_for_vendor_event(intel_loader* loader, bool booting,
 }
 
 
-// After a failed download or boot, the controller may not accept another
-// download until it restarts its boot loader. The hard reset makes it
-// leave the bus and enumerate again, as Linux does it. The controller
-// holds the USB reset lines for up to 150 ms.
-// Counts the recovery resets in a row. The kernel unloads the driver when
-// the controller leaves the bus and nothing has it open, so the count is
-// kept in a small kernel area that outlives the driver. It is created by
-// the first reset.
-static int32*
-recovery_resets(bool create)
+// State that must outlive the driver. The kernel unloads the driver when
+// the controller leaves the bus and nothing has it open, so it is kept in
+// a small kernel area, created when it is first written. It is shared by
+// all Intel controllers of the machine and lasts until the next boot.
+struct intel_shared_state {
+	// Recovery resets in a row
+	int32	recoveryResets;
+	// Set when a firmware reported another build than its file right
+	// after it was loaded: comparing the running firmware with the file
+	// would then reload it on every open.
+	int32	versionCheckDisabled;
+};
+
+
+static intel_shared_state*
+shared_state(bool create)
 {
-	static const char* kAreaName = "h2generic intel recovery resets";
+	static const char* kAreaName = "h2generic intel state";
 
 	void* address;
 	area_id area = find_area(kAreaName);
 	if (area >= 0) {
-		// Only trust an area of the kernel: user teams can name theirs
-		// the same.
+		// Only trust an area of the kernel. find_area() finds areas by
+		// name in all teams, so a user team that created an area of this
+		// name first is found instead. The state is then not available:
+		// no recovery reset is done and a running firmware is kept, as
+		// without the file.
 		area_info info;
 		if (get_area_info(area, &info) != B_OK || info.team != B_SYSTEM_TEAM)
 			return NULL;
-		return (int32*)info.address;
+		return (intel_shared_state*)info.address;
 	}
 	if (!create)
 		return NULL;
@@ -658,10 +667,14 @@ recovery_resets(bool create)
 		return NULL;
 
 	memset(address, 0, B_PAGE_SIZE);
-	return (int32*)address;
+	return (intel_shared_state*)address;
 }
 
 
+// After a failed download or boot, the controller may not accept another
+// download until it restarts its boot loader. The hard reset makes it
+// leave the bus and enumerate again, as Linux does it. The controller
+// holds the USB reset lines for up to 150 ms.
 // Returns false only when the controller was not reset because of too
 // many failures in a row. A controller that got the reset can leave the
 // bus before it answers, so a failed request does not mean that it was
@@ -669,8 +682,9 @@ recovery_resets(bool create)
 static bool
 reset_to_bootloader(intel_loader* loader)
 {
-	int32* count = recovery_resets(true);
-	if (count == NULL || atomic_add(count, 1) >= kMaxRecoveryResets) {
+	intel_shared_state* state = shared_state(true);
+	if (state == NULL
+		|| atomic_add(&state->recoveryResets, 1) >= kMaxRecoveryResets) {
 		ERROR("intel: firmware setup failed %" B_PRId32 " times in a row, "
 			"not resetting the controller again\n", kMaxRecoveryResets);
 		return false;
@@ -730,11 +744,16 @@ write_ddc(intel_loader* loader, const char* name)
 // the file is loaded when the device comes back on the bus. As in Linux,
 // the file wins even over a newer running firmware, so that the system
 // always runs the firmware it ships. Without the file, the running
-// firmware is kept.
+// firmware is kept. The check is not done once a firmware reported
+// another build than its file right after it was loaded.
 static status_t
 check_running_firmware(intel_loader* loader, const intel_version& version)
 {
 	if (version.hw_variant == 0x0b || version.hw_variant == 0x0c)
+		return B_OK;
+
+	intel_shared_state* state = shared_state(false);
+	if (state != NULL && atomic_get(&state->versionCheckDisabled) != 0)
 		return B_OK;
 
 	// The file name of these variants does not use the boot parameters,
@@ -839,10 +858,11 @@ setup_controller(intel_loader* loader)
 	// not say otherwise.
 	uint32 bootAddress = 0;
 	sfi_boot_params bootParams;
-	if (version.hw_variant != 0x0b && version.hw_variant != 0x0c
-		&& firmware_boot_params(firmware, size, &bootParams)) {
+	bool fileHasBuild = version.hw_variant != 0x0b
+		&& version.hw_variant != 0x0c
+		&& firmware_boot_params(firmware, size, &bootParams);
+	if (fileHasBuild)
 		bootAddress = bootParams.address;
-	}
 
 	ERROR("intel: loading %s, boot address 0x%08" B_PRIx32 "\n", name,
 		bootAddress);
@@ -882,8 +902,9 @@ setup_controller(intel_loader* loader)
 	}
 
 	// The controller works without the DDC settings, so this cannot fail.
-	firmware_name(name, sizeof(name), version, params, "ddc");
-	write_ddc(loader, name);
+	char ddcName[32];
+	firmware_name(ddcName, sizeof(ddcName), version, params, "ddc");
+	write_ddc(loader, ddcName);
 
 	status = read_version(loader, &version);
 	if (status != B_OK)
@@ -892,6 +913,22 @@ setup_controller(intel_loader* loader)
 	ERROR("intel: firmware build %u week %u %u is running\n",
 		version.fw_build_num, version.fw_build_ww,
 		2000 + version.fw_build_yy);
+
+	// The check of the running firmware relies on it reporting the build
+	// of its file. If the firmware just loaded does not, that check would
+	// reload it on every open, so stop doing it.
+	if (fileHasBuild && (bootParams.build_num != version.fw_build_num
+			|| bootParams.build_ww != version.fw_build_ww
+			|| bootParams.build_yy != version.fw_build_yy)) {
+		ERROR("intel: %s has build %u week %u %u, but the loaded firmware "
+			"reports another one, not checking the running firmware "
+			"again\n", name, bootParams.build_num, bootParams.build_ww,
+			2000 + bootParams.build_yy);
+		intel_shared_state* state = shared_state(true);
+		if (state != NULL)
+			atomic_set(&state->versionCheckDisabled, 1);
+	}
+
 	return B_OK;
 }
 
@@ -947,9 +984,9 @@ intel_load_firmware(bt_usb_dev* bdev)
 	if (status == B_OK)
 		status = setup_controller(loader);
 	if (status == B_OK) {
-		int32* count = recovery_resets(false);
-		if (count != NULL)
-			atomic_set(count, 0);
+		intel_shared_state* state = shared_state(false);
+		if (state != NULL)
+			atomic_set(&state->recoveryResets, 0);
 		set_event_mask(loader);
 	}
 
