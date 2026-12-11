@@ -66,6 +66,7 @@ BTab::BTab(BView* contentsView)
 	fView(contentsView)
 {
 	fTabView = NULL;
+	BTab::Private(this).ClearState();
 	if (fView != NULL)
 		fLabel = fView->Name();
 }
@@ -79,6 +80,7 @@ BTab::BTab(BMessage* archive)
 	fView(NULL)
 {
 	fTabView = NULL;
+	BTab::Private(this).ClearState();
 
 	bool disable;
 
@@ -660,6 +662,9 @@ BTabView::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
 		case B_FONTS_UPDATED:
+			if (GetLayout() != NULL && message->HasFloat("be:ui scale ratio"))
+				_FixTabMinSizes(true);
+			// fall through
 		case B_CONTROL_LOOK_UPDATED:
 			if (fFontTabHeight) {
 				// Without a layout, only move the container if it is where
@@ -1138,9 +1143,10 @@ BSize
 BTabView::MinSize()
 {
 	BSize size;
-	if (GetLayout())
+	if (GetLayout()) {
+		_FixTabMinSizes(false);
 		size = GetLayout()->MinSize();
-	else {
+	} else {
 		size = _TabsMinSize();
 		BSize containerSize = fContainerView->MinSize();
 		containerSize.width += 2 * _BorderWidth();
@@ -1247,6 +1253,9 @@ BTabView::AddTab(BView* target, BTab* tab)
 	if (fContainerView->GetLayout())
 		fContainerView->GetLayout()->AddView(CountTabs(), target);
 
+	if (target != NULL)
+		BTab::Private(tab).SetAddedSize(target->Bounds().Size());
+
 	fTabList->AddItem(tab);
 	BTab::Private(tab).SetTabView(this);
 
@@ -1272,6 +1281,12 @@ BTabView::RemoveTab(int32 index)
 
 	if (fContainerView->GetLayout())
 		fContainerView->GetLayout()->RemoveItem(index);
+
+	if (BTab::Private(tab).HasFixedMinSize()) {
+		if (tab->View() != NULL)
+			tab->View()->SetExplicitMinSize(BSize());
+		BTab::Private(tab).SetHasFixedMinSize(false);
+	}
 
 	if (CountTabs() == 0)
 		fFocus = -1;
@@ -1476,6 +1491,43 @@ BTabView::_InitContainerView(bool layouted)
 		fContainerView->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 		fContainerView->SetLowUIColor(B_PANEL_BACKGROUND_COLOR);
 		AddChild(fContainerView);
+	}
+}
+
+
+/*!	A view without a layout gives its bounds as its minimum size. In the card
+	layout, it would then keep whatever size it was last given, and once the
+	window has grown with the user interface scale, it could never shrink
+	again. With \a fix, such a view gets the size it had when it was added as
+	its minimum, until it gets a layout of its own. That is only done on a
+	scale change, which this is about, so that nothing changes otherwise.
+*/
+void
+BTabView::_FixTabMinSizes(bool fix)
+{
+	for (int32 i = 0; BTab* tab = TabAt(i); i++) {
+		BView* view = tab->View();
+		if (view == NULL || view->Parent() != fContainerView)
+			continue;
+
+		BTab::Private tabPrivate(tab);
+		if (view->GetLayout() != NULL) {
+			if (tabPrivate.HasFixedMinSize()) {
+				view->SetExplicitMinSize(BSize());
+				tabPrivate.SetHasFixedMinSize(false);
+			}
+			continue;
+		}
+
+		BSize explicitMin = view->ExplicitMinSize();
+		if (!fix || tabPrivate.HasFixedMinSize()
+			|| !tabPrivate.HasAddedSize() || explicitMin.IsWidthSet()
+			|| explicitMin.IsHeightSet()) {
+			continue;
+		}
+
+		view->SetExplicitMinSize(tabPrivate.AddedSize());
+		tabPrivate.SetHasFixedMinSize(true);
 	}
 }
 
