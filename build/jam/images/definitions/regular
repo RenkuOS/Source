@@ -187,6 +187,7 @@ SYSTEM_ADD_ONS_ACCELERANTS += [ FFilterByBuildFeatures
 		radeon_hd.accelerant
 		s3.accelerant
 		via.accelerant
+		xgi.accelerant
 	}@ # x86,x86_64
 	x86 @{
 		3dfx.accelerant
@@ -303,6 +304,7 @@ SYSTEM_ADD_ONS_DRIVERS_GRAPHICS += [ FFilterByBuildFeatures
 		radeon_hd
 		s3
 		via
+		xgi
 	}@ # x86,x86_64
 	x86 @{
 		3dfx
