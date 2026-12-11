@@ -21,6 +21,7 @@
 
 #include <Alert.h>
 #include <AppFileInfo.h>
+#include <ControlLook.h>
 #include <Cursor.h>
 #include <Debug.h>
 #include <Entry.h>
@@ -1094,12 +1095,21 @@ BApplication::DispatchMessage(BMessage* message, BHandler* handler)
 		case B_FONTS_UPDATED:
 			if (message->what == B_FONTS_UPDATED) {
 				float oldScale = ui_scale();
+				float oldItemSpacing = be_control_look != NULL
+					? be_control_look->DefaultItemSpacing() : 0;
 				if (!BPrivate::update_system_fonts())
 					break;
 				// the windows grow or shrink with the scale
 				if (ui_scale() != oldScale) {
 					message->AddFloat("be:ui scale ratio",
 						ui_scale() / oldScale);
+					// for the layout spacing, see BView::_FontsUpdated()
+					if (be_control_look != NULL) {
+						message->AddFloat("be:old item spacing",
+							oldItemSpacing);
+						message->AddFloat("be:item spacing",
+							be_control_look->DefaultItemSpacing());
+					}
 				}
 			}
 			// fall through
