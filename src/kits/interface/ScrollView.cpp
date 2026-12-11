@@ -352,11 +352,13 @@ BScrollView::FrameResized(float newWidth, float newHeight)
 void
 BScrollView::MessageReceived(BMessage* message)
 {
-	if (message->what == B_FONTS_UPDATED && GetLayout() == NULL) {
-		// The scroll bars' width follows the scale: make room for it, with
-		// or without layout. An application may have moved a scroll bar's
-		// ends to put a view of its own beside it; that is kept, in scaled
-		// units, as the window will grow by the same ratio.
+	if ((message->what == B_FONTS_UPDATED
+			|| message->what == B_CONTROL_LOOK_UPDATED)
+		&& GetLayout() == NULL) {
+		// The scroll bars' width follows the scale and the look: make room
+		// for it, with or without layout. An application may have moved a
+		// scroll bar's ends to put a view of its own beside it; that is kept,
+		// in scaled units, as the window will grow by the same ratio.
 		float ratio;
 		if (message->FindFloat("be:ui scale ratio", &ratio) != B_OK)
 			ratio = 1;
