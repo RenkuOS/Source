@@ -33,6 +33,7 @@
 #include <MimeType.h>
 #include <Point.h>
 #include <PopUpMenu.h>
+#include <SpaceLayoutItem.h>
 
 #include <be_apps/Tracker/Background.h>
 #include <ScreenDefs.h>
@@ -67,6 +68,7 @@ static const uint32 kMsgIconLabelOutline = 'ilol';
 
 static const uint32 kMsgImagePlacement = 'xypl';
 static const uint32 kMsgUpdatePreviewPlacement = 'pvpl';
+static const uint32 kMsgUpdatePreviewStrut = 'pvst';
 
 
 BackgroundsView::BackgroundsView()
@@ -236,12 +238,16 @@ BackgroundsView::BackgroundsView()
 	fApply->SetExplicitAlignment(BAlignment(B_ALIGN_RIGHT,
 		B_ALIGN_NO_VERTICAL));
 
+	fPreviewBox = previewBox;
+	fRightBox = rightbox;
+	fPreviewStrut = BSpaceLayoutItem::CreateVerticalStrut(
+		_PreviewStrutHeight());
+
 	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
 		.SetInsets(B_USE_WINDOW_SPACING)
 		.AddGroup(B_HORIZONTAL, 0)
 			.AddGroup(B_VERTICAL, 0)
-				.AddStrut(floorf(rightbox->TopBorderOffset()
-					- previewBox->TopBorderOffset()) - 1)
+				.Add(fPreviewStrut)
 				.Add(previewBox)
 				.End()
 			.AddStrut(B_USE_DEFAULT_SPACING)
@@ -435,10 +441,36 @@ BackgroundsView::MessageReceived(BMessage* message)
 			_UpdateWithCurrent();
 			break;
 
+		case B_FONTS_UPDATED:
+			// once the boxes and their labels have their new fonts
+			Looper()->PostMessage(kMsgUpdatePreviewStrut, this);
+			BView::MessageReceived(message);
+			break;
+
+		case kMsgUpdatePreviewStrut:
+		{
+			// computed again rather than scaled, as when opened
+			float height = _PreviewStrutHeight();
+			fPreviewStrut->SetExplicitMinSize(BSize(B_SIZE_UNSET, height));
+			fPreviewStrut->SetExplicitMaxSize(BSize(B_SIZE_UNSET, height));
+			fPreviewStrut->SetExplicitPreferredSize(
+				BSize(B_SIZE_UNSET, height));
+			break;
+		}
+
 		default:
 			BView::MessageReceived(message);
 			break;
 	}
+}
+
+
+//!	The space that aligns the preview box's frame with the right box's.
+float
+BackgroundsView::_PreviewStrutHeight()
+{
+	return floorf(fRightBox->TopBorderOffset()
+		- fPreviewBox->TopBorderOffset()) - 1;
 }
 
 
