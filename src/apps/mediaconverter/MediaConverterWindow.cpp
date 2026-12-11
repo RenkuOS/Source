@@ -443,8 +443,6 @@ MediaConverterWindow::MessageReceived(BMessage* message)
 
 		case B_REFS_RECEIVED:
 			// Media Files Seleced by Open Panel
-			DetachCurrentMessage();
-			message->what = B_REFS_RECEIVED;
 			BMessenger(be_app).SendMessage(message);
 			// fall through
 
@@ -766,9 +764,14 @@ MediaConverterWindow::AddSourceFile(BMediaFile* file, const entry_ref& ref)
 		return false;
 
 	if (!fOutputDirSpecified) {
+		// Follow the source file's folder only if it can be written to.
+		// Otherwise keep the current output folder: _SetOutputFolder()
+		// would show an alert for every file added from such a folder.
 		BEntry entry(&ref);
 		entry.GetParent(&entry);
-		_SetOutputFolder(entry);
+		BPath path;
+		if (entry.GetPath(&path) == B_OK && access(path.Path(), W_OK) == 0)
+			_SetOutputFolder(entry);
 	}
 
 	return true;

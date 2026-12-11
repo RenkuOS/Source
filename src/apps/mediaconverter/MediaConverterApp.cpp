@@ -51,7 +51,9 @@ MediaConverterApp::MediaConverterApp()
 	fWin(NULL),
 	fConvertThreadID(-1),
 	fConverting(false),
-	fCancel(false)
+	fCancel(false),
+	fDirectoryAlertShown(false),
+	fMultiTrackAlertShown(false)
 {
 	// TODO: implement settings for window pos
 	fWin = new MediaConverterWindow(BRect(50, 50, 520, 555));
@@ -95,7 +97,6 @@ MediaConverterApp::MessageReceived(BMessage *msg)
 		case CONVERSION_DONE_MESSAGE:
 			fCancel = false;
 			fConverting = false;
-			DetachCurrentMessage();
 			BMessenger(fWin).SendMessage(msg);
 			break;
 
@@ -220,12 +221,16 @@ MediaConverterApp::_CreateOutputFile(BDirectory directory,
 	BEntry directoryEntry;
 	directory.GetEntry(&directoryEntry);
 	if (!directoryEntry.Exists()) {
-		BAlert* alert = new BAlert(B_TRANSLATE("Error"),
-			B_TRANSLATE("Selected directory not found. "
-				"Defaulting to /boot/home"),
-			B_TRANSLATE("OK"));
-		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
-		alert->Go();
+		if (!fDirectoryAlertShown) {
+			// once per run, it would be the same for every file
+			fDirectoryAlertShown = true;
+			BAlert* alert = new BAlert(B_TRANSLATE("Error"),
+				B_TRANSLATE("Selected directory not found. "
+					"Defaulting to /boot/home"),
+				B_TRANSLATE("OK"));
+			alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
+			alert->Go(NULL);
+		}
 		directory.SetTo("/boot/home");
 	}
 
@@ -274,6 +279,9 @@ MediaConverterApp::_RunConvert()
 		videoQuality = fWin->VideoQuality();
 		fWin->Unlock();
 	}
+
+	fDirectoryAlertShown = false;
+	fMultiTrackAlertShown = false;
 
 	int32 srcIndex = 0;
 	int32 failed = 0;
@@ -540,12 +548,15 @@ MediaConverterApp::_ConvertFile(BMediaFile* inFile, BMediaFile* outFile,
 		ret = B_ERROR;
 	}
 
-	if (multiTrack) {
+	if (multiTrack && !fMultiTrackAlertShown) {
+		// once per run, not for every file of a batch
+		fMultiTrackAlertShown = true;
 		BAlert* alert = new BAlert(B_TRANSLATE("Multi-track file detected"),
 		B_TRANSLATE("The file has multiple audio or video tracks, only the first one of each will "
 			"be converted."),
 		B_TRANSLATE("Understood"), NULL, NULL, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
-		alert->Go();
+		alert->Go(NULL);
+			// don't stop the conversion until the user clicks it
 	}
 
 	if (fCancel) {
