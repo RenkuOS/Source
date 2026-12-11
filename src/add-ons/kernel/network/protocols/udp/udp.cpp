@@ -1252,11 +1252,18 @@ UdpEndpoint::Dump() const
 
 // #pragma mark - protocol interface
 
+static const size_t kDefaultReceiveBufferSize = 128 * 1024;
+
 
 net_protocol *
 udp_init_protocol(net_socket *socket)
 {
 	socket->protocol = IPPROTO_UDP;
+	// The generic 64 KB default holds a single large datagram: anything that
+	// arrives before the reader picked it up is dropped. Linux defaults to
+	// about 208 KB for the same reason.
+	if (socket->receive.buffer_size < kDefaultReceiveBufferSize)
+		socket->receive.buffer_size = kDefaultReceiveBufferSize;
 
 	UdpEndpoint *endpoint = new (std::nothrow) UdpEndpoint(socket);
 	if (endpoint == NULL || endpoint->InitCheck() < B_OK) {
