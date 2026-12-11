@@ -23,6 +23,25 @@
 #include "TextInput.h"
 
 
+//!	The height of \a radioButton at 100%, scaled.
+static float
+scaled_height_at_100(const BRadioButton* radioButton)
+{
+	BFont font;
+	radioButton->GetFont(&font);
+	font.SetSize(font.Size() / ui_scale());
+	font_height fontHeight;
+	font.GetHeight(&fontHeight);
+	// the knob as _KnobFrame() places it, and the label
+	float height = ceilf(5.0f + fontHeight.ascent) + 2.0f;
+	if (radioButton->Label() != NULL) {
+		height = std::max(height,
+			ceilf(6.0f + fontHeight.ascent + fontHeight.descent));
+	}
+	return scale_layout_size(height);
+}
+
+
 BRadioButton::BRadioButton(BRect frame, const char* name, const char* label,
 	BMessage* message, uint32 resizingMode, uint32 flags)
 	:
@@ -103,6 +122,15 @@ BRadioButton::Draw(BRect updateRect)
 
 	BRect labelRect(Bounds());
 	labelRect.left = knobRect.right + 1 + be_control_look->DefaultLabelSpacing();
+	if (ui_scale() != 1.0f && Label() != NULL
+		&& IconBitmap(B_INACTIVE_ICON_BITMAP) == NULL) {
+		// Centre the label as without the pixels that make the height
+		// exactly scaled, so that it stays level with the knob.
+		labelRect.bottom -= std::max(0.0f, scaled_height_at_100(this)
+			- std::max(knobRect.bottom + knobRect.top,
+				ceilf(6.0f * ui_scale() + fontHeight.ascent
+					+ fontHeight.descent)));
+	}
 
 	const BBitmap* icon = IconBitmap(
 		B_INACTIVE_ICON_BITMAP | (IsEnabled() ? 0 : B_DISABLED_ICON_BITMAP));
@@ -266,22 +294,8 @@ BRadioButton::GetPreferredSize(float* _width, float* _height)
 				+ fontHeight.descent));
 	}
 
-	const float scale = ui_scale();
-	if (scale != 1.0f) {
-		// at least the height at 100%, scaled
-		BFont font;
-		GetFont(&font);
-		font.SetSize(font.Size() / scale);
-		font_height fontHeight100;
-		font.GetHeight(&fontHeight100);
-		// the knob as _KnobFrame() places it, and the label
-		float height100 = ceilf(5.0f + fontHeight100.ascent) + 2.0f;
-		if (Label() != NULL) {
-			height100 = std::max(height100, ceilf(6.0f
-				+ fontHeight100.ascent + fontHeight100.descent));
-		}
-		height = std::max(height, scale_layout_size(height100));
-	}
+	if (ui_scale() != 1.0f)
+		height = std::max(height, scaled_height_at_100(this));
 
 	if (_width != NULL)
 		*_width = width;
