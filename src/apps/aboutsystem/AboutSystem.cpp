@@ -98,6 +98,7 @@ static const float kSysInfoMinHeight = 232.0f;
 static const float kDraggerMargin = 6.0f;
 
 static const int32 kMsgScrollCreditsView = 'mviv';
+static const int32 kMsgUpdateSizes = 'upsz';
 
 static int ignored_pages(system_info*);
 static int max_pages(system_info*);
@@ -331,6 +332,7 @@ private:
 	typedef std::map<std::string, PackageCredit*> PackageCreditMap;
 
 			void			_CreateScrollRunner();
+			void			_UpdateSizes();
 			LogoView*		_CreateLogoView();
 			SysInfoView*	_CreateSysInfoView();
 			CropView*		_CreateCreditsView();
@@ -362,6 +364,7 @@ private:
 			rgb_color		fHaikuYellowColor;
 			rgb_color		fBeOSRedColor;
 			rgb_color		fBeOSBlueColor;
+			float			fUIScale;
 };
 
 
@@ -435,7 +438,7 @@ AboutWindow::QuitRequested()
 
 LogoView::LogoView()
 	:
-	BView("logo", B_WILL_DRAW)
+	BView("logo", B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE)
 {
 	SetDrawingMode(B_OP_OVER);
 
@@ -468,7 +471,8 @@ LogoView::MinSize()
 	if (fLogo == NULL)
 		return BSize(0, 0);
 
-	return BSize(fLogo->Bounds().Width(), fLogo->Bounds().Height());
+	return BSize(roundf(fLogo->Bounds().Width() * ui_scale()),
+		roundf(fLogo->Bounds().Height() * ui_scale()));
 }
 
 
@@ -478,7 +482,8 @@ LogoView::MaxSize()
 	if (fLogo == NULL)
 		return BSize(0, 0);
 
-	return BSize(B_SIZE_UNLIMITED, fLogo->Bounds().Height());
+	return BSize(B_SIZE_UNLIMITED,
+		roundf(fLogo->Bounds().Height() * ui_scale()));
 }
 
 
@@ -492,7 +497,14 @@ LogoView::Draw(BRect updateRect)
 	SetLowColor(ui_color(B_DOCUMENT_BACKGROUND_COLOR));
 	FillRect(bounds, B_SOLID_LOW);
 
-	DrawBitmap(fLogo, BPoint((bounds.Width() - fLogo->Bounds().Width()) / 2, 0));
+	BSize size = MinSize();
+	BRect logo(0, 0, size.width, size.height);
+	logo.OffsetTo(roundf((bounds.Width() - size.width) / 2), 0);
+	// blended: scaled, its edges are partly transparent
+	SetDrawingMode(B_OP_ALPHA);
+	SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+	DrawBitmap(fLogo, fLogo->Bounds(), logo, B_FILTER_BITMAP_BILINEAR);
+	SetDrawingMode(B_OP_OVER);
 }
 
 
@@ -1257,7 +1269,8 @@ AboutView::AboutView()
 	fLastActionTime(system_time()),
 	fScrollRunner(NULL),
 	fCachedMinWidth(kSysInfoMinWidth),
-	fCachedMinHeight(kSysInfoMinHeight)
+	fCachedMinHeight(kSysInfoMinHeight),
+	fUIScale(ui_scale())
 {
 	SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 
@@ -1302,6 +1315,16 @@ AboutView::AttachedToWindow()
 {
 	BView::AttachedToWindow();
 
+	_UpdateSizes();
+
+	SetEventMask(B_POINTER_EVENTS);
+	DoLayout();
+}
+
+
+void
+AboutView::_UpdateSizes()
+{
 	fSysInfoView->CacheInitialSize();
 
 	float insets = be_control_look->DefaultLabelSpacing() * 2;
@@ -1310,16 +1333,13 @@ AboutView::AttachedToWindow()
 	fCachedMinWidth = std::max(infoWidth + creditsWidth,
 		fCachedMinWidth);
 		// set once
-	float logoViewHeight = fLogoView->Bounds().Height();
+	float logoViewHeight = fLogoView->MinSize().Height();
 	float sysInfoViewHeight = fSysInfoView->MinHeight() + insets;
 	fCachedMinHeight = std::max(logoViewHeight + sysInfoViewHeight,
 		fCachedMinHeight);
 		// updated when height changes in pulse
 	fCreditsView->SetExplicitMinSize(BSize(creditsWidth, fCachedMinHeight));
 		// set credits min height to logo height + sys-info height
-
-	SetEventMask(B_POINTER_EVENTS);
-	DoLayout();
 }
 
 
@@ -1400,6 +1420,35 @@ AboutView::MessageReceived(BMessage* message)
 				fBeOSRedColor = newRedColor;
 				fBeOSBlueColor = newBlueColor;
 			}
+			break;
+
+		case B_FONTS_UPDATED:
+		{
+			// The credits' sizes come from the system fonts when they were
+			// written: follow the scale.
+			float factor = ui_scale() / fUIScale;
+			if (factor != 1.0f) {
+				fUIScale = ui_scale();
+
+				text_run_array* runArray
+					= fCreditsView->RunArray(0, INT32_MAX);
+				for (int32 i = 0; i < runArray->count; i++) {
+					runArray->runs[i].font.SetSize(
+						runArray->runs[i].font.Size() * factor);
+				}
+				fCreditsView->SetRunArray(0, INT32_MAX, runArray);
+				fCreditsView->FreeRunArray(runArray);
+			}
+
+			// once the child views have their new fonts
+			fCachedMinWidth = kSysInfoMinWidth;
+			fCachedMinHeight = kSysInfoMinHeight;
+			Looper()->PostMessage(kMsgUpdateSizes, this);
+			break;
+		}
+
+		case kMsgUpdateSizes:
+			_UpdateSizes();
 			break;
 
 		case kMsgScrollCreditsView:
