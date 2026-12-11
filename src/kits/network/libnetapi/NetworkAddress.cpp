@@ -958,12 +958,18 @@ BNetworkAddress::ResolveForDestination(const BNetworkAddress& destination)
 		close(socket);
 		return errno;
 	}
+	close(socket);
+
+	// The route's interface address may have no local address.
+	if (route->source == NULL)
+		return B_ENTRY_NOT_FOUND;
 
 	uint16 port = Port();
-	memcpy(&fAddress, route->source, sizeof(sockaddr_storage));
+	memset(&fAddress, 0, sizeof(fAddress));
+	memcpy(&fAddress, route->source,
+		min_c(sizeof(sockaddr_storage), route->source->sa_len));
 	SetPort(port);
 
-	close(socket);
 	return B_OK;
 }
 
