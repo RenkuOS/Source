@@ -180,6 +180,8 @@ class WorkspacesWindow : public BWindow {
 		float GetScreenBorderOffset() { return 2.0 * fBorderWidth; }
 
 	private:
+		void _UpdateDecoratorSize();
+
 		WorkspacesSettings *fSettings;
 		WorkspacesView *fWorkspacesView;
 		float	fTabHeight;
@@ -719,16 +721,11 @@ WorkspacesWindow::WorkspacesWindow(WorkspacesSettings *settings)
 	fWorkspacesView(NULL)
 {
 	// Turn window decor on to grab decor widths.
-	BMessage windowSettings;
-	float borderWidth = 0;
-
+	fTabHeight = 0;
+	fBorderWidth = 0;
 	SetLook(B_TITLED_WINDOW_LOOK);
-	if (GetDecoratorSettings(&windowSettings) == B_OK) {
-		BRect tabFrame = windowSettings.FindRect("tab frame");
-		borderWidth = windowSettings.FindFloat("border width");
-		fTabHeight = tabFrame.Height();
-		fBorderWidth = borderWidth;
-	}
+	_UpdateDecoratorSize();
+	float borderWidth = fBorderWidth;
 
 	if (!fSettings->SettingsLoaded()) {
 		// No settings, compute a reasonable default frame.
@@ -893,6 +890,13 @@ WorkspacesWindow::MessageReceived(BMessage *message)
 			PostMessage(message, ChildAt(0));
 			break;
 
+		case B_FONTS_UPDATED:
+		case B_CONTROL_LOOK_UPDATED:
+			// the decorator or its size may have changed
+			_UpdateDecoratorSize();
+			BWindow::MessageReceived(message);
+			break;
+
 		case kMsgToggleBorder:
 		{
 			bool enable = false;
@@ -907,6 +911,7 @@ WorkspacesWindow::MessageReceived(BMessage *message)
 			else
 				SetLook(B_NO_BORDER_WINDOW_LOOK);
 
+			_UpdateDecoratorSize();
 			fSettings->SetHasBorder(enable);
 			break;
 		}
@@ -922,6 +927,8 @@ WorkspacesWindow::MessageReceived(BMessage *message)
 				SetLook(B_TITLED_WINDOW_LOOK);
 			else
 				SetLook(B_MODAL_WINDOW_LOOK);
+
+			_UpdateDecoratorSize();
 
 			// No matter what the setting for title, we must force the border on
 			fSettings->SetHasBorder(true);
@@ -988,6 +995,31 @@ WorkspacesWindow::SetAutoRaise(bool enable)
 		ChildAt(0)->SetEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
 	else
 		ChildAt(0)->SetEventMask(0);
+}
+
+
+/*!	Takes the tab height and border width from the decorator, as far as the
+	window's look shows them; the others keep the values they had.
+*/
+void
+WorkspacesWindow::_UpdateDecoratorSize()
+{
+	if (Look() == B_NO_BORDER_WINDOW_LOOK)
+		return;
+
+	BMessage windowSettings;
+	if (GetDecoratorSettings(&windowSettings) != B_OK)
+		return;
+
+	float borderWidth;
+	if (windowSettings.FindFloat("border width", &borderWidth) == B_OK)
+		fBorderWidth = borderWidth;
+
+	BRect tabFrame;
+	if (Look() == B_TITLED_WINDOW_LOOK
+		&& windowSettings.FindRect("tab frame", &tabFrame) == B_OK) {
+		fTabHeight = tabFrame.Height();
+	}
 }
 
 
