@@ -213,6 +213,7 @@ private:
 			BSize				_TabsMinSize() const;
 			float				_BorderWidth() const;
 			void				_LayoutContainerView(bool layouted);
+			BRect				_ContainerFrame() const;
 
 private:
 			BList*				fTabList;
