@@ -28,7 +28,7 @@ namespace BitmapPainterPrivate {
 
 
 struct FilterInfo {
-	uint16 index;	// index into source bitmap row/column
+	uint16 index;	// pixel index into source bitmap row/column
 	uint16 weight;	// weight of the pixel at index [0..255]
 };
 
@@ -302,7 +302,7 @@ struct BilinearDefault :
 			uint8* d = this->fDestination;
 
 			for (int32 x = xIndexL; x <= xIndexMax; x++) {
-				const uint8* s = src + this->fWeightsX[x].index;
+				const uint8* s = src + (size_t)this->fWeightsX[x].index * 4;
 
 				// calculate the weighted sum of all four
 				// interpolated pixels
@@ -321,7 +321,8 @@ struct BilinearDefault :
 			}
 			// last column of pixels if necessary
 			if (xIndexMax < xIndexR && this->fSource->height() > 1) {
-				const uint8* s = src + this->fWeightsX[xIndexR].index;
+				const uint8* s = src
+					+ (size_t)this->fWeightsX[xIndexR].index * 4;
 				const uint8* sBottom = s + this->fSourceBytesPerRow;
 
 				uint32 t[4];
@@ -342,7 +343,7 @@ struct BilinearDefault :
 
 		if (yMax < y2) {
 			for (int32 x = xIndexL; x <= xIndexMax; x++) {
-				const uint8* s = src + this->fWeightsX[x].index;
+				const uint8* s = src + (size_t)this->fWeightsX[x].index * 4;
 				const uint16 wLeft = this->fWeightsX[x].weight;
 				const uint16 wRight = 255 - wLeft;
 				uint32 t[4];
@@ -353,7 +354,7 @@ struct BilinearDefault :
 
 		// pixel in bottom right corner if necessary
 		if (yMax < y2 && xIndexMax < xIndexR) {
-			const uint8* s = src + this->fWeightsX[xIndexR].index;
+			const uint8* s = src + (size_t)this->fWeightsX[xIndexR].index * 4;
 			uint32 t[4] = {s[0], s[1], s[2], s[3]};
 			DrawMode::Blend(d, &t[0]);
 		}
@@ -384,7 +385,7 @@ struct BilinearLowFilterRatio :
 
 			if (wTop == 255) {
 				for (int32 x = xIndexL; x <= xIndexR; x++) {
-					const uint8* s = src + fWeightsX[x].index;
+					const uint8* s = src + (size_t)fWeightsX[x].index * 4;
 					// This case is important to prevent out
 					// of bounds access at bottom edge of the source
 					// bitmap. If the scale is low and integer, it will
@@ -407,7 +408,7 @@ struct BilinearLowFilterRatio :
 				}
 			} else {
 				for (int32 x = xIndexL; x <= xIndexR; x++) {
-					const uint8* s = src + fWeightsX[x].index;
+					const uint8* s = src + (size_t)fWeightsX[x].index * 4;
 					if (fWeightsX[x].weight == 255) {
 						// Prevent out of bounds access on the right
 						// edge or simply speed up.
@@ -484,7 +485,7 @@ struct BilinearSimd : DrawBitmapBilinearOptimized<BilinearSimd> {
 
 			// last column of pixels if necessary
 			if (xIndexMax < xIndexR) {
-				const uint8* s = src + fWeightsX[xIndexR].index;
+				const uint8* s = src + (size_t)fWeightsX[xIndexR].index * 4;
 				const uint8* sBottom = s + fSourceBytesPerRow;
 				d[0] = (s[0] * wTop + sBottom[0] * wBottom) >> 8;
 				d[1] = (s[1] * wTop + sBottom[1] * wBottom) >> 8;
@@ -502,7 +503,7 @@ struct BilinearSimd : DrawBitmapBilinearOptimized<BilinearSimd> {
 
 		if (yMax < y2) {
 			for (int32 x = xIndexL; x <= xIndexMax; x++) {
-				const uint8* s = src + fWeightsX[x].index;
+				const uint8* s = src + (size_t)fWeightsX[x].index * 4;
 				const uint16 wLeft = fWeightsX[x].weight;
 				const uint16 wRight = 255 - wLeft;
 				d[0] = (s[0] * wLeft + s[4] * wRight) >> 8;
@@ -514,7 +515,7 @@ struct BilinearSimd : DrawBitmapBilinearOptimized<BilinearSimd> {
 
 		// pixel in bottom right corner if necessary
 		if (yMax < y2 && xIndexMax < xIndexR) {
-			const uint8* s = src + fWeightsX[xIndexR].index;
+			const uint8* s = src + (size_t)fWeightsX[xIndexR].index * 4;
 			*(uint32*)d = *(uint32*)s;
 		}
 	}
@@ -600,8 +601,6 @@ struct DrawBitmapBilinear {
 				255 - (uint16)((index - filterData.fWeightsX[i].index) * 255);
 			// handle cropped source bitmap
 			filterData.fWeightsX[i].index += xBitmapShift;
-			// precompute index for 32 bit pixels
-			filterData.fWeightsX[i].index *= 4;
 		}
 
 		for (uint32 i = 0; i < dstHeight; i++) {
