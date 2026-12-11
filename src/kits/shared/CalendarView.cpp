@@ -9,6 +9,8 @@
 
 #include "CalendarView.h"
 
+#include <algorithm>
+
 #include <stdlib.h>
 
 #include <DateFormat.h>
@@ -858,13 +860,34 @@ BCalendarView::_GetPreferredSize(float* _width, float* _height,
 void
 BCalendarView::_SetupDayNames()
 {
+	// With the user interface scale above 1, the names are picked as at
+	// 100% for the width at 100%: the scaled names can be a little wider
+	// than the 100% ones scaled, and the same names should be shown.
+	const float scale = ui_scale();
+	BFont font;
+	GetFont(&font);
+	font.SetSize(font.Size() / scale);
+	const float available = (Bounds().Width() + 1) / scale - 1;
+
 	BDateFormatStyle style = B_LONG_DATE_FORMAT;
 	float width, height;
 	while (style !=  B_DATE_FORMAT_STYLE_COUNT) {
 		_PopulateDayNames(style);
-		GetPreferredSize(&width, &height);
-		if (width < Bounds().Width())
-			return;
+		if (scale == 1.0f) {
+			GetPreferredSize(&width, &height);
+			if (width < Bounds().Width())
+				return;
+		} else {
+			// as in _GetPreferredSize(), at 100%
+			width = 0;
+			for (int32 column = 0; column < 7; column++) {
+				width = std::max(width,
+					font.StringWidth(fDayNames[column].String()) + 2.0f);
+			}
+			width = width * (fWeekNumberHeaderVisible ? 8 : 7) + 8.0f;
+			if (width < available)
+				return;
+		}
 		style = static_cast<BDateFormatStyle>(static_cast<int>(style) + 1);
 	}
 }
