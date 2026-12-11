@@ -97,11 +97,15 @@ StatusView::MessageReceived(BMessage* message)
 		SetFont(be_plain_font);
 		BPrivate::AdoptScrollBarFontSize(this);
 
-		// The scroll view has just put the scroll bar across its whole
-		// width again: make room for this view as before.
+		// The scroll view has kept the room beside the scroll bar, scaled
+		// with the ratio: take that as the old width, so that only the
+		// real difference is moved.
+		float ratio;
+		if (message->FindFloat("be:ui scale ratio", &ratio) == B_OK) {
+			fPreferredSize.width = roundf(fPreferredSize.width * ratio);
+			ResizeTo(fPreferredSize.width, Bounds().Height());
+		}
 		BScrollBar* scrollBar = fScrollView->ScrollBar(B_HORIZONTAL);
-		scrollBar->ResizeBy(-fPreferredSize.width, 0);
-		scrollBar->MoveBy(fPreferredSize.width, 0);
 		fCellWidth[kPositionCell] = 0;
 			// only grows otherwise
 		ResizeToPreferred();
