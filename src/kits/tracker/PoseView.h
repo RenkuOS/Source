@@ -59,6 +59,7 @@ All rights reserved.
 #include <String.h>
 #include <ScrollBar.h>
 #include <View.h>
+#include <map>
 #include <set>
 
 
@@ -201,8 +202,10 @@ public:
 	uint32 SecondarySortType() const;
 	bool ReverseSort() const;
 	void CheckPoseSortOrder(BPose*, int32 index);
-	void CheckPoseVisibility(BRect* = NULL);
-		// make sure pose fits the screen and/or window bounds if needed
+	void CheckPoseVisibility(BRect* = NULL, bool keepSavedLocations = false);
+		// make sure pose fits the screen and/or window bounds if needed;
+		// with keepSavedLocations, the poses moved are saved where they
+		// were, and put back there on the next change of the scale
 
 	// view metrics
 	font_height FontInfo() const;
@@ -236,6 +239,9 @@ public:
 	BRect IconModeExtent() const;
 	void GetLayoutInfo(uint32 viewMode, BPoint* grid,
 		BPoint* offset) const;
+	void GetLayoutInfo(uint32 viewMode, uint32 iconSize, BPoint* grid,
+		BPoint* offset) const;
+		// for icons of iconSize pixels, as scaled
 
 	int32 CountItems() const;
 	void UpdateCount();
@@ -650,7 +656,8 @@ protected:
 	void TryUpdatingBrokenLinks();
 		// ran a little after a volume gets mounted
 
-	void MapToNewIconMode(BPose*, BPoint oldGrid, BPoint oldOffset);
+	void MapToNewIconMode(BPose*, BPoint oldGrid, BPoint oldOffset,
+		float oldLocationScale);
 	void ResetOrigin();
 	void PinPointToValidRange(BPoint&);
 		// used to ensure pose locations make sense after getting them
@@ -854,6 +861,14 @@ private:
 	bool fIsDrawingSelectionRect : 1;
 	bool fTransparentSelection : 1;
 	bool fWaitingForRefs : 1;
+
+	struct PulledLocation {
+		BPoint original;
+		BPoint pulled;
+			// both as at 100%
+	};
+	std::map<node_ref, PulledLocation> fPulledLocations;
+		// poses brought into view on a change of the scale
 };
 
 
@@ -864,6 +879,7 @@ public:
 
 	// BScrollBar overrides
 	virtual	void ValueChanged(float);
+	virtual	void MessageReceived(BMessage*);
 
 private:
 	BView* fTitleView;
