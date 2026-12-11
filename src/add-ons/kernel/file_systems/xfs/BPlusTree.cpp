@@ -23,6 +23,15 @@ TreeDirectory::TreeDirectory(Inode* inode)
 	fOffset(0),
 	fCurBlockNumber(0)
 {
+	for (int i = 0; i < MAX_TREE_DEPTH; i++) {
+		fPathForLeaves[i].type = 0;
+		fPathForLeaves[i].blockData = NULL;
+		fPathForLeaves[i].blockNumber = (uint32)-1;
+		fPathForData[i].type = 0;
+		fPathForData[i].blockData = NULL;
+		fPathForData[i].blockNumber = (uint32)-1;
+	}
+
 	fRoot = new(std::nothrow) BlockInDataFork;
 	if (fRoot == NULL) {
 		fInitStatus = B_NO_MEMORY;
@@ -37,11 +46,6 @@ TreeDirectory::TreeDirectory(Inode* inode)
 
 	memcpy((void*)fRoot,
 		DIR_DFORK_PTR(fInode->Buffer(), fInode->CoreInodeSize()), sizeof(BlockInDataFork));
-
-	for (int i = 0; i < MAX_TREE_DEPTH; i++) {
-		fPathForLeaves[i].blockData = NULL;
-		fPathForData[i].blockData = NULL;
-	}
 }
 
 
@@ -50,6 +54,10 @@ TreeDirectory::~TreeDirectory()
 	delete fRoot;
 	delete[] fExtents;
 	delete[] fSingleDirBlock;
+	for (int i = 0; i < MAX_TREE_DEPTH; i++) {
+		delete[] fPathForLeaves[i].blockData;
+		delete[] fPathForData[i].blockData;
+	}
 }
 
 
@@ -198,6 +206,8 @@ TreeDirectory::SearchAndFillPath(uint32 offset, int type)
 
 	TreePointer* ptrToNode = NULL;
 	TreeKey* offsetKey = NULL;
+	if (fRoot->NumRecords() > MaxRecordsPossibleRoot())
+		return B_BAD_DATA;
 	// Go down the root of the tree first
 	for (int i = fRoot->NumRecords() - 1; i >= 0; i--) {
 		offsetKey = GetKeyFromRoot(i + 1);
@@ -235,7 +245,7 @@ TreeDirectory::SearchAndFillPath(uint32 offset, int type)
 			TRACE("path node type:(%" B_PRId32 ")\n", path[i].type);
 			if (path[i].type != 2) {
 				// Size is not directory block size.
-				delete path[i].blockData;
+				delete[] path[i].blockData;
 				path[i].type = 0;
 				path[i].blockData = new(std::nothrow) char[len];
 				if (path[i].blockData == NULL)
@@ -254,7 +264,7 @@ TreeDirectory::SearchAndFillPath(uint32 offset, int type)
 		// The size of buffer should be the block size
 		len = volume->BlockSize();
 		if (path[i].type != 1) {
-			delete path[i].blockData;
+			delete[] path[i].blockData;
 			path[i].type = 0;
 			path[i].blockData = new(std::nothrow) char[len];
 			if (path[i].blockData == NULL)
@@ -460,7 +470,7 @@ TreeDirectory::SearchMapInAllExtent(uint64 blockNo, uint32& mapIndex)
 status_t
 TreeDirectory::Rewind()
 {
-	fCountOfFilledExtents = 0;
+	// Keep the gathered extents, they are still valid
 	fCurMapIndex = 0;
 	fOffset = 0;
 	fCurBlockNumber = 0;
@@ -478,6 +488,8 @@ TreeDirectory::GetNext(char* name, size_t* length, xfs_ino_t* ino)
 		if (status != B_OK)
 			return status;
 	}
+	if (fCountOfFilledExtents == 0 || fCurMapIndex >= fCountOfFilledExtents)
+		return B_ENTRY_NOT_FOUND;
 	status = FillBuffer(fSingleDirBlock, 0);
 	if (status != B_OK)
 		return status;
@@ -495,8 +507,9 @@ TreeDirectory::GetNext(char* name, size_t* length, xfs_ino_t* ino)
 	}
 
 	uint32 curDirectorySize = fInode->Size();
-	ExtentMapEntry& map = fExtents[fCurMapIndex];
-	while (fOffset != curDirectorySize) {
+	uint32 blockSize = fInode->DirBlockSize();
+	ExtentMapEntry map = fExtents[fCurMapIndex];
+	while (fOffset < curDirectorySize) {
 		blockNoFromAddress = BLOCKNO_FROM_ADDRESS(fOffset, volume);
 
 		TRACE("fOffset:(%" B_PRIu64 "), blockNoFromAddress:(%" B_PRIu32 ")\n",
@@ -531,18 +544,34 @@ TreeDirectory::GetNext(char* name, size_t* length, xfs_ino_t* ino)
 			fCurBlockNumber = blockNoFromAddress;
 		}
 
+		// Entries must not run past the end of the directory block
+		uint32 entryOffset = (char*)entry - fSingleDirBlock;
+		if (entryOffset + sizeof(ExtentUnusedEntry) > blockSize) {
+			ERROR("TreeDirectory::GetNext(): entry past block end\n");
+			return B_BAD_DATA;
+		}
+
 		ExtentUnusedEntry* unusedEntry = (ExtentUnusedEntry*)entry;
 
 		if (B_BENDIAN_TO_HOST_INT16(unusedEntry->freetag) == DIR2_FREE_TAG) {
 			TRACE("Unused entry found\n");
-			fOffset = fOffset + B_BENDIAN_TO_HOST_INT16(unusedEntry->length);
-			entry = (void*)
-				((char*)entry + B_BENDIAN_TO_HOST_INT16(unusedEntry->length));
+			uint16 unusedLength = B_BENDIAN_TO_HOST_INT16(unusedEntry->length);
+			if (unusedLength < sizeof(ExtentUnusedEntry)
+				|| entryOffset + unusedLength > blockSize) {
+				ERROR("TreeDirectory::GetNext(): bad unused entry\n");
+				return B_BAD_DATA;
+			}
+			fOffset = fOffset + unusedLength;
+			entry = (void*)((char*)entry + unusedLength);
 			continue;
 		}
 		ExtentDataEntry* dataEntry = (ExtentDataEntry*) entry;
+		if (entryOffset + EntrySize(dataEntry->namelen) > blockSize) {
+			ERROR("TreeDirectory::GetNext(): entry crosses block end\n");
+			return B_BAD_DATA;
+		}
 
-		uint16 currentOffset = (char*)dataEntry - fSingleDirBlock;
+		uint32 currentOffset = entryOffset;
 		TRACE("GetNext: fOffset:(%" B_PRIu64 "), currentOffset:(%" B_PRIu16 ")\n",
 			BLOCKOFFSET_FROM_ADDRESS(fOffset, fInode), currentOffset);
 
@@ -625,6 +654,11 @@ TreeDirectory::SearchForMapInDirectoryBlock(uint64 blockNo,
 	int entries, ExtentMapEntry** map, int type, int pathIndex)
 {
 	TRACE("SearchForMapInDirectoryBlock: blockNo:(%" B_PRIu64 ")\n", blockNo);
+	// The records must fit in the B+Tree leaf block
+	int maxEntries = (fInode->GetVolume()->BlockSize() - BlockLen())
+		/ EXTENT_SIZE;
+	if (entries > maxEntries)
+		entries = maxEntries;
 	for (int i = 0; i < entries; i++) {
 		FillMapEntry(i, map, type, pathIndex);
 		if ((*map)->br_startoff <= blockNo
@@ -645,10 +679,14 @@ TreeDirectory::SearchForHashInNodeBlock(uint32 hashVal)
 	if (header == NULL)
 		return B_NO_MEMORY;
 	NodeEntry* entry = (NodeEntry*)(fSingleDirBlock + NodeHeader::Size(fInode));
-	int count = header->Count();
+	uint32 count = header->Count();
 	delete header;
+	if (count > (fInode->DirBlockSize() - NodeHeader::Size(fInode))
+			/ sizeof(NodeEntry)) {
+		return 0;
+	}
 
-	for (int i = 0; i < count; i++) {
+	for (uint32 i = 0; i < count; i++) {
 		if (hashVal <= B_BENDIAN_TO_HOST_INT32(entry[i].hashval))
 			return B_BENDIAN_TO_HOST_INT32(entry[i].before);
 	}
@@ -667,16 +705,20 @@ TreeDirectory::Lookup(const char* name, size_t length, xfs_ino_t* ino)
 	Volume* volume = fInode->GetVolume();
 	status_t status;
 
-	ExtentMapEntry* targetMap = new(std::nothrow) ExtentMapEntry;
-	if (targetMap == NULL)
-		return B_NO_MEMORY;
+	ExtentMapEntry targetMapEntry;
+	ExtentMapEntry* targetMap = &targetMapEntry;
 	int pathIndex = -1;
 	uint32 rightOffset = LEAF_STARTOFFSET(volume->BlockLog());
+	uint32 blockSize = fInode->DirBlockSize();
 
 	// In node directories, the "node blocks" had a single level
 	// Here we could have multiple levels. With each iteration of
-	// the loop we go a level lower.
+	// the loop we go a level lower. Bound the depth so that a corrupt
+	// tree pointing back at itself cannot make us loop forever.
+	int nodeLevels = 0;
 	while (rightOffset != fOffsetOfSingleDirBlock && 1) {
+		if (++nodeLevels > MAX_TREE_DEPTH)
+			return B_BAD_DATA;
 		status = SearchAndFillPath(rightOffset, LEAF);
 		if (status != B_OK)
 			return status;
@@ -711,8 +753,10 @@ TreeDirectory::Lookup(const char* name, size_t length, xfs_ino_t* ino)
 		if (targetMap == NULL)
 			return B_BAD_VALUE;
 
-		FillBuffer(fSingleDirBlock, rightOffset - targetMap->br_startoff,
-			targetMap);
+		status = FillBuffer(fSingleDirBlock,
+			rightOffset - targetMap->br_startoff, targetMap);
+		if (status != B_OK)
+			return status;
 		fOffsetOfSingleDirBlock = rightOffset;
 		ExtentLeafHeader* dirBlock = ExtentLeafHeader::Create(fInode, fSingleDirBlock);
 		if (dirBlock == NULL)
@@ -725,35 +769,61 @@ TreeDirectory::Lookup(const char* name, size_t length, xfs_ino_t* ino)
 		}
 		if (dirBlock->Magic() == XFS_DA_NODE_MAGIC
 			|| dirBlock->Magic() == XFS_DA3_NODE_MAGIC) {
+			delete dirBlock;
 			rightOffset = SearchForHashInNodeBlock(hashValueOfRequest);
 			if (rightOffset == 0)
 				return B_ENTRY_NOT_FOUND;
-			delete dirBlock;
 			continue;
 		}
+		delete dirBlock;
+		return B_BAD_DATA;
 	}
 	// We now have the leaf block that might contain the entry we need.
 	// Else go to the right subling if it might contain it. Else break.
+	// A directory cannot have more leaf blocks than the inode has blocks,
+	// this bounds a corrupt sibling chain.
+	uint64 leavesLeft = fInode->BlockCount() + 1;
+
+	// Reading the data blocks reuses fSingleDirBlock, so the leaf entries
+	// are looked at in a copy of the leaf block.
+	char* leafBlock = new(std::nothrow) char[blockSize];
+	if (leafBlock == NULL)
+		return B_NO_MEMORY;
+	ArrayDeleter<char> leafBlockDeleter(leafBlock);
+
 	while (1) {
+		if (leavesLeft-- == 0)
+			return B_BAD_DATA;
+
+		memcpy(leafBlock, fSingleDirBlock, blockSize);
 		ExtentLeafHeader* leafHeader
-			= ExtentLeafHeader::Create(fInode, fSingleDirBlock);
+			= ExtentLeafHeader::Create(fInode, leafBlock);
 		if (leafHeader == NULL)
 			return B_NO_MEMORY;
 		ExtentLeafEntry* leafEntry
-			= (ExtentLeafEntry*)(fSingleDirBlock + ExtentLeafHeader::Size(fInode));
+			= (ExtentLeafEntry*)(leafBlock + ExtentLeafHeader::Size(fInode));
 
 		int numberOfLeafEntries = leafHeader->Count();
+		uint32 nextLeaf = leafHeader->Forw();
+		delete leafHeader;
 		TRACE("numberOfLeafEntries:(%" B_PRId32 ")\n", numberOfLeafEntries);
+		if ((uint32)numberOfLeafEntries
+				> (blockSize - ExtentLeafHeader::Size(fInode))
+					/ sizeof(ExtentLeafEntry)) {
+			return B_BAD_DATA;
+		}
+		if (numberOfLeafEntries == 0)
+			return B_ENTRY_NOT_FOUND;
 		int left = 0;
 		int right = numberOfLeafEntries - 1;
 
 		hashLowerBound<ExtentLeafEntry>(leafEntry, left, right, hashValueOfRequest);
 
-		uint32 nextLeaf = leafHeader->Forw();
 		uint32 lastHashVal = B_BENDIAN_TO_HOST_INT32(
 			leafEntry[numberOfLeafEntries - 1].hashval);
 
-		while (B_BENDIAN_TO_HOST_INT32(leafEntry[left].hashval)
+		while (left < numberOfLeafEntries
+			&& B_BENDIAN_TO_HOST_INT32(leafEntry[left].hashval)
 				== hashValueOfRequest) {
 			uint32 address = B_BENDIAN_TO_HOST_INT32(leafEntry[left].address);
 			if (address == 0) {
@@ -767,6 +837,8 @@ TreeDirectory::Lookup(const char* name, size_t length, xfs_ino_t* ino)
 			TRACE("BlockNumber:(%" B_PRIu32 "), offset:(%" B_PRIu32 ")\n", dataBlockNumber, offset);
 
 			status = SearchAndFillPath(dataBlockNumber, DATA);
+			if (status != B_OK)
+				return status;
 			int pathIndex = -1;
 			for (int i = 0; i < MAX_TREE_DEPTH; i++) {
 				if (fPathForData[i].type == 2) {
@@ -785,13 +857,19 @@ TreeDirectory::Lookup(const char* name, size_t length, xfs_ino_t* ino)
 			if (targetMap == NULL)
 				return B_BAD_VALUE;
 
-			FillBuffer(fSingleDirBlock,
+			status = FillBuffer(fSingleDirBlock,
 				dataBlockNumber - targetMap->br_startoff, targetMap);
+			if (status != B_OK)
+				return status;
 			fOffsetOfSingleDirBlock = dataBlockNumber;
 
 			TRACE("offset:(%" B_PRIu32 ")\n", offset);
+			if (offset + sizeof(ExtentDataEntry) > blockSize)
+				return B_BAD_DATA;
 			ExtentDataEntry* entry
 				= (ExtentDataEntry*)(fSingleDirBlock + offset);
+			if (offset + EntrySize(entry->namelen) > blockSize)
+				return B_BAD_DATA;
 
 			if (xfs_name_comp(name, length, entry->name, entry->namelen)) {
 				*ino = B_BENDIAN_TO_HOST_INT64(entry->inumber);
@@ -824,15 +902,16 @@ TreeDirectory::Lookup(const char* name, size_t length, xfs_ino_t* ino)
 			if (targetMap == NULL)
 				return B_BAD_VALUE;
 
-			FillBuffer(fSingleDirBlock,
+			status = FillBuffer(fSingleDirBlock,
 				nextLeaf - targetMap->br_startoff, targetMap);
+			if (status != B_OK)
+				return status;
 			fOffsetOfSingleDirBlock = nextLeaf;
 
 			continue;
 		} else {
 			break;
 		}
-		delete leafHeader;
 	}
 	return B_ENTRY_NOT_FOUND;
 }

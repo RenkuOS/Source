@@ -63,6 +63,7 @@ class CamDevice {
 
 	virtual status_t	SuggestVideoFrame(uint32 &width, uint32 &height);
 	virtual status_t	AcceptVideoFrame(uint32 &width, uint32 &height);
+	virtual status_t	PreferredVideoFrame(uint32 &width, uint32 &height);
 	virtual status_t	SetVideoFrame(BRect rect);
 	virtual BRect		VideoFrame() const { return fVideoFrame; };
 	virtual status_t	SetScale(float scale);
@@ -126,6 +127,11 @@ class CamDevice {
 									uint16 index, uint16 length, void* data);
 	virtual status_t	ProbeSensor();
 	CamSensor			*CreateSensor(const char *name);
+
+	static size_t		_IsochronousPayloadSize(
+							const BUSBEndpoint* endpoint);
+			void		_WriteStreamPackets(const uint8* data,
+							size_t length);
 		status_t		fInitStatus;
 		flavor_info		fFlavorInfo;
 		media_format	fMediaFormat;

@@ -11,6 +11,8 @@
 
 #include <Application.h>
 #include <Box.h>
+#include <Button.h>
+#include <GroupView.h>
 #include <Catalog.h>
 #include <CheckBox.h>
 #include <Locale.h>
@@ -18,13 +20,16 @@
 #include <MenuField.h>
 #include <StringView.h>
 #include <TextControl.h>
+#include <String.h>
 #include <Window.h>
 
 #include "Settings.h"
 #include "VideoConsumer.h"
 
 
+class BDiscreteParameter;
 class BMediaRoster;
+class BParameterWeb;
 
 
 enum {
@@ -42,13 +47,20 @@ enum {
 	msg_passiveftp	= 'pasv',
 	msg_pswrd_text	= 'pstx',
 
+	msg_capture_now	= 'capn',
+
 	msg_start		= 'strt',
 	msg_stop		= 'stop',
 
 	msg_setup		= 'setp',
 	msg_video		= 'vdeo',
 
-	msg_control_win = 'ctlw'
+	msg_control_win = 'ctlw',
+
+	msg_retry		= 'rtry',
+	msg_camera		= 'came',
+	msg_resolution	= 'reso',
+	msg_media_prefs	= 'mprf'
 };
 
 
@@ -104,6 +116,14 @@ public:
 private:
 			status_t		_SetUpNodes();
 			void			_TearDownNodes();
+			void			_ConnectCamera();
+			status_t		_FindCamera(media_node& node);
+			int32			_ListCameras(live_node_info* cameras,
+								int32 capacity);
+			void			_UpdateCameraMenu();
+			BDiscreteParameter* _FindResolution(BParameterWeb* web);
+			void			_UpdateResolutionMenu();
+			void			_SetResolution(int32 value);
 
 			BMediaRoster*	fMediaRoster;
 			media_node		fTimeSourceNode;
@@ -111,6 +131,7 @@ private:
 			VideoConsumer*	fVideoConsumer;
 			media_output	fProducerOut;
 			media_input		fConsumerIn;
+			bool			fConnected;
 			VideoWindow*	fWindow;
 			port_id			fPort;
 			ControlWindow*	fVideoControlWindow;
@@ -131,7 +152,13 @@ public:
 
 			BView*			VideoView();
 			BStringView*	StatusLine();
-			void			ToggleMenuOnOff();
+			void			SetVideoEnabled(bool enabled);
+			void			SetCameras(const BMessage& names,
+								const char* current);
+			const char*		CameraName() const;
+			void			SetResolutions(const BMessage& sizes,
+								int32 current);
+			void			ShowVideo();
 
 			void			ErrorAlert(const char*, status_t);
 
@@ -149,6 +176,7 @@ private:
 
 			BView*			fVideoView;
 			BTextView*		fErrorView;
+			BGroupView*		fErrorGroup;
 
 			BTextControl*	fFileName;
 			BBox*			fCaptureSetupBox;
@@ -164,6 +192,7 @@ private:
 			BTextControl*	fPassword;
 			BTextControl*	fDirectory;
 			BCheckBox*		fPassiveFtp;
+			BButton*		fCaptureNowButton;
 			BBox*			fStatusBox;
 			BStringView*	fStatusLine;
 
@@ -172,14 +201,20 @@ private:
 			Settings*		fSettings;
 
 			BMenu* 			fMenu;
+			BMenu*			fCameraMenu;
+			BMenu*			fResolutionMenu;
 
 			StringValueSetting*		fServerSetting;
 			StringValueSetting*		fLoginSetting;
 			StringValueSetting*		fPasswordSetting;
 			StringValueSetting*		fDirectorySetting;
+			StringValueSetting*		fLocalDirectorySetting;
+			BString					fLocalDirectoryDefault;
+			bool					fDirectoryIsLocal;
 			BooleanValueSetting*	fPassiveFtpSetting;
 			StringValueSetting*		fFilenameSetting;
 			StringValueSetting*		fImageFormatSettings;
+			StringValueSetting*		fCameraSetting;
 
 			EnumeratedStringValueSetting*	fUploadClientSetting;
 			EnumeratedStringValueSetting*	fCaptureRateSetting;

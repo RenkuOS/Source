@@ -53,7 +53,10 @@ public:
 									{ return fSectorSize / 2; }
 			uint32				BlockSize() const { return fBlockSize; }
 			ino_t				GetNextInodeID() { return ++fLargestInodeID; }
-			Chunk*				SystemChunk() const { return fChunk; }
+			BTree*				ChunkTree() const { return fChunkTree; }
+			off_t				NumBlocks() const
+									{ return fSuperBlock.TotalSize()
+										/ fBlockSize; }
 			Journal*			GetJournal() const { return fJournal; }
 			ExtentAllocator*	GetAllocator() const { return fExtentAllocator; }
 
@@ -71,6 +74,8 @@ public:
 
 			status_t			FindBlock(off_t logical, fsblock_t& physical);
 			status_t			FindBlock(off_t logical, off_t& physical);
+			status_t			FindSystemBlock(off_t logical,
+									fsblock_t& physical);
 			status_t			GetNewBlock(uint64& logical, fsblock_t& physical,
 									uint64 start = (uint64)-1,
 									uint64 flags = BTRFS_BLOCKGROUP_FLAG_METADATA);
@@ -91,7 +96,14 @@ private:
 			Inode*				fRootNode;
 
 			ExtentAllocator*	fExtentAllocator;
-			Chunk*				fChunk;
+			Chunk*				_FindSystemChunk(off_t logical) const;
+			void				_DeleteSystemChunks();
+
+			// The chunks of the superblock's sys_chunk_array. An entry takes
+			// at least 97 of its 2048 bytes, so there are at most 21.
+	static	const int32			kMaxSystemChunks = 32;
+			Chunk*				fSystemChunks[kMaxSystemChunks];
+			int32				fSystemChunkCount;
 			Journal*			fJournal;
 			BTree*				fChunkTree;
 			BTree*				fRootTree;

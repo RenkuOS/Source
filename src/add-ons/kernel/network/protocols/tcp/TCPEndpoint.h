@@ -101,6 +101,7 @@ private:
 							net_buffer* buffer);
 			int32		_SegmentReceived(tcp_segment_header& segment,
 							net_buffer* buffer);
+			bool		_RetireForSynchronize(tcp_segment_header& segment);
 			int32		_Receive(tcp_segment_header& segment,
 							net_buffer* buffer);
 			void		_UpdateTimestamps(tcp_segment_header& segment,

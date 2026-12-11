@@ -227,6 +227,11 @@ struct nvme_register_data {
 #define NVME_MODEL_NUMBER_LENGTH	NVME_MODEL_NUMBER_CHARACTERS + 1
 
 /**
+ * Length of the string for the firmware revision
+ */
+#define NVME_FIRMWARE_REVISION_LENGTH	NVME_FIRMWARE_REVISION_CHARACTERS + 1
+
+/**
  * @brief Controller information
  */
 struct nvme_ctrlr_stat {
@@ -290,6 +295,11 @@ struct nvme_ctrlr_stat {
 	 * Model number
 	 */
 	char			mn[NVME_MODEL_NUMBER_LENGTH];
+
+	/**
+	 * Firmware revision
+	 */
+	char			fr[NVME_FIRMWARE_REVISION_LENGTH];
 
 	/**
 	 * Maximum transfer size.
@@ -581,6 +591,24 @@ extern int nvme_ctrlr_stat(struct nvme_ctrlr *ctrlr,
 extern int nvme_ctrlr_data(struct nvme_ctrlr *ctrlr,
 			   struct nvme_ctrlr_data *cdata,
 			   struct nvme_register_data *rdata);
+
+/**
+ * @brief Reset a controller that stopped completing commands
+ *
+ * @param ctrlr		Controller handle
+ *
+ * Disables all queues, resets and re-initializes the controller and
+ * re-creates the active I/O queue pairs. Every command that was queued or
+ * outstanding is completed with NVME_SC_ABORTED_BY_REQUEST (not retried):
+ * the caller must resubmit it. Features set with nvme_ctrlr_set_feature()
+ * return to their defaults.
+ *
+ * This function is thread safe.
+ *
+ * @return 0 on success and -1 if the controller could not be reset (it is
+ * then marked failed).
+ */
+extern int nvme_ctrlr_reset_hung(struct nvme_ctrlr *ctrlr);
 
 /**
  * @brief Get a specific feature of a controller

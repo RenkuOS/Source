@@ -13,6 +13,8 @@
 #include <HttpRequest.h>
 
 #include <arpa/inet.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 
 #include <cstdlib>
@@ -763,7 +765,18 @@ BHttpRequest::_MakeRequest()
 								chunkHeader.Length() - semiColonIndex);
 						}
 
-						chunkSize = strtol(chunkHeader.String(), NULL, 16);
+						// The size must be a hex number that leaves room
+						// for the closing CR+LF.
+						char* end = NULL;
+						errno = 0;
+						long size = strtol(chunkHeader.String(), &end, 16);
+						if (errno != 0 || end == chunkHeader.String()
+							|| size < 0 || size > (long)(SSIZE_MAX - 2)) {
+							readError = B_BAD_DATA;
+							break;
+						}
+
+						chunkSize = size;
 						if (chunkSize == 0)
 							fRequestStatus = kRequestContentReceived;
 

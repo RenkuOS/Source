@@ -121,10 +121,10 @@ struct goodix_device {
 	bool				invertY;
 
 	mutex				lock;
+	mutex				busLock;	// the poller's transfers
 	ConditionVariable	condition;
 	int32				openCount;
-	thread_id			thread;
-	bool				running;
+	thread_id			thread;		// the current poller, or -1
 
 	// the latest report and how many there were
 	tablet_movement		movement;
@@ -433,13 +433,24 @@ static status_t
 goodix_poll_thread(void* data)
 {
 	goodix_device* device = (goodix_device*)data;
+	const thread_id self = find_thread(NULL);
 	uint8 buffer[1 + GOODIX_CONTACT_SIZE];
 
-	while (device->running) {
+	// Run only as long as this is the device's poller: an open right after
+	// a close may already have started the next one before this one has
+	// noticed that it should stop, so a flag shared by both would keep both
+	// running.
+	while (atomic_get(&device->thread) == self) {
 		snooze(kPollInterval);
+
+		// The previous poller may still be in its last pass.
+		MutexLocker busLocker(device->busLock);
+		if (atomic_get(&device->thread) != self)
+			break;
 
 		if (goodix_read(device, GOODIX_REG_STATUS, buffer, sizeof(buffer))
 				!= B_OK) {
+			busLocker.Unlock();
 			if (device->errors++ < 5)
 				ERROR("cannot read the touch status\n");
 			snooze(100000);
@@ -450,6 +461,7 @@ goodix_poll_thread(void* data)
 
 		uint32 contacts = buffer[0] & 0x0f;
 		goodix_write8(device, GOODIX_REG_STATUS, 0);
+		busLocker.Unlock();
 		if (contacts > GOODIX_MAX_CONTACTS)
 			continue;
 
@@ -489,12 +501,12 @@ goodix_open(void* deviceCookie, const char* path, int openMode,
 	cookie->closed = false;
 
 	if (device->openCount++ == 0) {
-		device->running = true;
-		device->thread = spawn_kernel_thread(goodix_poll_thread,
-			"goodix touch poller", B_URGENT_DISPLAY_PRIORITY, device);
+		// The thread only starts once resumed, after its ID is stored.
+		atomic_set(&device->thread, spawn_kernel_thread(goodix_poll_thread,
+			"goodix touch poller", B_URGENT_DISPLAY_PRIORITY, device));
 		if (device->thread < 0) {
 			status_t status = device->thread;
-			device->running = false;
+			atomic_set(&device->thread, -1);
 			device->openCount--;
 			delete cookie;
 			return status;
@@ -519,9 +531,9 @@ goodix_close(void* _cookie)
 
 	thread_id thread = -1;
 	if (--device->openCount == 0) {
-		device->running = false;
+		// This stops the poller (see goodix_poll_thread()).
 		thread = device->thread;
-		device->thread = -1;
+		atomic_set(&device->thread, -1);
 	}
 	locker.Unlock();
 
@@ -761,7 +773,6 @@ goodix_init_driver(device_node* node, void** _cookie)
 	device->swapXY = device->invertX = device->invertY = false;
 	device->openCount = 0;
 	device->thread = -1;
-	device->running = false;
 	memset(&device->movement, 0, sizeof(device->movement));
 	device->generation = 0;
 	device->touching = false;
@@ -770,6 +781,7 @@ goodix_init_driver(device_node* node, void** _cookie)
 	device->clickCount = 0;
 	device->errors = 0;
 	mutex_init(&device->lock, "goodix touch");
+	mutex_init(&device->busLock, "goodix touch bus");
 	device->condition.Init(device, "goodix touch");
 
 	status_t status = B_OK;
@@ -872,6 +884,7 @@ goodix_uninit_driver(void* cookie)
 	delete_area(device->twiArea);
 	delete_area(device->ccuArea);
 	mutex_destroy(&device->lock);
+	mutex_destroy(&device->busLock);
 	delete device;
 }
 

@@ -88,6 +88,12 @@ main(int argc, const char* const* argv)
 	netAddr.SetTo(sockaddr);
 	checkNetAddr(netAddr, htonl(0x7F000001), htons(54321));
 
+	if (netAddr.SetTo("localhost", "tcp", "ftp") != B_OK) {
+		fprintf(stderr, "failed to set localhost address for tcp/ftp\n");
+		exit(1);
+	}
+	checkNetAddr(netAddr, htonl(0x7F000001), htons(21));
+
 	printf("Everything went fine.\n");
 	
 	return 0;

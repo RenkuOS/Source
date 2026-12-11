@@ -20,11 +20,13 @@
 #include <MediaNode.h>
 #include <MediaRoster.h>
 #include <MediaTheme.h>
+#include <ParameterWeb.h>
 #include <Menu.h>
 #include <MenuBar.h>
 #include <MenuItem.h>
 #include <Path.h>
 #include <PopUpMenu.h>
+#include <Roster.h>
 #include <scheduler.h>
 #include <TabView.h>
 #include <TextControl.h>
@@ -82,6 +84,7 @@ CodyCam::CodyCam()
 	BApplication("application/x-vnd.Haiku-CodyCam"),
 	fMediaRoster(NULL),
 	fVideoConsumer(NULL),
+	fConnected(false),
 	fWindow(NULL),
 	fPort(0),
 	fVideoControlWindow(NULL)
@@ -137,10 +140,25 @@ CodyCam::ReadyToRun()
 		B_NOT_ZOOMABLE | B_NOT_V_RESIZABLE
 		| B_AUTO_UPDATE_SIZE_LIMITS, &fPort);
 
-	if (_SetUpNodes() != B_OK)
-		fWindow->ToggleMenuOnOff();
+	_ConnectCamera();
+}
 
-	((VideoWindow*)fWindow)->ApplyControls();
+
+/*!	Connects the camera to the window, showing the video or what went
+	wrong, and enables the controls that need a camera accordingly.
+*/
+void
+CodyCam::_ConnectCamera()
+{
+	bool connected = _SetUpNodes() == B_OK;
+	if (connected)
+		fWindow->ShowVideo();
+	fWindow->SetVideoEnabled(connected);
+	_UpdateCameraMenu();
+	_UpdateResolutionMenu();
+
+	// the new video consumer starts with no settings
+	fWindow->ApplyControls();
 }
 
 
@@ -149,6 +167,11 @@ CodyCam::QuitRequested()
 {
 	_TearDownNodes();
 	snooze(100000);
+
+	if (fWindow != NULL && fWindow->Lock()) {
+		fWindow->Quit();
+		fWindow = NULL;
+	}
 
 	return true;
 }
@@ -202,6 +225,23 @@ CodyCam::MessageReceived(BMessage* message)
 			fVideoControlWindow = NULL;
 			break;
 
+		case msg_resolution:
+		{
+			int32 value;
+			if (message->FindInt32("value", &value) == B_OK)
+				_SetResolution(value);
+			break;
+		}
+
+		case msg_retry:
+			if (fVideoControlWindow != NULL) {
+				fVideoControlWindow->PostMessage(B_QUIT_REQUESTED);
+				fVideoControlWindow = NULL;
+			}
+			_TearDownNodes();
+			_ConnectCamera();
+			break;
+
 		default:
 			BApplication::MessageReceived(message);
 			break;
@@ -231,11 +271,13 @@ CodyCam::_SetUpNodes()
 
 	/* find a video producer node */
 	INFO("CodyCam acquiring VideoInput node\n");
-	status = fMediaRoster->GetVideoInput(&fProducerNode);
+	status = _FindCamera(fProducerNode);
 	if (status != B_OK) {
-		BString text(B_TRANSLATE("Cannot find a video source.\n"
-			"You need a webcam to use %appname%."));
-		text.ReplaceFirst("%appname%", B_TRANSLATE_SYSTEM_NAME("CodyCam"));
+		fProducerNode = media_node::null;
+		BString text(B_TRANSLATE("No camera found.\n\n"
+			"Connect a webcam and choose \"Try again\". If it is already "
+			"connected, restarting the media services in the Media "
+			"preferences can help."));
 		fWindow->ErrorAlert(text, status);
 		return status;
 	}
@@ -297,6 +339,7 @@ CodyCam::_SetUpNodes()
 			"the video window"), status);
 		return status;
 	}
+	fConnected = true;
 
 
 	/* set time sources */
@@ -377,6 +420,152 @@ CodyCam::_SetUpNodes()
 }
 
 
+/*!	Lists the cameras: the live nodes that come from a physical input and
+	produce raw video. Returns how many were found.
+*/
+int32
+CodyCam::_ListCameras(live_node_info* cameras, int32 capacity)
+{
+	if (fMediaRoster == NULL)
+		return 0;
+
+	live_node_info nodes[32];
+	int32 count = B_COUNT_OF(nodes);
+	if (fMediaRoster->GetLiveNodes(nodes, &count, NULL, NULL, NULL,
+			B_BUFFER_PRODUCER | B_PHYSICAL_INPUT) != B_OK) {
+		return 0;
+	}
+
+	// sound inputs are physical inputs too
+	int32 found = 0;
+	for (int32 i = 0; i < count && found < capacity; i++) {
+		media_output outputs[8];
+		int32 outputCount = 0;
+		if (fMediaRoster->GetAllOutputsFor(nodes[i].node, outputs,
+				B_COUNT_OF(outputs), &outputCount) != B_OK) {
+			continue;
+		}
+		for (int32 j = 0; j < outputCount; j++) {
+			if (outputs[j].format.type == B_MEDIA_RAW_VIDEO) {
+				cameras[found++] = nodes[i];
+				break;
+			}
+		}
+	}
+	return found;
+}
+
+
+/*!	Gets the camera chosen in the Camera menu if it is there, otherwise the
+	video input of the Media preferences.
+*/
+status_t
+CodyCam::_FindCamera(media_node& node)
+{
+	const char* wanted = fWindow->CameraName();
+	if (wanted != NULL && wanted[0] != '\0') {
+		live_node_info cameras[16];
+		int32 count = _ListCameras(cameras, B_COUNT_OF(cameras));
+		for (int32 i = 0; i < count; i++) {
+			if (strcmp(cameras[i].name, wanted) == 0
+				&& fMediaRoster->GetNodeFor(cameras[i].node.node, &node)
+					== B_OK) {
+				return B_OK;
+			}
+		}
+	}
+	return fMediaRoster->GetVideoInput(&node);
+}
+
+
+void
+CodyCam::_UpdateCameraMenu()
+{
+	live_node_info cameras[16];
+	int32 count = _ListCameras(cameras, B_COUNT_OF(cameras));
+
+	BMessage names;
+	for (int32 i = 0; i < count; i++)
+		names.AddString("name", cameras[i].name);
+
+	live_node_info current;
+	if (fProducerNode == media_node::null
+		|| fMediaRoster->GetLiveNodeInfo(fProducerNode, &current) != B_OK) {
+		current.name[0] = '\0';
+	}
+	fWindow->SetCameras(names, current.name);
+}
+
+
+/*!	The camera's sizes, published by usb_webcam as a discrete parameter of
+	kind B_RESOLUTION, or NULL. The parameter belongs to \a web.
+*/
+BDiscreteParameter*
+CodyCam::_FindResolution(BParameterWeb* web)
+{
+	for (int32 i = 0; i < web->CountParameters(); i++) {
+		BParameter* parameter = web->ParameterAt(i);
+		if (parameter->Type() == BParameter::B_DISCRETE_PARAMETER
+			&& strcmp(parameter->Kind(), B_RESOLUTION) == 0) {
+			return static_cast<BDiscreteParameter*>(parameter);
+		}
+	}
+	return NULL;
+}
+
+
+void
+CodyCam::_UpdateResolutionMenu()
+{
+	BMessage sizes;
+	int32 current = -1;
+
+	BParameterWeb* web = NULL;
+	if (fProducerNode != media_node::null
+		&& fMediaRoster->GetParameterWebFor(fProducerNode, &web) == B_OK
+		&& web != NULL) {
+		BDiscreteParameter* resolution = _FindResolution(web);
+		if (resolution != NULL) {
+			for (int32 i = 0; i < resolution->CountItems(); i++) {
+				sizes.AddString("name", resolution->ItemNameAt(i));
+				sizes.AddInt32("value", resolution->ItemValueAt(i));
+			}
+			size_t size = sizeof(current);
+			bigtime_t when;
+			if (resolution->GetValue(&current, &size, &when) != B_OK)
+				current = -1;
+		}
+	}
+	delete web;
+
+	fWindow->SetResolutions(sizes, current);
+}
+
+
+/*!	Chooses the size of the camera and reconnects, since the size is only
+	taken when connecting.
+*/
+void
+CodyCam::_SetResolution(int32 value)
+{
+	BParameterWeb* web = NULL;
+	if (fProducerNode == media_node::null
+		|| fMediaRoster->GetParameterWebFor(fProducerNode, &web) != B_OK
+		|| web == NULL) {
+		return;
+	}
+
+	BDiscreteParameter* resolution = _FindResolution(web);
+	status_t status = B_ERROR;
+	if (resolution != NULL)
+		status = resolution->SetValue(&value, sizeof(value), 0);
+	delete web;
+
+	if (status == B_OK)
+		PostMessage(msg_retry);
+}
+
+
 void
 CodyCam::_TearDownNodes()
 {
@@ -391,16 +580,23 @@ CodyCam::_TearDownNodes()
 		fMediaRoster->StopNode(fVideoConsumer->Node(), 0, true);
 
 		/* disconnect */
-		fMediaRoster->Disconnect(fProducerOut.node.node, fProducerOut.source,
-			fConsumerIn.node.node, fConsumerIn.destination);
-
-		if (fProducerNode != media_node::null) {
-			INFO("CodyCam releasing fProducerNode\n");
-			fMediaRoster->ReleaseNode(fProducerNode);
-			fProducerNode = media_node::null;
+		if (fConnected) {
+			fMediaRoster->Disconnect(fProducerOut.node.node,
+				fProducerOut.source, fConsumerIn.node.node,
+				fConsumerIn.destination);
+			fConnected = false;
 		}
+
 		fMediaRoster->ReleaseNode(fVideoConsumer->Node());
 		fVideoConsumer = NULL;
+		fPort = 0;
+	}
+
+	// a camera may be found without a window to show it in
+	if (fProducerNode != media_node::null) {
+		INFO("CodyCam releasing fProducerNode\n");
+		fMediaRoster->ReleaseNode(fProducerNode);
+		fProducerNode = media_node::null;
 	}
 }
 
@@ -426,8 +622,14 @@ VideoWindow::VideoWindow(const char* title, window_type type,
 	strcpy(fFtpInfo.loginText, "login");
 	strcpy(fFtpInfo.passwordText, "password");
 	strcpy(fFtpInfo.directoryText, "directory");
+	fFtpInfo.localDirectoryText[0] = '\0';
+	fDirectoryIsLocal = false;
 
 	_SetUpSettings("codycam", "");
+	strlcpy(fFtpInfo.directoryText, fDirectorySetting->Value(),
+		sizeof(fFtpInfo.directoryText));
+	strlcpy(fFtpInfo.localDirectoryText, fLocalDirectorySetting->Value(),
+		sizeof(fFtpInfo.localDirectoryText));
 
 	BMenuBar* menuBar = new BMenuBar("menu bar");
 
@@ -437,6 +639,13 @@ VideoWindow::VideoWindow(const char* title, window_type type,
 	menuItem = new BMenuItem(B_TRANSLATE("Video settings"),
 		new BMessage(msg_video), 'P');
 	menuItem->SetTarget(be_app);
+	fMenu->AddItem(menuItem);
+
+	fMenu->AddSeparatorItem();
+
+	menuItem = new BMenuItem(B_TRANSLATE("Take picture now"),
+		new BMessage(msg_capture_now), 'T');
+	menuItem->SetTarget(this);
 	fMenu->AddItem(menuItem);
 
 	fMenu->AddSeparatorItem();
@@ -460,6 +669,15 @@ VideoWindow::VideoWindow(const char* title, window_type type,
 
 	menuBar->AddItem(fMenu);
 
+	// filled once the cameras are known
+	fCameraMenu = new BMenu(B_TRANSLATE("Camera"));
+	menuBar->AddItem(fCameraMenu);
+
+	fResolutionMenu = new BMenu(B_TRANSLATE("Resolution"));
+	fResolutionMenu->SetRadioMode(true);
+	fResolutionMenu->SetEnabled(false);
+	fCameraMenu->AddItem(fResolutionMenu);
+
 	/* add some controls */
 	_BuildCaptureControls();
 
@@ -468,7 +686,8 @@ VideoWindow::VideoWindow(const char* title, window_type type,
 	box->SetLayout(layout);
 	layout->SetInsets(2, 2, 2, 2);
 	box->AddChild(fVideoView);
-	box->AddChild(fErrorView);
+	box->AddChild(fErrorGroup);
+	fErrorGroup->Hide();
 
 	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
 		.Add(menuBar)
@@ -512,6 +731,26 @@ VideoWindow::MessageReceived(BMessage* message)
 	message->FindPointer((const char*)"source", (void**)&control);
 
 	switch (message->what) {
+		case msg_camera:
+		{
+			const char* name;
+			if (message->FindString("name", &name) == B_OK) {
+				fCameraSetting->ValueChanged(name);
+				be_app->PostMessage(msg_retry);
+			}
+			return;
+		}
+
+		case msg_media_prefs:
+			be_roster->Launch("application/x-vnd.Haiku-Media");
+			return;
+
+		case msg_capture_now:
+			// with the current settings, like a timed capture
+			if (*fPortPtr)
+				write_port(*fPortPtr, CAPTURE_NOW, NULL, 0);
+			return;
+
 		case msg_filename:
 			if (control != NULL) {
 				strlcpy(fFtpInfo.fileNameText,
@@ -569,9 +808,19 @@ VideoWindow::MessageReceived(BMessage* message)
 			break;
 
 		case msg_directory:
-			if (control != NULL) {
+			// the folder of the pictures for "Local", the one on the
+			// server otherwise
+			if (control != NULL && fDirectoryIsLocal) {
+				strlcpy(fFtpInfo.localDirectoryText,
+					((BTextControl*)control)->Text(),
+					sizeof(fFtpInfo.localDirectoryText));
+				fLocalDirectorySetting->ValueChanged(
+					fFtpInfo.localDirectoryText);
+			} else if (control != NULL) {
 				strlcpy(fFtpInfo.directoryText,
-					((BTextControl*)control)->Text(), 64);
+					((BTextControl*)control)->Text(),
+					sizeof(fFtpInfo.directoryText));
+				fDirectorySetting->ValueChanged(fFtpInfo.directoryText);
 				FTPINFO("directory = '%s'\n", fFtpInfo.directoryText);
 			}
 			break;
@@ -619,6 +868,28 @@ VideoWindow::_BuildCaptureControls()
 
 	fErrorView = new BTextView("error");
 	fErrorView->SetViewColor(ui_color(B_PANEL_BACKGROUND_COLOR));
+
+	// what to do when there is no video: shown in its place
+	BButton* mediaButton = new BButton("Media preferences",
+		B_TRANSLATE("Media preferences" B_UTF8_ELLIPSIS),
+		new BMessage(msg_media_prefs));
+	mediaButton->SetTarget(this);
+	BButton* retryButton = new BButton("Try again", B_TRANSLATE("Try again"),
+		new BMessage(msg_retry));
+	retryButton->SetTarget(be_app);
+
+	fErrorGroup = new BGroupView("error group", B_VERTICAL);
+	BLayoutBuilder::Group<>(fErrorGroup)
+		.SetInsets(B_USE_SMALL_SPACING)
+		.Add(fErrorView)
+		.AddGroup(B_HORIZONTAL)
+			.AddGlue()
+			.Add(mediaButton)
+			.Add(retryButton)
+			.AddGlue()
+			.End();
+	fErrorGroup->SetExplicitMinSize(BSize(VIDEO_SIZE_X, VIDEO_SIZE_Y));
+	fErrorGroup->SetExplicitMaxSize(BSize(VIDEO_SIZE_X, VIDEO_SIZE_Y));
 
 	// Capture controls
 	BGridLayout* controlsLayout = new BGridLayout(B_USE_DEFAULT_SPACING,
@@ -668,11 +939,16 @@ VideoWindow::_BuildCaptureControls()
 	fCaptureRateSelector = new BMenuField("Rate", B_TRANSLATE("Rate:"),
 		fCaptureRateMenu);
 
+	fCaptureNowButton = new BButton("Capture now",
+		B_TRANSLATE("Take picture now"), new BMessage(msg_capture_now));
+	fCaptureNowButton->SetTarget(this);
+
 	BLayoutBuilder::Grid<>(controlsLayout)
 		.AddTextControl(fFileName, 0, 0)
 		.AddMenuField(fImageFormatSelector, 0, 1)
 		.AddMenuField(fCaptureRateSelector, 0, 2)
-		.Add(BSpaceLayoutItem::CreateGlue(), 0, 3, 2, 1);
+		.Add(BSpaceLayoutItem::CreateGlue(), 0, 3, 2, 1)
+		.Add(fCaptureNowButton, 1, 4);
 
 	// FTP setup box
 	BGridLayout* ftpLayout = new BGridLayout(B_USE_DEFAULT_SPACING,
@@ -720,8 +996,14 @@ VideoWindow::_BuildCaptureControls()
 	// BeOS HideTyping() seems broken, it empties the text
 	fPassword->SetText(fPasswordSetting->Value());
 
-	fDirectory = new BTextControl("Directory", B_TRANSLATE("Directory:"),
-		fDirectorySetting->Value(), new BMessage(msg_directory));
+	BMenuItem* client = fUploadClientMenu->FindMarked();
+	fDirectoryIsLocal = client != NULL
+		&& fUploadClientMenu->IndexOf(client) == 2;
+	fDirectory = new BTextControl("Directory",
+		fDirectoryIsLocal ? B_TRANSLATE("Folder:") : B_TRANSLATE("Directory:"),
+		fDirectoryIsLocal
+			? fLocalDirectorySetting->Value() : fDirectorySetting->Value(),
+		new BMessage(msg_directory));
 	fDirectory->SetTarget(this);
 
 	fPassiveFtp = new BCheckBox("Passive FTP", B_TRANSLATE("Passive FTP"),
@@ -774,13 +1056,25 @@ VideoWindow::ErrorAlert(const char* message, status_t err)
 	fErrorView->MakeSelectable(false);
 	fErrorView->SetWordWrap(true);
 	fErrorView->SetAlignment(B_ALIGN_CENTER);
-	fErrorView->SetExplicitMinSize(BSize(VIDEO_SIZE_X, VIDEO_SIZE_Y));
-	fErrorView->SetExplicitMaxSize(BSize(VIDEO_SIZE_X, VIDEO_SIZE_Y));
-	fErrorView->Show();
-	fVideoView->Hide();
+	if (fErrorGroup->IsHidden(fErrorGroup))
+		fErrorGroup->Show();
+	if (!fVideoView->IsHidden(fVideoView))
+		fVideoView->Hide();
 	Unlock();
 
 	printf("%s\n%s [%" B_PRIx32 "]", message, strerror(err), err);
+}
+
+
+void
+VideoWindow::ShowVideo()
+{
+	Lock();
+	if (!fErrorGroup->IsHidden(fErrorGroup))
+		fErrorGroup->Hide();
+	if (fVideoView->IsHidden(fVideoView))
+		fVideoView->Show();
+	Unlock();
 }
 
 
@@ -801,6 +1095,14 @@ VideoWindow::_SetUpSettings(const char* filename, const char* dirname)
 	fDirectorySetting = new StringValueSetting("Directory", "web/images",
 		B_TRANSLATE("destination directory expected"));
 
+	BPath home;
+	if (find_directory(B_USER_DIRECTORY, &home) != B_OK)
+		home.SetTo("/boot/home");
+	fLocalDirectoryDefault.SetToFormat("%s/Pictures/CodyCam", home.Path());
+	fLocalDirectorySetting = new StringValueSetting("LocalDirectory",
+		fLocalDirectoryDefault.String(),
+		B_TRANSLATE("picture folder expected"));
+
 	fPassiveFtpSetting = new BooleanValueSetting("PassiveFtp", 1);
 
 	fFilenameSetting = new StringValueSetting("StillImageFilename",
@@ -809,13 +1111,17 @@ VideoWindow::_SetUpSettings(const char* filename, const char* dirname)
 	fImageFormatSettings = new StringValueSetting("ImageFileFormat",
 		B_TRANSLATE("JPEG image"), B_TRANSLATE("image file format expected"));
 
+	// empty for the video input of the Media preferences
+	fCameraSetting = new StringValueSetting("Camera", "",
+		B_TRANSLATE("camera name expected"));
+
 	fCaptureRateSetting = new EnumeratedStringValueSetting("CaptureRate",
 		kCaptureRates[3].name, &CaptureRateAt,
 		B_TRANSLATE("capture rate expected"),
 		"unrecognized capture rate specified");
 
 	fUploadClientSetting = new EnumeratedStringValueSetting("UploadClient",
-		B_TRANSLATE("FTP"), &UploadClientAt,
+		B_TRANSLATE("Local"), &UploadClientAt,
 		B_TRANSLATE("upload client name expected"),
 		B_TRANSLATE("unrecognized upload client specified"));
 
@@ -823,9 +1129,11 @@ VideoWindow::_SetUpSettings(const char* filename, const char* dirname)
 	fSettings->Add(fLoginSetting);
 	fSettings->Add(fPasswordSetting);
 	fSettings->Add(fDirectorySetting);
+	fSettings->Add(fLocalDirectorySetting);
 	fSettings->Add(fPassiveFtpSetting);
 	fSettings->Add(fFilenameSetting);
 	fSettings->Add(fImageFormatSettings);
+	fSettings->Add(fCameraSetting);
 	fSettings->Add(fCaptureRateSetting);
 	fSettings->Add(fUploadClientSetting);
 
@@ -840,8 +1148,18 @@ VideoWindow::_UploadClientChanged()
 	fServerName->SetEnabled(enableServerControls);
 	fLoginId->SetEnabled(enableServerControls);
 	fPassword->SetEnabled(enableServerControls);
-	fDirectory->SetEnabled(enableServerControls);
 	fPassiveFtp->SetEnabled(enableServerControls);
+
+	// The same field holds the folder of the pictures for "Local", and the
+	// directory on the server otherwise.
+	bool local = !enableServerControls;
+	if (local == fDirectoryIsLocal)
+		return;
+	fDirectoryIsLocal = local;
+	fDirectory->SetLabel(local
+		? B_TRANSLATE("Folder:") : B_TRANSLATE("Directory:"));
+	fDirectory->SetText(local
+		? fFtpInfo.localDirectoryText : fFtpInfo.directoryText);
 }
 
 
@@ -851,7 +1169,10 @@ VideoWindow::_QuitSettings()
 	fServerSetting->ValueChanged(fServerName->Text());
 	fLoginSetting->ValueChanged(fLoginId->Text());
 	fPasswordSetting->ValueChanged(fFtpInfo.passwordText);
-	fDirectorySetting->ValueChanged(fDirectory->Text());
+	if (fDirectoryIsLocal)
+		fLocalDirectorySetting->ValueChanged(fDirectory->Text());
+	else
+		fDirectorySetting->ValueChanged(fDirectory->Text());
 	fPassiveFtpSetting->ValueChanged(fPassiveFtp->Value());
 	fFilenameSetting->ValueChanged(fFileName->Text());
 	fImageFormatSettings->ValueChanged(fImageFormatMenu->FindMarked()->Label());
@@ -865,16 +1186,77 @@ VideoWindow::_QuitSettings()
 
 
 void
-VideoWindow::ToggleMenuOnOff()
+VideoWindow::SetCameras(const BMessage& names, const char* current)
 {
-	BMenuItem* item = fMenu->FindItem(msg_video);
-	item->SetEnabled(!item->IsEnabled());
+	Lock();
+	// keep the resolution submenu, which SetResolutions() fills
+	fCameraMenu->RemoveItem(fResolutionMenu);
+	fCameraMenu->RemoveItems(0, fCameraMenu->CountItems(), true);
 
-	item = fMenu->FindItem(msg_start);
-	item->SetEnabled(!item->IsEnabled());
+	const char* name;
+	for (int32 i = 0; names.FindString("name", i, &name) == B_OK; i++) {
+		BMessage* message = new BMessage(msg_camera);
+		message->AddString("name", name);
+		BMenuItem* item = new BMenuItem(name, message);
+		item->SetTarget(this);
+		item->SetMarked(strcmp(name, current) == 0);
+		fCameraMenu->AddItem(item);
+	}
+	if (fCameraMenu->CountItems() == 0) {
+		BMenuItem* item = new BMenuItem(B_TRANSLATE("No camera found"), NULL);
+		item->SetEnabled(false);
+		fCameraMenu->AddItem(item);
+	}
 
-	item = fMenu->FindItem(msg_stop);
-	item->SetEnabled(!item->IsEnabled());
+	fCameraMenu->AddSeparatorItem();
+	fCameraMenu->AddItem(fResolutionMenu);
+	Unlock();
+}
+
+
+/*!	Lists the sizes the camera offers, when its driver tells them. */
+void
+VideoWindow::SetResolutions(const BMessage& sizes, int32 current)
+{
+	Lock();
+	fResolutionMenu->RemoveItems(0, fResolutionMenu->CountItems(), true);
+
+	const char* name;
+	int32 value;
+	for (int32 i = 0; sizes.FindString("name", i, &name) == B_OK
+			&& sizes.FindInt32("value", i, &value) == B_OK; i++) {
+		BMessage* message = new BMessage(msg_resolution);
+		message->AddInt32("value", value);
+		BMenuItem* item = new BMenuItem(name, message);
+		item->SetTarget(be_app);
+		item->SetMarked(value == current);
+		fResolutionMenu->AddItem(item);
+	}
+	fResolutionMenu->SetEnabled(fResolutionMenu->CountItems() > 0);
+	Unlock();
+}
+
+
+const char*
+VideoWindow::CameraName() const
+{
+	return fCameraSetting->Value();
+}
+
+
+void
+VideoWindow::SetVideoEnabled(bool enabled)
+{
+	Lock();
+	static const uint32 kVideoCommands[]
+		= { msg_video, msg_start, msg_stop, msg_capture_now };
+	for (size_t i = 0; i < B_COUNT_OF(kVideoCommands); i++) {
+		BMenuItem* item = fMenu->FindItem(kVideoCommands[i]);
+		if (item != NULL)
+			item->SetEnabled(enabled);
+	}
+	fCaptureNowButton->SetEnabled(enabled);
+	Unlock();
 }
 
 

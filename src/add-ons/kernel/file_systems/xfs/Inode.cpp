@@ -416,6 +416,8 @@ status_t
 Inode::ReadExtentsFromExtentBasedInode()
 {
 	fExtents = new(std::nothrow) ExtentMapEntry[DataExtentsCount()];
+	if (fExtents == NULL)
+		return B_NO_MEMORY;
 	char* dataStart = (char*) DIR_DFORK_PTR(Buffer(), CoreInodeSize());
 	uint64 wrappedExtent[2];
 	for (int i = 0; i < DataExtentsCount(); i++) {
@@ -666,35 +668,23 @@ Inode::ReadAt(off_t pos, uint8* buffer, size_t* length)
 	ArrayDeleter<char> blockDeleter(block);
 
 	size_t lengthRead = 0;
-	size_t lengthLeftInFile;
 	size_t lengthLeftInBlock;
 	size_t lengthToRead;
+
+	// Never read more than the caller asked for, nor past the end of file
+	size_t lengthLeft = *length;
+	if ((uint64)lengthLeft > (uint64)(Size() - pos))
+		lengthLeft = Size() - pos;
+
 	TRACE("What is blockLen:(%" B_PRId64 ")\n", lengthOfBlock);
-	while (*length > 0) {
-		TRACE("Inode::ReadAt: pos:(%" B_PRIdOFF "), *length:(%" B_PRIuSIZE ")\n", pos, *length);
-		// As long as you can read full blocks, read.
-		lengthLeftInFile = Size() - pos;
+	while (lengthLeft > 0) {
+		TRACE("Inode::ReadAt: pos:(%" B_PRIdOFF "), lengthLeft:(%"
+			B_PRIuSIZE ")\n", pos, lengthLeft);
 		lengthLeftInBlock = lengthOfBlock - offsetIntoBlock;
 
-		/*
-			We will read file in blocks of size 4096 bytes, if that
-			is not possible we will read file of remaining bytes.
-			This meathod will change when we will add file cache for xfs.
-		*/
-		if (lengthLeftInFile >= 4096)
-			*length = 4096;
-		else
-			*length = lengthLeftInFile;
-
-		// We could be almost at the end of the file
-		if (lengthLeftInFile <= lengthLeftInBlock)
-			lengthToRead = lengthLeftInFile;
-		else lengthToRead = lengthLeftInBlock;
-
-		// But we might not be able to read all of the
-		// data because of less buffer length
-		if (lengthToRead > *length)
-			lengthToRead = *length;
+		lengthToRead = lengthLeftInBlock;
+		if (lengthToRead > lengthLeft)
+			lengthToRead = lengthLeft;
 
 		int indexForMap = SearchMapInAllExtent(blockNo);
 		if (indexForMap == -1)
@@ -715,7 +705,7 @@ Inode::ReadAt(off_t pos, uint8* buffer, size_t* length)
 			return B_BAD_ADDRESS;
 
 		pos += lengthToRead;
-		*length -= lengthToRead;
+		lengthLeft -= lengthToRead;
 		lengthRead += lengthToRead;
 		blockNo = BLOCKNO_FROM_POSITION(pos, GetVolume());
 		offsetIntoBlock = BLOCKOFFSET_FROM_POSITION(pos, this);
@@ -745,7 +735,7 @@ Inode::_GetFromDisk()
 		"AgRelativeBlockNum: (%" B_PRIu32 "),Offset: (%" B_PRId64 "),"
 		"len: (%" B_PRIu32 ")\n", agNo, agRelativeInodeNo, agBlock, offset, len);
 
-	if (agNo > fVolume->AgCount()) {
+	if (agNo >= fVolume->AgCount()) {
 		ERROR("Inode::GetFromDisk : AG Number more than number of AGs");
 		return B_ENTRY_NOT_FOUND;
 	}

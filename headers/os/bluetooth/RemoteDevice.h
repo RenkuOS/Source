@@ -9,7 +9,6 @@
 #include <bluetooth/bluetooth_error.h>
 #include <bluetooth/BluetoothDevice.h>
 
-#include <bluetoothserver_p.h>
 #include <support/String.h>
 #include <ObjectList.h>
 

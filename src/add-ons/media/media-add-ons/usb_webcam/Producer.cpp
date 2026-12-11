@@ -499,8 +499,13 @@ VideoProducer::PrepareToConnect(const media_source &source,
 
 #ifdef FORCE_320_240
 	{
-		format->u.raw_video.display.line_width = 320;
-		format->u.raw_video.display.line_count = 240;
+		// unless a size was chosen through the resolution parameter
+		uint32 width = 320;
+		uint32 height = 240;
+		if (fCamDevice != NULL)
+			fCamDevice->PreferredVideoFrame(width, height);
+		format->u.raw_video.display.line_width = width;
+		format->u.raw_video.display.line_count = height;
 	}
 #endif
 #ifdef FORCE_160_120

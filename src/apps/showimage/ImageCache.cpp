@@ -204,6 +204,12 @@ ImageCache::_QueueWorkerThread(void* _self)
 		entry->status = self->_RetrieveImage(entry, &cacheEntry);
 
 		self->fLocker.Lock();
+		if (cacheEntry != NULL) {
+			// Add the entry to the cache and give its listeners their
+			// references under the same lock, or another worker could
+			// purge it in between.
+			self->_AddToCache(cacheEntry);
+		}
 		self->fQueueMap.erase(std::make_pair(entry->ref, entry->page));
 		self->_NotifyListeners(cacheEntry, entry);
 		self->fLocker.Unlock();
@@ -293,13 +299,23 @@ ImageCache::_RetrieveImage(QueueEntry* queueEntry, CacheEntry** _entry)
 	deleter.Detach();
 	*_entry = entry;
 
-	BAutolock locker(fLocker);
+	return B_OK;
+}
+
+
+/*!	Adds \a entry to the cache, as its newest entry, and purges the oldest
+	entries if the cache is too large. Never purges \a entry itself.
+*/
+void
+ImageCache::_AddToCache(CacheEntry* entry)
+{
+	ASSERT(fLocker.IsLocked());
 
 	fCacheMap.insert(std::make_pair(
 		std::make_pair(entry->ref, entry->page), entry));
 	fCacheEntriesByAge.Add(entry);
 
-	fBytes += bitmap->BitsLength();
+	fBytes += entry->bitmap->BitsLength();
 
 	TRACE("%ld: cached entry %s from queue (%" B_PRIu64 " bytes.\n",
 		find_thread(NULL), entry->ref.name, fBytes);
@@ -309,17 +325,15 @@ ImageCache::_RetrieveImage(QueueEntry* queueEntry, CacheEntry** _entry)
 			break;
 
 		// Remove the oldest entry
-		entry = fCacheEntriesByAge.RemoveHead();
+		CacheEntry* oldest = fCacheEntriesByAge.RemoveHead();
 		TRACE("%ld: purge cached entry %s from queue.\n", find_thread(NULL),
-			entry->ref.name);
-		fBytes -= entry->bitmap->BitsLength();
-		fCacheMap.erase(std::make_pair(entry->ref, entry->page));
+			oldest->ref.name);
+		fBytes -= oldest->bitmap->BitsLength();
+		fCacheMap.erase(std::make_pair(oldest->ref, oldest->page));
 
-		entry->bitmapOwner->ReleaseReference();
-		delete entry;
+		oldest->bitmapOwner->ReleaseReference();
+		delete oldest;
 	}
-
-	return B_OK;
 }
 
 

@@ -609,6 +609,14 @@ parse_bpb(msdosfsmount* volume, const bootsector* bootsector, bool dos33)
 			status = B_BAD_VALUE;
 		}
 	}
+	if (volume->pm_FATsecs == 0) {
+		INFORM("FAT size of 0\n");
+		status = B_BAD_VALUE;
+	}
+	if (FAT32(volume) && volume->pm_curfat >= volume->pm_FATs) {
+		INFORM("active FAT %u out of range\n", volume->pm_curfat);
+		status = B_BAD_VALUE;
+	}
 	if ((off_t) volume->pm_HugeSectors * volume->pm_BytesPerSec < volume->pm_HugeSectors) {
 		INFORM("sectors overflow\n");
 		status = B_BAD_VALUE;

@@ -627,6 +627,13 @@ DHCPClient::~DHCPClient()
 
 	delete fRunner;
 
+	// Withdraw the resolver source owned by this client as well as the lease.
+	BMessage withdrawal(kMsgConfigureResolver);
+	withdrawal.AddString("device", Device());
+	withdrawal.AddString(kResolverFieldSource, kResolverSourceDHCPv4);
+	withdrawal.AddBool(kResolverFieldActive, false);
+	Target().SendMessage(&withdrawal);
+
 	if (fStatus != B_OK)
 		return;
 
@@ -753,6 +760,9 @@ DHCPClient::_Negotiate()
 	// configure resolver
 	reply.MakeEmpty();
 	fResolverConfiguration.AddString("device", Device());
+	fResolverConfiguration.AddString(kResolverFieldSource,
+		kResolverSourceDHCPv4);
+	fResolverConfiguration.AddBool(kResolverFieldActive, true);
 	status = Target().SendMessage(&fResolverConfiguration, &reply);
 	if (status == B_OK)
 		status = reply.FindInt32("status", &fStatus);

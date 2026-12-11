@@ -102,6 +102,12 @@ MidiPortProducer::GetData()
 					perror("Error reading data from driver");
 				break;
 			}
+			if (bytesCount == 0) {
+				// Nothing to parse: the loop would run past the buffer.
+				// As when it read one byte at a time, stop.
+				fprintf(stderr, "No data from the driver, stop reading\n");
+				break;
+			}
 
 			timestamp = system_time();
 			nextByte = bytes;
