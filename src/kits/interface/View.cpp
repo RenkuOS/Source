@@ -6854,18 +6854,23 @@ scale_change::Scale(float spacing) const
 }	// namespace
 
 
+/*!	A strut covers one pixel more than its size, and BSpaceLayoutItem gives
+	it that pixel scaled; the pixels it covers are scaled, so that it is as
+	large as one made at the new scale, and the size comes back exactly.
+*/
 static float
-scale_size(float size, const scale_change& change)
+scale_strut_size(float size, const scale_change& change)
 {
-	return size > 0 && size < B_SIZE_UNLIMITED ? change.Scale(size) : size;
+	return size > 0 && size < B_SIZE_UNLIMITED
+		? (size + 1) * change.ratio - 1 : size;
 }
 
 
 static BSize
-scale_size(BSize size, const scale_change& change)
+scale_strut_size(BSize size, const scale_change& change)
 {
-	return BSize(scale_size(size.width, change),
-		scale_size(size.height, change));
+	return BSize(scale_strut_size(size.width, change),
+		scale_strut_size(size.height, change));
 }
 
 
@@ -6905,10 +6910,12 @@ scale_layout(BLayout* layout, const scale_change& change)
 				scale_layout(nested, change);
 		} else if (BSpaceLayoutItem* space
 				= dynamic_cast<BSpaceLayoutItem*>(item)) {
-			space->SetExplicitMinSize(scale_size(space->MinSize(), change));
-			space->SetExplicitMaxSize(scale_size(space->MaxSize(), change));
+			space->SetExplicitMinSize(
+				scale_strut_size(space->MinSize(), change));
+			space->SetExplicitMaxSize(
+				scale_strut_size(space->MaxSize(), change));
 			space->SetExplicitPreferredSize(
-				scale_size(space->PreferredSize(), change));
+				scale_strut_size(space->PreferredSize(), change));
 		}
 	}
 }
