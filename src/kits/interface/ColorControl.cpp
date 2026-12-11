@@ -58,6 +58,16 @@ scaled(float size)
 }
 
 
+/*!	The space for the frame around the palette, which grows with the scale
+	as a text control's does. The frame itself is drawn around the palette.
+*/
+static inline float
+bevel_spacing()
+{
+	return std::max(kBevelSpacing, roundf(kBevelSpacing * ui_scale()));
+}
+
+
 BColorControl::BColorControl(BPoint leftTop, color_control_layout layout,
 	float cellSize, const char* name, BMessage* message, bool useOffscreen)
 	:
@@ -222,7 +232,7 @@ void
 BColorControl::_LayoutView()
 {
 	fPaletteFrame.Set(0, 0, fColumns * fCellSize, fRows * fCellSize);
-	fPaletteFrame.OffsetBy(kBevelSpacing, kBevelSpacing);
+	fPaletteFrame.OffsetBy(bevel_spacing(), bevel_spacing());
 	if (!fPaletteMode) {
 		// Reduce the inner space by 1 pixel so that the frame
 		// is exactly rows * cellsize pixels in height
@@ -509,6 +519,16 @@ BColorControl::_DrawColorArea(BView* target, BRect updateRect)
 	rgb_color base = ViewColor();
 	rgb_color darken1 = tint_color(base, B_DARKEN_1_TINT);
 
+	float margin = bevel_spacing() - kBevelSpacing;
+	if (margin > 0) {
+		// the frame is around the palette, the rest stays empty
+		BRegion ring(rect);
+		rect.InsetBy(margin, margin);
+		ring.Exclude(rect);
+		target->SetHighColor(base);
+		target->FillRegion(&ring);
+	}
+
 	uint32 flags = be_control_look->Flags(this);
 	be_control_look->DrawTextControlBorder(target, rect, updateRect,
 		base, flags);
@@ -656,7 +676,7 @@ BColorControl::_SelectorPosition(const BRect& rampRect, uint8 shade) const
 BRect
 BColorControl::_PaletteFrame() const
 {
-	return fPaletteFrame.InsetByCopy(-kBevelSpacing, -kBevelSpacing);
+	return fPaletteFrame.InsetByCopy(-bevel_spacing(), -bevel_spacing());
 }
 
 
@@ -689,10 +709,13 @@ BColorControl::_SetCellSize(float size)
 {
 	memcpy(&_reserved[0], &size, sizeof(size));
 
+	// The size for the font at 100%, scaled: the palette is then as large
+	// as the one at 100% scaled.
 	BFont font;
 	GetFont(&font);
-	fCellSize = std::max(kMinCellSize,
-		ceilf(size * font.Size() / kDefaultFontSize));
+	float scale = ui_scale();
+	fCellSize = roundf(std::max(kMinCellSize,
+		ceilf(size * font.Size() / scale / kDefaultFontSize)) * scale);
 }
 
 
