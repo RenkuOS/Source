@@ -31,6 +31,8 @@
 #include <GradientDiamond.h>
 #include <GradientConic.h>
 #include <InterfaceDefs.h>
+#include <GridLayout.h>
+#include <GroupLayout.h>
 #include <Layout.h>
 #include <LayoutContext.h>
 #include <LayoutUtils.h>
@@ -46,6 +48,7 @@
 #include <ScrollBar.h>
 #include <Shape.h>
 #include <Shelf.h>
+#include <SpaceLayoutItem.h>
 #include <String.h>
 #include <Window.h>
 
@@ -64,6 +67,8 @@
 #include <ToolTipManager.h>
 #include <TokenSpace.h>
 #include <ViewPrivate.h>
+
+#include "SplitLayout.h"
 
 using std::nothrow;
 
@@ -6790,10 +6795,75 @@ BView::_DrawAfterChildren(BRect updateRect)
 }
 
 
+static float
+scale_size(float size, float ratio)
+{
+	return size > 0 && size < B_SIZE_UNLIMITED ? size * ratio : size;
+}
+
+
+static BSize
+scale_size(BSize size, float ratio)
+{
+	return BSize(scale_size(size.width, ratio),
+		scale_size(size.height, ratio));
+}
+
+
+/*!	Multiplies a layout's insets, spacing and struts by \a ratio, and those of
+	the layouts in it: a change of the user interface scale. The views in it
+	do so for their own layouts.
+*/
+static void
+scale_layout(BLayout* layout, float ratio)
+{
+	float left, top, right, bottom;
+	if (BTwoDimensionalLayout* twoDimensional
+			= dynamic_cast<BTwoDimensionalLayout*>(layout)) {
+		twoDimensional->GetInsets(&left, &top, &right, &bottom);
+		twoDimensional->SetInsets(left * ratio, top * ratio, right * ratio,
+			bottom * ratio);
+	} else if (BSplitLayout* split = dynamic_cast<BSplitLayout*>(layout)) {
+		split->GetInsets(&left, &top, &right, &bottom);
+		split->SetInsets(left * ratio, top * ratio, right * ratio,
+			bottom * ratio);
+		split->SetSpacing(split->Spacing() * ratio);
+	}
+
+	if (BGroupLayout* group = dynamic_cast<BGroupLayout*>(layout))
+		group->SetSpacing(group->Spacing() * ratio);
+	else if (BGridLayout* grid = dynamic_cast<BGridLayout*>(layout)) {
+		grid->SetSpacing(grid->HorizontalSpacing() * ratio,
+			grid->VerticalSpacing() * ratio);
+	}
+
+	for (int32 i = 0; BLayoutItem* item = layout->ItemAt(i); i++) {
+		BLayout* nested = dynamic_cast<BLayout*>(item);
+		if (nested != NULL) {
+			// a view's own layout is scaled by that view
+			if (nested->Owner() == layout->Owner())
+				scale_layout(nested, ratio);
+		} else if (BSpaceLayoutItem* space
+				= dynamic_cast<BSpaceLayoutItem*>(item)) {
+			space->SetExplicitMinSize(scale_size(space->MinSize(), ratio));
+			space->SetExplicitMaxSize(scale_size(space->MaxSize(), ratio));
+			space->SetExplicitPreferredSize(
+				scale_size(space->PreferredSize(), ratio));
+		}
+	}
+}
+
+
 void
 BView::_FontsUpdated(BMessage* message)
 {
 	_UpdateSystemFont();
+
+	float ratio;
+	if (GetLayout() != NULL
+		&& message->FindFloat("be:ui scale ratio", &ratio) == B_OK) {
+		scale_layout(GetLayout(), ratio);
+	}
 
 	// As in _ControlLookUpdated(): every view invalidates for itself, and does
 	// so before it's told.
