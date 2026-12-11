@@ -1000,7 +1000,7 @@ FileTypesWindow::_Frame(const BMessage& settings) const
 {
 	BRect rect;
 	if (settings.FindRect("file_types_frame", &rect) == B_OK)
-		return rect;
+		return scaled_frame(rect);
 
 	return BRect(80.0f, 80.0f, 0.0f, 0.0f);
 }
