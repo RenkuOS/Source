@@ -680,20 +680,13 @@ DefaultDecorator::_DrawTitle(Decorator::Tab* _tab, BRect rect)
 	fDrawingEngine->SetFont(fDrawState.Font());
 
 	// figure out position of text
-	font_height fontHeight;
-	fDrawState.Font().GetHeight(fontHeight);
-
 	BPoint titlePos;
 	if (tab->look != kLeftTitledWindowLook) {
 		titlePos.x = closeRect.IsValid() ? closeRect.right + tab->textOffset
 			: tabRect.left + tab->textOffset;
-		titlePos.y = floorf(((tabRect.top + 2.0) + tabRect.bottom
-			+ fontHeight.ascent + fontHeight.descent) / 2.0
-			- fontHeight.descent + 0.5);
+		titlePos.y = _TitleBaseline(tabRect.top, tabRect.bottom);
 	} else {
-		titlePos.x = floorf(((tabRect.left + 2.0) + tabRect.right
-			+ fontHeight.ascent + fontHeight.descent) / 2.0
-			- fontHeight.descent + 0.5);
+		titlePos.x = _TitleBaseline(tabRect.left, tabRect.right);
 		titlePos.y = zoomRect.IsValid() ? zoomRect.top - tab->textOffset
 			: tabRect.bottom - tab->textOffset;
 	}
@@ -812,8 +805,11 @@ DefaultDecorator::_DrawBlendedRect(DrawingEngine* engine, const BRect rect,
 		endColor = colors[COLOR_BUTTON];
 	}
 
+	// the outline is a pixel wide at 100%, scaled
+	const float outline = std::max(1.0f, roundf(gUIScale));
+
 	// fill
-	BRect fillRect(rect.InsetByCopy(1.0f, 1.0f));
+	BRect fillRect(rect.InsetByCopy(outline, outline));
 
 	BGradientLinear gradient;
 	gradient.SetStart(fillRect.LeftTop());
@@ -824,7 +820,12 @@ DefaultDecorator::_DrawBlendedRect(DrawingEngine* engine, const BRect rect,
 	engine->FillRect(fillRect, gradient);
 
 	// outline
-	engine->StrokeRect(rect, tint_color(colors[COLOR_BUTTON], B_DARKEN_2_TINT));
+	BRect outlineRect(rect);
+	for (int32 i = 0; i < outline; i++) {
+		engine->StrokeRect(outlineRect,
+			tint_color(colors[COLOR_BUTTON], B_DARKEN_2_TINT));
+		outlineRect.InsetBy(1, 1);
+	}
 }
 
 
@@ -838,6 +839,7 @@ DefaultDecorator::_GetBitmapForButton(Decorator::Tab* tab, Component item,
 		bool				down;
 		int32				width;
 		int32				height;
+		float				scale;
 		rgb_color			baseColor;
 		rgb_color			lightColor;
 		UtilityBitmap*		bitmap;
@@ -858,6 +860,7 @@ DefaultDecorator::_GetBitmapForButton(Decorator::Tab* tab, Component item,
 	while (current) {
 		if (current->item == item && current->down == down
 			&& current->width == width && current->height == height
+			&& current->scale == gUIScale
 			&& current->baseColor == colors[COLOR_BUTTON]
 			&& current->lightColor == colors[COLOR_BUTTON_LIGHT]) {
 			return current->bitmap;
@@ -890,13 +893,15 @@ DefaultDecorator::_GetBitmapForButton(Decorator::Tab* tab, Component item,
 			sBitmapDrawingEngine->FillRect(rect, B_TRANSPARENT_COLOR);
 				// init the background
 
-			float inset = floorf(width / 4.0);
+			// the insets at 100%, scaled
+			const float width100 = roundf(width / gUIScale);
+			float inset = roundf(floorf(width100 / 4.0) * gUIScale);
 			BRect zoomRect(rect);
 			zoomRect.left += inset;
 			zoomRect.top += inset;
 			_DrawBlendedRect(sBitmapDrawingEngine, zoomRect, down, colors);
 
-			inset = floorf(width / 2.1);
+			inset = roundf(floorf(width100 / 2.1) * gUIScale);
 			zoomRect = rect;
 			zoomRect.right -= inset;
 			zoomRect.bottom -= inset;
@@ -924,6 +929,7 @@ DefaultDecorator::_GetBitmapForButton(Decorator::Tab* tab, Component item,
 	entry->down = down;
 	entry->width = width;
 	entry->height = height;
+	entry->scale = gUIScale;
 	entry->bitmap = bitmap;
 	entry->baseColor = colors[COLOR_BUTTON];
 	entry->lightColor = colors[COLOR_BUTTON_LIGHT];
