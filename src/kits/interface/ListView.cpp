@@ -870,8 +870,35 @@ BListView::SetFont(const BFont* font, uint32 mask)
 {
 	BView::SetFont(font, mask);
 
-	if (Window() != NULL && !Window()->InViewTransaction())
+	if (Window() != NULL && !Window()->InViewTransaction()) {
+		// The item heights change with the font: keep the item at the top
+		// where it is, rather than the scroll offset in pixels.
+		const BRect bounds = Bounds();
+		const int32 topIndex = IndexOf(bounds.LeftTop());
+		BListItem* topItem = ItemAt(topIndex);
+		float topPart = 0;
+		if (topItem != NULL && topItem->Height() > 0)
+			topPart = (bounds.top - topItem->Top()) / topItem->Height();
+
 		_UpdateItems();
+
+		const float top = topItem != NULL
+			? topItem->Top() + topPart * topItem->Height() : bounds.top;
+		if (top != bounds.top) {
+			_FixupScrollBar();
+
+			// The view may be about to get the size for the new font, too,
+			// which calls _FixupScrollBar() again.
+			BScrollBar* scrollBar = ScrollBar(B_VERTICAL);
+			float min, max;
+			if (scrollBar != NULL) {
+				scrollBar->GetRange(&min, &max);
+				if (max < top)
+					scrollBar->SetRange(min, top);
+			}
+			ScrollTo(BPoint(bounds.left, top));
+		}
+	}
 }
 
 
