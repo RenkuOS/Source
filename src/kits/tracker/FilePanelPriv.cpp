@@ -1032,9 +1032,16 @@ TFilePanel::RestoreWindowState(AttributeStreamNode* node)
 	if (!node)
 		return;
 
+	// saved at 100% by BContainerWindow::SaveWindowState()
 	const char* rectAttributeName = kAttrWindowFrame;
 	BRect frame(Frame());
 	if (node->Read(rectAttributeName, 0, B_RECT_TYPE, sizeof(BRect), &frame) == sizeof(BRect)) {
+		const float scalingFactor = ui_scale();
+		frame.left *= scalingFactor;
+		frame.top *= scalingFactor;
+		frame.right *= scalingFactor;
+		frame.bottom *= scalingFactor;
+
 		MoveTo(frame.LeftTop());
 		ResizeTo(frame.Width(), frame.Height());
 	}

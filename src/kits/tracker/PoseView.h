@@ -1142,7 +1142,8 @@ BPoseView::CountColumns() const
 inline float
 BPoseView::StartOffset() const
 {
-	return fListOffset + ListIconSize() + kMiniIconSeparator + 1;
+	return fListOffset + ListIconSize()
+		+ roundf((kMiniIconSeparator + 1) * ui_scale());
 }
 
 
