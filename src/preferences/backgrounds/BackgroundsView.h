@@ -68,9 +68,16 @@ public:
 								FramePart(int32 part);
 
 	virtual	void				Draw(BRect rect);
+	virtual	void				MessageReceived(BMessage* message);
 			void				SetDesktop(bool isDesktop);
 
 private:
+			float				_Scaled(float size) const;
+			BRect				_Scaled(BRect rect) const;
+			void				_Line(BPoint start, BPoint end);
+			void				_Fill(BRect rect);
+			void				_FillRoundRect(BRect rect, float radius);
+			void				_StrokeRoundRect(BRect rect, float radius);
 			void				_SetSizeAndAlignment();
 
 			int32				fFramePart;
