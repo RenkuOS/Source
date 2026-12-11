@@ -43,6 +43,45 @@ static const rgb_color kBlack = { 0, 0, 0, 255 };
 static const rgb_color kWhite = { 255, 255, 255, 255 };
 
 
+/*!	How many pixels across each pixel of the look at 100% is drawn: the user
+	interface scale, rounded to a whole number so that lines stay sharp. At
+	200% a 1-pixel line is drawn 2 pixels wide. Used for marks: arrows,
+	knobs, hash marks and separators.
+*/
+static int32
+pixel_unit()
+{
+	return (int32)std::max(1.0f, roundf(ui_scale()));
+}
+
+
+/*!	How many pixels wide the line of a frame that is \a index pixels in from
+	the edge at 100% is drawn: each ends where its 100% pixel ends scaled,
+	rounded down. A frame then is as wide as the room the frame insets leave
+	for it, and its lines are whole pixels: at 150% an outer edge and a frame
+	line are 1 and 2 pixels wide, at 200% both are 2.
+*/
+static int32
+line_width(int32 index)
+{
+	const float scale = std::max(1.0f, ui_scale());
+	// a little slack, so that 3 * 1.25 doesn't round down to 3.74999
+	return (int32)(floorf((index + 1) * scale + 0.001f)
+		- floorf(index * scale + 0.001f));
+}
+
+
+//!	A length of the look at 100%, a radius for example, at the scale.
+static float
+scaled(float value)
+{
+	const float scale = ui_scale();
+	if (scale <= 1.0f)
+		return value;
+	return roundf(value * scale);
+}
+
+
 /*!	Draws the frame lines of HaikuControlLook::_DrawFrame(), each \a width
 	pixels wide, and insets \a rect by them. Each pixel at 100% becomes a
 	block \a width pixels square, the corners included, so that a frame at
@@ -386,10 +425,10 @@ HaikuControlLook::DrawMenuBarBackground(BView* view, BRect& rect,
 		topTint = 1.25;
 		bottomTint = 1.20;
 
-		_DrawFrame(view, rect,
+		draw_frame(view, rect,
 			bevelColor1, bevelColor1,
 			bevelColor2, bevelColor2,
-			borders & B_TOP_BORDER);
+			borders & B_TOP_BORDER, line_width(0));
 	} else {
 		rgb_color cornerColor = tint_color(base, 0.9);
 		rgb_color bevelColorTop = tint_color(base, 0.5);
@@ -399,11 +438,11 @@ HaikuControlLook::DrawMenuBarBackground(BView* view, BRect& rect,
 		topTint = 0.69;
 		bottomTint = 1.03;
 
-		_DrawFrame(view, rect,
+		draw_frame(view, rect,
 			bevelColorLeft, bevelColorTop,
 			bevelColorRightBottom, bevelColorRightBottom,
 			cornerColor, cornerColor,
-			borders);
+			borders, line_width(0));
 	}
 
 	// draw surface top
@@ -507,10 +546,10 @@ HaikuControlLook::DrawMenuBackground(BView* view, BRect& rect,
 	}
 
 	// draw inner bevel
-	_DrawFrame(view, rect,
+	draw_frame(view, rect,
 		bevelLightColor, bevelLightColor,
 		bevelShadowColor, bevelShadowColor,
-		borders);
+		borders, line_width(0));
 
 	// draw surface top
 	view->SetHighColor(base);
@@ -546,10 +585,10 @@ HaikuControlLook::DrawMenuItemBackground(BView* view, BRect& rect,
 	rgb_color bevelShadowColor = tint_color(selectedColor, bottomTint);
 
 	// draw surface edges
-	_DrawFrame(view, rect,
+	draw_frame(view, rect,
 		bevelLightColor, bevelLightColor,
 		bevelShadowColor, bevelShadowColor,
-		borders);
+		borders, line_width(0));
 
 	// draw surface top
 	view->SetLowColor(selectedColor);
@@ -621,9 +660,12 @@ HaikuControlLook::DrawCheckBox(BView* view, BRect& rect, const BRect& updateRect
 	rgb_color dark1BorderColor;
 	rgb_color dark2BorderColor;
 	rgb_color navigationColor = ui_color(B_KEYBOARD_NAVIGATION_COLOR);
+	const int32 edgeWidth = line_width(0);
+	const int32 frameWidth = line_width(1);
 
 	if ((flags & B_DISABLED) != 0) {
-		_DrawOuterResessedFrame(view, rect, base, flags);
+		draw_outer_recessed_frame(view, rect, _EdgeColor(base, true, flags),
+			_EdgeColor(base, false, flags), flags, B_ALL_BORDERS, edgeWidth);
 
 		dark1BorderColor = tint_color(base, 1.15);
 		dark2BorderColor = tint_color(base, 1.15);
@@ -631,13 +673,14 @@ HaikuControlLook::DrawCheckBox(BView* view, BRect& rect, const BRect& updateRect
 		dark1BorderColor = tint_color(base, 1.50);
 		dark2BorderColor = tint_color(base, 1.48);
 
-		_DrawFrame(view, rect,
+		draw_frame(view, rect,
 			dark1BorderColor, dark1BorderColor,
-			dark2BorderColor, dark2BorderColor);
+			dark2BorderColor, dark2BorderColor, B_ALL_BORDERS, edgeWidth);
 
 		dark2BorderColor = dark1BorderColor;
 	} else {
-		_DrawOuterResessedFrame(view, rect, base, flags);
+		draw_outer_recessed_frame(view, rect, _EdgeColor(base, true, flags),
+			_EdgeColor(base, false, flags), flags, B_ALL_BORDERS, edgeWidth);
 
 		dark1BorderColor = tint_color(base, 1.40);
 		dark2BorderColor = tint_color(base, 1.38);
@@ -648,9 +691,9 @@ HaikuControlLook::DrawCheckBox(BView* view, BRect& rect, const BRect& updateRect
 		dark2BorderColor = navigationColor;
 	}
 
-	_DrawFrame(view, rect,
+	draw_frame(view, rect,
 		dark1BorderColor, dark1BorderColor,
-		dark2BorderColor, dark2BorderColor);
+		dark2BorderColor, dark2BorderColor, B_ALL_BORDERS, frameWidth);
 
 	if ((flags & B_DISABLED) != 0)
 		_FillGradient(view, rect, base, 0.4, 0.2);
@@ -729,13 +772,13 @@ HaikuControlLook::DrawRadioButton(BView* view, BRect& rect, const BRect& updateR
 	bevelGradient.SetEnd(rect.RightBottom());
 
 	view->FillEllipse(rect, bevelGradient);
-	rect.InsetBy(1, 1);
+	rect.InsetBy(line_width(0), line_width(0));
 
 	bevelGradient.MakeEmpty();
 	bevelGradient.AddColor(borderColor, 0);
 	bevelGradient.AddColor(tint_color(borderColor, 0.8), 255);
 	view->FillEllipse(rect, bevelGradient);
-	rect.InsetBy(1, 1);
+	rect.InsetBy(line_width(1), line_width(1));
 
 	float topTint;
 	float bottomTint;
@@ -2260,15 +2303,15 @@ HaikuControlLook::DrawSplitter(BView* view, BRect& rect, const BRect& updateRect
 // #pragma mark -
 
 
-/*!	How many pixels wide each of the \a lines of a frame around \a rect is
-	drawn: a pixel at 100%, scaled, so that a frame is as thick as the room
-	BBox and BTabView leave for it. Not more than \a rect has room for, as
-	for a box used as separator.
+/*!	How many pixels wide the line \a index pixels in from the edge of a
+	frame of \a lines lines around \a rect is drawn: as line_width() has it,
+	so that a frame is as thick as the room BBox and BTabView leave for it.
+	Not more than \a rect has room for, as for a box used as separator.
 */
 static int32
-frame_line_width(const BRect& rect, int32 lines, uint32 borders)
+frame_line_width(const BRect& rect, int32 lines, uint32 borders, int32 index)
 {
-	int32 width = (int32)std::max(1.0f, roundf(ui_scale()));
+	int32 width = line_width(index);
 	if (width == 1)
 		return 1;
 
@@ -2302,14 +2345,16 @@ HaikuControlLook::DrawBorder(BView* view, BRect& rect, const BRect& updateRect,
 	if ((flags & B_FOCUSED) != 0)
 		scrollbarFrameColor = ui_color(B_KEYBOARD_NAVIGATION_COLOR);
 
-	const int32 width = frame_line_width(rect,
-		borderStyle == B_FANCY_BORDER ? 2 : 1, borders);
+	// a plain border is the frame line of a fancy one
+	const int32 lines = borderStyle == B_FANCY_BORDER ? 2 : 1;
 
 	if (borderStyle == B_FANCY_BORDER) {
+		const int32 width = frame_line_width(rect, lines, borders, 0);
 		for (int32 i = 0; i < width; i++)
 			_DrawOuterResessedFrame(view, rect, base, flags, borders);
 	}
 
+	const int32 width = frame_line_width(rect, lines, borders, 1);
 	for (int32 i = 0; i < width; i++) {
 		_DrawFrame(view, rect, scrollbarFrameColor, scrollbarFrameColor,
 			scrollbarFrameColor, scrollbarFrameColor, borders);
@@ -2350,9 +2395,12 @@ HaikuControlLook::DrawTextControlBorder(BView* view, BRect& rect,
 	rgb_color dark2BorderColor;
 	rgb_color navigationColor = ui_color(B_KEYBOARD_NAVIGATION_COLOR);
 	rgb_color invalidColor = ui_color(B_FAILURE_COLOR);
+	const int32 edgeWidth = line_width(0);
+	const int32 frameWidth = line_width(1);
 
 	if ((flags & B_DISABLED) != 0) {
-		_DrawOuterResessedFrame(view, rect, base, flags, borders);
+		draw_outer_recessed_frame(view, rect, _EdgeColor(base, true, flags),
+			_EdgeColor(base, false, flags), flags, borders, edgeWidth);
 
 		if ((flags & B_BLEND_FRAME) != 0)
 			dark1BorderColor = (rgb_color){ 0, 0, 0, 40 };
@@ -2364,13 +2412,14 @@ HaikuControlLook::DrawTextControlBorder(BView* view, BRect& rect,
 		dark2BorderColor = tint_color(base, 1.49);
 
 		// BCheckBox uses this to indicate the clicked state...
-		_DrawFrame(view, rect,
+		draw_frame(view, rect,
 			dark1BorderColor, dark1BorderColor,
-			dark2BorderColor, dark2BorderColor);
+			dark2BorderColor, dark2BorderColor, B_ALL_BORDERS, edgeWidth);
 
 		dark2BorderColor = dark1BorderColor;
 	} else {
-		_DrawOuterResessedFrame(view, rect, base, flags, borders);
+		draw_outer_recessed_frame(view, rect, _EdgeColor(base, true, flags),
+			_EdgeColor(base, false, flags), flags, borders, edgeWidth);
 
 		if ((flags & B_BLEND_FRAME) != 0) {
 			dark1BorderColor = (rgb_color){ 0, 0, 0, 102 };
@@ -2395,15 +2444,15 @@ HaikuControlLook::DrawTextControlBorder(BView* view, BRect& rect,
 		drawing_mode oldMode = view->DrawingMode();
 		view->SetDrawingMode(B_OP_ALPHA);
 
-		_DrawFrame(view, rect,
+		draw_frame(view, rect,
 			dark1BorderColor, dark1BorderColor,
-			dark2BorderColor, dark2BorderColor, borders);
+			dark2BorderColor, dark2BorderColor, borders, frameWidth);
 
 		view->SetDrawingMode(oldMode);
 	} else {
-		_DrawFrame(view, rect,
+		draw_frame(view, rect,
 			dark1BorderColor, dark1BorderColor,
-			dark2BorderColor, dark2BorderColor, borders);
+			dark2BorderColor, dark2BorderColor, borders, frameWidth);
 	}
 }
 
@@ -2416,19 +2465,21 @@ HaikuControlLook::DrawGroupFrame(BView* view, BRect& rect, const BRect& updateRe
 	rgb_color bevelLight = tint_color(base, 0.8);
 	rgb_color bevelShadow = tint_color(base, 1.03);
 
-	const int32 width = frame_line_width(rect, 3, borders);
+	const int32 edgeWidth = frame_line_width(rect, 3, borders, 0);
+	const int32 frameWidth = frame_line_width(rect, 3, borders, 1);
+	const int32 bevelWidth = frame_line_width(rect, 3, borders, 2);
 
-	for (int32 i = 0; i < width; i++) {
+	for (int32 i = 0; i < edgeWidth; i++) {
 		_DrawFrame(view, rect, bevelShadow, bevelShadow, bevelLight,
 			bevelLight, borders);
 	}
 
-	for (int32 i = 0; i < width; i++) {
+	for (int32 i = 0; i < frameWidth; i++) {
 		_DrawFrame(view, rect, frameColor, frameColor, frameColor, frameColor,
 			borders);
 	}
 
-	for (int32 i = 0; i < width; i++) {
+	for (int32 i = 0; i < bevelWidth; i++) {
 		_DrawFrame(view, rect, bevelLight, bevelLight, bevelShadow,
 			bevelShadow, borders);
 	}
@@ -2810,6 +2861,14 @@ HaikuControlLook::_DrawButtonFrame(BView* view, BRect& rect,
 	if (!rect.IsValid())
 		return;
 
+	// radii are given at 100%
+	leftTopRadius = scaled(leftTopRadius);
+	rightTopRadius = scaled(rightTopRadius);
+	leftBottomRadius = scaled(leftBottomRadius);
+	rightBottomRadius = scaled(rightBottomRadius);
+	const int32 edgeWidth = line_width(0);
+	const int32 frameWidth = line_width(1);
+
 	// save the clipping constraints of the view
 	view->PushState();
 
@@ -2822,10 +2881,10 @@ HaikuControlLook::_DrawButtonFrame(BView* view, BRect& rect,
 		&& (flags & (B_ACTIVATED | B_PARTIALLY_ACTIVATED)) == 0
 		&& ((flags & (B_HOVER | B_FOCUSED)) == 0
 			|| (flags & B_DISABLED) != 0)) {
-		_DrawFrame(view, rect, background, background, background,
-			background, borders);
-		_DrawFrame(view, rect, background, background, background,
-			background, borders);
+		draw_frame(view, rect, background, background, background,
+			background, borders, edgeWidth);
+		draw_frame(view, rect, background, background, background,
+			background, borders, frameWidth);
 		view->PopState();
 		return;
 	}
@@ -2889,8 +2948,9 @@ HaikuControlLook::_DrawButtonFrame(BView* view, BRect& rect,
 			floorf(rect.left + leftTopRadius),
 			floorf(rect.top + leftTopRadius));
 		BRect cornerRect(leftTopCorner);
-		_DrawRoundCornerFrameLeftTop(view, leftTopCorner, updateRect,
-			cornerBgColor, edgeShadowColor, frameLightColor);
+		draw_round_corner_frame_left_top(view, leftTopCorner, updateRect,
+			cornerBgColor, edgeShadowColor, frameLightColor, edgeWidth,
+			frameWidth);
 		view->ClipToInverseRect(cornerRect);
 	}
 
@@ -2901,9 +2961,9 @@ HaikuControlLook::_DrawButtonFrame(BView* view, BRect& rect,
 			floorf(rect.top), floorf(rect.right),
 			floorf(rect.top + rightTopRadius));
 		BRect cornerRect(rightTopCorner);
-		_DrawRoundCornerFrameRightTop(view, rightTopCorner, updateRect,
+		draw_round_corner_frame_right_top(view, rightTopCorner, updateRect,
 			cornerBgColor, edgeShadowColor, edgeLightColor,
-			frameLightColor, frameShadowColor);
+			frameLightColor, frameShadowColor, edgeWidth, frameWidth);
 		view->ClipToInverseRect(cornerRect);
 	}
 
@@ -2914,9 +2974,9 @@ HaikuControlLook::_DrawButtonFrame(BView* view, BRect& rect,
 			floorf(rect.bottom - leftBottomRadius),
 			floorf(rect.left + leftBottomRadius), floorf(rect.bottom));
 		BRect cornerRect(leftBottomCorner);
-		_DrawRoundCornerFrameLeftBottom(view, leftBottomCorner, updateRect,
-			cornerBgColor, edgeShadowColor, edgeLightColor,
-			frameLightColor, frameShadowColor);
+		draw_round_corner_frame_left_bottom(view, leftBottomCorner,
+			updateRect, cornerBgColor, edgeShadowColor, edgeLightColor,
+			frameLightColor, frameShadowColor, edgeWidth, frameWidth);
 		view->ClipToInverseRect(cornerRect);
 	}
 
@@ -2927,19 +2987,17 @@ HaikuControlLook::_DrawButtonFrame(BView* view, BRect& rect,
 			floorf(rect.bottom - rightBottomRadius), floorf(rect.right),
 			floorf(rect.bottom));
 		BRect cornerRect(rightBottomCorner);
-		_DrawRoundCornerFrameRightBottom(view, rightBottomCorner,
-			updateRect, cornerBgColor, edgeLightColor, frameShadowColor);
+		draw_round_corner_frame_right_bottom(view, rightBottomCorner,
+			updateRect, cornerBgColor, edgeLightColor, frameShadowColor,
+			edgeWidth, frameWidth);
 		view->ClipToInverseRect(cornerRect);
 	}
 
 	// draw outer edge
-	if ((flags & B_DEFAULT_BUTTON) != 0) {
-		_DrawOuterResessedFrame(view, rect, defaultIndicatorColor,
-			flags, borders);
-	} else {
-		_DrawOuterResessedFrame(view, rect, background,
-			flags, borders);
-	}
+	rgb_color edgeBase = (flags & B_DEFAULT_BUTTON) != 0
+		? defaultIndicatorColor : background;
+	draw_outer_recessed_frame(view, rect, _EdgeColor(edgeBase, true, flags),
+		_EdgeColor(edgeBase, false, flags), flags, borders, edgeWidth);
 
 	view->SetDrawingMode(oldMode);
 
@@ -2948,13 +3006,13 @@ HaikuControlLook::_DrawButtonFrame(BView* view, BRect& rect,
 		drawing_mode oldDrawingMode = view->DrawingMode();
 		view->SetDrawingMode(B_OP_ALPHA);
 
-		_DrawFrame(view, rect, frameLightColor, frameLightColor,
-			frameShadowColor, frameShadowColor, borders);
+		draw_frame(view, rect, frameLightColor, frameLightColor,
+			frameShadowColor, frameShadowColor, borders, frameWidth);
 
 		view->SetDrawingMode(oldDrawingMode);
 	} else {
-		_DrawFrame(view, rect, frameLightColor, frameLightColor,
-			frameShadowColor, frameShadowColor, borders);
+		draw_frame(view, rect, frameLightColor, frameLightColor,
+			frameShadowColor, frameShadowColor, borders, frameWidth);
 	}
 
 	// restore the clipping constraints of the view
@@ -2999,6 +3057,12 @@ HaikuControlLook::_DrawButtonBackground(BView* view, BRect& rect,
 	if (!rect.IsValid())
 		return;
 
+	// radii are given at 100%
+	leftTopRadius = scaled(leftTopRadius);
+	rightTopRadius = scaled(rightTopRadius);
+	leftBottomRadius = scaled(leftBottomRadius);
+	rightBottomRadius = scaled(rightBottomRadius);
+
 	// save the clipping constraints of the view
 	view->PushState();
 
@@ -3033,7 +3097,7 @@ HaikuControlLook::_DrawFlatButtonBackground(BView* view, BRect& rect,
 	const BRect& updateRect, const rgb_color& base, bool popupIndicator,
 	uint32 flags, uint32 borders, orientation orientation)
 {
-	_DrawFrame(view, rect, base, base, base, base, borders);
+	draw_frame(view, rect, base, base, base, base, borders, line_width(2));
 		// Not an actual frame, but the method insets our rect as needed.
 
 	view->SetHighColor(base);
@@ -3042,8 +3106,8 @@ HaikuControlLook::_DrawFlatButtonBackground(BView* view, BRect& rect,
 	if (popupIndicator) {
 		BRect indicatorRect(rect);
 		rect.right -= ComposeSpacing(kButtonPopUpIndicatorWidth);
-		indicatorRect.left = rect.right + 3;
-			// 2 pixels for the separator
+		indicatorRect.left = rect.right + 1 + 2 * pixel_unit();
+			// 2 pixels for the separator at 100%
 
 		view->SetHighColor(base);
 		view->FillRect(indicatorRect);
@@ -3071,6 +3135,11 @@ HaikuControlLook::_DrawNonFlatButtonBackground(BView* view, BRect& rect,
 	else
 		buttonCornerColor = tint_color(base, 0.7 /* lighten "< 1" */);
 
+	// the frame's edge and line are around the background, then the bevel
+	const int32 frameWidth = line_width(0) + line_width(1);
+	const int32 bevelWidth = line_width(2);
+	const int32 unit = pixel_unit();
+
 	// surface top gradient
 	BGradientLinear fillGradient;
 	_MakeButtonGradient(fillGradient, rect, base, flags, orientation);
@@ -3081,25 +3150,26 @@ HaikuControlLook::_DrawNonFlatButtonBackground(BView* view, BRect& rect,
 		&& leftTopRadius > 0) {
 		// draw left top rounded corner
 		BRect leftTopCorner(floorf(rect.left), floorf(rect.top),
-			floorf(rect.left + leftTopRadius - 2.0),
-			floorf(rect.top + leftTopRadius - 2.0));
+			floorf(rect.left + leftTopRadius - frameWidth),
+			floorf(rect.top + leftTopRadius - frameWidth));
 		clipping.Exclude(leftTopCorner);
 		BRect cornerRect(leftTopCorner);
-		_DrawRoundCornerBackgroundLeftTop(view, leftTopCorner, updateRect,
-			bevelLightColor, fillGradient);
+		draw_round_corner_background_left_top(view, leftTopCorner,
+			updateRect, bevelLightColor, fillGradient, bevelWidth);
 		view->ClipToInverseRect(cornerRect);
 	}
 
 	if ((borders & B_TOP_BORDER) != 0 && (borders & B_RIGHT_BORDER) != 0
 		&& rightTopRadius > 0) {
 		// draw right top rounded corner
-		BRect rightTopCorner(floorf(rect.right - rightTopRadius + 2.0),
+		BRect rightTopCorner(floorf(rect.right - rightTopRadius + frameWidth),
 			floorf(rect.top), floorf(rect.right),
-			floorf(rect.top + rightTopRadius - 2.0));
+			floorf(rect.top + rightTopRadius - frameWidth));
 		clipping.Exclude(rightTopCorner);
 		BRect cornerRect(rightTopCorner);
-		_DrawRoundCornerBackgroundRightTop(view, rightTopCorner,
-			updateRect, bevelLightColor, bevelShadowColor, fillGradient);
+		draw_round_corner_background_right_top(view, rightTopCorner,
+			updateRect, bevelLightColor, bevelShadowColor, fillGradient,
+			bevelWidth);
 		view->ClipToInverseRect(cornerRect);
 	}
 
@@ -3107,76 +3177,58 @@ HaikuControlLook::_DrawNonFlatButtonBackground(BView* view, BRect& rect,
 		&& leftBottomRadius > 0) {
 		// draw left bottom rounded corner
 		BRect leftBottomCorner(floorf(rect.left),
-			floorf(rect.bottom - leftBottomRadius + 2.0),
-			floorf(rect.left + leftBottomRadius - 2.0),
+			floorf(rect.bottom - leftBottomRadius + frameWidth),
+			floorf(rect.left + leftBottomRadius - frameWidth),
 			floorf(rect.bottom));
 		clipping.Exclude(leftBottomCorner);
 		BRect cornerRect(leftBottomCorner);
-		_DrawRoundCornerBackgroundLeftBottom(view, leftBottomCorner,
-			updateRect, bevelLightColor, bevelShadowColor, fillGradient);
+		draw_round_corner_background_left_bottom(view, leftBottomCorner,
+			updateRect, bevelLightColor, bevelShadowColor, fillGradient,
+			bevelWidth);
 		view->ClipToInverseRect(cornerRect);
 	}
 
 	if ((borders & B_RIGHT_BORDER) != 0 && (borders & B_BOTTOM_BORDER) != 0
 		&& rightBottomRadius > 0) {
 		// draw right bottom rounded corner
-		BRect rightBottomCorner(floorf(rect.right - rightBottomRadius + 2.0),
-			floorf(rect.bottom - rightBottomRadius + 2.0), floorf(rect.right),
-			floorf(rect.bottom));
+		BRect rightBottomCorner(
+			floorf(rect.right - rightBottomRadius + frameWidth),
+			floorf(rect.bottom - rightBottomRadius + frameWidth),
+			floorf(rect.right), floorf(rect.bottom));
 		clipping.Exclude(rightBottomCorner);
 		BRect cornerRect(rightBottomCorner);
-		_DrawRoundCornerBackgroundRightBottom(view, rightBottomCorner,
-			updateRect, bevelShadowColor, fillGradient);
+		draw_round_corner_background_right_bottom(view, rightBottomCorner,
+			updateRect, bevelShadowColor, fillGradient, bevelWidth);
 		view->ClipToInverseRect(cornerRect);
 	}
 
 	// draw inner bevel
 
 	if ((flags & B_ACTIVATED) != 0) {
-		view->BeginLineArray(4);
-
-		// shadow along left/top borders
-		if (borders & B_LEFT_BORDER) {
-			view->AddLine(BPoint(rect.left, rect.top),
-				BPoint(rect.left, rect.bottom), bevelLightColor);
-			rect.left++;
-		}
-		if (borders & B_TOP_BORDER) {
-			view->AddLine(BPoint(rect.left, rect.top),
-				BPoint(rect.right, rect.top), bevelLightColor);
-			rect.top++;
-		}
-
-		// softer shadow along left/top borders
-		if (borders & B_LEFT_BORDER) {
-			view->AddLine(BPoint(rect.left, rect.top),
-				BPoint(rect.left, rect.bottom), bevelShadowColor);
-			rect.left++;
-		}
-		if (borders & B_TOP_BORDER) {
-			view->AddLine(BPoint(rect.left, rect.top),
-				BPoint(rect.right, rect.top), bevelShadowColor);
-			rect.top++;
-		}
-
-		view->EndLineArray();
+		// shadow along left/top borders, then a softer one
+		draw_frame(view, rect, bevelLightColor, bevelLightColor,
+			bevelLightColor, bevelLightColor,
+			borders & (B_LEFT_BORDER | B_TOP_BORDER), bevelWidth);
+		draw_frame(view, rect, bevelShadowColor, bevelShadowColor,
+			bevelShadowColor, bevelShadowColor,
+			borders & (B_LEFT_BORDER | B_TOP_BORDER), line_width(3));
 	} else {
-		_DrawFrame(view, rect,
+		draw_frame(view, rect,
 			bevelLightColor, bevelLightColor,
 			bevelShadowColor, bevelShadowColor,
-			buttonCornerColor, buttonCornerColor, borders);
+			buttonCornerColor, buttonCornerColor, borders, bevelWidth);
 	}
 
 	if (popupIndicator) {
 		BRect indicatorRect(rect);
 		rect.right -= ComposeSpacing(kButtonPopUpIndicatorWidth);
-		indicatorRect.left = rect.right + 3;
-			// 2 pixels for the separator
+		indicatorRect.left = rect.right + 1 + 2 * unit;
+			// 2 pixels for the separator at 100%
 
 		// Even when depressed we want the pop-up indicator background and
 		// separator to cover the area up to the top.
 		if ((flags & B_ACTIVATED) != 0)
-			indicatorRect.top--;
+			indicatorRect.top -= bevelWidth;
 
 		// draw the separator
 		rgb_color separatorBaseColor = base;
@@ -3188,14 +3240,16 @@ HaikuControlLook::_DrawNonFlatButtonBackground(BView* view, BRect& rect,
 		rgb_color separatorShadowColor = _EdgeColor(separatorBaseColor,
 			false, flags);
 
-		view->BeginLineArray(2);
+		view->BeginLineArray(2 * unit);
 
-		view->AddLine(BPoint(indicatorRect.left - 2, indicatorRect.top),
-			BPoint(indicatorRect.left - 2, indicatorRect.bottom),
-			separatorShadowColor);
-		view->AddLine(BPoint(indicatorRect.left - 1, indicatorRect.top),
-			BPoint(indicatorRect.left - 1, indicatorRect.bottom),
-			separatorLightColor);
+		for (int32 i = 0; i < unit; i++) {
+			const float shadow = indicatorRect.left - 2 * unit + i;
+			const float light = indicatorRect.left - unit + i;
+			view->AddLine(BPoint(shadow, indicatorRect.top),
+				BPoint(shadow, indicatorRect.bottom), separatorShadowColor);
+			view->AddLine(BPoint(light, indicatorRect.top),
+				BPoint(light, indicatorRect.bottom), separatorLightColor);
+		}
 
 		view->EndLineArray();
 
@@ -3204,7 +3258,7 @@ HaikuControlLook::_DrawNonFlatButtonBackground(BView* view, BRect& rect,
 			0.0f, rightTopRadius, 0.0f, rightBottomRadius, base, flags, 0);
 
 		if ((flags & B_ACTIVATED) != 0)
-			indicatorRect.top++;
+			indicatorRect.top += bevelWidth;
 
 		_DrawPopUpMarker(view, indicatorRect, base, flags);
 	}
@@ -3251,6 +3305,12 @@ HaikuControlLook::_DrawMenuFieldBackgroundOutside(BView* view, BRect& rect,
 {
 	if (!ShouldDraw(view, rect, updateRect))
 		return;
+
+	// radii are given at 100%
+	leftTopRadius = scaled(leftTopRadius);
+	rightTopRadius = scaled(rightTopRadius);
+	leftBottomRadius = scaled(leftBottomRadius);
+	rightBottomRadius = scaled(rightBottomRadius);
 
 	if (popupIndicator) {
 		const float indicatorWidth = ComposeSpacing(kButtonPopUpIndicatorWidth);
@@ -3340,6 +3400,11 @@ HaikuControlLook::_DrawMenuFieldBackgroundInside(BView* view, BRect& rect,
 		bevelColor3 = tint_color(indicatorBase, 1.03);
 	}
 
+	// the frame's edge and line are around the background, then the bevel
+	const int32 edgeWidth = line_width(0);
+	const int32 frameWidth = edgeWidth + line_width(1);
+	const int32 bevelWidth = line_width(2);
+
 	// surface top gradient
 	BGradientLinear fillGradient;
 	_MakeButtonGradient(fillGradient, rect, indicatorBase, flags);
@@ -3350,15 +3415,16 @@ HaikuControlLook::_DrawMenuFieldBackgroundInside(BView* view, BRect& rect,
 		&& leftTopRadius > 0) {
 		// draw left top rounded corner
 		BRect leftTopCorner(floorf(rect.left), floorf(rect.top),
-			floorf(rect.left + leftTopRadius - 2.0),
-			floorf(rect.top + leftTopRadius - 2.0));
+			floorf(rect.left + leftTopRadius - frameWidth),
+			floorf(rect.top + leftTopRadius - frameWidth));
 		BRect cornerRect(leftTopCorner);
 
 		view->PushState();
 		view->ClipToRect(cornerRect);
 
 		BRect ellipseRect(leftTopCorner);
-		ellipseRect.InsetBy(-1.0, -1.0);
+		ellipseRect.InsetBy(edgeWidth - frameWidth,
+			edgeWidth - frameWidth);
 		ellipseRect.right = ellipseRect.left + ellipseRect.Width() * 2;
 		ellipseRect.bottom = ellipseRect.top + ellipseRect.Height() * 2;
 
@@ -3367,8 +3433,8 @@ HaikuControlLook::_DrawMenuFieldBackgroundInside(BView* view, BRect& rect,
 		view->FillEllipse(ellipseRect);
 
 		// draw the bevel and background
-		_DrawRoundCornerBackgroundLeftTop(view, leftTopCorner, updateRect,
-			bevelColor1, fillGradient);
+		draw_round_corner_background_left_top(view, leftTopCorner,
+			updateRect, bevelColor1, fillGradient, bevelWidth);
 
 		view->PopState();
 		view->ClipToInverseRect(cornerRect);
@@ -3377,16 +3443,17 @@ HaikuControlLook::_DrawMenuFieldBackgroundInside(BView* view, BRect& rect,
 	if ((borders & B_TOP_BORDER) != 0 && (borders & B_RIGHT_BORDER) != 0
 		&& rightTopRadius > 0) {
 		// draw right top rounded corner
-		BRect rightTopCorner(floorf(rect.right - rightTopRadius + 2.0),
+		BRect rightTopCorner(floorf(rect.right - rightTopRadius + frameWidth),
 			floorf(rect.top), floorf(rect.right),
-			floorf(rect.top + rightTopRadius - 2.0));
+			floorf(rect.top + rightTopRadius - frameWidth));
 		BRect cornerRect(rightTopCorner);
 
 		view->PushState();
 		view->ClipToRect(cornerRect);
 
 		BRect ellipseRect(rightTopCorner);
-		ellipseRect.InsetBy(-1.0, -1.0);
+		ellipseRect.InsetBy(edgeWidth - frameWidth,
+			edgeWidth - frameWidth);
 		ellipseRect.left = ellipseRect.right - ellipseRect.Width() * 2;
 		ellipseRect.bottom = ellipseRect.top + ellipseRect.Height() * 2;
 
@@ -3404,8 +3471,8 @@ HaikuControlLook::_DrawMenuFieldBackgroundInside(BView* view, BRect& rect,
 		}
 
 		// draw the bevel and background
-		_DrawRoundCornerBackgroundRightTop(view, rightTopCorner, updateRect,
-			bevelColor1, bevelColor3, fillGradient);
+		draw_round_corner_background_right_top(view, rightTopCorner,
+			updateRect, bevelColor1, bevelColor3, fillGradient, bevelWidth);
 
 		view->PopState();
 		view->ClipToInverseRect(cornerRect);
@@ -3415,8 +3482,8 @@ HaikuControlLook::_DrawMenuFieldBackgroundInside(BView* view, BRect& rect,
 		&& leftBottomRadius > 0) {
 		// draw left bottom rounded corner
 		BRect leftBottomCorner(floorf(rect.left),
-			floorf(rect.bottom - leftBottomRadius + 2.0),
-			floorf(rect.left + leftBottomRadius - 2.0),
+			floorf(rect.bottom - leftBottomRadius + frameWidth),
+			floorf(rect.left + leftBottomRadius - frameWidth),
 			floorf(rect.bottom));
 		BRect cornerRect(leftBottomCorner);
 
@@ -3424,7 +3491,8 @@ HaikuControlLook::_DrawMenuFieldBackgroundInside(BView* view, BRect& rect,
 		view->ClipToRect(cornerRect);
 
 		BRect ellipseRect(leftBottomCorner);
-		ellipseRect.InsetBy(-1.0, -1.0);
+		ellipseRect.InsetBy(edgeWidth - frameWidth,
+			edgeWidth - frameWidth);
 		ellipseRect.right = ellipseRect.left + ellipseRect.Width() * 2;
 		ellipseRect.top = ellipseRect.bottom - ellipseRect.Height() * 2;
 
@@ -3442,8 +3510,8 @@ HaikuControlLook::_DrawMenuFieldBackgroundInside(BView* view, BRect& rect,
 		}
 
 		// draw the bevel and background
-		_DrawRoundCornerBackgroundLeftBottom(view, leftBottomCorner,
-			updateRect, bevelColor2, bevelColor3, fillGradient);
+		draw_round_corner_background_left_bottom(view, leftBottomCorner,
+			updateRect, bevelColor2, bevelColor3, fillGradient, bevelWidth);
 
 		view->PopState();
 		view->ClipToInverseRect(cornerRect);
@@ -3452,16 +3520,18 @@ HaikuControlLook::_DrawMenuFieldBackgroundInside(BView* view, BRect& rect,
 	if ((borders & B_RIGHT_BORDER) != 0 && (borders & B_BOTTOM_BORDER) != 0
 		&& rightBottomRadius > 0) {
 		// draw right bottom rounded corner
-		BRect rightBottomCorner(floorf(rect.right - rightBottomRadius + 2.0),
-			floorf(rect.bottom - rightBottomRadius + 2.0), floorf(rect.right),
-			floorf(rect.bottom));
+		BRect rightBottomCorner(
+			floorf(rect.right - rightBottomRadius + frameWidth),
+			floorf(rect.bottom - rightBottomRadius + frameWidth),
+			floorf(rect.right), floorf(rect.bottom));
 		BRect cornerRect(rightBottomCorner);
 
 		view->PushState();
 		view->ClipToRect(cornerRect);
 
 		BRect ellipseRect(rightBottomCorner);
-		ellipseRect.InsetBy(-1.0, -1.0);
+		ellipseRect.InsetBy(edgeWidth - frameWidth,
+			edgeWidth - frameWidth);
 		ellipseRect.left = ellipseRect.right - ellipseRect.Width() * 2;
 		ellipseRect.top = ellipseRect.bottom - ellipseRect.Height() * 2;
 
@@ -3470,19 +3540,19 @@ HaikuControlLook::_DrawMenuFieldBackgroundInside(BView* view, BRect& rect,
 		view->FillEllipse(ellipseRect);
 
 		// draw the bevel and background
-		_DrawRoundCornerBackgroundRightBottom(view, rightBottomCorner,
-			updateRect, bevelColor3, fillGradient);
+		draw_round_corner_background_right_bottom(view, rightBottomCorner,
+			updateRect, bevelColor3, fillGradient, bevelWidth);
 
 		view->PopState();
 		view->ClipToInverseRect(cornerRect);
 	}
 
 	// draw the bevel
-	_DrawFrame(view, rect,
+	draw_frame(view, rect,
 		bevelColor2, bevelColor1,
 		bevelColor3, bevelColor3,
 		cornerColor, cornerColor,
-		borders);
+		borders, bevelWidth);
 
 	// fill in the background
 	view->FillRect(rect, fillGradient);
