@@ -233,7 +233,6 @@ BTabBar::Draw(BRect updateRect)
 {
 	_Layout();
 
-	BRect bounds = Bounds();
 	rgb_color panelColor = ui_color(B_PANEL_BACKGROUND_COLOR);
 	SetLowColor(panelColor);
 	FillRect(updateRect, B_SOLID_LOW);
