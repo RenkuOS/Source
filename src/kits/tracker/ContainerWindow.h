@@ -321,6 +321,7 @@ protected:
 	int32 fTabSessionCount;
 	int32 fTabSessionCapacity;
 	int32 fCurrentTabIndex;
+	bool fTabSwitchInProgress;
 
 	TShortcuts*	fShortcuts;
 	BPopUpMenu* fContextMenu;
