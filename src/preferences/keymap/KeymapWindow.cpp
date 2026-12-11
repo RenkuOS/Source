@@ -1085,7 +1085,7 @@ KeymapWindow::_LoadSettings(BRect& windowFrame)
 		windowFrame.right = 899;
 		windowFrame.bottom = 349;
 	}
-	float scaling = be_plain_font->Size() / 12.0f;
+	float scaling = ui_scale();
 	windowFrame.right *= scaling;
 	windowFrame.bottom *= scaling;
 

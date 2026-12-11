@@ -239,7 +239,7 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
 	fDeviceInfo->SetAlignment(B_ALIGN_CENTER);
 	groupView->AddChild(fDeviceInfo);
 
-	float scaling = std::max(1.0f, be_plain_font->Size() / 12.0f);
+	float scaling = ui_scale();
 	fMonitorView = new MonitorView(BRect(0.0, 0.0, 80.0 * scaling,
 			80.0 * scaling), "monitor", screen.Frame().IntegerWidth() + 1,
 		screen.Frame().IntegerHeight() + 1);
