@@ -104,7 +104,8 @@ KeymapWindow::KeymapWindow()
 
 	fKeyboardLayoutView = new KeyboardLayoutView("layout");
 	fKeyboardLayoutView->SetKeymap(&fCurrentMap);
-	fKeyboardLayoutView->SetExplicitMinSize(BSize(B_SIZE_UNSET, 192));
+	fKeyboardLayoutView->SetExplicitMinSize(
+		BSize(B_SIZE_UNSET, 192 * ui_scale()));
 
 	fTextControl = new BTextControl(B_TRANSLATE("Sample and clipboard:"),
 		"", NULL);
@@ -277,6 +278,11 @@ KeymapWindow::MessageReceived(BMessage* message)
 
 		case kMsgSwitchShortcuts:
 			_SwitchShortcutKeys();
+			break;
+
+		case B_FONTS_UPDATED:
+			fKeyboardLayoutView->SetExplicitMinSize(
+				BSize(B_SIZE_UNSET, 192 * ui_scale()));
 			break;
 
 		case kMsgMenuFontChanged:
