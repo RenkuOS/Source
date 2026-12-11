@@ -13,6 +13,7 @@
 
 #include <algorithm>
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +28,14 @@
 #include <Window.h>
 
 #include <binary_compatibility/Interface.h>
+
+
+//! A size in pixels at 100%, at the user interface scale.
+static inline float
+scaled(float size)
+{
+	return roundf(size * ui_scale());
+}
 
 
 #define USE_OFF_SCREEN_VIEW 0
@@ -1113,17 +1122,19 @@ BSlider::BarFrame() const
 
 	float thumbInset;
 	if (fStyle == B_BLOCK_THUMB)
-		thumbInset = 8.0;
+		thumbInset = scaled(8.0);
 	else
-		thumbInset = 7.0;
+		thumbInset = scaled(7.0);
+	float barThickness = scaled(fBarThickness);
 
 	if (Orientation() == B_HORIZONTAL) {
 		frame.left = thumbInset;
-		frame.top = 6.0 + (Label() || fUpdateText ? textHeight + 4.0 : 0.0);
+		frame.top = scaled(6.0)
+			+ (Label() || fUpdateText ? textHeight + scaled(4.0) : 0.0);
 		frame.right -= thumbInset;
-		frame.bottom = frame.top + fBarThickness;
+		frame.bottom = frame.top + barThickness;
 	} else {
-		frame.left = floorf((frame.Width() - fBarThickness) / 2.0);
+		frame.left = floorf((frame.Width() - barThickness) / 2.0);
 		frame.top = thumbInset;
 		if (Label() != NULL)
 			frame.top += textHeight;
@@ -1134,7 +1145,7 @@ BSlider::BarFrame() const
 				frame.top += leading;
 		}
 
-		frame.right = frame.left + fBarThickness;
+		frame.right = frame.left + barThickness;
 		frame.bottom = frame.bottom - thumbInset;
 		if (fMinLimitLabel != NULL)
 			frame.bottom -= textHeight;
@@ -1156,11 +1167,11 @@ BSlider::HashMarksFrame() const
 	BRect frame(BarFrame());
 
 	if (fOrientation == B_HORIZONTAL) {
-		frame.top -= 6.0;
-		frame.bottom += 6.0;
+		frame.top -= scaled(6.0);
+		frame.bottom += scaled(6.0);
 	} else {
-		frame.left -= 6.0;
-		frame.right += 6.0;
+		frame.left -= scaled(6.0);
+		frame.right += scaled(6.0);
 	}
 
 	return frame;
@@ -1180,34 +1191,39 @@ BSlider::ThumbFrame() const
 	GetFontHeight(&fontHeight);
 
 	float textHeight = ceilf(fontHeight.ascent) + ceilf(fontHeight.descent);
+	float barThickness = scaled(fBarThickness);
 
 	if (fStyle == B_BLOCK_THUMB) {
 		if (Orientation() == B_HORIZONTAL) {
 			frame.left = floorf(Position() * (_MaxPosition()
-				- _MinPosition()) + _MinPosition()) - 8;
-			frame.top = 2 + (Label() || fUpdateText ? textHeight + 4 : 0);
-			frame.right = frame.left + 17;
-			frame.bottom = frame.top + fBarThickness + 7;
+				- _MinPosition()) + _MinPosition()) - scaled(8);
+			frame.top = scaled(2)
+				+ (Label() || fUpdateText ? textHeight + scaled(4) : 0);
+			frame.right = frame.left + scaled(17);
+			frame.bottom = frame.top + barThickness + scaled(7);
 		} else {
-			frame.left = floor((frame.Width() - fBarThickness) / 2) - 4;
+			frame.left = floor((frame.Width() - barThickness) / 2)
+				- scaled(4);
 			frame.top = floorf(Position() * (_MaxPosition()
-				- _MinPosition()) + _MinPosition()) - 8;
-			frame.right = frame.left + fBarThickness + 7;
-			frame.bottom = frame.top + 17;
+				- _MinPosition()) + _MinPosition()) - scaled(8);
+			frame.right = frame.left + barThickness + scaled(7);
+			frame.bottom = frame.top + scaled(17);
 		}
 	} else {
 		if (Orientation() == B_HORIZONTAL) {
 			frame.left = floorf(Position() * (_MaxPosition()
-				- _MinPosition()) + _MinPosition()) - 6;
-			frame.right = frame.left + 12;
-			frame.top = 3 + fBarThickness + (Label() ? textHeight + 4 : 0);
-			frame.bottom = frame.top + 8;
+				- _MinPosition()) + _MinPosition()) - scaled(6);
+			frame.right = frame.left + scaled(12);
+			frame.top = scaled(3) + barThickness
+				+ (Label() ? textHeight + scaled(4) : 0);
+			frame.bottom = frame.top + scaled(8);
 		} else {
-			frame.left = floorf((frame.Width() + fBarThickness) / 2) - 3;
+			frame.left = floorf((frame.Width() + barThickness) / 2)
+				- scaled(3);
 			frame.top = floorf(Position() * (_MaxPosition()
-				- _MinPosition())) + _MinPosition() - 6;
-			frame.right = frame.left + 8;
-			frame.bottom = frame.top + 12;
+				- _MinPosition())) + _MinPosition() - scaled(6);
+			frame.right = frame.left + scaled(8);
+			frame.bottom = frame.top + scaled(12);
 		}
 	}
 
@@ -1683,7 +1699,7 @@ BSlider::_ValidateMinSize()
 		fMaxUpdateTextWidth = MaxUpdateTextWidth();
 
 	if (Orientation() == B_HORIZONTAL) {
-		height = 12.0f + fBarThickness;
+		height = scaled(12.0f + fBarThickness);
 		int32 rows = 0;
 
 		float labelWidth = 0;
@@ -1723,10 +1739,10 @@ BSlider::_ValidateMinSize()
 			rows++;
 
 		height += rows * (ceilf(fontHeight.ascent)
-			+ ceilf(fontHeight.descent) + 4.0);
+			+ ceilf(fontHeight.descent) + scaled(4.0));
 	} else {
 		// B_VERTICAL
-		width = 12.0f + fBarThickness;
+		width = scaled(12.0f + fBarThickness);
 		height = 32.0f;
 
 		float lineHeightNoLeading = ceilf(fontHeight.ascent)
