@@ -746,6 +746,13 @@ TBarView::SaveSettings()
 }
 
 
+bool
+TBarView::IsResizing() const
+{
+	return fResizeControl->IsResizing();
+}
+
+
 void
 TBarView::UpdatePlacement()
 {
@@ -1316,7 +1323,8 @@ TBarView::TeamMenuItemHeight() const
 		GetFontHeight(&fontHeight);
 
 	float labelHeight = fontHeight.ascent + fontHeight.descent;
-	labelHeight = labelHeight < kMinTeamItemHeight ? kMinTeamItemHeight
+	const float minHeight = roundf(kMinTeamItemHeight * ui_scale());
+	labelHeight = labelHeight < minHeight ? minHeight
 		: ceilf(labelHeight * 1.1f);
 
 	if (fBarApp->Settings()->hideLabels && iconSize > B_MINI_ICON) {
