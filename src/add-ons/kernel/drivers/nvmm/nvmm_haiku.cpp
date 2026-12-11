@@ -103,6 +103,9 @@ haiku_save_fpu(void* area, uint64_t xsave_features)
 			asm volatile("fnsave %0" : "=m" (*(char*)area));
 			break;
 
+		case 0:
+			// The CPU has no XSAVE (see haiku_get_xsave_mask()). The guest
+			// still has x87 and SSE, which FXSAVE covers.
 		case IA32_XCR0_X87 | IA32_XCR0_SSE:
 			asm volatile("fxsaveq %0" : "=m" (*(char*)area));
 			break;
@@ -121,6 +124,8 @@ haiku_restore_fpu(const void* area, uint64_t xsave_features)
 			asm volatile("frstor %0" :: "m" (*(const char*)area));
 			break;
 
+		case 0:
+			// no XSAVE, see haiku_save_fpu()
 		case IA32_XCR0_X87 | IA32_XCR0_SSE:
 			asm volatile("fxrstorq %0" :: "m" (*(const char*)area));
 			break;
