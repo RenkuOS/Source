@@ -2091,6 +2091,32 @@ HaikuControlLook::DrawSplitter(BView* view, BRect& rect, const BRect& updateRect
 // #pragma mark -
 
 
+/*!	How many pixels wide each of the \a lines of a frame around \a rect is
+	drawn: a pixel at 100%, scaled, so that a frame is as thick as the room
+	BBox and BTabView leave for it. Not more than \a rect has room for, as
+	for a box used as separator.
+*/
+static int32
+frame_line_width(const BRect& rect, int32 lines, uint32 borders)
+{
+	int32 width = (int32)std::max(1.0f, roundf(ui_scale()));
+	if (width == 1)
+		return 1;
+
+	const int32 horizontal = ((borders & BControlLook::B_TOP_BORDER) != 0)
+		+ ((borders & BControlLook::B_BOTTOM_BORDER) != 0);
+	const int32 vertical = ((borders & BControlLook::B_LEFT_BORDER) != 0)
+		+ ((borders & BControlLook::B_RIGHT_BORDER) != 0);
+	if (horizontal > 0)
+		width = std::min(width,
+			(rect.IntegerHeight() + 1) / (horizontal * lines));
+	if (vertical > 0)
+		width = std::min(width, (rect.IntegerWidth() + 1) / (vertical * lines));
+
+	return std::max((int32)1, width);
+}
+
+
 void
 HaikuControlLook::DrawBorder(BView* view, BRect& rect, const BRect& updateRect,
 	const rgb_color& base, border_style borderStyle, uint32 flags,
@@ -2107,11 +2133,18 @@ HaikuControlLook::DrawBorder(BView* view, BRect& rect, const BRect& updateRect,
 	if ((flags & B_FOCUSED) != 0)
 		scrollbarFrameColor = ui_color(B_KEYBOARD_NAVIGATION_COLOR);
 
-	if (borderStyle == B_FANCY_BORDER)
-		_DrawOuterResessedFrame(view, rect, base, flags, borders);
+	const int32 width = frame_line_width(rect,
+		borderStyle == B_FANCY_BORDER ? 2 : 1, borders);
 
-	_DrawFrame(view, rect, scrollbarFrameColor, scrollbarFrameColor,
-		scrollbarFrameColor, scrollbarFrameColor, borders);
+	if (borderStyle == B_FANCY_BORDER) {
+		for (int32 i = 0; i < width; i++)
+			_DrawOuterResessedFrame(view, rect, base, flags, borders);
+	}
+
+	for (int32 i = 0; i < width; i++) {
+		_DrawFrame(view, rect, scrollbarFrameColor, scrollbarFrameColor,
+			scrollbarFrameColor, scrollbarFrameColor, borders);
+	}
 }
 
 
@@ -2214,14 +2247,22 @@ HaikuControlLook::DrawGroupFrame(BView* view, BRect& rect, const BRect& updateRe
 	rgb_color bevelLight = tint_color(base, 0.8);
 	rgb_color bevelShadow = tint_color(base, 1.03);
 
-	_DrawFrame(view, rect, bevelShadow, bevelShadow, bevelLight, bevelLight,
-		borders);
+	const int32 width = frame_line_width(rect, 3, borders);
 
-	_DrawFrame(view, rect, frameColor, frameColor, frameColor, frameColor,
-		borders);
+	for (int32 i = 0; i < width; i++) {
+		_DrawFrame(view, rect, bevelShadow, bevelShadow, bevelLight,
+			bevelLight, borders);
+	}
 
-	_DrawFrame(view, rect, bevelLight, bevelLight, bevelShadow, bevelShadow,
-		borders);
+	for (int32 i = 0; i < width; i++) {
+		_DrawFrame(view, rect, frameColor, frameColor, frameColor, frameColor,
+			borders);
+	}
+
+	for (int32 i = 0; i < width; i++) {
+		_DrawFrame(view, rect, bevelLight, bevelLight, bevelShadow,
+			bevelShadow, borders);
+	}
 }
 
 
