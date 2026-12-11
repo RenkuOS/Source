@@ -18,6 +18,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <ControlLook.h>
 #include <Bitmap.h>
@@ -36,6 +37,7 @@ using BPrivate::gSystemCatalog;
 #define B_TRANSLATION_CONTEXT "ColorControl"
 
 static const uint32 kMsgColorEntered = 'ccol';
+static const uint32 kMsgFontsUpdated = 'ccfu';
 static const float kMinCellSize = 6.0f;
 static const float kSelectorPenSize = 2.0f;
 static const float kSelectorSize = 4.0f;
@@ -96,6 +98,7 @@ BColorControl::_InitData(color_control_layout layout, float size,
 	fColumns = layout;
 	fRows = 256 / fColumns;
 
+	_reserved[1] = 0;
 	_SetCellSize(size);
 
 	fSelectedPaletteColorIndex = -1;
@@ -411,8 +414,8 @@ BColorControl::MessageReceived(BMessage* message)
 
 				// reinititialize
 				bool useOffscreen = fOffscreenBitmap != NULL;
-				_InitData((color_control_layout)fColumns, fCellSize,
-					useOffscreen, data);
+				_InitData((color_control_layout)fColumns,
+					_RequestedCellSize(), useOffscreen, data);
 				if (useOffscreen)
 					_InitOffscreen();
 
@@ -422,10 +425,56 @@ BColorControl::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case B_FONTS_UPDATED:
+			// The text fields hear about it after us: size everything once
+			// they have their new fonts, when asked for the size by the
+			// layout, or else from the message.
+			_reserved[1] = 1;
+			if (Window() != NULL)
+				Window()->PostMessage(kMsgFontsUpdated, this);
+			BControl::MessageReceived(message);
+			break;
+
+		case kMsgFontsUpdated:
+			_UpdateSizes();
+			break;
+
 		default:
 			BControl::MessageReceived(message);
 			break;
 	}
+}
+
+
+//!	Sizes the palette and the text fields for the current font again.
+void
+BColorControl::_UpdateSizes()
+{
+	_reserved[1] = 0;
+	_SetCellSize(_RequestedCellSize());
+
+	BTextControl* fields[] = { fRedText, fGreenText, fBlueText };
+	float labelWidth = 0;
+	for (int32 i = 0; i < 3; i++)
+		labelWidth = std::max(labelWidth, StringWidth(fields[i]->Label()));
+	labelWidth += kTextFieldsHSpacing;
+	float width = labelWidth + StringWidth("999999");
+
+	for (int32 i = 0; i < 3; i++) {
+		// as the text field sizes itself when it is created
+		float height;
+		fields[i]->GetPreferredSize(NULL, &height);
+		fields[i]->ResizeTo(width, height);
+		fields[i]->SetDivider(labelWidth);
+
+		// the text view doesn't follow its new size by itself
+		BTextView* textView = fields[i]->TextView();
+		textView->SetTextRect(textView->Bounds());
+	}
+
+	ResizeToPreferred();
+	InvalidateLayout();
+	Invalidate();
 }
 
 
@@ -612,9 +661,23 @@ BColorControl::_RampFrame(uint8 rampIndex) const
 }
 
 
+/*!	The cell size asked for, at a 12 point font, is kept in _reserved[0], so
+	that the cells can follow the font when it changes.
+*/
+float
+BColorControl::_RequestedCellSize() const
+{
+	float size;
+	memcpy(&size, &_reserved[0], sizeof(size));
+	return size;
+}
+
+
 void
 BColorControl::_SetCellSize(float size)
 {
+	memcpy(&_reserved[0], &size, sizeof(size));
+
 	BFont font;
 	GetFont(&font);
 	fCellSize = std::max(kMinCellSize,
@@ -972,6 +1035,9 @@ BColorControl::DetachedFromWindow()
 void
 BColorControl::GetPreferredSize(float* _width, float* _height)
 {
+	if (_reserved[1] != 0)
+		_UpdateSizes();
+
 	BRect rect = _PaletteFrame();
 
 	if (rect.Height() < fBlueText->Frame().bottom) {

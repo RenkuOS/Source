@@ -16,7 +16,6 @@
 #include <CheckBox.h>
 #include <ColorControl.h>
 #include <ColorPreview.h>
-#include <GroupLayout.h>
 #include <ListItem.h>
 #include <ListView.h>
 #include <Menu.h>
@@ -50,7 +49,6 @@ public:
 			bool				IsRevertable();
 
 private:
-			void				_ReplacePicker();
 			void				_CreateItems();
 			void				_UpdatePreviews(const BMessage& colors);
 
@@ -61,7 +59,6 @@ private:
 
 private:
 			BColorControl*		fPicker;
-			BGroupLayout*		fPickerLayout;
 
 			BCheckBox*			fAutoSelectCheckBox;
 			BListView*			fAttrList;
