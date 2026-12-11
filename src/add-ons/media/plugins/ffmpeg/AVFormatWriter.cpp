@@ -118,6 +118,16 @@ AVFormatWriter::StreamCookie::Init(media_format* format,
 
 	BAutolock _(fStreamLock);
 
+	// The media kit offers a file format every encoder of its family, and
+	// those of any family, but an MP3 file can only hold MP3 audio. Refuse
+	// the others now, rather than when the muxer fails at the first write.
+	if (strcmp(fFormatContext->oformat->name, "mp3") == 0
+		&& codecInfo->sub_id != AV_CODEC_ID_MP3) {
+		fprintf(stderr, "AVFormatWriter: an MP3 file can only hold MP3 "
+			"audio\n");
+		return B_MEDIA_BAD_FORMAT;
+	}
+
 	fPacket->stream_index = fFormatContext->nb_streams;
 	fStream = avformat_new_stream(fFormatContext, NULL);
 

@@ -89,6 +89,22 @@ const EncoderDescription gEncoderTable[] = {
 	},
 
 	// Audio codecs
+	// Encoded by libmp3lame, which takes up to 48 kHz. Listed first, so that
+	// MP3 files list it first: they are offered every encoder of the MPEG
+	// family and those of any family, but can only hold MP3.
+	{
+		{
+			"MPEG Layer 3 (MP3)",
+			"mp3",
+			0,
+			AV_CODEC_ID_MP3,
+			{ 0 }
+		},
+		B_MPEG_FORMAT_FAMILY,
+		B_MEDIA_RAW_AUDIO,
+		B_MEDIA_ENCODED_AUDIO,
+		10
+	},
 	{
 		{
 			"Free Lossless Audio Codec (FLAC)",
@@ -141,6 +157,20 @@ const EncoderDescription gEncoderTable[] = {
 		B_MEDIA_ENCODED_AUDIO,
 		10
 	},
+	// FFmpeg picks libvorbis for this; its own Vorbis encoder is experimental.
+	{
+		{
+			"Vorbis",
+			"vorbis",
+			0,
+			AV_CODEC_ID_VORBIS,
+			{ 0 }
+		},
+		B_MISC_FORMAT_FAMILY,
+		B_MEDIA_RAW_AUDIO,
+		B_MEDIA_ENCODED_AUDIO,
+		10
+	},
 #if 0
 	{
 		{
@@ -161,19 +191,6 @@ const EncoderDescription gEncoderTable[] = {
 			"atrac",
 			0,
 			CODEC_ID_ATRAC3,
-			{ 0 }
-		},
-		B_ANY_FORMAT_FAMILY,
-		B_MEDIA_RAW_AUDIO,
-		B_MEDIA_ENCODED_AUDIO,
-		10
-	},
-	{
-		{
-			"MPEG Layer III (MP3)",
-			"mp3",
-			0,
-			CODEC_ID_MP3,
 			{ 0 }
 		},
 		B_ANY_FORMAT_FAMILY,
@@ -213,19 +230,6 @@ const EncoderDescription gEncoderTable[] = {
 			"wma",
 			0,
 			CODEC_ID_WMAV2,
-			{ 0 }
-		},
-		B_ANY_FORMAT_FAMILY,
-		B_MEDIA_RAW_AUDIO,
-		B_MEDIA_ENCODED_AUDIO,
-		10
-	},
-	{
-		{
-			"Vorbis audio",
-			"vorbis",
-			0,
-			CODEC_ID_VORBIS,
 			{ 0 }
 		},
 		B_ANY_FORMAT_FAMILY,
