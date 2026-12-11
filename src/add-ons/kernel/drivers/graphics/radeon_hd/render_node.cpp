@@ -614,9 +614,9 @@ static const bigtime_t kIdleWaitMargin = 1000000;
 	but the client's last one may be queued behind others: the deadline
 	starts again whenever the signalled sequence moves, as the engine's
 	hang timer does. B_TIMED_OUT if nothing signalled for that long; the
-	caller must then not free anything the GPU may use. Another thread of the same
-	client that keeps submitting can keep this waiting, but only for that
-	client's own call.
+	caller must then not free anything the GPU may use. Another thread of
+	the same client that keeps submitting can keep this waiting, but only
+	for that client's own call.
 */
 static status_t
 wait_client_idle(radeon_client* client)
