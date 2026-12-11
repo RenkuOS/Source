@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include <FindDirectory.h>
+#include <fs_attr.h>
 #include <OS.h>
 #include <Path.h>
 #include <Screen.h>
@@ -22,12 +23,16 @@
 #include "PulseApp.h"
 
 
-// The mini window's saved size is at 100%; the window is at the scale.
+// The mini window's saved size is at 100%; the window is at the scale. It
+// covers the pixels it covers at 100%, as BWindow scales frames.
+static const char* kMiniWindowSizeAt100 = "mini_window_size_at_100%";
+
+
 static BRect
 ScaleSize(BRect rect, float factor)
 {
-	rect.right = rect.left + roundf(rect.Width() * factor);
-	rect.bottom = rect.top + roundf(rect.Height() * factor);
+	rect.right = rect.left + (rect.Width() + 1) * factor - 1;
+	rect.bottom = rect.top + (rect.Height() + 1) * factor - 1;
 	return rect;
 }
 
@@ -65,12 +70,24 @@ Prefs::Prefs()
 	// as number of CPUs could change since boot.
 	ComputeNormalWindowSize();
 
+	// the default size is at 100%, older settings have it in pixels
+	bool miniSizeAt100 = true;
+	attr_info info;
+	if (fFile->GetAttrInfo("mini_window_rect", &info) == B_OK) {
+		miniSizeAt100 = fFile->ReadAttr(kMiniWindowSizeAt100, B_BOOL_TYPE, 0,
+			&miniSizeAt100, 1) == 1 && miniSizeAt100;
+	}
 	r = GetMiniWindowRect();
 	if (!GetRect("mini_window_rect", &mini_window_rect, &r)) {
 		fFatalError = true;
 		return;
 	}
-	mini_window_rect = ScaleSize(mini_window_rect, ui_scale());
+	if (miniSizeAt100) {
+		PutBool(kMiniWindowSizeAt100, &miniSizeAt100);
+		mini_window_rect = ScaleSize(mini_window_rect, ui_scale());
+		mini_window_rect.right = roundf(mini_window_rect.right);
+		mini_window_rect.bottom = roundf(mini_window_rect.bottom);
+	}
 
 	r.Set(100, 100, 415, 329);
 	if (!GetRect("prefs_window_rect", &prefs_window_rect, &r)) {
@@ -294,9 +311,11 @@ Prefs::Save()
 		return false;
 
 	BRect miniWindowRect = ScaleSize(mini_window_rect, 1 / ui_scale());
+	bool miniSizeAt100 = true;
 	if (!PutInt("window_mode", &window_mode)
 		|| !PutRect("normal_window_rect", &normal_window_rect)
 		|| !PutRect("mini_window_rect", &miniWindowRect)
+		|| !PutBool(kMiniWindowSizeAt100, &miniSizeAt100)
 		|| !PutRect("prefs_window_rect", &prefs_window_rect)
 		|| !PutInt("normal_bar_color", &normal_bar_color)
 		|| !PutInt("mini_active_color", &mini_active_color)
