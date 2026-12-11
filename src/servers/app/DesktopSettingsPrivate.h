@@ -130,6 +130,11 @@ private:
 			ServerFont			fPlainFont;
 			ServerFont			fBoldFont;
 			ServerFont			fFixedFont;
+			float				fPlainSize;
+			float				fBoldSize;
+			float				fFixedSize;
+			float				fMenuFontSize;
+				// the font sizes at 100%
 
 			scroll_bar_info		fScrollBarInfo;
 			menu_info			fMenuInfo;

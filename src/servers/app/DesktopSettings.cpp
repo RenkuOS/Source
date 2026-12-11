@@ -51,6 +51,17 @@ clamp_ui_scale(float scale)
 }
 
 
+/*!	Returns the 100% size of a font size at the current scale, kept to a
+	hundredth of a point so that dividing by the scale doesn't leave float
+	errors that later scale changes would carry along.
+*/
+static float
+unscaled_size(float size)
+{
+	return roundf(size / gUIScale * 100) / 100;
+}
+
+
 DesktopSettingsPrivate::DesktopSettingsPrivate(server_read_only_memory* shared)
 	:
 	fFontSettingsLoadStatus(B_NO_INIT),
@@ -92,6 +103,10 @@ DesktopSettingsPrivate::_SetDefaults()
 	strlcpy(fMenuInfo.f_family, fPlainFont.Family(), B_FONT_FAMILY_LENGTH);
 	strlcpy(fMenuInfo.f_style, fPlainFont.Style(), B_FONT_STYLE_LENGTH);
 	fMenuInfo.font_size = fPlainFont.Size();
+	fPlainSize = fPlainFont.Size();
+	fBoldSize = fBoldFont.Size();
+	fFixedSize = fFixedFont.Size();
+	fMenuFontSize = fMenuInfo.font_size;
 	fMenuInfo.background_color.set_to(216, 216, 216);
 
 	fMenuInfo.separator = 0;
@@ -428,15 +443,20 @@ DesktopSettingsPrivate::_Load()
 		}
 	}
 
-	if (uiScale > 0.0f)
-		SetUIScale(uiScale, false);
-	else if (fFontSettingsLoadStatus == B_OK) {
+	if (uiScale <= 0.0f && fFontSettingsLoadStatus == B_OK) {
 		// Settings from before the scale existed: the font size was the scale.
 		// Keep the sizes as they are and save them divided by the scale.
 		float scale = fPlainFont.Size()
 			/ gFontManager->DefaultPlainFont()->Size();
 		gUIScale = clamp_ui_scale(roundf(scale * 4) / 4);
 	}
+
+	fPlainSize = unscaled_size(fPlainFont.Size());
+	fBoldSize = unscaled_size(fBoldFont.Size());
+	fFixedSize = unscaled_size(fFixedFont.Size());
+	fMenuFontSize = unscaled_size(fMenuInfo.font_size);
+	if (uiScale > 0.0f)
+		SetUIScale(uiScale, false);
 
 	return B_OK;
 }
@@ -481,15 +501,15 @@ DesktopSettingsPrivate::Save(uint32 mask)
 
 			settings.AddString("plain family", fPlainFont.Family());
 			settings.AddString("plain style", fPlainFont.Style());
-			settings.AddFloat("plain size", fPlainFont.Size() / gUIScale);
+			settings.AddFloat("plain size", fPlainSize);
 
 			settings.AddString("bold family", fBoldFont.Family());
 			settings.AddString("bold style", fBoldFont.Style());
-			settings.AddFloat("bold size", fBoldFont.Size() / gUIScale);
+			settings.AddFloat("bold size", fBoldSize);
 
 			settings.AddString("fixed family", fFixedFont.Family());
 			settings.AddString("fixed style", fFixedFont.Style());
-			settings.AddFloat("fixed size", fFixedFont.Size() / gUIScale);
+			settings.AddFloat("fixed size", fFixedSize);
 
 			settings.AddInt32("hinting", gDefaultHintingMode);
 			settings.AddFloat("ui scale", gUIScale);
@@ -540,7 +560,7 @@ DesktopSettingsPrivate::Save(uint32 mask)
 		BPath path(basePath);
 		if (path.Append("appearance") == B_OK) {
 			BMessage settings('aslk');
-			settings.AddFloat("font size", fMenuInfo.font_size / gUIScale);
+			settings.AddFloat("font size", fMenuFontSize);
 			settings.AddString("font family", fMenuInfo.f_family);
 			settings.AddString("font style", fMenuInfo.f_style);
 			settings.AddInt32("bg color",
@@ -599,6 +619,8 @@ void
 DesktopSettingsPrivate::SetDefaultPlainFont(const ServerFont &font)
 {
 	fPlainFont = font;
+	fPlainSize = unscaled_size(font.Size());
+	fPlainFont.SetSize(fPlainSize * gUIScale);
 	Save(kFontSettings);
 }
 
@@ -614,6 +636,8 @@ void
 DesktopSettingsPrivate::SetDefaultBoldFont(const ServerFont &font)
 {
 	fBoldFont = font;
+	fBoldSize = unscaled_size(font.Size());
+	fBoldFont.SetSize(fBoldSize * gUIScale);
 	Save(kFontSettings);
 }
 
@@ -629,6 +653,8 @@ void
 DesktopSettingsPrivate::SetDefaultFixedFont(const ServerFont &font)
 {
 	fFixedFont = font;
+	fFixedSize = unscaled_size(font.Size());
+	fFixedFont.SetSize(fFixedSize * gUIScale);
 	Save(kFontSettings);
 }
 
@@ -641,23 +667,22 @@ DesktopSettingsPrivate::DefaultFixedFont() const
 
 
 /*!	Fonts are kept at their scaled size and saved at 100%, so everything that
-	reads them gets the size to draw with.
+	reads them gets the size to draw with. The scaled sizes are always made
+	from the 100% ones, so that any number of changes returns them exactly.
 */
 void
 DesktopSettingsPrivate::SetUIScale(float scale, bool save)
 {
 	scale = clamp_ui_scale(scale);
-	if (scale == gUIScale)
-		return;
+	const bool changed = scale != gUIScale;
 
-	const float factor = scale / gUIScale;
-	fPlainFont.SetSize(fPlainFont.Size() * factor);
-	fBoldFont.SetSize(fBoldFont.Size() * factor);
-	fFixedFont.SetSize(fFixedFont.Size() * factor);
-	fMenuInfo.font_size *= factor;
 	gUIScale = scale;
+	fPlainFont.SetSize(fPlainSize * scale);
+	fBoldFont.SetSize(fBoldSize * scale);
+	fFixedFont.SetSize(fFixedSize * scale);
+	fMenuInfo.font_size = fMenuFontSize * scale;
 
-	if (save)
+	if (save && changed)
 		Save(kFontSettings | kAppearanceSettings);
 }
 
@@ -681,6 +706,8 @@ void
 DesktopSettingsPrivate::SetMenuInfo(const menu_info& info)
 {
 	fMenuInfo = info;
+	fMenuFontSize = unscaled_size(info.font_size);
+	fMenuInfo.font_size = fMenuFontSize * gUIScale;
 	// Also update the ui_color
 	SetUIColor(B_MENU_BACKGROUND_COLOR, info.background_color);
 		// SetUIColor already saves the settings
