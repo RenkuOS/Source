@@ -328,6 +328,15 @@ BAlert::Go(BInvoker* invoker)
 void
 BAlert::MessageReceived(BMessage* msg)
 {
+	if (msg->what == B_FONTS_UPDATED) {
+		// the user interface scale may have changed: size the alert anew
+		for (int32 index = 0; index < CountButtons(); index++)
+			ButtonAt(index)->SetExplicitSize(BSize(B_SIZE_UNSET, B_SIZE_UNSET));
+		_UpdateSizes();
+		ResizeToPreferred();
+		return BWindow::MessageReceived(msg);
+	}
+
 	if (msg->what != kAlertButtonMsg)
 		return BWindow::MessageReceived(msg);
 
@@ -604,6 +613,42 @@ BAlert::_Prepare()
 	if (fIconView->Bitmap() == NULL)
 		fIconView->SetBitmap(_CreateTypeIcon());
 
+	if (fButtonSpacing == B_OFFSET_SPACING && CountButtons() > 1) {
+		// Insert some strut
+		fButtonLayout->AddItem(1, BSpaceLayoutItem::CreateHorizontalStrut(
+			kButtonOffsetSpacing * fontFactor));
+	}
+
+	// Position the alert so that it is centered vertically but offset a bit
+	// horizontally in the parent window's frame or, if unavailable, the
+	// screen frame.
+	_UpdateSizes();
+
+	ResizeToPreferred();
+
+	// Return early if we've already been moved...
+	if (Frame().left != 0 && Frame().right != 0)
+		return;
+
+	// otherwise center ourselves on-top of parent window/screen
+	BWindow* parent = dynamic_cast<BWindow*>(BLooper::LooperForThread(
+		find_thread(NULL)));
+	const BRect frame = parent != NULL ? parent->Frame()
+		: BScreen(this).Frame();
+
+	MoveTo(static_cast<BWindow*>(this)->AlertPosition(frame));
+		// Hidden by BAlert::AlertPosition()
+}
+
+
+/*!	Sizes the buttons and the window's minimum width for the system font,
+	which follows the user interface scale.
+*/
+void
+BAlert::_UpdateSizes()
+{
+	float fontFactor = be_plain_font->Size() / 11.0f;
+
 	if (fButtonWidth == B_WIDTH_AS_USUAL) {
 		float usualWidth = kButtonUsualWidth * fontFactor;
 
@@ -629,33 +674,9 @@ BAlert::_Prepare()
 		}
 	}
 
-	if (fButtonSpacing == B_OFFSET_SPACING && CountButtons() > 1) {
-		// Insert some strut
-		fButtonLayout->AddItem(1, BSpaceLayoutItem::CreateHorizontalStrut(
-			kButtonOffsetSpacing * fontFactor));
-	}
-
-	// Position the alert so that it is centered vertically but offset a bit
-	// horizontally in the parent window's frame or, if unavailable, the
-	// screen frame.
 	float minWindowWidth = (fButtonSpacing == B_OFFSET_SPACING
 		? kWindowOffsetMinWidth : kWindowMinWidth) * fontFactor;
 	GetLayout()->SetExplicitMinSize(BSize(minWindowWidth, B_SIZE_UNSET));
-
-	ResizeToPreferred();
-
-	// Return early if we've already been moved...
-	if (Frame().left != 0 && Frame().right != 0)
-		return;
-
-	// otherwise center ourselves on-top of parent window/screen
-	BWindow* parent = dynamic_cast<BWindow*>(BLooper::LooperForThread(
-		find_thread(NULL)));
-	const BRect frame = parent != NULL ? parent->Frame()
-		: BScreen(this).Frame();
-
-	MoveTo(static_cast<BWindow*>(this)->AlertPosition(frame));
-		// Hidden by BAlert::AlertPosition()
 }
 
 
