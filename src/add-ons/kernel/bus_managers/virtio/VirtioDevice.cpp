@@ -26,6 +26,16 @@ virtio_get_feature_name(uint64 feature)
 }
 
 
+static uint16
+round_up_power_of_two(uint16 value)
+{
+	uint16 result = 1;
+	while (result < value)
+		result <<= 1;
+	return result;
+}
+
+
 const char *
 virtio_get_device_type_name(uint16 type)
 {
@@ -193,14 +203,17 @@ VirtioDevice::AllocateQueues(size_t count, virtio_queue *queues,
 	fQueueCount = count;
 	for (size_t index = 0; index < count; index++) {
 		uint16 size = fController->get_queue_ring_size(fCookie, index);
-
-		uint16 requestedSize
-			= requestedSizes != NULL ? requestedSizes[index] : 0;
-		if (requestedSize != 0) {
-			if (requestedSize > size)
-				status = B_BUFFER_OVERFLOW;
-			else
-				size = requestedSize;
+		if (size == 0 || (size & (size - 1)) != 0) {
+			status = B_BAD_VALUE;
+		} else {
+			uint16 requestedSize
+				= requestedSizes != NULL ? requestedSizes[index] : 0;
+			if (requestedSize != 0) {
+				if (requestedSize > size)
+					status = B_BUFFER_OVERFLOW;
+				else
+					size = round_up_power_of_two(requestedSize);
+			}
 		}
 
 		if (status == B_OK) {
@@ -263,10 +276,11 @@ VirtioDevice::FreeInterrupts()
 
 
 status_t
-VirtioDevice::SetupQueue(uint16 queueNumber, phys_addr_t physAddr, phys_addr_t phyAvail,
-	phys_addr_t phyUsed)
+VirtioDevice::SetupQueue(uint16 queueNumber, uint16 ringSize, phys_addr_t physAddr,
+	phys_addr_t phyAvail, phys_addr_t phyUsed)
 {
-	return fController->setup_queue(fCookie, queueNumber, physAddr, phyAvail, phyUsed);
+	return fController->setup_queue(fCookie, queueNumber, ringSize, physAddr,
+		phyAvail, phyUsed);
 }
 
 
