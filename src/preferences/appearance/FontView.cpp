@@ -79,7 +79,7 @@ FontView::FontView(const char* name)
 		.Add(fBoldView)
 		.Add(fFixedView)
 		.Add(fMenuView)
-		.Add(BSpaceLayoutItem::CreateVerticalStrut(5))
+		.Add(BSpaceLayoutItem::CreateVerticalStrut(5 * ui_scale()))
 		.SetInsets(B_USE_WINDOW_SPACING);
 }
 
