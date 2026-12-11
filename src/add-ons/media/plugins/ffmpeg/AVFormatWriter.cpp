@@ -6,6 +6,7 @@
 
 #include "AVFormatWriter.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -336,7 +337,29 @@ AVFormatWriter::StreamCookie::AddTrackInfo(uint32 code,
 
 	BAutolock _(fStreamLock);
 
-	return B_NOT_SUPPORTED;
+	if (code != kCodecHeaderTrackInfo)
+		return B_NOT_SUPPORTED;
+
+	// The encoder's codec header data, which some file formats store in
+	// their header (FLAC and AAC in Matroska, FLAC in Ogg, ...).
+	if ((data == NULL && size > 0)
+		|| size > (size_t)INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
+		return B_BAD_VALUE;
+	}
+
+	uint8_t* extradata = NULL;
+	if (size > 0) {
+		extradata = (uint8_t*)av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
+		if (extradata == NULL)
+			return B_NO_MEMORY;
+		memcpy(extradata, data, size);
+	}
+
+	av_freep(&fStream->codecpar->extradata);
+	fStream->codecpar->extradata = extradata;
+	fStream->codecpar->extradata_size = (int)size;
+
+	return B_OK;
 }
 
 
@@ -552,10 +575,19 @@ AVFormatWriter::AddTrackInfo(void* _cookie, uint32 code,
 	TRACE("AVFormatWriter::AddTrackInfo(%" B_PRIu32 ", %p, %ld, %" B_PRIu32 ")\n",
 		code, data, size, flags);
 
+	StreamCookie* cookie = reinterpret_cast<StreamCookie*>(_cookie);
+
+	if (code == kCodecHeaderTrackInfo) {
+		// Goes into the file header, so it is only taken before that is
+		// written.
+		if (fCodecOpened)
+			return B_NOT_ALLOWED;
+		return cookie->AddTrackInfo(code, data, size, flags);
+	}
+
 	if (fHeaderError != 0)
 		return B_ERROR;
 
-	StreamCookie* cookie = reinterpret_cast<StreamCookie*>(_cookie);
 	return cookie->AddTrackInfo(code, data, size, flags);
 }
 

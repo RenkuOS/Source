@@ -89,6 +89,17 @@ Encoder::WriteChunk(const void* chunkBuffer, size_t chunkSize,
 }
 
 
+status_t
+Encoder::WriteTrackInfo(uint32 code, const void* data, size_t size,
+	uint32 flags)
+{
+	if (fChunkWriter == NULL)
+		return B_NO_INIT;
+
+	return fChunkWriter->AddTrackInfo(code, data, size, flags);
+}
+
+
 void
 Encoder::SetChunkWriter(ChunkWriter* writer)
 {

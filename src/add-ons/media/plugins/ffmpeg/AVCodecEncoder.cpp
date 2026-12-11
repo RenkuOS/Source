@@ -291,6 +291,8 @@ AVCodecEncoder::_Setup()
 	fCodecContext = avcodec_alloc_context3(fCodec);
 	if (fCodecContext == NULL)
 		return B_NO_INIT;
+	// A new context, which has to be opened again
+	fCodecInitStatus = CODEC_INIT_NEEDED;
 
 	if (fInputFormat.type == B_MEDIA_RAW_VIDEO) {
 		TRACE("  B_MEDIA_RAW_VIDEO\n");
@@ -492,6 +494,19 @@ AVCodecEncoder::_Setup()
 		// This does not happen with normal video, it just happens here as
 		// the motion of the chroma plane does not match the luma plane.
 		fCodecContext->mb_decision = 2;
+	}
+
+	if (fInputFormat.type == B_MEDIA_RAW_AUDIO) {
+		// Open audio codecs now: some file formats store the codec's header
+		// data (FLAC STREAMINFO, AAC AudioSpecificConfig) in their header,
+		// which the writer writes before the first Encode(). A parameter
+		// change runs this again and passes the new data. If the codec
+		// cannot be opened, Encode() fails, as before.
+		if (_OpenCodecIfNeeded() && fCodecContext->extradata_size > 0) {
+			WriteTrackInfo(kCodecHeaderTrackInfo, fCodecContext->extradata,
+				fCodecContext->extradata_size);
+		}
+		return B_OK;
 	}
 
 	// Unfortunately, we may fail later, when we try to open the codec

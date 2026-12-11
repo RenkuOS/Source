@@ -25,6 +25,11 @@ struct EncoderDescription {
 };
 
 
+// Track info code with which AVCodecEncoder passes its codec's header data
+// (AVCodecContext::extradata) to AVFormatWriter for the file header.
+static const uint32 kCodecHeaderTrackInfo = 'ffxd';
+
+
 extern const EncoderDescription gEncoderTable[];
 extern const size_t gEncoderCount;
 
