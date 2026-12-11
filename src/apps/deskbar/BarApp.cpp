@@ -709,6 +709,8 @@ TBarApp::MessageReceived(BMessage* message)
 
 			fBarWindow->Lock();
 			fBarView->UpdateTabHeight();
+			// app_server would hold the bar to the old scale's limits
+			fBarWindow->SetSizeLimits();
 			fBarView->ReplicantTray()->ScaleChanged();
 			fBarView->UpdatePlacement();
 			fBarWindow->Unlock();
