@@ -30,6 +30,26 @@
 #include "ServerConfig.h"
 #include "SystemPalette.h"
 
+#include <algorithm>
+
+
+float gUIScale = 1.0f;
+
+
+/*!	Keeps a scale within the supported range. Not std::clamp: x86_gcc2h
+	builds this with gcc 2.95. A NaN fails both comparisons and becomes 100%,
+	so a client can't put it into the fonts or the settings file.
+*/
+static float
+clamp_ui_scale(float scale)
+{
+	if (!(scale >= kMinUIScale))
+		return kMinUIScale;
+	if (scale > kMaxUIScale)
+		return kMaxUIScale;
+	return scale;
+}
+
 
 DesktopSettingsPrivate::DesktopSettingsPrivate(server_read_only_memory* shared)
 	:
@@ -53,6 +73,7 @@ DesktopSettingsPrivate::_SetDefaults()
 	fPlainFont = *gFontManager->DefaultPlainFont();
 	fBoldFont = *gFontManager->DefaultBoldFont();
 	fFixedFont = *gFontManager->DefaultFixedFont();
+	gUIScale = 1.0f;
 
 	fMouseMode = B_NORMAL_MOUSE;
 	fFocusFollowsMouseMode = B_NORMAL_FOCUS_FOLLOWS_MOUSE;
@@ -158,6 +179,8 @@ DesktopSettingsPrivate::_Load()
 
 	// read font settings
 
+	float uiScale = 0.0f;
+		// font sizes on disk are at 100%, unless "ui scale" is missing
 	path = basePath;
 	path.Append("fonts");
 
@@ -201,6 +224,12 @@ DesktopSettingsPrivate::_Load()
 			int32 hinting;
 			if (settings.FindInt32("hinting", &hinting) == B_OK)
 				gDefaultHintingMode = hinting;
+
+			// a scale that isn't a number counts as missing
+			if (settings.FindFloat("ui scale", &uiScale) != B_OK
+				|| !(uiScale > 0.0f)) {
+				uiScale = 0.0f;
+			}
 
 			gFontManager->Unlock();
 			fFontSettingsLoadStatus = B_OK;
@@ -399,6 +428,16 @@ DesktopSettingsPrivate::_Load()
 		}
 	}
 
+	if (uiScale > 0.0f)
+		SetUIScale(uiScale, false);
+	else if (fFontSettingsLoadStatus == B_OK) {
+		// Settings from before the scale existed: the font size was the scale.
+		// Keep the sizes as they are and save them divided by the scale.
+		float scale = fPlainFont.Size()
+			/ gFontManager->DefaultPlainFont()->Size();
+		gUIScale = clamp_ui_scale(roundf(scale * 4) / 4);
+	}
+
 	return B_OK;
 }
 
@@ -442,17 +481,18 @@ DesktopSettingsPrivate::Save(uint32 mask)
 
 			settings.AddString("plain family", fPlainFont.Family());
 			settings.AddString("plain style", fPlainFont.Style());
-			settings.AddFloat("plain size", fPlainFont.Size());
+			settings.AddFloat("plain size", fPlainFont.Size() / gUIScale);
 
 			settings.AddString("bold family", fBoldFont.Family());
 			settings.AddString("bold style", fBoldFont.Style());
-			settings.AddFloat("bold size", fBoldFont.Size());
+			settings.AddFloat("bold size", fBoldFont.Size() / gUIScale);
 
 			settings.AddString("fixed family", fFixedFont.Family());
 			settings.AddString("fixed style", fFixedFont.Style());
-			settings.AddFloat("fixed size", fFixedFont.Size());
+			settings.AddFloat("fixed size", fFixedFont.Size() / gUIScale);
 
 			settings.AddInt32("hinting", gDefaultHintingMode);
+			settings.AddFloat("ui scale", gUIScale);
 
 			BFile file;
 			status = file.SetTo(path.Path(), B_CREATE_FILE | B_ERASE_FILE
@@ -500,7 +540,7 @@ DesktopSettingsPrivate::Save(uint32 mask)
 		BPath path(basePath);
 		if (path.Append("appearance") == B_OK) {
 			BMessage settings('aslk');
-			settings.AddFloat("font size", fMenuInfo.font_size);
+			settings.AddFloat("font size", fMenuInfo.font_size / gUIScale);
 			settings.AddString("font family", fMenuInfo.f_family);
 			settings.AddString("font style", fMenuInfo.f_style);
 			settings.AddInt32("bg color",
@@ -597,6 +637,28 @@ const ServerFont &
 DesktopSettingsPrivate::DefaultFixedFont() const
 {
 	return fFixedFont;
+}
+
+
+/*!	Fonts are kept at their scaled size and saved at 100%, so everything that
+	reads them gets the size to draw with.
+*/
+void
+DesktopSettingsPrivate::SetUIScale(float scale, bool save)
+{
+	scale = clamp_ui_scale(scale);
+	if (scale == gUIScale)
+		return;
+
+	const float factor = scale / gUIScale;
+	fPlainFont.SetSize(fPlainFont.Size() * factor);
+	fBoldFont.SetSize(fBoldFont.Size() * factor);
+	fFixedFont.SetSize(fFixedFont.Size() * factor);
+	fMenuInfo.font_size *= factor;
+	gUIScale = scale;
+
+	if (save)
+		Save(kFontSettings | kAppearanceSettings);
 }
 
 
@@ -1301,6 +1363,19 @@ void
 LockedDesktopSettings::SetDefaultFixedFont(const ServerFont &font)
 {
 	fSettings->SetDefaultFixedFont(font);
+}
+
+
+bool
+LockedDesktopSettings::SetUIScale(float scale)
+{
+	const float old = gUIScale;
+	fSettings->SetUIScale(scale, true);
+	if (gUIScale == old)
+		return false;
+
+	fFontsChanged = true;
+	return true;
 }
 
 

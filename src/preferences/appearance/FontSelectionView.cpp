@@ -78,6 +78,8 @@ FontSelectionView::FontSelectionView(const char* name,
 	} else
 		fCurrentFont = *currentFont;
 
+	// Show and keep sizes at 100%, the system has them multiplied by the scale
+	fCurrentFont.SetSize(fCurrentFont.Size() / ui_scale());
 	fSavedFont = fCurrentFont;
 
 	fFontsMenu = new BPopUpMenu("font menu");
@@ -98,7 +100,9 @@ FontSelectionView::FontSelectionView(const char* name,
 	// preview
 	// A string view would be enough if only it handled word-wrap.
 	fPreviewTextView = new BTextView("preview text");
-	fPreviewTextView->SetFontAndColor(&fCurrentFont);
+	BFont previewFont(fCurrentFont);
+	previewFont.SetSize(fCurrentFont.Size() * ui_scale());
+	fPreviewTextView->SetFontAndColor(&previewFont);
 	fPreviewTextView->SetText(kPreviewText);
 	fPreviewTextView->MakeResizable(false);
 	fPreviewTextView->SetWordWrap(true);
@@ -111,7 +115,7 @@ FontSelectionView::FontSelectionView(const char* name,
 
 	// determine initial line count using fCurrentFont
 	fPreviewTextWidth = be_control_look->DefaultLabelSpacing() * 58.0f;
-	float lineCount = ceilf(fCurrentFont.StringWidth(kPreviewText) / fPreviewTextWidth);
+	float lineCount = ceilf(previewFont.StringWidth(kPreviewText) / fPreviewTextWidth);
 	fPreviewTextView->SetExplicitSize(BSize(fPreviewTextWidth,
 		fPreviewTextView->LineHeight(0) * lineCount));
 
@@ -132,6 +136,9 @@ FontSelectionView::FontSelectionView(const char* name,
 		// add font preview
 		.Add(BSpaceLayoutItem::CreateGlue(), 0, 1)
 		.Add(fPreviewBox, 1, 1, 4)
+		// spare width goes to the glue, so the spinner keeps its size
+		// however often the scale changes
+		.SetColumnWeight(4, 0)
 		.SetInsets(0, B_USE_SMALL_SPACING, 0, B_USE_SMALL_SPACING);
 
 	_SelectCurrentSize();
@@ -159,11 +166,19 @@ FontSelectionView::MessageReceived(BMessage* msg)
 		{
 			if (msg->HasColor(ui_color_name(B_PANEL_TEXT_COLOR))) {
 				rgb_color textColor;
-				if (msg->FindColor(ui_color_name(B_PANEL_TEXT_COLOR), &textColor) == B_OK)
-					fPreviewTextView->SetFontAndColor(&fCurrentFont, B_FONT_ALL, &textColor);
+				if (msg->FindColor(ui_color_name(B_PANEL_TEXT_COLOR), &textColor) == B_OK) {
+					BFont previewFont(fCurrentFont);
+					previewFont.SetSize(fCurrentFont.Size() * ui_scale());
+					fPreviewTextView->SetFontAndColor(&previewFont, B_FONT_ALL, &textColor);
+				}
 			}
 			break;
 		}
+
+		case B_FONTS_UPDATED:
+			// the scale may have changed
+			_UpdatePreview();
+			break;
 
 		case kMsgSetSize:
 		{
@@ -251,7 +266,7 @@ FontSelectionView::_SelectCurrentFont(bool select)
 void
 FontSelectionView::_SelectCurrentSize()
 {
-	fFontSizeSpinner->SetValue((int32)fCurrentFont.Size());
+	fFontSizeSpinner->SetValue((int32)roundf(fCurrentFont.Size()));
 }
 
 
@@ -259,10 +274,23 @@ void
 FontSelectionView::_UpdateFontPreview()
 {
 	_UpdateSystemFont();
+	_UpdatePreview();
+}
 
-	fPreviewTextView->SetFontAndColor(&fCurrentFont);
+
+void
+FontSelectionView::_UpdatePreview()
+{
+	BFont previewFont(fCurrentFont);
+	previewFont.SetSize(fCurrentFont.Size() * ui_scale());
+	fPreviewTextView->SetFontAndColor(&previewFont);
+
+	// the width follows the scale, which may have just changed
+	fPreviewTextWidth = be_control_look->DefaultLabelSpacing() * 58.0f;
+	float lineCount = ceilf(previewFont.StringWidth(kPreviewText)
+		/ fPreviewTextWidth);
 	fPreviewTextView->SetExplicitSize(BSize(fPreviewTextWidth,
-		fPreviewTextView->LineHeight(0) * fPreviewTextView->CountLines()));
+		fPreviewTextView->LineHeight(0) * lineCount));
 }
 
 
@@ -280,11 +308,13 @@ FontSelectionView::_UpdateSystemFont()
 
 		strlcpy(info.f_family, (const char*)family, B_FONT_FAMILY_LENGTH);
 		strlcpy(info.f_style, (const char*)style, B_FONT_STYLE_LENGTH);
-		info.font_size = fCurrentFont.Size();
+		info.font_size = fCurrentFont.Size() * ui_scale();
 
 		set_menu_info(&info);
-	} else
-		_set_system_font_(Name(), family, style, fCurrentFont.Size());
+	} else {
+		_set_system_font_(Name(), family, style,
+			fCurrentFont.Size() * ui_scale());
+	}
 }
 
 
