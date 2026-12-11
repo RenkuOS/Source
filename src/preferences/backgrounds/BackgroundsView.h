@@ -91,6 +91,9 @@ protected:
 	virtual	void				MouseMoved(BPoint point, uint32 transit,
 									const BMessage* message);
 	virtual	void				AttachedToWindow();
+	virtual	void				MessageReceived(BMessage* message);
+
+			void				_SetSize();
 
 			BPoint				fOldPoint;
 			float				fXRatio;
