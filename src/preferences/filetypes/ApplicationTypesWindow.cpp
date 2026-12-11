@@ -277,9 +277,9 @@ ApplicationTypesWindow::_Frame(const BMessage& settings) const
 {
 	BRect rect;
 	if (settings.FindRect("app_types_frame", &rect) == B_OK)
-		return rect;
+		return scaled_frame(rect);
 
-	return BRect(100.0f, 100.0f, 540.0f, 480.0f);
+	return scaled_frame(BRect(100.0f, 100.0f, 540.0f, 480.0f));
 }
 
 

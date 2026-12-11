@@ -12,6 +12,7 @@
 #include "HWindow.h"
 #include "HEventList.h"
 
+#include <math.h>
 #include <stdio.h>
 
 #include <Alert.h>
@@ -77,6 +78,15 @@ HWindow::HWindow(BRect rect, const char* name)
 		BMessage msg;
 		if (file.InitCheck() == B_OK && msg.Unflatten(&file) == B_OK) {
 			if (msg.FindRect("frame", &fFrame) == B_OK) {
+				if (msg.GetBool("window size at 100%")) {
+					// the size is saved at 100%, older settings have it
+					// in pixels
+					const float scaling = ui_scale();
+					fFrame.right = roundf(fFrame.left
+						+ (fFrame.Width() + 1) * scaling - 1);
+					fFrame.bottom = roundf(fFrame.top
+						+ (fFrame.Height() + 1) * scaling - 1);
+				}
 				MoveTo(fFrame.LeftTop());
 				ResizeTo(fFrame.Width(), fFrame.Height());
 			}
@@ -112,7 +122,13 @@ HWindow::~HWindow()
 		BFile file(path.Path(), B_WRITE_ONLY | B_CREATE_FILE);
 
 		if (file.InitCheck() == B_OK) {
-			msg.AddRect("frame", fFrame);
+			// the size at 100%, the position on screen
+			BRect frame = fFrame;
+			const float scaling = ui_scale();
+			frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+			frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+			msg.AddRect("frame", frame);
+			msg.AddBool("window size at 100%", true);
 			msg.AddRef("last_path", &fPathRef);
 			msg.Flatten(&file);
 		}
