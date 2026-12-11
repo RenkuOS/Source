@@ -20,6 +20,8 @@
 
 #include <binary_compatibility/Interface.h>
 
+#include "TextInput.h"
+
 
 BRadioButton::BRadioButton(BRect frame, const char* name, const char* label,
 	BMessage* message, uint32 resizingMode, uint32 flags)
@@ -262,6 +264,23 @@ BRadioButton::GetPreferredSize(float* _width, float* _height)
 		height = std::max(height,
 			ceilf(6.0f * ui_scale() + fontHeight.ascent
 				+ fontHeight.descent));
+	}
+
+	const float scale = ui_scale();
+	if (scale != 1.0f) {
+		// at least the height at 100%, scaled
+		BFont font;
+		GetFont(&font);
+		font.SetSize(font.Size() / scale);
+		font_height fontHeight100;
+		font.GetHeight(&fontHeight100);
+		// the knob as _KnobFrame() places it, and the label
+		float height100 = ceilf(5.0f + fontHeight100.ascent) + 2.0f;
+		if (Label() != NULL) {
+			height100 = std::max(height100, ceilf(6.0f
+				+ fontHeight100.ascent + fontHeight100.descent));
+		}
+		height = std::max(height, scale_layout_size(height100));
 	}
 
 	if (_width != NULL)
