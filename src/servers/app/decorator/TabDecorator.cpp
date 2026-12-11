@@ -978,14 +978,22 @@ TabDecorator::_GetButtonSizeAndOffset(const BRect& tabRect, float* _offset,
 	bool smallTab = fTopTab->look == B_FLOATING_WINDOW_LOOK
 		|| fTopTab->look == kLeftTitledWindowLook;
 
-	*_offset = smallTab ? floorf(fDrawState.Font().Size() / 2.6)
-		: floorf(fDrawState.Font().Size() / 2.3);
-	*_inset = smallTab ? floorf(fDrawState.Font().Size() / 5.0)
-		: floorf(fDrawState.Font().Size() / 6.0);
+	// Worked out at 100% and scaled, like the tab, so that the buttons are
+	// exactly twice as large at 200%. The tab covers a pixel more than its
+	// size; the buttons are drawn as large as their size.
+	const float fontSize = fDrawState.Font().Size() / gUIScale;
+	tabSize = roundf((tabSize + 1) / gUIScale) - 1;
+
+	float offset = smallTab ? floorf(fontSize / 2.6) : floorf(fontSize / 2.3);
+	float inset = smallTab ? floorf(fontSize / 5.0) : floorf(fontSize / 6.0);
 
 	// "+ 2" so that the rects are centered within the solid area
 	// (without the 2 pixels for the top border)
-	*_size = tabSize - 2 * *_offset + *_inset;
+	float size = tabSize - 2 * offset + inset;
+
+	*_offset = roundf(offset * gUIScale);
+	*_inset = roundf(inset * gUIScale);
+	*_size = roundf(size * gUIScale);
 }
 
 
@@ -1076,6 +1084,25 @@ TabDecorator::_DefaultTextOffset() const
 			|| fTopTab->look == kLeftTitledWindowLook)
 		return int32(fBorderWidth * 3.4f);
 	return int32(fBorderWidth * 3.6f);
+}
+
+
+/*!	Returns where the title's baseline goes in a tab that covers \a top to
+	\a bottom (left to right in a left titled window). It is worked out at
+	100% and scaled, so that it is exactly twice as far from the top at 200%.
+*/
+float
+TabDecorator::_TitleBaseline(float top, float bottom) const
+{
+	ServerFont font(fDrawState.Font());
+	font.SetSize(font.Size() / gUIScale);
+	font_height fontHeight;
+	font.GetHeight(fontHeight);
+
+	const float height = roundf((bottom - top + 1) / gUIScale) - 1;
+	const float baseline = floorf((2.0 + height + fontHeight.ascent
+		+ fontHeight.descent) / 2.0 - fontHeight.descent + 0.5);
+	return top + roundf(baseline * gUIScale);
 }
 
 
