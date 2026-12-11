@@ -413,6 +413,10 @@ MainWin::~MainWin()
 	fController->PostMessage(B_QUIT_REQUESTED);
 	status_t exitValue;
 	wait_for_thread(controllerThread, &exitValue);
+
+	// Nothing can notify the observers anymore
+	delete fControllerObserver;
+	delete fPlaylistObserver;
 }
 
 
