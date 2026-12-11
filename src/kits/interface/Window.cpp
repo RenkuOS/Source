@@ -79,11 +79,15 @@
 static const uint32 kMsgScaleFrame = '_WSc';
 
 
-//! A size limit in pixels at a new user interface scale; "none" stays so.
+/*!	A size limit at a new user interface scale; "none" stays so. A limit
+	covers one pixel more than it says, the pixels are scaled, as are a
+	window's frame in _ScaleFrame().
+*/
 static float
 scaled_limit(float limit, float ratio)
 {
-	return limit > 0 && limit < 32768 ? roundf(limit * ratio) : limit;
+	return limit > 0 && limit < 32768
+		? roundf((limit + 1) * ratio) - 1 : limit;
 }
 
 
