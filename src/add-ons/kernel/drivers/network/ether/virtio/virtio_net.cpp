@@ -695,10 +695,17 @@ virtio_net_receive(void* cookie, net_buffer** _buffer)
 				break;
 			}
 
-			if (usedLength > sizeof(virtio_net_hdr))
-				buf->rxUsedLength = usedLength - sizeof(virtio_net_hdr);
-			else
-				buf->rxUsedLength = 0;
+			const size_t maxRxUsedLength = sizeof(virtio_net_hdr)
+				+ BUFFER_SIZE - sizeof(virtio_net_rx_hdr);
+			if (usedLength <= sizeof(virtio_net_hdr)
+					|| usedLength > maxRxUsedLength) {
+				ERROR("rx length %" B_PRIu32 " outside valid range\n",
+					usedLength);
+				virtio_net_rx_enqueue_buf(info, buf);
+				continue;
+			}
+
+			buf->rxUsedLength = usedLength - sizeof(virtio_net_hdr);
 			info->rxFullList.Add(buf);
 		}
 		TRACE("virtio_net_read: finished waiting\n");
