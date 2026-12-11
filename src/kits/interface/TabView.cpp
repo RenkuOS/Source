@@ -662,8 +662,14 @@ BTabView::MessageReceived(BMessage* message)
 		case B_FONTS_UPDATED:
 		case B_CONTROL_LOOK_UPDATED:
 			if (fFontTabHeight) {
+				// Without a layout, only move the container if it is where
+				// we put it: subclasses may place it themselves.
+				bool layouted = GetLayout() != NULL;
+				bool ours = layouted
+					|| fContainerView->Frame() == _ContainerFrame();
 				_UpdateFontTabHeight();
-				_LayoutContainerView(GetLayout() != NULL);
+				if (ours)
+					_LayoutContainerView(layouted);
 			}
 			BView::MessageReceived(message);
 			break;
@@ -1553,26 +1559,36 @@ BTabView::_LayoutContainerView(bool layouted)
 			}
 		}
 	} else {
-		BRect bounds = Bounds();
-		switch (fTabSide) {
-			case kTopSide:
-				bounds.top += TabHeight();
-				break;
-			case kBottomSide:
-				bounds.bottom -= TabHeight();
-				break;
-			case kLeftSide:
-				bounds.left += TabHeight();
-				break;
-			case kRightSide:
-				bounds.right -= TabHeight();
-				break;
-		}
-		bounds.InsetBy(borderWidth, borderWidth);
-
-		fContainerView->MoveTo(bounds.left, bounds.top);
-		fContainerView->ResizeTo(bounds.Width(), bounds.Height());
+		BRect frame = _ContainerFrame();
+		fContainerView->MoveTo(frame.left, frame.top);
+		fContainerView->ResizeTo(frame.Width(), frame.Height());
 	}
+}
+
+
+/*!	Returns the frame _LayoutContainerView() gives the container view when
+	the tab view has no layout.
+*/
+BRect
+BTabView::_ContainerFrame() const
+{
+	BRect bounds = Bounds();
+	switch (fTabSide) {
+		case kTopSide:
+			bounds.top += TabHeight();
+			break;
+		case kBottomSide:
+			bounds.bottom -= TabHeight();
+			break;
+		case kLeftSide:
+			bounds.left += TabHeight();
+			break;
+		case kRightSide:
+			bounds.right -= TabHeight();
+			break;
+	}
+	bounds.InsetBy(_BorderWidth(), _BorderWidth());
+	return bounds;
 }
 
 
