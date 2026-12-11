@@ -1440,10 +1440,26 @@ FrameMoved(origin);
 			if (shrinkFirst)
 				_ScaleFrame(Frame(), ratio, false);
 
+			// Without the scale, a side the minimum size of the layout held
+			// keeps following it, so that a window that grew with the fonts
+			// shrinks with them again. One the user made larger stays so.
+			bool followMin = !scale && !pending
+				&& (fFlags & B_AUTO_UPDATE_SIZE_LIMITS) != 0;
+			bool atMinWidth = followMin
+				&& Frame().Width() <= ceilf(fMinWidth);
+			bool atMinHeight = followMin
+				&& Frame().Height() <= ceilf(fMinHeight);
+
 			fTopView->_FontsUpdated(message);
 
 			BRect frame = Frame();
 			target->MessageReceived(message);
+
+			if (atMinWidth || atMinHeight) {
+				UpdateSizeLimits();
+				ResizeTo(atMinWidth ? fMinWidth : Frame().Width(),
+					atMinHeight ? fMinHeight : Frame().Height());
+			}
 
 			if (shrinkFirst) {
 				if (frame == Frame())
