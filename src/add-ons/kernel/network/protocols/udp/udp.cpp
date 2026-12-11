@@ -1153,6 +1153,15 @@ UdpEndpoint::SendData(net_buffer *buffer)
 	if (status != B_OK)
 		return status;
 
+	// As in Connect(), consider destination address INADDR_ANY as
+	// INADDR_LOOPBACK (Linux does the same).
+	const uint16 port = AddressModule()->get_port(buffer->destination);
+	if (port != 0
+		&& AddressModule()->is_empty_address(buffer->destination, false)) {
+		AddressModule()->get_loopback_address(buffer->destination);
+		AddressModule()->set_port(buffer->destination, port);
+	}
+
 	return gDatalinkModule->send_data(this, NULL, buffer);
 }
 
