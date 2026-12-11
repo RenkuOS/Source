@@ -145,7 +145,17 @@ TReplicantTray::TReplicantTray(TBarView* barView)
 	fClockMargin(12.0f),
 	fAlignmentSupport(false)
 {
-	// scale replicants by font size
+	_InitReplicantSize();
+
+	// Create the time view
+	fTime = new TTimeView(fMinimumTrayWidth, fMaxReplicantHeight + 1, fBarView);
+}
+
+
+void
+TReplicantTray::_InitReplicantSize()
+{
+	// scale replicants by the user interface scale
 	fMaxReplicantHeight
 		= std::max(gMinReplicantHeight, (float)static_cast<TBarApp*>(be_app)->TeamIconSize());
 	// but not bigger than TabHeight which depends on be_bold_font
@@ -157,13 +167,43 @@ TReplicantTray::TReplicantTray(TBarView* barView)
 	fMaxReplicantWidth = 129;
 
 	fMinTrayHeight = kGutter + fMaxReplicantHeight + kGutter;
+	fMinimumTrayWidth = gMinimumTrayWidth;
 	if (fBarView != NULL && fBarView->Vertical()
 		&& (fBarView->ExpandoState() || fBarView->FullState())) {
 		fMinimumTrayWidth = gMinimumWindowWidth - kGutter - gDragRegionWidth;
 	}
+}
 
-	// Create the time view
-	fTime = new TTimeView(fMinimumTrayWidth, fMaxReplicantHeight + 1, fBarView);
+
+/*!	Called after the user interface scale changed, and Deskbar's metrics with
+	it. Replicants live in this team, so they draw at the new scale; resize
+	them by the same ratio so that those sized by their frame follow.
+*/
+void
+TReplicantTray::ScaleChanged()
+{
+	const float oldHeight = fMaxReplicantHeight;
+	_InitReplicantSize();
+
+	fTrayPadding = ceilf(be_control_look->ComposeSpacing(kTrayPadding) / 2);
+	fClockMargin = fTrayPadding * 4;
+
+	const float ratio = (fMaxReplicantHeight + 1) / (oldHeight + 1);
+	BView* view = NULL;
+	for (int32 index = 0; index < ReplicantCount(); index++) {
+		fShelf->ReplicantAt(index, &view);
+		if (view == NULL)
+			continue;
+
+		BRect frame(view->Frame());
+		view->ResizeTo(roundf((frame.Width() + 1) * ratio) - 1,
+			std::min(roundf((frame.Height() + 1) * ratio) - 1,
+				fMaxReplicantHeight));
+	}
+
+	fTime->ResizeToPreferred();
+	RealignReplicants();
+	ResizeToPreferred();
 }
 
 
