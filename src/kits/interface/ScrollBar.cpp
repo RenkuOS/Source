@@ -548,6 +548,19 @@ BScrollBar::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case B_FONTS_UPDATED:
+		{
+			// the smallest knob follows the scale
+			scroll_bar_info info;
+			if (get_scroll_bar_info(&info) == B_OK) {
+				fPrivateData->fScrollBarInfo.min_knob_size
+					= (int32)(info.min_knob_size * ui_scale());
+				_UpdateThumbFrame();
+			}
+			BView::MessageReceived(message);
+			break;
+		}
+
 		case B_MOUSE_WHEEL_CHANGED:
 		{
 			// Must handle this here since BView checks for the existence of
