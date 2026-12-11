@@ -19,6 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
+
 #include <LayoutUtils.h>
 #include <Message.h>
 #include <PropertyInfo.h>
@@ -27,6 +29,8 @@
 #include <Window.h>
 
 #include <binary_compatibility/Interface.h>
+
+#include "TextInput.h"
 
 
 static property_info sPropertyList[] = {
@@ -600,6 +604,18 @@ BStringView::_ValidatePreferredSize()
 
 		fPreferredSize.height = ceilf(fontHeight.ascent + fontHeight.descent
 			+ fontHeight.leading) * lines;
+
+		const float scale = ui_scale();
+		if (scale != 1.0f) {
+			// at least the height at 100%, scaled
+			BFont font;
+			GetFont(&font);
+			font.SetSize(font.Size() / scale);
+			font.GetHeight(&fontHeight);
+			fPreferredSize.height = std::max(fPreferredSize.height,
+				scale_layout_size(ceilf(fontHeight.ascent + fontHeight.descent
+					+ fontHeight.leading) * lines));
+		}
 
 		ResetLayoutInvalidation();
 	}
