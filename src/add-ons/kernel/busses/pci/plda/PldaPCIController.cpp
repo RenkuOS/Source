@@ -861,6 +861,14 @@ PldaPCIController::GetBusRange(uint8& startBus, uint8& endBus)
 			endBus = (uint8)configEndBus;
 	}
 
+	// If the device tree start bus lies beyond the window entirely, the
+	// clamp above would produce an inverted range, which the PCI bus
+	// manager treats as invalid and replaces with a full 0-255 scan,
+	// silently undoing the cap. Report a degenerate single-bus range
+	// instead; accesses to it are rejected by ConfigAddress() anyway.
+	if (endBus < startBus)
+		endBus = startBus;
+
 	return B_OK;
 }
 
