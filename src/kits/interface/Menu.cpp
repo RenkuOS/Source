@@ -126,6 +126,8 @@ public:
 	BPoint				childOrigin;
 	// the band where it runs past the supermenu, over what's beside it
 	BWindow*			snakeWindow;
+	// the item margins are the default ones, which follow the control look
+	bool				defaultItemMargins;
 
 	ExtraMenuData()
 	{
@@ -137,6 +139,7 @@ public:
 		snake = false;
 		hasChildJoin = false;
 		snakeWindow = NULL;
+		defaultItemMargins = false;
 	}
 };
 
@@ -169,6 +172,16 @@ menu_info BMenu::sMenuInfo;
 // rows above and below the submenu it may use (for the superitem's outline)
 static const int32 kSnakeReach = 8;
 static const int32 kSnakeMargin = 2;
+
+
+static BRect
+default_item_margins()
+{
+	const float labelSpacing = be_control_look->DefaultLabelSpacing();
+	return BRect(ceilf(labelSpacing * 2.3f), ceilf(labelSpacing / 3.0f),
+		ceilf((labelSpacing / 3.0f) * 10.0f), 0.0f);
+}
+
 
 uint32 BMenu::sShiftKey;
 uint32 BMenu::sControlKey;
@@ -454,6 +467,11 @@ BMenu::AttachedToWindow()
 {
 	BView::AttachedToWindow();
 
+	// The scale or control look may have changed since the menu was last
+	// shown.
+	if (fExtraMenuData->defaultItemMargins)
+		fPad = default_item_margins();
+
 	_GetShiftKey(sShiftKey);
 	_GetControlKey(sControlKey);
 	_GetCommandKey(sCommandKey);
@@ -549,6 +567,15 @@ BMenu::MessageReceived(BMessage* message)
 			window->TryScrollBy(deltaY);
 			break;
 		}
+
+		case B_FONTS_UPDATED:
+		case B_CONTROL_LOOK_UPDATED:
+			if (fExtraMenuData->defaultItemMargins) {
+				fPad = default_item_margins();
+				InvalidateLayout();
+			}
+			BView::MessageReceived(message);
+			break;
 
 		case B_MODIFIERS_CHANGED:
 			if (fSuper != NULL && fSuper->fState != MENU_STATE_CLOSED) {
@@ -1416,6 +1443,7 @@ void
 BMenu::SetItemMargins(float left, float top, float right, float bottom)
 {
 	fPad.Set(left, top, right, bottom);
+	fExtraMenuData->defaultItemMargins = false;
 }
 
 
@@ -1609,9 +1637,9 @@ BMenu::_InitData(BMessage* archive)
 
 	fExtraMenuData = new (nothrow) BPrivate::ExtraMenuData();
 
-	const float labelSpacing = be_control_look->DefaultLabelSpacing();
-	fPad = BRect(ceilf(labelSpacing * 2.3f), ceilf(labelSpacing / 3.0f),
-		ceilf((labelSpacing / 3.0f) * 10.0f), 0.0f);
+	fPad = default_item_margins();
+	if (fExtraMenuData != NULL)
+		fExtraMenuData->defaultItemMargins = true;
 
 	fLayoutData = new LayoutData;
 	fLayoutData->lastResizingMode = ResizingMode();
