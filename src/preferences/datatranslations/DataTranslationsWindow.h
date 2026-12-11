@@ -41,12 +41,17 @@ private:
 			status_t		_ShowConfigView(int32 id);
 			status_t		_PopulateListView();
 			void			_SetupViews();
+			void			_UpdateIconViewSize();
+			void			_UpdateListWidth();
+			void			_UpdateConfigViewMinSize();
 
 			TranslatorListView*	fTranslatorListView;
 			BTranslatorReleaseDelegate*		fRelease;
 
 			BBox*			fRightBox;
 			BView*			fConfigView;
+			BSize			fConfigViewExtent;
+			float			fConfigViewFontSize;
 			IconView*		fIconView;
 			BButton*		fButton;
 			BTextView*		fInfoText;
