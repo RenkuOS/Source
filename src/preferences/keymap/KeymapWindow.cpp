@@ -283,6 +283,8 @@ KeymapWindow::MessageReceived(BMessage* message)
 		case B_FONTS_UPDATED:
 			fKeyboardLayoutView->SetExplicitMinSize(
 				BSize(B_SIZE_UNSET, 192 * ui_scale()));
+			_SetListViewSize(fSystemListView);
+			_SetListViewSize(fUserListView);
 			break;
 
 		case kMsgMenuFontChanged:
@@ -510,7 +512,7 @@ KeymapWindow::MessageReceived(BMessage* message)
 BMenuBar*
 KeymapWindow::_CreateMenu()
 {
-	BMenuBar* menuBar = new BMenuBar(Bounds(), "menubar");
+	BMenuBar* menuBar = new BMenuBar("menubar");
 
 	// Create the File menu
 	BMenu* menu = new BMenu(B_TRANSLATE("File"));
@@ -999,7 +1001,8 @@ KeymapWindow::_SetListViewSize(BListView* listView)
 			minWidth = width;
 	}
 
-	listView->SetExplicitMinSize(BSize(minWidth + 8, 32));
+	listView->SetExplicitMinSize(
+		BSize(minWidth + 8 * ui_scale(), 32 * ui_scale()));
 }
 
 
