@@ -13,6 +13,7 @@
 
 #include "KeymapWindow.h"
 
+#include <math.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -1106,8 +1107,17 @@ KeymapWindow::_LoadSettings(BRect& windowFrame)
 		if (status == B_OK) {
 			BRect frame;
 			status = settings.FindRect("window frame", &frame);
-			if (status == B_OK)
+			if (status == B_OK) {
 				windowFrame = frame;
+				if (settings.GetBool("window size at 100%")) {
+					// sized as BWindow sizes a window on a change of the
+					// scale; older settings have it in pixels
+					windowFrame.right = roundf(windowFrame.left
+						+ (frame.Width() + 1) * scaling - 1);
+					windowFrame.bottom = roundf(windowFrame.top
+						+ (frame.Height() + 1) * scaling - 1);
+				}
+			}
 
 			const char* layoutPath;
 			if (settings.FindString("keyboard layout", &layoutPath) == B_OK)
@@ -1128,8 +1138,15 @@ KeymapWindow::_SaveSettings()
 	if (status != B_OK)
 		return status;
 
+	// the size at 100%, the position on screen
+	BRect frame = Frame();
+	const float scaling = ui_scale();
+	frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+	frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+
 	BMessage settings('keym');
-	settings.AddRect("window frame", Frame());
+	settings.AddRect("window frame", frame);
+	settings.AddBool("window size at 100%", true);
 
 	BPath path = _GetMarkedKeyboardLayoutPath(fLayoutMenu);
 	if (path.InitCheck() == B_OK)
