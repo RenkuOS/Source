@@ -722,7 +722,9 @@ BColorControl::_SetCellSize(float size)
 float
 BColorControl::_TextRectOffset()
 {
-	return std::max(fRedText->Bounds().Height(),
+	// The text controls overlap by a pixel at 100%, which is scaled.
+	const float overlap = std::max(1.0f, roundf(ui_scale()));
+	return std::max(fRedText->Bounds().Height() + 1 - overlap,
 		ceilf(_PaletteFrame().Height() / 3));
 }
 
