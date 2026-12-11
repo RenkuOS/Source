@@ -70,23 +70,7 @@ FontView::FontView(const char* name)
 	fFixedView = new FontSelectionView("fixed", fixedLabel);
 	fMenuView = new FontSelectionView("menu", menuLabel);
 
-	// find the longest label
-	float longestLabel = StringWidth(plainLabel);
-	longestLabel = std::max(longestLabel, StringWidth(boldLabel));
-	longestLabel = std::max(longestLabel, StringWidth(fixedLabel));
-	longestLabel = std::max(longestLabel, StringWidth(menuLabel));
-	longestLabel += be_control_look->DefaultLabelSpacing();
-
-	// set the first column to the width of the longest label
-	BGridLayout* gridLayout;
-	gridLayout = (BGridLayout*)fPlainView->GetLayout();
-	gridLayout->SetMinColumnWidth(0, longestLabel);
-	gridLayout = (BGridLayout*)fBoldView->GetLayout();
-	gridLayout->SetMinColumnWidth(0, longestLabel);
-	gridLayout = (BGridLayout*)fFixedView->GetLayout();
-	gridLayout->SetMinColumnWidth(0, longestLabel);
-	gridLayout = (BGridLayout*)fMenuView->GetLayout();
-	gridLayout->SetMinColumnWidth(0, longestLabel);
+	_UpdateLabelColumn();
 
 	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
 		.Add(fScaleSlider)
@@ -175,6 +159,11 @@ FontView::MessageReceived(BMessage* message)
 			Window()->PostMessage(kMsgUpdate);
 			break;
 
+		case B_FONTS_UPDATED:
+			// the labels' width follows the scale
+			_UpdateLabelColumn();
+			break;
+
 		case kMsgCheckFonts:
 			if (update_font_families(true))
 				UpdateFonts();
@@ -243,3 +232,25 @@ FontView::_UpdateScaleLabel()
 	fScaleSlider->SetLabel(label);
 }
 
+
+//!	Sets the first column of each font's grid to the longest label's width.
+void
+FontView::_UpdateLabelColumn()
+{
+	BFont font;
+	GetFont(&font);
+		// the system font, which the labels use
+	float longestLabel = font.StringWidth(B_TRANSLATE("Plain font:"));
+	longestLabel = std::max(longestLabel,
+		font.StringWidth(B_TRANSLATE("Bold font:")));
+	longestLabel = std::max(longestLabel,
+		font.StringWidth(B_TRANSLATE("Fixed font:")));
+	longestLabel = std::max(longestLabel,
+		font.StringWidth(B_TRANSLATE("Menu font:")));
+	longestLabel += be_control_look->DefaultLabelSpacing();
+
+	FontSelectionView* views[] = { fPlainView, fBoldView, fFixedView,
+		fMenuView };
+	for (FontSelectionView* view : views)
+		((BGridLayout*)view->GetLayout())->SetMinColumnWidth(0, longestLabel);
+}
