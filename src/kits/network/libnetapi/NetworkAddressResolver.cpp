@@ -156,8 +156,20 @@ BNetworkAddressResolver::SetTo(int family, const char* host,
 	BString hostString(host);
 
 	BString portString;
-	if (!strip_port(hostString, portString) && service != NULL)
+	if ((!strip_port(hostString, portString) || portString.Length() == 0)
+		&& service != NULL) {
 		portString = service;
+	}
+
+	// "[address]" is how an IPv6 address is written next to a port (RFC 3986
+	// section 3.2.2); getaddrinfo() only accepts the bare address. Only an
+	// IPv6 address (it contains a ':') may be written that way.
+	if (hostString.Length() > 2 && hostString.ByteAt(0) == '['
+		&& hostString.ByteAt(hostString.Length() - 1) == ']'
+		&& hostString.FindFirst(':') >= 0) {
+		hostString.Truncate(hostString.Length() - 1);
+		hostString.Remove(0, 1);
+	}
 
 	// Resolve address
 
