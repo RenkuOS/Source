@@ -58,6 +58,7 @@
 #include "LineBuffer.h"
 #include "StyleBuffer.h"
 #include "TextGapBuffer.h"
+#include "TextInput.h"
 #include "UndoBuffer.h"
 #include "WidthBuffer.h"
 
@@ -2925,6 +2926,15 @@ BTextView::_ValidateLayoutData()
 
 	// compute our minimal size
 	BSize min(lineHeight * 3, lineHeight);
+	float extraWidth = 5 * lineHeight;
+	if (ui_scale() != 1.0f) {
+		// the sizes at 100%, scaled
+		float lineHeight100 = ceilf(text_view_line_height_at_100(this));
+		min.width = scale_layout_size(lineHeight100 * 3);
+		min.height = std::max(lineHeight,
+			scale_layout_size(lineHeight100));
+		extraWidth = roundf(5 * lineHeight100 * ui_scale());
+	}
 	min.width += fLayoutData->leftInset + fLayoutData->rightInset;
 	min.height += fLayoutData->topInset + fLayoutData->bottomInset;
 
@@ -2934,7 +2944,7 @@ BTextView::_ValidateLayoutData()
 	fLayoutData->preferred.height = _TextHeight();
 
 	if (fWrap)
-		fLayoutData->preferred.width = min.width + 5 * lineHeight;
+		fLayoutData->preferred.width = min.width + extraWidth;
 	else {
 		float maxWidth = fLines->MaxWidth() + fLayoutData->leftInset + fLayoutData->rightInset;
 		if (maxWidth < min.width)
