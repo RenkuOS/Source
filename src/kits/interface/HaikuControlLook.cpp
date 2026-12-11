@@ -90,7 +90,8 @@ HaikuControlLook::DefaultLabelSpacing() const
 float
 HaikuControlLook::DefaultItemSpacing() const
 {
-	return ceilf(10.2f * ui_scale());
+	// the spacing at 100%, scaled, so that it is twice as large at 200%
+	return roundf(ceilf(10.2f) * ui_scale());
 }
 
 
