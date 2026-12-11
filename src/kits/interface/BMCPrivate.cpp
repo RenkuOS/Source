@@ -23,6 +23,8 @@
 #include <MessageRunner.h>
 #include <Window.h>
 
+#include "TextInput.h"
+
 
 //! The room for the pop-up indicator, at the user interface scale.
 static float
@@ -269,13 +271,8 @@ _BMCMenuBar_::MessageReceived(BMessage* message)
 	switch (message->what) {
 		case B_FONTS_UPDATED:
 		{
-			// the margins follow the font and the scale, set as by
-			// BMenuBar::_InitData() and _Init()
-			float topBottom = be_plain_font->Size() / 6.0f;
-			float spacing = be_control_look->DefaultLabelSpacing();
-			SetItemMargins(spacing, topBottom + 1, spacing
-				+ (fShowPopUpMarker ? pop_up_indicator_width() : 0),
-				topBottom - 1);
+			// the margins follow the font and the scale
+			_SetItemMargins();
 			BMenuBar::MessageReceived(message);
 			break;
 		}
@@ -359,27 +356,59 @@ _BMCMenuBar_::_Init()
 	SetFlags(Flags() | B_FRAME_EVENTS | B_FULL_UPDATE_ON_RESIZE);
 	SetBorder(B_BORDER_CONTENTS);
 
-	float left, top, right, bottom;
-	GetItemMargins(&left, &top, &right, &bottom);
+	_SetItemMargins();
+}
 
-#if 0
-	// TODO: Better fix would be to make BMenuItem draw text properly
-	// centered
-	font_height fontHeight;
-	GetFontHeight(&fontHeight);
-	top = ceilf((Bounds().Height() - ceilf(fontHeight.ascent)
-		- ceilf(fontHeight.descent)) / 2) + 1;
-	bottom = top - 1;
-#else
+
+/*!	Sets the item margins from the plain font, which the menu bar uses, and
+	the user interface scale. With the scale above 1, the top and bottom
+	margins grow so that the menu field is as high as at 100%, scaled.
+*/
+void
+_BMCMenuBar_::_SetItemMargins()
+{
+	// as set by BMenuBar::_InitItemMargins()
+	const float topBottom = be_plain_font->Size() / 6.0f;
+
 	// TODO: Fix content location properly. This is just a quick fix to
 	// make the BMenuField label and the super-item of the BMenuBar
 	// align vertically.
-	top++;
-	bottom--;
-#endif
+	float top = topBottom + 1;
+	float bottom = topBottom - 1;
 
-	left = right = be_control_look->DefaultLabelSpacing();
+	const float scale = ui_scale();
+	if (scale != 1.0f) {
+		// the height as in BMenu::_ComputeRowLayout()
+		BFont font(be_plain_font);
+		float height = _RowHeight(font, top, bottom);
 
-	SetItemMargins(left, top,
-		right + (fShowPopUpMarker ? pop_up_indicator_width() : 0), bottom);
+		font.SetSize(font.Size() / scale);
+		const float topBottom100 = font.Size() / 6.0f;
+		const float height100 = _RowHeight(font, topBottom100 + 1,
+			topBottom100 - 1);
+		const float extra = scale_layout_size(height100 + kVMargin * 2)
+			- kVMargin * 2 - height;
+		if (extra > 0) {
+			top += ceilf(extra / 2);
+			bottom += extra - ceilf(extra / 2);
+		}
+	}
+
+	const float spacing = be_control_look->DefaultLabelSpacing();
+	SetItemMargins(spacing, top, spacing
+		+ (fShowPopUpMarker ? pop_up_indicator_width() : 0), bottom);
+}
+
+
+/*!	Returns the height of a row of items in \a font with the given \a top
+	and \a bottom margins, as BMenu::_ComputeRowLayout() works it out.
+*/
+/*static*/ float
+_BMCMenuBar_::_RowHeight(const BFont& font, float top, float bottom)
+{
+	font_height fontHeight;
+	font.GetHeight(&fontHeight);
+	return std::max(ceilf(fontHeight.ascent + fontHeight.descent + top
+		+ bottom), ceilf(fontHeight.ascent + fontHeight.descent
+			+ fontHeight.leading) + top + bottom);
 }

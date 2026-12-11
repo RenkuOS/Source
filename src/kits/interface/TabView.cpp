@@ -14,6 +14,7 @@
 #include <TabView.h>
 #include <TabViewPrivate.h>
 
+#include <algorithm>
 #include <new>
 
 #include <math.h>
@@ -33,6 +34,8 @@
 
 #include <binary_compatibility/Support.h>
 #include <private/libroot/libroot_private.h>
+
+#include "TextInput.h"
 
 
 static property_info sPropertyList[] = {
@@ -675,6 +678,9 @@ BTabView::MessageReceived(BMessage* message)
 				_UpdateFontTabHeight();
 				if (ours)
 					_LayoutContainerView(layouted);
+			} else if (GetLayout() != NULL) {
+				// the room around the container follows the scale
+				_LayoutContainerView(true);
 			}
 			BView::MessageReceived(message);
 			break;
@@ -1456,8 +1462,19 @@ BTabView::_UpdateFontTabHeight()
 {
 	font_height fh;
 	GetFontHeight(&fh);
-	fTabHeight = ceilf(fh.ascent + fh.descent + fh.leading
-		+ (be_control_look->DefaultLabelSpacing() * 1.3f));
+	const float spacing = be_control_look->DefaultLabelSpacing();
+	fTabHeight = ceilf(fh.ascent + fh.descent + fh.leading + spacing * 1.3f);
+
+	const float scale = ui_scale();
+	if (scale != 1.0f) {
+		// at least the height at 100%, scaled
+		BFont font;
+		GetFont(&font);
+		font.SetSize(font.Size() / scale);
+		font.GetHeight(&fh);
+		fTabHeight = std::max(fTabHeight, scale_layout_size(ceilf(fh.ascent
+			+ fh.descent + fh.leading + spacing / scale * 1.3f)));
+	}
 	fFontTabHeight = true;
 }
 
@@ -1551,16 +1568,22 @@ BTabView::_TabsMinSize() const
 }
 
 
+/*!	Returns the room around the container view: the border, and in a
+	layout with the user interface scale above 1, some of the tab view's
+	background inside it, so that the room is scaled.
+*/
 float
 BTabView::_BorderWidth() const
 {
+	// Without a layout, the container may be placed by a subclass.
+	const float scale = GetLayout() != NULL ? ui_scale() : 1.0f;
 	switch (fBorderStyle) {
 		default:
 		case B_FANCY_BORDER:
-			return 3.0f;
+			return std::max(3.0f, roundf(3.0f * scale));
 
 		case B_PLAIN_BORDER:
-			return 1.0f;
+			return std::max(1.0f, roundf(scale));
 
 		case B_NO_BORDER:
 			return 0.0f;
