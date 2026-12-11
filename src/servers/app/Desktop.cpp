@@ -780,6 +780,8 @@ Desktop::SetCursor(ServerCursor* newCursor)
 
 	if (newCursor == NULL)
 		newCursor = fCursorManager.GetCursor(B_CURSOR_ID_SYSTEM_DEFAULT);
+	else
+		newCursor = fCursorManager.CurrentCursorFor(newCursor);
 
 	if (newCursor == fCursor)
 		return;
@@ -803,6 +805,7 @@ Desktop::SetManagementCursor(ServerCursor* newCursor)
 {
 	AutoWriteLocker _(fWindowLock);
 
+	newCursor = fCursorManager.CurrentCursorFor(newCursor);
 	if (newCursor == fManagementCursor)
 		return;
 
@@ -2065,7 +2068,12 @@ Desktop::FontsChanged(Window* window)
 
 	RebuildAndRedrawAfterWindowChange(window, dirty);
 
-	fCursorManager.InitializeCursors(gUIScale);
+	if (fCursorManager.InitializeCursors(gUIScale)) {
+		// The cursors shown still have the old scale; replace them
+		SetCursor(fCursor.Get());
+		if (fManagementCursor.IsSet())
+			SetManagementCursor(fManagementCursor.Get());
+	}
 }
 
 
