@@ -1611,6 +1611,13 @@ BTabView::_LayoutContainerView(bool layouted)
 				topBorderOffset = -1.0f;
 				break;
 		}
+		if (ui_scale() != 1.0f) {
+			// Our tab height covers its 100% pixels scaled, one more than
+			// the height scaled, which the overlap takes back.
+			topBorderOffset = fFontTabHeight
+				? scale_layout_size(topBorderOffset)
+				: roundf(topBorderOffset * ui_scale());
+		}
 		BGroupLayout* layout = dynamic_cast<BGroupLayout*>(GetLayout());
 		if (layout != NULL) {
 			float inset = borderWidth + TabHeight() - topBorderOffset;
