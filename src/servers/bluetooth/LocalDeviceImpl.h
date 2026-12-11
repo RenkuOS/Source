@@ -6,6 +6,7 @@
 #define _LOCALDEVICE_IMPL_H_
 
 #include <String.h>
+#include <string.h>
 
 #include <bluetooth/bluetooth.h>
 #include <bluetooth/L2CAP/btL2CAP.h>
@@ -22,8 +23,35 @@
 #include "HCITransportAccessor.h"
 
 
+// no link uses it: the handles go up to 0x0eff
+static const uint16 kInvalidHandle = 0xffff;
+
+
 struct ServerRemoteDevice
 {
+						ServerRemoteDevice()
+							:
+							clock_offset(0),
+							pscan_rep_mode(0),
+							link_type(0),
+							serviceClassCount(0),
+							encryption_enabled(0),
+							keySizeChecked(false),
+							autoPinTried(false),
+							remoteIOKnown(false),
+							remoteIOCapability(0),
+							remoteAuthentication(0),
+							handle(kInvalidHandle),
+							conn_state(RemoteDevice::DISCONNECTED),
+							outgoing(false),
+							announced(false),
+							services_running(0)
+						{
+							memset(&bdaddr, 0, sizeof(bdaddr));
+							memset(classOfDevice, 0, sizeof(classOfDevice));
+							memset(serviceClasses, 0, sizeof(serviceClasses));
+						}
+
 	bdaddr_t			bdaddr;
 	BString     		friendly_name;
 	uint16				clock_offset;
@@ -52,10 +80,10 @@ struct ServerRemoteDevice
 		// we opened the connection, rather than the device
 	bool				announced;
 		// the user was told that the device is connected
+	int32				services_running;
+		// a services thread reads the records of the device now
 };
 
-// no link uses it: the handles go up to 0x0eff
-static const uint16 kInvalidHandle = 0xffff;
 
 // sent to the server when a command of the controller setup got no answer
 static const uint32 kMsgInitTimeout = 'btIT';
