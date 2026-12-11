@@ -47,7 +47,7 @@ ActivityWindow::ActivityWindow()
 		ResizeTo(frame.Width(), frame.Height());
 		MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
 	} else {
-		float scaling = be_plain_font->Size() / 12.0f;
+		float scaling = ui_scale();
 		ResizeTo(Frame().Width() * scaling, Frame().Height() * scaling);
 		CenterOnScreen();
 	}

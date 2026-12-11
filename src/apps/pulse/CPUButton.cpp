@@ -50,7 +50,7 @@ CPUButton::CPUButton(BMessage *message)
 	if (CountChildren() > 1)
 		RemoveChild(ChildAt(1));
 
-	ResizeTo(CPUBUTTON_WIDTH, CPUBUTTON_HEIGHT);
+	ResizeTo(Scaled(CPUBUTTON_WIDTH), Scaled(CPUBUTTON_HEIGHT));
 
 	_InitData();
 }
@@ -97,11 +97,12 @@ CPUButton::Draw(BRect rect)
 
 	BRect bounds = Bounds();
 	if (fReplicant && !fReplicantInDeskbar) {
-		bounds.bottom -= 4;
-		bounds.right -= 4;
+		bounds.bottom -= Scaled(4);
+		bounds.right -= Scaled(4);
 	} else if (!fReplicant) {
-		bounds.bottom -= 7;
-		bounds.right -= 7;
+		// room for the dragger
+		bounds.bottom -= DraggerSize();
+		bounds.right -= DraggerSize();
 	}
 	BRect color_rect(bounds);
 	color_rect.InsetBy(2, 2);
@@ -313,14 +314,14 @@ CPUButton::AttachedToWindow()
 {
 	SetTarget(this);
 	SetFont(be_plain_font);
-	SetFontSize(10);
+	SetFontSize(10 * ui_scale());
 
 	fReplicantInDeskbar = false;
 
 	if (fReplicant) {
 		if (strcmp(Window()->Title(), B_TRANSLATE("Deskbar"))) {
 			// Make room for dragger
-			ResizeBy(4, 4);
+			ResizeBy(Scaled(4), Scaled(4));
 
 			_AddDragger();
 		} else

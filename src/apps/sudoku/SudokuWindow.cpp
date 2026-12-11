@@ -157,7 +157,7 @@ SudokuWindow::SudokuWindow()
 		MoveTo(frame.LeftTop());
 		ResizeTo(frame.Width(), frame.Height());
 	} else {
-		float scaling = std::max(1.0f, be_plain_font->Size() / 12.0f);
+		float scaling = ui_scale();
 		ResizeTo(Frame().Width() * scaling, Frame().Height() * scaling);
 	}
 
