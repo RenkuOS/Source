@@ -29,7 +29,10 @@
 #include <TextView.h>
 #include <Window.h>
 
+#include <algorithm>
+
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -225,6 +228,26 @@ WorkspacesSettings::WorkspacesSettings()
 		if (settings.Unflatten(&file) == B_OK) {
 			fLoaded = settings.FindRect("window", &fWindowFrame) == B_OK
 				&& settings.FindRect("screen", &fScreenFrame) == B_OK;
+			if (fLoaded && settings.GetBool("window size at 100%")) {
+				// the size is saved at 100%, older settings have it in pixels
+				const float scaling = ui_scale();
+				fWindowFrame.right = roundf(fWindowFrame.left
+					+ (fWindowFrame.Width() + 1) * scaling - 1);
+				fWindowFrame.bottom = roundf(fWindowFrame.top
+					+ (fWindowFrame.Height() + 1) * scaling - 1);
+
+				// a window that has become larger stays on the screen
+				if (fWindowFrame.right > fScreenFrame.right) {
+					fWindowFrame.OffsetBy(std::max(fScreenFrame.left
+						- fWindowFrame.left,
+						fScreenFrame.right - fWindowFrame.right), 0);
+				}
+				if (fWindowFrame.bottom > fScreenFrame.bottom) {
+					fWindowFrame.OffsetBy(0, std::max(fScreenFrame.top
+						- fWindowFrame.top,
+						fScreenFrame.bottom - fWindowFrame.bottom));
+				}
+			}
 			settings.FindBool("auto-raise", &fAutoRaising);
 			settings.FindBool("always on top", &fAlwaysOnTop);
 			if (settings.FindBool("has title", &fHasTitle) != B_OK)
@@ -272,8 +295,15 @@ WorkspacesSettings::~WorkspacesSettings()
 
 	// switch on wheel saved by view later on
 
+	// the size at 100%, the position on screen
+	BRect frame = fWindowFrame;
+	const float scaling = ui_scale();
+	frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+	frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+
 	BMessage settings('wksp');
-	if (settings.AddRect("window", fWindowFrame) == B_OK
+	if (settings.AddRect("window", frame) == B_OK
+		&& settings.AddBool("window size at 100%", true) == B_OK
 		&& settings.AddRect("screen", fScreenFrame) == B_OK
 		&& settings.AddBool("auto-raise", fAutoRaising) == B_OK
 		&& settings.AddBool("always on top", fAlwaysOnTop) == B_OK
@@ -981,6 +1011,8 @@ WorkspacesWindow::MessageReceived(BMessage *message)
 bool
 WorkspacesWindow::QuitRequested()
 {
+	// the frame is otherwise saved only when the window is moved
+	fSettings->SetWindowFrame(Frame());
 	be_app->PostMessage(B_QUIT_REQUESTED);
 	return true;
 }
