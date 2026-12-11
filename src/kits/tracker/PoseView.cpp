@@ -113,6 +113,14 @@ const int32 kMaxAddPosesChunk = 50;
 
 const int32 kRoomForLine = 2;
 
+
+// the space between one list column and the next, at the user interface scale
+static float
+ColumnGap()
+{
+	return TitleColumnMargin() - roundf(kRoomForLine / 2.0f * ui_scale());
+}
+
 const int32 kMenuTrackMargin = 20;
 
 const float kSlowScrollBucket = 30;
@@ -232,7 +240,7 @@ BPoseView::BPoseView(Model* model, uint32 viewMode)
 	fListElemHeight(ceilf(be_plain_font->Size() * 1.65f)),
 	fListOffset(ceilf(be_control_look->DefaultLabelSpacing() * 3.3f)),
 	fPlainFontSize(be_plain_font->Size()),
-	fColumnMargin(TitleColumnMargin()),
+	fColumnGap(ColumnGap()),
 	fIconPoseHeight(0.0f),
 	fDropTarget(NULL),
 	fAlreadySelectedDropTarget(NULL),
@@ -518,8 +526,7 @@ BPoseView::AddColumnList(BObjectList<BColumn>* list)
 		// Always realign columns, since the title-view snaps on resize anyway.
 		column->SetOffset(nextLeftEdge);
 
-		nextLeftEdge = column->Offset() + column->Width()
-			- kRoomForLine / 2.0f + TitleColumnMargin();
+		nextLeftEdge = column->Offset() + column->Width() + ColumnGap();
 		fColumnList->AddItem(column);
 
 		if (!IsWatchingDateFormatChange()
@@ -807,7 +814,11 @@ BPoseView::SavePoseLocations(BRect* frameIfDesktop)
 			if (model->IsTrash() && !IsVolumesRoot())
 				poseInfo.fInvisible = true;
 
+			// saved as at 100%, see IconScale()
+			const float scale = IconScale();
 			poseInfo.fLocation = pose->Location(this);
+			poseInfo.fLocation.x /= scale;
+			poseInfo.fLocation.y /= scale;
 
 			ExtendedPoseInfo* extendedPoseInfo = NULL;
 			size_t extendedPoseInfoSize = 0;
@@ -832,7 +843,7 @@ BPoseView::SavePoseLocations(BRect* frameIfDesktop)
 				}
 				ASSERT(extendedPoseInfo != NULL);
 
-				extendedPoseInfo->SetLocationForFrame(pose->Location(this),
+				extendedPoseInfo->SetLocationForFrame(poseInfo.fLocation,
 					*frameIfDesktop);
 				extendedPoseInfoSize = extendedPoseInfo->Size();
 			}
@@ -1065,17 +1076,17 @@ BPoseView::FontsChanged()
 	// are placed as in a new window.
 	const float scale = be_plain_font->Size() / fPlainFontSize;
 	fPlainFontSize = be_plain_font->Size();
-	const float oldMargin = fColumnMargin;
-	fColumnMargin = TitleColumnMargin();
+	const float oldGap = fColumnGap;
+	fColumnGap = ColumnGap();
 	float offset = StartOffset();
 	for (int32 c = 0; BColumn* column = ColumnAt(c); c++) {
 		const BColumn* next = ColumnAt(c + 1);
 		const float space = next == NULL ? 0
-			: next->Offset() - column->Offset() - column->Width() - oldMargin;
+			: next->Offset() - column->Offset() - column->Width() - oldGap;
 
 		column->SetOffset(offset);
 		column->SetWidth(roundf(column->Width() * scale));
-		offset += column->Width() + fColumnMargin + space;
+		offset += column->Width() + fColumnGap + space;
 	}
 
 	for (int32 i = 0; i < fPoseList->CountItems(); i++) {
@@ -1086,6 +1097,10 @@ BPoseView::FontsChanged()
 				widget->FontChanged();
 		}
 	}
+
+	// the poses' locations follow the icon size, see LocationScale()
+	if (ViewMode() != kListMode)
+		RecalcExtent();
 
 	UpdateScrollRange();
 	Invalidate();
@@ -2126,8 +2141,11 @@ BPoseView::CreatePoses(Model** models, PoseInfo* poseInfoArray, int32 count,
 
 		// set location from poseinfo if saved loc was for this dir
 		if (poseInfo->fInitedDirectory != -1LL) {
-			PinPointToValidRange(poseInfo->fLocation);
-			pose->SetLocation(poseInfo->fLocation, this);
+			// saved as at 100%
+			BPoint location(poseInfo->fLocation.x * IconScale(),
+				poseInfo->fLocation.y * IconScale());
+			PinPointToValidRange(location);
+			pose->SetLocation(location, this);
 			AddToVSList(pose);
 		}
 
@@ -2179,6 +2197,9 @@ BPoseView::CreatePoses(Model** models, PoseInfo* poseInfoArray, int32 count,
 					loc.ConstrainTo(viewBounds);
 					pose->SetLocation(loc, this);
 					pose->SetSaveLocation();
+					// moved again by CheckAutoPlacedPoses() if it covers
+					// another pose
+					pose->SetAutoPlaced(true);
 					AddToVSList(pose);
 					poseBounds = pose->CalcRect(this);
 					viewBounds.InsetBy(-20, -20);
@@ -3517,6 +3538,9 @@ BPoseView::PlaceFolder(const entry_ref* ref, const BMessage* message)
 	if (setPosition) {
 		Model* targetModel = TargetModel();
 		if (targetModel != NULL && targetModel->NodeRef() != NULL) {
+			// saved as at 100%
+			location.x /= IconScale();
+			location.y /= IconScale();
 			FSSetPoseLocation(targetModel->NodeRef()->node, &node,
 				location);
 		}
@@ -3892,6 +3916,9 @@ BPoseView::CheckPoseVisibility(BRect* newFrame)
 			ExtendedPoseInfo* info = ReadExtendedPoseInfo(model);
 			if (info && info->HasLocationForFrame(deskFrame)) {
 				BPoint locationForFrame = info->LocationForFrame(deskFrame);
+				locationForFrame.x *= IconScale();
+				locationForFrame.y *= IconScale();
+					// saved as at 100%
 				if (locationForFrame != newLocation) {
 					// found one and it is different from the current
 					newLocation = locationForFrame;
@@ -3921,6 +3948,14 @@ BPoseView::CheckPoseVisibility(BRect* newFrame)
 
 			pose->SetLocation(loc, this);
 				// set the new location
+
+			// Several poses may come to the edge at the same place, as when
+			// a larger scale leaves less room: keep them apart.
+			BRect viewBounds(Bounds());
+			if (SlotOccupied(pose->CalcRect(this), viewBounds)) {
+				fHintLocation = loc;
+				PlacePose(pose, viewBounds);
+			}
 			locationNeedsUpdating = true;
 		}
 
@@ -4473,6 +4508,10 @@ BPoseView::TrySettingPoseLocation(BNode* node, BPoint point)
 		point = PinToGrid(point, fGrid, fOffset);
 	}
 
+	// saved as at 100%
+	point.x /= IconScale();
+	point.y /= IconScale();
+
 	Model* targetModel = TargetModel();
 	ASSERT(targetModel != NULL);
 
@@ -4851,8 +4890,12 @@ BPoseView::HandleDropCommon(BMessage* message, Model* targetModel, BPose* target
 						for (int32 j = 0; count && j < 4; j++, count--) {
 							BPoint point(dropPoint + BPoint(j * poseView->fGrid.x,
 								index * poseView->fGrid.y));
-							pointList->AddItem(new BPoint(poseView->PinToGrid(point,
-								poseView->fGrid, poseView->fOffset)));
+							point = poseView->PinToGrid(point,
+								poseView->fGrid, poseView->fOffset);
+							// saved as at 100%
+							point.x /= poseView->IconScale();
+							point.y /= poseView->IconScale();
+							pointList->AddItem(new BPoint(point));
 						}
 					}
 				}
@@ -6250,6 +6293,10 @@ BPoseView::GetDropPointList(BPoint dropStart, BPoint dropEnd, const PoseList* po
 			}
 			if (pinToGrid)
 				poseLoc = PinToGrid(poseLoc, fGrid, fOffset);
+
+			// saved as at 100%
+			poseLoc.x /= IconScale();
+			poseLoc.y /= IconScale();
 		}
 
 		pointList->AddItem(new BPoint(poseLoc));
@@ -9963,8 +10010,7 @@ BPoseView::MoveColumnTo(BColumn* src, BColumn* dest)
 		BColumn* column = fColumnList->ItemAt(index);
 		column->SetOffset(offset);
 		BColumn* last = column;
-		offset = last->Offset() + last->Width() + TitleColumnMargin()
-			- kRoomForLine / 2;
+		offset = last->Offset() + last->Width() + ColumnGap();
 	}
 
 	// invalidate everything to the right of miny
