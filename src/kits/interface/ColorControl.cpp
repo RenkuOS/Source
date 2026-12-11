@@ -16,6 +16,7 @@
 
 #include <algorithm>
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,9 +44,18 @@ static const float kSelectorPenSize = 2.0f;
 static const float kSelectorSize = 4.0f;
 static const float kSelectorHSpacing = 2.0f;
 static const float kTextFieldsHSpacing = 6.0f;
+	// at a scale of 100%, see scaled()
 static const float kDefaultFontSize = 12.0f;
 static const float kBevelSpacing = 2.0f;
 static const uint32 kRampCount = 4;
+
+
+//!	Sizes the selectors and the space next to the text fields with the scale.
+static inline float
+scaled(float size)
+{
+	return ceilf(size * ui_scale());
+}
 
 
 BColorControl::BColorControl(BPoint leftTop, color_control_layout layout,
@@ -126,7 +136,7 @@ BColorControl::_InitData(color_control_layout layout, float size,
 		BRect textRect(0.0f, 0.0f, 0.0f, 0.0f);
 		float labelWidth = std::max(StringWidth(red),
 			std::max(StringWidth(green), StringWidth(blue)))
-				+ kTextFieldsHSpacing;
+				+ scaled(kTextFieldsHSpacing);
 		textRect.right = labelWidth + StringWidth("999999");
 			// enough room for 3 digits plus 3 digits of padding
 		font_height fontHeight;
@@ -230,13 +240,13 @@ BColorControl::_LayoutView()
 	}
 
 	BRect rect = _PaletteFrame();
-	fRedText->MoveTo(rect.right + kTextFieldsHSpacing, y);
+	fRedText->MoveTo(rect.right + scaled(kTextFieldsHSpacing), y);
 
 	y += offset;
-	fGreenText->MoveTo(rect.right + kTextFieldsHSpacing, y);
+	fGreenText->MoveTo(rect.right + scaled(kTextFieldsHSpacing), y);
 
 	y += offset;
-	fBlueText->MoveTo(rect.right + kTextFieldsHSpacing, y);
+	fBlueText->MoveTo(rect.right + scaled(kTextFieldsHSpacing), y);
 }
 
 
@@ -457,7 +467,7 @@ BColorControl::_UpdateSizes()
 	float labelWidth = 0;
 	for (int32 i = 0; i < 3; i++)
 		labelWidth = std::max(labelWidth, StringWidth(fields[i]->Label()));
-	labelWidth += kTextFieldsHSpacing;
+	labelWidth += scaled(kTextFieldsHSpacing);
 	float width = labelWidth + StringWidth("999999");
 
 	for (int32 i = 0; i < 3; i++) {
@@ -580,18 +590,18 @@ BColorControl::_DrawSelectors(BView* target)
 
 		int components[4] = { color.alpha, color.red, color.green, color.blue };
 
+		float penSize = scaled(kSelectorPenSize);
+		float size = scaled(kSelectorSize);
+
 		for (int i = 1; i < 4; i++) {
 			BPoint center = _SelectorPosition(_RampFrame(i), components[i]);
 
-			target->SetPenSize(kSelectorPenSize);
-			target->StrokeEllipse(center, kSelectorSize / 2, kSelectorSize / 2);
-			target->SetPenSize(kSelectorPenSize / 2);
-			target->StrokeEllipse(center, kSelectorSize, kSelectorSize,
-				B_SOLID_LOW);
-			if (i == fFocusedRamp) {
-				target->StrokeEllipse(center,
-					kSelectorSize / 2, kSelectorSize / 2, B_SOLID_LOW);
-			}
+			target->SetPenSize(penSize);
+			target->StrokeEllipse(center, size / 2, size / 2);
+			target->SetPenSize(penSize / 2);
+			target->StrokeEllipse(center, size, size, B_SOLID_LOW);
+			if (i == fFocusedRamp)
+				target->StrokeEllipse(center, size / 2, size / 2, B_SOLID_LOW);
 		}
 
 		target->SetPenSize(1.0f);
@@ -634,10 +644,11 @@ BColorControl::_DrawColorRamp(BRect rect, BView* target,
 BPoint
 BColorControl::_SelectorPosition(const BRect& rampRect, uint8 shade) const
 {
-	float radius = kSelectorSize / 2 + kSelectorPenSize / 2;
+	float radius = scaled(kSelectorSize) / 2 + scaled(kSelectorPenSize) / 2;
+	float spacing = scaled(kSelectorHSpacing);
 
-	return BPoint(rampRect.left + kSelectorHSpacing + radius +
-		shade * (rampRect.Width() - 2 * (kSelectorHSpacing + radius)) / 255,
+	return BPoint(rampRect.left + spacing + radius +
+		shade * (rampRect.Width() - 2 * (spacing + radius)) / 255,
 		rampRect.top + rampRect.Height() / 2);
 }
 
@@ -728,8 +739,8 @@ BColorControl::_InvalidateSelector(int16 ramp, rgb_color color, bool focused)
 		return;
 
 	float invalidateRadius = focused
-		? kSelectorSize + kSelectorPenSize / 2
-		: kSelectorSize / 2 + kSelectorPenSize;
+		? scaled(kSelectorSize) + scaled(kSelectorPenSize) / 2
+		: scaled(kSelectorSize) / 2 + scaled(kSelectorPenSize);
 
 	uint8 colorValue = ramp == 1 ? color.red : ramp == 2 ? color.green
 		: color.blue;
@@ -1046,7 +1057,7 @@ BColorControl::GetPreferredSize(float* _width, float* _height)
 	}
 
 	if (_width) {
-		*_width = rect.Width() + kTextFieldsHSpacing
+		*_width = rect.Width() + scaled(kTextFieldsHSpacing)
 			+ fRedText->Bounds().Width();
 	}
 
