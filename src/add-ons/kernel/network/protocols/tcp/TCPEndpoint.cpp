@@ -1043,6 +1043,16 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 	// TODO: add support for urgent data (MSG_OOB)
 
 	while (true) {
+		if (fState == CLOSED) {
+			// The connection was reset while we waited: hand out what is
+			// still queued, then report the error, as on entry.
+			if (fReceiveQueue.Available() > 0)
+				break;
+			if (socket->error != B_OK)
+				return socket->error;
+			return ENOTCONN;
+		}
+
 		if (fState == CLOSING || fState == WAIT_FOR_FINISH_ACKNOWLEDGE
 			|| fState == TIME_WAIT) {
 			// ``Connection closing''.
@@ -1099,7 +1109,7 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 		socket->receive.low_water_mark = 0;
 
 	// if we opened the window, check if we should send a window update
-	if (!clone) {
+	if (!clone && fState != CLOSED) {
 		// Only send if there's less than half the window size remaining.
 		// TODO: This should use fReceiveWindow but that stays constant at present
 		// due to another TODO.

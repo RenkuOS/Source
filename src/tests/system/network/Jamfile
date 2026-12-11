@@ -34,6 +34,9 @@ SimpleTest tcp_connection_test : tcp_connection_test.cpp
 SimpleTest tcp_reset_send_test : tcp_reset_send_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
+SimpleTest tcp_reset_recv_test : tcp_reset_recv_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
+
 SimpleTest test4 : test4.c
 	: $(TARGET_NETWORK_LIBS) ;
 
