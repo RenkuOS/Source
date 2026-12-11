@@ -1394,6 +1394,12 @@ FrameMoved(origin);
 
 		case B_FONTS_UPDATED:
 		{
+			// The fonts are already those of the last change: when another
+			// one is waiting, it takes this one's scale change along, and
+			// the views go through the update once.
+			if (_MergeFontsUpdated(message))
+				break;
+
 			// With the scale, a window keeps its size in scaled units, as if
 			// it had been opened at the new scale, unless the application
 			// sizes it itself.
@@ -3355,6 +3361,41 @@ BWindow::_ScaleFrameDone()
 	Layout(false);
 	MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
 	fScaleTakenFrame = Frame();
+}
+
+
+/*!	Hands the scale change in \a message on to a B_FONTS_UPDATED waiting in
+	the queue, which then covers both. Returns whether there was one, so that
+	\a message can be skipped.
+*/
+bool
+BWindow::_MergeFontsUpdated(BMessage* message)
+{
+	_DequeueAll();
+
+	BMessageQueue* queue = MessageQueue();
+	queue->Lock();
+
+	BMessage* next = queue->FindMessage(B_FONTS_UPDATED, 0);
+	float ratio;
+	if (next != NULL
+		&& message->FindFloat("be:ui scale ratio", &ratio) == B_OK) {
+		float nextRatio;
+		if (next->FindFloat("be:ui scale ratio", &nextRatio) == B_OK) {
+			next->ReplaceFloat("be:ui scale ratio", ratio * nextRatio);
+			next->RemoveName("be:old item spacing");
+		} else {
+			next->AddFloat("be:ui scale ratio", ratio);
+			next->RemoveName("be:item spacing");
+			next->AddFloat("be:item spacing",
+				message->GetFloat("be:item spacing", 0));
+		}
+		next->AddFloat("be:old item spacing",
+			message->GetFloat("be:old item spacing", 0));
+	}
+
+	queue->Unlock();
+	return next != NULL;
 }
 
 
