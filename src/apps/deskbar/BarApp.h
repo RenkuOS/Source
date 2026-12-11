@@ -60,6 +60,7 @@ const uint32 kAddTeam = 'AdTm';
 const uint32 kRemoveTeam = 'RmTm';
 const uint32 kUpdateTeamIcon = 'UpIc';
 const uint32 kRestart = 'Rtrt';
+const uint32 kScaleChanged = 'Scch';
 const uint32 kShutDown = 'ShDn';
 
 // from roster_private.h
@@ -172,6 +173,7 @@ private:
 										BBitmap* customIcon);
 
 			void					InitSettings();
+			void					_InitMetrics();
 			void					SaveSettings();
 
 			void					ShowPreferencesWindow();

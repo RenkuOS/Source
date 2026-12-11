@@ -175,6 +175,11 @@ void
 TBarWindow::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
+		case B_FONTS_UPDATED:
+			// the user interface scale may have changed
+			be_app->PostMessage(kScaleChanged);
+			break;
+
 		case kFindButton:
 		{
 			BMessenger tracker(kTrackerSignature);
