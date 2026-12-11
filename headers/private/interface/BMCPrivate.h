@@ -64,6 +64,9 @@ private:
 								_BMCMenuBar_&operator=(const _BMCMenuBar_&);
 
 			void				_Init();
+			void				_SetItemMargins();
+	static	float				_RowHeight(const BFont& font, float top,
+									float bottom);
 
 			BMenuField*			fMenuField;
 			bool				fFixedSize;
