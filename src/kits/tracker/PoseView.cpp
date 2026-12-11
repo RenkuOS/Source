@@ -121,6 +121,14 @@ ColumnGap()
 	return TitleColumnMargin() - roundf(kRoomForLine / 2.0f * ui_scale());
 }
 
+
+// whether two pose locations, as at 100%, are the same, but for rounding
+static bool
+SameLocation(BPoint a, BPoint b)
+{
+	return fabsf(a.x - b.x) < 0.5f && fabsf(a.y - b.y) < 0.5f;
+}
+
 const int32 kMenuTrackMargin = 20;
 
 const float kSlowScrollBucket = 30;
@@ -281,7 +289,8 @@ BPoseView::BPoseView(Model* model, uint32 viewMode)
 	fAlwaysAutoPlace(false),
 	fAllowPoseEditing(true),
 	fSelectionChangedHook(false),
-	fOkToMapIcons(false),
+	fOkToMapIcons(true),
+		// the Desktop turns it off
 	fEnsurePosesVisible(false),
 	fShouldAutoScroll(true),
 	fIsWatchingDateFormatChange(false),
@@ -820,6 +829,17 @@ BPoseView::SavePoseLocations(BRect* frameIfDesktop)
 			poseInfo.fLocation.x /= scale;
 			poseInfo.fLocation.y /= scale;
 
+			// where it was before it was brought into view, if it wasn't
+			// moved since
+			std::map<node_ref, PulledLocation>::iterator pulled
+				= fPulledLocations.find(*model->NodeRef());
+			if (pulled != fPulledLocations.end()) {
+				if (SameLocation(poseInfo.fLocation, pulled->second.pulled))
+					poseInfo.fLocation = pulled->second.original;
+				else
+					fPulledLocations.erase(pulled);
+			}
+
 			ExtendedPoseInfo* extendedPoseInfo = NULL;
 			size_t extendedPoseInfoSize = 0;
 			ModelNodeLazyOpener opener(model, true);
@@ -1064,6 +1084,8 @@ BPoseView::FontsChanged()
 
 	fListElemHeight = ceilf(be_plain_font->Size() * 1.65f);
 	fListOffset = ceilf(be_control_look->DefaultLabelSpacing() * 3.3f);
+	const float oldLocationScale = LocationScale();
+	const BRect oldExtent = Extent();
 	fCachedIconSizeFrom = 0;
 	SetIconPoseHeight();
 	GetLayoutInfo(ViewMode(), &fGrid, &fOffset);
@@ -1098,11 +1120,54 @@ BPoseView::FontsChanged()
 		}
 	}
 
+	// The Desktop brings poses that the new scale leaves out of view into
+	// it, but only for now: they go back where they were, unless moved since,
+	// on the next change. So going back to a scale is exact.
+	if (fEnsurePosesVisible && ViewMode() != kListMode) {
+		std::map<node_ref, PulledLocation>::iterator pulled;
+		for (pulled = fPulledLocations.begin();
+				pulled != fPulledLocations.end(); pulled++) {
+			BPose* pose = fPoseList->FindPose(&pulled->first);
+			if (pose == NULL || !pose->HasLocation())
+				continue;
+
+			BPoint location(pose->Location(this));
+			location.x /= IconScale();
+			location.y /= IconScale();
+			if (!SameLocation(location, pulled->second.pulled))
+				continue;
+
+			RemoveFromVSList(pose);
+			pose->SetLocation(BPoint(pulled->second.original.x * IconScale(),
+				pulled->second.original.y * IconScale()), this);
+			AddToVSList(pose);
+		}
+		fPulledLocations.clear();
+
+		CheckPoseVisibility(NULL, true);
+		ResetPosePlacementHint();
+	}
+
 	// the poses' locations follow the icon size, see LocationScale()
 	if (ViewMode() != kListMode)
 		RecalcExtent();
 
 	UpdateScrollRange();
+
+	// keep the same poses in view, or the edge of them, as when scrolled
+	// to it in a new window
+	const float locationRatio = LocationScale() / oldLocationScale;
+	if (ViewMode() != kListMode && locationRatio != 1.0f) {
+		BPoint origin(LeftTop().x * locationRatio,
+			LeftTop().y * locationRatio);
+		if (LeftTop().x <= oldExtent.left)
+			origin.x = Extent().left;
+		if (LeftTop().y <= oldExtent.top)
+			origin.y = Extent().top;
+		ScrollTo(origin);
+		UpdateScrollRange();
+	}
+
 	Invalidate();
 }
 
@@ -1167,24 +1232,32 @@ BPoseView::SetIconPoseHeight()
 void
 BPoseView::GetLayoutInfo(uint32 mode, BPoint* grid, BPoint* offset) const
 {
+	GetLayoutInfo(mode, IconSizeInt(), grid, offset);
+}
+
+
+void
+BPoseView::GetLayoutInfo(uint32 mode, uint32 iconSize, BPoint* grid,
+	BPoint* offset) const
+{
 	switch (mode) {
 		case kMiniIconMode:
-			grid->Set(IconSizeInt() * 6, ceilf(IconSizeInt() * 1.25f));
-			offset->Set(ceilf(IconSizeInt() * 0.6f), ceilf(IconSizeInt() * 0.3f));
+			grid->Set(iconSize * 6, ceilf(iconSize * 1.25f));
+			offset->Set(ceilf(iconSize * 0.6f), ceilf(iconSize * 0.3f));
 			break;
 
 		case kIconMode:
 		{
-			const float gridOffset = ceilf(IconSizeInt() * 0.875f),
-				offsetValue = ceilf(IconSizeInt() * 0.625f);
+			const float gridOffset = ceilf(iconSize * 0.875f),
+				offsetValue = ceilf(iconSize * 0.625f);
 			// (under small icons the cells grow to hold a wrapped name)
-			const float labelWidth = std::max(IconSizeInt() + gridOffset - 16,
+			const float labelWidth = std::max(iconSize + gridOffset - 16,
 				ceilf(be_plain_font->Size() * 7));
 			const float labelHeight = FontHeight() + (kMaxLabelLines - 1) * LabelLineStep();
-			grid->Set(std::max(IconSizeInt() + gridOffset, labelWidth + 16),
-				std::max(IconSizeInt() + gridOffset, IconSizeInt() + labelHeight + 4));
+			grid->Set(std::max(iconSize + gridOffset, labelWidth + 16),
+				std::max(iconSize + gridOffset, iconSize + labelHeight + 4));
 			// (far enough in that a name in the first column is not cut off)
-			offset->Set(std::max(offsetValue, ceilf((labelWidth - IconSizeInt()) / 2) + 4),
+			offset->Set(std::max(offsetValue, ceilf((labelWidth - iconSize) / 2) + 4),
 				offsetValue);
 			break;
 		}
@@ -2389,6 +2462,9 @@ BPoseView::MessageReceived(BMessage* message)
 			break;
 
 		case B_FONTS_UPDATED:
+		case B_CONTROL_LOOK_UPDATED:
+			// the look sets the margins between list columns and the icon
+			// sizes, too
 			FontsChanged();
 			break;
 
@@ -3305,10 +3381,19 @@ BPoseView::SetViewMode(uint32 newMode)
 	// check if we need to re-place poses when they are out of view
 	bool checkLocations = IsDesktopView() && iconSizeChanged;
 
+	// the grid and locations the poses were placed on, in the last icon mode
+	// at its icon size, which may have changed by now
 	BPoint oldOffset;
 	BPoint oldGrid;
-	if (mapIcons)
-		GetLayoutInfo(lastIconMode, &oldGrid, &oldOffset);
+	float oldLocationScale = 1.0f;
+	if (mapIcons) {
+		const uint32 oldIconSize = be_control_look->ComposeIconSize(
+			lastIconMode == kIconMode ? lastIconSize : B_MINI_ICON)
+				.IntegerWidth() + 1;
+		GetLayoutInfo(lastIconMode, oldIconSize, &oldGrid, &oldOffset);
+		oldLocationScale = oldIconSize
+			/ (lastIconMode == kIconMode ? 32.0f : (float)B_MINI_ICON);
+	}
 
 	BRect bounds(Bounds());
 	PoseList newPoseList(30);
@@ -3329,7 +3414,7 @@ BPoseView::SetViewMode(uint32 newMode)
 				// so it needs to be changed anyways!
 				pose->SetSaveLocation();
 			} else if (mapIcons) {
-				MapToNewIconMode(pose, oldGrid, oldOffset);
+				MapToNewIconMode(pose, oldGrid, oldOffset, oldLocationScale);
 			}
 		}
 	}
@@ -3345,6 +3430,14 @@ BPoseView::SetViewMode(uint32 newMode)
 		newOrigin = fViewState->ListOrigin();
 	else
 		newOrigin = fViewState->IconOrigin() + scaleOffset;
+
+	if (mapIcons) {
+		// the origin kept is the poses' top left corner (see ScrollTo()),
+		// which moved with them to the new grid
+		RecalcExtent();
+		if (Extent().IsValid())
+			newOrigin = Extent().LeftTop();
+	}
 
 	PinPointToValidRange(newOrigin);
 
@@ -3372,13 +3465,19 @@ BPoseView::SetViewMode(uint32 newMode)
 
 
 void
-BPoseView::MapToNewIconMode(BPose* pose, BPoint oldGrid, BPoint oldOffset)
+BPoseView::MapToNewIconMode(BPose* pose, BPoint oldGrid, BPoint oldOffset,
+	float oldLocationScale)
 {
 	BPoint delta;
 	BPoint poseLoc;
 
-	poseLoc = PinToGrid(pose->Location(this), oldGrid, oldOffset);
-	delta = pose->Location(this) - poseLoc;
+	// where the pose was in the old mode, see LocationScale()
+	BPoint oldLocation(pose->Location(this));
+	oldLocation.x = oldLocation.x / LocationScale() * oldLocationScale;
+	oldLocation.y = oldLocation.y / LocationScale() * oldLocationScale;
+
+	poseLoc = PinToGrid(oldLocation, oldGrid, oldOffset);
+	delta = oldLocation - poseLoc;
 	poseLoc -= oldOffset;
 
 	if (poseLoc.x >= 0)
@@ -3888,7 +3987,7 @@ BPoseView::CheckAutoPlacedPoses()
 
 
 void
-BPoseView::CheckPoseVisibility(BRect* newFrame)
+BPoseView::CheckPoseVisibility(BRect* newFrame, bool keepSavedLocations)
 {
 	bool desktop = IsDesktopView() && newFrame != 0;
 
@@ -3943,6 +4042,7 @@ BPoseView::CheckPoseVisibility(BRect* newFrame)
 				RemoveFromVSList(pose);
 			}
 			BPoint loc(pose->Location(this));
+			const BPoint original(loc.x / IconScale(), loc.y / IconScale());
 			loc.ConstrainTo(bounds);
 				// place it onscreen
 
@@ -3957,6 +4057,15 @@ BPoseView::CheckPoseVisibility(BRect* newFrame)
 				PlacePose(pose, viewBounds);
 			}
 			locationNeedsUpdating = true;
+
+			if (keepSavedLocations) {
+				PulledLocation& pulled
+					= fPulledLocations[*pose->TargetModel()->NodeRef()];
+				pulled.original = original;
+				pulled.pulled = pose->Location(this);
+				pulled.pulled.x /= IconScale();
+				pulled.pulled.y /= IconScale();
+			}
 		}
 
 		if (locationNeedsUpdating) {
@@ -10863,6 +10972,19 @@ TScrollBar::ValueChanged(float value)
 	}
 
 	_inherited::ValueChanged(value);
+}
+
+
+void
+TScrollBar::MessageReceived(BMessage* message)
+{
+	_inherited::MessageReceived(message);
+
+	// the preferred size follows the scale and the look
+	if (message->what == B_FONTS_UPDATED
+		|| message->what == B_CONTROL_LOOK_UPDATED) {
+		SetExplicitMinSize(PreferredSize());
+	}
 }
 
 
