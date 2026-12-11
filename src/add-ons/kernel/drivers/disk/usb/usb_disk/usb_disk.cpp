@@ -2337,12 +2337,19 @@ usb_disk_do_io(void* cookie, IOOperation* operation)
 	// Nothing above us checks the size of the raw device. Transfer only the
 	// blocks the medium has, so that a request crossing its end becomes a
 	// short transfer instead of a command the device refuses as a whole.
-	if (blockPosition >= lun->block_count)
-		blockCount = 0;
-	else if (blockCount > lun->block_count - blockPosition)
-		blockCount = lun->block_count - blockPosition;
+	// Only while block_count describes the medium in the drive: with no
+	// medium it is 0, and after a change it is the old medium's until the
+	// capacity is read again. Those requests go to the device as before, and
+	// fail with B_DEV_NO_MEDIA or the device's answer.
+	const bool knownSize = lun->media_present && !lun->media_changed;
+	if (knownSize) {
+		if (blockPosition >= lun->block_count)
+			blockCount = 0;
+		else if (blockCount > lun->block_count - blockPosition)
+			blockCount = lun->block_count - blockPosition;
+	}
 
-	if (blockCount == 0) {
+	if (knownSize && blockCount == 0) {
 		// At or past the end: a read finds nothing there, a write can't be
 		// done (devfs answers the same for a partition).
 		const status_t status = operation->IsWrite() ? B_BAD_VALUE : B_OK;
