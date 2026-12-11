@@ -76,6 +76,7 @@ ColorsView::ColorsView(const char* name)
 		.Add(fAutoSelectCheckBox)
 		.Add(fScrollView, 10.0)
 		.AddGroup(B_HORIZONTAL, B_USE_DEFAULT_SPACING)
+			.GetLayout(&fPickerLayout)
 			.Add(fColorPreview)
 			.AddGlue()
 			.Add(fPicker)
@@ -169,6 +170,11 @@ ColorsView::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case B_FONTS_UPDATED:
+			_ReplacePicker();
+			BView::MessageReceived(message);
+			break;
+
 		default:
 			BView::MessageReceived(message);
 			break;
@@ -229,6 +235,30 @@ bool
 ColorsView::IsRevertable()
 {
 	return !fPrevColors.HasSameData(fCurrentColors);
+}
+
+
+/*!	A BColorControl sizes its palette and text fields once, from the font
+	it is created with, so a new one is made when the fonts or the scale
+	change.
+*/
+void
+ColorsView::_ReplacePicker()
+{
+	int32 index = fPickerLayout->IndexOfView(fPicker);
+	rgb_color color = fPicker->ValueAsColor();
+
+	fPickerLayout->RemoveView(fPicker);
+	delete fPicker;
+
+	fPicker = new BColorControl(B_ORIGIN, B_CELLS_32x8, 8.0,
+		"picker", new BMessage(UPDATE_COLOR));
+	fPicker->SetValue(color);
+	fPickerLayout->AddView(index, fPicker);
+	fPicker->SetTarget(this);
+
+	fColorPreview->Parent()->SetExplicitMaxSize(
+		BSize(B_SIZE_UNSET, fPicker->Bounds().Height()));
 }
 
 
