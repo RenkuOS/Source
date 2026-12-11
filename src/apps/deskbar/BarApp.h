@@ -173,7 +173,7 @@ private:
 										BBitmap* customIcon);
 
 			void					InitSettings();
-			void					_InitMetrics();
+			float					_InitMetrics();
 			void					SaveSettings();
 
 			void					ShowPreferencesWindow();
