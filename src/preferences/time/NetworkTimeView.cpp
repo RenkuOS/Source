@@ -311,6 +311,16 @@ void
 NetworkTimeView::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
+		case B_FONTS_UPDATED:
+			// once the text control has its new font
+			Looper()->PostMessage(kMsgSizeButtons, this);
+			BGroupView::MessageReceived(message);
+			break;
+
+		case kMsgSizeButtons:
+			_SizeButtons();
+			break;
+
 		case kMsgSetDefaultServer:
 		{
 			int32 currentSelection = fServerListView->CurrentSelection();
@@ -470,18 +480,14 @@ NetworkTimeView::_InitView()
 		new BMessage(kMsgAddServer));
 	fServerTextControl->SetModificationMessage(new BMessage(kMsgServerEdited));
 
-	const float kButtonWidth = fServerTextControl->Frame().Height();
-
 	fAddButton = new BButton("add", "+", new BMessage(kMsgAddServer));
 	fAddButton->SetToolTip(B_TRANSLATE("Add"));
-	fAddButton->SetExplicitSize(BSize(kButtonWidth, kButtonWidth));
 
 	fRemoveButton = new BButton("remove", "−", new BMessage(kMsgRemoveServer));
 	fRemoveButton->SetToolTip(B_TRANSLATE("Remove"));
-	fRemoveButton->SetExplicitSize(BSize(kButtonWidth, kButtonWidth));
 
 	fServerListView = new BListView("serverList");
-	fServerListView->SetExplicitMinSize(BSize(B_SIZE_UNSET, kButtonWidth * 4));
+	_SizeButtons();
 	fServerListView->SetSelectionMessage(new BMessage(kMsgSetDefaultServer));
 	BScrollView* scrollView = new BScrollView("serverScrollView",
 		fServerListView, B_FRAME_EVENTS | B_WILL_DRAW, false, true);
@@ -558,6 +564,16 @@ NetworkTimeView::_DoneSynchronizing()
 	fUpdateThread = -1;
 	fSynchronizeButton->SetLabel(B_TRANSLATE("Synchronize again"));
 	fSynchronizeButton->Message()->what = kMsgSynchronize;
+}
+
+
+void
+NetworkTimeView::_SizeButtons()
+{
+	float buttonWidth = fServerTextControl->MinSize().Height();
+	fAddButton->SetExplicitSize(BSize(buttonWidth, buttonWidth));
+	fRemoveButton->SetExplicitSize(BSize(buttonWidth, buttonWidth));
+	fServerListView->SetExplicitMinSize(BSize(B_SIZE_UNSET, buttonWidth * 4));
 }
 
 
