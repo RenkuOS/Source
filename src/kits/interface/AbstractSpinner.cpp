@@ -31,9 +31,12 @@
 #include <MessageRunner.h>
 #include <Point.h>
 #include <PropertyInfo.h>
+#include <Region.h>
 #include <TextView.h>
 #include <View.h>
 #include <Window.h>
+
+#include "TextInput.h"
 
 
 static const float kFrameMargin			= 2.0f;
@@ -41,6 +44,17 @@ static const float kFrameMargin			= 2.0f;
 const char* const kFrameField			= "BAbstractSpinner:layoutItem:frame";
 const char* const kLabelItemField		= "BAbstractSpinner:labelItem";
 const char* const kTextViewItemField	= "BAbstractSpinner:textViewItem";
+
+
+/*!	Returns the room around the text view: the frame drawn around it, which
+	is kFrameMargin pixels wide, and with the user interface scale above 1,
+	some of the text view's background between the two, as in BTextControl.
+*/
+static float
+frame_margin()
+{
+	return std::max(kFrameMargin, roundf(kFrameMargin * ui_scale()));
+}
 
 
 static property_info sProperties[] = {
@@ -1048,13 +1062,13 @@ BAbstractSpinner::FrameResized(float width, float height)
 	if (bounds.Width() > fLayoutData->previous_width) {
 		// invalidate the region between the old and the new right border
 		BRect rect = bounds;
-		rect.left += fLayoutData->previous_width - kFrameMargin;
+		rect.left += fLayoutData->previous_width - frame_margin();
 		rect.right--;
 		Invalidate(rect);
 	} else if (bounds.Width() < fLayoutData->previous_width) {
 		// invalidate the region of the new right border
 		BRect rect = bounds;
-		rect.left = rect.right - kFrameMargin;
+		rect.left = rect.right - frame_margin();
 		Invalidate(rect);
 	}
 
@@ -1063,7 +1077,7 @@ BAbstractSpinner::FrameResized(float width, float height)
 	if (bounds.Height() > fLayoutData->previous_height) {
 		// invalidate the region between the old and the new bottom border
 		BRect rect = bounds;
-		rect.top += fLayoutData->previous_height - kFrameMargin;
+		rect.top += fLayoutData->previous_height - frame_margin();
 		rect.bottom--;
 		Invalidate(rect);
 		// invalidate label area
@@ -1073,7 +1087,7 @@ BAbstractSpinner::FrameResized(float width, float height)
 	} else if (bounds.Height() < fLayoutData->previous_height) {
 		// invalidate the region of the new bottom border
 		BRect rect = bounds;
-		rect.top = rect.bottom - kFrameMargin;
+		rect.top = rect.bottom - frame_margin();
 		Invalidate(rect);
 		// invalidate label area
 		rect = bounds;
@@ -1489,7 +1503,18 @@ void
 BAbstractSpinner::_DrawTextView(BRect updateRect)
 {
 	BRect rect = fTextView->Frame();
-	rect.InsetBy(-kFrameMargin, -kFrameMargin);
+	const float margin = frame_margin();
+	if (margin > kFrameMargin) {
+		BRect background = rect.InsetByCopy(kFrameMargin - margin,
+			kFrameMargin - margin);
+		BRegion ring(background);
+		ring.Exclude(rect);
+		PushState();
+		SetHighColor(fTextView->ViewColor());
+		FillRegion(&ring);
+		PopState();
+	}
+	rect.InsetBy(-margin, -margin);
 	if (!rect.IsValid() || !rect.Intersects(updateRect))
 		return;
 
@@ -1525,23 +1550,23 @@ BAbstractSpinner::_InitObject()
 	fLayoutData = new LayoutData(rect.Width(), rect.Height());
 
 	rect.left = fDivider;
-	rect.InsetBy(kFrameMargin, kFrameMargin);
-	rect.right -= rect.Height() * 2 + kFrameMargin * 2 + 1.0f;
+	rect.InsetBy(frame_margin(), frame_margin());
+	rect.right -= rect.Height() * 2 + frame_margin() * 2 + 1.0f;
 	BRect textRect(rect.OffsetToCopy(B_ORIGIN));
 
 	fTextView = new SpinnerTextView(rect, textRect);
 	AddChild(fTextView);
 
-	rect.InsetBy(0.0f, -kFrameMargin);
+	rect.InsetBy(0.0f, -frame_margin());
 
-	rect.left = rect.right + kFrameMargin * 2;
-	rect.right = rect.left + rect.Height() - kFrameMargin * 2;
+	rect.left = rect.right + frame_margin() * 2;
+	rect.right = rect.left + rect.Height() - frame_margin() * 2;
 
 	fDecrement = new SpinnerButton(rect, "decrement", SPINNER_DECREMENT);
 	AddChild(fDecrement);
 
 	rect.left = rect.right + 1.0f;
-	rect.right = rect.left + rect.Height() - kFrameMargin * 2;
+	rect.right = rect.left + rect.Height() - frame_margin() * 2;
 
 	fIncrement = new SpinnerButton(rect, "increment", SPINNER_INCREMENT);
 	AddChild(fIncrement);
@@ -1562,23 +1587,23 @@ BAbstractSpinner::_LayoutTextView()
 		rect = Bounds();
 		rect.left = fDivider;
 	}
-	rect.InsetBy(kFrameMargin, kFrameMargin);
-	rect.right -= rect.Height() * 2 + kFrameMargin * 2 + 1.0f;
+	rect.InsetBy(frame_margin(), frame_margin());
+	rect.right -= rect.Height() * 2 + frame_margin() * 2 + 1.0f;
 
 	fTextView->MoveTo(rect.left, rect.top);
 	fTextView->ResizeTo(rect.Width(), rect.Height());
 	fTextView->SetTextRect(rect.OffsetToCopy(B_ORIGIN));
 
-	rect.InsetBy(0.0f, -kFrameMargin);
+	rect.InsetBy(0.0f, -frame_margin());
 
-	rect.left = rect.right + kFrameMargin * 2;
-	rect.right = rect.left + rect.Height() - kFrameMargin * 2;
+	rect.left = rect.right + frame_margin() * 2;
+	rect.right = rect.left + rect.Height() - frame_margin() * 2;
 
 	fDecrement->ResizeTo(rect.Width(), rect.Height());
 	fDecrement->MoveTo(rect.LeftTop());
 
 	rect.left = rect.right + 1.0f;
-	rect.right = rect.left + rect.Height() - kFrameMargin * 2;
+	rect.right = rect.left + rect.Height() - frame_margin() * 2;
 
 	fIncrement->ResizeTo(rect.Width(), rect.Height());
 	fIncrement->MoveTo(rect.LeftTop());
@@ -1676,7 +1701,12 @@ BAbstractSpinner::_ValidateLayoutData()
 	textFont.GetHeight(&textFontHeight);
 	// as in BTextView::_RecalculateLineBreaks()
 	float textViewHeight = ceilf(textFontHeight.ascent + textFontHeight.descent)
-		+ 1 + kFrameMargin * 2;
+		+ 1 + frame_margin() * 2;
+	if (ui_scale() != 1.0f) {
+		// at least the height at 100%, scaled
+		textViewHeight = std::max(textViewHeight, scale_layout_size(
+			text_view_line_height_at_100(fTextView) + kFrameMargin * 2));
+	}
 	float textViewWidth = minTextWidth + textViewHeight * 2;
 
 	fLayoutData->text_view_width = textViewWidth;
