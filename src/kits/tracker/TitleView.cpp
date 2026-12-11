@@ -484,9 +484,9 @@ BColumnTitle::InColumnResizeArea(BPoint where) const
 BRect
 BColumnTitle::Bounds() const
 {
-	BRect bounds(fColumn->Offset() - kTitleColumnLeftExtraMargin, 0, 0,
+	BRect bounds(fColumn->Offset() - TitleColumnLeftMargin(), 0, 0,
 		fParent->Bounds().Height());
-	bounds.right = bounds.left + fColumn->Width() + kTitleColumnExtraMargin;
+	bounds.right = bounds.left + fColumn->Width() + TitleColumnMargin();
 
 	return bounds;
 }
@@ -518,13 +518,13 @@ BColumnTitle::Draw(BView* view, bool pressed)
 
 	BString titleString(fColumn->Title());
 	view->TruncateString(&titleString, B_TRUNCATE_END,
-		bounds.Width() - kTitleColumnExtraMargin);
+		bounds.Width() - TitleColumnMargin());
 	float resultingWidth = view->StringWidth(titleString.String());
 
 	switch (fColumn->Alignment()) {
 		case B_ALIGN_LEFT:
 		default:
-			titleLocation.x = bounds.left + 1 + kTitleColumnLeftExtraMargin;
+			titleLocation.x = bounds.left + 1 + TitleColumnLeftMargin();
 			break;
 
 		case B_ALIGN_CENTER:
@@ -534,7 +534,7 @@ BColumnTitle::Draw(BView* view, bool pressed)
 
 		case B_ALIGN_RIGHT:
 			titleLocation.x = bounds.right - resultingWidth
-				- kTitleColumnRightExtraMargin;
+				- TitleColumnRightMargin();
 			break;
 	}
 

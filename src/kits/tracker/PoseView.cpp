@@ -232,6 +232,7 @@ BPoseView::BPoseView(Model* model, uint32 viewMode)
 	fListElemHeight(ceilf(be_plain_font->Size() * 1.65f)),
 	fListOffset(ceilf(be_control_look->DefaultLabelSpacing() * 3.3f)),
 	fPlainFontSize(be_plain_font->Size()),
+	fColumnMargin(TitleColumnMargin()),
 	fIconPoseHeight(0.0f),
 	fDropTarget(NULL),
 	fAlreadySelectedDropTarget(NULL),
@@ -518,7 +519,7 @@ BPoseView::AddColumnList(BObjectList<BColumn>* list)
 		column->SetOffset(nextLeftEdge);
 
 		nextLeftEdge = column->Offset() + column->Width()
-			- kRoomForLine / 2.0f + kTitleColumnExtraMargin;
+			- kRoomForLine / 2.0f + TitleColumnMargin();
 		fColumnList->AddItem(column);
 
 		if (!IsWatchingDateFormatChange()
@@ -1059,12 +1060,22 @@ BPoseView::FontsChanged()
 
 	// Columns are saved at the scale of the font in use: as they were, they would
 	// come back smaller or larger. Rounded either way, so that they don't creep
-	// wider with each change.
+	// wider with each change. The margins between them follow the user
+	// interface scale instead, and the space beyond them is kept, so that they
+	// are placed as in a new window.
 	const float scale = be_plain_font->Size() / fPlainFontSize;
 	fPlainFontSize = be_plain_font->Size();
+	const float oldMargin = fColumnMargin;
+	fColumnMargin = TitleColumnMargin();
+	float offset = StartOffset();
 	for (int32 c = 0; BColumn* column = ColumnAt(c); c++) {
-		column->SetOffset(roundf(column->Offset() * scale));
+		const BColumn* next = ColumnAt(c + 1);
+		const float space = next == NULL ? 0
+			: next->Offset() - column->Offset() - column->Width() - oldMargin;
+
+		column->SetOffset(offset);
 		column->SetWidth(roundf(column->Width() * scale));
+		offset += column->Width() + fColumnMargin + space;
 	}
 
 	for (int32 i = 0; i < fPoseList->CountItems(); i++) {
@@ -2903,7 +2914,7 @@ BPoseView::RemoveColumn(BColumn* columnToRemove, bool runAlert)
 	for (int32 index = columnIndex; index < count; index++) {
 		BColumn* column = ColumnAt(index);
 		column->SetOffset(column->Offset()
-			- (attrWidth + kTitleColumnExtraMargin));
+			- (attrWidth + TitleColumnMargin()));
 	}
 
 	BRect rect(Bounds());
@@ -2955,7 +2966,7 @@ BPoseView::AddColumn(BColumn* newColumn, const BColumn* after)
 	float offset;
 	int32 afterColumnIndex;
 	if (after != NULL) {
-		offset = after->Offset() + after->Width() + kTitleColumnExtraMargin;
+		offset = after->Offset() + after->Width() + TitleColumnMargin();
 		afterColumnIndex = IndexOfColumn(after);
 	} else {
 		offset = StartOffset();
@@ -2994,7 +3005,7 @@ BPoseView::AddColumn(BColumn* newColumn, const BColumn* after)
 		BColumn* column = ColumnAt(index);
 		ASSERT(newColumn != column);
 
-		column->SetOffset(column->Offset() + attrWidth + kTitleColumnExtraMargin);
+		column->SetOffset(column->Offset() + attrWidth + TitleColumnMargin());
 	}
 
 	rect.left = offset;
@@ -9222,7 +9233,7 @@ BPoseView::ListModeExtent() const
 
 	BRect rect;
 	rect.left = rect.top = 0;
-	rect.right = column->Offset() + column->Width() + kTitleColumnRightExtraMargin
+	rect.right = column->Offset() + column->Width() + TitleColumnRightMargin()
 		- kRoomForLine / 2.f;
 	rect.bottom = fListElemHeight * CurrentPoseList()->CountItems();
 
@@ -9879,9 +9890,9 @@ BPoseView::ResizeColumn(BColumn* column, float newSize, float* lastLineDrawPos,
 
 	bool shrinking = newSize < column->Width();
 	columnDrawRect.left = column->Offset();
-	columnDrawRect.right = column->Offset() + kTitleColumnRightExtraMargin
+	columnDrawRect.right = column->Offset() + TitleColumnRightMargin()
 		- kRoomForLine + newSize;
-	sourceRect.left = column->Offset() + kTitleColumnRightExtraMargin
+	sourceRect.left = column->Offset() + TitleColumnRightMargin()
 		- kRoomForLine + column->Width();
 	destRect.left = columnDrawRect.right;
 	destRect.right = destRect.left + sourceRect.Width();
@@ -9896,7 +9907,7 @@ BPoseView::ResizeColumn(BColumn* column, float newSize, float* lastLineDrawPos,
 		column = fColumnList->ItemAt(index);
 		column->SetOffset(offset);
 		BColumn* last = column;
-		offset = last->Offset() + last->Width() + kTitleColumnExtraMargin;
+		offset = last->Offset() + last->Width() + TitleColumnMargin();
 	}
 
 	if (shrinking) {
@@ -9952,7 +9963,7 @@ BPoseView::MoveColumnTo(BColumn* src, BColumn* dest)
 		BColumn* column = fColumnList->ItemAt(index);
 		column->SetOffset(offset);
 		BColumn* last = column;
-		offset = last->Offset() + last->Width() + kTitleColumnExtraMargin
+		offset = last->Offset() + last->Width() + TitleColumnMargin()
 			- kRoomForLine / 2;
 	}
 
