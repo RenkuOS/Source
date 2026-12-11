@@ -13,6 +13,8 @@
 
 #include <algorithm>
 
+#include <math.h>
+
 #include <ControlLook.h>
 #include <LayoutUtils.h>
 #include <MenuField.h>
@@ -22,7 +24,12 @@
 #include <Window.h>
 
 
-static const float kPopUpIndicatorWidth = 13.0f;
+//! The room for the pop-up indicator, at the user interface scale.
+static float
+pop_up_indicator_width()
+{
+	return roundf(13.0f * ui_scale());
+}
 
 
 #if __GNUC__ == 2
@@ -260,6 +267,18 @@ void
 _BMCMenuBar_::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
+		case B_FONTS_UPDATED:
+		{
+			// the side margins follow the scale
+			float top, bottom;
+			GetItemMargins(NULL, &top, NULL, &bottom);
+			float spacing = be_control_look->DefaultLabelSpacing();
+			SetItemMargins(spacing, top, spacing
+				+ (fShowPopUpMarker ? pop_up_indicator_width() : 0), bottom);
+			BMenuBar::MessageReceived(message);
+			break;
+		}
+
 		case 'TICK':
 		{
 			BMenuItem* item = ItemAt(0);
@@ -311,7 +330,7 @@ _BMCMenuBar_::MinSize()
 	BMenuBar::GetPreferredSize(&size.width, &size.height);
 	if (fShowPopUpMarker) {
 		// account for popup indicator + a few pixels margin
-		size.width += kPopUpIndicatorWidth;
+		size.width += pop_up_indicator_width();
 	}
 
 	return BLayoutUtils::ComposeSize(ExplicitMinSize(), size);
@@ -361,5 +380,5 @@ _BMCMenuBar_::_Init()
 	left = right = be_control_look->DefaultLabelSpacing();
 
 	SetItemMargins(left, top,
-		right + (fShowPopUpMarker ? kPopUpIndicatorWidth : 0), bottom);
+		right + (fShowPopUpMarker ? pop_up_indicator_width() : 0), bottom);
 }
