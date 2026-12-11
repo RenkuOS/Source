@@ -22,7 +22,9 @@
 #include <NetworkNotifications.h>
 
 #include "DHCPClient.h"
+#include "DHCPv6Client.h"
 #include "NetServer.h"
+#include "SLAACClient.h"
 
 
 static const uint32 kMsgReadyToRun = 'rdyr';
@@ -37,16 +39,21 @@ static const bigtime_t kMaxAutoJoinTimeout = 300000000LL;
 static const bigtime_t kUserJoinTimeout = 120000000LL;
 
 
-AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device)
+AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device,
+	bool autoIPv4, bool autoIPv6)
 	: BLooper(device),
 	fTarget(target),
 	fDevice(device),
 	fCurrentClient(NULL),
+	fSLAACClient(NULL),
+	fDHCPv6Client(NULL),
 	fLastMediaStatus(0),
 	fJoiningNetwork(false),
 	fConfigured(false),
 	fJoinStarted(0),
-	fJoinTimeout(kMinAutoJoinTimeout)
+	fJoinTimeout(kMinAutoJoinTimeout),
+	fAutoIPv4(autoIPv4),
+	fAutoIPv6(autoIPv6)
 {
 	BMessage ready(kMsgReadyToRun);
 	PostMessage(&ready);
@@ -56,6 +63,8 @@ AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device)
 AutoconfigLooper::~AutoconfigLooper()
 {
 	_RemoveClient();
+	_RemoveSLAAC();
+	_RemoveDHCPv6();
 }
 
 
@@ -67,6 +76,45 @@ AutoconfigLooper::_RemoveClient()
 
 	delete fCurrentClient;
 	fCurrentClient = NULL;
+}
+
+
+void
+AutoconfigLooper::_RemoveSLAAC()
+{
+	if (fSLAACClient == NULL)
+		return;
+
+	delete fSLAACClient;
+	fSLAACClient = NULL;
+}
+
+
+void
+AutoconfigLooper::_RemoveDHCPv6()
+{
+	if (fDHCPv6Client == NULL)
+		return;
+
+	delete fDHCPv6Client;
+	fDHCPv6Client = NULL;
+}
+
+
+void
+AutoconfigLooper::_ConfigureIPv6()
+{
+	if (fSLAACClient == NULL) {
+		fSLAACClient = new SLAACClient(fTarget, fDevice.String());
+		AddHandler(fSLAACClient);
+	}
+	fSLAACClient->Start();
+
+	if (fDHCPv6Client == NULL) {
+		fDHCPv6Client = new DHCPv6Client(fTarget, fDevice.String());
+		AddHandler(fDHCPv6Client);
+	}
+	fDHCPv6Client->Start();
 }
 
 
@@ -150,8 +198,10 @@ AutoconfigLooper::_ReadyToRun()
 
 	BNetworkInterface interface(fDevice.String());
 	if (interface.HasLink()) {
-		_ConfigureIPv4();
-		//_ConfigureIPv6();	// TODO: router advertisement and dhcpv6
+		if (fAutoIPv4)
+			_ConfigureIPv4();
+		if (fAutoIPv6)
+			_ConfigureIPv6();
 
 		// Also make sure we don't spuriously try to configure again from
 		// a link changed notification that might race us.
@@ -194,10 +244,14 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 
 			if ((fLastMediaStatus & IFM_ACTIVE) == 0 && (media & IFM_ACTIVE) != 0) {
 				// Reconfigure the interface when we have a link again
-				_ConfigureIPv4();
-				//_ConfigureIPv6();	// TODO: router advertisement and dhcpv6
+				if (fAutoIPv4)
+					_ConfigureIPv4();
+				if (fAutoIPv6)
+					_ConfigureIPv6();
 			} else if ((media & IFM_ACTIVE) == 0) {
 				_RemoveClient();
+				_RemoveSLAAC();
+				_RemoveDHCPv6();
 				// A link that worked may be re-joined on the next scan; one
 				// that never got an address (the WPA handshake failed) waits
 				// for the timeout of its attempt.
