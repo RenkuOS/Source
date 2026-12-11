@@ -62,6 +62,10 @@ private:
 		BString				fRealText;
 };
 
+
+float	text_view_line_height_at_100(const BTextView* view);
+float	scale_layout_size(float size);
+
 }	// namespace BPrivate
 
 using namespace BPrivate;
