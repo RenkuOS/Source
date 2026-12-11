@@ -604,7 +604,11 @@ HaikuControlLook::DrawStatusBar(BView* view, BRect& rect, const BRect& updateRec
 	if (!ShouldDraw(view, rect, updateRect))
 		return;
 
-	_DrawOuterResessedFrame(view, rect, tint_color(base, 0.6));
+	const int32 edgeWidth = line_width(0);
+	const int32 frameWidth = line_width(1);
+	const rgb_color edgeBase = tint_color(base, 0.6);
+	draw_outer_recessed_frame(view, rect, _EdgeColor(edgeBase, true, 0),
+		_EdgeColor(edgeBase, false, 0), 0, B_ALL_BORDERS, edgeWidth);
 
 	// colors
 	rgb_color dark1BorderColor = tint_color(base, 1.3);
@@ -622,17 +626,18 @@ HaikuControlLook::DrawStatusBar(BView* view, BRect& rect, const BRect& updateRec
 	bool nonfilledSurface = nonfilledRect.Width() > 0;
 
 	if (filledSurface) {
-		_DrawFrame(view, filledRect,
+		draw_frame(view, filledRect,
 			dark1FilledBorderColor, dark1FilledBorderColor,
-			dark2FilledBorderColor, dark2FilledBorderColor);
+			dark2FilledBorderColor, dark2FilledBorderColor, B_ALL_BORDERS,
+			frameWidth);
 
 		_FillGlossyGradient(view, filledRect, barColor, 0.55, 0.68, 0.76, 0.90);
 	}
 
 	if (nonfilledSurface) {
-		_DrawFrame(view, nonfilledRect, dark1BorderColor, dark1BorderColor,
+		draw_frame(view, nonfilledRect, dark1BorderColor, dark1BorderColor,
 			dark2BorderColor, dark2BorderColor,
-			B_TOP_BORDER | B_BOTTOM_BORDER | B_RIGHT_BORDER);
+			B_TOP_BORDER | B_BOTTOM_BORDER | B_RIGHT_BORDER, frameWidth);
 
 		if (nonfilledRect.left < nonfilledRect.right) {
 			// shadow from fill bar, or left border
@@ -640,9 +645,12 @@ HaikuControlLook::DrawStatusBar(BView* view, BRect& rect, const BRect& updateRec
 			if (filledSurface)
 				leftBorder = tint_color(base, 0.50);
 			view->SetHighColor(leftBorder);
-			view->StrokeLine(nonfilledRect.LeftTop(),
-				nonfilledRect.LeftBottom());
-			nonfilledRect.left++;
+			for (int32 i = 0; i < frameWidth
+					&& nonfilledRect.left < nonfilledRect.right; i++) {
+				view->StrokeLine(nonfilledRect.LeftTop(),
+					nonfilledRect.LeftBottom());
+				nonfilledRect.left++;
+			}
 		}
 
 		_FillGradient(view, nonfilledRect, base, 0.25, 0.06);
@@ -880,7 +888,8 @@ HaikuControlLook::DrawScrollBarButton(BView* view, BRect rect,
 	_Outer()->DrawButtonBackground(view, rect, updateRect, buttonColor, flags,
 		BControlLook::B_ALL_BORDERS, orientation);
 
-	rect.InsetBy(-1, -1);
+	// undo the background's bevel inset
+	rect.InsetBy(-line_width(2), -line_width(2));
 	rgb_color textColor = isEnabled ? text : tint_color(text, B_LIGHTEN_1_TINT);
 	_Outer()->DrawArrowShape(view, rect, updateRect, textColor, direction, flags,
 		1);
@@ -943,24 +952,33 @@ HaikuControlLook::DrawScrollBarBackground(BView* view, BRect& rect,
 	rgb_color darkEdge2 = tint_color(base, darkEdge2Tint);
 	rgb_color shadow = tint_color(base, shadowTint);
 
+	const int32 edgeWidth = line_width(0);
+	const int32 shadowWidth = line_width(1);
+
 	if (orientation == B_HORIZONTAL) {
 		// dark vertical line on left edge
 		if (rect.Width() > 0) {
 			view->SetHighColor(darkEdge1);
-			view->StrokeLine(rect.LeftTop(), rect.LeftBottom());
-			rect.left++;
+			for (int32 i = 0; i < edgeWidth && rect.Width() > 0; i++) {
+				view->StrokeLine(rect.LeftTop(), rect.LeftBottom());
+				rect.left++;
+			}
 		}
 		// dark vertical line on right edge
 		if (rect.Width() >= 0) {
 			view->SetHighColor(darkEdge2);
-			view->StrokeLine(rect.RightTop(), rect.RightBottom());
-			rect.right--;
+			for (int32 i = 0; i < edgeWidth && rect.Width() >= 0; i++) {
+				view->StrokeLine(rect.RightTop(), rect.RightBottom());
+				rect.right--;
+			}
 		}
 		// vertical shadow line after left edge
 		if (rect.Width() >= 0) {
 			view->SetHighColor(shadow);
-			view->StrokeLine(rect.LeftTop(), rect.LeftBottom());
-			rect.left++;
+			for (int32 i = 0; i < shadowWidth && rect.Width() >= 0; i++) {
+				view->StrokeLine(rect.LeftTop(), rect.LeftBottom());
+				rect.left++;
+			}
 		}
 		// fill
 		if (rect.Width() >= 0) {
@@ -971,20 +989,26 @@ HaikuControlLook::DrawScrollBarBackground(BView* view, BRect& rect,
 		// dark vertical line on top edge
 		if (rect.Height() > 0) {
 			view->SetHighColor(darkEdge1);
-			view->StrokeLine(rect.LeftTop(), rect.RightTop());
-			rect.top++;
+			for (int32 i = 0; i < edgeWidth && rect.Height() > 0; i++) {
+				view->StrokeLine(rect.LeftTop(), rect.RightTop());
+				rect.top++;
+			}
 		}
 		// dark vertical line on bottom edge
 		if (rect.Height() >= 0) {
 			view->SetHighColor(darkEdge2);
-			view->StrokeLine(rect.LeftBottom(), rect.RightBottom());
-			rect.bottom--;
+			for (int32 i = 0; i < edgeWidth && rect.Height() >= 0; i++) {
+				view->StrokeLine(rect.LeftBottom(), rect.RightBottom());
+				rect.bottom--;
+			}
 		}
 		// horizontal shadow line after top edge
 		if (rect.Height() >= 0) {
 			view->SetHighColor(shadow);
-			view->StrokeLine(rect.LeftTop(), rect.RightTop());
-			rect.top++;
+			for (int32 i = 0; i < shadowWidth && rect.Height() >= 0; i++) {
+				view->StrokeLine(rect.LeftTop(), rect.RightTop());
+				rect.top++;
+			}
 		}
 		// fill
 		if (rect.Height() >= 0) {
@@ -1034,6 +1058,8 @@ HaikuControlLook::DrawScrollBarThumb(BView* view, BRect& rect,
 	view->SetDrawingMode(B_OP_OVER);
 	view->SetHighColor(dark1);
 
+	const int32 unit = pixel_unit();
+
 	// draw scroll thumb
 	if (isEnabled) {
 		// fill the clickable surface of the thumb
@@ -1041,19 +1067,10 @@ HaikuControlLook::DrawScrollBarThumb(BView* view, BRect& rect,
 			B_ALL_BORDERS, orientation);
 	} else {
 		// thumb bevel
-		view->BeginLineArray(4);
-		view->AddLine(BPoint(rect.left, rect.bottom),
-			BPoint(rect.left, rect.top), light);
-		view->AddLine(BPoint(rect.left + 1, rect.top),
-			BPoint(rect.right, rect.top), light);
-		view->AddLine(BPoint(rect.right, rect.top + 1),
-			BPoint(rect.right, rect.bottom), dark2);
-		view->AddLine(BPoint(rect.right - 1, rect.bottom),
-			BPoint(rect.left + 1, rect.bottom), dark2);
-		view->EndLineArray();
+		draw_frame(view, rect, light, light, dark2, dark2, B_ALL_BORDERS,
+			line_width(0));
 
 		// thumb fill
-		rect.InsetBy(1, 1);
 		view->SetHighColor(dark1);
 		view->FillRect(rect);
 	}
@@ -1071,114 +1088,86 @@ HaikuControlLook::DrawScrollBarThumb(BView* view, BRect& rect,
 			// draw dots on the scroll bar thumb
 			float hcenter = rect.left + roundf(rect.Width() / 2);
 			float vmiddle = rect.top + roundf(rect.Height() / 2);
-			BRect knob(hcenter - 1, vmiddle - 1, hcenter, vmiddle);
+			BRect knob(hcenter - unit, vmiddle - unit, hcenter + unit - 1,
+				vmiddle + unit - 1);
 
 			if (orientation == B_HORIZONTAL) {
 				view->SetHighColor(knobDark);
 				view->FillRect(knob);
 				view->SetHighColor(knobLight);
-				view->FillRect(knob.OffsetByCopy(1, 1));
+				view->FillRect(knob.OffsetByCopy(unit, unit));
 
 				float spacer = rect.Height();
 
-				if (rect.left + 3 < hcenter - spacer) {
+				if (rect.left + 3 * unit < hcenter - spacer) {
 					view->SetHighColor(knobDark);
 					view->FillRect(knob.OffsetByCopy(-spacer, 0));
 					view->SetHighColor(knobLight);
-					view->FillRect(knob.OffsetByCopy(-spacer + 1, 1));
+					view->FillRect(knob.OffsetByCopy(-spacer + unit, unit));
 				}
 
-				if (rect.right - 3 > hcenter + spacer) {
+				if (rect.right - 3 * unit > hcenter + spacer) {
 					view->SetHighColor(knobDark);
 					view->FillRect(knob.OffsetByCopy(spacer, 0));
 					view->SetHighColor(knobLight);
-					view->FillRect(knob.OffsetByCopy(spacer + 1, 1));
+					view->FillRect(knob.OffsetByCopy(spacer + unit, unit));
 				}
 			} else {
 				// B_VERTICAL
 				view->SetHighColor(knobDark);
 				view->FillRect(knob);
 				view->SetHighColor(knobLight);
-				view->FillRect(knob.OffsetByCopy(1, 1));
+				view->FillRect(knob.OffsetByCopy(unit, unit));
 
 				float spacer = rect.Width();
 
-				if (rect.top + 3 < vmiddle - spacer) {
+				if (rect.top + 3 * unit < vmiddle - spacer) {
 					view->SetHighColor(knobDark);
 					view->FillRect(knob.OffsetByCopy(0, -spacer));
 					view->SetHighColor(knobLight);
-					view->FillRect(knob.OffsetByCopy(1, -spacer + 1));
+					view->FillRect(knob.OffsetByCopy(unit, -spacer + unit));
 				}
 
-				if (rect.bottom - 3 > vmiddle + spacer) {
+				if (rect.bottom - 3 * unit > vmiddle + spacer) {
 					view->SetHighColor(knobDark);
 					view->FillRect(knob.OffsetByCopy(0, spacer));
 					view->SetHighColor(knobLight);
-					view->FillRect(knob.OffsetByCopy(1, spacer + 1));
+					view->FillRect(knob.OffsetByCopy(unit, spacer + unit));
 				}
 			}
 		} else if (knobStyle == B_KNOB_LINES) {
-			// draw lines on the scroll bar thumb
-			if (orientation == B_HORIZONTAL) {
-				float middle = rect.Width() / 2;
+			// draw lines on the scroll bar thumb, each a pixel at 100%
+			static const int32 kDarkOffsets[] = { -3, 0, 3 };
+			static const int32 kLightOffsets[] = { -2, 1, 4 };
 
-				view->BeginLineArray(6);
-				view->AddLine(
-					BPoint(rect.left + middle - 3, rect.top + 2),
-					BPoint(rect.left + middle - 3, rect.bottom - 2),
-					knobDark);
-				view->AddLine(
-					BPoint(rect.left + middle, rect.top + 2),
-					BPoint(rect.left + middle, rect.bottom - 2),
-					knobDark);
-				view->AddLine(
-					BPoint(rect.left + middle + 3, rect.top + 2),
-					BPoint(rect.left + middle + 3, rect.bottom - 2),
-					knobDark);
-				view->AddLine(
-					BPoint(rect.left + middle - 2, rect.top + 2),
-					BPoint(rect.left + middle - 2, rect.bottom - 2),
-					knobLight);
-				view->AddLine(
-					BPoint(rect.left + middle + 1, rect.top + 2),
-					BPoint(rect.left + middle + 1, rect.bottom - 2),
-					knobLight);
-				view->AddLine(
-					BPoint(rect.left + middle + 4, rect.top + 2),
-					BPoint(rect.left + middle + 4, rect.bottom - 2),
-					knobLight);
-				view->EndLineArray();
-			} else {
-				// B_VERTICAL
-				float middle = rect.Height() / 2;
-
-				view->BeginLineArray(6);
-				view->AddLine(
-					BPoint(rect.left + 2, rect.top + middle - 3),
-					BPoint(rect.right - 2, rect.top + middle - 3),
-					knobDark);
-				view->AddLine(
-					BPoint(rect.left + 2, rect.top + middle),
-					BPoint(rect.right - 2, rect.top + middle),
-					knobDark);
-				view->AddLine(
-					BPoint(rect.left + 2, rect.top + middle + 3),
-					BPoint(rect.right - 2, rect.top + middle + 3),
-					knobDark);
-				view->AddLine(
-					BPoint(rect.left + 2, rect.top + middle - 2),
-					BPoint(rect.right - 2, rect.top + middle - 2),
-					knobLight);
-				view->AddLine(
-					BPoint(rect.left + 2, rect.top + middle + 1),
-					BPoint(rect.right - 2, rect.top + middle + 1),
-					knobLight);
-				view->AddLine(
-					BPoint(rect.left + 2, rect.top + middle + 4),
-					BPoint(rect.right - 2, rect.top + middle + 4),
-					knobLight);
-				view->EndLineArray();
+			view->BeginLineArray(6 * unit);
+			for (int32 i = 0; i < 3; i++) {
+				for (int32 j = 0; j < unit; j++) {
+					if (orientation == B_HORIZONTAL) {
+						float middle = rect.left + rect.Width() / 2;
+						float top = rect.top + 2 * unit;
+						float bottom = rect.bottom - 2 * unit;
+						float dark = middle + kDarkOffsets[i] * unit + j;
+						float light = middle + kLightOffsets[i] * unit + j;
+						view->AddLine(BPoint(dark, top), BPoint(dark, bottom),
+							knobDark);
+						view->AddLine(BPoint(light, top),
+							BPoint(light, bottom), knobLight);
+					} else {
+						// B_VERTICAL
+						float middle = rect.top + rect.Height() / 2;
+						float left = rect.left + 2 * unit;
+						float right = rect.right - 2 * unit;
+						float dark = middle + kDarkOffsets[i] * unit + j;
+						float light = middle + kLightOffsets[i] * unit + j;
+						view->AddLine(BPoint(left, dark), BPoint(right, dark),
+							knobDark);
+						view->AddLine(BPoint(left, light),
+							BPoint(right, light), knobLight);
+					}
+				}
 			}
+			view->EndLineArray();
 		}
 	}
 
@@ -1497,53 +1486,55 @@ HaikuControlLook::DrawSliderBar(BView* view, BRect rect, const BRect& updateRect
 		frameShadowColor = tint_color(fillColor, frameShadowTint);
 	}
 
-	if (orientation == B_HORIZONTAL) {
-		_DrawRoundBarCorner(view, leftCorner, updateRect, edgeLightColor,
-			edgeShadowColor, frameLightColor, frameShadowColor, fillLightColor,
-			fillShadowColor, 1.0, 1.0, 0.0, -1.0, orientation);
+	const int32 edgeWidth = line_width(0);
+	const int32 frameWidth = line_width(1);
 
-		_DrawRoundBarCorner(view, rightCorner, updateRect, edgeLightColor,
-			edgeShadowColor, frameLightColor, frameShadowColor, fillLightColor,
-			fillShadowColor, 0.0, 1.0, -1.0, -1.0, orientation);
-	} else {
-		_DrawRoundBarCorner(view, leftCorner, updateRect, edgeLightColor,
-			edgeShadowColor, frameLightColor, frameShadowColor, fillLightColor,
-			fillShadowColor, 1.0, 1.0, -1.0, 0.0, orientation);
-
-		_DrawRoundBarCorner(view, rightCorner, updateRect, edgeLightColor,
-			edgeShadowColor, frameLightColor, frameShadowColor, fillLightColor,
-			fillShadowColor, 1.0, 0.0, -1.0, -1.0, orientation);
+	if (ShouldDraw(view, leftCorner, updateRect)) {
+		if (orientation == B_HORIZONTAL) {
+			draw_round_bar_corner(view, leftCorner, edgeLightColor,
+				edgeShadowColor, frameLightColor, frameShadowColor,
+				fillLightColor, fillShadowColor, 1.0, 1.0, 0.0, -1.0,
+				orientation, edgeWidth, frameWidth);
+		} else {
+			draw_round_bar_corner(view, leftCorner, edgeLightColor,
+				edgeShadowColor, frameLightColor, frameShadowColor,
+				fillLightColor, fillShadowColor, 1.0, 1.0, -1.0, 0.0,
+				orientation, edgeWidth, frameWidth);
+		}
+	}
+	if (ShouldDraw(view, rightCorner, updateRect)) {
+		if (orientation == B_HORIZONTAL) {
+			draw_round_bar_corner(view, rightCorner, edgeLightColor,
+				edgeShadowColor, frameLightColor, frameShadowColor,
+				fillLightColor, fillShadowColor, 0.0, 1.0, -1.0, -1.0,
+				orientation, edgeWidth, frameWidth);
+		} else {
+			draw_round_bar_corner(view, rightCorner, edgeLightColor,
+				edgeShadowColor, frameLightColor, frameShadowColor,
+				fillLightColor, fillShadowColor, 1.0, 0.0, -1.0, -1.0,
+				orientation, edgeWidth, frameWidth);
+		}
 	}
 
 	view->PopState();
 	if ((flags & B_BLEND_FRAME) != 0)
 		view->SetDrawingMode(B_OP_ALPHA);
 
-	view->BeginLineArray(4);
 	if (orientation == B_HORIZONTAL) {
-		view->AddLine(barRect.LeftTop(), barRect.RightTop(),
-			edgeShadowColor);
-		view->AddLine(barRect.LeftBottom(), barRect.RightBottom(),
-			edgeLightColor);
-		barRect.InsetBy(0, 1);
-		view->AddLine(barRect.LeftTop(), barRect.RightTop(),
-			frameShadowColor);
-		view->AddLine(barRect.LeftBottom(), barRect.RightBottom(),
-			frameLightColor);
-		barRect.InsetBy(0, 1);
+		draw_frame(view, barRect, edgeShadowColor, edgeShadowColor,
+			edgeLightColor, edgeLightColor, B_TOP_BORDER | B_BOTTOM_BORDER,
+			edgeWidth);
+		draw_frame(view, barRect, frameShadowColor, frameShadowColor,
+			frameLightColor, frameLightColor, B_TOP_BORDER | B_BOTTOM_BORDER,
+			frameWidth);
 	} else {
-		view->AddLine(barRect.LeftTop(), barRect.LeftBottom(),
-			edgeShadowColor);
-		view->AddLine(barRect.RightTop(), barRect.RightBottom(),
-			edgeLightColor);
-		barRect.InsetBy(1, 0);
-		view->AddLine(barRect.LeftTop(), barRect.LeftBottom(),
-			frameShadowColor);
-		view->AddLine(barRect.RightTop(), barRect.RightBottom(),
-			frameLightColor);
-		barRect.InsetBy(1, 0);
+		draw_frame(view, barRect, edgeShadowColor, edgeShadowColor,
+			edgeLightColor, edgeLightColor, B_LEFT_BORDER | B_RIGHT_BORDER,
+			edgeWidth);
+		draw_frame(view, barRect, frameShadowColor, frameShadowColor,
+			frameLightColor, frameLightColor, B_LEFT_BORDER | B_RIGHT_BORDER,
+			frameWidth);
 	}
-	view->EndLineArray();
 
 	view->SetDrawingMode(oldMode);
 
@@ -1586,14 +1577,16 @@ HaikuControlLook::DrawSliderThumb(BView* view, BRect& rect, const BRect& updateR
 		frameShadowColor = tint_color(base, frameShadowTint);
 	}
 
+	const int32 unit = pixel_unit();
+
 	BRect originalRect(rect);
-	rect.right--;
-	rect.bottom--;
+	rect.right -= unit;
+	rect.bottom -= unit;
 
 	view->PushState();
 
-	_DrawFrame(view, rect, frameLightColor, frameLightColor,
-		frameShadowColor, frameShadowColor);
+	draw_frame(view, rect, frameLightColor, frameLightColor,
+		frameShadowColor, frameShadowColor, B_ALL_BORDERS, line_width(1));
 
 	flags &= ~B_ACTIVATED;
 	_Outer()->DrawButtonBackground(view, rect, updateRect, base, flags);
@@ -1601,37 +1594,49 @@ HaikuControlLook::DrawSliderThumb(BView* view, BRect& rect, const BRect& updateR
 	// thumb shadow
 	view->SetDrawingMode(B_OP_ALPHA);
 	view->SetHighColor(shadowColor);
-	originalRect.left++;
-	originalRect.top++;
-	view->StrokeLine(originalRect.LeftBottom(), originalRect.RightBottom());
-	originalRect.bottom--;
-	view->StrokeLine(originalRect.RightTop(), originalRect.RightBottom());
+	originalRect.left += unit;
+	originalRect.top += unit;
+	for (int32 i = 0; i < unit; i++) {
+		view->StrokeLine(originalRect.LeftBottom(),
+			originalRect.RightBottom());
+		originalRect.bottom--;
+	}
+	for (int32 i = 0; i < unit; i++) {
+		view->StrokeLine(originalRect.RightTop(), originalRect.RightBottom());
+		originalRect.right--;
+	}
 
-	// thumb edge
+	// thumb edge, a dark and a light line in the middle
 	if (orientation == B_HORIZONTAL) {
 		rect.InsetBy(0, floorf(rect.Height() / 4));
-		rect.left = floorf((rect.left + rect.right) / 2);
-		rect.right = rect.left + 1;
+		rect.left = floorf((rect.left + rect.right + 1 - unit) / 2);
 		shadowColor = tint_color(base, B_DARKEN_2_TINT);
 		shadowColor.alpha = 128;
-		view->SetHighColor(shadowColor);
-		view->StrokeLine(rect.LeftTop(), rect.LeftBottom());
 		rgb_color lightColor = tint_color(base, B_LIGHTEN_2_TINT);
 		lightColor.alpha = 128;
-		view->SetHighColor(lightColor);
-		view->StrokeLine(rect.RightTop(), rect.RightBottom());
+		for (int32 i = 0; i < unit; i++) {
+			view->SetHighColor(shadowColor);
+			view->StrokeLine(BPoint(rect.left + i, rect.top),
+				BPoint(rect.left + i, rect.bottom));
+			view->SetHighColor(lightColor);
+			view->StrokeLine(BPoint(rect.left + unit + i, rect.top),
+				BPoint(rect.left + unit + i, rect.bottom));
+		}
 	} else {
 		rect.InsetBy(floorf(rect.Width() / 4), 0);
-		rect.top = floorf((rect.top + rect.bottom) / 2);
-		rect.bottom = rect.top + 1;
+		rect.top = floorf((rect.top + rect.bottom + 1 - unit) / 2);
 		shadowColor = tint_color(base, B_DARKEN_2_TINT);
 		shadowColor.alpha = 128;
-		view->SetHighColor(shadowColor);
-		view->StrokeLine(rect.LeftTop(), rect.RightTop());
 		rgb_color lightColor = tint_color(base, B_LIGHTEN_2_TINT);
 		lightColor.alpha = 128;
-		view->SetHighColor(lightColor);
-		view->StrokeLine(rect.LeftBottom(), rect.RightBottom());
+		for (int32 i = 0; i < unit; i++) {
+			view->SetHighColor(shadowColor);
+			view->StrokeLine(BPoint(rect.left, rect.top + i),
+				BPoint(rect.right, rect.top + i));
+			view->SetHighColor(lightColor);
+			view->StrokeLine(BPoint(rect.left, rect.top + unit + i),
+				BPoint(rect.right, rect.top + unit + i));
+		}
 	}
 
 	view->PopState();
@@ -1700,36 +1705,46 @@ HaikuControlLook::DrawSliderTriangle(BView* view, BRect& rect,
 		frameShadowColor = tint_color(base, frameShadowTint);
 	}
 
+	const float unit = pixel_unit();
+
 	// make room for the shadow
-	rect.right--;
-	rect.bottom--;
+	rect.right -= unit;
+	rect.bottom -= unit;
 
 	view->PushState();
 
 	uint32 viewFlags = view->Flags();
 	view->SetFlags(viewFlags | B_SUBPIXEL_PRECISE);
 	view->SetLineMode(B_ROUND_CAP, B_ROUND_JOIN);
+	if (unit > 1)
+		view->SetPenSize(unit);
 
 	float centerh = (rect.left + rect.right) / 2;
 	float centerv = (rect.top + rect.bottom) / 2;
 
+	// the middle of the outermost line on each side, a pixel wide at 100%
+	const float left = rect.left + unit / 2;
+	const float top = rect.top + unit / 2;
+	const float right = rect.right + 1 - unit / 2;
+	const float bottom = rect.bottom + 1 - unit / 2;
+
 	BShape shape;
 	if (orientation == B_HORIZONTAL) {
-		shape.MoveTo(BPoint(rect.left + 0.5, rect.bottom + 0.5));
-		shape.LineTo(BPoint(rect.right + 0.5, rect.bottom + 0.5));
-		shape.LineTo(BPoint(rect.right + 0.5, rect.bottom - 1 + 0.5));
-		shape.LineTo(BPoint(centerh + 0.5, rect.top + 0.5));
-		shape.LineTo(BPoint(rect.left + 0.5, rect.bottom - 1 + 0.5));
+		shape.MoveTo(BPoint(left, bottom));
+		shape.LineTo(BPoint(right, bottom));
+		shape.LineTo(BPoint(right, bottom - unit));
+		shape.LineTo(BPoint(centerh + 0.5, top));
+		shape.LineTo(BPoint(left, bottom - unit));
 	} else {
-		shape.MoveTo(BPoint(rect.right + 0.5, rect.top + 0.5));
-		shape.LineTo(BPoint(rect.right + 0.5, rect.bottom + 0.5));
-		shape.LineTo(BPoint(rect.right - 1 + 0.5, rect.bottom + 0.5));
-		shape.LineTo(BPoint(rect.left + 0.5, centerv + 0.5));
-		shape.LineTo(BPoint(rect.right - 1 + 0.5, rect.top + 0.5));
+		shape.MoveTo(BPoint(right, top));
+		shape.LineTo(BPoint(right, bottom));
+		shape.LineTo(BPoint(right - unit, bottom));
+		shape.LineTo(BPoint(left, centerv + 0.5));
+		shape.LineTo(BPoint(right - unit, top));
 	}
 	shape.Close();
 
-	view->MovePenTo(BPoint(1, 1));
+	view->MovePenTo(BPoint(unit, unit));
 
 	view->SetDrawingMode(B_OP_ALPHA);
 	view->SetHighColor(shadowColor);
@@ -1741,7 +1756,7 @@ HaikuControlLook::DrawSliderTriangle(BView* view, BRect& rect,
 	view->SetHighColor(frameLightColor);
 	view->StrokeShape(&shape);
 
-	rect.InsetBy(1, 1);
+	rect.InsetBy(unit, unit);
 	shape.Clear();
 	if (orientation == B_HORIZONTAL) {
 		shape.MoveTo(BPoint(rect.left, rect.bottom + 1));
@@ -1791,67 +1806,71 @@ HaikuControlLook::DrawSliderHashMarks(BView* view, BRect& rect,
 	int32 hashMarkCount = std::max(count, (int32)2);
 		// draw at least two hashmarks at min/max if
 		// fHashMarks != B_HASH_MARKS_NONE
+
+	// each mark is a dark and a light line, a pixel wide and 5 pixels long
+	// at 100%
+	const int32 unit = pixel_unit();
+	const float length = 5 * unit - 1;
+
 	float factor;
 	float startPos;
 	if (orientation == B_HORIZONTAL) {
-		factor = (rect.Width() - 2) / (hashMarkCount - 1);
-		startPos = rect.left + 1;
+		factor = (rect.Width() + 1 - 3 * unit) / (hashMarkCount - 1);
+		startPos = rect.left + unit;
 	} else {
-		factor = (rect.Height() - 2) / (hashMarkCount - 1);
-		startPos = rect.top + 1;
+		factor = (rect.Height() + 1 - 3 * unit) / (hashMarkCount - 1);
+		startPos = rect.top + unit;
 	}
 
 	if (location & B_HASH_MARKS_TOP) {
-		view->BeginLineArray(hashMarkCount * 2);
+		view->BeginLineArray(hashMarkCount * 2 * unit);
 
-		if (orientation == B_HORIZONTAL) {
-			float pos = startPos;
-			for (int32 i = 0; i < hashMarkCount; i++) {
-				view->AddLine(BPoint(pos, rect.top),
-							  BPoint(pos, rect.top + 4), darkColor);
-				view->AddLine(BPoint(pos + 1, rect.top),
-							  BPoint(pos + 1, rect.top + 4), lightColor);
-
-				pos += factor;
+		float pos = startPos;
+		for (int32 i = 0; i < hashMarkCount; i++) {
+			for (int32 j = 0; j < unit; j++) {
+				float dark = pos + j;
+				float light = pos + unit + j;
+				if (orientation == B_HORIZONTAL) {
+					view->AddLine(BPoint(dark, rect.top),
+						BPoint(dark, rect.top + length), darkColor);
+					view->AddLine(BPoint(light, rect.top),
+						BPoint(light, rect.top + length), lightColor);
+				} else {
+					view->AddLine(BPoint(rect.left, dark),
+						BPoint(rect.left + length, dark), darkColor);
+					view->AddLine(BPoint(rect.left, light),
+						BPoint(rect.left + length, light), lightColor);
+				}
 			}
-		} else {
-			float pos = startPos;
-			for (int32 i = 0; i < hashMarkCount; i++) {
-				view->AddLine(BPoint(rect.left, pos),
-							  BPoint(rect.left + 4, pos), darkColor);
-				view->AddLine(BPoint(rect.left, pos + 1),
-							  BPoint(rect.left + 4, pos + 1), lightColor);
 
-				pos += factor;
-			}
+			pos += factor;
 		}
 
 		view->EndLineArray();
 	}
 
 	if ((location & B_HASH_MARKS_BOTTOM) != 0) {
-		view->BeginLineArray(hashMarkCount * 2);
+		view->BeginLineArray(hashMarkCount * 2 * unit);
 
-		if (orientation == B_HORIZONTAL) {
-			float pos = startPos;
-			for (int32 i = 0; i < hashMarkCount; i++) {
-				view->AddLine(BPoint(pos, rect.bottom - 4),
-							  BPoint(pos, rect.bottom), darkColor);
-				view->AddLine(BPoint(pos + 1, rect.bottom - 4),
-							  BPoint(pos + 1, rect.bottom), lightColor);
-
-				pos += factor;
+		float pos = startPos;
+		for (int32 i = 0; i < hashMarkCount; i++) {
+			for (int32 j = 0; j < unit; j++) {
+				float dark = pos + j;
+				float light = pos + unit + j;
+				if (orientation == B_HORIZONTAL) {
+					view->AddLine(BPoint(dark, rect.bottom - length),
+						BPoint(dark, rect.bottom), darkColor);
+					view->AddLine(BPoint(light, rect.bottom - length),
+						BPoint(light, rect.bottom), lightColor);
+				} else {
+					view->AddLine(BPoint(rect.right - length, dark),
+						BPoint(rect.right, dark), darkColor);
+					view->AddLine(BPoint(rect.right - length, light),
+						BPoint(rect.right, light), lightColor);
+				}
 			}
-		} else {
-			float pos = startPos;
-			for (int32 i = 0; i < hashMarkCount; i++) {
-				view->AddLine(BPoint(rect.right - 4, pos),
-							  BPoint(rect.right, pos), darkColor);
-				view->AddLine(BPoint(rect.right - 4, pos + 1),
-							  BPoint(rect.right, pos + 1), lightColor);
 
-				pos += factor;
-			}
+			pos += factor;
 		}
 
 		view->EndLineArray();
@@ -1876,7 +1895,7 @@ HaikuControlLook::DrawTabFrame(BView* view, BRect& rect,
 		// DrawInactiveTab draws 2px border
 		// draw tab frame wider to align B_PLAIN_BORDER with it
 		if (borderStyle == B_PLAIN_BORDER)
-			rect.InsetBy(-1, 0);
+			rect.InsetBy(-line_width(0), 0);
 	} else if (side == BTabView::kLeftSide || side == BTabView::kRightSide) {
 		// draw an inactive tab frame behind all tabs
 		borders = B_LEFT_BORDER | B_RIGHT_BORDER;
@@ -1886,7 +1905,7 @@ HaikuControlLook::DrawTabFrame(BView* view, BRect& rect,
 		// DrawInactiveTab draws 2px border
 		// draw tab frame wider to align B_PLAIN_BORDER with it
 		if (borderStyle == B_PLAIN_BORDER)
-			rect.InsetBy(0, -1);
+			rect.InsetBy(0, -line_width(0));
 	}
 
 	_Outer()->DrawInactiveTab(view, rect, rect, base, 0, borders, side);
@@ -1919,9 +1938,13 @@ HaikuControlLook::DrawActiveTab(BView* view, BRect& rect,
 	rgb_color frameLightColor;
 	rgb_color bevelShadowColor;
 	rgb_color bevelLightColor;
+	const int32 edgeWidth = line_width(0);
+	const int32 frameWidth = line_width(1);
+	const int32 bevelWidth = line_width(2);
+	const float inset = scaled(3);
 	BGradientLinear fillGradient;
-	fillGradient.SetStart(rect.LeftTop() + BPoint(3, 3));
-	fillGradient.SetEnd(rect.LeftBottom() + BPoint(3, -3));
+	fillGradient.SetStart(rect.LeftTop() + BPoint(inset, inset));
+	fillGradient.SetEnd(rect.LeftBottom() + BPoint(inset, -inset));
 
 	if ((flags & B_DISABLED) != 0) {
 		edgeLightColor = base;
@@ -1943,7 +1966,7 @@ HaikuControlLook::DrawActiveTab(BView* view, BRect& rect,
 		fillGradient.AddColor(tint_color(base, 1.03), 255);
 	}
 
-	static const float kRoundCornerRadius = 4.0f;
+	const float kRoundCornerRadius = scaled(4.0f);
 
 	// left top corner dimensions
 	BRect leftTopCorner(rect);
@@ -1974,56 +1997,72 @@ HaikuControlLook::DrawActiveTab(BView* view, BRect& rect,
 			roundCorner[1] = rightTopCorner;
 
 			// draw the left top corner
-			_DrawRoundCornerLeftTop(view, leftTopCorner, updateRect, base,
-				edgeShadowColor, frameLightColor, bevelLightColor,
-				fillGradient);
+			draw_round_corner_frame_left_top(view, leftTopCorner, updateRect,
+				base, edgeShadowColor, frameLightColor, edgeWidth, frameWidth);
+			draw_round_corner_background_left_top(view, leftTopCorner,
+				updateRect, bevelLightColor, fillGradient, bevelWidth);
 			// draw the right top corner
-			_DrawRoundCornerRightTop(view, rightTopCorner, updateRect, base,
-				edgeShadowColor, edgeLightColor, frameLightColor,
-				frameShadowColor, bevelLightColor, bevelShadowColor,
-				fillGradient);
+			draw_round_corner_frame_right_top(view, rightTopCorner,
+				updateRect, base, edgeShadowColor, edgeLightColor,
+				frameLightColor, frameShadowColor, edgeWidth, frameWidth);
+			draw_round_corner_background_right_top(view, rightTopCorner,
+				updateRect, bevelLightColor, bevelShadowColor, fillGradient,
+				bevelWidth);
 			break;
 		case B_BOTTOM_BORDER:
 			roundCorner[0] = leftBottomCorner;
 			roundCorner[1] = rightBottomCorner;
 
 			// draw the left bottom corner
-			_DrawRoundCornerLeftBottom(view, leftBottomCorner, updateRect, base,
-				edgeShadowColor, edgeLightColor, frameLightColor,
-				frameShadowColor, bevelLightColor, bevelShadowColor,
-				fillGradient);
+			draw_round_corner_frame_left_bottom(view, leftBottomCorner,
+				updateRect, base, edgeShadowColor, edgeLightColor,
+				frameLightColor, frameShadowColor, edgeWidth, frameWidth);
+			draw_round_corner_background_left_bottom(view, leftBottomCorner,
+				updateRect, bevelLightColor, bevelShadowColor, fillGradient,
+				bevelWidth);
 			// draw the right bottom corner
-			_DrawRoundCornerRightBottom(view, rightBottomCorner, updateRect,
-				base, edgeLightColor, frameShadowColor, bevelShadowColor,
-				fillGradient);
+			draw_round_corner_frame_right_bottom(view, rightBottomCorner,
+				updateRect, base, edgeLightColor, frameShadowColor, edgeWidth,
+				frameWidth);
+			draw_round_corner_background_right_bottom(view,
+				rightBottomCorner, updateRect, bevelShadowColor, fillGradient,
+				bevelWidth);
 			break;
 		case B_LEFT_BORDER:
 			roundCorner[0] = leftTopCorner;
 			roundCorner[1] = leftBottomCorner;
 
 			// draw the left top corner
-			_DrawRoundCornerLeftTop(view, leftTopCorner, updateRect, base,
-				edgeShadowColor, frameLightColor, bevelLightColor,
-				fillGradient);
+			draw_round_corner_frame_left_top(view, leftTopCorner, updateRect,
+				base, edgeShadowColor, frameLightColor, edgeWidth, frameWidth);
+			draw_round_corner_background_left_top(view, leftTopCorner,
+				updateRect, bevelLightColor, fillGradient, bevelWidth);
 			// draw the left bottom corner
-			_DrawRoundCornerLeftBottom(view, leftBottomCorner, updateRect, base,
-				edgeShadowColor, edgeLightColor, frameLightColor,
-				frameShadowColor, bevelLightColor, bevelShadowColor,
-				fillGradient);
+			draw_round_corner_frame_left_bottom(view, leftBottomCorner,
+				updateRect, base, edgeShadowColor, edgeLightColor,
+				frameLightColor, frameShadowColor, edgeWidth, frameWidth);
+			draw_round_corner_background_left_bottom(view, leftBottomCorner,
+				updateRect, bevelLightColor, bevelShadowColor, fillGradient,
+				bevelWidth);
 			break;
 		case B_RIGHT_BORDER:
 			roundCorner[0] = rightTopCorner;
 			roundCorner[1] = rightBottomCorner;
 
 			// draw the right top corner
-			_DrawRoundCornerRightTop(view, rightTopCorner, updateRect, base,
-				edgeShadowColor, edgeLightColor, frameLightColor,
-				frameShadowColor, bevelLightColor, bevelShadowColor,
-				fillGradient);
+			draw_round_corner_frame_right_top(view, rightTopCorner,
+				updateRect, base, edgeShadowColor, edgeLightColor,
+				frameLightColor, frameShadowColor, edgeWidth, frameWidth);
+			draw_round_corner_background_right_top(view, rightTopCorner,
+				updateRect, bevelLightColor, bevelShadowColor, fillGradient,
+				bevelWidth);
 			// draw the right bottom corner
-			_DrawRoundCornerRightBottom(view, rightBottomCorner, updateRect,
-				base, edgeLightColor, frameShadowColor, bevelShadowColor,
-				fillGradient);
+			draw_round_corner_frame_right_bottom(view, rightBottomCorner,
+				updateRect, base, edgeLightColor, frameShadowColor, edgeWidth,
+				frameWidth);
+			draw_round_corner_background_right_bottom(view,
+				rightBottomCorner, updateRect, bevelShadowColor, fillGradient,
+				bevelWidth);
 			break;
 	}
 
@@ -2048,25 +2087,25 @@ HaikuControlLook::DrawActiveTab(BView* view, BRect& rect,
 	}
 
 	// draw the rest of frame and fill
-	_DrawFrame(view, rect, edgeShadowColor, edgeShadowColor, edgeLightColor,
-		edgeLightColor, borders);
+	draw_frame(view, rect, edgeShadowColor, edgeShadowColor, edgeLightColor,
+		edgeLightColor, borders, edgeWidth);
 	if (side == B_TOP_BORDER || side == B_BOTTOM_BORDER) {
 		if ((borders & B_LEFT_BORDER) == 0)
-			rect.left++;
+			rect.left += edgeWidth;
 		if ((borders & B_RIGHT_BORDER) == 0)
-			rect.right--;
+			rect.right -= edgeWidth;
 	} else if (side == B_LEFT_BORDER || side == B_RIGHT_BORDER) {
 		if ((borders & B_TOP_BORDER) == 0)
-			rect.top++;
+			rect.top += edgeWidth;
 		if ((borders & B_BOTTOM_BORDER) == 0)
-			rect.bottom--;
+			rect.bottom -= edgeWidth;
 	}
 
-	_DrawFrame(view, rect, frameLightColor, frameLightColor, frameShadowColor,
-		frameShadowColor, bordersToDraw);
+	draw_frame(view, rect, frameLightColor, frameLightColor, frameShadowColor,
+		frameShadowColor, bordersToDraw, frameWidth);
 
-	_DrawFrame(view, rect, bevelLightColor, bevelLightColor, bevelShadowColor,
-		bevelShadowColor);
+	draw_frame(view, rect, bevelLightColor, bevelLightColor, bevelShadowColor,
+		bevelShadowColor, B_ALL_BORDERS, bevelWidth);
 
 	view->FillRect(rect, fillGradient);
 
@@ -2089,9 +2128,13 @@ HaikuControlLook::DrawInactiveTab(BView* view, BRect& rect,
 	rgb_color frameLightColor;
 	rgb_color bevelShadowColor;
 	rgb_color bevelLightColor;
+	const int32 edgeWidth = line_width(0);
+	const int32 frameWidth = line_width(1);
+	const int32 bevelWidth = line_width(2);
+	const float inset = scaled(3);
 	BGradientLinear fillGradient;
-	fillGradient.SetStart(rect.LeftTop() + BPoint(3, 3));
-	fillGradient.SetEnd(rect.LeftBottom() + BPoint(3, -3));
+	fillGradient.SetStart(rect.LeftTop() + BPoint(inset, inset));
+	fillGradient.SetEnd(rect.LeftBottom() + BPoint(inset, -inset));
 
 	if ((flags & B_DISABLED) != 0) {
 		edgeLightColor = base;
@@ -2128,25 +2171,25 @@ HaikuControlLook::DrawInactiveTab(BView* view, BRect& rect,
 	switch (side) {
 		default:
 		case BTabView::kTopSide:
-			rect.top += 4;
+			rect.top += scaled(4);
 			background.bottom = rect.top;
 			isVertical = false;
 			break;
 
 		case BTabView::kBottomSide:
-			rect.bottom -= 4;
+			rect.bottom -= scaled(4);
 			background.top = rect.bottom;
 			isVertical = false;
 			break;
 
 		case BTabView::kLeftSide:
-			rect.left += 4;
+			rect.left += scaled(4);
 			background.right = rect.left;
 			isVertical = true;
 			break;
 
 		case BTabView::kRightSide:
-			rect.right -= 4;
+			rect.right -= scaled(4);
 			background.left = rect.right;
 			isVertical = true;
 			break;
@@ -2159,27 +2202,29 @@ HaikuControlLook::DrawInactiveTab(BView* view, BRect& rect,
 	// frame and fill
 	// Note that _DrawFrame also insets the rect, so each of the calls here
 	// operate on a smaller rect than the previous ones
-	_DrawFrame(view, rect, edgeShadowColor, edgeShadowColor, edgeLightColor,
-		edgeLightColor, borders);
+	draw_frame(view, rect, edgeShadowColor, edgeShadowColor, edgeLightColor,
+		edgeLightColor, borders, edgeWidth);
 
-	_DrawFrame(view, rect, frameLightColor, frameLightColor, frameShadowColor,
-		frameShadowColor, borders);
+	draw_frame(view, rect, frameLightColor, frameLightColor, frameShadowColor,
+		frameShadowColor, borders, frameWidth);
 
 	if (rect.IsValid()) {
 		if (isVertical) {
-			_DrawFrame(view, rect, bevelShadowColor, bevelShadowColor,
-				bevelLightColor, bevelLightColor, B_TOP_BORDER & ~borders);
+			draw_frame(view, rect, bevelShadowColor, bevelShadowColor,
+				bevelLightColor, bevelLightColor, B_TOP_BORDER & ~borders,
+				bevelWidth);
 		} else {
-			_DrawFrame(view, rect, bevelShadowColor, bevelShadowColor,
-				bevelLightColor, bevelLightColor, B_LEFT_BORDER & ~borders);
+			draw_frame(view, rect, bevelShadowColor, bevelShadowColor,
+				bevelLightColor, bevelLightColor, B_LEFT_BORDER & ~borders,
+				bevelWidth);
 		}
 	} else {
 		if (isVertical) {
 			if ((B_LEFT_BORDER & ~borders) != 0)
-				rect.left++;
+				rect.left += bevelWidth;
 		} else {
 			if ((B_TOP_BORDER & ~borders) != 0)
-				rect.top++;
+				rect.top += bevelWidth;
 		}
 	}
 
