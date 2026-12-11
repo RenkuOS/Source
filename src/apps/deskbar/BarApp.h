@@ -167,7 +167,7 @@ private:
 			void					RemoveTeam(team_id);
 
 			void					InitSettings();
-			void					_InitMetrics();
+			float					_InitMetrics();
 			void					SaveSettings();
 
 			void					ShowPreferencesWindow();
