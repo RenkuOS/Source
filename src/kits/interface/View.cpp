@@ -5743,6 +5743,11 @@ BView::MinSize()
 	// TODO: make sure this works correctly when some methods are overridden
 	float width, height;
 	GetPreferredSize(&width, &height);
+	if (fLayoutData->fLayout == NULL) {
+		// The sizes are up to date now: a change from now on has to reach the
+		// parent's layout, even if this view isn't laid out, while hidden.
+		fLayoutData->fMinMaxValid = true;
+	}
 
 	return BLayoutUtils::ComposeSize(fLayoutData->fMinSize,
 		(fLayoutData->fLayout ? fLayoutData->fLayout->MinSize()
@@ -5765,6 +5770,8 @@ BView::PreferredSize()
 	// TODO: make sure this works correctly when some methods are overridden
 	float width, height;
 	GetPreferredSize(&width, &height);
+	if (fLayoutData->fLayout == NULL)
+		fLayoutData->fMinMaxValid = true;
 
 	return BLayoutUtils::ComposeSize(fLayoutData->fPreferredSize,
 		(fLayoutData->fLayout ? fLayoutData->fLayout->PreferredSize()
