@@ -2,6 +2,9 @@ SubDir HAIKU_TOP src tests kits net ;
 
 SimpleTest link_echo : link_echo.cpp : $(TARGET_NETWORK_LIBS) bnetapi be ;
 
+SimpleTest NetworkAddressResolverCacheTest : NetworkAddressResolverCacheTest.cpp
+	: $(TARGET_NETWORK_LIBS) bnetapi be [ TargetLibstdc++ ] ;
+
 SimpleTest NetAddressTest : NetAddressTest.cpp
 	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) ;
 
