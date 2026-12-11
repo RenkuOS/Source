@@ -160,6 +160,16 @@ Volume::Mount(const char* parameterString)
 	if (fRootNode == NULL)
 		RETURN_ERROR(B_NO_MEMORY);
 
+	vnode* rootSourceVnode;
+	error = vfs_get_vnode(fSourceFSVolume->id, fRootNode->ID(), true,
+		&rootSourceVnode);
+	if (error != B_OK) {
+		delete fRootNode;
+		fRootNode = NULL;
+		return error;
+	}
+	fRootNode->SetSourceVnode(rootSourceVnode);
+
 	_InitVnodeOpsFrom(sourceFSNode);
 
 	// publish the root node
