@@ -96,6 +96,7 @@ public:
 			void			SaveSettings();
 
 			void			UpdatePlacement();
+			void			UpdateTabHeight();
 			void			ChangeState(bool vertical, bool left, bool top, int32 state,
 								bool aSync = false);
 

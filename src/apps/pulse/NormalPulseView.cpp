@@ -45,14 +45,14 @@ NormalPulseView::NormalPulseView(BRect rect)
 
 	DetermineVendorAndProcessor();
 	BFont font(be_plain_font);
-	font.SetSize(8);
+	font.SetSize(8 * ui_scale());
 	SetFont(&font);
 
-	float width = std::max(StringWidth(fProcessor), 48.0f);
-	fChipRect = BRect(10, (rect.Height() - width - 15) / 2, 25 + width,
-		(rect.Height() + width + 15) / 2);
-	float progressLeft = fChipRect.right + 29;
-	float cpuLeft = fChipRect.right + 5;
+	float width = std::max(StringWidth(fProcessor), Scaled(48));
+	fChipRect = BRect(Scaled(10), (rect.Height() - width - Scaled(15)) / 2,
+		Scaled(25) + width, (rect.Height() + width + Scaled(15)) / 2);
+	float progressLeft = fChipRect.right + Scaled(29);
+	float cpuLeft = fChipRect.right + Scaled(5);
 
 	// Allocate progress bars and button pointers
 	system_info systemInfo;
@@ -63,16 +63,18 @@ NormalPulseView::NormalPulseView(BRect rect)
 
 	// Set up the CPU activity bars and buttons
 	for (int x = 0; x < fCpuCount; x++) {
-		BRect r(progressLeft, PROGRESS_MTOP + ITEM_OFFSET * x,
-			progressLeft + ProgressBar::PROGRESS_WIDTH,
-			PROGRESS_MTOP + ITEM_OFFSET * x + ProgressBar::PROGRESS_HEIGHT);
+		BRect r(progressLeft, Scaled(PROGRESS_MTOP + ITEM_OFFSET * x),
+			progressLeft + ProgressBar::ScaledWidth(),
+			Scaled(PROGRESS_MTOP + ITEM_OFFSET * x
+				+ ProgressBar::PROGRESS_HEIGHT));
 		char* str2 = (char *)B_TRANSLATE("CPU progress bar");
 		fProgressBars[x] = new ProgressBar(r, str2);
 		AddChild(fProgressBars[x]);
 
-		r.Set(cpuLeft, CPUBUTTON_MTOP + ITEM_OFFSET * x,
-			cpuLeft + CPUBUTTON_WIDTH + 7,
-			CPUBUTTON_MTOP + ITEM_OFFSET * x + CPUBUTTON_HEIGHT + 7);
+		r.Set(cpuLeft, Scaled(CPUBUTTON_MTOP + ITEM_OFFSET * x),
+			cpuLeft + Scaled(CPUBUTTON_WIDTH) + DraggerSize(),
+			Scaled(CPUBUTTON_MTOP + ITEM_OFFSET * x + CPUBUTTON_HEIGHT)
+				+ DraggerSize());
 		char temp[4];
 		snprintf(temp, sizeof(temp), "%hhd", int8(x + 1));
 		fCpuButtons[x] = new CPUButton(r, B_TRANSLATE_SYSTEM_NAME("Pulse"), temp, NULL);
@@ -80,11 +82,12 @@ NormalPulseView::NormalPulseView(BRect rect)
 	}
 
 	if (fCpuCount == 1) {
-		fProgressBars[0]->MoveBy(-3, 12);
+		fProgressBars[0]->MoveBy(Scaled(-3), Scaled(12));
 		fCpuButtons[0]->Hide();
 	}
 
-	ResizeTo(progressLeft + ProgressBar::PROGRESS_WIDTH + 10, rect.Height());
+	ResizeTo(progressLeft + ProgressBar::ScaledWidth() + Scaled(10),
+		rect.Height());
 }
 
 
@@ -166,7 +169,8 @@ NormalPulseView::DetermineVendorAndProcessor()
 	delete[] topology;
 
 	if (logo != NULL) {
-		fBrandLogo = new BBitmap(BRect(0, 0, 47, 47), B_RGBA32);
+		fBrandLogo = new BBitmap(BRect(0, 0, Scaled(48) - 1, Scaled(48) - 1),
+			B_RGBA32);
 		if (BIconUtils::GetVectorIcon(logo, logoSize, fBrandLogo) != B_OK) {
 			delete fBrandLogo;
 			fBrandLogo = NULL;
@@ -257,18 +261,19 @@ NormalPulseView::Draw(BRect rect)
 	DrawChip(fChipRect);
 
 	if (fBrandLogo != NULL) {
-		DrawBitmap(fBrandLogo, BPoint(
-			9 + (fChipRect.Width() - fBrandLogo->Bounds().Width()) / 2,
-			fChipRect.top + 6));
+		DrawBitmap(fBrandLogo, BPoint(fChipRect.left - 1
+				+ (fChipRect.Width() - fBrandLogo->Bounds().Width()) / 2,
+			fChipRect.top + Scaled(6)));
 	} else {
 		// no logo for this vendor: its name in the logo's place, as large as
 		// fits, centered in the same 48 x 48 square
 		BFont font(be_bold_font);
-		font.SetSize(18);
+		const float size = 18 * ui_scale();
+		font.SetSize(size);
 		float width = font.StringWidth(fVendor);
-		float maxWidth = fChipRect.Width() - 16;
+		float maxWidth = fChipRect.Width() - Scaled(16);
 		if (width > maxWidth) {
-			font.SetSize(std::max(8.0f, 18 * maxWidth / width));
+			font.SetSize(std::max(8 * ui_scale(), size * maxWidth / width));
 			width = font.StringWidth(fVendor);
 		}
 		font_height fontHeight;
@@ -277,8 +282,8 @@ NormalPulseView::Draw(BRect rect)
 		PushState();
 		SetFont(&font);
 		SetHighColor(240, 240, 240);
-		MovePenTo(10 + (fChipRect.Width() - width) / 2,
-			fChipRect.top + 6 + (48 + fontHeight.ascent) / 2);
+		MovePenTo(fChipRect.left + (fChipRect.Width() - width) / 2,
+			fChipRect.top + Scaled(6) + (Scaled(48) + fontHeight.ascent) / 2);
 		DrawString(fVendor);
 		PopState();
 	}
@@ -287,7 +292,8 @@ NormalPulseView::Draw(BRect rect)
 	SetHighColor(240, 240, 240);
 
 	float width = StringWidth(fProcessor);
-	MovePenTo(10 + (fChipRect.Width() - width) / 2, fChipRect.top + 53);
+	MovePenTo(fChipRect.left + (fChipRect.Width() - width) / 2,
+		fChipRect.top + Scaled(53));
 	DrawString(fProcessor);
 
 	char buffer[64];
@@ -300,7 +306,8 @@ NormalPulseView::Draw(BRect rect)
 	// We can't assume anymore that a CPU clock speed is always static.
 	// Let's compute the best font size for the CPU speed string each time...
 	width = StringWidth(buffer);
-	MovePenTo(10 + (fChipRect.Width() - width) / 2, fChipRect.top + 62);
+	MovePenTo(fChipRect.left + (fChipRect.Width() - width) / 2,
+		fChipRect.top + Scaled(62));
 	DrawString(buffer);
 
 	PopState();

@@ -15,6 +15,7 @@
 
 #include <algorithm>
 
+#include <math.h>
 #include <string.h>
 
 #include <Catalog.h>
@@ -23,7 +24,9 @@
 #include <LayoutBuilder.h>
 #include <Locale.h>
 #include <MessageRunner.h>
+#include <Slider.h>
 #include <SpaceLayoutItem.h>
+#include <String.h>
 
 #include "AppearanceWindow.h"
 #include "FontSelectionView.h"
@@ -33,6 +36,12 @@
 
 
 static const uint32 kMsgCheckFonts = 'chkf';
+static const uint32 kMsgSetScale = 'scal';
+static const uint32 kMsgScaleModified = 'scmd';
+
+// The slider counts in 5% steps: 20 = 100%, 60 = 300%
+static const int32 kScaleStep = 5;
+static const int32 kDefaultScale = 100;
 
 
 FontView::FontView(const char* name)
@@ -40,6 +49,16 @@ FontView::FontView(const char* name)
 	BView(name, B_WILL_DRAW )
 {
 	SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+
+	fSavedScale = (int32)roundf(ui_scale() * 100 / kScaleStep) * kScaleStep;
+	fScaleSlider = new BSlider("scale", NULL, new BMessage(kMsgSetScale),
+		100 / kScaleStep, 300 / kScaleStep, B_HORIZONTAL);
+	fScaleSlider->SetModificationMessage(new BMessage(kMsgScaleModified));
+	fScaleSlider->SetHashMarks(B_HASH_MARKS_BOTTOM);
+	fScaleSlider->SetHashMarkCount(5);
+	fScaleSlider->SetLimitLabels("100%", "300%");
+	fScaleSlider->SetValue(fSavedScale / kScaleStep);
+	_UpdateScaleLabel();
 
 	const char* plainLabel = B_TRANSLATE("Plain font:");
 	const char* boldLabel = B_TRANSLATE("Bold font:");
@@ -70,6 +89,8 @@ FontView::FontView(const char* name)
 	gridLayout->SetMinColumnWidth(0, longestLabel);
 
 	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+		.Add(fScaleSlider)
+		.AddStrut(be_control_look->DefaultItemSpacing())
 		.Add(fPlainView)
 		.Add(fBoldView)
 		.Add(fFixedView)
@@ -82,6 +103,7 @@ FontView::FontView(const char* name)
 void
 FontView::AttachedToWindow()
 {
+	fScaleSlider->SetTarget(this);
 	fPlainView->SetTarget(this);
 	fBoldView->SetTarget(this);
 	fFixedView->SetTarget(this);
@@ -104,10 +126,15 @@ FontView::DetachedFromWindow()
 void
 FontView::SetDefaults()
 {
+	// Fonts first: their sizes are sent multiplied by the current scale
 	fPlainView->SetDefaults();
 	fBoldView->SetDefaults();
 	fFixedView->SetDefaults();
 	fMenuView->SetDefaults();
+
+	fScaleSlider->SetValue(kDefaultScale / kScaleStep);
+	_UpdateScaleLabel();
+	set_ui_scale(kDefaultScale / 100.0f);
 }
 
 
@@ -138,6 +165,16 @@ FontView::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case kMsgScaleModified:
+			_UpdateScaleLabel();
+			break;
+
+		case kMsgSetScale:
+			_UpdateScaleLabel();
+			set_ui_scale(fScaleSlider->Value() * kScaleStep / 100.0f);
+			Window()->PostMessage(kMsgUpdate);
+			break;
+
 		case kMsgCheckFonts:
 			if (update_font_families(true))
 				UpdateFonts();
@@ -152,10 +189,15 @@ FontView::MessageReceived(BMessage* message)
 void
 FontView::Revert()
 {
+	// Fonts first: their sizes are sent multiplied by the current scale
 	fPlainView->Revert();
 	fBoldView->Revert();
 	fFixedView->Revert();
 	fMenuView->Revert();
+
+	fScaleSlider->SetValue(fSavedScale / kScaleStep);
+	_UpdateScaleLabel();
+	set_ui_scale(fSavedScale / 100.0f);
 }
 
 
@@ -172,7 +214,8 @@ FontView::UpdateFonts()
 bool
 FontView::IsDefaultable()
 {
-	return fPlainView->IsDefaultable()
+	return fScaleSlider->Value() * kScaleStep != kDefaultScale
+		|| fPlainView->IsDefaultable()
 		|| fBoldView->IsDefaultable()
 		|| fFixedView->IsDefaultable()
 		|| fMenuView->IsDefaultable();
@@ -182,9 +225,21 @@ FontView::IsDefaultable()
 bool
 FontView::IsRevertable()
 {
-	return fPlainView->IsRevertable()
+	return fScaleSlider->Value() * kScaleStep != fSavedScale
+		|| fPlainView->IsRevertable()
 		|| fBoldView->IsRevertable()
 		|| fFixedView->IsRevertable()
 		|| fMenuView->IsRevertable();
+}
+
+
+void
+FontView::_UpdateScaleLabel()
+{
+	BString value;
+	value << fScaleSlider->Value() * kScaleStep;
+	BString label(B_TRANSLATE("Scale: %value%%"));
+	label.ReplaceFirst("%value%", value);
+	fScaleSlider->SetLabel(label);
 }
 

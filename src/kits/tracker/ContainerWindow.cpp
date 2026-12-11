@@ -499,7 +499,10 @@ BContainerWindow::~BContainerWindow()
 BRect
 BContainerWindow::InitialWindowRect(window_feel feel)
 {
-	if (!sNewWindRect.IsValid()) {
+	// recomputed when the user interface scale changes
+	static float sNewWindRectScale = 0;
+	if (!sNewWindRect.IsValid() || sNewWindRectScale != ui_scale()) {
+		sNewWindRectScale = ui_scale();
 		const float labelSpacing = be_control_look->DefaultLabelSpacing();
 		// approximately (85, 50, 548, 280) with default spacing
 		sNewWindRect = BRect(labelSpacing * 14, labelSpacing * 8,
@@ -3891,7 +3894,7 @@ BContainerWindow::RestoreWindowState(AttributeStreamNode* node)
 	BRect frame(Frame());
 	if (node->Read(rectAttributeName, 0, B_RECT_TYPE, sizeof(BRect), &frame)
 			== sizeof(BRect)) {
-		const float scalingFactor = be_plain_font->Size() / 12.0f;
+		const float scalingFactor = ui_scale();
 		frame.left *= scalingFactor;
 		frame.top *= scalingFactor;
 		frame.right *= scalingFactor;
@@ -3949,7 +3952,7 @@ BContainerWindow::RestoreWindowState(const BMessage& message)
 
 	BRect frame(Frame());
 	if (message.FindRect(rectAttributeName, &frame) == B_OK) {
-		const float scalingFactor = be_plain_font->Size() / 12.0f;
+		const float scalingFactor = ui_scale();
 		frame.left *= scalingFactor;
 		frame.top *= scalingFactor;
 		frame.right *= scalingFactor;
@@ -4004,7 +4007,7 @@ BContainerWindow::SaveWindowState(AttributeStreamNode* node)
 
 	// node is null if it already got deleted
 	BRect frame(Frame());
-	const float scalingFactor = be_plain_font->Size() / 12.0f;
+	const float scalingFactor = ui_scale();
 	frame.left /= scalingFactor;
 	frame.top /= scalingFactor;
 	frame.right /= scalingFactor;
@@ -4042,7 +4045,7 @@ BContainerWindow::SaveWindowState(BMessage& message) const
 
 	// node is null if it already got deleted
 	BRect frame(Frame());
-	const float scalingFactor = be_plain_font->Size() / 12.0f;
+	const float scalingFactor = ui_scale();
 	frame.left /= scalingFactor;
 	frame.top /= scalingFactor;
 	frame.right /= scalingFactor;

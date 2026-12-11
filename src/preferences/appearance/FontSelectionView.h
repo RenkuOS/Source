@@ -48,6 +48,7 @@ private:
 			void				_SelectCurrentFont(bool select);
 			void				_SelectCurrentSize();
 			void				_UpdateFontPreview();
+			void				_UpdatePreview();
 			void				_UpdateSystemFont();
 			void				_BuildSizesMenu();
 
