@@ -530,6 +530,26 @@ TransportControlGroup::SetDisabledString(const char* string)
 
 
 void
+TransportControlGroup::FontsUpdated()
+{
+	// The symbols and the seek slider's font were sized from the plain font
+	// when they were made.
+	BFont font(be_plain_font);
+	font.SetSize(font.Size() * 0.75f);
+	fSeekSlider->SetFont(&font);
+
+	float scale = fSymbolScale;
+	fSymbolScale = 0.0f;
+	SetSymbolScale(scale);
+
+	BSize size = fControlLayout->MinSize();
+	size.width *= 3;
+	size.height = B_SIZE_UNSET;
+	fControlLayout->SetExplicitMaxSize(size);
+}
+
+
+void
 TransportControlGroup::SetSymbolScale(float scale)
 {
 	if (scale == fSymbolScale)
