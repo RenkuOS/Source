@@ -591,6 +591,71 @@ TFilePanel::SetClientObject(BFilePanel* panel)
 
 
 void
+TFilePanel::PlaceControls()
+{
+	// The controls are placed by hand, as in Init(): place them again for
+	// new font sizes. The window takes its new size afterwards, so the
+	// controls that follow its right or bottom side stay in place.
+	BRect windRect(Bounds());
+	const float spacing = be_control_look->ComposeSpacing(B_USE_SMALL_SPACING);
+
+	// the menu bar takes its new height later
+	float menuBarHeight;
+	fMenuBar->GetPreferredSize(NULL, &menuBarHeight);
+
+	float height;
+	fDirMenuField->GetPreferredSize(NULL, &height);
+	fDirMenuField->MoveTo(spacing, menuBarHeight + spacing);
+	fDirMenuField->ResizeTo(spacing * 50, height);
+	fDirMenuField->MenuBar()->SetMaxContentWidth(spacing * 50 - 26.0f);
+
+	BButton* defaultButton = dynamic_cast<BButton*>(
+		FindView("default button"));
+	BButton* cancelButton = dynamic_cast<BButton*>(FindView("cancel button"));
+	if (defaultButton == NULL || cancelButton == NULL)
+		return;
+
+	// Init() measures the default button before it is made the default,
+	// which grows it
+	const bool isDefault = defaultButton->IsDefault();
+	if (isDefault) {
+		defaultButton->MakeDefault(false);
+		defaultButton->InvalidateLayout();
+	}
+
+	BSize preferred = defaultButton->PreferredSize();
+	const BRect defaultButtonRect = BRect(BPoint(
+		windRect.Width() - (preferred.Width() + spacing
+			+ be_control_look->GetScrollBarWidth()),
+		windRect.Height() - (preferred.Height() + spacing)),
+		preferred);
+	defaultButton->MoveTo(defaultButtonRect.LeftTop());
+	defaultButton->ResizeTo(preferred);
+	if (isDefault)
+		defaultButton->MakeDefault(true);
+
+	preferred = cancelButton->PreferredSize();
+	cancelButton->MoveTo(defaultButtonRect.LeftTop()
+		- BPoint(preferred.Width() + spacing, 0));
+	cancelButton->ResizeTo(preferred);
+
+	if (fTextControl != NULL) {
+		fTextControl->MoveTo(spacing, defaultButtonRect.top);
+		fTextControl->ResizeTo(spacing * 28,
+			fTextControl->PreferredSize().Height());
+	}
+
+	BRect rect;
+	rect.left = spacing;
+	rect.top = fDirMenuField->Frame().bottom + spacing;
+	rect.right = windRect.Width() - spacing;
+	rect.bottom = defaultButtonRect.top - spacing;
+	fPoseContainer->MoveTo(rect.LeftTop());
+	fPoseContainer->ResizeTo(rect.Size());
+}
+
+
+void
 TFilePanel::AdjustButton()
 {
 	// adjust button state
@@ -1428,6 +1493,11 @@ TFilePanel::MessageReceived(BMessage* message)
 			}
 			break;
 		}
+
+		case B_FONTS_UPDATED:
+			PlaceControls();
+			_inherited::MessageReceived(message);
+			break;
 
 		default:
 			_inherited::MessageReceived(message);
