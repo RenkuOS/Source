@@ -26,6 +26,8 @@ struct BatteryReport {
 status_t		FindReportDescriptor(const BMessage& serviceRecord,
 					const uint8*& descriptor, size_t& length);
 BatteryReport	FindBatteryReport(const uint8* descriptor, size_t length);
+bool			ReadBits(const uint8* report, size_t length,
+					uint32 bitOffset, uint32 bitSize, uint32& value);
 
 }
 

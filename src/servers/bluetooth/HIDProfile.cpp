@@ -28,6 +28,7 @@
 #include <bluetooth/l2cap.h>
 #include <bluetooth_hid.h>
 
+#include "BluetoothServer.h"
 #include "Debug.h"
 #include "HIDDescriptor.h"
 #include "LocalDeviceImpl.h"
@@ -38,6 +39,11 @@
 #define HID_PSM_CONTROL			0x0011
 #define HID_PSM_INTERRUPT		0x0013
 #define HID_DATA_INPUT			0xa1
+
+// how long a device that connects to us has to secure its link, and when
+// we ask a bonded one to do it
+static const bigtime_t kSecureLinkTimeout = 30000000;
+static const bigtime_t kAuthenticateAfter = 2000000;
 
 namespace {
 
@@ -69,7 +75,20 @@ struct IncomingChannels {
 BLocker sLock("hid profile");
 BObjectList<bdaddr_t, true> sConnected;
 BObjectList<IncomingChannels, true> sIncoming;
+// the devices whose channels an incoming thread serves now
+BObjectList<bdaddr_t, true> sIncomingServed;
 BObjectList<BatteryLevel, true> sBatteryLevels;
+
+
+int32
+IndexOf(const BObjectList<bdaddr_t, true>& list, const bdaddr_t& address)
+{
+	for (int32 i = 0; i < list.CountItems(); i++) {
+		if (bdaddrUtils::Compare(*list.ItemAt(i), address))
+			return i;
+	}
+	return -1;
+}
 
 
 bool
@@ -94,8 +113,11 @@ SetConnected(const bdaddr_t& address, bool connected)
 			return;
 		}
 	}
-	if (connected)
-		sConnected.AddItem(new bdaddr_t(address));
+	if (connected) {
+		bdaddr_t* entry = new(std::nothrow) bdaddr_t(address);
+		if (entry != NULL && !sConnected.AddItem(entry))
+			delete entry;
+	}
 }
 
 
@@ -141,15 +163,10 @@ ReadBatteryLevel(const Connection* connection, const uint8* report,
 		start = 1;
 	}
 
-	uint32 firstBit = battery.bitOffset;
-	if ((firstBit + battery.bitSize + 7) / 8 + start > length)
+	uint32 value;
+	if (!HIDDescriptor::ReadBits(report + start, length - start,
+			battery.bitOffset, battery.bitSize, value)) {
 		return;
-
-	uint32 value = 0;
-	for (uint32 bit = 0; bit < battery.bitSize; bit++) {
-		uint32 position = firstBit + bit;
-		if ((report[start + position / 8] >> (position % 8)) & 1)
-			value |= 1 << bit;
 	}
 
 	int32 percent = value * 100 / battery.maximum;
@@ -220,6 +237,37 @@ ConnectChannel(const bdaddr_t& address, uint16 psm)
 }
 
 
+/*!	HID input is taken only from a bonded device over an encrypted link,
+	as BlueZ does with ClassicBondedOnly: L2CAP lets anybody in range open
+	the HID channels. A device that connects to us may still be pairing or
+	securing its link, it gets some time for it; a bonded device that does
+	not secure the link itself is asked to authenticate, which turns the
+	encryption on.
+*/
+bool
+WaitForSecureLink(const bdaddr_t& address)
+{
+	BluetoothServer* server = (BluetoothServer*)be_app;
+	bigtime_t start = system_time();
+	bool asked = false;
+	while (true) {
+		bigtime_t waited = system_time() - start;
+		bool ask = !asked && waited >= kAuthenticateAfter;
+		bool bonded;
+		bool encrypted;
+		if (!server->LinkSecurity(address, bonded, encrypted, ask))
+			return false;
+		if (bonded && encrypted)
+			return true;
+		if (ask && bonded)
+			asked = true;
+		if (waited >= kSecureLinkTimeout)
+			return false;
+		snooze(100000);
+	}
+}
+
+
 status_t
 ConnectionThread(void* data)
 {
@@ -236,7 +284,10 @@ ConnectionThread(void* data)
 	}
 
 	int driver = -1;
-	if (interrupt >= 0) {
+	if (interrupt >= 0 && !WaitForSecureLink(connection->address)) {
+		TRACE_BT("HID: %s is not bonded or its link is not encrypted, "
+			"refused\n", address.String());
+	} else if (interrupt >= 0) {
 		driver = open(BLUETOOTH_HID_CONTROL_PATH, O_RDWR);
 		if (driver < 0) {
 			TRACE_BT("HID: cannot open %s: %s\n", BLUETOOTH_HID_CONTROL_PATH,
@@ -347,15 +398,23 @@ StartConnection(const bdaddr_t& address, const uint8* descriptor,
 	connection->battery = HIDDescriptor::FindBatteryReport(descriptor,
 		descriptorLength);
 
+	bdaddr_t* entry = new(std::nothrow) bdaddr_t(address);
+	if (entry == NULL || !sConnected.AddItem(entry)) {
+		delete entry;
+		free(connection->descriptor);
+		delete connection;
+		return B_NO_MEMORY;
+	}
+
 	thread_id thread = spawn_thread(ConnectionThread, "bluetooth hid",
 		B_URGENT_DISPLAY_PRIORITY, connection);
 	if (thread < 0) {
+		sConnected.RemoveItem(entry);
 		free(connection->descriptor);
 		delete connection;
 		return thread;
 	}
 
-	sConnected.AddItem(new bdaddr_t(address));
 	return resume_thread(thread);
 }
 
@@ -397,8 +456,63 @@ FetchDescriptor(const bdaddr_t& address)
 }
 
 
-/*!	A device connected one of its channels to us: once both are there, the
-	device is served like one we connected, with its known descriptor.
+/*!	Serves a device that opened both its channels to us like one we
+	connected, with its known descriptor.
+*/
+status_t
+IncomingThread(void* data)
+{
+	IncomingChannels* channels = (IncomingChannels*)data;
+	bdaddr_t address = channels->address;
+	int control = channels->control;
+	int interrupt = channels->interrupt;
+	delete channels;
+
+	BString name = bdaddrUtils::ToString(address);
+
+	// a device that comes back: the session of its previous link ends as
+	// soon as the kernel drops that link, give its thread the time to go
+	for (int32 i = 0; i < 30; i++) {
+		sLock.Lock();
+		bool connected = IsConnected(address);
+		sLock.Unlock();
+		if (!connected)
+			break;
+		snooze(100000);
+	}
+
+	// nothing is read from, or kept for, a device that is not bonded
+	status_t status = B_NOT_ALLOWED;
+	uint8 descriptor[BLUETOOTH_HID_MAX_DESCRIPTOR];
+	size_t length;
+	if (WaitForSecureLink(address)) {
+		status = LoadKnownDescriptor(address, descriptor, length);
+		if (status != B_OK && FetchDescriptor(address) == B_OK)
+			status = LoadKnownDescriptor(address, descriptor, length);
+		if (status == B_OK) {
+			status = StartConnection(address, descriptor, length, control,
+				interrupt);
+		}
+	} else {
+		TRACE_BT("HID: %s is not bonded or its link is not encrypted\n",
+			name.String());
+	}
+	if (status != B_OK) {
+		TRACE_BT("HID: %s refused: %s\n", name.String(), strerror(status));
+		close(control);
+		close(interrupt);
+	}
+
+	BAutolock locker(sLock);
+	int32 index = IndexOf(sIncomingServed, address);
+	if (index >= 0)
+		delete sIncomingServed.RemoveItemAt(index);
+	return status;
+}
+
+
+/*!	A device connected one of its channels to us: once both are there, a
+	thread of its own serves it.
 */
 void
 IncomingChannel(const bdaddr_t& address, uint16 psm, int fd)
@@ -432,35 +546,31 @@ IncomingChannel(const bdaddr_t& address, uint16 psm, int fd)
 	if (channels->control < 0 || channels->interrupt < 0)
 		return;
 
-	int control = channels->control;
-	int interrupt = channels->interrupt;
 	sIncoming.RemoveItem(channels, false);
-	delete channels;
 
-	// a device that comes back: the session of its previous link ends as
-	// soon as the kernel drops that link, give its thread the time to go
-	locker.Unlock();
-	for (int32 i = 0; i < 30; i++) {
-		sLock.Lock();
-		bool connected = IsConnected(address);
-		sLock.Unlock();
-		if (!connected)
-			break;
-		snooze(100000);
-	}
+	// The rest can take seconds: the other devices must not wait for it.
+	// One thread per device, a device that opens its channels again and
+	// again must not pile up threads and file descriptors.
+	thread_id thread = B_BUSY;
+	bdaddr_t* served = NULL;
+	if (IndexOf(sIncomingServed, address) < 0)
+		served = new(std::nothrow) bdaddr_t(address);
+	if (served != NULL && sIncomingServed.AddItem(served)) {
+		thread = spawn_thread(IncomingThread, "bluetooth hid incoming",
+			B_NORMAL_PRIORITY, channels);
+		if (thread < 0)
+			sIncomingServed.RemoveItem(served);
+	} else
+		delete served;
 
-	uint8 descriptor[BLUETOOTH_HID_MAX_DESCRIPTOR];
-	size_t length;
-	status_t status = LoadKnownDescriptor(address, descriptor, length);
-	if (status != B_OK && FetchDescriptor(address) == B_OK)
-		status = LoadKnownDescriptor(address, descriptor, length);
-	if (status != B_OK
-		|| StartConnection(address, descriptor, length, control, interrupt)
-			!= B_OK) {
-		TRACE_BT("HID: %s is not a known HID device\n", name.String());
-		close(control);
-		close(interrupt);
+	if (thread < 0) {
+		TRACE_BT("HID: %s refused: %s\n", name.String(), strerror(thread));
+		close(channels->control);
+		close(channels->interrupt);
+		delete channels;
+		return;
 	}
+	resume_thread(thread);
 }
 
 
