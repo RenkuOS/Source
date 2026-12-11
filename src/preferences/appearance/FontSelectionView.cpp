@@ -14,6 +14,8 @@
 
 #include "FontSelectionView.h"
 
+#include <algorithm>
+
 #include <Box.h>
 #include <Catalog.h>
 #include <ControlLook.h>
@@ -29,6 +31,9 @@
 
 #include <FontPrivate.h>
 
+#include "AppearanceWindow.h"
+
+#include <math.h>
 #include <stdio.h>
 
 
@@ -59,23 +64,12 @@ FontSelectionView::FontSelectionView(const char* name,
 	const char* label, const BFont* currentFont)
 	:
 	BView(name, B_WILL_DRAW),
-	fMessageTarget(this)
+	fMessageTarget(this),
+	fLastSystemFontChange(0)
 {
-	if (currentFont == NULL) {
-		if (!strcmp(Name(), "plain"))
-			fCurrentFont = *be_plain_font;
-		else if (!strcmp(Name(), "bold"))
-			fCurrentFont = *be_bold_font;
-		else if (!strcmp(Name(), "fixed"))
-			fCurrentFont = *be_fixed_font;
-		else if (!strcmp(Name(), "menu")) {
-			menu_info info;
-			get_menu_info(&info);
-
-			fCurrentFont.SetFamilyAndStyle(info.f_family, info.f_style);
-			fCurrentFont.SetSize(info.font_size);
-		}
-	} else
+	if (currentFont == NULL)
+		_GetSystemFont(fCurrentFont);
+	else
 		fCurrentFont = *currentFont;
 
 	// Show and keep sizes at 100%, the system has them multiplied by the scale
@@ -100,9 +94,6 @@ FontSelectionView::FontSelectionView(const char* name,
 	// preview
 	// A string view would be enough if only it handled word-wrap.
 	fPreviewTextView = new BTextView("preview text");
-	BFont previewFont(fCurrentFont);
-	previewFont.SetSize(fCurrentFont.Size() * ui_scale());
-	fPreviewTextView->SetFontAndColor(&previewFont);
 	fPreviewTextView->SetText(kPreviewText);
 	fPreviewTextView->MakeResizable(false);
 	fPreviewTextView->SetWordWrap(true);
@@ -113,11 +104,7 @@ FontSelectionView::FontSelectionView(const char* name,
 	fPreviewTextView->SetLowUIColor(LowUIColor());
 	fPreviewTextView->SetHighUIColor(HighUIColor());
 
-	// determine initial line count using fCurrentFont
-	fPreviewTextWidth = be_control_look->DefaultLabelSpacing() * 58.0f;
-	float lineCount = ceilf(previewFont.StringWidth(kPreviewText) / fPreviewTextWidth);
-	fPreviewTextView->SetExplicitSize(BSize(fPreviewTextWidth,
-		fPreviewTextView->LineHeight(0) * lineCount));
+	_UpdatePreview();
 
 	// box around preview
 	fPreviewBox = new BBox("preview box", B_WILL_DRAW | B_FRAME_EVENTS);
@@ -176,7 +163,8 @@ FontSelectionView::MessageReceived(BMessage* msg)
 		}
 
 		case B_FONTS_UPDATED:
-			// the scale may have changed
+			// the font may have been changed elsewhere, and the scale
+			_FollowSystemFont();
 			_UpdatePreview();
 			break;
 
@@ -289,14 +277,89 @@ FontSelectionView::_UpdatePreview()
 	fPreviewTextWidth = be_control_look->DefaultLabelSpacing() * 58.0f;
 	float lineCount = ceilf(previewFont.StringWidth(kPreviewText)
 		/ fPreviewTextWidth);
-	fPreviewTextView->SetExplicitSize(BSize(fPreviewTextWidth,
-		fPreviewTextView->LineHeight(0) * lineCount));
+	float height = fPreviewTextView->LineHeight(0) * lineCount;
+
+	const float scale = ui_scale();
+	if (scale != 1.0f) {
+		// at least the size at 100% scaled, the pixels it covers that is,
+		// with the line height as BTextView has it
+		font_height fontHeight;
+		fCurrentFont.GetHeight(&fontHeight);
+		const float width = roundf(be_control_look->DefaultLabelSpacing()
+			/ scale) * 58.0f;
+		const float lineHeight = ceilf(fontHeight.ascent
+			+ fontHeight.descent) + 1;
+		fPreviewTextWidth = std::max(fPreviewTextWidth,
+			roundf((width + 1) * scale) - 1);
+		height = std::max(height,
+			roundf((lineHeight * lineCount + 1) * scale) - 1);
+	}
+
+	fPreviewTextView->SetExplicitSize(BSize(fPreviewTextWidth, height));
+}
+
+
+/*!	Gets the system font this view chooses, at the size the system has.
+*/
+void
+FontSelectionView::_GetSystemFont(BFont& font) const
+{
+	if (strcmp(Name(), "plain") == 0)
+		font = *be_plain_font;
+	else if (strcmp(Name(), "bold") == 0)
+		font = *be_bold_font;
+	else if (strcmp(Name(), "fixed") == 0)
+		font = *be_fixed_font;
+	else if (strcmp(Name(), "menu") == 0) {
+		menu_info info;
+		get_menu_info(&info);
+
+		font.SetFamilyAndStyle(info.f_family, info.f_style);
+		font.SetSize(info.font_size);
+	}
+}
+
+
+/*!	Shows the system font if it was changed elsewhere.
+*/
+void
+FontSelectionView::_FollowSystemFont()
+{
+	// The fonts this view set are announced as well, and maybe only after
+	// it set newer ones, which must stay.
+	if (system_time() - fLastSystemFontChange < 1000000)
+		return;
+
+	BFont font;
+	_GetSystemFont(font);
+	font.SetSize(font.Size() / ui_scale());
+
+	font_family family, currentFamily;
+	font_style style, currentStyle;
+	font.GetFamilyAndStyle(&family, &style);
+	fCurrentFont.GetFamilyAndStyle(&currentFamily, &currentStyle);
+	if (strcmp(family, currentFamily) == 0 && strcmp(style, currentStyle) == 0
+		&& fabsf(font.Size() - fCurrentFont.Size()) < 0.5f) {
+		// the same, but for rounding at the scale
+		return;
+	}
+
+	_SelectCurrentFont(false);
+	fCurrentFont.SetFamilyAndStyle(family, style);
+	fCurrentFont.SetSize(font.Size());
+	_SelectCurrentFont(true);
+	_SelectCurrentSize();
+
+	if (Window() != NULL)
+		Window()->PostMessage(kMsgUpdate);
 }
 
 
 void
 FontSelectionView::_UpdateSystemFont()
 {
+	fLastSystemFontChange = system_time();
+
 	font_family family;
 	font_style style;
 	fCurrentFont.GetFamilyAndStyle(&family, &style);
