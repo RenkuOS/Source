@@ -144,7 +144,8 @@ BTitleView::_UpdateFont()
 void
 BTitleView::MessageReceived(BMessage* message)
 {
-	if (message->what == B_FONTS_UPDATED) {
+	if (message->what == B_FONTS_UPDATED
+		|| message->what == B_CONTROL_LOOK_UPDATED) {
 		_UpdateFont();
 		InvalidateLayout();
 		Invalidate();
