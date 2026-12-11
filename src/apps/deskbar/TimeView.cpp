@@ -382,11 +382,11 @@ TTimeView::ShowCalendar(BPoint where)
 			return;
 	}
 
-	where.y = Bounds().bottom + 4.0;
+	where.y = Bounds().bottom + 4.0 * ui_scale();
 	ConvertToScreen(&where);
 
 	if (where.y >= BScreen().Frame().bottom)
-		where.y -= (Bounds().Height() + 4.0);
+		where.y -= (Bounds().Height() + 4.0 * ui_scale());
 
 	fCalendarWindow = new CalendarMenuWindow(where);
 	fCalendarWindowMessenger = BMessenger(fCalendarWindow);
