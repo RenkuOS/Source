@@ -127,6 +127,8 @@ icmp6_to_net_error(uint8 type, uint8 code)
 				default:
 					break;
 			}
+			break;
+
 		default:
 			break;
 	}
