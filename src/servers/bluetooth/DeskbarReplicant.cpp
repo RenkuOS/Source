@@ -344,6 +344,8 @@ DeskbarReplicant::MessageReceived(BMessage* msg)
 				if (bdaddrUtils::Compare(
 						devices.ItemAt(i)->GetBluetoothAddress(), address))
 					devices.ItemAt(i)->Disconnect(false);
+				// the list does not own them
+				delete devices.ItemAt(i);
 			}
 			_AskConnectedDevices();
 			break;
