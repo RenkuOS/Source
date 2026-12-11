@@ -6,6 +6,7 @@
 
 #include "ActivityWindow.h"
 
+#include <math.h>
 #include <stdio.h>
 
 #include <Application.h>
@@ -43,6 +44,14 @@ ActivityWindow::ActivityWindow()
 
 	BRect frame;
 	if (settings.FindRect("window frame", &frame) == B_OK) {
+		if (settings.GetBool("window size at 100%")) {
+			// the size is saved at 100%, older settings have it in pixels
+			const float scaling = ui_scale();
+			frame.right = roundf(frame.left
+				+ (frame.Width() + 1) * scaling - 1);
+			frame.bottom = roundf(frame.top
+				+ (frame.Height() + 1) * scaling - 1);
+		}
 		MoveTo(frame.LeftTop());
 		ResizeTo(frame.Width(), frame.Height());
 		MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
@@ -282,8 +291,16 @@ ActivityWindow::_SaveSettings()
 	if (status < B_OK)
 		return status;
 
+	// the size at 100%, the position on screen
+	BRect frame = Frame();
+	const float scaling = ui_scale();
+	frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+	frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+
 	BMessage settings('actm');
-	status = settings.AddRect("window frame", Frame());
+	status = settings.AddRect("window frame", frame);
+	if (status == B_OK)
+		status = settings.AddBool("window size at 100%", true);
 	if (status != B_OK)
 		return status;
 
