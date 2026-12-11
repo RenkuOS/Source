@@ -264,6 +264,26 @@ TBarApp::_InitMetrics()
 
 	gMinimumWindowWidth = kGutter + gMinimumTrayWidth + gDragRegionWidth;
 	gMaximumWindowWidth = gMinimumWindowWidth * 2;
+
+	const float scale = ui_scale();
+	if (scale != 1.0f) {
+		// At least the widths at 100% scaled, as the gutters stay one pixel
+		// and the spacings are rounded at each scale.
+		const float iconGap = ceilf(
+			roundf(be_control_look->DefaultLabelSpacing() / scale) / 3.0f);
+		const float dragRegionWidth = ceilf(
+			roundf(be_control_look->DefaultItemSpacing() / scale) * 0.5f);
+		const float replicantWidth = roundf(gMinReplicantWidth / scale);
+		const float minimumWidth = kGutter + iconGap + replicantWidth
+			+ kMinimumReplicantCount * (iconGap + replicantWidth) + kGutter
+			+ dragRegionWidth;
+		// a width covers one pixel more, which is what is scaled
+		gMinimumWindowWidth = std::max(gMinimumWindowWidth,
+			roundf((minimumWidth + 1) * scale) - 1);
+		gMaximumWindowWidth = std::max(gMaximumWindowWidth,
+			roundf((minimumWidth * 2 + 1) * scale) - 1);
+		gMinimumTrayWidth = gMinimumWindowWidth - kGutter - gDragRegionWidth;
+	}
 }
 
 
