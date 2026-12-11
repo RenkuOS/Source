@@ -32,7 +32,15 @@ enum {
 	FLAG_FLAT			= 0x02,
 	FLAG_INSIDE			= 0x04,
 	FLAG_WAS_PRESSED	= 0x08,
+
+	// how far MakeDefault() moved each side of a button without layout
+	DEFAULT_GROWTH_SHIFT	= 8,
+	DEFAULT_GROWTH_MASK		= 0xff00,
 };
+
+// what it was before the user interface scale, and still is for unarchived
+// default buttons
+static const uint32 kDefaultGrowth = 3;
 
 
 BButton::BButton(BRect frame, const char* name, const char* label,
@@ -274,8 +282,14 @@ BButton::MakeDefault(bool flag)
 			if ((Flags() & B_SUPPORTS_LAYOUT) != 0)
 				InvalidateLayout();
 			else {
-				ResizeBy(6.0f, 6.0f);
-				MoveBy(-3.0f, -3.0f);
+				// Remember the amount: the scale may have changed by the time
+				// it's taken off again.
+				uint32 growth = (uint32)std::max(1.0f,
+					std::min(255.0f, roundf(kDefaultGrowth * ui_scale())));
+				fFlags = (fFlags & ~DEFAULT_GROWTH_MASK)
+					| (growth << DEFAULT_GROWTH_SHIFT);
+				ResizeBy(2.0f * growth, 2.0f * growth);
+				MoveBy(-(float)growth, -(float)growth);
 			}
 		}
 
@@ -288,8 +302,13 @@ BButton::MakeDefault(bool flag)
 		if ((Flags() & B_SUPPORTS_LAYOUT) != 0)
 			InvalidateLayout();
 		else {
-			ResizeBy(-6.0f, -6.0f);
-			MoveBy(3.0f, 3.0f);
+			uint32 growth
+				= (fFlags & DEFAULT_GROWTH_MASK) >> DEFAULT_GROWTH_SHIFT;
+			if (growth == 0)
+				growth = kDefaultGrowth;
+			fFlags &= ~DEFAULT_GROWTH_MASK;
+			ResizeBy(-2.0f * growth, -2.0f * growth);
+			MoveBy((float)growth, (float)growth);
 		}
 
 		if (window && oldDefault == this)
