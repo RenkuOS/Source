@@ -827,18 +827,22 @@ BCalendarView::_GetPreferredSize(float* _width, float* _height,
 	font_height fontHeight;
 	font.GetHeight(&fontHeight);
 
-	const float height = FontHeight(this) + 4.0;
+	// Round the font height and add the padding at 100%, then scale, so the
+	// rows are as high as the 100% rows scaled.
+	const float scale = ui_scale();
+	const float height = (ceilf((fontHeight.ascent + fontHeight.descent
+		+ fontHeight.leading) / scale) + 4.0) * scale;
 
 	int32 rows = 7;
 	if (!fDayNameHeaderVisible)
 		rows = 6;
 
 	// height = font height * rows + 8 px border
-	*_height = height * rows + 8.0;
+	*_height = ceilf(height * rows + 8.0 * scale);
 
 	float width = 0.0;
 	for (int32 column = 0; column < 7; ++column) {
-		float tmp = StringWidth(dayNames[column].String()) + 2.0;
+		float tmp = StringWidth(dayNames[column].String()) + 2.0 * scale;
 		width = tmp > width ? tmp : width;
 	}
 
@@ -847,7 +851,7 @@ BCalendarView::_GetPreferredSize(float* _width, float* _height,
 		columns = 7;
 
 	// width = max width day name * 8 column + 8 px border
-	*_width = width * columns + 8.0;
+	*_width = width * columns + 8.0 * scale;
 }
 
 
