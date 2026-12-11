@@ -74,10 +74,12 @@ static const uint8 kMaxOverCurrentRepowers = 3;
 // row has stopped answering (the hub inside a VIA VL805 does after a device
 // on one of its ports is power cycled: every control transfer to it ends in
 // a transaction error). It is set up again through its parent's port, at
-// most kMaxHubResets times until it is disconnected; Linux resets such a
-// hub as well.
+// most kMaxHubResets times until it is disconnected or has answered again
+// on kHubAnswerPasses explore passes in a row (a hub soldered to the board
+// is never disconnected); Linux resets such a hub as well.
 static const uint8 kHubStatusFailures = 5;
 static const uint8 kMaxHubResets = 3;
+static const uint8 kHubAnswerPasses = 60;
 
 
 Hub::Hub(Object *parent, int8 hubAddress, uint8 hubPort,
@@ -86,7 +88,8 @@ Hub::Hub(Object *parent, int8 hubAddress, uint8 hubPort,
 	:	Device(parent, hubAddress, hubPort, desc, deviceAddress, speed,
 			isRootHub, controllerCookie),
 		fInterruptPipe(NULL),
-		fStatusFailures(0)
+		fStatusFailures(0),
+		fAnswerPasses(0)
 {
 	TRACE("creating hub\n");
 
@@ -325,6 +328,27 @@ Hub::RequestHubReset(Hub* child)
 			"setting it up again (%u of %u)\n", i, fHubResets[i],
 			kMaxHubResets);
 		fReenumerate[i] = true;
+		return;
+	}
+}
+
+
+/*!	Called by a child hub that answered on kHubAnswerPasses explore passes
+	in a row: the resets it took before helped, so it gets all of them
+	again should it stop answering later.
+*/
+void
+Hub::HubAnswering(Hub* child)
+{
+	for (int32 i = 0; i < fHubDescriptor.num_ports; i++) {
+		if (fChildren[i] != child)
+			continue;
+
+		if (fHubResets[i] != 0) {
+			TRACE_ALWAYS("port %" B_PRId32 ": the hub answers again, "
+				"clearing its %u resets\n", i, fHubResets[i]);
+			fHubResets[i] = 0;
+		}
 		return;
 	}
 }
@@ -714,16 +738,29 @@ Hub::Explore(change_item **changeList)
 
 	}
 
+	Object* parent = Parent();
+	Hub* parentHub = NULL;
+	if (parent != NULL && (parent->Type() & USB_OBJECT_HUB) != 0)
+		parentHub = (Hub*)parent;
+
 	if (fHubDescriptor.num_ports > 0
 		&& failedReads == fHubDescriptor.num_ports) {
 		if (++fStatusFailures >= kHubStatusFailures) {
 			fStatusFailures = 0;
-			Object* parent = Parent();
-			if (parent != NULL && (parent->Type() & USB_OBJECT_HUB) != 0)
-				((Hub*)parent)->RequestHubReset(this);
+			if (parentHub != NULL)
+				parentHub->RequestHubReset(this);
 		}
 	} else
 		fStatusFailures = 0;
+
+	if (failedReads == 0) {
+		// Counted only up to the limit, so the parent hears it once.
+		if (fAnswerPasses < kHubAnswerPasses
+			&& ++fAnswerPasses == kHubAnswerPasses && parentHub != NULL) {
+			parentHub->HubAnswering(this);
+		}
+	} else
+		fAnswerPasses = 0;
 
 	// explore down the tree if we have hubs connected
 	for (int32 i = 0; i < fHubDescriptor.num_ports; i++) {
