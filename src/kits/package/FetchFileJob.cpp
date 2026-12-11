@@ -34,6 +34,13 @@ namespace BPrivate {
 
 #ifdef HAIKU_TARGET_PLATFORM_HAIKU
 
+// Give up on a connection when the server sends nothing for this long, so
+// that a stalled download can't hang pkgman forever.
+static const bigtime_t kInactivityTimeout = 60000000LL;
+// How often a download that went quiet is resumed.
+static const int32 kMaxStallRetries = 5;
+
+
 FetchFileJob::FetchFileJob(const BContext& context, const BString& title,
 	const BString& fileURL, const BEntry& targetEntry)
 	:
@@ -101,14 +108,18 @@ FetchFileJob::Execute()
 			DownloadFileName(), strerror(result));
 	}
 
+	int32 stallRetries = 0;
+	bool retry;
 	do {
 		fUrlRequest = BUrlProtocolRoster::MakeRequest(fFileURL.String(),
 			&fTargetFile, this);
 		if (fUrlRequest == NULL)
 			return B_BAD_VALUE;
 
+		fUrlRequest->SetTimeout(kInactivityTimeout);
+
 		// Try to resume the download where we left off
-		off_t currentPosition;
+		off_t currentPosition = 0;
 		BHttpRequest* http = dynamic_cast<BHttpRequest*>(fUrlRequest);
 		if (http != NULL && fTargetFile.GetSize(&currentPosition) == B_OK
 			&& currentPosition > 0) {
@@ -119,13 +130,28 @@ FetchFileJob::Execute()
 		thread_id thread = fUrlRequest->Run();
 		wait_for_thread(thread, NULL);
 
-		if (fError != B_IO_ERROR && fError != B_DEV_TIMEOUT && fError != B_OK) {
+		// The connection went quiet: resume where it stopped, but only a
+		// few times, and only when the attempt got some data, or a dead
+		// server would have us retry forever.
+		off_t newPosition;
+		bool stalled = fError == B_TIMED_OUT;
+		bool progressed = fTargetFile.GetSize(&newPosition) == B_OK
+			&& newPosition > currentPosition
+			&& stallRetries < kMaxStallRetries;
+		if (stalled && progressed)
+			stallRetries++;
+
+		if (fError != B_IO_ERROR && fError != B_DEV_TIMEOUT && fError != B_OK
+			&& !(stalled && progressed)) {
 			// Something went wrong with the download and it's not just a
 			// timeout. Remove whatever we wrote to the file, since the content
 			// returned by the server was probably not part of the file.
 			fTargetFile.SetSize(currentPosition);
 		}
-	} while (fError == B_IO_ERROR || fError == B_DEV_TIMEOUT);
+
+		retry = fError == B_IO_ERROR || fError == B_DEV_TIMEOUT
+			|| (stalled && progressed);
+	} while (retry);
 
 	if (fError == B_OK) {
 		result = FetchUtils::MarkDownloadComplete(fTargetFile);
