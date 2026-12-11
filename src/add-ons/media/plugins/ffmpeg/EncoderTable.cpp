@@ -279,4 +279,27 @@ raw_audio_codec_id_for(const media_format& format)
 }
 
 
+/*!	Returns the sample format in which the encoder \a codec should be given
+	audio that comes in the packed format \a input: \a input itself if the
+	codec takes it, otherwise its planar variant if the codec takes that,
+	otherwise the first format the codec takes. Codecs that do not list their
+	formats get \a input.
+*/
+AVSampleFormat
+encoder_sample_format(const AVCodec* codec, AVSampleFormat input)
+{
+	if (codec == NULL || codec->sample_fmts == NULL)
+		return input;
 
+	AVSampleFormat planar = av_get_planar_sample_fmt(input);
+	bool takesPlanar = false;
+	for (const AVSampleFormat* format = codec->sample_fmts;
+			*format != AV_SAMPLE_FMT_NONE; format++) {
+		if (*format == input)
+			return input;
+		if (*format == planar)
+			takesPlanar = true;
+	}
+
+	return takesPlanar ? planar : codec->sample_fmts[0];
+}

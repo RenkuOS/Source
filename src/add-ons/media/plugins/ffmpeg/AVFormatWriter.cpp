@@ -199,51 +199,16 @@ AVFormatWriter::StreamCookie::Init(media_format* format,
 				break;
 		}
 
-		// Now negociate the actual format with the encoder
-		// First check if the requested format is acceptable
+		// The encoder converts the samples into a format its codec takes
+		// (see AVCodecEncoder::_Setup()), so the caller keeps its format.
+		// The stream gets the format the codec is given.
 		const AVCodec* codec = avcodec_find_encoder(fStream->codecpar->codec_id);
 
 		if (codec == NULL)
 			return B_MEDIA_BAD_FORMAT;
 
-		const enum AVSampleFormat *p = codec->sample_fmts;
-		for (; *p != -1; p++) {
-			if (*p == fStream->codecpar->format)
-				break;
-		}
-		// If not, force one of the acceptable ones
-		if (*p == -1) {
-			fStream->codecpar->format = codec->sample_fmts[0];
-
-			// And finally set the format struct to the accepted format. It is
-			// then up to the caller to make sure we get data matching that
-			// format.
-			switch (fStream->codecpar->format) {
-				case AV_SAMPLE_FMT_FLT:
-					format->u.raw_audio.format
-						= media_raw_audio_format::B_AUDIO_FLOAT;
-					break;
-				case AV_SAMPLE_FMT_DBL:
-					format->u.raw_audio.format
-						= media_raw_audio_format::B_AUDIO_DOUBLE;
-					break;
-				case AV_SAMPLE_FMT_S32:
-					format->u.raw_audio.format
-						= media_raw_audio_format::B_AUDIO_INT;
-					break;
-				case AV_SAMPLE_FMT_S16:
-					format->u.raw_audio.format
-						= media_raw_audio_format::B_AUDIO_SHORT;
-					break;
-				case AV_SAMPLE_FMT_U8:
-					format->u.raw_audio.format
-						= media_raw_audio_format::B_AUDIO_UCHAR;
-					break;
-				default:
-					return B_MEDIA_BAD_FORMAT;
-					break;
-			}
-		}
+		fStream->codecpar->format = encoder_sample_format(codec,
+			(AVSampleFormat)fStream->codecpar->format);
 
 #if LIBAVCODEC_VERSION_MAJOR >= 60
 		if (format->u.raw_audio.channel_mask == 0) {

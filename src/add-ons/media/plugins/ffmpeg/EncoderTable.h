@@ -29,6 +29,8 @@ extern const EncoderDescription gEncoderTable[];
 extern const size_t gEncoderCount;
 
 CodecID raw_audio_codec_id_for(const media_format& format);
+AVSampleFormat encoder_sample_format(const AVCodec* codec,
+	AVSampleFormat input);
 
 
 #endif // ENCODER_TABLE_H
