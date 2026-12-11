@@ -235,9 +235,9 @@ StyledEditView::_UpdateStatus()
 		}
 	}
 
-	BMessage* message = new BMessage(UPDATE_STATUS);
-	message->AddInt32("line", line + 1);
-	message->AddInt32("column", column);
-	message->AddString("encoding", fEncoding.String());
-	fMessenger->SendMessage(message);
+	BMessage message(UPDATE_STATUS);
+	message.AddInt32("line", line + 1);
+	message.AddInt32("column", column);
+	message.AddString("encoding", fEncoding.String());
+	fMessenger->SendMessage(&message);
 }
