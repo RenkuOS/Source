@@ -3895,13 +3895,14 @@ BContainerWindow::RestoreWindowState(AttributeStreamNode* node)
 	if (node->Read(rectAttributeName, 0, B_RECT_TYPE, sizeof(BRect), &frame)
 			== sizeof(BRect)) {
 		const float scalingFactor = ui_scale();
+		// sized as BWindow sizes a window on a change of the scale
 		frame.left *= scalingFactor;
 		frame.top *= scalingFactor;
-		frame.right *= scalingFactor;
-		frame.bottom *= scalingFactor;
+		frame.right = (frame.right + 1) * scalingFactor - 1;
+		frame.bottom = (frame.bottom + 1) * scalingFactor - 1;
 
 		MoveTo(frame.LeftTop());
-		ResizeTo(frame.Width(), frame.Height());
+		ResizeTo(roundf(frame.Width()), roundf(frame.Height()));
 	} else
 		sNewWindRect.OffsetBy(sWindowStaggerBy, sWindowStaggerBy);
 
@@ -3953,13 +3954,14 @@ BContainerWindow::RestoreWindowState(const BMessage& message)
 	BRect frame(Frame());
 	if (message.FindRect(rectAttributeName, &frame) == B_OK) {
 		const float scalingFactor = ui_scale();
+		// sized as BWindow sizes a window on a change of the scale
 		frame.left *= scalingFactor;
 		frame.top *= scalingFactor;
-		frame.right *= scalingFactor;
-		frame.bottom *= scalingFactor;
+		frame.right = (frame.right + 1) * scalingFactor - 1;
+		frame.bottom = (frame.bottom + 1) * scalingFactor - 1;
 
 		MoveTo(frame.LeftTop());
-		ResizeTo(frame.Width(), frame.Height());
+		ResizeTo(roundf(frame.Width()), roundf(frame.Height()));
 	} else
 		sNewWindRect.OffsetBy(sWindowStaggerBy, sWindowStaggerBy);
 
@@ -4010,8 +4012,8 @@ BContainerWindow::SaveWindowState(AttributeStreamNode* node)
 	const float scalingFactor = ui_scale();
 	frame.left /= scalingFactor;
 	frame.top /= scalingFactor;
-	frame.right /= scalingFactor;
-	frame.bottom /= scalingFactor;
+	frame.right = (frame.right + 1) / scalingFactor - 1;
+	frame.bottom = (frame.bottom + 1) / scalingFactor - 1;
 	node->Write(rectAttributeName, 0, B_RECT_TYPE, sizeof(BRect), &frame);
 
 	uint32 workspaces = Workspaces();
@@ -4048,8 +4050,8 @@ BContainerWindow::SaveWindowState(BMessage& message) const
 	const float scalingFactor = ui_scale();
 	frame.left /= scalingFactor;
 	frame.top /= scalingFactor;
-	frame.right /= scalingFactor;
-	frame.bottom /= scalingFactor;
+	frame.right = (frame.right + 1) / scalingFactor - 1;
+	frame.bottom = (frame.bottom + 1) / scalingFactor - 1;
 	message.AddRect(rectAttributeName, frame);
 	message.AddInt32(workspaceAttributeName, (int32)Workspaces());
 

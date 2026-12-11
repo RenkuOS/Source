@@ -226,6 +226,10 @@ public:
 	uint32 UnscaledIconSizeInt() const;
 	uint32 IconSizeInt() const;
 	BSize IconSize() const;
+	float LocationScale() const;
+		// from a pose's kept location to the view's coordinates
+	float IconScale() const;
+		// from saved locations, which are at 100%, to the view's coordinates
 
 	BRect Extent() const;
 	BRect ListModeExtent() const;
@@ -756,7 +760,7 @@ private:
 	float fListElemHeight;
 	float fListOffset;
 	float fPlainFontSize;
-	float fColumnMargin;
+	float fColumnGap;
 	float fIconPoseHeight;
 	BPose* fDropTarget;
 	BPose* fAlreadySelectedDropTarget;
@@ -936,6 +940,32 @@ inline uint32
 BPoseView::IconSizeInt() const
 {
 	return IconSize().IntegerWidth() + 1;
+}
+
+
+inline float
+BPoseView::LocationScale() const
+{
+	// as if at 32 pixel icons in icon mode, at mini icons at 100% in mini
+	// icon mode, so that the locations follow the icon size
+	switch (ViewMode()) {
+		case kIconMode:
+			return IconSizeInt() / 32.0f;
+		case kMiniIconMode:
+			return IconSizeInt() / (float)B_MINI_ICON;
+		default:
+			return 1.0f;
+	}
+}
+
+
+inline float
+BPoseView::IconScale() const
+{
+	if (ViewMode() == kListMode)
+		return 1.0f;
+
+	return (float)IconSizeInt() / UnscaledIconSizeInt();
 }
 
 
