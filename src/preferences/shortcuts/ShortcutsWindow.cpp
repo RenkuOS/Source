@@ -405,8 +405,15 @@ ShortcutsWindow::_SaveWindowSettings(BEntry& saveEntry)
 	if (saveTo.InitCheck() != B_OK)
 		return;
 
+	// the size at 100%, the position on screen
+	BRect frame = Frame();
+	const float scaling = ui_scale();
+	frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+	frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+
 	BMessage saveMsg;
-	saveMsg.AddRect("window frame", Frame());
+	saveMsg.AddRect("window frame", frame);
+	saveMsg.AddBool("window size at 100%", true);
 
 	BMessage columnsState;
 	fColumnListView->SaveState(&columnsState);
@@ -424,6 +431,15 @@ ShortcutsWindow::_LoadWindowSettings(const BMessage& loadMessage)
 {
 	BRect frame;
 	if (loadMessage.FindRect("window frame", &frame) == B_OK) {
+		if (loadMessage.GetBool("window size at 100%")) {
+			// the size is saved at 100%, older settings have it in pixels
+			const float scaling = ui_scale();
+			frame.right = roundf(frame.left
+				+ (frame.Width() + 1) * scaling - 1);
+			frame.bottom = roundf(frame.top
+				+ (frame.Height() + 1) * scaling - 1);
+		}
+
 		// ensure the frame does not resize below the computed minimum.
 		float width = max_c(Bounds().right, frame.right - frame.left);
 		float height = max_c(Bounds().bottom, frame.bottom - frame.top);
