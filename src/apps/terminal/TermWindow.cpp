@@ -17,6 +17,7 @@
 
 #include "TermWindow.h"
 
+#include <math.h>
 #include <new>
 #include <stdio.h>
 #include <stdlib.h>
@@ -434,7 +435,7 @@ TermWindow::MenusBeginning()
 	BFont font;
 	view->GetTermFont(&font);
 
-	float size = font.Size();
+	float size = roundf(font.Size() / ui_scale());
 
 	fDecreaseFontSizeMenuItem->SetEnabled(size > kMinimumFontSize);
 	fIncreaseFontSizeMenuItem->SetEnabled(size < kMaximumFontSize);
@@ -689,7 +690,8 @@ TermWindow::_GetPreferredFont(BFont& font)
 	const char* size = PrefHandler::Default()->getString(PREF_HALF_FONT_SIZE);
 
 	font.SetFamilyAndStyle(family, style);
-	font.SetSize(atoi(size));
+	font.SetSize(atoi(size) * ui_scale());
+		// the settings have the size at 100%
 
 	// mark the font size menu item
 	for (int32 i = 0; i < fFontSizeMenu->CountItems(); i++) {
@@ -717,6 +719,41 @@ TermWindow::MessageReceived(BMessage *message)
 		case B_KEY_MAP_LOADED:
 			_UpdateKeymap();
 			break;
+
+		case B_FONTS_UPDATED:
+		{
+			// The font follows the scale; the window keeps its rows and
+			// columns.
+			float ratio;
+			if (message->FindFloat("be:ui scale ratio", &ratio) != B_OK)
+				break;
+
+			if (!fFullScreen) {
+				// the menu bar takes the height of its new font, the tabs go
+				// below it
+				float width, height;
+				fMenuBar->GetPreferredSize(&width, &height);
+				fMenuBar->ResizeTo(Bounds().Width(), height);
+				fTabView->MoveTo(0, fMenuBar->Frame().bottom + 1);
+				fTabView->ResizeTo(Bounds().Width(),
+					Bounds().Height() - fTabView->Frame().top);
+			}
+
+			float oldScale = ui_scale() / ratio;
+			for (int32 i = 0; i < fTabView->CountTabs(); i++) {
+				TermView* view = _TermViewAt(i);
+				BFont font;
+				view->GetTermFont(&font);
+				font.SetSize(roundf(font.Size() / oldScale) * ui_scale());
+				view->SetTermFont(&font);
+				if (fFullScreen) {
+					view->SetTermSize(view->Frame(), true);
+					view->Invalidate();
+				} else
+					_ResizeView(view);
+			}
+			break;
+		}
 
 		case B_COPY:
 			_ActiveTermView()->Copy(be_clipboard);
@@ -943,7 +980,7 @@ TermWindow::MessageReceived(BMessage *message)
 
 			BFont font;
 			_ActiveTermView()->GetTermFont(&font);
-			font.SetSize(atoi(size));
+			font.SetSize(atoi(size) * ui_scale());
 			PrefHandler::Default()->setInt32(PREF_HALF_FONT_SIZE,
 				(int32)atoi(size));
 			for (int32 i = 0; i < fTabView->CountTabs(); i++) {
@@ -1138,7 +1175,8 @@ TermWindow::MessageReceived(BMessage *message)
 		{
 			BFont font;
 			_ActiveTermView()->GetTermFont(&font);
-			float size = font.Size();
+			float size = roundf(font.Size() / ui_scale());
+				// the sizes to choose from are those at 100%
 
 			if (message->what == kIncreaseFontSize) {
 				if (size < 12)
@@ -1173,7 +1211,7 @@ TermWindow::MessageReceived(BMessage *message)
 					item->SetMarked(true);
 			}
 
-			font.SetSize(size);
+			font.SetSize(size * ui_scale());
 			PrefHandler::Default()->setInt32(PREF_HALF_FONT_SIZE, (int32)size);
 			for (int32 i = 0; i < fTabView->CountTabs(); i++) {
 				TermView* view = _TermViewAt(i);
