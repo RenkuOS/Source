@@ -872,14 +872,24 @@ BContainerWindow::InitLayout()
 			forFilePanel ? 0 : -1);
 		fCountContainer->GroupLayout()->AddView(hScrollBarContainer);
 
-		BSize size = PoseView()->HScrollBar()->MinSize();
-		if (forFilePanel) {
-			// Count view height is 1px smaller than scroll bar because it has
-			// no upper border.
-			size.height -= 1;
-		}
-		PoseView()->CountView()->SetExplicitMinSize(size);
+		_UpdateCountViewMinSize();
 	}
+}
+
+
+void
+BContainerWindow::_UpdateCountViewMinSize()
+{
+	if (PoseView()->HScrollBar() == NULL)
+		return;
+
+	BSize size = PoseView()->HScrollBar()->MinSize();
+	if (PoseView()->IsFilePanel()) {
+		// Count view height is 1px smaller than scroll bar because it has
+		// no upper border.
+		size.height -= 1;
+	}
+	PoseView()->CountView()->SetExplicitMinSize(size);
 }
 
 
@@ -1064,18 +1074,20 @@ BContainerWindow::FrameResized(float, float)
 		float offsetY = extent.top - PoseView()->Bounds().top;
 
 		// scroll when the size augmented, there is a negative offset
-		// and we have resized over the bottom right corner of the extent
+		// and we have resized over the bottom right corner of the extent,
+		// no further than to the corner, as when the window grows with the
+		// scale
 		BPoint scroll(B_ORIGIN);
 		if (offsetX < 0 && PoseView()->Bounds().right > extent.right
 			&& Bounds().Width() > fPreviousBounds.Width()) {
 			scroll.x = std::max(fPreviousBounds.Width() - Bounds().Width(),
-				offsetX);
+				std::max(offsetX, extent.right - PoseView()->Bounds().right));
 		}
 
 		if (offsetY < 0 && PoseView()->Bounds().bottom > extent.bottom
 			&& Bounds().Height() > fPreviousBounds.Height()) {
 			scroll.y = std::max(fPreviousBounds.Height() - Bounds().Height(),
-				offsetY);
+				std::max(offsetY, extent.bottom - PoseView()->Bounds().bottom));
 		}
 
 		if (scroll != B_ORIGIN)
@@ -1348,6 +1360,14 @@ void
 BContainerWindow::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
+		case B_FONTS_UPDATED:
+		case B_CONTROL_LOOK_UPDATED:
+			// the scroll bar may have changed its size
+			if (PoseView() != NULL)
+				_UpdateCountViewMinSize();
+			_inherited::MessageReceived(message);
+			break;
+
 		case B_CUT:
 		case B_COPY:
 		case B_PASTE:
