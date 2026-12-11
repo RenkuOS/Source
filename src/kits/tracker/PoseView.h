@@ -756,6 +756,7 @@ private:
 	float fListElemHeight;
 	float fListOffset;
 	float fPlainFontSize;
+	float fColumnMargin;
 	float fIconPoseHeight;
 	BPose* fDropTarget;
 	BPose* fAlreadySelectedDropTarget;
