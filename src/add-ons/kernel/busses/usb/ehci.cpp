@@ -1400,7 +1400,16 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 		return B_NO_MEMORY;
 	}
 
-	memset(bufferLog, 0, dataLength);
+	// Only an OUT buffer needs clearing, so that nothing stale is sent where
+	// the caller's vectors fall short of the length. An IN buffer is never
+	// read beyond what the controller stored in it: for an IN transaction
+	// the controller writes the number of bytes it received into the
+	// length field, and ReadIsochronousDescriptorChain() copies only those.
+	// On ARM the pool is mapped uncached, where clearing cost about 5 ms per
+	// MB on an AC100: a webcam queues 92 KB transfers for 10 KB of data, and
+	// the memset was nine tenths of the time spent queuing them.
+	if (!directionIn)
+		memset(bufferLog, 0, dataLength);
 
 	// Copy the caller's payload into the bounce buffer before any descriptor
 	// goes live in the periodic schedule. The iTDs below point only at this
