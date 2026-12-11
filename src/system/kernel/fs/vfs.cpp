@@ -6460,7 +6460,7 @@ common_fcntl(int fd, int op, size_t argument, bool kernel)
 		case F_DUPFD_CLOFORK:
 		{
 			WriteLocker contextLocker(context->lock);
-			status = new_fd_etc(context, descriptor.Get(), (int)argument);
+			status = dup_fd_etc(context, descriptor.Get(), (int)argument);
 			if (status >= 0) {
 				if (op == F_DUPFD_CLOEXEC)
 					fd_set_close_on_exec(context, status, true);

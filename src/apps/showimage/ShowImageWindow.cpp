@@ -131,6 +131,7 @@ ShowImageWindow::ShowImageWindow(BRect frame, const entry_ref& ref,
 	fImageView(NULL),
 	fStatusView(NULL),
 	fProgressWindow(new ProgressWindow()),
+	fPreloadForward(true),
 	fModified(false),
 	fFullScreen(false),
 	fShowCaption(true),
@@ -299,6 +300,7 @@ ShowImageWindow::~ShowImageWindow()
 	fProgressWindow->Quit();
 
 	_StopSlideShow();
+	delete fPrintSettings;
 }
 
 
@@ -385,7 +387,7 @@ ShowImageWindow::_BuildViewMenu(BMenu* menu, bool popupMenu)
 void
 ShowImageWindow::_UpdateOpenWithMenu(BMenu* menu)
 {
-	update_supporting_apps_menu(menu, fMimeType, MSG_OPEN_WITH, this);
+	update_supporting_apps_menu(menu, &fMimeType, MSG_OPEN_WITH, this);
 }
 
 
@@ -685,12 +687,14 @@ ShowImageWindow::MessageReceived(BMessage* message)
 				Show();
 			}
 
-			fMimeType = new BMimeType(message->FindString("mime"));
+			fMimeType.SetTo(message->FindString("mime"));
 			_UpdateOpenWithMenu(fOpenWithMenu);
 			_UpdateRatingMenu();
 			// Set width and height attributes of the currently showed file.
 			// This should only be a temporary solution.
 			_SaveWidthAndHeight();
+
+			_PreloadNeighbours();
 			break;
 		}
 
@@ -1332,17 +1336,26 @@ ShowImageWindow::_LoadImage(bool forward)
 
 	fProgressWindow->Start(this);
 
+	// The neighbours are preloaded once this image is shown, so that they
+	// do not compete with it for the disk.
+	fPreloadForward = forward;
+
+	return B_OK;
+}
+
+
+void
+ShowImageWindow::_PreloadNeighbours()
+{
 	// Preload previous/next images - two in the navigation direction, one
 	// in the opposite direction.
 
 	entry_ref nextRef = fNavigator.CurrentRef();
-	if (_PreloadImage(forward, nextRef))
-		_PreloadImage(forward, nextRef);
+	if (_PreloadImage(fPreloadForward, nextRef))
+		_PreloadImage(fPreloadForward, nextRef);
 
 	entry_ref previousRef = fNavigator.CurrentRef();
-	_PreloadImage(!forward, previousRef);
-
-	return B_OK;
+	_PreloadImage(!fPreloadForward, previousRef);
 }
 
 

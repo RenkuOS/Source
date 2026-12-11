@@ -67,6 +67,9 @@ public:
 			status_t			Lookup(const char* name, size_t length,
 									xfs_ino_t* id);
 private:
+			bool				_EntryFits(ShortFormEntry* entry);
+
+private:
 			Inode*				fInode;
 			ShortFormHeader*	fHeader;
 			uint16				fLastEntryOffset;

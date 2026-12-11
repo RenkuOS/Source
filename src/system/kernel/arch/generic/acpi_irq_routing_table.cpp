@@ -595,10 +595,13 @@ ensure_all_functions_matched(pci_module_info* pci, uint8 bus,
 					continue;
 				}
 
+				// Skip only this function: failing here would leave every
+				// other device unrouted too. It keeps its BIOS interrupt line
+				// and can still use MSI.
 				dprintf("WARNING: unable to find irq routing for PCI "
 					"%" B_PRIu8 ":%" B_PRIu8 ":%" B_PRIu8 ". Device may be "
 					"unstable / broken.\n", bus, device, function);
-				return B_ERROR;
+				continue;
 			}
 		}
 	}

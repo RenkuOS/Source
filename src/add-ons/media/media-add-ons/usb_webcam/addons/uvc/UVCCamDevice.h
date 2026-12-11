@@ -10,6 +10,9 @@
 
 #include "CamDevice.h"
 #include "USB_video.h"
+
+#include <DataIO.h>
+#include <TranslationDefs.h>
 #include <usb/USB_video.h>
 
 
@@ -25,6 +28,8 @@ public:
 	virtual status_t			SuggestVideoFrame(uint32 &width,
 									uint32 &height);
 	virtual status_t			AcceptVideoFrame(uint32 &width,
+									uint32 &height);
+	virtual status_t			PreferredVideoFrame(uint32 &width,
 									uint32 &height);
 	virtual void				AddParameters(BParameterGroup *group,
 									int32 &index);
@@ -46,8 +51,15 @@ private:
 			status_t			_ProbeCommitFormat();
 			status_t			_SelectBestAlternate();
 			status_t			_SelectIdleAlternate();
-			void 				_DecodeColor(unsigned char *dst,
-									unsigned char *src, int32 width,
+			bool				_CanDecodeMJPEG();
+			void				_AddResolutionParameter(
+									BParameterGroup* group);
+			void				_DecodeColor(uint8* dst, const uint8* src,
+									size_t srcLength, int32 width,
+									int32 height);
+			bool				_FindJPEGTranslator();
+			status_t			_DecodeMJPEG(uint8* dst, const uint8* src,
+									size_t srcLength, int32 width,
 									int32 height);
 
 			void				_AddProcessingParameter(BParameterGroup* group,
@@ -68,13 +80,26 @@ private:
 			usbvc_interface_header_descriptor *fHeaderDescriptor;
 
 			const BUSBEndpoint*	fInterruptIn;
+			const BUSBConfiguration* fVideoConfiguration;
+				// the configuration with the video interfaces
 			uint32				fControlIndex;
 			uint16				fControlRequestIndex;
 			uint32				fStreamingIndex;
 			uint32				fUncompressedFormatIndex;
-			uint32				fUncompressedFrameIndex;
 			uint32				fMJPEGFormatIndex;
-			uint32				fMJPEGFrameIndex;
+			uint32				fFormatIndex;
+			uint32				fFrameIndex;
+			uint32				fFrameInterval;
+			uint32				fPreferredWidth;
+			uint32				fPreferredHeight;
+				// the size chosen through the resolution parameter, used
+				// when the consumer leaves the size to the camera
+			bigtime_t			fResolutionChange;
+			bool				fCompressed;
+			bool				fJPEGTranslatorChecked;
+			bool				fHasJPEGTranslator;
+			translator_id		fJPEGTranslator;
+			BMallocIO			fDecodeBuffer;
 			uint32				fMaxVideoFrameSize;
 			uint32				fMaxPayloadTransferSize;
 

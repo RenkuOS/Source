@@ -460,7 +460,8 @@ BNetAddress::SetTo(const char* hostname, const char* protocol,
 	if (serviceEntry == NULL)
 		return B_ERROR;
 
-	return SetTo(hostname, serviceEntry->s_port);
+	// s_port is in network byte order, SetTo() takes it in host order
+	return SetTo(hostname, ntohs(serviceEntry->s_port));
 }
 
 

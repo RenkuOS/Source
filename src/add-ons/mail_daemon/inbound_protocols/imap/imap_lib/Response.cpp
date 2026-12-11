@@ -23,6 +23,11 @@
 namespace IMAP {
 
 
+// Limits that keep a misbehaving server from exhausting the stack or memory
+static const int32 kMaxListDepth = 64;
+static const int32 kMaxStringLength = 65536;
+
+
 // Note, the following alphabet is a modified base64; the '/' is replaced by
 // a ',' here.
 static const char kBase64Alphabet[64] = {
@@ -439,7 +444,8 @@ Response::Response()
 	:
 	fTag(0),
 	fContinuation(false),
-	fHasNextChar(false)
+	fHasNextChar(false),
+	fListDepth(0)
 {
 }
 
@@ -457,6 +463,7 @@ Response::Parse(BDataIO& stream, LiteralHandler* handler)
 	fTag = 0;
 	fContinuation = false;
 	fHasNextChar = false;
+	fListDepth = 0;
 
 	char begin = Next(stream);
 	if (begin == '*') {
@@ -539,12 +546,17 @@ void
 Response::ParseList(ArgumentList& arguments, BDataIO& stream, char start,
 	char end)
 {
+	if (fListDepth >= kMaxListDepth)
+		throw ParseException("Lists nested too deeply!");
+
 	Consume(stream, start);
 
 	ListArgument* argument = new ListArgument(start);
 	arguments.AddItem(argument);
 
+	fListDepth++;
 	char c = ParseLine(argument->List(), stream);
+	fListDepth--;
 	if (c != end)
 		throw ExpectedParseException(end, c);
 }
@@ -566,6 +578,8 @@ Response::ParseQuoted(ArgumentList& arguments, BDataIO& stream)
 		}
 		if (c == '\0')
 			break;
+		if (string.Length() >= kMaxStringLength)
+			throw ParseException("Quoted string too long!");
 
 		string += c;
 	}
@@ -639,6 +653,8 @@ Response::ExtractString(BDataIO& stream)
 			break;
 		if (c <= ' ' || strchr("()[]{}\"", c) != NULL)
 			return string;
+		if (string.Length() >= kMaxStringLength)
+			throw ParseException("String too long!");
 
 		string += Next(stream);
 	}

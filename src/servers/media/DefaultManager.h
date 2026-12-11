@@ -63,6 +63,7 @@ private:
 									bool quiet = false);
 			void				_FindAudioMixer();
 			void				_FindTimeSource();
+			void				_ForgetGoneNode(volatile media_node_id* id);
 
 			status_t			_ConnectMixerToOutput();
 

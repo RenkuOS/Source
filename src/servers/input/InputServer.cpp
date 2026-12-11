@@ -401,6 +401,14 @@ InputServer::ReadyToRun()
 status_t
 InputServer::_AcquireInput(BMessage& message, BMessage& reply)
 {
+	// Only one app_server gets the input: a new one only once the old one
+	// is gone (it was restarted).
+	team_info teamInfo;
+	if (fAppServerPort >= 0 && fAppServerTeam >= 0
+		&& get_team_info(fAppServerTeam, &teamInfo) == B_OK) {
+		return B_NOT_ALLOWED;
+	}
+
 	// TODO: it currently just gets everything we have
 	area_id area;
 	if (message.FindInt32("cursor area", &area) == B_OK) {
@@ -437,8 +445,18 @@ InputServer::_AcquireInput(BMessage& message, BMessage& reply)
 
 
 void
-InputServer::_ReleaseInput(BMessage* /*message*/)
+InputServer::_ReleaseInput(BMessage* message)
 {
+	// Only the app_server that has the input may release it. (The team in
+	// the message can't prove who sent it; a complete check would need the
+	// sender team from the kernel.)
+	team_info teamInfo;
+	if (message != NULL && fAppServerTeam >= 0
+		&& message->ReturnAddress().Team() != fAppServerTeam
+		&& get_team_info(fAppServerTeam, &teamInfo) == B_OK) {
+		return;
+	}
+
 	if (fCursorBuffer != NULL) {
 		fCursorBuffer = NULL;
 		delete_sem(fCursorSem);
@@ -449,6 +467,8 @@ InputServer::_ReleaseInput(BMessage* /*message*/)
 	}
 
 	delete_port(fAppServerPort);
+	fAppServerPort = -1;
+	fAppServerTeam = -1;
 }
 
 
@@ -726,6 +746,10 @@ InputServer::HandleSetModifierKey(BMessage* message, BMessage* reply)
 	int32 modifier, key;
 	if (message->FindInt32("modifier", &modifier) == B_OK
 		&& message->FindInt32("key", &key) == B_OK) {
+		// Key codes index the 128 bit key states.
+		if (key < 0 || key > 0x7f)
+			return B_BAD_VALUE;
+
 		switch (modifier) {
 			case B_CAPS_LOCK:
 				fKeys.caps_key = key;

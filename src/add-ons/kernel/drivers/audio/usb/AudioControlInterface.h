@@ -8,6 +8,11 @@
 #define _AUDIO_CONTROL_INTERFACE_H_
 
 
+// Before <hmulti_audio.h>: that pulls in <Debug.h>, whose ASSERT the kernel's
+// <debug.h> (from <lock.h>, for Device::fStreamLock) would redefine, an error
+// under -Werror. In this order <Debug.h> keeps the kernel's definition.
+#include <lock.h>
+
 #include <USB3.h>
 #include <KernelExport.h>
 #include <hmulti_audio.h>

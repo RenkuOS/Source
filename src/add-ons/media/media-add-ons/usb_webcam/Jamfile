@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src add-ons media media-add-ons usb_webcam ;
 
-UsePrivateHeaders drivers ;
+UsePrivateHeaders drivers shared ;
 
 usbKitLibraryName = libdevice.so ;
 
@@ -28,7 +28,7 @@ addonSources =
 	QuickCamDevice.cpp
 	SonixCamDevice.cpp
 	NW80xCamDevice.cpp
-#	UVCCamDevice.cpp UVCDeframer.cpp
+	UVCCamDevice.cpp UVCDeframer.cpp
 ;
 
 ## colorspace transforms sources
@@ -101,7 +101,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			CamRoster.cpp
 			CamSensor.cpp
 			CamStreamingDeframer.cpp
-			: be media $(usbKitLibraryName) [ TargetLibsupc++ ]
+			: be media translation $(usbKitLibraryName) [ TargetLibsupc++ ]
 		;
 	}
 }

@@ -1,0 +1,15 @@
+name			intel_bluetooth_firmwares
+version			20261120-1
+architecture	any
+summary			"Firmware for Intel Wireless 8260 and 8265 Bluetooth controllers"
+description		"Operational firmware and device configuration for the Intel Wireless 8260 and 8265 Bluetooth controllers, which the h2generic driver loads when the controller starts in its bootloader. The files come from linux-firmware."
+
+packager		"The Haiku build system"
+vendor			"Haiku Project"
+
+copyrights		"Intel Corporation"
+licenses		"Intel Bluetooth (firmware)"
+
+provides {
+	intel_bluetooth_firmwares = 20261120
+}

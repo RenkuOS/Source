@@ -43,6 +43,8 @@ struct VMAreaWiredRange : SinglyLinkedListLinkImpl<VMAreaWiredRange> {
 	size_t					size;
 	bool					writable;
 	bool					implicit;	// range created automatically
+	bool					wiringInProgress;
+		// lock_memory_etc() is still wiring the range's pages
 	VMAreaUnwiredWaiterList	waiters;
 
 	VMAreaWiredRange()
@@ -55,7 +57,8 @@ struct VMAreaWiredRange : SinglyLinkedListLinkImpl<VMAreaWiredRange> {
 		base(base),
 		size(size),
 		writable(writable),
-		implicit(implicit)
+		implicit(implicit),
+		wiringInProgress(false)
 	{
 	}
 
@@ -66,6 +69,7 @@ struct VMAreaWiredRange : SinglyLinkedListLinkImpl<VMAreaWiredRange> {
 		this->size = size;
 		this->writable = writable;
 		this->implicit = implicit;
+		this->wiringInProgress = false;
 	}
 
 	bool IntersectsWith(addr_t base, size_t size) const

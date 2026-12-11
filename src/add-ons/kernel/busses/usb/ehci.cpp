@@ -584,8 +584,13 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 	}
 
 	// create finisher service thread
+	// At xHCI's priority: the threads waiting for transfers are woken from
+	// here. Below the real-time priorities the scheduler lowers the
+	// effective priority of a thread that blocks before its quantum ends,
+	// as this one does after each batch, until busy threads of a lower
+	// priority keep it from running for a whole quantum.
 	fFinishThread = spawn_kernel_thread(FinishThread, "ehci finish thread",
-		B_NORMAL_PRIORITY, (void *)this);
+		B_URGENT_PRIORITY, (void *)this);
 	resume_thread(fFinishThread);
 
 	// Create semaphore the isochronous finisher thread will wait for
@@ -1245,9 +1250,14 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 	packetSize /= isochronousData->packet_count;
 	uint16 currentFrame;
 
-	if (packetSize > pipe->MaxPacketSize()) {
-		TRACE_ERROR(
-			"isochronous packetSize is bigger than pipe MaxPacketSize\n");
+	// A high bandwidth endpoint moves up to three packets in a microframe:
+	// that is what one of its iTD transactions may carry.
+	const size_t maxTransactionSize
+		= pipe->MaxPacketSize() * (pipe->MaxBurst() + 1);
+	if (packetSize > maxTransactionSize) {
+		TRACE_ERROR("isochronous packetSize %" B_PRIuSIZE " is bigger than "
+			"the %" B_PRIuSIZE " bytes the pipe moves in a microframe\n",
+			packetSize, maxTransactionSize);
 		return B_BAD_VALUE;
 	}
 
@@ -1275,7 +1285,7 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 				maxLength = length;
 		}
 		usePacketLengths = lengthSum == transfer->DataLength()
-			&& lengthSum > 0 && maxLength <= pipe->MaxPacketSize();
+			&& lengthSum > 0 && maxLength <= maxTransactionSize;
 	}
 
 	status_t result = transfer->InitKernelAccess();
@@ -1490,8 +1500,7 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 			| EHCI_ITD_ADDRESS(pipe->DeviceAddress());
 		itd->buffer_phy[1] |= EHCI_ITD_MAXPACKETSIZE(pipe->MaxPacketSize())
 				| EHCI_ITD_DIR(directionIn);
-		itd->buffer_phy[2]
-			|= EHCI_ITD_MUL((pipe->MaxPacketSize() >> EHCI_ITD_MAXPACKETSIZE_LENGTH) + 1);
+		itd->buffer_phy[2] |= EHCI_ITD_MUL(pipe->MaxBurst() + 1);
 
 		TRACE("isochronous filled itd buffer_phy[0,1,2] 0x%" B_PRIx32 ", 0x%"
 			B_PRIx32 " 0x%" B_PRIx32 "\n",

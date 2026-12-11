@@ -1337,6 +1337,10 @@ ipv6_send_routed_data(net_protocol* _protocol, struct net_route* route,
 	if (IN6_IS_ADDR_MULTICAST(&destination.sin6_addr))
 		buffer->msg_flags |= MSG_MCAST;
 
+	// The payload length is 16 bit; the header is not part of it, so with
+	// the header a packet can be larger than 0xffff (on loopback).
+	if (buffer->size > 0xffff)
+		return EMSGSIZE;
 	uint16 dataLength = buffer->size;
 
 	// Add IPv6 header
@@ -1344,9 +1348,6 @@ ipv6_send_routed_data(net_protocol* _protocol, struct net_route* route,
 	NetBufferPrepend<ip6_hdr> header(buffer);
 	if (header.Status() != B_OK)
 		return header.Status();
-
-	if (buffer->size > 0xffff)
-		return EMSGSIZE;
 
 	uint32 flowinfo = 0;
 		// TODO: fill in the flow id from somewhere
@@ -1717,7 +1718,7 @@ ipv6_process_ancillary_data_no_container(net_protocol* _protocol,
 			IPv6Header header;
 			if (gBufferModule->restore_header(buffer, 0,
 					&header, sizeof(ip6_hdr)) == B_OK
-				&& header.ProtocolVersion() != IPV6_VERSION) {
+				&& header.ProtocolVersion() == IPV6_VERSION) {
 				// header is OK, take hoplimit from it
 				hopLimit = header.header.ip6_hlim;
 			}

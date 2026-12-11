@@ -62,7 +62,9 @@ struct HciConnection : DoublyLinkedListLinkImpl<HciConnection> {
 	bool				authenticated;
 	bool				securityFailed;
 	bigtime_t			authenticatingUntil;
-		// a pairing or an authentication is under way until then
+		// a pairing or an authentication is under way until then; written
+		// by the event thread and read by L2CAP with atomic_set64() and
+		// atomic_get64(), as 64 bits can tear on 32-bit CPUs
 	uint8				securityRequests;
 	uint8				encryptionRequests;
 		// asked for by L2CAP, as nobody else did

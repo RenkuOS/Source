@@ -1161,8 +1161,9 @@ handle_signals(Thread* thread)
 					// Suspend the thread, unless there's already a signal to
 					// continue or kill pending.
 					locker.Lock();
+					thread_prepare_suspend();
 					bool resume = (thread->AllPendingSignals()
-								& (CONTINUE_SIGNALS | KILL_SIGNALS)) != 0;
+						& (CONTINUE_SIGNALS | KILL_SIGNALS)) != 0;
 					locker.Unlock();
 
 					if (!resume)
@@ -1291,7 +1292,18 @@ handle_signals(Thread* thread)
 
 		locker.Unlock();
 
-		setup_signal_frame(thread, &handler, signal, oldBlockMask);
+		if (setup_signal_frame(thread, &handler, signal, oldBlockMask)
+				!= B_OK) {
+			// The frame could not be written to the stack. Returning to the
+			// code that raised the signal would raise it again forever, so
+			// kill the team with SIGSEGV, as its handler could not run either.
+			{
+				InterruptsWriteSpinLocker teamLocker(thread->team_lock);
+				thread->team->SignalActionFor(SIGSEGV).sa_handler = SIG_DFL;
+			}
+			Signal segv(SIGSEGV, SEGV_ACCERR, EFAULT, thread->team->id);
+			send_signal_to_thread_forced(thread, segv);
+		}
 
 		// Reset sigsuspend_original_unblocked_mask. It would have been set by
 		// sigsuspend_internal(). In that case, above we set oldBlockMask
@@ -1392,6 +1404,21 @@ has_permission_to_signal(Team* team)
 }
 
 
+/*!	Interrupts a thread (even a running one) for signal delivery.
+*/
+static void
+signal_interrupt_thread(Thread* thread, bool kill)
+{
+	if (thread->state == B_THREAD_RUNNING) {
+		// Send a dummy ICI to interrupt the running thread
+		call_single_cpu(thread->cpu->cpu_num, NULL, NULL);
+	} else {
+		// Interrupt waiting thread (if it is waiting interruptibly)
+		thread_interrupt(thread, kill);
+	}
+}
+
+
 /*!	Delivers a signal to the \a thread, but doesn't handle the signal -- it just
 	makes sure the thread gets the signal, i.e. unblocks it if needed.
 
@@ -1440,6 +1467,8 @@ send_signal_to_thread_locked(Thread* thread, uint32 signalNumber,
 	else
 		thread->AddPendingSignal(signalNumber);
 
+	update_thread_signals_flag(thread);
+
 	// the thread has the signal reference, now
 	signalReference.Detach();
 
@@ -1453,16 +1482,14 @@ send_signal_to_thread_locked(Thread* thread, uint32 signalNumber,
 				mainThread->AddPendingSignal(SIGKILLTHR);
 
 				// wake up main thread
-				thread->going_to_suspend = false;
+				mainThread->going_to_suspend = false;
+				update_thread_signals_flag(mainThread);
 
 				SpinLocker locker(mainThread->scheduler_lock);
 				if (mainThread->state == B_THREAD_SUSPENDED)
 					scheduler_enqueue_in_run_queue(mainThread);
 				else
-					thread_interrupt(mainThread, true);
-				locker.Unlock();
-
-				update_thread_signals_flag(mainThread);
+					signal_interrupt_thread(mainThread, true);
 			}
 
 			// supposed to fall through
@@ -1476,7 +1503,7 @@ send_signal_to_thread_locked(Thread* thread, uint32 signalNumber,
 			if (thread->state == B_THREAD_SUSPENDED)
 				scheduler_enqueue_in_run_queue(thread);
 			else
-				thread_interrupt(thread, true);
+				signal_interrupt_thread(thread, true);
 
 			break;
 		}
@@ -1489,7 +1516,7 @@ send_signal_to_thread_locked(Thread* thread, uint32 signalNumber,
 			if (thread->state == B_THREAD_SUSPENDED)
 				scheduler_enqueue_in_run_queue(thread);
 			else
-				thread_interrupt(thread, false);
+				signal_interrupt_thread(thread, false);
 
 			break;
 		}
@@ -1522,19 +1549,15 @@ send_signal_to_thread_locked(Thread* thread, uint32 signalNumber,
 			break;
 		}
 		default:
-			// If the signal is not masked, interrupt the thread, if it is
-			// currently waiting (interruptibly).
+			// If the signal is not masked, interrupt the thread.
 			if ((thread->AllPendingSignals()
 						& (~thread->sig_block_mask | SIGNAL_TO_MASK(SIGCHLD)))
 					!= 0) {
-				// Interrupt thread if it was waiting
 				SpinLocker locker(thread->scheduler_lock);
-				thread_interrupt(thread, false);
+				signal_interrupt_thread(thread, false);
 			}
 			break;
 	}
-
-	update_thread_signals_flag(thread);
 
 	return B_OK;
 }
@@ -1696,6 +1719,8 @@ send_signal_to_team_locked(Team* team, uint32 signalNumber, Signal* signal,
 	else
 		team->AddPendingSignal(signalNumber);
 
+	update_team_threads_signal_flag(team);
+
 	// the team has the signal reference, now
 	signalReference.Detach();
 
@@ -1713,11 +1738,11 @@ send_signal_to_team_locked(Team* team, uint32 signalNumber, Signal* signal,
 				// wake up main thread
 				mainThread->going_to_suspend = false;
 
-				SpinLocker _(mainThread->scheduler_lock);
+				SpinLocker locker(mainThread->scheduler_lock);
 				if (mainThread->state == B_THREAD_SUSPENDED)
 					scheduler_enqueue_in_run_queue(mainThread);
 				else
-					thread_interrupt(mainThread, true);
+					signal_interrupt_thread(mainThread, true);
 			}
 			break;
 		}
@@ -1765,21 +1790,18 @@ send_signal_to_team_locked(Team* team, uint32 signalNumber, Signal* signal,
 
 			// fall through to interrupt threads
 		default:
-			// Interrupt all interruptibly waiting threads, if the signal is
-			// not masked.
+			// Interrupt all interruptable threads, if the signal is not masked.
 			for (Thread* thread = team->thread_list.First(); thread != NULL;
 					thread = team->thread_list.GetNext(thread)) {
 				sigset_t nonBlocked = ~thread->sig_block_mask
 					| SIGNAL_TO_MASK(SIGCHLD);
 				if ((thread->AllPendingSignals() & nonBlocked) != 0) {
-					SpinLocker _(thread->scheduler_lock);
-					thread_interrupt(thread, false);
+					SpinLocker locker(thread->scheduler_lock);
+					signal_interrupt_thread(thread, false);
 				}
 			}
 			break;
 	}
-
-	update_team_threads_signal_flag(team);
 
 	return B_OK;
 }
@@ -2492,7 +2514,8 @@ _user_set_signal_stack(const stack_t* newUserStack, stack_t* oldUserStack)
 				return B_NO_MEMORY;
 			if (onStack)
 				return B_NOT_ALLOWED;
-			if (!IS_USER_ADDRESS(newStack.ss_sp))
+			// The whole stack must be in userland.
+			if (!is_user_address_range(newStack.ss_sp, newStack.ss_size))
 				return B_BAD_VALUE;
 
 			thread->signal_stack_base = (addr_t)newStack.ss_sp;
