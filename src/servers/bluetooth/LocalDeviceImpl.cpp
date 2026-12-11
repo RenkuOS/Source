@@ -2192,6 +2192,9 @@ LocalDeviceImpl::Authenticate(uint16 handle)
 	newRequest->AddInt16("eventExpected", HCI_EVENT_CMD_STATUS);
 	newRequest->AddInt16("opcodeExpected", PACK_OPCODE(OGF_LINK_CONTROL, OCF_AUTH_REQUESTED));
 
+	// the controller asks for the key of the device first: when the link
+	// is authenticated long after it came up, no other request waits for it
+	newRequest->AddInt16("eventExpected", HCI_EVENT_LINK_KEY_REQ);
 	newRequest->AddInt16("eventExpected", HCI_EVENT_AUTH_COMPLETE);
 
 	AddWantedEvent(newRequest);
