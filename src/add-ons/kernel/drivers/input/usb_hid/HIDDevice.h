@@ -60,6 +60,9 @@ private:
 			uint8				fEndpointAddress;
 
 			int32				fTransferScheduled;
+			bigtime_t			fRetryDelay;
+			bigtime_t			fFirstError;
+			bool				fResetSent;
 			size_t				fTransferBufferSize;
 			uint8 *				fTransferBuffer;
 

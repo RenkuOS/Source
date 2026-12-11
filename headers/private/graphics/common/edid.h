@@ -175,6 +175,9 @@ extern "C" {
 #endif
 
 void edid_decode(edid1_info *edid, const edid1_raw *raw);
+void edid_decode_blocks(edid1_info *edid, const edid1_raw *raw,
+	uint32 blockCount);
+bool edid_is_hdmi_sink(const edid1_info *edid);
 void edid_dump(edid1_info *edid);
 
 #ifdef __cplusplus

@@ -15,11 +15,21 @@
 #include <netinet6/in6.h>
 
 class AutoconfigClient;
+class DHCPv6Client;
+class SLAACClient;
+
+
+// from the net_server: the user asked to join a network on this device
+static const uint32 kMsgUserJoiningNetwork = 'ujnw';
+// from the net_server: the interface got its address by DHCP
+static const uint32 kMsgInterfaceConfigured = 'ifcf';
 
 class AutoconfigLooper : public BLooper {
 public:
 								AutoconfigLooper(BMessenger target,
-									const char* device);
+									const char* device,
+									bool autoIPv4 = true,
+									bool autoIPv6 = true);
 	virtual						~AutoconfigLooper();
 
 	virtual	void				MessageReceived(BMessage* message);
@@ -28,7 +38,10 @@ public:
 
 private:
 			void				_RemoveClient();
+			void				_RemoveSLAAC();
+			void				_RemoveDHCPv6();
 			void				_ConfigureIPv4();
+			void				_ConfigureIPv6();
 			void				_ConfigureIPv4Failed();
 			void				_ReadyToRun();
 			void				_NetworkMonitorNotification(BMessage* message);
@@ -36,8 +49,15 @@ private:
 			BMessenger			fTarget;
 			BString				fDevice;
 			AutoconfigClient*	fCurrentClient;
+			SLAACClient*		fSLAACClient;
+			DHCPv6Client*		fDHCPv6Client;
 			int32				fLastMediaStatus;
 			bool				fJoiningNetwork;
+			bool				fConfigured;
+			bigtime_t			fJoinStarted;
+			bigtime_t			fJoinTimeout;
+			bool				fAutoIPv4;
+			bool				fAutoIPv6;
 };
 
 #endif	// AUTOCONFIG_LOOPER_H

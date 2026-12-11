@@ -103,6 +103,10 @@ private:
 			mixer_chan_info*	fMixerChannelInfo; // array
 			int					fMixerChannelCount;
 			float*				fMixBuffer;
+			// As big as fMixBuffer. A buffer that straddles the
+			// ring's end is resampled here in one piece and then copied in
+			// two (BufferReceived()).
+			float*				fStageBuffer;
 			int32				fMixBufferFrameRate;
 			int					fMixBufferFrameCount;
 			int32				fLastDataFrameWritten;

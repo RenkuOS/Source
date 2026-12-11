@@ -43,6 +43,7 @@ public:
 						/* throw (TransportException) */;
 	bool			CheckAbort() const;
 	bool			IsPrintToFileCanceled() const;
+	bool			IsCanceled() const;
 	const string&	LastError() const;
 
 protected:
@@ -57,6 +58,7 @@ private:
 	PFN_exit_transport	fExitTransport;
 	BDataIO*			fDataStream;
 	bool				fAbort;
+	bool				fCanceled;
 	string				fLastErrorString;
 };
 

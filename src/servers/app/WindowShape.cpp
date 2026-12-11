@@ -7,6 +7,7 @@
 #include "WindowShape.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 
 
@@ -19,29 +20,41 @@ static const int32 kShadowMargin = 15;
 static const int32 kShadowOffset = 4;
 static const uint8 kShadowAlpha = 96;
 
+// On a dark desktop a shadow doesn't show. The window has a glow round it instead,
+// with nothing to say where the light comes from.
+static const uint8 kGlowAlpha = 160;
+
 
 static uint8* sCoverage[kMaxCornerRadius + 1];
+static pthread_once_t sCoverageOnce = PTHREAD_ONCE_INIT;
 static uint8 sShadowProfile[2 * kShadowMargin + 1];
 static bool sShadowProfileValid = false;
 
 
 WindowShape::WindowShape()
 	:
-	fHasShadow(false)
+	fHasShadow(false),
+	fIsGlow(false),
+	fGlowColor(make_color(0, 0, 0))
 {
 }
 
 
 bool
 WindowShape::SetTo(const std::vector<Decorator::ShapeRect>& shape,
-	const BRegion& fullRegion, bool hasShadow)
+	const BRegion& fullRegion, bool hasShadow, bool isGlow,
+	rgb_color glowColor)
 {
-	if (shape == fShape && hasShadow == fHasShadow && fullRegion == fFullRegion)
+	if (shape == fShape && hasShadow == fHasShadow && isGlow == fIsGlow
+		&& glowColor == fGlowColor && fullRegion == fFullRegion) {
 		return false;
+	}
 
 	fShape = shape;
 	fFullRegion = fullRegion;
 	fHasShadow = hasShadow;
+	fIsGlow = isGlow;
+	fGlowColor = glowColor;
 
 	fCorners.clear();
 	fShadowRects.clear();
@@ -58,10 +71,12 @@ WindowShape::SetTo(const std::vector<Decorator::ShapeRect>& shape,
 			if (radius <= 0)
 				continue;
 
+			// The corners must lie on whole pixels, as the regions do: from
+			// fractional coordinates, a corner would cover radius + 1 pixels.
 			float left = kind == LEFT_TOP || kind == LEFT_BOTTOM
-				? rect.rect.left : rect.rect.right - radius + 1;
+				? floorf(rect.rect.left) : ceilf(rect.rect.right) - radius + 1;
 			float top = kind == LEFT_TOP || kind == RIGHT_TOP
-				? rect.rect.top : rect.rect.bottom - radius + 1;
+				? floorf(rect.rect.top) : ceilf(rect.rect.bottom) - radius + 1;
 
 			Corner corner;
 			corner.frame.Set(left, top, left + radius - 1, top + radius - 1);
@@ -78,8 +93,11 @@ WindowShape::SetTo(const std::vector<Decorator::ShapeRect>& shape,
 	BRegion covered;
 	for (size_t i = 0; i < shape.size(); i++) {
 		BRegion opaque(shape[i].rect);
+		// Compare with the whole pixels the region covers, as the corners
+		// were snapped to them above.
+		const BRect bounds = opaque.Frame();
 		for (size_t k = 0; k < fCorners.size(); k++) {
-			if (shape[i].rect.Contains(fCorners[k].frame))
+			if (bounds.Contains(fCorners[k].frame))
 				opaque.Exclude(fCorners[k].frame);
 		}
 		covered.Include(&opaque);
@@ -97,7 +115,8 @@ WindowShape::SetTo(const std::vector<Decorator::ShapeRect>& shape,
 		fShadowFrame = BRect();
 		for (size_t i = 0; i < shape.size(); i++) {
 			BRect rect = shape[i].rect;
-			rect.OffsetBy(0, kShadowOffset);
+			if (!isGlow)
+				rect.OffsetBy(0, kShadowOffset);
 			fShadowRects.push_back(rect);
 			fShadowFrame = fShadowFrame.IsValid() ? fShadowFrame | rect : rect;
 		}
@@ -109,15 +128,39 @@ WindowShape::SetTo(const std::vector<Decorator::ShapeRect>& shape,
 }
 
 
-/*static*/ const uint8*
-WindowShape::CoverageFor(int32 radius)
+bool
+WindowShape::Contains(const BPoint& where) const
 {
-	if (radius <= 0 || radius > kMaxCornerRadius)
-		return NULL;
+	if (!fEdgeRegion.Contains(where))
+		return true;
 
-	if (sCoverage[radius] != NULL)
-		return sCoverage[radius];
+	for (size_t i = 0; i < fCorners.size(); i++) {
+		const Corner& corner = fCorners[i];
+		if (!corner.frame.Contains(where))
+			continue;
 
+		const uint8* coverage = CoverageFor(corner.radius);
+		if (coverage == NULL)
+			return true;
+
+		int32 column = (int32)(where.x - corner.frame.left);
+		int32 row = (int32)(where.y - corner.frame.top);
+		if (corner.kind == RIGHT_TOP || corner.kind == RIGHT_BOTTOM)
+			column = corner.radius - 1 - column;
+		if (corner.kind == LEFT_BOTTOM || corner.kind == RIGHT_BOTTOM)
+			row = corner.radius - 1 - row;
+
+		return coverage[row * corner.radius + column] >= 128;
+	}
+	return true;
+}
+
+
+/*!	Builds the coverage of a corner of the given radius.
+*/
+static uint8*
+build_coverage(int32 radius)
+{
 	uint8* coverage = (uint8*)malloc(radius * radius);
 	if (coverage == NULL)
 		return NULL;
@@ -138,8 +181,28 @@ WindowShape::CoverageFor(int32 radius)
 		}
 	}
 
-	sCoverage[radius] = coverage;
 	return coverage;
+}
+
+
+static void
+build_all_coverages()
+{
+	for (int32 radius = 1; radius <= kMaxCornerRadius; radius++)
+		sCoverage[radius] = build_coverage(radius);
+}
+
+
+/*static*/ const uint8*
+WindowShape::CoverageFor(int32 radius)
+{
+	if (radius <= 0 || radius > kMaxCornerRadius)
+		return NULL;
+
+	// Window threads, the input thread and the compositor all get here:
+	// build the tables once, for all radii.
+	pthread_once(&sCoverageOnce, &build_all_coverages);
+	return sCoverage[radius];
 }
 
 
@@ -177,4 +240,11 @@ WindowShape::ShadowOffset()
 WindowShape::ShadowAlpha()
 {
 	return kShadowAlpha;
+}
+
+
+/*static*/ uint8
+WindowShape::GlowAlpha()
+{
+	return kGlowAlpha;
 }

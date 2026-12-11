@@ -23,6 +23,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <syslog.h>
 
 #include <Debug.h>
@@ -37,14 +38,18 @@
 #include <Region.h>
 #include <Roster.h>
 
+#include <DeskbarPrivate.h>
 #include <PrivateScreen.h>
 #include <ServerProtocol.h>
 #include <ServerReadOnlyMemory.h>
 #include <ViewPrivate.h>
 #include <WindowInfo.h>
+#include <driver_settings.h>
+#include <syscalls.h>
 
 #include "AppServer.h"
 #include "ClickTarget.h"
+#include "Compositor.h"
 #include "DecorManager.h"
 #include "DesktopSettingsPrivate.h"
 #include "DrawingEngine.h"
@@ -54,10 +59,12 @@
 #include "Screen.h"
 #include "ScreenManager.h"
 #include "ServerApp.h"
+#include "ServerBitmap.h"
 #include "ServerConfig.h"
 #include "ServerCursor.h"
 #include "ServerWindow.h"
 #include "SystemPalette.h"
+#include "WindowBuffer.h"
 #include "WindowPrivate.h"
 #include "Window.h"
 #include "Workspace.h"
@@ -74,6 +81,10 @@
 #else
 #	define STRACE(a) ;
 #endif
+
+
+// A window restored this long after the last click wasn't restored by it.
+static const bigtime_t kRestoreClickTimeout = 1000000;
 
 
 static inline float
@@ -442,10 +453,12 @@ Desktop::Desktop(uid_t userID, const char* targetScreen)
 	fViewUnderMouse(B_NULL_TOKEN),
 	fLastMousePosition(B_ORIGIN),
 	fLastMouseButtons(0),
+	fLastMouseDownTime(0),
 
 	fFocus(NULL),
 	fFront(NULL),
-	fBack(NULL)
+	fBack(NULL),
+	fKeepWindowPreviews(0)
 {
 	memset(fLastWorkspaceFocus, 0, sizeof(fLastWorkspaceFocus));
 
@@ -470,6 +483,9 @@ Desktop::Desktop(uid_t userID, const char* targetScreen)
 
 Desktop::~Desktop()
 {
+	// its thread uses the desktop
+	fCompositor.Unset();
+
 	delete_area(fSharedReadOnlyArea);
 	delete_port(fMessagePort);
 
@@ -525,7 +541,43 @@ Desktop::Init()
 		return B_ERROR;
 	}
 
+	// Restore the rotation, which belongs to the screen like the brightness
+	{
+		Screen* screen = fVirtualScreen.ScreenAt(0);
+		monitor_info info;
+		bool hasInfo = (screen->GetMonitorInfo(info) == B_OK);
+
+		screen_configuration* stored = fWorkspaces[0]
+			.StoredScreenConfiguration().BestFit(screen->ID(),
+				hasInfo ? &info : NULL);
+		if (stored != NULL && stored->rotation != 0
+			&& screen->SetRotation(stored->rotation) == B_OK) {
+			fVirtualScreen.UpdateFrame();
+
+			screen_configuration* current = fWorkspaces[0]
+				.CurrentScreenConfiguration().GetByID(screen->ID());
+			if (current != NULL)
+				current->frame = screen->Frame();
+		}
+	}
+
 	HWInterface()->SetDPMSMode(B_DPMS_ON);
+
+	// The compositor builds the screen in the back buffer, which not every kind
+	// of screen has. Safe mode is the way back if it doesn't work on a machine.
+	if (fSettings->CompositedDesktop() && HWInterface()->IsDoubleBuffered()
+		&& !_IsSafeMode()) {
+		fCompositor.SetTo(new(std::nothrow) Compositor(this));
+		if (fCompositor.IsSet() && fCompositor->InitCheck() != B_OK)
+			fCompositor.Unset();
+		if (fCompositor.IsSet()) {
+			HWInterface()->SetPageFlipping(true);
+			fCompositor->SetGlass(fSettings->CompositedGlass(),
+				fSettings->CompositedGlassOpacity());
+		}
+	}
+	debug_printf("app_server: desktop is %scomposited\n",
+		fCompositor.IsSet() ? "" : "not ");
 
 	// Restore brightness
 	{
@@ -757,6 +809,8 @@ Desktop::SetLastMouseState(const BPoint& position, int32 buttons,
 	Window* windowUnderMouse)
 {
 	// The all-window-lock is write-locked.
+	if (buttons != 0 && fLastMouseButtons == 0)
+		fLastMouseDownTime = system_time();
 	fLastMousePosition = position;
 	fLastMouseButtons = buttons;
 
@@ -1002,6 +1056,91 @@ Desktop::SetBrightness(int32 id, float brightness)
 }
 
 
+/*!	The frame of a screen in \a mode, turned by \a degrees */
+static BRect
+rotated_screen_frame(const display_mode& mode, int32 degrees)
+{
+	if (degrees == 90 || degrees == 270)
+		return BRect(0, 0, mode.virtual_height - 1, mode.virtual_width - 1);
+	return BRect(0, 0, mode.virtual_width - 1, mode.virtual_height - 1);
+}
+
+
+/*!	Turns screen \a id by \a degrees clockwise. Like the brightness, the
+	rotation belongs to the screen rather than to a workspace, and is kept for
+	the next boot in the first workspace's configuration.
+*/
+status_t
+Desktop::SetScreenRotation(int32 id, int32 degrees)
+{
+	if (!::HWInterface::IsValidRotation(degrees))
+		return B_BAD_VALUE;
+
+	AutoWriteLocker _(fWindowLock);
+
+	Screen* screen = fVirtualScreen.ScreenByID(id);
+	if (screen == NULL)
+		return B_NAME_NOT_FOUND;
+	if (screen->Rotation() == degrees)
+		return B_OK;
+
+	_SuspendDirectFrameBufferAccess();
+
+	{
+		AutoWriteLocker locker(fScreenLock);
+
+		status_t status = screen->SetRotation(degrees);
+		if (status != B_OK) {
+			locker.Unlock();
+
+			// The screen may have been given a new, blank back buffer.
+			_ScreenChanged(screen);
+			_ResumeDirectFrameBufferAccess();
+			return status;
+		}
+	}
+
+	// The screen's frame turns with it, whatever the mode in each workspace
+	for (int32 workspace = 0; workspace < kMaxWorkspaces; workspace++) {
+		screen_configuration* current = fWorkspaces[workspace]
+			.CurrentScreenConfiguration().GetByID(id);
+		if (current == NULL)
+			continue;
+
+		current->frame = rotated_screen_frame(current->mode, degrees);
+	}
+
+	monitor_info info;
+	bool hasInfo = screen->GetMonitorInfo(info) == B_OK;
+
+	ScreenConfigurations& stored = fWorkspaces[0].StoredScreenConfiguration();
+	screen_configuration* previous = stored.BestFit(id,
+		hasInfo ? &info : NULL);
+
+	display_mode mode;
+	float brightness = 1.0f;
+	if (previous != NULL) {
+		mode = previous->mode;
+		brightness = previous->brightness;
+	} else
+		screen->GetMode(mode);
+
+	if (stored.Set(id, hasInfo ? &info : NULL,
+			rotated_screen_frame(mode, degrees), mode, brightness) == B_OK) {
+		screen_configuration* configuration = stored.BestFit(id,
+			hasInfo ? &info : NULL);
+		if (configuration != NULL)
+			configuration->rotation = degrees;
+		StoreWorkspaceConfiguration(0);
+	}
+
+	_ScreenChanged(screen);
+	_ResumeDirectFrameBufferAccess();
+
+	return B_OK;
+}
+
+
 status_t
 Desktop::LockDirectScreen(team_id team)
 {
@@ -1009,8 +1148,11 @@ Desktop::LockDirectScreen(team_id team)
 	// which would make this method superfluous.
 
 	status_t status = fDirectScreenLock.LockWithTimeout(1000000L);
-	if (status == B_OK)
+	if (status == B_OK) {
 		fDirectScreenTeam = team;
+		if (fCompositor.IsSet())
+			fCompositor->ScreenTaken();
+	}
 
 	return status;
 }
@@ -1022,6 +1164,8 @@ Desktop::UnlockDirectScreen(team_id team)
 	if (fDirectScreenTeam == team) {
 		fDirectScreenLock.Unlock();
 		fDirectScreenTeam = -1;
+		if (fCompositor.IsSet())
+			fCompositor->ScreenReleased();
 		return B_OK;
 	}
 
@@ -1070,9 +1214,11 @@ Desktop::SetWorkspace(int32 index, bool moveFocusWindow)
 status_t
 Desktop::SetWorkspacesLayout(int32 newColumns, int32 newRows)
 {
-	int32 newCount = newColumns * newRows;
-	if (newCount < 1 || newCount > kMaxWorkspaces)
+	// Check each factor, so the product can't wrap around.
+	if (newColumns < 1 || newRows < 1 || newColumns > kMaxWorkspaces
+		|| newRows > kMaxWorkspaces || newColumns * newRows > kMaxWorkspaces)
 		return B_BAD_VALUE;
+	int32 newCount = newColumns * newRows;
 
 	if (!LockAllWindows())
 		return B_ERROR;
@@ -1249,6 +1395,18 @@ Desktop::ActivateWindow(Window* window)
 		// Unlike WindowAction(), this is called from the application itself,
 		// so we will just unminimize the window here.
 		window->SetMinimized(false);
+
+		// It pours out of the point that was clicked to restore it, such as
+		// its entry in the Deskbar. Without a click, as when the application
+		// restores it itself, it pours out of the Deskbar.
+		Compositor* compositor = GetCompositor();
+		if (compositor != NULL && DesktopSettings(this).CompositedLampEffect()) {
+			BPoint point = fLastMousePosition;
+			if (system_time() - fLastMouseDownTime > kRestoreClickTimeout)
+				_DeskbarPointFor(window, point);
+			compositor->StartRestoreLamp(window, point);
+		}
+
 		ShowWindow(window);
 	}
 
@@ -1350,7 +1508,7 @@ Desktop::SendWindowBehind(Window* window, Window* behindOf, bool sendStack)
 	_RebuildClippingForAllWindows(dummy);
 
 	// only redraw the top layer window to avoid flicker
-	if (sendStack) {
+	if (sendStack && !fCompositor.IsSet()) {
 		// mark everything dirty that is no longer visible
 		BRegion clean(window->VisibleRegion());
 		dirty.Exclude(&clean);
@@ -1473,6 +1631,8 @@ Desktop::HideWindow(Window* window, bool fromMinimize)
 		}
 	}
 
+	window->ReleaseBuffer(fKeepWindowPreviews > 0);
+
 	NotifyWindowHidden(window, fromMinimize);
 
 	UnlockAllWindows();
@@ -1489,6 +1649,15 @@ Desktop::MinimizeWindow(Window* window, bool minimize)
 		return;
 
 	if (minimize && !window->IsHidden()) {
+		// It pours into the Deskbar, or where it was minimized from if there
+		// is none.
+		Compositor* compositor = GetCompositor();
+		if (compositor != NULL && DesktopSettings(this).CompositedLampEffect()) {
+			BPoint point = fLastMousePosition;
+			_DeskbarPointFor(window, point);
+			compositor->StartMinimizeLamp(window, point);
+		}
+
 		HideWindow(window, true);
 		window->SetMinimized(minimize);
 		NotifyWindowMinimized(window, minimize);
@@ -1499,6 +1668,49 @@ Desktop::MinimizeWindow(Window* window, bool minimize)
 	}
 
 	UnlockAllWindows();
+}
+
+
+/*!	The point of the Deskbar nearest to \a window, a little inside it, for
+	the window to pour into as it is minimized. app_server doesn't know where
+	the window's own entry is. Returns false if the Deskbar can't be seen.
+	The window lock must be held.
+*/
+bool
+Desktop::_DeskbarPointFor(const Window* window, BPoint& point)
+{
+	static const float kInset = 8;
+
+	// Its main window is the largest one it shows; the others are menus and
+	// tool tips.
+	BRect deskbar;
+	float largest = -1;
+	for (Window* other = fAllWindows.FirstWindow(); other != NULL;
+			other = other->NextWindow(kAllWindowList)) {
+		if (other->IsHidden() || !other->InWorkspace(fCurrentWorkspace)
+			|| other->ServerWindow()->App() == NULL
+			|| strcasecmp(other->ServerWindow()->App()->Signature(),
+				kDeskbarSignature) != 0) {
+			continue;
+		}
+		const BRect frame = other->Frame();
+		const float area = frame.Width() * frame.Height();
+		if (area > largest) {
+			largest = area;
+			deskbar = frame;
+		}
+	}
+	if (largest < 0)
+		return false;
+
+	const BRect frame = window->Frame();
+	const BPoint middle((frame.left + frame.right) / 2,
+		(frame.top + frame.bottom) / 2);
+	deskbar.InsetBy(min_c(kInset, deskbar.Width() / 2),
+		min_c(kInset, deskbar.Height() / 2));
+	point.x = max_c(deskbar.left, min_c(middle.x, deskbar.right));
+	point.y = max_c(deskbar.top, min_c(middle.y, deskbar.bottom));
+	return true;
 }
 
 
@@ -1557,30 +1769,41 @@ Desktop::MoveWindowBy(Window* window, float x, float y, int32 workspace)
 	BRegion background;
 	_RebuildClippingForAllWindows(background);
 
-	// construct the region that is possible to be blitted
-	// to move the contents of the window
-	BRegion copyRegion(window->VisibleRegion());
-	copyRegion.OffsetBy((int32)-x, (int32)-y);
-	copyRegion.IntersectWith(&newDirtyRegion);
-		// newDirtyRegion == the windows old visible region
+	if (fCompositor.IsSet()) {
+		// The contents moved along with the window's buffer. Only what could
+		// not be drawn at the old position needs a redraw, which is what was
+		// left or above the screen.
+		newDirtyRegion.OffsetBy((int32)x, (int32)y);
+		BRegion revealed(window->VisibleRegion());
+		revealed.Exclude(&newDirtyRegion);
+		if (revealed.CountRects() > 0)
+			window->ProcessDirtyRegion(revealed);
+	} else {
+		// construct the region that is possible to be blitted
+		// to move the contents of the window
+		BRegion copyRegion(window->VisibleRegion());
+		copyRegion.OffsetBy((int32)-x, (int32)-y);
+		copyRegion.IntersectWith(&newDirtyRegion);
+			// newDirtyRegion == the windows old visible region
 
-	// include the the new visible region of the window being
-	// moved into the dirty region (for now)
-	newDirtyRegion.Include(&window->VisibleRegion());
+		// include the the new visible region of the window being
+		// moved into the dirty region (for now)
+		newDirtyRegion.Include(&window->VisibleRegion());
 
-	// NOTE: Having all windows locked should prevent any
-	// problems with locking the drawing engine here.
-	if (GetDrawingEngine()->LockParallelAccess()) {
-		GetDrawingEngine()->CopyRegion(&copyRegion, (int32)x, (int32)y);
-		GetDrawingEngine()->UnlockParallelAccess();
+		// NOTE: Having all windows locked should prevent any
+		// problems with locking the drawing engine here.
+		if (GetDrawingEngine()->LockParallelAccess()) {
+			GetDrawingEngine()->CopyRegion(&copyRegion, (int32)x, (int32)y);
+			GetDrawingEngine()->UnlockParallelAccess();
+		}
+
+		// in the dirty region, exclude the parts that we
+		// could move by blitting
+		copyRegion.OffsetBy((int32)x, (int32)y);
+		newDirtyRegion.Exclude(&copyRegion);
+
+		MarkDirty(newDirtyRegion);
 	}
-
-	// in the dirty region, exclude the parts that we
-	// could move by blitting
-	copyRegion.OffsetBy((int32)x, (int32)y);
-	newDirtyRegion.Exclude(&copyRegion);
-
-	MarkDirty(newDirtyRegion);
 	_SetBackground(background);
 	_WindowChanged(window);
 
@@ -1652,7 +1875,14 @@ Desktop::ResizeWindowBy(Window* window, float x, float y)
 	tmp.Exclude(&previousVisibleContentRegion);
 	exposeRegion.Include(&tmp);
 
-	MarkDirty(newDirtyRegion, exposeRegion);
+	if (fCompositor.IsSet()) {
+		// other windows didn't lose anything
+		newDirtyRegion.IntersectWith(&window->VisibleRegion());
+		exposeRegion.IntersectWith(&window->VisibleRegion());
+		window->TopLayerStackWindow()->ProcessDirtyRegion(newDirtyRegion,
+			exposeRegion);
+	} else
+		MarkDirty(newDirtyRegion, exposeRegion);
 	_SetBackground(background);
 	_WindowChanged(window);
 
@@ -1747,6 +1977,11 @@ Desktop::AddWindow(Window *window)
 {
 	LockAllWindows();
 
+	// The decorator changed while it was being made: after it was given
+	// one, but before it was among the windows ReloadDecor() goes through.
+	if (window->DecoratorGeneration() != gDecorManager.Generation())
+		window->ReloadDecor();
+
 	fAllWindows.AddWindow(window);
 	if (!window->IsNormal())
 		fSubsetWindows.AddWindow(window);
@@ -1831,7 +2066,10 @@ Desktop::ColorUpdated(Window* window, color_which which, rgb_color color)
 {
 	AutoWriteLocker _(fWindowLock);
 
-	window->TopView()->ColorUpdated(which, color);
+	// A window just created has no views until its client sends them; they
+	// take the colors as they are by then.
+	if (window->TopView() != NULL)
+		window->TopView()->ColorUpdated(which, color);
 
 	switch (which) {
 		case B_WINDOW_TAB_COLOR:
@@ -1958,7 +2196,8 @@ Desktop::SetWindowFeel(Window* window, window_feel newFeel)
 			visibleBefore.Exclude(&visibleAfter);
 			dirty.Include(&visibleBefore);
 
-			MarkDirty(dirty);
+			if (!fCompositor.IsSet())
+				MarkDirty(dirty);
 		}
 	}
 
@@ -2010,11 +2249,40 @@ Desktop::WindowAt(BPoint where)
 {
 	for (Window* window = CurrentWindows().LastWindow(); window;
 			window = window->PreviousWindow(fCurrentWorkspace)) {
-		if (window->IsVisible() && window->VisibleRegion().Contains(where))
+		if (window->IsVisible() && window->VisibleRegion().Contains(where)
+			&& window->ShapeContains(where)) {
 			return window->StackedWindowAt(where);
+		}
 	}
 
 	return NULL;
+}
+
+
+/*!	Starts dragging the window of \a team with \a clientToken, as if its title
+	tab had been grabbed. This is only done while the primary mouse button is
+	held down on one of the team's windows.
+*/
+status_t
+Desktop::BeginWindowDrag(int32 clientToken, team_id team)
+{
+	AutoWriteLocker _(fWindowLock);
+
+	Window* window = FindWindowByClientToken(clientToken, team);
+	if (window == NULL)
+		return B_BAD_VALUE;
+
+	if ((fLastMouseButtons & B_PRIMARY_MOUSE_BUTTON) == 0
+		|| fMouseEventWindow != NULL || !window->IsVisible()
+		|| !window->InWorkspace(fCurrentWorkspace)) {
+		return B_NOT_ALLOWED;
+	}
+
+	Window* underMouse = WindowAt(fLastMousePosition);
+	if (underMouse == NULL || underMouse->ServerWindow()->ClientTeam() != team)
+		return B_NOT_ALLOWED;
+
+	return window->BeginDrag(fLastMousePosition) ? B_OK : B_NOT_ALLOWED;
 }
 
 
@@ -2253,6 +2521,28 @@ Desktop::Redraw()
 {
 	BRegion dirty(fVirtualScreen.Frame());
 	MarkDirty(dirty);
+}
+
+
+/*!	The windows' shadows or rounded corners have been switched on or off. The
+	windows on other workspaces follow when their clipping is rebuilt.
+*/
+void
+Desktop::WindowShapesChanged()
+{
+	AutoWriteLocker _(fWindowLock);
+
+	if (!fCompositor.IsSet())
+		return;
+
+	BRegion background;
+	_RebuildClippingForAllWindows(background);
+	_SetBackground(background);
+
+	// Rounding a corner doesn't change the bounds of a window, so the compositor
+	// can't see that anything has changed.
+	BRegion dirty(fVirtualScreen.Frame());
+	fCompositor->Composite(dirty);
 }
 
 
@@ -2521,6 +2811,279 @@ Desktop::WriteWindowOrder(int32 workspace, BPrivate::LinkSender& sender)
 	sender.Flush();
 
 	UnlockSingleWindow();
+}
+
+
+/*!	The source pixels, \a from up to \a to, of the pixel \a index of \a count,
+	when \a length pixels from \a start are scaled to \a count. Only \a first
+	to \a last can be read; the pixels next to them stand in for the others.
+	At most 4096 pixels are taken, so that the sums of a 4096 by 4096 block
+	still fit into 32 bits.
+*/
+static void
+preview_span(int32 index, int32 count, int32 start, int32 length,
+	int32 first, int32 last, int32& from, int32& to)
+{
+	from = start + (int32)((int64)index * length / count);
+	to = start + (int32)((int64)(index + 1) * length / count);
+	from = max_c(first, min_c(from, last));
+	to = max_c(from + 1, min_c(min_c(to, last + 1), from + 4096));
+}
+
+
+/*!	RenkuOS: while \a keep has been asked for more often than it has been
+	taken back, windows keep their buffers when they are hidden or leave the
+	current workspace, so that GetWindowPreview() can show their last
+	picture. When nobody asks anymore, the kept buffers are freed.
+*/
+void
+Desktop::KeepWindowPreviews(bool keep)
+{
+	AutoWriteLocker _(fWindowLock);
+
+	if (keep) {
+		fKeepWindowPreviews++;
+		return;
+	}
+	if (fKeepWindowPreviews == 0 || --fKeepWindowPreviews > 0)
+		return;
+
+	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+			window = window->NextWindow(kAllWindowList)) {
+		if (window->IsBufferKept())
+			window->ReleaseBuffer();
+	}
+}
+
+
+/*!	RenkuOS: draws the contents of the window \a windowToken, as they are in
+	its compositor buffer, into \a bitmap, and sets \a used to the part of the
+	bitmap that was drawn. Each pixel of the bitmap is the average of the
+	pixels it covers.
+
+	Without flags, the window's content area is scaled to fill the bitmap.
+	With BPrivate::WINDOW_PREVIEW_DECORATOR, the tab and the border are
+	included, and what is beside the tab or cut off at a rounded corner is
+	transparent. With BPrivate::WINDOW_PREVIEW_FIT, the picture keeps its
+	aspect ratio and is never scaled up; it is drawn at the left top, and the
+	rest of the bitmap is left as it is.
+*/
+status_t
+Desktop::GetWindowPreview(int32 windowToken, ServerBitmap* bitmap,
+	uint32 flags, BRect& used)
+{
+	if (!fCompositor.IsSet())
+		return B_NOT_SUPPORTED;
+
+	if (!bitmap->IsValid() || bitmap->Overlay() != NULL
+		|| (bitmap->ColorSpace() != B_RGB32
+			&& bitmap->ColorSpace() != B_RGBA32)) {
+		return B_BAD_VALUE;
+	}
+
+	// The window can't go away while the lock is held: ~ServerWindow() gives
+	// up the token before it removes the window, which needs the lock.
+	AutoReadLocker locker(fWindowLock);
+
+	::Window* window = NULL;
+	{
+		PthreadMutexLocker tokenLocker(BPrivate::gDefaultTokens.GetLock());
+		::ServerWindow* serverWindow;
+		if (BPrivate::gDefaultTokens.GetToken(windowToken, B_SERVER_TOKEN,
+				(void**)&serverWindow) != B_OK) {
+			return B_BAD_VALUE;
+		}
+		// An offscreen window isn't on the desktop, and isn't protected by
+		// the lock.
+		window = serverWindow->Window();
+		if (window == NULL || window->IsOffscreenWindow())
+			return B_BAD_VALUE;
+	}
+
+	// A hidden window, or one on another workspace, has nothing to show,
+	// unless its buffer was kept.
+	WindowBufferHWInterface* interface = window->BufferInterface();
+	if (interface == NULL || !window->IsBufferReady()
+		|| (window->IsHidden() && !window->IsBufferKept())) {
+		return B_NOT_ALLOWED;
+	}
+
+	const WindowBuffer& buffer = interface->Buffer();
+	const WindowShape& shape = window->Shape();
+	BRegion outline(shape.OpaqueRegion());
+	outline.Include(&shape.EdgeRegion());
+
+	// A kept buffer, and the shape, stay where the window was, even if it has
+	// been moved since.
+	BRect frame = window->Frame();
+	if (window->IsBufferKept())
+		frame.OffsetTo(buffer.Frame().LeftTop() - window->BufferOffset());
+
+	BRect content = (flags & BPrivate::WINDOW_PREVIEW_DECORATOR) != 0
+		? outline.Frame() : frame;
+	BRect available = content & buffer.Frame();
+	if (buffer.InitCheck() != B_OK || !available.IsValid())
+		return B_NOT_ALLOWED;
+
+	const int32 contentLeft = (int32)content.left;
+	const int32 contentTop = (int32)content.top;
+	const int32 contentWidth = content.IntegerWidth() + 1;
+	const int32 contentHeight = content.IntegerHeight() + 1;
+
+	int32 width = bitmap->Width();
+	int32 height = bitmap->Height();
+	if ((flags & BPrivate::WINDOW_PREVIEW_FIT) != 0) {
+		if (width >= contentWidth && height >= contentHeight) {
+			width = contentWidth;
+			height = contentHeight;
+		} else if ((int64)width * contentHeight
+				> (int64)height * contentWidth) {
+			width = max_c(1, (int64)height * contentWidth / contentHeight);
+		} else
+			height = max_c(1, (int64)width * contentHeight / contentWidth);
+	}
+	used.Set(0, 0, width - 1, height - 1);
+
+	ArrayDeleter<int32> columns(new(std::nothrow) int32[2 * width]);
+	if (!columns.IsSet())
+		return B_NO_MEMORY;
+	for (int32 x = 0; x < width; x++) {
+		preview_span(x, width, contentLeft, contentWidth,
+			(int32)available.left, (int32)available.right, columns[2 * x],
+			columns[2 * x + 1]);
+	}
+
+	// What isn't part of the window, beside the tab or cut off at a rounded
+	// corner, is left out, by a mask of the available pixels, if there is
+	// any of it.
+	const int32 maskLeft = (int32)available.left;
+	const int32 maskTop = (int32)available.top;
+	const int32 maskWidth = available.IntegerWidth() + 1;
+	// The content area always counts as part of it. Where the mask is
+	// needed, the pixels of the edge region are decided by the shape.
+	const BRegion availableRegion(available);
+	BRegion inside(shape.OpaqueRegion());
+	inside.Include(frame);
+	BRegion outside(availableRegion);
+	outside.Exclude(&inside);
+	ArrayDeleter<uint8> mask;
+	if (outside.CountRects() > 0) {
+		const size_t size = (size_t)maskWidth * (available.IntegerHeight() + 1);
+		mask.SetTo(new(std::nothrow) uint8[size]);
+		if (!mask.IsSet())
+			return B_NO_MEMORY;
+		memset(mask.Get(), 0, size);
+
+		inside.IntersectWith(&availableRegion);
+		for (int32 i = 0; i < inside.CountRects(); i++) {
+			clipping_rect rect = inside.RectAtInt(i);
+			for (int32 y = rect.top; y <= rect.bottom; y++) {
+				memset(mask.Get() + (y - maskTop) * maskWidth + rect.left
+					- maskLeft, 255, rect.right - rect.left + 1);
+			}
+		}
+		BRegion edge(shape.EdgeRegion());
+		edge.IntersectWith(&availableRegion);
+		for (int32 i = 0; i < edge.CountRects(); i++) {
+			clipping_rect rect = edge.RectAtInt(i);
+			for (int32 y = rect.top; y <= rect.bottom; y++) {
+				for (int32 x = rect.left; x <= rect.right; x++) {
+					if (shape.Contains(BPoint(x, y)))
+						mask[(y - maskTop) * maskWidth + x - maskLeft] = 255;
+				}
+			}
+		}
+	}
+
+	// Where the window draws its own alpha, it is kept.
+	const bool opaque = !window->IsTransparent();
+	const uint32 sourceBytesPerRow = buffer.BytesPerRow();
+
+	uint8* row = bitmap->Bits();
+	for (int32 y = 0; y < height; y++, row += bitmap->BytesPerRow()) {
+		int32 top;
+		int32 bottom;
+		preview_span(y, height, contentTop, contentHeight,
+			(int32)available.top, (int32)available.bottom, top, bottom);
+
+		// The sums are divided by multiplying with 2^32 / count, which only
+		// changes with the size of the block.
+		uint32 lastCount = 0;
+		uint64 inverse = 0;
+
+		uint8* target = row;
+		for (int32 x = 0; x < width; x++, target += 4) {
+			const int32 left = columns[2 * x];
+			const int32 right = columns[2 * x + 1];
+			const uint8* sourceRow = buffer.PixelAt(left, top);
+			const uint8* maskRow = mask.IsSet() ? mask.Get()
+				+ (top - maskTop) * maskWidth + left - maskLeft : NULL;
+			const uint32 count = (uint32)(right - left) * (bottom - top);
+			if (count == 1) {
+				target[0] = sourceRow[0];
+				target[1] = sourceRow[1];
+				target[2] = sourceRow[2];
+				target[3] = maskRow != NULL && maskRow[0] == 0 ? 0
+					: opaque ? 255 : sourceRow[3];
+				continue;
+			}
+
+			if (opaque && maskRow == NULL) {
+				uint32 sum[3] = { 0, 0, 0 };
+				for (int32 sourceY = top; sourceY < bottom; sourceY++) {
+					const uint8* source = sourceRow;
+					for (int32 sourceX = left; sourceX < right; sourceX++) {
+						sum[0] += source[0];
+						sum[1] += source[1];
+						sum[2] += source[2];
+						source += 4;
+					}
+					sourceRow += sourceBytesPerRow;
+				}
+				if (count != lastCount) {
+					lastCount = count;
+					inverse = ((uint64)1 << 32) / count + 1;
+				}
+				target[0] = (sum[0] * inverse) >> 32;
+				target[1] = (sum[1] * inverse) >> 32;
+				target[2] = (sum[2] * inverse) >> 32;
+				target[3] = 255;
+				continue;
+			}
+
+			// Otherwise, the colors are weighted by the alpha, so that what
+			// isn't there doesn't show.
+			uint64 sum[3] = { 0, 0, 0 };
+			uint32 alphaSum = 0;
+			for (int32 sourceY = top; sourceY < bottom; sourceY++) {
+				const uint8* source = sourceRow;
+				for (int32 sourceX = 0; sourceX < right - left; sourceX++) {
+					uint32 alpha = opaque ? 255 : source[3];
+					if (maskRow != NULL && maskRow[sourceX] == 0)
+						alpha = 0;
+					sum[0] += source[0] * alpha;
+					sum[1] += source[1] * alpha;
+					sum[2] += source[2] * alpha;
+					alphaSum += alpha;
+					source += 4;
+				}
+				sourceRow += sourceBytesPerRow;
+				if (maskRow != NULL)
+					maskRow += maskWidth;
+			}
+
+			if (alphaSum == 0) {
+				target[0] = target[1] = target[2] = target[3] = 0;
+				continue;
+			}
+			target[0] = sum[0] / alphaSum;
+			target[1] = sum[1] / alphaSum;
+			target[2] = sum[2] / alphaSum;
+			target[3] = alphaSum / count;
+		}
+	}
+
+	return B_OK;
 }
 
 
@@ -3017,6 +3580,9 @@ Desktop::_FlushPendingColors()
 	}
 
 	fPendingColors.MakeEmpty();
+
+	// A window's shadow goes with how dark the colors are.
+	WindowShapesChanged();
 }
 
 
@@ -3066,6 +3632,7 @@ Desktop::_UpdateFloating(int32 previousWorkspace, int32 nextWorkspace,
 			_Windows(previousWorkspace).RemoveWindow(floating);
 			floating->SetCurrentWorkspace(-1);
 			_HideWindow(floating);
+			floating->ReleaseBuffer(fKeepWindowPreviews > 0);
 
 			if (FocusWindow() == floating)
 				SetFocusWindow();
@@ -3211,8 +3778,11 @@ Desktop::_ShowWindow(Window* window, bool affectsOtherWindows)
 		// window needs a redraw, but other windows
 		// are not affected, we can call ProcessDirtyRegion()
 		// of the window, and don't have to use MarkDirty()
+		// When compositing, that is always the case.
 		window->ProcessDirtyRegion(dirty);
-	} else
+	} else if (fCompositor.IsSet())
+		window->ProcessDirtyRegion(dirty);
+	else
 		MarkDirty(dirty);
 
 	if (window->ServerWindow()->HasDirectFrameBufferAccess()) {
@@ -3245,7 +3815,8 @@ Desktop::_HideWindow(Window* window)
 	_SetBackground(background);
 	_WindowChanged(window);
 
-	MarkDirty(dirty);
+	if (!fCompositor.IsSet())
+		MarkDirty(dirty);
 }
 
 
@@ -3317,6 +3888,7 @@ Desktop::_ChangeWindowWorkspaces(Window* window, uint32 oldWorkspaces,
 				if (i == CurrentWorkspace()) {
 					// remove its appearance from the current workspace
 					window->SetCurrentWorkspace(-1);
+					window->ReleaseBuffer(fKeepWindowPreviews > 0);
 
 					if (!window->IsHidden())
 						_HideWindow(window);
@@ -3399,7 +3971,9 @@ Desktop::_BringWindowsToFront(WindowList& windows, int32 list, bool wereVisible)
 	}
 
 	dirty.Exclude(&clean);
-	MarkDirty(dirty);
+	// Windows that could be seen before have nothing new to draw.
+	if (!fCompositor.IsSet() || !wereVisible)
+		MarkDirty(dirty);
 
 	_UpdateFront();
 
@@ -3519,6 +4093,9 @@ Desktop::_RebuildClippingForAllWindows(BRegion& stillAvailableOnScreen)
 			stillAvailableOnScreen.Exclude(&window->VisibleRegion());
 		}
 	}
+
+	if (fCompositor.IsSet())
+		fCompositor->SceneChanged();
 }
 
 
@@ -3550,7 +4127,9 @@ Desktop::_SetBackground(BRegion& background)
 	dirtyBackground.IntersectWith(&background);
 	fBackgroundRegion = background;
 	if (dirtyBackground.Frame().IsValid()) {
-		if (GetDrawingEngine()->LockParallelAccess()) {
+		if (fCompositor.IsSet())
+			fCompositor->Composite(dirtyBackground);
+		else if (GetDrawingEngine()->LockParallelAccess()) {
 			GetDrawingEngine()->FillRegion(dirtyBackground,
 				fWorkspaces[fCurrentWorkspace].Color());
 
@@ -3580,7 +4159,7 @@ Desktop::RebuildAndRedrawAfterWindowChange(Window* changedWindow,
 	for (Window* window = CurrentWindows().LastWindow(); window != NULL;
 			window = window->PreviousWindow(fCurrentWorkspace)) {
 		if (!window->IsHidden()) {
-			if (window == changedWindow)
+			if (window == changedWindow && !fCompositor.IsSet())
 				dirty.IntersectWith(&stillAvailableOnScreen);
 
 			window->SetClipping(&stillAvailableOnScreen);
@@ -3596,10 +4175,57 @@ Desktop::RebuildAndRedrawAfterWindowChange(Window* changedWindow,
 		}
 	}
 
+	if (fCompositor.IsSet()) {
+		fCompositor->SceneChanged();
+		_SetBackground(stillAvailableOnScreen);
+		_WindowChanged(changedWindow);
+
+		// Only this window has something new to draw. What it left behind
+		// comes from the other windows' buffers.
+		// In a stack, only the top window draws.
+		changedWindow->TopLayerStackWindow()->ProcessDirtyRegion(dirty, dirty);
+
+		// The outline may have changed without the window's frame changing,
+		// as when a tab slides along, and then the shadow around the changed
+		// part has to be drawn again as well.
+		BRegion damage;
+		const int32 margin = WindowShape::ShadowMargin();
+		const int32 offset = WindowShape::ShadowOffset();
+		for (int32 i = 0; i < dirty.CountRects(); i++) {
+			BRect rect = dirty.RectAt(i);
+			rect.InsetBy(-margin, -margin);
+			rect.bottom += offset;
+			damage.Include(rect);
+		}
+		fCompositor->Composite(damage);
+		return;
+	}
+
 	_SetBackground(stillAvailableOnScreen);
 	_WindowChanged(changedWindow);
 
 	_TriggerWindowRedrawing(dirty, dirty);
+}
+
+
+bool
+Desktop::_IsSafeMode() const
+{
+	char buffer[32];
+	size_t size = sizeof(buffer);
+	if (_kern_get_safemode_option(B_SAFEMODE_SAFE_MODE, buffer, &size) != B_OK)
+		return false;
+
+	return !strncasecmp(buffer, "true", size) || !strncasecmp(buffer, "yes", size)
+		|| !strncasecmp(buffer, "on", size)
+		|| !strncasecmp(buffer, "enabled", size);
+}
+
+
+rgb_color
+Desktop::CurrentBackgroundColor()
+{
+	return fWorkspaces[fCurrentWorkspace].Color();
 }
 
 
@@ -3660,7 +4286,7 @@ Desktop::_ScreenChanged(Screen* screen)
 
 	// update our cached screen region
 	fScreenRegion.Set(screen->Frame());
-	gInputManager->UpdateScreenBounds(screen->Frame());
+	gInputManager->UpdateScreenBounds(screen->Frame(), screen->Rotation());
 
 	BRegion background;
 	_RebuildClippingForAllWindows(background);
@@ -3849,6 +4475,8 @@ Desktop::_SetWorkspace(int32 index, bool moveFocusWindow)
 		}
 
 		window->SetCurrentWorkspace(-1);
+		// Like a hidden window, it redraws when it can be seen again.
+		window->ReleaseBuffer(fKeepWindowPreviews > 0);
 	}
 
 	fPreviousWorkspace = fCurrentWorkspace;

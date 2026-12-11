@@ -29,6 +29,7 @@
 #include <thread.h>
 #include <thread_types.h>
 #include <user_debugger.h>
+#include <usergroup.h>
 #include <vm/vm.h>
 #include <vm/vm_types.h>
 
@@ -154,15 +155,17 @@ update_thread_breakpoints_flag(Thread* thread)
 {
 	Team* team = thread->team;
 
-	if (arch_has_breakpoints(&team->debug_info.arch_info))
+	if (arch_has_breakpoints(&team->debug_info.arch_info)
+		|| arch_has_thread_breakpoints(thread)) {
 		atomic_or(&thread->flags, THREAD_FLAGS_BREAKPOINTS_DEFINED);
-	else
+	} else
 		atomic_and(&thread->flags, ~THREAD_FLAGS_BREAKPOINTS_DEFINED);
 }
 
 
 /*!	Updates the Thread::flags THREAD_FLAGS_BREAKPOINTS_DEFINED bit of all
-	threads of the current team.
+	threads of the current team. A thread with breakpoints of its own keeps
+	the bit; it changes them only with the team locked.
 */
 static void
 update_threads_breakpoints_flag()
@@ -171,16 +174,14 @@ update_threads_breakpoints_flag()
 
 	TeamLocker teamLocker(team);
 
-	if (arch_has_breakpoints(&team->debug_info.arch_info)) {
-		for (Thread* thread = team->thread_list.First(); thread != NULL;
-				thread = team->thread_list.GetNext(thread)) {
+	const bool teamBreakpoints
+		= arch_has_breakpoints(&team->debug_info.arch_info);
+	for (Thread* thread = team->thread_list.First(); thread != NULL;
+			thread = team->thread_list.GetNext(thread)) {
+		if (teamBreakpoints || arch_has_thread_breakpoints(thread))
 			atomic_or(&thread->flags, THREAD_FLAGS_BREAKPOINTS_DEFINED);
-		}
-	} else {
-		for (Thread* thread = team->thread_list.First(); thread != NULL;
-				thread = team->thread_list.GetNext(thread)) {
+		else
 			atomic_and(&thread->flags, ~THREAD_FLAGS_BREAKPOINTS_DEFINED);
-		}
 	}
 }
 
@@ -508,6 +509,32 @@ user_debug_finish_after_exec()
 		if (debugPort >= 0)
 			set_port_owner(debugPort, team->id);
 	}
+}
+
+
+/*!	Applies the set-user/group-id bits of the executable \a path to the
+	exec'ing current team, unless a debugger is installed: then the bits are
+	ignored and the program runs with the IDs it had, as on other systems, so
+	that the debugger does not gain control over a more privileged team.
+	Holding the debugger change condition while deciding keeps a debugger
+	from being installed in between: install_team_debugger() checks the IDs
+	again once it holds the condition.
+*/
+void
+user_debug_update_set_id_for_exec(const char* path)
+{
+	Team* team = thread_get_current_thread()->team;
+
+	ConditionVariable debugChangeCondition;
+	debugChangeCondition.Init(team, "debug change condition");
+	prepare_debugger_change(team, debugChangeCondition);
+
+	bool debugged = (atomic_get(&team->debug_info.flags)
+		& B_TEAM_DEBUG_DEBUGGER_INSTALLED) != 0;
+	if (!debugged)
+		update_set_id_user_and_group(team, path);
+
+	finish_debugger_change(team);
 }
 
 
@@ -1497,13 +1524,20 @@ profiling_flush(void*)
 	Called with interrupts disabled.
 */
 static int32
-profiling_event(timer* /*unused*/)
+profiling_event(timer* event)
 {
 	Thread* thread = thread_get_current_thread();
 	thread_debug_info& debugInfo = thread->debug_info;
 
 	SpinLocker threadDebugInfoLocker(debugInfo.lock);
-	debugInfo.profile.installed_timer->hook = NULL;
+	event->hook = NULL;
+
+	// The CPU's profiling timer belongs to the thread that armed it. Should it
+	// ever fire for another thread (one that has no profiling timer of its
+	// own, such as the idle thread), there is nothing to sample.
+	if (debugInfo.profile.installed_timer != event)
+		return B_HANDLED_INTERRUPT;
+
 	debugInfo.profile.installed_timer = NULL;
 
 	if (profiling_do_sample()) {
@@ -1619,6 +1653,58 @@ broadcast_debugged_thread_message(Thread *nubThread, int32 code,
 }
 
 
+/*!	Stops the profiling of every thread of the nub thread's team, for a
+	debugger that has gone away. Without it each profiled thread kept its
+	sample buffer, sampled on until it next left its CPU, and could never be
+	profiled again (B_DEBUG_START_PROFILER failed with B_BAD_VALUE).
+	A profiling timer still armed is left to fire or to be cancelled when its
+	thread leaves the CPU; profiling_event() then finds samples NULL, so
+	profiling_do_sample() returns false and the timer is not rescheduled.
+*/
+static void
+stop_team_profilers(Thread* nubThread)
+{
+	thread_info threadInfo;
+	int32 cookie = 0;
+	while (get_next_thread_info(nubThread->team->id, &cookie, &threadInfo)
+			== B_OK) {
+		Thread* thread = Thread::GetAndLock(threadInfo.thread);
+		if (thread == NULL)
+			continue;
+
+		BReference<Thread> threadReference(thread, true);
+		ThreadLocker threadLocker(thread, true);
+
+		if (thread->team != nubThread->team)
+			continue;
+
+		InterruptsSpinLocker threadDebugInfoLocker(thread->debug_info.lock);
+
+		thread_debug_info& threadDebugInfo = thread->debug_info;
+		if (threadDebugInfo.profile.samples == NULL)
+			continue;
+
+		area_id sampleArea = threadDebugInfo.profile.sample_area;
+		threadDebugInfo.profile.sample_area = -1;
+		threadDebugInfo.profile.samples = NULL;
+		threadDebugInfo.profile.flush_needed = false;
+		threadDebugInfo.profile.dropped_ticks = 0;
+		threadDebugInfo.profile.interval_left = -1;
+
+		threadDebugInfoLocker.Unlock();
+		threadLocker.Unlock();
+
+		if (sampleArea >= 0) {
+			area_info areaInfo;
+			if (get_area_info(sampleArea, &areaInfo) == B_OK) {
+				unlock_memory(areaInfo.address, areaInfo.size, B_READ_DEVICE);
+				delete_area(sampleArea);
+			}
+		}
+	}
+}
+
+
 static void
 nub_thread_cleanup(Thread *nubThread)
 {
@@ -1654,8 +1740,10 @@ nub_thread_cleanup(Thread *nubThread)
 
 	teamLocker.Unlock();
 
-	if (destroyDebugInfo)
+	if (destroyDebugInfo) {
 		teamDebugInfo.breakpoint_manager->RemoveAllBreakpoints();
+		stop_team_profilers(nubThread);
+	}
 
 	finish_debugger_change(nubThread->team);
 
@@ -2381,6 +2469,14 @@ debug_nub_thread(void *)
 				area_info areaInfo;
 				if (result == B_OK)
 					result = get_area_info(sampleArea, &areaInfo);
+				// The samples are written from the timer interrupt: only take
+				// a writable area of the debugger team, as the profiler makes
+				// it. The kernel's clone ignores the area's own protection.
+				if (result == B_OK && (areaInfo.team
+						!= nubThread->team->debug_info.debugger_team
+						|| (areaInfo.protection & B_WRITE_AREA) == 0)) {
+					result = B_BAD_VALUE;
+				}
 
 				area_id clonedSampleArea = -1;
 				void* samples = NULL;
@@ -2433,7 +2529,11 @@ debug_nub_thread(void *)
 							threadDebugInfo.profile.profile_kernel = profileKernel;
 							threadDebugInfo.profile.flush_needed = false;
 							threadDebugInfo.profile.interval_left = interval;
-							threadDebugInfo.profile.installed_timer = NULL;
+								// installed_timer stays: a timer still armed
+								// after an earlier B_DEBUG_STOP_PROFILER
+								// samples into the new buffer, and the
+								// thread's CPU cancels it when the thread
+								// leaves it.
 							threadDebugInfo.profile.image_event = imageEvent;
 							threadDebugInfo.profile.last_image_event
 								= imageEvent;
@@ -2635,7 +2735,8 @@ install_team_debugger_init_debug_infos(Team *team, team_id debuggerTeam,
 
 static port_id
 install_team_debugger(team_id teamID, port_id debuggerPort,
-	thread_id causingThread, bool useDefault, bool dontReplace)
+	thread_id causingThread, bool useDefault, bool dontReplace,
+	bool checkPermission = false)
 {
 	TRACE(("install_team_debugger(team: %" B_PRId32 ", port: %" B_PRId32 ", "
 		"default: %d, dontReplace: %d)\n", teamID, debuggerPort, useDefault,
@@ -2665,6 +2766,8 @@ install_team_debugger(team_id teamID, port_id debuggerPort,
 		return B_NOT_ALLOWED;
 	}
 
+	uid_t callerUID = checkPermission ? geteuid() : 0;
+
 	// get the team
 	Team* team;
 	ConditionVariable debugChangeCondition;
@@ -2672,6 +2775,19 @@ install_team_debugger(team_id teamID, port_id debuggerPort,
 	error = prepare_debugger_change(teamID, debugChangeCondition, team);
 	if (error != B_OK)
 		return error;
+
+	if (checkPermission && callerUID != 0) {
+		// Check again now that we hold the debugger change condition: a
+		// set-id exec may have raised the team's IDs since the caller checked
+		// them. The exec decides under the same condition (see
+		// user_debug_update_set_id_for_exec()).
+		TeamLocker teamLocker(team);
+		if (team->effective_uid != callerUID) {
+			teamLocker.Unlock();
+			finish_debugger_change(team);
+			return B_PERMISSION_DENIED;
+		}
+	}
 
 	// check, if a debugger is already installed
 
@@ -2983,7 +3099,8 @@ _user_install_team_debugger(team_id teamID, port_id debuggerPort)
 	if (geteuid() != 0 && team_geteuid(teamID) != geteuid())
 		return B_PERMISSION_DENIED;
 
-	return install_team_debugger(teamID, debuggerPort, -1, false, false);
+	return install_team_debugger(teamID, debuggerPort, -1, false, false,
+		true);
 }
 
 

@@ -15,6 +15,7 @@
 #include "driver.h"
 #include "device.h"
 #include "lock.h"
+#include "render_node.h"
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -510,6 +511,10 @@ const struct supported_device {
 
 	// WARN: DCE versions below here get sketchy
 
+	// Stoney Ridge, DCE 11.1: tested on an AMD A4-9120C Chromebook
+	// (1002:98e4), the rest of DCE 10 and 11 below isn't yet
+	{0x98e4, 11, 1, RADEON_STONEY, CHIP_APU, "Radeon HD Stoney Ridge"},
+
 #if 0 /* disabled for R1/beta5 */
 	// Introduced: 2014
 	// Codename: Volcanic Islands
@@ -539,8 +544,6 @@ const struct supported_device {
 	{0x9875, 11, 0, RADEON_CARRIZO, CHIP_APU, "Radeon HD Carrizo"},
 	{0x9876, 11, 0, RADEON_CARRIZO, CHIP_APU, "Radeon HD Carrizo"},
 	{0x9877, 11, 0, RADEON_CARRIZO, CHIP_APU, "Radeon HD Carrizo"},
-	// Stoney Ridge 11.1?
-	{0x98e4, 11, 1, RADEON_STONEY, CHIP_APU, "Radeon HD Stoney Ridge"},
 
 	// Introduced: 2016
 	// Codename: Artic Islands / Polaris
@@ -672,6 +675,9 @@ int32 api_version = B_CUR_DRIVER_API_VERSION;
 
 char* gDeviceNames[MAX_CARDS + 1];
 radeon_info* gDeviceInfo[MAX_CARDS];
+char* gRenderNodeNames[MAX_CARDS];
+	// indexed like gDeviceInfo, NULL if the card has no render node
+static const char* sPublishedNames[2 * MAX_CARDS + 1];
 pci_module_info* gPCI;
 mutex gLock;
 
@@ -801,7 +807,7 @@ extern "C" const char**
 publish_devices(void)
 {
 	TRACE("%s\n", __func__);
-	return (const char**)gDeviceNames;
+	return sPublishedNames;
 }
 
 
@@ -842,6 +848,7 @@ init_driver(void)
 	// find devices
 
 	int32 found = 0;
+	int32 renderNodes = 0;
 
 	for (int32 cookie = 0; found < MAX_CARDS;) {
 		pci_info* info = (pci_info*)malloc(sizeof(pci_info));
@@ -900,10 +907,28 @@ init_driver(void)
 		ERROR("%s: GPU(%" B_PRId32 ") %s, revision = 0x%x\n", __func__, found,
 			kSupportedDevices[type].deviceName, info->revision);
 
+		// The render node lives outside /dev/graphics, which app_server
+		// scans for display devices.
+		if (radeon_gpu_has_render_node(*gDeviceInfo[found])) {
+			sprintf(name, "gpu/radeon_hd/%" B_PRId32, renderNodes);
+			gRenderNodeNames[found] = strdup(name);
+			if (gRenderNodeNames[found] != NULL)
+				renderNodes++;
+		}
+
 		found++;
 	}
 
 	gDeviceNames[found] = NULL;
+
+	int32 published = 0;
+	for (int32 i = 0; i < found; i++)
+		sPublishedNames[published++] = gDeviceNames[i];
+	for (int32 i = 0; i < found; i++) {
+		if (gRenderNodeNames[i] != NULL)
+			sPublishedNames[published++] = gRenderNodeNames[i];
+	}
+	sPublishedNames[published] = NULL;
 
 	if (found == 0) {
 		mutex_destroy(&gLock);
@@ -922,12 +947,17 @@ uninit_driver(void)
 {
 	TRACE("%s\n", __func__);
 
+	for (int32 index = 0; gDeviceNames[index] != NULL; index++)
+		radeon_gpu_uninit_engine(*gDeviceInfo[index]);
+
 	mutex_destroy(&gLock);
 
 	// free device related structures
 	char* name;
 	for (int32 index = 0; (name = gDeviceNames[index]) != NULL; index++) {
 		free(gDeviceInfo[index]);
+		free(gRenderNodeNames[index]);
+		gRenderNodeNames[index] = NULL;
 		free(name);
 	}
 
@@ -945,6 +975,9 @@ find_device(const char* name)
 	for (index = 0; gDeviceNames[index] != NULL; index++) {
 		if (!strcmp(name, gDeviceNames[index]))
 			return &gDeviceHooks;
+		if (gRenderNodeNames[index] != NULL
+			&& !strcmp(name, gRenderNodeNames[index]))
+			return &gRenderNodeHooks;
 	}
 
 	ERROR("%s: %s wasn't found!\n", __func__, name);

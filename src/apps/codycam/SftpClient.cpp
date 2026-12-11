@@ -89,8 +89,9 @@ SftpClient::Connect(const string& server, const string& login,
 	BString host(server.c_str());
 	BString port;
 
-	if (host.FindFirst(':'))
-		host.MoveInto(port, host.FindFirst(':'), host.Length());
+	int32 colon = host.FindFirst(':');
+	if (colon >= 0)
+		host.MoveInto(port, colon, host.Length());
 	port.RemoveAll(":");
 
 	if (port.Length())

@@ -8,6 +8,7 @@
 
 #include "Device.h"
 
+#include <AutoLock.h>
 #include <kernel.h>
 #include <usb/USB_audio.h>
 
@@ -87,6 +88,10 @@ Device::Device(usb_device device)
 	fFeedbackRingTail(0),
 	fBuffersReadySem(-1)
 {
+	// First, so that the destructor can always destroy it, whichever of the
+	// early returns below the constructor takes.
+	mutex_init(&fStreamLock, DRIVER_NAME " streams");
+
 	fProductName[0] = '\0';
 	fInstanceIndex = 0;
 
@@ -142,6 +147,8 @@ Device::~Device()
 
 	if (fBuffersReadySem > B_OK)
 		delete_sem(fBuffersReadySem);
+
+	mutex_destroy(&fStreamLock);
 }
 
 
@@ -479,6 +486,19 @@ Device::Control(uint32 op, void* buffer, size_t length)
 	if (fRemoved && op != B_MULTI_BUFFER_EXCHANGE)
 		return B_DEV_NOT_READY;
 
+	// The requests that rebuild, stop or read the geometry of the streams'
+	// buffers are serialised with each other and with the buffer exchange,
+	// which takes fStreamLock itself (around everything but its wait). See
+	// fStreamLock. Mix and description requests do not touch the streams.
+	const bool lockStreams = op == B_MULTI_SET_GLOBAL_FORMAT
+		|| op == B_MULTI_GET_GLOBAL_FORMAT
+		|| op == B_MULTI_SET_ENABLED_CHANNELS
+		|| op == B_MULTI_GET_BUFFERS
+		|| op == B_MULTI_SET_BUFFERS
+		|| op == B_MULTI_GET_BUFFER_FRAMES
+		|| op == B_MULTI_BUFFER_FORCE_STOP;
+	MutexLocker streamLocker(&fStreamLock, false, lockStreams);
+
 	switch (op) {
 		case B_MULTI_GET_DESCRIPTION:
 		{
@@ -588,11 +608,23 @@ Device::Control(uint32 op, void* buffer, size_t length)
 			if (user_memcpy(&info, buffer, sizeof(multi_mix_value_info)) != B_OK)
 				return B_BAD_ADDRESS;
 
+			// The count sizes the buffer below and comes straight from
+			// userland, as does the array pointer.
+			if (info.item_count < 0 || info.item_count > kMaxMixValues)
+				return B_BAD_VALUE;
+			if (!IS_USER_ADDRESS(info.values))
+				return B_BAD_ADDRESS;
+
 			multi_mix_value* originalValues = info.values;
 			size_t mixValueSize = info.item_count * sizeof(multi_mix_value);
-			multi_mix_value* values = (multi_mix_value*)alloca(mixValueSize);
-			if (user_memcpy(values, info.values, mixValueSize) != B_OK)
+			multi_mix_value* values
+				= (multi_mix_value*)malloc(max_c(mixValueSize, 1));
+			if (values == NULL)
+				return B_NO_MEMORY;
+			if (user_memcpy(values, info.values, mixValueSize) != B_OK) {
+				free(values);
 				return B_BAD_ADDRESS;
+			}
 			info.values = values;
 
 			status_t status;
@@ -600,10 +632,11 @@ Device::Control(uint32 op, void* buffer, size_t length)
 				status = _MultiGetMix(&info);
 			else
 				status = _MultiSetMix(&info);
-			if (status != B_OK)
-				return status;
 			// the multi_mix_value_info is not modified
-			return user_memcpy(originalValues, values, mixValueSize);
+			if (status == B_OK)
+				status = user_memcpy(originalValues, values, mixValueSize);
+			free(values);
+			return status;
 		}
 
 		case B_MULTI_LIST_MIX_CHANNELS:
@@ -655,6 +688,28 @@ Device::Control(uint32 op, void* buffer, size_t length)
 		case B_MULTI_LIST_MIX_CONNECTIONS:
 			TRACE(ERR, "B_MULTI_LIST_MIX_CONNECTIONS n/i\n");
 			return B_ERROR;
+
+		case B_MULTI_GET_BUFFER_FRAMES:
+		{
+			multi_buffer_frames query;
+			if (length < sizeof(query)
+				|| user_memcpy(&query, buffer, sizeof(query)) != B_OK)
+				return B_BAD_ADDRESS;
+			query.playback_frames = 0;
+			query.record_frames = 0;
+			for (int i = 0; i < fStreams.Count(); i++) {
+				uint32 frames = fStreams[i]->BufferFramesFor(
+					query.request_frames);
+				if (fStreams[i]->IsInput()) {
+					if (query.record_frames == 0)
+						query.record_frames = frames;
+				} else if (query.playback_frames == 0)
+					query.playback_frames = frames;
+			}
+			if (user_memcpy(buffer, &query, sizeof(query)) != B_OK)
+				return B_BAD_ADDRESS;
+			return B_OK;
+		}
 
 		case B_MULTI_GET_BUFFERS:
 			// Fill out the struct for the first time; doesn't start anything.
@@ -713,10 +768,10 @@ Device::Control(uint32 op, void* buffer, size_t length)
 
 		case B_MULTI_SET_BUFFERS:
 		{
-			// Our client (the multi_audio media add-on) clones our buffer
-			// areas into its team and tells us its base addresses here
+			// A client that clones our buffer areas into its team (the
+			// stock multi_audio add-on does not) tells us its addresses here
 			// (informational - the client reads/writes the pages through its
-			// clone; the driver reads them through the original area VA).
+			// clone; the driver accesses them through its kernel clone).
 			// The layout inside the area is unchanged - we only need
 			// buffer[0][0].base per direction.
 			multi_buffer_list list;
@@ -993,7 +1048,7 @@ Device::_MultiGetDescription(multi_description* multiDescription)
 		USBTerminal.PushBack(fAudioControl.Find(fStreams[i]->TerminalLink()));
 
 		fAudioControl.GetChannelsDescription(Channels, &Description, USBTerminal,
-			fStreams[i]->IsInput());
+			fStreams[i]->IsInput(), fStreams[i]->ChannelCount());
 		fStreams[i]->GetFormatsAndRates(&Description);
 	}
 
@@ -1027,7 +1082,14 @@ Device::_MultiGetDescription(multi_description* multiDescription)
 					Description.input_rates, Description.output_rates);
 			}
 			Description.input_rates = common;
-			Description.output_rates = common;
+			// B_SR_SAME_AS_INPUT: the hmulti add-on then offers ONE "Input &
+			// Output" rate and sets both halves to it (MultiAudioNode.cpp; the
+			// stock ice1712 driver does the same). Without it the add-on keeps
+			// two rates, and a mismatch is still one click away: seen on the
+			// RMX2 2026-11-05, "Rate mismatch on shared clock 41: in 44100 /
+			// out 96000". The two SET_GLOBAL_FORMAT calls of a change (output,
+			// then input) are mismatched in between; the second one settles it.
+			Description.output_rates = common | B_SR_SAME_AS_INPUT;
 		} else {
 			// No rate both can do. Leave the lists alone rather than
 			// advertising nothing at all -- a device like that is already
@@ -1037,6 +1099,15 @@ Device::_MultiGetDescription(multi_description* multiDescription)
 				"%#010x); leaving both lists as they are.\n",
 				Description.input_rates, Description.output_rates);
 		}
+	} else if (Description.input_rates != 0
+			&& Description.input_rates == Description.output_rates
+			&& (Description.input_rates & (Description.input_rates - 1)) == 0) {
+		// One rate, the same both ways (UAC1 has no clock descriptors, so
+		// _SharedClockId() cannot tell): whatever the clocks, both halves can
+		// only ever run at that rate, so one "Input & Output" control is
+		// exact and there is nothing to mismatch. The DDJ-SR (24-bit) and the
+		// Hercules RMX (16-bit) are 44.1 kHz only in both directions.
+		Description.output_rates |= B_SR_SAME_AS_INPUT;
 	}
 
 	// Description.request_channel_count = channels + bus_channels;
@@ -1432,6 +1503,16 @@ Device::_MultiBufferExchange(multi_buffer_info* multiInfo)
 	if (fRemoved)
 		return B_CANCELED;
 
+	// Released for the wait below, and taken again for the report after it.
+	MutexLocker streamLocker(&fStreamLock);
+
+	// A stream the transfer-error cap stopped gets a few more chances (see
+	// Stream::RetryAfterErrorPark()). This comes before the arming below, so
+	// that a retried stream with nothing else running is armed like any fresh
+	// run.
+	for (int i = 0; i < fStreams.Count(); i++)
+		fStreams[i]->RetryAfterErrorPark();
+
 	// A fresh run starts when no stream is running (the first exchange after
 	// open, a force-stop or a format change). Drop whatever the previous run
 	// left behind before starting: ready-buffer tokens released after its
@@ -1500,8 +1581,27 @@ Device::_MultiBufferExchange(multi_buffer_info* multiInfo)
 			TRACE(ERR, "Buffer exchange with no running stream; every stream is "
 				"parked or failed to start.\n");
 		}
+
+		// The media node stops its output thread on B_DEV_NOT_READY, and
+		// then nothing would ever call us to retry a stream that is waiting
+		// for one. So wait for the retry instead (no longer than the
+		// completion wait below can take) and report a transient error: the
+		// node tolerates many of those in a row, and calls again.
+		bigtime_t retryIn = B_INFINITE_TIMEOUT;
+		for (int i = 0; i < fStreams.Count(); i++) {
+			bigtime_t streamRetryIn = fStreams[i]->ErrorParkRetryIn();
+			if (streamRetryIn < retryIn)
+				retryIn = streamRetryIn;
+		}
+		if (retryIn != B_INFINITE_TIMEOUT) {
+			streamLocker.Unlock();
+			snooze(max_c(retryIn, 1000));
+			return B_TIMED_OUT;
+		}
 		return B_DEV_NOT_READY;
 	}
+
+	streamLocker.Unlock();
 
 	// Bounded wait instead of forever, so a completion stall shows up in the
 	// syslog (and the media node gets an error instead of a wedged thread).
@@ -1527,6 +1627,7 @@ Device::_MultiBufferExchange(multi_buffer_info* multiInfo)
 	if (fRemoved)
 		return B_CANCELED;
 
+	streamLocker.Lock();
 	status = B_ERROR;
 	for (int i = 0; i < fStreams.Count(); i++) {
 		if (fStreams[i]->ExchangeBuffer(&Info)) {
@@ -1534,6 +1635,7 @@ Device::_MultiBufferExchange(multi_buffer_info* multiInfo)
 			break;
 		}
 	}
+	streamLocker.Unlock();
 
 	if (status != B_OK) {
 		TRACE(ERR, "Error processing buffers:%08x.\n", status);

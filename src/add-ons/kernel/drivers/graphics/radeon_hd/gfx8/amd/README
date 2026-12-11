@@ -1,0 +1,21 @@
+AMD register and firmware-interface headers for GFX8 (Stoney Ridge), from
+Linux v6.12, drivers/gpu/drm/amd:
+
+  include/asic_reg/bif/bif_5_0_d.h
+  include/asic_reg/gca/gfx_8_0_d.h, gfx_8_0_enum.h, gfx_8_0_sh_mask.h
+  include/asic_reg/gmc/gmc_8_1_d.h
+  include/asic_reg/oss/oss_3_0_d.h
+  include/asic_reg/smu/smu_8_0_d.h, smu_8_0_sh_mask.h
+  amdgpu/vid.h, amdgpu/clearstate_defs.h, amdgpu/clearstate_vi.h
+  pm/powerplay/inc/cz_ppsmc.h, smu8.h, smu8_fusion.h, smu_ucode_xfer_cz.h
+
+Each file has an SPDX line added to its licence comment. The register
+headers (*_d.h, *_sh_mask.h and gfx_8_0_enum.h) are also trimmed, by a
+script, to what radeon_hd's gfx8/*.cpp and gpunodetest use: a #define is
+kept if "gcc -E -dU" reports it used while compiling them (this sees names
+built by token pasting), an enumerator if it appears in their preprocessed
+code. Nothing else is changed; the remaining lines are in Linux's order.
+The other headers are whole.
+
+Ported-from: Linux v6.12, https://github.com/torvalds/linux/tree/v6.12/drivers/gpu/drm/amd
+Ported-from-license: MIT (Advanced Micro Devices, Inc.; the notice is kept in each file)

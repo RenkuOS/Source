@@ -97,6 +97,7 @@ class _BMethodAddOn_ {
 
 		status_t SetName(const char* name);
 		status_t SetIcon(const uchar* icon);
+		status_t SetVectorIcon(const uint8* data, size_t size);
 		status_t SetMenu(const BMenu* menu, const BMessenger& messenger);
 		status_t MethodActivated(bool activate);
 		status_t AddMethod();
@@ -105,7 +106,11 @@ class _BMethodAddOn_ {
 	private:
 		BInputServerMethod* fMethod;
 		char* fName;
+		BLocker fIconLock;
+			// for the two icons: a method may set them from any thread
 		uchar fIcon[16*16*1];
+		uint8* fVectorIcon;
+		size_t fVectorIconSize;
 		const BMenu* fMenu;
 		BMessenger fMessenger;
 		int32 fCookie;
@@ -237,6 +242,8 @@ class InputServer : public BApplication {
 
 		BScreen			fScreen;
 		BRect			fFrame;
+		int32			fRotation;
+			// of the screen, in degrees clockwise
 
 		BLocker			fEventQueueLock;
 		EventList 		fEventQueue;

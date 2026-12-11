@@ -52,13 +52,15 @@ bool
 ext2_super_block::IsValid()
 {
 	if (!IsMagicValid()
-			|| BlockShift() > 16
+			|| BlockShift() < 10 || BlockShift() > 16
 			|| BlocksPerGroup() != (1UL << BlockShift()) * 8
 			|| InodeSize() > (1UL << BlockShift())
 			|| RevisionLevel() > EXT2_MAX_REVISION
 			|| ReservedGDTBlocks() > (1UL << BlockShift()) / 4
 			|| NumInodes() == 0
-			|| InodeSize() == 0
+			|| InodeSize() < EXT2_INODE_NORMAL_SIZE
+			|| InodesPerGroup() == 0
+			|| InodesPerGroup() > (1UL << BlockShift()) * 8
 			|| FreeInodes() > NumInodes()) {
 		return false;
 	}
@@ -202,13 +204,25 @@ Volume::Mount(const char* deviceName, uint32 flags)
 
 	off_t numBlocks = fSuperBlock.NumBlocks(Has64bitFeature()) - fFirstDataBlock;
 	uint32 blocksPerGroup = fSuperBlock.BlocksPerGroup();
-	fNumGroups = numBlocks / blocksPerGroup;
-	if (numBlocks % blocksPerGroup != 0)
-		fNumGroups++;
-
 	if (blocksPerGroup == 0 || fSuperBlock.FragmentsPerGroup() == 0) {
 		FATAL("zero blocksPerGroup or fragmentsPerGroup!\n");
 		return B_UNSUPPORTED;
+	}
+
+	uint64 numGroups = numBlocks / blocksPerGroup;
+	if (numBlocks % blocksPerGroup != 0)
+		numGroups++;
+	if (numGroups == 0 || numGroups > 0xffffffff) {
+		FATAL("invalid number of block groups!\n");
+		return B_BAD_DATA;
+	}
+	fNumGroups = numGroups;
+
+	// all inodes must be reachable through the block groups
+	if (fSuperBlock.NumInodes()
+			> (uint64)fNumGroups * fSuperBlock.InodesPerGroup()) {
+		FATAL("too many inodes for the number of block groups!\n");
+		return B_BAD_DATA;
 	}
 	if (blocksPerGroup != fSuperBlock.FragmentsPerGroup()) {
 		FATAL("blocksPerGroup is not equal to fragmentsPerGroup!\n");
@@ -369,6 +383,9 @@ Volume::Unmount()
 status_t
 Volume::GetInodeBlock(ino_t id, off_t& block)
 {
+	if (id < 1 || id > fNumInodes)
+		return B_BAD_VALUE;
+
 	ext2_block_group* group;
 	status_t status = GetBlockGroup((id - 1) / fSuperBlock.InodesPerGroup(),
 		&group);
@@ -377,7 +394,7 @@ Volume::GetInodeBlock(ino_t id, off_t& block)
 
 	block = group->InodeTable(Has64bitFeature())
 		+ ((id - 1) % fSuperBlock.InodesPerGroup()) / fInodesPerBlock;
-	if (block < 0)
+	if (block < 0 || (fsblock_t)block >= NumBlocks())
 		return B_BAD_DATA;
 	return B_OK;
 }
@@ -489,7 +506,7 @@ Volume::_GroupCheckSum(ext2_block_group *group, int32 index)
 status_t
 Volume::GetBlockGroup(int32 index, ext2_block_group** _group)
 {
-	if (index < 0 || (uint32)index > fNumGroups)
+	if (index < 0 || (uint32)index >= fNumGroups)
 		return B_BAD_VALUE;
 
 	int32 blockIndex = index / fGroupsPerBlock;
@@ -527,7 +544,7 @@ Volume::GetBlockGroup(int32 index, ext2_block_group** _group)
 status_t
 Volume::WriteBlockGroup(Transaction& transaction, int32 index)
 {
-	if (index < 0 || (uint32)index > fNumGroups)
+	if (index < 0 || (uint32)index >= fNumGroups)
 		return B_BAD_VALUE;
 
 	TRACE("Volume::WriteBlockGroup()\n");

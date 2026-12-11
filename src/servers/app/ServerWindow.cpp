@@ -60,6 +60,7 @@
 #include "AutoDeleter.h"
 #include "BBitmapBuffer.h"
 #include "BitmapManager.h"
+#include "Compositor.h"
 #include "Desktop.h"
 #include "DirectWindowInfo.h"
 #include "DrawingEngine.h"
@@ -74,10 +75,22 @@
 #include "ServerPicture.h"
 #include "ServerProtocol.h"
 #include "Window.h"
+#include "WindowBuffer.h"
 #include "WorkspacesView.h"
 
 
 using std::nothrow;
+
+
+/*!	Returns whether a count of elements read from a client is not negative,
+	and small enough that its size in bytes fits in an int32 (and doesn't
+	wrap around in 32 bit).
+*/
+static inline bool
+valid_count(int32 count, size_t elementSize)
+{
+	return count >= 0 && (size_t)count <= (size_t)INT32_MAX / elementSize;
+}
 
 
 //#define TRACE_SERVER_WINDOW
@@ -207,8 +220,13 @@ ServerWindow::~ServerWindow()
 	if (!fWindow->IsOffscreenWindow()) {
 		fWindowAddedToDesktop = false;
 		fDesktop->RemoveWindow(fWindow.Get());
-		fDesktop = NULL;
+	} else {
+		// Offscreen windows are not in the Desktop, but their views can still
+		// register event listeners (BScrollBar does); do not leave a dangling
+		// EventTarget in the EventDispatcher.
+		fDesktop->EventDispatcher().RemoveTarget(EventTarget());
 	}
+	fDesktop = NULL;
 
 	if (App() != NULL) {
 		App()->RemoveWindow(this);
@@ -377,12 +395,14 @@ ServerWindow::_Hide()
 void
 ServerWindow::RequestRedraw()
 {
+	// The flag first: the message may be received right away, and the window
+	// thread only redraws when it finds the flag set.
+	atomic_add(&fRedrawRequested, 1);
+
 	PostMessage(AS_REDRAW, 0);
 		// we don't care if this fails - it's only a notification, and if
 		// it fails, there are obviously enough messages in the queue
 		// already
-
-	atomic_add(&fRedrawRequested, 1);
 }
 
 
@@ -497,6 +517,19 @@ ServerWindow::ResyncDrawState()
 }
 
 
+/*!	Returns whether \a view, found by a token of the application, is a view
+	of this window. The view tokens are shared by all windows of the
+	application, so the view might belong to another window, which may be
+	deleting it: only compare the pointer with the views of this window.
+*/
+bool
+ServerWindow::_HasOwnView(View* view)
+{
+	View* topView = fWindow.IsSet() ? fWindow->TopView() : NULL;
+	return view != NULL && topView != NULL && topView->HasView(view);
+}
+
+
 View*
 ServerWindow::_CreateView(BPrivate::LinkReceiver& link, View** _parent)
 {
@@ -579,7 +612,7 @@ fDesktop->LockAllWindows();
 		View *parent;
 		if (App()->ViewTokens().GetToken(parentToken, B_HANDLER_TOKEN,
 				(void**)&parent) != B_OK
-			|| parent->Window()->ServerWindow() != this) {
+			|| !_HasOwnView(parent)) {
 			debug_printf("View token not found!\n");
 			parent = NULL;
 		}
@@ -973,11 +1006,13 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				Title()));
 
 			int32 size;
-			if (fWindow.IsSet() && link.Read<int32>(&size) == B_OK) {
-				char buffer[size];
-				if (link.Read(buffer, size) == B_OK) {
+			if (fWindow.IsSet() && link.Read<int32>(&size) == B_OK
+				&& size > 0) {
+				// The size comes from the client: no stack array of it.
+				BStackOrHeapArray<char, 1024> buffer(size);
+				if (buffer.IsValid() && link.Read(buffer, size) == B_OK) {
 					BMessage settings;
-					if (settings.Unflatten(buffer) == B_OK)
+					if (settings.Unflatten(buffer, size) == B_OK)
 						fDesktop->SetWindowDecoratorSettings(
 							fWindow.Get(), settings);
 				}
@@ -1118,7 +1153,7 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			View *current;
 			if (App()->ViewTokens().GetToken(token, B_HANDLER_TOKEN,
 					(void**)&current) != B_OK
-				|| current->Window()->ServerWindow() != this) {
+				|| !_HasOwnView(current)) {
 				// TODO: if this happens, we probably want to kill the app and
 				// clean up
 				debug_printf("ServerWindow %s: Message "
@@ -1255,7 +1290,7 @@ ServerWindow::_DispatchViewMessage(int32 code,
 			View *view;
 			if (App()->ViewTokens().GetToken(token, B_HANDLER_TOKEN,
 					(void**)&view) == B_OK
-				&& view->Window()->ServerWindow() == this) {
+				&& _HasOwnView(view)) {
 				View* parent = view->Parent();
 
 				DTRACE(("ServerWindow %s: AS_VIEW_DELETE view: %p, "
@@ -2207,13 +2242,18 @@ fDesktop->LockSingleWindow();
 			link.Read<bool>(&inverse);
 
 			shape_data shape;
-			link.Read<int32>(&shape.opCount);
-			link.Read<int32>(&shape.ptCount);
+			if (link.Read<int32>(&shape.opCount) != B_OK
+				|| link.Read<int32>(&shape.ptCount) != B_OK
+				|| !valid_count(shape.opCount, sizeof(uint32))
+				|| !valid_count(shape.ptCount, sizeof(BPoint))) {
+				break;
+			}
 			shape.opSize = shape.opCount * sizeof(uint32);
 			shape.ptSize = shape.ptCount * sizeof(BPoint);
 			shape.opList = new(nothrow) uint32[shape.opCount];
 			shape.ptList = new(nothrow) BPoint[shape.ptCount];
-			if (link.Read(shape.opList, shape.opSize) >= B_OK
+			if (shape.opList != NULL && shape.ptList != NULL
+				&& link.Read(shape.opList, shape.opSize) >= B_OK
 				&& link.Read(shape.ptList, shape.ptSize) >= B_OK) {
 				fCurrentView->ClipToShape(&shape, inverse);
 				_UpdateDrawState(fCurrentView);
@@ -2311,8 +2351,8 @@ fDesktop->LockSingleWindow();
 			if (bufferSize > 0) {
 				char* buffer = new (nothrow) char[bufferSize];
 				BMessage dragMessage;
-				if (link.Read(buffer, bufferSize) == B_OK
-					&& dragMessage.Unflatten(buffer) == B_OK) {
+				if (buffer != NULL && link.Read(buffer, bufferSize) == B_OK
+					&& dragMessage.Unflatten(buffer, bufferSize) == B_OK) {
 						BReference<ServerBitmap> bitmap(
 							fServerApp->GetBitmap(bitmapToken), true);
 						// TODO: possible deadlock
@@ -2345,8 +2385,8 @@ fDesktop->LockSingleWindow();
 			if (bufferSize > 0) {
 				char* buffer = new (nothrow) char[bufferSize];
 				BMessage dragMessage;
-				if (link.Read(buffer, bufferSize) == B_OK
-					&& dragMessage.Unflatten(buffer) == B_OK) {
+				if (buffer != NULL && link.Read(buffer, bufferSize) == B_OK
+					&& dragMessage.Unflatten(buffer, bufferSize) == B_OK) {
 						// TODO: possible deadlock
 fDesktop->UnlockSingleWindow();
 						fDesktop->EventDispatcher().SetDragMessage(dragMessage,
@@ -2929,12 +2969,16 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			link.Read<BRect>(&polyFrame);
 			if (code == AS_STROKE_POLYGON)
 				link.Read<bool>(&isClosed);
-			link.Read<int32>(&pointCount);
+			if (link.Read<int32>(&pointCount) != B_OK
+				|| !valid_count(pointCount, sizeof(BPoint))) {
+				break;
+			}
 
 			const SimpleTransform transform =
 				fCurrentView->PenToScreenTransform();
 			BPoint* pointList = new(nothrow) BPoint[pointCount];
-			if (link.Read(pointList, pointCount * sizeof(BPoint)) >= B_OK) {
+			if (pointList != NULL
+				&& link.Read(pointList, pointCount * sizeof(BPoint)) >= B_OK) {
 				for (int32 i = 0; i < pointCount; i++)
 					transform.Apply(&pointList[i]);
 				transform.Apply(&polyFrame);
@@ -2957,13 +3001,17 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			link.Read<BRect>(&polyFrame);
 			if (code == AS_STROKE_POLYGON_GRADIENT)
 				link.Read<bool>(&isClosed);
-			link.Read<int32>(&pointCount);
+			if (link.Read<int32>(&pointCount) != B_OK
+				|| !valid_count(pointCount, sizeof(BPoint))) {
+				break;
+			}
 
 			const SimpleTransform transform =
 				fCurrentView->PenToScreenTransform();
 			BPoint* pointList = new(nothrow) BPoint[pointCount];
 			BGradient* gradient;
-			if (link.Read(pointList, pointCount * sizeof(BPoint)) == B_OK
+			if (pointList != NULL
+				&& link.Read(pointList, pointCount * sizeof(BPoint)) == B_OK
 				&& link.ReadGradient(&gradient) == B_OK) {
 				for (int32 i = 0; i < pointCount; i++)
 					transform.Apply(&pointList[i]);
@@ -2989,12 +3037,16 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			int32 ptCount;
 
 			link.Read<BRect>(&shapeFrame);
-			link.Read<int32>(&opCount);
-			link.Read<int32>(&ptCount);
+			if (link.Read<int32>(&opCount) != B_OK
+				|| link.Read<int32>(&ptCount) != B_OK
+				|| !valid_count(opCount, sizeof(uint32))
+				|| !valid_count(ptCount, sizeof(BPoint))) {
+				break;
+			}
 
 			uint32* opList = new(nothrow) uint32[opCount];
 			BPoint* ptList = new(nothrow) BPoint[ptCount];
-			if (link.Read(opList, opCount * sizeof(uint32)) >= B_OK &&
+			if (opList != NULL && ptList != NULL && link.Read(opList, opCount * sizeof(uint32)) >= B_OK &&
 				link.Read(ptList, ptCount * sizeof(BPoint)) >= B_OK) {
 
 				// this might seem a bit weird, but under R5, the shapes
@@ -3028,13 +3080,17 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			int32 ptCount;
 
 			link.Read<BRect>(&shapeFrame);
-			link.Read<int32>(&opCount);
-			link.Read<int32>(&ptCount);
+			if (link.Read<int32>(&opCount) != B_OK
+				|| link.Read<int32>(&ptCount) != B_OK
+				|| !valid_count(opCount, sizeof(uint32))
+				|| !valid_count(ptCount, sizeof(BPoint))) {
+				break;
+			}
 
 			uint32* opList = new(nothrow) uint32[opCount];
 			BPoint* ptList = new(nothrow) BPoint[ptCount];
 			BGradient* gradient;
-			if (link.Read(opList, opCount * sizeof(uint32)) == B_OK
+			if (opList != NULL && ptList != NULL && link.Read(opList, opCount * sizeof(uint32)) == B_OK
 				&& link.Read(ptList, ptCount * sizeof(BPoint)) == B_OK
 				&& link.ReadGradient(&gradient) == B_OK) {
 
@@ -3102,8 +3158,10 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			// 2) LineArrayData
 
 			int32 lineCount;
-			if (link.Read<int32>(&lineCount) != B_OK || lineCount <= 0)
+			if (link.Read<int32>(&lineCount) != B_OK || lineCount <= 0
+				|| !valid_count(lineCount, sizeof(ViewLineArrayInfo))) {
 				break;
+			}
 
 			// To speed things up, try to use a stack allocation and only
 			// fall back to the heap if there are enough lines...
@@ -3185,8 +3243,10 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 				break;
 
 			int32 glyphCount;
-			if (link.Read<int32>(&glyphCount) != B_OK || glyphCount <= 0)
+			if (link.Read<int32>(&glyphCount) != B_OK || glyphCount <= 0
+				|| !valid_count(glyphCount, sizeof(BPoint))) {
 				break;
+			}
 
 			// NOTE: Careful, the + 1 is for termination!
 			BStackOrHeapArray<char, 512> string(
@@ -3564,10 +3624,14 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<BRect>(&polyFrame);
 			if (code == AS_STROKE_POLYGON)
 				link.Read<bool>(&isClosed);
-			link.Read<int32>(&pointCount);
+			if (link.Read<int32>(&pointCount) != B_OK
+				|| !valid_count(pointCount, sizeof(BPoint))) {
+				break;
+			}
 
 			BPoint* pointList = new(nothrow) BPoint[pointCount];
-			if (link.Read(pointList, pointCount * sizeof(BPoint)) >= B_OK) {
+			if (pointList != NULL
+				&& link.Read(pointList, pointCount * sizeof(BPoint)) >= B_OK) {
 				picture->WriteDrawPolygon(pointCount, pointList,
 					isClosed && pointCount > 2, fill);
 			}
@@ -3703,11 +3767,17 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<BRect>(&polyFrame);
 			if (code == AS_STROKE_POLYGON_GRADIENT)
 				link.Read<bool>(&isClosed);
-			link.Read<int32>(&pointCount);
+			if (link.Read<int32>(&pointCount) != B_OK
+				|| !valid_count(pointCount, sizeof(BPoint))) {
+				break;
+			}
 
 			ArrayDeleter<BPoint> pointList(new(nothrow) BPoint[pointCount]);
-			if (link.Read(pointList.Get(), pointCount * sizeof(BPoint)) != B_OK)
+			if (!pointList.IsSet()
+				|| link.Read(pointList.Get(), pointCount * sizeof(BPoint))
+					!= B_OK) {
 				break;
+			}
 
 			BGradient* gradient;
 			if (link.ReadGradient(&gradient) != B_OK)
@@ -3727,8 +3797,12 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			int32 ptCount;
 
 			link.Read<BRect>(&shapeFrame);
-			link.Read<int32>(&opCount);
-			link.Read<int32>(&ptCount);
+			if (link.Read<int32>(&opCount) != B_OK
+				|| link.Read<int32>(&ptCount) != B_OK
+				|| !valid_count(opCount, sizeof(uint32))
+				|| !valid_count(ptCount, sizeof(BPoint))) {
+				break;
+			}
 
 			ArrayDeleter<uint32> opList(new(std::nothrow) uint32[opCount]);
 			ArrayDeleter<BPoint> ptList(new(std::nothrow) BPoint[ptCount]);
@@ -3811,8 +3885,10 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 		case AS_STROKE_LINEARRAY:
 		{
 			int32 lineCount;
-			if (link.Read<int32>(&lineCount) != B_OK || lineCount <= 0)
+			if (link.Read<int32>(&lineCount) != B_OK || lineCount <= 0
+				|| !valid_count(lineCount, sizeof(ViewLineArrayInfo))) {
 				break;
+			}
 
 			// To speed things up, try to use a stack allocation and only
 			// fall back to the heap if there are enough lines...
@@ -3916,8 +3992,10 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 
 			int32 glyphCount;
-			if (link.Read<int32>(&glyphCount) != B_OK || glyphCount <= 0)
+			if (link.Read<int32>(&glyphCount) != B_OK || glyphCount <= 0
+				|| !valid_count(glyphCount, sizeof(BPoint))) {
 				break;
+			}
 
 			// NOTE: Careful, the + 1 is for termination!
 			BStackOrHeapArray<char, 512> string(
@@ -3967,8 +4045,12 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			int32 ptCount;
 
 			link.Read<BRect>(&shapeFrame);
-			link.Read<int32>(&opCount);
-			link.Read<int32>(&ptCount);
+			if (link.Read<int32>(&opCount) != B_OK
+				|| link.Read<int32>(&ptCount) != B_OK
+				|| !valid_count(opCount, sizeof(uint32))
+				|| !valid_count(ptCount, sizeof(BPoint))) {
+				break;
+			}
 
 			BStackOrHeapArray<uint32, 512> opList(opCount);
 			BStackOrHeapArray<BPoint, 512> ptList(ptCount);
@@ -4088,13 +4170,18 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<bool>(&inverse);
 
 			shape_data shape;
-			link.Read<int32>(&shape.opCount);
-			link.Read<int32>(&shape.ptCount);
+			if (link.Read<int32>(&shape.opCount) != B_OK
+				|| link.Read<int32>(&shape.ptCount) != B_OK
+				|| !valid_count(shape.opCount, sizeof(uint32))
+				|| !valid_count(shape.ptCount, sizeof(BPoint))) {
+				break;
+			}
 			shape.opSize = shape.opCount * sizeof(uint32);
 			shape.ptSize = shape.ptCount * sizeof(BPoint);
 			shape.opList = new(nothrow) uint32[shape.opCount];
 			shape.ptList = new(nothrow) BPoint[shape.ptCount];
-			if (link.Read(shape.opList, shape.opSize) >= B_OK
+			if (shape.opList != NULL && shape.ptList != NULL
+				&& link.Read(shape.opList, shape.opSize) >= B_OK
 				&& link.Read(shape.ptList, shape.ptSize) >= B_OK) {
 				picture->WriteClipToShape(shape.opCount, shape.opList,
 					shape.ptCount, shape.ptList, inverse);
@@ -4122,7 +4209,7 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<int32>(&token);
 
 			BReference<ServerPicture> appendPicture(App()->GetPicture(token), true);
-			if (appendPicture != NULL) {
+			if (appendPicture != NULL && appendPicture.Get() != picture) {
 				//picture->SyncState(fCurrentView);
 				appendPicture->AppendPicture(picture);
 			}
@@ -4414,10 +4501,26 @@ Window*
 ServerWindow::MakeWindow(BRect frame, const char* name,
 	window_look look, window_feel feel, uint32 flags, uint32 workspace)
 {
-	// The non-offscreen ServerWindow uses the DrawingEngine instance from
-	// the desktop.
-	return new(std::nothrow) ::Window(frame, name, look, feel, flags,
-		workspace, this, fDesktop->HWInterface()->CreateDrawingEngine());
+	Compositor* compositor = fDesktop->GetCompositor();
+	if (compositor == NULL) {
+		// The non-offscreen ServerWindow uses the DrawingEngine instance from
+		// the desktop.
+		return new(std::nothrow) ::Window(frame, name, look, feel, flags,
+			workspace, this, fDesktop->HWInterface()->CreateDrawingEngine());
+	}
+
+	// When compositing, it draws to a buffer of its own.
+	ObjectDeleter<WindowBufferHWInterface> interface(
+		new(std::nothrow) WindowBufferHWInterface(compositor));
+	if (!interface.IsSet() || interface->Initialize() != B_OK)
+		return NULL;
+
+	::Window* window = new(std::nothrow) ::Window(frame, name, look, feel, flags,
+		workspace, this, interface->CreateDrawingEngine());
+	if (window != NULL)
+		window->SetBufferInterface(interface.Detach());
+
+	return window;
 }
 
 
@@ -4432,10 +4535,42 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 	STRACE(("HandleDirectConnection(bufferState = %" B_PRId32 ", driverState = "
 		"%" B_PRId32 ")\n", bufferState, driverState));
 
-	status_t status = fDirectWindowInfo->SetState(
-		(direct_buffer_state)bufferState, (direct_driver_state)driverState,
-		fDesktop->HWInterface()->FrontBuffer(), fWindow->Frame(),
-		fWindow->VisibleContentRegion());
+	status_t status;
+	WindowBuffer* buffer = NULL;
+	if (fWindow->BufferInterface() != NULL) {
+		buffer = const_cast<WindowBuffer*>(
+			&fWindow->BufferInterface()->Buffer());
+	}
+	if (buffer != NULL && buffer->HasScreenLayout() && buffer->Area() >= 0) {
+		// When compositing, the application draws to the window's buffer,
+		// which is laid out like the screen, and the compositor puts that on
+		// the screen like everything else. Everything else is as without
+		// compositing, screen coordinates included.
+		BRegion clip;
+		fWindow->GetContentRegion(&clip);
+		BRegion screen(BRect(0, 0, buffer->ScreenWidth() - 1,
+			buffer->ScreenHeight() - 1));
+		clip.IntersectWith(&screen);
+
+		status = fDirectWindowInfo->SetState(
+			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
+			buffer, fWindow->Frame(), clip, buffer->Area());
+	} else if (buffer != NULL
+		&& (bufferState & B_DIRECT_MODE_MASK) != B_DIRECT_STOP) {
+		// There is nothing to draw to yet: the buffer gets its layout when
+		// the clipping is rebuilt, which comes first.
+		return;
+	} else if (fDesktop->HWInterface()->Rotation() != 0
+		&& (bufferState & B_DIRECT_MODE_MASK) != B_DIRECT_STOP) {
+		// The frame buffer isn't turned with the screen: a window that
+		// connected before the screen was rotated stays stopped.
+		return;
+	} else {
+		status = fDirectWindowInfo->SetState(
+			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
+			fDesktop->HWInterface()->FrontBuffer(), fWindow->Frame(),
+			fWindow->VisibleContentRegion());
+	}
 
 	if (status != B_OK) {
 		char errorString[256];
@@ -4585,6 +4720,13 @@ ServerWindow::_EnableDirectWindowMode()
 
 	if (fDesktop->HWInterface()->FrontBuffer() == NULL) {
 		// direct window mode not supported
+		return B_UNSUPPORTED;
+	}
+
+	if (fDesktop->HWInterface()->Rotation() != 0
+		&& fDesktop->GetCompositor() == NULL) {
+		// The frame buffer isn't turned, only the compositor can give the
+		// window something laid out like the screen.
 		return B_UNSUPPORTED;
 	}
 

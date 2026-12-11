@@ -75,7 +75,8 @@ _KPPPMRUHandler::ParseAck(const KPPPConfigurePacket& ack)
 	uint16 MRU = 1500;
 	mru_item *item = (mru_item*) ack.ItemWithType(kMRUType);
 	
-	if (item)
+	// a shorter item would be read past its end
+	if (item && item->length == 4)
 		MRU = ntohs(item->MRU);
 	
 	if (MRU < Interface().MRU())

@@ -20,8 +20,10 @@
 #include "ServerWindow.h"
 #include "View.h"
 #include "WindowList.h"
+#include "WindowShape.h"
 
 #include <AutoDeleter.h>
+#include <Locker.h>
 #include <ObjectList.h>
 #include <Referenceable.h>
 #include <Region.h>
@@ -29,6 +31,7 @@
 
 
 class Window;
+class WindowBufferHWInterface;
 
 
 typedef	BObjectList<Window>	StackWindows;
@@ -107,6 +110,9 @@ public:
 									{ return fWindow->EventTarget(); }
 
 			bool				ReloadDecor();
+			// gDecorManager's generation when its decorator was made
+			uint32				DecoratorGeneration() const
+									{ return fDecoratorGeneration; }
 
 			void				SetScreen(const ::Screen* screen);
 			const ::Screen*		Screen() const;
@@ -115,8 +121,63 @@ public:
 			// WriteLock()ed the clipping!
 			void				SetClipping(BRegion* stillAvailableOnScreen);
 			// you need to have ReadLock()ed the clipping!
+			// When compositing, this is all the window can draw to, whether
+			// other windows are in front of it or not.
 	inline	BRegion&			VisibleRegion() { return fVisibleRegion; }
 			BRegion&			VisibleContentRegion();
+
+			// When compositing, the window's own buffer. It takes ownership.
+			void				SetBufferInterface(
+									WindowBufferHWInterface* interface);
+			WindowBufferHWInterface* BufferInterface() const
+									{ return fBufferInterface.Get(); }
+			// Nothing of the window can be shown until it has first been drawn.
+			bool				IsBufferReady() const { return fBufferReady; }
+			// What the compositor shows of this window, on or off screen.
+			const BRegion&		CompositeRegion() const
+									{ return fCompositeRegion; }
+			const WindowShape&	Shape() const { return fShape; }
+			// What the client is drawing again in an update right now. Until
+			// it is done, the compositor keeps what the screen showed there,
+			// rather than the background the update started with. Empty when
+			// there is no update, or it has taken too long.
+			void				GetUpdatingRegion(BRegion* region);
+			// Called by the compositor after each frame.
+			void				FramePresented(uint32 frame);
+			// When compositing, clicks go through what is cut off at a corner,
+			// and through the clear pixels of a transparent window.
+			bool				ShapeContains(const BPoint& where) const;
+			// Whether the window's contents are mixed with what is behind it
+			// by their own alpha: only on a composited desktop, and when the
+			// window asked for it with B_TRANSPARENT_WINDOW.
+			bool				IsTransparent() const
+									{ return fBufferInterface.IsSet()
+										&& (fFlags & B_TRANSPARENT_WINDOW)
+											!= 0; }
+			// The parts of the window that can be turned to glass by the glass
+			// setting: its border and tab, and its content area. Both are
+			// empty for windows that are never glass, such as the desktop.
+			const BRegion&		GlassBorderRegion() const
+									{ return fGlassBorderRegion; }
+			const BRegion&		GlassContentRegion() const
+									{ return fGlassContentRegion; }
+			// The part of the window that is transparent, its content area.
+			const BRegion&		TransparentRegion() const
+									{ return fTransparentRegion; }
+			// When the window can't be seen for a while, its buffer can go. It
+			// comes back on its own when the window is shown and drawn again.
+			// With \a keepContents, the buffer and its last picture stay, for
+			// window previews, but nothing draws to it until it is shown.
+			void				ReleaseBuffer(bool keepContents = false);
+			bool				IsBufferKept() const { return fBufferKept; }
+			// Where the buffer starts, relative to the window's frame, when its
+			// clipping was last set.
+			BPoint				BufferOffset() const { return fBufferOffset; }
+			// When compositing, how much of what is behind the window shows
+			// through it: 255 is opaque. Used while the window is dragged.
+			void				SetCompositeAlpha(uint8 alpha);
+			uint8				CompositeAlpha() const
+									{ return fCompositeAlpha; }
 
 			// TODO: not protected by a lock, but no one should need this anyways
 			// make private? when used inside Window, it has the ReadLock()
@@ -186,6 +247,8 @@ public:
 
 			void				CopyContents(BRegion* region,
 									int32 xOffset, int32 yOffset);
+
+			bool				BeginDrag(BPoint where);
 
 			void				MouseDown(BMessage* message, BPoint where,
 									const ClickTarget& lastClickTarget,
@@ -450,6 +513,39 @@ private:
 			WindowStack*		_InitWindowStack();
 
 			BReference<WindowStack>		fCurrentStack;
+
+			// Only used when compositing. Last, to keep the place of the others
+			// for decorator add-ons built against older headers.
+			ObjectDeleter<WindowBufferHWInterface>
+								fBufferInterface;
+			BRegion				fCompositeRegion;
+			WindowShape			fShape;
+			BPoint				fBufferOffset;
+			bool				fBufferReady;
+			bool				fBufferLost;
+			bool				fBufferKept;
+			bool				fHasRoundedCorners;
+			uint8				fCompositeAlpha;
+			BRegion				fTransparentRegion;
+
+			// After those, for the same reason.
+			uint32				fDecoratorGeneration;
+			BRegion				fGlassBorderRegion;
+			BRegion				fGlassContentRegion;
+
+			// What the client is redrawing right now, and since when, for
+			// GetUpdatingRegion(); the compositor reads it with the window
+			// lock held only for reading.
+			BLocker				fUpdatingLock;
+			BRegion				fUpdatingRegion;
+			bigtime_t			fUpdatingSince;
+			// The background drawn to newly exposed parts, which has to
+			// reach the screen at once.
+			BRegion				fExposedRegion;
+			// The next update waits until the compositor has shown the last
+			// one: kUpdateWaiting until frame fUpdateFrame, then kUpdateDue.
+			int32				fDeferredUpdate;
+			uint32				fUpdateFrame;
 };
 
 

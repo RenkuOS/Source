@@ -26,6 +26,10 @@
 #include <vm/vm.h>
 
 #include "xhci.h"
+#ifdef __riscv
+#include "xhci_jh7110.h"
+#endif
+#include "xhci_isochronous.h"
 
 
 #define CALLED(x...)	TRACE_MODULE("CALLED %s\n", __PRETTY_FUNCTION__)
@@ -238,6 +242,48 @@ init_device_acpi(device_node* node, xhci_pci_sim_info* bus)
 }
 
 
+#ifdef __riscv
+/*!	Device tree attachment: the USB controller of the StarFive JH7110, whose
+	glue (xhci_jh7110.cpp) brings it up and tells where its xHCI registers
+	are. Like the ACPI one, it is described by a synthetic pci_info.
+*/
+static status_t
+init_device_fdt(device_node* node, xhci_pci_sim_info* bus)
+{
+	device_node* fdtNode = gDeviceManager->get_parent_node(node);
+	phys_addr_t address;
+	uint64 length;
+	uint32 irq;
+	status_t status = jh7110_usb_init(fdtNode, &address, &length, &irq);
+	gDeviceManager->put_node(fdtNode);
+	if (status != B_OK)
+		return status;
+	if (irq == 0 || irq > 0xff) {
+		TRACE_MODULE_ERROR("FDT: interrupt %" B_PRIu32 " out of range\n", irq);
+		return B_DEVICE_NOT_FOUND;
+	}
+
+	pci_info* info = &bus->pciinfo;
+	memset(info, 0, sizeof(pci_info));
+	info->vendor_id = 0xffff;
+	info->device_id = 0xffff;
+	info->class_base = PCI_serial_bus;
+	info->class_sub = PCI_usb;
+	info->class_api = PCI_usb_xhci;
+	info->u.h0.base_registers[0] = (uint32)address;
+	info->u.h0.base_registers[1] = (uint32)(address >> 32);
+	info->u.h0.base_register_flags[0] = PCI_address_type_64;
+	info->u.h0.base_register_sizes[0] = length != 0 ? length : 0x10000;
+	info->u.h0.interrupt_line = irq;
+
+	bus->trb_prefetch_quirk = false;
+	bus->pci = NULL;
+	bus->device = NULL;
+	return B_OK;
+}
+#endif
+
+
 //	#pragma mark -
 
 
@@ -330,7 +376,21 @@ init_device(device_node* node, void** device_cookie)
 		device_node* parent = gDeviceManager->get_parent_node(node);
 		gDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &busName, false);
 		bool isACPI = busName != NULL && strcmp(busName, "acpi") == 0;
+		bool isFDT = busName != NULL && strcmp(busName, "fdt") == 0;
 		gDeviceManager->put_node(parent);
+#ifdef __riscv
+		if (isFDT) {
+			status_t status = init_device_fdt(node, bus);
+			if (status != B_OK) {
+				free(bus);
+				return status;
+			}
+			*device_cookie = bus;
+			return B_OK;
+		}
+#else
+		(void)isFDT;
+#endif
 		if (isACPI) {
 			status_t status = init_device_acpi(node, bus);
 			if (status != B_OK) {
@@ -422,6 +482,19 @@ supports_device(device_node* parent)
 		return 0.0f;
 	}
 
+#ifdef __riscv
+	if (strcmp(bus, "fdt") == 0) {
+		const char* compatible;
+		if (gDeviceManager->get_attr_string(parent, "fdt/compatible",
+				&compatible, false) == B_OK
+			&& strcmp(compatible, "starfive,jh7110-usb") == 0) {
+			TRACE_MODULE("JH7110 USB controller found!\n");
+			return 0.8f;
+		}
+		return 0.0f;
+	}
+#endif
+
 	if (strcmp(bus, "pci") != 0)
 		return 0.0f;
 
@@ -491,6 +564,26 @@ xhci_error_string(uint32 error)
 
 		default: return "Undefined";
 	}
+}
+
+
+/*!	Length of the next Normal TRB of a physical transfer, starting at
+	\a address, \a tdOffset bytes into the TD, with \a vecLeft bytes left
+	in its vector and \a fragmentLeft left in the fragment. A TRB must not
+	cross a max_burst_payload boundary of the TD (TD Fragment rule, XHCI 1.2
+	§ 4.11.7.1) nor a 64 KiB boundary in memory (§ 6.4.1.1). Once a TRB has
+	been cut short at a vector end or a 64 KiB boundary, the following ones
+	are cut at the next max_burst_payload boundary to line up again.
+*/
+static generic_size_t
+xhci_physical_trb_length(generic_addr_t address, generic_size_t tdOffset,
+	generic_size_t vecLeft, generic_size_t fragmentLeft,
+	generic_size_t maxBurstPayload)
+{
+	generic_size_t length = min_c(vecLeft, fragmentLeft);
+	length = min_c(length, maxBurstPayload - tdOffset % maxBurstPayload);
+	const generic_size_t toBoundary = 0x10000 - (address & 0xffff);
+	return min_c(length, toBoundary);
 }
 
 
@@ -1217,7 +1310,10 @@ XHCI::SubmitControlRequest(Transfer *transfer)
 status_t
 XHCI::SubmitNormalRequest(Transfer *transfer)
 {
-	TRACE("SubmitNormalRequest() length %" B_PRIuSIZE "\n", transfer->FragmentLength());
+	// FragmentLength() walks every vector; the fragment does not change
+	// while the TD is built, so read it once.
+	const generic_size_t fragmentLength = transfer->FragmentLength();
+	TRACE("SubmitNormalRequest() length %" B_PRIuSIZE "\n", fragmentLength);
 
 	Pipe *pipe = transfer->TransferPipe();
 	usb_isochronous_data *isochronousData = transfer->IsochronousData();
@@ -1250,18 +1346,21 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 			return B_BAD_VALUE;
 
 		// Each isochronous packet is a separate TD and may be shorter than the
-		// endpoint's max_burst_payload or max packet size.
+		// endpoint's max_burst_payload or max packet size. It may also be
+		// longer than one packet, up to the max_burst_payload the endpoint
+		// context was configured with: a high speed endpoint moves up to
+		// three packets in a microframe.
 		trbSize = 0;
 		size_t totalLength = 0;
 		for (uint32 i = 0; i < isochronousData->packet_count; i++) {
 			size_t packetLength = isochronousData->packet_descriptors[i].request_length;
-			if (packetLength == 0 || packetLength > pipe->MaxPacketSize())
+			if (packetLength == 0 || packetLength > endpoint->max_burst_payload)
 				return B_BAD_VALUE;
 
 			totalLength += packetLength;
 			trbSize = max_c(trbSize, packetLength);
 		}
-		if (totalLength != transfer->FragmentLength())
+		if (totalLength != fragmentLength)
 			return B_BAD_VALUE;
 	}
 
@@ -1270,7 +1369,7 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 	if (isochronousData != NULL)
 		trbCount = isochronousData->packet_count;
 	else
-		trbCount = (transfer->FragmentLength() + trbSize - 1) / trbSize;
+		trbCount = (fragmentLength + trbSize - 1) / trbSize;
 
 	generic_io_vec* transferVec = transfer->Vector();
 	generic_size_t transferVecOffset = 0;
@@ -1278,15 +1377,31 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 		trbSize = 0;
 		trbCount = 0;
 
-		for (size_t i = 0; i < transfer->VectorCount(); i++) {
+		// Only this fragment goes into the TD (USB_MAX_FRAGMENT_SIZE caps
+		// it; FinishTransfers() submits the rest). Vectors already consumed
+		// by AdvanceByFragment() are left with length 0 and must be skipped.
+		// Count exactly the TRBs the loop below will build.
+		generic_size_t left = fragmentLength;
+		for (size_t i = 0; i < transfer->VectorCount() && left > 0; i++) {
 			// There's an XHCI context parameter to indicate if the controller is
 			// 64-bit capable, but for consistency we require 32-bit DMA.
 			if ((transferVec[i].base + transferVec[i].length) > UINT32_MAX)
 				return B_BAD_VALUE;
 
-			trbCount += (transferVec[i].length + endpoint->max_burst_payload - 1)
-				/ endpoint->max_burst_payload;
+			generic_size_t offset = 0;
+			while (offset < transferVec[i].length && left > 0) {
+				generic_size_t length = xhci_physical_trb_length(
+					transferVec[i].base + offset,
+					fragmentLength - left,
+					transferVec[i].length - offset, left,
+					endpoint->max_burst_payload);
+				offset += length;
+				left -= length;
+				trbCount++;
+			}
 		}
+		if (trbCount == 0)
+			return B_BAD_VALUE;
 	}
 
 	// Isochronous packets may differ in size, but WriteDescriptor() and
@@ -1297,7 +1412,7 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 	// each packet's TRB into it at its cumulative offset.
 	xhci_td* td;
 	if (isochronousData != NULL)
-		td = CreateDescriptor(trbCount, 1, transfer->FragmentLength());
+		td = CreateDescriptor(trbCount, 1, fragmentLength);
 	else
 		td = CreateDescriptor(trbCount, trbCount, trbSize);
 	if (td == NULL)
@@ -1305,7 +1420,7 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 
 	// Normal Stage
 	const size_t maxPacketSize = pipe->MaxPacketSize();
-	size_t remaining = transfer->FragmentLength();
+	size_t remaining = fragmentLength;
 	size_t isochronousOffset = 0;
 	for (int32 i = 0; i < trbCount; i++) {
 		phys_addr_t address;
@@ -1320,10 +1435,13 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 				trbLength = (remaining < trbSize) ? remaining : trbSize;
 			}
 		} else {
+			while (transferVec->length == 0)
+				transferVec++;
 			address = transferVec->base + transferVecOffset;
-			trbLength = transferVec->length - transferVecOffset;
-			if (trbLength > endpoint->max_burst_payload)
-				trbLength = endpoint->max_burst_payload;
+			trbLength = xhci_physical_trb_length(address,
+				fragmentLength - remaining,
+				transferVec->length - transferVecOffset, remaining,
+				endpoint->max_burst_payload);
 
 			transferVecOffset += trbLength;
 			if (transferVecOffset == transferVec->length) {
@@ -1370,8 +1488,21 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 			}
 		}
 
-		// TODO: We do not currently take Mult into account at all!
-		// How are we supposed to do that here?
+		// Tell the controller how many packets and bursts this interval's
+		// TRB moves, otherwise it takes it for a single packet and a camera
+		// that sends two or three per microframe gets errors.
+		const uint32 packetSize = xhci_isochronous_packet_size(maxPacketSize);
+		const uint32 burstPackets = packetSize != 0
+			? endpoint->max_burst_payload / packetSize : 1;
+		for (uint32 i = 0; i < isochronousData->packet_count; i++) {
+			uint32 burstCount, lastBurstPackets;
+			xhci_isochronous_burst(TRB_2_BYTES_GET(td->trbs[i].status),
+				packetSize, burstPackets, &burstCount, &lastBurstPackets);
+			td->trbs[i].flags |= TRB_3_TBC(burstCount)
+				| TRB_3_TLBPC(lastBurstPackets);
+		}
+
+		// TODO: Mult of SuperSpeed Plus endpoints is not handled.
 
 		// Determine the (starting) frame number: if ISO_ASAP is set,
 		// we are queueing this "right away", and so want to reset
@@ -2076,6 +2207,9 @@ XHCI::AllocateDevice(Hub *parent, int8 hubAddress, uint8 hubPort,
 	ASSERT(endpoint0->td_list.IsEmpty());
 	endpoint0->used = 0;
 	endpoint0->next = 0;
+	endpoint0->halt_errors = 0;
+	endpoint0->last_halt_recovery = 0;
+	device->recovery_timed_out = false;
 	endpoint0->trbs = device->trbs;
 	endpoint0->trb_addr = device->trb_addr;
 
@@ -2307,6 +2441,18 @@ XHCI::_InsertEndpointForPipe(Pipe *pipe)
 		return B_BAD_VALUE;
 
 	if (id > 0) {
+		// The default alternate setting of an interface with isochronous
+		// endpoints reserves no bandwidth, so they have a wMaxPacketSize
+		// of 0 (USB 2.0 § 5.6.3). They cannot move data, so they get no
+		// endpoint context and no controller cookie: transfers queued on
+		// them fail at once, and an alternate setting with bandwidth on
+		// the same endpoint is configured normally when selected.
+		if ((pipe->Type() & USB_OBJECT_ISO_PIPE) != 0
+			&& xhci_isochronous_packet_size(pipe->MaxPacketSize()) == 0) {
+			TRACE("endpoint %d has no bandwidth, not configuring it\n", id);
+			return B_OK;
+		}
+
 		uint32 devicedwslot0 = _ReadContext(&device->device_ctx->slot.dwslot0);
 		if (SLOT_0_NUM_ENTRIES_GET(devicedwslot0) == 1) {
 			uint32 inputdwslot0 = _ReadContext(&device->input_ctx->slot.dwslot0);
@@ -2334,6 +2480,8 @@ XHCI::_InsertEndpointForPipe(Pipe *pipe)
 		endpoint->lastFailedTrb = 0;
 		endpoint->failureCount = 0;
 		endpoint->validationCount = 0;
+		endpoint->halt_errors = 0;
+		endpoint->last_halt_recovery = 0;
 
 		endpoint->trbs = device->trbs + id * fRingStride;
 		endpoint->trb_addr = device->trb_addr
@@ -2361,7 +2509,18 @@ XHCI::_InsertEndpointForPipe(Pipe *pipe)
 		_WriteContext(&device->input_ctx->input.addFlags,
 			(1 << endpointNum) | (1 << 0));
 
-		ConfigureEndpoint(device->input_ctx_addr, false, device->slot);
+		// The controller may refuse the endpoint, for example for lack of
+		// bandwidth. Without a controller cookie, transfers on this pipe fail
+		// right away instead of waiting for an endpoint that never runs.
+		status = ConfigureEndpoint(device->input_ctx_addr, false, device->slot);
+		if (status != B_OK) {
+			TRACE_ERROR("unable to enable endpoint %d: %s\n", id,
+				strerror(status));
+			endpointLocker.Unlock();
+			mutex_destroy(&endpoint->lock);
+			memset((void*)endpoint, 0, sizeof(xhci_endpoint));
+			return status;
+		}
 
 		TRACE("device: address 0x%x state 0x%08" B_PRIx32 "\n",
 			device->address, SLOT_3_SLOT_STATE_GET(_ReadContext(
@@ -2632,14 +2791,7 @@ XHCI::ConfigureEndpoint(xhci_endpoint* ep, uint8 slot, uint8 number, uint8 type,
 	if ((type & USB_OBJECT_ISO_PIPE) == 0)
 		dwendpoint1 |= ENDPOINT_1_CERR(3);
 
-	// Assign maximum burst size. For USB3 devices this is passed in; for
-	// all other devices we compute it. (XHCI 1.2 § 4.8.2 p161.)
-	if (speed == USB_SPEED_HIGHSPEED && (type & (USB_OBJECT_INTERRUPT_PIPE
-			| USB_OBJECT_ISO_PIPE)) != 0) {
-		maxBurst = (maxPacketSize & 0x1800) >> 11;
-	} else if (speed < USB_SPEED_SUPERSPEED) {
-		maxBurst = 0;
-	}
+	// Assign maximum burst size. (XHCI 1.2 § 4.8.2 p161.)
 	dwendpoint1 |= ENDPOINT_1_MAXBURST(maxBurst);
 
 	// Assign maximum packet size, set the ring address, and set the
@@ -2676,9 +2828,20 @@ XHCI::ConfigureEndpoint(xhci_endpoint* ep, uint8 slot, uint8 number, uint8 type,
 		// for isochronous endpoints that specifies the maximum ESIT payload.
 		// We don't fetch this yet, so just fall back to the USB2 computation
 		// method if bytesPerInterval is 0.
-		if (speed >= USB_SPEED_SUPERSPEED && bytesPerInterval != 0)
-			dwendpoint4 |= ENDPOINT_4_MAXESITPAYLOAD(bytesPerInterval);
-		else if (speed >= USB_SPEED_HIGHSPEED)
+		//
+		// Full- and low-speed endpoints need it as well: left at 0, the
+		// controller may reserve no bandwidth for them. The VIA VL805 then
+		// fails every packet of a full-speed isochronous IN endpoint with
+		// "Bandwidth overrun" and sends nothing to an OUT one (a USB headset
+		// stays silent).
+		//
+		// The Mult of a SuperSpeed isochronous endpoint is not programmed
+		// yet, so one burst per service interval is all it gets: more bytes
+		// per interval would not match the context.
+		if (speed >= USB_SPEED_SUPERSPEED && bytesPerInterval != 0) {
+			dwendpoint4 |= ENDPOINT_4_MAXESITPAYLOAD(
+				min_c(bytesPerInterval, ep->max_burst_payload));
+		} else
 			dwendpoint4 |= ENDPOINT_4_MAXESITPAYLOAD((maxBurst + 1) * maxPacketSize);
 	}
 
@@ -2903,6 +3066,9 @@ XHCI::ControllerHalt()
 }
 
 
+static const bigtime_t kResetTimeout = 10000000;
+
+
 status_t
 XHCI::ControllerReset()
 {
@@ -2910,12 +3076,15 @@ XHCI::ControllerReset()
 		ReadOpReg(XHCI_CMD), ReadOpReg(XHCI_STS));
 	WriteOpReg(XHCI_CMD, ReadOpReg(XHCI_CMD) | CMD_HCRST);
 
-	if (WaitOpBits(XHCI_CMD, CMD_HCRST, 0) != B_OK) {
-		TRACE_ERROR("ControllerReset() failed CMD_HCRST\n");
+	// The specification sets no limit for the reset; Linux waits up to
+	// 10 seconds for HCRST and for CNR.
+	if (WaitOpBits(XHCI_CMD, CMD_HCRST, 0, kResetTimeout) != B_OK) {
+		TRACE_ERROR("ControllerReset() failed CMD_HCRST, sts: 0x%" B_PRIx32
+			"\n", ReadOpReg(XHCI_STS));
 		return B_ERROR;
 	}
 
-	if (WaitOpBits(XHCI_STS, STS_CNR, 0) != B_OK) {
+	if (WaitOpBits(XHCI_STS, STS_CNR, 0, kResetTimeout) != B_OK) {
 		TRACE_ERROR("ControllerReset() failed STS_CNR\n");
 		return B_ERROR;
 	}
@@ -3231,7 +3400,9 @@ XHCI::HandleTransferComplete(xhci_trb* trb)
 		return;
 	}
 
-	TRACE_ERROR("TRB 0x%" B_PRIxPHYSADDR " was not found in the endpoint!\n", source);
+	TRACE_ERROR("TRB 0x%" B_PRIxPHYSADDR " was not found in the endpoint"
+		" (slot %" B_PRIu8 " endpoint %" B_PRIu8 ": %s)!\n", source, slot,
+		endpointNumber, xhci_error_string(eventCompletionCode));
 }
 
 
@@ -3777,6 +3948,47 @@ XHCI::ResetEndpoint(bool preserve, xhci_endpoint* endpoint)
 }
 
 
+/*!	Whether an endpoint halted by an error other than a stall is worth a
+	reset, see FinishTransfers().
+*/
+bool
+XHCI::_MayRecoverHaltedEndpoint(xhci_endpoint* endpoint)
+{
+	xhci_device* device = endpoint->device;
+	if (device == NULL || device->recovery_timed_out
+		|| _GetEndpointState(endpoint) != ENDPOINT_STATE_HALTED) {
+		return false;
+	}
+
+	const uint32 port = SLOT_1_RH_PORT_GET(
+		_ReadContext(&device->device_ctx->slot.dwslot1));
+	if (port >= 1 && port <= fPortCount
+		&& (ReadOpReg(XHCI_PORTSC(port - 1)) & PS_CCS) == 0) {
+		return false;
+	}
+
+	// A driver that waits before its next transfer, as usb_hid does after
+	// an error, keeps its endpoint through a longer outage; one that sends
+	// the next at once does not get this thread to spin.
+	// The default control endpoint is exempt: its transfers time out, so it
+	// cannot keep this thread busy, and a control request that fails twice
+	// in a row (one error per stage) would else be left halted at once.
+	const bigtime_t now = system_time();
+	if (endpoint->id != 0 && endpoint->halt_errors >= XHCI_MAX_HALT_RECOVERIES
+		&& now - endpoint->last_halt_recovery < XHCI_HALT_RECOVERY_INTERVAL) {
+		TRACE_ALWAYS("endpoint %" B_PRIu32 " of slot %" B_PRIu8 " failed %d"
+			" transfers in a row, leaving it halted\n",
+			(uint32)endpoint->id + 1, device->slot, endpoint->halt_errors + 1);
+		return false;
+	}
+
+	if (endpoint->halt_errors < 255)
+		endpoint->halt_errors++;
+	endpoint->last_halt_recovery = now;
+	return true;
+}
+
+
 /*!	Takes an endpoint out of the Halted state right after the transfer that
 	halted it has completed. Called from the finisher thread, which may wait on
 	a command (the event thread may not: it is the one that processes the
@@ -3796,12 +4008,16 @@ XHCI::ResetEndpoint(bool preserve, xhci_endpoint* endpoint)
 void
 XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint)
 {
+	// PurgeEndpointRecovery() takes this lock after it set tearingDown, so
+	// the endpoint and its device stay while the commands run.
+	MutexLocker recoveryLocker(fRecoveryCommandLock);
 	MutexLocker endpointLocker(endpoint->lock);
-	if (endpoint->device == NULL
+	xhci_device* device = endpoint->device;
+	if (device == NULL || endpoint->tearingDown
 			|| _GetEndpointState(endpoint) != ENDPOINT_STATE_HALTED)
 		return;
 	const uint32 resume = endpoint->next;
-	const uint8 slot = endpoint->device->slot;
+	const uint8 slot = device->slot;
 
 	// Not held across the commands, as in CancelQueuedTransfers(). A halted
 	// endpoint posts no transfer events, but a submitter may link a new TD
@@ -3819,6 +4035,8 @@ XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint)
 		// CancelQueuedTransfers(), which resets the endpoint as well.
 		TRACE_ERROR("could not recover halted endpoint %" B_PRIu32 " on slot %"
 			B_PRIu8 ": %s\n", (uint32)endpoint->id + 1, slot, strerror(status));
+		if (status == B_TIMED_OUT)
+			device->recovery_timed_out = true;
 		return;
 	}
 
@@ -4021,18 +4239,25 @@ XHCI::FinishTransfers()
 			// caller that immediately sends its next request finds a working
 			// endpoint. See _RecoverHaltedEndpoint().
 			//
-			// STALL only. Babble and transaction errors halt the endpoint too,
-			// but a transaction error is also what an unplug produces, in a
-			// burst: recovering those would send commands to a slot that is
-			// gone, each failing only after DoCommand()'s ~800 ms of timeouts,
-			// all on this thread. They keep the old path (the next transfer's
-			// timeout resets the endpoint).
-			if (completionCode == COMP_STALL
-					&& transfer->IsochronousData() == NULL) {
-				xhci_endpoint* endpoint = (xhci_endpoint*)
-					transfer->TransferPipe()->ControllerCookie();
-				if (endpoint != NULL)
+			// Babble and transaction errors halt the endpoint too, and
+			// usb_hid and the network drivers queue their next transfer
+			// without a timeout: after one glitch on the bus the device was
+			// silent until it was plugged in again. But an unplug produces
+			// them as well, in a burst, and each command to a slot that is
+			// gone fails only after DoCommand()'s ~800 ms of timeouts, all on
+			// this thread. So they are reset only while that is worth it, see
+			// _MayRecoverHaltedEndpoint().
+			xhci_endpoint* endpoint = (xhci_endpoint*)
+				transfer->TransferPipe()->ControllerCookie();
+			if (endpoint != NULL) {
+				if (completionCode == COMP_SUCCESS
+					|| completionCode == COMP_SHORT_PACKET) {
+					endpoint->halt_errors = 0;
+				} else if (transfer->IsochronousData() == NULL
+					&& (completionCode == COMP_STALL
+						|| _MayRecoverHaltedEndpoint(endpoint))) {
 					_RecoverHaltedEndpoint(endpoint);
+				}
 			}
 
 			size_t actualLength = transfer->FragmentLength();
@@ -4101,23 +4326,26 @@ XHCI::ReadOpReg(uint32 reg)
 
 
 inline status_t
-XHCI::WaitOpBits(uint32 reg, uint32 mask, uint32 expected)
+XHCI::WaitOpBits(uint32 reg, uint32 mask, uint32 expected, bigtime_t timeout)
 {
-	int loops = 0;
+	bigtime_t start = system_time();
+	bool reported = false;
 	uint32 value = ReadOpReg(reg);
 	while ((value & mask) != expected) {
 		snooze(1000);
 		value = ReadOpReg(reg);
-		if (loops == 100) {
+		bigtime_t waited = system_time() - start;
+		if (!reported && waited > 100000) {
 			TRACE("delay waiting on reg 0x%" B_PRIX32 " match 0x%" B_PRIX32
 				" (0x%" B_PRIX32 ")\n",	reg, expected, mask);
-		} else if (loops > 250) {
+			reported = true;
+		}
+		if (waited > timeout) {
 			TRACE_ERROR("timeout waiting on reg 0x%" B_PRIX32
-				" match 0x%" B_PRIX32 " (0x%" B_PRIX32 ")\n", reg, expected,
-				mask);
+				" match 0x%" B_PRIX32 " (0x%" B_PRIX32 "), value 0x%" B_PRIX32
+				"\n", reg, expected, mask, value);
 			return B_ERROR;
 		}
-		loops++;
 	}
 	return B_OK;
 }

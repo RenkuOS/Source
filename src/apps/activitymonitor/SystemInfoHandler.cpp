@@ -6,10 +6,15 @@
 
 #include "SystemInfoHandler.h"
 
+#include <dirent.h>
+#include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#include <algorithm>
 
 #include <Catalog.h>
 #include <Clipboard.h>
@@ -19,10 +24,18 @@
 #include <List.h>
 #include <MediaRoster.h>
 #include <Messenger.h>
+#include <NaturalCompare.h>
 #include <Roster.h>
 
 #undef B_TRANSLATION_CONTEXT
 #define B_TRANSLATION_CONTEXT "SystemInfoHandler"
+
+
+static bool
+compare_paths(const BString& a, const BString& b)
+{
+	return BPrivate::NaturalCompare(a.String(), b.String()) < 0;
+}
 
 
 SystemInfoHandler::SystemInfoHandler()
@@ -35,23 +48,134 @@ SystemInfoHandler::SystemInfoHandler()
 	fMediaConnections = 0;
 	fMediaBuffers = 0;
 
-	fThermalFD = open("/dev/power/acpi_thermal/0", O_RDONLY);
-	if (fThermalFD <= 0) {
-		fThermalZoneName = B_TRANSLATE("No thermal sensor");
-		return;
-	}
-
-	char buffer[256];
-	if (ioctl(fThermalFD, B_GET_DEVICE_NAME, buffer, sizeof(buffer)) == B_OK)
-		fThermalZoneName = buffer;
-	else
-		fThermalZoneName = B_TRANSLATE("Unknown thermal sensor");
+	// A sensor that cannot be opened keeps its slot, so that the indices
+	// match the ones of the sensor list.
+	const ThermalSensorList& sensors = _ThermalSensors();
+	for (size_t i = 0; i < sensors.size(); i++)
+		fThermalFDs.push_back(open(sensors[i].path.String(), O_RDONLY));
 }
 
 
 SystemInfoHandler::~SystemInfoHandler()
 {
-	close(fThermalFD);
+	for (size_t i = 0; i < fThermalFDs.size(); i++) {
+		if (fThermalFDs[i] >= 0)
+			close(fThermalFDs[i]);
+	}
+}
+
+
+/*!	Returns the devices that report a "Current Temperature": the ACPI thermal
+	zones first, then the other thermal drivers in /dev/power, then the sensors
+	in /dev/sensor (as on boards without ACPI).
+	The devices are looked up only once, the first time this is called.
+*/
+/*static*/ const SystemInfoHandler::ThermalSensorList&
+SystemInfoHandler::_ThermalSensors()
+{
+	static ThermalSensorList* sSensors = NULL;
+	if (sSensors != NULL)
+		return *sSensors;
+
+	ThermalSensorList* sensors = new ThermalSensorList;
+
+	_AddThermalSensors("/dev/power/acpi_thermal", *sensors);
+
+	std::vector<BString> drivers;
+	DIR* dir = opendir("/dev/power");
+	if (dir != NULL) {
+		dirent* entry;
+		while ((entry = readdir(dir)) != NULL) {
+			size_t length = strlen(entry->d_name);
+			if (length <= 8 || strcmp(entry->d_name + length - 8, "_thermal") != 0
+				|| strcmp(entry->d_name, "acpi_thermal") == 0) {
+				continue;
+			}
+			drivers.push_back(BString("/dev/power/") << entry->d_name);
+		}
+		closedir(dir);
+	}
+	std::sort(drivers.begin(), drivers.end(), compare_paths);
+	for (size_t i = 0; i < drivers.size(); i++)
+		_AddThermalSensors(drivers[i].String(), *sensors);
+
+	_AddThermalSensors("/dev/sensor", *sensors);
+
+	sSensors = sensors;
+	return *sSensors;
+}
+
+
+/*!	Appends the devices in \a directory that report a temperature to
+	\a sensors, in the natural order of their names.
+*/
+/*static*/ void
+SystemInfoHandler::_AddThermalSensors(const char* directory,
+	ThermalSensorList& sensors)
+{
+	DIR* dir = opendir(directory);
+	if (dir == NULL)
+		return;
+
+	std::vector<BString> paths;
+	dirent* entry;
+	while ((entry = readdir(dir)) != NULL) {
+		if (entry->d_name[0] == '.')
+			continue;
+		paths.push_back(BString(directory) << "/" << entry->d_name);
+	}
+	closedir(dir);
+	std::sort(paths.begin(), paths.end(), compare_paths);
+
+	for (size_t i = 0; i < paths.size(); i++) {
+		int fd = open(paths[i].String(), O_RDONLY);
+		if (fd < 0)
+			continue;
+
+		if (!isnan(_ReadTemperature(fd))) {
+			thermal_sensor sensor;
+			sensor.path = paths[i];
+
+			char buffer[256];
+			buffer[0] = '\0';
+			if (ioctl(fd, B_GET_DEVICE_NAME, buffer, sizeof(buffer)) == B_OK) {
+				buffer[sizeof(buffer) - 1] = '\0';
+				sensor.name = buffer;
+				sensor.name.Trim();
+			}
+			if (sensor.name.IsEmpty()) {
+				// name it after its device, like "acpi_thermal/0"
+				sensor.name = paths[i];
+				if (sensor.name.StartsWith("/dev/power/"))
+					sensor.name.Remove(0, strlen("/dev/power/"));
+				else if (sensor.name.StartsWith("/dev/"))
+					sensor.name.Remove(0, strlen("/dev/"));
+			}
+			sensors.push_back(sensor);
+		}
+		close(fd);
+	}
+}
+
+
+/*static*/ float
+SystemInfoHandler::_ReadTemperature(int fd)
+{
+	float temperature = std::nanf("");
+	char buffer[512];
+	// TODO it would be nice to use ioctl to get direct access to the temperature instead,
+	// but that provides raw values from the sensors without the "kelvin offset" fixup, making
+	// it unusable.
+	// The ioctl reply also uses a different format for each of the *_thermal drivers.
+	ssize_t length = pread(fd, buffer, sizeof(buffer) - 1, 0);
+	if (length <= 0)
+		return temperature;
+	buffer[length] = '\0';
+
+	const char* currTemp = strstr(buffer, "Current Temperature: ");
+	if (currTemp != NULL)
+		sscanf(currTemp + strlen("Current Temperature: "), "%f", &temperature);
+	return temperature;
 }
 
 
@@ -218,33 +342,29 @@ SystemInfoHandler::MediaBuffers() const
 }
 
 
-float
-SystemInfoHandler::Temperature() const
+/*static*/ int32
+SystemInfoHandler::CountThermalSensors()
 {
-	float temperature = std::nanf("");
-	if (fThermalFD >= 0) {
-		char buffer[256];
-		// TODO it would be nice to use ioctl to get direct access to the temperature instead,
-		// but that provides raw values from the sensors without the "kelvin offset" fixup, making
-		// it unusable.
-		// The ioctl reply also uses a different format for each of the *_thermal drivers, so that
-		// would be a problem if ActivityMonitor is extended to collect info from these as well.
-		pread(fThermalFD, buffer, sizeof(buffer), 0);
-
-		char* currTemp = strstr(buffer, "Current Temperature: ");
-		if (currTemp != NULL)
-			sscanf(currTemp + strlen("Current Temperature: "), "%f", &temperature);
-
-	}
-
-	return temperature;
+	return (int32)_ThermalSensors().size();
 }
 
 
-const BString&
-SystemInfoHandler::ThermalZone() const
+/*static*/ const char*
+SystemInfoHandler::ThermalSensorName(int32 index)
 {
-	return fThermalZoneName;
+	const ThermalSensorList& sensors = _ThermalSensors();
+	if (index < 0 || index >= (int32)sensors.size())
+		return B_TRANSLATE("No thermal sensor");
+	return sensors[index].name.String();
+}
+
+
+float
+SystemInfoHandler::Temperature(int32 index) const
+{
+	if (index < 0 || index >= (int32)fThermalFDs.size() || fThermalFDs[index] < 0)
+		return std::nanf("");
+	return _ReadTemperature(fThermalFDs[index]);
 }
 
 

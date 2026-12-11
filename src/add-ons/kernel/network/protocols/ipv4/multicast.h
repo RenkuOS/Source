@@ -16,6 +16,7 @@
 
 #include <netinet/in.h>
 
+#include <new>
 #include <utility>
 
 
@@ -27,6 +28,10 @@ struct net_protocol;
 template<typename Addressing> class MulticastFilter;
 template<typename Addressing> class MulticastGroupInterface;
 
+// Limits on what a single socket may allocate
+static const int32 kMaxMulticastGroupsPerSocket = 20;
+static const int32 kMaxMulticastSourcesPerGroup = 64;
+
 // TODO move this elsewhere...
 struct IPv4Multicast {
 	typedef struct in_addr AddressType;
@@ -35,6 +40,23 @@ struct IPv4Multicast {
 
 	static status_t JoinGroup(GroupInterface *);
 	static status_t LeaveGroup(GroupInterface *);
+
+	// A reference to an interface that is released after
+	// sMulticastGroupsLock is unlocked; see MulticastGroupsLocker in
+	// ipv4.cpp. Allocated before the reference is taken, so that giving
+	// it up cannot fail.
+	struct InterfaceRelease {
+		net_interface *interface;
+		InterfaceRelease *next;
+	};
+
+	// Returns a new reference to the given interface, or NULL. Takes over
+	// \a release in either case: on success it belongs to the reference.
+	static net_interface *AcquireInterface(net_interface *interface,
+		InterfaceRelease *release);
+	// Called with sMulticastGroupsLock held
+	static void ReleaseInterface(net_interface *interface,
+		InterfaceRelease *release);
 
 	static const in_addr &AddressFromSockAddr(const sockaddr *sockaddr)
 		{ return ((const sockaddr_in *)sockaddr)->sin_addr; }
@@ -61,12 +83,13 @@ public:
 		if (Has(address))
 			return B_OK;
 
-		ContainedAddress *container = new ContainedAddress();
+		ContainedAddress *container = new(std::nothrow) ContainedAddress();
 		if (container == NULL)
 			return B_NO_MEMORY;
 
 		container->address = address;
 		fAddresses.Add(container);
+		fCount++;
 
 		return B_OK;
 	}
@@ -79,6 +102,7 @@ public:
 
 		fAddresses.Remove(container);
 		delete container;
+		fCount--;
 	}
 
 	bool Has(const AddressType &address) const
@@ -87,6 +111,7 @@ public:
 	}
 
 	bool IsEmpty() const { return fAddresses.IsEmpty(); }
+	int Count() const { return fCount; }
 
 	void Clear()
 	{
@@ -139,7 +164,8 @@ public:
 	};
 
 	MulticastGroupInterface(Filter *parent, const AddressType &address,
-		net_interface *interface);
+		net_interface *interface,
+		typename Addressing::InterfaceRelease *interfaceRelease);
 	~MulticastGroupInterface();
 
 	Filter *Parent() const { return fParent; }
@@ -156,6 +182,8 @@ public:
 
 	bool IsEmpty() const;
 	void Clear();
+
+	void SetJoined() { fJoined = true; }
 
 	FilterMode Mode() const { return fFilterMode; }
 	const AddressSet &Sources() const { return fAddresses; }
@@ -188,7 +216,9 @@ private:
 	Filter *fParent;
 	AddressType fMulticastAddress;
 	net_interface *fInterface;
+	typename Addressing::InterfaceRelease *fInterfaceRelease;
 	FilterMode fFilterMode;
+	bool fJoined;
 	AddressSet fAddresses;
 	MulticastGroupInterface* fLink;
 	MulticastGroupInterface* fMulticastGroupsLink;
@@ -209,6 +239,7 @@ public:
 	status_t GetState(const AddressType &groupAddress,
 		net_interface *interface, GroupInterface* &state, bool create);
 	void ReturnState(GroupInterface *state);
+	void ClearStates();
 
 private:
 	typedef typename GroupInterface::HashDefinition HashDefinition;

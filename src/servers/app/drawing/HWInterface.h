@@ -137,6 +137,14 @@ public:
 	virtual status_t			GetAccelerantPath(BString& path);
 	virtual status_t			GetDriverPath(BString& path);
 
+	// screen rotation, in degrees clockwise: the drawing buffer is turned by
+	// it on the way to the screen, and is as wide as the screen is high when
+	// it is 90 or 270
+	virtual	status_t			SetRotation(int32 degrees);
+			int32				Rotation() const { return fRotation; }
+	static	bool				IsValidRotation(int32 degrees);
+	static	void				RotateMode(display_mode& mode, int32 degrees);
+
 	// cursor handling (these do their own Read/Write locking)
 			ServerCursorReference Cursor() const;
 			ServerCursorReference CursorAndDragBitmap() const;
@@ -177,8 +185,22 @@ public:
 	// while CopyBackToFront() actually performs the operation
 	virtual	status_t			CopyBackToFront(const BRect& frame);
 
+	// A finished frame: where the screen can flip between two pages, it is
+	// copied to the hidden one, which is shown from the next retrace on.
+	virtual	status_t			PresentRegion(const BRegion& region);
+	// The drawing buffer has a frame that isn't on the screen yet. The
+	// cursor is drawn from the drawing buffer: until the frame is presented,
+	// it is only moved, and the frame then draws it where it is.
+			void				SetFramePending();
+	// The frame isn't presented after all.
+			void				CancelPendingFrame();
+	virtual	void				SetPageFlipping(bool enable) {}
+
 protected:
 	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);
+	// Adds where the cursor was and is now, while a frame was pending, to
+	// \a update. The floating overlays lock must be held.
+			void				_TakeCursorDamage(BRegion& update);
 
 public:
 	// TODO: Just a quick and primitive way to get single buffered mode working.
@@ -198,6 +220,14 @@ public:
 			bool				HideFloatingOverlays(const BRect& area);
 			bool				HideFloatingOverlays();
 			void				ShowFloatingOverlays();
+
+	// The software cursor is drawn from the drawing buffer. While a
+	// compositor builds a frame there, it keeps the cursor from showing the
+	// frame half built.
+			bool				LockFloatingOverlays()
+									{ return fFloatingOverlaysLock.Lock(); }
+			void				UnlockFloatingOverlays()
+									{ fFloatingOverlaysLock.Unlock(); }
 
 	// Listener support
 			bool				AddListener(HWInterfaceListener* listener);
@@ -224,6 +254,9 @@ protected:
 	// does the actual transfer and handles color space conversion
 			void				_CopyToFront(uint8* src, uint32 srcBPR, int32 x,
 									int32 y, int32 right, int32 bottom) const;
+			void				_CopyToFrontRotated(const uint8* src,
+									uint32 srcBPR, int32 x, int32 y,
+									int32 right, int32 bottom) const;
 
 			IntRect				_CursorFrame() const;
 			void				_RestoreCursorArea() const;
@@ -270,6 +303,8 @@ protected:
 			ObjectDeleter<buffer_clip>
 								fCursorAreaBackup;
 	mutable	BLocker				fFloatingOverlaysLock;
+			bool				fFramePending;
+			BRegion				fPendingCursorDamage;
 
 			ServerCursorReference
 								fCursor;
@@ -286,12 +321,16 @@ protected:
 			BRect				fTrackingRect;
 
 			int					fVGADevice;
+			int32				fRotation;
 
 private:
 			void				_ScreenChanged(const BRect& frame);
 			void				_WholeScreenChanged();
 
 			BList				fListeners;
+			BLocker				fListenerLock;
+				// ServerWindows add and remove listeners from their own
+				// threads
 
 			BLocker				fScreenObserverLock;
 			BList				fScreenObservers;

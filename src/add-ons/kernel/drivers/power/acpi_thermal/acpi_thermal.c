@@ -29,6 +29,9 @@
 /* Base Namespace devices are published to */
 #define ACPI_THERMAL_BASENAME "power/acpi_thermal/%d"
 
+// _STA bit 0: the device is present (ACPI 6.5, section 6.3.7)
+#define STA_PRESENT 0x01
+
 // name of pnp generator of path ids
 #define ACPI_THERMAL_PATHID_GENERATOR "acpi_thermal/path_id"
 
@@ -39,6 +42,7 @@ typedef struct acpi_ns_device_info {
 	acpi_device_module_info* acpi;
 	acpi_device acpi_cookie;
 	uint kelvin_offset;	// Initialized on first acpi_thermal_open() call.
+	char zone_name[5];	// ACPI name of the zone, e.g. "THM", or empty.
 } acpi_thermal_device_info;
 
 
@@ -64,6 +68,68 @@ guess_kelvin_offset(acpi_thermal_device_info* device)
 	device->kelvin_offset = 2732;
 	if (therm_info.critical_temp > 2732 && (therm_info.critical_temp % 5) == 1)
 		device->kelvin_offset = 2731;
+}
+
+
+/*!	Stores the last segment of an ACPI path such as "\_TZ_.THM_" as the
+	zone name, without the trailing underscores ACPI uses to pad names to
+	four characters.
+*/
+static void
+set_zone_name(acpi_thermal_device_info* device, const char* path)
+{
+	const char* segment = strrchr(path, '.');
+	if (segment != NULL)
+		segment++;
+	else
+		segment = path[0] == '\\' ? path + 1 : path;
+
+	strlcpy(device->zone_name, segment, sizeof(device->zone_name));
+
+	size_t length = strlen(device->zone_name);
+	while (length > 1 && device->zone_name[length - 1] == '_')
+		device->zone_name[--length] = '\0';
+}
+
+
+/*!	Returns the zone description from _STR. _STR is optional and most
+	firmware does not provide it for thermal zones, so fall back to the
+	zone's ACPI name.
+*/
+static status_t
+get_zone_name(acpi_thermal_device_info* device, char* name, size_t size)
+{
+	acpi_data buffer;
+	buffer.pointer = NULL;
+	buffer.length = ACPI_ALLOCATE_BUFFER;
+
+	if (device->acpi->evaluate_method(device->acpi_cookie, "_STR", NULL,
+			&buffer) == B_OK) {
+		acpi_object_type* object = (acpi_object_type*)buffer.pointer;
+		bool found = false;
+
+		if (object == NULL) {
+			// _STR returned nothing
+		} else if (object->object_type == ACPI_TYPE_STRING) {
+			strlcpy(name, object->string.string, size);
+			found = true;
+		} else if (object->object_type == ACPI_TYPE_BUFFER) {
+			ssize_t bytes = utf16le_to_utf8(object->buffer.buffer,
+				object->buffer.length / 2, name, size);
+			found = bytes >= 0 || bytes == B_NAME_TOO_LONG;
+		}
+
+		free(buffer.pointer);
+		if (found && name[0] != '\0')
+			return B_OK;
+	} else
+		free(buffer.pointer);
+
+	if (device->zone_name[0] == '\0')
+		return B_NAME_NOT_FOUND;
+
+	strlcpy(name, device->zone_name, size);
+	return B_OK;
 }
 
 
@@ -98,19 +164,28 @@ acpi_thermal_read(void* _cookie, off_t position, void* buf, size_t* num_bytes)
 
 		acpi_thermal_control(device, drvOpGetThermalType, &therm_info, 0);
 
-		snprintf(str, max_len, "  Critical Temperature: %" B_PRIu32 ".%" B_PRIu32 " °C\n",
-				((therm_info.critical_temp - kelvinOffset) / 10),
+		string[0] = '\0';
+
+		// A temperature the device does not report reads as 0 Kelvin: leave
+		// it out rather than printing it below absolute zero. Thermal sensors
+		// have no _CRT, for instance.
+		if (therm_info.critical_temp > kelvinOffset) {
+			snprintf(str, max_len, "  Critical Temperature: %" B_PRIu32 ".%" B_PRIu32
+					" °C\n", ((therm_info.critical_temp - kelvinOffset) / 10),
 				((therm_info.critical_temp - kelvinOffset) % 10));
-		max_len -= strlen(str);
-		str += strlen(str);
+			max_len -= strlen(str);
+			str += strlen(str);
+		}
 
-		snprintf(str, max_len, "  Current Temperature: %" B_PRIu32 ".%" B_PRIu32 " °C\n",
-				((therm_info.current_temp - kelvinOffset) / 10),
+		if (therm_info.current_temp > kelvinOffset) {
+			snprintf(str, max_len, "  Current Temperature: %" B_PRIu32 ".%" B_PRIu32
+					" °C\n", ((therm_info.current_temp - kelvinOffset) / 10),
 				((therm_info.current_temp - kelvinOffset) % 10));
-		max_len -= strlen(str);
-		str += strlen(str);
+			max_len -= strlen(str);
+			str += strlen(str);
+		}
 
-		if (therm_info.hot_temp > 0) {
+		if (therm_info.hot_temp > kelvinOffset) {
 			snprintf(str, max_len, "  Hot Temperature: %" B_PRIu32 ".%" B_PRIu32 " °C\n",
 					((therm_info.hot_temp - kelvinOffset) / 10),
 					((therm_info.hot_temp - kelvinOffset) % 10));
@@ -163,39 +238,14 @@ acpi_thermal_control(void* _cookie, uint32 op, void* arg, size_t len)
 
 	switch (op) {
 		case B_GET_DEVICE_NAME: {
-			acpi_data buffer;
+			char name[B_DEV_NAME_LENGTH];
 
-			buffer.pointer = NULL;
-			buffer.length = ACPI_ALLOCATE_BUFFER;
-
-			err = device->acpi->evaluate_method (device->acpi_cookie, "_STR",
-				NULL, &buffer);
-
-			if (err != B_OK) {
-				dprintf("acpi_thermal: could not get zone name: %s\n", strerror(err));
-				free(buffer.pointer);
+			err = get_zone_name(device, name, sizeof(name));
+			if (err != B_OK)
 				break;
-			}
 
-			acpi_object_type* object = (acpi_object_type*)buffer.pointer;
-			if (object->object_type == ACPI_TYPE_STRING) {
-				err = user_strlcpy((char*)arg, object->string.string, min(object->string.len, len));
-				free(buffer.pointer);
-			} else if (object->object_type == ACPI_TYPE_BUFFER) {
-				char utf8[256];
-				ssize_t bytes = utf16le_to_utf8(object->buffer.buffer, object->buffer.length / 2,
-					utf8, sizeof(utf8));
-				free(buffer.pointer);
-				if (bytes < 0) {
-					err = bytes;
-					break;
-				}
-
-				err = user_strlcpy((char*)arg, utf8, min((size_t)bytes, len));
-			}
-
-			if (err > 0)
-				err = B_OK;
+			ssize_t copied = user_strlcpy((char*)arg, name, len);
+			err = copied < 0 ? copied : B_OK;
 			break;
 		}
 		case drvOpGetThermalType: {
@@ -262,6 +312,63 @@ acpi_thermal_free (void* cookie)
 //	#pragma mark - driver module API
 
 
+// Intel Dynamic Platform and Thermal Framework (DPTF) sensors: a device with
+// _TMP, like a thermal zone, for a spot of the board the embedded controller
+// measures (Linux int3403_thermal). On some laptops they are the only real
+// temperatures, the thermal zone returning a constant.
+static const char* const kThermalSensorIDs[] = {
+	"INT3403",
+	"INTC1043",
+	NULL
+};
+
+
+/*!	Whether \a parent is a DPTF sensor the firmware enabled, and that reports a
+	temperature: not every device of that ID does (a charger participant
+	shares it).
+*/
+static bool
+is_thermal_sensor(device_node* parent)
+{
+	const char* hid;
+	if (sDeviceManager->get_attr_string(parent, ACPI_DEVICE_HID_ITEM, &hid,
+			false) != B_OK) {
+		return false;
+	}
+
+	bool known = false;
+	for (int i = 0; kThermalSensorIDs[i] != NULL; i++) {
+		if (strcmp(hid, kThermalSensorIDs[i]) == 0)
+			known = true;
+	}
+	if (!known)
+		return false;
+
+	acpi_device_module_info* acpi;
+	acpi_device acpiDevice;
+	if (sDeviceManager->get_driver(parent, (driver_module_info**)&acpi,
+			(void**)&acpiDevice) != B_OK) {
+		return false;
+	}
+
+	acpi_object_type object;
+	acpi_data buffer;
+	buffer.pointer = &object;
+	buffer.length = sizeof(object);
+	if (acpi->evaluate_method(acpiDevice, "_STA", NULL, &buffer) == B_OK
+		&& object.object_type == ACPI_TYPE_INTEGER
+		&& (object.integer.integer & STA_PRESENT) == 0) {
+		return false;
+	}
+
+	buffer.pointer = &object;
+	buffer.length = sizeof(object);
+	return acpi->evaluate_method(acpiDevice, "_TMP", NULL, &buffer) == B_OK
+		&& object.object_type == ACPI_TYPE_INTEGER
+		&& object.integer.integer != 0;
+}
+
+
 static float
 acpi_thermal_support(device_node *parent)
 {
@@ -277,7 +384,11 @@ acpi_thermal_support(device_node *parent)
 
 	// check whether it's really a thermal Device
 	if (sDeviceManager->get_attr_uint32(parent, ACPI_DEVICE_TYPE_ITEM,
-			&device_type, false) != B_OK || device_type != ACPI_TYPE_THERMAL) {
+			&device_type, false) != B_OK) {
+		return 0.0;
+	}
+	if (device_type != ACPI_TYPE_THERMAL
+		&& (device_type != ACPI_TYPE_DEVICE || !is_thermal_sensor(parent))) {
 		return 0.0;
 	}
 
@@ -340,6 +451,7 @@ acpi_thermal_init_device(void* _cookie, void** cookie)
 	device_node* node = (device_node*)_cookie;
 	acpi_thermal_device_info* device;
 	device_node* parent;
+	const char* path;
 
 	device = (acpi_thermal_device_info*)calloc(1, sizeof(*device));
 	if (device == NULL)
@@ -350,6 +462,10 @@ acpi_thermal_init_device(void* _cookie, void** cookie)
 	parent = sDeviceManager->get_parent_node(node);
 	sDeviceManager->get_driver(parent, (driver_module_info**)&device->acpi,
 		(void**)&device->acpi_cookie);
+	if (sDeviceManager->get_attr_string(parent, ACPI_DEVICE_PATH_ITEM, &path,
+			false) == B_OK) {
+		set_zone_name(device, path);
+	}
 	sDeviceManager->put_node(parent);
 
 	*cookie = device;

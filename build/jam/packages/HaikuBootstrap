@@ -26,7 +26,7 @@ AddFilesToPackage add-ons kernel busses pci :
 	;
 AddFilesToPackage add-ons kernel busses scsi :
 	ahci
-	hyperv_scsi@x86,x86_64
+	hyperv_scsi@x86,x86_64,arm64
 	virtio_scsi
 	;
 AddFilesToPackage add-ons kernel busses usb :
@@ -90,7 +90,7 @@ AddNewDriversToPackage disk scsi :
 AddNewDriversToPackage disk virtual :
 	ram_disk
 	remote_disk
-	virtio_block@arm,arm64,riscv64
+	virtio_block@x86_64,arm,arm64,riscv64
 	;
 AddNewDriversToPackage graphics :
 	virtio_gpu
@@ -108,7 +108,7 @@ AddNewDriversToPackage display :
 #	display_adapter@x86
 	;
 AddNewDriversToPackage hyperv :
-	hyperv_ic@x86,x86_64
+	hyperv_ic@x86,x86_64,arm64
 	;
 
 # legacy drivers
@@ -281,6 +281,7 @@ AddFilesToPackage add-ons input_server filters :
 
 AddFilesToPackage add-ons kernel network :
 	<net>notifications
+	<net>policy
 	stack
 	;
 AddFilesToPackage add-ons kernel network :
@@ -313,8 +314,8 @@ AddBootModuleSymlinksToPackage
 	efi_gpt
 	generic_ide_pci
 	highpoint_ide_pci
-	hyperv@x86,x86_64
-	hyperv_scsi@x86,x86_64
+	hyperv@x86,x86_64,arm64
+	hyperv_scsi@x86,x86_64,arm64
 	isa@x86,x86_64
 	intel
 	it8211
@@ -341,7 +342,7 @@ AddBootModuleSymlinksToPackage
 	virtio
 	virtio_pci
 	virtio_mmio@arm,arm64,riscv64
-	virtio_block@arm,arm64,riscv64
+	virtio_block@x86_64,arm,arm64,riscv64
 	virtio_scsi
 	$(SYSTEM_ADD_ONS_DRIVERS_NET)
 	stack

@@ -103,7 +103,7 @@ public:
 			void				FillMapEntry(int num, ExtentMapEntry* map);
 			status_t			FillBuffer(int type, char* buffer,
 									int howManyBlocksFurther);
-			void				SearchAndFillDataMap(uint64 blockNo);
+			bool				SearchAndFillDataMap(uint64 blockNo);
 			status_t			FindHashInNode(uint32 hashVal, uint32* rightMapOffset);
 			uint32				GetOffsetFromAddress(uint32 address);
 			xfs_extnum_t		FirstLeafMapIndex();

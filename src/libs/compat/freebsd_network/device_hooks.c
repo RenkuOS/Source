@@ -85,6 +85,13 @@ compat_close(void *cookie)
 
 	atomic_or(&ifp->flags, DEVICE_CLOSED);
 
+	if (!HAIKU_DRIVER_REQUIRES(FBSD_WLAN_FEATURE)) {
+		// Stop the NIC (wlan_close does this for WLAN) and drop unread frames.
+		ifp->if_flags &= ~IFF_UP;
+		ifp->if_ioctl(ifp, SIOCSIFFLAGS, NULL);
+		IF_DRAIN(&ifp->receive_queue);
+	}
+
 	wlan_close(cookie);
 
 	release_sem_etc(ifp->receive_sem, 1, B_RELEASE_ALL);
@@ -185,12 +192,16 @@ compat_send(void *cookie, net_buffer *buffer)
 	}
 
 	status_t status = gBufferModule->read(buffer, 0, mtod(mb, void *), length);
-	if (status != B_OK)
+	if (status != B_OK) {
+		m_freem(mb);
 		return status;
+	}
 	mb->m_pkthdr.len = mb->m_len = length;
 
-	if ((ifp->flags & DEVICE_CLOSED) != 0)
+	if ((ifp->flags & DEVICE_CLOSED) != 0) {
+		m_freem(mb);
 		return B_INTERRUPTED;
+	}
 
 	IFF_LOCKGIANT(ifp);
 	int result = ifp->if_output(ifp, mb, NULL, NULL);
@@ -360,16 +371,28 @@ compat_control(void *cookie, uint32 op, void *arg, size_t length)
 			stats.send.multicast_packets = ifp->if_data.ifi_omcasts;
 			stats.send.dropped = ifp->if_data.ifi_oqdrops;
 			stats.collisions = ifp->if_data.ifi_collisions;
-			memcpy(arg, &stats, sizeof(stats));
-			return B_OK;
+			// The network stack passes a kernel buffer, a program that opened
+			// the device directly a user one; user_memcpy() handles both.
+			return user_memcpy(arg, &stats, sizeof(stats));
 		}
 
 		case SIOCSIFFLAGS:
 		case SIOCSIFMEDIA:
 		case SIOCSIFMTU:
 		{
+			// The driver accesses the request directly, so give it a kernel
+			// copy, whether it came from the network stack or from userland.
+			struct ifreq request;
+			caddr_t data = NULL;
+			if (arg != NULL) {
+				memset(&request, 0, sizeof(request));
+				if (user_memcpy(&request, arg, sizeof(request)) < B_OK)
+					return B_BAD_ADDRESS;
+				data = (caddr_t)&request;
+			}
+
 			IFF_LOCKGIANT(ifp);
-			status = ifp->if_ioctl(ifp, op, (caddr_t)arg);
+			status = ifp->if_ioctl(ifp, op, data);
 			IFF_UNLOCKGIANT(ifp);
 			return status;
 		}

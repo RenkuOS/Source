@@ -16,13 +16,19 @@ SimpleTest calloc_test : calloc_test.c ;
 SimpleTest <test>chmod : chmod.cpp ;
 SimpleTest clearenv : clearenv.cpp ;
 SimpleTest dirent_test : dirent_test.cpp ;
+SimpleTest exit_stdio_test : exit_stdio_test.c ;
 SimpleTest fifo_test : fifo_test.cpp ;
 SimpleTest flock_test : flock_test.cpp ;
 SimpleTest fseek_test : fseek_test.cpp ;
 SimpleTest getsubopt_test : getsubopt_test.cpp ;
 SimpleTest locale_test : locale_test.cpp ;
+SimpleTest locale_startup_race_test : locale_startup_race_test.c ;
+SimpleTest locale_thread_exit_test : locale_thread_exit_test.cpp
+	: [ TargetLibstdc++ ] ;
+SimpleTest malloc_usable_size_test : malloc_usable_size_test.c ;
 SimpleTest memalign_test : memalign_test.cpp : [ TargetLibsupc++ ] ;
 SimpleTest mprotect_test : mprotect_test.cpp ;
+SimpleTest pthread_key_exit_test : pthread_key_exit_test.c ;
 SimpleTest pthread_signal_test : pthread_signal_test.cpp ;
 SimpleTest realtime_sem_test1 : realtime_sem_test1.cpp ;
 SimpleTest seek_and_write_test : seek_and_write_test.cpp ;
@@ -42,15 +48,22 @@ SimpleTest tst-mktime : tst-mktime.c ;
 SimpleTest <test>truncate : truncate.cpp ;
 SimpleTest init_rld_after_fork_test : init_rld_after_fork_test.cpp ;
 SimpleTest user_thread_fork_test : user_thread_fork_test.cpp ;
+SimpleTest fork_environ_test : fork_environ_test.c ;
+SimpleTest fork_signal_env_test : fork_signal_env_test.c ;
+SimpleTest heap_fork_threaded_init_test : heap_fork_threaded_init_test.cpp ;
 SimpleTest pthread_barrier_test : pthread_barrier_test.cpp ;
 SimpleTest pthread_clock_test : pthread_clock_test.cpp ;
 SimpleTest posix_spawn_test : posix_spawn_test.cpp ;
+SimpleTest posix_spawn_threads_test : posix_spawn_threads_test.c ;
 SimpleTest posix_spawn_redir_test : posix_spawn_redir_test.c ;
 SimpleTest posix_spawn_redir_err : posix_spawn_redir_err.c ;
+SimpleTest posix_spawn_eintr_test : posix_spawn_eintr_test.c ;
 SimpleTest posix_spawn_pipe_test : posix_spawn_pipe_test.c ;
 SimpleTest posix_spawn_pipe_err : posix_spawn_pipe_err.c ;
+SimpleTest posix_spawn_sigdef_test : posix_spawn_sigdef_test.c ;
 SimpleTest pthread_attr_stack_test : pthread_attr_stack_test.cpp ;
 SimpleTest thread_local_test : thread_local_test.cpp : [ TargetLibstdc++ ] ;
+SimpleTest posix_spawn_zombie_test : posix_spawn_zombie_test.c ;
 
 # XSI tests
 SimpleTest xsi_msg_queue_test1 : xsi_msg_queue_test1.cpp ;
@@ -94,6 +107,8 @@ UnitTestLib librootposixtest.so :
 
 	: be libgnu.so [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
+
+SimpleTest wchar_thread_test : wchar_thread_test.cpp : [ TargetLibstdc++ ] ;
 
 SubInclude HAIKU_TOP src tests system libroot posix math ;
 SubInclude HAIKU_TOP src tests system libroot posix string ;

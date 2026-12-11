@@ -373,9 +373,10 @@ dp_get_lane_count(uint32 connectorIndex, display_mode* mode)
 	uint32 dpMaxLaneCount = dpcd_reg_read(connectorIndex,
 			DP_MAX_LANE_COUNT) & DP_MAX_LANE_COUNT_MASK;
 
-	uint32 lane;
-	// don't go below 2 lanes or display is jittery
-	for (lane = 2; lane < dpMaxLaneCount; lane <<= 1) {
+	// Don't go below 2 lanes or the display is jittery, but never use more
+	// than the sink has: an eDP panel may only have one.
+	uint32 lane = dpMaxLaneCount < 2 ? 1 : 2;
+	for (; lane < dpMaxLaneCount; lane <<= 1) {
 		uint32 maxPixelClock = dp_get_pixel_clock_max(dpMaxLinkRate, lane,
 			bitsPerPixel);
 		if (mode->timing.pixel_clock <= maxPixelClock)
@@ -946,8 +947,8 @@ ddc2_dp_read_edid1(uint32 connectorIndex, edid1_info* edid)
 		return false;
 	}
 
-	edid1_raw raw;
-	uint8* rdata = (uint8*)&raw;
+	edid1_raw raw[2];
+	uint8* rdata = (uint8*)&raw[0];
 	uint8 sdata = 0;
 
 	// The following sequence is from a trace of the Linux kernel
@@ -967,7 +968,7 @@ ddc2_dp_read_edid1(uint32 connectorIndex, edid1_info* edid)
 	dp_aux_set_i2c_byte(connectorIndex, 0x50, &sdata, false, false);
 	dp_aux_get_i2c_byte(connectorIndex, 0x50, rdata, true, false);
 
-	for (uint32 i = 0; i < sizeof(raw); i++) {
+	for (uint32 i = 0; i < sizeof(raw[0]); i++) {
 		status_t result = dp_aux_get_i2c_byte(connectorIndex, 0x50,
 			rdata++, false, false);
 		if (result != B_OK) {
@@ -977,14 +978,28 @@ ddc2_dp_read_edid1(uint32 connectorIndex, edid1_info* edid)
 			return false;
 		}
 	}
+
+	// The read continues into block 1, the first extension block.
+	uint32 blockCount = 1;
+	if (raw[0].num_sections > 0) {
+		uint32 i;
+		for (i = 0; i < sizeof(raw[1]); i++) {
+			if (dp_aux_get_i2c_byte(connectorIndex, 0x50, rdata++, false,
+					false) != B_OK) {
+				break;
+			}
+		}
+		if (i == sizeof(raw[1]))
+			blockCount = 2;
+	}
 	dp_aux_get_i2c_byte(connectorIndex, 0x50, &sdata, false, true);
 
-	if (raw.version.version != 1 || raw.version.revision > 4) {
+	if (raw[0].version.version != 1 || raw[0].version.revision > 4) {
 		ERROR("%s: EDID version or revision out of range\n", __func__);
 		return false;
 	}
 
-	edid_decode(edid, &raw);
+	edid_decode_blocks(edid, raw, blockCount);
 
 	return true;
 }

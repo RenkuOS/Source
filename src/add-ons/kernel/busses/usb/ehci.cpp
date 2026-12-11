@@ -584,8 +584,13 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 	}
 
 	// create finisher service thread
+	// At xHCI's priority: the threads waiting for transfers are woken from
+	// here. Below the real-time priorities the scheduler lowers the
+	// effective priority of a thread that blocks before its quantum ends,
+	// as this one does after each batch, until busy threads of a lower
+	// priority keep it from running for a whole quantum.
 	fFinishThread = spawn_kernel_thread(FinishThread, "ehci finish thread",
-		B_NORMAL_PRIORITY, (void *)this);
+		B_URGENT_PRIORITY, (void *)this);
 	resume_thread(fFinishThread);
 
 	// Create semaphore the isochronous finisher thread will wait for
@@ -597,8 +602,13 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 	}
 
 	// Create the isochronous finisher service thread
+	// Above the real-time threads of media applications (audio runs at up
+	// to 115, MIDI at 120), as xHCI's finisher: this thread runs the
+	// completions that queue the next isochronous transfers (streams
+	// requeue from their callback), and while it waits the endpoint has
+	// holes of several milliseconds that a camera fills with lost data.
 	fFinishIsochronousThread = spawn_kernel_thread(FinishIsochronousThread,
-		"ehci isochronous finish thread", B_URGENT_DISPLAY_PRIORITY,
+		"ehci isochronous finish thread", B_URGENT_PRIORITY - 1,
 		(void *)this);
 	resume_thread(fFinishIsochronousThread);
 
@@ -758,9 +768,8 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 
 		sitdPhysicalBase += sizeof(sitd_entry);
 		itdPhysicalBase += sizeof(itd_entry);
-		if ((sitdPhysicalBase & 0x10) != 0 || (itdPhysicalBase & 0x10) != 0)
-			panic("physical base for entry %" B_PRId32 " not aligned on 32\n",
-				i);
+		if ((sitdPhysicalBase % 32) != 0 || (itdPhysicalBase % 32) != 0)
+			panic("physical base for entry %" B_PRId32 " not aligned on 32\n", i);
 	}
 
 	// build flat interrupt tree
@@ -1241,9 +1250,14 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 	packetSize /= isochronousData->packet_count;
 	uint16 currentFrame;
 
-	if (packetSize > pipe->MaxPacketSize()) {
-		TRACE_ERROR(
-			"isochronous packetSize is bigger than pipe MaxPacketSize\n");
+	// A high bandwidth endpoint moves up to three packets in a microframe:
+	// that is what one of its iTD transactions may carry.
+	const size_t maxTransactionSize
+		= pipe->MaxPacketSize() * (pipe->MaxBurst() + 1);
+	if (packetSize > maxTransactionSize) {
+		TRACE_ERROR("isochronous packetSize %" B_PRIuSIZE " is bigger than "
+			"the %" B_PRIuSIZE " bytes the pipe moves in a microframe\n",
+			packetSize, maxTransactionSize);
 		return B_BAD_VALUE;
 	}
 
@@ -1271,7 +1285,7 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 				maxLength = length;
 		}
 		usePacketLengths = lengthSum == transfer->DataLength()
-			&& lengthSum > 0 && maxLength <= pipe->MaxPacketSize();
+			&& lengthSum > 0 && maxLength <= maxTransactionSize;
 	}
 
 	status_t result = transfer->InitKernelAccess();
@@ -1320,32 +1334,59 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 
 		// Chain off THIS pipe's previous transfer, not a controller-global
 		// anchor: see the iso_anchor comment in the header.
-		int32 anchor = GetIsoAnchor(pipe);
-		if (fFirstIsochronousTransfer != NULL && anchor != -1)
-			currentFrame = anchor;
-		else {
-			uint32 threshold = fThreshold;
-			TRACE("threshold: %" B_PRIu32 "\n", threshold);
+		//
+		// The frame a new transfer would start at: one frame more than the
+		// threshold, because the descriptors are linked after this read,
+		// and a controller that caches a whole frame (IST) had often fetched
+		// the first one's frame already, so its first packet never ran (a
+		// fifth of a microphone's transactions on an AC100, whose transfers
+		// are four packets).
+		uint32 frameIndex = ReadOpReg(EHCI_FRINDEX);
+		uint32 now = (frameIndex / 8) & (EHCI_FRAMELIST_ENTRIES_COUNT - 1);
+		uint32 firstFree = ((frameIndex + fThreshold) / 8 + 1)
+			& (EHCI_FRAMELIST_ENTRIES_COUNT - 1);
+		TRACE("threshold: %" B_PRIu32 "\n", fThreshold);
 
-			// find the first available frame with enough bandwidth.
-			// This should always be the case, as defining the starting frame
-			// number in the driver makes no sense for many reason, one of which
-			// is that frame numbers value are host controller specific, and the
-			// driver does not know which host controller is running.
-			currentFrame = ((ReadOpReg(EHCI_FRINDEX) + threshold) / 8)
+		int32 anchor = GetIsoAnchor(pipe);
+		if (anchor != -1 && fFirstIsochronousTransfer != NULL) {
+			// The anchor must not be before the frame a new transfer would
+			// start at. A transfer queued after its predecessor's last frame
+			// had passed was linked into frames the controller had left: its
+			// first descriptors stayed active, were not seen by the
+			// finisher, which only looks a few frames back, and ran a whole
+			// frame list later into the buffer of a transfer that was long
+			// finished.
+			// Frames are counted modulo the whole frame list, so a transfer
+			// queued up to a virtual frame list ahead (128 ms; a sound card
+			// keeps about 100 ms queued) is not mistaken for one whose
+			// frames have passed.
+			uint32 ahead = ((uint32)anchor - now)
 				& (EHCI_FRAMELIST_ENTRIES_COUNT - 1);
+			uint32 margin = (firstFree - now)
+				& (EHCI_FRAMELIST_ENTRIES_COUNT - 1);
+			if (ahead < margin || ahead >= EHCI_VFRAMELIST_ENTRIES_COUNT)
+				anchor = -1;
 		}
 
-		// Make sure that:
-		// 1. We are at least 5ms ahead the controller
-		// 2. We stay in the range 0-127
-		// 3. There is enough bandwidth in the first entry
-		currentFrame &= EHCI_VFRAMELIST_ENTRIES_COUNT - 1;
+		// find the first available frame with enough bandwidth.
+		// This should always be the case, as defining the starting frame
+		// number in the driver makes no sense for many reason, one of which
+		// is that frame numbers value are host controller specific, and the
+		// driver does not know which host controller is running.
+		if (fFirstIsochronousTransfer != NULL && anchor != -1)
+			currentFrame = anchor;
+		else
+			currentFrame = firstFree;
 	} else {
 		// Find out if the frame number specified has enough bandwidth,
 		// otherwise find the first next available frame with enough bandwidth
-		currentFrame = *isochronousData->starting_frame_number;
+		currentFrame = *isochronousData->starting_frame_number
+			& (EHCI_FRAMELIST_ENTRIES_COUNT - 1);
 	}
+
+	// currentFrame counts frames modulo the whole frame list, so the anchor
+	// it leaves tells which turn of the controller the transfer belongs to;
+	// only the virtual frame list's tables are indexed modulo their size.
 
 	TRACE("isochronous starting frame=%d\n", currentFrame);
 
@@ -1459,8 +1500,7 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 			| EHCI_ITD_ADDRESS(pipe->DeviceAddress());
 		itd->buffer_phy[1] |= EHCI_ITD_MAXPACKETSIZE(pipe->MaxPacketSize())
 				| EHCI_ITD_DIR(directionIn);
-		itd->buffer_phy[2]
-			|= EHCI_ITD_MUL((pipe->MaxPacketSize() >> EHCI_ITD_MAXPACKETSIZE_LENGTH) + 1);
+		itd->buffer_phy[2] |= EHCI_ITD_MUL(pipe->MaxBurst() + 1);
 
 		TRACE("isochronous filled itd buffer_phy[0,1,2] 0x%" B_PRIx32 ", 0x%"
 			B_PRIx32 " 0x%" B_PRIx32 "\n",
@@ -1468,12 +1508,14 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 
 		if (!LockIsochronous())
 			continue;
-		itd->frame = currentFrame;
-		LinkITDescriptors(itd, &fItdEntries[currentFrame]);
+		uint16 virtualFrame
+			= currentFrame & (EHCI_VFRAMELIST_ENTRIES_COUNT - 1);
+		itd->frame = virtualFrame;
+		LinkITDescriptors(itd, &fItdEntries[virtualFrame]);
 		UnlockIsochronous();
-		fFrameBandwidth[currentFrame] -= bandwidth;
+		fFrameBandwidth[virtualFrame] -= bandwidth;
 		currentFrame = (currentFrame + frameStride)
-			& (EHCI_VFRAMELIST_ENTRIES_COUNT - 1);
+			& (EHCI_FRAMELIST_ENTRIES_COUNT - 1);
 		frameCount++;
 	}
 
@@ -3401,6 +3443,9 @@ EHCI::GetIsoAnchor(Pipe *pipe)
 void
 EHCI::SetIsoAnchor(Pipe *pipe, int32 frame)
 {
+	// The frame counts modulo the whole frame list (see SubmitIsochronous()).
+	frame &= EHCI_FRAMELIST_ENTRIES_COUNT - 1;
+
 	int free = -1;
 	for (int i = 0; i < kIsoAnchorCount; i++) {
 		if (fIsoAnchors[i].pipe == pipe) {

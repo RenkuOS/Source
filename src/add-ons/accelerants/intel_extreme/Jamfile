@@ -3,6 +3,7 @@ SubDir HAIKU_TOP src add-ons accelerants intel_extreme ;
 UsePrivateHeaders graphics ;
 UsePrivateHeaders [ FDirName graphics intel_extreme ] ;
 UsePrivateHeaders [ FDirName graphics common ] ;
+UsePrivateHeaders [ FDirName graphics radeon ] ;
 UsePrivateHeaders shared ;
 
 Addon intel_extreme.accelerant :
@@ -22,5 +23,6 @@ Addon intel_extreme.accelerant :
 	Ports.cpp
 	Pipes.cpp
 	TigerLakePLL.cpp
+	ValleyViewPLL.cpp
 	: be $(TARGET_LIBSTDC++) libaccelerantscommon.a
 ;
