@@ -822,7 +822,7 @@ MediaConverterWindow::SourceFileSelectionChanged()
 
 	BString duration;
 	if (enabled) {
-		fInfoView->Update(file, &ref);
+		fInfoView->Update(&ref);
 		// HACK: get the fInfoView to update the duration "synchronously"
 		UpdateIfNeeded();
 		duration << fInfoView->Duration() / 1000;
