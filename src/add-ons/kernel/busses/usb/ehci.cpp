@@ -19,6 +19,11 @@
 #include "ehci.h"
 
 
+// How long the cleanup thread gathers unlinked queue heads before it asks the
+// controller whether it is done with them.
+static const bigtime_t kCleanupDelay = 2000;
+
+
 #define CALLED(x...)	TRACE_MODULE("CALLED %s\n", __PRETTY_FUNCTION__)
 
 #define USB_MODULE_NAME	"ehci"
@@ -2404,7 +2409,10 @@ EHCI::FinishTransfers()
 			delete transfer->transfer;
 			delete transfer;
 			transfer = next;
-			release_sem(fCleanupSem);
+			// The cleanup thread waits for the next doorbell anyway: let it
+			// run when we are done rather than switching to it for every
+			// transfer.
+			release_sem_etc(fCleanupSem, 1, B_DO_NOT_RESCHEDULE);
 		}
 	}
 }
@@ -2421,29 +2429,53 @@ EHCI::CleanupThread(void *data)
 void
 EHCI::Cleanup()
 {
-	ehci_qh *lastFreeListHead = NULL;
-
 	while (!fStopThreads) {
 		if (acquire_sem(fCleanupSem) != B_OK)
 			continue;
 
-		ehci_qh *freeListHead = fFreeListHead;
-		if (freeListHead == lastFreeListHead)
+		// Every doorbell costs an interrupt and a round through this thread,
+		// and a stream of small transfers used to ring it once each. Wait a
+		// little so that the queue heads unlinked meanwhile go with this one;
+		// they are only memory waiting to be freed.
+		snooze(kCleanupDelay);
+		int32 pending = 0;
+		if (get_sem_count(fCleanupSem, &pending) == B_OK && pending > 0)
+			acquire_sem_etc(fCleanupSem, pending, B_RELATIVE_TIMEOUT, 0);
+
+		// Take the whole list. The last head of the previous round used to
+		// mark where the freed part began, but that queue head is freed
+		// memory: once a new queue head is allocated at the same address and
+		// unlinked in turn, the walk stopped there and lost everything
+		// unlinked before it.
+		ehci_qh *freeList = NULL;
+		if (Lock()) {
+			freeList = fFreeListHead;
+			fFreeListHead = NULL;
+			Unlock();
+		}
+		if (freeList == NULL)
 			continue;
 
 		// set the doorbell and wait for the host controller to notify us
 		WriteOpReg(EHCI_USBCMD, ReadOpReg(EHCI_USBCMD) | EHCI_USBCMD_INTONAAD);
-		if (acquire_sem(fAsyncAdvanceSem) != B_OK)
+		if (acquire_sem(fAsyncAdvanceSem) != B_OK) {
+			// the controller may still use them: put them back
+			ehci_qh *last = freeList;
+			while (last->next_log != NULL)
+				last = last->next_log;
+			if (Lock()) {
+				last->next_log = fFreeListHead;
+				fFreeListHead = freeList;
+				Unlock();
+			}
 			continue;
-
-		ehci_qh *current = freeListHead;
-		while (current != lastFreeListHead) {
-			ehci_qh *next = current->next_log;
-			FreeQueueHead(current);
-			current = next;
 		}
 
-		lastFreeListHead = freeListHead;
+		while (freeList != NULL) {
+			ehci_qh *next = freeList->next_log;
+			FreeQueueHead(freeList);
+			freeList = next;
+		}
 	}
 }
 
