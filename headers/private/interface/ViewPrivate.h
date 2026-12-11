@@ -18,6 +18,8 @@
 #include <ServerProtocolStructs.h>
 #include <View.h>
 
+#include <vector>
+
 
 const static uint32 kDeleteReplicant = 'JAHA';
 
@@ -103,6 +105,12 @@ class ViewState {
 	public:
 		ViewState();
 
+		void PushFont();
+		void PopFont();
+		void RememberFont();
+		void FindRecentFont(const BFont& font, uint32 mask,
+			uint8& familySource, uint8& sizeSource, bool& ownFace) const;
+
 		inline bool IsValid(uint32 bit) const;
 		inline bool IsAllValid() const;
 
@@ -165,6 +173,28 @@ class ViewState {
 		uint8				font_size_source;
 			// which system font these follow, one of system_font_source
 		bool				font_own_face;
+
+		struct pushed_font {
+			BFont			font;
+			bool			valid;
+			uint8			family_source;
+			uint8			size_source;
+			bool			own_face;
+		};
+		std::vector<pushed_font> pushed_fonts;
+			// the font state at each PushState(), to restore on PopState()
+
+		struct recent_font {
+			uint32			family_and_style;
+			float			size;
+			uint16			face;
+			uint8			family_source;
+			uint8			size_source;
+			bool			own_face;
+		};
+		recent_font			recent_fonts[4];
+		int32				recent_font_count;
+			// the last fonts set, the most recent first
 		bool				font_aliasing;
 			// font aliasing. Used for printing only!
 
