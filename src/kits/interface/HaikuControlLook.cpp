@@ -2450,7 +2450,7 @@ HaikuControlLook::GetFrameInsets(frame_type frameType, uint32 flags, float& _lef
 
 	switch (frameType) {
 		case B_BUTTON_FRAME:
-			inset = (flags & B_DEFAULT_BUTTON) != 0 ? 5 : 2;
+			inset = 2;
 			break;
 		case B_GROUP_FRAME:
 		case B_MENU_FIELD_FRAME:
@@ -2463,6 +2463,12 @@ HaikuControlLook::GetFrameInsets(frame_type frameType, uint32 flags, float& _lef
 	}
 
 	inset = ceilf(inset * ui_scale());
+
+	if (frameType == B_BUTTON_FRAME && (flags & B_DEFAULT_BUTTON) != 0) {
+		// 3 more at 100%, scaled as BButton::MakeDefault() grows a button
+		// without a layout, so that both are as large at any scale
+		inset += std::max(1.0f, roundf(3 * ui_scale()));
+	}
 
 	_left = inset;
 	_top = inset;
@@ -2598,15 +2604,18 @@ HaikuControlLook::_DrawButtonFrame(BView* view, BRect& rect,
 		edgeShadowColor = _EdgeColor(defaultIndicatorColor, true, flags);
 
 		// draw default button indicator
-		// Allow a 1-pixel border of the background to come through.
-		rect.InsetBy(1, 1);
+		// Allow a 1-pixel border of the background to come through. Both
+		// follow the scale, as the frame insets do.
+		float scale = ui_scale();
+		float gap = std::max(1.0f, roundf(scale));
+		int32 width = (int32)(std::max(1.0f, roundf(3 * scale)) - gap);
+		rect.InsetBy(gap, gap);
 
 		view->SetHighColor(defaultIndicatorColor);
-		view->StrokeRoundRect(rect, leftTopRadius, leftTopRadius);
-		rect.InsetBy(1, 1);
-
-		view->StrokeRoundRect(rect, leftTopRadius, leftTopRadius);
-		rect.InsetBy(1, 1);
+		for (int32 i = 0; i < width; i++) {
+			view->StrokeRoundRect(rect, leftTopRadius, leftTopRadius);
+			rect.InsetBy(1, 1);
+		}
 	} else {
 		cornerBgColor = background;
 		if ((flags & B_BLEND_FRAME) != 0) {
