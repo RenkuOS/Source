@@ -509,8 +509,14 @@ BCalendarView::MaxSize()
 BSize
 BCalendarView::MinSize()
 {
+	// Use the narrowest day names: FrameResized() picks the names that fit
+	// the current width without invalidating the layout, so the minimum
+	// must not depend on them.
+	BString dayNames[7];
+	_PopulateDayNames(B_SHORT_DATE_FORMAT, dayNames);
+
 	float width, height;
-	_GetPreferredSize(&width, &height);
+	_GetPreferredSize(&width, &height, dayNames);
 	return BLayoutUtils::ComposeSize(ExplicitMinSize(), BSize(width, height));
 }
 
@@ -810,8 +816,12 @@ BCalendarView::_GetYearMonthForSelection(const Selection& selection,
 
 
 void
-BCalendarView::_GetPreferredSize(float* _width, float* _height)
+BCalendarView::_GetPreferredSize(float* _width, float* _height,
+	const BString* dayNames)
 {
+	if (dayNames == NULL)
+		dayNames = fDayNames;
+
 	BFont font;
 	GetFont(&font);
 	font_height fontHeight;
@@ -828,7 +838,7 @@ BCalendarView::_GetPreferredSize(float* _width, float* _height)
 
 	float width = 0.0;
 	for (int32 column = 0; column < 7; ++column) {
-		float tmp = StringWidth(fDayNames[column].String()) + 2.0;
+		float tmp = StringWidth(dayNames[column].String()) + 2.0;
 		width = tmp > width ? tmp : width;
 	}
 
@@ -857,12 +867,15 @@ BCalendarView::_SetupDayNames()
 
 
 void
-BCalendarView::_PopulateDayNames(BDateFormatStyle style)
+BCalendarView::_PopulateDayNames(BDateFormatStyle style, BString* dayNames)
 {
+	if (dayNames == NULL)
+		dayNames = fDayNames;
+
 	for (int32 i = 0; i <= 6; ++i) {
-		fDayNames[i] = "";
+		dayNames[i] = "";
 		BDateFormat().GetDayName(1 + (fStartOfWeek - 1 + i) % 7,
-			fDayNames[i], style);
+			dayNames[i], style);
 	}
 }
 
