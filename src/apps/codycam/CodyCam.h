@@ -28,6 +28,8 @@
 
 
 class BDiscreteParameter;
+class BMessageRunner;
+class WebStreamServer;
 class BMediaRoster;
 class BParameterWeb;
 
@@ -60,6 +62,9 @@ enum {
 	msg_retry		= 'rtry',
 	msg_camera		= 'came',
 	msg_resolution	= 'reso',
+	msg_photo_size	= 'psiz',
+	msg_web_status	= 'webu',
+	msg_web_secure	= 'webh',
 	msg_media_prefs	= 'mprf'
 };
 
@@ -91,12 +96,34 @@ capture_rate kCaptureRates[] = {
 const int32 kCaptureRatesCount = sizeof(kCaptureRates) / sizeof(capture_rate);
 
 
+struct photo_size {
+	const char*	name;
+	int32		width;
+		// 0 for the size of the camera
+};
+
+photo_size kPhotoSizes[] = {
+	// NOTE: These are translated once the app catalog is loaded.
+	{"Like the camera", 0 },
+	{"1280 pixels wide", 1280 },
+	{"640 pixels wide", 640 },
+	{"320 pixels wide", 320 }
+};
+
+const int32 kPhotoSizesCount = sizeof(kPhotoSizes) / sizeof(photo_size);
+
+
 const char* kUploadClients[] = {
 	// NOTE: These are translated once the app catalog is loaded.
 	"FTP",
 	"SFTP",
-	"Local"
+	"Local",
+	"Web stream"
 };
+
+// the index of the clients that do not upload
+const int32 kLocalClient = 2;
+const int32 kWebStreamClient = 3;
 
 
 const int32 kUploadClientsCount = sizeof(kUploadClients) / sizeof(char*);
@@ -135,6 +162,7 @@ private:
 			VideoWindow*	fWindow;
 			port_id			fPort;
 			ControlWindow*	fVideoControlWindow;
+			WebStreamServer*	fStreamServer;
 };
 
 
@@ -142,7 +170,8 @@ class VideoWindow : public BWindow {
 public:
 							VideoWindow(const char* title,
 								window_type type, uint32 flags,
-								port_id* consumerport);
+								port_id* consumerport,
+								WebStreamServer* streamServer);
 							~VideoWindow();
 
 	virtual	bool			QuitRequested();
@@ -168,6 +197,8 @@ private:
 			void			_SetUpSettings(const char* filename,
 								const char* dirname);
 			void			_UploadClientChanged();
+			void			_UpdateWebStream();
+			void			_ShowWebStatus();
 			void			_QuitSettings();
 
 private:
@@ -182,6 +213,8 @@ private:
 			BBox*			fCaptureSetupBox;
 			BMenu*			fCaptureRateMenu;
 			BMenuField*		fCaptureRateSelector;
+			BMenu*			fPhotoSizeMenu;
+			BMenuField*		fPhotoSizeSelector;
 			BMenu*			fImageFormatMenu;
 			BMenuField*		fImageFormatSelector;
 			BMenu*			fUploadClientMenu;
@@ -193,6 +226,9 @@ private:
 			BTextControl*	fDirectory;
 			BCheckBox*		fPassiveFtp;
 			BButton*		fCaptureNowButton;
+			WebStreamServer*	fStreamServer;
+			BMessageRunner*	fWebStatusRunner;
+			BString			fWebAddress;
 			BBox*			fStatusBox;
 			BStringView*	fStatusLine;
 
@@ -211,13 +247,18 @@ private:
 			StringValueSetting*		fLocalDirectorySetting;
 			BString					fLocalDirectoryDefault;
 			bool					fDirectoryIsLocal;
+			bool					fDirectoryIsPort;
+			BCheckBox*				fWebSecure;
+			BooleanValueSetting*	fWebSecureSetting;
 			BooleanValueSetting*	fPassiveFtpSetting;
+			ScalarValueSetting*		fWebPortSetting;
 			StringValueSetting*		fFilenameSetting;
 			StringValueSetting*		fImageFormatSettings;
 			StringValueSetting*		fCameraSetting;
 
 			EnumeratedStringValueSetting*	fUploadClientSetting;
 			EnumeratedStringValueSetting*	fCaptureRateSetting;
+			EnumeratedStringValueSetting*	fPhotoSizeSetting;
 };
 
 

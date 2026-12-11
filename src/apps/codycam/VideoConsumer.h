@@ -23,6 +23,8 @@ typedef struct {
 	uint32		imageFormat;
 	int32		translator;
 	int32		uploadClient;
+	int32		photoWidth;
+		// the width pictures are scaled down to, or 0
 	bool		passiveFtp;
 	char		fileNameText[64];
 	char		serverText[64];
@@ -39,6 +41,7 @@ typedef struct {
 #define CAPTURE_NOW 0x60000002
 
 class BStringView;
+class WebStreamServer;
 
 
 
@@ -48,6 +51,8 @@ public:
 									BStringView* statusLine, BMediaAddOn *addon,
 									const uint32 internalId);
 								~VideoConsumer();
+
+			void				SetStreamServer(WebStreamServer* server);
 
 /*	BMediaNode */
 public:
@@ -120,6 +125,9 @@ public:
 	static 	status_t 			FtpRun(void* data);
 
 			void 				FtpThread();
+	static	status_t			_StreamRun(void* data);
+			void				_EncodeStreamFrame();
+			void				_WaitForStreamFrame();
 
 			void 				UpdateFtpStatus(const char* status);
 
@@ -148,6 +156,12 @@ private:
 			BBuffer*			fBufferMap[3];
 
 			BBitmap*			fFtpBitmap;
+
+			WebStreamServer*	fStreamServer;
+			BBitmap*			fStreamBitmap;
+			thread_id			fStreamThread;
+			volatile bool		fStreamEncoding;
+			bigtime_t			fLastStreamFrame;
 			volatile bool		fTimeToFtp;
 			volatile bool		fCaptureRequested;
 			bool				fCaptureIsManual;
@@ -157,6 +171,7 @@ private:
 			uint32				fImageFormat;
 			int32				fTranslator;
 			int32				fUploadClient;
+			int32				fPhotoWidth;
 			bool				fPassiveFtp;
 			char				fFileNameText[64];
 			char				fServerText[64];
