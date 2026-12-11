@@ -6,6 +6,8 @@
 
 #include <SocketMessenger.h>
 
+#include <sys/socket.h>
+
 #include <Locker.h>
 #include <Message.h>
 #include <MessageQueue.h>
@@ -37,6 +39,7 @@ struct BSocketMessenger::Private {
 			ReplyMessageMap		fReceivedReplies;
 			BMessageQueue		fReceivedMessages;
 			BLocker				fSendLock;
+			BLocker				fSocketLock;
 			int64				fReplyIDCounter;
 };
 
@@ -48,6 +51,7 @@ BSocketMessenger::Private::Private()
 	fReceivedReplies(),
 	fReceivedMessages(),
 	fSendLock("socket messenger send"),
+	fSocketLock("socket messenger socket"),
 	fReplyIDCounter(0)
 {
 }
@@ -140,8 +144,23 @@ BSocketMessenger::Unset()
 	if (fPrivateData == NULL)
 		return;
 
-	fSocket.Disconnect();
+	// Stop the reader before closing the socket. Closing it does not wake
+	// a reader waiting in WaitForReadable() (POSIX leaves that open), and a
+	// reader that gets there after the close would poll descriptor -1, which
+	// poll() ignores, and wait forever. Shutting the socket down makes it
+	// readable (end of stream), so the reader returns.
+	//
+	// The lock keeps a reader that is closing the socket itself from
+	// doing so between the check and the shutdown(), which could then hit
+	// another socket given the same descriptor. A messenger made from a
+	// BSocket shares the connection with it (through a duplicate of its
+	// descriptor), so this ends that connection for the BSocket too.
+	fPrivateData->fSocketLock.Lock();
+	if (fSocket.Socket() >= 0)
+		shutdown(fSocket.Socket(), SHUT_RDWR);
+	fPrivateData->fSocketLock.Unlock();
 	wait_for_thread(fPrivateData->fReplyReader, NULL);
+	fSocket.Disconnect();
 	fPrivateData->fReplyReader = -1;
 	fPrivateData->ClearMessages();
 
@@ -415,7 +434,10 @@ BSocketMessenger::_MessageReader(void* arg)
 
 	// if we exit our message loop, ensure everybody wakes up and knows
 	// we're no longer receiving messages.
+	// Under the socket lock: see Unset().
+	data->fSocketLock.Lock();
 	messenger->fSocket.Disconnect();
+	data->fSocketLock.Unlock();
 	release_sem_etc(data->fMessageWaiters, 1, B_RELEASE_ALL);
 	return error;
 }
