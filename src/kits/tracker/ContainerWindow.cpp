@@ -479,6 +479,7 @@ BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags,
 	fTabSessionCount(0),
 	fTabSessionCapacity(0),
 	fCurrentTabIndex(0),
+	fTabSwitchInProgress(false),
 	fShortcuts(NULL),
 	fContextMenu(NULL),
 	fPoseContextMenu(NULL),
@@ -1480,7 +1481,7 @@ BContainerWindow::_SyncCurrentTab()
 {
 	// record the window's current location into the active session and
 	// reflect it in the tab bar; called after every directory change
-	if (fTabBar == NULL || TargetModel() == NULL)
+	if (fTabBar == NULL || TargetModel() == NULL || fTabSwitchInProgress)
 		return;
 
 	if (fTabSessionCount == 0) {
@@ -1576,11 +1577,19 @@ BContainerWindow::_SwitchToTab(int32 index)
 	// target session's directory
 	_SyncCurrentTab();
 
+	entry_ref ref = fTabSessions[index].directory;
+	fTabSwitchInProgress = true;
+	SwitchDirectory(&ref);
+	fTabSwitchInProgress = false;
+
+	// SwitchDirectory() silently keeps the current directory when the target
+	// no longer exists. Do not associate that location with the target tab.
+	if (*TargetModel()->EntryRef() != ref)
+		return;
+
 	fCurrentTabIndex = index;
 	fTabBar->SetCurrentTab(index);
-
-	entry_ref ref = fTabSessions[index].directory;
-	SwitchDirectory(&ref);
+	_SyncCurrentTab();
 }
 
 
