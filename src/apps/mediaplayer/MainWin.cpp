@@ -1071,6 +1071,10 @@ MainWin::MessageReceived(BMessage* msg)
 			break;
 		}
 
+		case B_FONTS_UPDATED:
+			_FontsUpdated(msg);
+			break;
+
 /*
 		case B_ACQUIRE_OVERLAY_LOCK:
 			printf("B_ACQUIRE_OVERLAY_LOCK\n");
@@ -2033,6 +2037,41 @@ MainWin::_SetWindowSizeLimits()
 	_GetMinimumWindowSize(minWidth, minHeight);
 	SetSizeLimits(minWidth - 1, 32000, minHeight - 1,
 		fHasVideo ? 32000 : minHeight - 1);
+}
+
+
+void
+MainWin::_FontsUpdated(BMessage* message)
+{
+	// The menu bar and the controls were measured in pixels: measure them
+	// again, and grow the video's part of the window with the scale.
+	int oldWidth = Bounds().IntegerWidth() + 1;
+	int videoHeight = Bounds().IntegerHeight() + 1;
+	if (!fNoInterface && !fIsFullscreen)
+		videoHeight -= fMenuBarHeight + fControlsHeight;
+
+	fControls->FontsUpdated();
+	fMenuBar->ResizeToPreferred();
+	fMenuBarWidth = (int)fMenuBar->Frame().Width() + 1;
+	fMenuBarHeight = (int)fMenuBar->Frame().Height() + 1;
+	fControls->ResizeToPreferred();
+	fControlsHeight = (int)fControls->Frame().Height() + 1;
+	fControlsWidth = (int)fControls->Frame().Width() + 1;
+
+	if (!fIsFullscreen) {
+		float ratio;
+		if (message->FindFloat("be:ui scale ratio", &ratio) != B_OK)
+			ratio = 1.0f;
+
+		int width;
+		int height;
+		_GetMinimumWindowSize(width, height);
+		_SetWindowSizeLimits();
+		width = max_c(width, (int)roundf(oldWidth * ratio));
+		height += (int)roundf(videoHeight * ratio);
+		ResizeTo(width - 1, height - 1);
+	}
+	FrameResized(Bounds().Width(), Bounds().Height());
 }
 
 
