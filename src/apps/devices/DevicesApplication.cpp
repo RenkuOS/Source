@@ -22,6 +22,16 @@
 #undef B_TRANSLATION_CONTEXT
 #define B_TRANSLATION_CONTEXT "DevicesApplication"
 
+// The window's minimum size at 100%, scaled: it covers the pixels a window of
+// this size covers at 100%, as BWindow scales frames.
+static BSize
+min_window_size()
+{
+	const float scaling = ui_scale();
+	return BSize(roundf(641 * scaling) - 1, roundf(361 * scaling) - 1);
+}
+
+
 class DevicesApplication : public BApplication {
 public:
 								DevicesApplication();
@@ -66,7 +76,7 @@ DevicesWindow::DevicesWindow()
 	BLayoutBuilder::Group<>(this, B_VERTICAL)
 		.SetInsets(0)
 		.Add(fDevicesView = new DevicesView((OrderByType)orderBy));
-	GetLayout()->SetExplicitMinSize(BSize(640, 360));
+	GetLayout()->SetExplicitMinSize(min_window_size());
 
 	BRect frame;
 	if (settings.FindRect("window_frame", &frame) == B_OK) {
@@ -82,6 +92,10 @@ DevicesWindow::DevicesWindow()
 		ResizeTo(frame.Width(), frame.Height());
 		MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
 	} else {
+		// the default size is at 100%
+		const float scaling = ui_scale();
+		ResizeTo(roundf((Frame().Width() + 1) * scaling) - 1,
+			roundf((Frame().Height() + 1) * scaling) - 1);
 		CenterOnScreen();
 	}
 }
@@ -111,6 +125,11 @@ DevicesWindow::MessageReceived(BMessage* message)
 		case kMsgFilterChanged:
 		case kMsgClearFilter:
 			fDevicesView->MessageReceived(message);
+			break;
+
+		case B_FONTS_UPDATED:
+			GetLayout()->SetExplicitMinSize(min_window_size());
+			BWindow::MessageReceived(message);
 			break;
 
 		default:
