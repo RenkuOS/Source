@@ -14,6 +14,8 @@
 
 #include "DateTimeEdit.h"
 
+#include <algorithm>
+
 #include <stdlib.h>
 
 #include <ControlLook.h>
@@ -29,6 +31,29 @@ namespace BPrivate {
 
 
 const uint32 kArrowAreaWidth = 16;
+
+
+//! The height of a date or time edit with \a view's font.
+static float
+preferred_height(const BView* view)
+{
+	font_height fontHeight;
+	view->GetFontHeight(&fontHeight);
+	float height = ceilf((fontHeight.ascent + fontHeight.descent) * 1.4);
+
+	const float scale = ui_scale();
+	if (scale != 1.0f) {
+		// at least the height at 100%, scaled, the pixels it covers that is
+		BFont font;
+		view->GetFont(&font);
+		font.SetSize(font.Size() / scale);
+		font.GetHeight(&fontHeight);
+		const float height100
+			= ceilf((fontHeight.ascent + fontHeight.descent) * 1.4);
+		height = std::max(height, roundf((height100 + 1) * scale) - 1);
+	}
+	return height;
+}
 
 
 TimeEdit::TimeEdit(const char* name, uint32 sections, BMessage* message)
@@ -380,9 +405,7 @@ TimeEdit::_SectionValue(int32 index) const
 float
 TimeEdit::PreferredHeight()
 {
-	font_height fontHeight;
-	GetFontHeight(&fontHeight);
-	return ceilf((fontHeight.ascent + fontHeight.descent) * 1.4);
+	return preferred_height(this);
 }
 
 
@@ -742,9 +765,7 @@ DateEdit::_SectionValue(int32 index) const
 float
 DateEdit::PreferredHeight()
 {
-	font_height fontHeight;
-	GetFontHeight(&fontHeight);
-	return ceilf((fontHeight.ascent + fontHeight.descent) * 1.4);
+	return preferred_height(this);
 }
 
 
