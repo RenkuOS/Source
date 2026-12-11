@@ -78,6 +78,12 @@ BControlLook::ShouldDraw(BView* view, const BRect& rect, const BRect& updateRect
 	if (!rect.IsValid())
 		return false;
 
+	// What meets the update rect untransformed is drawn without asking for
+	// the transform, which costs four server round trips after PopState();
+	// if the transform moves it out, the update clips it away anyway.
+	if (rect.Intersects(updateRect))
+		return true;
+
 	BPoint points[4];
 	points[0] = rect.LeftTop();
 	points[1] = rect.RightBottom();
