@@ -1092,9 +1092,15 @@ BApplication::DispatchMessage(BMessage* message, BHandler* handler)
 				break;
 			// fall through
 		case B_FONTS_UPDATED:
-			if (message->what == B_FONTS_UPDATED
-				&& !BPrivate::update_system_fonts()) {
-				break;
+			if (message->what == B_FONTS_UPDATED) {
+				float oldScale = ui_scale();
+				if (!BPrivate::update_system_fonts())
+					break;
+				// the windows grow or shrink with the scale
+				if (ui_scale() != oldScale) {
+					message->AddFloat("be:ui scale ratio",
+						ui_scale() / oldScale);
+				}
 			}
 			// fall through
 		case B_COLORS_UPDATED:
