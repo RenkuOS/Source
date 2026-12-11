@@ -10,6 +10,7 @@
 #define FIND_WINDOW_H
 
 
+#include <Messenger.h>
 #include <Window.h>
 
 
@@ -39,7 +40,7 @@ class FindWindow : public BWindow {
 		BButton			*fCancelButton;
 		BButton			*fSearchButton;
 
-		BHandler		*fHandler;
+		BMessenger		fTarget;
 };
 
 #endif	// FIND_WINDOW_H
