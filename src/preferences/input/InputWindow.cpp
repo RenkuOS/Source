@@ -42,10 +42,7 @@ InputWindow::InputWindow(BRect rect)
 {
 	fDeviceListView = new BListView(B_TRANSLATE("Device List"));
 	fDeviceListView->SetSelectionMessage(new BMessage(ITEM_SELECTED));
-	fDeviceListView->SetExplicitMinSize(
-		BSize(be_control_look->ComposeIconSize(32).Width()
-				+ fDeviceListView->StringWidth("Extended PS/2 Mouse 1"),
-			B_SIZE_UNSET));
+	_UpdateListMinSize();
 
 	BScrollView* scrollView = new BScrollView(
 		"scrollView", fDeviceListView, 0, false, B_FANCY_BORDER);
@@ -57,6 +54,16 @@ InputWindow::InputWindow(BRect rect)
 		.Add(fCardView, 3);
 
 	FindDevice();
+}
+
+
+void
+InputWindow::_UpdateListMinSize()
+{
+	fDeviceListView->SetExplicitMinSize(
+		BSize(be_control_look->ComposeIconSize(32).Width()
+				+ be_plain_font->StringWidth("Extended PS/2 Mouse 1"),
+			B_SIZE_UNSET));
 }
 
 
@@ -143,6 +150,10 @@ InputWindow::MessageReceived(BMessage* message)
 
 			break;
 		}
+
+		case B_FONTS_UPDATED:
+			_UpdateListMinSize();
+			break;
 
 		default:
 			BWindow::MessageReceived(message);
