@@ -916,6 +916,22 @@ BScrollView::_ComputeSize(BSize targetSize) const
 	BRect frame = _ComputeFrame(
 		BRect(0, 0, targetSize.width, targetSize.height));
 
+	// The look draws the border as at 100%, but the room for it is its 100%
+	// size scaled, so that a scroll view is exactly twice as large at 200%;
+	// the target gets the pixels the border leaves.
+	const float border = _BorderSize();
+	const float extra = roundf(border * ui_scale()) - border;
+	if (extra > 0) {
+		if ((fBorders & BControlLook::B_LEFT_BORDER) != 0)
+			frame.left -= extra;
+		if ((fBorders & BControlLook::B_TOP_BORDER) != 0)
+			frame.top -= extra;
+		if ((fBorders & BControlLook::B_RIGHT_BORDER) != 0)
+			frame.right += extra;
+		if ((fBorders & BControlLook::B_BOTTOM_BORDER) != 0)
+			frame.bottom += extra;
+	}
+
 	return BSize(frame.Width(), frame.Height());
 }
 
