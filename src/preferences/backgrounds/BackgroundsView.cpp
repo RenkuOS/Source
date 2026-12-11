@@ -1186,6 +1186,24 @@ Preview::Preview()
 	:
 	BControl("PreView", NULL, NULL, B_WILL_DRAW | B_SUBPIXEL_PRECISE)
 {
+	_SetSize();
+}
+
+
+void
+Preview::MessageReceived(BMessage* message)
+{
+	if (message->what == B_FONTS_UPDATED)
+		_SetSize();
+
+	BControl::MessageReceived(message);
+}
+
+
+//!	Sizes the preview for the current scale.
+void
+Preview::_SetSize()
+{
 	float aspectRatio = BScreen().Frame().Width() / BScreen().Frame().Height();
 	float previewWidth = be_control_look->DefaultLabelSpacing() * 20.0f;
 	float previewHeight = ceil(previewWidth / aspectRatio);
