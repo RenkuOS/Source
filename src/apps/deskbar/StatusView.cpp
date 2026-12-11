@@ -188,7 +188,8 @@ TReplicantTray::ScaleChanged()
 	fTrayPadding = ceilf(be_control_look->ComposeSpacing(kTrayPadding) / 2);
 	fClockMargin = fTrayPadding * 4;
 
-	const float ratio = (fMaxReplicantHeight + 1) / (oldHeight + 1);
+	// the replicants are as high as fMaxReplicantHeight, in pixels
+	const float ratio = fMaxReplicantHeight / oldHeight;
 	BView* view = NULL;
 	for (int32 index = 0; index < ReplicantCount(); index++) {
 		fShelf->ReplicantAt(index, &view);

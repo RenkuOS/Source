@@ -207,6 +207,7 @@ TBarApp::SaveSettings()
 		prefs.AddBool("top", fSettings.top);
 		prefs.AddInt32("state", fSettings.state);
 		prefs.AddFloat("width", fSettings.width);
+		prefs.AddFloat("minimum width", gMinimumWindowWidth);
 		prefs.AddPoint("switcherLoc", fSettings.switcherLoc);
 		prefs.AddBool("showClock", fSettings.showClock);
 		// applications
@@ -335,6 +336,9 @@ TBarApp::InitSettings()
 				fDefaultSettings.state);
 			settings.width = prefs.GetFloat("width",
 				fDefaultSettings.width);
+			// a width saved at another scale, as on a scale change
+			settings.width = roundf(settings.width * gMinimumWindowWidth
+				/ prefs.GetFloat("minimum width", gMinimumWindowWidth));
 			settings.switcherLoc = prefs.GetPoint("switcherLoc",
 				fDefaultSettings.switcherLoc);
 			settings.showClock = prefs.GetBool("showClock",
