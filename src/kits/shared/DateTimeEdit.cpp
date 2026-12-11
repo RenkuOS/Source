@@ -115,7 +115,7 @@ TimeEdit::DrawSection(uint32 index, BRect bounds, bool hasFocus)
 		fFieldPositions[index * 2 + 1] - fFieldPositions[index * 2]);
 
 	BPoint point(bounds.LeftBottom());
-	point.y -= bounds.Height() / 2.0 - 6.0;
+	point.y -= bounds.Height() / 2.0 - 6.0 * ui_scale();
 	point.x += (bounds.Width() - StringWidth(field)) / 2;
 	FillRect(bounds, B_SOLID_LOW);
 	DrawString(field, point);
@@ -133,7 +133,7 @@ TimeEdit::DrawSeparator(uint32 index, BRect bounds)
 		fFieldPositions[index * 2 + 2] - fFieldPositions[index * 2 + 1]);
 
 	BPoint point(bounds.LeftBottom());
-	point.y -= bounds.Height() / 2.0 - 6.0;
+	point.y -= bounds.Height() / 2.0 - 6.0 * ui_scale();
 	point.x += (bounds.Width() - StringWidth(field)) / 2;
 	DrawString(field, point);
 }
@@ -142,7 +142,7 @@ TimeEdit::DrawSeparator(uint32 index, BRect bounds)
 float
 TimeEdit::SeparatorWidth()
 {
-	return 10.0f;
+	return 10.0f * ui_scale();
 }
 
 
@@ -481,7 +481,7 @@ DateEdit::DrawSection(uint32 index, BRect bounds, bool hasFocus)
 		fFieldPositions[index * 2 + 1] - fFieldPositions[index * 2]);
 
 	BPoint point(bounds.LeftBottom());
-	point.y -= bounds.Height() / 2.0 - 6.0;
+	point.y -= bounds.Height() / 2.0 - 6.0 * ui_scale();
 	point.x += (bounds.Width() - StringWidth(field)) / 2;
 	FillRect(bounds, B_SOLID_LOW);
 	DrawString(field, point);
@@ -502,7 +502,7 @@ DateEdit::DrawSeparator(uint32 index, BRect bounds)
 		fFieldPositions[index * 2 + 2] - fFieldPositions[index * 2 + 1]);
 
 	BPoint point(bounds.LeftBottom());
-	point.y -= bounds.Height() / 2.0 - 6.0;
+	point.y -= bounds.Height() / 2.0 - 6.0 * ui_scale();
 	point.x += (bounds.Width() - StringWidth(field)) / 2;
 	DrawString(field, point);
 }
@@ -528,7 +528,7 @@ DateEdit::MinSectionWidth()
 float
 DateEdit::SeparatorWidth()
 {
-	return 10.0f;
+	return 10.0f * ui_scale();
 }
 
 
@@ -959,7 +959,7 @@ BRect
 SectionEdit::SectionArea() const
 {
 	BRect sectionArea = Bounds().InsetByCopy(2, 2);
-	sectionArea.right -= kArrowAreaWidth;
+	sectionArea.right -= kArrowAreaWidth * ui_scale();
 	return sectionArea;
 }
 
@@ -978,18 +978,19 @@ SectionEdit::DrawBorder(const BRect& updateRect)
 
 	// draw up/down control
 
-	bounds.left = bounds.right - kArrowAreaWidth;
+	float scale = ui_scale();
+	bounds.left = bounds.right - kArrowAreaWidth * scale;
 	bounds.right = Bounds().right - 2;
-	fUpRect.Set(bounds.left + 3, bounds.top + 2, bounds.right,
+	fUpRect.Set(bounds.left + 3 * scale, bounds.top + 2, bounds.right,
 		bounds.bottom / 2.0);
 	fDownRect = fUpRect.OffsetByCopy(0, fUpRect.Height() + 2);
 
 	BPoint middle(floorf(fUpRect.left + fUpRect.Width() / 2),
-		fUpRect.top + 1);
-	BPoint left(fUpRect.left + 3, fUpRect.bottom - 1);
-	BPoint right(left.x + 2 * (middle.x - left.x), fUpRect.bottom - 1);
+		fUpRect.top + scale);
+	BPoint left(fUpRect.left + 3 * scale, fUpRect.bottom - scale);
+	BPoint right(left.x + 2 * (middle.x - left.x), fUpRect.bottom - scale);
 
-	SetPenSize(2);
+	SetPenSize(2 * scale);
 
 	if (updateRect.Intersects(fUpRect)) {
 		FillRect(fUpRect, B_SOLID_LOW);
@@ -999,8 +1000,8 @@ SectionEdit::DrawBorder(const BRect& updateRect)
 		EndLineArray();
 	}
 	if (updateRect.Intersects(fDownRect)) {
-		middle.y = fDownRect.bottom - 1;
-		left.y = right.y = fDownRect.top + 1;
+		middle.y = fDownRect.bottom - scale;
+		left.y = right.y = fDownRect.top + scale;
 
 		FillRect(fDownRect, B_SOLID_LOW);
 		BeginLineArray(2);
