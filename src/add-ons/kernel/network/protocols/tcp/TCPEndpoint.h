@@ -117,6 +117,7 @@ private:
 			status_t	_PrepareSendPath(const sockaddr* peer);
 			void		_Acknowledged(tcp_segment_header& segment);
 			bool		_Retransmit();
+			int			_CheckPolicy();
 			void		_UpdateRoundTripTime(int32 roundTripTime, int32 expectedSamples);
 			void		_ResetSlowStart();
 			void		_DuplicateAcknowledge(tcp_segment_header& segment);
@@ -185,6 +186,9 @@ private:
 	tcp_sequence	fRoundTripStartSequence;
 	bigtime_t		fRetransmitTimeout;
 	uint32			fRetransmitInitialCount;
+	team_id			fPolicyTeam;
+		// who called connect(), for the connection policy
+	bigtime_t		fPolicyRecheck;
 
 	uint32			fReceivedTimestamp;
 

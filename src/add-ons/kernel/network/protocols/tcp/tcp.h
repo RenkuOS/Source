@@ -204,6 +204,11 @@ operator==(tcp_sequence a, tcp_sequence b)
 // default of 5 backs off from the first attempt: its last retransmission is
 // at 31 seconds and it gives up at 63.
 #define TCP_MAX_SYN_ACKNOWLEDGE_RETRANSMITS	8
+// How often a connect() the connection policy has not decided yet asks again:
+// after 10 ms, then twice as long each time up to every 0.25 secs. Its SYN is
+// held back meanwhile, as if it had been lost.
+#define TCP_POLICY_RECHECK_FIRST		10000		// 10 msecs
+#define TCP_POLICY_RECHECK_TIMEOUT		250000		// 0.25 secs
 
 struct tcp_sack {
 	uint32 left_edge;
@@ -304,6 +309,8 @@ extern net_buffer_module_info* gBufferModule;
 extern net_datalink_module_info* gDatalinkModule;
 extern net_socket_module_info* gSocketModule;
 extern net_stack_module_info* gStackModule;
+extern struct net_policy_module_info* gPolicyModule;
+	// NULL without a connection policy
 
 
 EndpointManager* get_endpoint_manager(net_domain* domain);

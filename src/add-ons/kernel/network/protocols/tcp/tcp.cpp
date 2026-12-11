@@ -13,6 +13,7 @@
 #include "TCPEndpoint.h"
 #include "tcp.h"
 
+#include <net_policy.h>
 #include <net_protocol.h>
 #include <net_stat.h>
 
@@ -47,6 +48,7 @@ net_buffer_module_info *gBufferModule;
 net_datalink_module_info *gDatalinkModule;
 net_socket_module_info *gSocketModule;
 net_stack_module_info *gStackModule;
+net_policy_module_info *gPolicyModule;
 
 
 static EndpointManager* sEndpointManagers[AF_MAX];
@@ -872,6 +874,11 @@ tcp_init()
 	if (status < B_OK)
 		return status;
 
+	if (get_module(NET_POLICY_MODULE_NAME, (module_info**)&gPolicyModule)
+			!= B_OK) {
+		gPolicyModule = NULL;
+	}
+
 	add_debugger_command("tcp_endpoints", dump_endpoints,
 		"lists all open TCP endpoints");
 	add_debugger_command("tcp_endpoint", dump_endpoint,
@@ -886,6 +893,9 @@ tcp_uninit()
 {
 	remove_debugger_command("tcp_endpoint", dump_endpoint);
 	remove_debugger_command("tcp_endpoints", dump_endpoints);
+
+	if (gPolicyModule != NULL)
+		put_module(NET_POLICY_MODULE_NAME);
 
 	rw_lock_destroy(&sEndpointManagersLock);
 
