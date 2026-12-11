@@ -480,6 +480,10 @@ BScrollView::MinSize()
 	BSize size = _ComputeSize(fTarget != NULL ? fTarget->MinSize()
 		: BSize(16, 16));
 
+	// As in BView::MinSize(): later changes have to reach the parent's
+	// layout, even while this view isn't laid out.
+	ResetLayoutInvalidation();
+
 	return BLayoutUtils::ComposeSize(ExplicitMinSize(), size);
 }
 
@@ -490,6 +494,8 @@ BScrollView::MaxSize()
 	BSize size = _ComputeSize(fTarget != NULL ? fTarget->MaxSize()
 		: BSize(B_SIZE_UNLIMITED, B_SIZE_UNLIMITED));
 
+	ResetLayoutInvalidation();
+
 	return BLayoutUtils::ComposeSize(ExplicitMaxSize(), size);
 }
 
@@ -499,6 +505,8 @@ BScrollView::PreferredSize()
 {
 	BSize size = _ComputeSize(fTarget != NULL ? fTarget->PreferredSize()
 		: BSize(32, 32));
+
+	ResetLayoutInvalidation();
 
 	return BLayoutUtils::ComposeSize(ExplicitPreferredSize(), size);
 }
