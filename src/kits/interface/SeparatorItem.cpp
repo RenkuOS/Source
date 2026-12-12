@@ -12,6 +12,10 @@
 #include <SeparatorItem.h>
 
 #include <Font.h>
+#include <InterfaceDefs.h>
+#include <Menu.h>
+
+#include "TextInput.h"
 
 
 BSeparatorItem::BSeparatorItem()
@@ -77,8 +81,20 @@ BSeparatorItem::GetContentSize(float* _width, float* _height)
 			if (Menu() != NULL)
 				Menu()->GetFont(&font);
 
-			const float height = floorf((font.Size() * 0.8) / 2) * 2;
-			*_height = max_c(4, height);
+			const float scale = ui_scale();
+			const float height
+				= max_c(4, floorf((font.Size() / scale * 0.8) / 2) * 2);
+			*_height = height;
+
+			if (scale != 1.0f) {
+				// the row as high as at 100%, scaled, with its margins
+				float top = 0, bottom = 0;
+				if (Menu() != NULL)
+					Menu()->GetItemMargins(NULL, &top, NULL, &bottom);
+				const float margins100 = roundf((top + bottom) / scale);
+				*_height = BPrivate::scale_layout_size(height + margins100)
+					- top - bottom;
+			}
 		}
 	}
 }
