@@ -16,6 +16,8 @@ class BMutablePartition {
 public:
 			void				UninitializeContents();
 
+			partition_id		ID() const;
+
 			off_t				Offset() const;
 			void				SetOffset(off_t offset);
 
