@@ -361,7 +361,8 @@ ConfigWindow::_BuildHowToView()
 		BFile appFile(&info.ref, B_READ_ONLY);
 		BAppFileInfo appFileInfo(&appFile);
 		if (appFileInfo.InitCheck() == B_OK) {
-			BBitmap* bitmap = new (std::nothrow) BBitmap(BRect(0, 0, 63, 63),
+			BBitmap* bitmap = new (std::nothrow) BBitmap(
+				BRect(BPoint(0, 0), be_control_look->ComposeIconSize(64)),
 				B_RGBA32);
 			if (appFileInfo.GetIcon(bitmap, B_LARGE_ICON) == B_OK)
 				bitmapView = new BitmapView(bitmap);
@@ -537,6 +538,17 @@ ConfigWindow::MessageReceived(BMessage *msg)
 				BFont font;
 				fHowToTextView->SetFontAndColor(&font, 0, &textColor);
 			}
+			break;
+		}
+
+		case B_FONTS_UPDATED:
+		{
+			// the icon and the text of the how-to view are sized when it is
+			// made: make it again, as a new window would
+			BView* howTo = fConfigView->ChildAt(0);
+			if (howTo != NULL && strcmp(howTo->Name(), "howTo") == 0)
+				_ReplaceConfigView(_BuildHowToView());
+			BWindow::MessageReceived(msg);
 			break;
 		}
 
