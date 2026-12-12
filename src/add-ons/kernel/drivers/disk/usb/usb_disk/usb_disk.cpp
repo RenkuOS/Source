@@ -2339,9 +2339,12 @@ usb_disk_do_io(void* cookie, IOOperation* operation)
 	// short transfer instead of a command the device refuses as a whole.
 	// Only while block_count describes the medium in the drive: with no
 	// medium it is 0, and after a change it is the old medium's until the
-	// capacity is read again. Those requests go to the device as before, and
-	// fail with B_DEV_NO_MEDIA or the device's answer.
-	const bool knownSize = lun->media_present && !lun->media_changed;
+	// capacity is read again. A unit attention that is not a media change
+	// sets media_present again without reading the capacity, so a block_count
+	// of 0 is not trusted either. Those requests go to the device as before,
+	// and fail with B_DEV_NO_MEDIA or the device's answer.
+	const bool knownSize = lun->media_present && !lun->media_changed
+		&& lun->block_count > 0;
 	if (knownSize) {
 		if (blockPosition >= lun->block_count)
 			blockCount = 0;
