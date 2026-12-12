@@ -13,6 +13,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <algorithm>
+
 #include <Alert.h>
 #include <Button.h>
 #include <Catalog.h>
@@ -34,6 +36,7 @@
 #include <PopUpMenu.h>
 #include <Roster.h>
 #include <scheduler.h>
+#include <Screen.h>
 #include <StringFormat.h>
 #include <TabView.h>
 #include <TextControl.h>
@@ -1456,14 +1459,15 @@ VideoWindow::SetVideoEnabled(bool enabled)
 ControlWindow::ControlWindow(BView* controls,
 	media_node node)
 	:
-	BWindow(controls->Bounds().OffsetToSelf(100, 100),
-		B_TRANSLATE("Video settings"), B_TITLED_WINDOW,
-		B_ASYNCHRONOUS_CONTROLS)
+	BWindow(BRect(100, 100, 500, 400), B_TRANSLATE("Video settings"),
+		B_TITLED_WINDOW, B_ASYNCHRONOUS_CONTROLS | B_AUTO_UPDATE_SIZE_LIMITS)
 {
 	fView = controls;
 	fNode = node;
 
+	SetLayout(new BGroupLayout(B_VERTICAL));
 	AddChild(fView);
+	_FitToControls();
 }
 
 
@@ -1483,14 +1487,18 @@ ControlWindow::MessageReceived(BMessage* message)
 			if (tabView)
 				tabNum = tabView->Selection();
 
-			RemoveChild(fView);
-			delete fView;
+			if (fView != NULL) {
+				RemoveChild(fView);
+				delete fView;
+				fView = NULL;
+			}
 
 			err = BMediaRoster::Roster()->GetParameterWebFor(fNode, &web);
 
 			if (err >= B_OK && web != NULL) {
 				fView = BMediaTheme::ViewFor(web);
-				AddChild(fView);
+				if (fView != NULL)
+					AddChild(fView);
 
 				// Another tab view?  Restore previous selection
 				if (tabNum > 0) {
@@ -1514,6 +1522,21 @@ ControlWindow::QuitRequested()
 {
 	be_app->PostMessage(msg_control_win);
 	return true;
+}
+
+
+/*!	The media theme makes the controls 600 x 400 pixels, for windows without
+	a layout, and scrolls the rest. Show all of them instead, as far as the
+	screen allows; what does not fit can still be scrolled to.
+*/
+void
+ControlWindow::_FitToControls()
+{
+	BSize size = GetLayout()->PreferredSize();
+	BRect screen = BScreen(this).Frame();
+	ResizeTo(std::min(size.width, screen.Width() * 0.9f),
+		std::min(size.height, screen.Height() * 0.9f));
+	MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
 }
 
 

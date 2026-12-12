@@ -111,6 +111,11 @@ StyledEditWindow::Quit()
 {
 	_SwitchNodeMonitor(false);
 
+	// The Find and Replace windows work on this document only. They may
+	// have quit already, so do not touch them directly.
+	fFindWindowMessenger.SendMessage(B_QUIT_REQUESTED);
+	fReplaceWindowMessenger.SendMessage(B_QUIT_REQUESTED);
+
 	_SaveAttrs();
 	if (StyledEditApp* app = dynamic_cast<StyledEditApp*>(be_app))
 		app->CloseDocument();
@@ -242,6 +247,7 @@ StyledEditWindow::MessageReceived(BMessage* message)
 
 				fFindWindow = new FindWindow(findWindowFrame, this,
 					&fStringToFind, fCaseSensitive, fWrapAround, fBackSearch);
+				fFindWindowMessenger = BMessenger(fFindWindow);
 				fFindWindow->Show();
 
 			} else if (fFindWindow->IsHidden())
@@ -291,6 +297,7 @@ StyledEditWindow::MessageReceived(BMessage* message)
 				fReplaceWindow = new ReplaceWindow(replaceWindowFrame, this,
 					&fStringToFind, &fReplaceString, fCaseSensitive,
 					fWrapAround, fBackSearch);
+				fReplaceWindowMessenger = BMessenger(fReplaceWindow);
 				fReplaceWindow->Show();
 
 			} else if (fReplaceWindow->IsHidden())
@@ -327,8 +334,7 @@ StyledEditWindow::MessageReceived(BMessage* message)
 			message->FindString("FindText", &fStringToFind);
 			message->FindString("ReplaceText", &fReplaceString);
 
-			bool allWindows;
-			message->FindBool("allwindows", &allWindows);
+			bool allWindows = message->GetBool("allwindows", false);
 
 			fFindAgainItem->SetEnabled(true);
 			fReplaceSameItem->SetEnabled(true);
@@ -1084,23 +1090,19 @@ void
 StyledEditWindow::SearchAllWindows(BString find, BString replace,
 	bool caseSensitive)
 {
-	int32 numWindows;
-	numWindows = be_app->CountWindows();
+	BMessage message(MSG_REPLACE_ALL);
+	message.AddString("FindText", find);
+	message.AddString("ReplaceText", replace);
+	message.AddBool("casesens", caseSensitive);
 
-	BMessage* message;
-	message= new BMessage(MSG_REPLACE_ALL);
-	message->AddString("FindText", find);
-	message->AddString("ReplaceText", replace);
-	message->AddBool("casesens", caseSensitive);
-
-	while (numWindows >= 0) {
-		StyledEditWindow* window = dynamic_cast<StyledEditWindow *>(
-			be_app->WindowAt(numWindows));
+	for (int32 i = be_app->CountWindows() - 1; i >= 0; i--) {
+		StyledEditWindow* window = dynamic_cast<StyledEditWindow*>(
+			be_app->WindowAt(i));
+		if (window == NULL)
+			continue;
 
 		BMessenger messenger(window);
-		messenger.SendMessage(message);
-
-		numWindows--;
+		messenger.SendMessage(&message);
 	}
 }
 

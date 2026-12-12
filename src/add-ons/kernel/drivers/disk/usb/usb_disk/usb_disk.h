@@ -62,9 +62,17 @@ typedef struct disk_device_s {
 	status_t	status;
 	size_t		actual_length;
 
+	// the command block wrapper, while a data stage is queued behind it
+	status_t	command_status;
+	size_t		command_length;
+	bool		command_done;
+
 	// used to store interrupt result
 	unsigned char interruptBuffer[2];
 	sem_id interruptLock;
+	// how the last status interrupt transfer ended (callback_interrupt())
+	status_t	interruptStatus;
+	size_t		interruptLength;
 
 	// logical units of this device
 	uint8		lun_count;

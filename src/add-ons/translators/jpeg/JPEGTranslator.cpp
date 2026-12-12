@@ -32,6 +32,7 @@ EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "JPEGTranslator.h"
 
+#include <stdint.h>
 #include <syslog.h>
 
 #include <Alignment.h>
@@ -1066,7 +1067,7 @@ JPEGTranslator::Decompress(BPositionIO* in, BPositionIO* out,
 	// parse EXIF data and add it ioExtension, if any
 	jpeg_marker_struct* marker = cinfo.marker_list;
 	while (marker != NULL) {
-		if (marker->marker == MARKER_EXIF
+		if (marker->marker == MARKER_EXIF && marker->data_length >= 6
 			&& !strncmp((char*)marker->data, "Exif", 4)) {
 			if (ioExtension != NULL) {
 				// Strip EXIF header from TIFF data
@@ -1131,6 +1132,24 @@ JPEGTranslator::Decompress(BPositionIO* in, BPositionIO* out,
 		}
 	}
 
+	// If the caller cannot take a bitmap of more than "bitmap:maxPixels"
+	// pixels, decode a reduced image (libjpeg scales by M/8), and report the
+	// size of the full image in "bitmap:fullWidth" and "bitmap:fullHeight".
+	bool reduced = false;
+	int64 maxPixels;
+	if (ioExtension != NULL
+		&& ioExtension->FindInt64("bitmap:maxPixels", &maxPixels) == B_OK
+		&& maxPixels > 0
+		&& (int64)cinfo.image_width * cinfo.image_height > maxPixels) {
+		cinfo.scale_denom = 8;
+		for (cinfo.scale_num = 7; cinfo.scale_num > 1; cinfo.scale_num--) {
+			jpeg_calc_output_dimensions(&cinfo);
+			if ((int64)cinfo.output_width * cinfo.output_height <= maxPixels)
+				break;
+		}
+		reduced = true;
+	}
+
 	// Initialize decompression
 	jpeg_start_decompress(&cinfo);
 
@@ -1147,6 +1166,15 @@ JPEGTranslator::Decompress(BPositionIO* in, BPositionIO* out,
 
 	int32 outputWidth = orientation > 4 ? cinfo.output_height : cinfo.output_width;
 	int32 outputHeight = orientation > 4 ? cinfo.output_width : cinfo.output_height;
+
+	if (reduced) {
+		ioExtension->RemoveName("bitmap:fullWidth");
+		ioExtension->RemoveName("bitmap:fullHeight");
+		ioExtension->AddInt32("bitmap:fullWidth",
+			orientation > 4 ? cinfo.image_height : cinfo.image_width);
+		ioExtension->AddInt32("bitmap:fullHeight",
+			orientation > 4 ? cinfo.image_width : cinfo.image_height);
+	}
 
 	int32 destOffset = dest_index(outputWidth, outputHeight,
 		0, 0, orientation) * outColorComponents;
@@ -1168,8 +1196,12 @@ printf("destOffset = %ld, xStep = %ld, yStep = %ld, input: %ld x %ld, output: %l
 	// Bytes count in one line of image (scanline)
 	int32 inRowBytes = cinfo.output_width * cinfo.output_components;
 	int32 rowBytes = (bounds.IntegerWidth() + 1) * outColorComponents;
-	int32 dataSize = cinfo.output_width * cinfo.output_height
-		* outColorComponents;
+	uint64 fullDataSize = (uint64)rowBytes * (bounds.IntegerHeight() + 1);
+	if (fullDataSize > INT32_MAX) {
+		// the offsets into the image below are int32
+		return Error((j_common_ptr)&cinfo, B_NO_MEMORY);
+	}
+	ssize_t dataSize = (ssize_t)fullDataSize;
 
 	// Fill out the B_TRANSLATOR_BITMAP's header
 	TranslatorBitmap header;

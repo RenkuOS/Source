@@ -267,6 +267,8 @@ public:
 			bool			QuitRequested();
 
 private:
+			void			_FitToControls();
+
 			BView*			fView;
 			media_node		fNode;
 };

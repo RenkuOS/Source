@@ -22,7 +22,48 @@ using std::nothrow;
 #  include <TranslatorRoster.h>
 #endif // DEBUG_DECODED_FRAME
 
+
+/*!	Fills the part of \a buffer that a frame of \a decoded size does not
+	cover with black, so it does not show what an earlier frame left there.
+*/
+static void
+clear_uncovered(uint8* buffer, const media_video_display_info& target,
+	const media_video_display_info& decoded)
+{
+	uint32 lines = min_c(decoded.line_count, target.line_count);
+	uint32 rowBytes = min_c(decoded.bytes_per_row, target.bytes_per_row);
+	if (lines == target.line_count && rowBytes == target.bytes_per_row)
+		return;
+
+	uint8 black[4] = { 0, 0, 0, 0 };
+	switch (target.format) {
+		case B_RGB32:
+		case B_RGBA32:
+		case B_RGB24:
+		case B_RGB16:
+		case B_RGB15:
+			break;
+		case B_YCbCr422:
+			// Y0 Cb Y1 Cr
+			black[0] = black[2] = 16;
+			black[1] = black[3] = 128;
+			break;
+		default:
+			// no black we know of; leave it
+			return;
+	}
+
+	for (uint32 line = 0; line < target.line_count; line++) {
+		uint8* row = buffer + (size_t)line * target.bytes_per_row;
+		uint32 start = line < lines ? rowBytes : 0;
+		for (uint32 i = start; i < target.bytes_per_row; i++)
+			row[i] = black[i % 4];
+	}
+}
+
+
 // constructor
+
 MediaTrackVideoSupplier::MediaTrackVideoSupplier(BMediaTrack* track,
 		int32 trackIndex, status_t& initStatus)
 	:
@@ -33,7 +74,12 @@ MediaTrackVideoSupplier::MediaTrackVideoSupplier(BMediaTrack* track,
 	fDuration(0),
 	fCurrentFrame(0),
 
-	fTrackIndex(trackIndex)
+	fTrackIndex(trackIndex),
+
+	fCachedFrame(NULL),
+	fCachedFrameSize(0),
+	fFitBuffer(NULL),
+	fFitBufferSize(0)
 {
 	if (!fVideoTrack) {
 		printf("MediaTrackVideoSupplier() - no video track\n");
@@ -55,6 +101,8 @@ MediaTrackVideoSupplier::MediaTrackVideoSupplier(BMediaTrack* track,
 // destructor
 MediaTrackVideoSupplier::~MediaTrackVideoSupplier()
 {
+	delete[] fCachedFrame;
+	delete[] fFitBuffer;
 }
 
 
@@ -92,24 +140,15 @@ MediaTrackVideoSupplier::ReadFrame(void* buffer, bigtime_t* performanceTime,
 	if (!buffer)
 		return B_BAD_VALUE;
 
-	// Hack for single frame video (cover art). Media player really wants a
-	// video track and will not seek in the middle of a video frame. So we
-	// pretend to be a 25fps stream and keep rendering the same frame over
-	// and over again.
-	if (fVideoTrack->CountFrames() < 2) {
-		static int already = false;
-		if (already) {
-			wasCached = true;
-			return B_OK;
-		}
-		already = true;
-	}
+	const bool singleFrame = fVideoTrack->CountFrames() < 2;
 
 	status_t ret = B_OK;
+	// Rows may stay wider than requested, when the track is wider than the
+	// format the nodes were connected with: switching would not change that.
 	if (format.display.format
 			!= fFormat.u.raw_video.display.format
 		|| fFormat.u.raw_video.display.bytes_per_row
-			!= format.display.bytes_per_row) {
+			< format.display.bytes_per_row) {
 		ret = _SwitchFormat(format.display.format,
 			format.display.bytes_per_row);
 		if (ret < B_OK) {
@@ -119,11 +158,59 @@ MediaTrackVideoSupplier::ReadFrame(void* buffer, bigtime_t* performanceTime,
 		}
 	}
 
+	// Hack for single frame video (cover art). Media player really wants a
+	// video track and will not seek in the middle of a video frame. So we
+	// pretend to be a 25fps stream and keep rendering the same frame over
+	// and over again.
+	if (singleFrame && fCachedFrame != NULL) {
+		memcpy(buffer, fCachedFrame, fCachedFrameSize);
+		wasCached = false;
+		if (performanceTime)
+			*performanceTime = fPerformanceTime;
+		return B_OK;
+	}
+
+	// The frame is decoded at the size of the track. The buffer has the size
+	// of the format the nodes were connected with, which can be smaller,
+	// e.g. after switching to another video track of the same file. Then
+	// decode into a buffer of our own and copy the part that fits.
+	// TODO: reconnect the nodes with the new size instead.
+	const media_video_display_info& decoded = fFormat.u.raw_video.display;
+	const bool fits = decoded.bytes_per_row == format.display.bytes_per_row
+		&& decoded.line_count <= format.display.line_count;
+	void* target = buffer;
+	if (!fits) {
+		size_t decodedSize = (size_t)decoded.bytes_per_row
+			* decoded.line_count;
+		if (fFitBufferSize < decodedSize) {
+			delete[] fFitBuffer;
+			fFitBuffer = new(nothrow) uint8[decodedSize];
+			if (fFitBuffer == NULL) {
+				fFitBufferSize = 0;
+				return B_NO_MEMORY;
+			}
+			fFitBufferSize = decodedSize;
+		}
+		target = fFitBuffer;
+	}
+
 	// read a frame
 	int64 frameCount = 1;
 	// TODO: how does this work for interlaced video (field count > 1)?
 	media_header mediaHeader;
-	ret = fVideoTrack->ReadFrames(buffer, &frameCount, &mediaHeader);
+	ret = fVideoTrack->ReadFrames(target, &frameCount, &mediaHeader);
+
+	if (!fits && ret == B_OK) {
+		uint32 lines = min_c(decoded.line_count, format.display.line_count);
+		uint32 rowBytes = min_c(decoded.bytes_per_row,
+			format.display.bytes_per_row);
+		for (uint32 line = 0; line < lines; line++) {
+			memcpy((uint8*)buffer + line * format.display.bytes_per_row,
+				fFitBuffer + line * decoded.bytes_per_row, rowBytes);
+		}
+	}
+	if (ret == B_OK)
+		clear_uncovered((uint8*)buffer, format.display, decoded);
 
 	if (ret < B_OK && ret != B_LAST_BUFFER_ERROR) {
 		fprintf(stderr, "MediaTrackVideoSupplier::ReadFrame() - "
@@ -132,7 +219,7 @@ MediaTrackVideoSupplier::ReadFrame(void* buffer, bigtime_t* performanceTime,
 		fPerformanceTime = mediaHeader.start_time;
 
 	fCurrentFrame = fVideoTrack->CurrentFrame();
-	if (performanceTime)
+	if (performanceTime != NULL)
 		*performanceTime = fPerformanceTime;
 
 #if DEBUG_DECODED_FRAME
@@ -148,8 +235,17 @@ delete bitmap;
 }
 #endif // DEBUG_DECODED_FRAME
 
-	if (ret == B_LAST_BUFFER_ERROR && fVideoTrack->CountFrames() < 2)
-		return B_OK;
+	// Keep a copy of the single frame, it is handed out by the code above
+	// from now on.
+	if (singleFrame && ret == B_OK) {
+		size_t frameSize = (size_t)format.display.bytes_per_row
+			* format.display.line_count;
+		fCachedFrame = new(nothrow) uint8[frameSize];
+		if (fCachedFrame != NULL) {
+			memcpy(fCachedFrame, buffer, frameSize);
+			fCachedFrameSize = frameSize;
+		}
+	}
 	return ret;
 }
 
@@ -289,6 +385,14 @@ MediaTrackVideoSupplier::BytesPerRow() const
 status_t
 MediaTrackVideoSupplier::_SwitchFormat(color_space format, uint32 bytesPerRow)
 {
+	// A cached frame was decoded in a previous format
+	delete[] fCachedFrame;
+	delete[] fFitBuffer;
+	fCachedFrame = NULL;
+	fCachedFrameSize = 0;
+	fFitBuffer = NULL;
+	fFitBufferSize = 0;
+
 	// get the encoded format
 	fFormat.Clear();
 	status_t ret = fVideoTrack->EncodedFormat(&fFormat);

@@ -72,6 +72,7 @@ const static settings_template kInterfaceAddressTemplate[] = {
 const static settings_template kInterfaceNetworkTemplate[] = {
 	{B_STRING_TYPE, "name", NULL, true},
 	{B_STRING_TYPE, "mac", NULL},
+	{0, NULL, NULL}
 };
 
 const static settings_template kInterfaceTemplate[] = {
@@ -710,7 +711,7 @@ BNetworkSettings::_ConvertNetworkToSettings(BMessage& message)
 			if (index > 0)
 				formatted.Append(":");
 			char buffer[3];
-			snprintf(buffer, sizeof(buffer), "%2x", macAddress[index]);
+			snprintf(buffer, sizeof(buffer), "%02x", macAddress[index]);
 			formatted.Append(buffer, sizeof(buffer));
 
 			if (macAddress[index] != 0)
@@ -1481,6 +1482,7 @@ BNetworkServiceSettings::BNetworkServiceSettings(const BMessage& message)
 		fType = type_for_protocol(fProtocol);
 
 	fStandAlone = message.GetBool("stand_alone");
+	fEnabled = !message.GetBool("disabled", false);
 
 	const char* argument;
 	for (int i = 0; message.FindString("launch", i, &argument) == B_OK; i++) {

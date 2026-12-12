@@ -239,6 +239,7 @@ HaikuInstall install-test-apps : $(HAIKU_APP_TEST_DIR) : run.sh
 
 } # if $(TARGET_PLATFORM) = libbe_test
 
+SubInclude HAIKU_TOP src tests servers app alpha_composite ;
 SubInclude HAIKU_TOP src tests servers app archived_view ;
 SubInclude HAIKU_TOP src tests servers app async_drawing ;
 SubInclude HAIKU_TOP src tests servers app avoid_focus ;
@@ -290,5 +291,6 @@ SubInclude HAIKU_TOP src tests servers app view_state ;
 SubInclude HAIKU_TOP src tests servers app view_transit ;
 SubInclude HAIKU_TOP src tests servers app window_creation ;
 SubInclude HAIKU_TOP src tests servers app window_invalidation ;
+SubInclude HAIKU_TOP src tests servers app window_preview ;
 SubInclude HAIKU_TOP src tests servers app workspace_activated ;
 SubInclude HAIKU_TOP src tests servers app workspace_switcher ;

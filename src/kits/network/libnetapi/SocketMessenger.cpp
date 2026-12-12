@@ -6,6 +6,9 @@
 
 #include <SocketMessenger.h>
 
+#include <sys/socket.h>
+
+#include <Locker.h>
 #include <Message.h>
 #include <MessageQueue.h>
 #include <Messenger.h>
@@ -17,6 +20,10 @@
 
 static const char* kReplySenderIDField = "socket_messenger:sender_reply_id";
 static const char* kReplyReceiverIDField = "socket_messenger:reply_id";
+
+// The largest message sent or accepted. The size on the wire comes from
+// the peer, so it is checked before anything is allocated for it.
+static const ssize_t kMaxMessageSize = 64 * 1024 * 1024;
 
 
 // #pragma mark - BSocketMessenger::Private
@@ -35,6 +42,8 @@ struct BSocketMessenger::Private {
 			thread_id			fReplyReader;
 			ReplyMessageMap		fReceivedReplies;
 			BMessageQueue		fReceivedMessages;
+			BLocker				fSendLock;
+			BLocker				fSocketLock;
 			int64				fReplyIDCounter;
 };
 
@@ -45,6 +54,8 @@ BSocketMessenger::Private::Private()
 	fReplyReader(-1),
 	fReceivedReplies(),
 	fReceivedMessages(),
+	fSendLock("socket messenger send"),
+	fSocketLock("socket messenger socket"),
 	fReplyIDCounter(0)
 {
 }
@@ -112,10 +123,9 @@ BSocketMessenger::BSocketMessenger(const BSocket& socket)
 
 	fPrivateData->fReplyReader = spawn_thread(&_MessageReader,
 		"Message Reader", B_NORMAL_PRIORITY, this);
-	if (fPrivateData->fReplyReader < 0)
+	if (fPrivateData->fReplyReader < 0) {
+		// Nothing was spawned; exit_thread() here would end the caller.
 		fInitStatus = fPrivateData->fReplyReader;
-	if (fInitStatus != B_OK) {
-		exit_thread(fPrivateData->fReplyReader);
 		fPrivateData->fReplyReader = -1;
 		return;
 	}
@@ -138,8 +148,23 @@ BSocketMessenger::Unset()
 	if (fPrivateData == NULL)
 		return;
 
-	fSocket.Disconnect();
+	// Stop the reader before closing the socket. Closing it does not wake
+	// a reader waiting in WaitForReadable() (POSIX leaves that open), and a
+	// reader that gets there after the close would poll descriptor -1, which
+	// poll() ignores, and wait forever. Shutting the socket down makes it
+	// readable (end of stream), so the reader returns.
+	//
+	// The lock keeps a reader that is closing the socket itself from
+	// doing so between the check and the shutdown(), which could then hit
+	// another socket given the same descriptor. A messenger made from a
+	// BSocket shares the connection with it (through a duplicate of its
+	// descriptor), so this ends that connection for the BSocket too.
+	fPrivateData->fSocketLock.Lock();
+	if (fSocket.Socket() >= 0)
+		shutdown(fSocket.Socket(), SHUT_RDWR);
+	fPrivateData->fSocketLock.Unlock();
 	wait_for_thread(fPrivateData->fReplyReader, NULL);
+	fSocket.Disconnect();
 	fPrivateData->fReplyReader = -1;
 	fPrivateData->ClearMessages();
 
@@ -283,20 +308,18 @@ BSocketMessenger::_Init()
 status_t
 BSocketMessenger::_WaitForMessage(bigtime_t timeout)
 {
+	const bigtime_t deadline = timeout != B_INFINITE_TIMEOUT
+		? system_time() + timeout : B_INFINITE_TIMEOUT;
 	for (;;) {
 		status_t error = acquire_sem_etc(fPrivateData->fMessageWaiters, 1,
 			B_RELATIVE_TIMEOUT, timeout);
-		if (error == B_INTERRUPTED) {
-			if (timeout != B_INFINITE_TIMEOUT)
-				timeout -= system_time();
-			continue;
-		}
-		if (error != B_OK)
+		if (error != B_INTERRUPTED)
 			return error;
-		break;
-	}
 
-	return B_OK;
+		// Wait only for what is left of the original timeout.
+		if (timeout != B_INFINITE_TIMEOUT)
+			timeout = max_c(deadline - system_time(), 0);
+	}
 }
 
 
@@ -304,6 +327,8 @@ status_t
 BSocketMessenger::_SendMessage(const BMessage& message)
 {
 	ssize_t flatSize = message.FlattenedSize();
+	if (flatSize > kMaxMessageSize)
+		return B_BUFFER_OVERFLOW;
 	ssize_t totalSize = flatSize + sizeof(ssize_t);
 
 	char* buffer = new(std::nothrow) char[totalSize];
@@ -317,11 +342,11 @@ BSocketMessenger::_SendMessage(const BMessage& message)
 	if (error != B_OK)
 		return error;
 
-	ssize_t size = fSocket.Write(buffer, totalSize);
-	if (size < 0)
-		return size;
-
-	return B_OK;
+	// A stream socket may accept less than asked for; a partly sent message
+	// would leave the peer out of step. Several threads may send at once, so
+	// keep each message's bytes together on the stream.
+	AutoLocker<BLocker> sendLocker(fPrivateData->fSendLock);
+	return fSocket.WriteExactly(buffer, totalSize);
 }
 
 
@@ -332,15 +357,14 @@ BSocketMessenger::_ReadMessage(BMessage& _message)
 	if (error != B_OK)
 		return error;
 
+	// A stream socket delivers a large message in several pieces, so read
+	// until the whole header and message have arrived.
 	ssize_t size = 0;
-	ssize_t readSize = fSocket.Read(&size, sizeof(ssize_t));
-	if (readSize < 0)
-		return readSize;
+	error = fSocket.ReadExactly(&size, sizeof(ssize_t));
+	if (error != B_OK)
+		return error;
 
-	if (readSize != sizeof(ssize_t))
-		return B_BAD_VALUE;
-
-	if (size <= 0)
+	if (size <= 0 || size > kMaxMessageSize)
 		return B_MISMATCHED_VALUES;
 
 	char* buffer = new(std::nothrow) char[size];
@@ -348,14 +372,11 @@ BSocketMessenger::_ReadMessage(BMessage& _message)
 		return B_NO_MEMORY;
 
 	ArrayDeleter<char> bufferDeleter(buffer);
-	readSize = fSocket.Read(buffer, size);
-	if (readSize < 0)
-		return readSize;
+	error = fSocket.ReadExactly(buffer, size);
+	if (error != B_OK)
+		return error;
 
-	if (readSize != size)
-		return B_MISMATCHED_VALUES;
-
-	return _message.Unflatten(buffer);
+	return _message.Unflatten(buffer, size);
 }
 
 
@@ -419,7 +440,10 @@ BSocketMessenger::_MessageReader(void* arg)
 
 	// if we exit our message loop, ensure everybody wakes up and knows
 	// we're no longer receiving messages.
+	// Under the socket lock: see Unset().
+	data->fSocketLock.Lock();
 	messenger->fSocket.Disconnect();
+	data->fSocketLock.Unlock();
 	release_sem_etc(data->fMessageWaiters, 1, B_RELEASE_ALL);
 	return error;
 }

@@ -3,7 +3,7 @@
  * Distributed under the terms of the MIT License.
  *
  * Authors:
- *		Atis Elsts, the.kfx@gmail.com
+ *		Atis Elsts, the.kfx@gmail.com>
  */
 #ifndef _IPV6_MULTICAST_H_
 #define _IPV6_MULTICAST_H_
@@ -14,8 +14,11 @@
 
 #include <net_datalink.h>
 
+#include "ipv6_address.h"
+
 #include <netinet6/in6.h>
 
+#include <new>
 #include <utility>
 
 #include "jenkins.h"
@@ -24,11 +27,16 @@
 struct net_buffer;
 struct net_protocol;
 
+// This code is template'ized as it is reusable for IPv6
 
 template<typename Addressing> class MulticastFilter;
 template<typename Addressing> class MulticastGroupInterface;
 
+// Limits on what a single socket may allocate
+static const int32 kMaxMulticastGroupsPerSocket = 20;
+static const int32 kMaxMulticastSourcesPerGroup = 64;
 
+// TODO move this elsewhere...
 struct IPv6Multicast {
 	typedef struct in6_addr AddressType;
 	typedef struct ipv6_protocol ProtocolType;
@@ -37,13 +45,16 @@ struct IPv6Multicast {
 	static status_t JoinGroup(GroupInterface *);
 	static status_t LeaveGroup(GroupInterface *);
 
+	// Returns a new reference to the given interface, or NULL
+	static net_interface *AcquireInterface(net_interface *interface);
+	static void ReleaseInterface(net_interface *interface);
+
 	static const in6_addr &AddressFromSockAddr(const sockaddr *sockaddr)
 		{ return ((const sockaddr_in6 *)sockaddr)->sin6_addr; }
 	static size_t HashAddress(const in6_addr &address)
 		{ return jenkins_hashword((const uint32*)&address,
 				sizeof(in6_addr) / sizeof(uint32), 0); }
 };
-
 
 template<typename AddressType>
 class AddressSet {
@@ -64,12 +75,13 @@ public:
 		if (Has(address))
 			return B_OK;
 
-		ContainedAddress *container = new ContainedAddress();
+		ContainedAddress *container = new(std::nothrow) ContainedAddress();
 		if (container == NULL)
 			return B_NO_MEMORY;
 
 		container->address = address;
 		fAddresses.Add(container);
+		fCount++;
 
 		return B_OK;
 	}
@@ -82,6 +94,7 @@ public:
 
 		fAddresses.Remove(container);
 		delete container;
+		fCount--;
 	}
 
 	bool Has(const AddressType &address) const
@@ -90,6 +103,7 @@ public:
 	}
 
 	bool IsEmpty() const { return fAddresses.IsEmpty(); }
+	int Count() const { return fCount; }
 
 	void Clear()
 	{
@@ -160,6 +174,8 @@ public:
 	bool IsEmpty() const;
 	void Clear();
 
+	void SetJoined() { fJoined = true; }
+
 	FilterMode Mode() const { return fFilterMode; }
 	const AddressSet &Sources() const { return fAddresses; }
 
@@ -170,13 +186,7 @@ public:
 		typedef ThisType ValueType;
 
 		size_t HashKey(const KeyType &key) const
-			{
-				size_t result = 0;
-				result = jenkins_hashword((const uint32*)key.first,
-					sizeof(in6_addr) / sizeof(uint32), result);
-				result = jenkins_hashword(&key.second, 1, result);
-				return result;
-			}
+			{ return Addressing::HashAddress(*key.first) ^ key.second; }
 		size_t Hash(ValueType *value) const
 			{ return HashKey(std::make_pair(&value->Address(),
 				value->Interface()->index)); }
@@ -198,11 +208,11 @@ private:
 	AddressType fMulticastAddress;
 	net_interface *fInterface;
 	FilterMode fFilterMode;
+	bool fJoined;
 	AddressSet fAddresses;
 	MulticastGroupInterface* fLink;
 	MulticastGroupInterface* fMulticastGroupsLink;
 };
-
 
 template<typename Addressing>
 class MulticastFilter {
@@ -219,6 +229,7 @@ public:
 	status_t GetState(const AddressType &groupAddress,
 		net_interface *interface, GroupInterface* &state, bool create);
 	void ReturnState(GroupInterface *state);
+	void ClearStates();
 
 private:
 	typedef typename GroupInterface::HashDefinition HashDefinition;
@@ -230,5 +241,4 @@ private:
 	States fStates;
 };
 
-
-#endif	// _IPV6_MULTICAST_H_
+#endif

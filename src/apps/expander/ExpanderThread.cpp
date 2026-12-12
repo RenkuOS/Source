@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <image.h>
 #include <signal.h>
+#include <string.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -51,6 +52,9 @@ ExpanderThread::ThreadStartup()
 	entry_ref destRef;
 	BString cmd;
 
+	if ((status = GetDataStore()->FindString("cmd", &cmd)) != B_OK)
+		return status;
+
 	if ((status = GetDataStore()->FindRef("srcRef", &srcRef)) != B_OK)
 		return status;
 
@@ -59,15 +63,7 @@ ExpanderThread::ThreadStartup()
 		chdir(path.Path());
 	}
 
-	if ((status = GetDataStore()->FindString("cmd", &cmd)) != B_OK)
-		return status;
-
-	BPath path(&srcRef);
-	BString pathString(path.Path());
-	pathString.CharacterEscape("\\\"$`", '\\');
-	pathString.Prepend("\"");
-	pathString.Append("\"");
-	cmd.ReplaceAll("%s", pathString.String());
+	ReplacePlaceHolders(cmd, srcRef, destRef);
 
 	int32 argc = 3;
 	const char** argv = new const char * [argc + 1];
@@ -329,4 +325,109 @@ ExpanderThread::WaitOnExternalExpander()
 		return wait_for_thread(fThreadId, &status);
 	else
 		return status;
+}
+
+
+// #pragma mark -
+
+
+static BString
+quoted_for_shell(const char* value)
+{
+	BString result(value);
+	result.CharacterEscape("\\\"$`", '\\');
+	result.Prepend("\"");
+	result.Append("\"");
+	return result;
+}
+
+
+/* static */ void
+ExpanderThread::ReplacePlaceHolders(BString& cmd, const entry_ref& srcRef,
+	const entry_ref& destRef)
+{
+	static const char* const kPlaceHolders[] = {
+		"input_file",			// full path to input file
+		"input_dir",			// full path of input file's parent dir
+		"input_basename",		// with extension
+		"input_basename_noext",	// without extension
+		"output_dir",			// full path to destination dir
+		"output_file"			// = output_dir/input_basename_noext
+	};
+	// each %placeHolder% has the following variant:
+	// - %placeHolder|noquote%, for a value NOT in double quote
+	// and the good old %s stands for the quoted input file.
+	static const char kNoQuote[] = "|noquote%";
+
+	BPath inputFile(&srcRef);
+	BPath inputDir;
+	inputFile.GetParent(&inputDir);
+	BPath outputDir(&destRef);
+
+	// Only the file name loses its extension, never a dot in the folder.
+	BString basenameNoExtension(inputFile.Leaf());
+	int32 extensionPos = basenameNoExtension.FindLast('.');
+	if (extensionPos != B_ERROR) {
+		basenameNoExtension.Remove(extensionPos,
+			basenameNoExtension.Length() - extensionPos);
+	}
+
+	BString values[B_COUNT_OF(kPlaceHolders)];
+	values[0] = inputFile.Path();
+	values[1] = inputDir.Path();
+	values[2] = inputFile.Leaf();
+	values[3] = basenameNoExtension;
+	values[4] = outputDir.Path();
+	values[5].SetToFormat("%s/%s", outputDir.Path(),
+		basenameNoExtension.String());
+
+	// Substitute in a single pass over the rule's command, so that a value
+	// that has been put in is never scanned for placeholders again: file
+	// names can contain "%s" or "%output_dir%", and replacing those inside
+	// an already quoted value would end the quoting.
+	const BString pattern(cmd);
+	const char* text = pattern.String();
+	cmd.Truncate(0);
+	while (*text != '\0') {
+		if (*text != '%') {
+			cmd.Append(*text, 1);
+			text++;
+			continue;
+		}
+
+		int32 length = 0;
+		const char* value = NULL;
+		bool quote = true;
+		for (uint32 i = 0; i < B_COUNT_OF(kPlaceHolders); i++) {
+			size_t nameLength = strlen(kPlaceHolders[i]);
+			if (strncmp(text + 1, kPlaceHolders[i], nameLength) != 0)
+				continue;
+			const char* end = text + 1 + nameLength;
+			if (*end == '%')
+				length = nameLength + 2;
+			else if (strncmp(end, kNoQuote, sizeof(kNoQuote) - 1) == 0) {
+				length = 1 + nameLength + sizeof(kNoQuote) - 1;
+				quote = false;
+			} else
+				continue;
+			value = values[i].String();
+			break;
+		}
+		if (value == NULL && text[1] == 's') {
+			length = 2;
+			value = values[0].String();
+		}
+
+		if (value == NULL) {
+			cmd.Append('%', 1);
+			text++;
+			continue;
+		}
+
+		if (quote)
+			cmd << quoted_for_shell(value);
+		else
+			cmd << value;
+		text += length;
+	}
 }

@@ -1153,6 +1153,13 @@ BMenuField::_MenuTask()
 			return 0;
 
 		tracking = fMenuBar->fTracking;
+		if (!tracking && fMouseDownFilter->Looper() != NULL) {
+			// MouseUp() removes the filter only if the mouse up reaches us:
+			// after a quick click it can arrive before the menu opened, and
+			// go to the menu bar. Left there, the filter would drop every
+			// further click in the window.
+			Window()->RemoveCommonFilter(fMouseDownFilter);
+		}
 
 		UnlockLooper();
 	} while (tracking);

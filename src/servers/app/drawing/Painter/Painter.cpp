@@ -1012,6 +1012,23 @@ Painter::FillRect(const BRect& r) const
 			return _Clipped(rect);
 		}
 	}
+	if (fDrawingMode == B_OP_ALPHA && fAlphaSrcMode == B_PIXEL_ALPHA
+		&& fAlphaFncMode == B_ALPHA_COMPOSITE
+		&& fMaskedUnpackedScanline == NULL && fIdentityTransform
+		&& fPatternHandler.IsSolid()) {
+		// The generic path covers a pixel aligned rect with whole pixel
+		// spans only, so it replaces with opaque colors and skips fully
+		// transparent ones. Partial alpha stays on the generic path.
+		rgb_color c = fPatternHandler.IsSolidHigh()
+			? fPatternHandler.HighColor() : fPatternHandler.LowColor();
+		BRect rect(a, b);
+		if (c.alpha == 255) {
+			FillRect(rect, c);
+			return _Clipped(rect);
+		}
+		if (c.alpha == 0)
+			return _Clipped(rect);
+	}
 
 	// account for stricter interpretation of coordinates in AGG
 	// the rectangle ranges from the top-left (.0, .0)
@@ -1098,11 +1115,14 @@ Painter::FillRect(const BRect& r, const rgb_color& c) const
 	// fill rects, iterate over clipping boxes
 	fBaseRenderer.first_clip_box();
 	do {
-		int32 x1 = max_c(fBaseRenderer.xmin(), left);
-		int32 x2 = min_c(fBaseRenderer.xmax(), right);
+		int x1 = max_c(fBaseRenderer.xmin(), left);
+		int x2 = min_c(fBaseRenderer.xmax(), right);
 		if (x1 <= x2) {
-			int32 y1 = max_c(fBaseRenderer.ymin(), top);
-			int32 y2 = min_c(fBaseRenderer.ymax(), bottom);
+			int y1 = max_c(fBaseRenderer.ymin(), top);
+			int y2 = min_c(fBaseRenderer.ymax(), bottom);
+			// the buffer may start at a renderer offset (alpha mask canvases)
+			fBaseRenderer.translate_to_base_ren(x1, y1);
+			fBaseRenderer.translate_to_base_ren(x2, y2);
 			uint8* offset = dst + x1 * 4;
 			for (; y1 <= y2; y1++) {
 //					uint32* handle = (uint32*)(offset + y1 * bpr);
@@ -1796,9 +1816,13 @@ Painter::_IterateShapeData(const int32& opCount, const uint32* opList,
 	// it would be nice to use BShape data directly (write
 	// an AGG "VertexSource" adaptor)
 	fPath.remove_all();
+	// the counts come from the client: do not read past the points
+	const BPoint* pointsEnd = points + max_c(ptCount, 0);
 	for (int32 i = 0; i < opCount; i++) {
 		uint32 op = opList[i] & 0xFF000000;
 		if ((op & OP_MOVETO) != 0) {
+			if (pointsEnd - points < 1)
+				return;
 			fPath.move_to(
 				points->x * viewScale + viewToScreenOffset.x,
 				points->y * viewScale + viewToScreenOffset.y);
@@ -1807,6 +1831,8 @@ Painter::_IterateShapeData(const int32& opCount, const uint32* opList,
 
 		if ((op & OP_LINETO) != 0) {
 			int32 count = opList[i] & 0x00FFFFFF;
+			if (pointsEnd - points < count)
+				return;
 			while (count--) {
 				fPath.line_to(
 					points->x * viewScale + viewToScreenOffset.x,
@@ -1817,7 +1843,9 @@ Painter::_IterateShapeData(const int32& opCount, const uint32* opList,
 
 		if ((op & OP_BEZIERTO) != 0) {
 			int32 count = opList[i] & 0x00FFFFFF;
-			while (count) {
+			if (pointsEnd - points < count)
+				return;
+			for (int32 curves = count / 3; curves > 0; curves--) {
 				fPath.curve4(
 					points[0].x * viewScale + viewToScreenOffset.x,
 					points[0].y * viewScale + viewToScreenOffset.y,
@@ -1826,15 +1854,17 @@ Painter::_IterateShapeData(const int32& opCount, const uint32* opList,
 					points[2].x * viewScale + viewToScreenOffset.x,
 					points[2].y * viewScale + viewToScreenOffset.y);
 				points += 3;
-				count -= 3;
 			}
+			points += count % 3;
 		}
 
 		if ((op & OP_LARGE_ARC_TO_CW) != 0 || (op & OP_LARGE_ARC_TO_CCW) != 0
 			|| (op & OP_SMALL_ARC_TO_CW) != 0
 			|| (op & OP_SMALL_ARC_TO_CCW) != 0) {
 			int32 count = opList[i] & 0x00FFFFFF;
-			while (count > 0) {
+			if (pointsEnd - points < count)
+				return;
+			while (count >= 3) {
 				fPath.arc_to(
 					points[0].x * viewScale,
 					points[0].y * viewScale,
@@ -1846,6 +1876,7 @@ Painter::_IterateShapeData(const int32& opCount, const uint32* opList,
 				points += 3;
 				count -= 3;
 			}
+			points += count;
 		}
 
 		if ((op & OP_CLOSE) != 0)
@@ -2255,6 +2286,20 @@ Painter::_MakeGradient(const BGradient& gradient, int32 colorCount,
 }
 
 
+/*!	Returns the index of the gradient color array (of \a arraySize entries)
+	for a color stop's \a offset.
+*/
+static inline int
+clamp_gradient_offset(float offset, int arraySize)
+{
+	if (!(offset > 0))
+		return 0;
+	if (offset > arraySize - 1)
+		return arraySize - 1;
+	return (int)offset;
+}
+
+
 template<class Array>
 void
 Painter::_MakeGradient(Array& array, const BGradient& gradient) const
@@ -2270,10 +2315,14 @@ Painter::_MakeGradient(Array& array, const BGradient& gradient) const
 		first->color.blue, first->color.alpha);
 	agg::rgba8 lastColor(last->color.red, last->color.green,
 		last->color.blue, last->color.alpha);
-	for (int j = 0; j < (int)first->offset; j++)
+	// The offsets come from the client and are not checked anywhere else.
+	const int arraySize = (int)array.size();
+	for (int j = 0; j < clamp_gradient_offset(first->offset, arraySize); j++)
 		array[j] = firstColor;
-	for (int j = (int)last->offset + 1; j < (int)array.size(); j++)
+	for (int j = clamp_gradient_offset(last->offset, arraySize) + 1;
+			j < arraySize; j++) {
 		array[j] = lastColor;
+	}
 
 	for (int i = 0; i < stopCount - 1; i++) {
 		BGradient::ColorStop* from = gradient.ColorStopAtFast(i);
@@ -2290,8 +2339,10 @@ Painter::_MakeGradient(Array& array, const BGradient& gradient) const
 		float dist = to->offset - from->offset;
 		GTRACE("Painter::_MakeGradient> dist = %f\n", dist);
 		// TODO: Review this... offset should better be on [0..1]
-		if (dist > 0) {
-			for (int j = (int)from->offset; j <= (int)to->offset; j++) {
+		// A segment that lies wholly outside the array has nothing to fill.
+		if (dist > 0 && to->offset >= 0 && from->offset < arraySize) {
+			for (int j = clamp_gradient_offset(from->offset, arraySize);
+					j <= clamp_gradient_offset(to->offset, arraySize); j++) {
 				float f = (float)(to->offset - j) / (float)(dist + 1);
 				array[j] = toColor.gradient(fromColor, f);
 				GTRACE("Painter::_MakeGradient> array[%d](%d, %d, %d, %d)\n",

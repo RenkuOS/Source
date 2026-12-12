@@ -263,7 +263,8 @@ add_ancillary_data(net_socket* socket, ancillary_data_container* container,
 		return B_NOT_SUPPORTED;
 
 	while (true) {
-		if (header->cmsg_len < CMSG_LEN(0) || header->cmsg_len > dataLen)
+		if (dataLen < sizeof(cmsghdr) || header->cmsg_len < CMSG_LEN(0)
+			|| header->cmsg_len > dataLen)
 			return B_BAD_VALUE;
 
 		status_t status = socket->first_info->add_ancillary_data(
@@ -1830,6 +1831,13 @@ socket_std_ops(int32 op, ...)
 }
 
 
+static team_id
+socket_get_owner(net_socket* socket)
+{
+	return ((net_socket_private*)socket)->owner;
+}
+
+
 net_socket_module_info gNetSocketModule = {
 	{
 		NET_SOCKET_MODULE_NAME,
@@ -1881,5 +1889,7 @@ net_socket_module_info gNetSocketModule = {
 	socket_send,
 	socket_setsockopt,
 	socket_shutdown,
-	socket_socketpair
+	socket_socketpair,
+
+	socket_get_owner
 };

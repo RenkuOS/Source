@@ -23,6 +23,7 @@ public:
 	virtual	const SubTitle*		SubTitleAt(bigtime_t time) const;
 
 private:
+			bool				_AddSubTitle(const SubTitle& subTitle);
 			int32				_IndexFor(bigtime_t startTime) const;
 
 			BString				fName;

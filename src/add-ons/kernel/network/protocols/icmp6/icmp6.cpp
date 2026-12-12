@@ -413,13 +413,14 @@ icmp6_receive_data(net_buffer *buffer)
 			header.Sync();
 
 			*ICMP6ChecksumField(reply) = Checksum::PseudoHeader(addressModule,
-				gBufferModule, buffer, IPPROTO_ICMPV6);
+				gBufferModule, reply, IPPROTO_ICMPV6);
 
 			status_t status = domain->module->send_data(NULL, reply);
 			if (status < B_OK) {
 				gBufferModule->free(reply);
 				return status;
 			}
+			break;
 		}
 
 		case ICMP6_DST_UNREACH:
@@ -559,7 +560,7 @@ icmp6_error_reply(net_protocol* protocol, net_buffer* buffer, net_error error,
 
 	// Append IP header + 8 byte of the original datagram
 	status = gBufferModule->append_restored_header(reply, buffer, 0,
-		std::min(sizeof(ip6_hdr) + 8, sizeof(ip6_hdr) + header.ip6_plen));
+		std::min(sizeof(ip6_hdr) + 8, sizeof(ip6_hdr) + ntohs(header.ip6_plen)));
 	if (status == B_OK) {
 		net_domain* domain = get_domain(buffer);
 

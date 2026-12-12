@@ -1,14 +1,37 @@
 SubDir HAIKU_TOP src tests kits net ;
 
+UseHeaders [ FDirName $(HAIKU_TOP) headers os add-ons network_settings ] : true ;
+
+SimpleTest NetworkServiceSettingsTest : NetworkServiceSettingsTest.cpp
+	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be [ TargetLibstdc++ ] ;
+
 SimpleTest link_echo : link_echo.cpp : $(TARGET_NETWORK_LIBS) bnetapi be ;
+
+SimpleTest NetworkAddressResolverCacheTest : NetworkAddressResolverCacheTest.cpp
+	: $(TARGET_NETWORK_LIBS) bnetapi be [ TargetLibstdc++ ] ;
+
+SimpleTest NetworkAddressPrefixTest : NetworkAddressPrefixTest.cpp
+	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be ;
 
 SimpleTest NetAddressTest : NetAddressTest.cpp
 	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) ;
+
+SimpleTest NetworkAddressBoundsTest : NetworkAddressBoundsTest.cpp
+	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be ;
 
 SimpleTest NetEndpointTest : NetEndpointTest.cpp
 	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be [ TargetLibsupc++ ] ;
 
 SimpleTest wlan_test : wlan_test.cpp : $(TARGET_NETWORK_LIBS) bnetapi be [ TargetLibstdc++ ] ;
+
+UsePrivateHeaders netservices ;
+
+SimpleTest http_request_timeout_test : http_request_timeout_test.cpp
+	: be libnetservices.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
+	[ TargetLibstdc++ ] ;
+
+SimpleTest NetworkAddressBracketTest : NetworkAddressBracketTest.cpp
+	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be ;
 
 SubInclude HAIKU_TOP src tests kits net cookie ;
 HaikuSubInclude libnetapi ;

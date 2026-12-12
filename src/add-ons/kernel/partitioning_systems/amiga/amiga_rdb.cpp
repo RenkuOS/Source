@@ -31,6 +31,10 @@
 
 #define AMIGA_PARTITION_MODULE_NAME "partitioning_systems/amiga_rdb/v1"
 
+// The partition list is a linked list stored on disk; never follow more
+// than this many entries, so that a corrupt list cannot loop forever.
+#define MAX_PARTITION_BLOCKS	128
+
 
 template<typename Type> bool
 validate_check_sum(Type *type)
@@ -76,15 +80,25 @@ get_tupel(uint32 id)
 
 static status_t
 get_next_partition(int fd, rigid_disk_block &rdb, uint32 &cookie,
-	partition_block &partition)
+	partition_block &partition, uint32* visited, uint32 &visitedCount)
 {
 	if (cookie == 0) {
 		// first entry
 		cookie = rdb.FirstPartition();
-	} else if (cookie == 0xffffffff) {
+	}
+	if (cookie == 0xffffffff) {
 		// last entry
 		return B_ENTRY_NOT_FOUND;
 	}
+
+	// refuse overly long lists and lists that point back to themselves
+	if (visitedCount >= MAX_PARTITION_BLOCKS)
+		return B_BAD_DATA;
+	for (uint32 i = 0; i < visitedCount; i++) {
+		if (visited[i] == cookie)
+			return B_BAD_DATA;
+	}
+	visited[visitedCount++] = cookie;
 
 	ssize_t bytesRead = read_pos(fd, (off_t)cookie * rdb.BlockSize(),
 		(void *)&partition, sizeof(partition_block));
@@ -116,7 +130,8 @@ search_rdb(int fd, rigid_disk_block **_rdb)
 
 		rigid_disk_block *rdb = (rigid_disk_block *)buffer;
 		if (rdb->ID() == RDB_DISK_ID
-			&& validate_check_sum<rigid_disk_block>(rdb)) {
+			&& validate_check_sum<rigid_disk_block>(rdb)
+			&& rdb->BlockSize() != 0) {
 			// copy the RDB to a new piece of memory
 			rdb = new rigid_disk_block();
 			memcpy(rdb, buffer, sizeof(rigid_disk_block));
@@ -174,24 +189,32 @@ amiga_rdb_scan_partition(int fd, partition_data *partition, void *_cookie)
 
 	partition_block partitionBlock;
 	uint32 index = 0, cookie = 0;
+	uint32 visited[MAX_PARTITION_BLOCKS];
+	uint32 visitedCount = 0;
 	status_t status;
 
-	while ((status = get_next_partition(fd, rdb, cookie, partitionBlock))
-			== B_OK) {
+	while ((status = get_next_partition(fd, rdb, cookie, partitionBlock,
+			visited, visitedCount)) == B_OK) {
 		disk_environment &environment
 			= *(disk_environment *)&partitionBlock.environment[0];
 		TRACE(("amiga_rdb: file system: %s\n",
 			get_tupel(B_BENDIAN_TO_HOST_INT32(environment.dos_type))));
 
-		if (environment.Start() + environment.Size()
-				> (uint64)partition->size) {
+		uint64 start;
+		uint64 size;
+		if (!environment.GetRange(start, size)) {
+			TRACE(("amiga_rdb: child partition has an invalid geometry\n"));
+			continue;
+		}
+		if (partition->size < 0 || start > (uint64)partition->size
+			|| size > (uint64)partition->size - start) {
 			TRACE(("amiga_rdb: child partition exceeds existing space (%lld "
-				"bytes)\n", environment.Size()));
+				"bytes)\n", size));
 			continue;
 		}
 
 		partition_data *child = create_child_partition(partition->id, index++,
-			partition->offset + environment.Start(), environment.Size(), -1);
+			partition->offset + start, size, -1);
 		if (child == NULL) {
 			TRACE(("amiga_rdb: Creating child at index %ld failed\n",
 				index - 1));

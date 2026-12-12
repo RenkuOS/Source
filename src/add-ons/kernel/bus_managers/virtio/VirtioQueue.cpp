@@ -194,9 +194,11 @@ VirtioQueue::VirtioQueue(VirtioDevice* device, uint16 queueNumber,
 
 	DisableInterrupt();
 
-	device->SetupQueue(fQueueNumber, physAddr,
+	status_t status = device->SetupQueue(fQueueNumber, fRingSize, physAddr,
 		physAddr + ((addr_t)fRing.avail - (addr_t)fRing.desc),
 		physAddr + ((addr_t)fRing.used - (addr_t)fRing.desc));
+	if (status != B_OK)
+		fStatus = status;
 }
 
 

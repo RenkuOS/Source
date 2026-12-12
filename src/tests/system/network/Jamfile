@@ -6,6 +6,8 @@ SimpleTest udp_client : udp_client.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_connect : udp_connect.cpp : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_echo : udp_echo.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_server : udp_server.c : $(TARGET_NETWORK_LIBS) ;
+SimpleTest udp_sendto_any_test : udp_sendto_any_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest tcp_server : tcp_server.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest tcp_client : tcp_client.c : $(TARGET_NETWORK_LIBS) ;
@@ -21,6 +23,8 @@ SimpleTest unix_dgram_test : unix_dgram_test.cpp : $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest unix_recv_test : unix_recv_test.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest unix_send_test : unix_send_test.c : $(TARGET_NETWORK_LIBS) ;
+SimpleTest unix_stream_send_test : unix_stream_send_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest unix_stream_rights_test : unix_stream_rights_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
@@ -28,6 +32,9 @@ SimpleTest tcp_connection_test : tcp_connection_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest tcp_reset_send_test : tcp_reset_send_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
+
+SimpleTest tcp_reset_recv_test : tcp_reset_recv_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest test4 : test4.c

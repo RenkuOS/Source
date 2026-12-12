@@ -487,8 +487,8 @@ get_queue_ring_size(void* cookie, uint16 queue)
 
 
 static status_t
-setup_queue(void* cookie, uint16 queue, phys_addr_t phy, phys_addr_t phyAvail,
-	phys_addr_t phyUsed)
+setup_queue(void* cookie, uint16 queue, uint16 ringSize, phys_addr_t phy,
+	phys_addr_t phyAvail, phys_addr_t phyUsed)
 {
 	CALLED();
 	virtio_pci_sim_info* bus = (virtio_pci_sim_info*)cookie;
@@ -498,6 +498,10 @@ setup_queue(void* cookie, uint16 queue, phys_addr_t phy, phys_addr_t phyAvail,
 		volatile uint16* queueSelect = (uint16*)(bus->commonCfgAddr
 			+ offsetof(struct virtio_pci_common_cfg, queue_select));
 		*queueSelect = queue;
+
+		volatile uint16* queueSize = (volatile uint16*)(bus->commonCfgAddr
+			+ offsetof(struct virtio_pci_common_cfg, queue_size));
+		*queueSize = ringSize;
 
 		volatile uint64* queueDesc = (volatile uint64*)(bus->commonCfgAddr
 			+ offsetof(struct virtio_pci_common_cfg, queue_desc));
@@ -517,6 +521,13 @@ setup_queue(void* cookie, uint16 queue, phys_addr_t phy, phys_addr_t phyAvail,
 		bus->notifyOffsets[queue] = *queueNotifyOffset * bus->notifyOffsetMultiplier;
 	} else {
 		legacy_write_16(bus, bus->base_addr + VIRTIO_PCI_QUEUE_SEL, queue);
+		uint16 deviceRingSize = legacy_read_16(bus, bus->base_addr
+			+ VIRTIO_PCI_QUEUE_NUM);
+		if (deviceRingSize != ringSize) {
+			ERROR("legacy queue %u size mismatch: device %u, driver %u\n",
+				queue, deviceRingSize, ringSize);
+			return B_NOT_SUPPORTED;
+		}
 		legacy_write_32(bus, bus->base_addr + VIRTIO_PCI_QUEUE_PFN,
 			(uint32)(phy >> VIRTIO_PCI_QUEUE_ADDR_SHIFT));
 	}

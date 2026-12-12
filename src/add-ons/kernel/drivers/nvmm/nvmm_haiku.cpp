@@ -103,6 +103,9 @@ haiku_save_fpu(void* area, uint64_t xsave_features)
 			asm volatile("fnsave %0" : "=m" (*(char*)area));
 			break;
 
+		case 0:
+			// The CPU has no XSAVE (see haiku_get_xsave_mask()). The guest
+			// still has x87 and SSE, which FXSAVE covers.
 		case IA32_XCR0_X87 | IA32_XCR0_SSE:
 			asm volatile("fxsaveq %0" : "=m" (*(char*)area));
 			break;
@@ -121,6 +124,8 @@ haiku_restore_fpu(const void* area, uint64_t xsave_features)
 			asm volatile("frstor %0" :: "m" (*(const char*)area));
 			break;
 
+		case 0:
+			// no XSAVE, see haiku_save_fpu()
 		case IA32_XCR0_X87 | IA32_XCR0_SSE:
 			asm volatile("fxrstorq %0" :: "m" (*(const char*)area));
 			break;
@@ -226,7 +231,9 @@ os_preempt_disabled()
 extern "C" bool
 os_return_needed()
 {
-	return thread_get_current_thread()->cpu->invoke_scheduler;
+	Thread* thread = thread_get_current_thread();
+	return thread->cpu->invoke_scheduler
+		|| (thread->flags & THREAD_FLAGS_SIGNALS_PENDING) != 0;
 }
 
 
@@ -445,7 +452,14 @@ os_vmspace_destroy(os_vmspace_t *vm)
 		map->Unlock();
 	}
 
-	vm->address_space->Put();
+	// RemoveAndPut() deletes the areas, but Put() deletes only an address
+	// space that it finds in the table of team address spaces, and this one
+	// (ID -1) was never put there. Nobody else holds a reference any more,
+	// so delete it here; that also frees its translation map.
+	VMAddressSpace* addressSpace = vm->address_space;
+	addressSpace->RemoveAndPut();
+	ASSERT(addressSpace->RefCount() == 0);
+	delete addressSpace;
 	os_mem_free(vm, sizeof(os_vmspace_t));
 }
 
@@ -584,13 +598,19 @@ static int
 os_vmobj_map(os_vmmap_t *map, vaddr_t *addr, vsize_t size, os_vmobj_t *vmobj,
 	voff_t offset, bool wired, bool fixed, bool shared __unused, int prot, int maxprot)
 {
-	if (!vmobj->cache->Lock())
-		return B_ERROR;
-
+	// The address space first, then the cache, like the rest of the VM: a
+	// fault (vm_soft_fault()) holds the address space and waits for the
+	// cache, so the other way round a guest or host fault on this cache
+	// deadlocks with us.
 	VMAddressSpace* addressSpace = address_space_for(map);
 	status_t status = addressSpace->WriteLock();
 	if (status != B_OK)
 		return status;
+
+	if (!vmobj->cache->Lock()) {
+		addressSpace->WriteUnlock();
+		return B_ERROR;
+	}
 
 	uint32 wiring = B_LAZY_LOCK;
 	if (!wired && dynamic_cast<VMAnonymousCache*>(vmobj->cache) != NULL)
@@ -616,8 +636,8 @@ os_vmobj_map(os_vmmap_t *map, vaddr_t *addr, vsize_t size, os_vmobj_t *vmobj,
 	if (status == B_OK)
 		vmobj->cache->AcquireRefLocked();
 
-	addressSpace->WriteUnlock();
 	vmobj->cache->Unlock();
+	addressSpace->WriteUnlock();
 
 	return status;
 }
