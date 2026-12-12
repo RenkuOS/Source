@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <binary_compatibility/Interface.h>
+#include <InterfacePrivate.h>
 
 
 namespace BPrivate {
@@ -27,23 +28,49 @@ BControlLook::~BControlLook()
 float
 BControlLook::ComposeSpacing(float spacing)
 {
+	if (spacing > B_USE_DEFAULT_SPACING || spacing < B_USE_BORDER_SPACING)
+		return spacing;
+
+	return compose_spacing(spacing, be_control_look->DefaultItemSpacing());
+}
+
+
+/*!	What a B_USE_*_SPACING constant stands for with the given item spacing,
+	other values are returned as they are. The spacings derived from the item
+	spacing are those at 100% scaled, unrounded as they are after a scale
+	change. The control look's item spacing is that at the current scale;
+	another one is taken as the item spacing at 100% scaled, which is exact
+	at whole scales.
+*/
+float
+compose_spacing(float spacing, float itemSpacing)
+{
+	float scale = 1;
+	float itemSpacingAt100 = itemSpacing;
+	if (be_control_look != NULL && ui_scale() > 0) {
+		const float current = be_control_look->DefaultItemSpacing();
+		itemSpacingAt100 = std::max(1.0f, roundf(current / ui_scale()));
+		scale = itemSpacing == current
+			? ui_scale() : itemSpacing / itemSpacingAt100;
+	}
+
 	switch ((int)spacing) {
 		case B_USE_DEFAULT_SPACING:
 		case B_USE_ITEM_SPACING:
-			return be_control_look->DefaultItemSpacing();
+			return itemSpacing;
 		case B_USE_HALF_ITEM_SPACING:
-			return ceilf(be_control_look->DefaultItemSpacing() * 0.5f);
+			return ceilf(itemSpacingAt100 * 0.5f) * scale;
 		case B_USE_WINDOW_SPACING:
-			return be_control_look->DefaultItemSpacing();
+			return itemSpacing;
 		case B_USE_SMALL_SPACING:
-			return ceilf(be_control_look->DefaultItemSpacing() * 0.7f);
+			return ceilf(itemSpacingAt100 * 0.7f) * scale;
 		case B_USE_CORNER_SPACING:
-			return ceilf(be_control_look->DefaultItemSpacing() * 1.272f);
+			return ceilf(itemSpacingAt100 * 1.272f) * scale;
 		case B_USE_BIG_SPACING:
-			return ceilf(be_control_look->DefaultItemSpacing() * 1.8f);
+			return ceilf(itemSpacingAt100 * 1.8f) * scale;
 
 		case B_USE_BORDER_SPACING:
-			return std::max(1.0f, floorf(be_control_look->DefaultItemSpacing() / 11.0f));
+			return std::max(1.0f, floorf(itemSpacing / 11.0f));
 	}
 
 	return spacing;
@@ -53,11 +80,7 @@ BControlLook::ComposeSpacing(float spacing)
 BSize
 BControlLook::ComposeIconSize(int32 size)
 {
-	float scale = be_plain_font->Size() / 12.0f;
-	if (scale < 1.0f)
-		scale = 1.0f;
-
-	const int32 scaled = (int32)(size * scale);
+	const int32 scaled = (int32)(size * ui_scale());
 	return BSize(scaled - 1, scaled - 1);
 }
 
@@ -123,7 +146,9 @@ BControlLook::GetInsets(frame_type frameType, background_type backgroundType,
 float
 BControlLook::GetScrollBarWidth(orientation orientation)
 {
-	return std::max(ComposeSpacing(B_USE_CORNER_SPACING), 14.0f);
+	// at least the 100% width scaled, which covers a pixel more
+	return std::max(ceilf(ComposeSpacing(B_USE_CORNER_SPACING)),
+		roundf(15.0f * std::max(1.0f, ui_scale())) - 1);
 }
 
 

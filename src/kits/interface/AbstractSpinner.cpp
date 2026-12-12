@@ -1666,9 +1666,17 @@ BAbstractSpinner::_ValidateLayoutData()
 	if ((Flags() & B_SUPPORTS_LAYOUT) == 0)
 		divider = std::max(divider, fDivider);
 
-	float minTextWidth = fTextView->StringWidth("99999");
+	// Measure with the text's font: after a font or scale change the text
+	// view's own view font and line heights can still be the old ones.
+	BFont textFont;
+	fTextView->GetFontAndColor(0, &textFont);
+	float minTextWidth = textFont.StringWidth("99999");
 
-	float textViewHeight = fTextView->LineHeight(0) + kFrameMargin * 2;
+	font_height textFontHeight;
+	textFont.GetHeight(&textFontHeight);
+	// as in BTextView::_RecalculateLineBreaks()
+	float textViewHeight = ceilf(textFontHeight.ascent + textFontHeight.descent)
+		+ 1 + kFrameMargin * 2;
 	float textViewWidth = minTextWidth + textViewHeight * 2;
 
 	fLayoutData->text_view_width = textViewWidth;
