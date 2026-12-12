@@ -53,8 +53,8 @@ Serialize(char** _reply, uint32* _totalSize, const struct addrinfo* ai)
 		return B_NO_MEMORY;
 
 	uint32 addrPos = 0;
-	uint32 namePos = addrsSize;
-	uint32 sockPos = addrsSize + namesSize;
+	uint32 sockPos = addrsSize;
+	uint32 namePos = addrsSize + socksSize;
 
 	struct addrinfo temp;
 
