@@ -8,6 +8,8 @@ SimpleTest advisory_locking_test : advisory_locking_test.cpp ;
 SimpleTest exec_coherency_test : exec_coherency_test.cpp ;
 SimpleTest profiler_detach_test : profiler_detach_test.cpp ;
 SimpleTest scheduler_cpu_count_test : scheduler_cpu_count_test.cpp ;
+SimpleTest scheduler_latency_test : scheduler_latency_test.cpp
+	: [ TargetLibstdc++ ] ;
 SimpleTest thread_affinity_other : thread_affinity_other.cpp ;
 
 if $(TARGET_ARCH) = arm64 {

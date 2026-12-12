@@ -434,6 +434,7 @@ Team::Team(team_id id, bool kernel)
 
 	hash_next = parent = NULL;
 	serial_number = -1;
+	scheduler_child_burst = 0;
 
 	group_id = session_id = -1;
 	group = NULL;
