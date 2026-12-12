@@ -11,6 +11,7 @@
 #include "IconEditorApp.h"
 
 #include <new>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -42,6 +43,28 @@ using std::nothrow;
 static const char* kAppSig = "application/x-vnd.haiku-icon_o_matic";
 
 static const float kWindowOffset = 20;
+
+
+// The last window frame is kept with its size at 100%, and its position on
+// screen.
+static BRect
+size_at_100_percent(BRect frame)
+{
+	const float scaling = ui_scale();
+	frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+	frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+	return frame;
+}
+
+
+static BRect
+size_at_scale(BRect frame)
+{
+	const float scaling = ui_scale();
+	frame.right = roundf(frame.left + (frame.Width() + 1) * scaling - 1);
+	frame.bottom = roundf(frame.top + (frame.Height() + 1) * scaling - 1);
+	return frame;
+}
 
 
 IconEditorApp::IconEditorApp()
@@ -197,7 +220,7 @@ IconEditorApp::MessageReceived(BMessage* message)
 				fLastWindowSettings = settings;
 			BRect frame;
 			if (message->FindRect("window frame", &frame) == B_OK) {
-				fLastWindowFrame = frame;
+				fLastWindowFrame = size_at_100_percent(frame);
 				fLastWindowFrame.OffsetBy(-kWindowOffset, -kWindowOffset);
 			}
 			break;
@@ -291,7 +314,7 @@ MainWindow*
 IconEditorApp::_NewWindow()
 {
 	fLastWindowFrame.OffsetBy(kWindowOffset, kWindowOffset);
-	MainWindow* window = new MainWindow(fLastWindowFrame, this,
+	MainWindow* window = new MainWindow(size_at_scale(fLastWindowFrame), this,
 		&fLastWindowSettings);
 	fWindowCount++;
 
@@ -374,6 +397,7 @@ IconEditorApp::_StoreSettings()
 	BMessage settings('stns');
 
 	settings.AddRect("window frame", fLastWindowFrame);
+	settings.AddBool("window size at 100%", true);
 	settings.AddMessage("window settings", &fLastWindowSettings);
 	settings.AddInt32("export mode", fSavePanel->ExportMode());
 
@@ -390,6 +414,10 @@ IconEditorApp::_RestoreSettings()
 	BRect frame;
 	if (settings.FindRect("window frame", &frame) == B_OK) {
 		fLastWindowFrame = frame;
+		if (!settings.GetBool("window size at 100%")) {
+			// older settings have the size in pixels
+			fLastWindowFrame = size_at_100_percent(fLastWindowFrame);
+		}
 		// Compensate offset for next window...
 		fLastWindowFrame.OffsetBy(-kWindowOffset, -kWindowOffset);
 	}

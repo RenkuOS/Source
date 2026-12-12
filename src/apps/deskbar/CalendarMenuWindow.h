@@ -10,6 +10,7 @@
 #include <Window.h>
 
 
+class BGridLayout;
 class BMessage;
 class BStringView;
 
@@ -30,13 +31,17 @@ public:
 
 private:
 			void				_UpdateDate(const BDate& date);
-			BButton*			_SetupButton(const char* label, uint32 what,
-									float height);
+			void				_Rescale(float ratio);
+			void				_UpdateMinSizes();
 
 private:
 			BStringView*		fYearLabel;
 			BStringView*		fMonthLabel;
 			BCalendarView*		fCalendarView;
+			BGridLayout*		fGridLayout;
+			BPoint				fAnchor;
+			bool				fAnchorRight;
+			bool				fAnchorBottom;
 			bool				fSuppressFirstClose;
 };
 

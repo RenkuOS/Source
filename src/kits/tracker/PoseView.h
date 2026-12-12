@@ -59,6 +59,7 @@ All rights reserved.
 #include <String.h>
 #include <ScrollBar.h>
 #include <View.h>
+#include <map>
 #include <set>
 
 
@@ -201,8 +202,10 @@ public:
 	uint32 SecondarySortType() const;
 	bool ReverseSort() const;
 	void CheckPoseSortOrder(BPose*, int32 index);
-	void CheckPoseVisibility(BRect* = NULL);
-		// make sure pose fits the screen and/or window bounds if needed
+	void CheckPoseVisibility(BRect* = NULL, bool keepSavedLocations = false);
+		// make sure pose fits the screen and/or window bounds if needed;
+		// with keepSavedLocations, the poses moved are saved where they
+		// were, and put back there on the next change of the scale
 
 	// view metrics
 	font_height FontInfo() const;
@@ -226,12 +229,19 @@ public:
 	uint32 UnscaledIconSizeInt() const;
 	uint32 IconSizeInt() const;
 	BSize IconSize() const;
+	float LocationScale() const;
+		// from a pose's kept location to the view's coordinates
+	float IconScale() const;
+		// from saved locations, which are at 100%, to the view's coordinates
 
 	BRect Extent() const;
 	BRect ListModeExtent() const;
 	BRect IconModeExtent() const;
 	void GetLayoutInfo(uint32 viewMode, BPoint* grid,
 		BPoint* offset) const;
+	void GetLayoutInfo(uint32 viewMode, uint32 iconSize, BPoint* grid,
+		BPoint* offset) const;
+		// for icons of iconSize pixels, as scaled
 
 	int32 CountItems() const;
 	void UpdateCount();
@@ -646,7 +656,8 @@ protected:
 	void TryUpdatingBrokenLinks();
 		// ran a little after a volume gets mounted
 
-	void MapToNewIconMode(BPose*, BPoint oldGrid, BPoint oldOffset);
+	void MapToNewIconMode(BPose*, BPoint oldGrid, BPoint oldOffset,
+		float oldLocationScale);
 	void ResetOrigin();
 	void PinPointToValidRange(BPoint&);
 		// used to ensure pose locations make sense after getting them
@@ -756,6 +767,7 @@ private:
 	float fListElemHeight;
 	float fListOffset;
 	float fPlainFontSize;
+	float fColumnGap;
 	float fIconPoseHeight;
 	BPose* fDropTarget;
 	BPose* fAlreadySelectedDropTarget;
@@ -849,6 +861,14 @@ private:
 	bool fIsDrawingSelectionRect : 1;
 	bool fTransparentSelection : 1;
 	bool fWaitingForRefs : 1;
+
+	struct PulledLocation {
+		BPoint original;
+		BPoint pulled;
+			// both as at 100%
+	};
+	std::map<node_ref, PulledLocation> fPulledLocations;
+		// poses brought into view on a change of the scale
 };
 
 
@@ -859,6 +879,7 @@ public:
 
 	// BScrollBar overrides
 	virtual	void ValueChanged(float);
+	virtual	void MessageReceived(BMessage*);
 
 private:
 	BView* fTitleView;
@@ -935,6 +956,32 @@ inline uint32
 BPoseView::IconSizeInt() const
 {
 	return IconSize().IntegerWidth() + 1;
+}
+
+
+inline float
+BPoseView::LocationScale() const
+{
+	// as if at 32 pixel icons in icon mode, at mini icons at 100% in mini
+	// icon mode, so that the locations follow the icon size
+	switch (ViewMode()) {
+		case kIconMode:
+			return IconSizeInt() / 32.0f;
+		case kMiniIconMode:
+			return IconSizeInt() / (float)B_MINI_ICON;
+		default:
+			return 1.0f;
+	}
+}
+
+
+inline float
+BPoseView::IconScale() const
+{
+	if (ViewMode() == kListMode)
+		return 1.0f;
+
+	return (float)IconSizeInt() / UnscaledIconSizeInt();
 }
 
 
@@ -1141,7 +1188,8 @@ BPoseView::CountColumns() const
 inline float
 BPoseView::StartOffset() const
 {
-	return fListOffset + ListIconSize() + kMiniIconSeparator + 1;
+	return fListOffset + ListIconSize()
+		+ roundf((kMiniIconSeparator + 1) * ui_scale());
 }
 
 

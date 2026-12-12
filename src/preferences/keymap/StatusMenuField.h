@@ -46,6 +46,8 @@ public:
 								StatusMenuField(const char*, BMenu*);
 								~StatusMenuField();
 
+	virtual	void				MessageReceived(BMessage* message);
+
 	virtual	void				SetDuplicate(bool on);
 	virtual	void				SetUnmatched(bool on);
 

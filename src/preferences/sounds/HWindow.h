@@ -19,6 +19,8 @@
 #include <Window.h>
 
 
+class BButton;
+class BMenuField;
 class HEventList;
 class HTypeList;
 
@@ -48,6 +50,8 @@ public:
 
 private:
 			void				_InitGUI();
+			void				_SetSizes(BMenuField* menuField,
+									BButton* stopButton);
 			void				_Pulse();
 			void				_SetupMenuField();
 			void				_UpdateZoomLimits();

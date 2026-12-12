@@ -10,7 +10,6 @@
 
 #include "PreviewView.h"
 
-#include <algorithm>
 #include <iostream>
 
 #include <CardLayout.h>
@@ -138,7 +137,7 @@ PreviewView::AddPreview()
 
 	float aspectRatio = 4.0f / 3.0f;
 		// 4:3 monitor
-	float previewWidth = 120.0f * std::max(1.0f, be_plain_font->Size() / 12.0f);
+	float previewWidth = 120.0f * ui_scale();
 	float previewHeight = ceilf(previewWidth / aspectRatio);
 
 	fSaverView->SetExplicitSize(BSize(previewWidth, previewHeight));

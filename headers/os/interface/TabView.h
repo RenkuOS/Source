@@ -210,9 +210,11 @@ private:
 			void				_InitObject(bool layouted, button_width width);
 			void				_InitContainerView(bool layouted);
 			void				_UpdateFontTabHeight();
+			void				_FixTabMinSizes(bool fix);
 			BSize				_TabsMinSize() const;
 			float				_BorderWidth() const;
 			void				_LayoutContainerView(bool layouted);
+			BRect				_ContainerFrame() const;
 
 private:
 			BList*				fTabList;

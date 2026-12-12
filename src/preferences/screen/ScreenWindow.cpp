@@ -239,7 +239,7 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
 	fDeviceInfo->SetAlignment(B_ALIGN_CENTER);
 	groupView->AddChild(fDeviceInfo);
 
-	float scaling = std::max(1.0f, be_plain_font->Size() / 12.0f);
+	float scaling = ui_scale();
 	fMonitorView = new MonitorView(BRect(0.0, 0.0, 80.0 * scaling,
 			80.0 * scaling), "monitor", screen.Frame().IntegerWidth() + 1,
 		screen.Frame().IntegerHeight() + 1);
@@ -267,9 +267,12 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
 	BBox* workspacesBox = new BBox("workspaces box");
 	workspacesBox->SetLabel(B_TRANSLATE("Workspaces"));
 
+	// twice the item spacing at 100%, scaled, as after a scale change
+	const float itemSpacing100
+		= roundf(be_control_look->DefaultItemSpacing() / scaling);
 	BGroupLayout* workspacesLayout = new BGroupLayout(B_VERTICAL);
 	workspacesLayout->SetInsets(B_USE_DEFAULT_SPACING,
-		be_control_look->DefaultItemSpacing() * 2, B_USE_DEFAULT_SPACING,
+		itemSpacing100 * 2 * scaling, B_USE_DEFAULT_SPACING,
 		B_USE_DEFAULT_SPACING);
 	workspacesBox->SetLayout(workspacesLayout);
 
