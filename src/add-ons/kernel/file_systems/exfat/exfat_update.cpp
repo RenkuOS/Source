@@ -40,11 +40,13 @@ enum {
 	kBitmapMax		= 32 * 1024 * 1024
 };
 
+// The block buffer is on the heap: a work lives on the kernel stack, often
+// two or three nested, and an image file as the disk device adds the stack
+// of the file system it is on.
 struct work {
 	exfat_store*	store;
 	exfat_disk*		disk;
 	uint8*			block;
-	uint8			inline_block[4096];
 };
 
 static uint32
@@ -107,10 +109,6 @@ work_open(exfat_store* store, exfat_disk* disk, work* out)
 {
 	out->store = store;
 	out->disk = disk;
-	if (disk->block_size <= sizeof(out->inline_block)) {
-		out->block = out->inline_block;
-		return B_OK;
-	}
 	out->block = (uint8*)malloc(disk->block_size);
 	if (out->block == NULL)
 		return B_NO_MEMORY;
@@ -120,10 +118,19 @@ work_open(exfat_store* store, exfat_disk* disk, work* out)
 static void
 work_close(work* job)
 {
-	if (job->block != job->inline_block)
-		free(job->block);
+	free(job->block);
 	job->block = NULL;
 }
+
+// A batch of up to 256 newly allocated clusters, on the heap to keep it off
+// the kernel stack.
+struct cluster_list {
+	uint32*	clusters;
+
+	cluster_list() : clusters((uint32*)malloc(256 * sizeof(uint32))) {}
+	~cluster_list() { free(clusters); }
+};
+
 
 static uint32
 clusters_for(const exfat_disk* disk, uint64 length)
@@ -1633,7 +1640,10 @@ link_new_clusters(work* job, exfat_node* node, uint32 extra)
 		}
 		if (status != B_ENTRY_NOT_FOUND)
 			return status;
-		uint32 chunk[256];
+		cluster_list chunkList;
+		if (chunkList.clusters == NULL)
+			return B_NO_MEMORY;
+		uint32* chunk = chunkList.clusters;
 		uint32 allocated = 0;
 		uint32 firstCluster = 0;
 		uint32 prevCluster = 0;
@@ -1722,7 +1732,10 @@ link_new_clusters(work* job, exfat_node* node, uint32 extra)
 		}
 		node->flags = kFlagAlloc;
 	}
-	uint32 chunk[256];
+	cluster_list chunkList;
+	if (chunkList.clusters == NULL)
+		return B_NO_MEMORY;
+	uint32* chunk = chunkList.clusters;
 	uint32 allocated = 0;
 	uint32 firstNew = 0;
 	uint32 prevCluster = last;
