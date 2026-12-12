@@ -127,6 +127,36 @@ SmartTabView::AllAttached()
 
 
 void
+SmartTabView::MessageReceived(BMessage* message)
+{
+	BTabView::MessageReceived(message);
+
+	switch (message->what) {
+		case B_FONTS_UPDATED:
+		case B_CONTROL_LOOK_UPDATED:
+		{
+			// BTabView has made room for the tabs again: a single tab has
+			// none.
+			BRect frame = Bounds();
+			if (CountTabs() <= 1) {
+				ContainerView()->MoveTo(frame.LeftTop());
+				ContainerView()->ResizeTo(frame.Width(), frame.Height());
+			}
+
+			BRect buttonRect(frame);
+			buttonRect.left = frame.right
+				- be_control_look->GetScrollBarWidth(B_VERTICAL) + 1;
+			buttonRect.bottom = frame.top + TabHeight() - 1;
+			fFullScreenButton->MoveTo(buttonRect.LeftTop());
+			fFullScreenButton->ResizeTo(buttonRect.Width(),
+				buttonRect.Height());
+			break;
+		}
+	}
+}
+
+
+void
 SmartTabView::Select(int32 index)
 {
 	BTabView::Select(index);

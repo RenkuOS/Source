@@ -100,6 +100,8 @@ public:
 				float				MaxReplicantHeight() const
 										{ return fMaxReplicantHeight; }
 
+				void				ScaleChanged();
+
 				status_t			AddIcon(BMessage*, int32* id,
 										const entry_ref* = NULL);
 
@@ -167,6 +169,8 @@ private:
 				BRect				fRightBottomReplicant;
 				int32				fLastReplicant;
 				float				fMaxReplicantWidth;
+				void				_InitReplicantSize();
+
 				float				fMaxReplicantHeight;
 				float				fMinTrayHeight;
 
