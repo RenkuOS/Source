@@ -438,8 +438,68 @@ status_t
 X86VMTranslationMapEPT::Protect(addr_t start, addr_t end, uint32 attributes,
 	uint32 memoryType)
 {
-	ASSERT_UNREACHABLE();
-	return B_ERROR;
+	start = ROUNDDOWN(start, B_PAGE_SIZE);
+	if (start >= end)
+		return B_OK;
+
+	TRACE("X86VMTranslationMapEPT::Protect(%#" B_PRIxADDR ", %#" B_PRIxADDR
+		", %#" B_PRIx32 ")\n", start, end, attributes);
+
+	// vm_soft_fault() calls this when another vCPU has just mapped the same
+	// page, so the common case changes nothing and must not flush.
+	uint64 newProtectionFlags = EPT_PTE_PRESENT
+		| X86PagingMethodEPT::MemoryTypeToPageTableEntryFlags(memoryType);
+	if ((attributes & B_WRITE_AREA) != 0)
+		newProtectionFlags |= EPT_PTE_WRITABLE;
+	if ((attributes & B_EXECUTE_AREA) != 0)
+		newProtectionFlags |= EPT_PTE_EXECUTABLE;
+
+	const uint64 protectionMask = EPT_PTE_PRESENT | EPT_PTE_WRITABLE
+		| EPT_PTE_EXECUTABLE | EPT_PTE_MEMORY_TYPE_MASK;
+
+	ThreadCPUPinner pinner(thread_get_current_thread());
+
+	do {
+		uint64* pageTable = X86PagingMethodEPT::PageTableForAddress(
+			fPagingStructures->VirtualPMLTop(), start, fIsKernelMap, false,
+			NULL, fPageMapper, fMapCount);
+		if (pageTable == NULL) {
+			// Move on to the next page table.
+			start = ROUNDUP(start + 1, k64BitPageTableRange);
+			continue;
+		}
+
+		for (uint32 index = start / B_PAGE_SIZE % k64BitTableEntryCount;
+				index < k64BitTableEntryCount && start < end;
+				index++, start += B_PAGE_SIZE) {
+			uint64 entry = pageTable[index];
+			if ((entry & EPT_PTE_PRESENT) == 0)
+				continue;
+
+			// Set the new protection atomically, keeping the accessed and
+			// dirty flags.
+			uint64 oldEntry;
+			uint64 newEntry;
+			while (true) {
+				newEntry = (entry & ~protectionMask) | newProtectionFlags;
+				if (newEntry == entry)
+					break;
+				oldEntry = X86PagingMethodEPT::TestAndSetTableEntry(
+					&pageTable[index], newEntry, entry);
+				if (oldEntry == entry)
+					break;
+				entry = oldEntry;
+			}
+
+			if (newEntry != entry) {
+				// A changed entry may still be cached by a CPU running the
+				// guest.
+				InvalidatePage(start);
+			}
+		}
+	} while (start != 0 && start < end);
+
+	return B_OK;
 }
 
 
