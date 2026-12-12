@@ -267,9 +267,12 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
 	BBox* workspacesBox = new BBox("workspaces box");
 	workspacesBox->SetLabel(B_TRANSLATE("Workspaces"));
 
+	// twice the item spacing at 100%, scaled, as after a scale change
+	const float itemSpacing100
+		= roundf(be_control_look->DefaultItemSpacing() / scaling);
 	BGroupLayout* workspacesLayout = new BGroupLayout(B_VERTICAL);
 	workspacesLayout->SetInsets(B_USE_DEFAULT_SPACING,
-		be_control_look->DefaultItemSpacing() * 2, B_USE_DEFAULT_SPACING,
+		itemSpacing100 * 2 * scaling, B_USE_DEFAULT_SPACING,
 		B_USE_DEFAULT_SPACING);
 	workspacesBox->SetLayout(workspacesLayout);
 
