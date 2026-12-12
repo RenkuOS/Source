@@ -41,6 +41,7 @@ enum {
 status_t init_tool_bar_icons();
 void uninit_tool_bar_icons();
 const BBitmap* tool_bar_icon(uint32 which);
+BBitmap* create_tool_bar_icon(uint32 which);
 
 
 #endif // TOOL_BAR_ICONS_H
