@@ -90,16 +90,60 @@ get_device_status(const char* path)
 }
 
 
+struct acpi_enumeration_frame {
+	device_node* node;
+	void* counter;
+	char path[255];
+};
+
+
+static status_t
+push_acpi_enumeration_frame(acpi_enumeration_frame** _frames, size_t& count,
+	size_t& capacity, device_node* node, const char* path)
+{
+	if (count == capacity) {
+		size_t newCapacity = capacity != 0 ? capacity * 2 : 8;
+		acpi_enumeration_frame* newFrames
+			= (acpi_enumeration_frame*)realloc(*_frames,
+				newCapacity * sizeof(acpi_enumeration_frame));
+		if (newFrames == NULL)
+			return B_NO_MEMORY;
+
+		*_frames = newFrames;
+		capacity = newCapacity;
+	}
+
+	acpi_enumeration_frame& frame = (*_frames)[count++];
+	frame.node = node;
+	frame.counter = NULL;
+	strlcpy(frame.path, path, sizeof(frame.path));
+	return B_OK;
+}
+
+
 static status_t
 acpi_enumerate_child_devices(device_node* node, const char* root)
 {
-	char result[255];
-	void* counter = NULL;
+	size_t capacity = 0;
+	size_t count = 0;
+	acpi_enumeration_frame* frames = NULL;
+	status_t enumerationStatus = push_acpi_enumeration_frame(&frames, count,
+		capacity, node, root);
+	if (enumerationStatus != B_OK)
+		return enumerationStatus;
 
-	TRACE(("acpi_enumerate_child_devices: recursing from %s\n", root));
+	TRACE(("acpi_enumerate_child_devices: enumerating from %s\n", root));
 
-	while (get_next_entry(ACPI_TYPE_ANY, root, result,
-			sizeof(result), &counter) == B_OK) {
+	while (count != 0) {
+		acpi_enumeration_frame& current = frames[count - 1];
+		char result[255];
+
+		if (get_next_entry(ACPI_TYPE_ANY, current.path, result,
+				sizeof(result), &current.counter) != B_OK) {
+			count--;
+			continue;
+		}
+
 		uint32 type = get_object_type(result);
 		device_node* deviceNode;
 
@@ -115,8 +159,12 @@ acpi_enumerate_child_devices(device_node* node, const char* root)
 						// No node for an absent device, whose registers may
 						// not be backed. Its children can still be present
 						// if it is functioning (ACPI 6.3.7).
-						if ((status & ACPI_STA_DEVICE_FUNCTIONING) != 0)
-							acpi_enumerate_child_devices(node, result);
+						if ((status & ACPI_STA_DEVICE_FUNCTIONING) != 0) {
+							enumerationStatus = push_acpi_enumeration_frame(&frames,
+								count, capacity, current.node, result);
+							if (enumerationStatus != B_OK)
+								goto out;
+						}
 						break;
 					}
 				}
@@ -208,7 +256,7 @@ acpi_enumerate_child_devices(device_node* node, const char* root)
 					}
 				}
 
-				status_t status = gDeviceManager->register_node(node,
+				status_t status = gDeviceManager->register_node(current.node,
 						ACPI_DEVICE_MODULE_NAME, attrs, NULL, &deviceNode);
 				free(hid);
 				free(uid);
@@ -217,19 +265,26 @@ acpi_enumerate_child_devices(device_node* node, const char* root)
 					free(cidList[i]);
 				if (status != B_OK)
 					break;
-				acpi_enumerate_child_devices(deviceNode, result);
+
+				enumerationStatus = push_acpi_enumeration_frame(&frames, count,
+					capacity, deviceNode, result);
+				if (enumerationStatus != B_OK)
+					goto out;
 				break;
 			}
 			default:
-				acpi_enumerate_child_devices(node, result);
+				enumerationStatus = push_acpi_enumeration_frame(&frames, count,
+					capacity, current.node, result);
+				if (enumerationStatus != B_OK)
+					goto out;
 				break;
 		}
-
 	}
 
-	return B_OK;
+out:
+	free(frames);
+	return enumerationStatus;
 }
-
 
 static status_t
 acpi_module_register_child_devices(void* cookie)
