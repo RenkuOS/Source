@@ -654,6 +654,12 @@ VideoConsumer::HandleEvent(const media_timed_event* event, bigtime_t lateness,
 					memcpy(fStreamBitmap->Bits(), buffer->Data(),
 						min_c((size_t)fStreamBitmap->BitsLength(),
 							buffer->SizeUsed()));
+					// the previous encoder has ended: join it, or each
+					// picture would leave a death entry behind
+					if (fStreamThread >= 0) {
+						status_t status;
+						wait_for_thread(fStreamThread, &status);
+					}
 					fStreamEncoding = true;
 					fStreamThread = spawn_thread(_StreamRun,
 						"CodyCam web stream encoder", B_NORMAL_PRIORITY, this);

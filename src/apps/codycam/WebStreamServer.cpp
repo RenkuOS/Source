@@ -30,6 +30,9 @@
 static const char* kBoundary = "codycamframe";
 static const int32 kMaxClients = 8;
 static const bigtime_t kFrameTimeout = 5000000;
+static const time_t kSendTimeout = 5;
+	// s: a viewer that stops reading is dropped, so Stop() does not wait on
+	// a send() that shutdown() does not wake up
 
 
 static const char* kPage =
@@ -99,6 +102,7 @@ WebStreamServer::WebStreamServer()
 	fFrameSize(0),
 	fFrameSequence(0),
 	fClientCount(0),
+	fFinishedCount(0),
 	fStreamCount(0)
 {
 	pthread_mutex_init(&fLock, NULL);
@@ -181,9 +185,13 @@ WebStreamServer::Stop()
 	for (int32 i = 0; i < fClientCount; i++)
 		shutdown(fClients[i], SHUT_RDWR);
 	pthread_cond_broadcast(&fFrameCondition);
+	// bounded: a client thread waits at most kSendTimeout in send() and
+	// 10 s for its request, and then ends
 	while (fClientCount > 0)
 		pthread_cond_wait(&fClientsCondition, &fLock);
 	pthread_mutex_unlock(&fLock);
+
+	_JoinFinishedClients();
 }
 
 
@@ -228,6 +236,7 @@ WebStreamServer::_Accept()
 {
 	while (!fQuitting) {
 		int fd = accept(fSocket, NULL, NULL);
+		_JoinFinishedClients();
 		if (fd < 0) {
 			if (errno == EINTR)
 				continue;
@@ -257,7 +266,7 @@ WebStreamServer::_Accept()
 		}
 		if (thread < 0) {
 			delete data;
-			_RemoveClient(fd);
+			_RemoveClient(fd, false);
 			continue;
 		}
 		resume_thread(thread);
@@ -270,7 +279,7 @@ WebStreamServer::_ClientThread(void* _data)
 {
 	client_data* data = (client_data*)_data;
 	data->server->_Serve(data->socket);
-	data->server->_RemoveClient(data->socket);
+	data->server->_RemoveClient(data->socket, true);
 	delete data;
 	return B_OK;
 }
@@ -282,6 +291,9 @@ WebStreamServer::_Serve(int socket)
 	// a request that is not complete in 10 s is dropped
 	struct timeval timeout = { 10, 0 };
 	setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+	struct timeval sendTimeout = { kSendTimeout, 0 };
+	setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout,
+		sizeof(sendTimeout));
 
 	char request[2048];
 	size_t length = 0;
@@ -439,7 +451,7 @@ WebStreamServer::_SendFrame(int socket, const char* header)
 
 
 void
-WebStreamServer::_RemoveClient(int socket)
+WebStreamServer::_RemoveClient(int socket, bool clientThread)
 {
 	// closed only once Stop() can no longer find it
 	pthread_mutex_lock(&fLock);
@@ -450,6 +462,30 @@ WebStreamServer::_RemoveClient(int socket)
 		}
 	}
 	close(socket);
+	// the thread is joined by the next accept or by Stop(): at most
+	// kMaxClients end between two of them
+	if (clientThread && fFinishedCount < (int32)B_COUNT_OF(fFinishedThreads))
+		fFinishedThreads[fFinishedCount++] = find_thread(NULL);
 	pthread_cond_broadcast(&fClientsCondition);
 	pthread_mutex_unlock(&fLock);
+}
+
+
+/*!	Joins the client threads that ended, so that they leave no death entry
+	behind.
+*/
+void
+WebStreamServer::_JoinFinishedClients()
+{
+	thread_id threads[B_COUNT_OF(fFinishedThreads)];
+	pthread_mutex_lock(&fLock);
+	int32 count = fFinishedCount;
+	memcpy(threads, fFinishedThreads, count * sizeof(thread_id));
+	fFinishedCount = 0;
+	pthread_mutex_unlock(&fLock);
+
+	for (int32 i = 0; i < count; i++) {
+		status_t status;
+		wait_for_thread(threads[i], &status);
+	}
 }
