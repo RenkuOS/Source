@@ -23,6 +23,7 @@
 #include <notification/Notifications.h>
 
 #include "NotificationsConstants.h"
+#include "NotificationsView.h"
 #include "PrefletView.h"
 
 
@@ -143,6 +144,16 @@ PrefletWin::MessageReceived(BMessage* msg)
 		case kShowButtons: {
 			bool show = msg->GetBool(kShowButtonsKey, true);
 			fButtonsLayout->SetVisible(show);
+			break;
+		}
+		case B_FONTS_UPDATED:
+		{
+			// the views have their new fonts: size them as a new window would
+			NotificationsView* apps
+				= dynamic_cast<NotificationsView*>(FindView("apps"));
+			if (apps != NULL)
+				apps->SetButtonSizes();
+			BWindow::MessageReceived(msg);
 			break;
 		}
 		default:
