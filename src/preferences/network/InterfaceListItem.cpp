@@ -159,6 +159,21 @@ InterfaceListItem::Update(BView* owner, const BFont* font)
 	fFirstLineOffset = 2 + ceilf(height.ascent + height.leading / 2);
 	fLineOffset = lineHeight;
 
+	const float scale = ui_scale();
+	if (scale != 1.0f) {
+		// as at 100%, scaled
+		BFont font100(*font);
+		font100.SetSize(font->Size() / scale);
+		font100.GetHeight(&height);
+		const float lineHeight100 = ceilf(height.ascent)
+			+ ceilf(height.descent) + ceilf(height.leading);
+		fFirstLineOffset = roundf((2 + ceilf(height.ascent
+			+ height.leading / 2)) * scale);
+		fLineOffset = roundf(lineHeight100 * scale);
+		lineHeight = std::max(lineHeight, (roundf((2 * lineHeight100 + 4)
+			* scale) - 4) / 2);
+	}
+
 	_UpdateState();
 
 	SetWidth(fIcon->Bounds().Width() + 36 * ui_scale()
