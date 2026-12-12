@@ -70,6 +70,7 @@ All rights reserved.
 #include "SettingsViews.h"
 #include "Utilities.h"
 #include "ViewState.h"
+#include "WidthBuffer.h"
 
 
 #undef B_TRANSLATION_CONTEXT
@@ -484,13 +485,24 @@ WidgetAttributeText::FitWrappedName(BString* result, const char* name, const BPo
 	if (width <= 0.0f)
 		return false;
 
+	// Text at a larger scale is a little wider than in proportion: what fits
+	// is measured as at 100%, so that a name breaks and is shortened as there.
+	const float scale = ui_scale();
+	BFont font(be_plain_font);
+	font.SetSize(font.Size() / scale);
+	const float unscaledWidth = width / scale;
+	auto unscaledStringWidth = [&](const char* text, int32 length) {
+		return BPrivate::gWidthBuffer->StringWidth(text, 0, length, &font);
+	};
+
 	BString rest(name);
 	rest.ReplaceAll('\n', ' ');
 	rest.ReplaceAll('\r', ' ');
 
 	BString lines;
 	float widest = 0.0f;
-	while (fLines < kMaxLabelLines && view->StringWidth(rest.String()) > width) {
+	while (fLines < kMaxLabelLines
+		&& unscaledStringWidth(rest.String(), rest.Length()) > unscaledWidth) {
 		// as many whole characters as fit (at least one)
 		const char* text = rest.String();
 		const int32 length = rest.Length();
@@ -499,7 +511,7 @@ WidgetAttributeText::FitWrappedName(BString* result, const char* name, const BPo
 			int32 next = fit + 1;
 			while (next < length && (text[next] & 0xc0) == 0x80)
 				next++;
-			if (fit > 0 && view->StringWidth(text, next) > width)
+			if (fit > 0 && unscaledStringWidth(text, next) > unscaledWidth)
 				break;
 			fit = next;
 		}
@@ -539,14 +551,21 @@ WidgetAttributeText::FitWrappedName(BString* result, const char* name, const BPo
 
 	// what is left goes on the last line, shortened in the middle so that its
 	// end (the extension) still shows
-	BString last;
-	const float lastWidth = TruncString(&last, rest.String(), rest.Length(),
-		view, width, B_TRUNCATE_MIDDLE);
-	widest = std::max(widest, lastWidth);
+	BString last(rest);
+	if (unscaledStringWidth(rest.String(), rest.Length()) > unscaledWidth) {
+		const char* source[1] = { rest.String() };
+		char* results[1] = { last.LockBuffer(rest.Length() + 3) };
+		font.GetTruncatedStrings(source, 1, B_TRUNCATE_MIDDLE, unscaledWidth,
+			results);
+		last.UnlockBuffer();
+	}
+	widest = std::max(widest, view->StringWidth(last.String(), last.Length()));
 	lines << last;
 
 	*result = lines;
-	fTruncatedWidth = ceilf(widest);
+	fTruncatedWidth = ceilf(widest - 0.01f);
+		// (a width summed from the characters' widths can come out a hair
+		// over a whole pixel, and not the same in every window)
 	return true;
 }
 

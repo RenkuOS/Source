@@ -78,6 +78,7 @@ public:
 
 			void				SetDisabledString(const char* string);
 			void				SetSymbolScale(float scale);
+			void				FontsUpdated();
 
 private:
 			void				_TogglePlaying();

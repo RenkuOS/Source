@@ -18,6 +18,9 @@
 #include <String.h>
 #include <StringView.h>
 
+#include <algorithm>
+#include <math.h>
+
 
 using BPrivate::BCalendarView;
 
@@ -84,6 +87,9 @@ CalendarMenuWindow::CalendarMenuWindow(BPoint where)
 	fYearLabel(NULL),
 	fMonthLabel(NULL),
 	fCalendarView(NULL),
+	fGridLayout(NULL),
+	fAnchorRight(false),
+	fAnchorBottom(false),
 	fSuppressFirstClose(true)
 {
 	SetFeel(B_FLOATING_ALL_WINDOW_FEEL);
@@ -100,25 +106,26 @@ CalendarMenuWindow::CalendarMenuWindow(BPoint where)
 	BGroupLayout* layout = new BGroupLayout(B_HORIZONTAL);
 	SetLayout(layout);
 
-	float width, height;
-	fMonthLabel->GetPreferredSize(&width, &height);
+	// the insets and spacing grow with the scale, the layouts take changes
+	// of it themselves
+	const float spacing = 5.0f * ui_scale();
 
-	BGridLayout* gridLayout = BGridLayoutBuilder(5.0)
-		.Add(_SetupButton("-", kMonthDownMessage, height), 0, 0)
+	fGridLayout = BGridLayoutBuilder(spacing)
+		.Add(new FlatButton("-", kMonthDownMessage), 0, 0)
 		.Add(fMonthLabel, 1, 0)
-		.Add(_SetupButton("+", kMonthUpMessage, height), 2, 0)
+		.Add(new FlatButton("+", kMonthUpMessage), 2, 0)
 		.Add(BSpaceLayoutItem::CreateGlue(), 3, 0)
-		.Add(_SetupButton("-", kYearDownMessage, height), 4, 0)
+		.Add(new FlatButton("-", kYearDownMessage), 4, 0)
 		.Add(fYearLabel, 5, 0)
-		.Add(_SetupButton("+", kYearUpMessage, height), 6, 0)
-		.SetInsets(5.0, 0.0, 5.0, 0.0);
-	gridLayout->SetMinColumnWidth(1, be_plain_font->StringWidth("September"));
+		.Add(new FlatButton("+", kYearUpMessage), 6, 0)
+		.SetInsets(spacing, 0.0, spacing, 0.0);
+	_UpdateMinSizes();
 
-	BGroupView* groupView = new BGroupView(B_VERTICAL, 10.0);
-	BView* view = BGroupLayoutBuilder(B_VERTICAL, 5.0)
-		.Add(gridLayout->View())
+	BGroupView* groupView = new BGroupView(B_VERTICAL, 2 * spacing);
+	BView* view = BGroupLayoutBuilder(B_VERTICAL, spacing)
+		.Add(fGridLayout->View())
 		.Add(fCalendarView)
-		.SetInsets(5.0, 5.0, 5.0, 5.0)
+		.SetInsets(spacing, spacing, spacing, spacing)
 		.TopView();
 	groupView->AddChild(view);
 	AddChild(groupView);
@@ -148,14 +155,16 @@ CalendarMenuWindow::Show()
 	BPoint where = Frame().LeftTop();
 	BSize size = GetLayout()->PreferredSize();
 
-	if (rightTop.Contains(where)) {
+	fAnchorRight = rightTop.Contains(where) || rightBottom.Contains(where);
+	fAnchorBottom = leftBottom.Contains(where) || rightBottom.Contains(where);
+	if (fAnchorRight)
 		where.x -= size.width;
-	} else if (leftBottom.Contains(where)) {
-		where.y -= (size.height + 4.0);
-	} else if (rightBottom.Contains(where)) {
-		where.x -= size.width;
-		where.y -= (size.height + 4.0);
-	}
+	if (fAnchorBottom)
+		where.y -= (size.height + 4.0 * ui_scale());
+
+	// the corner next to the clock
+	fAnchor.x = fAnchorRight ? where.x + size.width : where.x;
+	fAnchor.y = fAnchorBottom ? where.y + size.height : where.y;
 
 	MoveTo(where);
 	fCalendarView->MakeFocus(true);
@@ -218,10 +227,72 @@ CalendarMenuWindow::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case B_FONTS_UPDATED:
+		{
+			float ratio;
+			if (message->FindFloat("be:ui scale ratio", &ratio) == B_OK)
+				_Rescale(ratio);
+			BWindow::MessageReceived(message);
+			break;
+		}
+
 		default:
 			BWindow::MessageReceived(message);
 			break;
 	}
+}
+
+
+/*!	The window has a border only, so it isn't resized with the scale like
+	titled windows are. It takes its new preferred size and keeps its place
+	next to the clock: the distance of its corner there from the screen edges
+	changes with the scale, as the Deskbar's does.
+*/
+void
+CalendarMenuWindow::_Rescale(float ratio)
+{
+	_UpdateMinSizes();
+	UpdateSizeLimits();
+
+	BRect screen = BScreen(this).Frame();
+	fAnchor.x = fAnchorRight
+		? screen.right - (screen.right - fAnchor.x) * ratio
+		: screen.left + (fAnchor.x - screen.left) * ratio;
+	fAnchor.y = fAnchorBottom
+		? screen.bottom - (screen.bottom - fAnchor.y) * ratio
+		: screen.top + (fAnchor.y - screen.top) * ratio;
+
+	BSize size = GetLayout()->PreferredSize();
+	ResizeTo(size.width, size.height);
+
+	BPoint where = fAnchor;
+	if (fAnchorRight)
+		where.x -= size.width;
+	if (fAnchorBottom)
+		where.y -= size.height;
+
+	where.x = std::max(screen.left,
+		std::min(where.x, screen.right - size.width));
+	where.y = std::max(screen.top,
+		std::min(where.y, screen.bottom - size.height));
+	MoveTo(roundf(where.x), roundf(where.y));
+}
+
+
+void
+CalendarMenuWindow::_UpdateMinSizes()
+{
+	float width, height;
+	fMonthLabel->GetPreferredSize(&width, &height);
+
+	for (int32 i = 0; i < fGridLayout->CountItems(); i++) {
+		FlatButton* button = dynamic_cast<FlatButton*>(
+			fGridLayout->BLayout::ItemAt(i)->View());
+		if (button != NULL)
+			button->SetExplicitMinSize(BSize(height, height));
+	}
+
+	fGridLayout->SetMinColumnWidth(1, be_plain_font->StringWidth("September"));
 }
 
 
@@ -238,14 +309,4 @@ CalendarMenuWindow::_UpdateDate(const BDate& date)
 	fYearLabel->SetText(text.String());
 
 	fMonthLabel->SetText(date.LongMonthName(date.Month()).String());
-}
-
-
-BButton*
-CalendarMenuWindow::_SetupButton(const char* label, uint32 what, float height)
-{
-	FlatButton* button = new FlatButton(label, what);
-	button->SetExplicitMinSize(BSize(height, height));
-
-	return button;
 }

@@ -170,7 +170,8 @@ TAnalogClock::DoLayout()
 	// (important when drawing with B_SUBPIXEL_PRECISE)
 	fCenterX = floorf((bounds.left + bounds.right) / 2 + 0.5) + 0.5;
 	fCenterY = floorf((bounds.top + bounds.bottom) / 2 + 0.5) + 0.5;
-	fRadius = floorf((MIN(bounds.Width(), bounds.Height()) / 2.0)) - 5.5;
+	fRadius = floorf((MIN(bounds.Width(), bounds.Height()) / 2.0)
+		- 5 * ui_scale()) - 0.5;
 }
 
 
@@ -185,7 +186,7 @@ TAnalogClock::MaxSize()
 BSize
 TAnalogClock::MinSize()
 {
-	return BSize(64.f, 64.f);
+	return BSize(64.f * ui_scale(), 64.f * ui_scale());
 }
 
 
@@ -251,6 +252,7 @@ TAnalogClock::DrawClock()
 		return;
 
 	BRect bounds = Bounds();
+	float scale = ui_scale();
 
 	// clear background
 	SetHighColor(ViewColor());
@@ -260,7 +262,7 @@ TAnalogClock::DrawClock()
 
 	SetLowUIColor(B_DOCUMENT_BACKGROUND_COLOR);
 	SetHighUIColor(B_DOCUMENT_TEXT_COLOR);
-	SetPenSize(2.0);
+	SetPenSize(2.0 * scale);
 
 	bool isLight = LowColor().IsLight();
 
@@ -268,7 +270,7 @@ TAnalogClock::DrawClock()
 		SetHighUIColor(B_DOCUMENT_BACKGROUND_COLOR, B_DARKEN_1_TINT);
 	else
 		SetHighUIColor(B_DOCUMENT_BACKGROUND_COLOR, 0.853);
-	StrokeEllipse(bounds.OffsetByCopy(-1, -1));
+	StrokeEllipse(bounds.OffsetByCopy(-scale, -scale));
 
 	if (isLight)
 		SetHighUIColor(B_DOCUMENT_BACKGROUND_COLOR, B_LIGHTEN_2_TINT);
@@ -280,7 +282,7 @@ TAnalogClock::DrawClock()
 		SetHighUIColor(B_DOCUMENT_BACKGROUND_COLOR, B_DARKEN_3_TINT);
 	else
 		SetHighUIColor(B_DOCUMENT_BACKGROUND_COLOR, 0.593);
-	StrokeEllipse(bounds.OffsetByCopy(1, 1));
+	StrokeEllipse(bounds.OffsetByCopy(scale, scale));
 
 	FillEllipse(bounds, B_SOLID_LOW);
 
@@ -290,7 +292,7 @@ TAnalogClock::DrawClock()
 		SetHighUIColor(B_DOCUMENT_BACKGROUND_COLOR, 0.705);
 
 	// minutes
-	SetPenSize(1.0);
+	SetPenSize(1.0 * scale);
 	SetLineMode(B_BUTT_CAP, B_MITER_JOIN);
 	for (int32 minute = 1; minute < 60; minute++) {
 		if (minute % 5 == 0)
@@ -310,7 +312,7 @@ TAnalogClock::DrawClock()
 	rgb_color handsColor = HighColor();
 
 	// hours
-	SetPenSize(2.0);
+	SetPenSize(2.0 * scale);
 	SetLineMode(B_ROUND_CAP, B_MITER_JOIN);
 	for (int32 hour = 0; hour < 12; hour++) {
 		float x1 = fCenterX + sinf(hour * M_PI / 6.0) * fRadius;
@@ -335,8 +337,8 @@ TAnalogClock::DrawClock()
 	rgb_color secondsColor = make_color(255, 0, 0, 255);
 	rgb_color shadowColor = tint_color(LowColor(), (B_DARKEN_1_TINT + B_DARKEN_2_TINT) / 2);
 
-	_DrawHands(fCenterX + 1.5, fCenterY + 1.5, fRadius, shadowColor, shadowColor, shadowColor,
-		shadowColor);
+	_DrawHands(fCenterX + 1.5 * scale, fCenterY + 1.5 * scale, fRadius,
+		shadowColor, shadowColor, shadowColor, shadowColor);
 	_DrawHands(fCenterX, fCenterY, fRadius, hourColor, minuteColor, secondsColor, handsColor);
 
 	Sync();
@@ -451,10 +453,11 @@ TAnalogClock::_DrawHands(float x, float y, float radius,
 {
 	float offsetX;
 	float offsetY;
+	float scale = ui_scale();
 
 	// calc, draw hour hand
 	SetHighColor(hourColor);
-	SetPenSize(4.0);
+	SetPenSize(4.0 * scale);
 	float hours = fHours + float(fMinutes) / 60.0;
 	offsetX = (radius * 0.7) * sinf((hours * M_PI) / 6.0);
 	offsetY = (radius * 0.7) * cosf((hours * M_PI) / 6.0);
@@ -462,7 +465,7 @@ TAnalogClock::_DrawHands(float x, float y, float radius,
 
 	// calc, draw minute hand
 	SetHighColor(minuteColor);
-	SetPenSize(3.0);
+	SetPenSize(3.0 * scale);
 	float minutes = fMinutes + float(fSeconds) / 60.0;
 	offsetX = (radius * 0.9) * sinf((minutes * M_PI) / 30.0);
 	offsetY = (radius * 0.9) * cosf((minutes * M_PI) / 30.0);
@@ -471,7 +474,7 @@ TAnalogClock::_DrawHands(float x, float y, float radius,
 	if (fDrawSecondHand) {
 		// calc, draw second hand
 		SetHighColor(secondsColor);
-		SetPenSize(1.0);
+		SetPenSize(1.0 * scale);
 		offsetX = (radius * 0.95) * sinf((fSeconds * M_PI) / 30.0);
 		offsetY = (radius * 0.95) * cosf((fSeconds * M_PI) / 30.0);
 		StrokeLine(BPoint(x, y), BPoint(x + offsetX, y - offsetY));

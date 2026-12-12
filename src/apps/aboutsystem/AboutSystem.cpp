@@ -98,6 +98,7 @@ static const float kSysInfoMinHeight = 232.0f;
 static const float kDraggerMargin = 6.0f;
 
 static const int32 kMsgScrollCreditsView = 'mviv';
+static const int32 kMsgUpdateSizes = 'upsz';
 
 static int ignored_pages(system_info*);
 static int max_pages(system_info*);
@@ -183,6 +184,7 @@ public:
 							AboutWindow();
 
 	virtual	bool			QuitRequested();
+	virtual	void			MessageReceived(BMessage* message);
 
 			AboutView*		fAboutView;
 };
@@ -318,6 +320,7 @@ public:
 	virtual void			MessageReceived(BMessage* message);
 	virtual void			MouseDown(BPoint where);
 
+			void			FontsUpdated();
 			void			AddCopyrightEntry(const char* name,
 								const char* text,
 								const StringVector& licenses,
@@ -331,6 +334,7 @@ private:
 	typedef std::map<std::string, PackageCredit*> PackageCreditMap;
 
 			void			_CreateScrollRunner();
+			void			_UpdateSizes();
 			LogoView*		_CreateLogoView();
 			SysInfoView*	_CreateSysInfoView();
 			CropView*		_CreateCreditsView();
@@ -362,6 +366,7 @@ private:
 			rgb_color		fHaikuYellowColor;
 			rgb_color		fBeOSRedColor;
 			rgb_color		fBeOSBlueColor;
+			float			fUIScale;
 };
 
 
@@ -426,6 +431,27 @@ AboutWindow::QuitRequested()
 }
 
 
+void
+AboutWindow::MessageReceived(BMessage* message)
+{
+	if (message->what == B_FONTS_UPDATED) {
+		// The window gets this after all its views have their new fonts.
+		// One that shrinks has done so already and is laid out next: the
+		// sizes have to be the new ones by then, or it stays as large as
+		// they were. One that grows does so after this, then the sizes
+		// follow as well.
+		float ratio;
+		if (message->FindFloat("be:ui scale ratio", &ratio) == B_OK
+			&& ratio < 1)
+			fAboutView->FontsUpdated();
+		else
+			PostMessage(kMsgUpdateSizes, fAboutView);
+	}
+
+	BWindow::MessageReceived(message);
+}
+
+
 #undef B_TRANSLATION_CONTEXT
 #define B_TRANSLATION_CONTEXT "AboutView"
 
@@ -435,7 +461,7 @@ AboutWindow::QuitRequested()
 
 LogoView::LogoView()
 	:
-	BView("logo", B_WILL_DRAW)
+	BView("logo", B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE)
 {
 	SetDrawingMode(B_OP_OVER);
 
@@ -468,7 +494,8 @@ LogoView::MinSize()
 	if (fLogo == NULL)
 		return BSize(0, 0);
 
-	return BSize(fLogo->Bounds().Width(), fLogo->Bounds().Height());
+	return BSize(roundf(fLogo->Bounds().Width() * ui_scale()),
+		roundf(fLogo->Bounds().Height() * ui_scale()));
 }
 
 
@@ -478,7 +505,8 @@ LogoView::MaxSize()
 	if (fLogo == NULL)
 		return BSize(0, 0);
 
-	return BSize(B_SIZE_UNLIMITED, fLogo->Bounds().Height());
+	return BSize(B_SIZE_UNLIMITED,
+		roundf(fLogo->Bounds().Height() * ui_scale()));
 }
 
 
@@ -492,7 +520,14 @@ LogoView::Draw(BRect updateRect)
 	SetLowColor(ui_color(B_DOCUMENT_BACKGROUND_COLOR));
 	FillRect(bounds, B_SOLID_LOW);
 
-	DrawBitmap(fLogo, BPoint((bounds.Width() - fLogo->Bounds().Width()) / 2, 0));
+	BSize size = MinSize();
+	BRect logo(0, 0, size.width, size.height);
+	logo.OffsetTo(roundf((bounds.Width() - size.width) / 2), 0);
+	// blended: scaled, its edges are partly transparent
+	SetDrawingMode(B_OP_ALPHA);
+	SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+	DrawBitmap(fLogo, fLogo->Bounds(), logo, B_FILTER_BITMAP_BILINEAR);
+	SetDrawingMode(B_OP_OVER);
 }
 
 
@@ -768,6 +803,11 @@ SysInfoView::CacheInitialSize()
 	SetExplicitMinSize(BSize(fCachedMinWidth, B_SIZE_UNSET));
 	SetExplicitMaxSize(BSize(fCachedMinWidth, fCachedMinHeight));
 	fUptimeView->SetExplicitMaxSize(BSize(fCachedMinWidth - insets, uptimeHeight));
+
+	// The dragger is a layout item too: its size would otherwise be whatever
+	// it was given first, too small for the handle once the scale grows.
+	float draggerSize = ceilf(8 * ui_scale()) - 1;
+	fDragger->SetExplicitSize(BSize(draggerSize, draggerSize));
 }
 
 
@@ -967,6 +1007,7 @@ SysInfoView::_CreateDragger()
 	popUp->AddItem(new BMenuItem(B_TRANSLATE("Remove replicant"),
 		new BMessage(kDeleteReplicant)));
 	fDragger->SetPopUp(popUp);
+	fDragger->SetExplicitAlignment(BAlignment(B_ALIGN_RIGHT, B_ALIGN_BOTTOM));
 	AddChild(fDragger, ChildAt(0));
 }
 
@@ -1257,7 +1298,8 @@ AboutView::AboutView()
 	fLastActionTime(system_time()),
 	fScrollRunner(NULL),
 	fCachedMinWidth(kSysInfoMinWidth),
-	fCachedMinHeight(kSysInfoMinHeight)
+	fCachedMinHeight(kSysInfoMinHeight),
+	fUIScale(ui_scale())
 {
 	SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 
@@ -1302,6 +1344,16 @@ AboutView::AttachedToWindow()
 {
 	BView::AttachedToWindow();
 
+	_UpdateSizes();
+
+	SetEventMask(B_POINTER_EVENTS);
+	DoLayout();
+}
+
+
+void
+AboutView::_UpdateSizes()
+{
 	fSysInfoView->CacheInitialSize();
 
 	float insets = be_control_look->DefaultLabelSpacing() * 2;
@@ -1310,16 +1362,26 @@ AboutView::AttachedToWindow()
 	fCachedMinWidth = std::max(infoWidth + creditsWidth,
 		fCachedMinWidth);
 		// set once
-	float logoViewHeight = fLogoView->Bounds().Height();
+	float logoViewHeight = fLogoView->MinSize().Height();
 	float sysInfoViewHeight = fSysInfoView->MinHeight() + insets;
 	fCachedMinHeight = std::max(logoViewHeight + sysInfoViewHeight,
 		fCachedMinHeight);
 		// updated when height changes in pulse
 	fCreditsView->SetExplicitMinSize(BSize(creditsWidth, fCachedMinHeight));
 		// set credits min height to logo height + sys-info height
+}
 
-	SetEventMask(B_POINTER_EVENTS);
-	DoLayout();
+
+/*!	Sizes the views again for new fonts. Called by the window once all views
+	have them: the sizes the window is laid out with have to be the new ones
+	already, or a window that shrinks stays as large as they were.
+*/
+void
+AboutView::FontsUpdated()
+{
+	fCachedMinWidth = kSysInfoMinWidth;
+	fCachedMinHeight = kSysInfoMinHeight;
+	_UpdateSizes();
 }
 
 
@@ -1343,7 +1405,7 @@ AboutView::Pulse()
 {
 	// sys-info handles height because it may be a replicant
 	float insets = be_control_look->DefaultLabelSpacing() * 2;
-	float logoViewHeight = fLogoView->Bounds().Height();
+	float logoViewHeight = fLogoView->MinSize().Height();
 	float sysInfoViewHeight = fSysInfoView->MinHeight() + insets;
 	float newHeight = logoViewHeight + sysInfoViewHeight;
 	if (newHeight != fCachedMinHeight) {
@@ -1400,6 +1462,33 @@ AboutView::MessageReceived(BMessage* message)
 				fBeOSRedColor = newRedColor;
 				fBeOSBlueColor = newBlueColor;
 			}
+			break;
+
+		case B_FONTS_UPDATED:
+		{
+			// The credits' sizes come from the system fonts when they were
+			// written: follow the scale.
+			float factor = ui_scale() / fUIScale;
+			if (factor != 1.0f) {
+				fUIScale = ui_scale();
+
+				text_run_array* runArray
+					= fCreditsView->RunArray(0, INT32_MAX);
+				for (int32 i = 0; i < runArray->count; i++) {
+					runArray->runs[i].font.SetSize(
+						runArray->runs[i].font.Size() * factor);
+				}
+				fCreditsView->SetRunArray(0, INT32_MAX, runArray);
+				fCreditsView->FreeRunArray(runArray);
+			}
+
+			// The sizes follow in FontsUpdated(), once the child views have
+			// their new fonts.
+			break;
+		}
+
+		case kMsgUpdateSizes:
+			FontsUpdated();
 			break;
 
 		case kMsgScrollCreditsView:

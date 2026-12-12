@@ -146,13 +146,15 @@ private:
 			void				_GetYearMonthForSelection(
 									const Selection& selection, int32* year,
 									int32* month) const;
-			void				_GetPreferredSize(float* width, float* height);
+			void				_GetPreferredSize(float* width, float* height,
+									const BString* dayNames = NULL);
 
 			void				_SetupDayNames();
 			void				_SetupDayNumbers();
 			void				_SetupWeekNumbers();
 
-			void				_PopulateDayNames(BDateFormatStyle style);
+			void				_PopulateDayNames(BDateFormatStyle style,
+									BString* dayNames = NULL);
 
 			void				_DrawDays();
 			void				_DrawFocusRect();

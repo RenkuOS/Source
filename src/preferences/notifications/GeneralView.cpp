@@ -76,10 +76,9 @@ GeneralView::GeneralView(SettingsHost* host)
 	BBox* box = new BBox("box");
 	box->SetLabel(fNotificationBox);
 
-	// Window width
-	float ratio = be_plain_font->Size() / 12.f;
-	int32 minWidth = int32(kMinimumWidth / kWidthStep * ratio);
-	int32 maxWidth = int32(kMaximumWidth / kWidthStep * ratio);
+	// Window width, at 100%
+	int32 minWidth = int32(kMinimumWidth / kWidthStep);
+	int32 maxWidth = int32(kMaximumWidth / kWidthStep);
 	fWidthSlider = new BSlider("width", B_TRANSLATE("Window width"),
 		new BMessage(kWidthChanged), minWidth, maxWidth, B_HORIZONTAL);
 	fWidthSlider->SetHashMarks(B_HASH_MARKS_BOTTOM);

@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
+
 #include <ControlLook.h>
 #include <Layout.h>
 #include <LayoutUtils.h>
@@ -24,6 +26,16 @@
 #include <Region.h>
 
 #include <binary_compatibility/Interface.h>
+
+
+/*!	Scales \a pixels, a number of pixels at 100%, so that a box is exactly
+	twice as large at 200%.
+*/
+static float
+scale_pixels(float pixels)
+{
+	return std::max(pixels, roundf(pixels * ui_scale()));
+}
 
 
 struct BBox::LayoutData {
@@ -265,7 +277,8 @@ BBox::Draw(BRect updateRect)
 		float yOffset = roundf(lineHeight / 6.0f);
 
 		SetHighColor(ui_color(B_PANEL_TEXT_COLOR));
-		DrawString(fLabel, BPoint(10.0f, fontHeight.ascent - yOffset));
+		DrawString(fLabel, BPoint(scale_pixels(10.0f),
+			fontHeight.ascent - yOffset));
 	}
 
 	PopState();
@@ -771,13 +784,26 @@ BBox::_ValidateLayoutData()
 		// the frame and the text on either side
 		font_height fontHeight;
 		GetFontHeight(&fontHeight);
-		fLayoutData->label_box.Set(6.0f, 0, 14.0f + StringWidth(fLabel),
+		fLayoutData->label_box.Set(scale_pixels(6.0f), 0,
+			scale_pixels(14.0f) + StringWidth(fLabel),
 			ceilf(fontHeight.ascent));
 		labelHeight = ceilf(fontHeight.ascent + fontHeight.descent) + 1;
+
+		const float scale = ui_scale();
+		if (scale != 1.0f) {
+			// at least the height at 100%, scaled
+			BFont font;
+			GetFont(&font);
+			font.SetSize(font.Size() / scale);
+			font.GetHeight(&fontHeight);
+			labelHeight = std::max(labelHeight, scale_pixels(
+				ceilf(fontHeight.ascent + fontHeight.descent) + 1));
+		}
 	} else if (fLabelView) {
 		// the label view is placed at (0, 10) at its preferred size
 		BSize size = fLabelView->PreferredSize();
-		fLayoutData->label_box.Set(10, 0, 10 + size.width, size.height);
+		const float left = scale_pixels(10.0f);
+		fLayoutData->label_box.Set(left, 0, left + size.width, size.height);
 		labelHeight = size.height + 1;
 	} else
 		label = false;
@@ -785,11 +811,17 @@ BBox::_ValidateLayoutData()
 	// border
 	switch (fStyle) {
 		case B_PLAIN_BORDER:
-			fLayoutData->insets.Set(1, 1, 1, 1);
+		{
+			const float inset = scale_pixels(1.0f);
+			fLayoutData->insets.Set(inset, inset, inset, inset);
 			break;
+		}
 		case B_FANCY_BORDER:
-			fLayoutData->insets.Set(3, 3, 3, 3);
+		{
+			const float inset = scale_pixels(3.0f);
+			fLayoutData->insets.Set(inset, inset, inset, inset);
 			break;
+		}
 		case B_NO_BORDER:
 		default:
 			fLayoutData->insets.Set(0, 0, 0, 0);

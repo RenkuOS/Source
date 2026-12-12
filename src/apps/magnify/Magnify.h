@@ -163,6 +163,7 @@ class TInfoView : public BBox {
 		virtual void	AttachedToWindow();
 		virtual void	Draw(BRect updateRect);
 		virtual void	FrameResized(float width, float height);
+		virtual void	MessageReceived(BMessage* message);
 		virtual void	GetPreferredSize(float* _width, float* _height);
 
 		void			AddMenu();
@@ -171,6 +172,8 @@ class TInfoView : public BBox {
 		bool			IsInfoTextVisible();
 
 	private:
+		BRect			_PopUpFrame() const;
+
 		float	 		fFontHeight;
 		TMagnify*		fMagView;
 		BMenuField*	 	fPopUp;

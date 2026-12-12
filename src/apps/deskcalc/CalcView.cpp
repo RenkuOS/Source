@@ -1013,14 +1013,18 @@ CalcView::SetKeypadMode(uint8 mode)
 
 	float width = fWidth;
 	float height = fHeight;
+	const float scaling = ui_scale();
+		// the size limits are at 100%
+	float minWidth, maxWidth, minHeight, maxHeight;
 
 	switch (fOptions->keypad_mode) {
 		case KEYPAD_MODE_COMPACT:
 		{
 			if (window->Bounds() == Frame()) {
-				window->SetSizeLimits(kMinimumWidthCompact,
-					kMaximumWidthCompact, kMinimumHeightCompact,
-					kMaximumHeightCompact);
+				window->SetSizeLimits(kMinimumWidthCompact * scaling,
+					kMaximumWidthCompact * scaling,
+					kMinimumHeightCompact * scaling,
+					kMaximumHeightCompact * scaling);
 				window->ResizeTo(width, height * kDisplayScaleY);
 			} else
 				ResizeTo(width, height * kDisplayScaleY);
@@ -1034,19 +1038,21 @@ CalcView::SetKeypadMode(uint8 mode)
 			fRows = 8;
 			_ParseCalcDesc(fKeypadDescription);
 
-			window->SetSizeLimits(kMinimumWidthScientific,
-				kMaximumWidthScientific, kMinimumHeightScientific,
-				kMaximumHeightScientific);
+			minWidth = kMinimumWidthScientific * scaling;
+			maxWidth = kMaximumWidthScientific * scaling;
+			minHeight = kMinimumHeightScientific * scaling;
+			maxHeight = kMaximumHeightScientific * scaling;
+			window->SetSizeLimits(minWidth, maxWidth, minHeight, maxHeight);
 
-			if (width < kMinimumWidthScientific)
-				width = kMinimumWidthScientific;
-			else if (width > kMaximumWidthScientific)
-				width = kMaximumWidthScientific;
+			if (width < minWidth)
+				width = minWidth;
+			else if (width > maxWidth)
+				width = maxWidth;
 
-			if (height < kMinimumHeightScientific)
-				height = kMinimumHeightScientific;
-			else if (height > kMaximumHeightScientific)
-				height = kMaximumHeightScientific;
+			if (height < minHeight)
+				height = minHeight;
+			else if (height > maxHeight)
+				height = maxHeight;
 
 			if (width != fWidth || height != fHeight)
 				ResizeTo(width, height);
@@ -1063,18 +1069,21 @@ CalcView::SetKeypadMode(uint8 mode)
 			fRows = 4;
 			_ParseCalcDesc(fKeypadDescription);
 
-			window->SetSizeLimits(kMinimumWidthBasic, kMaximumWidthBasic,
-				kMinimumHeightBasic, kMaximumHeightBasic);
+			minWidth = kMinimumWidthBasic * scaling;
+			maxWidth = kMaximumWidthBasic * scaling;
+			minHeight = kMinimumHeightBasic * scaling;
+			maxHeight = kMaximumHeightBasic * scaling;
+			window->SetSizeLimits(minWidth, maxWidth, minHeight, maxHeight);
 
-			if (width < kMinimumWidthBasic)
-				width = kMinimumWidthBasic;
-			else if (width > kMaximumWidthBasic)
-				width = kMaximumWidthBasic;
+			if (width < minWidth)
+				width = minWidth;
+			else if (width > maxWidth)
+				width = maxWidth;
 
-			if (height < kMinimumHeightBasic)
-				height = kMinimumHeightBasic;
-			else if (height > kMaximumHeightBasic)
-				height = kMaximumHeightBasic;
+			if (height < minHeight)
+				height = minHeight;
+			else if (height > maxHeight)
+				height = maxHeight;
 
 			if (width != fWidth || height != fHeight)
 				ResizeTo(width, height);

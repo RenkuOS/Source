@@ -107,6 +107,7 @@ private:
 			BBitmap*			_CreateTypeIcon();
 			BButton*			_CreateButton(int32 which, const char* label);
 			void				_Prepare();
+			void				_UpdateSizes();
 			void				_PlaySound();
 
 private:
