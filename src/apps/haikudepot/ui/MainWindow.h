@@ -93,6 +93,7 @@ private:
 			void				_BuildUserMenu(BMenuBar* menuBar);
 
 			const char*			_WindowFrameName() const;
+			BString				_WindowSizeAt100PercentName() const;
 			void				_RestoreNickname(const BMessage& settings);
 			void				_RestoreWindowFrame(const BMessage& settings);
 			void				_RestoreModelSettings(const BMessage& settings);

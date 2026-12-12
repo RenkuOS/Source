@@ -23,6 +23,8 @@
 
 #include <binary_compatibility/Interface.h>
 
+#include "TextInput.h"
+
 
 BCheckBox::BCheckBox(BRect frame, const char* name, const char* label,
 	BMessage* message, uint32 resizingMode, uint32 flags)
@@ -109,13 +111,25 @@ BCheckBox::Draw(BRect updateRect)
 	if (fOutlined)
 		flags |= BControlLook::B_CLICKED;
 
-	BRect checkBoxRect(_CheckBoxFrame());
+	font_height fontHeight;
+	GetFontHeight(&fontHeight);
+
+	BRect checkBoxRect(_CheckBoxFrame(fontHeight));
 	BRect rect(checkBoxRect);
 	be_control_look->DrawCheckBox(this, rect, updateRect, base, flags);
 
 	BRect labelRect(Bounds());
 	labelRect.left = checkBoxRect.right + 1
 		+ be_control_look->DefaultLabelSpacing();
+	if (ui_scale() != 1.0f && Label() != NULL
+		&& IconBitmap(B_INACTIVE_ICON_BITMAP) == NULL) {
+		// Centre the label as without the pixels that make the height
+		// exactly scaled, so that it stays level with the box.
+		labelRect.bottom -= std::max(0.0f, _ValidatePreferredSize().height
+			- std::max(checkBoxRect.bottom + checkBoxRect.top,
+				ceilf(6.0f * ui_scale() + fontHeight.ascent
+					+ fontHeight.descent)));
+	}
 
 	const BBitmap* icon = IconBitmap(
 		B_INACTIVE_ICON_BITMAP | (IsEnabled() ? 0 : B_DISABLED_ICON_BITMAP));
@@ -492,8 +506,11 @@ void BCheckBox::_ReservedCheckBox3() {}
 BRect
 BCheckBox::_CheckBoxFrame(const font_height& fontHeight) const
 {
-	return BRect(0.0f, 2.0f, ceilf(3.0f + fontHeight.ascent),
-		ceilf(5.0f + fontHeight.ascent));
+	// the fixed parts grow with the user interface scale
+	const float scale = ui_scale();
+	const float top = roundf(2.0f * scale);
+	return BRect(0.0f, top, ceilf(3.0f * scale + fontHeight.ascent),
+		ceilf(top + 3.0f * scale + fontHeight.ascent));
 }
 
 
@@ -528,7 +545,25 @@ BCheckBox::_ValidatePreferredSize()
 			width += be_control_look->DefaultLabelSpacing()
 				+ ceilf(StringWidth(label));
 			height = std::max(height,
-				ceilf(6.0f + fontHeight.ascent + fontHeight.descent));
+				ceilf(6.0f * ui_scale() + fontHeight.ascent
+					+ fontHeight.descent));
+		}
+
+		const float scale = ui_scale();
+		if (scale != 1.0f) {
+			// at least the height at 100%, scaled
+			BFont font;
+			GetFont(&font);
+			font.SetSize(font.Size() / scale);
+			font_height fontHeight100;
+			font.GetHeight(&fontHeight100);
+			// the box as _CheckBoxFrame() places it, and the label
+			float height100 = ceilf(5.0f + fontHeight100.ascent) + 2.0f;
+			if (Label() != NULL) {
+				height100 = std::max(height100, ceilf(6.0f
+					+ fontHeight100.ascent + fontHeight100.descent));
+			}
+			height = std::max(height, scale_layout_size(height100));
 		}
 
 		fPreferredSize.Set(width, height);

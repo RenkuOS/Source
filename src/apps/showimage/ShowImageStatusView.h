@@ -29,6 +29,7 @@ public:
 								ShowImageStatusView();
 
 	virtual	void				AttachedToWindow();
+	virtual	void				MessageReceived(BMessage* message);
 	virtual void				GetPreferredSize(float* _width, float* _height);
 	virtual	void				ResizeToPreferred();
 	virtual	void				Draw(BRect updateRect);

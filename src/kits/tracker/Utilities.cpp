@@ -1302,9 +1302,8 @@ StringToScalar(const char* text)
 int32
 ListIconSize()
 {
-	static int32 sIconSize = be_control_look->ComposeIconSize(B_MINI_ICON)
-		.IntegerWidth() + 1;
-	return sIconSize;
+	// not cached: it follows the user interface scale
+	return be_control_look->ComposeIconSize(B_MINI_ICON).IntegerWidth() + 1;
 }
 
 

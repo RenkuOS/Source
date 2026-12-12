@@ -18,9 +18,142 @@
 #include <TranslationUtils.h>
 #include <Window.h>
 
+#include <math.h>
+
 
 #undef B_TRANSLATION_CONTEXT
 #define B_TRANSLATION_CONTEXT "Image Filepanel"
+
+
+// the room the preview takes below the list, at 100%
+static const float kPreviewHeight = 70;
+
+
+static float
+scaled(float size)
+{
+	return roundf(size * ui_scale());
+}
+
+
+//	#pragma mark - PreviewView
+
+
+/*!	Shows the selected image, and places itself and the labels next to it
+	at the bottom of the panel, at their 100% sizes scaled, also after a
+	change of the scale.
+*/
+class PreviewView : public BView {
+public:
+								PreviewView(BStringView* resolutionView,
+									BStringView* imageTypeView);
+	virtual						~PreviewView();
+
+	virtual	void				MessageReceived(BMessage* message);
+
+			void				Place();
+			void				SetImage(BBitmap* bitmap);
+
+private:
+			void				_UpdateViewBitmap();
+
+private:
+			BStringView*		fResolutionView;
+			BStringView*		fImageTypeView;
+			BBitmap*			fBitmap;
+};
+
+
+PreviewView::PreviewView(BStringView* resolutionView,
+	BStringView* imageTypeView)
+	:
+	BView(BRect(0, 0, 0, 0), "ImageView", B_FOLLOW_LEFT | B_FOLLOW_BOTTOM,
+		B_SUBPIXEL_PRECISE),
+	fResolutionView(resolutionView),
+	fImageTypeView(imageTypeView),
+	fBitmap(NULL)
+{
+}
+
+
+PreviewView::~PreviewView()
+{
+	delete fBitmap;
+}
+
+
+void
+PreviewView::MessageReceived(BMessage* message)
+{
+	if (message->what == B_FONTS_UPDATED)
+		Place();
+
+	BView::MessageReceived(message);
+}
+
+
+/*!	Places the views by the bottom of the parent as it is now; they follow
+	it when the window takes its size.
+*/
+void
+PreviewView::Place()
+{
+	BView* parent = Parent();
+	if (parent == NULL)
+		return;
+
+	BRect bounds = parent->Bounds();
+	MoveTo(bounds.left + scaled(15), bounds.bottom - scaled(94));
+	ResizeTo(scaled(122) - scaled(15), scaled(94) - scaled(15));
+
+	BRect rect(bounds.left + scaled(132), bounds.bottom - scaled(85),
+		bounds.right, bounds.bottom - scaled(65));
+	fResolutionView->MoveTo(rect.LeftTop());
+	fResolutionView->ResizeTo(rect.Size());
+
+	rect.OffsetBy(0, -scaled(16));
+	fImageTypeView->MoveTo(rect.LeftTop());
+	fImageTypeView->ResizeTo(rect.Size());
+
+	_UpdateViewBitmap();
+}
+
+
+/*!	Shows \a bitmap, which the view takes, or nothing if it is \c NULL.
+*/
+void
+PreviewView::SetImage(BBitmap* bitmap)
+{
+	delete fBitmap;
+	fBitmap = bitmap;
+	_UpdateViewBitmap();
+}
+
+
+void
+PreviewView::_UpdateViewBitmap()
+{
+	ClearViewBitmap();
+
+	if (fBitmap != NULL) {
+		BRect dest(Bounds());
+		if (fBitmap->Bounds().Width() > fBitmap->Bounds().Height()) {
+			dest.InsetBy(0, (dest.Height() + 1
+				- ((fBitmap->Bounds().Height() + 1)
+				/ (fBitmap->Bounds().Width() + 1)
+				* (dest.Width() + 1))) / 2);
+		} else {
+			dest.InsetBy((dest.Width() + 1
+				- ((fBitmap->Bounds().Width() + 1)
+				/ (fBitmap->Bounds().Height() + 1)
+				* (dest.Height() + 1))) / 2, 0);
+		}
+		SetViewBitmap(fBitmap, fBitmap->Bounds(), dest,
+			B_FOLLOW_LEFT | B_FOLLOW_TOP, 0);
+	}
+
+	Invalidate();
+}
 
 
 //	#pragma mark - ImageFilePanel
@@ -70,7 +203,7 @@ ImageFilePanel::Show()
 			->SetResizingMode(B_FOLLOW_LEFT | B_FOLLOW_TOP);
 		background->FindView("HScrollBar")
 			->SetResizingMode(B_FOLLOW_LEFT | B_FOLLOW_TOP);
-		Window()->ResizeBy(0, 70);
+		Window()->ResizeBy(0, scaled(kPreviewHeight));
 		background->FindView("PoseView")->SetResizingMode(poseViewResizingMode);
 		background->FindView("CountVw")->SetResizingMode(countVwResizingMode);
 		background->FindView("VScrollBar")
@@ -78,25 +211,18 @@ ImageFilePanel::Show()
 		background->FindView("HScrollBar")
 			->SetResizingMode(hScrollBarResizingMode);
 
-		BRect rect(background->Bounds().left + 15,
-			background->Bounds().bottom - 94, background->Bounds().left + 122,
-			background->Bounds().bottom - 15);
-		fImageView = new BView(rect, "ImageView",
-			B_FOLLOW_LEFT | B_FOLLOW_BOTTOM, B_SUBPIXEL_PRECISE);
-		fImageView->SetViewColor(background->ViewColor());
-		background->AddChild(fImageView);
-
-		rect = BRect(background->Bounds().left + 132,
-			background->Bounds().bottom - 85, background->Bounds().right,
-			background->Bounds().bottom - 65);
-		fResolutionView = new BStringView(rect, "ResolutionView", NULL,
-			B_FOLLOW_LEFT | B_FOLLOW_BOTTOM);
+		fResolutionView = new BStringView(BRect(0, 0, 0, 0), "ResolutionView",
+			NULL, B_FOLLOW_LEFT | B_FOLLOW_BOTTOM);
 		background->AddChild(fResolutionView);
 
-		rect.OffsetBy(0, -16);
-		fImageTypeView = new BStringView(rect, "ImageTypeView", NULL,
-			B_FOLLOW_LEFT | B_FOLLOW_BOTTOM);
+		fImageTypeView = new BStringView(BRect(0, 0, 0, 0), "ImageTypeView",
+			NULL, B_FOLLOW_LEFT | B_FOLLOW_BOTTOM);
 		background->AddChild(fImageTypeView);
+
+		fImageView = new PreviewView(fResolutionView, fImageTypeView);
+		fImageView->SetViewColor(background->ViewColor());
+		background->AddChild(fImageView);
+		fImageView->Place();
 
 		Window()->Unlock();
 	}
@@ -114,33 +240,18 @@ ImageFilePanel::SelectionChanged()
 	if (GetNextSelectedRef(&ref) == B_OK) {
 		BEntry entry(&ref);
 		BNode node(&ref);
-		fImageView->ClearViewBitmap();
+		fImageView->SetImage(NULL);
 
 		if (node.IsFile()) {
 			BBitmap* bitmap = BTranslationUtils::GetBitmap(&ref);
 
 			if (bitmap != NULL) {
-				BRect dest(fImageView->Bounds());
-				if (bitmap->Bounds().Width() > bitmap->Bounds().Height()) {
-					dest.InsetBy(0, (dest.Height() + 1
-						- ((bitmap->Bounds().Height() + 1)
-						/ (bitmap->Bounds().Width() + 1)
-						* (dest.Width() + 1))) / 2);
-				} else {
-					dest.InsetBy((dest.Width() + 1
-						- ((bitmap->Bounds().Width() + 1)
-						/ (bitmap->Bounds().Height() + 1)
-						* (dest.Height() + 1))) / 2, 0);
-				}
-				fImageView->SetViewBitmap(bitmap, bitmap->Bounds(), dest,
-					B_FOLLOW_LEFT | B_FOLLOW_TOP, 0);
-
 				BString resolution;
 				resolution << B_TRANSLATE("Resolution: ")
 					<< (int)(bitmap->Bounds().Width() + 1)
 					<< "x" << (int)(bitmap->Bounds().Height() + 1);
 				fResolutionView->SetText(resolution.String());
-				delete bitmap;
+				fImageView->SetImage(bitmap);
 
 				BNodeInfo nodeInfo(&node);
 				char type[B_MIME_TYPE_LENGTH];
