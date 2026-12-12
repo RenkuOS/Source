@@ -293,6 +293,7 @@ private:
 			void				_InvertRect32(BRect r) const;
 			void				_BlendRect32(const BRect& r,
 									const rgb_color& c) const;
+			bool				_TranslateToWholePixels(BRect& rect) const;
 
 
 			template<class VertexSource>
