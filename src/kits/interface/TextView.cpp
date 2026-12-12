@@ -2840,22 +2840,19 @@ BTextView::GetHeightForWidth(float width, float* min, float* max,
 
 	fTextRect.right = fTextRect.left + width;
 
-	// If specific insets were set, reduce the width accordingly (this may result in more
-	// linebreaks being inserted)
-	if (fLayoutData->overridden) {
-		fTextRect.left += fLayoutData->leftInset;
-		fTextRect.right -= fLayoutData->rightInset;
-	}
+	// Reduce the width by the insets, as _ResetTextRect() does (this may result in more
+	// linebreaks being inserted). That goes for the default insets as well as for those
+	// set with SetInsets().
+	fTextRect.left += fLayoutData->leftInset;
+	fTextRect.right -= fLayoutData->rightInset;
 
 	int32 fromLine = _LineAt(0);
 	int32 toLine = _LineAt(fText->Length());
 	_RecalculateLineBreaks(&fromLine, &toLine);
 
-	// If specific insets were set, add the top and bottom margins to the returned preferred height
-	if (fLayoutData->overridden) {
-		fTextRect.top -= fLayoutData->topInset;
-		fTextRect.bottom += fLayoutData->bottomInset;
-	}
+	// Add the top and bottom insets to the returned preferred height
+	fTextRect.top -= fLayoutData->topInset;
+	fTextRect.bottom += fLayoutData->bottomInset;
 
 	if (min != NULL)
 		*min = fTextRect.Height();
