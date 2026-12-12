@@ -510,6 +510,15 @@ void
 MainWindow::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
+		case B_FONTS_UPDATED:
+			// the rows' icons are made at the scale
+			if (message->HasFloat("be:ui scale ratio")) {
+				fListView->Clear();
+				_ScanDrives();
+			}
+			BWindow::MessageReceived(message);
+			break;
+
 		case MSG_MOUNT_ALL:
 			_MountAll();
 			break;
