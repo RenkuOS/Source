@@ -69,6 +69,7 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 	netstat
 	notify
 	open
+	openvpn_client
 	package
 	package_repo
 	passwd
