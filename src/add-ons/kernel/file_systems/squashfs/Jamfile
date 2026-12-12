@@ -1,0 +1,39 @@
+SubDir HAIKU_TOP src add-ons kernel file_systems squashfs ;
+
+UsePrivateHeaders [ FDirName kernel util ] ;
+UsePrivateHeaders shared storage file_systems ;
+UsePrivateKernelHeaders ;
+UseBuildFeatureHeaders zlib ;
+
+Includes [ FGristFiles Volume.cpp ]
+	: [ BuildFeatureAttribute zlib : headers ] ;
+
+local zstdKernelLib ;
+if [ FIsBuildFeatureEnabled zstd ] {
+	SubDirC++Flags -DZSTD_ENABLED ;
+	UseBuildFeatureHeaders zstd ;
+	Includes [ FGristFiles Volume.cpp ]
+		: [ BuildFeatureAttribute zstd : headers ] ;
+	zstdKernelLib = kernel_libzstd.a ;
+}
+
+SEARCH_SOURCE += [ FDirName $(SUBDIR) xz ] ;
+
+KernelAddon squashfs :
+	kernel_interface.cpp
+	Inode.cpp
+	Volume.cpp
+
+	DeviceOpener.cpp
+
+	xz_crc32.c
+	xz_dec_bcj.c
+	xz_dec_lzma2.c
+	xz_dec_stream.c
+	:
+	kernel_libz.a
+	$(zstdKernelLib)
+;
+
+SEARCH on [ FGristFiles DeviceOpener.cpp ]
+	= [ FDirName $(HAIKU_TOP) src add-ons kernel file_systems shared ] ;

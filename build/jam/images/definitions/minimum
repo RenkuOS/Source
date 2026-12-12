@@ -393,6 +393,7 @@ SYSTEM_ADD_ONS_FILE_SYSTEMS =
 	packagefs
 	ramfs
 	reiserfs
+	squashfs
 	udf
 	write_overlay
 ;
