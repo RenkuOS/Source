@@ -24,11 +24,17 @@ ECAMPCIControllerFDT::ReadResourceInfo()
 	const void* prop;
 	int propLen;
 
+	bool haveBusRange = false;
 	prop = fdtModule->get_prop(fdtDev, "bus-range", &propLen);
 	if (prop != NULL && propLen == 8) {
 		uint32 busBeg = B_BENDIAN_TO_HOST_INT32(*((uint32*)prop + 0));
 		uint32 busEnd = B_BENDIAN_TO_HOST_INT32(*((uint32*)prop + 1));
 		dprintf("  bus-range: %" B_PRIu32 " - %" B_PRIu32 "\n", busBeg, busEnd);
+		if (busBeg <= busEnd && busEnd <= 0xff) {
+			fStartBusNumber = busBeg;
+			fEndBusNumber = busEnd;
+			haveBusRange = true;
+		}
 	}
 
 	prop = fdtModule->get_prop(fdtDev, "ranges", &propLen);
@@ -85,6 +91,12 @@ ECAMPCIControllerFDT::ReadResourceInfo()
 	uint64 regs = 0;
 	if (!fdtModule->get_reg(fdtDev, 0, &regs, &fRegsLen))
 		return B_ERROR;
+
+	if (!haveBusRange) {
+		uint64 busCount = fRegsLen >> 20;
+		if (busCount != 0)
+			fEndBusNumber = busCount > 256 ? 0xff : (uint8)busCount - 1;
+	}
 
 	fRegsArea.SetTo(map_physical_memory("PCI Config MMIO", regs, fRegsLen, B_ANY_KERNEL_ADDRESS,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, (void**)&fRegs));
