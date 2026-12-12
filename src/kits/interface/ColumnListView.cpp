@@ -135,9 +135,7 @@ static const float kRowSpacing = 1.4;
 static const float kLatchWidth = 15.0;
 
 static const int32 kMaxDepth = 1024;
-static const float kLeftMargin = kLatchWidth;
 static const float kRightMargin = 8;
-static const float kOutlineLevelIndent = kLatchWidth;
 static const float kColumnResizeAreaWidth = 10.0;
 static const float kRowDragSensitivity = 5.0;
 static const float kDoubleClickMoveSensitivity = 4.0;
@@ -705,6 +703,30 @@ BRow::ValidateField(const BField* field, int32 logicalFieldIndex) const
 }
 
 
+// the latch's width at 100%, scaled
+static float
+DefaultLatchWidth()
+{
+	return roundf(kLatchWidth * ui_scale());
+}
+
+
+// the margin left of the columns, at least the latch's width
+static float
+LeftMargin()
+{
+	return DefaultLatchWidth();
+}
+
+
+// how far each outline level is indented
+static float
+OutlineLevelIndent()
+{
+	return DefaultLatchWidth();
+}
+
+
 /*!	A column width changed by a ratio of the user interface scale. What is
 	within float precision of a whole pixel is that pixel, so that widths
 	don't drift over many changes.
@@ -883,7 +905,7 @@ BColumnListView::BColumnListView(BRect rect, const char* name,
 	fStatusView(NULL),
 	fSelectionMessage(NULL),
 	fSortingEnabled(true),
-	fLatchWidth(kLatchWidth),
+	fLatchWidth(DefaultLatchWidth()),
 	fBorderStyle(border),
 	fShowingHorizontalScrollBar(showHorizontalScrollbar)
 {
@@ -898,7 +920,7 @@ BColumnListView::BColumnListView(const char* name, uint32 flags,
 	fStatusView(NULL),
 	fSelectionMessage(NULL),
 	fSortingEnabled(true),
-	fLatchWidth(kLatchWidth),
+	fLatchWidth(DefaultLatchWidth()),
 	fBorderStyle(border),
 	fShowingHorizontalScrollBar(showHorizontalScrollbar)
 {
@@ -1233,7 +1255,7 @@ BColumnListView::ColumnAt(int32 field) const
 BColumn*
 BColumnListView::ColumnAt(BPoint point) const
 {
-	float left = MAX(kLeftMargin, LatchWidth());
+	float left = MAX(LeftMargin(), LatchWidth());
 
 	for (int i = 0; BColumn* column = (BColumn*)fColumns.ItemAt(i); i++) {
 		if (column == NULL || !column->IsVisible())
@@ -1703,7 +1725,7 @@ BColumnListView::GetFieldRect(const BRow* row, const BColumn* inColumn) const
 	BRect rect;
 	GetRowRect(row, &rect);
 	if (inColumn != NULL) {
-		float leftEdge = MAX(kLeftMargin, LatchWidth());
+		float leftEdge = MAX(LeftMargin(), LatchWidth());
 		for (int index = 0; index < fColumns.CountItems(); index++) {
 			BColumn* column = (BColumn*) fColumns.ItemAt(index);
 			if (column == NULL || !column->IsVisible())
@@ -1869,6 +1891,12 @@ BColumnListView::MessageReceived(BMessage* message)
 				column->fMinWidth = scaled_width(column->fMinWidth, ratio);
 				column->fMaxWidth = scaled_width(column->fMaxWidth, ratio);
 			}
+			// The latch is scaled; the default one takes the new scale's,
+			// which isn't rounded from the old one (ui_scale() may already
+			// be a later change's, so it can't tell which was the default).
+			fLatchWidth = scaled_width(fLatchWidth, ratio);
+			if (fabsf(fLatchWidth - DefaultLatchWidth()) <= 0.5f)
+				fLatchWidth = DefaultLatchWidth();
 			fTitleView->Invalidate();
 			fOutlineView->ScaleRows(ratio);
 		}
@@ -2522,7 +2550,7 @@ TitleView::SetColumnVisible(BColumn* column, bool visible)
 void
 TitleView::GetTitleRect(BColumn* findColumn, BRect* _rect)
 {
-	float leftEdge = MAX(kLeftMargin, fMasterView->LatchWidth());
+	float leftEdge = MAX(LeftMargin(), fMasterView->LatchWidth());
 	int32 numColumns = fColumns->CountItems();
 	for (int index = 0; index < numColumns; index++) {
 		BColumn* column = (BColumn*) fColumns->ItemAt(index);
@@ -2545,7 +2573,7 @@ TitleView::GetTitleRect(BColumn* findColumn, BRect* _rect)
 int32
 TitleView::FindColumn(BPoint position, float* _leftEdge)
 {
-	float leftEdge = MAX(kLeftMargin, fMasterView->LatchWidth());
+	float leftEdge = MAX(LeftMargin(), fMasterView->LatchWidth());
 	int32 numColumns = fColumns->CountItems();
 	for (int index = 0; index < numColumns; index++) {
 		BColumn* column = (BColumn*) fColumns->ItemAt(index);
@@ -2646,7 +2674,7 @@ TitleView::SetColumnFlags(column_flags flags)
 float
 TitleView::MarginWidth() const
 {
-	return MAX(kLeftMargin, fMasterView->LatchWidth()) + kRightMargin;
+	return MAX(LeftMargin(), fMasterView->LatchWidth()) + kRightMargin;
 }
 
 
@@ -2727,7 +2755,7 @@ TitleView::ComputeDragBoundries(BColumn* findColumn, BPoint)
 	float nextColumnRightEdge = 1000000.0;
 
 	bool foundColumn = false;
-	float leftEdge = MAX(kLeftMargin, fMasterView->LatchWidth());
+	float leftEdge = MAX(LeftMargin(), fMasterView->LatchWidth());
 	int32 numColumns = fColumns->CountItems();
 	for (int index = 0; index < numColumns; index++) {
 		BColumn* column = (BColumn*) fColumns->ItemAt(index);
@@ -2874,7 +2902,7 @@ TitleView::_VirtualWidth() const
 void
 TitleView::Draw(BRect invalidRect)
 {
-	float columnLeftEdge = MAX(kLeftMargin, fMasterView->LatchWidth());
+	float columnLeftEdge = MAX(LeftMargin(), fMasterView->LatchWidth());
 	for (int32 columnIndex = 0; columnIndex < fColumns->CountItems();
 		columnIndex++) {
 
@@ -2905,8 +2933,8 @@ TitleView::Draw(BRect invalidRect)
 	}
 
 	// bevels for left title margin
-	if (invalidRect.left < MAX(kLeftMargin, fMasterView->LatchWidth())) {
-		BRect titleRect(0, 0, MAX(kLeftMargin, fMasterView->LatchWidth()) - 1,
+	if (invalidRect.left < MAX(LeftMargin(), fMasterView->LatchWidth())) {
+		BRect titleRect(0, 0, MAX(LeftMargin(), fMasterView->LatchWidth()) - 1,
 			fVisibleRect.Height());
 		DrawTitle(this, titleRect, NULL, false);
 	}
@@ -3006,7 +3034,7 @@ TitleView::MouseDown(BPoint position)
 	}
 
 	fResizingFirstColumn = true;
-	float leftEdge = MAX(kLeftMargin, fMasterView->LatchWidth());
+	float leftEdge = MAX(LeftMargin(), fMasterView->LatchWidth());
 	for (int index = 0; index < fColumns->CountItems(); index++) {
 		BColumn* column = (BColumn*)fColumns->ItemAt(index);
 		if (column == NULL || !column->IsVisible())
@@ -3175,7 +3203,7 @@ TitleView::MouseMoved(BPoint position, uint32 transit,
 			// Check for cursor changes if we are over the resize area for
 			// a column.
 			BColumn* resizeColumn = 0;
-			float leftEdge = MAX(kLeftMargin, fMasterView->LatchWidth());
+			float leftEdge = MAX(LeftMargin(), fMasterView->LatchWidth());
 			for (int index = 0; index < fColumns->CountItems(); index++) {
 				BColumn* column = (BColumn*) fColumns->ItemAt(index);
 				if (!column->IsVisible())
@@ -3493,9 +3521,9 @@ OutlineView::RedrawColumn(BColumn* column, float leftEdge, bool isFirstColumn)
 			if (isFirstColumn) {
 				// If this is the first column, double buffer drawing the latch
 				// too.
-				destRect.left += iterator.CurrentLevel() * kOutlineLevelIndent
+				destRect.left += iterator.CurrentLevel() * OutlineLevelIndent()
 					- fMasterView->LatchWidth();
-				sourceRect.left += iterator.CurrentLevel() * kOutlineLevelIndent
+				sourceRect.left += iterator.CurrentLevel() * OutlineLevelIndent()
 					- fMasterView->LatchWidth();
 
 				LatchType pos = B_NO_LATCH;
@@ -3605,7 +3633,7 @@ OutlineView::Draw(BRect invalidBounds)
 
 		if (line >= invalidBounds.top - rowHeight) {
 			bool isFirstColumn = true;
-			float fieldLeftEdge = MAX(kLeftMargin, fMasterView->LatchWidth());
+			float fieldLeftEdge = MAX(LeftMargin(), fMasterView->LatchWidth());
 
 			// setup background color
 			rgb_color lowColor;
@@ -3649,7 +3677,7 @@ OutlineView::Draw(BRect invalidBounds)
 					if (isFirstColumn) {
 						fullRect.left -= fMasterView->LatchWidth();
 						destRect.left += iterator.CurrentLevel()
-							* kOutlineLevelIndent;
+							* OutlineLevelIndent();
 						if (destRect.left >= destRect.right) {
 							// clipped
 							FillRect(BRect(0, line, fieldLeftEdge
@@ -3657,7 +3685,7 @@ OutlineView::Draw(BRect invalidBounds)
 							clippedFirstColumn = true;
 						}
 
-						FillRect(BRect(0, line, MAX(kLeftMargin,
+						FillRect(BRect(0, line, MAX(LeftMargin(),
 							fMasterView->LatchWidth()), line + row->Height()));
 					}
 
@@ -3836,13 +3864,13 @@ OutlineView::MouseDown(BPoint position)
 					new_column = fMasterView->ColumnAt(c);
 					if (!new_column->IsVisible())
 						continue;
-					if ((MAX(kLeftMargin, fMasterView->LatchWidth()) + x)
+					if ((MAX(LeftMargin(), fMasterView->LatchWidth()) + x)
 						+ new_column->Width() >= position.x) {
 						if (new_column->WantsEvents()) {
 							new_field = row->GetField(c);
 							new_row = row;
 							FindRect(new_row,&new_rect);
-							new_rect.left = MAX(kLeftMargin,
+							new_rect.left = MAX(LeftMargin(),
 								fMasterView->LatchWidth()) + x;
 							new_rect.right = new_rect.left
 								+ new_column->Width() - 1;
@@ -3876,8 +3904,8 @@ OutlineView::MouseDown(BPoint position)
 			fTargetRowTop = rowTop;
 			FindVisibleRect(fFocusRow, &fFocusRowRect);
 
-			float leftWidgetBoundry = indent * kOutlineLevelIndent
-				+ MAX(kLeftMargin, fMasterView->LatchWidth())
+			float leftWidgetBoundry = indent * OutlineLevelIndent()
+				+ MAX(LeftMargin(), fMasterView->LatchWidth())
 				- fMasterView->LatchWidth();
 			fLatchRect.Set(leftWidgetBoundry, rowTop, leftWidgetBoundry
 				+ fMasterView->LatchWidth(), rowTop + row->Height());
@@ -3991,7 +4019,7 @@ OutlineView::MouseMoved(BPoint position, uint32 /*transit*/,
 					new_column = fMasterView->ColumnAt(c);
 					if (!new_column->IsVisible())
 						continue;
-					if ((MAX(kLeftMargin,
+					if ((MAX(LeftMargin(),
 						fMasterView->LatchWidth()) + x) + new_column->Width()
 						> position.x) {
 
@@ -3999,7 +4027,7 @@ OutlineView::MouseMoved(BPoint position, uint32 /*transit*/,
 							new_field = row->GetField(c);
 							new_row = row;
 							FindRect(new_row,&new_rect);
-							new_rect.left = MAX(kLeftMargin,
+							new_rect.left = MAX(LeftMargin(),
 								fMasterView->LatchWidth()) + x;
 							new_rect.right = new_rect.left
 								+ new_column->Width() - 1;
@@ -5484,7 +5512,7 @@ OutlineView::GetColumnPreferredWidth(BColumn* column)
 		BField* field = row->GetField(column->fFieldID);
 		if (field) {
 			float width = column->GetPreferredWidth(field, this)
-				+ iterator.CurrentLevel() * kOutlineLevelIndent;
+				+ iterator.CurrentLevel() * OutlineLevelIndent();
 			preferred = max_c(preferred, width);
 		}
 	}
