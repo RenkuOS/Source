@@ -26,6 +26,17 @@
 #include "TextInput.h"
 
 
+/*!	The room around a menu field's menu bar for its frame: kVMargin at 100%,
+	scaled to whole pixels as the frame's lines are, two of them a pixel wide
+	at 100%.
+*/
+float
+BPrivate::menu_field_margin()
+{
+	return std::max(kVMargin, floorf(kVMargin * ui_scale() + 0.001f));
+}
+
+
 //! The room for the pop-up indicator, at the user interface scale.
 static float
 pop_up_indicator_width()
@@ -240,13 +251,13 @@ _BMCMenuBar_::FrameResized(float width, float height)
 		if (diff > 0) {
 			// clean up the dirty right border of
 			// the menu field when enlarging
-			dirty.right = Frame().right + kVMargin;
-			dirty.left = dirty.right - diff - kVMargin * 2;
+			dirty.right = Frame().right + menu_field_margin();
+			dirty.left = dirty.right - diff - menu_field_margin() * 2;
 			fMenuField->Invalidate(dirty);
 		} else if (diff < 0) {
 			// clean up the dirty right line of
 			// the menu field when shrinking
-			dirty.left = Frame().right - kVMargin;
+			dirty.left = Frame().right - menu_field_margin();
 			fMenuField->Invalidate(dirty);
 		}
 	}
@@ -331,6 +342,27 @@ _BMCMenuBar_::MinSize()
 		size.width += pop_up_indicator_width();
 	}
 
+	const float scale = ui_scale();
+	if (scale != 1.0f) {
+		// At least as wide as at 100%, scaled, with the menu field's frame
+		// around it, as BMenu::_ComputeRowLayout() and the above have it.
+		BFont font;
+		GetFont(&font);
+		font.SetSize(font.Size() / scale);
+		const float spacing100
+			= roundf(be_control_look->DefaultLabelSpacing() / scale);
+		const float popUp100 = fShowPopUpMarker ? 13.0f : 0.0f;
+		float width100 = popUp100;
+		for (int32 i = 0; i < CountItems(); i++) {
+			const char* label = ItemAt(i)->Label();
+			width100 += ceilf(label != NULL ? font.StringWidth(label) : 0)
+				+ spacing100 * 2 + popUp100 + 1;
+		}
+		size.width = std::max(size.width,
+			scale_layout_size(width100 + kVMargin * 2)
+				- menu_field_margin() * 2);
+	}
+
 	return BLayoutUtils::ComposeSize(ExplicitMinSize(), size);
 }
 
@@ -387,7 +419,7 @@ _BMCMenuBar_::_SetItemMargins()
 		const float height100 = _RowHeight(font, topBottom100 + 1,
 			topBottom100 - 1);
 		const float extra = scale_layout_size(height100 + kVMargin * 2)
-			- kVMargin * 2 - height;
+			- menu_field_margin() * 2 - height;
 		if (extra > 0) {
 			top += ceilf(extra / 2);
 			bottom += extra - ceilf(extra / 2);
