@@ -2995,6 +2995,9 @@ BWindow::_InitData(BRect frame, const char* title, window_look look,
 
 	fMinimized = false;
 
+	fScaleAtMinWidth = false;
+	fScaleAtMinHeight = false;
+
 	fMaxZoomHeight = 32768.0;
 	fMaxZoomWidth = 32768.0;
 	fMinHeight = 0.0;
@@ -3380,6 +3383,20 @@ BWindow::_ScaleFrame(BRect frame, float ratio, bool updateSizeLimits)
 			|| (frame.Height() < taken.Height()
 				&& frame.Height() == fMaxHeight));
 
+	// A side the minimum size of the layout holds ends at the new minimum,
+	// as in a window opened at the new scale: text doesn't scale exactly,
+	// and the ratio would make it a little larger or smaller. One the user
+	// made larger is scaled by the ratio. A side keeps doing what it did at
+	// the last change unless the window has been resized since: a minimum
+	// that grew past the size the ratio gave it doesn't make it follow.
+	if ((fFlags & B_AUTO_UPDATE_SIZE_LIMITS) == 0) {
+		fScaleAtMinWidth = false;
+		fScaleAtMinHeight = false;
+	} else if (!intact) {
+		fScaleAtMinWidth = frame.Width() <= ceilf(fMinWidth);
+		fScaleAtMinHeight = frame.Height() <= ceilf(fMinHeight);
+	}
+
 	if (updateSizeLimits && (fFlags & B_AUTO_UPDATE_SIZE_LIMITS) != 0)
 		UpdateSizeLimits();
 	else {
@@ -3406,7 +3423,8 @@ BWindow::_ScaleFrame(BRect frame, float ratio, bool updateSizeLimits)
 
 
 /*!	Lays the window out at the size _ScaleFrame() gave it, and keeps it on
-	screen, with its new border.
+	screen, with its new border. A side that follows the minimum size of the
+	layout is given the new minimum instead.
 */
 void
 BWindow::_ScaleFrameDone()
@@ -3424,6 +3442,20 @@ BWindow::_ScaleFrameDone()
 		ResizeTo(std::min(Frame().Width(), width),
 			std::min(Frame().Height(), height));
 		Layout(false);
+	}
+
+	if (fScaleAtMinWidth || fScaleAtMinHeight) {
+		// the minimum the layout has given above is the size meant now
+		if ((fScaleAtMinWidth && Frame().Width() != fMinWidth)
+			|| (fScaleAtMinHeight && Frame().Height() != fMinHeight)) {
+			ResizeTo(fScaleAtMinWidth ? fMinWidth : Frame().Width(),
+				fScaleAtMinHeight ? fMinHeight : Frame().Height());
+			Layout(false);
+		}
+		if (fScaleAtMinWidth)
+			fScaleFrame.right = fScaleFrame.left + Frame().Width();
+		if (fScaleAtMinHeight)
+			fScaleFrame.bottom = fScaleFrame.top + Frame().Height();
 	}
 
 	MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
