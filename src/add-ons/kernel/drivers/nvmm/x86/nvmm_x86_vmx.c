@@ -2333,6 +2333,7 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		}
 
 		vmx_cli();
+		os_vmspace_guest_enter(mach->vm, hcpu);
 		vmx_vcpu_guest_fpu_enter(vcpu);
 		machgen = vmx_htlb_flush(mach, cpudata);
 		x86_set_cr2(cpudata->gcr2);
@@ -2344,6 +2345,7 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		cpudata->gcr2 = x86_get_cr2();
 		vmx_htlb_flush_ack(cpudata, machgen);
 		vmx_vcpu_guest_fpu_leave(vcpu);
+		os_vmspace_guest_leave(mach->vm, hcpu);
 		vmx_sti();
 
 		if (__predict_false(ret != 0)) {
@@ -3231,11 +3233,11 @@ vmx_tlb_flush(struct pmap *pm)
 	os_atomic_inc_64(&machdata->mach_htlb_gen);
 
 	/*
-	 * Send a dummy IPI to each CPU. The IPIs cause #VMEXITs. Afterwards the
-	 * VCPU loops will see that their 'vcpu_htlb_gen' is out of sync, and
-	 * will each flush their own TLB.
+	 * Send a dummy IPI to each CPU running the guest. The IPIs cause
+	 * #VMEXITs. Afterwards the VCPU loops will see that their
+	 * 'vcpu_htlb_gen' is out of sync, and will each flush their own TLB.
 	 */
-	os_ipi_kickall();
+	os_ipi_kick(mach->vm);
 }
 #endif
 

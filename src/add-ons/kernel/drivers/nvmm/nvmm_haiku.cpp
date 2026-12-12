@@ -325,6 +325,8 @@ struct haiku_vmobj {
 struct haiku_vmspace {
 	VMAddressSpace *address_space;
 	struct pmap pmap;
+	CPUSet guest_cpus;
+		// CPUs that may be running one of the machine's vCPUs
 };
 
 
@@ -480,6 +482,53 @@ os_vmspace_fault(os_vmspace_t *vm, vaddr_t va, vm_prot_t prot)
 		(prot & PROT_WRITE) != 0, (prot & PROT_EXEC) != 0, true, NULL);
 
 	return status != B_OK;
+}
+
+
+extern "C" void
+os_vmspace_guest_enter(os_vmspace_t *vm, int cpu)
+{
+	// atomic_or() is a full barrier: os_ipi_kick() either sees this CPU, or
+	// the vCPU loop sees the new hTLB generation it reads after this.
+	vm->guest_cpus.SetBitAtomic(cpu);
+}
+
+
+extern "C" void
+os_vmspace_guest_leave(os_vmspace_t *vm, int cpu)
+{
+	vm->guest_cpus.ClearBitAtomic(cpu);
+}
+
+
+extern "C" void
+os_ipi_kick(os_vmspace_t *vm)
+{
+	// Interrupt the CPUs running the machine's guest, so that they exit and
+	// see the new hTLB generation. Waiting for them, like the
+	// call_all_cpus_sync() this replaces, means no CPU still uses the old
+	// mappings when we return. The current CPU runs no guest, and CPUs that
+	// don't run it pick up the new generation when they enter it.
+	Thread* thread = thread_get_current_thread();
+	thread_pin_to_current_cpu(thread);
+
+	CPUSet cpus;
+	int32 currentCPU = smp_get_current_cpu();
+	int32 cpuCount = smp_get_num_cpus();
+	bool any = false;
+	for (int32 i = 0; i < cpuCount; i++) {
+		if (i != currentCPU && vm->guest_cpus.GetBitAtomic(i)) {
+			cpus.SetBit(i);
+			any = true;
+		}
+	}
+
+	if (any) {
+		smp_multicast_ici(cpus, SMP_MSG_CALL_FUNCTION, 0, 0, 0, NULL,
+			SMP_MSG_FLAG_SYNC);
+	}
+
+	thread_unpin_from_current_cpu(thread);
 }
 
 
