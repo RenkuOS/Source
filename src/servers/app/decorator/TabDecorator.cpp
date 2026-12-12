@@ -798,9 +798,10 @@ TabDecorator::_SetTabLocation(Decorator::Tab* _tab, float location,
 	if (delta == 0.0)
 		return false;
 
-	// redraw old rect (1 pixel on the border must also be updated)
+	// redraw old rect (the border below the tab must also be updated, it
+	// is drawn differently under the tab)
 	BRect rect(tabRect);
-	rect.bottom++;
+	rect.bottom += max_c(fBorderWidth, 1);
 	if (updateRegion != NULL)
 		updateRegion->Include(rect);
 
@@ -816,7 +817,7 @@ TabDecorator::_SetTabLocation(Decorator::Tab* _tab, float location,
 
 	// redraw new rect as well
 	rect = tabRect;
-	rect.bottom++;
+	rect.bottom += max_c(fBorderWidth, 1);
 	if (updateRegion != NULL)
 		updateRegion->Include(rect);
 
