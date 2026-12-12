@@ -56,6 +56,9 @@ status_t vm_init(struct kernel_args *args);
 status_t vm_init_post_sem(struct kernel_args *args);
 status_t vm_init_post_thread(struct kernel_args *args);
 status_t vm_init_post_modules(struct kernel_args *args);
+void oom_killer_init(void);
+bool oom_killer_protects(const char* path);
+bigtime_t oom_killer_reclaim_deadline(team_id team);
 void vm_free_kernel_args(struct kernel_args *args);
 void vm_free_unused_boot_loader_range(addr_t start, addr_t end);
 page_num_t vm_allocate_early_physical_page(kernel_args *args, phys_addr_t maxAddress = 0);
@@ -140,6 +143,7 @@ status_t vm_put_physical_page_debug(addr_t vaddr, void* handle);
 
 void vm_get_info(system_info *info);
 uint32 vm_num_page_faults(void);
+void vm_get_user_fault_stats(int64* _faults, bigtime_t* _faultTime);
 off_t vm_available_memory(void);
 off_t vm_available_memory_debug(void);
 off_t vm_available_not_needed_memory(void);

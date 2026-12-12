@@ -247,7 +247,7 @@ static const size_t kMemoryReserveForPriority[] = {
 static ObjectCache** sPageMappingsObjectCaches;
 static uint32 sPageMappingsMask;
 
-static rw_lock sAreaCacheLock = RW_LOCK_INITIALIZER("area->cache");
+rw_lock sAreaCacheLock = RW_LOCK_INITIALIZER("area->cache");
 
 static rw_spinlock sAvailableMemoryLock = B_RW_SPINLOCK_INITIALIZER;
 static int64 sAvailableMemory;
@@ -257,6 +257,9 @@ static int64 sAvailableMemoryAndSwap;
 static int64 sNeededMemory;
 
 static uint32 sPageFaults;
+static int64 sUserFaultTime;
+	// microseconds user threads spent in page faults
+static int64 sUserFaults;
 static VMPhysicalPageMapper* sPhysicalPageMapper;
 
 
@@ -1756,8 +1759,13 @@ vm_create_anonymous_area(team_id team, const char *name, addr_t size,
 				status = B_WOULD_BLOCK;
 				goto err0;
 			}
-		} else
-			vm_page_reserve_pages(&reservation, reservedPages, priority);
+		} else if (!vm_page_reserve_pages_killable(&reservation,
+				reservedPages, priority)) {
+			// killed while waiting
+			reservedPages = 0;
+			status = B_INTERRUPTED;
+			goto err0;
+		}
 	}
 
 	if (wiring == B_CONTIGUOUS) {
@@ -2486,6 +2494,59 @@ vm_area_get_locked_cache(VMArea* area)
 		// the cache changed in the meantime
 		cache->Unlock();
 	}
+}
+
+
+/*!	Tells \a count about the memory every RAM cache that areas map
+	directly has committed: once with the team of its oldest area (its
+	owner, which may be the kernel) and \a cloner -1, then once for every
+	other team with an area of it. Only takes locks that are never held
+	while waiting for memory, so it can be used when memory runs out.
+	\a count must not block.
+*/
+void
+vm_count_committed_memory(void (*count)(team_id owner, team_id cloner,
+	off_t committed, void* data), void* data)
+{
+	VMAreas::ReadLock();
+	rw_lock_read_lock(&sAreaCacheLock);
+
+	VMAreasTree::Iterator it = VMAreas::GetIterator();
+	while (VMArea* area = it.Next()) {
+		// New areas go to the head of the cache's area list.
+		// (The guarded heap inserts its areas here before setting the cache.)
+		VMCache* cache = area->cache;
+		if (cache == NULL || cache->type != CACHE_TYPE_RAM
+			|| cache->areas.Last() != area) {
+			continue;
+		}
+
+		const team_id owner = area->address_space->ID();
+		const off_t committed = cache->Commitment();
+		count(owner, -1, committed, data);
+
+		// Areas join and leave the list with sAreaCacheLock held for
+		// writing (VMCache::InsertAreaLocked(), RemoveArea()).
+		// shortcut: teams past the first few that share a cache aren't told.
+		team_id seen[8];
+		int32 seenCount = 0;
+		for (VMArea* clone = cache->areas.First(); clone != area;
+				clone = cache->areas.GetNext(clone)) {
+			const team_id team = clone->address_space->ID();
+			bool known = team == owner;
+			for (int32 i = 0; i < seenCount && !known; i++)
+				known = seen[i] == team;
+			if (known)
+				continue;
+			if (seenCount == B_COUNT_OF(seen))
+				break;
+			seen[seenCount++] = team;
+			count(owner, team, committed, data);
+		}
+	}
+
+	rw_lock_read_unlock(&sAreaCacheLock);
+	VMAreas::ReadUnlock();
 }
 
 
@@ -3796,8 +3857,13 @@ vm_page_fault(addr_t address, addr_t faultAddress, bool isWrite, bool isExecute,
 	}
 
 	if (status == B_OK) {
+		const bigtime_t start = system_time();
 		status = vm_soft_fault(addressSpace, pageAddress, isWrite, isExecute,
 			isUser, NULL);
+		if (addressSpace != VMAddressSpace::Kernel()) {
+			atomic_add64(&sUserFaultTime, system_time() - start);
+			atomic_add64(&sUserFaults, 1);
+		}
 	}
 
 	if (status < B_OK) {
@@ -4395,6 +4461,17 @@ vm_num_page_faults(void)
 }
 
 
+/*!	How many page faults on user memory there were so far, and how long
+	threads spent in them. The OOM killer tells thrashing by them.
+*/
+void
+vm_get_user_fault_stats(int64* _faults, bigtime_t* _faultTime)
+{
+	*_faults = atomic_get64(&sUserFaults);
+	*_faultTime = atomic_get64(&sUserFaultTime);
+}
+
+
 off_t
 vm_available_memory(void)
 {
@@ -4502,6 +4579,17 @@ vm_try_reserve_internal(int64& pool, uint32 resource,
 	if (absoluteTimeout <= system_time())
 		return B_NO_MEMORY;
 
+	// A user request that may wait at all waits for the memory of a team the
+	// OOM killer is killing, however long that takes.
+	// At most ten seconds more, since a page fault waits with locks held.
+	if (priority == VM_PRIORITY_USER) {
+		const bigtime_t reclaim = std::min(
+			oom_killer_reclaim_deadline(team_get_current_team_id()),
+			system_time() + 10000000);
+		if (reclaim > absoluteTimeout)
+			absoluteTimeout = reclaim;
+	}
+
 	// loop until we're out of retries or the timeout occurs
 	int32 retries = 3;
 	do {
@@ -4520,7 +4608,17 @@ vm_try_reserve_internal(int64& pool, uint32 resource,
 			pool -= amount;
 			return B_OK;
 		}
-	} while (--retries > 0 && absoluteTimeout > system_time());
+
+		// Users wait their whole timeout: the OOM killer's victim takes
+		// longer to die than a few passes of the low resource handlers.
+		if (priority == VM_PRIORITY_USER) {
+			writeLocker.Unlock();
+			snooze_until(std::min(system_time() + 100000, absoluteTimeout),
+				B_SYSTEM_TIMEBASE);
+			writeLocker.Lock();
+		}
+	} while ((priority == VM_PRIORITY_USER || --retries > 0)
+		&& absoluteTimeout > system_time());
 
 	return B_NO_MEMORY;
 }
