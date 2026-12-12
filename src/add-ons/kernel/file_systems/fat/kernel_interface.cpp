@@ -584,17 +584,11 @@ dosfs_write_fs_stat(fs_volume* volume, const struct fs_info* info, uint32 mask)
 	uint32 labelOffset = ebsOffset + 5;
 	char* memoryLabel = fatVolume->pm_dev->si_name;
 	if (buffer[ebsOffset] == EXBOOTSIG) {
-		// double check the position by verifying the name presently stored there
-		char bpbLabel[SHORT_TO_UTF8_SIZE];
-		int length
-			= label_from_fat(buffer + labelOffset, reinterpret_cast<uchar*>(bpbLabel), fatVolume);
-		if (length >= 0 && strcmp(bpbLabel, memoryLabel) == 0) {
-			memcpy(buffer + labelOffset, fatLabel, LABEL_LENGTH);
-		} else {
-			INFORM("wfsstat: BPB position check failed\n");
-			block_cache_set_dirty(blockCache, 0, false, -1);
-			status = B_ERROR;
-		}
+		// The label's offset in the BPB is fixed, so comparing the name stored there with the
+		// mounted one (which comes from the root directory) checks no position. A rename that
+		// changed only one of the two copies leaves them different; writing the label regardless
+		// repairs such a volume at its next rename.
+		memcpy(buffer + labelOffset, fatLabel, LABEL_LENGTH);
 	}
 	block_cache_put(blockCache, 0);
 
