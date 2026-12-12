@@ -54,6 +54,24 @@ extern struct bluetooth_core_data_module_info* btCoreData;
 #define MAX_NUM_QUEUED_PACKETS 1
 #define NUM_BUFFERS 1
 
+// links whose ACL packets are counted apart, for when one goes away
+#define ACL_FLOW_HANDLES 8
+
+typedef struct acl_flow_slot {
+	uint16		handle;
+	int32		pending;	// sent, not yet completed
+} acl_flow_slot;
+
+// a link of the controller, for holding its data while it is secured
+typedef struct acl_link {
+	bool		used;
+	uint16		handle;
+	uint8		bdaddr[6];
+	bigtime_t	holdUntil;
+	int32		signalingLeft;	// bytes of an L2CAP signaling packet still
+								// to go in its fragments
+} acl_link;
+
 typedef struct bt_usb_dev bt_usb_dev;
 
 struct bt_usb_dev {
@@ -84,9 +102,6 @@ struct bt_usb_dev {
 	const	usb_endpoint_info*	bulk_out_ep;
 			uint16				max_packet_size_bulk_out;
 			int32				bulk_out_clearing;
-			int32				resendThreads;
-				// running clear_bulk_out_halt(): waited for at close
-			int32				closing;
 	const	usb_endpoint_info*	intr_in_ep;
 			uint16				max_packet_size_intr_in;
 
@@ -111,29 +126,79 @@ struct bt_usb_dev {
 	net_buffer*		nbufferRx[BT_DRIVER_RXCOVERAGE];
 	snet_buffer*	eventRx;
 
-	// for who ever needs preallocated buffers
+	// for who ever needs preallocated buffers: the buffers of the commands,
+	// parked by the USB completions and fetched by the stack's threads
 	struct list		snetBufferRecycleTrash;
+	mutex			trashLock;
+
+	// the TX lists are filled by the stack and emptied by
+	// sched_tx_processing(), which the USB completions call too
+	mutex			txLock;
+
+	// HCI flow control of the ACL packets (h2flow.cpp): the packets that
+	// waited for room are sent by this thread, not by the USB completion
+	// that learns about the room, which must not queue transfers
+	sem_id			txWakeUp;
+	thread_id		txThread;
+	int32			txQuit;
+	spinlock		aclFlowLock;
+	int32			aclCredits;		// room left in the controller, -1: unknown
+	int32			aclInFlight;	// an ACL transfer queued to the USB stack
+	int32			helperThreads;	// resend and recovery threads still running
+	bigtime_t		aclHoldUntil;	// a link being secured, not known which
+	int32			cmdCredits;		// commands the controller takes now
+	bigtime_t		cmdSentAt;
+	void*			cmdRetried;		// the command sent again once
+	uint8			eventPart[2 + 255];	// an event cut by a transfer,
+	size_t			eventPartLength;	// waiting for the rest
+	bigtime_t		aclNoCreditsSince;
+	bool			aclStarvedTold;		// no credits for long, told
+	int32			aclSent;		// for the syslog: ACL packets sent,
+	int32			aclCompleted;	// completed by the controller,
+	int32			aclQueued;		// waiting in the driver
+	bigtime_t		aclToldAt;
+	int32			aclMaxPackets;
+	uint16			aclMtu;
+	bool			aclReported;		// to be told in the syslog
+	acl_flow_slot	aclFlow[ACL_FLOW_HANDLES];
+	acl_link		aclLinks[ACL_FLOW_HANDLES];
 
 };
 
 bt_usb_dev* fetch_device(bt_usb_dev* dev, hci_id hid);
 
 
+static inline snet_buffer*
+trash_fetch(bt_usb_dev* bdev, uint16 size)
+{
+	mutex_lock(&bdev->trashLock);
+	snet_buffer* snbuf = snb_fetch(&bdev->snetBufferRecycleTrash, size);
+	mutex_unlock(&bdev->trashLock);
+	return snbuf;
+}
+
+
+static inline void
+trash_park(bt_usb_dev* bdev, snet_buffer* snbuf)
+{
+	mutex_lock(&bdev->trashLock);
+	snb_park(&bdev->snetBufferRecycleTrash, snbuf);
+	mutex_unlock(&bdev->trashLock);
+}
+
+
+// atomic: the state is changed from the USB completions too
 static inline uint32
 TEST_AND_SET(uint32 *byte, uint32 bit_mask)
 {
-	uint32 val = (*byte&bit_mask)!=0;
-	*byte |= bit_mask;
-	return val;
+	return (atomic_or((int32*)byte, bit_mask) & bit_mask) != 0;
 }
 
 
 static inline uint32
 TEST_AND_CLEAR(uint32* byte, uint32 bit_mask)
 {
-	uint32 val = (*byte&bit_mask)!=0;
-	*byte &= ~bit_mask;
-	return val;
+	return (atomic_and((int32*)byte, ~bit_mask) & bit_mask) != 0;
 }
 
 
