@@ -132,8 +132,9 @@ MonitorView::Draw(BRect updateRect)
 void
 MonitorView::GetPreferredSize(float* _width, float* _height)
 {
-	// not the size it has been given: it follows the scale
-	float size = 80.0f * ui_scale();
+	// not the size it has been given: it follows the scale, covering its
+	// 100% pixels scaled
+	float size = roundf(81.0f * ui_scale()) - 1;
 	if (_width != NULL)
 		*_width = size;
 	if (_height != NULL)
