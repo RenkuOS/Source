@@ -357,6 +357,12 @@ MediaWindow::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case B_FONTS_UPDATED:
+			// the items have their new widths
+			_UpdateListViewMinWidth();
+			BWindow::MessageReceived(message);
+			break;
+
 		case B_MEDIA_WEB_CHANGED:
 		case ML_SELECTED_NODE:
 		{
