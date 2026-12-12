@@ -86,6 +86,8 @@ public:
 			void				CopySelectionToClipboard();
 
 			void				FitToBounds();
+			bool				IsFittedToBounds() const
+									{ return fFittedToBounds; }
 			void				ForceOriginalSize(bool force)
 									{ fForceOriginalSize = force; }
 			void				SetZoom(float zoom,
@@ -196,6 +198,7 @@ private:
 
 			bool				fStretchToBounds;
 			bool				fForceOriginalSize;
+			bool				fFittedToBounds;
 			bool				fHideCursor;
 			bool				fScrollingBitmap;
 			bool				fCreatingSelection;
