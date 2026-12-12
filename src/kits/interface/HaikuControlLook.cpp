@@ -291,7 +291,8 @@ HaikuControlLook::DefaultLabelAlignment() const
 float
 HaikuControlLook::DefaultLabelSpacing() const
 {
-	return ceilf(6.0f * ui_scale());
+	// the spacing at 100%, scaled and rounded to whole pixels
+	return roundf(6.0f * ui_scale());
 }
 
 
@@ -832,38 +833,50 @@ HaikuControlLook::DrawScrollBarBorder(BView* view, BRect rect,
 
 	view->SetHighColor(tint_color(base, B_DARKEN_2_TINT));
 
-	// stroke a line around the entire scrollbar
+	// stroke a line around the entire scrollbar, as wide as the border the
+	// scroll bar leaves for it at the scale
 	// take care of border highlighting, scroll target is focus view
+	const int32 width = line_width(0);
 	if (isEnabled && isFocused) {
 		rgb_color borderColor = view->HighColor();
 		rgb_color highlightColor = ui_color(B_KEYBOARD_NAVIGATION_COLOR);
 
-		view->BeginLineArray(4);
+		view->BeginLineArray(4 * width);
 
-		view->AddLine(BPoint(rect.left + 1, rect.bottom),
-			BPoint(rect.right, rect.bottom), borderColor);
-		view->AddLine(BPoint(rect.right, rect.top + 1),
-			BPoint(rect.right, rect.bottom - 1), borderColor);
+		// each line's end pixels as blocks of the width, as at 100%
+		BRect outer = rect;
+		for (int32 i = 0; i < width; i++) {
+			view->AddLine(BPoint(outer.left + width, rect.bottom),
+				BPoint(outer.right, rect.bottom), borderColor);
+			view->AddLine(BPoint(rect.right, outer.top + width),
+				BPoint(rect.right, outer.bottom - width), borderColor);
 
-		if (orientation == B_HORIZONTAL) {
-			view->AddLine(BPoint(rect.left, rect.top + 1),
-				BPoint(rect.left, rect.bottom), borderColor);
-		} else {
-			view->AddLine(BPoint(rect.left, rect.top),
-				BPoint(rect.left, rect.bottom), highlightColor);
-		}
+			if (orientation == B_HORIZONTAL) {
+				view->AddLine(BPoint(rect.left, outer.top + width),
+					BPoint(rect.left, outer.bottom), borderColor);
+			} else {
+				view->AddLine(BPoint(rect.left, outer.top),
+					BPoint(rect.left, outer.bottom), highlightColor);
+			}
 
-		if (orientation == B_HORIZONTAL) {
-			view->AddLine(BPoint(rect.left, rect.top),
-				BPoint(rect.right, rect.top), highlightColor);
-		} else {
-			view->AddLine(BPoint(rect.left + 1, rect.top),
-				BPoint(rect.right, rect.top), borderColor);
+			if (orientation == B_HORIZONTAL) {
+				view->AddLine(BPoint(outer.left, rect.top),
+					BPoint(outer.right, rect.top), highlightColor);
+			} else {
+				view->AddLine(BPoint(outer.left + width, rect.top),
+					BPoint(outer.right, rect.top), borderColor);
+			}
+
+			rect.InsetBy(1, 1);
 		}
 
 		view->EndLineArray();
-	} else
-		view->StrokeRect(rect);
+	} else {
+		for (int32 i = 0; i < width; i++) {
+			view->StrokeRect(rect);
+			rect.InsetBy(1, 1);
+		}
+	}
 
 	view->PopState();
 }
@@ -1211,45 +1224,56 @@ HaikuControlLook::DrawScrollViewFrame(BView* view, BRect& rect,
 	}
 
 	rgb_color scrollbarFrameColor = tint_color(base, B_DARKEN_2_TINT);
+	rgb_color edgeLightColor = _EdgeColor(base, false, flags);
+	rgb_color edgeShadowColor = _EdgeColor(base, true, flags);
 
-	if (borderStyle == B_FANCY_BORDER)
-		_DrawOuterResessedFrame(view, rect, base, flags, borders);
+	// the lines as wide as the border BScrollView leaves for them at the
+	// scale: a fancy border's outer edge and frame line, or a plain frame
+	const int32 edgeWidth = line_width(0);
+	const int32 frameWidth = borderStyle == B_FANCY_BORDER
+		? line_width(1) : line_width(0);
+
+	if (borderStyle == B_FANCY_BORDER) {
+		draw_outer_recessed_frame(view, rect, edgeShadowColor,
+			edgeLightColor, flags, borders, edgeWidth);
+	}
 
 	if ((flags & B_FOCUSED) != 0) {
 		rgb_color focusColor = ui_color(B_KEYBOARD_NAVIGATION_COLOR);
-		_DrawFrame(view, rect, focusColor, focusColor, focusColor, focusColor,
-			borders);
+		draw_frame(view, rect, focusColor, focusColor, focusColor, focusColor,
+			borders, frameWidth);
 	} else {
-		_DrawFrame(view, rect, scrollbarFrameColor, scrollbarFrameColor,
-			scrollbarFrameColor, scrollbarFrameColor, borders);
+		draw_frame(view, rect, scrollbarFrameColor, scrollbarFrameColor,
+			scrollbarFrameColor, scrollbarFrameColor, borders, frameWidth);
 	}
 
 	if (excludeScrollCorner) {
-		horizontalScrollBarFrame.InsetBy(-1, -1);
+		// the scroll bars lie the frame line's width inside the border
+		horizontalScrollBarFrame.InsetBy(-frameWidth, -frameWidth);
 		// do not overdraw the top edge
-		horizontalScrollBarFrame.top += 2;
+		horizontalScrollBarFrame.top += frameWidth + 1;
 		borders = _borders;
 		borders &= ~B_TOP_BORDER;
-		_DrawOuterResessedFrame(view, horizontalScrollBarFrame, base,
-			flags, borders);
-		_DrawFrame(view, horizontalScrollBarFrame, scrollbarFrameColor,
+		draw_outer_recessed_frame(view, horizontalScrollBarFrame,
+			edgeShadowColor, edgeLightColor, flags, borders, edgeWidth);
+		draw_frame(view, horizontalScrollBarFrame, scrollbarFrameColor,
 			scrollbarFrameColor, scrollbarFrameColor, scrollbarFrameColor,
-			borders);
+			borders, frameWidth);
 
-		verticalScrollBarFrame.InsetBy(-1, -1);
+		verticalScrollBarFrame.InsetBy(-frameWidth, -frameWidth);
 		// do not overdraw the left edge
-		verticalScrollBarFrame.left += 2;
+		verticalScrollBarFrame.left += frameWidth + 1;
 		borders = _borders;
 		borders &= ~B_LEFT_BORDER;
-		_DrawOuterResessedFrame(view, verticalScrollBarFrame, base,
-			flags, borders);
-		_DrawFrame(view, verticalScrollBarFrame, scrollbarFrameColor,
+		draw_outer_recessed_frame(view, verticalScrollBarFrame,
+			edgeShadowColor, edgeLightColor, flags, borders, edgeWidth);
+		draw_frame(view, verticalScrollBarFrame, scrollbarFrameColor,
 			scrollbarFrameColor, scrollbarFrameColor, scrollbarFrameColor,
-			borders);
+			borders, frameWidth);
 
 		// exclude recessed frame
-		scrollCornerFillRect.top++;
-		scrollCornerFillRect.left++;
+		scrollCornerFillRect.top += frameWidth;
+		scrollCornerFillRect.left += frameWidth;
 	}
 
 	if (scrollCornerFillRect.IsValid()) {
