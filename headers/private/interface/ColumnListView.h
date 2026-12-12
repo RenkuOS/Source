@@ -405,6 +405,7 @@ private:
 									BRect& titleRect, BRect& outlineRect,
 									BRect& vScrollBarRect,
 									BRect& hScrollBarRect);
+			void				_LayoutChildren();
 
 			rgb_color 			fColorList[B_COLOR_TOTAL];
 			bool				fCustomColors;
