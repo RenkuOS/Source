@@ -177,7 +177,9 @@ TransportControlGroup::TransportControlGroup(BRect frame, bool useSkipButtons,
 	GroupLayout()->AddView(controlGroup);
 	fControlLayout = controlGroup->GroupLayout();
 	fControlLayout->AddView(buttonGroup, 0.6f);
-	fControlLayout->AddItem(BSpaceLayoutItem::CreateHorizontalStrut(5));
+	// 5 pixels at 100%, as many at the scale as a scale change makes it
+	fControlLayout->AddItem(
+		BSpaceLayoutItem::CreateHorizontalStrut(5 * ui_scale()));
 	fControlLayout->AddView(fMute);
 	fControlLayout->AddView(fVolumeSlider);
 	if (fPeakView != NULL)
@@ -190,7 +192,7 @@ TransportControlGroup::TransportControlGroup(BRect frame, bool useSkipButtons,
 	if (hInset < 0.0f)
 		hInset = 0.0f;
 
-	fSeekLayout->SetInsets(0, hInset, 5, 0);
+	fSeekLayout->SetInsets(0, hInset, 5 * ui_scale(), 0);
 	fControlLayout->SetInsets(inset, hInset, inset, inset);
 
 	BSize size = fControlLayout->MinSize();
@@ -541,6 +543,11 @@ TransportControlGroup::FontsUpdated()
 	float scale = fSymbolScale;
 	fSymbolScale = 0.0f;
 	SetSymbolScale(scale);
+
+	// the seek slider's right inset as when it was made
+	float left, top, right, bottom;
+	fSeekLayout->GetInsets(&left, &top, &right, &bottom);
+	fSeekLayout->SetInsets(left, top, 5 * ui_scale(), bottom);
 
 	BSize size = fControlLayout->MinSize();
 	size.width *= 3;
