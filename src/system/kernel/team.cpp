@@ -1242,7 +1242,8 @@ dump_teams(int argc, char** argv)
 
 	Used in the implementation of getppid (where a process can get its own
 	parent, only) as well as in user_process_info where the information is
-	available to anyone (allowing to display a tree of running processes)
+	available to any team that can see the target (allowing to display a tree
+	of running processes)
 */
 static pid_t
 _getppid(pid_t id)
@@ -1264,6 +1265,12 @@ _getppid(pid_t id)
 
 	Team* team = Team::GetAndLock(id);
 	if (team == NULL) {
+		errno = ESRCH;
+		return -1;
+	}
+
+	if (!team_is_visible(team)) {
+		team->UnlockAndReleaseReference();
 		errno = ESRCH;
 		return -1;
 	}
@@ -1788,7 +1795,7 @@ load_image_internal(char**& _flatArgs, size_t flatArgsSize, int32 argCount,
 	// inherit the parent's user/group and jail
 	inherit_parent_user_and_group(team, parent);
 	team->syscall_groups = atomic_get(&parent->syscall_groups);
-	team->jail = parent->jail;
+	atomic_set(&team->jail, atomic_get(&parent->jail));
 
 	// get a reference to the parent's I/O context -- we need it to create ours
 	parentIOContext = (parent->id == B_SYSTEM_TEAM) ? NULL : parent->io_context;
@@ -2240,7 +2247,7 @@ fork_team(void)
 	// Inherit the parent's user/group and jail.
 	inherit_parent_user_and_group(team, parentTeam);
 	team->syscall_groups = atomic_get(&parentTeam->syscall_groups);
-	team->jail = parentTeam->jail;
+	atomic_set(&team->jail, atomic_get(&parentTeam->jail));
 
 	// inherit signal handlers
 	team->InheritSignalActions(parentTeam);
@@ -3221,14 +3228,15 @@ bool
 team_is_visible(Team* team)
 {
 	Team* current = thread_get_current_thread()->team;
-	return current->jail < 0 || current->jail == team->jail;
+	int32 jail = atomic_get(&current->jail);
+	return jail < 0 || jail == atomic_get(&team->jail);
 }
 
 
 bool
 team_current_is_jailed(void)
 {
-	return thread_get_current_thread()->team->jail >= 0;
+	return atomic_get(&thread_get_current_thread()->team->jail) >= 0;
 }
 
 
@@ -4119,6 +4127,12 @@ getpgid(pid_t id)
 		return -1;
 	}
 
+	if (!team_is_visible(team)) {
+		team->UnlockAndReleaseReference();
+		errno = ESRCH;
+		return -1;
+	}
+
 	// get the team's process group ID
 	pid_t groupID = team->group_id;
 
@@ -4146,6 +4160,12 @@ getsid(pid_t id)
 	// get the team
 	Team* team = Team::GetAndLock(id);
 	if (team == NULL) {
+		errno = ESRCH;
+		return -1;
+	}
+
+	if (!team_is_visible(team)) {
+		team->UnlockAndReleaseReference();
 		errno = ESRCH;
 		return -1;
 	}
@@ -4551,14 +4571,24 @@ _user_enter_team_jail(void)
 {
 	Thread* thread = thread_get_current_thread();
 	Team* team = thread->team;
+	status_t result = B_OK;
 
-	// Only the main thread may jail the team, and only once.
+	// A jail cannot be entered twice and is inherited from here on. Children
+	// created before this call are not moved into the jail.
+	team->Lock();
 	if (team->main_thread == NULL || team->main_thread != thread
-			|| team->jail >= 0)
-		return B_NOT_ALLOWED;
+			|| atomic_get(&team->jail) >= 0) {
+		result = B_NOT_ALLOWED;
+	} else {
+		int32 jail = atomic_add(&sNextJailID, 1);
+		if (jail <= 0)
+			result = B_NO_MEMORY;
+		else
+			atomic_set(&team->jail, jail);
+	}
+	team->Unlock();
 
-	team->jail = atomic_add(&sNextJailID, 1);
-	return B_OK;
+	return result;
 }
 
 

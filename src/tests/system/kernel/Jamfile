@@ -104,6 +104,8 @@ SimpleTest spinlock_contention : spinlock_contention.cpp ;
 
 SimpleTest syscall_filter_test : syscall_filter_test.cpp : network ;
 
+SimpleTest team_jail_test : team_jail_test.cpp ;
+
 SimpleTest syscall_restart_test : syscall_restart_test.cpp
 	: network [ TargetLibsupc++ ] ;
 

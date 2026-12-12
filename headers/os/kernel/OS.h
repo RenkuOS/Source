@@ -271,7 +271,10 @@ extern status_t		_get_team_info(team_id id, team_info *info, size_t size);
 extern status_t		_get_next_team_info(int32 *cookie, team_info *info,
 						size_t size);
 
-/* Restricts the current team to a new jail; descendants inherit it. */
+/* Puts the current team into a new jail. Irreversible; only the main thread
+   may call it, and teams created afterwards inherit the jail. Teams created
+   before the call are not moved into it. A jailed team only sees and signals
+   teams in the same jail, and may not perform system-wide operations. */
 extern status_t		enter_team_jail(void);
 
 #define get_team_info(id, info) \

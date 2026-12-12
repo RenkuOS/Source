@@ -3210,8 +3210,7 @@ thread_check_permissions(const Thread* currentThread, const Thread* thread,
 	if (thread->team->id == team_get_kernel_team_id())
 		return false;
 
-	if (currentThread->team->jail >= 0
-			&& currentThread->team->jail != thread->team->jail)
+	if (!team_is_visible(thread->team))
 		return false;
 
 	if (thread->team == currentThread->team

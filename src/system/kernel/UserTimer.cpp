@@ -1662,8 +1662,8 @@ _user_set_clock(clockid_t clockID, bigtime_t time)
 			return B_BAD_VALUE;
 
 		case CLOCK_REALTIME:
-			// only root may set the time
-			if (geteuid() != 0)
+			// only root may set the time, and not from within a jail
+			if (geteuid() != 0 || team_current_is_jailed())
 				return B_NOT_ALLOWED;
 
 			set_real_time_clock_usecs(time);

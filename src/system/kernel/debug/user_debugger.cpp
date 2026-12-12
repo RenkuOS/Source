@@ -3074,8 +3074,8 @@ _user_disable_debugger(int state)
 status_t
 _user_install_default_debugger(port_id debuggerPort)
 {
-	// Do not allow non-root processes to install a default debugger.
-	if (geteuid() != 0)
+	// Do not allow non-root processes or jails to install a default debugger.
+	if (geteuid() != 0 || team_current_is_jailed())
 		return B_PERMISSION_DENIED;
 
 	// if supplied, check whether the port is a valid port

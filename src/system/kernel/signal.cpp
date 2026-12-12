@@ -1395,12 +1395,11 @@ has_signals_pending(Thread* thread)
 static bool
 has_permission_to_signal(Team* team)
 {
-	// get the current team and user
-	Team* currentTeam = thread_get_current_thread()->team;
-	uid_t currentUser = currentTeam->effective_uid;
+	// get the current user
+	uid_t currentUser = thread_get_current_thread()->team->effective_uid;
 
 	// Jailed teams may only signal teams in the same jail.
-	if (currentTeam->jail >= 0 && currentTeam->jail != team->jail)
+	if (!team_is_visible(team))
 		return false;
 
 	// root is omnipotent -- in the other cases the current user must match the
