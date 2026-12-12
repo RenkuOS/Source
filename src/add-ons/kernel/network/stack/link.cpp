@@ -174,8 +174,10 @@ LinkProtocol::Bind(const sockaddr* address)
 		// based handlers!
 		status_t status = register_device_handler(boundTo->device, fBoundType,
 			&LinkProtocol::_ReceiveData, this);
-		if (status != B_OK)
+		if (status != B_OK) {
+			put_device_interface(boundTo);
 			return status;
+		}
 	} else
 		fBoundType = 0;
 

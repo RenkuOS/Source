@@ -107,16 +107,20 @@ ethernet_frame_init(struct net_interface* interface, net_domain* domain,
 
 	status = stack->register_device_deframer(interface->device,
 		&ethernet_deframe);
-
-	put_module(NET_STACK_MODULE_NAME);
-
-	if (status != B_OK)
+	if (status != B_OK) {
+		put_module(NET_STACK_MODULE_NAME);
 		return status;
+	}
 
 	ethernet_frame_protocol* protocol
 		= new(std::nothrow) ethernet_frame_protocol;
-	if (protocol == NULL)
+	if (protocol == NULL) {
+		stack->unregister_device_deframer(interface->device);
+		put_module(NET_STACK_MODULE_NAME);
 		return B_NO_MEMORY;
+	}
+
+	put_module(NET_STACK_MODULE_NAME);
 
 	*_protocol = protocol;
 	return B_OK;
