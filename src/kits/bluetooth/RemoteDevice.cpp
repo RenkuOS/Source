@@ -36,7 +36,9 @@ bool
 RemoteDevice::IsTrustedDevice(void)
 {
 	CALLED();
-	return true;
+	// a link key is kept for it: it connects without pairing (known from
+	// the list of the paired devices, see GetRemoteDevices())
+	return fTrusted;
 }
 
 
@@ -69,6 +71,7 @@ RemoteDevice::GetRemoteDevices(LocalDevice* localDevice)
 		device.FindString("name", &rd->fFriendlyName);
 		device.FindUInt16("clock_offset", &rd->fClockOffset);
 		device.FindUInt8("pscan_rep_mode", &rd->fPageRepetitionMode);
+		device.FindBool("trusted", &rd->fTrusted);
 
 		rdList.AddItem(rd);
 	}
@@ -370,7 +373,9 @@ RemoteDevice::RemoteDevice(const bdaddr_t address, uint8 record[3])
 	fDiscovererLocalDevice(NULL),
 	fPageRepetitionMode(1),
 	fScanMode(0),
-	fClockOffset(0)
+	fClockOffset(0),
+	fFriendlyNameIsComplete(false),
+	fTrusted(false)
 {
 	CALLED();
 	fBdaddr = address;
@@ -385,7 +390,9 @@ RemoteDevice::RemoteDevice(const BString& address)
 	fDiscovererLocalDevice(NULL),
 	fPageRepetitionMode(1),
 	fScanMode(0),
-	fClockOffset(0)
+	fClockOffset(0),
+	fFriendlyNameIsComplete(false),
+	fTrusted(false)
 {
 	CALLED();
 	fBdaddr = bdaddrUtils::FromString((const char*)address.String());
