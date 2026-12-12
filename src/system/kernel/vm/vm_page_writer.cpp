@@ -632,8 +632,10 @@ ModifiedPageQueue::_PageWriter()
 			VMCache *cache = page->Cache();
 
 			// If the page is busy or its state has changed while we were
-			// locking the cache, just ignore it.
-			if (page->busy || page->State() != PAGE_STATE_MODIFIED)
+			// locking the cache, just ignore it. Also leave it alone while
+			// cut_area() waits for the writes of its cache to finish.
+			if (page->busy || page->State() != PAGE_STATE_MODIFIED
+				|| cache->PageWritesBlocked())
 				continue;
 
 			DEBUG_PAGE_ACCESS_START(page);

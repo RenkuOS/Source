@@ -49,6 +49,7 @@ public:
 									{ return rw_lock_write_lock(&fLock); }
 			void				WriteUnlock()
 									{ rw_lock_write_unlock(&fLock); }
+			bool				IsWriteLockedOnce() const;
 
 			int32				RefCount() const
 									{ return fRefCount; }
