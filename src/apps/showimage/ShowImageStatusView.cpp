@@ -29,9 +29,12 @@
 const float kHorzSpacing = 5.f;
 
 
+/*!	All of it is drawn again when it is resized: otherwise the frame edge it
+	drew while it was narrower, before its layout, would stay behind.
+*/
 ShowImageStatusView::ShowImageStatusView()
 	:
-	BView("statusview", B_WILL_DRAW),
+	BView("statusview", B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE),
 	fPreferredSize(0.0, 0.0)
 {
 	memset(fCellWidth, 0, sizeof(fCellWidth));
