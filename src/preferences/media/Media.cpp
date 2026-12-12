@@ -10,9 +10,11 @@
 
 #include "Media.h"
 
+#include <math.h>
 #include <stdio.h>
 
 #include <Catalog.h>
+#include <InterfaceDefs.h>
 #include <Locale.h>
 #include <StorageKit.h>
 #include <String.h>
@@ -24,7 +26,9 @@ Media::Media()
 	fIcons(),
 	fWindow(NULL)
 {
+	// the size at 100%
 	BRect rect(32, 64, 637, 462);
+	bool sizeAt100Percent = true;
 
 	BPath path;
 	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK) {
@@ -40,20 +44,41 @@ Media::Media()
 						i++;
 					i++;
 				}
-				int32 a, b, c, d;
+				// the size is saved at 100%, older settings have it in
+				// pixels
+				float a, b, c, d;
+				int32 e, f, g, h;
 				const char* scanString = " rect = %li,%li,%li,%li";
-				if (sscanf(&buffer[i], scanString, &a, &b, &c, &d) == 4) {
-					if (c - a >= rect.IntegerWidth()) {
-						rect.left = a;
-						rect.right = c;
-					}
-					if (d - b >= rect.IntegerHeight()) {
-						rect.top = b;
-						rect.bottom = d;
-					}
+				const char* scanString100
+					= " rect at 100%% = %f,%f,%f,%f";
+				if (sscanf(&buffer[i], scanString100, &a, &b, &c, &d) == 4) {
+					sizeAt100Percent = true;
+				} else if (sscanf(&buffer[i], scanString, &e, &f, &g, &h)
+						== 4) {
+					a = e;
+					b = f;
+					c = g;
+					d = h;
+					sizeAt100Percent = false;
+				} else
+					continue;
+
+				if (c - a >= rect.Width()) {
+					rect.left = a;
+					rect.right = c;
+				}
+				if (d - b >= rect.Height()) {
+					rect.top = b;
+					rect.bottom = d;
 				}
 			}
 		}
+	}
+
+	if (sizeAt100Percent) {
+		const float scaling = ui_scale();
+		rect.right = roundf(rect.left + (rect.Width() + 1) * scaling - 1);
+		rect.bottom = roundf(rect.top + (rect.Height() + 1) * scaling - 1);
 	}
 
 	MediaListItem::SetIcons(&fIcons);
