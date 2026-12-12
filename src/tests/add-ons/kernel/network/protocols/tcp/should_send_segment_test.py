@@ -7,7 +7,12 @@ wait for the window to open instead of going out as a runt segment.
 Sender-side silly window avoidance and the Nagle algorithm are separate
 mechanisms (RFC 1122 4.2.3.4); TCP_NODELAY only disables the latter.
 The short tail of the queued data still goes out at once, with or
-without TCP_NODELAY, so interactive latency is unchanged."""
+without TCP_NODELAY, so interactive latency is unchanged.
+
+A window update goes out once the window that can be advertised has
+opened by one full segment, or half the receive buffer (RFC 1122
+4.2.3.3: min(RCV.BUFF/2, Eff.snd.MSS)), not only at twice the segment
+size."""
 from pathlib import Path
 import os
 import subprocess
@@ -166,6 +171,30 @@ main()
 	endpoint.fSendMaxSegments = 0;
 	assert(!endpoint._ShouldSendSegment(segment, kMaxSegmentSize,
 		kMaxSegmentSize, 0));
+
+	// Window updates: all that was advertised has been received, and the
+	// window can now open by one full segment. That is enough for an
+	// update (it used to take two segments); a byte less is not.
+	reset(0);
+	endpoint.fOptions = 0;
+	endpoint.fReceiveNext = tcp_sequence(5000);
+	endpoint.fReceiveMaxAdvertised = tcp_sequence(5000);
+	segment.advertised_window = kMaxSegmentSize;
+	assert(endpoint._ShouldSendSegment(segment, 0, kMaxSegmentSize, 0));
+
+	reset(0);
+	endpoint.fOptions = 0;
+	endpoint.fReceiveNext = tcp_sequence(5000);
+	endpoint.fReceiveMaxAdvertised = tcp_sequence(5000);
+	segment.advertised_window = kMaxSegmentSize - 1;
+	assert(!endpoint._ShouldSendSegment(segment, 0, kMaxSegmentSize, 0));
+
+	// Half the receive buffer is enough even below one segment.
+	reset(0);
+	endpoint.fOptions = 0;
+	sock.receive.buffer_size = 2000;
+	segment.advertised_window = 1000;
+	assert(endpoint._ShouldSendSegment(segment, 0, kMaxSegmentSize, 0));
 
 	printf("all _ShouldSendSegment checks passed\n");
 	return 0;
