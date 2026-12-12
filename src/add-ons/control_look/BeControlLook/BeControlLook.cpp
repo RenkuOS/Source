@@ -75,14 +75,14 @@ BeControlLook::DefaultLabelAlignment() const
 float
 BeControlLook::DefaultLabelSpacing() const
 {
-	return ceilf(be_plain_font->Size() / 2.0);
+	return ceilf(6.0f * ui_scale());
 }
 
 
 float
 BeControlLook::DefaultItemSpacing() const
 {
-	return ceilf(be_plain_font->Size() * 0.85);
+	return ceilf(10.2f * ui_scale());
 }
 
 

@@ -35,8 +35,11 @@ All rights reserved.
 #define _TITLE_VIEW_H
 
 
+#include <math.h>
+
 #include <Cursor.h>
 #include <DataIO.h>
+#include <InterfaceDefs.h>
 #include <ObjectList.h>
 #include <View.h>
 
@@ -55,6 +58,28 @@ const int32 kTitleColumnLeftExtraMargin = 11;
 const int32 kTitleColumnRightExtraMargin = 5;
 const int32 kTitleColumnExtraMargin = kTitleColumnLeftExtraMargin
 	+ kTitleColumnRightExtraMargin;
+
+// the margins around a column, at the user interface scale
+inline float
+TitleColumnLeftMargin()
+{
+	return roundf(kTitleColumnLeftExtraMargin * ui_scale());
+}
+
+
+inline float
+TitleColumnRightMargin()
+{
+	return roundf(kTitleColumnRightExtraMargin * ui_scale());
+}
+
+
+inline float
+TitleColumnMargin()
+{
+	return TitleColumnLeftMargin() + TitleColumnRightMargin();
+}
+
 const int32 kMinColumnWidth = 20;
 const int32 kRemoveTitleMargin = 10;
 

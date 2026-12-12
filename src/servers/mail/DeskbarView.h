@@ -39,6 +39,7 @@ public:
 	virtual				~DeskbarView();
 
 	virtual void		Draw(BRect updateRect);
+	virtual void		FrameResized(float width, float height);
 	virtual void		AttachedToWindow();
 	static DeskbarView*	Instantiate(BMessage* data);
 	virtual	status_t	Archive(BMessage* data, bool deep = true) const;
