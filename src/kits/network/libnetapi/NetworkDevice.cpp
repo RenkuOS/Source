@@ -125,6 +125,17 @@ do_request<ieee80211req>(ieee80211req& request, const char* name, int option)
 }
 
 
+//! Copy an SSID, which is not NUL-terminated, into a name buffer.
+static void
+copy_ssid(char* name, size_t size, const void* ssid, size_t length)
+{
+	if (length > size - 1)
+		length = size - 1;
+	memcpy(name, ssid, length);
+	name[length] = '\0';
+}
+
+
 //! Read a 16 bit little endian value
 static uint16
 read_le16(uint8*& data, int32& length)
@@ -300,8 +311,8 @@ parse_ie(wireless_network& network, uint8* _ie, int32 ieLength)
 		TRACE("ie type %u\n", ie->type);
 		switch (ie->type) {
 			case IEEE80211_ELEMID_SSID:
-				strlcpy(network.name, (char*)ie->data,
-					min_c(ie->length + 1, (int)sizeof(network.name)));
+				copy_ssid(network.name, sizeof(network.name), ie->data,
+					ie->length);
 				break;
 			case IEEE80211_ELEMID_RSN:
 				parse_ie_rsn(network, ie);
@@ -355,14 +366,14 @@ parse_ie(wireless_network& network, struct ieee80211req_scan_result& result)
 
 
 static bool
-get_ssid_from_ie(char* name, uint8* _ie, int32 ieLength)
+get_ssid_from_ie(char* name, size_t size, uint8* _ie, int32 ieLength)
 {
 	struct ie_data* ie = (ie_data*)_ie;
 
 	while (ieLength > 1) {
 		switch (ie->type) {
 			case IEEE80211_ELEMID_SSID:
-				strlcpy(name, (char*)ie->data, min_c(ie->length + 1, 32));
+				copy_ssid(name, size, ie->data, ie->length);
 				return true;
 		}
 
@@ -374,9 +385,9 @@ get_ssid_from_ie(char* name, uint8* _ie, int32 ieLength)
 
 
 static bool
-get_ssid_from_ie(char* name, struct ieee80211req_sta_info& info)
+get_ssid_from_ie(char* name, size_t size, struct ieee80211req_sta_info& info)
 {
-	return get_ssid_from_ie(name, (uint8*)&info + info.isi_ie_off,
+	return get_ssid_from_ie(name, size, (uint8*)&info + info.isi_ie_off,
 		info.isi_ie_len);
 }
 
@@ -390,7 +401,7 @@ fill_wireless_network(wireless_network& network,
 		IEEE80211_ADDR_LEN);
 	network.signal_strength = info.isi_rssi;
 	network.noise_level = info.isi_noise;
-	network.flags |= (info.isi_capinfo & IEEE80211_CAPINFO_PRIVACY) != 0
+	network.flags = (info.isi_capinfo & IEEE80211_CAPINFO_PRIVACY) != 0
 		? B_NETWORK_IS_ENCRYPTED : 0;
 
 	network.authentication_mode = 0;
@@ -452,8 +463,8 @@ get_scan_results(const char* device, wireless_network*& networks, uint32& count)
 			= (ieee80211req_scan_result*)entry;
 
 		char networkName[32];
-		strlcpy(networkName, (char*)(result + 1),
-			min_c((int)sizeof(networkName), result->isr_ssid_len + 1));
+		copy_ssid(networkName, sizeof(networkName), result + 1,
+			result->isr_ssid_len);
 
 		wireless_network* network = new wireless_network;
 		fill_wireless_network(*network, networkName, *result);
@@ -506,8 +517,8 @@ get_scan_result(const char* device, wireless_network& network, uint32 index,
 			= (ieee80211req_scan_result*)entry;
 
 		char networkName[32];
-		strlcpy(networkName, (char*)(result + 1),
-			min_c((int)sizeof(networkName), result->isr_ssid_len + 1));
+		copy_ssid(networkName, sizeof(networkName), result + 1,
+			result->isr_ssid_len);
 
 		if (index == count || (address != NULL && !memcmp(
 				address->LinkLevelAddress(), result->isr_bssid,
@@ -562,9 +573,10 @@ get_station(const char* device, wireless_network& network, uint32 index,
 		ieee80211req_sta_info* info = (ieee80211req_sta_info*)entry;
 
 		char networkName[32];
-		get_ssid_from_ie(networkName, *info);
+		bool hasName = get_ssid_from_ie(networkName, sizeof(networkName),
+			*info);
 		if (index == count || address != NULL
-			|| (name != NULL && !strcmp(networkName, name))) {
+			|| (name != NULL && hasName && !strcmp(networkName, name))) {
 			fill_wireless_network(network, *info);
 			return B_OK;
 		}
