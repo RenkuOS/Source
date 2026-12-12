@@ -336,6 +336,39 @@ BTab::DrawLabel(BView* owner, BRect frame)
 		frame.right = center.x + originalFrame.Height() / 2;
 	}
 
+	const float scale = ui_scale();
+	if (scale != 1.0f && rotation == 0.0f && Label() != NULL
+		&& fTabView != NULL) {
+		// Put the baseline where it is at 100%, scaled: centred at the
+		// scale, the label of an inactive tab sat up to a pixel lower. The
+		// look insets the frame by whole lines no wider than their 100%
+		// pixels scaled, which gives its insets at 100%.
+		const BRect tabFrame = fTabView->TabFrame(fTabView->IndexOf(this));
+		const float top100 = ceilf((frame.top - tabFrame.top) / scale
+			- 0.25f);
+		const float bottom100 = ceilf((tabFrame.bottom - frame.bottom)
+			/ scale - 0.25f);
+		const float height100 = roundf((tabFrame.Height() + 1) / scale) - 1
+			- top100 - bottom100;
+
+		BFont font;
+		owner->GetFont(&font);
+		font_height fontHeight;
+		font.GetHeight(&fontHeight);
+		const float baseline = frame.top + (int)((frame.Height()
+				- ceilf(fontHeight.ascent) - ceilf(fontHeight.descent) + 1)
+			* 0.5f) + ceilf(fontHeight.ascent);
+
+		font.SetSize(font.Size() / scale);
+		font.GetHeight(&fontHeight);
+		const float baseline100 = top100 + (int)((height100
+				- ceilf(fontHeight.ascent) - ceilf(fontHeight.descent) + 1)
+			* 0.5f) + ceilf(fontHeight.ascent);
+
+		frame.OffsetBy(0, tabFrame.top
+			+ floorf(baseline100 * scale + 0.001f) - baseline);
+	}
+
 	BAffineTransform transform;
 	transform.RotateBy(center, rotation * M_PI / 180.0f);
 	owner->SetTransform(transform);
