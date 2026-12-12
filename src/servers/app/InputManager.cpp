@@ -87,15 +87,16 @@ InputManager::PutStream(EventStream* stream)
 
 
 void
-InputManager::UpdateScreenBounds(BRect bounds, int32 rotation)
+InputManager::UpdateScreenBounds(BRect bounds, int32 rotation,
+	bool internalPanelOn)
 {
 	BAutolock _(this);
 
 	for (int32 i = fUsedStreams.CountItems(); i-- > 0;) {
-		fUsedStreams.ItemAt(i)->UpdateScreenBounds(bounds, rotation);
+		fUsedStreams.ItemAt(i)->UpdateScreenBounds(bounds, rotation, internalPanelOn);
 	}
 
 	for (int32 i = fFreeStreams.CountItems(); i-- > 0;) {
-		fFreeStreams.ItemAt(i)->UpdateScreenBounds(bounds, rotation);
+		fFreeStreams.ItemAt(i)->UpdateScreenBounds(bounds, rotation, internalPanelOn);
 	}
 }
