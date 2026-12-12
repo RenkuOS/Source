@@ -306,6 +306,10 @@ yarrow_init()
 	if (sRandomEnv == NULL)
 		return B_NO_MEMORY;
 
+	// The kernel's secure_get_random() has no generator of its own.
+	for (int i = 0; i < 4; i++)
+		secure_random_add_entropy(chrand(sRandomEnv));
+
 	uint64 value;
 	dprintf("random: %s\n", hardware_random_value(&value)
 		? "seeded from the CPU's random number instructions"
@@ -334,6 +338,7 @@ yarrow_rng_read(void* cookie, void *_buffer, size_t *_numBytes)
 	if (sRandomCount >= NK/8) {
 		sRandomCount = 0;
 		reseed(sRandomEnv, 1);
+		secure_random_add_entropy(chrand(sRandomEnv));
 	}
 
 	/* ToDo: Yes, i know this is not the way we should do it. What we really should do is
@@ -380,4 +385,5 @@ yarrow_enqueue_randomness(const uint64 value)
 {
 	CALLED();
 	chseed(sRandomEnv, value);
+	secure_random_add_entropy(value);
 }

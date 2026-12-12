@@ -21,6 +21,8 @@
 static uint32	sFastLast	= 0;
 static uint32	sLast		= 0;
 static uint32	sSecureLast	= 0;
+static uint32	sSecurePool[2];
+	// entropy from secure_random_add_entropy()
 
 
 #ifdef HARDWARE_RANDOM_X86
@@ -242,19 +244,55 @@ secure_random_value()
 {
 	static int32 count = 0;
 
+	// The other inputs can be guessed, so mix in the CPU's random number
+	// generator (from the first call, which picks the stack protector's
+	// value) and what the random driver passed in once it was up. One RDRAND
+	// is enough for 32 bits of result, and much cheaper than RDSEED.
+	uint32 hardware = 0;
+#ifdef HARDWARE_RANDOM_X86
+	if (hardware_random_works())
+		hardware_random32(hardware, false);
+#endif
+
 	uint32 data[8];
 	data[0] = atomic_add(&count, 1);
 	data[1] = system_time();
 	data[2] = find_thread(NULL);
 	data[3] = smp_get_current_cpu();
 	data[4] = real_time_clock();
-	data[5] = sFastLast;
-	data[6] = sLast;
+	data[5] = sFastLast ^ sSecurePool[0] ^ hardware;
+	data[6] = sLast ^ sSecurePool[1];
 	data[7] = sSecureLast;
 
 	uint32 random = hash(data);
 	sSecureLast = random;
 	return random;
+}
+
+
+/*!	Mixes \a value into the state of secure_random_value(). The random driver
+	passes values from its generator and from hardware entropy sources.
+	Doesn't block or lock: like above, a concurrent update may get lost.
+*/
+void
+secure_random_add_entropy(uint64 value)
+{
+	uint32 data[8];
+	data[0] = sSecurePool[0];
+	data[1] = sSecurePool[1];
+	data[2] = (uint32)value;
+	data[3] = (uint32)(value >> 32);
+	data[4] = system_time();
+	data[5] = sSecureLast;
+	data[6] = 0;
+	data[7] = 0;
+
+	uint32 first = hash(data);
+	data[7] = 1;
+	uint32 second = hash(data);
+
+	sSecurePool[0] = first;
+	sSecurePool[1] = second;
 }
 
 
