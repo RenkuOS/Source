@@ -17,6 +17,7 @@
 #include <SystemCatalog.h>
 #include <View.h>
 
+#include <math.h>
 #include <stdio.h>
 
 
@@ -28,7 +29,27 @@ using BPrivate::gSystemCatalog;
 		B_TRANSLATION_CONTEXT, (comment))
 
 
-#define kTEXT_MARGIN	8
+static const float kTextMargin = 8;
+static const float kTruncateSlack = 2;
+
+
+/*!	The margin at the sides of a cell's text, at the user interface scale.
+*/
+static float
+text_margin()
+{
+	return roundf(kTextMargin * ui_scale());
+}
+
+
+/*!	The width text is truncated to in a cell \a width wide, the text's room
+	between the margins: as at 100%, it may reach a little into them.
+*/
+static float
+truncate_width(float width)
+{
+	return width + roundf(kTruncateSlack * ui_scale());
+}
 
 
 BTitledColumn::BTitledColumn(const char* title, float width, float minWidth,
@@ -47,10 +68,10 @@ BTitledColumn::BTitledColumn(const char* title, float width, float minWidth,
 void
 BTitledColumn::DrawTitle(BRect rect, BView* parent)
 {
-	float width = rect.Width() - (2 * kTEXT_MARGIN);
+	float width = rect.Width() - 2 * text_margin();
 	BString out_string(fTitle);
 
-	parent->TruncateString(&out_string, B_TRUNCATE_END, width + 2);
+	parent->TruncateString(&out_string, B_TRUNCATE_END, truncate_width(width));
 	DrawString(out_string.String(), parent, rect);
 }
 
@@ -65,7 +86,7 @@ BTitledColumn::GetColumnName(BString* into) const
 void
 BTitledColumn::DrawString(const char* string, BView* parent, BRect rect)
 {
-	float width = rect.Width() - (2 * kTEXT_MARGIN);
+	float width = rect.Width() - 2 * text_margin();
 	float y;
 	BFont font;
 	font_height	finfo;
@@ -78,16 +99,16 @@ BTitledColumn::DrawString(const char* string, BView* parent, BRect rect)
 	switch (Alignment()) {
 		default:
 		case B_ALIGN_LEFT:
-			parent->MovePenTo(rect.left + kTEXT_MARGIN, y);
+			parent->MovePenTo(rect.left + text_margin(), y);
 			break;
 
 		case B_ALIGN_CENTER:
-			parent->MovePenTo(rect.left + kTEXT_MARGIN
+			parent->MovePenTo(rect.left + text_margin()
 				+ ((width - font.StringWidth(string)) / 2), y);
 			break;
 
 		case B_ALIGN_RIGHT:
-			parent->MovePenTo(rect.right - kTEXT_MARGIN
+			parent->MovePenTo(rect.right - text_margin()
 				- font.StringWidth(string), y);
 			break;
 	}
@@ -114,14 +135,17 @@ BTitledColumn::Title(BString* forTitle) const
 float
 BTitledColumn::FontHeight() const
 {
-	return fFontHeight;
+	// that of the font now, which a scale change may have made larger
+	font_height fh;
+	be_plain_font->GetHeight(&fh);
+	return fh.descent + fh.leading;
 }
 
 
 float
 BTitledColumn::GetPreferredWidth(BField *_field, BView* parent) const
 {
-	return parent->StringWidth(fTitle.String()) + 2 * kTEXT_MARGIN;
+	return parent->StringWidth(fTitle.String()) + 2 * text_margin();
 }
 
 
@@ -203,7 +227,7 @@ BStringColumn::BStringColumn(const char* title, float width, float minWidth,
 void
 BStringColumn::DrawField(BField* _field, BRect rect, BView* parent)
 {
-	float width = rect.Width() - (2 * kTEXT_MARGIN);
+	float width = rect.Width() - 2 * text_margin();
 	BStringField* field = static_cast<BStringField*>(_field);
 	float fieldWidth = field->Width();
 	bool updateNeeded = width != fieldWidth;
@@ -212,7 +236,8 @@ BStringColumn::DrawField(BField* _field, BRect rect, BView* parent)
 		BString out_string(field->String());
 		float preferredWidth = parent->StringWidth(out_string.String());
 		if (width < preferredWidth) {
-			parent->TruncateString(&out_string, fTruncate, width + 2);
+			parent->TruncateString(&out_string, fTruncate,
+				truncate_width(width));
 			field->SetClippedString(out_string.String());
 		} else
 			field->SetClippedString("");
@@ -229,7 +254,7 @@ float
 BStringColumn::GetPreferredWidth(BField *_field, BView* parent) const
 {
 	BStringField* field = static_cast<BStringField*>(_field);
-	return parent->StringWidth(field->String()) + 2 * kTEXT_MARGIN;
+	return parent->StringWidth(field->String()) + 2 * text_margin();
 }
 
 
@@ -320,7 +345,7 @@ BDateColumn::BDateColumn(const char* title, float width, float minWidth,
 void
 BDateColumn::DrawField(BField* _field, BRect rect, BView* parent)
 {
-	float width = rect.Width() - (2 * kTEXT_MARGIN);
+	float width = rect.Width() - 2 * text_margin();
 	BDateField* field = (BDateField*)_field;
 
 	if (field->Width() != rect.Width()) {
@@ -357,7 +382,8 @@ BDateColumn::DrawField(BField* _field, BRect rect, BView* parent)
 		if (font.StringWidth(dateString) > width) {
 			BString out_string(dateString);
 
-			parent->TruncateString(&out_string, B_TRUNCATE_MIDDLE, width + 2);
+			parent->TruncateString(&out_string, B_TRUNCATE_MIDDLE,
+				truncate_width(width));
 			strcpy(dateString, out_string.String());
 		}
 		field->SetClippedString(dateString);
@@ -421,7 +447,7 @@ BSizeColumn::DrawField(BField* _field, BRect rect, BView* parent)
 	BString printedSize;
 	BString string;
 
-	float width = rect.Width() - (2 * kTEXT_MARGIN);
+	float width = rect.Width() - 2 * text_margin();
 
 	double value = ((BSizeField*)_field)->Size();
 	parent->GetFont(&font);
@@ -470,7 +496,7 @@ BSizeColumn::DrawField(BField* _field, BRect rect, BView* parent)
 		}
 	}
 
-	parent->TruncateString(&string, B_TRUNCATE_MIDDLE, width + 2);
+	parent->TruncateString(&string, B_TRUNCATE_MIDDLE, truncate_width(width));
 	DrawString(string.String(), parent, rect);
 }
 
@@ -530,8 +556,8 @@ BIntegerColumn::DrawField(BField *field, BRect rect, BView* parent)
 	BString string;
 
 	fNumberFormat.Format(string, (int32)((BIntegerField*)field)->Value());
-	float width = rect.Width() - (2 * kTEXT_MARGIN);
-	parent->TruncateString(&string, B_TRUNCATE_MIDDLE, width + 2);
+	float width = rect.Width() - 2 * text_margin();
+	parent->TruncateString(&string, B_TRUNCATE_MIDDLE, truncate_width(width));
 	DrawString(string.String(), parent, rect);
 }
 
@@ -565,9 +591,10 @@ GraphColumn::DrawField(BField* field, BRect rect, BView* parent)
 	else if (percentValue < 0.0)
 		percentValue = 0.0;
 
+	const float scale = ui_scale();
 	BRect graphRect(rect);
-	graphRect.InsetBy(5, 3);
-	parent->StrokeRoundRect(graphRect, 2.5, 2.5);
+	graphRect.InsetBy(roundf(5 * scale), roundf(3 * scale));
+	parent->StrokeRoundRect(graphRect, 2.5 * scale, 2.5 * scale);
 
 	if (percentValue > 0.0) {
 		graphRect.InsetBy(1, 1);
@@ -638,7 +665,7 @@ BBitmapColumn::DrawField(BField* field, BRect rect, BView* parent)
 		switch (Alignment()) {
 			default:
 			case B_ALIGN_LEFT:
-				x = rect.left + kTEXT_MARGIN;
+				x = rect.left + text_margin();
 				break;
 
 			case B_ALIGN_CENTER:
@@ -646,7 +673,7 @@ BBitmapColumn::DrawField(BField* field, BRect rect, BView* parent)
 				break;
 
 			case B_ALIGN_RIGHT:
-				x = rect.right - kTEXT_MARGIN - r.Width();
+				x = rect.right - text_margin() - r.Width();
 				break;
 		}
 		// setup drawing mode according to bitmap color space,
