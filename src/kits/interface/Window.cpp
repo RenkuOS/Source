@@ -3482,14 +3482,20 @@ BWindow::_MergeFontsUpdated(BMessage* message)
 		if (next->FindFloat("be:ui scale ratio", &nextRatio) == B_OK) {
 			next->ReplaceFloat("be:ui scale ratio", ratio * nextRatio);
 			next->RemoveName("be:old item spacing");
+			next->RemoveName("be:old ui scale");
 		} else {
 			next->AddFloat("be:ui scale ratio", ratio);
 			next->RemoveName("be:item spacing");
 			next->AddFloat("be:item spacing",
 				message->GetFloat("be:item spacing", 0));
+			next->RemoveName("be:ui scale");
+			next->AddFloat("be:ui scale",
+				message->GetFloat("be:ui scale", 0));
 		}
 		next->AddFloat("be:old item spacing",
 			message->GetFloat("be:old item spacing", 0));
+		next->AddFloat("be:old ui scale",
+			message->GetFloat("be:old ui scale", 0));
 	}
 
 	queue->Unlock();
