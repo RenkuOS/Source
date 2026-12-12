@@ -115,6 +115,8 @@ protected:
 	virtual void RestoreWindowState(AttributeStreamNode*);
 	virtual void RestoreWindowState(const BMessage&);
 	virtual void RestoreState(const BMessage&);
+	using BContainerWindow::SaveWindowState;
+	virtual void SaveWindowState(AttributeStreamNode*);
 
 	virtual void AddMenus();
 	virtual void AddFileMenu(BMenu* menu);
@@ -150,6 +152,8 @@ protected:
 private:
 	bool SwitchDirToDesktopIfNeeded(entry_ref &ref);
 	void AdjustButton();
+	void PlaceControls(float oldScale, float scale);
+	float ClientSpace(float spacing) const;
 	bool SelectChildInParent(const entry_ref* parent, const node_ref* child);
 	void OpenSelectionCommon(BMessage*);
 

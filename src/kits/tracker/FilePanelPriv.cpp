@@ -35,6 +35,7 @@ All rights reserved.
 
 #include "FilePanelPriv.h"
 
+#include <math.h>
 #include <string.h>
 
 #include <Alert.h>
@@ -590,6 +591,98 @@ TFilePanel::SetClientObject(BFilePanel* panel)
 }
 
 
+/*!	The room an application left between the pose view and the buttons
+	for views of its own, as Backgrounds does for its image preview, given
+	the \a spacing the controls are placed with.
+*/
+float
+TFilePanel::ClientSpace(float spacing) const
+{
+	// not the default button, which its default frame makes taller
+	const BView* cancelButton = FindView("cancel button");
+	if (cancelButton == NULL)
+		return 0;
+
+	const float space = cancelButton->Frame().top - spacing
+		- fPoseContainer->Frame().bottom;
+	return space > 0 ? space : 0;
+}
+
+
+void
+TFilePanel::PlaceControls(float oldScale, float scale)
+{
+	// The controls are placed by hand, as in Init(): place them again for
+	// new font sizes. The window takes its new size afterwards, so the
+	// controls that follow its right or bottom side stay in place.
+	BRect windRect(Bounds());
+	const float spacing = be_control_look->ComposeSpacing(B_USE_SMALL_SPACING);
+
+	// Room left for views of an application's own keeps its 100% size,
+	// scaled; the spacing it is measured from was that at the old scale.
+	float clientSpace = 0;
+	if (oldScale > 0 && scale > 0) {
+		const float space100
+			= roundf(ClientSpace(spacing * oldScale / scale) / oldScale);
+		clientSpace = roundf(space100 * scale);
+	}
+
+	// the menu bar takes its new height later
+	float menuBarHeight;
+	fMenuBar->GetPreferredSize(NULL, &menuBarHeight);
+
+	float height;
+	fDirMenuField->GetPreferredSize(NULL, &height);
+	fDirMenuField->MoveTo(spacing, menuBarHeight + spacing);
+	fDirMenuField->ResizeTo(spacing * 50, height);
+	fDirMenuField->MenuBar()->SetMaxContentWidth(spacing * 50 - 26.0f);
+
+	BButton* defaultButton = dynamic_cast<BButton*>(
+		FindView("default button"));
+	BButton* cancelButton = dynamic_cast<BButton*>(FindView("cancel button"));
+	if (defaultButton == NULL || cancelButton == NULL)
+		return;
+
+	// Init() measures the default button before it is made the default,
+	// which grows it
+	const bool isDefault = defaultButton->IsDefault();
+	if (isDefault) {
+		defaultButton->MakeDefault(false);
+		defaultButton->InvalidateLayout();
+	}
+
+	BSize preferred = defaultButton->PreferredSize();
+	const BRect defaultButtonRect = BRect(BPoint(
+		windRect.Width() - (preferred.Width() + spacing
+			+ be_control_look->GetScrollBarWidth()),
+		windRect.Height() - (preferred.Height() + spacing)),
+		preferred);
+	defaultButton->MoveTo(defaultButtonRect.LeftTop());
+	defaultButton->ResizeTo(preferred);
+	if (isDefault)
+		defaultButton->MakeDefault(true);
+
+	preferred = cancelButton->PreferredSize();
+	cancelButton->MoveTo(defaultButtonRect.LeftTop()
+		- BPoint(preferred.Width() + spacing, 0));
+	cancelButton->ResizeTo(preferred);
+
+	if (fTextControl != NULL) {
+		fTextControl->MoveTo(spacing, defaultButtonRect.top);
+		fTextControl->ResizeTo(spacing * 28,
+			fTextControl->PreferredSize().Height());
+	}
+
+	BRect rect;
+	rect.left = spacing;
+	rect.top = fDirMenuField->Frame().bottom + spacing;
+	rect.right = windRect.Width() - spacing;
+	rect.bottom = defaultButtonRect.top - spacing - clientSpace;
+	fPoseContainer->MoveTo(rect.LeftTop());
+	fPoseContainer->ResizeTo(rect.Size());
+}
+
+
 void
 TFilePanel::AdjustButton()
 {
@@ -967,13 +1060,48 @@ TFilePanel::RestoreWindowState(AttributeStreamNode* node)
 	if (!node)
 		return;
 
+	// saved at 100% by BContainerWindow::SaveWindowState()
 	const char* rectAttributeName = kAttrWindowFrame;
 	BRect frame(Frame());
 	if (node->Read(rectAttributeName, 0, B_RECT_TYPE, sizeof(BRect), &frame) == sizeof(BRect)) {
+		const float scalingFactor = ui_scale();
+		// sized as BWindow sizes a window on a change of the scale
+		frame.left *= scalingFactor;
+		frame.top *= scalingFactor;
+		frame.right = (frame.right + 1) * scalingFactor - 1;
+		frame.bottom = (frame.bottom + 1) * scalingFactor - 1;
+
 		MoveTo(frame.LeftTop());
-		ResizeTo(frame.Width(), frame.Height());
+		ResizeTo(roundf(frame.Width()), roundf(frame.Height()));
 	}
 	fStateNeedsSaving = false;
+}
+
+
+/*!	Saves the frame without the room an application left for views of its
+	own, which it adds again when it shows the panel.
+*/
+void
+TFilePanel::SaveWindowState(AttributeStreamNode* node)
+{
+	_inherited::SaveWindowState(node);
+
+	const float clientSpace
+		= ClientSpace(be_control_look->ComposeSpacing(B_USE_SMALL_SPACING));
+	if (node == NULL || clientSpace <= 0 || TargetModel() == NULL
+		|| TargetModel()->IsRoot()) {
+		return;
+	}
+
+	// at 100%, as BContainerWindow::SaveWindowState() saves it
+	BRect frame(Frame());
+	frame.bottom -= clientSpace;
+	const float scalingFactor = ui_scale();
+	frame.left /= scalingFactor;
+	frame.top /= scalingFactor;
+	frame.right = (frame.right + 1) / scalingFactor - 1;
+	frame.bottom = (frame.bottom + 1) / scalingFactor - 1;
+	node->Write(kAttrWindowFrame, 0, B_RECT_TYPE, sizeof(BRect), &frame);
 }
 
 
@@ -1428,6 +1556,12 @@ TFilePanel::MessageReceived(BMessage* message)
 			}
 			break;
 		}
+
+		case B_FONTS_UPDATED:
+			PlaceControls(message->GetFloat("be:old ui scale", ui_scale()),
+				message->GetFloat("be:ui scale", ui_scale()));
+			_inherited::MessageReceived(message);
+			break;
 
 		default:
 			_inherited::MessageReceived(message);

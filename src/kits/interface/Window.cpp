@@ -17,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <algorithm>
+
 #include <Application.h>
 #include <AppMisc.h>
 #include <AppServerLink.h>
@@ -73,6 +75,20 @@
 #define _ZOOM_				'_WZO'
 #define _SEND_BEHIND_		'_WSB'
 #define _SEND_TO_FRONT_		'_WSF'
+
+static const uint32 kMsgScaleFrame = '_WSc';
+
+
+/*!	A size limit at a new user interface scale; "none" stays so. A limit
+	covers one pixel more than it says, the pixels are scaled, as are a
+	window's frame in _ScaleFrame().
+*/
+static float
+scaled_limit(float limit, float ratio)
+{
+	return limit > 0 && limit < 32768
+		? roundf((limit + 1) * ratio) - 1 : limit;
+}
 
 
 void do_minimize_team(BRect zoomRect, team_id team, bool zoom);
@@ -1361,7 +1377,15 @@ FrameMoved(origin);
 
 		case B_LAYOUT_WINDOW:
 		{
-			Layout(false);
+			// A window about to take its size for a new scale is laid out
+			// once it has it, not at its old size first.
+			BMessageQueue* queue = MessageQueue();
+			queue->Lock();
+			bool scaling = queue->FindMessage(kMsgScaleFrame, 0) != NULL;
+			queue->Unlock();
+
+			if (!scaling)
+				Layout(false);
 			break;
 		}
 
@@ -1374,8 +1398,91 @@ FrameMoved(origin);
 
 		case B_FONTS_UPDATED:
 		{
+			// The fonts are already those of the last change: when another
+			// one is waiting, it takes this one's scale change along, and
+			// the views go through the update once.
+			if (_MergeFontsUpdated(message))
+				break;
+
+			// With the scale, a window keeps its size in scaled units, as if
+			// it had been opened at the new scale, unless the application
+			// sizes it itself.
+			float ratio;
+			bool scale = message->FindFloat("be:ui scale ratio", &ratio)
+					== B_OK
+				&& (fLook == B_TITLED_WINDOW_LOOK
+					|| fLook == B_DOCUMENT_WINDOW_LOOK
+					|| fLook == B_FLOATING_WINDOW_LOOK
+					|| fLook == B_MODAL_WINDOW_LOOK);
+
+			BMessageQueue* queue = MessageQueue();
+			queue->Lock();
+			bool pending = queue->FindMessage(kMsgScaleFrame, 0) != NULL;
+			queue->Unlock();
+
+			// A window that shrinks does so before its views take the
+			// smaller fonts; one that grows, after. Either way, a list
+			// scrolled to its end never has room for more items than it
+			// had, so it keeps the items it showed.
+			bool shrinkFirst = scale && !pending && ratio < 1;
+			if (shrinkFirst)
+				_ScaleFrame(Frame(), ratio, false);
+
+			// Without the scale, a side the minimum size of the layout held
+			// keeps following it, so that a window that grew with the fonts
+			// shrinks with them again. One the user made larger stays so.
+			bool followMin = !scale && !pending
+				&& (fFlags & B_AUTO_UPDATE_SIZE_LIMITS) != 0;
+			bool atMinWidth = followMin
+				&& Frame().Width() <= ceilf(fMinWidth);
+			bool atMinHeight = followMin
+				&& Frame().Height() <= ceilf(fMinHeight);
+
 			fTopView->_FontsUpdated(message);
+
+			BRect frame = Frame();
 			target->MessageReceived(message);
+
+			if (atMinWidth || atMinHeight) {
+				UpdateSizeLimits();
+				ResizeTo(atMinWidth ? fMinWidth : Frame().Width(),
+					atMinHeight ? fMinHeight : Frame().Height());
+			}
+
+			if (shrinkFirst) {
+				if (frame == Frame())
+					_ScaleFrameDone();
+			} else if (scale && frame == Frame()) {
+				// one still waiting takes this change, too
+				queue->Lock();
+				BMessage* waiting = queue->FindMessage(kMsgScaleFrame, 0);
+				float waitingRatio;
+				bool merged = waiting != NULL
+					&& waiting->FindFloat("ratio", &waitingRatio) == B_OK
+					&& waiting->ReplaceFloat("ratio", waitingRatio * ratio)
+						== B_OK;
+				queue->Unlock();
+
+				if (!merged) {
+					// once the views have taken their new sizes
+					BMessage scaleFrame(kMsgScaleFrame);
+					scaleFrame.AddFloat("ratio", ratio);
+					PostMessage(&scaleFrame, this);
+				}
+			}
+			break;
+		}
+
+		case kMsgScaleFrame:
+		{
+			// From the frame the window has now: a change after this one
+			// may have shrunk it in the meantime.
+			float ratio;
+			if (message->FindFloat("ratio", &ratio) != B_OK)
+				break;
+
+			_ScaleFrame(Frame(), ratio, true);
+			_ScaleFrameDone();
 			break;
 		}
 
@@ -1383,6 +1490,26 @@ FrameMoved(origin);
 		{
 			fTopView->_ControlLookUpdated(message);
 			target->MessageReceived(message);
+			break;
+		}
+
+		case B_VIEW_RESIZED:
+		{
+			// A view posts this on every resize, with its size then. One
+			// with another size than the view has now is stale: one with
+			// the current size follows. Passed on, a view sizing itself
+			// from its font (Terminal) would take an old size in a new
+			// font after a scale change.
+			BView* view = dynamic_cast<BView*>(target);
+			int32 width, height;
+			if (view != NULL && view->Window() == this
+				&& message->FindInt32("width", &width) == B_OK
+				&& message->FindInt32("height", &height) == B_OK
+				&& (width != view->Bounds().IntegerWidth()
+					|| height != view->Bounds().IntegerHeight())) {
+				break;
+			}
+			BLooper::DispatchMessage(message, target);
 			break;
 		}
 
@@ -2868,6 +2995,9 @@ BWindow::_InitData(BRect frame, const char* title, window_look look,
 
 	fMinimized = false;
 
+	fScaleAtMinWidth = false;
+	fScaleAtMinHeight = false;
+
 	fMaxZoomHeight = 32768.0;
 	fMaxZoomWidth = 32768.0;
 	fMinHeight = 0.0;
@@ -3226,6 +3356,151 @@ BWindow::_CreateTopView()
 	// we can't use AddChild() because this is the top view
 	fTopView->_CreateSelf();
 	STRACE(("BuildTopView ended\n"));
+}
+
+
+/*!	Resizes the window from \a frame by the \a ratio of a change of the user
+	interface scale, and the size limits with it. _ScaleFrameDone() finishes
+	the change.
+*/
+void
+BWindow::_ScaleFrame(BRect frame, float ratio, bool updateSizeLimits)
+{
+	// Start from the frame an earlier change meant the window to have
+	// before size limits, rounding and the screen got in the way, unless it
+	// has been moved or resized since. Otherwise a window would creep over a
+	// series of changes. A side that has only grown to its minimum since,
+	// or shrunk to its maximum, as when a layout learns its new minimum
+	// later, is still the one the change gave it.
+	const BRect& taken = fScaleTakenFrame;
+	bool intact = frame.LeftTop() == taken.LeftTop()
+		&& (frame.Width() == taken.Width()
+			|| (frame.Width() > taken.Width() && frame.Width() == fMinWidth)
+			|| (frame.Width() < taken.Width() && frame.Width() == fMaxWidth))
+		&& (frame.Height() == taken.Height()
+			|| (frame.Height() > taken.Height()
+				&& frame.Height() == fMinHeight)
+			|| (frame.Height() < taken.Height()
+				&& frame.Height() == fMaxHeight));
+
+	// A side the minimum size of the layout holds ends at the new minimum,
+	// as in a window opened at the new scale: text doesn't scale exactly,
+	// and the ratio would make it a little larger or smaller. One the user
+	// made larger is scaled by the ratio. A side keeps doing what it did at
+	// the last change unless the window has been resized since: a minimum
+	// that grew past the size the ratio gave it doesn't make it follow.
+	if ((fFlags & B_AUTO_UPDATE_SIZE_LIMITS) == 0) {
+		fScaleAtMinWidth = false;
+		fScaleAtMinHeight = false;
+	} else if (!intact) {
+		fScaleAtMinWidth = frame.Width() <= ceilf(fMinWidth);
+		fScaleAtMinHeight = frame.Height() <= ceilf(fMinHeight);
+	}
+
+	if (updateSizeLimits && (fFlags & B_AUTO_UPDATE_SIZE_LIMITS) != 0)
+		UpdateSizeLimits();
+	else {
+		// limits in pixels, set by the application, or those the layout
+		// will set again
+		float minWidth, maxWidth, minHeight, maxHeight;
+		GetSizeLimits(&minWidth, &maxWidth, &minHeight, &maxHeight);
+		SetSizeLimits(scaled_limit(minWidth, ratio),
+			scaled_limit(maxWidth, ratio),
+			scaled_limit(minHeight, ratio),
+			scaled_limit(maxHeight, ratio));
+	}
+
+	BRect target = intact ? fScaleFrame : frame;
+	target.right = target.left + (target.Width() + 1) * ratio - 1;
+	target.bottom = target.top + (target.Height() + 1) * ratio - 1;
+
+	BRect screen = BScreen(this).Frame();
+	ResizeTo(std::min(roundf(target.Width()), screen.Width()),
+		std::min(roundf(target.Height()), screen.Height()));
+	MoveTo(target.LeftTop());
+	fScaleFrame = target;
+}
+
+
+/*!	Lays the window out at the size _ScaleFrame() gave it, and keeps it on
+	screen, with its new border. A side that follows the minimum size of the
+	layout is given the new minimum instead.
+*/
+void
+BWindow::_ScaleFrameDone()
+{
+	Layout(false);
+
+	// A window that shrinks does so before its views take their new sizes,
+	// within its old size limits scaled. Text doesn't scale exactly, so a
+	// minimum may now be smaller than that: a side held larger than meant
+	// takes the size it was meant to have, or a window at its minimum would
+	// grow a little with every change.
+	float width = roundf(fScaleFrame.Width());
+	float height = roundf(fScaleFrame.Height());
+	if (Frame().Width() > width || Frame().Height() > height) {
+		ResizeTo(std::min(Frame().Width(), width),
+			std::min(Frame().Height(), height));
+		Layout(false);
+	}
+
+	if (fScaleAtMinWidth || fScaleAtMinHeight) {
+		// the minimum the layout has given above is the size meant now
+		if ((fScaleAtMinWidth && Frame().Width() != fMinWidth)
+			|| (fScaleAtMinHeight && Frame().Height() != fMinHeight)) {
+			ResizeTo(fScaleAtMinWidth ? fMinWidth : Frame().Width(),
+				fScaleAtMinHeight ? fMinHeight : Frame().Height());
+			Layout(false);
+		}
+		if (fScaleAtMinWidth)
+			fScaleFrame.right = fScaleFrame.left + Frame().Width();
+		if (fScaleAtMinHeight)
+			fScaleFrame.bottom = fScaleFrame.top + Frame().Height();
+	}
+
+	MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
+	fScaleTakenFrame = Frame();
+}
+
+
+/*!	Hands the scale change in \a message on to a B_FONTS_UPDATED waiting in
+	the queue, which then covers both. Returns whether there was one, so that
+	\a message can be skipped.
+*/
+bool
+BWindow::_MergeFontsUpdated(BMessage* message)
+{
+	_DequeueAll();
+
+	BMessageQueue* queue = MessageQueue();
+	queue->Lock();
+
+	BMessage* next = queue->FindMessage(B_FONTS_UPDATED, 0);
+	float ratio;
+	if (next != NULL
+		&& message->FindFloat("be:ui scale ratio", &ratio) == B_OK) {
+		float nextRatio;
+		if (next->FindFloat("be:ui scale ratio", &nextRatio) == B_OK) {
+			next->ReplaceFloat("be:ui scale ratio", ratio * nextRatio);
+			next->RemoveName("be:old item spacing");
+			next->RemoveName("be:old ui scale");
+		} else {
+			next->AddFloat("be:ui scale ratio", ratio);
+			next->RemoveName("be:item spacing");
+			next->AddFloat("be:item spacing",
+				message->GetFloat("be:item spacing", 0));
+			next->RemoveName("be:ui scale");
+			next->AddFloat("be:ui scale",
+				message->GetFloat("be:ui scale", 0));
+		}
+		next->AddFloat("be:old item spacing",
+			message->GetFloat("be:old item spacing", 0));
+		next->AddFloat("be:old ui scale",
+			message->GetFloat("be:old ui scale", 0));
+	}
+
+	queue->Unlock();
+	return next != NULL;
 }
 
 

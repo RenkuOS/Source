@@ -58,6 +58,7 @@
 #include "LineBuffer.h"
 #include "StyleBuffer.h"
 #include "TextGapBuffer.h"
+#include "TextInput.h"
 #include "UndoBuffer.h"
 #include "WidthBuffer.h"
 
@@ -169,7 +170,10 @@ struct BTextView::LayoutData {
 		  bottomInset(0),
 		  valid(false),
 		  overridden(false),
-		  followsSystemFont(false)
+		  defaultInsets(false),
+		  followsSystemFont(false),
+		  defaultHInset(0),
+		  defaultVInset(0)
 	{
 	}
 
@@ -182,8 +186,12 @@ struct BTextView::LayoutData {
 	BSize				preferred;
 	bool				valid : 1;
 	bool				overridden : 1;
+	bool				defaultInsets : 1;
+		// the insets include the default ones below
 	bool				followsSystemFont;
 		// the text uses be_plain_font; only used when not stylable
+	float				defaultHInset;
+	float				defaultVInset;
 };
 
 
@@ -839,9 +847,14 @@ BTextView::FrameResized(float newWidth, float newHeight)
 {
 	BView::FrameResized(newWidth, newHeight);
 
-	// frame resized in _AutoResize() instead
-	if (fResizable)
+	if (fResizable) {
+		// Following the text, it resized its container in _AutoResize()
+		// itself. Without one its parent resized it, and the text rect
+		// follows, as in DoLayout().
+		if (fContainerView == NULL && (Flags() & B_SUPPORTS_LAYOUT) == 0)
+			_ResetTextRect();
 		return;
+	}
 
 	if (fWrap) {
 		// recalculate line breaks
@@ -908,6 +921,22 @@ BTextView::MessageReceived(BMessage* message)
 			if (!fStylable && fLayoutData->followsSystemFont) {
 				SetFontAndColor(0, fText->Length(), be_plain_font,
 					B_FONT_FAMILY_AND_STYLE | B_FONT_SIZE, NULL);
+			}
+			if (fLayoutData->defaultInsets && !fLayoutData->overridden) {
+				// the default insets follow the label spacing and the scale
+				float oldHInset = fLayoutData->defaultHInset;
+				float oldVInset = fLayoutData->defaultVInset;
+				_UpdateDefaultInsets();
+				fLayoutData->leftInset += fLayoutData->defaultHInset
+					- oldHInset;
+				fLayoutData->rightInset += fLayoutData->defaultHInset
+					- oldHInset;
+				fLayoutData->topInset += fLayoutData->defaultVInset
+					- oldVInset;
+				fLayoutData->bottomInset += fLayoutData->defaultVInset
+					- oldVInset;
+				InvalidateLayout();
+				_ResetTextRect();
 			}
 			BView::MessageReceived(message);
 			break;
@@ -2897,6 +2926,15 @@ BTextView::_ValidateLayoutData()
 
 	// compute our minimal size
 	BSize min(lineHeight * 3, lineHeight);
+	float extraWidth = 5 * lineHeight;
+	if (ui_scale() != 1.0f) {
+		// the sizes at 100%, scaled
+		float lineHeight100 = ceilf(text_view_line_height_at_100(this));
+		min.width = scale_layout_size(lineHeight100 * 3);
+		min.height = std::max(lineHeight,
+			scale_layout_size(lineHeight100));
+		extraWidth = roundf(5 * lineHeight100 * ui_scale());
+	}
 	min.width += fLayoutData->leftInset + fLayoutData->rightInset;
 	min.height += fLayoutData->topInset + fLayoutData->bottomInset;
 
@@ -2906,7 +2944,7 @@ BTextView::_ValidateLayoutData()
 	fLayoutData->preferred.height = _TextHeight();
 
 	if (fWrap)
-		fLayoutData->preferred.width = min.width + 5 * lineHeight;
+		fLayoutData->preferred.width = min.width + extraWidth;
 	else {
 		float maxWidth = fLines->MaxWidth() + fLayoutData->leftInset + fLayoutData->rightInset;
 		if (maxWidth < min.width)
@@ -6162,15 +6200,26 @@ BTextView::_UpdateInsets(const BRect& rect)
 		? bounds.bottom - rect.bottom : 0;
 
 	// only add default insets if text rect is set to bounds
-	if (rect == bounds && (fEditable || fSelectable)) {
-		float hPadding = be_control_look->DefaultLabelSpacing();
-		float hInset = floorf(hPadding / 2.0f);
-		float vInset = 1;
-		fLayoutData->leftInset += hInset;
-		fLayoutData->topInset += vInset;
-		fLayoutData->rightInset += hInset;
-		fLayoutData->bottomInset += vInset;
+	fLayoutData->defaultInsets = rect == bounds && (fEditable || fSelectable);
+	if (fLayoutData->defaultInsets) {
+		_UpdateDefaultInsets();
+		fLayoutData->leftInset += fLayoutData->defaultHInset;
+		fLayoutData->topInset += fLayoutData->defaultVInset;
+		fLayoutData->rightInset += fLayoutData->defaultHInset;
+		fLayoutData->bottomInset += fLayoutData->defaultVInset;
 	}
+}
+
+
+/*!	Computes the insets _UpdateInsets() adds to a text rect that fills the
+	bounds, from the label spacing and the user interface scale.
+*/
+void
+BTextView::_UpdateDefaultInsets()
+{
+	float hPadding = be_control_look->DefaultLabelSpacing();
+	fLayoutData->defaultHInset = floorf(hPadding / 2.0f);
+	fLayoutData->defaultVInset = std::max(1.0f, roundf(ui_scale()));
 }
 
 

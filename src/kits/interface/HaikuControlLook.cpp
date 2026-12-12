@@ -83,14 +83,15 @@ HaikuControlLook::DefaultLabelAlignment() const
 float
 HaikuControlLook::DefaultLabelSpacing() const
 {
-	return ceilf(be_plain_font->Size() / 2.0);
+	return ceilf(6.0f * ui_scale());
 }
 
 
 float
 HaikuControlLook::DefaultItemSpacing() const
 {
-	return ceilf(be_plain_font->Size() * 0.85);
+	// the spacing at 100%, scaled, so that it is twice as large at 200%
+	return roundf(ceilf(10.2f) * ui_scale());
 }
 
 
@@ -2090,6 +2091,32 @@ HaikuControlLook::DrawSplitter(BView* view, BRect& rect, const BRect& updateRect
 // #pragma mark -
 
 
+/*!	How many pixels wide each of the \a lines of a frame around \a rect is
+	drawn: a pixel at 100%, scaled, so that a frame is as thick as the room
+	BBox and BTabView leave for it. Not more than \a rect has room for, as
+	for a box used as separator.
+*/
+static int32
+frame_line_width(const BRect& rect, int32 lines, uint32 borders)
+{
+	int32 width = (int32)std::max(1.0f, roundf(ui_scale()));
+	if (width == 1)
+		return 1;
+
+	const int32 horizontal = ((borders & BControlLook::B_TOP_BORDER) != 0)
+		+ ((borders & BControlLook::B_BOTTOM_BORDER) != 0);
+	const int32 vertical = ((borders & BControlLook::B_LEFT_BORDER) != 0)
+		+ ((borders & BControlLook::B_RIGHT_BORDER) != 0);
+	if (horizontal > 0)
+		width = std::min(width,
+			(rect.IntegerHeight() + 1) / (horizontal * lines));
+	if (vertical > 0)
+		width = std::min(width, (rect.IntegerWidth() + 1) / (vertical * lines));
+
+	return std::max((int32)1, width);
+}
+
+
 void
 HaikuControlLook::DrawBorder(BView* view, BRect& rect, const BRect& updateRect,
 	const rgb_color& base, border_style borderStyle, uint32 flags,
@@ -2106,11 +2133,18 @@ HaikuControlLook::DrawBorder(BView* view, BRect& rect, const BRect& updateRect,
 	if ((flags & B_FOCUSED) != 0)
 		scrollbarFrameColor = ui_color(B_KEYBOARD_NAVIGATION_COLOR);
 
-	if (borderStyle == B_FANCY_BORDER)
-		_DrawOuterResessedFrame(view, rect, base, flags, borders);
+	const int32 width = frame_line_width(rect,
+		borderStyle == B_FANCY_BORDER ? 2 : 1, borders);
 
-	_DrawFrame(view, rect, scrollbarFrameColor, scrollbarFrameColor,
-		scrollbarFrameColor, scrollbarFrameColor, borders);
+	if (borderStyle == B_FANCY_BORDER) {
+		for (int32 i = 0; i < width; i++)
+			_DrawOuterResessedFrame(view, rect, base, flags, borders);
+	}
+
+	for (int32 i = 0; i < width; i++) {
+		_DrawFrame(view, rect, scrollbarFrameColor, scrollbarFrameColor,
+			scrollbarFrameColor, scrollbarFrameColor, borders);
+	}
 }
 
 
@@ -2213,14 +2247,22 @@ HaikuControlLook::DrawGroupFrame(BView* view, BRect& rect, const BRect& updateRe
 	rgb_color bevelLight = tint_color(base, 0.8);
 	rgb_color bevelShadow = tint_color(base, 1.03);
 
-	_DrawFrame(view, rect, bevelShadow, bevelShadow, bevelLight, bevelLight,
-		borders);
+	const int32 width = frame_line_width(rect, 3, borders);
 
-	_DrawFrame(view, rect, frameColor, frameColor, frameColor, frameColor,
-		borders);
+	for (int32 i = 0; i < width; i++) {
+		_DrawFrame(view, rect, bevelShadow, bevelShadow, bevelLight,
+			bevelLight, borders);
+	}
 
-	_DrawFrame(view, rect, bevelLight, bevelLight, bevelShadow, bevelShadow,
-		borders);
+	for (int32 i = 0; i < width; i++) {
+		_DrawFrame(view, rect, frameColor, frameColor, frameColor, frameColor,
+			borders);
+	}
+
+	for (int32 i = 0; i < width; i++) {
+		_DrawFrame(view, rect, bevelLight, bevelLight, bevelShadow,
+			bevelShadow, borders);
+	}
 }
 
 
@@ -2367,6 +2409,41 @@ HaikuControlLook::DrawLabel(BView* view, const char* label, const rgb_color& bas
 }
 
 
+/*!	Whether BFont::TruncateString() with B_TRUNCATE_END would change \a string,
+	decided as it does, with one server round trip instead of its two.
+*/
+static bool
+needs_end_truncation(const BFont& font, const BString& string, float width)
+{
+	int32 charCount = string.CountChars();
+	if (charCount == 0)
+		return false;
+
+	float* escapements = new(std::nothrow) float[charCount];
+	if (escapements == NULL)
+		return true;
+
+	font.GetEscapements(string.String(), charCount, NULL, escapements);
+
+	// as truncate_string() measures it
+	width += 1.f / 128;
+	const float fontSize = font.Size();
+	float totalWidth = 0;
+	bool truncate = false;
+	for (int32 i = 0; i < charCount; i++) {
+		float charWidth = escapements[i] * fontSize;
+		if (totalWidth + charWidth > width) {
+			truncate = true;
+			break;
+		}
+		totalWidth += charWidth;
+	}
+
+	delete[] escapements;
+	return truncate;
+}
+
+
 void
 HaikuControlLook::DrawLabel(BView* view, const char* label, const BBitmap* icon,
 	BRect rect, const BRect& updateRect, const rgb_color& base, uint32 flags,
@@ -2408,7 +2485,8 @@ HaikuControlLook::DrawLabel(BView* view, const char* label, const BBitmap* icon,
 	BFont font;
 	view->GetFont(&font);
 
-	font.TruncateString(&truncatedLabel, B_TRUNCATE_END, availableWidth);
+	if (needs_end_truncation(font, truncatedLabel, availableWidth))
+		font.TruncateString(&truncatedLabel, B_TRUNCATE_END, availableWidth);
 	width += ceilf(font.StringWidth(truncatedLabel.String()));
 
 	font_height fontHeight;
@@ -2450,7 +2528,7 @@ HaikuControlLook::GetFrameInsets(frame_type frameType, uint32 flags, float& _lef
 
 	switch (frameType) {
 		case B_BUTTON_FRAME:
-			inset = (flags & B_DEFAULT_BUTTON) != 0 ? 5 : 2;
+			inset = 2;
 			break;
 		case B_GROUP_FRAME:
 		case B_MENU_FIELD_FRAME:
@@ -2462,7 +2540,13 @@ HaikuControlLook::GetFrameInsets(frame_type frameType, uint32 flags, float& _lef
 			break;
 	}
 
-	inset = ceilf(inset * (be_plain_font->Size() / 12.0f));
+	inset = ceilf(inset * ui_scale());
+
+	if (frameType == B_BUTTON_FRAME && (flags & B_DEFAULT_BUTTON) != 0) {
+		// 3 more at 100%, scaled as BButton::MakeDefault() grows a button
+		// without a layout, so that both are as large at any scale
+		inset += std::max(1.0f, roundf(3 * ui_scale()));
+	}
 
 	_left = inset;
 	_top = inset;
@@ -2598,15 +2682,18 @@ HaikuControlLook::_DrawButtonFrame(BView* view, BRect& rect,
 		edgeShadowColor = _EdgeColor(defaultIndicatorColor, true, flags);
 
 		// draw default button indicator
-		// Allow a 1-pixel border of the background to come through.
-		rect.InsetBy(1, 1);
+		// Allow a 1-pixel border of the background to come through. Both
+		// follow the scale, as the frame insets do.
+		float scale = ui_scale();
+		float gap = std::max(1.0f, roundf(scale));
+		int32 width = (int32)(std::max(1.0f, roundf(3 * scale)) - gap);
+		rect.InsetBy(gap, gap);
 
 		view->SetHighColor(defaultIndicatorColor);
-		view->StrokeRoundRect(rect, leftTopRadius, leftTopRadius);
-		rect.InsetBy(1, 1);
-
-		view->StrokeRoundRect(rect, leftTopRadius, leftTopRadius);
-		rect.InsetBy(1, 1);
+		for (int32 i = 0; i < width; i++) {
+			view->StrokeRoundRect(rect, leftTopRadius, leftTopRadius);
+			rect.InsetBy(1, 1);
+		}
 	} else {
 		cornerBgColor = background;
 		if ((flags & B_BLEND_FRAME) != 0) {
