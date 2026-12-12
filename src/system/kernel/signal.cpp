@@ -824,6 +824,8 @@ notify_debugger(Thread* thread, Signal* signal, struct sigaction& handler,
 	threadDebugInfoLocker.Unlock();
 
 	siginfo_t info;
+	memset(&info, 0, sizeof(info));
+		// the padding goes to the debugger
 	info.si_signo = signal->Number();
 	info.si_code = signal->SignalCode();
 	info.si_errno = signal->ErrorCode();
@@ -877,6 +879,8 @@ setup_signal_frame(Thread* thread, struct sigaction* action, Signal* signal,
 {
 	// prepare the data, we need to copy onto the user stack
 	signal_frame_data frameData;
+	memset(&frameData, 0, sizeof(frameData));
+		// the whole frame, padding included, is copied to userland
 
 	// signal info
 	frameData.info.si_signo = signal->Number();
@@ -2426,6 +2430,8 @@ _user_sigwait(const sigset_t *userSet, siginfo_t *userInfo, uint32 flags,
 	flags |= B_CAN_INTERRUPT;
 
 	siginfo_t info;
+	memset(&info, 0, sizeof(info));
+		// the padding is copied to userland
 	status_t status = sigwait_internal(&set, &info, flags, timeout);
 	if (status == B_OK) {
 		// copy the info back to userland, if userSet is non-NULL
