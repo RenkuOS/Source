@@ -6566,15 +6566,22 @@ user_set_memory_swappable(const void* _address, size_t size, bool swappable)
 		}
 
 		{
+			// The areas may have changed while we didn't hold the lock: the
+			// one at areaStart may have been split, shrunk or replaced. So
+			// visit every area that now lies in [areaStart, areaEnd).
 			AddressSpaceReadLocker addressSpaceLocker;
 			error = addressSpaceLocker.SetTo(team_get_current_team_id());
-			VMArea* area = error == B_OK
-				? addressSpaceLocker.AddressSpace()->LookupArea(areaStart)
-				: NULL;
-			if (error == B_OK && area == NULL)
-				error = B_BAD_ADDRESS;
+			addr_t position = areaStart;
+			while (error == B_OK && position != areaEnd) {
+				VMArea* area
+					= addressSpaceLocker.AddressSpace()->LookupArea(position);
+				if (area == NULL) {
+					error = B_BAD_ADDRESS;
+					break;
+				}
+				const addr_t end = std::min(areaEnd,
+					area->Base() + area->Size());
 
-			if (area != NULL) {
 				VMCacheChainLocker cacheChainLocker(
 					vm_area_get_locked_cache(area));
 				VMAnonymousCache* anonCache = NULL;
@@ -6584,15 +6591,14 @@ user_set_memory_swappable(const void* _address, size_t size, bool swappable)
 				} else if ((anonCache
 						= dynamic_cast<VMAnonymousCache*>(area->cache))
 							!= NULL) {
-					// the area may have changed while we didn't hold the lock
-					const addr_t end = std::min(areaEnd,
-						area->Base() + area->Size());
 					error = anonCache->SetCanSwapPages(
-						areaStart - area->Base(), end - areaStart, swappable);
+						position - area->Base(), end - position, swappable);
 				} else {
 					// Some other cache type? We cannot affect anything here.
 					error = EINVAL;
 				}
+
+				position = end;
 			}
 		}
 
