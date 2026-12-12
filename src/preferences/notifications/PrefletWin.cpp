@@ -15,6 +15,7 @@
 #include <Button.h>
 #include <Catalog.h>
 #include <FindDirectory.h>
+#include <InterfaceDefs.h>
 #include <Notification.h>
 #include <Path.h>
 #include <SeparatorView.h>
@@ -33,7 +34,7 @@ const BString kSampleMessageID("NotificationsSample");
 
 PrefletWin::PrefletWin()
 	:
-	BWindow(BRect(0, 0, 160 + 20 * be_plain_font->Size(), 300),
+	BWindow(BRect(0, 0, 160 * ui_scale() + 20 * be_plain_font->Size(), 300),
 		B_TRANSLATE_SYSTEM_NAME("Notifications"),
 		B_TITLED_WINDOW, B_NOT_ZOOMABLE | B_ASYNCHRONOUS_CONTROLS
 		| B_AUTO_UPDATE_SIZE_LIMITS)
