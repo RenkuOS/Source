@@ -54,6 +54,18 @@ enum {
 #define kPositionFactor	3000
 
 
+/*!	The height of the button symbols: picked from the system font size at
+	100%, uneven so that the pointy shapes have their middle on a pixel, then
+	scaled, so that they look as at 100%.
+*/
+static float
+symbol_height(float scale)
+{
+	const float height100 = int(be_plain_font->Size() / ui_scale() / 1.33) | 1;
+	return roundf(height100 * ui_scale() * scale);
+}
+
+
 TransportControlGroup::TransportControlGroup(BRect frame, bool useSkipButtons,
 		bool usePeakView, bool useWindButtons)
 	:
@@ -73,10 +85,7 @@ TransportControlGroup::TransportControlGroup(BRect frame, bool useSkipButtons,
 	fSymbolScale(1.0f),
 	fLastEnabledButtons(0)
 {
-	// Pick a symbol size based on the current system font size, but make
-	// sure the size is uneven, so the pointy shapes have their middle on
-	// a pixel instead of between two pixels.
-	float symbolHeight = int(be_plain_font->Size() / 1.33) | 1;
+	float symbolHeight = symbol_height(1.0f);
 
 	BGroupView* seekGroup = new BGroupView(B_HORIZONTAL, 0);
 	fSeekLayout = seekGroup->GroupLayout();
@@ -573,7 +582,7 @@ TransportControlGroup::SetSymbolScale(float scale)
 	if (fDurationView != NULL)
 		fDurationView->SetSymbolScale(scale);
 
-	float symbolHeight = int(scale * be_plain_font->Size() / 1.33) | 1;
+	float symbolHeight = symbol_height(scale);
 
 	if (fSkipBack != NULL)
 		fSkipBack->SetSymbol(_CreateSkipBackwardsShape(symbolHeight));
