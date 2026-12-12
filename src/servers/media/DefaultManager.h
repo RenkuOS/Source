@@ -122,6 +122,9 @@ private:
 			int32				fAudioOutBeforeInputID;
 			char				fAudioOutBeforeInputName[B_MEDIA_NAME_LENGTH];
 			bool				fAudioOutBeforeWasFallback;
+			// A plugged in device for which another output was chosen while
+			// it had the sound: it does not take the sound over again.
+			media_node_id		fAudioOutDeclined;
 
 			// Reports not yet handled by the rescan thread; fRescanLock.
 			struct PendingPresence {

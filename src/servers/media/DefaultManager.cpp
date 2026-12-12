@@ -85,6 +85,7 @@ DefaultManager::DefaultManager()
 	fAudioOutBeforeInputID = 0;
 	fAudioOutBeforeInputName[0] = '\0';
 	fAudioOutBeforeWasFallback = false;
+	fAudioOutDeclined = -1;
 	fBeginHeader[0] = 0xab00150b;
 	fBeginHeader[1] = 0x18723462;
 	fBeginHeader[2] = 0x00000002;
@@ -181,8 +182,23 @@ DefaultManager::SaveState(NodeManager *node_manager)
 		kMsgTypeAudioIn, kMsgTypeAudioOut};
 	media_node_id media_node_ids[] = {fPhysicalVideoIn, fPhysicalVideoOut,
 		fPhysicalAudioIn, fPhysicalAudioOut};
+	int32 audioOutInputID = fPhysicalAudioOutInputID;
+	bool audioOutFallback = fUsingFallback[_TypeIndex(kMsgTypeAudioOut)];
+
+	// A device that took the sound over when it was plugged in is not the
+	// choice to keep: save the output it took the sound from, so that a
+	// boot without the device uses that one again.
+	if (fAudioOutPluggedIn >= 0 && fPhysicalAudioOut == fAudioOutPluggedIn
+		&& fAudioOutBefore >= 0) {
+		media_node_ids[3] = fAudioOutBefore;
+		audioOutInputID = fAudioOutBeforeInputID;
+		audioOutFallback = fAudioOutBeforeWasFallback;
+	}
+
 	for (uint32 i = 0; i < sizeof(default_types) / sizeof(default_types[0]);
 		i++) {
+		bool usingFallback = default_types[i] == kMsgTypeAudioOut
+			? audioOutFallback : fUsingFallback[_TypeIndex(default_types[i])];
 
 		// A fallback must not replace the saved preference, or one
 		// boot without the device forgets it for good -- and neither must
@@ -190,8 +206,7 @@ DefaultManager::SaveState(NodeManager *node_manager)
 		// what was loaded instead.
 		BMessage saved;
 		if (_SavedDefault(default_types[i], &saved)
-			&& (media_node_ids[i] == -1
-				|| fUsingFallback[_TypeIndex(default_types[i])])) {
+			&& (media_node_ids[i] == -1 || usingFallback)) {
 			list.AddItem(new BMessage(saved));
 			continue;
 		}
@@ -219,7 +234,7 @@ DefaultManager::SaveState(NodeManager *node_manager)
 		settings->AddInt32(kDefaultManagerAddon, info.addon);
 		settings->AddInt32(kDefaultManagerFlavorId, info.flavor_id);
 		settings->AddInt32(kDefaultManagerInput,
-			default_types[i] == kMsgTypeAudioOut ? fPhysicalAudioOutInputID : 0);
+			default_types[i] == kMsgTypeAudioOut ? audioOutInputID : 0);
 		settings->AddString(kDefaultManagerFlavorName, info.name);
 		settings->AddString(kDefaultManagerPath, path.Path());
 
@@ -293,6 +308,15 @@ DefaultManager::Set(media_node_id node_id, const char *input_name,
 		case AUDIO_OUTPUT:
 			if (fPhysicalAudioOut == node_id && fPhysicalAudioOutInputID == input_id)
 				return B_OK;
+
+			// Another output chosen while a plugged in device has the sound:
+			// that device no longer takes the sound over when it comes back
+			// (a short drop of a USB device looks the same as a replug),
+			// until it is chosen again.
+			if (fAudioOutPluggedIn >= 0 && node_id != fAudioOutPluggedIn)
+				fAudioOutDeclined = fAudioOutPluggedIn;
+			if (node_id == fAudioOutDeclined)
+				fAudioOutDeclined = -1;
 
 			fPhysicalAudioOut = node_id;
 			fUsingFallback[_TypeIndex(kMsgTypeAudioOut)] = false;
@@ -936,11 +960,12 @@ DefaultManager::_HandlePresence(media_node_id node, bool present,
 
 		// Headphones that are plugged in take the sound, as on other
 		// systems: new ones, and ones that come back while another output
-		// was chosen. The device becomes the saved default output, as if it
-		// had been chosen in the Media preferences; unplugged again, the
-		// sound goes to a stand-in and comes back to it (above).
+		// was chosen. The device becomes the default output; the saved
+		// preference stays the output it took the sound from (SaveState()),
+		// and unplugged again, the sound goes back there (above). A device
+		// for which another output was chosen meanwhile is left alone.
 		if (pluggedIn && (kinds & B_PHYSICAL_OUTPUT) != 0
-			&& (kinds & B_BUFFER_CONSUMER) != 0
+			&& (kinds & B_BUFFER_CONSUMER) != 0 && node != fAudioOutDeclined
 			&& (node != fPhysicalAudioOut || fUsingFallback[outIndex])) {
 			// Remember the output in use, unless it is a device that was
 			// plugged in itself: then the one before it stays the one to go
