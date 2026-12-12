@@ -364,7 +364,9 @@ TabDecorator::_DoTabLayout()
 
 		// The tab is as high as at 100%, scaled, so that it covers twice as
 		// many pixels at 200%. fBorderWidth is the border at 100% scaled and
-		// truncated, which this undoes.
+		// truncated, which this undoes. The tab's last row lies on the
+		// border's first: what is scaled is the tab and border together,
+		// the rows above the content.
 		ServerFont font(fDrawState.Font());
 		font.SetSize(font.Size() / gUIScale);
 		font_height fontHeight;
@@ -377,7 +379,7 @@ TabDecorator::_DoTabLayout()
 			// a floating window's tab is smaller
 			if (tab->look == B_FLOATING_WINDOW_LOOK)
 				height -= 4;
-			height = roundf((height + 1) * gUIScale) - 1;
+			height = roundf((height + borderWidth) * gUIScale) - fBorderWidth;
 
 			const float spacing = fBorderWidth * 1.4f;
 			tabRect.Set(fFrame.left - fBorderWidth,
@@ -387,7 +389,8 @@ TabDecorator::_DoTabLayout()
 				fFrame.top - fBorderWidth);
 		} else {
 			const float width = roundf((ceilf(fontHeight.ascent
-				+ fontHeight.descent + borderWidth) + 1) * gUIScale) - 1;
+				+ fontHeight.descent + borderWidth) + borderWidth) * gUIScale)
+				- fBorderWidth;
 			tabRect.Set(fFrame.left - fBorderWidth - width,
 				fFrame.top - fBorderWidth, fFrame.left - fBorderWidth,
 				fFrame.bottom + fBorderWidth);
@@ -406,10 +409,21 @@ TabDecorator::_DoTabLayout()
 			tab->minTabSize += offset + size;
 
 		// tab->maxTabSize contains tab->minTabSize + the width required for the
-		// title
-		tab->maxTabSize = fDrawingEngine
-			? ceilf(fDrawingEngine->StringWidth(Title(tab), strlen(Title(tab)),
-				fDrawState.Font())) : 0.0;
+		// title: its width at 100% scaled, so that the tab is twice as wide
+		// at 200%, but never less than the title takes at the scale
+		tab->maxTabSize = 0.0;
+		if (fDrawingEngine != NULL) {
+			const char* title = Title(tab);
+			const int32 length = strlen(title);
+			tab->maxTabSize = ceilf(fDrawingEngine->StringWidth(title, length,
+				fDrawState.Font()));
+			if (gUIScale != 1.0f) {
+				// the tab covers a pixel more than its size, scaled with it
+				tab->maxTabSize = std::max(tab->maxTabSize,
+					roundf((ceilf(fDrawingEngine->StringWidth(title, length,
+						font)) + 1) * gUIScale) - 1);
+			}
+		}
 		if (tab->maxTabSize > 0.0)
 			tab->maxTabSize += tab->textOffset;
 		tab->maxTabSize += tab->minTabSize;
@@ -1080,10 +1094,12 @@ TabDecorator::_LayoutTabItems(Decorator::Tab* _tab, const BRect& tabRect)
 float
 TabDecorator::_DefaultTextOffset() const
 {
+	// worked out from the border at 100% and scaled, as the tab
+	const float borderWidth = ceilf(fBorderWidth / gUIScale - 0.01f);
 	if (fTopTab->look == B_FLOATING_WINDOW_LOOK
 			|| fTopTab->look == kLeftTitledWindowLook)
-		return int32(fBorderWidth * 3.4f);
-	return int32(fBorderWidth * 3.6f);
+		return roundf(int32(borderWidth * 3.4f) * gUIScale);
+	return roundf(int32(borderWidth * 3.6f) * gUIScale);
 }
 
 
