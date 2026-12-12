@@ -396,9 +396,9 @@ private:
 			bool				fUpdateRequested;
 			bool				fOffscreen;
 			bool				fIsFilePanel;
-			bool				_unused4;
+			bool				fScaleAtMinWidth;
 			bigtime_t			fPulseRate;
-			bool				_unused5;
+			bool				fScaleAtMinHeight;
 			bool				fMinimized;
 			bool				fNoQuitShortcut;
 			bool				_unused6;
