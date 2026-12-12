@@ -485,8 +485,22 @@ UdpDomainSupport::_Bind(UdpEndpoint *endpoint, const sockaddr *address)
 				|| (socketOptions & (SO_REUSEADDR | SO_REUSEPORT)) == 0)
 				return EADDRINUSE;
 
-			// if both addresses are the same, SO_REUSEPORT is required:
+			// if both addresses are the same, SO_REUSEPORT is required --
+			// unless the other endpoint is connected, and we are not
+			// connected to the same peer: an incoming datagram goes to the
+			// endpoint that matches its source first, so the other endpoint
+			// keeps getting all of its peer's datagrams. This is how a server
+			// hands a connected socket to a client and binds a fresh one for
+			// the next (iperf3 does this for parallel streams). Two endpoints
+			// connected to the same peer from the same address would take
+			// each other's datagrams, so that still needs SO_REUSEPORT.
+			const bool otherConnected
+				= !otherEndpoint->PeerAddress().IsEmpty(true);
+			const bool samePeer = otherConnected
+				&& otherEndpoint->PeerAddress().EqualTo(
+					*endpoint->PeerAddress(), true);
 			if (otherEndpoint->LocalAddress().EqualTo(address, false)
+				&& (!otherConnected || samePeer)
 				&& ((otherEndpoint->Socket()->options & SO_REUSEPORT) == 0
 					|| (socketOptions & SO_REUSEPORT) == 0))
 				return EADDRINUSE;
