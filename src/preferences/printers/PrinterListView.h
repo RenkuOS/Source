@@ -39,6 +39,7 @@ public:
 								~PrinterListView();
 
 			void				AttachedToWindow();
+			void				MessageReceived(BMessage* message);
 			bool				QuitRequested();
 
 			void				BuildPrinterList();
@@ -84,6 +85,8 @@ public:
 			bool				IsActivePrinter() const;
 			bool				HasPendingJobs() const;
 
+	static	void				UpdateIcons();
+
 			const char* 		Name() const { return fName.String(); }
 			const char*			Driver() const { return fDriverName.String(); }
 			const char*			Transport() const { return fTransport.String(); }
@@ -95,9 +98,10 @@ public:
 			void				UpdatePendingJobs();
 
 private:
+	static	void				_InitIcons();
 			void				_GetStringProperty(const char* propName,
 									BString& outString);
-			BBitmap*			_LoadVectorIcon(const char* resourceName,
+	static	BBitmap*			_LoadVectorIcon(const char* resourceName,
 									float iconSize);
 
 			SpoolFolder*		fFolder;
