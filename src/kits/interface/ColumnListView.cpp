@@ -303,7 +303,8 @@ public:
 			list_view_type		SelectionMode() const;
 			void				SetMouseTrackingEnabled(bool);
 			void				FixScrollBar(bool scrollToFit);
-			void				ScaleRows(float ratio);
+			void				ScaleRows(float ratio, float oldScale,
+									float newScale);
 			void				SetEditMode(bool state)
 									{ fEditMode = state; }
 
@@ -1891,14 +1892,16 @@ BColumnListView::MessageReceived(BMessage* message)
 				column->fMinWidth = scaled_width(column->fMinWidth, ratio);
 				column->fMaxWidth = scaled_width(column->fMaxWidth, ratio);
 			}
-			// The latch is scaled; the default one takes the new scale's,
-			// which isn't rounded from the old one (ui_scale() may already
-			// be a later change's, so it can't tell which was the default).
-			fLatchWidth = scaled_width(fLatchWidth, ratio);
-			if (fabsf(fLatchWidth - DefaultLatchWidth()) <= 0.5f)
-				fLatchWidth = DefaultLatchWidth();
+			// the default latch takes the new scale's, another is scaled
+			const float oldScale = message->GetFloat("be:old ui scale", 0);
+			const float newScale = message->GetFloat("be:ui scale", 0);
+			if (oldScale > 0 && newScale > 0
+				&& fLatchWidth == roundf(kLatchWidth * oldScale)) {
+				fLatchWidth = roundf(kLatchWidth * newScale);
+			} else
+				fLatchWidth = scaled_width(fLatchWidth, ratio);
 			fTitleView->Invalidate();
-			fOutlineView->ScaleRows(ratio);
+			fOutlineView->ScaleRows(ratio, oldScale, newScale);
 		}
 	}
 
@@ -4976,17 +4979,26 @@ OutlineView::AddRow(BRow* row, int32 Index, BRow* parentRow)
 
 
 /*!	Changes the rows' heights by the \a ratio of a change of the user
-	interface scale. Rows of the default height take the default height of
-	the new font, as new rows do; others cover the pixels they covered,
-	scaled.
+	interface scale, from \a oldScale to \a newScale. Rows of the default
+	height take the default height of the new font, as new rows do; others
+	cover the pixels they covered, scaled.
 */
 void
-OutlineView::ScaleRows(float ratio)
+OutlineView::ScaleRows(float ratio, float oldScale, float newScale)
 {
+	// The font sizes at both scales, from the one at 100%: the system font
+	// may already be that of a later change.
+	float oldSize = be_plain_font->Size() / ratio;
+	float newSize = be_plain_font->Size();
+	if (oldScale > 0 && newScale > 0) {
+		const float size100 = be_plain_font->Size() / ui_scale();
+		oldSize = size100 * oldScale;
+		newSize = size100 * newScale;
+	}
 	const float oldDefault = std::max(kMinRowHeight,
-		ceilf(be_plain_font->Size() / ratio * kRowSpacing));
+		ceilf(oldSize * kRowSpacing));
 	const float newDefault = std::max(kMinRowHeight,
-		ceilf(be_plain_font->Size() * kRowSpacing));
+		ceilf(newSize * kRowSpacing));
 
 	float maxHeight = 0;
 	for (RecursiveOutlineIterator iterator(&fRows, false);
