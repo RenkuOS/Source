@@ -219,6 +219,8 @@ ViewState::ViewState()
 	valid_flags = ~B_VIEW_CLIP_REGION_BIT;
 
 	archiving_flags = B_VIEW_FRAME_BIT | B_VIEW_RESIZE_BIT;
+
+	pushed_state = NULL;
 }
 
 
@@ -370,6 +372,17 @@ ViewState::UpdateFrom(BPrivate::PortLink &link)
 }
 
 }	// namespace BPrivate
+
+
+static void
+free_pushed_states(BPrivate::ViewState* state)
+{
+	while (state->pushed_state != NULL) {
+		BPrivate::ViewState* below = state->pushed_state;
+		state->pushed_state = below->pushed_state;
+		delete below;
+	}
+}
 
 
 //	#pragma mark -
@@ -821,6 +834,7 @@ BView::~BView()
 	SetName(NULL);
 
 	_RemoveCommArray();
+	free_pushed_states(fState);
 	delete fState;
 }
 
@@ -1863,7 +1877,31 @@ BView::PushState()
 
 	fOwner->fLink->StartMessage(AS_VIEW_PUSH_STATE);
 
-	fState->valid_flags &= ~B_VIEW_PARENT_COMPOSITE_BIT;
+	// Keep what is known of the state below for PopState(). The copy takes
+	// over the rest of the stack. Without it, PopState() asks app_server
+	// again, so the stack is dropped to keep it in step with app_server's.
+	BPrivate::ViewState* below = new(std::nothrow) BPrivate::ViewState(*fState);
+	if (below != NULL)
+		fState->pushed_state = below;
+	else
+		free_pushed_states(fState);
+
+	// The composite of the state below is the new parent composite, as in
+	// app_server's DrawState: TransformTo() then needs no round trip, which
+	// would wait for app_server to draw everything sent before it.
+	if (fState->IsValid(B_VIEW_PARENT_COMPOSITE_BIT)
+		&& fState->IsValid(B_VIEW_TRANSFORM_BIT)
+		&& fState->IsValid(B_VIEW_SCALE_BIT)
+		&& fState->IsValid(B_VIEW_ORIGIN_BIT)) {
+		fState->parent_composite_origin.x
+			+= fState->origin.x * fState->parent_composite_scale;
+		fState->parent_composite_origin.y
+			+= fState->origin.y * fState->parent_composite_scale;
+		fState->parent_composite_scale *= fState->scale;
+		fState->parent_composite_transform
+			= fState->parent_composite_transform * fState->transform;
+	} else
+		fState->valid_flags &= ~B_VIEW_PARENT_COMPOSITE_BIT;
 
 	// initialize origin, scale and transform, new states start "clean".
 	fState->valid_flags |= B_VIEW_SCALE_BIT | B_VIEW_ORIGIN_BIT
@@ -1882,8 +1920,35 @@ BView::PopState()
 	fOwner->fLink->StartMessage(AS_VIEW_POP_STATE);
 	_FlushIfNotInTransaction();
 
-	// invalidate all flags (except those that are not part of pop/push)
-	fState->valid_flags = B_VIEW_VIEW_COLOR_BIT;
+	BPrivate::ViewState* below = fState->pushed_state;
+	if (below == NULL) {
+		// invalidate all flags (except those that are not part of pop/push)
+		fState->valid_flags = B_VIEW_VIEW_COLOR_BIT;
+		return;
+	}
+
+	// app_server is back to the state below, as it was when it was pushed:
+	// go back to what was known of it then, except for what is not part of
+	// pop/push. The clipping region also depends on the view's frame.
+	rgb_color viewColor = fState->view_color;
+	color_which whichViewColor = fState->which_view_color;
+	float whichViewColorTint = fState->which_view_color_tint;
+	uint32 keptFlags = B_VIEW_VIEW_COLOR_BIT
+		| (fState->valid_flags & B_VIEW_WHICH_VIEW_COLOR_BIT);
+	uint32 archivingFlags = fState->archiving_flags;
+	BRect printRect = fState->print_rect;
+
+	*fState = *below;
+		// also takes below->pushed_state, the rest of the stack
+	delete below;
+
+	fState->view_color = viewColor;
+	fState->which_view_color = whichViewColor;
+	fState->which_view_color_tint = whichViewColorTint;
+	fState->valid_flags = (fState->valid_flags & ~(B_VIEW_CLIP_REGION_BIT
+		| B_VIEW_VIEW_COLOR_BIT | B_VIEW_WHICH_VIEW_COLOR_BIT)) | keptFlags;
+	fState->archiving_flags = archivingFlags;
+	fState->print_rect = printRect;
 }
 
 
@@ -6704,6 +6769,13 @@ BView::_Detach()
 {
 	DetachedFromWindow();
 	fAttached = false;
+
+	// app_server deletes the view with its state stack. Attached again, its
+	// current state is the only one, with nothing below it.
+	free_pushed_states(fState);
+	fState->parent_composite_transform.Reset();
+	fState->parent_composite_scale = 1.0f;
+	fState->parent_composite_origin.Set(0, 0);
 
 	for (BView* child = fFirstChild; child != NULL;
 			child = child->fNextSibling) {

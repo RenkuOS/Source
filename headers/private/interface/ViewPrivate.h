@@ -79,6 +79,10 @@ public:
 			bool				RemoveSelf()
 									{ return fView->_RemoveSelf(); }
 
+			// Makes the view forget the drawing state it keeps, so that its
+			// getters ask app_server again. Lets tests compare the two.
+	inline	void				ForgetState();
+
 private:
 			BView* fView;
 };
@@ -175,6 +179,11 @@ class ViewState {
 
 		// maintain our own rect as seen from the app while printing
 		BRect				print_rect;
+
+		// What the client knew of the state below this one when it was
+		// pushed (with its own pushed_state below it), or NULL. PopState()
+		// goes back to it instead of asking app_server for every value again.
+		ViewState*			pushed_state;
 };
 
 
@@ -194,6 +203,13 @@ ViewState::IsAllValid() const
 
 
 }	// namespace BPrivate
+
+
+inline void
+BView::Private::ForgetState()
+{
+	fView->fState->valid_flags = B_VIEW_VIEW_COLOR_BIT;
+}
 
 
 struct _array_data_{
