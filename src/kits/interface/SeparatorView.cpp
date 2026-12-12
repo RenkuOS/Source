@@ -7,6 +7,7 @@
 
 #include "SeparatorView.h"
 
+#include <algorithm>
 #include <new>
 
 #include <math.h>
@@ -468,17 +469,24 @@ float
 BSeparatorView::_BorderSize() const
 {
 	// TODO: Get these values from the BControlLook class.
+	float size;
 	switch (fBorder) {
 		case B_PLAIN_BORDER:
-			return 1.0f;
+			size = 1.0f;
+			break;
 
 		case B_FANCY_BORDER:
-			return 2.0f;
+			size = 2.0f;
+			break;
 
 		case B_NO_BORDER:
 		default:
-			return 0.0f;
+			size = 0.0f;
+			break;
 	}
+
+	// the size at 100%, scaled, as the look draws the border lines
+	return std::max(size, roundf(size * ui_scale()));
 }
 
 

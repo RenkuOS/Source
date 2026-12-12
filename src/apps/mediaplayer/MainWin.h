@@ -84,6 +84,7 @@ private:
 			void				_GetMinimumWindowSize(int& width,
 										int& height) const;
 			void				_SetWindowSizeLimits();
+			void				_FontsUpdated(BMessage* message);
 			void				_GetUnscaledVideoSize(int& videoWidth,
 									int& videoHeight) const;
 			int					_CurrentVideoSizeInPercent() const;

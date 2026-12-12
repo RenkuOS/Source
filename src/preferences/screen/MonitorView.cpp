@@ -12,6 +12,7 @@
 
 #include "MonitorView.h"
 
+#include <math.h>
 #include <stdio.h>
 
 #include <Catalog.h>
@@ -76,27 +77,33 @@ MonitorView::Draw(BRect updateRect)
 
 	// frame & background
 
+	// the frame keeps its look at the scale
+	const float scale = ui_scale();
+
 	SetHighColor(darkColor);
-	FillRoundRect(outerRect, 3.0, 3.0);
+	FillRoundRect(outerRect, 3.0 * scale, 3.0 * scale);
 
 	SetHighColor(blackColor);
-	StrokeRoundRect(outerRect, 3.0, 3.0);
+	StrokeRoundRect(outerRect, 3.0 * scale, 3.0 * scale);
 
 	SetHighColor(fDesktopColor);
 
-	BRect innerRect(outerRect.InsetByCopy(4, 4));
-	FillRoundRect(innerRect, 2.0, 2.0);
+	BRect innerRect(outerRect.InsetByCopy(roundf(4 * scale),
+		roundf(4 * scale)));
+	FillRoundRect(innerRect, 2.0 * scale, 2.0 * scale);
 
 	SetHighColor(blackColor);
-	StrokeRoundRect(innerRect, 2.0, 2.0);
+	StrokeRoundRect(innerRect, 2.0 * scale, 2.0 * scale);
 
 	SetDrawingMode(B_OP_COPY);
 
 	// power light
 
 	SetHighColor(redColor);
-	BPoint powerPos(outerRect.left + 5, outerRect.bottom - 2);
-	StrokeLine(powerPos, BPoint(powerPos.x + 2, powerPos.y));
+	BRect powerLight(0, 0, roundf(3 * scale) - 1, roundf(scale) - 1);
+	powerLight.OffsetTo(outerRect.left + roundf(5 * scale),
+		outerRect.bottom - roundf(2 * scale));
+	FillRect(powerLight);
 
 	// DPI
 
@@ -119,6 +126,19 @@ MonitorView::Draw(BRect updateRect)
 
 	DrawString(text, BPoint(innerRect.left + (innerRect.Width() - width) / 2,
 		innerRect.top + fontHeight.ascent + (innerRect.Height() - height) / 2));
+}
+
+
+void
+MonitorView::GetPreferredSize(float* _width, float* _height)
+{
+	// not the size it has been given: it follows the scale, covering its
+	// 100% pixels scaled
+	float size = roundf(81.0f * ui_scale()) - 1;
+	if (_width != NULL)
+		*_width = size;
+	if (_height != NULL)
+		*_height = size;
 }
 
 

@@ -731,20 +731,13 @@ FlatDecorator::_DrawTitle(Decorator::Tab* _tab, BRect rect)
 	fDrawingEngine->SetFont(fDrawState.Font());
 
 	// figure out position of text
-	font_height fontHeight;
-	fDrawState.Font().GetHeight(fontHeight);
-
 	BPoint titlePos;
 	if (tab->look != kLeftTitledWindowLook) {
 		titlePos.x = closeRect.IsValid() ? closeRect.right + tab->textOffset
 			: tabRect.left + tab->textOffset;
-		titlePos.y = floorf(((tabRect.top + 2.0) + tabRect.bottom
-			+ fontHeight.ascent + fontHeight.descent) / 2.0
-			- fontHeight.descent + 0.5);
+		titlePos.y = _TitleBaseline(tabRect.top, tabRect.bottom);
 	} else {
-		titlePos.x = floorf(((tabRect.left + 2.0) + tabRect.right
-			+ fontHeight.ascent + fontHeight.descent) / 2.0
-			- fontHeight.descent + 0.5);
+		titlePos.x = _TitleBaseline(tabRect.left, tabRect.right);
 		titlePos.y = zoomRect.IsValid() ? zoomRect.top - tab->textOffset
 			: tabRect.bottom - tab->textOffset;
 	}

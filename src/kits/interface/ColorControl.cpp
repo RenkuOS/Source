@@ -16,8 +16,10 @@
 
 #include <algorithm>
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <ControlLook.h>
 #include <Bitmap.h>
@@ -36,14 +38,34 @@ using BPrivate::gSystemCatalog;
 #define B_TRANSLATION_CONTEXT "ColorControl"
 
 static const uint32 kMsgColorEntered = 'ccol';
+static const uint32 kMsgFontsUpdated = 'ccfu';
 static const float kMinCellSize = 6.0f;
 static const float kSelectorPenSize = 2.0f;
 static const float kSelectorSize = 4.0f;
 static const float kSelectorHSpacing = 2.0f;
 static const float kTextFieldsHSpacing = 6.0f;
+	// at a scale of 100%, see scaled()
 static const float kDefaultFontSize = 12.0f;
 static const float kBevelSpacing = 2.0f;
 static const uint32 kRampCount = 4;
+
+
+//!	Sizes the selectors and the space next to the text fields with the scale.
+static inline float
+scaled(float size)
+{
+	return ceilf(size * ui_scale());
+}
+
+
+/*!	The space for the frame around the palette, which grows with the scale
+	as a text control's does. The frame itself is drawn around the palette.
+*/
+static inline float
+bevel_spacing()
+{
+	return std::max(kBevelSpacing, roundf(kBevelSpacing * ui_scale()));
+}
 
 
 BColorControl::BColorControl(BPoint leftTop, color_control_layout layout,
@@ -96,6 +118,7 @@ BColorControl::_InitData(color_control_layout layout, float size,
 	fColumns = layout;
 	fRows = 256 / fColumns;
 
+	_reserved[1] = 0;
 	_SetCellSize(size);
 
 	fSelectedPaletteColorIndex = -1;
@@ -123,7 +146,7 @@ BColorControl::_InitData(color_control_layout layout, float size,
 		BRect textRect(0.0f, 0.0f, 0.0f, 0.0f);
 		float labelWidth = std::max(StringWidth(red),
 			std::max(StringWidth(green), StringWidth(blue)))
-				+ kTextFieldsHSpacing;
+				+ scaled(kTextFieldsHSpacing);
 		textRect.right = labelWidth + StringWidth("999999");
 			// enough room for 3 digits plus 3 digits of padding
 		font_height fontHeight;
@@ -209,7 +232,7 @@ void
 BColorControl::_LayoutView()
 {
 	fPaletteFrame.Set(0, 0, fColumns * fCellSize, fRows * fCellSize);
-	fPaletteFrame.OffsetBy(kBevelSpacing, kBevelSpacing);
+	fPaletteFrame.OffsetBy(bevel_spacing(), bevel_spacing());
 	if (!fPaletteMode) {
 		// Reduce the inner space by 1 pixel so that the frame
 		// is exactly rows * cellsize pixels in height
@@ -227,13 +250,13 @@ BColorControl::_LayoutView()
 	}
 
 	BRect rect = _PaletteFrame();
-	fRedText->MoveTo(rect.right + kTextFieldsHSpacing, y);
+	fRedText->MoveTo(rect.right + scaled(kTextFieldsHSpacing), y);
 
 	y += offset;
-	fGreenText->MoveTo(rect.right + kTextFieldsHSpacing, y);
+	fGreenText->MoveTo(rect.right + scaled(kTextFieldsHSpacing), y);
 
 	y += offset;
-	fBlueText->MoveTo(rect.right + kTextFieldsHSpacing, y);
+	fBlueText->MoveTo(rect.right + scaled(kTextFieldsHSpacing), y);
 }
 
 
@@ -411,8 +434,8 @@ BColorControl::MessageReceived(BMessage* message)
 
 				// reinititialize
 				bool useOffscreen = fOffscreenBitmap != NULL;
-				_InitData((color_control_layout)fColumns, fCellSize,
-					useOffscreen, data);
+				_InitData((color_control_layout)fColumns,
+					_RequestedCellSize(), useOffscreen, data);
 				if (useOffscreen)
 					_InitOffscreen();
 
@@ -422,10 +445,56 @@ BColorControl::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case B_FONTS_UPDATED:
+			// The text fields hear about it after us: size everything once
+			// they have their new fonts, when asked for the size by the
+			// layout, or else from the message.
+			_reserved[1] = 1;
+			if (Window() != NULL)
+				Window()->PostMessage(kMsgFontsUpdated, this);
+			BControl::MessageReceived(message);
+			break;
+
+		case kMsgFontsUpdated:
+			_UpdateSizes();
+			break;
+
 		default:
 			BControl::MessageReceived(message);
 			break;
 	}
+}
+
+
+//!	Sizes the palette and the text fields for the current font again.
+void
+BColorControl::_UpdateSizes()
+{
+	_reserved[1] = 0;
+	_SetCellSize(_RequestedCellSize());
+
+	BTextControl* fields[] = { fRedText, fGreenText, fBlueText };
+	float labelWidth = 0;
+	for (int32 i = 0; i < 3; i++)
+		labelWidth = std::max(labelWidth, StringWidth(fields[i]->Label()));
+	labelWidth += scaled(kTextFieldsHSpacing);
+	float width = labelWidth + StringWidth("999999");
+
+	for (int32 i = 0; i < 3; i++) {
+		// as the text field sizes itself when it is created
+		float height;
+		fields[i]->GetPreferredSize(NULL, &height);
+		fields[i]->ResizeTo(width, height);
+		fields[i]->SetDivider(labelWidth);
+
+		// the text view doesn't follow its new size by itself
+		BTextView* textView = fields[i]->TextView();
+		textView->SetTextRect(textView->Bounds());
+	}
+
+	ResizeToPreferred();
+	InvalidateLayout();
+	Invalidate();
 }
 
 
@@ -449,6 +518,16 @@ BColorControl::_DrawColorArea(BView* target, BRect updateRect)
 
 	rgb_color base = ViewColor();
 	rgb_color darken1 = tint_color(base, B_DARKEN_1_TINT);
+
+	float margin = bevel_spacing() - kBevelSpacing;
+	if (margin > 0) {
+		// the frame is around the palette, the rest stays empty
+		BRegion ring(rect);
+		rect.InsetBy(margin, margin);
+		ring.Exclude(rect);
+		target->SetHighColor(base);
+		target->FillRegion(&ring);
+	}
 
 	uint32 flags = be_control_look->Flags(this);
 	be_control_look->DrawTextControlBorder(target, rect, updateRect,
@@ -531,18 +610,18 @@ BColorControl::_DrawSelectors(BView* target)
 
 		int components[4] = { color.alpha, color.red, color.green, color.blue };
 
+		float penSize = scaled(kSelectorPenSize);
+		float size = scaled(kSelectorSize);
+
 		for (int i = 1; i < 4; i++) {
 			BPoint center = _SelectorPosition(_RampFrame(i), components[i]);
 
-			target->SetPenSize(kSelectorPenSize);
-			target->StrokeEllipse(center, kSelectorSize / 2, kSelectorSize / 2);
-			target->SetPenSize(kSelectorPenSize / 2);
-			target->StrokeEllipse(center, kSelectorSize, kSelectorSize,
-				B_SOLID_LOW);
-			if (i == fFocusedRamp) {
-				target->StrokeEllipse(center,
-					kSelectorSize / 2, kSelectorSize / 2, B_SOLID_LOW);
-			}
+			target->SetPenSize(penSize);
+			target->StrokeEllipse(center, size / 2, size / 2);
+			target->SetPenSize(penSize / 2);
+			target->StrokeEllipse(center, size, size, B_SOLID_LOW);
+			if (i == fFocusedRamp)
+				target->StrokeEllipse(center, size / 2, size / 2, B_SOLID_LOW);
 		}
 
 		target->SetPenSize(1.0f);
@@ -585,10 +664,11 @@ BColorControl::_DrawColorRamp(BRect rect, BView* target,
 BPoint
 BColorControl::_SelectorPosition(const BRect& rampRect, uint8 shade) const
 {
-	float radius = kSelectorSize / 2 + kSelectorPenSize / 2;
+	float radius = scaled(kSelectorSize) / 2 + scaled(kSelectorPenSize) / 2;
+	float spacing = scaled(kSelectorHSpacing);
 
-	return BPoint(rampRect.left + kSelectorHSpacing + radius +
-		shade * (rampRect.Width() - 2 * (kSelectorHSpacing + radius)) / 255,
+	return BPoint(rampRect.left + spacing + radius +
+		shade * (rampRect.Width() - 2 * (spacing + radius)) / 255,
 		rampRect.top + rampRect.Height() / 2);
 }
 
@@ -596,7 +676,7 @@ BColorControl::_SelectorPosition(const BRect& rampRect, uint8 shade) const
 BRect
 BColorControl::_PaletteFrame() const
 {
-	return fPaletteFrame.InsetByCopy(-kBevelSpacing, -kBevelSpacing);
+	return fPaletteFrame.InsetByCopy(-bevel_spacing(), -bevel_spacing());
 }
 
 
@@ -612,20 +692,39 @@ BColorControl::_RampFrame(uint8 rampIndex) const
 }
 
 
+/*!	The cell size asked for, at a 12 point font, is kept in _reserved[0], so
+	that the cells can follow the font when it changes.
+*/
+float
+BColorControl::_RequestedCellSize() const
+{
+	float size;
+	memcpy(&size, &_reserved[0], sizeof(size));
+	return size;
+}
+
+
 void
 BColorControl::_SetCellSize(float size)
 {
+	memcpy(&_reserved[0], &size, sizeof(size));
+
+	// The size for the font at 100%, scaled: the palette is then as large
+	// as the one at 100% scaled.
 	BFont font;
 	GetFont(&font);
-	fCellSize = std::max(kMinCellSize,
-		ceilf(size * font.Size() / kDefaultFontSize));
+	float scale = ui_scale();
+	fCellSize = roundf(std::max(kMinCellSize,
+		ceilf(size * font.Size() / scale / kDefaultFontSize)) * scale);
 }
 
 
 float
 BColorControl::_TextRectOffset()
 {
-	return std::max(fRedText->Bounds().Height(),
+	// The text controls overlap by a pixel at 100%, which is scaled.
+	const float overlap = std::max(1.0f, roundf(ui_scale()));
+	return std::max(fRedText->Bounds().Height() + 1 - overlap,
 		ceilf(_PaletteFrame().Height() / 3));
 }
 
@@ -665,8 +764,8 @@ BColorControl::_InvalidateSelector(int16 ramp, rgb_color color, bool focused)
 		return;
 
 	float invalidateRadius = focused
-		? kSelectorSize + kSelectorPenSize / 2
-		: kSelectorSize / 2 + kSelectorPenSize;
+		? scaled(kSelectorSize) + scaled(kSelectorPenSize) / 2
+		: scaled(kSelectorSize) / 2 + scaled(kSelectorPenSize);
 
 	uint8 colorValue = ramp == 1 ? color.red : ramp == 2 ? color.green
 		: color.blue;
@@ -972,6 +1071,9 @@ BColorControl::DetachedFromWindow()
 void
 BColorControl::GetPreferredSize(float* _width, float* _height)
 {
+	if (_reserved[1] != 0)
+		_UpdateSizes();
+
 	BRect rect = _PaletteFrame();
 
 	if (rect.Height() < fBlueText->Frame().bottom) {
@@ -980,7 +1082,7 @@ BColorControl::GetPreferredSize(float* _width, float* _height)
 	}
 
 	if (_width) {
-		*_width = rect.Width() + kTextFieldsHSpacing
+		*_width = rect.Width() + scaled(kTextFieldsHSpacing)
 			+ fRedText->Bounds().Width();
 	}
 
