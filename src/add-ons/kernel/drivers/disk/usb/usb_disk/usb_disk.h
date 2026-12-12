@@ -70,6 +70,9 @@ typedef struct disk_device_s {
 	// used to store interrupt result
 	unsigned char interruptBuffer[2];
 	sem_id interruptLock;
+	// how the last status interrupt transfer ended (callback_interrupt())
+	status_t	interruptStatus;
+	size_t		interruptLength;
 
 	// logical units of this device
 	uint8		lun_count;
