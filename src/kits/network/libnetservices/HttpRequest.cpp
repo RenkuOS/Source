@@ -640,6 +640,13 @@ BHttpRequest::_MakeRequest()
 					readError = B_IO_ERROR;
 					break;
 				}
+				// A chunked transfer must end with its last (0 size) chunk
+				// (RFC 9112 section 7.1); without it the data is truncated.
+				if (readByChunks
+					&& fRequestStatus < kRequestContentReceived) {
+					readError = B_IO_ERROR;
+					break;
+				}
 				receiveEnd = true;
 			}
 
@@ -716,10 +723,11 @@ BHttpRequest::_MakeRequest()
 					bytesTotal = -1;
 
 				if (fRequestMethod == B_HTTP_HEAD
-					|| fResult.StatusCode() == 204) {
-					// In the case of a HEAD request or if the server replies
-					// 204 ("no content"), we don't expect to receive anything
-					// more, and the socket will be closed.
+					|| fResult.StatusCode() == 204
+					|| fResult.StatusCode() == 304) {
+					// A response to a HEAD request, a 204 ("no content") and a
+					// 304 ("not modified") have no body, whatever their headers
+					// say (RFC 9112 section 6.3), and the socket will be closed.
 					receiveEnd = true;
 				}
 			}
