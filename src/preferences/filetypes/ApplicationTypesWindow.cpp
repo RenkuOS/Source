@@ -191,8 +191,7 @@ ApplicationTypesWindow::ApplicationTypesWindow(const BMessage& settings)
 	fSignatureView = new StringView(B_TRANSLATE("Signature:"), NULL);
 	fSignatureView->TextView()->SetExplicitAlignment(labelAlignment);
 	fSignatureView->LabelView()->SetExplicitAlignment(labelAlignment);
-	fSignatureView->TextView()->SetExplicitMinSize(BSize(
-		fSignatureView->TextView()->StringWidth("M") * 42, B_SIZE_UNSET));
+	_UpdateSignatureMinWidth();
 	fPathView = new StringView(B_TRANSLATE("Path:"), NULL);
 	fPathView->TextView()->SetExplicitAlignment(labelAlignment);
 	fPathView->LabelView()->SetExplicitAlignment(labelAlignment);
@@ -356,6 +355,17 @@ ApplicationTypesWindow::_RemoveUninstalled()
 }
 
 
+/*!	Makes the signature room for 42 "M"s in the current font, also after
+	the font size, or the scale, changed.
+*/
+void
+ApplicationTypesWindow::_UpdateSignatureMinWidth()
+{
+	fSignatureView->TextView()->SetExplicitMinSize(BSize(
+		fSignatureView->TextView()->StringWidth("M") * 42, B_SIZE_UNSET));
+}
+
+
 void
 ApplicationTypesWindow::_SetType(BMimeType* type, int32 forceUpdate)
 {
@@ -502,6 +512,11 @@ void
 ApplicationTypesWindow::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
+		case B_FONTS_UPDATED:
+			_UpdateSignatureMinWidth();
+			BWindow::MessageReceived(message);
+			break;
+
 		case kMsgTypeSelected:
 		{
 			int32 index;
