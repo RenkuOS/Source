@@ -50,6 +50,7 @@ public:
 			status_t			Mount(const char* device);
 
 			fs_volume*			FSVolume() const { return fFSVolume; }
+			char*				Name() { return fName; }
 			dev_t				ID() const { return fFSVolume->id; }
 			ino_t				RootID() const { return fRootID; }
 			uint32				BlockSize() const { return fBlockSize; }
@@ -112,6 +113,7 @@ private:
 	static	const uint32		kDataCacheSize = 4;
 
 			fs_volume*			fFSVolume;
+			char				fName[B_FILE_NAME_LENGTH];
 			int					fDevice;
 			squashfs_super_block fSuperBlock;
 			uint32				fBlockSize;

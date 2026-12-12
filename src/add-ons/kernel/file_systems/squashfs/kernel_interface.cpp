@@ -19,6 +19,10 @@
 #include <KernelExport.h>
 
 #include <AutoDeleter.h>
+#include <KDiskDevice.h>
+#include <KDiskDeviceManager.h>
+#include <KDiskDeviceUtils.h>
+#include <KFileDiskDevice.h>
 #include <file_systems/fs_ops_support.h>
 
 #include "Attribute.h"
@@ -35,6 +39,43 @@ extern fs_vnode_ops gSquashfsVnodeOps;
 
 
 //	#pragma mark - Scanning
+
+
+/*!	SquashFS has no volume label. An image file registered as a disk device
+	(by diskimage, mountvolume or mount) is named after the file, without
+	its extension; anything else is called "SquashFS".
+*/
+static void
+get_volume_name(partition_id id, char* name, size_t size)
+{
+	strlcpy(name, "SquashFS", size);
+
+	KDiskDeviceManager* manager = KDiskDeviceManager::Default();
+	ManagerLocker locker(manager);
+	KPartition* partition = manager->FindPartition(id);
+	if (partition == NULL || !partition->IsDevice())
+		return;
+
+	// file devices are the ones the manager publishes in this directory
+	static const char kFileDevices[] = "/dev/disk/virtual/files/";
+	KDiskDevice* device = partition->Device();
+	if (strncmp(device->Path(), kFileDevices, sizeof(kFileDevices) - 1) != 0)
+		return;
+
+	const char* path = static_cast<KFileDiskDevice*>(device)->FilePath();
+	if (path == NULL)
+		return;
+	const char* fileName = strrchr(path, '/');
+	fileName = fileName != NULL ? fileName + 1 : path;
+
+	char buffer[B_FILE_NAME_LENGTH];
+	strlcpy(buffer, fileName, sizeof(buffer));
+	char* extension = strrchr(buffer, '.');
+	if (extension != NULL && extension != buffer)
+		*extension = '\0';
+	if (buffer[0] != '\0')
+		strlcpy(name, buffer, size);
+}
 
 
 static float
@@ -63,7 +104,9 @@ squashfs_scan_partition(int fd, partition_data* partition, void* _cookie)
 	partition->flags |= B_PARTITION_FILE_SYSTEM | B_PARTITION_READ_ONLY;
 	partition->content_size = superBlock->bytes_used;
 	partition->block_size = superBlock->block_size;
-	partition->content_name = strdup("SquashFS");
+	char name[B_FILE_NAME_LENGTH];
+	get_volume_name(partition->id, name, sizeof(name));
+	partition->content_name = strdup(name);
 
 	return partition->content_name != NULL ? B_OK : B_NO_MEMORY;
 }
@@ -95,6 +138,7 @@ squashfs_mount(fs_volume* _volume, const char* device, uint32 flags,
 
 	_volume->private_volume = volume;
 	_volume->ops = &gSquashfsVolumeOps;
+	get_volume_name(_volume->partition, volume->Name(), B_FILE_NAME_LENGTH);
 
 	// The VFS expects the file system to hold a reference to its root node
 	// until unmount() (fs_mount() panics otherwise).
@@ -134,7 +178,7 @@ squashfs_read_fs_info(fs_volume* _volume, struct fs_info* info)
 	info->free_blocks = 0;
 	info->total_nodes = volume->SuperBlock().inode_count;
 	info->free_nodes = 0;
-	strlcpy(info->volume_name, "SquashFS", sizeof(info->volume_name));
+	strlcpy(info->volume_name, volume->Name(), sizeof(info->volume_name));
 	strlcpy(info->fsh_name, "squashfs", sizeof(info->fsh_name));
 
 	return B_OK;
