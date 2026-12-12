@@ -98,9 +98,11 @@ StatusMenuItem::GetContentSize(float* _width, float* _height)
 	float height;
 	BMenuItem::GetContentSize(&width, &height);
 
-	// prevent label from drawing over icon
+	// leave room for the icon next to the label, also when there is no
+	// icon now; not from the menu's width, or the menu could never become
+	// narrower again
 	if (_width != NULL)
-		*_width = Menu()->Bounds().Width() - IconRect().Width() - Spacing() * 4;
+		*_width = width + Spacing() + IconSize().Width() + 1;
 
 	if (_height != NULL)
 		*_height = height;
