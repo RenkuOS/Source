@@ -25,6 +25,20 @@ if broadcom43xxn in $(SYSTEM_ADD_ONS_DRIVERS_NET) {
 	AddFilesToPackage data firmware broadcom43xxn : $(broadcomFirmware) ;
 }
 
+# brcmfmac firmware, NVRAM and CLM for the Raspberry Pi 4 (BCM43455) and
+# Pi 400 (BCM43456), from RPi-Distro/firmware-nonfree 323b1ec66b69,
+# redistributed unmodified with their licences, "Cypress (wireless firmware)"
+# and "Synaptics (wireless firmware)".
+if $(TARGET_ARCH) = arm64 {
+	local brcmfmacFirmware = brcmfmac43455-sdio brcmfmac43456-sdio ;
+	brcmfmacFirmware = $(brcmfmacFirmware).bin $(brcmfmacFirmware).txt
+		$(brcmfmacFirmware).clm_blob ;
+	brcmfmacFirmware = $(brcmfmacFirmware:G=brcmfmac-firmware) ;
+	SEARCH on $(brcmfmacFirmware)
+		= [ FDirName $(HAIKU_TOP) data system data firmware brcm ] ;
+	AddFilesToPackage data firmware brcm : $(brcmfmacFirmware) ;
+}
+
 # bootloaders
 local bootTarget ;
 for bootTarget in $(HAIKU_BOOT_TARGETS) {
