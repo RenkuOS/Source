@@ -133,7 +133,9 @@ BControlLook::GetInsets(frame_type frameType, background_type backgroundType,
 float
 BControlLook::GetScrollBarWidth(orientation orientation)
 {
-	return std::max(ComposeSpacing(B_USE_CORNER_SPACING), 14.0f);
+	// at least the 100% width scaled, which covers a pixel more
+	return std::max(ComposeSpacing(B_USE_CORNER_SPACING),
+		roundf(15.0f * std::max(1.0f, ui_scale())) - 1);
 }
 
 

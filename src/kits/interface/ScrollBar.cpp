@@ -47,6 +47,18 @@ typedef enum {
 } arrow_direction;
 
 
+/*!	How many pixels wide the scroll bar's border and the dark lines between
+	the buttons and the thumb are drawn at the scale: a line one pixel in from
+	the edge at 100% ends where that pixel ends scaled, rounded down, as the
+	control look draws its frame lines. It is 1 at 100%.
+*/
+static float
+border_width()
+{
+	return floorf(std::max(1.0f, ui_scale()) + 0.001f);
+}
+
+
 #define SCROLL_BAR_MAXIMUM_KNOB_SIZE	50
 #define SCROLL_BAR_MINIMUM_KNOB_SIZE	9
 
@@ -411,7 +423,8 @@ BScrollBar::Draw(BRect updateRect)
 		fOrientation);
 
 	// inset past border
-	rect.InsetBy(1, 1);
+	const float border = border_width();
+	rect.InsetBy(border, border);
 
 	// draw arrows buttons
 	BRect thumbBG = rect;
@@ -1189,8 +1202,9 @@ BScrollBar::_DoubleArrows() const
 void
 BScrollBar::_UpdateThumbFrame()
 {
+	const float border = border_width();
 	BRect bounds = Bounds();
-	bounds.InsetBy(1.0, 1.0);
+	bounds.InsetBy(border, border);
 
 	BRect oldFrame = fPrivateData->fThumbFrame;
 	fPrivateData->fThumbFrame = bounds;
@@ -1215,7 +1229,7 @@ BScrollBar::_UpdateThumbFrame()
 		maxSize -= buttonSize * 2;
 	}
 	// visual adjustments (room for darker line between thumb and buttons)
-	maxSize--;
+	maxSize -= 2 * border - 1;
 
 	float thumbSize;
 	if (fPrivateData->fScrollBarInfo.proportional) {
@@ -1254,7 +1268,7 @@ BScrollBar::_UpdateThumbFrame()
 		offset += buttonSize;
 
 	// visual adjustments (room for darker line between thumb and buttons)
-	offset++;
+	offset += border;
 
 	if (fOrientation == B_VERTICAL) {
 		fPrivateData->fThumbFrame.bottom = fPrivateData->fThumbFrame.top
@@ -1272,9 +1286,9 @@ BScrollBar::_UpdateThumbFrame()
 			: fPrivateData->fThumbFrame;
 		// account for those two dark lines
 		if (fOrientation == B_HORIZONTAL)
-			invalid.InsetBy(-2.0, 0.0);
+			invalid.InsetBy(-2.0 * border, 0.0);
 		else
-			invalid.InsetBy(0.0, -2.0);
+			invalid.InsetBy(0.0, -2.0 * border);
 
 		Invalidate(invalid);
 	}
@@ -1284,8 +1298,9 @@ BScrollBar::_UpdateThumbFrame()
 float
 BScrollBar::_ValueFor(BPoint where) const
 {
+	const float border = border_width();
 	BRect bounds = Bounds();
-	bounds.InsetBy(1.0f, 1.0f);
+	bounds.InsetBy(border, border);
 
 	float offset;
 	float thumbSize;
@@ -1316,8 +1331,8 @@ BScrollBar::_ValueFor(BPoint where) const
 		offset -= buttonSize;
 	}
 	// visual adjustments (room for darker line between thumb and buttons)
-	maxSize--;
-	offset++;
+	maxSize -= 2 * border - 1;
+	offset += border;
 
 	return roundf(fMin + (offset / (maxSize - thumbSize)
 		* (fMax - fMin + 1.0f)));
@@ -1327,8 +1342,9 @@ BScrollBar::_ValueFor(BPoint where) const
 int32
 BScrollBar::_ButtonFor(BPoint where) const
 {
+	const float border = border_width();
 	BRect bounds = Bounds();
-	bounds.InsetBy(1.0f, 1.0f);
+	bounds.InsetBy(border, border);
 
 	float buttonSize = fOrientation == B_VERTICAL
 		? bounds.Width() + 1.0f
@@ -1378,8 +1394,9 @@ BScrollBar::_ButtonFor(BPoint where) const
 BRect
 BScrollBar::_ButtonRectFor(int32 button) const
 {
+	const float border = border_width();
 	BRect bounds = Bounds();
-	bounds.InsetBy(1.0f, 1.0f);
+	bounds.InsetBy(border, border);
 
 	float buttonSize = fOrientation == B_VERTICAL
 		? bounds.Width() + 1.0f
@@ -1507,15 +1524,22 @@ control_scrollbar(scroll_bar_info* info, BScrollBar* bar)
 BSize
 BScrollBar::_MinSize() const
 {
+	// Worked out at 100% and scaled, so that a scroll bar covers twice as
+	// many pixels at 200%; the knob size is scaled and truncated already.
+	const float scale = ui_scale();
+	const float knob = ceilf(fPrivateData->fScrollBarInfo.min_knob_size
+		/ scale - 0.001f);
+	const float width = roundf((B_V_SCROLL_BAR_WIDTH + 1) * scale) - 1;
+	const float length = roundf((2 * B_H_SCROLL_BAR_HEIGHT + 2 * knob + 1)
+		* scale) - 1;
+
 	BSize minSize;
 	if (fOrientation == B_HORIZONTAL) {
-		minSize.width = 2 * B_V_SCROLL_BAR_WIDTH
-			+ 2 * fPrivateData->fScrollBarInfo.min_knob_size;
-		minSize.height = B_H_SCROLL_BAR_HEIGHT;
+		minSize.width = length;
+		minSize.height = width;
 	} else {
-		minSize.width = B_V_SCROLL_BAR_WIDTH;
-		minSize.height = 2 * B_H_SCROLL_BAR_HEIGHT
-			+ 2 * fPrivateData->fScrollBarInfo.min_knob_size;
+		minSize.width = width;
+		minSize.height = length;
 	}
 
 	return minSize;
