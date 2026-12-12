@@ -9,6 +9,7 @@
 
 #include <Bitmap.h>
 #include <BufferConsumer.h>
+#include <DataIO.h>
 #include <MediaEventLooper.h>
 #include <MediaNode.h>
 #include <TimedEventQueue.h>
@@ -159,6 +160,8 @@ private:
 
 			WebStreamServer*	fStreamServer;
 			BBitmap*			fStreamBitmap;
+			BBitmap*			fStreamScaled;
+			BMallocIO			fStreamOutput;
 			thread_id			fStreamThread;
 			volatile bool		fStreamEncoding;
 			bigtime_t			fLastStreamFrame;

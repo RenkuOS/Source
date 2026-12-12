@@ -100,6 +100,7 @@ WebStreamServer::WebStreamServer()
 	fQuitting(false),
 	fFrame(NULL),
 	fFrameSize(0),
+	fFrameCapacity(0),
 	fFrameSequence(0),
 	fClientCount(0),
 	fFinishedCount(0),
@@ -208,14 +209,19 @@ WebStreamServer::CountClients()
 void
 WebStreamServer::SetFrame(const void* data, size_t size)
 {
-	uint8* frame = (uint8*)malloc(size);
-	if (frame == NULL)
-		return;
-	memcpy(frame, data, size);
-
+	// The buffer is reused, and only grows: a new one for each picture
+	// kept the heap several megabytes larger.
 	pthread_mutex_lock(&fLock);
-	free(fFrame);
-	fFrame = frame;
+	if (size > fFrameCapacity) {
+		uint8* frame = (uint8*)realloc(fFrame, size);
+		if (frame == NULL) {
+			pthread_mutex_unlock(&fLock);
+			return;
+		}
+		fFrame = frame;
+		fFrameCapacity = size;
+	}
+	memcpy(fFrame, data, size);
 	fFrameSize = size;
 	fFrameSequence++;
 	pthread_cond_broadcast(&fFrameCondition);
@@ -364,12 +370,16 @@ WebStreamServer::_SendStream(int socket)
 	BString partHeader;
 	partHeader.SetToFormat("--%s\r\nContent-Type: image/jpeg\r\n", kBoundary);
 
+	// the copy of each picture goes into the same buffer
+	uint8* buffer = NULL;
+	size_t capacity = 0;
 	bool ok = true;
 	while (ok && !fQuitting) {
 		if (!_WaitForFrame(sequence, kFrameTimeout))
 			continue;
-		ok = _SendFrame(socket, partHeader.String());
+		ok = _SendFrame(socket, partHeader.String(), buffer, capacity);
 	}
+	free(buffer);
 
 	pthread_mutex_lock(&fLock);
 	fStreamCount--;
@@ -398,8 +408,13 @@ WebStreamServer::_SendSnapshot(int socket)
 			"Content-Type: text/plain\r\nConnection: close\r\n\r\n"
 			"No picture from the camera\n");
 	}
-	return _SendFrame(socket, "HTTP/1.0 200 OK\r\nContent-Type: image/jpeg\r\n"
-		"Cache-Control: no-cache\r\nConnection: close\r\n");
+	uint8* buffer = NULL;
+	size_t capacity = 0;
+	bool ok = _SendFrame(socket, "HTTP/1.0 200 OK\r\n"
+		"Content-Type: image/jpeg\r\nCache-Control: no-cache\r\n"
+		"Connection: close\r\n", buffer, capacity);
+	free(buffer);
+	return ok;
 }
 
 
@@ -427,26 +442,32 @@ WebStreamServer::_WaitForFrame(uint32& sequence, bigtime_t timeout)
 
 
 /*!	Sends the latest picture after \a header, to which its length is added.
+	The picture is copied into \a buffer, of \a capacity bytes, which is
+	enlarged when it is too small.
 */
 bool
-WebStreamServer::_SendFrame(int socket, const char* header)
+WebStreamServer::_SendFrame(int socket, const char* header, uint8*& buffer,
+	size_t& capacity)
 {
 	pthread_mutex_lock(&fLock);
 	size_t size = fFrameSize;
-	uint8* frame = (uint8*)malloc(size);
-	if (frame != NULL)
-		memcpy(frame, fFrame, size);
+	if (size > capacity) {
+		uint8* larger = (uint8*)realloc(buffer, size);
+		if (larger == NULL) {
+			pthread_mutex_unlock(&fLock);
+			return false;
+		}
+		buffer = larger;
+		capacity = size;
+	}
+	memcpy(buffer, fFrame, size);
 	pthread_mutex_unlock(&fLock);
-	if (frame == NULL)
-		return false;
 
 	BString lengthHeader;
 	lengthHeader.SetToFormat("%sContent-Length: %" B_PRIuSIZE "\r\n\r\n",
 		header, size);
-	bool ok = send_string(socket, lengthHeader.String())
-		&& send_all(socket, frame, size) && send_string(socket, "\r\n");
-	free(frame);
-	return ok;
+	return send_string(socket, lengthHeader.String())
+		&& send_all(socket, buffer, size) && send_string(socket, "\r\n");
 }
 
 

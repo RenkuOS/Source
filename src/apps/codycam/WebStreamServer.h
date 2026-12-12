@@ -40,7 +40,8 @@ private:
 			bool				_SendSnapshot(int socket);
 			bool				_WaitForFrame(uint32& sequence,
 									bigtime_t timeout);
-			bool				_SendFrame(int socket, const char* header);
+			bool				_SendFrame(int socket, const char* header,
+									uint8*& buffer, size_t& capacity);
 			void				_RemoveClient(int socket, bool clientThread);
 			void				_JoinFinishedClients();
 
@@ -54,6 +55,7 @@ private:
 			pthread_cond_t		fClientsCondition;
 			uint8*				fFrame;
 			size_t				fFrameSize;
+			size_t				fFrameCapacity;
 			uint32				fFrameSequence;
 			int					fClients[8];
 			int32				fClientCount;
