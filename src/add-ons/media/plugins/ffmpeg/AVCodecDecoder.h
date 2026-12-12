@@ -91,6 +91,7 @@ private:
 			void		_MoveAudioFramesToRawDecodedAudioAndUpdateStartTimes();
 			status_t	_DecodeNextAudioFrameChunk();
 			status_t	_DecodeSomeAudioFramesIntoEmptyDecodedDataBuffer();
+			status_t	_FlushAudioFramesFromDecoderBuffer();
 			void		_UpdateMediaHeaderForAudioFrame();
 
 			status_t	_DecodeNextVideoFrame();
