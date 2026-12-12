@@ -237,7 +237,7 @@ As of September 2026:
 - `main` is protected.
 - One write-access approval is required.
 - Required CI includes policy checks, x86_64 build, and x86_64 boot.
-- 32-bit x86 is a planned Tier 1 target. Since October 2026, every pull request builds and boots it as the `x86_gcc2h` hybrid. Since 2026-11-30, a failure there that the change causes blocks the merge.
+- 32-bit x86 is not built in CI. The `x86_gcc2h` hybrid (gcc 2.95) was dropped, and pure x86 has no upstream package snapshot to build against.
 - `MAINTAINERS` and `CODEOWNERS` are not yet established.
 - Reviewer assignment is therefore not yet automatic.
 - Some proposed review rules are policy expectations rather than GitHub-enforced gates.

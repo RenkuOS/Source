@@ -36,10 +36,8 @@ on:
         description: 'Which images to build'
         type: choice
         options:
-          - both
           - x86_64
-          - x86_gcc2h
-        default: both
+        default: x86_64
       publish_unbooted:
         description: 'Also publish images that failed the QEMU boot check'
         type: boolean
@@ -76,8 +74,7 @@ jobs:
             exit 1
           fi
           case "${ARCHES}" in
-            both) arches='x86_64 x86_gcc2h' ;;
-            x86_64|x86_gcc2h) arches="${ARCHES}" ;;
+            x86_64) arches="${ARCHES}" ;;
             *) echo "::error::unknown arches '${ARCHES}'"; exit 1 ;;
           esac
           echo "tag=test-${NAME}" >> "$GITHUB_OUTPUT"
@@ -164,8 +161,7 @@ jobs:
             echo "|---|---|"
             printf '%s\n' "${ROWS}"
             echo ""
-            echo "\`x86_gcc2h\` is the 32-bit image. Verify a download with the"
-            echo "matching \`.sha256\` file."
+            echo "Verify a download with the matching \`.sha256\` file."
           } > notes.md
 
           if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
