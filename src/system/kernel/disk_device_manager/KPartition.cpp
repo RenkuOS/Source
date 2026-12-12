@@ -256,6 +256,19 @@ KPartition::UnpublishDevice()
 }
 
 
+/*!	Makes the published device follow the size in the partition data,
+	after the partitioning system changed it.
+*/
+status_t
+KPartition::PublishSize()
+{
+	if (fPublishedName == NULL)
+		return B_OK;
+
+	return devfs_set_partition_size(Device()->Path(), fPublishedName, Size());
+}
+
+
 status_t
 KPartition::RepublishDevice()
 {
