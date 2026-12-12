@@ -110,6 +110,25 @@ enum {
 };
 
 
+// the tool bar's buttons and their icons
+static const struct {
+	uint32	command;
+	uint32	icon;
+} kToolBarIcons[] = {
+	{ MSG_FILE_PREV, kIconGoPrevious },
+	{ MSG_FILE_NEXT, kIconGoNext },
+	{ MSG_SLIDE_SHOW, kIconMediaMovieLibrary },
+	{ MSG_SELECTION_MODE, kIconDrawRectangularSelection },
+	{ kMsgOriginalSize, kIconZoomOriginal },
+	{ kMsgFitToWindow, kIconZoomFitBest },
+	{ MSG_ZOOM_IN, kIconZoomIn },
+	{ MSG_ZOOM_OUT, kIconZoomOut },
+	{ MSG_PAGE_PREV, kIconPagePrevious },
+	{ MSG_PAGE_NEXT, kIconPageNext },
+	{ MSG_FULL_SCREEN, kIconViewWindowed }
+};
+
+
 //	#pragma mark -- ShowImageWindow
 
 
@@ -1128,6 +1147,11 @@ ShowImageWindow::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case B_FONTS_UPDATED:
+			_UpdateToolBarIcons();
+			BWindow::MessageReceived(message);
+			break;
+
 		default:
 			BWindow::MessageReceived(message);
 			break;
@@ -1696,6 +1720,48 @@ ShowImageWindow::_SetToolBarVisible(bool visible, bool animate)
 		fToolBar->MoveBy(0, diff);
 		if (!visible)
 			fToolBar->Hide();
+	}
+}
+
+
+/*!	Gives the tool bar's buttons their icons at the size of the user
+	interface scale, after it changed, and the tool bar its new insets and
+	height.
+*/
+void
+ShowImageWindow::_UpdateToolBarIcons()
+{
+	for (size_t i = 0; i < sizeof(kToolBarIcons) / sizeof(kToolBarIcons[0]);
+			i++) {
+		BButton* button = fToolBar->FindButton(kToolBarIcons[i].command);
+		if (button == NULL)
+			continue;
+		BBitmap* icon = create_tool_bar_icon(kToolBarIcons[i].icon);
+		if (icon == NULL)
+			continue;
+		if (button->IconBitmap(B_INACTIVE_ICON_BITMAP) == NULL
+			|| button->IconBitmap(B_INACTIVE_ICON_BITMAP)->Bounds()
+				!= icon->Bounds()) {
+			button->SetIcon(icon);
+		}
+		delete icon;
+	}
+
+	// the insets from the new item spacing, as a new window has them
+	_SetToolBarBorder(!fFullScreen);
+
+	const float offset = fToolBar->MinSize().height
+		- fToolBar->Bounds().Height();
+	if (offset == 0)
+		return;
+
+	fToolBar->ResizeBy(0, offset);
+	if (fToolBarVisible) {
+		fScrollArea->MoveBy(0, offset);
+		fScrollArea->ResizeBy(0, -offset);
+	} else {
+		// keep it out of view
+		fToolBar->MoveBy(0, -offset);
 	}
 }
 

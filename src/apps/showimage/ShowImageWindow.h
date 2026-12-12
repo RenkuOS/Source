@@ -116,6 +116,7 @@ private:
 			void				_SetToolBarVisible(bool visible,
 									bool animate = false);
 			void				_SetToolBarBorder(bool visible);
+			void				_UpdateToolBarIcons();
 
 			void				_SaveWidthAndHeight();
 
