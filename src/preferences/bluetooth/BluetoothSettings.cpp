@@ -75,6 +75,7 @@ BluetoothSettings::LoadSettings()
 
 	SetPolicy(fSettingsMessage.GetValue("Policy", (int32)0));
 	SetInquiryTime(fSettingsMessage.GetValue("InquiryTime", (int32)15));
+	SetLocalName(fSettingsMessage.GetValue("Name", ""));
 }
 
 
@@ -87,6 +88,8 @@ BluetoothSettings::SaveSettings()
 		sizeof(bdaddr_t));
 	fSettingsMessage.SetValue("Policy", fCurrentSettings.policy);
 	fSettingsMessage.SetValue("InquiryTime", fCurrentSettings.inquirytime);
+	if (!fLocalName.IsEmpty())
+		fSettingsMessage.SetValue("Name", fLocalName.String());
 
 	fSettingsMessage.Save();
 }

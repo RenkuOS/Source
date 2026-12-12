@@ -3,15 +3,18 @@
  * All rights reserved. Distributed under the terms of the MIT License.
  */
 #include <stdio.h>
+#include <string.h>
 
 #include <Alert.h>
 #include <Catalog.h>
 #include <MessageRunner.h>
 #include <Roster.h>
+#include <bluetoothserver_p.h>
 #include <private/interface/AboutWindow.h>
 
 #include "BluetoothMain.h"
 #include "BluetoothWindow.h"
+#include "DeviceWindow.h"
 #include "defs.h"
 
 
@@ -20,7 +23,8 @@
 
 BluetoothApplication::BluetoothApplication()
 	:
-	BApplication(BLUETOOTH_APP_SIGNATURE)
+	BApplication(BLUETOOTH_APP_SIGNATURE),
+	fWindow(NULL)
 {
 }
 
@@ -70,7 +74,13 @@ BluetoothApplication::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
 		case kMsgAddToRemoteList:
-			fWindow->PostMessage(message);
+		case kMsgDeviceForgotten:
+			if (fWindow != NULL)
+				fWindow->PostMessage(message);
+			break;
+
+		case BT_MSG_SHOW_DEVICE:
+			_ShowDevice(message);
 			break;
 
 		case 'Xtmp':
@@ -87,6 +97,38 @@ BluetoothApplication::MessageReceived(BMessage* message)
 		default:
 			BApplication::MessageReceived(message);
 			break;
+	}
+}
+
+
+/*!	Opens the window of a device, from the Deskbar or a double click in the
+	list; one window per device.
+*/
+void
+BluetoothApplication::_ShowDevice(BMessage* message)
+{
+	const char* address;
+	if (message->FindString("address", &address) != B_OK)
+		return;
+
+	DeviceWindow* window = NULL;
+	for (int32 i = 0; BWindow* existing = WindowAt(i); i++) {
+		DeviceWindow* device = dynamic_cast<DeviceWindow*>(existing);
+		if (device != NULL && device->Address() == address) {
+			window = device;
+			break;
+		}
+	}
+	if (window == NULL) {
+		window = new DeviceWindow(address);
+		window->Show();
+	} else
+		window->Activate();
+
+	if (strcmp(message->GetString("action", ""), "audio output") == 0
+		&& window->Lock()) {
+		window->UseAsAudioOutput();
+		window->Unlock();
 	}
 }
 
