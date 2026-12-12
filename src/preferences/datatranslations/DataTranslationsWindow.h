@@ -42,6 +42,7 @@ private:
 			status_t		_PopulateListView();
 			void			_SetupViews();
 			void			_UpdateIconViewSize();
+			void			_UpdateMaxSize();
 			void			_UpdateListWidth();
 			void			_UpdateConfigViewMinSize();
 
