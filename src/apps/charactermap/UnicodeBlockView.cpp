@@ -40,6 +40,22 @@ UnicodeBlockView::~UnicodeBlockView()
 
 
 void
+UnicodeBlockView::MessageReceived(BMessage* message)
+{
+	switch (message->what) {
+		case B_FONTS_UPDATED:
+			// the list has its new font: size it as a new one would be
+			_SetSizes();
+			BListView::MessageReceived(message);
+			break;
+
+		default:
+			BListView::MessageReceived(message);
+	}
+}
+
+
+void
 UnicodeBlockView::SetFilter(const char* filter)
 {
 	fFilter = filter;
@@ -127,12 +143,23 @@ UnicodeBlockView::_UpdateBlocks()
 void
 UnicodeBlockView::_CreateBlocks()
 {
-	float minWidth = 0;
 	for (uint32 i = 0; i < kNumUnicodeBlocks; i++) {
 		BlockListItem* item = new BlockListItem(kUnicodeBlocks[i].name, i);
 		fBlocks.AddItem(item);
+	}
 
-		float width = StringWidth(item->Text());
+	_SetSizes();
+	_UpdateBlocks();
+}
+
+
+/*!	Sizes the list for the longest block name in the font there is now. */
+void
+UnicodeBlockView::_SetSizes()
+{
+	float minWidth = 0;
+	for (int32 i = 0; i < fBlocks.CountItems(); i++) {
+		float width = StringWidth(fBlocks.ItemAt(i)->Text());
 		if (minWidth < width)
 			minWidth = width;
 	}
@@ -140,8 +167,6 @@ UnicodeBlockView::_CreateBlocks()
 	minWidth += 2 * be_control_look->DefaultLabelSpacing();
 	SetExplicitMinSize(BSize(minWidth / 2, 32));
 	SetExplicitMaxSize(BSize(minWidth, B_SIZE_UNSET));
-
-	_UpdateBlocks();
 }
 
 
