@@ -235,6 +235,7 @@ SYSTEM_SERVERS = [ FFilterByBuildFeatures
 	package_daemon
 	power_daemon
 	registrar
+	rotation_daemon
 	syslog_daemon
 ] ;
 
