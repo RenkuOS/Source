@@ -499,7 +499,10 @@ BContainerWindow::~BContainerWindow()
 BRect
 BContainerWindow::InitialWindowRect(window_feel feel)
 {
-	if (!sNewWindRect.IsValid()) {
+	// recomputed when the user interface scale changes
+	static float sNewWindRectScale = 0;
+	if (!sNewWindRect.IsValid() || sNewWindRectScale != ui_scale()) {
+		sNewWindRectScale = ui_scale();
 		const float labelSpacing = be_control_look->DefaultLabelSpacing();
 		// approximately (85, 50, 548, 280) with default spacing
 		sNewWindRect = BRect(labelSpacing * 14, labelSpacing * 8,
@@ -869,14 +872,24 @@ BContainerWindow::InitLayout()
 			forFilePanel ? 0 : -1);
 		fCountContainer->GroupLayout()->AddView(hScrollBarContainer);
 
-		BSize size = PoseView()->HScrollBar()->MinSize();
-		if (forFilePanel) {
-			// Count view height is 1px smaller than scroll bar because it has
-			// no upper border.
-			size.height -= 1;
-		}
-		PoseView()->CountView()->SetExplicitMinSize(size);
+		_UpdateCountViewMinSize();
 	}
+}
+
+
+void
+BContainerWindow::_UpdateCountViewMinSize()
+{
+	if (PoseView()->HScrollBar() == NULL)
+		return;
+
+	BSize size = PoseView()->HScrollBar()->MinSize();
+	if (PoseView()->IsFilePanel()) {
+		// Count view height is 1px smaller than scroll bar because it has
+		// no upper border.
+		size.height -= 1;
+	}
+	PoseView()->CountView()->SetExplicitMinSize(size);
 }
 
 
@@ -1061,18 +1074,20 @@ BContainerWindow::FrameResized(float, float)
 		float offsetY = extent.top - PoseView()->Bounds().top;
 
 		// scroll when the size augmented, there is a negative offset
-		// and we have resized over the bottom right corner of the extent
+		// and we have resized over the bottom right corner of the extent,
+		// no further than to the corner, as when the window grows with the
+		// scale
 		BPoint scroll(B_ORIGIN);
 		if (offsetX < 0 && PoseView()->Bounds().right > extent.right
 			&& Bounds().Width() > fPreviousBounds.Width()) {
 			scroll.x = std::max(fPreviousBounds.Width() - Bounds().Width(),
-				offsetX);
+				std::max(offsetX, extent.right - PoseView()->Bounds().right));
 		}
 
 		if (offsetY < 0 && PoseView()->Bounds().bottom > extent.bottom
 			&& Bounds().Height() > fPreviousBounds.Height()) {
 			scroll.y = std::max(fPreviousBounds.Height() - Bounds().Height(),
-				offsetY);
+				std::max(offsetY, extent.bottom - PoseView()->Bounds().bottom));
 		}
 
 		if (scroll != B_ORIGIN)
@@ -1345,6 +1360,14 @@ void
 BContainerWindow::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
+		case B_FONTS_UPDATED:
+		case B_CONTROL_LOOK_UPDATED:
+			// the scroll bar may have changed its size
+			if (PoseView() != NULL)
+				_UpdateCountViewMinSize();
+			_inherited::MessageReceived(message);
+			break;
+
 		case B_CUT:
 		case B_COPY:
 		case B_PASTE:
@@ -3891,14 +3914,15 @@ BContainerWindow::RestoreWindowState(AttributeStreamNode* node)
 	BRect frame(Frame());
 	if (node->Read(rectAttributeName, 0, B_RECT_TYPE, sizeof(BRect), &frame)
 			== sizeof(BRect)) {
-		const float scalingFactor = be_plain_font->Size() / 12.0f;
+		const float scalingFactor = ui_scale();
+		// sized as BWindow sizes a window on a change of the scale
 		frame.left *= scalingFactor;
 		frame.top *= scalingFactor;
-		frame.right *= scalingFactor;
-		frame.bottom *= scalingFactor;
+		frame.right = (frame.right + 1) * scalingFactor - 1;
+		frame.bottom = (frame.bottom + 1) * scalingFactor - 1;
 
 		MoveTo(frame.LeftTop());
-		ResizeTo(frame.Width(), frame.Height());
+		ResizeTo(roundf(frame.Width()), roundf(frame.Height()));
 	} else
 		sNewWindRect.OffsetBy(sWindowStaggerBy, sWindowStaggerBy);
 
@@ -3949,14 +3973,15 @@ BContainerWindow::RestoreWindowState(const BMessage& message)
 
 	BRect frame(Frame());
 	if (message.FindRect(rectAttributeName, &frame) == B_OK) {
-		const float scalingFactor = be_plain_font->Size() / 12.0f;
+		const float scalingFactor = ui_scale();
+		// sized as BWindow sizes a window on a change of the scale
 		frame.left *= scalingFactor;
 		frame.top *= scalingFactor;
-		frame.right *= scalingFactor;
-		frame.bottom *= scalingFactor;
+		frame.right = (frame.right + 1) * scalingFactor - 1;
+		frame.bottom = (frame.bottom + 1) * scalingFactor - 1;
 
 		MoveTo(frame.LeftTop());
-		ResizeTo(frame.Width(), frame.Height());
+		ResizeTo(roundf(frame.Width()), roundf(frame.Height()));
 	} else
 		sNewWindRect.OffsetBy(sWindowStaggerBy, sWindowStaggerBy);
 
@@ -4004,11 +4029,11 @@ BContainerWindow::SaveWindowState(AttributeStreamNode* node)
 
 	// node is null if it already got deleted
 	BRect frame(Frame());
-	const float scalingFactor = be_plain_font->Size() / 12.0f;
+	const float scalingFactor = ui_scale();
 	frame.left /= scalingFactor;
 	frame.top /= scalingFactor;
-	frame.right /= scalingFactor;
-	frame.bottom /= scalingFactor;
+	frame.right = (frame.right + 1) / scalingFactor - 1;
+	frame.bottom = (frame.bottom + 1) / scalingFactor - 1;
 	node->Write(rectAttributeName, 0, B_RECT_TYPE, sizeof(BRect), &frame);
 
 	uint32 workspaces = Workspaces();
@@ -4042,11 +4067,11 @@ BContainerWindow::SaveWindowState(BMessage& message) const
 
 	// node is null if it already got deleted
 	BRect frame(Frame());
-	const float scalingFactor = be_plain_font->Size() / 12.0f;
+	const float scalingFactor = ui_scale();
 	frame.left /= scalingFactor;
 	frame.top /= scalingFactor;
-	frame.right /= scalingFactor;
-	frame.bottom /= scalingFactor;
+	frame.right = (frame.right + 1) / scalingFactor - 1;
+	frame.bottom = (frame.bottom + 1) / scalingFactor - 1;
 	message.AddRect(rectAttributeName, frame);
 	message.AddInt32(workspaceAttributeName, (int32)Workspaces());
 

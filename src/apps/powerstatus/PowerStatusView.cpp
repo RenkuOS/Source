@@ -138,6 +138,7 @@ PowerStatusView::AttachedToWindow()
 	BView::AttachedToWindow();
 
 	SetViewColor(B_TRANSPARENT_COLOR);
+	SetFlags(Flags() | B_FULL_UPDATE_ON_RESIZE);
 
 	if (ViewUIColor() != B_NO_COLOR)
 		SetLowUIColor(ViewUIColor());

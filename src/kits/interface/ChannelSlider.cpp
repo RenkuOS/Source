@@ -9,6 +9,7 @@
 
 #include <ChannelSlider.h>
 
+#include <algorithm>
 #include <new>
 
 #include <Bitmap.h>
@@ -74,6 +75,29 @@ sPropertyInfo[] = {
 
 
 const static float kPadding = 3.0;
+const static int32 kKnobWidth = 12;
+const static int32 kKnobLength = 15;
+
+
+/*!	A length at 100% at the user interface scale: it ends where its last
+	100% pixel ends scaled, rounded down, as the control look's lines do.
+*/
+static float
+scaled(float size)
+{
+	return floorf(size * std::max(1.0f, ui_scale()) + 0.001f);
+}
+
+
+/*!	How far apart the knobs are, or how much of the track a knob takes, for
+	a knob \a extent long as its bitmap's bounds give it: knobs overlap by
+	what their 100% pixel covers at the scale.
+*/
+static float
+knob_extent(float extent)
+{
+	return extent + 1 - scaled(1.0);
+}
 
 
 BChannelSlider::BChannelSlider(BRect area, const char* name, const char* label,
@@ -196,6 +220,16 @@ BChannelSlider::MessageReceived(BMessage* message)
 	}
 
 	switch (message->what) {
+		case B_FONTS_UPDATED:
+			// the knob and the backing bitmap follow the scale
+			delete fLeftKnob;
+			fLeftKnob = NULL;
+			delete fBacking;
+			fBacking = NULL;
+			fBackingView = NULL;
+			BChannelControl::MessageReceived(message);
+			break;
+
 		case B_SET_PROPERTY: {
 		case B_GET_PROPERTY:
 			BMessage reply(B_REPLY);
@@ -258,12 +292,12 @@ BChannelSlider::Draw(BRect updateRect)
 				float x = (bounds.Width() - StringWidth(MinLimitLabel()))
 					/ 2.0;
 				DrawString(MinLimitLabel(), BPoint(x, bounds.bottom
-					- kPadding));
+					- scaled(kPadding)));
 			}
 		} else {
 			if (MinLimitLabel()) {
-				DrawString(MinLimitLabel(), BPoint(kPadding, bounds.bottom
-					- kPadding));
+				DrawString(MinLimitLabel(), BPoint(scaled(kPadding),
+					bounds.bottom - scaled(kPadding)));
 			}
 		}
 	}
@@ -277,8 +311,9 @@ BChannelSlider::Draw(BRect updateRect)
 			}
 		} else {
 			if (MaxLimitLabel()) {
-				DrawString(MaxLimitLabel(), BPoint(bounds.right - kPadding
-					- StringWidth(MaxLimitLabel()), bounds.bottom - kPadding));
+				DrawString(MaxLimitLabel(), BPoint(bounds.right
+					- scaled(kPadding) - StringWidth(MaxLimitLabel()),
+					bounds.bottom - scaled(kPadding)));
 			}
 		}
 	}
@@ -449,22 +484,23 @@ BChannelSlider::GetPreferredSize(float* width, float* height)
 {
 	_UpdateFontDimens();
 
+	const float knobs = knob_extent(scaled(kKnobWidth) - 1) * CountChannels();
+	const float padding = scaled(kPadding);
 	if (fIsVertical) {
-		*width = 11.0 * CountChannels();
+		*width = knobs;
 		*width = max_c(*width, ceilf(StringWidth(Label())));
 		*width = max_c(*width, ceilf(StringWidth(MinLimitLabel())));
 		*width = max_c(*width, ceilf(StringWidth(MaxLimitLabel())));
-		*width += kPadding * 2.0;
+		*width += padding * 2.0;
 
-		*height = (fLineFeed * 3.0) + (kPadding * 2.0) + 147.0;
+		*height = (fLineFeed * 3.0) + (padding * 2.0) + scaled(148.0) - 1;
 	} else {
-		*width = max_c(64.0, ceilf(StringWidth(Label())));
+		*width = max_c(scaled(64.0), ceilf(StringWidth(Label())));
 		*width = max_c(*width, ceilf(StringWidth(MinLimitLabel()))
-			+ ceilf(StringWidth(MaxLimitLabel())) + 10.0);
-		*width += kPadding * 2.0;
+			+ ceilf(StringWidth(MaxLimitLabel())) + scaled(10.0));
+		*width += padding * 2.0;
 
-		*height = 11.0 * CountChannels() + (fLineFeed * 2.0)
-			+ (kPadding * 2.0);
+		*height = knobs + (fLineFeed * 2.0) + (padding * 2.0);
 	}
 }
 
@@ -578,7 +614,23 @@ BChannelSlider::DrawGroove(BView* into, int32 channel, BPoint leftTop,
 	ASSERT(into != NULL);
 	BRect rect(leftTop, bottomRight);
 
-	rect.InsetBy(-2.5, -2.5);
+	// Across, the groove covers the knob's pixels 3 to 8 at 100%; along,
+	// it ends 2.5 pixels past the knob's centre, both scaled.
+	const float knobCenter = (scaled(kKnobWidth) - 1) / 2.0;
+	const float across = scaled(3.0) - knobCenter;
+	const float acrossEnd = scaled(9.0) - 1 - knobCenter;
+	const float along = 2.5 * std::max(1.0f, ui_scale());
+	if (fIsVertical) {
+		rect.left = leftTop.x + across;
+		rect.right = leftTop.x + acrossEnd;
+		rect.top -= along;
+		rect.bottom += along;
+	} else {
+		rect.top = leftTop.y + across;
+		rect.bottom = leftTop.y + acrossEnd;
+		rect.left -= along;
+		rect.right += along;
+	}
 	rect.left = floorf(rect.left);
 	rect.top = floorf(rect.top);
 	rect.right = floorf(rect.right);
@@ -605,12 +657,14 @@ BChannelSlider::DrawThumb(BView* into, int32 channel, BPoint where,
 	where.x -= bitmapBounds.right / 2.0;
 	where.y -= bitmapBounds.bottom / 2.0;
 
+	// the knob's 100% pixels 1 to 11 (14 along), scaled
+	const float inset = scaled(1.0);
 	BRect rect(bitmapBounds.OffsetToCopy(where));
-	rect.InsetBy(1, 1);
+	rect.InsetBy(inset, inset);
 	rect.left = floorf(rect.left);
 	rect.top = floorf(rect.top);
-	rect.right = ceilf(rect.right + 0.5);
-	rect.bottom = ceilf(rect.bottom + 0.5);
+	rect.right = ceilf(rect.right + 0.5) + inset - 1;
+	rect.bottom = ceilf(rect.bottom + 0.5) + inset - 1;
 	rgb_color base = ui_color(B_CONTROL_BACKGROUND_COLOR);
 	uint32 flags = 0;
 	be_control_look->DrawSliderThumb(into, rect, rect, base,
@@ -624,19 +678,32 @@ BChannelSlider::ThumbFor(int32 channel, bool pressed)
 	if (fLeftKnob != NULL)
 		return fLeftKnob;
 
-	if (fIsVertical) {
-		fLeftKnob = new (std::nothrow) BBitmap(BRect(0, 0, 11, 14),
-			B_CMAP8);
-		if (fLeftKnob != NULL) {
-			fLeftKnob->SetBits(kVerticalKnobData,
-					sizeof(kVerticalKnobData), 0, B_CMAP8);
-		}
+	const unsigned char* data = fIsVertical
+		? kVerticalKnobData : kHorizontalKnobData;
+	const int32 width100 = fIsVertical ? kKnobWidth : kKnobLength;
+	const int32 height100 = fIsVertical ? kKnobLength : kKnobWidth;
+	const int32 width = (int32)scaled(width100);
+	const int32 height = (int32)scaled(height100);
+
+	fLeftKnob = new (std::nothrow) BBitmap(BRect(0, 0, width - 1, height - 1),
+		B_CMAP8);
+	if (fLeftKnob == NULL)
+		return NULL;
+
+	if (width == width100) {
+		fLeftKnob->SetBits(data, width100 * height100, 0, B_CMAP8);
 	} else {
-		fLeftKnob = new (std::nothrow) BBitmap(BRect(0, 0, 14, 11),
-			B_CMAP8);
-		if (fLeftKnob != NULL) {
-			fLeftKnob->SetBits(kHorizontalKnobData,
-					sizeof(kHorizontalKnobData), 0, B_CMAP8);
+		// each 100% pixel as a block of the pixels it covers at the scale
+		uint8* bits = (uint8*)fLeftKnob->Bits();
+		const int32 bytesPerRow = fLeftKnob->BytesPerRow();
+		const float scale = (float)width / width100;
+		for (int32 y = 0; y < height; y++) {
+			const int32 y100 = std::min(height100 - 1, (int32)(y / scale));
+			for (int32 x = 0; x < width; x++) {
+				const int32 x100 = std::min(width100 - 1,
+					(int32)(x / scale));
+				bits[y * bytesPerRow + x] = data[y100 * width100 + x100];
+			}
 		}
 	}
 
@@ -654,11 +721,11 @@ BChannelSlider::ThumbFrameFor(int32 channel)
 	if (thumb != NULL) {
 		frame = thumb->Bounds();
 		if (fIsVertical) {
-			frame.OffsetBy(channel * frame.Width(), (frame.Height() / 2.0) -
-				(kPadding * 2.0) - 1.0);
+			frame.OffsetBy(channel * knob_extent(frame.Width()),
+				floorf(frame.Height() / 2.0) - scaled(kPadding * 2.0 + 1.0));
 		} else {
-			frame.OffsetBy(frame.Width() / 2.0, channel * frame.Height()
-				+ 1.0);
+			frame.OffsetBy(floorf(frame.Width() / 2.0),
+				channel * knob_extent(frame.Height()) + scaled(1.0));
 		}
 	}
 	return frame;
@@ -693,11 +760,13 @@ BChannelSlider::ThumbRangeFor(int32 channel)
 	BRect frame = ThumbFrameFor(channel);
 	if (fIsVertical) {
 		// *height = (fLineFeed * 3.0) + (kPadding * 2.0) + 100.0;
-		range = bounds.Height() - frame.Height() - (fLineFeed * 3.0) -
-			(kPadding * 2.0);
+		range = bounds.Height() - knob_extent(frame.Height())
+			- (fLineFeed * 3.0) -
+			(scaled(kPadding) * 2.0);
 	} else {
 		// *width = some width + kPadding * 2.0;
-		range = bounds.Width() - frame.Width() - (kPadding * 2.0);
+		range = bounds.Width() - knob_extent(frame.Width())
+			- (scaled(kPadding) * 2.0);
 	}
 	return range;
 }
@@ -814,7 +883,7 @@ BChannelSlider::_DrawThumbs()
 
 		BRect bounds(fBacking->Bounds());
 		drawHere.x = (Bounds().Width() - bounds.Width()) / 2.0;
-		drawHere.y = (Bounds().Height() - bounds.Height()) - kPadding
+		drawHere.y = (Bounds().Height() - bounds.Height()) - scaled(kPadding)
 			- fLineFeed;
 
 		if (fBacking->Lock()) {

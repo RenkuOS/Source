@@ -32,7 +32,25 @@ enum {
 	FLAG_FLAT			= 0x02,
 	FLAG_INSIDE			= 0x04,
 	FLAG_WAS_PRESSED	= 0x08,
+
+	// how far MakeDefault() moved each side of a button without layout
+	DEFAULT_GROWTH_SHIFT	= 8,
+	DEFAULT_GROWTH_MASK		= 0xff00,
 };
+
+// what it was before the user interface scale, and still is for unarchived
+// default buttons
+static const uint32 kDefaultGrowth = 3;
+
+
+/*!	Scales \a size, a width or height at 100% as a layout uses it, that is
+	one pixel less than the pixels it covers, so that the pixels are scaled.
+*/
+static float
+scale_layout_size(float size)
+{
+	return roundf((size + 1) * ui_scale()) - 1;
+}
 
 
 BButton::BButton(BRect frame, const char* name, const char* label,
@@ -51,6 +69,14 @@ BButton::BButton(BRect frame, const char* name, const char* label,
 	font_height fh;
 	font.GetHeight(&fh);
 	float minHeight = font.Size() + (float)ceil(fh.ascent + fh.descent);
+	const float scale = ui_scale();
+	if (scale != 1.0f) {
+		// at least the minimum at 100%, scaled
+		font.SetSize(font.Size() / scale);
+		font.GetHeight(&fh);
+		minHeight = std::max(minHeight, scale_layout_size(font.Size()
+			+ (float)ceil(fh.ascent + fh.descent)));
+	}
 	if (Bounds().Height() < minHeight)
 		ResizeTo(Bounds().Width(), minHeight);
 }
@@ -274,8 +300,14 @@ BButton::MakeDefault(bool flag)
 			if ((Flags() & B_SUPPORTS_LAYOUT) != 0)
 				InvalidateLayout();
 			else {
-				ResizeBy(6.0f, 6.0f);
-				MoveBy(-3.0f, -3.0f);
+				// Remember the amount: the scale may have changed by the time
+				// it's taken off again.
+				uint32 growth = (uint32)std::max(1.0f,
+					std::min(255.0f, roundf(kDefaultGrowth * ui_scale())));
+				fFlags = (fFlags & ~DEFAULT_GROWTH_MASK)
+					| (growth << DEFAULT_GROWTH_SHIFT);
+				ResizeBy(2.0f * growth, 2.0f * growth);
+				MoveBy(-(float)growth, -(float)growth);
 			}
 		}
 
@@ -288,8 +320,13 @@ BButton::MakeDefault(bool flag)
 		if ((Flags() & B_SUPPORTS_LAYOUT) != 0)
 			InvalidateLayout();
 		else {
-			ResizeBy(-6.0f, -6.0f);
-			MoveBy(3.0f, 3.0f);
+			uint32 growth
+				= (fFlags & DEFAULT_GROWTH_MASK) >> DEFAULT_GROWTH_SHIFT;
+			if (growth == 0)
+				growth = kDefaultGrowth;
+			fFlags &= ~DEFAULT_GROWTH_MASK;
+			ResizeBy(-2.0f * growth, -2.0f * growth);
+			MoveBy((float)growth, (float)growth);
 		}
 
 		if (window && oldDefault == this)
@@ -648,15 +685,49 @@ BButton::_ValidatePreferredSize()
 			IsDefault() ? BControlLook::B_DEFAULT_BUTTON : 0,
 			left, top, right, bottom);
 
+		// With the user interface scale above 1, the button is at least as
+		// large as at 100% scaled, apart from a label that grew more. The
+		// insets at 100% are the frame's, which follow the scale, and the
+		// background's, which don't.
+		const float scale = ui_scale();
+		float left100 = left;
+		float top100 = top;
+		float right100 = right;
+		float bottom100 = bottom;
+		if (scale != 1.0f) {
+			const uint32 flags
+				= IsDefault() ? BControlLook::B_DEFAULT_BUTTON : 0;
+			float backgroundLeft, backgroundTop, backgroundRight,
+				backgroundBottom;
+			be_control_look->GetFrameInsets(BControlLook::B_BUTTON_FRAME,
+				flags, left100, top100, right100, bottom100);
+			be_control_look->GetBackgroundInsets(backgroundType, flags,
+				backgroundLeft, backgroundTop, backgroundRight,
+				backgroundBottom);
+			left100 = left100 / scale + backgroundLeft;
+			top100 = top100 / scale + backgroundTop;
+			right100 = right100 / scale + backgroundRight;
+			bottom100 = bottom100 / scale + backgroundBottom;
+		}
+
 		// width
+		// The spacing is rounded at the scale; the room around the label
+		// and the minimum width are worked out from the 100% spacing then,
+		// so that they are as wide as at 100%, scaled.
 		const float labelSpacing = be_control_look->DefaultLabelSpacing();
+		const float labelSpacing100 = roundf(labelSpacing / scale);
 		float width = left + right + labelSpacing - 1;
 
 		const char* label = Label();
-		if (label != NULL) {
+		if (scale != 1.0f) {
+			float width100 = left100 + right100 + labelSpacing100 - 1;
+			if (label != NULL)
+				width100 = std::max(width100, ceilf(labelSpacing100 * 3.3f));
+			width = std::max(width, scale_layout_size(width100));
+		} else if (label != NULL)
 			width = std::max(width, ceilf(labelSpacing * 3.3f));
+		if (label != NULL)
 			width += ceilf(StringWidth(label));
-		}
 
 		const BBitmap* icon = IconBitmap(B_INACTIVE_ICON_BITMAP);
 		if (icon != NULL)
@@ -677,6 +748,20 @@ BButton::_ValidatePreferredSize()
 			float margins = height - ceilf(textHeight);
 			if (margins < minHorizontalMargins)
 				height += minHorizontalMargins - margins;
+
+			if (scale != 1.0f) {
+				BFont font;
+				GetFont(&font);
+				font.SetSize(font.Size() / scale);
+				font.GetHeight(&fontHeight);
+				textHeight = fontHeight.ascent + fontHeight.descent;
+				float height100 = ceilf(textHeight * 1.8);
+				margins = height100 - ceilf(textHeight);
+				float minMargins100 = top100 + bottom100 + labelSpacing100;
+				if (margins < minMargins100)
+					height100 += minMargins100 - margins;
+				height = std::max(height, scale_layout_size(height100));
+			}
 		}
 
 		if (icon != NULL) {
@@ -685,7 +770,12 @@ BButton::_ValidatePreferredSize()
 		}
 
 		// force some minimum width/height values
-		width = std::max(width, label != NULL ? (labelSpacing * 12.5f) : labelSpacing);
+		if (scale != 1.0f && label != NULL)
+			width = std::max(width, scale_layout_size(labelSpacing100 * 12.5f));
+		else {
+			width = std::max(width,
+				label != NULL ? (labelSpacing * 12.5f) : labelSpacing);
+		}
 		height = std::max(height, labelSpacing);
 
 		fPreferredSize.Set(width, height);

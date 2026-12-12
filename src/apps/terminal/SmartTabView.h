@@ -41,6 +41,7 @@ public:
 									float bottom);
 
 	virtual void				MouseDown(BPoint where);
+	virtual	void				MessageReceived(BMessage* message);
 
 	virtual void				AttachedToWindow();
 	virtual void				AllAttached();
