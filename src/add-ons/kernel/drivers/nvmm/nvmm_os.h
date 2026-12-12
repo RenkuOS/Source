@@ -59,6 +59,7 @@
 #include <sys/cdefs.h>
 #include <Drivers.h>
 #include <interrupts.h>
+#include <kernel.h>
 #include <kernel/lock.h>
 #include <SupportDefs.h>
 #include <stdlib.h>
@@ -378,8 +379,26 @@ bool os_preempt_disabled();
 #define os_copy_from_user	copyin
 #define os_copy_to_user		copyout
 #elif defined(__HAIKU__)
-#define os_copy_from_user	user_memcpy
-#define os_copy_to_user		user_memcpy
+/*
+ * copyin() and copyout() take the source first, user_memcpy() takes the
+ * destination first. user_memcpy() also accepts kernel addresses, so check
+ * that the caller's address is a user address, as copyin() and copyout() do.
+ */
+static inline int
+os_copy_from_user(const void *uaddr, void *kaddr, size_t len)
+{
+	if (!IS_USER_ADDRESS(uaddr))
+		return B_BAD_ADDRESS;
+	return user_memcpy(kaddr, uaddr, len);
+}
+
+static inline int
+os_copy_to_user(const void *kaddr, void *uaddr, size_t len)
+{
+	if (!IS_USER_ADDRESS(uaddr))
+		return B_BAD_ADDRESS;
+	return user_memcpy(uaddr, kaddr, len);
+}
 #endif
 
 /* Vmspace. */
