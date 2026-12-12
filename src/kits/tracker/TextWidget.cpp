@@ -67,6 +67,36 @@ const float kWidthMargin = 20;
 const uint32 kFitHeight = 'TWfh';
 
 
+/*!	Where a list row's text goes at 100%, relative to the row: the top and
+	bottom of its rect, and its baseline. At a scale, rows are as at 100%
+	scaled, as text heights don't scale exactly.
+*/
+static void
+list_text_at_100(float& top, float& bottom, float& baseline)
+{
+	BFont font(be_plain_font);
+	font.SetSize(font.Size() / ui_scale());
+	font_height fontInfo;
+	font.GetHeight(&fontInfo);
+
+	// as BPoseView::FontsChanged() works them out
+	const float listElemHeight = ceilf(font.Size() * 1.65f);
+	const float fontHeight = ceilf(fontInfo.ascent + fontInfo.descent) + 1;
+
+	bottom = roundf((listElemHeight + fontHeight) / 2.f);
+	top = bottom - fontHeight + 1;
+	baseline = roundf(top + fontInfo.ascent + 1);
+}
+
+
+//!	A distance from the top of a list row at 100%, at the scale.
+static float
+scaled_row_offset(float offset)
+{
+	return floorf(offset * ui_scale() + 0.001f);
+}
+
+
 // The text view a name is edited in. Where the name wraps under its icon, the
 // box around it grows and shrinks with the lines.
 class NameTextView : public BTextView {
@@ -216,6 +246,12 @@ BTextWidget::ColumnRect(BPoint poseLoc, const BColumn* column,
 	rect.right = rect.left + column->Width();
 	rect.bottom = poseLoc.y + roundf((view->ListElemHeight() + view->FontHeight()) / 2.f);
 	rect.top = rect.bottom - view->FontHeight();
+	if (ui_scale() != 1.0f) {
+		float top, bottom, baseline;
+		list_text_at_100(top, bottom, baseline);
+		rect.bottom = poseLoc.y + scaled_row_offset(bottom + 1) - 1;
+		rect.top = poseLoc.y + scaled_row_offset(top - 1);
+	}
 
 	return rect;
 }
@@ -264,6 +300,12 @@ BTextWidget::CalcRectCommon(BPoint poseLoc, const BColumn* column,
 
 		rect.bottom = poseLoc.y + roundf((view->ListElemHeight() + view->FontHeight()) / 2.f);
 		rect.top = rect.bottom - view->FontHeight() + 1;
+		if (ui_scale() != 1.0f) {
+			float top, bottom, baseline;
+			list_text_at_100(top, bottom, baseline);
+			rect.bottom = poseLoc.y + scaled_row_offset(bottom + 1) - 1;
+			rect.top = poseLoc.y + scaled_row_offset(top);
+		}
 	} else {
 		float iconSize = (float)view->IconSizeInt();
 		if (view->ViewMode() == kIconMode) {
@@ -795,6 +837,13 @@ BTextWidget::Draw(BRect eraseRect, BRect textRect, BPoseView* view, BView* drawV
 	const bool wrapped = fText->CurrentLines() > 1;
 	float baseline = roundf(textRect.top) + view->FontInfo().ascent + 1;
 		// let's determine the baseline position
+	if (view->ViewMode() == kListMode && ui_scale() != 1.0f) {
+		// where it is at 100%, scaled, like the rect
+		float top, bottom, baseline100;
+		list_text_at_100(top, bottom, baseline100);
+		baseline = roundf(textRect.top) - scaled_row_offset(top)
+			+ scaled_row_offset(baseline100);
+	}
 	const char* nextLine = fittingText;
 	while (nextLine != NULL) {
 		const char* newline = wrapped ? strchr(nextLine, '\n') : NULL;
