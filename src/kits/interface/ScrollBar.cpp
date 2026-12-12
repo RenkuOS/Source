@@ -867,13 +867,23 @@ BScrollBar::SetRange(float min, float max)
 
 	TRACE("BScrollBar(%s)::SetRange(min=%.1f, max=%.1f)\n", Name(), min, max);
 
+	bool oldEnabled = fPrivateData->fEnabled && fMin < fMax
+		&& fProportion < 1.0f && fProportion >= 0.0f;
+
 	fMin = min;
 	fMax = max;
+
+	bool newEnabled = fPrivateData->fEnabled && fMin < fMax
+		&& fProportion < 1.0f && fProportion >= 0.0f;
 
 	if (fValue < fMin || fValue > fMax)
 		SetValue(fValue);
 	else
 		_UpdateThumbFrame();
+
+	// the arrows are drawn disabled without a range
+	if (oldEnabled != newEnabled)
+		Invalidate();
 }
 
 
@@ -1284,11 +1294,14 @@ BScrollBar::_UpdateThumbFrame()
 		BRect invalid = oldFrame.IsValid()
 			? oldFrame | fPrivateData->fThumbFrame
 			: fPrivateData->fThumbFrame;
-		// account for those two dark lines
+		// account for those two dark lines: each 100% pixel ends where it
+		// ends scaled, so at 150% they are 1 and 2 pixels wide
+		const float lines = floorf(2.0f * std::max(1.0f, ui_scale())
+			+ 0.001f);
 		if (fOrientation == B_HORIZONTAL)
-			invalid.InsetBy(-2.0 * border, 0.0);
+			invalid.InsetBy(-lines, 0.0);
 		else
-			invalid.InsetBy(0.0, -2.0 * border);
+			invalid.InsetBy(0.0, -lines);
 
 		Invalidate(invalid);
 	}
