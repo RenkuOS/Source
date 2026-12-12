@@ -1387,8 +1387,11 @@ BMessage::Unflatten(const char* flatBuffer)
 		return B_BAD_VALUE;
 
 	uint32 format = *(uint32*)flatBuffer;
-	if (format != MESSAGE_FORMAT_HAIKU)
-		return BPrivate::MessageAdapter::Unflatten(format, this, flatBuffer, -1);
+	if (format != MESSAGE_FORMAT_HAIKU) {
+		status_t status = BPrivate::MessageAdapter::Unflatten(format, this,
+			flatBuffer, -1);
+		return status == B_OK ? _ValidateMessage() : status;
+	}
 
 	BMemoryIO io(flatBuffer, SSIZE_MAX);
 	return Unflatten(&io);
@@ -1406,8 +1409,11 @@ BMessage::Unflatten(const void* flatBuffer, size_t flatBufferSize)
 	uint32 format;
 	memcpy(&format, flatBuffer, sizeof(uint32));
 	if (format != MESSAGE_FORMAT_HAIKU) {
-		return BPrivate::MessageAdapter::Unflatten(format, this, flatBuffer,
-			(ssize_t)flatBufferSize);
+		// The other formats are converted with AddData(), which takes any
+		// data: check the result as a native message would be checked.
+		status_t status = BPrivate::MessageAdapter::Unflatten(format, this,
+			flatBuffer, (ssize_t)flatBufferSize);
+		return status == B_OK ? _ValidateMessage() : status;
 	}
 
 	BMemoryIO io(flatBuffer, flatBufferSize);
@@ -1426,8 +1432,10 @@ BMessage::Unflatten(BDataIO* stream)
 	status_t status = stream->ReadExactly(&format, sizeof(uint32));
 	if (status != B_OK)
 		return status == B_PARTIAL_READ ? B_BAD_VALUE : status;
-	if (format != MESSAGE_FORMAT_HAIKU)
-		return BPrivate::MessageAdapter::Unflatten(format, this, stream);
+	if (format != MESSAGE_FORMAT_HAIKU) {
+		status = BPrivate::MessageAdapter::Unflatten(format, this, stream);
+		return status == B_OK ? _ValidateMessage() : status;
+	}
 
 	// native message unflattening
 
