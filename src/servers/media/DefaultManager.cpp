@@ -80,6 +80,12 @@ DefaultManager::DefaultManager()
 	fAudioOutAwayWasFallback = false;
 	fAudioInAwayFrom = -1;
 	fAudioInAwayWasFallback = false;
+	fAudioOutPluggedIn = -1;
+	fAudioOutBefore = -1;
+	fAudioOutBeforeInputID = 0;
+	fAudioOutBeforeInputName[0] = '\0';
+	fAudioOutBeforeWasFallback = false;
+	fAudioOutDeclined = -1;
 	fBeginHeader[0] = 0xab00150b;
 	fBeginHeader[1] = 0x18723462;
 	fBeginHeader[2] = 0x00000002;
@@ -176,8 +182,23 @@ DefaultManager::SaveState(NodeManager *node_manager)
 		kMsgTypeAudioIn, kMsgTypeAudioOut};
 	media_node_id media_node_ids[] = {fPhysicalVideoIn, fPhysicalVideoOut,
 		fPhysicalAudioIn, fPhysicalAudioOut};
+	int32 audioOutInputID = fPhysicalAudioOutInputID;
+	bool audioOutFallback = fUsingFallback[_TypeIndex(kMsgTypeAudioOut)];
+
+	// A device that took the sound over when it was plugged in is not the
+	// choice to keep: save the output it took the sound from, so that a
+	// boot without the device uses that one again.
+	if (fAudioOutPluggedIn >= 0 && fPhysicalAudioOut == fAudioOutPluggedIn
+		&& fAudioOutBefore >= 0) {
+		media_node_ids[3] = fAudioOutBefore;
+		audioOutInputID = fAudioOutBeforeInputID;
+		audioOutFallback = fAudioOutBeforeWasFallback;
+	}
+
 	for (uint32 i = 0; i < sizeof(default_types) / sizeof(default_types[0]);
 		i++) {
+		bool usingFallback = default_types[i] == kMsgTypeAudioOut
+			? audioOutFallback : fUsingFallback[_TypeIndex(default_types[i])];
 
 		// A fallback must not replace the saved preference, or one
 		// boot without the device forgets it for good -- and neither must
@@ -185,8 +206,7 @@ DefaultManager::SaveState(NodeManager *node_manager)
 		// what was loaded instead.
 		BMessage saved;
 		if (_SavedDefault(default_types[i], &saved)
-			&& (media_node_ids[i] == -1
-				|| fUsingFallback[_TypeIndex(default_types[i])])) {
+			&& (media_node_ids[i] == -1 || usingFallback)) {
 			list.AddItem(new BMessage(saved));
 			continue;
 		}
@@ -214,7 +234,7 @@ DefaultManager::SaveState(NodeManager *node_manager)
 		settings->AddInt32(kDefaultManagerAddon, info.addon);
 		settings->AddInt32(kDefaultManagerFlavorId, info.flavor_id);
 		settings->AddInt32(kDefaultManagerInput,
-			default_types[i] == kMsgTypeAudioOut ? fPhysicalAudioOutInputID : 0);
+			default_types[i] == kMsgTypeAudioOut ? audioOutInputID : 0);
 		settings->AddString(kDefaultManagerFlavorName, info.name);
 		settings->AddString(kDefaultManagerPath, path.Path());
 
@@ -289,9 +309,22 @@ DefaultManager::Set(media_node_id node_id, const char *input_name,
 			if (fPhysicalAudioOut == node_id && fPhysicalAudioOutInputID == input_id)
 				return B_OK;
 
+			// Another output chosen while a plugged in device has the sound:
+			// that device no longer takes the sound over when it comes back
+			// (a short drop of a USB device looks the same as a replug),
+			// until it is chosen again.
+			if (fAudioOutPluggedIn >= 0 && node_id != fAudioOutPluggedIn)
+				fAudioOutDeclined = fAudioOutPluggedIn;
+			if (node_id == fAudioOutDeclined)
+				fAudioOutDeclined = -1;
+
 			fPhysicalAudioOut = node_id;
 			fUsingFallback[_TypeIndex(kMsgTypeAudioOut)] = false;
 			fAudioOutAwayFrom = -1;
+			// A choice in the Media preferences is final: unplugging a
+			// device does not bring back what was used before it.
+			fAudioOutPluggedIn = -1;
+			fAudioOutBefore = -1;
 			fPhysicalAudioOutInputID = input_id;
 			strcpy(fPhysicalAudioOutInputName,
 				input_name ? input_name : "<null>");
@@ -427,7 +460,8 @@ DefaultManager::_RescanThread()
 		locker.Unlock();
 
 		for (int32 i = 0; i < pendingCount; i++)
-			_HandlePresence(pending[i].node, pending[i].present);
+			_HandlePresence(pending[i].node, pending[i].present,
+				pending[i].pluggedIn);
 
 		// We do not search for the system time source,
 		// it should already exist
@@ -817,9 +851,12 @@ DefaultManager::_SetAbsent(media_node_id node, bool absent)
 	the NodeManager lock its caller holds.
 */
 void
-DefaultManager::_HandlePresence(media_node_id node, bool present)
+DefaultManager::_HandlePresence(media_node_id node, bool present,
+	bool pluggedIn)
 {
-	if (present == !_IsAbsent(node))
+	// A device plugged in for the first time was never absent; it is
+	// handled all the same.
+	if (present == !_IsAbsent(node) && !(present && pluggedIn))
 		return;
 	_SetAbsent(node, !present);
 
@@ -828,10 +865,13 @@ DefaultManager::_HandlePresence(media_node_id node, bool present)
 
 	live_node_info info;
 	const char* name = "?";
+	uint64 kinds = 0;
 	media_node clone;
 	if (fRoster->GetNodeFor(node, &clone) == B_OK) {
-		if (fRoster->GetLiveNodeInfo(clone, &info) == B_OK)
+		if (fRoster->GetLiveNodeInfo(clone, &info) == B_OK) {
 			name = info.name;
+			kinds = info.node.kind;
+		}
 		fRoster->ReleaseNode(clone);
 	}
 
@@ -839,7 +879,24 @@ DefaultManager::_HandlePresence(media_node_id node, bool present)
 	const int32 inIndex = _TypeIndex(kMsgTypeAudioIn);
 
 	if (!present) {
-		if (node == fPhysicalAudioOut) {
+		if (node == fPhysicalAudioOut && node == fAudioOutPluggedIn
+			&& fAudioOutBefore >= 0 && !_IsAbsent(fAudioOutBefore)) {
+			// The device took the sound over when it was plugged in: the
+			// sound goes back to the output used before, which is the
+			// default again. Plugged in again, the device takes it over
+			// again (below).
+			fPhysicalAudioOut = fAudioOutBefore;
+			fPhysicalAudioOutInputID = fAudioOutBeforeInputID;
+			strlcpy(fPhysicalAudioOutInputName, fAudioOutBeforeInputName,
+				sizeof(fPhysicalAudioOutInputName));
+			fUsingFallback[outIndex] = fAudioOutBeforeWasFallback;
+			fAudioOutPluggedIn = -1;
+			fAudioOutBefore = -1;
+			fMixerConnected = false;
+			syslog(LOG_NOTICE, "media_server: \"%s\" was unplugged; the"
+				" sound goes back to node %" B_PRId32 "\n", name,
+				fPhysicalAudioOut);
+		} else if (node == fPhysicalAudioOut) {
 			media_node_id standIn = -1;
 			int32 savedInputID = fPhysicalAudioOutInputID;
 			bool wasFallback = fUsingFallback[outIndex];
@@ -907,6 +964,38 @@ DefaultManager::_HandlePresence(media_node_id node, bool present)
 			syslog(LOG_NOTICE, "media_server: default audio input \"%s\" is"
 				" back; using it\n", name);
 		}
+
+		// Headphones that are plugged in take the sound, as on other
+		// systems: new ones, and ones that come back while another output
+		// was chosen. The device becomes the default output; the saved
+		// preference stays the output it took the sound from (SaveState()),
+		// and unplugged again, the sound goes back there (above). A device
+		// for which another output was chosen meanwhile is left alone.
+		if (pluggedIn && (kinds & B_PHYSICAL_OUTPUT) != 0
+			&& (kinds & B_BUFFER_CONSUMER) != 0 && node != fAudioOutDeclined
+			&& (node != fPhysicalAudioOut || fUsingFallback[outIndex])) {
+			// Remember the output in use, unless it is a device that was
+			// plugged in itself: then the one before it stays the one to go
+			// back to.
+			if (fPhysicalAudioOut >= 0 && fPhysicalAudioOut != node
+				&& fPhysicalAudioOut != fAudioOutPluggedIn
+				&& !_IsAbsent(fPhysicalAudioOut)) {
+				fAudioOutBefore = fPhysicalAudioOut;
+				fAudioOutBeforeInputID = fPhysicalAudioOutInputID;
+				strlcpy(fAudioOutBeforeInputName, fPhysicalAudioOutInputName,
+					sizeof(fAudioOutBeforeInputName));
+				fAudioOutBeforeWasFallback = fUsingFallback[outIndex];
+			}
+			fAudioOutPluggedIn = node;
+			fPhysicalAudioOut = node;
+			fPhysicalAudioOutInputID = 0;
+			fPhysicalAudioOutInputName[0] = '\0';
+			fUsingFallback[outIndex] = false;
+			fAudioOutAwayFrom = -1;
+			fMixerConnected = false;
+			syslog(LOG_NOTICE, "media_server: \"%s\" was plugged in; the"
+				" sound goes there\n", name);
+		}
 	}
 	// The rest of this pass of _RescanThread() reconnects the mixer, and
 	// restores a saved default that was absent at start and has this node.
@@ -939,12 +1028,14 @@ DefaultManager::_ForgetGoneNode(volatile media_node_id* id)
 	its device went away or came back. Queues it for _HandlePresence().
 */
 void
-DefaultManager::DevicePresenceChanged(media_node_id node, bool present)
+DefaultManager::DevicePresenceChanged(media_node_id node, bool present,
+	bool pluggedIn)
 {
 	BAutolock locker(fRescanLock);
 	if (fPendingPresenceCount < kMaxAbsentNodes) {
 		fPendingPresence[fPendingPresenceCount].node = node;
 		fPendingPresence[fPendingPresenceCount].present = present;
+		fPendingPresence[fPendingPresenceCount].pluggedIn = pluggedIn;
 		fPendingPresenceCount++;
 	}
 	Rescan();
