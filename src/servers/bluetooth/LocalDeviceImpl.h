@@ -91,6 +91,7 @@ public:
 	void		RequestRemoteName(ServerRemoteDevice* rd);
 	void		AllowRoleSwitch();
 	void SetConnEncryption(uint16 handle, bool encryption_enabled);
+	void Authenticate(uint16 handle);
 
 	ServerRemoteDevice*	RemoteDeviceByAddr(bdaddr_t bdaddr);
 	ServerRemoteDevice*	RemoteDeviceByHandle(uint16 handle);
@@ -134,7 +135,6 @@ private:
 		remotename, BMessage* request);
 
 	// Connection
-	void Authenticate(uint16 handle);
 	void ConnectionComplete(struct hci_ev_conn_complete* event);
 	void ConnectionRequest(struct hci_ev_conn_request* event, BMessage* request);
 	void DisconnectionComplete(struct hci_ev_disconnection_complete_reply* event);
