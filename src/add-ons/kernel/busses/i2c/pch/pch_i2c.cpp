@@ -143,6 +143,21 @@ enable_device(pch_i2c_sim_info* bus, bool enable)
 }
 
 
+// IC_INTR_MASK is written by the thread doing the transfer and changed by
+// the interrupt handler, which may run on another CPU at the same time:
+// every write goes through intr_mask_lock, or the handler could write back
+// a stale mask and drop a bit the thread has just enabled.
+static void
+set_interrupt_mask(pch_i2c_sim_info* bus, uint32 mask)
+{
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&bus->intr_mask_lock);
+	write32(bus->registers + PCH_IC_INTR_MASK, mask);
+	release_spinlock(&bus->intr_mask_lock);
+	restore_interrupts(state);
+}
+
+
 static int32
 pch_i2c_interrupt_handler(pch_i2c_sim_info* bus)
 {
@@ -190,13 +205,27 @@ pch_i2c_interrupt_handler(pch_i2c_sim_info* bus)
 		// no acknowledge (no device at the address) or lost arbitration:
 		// the transfer is over. Mask everything, so that nothing can fire
 		// again before the waiter has seen the error, and wake it up.
+		acquire_spinlock(&bus->intr_mask_lock);
 		write32(bus->registers + PCH_IC_INTR_MASK, 0);
+		release_spinlock(&bus->intr_mask_lock);
 		bus->wait_read.NotifyAll();
 		bus->wait_write.NotifyAll();
 		bus->wait_busy.NotifyAll();
 	}
-	if ((status & PCH_IC_INTR_STAT_RX_FULL) != 0)
+	if ((status & PCH_IC_INTR_STAT_RX_FULL) != 0) {
+		// RX_FULL is a level: it stays up until the waiter reads the FIFO,
+		// and reading IC_CLR_INTR does not clear it. Mask it, or it fires
+		// again at once and the CPU taking the interrupt does nothing else;
+		// if that CPU is the one that would read the FIFO (all I/O
+		// interrupts go to CPU 0 on riscv64), the system hangs. The reader
+		// unmasks it again before each wait.
+		acquire_spinlock(&bus->intr_mask_lock);
+		write32(bus->registers + PCH_IC_INTR_MASK,
+			read32(bus->registers + PCH_IC_INTR_MASK)
+				& ~PCH_IC_INTR_STAT_RX_FULL);
+		release_spinlock(&bus->intr_mask_lock);
 		bus->wait_read.NotifyAll();
+	}
 	if ((status & PCH_IC_INTR_STAT_TX_EMPTY) != 0)
 		bus->wait_write.NotifyAll();
 	if ((status & PCH_IC_INTR_STAT_STOP_DET) != 0) {
@@ -233,7 +262,7 @@ set_sim(i2c_bus_cookie cookie, i2c_bus sim)
 static void
 recover_controller(pch_i2c_sim_info* bus)
 {
-	write32(bus->registers + PCH_IC_INTR_MASK, 0);
+	set_interrupt_mask(bus, 0);
 
 	if ((read32(bus->registers + PCH_IC_ENABLE_STATUS)
 			& PCH_IC_ENABLE_ENABLE) != 0) {
@@ -298,16 +327,14 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 		read32(bus->registers + PCH_IC_CON) & ~PCH_IC_CON_10BIT_ADDR_MASTER);
 	write32(bus->registers + PCH_IC_TAR, slaveAddress);
 
-	write32(bus->registers + PCH_IC_INTR_MASK, 0);
+	set_interrupt_mask(bus, 0);
 	read32(bus->registers + PCH_IC_CLR_INTR);
 
 	enable_device(bus, true);
 
 	read32(bus->registers + PCH_IC_CLR_INTR);
-	write32(bus->registers + PCH_IC_INTR_MASK, PCH_IC_INTR_STAT_TX_EMPTY);
-
-	// wait for write
-	// wait_lock
+	// TX_EMPTY stays masked: it is a level that is up while the FIFO is
+	// empty, as it is now, and nothing waits for it.
 
 	if (cmdLength > 0) {
 		TRACE("exec_command: write command buffer\n");
@@ -356,9 +383,6 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 
 		// here read the data if needed
 		while (IS_READ_OP(op) && (txLimit == 0 || i == dataLength)) {
-			write32(bus->registers + PCH_IC_INTR_MASK,
-				PCH_IC_INTR_STAT_RX_FULL | PCH_IC_INTR_STAT_TX_ABRT);
-
 			// Sleep until the interrupt handler wakes us up. A wake-up does
 			// not mean that bytes arrived: it can come from an RX_FULL that
 			// was already drained, and the bytes asked for then reach the
@@ -371,6 +395,12 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 				ConditionVariableEntry waiter;
 				bus->wait_read.Add(&waiter);
 
+				// The handler masks RX_FULL when it fires: unmask it again
+				// before each wait, or an early wake-up leaves it masked and
+				// the bytes arriving later wake nobody.
+				set_interrupt_mask(bus,
+					PCH_IC_INTR_STAT_RX_FULL | PCH_IC_INTR_STAT_TX_ABRT);
+
 				rxBytes = read32(bus->registers + PCH_IC_RXFLR);
 				if (rxBytes > 0 || bus->error != B_OK || waitStatus != B_OK)
 					break;
@@ -381,7 +411,7 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 			if (bus->error != B_OK) {
 				TRACE("exec_command: aborted, source %08" B_PRIx32 "\n",
 					bus->abort_source);
-				write32(bus->registers + PCH_IC_INTR_MASK, 0);
+				set_interrupt_mask(bus, 0);
 				bus->busy = 0;
 				return bus->error;
 			}
@@ -418,7 +448,7 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 	if (IS_STOP_OP(op) && IS_WRITE_OP(op)) {
 		TRACE("exec_command: waiting busy condition\n");
 		while (bus->busy) {
-			write32(bus->registers + PCH_IC_INTR_MASK,
+			set_interrupt_mask(bus,
 				PCH_IC_INTR_STAT_STOP_DET | PCH_IC_INTR_STAT_TX_ABRT);
 
 			ConditionVariableEntry waiter;
@@ -427,7 +457,7 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 			if (!bus->busy)
 				break;
 			if (bus->error != B_OK) {
-				write32(bus->registers + PCH_IC_INTR_MASK, 0);
+				set_interrupt_mask(bus, 0);
 				err = bus->error;
 				break;
 			}
@@ -438,7 +468,7 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 				// STOP_DET never came, and waiting longer will not change
 				// that. Mask it before the flag is released below, so that
 				// a late one cannot clear the flag of the next transfer.
-				write32(bus->registers + PCH_IC_INTR_MASK, 0);
+				set_interrupt_mask(bus, 0);
 				ERROR("exec_command timed out waiting for busy. Raw intr stat %08x TX ABORT SOURCE %08x\n",
 					read32(bus->registers + PCH_IC_RAW_INTR_STAT),
 					read32(bus->registers + PCH_IC_TX_ABRT_SOURCE));
@@ -676,6 +706,7 @@ init_bus(device_node* node, void** bus_cookie)
 	bus->wait_read.Init(bus, "pch_i2c bus");
 	bus->wait_write.Init(bus, "pch_i2c bus");
 	bus->wait_busy.Init(bus, "pch_i2c bus");
+	B_INITIALIZE_SPINLOCK(&bus->intr_mask_lock);
 	mutex_init(&bus->lock, "pch_i2c");
 
 	bus->registersArea = map_physical_memory("PCHI2C memory mapped registers",
@@ -763,7 +794,7 @@ init_bus(device_node* node, void** bus_cookie)
 	    PCH_IC_CON_RESTART_EN | PCH_IC_CON_SPEED_FAST;
 	write32(bus->registers + PCH_IC_CON, bus->masterConfig);
 
-	write32(bus->registers + PCH_IC_INTR_MASK, 0);
+	set_interrupt_mask(bus, 0);
 	read32(bus->registers + PCH_IC_CLR_INTR);
 
 	status = install_io_interrupt_handler(bus->irq,
