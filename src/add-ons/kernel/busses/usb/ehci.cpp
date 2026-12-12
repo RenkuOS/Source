@@ -1498,10 +1498,18 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 				itd->token[i]);
 			dataLength -= length;
 			offset += length;
+			if (offset > 0xfff && pg < 6) {
+				// The packet runs into the next page, and the controller
+				// continues it at the next page pointer. That holds for the
+				// transfer's last packet as well: leaving its pointer unset
+				// sent the end of that packet to physical address 0, over
+				// whatever the kernel keeps there.
+				itd->buffer_phy[pg + 1]
+					= (currentPhy + B_PAGE_SIZE) & 0xfffff000;
+			}
 			if (dataLength > 0 && offset > 0xfff) {
 				offset -= B_PAGE_SIZE;
 				currentPhy += B_PAGE_SIZE;
-				itd->buffer_phy[pg + 1] = currentPhy & 0xfffff000;
 				pg++;
 			}
 			if (dataLength <= 0)
