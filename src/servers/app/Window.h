@@ -136,6 +136,12 @@ public:
 			// What the compositor shows of this window, on or off screen.
 			const BRegion&		CompositeRegion() const
 									{ return fCompositeRegion; }
+			// The content region as of the last SetClipping(), which runs
+			// with the window lock held for writing; the compositor reads
+			// it holding the lock only for reading, so it must not use
+			// GetContentRegion(), which may rebuild its cached region.
+			const BRegion&		CompositeContentRegion() const
+									{ return fCompositeContentRegion; }
 			const WindowShape&	Shape() const { return fShape; }
 			// What the client is drawing again in an update right now. Until
 			// it is done, the compositor keeps what the screen showed there,
@@ -546,6 +552,8 @@ private:
 			// one: kUpdateWaiting until frame fUpdateFrame, then kUpdateDue.
 			int32				fDeferredUpdate;
 			uint32				fUpdateFrame;
+			// See CompositeContentRegion().
+			BRegion				fCompositeContentRegion;
 };
 
 

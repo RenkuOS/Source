@@ -283,14 +283,22 @@ status_t
 _BMethodAddOn_::SetMenu(const BMenu *menu, const BMessenger &messenger)
 {
 	CALLED();
-	fMenu = menu;
-	fMessenger = messenger;
 
-	BMessage msg(IS_UPDATE_MENU);
-	msg.AddInt32("cookie", fCookie);
+	// Archive the menu here, on the method's own thread; AddMethod() runs
+	// on the add-on manager thread and only uses the archive.
 	BMessage menuMsg;
 	if (menu)
 		menu->Archive(&menuMsg);
+
+	BMessage msg(IS_UPDATE_MENU);
+	msg.AddInt32("cookie", fCookie);
+	{
+		BAutolock _(fIconLock);
+
+		fMenu = menu;
+		fMenuArchive = menuMsg;
+		fMessenger = messenger;
+	}
 	msg.AddMessage("menu", &menuMsg);
 	msg.AddMessenger("target", messenger);
 	if (((InputServer*)be_app)->MethodReplicant())
@@ -332,12 +340,10 @@ _BMethodAddOn_::AddMethod()
 			msg.AddData("vector icon", B_VECTOR_ICON_TYPE, fVectorIcon,
 				fVectorIconSize);
 		}
+
+		msg.AddMessage("menu", &fMenuArchive);
+		msg.AddMessenger("target", fMessenger);
 	}
-	BMessage menuMsg;
-	if (fMenu != NULL)
-		fMenu->Archive(&menuMsg);
-	msg.AddMessage("menu", &menuMsg);
-	msg.AddMessenger("target", fMessenger);
 	if (((InputServer*)be_app)->MethodReplicant())
 		return ((InputServer*)be_app)->MethodReplicant()->SendMessage(&msg);
 	else
