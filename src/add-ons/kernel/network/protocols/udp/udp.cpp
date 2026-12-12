@@ -868,14 +868,21 @@ UdpEndpointManager::Deframe(net_buffer* buffer)
 		destination.AsString(true).Data());
 
 	uint16 udpLength = ntohs(header.udp_length);
-	if (udpLength > buffer->size) {
-		TRACE_EPM("  Deframe(): buffer is too short, expected %hu.",
-			udpLength);
+	if (udpLength < sizeof(udp_header) || udpLength > buffer->size) {
+		TRACE_EPM("  Deframe(): bad length %hu (buffer size %"
+			B_PRIu32 ").", udpLength, buffer->size);
 		return B_MISMATCHED_VALUES;
 	}
 
 	if (buffer->size > udpLength)
 		gBufferModule->trim(buffer, udpLength);
+
+	if (header.udp_checksum == 0 && domain->family == AF_INET6) {
+		// RFC 8200 section 8.1: unlike IPv4, UDP checksums are not optional
+		// in IPv6; packets with a zero checksum must be discarded.
+		TRACE_EPM("  Deframe(): dropping zero-checksum IPv6 UDP packet.");
+		return B_BAD_DATA;
+	}
 
 	if (header.udp_checksum != 0 && (buffer->buffer_flags & NET_BUFFER_L4_CHECKSUM_VALID) == 0) {
 		// check UDP-checksum (simulating a so-called "pseudo-header"):
