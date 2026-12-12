@@ -1160,7 +1160,15 @@ discard_area_range(VMArea* area, addr_t address, addr_t size, bool kernel)
 	if (!intersect_area(area, address, size, offset))
 		return B_OK;
 
-	if (!kernel && (area->protection_max & B_WRITE_AREA) == 0)
+	// a protection_max of 0 means no restriction, as in vm_set_area_protection()
+	if (!kernel && area->protection_max != 0
+		&& (area->protection_max & B_WRITE_AREA) == 0) {
+		return B_NOT_ALLOWED;
+	}
+
+	// Shared mappings (MAP_SHARED, cloned) keep their data. Locked areas keep
+	// their pages, which a driver may be using.
+	if ((area->protection & B_SHARED_AREA) != 0 || area->wiring != B_NO_LOCK)
 		return B_NOT_ALLOWED;
 
 	VMCache* cache = vm_area_get_locked_cache(area);
@@ -1187,13 +1195,17 @@ discard_area_range(VMArea* area, addr_t address, addr_t size, bool kernel)
 		// See if the commitment can be shrunken after the pages are discarded.
 		const off_t areaCacheBase = area->Base() - area->cache_offset;
 		const off_t endAddress = address + size;
+		// like compute_area_page_commitment()
+		const uint32 commitProtection
+			= B_WRITE_AREA | (cache->source == NULL ? B_READ_AREA : 0);
 		for (off_t pageAddress = address; pageAddress < endAddress; pageAddress += B_PAGE_SIZE) {
 			if (cache->LookupPage(pageAddress - areaCacheBase) == NULL)
 				continue;
 
-			const bool isWritable
-				= (get_area_page_protection(area, pageAddress) & B_WRITE_AREA) != 0;
-			if (!isWritable)
+			const bool isCommitted
+				= (get_area_page_protection(area, pageAddress)
+					& commitProtection) != 0;
+			if (!isCommitted)
 				commitmentChange -= B_PAGE_SIZE;
 		}
 	}
@@ -1224,6 +1236,124 @@ discard_address_range(VMAddressSpace* addressSpace, addr_t address, addr_t size,
 	}
 
 	return B_OK;
+}
+
+
+/*!	Returns whether one of the anonymous caches between \a cache and
+	\a fileCache (exclusive, \c NULL for the end of the chain) holds the page
+	at \a offset. All of these caches must be locked.
+*/
+static bool
+is_page_in_anonymous_source(VMCache* cache, VMCache* fileCache, off_t offset)
+{
+	for (VMCache* source = cache->source; source != fileCache;
+			source = source->source) {
+		if (source->LookupPage(offset) != NULL || source->StoreHasPage(offset))
+			return true;
+	}
+	return false;
+}
+
+
+/*!	Maps fresh zeroed pages into the not yet populated parts of the given range
+	(MADV_WILLNEED), so that the first touch doesn't fault. Only private
+	anonymous memory without source caches is handled; other areas, pages that
+	already exist (or are swapped out) and inaccessible pages are skipped.
+	It's a hint: it gives up when memory isn't readily available.
+	Only the first kMaxPopulateSize bytes of the range are populated: Linux
+	doesn't create pages for anonymous memory on MADV_WILLNEED at all, so
+	callers may pass large ranges of which they touch only a little. Populating
+	all of it would allocate and commit memory that might never be used.
+	Must be called without any locks held.
+*/
+static void
+populate_address_range(team_id team, addr_t address, addr_t size)
+{
+	// bound the work done with the locks held
+	const addr_t kChunkSize = 128 * B_PAGE_SIZE;
+	const addr_t kMaxPopulateSize = 256 * B_PAGE_SIZE;
+	const addr_t end = address + std::min(size, kMaxPopulateSize);
+
+	while (address < end) {
+		AddressSpaceReadLocker locker(team);
+		if (!locker.IsLocked())
+			return;
+		VMAddressSpace* addressSpace = locker.AddressSpace();
+
+		VMArea* area = addressSpace->GetAreaRangeIterator(address,
+			end - address).Next();
+		if (area == NULL)
+			return;
+
+		const addr_t start = std::max(address, area->Base());
+		const addr_t chunkEnd = std::min(std::min(end, start + kChunkSize),
+			area->Base() + area->Size());
+		address = chunkEnd;
+
+		if (area->wiring != B_NO_LOCK)
+			continue;
+
+		VMTranslationMap* map = addressSpace->TranslationMap();
+		const size_t reservePages = (chunkEnd - start) / B_PAGE_SIZE
+			+ map->MaxPagesNeededToMap(start, chunkEnd - 1);
+		vm_page_reservation reservation;
+		if (!vm_page_try_reserve_pages(&reservation, reservePages,
+				VM_PRIORITY_USER)) {
+			return;
+		}
+
+		AreaCacheLocker cacheLocker(area);
+		VMCache* cache = area->cache;
+		if (cache->source != NULL || cache->type != CACHE_TYPE_RAM) {
+			cacheLocker.Unlock();
+			vm_page_unreserve_pages(&reservation);
+			continue;
+		}
+
+		// Stop before Fault() fails to commit memory and logs that.
+		if (cache->CanOvercommit() && vm_available_memory()
+				< (off_t)(chunkEnd - start + VM_MEMORY_RESERVE_USER)) {
+			cacheLocker.Unlock();
+			vm_page_unreserve_pages(&reservation);
+			return;
+		}
+
+		status_t status = B_OK;
+		for (addr_t pageAddress = start; pageAddress < chunkEnd;
+				pageAddress += B_PAGE_SIZE) {
+			const uint32 protection
+				= get_area_page_protection(area, pageAddress);
+			if ((protection & (B_READ_AREA | B_WRITE_AREA)) == 0)
+				continue;
+
+			const off_t offset
+				= pageAddress - area->Base() + area->cache_offset;
+			if (cache->LookupPage(offset) != NULL
+				|| cache->StoreHasPage(offset)) {
+				continue;
+			}
+
+			// commits memory for overcommitting caches, checks guard pages
+			status = cache->Fault(addressSpace, offset);
+			if (status != B_BAD_HANDLER)
+				break;
+
+			vm_page* page = vm_page_allocate_page(&reservation,
+				PAGE_STATE_ACTIVE | VM_PAGE_ALLOC_CLEAR);
+			cache->InsertPage(page, offset);
+			// if mapping fails, the page stays in the cache for a later fault
+			status = map_page(area, page, pageAddress, protection,
+				&reservation);
+			DEBUG_PAGE_ACCESS_END(page);
+			if (status != B_OK)
+				break;
+		}
+
+		cacheLocker.Unlock();
+		vm_page_unreserve_pages(&reservation);
+		if (status != B_OK && status != B_BAD_HANDLER)
+			return;
+	}
 }
 
 
@@ -6395,6 +6525,277 @@ _user_sync_memory(void* _address, size_t size, uint32 flags)
 }
 
 
+/*!	Implements MADV_DONTNEED (Linux semantics): private anonymous memory reads
+	back as zeroes, private file mappings show the file content again, shared
+	mappings are left untouched.
+	The area's own pages are discarded. Where an anonymous source cache holds
+	the page, because the memory is shared copy-on-write with a fork()ed team,
+	a new page is inserted into the area's cache instead: zeroes, or the file
+	content for private file mappings. The new pages aren't mapped; the next
+	access faults them in with the page's protection. Unlike on Linux, the
+	file content is copied now: later changes to the file don't show in these
+	pages. While the memory is shared with a child, this doesn't free memory,
+	but replaces shared pages by private ones.
+	Each page is discarded and replaced in one go with the address space write
+	locked, so that no fault can copy the old page in between.
+	Areas whose cache others use (MAP_SHARED, cloned), and areas whose
+	protection_max doesn't allow writing, are left alone. Locked
+	areas (any wiring but \c B_NO_LOCK) fail with \c B_BAD_VALUE, like locked
+	memory does on Linux, as does a read-only area that was fork()ed with
+	wired pages, which can't be separated from the child's copy. Areas before
+	the failing one in the range have been handled already, as on Linux.
+	Must be called without any locks held.
+	\return \c B_NO_MEMORY, if no memory could be committed for a page, the
+		error of reading the file, \c B_BAD_VALUE, or \c B_OK.
+*/
+static status_t
+dontneed_address_range(team_id team, addr_t address, addr_t size)
+{
+	// bound the work done with the locks held
+	const addr_t kChunkSize = 128 * B_PAGE_SIZE;
+	const addr_t end = address + size;
+	vm_page_reservation reservation = {};
+	status_t status = B_OK;
+
+	while (address < end && status == B_OK) {
+		AddressSpaceWriteLocker locker;
+		status = locker.SetTo(team);
+		if (status != B_OK)
+			break;
+		if (wait_if_address_range_is_wired(locker.AddressSpace(), address,
+				end - address, &locker)) {
+			continue;
+		}
+
+		VMArea* area = locker.AddressSpace()->GetAreaRangeIterator(address,
+			end - address).Next();
+		if (area == NULL)
+			break;
+		const addr_t areaEnd = area->Base() + area->Size();
+		const addr_t start = std::max(address, area->Base());
+		const addr_t chunkEnd = std::min(std::min(end, start + kChunkSize),
+			areaEnd);
+		if (area->wiring != B_NO_LOCK) {
+			// locked memory, like on Linux
+			status = B_BAD_VALUE;
+			break;
+		}
+
+		// Like discard_area_range(): memory the team may never write is left
+		// alone, as are shared mappings.
+		if ((area->protection & B_SHARED_AREA) != 0
+			|| (area->protection_max != 0
+				&& (area->protection_max & B_WRITE_AREA) == 0)) {
+			address = areaEnd;
+			continue;
+		}
+
+		VMCache* cache = vm_area_get_locked_cache(area);
+		VMCacheChainLocker cacheChainLocker(cache);
+		if (cache->type != CACHE_TYPE_RAM || cache->areas.First() != area
+			|| VMArea::CacheList::GetNext(area) != NULL) {
+			// MAP_SHARED file mappings, cloned areas
+			address = areaEnd;
+			continue;
+		}
+		if (!cache->consumers.IsEmpty()) {
+			// fork() leaves the cache of a read-only area as the source of
+			// the child's copy. Put a new cache on top of it for the area,
+			// like fork() does for writable areas.
+			status = cache->WiredPagesCount() == 0
+				? vm_copy_on_write_area(cache, NULL) : B_BAD_VALUE;
+			continue;
+		}
+
+		cacheChainLocker.LockAllSourceCaches();
+		VMCache* fileCache = cache->source;
+		while (fileCache != NULL && fileCache->type == CACHE_TYPE_RAM)
+			fileCache = fileCache->source;
+		// other kinds of caches below are left as they are
+		const bool canReplace = fileCache == NULL
+			|| fileCache->type == CACHE_TYPE_VNODE;
+
+		// reserve the pages before locking the caches, like vm_soft_fault()
+		uint32 newPages = 0;
+		for (addr_t pageAddress = start; canReplace && pageAddress < chunkEnd;
+				pageAddress += B_PAGE_SIZE) {
+			if (is_page_in_anonymous_source(cache, fileCache,
+					pageAddress - area->Base() + area->cache_offset)) {
+				newPages++;
+			}
+		}
+		if (reservation.count < newPages) {
+			cacheChainLocker.Unlock();
+			locker.Unlock();
+			vm_page_unreserve_pages(&reservation);
+			vm_page_reserve_pages(&reservation, newPages, VM_PRIORITY_USER);
+			continue;
+		}
+
+		address = chunkEnd;
+		for (addr_t pageAddress = start; pageAddress < chunkEnd;
+				pageAddress += B_PAGE_SIZE) {
+			const off_t offset
+				= pageAddress - area->Base() + area->cache_offset;
+			vm_page* page = cache->LookupPage(offset);
+			VMCache* busyCache = page != NULL && page->busy ? cache : NULL;
+
+			bool replace = canReplace
+				&& is_page_in_anonymous_source(cache, fileCache, offset);
+			vm_page* filePage = NULL;
+			if (replace && fileCache != NULL) {
+				filePage = fileCache->LookupPage(offset);
+				if (busyCache == NULL && filePage != NULL && filePage->busy) {
+					busyCache = fileCache;
+					page = filePage;
+				}
+			}
+
+			// The page mapped is ours or a source's mapped read-only.
+			vm_page* mappedPage = NULL;
+			VMTranslationMap* map = locker.AddressSpace()->TranslationMap();
+			map->Lock();
+			phys_addr_t physicalAddress;
+			uint32 flags;
+			if (map->Query(pageAddress, &physicalAddress, &flags) == B_OK
+				&& (flags & PAGE_PRESENT) != 0) {
+				mappedPage = vm_lookup_page(physicalAddress / B_PAGE_SIZE);
+			}
+			map->Unlock();
+			if (busyCache == NULL && mappedPage != NULL && mappedPage->busy) {
+				busyCache = mappedPage->Cache();
+				page = mappedPage;
+			}
+
+			if (busyCache != NULL) {
+				// wait for the page and retry, as fault_get_page() does
+				cacheChainLocker.Unlock(busyCache);
+				locker.Unlock();
+				busyCache->ReleaseRefLocked();
+				busyCache->WaitForPageEvents(page, PAGE_EVENT_NOT_BUSY, false);
+				address = pageAddress;
+				break;
+			}
+
+			// Like discard_area_range(), a non-overcommitting cache with page
+			// protections only commits the present pages of offsets that
+			// aren't writable (or readable, without a source).
+			const uint32 commitProtection
+				= B_WRITE_AREA | (cache->source == NULL ? B_READ_AREA : 0);
+			const bool pageCounted = !cache->CanOvercommit()
+				&& area->page_protections != NULL
+				&& (get_area_page_protection(area, pageAddress)
+					& commitProtection) == 0;
+			const bool hadPage = page != NULL || cache->StoreHasPage(offset);
+
+			// Commit memory for the new page before discarding the old one,
+			// so that a failure leaves the private page in place. Fault()
+			// commits for overcommitting caches and checks guard pages.
+			const off_t commitment = cache->Commitment();
+			if (replace) {
+				status = cache->Fault(locker.AddressSpace(), offset);
+				if (status == B_BAD_ADDRESS)
+					replace = false;
+				else if (status != B_BAD_HANDLER)
+					break;
+				status = B_OK;
+			}
+			if (replace && !cache->CanOvercommit() && (pageCounted ? !hadPage
+					: cache->Commitment() < (off_t)(cache->page_count
+						- (page != NULL ? 1 : 0) + 1) * B_PAGE_SIZE)) {
+				status = cache->Commit(cache->Commitment() + B_PAGE_SIZE,
+					VM_PRIORITY_USER);
+				if (status != B_OK)
+					break;
+			}
+
+			if (mappedPage != NULL) {
+				// like vm_soft_fault(): unmapping may change the page's state
+				DEBUG_PAGE_ACCESS_START(mappedPage);
+				unmap_page(area, pageAddress);
+				DEBUG_PAGE_ACCESS_END(mappedPage);
+			}
+			if (hadPage)
+				cache->Discard(offset, B_PAGE_SIZE);
+				// doesn't unlock: the page isn't busy
+
+			if (!replace) {
+				if (hadPage && pageCounted) {
+					cache->Commit(cache->Commitment() - B_PAGE_SIZE,
+						VM_PRIORITY_USER);
+				}
+				continue;
+			}
+			if (hadPage && cache->CanOvercommit()) {
+				// Discard() gave the page's commitment back.
+				// shortcut: if this fails, the page shows the source content
+				// instead of the old private one; commit before Discard() if
+				// that matters.
+				status = cache->Fault(locker.AddressSpace(), offset);
+				if (status != B_BAD_HANDLER)
+					break;
+				status = B_OK;
+			}
+			const off_t committed = cache->Commitment() - commitment;
+
+			const bool readFile = fileCache != NULL && filePage == NULL
+				&& fileCache->StoreHasPage(offset);
+			page = vm_page_allocate_page(&reservation,
+				PAGE_STATE_ACTIVE
+					| (readFile ? VM_PAGE_ALLOC_BUSY
+						: filePage == NULL ? VM_PAGE_ALLOC_CLEAR : 0));
+			if (filePage != NULL) {
+				vm_memcpy_physical_page(
+					page->physical_page_number * B_PAGE_SIZE,
+					filePage->physical_page_number * B_PAGE_SIZE);
+			}
+			// An unmodified page of a temporary cache may be stolen, which
+			// would let the source page show again.
+			page->modified = true;
+			cache->InsertPage(page, offset);
+			DEBUG_PAGE_ACCESS_END(page);
+			if (!readFile)
+				continue;
+
+			// Read the file into the busy page with everything unlocked, as
+			// fault_get_page() does. A fault on it waits until it's done.
+			cache->AcquireRefLocked();
+			fileCache->AcquireRefLocked();
+			cacheChainLocker.Unlock();
+			locker.Unlock();
+
+			generic_io_vec vec;
+			vec.base = (phys_addr_t)page->physical_page_number * B_PAGE_SIZE;
+			generic_size_t bytesRead = vec.length = B_PAGE_SIZE;
+			status = fileCache->Read(offset, &vec, 1, B_PHYSICAL_IO_REQUEST,
+				&bytesRead);
+			fileCache->ReleaseRef();
+
+			cache->Lock();
+			DEBUG_PAGE_ACCESS_START(page);
+			if (status != B_OK) {
+				page->modified = false;
+				cache->NotifyPageEvents(page, PAGE_EVENT_NOT_BUSY);
+				cache->RemovePage(page);
+				vm_page_free_etc(cache, page, &reservation);
+				cache->Commit(cache->Commitment() - committed,
+					VM_PRIORITY_USER);
+			} else {
+				cache->MarkPageUnbusy(page);
+				DEBUG_PAGE_ACCESS_END(page);
+			}
+			cache->ReleaseRefAndUnlock();
+
+			address = pageAddress + B_PAGE_SIZE;
+			break;
+		}
+	}
+
+	vm_page_unreserve_pages(&reservation);
+	return status;
+}
+
+
 status_t
 _user_memory_advice(void* _address, size_t size, uint32 advice)
 {
@@ -6412,10 +6813,15 @@ _user_memory_advice(void* _address, size_t size, uint32 advice)
 		case MADV_NORMAL:
 		case MADV_SEQUENTIAL:
 		case MADV_RANDOM:
-		case MADV_WILLNEED:
-		case MADV_DONTNEED:
-			// TODO: Implement!
 			break;
+
+		case MADV_WILLNEED:
+			populate_address_range(team_get_current_team_id(), address, size);
+			break;
+
+		case MADV_DONTNEED:
+			return dontneed_address_range(team_get_current_team_id(), address,
+				size);
 
 		case MADV_FREE:
 		{
