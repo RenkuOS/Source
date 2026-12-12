@@ -54,6 +54,8 @@ enum {
 	B_GET_EDID_INFO,					/* optional */
 	B_SET_BRIGHTNESS,                   /* optional */
 	B_GET_BRIGHTNESS,                   /* optional */
+	B_UPDATE_CONNECTED_DISPLAYS = 0x1f0,
+		/* optional; RenkuOS, kept apart from the sequential values above */
 
 	/* cursor managment */
 	B_MOVE_CURSOR = 0x200,				/* optional */
@@ -310,6 +312,11 @@ typedef status_t (*get_monitor_info)(monitor_info* info);
 typedef status_t (*get_edid_info)(void* info, uint32 size, uint32* _version);
 typedef status_t (*set_brightness)(float brightness);
 typedef status_t (*get_brightness)(float* brightness);
+typedef bool (*update_connected_displays)(bool* internalPanelOn);
+	/* Returns true when a display was connected or disconnected since the
+	   last call; the mode list, preferred mode and EDID are new then.
+	   Sets internalPanelOn to whether the built-in panel shows the picture
+	   (its touch screen is ignored when it does not). */
 
 typedef sem_id (*accelerant_retrace_semaphore)(void);
 

@@ -88,6 +88,7 @@ HWInterface::HWInterface()
 	fRotation(0),
 	fListeners(20),
 	fListenerLock("hw interface listener lock"),
+	fDisplaysListener(NULL),
 	fScreenObserverLock("screen observer lock"),
 	fScreenObserverCount(0),
 	fCursorGeneration(0)
@@ -641,6 +642,17 @@ HWInterface::RemoveListener(HWInterfaceListener* listener)
 {
 	BAutolock _(fListenerLock);
 	fListeners.RemoveItem(listener);
+}
+
+
+/*!	Sets the one listener that hears about displays that are connected or
+	disconnected. It has to live as long as this interface.
+*/
+void
+HWInterface::SetDisplaysListener(HWInterfaceListener* listener)
+{
+	BAutolock _(fListenerLock);
+	fDisplaysListener = listener;
 }
 
 
@@ -1313,6 +1325,22 @@ HWInterface::_NotifyScreenChanged()
 			= (HWInterfaceListener*)listeners.ItemAtFast(i);
 		listener->ScreenChanged(this);
 	}
+}
+
+
+void
+HWInterface::_NotifyDisplaysChanged()
+{
+	// Not the listener list: this runs on the display thread without the
+	// interface lock, and window threads delete the drawing engines in that
+	// list at any time.
+	HWInterfaceListener* listener;
+	{
+		BAutolock _(fListenerLock);
+		listener = fDisplaysListener;
+	}
+	if (listener != NULL)
+		listener->DisplaysChanged(this);
 }
 
 
