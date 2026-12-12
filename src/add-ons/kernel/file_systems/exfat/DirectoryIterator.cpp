@@ -89,6 +89,13 @@ DirectoryIterator::GetNext(char* name, size_t* _nameLength, ino_t* _id,
 		return B_OK;
 	}
 
+	// where the entry starts: an entry whose name does not fit the buffer
+	// is returned again by the next call
+	int64 offset = fOffset;
+	cluster_t cluster = fCluster;
+	uint32 clusterChainCount = fClusterChainCount;
+	off_t block = fCurrent != NULL ? fBlock.BlockNumber() : -1;
+
 	size_t utf16CodeUnitCount = EXFAT_FILENAME_MAX_LENGTH / sizeof(uint16);
 	uint16 utf16Name[utf16CodeUnitCount];
 	status_t status = _GetNext(utf16Name, &utf16CodeUnitCount, _id, visitor);
@@ -96,11 +103,15 @@ DirectoryIterator::GetNext(char* name, size_t* _nameLength, ino_t* _id,
 		// _GetNext() made sure that the name is complete and not empty
 		ssize_t lengthOrStatus = utf16le_to_utf8(utf16Name, utf16CodeUnitCount,
 			name, *_nameLength);
-		if (lengthOrStatus < 0) {
+		if (lengthOrStatus == B_NAME_TOO_LONG) {
+			// read_dir() asks again with a fresh buffer; without going back
+			// the entry would be skipped
+			status = _Restore(offset, cluster, clusterChainCount, block);
+			if (status == B_OK)
+				status = B_BUFFER_OVERFLOW;
+		} else if (lengthOrStatus < 0)
 			status = (status_t)lengthOrStatus;
-			if (status == B_NAME_TOO_LONG)
-				*_nameLength = strlen(name);
-		} else
+		else
 			*_nameLength = (size_t)lengthOrStatus;
 	}
 
@@ -113,6 +124,30 @@ DirectoryIterator::GetNext(char* name, size_t* _nameLength, ino_t* _id,
 	}
 
 	return status;
+}
+
+
+//!	Goes back to a position GetNext() saved before reading an entry.
+status_t
+DirectoryIterator::_Restore(int64 offset, cluster_t cluster,
+	uint32 clusterChainCount, off_t block)
+{
+	fOffset = offset;
+	fCluster = cluster;
+	fClusterChainCount = clusterChainCount;
+	fCurrent = NULL;
+	if (block < 0) {
+		fBlock.Unset();
+		return B_OK;
+	}
+
+	const uint8* blockData = fBlock.SetTo(block);
+	if (blockData == NULL)
+		return B_IO_ERROR;
+	// fCurrent is the entry before fOffset
+	fCurrent = (struct exfat_entry*)blockData
+		+ (fOffset - 1) % fInode->GetVolume()->EntriesPerBlock();
+	return B_OK;
 }
 
 

@@ -58,6 +58,8 @@ private:
 									size_t* _codeUnitCount, ino_t* _id,
 									EntryVisitor* visitor = NULL);
 			status_t			_NextEntry();
+			status_t			_Restore(int64 offset, cluster_t cluster,
+									uint32 clusterChainCount, off_t block);
 
 			int64				fOffset;
 			cluster_t			fCluster;
