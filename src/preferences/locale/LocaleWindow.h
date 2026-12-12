@@ -33,6 +33,7 @@ public:
 private:
 			void				_SettingsChanged();
 			void				_SettingsReverted();
+			void				_UpdateConventionsListMinSize();
 
 			bool				_IsReversible() const;
 
