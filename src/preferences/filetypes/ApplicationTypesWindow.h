@@ -34,6 +34,7 @@ class ApplicationTypesWindow : public BWindow {
 		BRect _Frame(const BMessage& settings) const;
 		void _SetType(BMimeType* type, int32 forceUpdate = 0);
 		void _UpdateCounter();
+		void _UpdateSignatureMinWidth();
 		void _RemoveUninstalled();
 
 	private:
