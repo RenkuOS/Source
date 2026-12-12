@@ -1493,6 +1493,26 @@ FrameMoved(origin);
 			break;
 		}
 
+		case B_VIEW_RESIZED:
+		{
+			// A view posts this on every resize, with its size then. One
+			// with another size than the view has now is stale: one with
+			// the current size follows. Passed on, a view sizing itself
+			// from its font (Terminal) would take an old size in a new
+			// font after a scale change.
+			BView* view = dynamic_cast<BView*>(target);
+			int32 width, height;
+			if (view != NULL && view->Window() == this
+				&& message->FindInt32("width", &width) == B_OK
+				&& message->FindInt32("height", &height) == B_OK
+				&& (width != view->Bounds().IntegerWidth()
+					|| height != view->Bounds().IntegerHeight())) {
+				break;
+			}
+			BLooper::DispatchMessage(message, target);
+			break;
+		}
+
 		default:
 			BLooper::DispatchMessage(message, target);
 			break;
@@ -3343,6 +3363,23 @@ BWindow::_CreateTopView()
 void
 BWindow::_ScaleFrame(BRect frame, float ratio, bool updateSizeLimits)
 {
+	// Start from the frame an earlier change meant the window to have
+	// before size limits, rounding and the screen got in the way, unless it
+	// has been moved or resized since. Otherwise a window would creep over a
+	// series of changes. A side that has only grown to its minimum since,
+	// or shrunk to its maximum, as when a layout learns its new minimum
+	// later, is still the one the change gave it.
+	const BRect& taken = fScaleTakenFrame;
+	bool intact = frame.LeftTop() == taken.LeftTop()
+		&& (frame.Width() == taken.Width()
+			|| (frame.Width() > taken.Width() && frame.Width() == fMinWidth)
+			|| (frame.Width() < taken.Width() && frame.Width() == fMaxWidth))
+		&& (frame.Height() == taken.Height()
+			|| (frame.Height() > taken.Height()
+				&& frame.Height() == fMinHeight)
+			|| (frame.Height() < taken.Height()
+				&& frame.Height() == fMaxHeight));
+
 	if (updateSizeLimits && (fFlags & B_AUTO_UPDATE_SIZE_LIMITS) != 0)
 		UpdateSizeLimits();
 	else {
@@ -3356,11 +3393,7 @@ BWindow::_ScaleFrame(BRect frame, float ratio, bool updateSizeLimits)
 			scaled_limit(maxHeight, ratio));
 	}
 
-	// Start from the frame an earlier change meant the window to have
-	// before size limits, rounding and the screen got in the way, unless it
-	// has been moved or resized since. Otherwise a window would creep over a
-	// series of changes.
-	BRect target = frame == fScaleTakenFrame ? fScaleFrame : frame;
+	BRect target = intact ? fScaleFrame : frame;
 	target.right = target.left + (target.Width() + 1) * ratio - 1;
 	target.bottom = target.top + (target.Height() + 1) * ratio - 1;
 
