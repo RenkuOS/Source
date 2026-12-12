@@ -54,7 +54,10 @@ pci_controller_module_info gPciControllerDriver = {
 	},
 	.finalize = [](void *cookie) {
 		return static_cast<X86PCIController*>(cookie)->Finalize();
-	}
+	},
+	.get_bus_range = [](void* cookie, uint8* startBus, uint8* endBus) {
+		return static_cast<X86PCIController*>(cookie)->GetBusRange(*startBus, *endBus);
+	},
 };
 
 
