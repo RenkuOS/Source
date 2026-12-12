@@ -1055,7 +1055,9 @@ BWindow::DispatchMessage(BMessage* message, BHandler* target)
 			int32 width, height;
 			if (message->FindInt32("width", &width) == B_OK
 				&& message->FindInt32("height", &height) == B_OK) {
-				// combine with pending resize notifications
+				// combine with pending resize notifications, including those
+				// of resizes we made since, which are already in the port
+				_DequeueAll();
 				BMessage* pendingMessage;
 				while ((pendingMessage
 						= MessageQueue()->FindMessage(B_WINDOW_RESIZED, 0))) {
@@ -1097,6 +1099,20 @@ FrameResized(width, height);
 		{
 			BPoint origin;
 			if (message->FindPoint("where", &origin) == B_OK) {
+				// Only the newest notification says where the window is: an
+				// older one would undo a move we made since.
+				_DequeueAll();
+				BMessage* pendingMessage;
+				while ((pendingMessage
+						= MessageQueue()->FindMessage(B_WINDOW_MOVED, 0))) {
+					BPoint nextOrigin;
+					if (pendingMessage->FindPoint("where", &nextOrigin) == B_OK)
+						origin = nextOrigin;
+
+					MessageQueue()->RemoveMessage(pendingMessage);
+					delete pendingMessage;
+				}
+
 				if (fFrame.LeftTop() != origin) {
 					// NOTE: we might have already handled the move
 					// in an _UPDATE_ message
