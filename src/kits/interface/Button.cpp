@@ -711,7 +711,7 @@ BButton::_ValidatePreferredSize()
 		}
 
 		// width
-		// The spacing is rounded up at the scale; the room around the label
+		// The spacing is rounded at the scale; the room around the label
 		// and the minimum width are worked out from the 100% spacing then,
 		// so that they are as wide as at 100%, scaled.
 		const float labelSpacing = be_control_look->DefaultLabelSpacing();
