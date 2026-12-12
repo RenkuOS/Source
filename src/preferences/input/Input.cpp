@@ -11,6 +11,9 @@
 
 #include <GroupLayout.h>
 #include <GroupLayoutBuilder.h>
+#include <InterfaceDefs.h>
+
+#include <math.h>
 
 #include "InputConstants.h"
 #include "InputDeviceView.h"
@@ -29,7 +32,9 @@ InputApplication::InputApplication()
 	BApplication(kSignature),
 	fIcons()
 {
-	BRect rect(0, 0, 600, 500);
+	// the size at 100% scaled, since the window is wider than its layout needs
+	const float scale = ui_scale();
+	BRect rect(0, 0, roundf(601 * scale) - 1, roundf(501 * scale) - 1);
 	fWindow = new InputWindow(rect);
 	DeviceListItemView::SetIcons(&fIcons);
 	fWindow->Show();
