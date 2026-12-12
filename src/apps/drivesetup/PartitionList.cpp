@@ -102,6 +102,9 @@ PartitionColumn::DrawField(BField* field, BRect rect, BView* parent)
 		= dynamic_cast<BBitmapStringField*>(field);
 	BStringField* stringField = dynamic_cast<BStringField*>(field);
 
+	// the margin follows the font, also after a change of it
+	InitTextMargin(parent);
+
 	if (bitmapField) {
 		const BBitmap* bitmap = bitmapField->Bitmap();
 
@@ -170,6 +173,8 @@ PartitionColumn::GetPreferredWidth(BField *_field, BView* parent) const
 
 	float parentWidth = Inherited::GetPreferredWidth(_field, parent);
 	float width = 0.0;
+
+	InitTextMargin(parent);
 
 	if (bitmapField) {
 		const BBitmap* bitmap = bitmapField->Bitmap();
