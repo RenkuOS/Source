@@ -33,6 +33,17 @@ namespace BPrivate {
 const uint32 kArrowAreaWidth = 16;
 
 
+/*!	The width of the text control border at the scale: its two lines are
+	each as wide as the control look draws them, the 100% pixel scaled and
+	rounded down.
+*/
+static float
+border_width()
+{
+	return floorf(2 * std::max(1.0f, ui_scale()) + 0.001f);
+}
+
+
 //! The height of a date or time edit with \a view's font.
 static float
 preferred_height(const BView* view)
@@ -979,7 +990,8 @@ SectionEdit::FocusIndex() const
 BRect
 SectionEdit::SectionArea() const
 {
-	BRect sectionArea = Bounds().InsetByCopy(2, 2);
+	const float border = border_width();
+	BRect sectionArea = Bounds().InsetByCopy(border, border);
 	sectionArea.right -= kArrowAreaWidth * ui_scale();
 	return sectionArea;
 }
@@ -1000,11 +1012,12 @@ SectionEdit::DrawBorder(const BRect& updateRect)
 	// draw up/down control
 
 	float scale = ui_scale();
+	const float border = border_width();
 	bounds.left = bounds.right - kArrowAreaWidth * scale;
-	bounds.right = Bounds().right - 2;
-	fUpRect.Set(bounds.left + 3 * scale, bounds.top + 2, bounds.right,
-		bounds.bottom / 2.0);
-	fDownRect = fUpRect.OffsetByCopy(0, fUpRect.Height() + 2);
+	bounds.right = Bounds().right - border;
+	fUpRect.Set(bounds.left + 3 * scale, bounds.top + roundf(2 * scale),
+		bounds.right, bounds.bottom / 2.0);
+	fDownRect = fUpRect.OffsetByCopy(0, fUpRect.Height() + roundf(2 * scale));
 
 	BPoint middle(floorf(fUpRect.left + fUpRect.Width() / 2),
 		fUpRect.top + scale);
