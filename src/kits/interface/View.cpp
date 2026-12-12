@@ -7015,12 +7015,15 @@ snap_scaled(float size)
 
 
 /*!	A change of the user interface scale: the ratio between the new and the
-	old one, and the item spacing of the control look at both.
+	old one, the item spacing of the control look at both, and both scales
+	(0 where the message didn't say).
 */
 struct scale_change {
 	float	ratio;
 	float	oldItemSpacing;
 	float	itemSpacing;
+	float	oldScale;
+	float	scale;
 
 	float Scale(float spacing) const;
 };
@@ -7102,6 +7105,15 @@ scale_layout(BLayout* layout, const scale_change& change)
 		split->SetInsets(change.Scale(left), change.Scale(top),
 			change.Scale(right), change.Scale(bottom));
 		split->SetSpacing(change.Scale(split->Spacing()));
+		// the default splitter size becomes the one at the new scale, as in
+		// a layout made at it; one the application set is multiplied
+		const float splitter = split->SplitterSize();
+		if (change.oldScale > 0 && change.scale > 0
+			&& splitter == BSplitLayout::DefaultSplitterSize(change.oldScale)) {
+			split->SetSplitterSize(
+				BSplitLayout::DefaultSplitterSize(change.scale));
+		} else
+			split->SetSplitterSize(snap_scaled(splitter * change.ratio));
 	}
 
 	if (BGroupLayout* group = dynamic_cast<BGroupLayout*>(layout))
@@ -7141,6 +7153,8 @@ BView::_FontsUpdated(BMessage* message)
 		&& message->FindFloat("be:ui scale ratio", &change.ratio) == B_OK) {
 		change.oldItemSpacing = message->GetFloat("be:old item spacing", 0);
 		change.itemSpacing = message->GetFloat("be:item spacing", 0);
+		change.oldScale = message->GetFloat("be:old ui scale", 0);
+		change.scale = message->GetFloat("be:ui scale", 0);
 		scale_layout(GetLayout(), change);
 	}
 
