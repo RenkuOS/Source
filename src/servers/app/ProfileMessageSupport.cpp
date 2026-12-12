@@ -100,6 +100,7 @@ string_for_message_code(uint32 code)
 		// Font-related server communications
 		CODE(AS_SET_SYSTEM_FONT);
 		CODE(AS_GET_SYSTEM_FONTS);
+		CODE(AS_SET_UI_SCALE);
 		CODE(AS_GET_SYSTEM_DEFAULT_FONT);
 
 		CODE(AS_GET_FONT_LIST_REVISION);

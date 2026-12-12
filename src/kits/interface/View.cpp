@@ -31,6 +31,8 @@
 #include <GradientDiamond.h>
 #include <GradientConic.h>
 #include <InterfaceDefs.h>
+#include <GridLayout.h>
+#include <GroupLayout.h>
 #include <Layout.h>
 #include <LayoutContext.h>
 #include <LayoutUtils.h>
@@ -46,6 +48,7 @@
 #include <ScrollBar.h>
 #include <Shape.h>
 #include <Shelf.h>
+#include <SpaceLayoutItem.h>
 #include <String.h>
 #include <Window.h>
 
@@ -64,6 +67,8 @@
 #include <ToolTipManager.h>
 #include <TokenSpace.h>
 #include <ViewPrivate.h>
+
+#include "SplitLayout.h"
 
 using std::nothrow;
 
@@ -5738,6 +5743,11 @@ BView::MinSize()
 	// TODO: make sure this works correctly when some methods are overridden
 	float width, height;
 	GetPreferredSize(&width, &height);
+	if (fLayoutData->fLayout == NULL) {
+		// The sizes are up to date now: a change from now on has to reach the
+		// parent's layout, even if this view isn't laid out, while hidden.
+		fLayoutData->fMinMaxValid = true;
+	}
 
 	return BLayoutUtils::ComposeSize(fLayoutData->fMinSize,
 		(fLayoutData->fLayout ? fLayoutData->fLayout->MinSize()
@@ -5760,6 +5770,8 @@ BView::PreferredSize()
 	// TODO: make sure this works correctly when some methods are overridden
 	float width, height;
 	GetPreferredSize(&width, &height);
+	if (fLayoutData->fLayout == NULL)
+		fLayoutData->fMinMaxValid = true;
 
 	return BLayoutUtils::ComposeSize(fLayoutData->fPreferredSize,
 		(fLayoutData->fLayout ? fLayoutData->fLayout->PreferredSize()
@@ -6790,10 +6802,151 @@ BView::_DrawAfterChildren(BRect updateRect)
 }
 
 
+namespace {
+
+/*!	A size multiplied by the ratios of a chain of scale changes that ends at
+	the scale it was made at is a little off the whole number it was: the
+	product of the ratios isn't exactly 1. Sizes made at a scale in steps of
+	0.05 are a twentieth of a pixel or more away from a whole number, unless
+	they are one, so anything closer is taken to be that number.
+*/
+float
+snap_scaled(float size)
+{
+	const float whole = roundf(size);
+	return fabsf(size - whole) < 0.001f ? whole : size;
+}
+
+
+/*!	A change of the user interface scale: the ratio between the new and the
+	old one, and the item spacing of the control look at both.
+*/
+struct scale_change {
+	float	ratio;
+	float	oldItemSpacing;
+	float	itemSpacing;
+
+	float Scale(float spacing) const;
+};
+
+
+/*!	Spacing the control look composed from a B_USE_*_SPACING constant at the
+	old scale becomes what it composes at the new one, as in a layout made at
+	that scale. The control look rounds them, so multiplying them by the ratio
+	would leave them a little off. Other sizes are multiplied.
+*/
+float
+scale_change::Scale(float spacing) const
+{
+	static const float kSpacings[] = {
+		B_USE_ITEM_SPACING, B_USE_SMALL_SPACING, B_USE_CORNER_SPACING,
+		B_USE_BIG_SPACING
+	};
+		// Not B_USE_HALF_ITEM_SPACING: at 100% it is the label spacing as
+		// well, which applications use as much, and that would then be
+		// set to the half item spacing at the new scale. Not
+		// B_USE_BORDER_SPACING either: it stays at 1 pixel, as would an
+		// inset of 1 the application set.
+
+	// A pixel, as an inset of -1 that lets a border overlap its parent's,
+	// is one at any scale, as in a new window.
+	if (fabsf(spacing) <= 1)
+		return spacing;
+
+	if (spacing > 0 && oldItemSpacing > 0 && itemSpacing > 0) {
+		for (size_t i = 0; i < B_COUNT_OF(kSpacings); i++) {
+			if (spacing == BPrivate::compose_spacing(kSpacings[i],
+					oldItemSpacing)) {
+				return BPrivate::compose_spacing(kSpacings[i], itemSpacing);
+			}
+		}
+	}
+
+	return snap_scaled(spacing * ratio);
+}
+
+}	// namespace
+
+
+/*!	A strut covers one pixel more than its size, and BSpaceLayoutItem gives
+	it that pixel scaled; the pixels it covers are scaled, so that it is as
+	large as one made at the new scale, and the size comes back exactly.
+*/
+static float
+scale_strut_size(float size, const scale_change& change)
+{
+	return size > 0 && size < B_SIZE_UNLIMITED
+		? snap_scaled((size + 1) * change.ratio - 1) : size;
+}
+
+
+static BSize
+scale_strut_size(BSize size, const scale_change& change)
+{
+	return BSize(scale_strut_size(size.width, change),
+		scale_strut_size(size.height, change));
+}
+
+
+/*!	Scales a layout's insets, spacing and struts with the user interface
+	scale, and those of the layouts in it. The views in it do so for their
+	own layouts.
+*/
+static void
+scale_layout(BLayout* layout, const scale_change& change)
+{
+	float left, top, right, bottom;
+	if (BTwoDimensionalLayout* twoDimensional
+			= dynamic_cast<BTwoDimensionalLayout*>(layout)) {
+		twoDimensional->GetInsets(&left, &top, &right, &bottom);
+		twoDimensional->SetInsets(change.Scale(left), change.Scale(top),
+			change.Scale(right), change.Scale(bottom));
+	} else if (BSplitLayout* split = dynamic_cast<BSplitLayout*>(layout)) {
+		split->GetInsets(&left, &top, &right, &bottom);
+		split->SetInsets(change.Scale(left), change.Scale(top),
+			change.Scale(right), change.Scale(bottom));
+		split->SetSpacing(change.Scale(split->Spacing()));
+	}
+
+	if (BGroupLayout* group = dynamic_cast<BGroupLayout*>(layout))
+		group->SetSpacing(change.Scale(group->Spacing()));
+	else if (BGridLayout* grid = dynamic_cast<BGridLayout*>(layout)) {
+		grid->SetSpacing(change.Scale(grid->HorizontalSpacing()),
+			change.Scale(grid->VerticalSpacing()));
+	}
+
+	for (int32 i = 0; BLayoutItem* item = layout->ItemAt(i); i++) {
+		BLayout* nested = dynamic_cast<BLayout*>(item);
+		if (nested != NULL) {
+			// a view's own layout is scaled by that view, a layout nested in
+			// this one has no owner
+			if (nested->Owner() == NULL)
+				scale_layout(nested, change);
+		} else if (BSpaceLayoutItem* space
+				= dynamic_cast<BSpaceLayoutItem*>(item)) {
+			space->SetExplicitMinSize(
+				scale_strut_size(space->MinSize(), change));
+			space->SetExplicitMaxSize(
+				scale_strut_size(space->MaxSize(), change));
+			space->SetExplicitPreferredSize(
+				scale_strut_size(space->PreferredSize(), change));
+		}
+	}
+}
+
+
 void
 BView::_FontsUpdated(BMessage* message)
 {
 	_UpdateSystemFont();
+
+	scale_change change;
+	if (GetLayout() != NULL
+		&& message->FindFloat("be:ui scale ratio", &change.ratio) == B_OK) {
+		change.oldItemSpacing = message->GetFloat("be:old item spacing", 0);
+		change.itemSpacing = message->GetFloat("be:item spacing", 0);
+		scale_layout(GetLayout(), change);
+	}
 
 	// As in _ControlLookUpdated(): every view invalidates for itself, and does
 	// so before it's told.
