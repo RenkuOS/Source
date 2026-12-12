@@ -15,6 +15,7 @@
 
 
 struct xz_dec;
+struct xz_dec_microlzma;
 struct ZSTD_DCtx_s;
 
 
@@ -98,7 +99,7 @@ private:
 									uint64 position, uint32 diskSize,
 									bool compressed, size_t capacity,
 									CachedBlock** _block);
-			status_t			_Decompress(const uint8* input,
+			status_t			_Decompress(uint8* input,
 									size_t inputLength, uint8* output,
 									size_t capacity, size_t* _outputLength);
 
@@ -124,6 +125,7 @@ private:
 			uint8*				fReadBuffer;
 			size_t				fReadBufferSize;
 			struct xz_dec*		fXZ;
+			struct xz_dec_microlzma* fLZMA;
 			struct ZSTD_DCtx_s*	fZstd;
 
 			mutex				fDirectoryLock;

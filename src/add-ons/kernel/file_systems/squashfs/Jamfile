@@ -22,6 +22,8 @@ SEARCH_SOURCE += [ FDirName $(SUBDIR) xz ] ;
 KernelAddon squashfs :
 	kernel_interface.cpp
 	Inode.cpp
+	lz4.cpp
+	lzo.cpp
 	Volume.cpp
 
 	DeviceOpener.cpp
