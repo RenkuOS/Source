@@ -156,6 +156,7 @@ ShowImageWindow::ShowImageWindow(BRect frame, const entry_ref& ref,
 	fFullScreen(false),
 	fShowCaption(true),
 	fShowToolBar(true),
+	fFitAfterScale(false),
 	fPrintSettings(NULL),
 	fFullWidth(0),
 	fFullHeight(0),
@@ -644,6 +645,21 @@ void
 ShowImageWindow::Zoom(BPoint origin, float width, float height)
 {
 	_ToggleFullScreen();
+}
+
+
+void
+ShowImageWindow::FrameResized(float width, float height)
+{
+	// The window took its size at a new scale: an image fitted to it is
+	// fitted again, as in a window opened at that scale.
+	if (fFitAfterScale) {
+		fFitAfterScale = false;
+		if (fImageView->IsFittedToBounds())
+			fImageView->FitToBounds();
+	}
+
+	BWindow::FrameResized(width, height);
 }
 
 
@@ -1161,6 +1177,8 @@ ShowImageWindow::MessageReceived(BMessage* message)
 
 		case B_FONTS_UPDATED:
 			_UpdateToolBarIcons();
+			if (message->HasFloat("be:ui scale ratio"))
+				fFitAfterScale = true;
 			BWindow::MessageReceived(message);
 			break;
 
