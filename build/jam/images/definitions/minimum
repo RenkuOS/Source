@@ -235,6 +235,7 @@ SYSTEM_SERVERS = [ FFilterByBuildFeatures
 	package_daemon
 	power_daemon
 	registrar
+	rotation_daemon
 	syslog_daemon
 ] ;
 
@@ -359,6 +360,7 @@ SYSTEM_ADD_ONS_DRIVERS_POWER = [ FFilterByBuildFeatures
 
 SYSTEM_ADD_ONS_DRIVERS_SENSOR = [ FFilterByBuildFeatures
 	acpi_als@x86,x86_64
+	kionix_accel@x86,x86_64
 ] ;
 
 

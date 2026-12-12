@@ -32,6 +32,13 @@ target desktop {
 		no_safemode
 	}
 
+	# turns the picture of a tablet the way it is held; only started
+	# where there is an accelerometer
+	job x-vnd.RenkuOS-rotation_daemon {
+		launch /system/servers/rotation_daemon
+		if file_exists /dev/sensor/accelerometer
+	}
+
 	job user-bootscript {
 		launch /bin/sh ~/config/settings/boot/UserBootscript
 	}
