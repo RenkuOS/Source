@@ -59,6 +59,7 @@ const uint32 kUnsubscribe = 'Unsb';
 const uint32 kAddTeam = 'AdTm';
 const uint32 kRemoveTeam = 'RmTm';
 const uint32 kRestart = 'Rtrt';
+const uint32 kScaleChanged = 'Scch';
 const uint32 kShutDown = 'ShDn';
 
 // from roster_private.h
@@ -166,6 +167,7 @@ private:
 			void					RemoveTeam(team_id);
 
 			void					InitSettings();
+			float					_InitMetrics();
 			void					SaveSettings();
 
 			void					ShowPreferencesWindow();
@@ -185,6 +187,9 @@ private:
 			BFile*					fClockSettingsFile;
 			desk_settings			fSettings;
 			desk_settings			fDefaultSettings;
+			float					fBaseWidth;
+			float					fBaseMinimumWidth;
+			float					fScaledWidth;
 			clock_settings			fClockSettings;
 			PreferencesWindow*		fPreferencesWindow;
 
