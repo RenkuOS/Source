@@ -418,7 +418,7 @@ BHttpRequest::_ProtocolLoop()
 		if (fUrl.HasPort())
 			port = fUrl.Port();
 
-		if (fContext->UseProxy()) {
+		if (fContext->UseProxy() && !fSSL) {
 			host = fContext->GetProxyHost();
 			port = fContext->GetProxyPort();
 		}
