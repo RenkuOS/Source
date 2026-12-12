@@ -10311,6 +10311,10 @@ _user_change_root(const char* userPath)
 	if (status != B_OK)
 		return status;
 
+	// the new root must be a directory
+	if (!S_ISDIR(vnode->Type()))
+		return B_NOT_A_DIRECTORY;
+
 	// set the new root
 	struct io_context* context = get_current_io_context(false);
 	rw_lock_write_lock(&sIOContextRootLock);
