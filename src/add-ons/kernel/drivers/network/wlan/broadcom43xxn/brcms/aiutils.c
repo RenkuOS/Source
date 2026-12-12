@@ -21,6 +21,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/delay.h>
+#include <linux/pci.h>
 
 #include <defs.h>
 #include <chipcommon.h>

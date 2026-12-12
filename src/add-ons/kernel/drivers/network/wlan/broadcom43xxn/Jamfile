@@ -30,13 +30,6 @@ SubDirCcFlags [ FDefines _KERNEL=1 FBSD_DRIVER=1 ]
 	-fno-strict-aliasing
 	;
 
-# The glue still calls functions it never declares, which GCC 13 only warns
-# about. Clang makes both an error; keep the GCC behaviour until that is fixed.
-if $(HAIKU_CC_IS_CLANG_$(TARGET_PACKAGING_ARCH)) = 1 {
-	SubDirCcFlags -Wno-error=implicit-function-declaration
-		-Wno-error=implicit-int ;
-}
-
 SEARCH_SOURCE += $(brcmsDir) ;
 SEARCH_SOURCE += [ FDirName $(brcmsDir) phy ] ;
 

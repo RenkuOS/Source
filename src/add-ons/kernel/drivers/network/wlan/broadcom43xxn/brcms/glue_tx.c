@@ -35,6 +35,7 @@
 
 #include <KernelExport.h>
 #include <stddef.h>
+#include <stdio.h>
 
 #include "net/mac80211.h"
 #include "linux/ieee80211.h"
