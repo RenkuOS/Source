@@ -3940,7 +3940,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				LockedDesktopSettings settings(fDesktop);
 				settings.SetCompositedRoundedCorners(rounded);
 			}
-			fDesktop->WindowShapesChanged();
+			fDesktop->RoundedCornersChanged();
 			break;
 		}
 		case AS_GET_COMPOSITED_ROUNDED_CORNERS:
