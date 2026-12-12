@@ -3742,6 +3742,23 @@ block_cache_create(int fd, off_t numBlocks, size_t blockSize, bool readOnly)
 	return cache;
 }
 
+/*!	Raises the number of blocks the cache accepts, for a file system that
+	has grown onto a larger device. It can't be lowered.
+*/
+status_t
+block_cache_set_num_blocks(void* _cache, off_t numBlocks)
+{
+	block_cache* cache = (block_cache*)_cache;
+
+	WriteLocker locker(&cache->lock);
+	if (numBlocks < cache->max_blocks)
+		return B_BAD_VALUE;
+
+	cache->max_blocks = numBlocks;
+	return B_OK;
+}
+
+
 
 status_t
 block_cache_sync(void* _cache)

@@ -216,6 +216,26 @@ DiskDeviceJobGenerator::_GenerateCleanupJobs(BPartition* partition)
 }
 
 
+// While modifications are prepared, BPartition::Offset() and Size() return
+// the shadow's values; the partition's own data still has the ones on disk.
+/*static*/ off_t
+DiskDeviceJobGenerator::_CommittedOffset(BPartition* partition,
+	BMutablePartition* shadow)
+{
+	return partition->fPartitionData != NULL
+		? partition->fPartitionData->offset : shadow->Offset();
+}
+
+
+/*static*/ off_t
+DiskDeviceJobGenerator::_CommittedSize(BPartition* partition,
+	BMutablePartition* shadow)
+{
+	return partition->fPartitionData != NULL
+		? partition->fPartitionData->size : shadow->Size();
+}
+
+
 // _GeneratePlacementJobs
 status_t
 DiskDeviceJobGenerator::_GeneratePlacementJobs(BPartition* partition)
@@ -223,13 +243,14 @@ DiskDeviceJobGenerator::_GeneratePlacementJobs(BPartition* partition)
 	if (BMutablePartition* shadow = _GetMutablePartition(partition)) {
 		// Don't resize/move partitions that have an unrecognized contents.
 		// They must have been uninitialized before.
+		const off_t size = _CommittedSize(partition, shadow);
 		if (shadow->Status() == B_PARTITION_UNRECOGNIZED
-			&& (shadow->Size() != partition->Size()
-				|| shadow->Offset() != partition->Offset())) {
+			&& (shadow->Size() != size
+				|| shadow->Offset() != _CommittedOffset(partition, shadow))) {
 			return B_ERROR;
 		}
 
-		if (shadow->Size() > partition->Size()) {
+		if (shadow->Size() > size) {
 			// size grows: resize first
 			status_t error = _GenerateResizeJob(partition);
 			if (error != B_OK)
@@ -241,7 +262,7 @@ DiskDeviceJobGenerator::_GeneratePlacementJobs(BPartition* partition)
 		if (error != B_OK)
 			return error;
 
-		if (shadow->Size() < partition->Size()) {
+		if (shadow->Size() < size) {
 			// size shrinks: resize now
 			status_t error = _GenerateResizeJob(partition);
 			if (error != B_OK)
@@ -277,9 +298,9 @@ DiskDeviceJobGenerator::_GenerateChildPlacementJobs(BPartition* partition)
 			MoveInfo& info = fMoveInfos[childCount];
 			childCount++;
 			info.partition = child;
-			info.position = child->Offset();
+			info.position = _CommittedOffset(child, childShadow);
 			info.target_position = childShadow->Offset();
-			info.size = child->Size();
+			info.size = _CommittedSize(child, childShadow);
 
 			if (info.position < info.target_position)
 				moveForth++;
@@ -287,7 +308,7 @@ DiskDeviceJobGenerator::_GenerateChildPlacementJobs(BPartition* partition)
 				moveBack++;
 
 			// resize the child, if it shall shrink
-			if (childShadow->Size() < child->Size()) {
+			if (childShadow->Size() < info.size) {
 				status_t error = _GeneratePlacementJobs(child);
 				if (error != B_OK)
 					return error;
@@ -354,7 +375,7 @@ DiskDeviceJobGenerator::_GenerateChildPlacementJobs(BPartition* partition)
 	// their descendants
 	for (int32 i = 0; BPartition* child = partition->_ChildAt(i); i++) {
 		if (BMutablePartition* childShadow = _GetMutablePartition(child)) {
-			if (childShadow->Size() >= child->Size()) {
+			if (childShadow->Size() >= _CommittedSize(child, childShadow)) {
 				status_t error = _GeneratePlacementJobs(child);
 				if (error != B_OK)
 					return error;
@@ -679,8 +700,13 @@ DiskDeviceJobGenerator::_GenerateResizeJob(BPartition* partition)
 	if (error != B_OK)
 		return error;
 
+	// the new sizes are the shadow's; the partition still has the old ones
+	BMutablePartition* shadow = _GetMutablePartition(partition);
+	if (shadow == NULL)
+		return B_BAD_VALUE;
+
 	return _AddJob(new(nothrow) ResizeJob(parentReference, reference,
-		partition->Size(), partition->ContentSize()));
+		shadow->Size(), shadow->ContentSize()));
 }
 
 
