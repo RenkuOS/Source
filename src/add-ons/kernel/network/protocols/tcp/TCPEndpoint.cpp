@@ -2838,8 +2838,14 @@ TCPEndpoint::_PrepareSendPath(const sockaddr* peer)
 	}
 
 	// make sure connection does not already exist
+	net_interface_address* sourceAddress
+		= gDatalinkModule->select_source_address(fRoute, peer);
+	const sockaddr* source = sourceAddress != NULL
+		? sourceAddress->local : fRoute->interface_address->local;
 	status_t status = fManager->SetConnection(this, *LocalAddress(), peer,
-		fRoute->interface_address->local);
+		source);
+	if (sourceAddress != NULL)
+		gDatalinkModule->put_interface_address(sourceAddress);
 	if (status < B_OK)
 		return status;
 

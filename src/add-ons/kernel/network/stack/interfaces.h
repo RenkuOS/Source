@@ -124,6 +124,8 @@ public:
 			InterfaceAddress*	FirstUnconfiguredForFamily(int family);
 			InterfaceAddress*	AddressForDestination(net_domain* domain,
 									const sockaddr* destination);
+			InterfaceAddress*	SourceAddressForDestination(net_domain* domain,
+									const sockaddr* destination);
 			InterfaceAddress*	AddressForLocal(net_domain* domain,
 									const sockaddr* local);
 

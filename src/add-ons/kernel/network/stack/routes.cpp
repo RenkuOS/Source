@@ -663,12 +663,22 @@ status_t
 get_buffer_route(net_domain* _domain, net_buffer* buffer, net_route** _route)
 {
 	net_domain_private* domain = (net_domain_private*)_domain;
+	net_route* route;
 
-	RecursiveLocker _(domain->lock);
+	{
+		RecursiveLocker _(domain->lock);
+		route = get_route_internal(domain, buffer->destination);
+	}
 
-	net_route* route = get_route_internal(domain, buffer->destination);
 	if (route == NULL)
 		return ENETUNREACH;
+
+	InterfaceAddress* sourceAddress = NULL;
+	if (route->interface_address != NULL) {
+		Interface* interface = (Interface*)route->interface_address->interface;
+		sourceAddress = interface->SourceAddressForDestination(domain,
+			buffer->destination);
+	}
 
 	status_t status = B_OK;
 	sockaddr* source = buffer->source;
@@ -676,14 +686,18 @@ get_buffer_route(net_domain* _domain, net_buffer* buffer, net_route** _route)
 	// TODO: we are quite relaxed in the address checking here
 	// as we might proceed with source = INADDR_ANY.
 
-	if (route->interface_address != NULL
-		&& route->interface_address->local != NULL) {
+	net_interface_address* interfaceAddress = sourceAddress != NULL
+		? sourceAddress : route->interface_address;
+	if (interfaceAddress != NULL && interfaceAddress->local != NULL) {
 		status = domain->address_module->update_to(source,
-			route->interface_address->local);
+			interfaceAddress->local);
 	}
 
+	if (sourceAddress != NULL)
+		sourceAddress->ReleaseReference();
+
 	if (status != B_OK)
-		put_route_internal(domain, route);
+		put_route(_domain, route);
 	else
 		*_route = route;
 

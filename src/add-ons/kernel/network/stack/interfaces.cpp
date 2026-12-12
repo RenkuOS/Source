@@ -10,6 +10,7 @@
 #include "interfaces.h"
 
 #include <net/if_dl.h>
+#include <netinet6/in6.h>
 #include <new>
 #include <stdio.h>
 #include <stdlib.h>
@@ -576,6 +577,69 @@ Interface::AddressForDestination(net_domain* domain,
 	}
 
 	return NULL;
+}
+
+
+/*!	Returns a reference to the most suitable local address for sending to
+	\a destination through this interface.
+
+	For IPv6, link-local sources are restricted to link-local destinations,
+	and otherwise the address sharing the longest prefix with the destination
+	is preferred. For other families the first configured address is used,
+	preserving the previous behavior.
+*/
+InterfaceAddress*
+Interface::SourceAddressForDestination(net_domain* domain,
+	const sockaddr* destination)
+{
+	RecursiveLocker locker(fLock);
+
+	InterfaceAddress* fallback = NULL;
+	InterfaceAddress* best = NULL;
+	int32 bestPrefixLength = -1;
+	bool useIPv6 = domain->family == AF_INET6 && destination != NULL
+		&& destination->sa_family == AF_INET6;
+
+	AddressList::Iterator iterator = fAddresses.GetIterator();
+	while (InterfaceAddress* address = iterator.Next()) {
+		if (address->domain != domain || !address->LocalIsDefined())
+			continue;
+
+		if (fallback == NULL)
+			fallback = address;
+
+		if (!useIPv6) {
+			address->AcquireReference();
+			return address;
+		}
+
+		const in6_addr& local6
+			= ((const sockaddr_in6*)address->local)->sin6_addr;
+		const in6_addr& destination6
+			= ((const sockaddr_in6*)destination)->sin6_addr;
+		bool destinationLinkScope = IN6_IS_ADDR_LINKLOCAL(&destination6)
+			|| IN6_IS_ADDR_MC_LINKLOCAL(&destination6);
+		bool sourceLinkScope = IN6_IS_ADDR_LINKLOCAL(&local6);
+		if (sourceLinkScope != destinationLinkScope)
+			continue;
+
+		int32 prefixLength = 0;
+		if (domain->address_module->equal_masked_addresses(address->local,
+				destination, address->mask)) {
+			prefixLength
+				= domain->address_module->first_mask_bit(address->mask);
+		}
+
+		if (best == NULL || prefixLength > bestPrefixLength) {
+			best = address;
+			bestPrefixLength = prefixLength;
+		}
+	}
+
+	InterfaceAddress* selected = best != NULL ? best : fallback;
+	if (selected != NULL)
+		selected->AcquireReference();
+	return selected;
 }
 
 
