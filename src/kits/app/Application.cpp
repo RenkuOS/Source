@@ -1103,6 +1103,10 @@ BApplication::DispatchMessage(BMessage* message, BHandler* handler)
 				if (ui_scale() != oldScale) {
 					message->AddFloat("be:ui scale ratio",
 						ui_scale() / oldScale);
+					// The scales themselves: by the time a window handles
+					// this, ui_scale() may already be a later change's.
+					message->AddFloat("be:old ui scale", oldScale);
+					message->AddFloat("be:ui scale", ui_scale());
 					// for the layout spacing, see BView::_FontsUpdated()
 					if (be_control_look != NULL) {
 						message->AddFloat("be:old item spacing",
