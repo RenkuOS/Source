@@ -1517,6 +1517,8 @@ BSlider::SetFont(const BFont* font, uint32 properties)
 	}
 #endif
 
+	// the widest update text is measured in the font
+	fMaxUpdateTextWidth = -1.0;
 	InvalidateLayout();
 }
 
