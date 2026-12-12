@@ -20,6 +20,7 @@
 #endif
 
 #include "DeviceOpener.h"
+#include "decompress.h"
 
 extern "C" {
 #include "xz/xz.h"
@@ -42,6 +43,7 @@ Volume::Volume(fs_volume* volume)
 	fReadBuffer(NULL),
 	fReadBufferSize(0),
 	fXZ(NULL),
+	fLZMA(NULL),
 	fZstd(NULL)
 {
 	memset(&fSuperBlock, 0, sizeof(fSuperBlock));
@@ -115,6 +117,15 @@ Volume::_Mount(off_t deviceSize)
 
 	switch (fSuperBlock.compressor) {
 		case SQUASHFS_COMPRESSOR_GZIP:
+		case SQUASHFS_COMPRESSOR_LZO:
+		case SQUASHFS_COMPRESSOR_LZ4:
+			break;
+		case SQUASHFS_COMPRESSOR_LZMA:
+			// a block never refers back further than the block itself
+			fLZMA = xz_dec_microlzma_alloc(XZ_PREALLOC,
+				max_c(fBlockSize, SQUASHFS_METADATA_SIZE));
+			if (fLZMA == NULL)
+				return B_NO_MEMORY;
 			break;
 		case SQUASHFS_COMPRESSOR_XZ:
 			xz_crc32_init();
@@ -526,7 +537,7 @@ Volume::_GetBlock(CachedBlock* cache, uint32 count, uint64 position,
 
 
 status_t
-Volume::_Decompress(const uint8* input, size_t inputLength, uint8* output,
+Volume::_Decompress(uint8* input, size_t inputLength, uint8* output,
 	size_t capacity, size_t* _outputLength)
 {
 	switch (fSuperBlock.compressor) {
@@ -538,6 +549,47 @@ Volume::_Decompress(const uint8* input, size_t inputLength, uint8* output,
 			*_outputLength = length;
 			return B_OK;
 		}
+
+		case SQUASHFS_COMPRESSOR_LZMA:
+		{
+			// An LZMA "alone" stream: properties, dictionary size and
+			// uncompressed size, then the range coder data, which always
+			// starts with a zero byte. MicroLZMA keeps the inverted
+			// properties in that byte instead, so put them there.
+			const size_t kHeaderSize = 13;
+			if (inputLength <= kHeaderSize)
+				break;
+			uint64 size;
+			memcpy(&size, input + 5, sizeof(size));
+			size = B_LENDIAN_TO_HOST_INT64(size);
+			if (size > capacity)
+				break;
+			uint8* stream = input + kHeaderSize;
+			size_t streamLength = inputLength - kHeaderSize;
+			stream[0] = ~input[0];
+
+			// the size is not exact: the stream may end with an end
+			// marker after the data
+			xz_dec_microlzma_reset(fLZMA, streamLength, size, false);
+			struct xz_buf buffer = { stream, 0, streamLength, output, 0,
+				(size_t)size };
+			if (xz_dec_microlzma_run(fLZMA, &buffer) != XZ_STREAM_END)
+				break;
+			*_outputLength = buffer.out_pos;
+			return B_OK;
+		}
+
+		case SQUASHFS_COMPRESSOR_LZO:
+			if (lzo1x_decompress(input, inputLength, output, capacity,
+					_outputLength) != B_OK)
+				break;
+			return B_OK;
+
+		case SQUASHFS_COMPRESSOR_LZ4:
+			if (lz4_decompress(input, inputLength, output, capacity,
+					_outputLength) != B_OK)
+				break;
+			return B_OK;
 
 		case SQUASHFS_COMPRESSOR_XZ:
 		{
