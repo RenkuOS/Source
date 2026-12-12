@@ -15,6 +15,7 @@
 
 #include <algorithm>
 
+#include <math.h>
 #include <string.h>
 
 #include <Catalog.h>
@@ -23,7 +24,9 @@
 #include <LayoutBuilder.h>
 #include <Locale.h>
 #include <MessageRunner.h>
+#include <Slider.h>
 #include <SpaceLayoutItem.h>
+#include <String.h>
 
 #include "AppearanceWindow.h"
 #include "FontSelectionView.h"
@@ -33,6 +36,12 @@
 
 
 static const uint32 kMsgCheckFonts = 'chkf';
+static const uint32 kMsgSetScale = 'scal';
+static const uint32 kMsgScaleModified = 'scmd';
+
+// The slider counts in 5% steps: 20 = 100%, 60 = 300%
+static const int32 kScaleStep = 5;
+static const int32 kDefaultScale = 100;
 
 
 FontView::FontView(const char* name)
@@ -40,6 +49,16 @@ FontView::FontView(const char* name)
 	BView(name, B_WILL_DRAW )
 {
 	SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+
+	fSavedScale = (int32)roundf(ui_scale() * 100 / kScaleStep) * kScaleStep;
+	fScaleSlider = new BSlider("scale", NULL, new BMessage(kMsgSetScale),
+		100 / kScaleStep, 300 / kScaleStep, B_HORIZONTAL);
+	fScaleSlider->SetModificationMessage(new BMessage(kMsgScaleModified));
+	fScaleSlider->SetHashMarks(B_HASH_MARKS_BOTTOM);
+	fScaleSlider->SetHashMarkCount(5);
+	fScaleSlider->SetLimitLabels("100%", "300%");
+	fScaleSlider->SetValue(fSavedScale / kScaleStep);
+	_UpdateScaleLabel();
 
 	const char* plainLabel = B_TRANSLATE("Plain font:");
 	const char* boldLabel = B_TRANSLATE("Bold font:");
@@ -51,25 +70,11 @@ FontView::FontView(const char* name)
 	fFixedView = new FontSelectionView("fixed", fixedLabel);
 	fMenuView = new FontSelectionView("menu", menuLabel);
 
-	// find the longest label
-	float longestLabel = StringWidth(plainLabel);
-	longestLabel = std::max(longestLabel, StringWidth(boldLabel));
-	longestLabel = std::max(longestLabel, StringWidth(fixedLabel));
-	longestLabel = std::max(longestLabel, StringWidth(menuLabel));
-	longestLabel += be_control_look->DefaultLabelSpacing();
-
-	// set the first column to the width of the longest label
-	BGridLayout* gridLayout;
-	gridLayout = (BGridLayout*)fPlainView->GetLayout();
-	gridLayout->SetMinColumnWidth(0, longestLabel);
-	gridLayout = (BGridLayout*)fBoldView->GetLayout();
-	gridLayout->SetMinColumnWidth(0, longestLabel);
-	gridLayout = (BGridLayout*)fFixedView->GetLayout();
-	gridLayout->SetMinColumnWidth(0, longestLabel);
-	gridLayout = (BGridLayout*)fMenuView->GetLayout();
-	gridLayout->SetMinColumnWidth(0, longestLabel);
+	_UpdateLabelColumn();
 
 	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+		.Add(fScaleSlider)
+		.AddStrut(be_control_look->DefaultItemSpacing())
 		.Add(fPlainView)
 		.Add(fBoldView)
 		.Add(fFixedView)
@@ -82,6 +87,7 @@ FontView::FontView(const char* name)
 void
 FontView::AttachedToWindow()
 {
+	fScaleSlider->SetTarget(this);
 	fPlainView->SetTarget(this);
 	fBoldView->SetTarget(this);
 	fFixedView->SetTarget(this);
@@ -104,10 +110,15 @@ FontView::DetachedFromWindow()
 void
 FontView::SetDefaults()
 {
+	// Fonts first: their sizes are sent multiplied by the current scale
 	fPlainView->SetDefaults();
 	fBoldView->SetDefaults();
 	fFixedView->SetDefaults();
 	fMenuView->SetDefaults();
+
+	fScaleSlider->SetValue(kDefaultScale / kScaleStep);
+	_UpdateScaleLabel();
+	set_ui_scale(kDefaultScale / 100.0f);
 }
 
 
@@ -138,6 +149,24 @@ FontView::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case kMsgScaleModified:
+			_UpdateScaleLabel();
+			break;
+
+		case kMsgSetScale:
+			_UpdateScaleLabel();
+			set_ui_scale(fScaleSlider->Value() * kScaleStep / 100.0f);
+			Window()->PostMessage(kMsgUpdate);
+			break;
+
+		case B_FONTS_UPDATED:
+			// the scale may have been changed elsewhere
+			fScaleSlider->SetValue((int32)roundf(ui_scale() * 100 / kScaleStep));
+			_UpdateScaleLabel();
+			// the labels' width follows the scale
+			_UpdateLabelColumn();
+			break;
+
 		case kMsgCheckFonts:
 			if (update_font_families(true))
 				UpdateFonts();
@@ -152,10 +181,15 @@ FontView::MessageReceived(BMessage* message)
 void
 FontView::Revert()
 {
+	// Fonts first: their sizes are sent multiplied by the current scale
 	fPlainView->Revert();
 	fBoldView->Revert();
 	fFixedView->Revert();
 	fMenuView->Revert();
+
+	fScaleSlider->SetValue(fSavedScale / kScaleStep);
+	_UpdateScaleLabel();
+	set_ui_scale(fSavedScale / 100.0f);
 }
 
 
@@ -172,7 +206,8 @@ FontView::UpdateFonts()
 bool
 FontView::IsDefaultable()
 {
-	return fPlainView->IsDefaultable()
+	return fScaleSlider->Value() * kScaleStep != kDefaultScale
+		|| fPlainView->IsDefaultable()
 		|| fBoldView->IsDefaultable()
 		|| fFixedView->IsDefaultable()
 		|| fMenuView->IsDefaultable();
@@ -182,9 +217,43 @@ FontView::IsDefaultable()
 bool
 FontView::IsRevertable()
 {
-	return fPlainView->IsRevertable()
+	return fScaleSlider->Value() * kScaleStep != fSavedScale
+		|| fPlainView->IsRevertable()
 		|| fBoldView->IsRevertable()
 		|| fFixedView->IsRevertable()
 		|| fMenuView->IsRevertable();
 }
 
+
+void
+FontView::_UpdateScaleLabel()
+{
+	BString value;
+	value << fScaleSlider->Value() * kScaleStep;
+	BString label(B_TRANSLATE("Scale: %value%%"));
+	label.ReplaceFirst("%value%", value);
+	fScaleSlider->SetLabel(label);
+}
+
+
+//!	Sets the first column of each font's grid to the longest label's width.
+void
+FontView::_UpdateLabelColumn()
+{
+	BFont font;
+	GetFont(&font);
+		// the system font, which the labels use
+	float longestLabel = font.StringWidth(B_TRANSLATE("Plain font:"));
+	longestLabel = std::max(longestLabel,
+		font.StringWidth(B_TRANSLATE("Bold font:")));
+	longestLabel = std::max(longestLabel,
+		font.StringWidth(B_TRANSLATE("Fixed font:")));
+	longestLabel = std::max(longestLabel,
+		font.StringWidth(B_TRANSLATE("Menu font:")));
+	longestLabel += be_control_look->DefaultLabelSpacing();
+
+	FontSelectionView* views[] = { fPlainView, fBoldView, fFixedView,
+		fMenuView };
+	for (FontSelectionView* view : views)
+		((BGridLayout*)view->GetLayout())->SetMinColumnWidth(0, longestLabel);
+}
