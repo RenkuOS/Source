@@ -122,6 +122,22 @@ ColumnGap()
 }
 
 
+// A column's width for a new font size. Columns are saved at 12 points: a
+// width a new window has at the old size becomes the one it has at the new
+// size, so that going back to a scale is exact. Others are rounded either way,
+// so that they don't creep wider with each change.
+static float
+ScaleColumnWidth(float width, float oldSize, float newSize)
+{
+	const float oldScale = oldSize / 12.0f;
+	const float savedWidth = floorf(width / oldScale + 0.001f);
+	if (ceilf(savedWidth * oldScale) == width)
+		return ceilf(savedWidth * (newSize / 12.0f));
+
+	return roundf(width * (newSize / oldSize));
+}
+
+
 // whether two pose locations, as at 100%, are the same, but for rounding
 static bool
 SameLocation(BPoint a, BPoint b)
@@ -1092,11 +1108,10 @@ BPoseView::FontsChanged()
 	ResetPosePlacementHint();
 
 	// Columns are saved at the scale of the font in use: as they were, they would
-	// come back smaller or larger. Rounded either way, so that they don't creep
-	// wider with each change. The margins between them follow the user
+	// come back smaller or larger. The margins between them follow the user
 	// interface scale instead, and the space beyond them is kept, so that they
 	// are placed as in a new window.
-	const float scale = be_plain_font->Size() / fPlainFontSize;
+	const float oldFontSize = fPlainFontSize;
 	fPlainFontSize = be_plain_font->Size();
 	const float oldGap = fColumnGap;
 	fColumnGap = ColumnGap();
@@ -1107,7 +1122,8 @@ BPoseView::FontsChanged()
 			: next->Offset() - column->Offset() - column->Width() - oldGap;
 
 		column->SetOffset(offset);
-		column->SetWidth(roundf(column->Width() * scale));
+		column->SetWidth(ScaleColumnWidth(column->Width(), oldFontSize,
+			fPlainFontSize));
 		offset += column->Width() + fColumnGap + space;
 	}
 
