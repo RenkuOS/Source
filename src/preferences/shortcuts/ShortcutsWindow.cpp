@@ -176,8 +176,10 @@ ShortcutsWindow::ShortcutsWindow()
 	popup->AddItem(new BMenuItem(
 		B_TRANSLATE("*SendMessage application/x-vnd.Be-TRAK 'Tfnd'"), NULL));
 	popup->AddItem(new BMenuItem(B_TRANSLATE("*Beep"), NULL));
+	// the widths are at 100%
+	const float scale = ui_scale();
 	fColumnListView->AddColumn(new PopUpColumn(popup, B_TRANSLATE("Application"),
-			300.0, 223.0, 324.0, B_TRUNCATE_END, true),
+			300.0 * scale, 223.0 * scale, 324.0 * scale, B_TRUNCATE_END, true),
 		fColumnListView->CountColumns());
 
 	fColumnListView->SetSelectionMessage(new BMessage(HOTKEY_ITEM_SELECTED));
@@ -405,8 +407,23 @@ ShortcutsWindow::_SaveWindowSettings(BEntry& saveEntry)
 	if (saveTo.InitCheck() != B_OK)
 		return;
 
+	// the size at 100%, the position on screen
+	BRect frame = Frame();
+	const float scaling = ui_scale();
+	frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+	frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+
+	// A side at its minimum stays there: text doesn't scale exactly, and
+	// the minimum at another scale may be smaller than this one scaled.
+	float minWidth, maxWidth, minHeight, maxHeight;
+	GetSizeLimits(&minWidth, &maxWidth, &minHeight, &maxHeight);
+
 	BMessage saveMsg;
-	saveMsg.AddRect("window frame", Frame());
+	saveMsg.AddRect("window frame", frame);
+	saveMsg.AddBool("window size at 100%", true);
+	saveMsg.AddBool("window at minimum width", Frame().Width() <= minWidth);
+	saveMsg.AddBool("window at minimum height",
+		Frame().Height() <= minHeight);
 
 	BMessage columnsState;
 	fColumnListView->SaveState(&columnsState);
@@ -424,6 +441,19 @@ ShortcutsWindow::_LoadWindowSettings(const BMessage& loadMessage)
 {
 	BRect frame;
 	if (loadMessage.FindRect("window frame", &frame) == B_OK) {
+		if (loadMessage.GetBool("window size at 100%")) {
+			// the size is saved at 100%, older settings have it in pixels
+			const float scaling = ui_scale();
+			frame.right = roundf(frame.left
+				+ (frame.Width() + 1) * scaling - 1);
+			frame.bottom = roundf(frame.top
+				+ (frame.Height() + 1) * scaling - 1);
+		}
+		if (loadMessage.GetBool("window at minimum width"))
+			frame.right = frame.left;
+		if (loadMessage.GetBool("window at minimum height"))
+			frame.bottom = frame.top;
+
 		// ensure the frame does not resize below the computed minimum.
 		float width = max_c(Bounds().right, frame.right - frame.left);
 		float height = max_c(Bounds().bottom, frame.bottom - frame.top);

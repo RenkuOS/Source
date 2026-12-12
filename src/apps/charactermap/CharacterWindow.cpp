@@ -7,6 +7,7 @@
 
 #include "CharacterWindow.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -134,6 +135,14 @@ CharacterWindow::CharacterWindow()
 
 	BRect frame;
 	if (settings.FindRect("window frame", &frame) == B_OK) {
+		if (settings.GetBool("window size at 100%")) {
+			// the size is saved at 100%, older settings have it in pixels
+			const float scaling = ui_scale();
+			frame.right = roundf(frame.left
+				+ (frame.Width() + 1) * scaling - 1);
+			frame.bottom = roundf(frame.top
+				+ (frame.Height() + 1) * scaling - 1);
+		}
 		MoveTo(frame.LeftTop());
 		ResizeTo(frame.Width(), frame.Height());
 		MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
@@ -163,8 +172,6 @@ CharacterWindow::CharacterWindow()
 	fCharacterView->SetTarget(this, kMsgCharacterChanged);
 
 	fGlyphView = new BStringView("glyph", "");
-	fGlyphView->SetExplicitMaxSize(BSize(B_SIZE_UNSET,
-		fGlyphView->PreferredSize().Height()));
 
 	// TODO: have a context object shared by CharacterView/UnicodeBlockView
 	bool show;
@@ -216,19 +223,8 @@ CharacterWindow::CharacterWindow()
 	fFontSizeSlider->SetValue(fontSize);
 
 	fCodeView = new BStringView("code", "-");
-	fCodeView->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED,
-		fCodeView->PreferredSize().Height()));
 
-	// Set minimum width for character pane to prevent UI
-	// from jumping when longer code strings are displayed.
-	// use 'w' character for sizing as it's likely the widest
-	// character for a Latin font.  40 characters is a little
-	// wider than needed so hopefully this covers other
-	// non-Latin fonts that may be wider.
-	BFont viewFont;
-	fCodeView->GetFont(&viewFont);
-	fCharacterView->SetExplicitMinSize(BSize(viewFont.StringWidth("w") * 40,
-		B_SIZE_UNSET));
+	_SetSizes();
 
 	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
 		.Add(menuBar)
@@ -439,10 +435,40 @@ CharacterWindow::MessageReceived(BMessage* message)
 			fFilterControl->MakeFocus();
 			break;
 
+		case B_FONTS_UPDATED:
+			// the views have their new fonts: size them as a new window would
+			_SetSizes();
+			BWindow::MessageReceived(message);
+			break;
+
 		default:
 			BWindow::MessageReceived(message);
 			break;
 	}
+}
+
+
+/*!	Sets the sizes that follow the font, as in a window made with the fonts
+	there are now.
+*/
+void
+CharacterWindow::_SetSizes()
+{
+	fGlyphView->SetExplicitMaxSize(BSize(B_SIZE_UNSET,
+		fGlyphView->PreferredSize().Height()));
+	fCodeView->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED,
+		fCodeView->PreferredSize().Height()));
+
+	// Set minimum width for character pane to prevent UI
+	// from jumping when longer code strings are displayed.
+	// use 'w' character for sizing as it's likely the widest
+	// character for a Latin font.  40 characters is a little
+	// wider than needed so hopefully this covers other
+	// non-Latin fonts that may be wider.
+	BFont viewFont;
+	fCodeView->GetFont(&viewFont);
+	fCharacterView->SetExplicitMinSize(BSize(viewFont.StringWidth("w") * 40,
+		B_SIZE_UNSET));
 }
 
 
@@ -489,8 +515,16 @@ CharacterWindow::_SaveSettings()
 	if (status < B_OK)
 		return status;
 
+	// the size at 100%, the position on screen
+	BRect frame = Frame();
+	const float scaling = ui_scale();
+	frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+	frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+
 	BMessage settings('chrm');
-	status = settings.AddRect("window frame", Frame());
+	status = settings.AddRect("window frame", frame);
+	if (status == B_OK)
+		status = settings.AddBool("window size at 100%", true);
 	if (status != B_OK)
 		return status;
 

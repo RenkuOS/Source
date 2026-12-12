@@ -20,10 +20,20 @@ namespace {
 	const char* const kFrameField = "BSpaceLayoutItem:frame";
 	const char* const kVisibleField = "BSpaceLayoutItem:visible";
 
+	float ScaleSize(float size)
+	{
+		// A size covers one pixel more than it says. Sizes are given scaled,
+		// that pixel is added scaled as well, so that a strut covers twice
+		// its 100% pixels at 200%, as it does after a scale change.
+		if (size > 0 && size < B_SIZE_UNLIMITED)
+			size += ui_scale() - 1;
+		return size;
+	}
+
 	BSize& ComposeSpacingInPlace(BSize& size)
 	{
-		size.width = BControlLook::ComposeSpacing(size.width);
-		size.height = BControlLook::ComposeSpacing(size.height);
+		size.width = ScaleSize(BControlLook::ComposeSpacing(size.width));
+		size.height = ScaleSize(BControlLook::ComposeSpacing(size.height));
 		return size;
 	}
 }

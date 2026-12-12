@@ -15,6 +15,7 @@
 
 #include "ScreenshotWindow.h"
 
+#include <math.h>
 #include <stdlib.h>
 
 #include <Alert.h>
@@ -326,6 +327,20 @@ ScreenshotWindow::MessageReceived(BMessage* message)
 			_UpdatePreviewPanel();
 			break;
 
+		case B_FONTS_UPDATED:
+		{
+			// The preview's size is in pixels: grow it with the window.
+			float ratio;
+			if (message->FindFloat("be:ui scale ratio", &ratio) == B_OK) {
+				BSize size = fPreview->ExplicitMinSize();
+				size.width = roundf(size.width * ratio);
+				size.height = roundf(size.height * ratio);
+				fPreview->SetExplicitMinSize(size);
+				fPreview->SetExplicitMaxSize(size);
+			}
+			break;
+		}
+
 		case kNewScreenshot:
 			fDelay = (atoi(fDelayControl->Text()) * 1000000) + 50000;
 			_NewScreenshot();
@@ -512,8 +527,9 @@ ScreenshotWindow::_UpdatePreviewPanel()
 		/ fScreenshot->Bounds().Height()) * height;
 
 	// to prevent a preview way too wide
-	if (width > 400.0f) {
-		width = 400.0f;
+	float maxWidth = roundf(400.0f * ui_scale());
+	if (width > maxWidth) {
+		width = maxWidth;
 		height = (fScreenshot->Bounds().Height()
 			/ fScreenshot->Bounds().Width()) * width;
 	}

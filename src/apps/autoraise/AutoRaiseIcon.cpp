@@ -324,6 +324,7 @@ TrayView *TrayView::Instantiate(BMessage *data) {
 void TrayView::AttachedToWindow() {
 	if(Parent())
 		SetViewColor(Parent()->ViewColor());
+	SetFlags(Flags() | B_FULL_UPDATE_ON_RESIZE);
 	if (_settings->Active()) {
 		fNormalMM = mouse_mode();
 		set_mouse_mode(B_FOCUS_FOLLOWS_MOUSE);
@@ -341,11 +342,11 @@ void TrayView::Draw(BRect updaterect) {
 
 	if (_settings->Active())
 	{
-		if (_activeIcon) DrawBitmap(_activeIcon, updaterect);
+		if (_activeIcon) DrawBitmap(_activeIcon, bnds);
 	}
 	else
 	{
-		if (_inactiveIcon) DrawBitmap(_inactiveIcon, updaterect);
+		if (_inactiveIcon) DrawBitmap(_inactiveIcon, bnds);
 	}
 }
 

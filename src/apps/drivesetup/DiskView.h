@@ -19,6 +19,7 @@ public:
 	virtual						~DiskView();
 
 	// BView interface
+	virtual	void				MessageReceived(BMessage* message);
 	virtual	void				Draw(BRect updateRect);
 
 			void				SetDiskCount(int32 count);
@@ -27,6 +28,8 @@ public:
 
 			void				ForceUpdate();
 private:
+			void				_SetSizes();
+
 			int32				fDiskCount;
 			BDiskDevice*		fDisk;
 			SpaceIDMap&			fSpaceIDMap;

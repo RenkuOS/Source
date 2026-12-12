@@ -42,6 +42,7 @@
 #include <OverrideAlert.h>
 #include <be_apps/Tracker/RecentItems.h>
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <strings.h>
@@ -400,7 +401,7 @@ FileTypesWindow::FileTypesWindow(const BMessage& settings)
 
 	fTypeListView = new MimeTypeListView("typeview", NULL, showIcons, false);
 	fTypeListView->SetSelectionMessage(new BMessage(kMsgTypeSelected));
-	fTypeListView->SetExplicitMinSize(BSize(200, B_SIZE_UNSET));
+	_UpdateTypeListMinSize();
 
 	BScrollView* typeListScrollView = new BScrollView("scrollview",
 		fTypeListView, B_FRAME_EVENTS | B_WILL_DRAW, false, true);
@@ -956,6 +957,11 @@ FileTypesWindow::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case B_FONTS_UPDATED:
+			_UpdateTypeListMinSize();
+			BWindow::MessageReceived(message);
+			break;
+
 		default:
 			BWindow::MessageReceived(message);
 	}
@@ -1000,9 +1006,20 @@ FileTypesWindow::_Frame(const BMessage& settings) const
 {
 	BRect rect;
 	if (settings.FindRect("file_types_frame", &rect) == B_OK)
-		return rect;
+		return scaled_frame(rect);
 
 	return BRect(80.0f, 80.0f, 0.0f, 0.0f);
+}
+
+
+/*!	Gives the type list its minimum width at 100%, scaled, as the rest of
+	the window follows the scale.
+*/
+void
+FileTypesWindow::_UpdateTypeListMinSize()
+{
+	fTypeListView->SetExplicitMinSize(
+		BSize(roundf(201 * ui_scale()) - 1, B_SIZE_UNSET));
 }
 
 

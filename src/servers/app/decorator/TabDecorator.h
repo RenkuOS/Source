@@ -130,6 +130,8 @@ private:
 
 protected:
 	inline	float				_DefaultTextOffset() const;
+			float				_TitleBaseline(float top,
+									float bottom) const;
 	inline	float				_SingleTabOffsetAndSize(float& tabSize);
 
 			void				_CalculateTabsRegion();

@@ -9,6 +9,9 @@
 
 #include "ServiceListItem.h"
 
+#include <algorithm>
+#include <math.h>
+
 #include <Catalog.h>
 #include <ControlLook.h>
 
@@ -100,12 +103,26 @@ ServiceListItem::Update(BView* owner, const BFont* font)
 	font->GetHeight(&height);
 
 	fLineOffset = 2 + ceilf(height.ascent + height.leading / 2);
+	float itemHeight = 4 + ceilf(height.ascent + height.leading
+		+ height.descent);
+
+	const float scale = ui_scale();
+	if (scale != 1.0f) {
+		// as at 100%, scaled
+		BFont font100(*font);
+		font100.SetSize(font->Size() / scale);
+		font100.GetHeight(&height);
+		fLineOffset = roundf((2 + ceilf(height.ascent + height.leading / 2))
+			* scale);
+		itemHeight = std::max(itemHeight, roundf((4 + ceilf(height.ascent
+			+ height.leading + height.descent)) * scale));
+	}
 
 	float maxStateWidth = std::max(font->StringWidth(B_TRANSLATE_NOCOLLECT(kEnabledState)),
 		font->StringWidth(B_TRANSLATE_NOCOLLECT(kDisabledState)));
 	SetWidth(font->StringWidth(fLabel)
 		+ 3 * be_control_look->DefaultLabelSpacing() + maxStateWidth);
-	SetHeight(4 + ceilf(height.ascent + height.leading + height.descent));
+	SetHeight(itemHeight);
 }
 
 
