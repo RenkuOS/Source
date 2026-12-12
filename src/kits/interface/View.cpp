@@ -6942,6 +6942,20 @@ BView::_DrawAfterChildren(BRect updateRect)
 
 namespace {
 
+/*!	A size multiplied by the ratios of a chain of scale changes that ends at
+	the scale it was made at is a little off the whole number it was: the
+	product of the ratios isn't exactly 1. Sizes made at a scale in steps of
+	0.05 are a twentieth of a pixel or more away from a whole number, unless
+	they are one, so anything closer is taken to be that number.
+*/
+float
+snap_scaled(float size)
+{
+	const float whole = roundf(size);
+	return fabsf(size - whole) < 0.001f ? whole : size;
+}
+
+
 /*!	A change of the user interface scale: the ratio between the new and the
 	old one, and the item spacing of the control look at both.
 */
@@ -6986,7 +7000,7 @@ scale_change::Scale(float spacing) const
 		}
 	}
 
-	return spacing * ratio;
+	return snap_scaled(spacing * ratio);
 }
 
 }	// namespace
@@ -7000,7 +7014,7 @@ static float
 scale_strut_size(float size, const scale_change& change)
 {
 	return size > 0 && size < B_SIZE_UNLIMITED
-		? (size + 1) * change.ratio - 1 : size;
+		? snap_scaled((size + 1) * change.ratio - 1) : size;
 }
 
 
