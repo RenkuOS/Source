@@ -37,14 +37,23 @@ BAbstractSocket::BAbstractSocket()
 BAbstractSocket::BAbstractSocket(const BAbstractSocket& other)
 	:
 	fInitStatus(other.fInitStatus),
+	fSocket(-1),
 	fLocal(other.fLocal),
 	fPeer(other.fPeer),
+	fIsBound(other.fIsBound),
 	fIsConnected(other.fIsConnected),
 	fIsListening(other.fIsListening)
 {
-	fSocket = dup(other.fSocket);
-	if (fSocket < 0)
-		fInitStatus = errno;
+	// A socket that was never opened has nothing to duplicate.
+	if (other.fSocket >= 0) {
+		fSocket = dup(other.fSocket);
+		if (fSocket < 0) {
+			fInitStatus = errno;
+			fIsBound = false;
+			fIsConnected = false;
+			fIsListening = false;
+		}
+	}
 }
 
 
