@@ -232,6 +232,8 @@ private:
 			bool				fMatchWord;
 
 			bool				fFullScreen;
+			float				fFontScale;
+				// the user interface scale the tabs' fonts were made at
 
 			key_map*			fKeymap;
 			char*				fKeymapChars;
