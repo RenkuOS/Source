@@ -958,15 +958,20 @@ DefaultManager::_HandlePresence(media_node_id node, bool present,
 				" back; using it\n", name);
 		}
 
-		// Headphones that are plugged in take the sound, as on other
-		// systems: new ones, and ones that come back while another output
-		// was chosen. The device becomes the default output; the saved
-		// preference stays the output it took the sound from (SaveState()),
-		// and unplugged again, the sound goes back there (above). A device
-		// for which another output was chosen meanwhile is left alone.
+		// An output that is plugged in takes the sound when the output
+		// chosen in the Media preferences is not there: nothing was chosen,
+		// a stand-in plays, or the chosen device is gone. When the chosen
+		// output is present it keeps the sound, so that a device plugged in
+		// to be used by one application (a DJ controller, a recording
+		// interface) does not take the system's sound as well. The device
+		// becomes the default output; the saved preference stays the output
+		// it took the sound from (SaveState()), and unplugged again, the
+		// sound goes back there (above). A device for which another output
+		// was chosen meanwhile is left alone.
 		if (pluggedIn && (kinds & B_PHYSICAL_OUTPUT) != 0
 			&& (kinds & B_BUFFER_CONSUMER) != 0 && node != fAudioOutDeclined
-			&& (node != fPhysicalAudioOut || fUsingFallback[outIndex])) {
+			&& (fPhysicalAudioOut < 0 || fUsingFallback[outIndex]
+				|| _IsAbsent(fPhysicalAudioOut))) {
 			// Remember the output in use, unless it is a device that was
 			// plugged in itself: then the one before it stays the one to go
 			// back to.
