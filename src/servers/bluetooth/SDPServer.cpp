@@ -23,7 +23,9 @@
 	requests (Core 5.x, Vol 3, Part B). The server only took the requests and
 	answered none: a Google Home, which asks a source whether it has the
 	A2DP "Audio Source" service, took the computer for none and dropped the
-	pairing every time.
+	pairing every time. The records of the profiles (A2DP, AVRCP) are added
+	with the code that serves them; until then only the server's own record
+	is listed.
 */
 namespace {
 
@@ -76,89 +78,10 @@ const Attribute kServerAttributes[] = {
 };
 const uint16 kServerUuids[] = { 0x1000, 0x0100, 0x0001 };
 
-// A2DP Audio Source (A2DP 1.3, 5.3)
-const uint8 kSourceHandle[] = { 0x0a, 0x00, 0x01, 0x00, 0x00 };
-const uint8 kSourceClasses[] = { 0x35, 0x03, 0x19, 0x11, 0x0a };
-const uint8 kSourceProtocols[] = { 0x35, 0x10,
-	0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x19,	// L2CAP, PSM AVDTP
-	0x35, 0x06, 0x19, 0x00, 0x19, 0x09, 0x01, 0x03 };	// AVDTP 1.3
-const uint8 kSourceBrowseGroups[] = { 0x35, 0x03, 0x19, 0x10, 0x02 };
-const uint8 kSourceProfiles[] = { 0x35, 0x08,
-	0x35, 0x06, 0x19, 0x11, 0x0d, 0x09, 0x01, 0x03 };	// A2DP 1.3
-const uint8 kSourceFeatures[] = { 0x09, 0x00, 0x01 };	// player
-const Attribute kSourceAttributes[] = {
-	ATTRIBUTE(0x0000, kSourceHandle),
-	ATTRIBUTE(0x0001, kSourceClasses),
-	ATTRIBUTE(0x0004, kSourceProtocols),
-	ATTRIBUTE(0x0005, kSourceBrowseGroups),
-	ATTRIBUTE(0x0009, kSourceProfiles),
-	ATTRIBUTE(0x0311, kSourceFeatures)
-};
-const uint16 kSourceUuids[] = { 0x110a, 0x0100, 0x0019, 0x1002, 0x110d };
-
-// A2DP Audio Sink (A2DP 1.3, 5.3): a phone plays through this computer
-const uint8 kSinkHandle[] = { 0x0a, 0x00, 0x01, 0x00, 0x01 };
-const uint8 kSinkClasses[] = { 0x35, 0x03, 0x19, 0x11, 0x0b };
-const uint8 kSinkFeatures[] = { 0x09, 0x00, 0x02 };	// speaker
-const Attribute kSinkAttributes[] = {
-	ATTRIBUTE(0x0000, kSinkHandle),
-	ATTRIBUTE(0x0001, kSinkClasses),
-	ATTRIBUTE(0x0004, kSourceProtocols),
-	ATTRIBUTE(0x0005, kSourceBrowseGroups),
-	ATTRIBUTE(0x0009, kSourceProfiles),
-	ATTRIBUTE(0x0311, kSinkFeatures)
-};
-const uint16 kSinkUuids[] = { 0x110b, 0x0100, 0x0019, 0x1002, 0x110d };
-
-// AVRCP 1.6 Target: the phone sets our volume (absolute volume)
-const uint8 kRemoteHandle[] = { 0x0a, 0x00, 0x01, 0x00, 0x02 };
-const uint8 kRemoteTargetClasses[] = { 0x35, 0x03, 0x19, 0x11, 0x0c };
-const uint8 kRemoteProtocols[] = { 0x35, 0x10,
-	0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x17,	// L2CAP, PSM AVCTP
-	0x35, 0x06, 0x19, 0x00, 0x17, 0x09, 0x01, 0x04 };	// AVCTP 1.4
-const uint8 kRemoteProfiles[] = { 0x35, 0x08,
-	0x35, 0x06, 0x19, 0x11, 0x0e, 0x09, 0x01, 0x06 };	// AVRCP 1.6
-const uint8 kRemoteTargetFeatures[] = { 0x09, 0x00, 0x02 };	// amplifier
-const Attribute kRemoteTargetAttributes[] = {
-	ATTRIBUTE(0x0000, kRemoteHandle),
-	ATTRIBUTE(0x0001, kRemoteTargetClasses),
-	ATTRIBUTE(0x0004, kRemoteProtocols),
-	ATTRIBUTE(0x0005, kSourceBrowseGroups),
-	ATTRIBUTE(0x0009, kRemoteProfiles),
-	ATTRIBUTE(0x0311, kRemoteTargetFeatures)
-};
-const uint16 kRemoteTargetUuids[] = { 0x110c, 0x0100, 0x0017, 0x1002,
-	0x110e };
-
-// AVRCP 1.6 Controller: play, pause and the tracks of the phone
-const uint8 kRemoteControllerHandle[] = { 0x0a, 0x00, 0x01, 0x00, 0x03 };
-const uint8 kRemoteControllerClasses[] = { 0x35, 0x06, 0x19, 0x11, 0x0e,
-	0x19, 0x11, 0x0f };
-const uint8 kRemoteControllerFeatures[] = { 0x09, 0x00, 0x01 };	// player
-const Attribute kRemoteControllerAttributes[] = {
-	ATTRIBUTE(0x0000, kRemoteControllerHandle),
-	ATTRIBUTE(0x0001, kRemoteControllerClasses),
-	ATTRIBUTE(0x0004, kRemoteProtocols),
-	ATTRIBUTE(0x0005, kSourceBrowseGroups),
-	ATTRIBUTE(0x0009, kRemoteProfiles),
-	ATTRIBUTE(0x0311, kRemoteControllerFeatures)
-};
-const uint16 kRemoteControllerUuids[] = { 0x110e, 0x110f, 0x0100, 0x0017,
-	0x1002 };
-
 const Record kRecords[] = {
 	{ 0x00000000, kServerAttributes, B_COUNT_OF(kServerAttributes),
-		kServerUuids, B_COUNT_OF(kServerUuids) },
-	{ 0x00010000, kSourceAttributes, B_COUNT_OF(kSourceAttributes),
-		kSourceUuids, B_COUNT_OF(kSourceUuids) },
-	{ 0x00010001, kSinkAttributes, B_COUNT_OF(kSinkAttributes),
-		kSinkUuids, B_COUNT_OF(kSinkUuids) },
-	{ 0x00010002, kRemoteTargetAttributes,
-		B_COUNT_OF(kRemoteTargetAttributes), kRemoteTargetUuids,
-		B_COUNT_OF(kRemoteTargetUuids) },
-	{ 0x00010003, kRemoteControllerAttributes,
-		B_COUNT_OF(kRemoteControllerAttributes), kRemoteControllerUuids,
-		B_COUNT_OF(kRemoteControllerUuids) }
+		kServerUuids, B_COUNT_OF(kServerUuids) }
+	// the records of the profiles are added with the code that serves them
 };
 
 
@@ -259,7 +182,9 @@ ReadElement(const uint8* data, size_t length, uint8& type, size_t& header,
 			header = 5;
 			break;
 	}
-	return header + size <= length;
+	// header <= length here: with a 32-bit size, header + size can wrap
+	// around on 32-bit builds and pass a plain sum check
+	return size <= length - header;
 }
 
 
