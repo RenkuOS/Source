@@ -6489,6 +6489,37 @@ user_set_memory_swappable(const void* _address, size_t size, bool swappable)
 
 	const addr_t endAddress = address + size;
 
+	// Only anonymous caches can be affected (see below). Check that before
+	// wiring the range: otherwise lock_memory_etc() wires pages of a file
+	// cache only for this to fail with EINVAL, and a truncate of the file
+	// meanwhile would free a page that is still wired
+	// (VMCache::_FreePageRange()). A private file mapping still passes
+	// this check, as its top cache is anonymous: lock_memory_etc() then wires
+	// pages of the file's cache below it, and the same race with a truncate
+	// remains on that route (TODO).
+	{
+		AddressSpaceReadLocker addressSpaceLocker;
+		status_t error = addressSpaceLocker.SetTo(team_get_current_team_id());
+		if (error != B_OK)
+			return error;
+		VMAddressSpace* addressSpace = addressSpaceLocker.AddressSpace();
+
+		for (addr_t nextAddress = address; nextAddress != endAddress;) {
+			VMArea* area = addressSpace->LookupArea(nextAddress);
+			if (area == NULL)
+				return B_BAD_ADDRESS;
+			nextAddress = std::min(endAddress, area->Base() + area->Size());
+
+			VMCache* cache = vm_area_get_locked_cache(area);
+			const bool anonymous
+				= dynamic_cast<VMAnonymousNoSwapCache*>(cache) != NULL
+					|| dynamic_cast<VMAnonymousCache*>(cache) != NULL;
+			vm_area_put_locked_cache(cache);
+			if (!anonymous)
+				return EINVAL;
+		}
+	}
+
 	status_t error = lock_memory_etc(B_CURRENT_TEAM,
 		(void*)address, endAddress - address, 0);
 	if (error != B_OK)
