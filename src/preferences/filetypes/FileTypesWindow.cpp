@@ -294,8 +294,13 @@ ExtensionListView::MessageReceived(BMessage* message)
 		for (int32 index = list.CountItems(); index-- > 0;) {
 			free(list.ItemAt(index));
 		}
-	} else
+	} else {
+		if (message->what == B_FONTS_UPDATED) {
+			// the minimum follows the font, and the scale
+			fMinSize = BSize();
+		}
 		DropTargetListView::MessageReceived(message);
+	}
 }
 
 
@@ -960,6 +965,10 @@ FileTypesWindow::MessageReceived(BMessage* message)
 		case B_FONTS_UPDATED:
 			_UpdateTypeListMinSize();
 			BWindow::MessageReceived(message);
+			// half the item spacing, rounded down, as a new window has it
+			// (multiplying the old one by the scale's ratio would differ)
+			fMainSplitView->SetSpacing(
+				floorf(be_control_look->DefaultItemSpacing() / 2));
 			break;
 
 		default:
