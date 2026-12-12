@@ -170,6 +170,37 @@ StatusMenuField::~StatusMenuField()
 
 
 void
+StatusMenuField::MessageReceived(BMessage* message)
+{
+	if (message->what == B_FONTS_UPDATED) {
+		// make the icons again at the new size
+		const BRect iconRect = _IconRect();
+		if ((fStopIcon != NULL && fStopIcon->Bounds() != iconRect)
+			|| (fWarnIcon != NULL && fWarnIcon->Bounds() != iconRect)) {
+			StatusMenuItem* item = dynamic_cast<StatusMenuItem*>(MenuItem());
+			bool showsStop = item != NULL && item->Icon() != NULL
+				&& item->Icon() == fStopIcon;
+			bool showsWarn = item != NULL && item->Icon() != NULL
+				&& item->Icon() == fWarnIcon;
+
+			delete fStopIcon;
+			delete fWarnIcon;
+			fStopIcon = NULL;
+			fWarnIcon = NULL;
+			_FillIcons();
+
+			if (showsStop)
+				ShowStopIcon(true);
+			else if (showsWarn)
+				ShowWarnIcon(true);
+		}
+	}
+
+	BMenuField::MessageReceived(message);
+}
+
+
+void
 StatusMenuField::SetDuplicate(bool on)
 {
 	ShowStopIcon(on);
