@@ -65,6 +65,7 @@ private:
 
 float	text_view_line_height_at_100(const BTextView* view);
 float	scale_layout_size(float size);
+float	text_control_frame_margin();
 
 }	// namespace BPrivate
 
