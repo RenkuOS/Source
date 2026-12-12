@@ -279,6 +279,12 @@ Index::Update(Transaction& transaction, const char* name, int32 type,
 	if (newKey != NULL) {
 		status = tree->Insert(transaction, (const uint8*)newKey, newLength,
 			inode->ID());
+		if (status == B_BAD_VALUE) {
+			// Too short for this index (see BPlusTree::_IsValidKeyLength()):
+			// not indexed, like a value of a type that has no index. The
+			// write itself must not fail for it.
+			status = B_OK;
+		}
 	}
 
 	RETURN_ERROR(status);
