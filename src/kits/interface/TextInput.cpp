@@ -147,7 +147,8 @@ _BTextInput_::MakeFocus(bool state)
     if (Window() != NULL) {
         if (BTextControl* parent = dynamic_cast<BTextControl*>(Parent())) {
             BRect frame = Frame();
-            frame.InsetBy(-1.0, -1.0);
+            float margin = text_control_frame_margin();
+            frame.InsetBy(-margin, -margin);
             parent->Invalidate(frame);
         }
     }
