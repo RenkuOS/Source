@@ -251,6 +251,18 @@ DataTranslationsWindow::_UpdateIconViewSize()
 }
 
 
+/*!	Makes the layout's maximum its minimum, so that the window keeps that
+	size also when a change of the scale resizes it by the ratio: text
+	doesn't scale exactly, and the window would be a little larger or
+	smaller than one opened at the new scale.
+*/
+void
+DataTranslationsWindow::_UpdateMaxSize()
+{
+	GetLayout()->SetExplicitMaxSize(GetLayout()->MinSize());
+}
+
+
 /*!	Makes the list as wide as its widest name, in the current font.
 */
 void
@@ -272,7 +284,7 @@ DataTranslationsWindow::_UpdateListWidth()
 
 /*!	Gives the config or info view a minimum that holds what it shows, and
 	that makes the window about 597 x 368 at the default 12 point font. Both
-	follow the font size.
+	follow the font size, and the window's size follows them.
 */
 void
 DataTranslationsWindow::_UpdateConfigViewMinSize()
@@ -289,6 +301,7 @@ DataTranslationsWindow::_UpdateConfigViewMinSize()
 	size.height = std::max(size.height, ceilf(fontSize * kConfigViewHeight));
 
 	fConfigView->SetExplicitMinSize(size);
+	_UpdateMaxSize();
 }
 
 
