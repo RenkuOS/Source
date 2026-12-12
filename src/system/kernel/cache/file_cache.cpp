@@ -814,6 +814,11 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 		if (lastOffset > startOffset) {
 			// don't return the error, but treat this as a partial read/write
 			*_size = lastOffset - startOffset;
+
+			// unless cache_io() can retry the rest: a fault on the buffer
+			// may have failed only because it could not wait for a page
+			if (error == B_BUSY || error == B_BAD_ADDRESS)
+				return error;
 			return B_OK;
 		}
 
@@ -1005,17 +1010,18 @@ static status_t
 cache_io(void* ref, void* cookie, off_t offset, addr_t buffer,
 	size_t* _size, bool doWrite)
 {
-	size_t originalSize = *_size;
+	const size_t originalSize = *_size;
 
 	thread_get_current_thread()->page_fault_waits_allowed--;
 	status_t status = do_cache_io(ref, cookie, offset, buffer, _size, doWrite);
 	thread_get_current_thread()->page_fault_waits_allowed++;
 
-	if (status == B_BUSY) {
-		// This likely means that fault handler would've needed to wait for a page,
-		// but we can't allow that here because it could be one of our pages that
-		// it would've waited on, which would cause a deadlock.
-		// Call memset so that all pages are faulted in, and retry.
+	if (status == B_BUSY || status == B_BAD_ADDRESS) {
+		// This likely (B_BUSY) means, or could (B_BAD_ADDRESS) mean, that the
+		// fault handler would've needed to wait for a page, but we can't allow
+		// that here because it could be one of our pages that it would've
+		// waited on, which would cause a deadlock. So, we temporarily lock
+		// the memory before retrying.
 		off_t retryOffset = offset;
 		addr_t retryBuffer = buffer;
 		size_t retrySize = originalSize;
@@ -1023,19 +1029,38 @@ cache_io(void* ref, void* cookie, off_t offset, addr_t buffer,
 			retryOffset += *_size;
 			retryBuffer += *_size;
 			retrySize -= *_size;
-		}
-		if (IS_USER_ADDRESS(buffer)) {
-			status = user_memset((void*)retryBuffer, 0, retrySize);
 		} else {
-			memset((void*)retryBuffer, 0, retrySize);
-			status = B_OK;
+			*_size = 0;
 		}
+
+		const uint32 lockFlags = doWrite ? 0 : B_READ_DEVICE;
+		const size_t lockSize = retrySize;
+		status = lock_memory((void*)retryBuffer, lockSize, lockFlags);
+		if (status != B_OK && status != B_NO_MEMORY) {
+			// The buffer cannot be used (e.g. it is read-only, and we are
+			// reading). Report that like any other bad buffer.
+			status = B_BAD_ADDRESS;
+		}
+
 		if (status == B_OK) {
 			thread_get_current_thread()->page_fault_waits_allowed--;
 			status = do_cache_io(ref, cookie, retryOffset, retryBuffer, &retrySize, doWrite);
-			*_size += retrySize;
 			thread_get_current_thread()->page_fault_waits_allowed++;
+
+			unlock_memory((void*)retryBuffer, lockSize, lockFlags);
 		}
+
+		if (status != B_OK) {
+			if (retrySize < lockSize) {
+				// do_cache_io() got part of the way
+				*_size += retrySize;
+			}
+			if (*_size != 0)
+				return B_OK;
+			return status;
+		}
+
+		*_size += retrySize;
 	}
 
 	return status;
