@@ -2059,6 +2059,11 @@ MainWin::_FontsUpdated(BMessage* message)
 	if (!fNoInterface && !fIsFullscreen)
 		videoHeight -= fMenuBarHeight + fControlsHeight;
 
+	// a window at its minimum width stays at it, as a new one opens so
+	int oldMinWidth;
+	int oldMinHeight;
+	_GetMinimumWindowSize(oldMinWidth, oldMinHeight);
+
 	fControls->FontsUpdated();
 	fMenuBar->ResizeToPreferred();
 	fMenuBarWidth = (int)fMenuBar->Frame().Width() + 1;
@@ -2076,7 +2081,8 @@ MainWin::_FontsUpdated(BMessage* message)
 		int height;
 		_GetMinimumWindowSize(width, height);
 		_SetWindowSizeLimits();
-		width = max_c(width, (int)roundf(oldWidth * ratio));
+		if (oldWidth > oldMinWidth)
+			width = max_c(width, (int)roundf(oldWidth * ratio));
 		height += (int)roundf(videoHeight * ratio);
 		ResizeTo(width - 1, height - 1);
 	}
