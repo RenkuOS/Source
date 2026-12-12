@@ -192,7 +192,10 @@ init_cstates()
 					", C%" B_PRId32, i);
 		}
 
-		sCStates[sCStateCount].fCode = sCStateCount * 0x10;
+		// The MWAIT hint names the C-state itself (bits 7:4 = state - 1),
+		// not its position in this list, which differs once a state is
+		// missing.
+		sCStates[sCStateCount].fCode = (i - 1) << 4;
 		sCStates[sCStateCount].fSubStatesCount = subStates;
 		sCStateCount++;
 	}
