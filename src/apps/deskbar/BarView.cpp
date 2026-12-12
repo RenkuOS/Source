@@ -455,6 +455,20 @@ TBarView::UpdateTabHeight()
 			BRect tabRect;
 			if (settings.FindRect("tab frame", &tabRect) == B_OK)
 				fTabHeight = tabRect.Height();
+
+			// The tab's last row lies on the border, and the decorator
+			// scales the tab and border together: the menu covers the tab's
+			// rows at 100%, the overlap included, scaled.
+			float border;
+			const float scale = ui_scale();
+			if (scale > 1.0f && fTabHeight > 0
+				&& settings.FindFloat("border width", &border) == B_OK) {
+				const float border100 = ceilf(border / scale - 0.01f);
+				const float height100 = roundf((fTabHeight + border) / scale)
+					- border100;
+				fTabHeight = std::max(fTabHeight,
+					roundf((height100 + 1) * scale) - 1);
+			}
 		}
 		delete tmpWindow;
 	}

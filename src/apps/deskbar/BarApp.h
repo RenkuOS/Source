@@ -193,6 +193,9 @@ private:
 			BFile*					fClockSettingsFile;
 			desk_settings			fSettings;
 			desk_settings			fDefaultSettings;
+			float					fBaseWidth;
+			float					fBaseMinimumWidth;
+			float					fScaledWidth;
 			clock_settings			fClockSettings;
 			PreferencesWindow*		fPreferencesWindow;
 
