@@ -15,6 +15,7 @@
 #include "HIDWriter.h"
 #include "InputReadyLine.h"
 #include "ProtocolHandler.h"
+#include "TouchpadProtocolHandler.h"
 
 #include <usb/USB_hid.h>
 
@@ -155,7 +156,12 @@ HIDDevice::HIDDevice(uint16 descriptorAddress, i2c_device_interface* i2c,
 				uint32 value = deviceMode->Data();
 				TRACE_ALWAYS("Current device mode:%d\n", value);
 				report->DoneProcessing();
-				deviceMode->SetData(0);
+				// A Precision Touchpad is used as such; anything else as a
+				// mouse.
+				uint32 mode = TouchpadProtocolHandler::HasPrecisionTouchpad(
+					fParser) ? 3 : 0;
+				TRACE_ALWAYS("Setting device mode %" B_PRIu32 "\n", mode);
+				deviceMode->SetData(mode);
 				result = report->SendReport();
 
 				if (result != B_OK)

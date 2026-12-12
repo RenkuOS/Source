@@ -248,28 +248,30 @@ MovementMaker::_GetRawMovement(uint32 posX, uint32 posY)
 	fPreviousX = posX;
 	fPreviousY = posY;
 
-	// compute current delta and reset accumulated delta if
-	// abs() is greater than 1
+	// compute current delta; what is left of it after the whole steps stays
+	// in the accumulated delta for the next event, so that a pad reporting
+	// often, with small steps each time, does not lose part of the movement
 	xDelta = fDeltaSumX / translation;
 	yDelta = fDeltaSumY / translation;
-	if (xDelta > 1.0) {
-		fDeltaSumX = 0.0;
+	if (xDelta > 1.0)
 		xDelta = 1.0 + (xDelta - 1.0) * acceleration;
-	} else if (xDelta < -1.0) {
-		fDeltaSumX = 0.0;
+	else if (xDelta < -1.0)
 		xDelta = -1.0 + (xDelta + 1.0) * acceleration;
-	}
 
-	if (yDelta > 1.0) {
-		fDeltaSumY = 0.0;
+	if (yDelta > 1.0)
 		yDelta = 1.0 + (yDelta - 1.0) * acceleration;
-	} else if (yDelta < -1.0) {
-		fDeltaSumY = 0.0;
+	else if (yDelta < -1.0)
 		yDelta = -1.0 + (yDelta + 1.0) * acceleration;
-	}
 
-	xDelta = make_small(xDelta);
-	yDelta = make_small(yDelta);
+	float stepX = make_small(xDelta);
+	float stepY = make_small(yDelta);
+	if (stepX != 0)
+		fDeltaSumX = (xDelta - stepX) * translation;
+	if (stepY != 0)
+		fDeltaSumY = (yDelta - stepY) * translation;
+
+	xDelta = stepX;
+	yDelta = stepY;
 }
 
 

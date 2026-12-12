@@ -31,4 +31,5 @@ KernelAddon i2c_hid :
 	MouseProtocolHandler.cpp
 	MouseReportDecoder.cpp
 	TabletProtocolHandler.cpp
+	TouchpadProtocolHandler.cpp
 ;
