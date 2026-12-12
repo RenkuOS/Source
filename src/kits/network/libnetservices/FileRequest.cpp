@@ -7,7 +7,6 @@
  */
 
 
-#include <assert.h>
 #include <stdlib.h>
 
 #include <Directory.h>
@@ -117,12 +116,19 @@ BFileRequest::_ProtocolLoop()
 	node_ref ref;
 	status_t error = node.GetNodeRef(&ref);
 
-	// Stop here, and don't hit the assert below, if the file doesn't exist.
+	// Stop here if the file doesn't exist.
 	if (error != B_OK)
 		return error;
 
-	assert(node.IsDirectory());
+	// Only files and directories are served: reading a device or FIFO
+	// may never end (file:///dev/zero), and it has nothing to list.
+	if (!node.IsDirectory())
+		return B_NOT_SUPPORTED;
+
 	BDirectory directory(&ref);
+	error = directory.InitCheck();
+	if (error != B_OK)
+		return error;
 
 	fResult.SetContentType("application/x-ftp-directory; charset=utf-8");
 		// This tells WebKit to use its FTP directory rendering code.
@@ -146,7 +152,15 @@ BFileRequest::_ProtocolLoop()
 
 		char name[B_FILE_NAME_LENGTH];
 		BEntry entry;
-		while (!fQuit && directory.GetNextEntry(&entry) != B_ENTRY_NOT_FOUND) {
+		while (!fQuit) {
+			// Stop at the end of the directory; report a read error rather
+			// than pass a shortened listing off as complete.
+			error = directory.GetNextEntry(&entry);
+			if (error == B_ENTRY_NOT_FOUND)
+				break;
+			if (error != B_OK)
+				return error;
+
 			// We read directories using the EPLF (Easily Parsed List Format)
 			// This happens to be one of the formats that WebKit can understand,
 			// and it is not too hard to parse or generate.
