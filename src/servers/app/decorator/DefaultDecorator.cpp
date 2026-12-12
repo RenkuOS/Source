@@ -577,42 +577,45 @@ DefaultDecorator::_DrawTab(Decorator::Tab* tab, BRect invalid)
 	ComponentColors colors;
 	_GetComponentColors(COMPONENT_TAB, colors, tab);
 
+	// the lines are a pixel wide at 100%, scaled
+	const float line = std::max(1.0f, roundf(gUIScale));
+	const bool leftTitled = tab->look == kLeftTitledWindowLook;
+
 	// outer frame
-	fDrawingEngine->StrokeLine(tabRect.LeftTop(), tabRect.LeftBottom(),
+	fDrawingEngine->FillRect(BRect(tabRect.left, tabRect.top,
+		tabRect.left + line - 1, tabRect.bottom),
 		colors[COLOR_TAB_FRAME_LIGHT]);
-	fDrawingEngine->StrokeLine(tabRect.LeftTop(), tabRect.RightTop(),
-		colors[COLOR_TAB_FRAME_LIGHT]);
-	if (tab->look != kLeftTitledWindowLook) {
-		fDrawingEngine->StrokeLine(tabRect.RightTop(), tabRect.RightBottom(),
-			colors[COLOR_TAB_FRAME_DARK]);
+	fDrawingEngine->FillRect(BRect(tabRect.left, tabRect.top, tabRect.right,
+		tabRect.top + line - 1), colors[COLOR_TAB_FRAME_LIGHT]);
+	if (!leftTitled) {
+		fDrawingEngine->FillRect(BRect(tabRect.right - line + 1, tabRect.top,
+			tabRect.right, tabRect.bottom), colors[COLOR_TAB_FRAME_DARK]);
 	} else {
-		fDrawingEngine->StrokeLine(tabRect.LeftBottom(),
-			tabRect.RightBottom(), colors[COLOR_TAB_FRAME_DARK]);
+		fDrawingEngine->FillRect(BRect(tabRect.left,
+			tabRect.bottom - line + 1, tabRect.right, tabRect.bottom),
+			colors[COLOR_TAB_FRAME_DARK]);
 	}
 
 	float tabBotton = tabRect.bottom;
 	if (fTopTab != tab)
-		tabBotton -= 1;
+		tabBotton -= line;
 
 	// bevel
-	fDrawingEngine->StrokeLine(BPoint(tabRect.left + 1, tabRect.top + 1),
-		BPoint(tabRect.left + 1,
-			tabBotton - (tab->look == kLeftTitledWindowLook ? 1 : 0)),
+	fDrawingEngine->FillRect(BRect(tabRect.left + line, tabRect.top + line,
+		tabRect.left + 2 * line - 1, tabBotton - (leftTitled ? line : 0)),
 		colors[COLOR_TAB_BEVEL]);
-	fDrawingEngine->StrokeLine(BPoint(tabRect.left + 1, tabRect.top + 1),
-		BPoint(tabRect.right - (tab->look == kLeftTitledWindowLook ? 0 : 1),
-			tabRect.top + 1),
+	fDrawingEngine->FillRect(BRect(tabRect.left + line, tabRect.top + line,
+		tabRect.right - (leftTitled ? 0 : line), tabRect.top + 2 * line - 1),
 		colors[COLOR_TAB_BEVEL]);
 
-	if (tab->look != kLeftTitledWindowLook) {
-		fDrawingEngine->StrokeLine(BPoint(tabRect.right - 1, tabRect.top + 2),
-			BPoint(tabRect.right - 1, tabBotton),
+	if (!leftTitled) {
+		fDrawingEngine->FillRect(BRect(tabRect.right - 2 * line + 1,
+			tabRect.top + 2 * line, tabRect.right - line, tabBotton),
 			colors[COLOR_TAB_SHADOW]);
 	} else {
-		fDrawingEngine->StrokeLine(
-			BPoint(tabRect.left + 2, tabRect.bottom - 1),
-			BPoint(tabRect.right, tabRect.bottom - 1),
-			colors[COLOR_TAB_SHADOW]);
+		fDrawingEngine->FillRect(BRect(tabRect.left + 2 * line,
+			tabRect.bottom - 2 * line + 1, tabRect.right,
+			tabRect.bottom - line), colors[COLOR_TAB_SHADOW]);
 	}
 
 	// fill
@@ -621,14 +624,16 @@ DefaultDecorator::_DrawTab(Decorator::Tab* tab, BRect invalid)
 	gradient.AddColor(colors[COLOR_TAB_LIGHT], 0);
 	gradient.AddColor(colors[COLOR_TAB], 255);
 
-	if (tab->look != kLeftTitledWindowLook) {
+	if (!leftTitled) {
 		gradient.SetEnd(tabRect.LeftBottom());
-		fDrawingEngine->FillRect(BRect(tabRect.left + 2, tabRect.top + 2,
-			tabRect.right - 2, tabBotton), gradient);
+		fDrawingEngine->FillRect(BRect(tabRect.left + 2 * line,
+			tabRect.top + 2 * line, tabRect.right - 2 * line, tabBotton),
+			gradient);
 	} else {
 		gradient.SetEnd(tabRect.RightTop());
-		fDrawingEngine->FillRect(BRect(tabRect.left + 2, tabRect.top + 2,
-			tabRect.right, tabRect.bottom - 2), gradient);
+		fDrawingEngine->FillRect(BRect(tabRect.left + 2 * line,
+			tabRect.top + 2 * line, tabRect.right,
+			tabRect.bottom - 2 * line), gradient);
 	}
 
 	// The compositor cuts off the corners, the border follows them.
