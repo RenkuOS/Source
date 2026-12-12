@@ -1,6 +1,7 @@
 /*
  * Copyright 2011, Jérôme Duval, korli@users.berlios.de.
  * Copyright 2014 Haiku, Inc. All rights reserved.
+ * Copyright 2026 Janos Szenfner.
  *
  * Distributed under the terms of the MIT License.
  *
@@ -60,10 +61,10 @@ private:
 
 			int64				fOffset;
 			cluster_t			fCluster;
-			uint32				fClusterCount;
 			Inode* 				fInode;
 			CachedBlock			fBlock;
 			struct exfat_entry*	fCurrent;
+			uint32				fClusterChainCount;
 };
 
 

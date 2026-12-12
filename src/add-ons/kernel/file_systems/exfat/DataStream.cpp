@@ -1,5 +1,6 @@
 /*
  * Copyright 2011, Haiku Inc. All rights reserved.
+ * Copyright 2026 R5OS Contributors.
  * This file may be used under the terms of the MIT License.
  *
  * Authors:
@@ -10,6 +11,7 @@
 #include "DataStream.h"
 
 #include "Volume.h"
+#include "exfat_update.h"
 
 
 //#define TRACE_EXFAT
@@ -39,45 +41,85 @@ DataStream::~DataStream()
 
 
 status_t
-DataStream::FindBlock(off_t pos, off_t& physical, off_t *_length)
+DataStream::FindBlock(off_t pos, off_t& physical, off_t *_length, off_t maxRun)
 {
-	if (pos < 0 || pos >= fSize) {
-		TRACE("FindBlock: offset outside file\n");
+	if (pos < 0)
+		return B_BAD_VALUE;
+	if (pos >= fSize) {
+		TRACE("FindBlock: offset larger than size\n");
 		return B_ENTRY_NOT_FOUND;
 	}
-	uint64 clusterIndex = (uint64)pos / kClusterSize;
-	if (clusterIndex >= fVolume->SuperBlock().ClusterCount())
-		return B_BAD_DATA;
-	uint32 offset = (uint64)pos % kClusterSize;
-
 	cluster_t cluster = fInode->StartCluster();
-	for (uint64 i = 0; i < clusterIndex; i++) {
-		cluster = fInode->NextCluster(cluster);
-		if (cluster == EXFAT_CLUSTER_END)
-			return B_BAD_DATA;
-	}
-	fsblock_t block;
-	if (fVolume->ClusterToBlock(cluster, block) != B_OK)
-		return B_BAD_DATA;
-	physical = block * kBlockSize + offset;
-
-	// find out how many of the following clusters are contiguous
-	uint32 count = 1;
-	for (; count < 64; count++) {
-		cluster_t next = fInode->NextCluster(cluster);
-		fsblock_t nextBlock;
-		if (next != cluster + 1
-			|| fVolume->ClusterToBlock(next, nextBlock) != B_OK) {
-			break;
+	exfat_disk* disk = fVolume->Disk();
+	uint32 heap = disk->cluster_count + 1;
+	if (cluster < 2 || cluster > heap) {
+		static int32 sMapReport = 0;
+		if (atomic_add(&sMapReport, 1) == 0) {
+			dprintf("exfat: map ino %" B_PRIdINO " pos %" B_PRIdOFF
+				" cluster %" B_PRIu32 " heap %" B_PRIu32 "\n",
+				fInode->ID(), pos, cluster, heap);
 		}
-		cluster = next;
+		return B_BAD_DATA;
 	}
-	if (_length != NULL) {
-		*_length = min_c((off_t)count * kClusterSize - offset,
-			fSize - pos);
+	uint64 clusterIndex = (uint64)pos / kClusterSize;
+	uint64 within = (uint64)pos % kClusterSize;
+	// a file cannot have more clusters than the volume; this also bounds
+	// the walk through a FAT chain with a cycle
+	if (clusterIndex >= disk->cluster_count)
+		return B_BAD_DATA;
+	if (fInode->IsContiguous()) {
+		uint64 next = (uint64)cluster + clusterIndex;
+		if (next < 2 || next > heap)
+			return B_BAD_DATA;
+		cluster = (cluster_t)next;
+	} else {
+		uint64 from = 0;
+		cluster_t recalled = 0;
+		if (fInode->RecallChain(clusterIndex, recalled, from))
+			cluster = recalled;
+		for (uint64 step = from; step < clusterIndex; step++) {
+			cluster_t next = fInode->NextCluster(cluster);
+			if (next < 2 || next > heap)
+				return B_BAD_DATA;
+			cluster = next;
+		}
+		fInode->RememberChain(clusterIndex, cluster);
 	}
-	TRACE("inode %" B_PRIdINO ": cluster %" B_PRIu64 ", pos %" B_PRIdOFF ", %"
-		B_PRIdOFF "\n", fInode->ID(), clusterIndex, pos, physical);
+	uint32 blocksPerCluster = kClusterSize / kBlockSize;
+	uint64 block = disk->data_block
+		+ (uint64)(cluster - 2) * blocksPerCluster + within / kBlockSize;
+	physical = (off_t)(block * kBlockSize + within % kBlockSize);
+	// The disk reads and writes whole sectors. The run stays inside the
+	// clusters that hold the file, including the bytes past the file's
+	// length in its last cluster. A FAT chain stops at the requested
+	// length (at most 1 MiB) instead of walking the rest of the file.
+	uint64 lastIndex = (uint64)(fSize - 1) / kClusterSize;
+	off_t clusterRest = (off_t)(kClusterSize - within);
+	off_t limit = maxRun;
+	if (limit <= 0 || limit > (off_t)(1024 * 1024))
+		limit = (off_t)(1024 * 1024);
+	if (limit < clusterRest)
+		limit = clusterRest;
+	off_t run = (off_t)((lastIndex - clusterIndex + 1) * kClusterSize
+		- within);
+	if (run > limit)
+		run = limit;
+	if (!fInode->IsContiguous()) {
+		run = clusterRest;
+		cluster_t current = cluster;
+		for (uint64 covered = clusterIndex; run < limit && covered < lastIndex;
+				covered++) {
+			cluster_t next = fInode->NextCluster(current);
+			if (next != (cluster_t)(current + 1) || next < 2 || next > heap)
+				break;
+			current = next;
+			run += (off_t)kClusterSize;
+		}
+	}
+	if (_length != NULL)
+		*_length = run;
+	TRACE("inode %" B_PRIdINO ": pos %" B_PRIdOFF ", %" B_PRIdOFF "\n",
+		fInode->ID(), pos, physical);
 	return B_OK;
 }
 

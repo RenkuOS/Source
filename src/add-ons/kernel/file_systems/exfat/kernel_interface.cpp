@@ -2,6 +2,7 @@
  * Copyright 2008-2010, Axel Dörfler, axeld@pinc-software.de.
  * Copyright 2011, Jérôme Duval, korli@users.berlios.de.
  * Copyright 2014 Haiku, Inc. All rights reserved.
+ * Copyright 2026 R5OS Contributors.
  *
  * Distributed under the terms of the MIT License.
  *
@@ -30,6 +31,35 @@
 
 
 #define EXFAT_IO_SIZE	65536
+
+
+status_t	exfat_lookup_id(Volume* volume, Inode* directory, const char* name,
+				ino_t* id);
+status_t	exfat_create_file(fs_volume* volume, fs_vnode* directory,
+				const char* name, int openMode, int perms, void** cookie,
+				ino_t* newID);
+status_t	exfat_create_dir(fs_volume* volume, fs_vnode* directory,
+				const char* name, int perms);
+status_t	exfat_unlink(fs_volume* volume, fs_vnode* directory, const char* name);
+status_t	exfat_remove_dir(fs_volume* volume, fs_vnode* directory,
+				const char* name);
+status_t	exfat_remove_vnode(fs_volume* volume, fs_vnode* vnode, bool reenter);
+status_t	exfat_rename_vnode(fs_volume* volume, fs_vnode* fromDir,
+				const char* fromName, fs_vnode* toDir, const char* toName);
+status_t	exfat_write_stat(fs_volume* volume, fs_vnode* vnode,
+				const struct stat* stat, uint32 mask);
+status_t	exfat_write(fs_volume* volume, fs_vnode* vnode, void* cookie,
+				off_t pos, const void* buffer, size_t* length);
+status_t	exfat_write_pages(fs_volume* volume, fs_vnode* vnode, void* cookie,
+				off_t pos, const iovec* vecs, size_t count, size_t* numBytes);
+status_t	exfat_device_transfer(Volume* volume, Inode* inode, off_t pos,
+				const iovec* vecs, size_t count, size_t* numBytes, bool write);
+status_t	exfat_commit(fs_volume* volume, fs_vnode* vnode);
+status_t	exfat_fsync(fs_volume* volume, fs_vnode* vnode, bool dataOnly);
+status_t	exfat_sync_volume(fs_volume* volume);
+status_t	exfat_set_file_size(Inode* inode, off_t size);
+void		exfat_zero_past_valid(Inode* inode, off_t pos, const iovec* vecs,
+				size_t count, size_t bytes);
 
 
 struct identify_cookie {
@@ -82,22 +112,21 @@ exfat_identify_partition(int fd, partition_data* partition, void** _cookie)
 		// zero out volume name
 
 	uint32 rootDirCluster = superBlock.RootDirCluster();
-	uint32 blockSize = 1 << superBlock.BlockShift();
+	uint32 blockSize = 1u << superBlock.BlockShift();
 	uint32 clusterSize = blockSize << superBlock.BlocksPerClusterShift();
 	uint64 rootDirectoryOffset = EXFAT_SUPER_BLOCK_OFFSET
 		+ (uint64)superBlock.FirstDataBlock() * blockSize
 		+ (uint64)(rootDirCluster - 2) * clusterSize;
 	struct exfat_entry entry;
 	size_t entrySize = sizeof(struct exfat_entry);
-	// only look at the first cluster of the root directory
-	uint32 entryCount = clusterSize / entrySize;
-	for (uint32 i = 0; i < entryCount
+	uint32 maxEntries = clusterSize / entrySize;
+	if (maxEntries > 4096)
+		maxEntries = 4096;
+	for (uint32 i = 0; i < maxEntries
 			&& read_pos(fd, rootDirectoryOffset + (uint64)i * entrySize,
 				&entry, entrySize) == (ssize_t)entrySize; i++) {
-		if (entry.type == 0) {
-			// end of directory
+		if (entry.type == 0)
 			break;
-		}
 		if (entry.type == EXFAT_ENTRY_TYPE_NOT_IN_USE
 			|| entry.type == EXFAT_ENTRY_TYPE_LABEL) {
 			if (get_volume_name(&entry, cookie->name, sizeof(cookie->name))
@@ -198,7 +227,11 @@ exfat_read_fs_info(fs_volume* _volume, struct fs_info* info)
 	info->io_size = EXFAT_IO_SIZE;
 	info->block_size = volume->BlockSize();
 	info->total_blocks = volume->SuperBlock().NumBlocks();
-	info->free_blocks = 0; //volume->NumFreeBlocks();
+	{
+		MutexLocker allocation(volume->AllocLock());
+		info->free_blocks = (uint64)volume->Disk()->free_clusters
+			<< volume->SuperBlock().BlocksPerClusterShift();
+	}
 
 	// Volume name
 	strlcpy(info->volume_name, volume->Name(), sizeof(info->volume_name));
@@ -243,20 +276,21 @@ exfat_get_vnode(fs_volume* _volume, ino_t id, fs_vnode* _node, int* _type,
 static status_t
 exfat_put_vnode(fs_volume* _volume, fs_vnode* _node, bool reenter)
 {
-	delete (Inode*)_node->private_node;
+	Inode* inode = (Inode*)_node->private_node;
+	delete inode;
 	return B_OK;
 }
 
 
 static bool
-exfat_can_page(fs_volume* _volume, fs_vnode* _node, void* _cookie)
+exfat_can_page(fs_volume* _volume, fs_vnode* _node, void*)
 {
 	return true;
 }
 
 
 static status_t
-exfat_read_pages(fs_volume* _volume, fs_vnode* _node, void* _cookie,
+exfat_read_pages(fs_volume* _volume, fs_vnode* _node, void*,
 	off_t pos, const iovec* vecs, size_t count, size_t* _numBytes)
 {
 	Volume* volume = (Volume*)_volume->private_volume;
@@ -265,42 +299,22 @@ exfat_read_pages(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 	if (inode->FileCache() == NULL)
 		return B_BAD_VALUE;
 
-	rw_lock_read_lock(inode->Lock());
-
-	uint32 vecIndex = 0;
-	size_t vecOffset = 0;
-	size_t bytesLeft = *_numBytes;
-	status_t status;
-
-	while (true) {
-		file_io_vec fileVecs[8];
-		size_t fileVecCount = 8;
-
-		status = file_map_translate(inode->Map(), pos, bytesLeft, fileVecs,
-			&fileVecCount, 0);
-		if (status != B_OK && status != B_BUFFER_OVERFLOW)
-			break;
-
-		bool bufferOverflow = status == B_BUFFER_OVERFLOW;
-
-		size_t bytes = bytesLeft;
-		status = read_file_io_vec_pages(volume->Device(), fileVecs,
-			fileVecCount, vecs, count, &vecIndex, &vecOffset, &bytes);
-		if (status != B_OK || !bufferOverflow)
-			break;
-
-		pos += bytes;
-		bytesLeft -= bytes;
+	off_t start = pos;
+	size_t bytes = *_numBytes;
+	inode->ReadLock();
+	status_t status = exfat_device_transfer(volume, inode, pos, vecs, count,
+		&bytes, false);
+	if (status == B_OK) {
+		*_numBytes = bytes;
+		exfat_zero_past_valid(inode, start, vecs, count, bytes);
 	}
-
-	rw_lock_read_unlock(inode->Lock());
-
+	inode->ReadUnlock();
 	return status;
 }
 
 
 static status_t
-exfat_io(fs_volume* _volume, fs_vnode* _node, void* _cookie,
+exfat_io(fs_volume* _volume, fs_vnode* _node, void*,
 	io_request* request)
 {
 	Volume* volume = (Volume*)_volume->private_volume;
@@ -341,9 +355,18 @@ exfat_get_file_map(fs_volume* _volume, fs_vnode* _node, off_t offset,
 	while (true) {
 		off_t blockOffset;
 		off_t blockLength;
-		status_t status = inode->FindBlock(offset, blockOffset, &blockLength);
+		status_t status = inode->FindBlock(offset, blockOffset, &blockLength,
+			(off_t)size);
 		if (status != B_OK)
 			return status;
+		if (blockLength > (off_t)size) {
+			off_t need = (off_t)size;
+			uint32 bsize = inode->GetVolume()->BlockSize();
+			if (bsize > 1 && (need % (off_t)bsize) != 0)
+				need += (off_t)bsize - (need % (off_t)bsize);
+			if (blockLength > need)
+				blockLength = need;
+		}
 
 		if (index > 0 && (vecs[index - 1].offset
 				== blockOffset - vecs[index - 1].length)) {
@@ -361,9 +384,12 @@ exfat_get_file_map(fs_volume* _volume, fs_vnode* _node, off_t offset,
 		}
 
 		offset += blockLength;
-		size -= blockLength;
+		if ((off_t)size <= blockLength)
+			size = 0;
+		else
+			size -= (size_t)blockLength;
 
-		if ((off_t)size <= vecs[index - 1].length || offset >= inode->Size()) {
+		if (size == 0 || offset >= inode->Size()) {
 			// We're done!
 			*_count = index;
 			TRACE("exfat_get_file_map for inode %" B_PRIdINO"\n", inode->ID());
@@ -392,17 +418,16 @@ exfat_lookup(fs_volume* _volume, fs_vnode* _directory, const char* name,
 	if (status < B_OK)
 		return status;
 
-	status = DirectoryIterator(directory).Lookup(name, strlen(name), _vnodeID);
+	directory->ReadLock();
+	status = exfat_lookup_id(volume, directory, name, _vnodeID);
+	directory->ReadUnlock();
 	if (status != B_OK) {
-		ERROR("exfat_lookup: name %s (%s)\n", name, strerror(status));
-		if (status == B_ENTRY_NOT_FOUND)
-			entry_cache_add_missing(volume->ID(), directory->ID(), name);
+		if (status != B_ENTRY_NOT_FOUND)
+			ERROR("exfat_lookup: name %s (%s)\n", name, strerror(status));
 		return status;
 	}
 
 	TRACE("exfat_lookup: ID %" B_PRIdINO "\n", *_vnodeID);
-	entry_cache_add(volume->ID(), directory->ID(), name, *_vnodeID);
-
 	return get_vnode(volume->FSVolume(), *_vnodeID, NULL);
 }
 
@@ -423,6 +448,7 @@ exfat_read_stat(fs_volume* _volume, fs_vnode* _node, struct stat* stat)
 {
 	Inode* inode = (Inode*)_node->private_node;
 
+	inode->ReadLock();
 	stat->st_dev = inode->GetVolume()->ID();
 	stat->st_ino = inode->ID();
 	stat->st_nlink = 1;
@@ -440,6 +466,7 @@ exfat_read_stat(fs_volume* _volume, fs_vnode* _node, struct stat* stat)
 
 	stat->st_size = inode->Size();
 	stat->st_blocks = (inode->Size() + DEV_BSIZE - 1) / DEV_BSIZE;
+	inode->ReadUnlock();
 
 	return B_OK;
 }
@@ -469,6 +496,18 @@ exfat_open(fs_volume* /*_volume*/, fs_vnode* _node, int openMode,
 	cookie->open_mode = openMode & EXFAT_OPEN_MODE_USER_MASK;
 	cookie->last_size = inode->Size();
 	cookie->last_notification = system_time();
+
+	if ((openMode & O_TRUNC) != 0 && inode->IsFile() && inode->Size() != 0) {
+		if ((openMode & O_ACCMODE) == O_RDONLY
+			|| (inode->Attributes() & EXFAT_ENTRY_ATTRIB_READ_ONLY) != 0)
+			return B_NOT_ALLOWED;
+		inode->WriteLock();
+		status = exfat_set_file_size(inode, 0);
+		inode->WriteUnlock();
+		if (status != B_OK)
+			return status;
+		cookie->last_size = 0;
+	}
 
 	if ((openMode & O_NOCACHE) != 0 && inode->FileCache() != NULL) {
 		// Disable the file cache, if requested?
@@ -502,7 +541,7 @@ exfat_read(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 static status_t
 exfat_close(fs_volume *_volume, fs_vnode *_node, void *_cookie)
 {
-	return B_OK;
+	return exfat_commit(_volume, _node);
 }
 
 
@@ -580,7 +619,9 @@ exfat_read_dir(fs_volume *_volume, fs_vnode *_node, void *_cookie,
 {
 	TRACE("exfat_read_dir\n");
 	DirectoryIterator* iterator = (DirectoryIterator*)_cookie;
+	Inode* directory = (Inode*)_node->private_node;
 	Volume* volume = (Volume*)_volume->private_volume;
+	directory->ReadLock();
 
 	uint32 maxCount = *_num;
 	uint32 count = 0;
@@ -594,14 +635,17 @@ exfat_read_dir(fs_volume *_volume, fs_vnode *_node, void *_cookie,
 			break;
 
 		if (status == B_BUFFER_OVERFLOW) {
-			// the remaining name buffer length was too small
-			if (count == 0)
+			if (count == 0) {
+				directory->ReadUnlock();
 				return B_BUFFER_OVERFLOW;
+			}
 			break;
 		}
 
-		if (status != B_OK)
+		if (status != B_OK) {
+			directory->ReadUnlock();
 			return status;
+		}
 
 		dirent->d_dev = volume->ID();
 		dirent->d_ino = id;
@@ -610,6 +654,7 @@ exfat_read_dir(fs_volume *_volume, fs_vnode *_node, void *_cookie,
 		count++;
 	}
 
+	directory->ReadUnlock();
 	*_num = count;
 	TRACE("exfat_read_dir end\n");
 	return B_OK;
@@ -644,7 +689,7 @@ fs_volume_ops gExfatVolumeOps = {
 	&exfat_unmount,
 	&exfat_read_fs_info,
 	NULL,	// write_fs_info()
-	NULL,	// fs_sync,
+	&exfat_sync_volume,
 	&exfat_get_vnode,
 };
 
@@ -654,12 +699,12 @@ fs_vnode_ops gExfatVnodeOps = {
 	&exfat_lookup,
 	NULL,
 	&exfat_put_vnode,
-	NULL,	// exfat_remove_vnode,
+	&exfat_remove_vnode,
 
 	/* VM file access */
 	&exfat_can_page,
 	&exfat_read_pages,
-	NULL,	// exfat_write_pages,
+	&exfat_write_pages,
 
 	NULL,	// io()
 	NULL,	// cancel_io()
@@ -670,31 +715,31 @@ fs_vnode_ops gExfatVnodeOps = {
 	NULL,
 	NULL,	// fs_select
 	NULL,	// fs_deselect
-	NULL,	// fs_fsync,
+	&exfat_fsync,
 
 	&exfat_read_link,
 	NULL,	// fs_create_symlink,
 
 	NULL,	// fs_link,
-	NULL,	// fs_unlink,
-	NULL,	// fs_rename,
+	&exfat_unlink,
+	&exfat_rename_vnode,
 
 	&exfat_access,
 	&exfat_read_stat,
-	NULL,	// fs_write_stat,
+	&exfat_write_stat,
 	NULL,	// fs_preallocate
 
 	/* file operations */
-	NULL,	// fs_create,
+	&exfat_create_file,
 	&exfat_open,
 	&exfat_close,
 	&exfat_free_cookie,
 	&exfat_read,
-	NULL,	//	fs_write,
+	&exfat_write,
 
 	/* directory operations */
-	NULL, 	// fs_create_dir,
-	NULL, 	// fs_remove_dir,
+	&exfat_create_dir,
+	&exfat_remove_dir,
 	&exfat_open_dir,
 	&exfat_close_dir,
 	&exfat_free_dir_cookie,
