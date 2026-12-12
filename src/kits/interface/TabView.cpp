@@ -275,32 +275,40 @@ BTab::DrawFocusMark(BView* owner, BRect frame)
 
 	owner->SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
 
+	// The line is the pixel offset in from the tab's edge at 100%: at the
+	// scale it covers the pixels that pixel covers scaled, rounded down at
+	// both ends as the look draws its frame lines.
 	float offset = IsSelected() ? 3 : 2;
-	switch (fTabView->TabSide()) {
-		case BTabView::kTopSide:
-			owner->StrokeLine(BPoint((frame.left + frame.right - width) / 2.0,
-					frame.bottom - offset),
-				BPoint((frame.left + frame.right + width) / 2.0,
-					frame.bottom - offset));
-			break;
-		case BTabView::kBottomSide:
-			owner->StrokeLine(BPoint((frame.left + frame.right - width) / 2.0,
-					frame.top + offset),
-				BPoint((frame.left + frame.right + width) / 2.0,
-					frame.top + offset));
-			break;
-		case BTabView::kLeftSide:
-			owner->StrokeLine(BPoint(frame.right - offset,
-					(frame.top + frame.bottom - width) / 2.0),
-				BPoint(frame.right - offset,
-					(frame.top + frame.bottom + width) / 2.0));
-			break;
-		case BTabView::kRightSide:
-			owner->StrokeLine(BPoint(frame.left + offset,
-					(frame.top + frame.bottom - width) / 2.0),
-				BPoint(frame.left + offset,
-					(frame.top + frame.bottom + width) / 2.0));
-			break;
+	const float scale = std::max(1.0f, ui_scale());
+	const float last = floorf((offset + 1) * scale + 0.001f) - 1;
+	offset = floorf(offset * scale + 0.001f);
+	for (; offset <= last; offset++) {
+		switch (fTabView->TabSide()) {
+			case BTabView::kTopSide:
+				owner->StrokeLine(BPoint((frame.left + frame.right - width)
+						/ 2.0, frame.bottom - offset),
+					BPoint((frame.left + frame.right + width) / 2.0,
+						frame.bottom - offset));
+				break;
+			case BTabView::kBottomSide:
+				owner->StrokeLine(BPoint((frame.left + frame.right - width)
+						/ 2.0, frame.top + offset),
+					BPoint((frame.left + frame.right + width) / 2.0,
+						frame.top + offset));
+				break;
+			case BTabView::kLeftSide:
+				owner->StrokeLine(BPoint(frame.right - offset,
+						(frame.top + frame.bottom - width) / 2.0),
+					BPoint(frame.right - offset,
+						(frame.top + frame.bottom + width) / 2.0));
+				break;
+			case BTabView::kRightSide:
+				owner->StrokeLine(BPoint(frame.left + offset,
+						(frame.top + frame.bottom - width) / 2.0),
+					BPoint(frame.left + offset,
+						(frame.top + frame.bottom + width) / 2.0));
+				break;
+		}
 	}
 }
 
