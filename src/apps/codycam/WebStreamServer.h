@@ -1,0 +1,67 @@
+/*
+ * Copyright 2026, Andrea Bernardi
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef WEB_STREAM_SERVER_H
+#define WEB_STREAM_SERVER_H
+
+
+#include <pthread.h>
+
+#include <OS.h>
+
+
+/*!	A small HTTP server that shows the camera in a web browser: "/" is a page
+	with the live picture, "/stream" the pictures as a multipart MJPEG stream,
+	and "/snapshot.jpg" the latest picture. The pictures are JPEG data handed
+	over by SetFrame(). All methods may be called from any thread.
+*/
+class WebStreamServer {
+public:
+								WebStreamServer();
+								~WebStreamServer();
+
+			status_t			Start(uint16 port);
+			void				Stop();
+			bool				IsRunning() const { return fSocket >= 0; }
+			uint16				Port() const { return fPort; }
+
+			int32				CountClients();
+				// the clients that wait for pictures
+
+			void				SetFrame(const void* data, size_t size);
+
+private:
+	static	status_t			_AcceptThread(void* self);
+	static	status_t			_ClientThread(void* data);
+			void				_Accept();
+			void				_Serve(int socket);
+			bool				_SendStream(int socket);
+			bool				_SendSnapshot(int socket);
+			bool				_WaitForFrame(uint32& sequence,
+									bigtime_t timeout);
+			bool				_SendFrame(int socket, const char* header);
+			void				_RemoveClient(int socket, bool clientThread);
+			void				_JoinFinishedClients();
+
+			int					fSocket;
+			uint16				fPort;
+			thread_id			fAcceptThread;
+			volatile bool		fQuitting;
+
+			pthread_mutex_t		fLock;
+			pthread_cond_t		fFrameCondition;
+			pthread_cond_t		fClientsCondition;
+			uint8*				fFrame;
+			size_t				fFrameSize;
+			uint32				fFrameSequence;
+			int					fClients[8];
+			int32				fClientCount;
+			thread_id			fFinishedThreads[16];
+				// client threads that ended and still have to be joined
+			int32				fFinishedCount;
+			int32				fStreamCount;
+};
+
+
+#endif	// WEB_STREAM_SERVER_H
