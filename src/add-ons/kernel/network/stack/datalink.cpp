@@ -415,7 +415,10 @@ datalink_send_routed_data(struct net_route* route, net_buffer* buffer)
 		return status;
 	}
 
-	if ((route->flags & RTF_GATEWAY) != 0) {
+	if ((route->flags & RTF_GATEWAY) != 0
+		&& (buffer->msg_flags & MSG_MCAST) == 0) {
+		// multicast datagrams go straight to the group on the link: the
+		// gateway's address would become the destination link address
 		TRACE("  gateway route\n");
 
 		// This route involves a gateway, we need to use the gateway address
@@ -454,7 +457,34 @@ datalink_send_data(net_protocol* protocol, net_domain* domain,
 
 	net_route* route = NULL;
 	status_t status;
-	if (protocol != NULL && protocol->socket != NULL
+
+	// The domain protocol decides on which interface multicast datagrams go
+	// out (IP_MULTICAST_IF): the routing table would send them through the
+	// default route instead.
+	net_interface_address* multicastAddress = NULL;
+	net_protocol* domainProtocol = protocol;
+	while (domainProtocol != NULL && domainProtocol->module != domain->module)
+		domainProtocol = domainProtocol->next;
+	if (domainProtocol != NULL
+		&& domain->module->get_multicast_interface_address != NULL) {
+		status = domain->module->get_multicast_interface_address(
+			domainProtocol, buffer->destination, &multicastAddress);
+		if (status != B_OK)
+			return status;
+	}
+
+	if (multicastAddress != NULL) {
+		status = get_device_route(domain, multicastAddress->interface->index,
+			&route);
+		if (status == B_OK) {
+			// the direct route has no address to send from
+			status = domain->address_module->update_to(buffer->source,
+				multicastAddress->local);
+			if (status != B_OK)
+				put_route(domain, route);
+		}
+		((InterfaceAddress*)multicastAddress)->ReleaseReference();
+	} else if (protocol != NULL && protocol->socket != NULL
 		&& protocol->socket->bound_to_device != 0) {
 		status = get_device_route(domain, protocol->socket->bound_to_device,
 			&route);

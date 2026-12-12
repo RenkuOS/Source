@@ -8,3 +8,4 @@ Application multicast :
 
 Application multicat : multicat.c : libnetwork.so ;
 Application multisend : multisend.c : libnetwork.so ;
+Application multicast_if_test : multicast_if_test.c : libnetwork.so ;
