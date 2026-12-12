@@ -1819,8 +1819,9 @@ arch_cpu_shutdown(bool rebootSystem)
 	// try to reset the system using the keyboard controller
 	out8(0xfe, 0x64);
 
-	// Give some time to the controller to do its job (0.5s)
-	snooze(500000);
+	// Give some time to the controller to do its job (0.5s). Busy-wait:
+	// interrupts are off, and this also runs in the kernel debugger.
+	spin(500000);
 
 	// if that didn't help, try it this way
 	x86_reboot();
