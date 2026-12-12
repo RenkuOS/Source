@@ -70,13 +70,26 @@ static const uint8 kMaxPortRearms = 3;
 static const bigtime_t kOverCurrentCoolDown = 100000;
 static const uint8 kMaxOverCurrentRepowers = 3;
 
+// A hub whose port status cannot be read on this many explore passes in a
+// row has stopped answering (the hub inside a VIA VL805 does after a device
+// on one of its ports is power cycled: every control transfer to it ends in
+// a transaction error). It is set up again through its parent's port, at
+// most kMaxHubResets times until it is disconnected or has answered again
+// on kHubAnswerPasses explore passes in a row (a hub soldered to the board
+// is never disconnected); Linux resets such a hub as well.
+static const uint8 kHubStatusFailures = 5;
+static const uint8 kMaxHubResets = 3;
+static const uint8 kHubAnswerPasses = 60;
+
 
 Hub::Hub(Object *parent, int8 hubAddress, uint8 hubPort,
 	usb_device_descriptor &desc, int8 deviceAddress, usb_speed speed,
 	bool isRootHub, void *controllerCookie)
 	:	Device(parent, hubAddress, hubPort, desc, deviceAddress, speed,
 			isRootHub, controllerCookie),
-		fInterruptPipe(NULL)
+		fInterruptPipe(NULL),
+		fStatusFailures(0),
+		fAnswerPasses(0)
 {
 	TRACE("creating hub\n");
 
@@ -89,6 +102,7 @@ Hub::Hub(Object *parent, int8 hubAddress, uint8 hubPort,
 		fRearmCount[i] = 0;
 		fOverCurrentRepowers[i] = 0;
 		fReenumerate[i] = false;
+		fHubResets[i] = 0;
 	}
 
 	if (!fInitOK) {
@@ -293,6 +307,53 @@ Hub::RequestReenumerate(uint8 index)
 }
 
 
+/*!	Called by a child hub that no longer answers: sets it up again through
+	its port, unless that did not help kMaxHubResets times already.
+*/
+void
+Hub::RequestHubReset(Hub* child)
+{
+	for (int32 i = 0; i < fHubDescriptor.num_ports; i++) {
+		if (fChildren[i] != child)
+			continue;
+
+		if (fHubResets[i] >= kMaxHubResets) {
+			TRACE_ERROR("port %" B_PRId32 ": the hub still does not answer "
+				"after %u resets, leaving it\n", i, kMaxHubResets);
+			return;
+		}
+
+		fHubResets[i]++;
+		TRACE_ALWAYS("port %" B_PRId32 ": the hub does not answer any more, "
+			"setting it up again (%u of %u)\n", i, fHubResets[i],
+			kMaxHubResets);
+		fReenumerate[i] = true;
+		return;
+	}
+}
+
+
+/*!	Called by a child hub that answered on kHubAnswerPasses explore passes
+	in a row: the resets it took before helped, so it gets all of them
+	again should it stop answering later.
+*/
+void
+Hub::HubAnswering(Hub* child)
+{
+	for (int32 i = 0; i < fHubDescriptor.num_ports; i++) {
+		if (fChildren[i] != child)
+			continue;
+
+		if (fHubResets[i] != 0) {
+			TRACE_ALWAYS("port %" B_PRId32 ": the hub answers again, "
+				"clearing its %u resets\n", i, fHubResets[i]);
+			fHubResets[i] = 0;
+		}
+		return;
+	}
+}
+
+
 status_t
 Hub::DisablePort(uint8 index)
 {
@@ -357,6 +418,7 @@ Hub::PowerCyclePort(uint8 index)
 void
 Hub::Explore(change_item **changeList)
 {
+	int32 failedReads = 0;
 	for (int32 i = 0; i < fHubDescriptor.num_ports; i++) {
 		if (kBoundedPortRetries && fIgnoredUntil[i] != 0) {
 			// Read the status even while ignoring the port. Skipping it
@@ -365,8 +427,10 @@ Hub::Explore(change_item **changeList)
 			// pulling the broken device out and plugging a good one in
 			// would do nothing until a reboot. Reading does not clear the
 			// change bits, so the normal handling below still sees them.
-			if (UpdatePortStatus(i) < B_OK)
+			if (UpdatePortStatus(i) < B_OK) {
+				failedReads++;
 				continue;
+			}
 
 			if ((fPortStatus[i].status & PORT_STATUS_CONNECTION) == 0) {
 				// Nothing is connected any more. That is the strongest
@@ -404,8 +468,10 @@ Hub::Explore(change_item **changeList)
 		}
 
 		status_t result = UpdatePortStatus(i);
-		if (result < B_OK)
+		if (result < B_OK) {
+			failedReads++;
 			continue;
+		}
 
 		if (fReenumerate[i]) {
 			// A driver asked for it through reset_port(): drop the device as
@@ -590,6 +656,7 @@ Hub::Explore(change_item **changeList)
 				fFailedAttempts[i] = 0;
 				fPowerCycleAttempts[i] = 0;
 				fRearmCount[i] = 0;
+				fHubResets[i] = 0;
 
 				// The hub cutting the power after an over-current disconnects
 				// the device too, and may report that here before the
@@ -670,6 +737,30 @@ Hub::Explore(change_item **changeList)
 		}
 
 	}
+
+	Object* parent = Parent();
+	Hub* parentHub = NULL;
+	if (parent != NULL && (parent->Type() & USB_OBJECT_HUB) != 0)
+		parentHub = (Hub*)parent;
+
+	if (fHubDescriptor.num_ports > 0
+		&& failedReads == fHubDescriptor.num_ports) {
+		if (++fStatusFailures >= kHubStatusFailures) {
+			fStatusFailures = 0;
+			if (parentHub != NULL)
+				parentHub->RequestHubReset(this);
+		}
+	} else
+		fStatusFailures = 0;
+
+	if (failedReads == 0) {
+		// Counted only up to the limit, so the parent hears it once.
+		if (fAnswerPasses < kHubAnswerPasses
+			&& ++fAnswerPasses == kHubAnswerPasses && parentHub != NULL) {
+			parentHub->HubAnswering(this);
+		}
+	} else
+		fAnswerPasses = 0;
 
 	// explore down the tree if we have hubs connected
 	for (int32 i = 0; i < fHubDescriptor.num_ports; i++) {
