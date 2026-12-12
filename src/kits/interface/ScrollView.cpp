@@ -13,6 +13,9 @@
 
 #include <ScrollView.h>
 
+#include <algorithm>
+#include <math.h>
+
 #include <ControlLook.h>
 #include <LayoutUtils.h>
 #include <Message.h>
@@ -24,6 +27,17 @@
 
 static const float kFancyBorderSize = 2;
 static const float kPlainBorderSize = 1;
+
+
+/*!	How many pixels the first \a pixels lines of a frame at 100% cover at the
+	scale: each line ends where its 100% pixel ends scaled, rounded down, as
+	the control look draws its frame lines.
+*/
+static float
+scaled_lines(float pixels)
+{
+	return floorf(pixels * std::max(1.0f, ui_scale()) + 0.001f);
+}
 
 
 BScrollView::BScrollView(const char* name, BView* target, uint32 resizingMode,
@@ -630,15 +644,21 @@ BScrollView::SetBorderHighlighted(bool highlight)
 	if (fVerticalScrollBar != NULL)
 		fVerticalScrollBar->SetBorderHighlighted(highlight);
 
+	// the frame inside the outer line, at the scale
+	const float outer = scaled_lines(1);
+	const float border = std::max(_BorderSize(), outer + 1);
 	BRect bounds = Bounds();
-	bounds.InsetBy(1, 1);
+	bounds.InsetBy(outer, outer);
+	const float width = border - outer;
 
-	Invalidate(BRect(bounds.left, bounds.top, bounds.right, bounds.top));
-	Invalidate(BRect(bounds.left, bounds.top + 1, bounds.left,
-		bounds.bottom - 1));
-	Invalidate(BRect(bounds.right, bounds.top + 1, bounds.right,
-		bounds.bottom - 1));
-	Invalidate(BRect(bounds.left, bounds.bottom, bounds.right, bounds.bottom));
+	Invalidate(BRect(bounds.left, bounds.top, bounds.right,
+		bounds.top + width - 1));
+	Invalidate(BRect(bounds.left, bounds.top, bounds.left + width - 1,
+		bounds.bottom));
+	Invalidate(BRect(bounds.right - width + 1, bounds.top, bounds.right,
+		bounds.bottom));
+	Invalidate(BRect(bounds.left, bounds.bottom - width + 1, bounds.right,
+		bounds.bottom));
 
 	return B_OK;
 }
@@ -894,16 +914,22 @@ BScrollView::_InnerFrame() const
 	_InsetBorders(frame, fBorder, fBorders);
 
 	float borderSize = _BorderSize();
+	// a scroll bar's own border lies on the frame
+	const float overlap = scaled_lines(1) - 1;
 
 	if (fHorizontalScrollBar != NULL) {
 		frame.bottom -= fHorizontalScrollBar->PreferredSize().Height();
 		if (borderSize == 0)
 			frame.bottom--;
+		else
+			frame.bottom += overlap;
 	}
 	if (fVerticalScrollBar != NULL) {
 		frame.right -= fVerticalScrollBar->PreferredSize().Width();
 		if (borderSize == 0)
 			frame.right--;
+		else
+			frame.right += overlap;
 	}
 
 	return frame;
@@ -915,22 +941,6 @@ BScrollView::_ComputeSize(BSize targetSize) const
 {
 	BRect frame = _ComputeFrame(
 		BRect(0, 0, targetSize.width, targetSize.height));
-
-	// The look draws the border as at 100%, but the room for it is its 100%
-	// size scaled, so that a scroll view is exactly twice as large at 200%;
-	// the target gets the pixels the border leaves.
-	const float border = _BorderSize();
-	const float extra = roundf(border * ui_scale()) - border;
-	if (extra > 0) {
-		if ((fBorders & BControlLook::B_LEFT_BORDER) != 0)
-			frame.left -= extra;
-		if ((fBorders & BControlLook::B_TOP_BORDER) != 0)
-			frame.top -= extra;
-		if ((fBorders & BControlLook::B_RIGHT_BORDER) != 0)
-			frame.right += extra;
-		if ((fBorders & BControlLook::B_BOTTOM_BORDER) != 0)
-			frame.bottom += extra;
-	}
 
 	return BSize(frame.Width(), frame.Height());
 }
@@ -947,6 +957,9 @@ BScrollView::_ComputeFrame(BRect targetRect) const
 void
 BScrollView::_AlignScrollBars(bool horizontal, bool vertical, BRect targetFrame)
 {
+	// the scroll bars' borders overlap each other and the frame
+	const float overlap = scaled_lines(1);
+
 	if (horizontal) {
 		BRect rect = targetFrame;
 		rect.top = rect.bottom + 1;
@@ -954,12 +967,12 @@ BScrollView::_AlignScrollBars(bool horizontal, bool vertical, BRect targetFrame)
 		if (fBorder != B_NO_BORDER || vertical) {
 			// extend scrollbar so that it overlaps one pixel with vertical
 			// scrollbar
-			rect.right++;
+			rect.right += overlap;
 		}
 
 		if (fBorder != B_NO_BORDER) {
 			// the scrollbar draws part of the surrounding frame on the left
-			rect.left--;
+			rect.left -= overlap;
 		}
 
 		fHorizontalScrollBar->MoveTo(rect.left, rect.top);
@@ -973,12 +986,12 @@ BScrollView::_AlignScrollBars(bool horizontal, bool vertical, BRect targetFrame)
 		if (fBorder != B_NO_BORDER || horizontal) {
 			// extend scrollbar so that it overlaps one pixel with vertical
 			// scrollbar
-			rect.bottom++;
+			rect.bottom += overlap;
 		}
 
 		if (fBorder != B_NO_BORDER) {
 			// the scrollbar draws part of the surrounding frame on the left
-			rect.top--;
+			rect.top -= overlap;
 		}
 
 		fVerticalScrollBar->MoveTo(rect.left, rect.top);
@@ -1022,6 +1035,13 @@ BScrollView::_ComputeFrame(BRect frame, BScrollBar* horizontal,
 			frame.right++;
 		if (horizontal != NULL)
 			frame.bottom++;
+	} else {
+		// a scroll bar's own border lies on the frame
+		const float overlap = scaled_lines(1) - 1;
+		if (vertical != NULL)
+			frame.right -= overlap;
+		if (horizontal != NULL)
+			frame.bottom -= overlap;
 	}
 
 	return frame;
@@ -1037,15 +1057,15 @@ BScrollView::_ComputeFrame(BView *target, BScrollBar* horizontal,
 }
 
 
-/*! This method returns the size of the specified border.
+/*! This method returns the size of the specified border at the scale.
 */
 /*static*/ float
 BScrollView::_BorderSize(border_style border)
 {
 	if (border == B_FANCY_BORDER)
-		return kFancyBorderSize;
+		return scaled_lines(kFancyBorderSize);
 	if (border == B_PLAIN_BORDER)
-		return kPlainBorderSize;
+		return scaled_lines(kPlainBorderSize);
 
 	return 0;
 }
