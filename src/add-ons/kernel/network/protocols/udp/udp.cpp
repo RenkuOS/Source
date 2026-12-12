@@ -1300,7 +1300,14 @@ udp_close(net_protocol *protocol)
 status_t
 udp_free(net_protocol *protocol)
 {
-	return ((UdpEndpoint *)protocol)->Free();
+	status_t status = ((UdpEndpoint *)protocol)->Free();
+
+	// Let the network layer drop what it keeps for the socket, such as its
+	// multicast groups: the protocols are uninitialized from the top, so
+	// this endpoint is gone before the layer below is.
+	protocol->next->module->free(protocol->next);
+
+	return status;
 }
 
 

@@ -1338,8 +1338,16 @@ ipv4_close(net_protocol* _protocol)
 
 
 status_t
-ipv4_free(net_protocol* protocol)
+ipv4_free(net_protocol* _protocol)
 {
+	ipv4_protocol* protocol = (ipv4_protocol*)_protocol;
+
+	// Leave the socket's multicast groups now. The protocols above this one
+	// are uninitialized first, and deliver_multicast() would reach them
+	// through a group that is still registered.
+	MulticastGroupsLocker _;
+	protocol->multicast_filter.ClearStates();
+
 	return B_OK;
 }
 
