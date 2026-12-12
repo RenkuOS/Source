@@ -112,6 +112,7 @@ device_consumer_thread(void* _interface)
 		if (buffer->interface_address != NULL) {
 			// If the interface is already specified, this buffer was
 			// delivered locally.
+			buffer->index = interface->device->index;
 			if (buffer->interface_address->domain->module->receive_data(buffer)
 					== B_OK)
 				buffer = NULL;

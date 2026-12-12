@@ -14,6 +14,8 @@
 #include <net_datalink.h>
 #include <net_datalink_protocol.h>
 #include <net_device.h>
+#include <net/if_dl.h>
+#include <net/if_types.h>
 #include <net_protocol.h>
 #include <net_stack.h>
 #include <NetBufferUtilities.h>
@@ -913,6 +915,36 @@ fill_sockaddr_in(sockaddr_in* target, in_addr_t address)
 	target->sin_port = 0;
 	target->sin_addr.s_addr = address;
 	return (sockaddr*)target;
+}
+
+
+static bool
+is_invalid_source_address(in_addr_t source, net_buffer* buffer,
+	bool wasLocallyDelivered)
+{
+	uint32 hostSource = ntohl(source);
+	if (IN_MULTICAST(hostSource) || source == INADDR_BROADCAST)
+		return true;
+
+	net_interface_address* interfaceAddress = buffer->interface_address;
+	if (interfaceAddress != NULL && interfaceAddress->destination != NULL
+		&& (interfaceAddress->interface->device->flags & IFF_BROADCAST) != 0) {
+		const sockaddr_in* broadcastAddress
+			= (const sockaddr_in*)interfaceAddress->destination;
+		if (broadcastAddress->sin_addr.s_addr == source)
+			return true;
+	}
+
+	if ((hostSource & 0xff000000) == ((uint32)IN_LOOPBACKNET << 24)) {
+		const sockaddr_dl* sourceLink = (const sockaddr_dl*)buffer->source;
+		if (!wasLocallyDelivered
+			&& (buffer->source == NULL || sourceLink->sdl_family != AF_LINK
+				|| sourceLink->sdl_type != IFT_LOOP
+				|| sourceLink->sdl_index != buffer->index))
+			return true;
+	}
+
+	return false;
 }
 
 
@@ -1949,6 +1981,8 @@ ipv4_receive_data(net_buffer* buffer)
 
 	uint16 headerLength = 0;
 	{
+	bool wasLocallyDelivered = buffer->interface_address != NULL;
+
 	NetBufferHeaderReader<ipv4_header> bufferHeader(buffer);
 	if (bufferHeader.Status() != B_OK)
 		return bufferHeader.Status();
@@ -2007,6 +2041,12 @@ ipv4_receive_data(net_buffer* buffer)
 			// copy over special address types (MSG_BCAST or MSG_MCAST):
 			buffer->msg_flags |= matchedAddressType;
 		}
+	}
+
+	if (is_invalid_source_address(header.source, buffer, wasLocallyDelivered)) {
+		TRACE("  ipv4_receive_data(): invalid source address %x",
+			ntohl(header.source));
+		return B_BAD_DATA;
 	}
 
 	// set net_buffer's source/destination address
