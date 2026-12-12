@@ -434,6 +434,13 @@ static void
 user_mutex_sem_release(UserMutexEntry* entry, int32* sem, bool isWired)
 {
 	WriteLocker entryLocker(entry->lock);
+
+	// The woken thread may reuse the semaphore's memory at once, so we must
+	// not touch *sem after waking it. No waiter can be added while we hold
+	// the write lock: if there is just one, mark the semaphore uncontended.
+	if (entry->condition.EntriesCount() == 1)
+		user_atomic_test_and_set(sem, 0, -1, isWired);
+
 	if (entry->condition.NotifyOne(B_OK) == 0) {
 		// no waiters - mark as uncontended and release
 		int32 oldValue = user_atomic_get(sem, isWired);
@@ -444,11 +451,6 @@ user_mutex_sem_release(UserMutexEntry* entry, int32* sem, bool isWired)
 				return;
 			oldValue = value;
 		}
-	}
-
-	if (entry->condition.EntriesCount() == 0) {
-		// mark the semaphore uncontended
-		user_atomic_test_and_set(sem, 0, -1, isWired);
 	}
 }
 
