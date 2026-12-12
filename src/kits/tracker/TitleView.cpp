@@ -129,8 +129,11 @@ BTitleView::BTitleView(BPoseView* view)
 void
 BTitleView::_UpdateFont()
 {
-	float fontSize = std::max(kMinFontSize,
-		floorf(be_plain_font->Size() * 0.75f));
+	// the size at 100%, scaled
+	const float scale = ui_scale();
+	const float fontSize100 = std::max(kMinFontSize,
+		floorf(be_plain_font->Size() / scale * 0.75f));
+	const float fontSize = fontSize100 * scale;
 
 	BFont font(be_plain_font);
 	font.SetSize(fontSize);
@@ -139,11 +142,8 @@ BTitleView::_UpdateFont()
 	fPreferredHeight = std::max(kMinTitleHeight,
 		ceilf(fontSize * kTitleSpacing));
 
-	const float scale = ui_scale();
 	if (scale != 1.0f) {
 		// at least as high as at 100%, scaled to the pixel
-		const float fontSize100 = std::max(kMinFontSize,
-			floorf(be_plain_font->Size() / scale * 0.75f));
 		const float height100 = std::max(kMinTitleHeight,
 			ceilf(fontSize100 * kTitleSpacing));
 		fPreferredHeight = std::max(fPreferredHeight,
