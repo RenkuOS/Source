@@ -302,6 +302,20 @@ HWindow::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case B_FONTS_UPDATED:
+		{
+			// the views have their new fonts: size them as a new window would
+			BMenuField* menuField
+				= dynamic_cast<BMenuField*>(FindView("filemenu"));
+			BButton* stopButton = dynamic_cast<BButton*>(FindView("stop"));
+			if (menuField != NULL && stopButton != NULL)
+				_SetSizes(menuField, stopButton);
+			fEventList->ResizeAllColumnsToPreferred();
+			_UpdateZoomLimits();
+			BWindow::MessageReceived(message);
+			break;
+		}
+
 		default:
 			BWindow::MessageReceived(message);
 	}
@@ -337,13 +351,9 @@ HWindow::_InitGUI()
 
 	BString label(B_TRANSLATE("Sound file:"));
 	BMenuField* menuField = new BMenuField("filemenu", label, menu);
-	menuField->SetDivider(menuField->StringWidth(label) + 10);
-
-	BSize buttonsSize(be_plain_font->Size() * 2.5, be_plain_font->Size() * 2.5);
 
 	BButton* stopbutton = new BButton("stop", kStopLabel, new BMessage(M_STOP_MESSAGE));
 	stopbutton->SetEnabled(false);
-	stopbutton->SetExplicitSize(buttonsSize);
 
 	// We need at least one view to trigger B_PULSE_NEEDED events which we will
 	// intercept in DispatchMessage to trigger the buttons enabling or disabling.
@@ -351,7 +361,8 @@ HWindow::_InitGUI()
 
 	fPlayButton = new BButton("play", kPlayLabel, new BMessage(M_PLAY_MESSAGE));
 	fPlayButton->SetEnabled(false);
-	fPlayButton->SetExplicitSize(buttonsSize);
+
+	_SetSizes(menuField, stopbutton);
 
 	BLayoutBuilder::Group<>(this, B_VERTICAL)
 		.SetInsets(B_USE_WINDOW_SPACING)
@@ -373,6 +384,20 @@ HWindow::_InitGUI()
 	menuField->SetEnabled(false);
 
 	_UpdateZoomLimits();
+}
+
+
+/*!	Sets the sizes that follow the font, as in a window made with the fonts
+	there are now.
+*/
+void
+HWindow::_SetSizes(BMenuField* menuField, BButton* stopButton)
+{
+	menuField->SetDivider(menuField->StringWidth(menuField->Label()) + 10);
+
+	BSize buttonsSize(be_plain_font->Size() * 2.5, be_plain_font->Size() * 2.5);
+	stopButton->SetExplicitSize(buttonsSize);
+	fPlayButton->SetExplicitSize(buttonsSize);
 }
 
 
