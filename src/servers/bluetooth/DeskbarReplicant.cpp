@@ -175,6 +175,19 @@ DeskbarReplicant::Draw(BRect updateRect)
 
 
 void
+DeskbarReplicant::FrameResized(float width, float height)
+{
+	// Deskbar resizes its items when the user interface scale changes;
+	// _Init() reloads the icon at the new size, but also clears fPoll
+	BMessageRunner* poll = fPoll;
+	delete fIcon;
+	_Init();
+	fPoll = poll;
+	Invalidate();
+}
+
+
+void
 DeskbarReplicant::MessageReceived(BMessage* msg)
 {
 	switch (msg->what) {

@@ -30,6 +30,7 @@ public:
 
 		virtual	void			GetPreferredSize(float* _width, float* _height);
 		virtual	void			AttachedToWindow();
+		virtual	void			MessageReceived(BMessage* message);
 		virtual	void			MouseUp(BPoint where);
 		virtual	void			MouseDown(BPoint where);
 		virtual	void			Draw(BRect frame);
@@ -42,6 +43,8 @@ private:
 									int index) const;
 				int32			_ConvertFromVisualOrder(int32 button);
 				void			_CreateButtonsPicture();
+				void			_UpdateSizes();
+		static	float			_Scaling();
 
 private:
 	typedef BView inherited;
