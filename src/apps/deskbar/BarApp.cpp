@@ -441,6 +441,10 @@ TBarApp::InitSettings()
 	}
 
 	fSettings = settings;
+
+	// what the width is scaled from on a scale change
+	fBaseWidth = fScaledWidth = fSettings.width;
+	fBaseMinimumWidth = gMinimumWindowWidth;
 	fClockSettings = clock;
 }
 
@@ -752,10 +756,16 @@ TBarApp::MessageReceived(BMessage* message)
 
 			if (scaled) {
 				// keep the width the user dragged the bar to, at the new
-				// scale
+				// scale; scaled from where it was set, not from the last
+				// scale, so that it doesn't drift by rounding
+				if (fSettings.width != fScaledWidth) {
+					fBaseWidth = fSettings.width;
+					fBaseMinimumWidth = oldMinimumWidth;
+				}
 				fSettings.width = std::clamp(
-					scaled_width(fSettings.width, oldMinimumWidth),
+					scaled_width(fBaseWidth, fBaseMinimumWidth),
 					gMinimumWindowWidth, gMaximumWindowWidth);
+				fScaledWidth = fSettings.width;
 
 				ResizeTeamIcons();
 			}
