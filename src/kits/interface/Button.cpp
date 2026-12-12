@@ -711,19 +711,21 @@ BButton::_ValidatePreferredSize()
 		}
 
 		// width
+		// The spacing is rounded up at the scale; the room around the label
+		// and the minimum width are worked out from the 100% spacing then,
+		// so that they are as wide as at 100%, scaled.
 		const float labelSpacing = be_control_look->DefaultLabelSpacing();
-		const float labelSpacing100 = labelSpacing / scale;
+		const float labelSpacing100 = roundf(labelSpacing / scale);
 		float width = left + right + labelSpacing - 1;
 
 		const char* label = Label();
-		if (label != NULL)
-			width = std::max(width, ceilf(labelSpacing * 3.3f));
 		if (scale != 1.0f) {
 			float width100 = left100 + right100 + labelSpacing100 - 1;
 			if (label != NULL)
 				width100 = std::max(width100, ceilf(labelSpacing100 * 3.3f));
 			width = std::max(width, scale_layout_size(width100));
-		}
+		} else if (label != NULL)
+			width = std::max(width, ceilf(labelSpacing * 3.3f));
 		if (label != NULL)
 			width += ceilf(StringWidth(label));
 
@@ -768,9 +770,12 @@ BButton::_ValidatePreferredSize()
 		}
 
 		// force some minimum width/height values
-		width = std::max(width, label != NULL ? (labelSpacing * 12.5f) : labelSpacing);
 		if (scale != 1.0f && label != NULL)
 			width = std::max(width, scale_layout_size(labelSpacing100 * 12.5f));
+		else {
+			width = std::max(width,
+				label != NULL ? (labelSpacing * 12.5f) : labelSpacing);
+		}
 		height = std::max(height, labelSpacing);
 
 		fPreferredSize.Set(width, height);
