@@ -812,6 +812,9 @@ MainWindow::RestoreSettings(BMessage* archive)
 		if (frame.Intersects(screen.Frame())) {
 			MoveTo(frame.LeftTop());
 			ResizeTo(frame.Width(), frame.Height());
+			// a size saved at 100% may not fit where it was at a larger
+			// scale: on screen, as after a live change of the scale
+			MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
 		}
 	}
 

@@ -65,16 +65,7 @@ public:
 		SetLowColor(base);
 		SetHighColor(tint_color(base, B_DARKEN_1_TINT));
 
-		BFont font;
-		GetFont(&font);
-		font.SetSize(ceilf(font.Size() * 0.85));
-		font.SetRotation(90.0);
-		SetFont(&font);
-
-		fGroupLayout->SetInsets(kLayoutInset, kLayoutInset + font.Size(),
-			kLayoutInset, kLayoutInset);
-
-		SetExplicitMinSize(BSize(font.Size() + 20, 30));
+		_SetFontAndSizes();
 
 		BVolume volume;
 		partition->GetVolume(&volume);
@@ -111,6 +102,16 @@ public:
 			delete fIcon;
 			fIcon = NULL;
 		}
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		// The font is the view's own, and the insets depend on it: both
+		// are set again as in a view made with the new fonts.
+		if (message->what == B_FONTS_UPDATED)
+			_SetFontAndSizes();
+
+		BView::MessageReceived(message);
 	}
 
 	virtual void MouseDown(BPoint where)
@@ -258,6 +259,22 @@ public:
 	}
 
 private:
+	void _SetFontAndSizes()
+	{
+		BFont font;
+		font.SetSize(ceilf(be_plain_font->Size() * 0.85));
+		font.SetRotation(90.0);
+		SetFont(&font, B_FONT_SIZE | B_FONT_ROTATION);
+
+		const float scale = ui_scale();
+		const float inset = kLayoutInset * scale;
+		fGroupLayout->SetInsets(inset, inset + font.Size(), inset, inset);
+		fGroupLayout->SetSpacing(inset);
+
+		SetExplicitMinSize(BSize(font.Size() + roundf(20 * scale),
+			roundf(30 * scale)));
+	}
+
 	void _SetMouseOver(bool mouseOver)
 	{
 		if (fMouseOver == mouseOver)
@@ -468,8 +485,7 @@ DiskView::DiskView(SpaceIDMap& spaceIDMap)
 	BGroupLayout* layout = new BGroupLayout(B_HORIZONTAL, kLayoutInset);
 	SetLayout(layout);
 
-	SetExplicitMinSize(BSize(be_plain_font->Size() * 50 + 20, 140));
-	SetExplicitMaxSize(BSize(B_SIZE_UNSET, 140));
+	_SetSizes();
 	SetViewColor(B_TRANSPARENT_COLOR);
 	SetHighUIColor(B_PANEL_BACKGROUND_COLOR, B_DARKEN_2_TINT);
 	SetLowUIColor(B_PANEL_BACKGROUND_COLOR, 1.221f);
@@ -518,6 +534,17 @@ DiskView::~DiskView()
 
 
 void
+DiskView::MessageReceived(BMessage* message)
+{
+	// sized as a view made with the new fonts
+	if (message->what == B_FONTS_UPDATED)
+		_SetSizes();
+
+	Inherited::MessageReceived(message);
+}
+
+
+void
 DiskView::Draw(BRect updateRect)
 {
 	BRect bounds(Bounds());
@@ -554,6 +581,20 @@ DiskView::Draw(BRect updateRect)
 	textOffset.y = (messageBounds.top + messageBounds.bottom
 		- fh.ascent - fh.descent) / 2 + fh.ascent;
 	DrawString(helpfulMessage, textOffset);
+}
+
+
+/*!	Sets the sizes, made at 100%, at the user interface scale.
+*/
+void
+DiskView::_SetSizes()
+{
+	const float scale = ui_scale();
+	const float height = roundf(141 * scale) - 1;
+	SetExplicitMinSize(BSize(be_plain_font->Size() * 50 + roundf(20 * scale),
+		height));
+	SetExplicitMaxSize(BSize(B_SIZE_UNSET, height));
+	static_cast<BGroupLayout*>(GetLayout())->SetSpacing(kLayoutInset * scale);
 }
 
 
