@@ -50,6 +50,7 @@
 #include <ServerProtocol.h>
 #include <WindowPrivate.h>
 
+#include "TextInput.h"
 #include "utf8_functions.h"
 
 
@@ -175,11 +176,29 @@ static const int32 kSnakeMargin = 2;
 
 
 static BRect
-default_item_margins()
+default_item_margins(float labelSpacing)
 {
-	const float labelSpacing = be_control_look->DefaultLabelSpacing();
 	return BRect(ceilf(labelSpacing * 2.3f), ceilf(labelSpacing / 3.0f),
 		ceilf((labelSpacing / 3.0f) * 10.0f), 0.0f);
+}
+
+
+static BRect
+default_item_margins()
+{
+	return default_item_margins(be_control_look->DefaultLabelSpacing());
+}
+
+
+/*!	Returns the font height at 100% of \a font, the way
+	BMenu::_CacheFontInfo() works it out, and its \a fontHeight there.
+*/
+static float
+font_height_at_100(BFont font, font_height& fontHeight)
+{
+	font.SetSize(font.Size() / ui_scale());
+	font.GetHeight(&fontHeight);
+	return ceilf(fontHeight.ascent + fontHeight.descent + fontHeight.leading);
 }
 
 
@@ -469,8 +488,13 @@ BMenu::AttachedToWindow()
 
 	// The scale or control look may have changed since the menu was last
 	// shown.
-	if (fExtraMenuData->defaultItemMargins)
-		fPad = default_item_margins();
+	if (fExtraMenuData->defaultItemMargins) {
+		BMenuBar* menuBar = dynamic_cast<BMenuBar*>(this);
+		if (menuBar != NULL)
+			menuBar->_InitItemMargins();
+		else
+			fPad = default_item_margins();
+	}
 
 	_GetShiftKey(sShiftKey);
 	_GetControlKey(sControlKey);
@@ -571,7 +595,12 @@ BMenu::MessageReceived(BMessage* message)
 		case B_FONTS_UPDATED:
 		case B_CONTROL_LOOK_UPDATED:
 			if (fExtraMenuData->defaultItemMargins) {
-				fPad = default_item_margins();
+				// a menu bar's follow the plain font
+				BMenuBar* menuBar = dynamic_cast<BMenuBar*>(this);
+				if (menuBar != NULL)
+					menuBar->_InitItemMargins();
+				else
+					fPad = default_item_margins();
 				InvalidateLayout();
 			}
 			BView::MessageReceived(message);
@@ -2730,6 +2759,17 @@ BMenu::_ComputeColumnLayout(int32 index, bool bestFit, bool moveItems,
 	BFont font;
 	GetFont(&font);
 
+	// With the default margins, rows of text are at least as high as at
+	// 100%, scaled, so that menus grow by the scale to the pixel.
+	float minRowHeight = 0;
+	if (ui_scale() != 1.0f && fExtraMenuData->defaultItemMargins) {
+		font_height fh100;
+		const BRect pad100 = default_item_margins(
+			roundf(be_control_look->DefaultLabelSpacing() / ui_scale()));
+		minRowHeight = BPrivate::scale_layout_size(
+			font_height_at_100(font, fh100) + pad100.top + pad100.bottom);
+	}
+
 	// Loop over all items to set their top, bottom and left coordinates,
 	// all while computing the width of the menu
 	for (; index < fItems.CountItems(); index++) {
@@ -2758,6 +2798,10 @@ BMenu::_ComputeColumnLayout(int32 index, bool bestFit, bool moveItems,
 		item->fBounds.top = frame.bottom + 1.0f;
 		item->fBounds.bottom = item->fBounds.top + height + fPad.top
 			+ fPad.bottom;
+		if (height >= fFontHeight) {
+			item->fBounds.bottom = std::max(item->fBounds.bottom,
+				item->fBounds.top + minRowHeight);
+		}
 
 		if (item->fSubmenu != NULL)
 			submenu = true;
@@ -2813,6 +2857,22 @@ BMenu::_ComputeRowLayout(int32 index, bool bestFit, bool moveItems,
 	frame.Set(0.0f, 0.0f, 0.0f, ceilf(fh.ascent + fh.descent + fPad.top
 		+ fPad.bottom));
 
+	float minRowHeight = 0;
+	if (ui_scale() != 1.0f && fExtraMenuData->defaultItemMargins) {
+		// As high as at 100%, scaled. The default margins of a menu bar,
+		// which uses this layout, are its plain font's size scaled.
+		BFont font;
+		GetFont(&font);
+		font_height fh100;
+		const float fontHeight100 = font_height_at_100(font, fh100);
+		const float top100 = fPad.top / ui_scale();
+		const float bottom100 = fPad.bottom / ui_scale();
+		const float height100 = std::max(ceilf(fh100.ascent
+			+ fh100.descent + top100 + bottom100),
+			fontHeight100 + top100 + bottom100);
+		minRowHeight = BPrivate::scale_layout_size(height100);
+	}
+
 	for (int32 i = 0; i < fItems.CountItems(); i++) {
 		BMenuItem* item = ItemAt(i);
 
@@ -2827,6 +2887,7 @@ BMenu::_ComputeRowLayout(int32 index, bool bestFit, bool moveItems,
 		frame.right = item->Frame().right + 1.0f;
 		frame.bottom = std::max(frame.bottom, height + fPad.top + fPad.bottom);
 	}
+	frame.bottom = std::max(frame.bottom, minRowHeight);
 
 	if (moveItems) {
 		for (int32 i = 0; i < fItems.CountItems(); i++)
