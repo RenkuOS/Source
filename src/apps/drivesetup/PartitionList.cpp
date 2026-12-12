@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <Catalog.h>
 #include <ColumnTypes.h>
+#include <ControlLook.h>
 #include <DiskDevice.h>
 #include <File.h>
 #include <IconUtils.h>
@@ -184,7 +185,7 @@ PartitionColumn::GetPreferredWidth(BField *_field, BView* parent) const
 		if (bitmap)
 			width += bitmap->Bounds().Width();
 		else
-			width += 16;
+			width += be_control_look->ComposeIconSize(B_MINI_ICON).Width() + 1;
 	} else if (stringField) {
 		BFont font;
 		parent->GetFont(&font);
@@ -269,7 +270,10 @@ PartitionListRow::PartitionListRow(BPartition* partition)
 		fEncrypted = true;
 	}
 
-	BBitmap *icon = new BBitmap(BRect(0, 0, 15, 15), B_RGBA32);
+	// at the scale, the window makes the rows again when it changes
+	const BRect iconRect(BPoint(0, 0),
+		be_control_look->ComposeIconSize(B_MINI_ICON));
+	BBitmap *icon = new BBitmap(iconRect, B_RGBA32);
 
 	if (fBoot)
 		BIconUtils::GetVectorIcon(kLeaf, sizeof(kLeaf), icon);
@@ -282,7 +286,8 @@ PartitionListRow::PartitionListRow(BPartition* partition)
 	else if (partition->Device()->IsFile())
 		BIconUtils::GetVectorIcon(kFile, sizeof(kFile), icon);
 	else if (partition->IsDevice()) {
-		if (partition->GetIcon(icon, B_MINI_ICON) != B_OK) {
+		if (partition->GetIcon(icon,
+				(icon_size)(iconRect.IntegerWidth() + 1)) != B_OK) {
 			delete icon;
 			icon = NULL;
 		}
