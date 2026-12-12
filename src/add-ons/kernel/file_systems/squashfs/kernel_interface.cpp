@@ -5,7 +5,7 @@
  */
 
 
-//!	Read-only SquashFS 4.0 file system (gzip, xz and zstd compression).
+//!	Read-only SquashFS 4.0 file system, with extended attributes.
 
 
 #include <dirent.h>
@@ -21,6 +21,7 @@
 #include <AutoDeleter.h>
 #include <file_systems/fs_ops_support.h>
 
+#include "Attribute.h"
 #include "DirectoryIterator.h"
 #include "Inode.h"
 #include "Volume.h"
@@ -393,6 +394,145 @@ squashfs_rewind_dir(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 }
 
 
+//	#pragma mark - Attributes
+
+
+static status_t
+squashfs_open_attr_dir(fs_volume* _volume, fs_vnode* _node, void** _cookie)
+{
+	Inode* inode = (Inode*)_node->private_node;
+	status_t status = inode->CheckPermissions(R_OK);
+	if (status != B_OK)
+		return status;
+
+	AttributeIterator* iterator
+		= new(std::nothrow) AttributeIterator(inode);
+	if (iterator == NULL)
+		return B_NO_MEMORY;
+
+	*_cookie = iterator;
+	return B_OK;
+}
+
+
+static status_t
+squashfs_close_attr_dir(fs_volume* _volume, fs_vnode* _node, void* _cookie)
+{
+	return B_OK;
+}
+
+
+static status_t
+squashfs_free_attr_dir_cookie(fs_volume* _volume, fs_vnode* _node,
+	void* _cookie)
+{
+	delete (AttributeIterator*)_cookie;
+	return B_OK;
+}
+
+
+static status_t
+squashfs_read_attr_dir(fs_volume* _volume, fs_vnode* _node, void* _cookie,
+	struct dirent* dirent, size_t bufferSize, uint32* _num)
+{
+	AttributeIterator* iterator = (AttributeIterator*)_cookie;
+
+	AttributeIterator previous = *iterator;
+	Attribute attribute;
+	status_t status = iterator->GetNext(attribute);
+	if (status == B_ENTRY_NOT_FOUND) {
+		*_num = 0;
+		return B_OK;
+	}
+	if (status != B_OK)
+		return status;
+
+	size_t length = strlen(attribute.name);
+	if (bufferSize < offsetof(struct dirent, d_name) + length + 1) {
+		// keep the entry for the next call
+		*iterator = previous;
+		return B_BUFFER_OVERFLOW;
+	}
+
+	strcpy(dirent->d_name, attribute.name);
+	dirent->d_dev = ((Volume*)_volume->private_volume)->ID();
+	dirent->d_ino = ((Inode*)_node->private_node)->ID();
+	next_dirent(dirent, length, bufferSize);
+	*_num = 1;
+	return B_OK;
+}
+
+
+static status_t
+squashfs_rewind_attr_dir(fs_volume* _volume, fs_vnode* _node, void* _cookie)
+{
+	return ((AttributeIterator*)_cookie)->Rewind();
+}
+
+
+static status_t
+squashfs_open_attr(fs_volume* _volume, fs_vnode* _node, const char* name,
+	int openMode, void** _cookie)
+{
+	Inode* inode = (Inode*)_node->private_node;
+
+	if ((openMode & O_RWMASK) != O_RDONLY || (openMode & O_TRUNC) != 0)
+		return B_READ_ONLY_DEVICE;
+
+	status_t status = inode->CheckPermissions(R_OK);
+	if (status != B_OK)
+		return status;
+
+	Attribute* attribute = new(std::nothrow) Attribute;
+	if (attribute == NULL)
+		return B_NO_MEMORY;
+
+	status = AttributeIterator(inode).Find(name, *attribute);
+	if (status != B_OK) {
+		delete attribute;
+		return status;
+	}
+
+	*_cookie = attribute;
+	return B_OK;
+}
+
+
+static status_t
+squashfs_close_attr(fs_volume* _volume, fs_vnode* _node, void* _cookie)
+{
+	return B_OK;
+}
+
+
+static status_t
+squashfs_free_attr_cookie(fs_volume* _volume, fs_vnode* _node, void* _cookie)
+{
+	delete (Attribute*)_cookie;
+	return B_OK;
+}
+
+
+static status_t
+squashfs_read_attr(fs_volume* _volume, fs_vnode* _node, void* _cookie,
+	off_t pos, void* buffer, size_t* _length)
+{
+	return ((Attribute*)_cookie)->Read((Volume*)_volume->private_volume, pos,
+		buffer, _length);
+}
+
+
+static status_t
+squashfs_read_attr_stat(fs_volume* _volume, fs_vnode* _node, void* _cookie,
+	struct stat* stat)
+{
+	Attribute* attribute = (Attribute*)_cookie;
+	stat->st_type = attribute->type;
+	stat->st_size = attribute->size;
+	return B_OK;
+}
+
+
 //	#pragma mark -
 
 
@@ -456,6 +596,22 @@ fs_vnode_ops gSquashfsVnodeOps = {
 	&squashfs_free_dir_cookie,
 	&squashfs_read_dir,
 	&squashfs_rewind_dir,
+
+	// attribute directory operations
+	&squashfs_open_attr_dir,
+	&squashfs_close_attr_dir,
+	&squashfs_free_attr_dir_cookie,
+	&squashfs_read_attr_dir,
+	&squashfs_rewind_attr_dir,
+
+	// attribute operations
+	NULL,	// create_attr()
+	&squashfs_open_attr,
+	&squashfs_close_attr,
+	&squashfs_free_attr_cookie,
+	&squashfs_read_attr,
+	NULL,	// write_attr()
+	&squashfs_read_attr_stat,
 };
 
 

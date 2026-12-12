@@ -26,6 +26,8 @@ public:
 			bool				IsFile() const { return S_ISREG(fMode); }
 			bool				IsSymLink() const { return S_ISLNK(fMode); }
 			off_t				Size() const { return fSize; }
+			uint32				AttributeIndex() const
+									{ return fAttributeIndex; }
 
 			void				FillStat(struct stat& stat) const;
 			status_t			CheckPermissions(int accessMode) const;
@@ -46,6 +48,7 @@ public:
 										// more than the listing has
 
 private:
+			status_t			_ReadAttributeIndex(MetadataPosition position);
 			status_t			_LoadBlockList();
 
 			Volume*				fVolume;
@@ -57,6 +60,7 @@ private:
 			nlink_t				fLinkCount;
 			off_t				fSize;
 			dev_t				fDevice;
+			uint32				fAttributeIndex;
 
 			// files: blocks, fragment and block list
 			// directories: listing in fBlocksStart (block index) and

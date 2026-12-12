@@ -39,6 +39,9 @@ Volume::Volume(fs_volume* volume)
 	fIDBlocks(NULL),
 	fFragmentBlocks(NULL),
 	fExportBlocks(NULL),
+	fAttributeBlocks(NULL),
+	fAttributeStart(0),
+	fAttributeCount(0),
 	fUseCounter(0),
 	fReadBuffer(NULL),
 	fReadBufferSize(0),
@@ -62,8 +65,11 @@ Volume::~Volume()
 	free(fIDBlocks);
 	free(fFragmentBlocks);
 	free(fExportBlocks);
+	free(fAttributeBlocks);
 	if (fXZ != NULL)
 		xz_dec_end(fXZ);
+	if (fLZMA != NULL)
+		xz_dec_microlzma_end(fLZMA);
 #ifdef ZSTD_ENABLED
 	ZSTD_freeDCtx(fZstd);
 #endif
@@ -171,6 +177,22 @@ Volume::_Mount(off_t deviceSize)
 		status = _LoadTable(fSuperBlock.export_table, fSuperBlock.inode_count,
 			sizeof(uint64), &fExportBlocks);
 	}
+	if (status == B_OK && fSuperBlock.xattr_table != SQUASHFS_INVALID_TABLE) {
+		// the xattr ID table has a header in front of its block list
+		squashfs_xattr_table table;
+		if (fSuperBlock.xattr_table >= fSuperBlock.bytes_used
+			|| read_pos(fDevice, fSuperBlock.xattr_table, &table,
+				sizeof(table)) != (ssize_t)sizeof(table))
+			return B_BAD_DATA;
+		fAttributeStart = B_LENDIAN_TO_HOST_INT64(table.kv_start);
+		fAttributeCount = B_LENDIAN_TO_HOST_INT32(table.count);
+		if (fAttributeStart >= fSuperBlock.bytes_used)
+			return B_BAD_DATA;
+		if (fAttributeCount > 0) {
+			status = _LoadTable(fSuperBlock.xattr_table + sizeof(table),
+				fAttributeCount, sizeof(squashfs_xattr_id), &fAttributeBlocks);
+		}
+	}
 	return status;
 }
 
@@ -207,7 +229,8 @@ Volume::DirectoryPosition(uint32 blockIndex, uint32 offset,
 
 /*!	Reads \a length bytes of metadata at \a position into \a buffer, which
 	must be in kernel memory, and moves \a position past them. Metadata may
-	continue in the next metadata block.
+	continue in the next metadata block. A \a buffer of \c NULL skips the
+	bytes.
 */
 status_t
 Volume::ReadMetadata(MetadataPosition& position, void* _buffer, size_t length)
@@ -235,8 +258,10 @@ Volume::ReadMetadata(MetadataPosition& position, void* _buffer, size_t length)
 		}
 
 		size_t bytes = min_c(length, block->size - position.offset);
-		memcpy(buffer, block->data + position.offset, bytes);
-		buffer += bytes;
+		if (buffer != NULL) {
+			memcpy(buffer, block->data + position.offset, bytes);
+			buffer += bytes;
+		}
 		length -= bytes;
 		position.offset += bytes;
 		if (position.offset == block->size) {
@@ -305,6 +330,41 @@ Volume::GetID(uint16 index, uint32* _id)
 		return status;
 
 	*_id = B_LENDIAN_TO_HOST_INT32(id);
+	return B_OK;
+}
+
+
+/*!	Returns where the key/value pairs of the xattr ID \a index start and how
+	many there are.
+*/
+status_t
+Volume::GetAttributes(uint32 index, MetadataPosition* _start, uint32* _count)
+{
+	squashfs_xattr_id entry;
+	status_t status = _ReadTableEntry(fAttributeBlocks, fAttributeCount,
+		index, sizeof(entry), &entry);
+	if (status != B_OK)
+		return status;
+
+	*_count = B_LENDIAN_TO_HOST_INT32(entry.count);
+	return AttributeValuePosition(B_LENDIAN_TO_HOST_INT64(entry.reference),
+		_start);
+}
+
+
+//!	Turns a reference into the key/value area into a metadata position.
+status_t
+Volume::AttributeValuePosition(uint64 reference,
+	MetadataPosition* _position) const
+{
+	uint64 block = squashfs_inode_block(reference);
+	uint32 offset = squashfs_inode_offset(reference);
+	if (block >= fSuperBlock.bytes_used - fAttributeStart
+		|| offset >= SQUASHFS_METADATA_SIZE)
+		return B_BAD_DATA;
+
+	_position->block = fAttributeStart + block;
+	_position->offset = offset;
 	return B_OK;
 }
 

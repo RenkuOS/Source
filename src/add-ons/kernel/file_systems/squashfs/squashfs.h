@@ -143,6 +143,28 @@ struct squashfs_directory_entry {
 } _PACKED;
 
 
+struct squashfs_xattr_table {
+	uint64	kv_start;
+	uint32	count;
+	uint32	unused;
+} _PACKED;
+
+struct squashfs_xattr_id {
+	uint64	reference;
+	uint32	count;
+	uint32	size;
+} _PACKED;
+
+struct squashfs_xattr_key {
+	uint16	type;
+	uint16	name_size;
+} _PACKED;
+
+#define SQUASHFS_XATTR_PREFIX_MASK		0x00ff
+#define SQUASHFS_XATTR_VALUE_OUT_OF_LINE	0x0100
+#define SQUASHFS_INVALID_XATTR			0xffffffff
+
+
 struct squashfs_fragment_entry {
 	uint64	start;
 	uint32	size;
@@ -150,8 +172,9 @@ struct squashfs_fragment_entry {
 } _PACKED;
 
 
-// An inode reference: the position of the metadata block holding the inode,
-// relative to the start of the inode table, and the offset in that block.
+// A metadata reference (to an inode or an xattr value): the position of the
+// metadata block, relative to the start of its table, and the offset in that
+// block.
 static inline uint64
 squashfs_inode_block(uint64 reference)
 {
