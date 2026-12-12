@@ -1,0 +1,162 @@
+From f0285f8834739748aa3dcea8872d63d6a426ab63 Mon Sep 17 00:00:00 2001
+From: Alexander von Gluck <alex@terarocket.io>
+Date: Tue, 9 Apr 2024 07:52:08 -0500
+Subject: [PATCH 1/2] Haiku: guard calls to fRenderer in HGL
+
+* Prevents dereferencing fRenderer when an EGL renderer is not found
+* Add nice error text back to OpenGL view to give the user some feedback
+---
+ src/HGL/GLView.cpp | 32 ++++++++++++++++++++++----------
+ 1 file changed, 22 insertions(+), 10 deletions(-)
+
+diff --git a/src/HGL/GLView.cpp b/src/HGL/GLView.cpp
+index 3719522..e0430cb 100644
+--- a/src/HGL/GLView.cpp
++++ b/src/HGL/GLView.cpp
+@@ -328,7 +328,8 @@ void
+ BGLView::LockGL()
+ {
+     fDisplayLock.Lock();
+-    if (fDisplayLock.CountLocks() == 1) {
++
++    if (fRenderer != NULL && fDisplayLock.CountLocks() == 1) {
+         fRenderer->display->eglMakeCurrent(fRenderer->display->eglDpy, fRenderer->eglSurf,
+             fRenderer->eglSurf, fRenderer->eglCtx);
+     }
+@@ -345,7 +346,7 @@ BGLView::UnlockGL()
+             (int)lockerThread, (int)callerThread);
+     }
+ 
+-    if (fDisplayLock.CountLocks() == 1) {
++    if (fRenderer != NULL && fDisplayLock.CountLocks() == 1) {
+         fRenderer->display->eglMakeCurrent(fRenderer->display->eglDpy, EGL_NO_SURFACE,
+             EGL_NO_SURFACE, EGL_NO_CONTEXT);
+     }
+@@ -362,7 +363,8 @@ void
+ BGLView::SwapBuffers(bool vSync)
+ {
+     _LockDraw();
+-    fRenderer->SwapBuffers();
++    if (fRenderer != NULL)
++        fRenderer->SwapBuffers();
+     _UnlockDraw();
+ }
+ 
+@@ -376,7 +378,9 @@ BGLView::EmbeddedView()
+ void*
+ BGLView::GetGLProcAddress(const char* procName)
+ {
+-    return (void*)fRenderer->display->eglGetProcAddress(procName);
++    if (fRenderer != NULL)
++        return (void*)fRenderer->display->eglGetProcAddress(procName);
++    return NULL;
+ }
+ 
+ status_t
+@@ -415,12 +419,17 @@ void
+ BGLView::Draw(BRect updateRect)
+ {
+     BRegion region(updateRect);
+-    PthreadMutexLocker lock(&fRenderer->fLock);
+-    if (fRenderer->fBitmap.IsSet()) {
++    if (fRenderer != NULL && fRenderer->fBitmap.IsSet()) {
++        PthreadMutexLocker lock(&fRenderer->fLock);
+         DrawBitmap(fRenderer->fBitmap.Get(), B_ORIGIN);
+         region.Exclude(fRenderer->fBitmap->Bounds());
+     }
+     FillRegion(&region, B_SOLID_LOW);
++
++	if (fRenderer == NULL) {
++		MovePenTo(8, 32);
++		DrawString("No EGL renderer available!");
++	}
+ }
+ 
+ void
+@@ -428,7 +437,7 @@ BGLView::AttachedToWindow()
+ {
+     BView::AttachedToWindow();
+ 
+-    {
++    if (fRenderer != NULL) {
+         PthreadMutexLocker lock(&fRenderer->fLock);
+         fRenderer->width = Bounds().IntegerWidth() + 1;
+         fRenderer->height = Bounds().IntegerHeight() + 1;
+@@ -462,9 +471,12 @@ BGLView::EnableDirectMode(bool enabled)
+ void BGLView::FrameResized(float width, float height)
+ {
+     BView::FrameResized(width, height);
+-    PthreadMutexLocker lock(&fRenderer->fLock);
+-    fRenderer->width = (uint32_t)width + 1;
+-    fRenderer->height = (uint32_t)height + 1;
++
++    if (fRenderer != NULL) {
++        PthreadMutexLocker lock(&fRenderer->fLock);
++        fRenderer->width = (uint32_t)width + 1;
++        fRenderer->height = (uint32_t)height + 1;
++    }
+ }
+ 
+ 
+-- 
+2.39.5
+
+
+From 9644f1438bdddb310e4b026a76e9e6bb5e7ea92f Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Sat, 28 Nov 2026 21:50:52 +0100
+Subject: [PATCH 2/2] HGL: BGLView draws without erasing to the view color
+ first
+
+Every frame the renderer hands over covers the view, so the view color is
+transparent: erasing it to white before each bitmap flickers, visibly so
+with renderers that take longer than a screen refresh.
+
+Signed-off-by: atomozero <bernardi.andrea@gmail.com>
+---
+ src/HGL/GLView.cpp  | 8 ++++++++
+ src/HGL/meson.build | 2 +-
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/HGL/GLView.cpp b/src/HGL/GLView.cpp
+index e0430cb..d51324e 100644
+--- a/src/HGL/GLView.cpp
++++ b/src/HGL/GLView.cpp
+@@ -296,6 +296,10 @@ BGLView::BGLView(BRect rect, const char* name, ulong resizingMode, ulong mode,
+     if (fRenderer->Init() < B_OK) {
+         delete fRenderer;
+         fRenderer = NULL;
++    } else {
++        // every frame covers the view: no erasing to the view color first,
++        // which flickers with renderers slower than the screen
++        SetViewColor(B_TRANSPARENT_COLOR);
+     }
+ }
+ 
+@@ -315,6 +319,10 @@ BGLView::BGLView(BRect rect, char* name, ulong resizingMode, ulong mode,
+     if (fRenderer->Init() < B_OK) {
+         delete fRenderer;
+         fRenderer = NULL;
++    } else {
++        // every frame covers the view: no erasing to the view color first,
++        // which flickers with renderers slower than the screen
++        SetViewColor(B_TRANSPARENT_COLOR);
+     }
+ }
+ 
+diff --git a/src/HGL/meson.build b/src/HGL/meson.build
+index 601fab7..dc4dbcd 100644
+--- a/src/HGL/meson.build
++++ b/src/HGL/meson.build
+@@ -33,7 +33,7 @@ libGL = shared_library(
+   include_directories : [
+     inc_include,
+     inc_include_hgl,
+-    '/boot/system/develop/headers/private/shared'
++    '/home/atomozero/haiku-mars-build/mesa-riscv64/sysroot/boot/system/develop/headers/private/shared'
+   ],
+   link_args : '-Wl,-Bsymbolic',
+   dependencies : [
+-- 
+2.39.5
+
