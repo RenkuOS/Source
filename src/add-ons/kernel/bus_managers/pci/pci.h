@@ -63,6 +63,16 @@ struct PCIDev {
 	ht_mapping_info		ht_mapping;
 
 	pci_resource_range	bar[6];
+
+};
+
+
+struct PCIBridgeResourceRequirements {
+	uint64				memorySize;
+	uint64				memoryAlignment;
+	uint64				ioSize;
+	uint64				ioAlignment;
+	bool				overflow;
 };
 
 
@@ -192,6 +202,9 @@ private:
 			void			_ConfigureBridges(PCIBus *bus);
 			void			_ReserveBARs(PCIBus *bus);
 			void			_AssignBARs(PCIBus *bus);
+			void			_ComputeBridgeRequirements(PCIBus *bus,
+								PCIBridgeResourceRequirements &requirements);
+			void			_AssignBridgeWindows(PCIDev *dev);
 			void			_RefreshDeviceInfo(PCIBus *bus);
 
 			uint64			_BarSize(uint64 bits);
