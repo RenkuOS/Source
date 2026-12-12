@@ -58,11 +58,25 @@ rule ArchitectureSetup architecture
 	# initial state for flags etc.
 	HAIKU_C++_$(architecture) ?= $(HAIKU_CC_$(architecture)) ;
 	HAIKU_LINK_$(architecture) ?= $(HAIKU_CC_$(architecture)) ;
+	if $(HAIKU_CC_IS_CLANG_$(architecture)) = 1
+			&& ! [ Match "(lld)$" : $(HAIKU_LD_$(architecture)) ] {
+		# clang's Haiku driver defaults to lld; link with the configured GNU ld
+		HAIKU_LINK_$(architecture) += -fuse-ld=bfd ;
+	}
 
 	HAIKU_ASFLAGS_$(architecture) += $(archFlags) -nostdinc ;
 	HAIKU_CCFLAGS_$(architecture) += $(ccBaseFlags) -nostdinc ;
 	HAIKU_C++FLAGS_$(architecture) += $(ccBaseFlags) -nostdinc ;
 	HAIKU_LINKFLAGS_$(architecture) += $(ccBaseFlags) ;
+
+	if $(HAIKU_CC_IS_CLANG_$(architecture)) = 1 && $(cpu) = arm64 {
+		# Use GCC's wchar_t (int) and wint_t (unsigned int, the _wint_t.h
+		# fallback) so wint_t mangles and wchar_t behaves as in GCC-built code.
+		local wcharFlags = -Xclang -fwchar-type=int -Xclang -fsigned-wchar
+			-U__WINT_TYPE__ ;
+		HAIKU_CCFLAGS_$(architecture) += $(wcharFlags) ;
+		HAIKU_C++FLAGS_$(architecture) += $(wcharFlags) ;
+	}
 
 	# strip is required
 	if ! $(HAIKU_STRIP_$(architecture)) {

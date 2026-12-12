@@ -359,7 +359,7 @@
 #define	__DEQUALIFY(type, var)	((type)(uintptr_t)(const volatile void *)(var))
 #endif
 
-#if __GNUC_PREREQ__(4,6) && !defined(__cplusplus)
+#if (__GNUC_PREREQ__(4,6) || defined(__clang__)) && !defined(__cplusplus)
 /* Nothing, gcc 4.6 and higher has _Static_assert built-in */
 #elif defined(__COUNTER__)
 #define	_Static_assert(x, y)	__Static_assert(x, __COUNTER__)
