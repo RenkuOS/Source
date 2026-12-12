@@ -167,6 +167,20 @@ frame_margin()
 }
 
 
+namespace BPrivate {
+
+
+/*!	Returns the room around a BTextControl's text view, for _BTextInput_. */
+float
+text_control_frame_margin()
+{
+	return frame_margin();
+}
+
+
+}	// namespace BPrivate
+
+
 // #pragma mark - BTextControl
 
 
@@ -566,7 +580,7 @@ BTextControl::WindowActivated(bool active)
 	if (fText->IsFocus()) {
 		// invalidate to remove/show focus indication
 		BRect rect = fText->Frame();
-		rect.InsetBy(-1, -1);
+		rect.InsetBy(-frame_margin(), -frame_margin());
 		Invalidate(rect);
 
 		// help out embedded text view which doesn't
