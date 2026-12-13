@@ -1113,9 +1113,14 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 		// Only send if there's less than half the window size remaining.
 		// TODO: This should use fReceiveWindow but that stays constant at present
 		// due to another TODO.
-		uint32 windowSizeRemaining = (fReceiveMaxAdvertised - fReceiveNext).Number();
-		if (fReceiveNext == (fReceiveMaxAdvertised + 1))
-			windowSizeRemaining = 0;
+		// The peer may have sent past the advertised edge (we accept what
+		// fits into the queue, and the advertised window is rounded down to
+		// the window shift), or the FIN took one more sequence number: then
+		// no window is left, instead of a wrapped-around huge one.
+		uint32 windowSizeRemaining = 0;
+		if (fReceiveNext < fReceiveMaxAdvertised)
+			windowSizeRemaining
+				= (fReceiveMaxAdvertised - fReceiveNext).Number();
 		if (windowSizeRemaining <= (fReceiveQueue.Size() / 2))
 			_SendAcknowledge();
 	}
@@ -1227,6 +1232,12 @@ TCPEndpoint::DelayedAcknowledge()
 	// "SHOULD" be for at least every second full-size segment. (RFC 5681 § 4.2)
 
 	bigtime_t delay = TCP_DELAYED_ACKNOWLEDGE_TIMEOUT;
+	if (IsLocal()) {
+		// The round trip on a local route takes microseconds: holding an
+		// acknowledgement back for the full timeout only stalls a sender
+		// that waits for it, for instance on a full send buffer.
+		delay = TCP_LOCAL_DELAYED_ACKNOWLEDGE_TIMEOUT;
+	}
 	if ((fReceiveNext - fLastAcknowledgeSent) >= (fReceiveMaxSegmentSize * 2)) {
 		// Trigger an immediate timeout rather than invoking Send directly,
 		// allowing multiple invocations to be coalesced.
@@ -1236,7 +1247,7 @@ TCPEndpoint::DelayedAcknowledge()
 	}
 
 	gStackModule->set_timer(&fDelayedAcknowledgeTimer, delay);
-	T(TimerSet(this, "delayed ack", TCP_DELAYED_ACKNOWLEDGE_TIMEOUT));
+	T(TimerSet(this, "delayed ack", delay));
 	return B_OK;
 }
 
@@ -2070,6 +2081,9 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 		action |= SEND_QUEUED;
 	}
 
+	// a duplicate acknowledgement must not change the window (RFC 5681)
+	const bool windowChanged = advertisedWindow != fSendWindow;
+
 	fSendWindow = advertisedWindow;
 	if (advertisedWindow > fSendMaxWindow)
 		fSendMaxWindow = advertisedWindow;
@@ -2085,7 +2099,7 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 			return DROP | IMMEDIATE_ACKNOWLEDGE;
 
 		if (segment.acknowledge == fSendUnacknowledged) {
-			if (buffer->size == 0 && advertisedWindow == fSendWindow
+			if (buffer->size == 0 && !windowChanged
 				&& (segment.flags & TCP_FLAG_FINISH) == 0 && fSendUnacknowledged != fSendMax) {
 				TRACE("Receive(): duplicate ack!");
 				_DuplicateAcknowledge(segment);
@@ -2538,9 +2552,10 @@ TCPEndpoint::_ShouldSendSegment(tcp_segment_header& segment, uint32 length,
 		if (fReceiveNext == (fReceiveMaxAdvertised + 1))
 			window = 0;
 
-		// if we can advertise a window larger than twice the maximum segment
-		// size, or half the maximum buffer size we send a window update
-		if (window >= (fReceiveMaxSegmentSize << 1)
+		// if the window opened by at least the maximum segment size, or half
+		// the maximum buffer size, we send a window update (RFC 1122,
+		// 4.2.3.3: min(RCV.BUFF/2, Eff.snd.MSS))
+		if (window >= fReceiveMaxSegmentSize
 			|| window >= (socket->receive.buffer_size >> 1))
 			return true;
 	}
