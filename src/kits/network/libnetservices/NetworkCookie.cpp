@@ -19,6 +19,9 @@
 #include <Debug.h>
 #include <HttpTime.h>
 #include <NetworkCookie.h>
+#include <NetworkCookieJar.h>
+
+#include "NetworkCookieJarPrivate.h"
 
 using namespace BPrivate::Network;
 
@@ -513,7 +516,9 @@ BNetworkCookie::IsValidForDomain(const BString& domain) const
 	if (IsHostOnly())
 		return domain == cookieDomain;
 
-	// FIXME do not do substring matching on IP addresses. The RFCs disallow it.
+	// An IP address matches only itself (RFC 6265 section 5.1.3).
+	if (cookie_host_is_ip_address(domain.String()))
+		return domain == cookieDomain;
 
 	// Otherwise, the domains must match exactly, or the domain must have a dot
 	// character just before the common suffix.
@@ -565,8 +570,6 @@ BNetworkCookie::_CanBeSetFromDomain(const BString& domain) const
 	// This is NOT as straightforward as relying on the last dot in the domain.
 	// Here's a list of TLD:
 	// https://github.com/rsimoes/Mozilla-PublicSuffix/blob/master/effective_tld_names.dat
-
-	// FIXME do not do substring matching on IP addresses. The RFCs disallow it.
 
 	// A cookie domain attribute is valid only for the exact host or one of
 	// its parent domains. This is the same boundary rule used when deciding

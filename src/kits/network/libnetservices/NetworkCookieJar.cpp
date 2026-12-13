@@ -866,6 +866,13 @@ BNetworkCookieJar::UrlIterator::_SuperDomain()
 		// Makes a copy of the characters from the key. This is important,
 		// because HashString doesn't like SetTo to be called with a substring
 		// of its original string (use-after-free + memcpy overwrite).
+
+	// An IP address has no parent domains (RFC 6265 section 5.1.3). The key
+	// starts with a dot only before the first lookup, of the host itself.
+	if (domain.ByteAt(0) != '.'
+		&& cookie_host_is_ip_address(domain.String()))
+		return false;
+
 	int32 firstDot = domain.FindFirst('.');
 	if (firstDot < 0)
 		return false;
