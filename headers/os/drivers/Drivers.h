@@ -108,6 +108,7 @@ enum {
 	B_GET_DEVICE_NAME,				/* get name, string buffer */
 	B_TRIM_DEVICE,					/* trims blocks, see fs_trim_data */
 	B_GET_DEVICE_SERIAL_NUMBER,		/* get SN (or any other UUID), string buffer */
+	B_GET_DEVICE_FIRMWARE_REVISION,	/* get firmware revision, string buffer */
 
 	B_GET_NEXT_OPEN_DEVICE = 1000,	/* obsolete, will be removed */
 	B_ADD_FIXED_DRIVER,				/* obsolete, will be removed */

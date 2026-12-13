@@ -45,6 +45,9 @@
 static const char* kBoundary = "codycamframe";
 static const int32 kMaxClients = 8;
 static const bigtime_t kFrameTimeout = 5000000;
+static const time_t kSendTimeout = 5;
+	// s: a viewer that stops reading is dropped, so Stop() does not wait on
+	// a send() that shutdown() does not wake up
 
 
 static const char* kPage =
@@ -278,8 +281,10 @@ WebStreamServer::WebStreamServer()
 	fQuitting(false),
 	fFrame(NULL),
 	fFrameSize(0),
+	fFrameCapacity(0),
 	fFrameSequence(0),
 	fClientCount(0),
+	fFinishedCount(0),
 	fStreamCount(0)
 {
 	pthread_mutex_init(&fLock, NULL);
@@ -398,9 +403,13 @@ WebStreamServer::Stop()
 	for (int32 i = 0; i < fClientCount; i++)
 		shutdown(fClients[i], SHUT_RDWR);
 	pthread_cond_broadcast(&fFrameCondition);
+	// bounded: a client thread waits at most kSendTimeout in send() and
+	// 10 s for its request, and then ends
 	while (fClientCount > 0)
 		pthread_cond_wait(&fClientsCondition, &fLock);
 	pthread_mutex_unlock(&fLock);
+
+	_JoinFinishedClients();
 
 	// no client uses it any more
 	_FreeContext(fContext);
@@ -430,14 +439,19 @@ WebStreamServer::CountClients()
 void
 WebStreamServer::SetFrame(const void* data, size_t size)
 {
-	uint8* frame = (uint8*)malloc(size);
-	if (frame == NULL)
-		return;
-	memcpy(frame, data, size);
-
+	// The buffer is reused, and only grows: a new one for each picture
+	// kept the heap several megabytes larger.
 	pthread_mutex_lock(&fLock);
-	free(fFrame);
-	fFrame = frame;
+	if (size > fFrameCapacity) {
+		uint8* frame = (uint8*)realloc(fFrame, size);
+		if (frame == NULL) {
+			pthread_mutex_unlock(&fLock);
+			return;
+		}
+		fFrame = frame;
+		fFrameCapacity = size;
+	}
+	memcpy(fFrame, data, size);
 	fFrameSize = size;
 	fFrameSequence++;
 	pthread_cond_broadcast(&fFrameCondition);
@@ -458,6 +472,7 @@ WebStreamServer::_Accept()
 {
 	while (!fQuitting) {
 		int fd = accept(fSocket, NULL, NULL);
+		_JoinFinishedClients();
 		if (fd < 0) {
 			if (errno == EINTR)
 				continue;
@@ -491,7 +506,7 @@ WebStreamServer::_Accept()
 		}
 		if (thread < 0) {
 			delete data;
-			_RemoveClient(fd);
+			_RemoveClient(fd, false);
 			continue;
 		}
 		resume_thread(thread);
@@ -511,6 +526,9 @@ WebStreamServer::_ClientThread(void* _data)
 	// dropped
 	struct timeval timeout = { 10, 0 };
 	setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+	struct timeval sendTimeout = { kSendTimeout, 0 };
+	setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout,
+		sizeof(sendTimeout));
 
 	connection client = { socket, NULL };
 #ifdef OPENSSL_ENABLED
@@ -537,7 +555,7 @@ WebStreamServer::_ClientThread(void* _data)
 		ERR_clear_error();
 	}
 #endif
-	server->_RemoveClient(socket);
+	server->_RemoveClient(socket, true);
 	return B_OK;
 }
 
@@ -614,12 +632,16 @@ WebStreamServer::_SendStream(connection& client)
 	BString partHeader;
 	partHeader.SetToFormat("--%s\r\nContent-Type: image/jpeg\r\n", kBoundary);
 
+	// the copy of each picture goes into the same buffer
+	uint8* buffer = NULL;
+	size_t capacity = 0;
 	bool ok = true;
 	while (ok && !fQuitting) {
 		if (!_WaitForFrame(sequence, kFrameTimeout))
 			continue;
-		ok = _SendFrame(client, partHeader.String());
+		ok = _SendFrame(client, partHeader.String(), buffer, capacity);
 	}
+	free(buffer);
 
 	pthread_mutex_lock(&fLock);
 	fStreamCount--;
@@ -648,8 +670,13 @@ WebStreamServer::_SendSnapshot(connection& client)
 			"Content-Type: text/plain\r\nConnection: close\r\n\r\n"
 			"No picture from the camera\n");
 	}
-	return _SendFrame(client, "HTTP/1.0 200 OK\r\nContent-Type: image/jpeg\r\n"
-		"Cache-Control: no-cache\r\nConnection: close\r\n");
+	uint8* buffer = NULL;
+	size_t capacity = 0;
+	bool ok = _SendFrame(client, "HTTP/1.0 200 OK\r\n"
+		"Content-Type: image/jpeg\r\nCache-Control: no-cache\r\n"
+		"Connection: close\r\n", buffer, capacity);
+	free(buffer);
+	return ok;
 }
 
 
@@ -677,31 +704,37 @@ WebStreamServer::_WaitForFrame(uint32& sequence, bigtime_t timeout)
 
 
 /*!	Sends the latest picture after \a header, to which its length is added.
+	The picture is copied into \a buffer, of \a capacity bytes, which is
+	enlarged when it is too small.
 */
 bool
-WebStreamServer::_SendFrame(connection& client, const char* header)
+WebStreamServer::_SendFrame(connection& client, const char* header,
+	uint8*& buffer, size_t& capacity)
 {
 	pthread_mutex_lock(&fLock);
 	size_t size = fFrameSize;
-	uint8* frame = (uint8*)malloc(size);
-	if (frame != NULL)
-		memcpy(frame, fFrame, size);
+	if (size > capacity) {
+		uint8* larger = (uint8*)realloc(buffer, size);
+		if (larger == NULL) {
+			pthread_mutex_unlock(&fLock);
+			return false;
+		}
+		buffer = larger;
+		capacity = size;
+	}
+	memcpy(buffer, fFrame, size);
 	pthread_mutex_unlock(&fLock);
-	if (frame == NULL)
-		return false;
 
 	BString lengthHeader;
 	lengthHeader.SetToFormat("%sContent-Length: %" B_PRIuSIZE "\r\n\r\n",
 		header, size);
-	bool ok = send_string(client, lengthHeader.String())
-		&& send_all(client, frame, size) && send_string(client, "\r\n");
-	free(frame);
-	return ok;
+	return send_string(client, lengthHeader.String())
+		&& send_all(client, buffer, size) && send_string(client, "\r\n");
 }
 
 
 void
-WebStreamServer::_RemoveClient(int socket)
+WebStreamServer::_RemoveClient(int socket, bool clientThread)
 {
 	// closed only once Stop() can no longer find it
 	pthread_mutex_lock(&fLock);
@@ -712,6 +745,30 @@ WebStreamServer::_RemoveClient(int socket)
 		}
 	}
 	close(socket);
+	// the thread is joined by the next accept or by Stop(): at most
+	// kMaxClients end between two of them
+	if (clientThread && fFinishedCount < (int32)B_COUNT_OF(fFinishedThreads))
+		fFinishedThreads[fFinishedCount++] = find_thread(NULL);
 	pthread_cond_broadcast(&fClientsCondition);
 	pthread_mutex_unlock(&fLock);
+}
+
+
+/*!	Joins the client threads that ended, so that they leave no death entry
+	behind.
+*/
+void
+WebStreamServer::_JoinFinishedClients()
+{
+	thread_id threads[B_COUNT_OF(fFinishedThreads)];
+	pthread_mutex_lock(&fLock);
+	int32 count = fFinishedCount;
+	memcpy(threads, fFinishedThreads, count * sizeof(thread_id));
+	fFinishedCount = 0;
+	pthread_mutex_unlock(&fLock);
+
+	for (int32 i = 0; i < count; i++) {
+		status_t status;
+		wait_for_thread(threads[i], &status);
+	}
 }

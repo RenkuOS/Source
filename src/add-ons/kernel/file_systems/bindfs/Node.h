@@ -9,6 +9,9 @@
 #include <fs_interface.h>
 
 
+struct vnode;
+
+
 class Node {
 public:
 								Node(ino_t sourceID, mode_t mode);
@@ -20,9 +23,15 @@ public:
 			ino_t				SourceID() const	{ return fSourceID; }
 			mode_t				Mode() const		{ return fMode; }
 
+			void				SetSourceVnode(struct vnode* sourceVnode);
+			struct vnode*		SourceVnode() const	{ return fSourceVnode; }
+			fs_vnode*			SourceNode() const	{ return fSourceNode; }
+
 protected:
 			ino_t				fSourceID;
 			mode_t				fMode;
+			struct vnode*		fSourceVnode;
+			fs_vnode*			fSourceNode;
 };
 
 

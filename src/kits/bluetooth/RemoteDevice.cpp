@@ -19,6 +19,7 @@
 #include <bluetooth/bluetooth_error.h>
 
 #include <Catalog.h>
+#include <bluetoothserver_p.h>
 #include <CommandManager.h>
 #include <Locale.h>
 

@@ -978,6 +978,9 @@ IPCP::RCAEvent(net_buffer *packet)
 			case IPCP_ADDRESS:
 			case IPCP_PRIMARY_DNS:
 			case IPCP_SECONDARY_DNS:
+				// a shorter item would be read past its end
+				if (item->length < 2 + sizeof(in_addr_t))
+					break;
 				requestedAddress = (in_addr_t*) item->data;
 				if ((*wishedAddress == INADDR_ANY && *requestedAddress != INADDR_ANY)
 						|| *wishedAddress == *requestedAddress)
@@ -1448,6 +1451,9 @@ IPCP::SendConfigureAck(net_buffer *packet)
 			case IPCP_ADDRESS:
 			case IPCP_PRIMARY_DNS:
 			case IPCP_SECONDARY_DNS:
+				// a shorter item would be read past its end
+				if (item->length < 2 + sizeof(in_addr_t))
+					break;
 				requestedAddress = (in_addr_t*) item->data;
 				if ((*wishedAddress == INADDR_ANY && *requestedAddress != INADDR_ANY)
 						|| *wishedAddress == *requestedAddress)

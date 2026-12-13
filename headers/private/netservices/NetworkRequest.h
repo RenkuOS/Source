@@ -43,6 +43,7 @@ protected:
 			BNetworkAddress		fRemoteAddr;
 
 			BNetBuffer			fInputBuffer;
+			bigtime_t			fTimeout;
 };
 
 

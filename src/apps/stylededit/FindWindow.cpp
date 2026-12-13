@@ -61,7 +61,7 @@ FindWindow::FindWindow(BRect frame, BHandler* _handler, BString* searchString,
 	);
 
 	fSearchButton->MakeDefault(true);
-	fHandler = _handler;
+	fTarget = BMessenger(_handler);
 
 	const char* text = searchString->String();
 
@@ -113,8 +113,7 @@ FindWindow::DispatchMessage(BMessage* message, BHandler* handler)
 bool
 FindWindow::QuitRequested()
 {
-	BMessenger messenger(fHandler);
-	messenger.SendMessage(MSG_FIND_WINDOW_QUIT);
+	fTarget.SendMessage(MSG_FIND_WINDOW_QUIT);
 
 	return true;
 }
@@ -141,7 +140,7 @@ FindWindow::_SendMessage()
 	message.AddBool("wrap", fWrapBox->Value() == B_CONTROL_ON);
 	message.AddBool("backsearch", fBackSearchBox->Value() == B_CONTROL_ON);
 
-	fHandler->Looper()->PostMessage(&message, fHandler);
+	fTarget.SendMessage(&message);
 
 	PostMessage(MSG_HIDE_WINDOW);
 }

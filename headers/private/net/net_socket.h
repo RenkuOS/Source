@@ -113,6 +113,9 @@ struct net_socket_module_info {
 	int			(*shutdown)(net_socket* socket, int direction);
 	status_t	(*socketpair)(int family, int type, int protocol,
 					net_socket* _sockets[2]);
+
+	// the team that opened the socket (or its listening parent)
+	team_id		(*get_owner)(net_socket* socket);
 };
 
 

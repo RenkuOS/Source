@@ -412,7 +412,8 @@ Job::Launch()
 	}
 
 	// Launch via entry_ref
-	return _Launch(NULL, &ref, count, &args[0], &environment[0]);
+	return _Launch(NULL, &ref, count, count > 0 ? &args[0] : NULL,
+		&environment[0]);
 }
 
 

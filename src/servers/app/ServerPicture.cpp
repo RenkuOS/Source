@@ -14,6 +14,7 @@
 
 #include <new>
 #include <stdio.h>
+#include <syslog.h>
 #include <stack>
 
 #include "AlphaMask.h"
@@ -643,7 +644,9 @@ CanvasCallbacks::DrawPixels(const BRect& src, const BRect& _dest, uint32 width,
 	if (!bitmap.IsValid())
 		return;
 
-	memcpy(bitmap.Bits(), data, std::min(height * bytesPerRow, length));
+	// (height * bytesPerRow can be larger than the bitmap: copy what fits)
+	memcpy(bitmap.Bits(), data,
+		std::min((size_t)bitmap.BitsLength(), length));
 
 	BRect dest = _dest;
 	fCanvas->PenToScreenTransform().Apply(&dest);
@@ -1258,8 +1261,11 @@ ServerPicture::Play(Canvas* target)
 void
 ServerPicture::PushPicture(ServerPicture* picture)
 {
-	if (fPushed != NULL)
-		debugger("already pushed a picture");
+	if (fPushed != NULL) {
+		// can only happen with a broken client: do not stop the app_server
+		syslog(LOG_ERR, "ServerPicture: already pushed a picture\n");
+		return;
+	}
 
 	fPushed.SetTo(picture, false);
 }

@@ -163,6 +163,7 @@ private:
 			// Controller resets
 			status_t			ControllerReset();
 			status_t			ControllerHalt();
+			bool				_ControllerGone();
 
 			// Interrupt functions
 	static	int32				InterruptHandler(void *data);
@@ -313,6 +314,8 @@ private:
 
 			sem_id				fCmdCompSem;
 			bool				fStopThreads;
+			int32				fGone;
+				// the controller has disappeared from the bus
 
 			// Root Hub
 			XHCIRootHub *		fRootHub;
@@ -321,6 +324,8 @@ private:
 			uint8				fPortCount;
 			uint8				fSlotCount;
 			usb_speed			fPortSpeeds[XHCI_MAX_PORTS];
+			bool				fPortGoneChange[XHCI_MAX_PORTS];
+				// a disconnect still to be reported after the controller left
 
 			// Scratchpad
 			uint32				fScratchpadCount;

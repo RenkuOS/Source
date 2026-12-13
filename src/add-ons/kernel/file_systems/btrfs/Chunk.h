@@ -25,7 +25,10 @@ public:
 			status_t			FindBlock(off_t logical, off_t& physical);
 			fsblock_t			Offset() const { return fChunkOffset; }
 			fsblock_t			End() const
-									{ return fChunkOffset + fChunk->Length(); }
+									{ return fChunk != NULL
+										? fChunkOffset + fChunk->Length()
+										: fChunkOffset; }
+			status_t			InitCheck() const { return fInitStatus; }
 private:
 			btrfs_chunk*	fChunk;
 			fsblock_t			fChunkOffset;

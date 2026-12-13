@@ -53,8 +53,10 @@ private:
 			bool				_WaitForFrame(uint32& sequence,
 									bigtime_t timeout);
 			bool				_SendFrame(connection& client,
-									const char* header);
-			void				_RemoveClient(int socket);
+									const char* header,
+									uint8*& buffer, size_t& capacity);
+			void				_RemoveClient(int socket, bool clientThread);
+			void				_JoinFinishedClients();
 	static	void				_FreeContext(void* context);
 
 			int					fSocket;
@@ -69,9 +71,13 @@ private:
 			pthread_cond_t		fClientsCondition;
 			uint8*				fFrame;
 			size_t				fFrameSize;
+			size_t				fFrameCapacity;
 			uint32				fFrameSequence;
 			int					fClients[8];
 			int32				fClientCount;
+			thread_id			fFinishedThreads[16];
+				// client threads that ended and still have to be joined
+			int32				fFinishedCount;
 			int32				fStreamCount;
 };
 

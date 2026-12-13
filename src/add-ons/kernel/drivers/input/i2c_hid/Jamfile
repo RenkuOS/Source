@@ -2,6 +2,10 @@ SubDir HAIKU_TOP src add-ons kernel drivers input i2c_hid ;
 
 SubDirC++Flags -fno-rtti ;
 
+# Precision Touchpads: only tested over I2C so far. usb_hid would also need
+# its SendReport() to send feature reports as such.
+SubDirC++Flags -DHID_TOUCHPAD_PROTOCOL_HANDLER ;
+
 SubDirSysHdrs $(HAIKU_TOP) headers os drivers ;
 SubDirSysHdrs $(HAIKU_TOP) src add-ons kernel drivers input hid_shared ;
 UsePrivateHeaders [ FDirName kernel util ] input drivers device i2c ;
@@ -31,4 +35,5 @@ KernelAddon i2c_hid :
 	MouseProtocolHandler.cpp
 	MouseReportDecoder.cpp
 	TabletProtocolHandler.cpp
+	TouchpadProtocolHandler.cpp
 ;

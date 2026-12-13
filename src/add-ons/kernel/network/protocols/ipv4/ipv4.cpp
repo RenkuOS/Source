@@ -14,6 +14,8 @@
 #include <net_datalink.h>
 #include <net_datalink_protocol.h>
 #include <net_device.h>
+#include <net/if_dl.h>
+#include <net/if_types.h>
 #include <net_protocol.h>
 #include <net_stack.h>
 #include <NetBufferUtilities.h>
@@ -179,10 +181,7 @@ struct ipv4_protocol : net_protocol {
 	{
 	}
 
-	~ipv4_protocol()
-	{
-		delete raw;
-	}
+	~ipv4_protocol();
 
 	RawSocket*			raw;
 	uint8				service_type;
@@ -226,6 +225,38 @@ static mutex sMulticastGroupsLock;
 
 typedef MultiHashTable<MulticastStateHash> MulticastState;
 static MulticastState* sMulticastState;
+
+static IPv4Multicast::InterfaceRelease* sPendingInterfaceReleases;
+
+
+/*!	Locks sMulticastGroupsLock, and releases the interface references that
+	multicast groups gave up while it was held once it is unlocked again.
+	Releasing the last reference destroys the interface, which unregisters
+	its device handlers and so takes the device's receive lock, while
+	deliver_multicast() takes sMulticastGroupsLock with that lock held.
+	Use it wherever a group can be deleted.
+*/
+class MulticastGroupsLocker {
+public:
+	MulticastGroupsLocker()
+	{
+		mutex_lock(&sMulticastGroupsLock);
+	}
+
+	~MulticastGroupsLocker()
+	{
+		IPv4Multicast::InterfaceRelease* release = sPendingInterfaceReleases;
+		sPendingInterfaceReleases = NULL;
+		mutex_unlock(&sMulticastGroupsLock);
+
+		while (release != NULL) {
+			IPv4Multicast::InterfaceRelease* next = release->next;
+			sDatalinkModule->put_interface(release->interface);
+			delete release;
+			release = next;
+		}
+	}
+};
 
 static net_protocol_module_info* sReceivingProtocol[256];
 static mutex sReceivingProtocolLock;
@@ -707,6 +738,11 @@ send_fragments(ipv4_protocol* protocol, struct net_route* route,
 	uint32 fragmentOffset = 0;
 	status_t status = B_OK;
 
+	// Reject before allocating anything: the fragment offset granularity
+	// requires the MTU to fit at least one 8-byte fragment besides the header.
+	if (mtu < (uint32)headerLength + 8)
+		return EMSGSIZE;
+
 	net_buffer* headerBuffer = gBufferModule->split(buffer, headerLength);
 	if (headerBuffer == NULL)
 		return B_NO_MEMORY;
@@ -882,6 +918,36 @@ fill_sockaddr_in(sockaddr_in* target, in_addr_t address)
 }
 
 
+static bool
+is_invalid_source_address(in_addr_t source, net_buffer* buffer,
+	bool wasLocallyDelivered)
+{
+	uint32 hostSource = ntohl(source);
+	if (IN_MULTICAST(hostSource) || source == INADDR_BROADCAST)
+		return true;
+
+	net_interface_address* interfaceAddress = buffer->interface_address;
+	if (interfaceAddress != NULL && interfaceAddress->destination != NULL
+		&& (interfaceAddress->interface->device->flags & IFF_BROADCAST) != 0) {
+		const sockaddr_in* broadcastAddress
+			= (const sockaddr_in*)interfaceAddress->destination;
+		if (broadcastAddress->sin_addr.s_addr == source)
+			return true;
+	}
+
+	if ((hostSource & 0xff000000) == ((uint32)IN_LOOPBACKNET << 24)) {
+		const sockaddr_dl* sourceLink = (const sockaddr_dl*)buffer->source;
+		if (!wasLocallyDelivered
+			&& (buffer->source == NULL || sourceLink->sdl_family != AF_LINK
+				|| sourceLink->sdl_type != IFT_LOOP
+				|| sourceLink->sdl_index != buffer->index))
+			return true;
+	}
+
+	return false;
+}
+
+
 static status_t
 get_int_option(void* target, size_t length, int value)
 {
@@ -972,7 +1038,7 @@ receiving_protocol(uint8 protocol)
 status_t
 IPv4Multicast::JoinGroup(IPv4GroupInterface* state)
 {
-	MutexLocker _(sMulticastGroupsLock);
+	ASSERT_LOCKED_MUTEX(&sMulticastGroupsLock);
 
 	sockaddr_in groupAddr;
 	status_t status = sDatalinkModule->join_multicast(state->Interface(),
@@ -988,7 +1054,7 @@ IPv4Multicast::JoinGroup(IPv4GroupInterface* state)
 status_t
 IPv4Multicast::LeaveGroup(IPv4GroupInterface* state)
 {
-	MutexLocker _(sMulticastGroupsLock);
+	ASSERT_LOCKED_MUTEX(&sMulticastGroupsLock);
 
 	sMulticastState->Remove(state);
 
@@ -999,13 +1065,19 @@ IPv4Multicast::LeaveGroup(IPv4GroupInterface* state)
 
 
 net_interface*
-IPv4Multicast::AcquireInterface(net_interface* interface)
+IPv4Multicast::AcquireInterface(net_interface* interface,
+	InterfaceRelease* release)
 {
+	ASSERT_LOCKED_MUTEX(&sMulticastGroupsLock);
+
 	net_interface* acquired = sDatalinkModule->get_interface(sDomain,
 		interface->index);
 	if (acquired != interface) {
 		// the interface is going away, or the index has been reused
-		sDatalinkModule->put_interface(acquired);
+		if (acquired != NULL)
+			ReleaseInterface(acquired, release);
+		else
+			delete release;
 		return NULL;
 	}
 
@@ -1013,10 +1085,18 @@ IPv4Multicast::AcquireInterface(net_interface* interface)
 }
 
 
+/*!	Gives up an interface reference. It is released, and \a release freed,
+	when the MulticastGroupsLocker that holds sMulticastGroupsLock unlocks.
+*/
 void
-IPv4Multicast::ReleaseInterface(net_interface* interface)
+IPv4Multicast::ReleaseInterface(net_interface* interface,
+	InterfaceRelease* release)
 {
-	sDatalinkModule->put_interface(interface);
+	ASSERT_LOCKED_MUTEX(&sMulticastGroupsLock);
+
+	release->interface = interface;
+	release->next = sPendingInterfaceReleases;
+	sPendingInterfaceReleases = release;
 }
 
 
@@ -1146,8 +1226,14 @@ ipv4_delta_membership(ipv4_protocol* protocol, int option,
 	if (interface == NULL)
 		return B_DEVICE_NOT_FOUND;
 
-	status_t status = ipv4_delta_membership(protocol, option, interface,
-		groupAddr, sourceAddr);
+	status_t status;
+	{
+		MulticastGroupsLocker _;
+		status = ipv4_delta_membership(protocol, option, interface, groupAddr,
+			sourceAddr);
+	}
+
+	// not under sMulticastGroupsLock, see MulticastGroupsLocker
 	sDatalinkModule->put_interface(interface);
 	return status;
 }
@@ -1177,8 +1263,14 @@ ipv4_generic_delta_membership(ipv4_protocol* protocol, int option,
 	if (_sourceAddr != NULL)
 		sourceAddr = &((const sockaddr_in*)_sourceAddr)->sin_addr;
 
-	status_t status = ipv4_delta_membership(protocol,
-		generic_to_ipv4(option), interface, groupAddr, sourceAddr);
+	status_t status;
+	{
+		MulticastGroupsLocker _;
+		status = ipv4_delta_membership(protocol, generic_to_ipv4(option),
+			interface, groupAddr, sourceAddr);
+	}
+
+	// not under sMulticastGroupsLock, see MulticastGroupsLocker
 	sDatalinkModule->put_interface(interface);
 	return status;
 }
@@ -1213,6 +1305,16 @@ ipv4_uninit_protocol(net_protocol* _protocol)
 	delete protocol;
 
 	return B_OK;
+}
+
+
+ipv4_protocol::~ipv4_protocol()
+{
+	delete raw;
+	delete multicast_address;
+
+	MulticastGroupsLocker _;
+	multicast_filter.ClearStates();
 }
 
 
@@ -1268,8 +1370,16 @@ ipv4_close(net_protocol* _protocol)
 
 
 status_t
-ipv4_free(net_protocol* protocol)
+ipv4_free(net_protocol* _protocol)
 {
+	ipv4_protocol* protocol = (ipv4_protocol*)_protocol;
+
+	// Leave the socket's multicast groups now. The protocols above this one
+	// are uninitialized first, and deliver_multicast() would reach them
+	// through a group that is still registered.
+	MulticastGroupsLocker _;
+	protocol->multicast_filter.ClearStates();
+
 	return B_OK;
 }
 
@@ -1471,23 +1581,24 @@ ipv4_setsockopt(net_protocol* _protocol, int level, int option,
 			// Using INADDR_ANY to remove the previous setting.
 			if (address->sin_addr.s_addr == htonl(INADDR_ANY)) {
 				delete address;
-				delete protocol->multicast_address;
-				protocol->multicast_address = NULL;
-				return B_OK;
+				address = NULL;
+			} else {
+				// The address must belong to an interface. Checked before
+				// locking: the reference must not be released under
+				// sMulticastGroupsLock, see MulticastGroupsLocker.
+				struct net_interface* interface
+					= sDatalinkModule->get_interface_with_address(
+						(sockaddr*)address);
+				if (interface == NULL) {
+					delete address;
+					return EADDRNOTAVAIL;
+				}
+				sDatalinkModule->put_interface(interface);
 			}
 
-			struct net_interface* interface
-				= sDatalinkModule->get_interface_with_address(
-					(sockaddr*)address);
-			if (interface == NULL) {
-				delete address;
-				return EADDRNOTAVAIL;
-			}
-
+			MutexLocker _(sMulticastGroupsLock);
 			delete protocol->multicast_address;
 			protocol->multicast_address = (struct sockaddr*)address;
-
-			sDatalinkModule->put_interface(interface);
 			return B_OK;
 		}
 		if (option == IP_MULTICAST_TTL) {
@@ -1878,6 +1989,8 @@ ipv4_receive_data(net_buffer* buffer)
 
 	uint16 headerLength = 0;
 	{
+	bool wasLocallyDelivered = buffer->interface_address != NULL;
+
 	NetBufferHeaderReader<ipv4_header> bufferHeader(buffer);
 	if (bufferHeader.Status() != B_OK)
 		return bufferHeader.Status();
@@ -1936,6 +2049,12 @@ ipv4_receive_data(net_buffer* buffer)
 			// copy over special address types (MSG_BCAST or MSG_MCAST):
 			buffer->msg_flags |= matchedAddressType;
 		}
+	}
+
+	if (is_invalid_source_address(header.source, buffer, wasLocallyDelivered)) {
+		TRACE("  ipv4_receive_data(): invalid source address %x",
+			ntohl(header.source));
+		return B_BAD_DATA;
 	}
 
 	// set net_buffer's source/destination address

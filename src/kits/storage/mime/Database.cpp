@@ -34,6 +34,9 @@
 #include <mime/DatabaseLocation.h>
 #include <storage_support.h>
 
+#include "../sniffer/Parser.h"
+#include "../sniffer/Rule.h"
+
 
 //#define DBG(x) x
 #define DBG(x)
@@ -202,17 +205,20 @@ Database::_SetStringValue(const char *type, int32 what, const char* attribute,
 	if (type == NULL || value == NULL || length >= maxLength)
 		return B_BAD_VALUE;
 
+	// leave room for the terminating NUL, the attribute might lack it
 	char oldValue[maxLength];
-	status_t status = fLocation->ReadAttribute(type, attribute, oldValue,
-		maxLength, attributeType);
-	if (status >= B_OK && !strcmp(value, oldValue)) {
+	ssize_t bytesRead = fLocation->ReadAttribute(type, attribute, oldValue,
+		maxLength - 1, attributeType);
+	if (bytesRead >= 0)
+		oldValue[bytesRead] = '\0';
+	if (bytesRead >= 0 && !strcmp(value, oldValue)) {
 		// nothing has changed, no need to write back the data
 		return B_OK;
 	}
 
 	bool didCreate = false;
-	status = fLocation->WriteAttribute(type, attribute, value, length + 1,
-		attributeType, &didCreate);
+	status_t status = fLocation->WriteAttribute(type, attribute, value,
+		length + 1, attributeType, &didCreate);
 
 	if (status == B_OK) {
 		if (didCreate)
@@ -580,6 +586,14 @@ Database::SetSnifferRule(const char *type, const char *rule)
 
 	if (type == NULL || rule == NULL)
 		return B_BAD_VALUE;
+
+	// Don't store a rule that doesn't parse.
+	{
+		Sniffer::Rule parsedRule;
+		status_t status = Sniffer::parse(rule, &parsedRule);
+		if (status != B_OK)
+			return status;
+	}
 
 	bool didCreate = false;
 	status_t status = fLocation->WriteAttribute(type, kSnifferRuleAttr, rule,

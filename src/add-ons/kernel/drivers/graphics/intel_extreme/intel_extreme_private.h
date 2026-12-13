@@ -30,8 +30,14 @@ struct intel_info {
 	area_id			registers_area;
 	struct intel_shared_info* shared_info;
 	area_id			shared_area;
+	sem_id			vblank_sem;
+		// kept here as userland can write to shared_info
 
 	struct overlay_registers* overlay_registers;
+	addr_t			ring_buffer_base;
+	addr_t			cursor_memory_base;
+		// aperture memory the driver allocated for itself, with the overlay
+		// registers; INTEL_FREE_GRAPHICS_MEMORY must not free these
 
 	bool			fake_interrupts;
 	uint8			irq;

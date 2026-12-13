@@ -85,6 +85,7 @@ VideoConsumer::VideoConsumer(const char* name, BView* view,
 	fFtpBitmap(NULL),
 	fStreamServer(NULL),
 	fStreamBitmap(NULL),
+	fStreamScaled(NULL),
 	fStreamThread(-1),
 	fStreamEncoding(false),
 	fLastStreamFrame(0),
@@ -143,6 +144,8 @@ VideoConsumer::~VideoConsumer()
 
 	_WaitForStreamFrame();
 	delete fStreamBitmap;
+	delete fStreamScaled;
+	fStreamScaled = NULL;
 
 	DeleteBuffers();
 }
@@ -392,6 +395,8 @@ VideoConsumer::CreateBuffers(const media_format& withFormat)
 
 	_WaitForStreamFrame();
 	delete fStreamBitmap;
+	delete fStreamScaled;
+	fStreamScaled = NULL;
 	fStreamBitmap = new BBitmap(BRect(0, 0, xSize - 1, ySize - 1), B_RGB32);
 
 	FUNCTION("VideoConsumer::CreateBuffers - EXIT\n");
@@ -463,6 +468,8 @@ VideoConsumer::Disconnected(const media_source& producer,
 		_WaitForStreamFrame();
 		delete fStreamBitmap;
 		fStreamBitmap = NULL;
+		delete fStreamScaled;
+		fStreamScaled = NULL;
 		fConnectionActive = false;
 	}
 
@@ -654,6 +661,12 @@ VideoConsumer::HandleEvent(const media_timed_event* event, bigtime_t lateness,
 					memcpy(fStreamBitmap->Bits(), buffer->Data(),
 						min_c((size_t)fStreamBitmap->BitsLength(),
 							buffer->SizeUsed()));
+					// the previous encoder has ended: join it, or each
+					// picture would leave a death entry behind
+					if (fStreamThread >= 0) {
+						status_t status;
+						wait_for_thread(fStreamThread, &status);
+					}
 					fStreamEncoding = true;
 					fStreamThread = spawn_thread(_StreamRun,
 						"CodyCam web stream encoder", B_NORMAL_PRIORITY, this);
@@ -775,23 +788,32 @@ picture_name(const char* fileName, bool manual)
 }
 
 
-/*!	A copy of \a source scaled down to \a width pixels, keeping its aspect
-	ratio, or NULL when it is not wider than that or \a width is 0.
+/*!	The size of \a source scaled down to \a width pixels, keeping its aspect
+	ratio. False when it is not wider than that or \a width is 0.
 */
-static BBitmap*
-scaled_picture(const BBitmap* source, int32 width)
+static bool
+scaled_frame(const BBitmap* source, int32 width, BRect& frame)
 {
 	BRect bounds = source->Bounds();
 	int32 sourceWidth = bounds.IntegerWidth() + 1;
 	if (width <= 0 || width >= sourceWidth)
-		return NULL;
+		return false;
 
 	int32 height = (int32)((int64)(bounds.IntegerHeight() + 1) * width
 		/ sourceWidth);
 	if (height < 1)
 		height = 1;
 
-	BRect frame(0, 0, width - 1, height - 1);
+	frame.Set(0, 0, width - 1, height - 1);
+	return true;
+}
+
+
+/*!	A bitmap of \a frame's size, with a view to draw scaled pictures into it.
+*/
+static BBitmap*
+scaler_bitmap(BRect frame)
+{
 	BBitmap* bitmap = new(std::nothrow) BBitmap(frame, B_RGB32, true);
 	if (bitmap == NULL || bitmap->InitCheck() != B_OK) {
 		delete bitmap;
@@ -805,13 +827,42 @@ scaled_picture(const BBitmap* source, int32 width)
 		return NULL;
 	}
 	bitmap->AddChild(view);
-	if (!bitmap->Lock()) {
-		delete bitmap;
-		return NULL;
-	}
-	view->DrawBitmap(source, bounds, frame, B_FILTER_BITMAP_BILINEAR);
+	return bitmap;
+}
+
+
+/*!	Draws \a source scaled to the size of \a target, which came from
+	scaler_bitmap().
+*/
+static bool
+draw_scaled(const BBitmap* source, BBitmap* target)
+{
+	if (!target->Lock())
+		return false;
+	BView* view = target->ChildAt(0);
+	view->DrawBitmap(source, source->Bounds(), target->Bounds(),
+		B_FILTER_BITMAP_BILINEAR);
 	view->Sync();
-	bitmap->Unlock();
+	target->Unlock();
+	return true;
+}
+
+
+/*!	A copy of \a source scaled down to \a width pixels, keeping its aspect
+	ratio, or NULL when it is not wider than that or \a width is 0.
+*/
+static BBitmap*
+scaled_picture(const BBitmap* source, int32 width)
+{
+	BRect frame;
+	if (!scaled_frame(source, width, frame))
+		return NULL;
+
+	BBitmap* bitmap = scaler_bitmap(frame);
+	if (bitmap != NULL && !draw_scaled(source, bitmap)) {
+		delete bitmap;
+		bitmap = NULL;
+	}
 	return bitmap;
 }
 
@@ -827,19 +878,33 @@ VideoConsumer::_StreamRun(void* data)
 void
 VideoConsumer::_EncodeStreamFrame()
 {
-	// at the size of the pictures, which also makes encoding faster
-	BBitmap* scaled = scaled_picture(fStreamBitmap, fPhotoWidth);
-	BBitmap* bitmap = scaled != NULL ? scaled : fStreamBitmap;
+	// At the size of the pictures, which also makes encoding faster. The
+	// scaled bitmap and the output buffer are kept from one picture to the
+	// next: allocating them for each one left the heap settling about
+	// 10 MB higher than it needs to be.
+	BBitmap* bitmap = fStreamBitmap;
+	BRect frame;
+	if (scaled_frame(fStreamBitmap, fPhotoWidth, frame)) {
+		if (fStreamScaled == NULL || fStreamScaled->Bounds() != frame) {
+			delete fStreamScaled;
+			fStreamScaled = scaler_bitmap(frame);
+		}
+		if (fStreamScaled != NULL && draw_scaled(fStreamBitmap, fStreamScaled))
+			bitmap = fStreamScaled;
+	}
 
-	BMallocIO output;
+	// writing from the start reuses the buffer; Position() then tells how
+	// much of it this picture took
+	fStreamOutput.Seek(0, SEEK_SET);
 	BBitmapStream input(bitmap);
 	status_t status = BTranslatorRoster::Default()->Translate(&input, NULL,
-		NULL, &output, B_JPEG_FORMAT);
+		NULL, &fStreamOutput, B_JPEG_FORMAT);
 	input.DetachBitmap(&bitmap);
-	delete scaled;
 
-	if (status == B_OK)
-		fStreamServer->SetFrame(output.Buffer(), output.BufferLength());
+	if (status == B_OK) {
+		fStreamServer->SetFrame(fStreamOutput.Buffer(),
+			fStreamOutput.Position());
+	}
 	fStreamEncoding = false;
 }
 

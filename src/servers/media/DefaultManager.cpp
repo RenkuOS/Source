@@ -433,6 +433,13 @@ DefaultManager::_RescanThread()
 		// it should already exist
 		ASSERT(fSystemTimeSource != -1);
 
+		// A video node whose device was unplugged is released by
+		// media_addon_server; the default must not keep pointing to it, or
+		// the device would never become the default again when it comes
+		// back, as this only looks for a new one while there is none.
+		_ForgetGoneNode(&fPhysicalVideoOut);
+		_ForgetGoneNode(&fPhysicalVideoIn);
+
 		if (fPhysicalVideoOut == -1) {
 			_FindPhysical(&fPhysicalVideoOut, kMsgTypeVideoOut, false,
 				B_MEDIA_RAW_VIDEO);
@@ -903,6 +910,28 @@ DefaultManager::_HandlePresence(media_node_id node, bool present)
 	}
 	// The rest of this pass of _RescanThread() reconnects the mixer, and
 	// restores a saved default that was absent at start and has this node.
+}
+
+
+/*!	Sets \a id to -1 if the node it names is not registered anymore. */
+void
+DefaultManager::_ForgetGoneNode(volatile media_node_id* id)
+{
+	if (*id < 0)
+		return;
+
+	if (fRoster == NULL)
+		fRoster = BMediaRoster::Roster();
+
+	media_node clone;
+	if (fRoster->GetNodeFor(*id, &clone) == B_OK) {
+		fRoster->ReleaseNode(clone);
+		return;
+	}
+
+	syslog(LOG_NOTICE, "media_server: default video node %" B_PRId32
+		" is gone\n", *id);
+	*id = -1;
 }
 
 
