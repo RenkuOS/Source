@@ -837,6 +837,23 @@ BHttpSession::Request::TransferRequest()
 bool
 BHttpSession::Request::ReceiveResult()
 {
+	// A status or field line can only be parsed once it is all in the buffer.
+	// If the buffer is full without a complete line, make room for a longer
+	// one, up to kMaxHeaderLineSize.
+	if (fParser.State() == HttpInputStreamState::StatusLine
+		|| fParser.State() == HttpInputStreamState::Fields) {
+		fBuffer.Flush();
+		if (fBuffer.RemainingBytes() == fBuffer.Capacity()) {
+			if (fBuffer.Capacity() >= static_cast<size_t>(kMaxHeaderLineSize)) {
+				throw BNetworkRequestError(__PRETTY_FUNCTION__,
+					BNetworkRequestError::ProtocolError,
+					"A status or header line is too long");
+			}
+			fBuffer.Reserve(std::min(fBuffer.Capacity() * 2,
+				static_cast<size_t>(kMaxHeaderLineSize)));
+		}
+	}
+
 	// First: stream data from the socket
 	auto bytesRead = fBuffer.ReadFrom(fSocket.get());
 
