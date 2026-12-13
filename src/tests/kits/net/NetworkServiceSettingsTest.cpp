@@ -47,6 +47,19 @@ service_message(const char* disabled)
 }
 
 
+static BMessage
+standalone_message(bool standAlone)
+{
+	BMessage message;
+	// use a name with no services entry, so the port lookup fails
+	message.AddString("name", "networkservice-settings-test");
+	message.AddString("launch", "/bin/networkservice-settings-test");
+	if (standAlone)
+		message.AddBool("stand_alone", true);
+	return message;
+}
+
+
 int
 main()
 {
@@ -66,6 +79,16 @@ main()
 	BNetworkServiceSettings reloaded(saved);
 	check(!reloaded.IsEnabled(),
 		"a disabled service stays disabled after a save and load");
+
+	BNetworkServiceSettings standAlone(standalone_message(true));
+	check(standAlone.InitCheck() == B_OK,
+		"a standalone service without addresses passes InitCheck");
+	check(standAlone.CountAddresses() == 0,
+		"a standalone service without addresses has no addresses");
+
+	BNetworkServiceSettings socketService(standalone_message(false));
+	check(socketService.InitCheck() == B_BAD_VALUE,
+		"a socket service without addresses fails InitCheck");
 
 	printf("%d failure(s)\n", sFailures);
 	return sFailures == 0 ? 0 : 1;

@@ -1505,7 +1505,8 @@ BNetworkServiceSettings::BNetworkServiceSettings(const BMessage& message)
 		}
 
 		if (i == 0) {
-			// no address specified, but family/port were given; add empty address
+			// no address specified, but family/port were given;
+			// add empty address
 			BNetworkServiceAddressSettings address;
 			address.SetFamily(fFamily);
 			address.SetType(fType);
