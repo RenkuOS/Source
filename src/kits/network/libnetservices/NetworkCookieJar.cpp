@@ -932,7 +932,10 @@ BNetworkCookieJar::UrlIterator::_FindPath()
 	while (fList && fIndex < fList->CountItems()) {
 		fElement = fList->ItemAt(fIndex);
 
-		if (fElement->IsValidForPath(fUrl.Path()))
+		// The lists of the parent domains are searched too, so the domain
+		// must still be checked: host-only cookies are only for their own
+		// host. Secure cookies are only for https.
+		if (fElement->IsValidForUrl(fUrl))
 			return true;
 
 		fIndex++;

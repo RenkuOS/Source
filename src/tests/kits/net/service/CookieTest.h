@@ -35,6 +35,7 @@ public:
 			void			HttpOnlyTest();
 			void			EncodingTest();
 			void			DomainTest();
+			void			UrlIteratorMatchTest();
 			void			PersistantTest();
 			void			OverwriteTest();
 			void			OrderTest();

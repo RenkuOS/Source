@@ -274,6 +274,29 @@ CookieTest::DomainTest()
 }
 
 
+// The jar's URL iterator only returns cookies valid for the URL: no Secure
+// cookie for http, and no host-only cookie for a subdomain.
+void
+CookieTest::UrlIteratorMatchTest()
+{
+	BNetworkCookieJar jar;
+
+	CPPUNIT_ASSERT_EQUAL(B_OK, jar.AddCookie("sec=1; Secure",
+		BUrl("https://www.example.com/", true)));
+	CPPUNIT_ASSERT(_GetCookie(jar, BUrl("https://www.example.com/", true),
+		"sec") != NULL);
+	CPPUNIT_ASSERT(_GetCookie(jar, BUrl("http://www.example.com/", true),
+		"sec") == NULL);
+
+	CPPUNIT_ASSERT_EQUAL(B_OK, jar.AddCookie("host=1",
+		BUrl("http://example.com/", true)));
+	CPPUNIT_ASSERT(_GetCookie(jar, BUrl("http://example.com/", true),
+		"host") != NULL);
+	CPPUNIT_ASSERT(_GetCookie(jar, BUrl("http://sub.example.com/", true),
+		"host") == NULL);
+}
+
+
 void
 CookieTest::PersistantTest()
 {
@@ -840,6 +863,8 @@ CookieTest::AddTests(BTestSuite& parent)
 		"CookieTest::EncodingTest", &CookieTest::EncodingTest));
 	suite.addTest(new CppUnit::TestCaller<CookieTest>("CookieTest::DomainTest",
 		&CookieTest::DomainTest));
+	suite.addTest(new CppUnit::TestCaller<CookieTest>(
+		"CookieTest::UrlIteratorMatchTest", &CookieTest::UrlIteratorMatchTest));
 	suite.addTest(new CppUnit::TestCaller<CookieTest>(
 		"CookieTest::PersistantTest", &CookieTest::PersistantTest));
 	suite.addTest(new CppUnit::TestCaller<CookieTest>(
