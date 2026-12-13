@@ -286,11 +286,12 @@ BTextControl::AllArchived(BMessage* into) const
 status_t
 BTextControl::AllUnarchived(const BMessage* from)
 {
-	status_t err;
-	if ((err = BControl::AllUnarchived(from)) != B_OK)
-		return err;
-
+	// Make the text view even when this fails: instantiate_object() returns
+	// the control anyway, and every method uses it.
+	status_t err = BControl::AllUnarchived(from);
 	_InitText(NULL, from);
+	if (err != B_OK)
+		return err;
 
 	BUnarchiver unarchiver(from);
 	if (unarchiver.IsInstantiated(kTextViewItemField)) {
@@ -1134,8 +1135,11 @@ BTextControl::SetMaskChar(char c)
 void
 BTextControl::_InitText(const char* initialText, const BMessage* archive)
 {
-	if (archive)
-		fText = static_cast<BPrivate::_BTextInput_*>(FindView("_input_"));
+	if (archive) {
+		// The archive may come from another team: the view of that name
+		// may be something else than a text input.
+		fText = dynamic_cast<BPrivate::_BTextInput_*>(FindView("_input_"));
+	}
 
 	if (fText == NULL) {
 		BRect bounds(Bounds());
