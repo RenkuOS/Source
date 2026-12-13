@@ -446,9 +446,16 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 				} catch (const Redirect& r) {
 					// Request is redirected, send back to the controlThread
 					// Move existing request into a new request and hand over to the control queue
-					auto lock = AutoLocker<BLocker>(data->fLock);
-					data->fControlQueue.emplace_back(request, r);
-					release_sem(data->fControlQueueSem);
+					try {
+						auto lock = AutoLocker<BLocker>(data->fLock);
+						data->fControlQueue.emplace_back(request, r);
+						release_sem(data->fControlQueueSem);
+					} catch (...) {
+						// The new URL cannot be used (SetUrl() threw, for
+						// example for an ftp: URL). The sibling handler below
+						// does not catch what is thrown in this one.
+						request.SetError(std::current_exception());
+					}
 
 					finished = true;
 				} catch (...) {
