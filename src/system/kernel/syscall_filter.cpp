@@ -96,7 +96,7 @@ struct SyscallGroupEntry {
 #define PROCESS		B_SYSCALL_GROUP_PROCESS
 #define PORT		B_SYSCALL_GROUP_PORT
 #define AREA_SHARE	B_SYSCALL_GROUP_AREA_SHARE
-#define DEBUG		B_SYSCALL_GROUP_DEBUG
+#define GROUP_DEBUG	B_SYSCALL_GROUP_DEBUG
 
 static const SyscallGroupEntry kSyscallGroups[] = {
 	{ "_kern_exit_thread", ALWAYS, kCheckNone },
@@ -369,14 +369,14 @@ static const SyscallGroupEntry kSyscallGroups[] = {
 	{ "_kern_transfer_area", AREA_SHARE, kCheckNone },
 
 	// DEBUG
-	{ "_kern_debugger", DEBUG, kCheckNone },
-	{ "_kern_install_default_debugger", DEBUG, kCheckNone },
-	{ "_kern_install_team_debugger", DEBUG, kCheckNone },
-	{ "_kern_remove_team_debugger", DEBUG, kCheckNone },
-	{ "_kern_debug_thread", DEBUG, kCheckNone },
-	{ "_kern_wait_for_debugger", DEBUG, kCheckNone },
-	{ "_kern_set_debugger_breakpoint", DEBUG, kCheckNone },
-	{ "_kern_clear_debugger_breakpoint", DEBUG, kCheckNone },
+	{ "_kern_debugger", GROUP_DEBUG, kCheckNone },
+	{ "_kern_install_default_debugger", GROUP_DEBUG, kCheckNone },
+	{ "_kern_install_team_debugger", GROUP_DEBUG, kCheckNone },
+	{ "_kern_remove_team_debugger", GROUP_DEBUG, kCheckNone },
+	{ "_kern_debug_thread", GROUP_DEBUG, kCheckNone },
+	{ "_kern_wait_for_debugger", GROUP_DEBUG, kCheckNone },
+	{ "_kern_set_debugger_breakpoint", GROUP_DEBUG, kCheckNone },
+	{ "_kern_clear_debugger_breakpoint", GROUP_DEBUG, kCheckNone },
 
 	// Everything else is B_SYSCALL_GROUP_SYSTEM.
 };
@@ -389,7 +389,7 @@ static const SyscallGroupEntry kSyscallGroups[] = {
 #undef PROCESS
 #undef PORT
 #undef AREA_SHARE
-#undef DEBUG
+#undef GROUP_DEBUG
 
 
 static uint16* sSyscallGroup;
