@@ -50,6 +50,26 @@ using namespace BPrivate::Network;
 static constexpr ssize_t kMaxHeaderLineSize = 64 * 1024;
 
 
+static int
+port_for(const BUrl& url)
+{
+	if (url.HasPort())
+		return url.Port();
+	return url.Protocol() == "http" ? 80 : 443;
+}
+
+
+/*!
+	\brief Whether two URLs have the same origin: scheme, host and port (RFC 6454 section 4).
+*/
+static bool
+same_origin(const BUrl& a, const BUrl& b)
+{
+	return a.Protocol() == b.Protocol() && a.Host().ICompare(b.Host()) == 0
+		&& port_for(a) == port_for(b);
+}
+
+
 struct CounterDeleter {
 	void operator()(int32* counter) const noexcept { atomic_add(counter, -1); }
 };
@@ -681,6 +701,15 @@ BHttpSession::Request::Request(Request& original, const BHttpSession::Redirect& 
 	fObserver(original.fObserver),
 	fResult(original.fResult)
 {
+	// The credentials and cookies set for the original URL are not for another origin.
+	if (!same_origin(fRequest.Url(), redirect.url)) {
+		fRequest.ClearAuthentication();
+		BHttpFields fields = fRequest.Fields();
+		fields.RemoveField("Authorization"sv);
+		fields.RemoveField("Cookie"sv);
+		fRequest.SetFields(fields);
+	}
+
 	// update the original request with the new location
 	fRequest.SetUrl(redirect.url);
 
