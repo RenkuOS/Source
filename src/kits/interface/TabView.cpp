@@ -603,10 +603,36 @@ BTabView::AllUnarchived(const BMessage* archive)
 		BTab* tab;
 		err = unarchiver.FindObject("_l_items", i, tab);
 		if (err == B_OK && tab) {
+			// The archive may come from another team: it may name a tab that
+			// is already in this or another tab view.
+			if (BTab::Private(tab).TabView() != NULL) {
+				err = B_BAD_DATA;
+				break;
+			}
+
 			BView* view;
 			if ((err = unarchiver.FindObject("_view_list", i,
 				BUnarchiver::B_DONT_ASSUME_OWNERSHIP, view)) != B_OK)
 				break;
+
+			// The view may be this tab view or one above it, a child of
+			// another view, or the view of another tab.
+			bool valid = true;
+			if (view != NULL) {
+				valid = view->Parent() == NULL
+					|| view->Parent() == fContainerView;
+				for (BView* parent = this; valid && parent != NULL;
+						parent = parent->Parent()) {
+					valid = parent != view;
+				}
+				for (int32 j = 0; valid && j < fTabList->CountItems(); j++)
+					valid = ((BTab*)fTabList->ItemAt(j))->View() != view;
+			}
+			if (!valid) {
+				delete tab;
+				err = B_BAD_DATA;
+				break;
+			}
 
 			tab->SetView(view);
 			fTabList->AddItem(tab);
