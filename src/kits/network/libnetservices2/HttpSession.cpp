@@ -393,16 +393,19 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 			for (auto id: data->fCancelList) {
 				// To cancel, we set a special event status on the
 				// object_wait_info list so that we can handle it below.
-				// Also: the first item in the waitlist is always the semaphore
-				// so the fun starts at offset 1.
-				size_t offset = 0;
+				// Find the entry by socket: new requests are appended to the
+				// list, so it need not be in connectionMap (socket) order.
 				for (auto it = data->connectionMap.cbegin(); it != data->connectionMap.cend();
 					it++) {
-					offset++;
-					if (it->second.Id() == id) {
-						data->objectList[offset].events = EVENT_CANCELLED;
-						break;
+					if (it->second.Id() != id)
+						continue;
+					for (auto& item: data->objectList) {
+						if (item.type == B_OBJECT_TYPE_FD && item.object == it->first) {
+							item.events = EVENT_CANCELLED;
+							break;
+						}
 					}
+					break;
 				}
 			}
 			data->fCancelList.clear();
