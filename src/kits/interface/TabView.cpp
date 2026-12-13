@@ -492,6 +492,11 @@ BTabView::BTabView(BMessage* archive)
 	BMessage tabMsg;
 
 	if (BUnarchiver::IsArchiveManaged(archive)) {
+		// This makes a container view that AllUnarchived() replaces with the
+		// archived one. The unarchiver does not call it when unarchiving
+		// fails, but instantiate_object() returns the tab view anyway.
+		_InitContainerView(Flags() & B_SUPPORTS_LAYOUT);
+
 		int32 tabCount;
 		archive->GetInfo("_l_items", NULL, &tabCount);
 		for (int32 i = 0; i < tabCount; i++) {
@@ -571,6 +576,16 @@ BTabView::Archive(BMessage* archive, bool deep) const
 status_t
 BTabView::AllUnarchived(const BMessage* archive)
 {
+	// Remove the container view the archive constructor made, and the
+	// layout it may have made for it, so that the archived ones are used.
+	if (fContainerView != NULL) {
+		RemoveChild(fContainerView);
+		delete fContainerView;
+		fContainerView = NULL;
+	}
+	if (GetLayout() != NULL)
+		BView::SetLayout(NULL);
+
 	status_t err = BView::AllUnarchived(archive);
 
 	// Make the container view even when this fails: instantiate_object()
