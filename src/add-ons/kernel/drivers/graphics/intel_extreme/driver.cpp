@@ -21,6 +21,9 @@
 #include <PCI.h>
 #include <SupportDefs.h>
 
+#include <boot_item.h>
+#include <frame_buffer_console.h>
+
 
 #define TRACE_DRIVER
 #ifdef TRACE_DRIVER
@@ -233,6 +236,59 @@ agp_gart_module_info* gGART;
 mutex gLock;
 
 
+static bool
+other_gpu_owns_boot_framebuffer(const pci_info& intelInfo)
+{
+	frame_buffer_boot_info* bufferInfo
+		= (frame_buffer_boot_info*)get_boot_item(FRAME_BUFFER_BOOT_INFO, NULL);
+	if (bufferInfo == NULL || bufferInfo->physical_frame_buffer == 0)
+		return false;
+
+	uint64 fbAddr = (uint64)bufferInfo->physical_frame_buffer;
+
+	pci_info other;
+	for (int32 i = 0; gPCI->get_nth_pci_info(i, &other) == B_OK; i++) {
+		if (other.class_base != PCI_display)
+			continue;
+		if (other.bus == intelInfo.bus && other.device == intelInfo.device
+			&& other.function == intelInfo.function) {
+			continue;
+		}
+		if ((other.header_type & PCI_header_type_mask) != PCI_header_type_generic)
+			continue;
+
+		for (int bar = 0; bar < 6; bar++) {
+			uint8 flags = other.u.h0.base_register_flags[bar];
+			if ((flags & PCI_address_space) != 0)
+				continue;
+
+			uint64 base = other.u.h0.base_registers[bar];
+			uint64 size = other.u.h0.base_register_sizes[bar];
+			if ((flags & PCI_address_type) == PCI_address_type_64 && bar < 5) {
+				base |= (uint64)other.u.h0.base_registers[bar + 1] << 32;
+				size |= (uint64)other.u.h0.base_register_sizes[bar + 1] << 32;
+				bar++;
+			}
+
+			if (base == 0 || size == 0)
+				continue;
+
+			if (fbAddr >= base && (fbAddr - base) < size) {
+				ERROR("skipping Intel GPU (%02x:%02x.%x); active boot "
+					"framebuffer 0x%" B_PRIx64 " belongs to %04x:%04x "
+					"(%02x:%02x.%x)\n",
+					intelInfo.bus, intelInfo.device, intelInfo.function,
+					fbAddr, other.vendor_id, other.device_id,
+					other.bus, other.device, other.function);
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
+
 static status_t
 get_next_intel_extreme(int32* _cookie, pci_info &info, uint32 &type)
 {
@@ -251,6 +307,8 @@ get_next_intel_extreme(int32* _cookie, pci_info &info, uint32 &type)
 		for (uint32 i = 0; i < sizeof(kSupportedDevices)
 				/ sizeof(kSupportedDevices[0]); i++) {
 			if (info.device_id == kSupportedDevices[i].device_id) {
+				if (other_gpu_owns_boot_framebuffer(info))
+					break;
 				type = i;
 				*_cookie = index + 1;
 				ERROR("%s: Intel gfx deviceID: 0x%04x\n", __func__, info.device_id);
