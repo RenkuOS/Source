@@ -1357,7 +1357,7 @@ BUrl::_IsHostValid() const
 bool
 BUrl::_IsProtocolValid() const
 {
-	for (int8 index = 0; index < fProtocol.Length(); index++) {
+	for (int32 index = 0; index < fProtocol.Length(); index++) {
 		char c = fProtocol[index];
 
 		if (index == 0 && !isalpha(c))
