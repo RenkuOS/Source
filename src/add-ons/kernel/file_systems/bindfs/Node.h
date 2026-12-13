@@ -7,6 +7,7 @@
 
 
 #include <fs_interface.h>
+#include <lock.h>
 
 
 struct vnode;
@@ -23,15 +24,15 @@ public:
 			ino_t				SourceID() const	{ return fSourceID; }
 			mode_t				Mode() const		{ return fMode; }
 
-			void				SetSourceVnode(struct vnode* sourceVnode);
-			struct vnode*		SourceVnode() const	{ return fSourceVnode; }
-			fs_vnode*			SourceNode() const	{ return fSourceNode; }
+			void				AcquireSourceVnode(struct vnode* sourceVnode);
+			void				ReleaseSourceVnode();
 
 protected:
 			ino_t				fSourceID;
 			mode_t				fMode;
+			mutex				fLock;
+			int32				fSourceVnodeUsers;
 			struct vnode*		fSourceVnode;
-			fs_vnode*			fSourceNode;
 };
 
 
