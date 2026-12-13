@@ -907,7 +907,7 @@ BArchivable*
 BAbstractSpinner::TextViewLayoutItem::Instantiate(BMessage* from)
 {
 	if (validate_instantiation(from, "BAbstractSpinner::TextViewLayoutItem"))
-		return new LabelLayoutItem(from);
+		return new TextViewLayoutItem(from);
 
 	return NULL;
 }
