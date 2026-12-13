@@ -18,6 +18,20 @@
 using namespace BPrivate::Network;
 
 
+// Authentications are kept per protection space: scheme, host and port
+// (RFC 9110 section 11.5), then the path (RFC 7617 section 2.2).
+static BString
+authentication_origin(const BUrl& url)
+{
+	int port = url.HasPort() ? url.Port()
+		: (url.Protocol() == "https" ? 443 : 80);
+	BString origin;
+	origin.SetToFormat("%s://%s:%d", url.Protocol().String(),
+		url.Host().String(), port);
+	return origin;
+}
+
+
 class BUrlContext::BHttpAuthenticationMap : public
 	SynchronizedHashMap<BPrivate::HashString, BHttpAuthentication*> {};
 
@@ -64,7 +78,7 @@ void
 BUrlContext::AddAuthentication(const BUrl& url,
 	const BHttpAuthentication& authentication)
 {
-	BString domain = url.Host();
+	BString domain = authentication_origin(url);
 	domain += url.Path();
 	BPrivate::HashString hostHash(domain.String(), domain.Length());
 
@@ -115,20 +129,24 @@ BUrlContext::GetCookieJar()
 BHttpAuthentication&
 BUrlContext::GetAuthentication(const BUrl& url)
 {
-	BString domain = url.Host();
-	domain += url.Path();
+	const BString origin = authentication_origin(url);
+	BString path = url.Path();
 
-	BHttpAuthentication* authentication = NULL;
+	// Look for the longest path prefix (at a '/') with an authentication for
+	// this origin, then fall back to the empty one added by the constructor.
+	while (true) {
+		BString key = origin;
+		key += path;
+		BHttpAuthentication* authentication
+			= fAuthenticationMap->Get(HashString(key.String(), key.Length()));
+		if (authentication != NULL)
+			return *authentication;
+		if (path.IsEmpty())
+			break;
+		path.Truncate(path.FindLast('/'));
+	}
 
-	do {
-		authentication = fAuthenticationMap->Get( HashString(domain.String(),
-			domain.Length()));
-
-		domain.Truncate(domain.FindLast('/'));
-
-	} while (authentication == NULL);
-
-	return *authentication;
+	return *fAuthenticationMap->Get(HashString("", 0));
 }
 
 
