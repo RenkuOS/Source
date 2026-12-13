@@ -151,7 +151,7 @@ call_handlers(uint32 lowResources)
 static void
 compute_state(void)
 {
-	sLastMeasurement = system_time();
+	const bigtime_t now = system_time();
 
 	sLowResources = B_ALL_KERNEL_RESOURCES;
 
@@ -236,6 +236,10 @@ compute_state(void)
 		dprintf("low resource address space: %s -> %s\n",
 			state_to_string(oldState), state_to_string(sLowSpaceState));
 	}
+
+	// Store the time last: a reader that sees it fresh without the lock
+	// then also sees the states measured with it.
+	atomic_set64(&sLastMeasurement, now);
 }
 
 
@@ -397,16 +401,17 @@ low_resource(uint32 resource, uint64 requirements, uint32 flags, uint32 timeout)
 int32
 low_resource_state(uint32 resources)
 {
-	recursive_lock_lock(&sLowResourceLock);
+	// The file cache asks on every read and write, so only take the lock
+	// when the state is due to be measured again. compute_state() stores
+	// the time after the states, so a fresh time means fresh states, and
+	// a caller that comes during a measurement waits for it on the lock.
+	if (system_time() - atomic_get64(&sLastMeasurement) > 500000) {
+		RecursiveLocker _(&sLowResourceLock);
+		if (system_time() - sLastMeasurement > 500000)
+			compute_state();
+	}
 
-	if (system_time() - sLastMeasurement > 500000)
-		compute_state();
-
-	int32 state = low_resource_state_no_update(resources);
-
-	recursive_lock_unlock(&sLowResourceLock);
-
-	return state;
+	return low_resource_state_no_update(resources);
 }
 
 
