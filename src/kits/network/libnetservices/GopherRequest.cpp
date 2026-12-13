@@ -636,7 +636,7 @@ BGopherRequest::_ParseInput(bool last)
 							//"controls=\"controls\" "
 							//"width=\"300\" height=\"300\" "
 							"alt=\"" << title << "\"/>"
-						"<span>[player]</span></audio>"
+						"<span>[player]</span></video>"
 						"<br/>\n";
 				break;
 			default:
@@ -717,7 +717,7 @@ BGopherRequest::_ParseInput(bool last)
 			"</body>\n"
 			"</html>\n";
 
-		if (fListener != NULL) {
+		if (fOutput != NULL) {
 			size_t written = 0;
 			status_t error = fOutput->WriteExactly(footer.String(),
 				footer.Length(), &written);
