@@ -192,6 +192,10 @@ HttpParser::ParseStatus(HttpBuffer& buffer, BHttpStatus& status)
 	The fields are parsed incrementally, meaning that even if the full header is not yet in the
 	\a buffer, it will still parse all complete fields and store them in the \a fields.
 
+	After the fields of an interim (1xx) response, the parser expects the
+	status line of the next response again (State() is StatusLine); the caller
+	should drop those fields.
+
 	After all fields have been parsed, it will determine the properties of the request body.
 	This means it will determine whether there is any content compression, if there is a body,
 	and if so if it has a fixed size or not.
@@ -220,13 +224,22 @@ HttpParser::ParseFields(HttpBuffer& buffer, BHttpFields& fields)
 		return false;
 	}
 
+	// An interim response (1xx, RFC 9110 section 15.2) has no content: the
+	// final response follows it on the same connection, so expect a status
+	// line again.
+	if (fStatus.StatusClass() == BHttpStatusClass::Informational) {
+		fStreamState = HttpInputStreamState::StatusLine;
+		return true;
+	}
+
 	// Determine the properties for the body
 	// RFC 7230 section 3.3.3 has a prioritized list of 7 rules around determining the body:
 	std::optional<off_t> bodyBytesTotal = std::nullopt;
 	if (fBodyType == HttpBodyType::NoContent || fStatus.StatusCode() == BHttpStatusCode::NoContent
 		|| fStatus.StatusCode() == BHttpStatusCode::NotModified) {
-		// [1] In case of HEAD (set previously), status codes 1xx (TODO!), status code 204 or 304,
-		// no content [2] NOT SUPPORTED: when doing a CONNECT request, no content
+		// [1] In case of HEAD (set previously), status codes 1xx (above),
+		// status code 204 or 304, no content [2] NOT SUPPORTED: when doing a
+		// CONNECT request, no content
 		fBodyType = HttpBodyType::NoContent;
 		fStreamState = HttpInputStreamState::Done;
 	} else if (auto header = fields.FindField("Transfer-Encoding"sv);
