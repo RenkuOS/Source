@@ -142,6 +142,9 @@ get_source_child_name(fs_volume* sourceVolume, fs_vnode* parentNode,
 	}
 
 	parentNode->ops->close_dir(sourceVolume, parentNode, cookie);
+	if (parentNode->ops->free_dir_cookie != NULL)
+		parentNode->ops->free_dir_cookie(sourceVolume, parentNode, cookie);
+
 	return error;
 }
 
