@@ -26,6 +26,22 @@
 #include <stddef.h>
 
 
+// Forward RTO-Recovery (RFC 5682) states
+enum {
+	FRTO_NONE = 0,
+	FRTO_FIRST_ACK,
+	FRTO_SECOND_ACK
+};
+
+// actions decided by _FRTOAcknowledgeAction()
+enum {
+	FRTO_ACTION_NONE = 0,
+	FRTO_ACTION_CONVENTIONAL,
+	FRTO_ACTION_SEND_NEW,
+	FRTO_ACTION_SPURIOUS
+};
+
+
 class TCPEndpoint : public net_protocol, public ProtocolSocket {
 public:
 						TCPEndpoint(net_socket* socket);
@@ -122,6 +138,8 @@ private:
 			void		_UpdateRoundTripTime(int32 roundTripTime, int32 expectedSamples);
 			void		_ResetSlowStart();
 			void		_DuplicateAcknowledge(tcp_segment_header& segment);
+			int32		_FRTOAcknowledgeAction(tcp_sequence acknowledge,
+							bool duplicate, bool windowOpen, bool newDataAvailable);
 
 	static	void		_TimeWaitTimer(net_timer* timer, void* _endpoint);
 	static	void		_RetransmitTimer(net_timer* timer, void* _endpoint);
@@ -199,6 +217,10 @@ private:
 
 	uint32			fCongestionWindow;
 	uint32			fSlowStartThreshold;
+
+	uint8			fFRTOState;
+	uint32			fFRTOPriorCongestionWindow;
+	uint32			fFRTOPriorSlowStartThreshold;
 
 	tcp_state		fState;
 	uint32			fFlags;
