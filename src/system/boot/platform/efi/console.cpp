@@ -251,12 +251,29 @@ static void update_screen_size(void)
 }
 
 
+static efi_guid sConsoleControlGuid = EFI_CONSOLE_CONTROL_PROTOCOL_GUID;
+static efi_console_control_protocol* sConsoleControl;
+
+
+void
+set_console_control_mode(efi_console_control_screen_mode mode)
+{
+	if (sConsoleControl == NULL) {
+		kBootServices->LocateProtocol(&sConsoleControlGuid, NULL,
+			(void**)&sConsoleControl);
+	}
+	if (sConsoleControl != NULL)
+		sConsoleControl->SetMode(sConsoleControl, mode);
+}
+
+
 status_t
 console_init(void)
 {
 #if 1
 	gConsoleNode = &sConsole;
 
+	set_console_control_mode(EfiConsoleControlScreenText);
 	update_screen_size();
 	console_hide_cursor();
 	console_clear_screen();
@@ -304,6 +321,7 @@ console_check_boot_keys(void)
 extern "C" void
 platform_switch_to_text_mode(void)
 {
+	set_console_control_mode(EfiConsoleControlScreenText);
 	kSystemTable->ConOut->Reset(kSystemTable->ConOut, false);
 	kSystemTable->ConOut->SetMode(kSystemTable->ConOut, sScreenMode);
 }
