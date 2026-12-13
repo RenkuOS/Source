@@ -1285,10 +1285,14 @@ send_data_etc(thread_id id, int32 code, const void *buffer, size_t bufferSize,
 	void* data;
 	if (bufferSize > 0) {
 		data = malloc(bufferSize);
-		if (data == NULL)
+		if (data == NULL) {
+			// give the write slot back, so later senders do not block
+			release_sem(cachedSem);
 			return B_NO_MEMORY;
+		}
 		if (user_memcpy(data, buffer, bufferSize) != B_OK) {
 			free(data);
+			release_sem(cachedSem);
 			return B_BAD_DATA;
 		}
 	} else
@@ -3140,8 +3144,12 @@ user_unblock_thread(thread_id threadID, status_t status)
 	BReference<Thread> threadReference(thread, true);
 	ThreadLocker threadLocker(thread, true);
 
-	if (thread->user_thread == NULL)
+	// The thread's user_thread is only accessible in its own team's address
+	// space, so only threads of the caller's team can be unblocked.
+	if (thread->user_thread == NULL
+		|| thread->team != thread_get_current_thread()->team) {
 		return B_NOT_ALLOWED;
+	}
 
 	InterruptsSpinLocker locker(thread->scheduler_lock);
 

@@ -8,6 +8,7 @@
 #ifndef DRAW_BITMAP_NO_SCALE_H
 #define DRAW_BITMAP_NO_SCALE_H
 
+#include "DrawingMode.h"
 #include "IntPoint.h"
 #include "IntRect.h"
 #include "Painter.h"
@@ -45,13 +46,17 @@ public:
 		}
 	}
 
+	/*!	With \a tile, the bitmap repeats in both directions, like
+		agg::wrap_mode_repeat does in the generic path.
+	*/
 	void
 	Draw(PainterAggInterface& aggInterface, agg::rendering_buffer& bitmap,
-		uint32 bytesPerSourcePixel, IntPoint offset, BRect destinationRect)
+		uint32 bytesPerSourcePixel, IntPoint offset, BRect destinationRect,
+		bool tile = false)
 	{
-		// NOTE: this would crash if destinationRect was large enough to read
-		// outside the bitmap, so make sure this is not the case before calling
-		// this function!
+		// NOTE: unless tiling, this would crash if destinationRect was large
+		// enough to read outside the bitmap, so make sure this is not the case
+		// before calling this function!
 		uint8* dst = aggInterface.fBuffer.row_ptr(0);
 		const uint32 dstBPR = aggInterface.fBuffer.stride();
 
@@ -93,8 +98,19 @@ public:
 				fRect.top    = max_c(baseRenderer.ymin(), top);
 				fRect.bottom = min_c(baseRenderer.ymax(), bottom);
 				if (fRect.top <= fRect.bottom) {
-					uint8* dstHandle = dst + fRect.top * dstBPR
-						+ fRect.left * 4;
+					// fRect is in renderer coordinates, the buffer may start
+					// at a renderer offset (alpha mask canvases)
+					int x = fRect.left;
+					int y = fRect.top;
+					baseRenderer.translate_to_base_ren(x, y);
+					uint8* dstHandle = dst + y * dstBPR + x * 4;
+
+					if (tile) {
+						_DrawTiled(bitmap, bytesPerSourcePixel, offset,
+							dstHandle, dstBPR);
+						continue;
+					}
+
 					const uint8* srcHandle = src
 						+ (fRect.top  - offset.y) * srcBPR
 						+ (fRect.left - offset.x) * bytesPerSourcePixel;
@@ -121,6 +137,40 @@ public:
 				}
 			}
 		} while (baseRenderer.next_clip_box());
+	}
+
+private:
+	static int32
+	_Wrap(int32 value, int32 size)
+	{
+		value %= size;
+		return value < 0 ? value + size : value;
+	}
+
+	//! Blends fRect, cut into runs that do not wrap around the bitmap.
+	void
+	_DrawTiled(agg::rendering_buffer& bitmap, uint32 bytesPerSourcePixel,
+		IntPoint offset, uint8* dstHandle, uint32 dstBPR)
+	{
+		const int32 width = bitmap.width();
+		const int32 height = bitmap.height();
+		const int32 left = fRect.left;
+		for (; fRect.top <= fRect.bottom; fRect.top++) {
+			const uint8* srcRow
+				= bitmap.row_ptr(_Wrap(fRect.top - offset.y, height));
+			int32 sourceX = _Wrap(left - offset.x, width);
+			uint8* d = dstHandle;
+			for (fRect.left = left; fRect.left <= fRect.right;) {
+				int32 count = min_c(width - sourceX,
+					fRect.right - fRect.left + 1);
+				static_cast<BlendType*>(this)->BlendRow(d,
+					srcRow + sourceX * bytesPerSourcePixel, count);
+				d += count * 4;
+				fRect.left += count;
+				sourceX = 0;
+			}
+			dstHandle += dstBPR;
+		}
 	}
 
 protected:
@@ -172,6 +222,26 @@ struct Bgr32Copy : public DrawBitmapNoScale<Bgr32Copy>
 };
 
 
+//! B_OP_COPY of an opaque pattern: the source color, alpha set to 255.
+struct Bgr32CopyOpaque : public DrawBitmapNoScale<Bgr32CopyOpaque>
+{
+	static const bool kIndependentRows = true;
+
+	void BlendRow(uint8* dst, const uint8* src, int32 numPixels)
+	{
+		// as ASSIGN_OVER() in blend_color_hspan_copy_solid()
+		while (numPixels--) {
+			dst[0] = src[0];
+			dst[1] = src[1];
+			dst[2] = src[2];
+			dst[3] = 255;
+			dst += 4;
+			src += 4;
+		}
+	}
+};
+
+
 struct Bgr32Over : public DrawBitmapNoScale<Bgr32Over>
 {
 	void BlendRow(uint8* dst, const uint8* src, int32 numPixels)
@@ -210,6 +280,58 @@ struct Bgr32Alpha : public DrawBitmapNoScale<Bgr32Alpha>
 			src += 4;
 		}
 		memcpy(dst, buffer, bytes);
+	}
+};
+
+
+struct Bgr32AlphaComposite : public DrawBitmapNoScale<Bgr32AlphaComposite>
+{
+	static const bool kIndependentRows = true;
+
+	void BlendRow(uint8* dst, const uint8* src, int32 numPixels)
+	{
+		while (numPixels > 0) {
+			int32 opaque = 0;
+			while (opaque < numPixels && src[opaque * 4 + 3] == 255)
+				opaque++;
+			if (opaque > 0) {
+				memcpy(dst, src, opaque * 4);
+				dst += opaque * 4;
+				src += opaque * 4;
+				numPixels -= opaque;
+				continue;
+			}
+			// the same math as blend_color_hspan_alpha_pc() at full cover
+			if (src[3] != 0)
+				BLEND_COMPOSITE16(dst, src[2], src[1], src[0], src[3] * 255);
+			dst += 4;
+			src += 4;
+			numPixels--;
+		}
+	}
+};
+
+
+//! B_ALPHA_COMPOSITE of B_PIXEL_ALPHA through an alpha mask.
+struct Bgr32AlphaCompositeMasked
+	: public DrawBitmapNoScale<Bgr32AlphaCompositeMasked>
+{
+	void BlendRow(uint8* dst, const uint8* src, int32 numPixels)
+	{
+		// the covers the generic path's masked scanline has: full cover
+		// combined with the mask
+		uint8 covers[numPixels];
+		memset(covers, 255, numPixels);
+		fAlphaMask->combine_hspan(fRect.left, fRect.top, covers, numPixels);
+
+		// the same math as blend_color_hspan_alpha_pc() with covers
+		for (int32 i = 0; i < numPixels; i++, dst += 4, src += 4) {
+			uint16 alpha = src[3] * covers[i];
+			if (alpha == 255 * 255)
+				*(uint32*)dst = *(const uint32*)src;
+			else if (alpha != 0)
+				BLEND_COMPOSITE16(dst, src[2], src[1], src[0], alpha);
+		}
 	}
 };
 

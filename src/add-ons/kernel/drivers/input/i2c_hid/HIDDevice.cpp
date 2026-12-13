@@ -138,9 +138,9 @@ HIDDevice::HIDDevice(uint16 descriptorAddress, i2c_device_interface* i2c,
 	for (uint32 i = 0; i < fParser.CountReports(HID_REPORT_TYPE_FEATURE); i++) {
 		HIDReport *report = fParser.ReportAt(HID_REPORT_TYPE_FEATURE, i);
 
-		// try to toggle trackpad into a mouse emulated mode
-		// we may remove this once we are capable to handle multitouch events
-		// some trackpads ignore this feature, however
+		// Toggle a trackpad into mouse mode: some trackpads ignore this, but
+		// most then work as a mouse. TouchpadProtocolHandler switches a
+		// Precision Touchpad to touchpad mode again when it takes it.
 		HIDReportItem *deviceMode = report->FindItem(B_HID_USAGE_PAGE_DIGITIZER,
 			B_HID_UID_DIG_DEVICE_MODE);
 
@@ -330,8 +330,12 @@ HIDDevice::_FetchInput()
 	// An input report is read without writing the input register first
 	// (HID over I2C 1.0, section 6.1.3). Some devices accept the register,
 	// others, like the Goodix touchpad 27c6:01e0, then return no report.
+	if (fInputReady != NULL)
+		fInputReady->BeginRead();
 	status_t status = _FetchBuffer(NULL, 0, fTransferBuffer,
 		fDescriptor.wMaxInputLength);
+	if (fInputReady != NULL)
+		fInputReady->EndRead();
 	if (status != B_OK) {
 		atomic_set(&fTransferScheduled, 0);
 		ERROR("failed to fetch HID report\n");

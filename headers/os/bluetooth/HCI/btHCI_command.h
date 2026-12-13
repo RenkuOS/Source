@@ -228,6 +228,11 @@ struct hci_command_header {
 		bdaddr_t    bdaddr;
 	} __attribute__((packed));
 
+#define OCF_USER_PASSKEY_NEG_REPLY 0x002F
+	struct hci_cp_user_passkey_neg_reply {
+		bdaddr_t    bdaddr;
+	} __attribute__((packed));
+
 #define OCF_HOST_BUFFER_SIZE 0x0033
 	struct hci_cp_host_buffer_size {
 		uint16		acl_mtu;
@@ -420,6 +425,17 @@ struct hci_command_header {
 
 /* Status params */
 #define OGF_STATUS_PARAM				0x05
+
+#define OCF_READ_ENCRYPTION_KEY_SIZE	0x0008
+	struct hci_cp_read_encryption_key_size {
+		uint16		handle;
+	} __attribute__ ((packed));
+
+	struct hci_rp_read_encryption_key_size {
+		uint8		status;
+		uint16		handle;
+		uint8		key_size;
+	} __attribute__ ((packed));
 
 /* Testing commands */
 #define OGF_TESTING_CMD					0x06

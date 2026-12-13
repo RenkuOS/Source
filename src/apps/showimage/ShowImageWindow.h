@@ -11,6 +11,7 @@
 #define SHOW_IMAGE_WINDOW_H
 
 
+#include <MimeType.h>
 #include <NumberFormat.h>
 #include <ToolBar.h>
 #include <Window.h>
@@ -25,7 +26,6 @@ class BMenuBar;
 class BMenuItem;
 class BMessageRunner;
 class BMessageRunner;
-class BMimeType;
 class BScrollBar;
 class ProgressWindow;
 class ShowImageView;
@@ -88,6 +88,8 @@ private:
 			void				_MarkSlideShowDelay(bigtime_t delay);
 
 			void				_UpdateStatusText(const BMessage* message);
+			bool				_FullImageSize(int32& width,
+									int32& height) const;
 			void				_LoadError(const entry_ref& ref, status_t status);
 			void				_SaveAs(BMessage* message);
 									// Handle Save As submenu choice
@@ -128,6 +130,7 @@ private:
 			BMenu*				fSlideShowDelayMenu;
 			BMenu*				fRatingMenu;
 			BMenu*	 			fOpenWithMenu;
+			BMenu*				fSaveAsMenu;
 			BMenuItem*			fResetRatingItem;
 			BNumberFormat		fNumberFormat;
 			BToolBar*			fToolBar;
@@ -147,7 +150,10 @@ private:
 			PrintOptions		fPrintOptions;
 
 			BString				fImageType;
-			BMimeType*			fMimeType;
+			BMimeType			fMimeType;
+			int32				fFullWidth;
+			int32				fFullHeight;
+				// size of the picture if the bitmap is a reduced image of it
 
 			BMessageRunner*		fSlideShowRunner;
 			bigtime_t			fSlideShowDelay;

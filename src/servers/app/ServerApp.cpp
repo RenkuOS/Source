@@ -24,6 +24,7 @@
 #include "ServerApp.h"
 
 #include <new>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <syslog.h>
@@ -110,6 +111,7 @@ ServerApp::ServerApp(Desktop* desktop, port_id clientReplyPort,
 	fViewCursor(NULL),
 	fCursorHideLevel(0),
 	fIsActive(false),
+	fKeepsWindowPreviews(false),
 	fMemoryAllocator(new (std::nothrow) ClientMemoryAllocator(this), true),
 	fAppFontManager(NULL),
 	fScreenObserver(NULL),
@@ -176,6 +178,8 @@ ServerApp::~ServerApp()
 	snooze(20000);
 
 	fDesktop->RevertScreenModes(fTemporaryDisplayModeChange);
+	if (fKeepsWindowPreviews)
+		fDesktop->KeepWindowPreviews(false);
 
 	_StopScreenObserver();
 
@@ -2229,14 +2233,14 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<float>(&size);
 			link.Read<uint8>(&spacing);
 			int32 numStrings;
-			if (link.Read<int32>(&numStrings) != B_OK) {
+			if (link.Read<int32>(&numStrings) != B_OK || numStrings < 0) {
 				// this results in a B_BAD_VALUE return
 				numStrings = 0;
 				size = 0.0f;
 			}
 
 			BStackOrHeapArray<float, 64> widthArray(numStrings);
-			BStackOrHeapArray<int32, 64> lengthArray(numStrings);
+			BStackOrHeapArray<size_t, 64> lengthArray(numStrings);
 			BStackOrHeapArray<char*, 64> stringArray(numStrings);
 			if (!widthArray.IsValid() || !lengthArray.IsValid()
 				|| !stringArray.IsValid()) {
@@ -2247,8 +2251,15 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			for (int32 i = 0; i < numStrings; i++) {
 				// This version of ReadString allocates the strings, we free
-				// them below
-				link.ReadString(&stringArray[i], (size_t *)&lengthArray[i]);
+				// them below. It writes a size_t length, and leaves the
+				// string alone when it fails.
+				stringArray[i] = NULL;
+				lengthArray[i] = 0;
+				if (link.ReadString(&stringArray[i], &lengthArray[i]) != B_OK) {
+					free(stringArray[i]);
+					stringArray[i] = NULL;
+					lengthArray[i] = 0;
+				}
 			}
 
 			ServerFont font;
@@ -2261,7 +2272,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				font.SetSpacing(spacing);
 
 				for (int32 i = 0; i < numStrings; i++) {
-					if (!stringArray[i] || lengthArray[i] <= 0)
+					if (!stringArray[i] || lengthArray[i] == 0)
 						widthArray[i] = 0.0;
 					else {
 						widthArray[i] = font.StringWidth(stringArray[i],
@@ -3991,6 +4002,23 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			fLink.Flush();
 			break;
 		}
+		case AS_KEEP_WINDOW_PREVIEWS:
+		{
+			// RenkuOS: see BPrivate::keep_window_previews().
+			//
+			// Attached:
+			//	1) bool whether this application wants them kept
+			bool keep;
+			if (link.Read<bool>(&keep) == B_OK && keep != fKeepsWindowPreviews) {
+				fKeepsWindowPreviews = keep;
+				fDesktop->KeepWindowPreviews(keep);
+			}
+
+			fLink.StartMessage(B_OK);
+			fLink.Flush();
+			break;
+		}
+
 		case AS_GET_WINDOW_PREVIEW:
 		{
 			// RenkuOS: draws a window's contents into one of the client's
@@ -4020,6 +4048,65 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			fLink.StartMessage(status);
 			if (status == B_OK)
 				fLink.Attach<BRect>(used);
+			fLink.Flush();
+			break;
+		}
+
+		case AS_SET_COMPOSITED_GLASS:
+		case AS_SET_COMPOSITED_GLASS_OPACITY:
+		{
+			uint8 value;
+			if (link.Read<uint8>(&value) != B_OK)
+				break;
+
+			Compositor* compositor = fDesktop->GetCompositor();
+			{
+				// The compositor gets both, in the order they are changed.
+				LockedDesktopSettings settings(fDesktop);
+				if (code == AS_SET_COMPOSITED_GLASS)
+					settings.SetCompositedGlass(min_c(value, 2));
+				else
+					settings.SetCompositedGlassOpacity(min_c(value, 100));
+				if (compositor != NULL) {
+					compositor->SetGlass(settings.CompositedGlass(),
+						settings.CompositedGlassOpacity());
+				}
+			}
+
+			if (compositor != NULL)
+				fDesktop->WindowShapesChanged();
+			break;
+		}
+		case AS_GET_COMPOSITED_GLASS:
+		{
+			DesktopSettings settings(fDesktop);
+			fLink.StartMessage(B_OK);
+			fLink.Attach<uint8>(settings.CompositedGlass());
+			fLink.Flush();
+			break;
+		}
+		case AS_GET_COMPOSITED_GLASS_OPACITY:
+		{
+			DesktopSettings settings(fDesktop);
+			fLink.StartMessage(B_OK);
+			fLink.Attach<uint8>(settings.CompositedGlassOpacity());
+			fLink.Flush();
+			break;
+		}
+		case AS_SET_COMPOSITED_LAMP_EFFECT:
+		{
+			bool lamp;
+			if (link.Read<bool>(&lamp) == B_OK) {
+				LockedDesktopSettings settings(fDesktop);
+				settings.SetCompositedLampEffect(lamp);
+			}
+			break;
+		}
+		case AS_GET_COMPOSITED_LAMP_EFFECT:
+		{
+			DesktopSettings settings(fDesktop);
+			fLink.StartMessage(B_OK);
+			fLink.Attach<bool>(settings.CompositedLampEffect());
 			fLink.Flush();
 			break;
 		}
@@ -4226,6 +4313,10 @@ ServerApp::_CreateWindow(int32 code, BPrivate::LinkReceiver& link,
 		link.Read<int32>(&bitmapToken);
 
 	link.Read<BRect>(&frame);
+	// Windows lie on whole pixels; BWindow rounds its frame, other clients
+	// may not.
+	frame.Set(roundf(frame.left), roundf(frame.top), roundf(frame.right),
+		roundf(frame.bottom));
 	link.Read<uint32>(&look);
 	link.Read<uint32>(&feel);
 	link.Read<uint32>(&flags);

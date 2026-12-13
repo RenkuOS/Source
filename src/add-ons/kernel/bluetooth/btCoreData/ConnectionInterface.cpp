@@ -35,6 +35,13 @@ HciConnection::HciConnection(hci_id hid)
 	interface_address.local = (struct sockaddr*)&address_dl;
 	interface_address.destination = (struct sockaddr*)&address_dest;
 	address_dl.sdl_index = Hid;
+
+	encrypted = false;
+	authenticated = false;
+	securityFailed = false;
+	authenticatingUntil = 0;
+	securityRequests = 0;
+	encryptionRequests = 0;
 }
 
 

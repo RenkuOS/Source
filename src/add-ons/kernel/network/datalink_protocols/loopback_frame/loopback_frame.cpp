@@ -35,6 +35,21 @@ status_t
 loopback_deframe(net_device* device, net_buffer* buffer)
 {
 	// there is not that much to do...
+	sockaddr_dl& source = *(sockaddr_dl*)buffer->source;
+	sockaddr_dl& destination = *(sockaddr_dl*)buffer->destination;
+
+	memset(&source, 0, sizeof(source));
+	source.sdl_len = sizeof(source);
+	source.sdl_family = AF_LINK;
+	source.sdl_index = device->index;
+	source.sdl_type = device->type;
+
+	memset(&destination, 0, sizeof(destination));
+	destination.sdl_len = sizeof(destination);
+	destination.sdl_family = AF_LINK;
+	destination.sdl_index = device->index;
+	destination.sdl_type = device->type;
+
 	return B_OK;
 }
 
@@ -100,7 +115,10 @@ loopback_frame_uninit(net_datalink_protocol* protocol)
 	net_stack_module_info* stack;
 	if (get_module(NET_STACK_MODULE_NAME, (module_info**)&stack) == B_OK) {
 		stack->unregister_device_deframer(protocol->interface->device);
-		stack->unregister_device_handler(protocol->interface->device, 0);
+		if (protocol->interface->device->type == IFT_TUNNEL) {
+			stack->unregister_device_handler(protocol->interface->device,
+				B_NET_FRAME_TYPE_IPV4);
+		}
 		put_module(NET_STACK_MODULE_NAME);
 	}
 

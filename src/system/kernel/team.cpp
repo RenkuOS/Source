@@ -1479,7 +1479,8 @@ copy_user_process_args(const char* const* userFlatArgs, size_t flatArgsSize,
 
 	// check and relocate the array
 	status_t error = B_OK;
-	const char* stringBase = (char*)flatArgs + argCount + envCount + 2;
+	// the strings follow the two NULL terminated pointer arrays
+	const char* stringBase = (char*)(flatArgs + argCount + envCount + 2);
 	const char* stringEnd = (char*)flatArgs + flatArgsSize;
 	for (int32 i = 0; i < argCount + envCount + 2; i++) {
 		if (i == argCount || i == argCount + envCount + 1) {
@@ -2082,8 +2083,8 @@ exec_team_args(struct team_arg* teamArgs)
 	atomic_or(&team->flags, TEAM_FLAG_EXEC_DONE);
 
 	// Update user/group according to the executable's set-user/group-id
-	// permission.
-	update_set_id_user_and_group(team, path);
+	// permission, unless the team is being debugged.
+	user_debug_update_set_id_for_exec(path);
 
 	user_debug_team_exec();
 

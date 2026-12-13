@@ -181,6 +181,7 @@ protected:
 			bool				fContinuation;
 			bool				fHasNextChar;
 			char				fNextChar;
+			int32				fListDepth;
 };
 
 

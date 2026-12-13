@@ -518,6 +518,8 @@ FtpClient::_GetReplyLine(string& line)
 				}
 			}
 		}
+		// a line the connection closed in the middle of is no reply
+		rc = done;
 	}
 
 	return rc;
@@ -529,6 +531,8 @@ FtpClient::_GetReply(string& outString, int& outCode, int& codeType)
 {
 	bool rc = false;
 	string line, tempString;
+
+	outCode = 0;
 
 	//
 	// comment from the ncftp source:
@@ -555,14 +559,15 @@ FtpClient::_GetReply(string& outString, int& outCode, int& codeType)
 		tempString = line.substr(0, 3);
 		outCode = atoi(tempString.c_str());
 
-		if (line[3] == '-') {
+		if (line.size() > 3 && line[3] == '-') {
 			rc = _GetReplyLine(line);
 			while (rc == true) {
 				outString += line;
-				puts(outString.c_str());
+				puts(line.c_str());
 				outString += '\n';
 				// we're done with nnn when we get to a "nnn blahblahblah"
-				if ((line.find(tempString) == 0) && line[3] == ' ')
+				if (line.find(tempString) == 0 && line.size() > 3
+					&& line[3] == ' ')
 					break;
 
 				rc = _GetReplyLine(line);

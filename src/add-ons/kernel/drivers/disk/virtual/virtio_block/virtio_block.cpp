@@ -104,7 +104,7 @@ typedef struct {
 static device_manager_info* sDeviceManager;
 
 
-bool virtio_block_set_capacity(virtio_block_driver_info* info);
+status_t virtio_block_set_capacity(virtio_block_driver_info* info, bool* _changed);
 
 
 const char *
@@ -169,7 +169,8 @@ virtio_block_config_callback(void* driverCookie)
 	if (status != B_OK)
 		return;
 
-	if (virtio_block_set_capacity(info))
+	bool changed = false;
+	if (virtio_block_set_capacity(info, &changed) == B_OK && changed)
 		info->media_status = B_DEV_MEDIA_CHANGED;
 }
 
@@ -197,6 +198,10 @@ do_io(void* cookie, IOOperation* operation)
 		return B_BUSY;
 
 	BStackOrHeapArray<physical_entry, 16> entries(operation->VecCount() + 2);
+	if (!entries.IsValid()) {
+		info->io_scheduler->OperationCompleted(operation, B_NO_MEMORY, 0);
+		return B_NO_MEMORY;
+	}
 
 	struct virtio_blk_outhdr *header = (struct virtio_blk_outhdr*)info->bufferAddr;
 	header->type = operation->IsWrite() ? VIRTIO_BLK_T_OUT : VIRTIO_BLK_T_IN;
@@ -267,46 +272,72 @@ virtio_block_init_device(void* _info, void** _cookie)
 		(void **)&info->virtio_device);
 	sDeviceManager->put_node(parent);
 
-	info->virtio->negotiate_features(info->virtio_device,
+	if (info->dma_resource == NULL) {
+		info->dma_resource = new(std::nothrow) DMAResource;
+		if (info->dma_resource == NULL)
+			return B_NO_MEMORY;
+	}
+
+	status_t status = info->virtio->negotiate_features(info->virtio_device,
 		VIRTIO_BLK_F_BARRIER | VIRTIO_BLK_F_SIZE_MAX
 			| VIRTIO_BLK_F_SEG_MAX | VIRTIO_BLK_F_GEOMETRY
 			| VIRTIO_BLK_F_RO | VIRTIO_BLK_F_BLK_SIZE
 			| VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_TOPOLOGY
 			| VIRTIO_FEATURE_RING_INDIRECT_DESC,
 		&info->features, &get_feature_name);
+	if (status != B_OK)
+		return status;
 
-	status_t status = info->virtio->read_device_config(
+	status = info->virtio->read_device_config(
 		info->virtio_device, 0, &info->config,
 		sizeof(struct virtio_blk_config));
 	if (status != B_OK)
 		return status;
 
-	virtio_block_set_capacity(info);
-
-	TRACE("virtio_block: capacity: %" B_PRIu64 ", block_size %" B_PRIu32 "\n",
-		info->capacity, info->block_size);
-
-	uint16 requestedSize = 0;
-	if ((info->features & VIRTIO_BLK_F_SEG_MAX) != 0)
-		requestedSize = info->config.seg_max + 2;
-			// two entries are taken up by the header and result
-
+	// Allocate the queue before initializing the DMA restrictions so the
+	// segment limit can be capped to the actual ring size.
 	status = info->virtio->alloc_queues(info->virtio_device, 1,
-		&info->virtio_queue, &requestedSize);
+		&info->virtio_queue, NULL);
 	if (status != B_OK) {
 		ERROR("queue allocation failed (%s)\n", strerror(status));
 		return status;
 	}
 
-	status = info->virtio->setup_interrupt(info->virtio_device,
-		virtio_block_config_callback, info);
-
-	if (status == B_OK) {
-		status = info->virtio->queue_setup_interrupt(info->virtio_queue,
-			virtio_block_callback, info);
+	bool changed = false;
+	status = virtio_block_set_capacity(info, &changed);
+	if (status != B_OK) {
+		ERROR("invalid device configuration: %s\n", strerror(status));
+		goto err_free_queue;
 	}
 
+	TRACE("virtio_block: capacity: %" B_PRIu64 ", block_size %" B_PRIu32 "\n",
+		info->capacity, info->block_size);
+
+	status = info->virtio->setup_interrupt(info->virtio_device,
+		virtio_block_config_callback, info);
+	if (status != B_OK)
+		goto err_free_scheduler;
+
+	status = info->virtio->queue_setup_interrupt(info->virtio_queue,
+		virtio_block_callback, info);
+	if (status != B_OK)
+		goto err_free_interrupts;
+
 	*_cookie = info;
+	return B_OK;
+
+err_free_interrupts:
+	info->virtio->free_interrupts(info->virtio_device);
+err_free_scheduler:
+	delete info->io_scheduler;
+	info->io_scheduler = NULL;
+err_free_queue:
+	info->virtio->free_queues(info->virtio_device);
+	delete info->dma_resource;
+	info->dma_resource = NULL;
+	info->capacity = 0;
+	info->block_size = 0;
+	info->physical_block_size = 0;
 	return status;
 }
 
@@ -317,8 +348,16 @@ virtio_block_uninit_device(void* _cookie)
 	CALLED();
 	virtio_block_driver_info* info = (virtio_block_driver_info*)_cookie;
 
+	info->virtio->free_interrupts(info->virtio_device);
+	info->virtio->free_queues(info->virtio_device);
+
 	delete info->io_scheduler;
+	info->io_scheduler = NULL;
 	delete info->dma_resource;
+	info->dma_resource = NULL;
+	info->capacity = 0;
+	info->block_size = 0;
+	info->physical_block_size = 0;
 }
 
 
@@ -439,63 +478,111 @@ virtio_block_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 }
 
 
-bool
-virtio_block_set_capacity(virtio_block_driver_info* info)
+status_t
+virtio_block_set_capacity(virtio_block_driver_info* info, bool* _changed)
 {
-	// get capacity
 	uint32 blockSize = 512;
 	if ((info->features & VIRTIO_BLK_F_BLK_SIZE) != 0)
 		blockSize = info->config.blk_size;
-	uint64 capacity = info->config.capacity * 512 / blockSize;
-	uint32 physicalBlockSize = blockSize;
 
-	if ((info->features & VIRTIO_BLK_F_TOPOLOGY) != 0
-		&& info->config.topology.physical_block_exp > 0) {
-		physicalBlockSize = blockSize * (1 << info->config.topology.physical_block_exp);
+	if (blockSize < 512 || blockSize > B_PAGE_SIZE
+		|| (blockSize & (blockSize - 1)) != 0) {
+		ERROR("invalid logical block size %" B_PRIu32 "\n", blockSize);
+		return B_BAD_DATA;
 	}
+
+	uint64 physicalBlockSize64 = blockSize;
+	if ((info->features & VIRTIO_BLK_F_TOPOLOGY) != 0) {
+		if (info->config.topology.physical_block_exp >= 32) {
+			ERROR("invalid physical block exponent %u\n",
+				info->config.topology.physical_block_exp);
+			return B_BAD_DATA;
+		}
+		physicalBlockSize64 = (uint64)blockSize
+			<< info->config.topology.physical_block_exp;
+		if (physicalBlockSize64 > UINT32_MAX) {
+			ERROR("physical block size %" B_PRIu64 " overflows\n",
+				physicalBlockSize64);
+			return B_BAD_DATA;
+		}
+	}
+	uint32 physicalBlockSize = (uint32)physicalBlockSize64;
+
+	// Capacity is reported in 512-byte sectors independently of the logical
+	// block size. Divide first so large disks cannot overflow the multiplication.
+	uint64 capacity = info->config.capacity / (blockSize / 512);
 
 	TRACE("set_capacity(device = %p, capacity = %" B_PRIu64 ", blockSize = %" B_PRIu32 ")\n",
 		info, capacity, blockSize);
 
-	if (info->block_size == blockSize && info->capacity == capacity)
-		return false;
-
-	info->capacity = capacity;
-
 	if (info->block_size != 0) {
-		ERROR("old %" B_PRId32 ", new %" B_PRId32 "\n", info->block_size,
-			blockSize);
-		panic("updating DMAResource not yet implemented...");
+		if (info->block_size != blockSize) {
+			ERROR("logical block size changed from %" B_PRIu32 " to %" B_PRIu32 "\n",
+				info->block_size, blockSize);
+			return B_BAD_DATA;
+		}
+
+		bool changed = info->capacity != capacity
+			|| info->physical_block_size != physicalBlockSize;
+		info->capacity = capacity;
+		info->physical_block_size = physicalBlockSize;
+		if (_changed != NULL)
+			*_changed = changed;
+		return B_OK;
 	}
 
 	dma_restrictions restrictions;
 	memset(&restrictions, 0, sizeof(restrictions));
 	if ((info->features & VIRTIO_BLK_F_SIZE_MAX) != 0)
 		restrictions.max_segment_size = info->config.size_max;
-	if ((info->features & VIRTIO_BLK_F_SEG_MAX) != 0)
-		restrictions.max_segment_count = info->config.seg_max;
+	uint16 queueSize = info->virtio->queue_size(info->virtio_queue);
+	if (queueSize <= 2) {
+		ERROR("virtqueue size %u is too small\n", queueSize);
+		return B_BAD_DATA;
+	}
 
-	// TODO: we need to replace the DMAResource in our IOScheduler
+	// Two ring entries are taken up by the request header and status.
+	uint32 maxSegmentCount = (uint32)queueSize - 2;
+	if ((info->features & VIRTIO_BLK_F_SEG_MAX) != 0) {
+		if (info->config.seg_max == 0) {
+			ERROR("invalid zero maximum segment count\n");
+			return B_BAD_DATA;
+		}
+		maxSegmentCount = min_c(info->config.seg_max, maxSegmentCount);
+	}
+	restrictions.max_segment_count = maxSegmentCount;
+
 	status_t status = info->dma_resource->Init(restrictions, blockSize,
 		1024, 32);
-	if (status != B_OK)
-		panic("initializing DMAResource failed: %s", strerror(status));
+	if (status != B_OK) {
+		ERROR("initializing DMAResource failed: %s\n", strerror(status));
+		return status;
+	}
 
 	info->io_scheduler = new(std::nothrow) IOSchedulerSimple(
 		info->dma_resource);
-	if (info->io_scheduler == NULL)
-		panic("allocating IOScheduler failed.");
+	if (info->io_scheduler == NULL) {
+		ERROR("allocating IOScheduler failed\n");
+		return B_NO_MEMORY;
+	}
 
 	// TODO: use whole device name here
 	status = info->io_scheduler->Init("virtio");
-	if (status != B_OK)
-		panic("initializing IOScheduler failed: %s", strerror(status));
+	if (status != B_OK) {
+		ERROR("initializing IOScheduler failed: %s\n", strerror(status));
+		delete info->io_scheduler;
+		info->io_scheduler = NULL;
+		return status;
+	}
 
 	info->io_scheduler->SetCallback(do_io, info);
 
+	info->capacity = capacity;
 	info->block_size = blockSize;
 	info->physical_block_size = physicalBlockSize;
-	return true;
+	if (_changed != NULL)
+		*_changed = true;
+	return B_OK;
 }
 
 
@@ -600,6 +687,7 @@ virtio_block_uninit_driver(void *_cookie)
 	virtio_block_driver_info* info = (virtio_block_driver_info*)_cookie;
 	mutex_destroy(&info->lock);
 	delete_area(info->bufferArea);
+	delete info->dma_resource;
 	free(info);
 }
 

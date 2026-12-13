@@ -94,8 +94,8 @@ typedef struct {
 		const void* buffer, size_t bufferSize);
 
 	uint16	(*get_queue_ring_size)(void* cookie, uint16 queue);
-	status_t (*setup_queue)(void* cookie, uint16 queue, phys_addr_t phy, phys_addr_t phyAvail,
-		phys_addr_t phyUsed);
+	status_t (*setup_queue)(void* cookie, uint16 queue, uint16 ringSize,
+		phys_addr_t phy, phys_addr_t phyAvail, phys_addr_t phyUsed);
 	status_t (*setup_interrupt)(void* cookie, uint16 queueCount);
 	status_t (*free_interrupt)(void* cookie);
 	void	(*notify_queue)(void* cookie, uint16 queue);

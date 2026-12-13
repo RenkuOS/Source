@@ -23,6 +23,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <syslog.h>
 
 #include <Debug.h>
@@ -37,6 +38,7 @@
 #include <Region.h>
 #include <Roster.h>
 
+#include <DeskbarPrivate.h>
 #include <PrivateScreen.h>
 #include <ServerProtocol.h>
 #include <ServerReadOnlyMemory.h>
@@ -79,6 +81,10 @@
 #else
 #	define STRACE(a) ;
 #endif
+
+
+// A window restored this long after the last click wasn't restored by it.
+static const bigtime_t kRestoreClickTimeout = 1000000;
 
 
 static inline float
@@ -447,10 +453,12 @@ Desktop::Desktop(uid_t userID, const char* targetScreen)
 	fViewUnderMouse(B_NULL_TOKEN),
 	fLastMousePosition(B_ORIGIN),
 	fLastMouseButtons(0),
+	fLastMouseDownTime(0),
 
 	fFocus(NULL),
 	fFront(NULL),
-	fBack(NULL)
+	fBack(NULL),
+	fKeepWindowPreviews(0)
 {
 	memset(fLastWorkspaceFocus, 0, sizeof(fLastWorkspaceFocus));
 
@@ -562,8 +570,11 @@ Desktop::Init()
 		fCompositor.SetTo(new(std::nothrow) Compositor(this));
 		if (fCompositor.IsSet() && fCompositor->InitCheck() != B_OK)
 			fCompositor.Unset();
-		if (fCompositor.IsSet())
+		if (fCompositor.IsSet()) {
 			HWInterface()->SetPageFlipping(true);
+			fCompositor->SetGlass(fSettings->CompositedGlass(),
+				fSettings->CompositedGlassOpacity());
+		}
 	}
 	debug_printf("app_server: desktop is %scomposited\n",
 		fCompositor.IsSet() ? "" : "not ");
@@ -798,6 +809,8 @@ Desktop::SetLastMouseState(const BPoint& position, int32 buttons,
 	Window* windowUnderMouse)
 {
 	// The all-window-lock is write-locked.
+	if (buttons != 0 && fLastMouseButtons == 0)
+		fLastMouseDownTime = system_time();
 	fLastMousePosition = position;
 	fLastMouseButtons = buttons;
 
@@ -1382,6 +1395,18 @@ Desktop::ActivateWindow(Window* window)
 		// Unlike WindowAction(), this is called from the application itself,
 		// so we will just unminimize the window here.
 		window->SetMinimized(false);
+
+		// It pours out of the point that was clicked to restore it, such as
+		// its entry in the Deskbar. Without a click, as when the application
+		// restores it itself, it pours out of the Deskbar.
+		Compositor* compositor = GetCompositor();
+		if (compositor != NULL && DesktopSettings(this).CompositedLampEffect()) {
+			BPoint point = fLastMousePosition;
+			if (system_time() - fLastMouseDownTime > kRestoreClickTimeout)
+				_DeskbarPointFor(window, point);
+			compositor->StartRestoreLamp(window, point);
+		}
+
 		ShowWindow(window);
 	}
 
@@ -1606,7 +1631,7 @@ Desktop::HideWindow(Window* window, bool fromMinimize)
 		}
 	}
 
-	window->ReleaseBuffer();
+	window->ReleaseBuffer(fKeepWindowPreviews > 0);
 
 	NotifyWindowHidden(window, fromMinimize);
 
@@ -1624,6 +1649,15 @@ Desktop::MinimizeWindow(Window* window, bool minimize)
 		return;
 
 	if (minimize && !window->IsHidden()) {
+		// It pours into the Deskbar, or where it was minimized from if there
+		// is none.
+		Compositor* compositor = GetCompositor();
+		if (compositor != NULL && DesktopSettings(this).CompositedLampEffect()) {
+			BPoint point = fLastMousePosition;
+			_DeskbarPointFor(window, point);
+			compositor->StartMinimizeLamp(window, point);
+		}
+
 		HideWindow(window, true);
 		window->SetMinimized(minimize);
 		NotifyWindowMinimized(window, minimize);
@@ -1634,6 +1668,49 @@ Desktop::MinimizeWindow(Window* window, bool minimize)
 	}
 
 	UnlockAllWindows();
+}
+
+
+/*!	The point of the Deskbar nearest to \a window, a little inside it, for
+	the window to pour into as it is minimized. app_server doesn't know where
+	the window's own entry is. Returns false if the Deskbar can't be seen.
+	The window lock must be held.
+*/
+bool
+Desktop::_DeskbarPointFor(const Window* window, BPoint& point)
+{
+	static const float kInset = 8;
+
+	// Its main window is the largest one it shows; the others are menus and
+	// tool tips.
+	BRect deskbar;
+	float largest = -1;
+	for (Window* other = fAllWindows.FirstWindow(); other != NULL;
+			other = other->NextWindow(kAllWindowList)) {
+		if (other->IsHidden() || !other->InWorkspace(fCurrentWorkspace)
+			|| other->ServerWindow()->App() == NULL
+			|| strcasecmp(other->ServerWindow()->App()->Signature(),
+				kDeskbarSignature) != 0) {
+			continue;
+		}
+		const BRect frame = other->Frame();
+		const float area = frame.Width() * frame.Height();
+		if (area > largest) {
+			largest = area;
+			deskbar = frame;
+		}
+	}
+	if (largest < 0)
+		return false;
+
+	const BRect frame = window->Frame();
+	const BPoint middle((frame.left + frame.right) / 2,
+		(frame.top + frame.bottom) / 2);
+	deskbar.InsetBy(min_c(kInset, deskbar.Width() / 2),
+		min_c(kInset, deskbar.Height() / 2));
+	point.x = max_c(deskbar.left, min_c(middle.x, deskbar.right));
+	point.y = max_c(deskbar.top, min_c(middle.y, deskbar.bottom));
+	return true;
 }
 
 
@@ -2754,6 +2831,31 @@ preview_span(int32 index, int32 count, int32 start, int32 length,
 }
 
 
+/*!	RenkuOS: while \a keep has been asked for more often than it has been
+	taken back, windows keep their buffers when they are hidden or leave the
+	current workspace, so that GetWindowPreview() can show their last
+	picture. When nobody asks anymore, the kept buffers are freed.
+*/
+void
+Desktop::KeepWindowPreviews(bool keep)
+{
+	AutoWriteLocker _(fWindowLock);
+
+	if (keep) {
+		fKeepWindowPreviews++;
+		return;
+	}
+	if (fKeepWindowPreviews == 0 || --fKeepWindowPreviews > 0)
+		return;
+
+	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+			window = window->NextWindow(kAllWindowList)) {
+		if (window->IsBufferKept())
+			window->ReleaseBuffer();
+	}
+}
+
+
 /*!	RenkuOS: draws the contents of the window \a windowToken, as they are in
 	its compositor buffer, into \a bitmap, and sets \a used to the part of the
 	bitmap that was drawn. Each pixel of the bitmap is the average of the
@@ -2798,16 +2900,27 @@ Desktop::GetWindowPreview(int32 windowToken, ServerBitmap* bitmap,
 			return B_BAD_VALUE;
 	}
 
+	// A hidden window, or one on another workspace, has nothing to show,
+	// unless its buffer was kept.
 	WindowBufferHWInterface* interface = window->BufferInterface();
-	if (interface == NULL || window->IsHidden() || !window->IsBufferReady())
+	if (interface == NULL || !window->IsBufferReady()
+		|| (window->IsHidden() && !window->IsBufferKept())) {
 		return B_NOT_ALLOWED;
+	}
 
 	const WindowBuffer& buffer = interface->Buffer();
 	const WindowShape& shape = window->Shape();
 	BRegion outline(shape.OpaqueRegion());
 	outline.Include(&shape.EdgeRegion());
+
+	// A kept buffer, and the shape, stay where the window was, even if it has
+	// been moved since.
+	BRect frame = window->Frame();
+	if (window->IsBufferKept())
+		frame.OffsetTo(buffer.Frame().LeftTop() - window->BufferOffset());
+
 	BRect content = (flags & BPrivate::WINDOW_PREVIEW_DECORATOR) != 0
-		? outline.Frame() : window->Frame();
+		? outline.Frame() : frame;
 	BRect available = content & buffer.Frame();
 	if (buffer.InitCheck() != B_OK || !available.IsValid())
 		return B_NOT_ALLOWED;
@@ -2850,7 +2963,7 @@ Desktop::GetWindowPreview(int32 windowToken, ServerBitmap* bitmap,
 	// needed, the pixels of the edge region are decided by the shape.
 	const BRegion availableRegion(available);
 	BRegion inside(shape.OpaqueRegion());
-	inside.Include(window->Frame());
+	inside.Include(frame);
 	BRegion outside(availableRegion);
 	outside.Exclude(&inside);
 	ArrayDeleter<uint8> mask;
@@ -3519,7 +3632,7 @@ Desktop::_UpdateFloating(int32 previousWorkspace, int32 nextWorkspace,
 			_Windows(previousWorkspace).RemoveWindow(floating);
 			floating->SetCurrentWorkspace(-1);
 			_HideWindow(floating);
-			floating->ReleaseBuffer();
+			floating->ReleaseBuffer(fKeepWindowPreviews > 0);
 
 			if (FocusWindow() == floating)
 				SetFocusWindow();
@@ -3775,7 +3888,7 @@ Desktop::_ChangeWindowWorkspaces(Window* window, uint32 oldWorkspaces,
 				if (i == CurrentWorkspace()) {
 					// remove its appearance from the current workspace
 					window->SetCurrentWorkspace(-1);
-					window->ReleaseBuffer();
+					window->ReleaseBuffer(fKeepWindowPreviews > 0);
 
 					if (!window->IsHidden())
 						_HideWindow(window);
@@ -4071,7 +4184,20 @@ Desktop::RebuildAndRedrawAfterWindowChange(Window* changedWindow,
 		// comes from the other windows' buffers.
 		// In a stack, only the top window draws.
 		changedWindow->TopLayerStackWindow()->ProcessDirtyRegion(dirty, dirty);
-		fCompositor->Composite(dirty);
+
+		// The outline may have changed without the window's frame changing,
+		// as when a tab slides along, and then the shadow around the changed
+		// part has to be drawn again as well.
+		BRegion damage;
+		const int32 margin = WindowShape::ShadowMargin();
+		const int32 offset = WindowShape::ShadowOffset();
+		for (int32 i = 0; i < dirty.CountRects(); i++) {
+			BRect rect = dirty.RectAt(i);
+			rect.InsetBy(-margin, -margin);
+			rect.bottom += offset;
+			damage.Include(rect);
+		}
+		fCompositor->Composite(damage);
 		return;
 	}
 
@@ -4350,7 +4476,7 @@ Desktop::_SetWorkspace(int32 index, bool moveFocusWindow)
 
 		window->SetCurrentWorkspace(-1);
 		// Like a hidden window, it redraws when it can be seen again.
-		window->ReleaseBuffer();
+		window->ReleaseBuffer(fKeepWindowPreviews > 0);
 	}
 
 	fPreviousWorkspace = fCurrentWorkspace;

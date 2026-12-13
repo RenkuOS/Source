@@ -71,6 +71,13 @@ UVCDeframer::Write(const void* buffer, size_t size)
 	and so is a frame the camera marked as broken.
 */
 void
+UVCDeframer::PacketsLost()
+{
+	fFrameBroken = true;
+}
+
+
+void
 UVCDeframer::_FinishFrame()
 {
 	size_t length = fInputBuffer.BufferLength();

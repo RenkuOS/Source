@@ -64,6 +64,9 @@ class MediaTrackVideoSupplier : public VideoTrackSupplier {
 
 			uint8*				fCachedFrame;
 			size_t				fCachedFrameSize;
+
+			uint8*				fFitBuffer;
+			size_t				fFitBufferSize;
 };
 
 #endif // MEDIA_TRACK_VIDEO_SUPPLIER_H

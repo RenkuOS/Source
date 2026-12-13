@@ -396,17 +396,13 @@ BSecureSocket::BSecureSocket(const BNetworkAddress& peer, bigtime_t timeout)
 
 BSecureSocket::BSecureSocket(const BSecureSocket& other)
 	:
-	BSocket(other)
+	BSocket(other),
+	fPrivate(new(std::nothrow) BSecureSocket::Private())
 {
-	fPrivate = new(std::nothrow) BSecureSocket::Private(*other.fPrivate);
-		// TODO: this won't work this way! - write working copy constructor for
-		// Private.
-
-	if (fPrivate != NULL)
-		SSL_set_ex_data(fPrivate->fSSL, Private::sDataIndex, this);
-	else
-		fInitStatus = B_NO_MEMORY;
-
+	// A TLS session cannot be shared or duplicated, so the copy gets its
+	// own SSL state and starts out disconnected; Connect() it to use it.
+	BSocket::Disconnect();
+	fInitStatus = fPrivate != NULL ? fPrivate->InitCheck() : B_NO_MEMORY;
 }
 
 
