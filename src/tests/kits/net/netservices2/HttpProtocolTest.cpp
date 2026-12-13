@@ -37,6 +37,7 @@ using BPrivate::Network::BHttpSession;
 using BPrivate::Network::BHttpStatus;
 using BPrivate::Network::BHttpTime;
 using BPrivate::Network::BHttpTimeFormat;
+using BPrivate::Network::BInvalidUrl;
 using BPrivate::Network::BNetworkRequestError;
 using BPrivate::Network::format_http_time;
 using BPrivate::Network::make_exclusive_borrow;
@@ -294,6 +295,26 @@ HttpProtocolTest::HttpRequestTest()
 	CPPUNIT_ASSERT(request.IsEmpty());
 	auto url = BUrl("https://www.haiku-os.org", true);
 	request.SetUrl(url);
+	CPPUNIT_ASSERT(request.Url() == url);
+
+	// A host, path or query that would split the request line (set with the
+	// BUrl setters, which do not check) is refused
+	for (int i = 0; i < 3; i++) {
+		auto badUrl = BUrl("https://www.haiku-os.org/a", true);
+		const char* injected = "a HTTP/1.1\r\nX-Injected: yes";
+		if (i == 0)
+			badUrl.SetHost(injected);
+		else if (i == 1)
+			badUrl.SetPath(BString("/") << injected);
+		else
+			badUrl.SetRequest(injected);
+		try {
+			request.SetUrl(badUrl);
+			CPPUNIT_FAIL("A URL with CR LF in it was accepted");
+		} catch (const BInvalidUrl&) {
+			// Correct
+		}
+	}
 	CPPUNIT_ASSERT(request.Url() == url);
 
 	// Add Invalid HTTP fields (should throw)
