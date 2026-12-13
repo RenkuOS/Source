@@ -86,6 +86,10 @@ public:
 	int32 Id() const noexcept { return fResult->id; }
 	bool CanCancel() const noexcept { return fResult->CanCancel(); }
 
+	// Inactivity timeout (the request's Timeout(), per read or write)
+	bigtime_t Deadline() const noexcept { return fDeadline; }
+	void ResetDeadline() noexcept;
+
 	// Message helper
 	void SendMessage(uint32 what, std::function<void(BMessage&)> dataFunc = nullptr) const;
 
@@ -118,6 +122,9 @@ private:
 
 	// Connection counter
 	std::unique_ptr<int32, CounterDeleter> fConnectionCounter;
+
+	// Inactivity timeout
+	bigtime_t fDeadline = B_INFINITE_TIMEOUT;
 };
 
 
@@ -344,6 +351,7 @@ BHttpSession::Impl::ControlThreadFunc(void* arg)
 
 
 static constexpr uint16 EVENT_CANCELLED = 0x4000;
+static constexpr uint16 EVENT_TIMED_OUT = 0x2000;
 
 
 /*static*/ status_t
@@ -356,10 +364,26 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 		object_wait_info{data->fDataQueueSem, B_OBJECT_TYPE_SEMAPHORE, B_EVENT_ACQUIRE_SEMAPHORE});
 
 	while (true) {
-		if (auto status = wait_for_objects(data->objectList.data(), data->objectList.size());
-			status == B_INTERRUPTED)
+		// Wake up for the earliest inactivity deadline, if there is one
+		bigtime_t deadline = B_INFINITE_TIMEOUT;
+		for (const auto& entry: data->connectionMap)
+			deadline = std::min(deadline, entry.second.Deadline());
+
+		ssize_t status;
+		if (deadline == B_INFINITE_TIMEOUT) {
+			status = wait_for_objects(data->objectList.data(),
+				data->objectList.size());
+		} else {
+			status = wait_for_objects_etc(data->objectList.data(),
+				data->objectList.size(), B_ABSOLUTE_TIMEOUT, deadline);
+		}
+		if (status == B_INTERRUPTED)
 			continue;
-		else if (status < 0) {
+		else if (status == B_TIMED_OUT || status == B_WOULD_BLOCK) {
+			// Nothing happened; the expired requests are handled below
+			for (auto& item: data->objectList)
+				item.events = 0;
+		} else if (status < 0) {
 			// Something went inexplicably wrong
 			throw BSystemError("wait_for_objects()", status);
 		}
@@ -382,6 +406,7 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 				auto request = std::move(data->fDataQueue.front());
 				data->fDataQueue.pop_front();
 				auto socket = request.Socket();
+				request.ResetDeadline();
 
 				data->connectionMap.insert(std::make_pair(socket, std::move(request)));
 
@@ -412,6 +437,16 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 			break;
 		}
 
+		// Requests with nothing to do past their deadline have timed out
+		bigtime_t now = system_time();
+		for (auto& item: data->objectList) {
+			if (item.type != B_OBJECT_TYPE_FD || item.events != 0)
+				continue;
+			auto it = data->connectionMap.find(item.object);
+			if (it != data->connectionMap.end() && it->second.Deadline() <= now)
+				item.events = EVENT_TIMED_OUT;
+		}
+
 		// Process all objects that are ready
 		bool resizeObjectList = false;
 		for (auto& item: data->objectList) {
@@ -426,6 +461,9 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 					request.SetError(std::current_exception());
 					error = true;
 				}
+
+				if (!error)
+					request.ResetDeadline();
 
 				// End failed writes
 				if (error) {
@@ -456,6 +494,9 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 					finished = true;
 				}
 
+				if (!finished)
+					request.ResetDeadline();
+
 				if (finished) {
 					// Clean up finished requests; including redirected requests
 					request.Disconnect();
@@ -479,6 +520,19 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 				request.Disconnect();
 				try {
 					throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::Canceled);
+				} catch (...) {
+					request.SetError(std::current_exception());
+				}
+				data->connectionMap.erase(item.object);
+				release_sem(data->fControlQueueSem);
+					// wake up control thread; there may queued requests unblocked.
+				resizeObjectList = true;
+			} else if ((item.events & EVENT_TIMED_OUT) == EVENT_TIMED_OUT) {
+				auto& request = data->connectionMap.find(item.object)->second;
+				request.Disconnect();
+				try {
+					throw BNetworkRequestError(__PRETTY_FUNCTION__,
+						BNetworkRequestError::NetworkError, B_TIMED_OUT);
 				} catch (...) {
 					request.SetError(std::current_exception());
 				}
@@ -1043,6 +1097,25 @@ void
 BHttpSession::Request::Disconnect() noexcept
 {
 	fSocket->Disconnect();
+}
+
+
+/*!
+	\brief Start the inactivity timeout again from now.
+
+	The request's Timeout() is the longest it may go without being able to
+	send or receive anything. An infinite or non-positive timeout means no
+	limit.
+*/
+void
+BHttpSession::Request::ResetDeadline() noexcept
+{
+	bigtime_t timeout = fRequest.Timeout();
+	bigtime_t now = system_time();
+	if (timeout <= 0 || timeout >= B_INFINITE_TIMEOUT - now)
+		fDeadline = B_INFINITE_TIMEOUT;
+	else
+		fDeadline = now + timeout;
 }
 
 
