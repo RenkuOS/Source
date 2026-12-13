@@ -760,6 +760,20 @@ BView::AllUnarchived(const BMessage* from)
 	for (int32 i = 0; err == B_OK && i < count; i++) {
 		BView* child;
 		err = unarchiver.FindObject<BView>("_views", i, child);
+		if (err != B_OK)
+			break;
+
+		// The archive may come from another team: it may name no view, a
+		// view twice, or this view or one above it, which _AddChild() cannot
+		// take.
+		if (child == NULL || child->fParent != NULL) {
+			err = B_BAD_DATA;
+			break;
+		}
+		for (BView* view = this; view != NULL; view = view->fParent) {
+			if (view == child)
+				err = B_BAD_DATA;
+		}
 		if (err == B_OK)
 			err = _AddChild(child, NULL) ? B_OK : B_ERROR;
 	}
