@@ -3831,13 +3831,14 @@ restart:
 	if (volume->sub_volume != NULL || publishSpecialSubNode) {
 		locker.Unlock();
 
-		fs_volume* subVolume = volume;
-		if (volume->sub_volume != NULL) {
-			while (status == B_OK && subVolume->sub_volume != NULL) {
-				subVolume = subVolume->sub_volume;
-				status = subVolume->ops->create_sub_vnode(subVolume, vnodeID,
-					vnode);
-			}
+		// the deepest layer whose sub vnode has been created
+		fs_volume* lastCreated = volume;
+		while (status == B_OK && lastCreated->sub_volume != NULL) {
+			fs_volume* subVolume = lastCreated->sub_volume;
+			status = subVolume->ops->create_sub_vnode(subVolume, vnodeID,
+				vnode);
+			if (status == B_OK)
+				lastCreated = subVolume;
 		}
 
 		if (status == B_OK && publishSpecialSubNode)
@@ -3845,9 +3846,9 @@ restart:
 
 		if (status != B_OK) {
 			// error -- clean up the created sub vnodes
-			while (subVolume->super_volume != volume) {
-				subVolume = subVolume->super_volume;
-				subVolume->ops->delete_sub_vnode(subVolume, vnode);
+			while (lastCreated != volume) {
+				lastCreated->ops->delete_sub_vnode(lastCreated, vnode);
+				lastCreated = lastCreated->super_volume;
 			}
 		}
 
