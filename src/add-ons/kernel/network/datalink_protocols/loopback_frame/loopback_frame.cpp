@@ -35,6 +35,21 @@ status_t
 loopback_deframe(net_device* device, net_buffer* buffer)
 {
 	// there is not that much to do...
+	sockaddr_dl& source = *(sockaddr_dl*)buffer->source;
+	sockaddr_dl& destination = *(sockaddr_dl*)buffer->destination;
+
+	memset(&source, 0, sizeof(source));
+	source.sdl_len = sizeof(source);
+	source.sdl_family = AF_LINK;
+	source.sdl_index = device->index;
+	source.sdl_type = device->type;
+
+	memset(&destination, 0, sizeof(destination));
+	destination.sdl_len = sizeof(destination);
+	destination.sdl_family = AF_LINK;
+	destination.sdl_index = device->index;
+	destination.sdl_type = device->type;
+
 	return B_OK;
 }
 
