@@ -241,6 +241,7 @@ enum tcp_option_kind {
 };
 
 #define TCP_MAX_WINDOW_SHIFT	14
+#define TCP_TIMESTAMP_FACTOR	1000
 
 enum {
 	TCP_HAS_WINDOW_SCALE	= 1 << 0,

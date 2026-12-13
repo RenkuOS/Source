@@ -95,6 +95,10 @@ private:
 			void		_HandleReset(status_t error);
 			int32		_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 							net_buffer* buffer);
+			status_t	_SpawnFromSyncache(TCPEndpoint* parent,
+							const SyncacheEntry& entry,
+							tcp_segment_header& segment, net_buffer* buffer,
+							int32& action);
 			int32		_ListenReceive(tcp_segment_header& segment,
 							net_buffer* buffer);
 			int32		_SynchronizeSentReceive(tcp_segment_header& segment,
@@ -148,6 +152,8 @@ private:
 	ConditionVariable
 					fSendCondition;
 	sem_id			fAcceptSemaphore;
+	uint32			fListenBacklog;
+	uint32			fSyncacheCount;
 	uint8			fOptions;
 
 	uint8			fSendWindowShift;
