@@ -495,6 +495,13 @@ BLayout::AllUnarchived(const BMessage* from)
 				return B_BAD_DATA;
 		}
 
+		// A view item whose view token names no view has no view; its own
+		// AllUnarchived() fails, but only after the layout has used it.
+		if (dynamic_cast<BViewLayoutItem*>(item) != NULL
+			&& item->View() == NULL) {
+			return B_BAD_DATA;
+		}
+
 		if (!fItems.AddItem(item, i) || !ItemAdded(item, i)) {
 			fItems.RemoveItem(i);
 			return B_ERROR;
