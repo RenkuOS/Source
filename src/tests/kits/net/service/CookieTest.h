@@ -43,6 +43,7 @@ public:
 			void			PathMatchingTest();
 			void			DomainMatchingTest();
 			void			MaxAgeParsingTest();
+			void			ExpirationDateTest();
 
 			void			ExplodeTest();
 
