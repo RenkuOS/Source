@@ -140,6 +140,31 @@ copy_ssid(char* name, size_t size, const void* ssid, size_t length)
 }
 
 
+static bool
+is_valid_scan_result(const ieee80211req_scan_result& result, int32 bytesLeft)
+{
+	if (result.isr_len < sizeof(result) || result.isr_len > bytesLeft
+		|| result.isr_ie_off < sizeof(result) || result.isr_ie_off > result.isr_len)
+		return false;
+
+	uint32 variableLength = result.isr_len - result.isr_ie_off;
+	uint32 contentsLength = result.isr_ssid_len + result.isr_meshid_len
+		+ result.isr_ie_len;
+	return contentsLength <= variableLength;
+}
+
+
+static bool
+is_valid_station_info(const ieee80211req_sta_info& info, int32 bytesLeft)
+{
+	if (info.isi_len < sizeof(info) || info.isi_len > bytesLeft
+		|| info.isi_ie_off < sizeof(info) || info.isi_ie_off > info.isi_len)
+		return false;
+
+	return info.isi_ie_len <= info.isi_len - info.isi_ie_off;
+}
+
+
 //! Read a 16 bit little endian value
 static uint16
 read_le16(uint8*& data, int32& length)
@@ -312,6 +337,9 @@ parse_ie(wireless_network& network, uint8* _ie, int32 ieLength)
 	bool hadWPA = false;
 
 	while (ieLength > 1) {
+		if (ie->length > ieLength - 2)
+			return;
+
 		TRACE("ie type %u\n", ie->type);
 		switch (ie->type) {
 			case IEEE80211_ELEMID_SSID:
@@ -375,6 +403,9 @@ get_ssid_from_ie(char* name, size_t size, uint8* _ie, int32 ieLength)
 	struct ie_data* ie = (ie_data*)_ie;
 
 	while (ieLength > 1) {
+		if (ie->length > ieLength - 2)
+			return false;
+
 		switch (ie->type) {
 			case IEEE80211_ELEMID_SSID:
 				copy_ssid(name, size, ie->data, ie->length);
@@ -456,19 +487,23 @@ get_scan_results(const char* device, wireless_network*& networks, uint32& count)
 		length);
 	if (status != B_OK)
 		return status;
+	if (length < 0 || length > (int32)kBufferSize)
+		return B_BAD_DATA;
 
 	BObjectList<wireless_network> networksList(true);
 
 	int32 bytesLeft = length;
 	uint8* entry = buffer;
 
-	while (bytesLeft > (int32)sizeof(struct ieee80211req_scan_result)) {
+	while (bytesLeft >= (int32)sizeof(struct ieee80211req_scan_result)) {
 		ieee80211req_scan_result* result
 			= (ieee80211req_scan_result*)entry;
+		if (!is_valid_scan_result(*result, bytesLeft))
+			return B_BAD_DATA;
 
 		char networkName[32];
-		copy_ssid(networkName, sizeof(networkName), result + 1,
-			result->isr_ssid_len);
+		copy_ssid(networkName, sizeof(networkName),
+			(uint8*)result + result->isr_ie_off, result->isr_ssid_len);
 
 		wireless_network* network = new wireless_network;
 		fill_wireless_network(*network, networkName, *result);
@@ -511,18 +546,22 @@ get_scan_result(const char* device, wireless_network& network, uint32 index,
 		length);
 	if (status != B_OK)
 		return status;
+	if (length < 0 || length > (int32)kBufferSize)
+		return B_BAD_DATA;
 
 	int32 bytesLeft = length;
 	uint8* entry = buffer;
 	uint32 count = 0;
 
-	while (bytesLeft > (int32)sizeof(struct ieee80211req_scan_result)) {
+	while (bytesLeft >= (int32)sizeof(struct ieee80211req_scan_result)) {
 		ieee80211req_scan_result* result
 			= (ieee80211req_scan_result*)entry;
+		if (!is_valid_scan_result(*result, bytesLeft))
+			return B_BAD_DATA;
 
 		char networkName[32];
-		copy_ssid(networkName, sizeof(networkName), result + 1,
-			result->isr_ssid_len);
+		copy_ssid(networkName, sizeof(networkName),
+			(uint8*)result + result->isr_ie_off, result->isr_ssid_len);
 
 		if (index == count || (address != NULL && !memcmp(
 				address->LinkLevelAddress(), result->isr_bssid,
@@ -563,18 +602,24 @@ get_station(const char* device, wireless_network& network, uint32 index,
 	} else
 		memset(request.is_u.macaddr, 0xff, IEEE80211_ADDR_LEN);
 
+	const int32 kHeaderSize
+		= (int32)__offsetof(struct ieee80211req_sta_req, info);
 	int32 length = kBufferSize;
 	status_t status = get_80211(device, IEEE80211_IOC_STA_INFO, &request,
 		length);
 	if (status != B_OK)
 		return status;
+	if (length < 0 || length > (int32)kBufferSize - kHeaderSize)
+		return B_BAD_DATA;
 
 	int32 bytesLeft = length;
 	uint8* entry = (uint8*)&request.info[0];
 	uint32 count = 0;
 
-	while (bytesLeft > (int32)sizeof(struct ieee80211req_sta_info)) {
+	while (bytesLeft >= (int32)sizeof(struct ieee80211req_sta_info)) {
 		ieee80211req_sta_info* info = (ieee80211req_sta_info*)entry;
+		if (!is_valid_station_info(*info, bytesLeft))
+			return B_BAD_DATA;
 
 		char networkName[32];
 		bool hasName = get_ssid_from_ie(networkName, sizeof(networkName),
