@@ -116,6 +116,8 @@ struct net_socket_module_info {
 
 	// the team that opened the socket (or its listening parent)
 	team_id		(*get_owner)(net_socket* socket);
+
+	ssize_t		(*count_children)(net_socket* parent);
 };
 
 
