@@ -147,6 +147,7 @@ public:
 
 			void				RelinquishOwnership(BArchivable* archivable);
 			void				AssumeOwnership(BArchivable* archivable);
+			bool				IsOwned(const BArchivable* archivable);
 private:
 								~BUnarchiveManager();
 

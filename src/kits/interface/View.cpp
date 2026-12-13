@@ -63,6 +63,7 @@
 #include <ToolTip.h>
 #include <ToolTipManager.h>
 #include <TokenSpace.h>
+#include <UnarchivingPrivate.h>
 #include <ViewPrivate.h>
 
 using std::nothrow;
@@ -759,14 +760,22 @@ BView::AllUnarchived(const BMessage* from)
 
 	for (int32 i = 0; err == B_OK && i < count; i++) {
 		BView* child;
-		err = unarchiver.FindObject<BView>("_views", i, child);
+		err = unarchiver.FindObject<BView>("_views", i,
+			BUnarchiver::B_DONT_ASSUME_OWNERSHIP, child);
 		if (err != B_OK)
 			break;
 
+		// BTabView::AllUnarchived() adds the views of its tabs to its
+		// container view before the container's AllUnarchived() runs.
+		if (child != NULL && child->fParent == this)
+			continue;
+
 		// The archive may come from another team: it may name no view, a
-		// view twice, or this view or one above it, which _AddChild() cannot
-		// take.
-		if (child == NULL || child->fParent != NULL) {
+		// view that has a parent, a view that another object owns (the view
+		// of a tab), or this view or one above it. _AddChild() cannot take
+		// some of them, and the others would be deleted twice.
+		if (child == NULL || child->fParent != NULL
+			|| BPrivate::Archiving::IsOwned(from, child)) {
 			err = B_BAD_DATA;
 			break;
 		}
@@ -776,6 +785,8 @@ BView::AllUnarchived(const BMessage* from)
 		}
 		if (err == B_OK)
 			err = _AddChild(child, NULL) ? B_OK : B_ERROR;
+		if (err == B_OK)
+			unarchiver.AssumeOwnership(child);
 	}
 
 	// Archive() adds the layout only to deep archives.

@@ -13,6 +13,7 @@
 #include <typeinfo>
 
 #include <StackOrHeapArray.h>
+#include <UnarchivingPrivate.h>
 
 
 namespace BPrivate {
@@ -392,6 +393,14 @@ BUnarchiveManager::AssumeOwnership(BArchivable* archivable)
 }
 
 
+bool
+BUnarchiveManager::IsOwned(const BArchivable* archivable)
+{
+	int32 token = _IndexOf(archivable);
+	return token != NULL_TOKEN && fObjects[token].adopted;
+}
+
+
 int32
 BUnarchiveManager::_IndexOf(const BArchivable* archivable)
 {
@@ -421,4 +430,16 @@ BUnarchiveManager::Acquire()
 {
 	if (fRefCount >= 0)
 		fRefCount++;
+}
+
+
+// #pragma mark - private
+
+
+bool
+BPrivate::Archiving::IsOwned(const BMessage* archive,
+	const BArchivable* object)
+{
+	BUnarchiveManager* manager = BManagerBase::UnarchiveManager(archive);
+	return manager != NULL && manager->IsOwned(object);
 }

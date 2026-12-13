@@ -643,8 +643,24 @@ BTabView::AllUnarchived(const BMessage* archive)
 		}
 	}
 
-	if (err == B_OK)
-		Select(fSelection);
+	if (err != B_OK)
+		return err;
+
+	// The archived container view has as its children the views it held: all
+	// views of the tabs with a layout, else the selected one. Add them to it
+	// now, before its AllUnarchived() runs: BView::AllUnarchived() refuses a
+	// view that a tab owns unless it is already its child. Select() does not
+	// add the selected view, as fSelection already has the archived value.
+	bool layouted = (Flags() & B_SUPPORTS_LAYOUT) != 0;
+	for (int32 i = 0; i < CountTabs(); i++) {
+		BTab* tab = TabAt(i);
+		if (tab->View() != NULL && tab->View()->Parent() == NULL
+			&& (layouted || i == fSelection)) {
+			fContainerView->AddChild(tab->View());
+		}
+	}
+
+	Select(fSelection);
 
 	return err;
 }
