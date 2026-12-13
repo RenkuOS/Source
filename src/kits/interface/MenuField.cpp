@@ -289,8 +289,10 @@ BMenuField::BMenuField(BMessage* data)
 	if (data->FindInt32("_align", &align) == B_OK)
 		SetAlignment((alignment)align);
 
-	if (!BUnarchiver::IsArchiveManaged(data))
-		_InitMenuBar(data);
+	// For a managed archive, this makes a menu bar that AllUnarchived()
+	// replaces with the archived one. The unarchiver does not call it when
+	// unarchiving fails, but instantiate_object() returns the field anyway.
+	_InitMenuBar(data);
 
 	unarchiver.Finish();
 }
@@ -377,6 +379,15 @@ status_t
 BMenuField::AllUnarchived(const BMessage* from)
 {
 	BUnarchiver unarchiver(from);
+
+	// Remove the menu bar the archive constructor made, with its menu, so
+	// that the archived one is found.
+	if (fMenuBar != NULL) {
+		RemoveChild(fMenuBar);
+		delete fMenuBar;
+		fMenuBar = NULL;
+		fMenu = NULL;
+	}
 
 	// Make the menu bar even when this fails: instantiate_object() returns
 	// the menu field anyway, and most methods use it.
@@ -1253,8 +1264,16 @@ BMenuField::_InitMenuBar(const BMessage* archive)
 		fFixedSizeMB = fixed;
 
 	// The archive may come from another team: the view of that name may be
-	// something else than a menu bar.
-	fMenuBar = dynamic_cast<BMenuBar*>(FindView("_mc_mb_"));
+	// something else than a menu bar. Only a child counts: FindView() would
+	// also find the menu bar of a menu field in a child, which that field
+	// replaces in its AllUnarchived().
+	fMenuBar = NULL;
+	for (int32 i = 0; BView* child = ChildAt(i); i++) {
+		if (child->Name() != NULL && strcmp(child->Name(), "_mc_mb_") == 0) {
+			fMenuBar = dynamic_cast<BMenuBar*>(child);
+			break;
+		}
+	}
 	if (fMenuBar == NULL) {
 		// adds the menu to the new menu bar
 		_InitMenuBar(new BMenu(""), BRect(0, 0, 100, 15), fFixedSizeMB);
