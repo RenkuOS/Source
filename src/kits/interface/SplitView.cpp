@@ -15,6 +15,16 @@
 #include "SplitLayout.h"
 
 
+static BSplitLayout*
+add_split_layout(BSplitView* view)
+{
+	BSplitLayout* layout = new BSplitLayout(B_HORIZONTAL,
+		B_USE_DEFAULT_SPACING);
+	view->BView::SetLayout(layout);
+	return layout;
+}
+
+
 BSplitView::BSplitView(orientation orientation, float spacing)
 	:
 	BView(NULL,
@@ -29,6 +39,10 @@ BSplitView::BSplitView(BMessage* from)
 	BView(BUnarchiver::PrepareArchive(from)),
 	fSplitLayout(NULL)
 {
+	// AllUnarchived() is called only for managed archives
+	if (!BUnarchiver::IsArchiveManaged(from))
+		fSplitLayout = add_split_layout(this);
+
 	BUnarchiver(from).Finish();
 }
 
@@ -343,12 +357,14 @@ status_t
 BSplitView::AllUnarchived(const BMessage* from)
 {
 	status_t err = BView::AllUnarchived(from);
-	if (err == B_OK) {
-		fSplitLayout = dynamic_cast<BSplitLayout*>(GetLayout());
-		if (!fSplitLayout && GetLayout())
-			return B_BAD_TYPE;
-		else if (!fSplitLayout)
-			return B_ERROR;
+	fSplitLayout = dynamic_cast<BSplitLayout*>(GetLayout());
+	if (fSplitLayout == NULL) {
+		// A shallow archive has no layout, and one from another team may
+		// have another kind. instantiate_object() returns the view even
+		// when this fails, and every method uses the split layout.
+		if (err == B_OK && GetLayout() != NULL)
+			err = B_BAD_TYPE;
+		fSplitLayout = add_split_layout(this);
 	}
 	return err;
 }
