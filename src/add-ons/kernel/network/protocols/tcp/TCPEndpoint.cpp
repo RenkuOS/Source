@@ -468,6 +468,9 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fSendSizingTimestamp(0),
 	fCongestionWindow(0),
 	fSlowStartThreshold(0),
+	fFRTOState(FRTO_NONE),
+	fFRTOPriorCongestionWindow(0),
+	fFRTOPriorSlowStartThreshold(0),
 	fState(CLOSED),
 	fFlags(FLAG_OPTION_WINDOW_SCALE | FLAG_OPTION_TIMESTAMP
 		| FLAG_OPTION_SACK_PERMITTED | FLAG_AUTO_RECEIVE_BUFFER_SIZE
@@ -1445,6 +1448,70 @@ TCPEndpoint::_HandleReset(status_t error)
 }
 
 
+/*!	Forward RTO-Recovery (RFC 5682) acknowledgment decision. Evaluates what
+	an incoming acknowledgment implies while a retransmission timeout is
+	being monitored, advances the F-RTO state, and returns the action the
+	caller should take.
+
+	The basic algorithm retransmits only the first unacknowledged segment
+	after the timeout. If an acknowledgment then advances beyond data that
+	was retransmitted, it must cover a pre-timeout transmission, proving the
+	timeout spurious. Duplicate acknowledgments instead indicate genuine
+	loss, in which case the algorithm exits and conventional RTO recovery
+	continues.
+*/
+int32
+TCPEndpoint::_FRTOAcknowledgeAction(tcp_sequence acknowledge, bool duplicate,
+	bool windowOpen, bool newDataAvailable)
+{
+	if (fFRTOState == FRTO_FIRST_ACK) {
+		if (duplicate) {
+			// step 2a: no evidence either way, conventional recovery
+			fFRTOState = FRTO_NONE;
+			return FRTO_ACTION_CONVENTIONAL;
+		}
+
+		if (acknowledge >= fSendMax) {
+			// step 2a: covers everything transmitted, which is the common
+			// shape of a lost fast retransmission — not enough evidence
+			fFRTOState = FRTO_NONE;
+			return FRTO_ACTION_CONVENTIONAL;
+		}
+
+		if (!windowOpen || !newDataAvailable) {
+			// step 2b: without new data to send the pipe would stall,
+			// the recommended action is conventional recovery
+			fFRTOState = FRTO_NONE;
+			return FRTO_ACTION_CONVENTIONAL;
+		}
+
+		// step 2b: partial advance — transmit new segments instead of
+		// continuing the retransmission, and watch the next acknowledgment
+		fFRTOState = FRTO_SECOND_ACK;
+		return FRTO_ACTION_SEND_NEW;
+	}
+
+	if (fFRTOState == FRTO_SECOND_ACK) {
+		fFRTOState = FRTO_NONE;
+		if (duplicate) {
+			// step 3a: genuine loss is likely, continue conventional
+			// recovery with a window reflecting the elapsed round trips
+			fCongestionWindow = min_c(fCongestionWindow,
+				3 * fSendMaxSegmentSize);
+			return FRTO_ACTION_CONVENTIONAL;
+		}
+
+		// step 3b: only one segment was retransmitted after the timeout,
+		// and it was already covered by the first acknowledgment — so this
+		// advance must acknowledge a pre-timeout transmission, which proves
+		// the timeout spurious
+		return FRTO_ACTION_SPURIOUS;
+	}
+
+	return FRTO_ACTION_NONE;
+}
+
+
 void
 TCPEndpoint::_DuplicateAcknowledge(tcp_segment_header &segment)
 {
@@ -2151,12 +2218,40 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 			if (buffer->size == 0 && !windowChanged
 				&& (segment.flags & TCP_FLAG_FINISH) == 0 && fSendUnacknowledged != fSendMax) {
 				TRACE("Receive(): duplicate ack!");
+				if (fFRTOState != FRTO_NONE)
+					_FRTOAcknowledgeAction(segment.acknowledge, true, false, false);
 				_DuplicateAcknowledge(segment);
 			}
 		} else if (segment.acknowledge < fSendUnacknowledged) {
 			return DROP;
 		} else {
 			// this segment acknowledges in flight data
+
+			if (fFRTOState != FRTO_NONE) {
+				uint32 flightSize = (fSendMax - fSendUnacknowledged).Number();
+				int32 action = _FRTOAcknowledgeAction(segment.acknowledge,
+					false, fSendWindow > flightSize,
+					fSendQueue.Available(fSendMax) != 0);
+
+				if (action == FRTO_ACTION_SEND_NEW) {
+					// skip the remaining retransmissions and transmit new
+					// data instead — the retransmission queue position is
+					// abandoned deliberately: genuine holes resurface as
+					// duplicate acknowledgments or a further timeout
+					fSendNext = fSendMax;
+				} else if (action == FRTO_ACTION_SPURIOUS) {
+					// the timeout was spurious. Restore the pre-timeout
+					// congestion state — the loss it reacted to never
+					// happened. fRecover needs no adjustment: _Retransmit()
+					// leaves it at the pre-retransmission SND.UNA - 1, so
+					// fast retransmit can still engage for genuine losses,
+					// as RFC 5682 intends by setting recover to SND.UNA.
+					fCongestionWindow = fFRTOPriorCongestionWindow;
+					fSlowStartThreshold = fFRTOPriorSlowStartThreshold;
+					fSendNext = fSendMax;
+					TRACE("Receive(): spurious retransmission timeout detected");
+				}
+			}
 
 			if (fDuplicateAcknowledgeCount >= 3) {
 				// deflate the window.
@@ -3111,6 +3206,7 @@ TCPEndpoint::_Acknowledged(tcp_segment_header& segment)
 			TRACE("all acknowledged, cancelling retransmission timer.");
 			gStackModule->cancel_timer(&fRetransmitTimer);
 			T(TimerSet(this, "retransmit", -1));
+			fFRTOState = FRTO_NONE;
 		} else {
 			TRACE("data acknowledged, resetting retransmission timer to: %"
 				B_PRIdBIGTIME, fRetransmitTimeout);
@@ -3181,6 +3277,21 @@ TCPEndpoint::_Retransmit()
 		fRetransmitTimeout = TCP_SYN_RETRANSMIT_TIMEOUT;
 		fCongestionWindow = fSendMaxSegmentSize;
 	} else {
+		if ((fFlags & FLAG_RECOVERY) == 0 && fState >= ESTABLISHED) {
+			// RFC 5682 step 1: monitor the acknowledgments that follow this
+			// retransmission. Should the timer expire again while monitoring,
+			// this same assignment restarts the algorithm, as required. The
+			// pre-timeout congestion state is kept for the spurious case, but
+			// only when not already monitoring, or a restart would overwrite
+			// it with the reduced values.
+			if (fFRTOState == FRTO_NONE) {
+				fFRTOPriorCongestionWindow = fCongestionWindow;
+				fFRTOPriorSlowStartThreshold = fSlowStartThreshold;
+			}
+			fFRTOState = FRTO_FIRST_ACK;
+		} else
+			fFRTOState = FRTO_NONE;
+
 		_ResetSlowStart();
 		fDuplicateAcknowledgeCount = 0;
 		// Do exponential back off of the retransmit timeout
