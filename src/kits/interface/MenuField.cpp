@@ -1251,16 +1251,22 @@ BMenuField::_InitMenuBar(const BMessage* archive)
 	if (archive->FindBool("be:fixeds", &fixed) == B_OK)
 		fFixedSizeMB = fixed;
 
-	fMenuBar = (BMenuBar*)FindView("_mc_mb_");
+	// The archive may come from another team: the view of that name may be
+	// something else than a menu bar.
+	fMenuBar = dynamic_cast<BMenuBar*>(FindView("_mc_mb_"));
 	if (fMenuBar == NULL) {
+		// adds the menu to the new menu bar
 		_InitMenuBar(new BMenu(""), BRect(0, 0, 100, 15), fFixedSizeMB);
 		InitObject2();
 	} else {
 		fMenuBar->AddFilter(new _BMCFilter_(this, B_MOUSE_DOWN));
 			// this is normally done in InitObject2()
-	}
 
-	_AddMenu(fMenuBar->SubmenuAt(0));
+		// the archived menu bar has its menu already
+		fMenu = fMenuBar->SubmenuAt(0);
+		if (fMenu != NULL)
+			InitMenu(fMenu);
+	}
 
 	bool disable;
 	if (archive->FindBool("_disable", &disable) == B_OK)
