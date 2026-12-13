@@ -132,8 +132,10 @@ BUrlContext::GetAuthentication(const BUrl& url)
 	const BString origin = authentication_origin(url);
 	BString path = url.Path();
 
-	// Look for the longest path prefix (at a '/') with an authentication for
-	// this origin, then fall back to the empty one added by the constructor.
+	// Look for the longest path prefix with an authentication for this
+	// origin: "/dir/x", "/dir/", "/dir", "/", then the origin alone (RFC 7617
+	// section 2.2: a directory covers the paths below it). Then fall back to
+	// the empty one added by the constructor.
 	while (true) {
 		BString key = origin;
 		key += path;
@@ -143,7 +145,10 @@ BUrlContext::GetAuthentication(const BUrl& url)
 			return *authentication;
 		if (path.IsEmpty())
 			break;
-		path.Truncate(path.FindLast('/'));
+		if (path.EndsWith("/"))
+			path.Truncate(path.Length() - 1);
+		else
+			path.Truncate(path.FindLast('/') + 1);
 	}
 
 	return *fAuthenticationMap->Get(HashString("", 0));
