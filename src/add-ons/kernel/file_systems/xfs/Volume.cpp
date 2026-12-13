@@ -152,6 +152,10 @@ Volume::Unmount()
 {
 	TRACE("Volume::Unmount(): Unmounting");
 
+	// Release the reference to the root vnode published by Mount(), or the
+	// VFS finds it still there when it tears down the mount.
+	put_vnode(FSVolume(), Root());
+
 	TRACE("Volume::Unmount(): Closing device");
 	close(fDevice);
 
