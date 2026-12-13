@@ -10,6 +10,7 @@
 
 #include <new>
 #include <stdio.h>
+#include <string.h>
 
 #include <HashMap.h>
 #include <HashString.h>
@@ -113,6 +114,51 @@ BNetworkCookieJar::AddCookie(const BNetworkCookie& cookie)
 }
 
 
+// Domain-match, RFC 6265 section 5.1.3.
+static bool
+domain_matches(const BString& string, const BString& domain)
+{
+	int32 difference = string.Length() - domain.Length();
+	if (difference < 0)
+		return false;
+	return strcmp(string.String() + difference, domain.String()) == 0
+		&& (difference == 0 || string[difference - 1] == '.');
+}
+
+
+// Path-match, RFC 6265 section 5.1.4.
+static bool
+path_matches(const BString& requestPath, const BString& cookiePath)
+{
+	if (requestPath.Length() < cookiePath.Length()
+		|| requestPath.Compare(cookiePath, cookiePath.Length()) != 0)
+		return false;
+	return requestPath.Length() == cookiePath.Length()
+		|| cookiePath.EndsWith("/")
+		|| requestPath[cookiePath.Length()] == '/';
+}
+
+
+// Whether a cookie from an insecure connection would replace or shadow a
+// Secure cookie, which it must not do (draft-ietf-httpbis-rfc6265bis-22,
+// section 5.7, step 16).
+static bool
+shadows_secure_cookie(const BNetworkCookieJar& jar,
+	const BNetworkCookie& cookie)
+{
+	const BNetworkCookie* existing;
+	for (BNetworkCookieJar::Iterator it = jar.GetIterator();
+			(existing = it.Next()) != NULL;) {
+		if (existing->Secure() && existing->Name() == cookie.Name()
+			&& (domain_matches(existing->Domain(), cookie.Domain())
+				|| domain_matches(cookie.Domain(), existing->Domain()))
+			&& path_matches(cookie.Path(), existing->Path()))
+			return true;
+	}
+	return false;
+}
+
+
 status_t
 BNetworkCookieJar::AddCookie(const BString& cookie, const BUrl& referrer)
 {
@@ -121,6 +167,13 @@ BNetworkCookieJar::AddCookie(const BString& cookie, const BUrl& referrer)
 
 	if (heapCookie == NULL)
 		return B_NO_MEMORY;
+
+	if (heapCookie->IsValid() && !heapCookie->Secure()
+		&& referrer.Protocol() != "https"
+		&& shadows_secure_cookie(*this, *heapCookie)) {
+		delete heapCookie;
+		return B_NOT_ALLOWED;
+	}
 
 	status_t result = AddCookie(heapCookie);
 
