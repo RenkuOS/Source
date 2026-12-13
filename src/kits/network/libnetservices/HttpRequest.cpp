@@ -1030,8 +1030,10 @@ BHttpRequest::_SerializeHeaders()
 			}
 
 			BString request(fRequestMethod);
-			outputHeaders.AddHeader("Authorization",
-				authentication.Authorization(fUrl, request));
+			BString authorization
+				= authentication.Authorization(fUrl, request);
+			if (!authorization.IsEmpty())
+				outputHeaders.AddHeader("Authorization", authorization);
 		}
 	}
 
