@@ -1026,6 +1026,8 @@ _user_read_dir(int fd, struct dirent* userBuffer, size_t bufferSize,
 	// restrict buffer size and allocate a heap buffer
 	if (bufferSize > kMaxReadDirBufferSize)
 		bufferSize = kMaxReadDirBufferSize;
+	if (bufferSize < offsetof(struct dirent, d_name))
+		return B_BAD_VALUE;
 	struct dirent* buffer = (struct dirent*)malloc(bufferSize);
 	if (buffer == NULL)
 		return B_NO_MEMORY;
