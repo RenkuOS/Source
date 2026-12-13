@@ -9607,15 +9607,15 @@ _user_read_link(int fd, const char* userPath, char* userBuffer,
 	char* path = pathBuffer.LockBuffer();
 	char* buffer = linkBuffer.LockBuffer();
 
+	if (bufferSize > B_PATH_NAME_LENGTH)
+		bufferSize = B_PATH_NAME_LENGTH;
+
 	if (userPath) {
 		if (!IS_USER_ADDRESS(userPath))
 			return B_BAD_ADDRESS;
 		status_t status = user_copy_name(path, userPath, B_PATH_NAME_LENGTH);
 		if (status != B_OK)
 			return status;
-
-		if (bufferSize > B_PATH_NAME_LENGTH)
-			bufferSize = B_PATH_NAME_LENGTH;
 	}
 
 	size_t newBufferSize = bufferSize;
