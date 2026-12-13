@@ -139,11 +139,14 @@ BColorControl::_InitData(color_control_layout layout, float size,
 
 	if (data != NULL) {
 		// The archive may come from another team: the text fields may be
-		// missing or not be text fields.
+		// missing, not be text fields, or be half made (when unarchiving
+		// failed before their AllUnarchived()).
 		fRedText = dynamic_cast<BTextControl*>(child_named(this, "_red"));
 		fGreenText = dynamic_cast<BTextControl*>(child_named(this, "_green"));
 		fBlueText = dynamic_cast<BTextControl*>(child_named(this, "_blue"));
-		if (fRedText == NULL || fGreenText == NULL || fBlueText == NULL) {
+		if (fRedText == NULL || fGreenText == NULL || fBlueText == NULL
+			|| fRedText->TextView() == NULL || fGreenText->TextView() == NULL
+			|| fBlueText->TextView() == NULL) {
 			// make new ones
 			static const char* kNames[] = { "_red", "_green", "_blue" };
 			for (int32 i = 0; i < 3; i++) {
