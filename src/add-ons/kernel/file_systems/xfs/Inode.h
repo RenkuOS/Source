@@ -389,6 +389,7 @@ public:
 									{ return fNode->di_nextents; }
 			xfs_extnum_t		AttrExtentsCount() const
 									{ return fNode->di_naextents; }
+			uint64				DataBlockCount();
 			uint64				FileSystemBlockToAddr(uint64 block);
 			uint8				ForkOffset() const
 									{ return fNode->di_forkoff; }
