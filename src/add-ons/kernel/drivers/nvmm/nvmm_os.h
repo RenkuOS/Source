@@ -505,6 +505,10 @@ os_ipi_kickall(void)
 	pmap_tlb_shootdown(pmap_kernel(), -1, PTE_G, TLBSHOOT_NVMM);
 }
 
+#define os_vmspace_guest_enter(vm, cpu)	/* nothing */
+#define os_vmspace_guest_leave(vm, cpu)	/* nothing */
+#define os_ipi_kick(vm)			os_ipi_kickall()
+
 #elif defined(__DragonFly__)
 
 #include <sys/thread2.h>
@@ -539,6 +543,9 @@ os_ipi_broadcast(void (*func)(void *), void *arg)
 #define curlwp_bind()		((int)0)
 #define curlwp_bindx(bound)	/* nothing */
 
+#define os_vmspace_guest_enter(vm, cpu)	/* nothing */
+#define os_vmspace_guest_leave(vm, cpu)	/* nothing */
+
 #elif defined(__HAIKU__)
 
 #include <drivers/KernelExport.h>
@@ -552,11 +559,14 @@ os_ipi_broadcast(void (*func)(void *, int), void *arg)
 	call_all_cpus_sync(func, arg);
 }
 
-static inline void
-os_ipi_kickall(void)
-{
-	os_ipi_broadcast(NULL, NULL);
-}
+/*
+ * A vCPU loop marks its CPU while it may be running the guest, with
+ * interrupts disabled from before it reads the hTLB generation until after
+ * the guest exits. os_ipi_kick() interrupts only the marked CPUs.
+ */
+void os_vmspace_guest_enter(os_vmspace_t *vm, int cpu);
+void os_vmspace_guest_leave(os_vmspace_t *vm, int cpu);
+void os_ipi_kick(os_vmspace_t *vm);
 
 int haiku_thread_pin();
 void haiku_thread_unpin();
