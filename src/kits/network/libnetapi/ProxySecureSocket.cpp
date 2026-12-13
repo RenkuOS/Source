@@ -52,9 +52,17 @@ BProxySecureSocket::Connect(const BNetworkAddress& peer, bigtime_t timeout)
 	if (status != B_OK)
 		return status;
 
+	// A peer given as an address has no host name; use the address then.
+	// IPv6 addresses need brackets in front of the port.
+	BString host = peer.HostName();
+	if (host.IsEmpty())
+		host = peer.ToString(false);
+	if (host.FindFirst(':') >= 0 && host[0] != '[')
+		host.Prepend("[").Append("]");
+
 	BString connectRequest;
 	connectRequest.SetToFormat("CONNECT %s:%d HTTP/1.0\r\n\r\n",
-		peer.HostName().String(), peer.Port());
+		host.String(), peer.Port());
 	for (size_t offset = 0; offset < static_cast<size_t>(connectRequest.Length());) {
 		ssize_t written = BSocket::Write(connectRequest.String() + offset,
 			connectRequest.Length() - offset);

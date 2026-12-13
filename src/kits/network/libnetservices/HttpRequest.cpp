@@ -13,6 +13,8 @@
 #include <HttpRequest.h>
 
 #include <arpa/inet.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 
 #include <cstdlib>
@@ -416,7 +418,7 @@ BHttpRequest::_ProtocolLoop()
 		if (fUrl.HasPort())
 			port = fUrl.Port();
 
-		if (fContext->UseProxy()) {
+		if (fContext->UseProxy() && !fSSL) {
 			host = fContext->GetProxyHost();
 			port = fContext->GetProxyPort();
 		}
@@ -569,7 +571,7 @@ BHttpRequest::_MakeRequest()
 
 	_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Connection to %s on port %d.",
 		fUrl.Authority().String(), fRemoteAddr.Port());
-	status_t connectError = fSocket->Connect(fRemoteAddr);
+	status_t connectError = fSocket->Connect(fRemoteAddr, fTimeout);
 
 	if (connectError != B_OK) {
 		_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR, "Socket connection error %s",
@@ -622,7 +624,10 @@ BHttpRequest::_MakeRequest()
 			bytesRead = fSocket->Read(chunk, kHttpBufferSize);
 
 			if (bytesRead < 0) {
-				readError = bytesRead;
+				// The socket blocks, so B_WOULD_BLOCK means that nothing
+				// arrived within the timeout (SetTimeout()).
+				readError = bytesRead == B_WOULD_BLOCK
+					? B_TIMED_OUT : bytesRead;
 				break;
 			} else if (bytesRead == 0) {
 				// Check if we got the expected number of bytes.
@@ -763,7 +768,18 @@ BHttpRequest::_MakeRequest()
 								chunkHeader.Length() - semiColonIndex);
 						}
 
-						chunkSize = strtol(chunkHeader.String(), NULL, 16);
+						// The size must be a hex number that leaves room
+						// for the closing CR+LF.
+						char* end = NULL;
+						errno = 0;
+						long size = strtol(chunkHeader.String(), &end, 16);
+						if (errno != 0 || end == chunkHeader.String()
+							|| size < 0 || size > (long)(SSIZE_MAX - 2)) {
+							readError = B_BAD_DATA;
+							break;
+						}
+
+						chunkSize = size;
 						if (chunkSize == 0)
 							fRequestStatus = kRequestContentReceived;
 

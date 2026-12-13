@@ -134,6 +134,12 @@ CamDeframer::GetFrame(CamFrame **frame, bigtime_t *stamp)
 }
 
 
+void
+CamDeframer::PacketsLost()
+{
+}
+
+
 status_t
 CamDeframer::DropFrame()
 {

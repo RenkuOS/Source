@@ -381,13 +381,15 @@ AddPrinterDialog::_FillTransportMenu(BMenu* menu)
 			// Transport does not provide list of ports
 			BMessage* menuMsg = new BMessage(kTransportSelectedMsg);
 			menuMsg->AddString("name", transportName);
-			menu->AddItem(new BMenuItem(transportName.String(), menuMsg));
+			menu->AddItem(new BMenuItem(
+				TransportLabel(transportName).String(), menuMsg));
 			continue;
 		}
 
 		// Create submenu
-		BMenu* transportMenu = new TransportMenu(transportName.String(),
-			kTransportSelectedMsg, transport, transportName);
+		BMenu* transportMenu = new TransportMenu(
+			TransportLabel(transportName).String(), kTransportSelectedMsg,
+			transport, transportName);
 		menu->AddItem(transportMenu);
 		transportMenu->SetRadioMode(true);
 		menu->ItemAt(menu->IndexOf(transportMenu))->

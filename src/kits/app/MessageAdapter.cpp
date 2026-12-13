@@ -277,6 +277,10 @@ MessageAdapter::ConvertToKMessage(const BMessage* from, KMessage& to)
 	if (from == NULL)
 		return B_BAD_VALUE;
 
+	// make empty and init what of the target message
+	to.Unset();
+	to.SetWhat(from->what);
+
 	BMessage::Private fromPrivate(const_cast<BMessage*>(from));
 	BMessage::message_header* header = fromPrivate.GetMessageHeader();
 	uint8* data = fromPrivate.GetMessageData();
@@ -307,6 +311,7 @@ MessageAdapter::ConvertToKMessage(const BMessage* from, KMessage& to)
 			}
 		}
 	}
+
 	return B_OK;
 }
 

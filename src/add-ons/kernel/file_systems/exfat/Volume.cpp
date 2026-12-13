@@ -87,6 +87,36 @@ exfat_super_block::IsValid()
 	if (version_minor != 0 || version_major != 1)
 		return false;
 
+	// blocks must be between 512 bytes and 4 KiB, and clusters may not be
+	// larger than 32 MiB
+	if (block_shift < 9 || block_shift > 12)
+		return false;
+	if (blocks_per_cluster_shift > 25 - block_shift)
+		return false;
+
+	// the FAT, the cluster heap and the root directory must be within
+	// the volume
+	if (NumBlocks() == 0 || (NumBlocks() >> (63 - block_shift)) != 0)
+		return false;
+	if (ClusterCount() == 0 || ClusterCount() > 0xfffffff5)
+		return false;
+	if ((uint64)FirstFatBlock() + FatLength() > NumBlocks())
+		return false;
+	if (((uint64)FatLength() << block_shift)
+			< ((uint64)ClusterCount() + EXFAT_FIRST_DATA_CLUSTER)
+				* sizeof(cluster_t)) {
+		return false;
+	}
+	if ((uint64)FirstDataBlock()
+			+ ((uint64)ClusterCount() << blocks_per_cluster_shift)
+			> NumBlocks()) {
+		return false;
+	}
+	if (RootDirCluster() < EXFAT_FIRST_DATA_CLUSTER
+		|| RootDirCluster() - EXFAT_FIRST_DATA_CLUSTER >= ClusterCount()) {
+		return false;
+	}
+
 	return true;
 }
 
@@ -254,6 +284,10 @@ Volume::ClusterToBlock(cluster_t cluster, fsblock_t &block)
 	block = ((fsblock_t)(cluster - EXFAT_FIRST_DATA_CLUSTER)
 		<< SuperBlock().BlocksPerClusterShift())
 		+ SuperBlock().FirstDataBlock();
+	if (block + (1 << SuperBlock().BlocksPerClusterShift())
+			> SuperBlock().NumBlocks()) {
+		return B_BAD_DATA;
+	}
 	TRACE("Volume::ClusterToBlock() cluster %" B_PRIu32 " %u %" B_PRIu32 ": %"
 		B_PRIu64 ", %" B_PRIu32 "\n", cluster,
 		SuperBlock().BlocksPerClusterShift(), SuperBlock().FirstDataBlock(),
@@ -265,11 +299,21 @@ Volume::ClusterToBlock(cluster_t cluster, fsblock_t &block)
 cluster_t
 Volume::NextCluster(cluster_t _cluster)
 {
+	// clusters outside of the cluster heap, and unreadable FAT blocks end
+	// the chain
+	if (_cluster < EXFAT_FIRST_DATA_CLUSTER
+		|| _cluster - EXFAT_FIRST_DATA_CLUSTER
+			>= SuperBlock().ClusterCount()) {
+		return EXFAT_CLUSTER_END;
+	}
+
 	uint32 clusterPerBlock = fBlockSize / sizeof(cluster_t);
 	CachedBlock block(this);
 	fsblock_t blockNum = SuperBlock().FirstFatBlock()
 		+ _cluster / clusterPerBlock;
 	cluster_t *cluster = (cluster_t *)block.SetTo(blockNum);
+	if (cluster == NULL)
+		return EXFAT_CLUSTER_END;
 	cluster += _cluster % clusterPerBlock;
 	TRACE("Volume::NextCluster() cluster %" B_PRIu32 " next %" B_PRIu32 "\n",
 		_cluster, *cluster);

@@ -36,7 +36,7 @@ struct DrawBitmapNearestNeighborCopy {
 			uint32* d = (uint32*)dst;
 
 			for (int32 x = rows.xIndexL; x <= rows.xIndexR; x++) {
-				*d = *(uint32*)(src + rows.xIndices[x]);
+				*d = *(uint32*)(src + (size_t)rows.xIndices[x] * 4);
 				d++;
 			}
 			dst += rows.dstBPR;
@@ -95,8 +95,6 @@ struct DrawBitmapNearestNeighborCopy {
 			xIndices[i] = index;
 			// handle cropped source bitmap
 			xIndices[i] += xBitmapShift;
-			// precompute index for 32 bit pixels
-			xIndices[i] *= 4;
 		}
 
 		for (uint32 i = 0; i < dstHeight; i++) {

@@ -1,0 +1,87 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+#
+# Copyright 2026, Akakor, 197073812+12akakor@users.noreply.github.com.
+#
+# Builds the Sound Open Firmware image for the Intel Bay Trail audio DSP
+# (sof-byt.ri) from source, as packaged by
+# build/jam/packages/IntelSofBaytrailFirmware and mirrored in the
+# firmware-mirror release. Every source is pinned by commit, so the result
+# must match the SHA-256 in the package; the script checks that.
+#
+# Bay Trail was last supported in the SOF branch stable-v2.4. The Xtensa
+# cross toolchain comes from SOF's crosstool-ng fork. A full run takes
+# about 25 minutes; the toolchain is reused when <work directory> already
+# holds it.
+#
+# Tested on Ubuntu 22.04 with:
+#   autoconf automake bison flex gperf help2man libtool libtool-bin texinfo
+#   libncurses-dev gawk unzip python3-dev libexpat1-dev wget git cmake
+#   ninja-build libssl-dev
+#
+# Usage: build_sof_baytrail_firmware <work directory>
+
+set -euo pipefail
+
+SOF_COMMIT=190a0ab7b8741e9412bea31d86a6ef4bf851e031	# stable-v2.4
+CTNG_COMMIT=695765461ab2f5910f2a4d905642df647bf04d5a	# sof-gcc10x
+OVERLAY_COMMIT=43c0a40c673596dd83205b1319c4dbc735b64713	# sof-gcc10.2
+NEWLIB_COMMIT=b06f1b57cdf0c6dbe20caaca2da0f78004d71ec4	# xtensa
+EXPECTED_SHA256=f0e12b6d4e9b5fca6e204b8e454f65fa3fd114c68305176a751c773309da6586
+
+if [ $# -ne 1 ]; then
+	echo "usage: $0 <work directory>" >&2
+	exit 1
+fi
+
+mkdir -p "$1"
+work=$(cd "$1" && pwd)
+cd "$work"
+
+checkout()
+{
+	# checkout <repository URL> <directory> <commit>
+	[ -d "$2" ] || git clone "$1" "$2"
+	git -C "$2" checkout --quiet "$3"
+}
+
+# The SOF build scripts look for the toolchain in ../xtensa-byt-elf and the
+# newlib headers in ../xtensa-root, next to the SOF tree.
+if [ ! -x xtensa-byt-elf/bin/xtensa-byt-elf-gcc ]; then
+	checkout https://github.com/thesofproject/xtensa-overlay xtensa-overlay \
+		$OVERLAY_COMMIT
+	checkout https://github.com/thesofproject/crosstool-ng crosstool-ng \
+		$CTNG_COMMIT
+	(
+		cd crosstool-ng
+		./bootstrap
+		./configure --prefix="$(pwd)"
+		make
+		make install
+		unset LD_LIBRARY_PATH
+		cp config-byt-gcc10.2-gdb9 .config
+		./ct-ng build
+	)
+	cp -a crosstool-ng/builds/xtensa-byt-elf xtensa-byt-elf
+	rm -rf crosstool-ng/.build
+fi
+
+if [ ! -d xtensa-root ]; then
+	checkout https://github.com/jcmvbkbc/newlib-xtensa newlib-xtensa \
+		$NEWLIB_COMMIT
+	(
+		cd newlib-xtensa
+		export PATH="$PATH:$work/xtensa-byt-elf/bin"
+		./configure --target=xtensa-byt-elf --prefix="$work/xtensa-root"
+		make
+		make install
+	)
+fi
+
+rm -rf sof
+checkout https://github.com/thesofproject/sof sof $SOF_COMMIT
+git -C sof submodule update --init --recursive
+(cd sof && ./scripts/xtensa-build-all.sh byt)
+
+cp sof/build_byt_gcc/sof-byt.ri "$work/sof-byt.ri"
+echo "$EXPECTED_SHA256  $work/sof-byt.ri" | sha256sum --check

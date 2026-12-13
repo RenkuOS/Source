@@ -47,7 +47,7 @@ AudioAdapter::AudioAdapter(AudioReader* source, const media_format& format)
 			source = fFormatConverter;
 		}
 
-		if (fFormat.u.raw_audio.frame_rate != 0
+		if (source != NULL && fFormat.u.raw_audio.frame_rate != 0
 			&& fFormat.u.raw_audio.frame_rate
 				!= source->Format().u.raw_audio.frame_rate) {
 			TRACE("AudioAdapter() - using resampler (%.1f -> %.1f)\n",
@@ -58,7 +58,7 @@ AudioAdapter::AudioAdapter(AudioReader* source, const media_format& format)
 			source = fResampler;
 		}
 
-		if (fFormat.u.raw_audio.channel_count != 0
+		if (source != NULL && fFormat.u.raw_audio.channel_count != 0
 			&& fFormat.u.raw_audio.channel_count
 				!= source->Format().u.raw_audio.channel_count) {
 			TRACE("AudioAdapter() - using channel converter (%ld -> %ld)\n",

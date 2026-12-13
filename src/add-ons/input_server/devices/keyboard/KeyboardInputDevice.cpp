@@ -335,7 +335,7 @@ KeyboardDevice::_ControlThread()
 		if (isKeyDown && keycode == 0x68) {
 			// MENU KEY for Tracker
 			bool noOtherKeyPressed = true;
-			for (int32 i = 0; i < 16; i++) {
+			for (size_t i = 0; i < sizeof(states); i++) {
 				if (states[i] != 0) {
 					noOtherKeyPressed = false;
 					break;
@@ -349,7 +349,9 @@ KeyboardDevice::_ControlThread()
 			}
 		}
 
-		if (keycode < 256) {
+		// The key states hold 128 keys; keys above (like the Japanese and
+		// Korean LANG keys of USB keyboards) are not tracked in them.
+		if (keycode < sizeof(states) * 8) {
 			if (isKeyDown)
 				states[(keycode) >> 3] |= (1 << (7 - (keycode & 0x7)));
 			else

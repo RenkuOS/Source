@@ -54,24 +54,34 @@ ppp_frame_init(struct net_interface* interface, net_domain* domain,
 	status = sStackModule->register_domain_device_handler(
 		interface->device, B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_PPPOE), domain);
 	if (status != B_OK)
-		return status;
+		goto err1;
 
 	status = sStackModule->register_domain_device_handler(
 		interface->device, B_NET_FRAME_TYPE_IPV4, domain);
 	if (status != B_OK)
-		return status;
+		goto err2;
 
 	// Locally received buffers don't need a domain device handler, as the
 	// buffer reception is handled internally.
 
 	protocol = new(std::nothrow) ppp_frame_protocol;
 	if (protocol == NULL) {
-		sStackModule->unregister_device_deframer(interface->device);
-		return B_NO_MEMORY;
+		status = B_NO_MEMORY;
+		goto err3;
 	}
 
 	*_protocol = protocol;
 	return B_OK;
+
+err3:
+	sStackModule->unregister_device_handler(interface->device,
+		B_NET_FRAME_TYPE_IPV4);
+err2:
+	sStackModule->unregister_device_handler(interface->device,
+		B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_PPPOE));
+err1:
+	sStackModule->unregister_device_deframer(interface->device);
+	return status;
 }
 
 
@@ -79,7 +89,10 @@ status_t
 ppp_frame_uninit(net_datalink_protocol* protocol)
 {
 	sStackModule->unregister_device_deframer(protocol->interface->device);
-	sStackModule->unregister_device_handler(protocol->interface->device, 0);
+	sStackModule->unregister_device_handler(protocol->interface->device,
+		B_NET_FRAME_TYPE_IPV4);
+	sStackModule->unregister_device_handler(protocol->interface->device,
+		B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_PPPOE));
 
 	delete protocol;
 	TRACE("%s\n", __func__);

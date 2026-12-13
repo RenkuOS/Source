@@ -88,6 +88,8 @@ public:
 		// respects the width of the corresponding column
 	float CurrentWidth() const;
 		// return the item width we got during our last fitting attempt
+	int32 CurrentLines() const { return fLines; }
+		// and the lines it took: more than one only for a name wrapped under its icon
 
 	virtual void SetupEditing(BTextView*);
 		// set up the passed textView for the specifics of a given
@@ -104,6 +106,8 @@ public:
 	Model* TargetModel() const;
 
 	virtual bool IsEditable() const;
+	virtual bool IsWrappable() const { return false; }
+		// true for names, which wrap under their icons
 
 	void SetDirty(bool);
 
@@ -119,6 +123,11 @@ protected:
 	static float TruncFileSize(BString* result, int64 src,
 		const BPoseView* view, float width);
 
+	bool FitWrappedName(BString* result, const char* name, const BPoseView*);
+		// in icon view, wraps the name under the icon onto several lines
+		// (separated by newlines in the result); false where names are not
+		// wrapped
+
 	virtual void FitValue(BString* result, const BPoseView*) = 0;
 		// override FitValue to do a specific text fitting for a given
 		// attribute
@@ -127,6 +136,9 @@ protected:
 	const BColumn* fColumn;
 	// TODO: make these int32 only
 	float fOldWidth;
+	float fWrapWidth;
+		// the width the name was wrapped to, 0 if it was not
+	int32 fLines;
 	float fTruncatedWidth;
 	bool fDirty;
 		// if true, need to recalculate text next time we try to use it
@@ -329,6 +341,7 @@ public:
 	virtual void SetupEditing(BTextView*);
 	virtual void FitValue(BString* result, const BPoseView*);
 	virtual bool IsEditable() const;
+	virtual bool IsWrappable() const { return true; }
 
 	static void SetSortFolderNamesFirst(bool);
 

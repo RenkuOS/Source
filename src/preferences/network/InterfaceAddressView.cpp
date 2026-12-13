@@ -241,8 +241,18 @@ InterfaceAddressView::_UpdateFields()
 	BNetworkAddress gateway;
 	if (fInterface.GetDefaultGateway(fFamily, gateway) == B_OK)
 		fGatewayField->SetText(gateway.ToString());
-	else
-		fGatewayField->SetText(NULL);
+	else {
+		// Taking the interface down removes its default route, but the
+		// saved configuration may still have a static gateway.
+		BNetworkInterfaceSettings settings(interfaceSettings);
+		int32 savedIndex = settings.FindFirstAddress(fFamily);
+		if (savedIndex >= 0
+			&& !settings.AddressAt(savedIndex).Gateway().IsEmpty()) {
+			fGatewayField->SetText(
+				settings.AddressAt(savedIndex).Gateway().ToString());
+		} else
+			fGatewayField->SetText(NULL);
+	}
 }
 
 

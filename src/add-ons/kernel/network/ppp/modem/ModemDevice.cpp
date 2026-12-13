@@ -424,38 +424,55 @@ ModemDevice::Send(net_buffer *packet, uint16 protocolNumber)
 
 	// add header
 	if (fACFC->LocalState() != ACFC_ACCEPTED) {
-		NetBufferPrepend<uint8> bufferHeader(packet, 2);
-		uint8* data = bufferHeader.operator->();
-		data[0] = ALL_STATIONS;
-		data[1] = UI;
+		// written to the buffer itself: a prepend reader for one uint8
+		// has room for only one byte when the buffer is not contiguous
+		const uint8 header[2] = { ALL_STATIONS, UI };
+		void *contiguous;
+		if (gBufferModule->prepend_size(packet, sizeof(header), &contiguous)
+				!= B_OK
+			|| gBufferModule->write(packet, 0, header, sizeof(header))
+				!= B_OK) {
+			gBufferModule->free(packet);
+			return B_ERROR;
+		}
 	}
 
+	// the frame, header included, with its FCS and every byte escaped, must
+	// fit in the buffer: two bytes for each, and the two flags
 	int32 position = 0;
 	int32 length = packet->size;
-	int32 offset = (fACFC->LocalState() != ACFC_ACCEPTED) ? 2 : 0;
-	uint8* data;
-	if (gBufferModule->direct_access(packet, offset, length, (void**)&data) != B_OK) {
-		ERROR("ModemDevice: Failed to access buffer!\n");
+	if (2 * (length + 2) + 2 > (int32)sizeof(buffer)) {
+		ERROR("ModemDevice: packet too large!\n");
+		gBufferModule->free(packet);
 		return B_ERROR;
 	}
 
-	// add FCS
+	uint8* data;
+	if (gBufferModule->direct_access(packet, 0, length, (void**)&data) != B_OK) {
+		ERROR("ModemDevice: Failed to access buffer!\n");
+		gBufferModule->free(packet);
+		return B_ERROR;
+	}
+
+	// add FCS: it is sent after the data, not written behind it in the
+	// packet, which has no room for it
 	uint16 fcs = 0xffff;
 	fcs = pppfcs16(fcs, data, length);
 	fcs ^= 0xffff;
-	data[length++] = fcs & 0x00ff;
-	data[length++] = (fcs & 0xff00) >> 8;
+	uint8 fcsBytes[2];
+	fcsBytes[0] = fcs & 0x00ff;
+	fcsBytes[1] = (fcs & 0xff00) >> 8;
 
 	// encode packet
 	buffer[position++] = FLAG_SEQUENCE;
 		// mark beginning of packet
-	for (int32 index = 0; index < length; index++) {
-		if (data[index] < 0x20 || data[index] == FLAG_SEQUENCE
-				|| data[index] == CONTROL_ESCAPE) {
+	for (int32 index = 0; index < length + 2; index++) {
+		uint8 byte = index < length ? data[index] : fcsBytes[index - length];
+		if (byte < 0x20 || byte == FLAG_SEQUENCE || byte == CONTROL_ESCAPE) {
 			buffer[position++] = CONTROL_ESCAPE;
-			buffer[position++] = data[index] ^ 0x20;
+			buffer[position++] = byte ^ 0x20;
 		} else
-			buffer[position++] = data[index];
+			buffer[position++] = byte;
 	}
 	buffer[position++] = FLAG_SEQUENCE;
 		// mark end of packet

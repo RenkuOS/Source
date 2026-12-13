@@ -8,6 +8,8 @@
 #define _USB_AUDIO_DEVICE_H_
 
 
+#include <lock.h>
+
 #include "AudioControlInterface.h"
 #include "Stream.h"
 
@@ -168,6 +170,19 @@ private:
 			status_t		_MultiBufferForceStop();
 
 			sem_id			fBuffersReadySem;
+
+			// Serialises everything that starts, stops, rebuilds or reads the
+			// geometry of a stream's buffers: B_MULTI_SET_GLOBAL_FORMAT,
+			// GET_BUFFERS, SET_BUFFERS, SET_ENABLED_CHANNELS, the buffer-frames
+			// query, FORCE_STOP, and the buffer exchange's start and report
+			// steps. Never held across the exchange's wait for a completion.
+			//
+			// Without it, a format change on one thread rebuilt the buffers
+			// while Stream::_Start() on the exchange thread was copying into
+			// them: its loop had checked i < fBufferCount against the old
+			// geometry, and the copy ran one slot past the end of both new
+			// areas (KDL, RenkuOS usb_audio on HaikuBox, 2026-12-01).
+			mutex			fStreamLock;
 
 };
 

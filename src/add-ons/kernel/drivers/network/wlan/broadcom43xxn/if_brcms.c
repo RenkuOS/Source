@@ -29,6 +29,7 @@ static unsigned sAmsduFrames, sAmsduSubframes;
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/endian.h>
 #include <sys/bus.h>
 #include <sys/kernel.h>
 #include <sys/malloc.h>
@@ -1462,8 +1463,8 @@ brcms_received(void* cookie, const void* frame, size_t length, int rssi,
 
 		sc->sc_rxTap.wr_flags = 0;
 		sc->sc_rxTap.wr_rate = 0;
-		sc->sc_rxTap.wr_chan_freq = B_HOST_TO_LENDIAN_INT16(channel->ic_freq);
-		sc->sc_rxTap.wr_chan_flags = B_HOST_TO_LENDIAN_INT16(channel->ic_flags);
+		sc->sc_rxTap.wr_chan_freq = htole16(channel->ic_freq);
+		sc->sc_rxTap.wr_chan_flags = htole16(channel->ic_flags);
 		sc->sc_rxTap.wr_antsignal = rssi >= 0 ? rssi + BRCMS_NOISE_FLOOR : BRCMS_NOISE_FLOOR;
 		sc->sc_rxTap.wr_antnoise = BRCMS_NOISE_FLOOR;
 	}

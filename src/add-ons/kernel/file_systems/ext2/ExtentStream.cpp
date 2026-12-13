@@ -59,13 +59,16 @@ ExtentStream::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 	}
 
 	ext2_extent_stream *stream = fStream;
-	if (!stream->extent_header.IsValid())
-		panic("ExtentStream::FindBlock() invalid header\n");
+	if (_CheckHeader(stream, false, -1) != B_OK) {
+		ERROR("FindBlock() invalid header in inode\n");
+		return B_BAD_DATA;
+	}
 
 	CachedBlock cached(fVolume);
 	while (stream->extent_header.Depth() != 0) {
 		TRACE("FindBlock() depth %d\n",
 			stream->extent_header.Depth());
+		int32 depth = stream->extent_header.Depth();
 		int32 i = 1;
 		while (i < stream->extent_header.NumEntries()
 			&& stream->extent_index[i].LogicalBlock() <= index) {
@@ -75,10 +78,14 @@ ExtentStream::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 			i - 1, stream->extent_index[i - 1].PhysicalBlock());
 		stream = (ext2_extent_stream *)cached.SetTo(
 			stream->extent_index[i - 1].PhysicalBlock());
-		if (!stream->extent_header.IsValid())
-			panic("ExtentStream::FindBlock() invalid header\n");
+		if (stream == NULL)
+			return B_BAD_DATA;
+		if (_CheckHeader(stream, true, depth - 1) != B_OK) {
+			ERROR("FindBlock() invalid header\n");
+			return B_BAD_DATA;
+		}
 		if (!fInode->VerifyExtentChecksum(stream)) {
-			panic("ExtentStream::FindBlock() invalid checksum\n");
+			ERROR("FindBlock() invalid checksum\n");
 			return B_BAD_DATA;
 		}
 	}
@@ -179,14 +186,15 @@ ExtentStream::Enlarge(Transaction& transaction, off_t& numBlocks)
 		ASSERT(_CheckBlock(fStream, fAllocatedPos) == B_OK);
 
 		ext2_extent_stream *stream = fStream;
+		if (_CheckHeader(stream, false, -1) != B_OK)
+			return B_BAD_DATA;
 		fsblock_t path[stream->extent_header.Depth()];
 	
 		// search for the leaf
 		CachedBlock cached(fVolume);
 		int32 level = -1;
 		for (; stream->extent_header.Depth() != 0;) {
-			if (stream->extent_header.NumEntries() == 0)
-				panic("stream->extent_header.NumEntries() == 0\n");
+			int32 depth = stream->extent_header.Depth();
 			int32 lastIndex = stream->extent_header.NumEntries() - 1;
 			TRACE("Enlarge() depth %d\n", stream->extent_header.Depth());
 			TRACE("Enlarge() getting index %" B_PRId32 " at %" B_PRIu64 "\n",
@@ -195,6 +203,8 @@ ExtentStream::Enlarge(Transaction& transaction, off_t& numBlocks)
 			stream = (ext2_extent_stream *)cached.SetTo(path[level]);
 			if (stream == NULL)
 				return B_IO_ERROR;
+			if (_CheckHeader(stream, true, depth - 1) != B_OK)
+				return B_BAD_DATA;
 		}
 
 		// check if the new extent is adjacent
@@ -395,14 +405,15 @@ ExtentStream::Shrink(Transaction& transaction, off_t& numBlocks)
 
 	while (targetBlocks < fNumBlocks) {
 		ext2_extent_stream *stream = fStream;
+		if (_CheckHeader(stream, false, -1) != B_OK)
+			return B_BAD_DATA;
 		fsblock_t path[stream->extent_header.Depth()];
 	
 		// search for the leaf
 		CachedBlock cached(fVolume);
 		int32 level = -1;
 		for (; stream->extent_header.Depth() != 0;) {
-			if (stream->extent_header.NumEntries() == 0)
-				panic("stream->extent_header.NumEntries() == 0\n");
+			int32 depth = stream->extent_header.Depth();
 			int32 lastIndex = stream->extent_header.NumEntries() - 1;
 			TRACE("Shrink() depth %d\n", stream->extent_header.Depth());
 			TRACE("Shrink() getting index %" B_PRId32 " at %" B_PRIu64 "\n",
@@ -412,8 +423,8 @@ ExtentStream::Shrink(Transaction& transaction, off_t& numBlocks)
 				path[level]);
 			if (stream == NULL)
 				return B_IO_ERROR;
-			if (!stream->extent_header.IsValid())
-				panic("Shrink() invalid header\n");
+			if (_CheckHeader(stream, true, depth - 1) != B_OK)
+				return B_BAD_DATA;
 		}
 		
 		int32 index = stream->extent_header.NumEntries() - 1;
@@ -458,12 +469,14 @@ ExtentStream::Shrink(Transaction& transaction, off_t& numBlocks)
 					return B_IO_ERROR;
 			} else
 				stream = fStream;
-			if (!stream->extent_header.IsValid())
-				panic("Shrink() invalid header\n");
+			if (!stream->extent_header.IsValid()
+				|| stream->extent_header.NumEntries() == 0) {
+				return B_BAD_DATA;
+			}
 			uint16 index = stream->extent_header.NumEntries() - 1;
 			ext2_extent_index &last = stream->extent_index[index];
 			if (last.PhysicalBlock() != path[level + 1])
-				panic("Shrink() last.PhysicalBlock() != path[level + 1]\n");
+				return B_BAD_DATA;
 			status = fVolume->FreeBlocks(transaction, last.PhysicalBlock(), 1);
 			if (status != B_OK)
 				return status;
@@ -477,6 +490,43 @@ ExtentStream::Shrink(Transaction& transaction, off_t& numBlocks)
 
 		ASSERT(Check());
 	}
+
+	return B_OK;
+}
+
+
+/*!	Checks an extent tree node that was read from disk. \a inBlock is false
+	for the root node stored in the inode, true for nodes that fill their
+	own block. \a depth is the depth the node must have, or -1 for the root.
+*/
+status_t
+ExtentStream::_CheckHeader(const ext2_extent_stream* stream, bool inBlock,
+	int32 depth) const
+{
+	const ext2_extent_header& header = stream->extent_header;
+	if (!header.IsValid())
+		return B_BAD_DATA;
+
+	// the depth must decrease by one at each level
+	if (header.Depth() > EXT2_EXTENT_MAX_DEPTH
+		|| (depth >= 0 && header.Depth() != depth)) {
+		return B_BAD_DATA;
+	}
+
+	// all entries must fit into the space available for them, which leaves
+	// room for the checksum tail in a block
+	size_t size = inBlock
+		? fVolume->BlockSize() - sizeof(ext2_extent_tail)
+		: sizeof(ext2_extent_stream);
+	if (header.NumEntries() > header.MaxEntries()
+		|| sizeof(ext2_extent_header)
+			+ (size_t)header.MaxEntries() * sizeof(ext2_extent_entry) > size) {
+		return B_BAD_DATA;
+	}
+
+	// an index node must point to at least one child
+	if (header.Depth() != 0 && header.NumEntries() == 0)
+		return B_BAD_DATA;
 
 	return B_OK;
 }

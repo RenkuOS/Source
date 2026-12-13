@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <new>
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -428,7 +429,7 @@ BTextView::BTextView(BMessage* archive)
 	if (archive->FindData("_runs", B_RAW_TYPE, &flattenedRun, &runSize)
 			== B_OK) {
 		text_run_array* runArray = UnflattenRunArray(flattenedRun,
-			(int32*)&runSize);
+			(size_t)runSize, NULL);
 		if (runArray) {
 			SetRunArray(0, fText->Length(), runArray);
 			FreeRunArray(runArray);
@@ -2943,6 +2944,14 @@ BTextView::AllDetached()
 text_run_array*
 BTextView::AllocRunArray(int32 entryCount, int32* outSize)
 {
+	// The size must fit in an int32.
+	if (entryCount < 0 || (entryCount > 1 && (uint32)(entryCount - 1)
+			> (0x7fffffffUL - sizeof(text_run_array)) / sizeof(text_run))) {
+		if (outSize != NULL)
+			*outSize = 0;
+		return NULL;
+	}
+
 	int32 size = sizeof(text_run_array) + (entryCount - 1) * sizeof(text_run);
 
 	text_run_array* runArray = (text_run_array*)calloc(size, 1);
@@ -3003,10 +3012,16 @@ void*
 BTextView::FlattenRunArray(const text_run_array* runArray, int32* _size)
 {
 	CALLED();
-	int32 size = sizeof(flattened_text_run_array) + (runArray->count - 1)
-		* sizeof(flattened_text_run);
-
-	flattened_text_run_array* array = (flattened_text_run_array*)malloc(size);
+	flattened_text_run_array* array = NULL;
+	int32 size = 0;
+	if (runArray->count >= 0 && (runArray->count <= 1
+			|| (uint32)(runArray->count - 1) <= (0x7fffffffUL
+				- sizeof(flattened_text_run_array))
+				/ sizeof(flattened_text_run))) {
+		size = sizeof(flattened_text_run_array) + (runArray->count - 1)
+			* sizeof(flattened_text_run);
+		array = (flattened_text_run_array*)malloc(size);
+	}
 	if (array == NULL) {
 		if (_size)
 			*_size = 0;
@@ -3046,10 +3061,24 @@ BTextView::FlattenRunArray(const text_run_array* runArray, int32* _size)
 text_run_array*
 BTextView::UnflattenRunArray(const void* data, int32* _size)
 {
+	return UnflattenRunArray(data, SIZE_MAX, _size);
+}
+
+
+/*!	Like UnflattenRunArray(const void*, int32*), but reads at most
+	 dataSize bytes from  data.
+*/
+/* static */
+text_run_array*
+BTextView::UnflattenRunArray(const void* data, size_t dataSize, int32* _size)
+{
 	CALLED();
 	flattened_text_run_array* array = (flattened_text_run_array*)data;
+	const size_t headerSize = sizeof(flattened_text_run_array)
+		- sizeof(flattened_text_run);
 
-	if (B_BENDIAN_TO_HOST_INT32(array->magic) != kFlattenedTextRunArrayMagic
+	if (dataSize < headerSize
+		|| B_BENDIAN_TO_HOST_INT32(array->magic) != kFlattenedTextRunArrayMagic
 		|| B_BENDIAN_TO_HOST_INT32(array->version)
 			!= kFlattenedTextRunArrayVersion) {
 		if (_size)
@@ -3059,6 +3088,13 @@ BTextView::UnflattenRunArray(const void* data, int32* _size)
 	}
 
 	int32 count = B_BENDIAN_TO_HOST_INT32(array->count);
+	if (count < 0 || (size_t)count
+			> (dataSize - headerSize) / sizeof(flattened_text_run)) {
+		if (_size)
+			*_size = 0;
+
+		return NULL;
+	}
 
 	text_run_array* runArray = AllocRunArray(count, _size);
 	if (runArray == NULL)
@@ -3068,10 +3104,18 @@ BTextView::UnflattenRunArray(const void* data, int32* _size)
 		runArray->runs[i].offset = B_BENDIAN_TO_HOST_INT32(
 			array->styles[i].offset);
 
+		// The names in the data might not be terminated.
+		font_family family;
+		font_style style;
+		memcpy(family, array->styles[i].family, sizeof(family));
+		family[sizeof(family) - 1] = '\0';
+		memcpy(style, array->styles[i].style, sizeof(style));
+		style[sizeof(style) - 1] = '\0';
+
 		// Set family and style independently from each other, so that
 		// even if the family doesn't exist, we try to preserve the style
-		runArray->runs[i].font.SetFamilyAndStyle(array->styles[i].family, NULL);
-		runArray->runs[i].font.SetFamilyAndStyle(NULL, array->styles[i].style);
+		runArray->runs[i].font.SetFamilyAndStyle(family, NULL);
+		runArray->runs[i].font.SetFamilyAndStyle(NULL, style);
 
 		runArray->runs[i].font.SetSize(B_BENDIAN_TO_HOST_FLOAT(
 			array->styles[i].size));

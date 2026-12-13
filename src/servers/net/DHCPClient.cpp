@@ -627,6 +627,13 @@ DHCPClient::~DHCPClient()
 
 	delete fRunner;
 
+	// Withdraw the resolver source owned by this client as well as the lease.
+	BMessage withdrawal(kMsgConfigureResolver);
+	withdrawal.AddString("device", Device());
+	withdrawal.AddString(kResolverFieldSource, kResolverSourceDHCPv4);
+	withdrawal.AddBool(kResolverFieldActive, false);
+	Target().SendMessage(&withdrawal);
+
 	if (fStatus != B_OK)
 		return;
 
@@ -744,18 +751,23 @@ DHCPClient::_Negotiate()
 		return status;
 	}
 
+	// If we were asked to quit, the interface is being configured anew.
+	if (fNegotiateThread == -1)
+		return status;
+
+	// Do not wait for the replies: the server may be waiting for our looper
+	// to quit, and our looper waits for this thread.
+
 	// configure interface
-	BMessage reply;
-	status = Target().SendMessage(&fConfiguration, &reply);
-	if (status == B_OK)
-		status = reply.FindInt32("status", &fStatus);
+	status = Target().SendMessage(&fConfiguration, this);
 
 	// configure resolver
-	reply.MakeEmpty();
 	fResolverConfiguration.AddString("device", Device());
-	status = Target().SendMessage(&fResolverConfiguration, &reply);
+	fResolverConfiguration.AddString(kResolverFieldSource,
+		kResolverSourceDHCPv4);
+	fResolverConfiguration.AddBool(kResolverFieldActive, true);
 	if (status == B_OK)
-		status = reply.FindInt32("status", &fStatus);
+		status = Target().SendMessage(&fResolverConfiguration, this);
 	return status;
 }
 
@@ -1229,6 +1241,10 @@ DHCPClient::MessageReceived(BMessage* message)
 	switch (message->what) {
 		case kMsgLeaseTime:
 			Start();
+			break;
+
+		case B_REPLY:
+			// the server's replies to the configuration messages
 			break;
 
 		default:

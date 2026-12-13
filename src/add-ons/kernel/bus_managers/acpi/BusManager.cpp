@@ -45,6 +45,7 @@ extern "C" {
 
 extern dpc_module_info* gDPC;
 void* gDPCHandle = NULL;
+void* gNotifyDPCHandle = NULL;
 
 
 static bool
@@ -211,6 +212,17 @@ acpi_std_ops(int32 op,...)
 				return B_ERROR;
 			}
 
+			// Notify handlers get their own queue, so that a GPE method or
+			// an EC _Qxx method running on acpi_task does not keep its own
+			// Notify() requests from being handled.
+			if (gDPC->new_dpc_queue(&gNotifyDPCHandle, "acpi_notify",
+					B_URGENT_DISPLAY_PRIORITY + 1) != B_OK) {
+				ERROR("failed to create notify execution queue\n");
+				gDPC->delete_dpc_queue(gDPCHandle);
+				gDPCHandle = NULL;
+				return B_ERROR;
+			}
+
 #ifdef ACPI_DEBUG_OUTPUT
 			AcpiDbgLevel = ACPI_DEBUG_ALL | ACPI_LV_VERBOSE;
 			AcpiDbgLayer = ACPI_ALL_COMPONENTS;
@@ -286,8 +298,11 @@ acpi_std_ops(int32 op,...)
 			checkAndLogFailure(AcpiTerminate(), "AcpiTerminate failed");
 
 		err_dpc:
+			// acpi_task can still queue notify requests, so it goes first.
 			gDPC->delete_dpc_queue(gDPCHandle);
 			gDPCHandle = NULL;
+			gDPC->delete_dpc_queue(gNotifyDPCHandle);
+			gNotifyDPCHandle = NULL;
 
 			return B_ERROR;
 		}
@@ -297,8 +312,11 @@ acpi_std_ops(int32 op,...)
 			checkAndLogFailure(AcpiTerminate(),
 				"Could not bring system out of ACPI mode. Oh well.");
 
+			// acpi_task can still queue notify requests, so it goes first.
 			gDPC->delete_dpc_queue(gDPCHandle);
 			gDPCHandle = NULL;
+			gDPC->delete_dpc_queue(gNotifyDPCHandle);
+			gNotifyDPCHandle = NULL;
 			break;
 		}
 

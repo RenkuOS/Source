@@ -11,11 +11,13 @@
 #include "MIMEManager.h"
 
 #include <stdio.h>
+#include <string.h>
 #include <string>
 
 #include <Bitmap.h>
 #include <Message.h>
 #include <Messenger.h>
+#include <MimeType.h>
 #include <Path.h>
 #include <RegistrarDefs.h>
 #include <String.h>
@@ -106,11 +108,44 @@ MIMEManager::~MIMEManager()
 		   messages.
 	\param message The message to be handled
 */
+/*!	Returns whether \a type is a valid MIME type. The type is used as a path
+	in the database, so neither part may be "." or "..".
+*/
+static bool
+is_valid_type(const char* type)
+{
+	if (!BMimeType::IsValid(type))
+		return false;
+
+	const char* slash = strchr(type, '/');
+	size_t superLength = slash != NULL ? slash - type : strlen(type);
+	if ((superLength == 1 && type[0] == '.')
+		|| (superLength == 2 && type[0] == '.' && type[1] == '.')) {
+		return false;
+	}
+	if (slash != NULL && (strcmp(slash + 1, ".") == 0
+			|| strcmp(slash + 1, "..") == 0)) {
+		return false;
+	}
+	return true;
+}
+
+
 void
 MIMEManager::MessageReceived(BMessage *message)
 {
 	BMessage reply;
 	status_t err;
+
+	// The type comes from any application: check it once for all requests.
+	const char* requestType;
+	if (message->FindString("type", &requestType) == B_OK
+		&& !is_valid_type(requestType)) {
+		reply.what = B_REG_RESULT;
+		reply.AddInt32("result", B_BAD_VALUE);
+		message->SendReply(&reply, this);
+		return;
+	}
 
 	switch (message->what) {
 		case B_REG_MIME_SET_PARAM:

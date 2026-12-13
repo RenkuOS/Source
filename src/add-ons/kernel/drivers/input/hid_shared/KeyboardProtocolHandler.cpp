@@ -424,7 +424,8 @@ KeyboardProtocolHandler::Control(uint32 *cookie, uint32 op, void *buffer,
 				return B_BAD_ADDRESS;
 			}
 
-			if (repeatRate == 0 || repeatRate > 1000000)
+			// a negative rate would make the interval 0 or negative
+			if (repeatRate <= 0 || repeatRate > 1000000)
 				return B_BAD_VALUE;
 
 			fRepeatRate = 10000000 / repeatRate;
@@ -443,12 +444,18 @@ KeyboardProtocolHandler::Control(uint32 *cookie, uint32 op, void *buffer,
 		}
 
 		case KB_SET_KEY_REPEAT_DELAY:
+		{
+			bigtime_t repeatDelay;
 			if (!IS_USER_ADDRESS(buffer)
-				|| user_memcpy(&fRepeatDelay, buffer, sizeof(fRepeatDelay))
+				|| user_memcpy(&repeatDelay, buffer, sizeof(repeatDelay))
 					!= B_OK) {
 				return B_BAD_ADDRESS;
 			}
+			if (repeatDelay < 0)
+				return B_BAD_VALUE;
+			fRepeatDelay = repeatDelay;
 			return B_OK;
+		}
 
 		case KB_GET_KEY_REPEAT_DELAY:
 			if (!IS_USER_ADDRESS(buffer)
