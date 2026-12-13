@@ -5013,6 +5013,8 @@ vfs_exec_io_context(io_context* context)
 		if (descriptor != NULL && fd_close_on_exec(context, i)) {
 			context->fds[i] = NULL;
 			context->num_used_fds--;
+			if (i < context->first_free_fd)
+				context->first_free_fd = i;
 
 			remove = true;
 		}
