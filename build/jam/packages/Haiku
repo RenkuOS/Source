@@ -188,6 +188,7 @@ AddNewDriversToPackage display :
 #	display_adapter@x86
 	;
 AddNewDriversToPackage audio hmulti :
+	amd_acp@x86,x86_64
 	intel_lpe@x86,x86_64
 #	virtio_sound
 	jh7110_i2stx@riscv64
