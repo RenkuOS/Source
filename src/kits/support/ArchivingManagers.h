@@ -151,6 +151,7 @@ private:
 								~BUnarchiveManager();
 
 			status_t			_ExtractArchiveAt(int32 index);
+			int32				_IndexOf(const BArchivable* archivable);
 
 			struct ArchiveInfo;
 

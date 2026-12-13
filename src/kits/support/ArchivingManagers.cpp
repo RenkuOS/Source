@@ -377,30 +377,42 @@ BUnarchiveManager::UnarchiverLeaving(const BUnarchiver* unarchiver,
 void
 BUnarchiveManager::RelinquishOwnership(BArchivable* archivable)
 {
-	int32 token = NULL_TOKEN;
-	if (archivable)
-		token = archivable->fArchivingToken;
-
-	if (token < 0 || token >= fObjectCount
-		|| fObjects[token].archivable != archivable)
-		return;
-
-	fObjects[token].adopted = false;
+	int32 token = _IndexOf(archivable);
+	if (token != NULL_TOKEN)
+		fObjects[token].adopted = false;
 }
 
 
 void
 BUnarchiveManager::AssumeOwnership(BArchivable* archivable)
 {
-	int32 token = NULL_TOKEN;
-	if (archivable)
-		token = archivable->fArchivingToken;
+	int32 token = _IndexOf(archivable);
+	if (token != NULL_TOKEN)
+		fObjects[token].adopted = true;
+}
 
-	if (token < 0 || token >= fObjectCount
-		|| fObjects[token].archivable != archivable)
-		return;
 
-	fObjects[token].adopted = true;
+int32
+BUnarchiveManager::_IndexOf(const BArchivable* archivable)
+{
+	if (archivable == NULL)
+		return NULL_TOKEN;
+
+	int32 token = archivable->fArchivingToken;
+	if (token >= 0 && token < fObjectCount
+		&& fObjects[token].archivable == archivable) {
+		return token;
+	}
+
+	// UnarchiverLeaving() clears the token of an object once its
+	// AllUnarchived() has run, but the objects that come after it can still
+	// take or give up ownership of it.
+	for (int32 i = 0; i < fObjectCount; i++) {
+		if (fObjects[i].archivable == archivable)
+			return i;
+	}
+
+	return NULL_TOKEN;
 }
 
 
