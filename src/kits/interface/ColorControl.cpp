@@ -38,6 +38,7 @@ using BPrivate::gSystemCatalog;
 
 static const uint32 kMsgColorEntered = 'ccol';
 static const float kMinCellSize = 6.0f;
+static const float kMaxArchivedCellSize = 256.0f;
 static const float kSelectorPenSize = 2.0f;
 static const float kSelectorSize = 4.0f;
 static const float kSelectorHSpacing = 2.0f;
@@ -102,6 +103,11 @@ BColorControl::BColorControl(BMessage* data)
 		default:
 			layout = B_CELLS_32x8;
 	}
+
+	// The cell size sets the size of the control, and drawing it draws a
+	// line for each pixel of its width: a huge one takes forever.
+	if (!(cellSize > 0 && cellSize <= kMaxArchivedCellSize))
+		cellSize = 8;
 
 	_InitData((color_control_layout)layout, cellSize, useOffscreen, data);
 }
