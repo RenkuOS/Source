@@ -378,11 +378,12 @@ BMenuField::AllUnarchived(const BMessage* from)
 {
 	BUnarchiver unarchiver(from);
 
-	status_t err = B_OK;
-	if ((err = BView::AllUnarchived(from)) != B_OK)
-		return err;
-
+	// Make the menu bar even when this fails: instantiate_object() returns
+	// the menu field anyway, and most methods use it.
+	status_t err = BView::AllUnarchived(from);
 	_InitMenuBar(from);
+	if (err != B_OK)
+		return err;
 
 	if (unarchiver.IsInstantiated(kMenuBarItemField)) {
 		MenuBarLayoutItem*& menuItem = fLayoutData->menu_bar_layout_item;
