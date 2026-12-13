@@ -30,6 +30,7 @@
 #include <Socket.h>
 #include <SecureSocket.h>
 #include <StackOrHeapArray.h>
+#include <StringList.h>
 #include <ZlibCompressionAlgorithm.h>
 
 using namespace BPrivate::Network;
@@ -552,6 +553,33 @@ BHttpRequest::_ProtocolLoop()
 }
 
 
+// The codings of all the fields called name, in order, lower-cased. Each
+// field is a comma-separated list, and coding names are case-insensitive
+// (RFC 9110 sections 5.3 and 8.4.1, RFC 9112 section 7).
+static void
+get_codings(const BHttpHeaders& headers, const char* name,
+	BStringList& codings)
+{
+	for (int32 i = 0; i < headers.CountHeaders(); i++) {
+		const BHttpHeader& header = headers.HeaderAt(i);
+		if (!header.NameIs(name))
+			continue;
+
+		BStringList list;
+		BString(header.Value()).Split(",", true, list);
+		for (int32 j = 0; j < list.CountStrings(); j++) {
+			BString coding(list.StringAt(j));
+			int32 parameters = coding.FindFirst(';');
+			if (parameters >= 0)
+				coding.Truncate(parameters);
+			coding.Trim().ToLower();
+			if (!coding.IsEmpty())
+				codings.Add(coding);
+		}
+	}
+}
+
+
 status_t
 BHttpRequest::_MakeRequest()
 {
@@ -690,10 +718,24 @@ BHttpRequest::_MakeRequest()
 					fListener->HeadersReceived(this);
 
 
-				if (BString(fHeaders["Transfer-Encoding"]) == "chunked")
+				// The body is chunked if chunked is the last transfer coding
+				// (RFC 9112 section 6.3). Other codings are not asked for.
+				BStringList transferCodings;
+				get_codings(fHeaders, "Transfer-Encoding", transferCodings);
+				int32 transferCount = transferCodings.CountStrings();
+				if (transferCount > 0
+					&& transferCodings.StringAt(transferCount - 1) == "chunked")
 					readByChunks = true;
 
-				BString contentEncoding(fHeaders["Content-Encoding"]);
+				// Only one content coding can be undone. x-gzip is gzip
+				// (RFC 9110 section 8.4.1.3).
+				BStringList contentCodings;
+				get_codings(fHeaders, "Content-Encoding", contentCodings);
+				BString contentEncoding;
+				if (contentCodings.CountStrings() == 1)
+					contentEncoding = contentCodings.StringAt(0);
+				if (contentEncoding == "x-gzip")
+					contentEncoding = "gzip";
 				// We don't advertise "deflate" support (see above), but we
 				// still try to decompress it, if a server ever sends a deflate
 				// stream despite it not being in our Accept-Encoding list.
@@ -709,8 +751,11 @@ BHttpRequest::_MakeRequest()
 					decompressingStreamDeleter.SetTo(decompressingStream);
 				}
 
+				// With a Transfer-Encoding, Content-Length is to be ignored
+				// (RFC 9112 section 6.3): the body ends with the last chunk,
+				// or when the connection closes.
 				int32 index = fHeaders.HasHeader("Content-Length");
-				if (index != B_ERROR)
+				if (index != B_ERROR && transferCount == 0)
 					bytesTotal = atoll(fHeaders.HeaderAt(index).Value());
 				else
 					bytesTotal = -1;
