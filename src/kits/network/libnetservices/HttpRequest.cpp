@@ -415,8 +415,16 @@ BHttpRequest::_ProtocolLoop()
 		BString host = fUrl.Host();
 		int port = fSSL ? 443 : 80;
 
-		if (fUrl.HasPort())
+		if (fUrl.HasPort()) {
 			port = fUrl.Port();
+			// BNetworkAddress would cut a larger port to 16 bits; this also
+			// covers a redirect to such a URL.
+			if (port < 0 || port > 65535) {
+				_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR,
+					"Port out of range: %d.", port);
+				return B_BAD_VALUE;
+			}
+		}
 
 		if (fContext->UseProxy()) {
 			host = fContext->GetProxyHost();
