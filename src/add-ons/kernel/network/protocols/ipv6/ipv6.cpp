@@ -172,6 +172,8 @@ class RawSocket
 	: public DoublyLinkedListLinkImpl<RawSocket>, public DatagramSocket<> {
 public:
 							RawSocket(net_socket* socket);
+
+			void			Close();
 };
 
 
@@ -315,6 +317,19 @@ RawSocket::RawSocket(net_socket* socket)
 	:
 	DatagramSocket<>("ipv6 raw socket", socket)
 {
+}
+
+
+/*!	Wakes the readers still blocked in the socket, which is going away: they
+	see EBADF. The socket itself is deleted with the protocol, once nobody
+	can be using it anymore.
+*/
+void
+RawSocket::Close()
+{
+	AutoLocker _(fLock);
+	fSocket->error = EBADF;
+	WakeAll();
 }
 
 
@@ -1246,8 +1261,11 @@ ipv6_close(net_protocol* _protocol)
 
 	MutexLocker locker(sRawSocketsLock);
 	sRawSockets.Remove(raw);
-	delete raw;
-	protocol->raw = NULL;
+	locker.Unlock();
+
+	// A reader may still be blocked in the socket: wake it, and leave the
+	// socket to the protocol's destructor.
+	raw->Close();
 
 	return B_OK;
 }
