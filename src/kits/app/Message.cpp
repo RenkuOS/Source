@@ -2509,8 +2509,13 @@ error:
 		if (!recreateCachedPort && set_port_owner(replyPort, team) == B_OK) {
 			// Flag as available
 			atomic_add(&sReplyPortInUse[cachedReplyPort], -1);
-		} else
+		} else {
+			// The port is gone: replace it, and flag the entry as available
+			// again, unless that failed.
 			sReplyPorts[cachedReplyPort] = create_port(1, "tmp_rport");
+			if (sReplyPorts[cachedReplyPort] >= 0)
+				atomic_add(&sReplyPortInUse[cachedReplyPort], -1);
+		}
 
 		return result;
 	}
