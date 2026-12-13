@@ -1216,8 +1216,10 @@ _user_getsockopt(int socket, int level, int option, void *userValue,
 	if (length > MAX_SOCKET_OPTION_LENGTH)
 		return B_BAD_VALUE;
 
-	// getsockopt()
-	char value[MAX_SOCKET_OPTION_LENGTH];
+	// getsockopt(); zero the buffer first so that handlers which report
+	// success without writing the full length cannot leak uninitialized
+	// kernel stack memory to userland
+	char value[MAX_SOCKET_OPTION_LENGTH] = {};
 	const socklen_t userLength = length;
 	SyscallRestartWrapper<status_t> error;
 	error = common_getsockopt(socket, level, option, value, &length,
