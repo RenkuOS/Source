@@ -481,6 +481,20 @@ BLayout::AllUnarchived(const BMessage* from)
 		if (err != B_OK)
 			return err;
 
+		// The archive may come from another team: it may name no item, an
+		// item of another layout, a layout of a view, or this layout or one
+		// above it. Each would be deleted twice, or make a loop of layouts.
+		if (item == NULL || item->Layout() != NULL)
+			return B_BAD_DATA;
+		BLayout* itemLayout = dynamic_cast<BLayout*>(item);
+		if (itemLayout != NULL && itemLayout->Owner() != NULL)
+			return B_BAD_DATA;
+		for (BLayoutItem* layout = this; layout != NULL;
+				layout = layout->Layout()) {
+			if (layout == item)
+				return B_BAD_DATA;
+		}
+
 		if (!fItems.AddItem(item, i) || !ItemAdded(item, i)) {
 			fItems.RemoveItem(i);
 			return B_ERROR;
