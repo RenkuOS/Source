@@ -129,10 +129,13 @@ Attribute::Read(attr_cookie* cookie, off_t pos, uint8* buffer, size_t* _length)
 	}
 
 	// found an entry to read
-	if (pos + *_length > entry->DataLength())
-		length = entry->DataLength() - pos;
-	else
-		length = *_length - pos;
+	if (pos < 0 || (uint32)pos >= entry->DataLength()) {
+		length = 0;
+	} else {
+		length = entry->DataLength() - (uint32)pos;
+		if (length > *_length)
+			length = *_length;
+	}
 	memcpy(buffer, (uint8*)entry + entry->NameLength()
 		+ sizeof(btrfs_dir_entry) + (uint32)pos, length);
 	*_length = length;
@@ -179,16 +182,19 @@ status_t
 Attribute::_FindEntry(btrfs_dir_entry* entries, size_t length,
 	const char* name, size_t nameLength, btrfs_dir_entry** _entry)
 {
-	btrfs_dir_entry* entry = entries;
-	uint16 current = 0;
-	while (current < length) {
+	uint32 current = 0;
+	while (current + sizeof(btrfs_dir_entry) <= length) {
+		btrfs_dir_entry* entry = (btrfs_dir_entry*)((uint8*)entries + current);
+		if (entry->Length() < sizeof(btrfs_dir_entry)
+			|| current + entry->Length() > length) {
+			return B_BAD_DATA;
+		}
 		if (entry->NameLength() == nameLength
 			&& strncmp((char*)entry->name, name, nameLength) == 0) {
 			*_entry = entry;
 			return B_OK;
 		}
 		current += entry->Length();
-		entry = (btrfs_dir_entry*)((uint8*)entry + entry->Length());
 	}
 	return B_ENTRY_NOT_FOUND;
 }
