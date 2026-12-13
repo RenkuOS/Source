@@ -1061,6 +1061,7 @@ status_t
 UdpEndpoint::Close()
 {
 	TRACE_EP("Close()");
+	MutexLocker _(fLock);
 	fSocket->error = EBADF;
 	WakeAll();
 	return B_OK;
