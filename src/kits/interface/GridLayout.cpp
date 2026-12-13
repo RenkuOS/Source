@@ -552,9 +552,14 @@ status_t
 BGridLayout::ItemUnarchived(const BMessage* from,
 	BLayoutItem* item, int32 index)
 {
+	// Until the item is entered in the grid, it covers no cells: when this
+	// fails, the item is removed again, and ItemRemoved() clears the cells
+	// it covers.
 	ItemLayoutData* data = _LayoutDataForItem(item);
-	Dimensions& dimensions = data->dimensions;
+	data->dimensions.width = 0;
+	data->dimensions.height = 0;
 
+	Dimensions dimensions;
 	index *= 4;
 		// each item stores 4 int32s into kItemDimensionsField
 	status_t result = from->FindInt32(kItemDimensionsField, index, &dimensions.x);
@@ -585,8 +590,12 @@ BGridLayout::ItemUnarchived(const BMessage* from,
 		dimensions.width, dimensions.height))
 		return B_BAD_DATA;
 
-	if (!_InsertItemIntoGrid(item))
+	data->dimensions = dimensions;
+	if (!_InsertItemIntoGrid(item)) {
+		data->dimensions.width = 0;
+		data->dimensions.height = 0;
 		return B_NO_MEMORY;
+	}
 
 	if (dimensions.width > 1)
 		fMultiColumnItems++;
