@@ -58,6 +58,24 @@ referer_for(const BUrl& url)
 }
 
 
+static int
+port_for(const BUrl& url)
+{
+	if (url.HasPort())
+		return url.Port();
+	return url.Protocol() == "https" ? 443 : 80;
+}
+
+
+// Same scheme, host and port (RFC 6454 section 4).
+static bool
+same_origin(const BUrl& a, const BUrl& b)
+{
+	return a.Protocol() == b.Protocol() && a.Host().ICompare(b.Host()) == 0
+		&& port_for(a) == port_for(b);
+}
+
+
 namespace BPrivate {
 
 	class CheckedSecureSocket: public BSecureSocket
@@ -131,6 +149,7 @@ BHttpRequest::BHttpRequest(const BUrl& url, BDataIO* output, bool ssl,
 	fHttpVersion(B_HTTP_11),
 	fResult(url),
 	fRequestStatus(kRequestInitialState),
+	fSendCredentials(true),
 	fOptHeaders(NULL),
 	fOptPostFields(NULL),
 	fOptInputData(NULL),
@@ -153,6 +172,7 @@ BHttpRequest::BHttpRequest(const BHttpRequest& other)
 	fHttpVersion(other.fHttpVersion),
 	fResult(other.fUrl),
 	fRequestStatus(kRequestInitialState),
+	fSendCredentials(true),
 	fOptHeaders(NULL),
 	fOptPostFields(NULL),
 	fOptInputData(NULL),
@@ -444,6 +464,8 @@ BHttpRequest::_ProtocolLoop()
 	bool newRequest;
 	bool credentialsSent = false;
 		// Retry with credentials only once after a 401 (per URL)
+	const BUrl originalUrl(fUrl);
+	fSendCredentials = true;
 
 	do {
 		newRequest = false;
@@ -522,6 +544,11 @@ BHttpRequest::_ProtocolLoop()
 
 					fUrl = BUrl(fUrl, locationUrl);
 
+					// The user name and password given to this request are
+					// for the URL it was made for, not for wherever it is
+					// redirected to.
+					fSendCredentials = same_origin(fUrl, originalUrl);
+
 					// 302 and 303 redirections also convert POST requests to GET
 					// (and remove the posted form data)
 					if ((code == B_HTTP_STATUS_FOUND
@@ -580,8 +607,8 @@ BHttpRequest::_ProtocolLoop()
 					}
 
 					newRequest = false;
-					if (fOptUsername.Length() > 0 && status == B_OK
-						&& !credentialsSent) {
+					if (fOptUsername.Length() > 0 && fSendCredentials
+						&& status == B_OK && !credentialsSent) {
 						// If we received an username and password, add them
 						// to the request. This will either change the
 						// credentials for an existing request, or set them
@@ -1153,7 +1180,7 @@ BHttpRequest::_SerializeHeaders()
 	if (fContext != NULL) {
 		BHttpAuthentication& authentication = fContext->GetAuthentication(fUrl);
 		if (authentication.Method() != B_HTTP_AUTHENTICATION_NONE) {
-			if (fOptUsername.Length() > 0) {
+			if (fOptUsername.Length() > 0 && fSendCredentials) {
 				authentication.SetUserName(fOptUsername);
 				authentication.SetPassword(fOptPassword);
 			}
