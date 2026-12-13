@@ -135,6 +135,8 @@ UnitTestLib libapptest.so
 	: be [ TargetLibstdc++ ]
 ;
 
+SimpleTest DanoMessageUnflattenTest : DanoMessageUnflattenTest.cpp : be ;
+
 SimpleTest DanoMessageTest :
 	DanoMessageTest.cpp
 	dano_message.cpp
