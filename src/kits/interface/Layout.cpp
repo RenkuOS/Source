@@ -502,6 +502,19 @@ BLayout::AllUnarchived(const BMessage* from)
 			return B_BAD_DATA;
 		}
 
+		// A view item for the view that owns this layout, or for a view
+		// above it, would make the layout ask itself for its size forever.
+		if (dynamic_cast<BViewLayoutItem*>(item) != NULL) {
+			BLayout* topLayout = this;
+			while (topLayout->Layout() != NULL)
+				topLayout = topLayout->Layout();
+			for (BView* view = topLayout->Owner(); view != NULL;
+					view = view->Parent()) {
+				if (view == item->View())
+					return B_BAD_DATA;
+			}
+		}
+
 		if (!fItems.AddItem(item, i) || !ItemAdded(item, i)) {
 			fItems.RemoveItem(i);
 			return B_ERROR;
