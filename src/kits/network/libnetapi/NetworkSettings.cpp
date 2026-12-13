@@ -1446,6 +1446,7 @@ BNetworkServiceSettings::BNetworkServiceSettings(const BMessage& message)
 	// TODO: user/group is currently ignored!
 
 	fName = message.GetString("name");
+	fEnabled = !message.GetBool("disabled", false);
 
 	// Default family/port/protocol/type for all addresses
 
