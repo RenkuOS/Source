@@ -1423,12 +1423,19 @@ BMenuField::LabelLayoutItem::LabelLayoutItem(BMessage* from)
 	fFrame()
 {
 	from->FindRect(kFrameField, &fFrame);
+
+	// The control sets fParent in its AllUnarchived(). The archive can
+	// come from another team and name this item without its control:
+	// the items then stay hidden and take no space.
 }
 
 
 BRect
 BMenuField::LabelLayoutItem::FrameInParent() const
 {
+	if (fParent == NULL)
+		return fFrame;
+
 	return fFrame.OffsetByCopy(-fParent->Frame().left, -fParent->Frame().top);
 }
 
@@ -1436,7 +1443,7 @@ BMenuField::LabelLayoutItem::FrameInParent() const
 bool
 BMenuField::LabelLayoutItem::IsVisible()
 {
-	return !fParent->IsHidden(fParent);
+	return fParent != NULL && !fParent->IsHidden(fParent);
 }
 
 
@@ -1458,7 +1465,8 @@ void
 BMenuField::LabelLayoutItem::SetFrame(BRect frame)
 {
 	fFrame = frame;
-	fParent->_UpdateFrame();
+	if (fParent != NULL)
+		fParent->_UpdateFrame();
 }
 
 
@@ -1479,6 +1487,9 @@ BMenuField::LabelLayoutItem::View()
 BSize
 BMenuField::LabelLayoutItem::BaseMinSize()
 {
+	if (fParent == NULL)
+		return BSize(-1, -1);
+
 	fParent->_ValidateLayoutData();
 
 	if (fParent->Label() == NULL)
@@ -1561,6 +1572,9 @@ BMenuField::MenuBarLayoutItem::MenuBarLayoutItem(BMessage* from)
 BRect
 BMenuField::MenuBarLayoutItem::FrameInParent() const
 {
+	if (fParent == NULL)
+		return fFrame;
+
 	return fFrame.OffsetByCopy(-fParent->Frame().left, -fParent->Frame().top);
 }
 
@@ -1568,7 +1582,7 @@ BMenuField::MenuBarLayoutItem::FrameInParent() const
 bool
 BMenuField::MenuBarLayoutItem::IsVisible()
 {
-	return !fParent->IsHidden(fParent);
+	return fParent != NULL && !fParent->IsHidden(fParent);
 }
 
 
@@ -1590,7 +1604,8 @@ void
 BMenuField::MenuBarLayoutItem::SetFrame(BRect frame)
 {
 	fFrame = frame;
-	fParent->_UpdateFrame();
+	if (fParent != NULL)
+		fParent->_UpdateFrame();
 }
 
 
@@ -1611,6 +1626,9 @@ BMenuField::MenuBarLayoutItem::View()
 BSize
 BMenuField::MenuBarLayoutItem::BaseMinSize()
 {
+	if (fParent == NULL)
+		return BSize(-1, -1);
+
 	fParent->_ValidateLayoutData();
 
 	BSize size = fParent->fLayoutData->menu_bar_min;
