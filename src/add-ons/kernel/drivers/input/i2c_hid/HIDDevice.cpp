@@ -138,9 +138,9 @@ HIDDevice::HIDDevice(uint16 descriptorAddress, i2c_device_interface* i2c,
 	for (uint32 i = 0; i < fParser.CountReports(HID_REPORT_TYPE_FEATURE); i++) {
 		HIDReport *report = fParser.ReportAt(HID_REPORT_TYPE_FEATURE, i);
 
-		// try to toggle trackpad into a mouse emulated mode
-		// we may remove this once we are capable to handle multitouch events
-		// some trackpads ignore this feature, however
+		// Toggle a trackpad into mouse mode: some trackpads ignore this, but
+		// most then work as a mouse. TouchpadProtocolHandler switches a
+		// Precision Touchpad to touchpad mode again when it takes it.
 		HIDReportItem *deviceMode = report->FindItem(B_HID_USAGE_PAGE_DIGITIZER,
 			B_HID_UID_DIG_DEVICE_MODE);
 
