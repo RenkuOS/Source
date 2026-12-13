@@ -764,7 +764,8 @@ BView::AllUnarchived(const BMessage* from)
 			err = _AddChild(child, NULL) ? B_OK : B_ERROR;
 	}
 
-	if (err == B_OK) {
+	// Archive() adds the layout only to deep archives.
+	if (err == B_OK && from->HasInt32(kLayoutField)) {
 		BLayout*& layout = fLayoutData->fLayout;
 		err = unarchiver.FindObject(kLayoutField, layout);
 		if (err == B_OK && layout) {
