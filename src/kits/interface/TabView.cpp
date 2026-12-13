@@ -572,11 +572,13 @@ status_t
 BTabView::AllUnarchived(const BMessage* archive)
 {
 	status_t err = BView::AllUnarchived(archive);
-	if (err != B_OK)
-		return err;
 
+	// Make the container view even when this fails: instantiate_object()
+	// returns the tab view anyway, and most methods use it.
 	fContainerView = ChildAt(0);
 	_InitContainerView(Flags() & B_SUPPORTS_LAYOUT);
+	if (err != B_OK)
+		return err;
 
 	BUnarchiver unarchiver(archive);
 
