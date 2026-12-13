@@ -244,7 +244,10 @@ static recursive_lock sMountOpLock;
 	well as the busy, removed, unused flags, and the vnode's type can also be
 	write accessed when holding a read lock to sVnodeLock *and* having the vnode
 	locked. Write access to covered_by and covers requires to write lock
-	sVnodeLock.
+	sVnodeLock. The exception: a ref_count above 0 may be changed atomically
+	without either lock, as long as it does not drop to 0 that way (see
+	get_vnode() and dec_vnode_ref_count()). A write lock on sVnodeLock does
+	not keep it still, then; it only keeps it from reaching or leaving 0.
 
 	The thread trying to acquire the lock must not hold sMountLock.
 	You must not hold this lock when calling create_sem(), as this might call
@@ -743,7 +746,7 @@ get_mount(dev_t id, struct fs_mount** _mount)
 
 	struct vnode* rootNode = mount->root_vnode;
 	if (mount->unmounting || rootNode == NULL || rootNode->IsBusy()
-			|| rootNode->ref_count == 0) {
+			|| atomic_get(&rootNode->ref_count) == 0) {
 		// might have been called during a mount/unmount operation
 		return B_BUSY;
 	}
@@ -1062,6 +1065,19 @@ free_vnode(struct vnode* vnode, bool reenter)
 static status_t
 dec_vnode_ref_count(struct vnode* vnode, bool alwaysFree, bool reenter)
 {
+	// As long as another reference remains, dropping ours changes nothing
+	// but the counter, so it needs neither lock. Only the last reference
+	// (1 -> 0) has to be dropped under them, like get_vnode() takes the
+	// first one (0 -> 1) under them.
+	int32 refCount = atomic_get(&vnode->ref_count);
+	while (refCount > 1) {
+		const int32 previous = atomic_test_and_set(&vnode->ref_count,
+			refCount - 1, refCount);
+		if (previous == refCount)
+			return B_OK;
+		refCount = previous;
+	}
+
 	ReadLocker locker(sVnodeLock);
 	// Not AutoLocker(vnode): its NULL check makes GCC warn about a NULL vnode
 	// in the atomic_add() below when KDEBUG is off.
@@ -7979,7 +7995,7 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 
 			// check the vnode's ref count -- subtract additional references for
 			// covering
-			int32 refCount = vnode->ref_count;
+			int32 refCount = atomic_get(&vnode->ref_count);
 			if (vnode->covers != NULL)
 				refCount--;
 			if (vnode->covered_by != NULL)
@@ -8042,7 +8058,7 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 				// from the chain.
 				coveredNode->covered_by = coveringNode;
 				coveringNode->covers = coveredNode;
-				vnode->ref_count -= 2;
+				atomic_add(&vnode->ref_count, -2);
 
 				vnode->covered_by = NULL;
 				vnode->covers = NULL;
@@ -8052,28 +8068,28 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 				// We only have a covered vnode. Remove its link to us.
 				coveredNode->covered_by = NULL;
 				coveredNode->SetCovered(false);
-				vnode->ref_count--;
+				atomic_add(&vnode->ref_count, -1);
 
 				// If the other node is an external vnode, we keep its link
 				// link around so we can put the reference later on. Otherwise
 				// we get rid of it right now.
 				if (coveredNode->mount == mount) {
 					vnode->covers = NULL;
-					coveredNode->ref_count--;
+					atomic_add(&coveredNode->ref_count, -1);
 				}
 			}
 		} else if (Vnode* coveringNode = vnode->covered_by) {
 			// We only have a covering vnode. Remove its link to us.
 			coveringNode->covers = NULL;
 			coveringNode->SetCovering(false);
-			vnode->ref_count--;
+			atomic_add(&vnode->ref_count, -1);
 
 			// If the other node is an external vnode, we keep its link
 			// link around so we can put the reference later on. Otherwise
 			// we get rid of it right now.
 			if (coveringNode->mount == mount) {
 				vnode->covered_by = NULL;
-				coveringNode->ref_count--;
+				atomic_add(&coveringNode->ref_count, -1);
 			}
 		}
 
