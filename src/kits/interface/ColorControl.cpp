@@ -18,6 +18,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <ControlLook.h>
 #include <Bitmap.h>
@@ -46,6 +47,19 @@ static const float kBevelSpacing = 2.0f;
 static const uint32 kRampCount = 4;
 
 
+// A child with this name, or NULL: FindView() would also find the text
+// fields of a color control nested in this one (an archive can do that).
+static BView*
+child_named(BView* parent, const char* name)
+{
+	for (int32 i = 0; BView* child = parent->ChildAt(i); i++) {
+		if (child->Name() != NULL && strcmp(child->Name(), name) == 0)
+			return child;
+	}
+	return NULL;
+}
+
+
 BColorControl::BColorControl(BPoint leftTop, color_control_layout layout,
 	float cellSize, const char* name, BMessage* message, bool useOffscreen)
 	:
@@ -68,13 +82,26 @@ BColorControl::BColorControl(BMessage* data)
 	fBlueText(NULL),
 	fOffscreenBitmap(NULL)
 {
-	int32 layout;
-	float cellSize;
-	bool useOffscreen;
+	int32 layout = B_CELLS_32x8;
+	float cellSize = 8;
+	bool useOffscreen = false;
 
 	data->FindInt32("_layout", &layout);
 	data->FindFloat("_csize", &cellSize);
 	data->FindBool("_use_off", &useOffscreen);
+
+	// The archive may come from another team: accept only the five
+	// layouts (_InitData() divides by the number of columns).
+	switch (layout) {
+		case B_CELLS_4x64:
+		case B_CELLS_8x32:
+		case B_CELLS_16x16:
+		case B_CELLS_32x8:
+		case B_CELLS_64x4:
+			break;
+		default:
+			layout = B_CELLS_32x8;
+	}
 
 	_InitData((color_control_layout)layout, cellSize, useOffscreen, data);
 }
@@ -111,15 +138,26 @@ BColorControl::_InitData(color_control_layout layout, float size,
 	blue = gSystemCatalog.GetString(blue, "ColorControl");
 
 	if (data != NULL) {
-		fRedText = (BTextControl*)FindView("_red");
-		fGreenText = (BTextControl*)FindView("_green");
-		fBlueText = (BTextControl*)FindView("_blue");
+		// The archive may come from another team: the text fields may be
+		// missing or not be text fields.
+		fRedText = dynamic_cast<BTextControl*>(child_named(this, "_red"));
+		fGreenText = dynamic_cast<BTextControl*>(child_named(this, "_green"));
+		fBlueText = dynamic_cast<BTextControl*>(child_named(this, "_blue"));
+		if (fRedText == NULL || fGreenText == NULL || fBlueText == NULL) {
+			// make new ones
+			static const char* kNames[] = { "_red", "_green", "_blue" };
+			for (int32 i = 0; i < 3; i++) {
+				BView* view = child_named(this, kNames[i]);
+				if (view != NULL) {
+					view->RemoveSelf();
+					delete view;
+				}
+			}
+			fRedText = fGreenText = fBlueText = NULL;
+		}
+	}
 
-		int32 value = 0;
-		data->FindInt32("_val", &value);
-
-		SetValue(value);
-	} else {
+	if (fRedText == NULL) {
 		BRect textRect(0.0f, 0.0f, 0.0f, 0.0f);
 		float labelWidth = std::max(StringWidth(red),
 			std::max(StringWidth(green), StringWidth(blue)))
@@ -185,6 +223,13 @@ BColorControl::_InitData(color_control_layout layout, float size,
 	fRedText->SetAlignment(B_ALIGN_LEFT, B_ALIGN_RIGHT);
 	fGreenText->SetAlignment(B_ALIGN_LEFT, B_ALIGN_RIGHT);
 	fBlueText->SetAlignment(B_ALIGN_LEFT, B_ALIGN_RIGHT);
+
+	if (data != NULL) {
+		int32 value = 0;
+		data->FindInt32("_val", &value);
+
+		SetValue(value);
+	}
 
 	ResizeToPreferred();
 
