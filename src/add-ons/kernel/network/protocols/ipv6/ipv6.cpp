@@ -15,6 +15,8 @@
 #include <net_datalink.h>
 #include <net_datalink_protocol.h>
 #include <net_device.h>
+#include <net/if_dl.h>
+#include <net/if_types.h>
 #include <net_protocol.h>
 #include <net_stack.h>
 #include <NetBufferUtilities.h>
@@ -975,6 +977,35 @@ fill_sockaddr_in6(sockaddr_in6* target, const in6_addr &address)
 }
 
 
+static bool
+is_invalid_source_address(const in6_addr& source, const in6_addr& destination,
+	net_buffer* buffer, bool wasLocallyDelivered)
+{
+	// A multicast source is never valid (RFC 4291 2.7), and any reply or
+	// ICMP error would go to a multicast address.
+	if (IN6_IS_ADDR_MULTICAST(&source))
+		return true;
+
+	if (IN6_IS_ADDR_LOOPBACK(&source)) {
+		const sockaddr_dl* sourceLink = (const sockaddr_dl*)buffer->source;
+		if (!wasLocallyDelivered
+			&& (buffer->source == NULL || sourceLink->sdl_family != AF_LINK
+				|| sourceLink->sdl_type != IFT_LOOP
+				|| sourceLink->sdl_index != buffer->index))
+			return true;
+	}
+
+	// The unspecified address may only be used as a source while a node
+	// bootstraps (RFC 4291 2.5.2); all such traffic, like duplicate address
+	// detection (RFC 4862), targets multicast destinations.
+	if (IN6_IS_ADDR_UNSPECIFIED(&source)
+		&& !IN6_IS_ADDR_MULTICAST(&destination))
+		return true;
+
+	return false;
+}
+
+
 status_t
 IPv6Multicast::JoinGroup(IPv6GroupInterface* state)
 {
@@ -1737,6 +1768,8 @@ ipv6_receive_data(net_buffer* buffer)
 {
 	TRACE("ReceiveData(%p [%" B_PRIu32 " bytes])", buffer, buffer->size);
 
+	bool wasLocallyDelivered = buffer->interface_address != NULL;
+
 	NetBufferHeaderReader<IPv6Header> bufferHeader(buffer);
 	if (bufferHeader.Status() != B_OK)
 		return bufferHeader.Status();
@@ -1749,11 +1782,6 @@ ipv6_receive_data(net_buffer* buffer)
 
 	uint32 packetLength = header.PayloadLength() + sizeof(ip6_hdr);
 	if (packetLength > buffer->size)
-		return B_BAD_DATA;
-
-	// A multicast source is never valid (RFC 4291 2.7), and any reply or
-	// ICMP error would go to a multicast address.
-	if (IN6_IS_ADDR_MULTICAST(&header.Src()))
 		return B_BAD_DATA;
 
 	// lower layers notion of Broadcast or Multicast have no relevance to us
@@ -1786,6 +1814,14 @@ ipv6_receive_data(net_buffer* buffer)
 
 		// copy over special address types (MSG_BCAST or MSG_MCAST):
 		buffer->msg_flags |= matchedAddressType;
+	}
+
+	if (is_invalid_source_address(header.Src(), header.Dst(), buffer,
+			wasLocallyDelivered)) {
+		char srcbuf[INET6_ADDRSTRLEN];
+		ip6_sprintf(&header.Src(), srcbuf);
+		TRACE("  ipv6_receive_data(): invalid source address %s", srcbuf);
+		return B_BAD_DATA;
 	}
 
 	// set net_buffer's source/destination address
