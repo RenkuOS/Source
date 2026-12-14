@@ -32,8 +32,17 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 		# arm64 gets memmove from libruntime_loader_arm64.a instead.
 		local memmoveObject
 			= <src!system!libroot!posix!musl!string!$(architecture)>memmove.o ;
+
+		# arm64 gets strcmp and strncmp from libruntime_loader_arm64.a
+		# instead.
+		local strcmpObject
+			= <src!system!libroot!posix!string!$(architecture)>strcmp.o ;
+		local strncmpObject
+			= <src!system!libroot!posix!string!$(architecture)>strncmp.o ;
 		if $(TARGET_ARCH) = arm64 {
 			memmoveObject = ;
+			strcmpObject = ;
+			strncmpObject = ;
 		}
 
 		AddResources [ MultiArchDefaultGristFiles runtime_loader ]
@@ -77,10 +86,10 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 
 			<src!system!libroot!posix!string!$(architecture)>memcmp.o
 			<src!system!libroot!posix!string!$(architecture)>strcasecmp.o
-			<src!system!libroot!posix!string!$(architecture)>strcmp.o
+			$(strcmpObject)
 			<src!system!libroot!posix!string!$(architecture)>strdup.o
 			<src!system!libroot!posix!string!$(architecture)>strerror.o
-			<src!system!libroot!posix!string!$(architecture)>strncmp.o
+			$(strncmpObject)
 			<src!system!libroot!posix!string!$(architecture)>strrchr.o
 		;
 

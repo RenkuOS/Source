@@ -28,6 +28,8 @@ KernelMergeObject kernel_lib_posix_arch_$(TARGET_ARCH).o :
 
 	memcpy.S
 	memset.S
+	strcmp.S
+	strncmp.S
 
 	: $(TARGET_KERNEL_PIC_CCFLAGS)
 ;
