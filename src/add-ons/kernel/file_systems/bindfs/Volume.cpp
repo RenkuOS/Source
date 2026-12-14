@@ -166,6 +166,7 @@ Volume::Mount(const char* parameterString)
 	fRootNode = new(std::nothrow) Node(st.st_ino, st.st_mode);
 	if (fRootNode == NULL)
 		RETURN_ERROR(B_NO_MEMORY);
+	fRootNode->SetCreationTime(st.st_crtim);
 
 	_InitVnodeOpsFrom(sourceFSNode);
 
