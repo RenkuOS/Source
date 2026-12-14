@@ -73,17 +73,6 @@
 	FETCH_SOURCE_NODE(source, sourceVolume, nodeID);
 
 
-#define FETCH_CACHED_SOURCE_NODE(volume, node)						\
-	fs_volume* sourceVolume = volume->SourceFSVolume();				\
-	if (sourceVolume == NULL)										\
-		RETURN_ERROR(B_ERROR);										\
-	status_t error;													\
-	TOUCH(error);													\
-	fs_vnode* sourceNode = (node)->SourceNode();					\
-	if (sourceNode == NULL)											\
-		RETURN_ERROR(B_ERROR);
-
-
 /*!	Returns whether \a name should be hidden in directory \a dir.
 
 	The filter only applies to entries directly below the mount root. Deeper
@@ -153,6 +142,9 @@ get_source_child_name(fs_volume* sourceVolume, fs_vnode* parentNode,
 	}
 
 	parentNode->ops->close_dir(sourceVolume, parentNode, cookie);
+	if (parentNode->ops->free_dir_cookie != NULL)
+		parentNode->ops->free_dir_cookie(sourceVolume, parentNode, cookie);
+
 	return error;
 }
 
@@ -326,7 +318,7 @@ bindfs_lookup(fs_volume* fsVolume, fs_vnode* fsDir, const char* entryName,
 	if (is_name_filtered(volume, node, entryName))
 		RETURN_ERROR(B_ENTRY_NOT_FOUND);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	error = sourceNode->ops->lookup(sourceVolume, sourceNode, entryName, _vnid);
 	if (error != B_OK)
@@ -368,11 +360,6 @@ bindfs_get_vnode(fs_volume* fsVolume, ino_t vnid, fs_vnode* fsNode,
 	if (node == NULL)
 		RETURN_ERROR(B_NO_MEMORY);
 
-	// Keep the source vnode (and its file cache) alive for as long as this
-	// node exists. Without this, an open file's source vnode could be evicted
-	// between writes, discarding the cache that would otherwise buffer them.
-	node->SetSourceVnode(sourceVnodePutterutter.Detach());
-
 	fsNode->private_node = node;
 	fsNode->ops = const_cast<fs_vnode_ops*>(volume->VnodeOps());
 	*_type = node->Mode() & S_IFMT;
@@ -391,7 +378,7 @@ bindfs_get_vnode_name(fs_volume* fsVolume, fs_vnode* fsNode, char* buffer,
 
 	FUNCTION("volume: %p, node: %p\n", volume, node);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->get_vnode_name(sourceVolume, sourceNode, buffer,
 		bufferSize);
@@ -420,15 +407,11 @@ bindfs_remove_vnode(fs_volume* fsVolume, fs_vnode* fsNode, bool reenter)
 
 	FUNCTION("volume: %p, node: %p\n", volume, node);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
-	status_t status = sourceNode->ops->remove_vnode(sourceVolume, sourceNode,
-		reenter);
-
-	// Deleting the node releases our reference to the source vnode.
 	delete node;
 
-	return status;
+	return sourceNode->ops->remove_vnode(sourceVolume, sourceNode, reenter);
 }
 
 
@@ -448,7 +431,7 @@ bindfs_can_page(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p\n",
 		volume, node, node->ID(), cookie);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->can_page(sourceVolume, sourceNode, cookie);
 }
@@ -465,7 +448,7 @@ bindfs_read_pages(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie,
 			"pos: %" B_PRIdOFF ", vecs: %p, count: %ld\n",
 		volume, node, node->ID(), cookie, pos, vecs, count);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->read_pages(sourceVolume, sourceNode, cookie, pos,
 		vecs, count, _numBytes);
@@ -483,7 +466,7 @@ bindfs_write_pages(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie,
 			"pos: %" B_PRIdOFF ", vecs: %p, count: %ld\n",
 		volume, node, node->ID(), cookie, pos, vecs, count);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->write_pages(sourceVolume, sourceNode, cookie, pos,
 		vecs, count, _numBytes);
@@ -506,7 +489,7 @@ bindfs_io(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie,
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p, request: %p\n",
 		volume, node, node->ID(), cookie, request);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->io(sourceVolume, sourceNode, cookie, request);
 }
@@ -522,7 +505,7 @@ bindfs_cancel_io(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie,
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p, request: %p\n",
 		volume, node, node->ID(), cookie, request);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->cancel_io(sourceVolume, sourceNode, cookie,
 		request);
@@ -543,7 +526,7 @@ bindfs_get_file_map(fs_volume* fsVolume, fs_vnode* fsNode, off_t offset,
 			"size: %ld, vecs: %p\n",
 		volume, node, node->ID(), offset, size, vecs);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->get_file_map(sourceVolume, sourceNode, offset, size,
 		vecs, _count);
@@ -564,7 +547,7 @@ bindfs_ioctl(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie, uint32 op,
 			"op: %" B_PRIx32 ", buffer: %p, length: %ld\n",
 		volume, node, node->ID(), cookie, op, buffer, length);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->ioctl(sourceVolume, sourceNode, cookie, op, buffer,
 		length);
@@ -580,7 +563,7 @@ bindfs_set_flags(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie, int flags)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p, flags: %x\n",
 		volume, node, node->ID(), cookie, flags);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->set_flags(sourceVolume, sourceNode, cookie, flags);
 }
@@ -597,7 +580,7 @@ bindfs_select(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie, uint8 event,
 			"sync: %p\n",
 		volume, node, node->ID(), cookie, event, sync);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->select(sourceVolume, sourceNode, cookie, event,
 		sync);
@@ -615,7 +598,7 @@ bindfs_deselect(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie,
 			"sync: %p\n",
 		volume, node, node->ID(), cookie, event, sync);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->deselect(sourceVolume, sourceNode, cookie, event,
 		sync);
@@ -631,7 +614,7 @@ bindfs_fsync(fs_volume* fsVolume, fs_vnode* fsNode, bool dataOnly)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO ")\n",
 		volume, node, node->ID());
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->fsync(sourceVolume, sourceNode, dataOnly);
 }
@@ -650,7 +633,7 @@ bindfs_read_symlink(fs_volume* fsVolume, fs_vnode* fsNode, char* buffer,
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO ")\n",
 		volume, node, node->ID());
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->read_symlink(sourceVolume, sourceNode, buffer,
 		_bufferSize);
@@ -671,7 +654,7 @@ bindfs_create_symlink(fs_volume* fsVolume, fs_vnode* fsNode, const char* name,
 	if (is_name_filtered(volume, node, name))
 		RETURN_ERROR(B_NOT_ALLOWED);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->create_symlink(sourceVolume, sourceNode, name, path,
 		mode);
@@ -692,7 +675,7 @@ bindfs_link(fs_volume* fsVolume, fs_vnode* fsNode, const char* name,
 	if (is_name_filtered(volume, node, name))
 		RETURN_ERROR(B_NOT_ALLOWED);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->link(sourceVolume, sourceNode, name, toNode);
 }
@@ -710,7 +693,7 @@ bindfs_unlink(fs_volume* fsVolume, fs_vnode* fsNode, const char* name)
 	if (is_name_filtered(volume, node, name))
 		RETURN_ERROR(B_ENTRY_NOT_FOUND);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->unlink(sourceVolume, sourceNode, name);
 }
@@ -733,11 +716,8 @@ bindfs_rename(fs_volume* fsVolume, fs_vnode* fromDir, const char* fromName,
 	if (is_name_filtered(volume, toNode, toName))
 		RETURN_ERROR(B_NOT_ALLOWED);
 
-	FETCH_CACHED_SOURCE_NODE(volume, fromNode);
-
-	fs_vnode* toSourceNode = toNode->SourceNode();
-	if (toSourceNode == NULL)
-		RETURN_ERROR(B_ERROR);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, fromNode->ID());
+	FETCH_SOURCE_NODE(toSource, sourceVolume, toNode->ID());
 
 	return sourceNode->ops->rename(sourceVolume, sourceNode, fromName,
 		toSourceNode, toName);
@@ -753,7 +733,7 @@ bindfs_access(fs_volume* fsVolume, fs_vnode* fsNode, int mode)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO" )\n",
 		volume, node, node->ID());
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->access(sourceVolume, sourceNode, mode);
 }
@@ -768,7 +748,7 @@ bindfs_read_stat(fs_volume* fsVolume, fs_vnode* fsNode, struct stat* st)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO ")\n",
 		volume, node, node->ID());
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	error = sourceNode->ops->read_stat(sourceVolume, sourceNode, st);
 	if (error != B_OK)
@@ -790,7 +770,7 @@ bindfs_write_stat(fs_volume* fsVolume, fs_vnode* fsNode,
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO ")\n",
 		volume, node, node->ID());
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	struct stat st;
 	memcpy(&st, _st, sizeof(st));
@@ -811,7 +791,7 @@ bindfs_preallocate(fs_volume* fsVolume, fs_vnode* fsNode, off_t pos,
 			"length: %" B_PRIdOFF "\n",
 		volume, node, node->ID(), pos, length);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->preallocate(sourceVolume, sourceNode, pos, length);
 }
@@ -834,23 +814,28 @@ bindfs_create(fs_volume* fsVolume, fs_vnode* fsNode, const char* name,
 	if (is_name_filtered(volume, node, name))
 		RETURN_ERROR(B_NOT_ALLOWED);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	error = sourceNode->ops->create(sourceVolume, sourceNode, name, openMode,
 		perms, _cookie, _newVnodeID);
 	if (error != B_OK)
 		return error;
 
-	error = get_vnode(fsVolume, *_newVnodeID, NULL);
+	Node* newNode = NULL;
+	error = get_vnode(fsVolume, *_newVnodeID, (void**)&newNode);
 
 	// on error remove the newly created source entry
 	if (error != B_OK)
 		sourceNode->ops->unlink(sourceVolume, sourceNode, name);
 
-	// create() on the source gave us a reference we don't need any longer
+	// The VFS uses the cookie returned by create() directly for the new file
+	// descriptor, so open() will not be called for it. Keep the source vnode
+	// referenced for the cookie's lifetime, just like bindfs_open() does.
 	vnode* newSourceVnode;
 	if (vfs_lookup_vnode(sourceVolume->id, *_newVnodeID, &newSourceVnode)
 			== B_OK) {
+		if (error == B_OK)
+			newNode->AcquireSourceVnode(newSourceVnode);
 		vfs_put_vnode(newSourceVnode);
 	}
 
@@ -869,9 +854,13 @@ bindfs_open(fs_volume* fsVolume, fs_vnode* fsNode, int openMode,
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), openMode %#x\n",
 		volume, node, node->ID(), openMode);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
-	return sourceNode->ops->open(sourceVolume, sourceNode, openMode, _cookie);
+	error = sourceNode->ops->open(sourceVolume, sourceNode, openMode, _cookie);
+	if (error == B_OK)
+		node->AcquireSourceVnode(sourceVnode);
+
+	return error;
 }
 
 
@@ -884,7 +873,7 @@ bindfs_close(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p\n",
 		volume, node, node->ID(), cookie);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->close(sourceVolume, sourceNode, cookie);
 }
@@ -899,9 +888,13 @@ bindfs_free_cookie(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p\n",
 		volume, node, node->ID(), cookie);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
-	return sourceNode->ops->free_cookie(sourceVolume, sourceNode, cookie);
+	status_t status = sourceNode->ops->free_cookie(sourceVolume, sourceNode,
+		cookie);
+	node->ReleaseSourceVnode();
+
+	return status;
 }
 
 
@@ -916,7 +909,7 @@ bindfs_read(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie,
 			"offset: %" B_PRIdOFF ", buffer: %p, size: %lu\n",
 		volume, node, node->ID(), cookie, offset, buffer, *bufferSize);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->read(sourceVolume, sourceNode, cookie, offset,
 		buffer, bufferSize);
@@ -934,7 +927,7 @@ bindfs_write(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie,
 			"offset: %" B_PRIdOFF ", buffer: %p, size: %lu\n",
 		volume, node, node->ID(), cookie, offset, buffer, *bufferSize);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->write(sourceVolume, sourceNode, cookie, offset,
 		buffer, bufferSize);
@@ -957,7 +950,7 @@ bindfs_create_dir(fs_volume* fsVolume, fs_vnode* fsNode, const char* name,
 	if (is_name_filtered(volume, node, name))
 		RETURN_ERROR(B_NOT_ALLOWED);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->create_dir(sourceVolume, sourceNode, name, perms);
 }
@@ -975,7 +968,7 @@ bindfs_remove_dir(fs_volume* fsVolume, fs_vnode* fsNode, const char* name)
 	if (is_name_filtered(volume, node, name))
 		RETURN_ERROR(B_ENTRY_NOT_FOUND);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->remove_dir(sourceVolume, sourceNode, name);
 }
@@ -990,9 +983,13 @@ bindfs_open_dir(fs_volume* fsVolume, fs_vnode* fsNode, void** _cookie)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO ")\n",
 		volume, node, node->ID());
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
-	return sourceNode->ops->open_dir(sourceVolume, sourceNode, _cookie);
+	error = sourceNode->ops->open_dir(sourceVolume, sourceNode, _cookie);
+	if (error == B_OK)
+		node->AcquireSourceVnode(sourceVnode);
+
+	return error;
 }
 
 
@@ -1005,7 +1002,7 @@ bindfs_close_dir(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p\n",
 		volume, node, node->ID(), cookie);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->close_dir(sourceVolume, sourceNode, cookie);
 }
@@ -1020,9 +1017,13 @@ bindfs_free_dir_cookie(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p\n",
 		volume, node, node->ID(), cookie);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
-	return sourceNode->ops->free_dir_cookie(sourceVolume, sourceNode, cookie);
+	status_t status = sourceNode->ops->free_dir_cookie(sourceVolume, sourceNode,
+		cookie);
+	node->ReleaseSourceVnode();
+
+	return status;
 }
 
 
@@ -1036,7 +1037,7 @@ bindfs_read_dir(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie,
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p\n",
 		volume, node, node->ID(), cookie);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	if (!volume->IsFiltered() || node != volume->RootNode()) {
 		return sourceNode->ops->read_dir(sourceVolume, sourceNode, cookie,
@@ -1100,7 +1101,7 @@ bindfs_rewind_dir(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p\n",
 		volume, node, node->ID(), cookie);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->rewind_dir(sourceVolume, sourceNode, cookie);
 }
@@ -1118,9 +1119,13 @@ bindfs_open_attr_dir(fs_volume* fsVolume, fs_vnode* fsNode, void** _cookie)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO ")\n",
 		volume, node, node->ID());
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
-	return sourceNode->ops->open_attr_dir(sourceVolume, sourceNode, _cookie);
+	error = sourceNode->ops->open_attr_dir(sourceVolume, sourceNode, _cookie);
+	if (error == B_OK)
+		node->AcquireSourceVnode(sourceVnode);
+
+	return error;
 }
 
 
@@ -1133,7 +1138,7 @@ bindfs_close_attr_dir(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p\n",
 		volume, node, node->ID(), cookie);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->close_attr_dir(sourceVolume, sourceNode, cookie);
 }
@@ -1149,10 +1154,13 @@ bindfs_free_attr_dir_cookie(fs_volume* fsVolume, fs_vnode* fsNode,
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p\n",
 		volume, node, node->ID(), cookie);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
-	return sourceNode->ops->free_attr_dir_cookie(sourceVolume, sourceNode,
-		cookie);
+	status_t status = sourceNode->ops->free_attr_dir_cookie(sourceVolume,
+		sourceNode, cookie);
+	node->ReleaseSourceVnode();
+
+	return status;
 }
 
 
@@ -1166,7 +1174,7 @@ bindfs_read_attr_dir(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie,
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p\n",
 		volume, node, node->ID(), cookie);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->read_attr_dir(sourceVolume, sourceNode, cookie,
 		buffer, bufferSize, _count);
@@ -1182,7 +1190,7 @@ bindfs_rewind_attr_dir(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p\n",
 		volume, node, node->ID(), cookie);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->rewind_attr_dir(sourceVolume, sourceNode, cookie);
 }
@@ -1202,10 +1210,14 @@ bindfs_create_attr(fs_volume* fsVolume, fs_vnode* fsNode, const char* name,
 			"type: %" B_PRIx32 ", openMode %#x\n",
 		volume, node, node->ID(), name, type, openMode);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
-	return sourceNode->ops->create_attr(sourceVolume, sourceNode, name, type,
+	error = sourceNode->ops->create_attr(sourceVolume, sourceNode, name, type,
 		openMode, _cookie);
+	if (error == B_OK)
+		node->AcquireSourceVnode(sourceVnode);
+
+	return error;
 }
 
 
@@ -1220,10 +1232,14 @@ bindfs_open_attr(fs_volume* fsVolume, fs_vnode* fsNode, const char* name,
 			"openMode %#x\n",
 		volume, node, node->ID(), name, openMode);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
-	return sourceNode->ops->open_attr(sourceVolume, sourceNode, name, openMode,
+	error = sourceNode->ops->open_attr(sourceVolume, sourceNode, name, openMode,
 		_cookie);
+	if (error == B_OK)
+		node->AcquireSourceVnode(sourceVnode);
+
+	return error;
 }
 
 
@@ -1236,7 +1252,7 @@ bindfs_close_attr(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p\n",
 		volume, node, node->ID(), cookie);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->close_attr(sourceVolume, sourceNode, cookie);
 }
@@ -1251,9 +1267,13 @@ bindfs_free_attr_cookie(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p\n",
 		volume, node, node->ID(), cookie);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
-	return sourceNode->ops->free_attr_cookie(sourceVolume, sourceNode, cookie);
+	status_t status = sourceNode->ops->free_attr_cookie(sourceVolume,
+		sourceNode, cookie);
+	node->ReleaseSourceVnode();
+
+	return status;
 }
 
 
@@ -1267,7 +1287,7 @@ bindfs_read_attr(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie,
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p\n",
 		volume, node, node->ID(), cookie);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->read_attr(sourceVolume, sourceNode, cookie, offset,
 		buffer, bufferSize);
@@ -1284,7 +1304,7 @@ bindfs_write_attr(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie,
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p\n",
 		volume, node, node->ID(), cookie);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->write_attr(sourceVolume, sourceNode, cookie, offset,
 		buffer, bufferSize);
@@ -1301,7 +1321,7 @@ bindfs_read_attr_stat(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie,
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), cookie: %p\n",
 		volume, node, node->ID(), cookie);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	error
 		= sourceNode->ops->read_attr_stat(sourceVolume, sourceNode, cookie, st);
@@ -1324,7 +1344,7 @@ bindfs_write_attr_stat(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie,
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO"), cookie: %p\n",
 		volume, node, node->ID(), cookie);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	struct stat st;
 	memcpy(&st, _st, sizeof(st));
@@ -1346,7 +1366,7 @@ bindfs_rename_attr(fs_volume* fsVolume, fs_vnode* fsNode, const char* fromName,
 			"to: %s\n",
 		volume, node, node->ID(), fromName, toDir, toName);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->rename_attr(sourceVolume, sourceNode, fromName,
 		toDir, toName);
@@ -1362,7 +1382,7 @@ bindfs_remove_attr(fs_volume* fsVolume, fs_vnode* fsNode, const char* name)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), name: %s\n",
 		volume, node, node->ID(), name);
 
-	FETCH_CACHED_SOURCE_NODE(volume, node);
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
 	return sourceNode->ops->remove_attr(sourceVolume, sourceNode, name);
 }
