@@ -86,6 +86,7 @@ public:
 	void Disconnect(BMessage* message);
 	void DisconnectAll();
 	bool HasLinks();
+	void		Reset();
 	void		SetConnectable(bool discoverable = false);
 	bool		IsDiscoverable() const { return fDiscoverable; }
 	void		RequestRemoteName(ServerRemoteDevice* rd);

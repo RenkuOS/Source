@@ -433,6 +433,7 @@ BluetoothServer::_AddLocalDevice(const char* path)
 
 	/* TODO: This should be by user request only! */
 	lDeviceImpl->Launch();
+	lDeviceImpl->Reset();
 
 	// Commands sent right after the controller is opened, or right
 	// after another one, can get lost: one at a time, a bit later.
