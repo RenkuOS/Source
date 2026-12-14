@@ -1443,7 +1443,9 @@ BlockAllocator::CheckBlocks(off_t start, off_t length, bool allocated,
 
 	AllocationBlock cached(fVolume);
 
-	while (groupBlock < fGroups[group].NumBitmapBlocks() && length > 0) {
+	// group is fNumGroups after the last bitmap block of the last group
+	while (length > 0 && group < fNumGroups
+		&& groupBlock < fGroups[group].NumBitmapBlocks()) {
 		if (cached.SetTo(fGroups[group], groupBlock) != B_OK)
 			RETURN_ERROR(B_IO_ERROR);
 
