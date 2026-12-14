@@ -2111,6 +2111,7 @@ BPlusTree::_RemoveKey(bplustree_node* node, uint16 index)
 	uint16 length = 0;
 	uint8* key = node->KeyAt(index, &length);
 	if (key + length + sizeof(off_t) + sizeof(uint16) > (uint8*)node + fNodeSize
+		|| key - node->Keys() + length > node->AllKeyLength()
 		|| length > BPLUSTREE_MAX_KEY_LENGTH) {
 		FATAL(("Key length to long: %s, %u inode %" B_PRIdOFF "\n", key, length,
 			fStream->ID()));
