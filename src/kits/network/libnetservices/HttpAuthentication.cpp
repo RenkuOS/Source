@@ -36,7 +36,7 @@ extern "C" {
 #endif
 
 static const char* kBase64Symbols
-	= "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+	= "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 
 BHttpAuthentication::BHttpAuthentication()
@@ -331,7 +331,7 @@ BHttpAuthentication::Base64Encode(const BString& string)
 	while (tmpString.Length()) {
 		char in[3] = { 0, 0, 0 };
 		char out[4] = { 0, 0, 0, 0 };
-		int8 remaining = tmpString.Length();
+		int32 remaining = tmpString.Length();
 
 		tmpString.MoveInto(in, 0, 3);
 
@@ -382,8 +382,13 @@ BHttpAuthentication::Base64Decode(const BString& string)
 		for (int i = 0; i < 4; i++) {
 			if (in[i] == '=')
 				in[i] = 0;
-			else
-				in[i] = base64Reverse.FindFirst(in[i], 0);
+			else {
+				int32 index = base64Reverse.FindFirst(in[i], 0);
+				if (index < 0)
+					return BString();
+						// not a base64 character
+				in[i] = index;
+			}
 		}
 
 		out[0] = (in[0] << 2) | ((in[1] & 0x30) >> 4);
