@@ -733,7 +733,45 @@ BlockAllocator::_Initialize(BlockAllocator* allocator)
 				"(volume is mounted read-only)!\n"));
 		} else {
 			Transaction transaction(volume, 0);
-			if (groups[0].Allocate(transaction, 0, reservedBlocks) != B_OK) {
+
+			// Allocate only the blocks that are marked free: allocating a
+			// used one again would count it twice (and panics under KDEBUG).
+			uint32 groupShift = volume->AllocationGroupShift();
+			off_t block = 0;
+			status_t status = B_OK;
+			while (block < reservedBlocks) {
+				off_t freeStart = block;
+				status = allocator->CheckBlocks(block, reservedBlocks - block,
+					true, &freeStart);
+				if (status != B_BAD_DATA)
+					break;
+
+				off_t freeEnd = reservedBlocks;
+				status = allocator->CheckBlocks(freeStart,
+					reservedBlocks - freeStart, false, &freeEnd);
+				if (status != B_OK && status != B_BAD_DATA)
+					break;
+				status = B_OK;
+
+				// the run may span allocation groups
+				for (block = freeStart; block < freeEnd && status == B_OK;) {
+					int32 group = block >> groupShift;
+					off_t groupStart = block - ((off_t)group << groupShift);
+					int32 length = min_c(freeEnd - block,
+						((off_t)1 << groupShift) - groupStart);
+
+					status = groups[group].Allocate(transaction, groupStart,
+						length);
+					if (status == B_OK) {
+						freeBlocks -= length;
+						block += length;
+					}
+				}
+				if (status != B_OK)
+					break;
+			}
+
+			if (status != B_OK) {
 				FATAL(("Could not allocate reserved space for block "
 					"bitmap/log!\n"));
 				volume->Panic();
