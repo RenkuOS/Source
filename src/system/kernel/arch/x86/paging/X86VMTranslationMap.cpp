@@ -98,6 +98,12 @@ X86VMTranslationMap::Flush()
 	Thread* thread = thread_get_current_thread();
 	thread_pin_to_current_cpu(thread);
 
+	// A CPU skips the invalidation unless its CR3 is the context (see
+	// arch_cpu_invalidate_tlb_list()), so pass this map's page directory:
+	// the CPUs that run the map have it in CR3. The current CPU need not,
+	// the page daemon for example flushes the maps of other teams.
+	const intptr_t context = (intptr_t)PagingStructures()->pgdir_phys;
+
 	if (fInvalidPagesCount > PAGE_INVALIDATE_CACHE_SIZE) {
 		// invalidate all pages
 		TRACE("flush_tmap: %d pages to invalidate, invalidate all\n",
@@ -107,7 +113,7 @@ X86VMTranslationMap::Flush()
 			smp_broadcast_ici(SMP_MSG_GLOBAL_INVALIDATE_PAGES, 0, 0, 0,
 				NULL, SMP_MSG_FLAG_SYNC);
 		} else {
-			InvalidateUserTLB(PagingStructures()->active_on_cpus, x86_read_cr3());
+			InvalidateUserTLB(PagingStructures()->active_on_cpus, context);
 		}
 	} else {
 		TRACE("flush_tmap: %d pages to invalidate, invalidate list\n",
@@ -118,7 +124,7 @@ X86VMTranslationMap::Flush()
 				0, (addr_t)fInvalidPages, fInvalidPagesCount, NULL,
 				SMP_MSG_FLAG_SYNC);
 		} else {
-			InvalidateTLBList(PagingStructures()->active_on_cpus, x86_read_cr3(),
+			InvalidateTLBList(PagingStructures()->active_on_cpus, context,
 				fInvalidPages, fInvalidPagesCount);
 		}
 	}
