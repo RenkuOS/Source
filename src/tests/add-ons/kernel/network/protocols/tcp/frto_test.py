@@ -52,6 +52,9 @@ public:
 	bool operator>=(const tcp_sequence& other) const {
 		return (int32)(fNumber - other.fNumber) >= 0;
 	}
+	bool operator<(const tcp_sequence& other) const {
+		return (int32)(fNumber - other.fNumber) < 0;
+	}
 private:
 	uint32 fNumber;
 };
@@ -61,6 +64,7 @@ struct Endpoint {
 	uint32 fCongestionWindow = 1000;
 	uint32 fSendMaxSegmentSize = 1000;
 	tcp_sequence fSendMax;
+	tcp_sequence fFRTORetransmitEnd;
 
 ''' + function + r'''
 };
@@ -76,15 +80,34 @@ main()
 	assert(endpoint.action(tcp_sequence(100), false, true, true)
 		== FRTO_ACTION_NONE);
 
+	// first acknowledgment not covering the retransmission exits
+	endpoint.fFRTOState = FRTO_FIRST_ACK;
+	endpoint.fSendMax = tcp_sequence(10000);
+	endpoint.fFRTORetransmitEnd = tcp_sequence(6000);
+	assert(endpoint.action(tcp_sequence(5999), false, true, true)
+		== FRTO_ACTION_CONVENTIONAL);
+	assert(endpoint.fFRTOState == FRTO_NONE);
+
+	// a wrapped acknowledgment after the retransmission end is not
+	// misclassified as not covering it
+	endpoint.fFRTOState = FRTO_FIRST_ACK;
+	endpoint.fFRTORetransmitEnd = tcp_sequence(0xffffff00);
+	endpoint.fSendMax = tcp_sequence(10000);
+	assert(endpoint.action(tcp_sequence(100), false, true, true)
+		== FRTO_ACTION_SEND_NEW);
+	assert(endpoint.fFRTOState == FRTO_SECOND_ACK);
+
 	// first duplicate acknowledgment exits into conventional recovery
 	endpoint.fFRTOState = FRTO_FIRST_ACK;
 	endpoint.fSendMax = tcp_sequence(10000);
+	endpoint.fFRTORetransmitEnd = tcp_sequence(5000);
 	assert(endpoint.action(tcp_sequence(5000), true, true, true)
 		== FRTO_ACTION_CONVENTIONAL);
 	assert(endpoint.fFRTOState == FRTO_NONE);
 
 	// first acknowledgment covering everything transmitted is ambiguous
 	endpoint.fFRTOState = FRTO_FIRST_ACK;
+	endpoint.fFRTORetransmitEnd = tcp_sequence(5000);
 	assert(endpoint.action(tcp_sequence(10000), false, true, true)
 		== FRTO_ACTION_CONVENTIONAL);
 	assert(endpoint.action(tcp_sequence(10000), false, true, true)

@@ -101,6 +101,7 @@ private:
 			status_t	_SendAcknowledge(bool force = false);
 			status_t	_SendReset(bool force = false);
 			void		_EnsureSendIsRetried();
+			status_t	_SendFRTONewData();
 			status_t	_SendQueued(bool force = false);
 			status_t	_RetransmitSynchronizeAcknowledge();
 
@@ -133,7 +134,9 @@ private:
 			int			_MaxSegmentSize(const struct sockaddr* address) const;
 			void		_PrepareReceivePath(tcp_segment_header& segment);
 			status_t	_PrepareSendPath(const sockaddr* peer);
-			void		_Acknowledged(tcp_segment_header& segment);
+			void		_Acknowledged(tcp_segment_header& segment,
+							bool updateCongestionWindow = true,
+							bool sendQueued = true);
 			bool		_Retransmit();
 			int			_CheckPolicy();
 			void		_UpdateRoundTripTime(int32 roundTripTime, int32 expectedSamples);
@@ -224,8 +227,8 @@ private:
 	uint32			fSlowStartThreshold;
 
 	uint8			fFRTOState;
-	uint32			fFRTOPriorCongestionWindow;
-	uint32			fFRTOPriorSlowStartThreshold;
+	uint32			fFRTOPipePrevious;
+	tcp_sequence	fFRTORetransmitEnd;
 
 	tcp_state		fState;
 	uint32			fFlags;
