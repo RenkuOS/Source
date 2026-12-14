@@ -850,8 +850,13 @@ exfat_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 				&createTime);
 		note_disk(volume, status);
 		if (status == B_OK) {
+			// node carries the committed valid length; data still only in
+			// the file cache must stay valid until the inode is committed.
+			uint64 memoryValid = (uint64)inode->ValidSize();
 			adopt(inode, &node, parent.held ? parent.inode
 				: volume->RootNode());
+			if (memoryValid > (uint64)inode->ValidSize())
+				inode->SetValidLength(memoryValid);
 			if (parent.held)
 				adopt(parent.inode, &parent.node, grand.held ? grand.inode
 					: (parent.inode->ID() != 1 ? volume->RootNode() : NULL));
