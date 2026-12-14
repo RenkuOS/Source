@@ -1093,8 +1093,8 @@ TermView::_DrawLinePart(float x1, float y1, Attributes attr,
 		rgb_fore = highlight->Highlighter()->ForegroundColor();
 		rgb_back = highlight->Highlighter()->BackgroundColor();
 	} else {
-		// Reverse attribute, either because the cell is inverted or the screen is.
-		if (attr.IsInverse() != fTextBuffer->IsScreenReverseVideoMode()) {
+		// Reverse attribute(If selected area, don't reverse color).
+		if (attr.IsInverse()) {
 			rgb_color rgb_tmp = rgb_fore;
 			rgb_fore = rgb_back;
 			rgb_back = rgb_tmp;
@@ -1242,7 +1242,12 @@ TermView::_DrawCursor()
 		else {
 			uint32 count = 0;
 			rgb_color rgb_back = fTextBackColor;
-			fTextBuffer->GetCellAttributes(fCursor.y, fCursor.x, attr, count);
+			if (fTextBuffer->IsAlternateScreenActive())
+				// alternate screen uses cell attributes beyond the line ends
+				fTextBuffer->GetCellAttributes(
+						fCursor.y, fCursor.x, attr, count);
+			else
+				fVisibleTextBuffer->GetLineColor(fCursor.y - firstVisible, attr);
 
 			if (attr.IsBackSet())
 				rgb_back = attr.BackgroundColor(fTextBuffer->Palette());
@@ -1406,7 +1411,7 @@ TermView::Draw(BRect updateRect)
 		if (clearLeft <= updateRect.right) {
 			BRect rect(clearLeft, updateRect.top, updateRect.right,
 				updateRect.bottom);
-			SetHighColor(fTextBuffer->IsScreenReverseVideoMode() ? fTextForeColor : fTextBackColor);
+			SetHighColor(fTextBackColor);
 			FillRect(rect);
 		}
 	}
@@ -1417,7 +1422,7 @@ TermView::Draw(BRect updateRect)
 		if (clearTop <= updateRect.bottom) {
 			BRect rect(updateRect.left, clearTop, updateRect.right,
 				updateRect.bottom);
-			SetHighColor(fTextBuffer->IsScreenReverseVideoMode() ? fTextForeColor : fTextBackColor);
+			SetHighColor(fTextBackColor);
 			FillRect(rect);
 		}
 	}
@@ -1458,18 +1463,20 @@ TermView::Draw(BRect updateRect)
 
 					rgb_color rgb_back = highlight != NULL
 						? highlight->Highlighter()->BackgroundColor()
-						: fTextBuffer->IsScreenReverseVideoMode() ? fTextForeColor
-																  : fTextBackColor;
+						: fTextBackColor;
 
-					uint32 nextCount = 0;
-					fTextBuffer->GetCellAttributes(j, i, attr, nextCount);
-					rect.right = rect.left + fFontWidth * nextCount - 1;
-					nextColumn = i + nextCount;
+					if (fTextBuffer->IsAlternateScreenActive()) {
+						// alternate screen uses cell attributes
+						// beyond the line ends
+						uint32 count = 0;
+						fTextBuffer->GetCellAttributes(j, i, attr, count);
+						rect.right = rect.left + fFontWidth * count - 1;
+						nextColumn = i + count;
+					} else
+						fVisibleTextBuffer->GetLineColor(j - firstVisible, attr);
 
 					if (attr.IsBackSet())
-						rgb_back = fTextBuffer->IsScreenReverseVideoMode()
-							? attr.BackgroundColor(fTextBuffer->Palette())
-							: attr.ForegroundColor(fTextBuffer->Palette());
+						rgb_back = attr.BackgroundColor(fTextBuffer->Palette());
 
 					SetHighColor(rgb_back);
 					rgb_back = HighColor();
