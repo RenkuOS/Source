@@ -32,11 +32,12 @@ public:
 			int32				ID() const { return fID; }
 			status_t			GetMonitorInfo(monitor_info& info) const;
 
-			status_t			SetMode(const display_mode& mode);
+			status_t			SetMode(const display_mode& mode,
+									bool force = false);
 			status_t			SetMode(uint16 width, uint16 height,
 									uint32 colorspace,
 									const display_timing& timing);
-			status_t			SetPreferredMode();
+			status_t			SetPreferredMode(bool force = false);
 			status_t			SetBestMode(uint16 width, uint16 height,
 									uint32 colorspace, float frequency,
 									bool strict = true);

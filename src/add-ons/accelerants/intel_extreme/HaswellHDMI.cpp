@@ -11,6 +11,8 @@
  * MIT-licensed Linux i915; no code was taken from Linux.
  */
 
+#include <string.h>
+
 #include "HaswellHDMI.h"
 #include "intel_extreme.h"
 #include "pll.h"
@@ -156,6 +158,46 @@ hsw_edp_func_ctl_input(uint32 currentFuncCtl, bool usePanelFitter)
 		| (usePanelFitter ? HSW_EDP_INPUT_A_ONOFF : HSW_EDP_INPUT_A_ON);
 }
 
+void
+hsw_panel_fitter_window(uint32 srcWidth, uint32 srcHeight, uint32 panelWidth,
+	uint32 panelHeight, uint32* outX, uint32* outY, uint32* outWidth,
+	uint32* outHeight)
+{
+	uint32 x = 0;
+	uint32 y = 0;
+	uint32 w = panelWidth;
+	uint32 h = panelHeight;
+
+	if (srcWidth > 0 && srcHeight > 0 && panelWidth > 0 && panelHeight > 0) {
+		uint64 srcAspect = (uint64)srcWidth * (uint64)panelHeight;
+		uint64 panelAspect = (uint64)panelWidth * (uint64)srcHeight;
+		if (srcAspect > panelAspect) {
+			// Wider source (e.g. 16:9 on 16:10 panel): letterbox top/bottom
+			h = (uint32)(((uint64)panelWidth * (uint64)srcHeight) / srcWidth)
+				& ~1u;
+			if (h == 0 || h > panelHeight)
+				h = panelHeight;
+			y = (panelHeight - h) / 2;
+		} else if (srcAspect < panelAspect) {
+			// Narrower source (e.g. 4:3 on 16:10 panel): pillarbox left/right
+			w = (uint32)(((uint64)panelHeight * (uint64)srcWidth) / srcHeight)
+				& ~1u;
+			if (w == 0 || w > panelWidth)
+				w = panelWidth;
+			x = (panelWidth - w) / 2;
+		}
+	}
+
+	if (outX != NULL)
+		*outX = x;
+	if (outY != NULL)
+		*outY = y;
+	if (outWidth != NULL)
+		*outWidth = w;
+	if (outHeight != NULL)
+		*outHeight = h;
+}
+
 uint32
 hsw_hpd_enable_bit(uint32 ddi)
 {
@@ -205,6 +247,130 @@ hsw_hdmi_hpd_connected(const hsw_mmio_ops* ops, uint32 ddi)
 	return (ops->read32(ops->ctx, HSW_SDEISR_REG) & liveBit) != 0;
 }
 
+bool
+hsw_mode_from_edid_timing(const edid1_detailed_timing* timing, uint32 space,
+	display_mode* outMode)
+{
+	if (timing == NULL || outMode == NULL || timing->pixel_clock == 0
+		|| timing->h_active < 640 || timing->v_active < 350
+		|| timing->h_blank == 0 || timing->v_blank == 0) {
+		return false;
+	}
+
+	uint32 hTotal = (uint32)timing->h_active + (uint32)timing->h_blank;
+	uint32 vTotal = (uint32)timing->v_active + (uint32)timing->v_blank;
+	if (hTotal > 0xffffu || vTotal > 0xffffu
+		|| (uint32)timing->h_sync_off + (uint32)timing->h_sync_width
+			> (uint32)timing->h_blank
+		|| (uint32)timing->v_sync_off + (uint32)timing->v_sync_width
+			> (uint32)timing->v_blank) {
+		return false;
+	}
+
+	memset(outMode, 0, sizeof(*outMode));
+	outMode->timing.pixel_clock = (uint32)timing->pixel_clock * 10u;
+	outMode->timing.h_display = timing->h_active;
+	outMode->timing.h_sync_start = timing->h_active + timing->h_sync_off;
+	outMode->timing.h_sync_end = outMode->timing.h_sync_start
+		+ timing->h_sync_width;
+	outMode->timing.h_total = (uint16)hTotal;
+	outMode->timing.v_display = timing->v_active;
+	outMode->timing.v_sync_start = timing->v_active + timing->v_sync_off;
+	outMode->timing.v_sync_end = outMode->timing.v_sync_start
+		+ timing->v_sync_width;
+	outMode->timing.v_total = (uint16)vTotal;
+	if (timing->sync == 3) {
+		if ((timing->misc & 1) != 0)
+			outMode->timing.flags |= B_POSITIVE_HSYNC;
+		if ((timing->misc & 2) != 0)
+			outMode->timing.flags |= B_POSITIVE_VSYNC;
+	}
+	outMode->space = space;
+	outMode->virtual_width = timing->h_active;
+	outMode->virtual_height = timing->v_active;
+	return true;
+}
+
+static uint32
+hsw_mode_refresh_mhz(const display_mode& mode)
+{
+	uint64 total = (uint64)mode.timing.h_total * (uint64)mode.timing.v_total;
+	if (total == 0)
+		return 0;
+	return (uint32)(((uint64)mode.timing.pixel_clock * 1000000ULL) / total);
+}
+
+bool
+hsw_select_preferred_mode(const display_mode* modes, uint32 modeCount,
+	uint32 targetSpace, uint32 maxPixelClock, uint16 maxWidth,
+	uint16 maxHeight, uint16 targetWidth, uint16 targetHeight,
+	display_mode* outMode)
+{
+	if (modes == NULL || modeCount == 0 || outMode == NULL)
+		return false;
+
+	int32 bestIndex = -1;
+	int32 bestTier = -1;
+	uint64 bestArea = 0;
+	uint32 bestRefreshDiff = 0xffffffffu;
+
+	for (uint32 i = 0; i < modeCount; i++) {
+		const display_mode& m = modes[i];
+		if (m.space != targetSpace)
+			continue;
+		if (m.timing.h_display == 0 || m.timing.v_display == 0
+			|| m.timing.h_total == 0 || m.timing.v_total == 0) {
+			continue;
+		}
+		if (m.virtual_width != m.timing.h_display
+			|| m.virtual_height != m.timing.v_display) {
+			continue;
+		}
+		if (maxPixelClock != 0 && m.timing.pixel_clock > maxPixelClock)
+			continue;
+		if (maxWidth != 0 && m.timing.h_display > maxWidth)
+			continue;
+		if (maxHeight != 0 && m.timing.v_display > maxHeight)
+			continue;
+
+		uint32 refreshMHz = hsw_mode_refresh_mhz(m);
+		uint32 refreshDiff = refreshMHz >= 60000u
+			? (refreshMHz - 60000u) : (60000u - refreshMHz);
+		bool is60Hz = refreshDiff <= 2000u;
+
+		int32 tier = 0;
+		if (m.timing.h_display == targetWidth
+			&& m.timing.v_display == targetHeight && is60Hz) {
+			tier = 3;
+		} else if (is60Hz
+			&& (targetWidth == 0 || m.timing.h_display <= targetWidth)
+			&& (targetHeight == 0 || m.timing.v_display <= targetHeight)) {
+			tier = 2;
+		} else if (is60Hz) {
+			tier = 1;
+		}
+
+		uint64 area = (uint64)m.timing.h_display * (uint64)m.timing.v_display;
+		bool better = bestIndex < 0
+			|| tier > bestTier
+			|| (tier == bestTier && area > bestArea)
+			|| (tier == bestTier && area == bestArea
+				&& refreshDiff < bestRefreshDiff);
+		if (better) {
+			bestIndex = (int32)i;
+			bestTier = tier;
+			bestArea = area;
+			bestRefreshDiff = refreshDiff;
+		}
+	}
+
+	if (bestIndex < 0)
+		return false;
+
+	*outMode = modes[bestIndex];
+	return true;
+}
+
 status_t
 hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops, bool usePanelFitter,
 	uint32 srcWidth, uint32 srcHeight, uint32 panelWidth, uint32 panelHeight,
@@ -226,12 +392,21 @@ hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops, bool usePanelFitter,
 	uint32 desiredPipeSrc = ((srcWidth - 1) << 16) | (srcHeight - 1);
 	uint32 desiredPfCtl = usePanelFitter
 		? (HSW_PF_ENABLE | HSW_PF_FILTER_MED_3x3) : 0;
-	uint32 desiredPfWinSz = usePanelFitter
-		? ((panelWidth << 16) | panelHeight) : 0;
+	uint32 winX = 0;
+	uint32 winY = 0;
+	uint32 winW = 0;
+	uint32 winH = 0;
+	if (usePanelFitter) {
+		hsw_panel_fitter_window(srcWidth, srcHeight, panelWidth, panelHeight,
+			&winX, &winY, &winW, &winH);
+	}
+	uint32 desiredPfWinPos = (winX << 16) | winY;
+	uint32 desiredPfWinSz = (winW << 16) | winH;
 
 	if (desiredFunc == currentFunc
 		&& ops->read32(ops->ctx, HSW_PIPE_SRC_A_REG) == desiredPipeSrc
 		&& ops->read32(ops->ctx, HSW_PF_CTL_A_REG) == desiredPfCtl
+		&& ops->read32(ops->ctx, HSW_PF_WIN_POS_A_REG) == desiredPfWinPos
 		&& ops->read32(ops->ctx, HSW_PF_WIN_SZ_A_REG) == desiredPfWinSz) {
 		if (linetime != 0
 			&& ops->read32(ops->ctx, HSW_WM_LINETIME_BASE) != linetime) {
@@ -275,7 +450,7 @@ hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops, bool usePanelFitter,
 	// writing PF_WIN_SZ_A last arms the panel fitter double-buffered state.
 	ops->write32(ops->ctx, HSW_PIPE_SRC_A_REG, desiredPipeSrc);
 	ops->write32(ops->ctx, HSW_PF_CTL_A_REG, desiredPfCtl);
-	ops->write32(ops->ctx, HSW_PF_WIN_POS_A_REG, 0);
+	ops->write32(ops->ctx, HSW_PF_WIN_POS_A_REG, desiredPfWinPos);
 	hsw_write_posted(ops, HSW_PF_WIN_SZ_A_REG, desiredPfWinSz);
 	hsw_write_posted(ops, HSW_TRANS_DDI_FUNC_CTL_EDP, desiredFunc);
 

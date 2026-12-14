@@ -753,3 +753,11 @@ intel_accelerant_retrace_semaphore()
 	CALLED();
 	return gInfo->shared_info->vblank_sem;
 }
+
+
+sem_id
+intel_accelerant_hotplug_semaphore()
+{
+	CALLED();
+	return gInfo->shared_info->hotplug_sem;
+}

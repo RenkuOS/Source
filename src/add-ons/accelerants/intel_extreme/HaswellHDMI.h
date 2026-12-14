@@ -10,6 +10,8 @@
 #ifndef HASWELL_HDMI_H
 #define HASWELL_HDMI_H
 
+#include <Accelerant.h>
+#include <edid.h>
 #include <SupportDefs.h>
 
 // Haswell display MMIO register addresses (flat offsets)
@@ -88,9 +90,18 @@ uint32		hsw_trans_ddi_func_ctl(uint32 ddi, uint32 timingFlags, bool enable);
 uint32		hsw_ddi_buf_ctl(uint32 preservedBits, bool enable);
 uint32		hsw_select_wrpll(uint32 wrpll1Ctl, uint32 wrpll2Ctl);
 uint32		hsw_edp_func_ctl_input(uint32 currentFuncCtl, bool usePanelFitter);
+void		hsw_panel_fitter_window(uint32 srcWidth, uint32 srcHeight,
+				uint32 panelWidth, uint32 panelHeight, uint32* outX,
+				uint32* outY, uint32* outWidth, uint32* outHeight);
 uint32		hsw_hpd_enable_bit(uint32 ddi);
 uint32		hsw_hpd_live_bit(uint32 ddi);
 bool		hsw_hdmi_hpd_connected(const hsw_mmio_ops* ops, uint32 ddi);
+bool		hsw_mode_from_edid_timing(const edid1_detailed_timing* timing,
+				uint32 space, display_mode* outMode);
+bool		hsw_select_preferred_mode(const display_mode* modes,
+				uint32 modeCount, uint32 targetSpace, uint32 maxPixelClock,
+				uint16 maxWidth, uint16 maxHeight, uint16 targetWidth,
+				uint16 targetHeight, display_mode* outMode);
 
 status_t	hsw_enable_power_well(const hsw_mmio_ops* ops);
 status_t	hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops,
