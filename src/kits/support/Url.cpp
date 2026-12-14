@@ -1267,8 +1267,9 @@ BUrl::_DoUrlEncodeChunk(const BString& chunk, bool strict, bool directory)
 				result << '+';
 					// In non-strict mode, spaces are encoded by a plus sign
 			} else {
-				char hexString[5];
-				snprintf(hexString, 5, "%X", chunk[i]);
+				char hexString[3];
+				snprintf(hexString, sizeof(hexString), "%02X",
+					(uint8)chunk[i]);
 
 				result << '%' << hexString;
 			}
@@ -1373,7 +1374,10 @@ BUrl::_IsProtocolValid() const
 bool
 BUrl::_IsUnreserved(char c)
 {
-	return isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~';
+	// RFC 3986 2.3: ASCII letters and digits only, whatever the locale
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		|| (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_'
+		|| c == '~';
 }
 
 
