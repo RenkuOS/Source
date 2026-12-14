@@ -33,6 +33,10 @@
 #define HSW_EDP_INPUT_C_ONOFF		(6u << 12)
 #define HSW_PF_FILTER_MED_3x3		(1u << 23)
 
+// Haswell LPT PCH hot-plug status W1C bits in SHOTPLUG_CTL_DDI
+// (must not be written as 1 when enabling HPD detection)
+#define HSW_SHOTPLUG_STATUS_MASK	0x00030303u
+
 // Power Well 2, WRPLL_CTL, PORT_CLK_SEL, HDMI clock limits, and DDI swing
 #define HSW_PWR_WELL_ENABLE_REQ		(1u << 31)
 #define HSW_PWR_WELL_STATE_ON		((uint32)HSW_PWR_WELL_CTL_STATE(15))
@@ -75,6 +79,9 @@ status_t	hsw_select_wrpll(const hsw_mmio_ops* ops, uint32 ddi,
 				uint32* _wrpllIndex);
 bool		hsw_edp_uses_pipe_a(uint32 currentFuncCtl);
 uint32		hsw_edp_func_ctl_input(uint32 currentFuncCtl, bool usePanelFitter);
+uint32		hsw_hpd_enable_bit(uint32 ddi);
+uint32		hsw_hpd_live_bit(uint32 ddi);
+bool		hsw_hdmi_hpd_connected(const hsw_mmio_ops* ops, uint32 ddi);
 
 status_t	hsw_enable_power_well(const hsw_mmio_ops* ops);
 status_t	hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops,

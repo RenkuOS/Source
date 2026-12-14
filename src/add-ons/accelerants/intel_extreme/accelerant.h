@@ -101,6 +101,7 @@ write32(uint32 encodedRegister, uint32 value)
 }
 
 void dump_registers(void);
+extern status_t assign_pipes(void);
 
 // cursor.cpp
 extern void vlv_update_cursor_b(void);
