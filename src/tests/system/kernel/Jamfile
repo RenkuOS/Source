@@ -62,6 +62,8 @@ SimpleTest node_monitor_test :
 	: be
 ;
 
+SimpleTest mlock_truncate_race_test : mlock_truncate_race_test.c ;
+
 SimpleTest path_resolution_test : path_resolution_test.cpp ;
 
 SimpleTest port_close_test_1 : port_close_test_1.cpp ;
