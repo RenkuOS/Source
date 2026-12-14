@@ -56,8 +56,10 @@ AttributeIterator::GetNext(char* name, size_t* _nameLength)
 	if (status != B_OK)
 		return status;
 
+	uint32 entryLength = entries[0].Length();
 	if (entries_length < sizeof(btrfs_dir_entry)
-		|| entries[0].Length() > entries_length) {
+		|| entryLength < sizeof(btrfs_dir_entry)
+		|| entryLength > entries_length) {
 		free(entries);
 		return B_BAD_DATA;
 	}

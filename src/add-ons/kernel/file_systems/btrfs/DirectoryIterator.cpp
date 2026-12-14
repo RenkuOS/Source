@@ -77,8 +77,10 @@ DirectoryIterator::GetNext(char* name, size_t* _nameLength, ino_t* _id)
 	if (status != B_OK)
 		return status;
 
+	uint32 entryLength = entries[0].Length();
 	if (entries_length < sizeof(btrfs_dir_entry)
-		|| entries[0].Length() > entries_length) {
+		|| entryLength < sizeof(btrfs_dir_entry)
+		|| entryLength > entries_length) {
 		free(entries);
 		return B_BAD_DATA;
 	}
@@ -142,10 +144,12 @@ DirectoryIterator::Lookup(const char* name, size_t nameLength, ino_t* _id)
 	}
 
 	uint32 current = 0;
-	while (current + sizeof(btrfs_dir_entry) <= length) {
+	while (current <= length
+		&& sizeof(btrfs_dir_entry) <= length - current) {
 		btrfs_dir_entry* entry = (btrfs_dir_entry*)((uint8*)entries + current);
-		if (entry->Length() < sizeof(btrfs_dir_entry)
-			|| current + entry->Length() > length) {
+		uint32 entryLength = entry->Length();
+		if (entryLength < sizeof(btrfs_dir_entry)
+			|| entryLength > length - current) {
 			free(entries);
 			return B_BAD_DATA;
 		}
@@ -155,7 +159,7 @@ DirectoryIterator::Lookup(const char* name, size_t nameLength, ino_t* _id)
 			free(entries);
 			return B_OK;
 		}
-		current += entry->Length();
+		current += entryLength;
 	}
 	free(entries);
 	return B_ENTRY_NOT_FOUND;
