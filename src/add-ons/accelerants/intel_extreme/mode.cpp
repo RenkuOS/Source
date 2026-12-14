@@ -293,7 +293,7 @@ edid_is_high_dpi_internal_panel()
 
 
 //! Refresh live hot-plug state on hot-pluggable ports and assign pipes if newly connected
-static void
+void
 refresh_hotplug_ports()
 {
 	Autolock locker(gInfo->shared_info->accelerant_lock);

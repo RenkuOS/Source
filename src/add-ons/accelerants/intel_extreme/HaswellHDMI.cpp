@@ -743,3 +743,67 @@ hsw_disable_hdmi(const hsw_mmio_ops* ops, uint32 ddi, uint32 transcoder)
 			hsw_write_posted(ops, wrpllReg, wrpllCtl & ~kWrpllEnableBit);
 	}
 }
+
+void
+hsw_set_edp_backlight_power(const hsw_mmio_ops* ops, bool enable,
+	hsw_backlight_state* state)
+{
+	if (ops == NULL || ops->read32 == NULL || ops->write32 == NULL
+		|| state == NULL) {
+		return;
+	}
+
+	if (!enable) {
+		if (state->saved)
+			return;
+
+		// On LPT PCH, firmware such as Apple EFI may leave backlight PWM
+		// driven by the CPU registers before any brightness change. Hand off
+		// the live CPU duty cycle to PCH override so we save and restore the
+		// real brightness accurately.
+		uint32 pchCtl1 = ops->read32(ops->ctx, HSW_BLC_PWM_PCH_CTL1_REG);
+		uint32 cpuCtl2 = ops->read32(ops->ctx, HSW_BLC_PWM_CPU_CTL2_REG);
+		if ((pchCtl1 & HSW_BLM_PWM_ENABLE) != 0
+			&& (pchCtl1 & HSW_BLM_PCH_OVERRIDE_ENABLE) == 0
+			&& (cpuCtl2 & HSW_BLM_PWM_ENABLE) != 0) {
+			uint32 cpuDuty = ops->read32(ops->ctx, HSW_BLC_PWM_CPU_CTL_REG)
+				& 0xffffu;
+			uint32 pchCtl2 = ops->read32(ops->ctx, HSW_BLC_PWM_PCH_CTL2_REG);
+			ops->write32(ops->ctx, HSW_BLC_PWM_PCH_CTL2_REG,
+				(pchCtl2 & 0xffff0000u) | cpuDuty);
+			ops->write32(ops->ctx, HSW_BLC_PWM_PCH_CTL1_REG,
+				pchCtl1 | HSW_BLM_PCH_OVERRIDE_ENABLE);
+			ops->write32(ops->ctx, HSW_BLC_PWM_CPU_CTL2_REG,
+				cpuCtl2 & ~HSW_BLM_PWM_ENABLE);
+		}
+
+		state->pchCtl1 = ops->read32(ops->ctx, HSW_BLC_PWM_PCH_CTL1_REG);
+		state->pchCtl2 = ops->read32(ops->ctx, HSW_BLC_PWM_PCH_CTL2_REG);
+		state->panelCtl = ops->read32(ops->ctx, HSW_PCH_PANEL_CONTROL_REG);
+		state->saved = true;
+
+		// Cut only the backlight enable pin (bit 2) and PWM, leaving panel
+		// VDD (bit 0) untouched so eDP link training stays intact on wake.
+		uint32 panelOff = (state->panelCtl & ~(0xffff0000u
+			| HSW_PANEL_CONTROL_BACKLIGHT)) | HSW_PANEL_REGISTER_UNLOCK;
+		hsw_write_posted(ops, HSW_PCH_PANEL_CONTROL_REG, panelOff);
+		hsw_write_posted(ops, HSW_BLC_PWM_PCH_CTL1_REG,
+			state->pchCtl1 & ~HSW_BLM_PWM_ENABLE);
+		hsw_write_posted(ops, HSW_BLC_PWM_PCH_CTL2_REG,
+			state->pchCtl2 & 0xffff0000u);
+		return;
+	}
+
+	if (!state->saved)
+		return;
+
+	// Restore PWM duty/period and enable first, then re-assert BKLT_EN.
+	hsw_write_posted(ops, HSW_BLC_PWM_PCH_CTL2_REG, state->pchCtl2);
+	hsw_write_posted(ops, HSW_BLC_PWM_PCH_CTL1_REG, state->pchCtl1);
+	uint32 curPanel = ops->read32(ops->ctx, HSW_PCH_PANEL_CONTROL_REG);
+	uint32 panelOn = (curPanel & ~(0xffff0000u | HSW_PANEL_CONTROL_BACKLIGHT))
+		| (state->panelCtl & HSW_PANEL_CONTROL_BACKLIGHT)
+		| HSW_PANEL_REGISTER_UNLOCK;
+	hsw_write_posted(ops, HSW_PCH_PANEL_CONTROL_REG, panelOn);
+	state->saved = false;
+}

@@ -2617,7 +2617,7 @@ hsw_accelerant_delay_us(void*, uint32 us)
 }
 
 
-static void
+void
 init_hsw_mmio_ops(hsw_mmio_ops* ops)
 {
 	ops->read32 = hsw_accelerant_read32;
