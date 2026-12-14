@@ -1376,9 +1376,11 @@ DrawingEngine::ReadBitmap(ServerBitmap* bitmap, bool drawCursor, BRect bounds)
 {
 	ASSERT_EXCLUSIVE_LOCKED();
 
-	// The front buffer of a rotated screen is turned, the drawing buffer has
-	// the same contents the right way round.
-	RenderingBuffer* buffer = fGraphicsCard->Rotation() != 0
+	// Prefer the cached DrawingBuffer (back buffer) when double-buffered or
+	// rotated: it holds the same composited/drawn contents in system RAM
+	// instead of uncached write-combining VRAM, avoiding ~100x slower reads.
+	RenderingBuffer* buffer = (fGraphicsCard->Rotation() != 0
+			|| fGraphicsCard->IsDoubleBuffered())
 		? fGraphicsCard->DrawingBuffer() : fGraphicsCard->FrontBuffer();
 	if (buffer == NULL)
 		return B_ERROR;
