@@ -349,8 +349,12 @@ enum {
 		// we reacted to congestion; owe the peer a CWR on new data
 	FLAG_CLOSE_REFERENCE		= 0x100000,
 		// Free() acquired the socket reference a full TIME_WAIT endpoint uses
-	FLAG_TIME_WAIT_EXPIRED		= 0x200000
+	FLAG_TIME_WAIT_EXPIRED		= 0x200000,
 		// the full endpoint's 2MSL timer already fired
+	FLAG_SYN_ACKNOWLEDGED		= 0x400000,
+		// the SYN consumed at the start of the send sequence was acknowledged
+	FLAG_TIMEOUT_RETRANSMIT		= 0x800000
+		// the retransmission timer already resent the current loss episode
 };
 
 static const size_t kMaxAutoSendBufferSize = 4 * 1024 * 1024;
@@ -468,7 +472,9 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fSmoothedRoundTripTime(-1),
 	fRoundTripVariation(0),
 	fSendTime(0),
+	fLastDataSendTime(0),
 	fRoundTripStartSequence(0),
+	fTimeoutRetransmitEnd(0),
 	fRetransmitTimeout(TCP_SYN_RETRANSMIT_TIMEOUT),
 	fRetransmitInitialCount(0),
 	fPolicyTeam(-1),
@@ -1535,6 +1541,11 @@ TCPEndpoint::_DuplicateAcknowledge(tcp_segment_header &segment)
 	}
 
 	if (fDuplicateAcknowledgeCount == 3) {
+		// RFC 6582 section 3.2 step 2, with the optional ACK heuristic from
+		// section 4.1: duplicate acknowledgements beyond recover always start
+		// fast retransmit. Below recover, a small advance of the cumulative
+		// acknowledgement still indicates a new loss rather than unnecessary
+		// timeout retransmissions.
 		if ((segment.acknowledge - 1) > fRecover || (fCongestionWindow > fSendMaxSegmentSize &&
 			(fSendUnacknowledged - fPreviousHighestAcknowledge) <= 4 * fSendMaxSegmentSize)) {
 			fFlags |= FLAG_RECOVERY;
@@ -1789,13 +1800,11 @@ TCPEndpoint::_PrepareReceivePath(tcp_segment_header& segment)
 		}
 	}
 
-	if (fSendMaxSegmentSize > 2190)
-		fCongestionWindow = 2 * fSendMaxSegmentSize;
-	else if (fSendMaxSegmentSize > 1095)
-		fCongestionWindow = 3 * fSendMaxSegmentSize;
-	else
-		fCongestionWindow = 4 * fSendMaxSegmentSize;
-
+	// If the SYN or SYN-ACK had to be retransmitted, RFC 5681 section 3.1
+	// restricts the initial window to one segment. Otherwise the larger
+	// RFC 3390 initial window may be used.
+	fCongestionWindow = fRetransmitInitialCount != 0
+		? fSendMaxSegmentSize : _InitialCongestionWindow();
 	fSendMaxSegments = fCongestionWindow / fSendMaxSegmentSize;
 	fSlowStartThreshold = (uint32)segment.advertised_window << fSendWindowShift;
 }
@@ -1964,6 +1973,11 @@ TCPEndpoint::_SpawnFromSyncache(TCPEndpoint* parent,
 			synchronize.options |= TCP_SACK_PERMITTED;
 	}
 
+	// Preserve whether the stateless SYN-ACK had to be retransmitted:
+	// _PrepareReceivePath() uses that to restrict the initial congestion
+	// window after handshake loss, as it does for retransmissions made by
+	// a full endpoint.
+	fRetransmitInitialCount = entry.fRetransmitCount;
 	_PrepareReceivePath(synchronize);
 
 	// The peer only ever saw the SYN-ACK described by the entry. Reproduce
@@ -2153,8 +2167,10 @@ TCPEndpoint::_SynchronizeSentReceive(tcp_segment_header &segment,
 	// acknowledgement field would corrupt our send state -- the
 	// acceptable-ACK check in _Receive() that later completes the handshake
 	// relies on it still sitting at the ISS.
-	if ((segment.flags & TCP_FLAG_ACKNOWLEDGE) != 0)
+	if ((segment.flags & TCP_FLAG_ACKNOWLEDGE) != 0) {
 		fSendUnacknowledged = segment.acknowledge;
+		fFlags |= FLAG_SYN_ACKNOWLEDGED;
+	}
 	_PrepareReceivePath(segment);
 
 	if ((fFlags & FLAG_ECN_ENABLED) != 0
@@ -2473,16 +2489,6 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 		} else {
 			// this segment acknowledges in flight data
 
-			if (fDuplicateAcknowledgeCount >= 3) {
-				// deflate the window.
-				if (segment.acknowledge > fRecover) {
-					uint32 flightSize = (fSendMax - fSendUnacknowledged).Number();
-					fCongestionWindow = min_c(fSlowStartThreshold,
-						max_c(flightSize, fSendMaxSegmentSize) + fSendMaxSegmentSize);
-					fFlags &= ~FLAG_RECOVERY;
-				}
-			}
-
 			if (fSendMax == segment.acknowledge)
 				TRACE("Receive(): all inflight data ack'd!");
 
@@ -2728,6 +2734,17 @@ TCPEndpoint::ErrorReceived(net_error error, net_error_data* errorData,
 	if (error == B_NET_ERROR_MESSAGE_SIZE && errorData != NULL) {
 		uint32 newMaxSegmentSize = errorData->mtu - sizeof(tcp_header);
 		if (fSendMaxSegmentSize > newMaxSegmentSize) {
+			// RFC 5681 section 3.1 asks for the congestion window to be
+			// reduced in proportion to the segment-size reduction. Keep at
+			// least one new segment, but never increase an already smaller
+			// window as a side effect of path-MTU feedback.
+			const uint32 oldMaxSegmentSize = fSendMaxSegmentSize;
+			const uint32 scaledWindow = (uint32)(((uint64)fCongestionWindow
+				* newMaxSegmentSize) / oldMaxSegmentSize);
+			const uint32 reducedWindow = max_c(newMaxSegmentSize, scaledWindow);
+			if (reducedWindow < fCongestionWindow)
+				fCongestionWindow = reducedWindow;
+
 			fSendMaxSegmentSize = newMaxSegmentSize;
 			gStackModule->set_timer(&fRetransmitTimer, 0);
 		}
@@ -2904,6 +2921,9 @@ TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
 
 	if (sendCongestionWindowReduced)
 		fFlags &= ~FLAG_ECN_CWR;
+
+	if (segmentLength != 0)
+		fLastDataSendTime = tcp_now();
 
 	fSendNext += size;
 	if (fSendMax < fSendNext)
@@ -3134,8 +3154,6 @@ TCPEndpoint::_SendQueued(bool force)
 	tcp_segment_header segment = _PrepareSendSegment();
 
 	uint32 sendWindow = fSendWindow;
-	if (fCongestionWindow > 0 && fCongestionWindow < sendWindow)
-		sendWindow = fCongestionWindow;
 
 	// fSendUnacknowledged
 	//  |    fSendNext      fSendMax
@@ -3153,6 +3171,12 @@ TCPEndpoint::_SendQueued(bool force)
 
 	uint32 flightSize = (fSendMax - fSendUnacknowledged).Number();
 	uint32 consumedWindow = (fSendNext - fSendUnacknowledged).Number();
+	bool retransmit = fSendNext < fSendMax;
+
+	if (!retransmit && fSendQueue.Available(fSendNext) != 0)
+		_ReduceCongestionWindowAfterIdle();
+	if (fCongestionWindow > 0 && fCongestionWindow < sendWindow)
+		sendWindow = fCongestionWindow;
 
 	if (consumedWindow > sendWindow) {
 		sendWindow = 0;
@@ -3170,7 +3194,6 @@ TCPEndpoint::_SendQueued(bool force)
 	}
 
 	bool shouldStartRetransmitTimer = fSendNext == fSendUnacknowledged;
-	bool retransmit = fSendNext < fSendMax;
 
 	if (fDuplicateAcknowledgeCount != 0) {
 		// send at most 1 SMSS of data when under limited transmit, fast transmit/recovery
@@ -3309,6 +3332,9 @@ TCPEndpoint::_Acknowledged(tcp_segment_header& segment)
 			= (fSendMax - fSendUnacknowledged).Number();
 		fSendQueue.RemoveUntil(segment.acknowledge);
 
+		const bool wasInRecovery = (fFlags & FLAG_RECOVERY) != 0;
+		const bool completingRecovery = wasInRecovery
+			&& segment.acknowledge > fRecover;
 		uint32 bytesAcknowledged = segment.acknowledge - fSendUnacknowledged.Number();
 		fPreviousHighestAcknowledge = fSendUnacknowledged;
 		fSendUnacknowledged = segment.acknowledge;
@@ -3320,30 +3346,67 @@ TCPEndpoint::_Acknowledged(tcp_segment_header& segment)
 			fRecover = segment.acknowledge - 1;
 		}
 
-		// the acknowledgment of the SYN/ACK MUST NOT increase the size of the congestion window
-		if (fSendUnacknowledged != fInitialSendSequence) {
-			if (fCongestionWindow < fSlowStartThreshold)
-				fCongestionWindow += min_c(bytesAcknowledged, fSendMaxSegmentSize);
-			else {
-				uint32 increment = fSendMaxSegmentSize * fSendMaxSegmentSize;
-
-				if (increment < fCongestionWindow)
-					increment = 1;
-				else
-					increment /= fCongestionWindow;
-
-				fCongestionWindow += increment;
+		uint32 congestionBytesAcknowledged = bytesAcknowledged;
+		if ((fFlags & FLAG_SYN_ACKNOWLEDGED) == 0) {
+			// The SYN consumes one sequence number, but acknowledging it is
+			// part of the handshake and must not grow the congestion window
+			// (RFC 5681 section 3.1, incorporating RFC 3390). Passive opens
+			// that did not go through the SYN cache initialized cwnd before
+			// anyone knew whether the SYN-ACK would be lost; when this final
+			// handshake ACK arrives after a retransmission, apply the same
+			// one-segment restart window here.
+			fFlags |= FLAG_SYN_ACKNOWLEDGED;
+			if (congestionBytesAcknowledged != 0)
+				congestionBytesAcknowledged--;
+			if (fRetransmitInitialCount != 0
+					&& fCongestionWindow > fSendMaxSegmentSize) {
+				fCongestionWindow = fSendMaxSegmentSize;
 			}
+		}
 
-			fSendMaxSegments = UINT32_MAX;
+		if (!wasInRecovery) {
+			if (congestionBytesAcknowledged != 0) {
+				if (fCongestionWindow < fSlowStartThreshold) {
+					fCongestionWindow += min_c(congestionBytesAcknowledged,
+						fSendMaxSegmentSize);
+				} else {
+					uint32 increment = fSendMaxSegmentSize * fSendMaxSegmentSize;
+
+					if (increment < fCongestionWindow)
+						increment = 1;
+					else
+						increment /= fCongestionWindow;
+
+					fCongestionWindow += increment;
+				}
+			}
+		} else if (completingRecovery) {
+			// RFC 5681 section 3.2 step 6: the recovery-completion ACK
+			// deflates the artificially inflated window to ssthresh. It is
+			// not also an opportunity for slow-start/congestion-avoidance
+			// growth.
+			fCongestionWindow = fSlowStartThreshold;
+			fFlags &= ~FLAG_RECOVERY;
+		}
+
+		// A cumulative acknowledgement restarts the initial-burst allowance
+		// whether or not it also updated the congestion-control state.
+		fSendMaxSegments = UINT32_MAX;
+
+		if ((fFlags & FLAG_TIMEOUT_RETRANSMIT) != 0
+				&& fSendUnacknowledged >= fTimeoutRetransmitEnd) {
+			fFlags &= ~FLAG_TIMEOUT_RETRANSMIT;
 		}
 
 		if ((fFlags & FLAG_RECOVERY) != 0) {
 			fSendNext = fSendUnacknowledged;
 			_SendQueued();
-			fCongestionWindow -= bytesAcknowledged;
+			if (bytesAcknowledged < fCongestionWindow)
+				fCongestionWindow -= bytesAcknowledged;
+			else
+				fCongestionWindow = 0;
 
-			if (bytesAcknowledged > fSendMaxSegmentSize)
+			if (bytesAcknowledged >= fSendMaxSegmentSize)
 				fCongestionWindow += fSendMaxSegmentSize;
 
 			fSendNext = fSendMax;
@@ -3435,8 +3498,16 @@ TCPEndpoint::_Retransmit()
 		fRetransmitTimeout = TCP_SYN_RETRANSMIT_TIMEOUT;
 		fCongestionWindow = fSendMaxSegmentSize;
 	} else {
-		_ResetSlowStart();
-		fEcnReactionSequence = fSendMax;
+		// RFC 5681 section 3.1: ssthresh is halved for the first timeout
+		// that repairs a loss episode, but is held constant while repeated
+		// timeouts retransmit the same still-unacknowledged data. Every
+		// timeout still returns cwnd to the one-segment loss window.
+		if ((fFlags & FLAG_TIMEOUT_RETRANSMIT) != 0)
+			fCongestionWindow = fSendMaxSegmentSize;
+		else {
+			_ResetSlowStart();
+			fEcnReactionSequence = fSendMax;
+		}
 		fDuplicateAcknowledgeCount = 0;
 		// Do exponential back off of the retransmit timeout
 		fRetransmitTimeout *= 2;
@@ -3498,10 +3569,19 @@ TCPEndpoint::_Retransmit()
 		fRetransmitInitialCount++;
 		_RetransmitSynchronizeAcknowledge();
 		gStackModule->set_timer(&fRetransmitTimer, fRetransmitTimeout);
-	} else
+	} else {
+		const tcp_sequence retransmitStart = fSendNext;
 		_SendQueued();
+		if (retransmitStart < fSendNext) {
+			fTimeoutRetransmitEnd = fSendNext;
+			fFlags |= FLAG_TIMEOUT_RETRANSMIT;
+		}
+	}
 
-	fRecover = fSendNext.Number() - 1;
+	// RFC 6582 section 3.2 step 4: after a timeout recover records the
+	// highest sequence transmitted so far, not merely the end of the single
+	// segment the timeout retransmission just sent.
+	fRecover = fSendMax.Number() - 1;
 	if ((fFlags & FLAG_RECOVERY) != 0)
 		fFlags &= ~FLAG_RECOVERY;
 
@@ -3547,6 +3627,42 @@ TCPEndpoint::_ResetSlowStart()
 	fSlowStartThreshold = max_c((fSendMax - fSendUnacknowledged).Number() / 2,
 		2 * fSendMaxSegmentSize);
 	fCongestionWindow = fSendMaxSegmentSize;
+}
+
+
+uint32
+TCPEndpoint::_InitialCongestionWindow() const
+{
+	if (fSendMaxSegmentSize > 2190)
+		return 2 * fSendMaxSegmentSize;
+	if (fSendMaxSegmentSize > 1095)
+		return 3 * fSendMaxSegmentSize;
+	return 4 * fSendMaxSegmentSize;
+}
+
+
+/*! Implements the restarting-idle-connections rule from RFC 5681 section
+	4.1. Once no data has been sent for more than one retransmission timeout,
+	the ACK clock can no longer pace a full-window burst. The restart window
+	is min(IW, cwnd), so a window already smaller than IW is left unchanged.
+*/
+void
+TCPEndpoint::_ReduceCongestionWindowAfterIdle()
+{
+	if (fLastDataSendTime == 0)
+		return;
+
+	if ((uint64)tcp_diff_timestamp(fLastDataSendTime) * TCP_TIMESTAMP_FACTOR
+			<= (uint64)fRetransmitTimeout) {
+		return;
+	}
+
+	const uint32 initialWindow = _InitialCongestionWindow();
+	if (fCongestionWindow > initialWindow) {
+		TRACE("_ReduceCongestionWindowAfterIdle(): reduce cwnd %"
+			B_PRIu32 " -> %" B_PRIu32, fCongestionWindow, initialWindow);
+		fCongestionWindow = initialWindow;
+	}
 }
 
 
