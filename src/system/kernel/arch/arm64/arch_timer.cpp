@@ -2,6 +2,7 @@
  * Copyright 2019-2026 Haiku, Inc. All Rights Reserved.
  * Distributed under the terms of the MIT License.
  */
+#include <arm64_system_time.h>
 #include <boot/stage2.h>
 #include <interrupts.h>
 
@@ -34,10 +35,11 @@ arch_timer_set_hardware_timer(bigtime_t timeout)
 
 	// Program the compare value from a filtered counter read rather than
 	// TVAL, which the hardware adds to the raw counter (A64 erratum UNKNOWN1,
-	// see arm64_read_counter()).
+	// see arm64_read_counter_filtered()).
 	asm volatile("isb" ::: "memory");
 	WRITE_SPECIALREG(CNTV_CVAL_EL0,
-		arm64_read_counter() + timeout * sTimerTicksUS);
+		arm64_read_counter(__arm64_system_time_conversion.counter_erratum != 0)
+			+ timeout * sTimerTicksUS);
 	WRITE_SPECIALREG(CNTV_CTL_EL0, TIMER_ENABLE);
 }
 
