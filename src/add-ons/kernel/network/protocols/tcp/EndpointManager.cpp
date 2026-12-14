@@ -136,6 +136,7 @@ static const uint16 kFirstEphemeralPort = 40000;
 static const uint32 kMaxSyncacheEntries = 1 << 15;
 static const bigtime_t kSyncacheScanInterval = 1000000;
 static const bigtime_t kSyncacheLifetime = 35000000;
+static const bigtime_t kTimeWaitScanInterval = 1000000;
 
 
 static inline bigtime_t
@@ -235,6 +236,89 @@ SyncacheHashDefinition::GetLink(SyncacheEntry* entry) const
 //	#pragma mark -
 
 
+TimeWaitHashDefinition::TimeWaitHashDefinition(EndpointManager* manager)
+	:
+	fManager(manager)
+{
+}
+
+
+size_t
+TimeWaitHashDefinition::HashKey(const KeyType& key) const
+{
+	return ConstSocketAddress(fManager->AddressModule(),
+		key.first).HashPair(key.second);
+}
+
+
+size_t
+TimeWaitHashDefinition::Hash(TimeWaitEntry* entry) const
+{
+	return ConstSocketAddress(fManager->AddressModule(),
+		entry->LocalAddress()).HashPair(entry->PeerAddress());
+}
+
+
+bool
+TimeWaitHashDefinition::Compare(const KeyType& key,
+	TimeWaitEntry* entry) const
+{
+	return ConstSocketAddress(fManager->AddressModule(),
+		entry->LocalAddress()).EqualTo(key.first, true)
+		&& ConstSocketAddress(fManager->AddressModule(),
+			entry->PeerAddress()).EqualTo(key.second, true);
+}
+
+
+TimeWaitEntry*&
+TimeWaitHashDefinition::GetLink(TimeWaitEntry* entry) const
+{
+	return entry->fTupleHashLink;
+}
+
+
+//	#pragma mark -
+
+
+size_t
+TimeWaitPortHashDefinition::HashKey(uint16 port) const
+{
+	return port;
+}
+
+
+size_t
+TimeWaitPortHashDefinition::Hash(TimeWaitEntry* entry) const
+{
+	return entry->fLocal.in.sin_port;
+}
+
+
+bool
+TimeWaitPortHashDefinition::Compare(uint16 port, TimeWaitEntry* entry) const
+{
+	return entry->fLocal.in.sin_port == port;
+}
+
+
+bool
+TimeWaitPortHashDefinition::CompareValues(TimeWaitEntry* first,
+	TimeWaitEntry* second) const
+{
+	return first->fLocal.in.sin_port == second->fLocal.in.sin_port;
+}
+
+
+TimeWaitEntry*&
+TimeWaitPortHashDefinition::GetLink(TimeWaitEntry* entry) const
+{
+	return entry->fPortHashLink;
+}
+
+
+//	#pragma mark -
+
+
 size_t
 EndpointHashDefinition::HashKey(uint16 port) const
 {
@@ -279,11 +363,15 @@ EndpointManager::EndpointManager(net_domain* domain)
 	fDomain(domain),
 	fConnectionHash(this),
 	fSyncacheHash(this),
+	fTimeWaitHash(this),
 	fSyncacheCount(0),
+	fTimeWaitCount(0),
 	fLastPort(kFirstEphemeralPort)
 {
 	rw_lock_init(&fLock, "TCP endpoint manager");
 	gStackModule->init_timer(&fSyncacheTimer, EndpointManager::_SyncacheTimer,
+		this);
+	gStackModule->init_timer(&fTimeWaitTimer, EndpointManager::_TimeWaitTimer,
 		this);
 }
 
@@ -292,6 +380,15 @@ EndpointManager::~EndpointManager()
 {
 	gStackModule->cancel_timer(&fSyncacheTimer);
 	gStackModule->wait_for_timer(&fSyncacheTimer);
+	gStackModule->cancel_timer(&fTimeWaitTimer);
+	gStackModule->wait_for_timer(&fTimeWaitTimer);
+
+	TimeWaitEntry* timeWaitEntry = fTimeWaitHash.Clear(true);
+	while (timeWaitEntry != NULL) {
+		TimeWaitEntry* next = timeWaitEntry->fTupleHashLink;
+		delete timeWaitEntry;
+		timeWaitEntry = next;
+	}
 
 	SyncacheEntry* entry = fSyncacheHash.Clear(true);
 	while (entry != NULL) {
@@ -312,6 +409,10 @@ EndpointManager::Init()
 		status = fEndpointHash.Init();
 	if (status == B_OK)
 		status = fSyncacheHash.Init();
+	if (status == B_OK)
+		status = fTimeWaitHash.Init();
+	if (status == B_OK)
+		status = fTimeWaitPortHash.Init();
 
 	return status;
 }
@@ -349,9 +450,17 @@ EndpointManager::SetConnection(TCPEndpoint* endpoint, const sockaddr* _local,
 	}
 
 	// We want to create a connection for (local, peer), so check to make sure
-	// that this pair is not already in use by an existing connection.
+	// that this pair is not already in use by an existing connection or a
+	// compressed TIME_WAIT entry. An expired entry may have been waiting for
+	// the once-a-second scan; reclaim it here rather than needlessly refusing
+	// the connection.
 	if (_LookupConnection(*local, peer) != NULL)
 		return EADDRINUSE;
+	if (TimeWaitEntry* timeWait = _LookupTimeWait(*local, peer)) {
+		if (system_time() < timeWait->fExpires)
+			return EADDRINUSE;
+		_RemoveTimeWaitEntry(timeWait);
+	}
 
 	endpoint->LocalAddress().SetTo(*local);
 	endpoint->PeerAddress().SetTo(peer);
@@ -401,6 +510,21 @@ EndpointManager::SetPassive(TCPEndpoint* endpoint)
 	endpoint->PeerAddress().SetTo(*passive);
 	fConnectionHash.Insert(endpoint);
 	return B_OK;
+}
+
+
+TCPEndpoint*
+EndpointManager::FindExactConnection(sockaddr* local, sockaddr* peer)
+{
+	ReadLocker _(fLock);
+
+	TCPEndpoint* endpoint = _LookupConnection(local, peer);
+	if (endpoint != NULL
+		&& gSocketModule->acquire_socket(endpoint->socket)) {
+		return endpoint;
+	}
+
+	return NULL;
 }
 
 
@@ -922,6 +1046,373 @@ EndpointManager::_SyncacheTimer(net_timer* timer, void* data)
 }
 
 
+//	#pragma mark - TIME_WAIT entries
+
+
+/*!	Returns the compressed TIME_WAIT entry matching the connection.
+	You must hold the manager's lock when calling this method (either read or
+	write).
+*/
+TimeWaitEntry*
+EndpointManager::_LookupTimeWait(const sockaddr* local, const sockaddr* peer)
+{
+	return fTimeWaitHash.Lookup(std::make_pair(local, peer));
+}
+
+
+/*!	Removes and deletes \a entry. You must hold the manager's write lock. */
+void
+EndpointManager::_RemoveTimeWaitEntry(TimeWaitEntry* entry)
+{
+	if (!fTimeWaitHash.RemoveUnchecked(entry))
+		panic("TIME_WAIT entry %p not in hash!", entry);
+	if (!fTimeWaitPortHash.Remove(entry))
+		panic("TIME_WAIT entry %p not in port hash!", entry);
+
+	fTimeWaitCount--;
+	delete entry;
+}
+
+
+static inline bool
+timewait_sequence_after(uint32 first, uint32 second)
+{
+	return (int32)(first - second) > 0;
+}
+
+
+/*!	Whether a new SYN may replace the old connection according to the
+	RFC 6191 test already used by full TIME_WAIT endpoints: a strictly newer
+	timestamp is enough; at the same timestamp, or without timestamps, the
+	sequence number must be beyond the old incoming stream.
+*/
+static bool
+timewait_reopen_allowed(const TimeWaitEntry& entry,
+	const tcp_segment_header& segment)
+{
+	int32 timestampDelta = 0;
+	if ((entry.fFlags & TIMEWAIT_OPTION_TIMESTAMP) != 0
+		&& (segment.options & TCP_HAS_TIMESTAMPS) != 0) {
+		timestampDelta
+			= (int32)(segment.timestamp_value - entry.fReceivedTimestamp);
+	}
+
+	if (timestampDelta < 0)
+		return false;
+	if (timestampDelta == 0
+		&& !timewait_sequence_after(segment.sequence, entry.fReceiveNext)) {
+		return false;
+	}
+
+	return true;
+}
+
+
+/*!	Classifies a segment belonging to a compressed TIME_WAIT connection.
+	This is independent of kernel locking and hash-table machinery so the
+	RFC 6191/PAWS decision matrix can be tested unchanged on the host.
+*/
+static timewait_segment_result
+timewait_classify_segment(const TimeWaitEntry& entry,
+	const tcp_segment_header& segment, size_t segmentSize)
+{
+	// RFC 6191 retirement happens before the full endpoint's PAWS check: a
+	// timestamp-capable old connection does not force the new SYN to carry
+	// timestamps when its sequence number alone is beyond the old stream.
+	if ((segment.flags & (TCP_FLAG_SYNCHRONIZE | TCP_FLAG_ACKNOWLEDGE
+			| TCP_FLAG_RESET)) == TCP_FLAG_SYNCHRONIZE
+		&& timewait_reopen_allowed(entry, segment)) {
+		return TIMEWAIT_SEGMENT_REOPEN;
+	}
+
+	if ((entry.fFlags & TIMEWAIT_OPTION_TIMESTAMP) != 0
+		&& (segment.flags & TCP_FLAG_RESET) == 0) {
+		if ((segment.options & TCP_HAS_TIMESTAMPS) == 0)
+			return TIMEWAIT_SEGMENT_DROP;
+
+		const int32 timestampDelta
+			= (int32)(entry.fReceivedTimestamp - segment.timestamp_value);
+		if (timestampDelta > 0)
+			return TIMEWAIT_SEGMENT_PAWS_ACKNOWLEDGE;
+	}
+
+	// RFC 1337: TIME_WAIT deliberately does not believe resets.
+	if ((segment.flags & TCP_FLAG_RESET) != 0)
+		return TIMEWAIT_SEGMENT_DROP;
+
+	// A SYN that may not reopen is inside the old connection's sequence
+	// space as far as its former endpoint is concerned, and was answered
+	// with a reset by the full-endpoint implementation.
+	if ((segment.flags & TCP_FLAG_SYNCHRONIZE) != 0)
+		return TIMEWAIT_SEGMENT_RESET;
+
+	if (segment.AcknowledgeOnly() && segmentSize == 0) {
+		// Pure acknowledgements need no answer. One beyond everything the
+		// old connection sent is invalid, though, and is answered like the
+		// full endpoint answered it.
+		if (timewait_sequence_after(segment.acknowledge, entry.fSendNext))
+			return TIMEWAIT_SEGMENT_ACKNOWLEDGE;
+		return TIMEWAIT_SEGMENT_DROP;
+	}
+
+	return TIMEWAIT_SEGMENT_ACKNOWLEDGE;
+}
+
+
+/*!	Moves a closed endpoint's TIME_WAIT state into the compressed hash.
+	The endpoint lock serializes the state copied here. On success the
+	endpoint is removed from both endpoint lookup tables immediately; its
+	object is only kept until the references already in flight drain, while
+	the much smaller entry preserves the tuple for 2MSL. Allocation failure
+	is deliberately not fatal: the caller keeps the legacy full-endpoint
+	TIME_WAIT representation in that case.
+*/
+bool
+EndpointManager::CompressTimeWait(TCPEndpoint* endpoint, bigtime_t expires,
+	bool useTimestamps, bool ecnNegotiated, bool ecnEcho)
+{
+	TimeWaitEntry* entry = new(std::nothrow) TimeWaitEntry;
+	if (entry == NULL)
+		return false;
+
+	memset(entry, 0, sizeof(TimeWaitEntry));
+	AddressModule()->set_to(&entry->fLocal.address,
+		*endpoint->LocalAddress());
+	AddressModule()->set_to(&entry->fPeer.address,
+		*endpoint->PeerAddress());
+	entry->fReceiveNext = endpoint->fReceiveNext.Number();
+	entry->fSendNext = endpoint->fSendNext.Number();
+	entry->fReceivedTimestamp = endpoint->fReceivedTimestamp;
+	size_t availableBytes = endpoint->fReceiveQueue.Free();
+	if (!endpoint->fReceiveQueue.IsContiguous()) {
+		availableBytes = (endpoint->fReceiveMaxAdvertised
+			- endpoint->fReceiveNext).Number();
+	}
+	entry->fAdvertisedWindow = min_c((uint32)TCP_MAX_WINDOW,
+		(uint32)(availableBytes >> endpoint->fReceiveWindowShift));
+	entry->fExpires = expires;
+
+	if (useTimestamps)
+		entry->fFlags |= TIMEWAIT_OPTION_TIMESTAMP;
+	if (ecnNegotiated)
+		entry->fFlags |= TIMEWAIT_OPTION_ECN_NEGOTIATED;
+	if (ecnEcho)
+		entry->fFlags |= TIMEWAIT_OPTION_ECN_ECHO;
+	if (endpoint->IsLocal())
+		entry->fFlags |= TIMEWAIT_OPTION_LOCAL;
+
+	WriteLocker locker(fLock);
+
+	if (_LookupTimeWait(entry->LocalAddress(), entry->PeerAddress()) != NULL) {
+		locker.Unlock();
+		delete entry;
+		return false;
+	}
+
+	status_t status = fTimeWaitHash.Insert(entry);
+	if (status != B_OK) {
+		locker.Unlock();
+		delete entry;
+		return false;
+	}
+	fTimeWaitPortHash.Insert(entry);
+
+	if (!fConnectionHash.Remove(endpoint))
+		panic("TIME_WAIT endpoint %p not in connection hash!", endpoint);
+	if (!fEndpointHash.Remove(endpoint))
+		panic("TIME_WAIT endpoint %p not in endpoint hash!", endpoint);
+
+	endpoint->fTimeWaitCompressed = true;
+	if (fTimeWaitCount++ == 0)
+		gStackModule->set_timer(&fTimeWaitTimer, kTimeWaitScanInterval);
+	return true;
+}
+
+
+/*!	Processes a segment whose exact tuple is owned by a compressed TIME_WAIT
+	entry. State changes are atomic with lookup; the entry copied into \a copy
+	is only a response template and may be used after the manager lock has
+	been dropped.
+*/
+timewait_segment_result
+EndpointManager::ProcessTimeWaitSegment(tcp_segment_header& segment,
+	net_buffer* buffer, TimeWaitEntry& copy)
+{
+	WriteLocker locker(fLock);
+
+	TimeWaitEntry* entry = _LookupTimeWait(buffer->destination,
+		buffer->source);
+	if (entry == NULL)
+		return TIMEWAIT_SEGMENT_NONE;
+
+	if (system_time() >= entry->fExpires) {
+		// The scan only runs once a second. An entry whose deadline has passed
+		// must not resurrect the connection merely because it is still queued
+		// for that scan.
+		_RemoveTimeWaitEntry(entry);
+		return TIMEWAIT_SEGMENT_NONE;
+	}
+
+	const timewait_segment_result result
+		= timewait_classify_segment(*entry, segment, buffer->size);
+
+	switch (result) {
+		case TIMEWAIT_SEGMENT_REOPEN:
+			_RemoveTimeWaitEntry(entry);
+			break;
+
+		case TIMEWAIT_SEGMENT_PAWS_ACKNOWLEDGE:
+			// PAWS rejects the segment before TCP processing. It is answered,
+			// but must not update the entry: in particular, replaying an old FIN
+			// must not restart 2MSL, which it does when the FIN is processed.
+			copy = *entry;
+			break;
+
+		case TIMEWAIT_SEGMENT_ACKNOWLEDGE: {
+			if ((entry->fFlags & TIMEWAIT_OPTION_ECN_NEGOTIATED) != 0) {
+				if ((segment.flags & TCP_FLAG_CONGESTION_WINDOW_REDUCED) != 0)
+					entry->fFlags &= ~TIMEWAIT_OPTION_ECN_ECHO;
+				if ((buffer->buffer_flags & NET_BUFFER_CONGESTION_EXPERIENCED) != 0)
+					entry->fFlags |= TIMEWAIT_OPTION_ECN_ECHO;
+			}
+
+			uint32 segmentEnd = segment.sequence + buffer->size;
+			if ((segment.flags & TCP_FLAG_FINISH) != 0)
+				segmentEnd++;
+
+			if ((entry->fFlags & TIMEWAIT_OPTION_TIMESTAMP) != 0
+				&& (segment.options & TCP_HAS_TIMESTAMPS) != 0
+				&& !timewait_sequence_after(segment.sequence, entry->fReceiveNext)
+				&& timewait_sequence_after(segmentEnd, entry->fReceiveNext)
+				&& timewait_sequence_after(segment.timestamp_value,
+					entry->fReceivedTimestamp)) {
+				entry->fReceivedTimestamp = segment.timestamp_value;
+			}
+
+			// A retransmission of the peer's FIN ends at the sequence the old
+			// connection had already acknowledged. It proves the peer is still
+			// waiting for the final acknowledgement, so TIME_WAIT starts over.
+			if ((segment.flags & TCP_FLAG_FINISH) != 0
+				&& segmentEnd == entry->fReceiveNext) {
+				entry->fExpires = system_time()
+					+ (TCP_MAX_SEGMENT_LIFETIME << 1);
+			}
+
+			copy = *entry;
+			break;
+		}
+
+		case TIMEWAIT_SEGMENT_RESET:
+			// Keep protecting the tuple while answering with the reset shape
+			// the endpoint would have used. Assassinating TIME_WAIT with an
+			// old SYN is precisely what the compressed entry must not make
+			// easier than it was with a full endpoint.
+			copy = *entry;
+			break;
+
+		default:
+			break;
+	}
+
+	return result;
+}
+
+
+/*!	Sends the stateless acknowledgement of a compressed TIME_WAIT entry.
+	The window the endpoint last advertised is preserved rather than opening
+	new receive space. When timestamps were negotiated the recent timestamp is
+	echoed so PAWS keeps rejecting old duplicates at the peer as well.
+*/
+status_t
+EndpointManager::SendTimeWaitAcknowledge(const TimeWaitEntry& entry,
+	bool reset)
+{
+	net_buffer* reply = gBufferModule->create(256);
+	if (reply == NULL)
+		return B_NO_MEMORY;
+
+	AddressModule()->set_to(reply->source, entry.LocalAddress());
+	AddressModule()->set_to(reply->destination, entry.PeerAddress());
+
+	uint8 flags = TCP_FLAG_ACKNOWLEDGE;
+	if (reset)
+		flags |= TCP_FLAG_RESET;
+	if ((entry.fFlags & TIMEWAIT_OPTION_ECN_ECHO) != 0)
+		flags |= TCP_FLAG_CONGESTION_NOTIFICATION_ECHO;
+
+	tcp_segment_header segment(flags);
+	segment.sequence = entry.fSendNext;
+	segment.acknowledge = entry.fReceiveNext;
+	segment.advertised_window = entry.fAdvertisedWindow;
+	segment.urgent_offset = 0;
+
+	if ((entry.fFlags & TIMEWAIT_OPTION_TIMESTAMP) != 0) {
+		segment.options |= TCP_HAS_TIMESTAMPS;
+		segment.timestamp_value = system_time() / TCP_TIMESTAMP_FACTOR;
+		segment.timestamp_reply = entry.fReceivedTimestamp;
+	}
+
+	status_t status = add_tcp_header(AddressModule(), segment, reply);
+	if (status == B_OK)
+		status = Domain()->module->send_data(NULL, reply);
+
+	if (status != B_OK)
+		gBufferModule->free(reply);
+
+	return status;
+}
+
+
+bool
+EndpointManager::HasTimeWait(const sockaddr* local, const sockaddr* peer)
+{
+	ReadLocker locker(fLock);
+	TimeWaitEntry* entry = _LookupTimeWait(local, peer);
+	return entry != NULL && system_time() < entry->fExpires;
+}
+
+
+/*!	Expires compressed TIME_WAIT entries. Scanning once a second avoids one
+	kernel timer per closing connection; lookup remains constant-time through
+	the tuple hash, which is what keeps a large TIME_WAIT population cheap.
+*/
+void
+EndpointManager::_ScanTimeWait()
+{
+	{
+		ReadLocker locker(fLock);
+		if (fTimeWaitCount == 0)
+			return;
+	}
+
+	bool rearm;
+
+	{
+		const bigtime_t now = system_time();
+		WriteLocker locker(fLock);
+		TimeWaitTable::Iterator iterator = fTimeWaitHash.GetIterator();
+		while (iterator.HasNext()) {
+			TimeWaitEntry* entry = iterator.Next();
+			if (now >= entry->fExpires)
+				_RemoveTimeWaitEntry(entry);
+		}
+
+		rearm = fTimeWaitCount != 0;
+	}
+
+	if (rearm)
+		gStackModule->set_timer(&fTimeWaitTimer, kTimeWaitScanInterval);
+}
+
+
+/*static*/ void
+EndpointManager::_TimeWaitTimer(net_timer* timer, void* data)
+{
+	EndpointManager* manager = (EndpointManager*)data;
+	manager->_ScanTimeWait();
+}
+
+
 //	#pragma mark - endpoints
 
 
@@ -1004,6 +1495,30 @@ EndpointManager::_BindToAddress(WriteLocker& locker, TCPEndpoint* endpoint,
 					return EADDRINUSE;
 			}
 		}
+
+		if (!retry) {
+			TimeWaitPortTable::ValueIterator timeWaitUsers
+				= fTimeWaitPortHash.Lookup(port);
+			while (timeWaitUsers.HasNext()) {
+				TimeWaitEntry* user = timeWaitUsers.Next();
+				if (!ConstSocketAddress(AddressModule(),
+						user->LocalAddress()).IsEmpty(false)
+					&& !address.EqualTo(user->LocalAddress(), false)) {
+					continue;
+				}
+
+				// Local closing endpoints were always allowed to disappear from
+				// bind's point of view (the full endpoint manager waited briefly for
+				// that, then fell through). Compression has already removed the
+				// endpoint, so that legacy local-bind compatibility applies at once.
+				// Other compressed TIME_WAIT endpoints remain reusable only with
+				// SO_REUSEADDR, as they were in the full-endpoint hash.
+				if ((user->fFlags & TIMEWAIT_OPTION_LOCAL) == 0
+					&& (endpoint->socket->options & SO_REUSEADDR) == 0) {
+					return EADDRINUSE;
+				}
+			}
+		}
 	} while (retry-- > 0);
 
 	return _Bind(endpoint, *address);
@@ -1032,7 +1547,8 @@ EndpointManager::_BindToEphemeral(TCPEndpoint* endpoint,
 			fLastPort = port;
 			port = htons(port);
 
-			if (!fEndpointHash.Lookup(port).HasNext()) {
+			if (!fEndpointHash.Lookup(port).HasNext()
+				&& !fTimeWaitPortHash.Lookup(port).HasNext()) {
 				// found a port
 				SocketAddressStorage newAddress(AddressModule());
 				newAddress.SetTo(address);
@@ -1081,6 +1597,14 @@ EndpointManager::Unbind(TCPEndpoint* endpoint)
 	if (endpoint == NULL || !endpoint->IsBound()) {
 		TRACE(("  endpoint is unbound.\n"));
 		return B_BAD_VALUE;
+	}
+
+	if (endpoint->fTimeWaitCompressed) {
+		// Compression already took the endpoint out of both hashes. The compact
+		// TIME_WAIT entry, not the endpoint object, now owns the tuple and the
+		// port's bind exclusion.
+		(*endpoint->LocalAddress())->sa_len = 0;
+		return B_OK;
 	}
 
 	if (!fEndpointHash.Remove(endpoint))
@@ -1152,6 +1676,20 @@ EndpointManager::Dump() const
 		kprintf("%p %21s %21s %8lu %8lu %12s\n", endpoint, localBuf, peerBuf,
 			endpoint->fReceiveQueue.Available(), endpoint->fSendQueue.Used(),
 			name_for_state(endpoint->State()));
+	}
+
+	TimeWaitTable::Iterator timeWaitIterator = fTimeWaitHash.GetIterator();
+	while (timeWaitIterator.HasNext()) {
+		TimeWaitEntry* entry = timeWaitIterator.Next();
+
+		char localBuf[64], peerBuf[64];
+		ConstSocketAddress(AddressModule(), entry->LocalAddress()).AsString(
+			localBuf, sizeof(localBuf), true);
+		ConstSocketAddress(AddressModule(), entry->PeerAddress()).AsString(
+			peerBuf, sizeof(peerBuf), true);
+
+		kprintf("%p %21s %21s %8s %8s %12s\n", entry, localBuf, peerBuf,
+			"-", "-", "time-wait");
 	}
 }
 
