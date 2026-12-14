@@ -127,6 +127,13 @@ is_chunked_transfer_encoding(const std::string& value)
 // #pragma mark -- HttpParser
 
 
+void
+HttpParser::SetLimitDecompressedBody(bool limit) noexcept
+{
+	fLimitDecompressedBody = limit;
+}
+
+
 /*!
 	\brief Explicitly mark the response as having no content.
 
@@ -310,7 +317,8 @@ HttpParser::ParseFields(HttpBuffer& buffer, BHttpFields& fields)
 	// Check Content-Encoding for compression
 	auto header = fields.FindField("Content-Encoding"sv);
 	if (header != fields.end() && (header->Value() == "gzip" || header->Value() == "deflate")) {
-		fBodyParser = std::make_unique<HttpBodyDecompression>(std::move(fBodyParser));
+		fBodyParser = std::make_unique<HttpBodyDecompression>(std::move(fBodyParser),
+			fLimitDecompressedBody);
 	}
 
 	return true;
@@ -607,6 +615,12 @@ HttpChunkedBodyParser::ParseBody(HttpBuffer& buffer, HttpTransferFunction writeT
 class HttpBodyDecompression::OutputStream : public BDataIO
 {
 public:
+	OutputStream(bool limitDecompressedBody)
+		:
+		fLimitDecompressedBody(limitDecompressedBody)
+	{
+	}
+
 	void Begin(HttpTransferFunction& target)
 	{
 		fTarget = &target;
@@ -623,10 +637,11 @@ public:
 	{
 		if (fTarget == nullptr)
 			return B_ERROR;
-		if (size > kMaximumDecompressedBodySize - fTotalBytesWritten) {
+		if (fLimitDecompressedBody
+			&& size > kMaximumDecompressedBodySize - fTotalBytesWritten) {
 			throw BNetworkRequestError(__PRETTY_FUNCTION__,
 				BNetworkRequestError::ProtocolError,
-				"Decompressed HTTP response body exceeds the maximum supported size");
+				"Decompressed in-memory HTTP response body exceeds the maximum supported size");
 		}
 
 		size_t bytesWritten = (*fTarget)(static_cast<const std::byte*>(buffer), size);
@@ -639,6 +654,7 @@ public:
 	}
 
 private:
+	bool fLimitDecompressedBody;
 	HttpTransferFunction* fTarget = nullptr;
 	size_t fBytesWritten = 0;
 	size_t fTotalBytesWritten = 0;
@@ -650,9 +666,10 @@ HttpBodyDecompression::~HttpBodyDecompression() = default;
 /*!
 	\brief Set up a decompression stream that decompresses the data read by \a bodyParser.
 */
-HttpBodyDecompression::HttpBodyDecompression(std::unique_ptr<HttpBodyParser> bodyParser)
+HttpBodyDecompression::HttpBodyDecompression(std::unique_ptr<HttpBodyParser> bodyParser,
+	bool limitDecompressedBody)
 {
-	fOutputStream = std::make_unique<OutputStream>();
+	fOutputStream = std::make_unique<OutputStream>(limitDecompressedBody);
 
 	BDataIO* stream = nullptr;
 	auto result = BZlibCompressionAlgorithm().CreateDecompressingOutputStream(

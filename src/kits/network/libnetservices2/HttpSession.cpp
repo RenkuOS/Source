@@ -732,6 +732,7 @@ BHttpSession::Request::Request(BHttpRequest&& request, BBorrow<BDataIO> target, 
 	// check if there is a target
 	if (target.HasValue())
 		fResult->bodyTarget = std::move(target);
+	fParser.SetLimitDecompressedBody(!fResult->bodyTarget.HasValue());
 
 	// inform the parser when we do a HEAD request, so not to expect content
 	if (fRequest.Method() == BHttpMethod::Head)
@@ -755,6 +756,7 @@ BHttpSession::Request::Request(Request& original, const BHttpSession::Redirect& 
 	}
 
 	fRemainingRedirects = original.fRemainingRedirects - 1;
+	fParser.SetLimitDecompressedBody(!fResult->bodyTarget.HasValue());
 
 	// inform the parser when we do a HEAD request, so not to expect content
 	if (fRequest.Method() == BHttpMethod::Head)
