@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests bin ;
+
+SubDirHdrs $(HAIKU_TOP) src bin autobrightness ;
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src bin autobrightness ] ;
+
+SimpleTest AutoBrightnessTest : AutoBrightnessTest.cpp AutoBrightnessLogic.cpp ;

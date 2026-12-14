@@ -11,6 +11,7 @@ SYSTEM_BIN += [ FFilterByBuildFeatures
 	cddb_lookup
 	clipboard
 	CortexAddOnHost
+	autobrightness
 	dpms
 	fatfixname
 	FirstBootPrompt
