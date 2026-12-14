@@ -356,12 +356,12 @@ BSplitView::AllArchived(BMessage* archive) const
 status_t
 BSplitView::AllUnarchived(const BMessage* from)
 {
-	if (from->HasInt32("BView:layout")) {
-		// BView takes the archived layout, and the children: remove the
-		// one the constructor made first
-		fSplitLayout = NULL;
-		BView::SetLayout(NULL);
-	}
+	// Remove the layout the constructor made: BView::AllUnarchived() sets
+	// its layout from the archive, to NULL when the archive has none or a
+	// wrong one, and that would lose this one. Below, a new one is made
+	// then, and SetLayout() adds the children to it.
+	fSplitLayout = NULL;
+	BView::SetLayout(NULL);
 
 	status_t err = BView::AllUnarchived(from);
 	fSplitLayout = dynamic_cast<BSplitLayout*>(GetLayout());
