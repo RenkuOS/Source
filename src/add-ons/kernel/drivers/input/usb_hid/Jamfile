@@ -30,4 +30,5 @@ KernelAddon usb_hid :
 	MouseProtocolHandler.cpp
 	MouseReportDecoder.cpp
 	TabletProtocolHandler.cpp
+	TouchpadContactTracker.cpp
 ;

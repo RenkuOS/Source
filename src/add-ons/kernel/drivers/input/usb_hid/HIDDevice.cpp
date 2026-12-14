@@ -54,9 +54,11 @@ HIDDevice::HIDDevice(usb_device device, const usb_configuration_info *config,
 	// Check for an Apple Wellspring raw multitouch trackpad interface before
 	// requesting the HID report descriptor, since its raw packets do not use
 	// the vendor descriptor's report ID.
-	usb_interface_info *activeInterface = config->interface[interfaceIndex].active;
+	usb_interface_info *activeInterface
+		= config->interface[interfaceIndex].active;
 	for (size_t i = 0; i < activeInterface->endpoint_count; i++) {
-		usb_endpoint_descriptor *descriptor = activeInterface->endpoint[i].descr;
+		usb_endpoint_descriptor *descriptor
+			= activeInterface->endpoint[i].descr;
 		if ((descriptor->endpoint_address & USB_ENDPOINT_ADDR_DIR_IN)
 			&& (descriptor->attributes & USB_ENDPOINT_ATTR_MASK)
 				== USB_ENDPOINT_ATTR_INTERRUPT) {
@@ -78,15 +80,22 @@ HIDDevice::HIDDevice(usb_device device, const usb_configuration_info *config,
 			fTransferBuffer = (uint8 *)malloc(fTransferBufferSize);
 			if (fTransferBuffer == NULL) {
 				TRACE_ALWAYS("failed to allocate wellspring transfer buffer\n");
+				AppleTouchpadProtocolHandler::SetMultitouchMode(device,
+					*wellspringConfig, false);
 				fStatus = B_NO_MEMORY;
 				return;
 			}
 
 			fAppleTouchpadHandler = new(std::nothrow)
-				AppleTouchpadProtocolHandler(this, *wellspringConfig);
+				AppleTouchpadProtocolHandler(this, device, *wellspringConfig);
 			if (fAppleTouchpadHandler == NULL
 				|| fAppleTouchpadHandler->InitCheck() != B_OK) {
-				delete fAppleTouchpadHandler;
+				if (fAppleTouchpadHandler != NULL)
+					delete fAppleTouchpadHandler;
+				else {
+					AppleTouchpadProtocolHandler::SetMultitouchMode(device,
+						*wellspringConfig, false);
+				}
 				fAppleTouchpadHandler = NULL;
 				fStatus = B_NO_MEMORY;
 				return;
@@ -355,7 +364,6 @@ HIDDevice::MaybeScheduleTransfer(HIDReport*)
 	if (result != B_OK) {
 		TRACE_ALWAYS("failed to schedule interrupt transfer 0x%08" B_PRIx32
 			"\n", result);
-		atomic_set(&fTransferScheduled, 0);
 		return result;
 	}
 

@@ -1,5 +1,5 @@
 /*
- * Copyright 2026, Haiku, Inc. All rights reserved.
+ * Copyright 2026, Lionel Touati. All rights reserved.
  * Distributed under the terms of the MIT License.
  *
  * SPDX-License-Identifier: MIT
@@ -14,9 +14,9 @@
 #include <lock.h>
 
 #include "ProtocolHandler.h"
+#include "TouchpadContactTracker.h"
 
 
-#define APPLE_TP_MAX_CONTACTS		5
 #define APPLE_TP_MAX_PACKET_SIZE	544
 
 
@@ -32,9 +32,12 @@ struct wellspring_config;
 class AppleTouchpadProtocolHandler : public ProtocolHandler {
 public:
 								AppleTouchpadProtocolHandler(HIDDevice* device,
+									usb_device usbDevice,
 									const wellspring_config& config);
 	virtual						~AppleTouchpadProtocolHandler();
 
+	static	bool				MatchesDevice(uint16 vendorID,
+									uint16 productID);
 	static	const wellspring_config* Match(uint16 vendorID, uint16 productID,
 									uint8 endpointAddress);
 	static	size_t				PacketSize(const wellspring_config& config);
@@ -49,23 +52,11 @@ public:
 									void* buffer, size_t length);
 
 private:
-			struct contact {
-				uint32			x;
-				uint32			y;
-			};
-
 			status_t			_ReadMovement(touchpad_movement* movement,
 									bigtime_t timeout, uint32* cookie);
 			bool				_ParsePacket(const uint8* data, size_t length);
-			int					_AssignSlots();
-			void				_TrackPosition(touchpad_movement* movement,
-									int count);
-			int					_ClickFingers(int count,
-									const contact** presser) const;
-			bool				_EmulateButtons(touchpad_movement* movement,
-									int count);
-			void				_ResetContact();
 
+			usb_device			fUsbDevice;
 			const wellspring_config& fConfig;
 			uint32				fScaledMaxX;
 			uint32				fScaledMaxY;
@@ -81,38 +72,13 @@ private:
 			bool				fHasPacket;
 
 			// Contacts extracted from the latest packet before slot matching
-			contact				fFrame[APPLE_TP_MAX_CONTACTS];
+			touchpad_contact	fFrame[HID_TOUCHPAD_MAX_CONTACTS];
 			uint32				fFrameCount;
 			uint32				fFrameButtons;
 
-			// Persistent contact slots tracked across frames
-			contact				fContacts[APPLE_TP_MAX_CONTACTS];
-			uint32				fFingerMask;
-			contact				fLastContacts[APPLE_TP_MAX_CONTACTS];
-			uint32				fLastFingerMask;
-			int32				fPositionX;
-			int32				fPositionY;
+			TouchpadContactTracker fTracker;
 			bigtime_t			fLastReportTime;
 			bigtime_t			fLastEmitTime;
-			touchpad_movement	fLastMovement;
-			int					fAnchor;
-			bool				fReanchor;
-			touchpad_movement	fQueuedMovement;
-			bool				fHasQueuedMovement;
-
-			// Clickpad button & multi-finger tap emulation state
-			struct tap_state {
-				uint32			clickButton;
-				int				lastCount;
-				int				maxFingers;
-				bigtime_t		startTime;
-				uint32			tapX;
-				uint32			tapY;
-				bool			moved;
-				bool			clicked;
-				bool			ignore;
-				bool			pendingRelease;
-			} fTap;
 };
 
 
