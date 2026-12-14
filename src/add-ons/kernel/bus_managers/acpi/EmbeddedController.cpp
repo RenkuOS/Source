@@ -54,6 +54,8 @@
 
 
 static acpi_ec_cookie* sEarlyEc = NULL;
+static mutex sPrimaryEcLock = MUTEX_INITIALIZER("acpi primary ec");
+static acpi_ec_cookie* sPrimaryEc = NULL;
 
 
 uint8
@@ -321,6 +323,11 @@ embedded_controller_init_common(acpi_ec_cookie* sc)
 
 	sc->ec_suspending = FALSE;
 
+	mutex_lock(&sPrimaryEcLock);
+	if (sPrimaryEc == NULL)
+		sPrimaryEc = sc;
+	mutex_unlock(&sPrimaryEcLock);
+
 	return B_OK;
 
 error:
@@ -475,6 +482,12 @@ static void
 embedded_controller_uninit_driver(void* driverCookie)
 {
 	acpi_ec_cookie* sc = (struct acpi_ec_cookie*)driverCookie;
+	mutex_lock(&sPrimaryEcLock);
+	if (sPrimaryEc == sc)
+		sPrimaryEc = NULL;
+	if (sEarlyEc == sc)
+		sEarlyEc = NULL;
+	mutex_unlock(&sPrimaryEcLock);
 	mutex_destroy(&sc->ec_lock);
 	free(sc);
 }
@@ -953,3 +966,59 @@ EcWrite(struct acpi_ec_cookie* sc, uint8 address, uint8 writeData)
 
 	return AE_OK;
 }
+
+
+static status_t
+acpi_ec_module_access(bool isWrite, uint8 address, uint8* value)
+{
+	mutex_lock(&sPrimaryEcLock);
+	acpi_ec_cookie* sc = sPrimaryEc;
+	if (sc == NULL) {
+		mutex_unlock(&sPrimaryEcLock);
+		return B_DEV_NOT_READY;
+	}
+
+	status_t status = EcLock(sc);
+	if (status != B_OK) {
+		mutex_unlock(&sPrimaryEcLock);
+		return status;
+	}
+
+	acpi_status acpiStatus = isWrite
+		? EcWrite(sc, address, *value) : EcRead(sc, address, value);
+	EcUnlock(sc);
+	mutex_unlock(&sPrimaryEcLock);
+	if (acpiStatus == AE_OK)
+		return B_OK;
+	if (acpiStatus == AE_NO_HARDWARE_RESPONSE || acpiStatus == AE_TIME)
+		return B_TIMED_OUT;
+	return B_IO_ERROR;
+}
+
+
+static status_t
+acpi_ec_module_read(uint8 address, uint8* value)
+{
+	if (value == NULL)
+		return B_BAD_VALUE;
+	return acpi_ec_module_access(false, address, value);
+}
+
+
+static status_t
+acpi_ec_module_write(uint8 address, uint8 value)
+{
+	return acpi_ec_module_access(true, address, &value);
+}
+
+
+acpi_ec_module_info gAcpiEcModule = {
+	{
+		ACPI_EC_MODULE_NAME,
+		0,
+		NULL
+	},
+
+	acpi_ec_module_read,
+	acpi_ec_module_write
+};
