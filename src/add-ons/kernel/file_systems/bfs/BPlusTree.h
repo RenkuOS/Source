@@ -320,6 +320,7 @@ private:
 			status_t			_FindKey(const bplustree_node* node,
 									const uint8* key, uint16 keyLength,
 									uint16* index = NULL, off_t* next = NULL);
+			off_t				_MaxNodes() const;
 #if !_BOOT_MODE
 			bool				_IsValidKeyLength(uint16 keyLength) const;
 			status_t			_SeekDown(Stack<node_and_key>& stack,
@@ -431,6 +432,8 @@ private:
 			uint16				fDuplicate;
 			uint16				fNumDuplicates;
 			bool				fIsFragment;
+			off_t				fNodesVisited;
+									// since the last Goto() or Find()
 };
 
 
