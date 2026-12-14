@@ -1451,16 +1451,19 @@ ipv4_getsockopt(net_protocol* _protocol, int level, int option, void* value,
 				return B_BAD_VALUE;
 			if (!isDgramOrRaw)
 				return B_NOT_SUPPORTED;
-			struct sockaddr_in defaultAddress;
-			defaultAddress.sin_addr.s_addr = htonl(INADDR_ANY);
-			struct sockaddr_in* address =
-				(struct sockaddr_in*)protocol->multicast_address;
-			if (address == NULL)
-				address = &defaultAddress;
-			if (user_memcpy(value, &address->sin_addr, sizeof(struct in_addr))
-					!= B_OK) {
-				return B_BAD_ADDRESS;
+			// setsockopt() frees the address with sMulticastGroupsLock held,
+			// so only copy it under the lock
+			struct in_addr address;
+			address.s_addr = htonl(INADDR_ANY);
+			{
+				MutexLocker _(sMulticastGroupsLock);
+				if (protocol->multicast_address != NULL) {
+					address = ((struct sockaddr_in*)
+						protocol->multicast_address)->sin_addr;
+				}
 			}
+			if (user_memcpy(value, &address, sizeof(struct in_addr)) != B_OK)
+				return B_BAD_ADDRESS;
 			return B_OK;
 		}
 		if (option == IP_MULTICAST_TTL) {
