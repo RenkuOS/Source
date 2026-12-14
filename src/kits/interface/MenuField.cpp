@@ -387,6 +387,9 @@ BMenuField::AllUnarchived(const BMessage* from)
 		delete fMenuBar;
 		fMenuBar = NULL;
 		fMenu = NULL;
+		// _InitMenuBar() takes "_disable" again: SetEnabled() would not
+		// disable the new menu bar if this still said disabled
+		fEnabled = true;
 	}
 
 	// Make the menu bar even when this fails: instantiate_object() returns
