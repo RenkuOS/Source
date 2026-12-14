@@ -467,55 +467,69 @@ bool
 FtpClient::_GetReplyLine(string& line)
 {
 	bool rc = false;
-	int c = 0;
+	unsigned char c = 0;
 	bool done = false;
+	bool closed = false;
 
 	line = "";
 		// Thanks to Stephen van Egmond for catching a bug here
 
 	if (fControl != NULL) {
 		rc = true;
-		while (done == false && fControl->Receive(&c, 1) > 0) {
-			if (c == EOF || c == xEOF || c == '\n') {
+		while (!done && !closed) {
+			if (!_ReceiveByte(c)) {
+				closed = true;
+			} else if (c == '\n') {
 				done = true;
-			} else {
-				if (c == IAC) {
-					fControl->Receive(&c, 1);
-					switch (c) {
-						unsigned char treply[3];
-						case WILL:
-						case WONT:
-							fControl->Receive(&c, 1);
-							treply[0] = IAC;
-							treply[1] = DONT;
-							treply[2] = c;
-							fControl->Send(treply, 3);
-						break;
-
-						case DO:
-						case DONT:
-							fControl->Receive(&c, 1);
-							fControl->Receive(&c, 1);
-							treply[0] = IAC;
-							treply[1] = WONT;
-							treply[2] = c;
-							fControl->Send(treply, 3);
-						break;
-
-						case EOF:
-						case xEOF:
-							done = true;
-						break;
-
-						default:
-							line += c;
+			} else if (c == IAC) {
+				// A Telnet command (RFC 854). WILL, WONT, DO and DONT are
+				// followed by an option byte; IAC IAC is the data byte 255.
+				unsigned char command;
+				unsigned char option;
+				if (!_ReceiveByte(command)) {
+					closed = true;
+					continue;
+				}
+				switch (command) {
+					case WILL:
+					case DO:
+					{
+						if (!_ReceiveByte(option)) {
+							closed = true;
+							break;
+						}
+						// refuse every option
+						unsigned char reply[3];
+						reply[0] = IAC;
+						reply[1] = command == WILL ? DONT : WONT;
+						reply[2] = option;
+						fControl->Send(reply, 3);
 						break;
 					}
-				} else {
-					// normal char
-					if (c != '\r')
-						line += c;
+
+					case WONT:
+					case DONT:
+						// We never enable an option, so there is nothing to
+						// answer: RFC 854 says not to acknowledge a request
+						// for the state we are already in.
+						if (!_ReceiveByte(option))
+							closed = true;
+						break;
+
+					case xEOF:
+						done = true;
+						break;
+
+					case IAC:
+						line += (char)IAC;
+						break;
+
+					default:
+						// NOP, GA and the other commands carry no data
+						break;
 				}
+			} else if (c != '\r') {
+				line += (char)c;
 			}
 		}
 		// a line the connection closed in the middle of is no reply
@@ -523,6 +537,13 @@ FtpClient::_GetReplyLine(string& line)
 	}
 
 	return rc;
+}
+
+
+bool
+FtpClient::_ReceiveByte(unsigned char& byte)
+{
+	return fControl->Receive(&byte, 1) == 1;
 }
 
 
