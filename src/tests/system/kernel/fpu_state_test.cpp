@@ -24,8 +24,9 @@
 	- the thread spawn_thread created stores its registers first thing:
 	  they must be in the initial state.
 	Meanwhile the main thread sends the workers SIGUSR1. The handler loads
-	other values into every register, so only the kernel's signal frame
-	can bring them back.
+	other values into every register, with the rounding mode alternating
+	between 0 and non-zero, so only the kernel's signal frame can bring them
+	back.
 
 	On x86_64 the syscall steps keep MXCSR and the x87 control word at their
 	initial values: the kernel gives userland the initial FPU state, those
@@ -352,12 +353,15 @@ check(const char* step, int32 thread, const fp_state& expected,
 static void
 signal_handler(int signal)
 {
-	atomic_add64(&sSignals, 1);
+	int64 count = atomic_add64(&sSignals, 1);
 
 	fp_state junk;
 	fp_state out;
 	make_pattern(junk, 0x7e, (uint32)system_time(), false);
-	set_status_control(junk, 0x1f, 3);
+	// Rounding 0 every other time: on arm64 the return from the handler is
+	// then a syscall entered with FPCR 0, for which the kernel may save and
+	// restore less, yet it must restore the whole signal frame.
+	set_status_control(junk, 0x1f, count % 2 == 0 ? 3 : 0);
 	thread_info info;
 	uintptr_t args[4] = { (uintptr_t)find_thread(NULL), (uintptr_t)&info };
 	fp_call(&junk, &out, (const void*)&_kern_get_thread_info, args);
