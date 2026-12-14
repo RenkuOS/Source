@@ -351,8 +351,7 @@ video_switch_to_debug_screen()
 	if (!set_kernel_graphics_mode())
 		return;
 
-	add_safe_mode_settings("debug_screen true\n"
-		"disable_onscreen_paging true\n");
+	add_safe_mode_settings("debug_screen true\n");
 }
 
 

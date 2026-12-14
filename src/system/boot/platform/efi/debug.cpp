@@ -32,6 +32,7 @@ static uint32 sBufferPosition;
 static void* sDebugSyslogMemory = NULL;
 static ring_buffer* sDebugSyslogBuffer = NULL;
 static bool sPostCleanup = false;
+bool gInBootMenu = false;
 
 
 static void
@@ -62,10 +63,10 @@ dprintf_args(const char *format, va_list args)
 
 	// Machines without a serial port (laptops) have no other way to show where
 	// the loader stops. Only while the firmware console is still there, that
-	// is until boot services are exited.
+	// is until boot services are exited, and never while a boot menu is drawn.
 	if ((platform_boot_options() & BOOT_OPTION_DEBUG_OUTPUT) != 0
 		&& (platform_boot_options() & BOOT_OPTION_MENU) == 0
-		&& !sPostCleanup && stderr != NULL)
+		&& !gInBootMenu && !sPostCleanup && stderr != NULL)
 		fprintf(stderr, "%s", buffer);
 }
 
