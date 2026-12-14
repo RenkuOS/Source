@@ -839,7 +839,12 @@ UdpEndpointManager::ReceiveError(status_t error, net_buffer* buffer)
 		return B_BAD_VALUE;
 	}
 
-	net_domain* domain = buffer->interface_address->domain;
+	// The interface address may be NULL here (for example for errors
+	// caused by broadcast or multicast packets), so use the domain we
+	// already found the domain support for.
+	net_domain* domain = domainSupport->Domain();
+	if (domain == NULL)
+		return B_ERROR;
 	net_address_module_info* addressModule = domain->address_module;
 
 	SocketAddress source(addressModule, buffer->source);
@@ -908,10 +913,8 @@ UdpEndpointManager::Deframe(net_buffer* buffer)
 		}
 	}
 
-	bufferHeader.Remove();
-		// remove UDP-header from buffer before passing it on
-
-	return B_OK;
+	// remove UDP-header from buffer before passing it on
+	return gBufferModule->remove_header(buffer, sizeof(udp_header));
 }
 
 

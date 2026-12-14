@@ -528,6 +528,17 @@ socket_free(net_socket* _socket)
 {
 	net_socket_private* socket = (net_socket_private*)_socket;
 	socket->first_info->free(socket->first_protocol);
+
+	// Let the lower protocols drop what they keep for the socket as well
+	// (like the IPv4 multicast memberships, that refer to the protocols
+	// above them), before any protocol of the socket is deleted.
+	net_protocol* protocol = socket->first_protocol->next;
+	while (protocol != NULL) {
+		if (protocol->module->free != NULL)
+			protocol->module->free(protocol);
+		protocol = protocol->next;
+	}
+
 	socket->ReleaseReference();
 }
 
