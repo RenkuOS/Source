@@ -14,6 +14,7 @@
 #include <util/AutoLock.h>
 
 #include <debug.h>
+#include <driver_settings.h>
 #include <kernel.h>
 
 #include "Driver.h"
@@ -65,6 +66,7 @@ KeyboardProtocolHandler::KeyboardProtocolHandler(HIDReport &inputReport,
 	fInputReport(inputReport),
 	fOutputReport(outputReport),
 	fAppleFn(NULL),
+	fAppleFnMode(2),
 	fRepeatDelay(300000),
 	fRepeatRate(35000),
 	fCurrentRepeatDelay(B_INFINITE_TIMEOUT),
@@ -79,6 +81,22 @@ KeyboardProtocolHandler::KeyboardProtocolHandler(HIDReport &inputReport,
 {
 	mutex_init(&fLock, DEVICE_PATH_SUFFIX " keyboard");
 	memset(fRemappedKeys, 0, sizeof(fRemappedKeys));
+
+	// Optional driver setting in ~/config/settings/kernel/drivers/hid:
+	//   apple_fn_mode 0  -> disabled (legacy F1..F12 only)
+	//   apple_fn_mode 1  -> media/brightness by default, Fn+F1..F12 for F-keys
+	//   apple_fn_mode 2  -> F1..F12 by default, Fn+F1..F12 for media (default)
+	void* settings = load_driver_settings("hid");
+	if (settings != NULL) {
+		const char* value = get_driver_parameter(settings, "apple_fn_mode",
+			NULL, NULL);
+		if (value != NULL) {
+			long mode = strtol(value, NULL, 10);
+			if (mode >= 0 && mode <= 2)
+				fAppleFnMode = (uint8)mode;
+		}
+		unload_driver_settings(settings);
+	}
 
 	// find modifiers and keys
 	bool debugUsable = false;
@@ -799,7 +817,7 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 			uint32 key = 0;
 			if (fKeys[i]->UsagePage() == B_HID_USAGE_PAGE_KEYBOARD) {
 				bool remapped = false;
-				if (fAppleFn != NULL) {
+				if (fAppleFn != NULL && fAppleFnMode != 0) {
 					if (!keyDown) {
 						for (uint32 r = 0; r < MAX_REMAPPED; r++) {
 							if (fRemappedKeys[r].hidCode == current[i]) {
@@ -812,15 +830,15 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 						}
 					} else {
 						uint32 mapped = _MapAppleKey(current[i],
-							appleFnPressed);
+							appleFnPressed, fAppleFnMode);
 						if (mapped != 0) {
-							key = mapped;
-							remapped = true;
 							for (uint32 r = 0; r < MAX_REMAPPED; r++) {
 								if (fRemappedKeys[r].hidCode == 0
 									|| fRemappedKeys[r].hidCode == current[i]) {
 									fRemappedKeys[r].hidCode = current[i];
 									fRemappedKeys[r].emittedKey = mapped;
+									key = mapped;
+									remapped = true;
 									break;
 								}
 							}
@@ -891,10 +909,13 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 
 
 /*static*/ uint32
-KeyboardProtocolHandler::_MapAppleKey(uint16 hidCode, bool fnPressed)
+KeyboardProtocolHandler::_MapAppleKey(uint16 hidCode, bool fnPressed,
+	uint8 fnMode)
 {
-	if (!fnPressed) {
-		// Default Apple top-row media keys; hold Fn for standard F1..F12.
+	// Mode 1 (macOS style): media/brightness by default, Fn for F1..F12.
+	// Mode 2 (default): F1..F12 by default, Fn for media/brightness.
+	bool emitMedia = (fnMode == 1) ? !fnPressed : fnPressed;
+	if (emitMedia) {
 		switch (hidCode) {
 			case 0x3a:	// F1: display brightness down
 				return (B_HID_USAGE_PAGE_CONSUMER << 16)
@@ -927,9 +948,12 @@ KeyboardProtocolHandler::_MapAppleKey(uint16 hidCode, bool fnPressed)
 				return (B_HID_USAGE_PAGE_CONSUMER << 16)
 					| B_HID_UID_CON_VOLUME_INCREMENT;
 			default:
-				return 0;
+				break;
 		}
 	}
+
+	if (!fnPressed)
+		return 0;
 
 	// Fn + navigation / editing keys missing from compact Apple keyboards
 	switch (hidCode) {
