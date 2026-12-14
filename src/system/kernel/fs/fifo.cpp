@@ -620,11 +620,15 @@ Inode::ReadDataFromBuffer(void* data, size_t* _length, bool nonBlocking,
 	while (dataSize > 0) {
 		// wait until data are available
 		while (fBuffer.Readable() == 0) {
-			if (nonBlocking)
-				return B_WOULD_BLOCK;
-
+			// End of file wins over O_NONBLOCK: with no writer left there is
+			// nothing to wait for, so read() returns 0 rather than failing
+			// with EAGAIN (POSIX read(), "If no process has the pipe open for
+			// writing, read() shall return 0 to indicate end-of-file").
 			if (fActive && fWriterCount == 0)
 				return B_OK;
+
+			if (nonBlocking)
+				return B_WOULD_BLOCK;
 
 			TRACE("Inode %p::%s(): wait for data, request %p\n", this, __FUNCTION__,
 				&request);
@@ -1163,9 +1167,13 @@ fifo_read(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 
 	ReadLocker _(inode->ChangeLock());
 
-	if (inode->IsActive() && inode->WriterCount() == 0) {
-		// as long there is no writer, and the pipe is empty,
-		// we always just return 0 to indicate end of file
+	if (inode->WriterCount() == 0) {
+		// As long as there is no writer, and the pipe is empty, we always
+		// just return 0 to indicate end of file. This does not depend on the
+		// FIFO ever having been active: a reader that opened with O_NONBLOCK
+		// before any writer did must see end of file too, not EAGAIN (POSIX
+		// read(), "If no process has the pipe open for writing, read() shall
+		// return 0 to indicate end-of-file").
 		if (inode->BytesAvailable() == 0) {
 			*_length = 0;
 			return B_OK;
