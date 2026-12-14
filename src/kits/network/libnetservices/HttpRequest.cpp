@@ -38,6 +38,21 @@ using namespace BPrivate::Network;
 static const int32 kHttpBufferSize = 4096;
 
 
+// The Referer sent for a request to another URL: without user name,
+// password or fragment (RFC 9110 section 10.1.3).
+static BString
+referer_for(const BUrl& url)
+{
+	BUrl referer(url);
+	referer.SetUserName("");
+	referer.SetPassword("");
+	BString string = referer.UrlString();
+	if (referer.HasFragment())
+		string.Truncate(string.Length() - referer.Fragment().Length() - 1);
+	return string;
+}
+
+
 namespace BPrivate {
 
 	class CheckedSecureSocket: public BSecureSocket
@@ -442,7 +457,7 @@ BHttpRequest::_ProtocolLoop()
 
 		// Prepare the referer for the next request if needed
 		if (fOptAutoReferer)
-			fOptReferer = fUrl.UrlString();
+			fOptReferer = referer_for(fUrl);
 
 		switch (StatusCodeClass(fResult.StatusCode())) {
 			case B_HTTP_STATUS_CLASS_INFORMATIONAL:
@@ -490,6 +505,13 @@ BHttpRequest::_ProtocolLoop()
 							fSSL = true;
 						else if (fUrl.Protocol() == "http")
 							fSSL = false;
+
+						// No Referer from https to http (RFC 9110
+						// section 10.1.3)
+						if (fOptAutoReferer && !fSSL
+							&& fOptReferer.IStartsWith("https:")) {
+							fOptReferer = "";
+						}
 
 						_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT,
 							"Following: %s\n",
