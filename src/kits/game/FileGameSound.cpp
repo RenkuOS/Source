@@ -118,9 +118,8 @@ BFileGameSound::BFileGameSound(BDataIO* data, bool looping,
 
 BFileGameSound::~BFileGameSound()
 {
-	// Stop playback synchronously before destroying fAudioStream and fBuffer,
-	// otherwise GameProducer may still invoke FillBuffer()/Load() on the
-	// half-destroyed object.
+	// Stop playback before destroying fAudioStream and fBuffer so any
+	// in-flight GameProducer FillBuffer()/Load() call finishes first.
 	if (InitCheck() == B_OK)
 		BStreamingGameSound::StopPlaying();
 
