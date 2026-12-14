@@ -413,8 +413,8 @@ BHttpRequest::_ResetOptions()
 	fOptPostFields = NULL;
 	fOptInputData = NULL;
 	fOptInputDataSize = 0;
-	fOptRangeStart = 0;
-	fOptRangeEnd = 0;
+	fOptRangeStart = -1;
+	fOptRangeEnd = -1;
 	fOptSetCookies = true;
 	fOptFollowLocation = true;
 	fOptDiscardData = false;
