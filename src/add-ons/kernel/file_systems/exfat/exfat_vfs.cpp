@@ -1056,16 +1056,30 @@ exfat_device_transfer(Volume* volume, Inode* inode, off_t pos,
 			fileVec.offset = physical;
 			fileVec.length = (off_t)aligned;
 			size_t transferred = aligned;
+			// The helpers do not always move the vec position on (a read
+			// that starts at the beginning of a vec returns early without
+			// it), so work on a copy and advance it here.
+			uint32 index = vecIndex;
+			size_t offset = vecOff;
 			status = write
 				? write_file_io_vec_pages(volume->Device(), &fileVec, 1,
-					vecs, count, &vecIndex, &vecOff, &transferred)
+					vecs, count, &index, &offset, &transferred)
 				: read_file_io_vec_pages(volume->Device(), &fileVec, 1,
-					vecs, count, &vecIndex, &vecOff, &transferred);
+					vecs, count, &index, &offset, &transferred);
 			if (status == B_OK && transferred == 0)
 				status = B_IO_ERROR;
 			if (status != B_OK)
 				break;
 			done += transferred;
+			for (size_t left = transferred; left > 0 && vecIndex < count;) {
+				size_t step = min_c(left, vecs[vecIndex].iov_len - vecOff);
+				vecOff += step;
+				left -= step;
+				if (vecOff >= vecs[vecIndex].iov_len) {
+					vecIndex++;
+					vecOff = 0;
+				}
+			}
 			continue;
 		}
 
