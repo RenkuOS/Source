@@ -16,6 +16,14 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 	on $(architectureObject) {
 		local architecture = $(TARGET_PACKAGING_ARCH) ;
 
+		# arm64 has its own strcmp and strncmp in posix/string/arch/arm64.
+		local strcmpSource = strcmp.c ;
+		local strncmpSource = strncmp.c ;
+		if $(TARGET_ARCH) = arm64 {
+			strcmpSource = ;
+			strncmpSource = ;
+		}
+
 		MergeObject <$(architecture)>posix_string.o :
 			bcmp.c
 			bcopy.c
@@ -23,12 +31,12 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			memcmp.c
 			strcasecmp.c
 			strcasestr.c
-			strcmp.c
+			$(strcmpSource)
 			strcoll.cpp
 			strdup.cpp
 			strerror.c
 			strlwr.c
-			strncmp.c
+			$(strncmpSource)
 			strncpy.cpp
 			strndup.cpp
 			strrchr.c
