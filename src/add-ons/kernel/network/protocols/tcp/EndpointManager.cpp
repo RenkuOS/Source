@@ -10,6 +10,7 @@
 
 #include "EndpointManager.h"
 
+#include <netinet/tcp.h>
 #include <new>
 #include <unistd.h>
 
@@ -133,7 +134,6 @@ protected:
 static const uint16 kLastReservedPort = 1023;
 static const uint16 kFirstEphemeralPort = 40000;
 static const uint32 kMaxSyncacheEntries = 1 << 15;
-static const size_t kSyncacheTransmitBatch = 16;
 static const bigtime_t kSyncacheScanInterval = 1000000;
 static const bigtime_t kSyncacheLifetime = 35000000;
 
@@ -496,6 +496,44 @@ EndpointManager::_RemoveSyncacheEntry(SyncacheEntry* entry)
 }
 
 
+/*!	Stores the negotiated parameters of a SYN in a compressed entry. SYN
+	retransmissions may deliberately drop the ECN-setup flags, so this is used
+	both for the first SYN and to refresh a matching retransmission. ECN uses
+	header flags rather than a TCP option and is therefore independent of
+	TCP_NOOPT.
+*/
+static void
+syncache_update_request(SyncacheEntry& entry, tcp_segment_header& segment,
+	bool optionsEnabled)
+{
+	entry.fPeerTimestamp = segment.timestamp_value;
+	entry.fPeerMaxSegmentSize = segment.max_segment_size;
+	entry.fAdvertisedWindow = segment.advertised_window;
+	entry.fPeerWindowShift = segment.window_shift;
+
+	entry.fFlags &= (uint8)~(SYNCACHE_OPTION_WINDOW_SCALE
+		| SYNCACHE_OPTION_TIMESTAMP | SYNCACHE_OPTION_SACK_PERMITTED
+		| SYNCACHE_OPTION_ECN | SYNCACHE_OPTIONS_ENABLED);
+
+	if (optionsEnabled) {
+		entry.fFlags |= SYNCACHE_OPTIONS_ENABLED;
+		if ((segment.options & TCP_HAS_WINDOW_SCALE) != 0)
+			entry.fFlags |= SYNCACHE_OPTION_WINDOW_SCALE;
+		if ((segment.options & TCP_HAS_TIMESTAMPS) != 0)
+			entry.fFlags |= SYNCACHE_OPTION_TIMESTAMP;
+		if ((segment.options & TCP_SACK_PERMITTED) != 0)
+			entry.fFlags |= SYNCACHE_OPTION_SACK_PERMITTED;
+	}
+
+	if ((segment.flags & (TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
+			| TCP_FLAG_CONGESTION_WINDOW_REDUCED))
+			== (TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
+				| TCP_FLAG_CONGESTION_WINDOW_REDUCED)) {
+		entry.fFlags |= SYNCACHE_OPTION_ECN;
+	}
+}
+
+
 /*!	Inserts a compressed half-open connection and copies it into \a inserted
 	for the stateless SYN-ACK the caller sends after dropping the manager lock.
 
@@ -522,37 +560,19 @@ EndpointManager::InsertSyncache(TCPEndpoint* listener,
 	entry->fListener = listener;
 	entry->fInitialReceiveSequence = segment.sequence;
 	entry->fInitialSendSequence = system_time() >> 4;
-	entry->fPeerTimestamp = segment.timestamp_value;
-	entry->fPeerMaxSegmentSize = segment.max_segment_size;
 	entry->fReceiveMaxSegmentSize = receiveMaxSegmentSize;
 	entry->fReceiveBufferSize = receiveBufferSize;
-	entry->fAdvertisedWindow = segment.advertised_window;
-	entry->fPeerWindowShift = segment.window_shift;
 	entry->fReceiveWindowShift = receiveWindowShift;
 	entry->fCreated = system_time();
 	entry->fLastTransmit = entry->fCreated;
+	syncache_update_request(*entry, segment, optionsEnabled);
 
-	if (optionsEnabled) {
-		entry->fFlags |= SYNCACHE_OPTIONS_ENABLED;
-		if ((segment.options & TCP_HAS_WINDOW_SCALE) != 0)
-			entry->fFlags |= SYNCACHE_OPTION_WINDOW_SCALE;
-		if ((segment.options & TCP_HAS_TIMESTAMPS) != 0)
-			entry->fFlags |= SYNCACHE_OPTION_TIMESTAMP;
-		if ((segment.options & TCP_SACK_PERMITTED) != 0)
-			entry->fFlags |= SYNCACHE_OPTION_SACK_PERMITTED;
-		if ((segment.flags & (TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
-				| TCP_FLAG_CONGESTION_WINDOW_REDUCED))
-				== (TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
-					| TCP_FLAG_CONGESTION_WINDOW_REDUCED)) {
-			entry->fFlags |= SYNCACHE_OPTION_ECN;
-		}
-	}
-
-	// Take the socket lock before the manager lock. Backlog trimming can free
-	// a child while the parent socket lock is held, and that teardown needs the
-	// manager lock; taking them in the opposite order here would deadlock. The
-	// listener endpoint lock the caller holds serializes the count with other
-	// completions on the same listener, so it cannot grow before insertion.
+	// Count the children before taking the manager lock. Backlog trimming can
+	// free a child while the parent socket lock is held, and that teardown needs
+	// the manager lock; holding the manager lock while counting here would invert
+	// that order. The listener endpoint lock the caller holds serializes the count
+	// with other completions on the same listener, so it cannot grow before
+	// insertion.
 	const uint32 children
 		= (uint32)gSocketModule->count_children(listener->socket);
 
@@ -567,6 +587,7 @@ EndpointManager::InsertSyncache(TCPEndpoint* listener,
 			&& existing->fRetransmitCount < TCP_MAX_SYN_ACKNOWLEDGE_RETRANSMITS
 			&& now >= existing->fLastTransmit
 				+ syncache_retransmit_interval(existing->fRetransmitCount)) {
+			syncache_update_request(*existing, segment, optionsEnabled);
 			existing->fRetransmitCount++;
 			existing->fLastTransmit = now;
 			inserted = *existing;
@@ -584,8 +605,9 @@ EndpointManager::InsertSyncache(TCPEndpoint* listener,
 		return ENOBUFS;
 	}
 
-	const uint32 backlog = max_c(listener->fListenBacklog, (uint32)1);
-	if ((uint32)listener->fSyncacheCount + children >= backlog) {
+	const uint32 backlogLimit
+		= tcp_pending_backlog_limit(listener->fListenBacklog);
+	if ((uint32)listener->fSyncacheCount + children >= backlogLimit) {
 		locker.Unlock();
 		delete entry;
 		return ENOBUFS;
@@ -636,7 +658,7 @@ syncache_classify_segment(const SyncacheEntry& entry,
 
 	if ((segment.flags & (TCP_FLAG_SYNCHRONIZE | TCP_FLAG_RESET
 			| TCP_FLAG_ACKNOWLEDGE)) == TCP_FLAG_ACKNOWLEDGE
-		&& tcp_sequence(segment.sequence) == receiveNext
+		&& validSequence
 		&& tcp_sequence(segment.acknowledge)
 			== entry.fInitialSendSequence + 1) {
 		return SYNCACHE_SEGMENT_COMPLETE;
@@ -659,6 +681,39 @@ syncache_segment_result
 EndpointManager::ProcessSyncacheSegment(tcp_segment_header& segment,
 	net_buffer* buffer, SyncacheEntry& copy)
 {
+	// Most listener segments do not belong to the cache, and most cache
+	// segments that do not complete, retransmit, or remove an entry are
+	// read-only. Avoid serializing those behind writers for the whole domain;
+	// state-changing cases are classified again after taking the write lock.
+	{
+		ReadLocker locker(fLock);
+		if (fSyncacheCount == 0)
+			return SYNCACHE_SEGMENT_NONE;
+
+		SyncacheEntry* entry = _LookupSyncache(buffer->destination,
+			buffer->source);
+		if (entry == NULL)
+			return SYNCACHE_SEGMENT_NONE;
+
+		const syncache_segment_result result
+			= syncache_classify_segment(*entry, segment);
+		if (result != SYNCACHE_SEGMENT_COMPLETE
+			&& result != SYNCACHE_SEGMENT_RETRANSMIT) {
+			if (result != SYNCACHE_SEGMENT_DROP
+				|| (segment.flags & TCP_FLAG_RESET) == 0) {
+				return result;
+			}
+
+			const tcp_sequence receiveNext
+				= entry->fInitialReceiveSequence + 1;
+			const tcp_sequence sequence(segment.sequence);
+			const bool validSequence = sequence >= receiveNext
+				&& sequence < receiveNext + entry->fReceiveBufferSize;
+			if (!validSequence)
+				return result;
+		}
+	}
+
 	WriteLocker locker(fLock);
 
 	SyncacheEntry* entry = _LookupSyncache(buffer->destination, buffer->source);
@@ -685,6 +740,8 @@ EndpointManager::ProcessSyncacheSegment(tcp_segment_header& segment,
 				return SYNCACHE_SEGMENT_DROP;
 			}
 
+			syncache_update_request(*entry, segment,
+				(entry->fListener->fOptions & TCP_NOOPT) == 0);
 			entry->fRetransmitCount++;
 			entry->fLastTransmit = now;
 			copy = *entry;
@@ -792,8 +849,9 @@ EndpointManager::SendSyncacheAcknowledge(const SyncacheEntry& entry)
 			segment.options |= TCP_SACK_PERMITTED;
 	}
 
-	const uint8 advertisedShift = (entry.fFlags & SYNCACHE_OPTION_WINDOW_SCALE) != 0
-		? entry.fReceiveWindowShift : 0;
+	const uint8 advertisedShift
+		= (entry.fFlags & SYNCACHE_OPTION_WINDOW_SCALE) != 0
+			? entry.fReceiveWindowShift : 0;
 	segment.SetAdvertisedWindow(entry.fReceiveBufferSize, advertisedShift);
 
 	status_t status = add_tcp_header(AddressModule(), segment, reply);

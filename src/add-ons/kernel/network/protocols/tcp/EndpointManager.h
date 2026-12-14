@@ -219,7 +219,12 @@ private:
 	EndpointTable			fEndpointHash;
 	SyncacheTable			fSyncacheHash;
 	net_timer				fSyncacheTimer;
-	SyncacheEntry			fSyncacheTransmitBatch[16];
+
+	enum {
+		kSyncacheTransmitBatch = 16
+	};
+
+	SyncacheEntry			fSyncacheTransmitBatch[kSyncacheTransmitBatch];
 	uint32					fSyncacheCount;
 	uint16					fLastPort;
 };
