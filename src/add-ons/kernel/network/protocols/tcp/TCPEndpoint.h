@@ -73,6 +73,7 @@ private:
 			void		_StartPersistTimer();
 			void		_EnterTimeWait();
 			void		_UpdateTimeWait();
+			bool		_CompressTimeWait();
 			void		_Close();
 			void		_CancelConnectionTimers();
 
@@ -213,6 +214,7 @@ private:
 
 	tcp_state		fState;
 	uint32			fFlags;
+	bool			fTimeWaitCompressed;
 
 	// timer
 	net_timer		fRetransmitTimer;

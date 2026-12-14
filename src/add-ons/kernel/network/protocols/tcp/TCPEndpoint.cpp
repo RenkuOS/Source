@@ -345,8 +345,12 @@ enum {
 		// the handshake established an ECN-capable connection (RFC 3168)
 	FLAG_ECN_ECHO				= 0x40000,
 		// congestion was signalled to us; echo ECE until the peer sends CWR
-	FLAG_ECN_CWR				= 0x80000
+	FLAG_ECN_CWR				= 0x80000,
 		// we reacted to congestion; owe the peer a CWR on new data
+	FLAG_CLOSE_REFERENCE		= 0x100000,
+		// Free() acquired the socket reference a full TIME_WAIT endpoint uses
+	FLAG_TIME_WAIT_EXPIRED		= 0x200000
+		// the full endpoint's 2MSL timer already fired
 };
 
 static const size_t kMaxAutoSendBufferSize = 4 * 1024 * 1024;
@@ -477,7 +481,8 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fState(CLOSED),
 	fFlags(FLAG_OPTION_WINDOW_SCALE | FLAG_OPTION_TIMESTAMP | FLAG_ECN_ENABLED
 		| FLAG_OPTION_SACK_PERMITTED | FLAG_AUTO_RECEIVE_BUFFER_SIZE
-		| FLAG_AUTO_SEND_BUFFER_SIZE)
+		| FLAG_AUTO_SEND_BUFFER_SIZE),
+	fTimeWaitCompressed(false)
 {
 	// TODO: to be replaced with a real read/write locking strategy!
 	mutex_init(&fLock, "tcp lock");
@@ -648,11 +653,16 @@ TCPEndpoint::Free()
 	if (fState <= SYNCHRONIZE_SENT)
 		return;
 
+	fFlags |= FLAG_CLOSED;
 	if ((fFlags & FLAG_DELETE_ON_CLOSE) == 0) {
-		// we'll be freed later when the 2MSL timer expires; FLAG_CLOSED stands
-		// for this reference, whoever releases it has to clear the flag
+		// A socket already in TIME_WAIT can move to the compressed hash
+		// before another reference is taken for the full-endpoint timer.
+		if (fState == TIME_WAIT && _CompressTimeWait())
+			return;
+
+		// we'll be freed later when the 2MSL timer expires
 		gSocketModule->acquire_socket(socket);
-		fFlags |= FLAG_CLOSED;
+		fFlags |= FLAG_CLOSE_REFERENCE;
 
 		// we are only interested in the timer, not in changing state
 		_EnterTimeWait();
@@ -1308,6 +1318,51 @@ TCPEndpoint::_EnterTimeWait()
 		_CancelConnectionTimers();
 
 	_UpdateTimeWait();
+}
+
+
+/*!	Replaces this endpoint's externally visible TIME_WAIT state by a compact
+	entry in the endpoint manager. This is only possible once the user has
+	closed the socket: before then the full endpoint still has to answer
+	socket calls. If Free() already acquired the full-endpoint timer
+	reference, marking DELETE_ON_CLOSE makes the input path drop it, just as
+	happens when that timer expires or RFC 6191 retires the endpoint.
+*/
+bool
+TCPEndpoint::_CompressTimeWait()
+{
+	if (fState != TIME_WAIT
+		|| (fFlags & (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE
+			| FLAG_TIME_WAIT_EXPIRED)) != FLAG_CLOSED
+		|| fTimeWaitCompressed) {
+		return false;
+	}
+
+	// SegmentReceived() compresses after arming the full-endpoint timer, and
+	// Free() compresses an endpoint that entered TIME_WAIT before closing.
+	// Cancelling the timer is what keeps its hook from releasing the close
+	// reference as well. If the hook is already running it owns that reference
+	// instead; compressing now would release the same reference twice.
+	// Preserve the full endpoint's remaining 2MSL deadline. Compression must
+	// not turn a socket the user held open in TIME_WAIT into a fresh 2MSL.
+	const bigtime_t expires = fTimeWaitTimer.due;
+	if (!gStackModule->cancel_timer(&fTimeWaitTimer))
+		return false;
+	T(TimerSet(this, "time-wait", -1));
+
+	if (!fManager->CompressTimeWait(this, expires,
+			(fFlags & FLAG_OPTION_TIMESTAMP) != 0,
+			(fFlags & FLAG_ECN_NEGOTIATED) != 0,
+			(fFlags & FLAG_ECN_ECHO) != 0)) {
+		const bigtime_t remaining = expires - system_time();
+		gStackModule->set_timer(&fTimeWaitTimer, remaining > 0 ? remaining : 0);
+		T(TimerSet(this, "time-wait", remaining > 0 ? remaining : 0));
+		return false;
+	}
+
+	if ((fFlags & FLAG_CLOSE_REFERENCE) != 0)
+		fFlags |= FLAG_DELETE_ON_CLOSE;
+	return true;
 }
 
 
@@ -2594,6 +2649,13 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 		(uint32)segment.advertised_window << fSendWindowShift, buffer));
 	int32 segmentAction = DROP;
 
+	if (fTimeWaitCompressed) {
+		// This reference was already in flight when the tuple moved to the
+		// compressed hash. Dropping one duplicate is preferable to letting the
+		// zombie endpoint diverge from the compact state that new input uses.
+		return DROP;
+	}
+
 	switch (fState) {
 		case LISTEN:
 			segmentAction = _ListenReceive(segment, buffer);
@@ -2640,12 +2702,14 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 		segmentAction &= ~RESET;
 	}
 
-	if ((fFlags & (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE))
-			== (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE)) {
-		// release the reference Free() acquired, but only once: more segments
-		// can arrive before the endpoint is gone
-		fFlags &= ~FLAG_CLOSED;
+	if (fState == TIME_WAIT)
+		_CompressTimeWait();
 
+	if ((fFlags & (FLAG_CLOSE_REFERENCE | FLAG_DELETE_ON_CLOSE))
+			== (FLAG_CLOSE_REFERENCE | FLAG_DELETE_ON_CLOSE)) {
+		// release the reference Free() acquired, but only once: more
+		// segments can arrive before the endpoint is gone
+		fFlags &= ~FLAG_CLOSE_REFERENCE;
 		locker.Unlock();
 		if (gSocketModule->release_socket(socket))
 			segmentAction |= DELETED_ENDPOINT;
@@ -3577,12 +3641,13 @@ TCPEndpoint::_TimeWaitTimer(net_timer* timer, void* _endpoint)
 	if (!locker.IsLocked() || (endpoint->fFlags & FLAG_DELETING) != 0)
 		return;
 
-	if ((endpoint->fFlags & FLAG_CLOSED) == 0) {
+	endpoint->fFlags |= FLAG_TIME_WAIT_EXPIRED;
+	if ((endpoint->fFlags & FLAG_CLOSE_REFERENCE) == 0) {
 		endpoint->fFlags |= FLAG_DELETE_ON_CLOSE;
 		return;
 	}
 
-	endpoint->fFlags &= ~FLAG_CLOSED;
+	endpoint->fFlags &= ~FLAG_CLOSE_REFERENCE;
 	locker.Unlock();
 
 	gSocketModule->release_socket(endpoint->socket);
