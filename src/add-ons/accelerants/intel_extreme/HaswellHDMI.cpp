@@ -193,6 +193,57 @@ hsw_ddi_buf_ctl(uint32 preservedBits, bool enable)
 }
 
 
+uint32
+hsw_hpd_enable_bit(uint32 ddi)
+{
+	switch (ddi) {
+		case 1:
+			return 1u << 4;
+		case 2:
+			return 1u << 12;
+		case 3:
+			return 1u << 20;
+		default:
+			return 0;
+	}
+}
+
+
+uint32
+hsw_hpd_live_bit(uint32 ddi)
+{
+	switch (ddi) {
+		case 1:
+			return 1u << 21;
+		case 2:
+			return 1u << 22;
+		case 3:
+			return 1u << 23;
+		default:
+			return 0;
+	}
+}
+
+
+bool
+hsw_hdmi_hpd_connected(const hsw_mmio_ops* ops, uint32 ddi)
+{
+	if (ops == NULL || ops->read32 == NULL || ops->write32 == NULL)
+		return false;
+
+	uint32 enableBit = hsw_hpd_enable_bit(ddi);
+	uint32 liveBit = hsw_hpd_live_bit(ddi);
+	if (enableBit == 0 || liveBit == 0)
+		return false;
+
+	uint32 ctl = ops->read32(ops->ctx, SHOTPLUG_CTL_DDI);
+	if ((ctl & enableBit) == 0) {
+		hsw_write_posted(ops, SHOTPLUG_CTL_DDI,
+			(ctl & ~HSW_SHOTPLUG_STATUS_MASK) | enableBit);
+	}
+	return (ops->read32(ops->ctx, SDEISR) & liveBit) != 0;
+}
+
 status_t
 hsw_select_wrpll(const hsw_mmio_ops* ops, uint32 ddi, uint32* _wrpllIndex)
 {
