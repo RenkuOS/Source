@@ -189,7 +189,9 @@ struct ipv4_protocol : net_protocol {
 	uint8				multicast_time_to_live;
 	bool				multicast_loopback;
 	uint32				flags;
-	struct sockaddr*	multicast_address; // for IP_MULTICAST_IF
+	struct sockaddr_in	multicast_address;
+		// for IP_MULTICAST_IF, INADDR_ANY if not set. Only its address is
+		// changed after creation, so readers do not need a lock.
 
 	IPv4MulticastFilter	multicast_filter;
 };
@@ -1292,7 +1294,7 @@ ipv4_init_protocol(net_socket* socket)
 	protocol->multicast_time_to_live = kDefaultMulticastTTL;
 	protocol->multicast_loopback = kDefaultMulticastLoopback;
 	protocol->flags = 0;
-	protocol->multicast_address = NULL;
+	fill_sockaddr_in(&protocol->multicast_address, INADDR_ANY);
 	return protocol;
 }
 
@@ -1311,7 +1313,6 @@ ipv4_uninit_protocol(net_protocol* _protocol)
 ipv4_protocol::~ipv4_protocol()
 {
 	delete raw;
-	delete multicast_address;
 
 	MulticastGroupsLocker _;
 	multicast_filter.ClearStates();
@@ -1451,17 +1452,7 @@ ipv4_getsockopt(net_protocol* _protocol, int level, int option, void* value,
 				return B_BAD_VALUE;
 			if (!isDgramOrRaw)
 				return B_NOT_SUPPORTED;
-			// setsockopt() frees the address with sMulticastGroupsLock held,
-			// so only copy it under the lock
-			struct in_addr address;
-			address.s_addr = htonl(INADDR_ANY);
-			{
-				MutexLocker _(sMulticastGroupsLock);
-				if (protocol->multicast_address != NULL) {
-					address = ((struct sockaddr_in*)
-						protocol->multicast_address)->sin_addr;
-				}
-			}
+			struct in_addr address = protocol->multicast_address.sin_addr;
 			if (user_memcpy(value, &address, sizeof(struct in_addr)) != B_OK)
 				return B_BAD_ADDRESS;
 			return B_OK;
@@ -1569,39 +1560,28 @@ ipv4_setsockopt(net_protocol* _protocol, int level, int option,
 			if (!isDgramOrRaw)
 				return B_NOT_SUPPORTED;
 
-			struct sockaddr_in* address = new (std::nothrow) sockaddr_in;
-			if (address == NULL)
-				return B_NO_MEMORY;
-
 			struct in_addr sin_addr;
 			if (user_memcpy(&sin_addr, value, sizeof(struct in_addr))
 					!= B_OK) {
-				delete address;
 				return B_BAD_ADDRESS;
 			}
-			fill_sockaddr_in(address, sin_addr.s_addr);
 
-			// Using INADDR_ANY to remove the previous setting.
-			if (address->sin_addr.s_addr == htonl(INADDR_ANY)) {
-				delete address;
-				address = NULL;
-			} else {
-				// The address must belong to an interface. Checked before
-				// locking: the reference must not be released under
-				// sMulticastGroupsLock, see MulticastGroupsLocker.
+			// Using INADDR_ANY to remove the previous setting. Any other
+			// address must belong to an interface.
+			if (sin_addr.s_addr != htonl(INADDR_ANY)) {
+				struct sockaddr_in address;
 				struct net_interface* interface
 					= sDatalinkModule->get_interface_with_address(
-						(sockaddr*)address);
-				if (interface == NULL) {
-					delete address;
+						(sockaddr*)fill_sockaddr_in(&address, sin_addr.s_addr));
+				if (interface == NULL)
 					return EADDRNOTAVAIL;
-				}
+
 				sDatalinkModule->put_interface(interface);
 			}
 
-			MutexLocker _(sMulticastGroupsLock);
-			delete protocol->multicast_address;
-			protocol->multicast_address = (struct sockaddr*)address;
+			// The send path reads the address without a lock, so only the
+			// address itself is changed, never the whole structure.
+			protocol->multicast_address.sin_addr.s_addr = sin_addr.s_addr;
 			return B_OK;
 		}
 		if (option == IP_MULTICAST_TTL) {
@@ -1895,11 +1875,17 @@ ipv4_send_data(net_protocol* _protocol, net_buffer* buffer)
 	}
 
 	// handle IP_MULTICAST_IF
+	struct sockaddr_in multicastAddress;
+	if (protocol != NULL) {
+		fill_sockaddr_in(&multicastAddress,
+			protocol->multicast_address.sin_addr.s_addr);
+	}
 	if (IN_MULTICAST(ntohl(
 			((sockaddr_in*)buffer->destination)->sin_addr.s_addr))
-		&& protocol != NULL && protocol->multicast_address != NULL) {
+		&& protocol != NULL
+		&& multicastAddress.sin_addr.s_addr != htonl(INADDR_ANY)) {
 		net_interface_address* address = sDatalinkModule->get_interface_address(
-			protocol->multicast_address);
+			(sockaddr*)&multicastAddress);
 		if (address == NULL || (address->interface->flags & IFF_UP) == 0) {
 			sDatalinkModule->put_interface_address(address);
 			return EADDRNOTAVAIL;
