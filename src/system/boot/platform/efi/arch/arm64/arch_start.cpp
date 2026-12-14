@@ -186,20 +186,29 @@ arch_start_kernel(addr_t kernelEntry)
 
 	addr_t addr = (addr_t)memoryMap;
 	efi_physical_addr loaderCode = 0LL;
-	dprintf("System provided memory map:\n");
+	// The map can have a hundred entries or more. dprintf() writes to the EFI
+	// serial console, where that takes over a second at 115200 baud, so only
+	// print it when debug output is enabled.
+	const bool printMemoryMap
+		= (platform_boot_options() & BOOT_OPTION_DEBUG_OUTPUT) != 0;
+	if (printMemoryMap)
+		dprintf("System provided memory map:\n");
 	for (size_t i = 0; i < memoryMapSize / descriptorSize; i++) {
 		efi_memory_descriptor *entry
 			= (efi_memory_descriptor *)(addr + i * descriptorSize);
-		dprintf("  phys: 0x%08" PRIx64 "-0x%08" PRIx64
-			", virt: 0x%08" PRIx64 "-0x%08" PRIx64
-			", size = 0x%08" PRIx64 ", type: %s (%#x), attr: %#" PRIx64 "\n",
-			entry->PhysicalStart,
-			entry->PhysicalStart + entry->NumberOfPages * B_PAGE_SIZE,
-			entry->VirtualStart,
-			entry->VirtualStart + entry->NumberOfPages * B_PAGE_SIZE,
-			entry->NumberOfPages * B_PAGE_SIZE,
-			memory_region_type_str(entry->Type), entry->Type,
-			entry->Attribute);
+		if (printMemoryMap) {
+			dprintf("  phys: 0x%08" PRIx64 "-0x%08" PRIx64
+				", virt: 0x%08" PRIx64 "-0x%08" PRIx64
+				", size = 0x%08" PRIx64 ", type: %s (%#x), attr: %#" PRIx64
+				"\n",
+				entry->PhysicalStart,
+				entry->PhysicalStart + entry->NumberOfPages * B_PAGE_SIZE,
+				entry->VirtualStart,
+				entry->VirtualStart + entry->NumberOfPages * B_PAGE_SIZE,
+				entry->NumberOfPages * B_PAGE_SIZE,
+				memory_region_type_str(entry->Type), entry->Type,
+				entry->Attribute);
+		}
 		if (entry->Type == EfiLoaderCode)
 			loaderCode = entry->PhysicalStart;
 	}
