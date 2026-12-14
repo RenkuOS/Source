@@ -2058,6 +2058,18 @@ do_round_trip_time(int argc, char** argv)
 
 
 static void
+do_sleep(int argc, char** argv)
+{
+	if (argc != 2 || !isdigit(argv[1][0])) {
+		puts("usage: sleep <milliseconds>");
+		return;
+	}
+
+	snooze(1000LL * strtoul(argv[1], NULL, 0));
+}
+
+
+static void
 do_dprintf(int argc, char** argv)
 {
 	if (argc > 1)
@@ -2073,6 +2085,7 @@ static cmd_entry sBuiltinCommands[] = {
 	{"connect", do_connect, "Connects the client"},
 	{"send", do_send, "Sends data from the client to the server"},
 	{"send_loop", do_send_loop, "Sends data in a loop"},
+	{"sleep", do_sleep, "Waits for asynchronous traffic"},
 	{"close", do_close, "Performs an active or simultaneous close"},
 	{"dprintf", do_dprintf, "Toggles debug output"},
 	{"drop", do_drop, "Lets you drop packets during transfer"},
