@@ -59,6 +59,14 @@ dprintf_args(const char *format, va_list args)
 
 	syslog_write(buffer, length);
 	serial_puts(buffer, length);
+
+	// Machines without a serial port (laptops) have no other way to show where
+	// the loader stops. Only while the firmware console is still there, that
+	// is until boot services are exited.
+	if ((platform_boot_options() & BOOT_OPTION_DEBUG_OUTPUT) != 0
+		&& (platform_boot_options() & BOOT_OPTION_MENU) == 0
+		&& !sPostCleanup && stderr != NULL)
+		fprintf(stderr, "%s", buffer);
 }
 
 
