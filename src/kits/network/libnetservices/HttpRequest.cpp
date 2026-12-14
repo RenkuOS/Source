@@ -909,7 +909,12 @@ BHttpRequest::_ParseStatus()
 	statusLine.CopyInto(statusCodeStr, 9, 3);
 	_SetResultStatusCode(atoi(statusCodeStr.String()));
 
-	statusLine.CopyInto(_ResultStatusText(), 13, statusLine.Length() - 13);
+	// The reason phrase is optional (RFC 9112 section 4): "HTTP/1.1 200"
+	// has none.
+	if (statusLine.Length() > 13)
+		statusLine.CopyInto(_ResultStatusText(), 13, statusLine.Length() - 13);
+	else
+		_ResultStatusText().Truncate(0);
 
 	_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Status line received: Code %d (%s)",
 		atoi(statusCodeStr.String()), _ResultStatusText().String());
