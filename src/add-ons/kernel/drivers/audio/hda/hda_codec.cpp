@@ -549,20 +549,22 @@ hda_widget_get_amplifier_capabilities(hda_audio_group* audioGroup,
 				return status;
 
 			widget->capabilities.input_amplifier = response;
-			// CS4208 reports a 0 dB offset of 0 on input pins 0x18/0x1b/0x1c
-			// while 0 dB is actually at step 2 (steps 0/1 are -20/-10 dB).
-			if (audioGroup->codec->vendor_id == CIRRUSLOGIC_VENDORID
-				&& audioGroup->codec->product_id == 0x4208
-				&& (widget->node_id == 0x18 || widget->node_id == 0x1b
-					|| widget->node_id == 0x1c)
-				&& AMP_CAP_NUM_STEPS(response) >= 2) {
-				widget->capabilities.input_amplifier
-					= (response & ~AMP_CAP_OFFSET_MASK) | 2;
-			}
 		} else {
 			// adopt capabilities from the audio function group
 			widget->capabilities.input_amplifier
 				= audioGroup->widget.capabilities.input_amplifier;
+		}
+
+		// CS4208 reports a 0 dB offset of 0 on input pins 0x18/0x1b/0x1c
+		// while 0 dB is actually at step 2 (steps 0/1 are -20/-10 dB).
+		if (audioGroup->codec->vendor_id == CIRRUSLOGIC_VENDORID
+			&& audioGroup->codec->product_id == 0x4208
+			&& (widget->node_id == 0x18 || widget->node_id == 0x1b
+				|| widget->node_id == 0x1c)
+			&& AMP_CAP_NUM_STEPS(widget->capabilities.input_amplifier) >= 2) {
+			widget->capabilities.input_amplifier
+				= (widget->capabilities.input_amplifier & ~AMP_CAP_OFFSET_MASK)
+					| 2;
 		}
 	}
 
@@ -1547,12 +1549,17 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 				}
 				TRACE("UNMUTE/SET INPUT GAIN widget %" B_PRIu32 " "
 					"(gain %" B_PRIu32 ")\n", widget.node_id, gain);
-				// Input pin complexes have no upstream connection list
-				// entries; their input amplifier lives at index 0.
-				uint32 inputCount = widget.num_inputs > 0
-					? widget.num_inputs : 1;
+				// On CS4208, input pin complexes have no upstream connection
+				// list entries and keep their input amplifier at index 0.
+				// Scope this to CS4208 so other codecs retain their default
+				// pin amplifier gain.
+				bool isCS4208InputPin = widget.num_inputs == 0
+					&& widget.type == WT_PIN_COMPLEX
+					&& audioGroup->codec->vendor_id == CIRRUSLOGIC_VENDORID
+					&& audioGroup->codec->product_id == 0x4208;
+				uint32 inputCount = isCS4208InputPin ? 1 : widget.num_inputs;
 				for (uint32 i = 0; i < inputCount; i++) {
-					bool unmute = widget.num_inputs == 0
+					bool unmute = isCS4208InputPin
 						|| widget.active_input == (int32)i;
 					corb_t verb = MAKE_VERB(audioGroup->codec->addr,
 						widget.node_id,
