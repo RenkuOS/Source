@@ -37,7 +37,17 @@ struct iframe {
 
 	// fpu
 	struct aarch64_fpu_state fpu;
+	uint64 fpu_mode;
 };
+
+
+// iframe::fpu_mode
+#define IFRAME_FPU_MODE_FULL	0
+	// fpu holds the complete state
+#define IFRAME_FPU_MODE_SYSCALL	1
+	// svc from EL0 with FPCR == 0: fpu holds only d8-d15 (the low halves of
+	// the q8-q15 slots) and FPSR. The other vector registers are zeroed on
+	// return to userland; FPCR stays 0.
 
 
 struct iframe_stack {

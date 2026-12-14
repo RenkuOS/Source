@@ -42,6 +42,11 @@ dummy()
 	DEFINE_OFFSET_MACRO(IFRAME, iframe, far);
 	DEFINE_OFFSET_MACRO(IFRAME, iframe, tpidr);
 	DEFINE_OFFSET_MACRO(IFRAME, iframe, fpu);
+	DEFINE_OFFSET_MACRO(IFRAME, iframe, fpu_mode);
+	DEFINE_MACRO(FPU_MODE_SYSCALL, IFRAME_FPU_MODE_SYSCALL);
+
+	DEFINE_OFFSET_MACRO(FPU, aarch64_fpu_state, fpsr);
+	DEFINE_OFFSET_MACRO(FPU, aarch64_fpu_state, fpcr);
 
 	DEFINE_OFFSET_MACRO(CPU_ENT, cpu_ent, fault_handler);
 	DEFINE_OFFSET_MACRO(CPU_ENT, cpu_ent, fault_handler_stack_pointer);
@@ -51,3 +56,7 @@ dummy()
 // fp must be located at x[29] so that we can load/store
 // x[28] and fp with a single LDP/STP instruction.
 STATIC_ASSERT(offsetof(iframe, fp) == offsetof(iframe, x) + 29 * 8);
+
+// The exception code stores xzr and tests with cbz for a full frame, and
+// memset() frames must be full ones.
+STATIC_ASSERT(IFRAME_FPU_MODE_FULL == 0);
