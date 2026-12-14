@@ -445,6 +445,13 @@ Inode::InitCheck(bool checkNode) const
 			FATAL(("inode at block %" B_PRIdOFF " corrupt!\n", BlockNumber()));
 			RETURN_ERROR(B_BAD_DATA);
 		}
+
+		// see bfs_get_vnode()
+		if (Node().inode_num != fVolume->ToBlockRun(BlockNumber())) {
+			FATAL(("inode at block %" B_PRIdOFF " has another block_run!\n",
+				BlockNumber()));
+			RETURN_ERROR(B_BAD_DATA);
+		}
 	}
 
 	if (IsContainer()) {
