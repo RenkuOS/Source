@@ -102,6 +102,7 @@ usb_hid_device_added(usb_device device, void **cookie)
 	}
 
 	bool devicesFound = false;
+	bool hasAppleTouchpad = false;
 	int32 parentCookie = atomic_add(&sParentCookie, 1);
 	for (size_t i = 0; i < config->interface_count; i++) {
 		const usb_interface_info *interface = config->interface[i].active;
@@ -136,12 +137,23 @@ usb_hid_device_added(usb_device device, void **cookie)
 			break;
 		}
 
+		if (hasAppleTouchpad && interfaceClass == USB_INTERFACE_CLASS_HID
+			&& interface->descr->interface_subclass
+				== USB_INTERFACE_SUBCLASS_HID_BOOT
+			&& interface->descr->interface_protocol == 2) {
+			// Skip the redundant boot-mouse interface when the Apple
+			// Wellspring multitouch interface is active on this device.
+			continue;
+		}
+
 		if (quirkyIndex >= 0 || interfaceClass == USB_INTERFACE_CLASS_HID) {
 			mutex_lock(&sDriverLock);
 			HIDDevice *hidDevice
 				= new(std::nothrow) HIDDevice(device, config, i, quirkyIndex);
 
 			if (hidDevice != NULL && hidDevice->InitCheck() == B_OK) {
+				if (hidDevice->HasAppleTouchpad())
+					hasAppleTouchpad = true;
 				hidDevice->SetParentCookie(parentCookie);
 
 				for (uint32 i = 0;; i++) {
