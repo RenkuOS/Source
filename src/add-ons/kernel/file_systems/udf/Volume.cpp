@@ -42,7 +42,8 @@ Volume::~Volume()
 
 /*! \brief Attempts to mount the given device.
 
-	\param lenght The length of the device in number of blocks
+	\param offset The byte offset of the volume within the device.
+	\param length The length of the volume in bytes.
 */
 status_t
 Volume::Mount(const char *deviceName, off_t offset, off_t length,
@@ -93,7 +94,8 @@ Volume::Mount(const char *deviceName, off_t offset, off_t length,
 	// Set up the block cache
 	if (!status) {
 		TRACE(("Volume::Mount: partition recognized\n"));
-		fBlockCache = block_cache_create(device, length, blockSize, IsReadOnly());
+		fBlockCache = block_cache_create(device, (offset + length) >> blockShift,
+			blockSize, IsReadOnly());
 	} else {
 		TRACE_ERROR(("Volume::Mount: failed to recognize partition\n"));
 		return status;
@@ -106,12 +108,12 @@ Volume::Mount(const char *deviceName, off_t offset, off_t length,
 
 	// Set up the partitions
 	// Set up physical and sparable partitions first
-	offset = 0;
+	off_t mapOffset = 0;
 	for (uint8 i = 0; i < logicalVolumeDescriptor.partition_map_count()
 	     && !status; i++)
 	{
 		uint8 *maps = logicalVolumeDescriptor.partition_maps();
-		partition_map_header *header = (partition_map_header *)(maps + offset);
+		partition_map_header *header = (partition_map_header *)(maps + mapOffset);
 		TRACE(("Volume::Mount: partition map %d (type %d):\n", i,
 			header->type()));
 		if (header->type() == 1) {
@@ -213,7 +215,7 @@ Volume::Mount(const char *deviceName, off_t offset, off_t length,
 			TRACE_ERROR(("Invalid partition type %d found!\n", header->type()));
 			status = B_ERROR;
 		}			    
-		offset += header->length();
+		mapOffset += header->length();
 	}
 
 	// Do some checking as to what sorts of partitions we've actually found.
@@ -345,6 +347,8 @@ Volume::MapBlock(long_address address, off_t *mappedBlock)
 		error = partition ? B_OK : B_BAD_ADDRESS;
 		if (!error) 
 			error = partition->MapBlock(address.block(), *mappedBlock);
+		if (!error)
+			*mappedBlock += fOffset >> fBlockShift;
 	}
 	RETURN(error);
 }

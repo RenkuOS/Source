@@ -32,6 +32,7 @@
 
 #include <map>
 #include <stdio.h>
+#include <syslog.h>
 #include <vector>
 
 #include <Alert.h>
@@ -108,6 +109,8 @@ private:
 									AddOnInfo& info);
 			void				_InstantiateAutostartFlavors(AddOnInfo& info);
 			void				_DestroyInstantiatedFlavors(AddOnInfo& info);
+			void				_DestroyNode(media_node& node);
+			void				_ReleaseWithdrawnFlavors(AddOnInfo& info);
 
 			void				_ScanAddOnFlavors(BMediaAddOn* addOn);
 
@@ -417,12 +420,18 @@ MediaAddonServer::MessageReceived(BMessage* message)
 					break;
 			}
 
+			// Release the nodes of flavors that are gone first, so the
+			// media server finds the new ones among the live nodes.
+			size_t beforeRelease = info.active_flavors.size();
+			_ReleaseWithdrawnFlavors(info);
+			bool released = info.active_flavors.size() < beforeRelease;
+
 			size_t activeCount = info.active_flavors.size();
 			_InstantiatePhysicalInputsAndOutputs(info);
 			bool instantiated = info.active_flavors.size() > activeCount;
 			_PutAddonIfPossible(info);
 
-			if (instantiated) {
+			if (instantiated || released) {
 				server_rescan_defaults_command cmd;
 				SendToServer(SERVER_RESCAN_DEFAULTS, &cmd, sizeof(cmd));
 			}
@@ -548,7 +557,14 @@ MediaAddonServer::_ScanAddOnFlavors(BMediaAddOn* addon)
 	TRACE("%" B_PRId32 " old flavors, %" B_PRId32 " new flavors\n",
 		oldFlavorCount, newFlavorCount);
 
-	// during the first update (i == 0), the server removes old dormant_flavor_infos
+	// The first flavor registered tells the server to drop the add-on's old
+	// dormant_flavor_infos: the first one actually registered, not index 0.
+	// An add-on can refuse an index -- hmulti_audio keeps the slot of a
+	// departed device and refuses it -- and with index 0 refused the purge was
+	// never sent: every flavor ever seen stayed listed, so Media preferences
+	// offered an Edirol FA-101 that no longer existed beside the one that did,
+	// and the saved default kept matching the old one (2026-11-05).
+	bool purged = false;
 	for (int i = 0; i < newFlavorCount; i++) {
 		const flavor_info* flavorInfo;
 		TRACE("flavor %d:\n", i);
@@ -580,7 +596,7 @@ MediaAddonServer::_ScanAddOnFlavors(BMediaAddOn* addon)
 		// The server should remove previously registered "dormant_flavor_info"s
 		// during the first update, but after  the first iteration, we don't
 		// want the server to anymore remove old dormant_flavor_infos
-		message->purge_id = i == 0 ? addonID : 0;
+		message->purge_id = purged ? 0 : addonID;
 
 		message->type = dormantFlavorInfo.TypeCode();
 		message->flattened_size = flattenedSize;
@@ -591,7 +607,8 @@ MediaAddonServer::_ScanAddOnFlavors(BMediaAddOn* addon)
 		if (status != B_OK) {
 			ERROR("MediaAddonServer::_ScanAddOnFlavors: couldn't register "
 				"dormant node: %s\n", strerror(status));
-		}
+		} else
+			purged = true;
 
 		free(message);
 	}
@@ -689,22 +706,33 @@ MediaAddonServer::_DestroyInstantiatedFlavors(AddOnInfo& info)
 		"\n", info.id);
 
 	NodeVector::iterator iterator = info.active_flavors.begin();
-	for (; iterator != info.active_flavors.end(); iterator++) {
-		media_node& node = *iterator;
+	for (; iterator != info.active_flavors.end(); iterator++)
+		_DestroyNode(*iterator);
 
+	info.active_flavors.clear();
+}
+
+
+/*!	The teardown _DestroyInstantiatedFlavors() did for each node, for one
+	node: stop it, disconnect it, release every reference to it.
+*/
+void
+MediaAddonServer::_DestroyNode(media_node& node)
+{
+	{
 		printf("node %" B_PRId32 "\n", node.node);
 
 		if ((node.kind & B_TIME_SOURCE) != 0
 			&& (fMediaRoster->StopTimeSource(node, 0, true) != B_OK)) {
 			printf("MediaAddonServer::_DestroyInstantiatedFlavors couldn't stop "
 				"timesource\n");
-			continue;
+			return;
 		}
 
 		if (fMediaRoster->StopNode(node, 0, true) != B_OK) {
 			printf("MediaAddonServer::_DestroyInstantiatedFlavors couldn't stop "
 				"node\n");
-			continue;
+			return;
 		}
 
 		if ((node.kind & B_BUFFER_CONSUMER) != 0) {
@@ -714,7 +742,7 @@ MediaAddonServer::_DestroyInstantiatedFlavors(AddOnInfo& info)
 					!= B_OK) {
 				printf("MediaAddonServer::_DestroyInstantiatedFlavors couldn't "
 					"get connected inputs\n");
-				continue;
+				return;
 			}
 
 			for (int32 i = 0; i < count; i++) {
@@ -742,7 +770,7 @@ MediaAddonServer::_DestroyInstantiatedFlavors(AddOnInfo& info)
 					&count) != B_OK) {
 				printf("MediaAddonServer::_DestroyInstantiatedFlavors couldn't "
 					"get connected outputs\n");
-				continue;
+				return;
 			}
 
 			for (int32 i = 0; i < count; i++) {
@@ -771,8 +799,51 @@ MediaAddonServer::_DestroyInstantiatedFlavors(AddOnInfo& info)
 		// wait a bit to let the node clean up
 		snooze(50000);
 	}
+}
 
-	info.active_flavors.clear();
+
+/*!	Releases the nodes of \a info whose flavor the add-on no longer offers,
+	and forgets the ones already gone.
+
+	A physical node was released only when its add-on went away. multi_audio
+	withdraws a flavor whose device left for good -- the FA-101 republished
+	under a new name at every channel count change, a USB card whose entry was
+	removed -- and makes a new node when it comes back, so every such change
+	left a node behind with its threads, its device and its handle on the
+	driver: twelve FA-101 nodes after a morning of knob changes (Haiku R1/beta6,
+	2026-11-06), past the ten physical nodes the media server looked at then.
+*/
+void
+MediaAddonServer::_ReleaseWithdrawnFlavors(AddOnInfo& info)
+{
+	NodeVector::iterator iterator = info.active_flavors.begin();
+	while (iterator != info.active_flavors.end()) {
+		dormant_node_info dormantInfo;
+		if (fMediaRoster->GetDormantNodeFor(*iterator, &dormantInfo) != B_OK) {
+			// released by whoever else held it
+			iterator = info.active_flavors.erase(iterator);
+			continue;
+		}
+
+		bool offered = false;
+		int32 count = info.addon->CountFlavors();
+		for (int32 i = 0; i < count && !offered; i++) {
+			const flavor_info* flavorInfo;
+			offered = info.addon->GetFlavorAt(i, &flavorInfo) == B_OK
+				&& flavorInfo->internal_id == dormantInfo.flavor_id;
+		}
+		if (offered) {
+			iterator++;
+			continue;
+		}
+
+		syslog(LOG_NOTICE, "media_addon_server: releasing node %" B_PRId32
+			" (\"%s\"): its add-on no longer offers flavor %" B_PRId32 "\n",
+			iterator->node, dormantInfo.name, dormantInfo.flavor_id);
+		media_node node = *iterator;
+		iterator = info.active_flavors.erase(iterator);
+		_DestroyNode(node);
+	}
 }
 
 

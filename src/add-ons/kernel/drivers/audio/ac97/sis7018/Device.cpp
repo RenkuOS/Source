@@ -12,6 +12,8 @@
 
 #include <string.h>
 
+#include <kernel.h>
+
 #include "Settings.h"
 #include "Registers.h"
 
@@ -230,90 +232,107 @@ Device::Write(const uint8 *buffer, size_t *numBytes)
 }
 
 
+// The arguments are copied in and out by ../../generic/multi.c: the
+// functions below get kernel copies, except for the rows of the buffer list
+// and the buffer exchange info, which are the caller's.
+
+static status_t
+get_description(Device* device, multi_description* description)
+{
+	return device->MultiGetDescription(description);
+}
+
+
+static status_t
+get_enabled_channels(Device* device, multi_channel_enable* enable)
+{
+	return device->MultiGetEnabledChannels(enable);
+}
+
+
+static status_t
+get_global_format(Device* device, multi_format_info* format)
+{
+	return device->MultiGetGlobalFormat(format);
+}
+
+
+static status_t
+set_global_format(Device* device, multi_format_info* format)
+{
+	return device->MultiSetGlobalFormat(format);
+}
+
+
+static status_t
+list_mix_channels(Device* device, multi_mix_channel_info* info)
+{
+	return B_ERROR;
+}
+
+
+static status_t
+list_mix_controls(Device* device, multi_mix_control_info* info)
+{
+	return device->MultiListMixControls(info);
+}
+
+
+static status_t
+list_mix_connections(Device* device, multi_mix_connection_info* info)
+{
+	return B_ERROR;
+}
+
+
+static status_t
+get_mix(Device* device, multi_mix_value_info* info)
+{
+	return device->MultiGetMix(info);
+}
+
+
+static status_t
+set_mix(Device* device, multi_mix_value_info* info)
+{
+	return device->MultiSetMix(info);
+}
+
+
+static status_t
+get_buffers(Device* device, multi_buffer_list* list)
+{
+	return device->MultiGetBuffers(list);
+}
+
+
+static status_t
+buffer_exchange(Device* device, multi_buffer_info* info)
+{
+	return device->MultiBufferExchange(info);
+}
+
+
+static status_t
+buffer_force_stop(Device* device)
+{
+	return B_ERROR;
+}
+
+
+#define cookie_type Device
+#include "../../generic/multi.c"
+
+
 status_t
 Device::Control(uint32 op, void *buffer, size_t length)
 {
-	switch (op) {
-		case B_MULTI_GET_DESCRIPTION:
-			return _MultiGetDescription((multi_description*)buffer);
-
-		case B_MULTI_GET_EVENT_INFO:
-			TRACE(("B_MULTI_GET_EVENT_INFO\n"));
-			return B_ERROR;
-
-		case B_MULTI_SET_EVENT_INFO:
-			TRACE(("B_MULTI_SET_EVENT_INFO\n"));
-			return B_ERROR;
-
-		case B_MULTI_GET_EVENT:
-			TRACE(("B_MULTI_GET_EVENT\n"));
-			return B_ERROR;
-
-		case B_MULTI_GET_ENABLED_CHANNELS:
-			return _MultiGetEnabledChannels((multi_channel_enable*)buffer);
-
-		case B_MULTI_SET_ENABLED_CHANNELS:
-			return _MultiSetEnabledChannels((multi_channel_enable*)buffer);
-
-		case B_MULTI_GET_GLOBAL_FORMAT:
-			return _MultiGetGlobalFormat((multi_format_info*)buffer);
-
-		case B_MULTI_SET_GLOBAL_FORMAT:
-			return _MultiSetGlobalFormat((multi_format_info*)buffer);
-
-		case B_MULTI_GET_CHANNEL_FORMATS:
-			TRACE(("B_MULTI_GET_CHANNEL_FORMATS\n"));
-			return B_ERROR;
-
-		case B_MULTI_SET_CHANNEL_FORMATS:
-			TRACE(("B_MULTI_SET_CHANNEL_FORMATS\n"));
-			return B_ERROR;
-
-		case B_MULTI_GET_MIX:
-			return _MultiGetMix((multi_mix_value_info *)buffer);
-
-		case B_MULTI_SET_MIX:
-			return _MultiSetMix((multi_mix_value_info *)buffer);
-
-		case B_MULTI_LIST_MIX_CHANNELS:
-			TRACE(("B_MULTI_LIST_MIX_CHANNELS\n"));
-			return B_ERROR;
-
-		case B_MULTI_LIST_MIX_CONTROLS:
-			return _MultiListMixControls((multi_mix_control_info*)buffer);
-
-		case B_MULTI_LIST_MIX_CONNECTIONS:
-			TRACE(("B_MULTI_LIST_MIX_CONNECTIONS\n"));
-			return B_ERROR;
-
-		case B_MULTI_GET_BUFFERS:
-			return _MultiGetBuffers((multi_buffer_list*)buffer);
-
-		case B_MULTI_SET_BUFFERS:
-			TRACE(("B_MULTI_SET_BUFFERS\n"));
-			return B_ERROR;
-
-		case B_MULTI_SET_START_TIME:
-			TRACE(("B_MULTI_SET_START_TIME\n"));
-			return B_ERROR;
-
-		case B_MULTI_BUFFER_EXCHANGE:
-			return _MultiBufferExchange((multi_buffer_info*)buffer);
-
-		case B_MULTI_BUFFER_FORCE_STOP:
-			TRACE(("B_MULTI_BUFFER_FORCE_STOP\n"));
-			return B_ERROR;
-
-		default:
-			ERROR("Unhandled IOCTL catched: %#010x\n", op);
-	}
-
-	return B_DEV_INVALID_IOCTL;
+	return multi_audio_control_generic(this, op, buffer, length);
 }
 
 
 status_t
-Device::_MultiGetDescription(multi_description *multiDescription)
+Device::MultiGetDescription(multi_description *multiDescription)
 {
 	multi_channel_info channel_descriptions[] = {
 		{ 0, B_MULTI_OUTPUT_CHANNEL, B_CHANNEL_LEFT | B_CHANNEL_STEREO_BUS,	 0 },
@@ -330,10 +349,7 @@ Device::_MultiGetDescription(multi_description *multiDescription)
 										B_CHANNEL_MINI_JACK_STEREO },
 	};
 
-	multi_description Description;
-	if (user_memcpy(&Description,
-			multiDescription, sizeof(multi_description)) != B_OK)
-		return B_BAD_ADDRESS;
+	multi_description& Description = *multiDescription;
 
 	Description.interface_version = B_CURRENT_INTERFACE_VERSION;
 	Description.interface_minimum = B_CURRENT_INTERFACE_VERSION;
@@ -367,15 +383,10 @@ Device::_MultiGetDescription(multi_description *multiDescription)
 
 	Description.control_panel[0] = '\0';
 
-	if (user_memcpy(multiDescription,
-			&Description, sizeof(multi_description)) != B_OK)
-		return B_BAD_ADDRESS;
-
 	if (Description.request_channel_count
 			>= (int)(B_COUNT_OF(channel_descriptions))) {
-		if (user_memcpy(multiDescription->channels,
-					&channel_descriptions, sizeof(channel_descriptions)) != B_OK)
-			return B_BAD_ADDRESS;
+		memcpy(Description.channels, &channel_descriptions,
+			sizeof(channel_descriptions));
 	}
 
 	return B_OK;
@@ -383,7 +394,7 @@ Device::_MultiGetDescription(multi_description *multiDescription)
 
 
 status_t
-Device::_MultiGetEnabledChannels(multi_channel_enable *Enable)
+Device::MultiGetEnabledChannels(multi_channel_enable *Enable)
 {
 	B_SET_CHANNEL(Enable->enable_bits, 0, true);
 	B_SET_CHANNEL(Enable->enable_bits, 1, true);
@@ -395,18 +406,7 @@ Device::_MultiGetEnabledChannels(multi_channel_enable *Enable)
 
 
 status_t
-Device::_MultiSetEnabledChannels(multi_channel_enable *Enable)
-{
-	TRACE("0:%s\n", B_TEST_CHANNEL(Enable->enable_bits, 0) ? "en" : "dis");
-	TRACE("1:%s\n", B_TEST_CHANNEL(Enable->enable_bits, 1) ? "en" : "dis");
-	TRACE("2:%s\n", B_TEST_CHANNEL(Enable->enable_bits, 2) ? "en" : "dis");
-	TRACE("3:%s\n", B_TEST_CHANNEL(Enable->enable_bits, 3) ? "en" : "dis");
-	return B_OK;
-}
-
-
-status_t
-Device::_MultiGetGlobalFormat(multi_format_info *Format)
+Device::MultiGetGlobalFormat(multi_format_info *Format)
 {
 	fPlaybackStream.GetFormat(Format);
 	fRecordStream.GetFormat(Format);
@@ -416,7 +416,7 @@ Device::_MultiGetGlobalFormat(multi_format_info *Format)
 
 
 status_t
-Device::_MultiSetGlobalFormat(multi_format_info *Format)
+Device::MultiSetGlobalFormat(multi_format_info *Format)
 {
 	status_t status = fPlaybackStream.SetFormat(Format->output, 
 							fMixer.OutputFormats(), fMixer.OutputRates());
@@ -429,42 +429,64 @@ Device::_MultiSetGlobalFormat(multi_format_info *Format)
 
 
 status_t
-Device::_MultiListMixControls(multi_mix_control_info* Info)
+Device::MultiListMixControls(multi_mix_control_info* Info)
 {
 	return fMixer.ListMixControls(Info);
 }
 
 
 status_t
-Device::_MultiGetMix(multi_mix_value_info *Info)
+Device::MultiGetMix(multi_mix_value_info *Info)
 {
 	return fMixer.GetMix(Info);
 }
 
 
 status_t
-Device::_MultiSetMix(multi_mix_value_info *Info)
+Device::MultiSetMix(multi_mix_value_info *Info)
 {
 	return fMixer.SetMix(Info);
 }
 
 
 status_t
-Device::_MultiGetBuffers(multi_buffer_list* List)
+Device::MultiGetBuffers(multi_buffer_list* List)
 {
+	// The streams fill two buffers of two channels each; the rows they go
+	// to are the caller's.
+	buffer_desc playback[2][2];
+	buffer_desc record[2][2];
+	buffer_desc* playbackRows[2] = { playback[0], playback[1] };
+	buffer_desc* recordRows[2] = { record[0], record[1] };
+
 	fPlaybackStream.GetBuffers(List->flags, List->return_playback_buffers,
 			List->return_playback_channels,	List->return_playback_buffer_size,
-													List->playback_buffers);
+													playbackRows);
 
 	fRecordStream.GetBuffers(List->flags, List->return_record_buffers,
 			List->return_record_channels, List->return_record_buffer_size,
-													List->record_buffers);
+													recordRows);
+
+	for (int32 i = 0; i < 2; i++) {
+		if (i < List->request_playback_buffers
+			&& (!IS_USER_ADDRESS(List->playback_buffers[i])
+				|| user_memcpy(List->playback_buffers[i], playback[i],
+					sizeof(playback[i])) != B_OK)) {
+			return B_BAD_ADDRESS;
+		}
+		if (i < List->request_record_buffers
+			&& (!IS_USER_ADDRESS(List->record_buffers[i])
+				|| user_memcpy(List->record_buffers[i], record[i],
+					sizeof(record[i])) != B_OK)) {
+			return B_BAD_ADDRESS;
+		}
+	}
 	return B_OK;
 }
 
 
 status_t
-Device::_MultiBufferExchange(multi_buffer_info* bufferInfo)
+Device::MultiBufferExchange(multi_buffer_info* bufferInfo)
 {
 	multi_buffer_info BufferInfo;
 	if (user_memcpy(&BufferInfo, bufferInfo, sizeof(multi_buffer_info)) != B_OK) {

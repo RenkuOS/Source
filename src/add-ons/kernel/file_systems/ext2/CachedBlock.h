@@ -99,6 +99,12 @@ CachedBlock::SetTo(off_t block)
 {
 	Unset();
 	fBlockNumber = block;
+
+	// Block numbers often come straight from the disk; the block cache
+	// panics on numbers outside of the volume.
+	if (block < 0 || (fsblock_t)block >= fVolume->NumBlocks())
+		return NULL;
+
 	return fBlock = (uint8 *)block_cache_get(fVolume->BlockCache(), block);
 }
 
@@ -121,6 +127,9 @@ CachedBlock::_SetToWritableEtc(int32 transaction, off_t block, bool empty)
 {
 	Unset();
 	fBlockNumber = block;
+
+	if (block < 0 || (fsblock_t)block >= fVolume->NumBlocks())
+		return NULL;
 
 	if (empty) {
 		fBlock = (uint8*)block_cache_get_empty(fVolume->BlockCache(),

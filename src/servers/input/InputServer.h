@@ -107,11 +107,15 @@ class _BMethodAddOn_ {
 		BInputServerMethod* fMethod;
 		char* fName;
 		BLocker fIconLock;
-			// for the two icons: a method may set them from any thread
+			// for the two icons and the menu: a method may set them from
+			// any thread
 		uchar fIcon[16*16*1];
 		uint8* fVectorIcon;
 		size_t fVectorIconSize;
 		const BMenu* fMenu;
+		BMessage fMenuArchive;
+			// fMenu as it was archived in SetMenu(); the menu belongs to
+			// the method, so other threads only use this copy
 		BMessenger fMessenger;
 		int32 fCookie;
 };
@@ -155,6 +159,7 @@ class InputServer : public BApplication {
 		status_t EnqueueMethodMessage(BMessage* message);
 		status_t SetNextMethod(bool direction);
 		void SetActiveMethod(BInputServerMethod* method);
+		void MethodRemoved(BInputServerMethod* method);
 		const BMessenger* MethodReplicant();
 		void SetMethodReplicant(const BMessenger *replicant);
 		bool EventLoopRunning();
@@ -184,7 +189,7 @@ class InputServer : public BApplication {
 
 		static KeymapMethod gKeymapMethod;
 
-		BRect& ScreenFrame() { return fFrame; }
+		BRect ScreenFrame();
 
 	private:
 		typedef BApplication _inherited;
@@ -241,6 +246,10 @@ class InputServer : public BApplication {
 		::AddOnManager*	fAddOnManager;
 
 		BScreen			fScreen;
+		BLocker			fFrameLock;
+			// guards fFrame, fRotation and fMousePos, which the looper
+			// and the event thread both use; no other lock is taken while
+			// it is held
 		BRect			fFrame;
 		int32			fRotation;
 			// of the screen, in degrees clockwise

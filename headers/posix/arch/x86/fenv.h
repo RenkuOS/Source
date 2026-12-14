@@ -115,7 +115,7 @@ static __inline int
 feclearexcept(int __excepts)
 {
 	fenv_t __env;
-	short __mxcsr;
+	uint32_t __mxcsr;
 
 	if (__excepts == FE_ALL_EXCEPT) {
 		__fnclex();

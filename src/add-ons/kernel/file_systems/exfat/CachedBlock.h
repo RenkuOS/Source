@@ -90,6 +90,11 @@ CachedBlock::SetTo(off_t block)
 {
 	Unset();
 	fBlockNumber = block;
+
+	// the block cache panics on block numbers outside of the volume
+	if (block < 0 || (uint64)block >= fVolume->SuperBlock().NumBlocks())
+		return NULL;
+
 	return fBlock = (uint8 *)block_cache_get(fVolume->BlockCache(), block);
 }
 

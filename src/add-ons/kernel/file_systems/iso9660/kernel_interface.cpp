@@ -297,6 +297,14 @@ fs_walk(fs_volume* _volume, fs_vnode* _base, const char* file, ino_t* _vnodeID)
 			&& totalRead + blockBytesRead < dataLength
 			&& blockData[0] != 0
 			&& !done) {
+			if (blockBytesRead + *(uint8*)blockData
+					> volume->logicalBlkSize[FS_DATA_FORMAT]) {
+				// the record crosses the end of the block
+				result = B_BAD_DATA;
+				done = true;
+				break;
+			}
+
 			initResult = InitNode(volume, &node, blockData, &bytesRead);
 			TRACE(("fs_walk - InitNode returned %s, filename %s, %u bytes "
 				"read\n", strerror(initResult), node.name, (unsigned)bytesRead));
@@ -361,7 +369,7 @@ fs_read_vnode(fs_volume* _volume, ino_t vnodeID, fs_vnode* _node,
 	TRACE(("fs_read_vnode - block = %u, pos = %u, raw = %Lu node %p\n",
 		(unsigned)block, (unsigned) pos, vnodeID, newNode));
 
-	if (pos > volume->logicalBlkSize[FS_DATA_FORMAT]) {
+	if (pos >= volume->logicalBlkSize[FS_DATA_FORMAT]) {
 		free(newNode);
 		return B_BAD_VALUE;
 	}
@@ -370,6 +378,13 @@ fs_read_vnode(fs_volume* _volume, ino_t vnodeID, fs_vnode* _node,
 	if (data == NULL) {
 		free(newNode);
 		return B_IO_ERROR;
+	}
+
+	if (pos + *(uint8*)(data + pos) > volume->logicalBlkSize[FS_DATA_FORMAT]) {
+		// the record crosses the end of the block
+		block_cache_put(volume->fBlockCache, block);
+		free(newNode);
+		return B_BAD_DATA;
 	}
 
 	status_t result = InitNode(volume, newNode, data + pos, NULL);

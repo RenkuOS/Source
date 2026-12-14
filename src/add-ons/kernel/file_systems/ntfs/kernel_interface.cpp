@@ -93,14 +93,21 @@ fs_scan_partition(int fd, partition_data* partition, void* _cookie)
 	identify_cookie *cookie = (identify_cookie*)_cookie;
 	partition->status = B_PARTITION_VALID;
 	partition->flags |= B_PARTITION_FILE_SYSTEM;
-	partition->content_size = sle64_to_cpu(cookie->boot.number_of_sectors)
-		* le16_to_cpu(cookie->boot.bpb.bytes_per_sector);
-	partition->block_size = le16_to_cpu(cookie->boot.bpb.bytes_per_sector);
+	uint64 sectors = sle64_to_cpu(cookie->boot.number_of_sectors);
+	uint64 bytesPerSector = le16_to_cpu(cookie->boot.bpb.bytes_per_sector);
+	if (bytesPerSector == 0
+		|| sectors > ((((uint64)1 << 63) - 1) / bytesPerSector))
+		return B_BAD_DATA;
+	partition->content_size = (off_t)(sectors * bytesPerSector);
+	partition->block_size = bytesPerSector;
 
 	// get volume name
 	ntfs_volume* ntVolume;
 	char path[B_PATH_NAME_LENGTH];
-	if (ioctl(fd, B_GET_PATH_FOR_DEVICE, path) != 0) {
+	status_t pathStatus = ioctl(fd, B_GET_PATH_FOR_DEVICE, path);
+	if (pathStatus < B_OK)
+		return pathStatus;
+	if (pathStatus > B_OK) {
 		ntVolume = utils_mount_volume(path, NTFS_MNT_RDONLY | NTFS_MNT_RECOVER);
 		if (ntVolume == NULL)
 			return errno ? errno : B_ERROR;
@@ -137,7 +144,8 @@ fs_initialize(int fd, partition_id partitionID, const char* name,
 	update_disk_device_job_progress(job, 0);
 
 	char path[B_PATH_NAME_LENGTH];
-	if (ioctl(fd, B_GET_PATH_FOR_DEVICE, path) == 0)
+	status_t pathStatus = ioctl(fd, B_GET_PATH_FOR_DEVICE, path);
+	if (pathStatus <= B_OK)
 		return B_BAD_VALUE;
 
 	status_t result = mkntfs_main(path, name);
@@ -160,10 +168,11 @@ fs_mount(fs_volume* _volume, const char* device, uint32 flags,
 	CALLED();
 
 	volume* volume = new struct volume;
+	ObjectDeleter<struct volume> volumeDeleter(volume);
 	vnode* root = new vnode;
+	ObjectDeleter<vnode> rootDeleter(root);
 	if (volume == NULL || root == NULL)
 		return B_NO_MEMORY;
-	ObjectDeleter<struct volume> volumeDeleter(volume);
 
 	volume->fs_info_flags = B_FS_IS_PERSISTENT;
 
@@ -197,22 +206,29 @@ fs_mount(fs_volume* _volume, const char* device, uint32 flags,
 	dev_t deviceID;
 	ino_t nodeID;
 	status_t status = vfs_get_mount_point(_volume->id, &deviceID, &nodeID);
-	char* mountpoint;
+	char* mountpoint = NULL;
 	if (status == B_OK) {
 		mountpoint = (char*)malloc(PATH_MAX);
-		status = vfs_entry_ref_to_path(deviceID, nodeID, NULL, true,
-			mountpoint, PATH_MAX);
-		if (status == B_OK) {
-			char* reallocated = (char*)realloc(mountpoint, strlen(mountpoint) + 1);
-			if (reallocated != NULL)
-				mountpoint = reallocated;
-		} else {
-			free(mountpoint);
-			mountpoint = NULL;
+		if (mountpoint != NULL) {
+			status = vfs_entry_ref_to_path(deviceID, nodeID, NULL, true,
+				mountpoint, PATH_MAX);
+			if (status == B_OK) {
+				char* reallocated = (char*)realloc(mountpoint,
+					strlen(mountpoint) + 1);
+				if (reallocated != NULL)
+					mountpoint = reallocated;
+			} else {
+				free(mountpoint);
+				mountpoint = NULL;
+			}
 		}
 	}
-	if (status != B_OK)
+	if (mountpoint == NULL)
 		mountpoint = strdup("");
+	if (mountpoint == NULL) {
+		ntfs_umount(volume->ntfs, true);
+		return B_NO_MEMORY;
+	}
 
 	// TODO: uid/gid mapping and real permissions
 
@@ -243,6 +259,7 @@ fs_mount(fs_volume* _volume, const char* device, uint32 flags,
 		return status;
 	}
 
+	rootDeleter.Detach();
 	volumeDeleter.Detach();
 
 	_volume->private_volume = volume;

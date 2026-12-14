@@ -27,6 +27,13 @@ CAPEDecompress::CAPEDecompress(int * pErrorCode, CAPEInfo * pAPEInfo, int nStart
     GetInfo(APE_INFO_WAVEFORMATEX, (int) &m_wfeInput);
     m_nBlockAlign = GetInfo(APE_INFO_BLOCK_ALIGN);
 
+    // these are used as divisors below
+    if (m_nBlockAlign <= 0 || GetInfo(APE_INFO_BLOCKS_PER_FRAME) <= 0)
+    {
+        *pErrorCode = ERROR_INVALID_INPUT_FILE;
+        return;
+    }
+
     // initialize other stuff
     m_bDecompressorInitialized = FALSE;
     m_nCurrentFrame = 0;

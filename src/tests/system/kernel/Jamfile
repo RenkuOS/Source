@@ -5,6 +5,7 @@ UsePrivateHeaders shared ;
 
 SimpleTest advisory_locking_test : advisory_locking_test.cpp ;
 
+SimpleTest exec_coherency_test : exec_coherency_test.cpp ;
 SimpleTest profiler_detach_test : profiler_detach_test.cpp ;
 SimpleTest scheduler_cpu_count_test : scheduler_cpu_count_test.cpp ;
 SimpleTest thread_affinity_other : thread_affinity_other.cpp ;
@@ -12,6 +13,8 @@ SimpleTest thread_affinity_other : thread_affinity_other.cpp ;
 if $(TARGET_ARCH) = arm64 {
 	SimpleTest arm64_debugger_test : arm64_debugger_test.cpp ;
 }
+
+SimpleTest pipe_fd_table_full_test : pipe_fd_table_full_test.cpp ;
 
 SimpleTest fibo_load_image : fibo_load_image.cpp ;
 SimpleTest fibo_fork : fibo_fork.cpp ;
@@ -21,10 +24,14 @@ SimpleTest exec_from_thread_test : exec_from_thread_test.cpp ;
 
 SimpleTest fifo_poll_test : fifo_poll_test.cpp ;
 
+SimpleTest cpu_timer_disarmed_test : cpu_timer_disarmed_test.c ;
+
 SimpleTest fork_thread_exit_test : fork_thread_exit_test.cpp ;
 
 SimpleTest signal_fpu_test : signal_fpu_test.cpp ;
 SimpleTest signal_suspend_resume_test : signal_suspend_resume_test.cpp ;
+
+SimpleTest mlock_race_test : mlock_race_test.c ;
 
 if $(TARGET_ARCH) = x86_64 {
 	UsePrivateSystemHeaders ;
@@ -56,6 +63,10 @@ SimpleTest node_monitor_test :
 	node_monitor_test.cpp
 	: be
 ;
+
+SimpleTest mlock_split_race_test : mlock_split_race_test.c ;
+
+SimpleTest mlock_truncate_race_test : mlock_truncate_race_test.c ;
 
 SimpleTest path_resolution_test : path_resolution_test.cpp ;
 

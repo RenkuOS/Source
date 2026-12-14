@@ -58,6 +58,10 @@ public:
 
 			status_t			GetConfigurationFor(BMessage* message);
 
+			// The device was plugged in while the system ran: once
+			// registered, the node asks to play the system's sound.
+			void				SetPluggedIn() { fPluggedIn = true; }
+
 	// BMediaNode methods
 	virtual	BMediaAddOn*		AddOn(int32* internalID) const;
 	virtual	status_t			HandleMessage(int32 message, const void* data,
@@ -247,6 +251,10 @@ private:
 			void				_LeaveDeviceGone(bigtime_t goneSince);
 			void				_DiscardQueuedInputs();
 			void				_ReportDevicePresence(bool present);
+	static	int32				_PresenceThreadEntry(void* data);
+			int32				_PresenceThread();
+			void				_StartPresenceWatch();
+			void				_StopPresenceWatch();
 
 			void	 			_AllocateBuffers(node_output& channel);
 			int32				_RecordBufferCount();
@@ -353,6 +361,13 @@ private:
 
 			int32				fQuitThread;
 			thread_id			fThread;
+			// Set while the device is unplugged (between the reports of
+			// _ReportDevicePresence()); the output thread or, while that is
+			// stopped, the presence thread watches for it to come back.
+			int32				fDeviceGone;
+			bool				fPluggedIn;
+			int32				fQuitPresence;
+			thread_id			fPresenceThread;
 			MultiAudioDevice*	fDevice;
 			BParameterWeb*		fWeb;
 			// The output and input rates and the driver's default buffer

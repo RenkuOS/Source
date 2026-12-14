@@ -8,26 +8,43 @@
 #include "VideoConsumer.h"
 
 #include <fcntl.h>
+#include <time.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+#include <new>
+
+#include <DataIO.h>
 
 #include <Application.h>
 #include <BitmapStream.h>
 #include <Buffer.h>
 #include <BufferGroup.h>
 #include <Catalog.h>
+#include <Directory.h>
+#include <FindDirectory.h>
 #include <Locale.h>
 #include <MediaRoster.h>
 #include <NodeInfo.h>
+#include <Path.h>
 #include <scheduler.h>
+#include <String.h>
 #include <StringView.h>
 #include <TimeSource.h>
+#include <TranslatorFormats.h>
 #include <View.h>
 
 #include "FileUploadClient.h"
 #include "FtpClient.h"
 #include "SftpClient.h"
+#include "WebStreamServer.h"
+
+
+// the time between the pictures of the web stream: 5 per second
+static const bigtime_t kStreamInterval = 200000;
+// the upload client of the web stream, kWebStreamClient in CodyCam.h
+static const int32 kWebStreamUploadClient = 3;
 
 
 #undef B_TRANSLATION_CONTEXT
@@ -65,12 +82,22 @@ VideoConsumer::VideoConsumer(const char* name, BView* view,
 	fView(view),
 	fOurBuffers(false),
 	fBuffers(NULL),
+	fFtpBitmap(NULL),
+	fStreamServer(NULL),
+	fStreamBitmap(NULL),
+	fStreamScaled(NULL),
+	fStreamThread(-1),
+	fStreamEncoding(false),
+	fLastStreamFrame(0),
 	fTimeToFtp(false),
+	fCaptureRequested(false),
+	fCaptureIsManual(false),
 	fFtpComplete(true),
 	fRate(1000000),
 	fImageFormat(0),
 	fTranslator(0),
 	fUploadClient(0),
+	fPhotoWidth(0),
 	fPassiveFtp(true)
 {
 	FUNCTION("VideoConsumer::VideoConsumer\n");
@@ -100,14 +127,9 @@ VideoConsumer::~VideoConsumer()
 
 	Quit();
 
-	if (fWindow) {
-		puts(B_TRANSLATE("Locking the window"));
-		if (fWindow->Lock()) {
-			puts(B_TRANSLATE("Closing the window"));
-			fWindow->Close();
-			fWindow = NULL;
-		}
-	}
+	// The window is not ours to close: CodyCam sets up a new consumer for
+	// the same window when the camera or the video size changes.
+	fWindow = NULL;
 
 	// clean up ftp thread
 	// wait up to 30 seconds if ftp is in progress
@@ -120,7 +142,22 @@ VideoConsumer::~VideoConsumer()
 	if (count == 30)
 		kill_thread(fFtpThread);
 
+	_WaitForStreamFrame();
+	delete fStreamBitmap;
+	delete fStreamScaled;
+	fStreamScaled = NULL;
+
 	DeleteBuffers();
+}
+
+
+/*!	The web stream server the pictures go to while somebody watches, or
+	NULL. It must stay valid for as long as this consumer exists.
+*/
+void
+VideoConsumer::SetStreamServer(WebStreamServer* server)
+{
+	fStreamServer = server;
 }
 
 /********************************
@@ -224,11 +261,14 @@ VideoConsumer::HandleMessage(int32 message, const void* data, size_t size)
 			fTranslator = info->translator;
 			fPassiveFtp = info->passiveFtp;
 			fUploadClient = info->uploadClient;
+			fPhotoWidth = info->photoWidth;
 			strcpy(fFileNameText, info->fileNameText);
 			strcpy(fServerText, info->serverText);
 			strcpy(fLoginText, info->loginText);
 			strcpy(fPasswordText, info->passwordText);
 			strcpy(fDirectoryText, info->directoryText);
+			strlcpy(fLocalDirectoryText, info->localDirectoryText,
+				sizeof(fLocalDirectoryText));
 			// remove old user events
 			EventQueue()->FlushEvents(TimeSource()->Now(),
 				BTimedEventQueue::B_ALWAYS, true,
@@ -240,6 +280,12 @@ VideoConsumer::HandleMessage(int32 message, const void* data, size_t size)
 					BTimedEventQueue::B_USER_EVENT);
 				EventQueue()->AddEvent(event);
 			}
+			break;
+
+		case CAPTURE_NOW:
+			// taken by the next frame, unless a picture is still being saved
+			fCaptureRequested = true;
+			fTimeToFtp = true;
 			break;
 	}
 
@@ -347,6 +393,12 @@ VideoConsumer::CreateBuffers(const media_format& withFormat)
 	fFtpBitmap = new BBitmap(BRect(0, 0, xSize - 1, ySize - 1), B_RGB32, false,
 		false);
 
+	_WaitForStreamFrame();
+	delete fStreamBitmap;
+	delete fStreamScaled;
+	fStreamScaled = NULL;
+	fStreamBitmap = new BBitmap(BRect(0, 0, xSize - 1, ySize - 1), B_RGB32);
+
 	FUNCTION("VideoConsumer::CreateBuffers - EXIT\n");
 	return status;
 }
@@ -412,6 +464,12 @@ VideoConsumer::Disconnected(const media_source& producer,
 		// disconnect the connection
 		fIn.source = media_source::null;
 		delete fFtpBitmap;
+		fFtpBitmap = NULL;
+		_WaitForStreamFrame();
+		delete fStreamBitmap;
+		fStreamBitmap = NULL;
+		delete fStreamScaled;
+		fStreamScaled = NULL;
 		fConnectionActive = false;
 	}
 
@@ -575,16 +633,47 @@ VideoConsumer::HandleEvent(const media_timed_event* event, bigtime_t lateness,
 					index = 0;
 				}
 
+				// the web stream keeps no pictures
+				if (fUploadClient == kWebStreamUploadClient)
+					fTimeToFtp = false;
+
 				if (fFtpComplete && fTimeToFtp) {
 					PROGRESS("VidConsumer::HandleEvent - "
 							 "SPAWNING FTP THREAD\n");
 					fTimeToFtp = false;
+					fCaptureIsManual = fCaptureRequested;
+					fCaptureRequested = false;
 					fFtpComplete = false;
 					memcpy(fFtpBitmap->Bits(), buffer->Data(),
 						fFtpBitmap->BitsLength());
 					fFtpThread = spawn_thread(FtpRun, "Video Window Ftp",
 						B_NORMAL_PRIORITY, this);
 					resume_thread(fFtpThread);
+				}
+
+				// the web stream gets a picture at most every
+				// kStreamInterval, and only while somebody watches
+				if (fStreamServer != NULL && fStreamBitmap != NULL
+					&& fStreamBitmap->IsValid() && !fStreamEncoding
+					&& system_time() - fLastStreamFrame >= kStreamInterval
+					&& fStreamServer->CountClients() > 0) {
+					fLastStreamFrame = system_time();
+					memcpy(fStreamBitmap->Bits(), buffer->Data(),
+						min_c((size_t)fStreamBitmap->BitsLength(),
+							buffer->SizeUsed()));
+					// the previous encoder has ended: join it, or each
+					// picture would leave a death entry behind
+					if (fStreamThread >= 0) {
+						status_t status;
+						wait_for_thread(fStreamThread, &status);
+					}
+					fStreamEncoding = true;
+					fStreamThread = spawn_thread(_StreamRun,
+						"CodyCam web stream encoder", B_NORMAL_PRIORITY, this);
+					if (fStreamThread < 0)
+						fStreamEncoding = false;
+					else
+						resume_thread(fStreamThread);
 				}
 
 				if ((RunMode() == B_OFFLINE)
@@ -642,18 +731,229 @@ VideoConsumer::FtpRun(void* data)
 }
 
 
+/*!	The folder for the pictures: \a text with "~" for the home folder, or
+	~/Pictures/CodyCam if it is empty. It is created if it is missing.
+*/
+static status_t
+picture_folder(const char* text, BPath& folder)
+{
+	BPath home;
+	if (find_directory(B_USER_DIRECTORY, &home) != B_OK)
+		home.SetTo("/boot/home");
+
+	BString path(text);
+	path.Trim();
+	if (path.IsEmpty())
+		path.SetToFormat("%s/Pictures/CodyCam", home.Path());
+	else if (path == "~" || path.StartsWith("~/"))
+		path.Replace("~", home.Path(), 1);
+	else if (!path.StartsWith("/"))
+		path.Prepend("/").Prepend(home.Path());
+
+	status_t status = folder.SetTo(path.String());
+	if (status != B_OK)
+		return status;
+	status = create_directory(folder.Path(), 0755);
+	return status == B_FILE_EXISTS ? B_OK : status;
+}
+
+
+/*!	A picture taken on request gets the date and time in its name, so that
+	it does not replace the one before: "codycam.jpg" becomes
+	"codycam-2026-12-05-153012.jpg". The timed pictures keep the name as
+	it is, for a web page that shows the latest one.
+*/
+static BString
+picture_name(const char* fileName, bool manual)
+{
+	BString name(fileName);
+	if (name.IsEmpty())
+		name = "codycam.jpg";
+	if (!manual)
+		return name;
+
+	BString extension;
+	int32 dot = name.FindLast('.');
+	if (dot > 0) {
+		name.CopyInto(extension, dot, name.Length() - dot);
+		name.Truncate(dot);
+	}
+
+	time_t now = time(NULL);
+	struct tm local;
+	char stamp[32];
+	strftime(stamp, sizeof(stamp), "-%Y-%m-%d-%H%M%S", localtime_r(&now, &local));
+	name << stamp << extension;
+	return name;
+}
+
+
+/*!	The size of \a source scaled down to \a width pixels, keeping its aspect
+	ratio. False when it is not wider than that or \a width is 0.
+*/
+static bool
+scaled_frame(const BBitmap* source, int32 width, BRect& frame)
+{
+	BRect bounds = source->Bounds();
+	int32 sourceWidth = bounds.IntegerWidth() + 1;
+	if (width <= 0 || width >= sourceWidth)
+		return false;
+
+	int32 height = (int32)((int64)(bounds.IntegerHeight() + 1) * width
+		/ sourceWidth);
+	if (height < 1)
+		height = 1;
+
+	frame.Set(0, 0, width - 1, height - 1);
+	return true;
+}
+
+
+/*!	A bitmap of \a frame's size, with a view to draw scaled pictures into it.
+*/
+static BBitmap*
+scaler_bitmap(BRect frame)
+{
+	BBitmap* bitmap = new(std::nothrow) BBitmap(frame, B_RGB32, true);
+	if (bitmap == NULL || bitmap->InitCheck() != B_OK) {
+		delete bitmap;
+		return NULL;
+	}
+
+	BView* view = new(std::nothrow) BView(frame, "scaler", B_FOLLOW_NONE,
+		B_WILL_DRAW);
+	if (view == NULL) {
+		delete bitmap;
+		return NULL;
+	}
+	bitmap->AddChild(view);
+	return bitmap;
+}
+
+
+/*!	Draws \a source scaled to the size of \a target, which came from
+	scaler_bitmap().
+*/
+static bool
+draw_scaled(const BBitmap* source, BBitmap* target)
+{
+	if (!target->Lock())
+		return false;
+	BView* view = target->ChildAt(0);
+	view->DrawBitmap(source, source->Bounds(), target->Bounds(),
+		B_FILTER_BITMAP_BILINEAR);
+	view->Sync();
+	target->Unlock();
+	return true;
+}
+
+
+/*!	A copy of \a source scaled down to \a width pixels, keeping its aspect
+	ratio, or NULL when it is not wider than that or \a width is 0.
+*/
+static BBitmap*
+scaled_picture(const BBitmap* source, int32 width)
+{
+	BRect frame;
+	if (!scaled_frame(source, width, frame))
+		return NULL;
+
+	BBitmap* bitmap = scaler_bitmap(frame);
+	if (bitmap != NULL && !draw_scaled(source, bitmap)) {
+		delete bitmap;
+		bitmap = NULL;
+	}
+	return bitmap;
+}
+
+
+status_t
+VideoConsumer::_StreamRun(void* data)
+{
+	((VideoConsumer*)data)->_EncodeStreamFrame();
+	return B_OK;
+}
+
+
+void
+VideoConsumer::_EncodeStreamFrame()
+{
+	// At the size of the pictures, which also makes encoding faster. The
+	// scaled bitmap and the output buffer are kept from one picture to the
+	// next: allocating them for each one left the heap settling about
+	// 10 MB higher than it needs to be.
+	BBitmap* bitmap = fStreamBitmap;
+	BRect frame;
+	if (scaled_frame(fStreamBitmap, fPhotoWidth, frame)) {
+		if (fStreamScaled == NULL || fStreamScaled->Bounds() != frame) {
+			delete fStreamScaled;
+			fStreamScaled = scaler_bitmap(frame);
+		}
+		if (fStreamScaled != NULL && draw_scaled(fStreamBitmap, fStreamScaled))
+			bitmap = fStreamScaled;
+	}
+
+	// writing from the start reuses the buffer; Position() then tells how
+	// much of it this picture took
+	fStreamOutput.Seek(0, SEEK_SET);
+	BBitmapStream input(bitmap);
+	status_t status = BTranslatorRoster::Default()->Translate(&input, NULL,
+		NULL, &fStreamOutput, B_JPEG_FORMAT);
+	input.DetachBitmap(&bitmap);
+
+	if (status == B_OK) {
+		fStreamServer->SetFrame(fStreamOutput.Buffer(),
+			fStreamOutput.Position());
+	}
+	fStreamEncoding = false;
+}
+
+
+/*!	Waits for the picture being encoded for the web stream, if any, so that
+	its bitmap can go.
+*/
+void
+VideoConsumer::_WaitForStreamFrame()
+{
+	if (fStreamThread < 0)
+		return;
+	status_t status;
+	wait_for_thread(fStreamThread, &status);
+	fStreamThread = -1;
+	fStreamEncoding = false;
+}
+
+
 void
 VideoConsumer::FtpThread()
 {
-	char fullPath[B_PATH_NAME_LENGTH];
 	FUNCTION("VideoConsumer::FtpThread\n");
-	if (fUploadClient == 2) {
-		// 64 + 64 = 128 max
-		snprintf(fullPath, B_PATH_NAME_LENGTH, "%s/%s", fDirectoryText,
-			fFileNameText);
-		LocalSave(fullPath, fFtpBitmap);
-	} else if (LocalSave(fFileNameText, fFtpBitmap) == B_OK)
-		FtpSave(fFileNameText);
+
+	BString name = picture_name(fFileNameText, fCaptureIsManual);
+	BPath folder;
+	BPath path;
+	if (picture_folder(fLocalDirectoryText, folder) != B_OK
+		|| path.SetTo(folder.Path(), name.String()) != B_OK) {
+		BString status;
+		status.SetToFormat(B_TRANSLATE("Cannot create the folder %s"),
+			fLocalDirectoryText);
+		UpdateFtpStatus(status.String());
+		fFtpComplete = true;
+		return;
+	}
+
+	BBitmap* scaled = scaled_picture(fFtpBitmap, fPhotoWidth);
+	status_t saved = LocalSave(path.Path(),
+		scaled != NULL ? scaled : fFtpBitmap);
+	delete scaled;
+	if (saved == B_OK) {
+		if (fUploadClient == 2) {
+			BString status;
+			status.SetToFormat(B_TRANSLATE("Saved %s"), path.Path());
+			UpdateFtpStatus(status.String());
+		} else
+			FtpSave(path.Path(), name.String());
+	}
 
 #if 0
 	// save a small version, too
@@ -688,42 +988,36 @@ VideoConsumer::UpdateFtpStatus(const char* status)
 
 
 status_t
-VideoConsumer::LocalSave(char* filename, BBitmap* bitmap)
+VideoConsumer::LocalSave(const char* filename, BBitmap* bitmap)
 {
-	BFile* output;
-
 	UpdateFtpStatus(B_TRANSLATE("Capturing Image" B_UTF8_ELLIPSIS));
 
 	/* save a local copy of the image in the requested format */
-	output = new BFile();
-	if (output->SetTo(filename, B_READ_WRITE | B_CREATE_FILE | B_ERASE_FILE)
-		== B_NO_ERROR) {
-		BBitmapStream input(bitmap);
-		status_t err = BTranslatorRoster::Default()->Translate(&input, NULL,
-			NULL, output, fImageFormat);
-		if (err == B_OK) {
-			err = SetFileType(output, fTranslator, fImageFormat);
-			if (err != B_OK)
-				UpdateFtpStatus(
-					B_TRANSLATE("Error setting type of output file"));
-		}
-		else
-			UpdateFtpStatus(B_TRANSLATE("Error writing output file"));
-
-		input.DetachBitmap(&bitmap);
-		output->Unset();
-		delete output;
-
-		return B_OK;
+	BFile output;
+	if (output.SetTo(filename, B_READ_WRITE | B_CREATE_FILE | B_ERASE_FILE)
+			!= B_OK) {
+		UpdateFtpStatus(B_TRANSLATE("Error creating output file"));
+		return B_ERROR;
 	}
 
-	UpdateFtpStatus(B_TRANSLATE("Error creating output file"));
-	return B_ERROR;
+	BBitmapStream input(bitmap);
+	status_t err = BTranslatorRoster::Default()->Translate(&input, NULL,
+		NULL, &output, fImageFormat);
+	input.DetachBitmap(&bitmap);
+	if (err != B_OK) {
+		UpdateFtpStatus(B_TRANSLATE("Error writing output file"));
+		return err;
+	}
+
+	// the picture is there even without its type
+	if (SetFileType(&output, fTranslator, fImageFormat) != B_OK)
+		UpdateFtpStatus(B_TRANSLATE("Error setting type of output file"));
+	return B_OK;
 }
 
 
 status_t
-VideoConsumer::FtpSave(char* filename)
+VideoConsumer::FtpSave(const char* localPath, const char* remoteName)
 {
 	FileUploadClient* ftp;
 
@@ -755,7 +1049,7 @@ VideoConsumer::FtpSave(char* filename)
 			// cd to the desired directory
 			UpdateFtpStatus(B_TRANSLATE("Upload" B_UTF8_ELLIPSIS));
 
-			if (ftp->PutFile((string)filename, (string)"temp")) {
+			if (ftp->PutFile((string)localPath, (string)"temp")) {
 				// send the file to the server
 
 				ftp->Chmod((string)"temp", (string)"644");
@@ -763,7 +1057,7 @@ VideoConsumer::FtpSave(char* filename)
 
 				UpdateFtpStatus(B_TRANSLATE("Renaming" B_UTF8_ELLIPSIS));
 
-				if (ftp->MoveFile((string)"temp", (string)filename)) {
+				if (ftp->MoveFile((string)"temp", (string)remoteName)) {
 					// change to the desired name
 					uint32 time = real_time_clock();
 					char s[80];

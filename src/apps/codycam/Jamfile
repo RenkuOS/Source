@@ -10,7 +10,9 @@ Application CodyCam :
 	SftpClient.cpp
 	Settings.cpp
 	VideoConsumer.cpp
+	WebStreamServer.cpp
 	: be localestub media shared translation $(TARGET_NETAPI_LIB)
+		$(TARGET_NETWORK_LIBS)
 		[ TargetLibstdc++ ]
 	: CodyCam.rdef
 ;

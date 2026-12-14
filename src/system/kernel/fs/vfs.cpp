@@ -3831,13 +3831,14 @@ restart:
 	if (volume->sub_volume != NULL || publishSpecialSubNode) {
 		locker.Unlock();
 
-		fs_volume* subVolume = volume;
-		if (volume->sub_volume != NULL) {
-			while (status == B_OK && subVolume->sub_volume != NULL) {
-				subVolume = subVolume->sub_volume;
-				status = subVolume->ops->create_sub_vnode(subVolume, vnodeID,
-					vnode);
-			}
+		// the deepest layer whose sub vnode has been created
+		fs_volume* lastCreated = volume;
+		while (status == B_OK && lastCreated->sub_volume != NULL) {
+			fs_volume* subVolume = lastCreated->sub_volume;
+			status = subVolume->ops->create_sub_vnode(subVolume, vnodeID,
+				vnode);
+			if (status == B_OK)
+				lastCreated = subVolume;
 		}
 
 		if (status == B_OK && publishSpecialSubNode)
@@ -3845,9 +3846,9 @@ restart:
 
 		if (status != B_OK) {
 			// error -- clean up the created sub vnodes
-			while (subVolume->super_volume != volume) {
-				subVolume = subVolume->super_volume;
-				subVolume->ops->delete_sub_vnode(subVolume, vnode);
+			while (lastCreated != volume) {
+				lastCreated->ops->delete_sub_vnode(lastCreated, vnode);
+				lastCreated = lastCreated->super_volume;
 			}
 		}
 
@@ -6460,7 +6461,7 @@ common_fcntl(int fd, int op, size_t argument, bool kernel)
 		case F_DUPFD_CLOFORK:
 		{
 			WriteLocker contextLocker(context->lock);
-			status = new_fd_etc(context, descriptor.Get(), (int)argument);
+			status = dup_fd_etc(context, descriptor.Get(), (int)argument);
 			if (status >= 0) {
 				if (op == F_DUPFD_CLOEXEC)
 					fd_set_close_on_exec(context, status, true);
@@ -6761,10 +6762,6 @@ common_unlink(int fd, char* path, bool kernel)
 		status = FS_CALL(vnode.Get(), unlink, filename);
 	else
 		status = B_READ_ONLY_DEVICE;
-
-	// If nobody else is using this vnode, we don't want this removal
-	// to go through the vnode undertaker, so release it directly.
-	dec_vnode_ref_count(vnode.Detach(), true, false);
 
 	return status;
 }
@@ -10314,6 +10311,10 @@ _user_change_root(const char* userPath)
 	status_t status = path_to_vnode(path, true, vnode, NULL, false);
 	if (status != B_OK)
 		return status;
+
+	// the new root must be a directory
+	if (!S_ISDIR(vnode->Type()))
+		return B_NOT_A_DIRECTORY;
 
 	// set the new root
 	struct io_context* context = get_current_io_context(false);

@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include <Autolock.h>
+
 #include <vesa/vesa_info.h>
 
 #include "drawing_support.h"
@@ -86,6 +87,7 @@ HWInterface::HWInterface()
 	fVGADevice(-1),
 	fRotation(0),
 	fListeners(20),
+	fListenerLock("hw interface listener lock"),
 	fScreenObserverLock("screen observer lock"),
 	fScreenObserverCount(0),
 	fCursorGeneration(0)
@@ -627,6 +629,7 @@ HWInterface::ShowFloatingOverlays()
 bool
 HWInterface::AddListener(HWInterfaceListener* listener)
 {
+	BAutolock _(fListenerLock);
 	if (listener && !fListeners.HasItem(listener))
 		return fListeners.AddItem(listener);
 	return false;
@@ -636,6 +639,7 @@ HWInterface::AddListener(HWInterfaceListener* listener)
 void
 HWInterface::RemoveListener(HWInterfaceListener* listener)
 {
+	BAutolock _(fListenerLock);
 	fListeners.RemoveItem(listener);
 }
 
@@ -1281,7 +1285,11 @@ HWInterface::_NotifyFrameBufferChanged()
 {
 	_WholeScreenChanged();
 
-	BList listeners(fListeners);
+	BList listeners;
+	{
+		BAutolock _(fListenerLock);
+		listeners = fListeners;
+	}
 	int32 count = listeners.CountItems();
 	for (int32 i = 0; i < count; i++) {
 		HWInterfaceListener* listener
@@ -1294,7 +1302,11 @@ HWInterface::_NotifyFrameBufferChanged()
 void
 HWInterface::_NotifyScreenChanged()
 {
-	BList listeners(fListeners);
+	BList listeners;
+	{
+		BAutolock _(fListenerLock);
+		listeners = fListeners;
+	}
 	int32 count = listeners.CountItems();
 	for (int32 i = 0; i < count; i++) {
 		HWInterfaceListener* listener

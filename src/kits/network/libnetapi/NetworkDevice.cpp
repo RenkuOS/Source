@@ -37,6 +37,10 @@ extern "C" {
 namespace {
 
 
+// How long Scan(true, ...) waits for the driver to finish a scan.
+static const bigtime_t kScanTimeout = 30000000;
+
+
 struct ie_data {
 	uint8	type;
 	uint8	length;
@@ -122,6 +126,42 @@ do_request<ieee80211req>(ieee80211req& request, const char* name, int option)
 		return errno;
 
 	return B_OK;
+}
+
+
+//! Copy an SSID, which is not NUL-terminated, into a name buffer.
+static void
+copy_ssid(char* name, size_t size, const void* ssid, size_t length)
+{
+	if (length > size - 1)
+		length = size - 1;
+	memcpy(name, ssid, length);
+	name[length] = '\0';
+}
+
+
+static bool
+is_valid_scan_result(const ieee80211req_scan_result& result, int32 bytesLeft)
+{
+	if (result.isr_len < sizeof(result) || result.isr_len > bytesLeft
+		|| result.isr_ie_off < sizeof(result) || result.isr_ie_off > result.isr_len)
+		return false;
+
+	uint32 variableLength = result.isr_len - result.isr_ie_off;
+	uint32 contentsLength = result.isr_ssid_len + result.isr_meshid_len
+		+ result.isr_ie_len;
+	return contentsLength <= variableLength;
+}
+
+
+static bool
+is_valid_station_info(const ieee80211req_sta_info& info, int32 bytesLeft)
+{
+	if (info.isi_len < sizeof(info) || info.isi_len > bytesLeft
+		|| info.isi_ie_off < sizeof(info) || info.isi_ie_off > info.isi_len)
+		return false;
+
+	return info.isi_ie_len <= info.isi_len - info.isi_ie_off;
 }
 
 
@@ -297,11 +337,14 @@ parse_ie(wireless_network& network, uint8* _ie, int32 ieLength)
 	bool hadWPA = false;
 
 	while (ieLength > 1) {
+		if (ie->length > ieLength - 2)
+			return;
+
 		TRACE("ie type %u\n", ie->type);
 		switch (ie->type) {
 			case IEEE80211_ELEMID_SSID:
-				strlcpy(network.name, (char*)ie->data,
-					min_c(ie->length + 1, (int)sizeof(network.name)));
+				copy_ssid(network.name, sizeof(network.name), ie->data,
+					ie->length);
 				break;
 			case IEEE80211_ELEMID_RSN:
 				parse_ie_rsn(network, ie);
@@ -355,14 +398,17 @@ parse_ie(wireless_network& network, struct ieee80211req_scan_result& result)
 
 
 static bool
-get_ssid_from_ie(char* name, uint8* _ie, int32 ieLength)
+get_ssid_from_ie(char* name, size_t size, uint8* _ie, int32 ieLength)
 {
 	struct ie_data* ie = (ie_data*)_ie;
 
 	while (ieLength > 1) {
+		if (ie->length > ieLength - 2)
+			return false;
+
 		switch (ie->type) {
 			case IEEE80211_ELEMID_SSID:
-				strlcpy(name, (char*)ie->data, min_c(ie->length + 1, 32));
+				copy_ssid(name, size, ie->data, ie->length);
 				return true;
 		}
 
@@ -374,9 +420,9 @@ get_ssid_from_ie(char* name, uint8* _ie, int32 ieLength)
 
 
 static bool
-get_ssid_from_ie(char* name, struct ieee80211req_sta_info& info)
+get_ssid_from_ie(char* name, size_t size, struct ieee80211req_sta_info& info)
 {
-	return get_ssid_from_ie(name, (uint8*)&info + info.isi_ie_off,
+	return get_ssid_from_ie(name, size, (uint8*)&info + info.isi_ie_off,
 		info.isi_ie_len);
 }
 
@@ -390,7 +436,7 @@ fill_wireless_network(wireless_network& network,
 		IEEE80211_ADDR_LEN);
 	network.signal_strength = info.isi_rssi;
 	network.noise_level = info.isi_noise;
-	network.flags |= (info.isi_capinfo & IEEE80211_CAPINFO_PRIVACY) != 0
+	network.flags = (info.isi_capinfo & IEEE80211_CAPINFO_PRIVACY) != 0
 		? B_NETWORK_IS_ENCRYPTED : 0;
 
 	network.authentication_mode = 0;
@@ -441,19 +487,23 @@ get_scan_results(const char* device, wireless_network*& networks, uint32& count)
 		length);
 	if (status != B_OK)
 		return status;
+	if (length < 0 || length > (int32)kBufferSize)
+		return B_BAD_DATA;
 
 	BObjectList<wireless_network> networksList(true);
 
 	int32 bytesLeft = length;
 	uint8* entry = buffer;
 
-	while (bytesLeft > (int32)sizeof(struct ieee80211req_scan_result)) {
+	while (bytesLeft >= (int32)sizeof(struct ieee80211req_scan_result)) {
 		ieee80211req_scan_result* result
 			= (ieee80211req_scan_result*)entry;
+		if (!is_valid_scan_result(*result, bytesLeft))
+			return B_BAD_DATA;
 
 		char networkName[32];
-		strlcpy(networkName, (char*)(result + 1),
-			min_c((int)sizeof(networkName), result->isr_ssid_len + 1));
+		copy_ssid(networkName, sizeof(networkName),
+			(uint8*)result + result->isr_ie_off, result->isr_ssid_len);
 
 		wireless_network* network = new wireless_network;
 		fill_wireless_network(*network, networkName, *result);
@@ -496,18 +546,22 @@ get_scan_result(const char* device, wireless_network& network, uint32 index,
 		length);
 	if (status != B_OK)
 		return status;
+	if (length < 0 || length > (int32)kBufferSize)
+		return B_BAD_DATA;
 
 	int32 bytesLeft = length;
 	uint8* entry = buffer;
 	uint32 count = 0;
 
-	while (bytesLeft > (int32)sizeof(struct ieee80211req_scan_result)) {
+	while (bytesLeft >= (int32)sizeof(struct ieee80211req_scan_result)) {
 		ieee80211req_scan_result* result
 			= (ieee80211req_scan_result*)entry;
+		if (!is_valid_scan_result(*result, bytesLeft))
+			return B_BAD_DATA;
 
 		char networkName[32];
-		strlcpy(networkName, (char*)(result + 1),
-			min_c((int)sizeof(networkName), result->isr_ssid_len + 1));
+		copy_ssid(networkName, sizeof(networkName),
+			(uint8*)result + result->isr_ie_off, result->isr_ssid_len);
 
 		if (index == count || (address != NULL && !memcmp(
 				address->LinkLevelAddress(), result->isr_bssid,
@@ -548,23 +602,30 @@ get_station(const char* device, wireless_network& network, uint32 index,
 	} else
 		memset(request.is_u.macaddr, 0xff, IEEE80211_ADDR_LEN);
 
+	const int32 kHeaderSize
+		= (int32)__offsetof(struct ieee80211req_sta_req, info);
 	int32 length = kBufferSize;
 	status_t status = get_80211(device, IEEE80211_IOC_STA_INFO, &request,
 		length);
 	if (status != B_OK)
 		return status;
+	if (length < 0 || length > (int32)kBufferSize - kHeaderSize)
+		return B_BAD_DATA;
 
 	int32 bytesLeft = length;
 	uint8* entry = (uint8*)&request.info[0];
 	uint32 count = 0;
 
-	while (bytesLeft > (int32)sizeof(struct ieee80211req_sta_info)) {
+	while (bytesLeft >= (int32)sizeof(struct ieee80211req_sta_info)) {
 		ieee80211req_sta_info* info = (ieee80211req_sta_info*)entry;
+		if (!is_valid_station_info(*info, bytesLeft))
+			return B_BAD_DATA;
 
 		char networkName[32];
-		get_ssid_from_ie(networkName, *info);
+		bool hasName = get_ssid_from_ie(networkName, sizeof(networkName),
+			*info);
 		if (index == count || address != NULL
-			|| (name != NULL && !strcmp(networkName, name))) {
+			|| (name != NULL && hasName && !strcmp(networkName, name))) {
 			fill_wireless_network(network, *info);
 			return B_OK;
 		}
@@ -803,8 +864,10 @@ BNetworkDevice::Scan(bool wait, bool forceRescan)
 		struct ieee80211req dummy;
 		status = set_80211(Name(), IEEE80211_IOC_HAIKU_COMPAT_WLAN_UP, &dummy,
 			sizeof(dummy));
-		if (status != B_OK)
+		if (status != B_OK) {
+			delete listener;
 			return status;
+		}
 
 		status = set_80211(Name(), IEEE80211_IOC_SCAN_REQ, &request,
 			sizeof(request));
@@ -823,8 +886,25 @@ BNetworkDevice::Scan(bool wait, bool forceRescan)
 		return status;
 	}
 
-	while (wait_for_thread(listener->Run(), NULL) == B_INTERRUPTED)
-		;
+	// Wait for the scan to finish, but not forever: a driver that never
+	// reports the end of the scan would block the caller for good.
+	// The messenger is made before Run(), as the listener deletes itself
+	// when the scan is done.
+	BMessenger messenger(listener);
+	thread_id thread = listener->Run();
+	bigtime_t deadline = system_time() + kScanTimeout;
+	status_t waitStatus;
+	do {
+		waitStatus = wait_for_thread_etc(thread, B_ABSOLUTE_TIMEOUT,
+			deadline, NULL);
+	} while (waitStatus == B_INTERRUPTED);
+
+	if (waitStatus == B_TIMED_OUT) {
+		messenger.SendMessage(B_QUIT_REQUESTED);
+		while (wait_for_thread(thread, NULL) == B_INTERRUPTED)
+			;
+		return B_TIMED_OUT;
+	}
 	return B_OK;
 }
 

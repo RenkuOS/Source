@@ -7,6 +7,8 @@
 #include "UnixStreamEndpoint.h"
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 
 #include <AutoDeleter.h>
@@ -294,6 +296,9 @@ UnixStreamEndpoint::Connect(const struct sockaddr* _address)
 	ObjectDeleter<UnixFifo> fifoDeleter(fifo);
 	ObjectDeleter<UnixFifo> peerFifoDeleter(peerFifo);
 
+	if (!fifoDeleter.IsSet() || !peerFifoDeleter.IsSet())
+		RETURN_ERROR(B_NO_MEMORY);
+
 	status_t error;
 	if ((error = fifo->Init()) != B_OK || (error = peerFifo->Init()) != B_OK)
 		return error;
@@ -399,6 +404,51 @@ UnixStreamEndpoint::Send(const iovec* vecs, size_t vecCount,
 			timeout = gStackModule->set_syscall_restart_timeout(socket->send.timeout);
 	}
 
+	size_t totalSize = 0;
+	for (size_t i = 0; i < vecCount; i++)
+		totalSize += vecs[i].iov_len;
+
+	ssize_t result = _SendChunk(vecs, vecCount, ancillaryData, timeout);
+	if (result <= 0 || (size_t)result >= totalSize || timeout == 0 || fAtomic)
+		return result;
+
+	// A blocking send returns only once all of the data has been queued, or
+	// on a signal, timeout or error, as POSIX specifies and other systems do.
+	// The FIFO returns as soon as some of it fits; send the rest piece by
+	// piece, so that the reader is notified in between.
+	iovec* remaining = (iovec*)malloc(sizeof(iovec) * vecCount);
+	if (remaining == NULL)
+		return result;
+	MemoryDeleter remainingDeleter(remaining);
+
+	size_t sent = result;
+	while (sent < totalSize) {
+		// the vectors past what has been sent
+		size_t skip = sent;
+		size_t first = 0;
+		while (skip >= vecs[first].iov_len) {
+			skip -= vecs[first].iov_len;
+			first++;
+		}
+		size_t count = vecCount - first;
+		memcpy(remaining, vecs + first, sizeof(iovec) * count);
+		remaining[0].iov_base = (uint8*)remaining[0].iov_base + skip;
+		remaining[0].iov_len -= skip;
+
+		result = _SendChunk(remaining, count, NULL, timeout);
+		if (result <= 0)
+			break;
+		sent += result;
+	}
+
+	return sent;
+}
+
+
+ssize_t
+UnixStreamEndpoint::_SendChunk(const iovec* vecs, size_t vecCount,
+	ancillary_data_container* ancillaryData, bigtime_t timeout)
+{
 	UnixStreamEndpointLocker locker(this);
 
 	BReference<UnixStreamEndpoint> peerReference;
@@ -454,9 +504,12 @@ UnixStreamEndpoint::Send(const iovec* vecs, size_t vecCount,
 				// Note: Linux and Solaris also send a SIGPIPE, but according
 				// the send() specification that shouldn't be done.
 				result = EPIPE;
-			} else {
+			} else if (fState == unix_stream_endpoint_state::Closed) {
 				// The FD has been closed.
 				result = EBADF;
+			} else {
+				// The peer closed the connection.
+				result = EPIPE;
 			}
 			break;
 		case EPIPE:
@@ -683,6 +736,11 @@ UnixStreamEndpoint::Shutdown(int direction)
 	UnixStreamEndpointLocker peerLocker;
 
 	status_t error = _LockConnectedEndpoints(locker, peerLocker);
+	if (error == EPIPE) {
+		// The peer closed the connection; EPIPE is no error shutdown()
+		// returns.
+		RETURN_ERROR(ENOTCONN);
+	}
 	if (error != B_OK)
 		RETURN_ERROR(error);
 
@@ -727,6 +785,7 @@ UnixStreamEndpoint::_Spawn(UnixStreamEndpoint* connectingEndpoint,
 	fCredentials = listeningEndpoint->fCredentials;
 
 	fState = unix_stream_endpoint_state::Connected;
+	fWasConnected = true;
 
 	gSocketModule->set_connected(Socket());
 }
@@ -778,7 +837,7 @@ UnixStreamEndpoint::_LockConnectedEndpoints(UnixStreamEndpointLocker& locker,
 		// recheck our state, also whether the peer is still the same
 		if (fState != unix_stream_endpoint_state::Connected || peerEndpoint != fPeerEndpoint) {
 			peerLocker.Unset();
-			RETURN_ERROR(ENOTCONN);
+			RETURN_ERROR(fWasConnected ? EPIPE : ENOTCONN);
 		}
 	} else
 		peerLocker.SetTo(peerEndpoint, false);

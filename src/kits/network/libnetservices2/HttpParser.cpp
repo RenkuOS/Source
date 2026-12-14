@@ -8,6 +8,8 @@
 
 #include "HttpParser.h"
 
+#include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -17,6 +19,109 @@
 
 using namespace std::literals;
 using namespace BPrivate::Network;
+
+
+constexpr size_t kMaximumDecompressedBodySize = 64 * 1024 * 1024;
+
+
+static bool
+is_valid_http_version(const BString& statusLine, int32 end)
+{
+	if (end < 8 || !statusLine.StartsWith("HTTP/"))
+		return false;
+
+	bool foundDot = false;
+	bool haveMajorDigit = false;
+	bool haveMinorDigit = false;
+	for (int32 i = 5; i < end; i++) {
+		char c = statusLine[i];
+		if (c == '.' && !foundDot && haveMajorDigit) {
+			foundDot = true;
+			continue;
+		}
+		if (c < '0' || c > '9')
+			return false;
+		if (foundDot)
+			haveMinorDigit = true;
+		else
+			haveMajorDigit = true;
+	}
+
+	return foundDot && haveMajorDigit && haveMinorDigit;
+}
+
+
+static bool
+parse_decimal_size(const std::string& string, off_t& result)
+{
+	if (string.empty())
+		return false;
+
+	off_t value = 0;
+	for (char digit: string) {
+		if (digit < '0' || digit > '9')
+			return false;
+
+		int digitValue = digit - '0';
+		if (value > (std::numeric_limits<off_t>::max() - digitValue) / 10)
+			return false;
+		value = value * 10 + digitValue;
+	}
+
+	result = value;
+	return true;
+}
+
+
+static bool
+parse_chunk_size(const std::string& string, off_t& result)
+{
+	size_t end = string.find(';');
+	std::string digits = string.substr(0, end);
+	while (!digits.empty() && (digits.back() == ' ' || digits.back() == '\t'))
+		digits.pop_back();
+	if (digits.empty())
+		return false;
+
+	off_t value = 0;
+	for (char digit: digits) {
+		int digitValue;
+		if (digit >= '0' && digit <= '9')
+			digitValue = digit - '0';
+		else if (digit >= 'a' && digit <= 'f')
+			digitValue = digit - 'a' + 10;
+		else if (digit >= 'A' && digit <= 'F')
+			digitValue = digit - 'A' + 10;
+		else
+			return false;
+
+		if (value > (std::numeric_limits<off_t>::max() - digitValue) / 16)
+			return false;
+		value = value * 16 + digitValue;
+	}
+
+	result = value;
+	return true;
+}
+
+
+static bool
+is_chunked_transfer_encoding(const std::string& value)
+{
+	constexpr char kChunked[] = "chunked";
+	if (value.size() != sizeof(kChunked) - 1)
+		return false;
+
+	for (size_t i = 0; i < value.size(); i++) {
+		char c = value[i];
+		if (c >= 'A' && c <= 'Z')
+			c += 'a' - 'A';
+		if (c != kChunked[i])
+			return false;
+	}
+
+	return true;
+}
 
 
 // #pragma mark -- HttpParser
@@ -55,23 +160,24 @@ HttpParser::ParseStatus(HttpBuffer& buffer, BHttpStatus& status)
 	if (!statusLine)
 		return false;
 
-	auto codeStart = statusLine->FindFirst(' ') + 1;
-	if (codeStart < 0)
+	int32 firstSpace = statusLine->FindFirst(' ');
+	if (!is_valid_http_version(*statusLine, firstSpace))
 		throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::ProtocolError);
 
+	auto codeStart = firstSpace + 1;
 	auto codeEnd = statusLine->FindFirst(' ', codeStart);
 
 	if (codeEnd < 0 || (codeEnd - codeStart) != 3)
 		throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::ProtocolError);
 
 	std::string statusCodeString(statusLine->String() + codeStart, 3);
-
-	// build the output
-	try {
-		status.code = std::stol(statusCodeString);
-	} catch (...) {
+	if (!std::all_of(statusCodeString.begin(), statusCodeString.end(),
+			[](char c) { return c >= '0' && c <= '9'; })) {
 		throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::ProtocolError);
 	}
+
+	status.code = (statusCodeString[0] - '0') * 100
+		+ (statusCodeString[1] - '0') * 10 + (statusCodeString[2] - '0');
 
 	status.text = std::move(statusLine.value());
 	fStatus.code = status.code; // cache the status code
@@ -124,9 +230,19 @@ HttpParser::ParseFields(HttpBuffer& buffer, BHttpFields& fields)
 		fBodyType = HttpBodyType::NoContent;
 		fStreamState = HttpInputStreamState::Done;
 	} else if (auto header = fields.FindField("Transfer-Encoding"sv);
-			   header != fields.end() && header->Value() == "chunked"sv) {
-		// [3] If there is a Transfer-Encoding heading set to 'chunked'
-		// TODO: support the more advanced rules in the RFC around the meaning of this field
+			   header != fields.end()) {
+		// [3] If there is a Transfer-Encoding heading set to 'chunked'.
+		// Reject repeated or unsupported transfer codings because those can
+		// desynchronize the message boundary. A Content-Length field sent
+		// alongside chunked coding is ignored as RFC 9112 section 6.3 requires;
+		// the chunked framing alone determines the body boundary.
+		if (fields.CountFields("Transfer-Encoding"sv) != 1
+			|| !is_chunked_transfer_encoding(std::string(header->Value()))) {
+			throw BNetworkRequestError(__PRETTY_FUNCTION__,
+				BNetworkRequestError::ProtocolError,
+				"Unsupported or conflicting Transfer-Encoding fields");
+		}
+
 		fBodyType = HttpBodyType::Chunked;
 		fStreamState = HttpInputStreamState::Body;
 	} else if (fields.CountFields("Content-Length"sv) > 0) {
@@ -147,7 +263,13 @@ HttpParser::ParseFields(HttpBuffer& buffer, BHttpFields& fields)
 					}
 				}
 			}
-			bodyBytesTotal = std::stol(contentLength);
+			off_t parsedContentLength;
+			if (!parse_decimal_size(contentLength, parsedContentLength)) {
+				throw BNetworkRequestError(__PRETTY_FUNCTION__,
+					BNetworkRequestError::ProtocolError,
+					"Invalid Content-Length field value");
+			}
+			bodyBytesTotal = parsedContentLength;
 			if (*bodyBytesTotal == 0) {
 				fBodyType = HttpBodyType::NoContent;
 				fStreamState = HttpInputStreamState::Done;
@@ -398,17 +520,7 @@ HttpChunkedBodyParser::ParseBody(HttpBuffer& buffer, HttpTransferFunction writeT
 				if (!chunkSizeString)
 					return {totalBytesRead, totalBytesRead, false};
 				auto chunkSizeStr = std::string(chunkSizeString.value().String());
-				try {
-					size_t pos = 0;
-					fRemainingChunkSize = std::stoll(chunkSizeStr, &pos, 16);
-					if (pos < chunkSizeStr.size() && chunkSizeStr[pos] != ';') {
-						throw BNetworkRequestError(
-							__PRETTY_FUNCTION__, BNetworkRequestError::ProtocolError);
-					}
-				} catch (const std::invalid_argument&) {
-					throw BNetworkRequestError(
-						__PRETTY_FUNCTION__, BNetworkRequestError::ProtocolError);
-				} catch (const std::out_of_range&) {
+				if (!parse_chunk_size(chunkSizeStr, fRemainingChunkSize)) {
 					throw BNetworkRequestError(
 						__PRETTY_FUNCTION__, BNetworkRequestError::ProtocolError);
 				}
@@ -488,16 +600,60 @@ HttpChunkedBodyParser::ParseBody(HttpBuffer& buffer, HttpTransferFunction writeT
 
 
 // #pragma mark -- HttpBodyDecompression
+
+class HttpBodyDecompression::OutputStream : public BDataIO
+{
+public:
+	void Begin(HttpTransferFunction& target)
+	{
+		fTarget = &target;
+		fBytesWritten = 0;
+	}
+
+	size_t End() noexcept
+	{
+		fTarget = nullptr;
+		return fBytesWritten;
+	}
+
+	ssize_t Write(const void* buffer, size_t size) override
+	{
+		if (fTarget == nullptr)
+			return B_ERROR;
+		if (size > kMaximumDecompressedBodySize - fTotalBytesWritten) {
+			throw BNetworkRequestError(__PRETTY_FUNCTION__,
+				BNetworkRequestError::ProtocolError,
+				"Decompressed HTTP response body exceeds the maximum supported size");
+		}
+
+		size_t bytesWritten = (*fTarget)(static_cast<const std::byte*>(buffer), size);
+		if (bytesWritten != size)
+			return B_PARTIAL_WRITE;
+
+		fBytesWritten += bytesWritten;
+		fTotalBytesWritten += bytesWritten;
+		return bytesWritten;
+	}
+
+private:
+	HttpTransferFunction* fTarget = nullptr;
+	size_t fBytesWritten = 0;
+	size_t fTotalBytesWritten = 0;
+};
+
+HttpBodyDecompression::~HttpBodyDecompression() = default;
+
+
 /*!
 	\brief Set up a decompression stream that decompresses the data read by \a bodyParser.
 */
 HttpBodyDecompression::HttpBodyDecompression(std::unique_ptr<HttpBodyParser> bodyParser)
 {
-	fDecompressorStorage = std::make_unique<BMallocIO>();
+	fOutputStream = std::make_unique<OutputStream>();
 
 	BDataIO* stream = nullptr;
 	auto result = BZlibCompressionAlgorithm().CreateDecompressingOutputStream(
-		fDecompressorStorage.get(), nullptr, stream);
+		fOutputStream.get(), nullptr, stream);
 
 	if (result != B_OK) {
 		throw BNetworkRequestError("BZlibCompressionAlgorithm().CreateCompressingOutputStream",
@@ -530,39 +686,40 @@ HttpBodyDecompression::HttpBodyDecompression(std::unique_ptr<HttpBodyParser> bod
 BodyParseResult
 HttpBodyDecompression::ParseBody(HttpBuffer& buffer, HttpTransferFunction writeToBody, bool readEnd)
 {
-	// Get the underlying raw or chunked parser to write data to our decompressionstream
-	auto parseResults = fBodyParser->ParseBody(
-		buffer,
-		[this](const std::byte* buffer, size_t bufferSize) {
-			auto status = fDecompressingStream->WriteExactly(buffer, bufferSize);
-			if (status != B_OK) {
+	// Get the underlying raw or chunked parser to write compressed data to the
+	// decompression stream. Decompressed bytes are forwarded directly to the
+	// caller's target instead of being accumulated in an intermediate memory
+	// buffer. This avoids amplifying a small compressed response into a large
+	// allocation before the caller has a chance to consume it.
+	fOutputStream->Begin(writeToBody);
+	BodyParseResult parseResults;
+	try {
+		parseResults = fBodyParser->ParseBody(
+			buffer,
+			[this](const std::byte* buffer, size_t bufferSize) {
+				auto status = fDecompressingStream->WriteExactly(buffer, bufferSize);
+				if (status != B_OK) {
+					throw BNetworkRequestError(
+						"BDataIO::WriteExactly()", BNetworkRequestError::SystemError, status);
+				}
+				return bufferSize;
+			},
+			readEnd);
+
+		if (readEnd || parseResults.complete) {
+			// No more bytes expected so flush out the final bytes
+			if (auto status = fDecompressingStream->Flush(); status != B_OK) {
 				throw BNetworkRequestError(
-					"BDataIO::WriteExactly()", BNetworkRequestError::SystemError, status);
+					"BZlibDecompressionStream::Flush()", BNetworkRequestError::SystemError, status);
 			}
-			return bufferSize;
-		},
-		readEnd);
+		}
+	} catch (...) {
+		fOutputStream->End();
+		throw;
+	}
+
 	fTransferredBodySize += parseResults.bytesParsed;
-
-	if (readEnd || parseResults.complete) {
-		// No more bytes expected so flush out the final bytes
-		if (auto status = fDecompressingStream->Flush(); status != B_OK) {
-			throw BNetworkRequestError(
-				"BZlibDecompressionStream::Flush()", BNetworkRequestError::SystemError, status);
-		}
-	}
-
-	size_t bytesWritten = 0;
-	if (auto bodySize = fDecompressorStorage->Position(); bodySize > 0) {
-		bytesWritten
-			= writeToBody(static_cast<const std::byte*>(fDecompressorStorage->Buffer()), bodySize);
-		if (static_cast<off_t>(bytesWritten) != bodySize) {
-			throw BNetworkRequestError(
-				__PRETTY_FUNCTION__, BNetworkRequestError::SystemError, B_PARTIAL_WRITE);
-		}
-		fDecompressorStorage->Seek(0, SEEK_SET);
-	}
-	return {parseResults.bytesParsed, bytesWritten, parseResults.complete};
+	return {parseResults.bytesParsed, fOutputStream->End(), parseResults.complete};
 }
 
 

@@ -8,6 +8,7 @@
 #include <bluetooth/bdaddrUtils.h>
 #include <bluetooth/bluetooth_error.h>
 #include <bluetooth/HCI/btHCI_transport.h>
+#include <bluetooth/HCI/btHCI_command.h>
 #include <bluetooth/HCI/btHCI_event.h>
 
 #define BT_DEBUG_THIS_MODULE
@@ -59,8 +60,123 @@ PostEvent(bluetooth_device* ndev, void* event, size_t size)
 			if (conn == NULL)
 				panic("no mem for conn desc");
 			conn->ndevice = ndev;
+			conn->encrypted = data->encrypt_mode != 0;
+			conn->authenticated = false;
+			conn->securityFailed = false;
+			atomic_set64(&conn->authenticatingUntil, 0);
+			conn->securityRequests = 0;
+			conn->encryptionRequests = 0;
 			TRACE("%s: Registered connection handle=%#x\n", __func__,
 				data->handle);
+			break;
+		}
+
+		case HCI_EVENT_CMD_COMPLETE:
+		{
+			// after a reset the controller has no link any more, and tells
+			// of none going away: their channels must not wait for them
+			struct hci_ev_cmd_complete* data
+				= (struct hci_ev_cmd_complete*)(outgoingEvent + 1);
+			if (outgoingEvent->elen >= sizeof(*data) + 1
+				&& data->opcode == B_HOST_TO_LENDIAN_INT16(
+					PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_RESET))
+				&& *(const uint8*)(data + 1) == BT_OK) {
+				RemoveConnections(ndev->index);
+			}
+			break;
+		}
+
+		// the security of the links, for L2CAP
+		case HCI_EVENT_PIN_CODE_REQ:
+		case HCI_EVENT_LINK_KEY_REQ:
+		case HCI_EVENT_IO_CAPABILITY_REQUEST:
+		case HCI_EVENT_USER_CONFIRMATION_REQUEST:
+		{
+			// all start with the address of the device
+			if (outgoingEvent->elen < sizeof(bdaddr_t))
+				break;
+			HciConnection* conn = ConnectionByDestination(
+				*(bdaddr_t*)(outgoingEvent + 1), ndev->index);
+			if (conn == NULL)
+				break;
+			// a person may type a PIN, or check a number
+			bigtime_t duration = outgoingEvent->ecode
+					== HCI_EVENT_PIN_CODE_REQ
+				|| outgoingEvent->ecode == HCI_EVENT_USER_CONFIRMATION_REQUEST
+				? 60000000 : 10000000;
+			atomic_set64(&conn->authenticatingUntil, system_time() + duration);
+			break;
+		}
+
+		case HCI_EVENT_SIMPLE_PAIRING_COMPLETE:
+		{
+			struct hci_ev_simple_pairing_complete* data
+				= (struct hci_ev_simple_pairing_complete*)(outgoingEvent + 1);
+			if (outgoingEvent->elen < sizeof(*data))
+				break;
+			HciConnection* conn = ConnectionByDestination(data->bdaddr,
+				ndev->index);
+			if (conn != NULL && data->status != BT_OK) {
+				conn->securityFailed = true;
+				atomic_set64(&conn->authenticatingUntil, 0);
+			}
+			break;
+		}
+
+		case HCI_EVENT_AUTH_COMPLETE:
+		{
+			struct hci_ev_auth_complete* data
+				= (struct hci_ev_auth_complete*)(outgoingEvent + 1);
+			if (outgoingEvent->elen < sizeof(*data))
+				break;
+			HciConnection* conn = ConnectionByHandle(data->handle,
+				ndev->index);
+			if (conn == NULL)
+				break;
+			atomic_set64(&conn->authenticatingUntil, 0);
+			if (data->status == BT_OK) {
+				// after a refused key, a new pairing that succeeded
+				conn->authenticated = true;
+				conn->securityFailed = false;
+			} else
+				conn->securityFailed = true;
+			break;
+		}
+
+		case HCI_EVENT_ENCRYPT_CHANGE:
+		{
+			struct hci_ev_encrypt_change* data
+				= (struct hci_ev_encrypt_change*)(outgoingEvent + 1);
+			if (outgoingEvent->elen < sizeof(*data))
+				break;
+			HciConnection* conn = ConnectionByHandle(data->handle,
+				ndev->index);
+			if (conn == NULL)
+				break;
+			atomic_set64(&conn->authenticatingUntil, 0);
+			if (data->status == BT_OK) {
+				conn->encrypted = data->encrypt != 0;
+				if (conn->encrypted)
+					conn->securityFailed = false;
+			} else
+				conn->securityFailed = true;
+			break;
+		}
+
+		case HCI_EVENT_ENCRYPTION_KEY_REFRESH_COMPLETE:
+			// status, handle
+		{
+			if (outgoingEvent->elen < 3)
+				break;
+			const uint8* data = (const uint8*)(outgoingEvent + 1);
+			HciConnection* conn = ConnectionByHandle(
+				(data[1] | data[2] << 8) & 0x0fff, ndev->index);
+			// the link stays encrypted with a new key
+			if (conn != NULL && data[0] == BT_OK) {
+				conn->encrypted = true;
+				conn->securityFailed = false;
+				atomic_set64(&conn->authenticatingUntil, 0);
+			}
 			break;
 		}
 

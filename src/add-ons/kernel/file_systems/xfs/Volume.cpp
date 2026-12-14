@@ -117,12 +117,20 @@ Volume::Mount(const char *deviceName, uint32 flags)
 		return B_ERROR;
 	}
 
+	uint64 blockCount = fSuperBlock.TotalBlocks();
+	if (blockCount > UINT64_MAX / fSuperBlock.BlockSize()
+		|| blockCount * fSuperBlock.BlockSize() > (uint64)diskSize) {
+		ERROR("Volume::Mount(): filesystem size exceeds device size");
+		return B_BAD_VALUE;
+	}
+
 	opener.Keep();
 
 	//publish the root inode
 	Inode* rootInode = new(std::nothrow) Inode(this, Root());
 	if (rootInode == NULL)
 		return B_NO_MEMORY;
+	ObjectDeleter<Inode> rootInodeDeleter(rootInode);
 
 	status = rootInode->Init();
 	if (status != B_OK)
@@ -131,7 +139,9 @@ Volume::Mount(const char *deviceName, uint32 flags)
 	status = publish_vnode(FSVolume(), Root(),
 		(void*)rootInode, &gxfsVnodeOps, rootInode->Mode(), 0);
 	if (status != B_OK)
-		return B_BAD_VALUE;
+		return status;
+
+	rootInodeDeleter.Detach();
 
 	return B_OK;
 }

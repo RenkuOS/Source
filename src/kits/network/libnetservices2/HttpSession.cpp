@@ -989,14 +989,15 @@ BHttpSession::Request::ReceiveResult()
 		}
 		case HttpInputStreamState::Body:
 		{
-			size_t bytesWrittenToBody;
+			size_t bytesWrittenToBody = 0;
 				// The bytesWrittenToBody may differ from the bytes parsed from the buffer when
 				// there is compression on the incoming stream.
 			bytesRead = fParser.ParseBody(
 				fBuffer,
 				[this, &bytesWrittenToBody](const std::byte* buffer, size_t size) {
-					bytesWrittenToBody = fResult->WriteToBody(buffer, size);
-					return bytesWrittenToBody;
+					size_t bytesWritten = fResult->WriteToBody(buffer, size);
+					bytesWrittenToBody += bytesWritten;
+					return bytesWritten;
 				},
 				readEnd);
 

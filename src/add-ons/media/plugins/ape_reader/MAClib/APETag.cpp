@@ -499,6 +499,10 @@ int CAPETag::LoadField(const char * pBuffer, int nMaximumBytes, int * pBytes)
     // set bytes to 0
     if (pBytes) *pBytes = 0;
 
+    // the size and flags must fit
+    if (nMaximumBytes < 8)
+        return -1;
+
     // size and flags
     int nLocation = 0;
     int nFieldValueSize = *((int *) &pBuffer[nLocation]);
@@ -506,22 +510,29 @@ int CAPETag::LoadField(const char * pBuffer, int nMaximumBytes, int * pBytes)
     int nFieldFlags = *((int *) &pBuffer[nLocation]);
     nLocation += 4;
 
-    // safety check (so we can't get buffer overflow attacked)
+    // the value must fit after the size and flags
+    if (nFieldValueSize < 0 || nFieldValueSize > nMaximumBytes - 8)
+        return -1;
+
+    // safety check (so we can't get buffer overflow attacked): the name
+    // must be printable and terminated before the space left for the value
     int nMaximumRead = nMaximumBytes - 8 - nFieldValueSize;
-    BOOL bSafe = TRUE;
-    for (int z = 0; (z < nMaximumRead) && (bSafe == TRUE); z++)
+    int nNameCharacters = -1;
+    for (int z = 0; z < nMaximumRead; z++)
     {
         int nCharacter = pBuffer[nLocation + z];
         if (nCharacter == 0)
+        {
+            nNameCharacters = z;
             break;
+        }
         if ((nCharacter < 0x20) || (nCharacter > 0x7E))
-            bSafe = FALSE;
+            return -1;
     }
-    if (bSafe == FALSE)
+    if (nNameCharacters < 0)
         return -1;
 
     // name
-    int nNameCharacters = strlen(&pBuffer[nLocation]);
     CSmartPtr<str_utf8> spNameUTF8(new str_utf8 [nNameCharacters + 1], TRUE);
     memcpy(spNameUTF8, &pBuffer[nLocation], (nNameCharacters + 1) * sizeof(str_utf8));
     nLocation += nNameCharacters + 1;

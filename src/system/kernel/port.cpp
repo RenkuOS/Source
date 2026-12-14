@@ -1663,6 +1663,10 @@ writev_port_etc(port_id id, int32 msgCode, const iovec* msgVecs,
 
 			offset += bytes;
 		}
+
+		// do not hand uninitialized memory to the reader
+		if (bufferSize > 0)
+			memset(message->buffer + offset, 0, bufferSize);
 	}
 
 	portRef->messages.Add(message);

@@ -83,6 +83,9 @@ const uint32 kMsgMouseDragged = 'Mdrg';
 const uint32 kMsgMouseLongDown = 'Mold';
 
 
+const int32 kMaxLabelLines = 3;
+
+
 class BPoseView : public BView {
 public:
 	BPoseView(Model*, uint32 viewMode);
@@ -211,6 +214,15 @@ public:
 	void SetIconPoseHeight();
 	void FontsChanged();
 	float IconPoseHeight() const;
+
+	// names under icons (icon view) wrap onto up to kMaxLabelLines lines
+	float LabelWrapWidth() const;
+		// 0 where names stay on one line
+	float LabelLineStep() const;
+		// from one line of a wrapped name to the next
+	float MaxIconPoseHeight() const;
+		// how far below its top a pose may reach
+	void LabelChanged(const BRect& rect);
 	uint32 UnscaledIconSizeInt() const;
 	uint32 IconSizeInt() const;
 	BSize IconSize() const;
@@ -1011,6 +1023,13 @@ inline float
 BPoseView::FontHeight() const
 {
 	return sFontHeight;
+}
+
+
+inline float
+BPoseView::LabelLineStep() const
+{
+	return FontHeight() - 1;
 }
 
 

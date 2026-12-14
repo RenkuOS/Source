@@ -48,6 +48,9 @@ struct CacheEntry : DoublyLinkedListLinkImpl<CacheEntry> {
 	BitmapOwner*			bitmapOwner;
 	BString					type;
 	BString					mimeType;
+	int32					fullWidth;
+	int32					fullHeight;
+		// size of the picture if bitmap is a reduced image of it, else 0
 };
 
 
@@ -66,6 +69,7 @@ private:
 
 			status_t			_RetrieveImage(QueueEntry* entry,
 									CacheEntry** _entry);
+			void				_AddToCache(CacheEntry* entry);
 			void				_NotifyListeners(CacheEntry* entry,
 									QueueEntry* queueEntry);
 			void				_NotifyTarget(CacheEntry* entry,

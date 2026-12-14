@@ -841,14 +841,18 @@ static int nvme_ctrlr_unmap_bars(struct nvme_ctrlr *ctrlr)
  */
 static void nvme_ctrlr_fail(struct nvme_ctrlr *ctrlr)
 {
-	unsigned int i;
+	struct nvme_qpair *qpair;
 
 	ctrlr->failed = true;
 
 	nvme_qpair_fail(&ctrlr->adminq);
-	if (ctrlr->ioq)
-		for (i = 0; i < ctrlr->io_queues; i++)
-			nvme_qpair_fail(&ctrlr->ioq[i]);
+
+	/*
+	 * Only the I/O queue pairs in use have been constructed (the others
+	 * have no lock and no controller pointer).
+	 */
+	TAILQ_FOREACH(qpair, &ctrlr->active_io_qpairs, tailq)
+		nvme_qpair_fail(qpair);
 }
 
 /*
@@ -990,7 +994,6 @@ static int nvme_ctrlr_init(struct nvme_ctrlr *ctrlr)
 static int nvme_ctrlr_reset(struct nvme_ctrlr *ctrlr)
 {
 	struct nvme_qpair *qpair;
-	unsigned int i;
 
 	if (ctrlr->resetting || ctrlr->failed)
 		/*
@@ -1004,8 +1007,8 @@ static int nvme_ctrlr_reset(struct nvme_ctrlr *ctrlr)
 
 	/* Disable all queues before disabling the controller hardware. */
 	nvme_qpair_disable(&ctrlr->adminq);
-	for (i = 0; i < ctrlr->io_queues; i++)
-		nvme_qpair_disable(&ctrlr->ioq[i]);
+	TAILQ_FOREACH(qpair, &ctrlr->active_io_qpairs, tailq)
+		nvme_qpair_disable(qpair);
 
 	/* Set the state back to INIT to cause a full hardware reset. */
 	nvme_ctrlr_set_state(ctrlr, NVME_CTRLR_STATE_INIT,
@@ -1163,6 +1166,32 @@ void nvme_ctrlr_detach(struct nvme_ctrlr *ctrlr)
 
 	pthread_mutex_destroy(&ctrlr->lock);
 	free(ctrlr);
+}
+
+/*
+ * Reset a controller that stopped completing commands.
+ */
+int nvme_ctrlr_reset_hung(struct nvme_ctrlr *ctrlr)
+{
+	int ret;
+
+	pthread_mutex_lock(&ctrlr->lock);
+
+	if (ctrlr->failed) {
+		/*
+		 * A previous reset failed: the queues stay disabled, so fail
+		 * whatever has been submitted since instead of leaving it queued.
+		 */
+		nvme_ctrlr_fail(ctrlr);
+		ret = -1;
+	} else {
+		nvme_crit("Resetting controller\n");
+		ret = nvme_ctrlr_reset(ctrlr);
+	}
+
+	pthread_mutex_unlock(&ctrlr->lock);
+
+	return ret;
 }
 
 /*
