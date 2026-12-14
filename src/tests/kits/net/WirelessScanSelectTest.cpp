@@ -1,5 +1,5 @@
 /*
- * Copyright 2026, Haiku, Inc. All Rights Reserved.
+ * Copyright 2026, Lionel Touati. All Rights Reserved.
  * SPDX-License-Identifier: MIT
  *
  * Host unit tests for strongest-BSSID selection when looking up a wireless
