@@ -32,6 +32,7 @@
 #include "BluetoothServer.h"
 
 
+static const uint32 kMsgResetDevice = 'rsDv';
 static const uint32 kMsgSetConnectable = 'stCn';
 static const uint32 kMsgAllowRoleSwitch = 'alRs';
 #include "Debug.h"
@@ -199,6 +200,41 @@ void BluetoothServer::MessageReceived(BMessage* message)
 		case kMsgRescanDevices:
 			_RescanDevices();
 			break;
+
+		case kMsgResetDevice:
+		{
+			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
+			if (lDeviceImpl == NULL)
+				return;
+			if (lDeviceImpl->Reset() != B_OK) {
+				// Fallback if issuing HCI_Reset failed: still schedule setup.
+				BMessage connectable(kMsgSetConnectable);
+				connectable.AddInt32("hci_id", lDeviceImpl->GetID());
+				BMessageRunner::StartSending(be_app_messenger, &connectable,
+					500000, 1);
+				BMessage roleSwitch(kMsgAllowRoleSwitch);
+				roleSwitch.AddInt32("hci_id", lDeviceImpl->GetID());
+				BMessageRunner::StartSending(be_app_messenger, &roleSwitch,
+					1000000, 1);
+			}
+			return;
+		}
+
+		case kMsgResetComplete:
+		{
+			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
+			if (lDeviceImpl == NULL)
+				return;
+			BMessage connectable(kMsgSetConnectable);
+			connectable.AddInt32("hci_id", lDeviceImpl->GetID());
+			BMessageRunner::StartSending(be_app_messenger, &connectable,
+				500000, 1);
+			BMessage roleSwitch(kMsgAllowRoleSwitch);
+			roleSwitch.AddInt32("hci_id", lDeviceImpl->GetID());
+			BMessageRunner::StartSending(be_app_messenger, &roleSwitch,
+				1000000, 1);
+			return;
+		}
 
 		case kMsgSetConnectable:
 		case kMsgAllowRoleSwitch:
@@ -433,16 +469,13 @@ BluetoothServer::_AddLocalDevice(const char* path)
 
 	/* TODO: This should be by user request only! */
 	lDeviceImpl->Launch();
-	lDeviceImpl->Reset();
 
 	// Commands sent right after the controller is opened, or right
-	// after another one, can get lost: one at a time, a bit later.
-	BMessage connectable(kMsgSetConnectable);
-	connectable.AddInt32("hci_id", lDeviceImpl->GetID());
-	BMessageRunner::StartSending(be_app_messenger, &connectable, 1000000, 1);
-	BMessage roleSwitch(kMsgAllowRoleSwitch);
-	roleSwitch.AddInt32("hci_id", lDeviceImpl->GetID());
-	BMessageRunner::StartSending(be_app_messenger, &roleSwitch, 1500000, 1);
+	// after another one, can get lost: send HCI_Reset after a short delay
+	// and start SetConnectable/AllowRoleSwitch from its Command Complete.
+	BMessage reset(kMsgResetDevice);
+	reset.AddInt32("hci_id", lDeviceImpl->GetID());
+	BMessageRunner::StartSending(be_app_messenger, &reset, 200000, 1);
 }
 
 

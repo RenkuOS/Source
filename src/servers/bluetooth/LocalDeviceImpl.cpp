@@ -74,7 +74,8 @@ LocalDeviceImpl::CreateTransportAccessor(BPath* path)
 LocalDeviceImpl::LocalDeviceImpl(HCIDelegate* hd)
 	:
 	LocalDeviceHandler(hd),
-	fDiscoverable(false)
+	fDiscoverable(false),
+	fResetPending(0)
 {
 	LoadRemoteDevices();
 }
@@ -532,6 +533,14 @@ LocalDeviceImpl::HandleEvent(struct hci_event_header* event)
 
 			TRACE_BT("LocalDeviceImpl: Incoming CommandComplete(%d) for %s\n", commandComplete->ncmd,
 				BluetoothCommandOpcode(commandComplete->opcode));
+
+			if (commandComplete->opcode
+					== PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_RESET)
+				&& atomic_test_and_set(&fResetPending, 0, 1) == 1) {
+				BMessage done(kMsgResetComplete);
+				done.AddInt32("hci_id", GetID());
+				be_app_messenger.SendMessage(&done);
+			}
 
 			request = FindPetition(event->ecode, commandComplete->opcode,
 				&eventIndexLocation);
@@ -1504,7 +1513,7 @@ LocalDeviceImpl::ConnectionRequest(struct hci_ev_conn_request* event,
 
 		AddWantedEvent(newrequest);
 
-		if ((fHCIDelegate)->IssueCommand(command, size) != B_OK) {
+		if ((fHCIDelegate)->IssueCommand(command, size) == B_ERROR) {
 			TRACE_BT("LocalDeviceImpl: Command issued error for Accepting connection\n");
 				// remove the request?
 		} else {
@@ -1567,7 +1576,7 @@ LocalDeviceImpl::CreateConnection(BMessage* message)
 	message->FindUInt8("role_switch", &command->role_switch);
 
 
-	if (fHCIDelegate->IssueCommand(command.Data(), command.Size()) != B_OK) {
+	if (fHCIDelegate->IssueCommand(command.Data(), command.Size()) == B_ERROR) {
 		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
 		return;
 	} else {
@@ -1604,7 +1613,7 @@ LocalDeviceImpl::CancelConnection(BMessage* message)
 
 	command->bdaddr = *bdaddr;
 
-	if (fHCIDelegate->IssueCommand(command.Data(), command.Size()) != B_OK) {
+	if (fHCIDelegate->IssueCommand(command.Data(), command.Size()) == B_ERROR) {
 		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
 		return;
 	} else {
@@ -1644,7 +1653,7 @@ LocalDeviceImpl::Disconnect(BMessage* message)
 	command->handle = rd->handle;
 	message->FindUInt8("reason", &command->reason);
 
-	if (fHCIDelegate->IssueCommand(command.Data(), command.Size()) != B_OK) {
+	if (fHCIDelegate->IssueCommand(command.Data(), command.Size()) == B_ERROR) {
 		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
 		return;
 	} else {
@@ -1678,7 +1687,7 @@ LocalDeviceImpl::RequestRemoteName(ServerRemoteDevice* rd)
 	request->AddInt16("eventExpected", HCI_EVENT_REMOTE_NAME_REQUEST_COMPLETE);
 	AddWantedEvent(request);
 
-	if (fHCIDelegate->IssueCommand(command, size) != B_OK) {
+	if (fHCIDelegate->IssueCommand(command, size) == B_ERROR) {
 		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
 		ClearWantedEvent(request);
 	}
@@ -1686,14 +1695,20 @@ LocalDeviceImpl::RequestRemoteName(ServerRemoteDevice* rd)
 }
 
 
-void
+status_t
 LocalDeviceImpl::Reset()
 {
 	// Reset the controller into clean HCI state (required by Bluetooth Core
 	// Spec and exits Apple EFI HID-proxy mode on Broadcom Mac controllers).
 	BluetoothCommand<> reset(OGF_CONTROL_BASEBAND, OCF_RESET);
-	if (fHCIDelegate->IssueCommand(reset.Data(), reset.Size()) != B_OK)
-		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
+	atomic_set(&fResetPending, 1);
+	status_t status = fHCIDelegate->IssueCommand(reset.Data(), reset.Size());
+	if (status != B_OK) {
+		atomic_set(&fResetPending, 0);
+		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n",
+			__FUNCTION__);
+	}
+	return status;
 }
 
 
@@ -1709,7 +1724,7 @@ LocalDeviceImpl::SetConnectable(bool discoverable)
 	if (command == NULL)
 		return;
 
-	if (fHCIDelegate->IssueCommand(command, size) != B_OK)
+	if (fHCIDelegate->IssueCommand(command, size) == B_ERROR)
 		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
 	free(command);
 }
@@ -1722,7 +1737,7 @@ LocalDeviceImpl::AllowRoleSwitch()
 	BluetoothCommand<typed_command(hci_cp_write_default_link_policy)>
 		policy(OGF_LINK_POLICY, OCF_WRITE_DEFAULT_LINK_POLICY);
 	policy->policy = B_HOST_TO_LENDIAN_INT16(HCI_LINK_POLICY_ROLE_SWITCH);
-	if (fHCIDelegate->IssueCommand(policy.Data(), policy.Size()) != B_OK)
+	if (fHCIDelegate->IssueCommand(policy.Data(), policy.Size()) == B_ERROR)
 		TRACE_BT("LocalDeviceImpl: Command issued error for link policy\n");
 }
 
@@ -1738,7 +1753,7 @@ LocalDeviceImpl::SetConnEncryption(uint16 handle, bool encryption_enabled)
 	command->handle = handle;
 	command->encrypt = encryption_enabled;
 
-	if (fHCIDelegate->IssueCommand(command.Data(), command.Size()) != B_OK) {
+	if (fHCIDelegate->IssueCommand(command.Data(), command.Size()) == B_ERROR) {
 		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
 		return;
 	}
@@ -1766,7 +1781,7 @@ LocalDeviceImpl::Authenticate(uint16 handle)
 	command->handle = handle;
 
 
-	if (fHCIDelegate->IssueCommand(command.Data(), command.Size()) != B_OK) {
+	if (fHCIDelegate->IssueCommand(command.Data(), command.Size()) == B_ERROR) {
 		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
 		return;
 	} else {
@@ -1834,7 +1849,7 @@ LocalDeviceImpl::ConnectionComplete(struct hci_ev_conn_complete* event)
 			bdaddrUtils::Copy(switchRole->bdaddr, event->bdaddr);
 			switchRole->role = 0x01;
 			if (fHCIDelegate->IssueCommand(switchRole.Data(), switchRole.Size())
-					!= B_OK) {
+					== B_ERROR) {
 				TRACE_BT("LocalDeviceImpl: Command issued error for role switch\n");
 			} else
 				TRACE_BT("LocalDeviceImpl: asked to become slave of %s\n",
@@ -1968,7 +1983,7 @@ LocalDeviceImpl::LinkKeyRequested(struct hci_ev_link_key_req* keyRequested,
 		bdaddrUtils::Copy(linkKeyNegativeReply->bdaddr, keyRequested->bdaddr);
 
 		if ((fHCIDelegate)->IssueCommand(linkKeyNegativeReply.Data(),
-			linkKeyNegativeReply.Size()) != B_OK) {
+			linkKeyNegativeReply.Size()) == B_ERROR) {
 			TRACE_BT("LocalDeviceImpl: Command issued error for neg reply %s\n", __FUNCTION__);
 		} else {
 			TRACE_BT("LocalDeviceImpl: Command issued in neg reply of  %s\n", __FUNCTION__);
@@ -1988,7 +2003,7 @@ LocalDeviceImpl::LinkKeyRequested(struct hci_ev_link_key_req* keyRequested,
 		bdaddrUtils::Copy(linkKeyReply->bdaddr, keyRequested->bdaddr);
 		linkKeyReply->link_key = rd->link_key;
 
-		if ((fHCIDelegate)->IssueCommand(linkKeyReply.Data(), linkKeyReply.Size()) != B_OK) {
+		if ((fHCIDelegate)->IssueCommand(linkKeyReply.Data(), linkKeyReply.Size()) == B_ERROR) {
 			TRACE_BT("LocalDeviceImpl: Command issued error for reply %s\n", __FUNCTION__);
 		} else {
 			TRACE_BT("LocalDeviceImpl: Command issued in reply of  %s\n", __FUNCTION__);
@@ -2082,7 +2097,7 @@ LocalDeviceImpl::IOCapabilityRequest(struct hci_ev_io_capability_request* event,
 
 	AddWantedEvent(newrequest);
 
-	if ((fHCIDelegate)->IssueCommand(command, size) != B_OK)
+	if ((fHCIDelegate)->IssueCommand(command, size) == B_ERROR)
 		TRACE_BT("LocalDeviceImpl: Command issued error for reply %s\n", __FUNCTION__);
 	else
 		TRACE_BT("LocalDeviceImpl: Command issued in reply of  %s\n", __FUNCTION__);
@@ -2118,7 +2133,7 @@ LocalDeviceImpl::UserConfirmationRequest(struct hci_ev_user_confirmation_request
 
 	AddWantedEvent(newrequest);
 
-	if ((fHCIDelegate)->IssueCommand(command, size) != B_OK)
+	if ((fHCIDelegate)->IssueCommand(command, size) == B_ERROR)
 		TRACE_BT("LocalDeviceImpl: Command issued error for reply %s\n", __FUNCTION__);
 	else
 		TRACE_BT("LocalDeviceImpl: Command issued in reply of  %s\n", __FUNCTION__);
@@ -2226,7 +2241,7 @@ LocalDeviceImpl::ProcessSimpleRequest(BMessage* request)
 			AddWantedEvent(request);
 		// LEAK: is command buffer freed within the Message?
 		if (((HCITransportAccessor*)fHCIDelegate)->IssueCommand(command, size)
-			!= B_OK) {
+			== B_ERROR) {
 			// TODO:
 			// Reply the request with error!
 			// Remove the just added request
