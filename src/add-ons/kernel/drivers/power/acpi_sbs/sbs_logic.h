@@ -1,5 +1,5 @@
 /*
- * Copyright 2026, Haiku, Inc. All rights reserved.
+ * Copyright 2026, Lionel Touati. All rights reserved.
  * Distributed under the terms of the MIT License.
  *
  * SPDX-License-Identifier: MIT
@@ -56,11 +56,16 @@ enum {
 #define SBS_BLOCK_MAX			32
 
 
-// Hardware seam for EC register access (mocked in unit tests)
+// Hardware seam for EC register access (mocked in unit tests).
+// Optional lock/unlock hooks hold the EC lock (and ACPI _GLK) across the
+// entire multi-register SMBus transaction so AML/GPE accesses cannot
+// interleave with it.
 typedef struct sbs_ec_ops {
 	status_t	(*read_byte)(void* context, uint8 address, uint8* value);
 	status_t	(*write_byte)(void* context, uint8 address, uint8 value);
 	void		(*delay_ms)(void* context, uint32 ms);
+	status_t	(*lock)(void* context);
+	void		(*unlock)(void* context);
 	void*		context;
 } sbs_ec_ops;
 

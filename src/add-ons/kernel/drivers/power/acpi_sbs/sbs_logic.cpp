@@ -1,5 +1,5 @@
 /*
- * Copyright 2026, Haiku, Inc. All rights reserved.
+ * Copyright 2026, Lionel Touati. All rights reserved.
  * Distributed under the terms of the MIT License.
  *
  * SPDX-License-Identifier: MIT
@@ -39,16 +39,11 @@ sbs_parse_ec_property(uint64 ecValue, uint8* baseOffset, uint8* queryBit)
 }
 
 
-status_t
-sbs_smbus_transaction(const sbs_ec_ops* ops, uint8 ecBase, uint8 protocol,
-	uint8 slaveAddr, uint8 command, uint8* data, size_t dataCapacity,
-	size_t* _dataLength)
+static status_t
+sbs_smbus_transaction_locked(const sbs_ec_ops* ops, uint8 ecBase,
+	uint8 protocol, uint8 slaveAddr, uint8 command, uint8* data,
+	size_t dataCapacity, size_t* _dataLength)
 {
-	if (ops == NULL || ops->read_byte == NULL || ops->write_byte == NULL
-		|| (uint32)ecBase + SBS_REG_SPACE_SIZE > 256 || slaveAddr > 0x7f) {
-		return B_BAD_VALUE;
-	}
-
 	bool isRead;
 	switch (protocol) {
 		case SBS_PROTO_WRITE_WORD:
@@ -153,6 +148,32 @@ sbs_smbus_transaction(const sbs_ec_ops* ops, uint8 ecBase, uint8 protocol,
 	if (_dataLength != NULL)
 		*_dataLength = toRead;
 	return B_OK;
+}
+
+
+status_t
+sbs_smbus_transaction(const sbs_ec_ops* ops, uint8 ecBase, uint8 protocol,
+	uint8 slaveAddr, uint8 command, uint8* data, size_t dataCapacity,
+	size_t* _dataLength)
+{
+	if (ops == NULL || ops->read_byte == NULL || ops->write_byte == NULL)
+		return B_BAD_VALUE;
+	if ((uint32)ecBase + SBS_REG_SPACE_SIZE > 256)
+		return B_BAD_VALUE;
+
+	if (ops->lock != NULL) {
+		status_t lockStatus = ops->lock(ops->context);
+		if (lockStatus != B_OK)
+			return lockStatus;
+	}
+
+	status_t status = sbs_smbus_transaction_locked(ops, ecBase, protocol,
+		slaveAddr, command, data, dataCapacity, _dataLength);
+
+	if (ops->unlock != NULL)
+		ops->unlock(ops->context);
+
+	return status;
 }
 
 

@@ -1,5 +1,5 @@
 /*
- * Copyright 2026, Haiku, Inc. All rights reserved.
+ * Copyright 2026, Lionel Touati. All rights reserved.
  * Distributed under the terms of the MIT License.
  *
  * SPDX-License-Identifier: MIT
@@ -36,13 +36,43 @@ struct mock_ec {
 	uint8	lastCommand;
 	uint8	lastWriteData[32];
 	uint8	lastWriteCount;
+	int		lockDepth;
+	int		lockCalls;
+	int		unlockCalls;
+	int		ioCalls;
+	bool	ioWhileUnlocked;
+	status_t	lockStatus;
 };
+
+
+static status_t
+mock_lock(void* context)
+{
+	mock_ec* ec = (mock_ec*)context;
+	ec->lockCalls++;
+	if (ec->lockStatus != B_OK)
+		return ec->lockStatus;
+	ec->lockDepth++;
+	return B_OK;
+}
+
+
+static void
+mock_unlock(void* context)
+{
+	mock_ec* ec = (mock_ec*)context;
+	ec->unlockCalls++;
+	ec->lockDepth--;
+}
 
 
 static status_t
 mock_read_byte(void* context, uint8 address, uint8* value)
 {
 	mock_ec* ec = (mock_ec*)context;
+	ec->ioCalls++;
+	if (ec->lockDepth <= 0)
+		ec->ioWhileUnlocked = true;
 	if (address == (uint8)(ec->base + SBS_REG_PROTOCOL)
 		&& ec->regs[address] != 0) {
 		if (ec->pollsUntilDone > 0) {
@@ -64,6 +94,9 @@ static status_t
 mock_write_byte(void* context, uint8 address, uint8 value)
 {
 	mock_ec* ec = (mock_ec*)context;
+	ec->ioCalls++;
+	if (ec->lockDepth <= 0)
+		ec->ioWhileUnlocked = true;
 	ec->regs[address] = value;
 	if (address == (uint8)(ec->base + SBS_REG_PROTOCOL))
 		ec->lastProtocol = value;
@@ -92,11 +125,15 @@ static void
 init_mock_ec(mock_ec* ec, sbs_ec_ops* ops, uint8 base)
 {
 	memset(ec, 0, sizeof(*ec));
+	memset(ops, 0, sizeof(*ops));
 	ec->base = base;
 	ec->finalStatus = SBS_STATUS_DONE | SBS_STATUS_OK;
+	ec->lockStatus = B_OK;
 	ops->read_byte = mock_read_byte;
 	ops->write_byte = mock_write_byte;
 	ops->delay_ms = mock_delay_ms;
+	ops->lock = mock_lock;
+	ops->unlock = mock_unlock;
 	ops->context = ec;
 }
 
@@ -292,6 +329,58 @@ test_decode_extended_info()
 }
 
 
+static void
+test_smbus_locking()
+{
+	mock_ec ec;
+	sbs_ec_ops ops;
+	uint8 buf[2] = { 0, 0 };
+
+	// Success: lock acquired once, all I/O happens under lock, then unlocked.
+	init_mock_ec(&ec, &ops, 0x20);
+	ec.replyBytes[0] = 0x11;
+	ec.replyBytes[1] = 0x22;
+	ec.replyCount = 2;
+	CHECK(sbs_smbus_transaction(&ops, 0x20, SBS_PROTO_READ_WORD,
+		SBS_ADDR_BATTERY, SBS_CMD_VOLTAGE, buf, sizeof(buf), NULL) == B_OK);
+	CHECK(ec.lockCalls == 1 && ec.unlockCalls == 1 && ec.lockDepth == 0
+		&& !ec.ioWhileUnlocked);
+
+	// Busy, IO error, and timeout must all release the lock cleanly.
+	init_mock_ec(&ec, &ops, 0x20);
+	ec.regs[0x20 + SBS_REG_PROTOCOL] = SBS_PROTO_READ_WORD;
+	ec.pollsUntilDone = 1000;
+	CHECK(sbs_smbus_transaction(&ops, 0x20, SBS_PROTO_READ_WORD,
+		SBS_ADDR_BATTERY, SBS_CMD_VOLTAGE, buf, sizeof(buf), NULL) == B_BUSY);
+	CHECK(ec.lockCalls == 1 && ec.unlockCalls == 1 && ec.lockDepth == 0
+		&& !ec.ioWhileUnlocked);
+
+	init_mock_ec(&ec, &ops, 0x20);
+	ec.finalStatus = SBS_STATUS_DONE | 0x10;
+	CHECK(sbs_smbus_transaction(&ops, 0x20, SBS_PROTO_READ_WORD,
+		SBS_ADDR_BATTERY, SBS_CMD_VOLTAGE, buf, sizeof(buf), NULL)
+		== B_IO_ERROR);
+	CHECK(ec.lockCalls == 1 && ec.unlockCalls == 1 && ec.lockDepth == 0
+		&& !ec.ioWhileUnlocked);
+
+	init_mock_ec(&ec, &ops, 0x20);
+	ec.pollsUntilDone = 100000;
+	CHECK(sbs_smbus_transaction(&ops, 0x20, SBS_PROTO_READ_WORD,
+		SBS_ADDR_BATTERY, SBS_CMD_VOLTAGE, buf, sizeof(buf), NULL)
+		== B_TIMED_OUT);
+	CHECK(ec.lockCalls == 1 && ec.unlockCalls == 1 && ec.lockDepth == 0
+		&& !ec.ioWhileUnlocked);
+
+	// Lock failure must abort before touching the EC and must not call unlock.
+	init_mock_ec(&ec, &ops, 0x20);
+	ec.lockStatus = B_TIMED_OUT;
+	CHECK(sbs_smbus_transaction(&ops, 0x20, SBS_PROTO_READ_WORD,
+		SBS_ADDR_BATTERY, SBS_CMD_VOLTAGE, buf, sizeof(buf), NULL)
+		== B_TIMED_OUT);
+	CHECK(ec.lockCalls == 1 && ec.unlockCalls == 0 && ec.ioCalls == 0);
+}
+
+
 #define RUN(test) \
 	do { \
 		sTests++; \
@@ -308,6 +397,7 @@ main()
 	RUN(test_smbus_read_and_write);
 	RUN(test_smbus_errors_and_timeouts);
 	RUN(test_smbus_read_block_bounds);
+	RUN(test_smbus_locking);
 	RUN(test_decode_state_and_scaling);
 	RUN(test_decode_extended_info);
 	printf("%d tests, %d failures\n", sTests, sFailures);
