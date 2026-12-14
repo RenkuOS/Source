@@ -952,16 +952,12 @@ BasicTerminalBuffer::DeleteChars(int32 numChars)
 {
 	fSoftWrappedCursor = false;
 
-	int32 left = fWidth - fCursor.x;
-
 	TerminalLine* line = _LineAt(fCursor.y);
-	if (numChars < left) {
+	if (fCursor.x + numChars < fWidth) {
+		int32 left = fWidth - fCursor.x - numChars;
 		memmove(line->cells + fCursor.x, line->cells + fCursor.x + numChars,
-			(left - numChars) * sizeof(TerminalCell));
-	} else {
-		numChars = left;
+			left * sizeof(TerminalCell));
 	}
-
 	for (int i = fWidth - 1; i >= fWidth - numChars; i--) {
 		line->cells[i].character = kNonCharacter;
 		line->cells[i].attributes = fAttributes;
