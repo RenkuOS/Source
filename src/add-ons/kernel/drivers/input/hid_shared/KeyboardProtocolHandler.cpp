@@ -10,6 +10,7 @@
 
 #include <interface/InterfaceDefs.h>
 #include <usb/USB_hid.h>
+#include <usb/USB_hid_page_consumer.h>
 #include <util/AutoLock.h>
 
 #include <debug.h>
@@ -63,6 +64,7 @@ KeyboardProtocolHandler::KeyboardProtocolHandler(HIDReport &inputReport,
 		"/", 512),
 	fInputReport(inputReport),
 	fOutputReport(outputReport),
+	fAppleFn(NULL),
 	fRepeatDelay(300000),
 	fRepeatRate(35000),
 	fCurrentRepeatDelay(B_INFINITE_TIMEOUT),
@@ -76,6 +78,7 @@ KeyboardProtocolHandler::KeyboardProtocolHandler(HIDReport &inputReport,
 	fHasDebugReader(false)
 {
 	mutex_init(&fLock, DEVICE_PATH_SUFFIX " keyboard");
+	memset(fRemappedKeys, 0, sizeof(fRemappedKeys));
 
 	// find modifiers and keys
 	bool debugUsable = false;
@@ -84,6 +87,12 @@ KeyboardProtocolHandler::KeyboardProtocolHandler(HIDReport &inputReport,
 		HIDReportItem *item = inputReport.ItemAt(i);
 		if (!item->HasData())
 			continue;
+
+		// Apple Vendor Top Case "Keyboard Fn" key (usage page 0x00ff, usage 0x0003)
+		if (item->UsagePage() == 0x00ff && item->UsageID() == 0x0003) {
+			fAppleFn = item;
+			continue;
+		}
 
 		if (item->UsagePage() == B_HID_USAGE_PAGE_KEYBOARD
 			|| item->UsagePage() == B_HID_USAGE_PAGE_CONSUMER
@@ -570,6 +579,10 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 			fCurrentKeys[i] = 0;
 	}
 
+	bool appleFnPressed = false;
+	if (fAppleFn != NULL && fAppleFn->Extract() == B_OK && fAppleFn->Valid())
+		appleFnPressed = fAppleFn->Data() != 0;
+
 	fInputReport.DoneProcessing();
 
 	static const uint32 kModifierTable[] = {
@@ -785,7 +798,37 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 			// a change occured
 			uint32 key = 0;
 			if (fKeys[i]->UsagePage() == B_HID_USAGE_PAGE_KEYBOARD) {
-				if (current[i] < kKeyTableSize)
+				bool remapped = false;
+				if (fAppleFn != NULL) {
+					if (!keyDown) {
+						for (uint32 r = 0; r < MAX_REMAPPED; r++) {
+							if (fRemappedKeys[r].hidCode == current[i]) {
+								key = fRemappedKeys[r].emittedKey;
+								fRemappedKeys[r].hidCode = 0;
+								fRemappedKeys[r].emittedKey = 0;
+								remapped = true;
+								break;
+							}
+						}
+					} else {
+						uint32 mapped = _MapAppleKey(current[i],
+							appleFnPressed);
+						if (mapped != 0) {
+							key = mapped;
+							remapped = true;
+							for (uint32 r = 0; r < MAX_REMAPPED; r++) {
+								if (fRemappedKeys[r].hidCode == 0
+									|| fRemappedKeys[r].hidCode == current[i]) {
+									fRemappedKeys[r].hidCode = current[i];
+									fRemappedKeys[r].emittedKey = mapped;
+									break;
+								}
+							}
+						}
+					}
+				}
+
+				if (!remapped && current[i] < kKeyTableSize)
 					key = kKeyTable[current[i]];
 
 				if (key == B_PAUSE_KEY && (modifiers & ALT_KEYS) != 0)
@@ -844,4 +887,65 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 
 	memcpy(fLastKeys, fCurrentKeys, fKeyCount * sizeof(uint16));
 	return B_OK;
+}
+
+
+/*static*/ uint32
+KeyboardProtocolHandler::_MapAppleKey(uint16 hidCode, bool fnPressed)
+{
+	if (!fnPressed) {
+		// Default Apple top-row media keys; hold Fn for standard F1..F12.
+		switch (hidCode) {
+			case 0x3a:	// F1: display brightness down
+				return (B_HID_USAGE_PAGE_CONSUMER << 16)
+					| B_HID_UID_CON_DISPLAY_BRIGHTNESS_DECREMENT;
+			case 0x3b:	// F2: display brightness up
+				return (B_HID_USAGE_PAGE_CONSUMER << 16)
+					| B_HID_UID_CON_DISPLAY_BRIGHTNESS_INCREMENT;
+			case 0x3e:	// F5: keyboard backlight down
+				return (B_HID_USAGE_PAGE_CONSUMER << 16)
+					| B_HID_UID_CON_KEYBOARD_BRIGHTNESS_DECREMENT;
+			case 0x3f:	// F6: keyboard backlight up
+				return (B_HID_USAGE_PAGE_CONSUMER << 16)
+					| B_HID_UID_CON_KEYBOARD_BRIGHTNESS_INCREMENT;
+			case 0x40:	// F7: previous track
+				return (B_HID_USAGE_PAGE_CONSUMER << 16)
+					| B_HID_UID_CON_SCAN_PREVIOUS_TRACK;
+			case 0x41:	// F8: play/pause
+				return (B_HID_USAGE_PAGE_CONSUMER << 16)
+					| B_HID_UID_CON_PLAY_PAUSE;
+			case 0x42:	// F9: next track
+				return (B_HID_USAGE_PAGE_CONSUMER << 16)
+					| B_HID_UID_CON_SCAN_NEXT_TRACK;
+			case 0x43:	// F10: mute
+				return (B_HID_USAGE_PAGE_CONSUMER << 16)
+					| B_HID_UID_CON_MUTE;
+			case 0x44:	// F11: volume down
+				return (B_HID_USAGE_PAGE_CONSUMER << 16)
+					| B_HID_UID_CON_VOLUME_DECREMENT;
+			case 0x45:	// F12: volume up
+				return (B_HID_USAGE_PAGE_CONSUMER << 16)
+					| B_HID_UID_CON_VOLUME_INCREMENT;
+			default:
+				return 0;
+		}
+	}
+
+	// Fn + navigation / editing keys missing from compact Apple keyboards
+	switch (hidCode) {
+		case 0x2a:	// Fn+Backspace -> Delete
+			return 0x34;
+		case 0x28:	// Fn+Enter -> Insert
+			return 0x1f;
+		case 0x52:	// Fn+Up -> Page Up
+			return 0x21;
+		case 0x51:	// Fn+Down -> Page Down
+			return 0x36;
+		case 0x50:	// Fn+Left -> Home
+			return 0x20;
+		case 0x4f:	// Fn+Right -> End
+			return 0x35;
+		default:
+			return 0;
+	}
 }
