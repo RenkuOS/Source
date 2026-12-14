@@ -501,6 +501,64 @@ test_select_preferred_hotplug_mode()
 	CHECK(hsw_mode_from_edid_timing(&qhd, B_RGB32, &out) == false);
 }
 
+static void
+test_edp_backlight_dpms_power()
+{
+	mock_mmio mmio;
+	hsw_mmio_ops ops;
+	init_mock_mmio(mmio, ops);
+
+	// Simulate Apple EFI cold-boot state: CPU PWM active, PCH override off,
+	// panel VDD (bit 0) and backlight enable (bit 2) both set.
+	reg_slot(mmio, HSW_PCH_PANEL_CONTROL_REG) = 0xabcd0005u;
+	reg_slot(mmio, HSW_BLC_PWM_PCH_CTL1_REG) = HSW_BLM_PWM_ENABLE;
+	reg_slot(mmio, HSW_BLC_PWM_PCH_CTL2_REG) = 0x05620000u;
+	reg_slot(mmio, HSW_BLC_PWM_CPU_CTL2_REG) = HSW_BLM_PWM_ENABLE;
+	reg_slot(mmio, HSW_BLC_PWM_CPU_CTL_REG) = 0x00000280u;
+
+	hsw_backlight_state state;
+	memset(&state, 0, sizeof(state));
+
+	// Enabling when never disabled must be a 0-write no-op
+	hsw_set_edp_backlight_power(&ops, true, &state);
+	CHECK(mmio.writeCount == 0 && !state.saved);
+
+	// Disable backlight (DPMS off / clamshell)
+	hsw_set_edp_backlight_power(&ops, false, &state);
+	CHECK(state.saved);
+	// Bit 0 (panel VDD) MUST remain 1; bit 2 (backlight) MUST be 0
+	CHECK((reg_slot(mmio, HSW_PCH_PANEL_CONTROL_REG) & 0x00000005u) == 1u);
+	// PWM enable cleared, override preserved, period preserved, duty zeroed
+	CHECK((reg_slot(mmio, HSW_BLC_PWM_PCH_CTL1_REG) & HSW_BLM_PWM_ENABLE) == 0);
+	CHECK((reg_slot(mmio, HSW_BLC_PWM_PCH_CTL1_REG)
+		& HSW_BLM_PCH_OVERRIDE_ENABLE) != 0);
+	CHECK(reg_slot(mmio, HSW_BLC_PWM_PCH_CTL2_REG) == 0x05620000u);
+	CHECK((reg_slot(mmio, HSW_BLC_PWM_CPU_CTL2_REG) & HSW_BLM_PWM_ENABLE) == 0);
+	// Saved state captured the original CPU duty cycle (0x0280) + period (0x0562)
+	CHECK(state.pchCtl2 == 0x05620280u);
+
+	// Second disable must be idempotent (0 writes, preserves saved state)
+	mmio.writeCount = 0;
+	hsw_set_edp_backlight_power(&ops, false, &state);
+	CHECK(mmio.writeCount == 0 && state.pchCtl2 == 0x05620280u);
+
+	// Re-enable restores PWM first, then PANEL_CONTROL backlight bit
+	mmio.writeCount = 0;
+	hsw_set_edp_backlight_power(&ops, true, &state);
+	CHECK(!state.saved);
+	CHECK(reg_slot(mmio, HSW_BLC_PWM_PCH_CTL2_REG) == 0x05620280u);
+	CHECK((reg_slot(mmio, HSW_BLC_PWM_PCH_CTL1_REG) & HSW_BLM_PWM_ENABLE) != 0);
+	CHECK((reg_slot(mmio, HSW_PCH_PANEL_CONTROL_REG) & 0x00000005u) == 5u);
+	int wCtl2 = find_write(mmio, HSW_BLC_PWM_PCH_CTL2_REG, 0);
+	int wCtl1 = find_write(mmio, HSW_BLC_PWM_PCH_CTL1_REG, 0);
+	int wPanel = find_write(mmio, HSW_PCH_PANEL_CONTROL_REG, 0);
+	CHECK(wCtl2 >= 0 && wCtl1 > wCtl2 && wPanel > wCtl1);
+
+	// NULL safety
+	hsw_set_edp_backlight_power(NULL, false, &state);
+	hsw_set_edp_backlight_power(&ops, false, NULL);
+}
+
 #define RUN(test) do { sTests++; int b = sFailures; test(); \
 	printf("%s %s\n", sFailures == b ? "ok    " : "FAILED", #test); } while (0)
 
@@ -515,6 +573,7 @@ main()
 	RUN(test_hdmi_hpd_live_detection);
 	RUN(test_hpd_irq_enable_handle_disable);
 	RUN(test_select_preferred_hotplug_mode);
+	RUN(test_edp_backlight_dpms_power);
 	printf("%d tests, %d failures\n", sTests, sFailures);
 	return sFailures == 0 ? 0 : 1;
 }

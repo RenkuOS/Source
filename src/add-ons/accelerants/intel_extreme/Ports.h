@@ -75,6 +75,7 @@ virtual	uint32						MaxPixelClock() { return 0; }
 virtual	bool						SupportsPixelClock(uint32 pixelClock) { return true; }
 virtual	bool						KeepWhenDisconnected() { return false; }
 virtual	bool						RefreshConnection() { return false; }
+virtual	bool						IsInternalPanel() { return false; }
 
 protected:
 		void						_SetName(const char* name);
@@ -143,6 +144,7 @@ virtual	uint32						Type() const
 										{ return INTEL_PORT_TYPE_LVDS; }
 
 virtual	bool						IsConnected();
+virtual	bool						IsInternalPanel() { return true; }
 
 virtual status_t					SetDisplayMode(display_mode* mode,
 										uint32 colorMode);
@@ -227,6 +229,7 @@ virtual	uint32						Type() const
 										{ return INTEL_PORT_TYPE_eDP; }
 
 virtual	bool						IsConnected();
+virtual	bool						IsInternalPanel() { return true; }
 };
 
 
@@ -248,6 +251,8 @@ virtual status_t					SetupI2cFallback(struct i2c_bus *bus);
 virtual	bool						IsConnected();
 virtual	bool						KeepWhenDisconnected();
 virtual	bool						RefreshConnection();
+virtual	bool						IsInternalPanel()
+										{ return _IsInternalPanel(); }
 
 virtual status_t					SetDisplayMode(display_mode* mode,
 										uint32 colorMode);

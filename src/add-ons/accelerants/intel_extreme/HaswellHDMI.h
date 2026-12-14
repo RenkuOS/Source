@@ -39,7 +39,18 @@ enum {
 	HSW_TRANS_EDP_CONF_REG		= 0x7f008,
 	HSW_SDEISR_REG				= 0xc4000,
 	HSW_SHOTPLUG_CTL_REG		= 0xc4030,
+	HSW_PCH_PANEL_CONTROL_REG	= 0xc7204,
+	HSW_BLC_PWM_CPU_CTL2_REG	= 0x48250,
+	HSW_BLC_PWM_CPU_CTL_REG		= 0x48254,
+	HSW_BLC_PWM_PCH_CTL1_REG	= 0xc8250,
+	HSW_BLC_PWM_PCH_CTL2_REG	= 0xc8254,
 };
+
+// PCH panel control backlight enable bit (bit 2; never touch bit 0 VDD on eDP)
+#define HSW_PANEL_CONTROL_BACKLIGHT	(1u << 2)
+#define HSW_PANEL_REGISTER_UNLOCK	0xabcd0000u
+#define HSW_BLM_PWM_ENABLE			(1u << 31)
+#define HSW_BLM_PCH_OVERRIDE_ENABLE	(1u << 30)
 
 // Haswell LPT PCH hot-plug status W1C bits in SHOTPLUG_CTL (do not clear on enable)
 #define HSW_SHOTPLUG_STATUS_MASK	0x00030303u
@@ -75,6 +86,14 @@ typedef struct hsw_mmio_ops {
 	void	(*delay_us)(void* ctx, uint32 us);
 	void*	ctx;
 } hsw_mmio_ops;
+
+// Saved pre-DPMS Haswell LPT eDP backlight register state
+typedef struct hsw_backlight_state {
+	bool	saved;
+	uint32	pchCtl1;
+	uint32	pchCtl2;
+	uint32	panelCtl;
+} hsw_backlight_state;
 
 uint32		hsw_wrpll_ctl_value(uint32 pixelClockKHz, uint32* _r2,
 				uint32* _n2, uint32* _p);
@@ -115,5 +134,7 @@ status_t	hsw_finish_enable_hdmi(const hsw_mmio_ops* ops, uint32 ddi,
 				uint32 transcoder, uint32 preservedBufCtl);
 void		hsw_disable_hdmi(const hsw_mmio_ops* ops, uint32 ddi,
 				uint32 transcoder);
+void		hsw_set_edp_backlight_power(const hsw_mmio_ops* ops, bool enable,
+				hsw_backlight_state* state);
 
 #endif	// HASWELL_HDMI_H
