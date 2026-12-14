@@ -162,13 +162,7 @@ FileSystemVisitor::Next()
 		// push it on the stack
 		if ((fFlags & VISIT_ATTRIBUTE_DIRECTORIES)
 				&& !inode->Attributes().IsZero()) {
-			fStack.Push(inode->Attributes());
-
-			// We may already be keeping the associated Vnode, so we can't
-			// just call vnode.Keep() here, but rather acquire another reference
-			// to it specifically.
-			Vnode attrNode(fVolume, inode->Attributes());
-			attrNode.Keep();
+			_PushAttributeDirectory(inode);
 		}
 
 		bool visitingCurrentDirectory = inode->BlockRun() == fCurrent;
@@ -194,7 +188,7 @@ FileSystemVisitor::Next()
 	- \c VISIT_ATTRIBUTE_DIRECTORIES :	Visit the attribute directory and
 										attributes of files that have them.
 */
-void
+status_t
 FileSystemVisitor::Start(uint32 flags)
 {
 	// initialize state
@@ -207,14 +201,19 @@ FileSystemVisitor::Start(uint32 flags)
 
 	if (fFlags & VISIT_REGULAR) {
 		Vnode vnode(fVolume, fVolume->Root());
+		if (vnode.InitCheck() != B_OK)
+			return vnode.InitCheck();
+
 		vnode.Keep();
 		fStack.Push(fVolume->Root());
 	}
 
 	if (fFlags & VISIT_INDICES) {
 		Vnode vnode(fVolume, fVolume->Indices());
-		vnode.Keep();
-		fStack.Push(fVolume->Indices());
+		if (vnode.InitCheck() == B_OK) {
+			vnode.Keep();
+			fStack.Push(fVolume->Indices());
+		}
 	}
 
 	if (fFlags & VISIT_REMOVED) {
@@ -223,10 +222,27 @@ FileSystemVisitor::Start(uint32 flags)
 		InodeList::Iterator iterator = fVolume->RemovedInodes().GetIterator();
 		while (Inode* inode = iterator.Next()) {
 			Vnode vnode(fVolume, inode->ID());
-			vnode.Keep();
-			fStack.Push(inode->BlockRun());
+			if (vnode.InitCheck() == B_OK) {
+				vnode.Keep();
+				fStack.Push(inode->BlockRun());
+				continue;
+			}
+
+			// The VFS is freeing this vnode already, but the inode still owns
+			// its blocks and attributes: bfs_remove_vnode() frees them, and
+			// removes the inode from the list, in a transaction.
+			status_t status = OpenRemovedInodeFailed(vnode.InitCheck(), inode);
+			if (status != B_OK)
+				return status;
+
+			if ((fFlags & VISIT_ATTRIBUTE_DIRECTORIES) != 0
+				&& !inode->Attributes().IsZero()) {
+				_PushAttributeDirectory(inode);
+			}
 		}
 	}
+
+	return B_OK;
 }
 
 
@@ -307,6 +323,17 @@ FileSystemVisitor::OpenInodeFailed(status_t reason, ino_t id, Inode* parent,
 }
 
 
+/*!	Called by Start() for a removed inode whose vnode cannot be opened anymore,
+	because the VFS is freeing it. The inode is only valid during this call, and
+	only while the volume's journal is locked.
+*/
+status_t
+FileSystemVisitor::OpenRemovedInodeFailed(status_t reason, Inode* inode)
+{
+	return B_OK;
+}
+
+
 /*! Called when opening a b+tree fails.
 
 	\return
@@ -332,4 +359,27 @@ status_t
 FileSystemVisitor::TreeIterationFailed(status_t reason, Inode* parent)
 {
 	return B_OK;
+}
+
+
+//	#pragma mark - private
+
+
+void
+FileSystemVisitor::_PushAttributeDirectory(Inode* inode)
+{
+	// We may already be keeping the associated Vnode, so we can't
+	// just call vnode.Keep() here, but rather acquire another reference
+	// to it specifically. A node on the stack holds a reference, so
+	// push the attribute directory only if it could be opened.
+	Vnode attrNode(fVolume, inode->Attributes());
+	if (attrNode.InitCheck() == B_OK) {
+		attrNode.Keep();
+		fStack.Push(inode->Attributes());
+	} else {
+		FATAL(("Could not open the attribute directory %" B_PRIdOFF
+			" of inode %" B_PRIdINO ": %s\n",
+			fVolume->ToBlock(inode->Attributes()), inode->ID(),
+			strerror(attrNode.InitCheck())));
+	}
 }
