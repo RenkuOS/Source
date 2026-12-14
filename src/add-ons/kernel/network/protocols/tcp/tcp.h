@@ -241,7 +241,18 @@ enum tcp_option_kind {
 };
 
 #define TCP_MAX_WINDOW_SHIFT	14
+// conversion factor between usec system time and msec tcp time
 #define TCP_TIMESTAMP_FACTOR	1000
+
+// The socket layer compensates for half-open connections that never complete:
+// pending children are accepted up to 1.5 times the listen backlog, plus one
+// because the historical check is strict. SYN-cache entries share that budget
+// with the children materialized from them.
+inline uint32
+tcp_pending_backlog_limit(uint32 backlog)
+{
+	return 3 * backlog / 2 + 1;
+}
 
 enum {
 	TCP_HAS_WINDOW_SCALE	= 1 << 0,
