@@ -30,7 +30,10 @@
 
 
 #define MAX_SOCKET_ADDRESS_LENGTH	(sizeof(sockaddr_storage))
-#define MAX_SOCKET_OPTION_LENGTH	128
+// Must be large enough for the largest standard socket option structure.
+// The RFC 3678 multicast group_req is 136 bytes and group_source_req is
+// 264 bytes, because sockaddr_storage is 128 bytes.
+#define MAX_SOCKET_OPTION_LENGTH	512
 #define MAX_ANCILLARY_DATA_LENGTH	1024
 
 #define GET_SOCKET_FD_OR_RETURN(fd, kernel, descriptor)	\
