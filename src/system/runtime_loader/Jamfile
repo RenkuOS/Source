@@ -29,11 +29,20 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			USING_LIBGCC=1
 		;
 
-		# arm64 gets memmove from libruntime_loader_arm64.a instead.
-		local memmoveObject
-			= <src!system!libroot!posix!musl!string!$(architecture)>memmove.o ;
+		# arm64 gets memmove, strchr, strchrnul and strrchr from
+		# libruntime_loader_arm64.a instead.
+		local muslString
+			= <src!system!libroot!posix!musl!string!$(architecture)> ;
+		local memmoveObject = $(muslString)memmove.o ;
+		local strchrObject = $(muslString)strchr.o ;
+		local strchrnulObject = $(muslString)strchrnul.o ;
+		local strrchrObject
+			= <src!system!libroot!posix!string!$(architecture)>strrchr.o ;
 		if $(TARGET_ARCH) = arm64 {
 			memmoveObject = ;
+			strchrObject = ;
+			strchrnulObject = ;
+			strrchrObject = ;
 		}
 
 		AddResources [ MultiArchDefaultGristFiles runtime_loader ]
@@ -63,8 +72,8 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			$(memmoveObject)
 			<src!system!libroot!posix!musl!string!$(architecture)>stpcpy.o
 			<src!system!libroot!posix!musl!string!$(architecture)>strcat.o
-			<src!system!libroot!posix!musl!string!$(architecture)>strchr.o
-			<src!system!libroot!posix!musl!string!$(architecture)>strchrnul.o
+			$(strchrObject)
+			$(strchrnulObject)
 			<src!system!libroot!posix!musl!string!$(architecture)>strcpy.o
 			<src!system!libroot!posix!musl!string!$(architecture)>strcspn.o
 			<src!system!libroot!posix!musl!string!$(architecture)>strlcat.o
@@ -81,7 +90,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			<src!system!libroot!posix!string!$(architecture)>strdup.o
 			<src!system!libroot!posix!string!$(architecture)>strerror.o
 			<src!system!libroot!posix!string!$(architecture)>strncmp.o
-			<src!system!libroot!posix!string!$(architecture)>strrchr.o
+			$(strrchrObject)
 		;
 
 		SEARCH on [ FGristFiles kernel_cpp.cpp ]

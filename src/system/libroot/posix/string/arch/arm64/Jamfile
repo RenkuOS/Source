@@ -10,6 +10,9 @@ for architectureObject in [ MultiArchSubDirSetup arm64 ] {
 		MergeObject <$(architecture)>posix_string_arch_$(TARGET_ARCH).o :
 			memcpy.S
 			memset.S
+			strchr.S
+			strchrnul.S
+			strrchr.S
 			;
 	}
 }
