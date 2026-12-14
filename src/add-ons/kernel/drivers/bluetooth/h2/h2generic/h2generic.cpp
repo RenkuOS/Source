@@ -80,6 +80,8 @@ usb_support_descriptor supported_devices[] = {
 	{ 0, 0, 0, 0x05ac, 0x821a },
 	// Apple MacMini5,1
 	{ 0, 0, 0, 0x05ac, 0x8281 },
+	// Apple MacBookPro11,x, MacMini7,1, iMac14,x (BCM20702B0)
+	{ 0, 0, 0, 0x05ac, 0x8289 },
 
 	// AVM BlueFRITZ! USB v2.0
 	{ 0, 0, 0, 0x057c, 0x3800 },
