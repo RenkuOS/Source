@@ -219,6 +219,20 @@ MulticastFilter<Addressing>::GetState(const AddressType &groupAddress,
 }
 
 
+/*!	Returns the group this filter joined on the interface with the given
+	index, without looking the interface up: it works while the interface
+	is going down or after it was removed, as the group still holds a
+	reference to it.
+*/
+template<typename Addressing>
+typename MulticastFilter<Addressing>::GroupInterface *
+MulticastFilter<Addressing>::FindState(const AddressType &groupAddress,
+	uint32 interfaceIndex)
+{
+	return fStates.Lookup(std::make_pair(&groupAddress, interfaceIndex));
+}
+
+
 template<typename Addressing> void
 MulticastFilter<Addressing>::ReturnState(GroupInterface *state)
 {

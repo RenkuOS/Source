@@ -228,6 +228,8 @@ public:
 
 	status_t GetState(const AddressType &groupAddress,
 		net_interface *interface, GroupInterface* &state, bool create);
+	GroupInterface *FindState(const AddressType &groupAddress,
+		uint32 interfaceIndex);
 	void ReturnState(GroupInterface *state);
 	void ClearStates();
 

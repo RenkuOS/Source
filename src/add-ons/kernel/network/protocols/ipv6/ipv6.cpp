@@ -1095,6 +1095,29 @@ ipv6_delta_membership(ipv6_protocol* protocol, int option,
 }
 
 
+/*!	Leaves the group \a protocol joined on the interface with the given
+	index, using the interface the group holds. It works when that index no
+	longer gives an interface: while it goes down (ndp_remove_local() leaves
+	the solicited-node groups then) or after it was removed.
+*/
+static status_t
+ipv6_leave_group(ipv6_protocol* protocol, uint32 interfaceIndex,
+	const in6_addr* groupAddr)
+{
+	MutexLocker _(sMulticastGroupsLock);
+
+	IPv6MulticastFilter &filter = protocol->multicast_filter;
+	IPv6GroupInterface* state = filter.FindState(*groupAddr, interfaceIndex);
+	if (state == NULL)
+		return B_DEVICE_NOT_FOUND;
+
+	status_t status = ipv6_delta_group(state, IPV6_LEAVE_GROUP,
+		state->Interface(), NULL);
+	filter.ReturnState(state);
+	return status;
+}
+
+
 static net_interface*
 get_multicast_interface(const in6_addr* groupAddr)
 {
@@ -1129,8 +1152,14 @@ ipv6_delta_membership(ipv6_protocol* protocol, int option,
 	else
 		interface = sDatalinkModule->get_interface(sDomain, interfaceIndex);
 
-	if (interface == NULL)
+	if (interface == NULL) {
+		// get_interface() refuses an interface that is going down, so a
+		// group joined on it could never be left, and its reference would
+		// keep the interface from being freed
+		if (option == IPV6_LEAVE_GROUP && interfaceIndex != 0)
+			return ipv6_leave_group(protocol, interfaceIndex, groupAddr);
 		return B_DEVICE_NOT_FOUND;
+	}
 
 	status_t status = ipv6_delta_membership(protocol, option, interface,
 		groupAddr, sourceAddr);
