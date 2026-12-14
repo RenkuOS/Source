@@ -6,6 +6,8 @@
 
 #include <arch/debug.h>
 
+#include <limits.h>
+
 #include <arch_cpu.h>
 #include <debug.h>
 #include <debug_heap.h>
@@ -59,6 +61,87 @@ get_next_frame(addr_t fp, addr_t *next, addr_t *ip)
 
 	*next = frame[0];
 	*ip = frame[1];
+	return B_OK;
+}
+
+
+static iframe_stack*
+get_iframe_stack(Thread* thread)
+{
+	// We don't have a thread pointer early in the boot process
+	return thread != NULL ? &thread->arch_info.iframes : &gBootFrameStack;
+}
+
+
+static iframe*
+get_current_iframe(Thread* thread)
+{
+	iframe_stack* stack = get_iframe_stack(thread);
+	if (stack->index <= 0)
+		return NULL;
+
+	return stack->frames[stack->index - 1];
+}
+
+
+/*!	Returns the iframe of \a thread at address \a fp, or \c NULL if \a fp is
+	not one of its live iframes. The exception entry code makes the handler's
+	frame record point at the iframe, so this tells iframes from plain frame
+	records exactly.
+*/
+static iframe*
+find_iframe(Thread* thread, addr_t fp)
+{
+	iframe_stack* stack = get_iframe_stack(thread);
+	for (int32 i = stack->index - 1; i >= 0; i--) {
+		if ((addr_t)stack->frames[i] == fp)
+			return stack->frames[i];
+	}
+
+	return NULL;
+}
+
+
+/*!	Returns whether [address, address + size) lies in the usable part of
+	\a thread's kernel stack, i.e. without its guard pages.
+*/
+static bool
+is_kernel_stack_range(Thread* thread, addr_t address, size_t size)
+{
+	// Early in the boot process we have no thread or no stack bounds yet,
+	// but then we are on the kernel stack for sure.
+	if (thread == NULL || thread->kernel_stack_top == 0)
+		return IS_KERNEL_ADDRESS(address);
+
+	addr_t base = thread->kernel_stack_base
+		+ KERNEL_STACK_GUARD_PAGES * B_PAGE_SIZE;
+	return address >= base && address + size > address
+		&& address + size <= thread->kernel_stack_top;
+}
+
+
+/*!	Reads the frame record at \a fp. Safe to be called with interrupts
+	disabled, but not from the kernel debugger (use get_next_frame() there).
+*/
+static status_t
+get_next_frame_no_debugger(Thread* thread, addr_t fp, bool onKernelStack,
+	addr_t* _next, addr_t* _ip)
+{
+	if ((fp & (sizeof(addr_t) - 1)) != 0)
+		return B_BAD_ADDRESS;
+
+	addr_t frame[2]; // [0] = saved fp, [1] = return address
+	if (onKernelStack) {
+		if (!is_kernel_stack_range(thread, fp, sizeof(frame)))
+			return B_BAD_ADDRESS;
+		memcpy(frame, (void*)fp, sizeof(frame));
+	} else if (!IS_USER_ADDRESS(fp)
+		|| user_memcpy(frame, (void*)fp, sizeof(frame)) != B_OK) {
+		return B_BAD_ADDRESS;
+	}
+
+	*_next = frame[0];
+	*_ip = frame[1];
 	return B_OK;
 }
 
@@ -366,18 +449,117 @@ arch_debug_stack_trace(void)
 }
 
 
+/*!	Captures a stack trace (the return addresses) of the current thread.
+	Safe to be called with interrupts disabled (e.g. from the profiling timer),
+	but not from the kernel debugger.
+
+	Frame records are followed through x29. An exception handler's frame
+	record points at its iframe, which is recognized by its address being in
+	the thread's iframe stack; the walk then continues with the interrupted
+	pc and x29 saved in it. Kernel frame records are only read within the
+	usable part of the thread's kernel stack, user ones only with
+	user_memcpy(). Frame pointers must strictly increase, except where the
+	walk crosses into userland, which guarantees termination on corrupt
+	chains.
+
+	\param returnAddresses The array the return address shall be written to.
+	\param maxCount The maximum number of return addresses to be captured.
+	\param skipIframes The number of interrupt frames that shall be skipped. If
+		greater than 0, \a skipFrames is ignored.
+	\param skipFrames The number of stack frames that shall be skipped.
+	\param flags A combination of one or two of the following:
+		- \c STACK_TRACE_KERNEL: Capture kernel return addresses.
+		- \c STACK_TRACE_USER: Capture user return addresses.
+	\return The number of return addresses written to the given array.
+*/
 int32
 arch_get_stack_trace(addr_t* returnAddresses, int32 maxCount,
 	int32 skipIframes, int32 skipFrames, uint32 flags)
 {
-	return 0;
+	// Keep skipping normal stack frames until we've skipped the iframes we're
+	// supposed to skip.
+	if (skipIframes > 0)
+		skipFrames = INT_MAX;
+
+	Thread* thread = thread_get_current_thread();
+	int32 count = 0;
+	addr_t fp = arm64_get_fp();
+	bool onKernelStack = true;
+
+	if ((flags & (STACK_TRACE_KERNEL | STACK_TRACE_USER)) == STACK_TRACE_USER) {
+		iframe* frame = thread != NULL ? arm64_get_user_iframe(thread) : NULL;
+		if (frame == NULL)
+			return 0;
+
+		fp = (addr_t)frame;
+	}
+
+	while (fp != 0 && count < maxCount) {
+		if (!onKernelStack && (flags & STACK_TRACE_USER) == 0)
+			break;
+
+		addr_t ip;
+		addr_t nextFp;
+		bool toUser = false;
+
+		iframe* frame = onKernelStack ? find_iframe(thread, fp) : NULL;
+		if (frame != NULL) {
+			ip = frame->elr;
+			nextFp = frame->fp;
+			toUser = (frame->spsr & PSR_M_MASK) == PSR_M_EL0t;
+
+			if (skipIframes > 0) {
+				if (--skipIframes == 0)
+					skipFrames = 0;
+			}
+		} else {
+			if (get_next_frame_no_debugger(thread, fp, onKernelStack, &nextFp,
+					&ip) != B_OK) {
+				break;
+			}
+
+			// a kernel frame record can only hold a kernel return address
+			if (onKernelStack && !IS_KERNEL_ADDRESS(ip))
+				break;
+		}
+
+		if (ip == 0)
+			break;
+
+		if (skipFrames > 0)
+			skipFrames--;
+		else
+			returnAddresses[count++] = ip;
+
+		// Callers' frames are at higher addresses on the same stack.
+		if (toUser)
+			onKernelStack = false;
+		else if (nextFp <= fp)
+			break;
+
+		fp = nextFp;
+	}
+
+	return count;
 }
 
 
+/*!	Returns the program counter of the currently debugged (respectively this)
+	thread where the innermost interrupts happened. \a _isSyscall, if specified,
+	is set to whether this interrupt frame was created by a syscall. Returns
+	\c NULL, if there's no such frame; \a _isSyscall won't be set in this case.
+*/
 void*
 arch_debug_get_interrupt_pc(bool* _isSyscall)
 {
-	return NULL;
+	iframe* frame = get_current_iframe(debug_get_debugged_thread());
+	if (frame == NULL)
+		return NULL;
+
+	if (_isSyscall != NULL)
+		*_isSyscall = ESR_ELx_EXCEPTION(frame->esr) == EXCP_SVC64;
+
+	return (void*)(addr_t)frame->elr;
 }
 
 
