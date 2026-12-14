@@ -103,7 +103,7 @@ AppleTouchpadProtocolHandler::AppleTouchpadProtocolHandler(HIDDevice* device,
 	fHasPacket(false),
 	fFrameCount(0),
 	fFrameButtons(0),
-	fLastReportTime(0),
+	fStaleWaitElapsed(0),
 	fLastEmitTime(0)
 {
 	mutex_init(&fLock, "apple touchpad");
@@ -302,6 +302,25 @@ AppleTouchpadProtocolHandler::Control(uint32* cookie, uint32 op, void* buffer,
 }
 
 
+bool
+AppleTouchpadProtocolHandler::_ConsumePendingPacket(status_t& packetStatus,
+	size_t& packetLength, bool& gotPacket)
+{
+	InterruptsSpinLocker locker(fPacketLock);
+	if (!fHasPacket)
+		return false;
+
+	packetStatus = fPacketStatus;
+	packetLength = fPacketLength;
+	if (packetStatus == B_OK && packetLength > 0) {
+		memcpy(fWorkPacket, fPacket, packetLength);
+		gotPacket = true;
+	}
+	fHasPacket = false;
+	return true;
+}
+
+
 status_t
 AppleTouchpadProtocolHandler::_ReadMovement(touchpad_movement* movement,
 	bigtime_t timeout, uint32* cookie)
@@ -319,65 +338,72 @@ AppleTouchpadProtocolHandler::_ReadMovement(touchpad_movement* movement,
 		if (fTracker.PopPendingMovement(movement))
 			return B_OK;
 
-		now = system_time();
-		bigtime_t wait = deadline == B_INFINITE_TIMEOUT
-			? B_INFINITE_TIMEOUT : max_c(deadline - now, (bigtime_t)0);
 		bool contactsDown = fTracker.HasActiveContacts();
-		bigtime_t staleTime = fLastReportTime + kTouchpadStaleContactTimeout;
-		bool mayGoStale = contactsDown
-			&& (wait == B_INFINITE_TIMEOUT || now + wait >= staleTime);
-		if (mayGoStale)
-			wait = max_c(staleTime - now, (bigtime_t)0);
+		if (!contactsDown)
+			fStaleWaitElapsed = 0;
 
 		size_t packetLength = 0;
 		status_t packetStatus = B_ERROR;
 		bool gotPacket = false;
+		bool staleExpired = false;
 
-		{
+		// Consume any packet that already completed while no reader was
+		// waiting (e.g. after a previous read timed out or was interrupted).
+		if (!_ConsumePendingPacket(packetStatus, packetLength, gotPacket)) {
+			now = system_time();
+			bigtime_t wait = deadline == B_INFINITE_TIMEOUT
+				? B_INFINITE_TIMEOUT : max_c(deadline - now, (bigtime_t)0);
+			bigtime_t staleRemaining = max_c(
+				kTouchpadStaleContactTimeout - fStaleWaitElapsed, (bigtime_t)0);
+			bool mayGoStale = contactsDown
+				&& (wait == B_INFINITE_TIMEOUT || wait >= staleRemaining);
+			if (mayGoStale)
+				wait = staleRemaining;
+
 			ConditionVariableEntry entry;
 			fPacketReady.Add(&entry);
 
-			{
-				InterruptsSpinLocker locker(fPacketLock);
-				fHasPacket = false;
-			}
+			if (!_ConsumePendingPacket(packetStatus, packetLength, gotPacket)) {
+				status_t status = Device()->MaybeScheduleTransfer(NULL);
+				if (status != B_OK) {
+					if (status == B_DEV_NOT_READY || status == ENODEV)
+						return B_DEV_NOT_READY;
+					snooze(10000);
+					continue;
+				}
 
-			status_t status = Device()->MaybeScheduleTransfer(NULL);
-			if (status != B_OK) {
-				if (status == B_DEV_NOT_READY || status == ENODEV)
-					return B_DEV_NOT_READY;
-				snooze(10000);
-				continue;
-			}
-
-			status = entry.Wait(B_RELATIVE_TIMEOUT | B_CAN_INTERRUPT, wait);
-			if (status == B_TIMED_OUT || status == B_WOULD_BLOCK) {
-				if (!mayGoStale)
-					return B_TIMED_OUT;
-				fFrameCount = 0;
-				fFrameButtons = 0;
-			} else if (status == B_INTERRUPTED) {
-				return status;
-			} else if (status != B_OK) {
-				snooze(10000);
-				continue;
-			} else {
-				InterruptsSpinLocker locker(fPacketLock);
-				packetStatus = fPacketStatus;
-				packetLength = fPacketLength;
-				if (fHasPacket && packetStatus == B_OK && packetLength > 0) {
-					memcpy(fWorkPacket, fPacket, packetLength);
-					gotPacket = true;
+				bigtime_t waitStart = system_time();
+				status = entry.Wait(B_RELATIVE_TIMEOUT | B_CAN_INTERRUPT, wait);
+				if (status == B_TIMED_OUT || status == B_WOULD_BLOCK) {
+					if (!mayGoStale) {
+						if (contactsDown) {
+							fStaleWaitElapsed += max_c(
+								system_time() - waitStart, (bigtime_t)0);
+						}
+						return B_TIMED_OUT;
+					}
+					staleExpired = true;
+					fStaleWaitElapsed = 0;
+					fFrameCount = 0;
+					fFrameButtons = 0;
+				} else if (status == B_INTERRUPTED) {
+					return status;
+				} else if (status != B_OK) {
+					snooze(10000);
+					continue;
+				} else {
+					_ConsumePendingPacket(packetStatus, packetLength,
+						gotPacket);
 				}
 			}
 		}
 
 		if (gotPacket) {
-			fLastReportTime = system_time();
+			fStaleWaitElapsed = 0;
 			if (!_ParsePacket(fWorkPacket, packetLength))
 				continue;
-		} else if (mayGoStale && fTracker.HasActiveContacts()) {
-			// Stale timeout expired with contacts down: release them
+		} else if (staleExpired) {
+			// Active wait reached stale timeout with contacts down: release.
 			fFrameCount = 0;
 			fFrameButtons = 0;
 		} else {

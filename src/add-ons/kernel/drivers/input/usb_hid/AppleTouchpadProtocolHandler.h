@@ -52,6 +52,8 @@ public:
 									void* buffer, size_t length);
 
 private:
+			bool				_ConsumePendingPacket(status_t& packetStatus,
+									size_t& packetLength, bool& gotPacket);
 			status_t			_ReadMovement(touchpad_movement* movement,
 									bigtime_t timeout, uint32* cookie);
 			bool				_ParsePacket(const uint8* data, size_t length);
@@ -77,7 +79,7 @@ private:
 			uint32				fFrameButtons;
 
 			TouchpadContactTracker fTracker;
-			bigtime_t			fLastReportTime;
+			bigtime_t			fStaleWaitElapsed;
 			bigtime_t			fLastEmitTime;
 };
 

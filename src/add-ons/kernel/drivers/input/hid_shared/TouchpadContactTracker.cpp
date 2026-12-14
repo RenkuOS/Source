@@ -179,11 +179,17 @@ TouchpadContactTracker::AssignSlotsByProximity(const touchpad_contact* frame,
 	if (frameCount > HID_TOUCHPAD_MAX_CONTACTS)
 		frameCount = HID_TOUCHPAD_MAX_CONTACTS;
 
+	// Reject matches farther than a quarter of the pad span in a single frame
+	// so lifting one finger while another lands elsewhere starts a fresh slot
+	// instead of inheriting the old slot and jumping the pointer.
+	int64 maxStep = (int64)max_c(fMaxX, fMaxY) / 4;
+	int64 maxDistSq = maxStep > 0 ? maxStep * maxStep : 0;
+
 	// Match existing active slots to the nearest incoming contact.
 	for (uint32 match = 0; match < frameCount; match++) {
 		int bestSlot = -1;
 		int bestIdx = -1;
-		int64 bestDist = INT64_MAX;
+		int64 bestDist = maxDistSq > 0 ? maxDistSq + 1 : INT64_MAX;
 
 		for (int slot = 0; slot < HID_TOUCHPAD_MAX_CONTACTS; slot++) {
 			if ((fLastFingerMask & (1u << slot)) == 0 || slotUsed[slot])
