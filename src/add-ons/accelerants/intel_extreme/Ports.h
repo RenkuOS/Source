@@ -266,12 +266,15 @@ private:
 		uint32						fLinkRate;
 		uint32						fLaneCount;
 		uint8						fTrainSet[4];
+		bool						fUsedDdcI2c;
+		uint8						fHaswellWrpll;
 
 		status_t					_SetPortLinkGen8(const display_timing& timing,
 										uint32 pllSel);
 		bool						_IsInternalPanel();
 
 		bool						_IsComboPhyPort();
+		bool						_IsHaswellHdmiPort();
 		bool						_CanLightPort();
 		bool						_IsPortLit(uint32 transcoder);
 		void						_ProbeSink();
