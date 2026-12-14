@@ -35,7 +35,12 @@ enum {
 	HSW_DSP_CNTR_A_REG			= 0x70180,
 	HSW_DSP_SURF_A_REG			= 0x7019c,
 	HSW_TRANS_EDP_CONF_REG		= 0x7f008,
+	HSW_SDEISR_REG				= 0xc4000,
+	HSW_SHOTPLUG_CTL_REG		= 0xc4030,
 };
+
+// Haswell LPT PCH hot-plug status W1C bits in SHOTPLUG_CTL (do not clear on enable)
+#define HSW_SHOTPLUG_STATUS_MASK	0x00030303u
 
 // eDP input select in TRANS_DDI_FUNC_CTL_EDP (bits 14:12) and Panel Fitter A
 #define HSW_EDP_INPUT_MASK			(7u << 12)
@@ -83,6 +88,9 @@ uint32		hsw_trans_ddi_func_ctl(uint32 ddi, uint32 timingFlags, bool enable);
 uint32		hsw_ddi_buf_ctl(uint32 preservedBits, bool enable);
 uint32		hsw_select_wrpll(uint32 wrpll1Ctl, uint32 wrpll2Ctl);
 uint32		hsw_edp_func_ctl_input(uint32 currentFuncCtl, bool usePanelFitter);
+uint32		hsw_hpd_enable_bit(uint32 ddi);
+uint32		hsw_hpd_live_bit(uint32 ddi);
+bool		hsw_hdmi_hpd_connected(const hsw_mmio_ops* ops, uint32 ddi);
 
 status_t	hsw_enable_power_well(const hsw_mmio_ops* ops);
 status_t	hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops,

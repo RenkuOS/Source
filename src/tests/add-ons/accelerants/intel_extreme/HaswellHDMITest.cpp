@@ -309,6 +309,40 @@ test_edp_panel_fitter_input_routing()
 	CHECK((reg_slot(mmio, HSW_DSP_CNTR_A_REG) & (uint32)DISPLAY_CONTROL_ENABLED) == 0);
 }
 
+static void
+test_hdmi_hpd_live_detection()
+{
+	CHECK(hsw_hpd_enable_bit(0) == 0 && hsw_hpd_enable_bit(1) == (1u << 4)
+		&& hsw_hpd_enable_bit(2) == (1u << 12)
+		&& hsw_hpd_enable_bit(3) == (1u << 20) && hsw_hpd_enable_bit(4) == 0);
+	CHECK(hsw_hpd_live_bit(0) == 0 && hsw_hpd_live_bit(1) == (1u << 21)
+		&& hsw_hpd_live_bit(2) == (1u << 22)
+		&& hsw_hpd_live_bit(3) == (1u << 23) && hsw_hpd_live_bit(4) == 0);
+
+	mock_mmio mmio;
+	hsw_mmio_ops ops;
+	init_mock_mmio(mmio, ops);
+	// Existing Port B enable bit + latched W1C status bits must be handled safely
+	reg_slot(mmio, HSW_SHOTPLUG_CTL_REG) = (1u << 4) | 0x00010101u;
+	reg_slot(mmio, HSW_SDEISR_REG) = (1u << 23);
+
+	CHECK(hsw_hdmi_hpd_connected(NULL, 3) == false);
+	CHECK(hsw_hdmi_hpd_connected(&ops, 0) == false);
+	CHECK(hsw_hdmi_hpd_connected(&ops, 3) == true);
+	// Must enable DDI D (1<<20), preserve DDI B (1<<4), and NOT write W1C status bits
+	CHECK(reg_slot(mmio, HSW_SHOTPLUG_CTL_REG) == ((1u << 20) | (1u << 4)));
+	CHECK(hsw_hdmi_hpd_connected(&ops, 2) == false);
+
+	// Steady-state poll when enable bit is already set performs 0 MMIO writes
+	mmio.writeCount = 0;
+	CHECK(hsw_hdmi_hpd_connected(&ops, 3) == true);
+	CHECK(mmio.writeCount == 0);
+
+	// Unplug clears live bit -> returns false
+	reg_slot(mmio, HSW_SDEISR_REG) = 0;
+	CHECK(hsw_hdmi_hpd_connected(&ops, 3) == false);
+}
+
 #define RUN(test) do { sTests++; int b = sFailures; test(); \
 	printf("%s %s\n", sFailures == b ? "ok    " : "FAILED", #test); } while (0)
 
@@ -320,6 +354,7 @@ main()
 	RUN(test_power_well_enable_and_timeout);
 	RUN(test_full_hdmi_bringup_and_teardown_sequence);
 	RUN(test_edp_panel_fitter_input_routing);
+	RUN(test_hdmi_hpd_live_detection);
 	printf("%d tests, %d failures\n", sTests, sFailures);
 	return sFailures == 0 ? 0 : 1;
 }

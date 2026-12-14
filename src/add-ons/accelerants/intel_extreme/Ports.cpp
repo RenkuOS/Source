@@ -2531,7 +2531,9 @@ DigitalDisplayInterface::DigitalDisplayInterface(port_index index,
 	fLinkRate(0),
 	fLaneCount(0),
 	fUsedDdcI2c(false),
-	fHaswellWrpll(0xff)
+	fHaswellWrpll(0xff),
+	fHaswellConnected(false),
+	fHaswellStateValid(false)
 {
 	// As of Haswell, Intel decided to change eDP ports to a "DDI" bus...
 	// on a dare because the hardware engineers were drunk one night.
@@ -2748,8 +2750,62 @@ DigitalDisplayInterface::_IsInternalPanel()
 
 
 bool
+DigitalDisplayInterface::KeepWhenDisconnected()
+{
+	return _IsHaswellHdmiPort() && !_IsInternalPanel();
+}
+
+
+bool
+DigitalDisplayInterface::RefreshConnection()
+{
+	if (!_IsHaswellHdmiPort() || _IsInternalPanel())
+		return false;
+
+	const uint32 ddi = PortIndex() - INTEL_PORT_A;
+	hsw_mmio_ops ops;
+	init_hsw_mmio_ops(&ops);
+
+	bool hpdLive = hsw_hdmi_hpd_connected(&ops, ddi);
+	if (fHaswellStateValid && hpdLive == fHaswellConnected)
+		return false;
+
+	if (!hpdLive) {
+		if (fPipe != NULL) {
+			const uint32 transcoder = fPipe->Index() - INTEL_PIPE_A;
+			if (_IsPortLit(transcoder))
+				hsw_disable_hdmi(&ops, ddi, transcoder);
+			fPipe->Enable(false);
+		}
+		fEDIDState = B_NO_INIT;
+		fUsedDdcI2c = false;
+		fHaswellWrpll = 0xff;
+		fHaswellConnected = false;
+		fHaswellStateValid = true;
+		TRACE("%s: Haswell %s disconnected (HPD low)\n", __func__, PortName());
+		return true;
+	}
+
+	fEDIDState = B_NO_INIT;
+	fUsedDdcI2c = false;
+	bool edidOk = HasEDID();
+	fHaswellConnected = edidOk && _CanLightPort();
+	fHaswellStateValid = true;
+	TRACE("%s: Haswell %s hot-plug probe: hpd=1 edid=%d connected=%d\n",
+		__func__, PortName(), edidOk, fHaswellConnected);
+	return true;
+}
+
+
+bool
 DigitalDisplayInterface::IsConnected()
 {
+	if (_IsHaswellHdmiPort() && !_IsInternalPanel()) {
+		if (!fHaswellStateValid)
+			RefreshConnection();
+		return fHaswellConnected;
+	}
+
 	addr_t portRegister = _PortRegister();
 
 	TRACE("%s: %s PortRegister: 0x%" B_PRIxADDR "\n", __func__, PortName(),

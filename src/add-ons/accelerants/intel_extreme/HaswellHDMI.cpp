@@ -156,6 +156,55 @@ hsw_edp_func_ctl_input(uint32 currentFuncCtl, bool usePanelFitter)
 		| (usePanelFitter ? HSW_EDP_INPUT_A_ONOFF : HSW_EDP_INPUT_A_ON);
 }
 
+uint32
+hsw_hpd_enable_bit(uint32 ddi)
+{
+	switch (ddi) {
+		case 1:
+			return 1u << 4;
+		case 2:
+			return 1u << 12;
+		case 3:
+			return 1u << 20;
+		default:
+			return 0;
+	}
+}
+
+uint32
+hsw_hpd_live_bit(uint32 ddi)
+{
+	switch (ddi) {
+		case 1:
+			return 1u << 21;
+		case 2:
+			return 1u << 22;
+		case 3:
+			return 1u << 23;
+		default:
+			return 0;
+	}
+}
+
+bool
+hsw_hdmi_hpd_connected(const hsw_mmio_ops* ops, uint32 ddi)
+{
+	if (ops == NULL || ops->read32 == NULL || ops->write32 == NULL)
+		return false;
+
+	uint32 enableBit = hsw_hpd_enable_bit(ddi);
+	uint32 liveBit = hsw_hpd_live_bit(ddi);
+	if (enableBit == 0 || liveBit == 0)
+		return false;
+
+	uint32 ctl = ops->read32(ops->ctx, HSW_SHOTPLUG_CTL_REG);
+	if ((ctl & enableBit) == 0) {
+		hsw_write_posted(ops, HSW_SHOTPLUG_CTL_REG,
+			(ctl & ~HSW_SHOTPLUG_STATUS_MASK) | enableBit);
+	}
+	return (ops->read32(ops->ctx, HSW_SDEISR_REG) & liveBit) != 0;
+}
+
 status_t
 hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops, bool usePanelFitter,
 	uint32 srcWidth, uint32 srcHeight, uint32 panelWidth, uint32 panelHeight,
