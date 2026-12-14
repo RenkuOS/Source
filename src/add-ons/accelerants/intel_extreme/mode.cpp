@@ -289,13 +289,42 @@ edid_is_high_dpi_internal_panel()
 }
 
 
+//! Refresh live hot-plug state on hot-pluggable ports and assign pipes if newly connected
+static void
+refresh_hotplug_ports()
+{
+	Autolock locker(gInfo->shared_info->accelerant_lock);
+	bool changed = false;
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] != NULL && gInfo->ports[i]->RefreshConnection())
+			changed = true;
+	}
+	if (changed)
+		assign_pipes();
+}
+
+
+//! Whether any port stays in gInfo->ports[] when disconnected (hot-pluggable)
+static bool
+has_hotpluggable_port()
+{
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] != NULL && gInfo->ports[i]->KeepWhenDisconnected())
+			return true;
+	}
+	return false;
+}
+
+
 //! Lowest pixel clock limit (kHz) of the connected ports' sink paths, 0 if none
 static uint32
 max_port_pixel_clock()
 {
 	uint32 limit = 0;
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		uint32 portLimit = gInfo->ports[i] != NULL ? gInfo->ports[i]->MaxPixelClock() : 0;
+		if (gInfo->ports[i] == NULL || !gInfo->ports[i]->IsConnected())
+			continue;
+		uint32 portLimit = gInfo->ports[i]->MaxPixelClock();
 		if (portLimit != 0 && (limit == 0 || portLimit < limit))
 			limit = portLimit;
 	}
@@ -308,8 +337,10 @@ static bool
 ports_support_pixel_clock(uint32 pixelClock)
 {
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] != NULL && !gInfo->ports[i]->SupportsPixelClock(pixelClock))
+		if (gInfo->ports[i] != NULL && gInfo->ports[i]->IsConnected()
+			&& !gInfo->ports[i]->SupportsPixelClock(pixelClock)) {
 			return false;
+		}
 	}
 	return true;
 }
@@ -331,7 +362,7 @@ create_mode_list(void)
 	CALLED();
 
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] == NULL)
+		if (gInfo->ports[i] == NULL || !gInfo->ports[i]->IsConnected())
 			continue;
 
 		status_t status = gInfo->ports[i]->GetEDID(&gInfo->edid_info);
@@ -397,11 +428,17 @@ create_mode_list(void)
 			scaledModeCount = B_COUNT_OF(kScaledHighDPIModes);
 		}
 
+		// Keep full internal panel modes in the static list when a hot-pluggable
+		// port is present; intel_propose_display_mode() enforces the live clock
+		// limit dynamically while HDMI is connected.
+		check_display_mode_hook modeFilter = NULL;
+		if (max_port_pixel_clock() != 0 && !has_hotpluggable_port())
+			modeFilter = limit_modes_for_ports;
+
 		gInfo->mode_list_area = create_display_modes("intel extreme modes",
 			gInfo->has_edid ? &gInfo->edid_info : NULL, scaledModes,
 			scaledModeCount, supportedSpaces, colorSpaceCount,
-			max_port_pixel_clock() != 0 ? limit_modes_for_ports : NULL, &list,
-			&count);
+			modeFilter, &list, &count);
 	}
 
 	if (gInfo->mode_list_area < B_OK)
@@ -530,6 +567,8 @@ intel_propose_display_mode(display_mode* target, const display_mode* low,
 	status_t tunnelResult;
 	if (handle_multimon_tunnel(target, low, high, tunnelResult))
 		return tunnelResult;
+
+	refresh_hotplug_ports();
 
 	display_mode mode = *target;
 
@@ -723,9 +762,7 @@ intel_set_display_mode(display_mode* mode)
 
 	// Go over each port and set the display mode
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] == NULL)
-			continue;
-		if (!gInfo->ports[i]->IsConnected())
+		if (gInfo->ports[i] == NULL || !gInfo->ports[i]->IsConnected())
 			continue;
 
 		status_t status = gInfo->ports[i]->SetDisplayMode(&target, colorMode);
