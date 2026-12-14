@@ -1050,6 +1050,17 @@ exfat_device_transfer(Volume* volume, Inode* inode, off_t pos,
 		if ((off_t)avail > run)
 			avail = (size_t)run;
 
+		// Metadata goes through the block cache, file data does not. A
+		// cluster that held a directory and now holds file data can still
+		// have dirty blocks in the cache, which would be written over the
+		// data later; drop them first.
+		if (write) {
+			off_t first = physical / bsize;
+			off_t last = (physical + (off_t)avail + bsize - 1) / bsize;
+			block_cache_discard(volume->BlockCache(), first,
+				(size_t)(last - first));
+		}
+
 		/* Fast path: sector-aligned scatter-gather transfer across multiple
 		   iovecs in a single device call (up to 256 KiB per call). */
 		uint32 skip = (uint32)((uint64)physical & (bsize - 1));
