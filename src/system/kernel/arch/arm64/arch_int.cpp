@@ -135,6 +135,24 @@ TableFromPa(phys_addr_t pa)
 }
 
 
+/*!	Invalidates this CPU's TLB entry for \a va after fixup_entry() made the
+	page writable. A TLB may hold the read-only entry, which generates a
+	Permission fault, so without this the access could fault again. Stale
+	entries on other CPUs fault there and are invalidated by that CPU's
+	fixup_entry() in turn: relaxing permissions needs no broadcast.
+*/
+static void
+flush_local_va(addr_t va)
+{
+	uint64_t asid = READ_SPECIALREG(TTBR0_EL1) >> 48;
+	asm volatile("dsb ishst" ::: "memory"); // Ensure PTE write completed
+	asm volatile("tlbi vale1, %0"
+		:: "r"(((va >> 12) & kTLBIMask) | (asid << 48)) : "memory");
+	asm volatile("dsb nsh" ::: "memory");
+	asm volatile("isb" ::: "memory");
+}
+
+
 static bool
 fixup_entry(phys_addr_t ptPa, int level, addr_t va, bool wr, bool user)
 {
@@ -166,18 +184,22 @@ fixup_entry(phys_addr_t ptPa, int level, addr_t va, bool wr, bool user)
 		if (wr && user && (oldPte & kAttrAPUserAccess) == 0)
 			return false;
 		// Another CPU fixed the entry after our fault (set the access flag, or
-		// made a dirty-tracked page writable): retry the access
-		if (!wr || ((oldPte & kAttrAF) != 0 && (oldPte & kAttrSWDBM) != 0
-				&& (oldPte & kAttrAPReadOnly) == 0))
+		// made a dirty-tracked page writable): retry the access. Entries
+		// generating Access flag faults are not cached in a TLB, but this
+		// CPU's TLB may still hold the read-only one.
+		if (!wr)
 			return true;
-		if (wr && (oldPte & kAttrSWDBM) != 0 && (oldPte & kAttrAPReadOnly) != 0) {
+		if ((oldPte & kAttrAF) != 0 && (oldPte & kAttrSWDBM) != 0
+				&& (oldPte & kAttrAPReadOnly) == 0) {
+			flush_local_va(va);
+			return true;
+		}
+		if ((oldPte & kAttrSWDBM) != 0 && (oldPte & kAttrAPReadOnly) != 0) {
 			uint64_t newPte = oldPte & ~kAttrAPReadOnly;
             if ((uint64_t)atomic_test_and_set64((int64*)pte, newPte, oldPte) != oldPte)
 				return true;
 
-			uint64_t asid = READ_SPECIALREG(TTBR0_EL1) >> 48;
-			flush_va_if_accessed(oldPte, va, asid);
-
+			flush_local_va(va);
 			return true;
 		}
 	} else if (level < 3 && type == kPteTypeL012Table) {
