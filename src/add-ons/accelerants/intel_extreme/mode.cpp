@@ -991,8 +991,13 @@ intel_lpt_ensure_pch_override()
 	if ((pchCtl1 & BLM_PCH_PWM_ENABLE) != 0
 		&& (pchCtl1 & BLM_PCH_OVERRIDE_ENABLE) == 0
 		&& (cpuCtl2 & BLM_CPU_PWM_ENABLE) != 0) {
-		uint32 cpuDuty = read32(PCH_BLC_PWM_CTL) & 0xffff;
 		uint32 pchCtl2 = read32(BLC_PWM_PCH_CTL2);
+		uint32 pchPeriod = pchCtl2 >> 16;
+		if (pchPeriod == 0)
+			return;
+		uint32 cpuDuty = read32(PCH_BLC_PWM_CTL) & 0xffff;
+		if (cpuDuty > pchPeriod)
+			cpuDuty = pchPeriod;
 		TRACE("LPT backlight in CPU mode (pchCtl1=%#" B_PRIx32
 			", pchCtl2=%#" B_PRIx32 ", cpuCtl2=%#" B_PRIx32
 			", cpuDuty=%#" B_PRIx32 "), switching to PCH override\n",
@@ -1029,6 +1034,8 @@ intel_set_brightness(float brightness)
 
 	if (gInfo->shared_info->pch_info >= INTEL_PCH_CNP) {
 		uint32_t period = read32(intel_get_backlight_register(true));
+		if (period == 0)
+			return B_UNSUPPORTED;
 
 		uint32_t duty = (uint32_t)(period * brightness);
 		duty = std::max(duty, (uint32_t)gInfo->shared_info->min_brightness);
@@ -1036,6 +1043,8 @@ intel_set_brightness(float brightness)
 		write32(intel_get_backlight_register(false), duty);
 	} else if (gInfo->shared_info->pch_info >= INTEL_PCH_LPT) {
 		uint32_t period = read32(intel_get_backlight_register(true)) >> 16;
+		if (period == 0)
+			return B_UNSUPPORTED;
 
 		uint32_t duty = (uint32_t)(period * brightness) & 0xffff;
 		duty = std::max(duty, (uint32_t)gInfo->shared_info->min_brightness);
