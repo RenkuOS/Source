@@ -1483,6 +1483,13 @@ SdhciBus::SetTiming(int timing, uint32 flags)
 {
 	if (timing < MMC_TIMING_LEGACY || timing > MMC_TIMING_HS400)
 		return B_BAD_VALUE;
+	// The bus manager switches SD memory cards with the SCR and the CMD6
+	// switch status, which ExecuteCommand() and ReadData() cannot read yet:
+	// such cards stay at the legacy timing.
+	if (timing != MMC_TIMING_LEGACY && !_IsMMC()
+		&& fCardType != CARD_TYPE_SDIO) {
+		return B_NOT_SUPPORTED;
+	}
 	const char* name = mmc_timing_name(timing);
 
 	int kilohertz = 52000;
