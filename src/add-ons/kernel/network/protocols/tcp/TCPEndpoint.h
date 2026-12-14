@@ -129,6 +129,8 @@ private:
 			int			_CheckPolicy();
 			void		_UpdateRoundTripTime(int32 roundTripTime, int32 expectedSamples);
 			void		_ResetSlowStart();
+			uint32		_InitialCongestionWindow() const;
+			void		_ReduceCongestionWindowAfterIdle();
 			void		_DuplicateAcknowledge(tcp_segment_header& segment);
 
 	static	void		_TimeWaitTimer(net_timer* timer, void* _endpoint);
@@ -198,7 +200,9 @@ private:
 	int32			fSmoothedRoundTripTime;
 	int32			fRoundTripVariation;
 	uint32			fSendTime;
+	uint32			fLastDataSendTime;
 	tcp_sequence	fRoundTripStartSequence;
+	tcp_sequence	fTimeoutRetransmitEnd;
 	bigtime_t		fRetransmitTimeout;
 	uint32			fRetransmitInitialCount;
 	team_id			fPolicyTeam;
