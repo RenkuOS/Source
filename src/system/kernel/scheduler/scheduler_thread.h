@@ -248,8 +248,13 @@ ThreadData::CancelPenalty()
 {
 	SCHEDULER_ENTER_FUNCTION();
 
-	int32 oldPenalty = fPriorityPenalty;
+	// The additional penalty grows by one at every sleep and lowers the
+	// effective priority by its remainder, so it has to go too: otherwise a
+	// thread that sleeps a lot wakes at every priority down to 1 in turn, and
+	// then waits behind lower priority threads.
+	int32 oldPenalty = fPriorityPenalty + fAdditionalPenalty;
 	fPriorityPenalty = 0;
+	fAdditionalPenalty = 0;
 
 	if (oldPenalty != 0) {
 		TRACE("cancelling thread %ld penalty\n", fThread->id);
