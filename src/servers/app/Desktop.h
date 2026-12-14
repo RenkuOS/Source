@@ -141,6 +141,7 @@ public:
 			status_t			UnlockDirectScreen(team_id team);
 			bool				IsDirectScreenLocked() const
 									{ return fDirectScreenTeam != -1; }
+			bool				HasDirectFrontBufferAccess();
 
 			const ::VirtualScreen& VirtualScreen() const
 									{ return fVirtualScreen; }
