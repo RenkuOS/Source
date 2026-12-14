@@ -102,7 +102,12 @@ auReader::Sniff(int32 *streamCount)
 
 	fDataStart = UINT32(header.data_start);
 	fDataSize = UINT32(header.data_size);
-	fChannelCount = UINT32(header.channel_count);
+	uint32 channelCount = UINT32(header.channel_count);
+	if (channelCount < 1 || channelCount > 64) {
+		TRACE("auReader::Sniff: unsupported channel count\n");
+		return B_ERROR;
+	}
+	fChannelCount = channelCount;
 	fFrameRate = UINT32(header.sampling_rate);
 	fFormatCode = UINT32(header.data_format);
 	
@@ -116,8 +121,6 @@ auReader::Sniff(int32 *streamCount)
 		TRACE("auReader::Sniff: data size too small\n");
 		return B_ERROR;
 	}
-	if (fChannelCount < 1)
-		fChannelCount = 1;
 	if (fFrameRate < 1)
 		fFrameRate = 44100;
 
@@ -184,9 +187,15 @@ auReader::Sniff(int32 *streamCount)
 		return B_ERROR;
 	}
 	
-	fFrameCount = (8 * fDataSize) / (fChannelCount * fBitsPerSample);
-	fDuration = (1000000LL * fFrameCount) / fFrameRate;
+	// fChannelCount is at most 64 and fBitsPerSample at most 64, so this
+	// cannot overflow
 	fBitsPerFrame = fChannelCount * fBitsPerSample;
+	fFrameCount = (8 * fDataSize) / fBitsPerFrame;
+	fDuration = (1000000LL * fFrameCount) / fFrameRate;
+	if (fFrameCount < 1 || fDuration < 1) {
+		TRACE("auReader::Sniff: no complete frame\n");
+		return B_ERROR;
+	}
 	fBlockAlign = fBitsPerFrame;
 	while (fBlockAlign % 8 && fBlockAlign < 1000)
 		fBlockAlign += fBlockAlign;
@@ -200,6 +209,10 @@ auReader::Sniff(int32 *streamCount)
 	
 	fBufferSize = (BUFFER_SIZE / fBlockAlign) * fBlockAlign;
 	fBuffer = malloc(fBufferSize);
+	if (fBufferSize < 1 || fBuffer == NULL) {
+		TRACE("auReader::Sniff: can't allocate buffer\n");
+		return B_NO_MEMORY;
+	}
 
 	TRACE("  fDataStart     %lld\n", fDataStart);
 	TRACE("  fDataSize      %lld\n", fDataSize);

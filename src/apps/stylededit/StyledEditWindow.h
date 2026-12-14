@@ -12,6 +12,7 @@
 
 
 #include <Alert.h>
+#include <Messenger.h>
 #include <Node.h>
 #include <Window.h>
 
@@ -172,6 +173,8 @@ private:
 
 			BWindow*			fFindWindow;
 			BWindow*			fReplaceWindow;
+			BMessenger			fFindWindowMessenger;
+			BMessenger			fReplaceWindowMessenger;
 };
 
 

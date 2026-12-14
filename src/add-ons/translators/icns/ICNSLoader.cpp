@@ -6,6 +6,12 @@
 #include "ICNSLoader.h"
 #include "BaseTranslator.h"
 
+#include <new>
+
+
+// Icon files are small; refuse to read anything larger into memory.
+static const off_t kMaxICNSFileSize = 64 * 1024 * 1024;
+
 
 static int compareTypes(const void *a, const void *b)
 {
@@ -56,22 +62,30 @@ ICNSLoader::ICNSLoader(BPositionIO *stream)
 {
 	fLoaded = false;
 	fIconsCount = 0;
+	fIconFamily = NULL;
+	fStreamSize = 0;
 
 	stream->Seek(0, SEEK_END);
-	fStreamSize = stream->Position();
+	off_t streamSize = stream->Position();
 	stream->Seek(0, SEEK_SET);
 
-	if (fStreamSize <= 0)
+	if (streamSize <= 0 || streamSize > kMaxICNSFileSize)
 		return;
+	fStreamSize = streamSize;
 
-	uint8* icnsDataBuffer = new uint8[fStreamSize];
-	size_t readedBytes = stream->Read(icnsDataBuffer,fStreamSize);
+	uint8* icnsDataBuffer = new(std::nothrow) uint8[fStreamSize];
+	if (icnsDataBuffer == NULL)
+		return;
+	ssize_t readedBytes = stream->Read(icnsDataBuffer, fStreamSize);
+	if (readedBytes <= 0) {
+		delete[] icnsDataBuffer;
+		return;
+	}
 
-	fIconFamily = NULL;
 	int status = icns_import_family_data(readedBytes, icnsDataBuffer,
 		&fIconFamily);
 
-	if (status != 0) {
+	if (status != 0 || fIconFamily == NULL) {
 		delete[] icnsDataBuffer;
 		return;
 	}
@@ -81,10 +95,16 @@ ICNSLoader::ICNSLoader(BPositionIO *stream)
 
 	while ((dataOffset+8) < fIconFamily->resourceSize) {
 		icns_element_t	 iconElement;
-		icns_size_t      iconDataSize;
 
 		memcpy(&iconElement, (dataPtr + dataOffset), 8);
-		iconDataSize = iconElement.elementSize - 8;
+
+		// Each element includes its own 8 byte header and must lie
+		// within the resource.
+		if (iconElement.elementSize < 8 || iconElement.elementSize
+				> fIconFamily->resourceSize - dataOffset) {
+			delete[] icnsDataBuffer;
+			return;
+		}
 
 		if (IS_SPUPPORTED_TYPE(iconElement.elementType)) {
 				icns_type_t* newTypeItem = new icns_type_t;

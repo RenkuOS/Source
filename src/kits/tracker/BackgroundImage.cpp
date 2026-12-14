@@ -43,6 +43,7 @@ All rights reserved.
 #include <Window.h>
 
 #include <fs_attr.h>
+#include <new>
 
 #include "BackgroundImage.h"
 
@@ -74,12 +75,14 @@ BackgroundImage::GetBackgroundImage(const BNode* node, bool isDesktop)
 		return NULL;
 
 	BMessage container;
-	char* buffer = new char[info.size];
+	char* buffer = new(std::nothrow) char[info.size];
+	if (buffer == NULL)
+		return NULL;
 
 	status_t error = node->ReadAttr(kBackgroundImageInfo, info.type, 0,
 		buffer, (size_t)info.size);
 	if (error == info.size)
-		error = container.Unflatten(buffer);
+		error = container.Unflatten(buffer, (size_t)info.size);
 
 	delete[] buffer;
 

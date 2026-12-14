@@ -4,6 +4,7 @@ if $(TARGET_PACKAGING_ARCH) != x86_gcc2 {
 	# do not target the legacy platform
 	local architecture = $(TARGET_PACKAGING_ARCH) ;
 	UsePrivateHeaders netservices2 shared ;
+	UseHeaders [ FDirName $(HAIKU_TOP) src kits network libnetservices2 ] ;
 
 	UnitTestLib netservicekit2test.so :
 		ServicesKitTestAddon.cpp

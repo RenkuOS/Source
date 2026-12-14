@@ -179,8 +179,8 @@ static const SyscallGroupEntry kSyscallGroups[] = {
 	{ "_kern_unblock_thread", BASIC, kCheckThread },
 	{ "_kern_block_thread", BASIC, kCheckNone },
 	{ "_kern_unblock_threads", BASIC, kCheckNone },
-		// takes an array; a stray wake-up only makes the woken thread
-		// recheck its condition
+		// takes an array; user_unblock_thread() refuses threads of other
+		// teams
 	{ "_kern_thread_yield", BASIC, kCheckNone },
 	{ "_kern_snooze_etc", BASIC, kCheckNone },
 

@@ -33,6 +33,14 @@ static const char* kArchivedCookieHttpOnly = "be:cookie.httponly";
 static const char* kArchivedCookieHostOnly = "be:cookie.hostonly";
 
 
+static bool
+has_unsafe_cookie_character(const BString& string)
+{
+	return string.FindFirst('\t') >= 0 || string.FindFirst('\r') >= 0
+		|| string.FindFirst('\n') >= 0;
+}
+
+
 BNetworkCookie::BNetworkCookie(const char* name, const char* value,
 	const BUrl& url)
 {
@@ -127,6 +135,9 @@ BNetworkCookie::ParseCookieString(const BString& string, const BUrl& url)
 		return B_BAD_DATA;
 	}
 
+	if (has_unsafe_cookie_character(name) || has_unsafe_cookie_character(value))
+		return B_BAD_DATA;
+
 	SetName(name);
 	SetValue(value);
 
@@ -157,12 +168,16 @@ BNetworkCookie::ParseCookieString(const BString& string, const BUrl& url)
 			char* end = NULL;
 			errno = 0;
 			long maxAge = strtol(value.String(), &end, 10);
-			if (*end == '\0')
-				SetMaxAge((int)maxAge);
+			if (*end != '\0' || end == value.String())
+				SetMaxAge(-1); // cookie will expire immediately
 			else if (errno == ERANGE && maxAge == LONG_MAX)
 				SetMaxAge(INT_MAX);
+			else if (maxAge < 0)
+				SetMaxAge(-1);
+			else if (maxAge > INT_MAX)
+				SetMaxAge(INT_MAX);
 			else
-				SetMaxAge(-1); // cookie will expire immediately
+				SetMaxAge((int32)maxAge);
 		} else if (name.ICompare("expires") == 0) {
 			if (value.IsEmpty()) {
 				// Will be a session cookie.
@@ -232,6 +247,9 @@ BNetworkCookie::SetPath(const BString& to)
 
 	// Limit the path to 4096 characters to not let the cookie jar grow huge.
 	if (to[0] != '/' || to.Length() > 4096)
+		return B_BAD_DATA;
+
+	if (has_unsafe_cookie_character(to))
 		return B_BAD_DATA;
 
 	// Check that there aren't any "." or ".." segments in the path.
@@ -455,6 +473,13 @@ BNetworkCookie::IsSessionCookie() const
 bool
 BNetworkCookie::IsValid() const
 {
+	// Control characters are not valid in cookie names or values. They are
+	// also unsafe in the tab-separated flattened cookie jar format.
+	if (has_unsafe_cookie_character(fName)
+		|| has_unsafe_cookie_character(fValue)
+		|| has_unsafe_cookie_character(fPath))
+		return false;
+
 	return fInitStatus == B_OK && HasName() && HasDomain();
 }
 
@@ -510,8 +535,14 @@ BNetworkCookie::IsValidForPath(const BString& path) const
 	if (normalizedPath.Length() < cookiePath.Length())
 		return false;
 
-	// The cookie path must be a prefix of the path string
-	return normalizedPath.Compare(cookiePath, cookiePath.Length()) == 0;
+	// The cookie path must be a prefix of the path string, but only
+	// at a path boundary. For example, /foo must not match /foobar.
+	if (normalizedPath.Compare(cookiePath, cookiePath.Length()) != 0)
+		return false;
+
+	return normalizedPath.Length() == cookiePath.Length()
+		|| cookiePath.EndsWith("/")
+		|| normalizedPath[cookiePath.Length()] == '/';
 }
 
 
@@ -529,19 +560,6 @@ bool
 BNetworkCookie::_CanBeSetFromDomain(const BString& domain) const
 {
 	// TODO: canonicalize both domains
-	const BString& cookieDomain = Domain();
-
-	int32 difference = domain.Length() - cookieDomain.Length();
-	if (difference < 0) {
-		// Setting a cookie on a subdomain is allowed.
-		const char* suffix = cookieDomain.String() + difference;
-		return (strcmp(suffix, domain.String()) == 0 && (difference == 0
-			|| cookieDomain[difference - 1] == '.'));
-	}
-
-	// If the cookie is host-only the domains must match exactly.
-	if (IsHostOnly())
-		return domain == cookieDomain;
 
 	// FIXME prevent supercookies with a domain of ".com" or similar
 	// This is NOT as straightforward as relying on the last dot in the domain.
@@ -550,11 +568,10 @@ BNetworkCookie::_CanBeSetFromDomain(const BString& domain) const
 
 	// FIXME do not do substring matching on IP addresses. The RFCs disallow it.
 
-	// Otherwise, the domains must match exactly, or the domain must have a dot
-	// character just before the common suffix.
-	const char* suffix = domain.String() + difference;
-	return (strcmp(suffix, cookieDomain.String()) == 0 && (difference == 0
-		|| domain[difference - 1] == '.'));
+	// A cookie domain attribute is valid only for the exact host or one of
+	// its parent domains. This is the same boundary rule used when deciding
+	// whether the cookie may be sent back.
+	return IsValidForDomain(domain);
 }
 
 

@@ -60,6 +60,7 @@ private:
 
 			int64				fOffset;
 			cluster_t			fCluster;
+			uint32				fClusterCount;
 			Inode* 				fInode;
 			CachedBlock			fBlock;
 			struct exfat_entry*	fCurrent;

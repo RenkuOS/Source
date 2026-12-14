@@ -643,6 +643,7 @@ VMCache::Init(const char* name, uint32 cacheType, uint32 allocationFlags)
 	fWiredPagesCount = 0;
 	fFaultCount = 0;
 	fCopiedPagesCount = 0;
+	fPageWriteBlockers = 0;
 	type = cacheType;
 	fPageEventWaiters = NULL;
 
@@ -831,12 +832,12 @@ VMCache::InsertPage(vm_page* page, off_t offset)
 	and couldn't be freed then.
 */
 void
-VMCache::FreeRemovedPage(vm_page* page)
+VMCache::FreeRemovedPage(vm_page* page, vm_page_reservation* reservation)
 {
 	AssertLocked();
 
 	fRemovedBusyPages.Remove(page);
-	vm_page_free(this, page);
+	vm_page_free_etc(this, page, reservation);
 }
 
 
@@ -1278,6 +1279,26 @@ VMCache::Adopt(VMCache* source, off_t offset, off_t size, off_t newOffset)
 	for (vm_page* page = it.Next();
 				page != NULL && page->cache_offset < endPage;
 				page = it.Next()) {
+		if (page->busy && !page->busy_io) {
+			// A page fault is reading this page in (from swap). It unlocked
+			// everything while doing so and finishes with the page in the
+			// source cache, so the page must not move. Remove it instead, as
+			// _FreePageRange() does with pages being written: the fault frees
+			// it and retries, and then reads the data again from this cache
+			// (the swap slot has moved here). Whoever waits for the page
+			// retries as well.
+			DEBUG_PAGE_ACCESS_START(page);
+			source->RemovePage(page);
+			source->NotifyPageEvents(page, PAGE_EVENT_NOT_BUSY);
+			source->fRemovedBusyPages.Add(page);
+			DEBUG_PAGE_ACCESS_END(page);
+			continue;
+		}
+
+		// A page being written finishes in the cache it was in as well, and
+		// the caller has waited for those (cut_area()).
+		ASSERT_PRINT(!page->busy, "page: %p, source: %p", page, source);
+
 		MovePage(page, (page->cache_offset << PAGE_SHIFT) + offsetChange);
 	}
 

@@ -166,17 +166,27 @@ status_t
 ddc2_read_edid1(const i2c_bus *bus, edid1_info *edid,
 	void **vdif, size_t *vdifLength)
 {
-	edid1_raw raw;
-	status_t status = ddc2_read(bus, 0, (uint8 *)&raw, sizeof(raw));
+	edid1_raw raw[2];
+	uint32 blockCount = 1;
+	status_t status = ddc2_read(bus, 0, (uint8 *)&raw[0], sizeof(raw[0]));
 	if (status != B_OK)
 		return status;
 
-	if (raw.version.version != 1 || raw.version.revision > 4) {
+	if (raw[0].version.version != 1 || raw[0].version.revision > 4) {
 		TRACE("%s: EDID version or revision out of range\n", __func__);
 		return B_ERROR;
 	}
 
-	edid_decode(edid, &raw);
+	// Block 1 is at address 0x80 of segment 0, so it needs no segment
+	// pointer (E-EDID A.2, table 2.4, p. 16). HDMI sinks put their first
+	// CTA extension there.
+	if (raw[0].num_sections > 0
+		&& ddc2_read(bus, sizeof(raw[0]), (uint8 *)&raw[1],
+			sizeof(raw[1])) == B_OK) {
+		blockCount = 2;
+	}
+
+	edid_decode_blocks(edid, raw, blockCount);
 
 	if (vdif != NULL)
 		*vdif = NULL;
@@ -185,7 +195,7 @@ ddc2_read_edid1(const i2c_bus *bus, edid1_info *edid,
 
 	// skip vdif as long as it's not tested	
 #if 0	
-	status = ddc2_read_vdif(bus, sizeof(raw) * (edid->num_sections + 1),
+	status = ddc2_read_vdif(bus, sizeof(raw[0]) * (edid->num_sections + 1),
 		vdif, vdifLength);
 	if (status != B_OK)
 		return status;

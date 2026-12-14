@@ -231,6 +231,10 @@ dosfs_mount(fs_volume* volume, const char* device, uint32 flags, const char* arg
 
 	// args is a command line option; dosfs doesn't use any so we can ignore it
 
+	// mount() can be called without a device, which FAT always needs
+	if (device == NULL)
+		return B_BAD_VALUE;
+
 	bool readOnly = (flags & B_MOUNT_READ_ONLY) != 0;
 	if ((flags & ~B_MOUNT_READ_ONLY) != 0) {
 		INFORM("unsupported mount flag(s) %" B_PRIx32 "\n", (flags & ~B_MOUNT_READ_ONLY));
@@ -561,11 +565,12 @@ dosfs_write_fs_stat(fs_volume* volume, const struct fs_info* info, uint32 mask)
 	if ((bsdVolume->mnt_flag & MNT_RDONLY) != 0)
 		return B_READ_ONLY_DEVICE;
 
-	PRINT("wfsstat: setting name to %s\n", info->volume_name);
 	uint8 fatLabel[LABEL_LENGTH];
-	status_t status = label_to_fat(info->volume_name, fatLabel, fatVolume);
+	status_t status
+		= label_to_fat(reinterpret_cast<const uchar*>(info->volume_name), fatLabel, fatVolume);
 	if (status != B_OK)
 		return status;
+	PRINT_BYTES(fatLabel, 11);
 
 	// update the BPB, unless the volume is too old to have a label field in the BPB
 	void* blockCache = bsdVolume->mnt_cache;
@@ -581,8 +586,9 @@ dosfs_write_fs_stat(fs_volume* volume, const struct fs_info* info, uint32 mask)
 	if (buffer[ebsOffset] == EXBOOTSIG) {
 		// double check the position by verifying the name presently stored there
 		char bpbLabel[SHORT_TO_UTF8_SIZE];
-		int length = label_from_fat(buffer + labelOffset, bpbLabel, fatVolume);
-		if (strncmp(bpbLabel, memoryLabel, length) == 0) {
+		int length
+			= label_from_fat(buffer + labelOffset, reinterpret_cast<uchar*>(bpbLabel), fatVolume);
+		if (length >= 0 && strcmp(bpbLabel, memoryLabel) == 0) {
 			memcpy(buffer + labelOffset, fatLabel, LABEL_LENGTH);
 		} else {
 			INFORM("wfsstat: BPB position check failed\n");
@@ -600,15 +606,18 @@ dosfs_write_fs_stat(fs_volume* volume, const struct fs_info* info, uint32 mask)
 			rootDirSector = cntobn(fatVolume, fatVolume->pm_rootdirblk);
 		rootDirSector = BLOCK_TO_SECTOR(fatVolume, rootDirSector);
 		daddr_t dirOffset = bsdVolume->mnt_volentry * sizeof(direntry);
+		uint32 offsetInSector = dirOffset % fatVolume->pm_BytesPerSec;
 		rootDirSector += dirOffset / fatVolume->pm_BytesPerSec;
 
 		status = block_cache_get_writable_etc(blockCache, rootDirSector, -1,
 			reinterpret_cast<void**>(&rootDirBuffer));
 		if (status == B_OK) {
-			direntry* label_direntry = reinterpret_cast<direntry*>(rootDirBuffer + dirOffset);
+			direntry* label_direntry
+				= reinterpret_cast<direntry*>(rootDirBuffer + offsetInSector);
 			char rootLabel[SHORT_TO_UTF8_SIZE];
-			int length = label_from_fat(label_direntry->deName, rootLabel, fatVolume);
-			if (strncmp(rootLabel, memoryLabel, length) == 0) {
+			int length = label_from_fat(label_direntry->deName, reinterpret_cast<uchar*>(rootLabel),
+				fatVolume);
+			if (length >= 0 && strcmp(rootLabel, memoryLabel) == 0) {
 				memcpy(label_direntry->deName, fatLabel, LABEL_LENGTH);
 			} else {
 				INFORM("wfsstat: root directory position check failed\n");
@@ -622,7 +631,7 @@ dosfs_write_fs_stat(fs_volume* volume, const struct fs_info* info, uint32 mask)
 	}
 
 	if (status == B_OK) {
-		label_from_fat(fatLabel, memoryLabel, fatVolume);
+		label_from_fat(fatLabel, reinterpret_cast<uchar*>(memoryLabel), fatVolume);
 	}
 
 	if ((bsdVolume->mnt_flag & MNT_SYNCHRONOUS) != 0)
@@ -1198,14 +1207,19 @@ dosfs_ioctl(fs_volume* volume, fs_vnode* vnode, void* cookie, uint32 op, void* b
 
 			size_t count;
 			status = dprintf_fat_dir(bsdVolume, bsdNode, count);
-			if (length >= sizeof(count))
-				memcpy(buffer, &count, sizeof(count));
+			if (length >= sizeof(count) && user_memcpy(buffer, &count, sizeof(count)) != B_OK)
+				RETURN_ERROR(B_BAD_ADDRESS);
 
 			break;
 
 		case FAT_IOCTL_GET_UTF16_LONGNAME:
 		{
 			FUNCTION_START("FAT_IOCTL_GET_UTF16_LONGNAME\n");
+
+			// The buffer may come from userland: it holds the name on input (for directories)
+			// and the UTF-16 name on output; only copy it in and out.
+			if (buffer == NULL)
+				RETURN_ERROR(B_BAD_VALUE);
 
 			msdosfsmount* fatVolume = reinterpret_cast<msdosfsmount*>(bsdVolume->mnt_data);
 			denode* fatNode = reinterpret_cast<denode*>(bsdNode->v_data);
@@ -1233,7 +1247,10 @@ dosfs_ioctl(fs_volume* volume, fs_vnode* vnode, void* cookie, uint32 op, void* b
 			if (bsdNode->v_type == VDIR) {
 				daddr_t dirClust;
 				u_long dirOffset;
-				ComponentName bsdName(0, NOCRED, LOOKUP, 0, reinterpret_cast<char*>(buffer));
+				char name[B_FILE_NAME_LENGTH];
+				if (user_strlcpy(name, reinterpret_cast<const char*>(buffer), sizeof(name)) < B_OK)
+					RETURN_ERROR(B_BAD_ADDRESS);
+				ComponentName bsdName(0, NOCRED, LOOKUP, 0, name);
 				status = B_FROM_POSIX_ERROR(
 					msdosfs_lookup_ino(parentBsdNode, NULL, bsdName.Data(), &dirClust, &dirOffset));
 				if (status != B_OK)
@@ -1255,8 +1272,12 @@ dosfs_ioctl(fs_volume* volume, fs_vnode* vnode, void* cookie, uint32 op, void* b
 				direntryOffset = clusterIndex * fatVolume->pm_bpcluster + fatNode->de_diroffset;
 			}
 
-			status = read_longname(parentBsdNode, direntryOffset, reinterpret_cast<uint16*>(buffer),
-				length / 2);
+			uint16 longName[WIN_MAXLEN + 1];
+			memset(longName, 0, sizeof(longName));
+			size_t copySize = min_c(length, sizeof(longName));
+			status = read_longname(parentBsdNode, direntryOffset, longName, copySize / 2);
+			if (status == B_OK && user_memcpy(buffer, longName, copySize) != B_OK)
+				RETURN_ERROR(B_BAD_ADDRESS);
 		} break;
 #endif
 		default:
@@ -3024,16 +3045,16 @@ dosfs_readdir(fs_volume* volume, fs_vnode* vnode, void* cookie, struct dirent* b
 
 			dirBuf->d_dev = volume->id;
 
-			// Is this direntry associated with a chain of previous winentries?
-			if (chkSum != winChksum(fatEntry->deName)) {
+			// Is this direntry associated with a chain of previous winentries? If so, use the long
+			// file name that was assembled from them, unless it can't be used (too long, or the
+			// chain is incomplete).
+			if (chkSum != winChksum(fatEntry->deName)
+				|| mbnambuf_flush(&longName, dirBuf) == NULL) {
 				// no, just read the short file name from this direntry
 				dos2unixfn(fatEntry->deName, reinterpret_cast<u_char*>(dirBuf->d_name),
 					fatEntry->deLowerCase, fatVolume);
 				dirBuf->d_reclen = GENERIC_DIRSIZ(dirBuf);
 				mbnambuf_init(&longName);
-			} else {
-				// yes, use the long file name that was assembled from the previous winentry/ies
-				mbnambuf_flush(&longName, dirBuf);
 			}
 			chkSum = -1;
 
@@ -3528,6 +3549,15 @@ fat_volume_init(vnode* devvp, mount* bsdVolume, const uint64_t fatFlags,
 			"(some clusters are inaccessible)\n", fatVolume->pm_maxcluster + 1, fatCapacity);
 		fatVolume->pm_maxcluster = fatCapacity - 1;
 	}
+	if (fatCapacity <= CLUST_FIRST || fatVolume->pm_maxcluster < CLUST_FIRST) {
+		INFORM("FAT too small\n");
+		RETURN_ERROR(B_BAD_VALUE);
+	}
+	if (FAT32(fatVolume) != 0 && (fatVolume->pm_rootdirblk < CLUST_FIRST
+			|| fatVolume->pm_rootdirblk > fatVolume->pm_maxcluster)) {
+		INFORM("invalid root directory cluster %lu\n", fatVolume->pm_rootdirblk);
+		RETURN_ERROR(B_BAD_VALUE);
+	}
 
 	if (FAT12(fatVolume) != 0)
 		fatVolume->pm_fatblocksize = 3 * 512;
@@ -3599,10 +3629,6 @@ fat_volume_init(vnode* devvp, mount* bsdVolume, const uint64_t fatFlags,
 		}
 	}
 
-	status = read_label(fatVolume, dev->si_fd, bootsectorBuffer, dev->si_name);
-	if (status != B_OK)
-		RETURN_ERROR(status);
-
 	// set up the block cache to use sector-size blocks
 	bsdVolume->mnt_cache
 		= block_cache_create(dev->si_fd, fsSectors, fatVolume->pm_BytesPerSec, readOnly);
@@ -3658,6 +3684,14 @@ fat_volume_init(vnode* devvp, mount* bsdVolume, const uint64_t fatFlags,
 			   & (MSDOSFSMNT_SHORTNAME | MSDOSFSMNT_LONGNAME | MSDOSFSMNT_NOWIN95 | MSDOSFS_ERR_RO))
 		== 0);
 	fatVolume->pm_flags |= fatFlags;
+
+	status = read_label(fatVolume, dev->si_fd, bootsectorBuffer, dev->si_name);
+	if (status != B_OK) {
+		rw_lock_destroy(&fatVolume->pm_fatlock.haikuRW);
+		block_cache_delete(bsdVolume->mnt_cache, false);
+		bsdVolume->mnt_data = NULL;
+		RETURN_ERROR(status);
+	}
 
 	if (readOnly == true) {
 		fatVolume->pm_flags |= MSDOSFSMNT_RONLY;

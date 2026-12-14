@@ -219,7 +219,10 @@ DatabaseLocation::ReadMessageAttribute(const char* type, const char* attribute,
 	if (bytesRead != info.size)
 		return bytesRead < 0 ? (status_t)bytesRead : (status_t)B_FILE_ERROR;
 
-	return _message.Unflatten((const char*)buffer);
+	if (info.size < (off_t)sizeof(uint32))
+		return B_BAD_DATA;
+
+	return _message.Unflatten(buffer, info.size);
 }
 
 
@@ -358,11 +361,14 @@ DatabaseLocation::GetAppHint(const char* type, entry_ref& _ref)
 
 	char path[B_PATH_NAME_LENGTH];
 	BEntry entry;
-	ssize_t status = ReadAttribute(type, kAppHintAttr, path, B_PATH_NAME_LENGTH,
-		kAppHintType);
+	// leave room for the terminating NUL, the attribute might lack it
+	ssize_t status = ReadAttribute(type, kAppHintAttr, path,
+		B_PATH_NAME_LENGTH - 1, kAppHintType);
 
-	if (status >= B_OK)
+	if (status >= B_OK) {
+		path[status] = '\0';
 		status = entry.SetTo(path);
+	}
 	if (status == B_OK)
 		status = entry.GetRef(&_ref);
 
@@ -422,10 +428,14 @@ DatabaseLocation::GetAttributesInfo(const char* type, BMessage& _info)
 status_t
 DatabaseLocation::GetShortDescription(const char* type, char* description)
 {
+	// leave room for the terminating NUL, the attribute might lack it
 	ssize_t result = ReadAttribute(type, kShortDescriptionAttr, description,
-		B_MIME_TYPE_LENGTH, kShortDescriptionType);
+		B_MIME_TYPE_LENGTH - 1, kShortDescriptionType);
+	if (result < 0)
+		return result;
 
-	return result >= 0 ? B_OK : result;
+	description[result] = '\0';
+	return B_OK;
 }
 
 
@@ -447,10 +457,14 @@ DatabaseLocation::GetShortDescription(const char* type, char* description)
 status_t
 DatabaseLocation::GetLongDescription(const char* type, char* description)
 {
+	// leave room for the terminating NUL, the attribute might lack it
 	ssize_t result = ReadAttribute(type, kLongDescriptionAttr, description,
-		B_MIME_TYPE_LENGTH, kLongDescriptionType);
+		B_MIME_TYPE_LENGTH - 1, kLongDescriptionType);
+	if (result < 0)
+		return result;
 
-	return result >= 0 ? B_OK : result;
+	description[result] = '\0';
+	return B_OK;
 }
 
 
@@ -687,10 +701,14 @@ DatabaseLocation::GetPreferredApp(const char* type, char* signature,
 {
 	// Since B_OPEN is the currently the only app_verb, it is essentially
 	// ignored
+	// leave room for the terminating NUL, the attribute might lack it
 	ssize_t result = ReadAttribute(type, kPreferredAppAttr, signature,
-		B_MIME_TYPE_LENGTH, kPreferredAppType);
+		B_MIME_TYPE_LENGTH - 1, kPreferredAppType);
+	if (result < 0)
+		return result;
 
-	return result >= 0 ? B_OK : result;
+	signature[result] = '\0';
+	return B_OK;
 }
 
 

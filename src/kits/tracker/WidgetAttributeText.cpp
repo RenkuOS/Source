@@ -35,7 +35,9 @@ All rights reserved.
 
 #include "WidgetAttributeText.h"
 
+#include <algorithm>
 #include <ctype.h>
+#include <math.h>
 #include <stdlib.h>
 #include <strings.h>
 
@@ -279,6 +281,8 @@ WidgetAttributeText::WidgetAttributeText(const Model* model,
 	fModel(const_cast<Model*>(model)),
 	fColumn(column),
 	fOldWidth(-1.0f),
+	fWrapWidth(0.0f),
+	fLines(1),
 	fTruncatedWidth(-1.0f),
 	fDirty(true),
 	fValueIsDefined(false)
@@ -301,7 +305,11 @@ const char*
 WidgetAttributeText::FittingText(const BPoseView* view)
 {
 	bool widthChanged = view->ViewMode() == kListMode ? fColumn->Width() != fOldWidth : false;
-	if (fDirty || widthChanged || CheckSettingsChanged())
+	// (the width a name wraps to follows the view's mode and icon size)
+	const float wrapWidth = IsWrappable() && fColumn == view->FirstColumn()
+		? view->LabelWrapWidth() : 0.0f;
+
+	if (fDirty || widthChanged || wrapWidth != fWrapWidth || CheckSettingsChanged())
 		CheckViewChanged(view);
 
 	ASSERT(!fDirty);
@@ -464,6 +472,82 @@ void
 WidgetAttributeText::SetDirty(bool value)
 {
 	fDirty = value;
+}
+
+
+bool
+WidgetAttributeText::FitWrappedName(BString* result, const char* name, const BPoseView* view)
+{
+	const float width = fColumn == view->FirstColumn() ? view->LabelWrapWidth() : 0.0f;
+	fWrapWidth = width;
+	fLines = 1;
+	if (width <= 0.0f)
+		return false;
+
+	BString rest(name);
+	rest.ReplaceAll('\n', ' ');
+	rest.ReplaceAll('\r', ' ');
+
+	BString lines;
+	float widest = 0.0f;
+	while (fLines < kMaxLabelLines && view->StringWidth(rest.String()) > width) {
+		// as many whole characters as fit (at least one)
+		const char* text = rest.String();
+		const int32 length = rest.Length();
+		int32 fit = 0;
+		while (fit < length) {
+			int32 next = fit + 1;
+			while (next < length && (text[next] & 0xc0) == 0x80)
+				next++;
+			if (fit > 0 && view->StringWidth(text, next) > width)
+				break;
+			fit = next;
+		}
+
+		// break at a space if there is one; else after a "-" or "_" or before
+		// a ".", unless that leaves the line mostly empty; else wherever the
+		// line is full
+		int32 end = fit;
+		int32 start = fit;
+		bool found = false;
+		for (int32 i = std::min(fit, length - 1); i > 0 && !found; i--) {
+			if (text[i] == ' ') {
+				end = i;
+				start = i + 1;
+				found = true;
+			}
+		}
+		for (int32 i = fit; i > fit / 2 && i < length && !found; i--) {
+			if (text[i - 1] == '-' || text[i - 1] == '_' || text[i] == '.') {
+				end = start = i;
+				found = true;
+			}
+		}
+		while (end > 1 && text[end - 1] == ' ')
+			end--;
+		while (start < length && text[start] == ' ')
+			start++;
+		if (start >= length)
+			break;
+
+		widest = std::max(widest, view->StringWidth(text, end));
+		lines.Append(text, end);
+		lines << '\n';
+		rest.Remove(0, start);
+		fLines++;
+	}
+
+	// what is left goes on the last line, shortened in the middle so that its
+	// end (the extension) still shows
+	BString last;
+	const float lastWidth = TruncString(&last, rest.String(), rest.Length(),
+		view, width, B_TRUNCATE_MIDDLE);
+	widest = std::max(widest, lastWidth);
+	lines << last;
+
+	*result = lines;
+	fTruncatedWidth = ceilf(widest);
+	return true;
 }
 
 
@@ -762,6 +846,13 @@ NameAttributeText::FitValue(BString* outString, const BPoseView* view)
 	if (fValueDirty)
 		ReadValue(&fFullValueText);
 
+	if (FitWrappedName(outString, fFullValueText.String(), view)) {
+		fOldWidth = -1.0f;
+			// (fitted again in list view)
+		fDirty = false;
+		return;
+	}
+
 	if (view->ViewMode() != kListMode)
 		fOldWidth = view->StringWidth("M") * 30;
 	else
@@ -859,6 +950,12 @@ RealNameAttributeText::FitValue(BString* outString, const BPoseView* view)
 {
 	if (fValueDirty)
 		ReadValue(&fFullValueText);
+
+	if (FitWrappedName(outString, fFullValueText.String(), view)) {
+		fOldWidth = -1.0f;
+		fDirty = false;
+		return;
+	}
 
 	fOldWidth = fColumn->Width();
 	fTruncatedWidth = TruncString(outString, fFullValueText.String(),

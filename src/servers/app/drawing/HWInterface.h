@@ -328,6 +328,9 @@ private:
 			void				_WholeScreenChanged();
 
 			BList				fListeners;
+			BLocker				fListenerLock;
+				// ServerWindows add and remove listeners from their own
+				// threads
 
 			BLocker				fScreenObserverLock;
 			BList				fScreenObservers;

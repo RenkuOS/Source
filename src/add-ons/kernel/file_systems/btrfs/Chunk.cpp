@@ -58,6 +58,8 @@ Chunk::~Chunk()
 uint32
 Chunk::Size() const
 {
+	if (fChunk == NULL)
+		return sizeof(btrfs_chunk);
 	return sizeof(btrfs_chunk)
 		+ fChunk->StripeCount() * sizeof(btrfs_stripe);
 }
@@ -69,12 +71,18 @@ Chunk::FindBlock(off_t logical, off_t& physical)
 	if (fChunk == NULL)
 		return B_NO_INIT;
 
+	if (fChunk->StripeCount() == 0)
+		return B_BAD_DATA;
+
 	if (logical < (off_t)fChunkOffset
-		|| logical > (off_t)(fChunkOffset + fChunk->Length()))
+		|| logical >= (off_t)(fChunkOffset + fChunk->Length()))
 		return B_BAD_VALUE;
 
 	// only one stripe
 	physical = logical + fChunk->stripes[0].Offset() - fChunkOffset;
+	if (physical < 0)
+		return B_BAD_DATA;
+		// The caller checks the upper bound against the device size
 	return B_OK;
 }
 

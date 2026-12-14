@@ -6,8 +6,38 @@
 
 #define write_pos	block_cache_write_pos
 #define read_pos	block_cache_read_pos
+#define writev_pos	block_cache_writev_pos
 
 #include "block_cache.cpp"
+
+
+// block_cache.cpp's prefetcher uses the kernel I/O request API. These tests
+// never prefetch, so the API only has to link; any use is a test failure.
+IORequestChunk::IORequestChunk() {}
+IORequestChunk::~IORequestChunk() {}
+IORequest::IORequest() { panic("IORequest used in block_cache_test"); }
+IORequest::~IORequest() {}
+
+status_t
+IORequest::Init(off_t, generic_size_t, generic_size_t, const generic_io_vec*,
+	size_t, generic_size_t, bool, uint32)
+{
+	panic("IORequest::Init() used in block_cache_test");
+	return B_NOT_SUPPORTED;
+}
+
+void
+IORequest::SetFinishedCallback(io_request_finished_callback, void*)
+{
+	panic("IORequest::SetFinishedCallback() used in block_cache_test");
+}
+
+status_t
+do_fd_io(int, io_request*)
+{
+	panic("do_fd_io() used in block_cache_test");
+	return B_NOT_SUPPORTED;
+}
 
 #undef write_pos
 #undef read_pos
@@ -147,6 +177,23 @@ block_cache_read_pos(int fd, off_t offset, void* buffer, size_t size)
 }
 
 
+ssize_t
+block_cache_writev_pos(int fd, off_t offset, const struct iovec* vecs,
+	int count)
+{
+	// BlockWriter writes runs of blocks at once: check them block by block
+	ssize_t total = 0;
+	for (int i = 0; i < count; i++) {
+		for (size_t done = 0; done < vecs[i].iov_len; done += gBlockSize) {
+			block_cache_write_pos(fd, offset + total,
+				(uint8*)vecs[i].iov_base + done, gBlockSize);
+			total += gBlockSize;
+		}
+	}
+	return total;
+}
+
+
 void
 init_test_blocks()
 {
@@ -163,7 +210,7 @@ void
 test_transaction(int32 id, int32 numBlocks, int32 numMainBlocks,
 	int32 numSubBlocks, int32 line)
 {
-	MutexLocker locker(&gCache->lock);
+	WriteLocker locker(&gCache->lock);
 	cache_transaction* transaction = lookup_transaction(gCache, id);
 
 	if (numBlocks != transaction->num_blocks) {
@@ -187,9 +234,9 @@ test_blocks(off_t number, int32 count, int32 line)
 	printf("  %ld\n", gSubTest++);
 
 	for (int32 i = 0; i < count; i++, number++) {
-		MutexLocker locker(&gCache->lock);
+		WriteLocker locker(&gCache->lock);
 
-		cached_block* block = (cached_block*)hash_lookup(gCache->hash, &number);
+		cached_block* block = gCache->hash.Lookup(number);
 		if (block == NULL) {
 			if (gBlocks[number].present)
 				error(line, "Block %lld not found!", number);

@@ -778,25 +778,25 @@ radeon_hd_init(radeon_info &info)
 				B_PRIx32 "\n", __func__, info.id, memSize);
 			memSize &= 0xffff;
 		}
-		info.shared_info->graphics_memory_size = memSize * 1024;
+		info.graphics_memory_size = memSize * 1024;
 	} else if (info.chipsetID >= RADEON_CEDAR) {
 		switch (info.chipsetID) {
 			default:
 				// Evergreen+ has memory stored in MB
-				info.shared_info->graphics_memory_size
+				info.graphics_memory_size
 					= read32(info.registers + CONFIG_MEMSIZE) * 1024;
 				break;
 			case RADEON_PALM:
 			case RADEON_SUMO:
 			case RADEON_SUMO2:
 				// Fusion in bytes
-				info.shared_info->graphics_memory_size
+				info.graphics_memory_size
 					= read32(info.registers + CONFIG_MEMSIZE) / 1024;
 				break;
 		}
 	} else if (info.chipsetID >= RADEON_R600) {
 		// R600-R700 has memory stored in bytes
-		info.shared_info->graphics_memory_size
+		info.graphics_memory_size
 			= read32(info.registers + CONFIG_MEMSIZE) / 1024;
 	} else {
 		// R420 - R600 cards
@@ -804,18 +804,18 @@ radeon_hd_init(radeon_info &info)
 		if ((info.chipsetFlags & CHIP_IGP) != 0) {
 			// NB_TOM holds amount of ram stolen for GPU
 			uint32 tom = read32(info.registers + RADEON_NB_TOM);
-			info.shared_info->graphics_memory_size
+			info.graphics_memory_size
 				= (((tom >> 16) - (tom & 0xffff) + 1) << 16);
 			write32(info.registers + RADEON_CONFIG_MEMSIZE,
-				info.shared_info->graphics_memory_size);
+				info.graphics_memory_size);
 		} else {
-			info.shared_info->graphics_memory_size
+			info.graphics_memory_size
 				= read32(info.registers + RADEON_CONFIG_MEMSIZE);
-			if (info.shared_info->graphics_memory_size == 0) {
+			if (info.graphics_memory_size == 0) {
 				// known bug if video memory == 8MB
-				info.shared_info->graphics_memory_size = 8192;
+				info.graphics_memory_size = 8192;
 				write32(info.registers + RADEON_CONFIG_MEMSIZE,
-					info.shared_info->graphics_memory_size * 1024);
+					info.graphics_memory_size * 1024);
 			}
 		}
 	}
@@ -832,38 +832,38 @@ radeon_hd_init(radeon_info &info)
 	fbBarSize /= 1024;
 
 	// if graphics memory is larger then PCI bar, just map bar
-	if (info.shared_info->graphics_memory_size == 0) {
+	if (info.graphics_memory_size == 0) {
 		// we can recover as we have PCI FB bar, but this should be fixed
 		ERROR("%s: Error: found 0MB video ram, using PCI bar size...\n",
 			__func__);
-		info.shared_info->frame_buffer_size = fbBarSize;
-	} else if (info.shared_info->graphics_memory_size > fbBarSize) {
+		info.frame_buffer_size = fbBarSize;
+	} else if (info.graphics_memory_size > fbBarSize) {
 		TRACE("%s: shrinking frame buffer to PCI bar...\n",
 			__func__);
-		info.shared_info->frame_buffer_size = fbBarSize;
+		info.frame_buffer_size = fbBarSize;
 	} else {
-		info.shared_info->frame_buffer_size
-			= info.shared_info->graphics_memory_size;
+		info.frame_buffer_size
+			= info.graphics_memory_size;
 	}
 
-	if (info.shared_info->frame_buffer_size < 8192) {
+	if (info.frame_buffer_size < 8192) {
 		ERROR("%s: Error: frame buffer is less than 8 MiB. I give up.\n",
 			__func__);
 		return B_ERROR;
 	}
 
 	TRACE("%s: mapping a frame buffer of %" B_PRIu32 "MB out of %" B_PRIu32
-		"MB video ram\n", __func__, info.shared_info->frame_buffer_size / 1024,
-		info.shared_info->graphics_memory_size / 1024);
+		"MB video ram\n", __func__, info.frame_buffer_size / 1024,
+		info.graphics_memory_size / 1024);
 
 	// *** Framebuffer mapping
 
 	TRACE("framebuffer paddr: %#" B_PRIxPHYSADDR "\n", fbAddr);
 	AreaKeeper frambufferMapper;
 	info.framebuffer_area = frambufferMapper.Map("radeon hd frame buffer",
-		fbAddr, info.shared_info->frame_buffer_size * 1024,
+		fbAddr, info.frame_buffer_size * 1024,
 		B_ANY_KERNEL_ADDRESS, B_READ_AREA | B_WRITE_AREA,
-		(void**)&info.shared_info->frame_buffer);
+		(void**)&info.frame_buffer);
 
 	if (frambufferMapper.InitCheck() < B_OK) {
 		ERROR("%s: card(%" B_PRId32 "): couldn't map frame buffer!\n",
@@ -871,13 +871,18 @@ radeon_hd_init(radeon_info &info)
 		return info.framebuffer_area;
 	}
 	TRACE("frambuffer vaddr: %#" B_PRIxADDR "\n",
-		(addr_t)info.shared_info->frame_buffer);
+		(addr_t)info.frame_buffer);
 	TRACE("frambuffer size: %#" B_PRIxSIZE "\n",
-		(size_t)info.shared_info->frame_buffer_size * 1024);
+		(size_t)info.frame_buffer_size * 1024);
 
 	// Turn on write combining for the frame buffer area
 	vm_set_area_memory_type(info.framebuffer_area, fbAddr, B_WRITE_COMBINING_MEMORY);
 
+	// The kernel only uses its own copies of these, see radeon_info.
+	info.frame_buffer_phys = fbAddr;
+	info.shared_info->graphics_memory_size = info.graphics_memory_size;
+	info.shared_info->frame_buffer_size = info.frame_buffer_size;
+	info.shared_info->frame_buffer = info.frame_buffer;
 	info.shared_info->frame_buffer_area = info.framebuffer_area;
 	info.shared_info->frame_buffer_phys = fbAddr;
 	if (radeon_gpu_has_render_node(info))

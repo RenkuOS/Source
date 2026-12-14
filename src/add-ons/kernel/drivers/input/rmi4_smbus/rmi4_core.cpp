@@ -606,16 +606,27 @@ f12_init(rmi4_device* device)
 	// Data 1: one 8 byte object per finger. The data registers are read as
 	// one block from the data base, up to the end of Data 1.
 	if (status == B_OK) {
+		// The sizes come from the device: stop adding them up before they
+		// can wrap around, as soon as the objects could no longer start
+		// within one SMBus block.
 		uint32 offset = 0;
+		bool tooFar = false;
 		item = NULL;
 		for (int i = 0; i < data->count; i++) {
 			if (data->items[i].reg == 1) {
 				item = &data->items[i];
 				break;
 			}
+			if (data->items[i].size > I2C_SMBUS_BLOCK_MAX - 8 - offset) {
+				tooFar = true;
+				break;
+			}
 			offset += data->items[i].size;
 		}
-		if (item == NULL || item->subpacketCount == 0) {
+		if (tooFar) {
+			TRACE_ALWAYS("F12 objects beyond one SMBus block\n");
+			status = B_NOT_SUPPORTED;
+		} else if (item == NULL || item->subpacketCount == 0) {
 			TRACE_ALWAYS("F12 reports no objects (data 1)\n");
 			status = B_NOT_SUPPORTED;
 		} else {
@@ -1514,19 +1525,14 @@ rmi4_device_init(rmi4_device* device)
 		return B_NO_MEMORY;
 	}
 
-	bool wanted = false;
-	void* settings = load_driver_settings(SYNAPTICS_INTERTOUCH_SETTINGS);
-	if (settings != NULL) {
-		wanted = get_driver_boolean_parameter(settings,
-			SYNAPTICS_INTERTOUCH_PARAMETER, false, true);
-		unload_driver_settings(settings);
-	}
-	if (!wanted) {
+	// The device only exists for a touchpad that is to use InterTouch, so
+	// only "intertouch false" turns it off.
+	if (!synaptics_intertouch_wanted(true)) {
 		// Any SMBus access while the PS/2 driver drives the pad disturbs
 		// it: stay off the bus.
 		TRACE_ALWAYS("InterTouch is off (\"" SYNAPTICS_INTERTOUCH_PARAMETER
-			" true\" in the " SYNAPTICS_INTERTOUCH_SETTINGS " driver settings "
-			"turns it on)\n");
+			" false\" in the " SYNAPTICS_INTERTOUCH_SETTINGS " driver "
+			"settings)\n");
 		return B_OK;
 	}
 

@@ -749,6 +749,8 @@ Interface::Control(net_domain* domain, int32 option, ifreq& request,
 	switch (option) {
 		case SIOCSIFFLAGS:
 		{
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
 			if (length != sizeof(ifreq))
 				return B_BAD_VALUE;
 
@@ -783,6 +785,8 @@ Interface::Control(net_domain* domain, int32 option, ifreq& request,
 
 		case B_SOCKET_SET_ALIAS:
 		{
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
 			if (length != sizeof(ifaliasreq))
 				return B_BAD_VALUE;
 
@@ -866,6 +870,8 @@ Interface::Control(net_domain* domain, int32 option, ifreq& request,
 		case SIOCSIFDSTADDR:
 		case SIOCDIFADDR:
 		{
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
 			if (length != sizeof(ifreq))
 				return B_BAD_VALUE;
 
@@ -1015,6 +1021,13 @@ Interface::CreateDomainDatalinkIfNeeded(net_domain* domain)
 	fDatalinkTable.Insert(datalink);
 
 	status_t status = get_domain_datalink_protocols(this, domain);
+	if (status == B_OK && (flags & IFF_UP) != 0
+		&& datalink->first_info != NULL
+		&& datalink->first_info->interface_up != NULL) {
+		// The domain datalink can be created after the interface was already
+		// brought up for another address family. Bring it up as well.
+		status = datalink->first_info->interface_up(datalink->first_protocol);
+	}
 	if (status == B_OK)
 		return B_OK;
 
