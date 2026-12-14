@@ -317,6 +317,88 @@ insert_physical_allocated_range(uint64 start, uint64 size)
 }
 
 
+/*!	Inserts [start, start + size) into the physical allocated ranges table.
+	When all slots are already full and the new block does not overlap or
+	adjoin an existing entry, merges whichever pair (either two adjacent
+	existing ranges or the new block with its nearest existing range) bridges
+	the smallest gap, keeping reserved gap pages minimal while ensuring no
+	loader allocation is dropped.
+*/
+void
+insert_physical_allocated_range_or_merge(uint64 start, uint64 size)
+{
+	if (size == 0 || insert_physical_allocated_range(start, size) == B_OK)
+		return;
+
+	addr_range* ranges = gKernelArgs.physical_allocated_range;
+	uint32 count = gKernelArgs.num_physical_allocated_ranges;
+	if (count == 0)
+		return;
+
+	sort_address_ranges(ranges, count);
+
+	// Find the two adjacent existing ranges with the smallest gap.
+	uint32 bestPair = 0;
+	uint64 bestPairGap = ~(uint64)0;
+	for (uint32 i = 0; i + 1 < count; i++) {
+		uint64 end = ranges[i].start + ranges[i].size;
+		uint64 gap = ranges[i + 1].start > end
+			? ranges[i + 1].start - end : 0;
+		if (gap < bestPairGap) {
+			bestPairGap = gap;
+			bestPair = i;
+		}
+	}
+
+	// Find the existing range closest to the new block.
+	uint64 newBlockEnd = start + size;
+	uint32 closest = 0;
+	uint64 closestGap = ~(uint64)0;
+	for (uint32 i = 0; i < count; i++) {
+		uint64 rangeEnd = ranges[i].start + ranges[i].size;
+		uint64 gap = newBlockEnd < ranges[i].start
+			? ranges[i].start - newBlockEnd
+			: (start > rangeEnd ? start - rangeEnd : 0);
+		if (gap < closestGap) {
+			closestGap = gap;
+			closest = i;
+		}
+	}
+
+	if (count >= 2 && bestPairGap < closestGap) {
+		// Merge the two closest existing neighbours to free a slot, then place
+		// the new block into the freed slot.
+		uint64 mergedEnd = ranges[bestPair + 1].start
+			+ ranges[bestPair + 1].size;
+		ranges[bestPair].size = mergedEnd - ranges[bestPair].start;
+		ranges[bestPair + 1].start = start;
+		ranges[bestPair + 1].size = size;
+	} else {
+		uint64 mergedStart = start < ranges[closest].start
+			? start : ranges[closest].start;
+		uint64 rangeEnd = ranges[closest].start + ranges[closest].size;
+		uint64 mergedEnd = newBlockEnd > rangeEnd ? newBlockEnd : rangeEnd;
+		ranges[closest].start = mergedStart;
+		ranges[closest].size = mergedEnd - mergedStart;
+	}
+
+	// Sort and coalesce any ranges that now overlap or touch.
+	sort_address_ranges(ranges, count);
+	uint32 joined = 0;
+	for (uint32 i = 1; i < count; i++) {
+		uint64 lastEnd = ranges[joined].start + ranges[joined].size;
+		if (ranges[i].start <= lastEnd) {
+			uint64 thisEnd = ranges[i].start + ranges[i].size;
+			if (thisEnd > lastEnd)
+				ranges[joined].size = thisEnd - ranges[joined].start;
+		} else {
+			ranges[++joined] = ranges[i];
+		}
+	}
+	gKernelArgs.num_physical_allocated_ranges = joined + 1;
+}
+
+
 status_t
 remove_physical_allocated_range(uint64 start, uint64 size)
 {

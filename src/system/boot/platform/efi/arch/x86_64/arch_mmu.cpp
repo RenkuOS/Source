@@ -64,52 +64,6 @@ long_gdt_init()
 }
 
 
-/*!	Grows the physical allocated range closest to the given one so that it
-	also covers it, then joins ranges that now overlap. For when there is no
-	free slot left for a new range.
-*/
-static void
-merge_into_closest_allocated_range(uint64 start, uint64 size)
-{
-	addr_range* ranges = gKernelArgs.physical_allocated_range;
-	uint32 count = gKernelArgs.num_physical_allocated_ranges;
-	if (count == 0)
-		return;
-
-	uint64 end = start + size;
-	uint32 closest = 0;
-	uint64 closestGap = ~(uint64)0;
-	for (uint32 i = 0; i < count; i++) {
-		uint64 rangeEnd = ranges[i].start + ranges[i].size;
-		uint64 gap = end < ranges[i].start ? ranges[i].start - end
-			: (start > rangeEnd ? start - rangeEnd : 0);
-		if (gap < closestGap) {
-			closestGap = gap;
-			closest = i;
-		}
-	}
-
-	uint64 newStart = min_c(start, ranges[closest].start);
-	uint64 newEnd = max_c(end, ranges[closest].start + ranges[closest].size);
-	ranges[closest].start = newStart;
-	ranges[closest].size = newEnd - newStart;
-
-	// Join everything that overlaps or touches now.
-	sort_address_ranges(ranges, count);
-	uint32 joined = 0;
-	for (uint32 i = 1; i < count; i++) {
-		uint64 lastEnd = ranges[joined].start + ranges[joined].size;
-		if (ranges[i].start <= lastEnd) {
-			uint64 thisEnd = ranges[i].start + ranges[i].size;
-			if (thisEnd > lastEnd)
-				ranges[joined].size = thisEnd - ranges[joined].start;
-		} else
-			ranges[++joined] = ranges[i];
-	}
-	gKernelArgs.num_physical_allocated_ranges = joined + 1;
-}
-
-
 // Called after EFI boot services exit.
 // Currently assumes that the memory map is sane... Sorted and no overlapping
 // regions.
@@ -156,15 +110,8 @@ arch_mmu_post_efi_setup(size_t memory_map_size,
 			insert_physical_memory_range(base, size);
 			// LoaderData memory is bootloader allocated memory, possibly
 			// containing the kernel or loaded drivers.
-			if (entry->Type == EfiLoaderData
-				&& insert_physical_allocated_range(base, size) != B_OK) {
-				// Apple's firmware hands out loader memory in many separate
-				// pieces; there may be more than the kernel args can hold.
-				// Grow the closest range over the gap instead: keeping some
-				// memory reserved is harmless, losing track of the loader's
-				// is not.
-				merge_into_closest_allocated_range(base, size);
-			}
+			if (entry->Type == EfiLoaderData)
+				insert_physical_allocated_range_or_merge(base, size);
 			break;
 		}
 		case EfiACPIReclaimMemory:

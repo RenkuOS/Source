@@ -89,7 +89,7 @@ build_physical_allocated_list(size_t memoryMapSize, efi_memory_descriptor* memor
 			case EfiLoaderData: {
 				uint64_t base = entry->PhysicalStart;
 				uint64_t size = entry->NumberOfPages * B_PAGE_SIZE;
-				ASSERT_ALWAYS(insert_physical_allocated_range(base, size) == B_OK);
+				insert_physical_allocated_range_or_merge(base, size);
 				break;
 			}
 			default:
