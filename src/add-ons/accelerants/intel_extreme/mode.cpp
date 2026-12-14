@@ -975,6 +975,35 @@ set_monitor_brightness(float brightness)
 }
 
 
+// On Lynx Point (Haswell) PCH, firmware such as Apple EFI may leave backlight
+// PWM driven by the CPU registers with BLM_PCH_OVERRIDE_ENABLE cleared, in
+// which case writes to BLC_PWM_PCH_CTL2 are ignored by the hardware. Hand off
+// the current CPU duty cycle to the PCH override register and disable the CPU
+// PWM enable bit so native PCH backlight control takes effect.
+static void
+intel_lpt_ensure_pch_override()
+{
+	if (gInfo->shared_info->pch_info != INTEL_PCH_LPT)
+		return;
+
+	uint32 pchCtl1 = read32(BLC_PWM_PCH_CTL1);
+	uint32 cpuCtl2 = read32(PCH_BLC_PWM_CTL2);
+	if ((pchCtl1 & BLM_PCH_PWM_ENABLE) != 0
+		&& (pchCtl1 & BLM_PCH_OVERRIDE_ENABLE) == 0
+		&& (cpuCtl2 & BLM_CPU_PWM_ENABLE) != 0) {
+		uint32 cpuDuty = read32(PCH_BLC_PWM_CTL) & 0xffff;
+		uint32 pchCtl2 = read32(BLC_PWM_PCH_CTL2);
+		TRACE("LPT backlight in CPU mode (pchCtl1=%#" B_PRIx32
+			", pchCtl2=%#" B_PRIx32 ", cpuCtl2=%#" B_PRIx32
+			", cpuDuty=%#" B_PRIx32 "), switching to PCH override\n",
+			pchCtl1, pchCtl2, cpuCtl2, cpuDuty);
+		write32(BLC_PWM_PCH_CTL2, (pchCtl2 & 0xffff0000) | cpuDuty);
+		write32(BLC_PWM_PCH_CTL1, pchCtl1 | BLM_PCH_OVERRIDE_ENABLE);
+		write32(PCH_BLC_PWM_CTL2, cpuCtl2 & ~BLM_CPU_PWM_ENABLE);
+	}
+}
+
+
 status_t
 intel_set_brightness(float brightness)
 {
@@ -988,6 +1017,8 @@ intel_set_brightness(float brightness)
 		if (update_monitor_brightness() == B_OK)
 			return set_monitor_brightness(brightness);
 	}
+
+	intel_lpt_ensure_pch_override();
 
 	// The "duty cycle" is a proportion of the period (0 = backlight off,
 	// period = maximum brightness).
@@ -1073,6 +1104,8 @@ intel_get_brightness(float* brightness)
 		}
 	}
 
+	intel_lpt_ensure_pch_override();
+
 	uint32_t duty;
 	uint32_t period;
 
@@ -1104,6 +1137,9 @@ intel_get_brightness(float* brightness)
 			duty >>= 1;
 		}
 	}
+	if (period == 0)
+		return B_UNSUPPORTED;
+
 	*brightness = (float)duty / period;
 
 	return B_OK;
