@@ -33,6 +33,7 @@ enum {
 	B_UNINIT_ACCELERANT,				/* required */
 	B_GET_ACCELERANT_DEVICE_INFO,		/* required */
 	B_ACCELERANT_RETRACE_SEMAPHORE,		/* optional */
+	B_ACCELERANT_HOTPLUG_SEMAPHORE,		/* optional */
 
 	/* mode configuration */
 	B_ACCELERANT_MODE_COUNT = 0x100,	/* required */
@@ -325,6 +326,7 @@ typedef bool (*update_connected_displays)(bool* internalPanelOn);
 	   (its touch screen is ignored when it does not). */
 
 typedef sem_id (*accelerant_retrace_semaphore)(void);
+typedef sem_id (*accelerant_hotplug_semaphore)(void);
 
 typedef void (*accelerant_flush_region)(const fill_rect_params* rects,
 	uint32 count);

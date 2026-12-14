@@ -7,6 +7,7 @@
 
 
 #include "HaswellHDMI.h"
+#include "haswell_hpd.h"
 #include "intel_extreme.h"
 
 #include <Accelerant.h>
@@ -391,13 +392,22 @@ test_edp_panel_fitter_input_routing()
 		&& reg_slot(mmio, INTEL_DISPLAY_A_PIPE_SIZE) == 0x077f0437u
 		&& reg_slot(mmio, kPfCtlA)
 			== ((uint32)PANEL_FITTER_ENABLED | HSW_PF_FILTER_MED_3x3)
-		&& reg_slot(mmio, kPfWinPosA) == 0
-		&& reg_slot(mmio, kPfWinSzA) == 0x0b400708u
+		&& reg_slot(mmio, kPfWinPosA) == 0x0000005au
+		&& reg_slot(mmio, kPfWinSzA) == 0x0b400654u
 		&& reg_slot(mmio, PIPE_DDI_FUNC_CTL_EDP) == 0x82014006u
 		&& (reg_slot(mmio, DDI_SKL_TRANS_CONF_EDP)
 			& (uint32)INTEL_PIPE_ENABLED) != 0
 		&& (reg_slot(mmio, INTEL_DISPLAY_A_CONTROL)
 			& (uint32)DISPLAY_CONTROL_ENABLED) != 0);
+
+	// Aspect-preserving window geometry (16:9 letterbox, 16:10 full, 4:3 pillarbox)
+	uint32 wx = 0, wy = 0, ww = 0, wh = 0;
+	hsw_panel_fitter_window(2560, 1440, 2880, 1800, &wx, &wy, &ww, &wh);
+	CHECK(wx == 0 && wy == 90 && ww == 2880 && wh == 1620);
+	hsw_panel_fitter_window(1440, 900, 2880, 1800, &wx, &wy, &ww, &wh);
+	CHECK(wx == 0 && wy == 0 && ww == 2880 && wh == 1800);
+	hsw_panel_fitter_window(1024, 768, 2880, 1800, &wx, &wy, &ww, &wh);
+	CHECK(wx == 240 && wy == 0 && ww == 2400 && wh == 1800);
 
 	int wPlaneOff = find_write(mmio, INTEL_DISPLAY_A_CONTROL,
 		(uint32)DISPLAY_CONTROL_ENABLED, 0);
@@ -542,6 +552,155 @@ test_hdmi_hpd_live_detection()
 	CHECK(hsw_hdmi_hpd_state(&ops, 3) == HSW_HPD_DISCONNECTED);
 }
 
+
+static uint32
+mock_hpd_read32(void* ctx, uint32 reg)
+{
+	return mock_read32(ctx, (addr_t)reg);
+}
+
+static void
+mock_hpd_write32(void* ctx, uint32 reg, uint32 value)
+{
+	mock_write32(ctx, (addr_t)reg, value);
+}
+
+static void
+test_hpd_irq_enable_handle_disable()
+{
+	mock_mmio mmio;
+	hsw_mmio_ops dummyOps;
+	init_mock_mmio(mmio, dummyOps);
+
+	hsw_hpd_reg_ops ops;
+	ops.read32 = mock_hpd_read32;
+	ops.write32 = mock_hpd_write32;
+	ops.ctx = &mmio;
+
+	// Verify Haswell/IVB DE_PCH_EVENT_IVB is bit 28 (bit 27 is CPU DP A HPD)
+	CHECK(HSW_DE_PCH_EVENT_BIT == (1u << 28));
+
+	// Enable: enables B/C/D in SHOTPLUG_CTL, clears stale SDEIIR, sets SDEIER/SDEIMR
+	reg_slot(mmio, HSW_SHOTPLUG_CTL_DDI_REG) = 0x00020000u;
+	hsw_hpd_irq_enable(&ops);
+	CHECK((reg_slot(mmio, HSW_SHOTPLUG_CTL_DDI_REG) & HSW_SHOTPLUG_CTL_ENABLE_MASK)
+		== HSW_SHOTPLUG_CTL_ENABLE_MASK);
+	CHECK(reg_slot(mmio, HSW_SDE_IER_REG) == HSW_SDE_HOTPLUG_MASK);
+	CHECK(reg_slot(mmio, HSW_SDE_IMR_REG) == ~HSW_SDE_HOTPLUG_MASK);
+
+	// Handle hotplug IRQ on DDI D (bit 23): must W1C SHOTPLUG_CTL, SDEIIR, DEIIR[27] in order
+	mmio.writeCount = 0;
+	reg_slot(mmio, HSW_SHOTPLUG_CTL_DDI_REG) = HSW_SHOTPLUG_CTL_ENABLE_MASK | 0x00020000u;
+	reg_slot(mmio, HSW_SDE_IIR_REG) = (1u << 23);
+	reg_slot(mmio, HSW_DE_IIR_REG) = HSW_DE_PCH_EVENT_BIT | (1u << 0);
+	CHECK(hsw_hpd_irq_handle(&ops) == true);
+
+	int idxCtl = find_write(mmio, HSW_SHOTPLUG_CTL_DDI_REG, 0);
+	int idxSde = find_write(mmio, HSW_SDE_IIR_REG, 0);
+	int idxDe = find_write(mmio, HSW_DE_IIR_REG, 0);
+	CHECK(idxCtl >= 0 && idxSde > idxCtl && idxDe > idxSde);
+	// DEIIR write must ONLY clear bit 27, never Pipe A vblank (bit 0)
+	CHECK(idxDe >= 0 && mmio.writeLog[idxDe].value == HSW_DE_PCH_EVENT_BIT);
+	CHECK(idxSde >= 0 && mmio.writeLog[idxSde].value == (1u << 23));
+	CHECK(idxCtl >= 0 && mmio.writeLog[idxCtl].value
+		== (HSW_SHOTPLUG_CTL_ENABLE_MASK | 0x00020000u));
+
+	// Non-hotplug south event clears SDEIIR & DEIIR[27] but returns false
+	mmio.writeCount = 0;
+	reg_slot(mmio, HSW_SDE_IIR_REG) = (1u << 17);
+	CHECK(hsw_hpd_irq_handle(&ops) == false);
+	CHECK(find_write(mmio, HSW_SHOTPLUG_CTL_DDI_REG, 0) < 0);
+	CHECK(find_write(mmio, HSW_SDE_IIR_REG, 0) >= 0);
+	CHECK(find_write(mmio, HSW_DE_IIR_REG, 0) >= 0);
+
+	// NULL safety
+	CHECK(hsw_hpd_irq_handle(NULL) == false);
+
+	// Disable masks and clears south interrupts
+	hsw_hpd_irq_disable(&ops);
+	CHECK(reg_slot(mmio, HSW_SDE_IER_REG) == 0);
+	CHECK(reg_slot(mmio, HSW_SDE_IMR_REG) == ~0u);
+}
+
+static display_mode
+make_mode(uint16 w, uint16 h, uint32 clockKHz, uint16 hTotal, uint16 vTotal,
+	uint32 space, uint16 virtW = 0)
+{
+	display_mode m;
+	memset(&m, 0, sizeof(m));
+	m.timing.pixel_clock = clockKHz;
+	m.timing.h_display = w;
+	m.timing.h_total = hTotal;
+	m.timing.v_display = h;
+	m.timing.v_total = vTotal;
+	m.space = space;
+	m.virtual_width = virtW != 0 ? virtW : w;
+	m.virtual_height = h;
+	return m;
+}
+
+static void
+test_select_preferred_hotplug_mode()
+{
+	display_mode modes[] = {
+		make_mode(640, 350, 25175, 800, 449, B_RGB32),
+		make_mode(1280, 720, 74250, 1650, 750, B_RGB32),
+		make_mode(1680, 1050, 146250, 2240, 1089, B_RGB32),
+		make_mode(1920, 1080, 148500, 2200, 1125, B_RGB16_LITTLE),
+		make_mode(1920, 1080, 148500, 2200, 1125, B_RGB32),
+		make_mode(1920, 1080, 148500, 2200, 1125, B_RGB32, 3840), // combine mode - skip
+		make_mode(2560, 1440, 220000, 2720, 1470, B_RGB32), // ~55 Hz non-standard
+		make_mode(2880, 1800, 337750, 3040, 1852, B_RGB32), // Retina native 60 Hz
+	};
+
+	display_mode out;
+	// HDMI attached (2560x1440 monitor, 297 MHz limit) -> picks 1920x1080@60 B_RGB32
+	CHECK(hsw_select_preferred_mode(modes, B_COUNT_OF(modes), B_RGB32,
+		HSW_HDMI_MAX_PIXEL_CLOCK, 2560, 1440, 1920, 1080, &out) == true);
+	CHECK(out.timing.h_display == 1920 && out.timing.v_display == 1080
+		&& out.virtual_width == 1920 && out.space == B_RGB32);
+
+	// 720p projector (max 1280x720) -> picks 1280x720@60
+	CHECK(hsw_select_preferred_mode(modes, B_COUNT_OF(modes), B_RGB32,
+		HSW_HDMI_MAX_PIXEL_CLOCK, 1280, 720, 1920, 1080, &out) == true);
+	CHECK(out.timing.h_display == 1280 && out.timing.v_display == 720);
+
+	// HDMI unplugged (no clock/size cap, target 2880x1800) -> restores Retina 2880x1800@60
+	CHECK(hsw_select_preferred_mode(modes, B_COUNT_OF(modes), B_RGB32,
+		0, 0, 0, 2880, 1800, &out) == true);
+	CHECK(out.timing.h_display == 2880 && out.timing.v_display == 1800);
+
+	// Impossible clock limit / NULL guards -> false
+	CHECK(hsw_select_preferred_mode(modes, B_COUNT_OF(modes), B_RGB32,
+		10000, 0, 0, 1920, 1080, &out) == false);
+	CHECK(hsw_select_preferred_mode(NULL, 1, B_RGB32, 0, 0, 0, 1920, 1080, &out) == false);
+	CHECK(hsw_select_preferred_mode(modes, B_COUNT_OF(modes), B_RGB32, 0, 0, 0, 1920, 1080, NULL) == false);
+
+	// External QHD EDID detailed timing (2560x1440@60Hz, 241.500 MHz CVT-RB)
+	edid1_detailed_timing qhd;
+	memset(&qhd, 0, sizeof(qhd));
+	qhd.pixel_clock = 24150;
+	qhd.h_active = 2560;
+	qhd.h_blank = 160;
+	qhd.h_sync_off = 48;
+	qhd.h_sync_width = 32;
+	qhd.v_active = 1440;
+	qhd.v_blank = 41;
+	qhd.v_sync_off = 3;
+	qhd.v_sync_width = 5;
+	qhd.sync = 3;
+	qhd.misc = 1; // +HSync, -VSync
+	CHECK(hsw_mode_from_edid_timing(&qhd, B_RGB32, &out) == true);
+	CHECK(out.timing.pixel_clock == 241500 && out.timing.h_display == 2560
+		&& out.timing.h_total == 2720 && out.timing.v_display == 1440
+		&& out.timing.v_total == 1481 && out.timing.flags == B_POSITIVE_HSYNC
+		&& out.virtual_width == 2560 && out.virtual_height == 1440);
+	CHECK(hsw_wrpll_ctl_value(out.timing.pixel_clock, NULL, NULL, NULL) != 0);
+	CHECK(hsw_mode_from_edid_timing(NULL, B_RGB32, &out) == false);
+	qhd.h_sync_width = 200; // exceeds h_blank (160) -> rejected
+	CHECK(hsw_mode_from_edid_timing(&qhd, B_RGB32, &out) == false);
+}
+
 int
 main()
 {
@@ -552,6 +711,8 @@ main()
 	RUN(test_full_hdmi_bringup_and_teardown_sequence);
 	RUN(test_edp_panel_fitter_input_routing);
 	RUN(test_hdmi_hpd_live_detection);
+	RUN(test_hpd_irq_enable_handle_disable);
+	RUN(test_select_preferred_hotplug_mode);
 	printf("%d tests, %d failures\n", sTests, sFailures);
 	return sFailures == 0 ? 0 : 1;
 }

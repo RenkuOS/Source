@@ -10,7 +10,8 @@
 #ifndef HASWELL_HDMI_H
 #define HASWELL_HDMI_H
 
-
+#include <Accelerant.h>
+#include <edid.h>
 #include <SupportDefs.h>
 
 #include "intel_extreme.h"
@@ -79,6 +80,9 @@ status_t	hsw_select_wrpll(const hsw_mmio_ops* ops, uint32 ddi,
 				uint32* _wrpllIndex);
 bool		hsw_edp_uses_pipe_a(uint32 currentFuncCtl);
 uint32		hsw_edp_func_ctl_input(uint32 currentFuncCtl, bool usePanelFitter);
+void		hsw_panel_fitter_window(uint32 srcWidth, uint32 srcHeight,
+				uint32 panelWidth, uint32 panelHeight, uint32* outX,
+				uint32* outY, uint32* outWidth, uint32* outHeight);
 
 enum hsw_hpd_state {
 	HSW_HPD_DISCONNECTED = 0,
@@ -88,6 +92,12 @@ enum hsw_hpd_state {
 uint32		hsw_hpd_enable_bit(uint32 ddi);
 uint32		hsw_hpd_live_bit(uint32 ddi);
 hsw_hpd_state hsw_hdmi_hpd_state(const hsw_mmio_ops* ops, uint32 ddi);
+bool		hsw_mode_from_edid_timing(const edid1_detailed_timing* timing,
+				uint32 space, display_mode* outMode);
+bool		hsw_select_preferred_mode(const display_mode* modes,
+				uint32 modeCount, uint32 targetSpace, uint32 maxPixelClock,
+				uint16 maxWidth, uint16 maxHeight, uint16 targetWidth,
+				uint16 targetHeight, display_mode* outMode);
 
 status_t	hsw_enable_power_well(const hsw_mmio_ops* ops);
 status_t	hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops,
