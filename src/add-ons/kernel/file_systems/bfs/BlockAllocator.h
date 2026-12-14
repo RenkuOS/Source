@@ -51,6 +51,10 @@ public:
 
 			status_t		Free(Transaction& transaction, block_run run);
 
+			void			SaveGroup(AllocationGroup& group);
+			void			TransactionStarted();
+			void			TransactionAborted();
+
 			status_t		Trim(uint64 offset, uint64 size,
 								uint64& trimmedSize);
 
@@ -88,6 +92,10 @@ private:
 			Volume*			fVolume;
 			recursive_lock	fLock;
 			AllocationGroup* fGroups;
+			AllocationGroup* fSavedGroups;
+								// changed by the last transaction
+			off_t			fSavedUsedBlocks;
+								// before the last transaction changed it
 			int32			fNumGroups;
 			uint32			fBlocksPerGroup;
 			uint32			fNumBitmapBlocks;
