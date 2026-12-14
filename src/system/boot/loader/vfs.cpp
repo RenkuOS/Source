@@ -692,6 +692,19 @@ register_boot_file_system(BootVolume& bootVolume)
 }
 
 
+/*!	Returns the candidates that platform_get_boot_partitions() moved out of
+	gPartitions, so that they are found there again later.
+*/
+static void
+return_boot_partitions(NodeList& bootPartitions)
+{
+	while (Node* partition = bootPartitions.Head()) {
+		bootPartitions.Remove(partition);
+		gPartitions.Add(partition);
+	}
+}
+
+
 /*! Gets the boot device, scans all of its partitions, gets the
 	boot partition, and mounts its file system.
 
@@ -727,8 +740,9 @@ get_boot_file_system(stage2_args* args, BootVolume& _bootVolume)
 			error = partition->Mount(&fileSystem, true);
 			if (error != B_OK) {
 				// this partition doesn't contain any known file system; we
-				// don't need it anymore
-				gPartitions.Remove(partition);
+				// don't need it anymore. It is in bootPartitions now, not in
+				// gPartitions.
+				bootPartitions.Remove(partition);
 				delete partition;
 				continue;
 			}
@@ -739,8 +753,11 @@ get_boot_file_system(stage2_args* args, BootVolume& _bootVolume)
 				continue;
 
 			sBootDevice = device;
+			return_boot_partitions(bootPartitions);
 			return B_OK;
 		}
+
+		return_boot_partitions(bootPartitions);
 	}
 
 	return B_ERROR;
