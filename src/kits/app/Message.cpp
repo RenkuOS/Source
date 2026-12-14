@@ -1306,12 +1306,18 @@ BMessage::_ValidateMessage()
 	if (fFields == NULL || (fHeader->data_size > 0 && fData == NULL))
 		return B_NO_INIT;
 
+	// BMessage keeps the fields' names and data back to back, in the order
+	// of the fields, and _ResizeData() and _UpdateOffsets() rely on it:
+	// with overlapping fields, removing or growing one moves the offsets of
+	// the others out of the data.
+	uint64 expectedOffset = 0;
 	for (uint32 i = 0; i < fieldCount; i++) {
 		field_header* field = &fFields[i];
 		uint64 end = (uint64)field->offset + field->name_length
 			+ field->data_size;
 		if ((field->next_field >= 0
 				&& (uint32)field->next_field >= fieldCount)
+			|| field->offset != expectedOffset
 			|| end > fHeader->data_size
 			|| field->name_length == 0
 			|| fData[field->offset + field->name_length - 1] != '\0'
@@ -1321,6 +1327,11 @@ BMessage::_ValidateMessage()
 			MakeEmpty();
 			return B_BAD_VALUE;
 		}
+		expectedOffset = end;
+	}
+	if (expectedOffset != fHeader->data_size) {
+		MakeEmpty();
+		return B_BAD_VALUE;
 	}
 
 	// The hash chains must end: no field may be reached twice.
