@@ -245,6 +245,38 @@ static mutex sMulticastGroupsLock;
 typedef MultiHashTable<MulticastStateHash> MulticastState;
 static MulticastState* sMulticastState;
 
+static IPv6Multicast::InterfaceRelease* sPendingInterfaceReleases;
+
+
+/*!	Locks sMulticastGroupsLock, and releases the interface references that
+	multicast groups gave up while it was held once it is unlocked again.
+	Releasing the last reference destroys the interface, which unregisters
+	its device handlers and so takes the device's receive lock, while
+	deliver_multicast() takes sMulticastGroupsLock with that lock held.
+	Use it wherever a group can be deleted.
+*/
+class MulticastGroupsLocker {
+public:
+	MulticastGroupsLocker()
+	{
+		mutex_lock(&sMulticastGroupsLock);
+	}
+
+	~MulticastGroupsLocker()
+	{
+		IPv6Multicast::InterfaceRelease* release = sPendingInterfaceReleases;
+		sPendingInterfaceReleases = NULL;
+		mutex_unlock(&sMulticastGroupsLock);
+
+		while (release != NULL) {
+			IPv6Multicast::InterfaceRelease* next = release->next;
+			sDatalinkModule->put_interface(release->interface);
+			delete release;
+			release = next;
+		}
+	}
+};
+
 static net_protocol_module_info* sReceivingProtocol[256];
 static mutex sReceivingProtocolLock;
 
@@ -1005,13 +1037,19 @@ IPv6Multicast::LeaveGroup(IPv6GroupInterface* state)
 
 
 net_interface*
-IPv6Multicast::AcquireInterface(net_interface* interface)
+IPv6Multicast::AcquireInterface(net_interface* interface,
+	InterfaceRelease* release)
 {
+	ASSERT_LOCKED_MUTEX(&sMulticastGroupsLock);
+
 	net_interface* acquired = sDatalinkModule->get_interface(sDomain,
 		interface->index);
 	if (acquired != interface) {
 		// the interface is going away, or the index has been reused
-		sDatalinkModule->put_interface(acquired);
+		if (acquired != NULL)
+			ReleaseInterface(acquired, release);
+		else
+			delete release;
 		return NULL;
 	}
 
@@ -1019,10 +1057,18 @@ IPv6Multicast::AcquireInterface(net_interface* interface)
 }
 
 
+/*!	Gives up an interface reference. It is released, and \a release freed,
+	when the MulticastGroupsLocker that holds sMulticastGroupsLock unlocks.
+*/
 void
-IPv6Multicast::ReleaseInterface(net_interface* interface)
+IPv6Multicast::ReleaseInterface(net_interface* interface,
+	InterfaceRelease* release)
 {
-	sDatalinkModule->put_interface(interface);
+	ASSERT_LOCKED_MUTEX(&sMulticastGroupsLock);
+
+	release->interface = interface;
+	release->next = sPendingInterfaceReleases;
+	sPendingInterfaceReleases = release;
 }
 
 
@@ -1067,7 +1113,7 @@ ipv6_delta_membership(ipv6_protocol* protocol, int option,
 	net_interface* interface, const in6_addr* groupAddr,
 	const in6_addr* sourceAddr)
 {
-	MutexLocker _(sMulticastGroupsLock);
+	MulticastGroupsLocker _;
 
 	IPv6MulticastFilter &filter = protocol->multicast_filter;
 	IPv6GroupInterface* state = NULL;
@@ -1104,7 +1150,7 @@ static status_t
 ipv6_leave_group(ipv6_protocol* protocol, uint32 interfaceIndex,
 	const in6_addr* groupAddr)
 {
-	MutexLocker _(sMulticastGroupsLock);
+	MulticastGroupsLocker _;
 
 	IPv6MulticastFilter &filter = protocol->multicast_filter;
 	IPv6GroupInterface* state = filter.FindState(*groupAddr, interfaceIndex);
@@ -1288,7 +1334,7 @@ ipv6_protocol::~ipv6_protocol()
 	delete raw;
 	delete multicast_address;
 
-	MutexLocker _(sMulticastGroupsLock);
+	MulticastGroupsLocker _;
 	multicast_filter.ClearStates();
 }
 

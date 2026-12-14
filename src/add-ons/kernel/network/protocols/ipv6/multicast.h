@@ -45,9 +45,22 @@ struct IPv6Multicast {
 	static status_t JoinGroup(GroupInterface *);
 	static status_t LeaveGroup(GroupInterface *);
 
-	// Returns a new reference to the given interface, or NULL
-	static net_interface *AcquireInterface(net_interface *interface);
-	static void ReleaseInterface(net_interface *interface);
+	// A reference to an interface that is released after
+	// sMulticastGroupsLock is unlocked; see MulticastGroupsLocker in
+	// ipv6.cpp. Allocated before the reference is taken, so that giving
+	// it up cannot fail.
+	struct InterfaceRelease {
+		net_interface *interface;
+		InterfaceRelease *next;
+	};
+
+	// Returns a new reference to the given interface, or NULL. Takes over
+	// \a release in either case: on success it belongs to the reference.
+	static net_interface *AcquireInterface(net_interface *interface,
+		InterfaceRelease *release);
+	// Called with sMulticastGroupsLock held
+	static void ReleaseInterface(net_interface *interface,
+		InterfaceRelease *release);
 
 	static const in6_addr &AddressFromSockAddr(const sockaddr *sockaddr)
 		{ return ((const sockaddr_in6 *)sockaddr)->sin6_addr; }
@@ -156,7 +169,8 @@ public:
 	};
 
 	MulticastGroupInterface(Filter *parent, const AddressType &address,
-		net_interface *interface);
+		net_interface *interface,
+		typename Addressing::InterfaceRelease *interfaceRelease);
 	~MulticastGroupInterface();
 
 	Filter *Parent() const { return fParent; }
@@ -207,6 +221,7 @@ private:
 	Filter *fParent;
 	AddressType fMulticastAddress;
 	net_interface *fInterface;
+	typename Addressing::InterfaceRelease *fInterfaceRelease;
 	FilterMode fFilterMode;
 	bool fJoined;
 	AddressSet fAddresses;
