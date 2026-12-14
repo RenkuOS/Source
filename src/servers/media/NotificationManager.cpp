@@ -201,8 +201,10 @@ NotificationManager::SendNotifications(BMessage *msg)
 		bool present;
 		int32 nodeID;
 		if (msg->FindBool("device_present", &present) == B_OK
-			&& msg->FindInt32("be:node_id", &nodeID) == B_OK)
-			gNodeManager->DevicePresenceChanged(nodeID, present);
+			&& msg->FindInt32("be:node_id", &nodeID) == B_OK) {
+			gNodeManager->DevicePresenceChanged(nodeID, present,
+				msg->GetBool("plugged_in", false));
+		}
 	}
 
 	// Collect the receivers under the lock, send without it. Each send may
