@@ -408,6 +408,7 @@ BHttpRequest::_ResetOptions()
 	fOptPostFields = NULL;
 	fOptSetCookies = true;
 	fOptDiscardData = false;
+	fOptStopOnError = false;
 	fOptDisableListener = false;
 	fOptAutoReferer = true;
 }
