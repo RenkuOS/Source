@@ -18,7 +18,12 @@ current_time()
 	exfat_time time;
 	memset(&time, 0, sizeof(time));
 	time.unix_seconds = real_time_clock();
+#ifdef _KERNEL_MODE
 	int32 seconds = get_timezone_offset();
+#else
+	// the fs_shell has no time zone; store UTC, as Inode reads it there
+	int32 seconds = 0;
+#endif
 	if (seconds % (15 * 60) == 0) {
 		time.offset_minutes = (int16)(seconds / 60);
 		time.offset_valid = true;
