@@ -1,5 +1,5 @@
 /*
- * Copyright 2026, Haiku, Inc. All rights reserved.
+ * Copyright 2026, Lionel Touati. All rights reserved.
  * Distributed under the terms of the MIT License.
  *
  * SPDX-License-Identifier: MIT
@@ -560,6 +560,17 @@ apple_smc_init_driver(device_node* node, void** _driverCookie)
 	if (smc_read_key(device, SMC_CMD_GET_KEY_INFO, SMC_KEY_KBD_BACKLIGHT,
 			keyInfo, sizeof(keyInfo)) == B_OK && keyInfo[0] == 2) {
 		device->has_kbd_backlight = true;
+
+		// Seed the cached level from hardware when LKSB is readable; on
+		// models where LKSB is write-only, write 0 so cache and hardware match.
+		uint8 lksb[2];
+		if (smc_read_key(device, SMC_CMD_READ_KEY, SMC_KEY_KBD_BACKLIGHT,
+				lksb, sizeof(lksb)) == B_OK) {
+			device->kbd_backlight = lksb[0];
+		} else {
+			MutexLocker locker(device->lock);
+			smc_set_kbd_backlight_locked(device, 0);
+		}
 	}
 
 	dprintf("apple_smc: SMC at %#" B_PRIx32 ", %" B_PRIu32 " keys%s\n",
