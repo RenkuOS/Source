@@ -7103,10 +7103,8 @@ user_set_memory_swappable(const void* _address, size_t size, bool swappable)
 	// wiring the range: otherwise lock_memory_etc() wires pages of a file
 	// cache only for this to fail with EINVAL, and a truncate of the file
 	// meanwhile would free a page that is still wired
-	// (VMCache::_FreePageRange()). A private file mapping still passes
-	// this check, as its top cache is anonymous: lock_memory_etc() then wires
-	// pages of the file's cache below it, and the same race with a truncate
-	// remains on that route (TODO).
+	// (VMCache::_FreePageRange()). A private file mapping passes this
+	// check, as its top cache is anonymous; see below for how it is wired.
 	{
 		AddressSpaceReadLocker addressSpaceLocker;
 		status_t error = addressSpaceLocker.SetTo(team_get_current_team_id());
@@ -7130,52 +7128,99 @@ user_set_memory_swappable(const void* _address, size_t size, bool swappable)
 		}
 	}
 
-	status_t error = lock_memory_etc(B_CURRENT_TEAM,
-		(void*)address, endAddress - address, 0);
-	if (error != B_OK)
-		return error;
-
-	AddressSpaceReadLocker addressSpaceLocker;
-	error = addressSpaceLocker.SetTo(team_get_current_team_id());
-	if (error != B_OK)
-		return error;
-	VMAddressSpace* addressSpace = addressSpaceLocker.AddressSpace();
-
-	// iterate through all concerned areas
+	// One area at a time: mlock() wires the area's part of the range only to
+	// fault its pages in, then marks them in the area's own (top) cache.
+	// An area with a source cache is a private mapping (copy-on-write):
+	// wiring it for reading would wire pages of the caches below, such as a
+	// file's, and a truncate of the file would then free a page that is still
+	// wired. So such an area is wired for writing, which copies the pages into
+	// its own cache first (Linux's mlock() does the same), or not at all if
+	// it can't be written; munlock() needs no wiring.
+	status_t error = B_OK;
 	addr_t nextAddress = address;
 	while (nextAddress != endAddress) {
-		// get the next area
-		VMArea* area = addressSpace->LookupArea(nextAddress);
-		if (area == NULL) {
-			error = B_BAD_ADDRESS;
-			break;
-		}
-
 		const addr_t areaStart = nextAddress;
-		const addr_t areaEnd = std::min(endAddress, area->Base() + area->Size());
-		nextAddress = areaEnd;
+		addr_t areaEnd;
+		bool wire = !swappable;
+		uint32 wireFlags = 0;
 
-		VMCacheChainLocker cacheChainLocker(vm_area_get_locked_cache(area));
-		VMAnonymousCache* anonCache = NULL;
-		if (dynamic_cast<VMAnonymousNoSwapCache*>(area->cache) != NULL) {
-			// This memory will aready never be swapped. Nothing to do.
-		} else if ((anonCache = dynamic_cast<VMAnonymousCache*>(area->cache)) != NULL) {
-			error = anonCache->SetCanSwapPages(areaStart - area->Base(),
-				areaEnd - areaStart, swappable);
-		} else {
-			// Some other cache type? We cannot affect anything here.
-			error = EINVAL;
+		{
+			AddressSpaceReadLocker addressSpaceLocker;
+			error = addressSpaceLocker.SetTo(team_get_current_team_id());
+			if (error != B_OK)
+				break;
+			VMArea* area
+				= addressSpaceLocker.AddressSpace()->LookupArea(areaStart);
+			if (area == NULL) {
+				error = B_BAD_ADDRESS;
+				break;
+			}
+			areaEnd = std::min(endAddress, area->Base() + area->Size());
+
+			VMCache* cache = vm_area_get_locked_cache(area);
+			if (cache->source != NULL) {
+				if ((area->protection & B_WRITE_AREA) != 0
+					&& area->page_protections == NULL) {
+					wireFlags = B_READ_DEVICE;
+				} else
+					wire = false;
+			}
+			vm_area_put_locked_cache(cache);
 		}
 
-		cacheChainLocker.Unlock();
+		if (wire) {
+			error = lock_memory_etc(B_CURRENT_TEAM, (void*)areaStart,
+				areaEnd - areaStart, wireFlags);
+			if (error != B_OK)
+				break;
+		}
+
+		{
+			// The areas may have changed while we didn't hold the lock: the
+			// one at areaStart may have been split, shrunk or replaced. So
+			// visit every area that now lies in [areaStart, areaEnd).
+			AddressSpaceReadLocker addressSpaceLocker;
+			error = addressSpaceLocker.SetTo(team_get_current_team_id());
+			addr_t position = areaStart;
+			while (error == B_OK && position != areaEnd) {
+				VMArea* area
+					= addressSpaceLocker.AddressSpace()->LookupArea(position);
+				if (area == NULL) {
+					error = B_BAD_ADDRESS;
+					break;
+				}
+				const addr_t end = std::min(areaEnd,
+					area->Base() + area->Size());
+
+				VMCacheChainLocker cacheChainLocker(
+					vm_area_get_locked_cache(area));
+				VMAnonymousCache* anonCache = NULL;
+				if (dynamic_cast<VMAnonymousNoSwapCache*>(area->cache)
+						!= NULL) {
+					// This memory will aready never be swapped. Nothing to do.
+				} else if ((anonCache
+						= dynamic_cast<VMAnonymousCache*>(area->cache))
+							!= NULL) {
+					error = anonCache->SetCanSwapPages(
+						position - area->Base(), end - position, swappable);
+				} else {
+					// Some other cache type? We cannot affect anything here.
+					error = EINVAL;
+				}
+
+				position = end;
+			}
+		}
+
+		if (wire) {
+			unlock_memory_etc(B_CURRENT_TEAM, (void*)areaStart,
+				areaEnd - areaStart, wireFlags);
+		}
 		if (error != B_OK)
 			break;
+
+		nextAddress = areaEnd;
 	}
-
-	addressSpaceLocker.Unlock();
-
-	unlock_memory_etc(B_CURRENT_TEAM,
-		(void*)address, endAddress - address, 0);
 
 	return error;
 #else

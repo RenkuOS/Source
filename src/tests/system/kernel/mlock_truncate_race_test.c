@@ -11,9 +11,9 @@
 	in VMCache::_FreePageRange() (stress-ng --mmaptorture does the same).
 
 	The test passes if the machine is still up when it ends. "private" maps
-	the file MAP_PRIVATE instead: mlock() then succeeds and wires pages of the
-	file's cache below the private mapping's anonymous cache. That route is not
-	fixed yet and still panics the same way.
+	the file MAP_PRIVATE instead: mlock() then succeeds, and a kernel that
+	wires the pages of the file's cache below the private mapping's anonymous
+	cache (instead of copying them into it first) panics the same way.
 
 	usage: mlock_truncate_race_test [seconds] [shared|private]
 */
