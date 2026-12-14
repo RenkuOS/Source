@@ -31,7 +31,7 @@ class EndpointManager;
 class TCPEndpoint;
 
 
-union SyncacheAddress {
+union CompressedAddress {
 	sockaddr		address;
 	sockaddr_in		in;
 	sockaddr_in6	in6;
@@ -49,8 +49,8 @@ enum syncache_entry_flags {
 
 struct SyncacheEntry {
 	SyncacheEntry*	fHashLink;
-	SyncacheAddress	fLocal;
-	SyncacheAddress	fPeer;
+	CompressedAddress	fLocal;
+	CompressedAddress	fPeer;
 	TCPEndpoint*	fListener;
 
 	uint32			fInitialReceiveSequence;
@@ -80,6 +80,42 @@ enum syncache_segment_result {
 	SYNCACHE_SEGMENT_RETRANSMIT,
 	SYNCACHE_SEGMENT_DROP,
 	SYNCACHE_SEGMENT_RESET
+};
+
+
+enum timewait_entry_flags {
+	TIMEWAIT_OPTION_TIMESTAMP		= 1 << 0,
+	TIMEWAIT_OPTION_ECN_NEGOTIATED	= 1 << 1,
+	TIMEWAIT_OPTION_ECN_ECHO		= 1 << 2,
+	TIMEWAIT_OPTION_LOCAL			= 1 << 3,
+};
+
+
+struct TimeWaitEntry {
+	TimeWaitEntry*	fTupleHashLink;
+	TimeWaitEntry*	fPortHashLink;
+	CompressedAddress	fLocal;
+	CompressedAddress	fPeer;
+
+	uint32			fReceiveNext;
+	uint32			fSendNext;
+	uint32			fReceivedTimestamp;
+	uint16			fAdvertisedWindow;
+	uint8			fFlags;
+	bigtime_t		fExpires;
+
+	const sockaddr* LocalAddress() const { return &fLocal.address; }
+	const sockaddr* PeerAddress() const { return &fPeer.address; }
+};
+
+
+enum timewait_segment_result {
+	TIMEWAIT_SEGMENT_NONE,
+	TIMEWAIT_SEGMENT_DROP,
+	TIMEWAIT_SEGMENT_ACKNOWLEDGE,
+	TIMEWAIT_SEGMENT_PAWS_ACKNOWLEDGE,
+	TIMEWAIT_SEGMENT_RESET,
+	TIMEWAIT_SEGMENT_REOPEN
 };
 
 
@@ -143,6 +179,43 @@ private:
 };
 
 
+struct TimeWaitHashDefinition {
+public:
+	typedef std::pair<const sockaddr*, const sockaddr*> KeyType;
+	typedef TimeWaitEntry ValueType;
+
+						TimeWaitHashDefinition(EndpointManager* manager);
+						TimeWaitHashDefinition(
+								const TimeWaitHashDefinition& definition)
+							: fManager(definition.fManager)
+						{
+						}
+
+		size_t			HashKey(const KeyType& key) const;
+		size_t			Hash(TimeWaitEntry* entry) const;
+		bool			Compare(const KeyType& key,
+							TimeWaitEntry* entry) const;
+		TimeWaitEntry*& GetLink(TimeWaitEntry* entry) const;
+
+private:
+	EndpointManager* fManager;
+};
+
+
+class TimeWaitPortHashDefinition {
+public:
+	typedef uint16 KeyType;
+	typedef TimeWaitEntry ValueType;
+
+			size_t			HashKey(uint16 port) const;
+			size_t			Hash(TimeWaitEntry* entry) const;
+			bool			Compare(uint16 port, TimeWaitEntry* entry) const;
+			bool			CompareValues(TimeWaitEntry* first,
+								TimeWaitEntry* second) const;
+			TimeWaitEntry*& GetLink(TimeWaitEntry* entry) const;
+};
+
+
 class EndpointManager : public DoublyLinkedListLinkImpl<EndpointManager> {
 public:
 							EndpointManager(net_domain* domain);
@@ -151,6 +224,7 @@ public:
 			status_t		Init();
 
 			TCPEndpoint*	FindConnection(sockaddr* local, sockaddr* peer);
+			TCPEndpoint*	FindExactConnection(sockaddr* local, sockaddr* peer);
 
 			status_t		SetConnection(TCPEndpoint* endpoint,
 								const sockaddr* local, const sockaddr* peer,
@@ -182,6 +256,17 @@ public:
 			uint32			CountSyncacheEntries(TCPEndpoint* listener);
 			status_t		SendSyncacheAcknowledge(const SyncacheEntry& entry);
 
+			bool			CompressTimeWait(TCPEndpoint* endpoint,
+								bigtime_t expires, bool useTimestamps,
+								bool ecnNegotiated, bool ecnEcho);
+			timewait_segment_result ProcessTimeWaitSegment(
+								tcp_segment_header& segment, net_buffer* buffer,
+								TimeWaitEntry& copy);
+			status_t		SendTimeWaitAcknowledge(const TimeWaitEntry& entry,
+								bool reset);
+			bool			HasTimeWait(const sockaddr* local,
+								const sockaddr* peer);
+
 			net_domain*		Domain() const { return fDomain; }
 			net_address_module_info* AddressModule() const
 								{ return Domain()->address_module; }
@@ -193,6 +278,10 @@ private:
 								const sockaddr* peer);
 			SyncacheEntry*	_LookupSyncache(const sockaddr* local,
 								const sockaddr* peer);
+			TimeWaitEntry*	_LookupTimeWait(const sockaddr* local,
+								const sockaddr* peer);
+			void			_RemoveTimeWaitEntry(TimeWaitEntry* entry);
+			void			_ScanTimeWait();
 			void			_RemoveSyncacheEntry(SyncacheEntry* entry,
 							bool whileIterating);
 			void			_RemoveSyncacheEntries(TCPEndpoint* listener,
@@ -206,17 +295,23 @@ private:
 								const sockaddr* address);
 
 	static	void			_SyncacheTimer(net_timer* timer, void* data);
+	static	void			_TimeWaitTimer(net_timer* timer, void* data);
 
 	typedef BOpenHashTable<ConnectionHashDefinition> ConnectionTable;
 	typedef MultiHashTable<EndpointHashDefinition> EndpointTable;
 	typedef BOpenHashTable<SyncacheHashDefinition> SyncacheTable;
+	typedef BOpenHashTable<TimeWaitHashDefinition> TimeWaitTable;
+	typedef MultiHashTable<TimeWaitPortHashDefinition> TimeWaitPortTable;
 
 	rw_lock					fLock;
 	net_domain*				fDomain;
 	ConnectionTable			fConnectionHash;
 	EndpointTable			fEndpointHash;
 	SyncacheTable			fSyncacheHash;
+	TimeWaitTable			fTimeWaitHash;
+	TimeWaitPortTable		fTimeWaitPortHash;
 	net_timer				fSyncacheTimer;
+	net_timer				fTimeWaitTimer;
 
 	enum {
 		kSyncacheTransmitBatch = 16
@@ -224,6 +319,7 @@ private:
 
 	SyncacheEntry			fSyncacheTransmitBatch[kSyncacheTransmitBatch];
 	uint32					fSyncacheCount;
+	uint32					fTimeWaitCount;
 	uint16					fLastPort;
 };
 

@@ -751,8 +751,43 @@ tcp_receive_data(net_buffer* buffer)
 	do {
 		segmentAction = DROP;
 
-		TCPEndpoint* endpoint = endpointManager->FindConnection(
+		// An exact live endpoint comes first. If there is none, an exact
+		// compressed TIME_WAIT tuple must still win over a wildcard listener:
+		// that is the order the full endpoint's place in the connection hash
+		// used to enforce.
+		TCPEndpoint* endpoint = endpointManager->FindExactConnection(
 			buffer->destination, buffer->source);
+		bool timeWaitHandled = false;
+		if (endpoint == NULL) {
+			TimeWaitEntry timeWait;
+			switch (endpointManager->ProcessTimeWaitSegment(segment, buffer,
+					timeWait)) {
+				case TIMEWAIT_SEGMENT_REOPEN:
+					timeWaitHandled = true;
+					segmentAction = REDISPATCH;
+					break;
+				case TIMEWAIT_SEGMENT_ACKNOWLEDGE:
+				case TIMEWAIT_SEGMENT_PAWS_ACKNOWLEDGE:
+					timeWaitHandled = true;
+					endpointManager->SendTimeWaitAcknowledge(timeWait, false);
+					segmentAction = DROP;
+					break;
+				case TIMEWAIT_SEGMENT_RESET:
+					timeWaitHandled = true;
+					endpointManager->SendTimeWaitAcknowledge(timeWait, true);
+					segmentAction = DROP;
+					break;
+				case TIMEWAIT_SEGMENT_DROP:
+					timeWaitHandled = true;
+					segmentAction = DROP;
+					break;
+				case TIMEWAIT_SEGMENT_NONE:
+					endpoint = endpointManager->FindConnection(
+						buffer->destination, buffer->source);
+					break;
+			}
+		}
+
 		if (endpoint != NULL) {
 			segmentAction = endpoint->SegmentReceived(segment, buffer);
 
@@ -763,8 +798,10 @@ tcp_receive_data(net_buffer* buffer)
 			// EndpointManager::FindConnection().
 			if ((segmentAction & DELETED_ENDPOINT) == 0)
 				gSocketModule->release_socket(endpoint->socket);
-		} else if ((segment.flags & TCP_FLAG_RESET) == 0)
+		} else if (!timeWaitHandled
+			&& (segment.flags & TCP_FLAG_RESET) == 0) {
 			segmentAction = DROP | RESET;
+		}
 	} while ((segmentAction & REDISPATCH) != 0);
 
 	if ((segmentAction & RESET) != 0) {
@@ -805,6 +842,12 @@ tcp_error_received(net_error error, net_error_data* errorData, net_buffer* data)
 
 	addressModule->set_port(data->source, header.source_port);
 	addressModule->set_port(data->destination, header.destination_port);
+
+	if (endpointManager->HasTimeWait(data->source, data->destination)) {
+		// Errors for a compressed TIME_WAIT connection have no socket left to
+		// report to, and must not be delivered to a wildcard listener either.
+		return B_OK;
+	}
 
 	TCPEndpoint* endpoint = endpointManager->FindConnection(
 		data->source, data->destination);
