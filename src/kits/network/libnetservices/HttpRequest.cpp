@@ -404,6 +404,8 @@ BHttpRequest::_ProtocolLoop()
 	// Initialize the request redirection loop
 	int8 maxRedirs = fOptMaxRedirs;
 	bool newRequest;
+	bool credentialsSent = false;
+		// Retry with credentials only once after a 401 (per URL)
 
 	do {
 		newRequest = false;
@@ -481,6 +483,7 @@ BHttpRequest::_ProtocolLoop()
 
 					if (--maxRedirs > 0) {
 						newRequest = true;
+						credentialsSent = false;
 
 						// Redirections may need a switch from http to https.
 						if (fUrl.Protocol() == "https")
@@ -516,7 +519,8 @@ BHttpRequest::_ProtocolLoop()
 					}
 
 					newRequest = false;
-					if (fOptUsername.Length() > 0 && status == B_OK) {
+					if (fOptUsername.Length() > 0 && status == B_OK
+						&& !credentialsSent) {
 						// If we received an username and password, add them
 						// to the request. This will either change the
 						// credentials for an existing request, or set them
@@ -528,6 +532,7 @@ BHttpRequest::_ProtocolLoop()
 						authentication->SetUserName(fOptUsername);
 						authentication->SetPassword(fOptPassword);
 						newRequest = true;
+						credentialsSent = true;
 					}
 				}
 				break;
