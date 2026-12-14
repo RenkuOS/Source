@@ -353,9 +353,6 @@ static const size_t kMaxAutoSendBufferSize = 4 * 1024 * 1024;
 	// the most the send buffer grows to by itself (like Linux's tcp_wmem)
 
 
-	// conversion factor between usec system time and msec tcp time
-
-
 static inline status_t
 posix_error(status_t error)
 {
@@ -584,8 +581,10 @@ TCPEndpoint::Close()
 	TRACE("Close()");
 	T(APICall(this, "close"));
 
-	if (fState == LISTEN)
+	if (fState == LISTEN) {
 		delete_sem(fAcceptSemaphore);
+		fManager->RemoveSyncacheEntries(this);
+	}
 
 	if (fState == SYNCHRONIZE_SENT || fState == LISTEN) {
 		// TODO: what about linger in case of SYNCHRONIZE_SENT?
@@ -868,11 +867,11 @@ TCPEndpoint::Listen(int count)
 	if (fListenBacklog > 256)
 		fListenBacklog = 256;
 
-	const uint32 backlog = max_c(fListenBacklog, (uint32)1);
+	const uint32 backlogLimit = tcp_pending_backlog_limit(fListenBacklog);
 	const uint32 children
 		= (uint32)gSocketModule->count_children(socket);
 	fManager->RemoveSyncacheEntries(this,
-		children >= backlog ? 0 : backlog - children);
+		children >= backlogLimit ? 0 : backlogLimit - children);
 	gSocketModule->set_max_backlog(socket, count);
 
 	fFlags |= FLAG_CAN_NOTIFY;
@@ -1853,7 +1852,8 @@ TCPEndpoint::_SpawnFromSyncache(TCPEndpoint* parent,
 	action = DROP;
 
 	TRACE("SpawnFromSyncache()");
-	// Reset local address, so we don't end up with an invalid address in case of failure
+	// Reset the local address, so a failure cannot leave an invalid
+	// address behind.
 	(*LocalAddress())->sa_len = 0;
 
 	status_t status = ProtocolSocket::Open();
@@ -1925,6 +1925,7 @@ TCPEndpoint::_SpawnFromSyncache(TCPEndpoint* parent,
 	// The stateless SYN-ACK consumed the entry's ISS exactly as the first
 	// _PrepareAndSend() in _Spawn() would have.
 	fInitialSendSequence = entry.fInitialSendSequence;
+	fEcnReactionSequence = fInitialSendSequence;
 	fSendUnacknowledged = fInitialSendSequence;
 	fSendNext = fInitialSendSequence + 1;
 	fSendMax = fSendNext;
@@ -1933,8 +1934,9 @@ TCPEndpoint::_SpawnFromSyncache(TCPEndpoint* parent,
 	fSendQueue.SetInitialSequence(fSendNext);
 
 	fLastAcknowledgeSent = entry.fInitialReceiveSequence + 1;
-	const uint8 advertisedShift = (entry.fFlags & SYNCACHE_OPTION_WINDOW_SCALE) != 0
-		? entry.fReceiveWindowShift : 0;
+	const uint8 advertisedShift
+		= (entry.fFlags & SYNCACHE_OPTION_WINDOW_SCALE) != 0
+			? entry.fReceiveWindowShift : 0;
 	const uint32 advertisedWindow = min_c((uint32)TCP_MAX_WINDOW,
 		entry.fReceiveBufferSize >> advertisedShift) << advertisedShift;
 	fReceiveMaxAdvertised = fReceiveNext + advertisedWindow;
@@ -2043,9 +2045,9 @@ TCPEndpoint::_ListenReceive(tcp_segment_header& segment, net_buffer* buffer)
 
 	// SYNs carrying data still use eager endpoints. Apply the same combined
 	// backlog accounting to them before paying for the socket.
-	const uint32 backlog = max_c(fListenBacklog, (uint32)1);
+	const uint32 backlogLimit = tcp_pending_backlog_limit(fListenBacklog);
 	const uint32 children = (uint32)gSocketModule->count_children(socket);
-	if (fManager->CountSyncacheEntries(this) + children >= backlog)
+	if (fManager->CountSyncacheEntries(this) + children >= backlogLimit)
 		return DROP;
 
 	// spawn new endpoint for accept()

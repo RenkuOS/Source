@@ -193,7 +193,8 @@ private:
 								const sockaddr* peer);
 			SyncacheEntry*	_LookupSyncache(const sockaddr* local,
 								const sockaddr* peer);
-			void			_RemoveSyncacheEntry(SyncacheEntry* entry);
+			void			_RemoveSyncacheEntry(SyncacheEntry* entry,
+							bool whileIterating);
 			void			_RemoveSyncacheEntries(TCPEndpoint* listener,
 								uint32 keep);
 			void			_ScanSyncache();
@@ -216,7 +217,12 @@ private:
 	EndpointTable			fEndpointHash;
 	SyncacheTable			fSyncacheHash;
 	net_timer				fSyncacheTimer;
-	SyncacheEntry			fSyncacheTransmitBatch[16];
+
+	enum {
+		kSyncacheTransmitBatch = 16
+	};
+
+	SyncacheEntry			fSyncacheTransmitBatch[kSyncacheTransmitBatch];
 	uint32					fSyncacheCount;
 	uint16					fLastPort;
 };
