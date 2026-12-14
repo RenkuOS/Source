@@ -314,12 +314,12 @@ bfs_inode::InitCheck(Volume* volume) const
 		// matches inode size?
 		|| (uint32)InodeSize() != volume->InodeSize()
 		// parent resides on disk?
-		|| parent.AllocationGroup() > int32(volume->AllocationGroups())
+		|| parent.AllocationGroup() >= int32(volume->AllocationGroups())
 		|| parent.AllocationGroup() < 0
 		|| parent.Start() > (1L << volume->AllocationGroupShift())
 		|| parent.Length() != 1
 		// attributes, too?
-		|| attributes.AllocationGroup() > int32(volume->AllocationGroups())
+		|| attributes.AllocationGroup() >= int32(volume->AllocationGroups())
 		|| attributes.AllocationGroup() < 0
 		|| attributes.Start() > (1L << volume->AllocationGroupShift()))
 		RETURN_ERROR(B_BAD_DATA);
@@ -2480,6 +2480,24 @@ Inode::Free(Transaction& transaction)
 }
 
 
+/*!	Writes back the blocks of a run of a data stream. The run comes from the
+	disk: the block cache panics for blocks that are not on the volume.
+*/
+static status_t
+sync_block_run(Volume* volume, block_run run)
+{
+	if (run.AllocationGroup() < 0
+		|| run.AllocationGroup() >= (int32)volume->AllocationGroups())
+		RETURN_ERROR(B_BAD_DATA);
+
+	off_t block = volume->ToBlock(run);
+	if (!volume->IsValidBlockRange(block, run.Length()))
+		RETURN_ERROR(B_BAD_DATA);
+
+	return block_cache_sync_etc(volume->BlockCache(), block, run.Length());
+}
+
+
 //!	Synchronizes (writes back to disk) the file stream of the inode.
 status_t
 Inode::Sync()
@@ -2504,8 +2522,7 @@ Inode::Sync()
 		if (data->direct[i].IsZero())
 			return B_OK;
 
-		status = block_cache_sync_etc(fVolume->BlockCache(),
-			fVolume->ToBlock(data->direct[i]), data->direct[i].Length());
+		status = sync_block_run(fVolume, data->direct[i]);
 		if (status != B_OK)
 			return status;
 	}
@@ -2530,8 +2547,7 @@ Inode::Sync()
 			if (runs[i].IsZero())
 				return B_OK;
 
-			status = block_cache_sync_etc(fVolume->BlockCache(),
-				fVolume->ToBlock(runs[i]), runs[i].Length());
+			status = sync_block_run(fVolume, runs[i]);
 			if (status != B_OK)
 				return status;
 		}
@@ -2570,8 +2586,7 @@ Inode::Sync()
 
 					// TODO: combine single block_runs to bigger ones when
 					// they are adjacent
-					status = block_cache_sync_etc(fVolume->BlockCache(),
-						fVolume->ToBlock(runs[i]), runs[i].Length());
+					status = sync_block_run(fVolume, runs[i]);
 					if (status != B_OK)
 						return status;
 				}
