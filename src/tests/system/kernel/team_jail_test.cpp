@@ -148,6 +148,13 @@ jailed_checks(team_id hostTeam, thread_id hostThread, int readyFD, int goFD)
 	CHECK(_kern_kernel_debugger(NULL) == B_NOT_ALLOWED);
 	CHECK(_kern_set_clock(CLOCK_REALTIME, 0) == B_NOT_ALLOWED);
 
+	// The CPU-time clocks of host teams and threads are not accessible.
+	clockid_t hostTeamClock = (clockid_t)hostTeam;
+	clockid_t hostThreadClock
+		= (clockid_t)((uint32)hostThread | 0x80000000u);
+	CHECK(_kern_set_clock(hostTeamClock, 0) == B_BAD_VALUE);
+	CHECK(_kern_set_clock(hostThreadClock, 0) == B_BAD_VALUE);
+
 	// Tell the host we are jailed and wait until it finished its checks.
 	byte = 'r';
 	if (write(readyFD, &byte, 1) != 1 || read(goFD, &byte, 1) != 1)
