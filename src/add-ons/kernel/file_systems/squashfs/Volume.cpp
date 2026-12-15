@@ -49,6 +49,7 @@ Volume::Volume(fs_volume* volume)
 	fLZMA(NULL),
 	fZstd(NULL)
 {
+	fName[0] = '\0';
 	memset(&fSuperBlock, 0, sizeof(fSuperBlock));
 	memset(fMetadataCache, 0, sizeof(fMetadataCache));
 	memset(fDataCache, 0, sizeof(fDataCache));
