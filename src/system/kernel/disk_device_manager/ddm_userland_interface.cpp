@@ -23,6 +23,7 @@
 #include <KDiskDeviceUtils.h>
 #include <KDiskSystem.h>
 #include <KFileDiskDevice.h>
+#include <team.h>
 #include <syscall_args.h>
 
 #include "UserDataWriter.h"
@@ -178,6 +179,9 @@ move_descendants_contents(KPartition *partition)
 partition_id
 _user_get_next_disk_device_id(int32 *_cookie, size_t *neededSize)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	int32 cookie;
 	status_t error = copy_from_user_value(cookie, _cookie);
 	if (error != B_OK)
@@ -213,6 +217,9 @@ _user_get_next_disk_device_id(int32 *_cookie, size_t *neededSize)
 partition_id
 _user_find_disk_device(const char *_filename, size_t *neededSize)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	UserStringParameter<false> filename;
 	status_t error = filename.Init(_filename, B_PATH_NAME_LENGTH);
 	if (error != B_OK)
@@ -243,6 +250,9 @@ _user_find_disk_device(const char *_filename, size_t *neededSize)
 partition_id
 _user_find_partition(const char *_filename, size_t *neededSize)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	UserStringParameter<false> filename;
 	status_t error = filename.Init(_filename, B_PATH_NAME_LENGTH);
 	if (error != B_OK)
@@ -278,6 +288,9 @@ _user_find_partition(const char *_filename, size_t *neededSize)
 partition_id
 _user_find_file_disk_device(const char *_filename, size_t *neededSize)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	UserStringParameter<false> filename;
 	status_t error = filename.Init(_filename, B_PATH_NAME_LENGTH);
 	if (error != B_OK)
@@ -349,6 +362,9 @@ status_t
 _user_get_disk_device_data(partition_id id, bool deviceOnly,
 	user_disk_device_data *buffer, size_t bufferSize, size_t *_neededSize)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	if (buffer == NULL && bufferSize > 0)
 		return B_BAD_VALUE;
 	KDiskDeviceManager *manager = KDiskDeviceManager::Default();
@@ -403,6 +419,9 @@ _user_get_disk_device_data(partition_id id, bool deviceOnly,
 partition_id
 _user_register_file_device(const char *_filename)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	UserStringParameter<false> filename;
 	status_t error = filename.Init(_filename, B_PATH_NAME_LENGTH);
 	if (error != B_OK)
@@ -424,6 +443,9 @@ _user_register_file_device(const char *_filename)
 status_t
 _user_unregister_file_device(partition_id deviceID, const char *_filename)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	if (deviceID < 0 && _filename == NULL)
 		return B_BAD_VALUE;
 	KDiskDeviceManager *manager = KDiskDeviceManager::Default();
@@ -443,6 +465,9 @@ status_t
 _user_get_file_disk_device_path(partition_id id, char* buffer,
 	size_t bufferSize)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	if (id < 0 || buffer == NULL || bufferSize == 0)
 		return B_BAD_VALUE;
 	if (!IS_USER_ADDRESS(buffer))
@@ -473,6 +498,9 @@ _user_get_file_disk_device_path(partition_id id, char* buffer,
 status_t
 _user_get_disk_system_info(disk_system_id id, user_disk_system_info *_info)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	if (_info == NULL)
 		return B_BAD_VALUE;
 	KDiskDeviceManager *manager = KDiskDeviceManager::Default();
@@ -491,6 +519,9 @@ _user_get_disk_system_info(disk_system_id id, user_disk_system_info *_info)
 status_t
 _user_get_next_disk_system_info(int32 *_cookie, user_disk_system_info *_info)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	if (_info == NULL)
 		return B_BAD_VALUE;
 	if (!IS_USER_ADDRESS(_info))
@@ -519,6 +550,9 @@ _user_get_next_disk_system_info(int32 *_cookie, user_disk_system_info *_info)
 status_t
 _user_find_disk_system(const char *_name, user_disk_system_info *_info)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	if (_name == NULL || _info == NULL)
 		return B_BAD_VALUE;
 	if (!IS_USER_ADDRESS(_name) || !IS_USER_ADDRESS(_info))
@@ -543,6 +577,9 @@ _user_find_disk_system(const char *_name, user_disk_system_info *_info)
 status_t
 _user_defragment_partition(partition_id partitionID, int32* _changeCounter)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	// copy parameters in
 	int32 changeCounter;
 
@@ -593,6 +630,9 @@ status_t
 _user_repair_partition(partition_id partitionID, int32* _changeCounter,
 	bool checkOnly)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	// copy parameters in
 	int32 changeCounter;
 
@@ -644,6 +684,9 @@ _user_resize_partition(partition_id partitionID, int32* _changeCounter,
 	partition_id childID, int32* _childChangeCounter, off_t size,
 	off_t contentSize)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	// copy parameters in
 	int32 changeCounter;
 	int32 childChangeCounter;
@@ -735,6 +778,9 @@ _user_move_partition(partition_id partitionID, int32* changeCounter,
 	partition_id* descendantIDs, int32* descendantChangeCounters,
 	int32 descendantCount)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 #if 0
 	KDiskDeviceManager *manager = KDiskDeviceManager::Default();
 	// get the partition
@@ -774,6 +820,9 @@ status_t
 _user_set_partition_name(partition_id partitionID, int32* _changeCounter,
 	partition_id childID, int32* _childChangeCounter, const char* _name)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	// copy parameters in
 	UserStringParameter<false> name;
 	int32 changeCounter;
@@ -849,6 +898,9 @@ status_t
 _user_set_partition_content_name(partition_id partitionID,
 	int32* _changeCounter, const char* _name)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	// copy parameters in
 	UserStringParameter<true> name;
 	int32 changeCounter;
@@ -902,6 +954,9 @@ status_t
 _user_set_partition_type(partition_id partitionID, int32* _changeCounter,
 	partition_id childID, int32* _childChangeCounter, const char* _type)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	// copy parameters in
 	UserStringParameter<false> type;
 	int32 changeCounter;
@@ -978,6 +1033,9 @@ status_t
 _user_set_partition_parameters(partition_id partitionID, int32* _changeCounter,
 	partition_id childID, int32* _childChangeCounter, const char* _parameters)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	// copy parameters in
 	UserStringParameter<true> parameters;
 	int32 changeCounter;
@@ -1054,6 +1112,9 @@ status_t
 _user_set_partition_content_parameters(partition_id partitionID,
 	int32* _changeCounter, const char* _parameters)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	// copy parameters in
 	UserStringParameter<true> parameters;
 	int32 changeCounter;
@@ -1109,6 +1170,9 @@ status_t
 _user_initialize_partition(partition_id partitionID, int32* _changeCounter,
 	const char* _diskSystemName, const char* _name, const char* _parameters)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	// copy parameters in
 	UserStringParameter<false> diskSystemName;
 	UserStringParameter<true> name;
@@ -1187,6 +1251,9 @@ status_t
 _user_uninitialize_partition(partition_id partitionID, int32* _changeCounter,
 	partition_id parentID, int32* _parentChangeCounter)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	// copy parameters in
 	int32 changeCounter;
 	int32 parentChangeCounter;
@@ -1264,6 +1331,9 @@ _user_create_child_partition(partition_id partitionID, int32* _changeCounter,
 	off_t offset, off_t size, const char* _type, const char* _name,
 	const char* _parameters, partition_id* childID, int32* childChangeCounter)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	// copy parameters in
 	UserStringParameter<false> type;
 	UserStringParameter<true> name;
@@ -1333,6 +1403,9 @@ status_t
 _user_delete_child_partition(partition_id partitionID, int32* _changeCounter,
 	partition_id childID, int32 childChangeCounter)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	// copy parameters in
 	int32 changeCounter;
 
@@ -1397,6 +1470,9 @@ _user_delete_child_partition(partition_id partitionID, int32* _changeCounter,
 status_t
 _user_start_watching_disks(uint32 eventMask, port_id port, int32 token)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	KDiskDeviceManager* manager = KDiskDeviceManager::Default();
 	return manager->Notifications().UpdateUserListener(eventMask, port, token);
 }
@@ -1405,6 +1481,9 @@ _user_start_watching_disks(uint32 eventMask, port_id port, int32 token)
 status_t
 _user_stop_watching_disks(port_id port, int32 token)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	KDiskDeviceManager* manager = KDiskDeviceManager::Default();
 	return manager->Notifications().RemoveUserListeners(port, token);
 }

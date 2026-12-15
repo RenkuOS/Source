@@ -9154,6 +9154,9 @@ _user_read_fs_info(dev_t device, struct fs_info* userInfo)
 status_t
 _user_write_fs_info(dev_t device, const struct fs_info* userInfo, int mask)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	struct fs_info info;
 
 	if (userInfo == NULL)
@@ -10186,6 +10189,9 @@ status_t
 _user_create_index(dev_t device, const char* userName, uint32 type,
 	uint32 flags)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	char name[B_FILE_NAME_LENGTH];
 
 	if (!IS_USER_ADDRESS(userName))
@@ -10224,6 +10230,9 @@ _user_read_index_stat(dev_t device, const char* userName, struct stat* userStat)
 status_t
 _user_remove_index(dev_t device, const char* userName)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	char name[B_FILE_NAME_LENGTH];
 
 	if (!IS_USER_ADDRESS(userName))

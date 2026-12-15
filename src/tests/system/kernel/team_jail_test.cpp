@@ -12,10 +12,12 @@
 
 
 #include <errno.h>
+#include <net/if.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sockio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -147,6 +149,29 @@ jailed_checks(team_id hostTeam, thread_id hostThread, int readyFD, int goFD)
 	CHECK(_kern_shutdown(false) == B_NOT_ALLOWED);
 	CHECK(_kern_kernel_debugger(NULL) == B_NOT_ALLOWED);
 	CHECK(_kern_set_clock(CLOCK_REALTIME, 0) == B_NOT_ALLOWED);
+
+	// Disk device manager syscalls are unavailable in a jail.
+	CHECK(_kern_get_next_disk_device_id(NULL, NULL) == B_NOT_ALLOWED);
+	CHECK(_kern_initialize_partition(0, NULL, NULL, NULL, NULL)
+		== B_NOT_ALLOWED);
+	CHECK(_kern_delete_child_partition(0, NULL, 0, 0) == B_NOT_ALLOWED);
+
+	// Filesystem-wide modifications are unavailable in a jail.
+	CHECK(_kern_write_fs_info(-1, NULL, 0) == B_NOT_ALLOWED);
+	CHECK(_kern_create_index(-1, NULL, 0, 0) == B_NOT_ALLOWED);
+	CHECK(_kern_remove_index(-1, NULL) == B_NOT_ALLOWED);
+
+	// Network configuration changes are unavailable in a jail.
+	int socketFD = _kern_socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(socketFD >= 0);
+	if (socketFD >= 0) {
+		struct ifreq request = {};
+		CHECK(_kern_ioctl(socketFD, SIOCSIFFLAGS, &request,
+			sizeof(request)) == B_NOT_ALLOWED);
+		CHECK(_kern_ioctl(socketFD, SIOCADDRT, &request,
+			sizeof(request)) == B_NOT_ALLOWED);
+		close(socketFD);
+	}
 
 	// The CPU-time clocks of host teams and threads are not accessible.
 	clockid_t hostTeamClock = (clockid_t)hostTeam;
