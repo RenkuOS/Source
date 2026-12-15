@@ -131,6 +131,83 @@ test_vlapic_logic(void)
 
 
 static void
+test_vpic_logic(void)
+{
+	assert(nvmm_pic_owns_port(0x20) && nvmm_pic_owns_port(0xA1) &&
+	    nvmm_pic_owns_port(0x4D0) && nvmm_pic_owns_port(0x4D1));
+	assert(!nvmm_pic_owns_port(0x40) && !nvmm_pic_owns_port(0x3F8));
+
+	struct nvmm_pic_core pic;
+	nvmm_pic_core_init(&pic);
+	assert(pic.chip[0].imr == 0xFFU && pic.chip[1].imr == 0xFFU);
+
+	/* Initialize master (base 0x20, cascade on IRQ2) and slave (base 0x28) */
+	nvmm_pic_core_write(&pic, 0x20, 0x11); /* ICW1: edge, cascade, ICW4 */
+	nvmm_pic_core_write(&pic, 0x21, 0x20); /* ICW2: base 0x20 */
+	nvmm_pic_core_write(&pic, 0x21, 0x04); /* ICW3: slave on IRQ2 */
+	nvmm_pic_core_write(&pic, 0x21, 0x01); /* ICW4: 8086 mode */
+	nvmm_pic_core_write(&pic, 0x21, 0x00); /* OCW1: unmask all */
+
+	nvmm_pic_core_write(&pic, 0xA0, 0x11);
+	nvmm_pic_core_write(&pic, 0xA1, 0x28); /* ICW2: base 0x28 */
+	nvmm_pic_core_write(&pic, 0xA1, 0x02); /* ICW3: cascade id 2 */
+	nvmm_pic_core_write(&pic, 0xA1, 0x01); /* ICW4: 8086 mode */
+	nvmm_pic_core_write(&pic, 0xA1, 0x00); /* OCW1: unmask all */
+
+	/* Edge IRQ 0 on master: rising edge sets IRR, repeated high does not re-set */
+	assert(nvmm_pic_core_set_irq(&pic, 0, true));
+	assert(pic.irq_pending);
+	int vec = nvmm_pic_core_ack(&pic);
+	assert(vec == 0x20);
+	assert((pic.chip[0].isr & 0x01U) != 0);
+	/* Line is still high -> second set_irq(0, true) must NOT re-trigger edge */
+	assert(!nvmm_pic_core_set_irq(&pic, 0, true));
+	assert((pic.chip[0].irr & 0x01U) == 0);
+	/* Non-specific EOI clears ISR bit 0 */
+	nvmm_pic_core_write(&pic, 0x20, 0x20);
+	assert(pic.chip[0].isr == 0);
+
+	/* Slave cascade: IRQ 12 -> vector 0x28 + 4 = 0x2C */
+	assert(nvmm_pic_core_set_irq(&pic, 12, true));
+	assert(pic.irq_pending);
+	vec = nvmm_pic_core_ack(&pic);
+	assert(vec == 0x2C);
+	assert((pic.chip[0].isr & (1U << 2)) != 0);
+	assert((pic.chip[1].isr & (1U << 4)) != 0);
+	/* EOI slave and master */
+	nvmm_pic_core_write(&pic, 0xA0, 0x20);
+	nvmm_pic_core_write(&pic, 0x20, 0x20);
+	assert(pic.chip[0].isr == 0 && pic.chip[1].isr == 0);
+
+	/* Level-triggered via ELCR (IRQ 11 on slave, bit 3) */
+	nvmm_pic_core_write(&pic, 0x4D1, (1U << 3));
+	assert(nvmm_pic_core_read(&pic, 0x4D1) == (1U << 3));
+	assert(nvmm_pic_core_set_irq(&pic, 11, true));
+	assert(nvmm_pic_core_ack(&pic) == 0x2B);
+	/* Still asserted: after EOI, IRQ 11 must remain pending */
+	nvmm_pic_core_write(&pic, 0xA0, 0x20);
+	nvmm_pic_core_write(&pic, 0x20, 0x20);
+	assert(pic.irq_pending);
+	assert(nvmm_pic_core_ack(&pic) == 0x2B);
+	nvmm_pic_core_set_irq(&pic, 11, false);
+	nvmm_pic_core_write(&pic, 0xA0, 0x20);
+	nvmm_pic_core_write(&pic, 0x20, 0x20);
+	assert(!pic.irq_pending);
+
+	/* Auto-EOI mode clears ISR automatically on INTACK */
+	nvmm_pic_core_write(&pic, 0x20, 0x11);
+	nvmm_pic_core_write(&pic, 0x21, 0x20);
+	nvmm_pic_core_write(&pic, 0x21, 0x04);
+	nvmm_pic_core_write(&pic, 0x21, 0x03); /* Auto-EOI */
+	nvmm_pic_core_write(&pic, 0x21, 0x00);
+	nvmm_pic_core_set_irq(&pic, 1, true);
+	assert(nvmm_pic_core_ack(&pic) == 0x21);
+	assert(pic.chip[0].isr == 0);
+}
+
+
+
+static void
 test_vmx_irq_state_logic(void)
 {
 	/* Exception pending must NOT be overwritten by deferred IRQ */
@@ -332,6 +409,7 @@ main(void)
 {
 	test_vioapic_logic();
 	test_vlapic_logic();
+	test_vpic_logic();
 	test_vmx_irq_state_logic();
 	test_vlapic_reset_and_msi_logic();
 	test_vlapic_security_hardening();

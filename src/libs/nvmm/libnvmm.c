@@ -770,3 +770,70 @@ nvmm_vioapic_set_irq(struct nvmm_machine *mach, int irq, bool level)
 
 	return ioctl(nvmm_fd, NVMM_IOC_IOAPIC_SET_IRQ, &args);
 }
+
+int
+nvmm_vpic_read(struct nvmm_machine *mach, uint32_t port, uint8_t *val)
+{
+	struct nvmm_ioc_pic_ctrl args;
+	int ret;
+
+	if (mach == NULL || val == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.port = port;
+	args.val = 0;
+	args.write = false;
+
+	ret = ioctl(nvmm_fd, NVMM_IOC_PIC_CTRL, &args);
+	if (ret == -1)
+		return -1;
+
+	*val = args.val;
+	return 0;
+}
+
+int
+nvmm_vpic_write(struct nvmm_machine *mach, uint32_t port, uint8_t val)
+{
+	struct nvmm_ioc_pic_ctrl args;
+	int ret;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.port = port;
+	args.val = val;
+	args.write = true;
+
+	ret = ioctl(nvmm_fd, NVMM_IOC_PIC_CTRL, &args);
+	if (ret == -1)
+		return -1;
+
+	return 0;
+}
+
+int
+nvmm_vpic_set_irq(struct nvmm_machine *mach, int irq, bool level)
+{
+	struct nvmm_ioc_irq_line args;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.irq = irq;
+	args.level = level ? 1 : 0;
+
+	return ioctl(nvmm_fd, NVMM_IOC_PIC_SET_IRQ, &args);
+}

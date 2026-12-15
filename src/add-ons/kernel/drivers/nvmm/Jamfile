@@ -20,6 +20,7 @@ KernelAddon nvmm :
 	nvmm_x86.c
 	nvmm_vlapic.c
 	nvmm_vioapic.c
+	nvmm_vpic.c
 	nvmm_x86_vmx.c
 	nvmm_x86_vmxfunc.S
 	nvmm_x86_svm.c

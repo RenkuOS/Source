@@ -1744,7 +1744,8 @@ vmx_exit_hlt(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	 */
 	if (nvmm_hlt_should_resume((rflags & PSL_I) != 0,
 	    cpudata->intr_deferred,
-	    nvmm_vlapic_has_pending_irr(vcpu->vlapic))) {
+	    nvmm_vlapic_has_pending_irr(vcpu->vlapic)
+	    || (vcpu->cpuid == 0 && nvmm_vpic_has_pending(mach)))) {
 		exit->reason = NVMM_VCPU_EXIT_NONE;
 		return;
 	}
@@ -1974,6 +1975,32 @@ vmx_exit_io(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 	exit->u.io.in = (qual & VMX_QUAL_IO_IN) != 0;
 	exit->u.io.port = __SHIFTOUT(qual, VMX_QUAL_IO_PORT);
+
+	if (!(qual & (VMX_QUAL_IO_STR | VMX_QUAL_IO_REP))
+	    && __SHIFTOUT(qual, VMX_QUAL_IO_SIZE) == IO_SIZE_8) {
+		struct vmx_cpudata *cpudata = vcpu->cpudata;
+		uint8_t val;
+		int handled = 0;
+		uint64_t rax = cpudata->gprs[NVMM_X64_GPR_RAX];
+
+		if (exit->u.io.in) {
+			if (nvmm_vpic_handle_io(mach, exit->u.io.port, true, &val, 1) == 0) {
+				cpudata->gprs[NVMM_X64_GPR_RAX] = (rax & ~0xFFULL) | val;
+				handled = 1;
+			}
+		} else {
+			val = (uint8_t)rax;
+			if (nvmm_vpic_handle_io(mach, exit->u.io.port, false, &val, 1) == 0) {
+				handled = 1;
+			}
+		}
+
+		if (handled) {
+			vmx_inkernel_advance();
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			return;
+		}
+	}
 
 	if (__SHIFTOUT(info, VMX_INFO_IO_ADRSIZE) == IO_ADRSIZE_64) {
 		exit->u.io.address_size = 8;
@@ -2512,7 +2539,8 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 		vmx_cli();
 		if (!cpudata->evt_pending && !cpudata->intr_deferred &&
-		    nvmm_vlapic_has_pending_irr(vcpu->vlapic)) {
+		    (nvmm_vlapic_has_pending_irr(vcpu->vlapic)
+		    || (vcpu->cpuid == 0 && nvmm_vpic_has_pending(mach)))) {
 			/*
 			 * An IPI, MSI, or timer latched into vLAPIC IRR between
 			 * nvmm_vlapic_sync_interrupts() and vmx_cli(). Re-enter
