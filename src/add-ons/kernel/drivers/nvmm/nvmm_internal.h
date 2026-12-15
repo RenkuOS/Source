@@ -38,6 +38,7 @@
 struct nvmm_vlapic;
 struct nvmm_vioapic;
 struct nvmm_vpic;
+struct nvmm_vpit;
 
 #define NVMM_MAX_MACHINES	128
 #define NVMM_MAX_VCPUS		128
@@ -114,6 +115,7 @@ struct nvmm_machine {
 	os_spinlock_t irq_lock;
 	struct nvmm_vioapic *vioapic;
 	struct nvmm_vpic *vpic;
+	struct nvmm_vpit *vpit;
 };
 
 struct nvmm_impl {

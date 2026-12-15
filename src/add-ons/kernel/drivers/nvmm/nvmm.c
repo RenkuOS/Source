@@ -256,6 +256,12 @@ nvmm_machine_create(struct nvmm_owner *owner,
 		goto fail_vpic;
 	}
 
+	mach->vpit = nvmm_vpit_create(mach);
+	if (mach->vpit == NULL) {
+		error = ENOMEM;
+		goto fail_vpit;
+	}
+
 	error = (*nvmm_impl->machine_create)(mach);
 	if (error != 0)
 		goto fail_impl;
@@ -266,6 +272,9 @@ nvmm_machine_create(struct nvmm_owner *owner,
 	return 0;
 
 fail_impl:
+	nvmm_vpit_destroy(mach->vpit);
+	mach->vpit = NULL;
+fail_vpit:
 	nvmm_vpic_destroy(mach->vpic);
 	mach->vpic = NULL;
 fail_vpic:
@@ -290,6 +299,15 @@ nvmm_do_machine_destroy(struct nvmm_machine *mach)
 	struct nvmm_cpu *vcpu;
 	int error;
 	size_t i;
+
+	/*
+	 * Stop timer-driven IRQ sources FIRST so no asynchronous timer or
+	 * worker thread can touch vpic/vioapic/vcpus while they tear down.
+	 */
+	if (mach->vpit != NULL) {
+		nvmm_vpit_destroy(mach->vpit);
+		mach->vpit = NULL;
+	}
 
 	for (i = 0; i < NVMM_MAX_VCPUS; i++) {
 		error = nvmm_vcpu_get(mach, i, &vcpu);

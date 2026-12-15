@@ -1987,10 +1987,16 @@ vmx_exit_io(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			if (nvmm_vpic_handle_io(mach, exit->u.io.port, true, &val, 1) == 0) {
 				cpudata->gprs[NVMM_X64_GPR_RAX] = (rax & ~0xFFULL) | val;
 				handled = 1;
+			} else if (nvmm_vpit_handle_io(mach, exit->u.io.port, true, &val, 1) == 0) {
+				cpudata->gprs[NVMM_X64_GPR_RAX] = (rax & ~0xFFULL) | val;
+				handled = 1;
 			}
 		} else {
 			val = (uint8_t)rax;
 			if (nvmm_vpic_handle_io(mach, exit->u.io.port, false, &val, 1) == 0) {
+				handled = 1;
+			} else if (nvmm_vpit_handle_io(mach, exit->u.io.port,
+			    false, &val, 1) == 0) {
 				handled = 1;
 			}
 		}
