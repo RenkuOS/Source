@@ -9,8 +9,10 @@
 // Environment for XZ Embedded in the squashfs kernel add-on.
 
 // squashfs decodes each block into one buffer with a preallocated
-// dictionary; mksquashfs -Xbcj can add any of the branch filters
+// dictionary; mksquashfs -Xbcj can add any of the branch filters, and
+// MicroLZMA decodes the raw LZMA of lzma-compressed images
 #define XZ_DEC_PREALLOC
+#define XZ_DEC_MICROLZMA
 #define XZ_DEC_X86
 #define XZ_DEC_ARM
 #define XZ_DEC_ARMTHUMB

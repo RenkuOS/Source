@@ -31,6 +31,7 @@ Inode::Inode(Volume* volume, ino_t id)
 	fLinkCount(1),
 	fSize(0),
 	fDevice(0),
+	fAttributeIndex(SQUASHFS_INVALID_XATTR),
 	fBlocksStart(0),
 	fFragment(SQUASHFS_INVALID_FRAGMENT),
 	fFragmentOffset(0),
@@ -108,6 +109,7 @@ Inode::Init()
 			fLinkCount = B_LENDIAN_TO_HOST_INT32(inode.link_count);
 			fSize = B_LENDIAN_TO_HOST_INT32(inode.file_size);
 			fParentNumber = B_LENDIAN_TO_HOST_INT32(inode.parent_inode);
+			fAttributeIndex = B_LENDIAN_TO_HOST_INT32(inode.xattr);
 			break;
 		}
 
@@ -132,6 +134,7 @@ Inode::Init()
 			fFragment = B_LENDIAN_TO_HOST_INT32(inode.fragment);
 			fFragmentOffset = B_LENDIAN_TO_HOST_INT32(inode.fragment_offset);
 			fLinkCount = B_LENDIAN_TO_HOST_INT32(inode.link_count);
+			fAttributeIndex = B_LENDIAN_TO_HOST_INT32(inode.xattr);
 			uint64 size = B_LENDIAN_TO_HOST_INT64(inode.file_size);
 			if (size > (uint64)fVolume->BlockSize() * kMaxBlockCount)
 				return B_FILE_TOO_LARGE;
@@ -149,6 +152,14 @@ Inode::Init()
 			fSize = B_LENDIAN_TO_HOST_INT32(inode.target_size);
 			if (fSize > B_PATH_NAME_LENGTH)
 				return B_BAD_DATA;
+			if (B_LENDIAN_TO_HOST_INT16(header.type)
+					== SQUASHFS_EXTENDED_SYMLINK) {
+				// the xattr index follows the target
+				MetadataPosition xattr = position;
+				status = fVolume->ReadMetadata(xattr, NULL, fSize);
+				if (status == B_OK)
+					status = _ReadAttributeIndex(xattr);
+			}
 			break;
 		}
 
@@ -165,6 +176,8 @@ Inode::Init()
 				? S_IFBLK : S_IFCHR;
 			fLinkCount = B_LENDIAN_TO_HOST_INT32(inode.link_count);
 			fDevice = B_LENDIAN_TO_HOST_INT32(inode.device);
+			if (status == B_OK && type >= SQUASHFS_EXTENDED_BLOCK_DEVICE)
+				status = _ReadAttributeIndex(position);
 			break;
 		}
 
@@ -180,6 +193,8 @@ Inode::Init()
 			fMode |= type == SQUASHFS_FIFO || type == SQUASHFS_EXTENDED_FIFO
 				? S_IFIFO : S_IFSOCK;
 			fLinkCount = B_LENDIAN_TO_HOST_INT32(linkCount);
+			if (status == B_OK && type >= SQUASHFS_EXTENDED_FIFO)
+				status = _ReadAttributeIndex(position);
 			break;
 		}
 
@@ -337,6 +352,17 @@ Inode::ListingPosition(MetadataPosition* _position) const
 {
 	return fVolume->DirectoryPosition(fBlocksStart, fFragmentOffset,
 		_position);
+}
+
+
+status_t
+Inode::_ReadAttributeIndex(MetadataPosition position)
+{
+	uint32 index;
+	status_t status = fVolume->ReadMetadata(position, &index, sizeof(index));
+	if (status == B_OK)
+		fAttributeIndex = B_LENDIAN_TO_HOST_INT32(index);
+	return status;
 }
 
 

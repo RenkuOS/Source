@@ -20,6 +20,7 @@
 #endif
 
 #include "DeviceOpener.h"
+#include "decompress.h"
 
 extern "C" {
 #include "xz/xz.h"
@@ -38,10 +39,14 @@ Volume::Volume(fs_volume* volume)
 	fIDBlocks(NULL),
 	fFragmentBlocks(NULL),
 	fExportBlocks(NULL),
+	fAttributeBlocks(NULL),
+	fAttributeStart(0),
+	fAttributeCount(0),
 	fUseCounter(0),
 	fReadBuffer(NULL),
 	fReadBufferSize(0),
 	fXZ(NULL),
+	fLZMA(NULL),
 	fZstd(NULL)
 {
 	memset(&fSuperBlock, 0, sizeof(fSuperBlock));
@@ -60,8 +65,11 @@ Volume::~Volume()
 	free(fIDBlocks);
 	free(fFragmentBlocks);
 	free(fExportBlocks);
+	free(fAttributeBlocks);
 	if (fXZ != NULL)
 		xz_dec_end(fXZ);
+	if (fLZMA != NULL)
+		xz_dec_microlzma_end(fLZMA);
 #ifdef ZSTD_ENABLED
 	ZSTD_freeDCtx(fZstd);
 #endif
@@ -115,6 +123,15 @@ Volume::_Mount(off_t deviceSize)
 
 	switch (fSuperBlock.compressor) {
 		case SQUASHFS_COMPRESSOR_GZIP:
+		case SQUASHFS_COMPRESSOR_LZO:
+		case SQUASHFS_COMPRESSOR_LZ4:
+			break;
+		case SQUASHFS_COMPRESSOR_LZMA:
+			// a block never refers back further than the block itself
+			fLZMA = xz_dec_microlzma_alloc(XZ_PREALLOC,
+				max_c(fBlockSize, SQUASHFS_METADATA_SIZE));
+			if (fLZMA == NULL)
+				return B_NO_MEMORY;
 			break;
 		case SQUASHFS_COMPRESSOR_XZ:
 			// mksquashfs uses a dictionary no larger than the block size,
@@ -159,6 +176,22 @@ Volume::_Mount(off_t deviceSize)
 		status = _LoadTable(fSuperBlock.export_table, fSuperBlock.inode_count,
 			sizeof(uint64), &fExportBlocks);
 	}
+	if (status == B_OK && fSuperBlock.xattr_table != SQUASHFS_INVALID_TABLE) {
+		// the xattr ID table has a header in front of its block list
+		squashfs_xattr_table table;
+		if (fSuperBlock.xattr_table >= fSuperBlock.bytes_used
+			|| read_pos(fDevice, fSuperBlock.xattr_table, &table,
+				sizeof(table)) != (ssize_t)sizeof(table))
+			return B_BAD_DATA;
+		fAttributeStart = B_LENDIAN_TO_HOST_INT64(table.kv_start);
+		fAttributeCount = B_LENDIAN_TO_HOST_INT32(table.count);
+		if (fAttributeStart >= fSuperBlock.bytes_used)
+			return B_BAD_DATA;
+		if (fAttributeCount > 0) {
+			status = _LoadTable(fSuperBlock.xattr_table + sizeof(table),
+				fAttributeCount, sizeof(squashfs_xattr_id), &fAttributeBlocks);
+		}
+	}
 	return status;
 }
 
@@ -195,7 +228,8 @@ Volume::DirectoryPosition(uint32 blockIndex, uint32 offset,
 
 /*!	Reads \a length bytes of metadata at \a position into \a buffer, which
 	must be in kernel memory, and moves \a position past them. Metadata may
-	continue in the next metadata block.
+	continue in the next metadata block. A \a buffer of \c NULL skips the
+	bytes.
 */
 status_t
 Volume::ReadMetadata(MetadataPosition& position, void* _buffer, size_t length)
@@ -223,8 +257,10 @@ Volume::ReadMetadata(MetadataPosition& position, void* _buffer, size_t length)
 		}
 
 		size_t bytes = min_c(length, block->size - position.offset);
-		memcpy(buffer, block->data + position.offset, bytes);
-		buffer += bytes;
+		if (buffer != NULL) {
+			memcpy(buffer, block->data + position.offset, bytes);
+			buffer += bytes;
+		}
 		length -= bytes;
 		position.offset += bytes;
 		if (position.offset == block->size) {
@@ -293,6 +329,41 @@ Volume::GetID(uint16 index, uint32* _id)
 		return status;
 
 	*_id = B_LENDIAN_TO_HOST_INT32(id);
+	return B_OK;
+}
+
+
+/*!	Returns where the key/value pairs of the xattr ID \a index start and how
+	many there are.
+*/
+status_t
+Volume::GetAttributes(uint32 index, MetadataPosition* _start, uint32* _count)
+{
+	squashfs_xattr_id entry;
+	status_t status = _ReadTableEntry(fAttributeBlocks, fAttributeCount,
+		index, sizeof(entry), &entry);
+	if (status != B_OK)
+		return status;
+
+	*_count = B_LENDIAN_TO_HOST_INT32(entry.count);
+	return AttributeValuePosition(B_LENDIAN_TO_HOST_INT64(entry.reference),
+		_start);
+}
+
+
+//!	Turns a reference into the key/value area into a metadata position.
+status_t
+Volume::AttributeValuePosition(uint64 reference,
+	MetadataPosition* _position) const
+{
+	uint64 block = squashfs_inode_block(reference);
+	uint32 offset = squashfs_inode_offset(reference);
+	if (block >= fSuperBlock.bytes_used - fAttributeStart
+		|| offset >= SQUASHFS_METADATA_SIZE)
+		return B_BAD_DATA;
+
+	_position->block = fAttributeStart + block;
+	_position->offset = offset;
 	return B_OK;
 }
 
@@ -525,7 +596,7 @@ Volume::_GetBlock(CachedBlock* cache, uint32 count, uint64 position,
 
 
 status_t
-Volume::_Decompress(const uint8* input, size_t inputLength, uint8* output,
+Volume::_Decompress(uint8* input, size_t inputLength, uint8* output,
 	size_t capacity, size_t* _outputLength)
 {
 	switch (fSuperBlock.compressor) {
@@ -537,6 +608,47 @@ Volume::_Decompress(const uint8* input, size_t inputLength, uint8* output,
 			*_outputLength = length;
 			return B_OK;
 		}
+
+		case SQUASHFS_COMPRESSOR_LZMA:
+		{
+			// An LZMA "alone" stream: properties, dictionary size and
+			// uncompressed size, then the range coder data, which always
+			// starts with a zero byte. MicroLZMA keeps the inverted
+			// properties in that byte instead, so put them there.
+			const size_t kHeaderSize = 13;
+			if (inputLength <= kHeaderSize)
+				break;
+			uint64 size;
+			memcpy(&size, input + 5, sizeof(size));
+			size = B_LENDIAN_TO_HOST_INT64(size);
+			if (size > capacity)
+				break;
+			uint8* stream = input + kHeaderSize;
+			size_t streamLength = inputLength - kHeaderSize;
+			stream[0] = ~input[0];
+
+			// the size is not exact: the stream may end with an end
+			// marker after the data
+			xz_dec_microlzma_reset(fLZMA, streamLength, size, false);
+			struct xz_buf buffer = { stream, 0, streamLength, output, 0,
+				(size_t)size };
+			if (xz_dec_microlzma_run(fLZMA, &buffer) != XZ_STREAM_END)
+				break;
+			*_outputLength = buffer.out_pos;
+			return B_OK;
+		}
+
+		case SQUASHFS_COMPRESSOR_LZO:
+			if (lzo1x_decompress(input, inputLength, output, capacity,
+					_outputLength) != B_OK)
+				break;
+			return B_OK;
+
+		case SQUASHFS_COMPRESSOR_LZ4:
+			if (lz4_decompress(input, inputLength, output, capacity,
+					_outputLength) != B_OK)
+				break;
+			return B_OK;
 
 		case SQUASHFS_COMPRESSOR_XZ:
 		{
