@@ -647,6 +647,9 @@ query_capability(ps2_dev *dev)
 
 
 static int32 sGuestDetectRetries;
+static int32 sGuestReprobePending;
+static bigtime_t sGuestReprobeDelay;
+	// only written while no re-probe is pending
 
 
 static int32
@@ -654,7 +657,8 @@ guest_reprobe_thread(void *data)
 {
 	// Delayed off the ps2 service thread, so queued hot-plug events keep
 	// being processed during the wait.
-	snooze(5000000);
+	snooze(sGuestReprobeDelay);
+	atomic_set(&sGuestReprobePending, 0);
 	ps2_service_notify_device_republish((ps2_dev*)data);
 	return 0;
 }
@@ -665,18 +669,38 @@ synaptics_guest_detect_failed(ps2_dev *dev)
 {
 	// In some boots the pad answers every guest command with the synthetic
 	// AA 00 for a while (the "bad window"). Re-probe the guest a few times;
-	// the window often passes.
+	// the window often passes. On a ThinkPad X270 it lasted over 15 s, so
+	// wait longer each time: 5, 10, 20, then 30 s, about 2 minutes in all.
+	// A failure while a re-probe is already pending is covered by it.
+	if (atomic_test_and_set(&sGuestReprobePending, 1, 0) != 0)
+		return;
 	int32 attempt = atomic_add(&sGuestDetectRetries, 1);
-	if (attempt >= 3) {
+	if (attempt >= 6) {
 		atomic_add(&sGuestDetectRetries, -1);
+		atomic_set(&sGuestReprobePending, 0);
 		return;
 	}
-	INFO("SYNAPTICS: guest detection failed, re-probe %" B_PRId32 " in 5 s\n",
-		attempt + 1);
+
+	// The pad can lose its mode without an AA 00 (a spurious reset, see
+	// synaptics_resync()); it then no longer forwards guest bytes, and only
+	// touching the pad would bring the mode back. Restore it before the
+	// re-probe.
+	ps2_dev *pad = dev->parent_dev;
+	if ((atomic_get(&pad->flags) & PS2_FLAG_OPEN) != 0 && pad->cookie != NULL
+		&& atomic_test_and_set(
+			&((synaptics_cookie*)pad->cookie)->resync_pending, 1, 0) == 0) {
+		ps2_service_notify_synaptics_resync(pad);
+	}
+
+	sGuestReprobeDelay = min_c(5000000LL << attempt, 30000000LL);
+	INFO("SYNAPTICS: guest detection failed, re-probe %" B_PRId32 " in %"
+		B_PRId64 " s\n", attempt + 1, sGuestReprobeDelay / 1000000);
 	thread_id thread = spawn_kernel_thread(guest_reprobe_thread,
 		"ps2 guest re-probe", B_LOW_PRIORITY, dev);
 	if (thread >= 0)
 		resume_thread(thread);
+	else
+		atomic_set(&sGuestReprobePending, 0);
 }
 
 
@@ -877,6 +901,10 @@ passthrough_command(ps2_dev *dev, uint8 cmd, const uint8 *out, int outCount,
 			// it the device stays dead for the session. Re-probe later.
 			synaptics_guest_detect_failed(dev);
 		}
+	} else if (cmd == PS2_CMD_ENABLE && dev->active) {
+		// The guest works: a later bad window (after a resume, say) gets
+		// its full set of re-probes again.
+		atomic_set(&sGuestDetectRetries, 0);
 	}
 
 	mutex_unlock(&sGuestCommandLock);
@@ -1180,7 +1208,7 @@ synaptics_resync(ps2_dev *dev)
 	sLastResync = now;
 	sResyncCount++;
 
-	INFO("SYNAPTICS: pad lost its mode (%" B_PRId32 " bad bytes), restoring "
+	INFO("SYNAPTICS: restoring the pad mode (%" B_PRId32 " bad bytes) "
 		"(%" B_PRId32 ")\n", cookie->bad_bytes, sResyncCount);
 
 	// No pass-through command may run between the bytes of the mode
