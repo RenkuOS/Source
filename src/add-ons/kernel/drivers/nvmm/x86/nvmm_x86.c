@@ -204,6 +204,7 @@ const struct nvmm_x64_state nvmm_x86_reset_state = {
 		.fx_tw = 0x55,
 		.fx_zero = 0x55,
 		.fx_mxcsr = 0x1F80,
+		.fx_mxcsr_mask = 0x0000FFBF,
 	}
 };
 
@@ -504,4 +505,17 @@ nvmm_x86_xsave_size(uint64_t xcr0 __unused)
 	size += 64; /* XSAVE header */
 
 	return size;
+}
+
+uint64_t
+nvmm_x86_handle_hypercall(uint64_t nr)
+{
+	switch (nr) {
+	case KVM_HC_VAPIC_POLL_IRQ:
+		return 0;
+	case KVM_HC_FEATURES:
+		return 0;
+	default:
+		return (uint64_t)-(int)KVM_ENOSYS;
+	}
 }
