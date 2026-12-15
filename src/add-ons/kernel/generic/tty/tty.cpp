@@ -1499,8 +1499,10 @@ tty_close_cookie(tty_cookie* cookie)
 		// an own request.
 
 		// Notify the other TTY first; it doesn't accept any read/writes
-		// while there is only one end.
-		cookie->other_tty->reader_queue.NotifyError(B_FILE_ERROR);
+		// while there is only one end. Its readers get B_IO_ERROR, the same
+		// as ReaderLocker::AcquireReader() returns for a read that starts
+		// after this end is gone: their own descriptors are still valid.
+		cookie->other_tty->reader_queue.NotifyError(B_IO_ERROR);
 		cookie->other_tty->writer_queue.NotifyError(B_FILE_ERROR);
 
 		RecursiveLocker requestLocker(gTTYRequestLock);
