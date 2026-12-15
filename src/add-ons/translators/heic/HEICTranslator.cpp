@@ -1,0 +1,214 @@
+/*
+ * Copyright 2026 Akakor. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
+ *
+ * HEIC image translator for Haiku (reading only). The container is read by
+ * HEIFReader, the HEVC pictures are decoded by the hevc.js decoder
+ * (src/libs/hevc) and converted to B_RGBA32.
+ */
+
+#include "HEICTranslator.h"
+#include "ConfigView.h"
+#include "HEICDecoder.h"
+#include "HEIFReader.h"
+
+#include <Catalog.h>
+#include <DataIO.h>
+
+#include <string.h>
+
+#include <new>
+
+
+#undef B_TRANSLATION_CONTEXT
+#define B_TRANSLATION_CONTEXT "HEICTranslator"
+
+
+static const off_t kMaxFileSize = 256 * 1024 * 1024;
+
+
+static const translation_format sInputFormats[] = {
+	{ HEIC_IMAGE_FORMAT, B_TRANSLATOR_BITMAP, 1, 1,
+		"image/heic", "HEIC" },
+	{ B_TRANSLATOR_BITMAP, B_TRANSLATOR_BITMAP, 1, 1,
+		"image/x-be-bitmap", "Be Bitmap Format (HEICTranslator)" }
+};
+
+static const translation_format sOutputFormats[] = {
+	{ B_TRANSLATOR_BITMAP, B_TRANSLATOR_BITMAP, 1, 1,
+		"image/x-be-bitmap", "Be Bitmap Format (HEICTranslator)" }
+};
+
+static const TranSetting sDefaultSettings[] = {
+	{ B_TRANSLATOR_EXT_HEADER_ONLY, TRAN_SETTING_BOOL, false },
+	{ B_TRANSLATOR_EXT_DATA_ONLY, TRAN_SETTING_BOOL, false }
+};
+
+static const uint32 kNumInputFormats
+	= sizeof(sInputFormats) / sizeof(translation_format);
+static const uint32 kNumOutputFormats
+	= sizeof(sOutputFormats) / sizeof(translation_format);
+static const uint32 kNumDefaultSettings
+	= sizeof(sDefaultSettings) / sizeof(TranSetting);
+
+
+namespace {
+
+uint32
+read_be(const uint8* data, uint32 bytes)
+{
+	uint32 value = 0;
+	for (uint32 i = 0; i < bytes; i++)
+		value = value << 8 | data[i];
+	return value;
+}
+
+
+status_t
+write_image(const HEICImage& image, bool headerOnly, bool dataOnly,
+	BPositionIO* target)
+{
+	TranslatorBitmap header;
+	header.magic = B_TRANSLATOR_BITMAP;
+	header.bounds.Set(0, 0, image.width - 1, image.height - 1);
+	header.rowBytes = image.width * 4;
+	header.colors = B_RGBA32;
+	header.dataSize = header.rowBytes * image.height;
+	size_t dataSize = header.dataSize;
+
+	swap_data(B_UINT32_TYPE, &header.magic, sizeof(uint32),
+		B_SWAP_HOST_TO_BENDIAN);
+	swap_data(B_RECT_TYPE, &header.bounds, sizeof(BRect),
+		B_SWAP_HOST_TO_BENDIAN);
+	swap_data(B_UINT32_TYPE, &header.rowBytes, sizeof(uint32),
+		B_SWAP_HOST_TO_BENDIAN);
+	swap_data(B_UINT32_TYPE, &header.colors, sizeof(color_space),
+		B_SWAP_HOST_TO_BENDIAN);
+	swap_data(B_UINT32_TYPE, &header.dataSize, sizeof(uint32),
+		B_SWAP_HOST_TO_BENDIAN);
+
+	if (!dataOnly
+		&& target->Write(&header, sizeof(header)) != (ssize_t)sizeof(header)) {
+		return B_ERROR;
+	}
+	if (!headerOnly && target->Write(image.bits, dataSize) != (ssize_t)dataSize)
+		return B_ERROR;
+	return B_OK;
+}
+
+}	// namespace
+
+
+HEICTranslator::HEICTranslator()
+	:
+	BaseTranslator(B_TRANSLATE("HEIC images"),
+		B_TRANSLATE("HEIC image translator"), HEIC_TRANSLATOR_VERSION,
+		sInputFormats, kNumInputFormats, sOutputFormats, kNumOutputFormats,
+		"HEICTranslator_Settings", sDefaultSettings, kNumDefaultSettings,
+		B_TRANSLATOR_BITMAP, HEIC_IMAGE_FORMAT)
+{
+}
+
+
+HEICTranslator::~HEICTranslator()
+{
+}
+
+
+status_t
+HEICTranslator::DerivedIdentify(BPositionIO* source,
+	const translation_format* inFormat, BMessage* /*ioExtension*/,
+	translator_info* info, uint32 outType)
+{
+	if (outType != 0 && outType != B_TRANSLATOR_BITMAP)
+		return B_NO_TRANSLATOR;
+
+	// an ftyp box first, with one of the HEIC brands as major or
+	// compatible brand
+	uint8 header[64];
+	ssize_t length = source->ReadAt(0, header, sizeof(header));
+	if (length < 16 || read_be(header + 4, 4) != HEIF_FOURCC('f', 't', 'y', 'p'))
+		return B_NO_TRANSLATOR;
+	uint32 boxSize = read_be(header, 4);
+	if (boxSize < 16 || boxSize > (uint32)length)
+		boxSize = (uint32)length;
+	bool found = false;
+	for (uint32 offset = 8; offset + 4 <= boxSize && !found; offset += 4) {
+		if (offset == 12)
+			continue;	// minor_version
+		switch (read_be(header + offset, 4)) {
+			case HEIF_FOURCC('h', 'e', 'i', 'c'):
+			case HEIF_FOURCC('h', 'e', 'i', 'x'):
+			case HEIF_FOURCC('h', 'e', 'i', 'm'):
+			case HEIF_FOURCC('h', 'e', 'i', 's'):
+				found = true;
+				break;
+		}
+	}
+	if (!found)
+		return B_NO_TRANSLATOR;
+
+	inFormat = &sInputFormats[0];
+	info->type = inFormat->type;
+	info->group = inFormat->group;
+	info->quality = inFormat->quality;
+	info->capability = inFormat->capability;
+	strlcpy(info->name, inFormat->name, sizeof(info->name));
+	strlcpy(info->MIME, inFormat->MIME, sizeof(info->MIME));
+	return B_OK;
+}
+
+
+status_t
+HEICTranslator::DerivedTranslate(BPositionIO* source,
+	const translator_info* info, BMessage* ioExtension, uint32 outType,
+	BPositionIO* target, int32 /*baseType*/)
+{
+	if (outType == 0)
+		outType = B_TRANSLATOR_BITMAP;
+	if (info->type != HEIC_IMAGE_FORMAT || outType != B_TRANSLATOR_BITMAP)
+		return B_NO_TRANSLATOR;
+
+	off_t fileSize = source->Seek(0, SEEK_END);
+	if (fileSize < 16 || fileSize > kMaxFileSize)
+		return B_ERROR;
+	source->Seek(0, SEEK_SET);
+	uint8* buffer = new (std::nothrow) uint8[fileSize];
+	if (buffer == NULL)
+		return B_NO_MEMORY;
+	if (source->Read(buffer, fileSize) != fileSize) {
+		delete[] buffer;
+		return B_ERROR;
+	}
+
+	HEICImage image;
+	status_t status = decode_heic(buffer, (size_t)fileSize, image);
+	delete[] buffer;
+	if (status == B_OK) {
+		bool headerOnly = false;
+		bool dataOnly = false;
+		if (ioExtension != NULL) {
+			ioExtension->FindBool(B_TRANSLATOR_EXT_HEADER_ONLY, &headerOnly);
+			ioExtension->FindBool(B_TRANSLATOR_EXT_DATA_ONLY, &dataOnly);
+		}
+		status = write_image(image, headerOnly, dataOnly, target);
+	}
+	return status;
+}
+
+
+BView*
+HEICTranslator::NewConfigView(TranslatorSettings* /*settings*/)
+{
+	return new (std::nothrow) ConfigView();
+}
+
+
+BTranslator*
+make_nth_translator(int32 n, image_id /*you*/, uint32 /*flags*/, ...)
+{
+	if (n != 0)
+		return NULL;
+	return new HEICTranslator();
+}
