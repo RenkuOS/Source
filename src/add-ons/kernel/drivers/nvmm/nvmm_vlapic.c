@@ -298,19 +298,64 @@ bool
 nvmm_vlapic_sync_interrupts(struct nvmm_cpu *vcpu, uint8_t *vector_out,
     bool *from_vlapic_out)
 {
-	if (vector_out != NULL) *vector_out = 0;
-	if (from_vlapic_out != NULL) *from_vlapic_out = false;
-	if (vcpu == NULL || vcpu->mach == NULL) return false;
+	struct nvmm_machine *mach;
+
+	if (vector_out != NULL)
+		*vector_out = 0;
+	if (from_vlapic_out != NULL)
+		*from_vlapic_out = false;
+
+	if (vcpu == NULL || vcpu->mach == NULL)
+		return false;
+
+	mach = vcpu->mach;
 
 	struct nvmm_vlapic *vlapic = vcpu->vlapic;
 	if (vlapic != NULL && vlapic->present) {
 		os_irq_state_t st;
+		uint8_t irr_vec;
+		uint32_t lint0;
+
 		os_spinlock_lock(&vlapic->lock, st);
-		uint8_t irr_vec = nvmm_vlapic_deliverable_irr_locked(vlapic);
+		irr_vec = nvmm_vlapic_deliverable_irr_locked(vlapic);
+		lint0 = nvmm_vlapic_read_reg32(vlapic, VLAPIC_LVT_LINT0);
 		os_spinlock_unlock(&vlapic->lock, st);
 		if (irr_vec != 0) {
 			if (vector_out != NULL) *vector_out = irr_vec;
 			if (from_vlapic_out != NULL) *from_vlapic_out = true;
+			return true;
+		}
+
+		/*
+		 * No vLAPIC IRR pending: check legacy ExtINT routed through
+		 * LINT0 when unmasked and configured for ExtINT (mode 7).
+		 */
+		if (mach->vpic != NULL && nvmm_vpic_has_pending(mach)) {
+			bool masked = (lint0 & (1U << 16)) != 0;
+			uint8_t delmode = (uint8_t)((lint0 >> 8) & 0x7U);
+			if (!masked && delmode == 7U) {
+				int vec = nvmm_vpic_get_intr(mach);
+				if (vec >= 0) {
+					if (vector_out != NULL)
+						*vector_out = (uint8_t)vec;
+					if (from_vlapic_out != NULL)
+						*from_vlapic_out = false;
+					return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
+	/* No vLAPIC present: fall back directly to legacy vPIC. */
+	if (mach->vpic != NULL && nvmm_vpic_has_pending(mach)) {
+		int vec = nvmm_vpic_get_intr(mach);
+		if (vec >= 0) {
+			if (vector_out != NULL)
+				*vector_out = (uint8_t)vec;
+			if (from_vlapic_out != NULL)
+				*from_vlapic_out = false;
 			return true;
 		}
 	}

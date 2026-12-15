@@ -413,6 +413,334 @@ nvmm_vlapic_rebased_load_time(uint64_t elapsed_us, uint32_t old_div,
 }
 
 /* =========================================================================
+ * Clean-room Dual Intel 8259A vPIC pure logic
+ * ========================================================================= */
+
+struct nvmm_pic_chip {
+	uint8_t irr;
+	uint8_t imr;
+	uint8_t isr;
+	uint8_t elcr;
+	uint8_t last_irr;
+	uint8_t vector_base;
+	uint8_t icw3;
+	uint8_t priority_base;
+	uint8_t init_state;
+	bool expect_icw4;
+	bool single_mode;
+	bool auto_eoi;
+	bool read_isr;
+	bool poll_mode;
+	bool smm;
+	bool sfnm;
+	bool rotate_on_aeoi;
+};
+
+struct nvmm_pic_core {
+	struct nvmm_pic_chip chip[2];
+	bool irq_pending;
+};
+
+static inline bool
+nvmm_pic_owns_port(uint16_t port)
+{
+	return port == 0x20U || port == 0x21U ||
+	    port == 0xA0U || port == 0xA1U ||
+	    port == 0x4D0U || port == 0x4D1U;
+}
+
+static inline void
+nvmm_pic_core_init(struct nvmm_pic_core *pic)
+{
+	memset(pic, 0, sizeof(*pic));
+	pic->chip[0].imr = 0xFFU;
+	pic->chip[1].imr = 0xFFU;
+	pic->chip[0].priority_base = 7U;
+	pic->chip[1].priority_base = 7U;
+	pic->chip[0].vector_base = 0x08U;
+	pic->chip[1].vector_base = 0x70U;
+	pic->chip[0].icw3 = 0x04U;
+	pic->chip[1].icw3 = 0x02U;
+	pic->irq_pending = false;
+}
+
+static inline int
+nvmm_pic_chip_highest_pending(const struct nvmm_pic_chip *c)
+{
+	uint8_t req = (uint8_t)(c->irr & (uint8_t)~c->imr);
+	if (req == 0)
+		return -1;
+
+	for (unsigned int i = 0; i < 8U; i++) {
+		uint8_t irq = (uint8_t)((c->priority_base + 1U + i) & 7U);
+		uint8_t bit = (uint8_t)(1U << irq);
+
+		if ((c->isr & bit) != 0) {
+			/*
+			 * In normal mode, an active ISR bit blocks itself and
+			 * all lower-priority lines. In Special Mask Mode (SMM),
+			 * lower-priority unmasked lines are allowed. In SFNM,
+			 * cascade line 2 may re-enter for higher-priority slave
+			 * lines.
+			 */
+			if (c->sfnm && irq == 2U && (req & bit) != 0)
+				return (int)irq;
+			if (!c->smm)
+				return -1;
+			continue;
+		}
+
+		if ((req & bit) != 0)
+			return (int)irq;
+	}
+
+	return -1;
+}
+
+static inline void
+nvmm_pic_update_irq(struct nvmm_pic_core *pic)
+{
+	/* Propagate slave INT output onto master cascade input (IRQ 2) */
+	if (nvmm_pic_chip_highest_pending(&pic->chip[1]) >= 0)
+		pic->chip[0].irr |= (uint8_t)(1U << 2);
+	else
+		pic->chip[0].irr &= (uint8_t)~(1U << 2);
+
+	pic->irq_pending = (nvmm_pic_chip_highest_pending(&pic->chip[0]) >= 0);
+}
+
+static inline bool
+nvmm_pic_core_set_irq(struct nvmm_pic_core *pic, uint8_t irq, bool level)
+{
+	if (irq >= 16U)
+		return false;
+
+	struct nvmm_pic_chip *c = &pic->chip[irq >> 3];
+	uint8_t pin = irq & 7U;
+	uint8_t bit = (uint8_t)(1U << pin);
+	bool is_level = (c->elcr & bit) != 0;
+	bool was_high = (c->last_irr & bit) != 0;
+
+	if (level)
+		c->last_irr |= bit;
+	else
+		c->last_irr &= (uint8_t)~bit;
+
+	if (is_level) {
+		if (level)
+			c->irr |= bit;
+		else
+			c->irr &= (uint8_t)~bit;
+	} else {
+		if (level && !was_high)
+			c->irr |= bit;
+	}
+
+	nvmm_pic_update_irq(pic);
+	return pic->irq_pending;
+}
+
+static inline void
+nvmm_pic_chip_accept(struct nvmm_pic_chip *c, uint8_t irq, bool is_cascade)
+{
+	uint8_t bit = (uint8_t)(1U << irq);
+	if (!is_cascade && (c->elcr & bit) == 0)
+		c->irr &= (uint8_t)~bit;
+	if (!c->auto_eoi) {
+		c->isr |= bit;
+	} else if (c->rotate_on_aeoi) {
+		c->priority_base = irq;
+	}
+}
+
+static inline int
+nvmm_pic_core_ack(struct nvmm_pic_core *pic)
+{
+	int irq = nvmm_pic_chip_highest_pending(&pic->chip[0]);
+	if (irq < 0)
+		return (int)(pic->chip[0].vector_base | 7U);
+
+	if (irq == 2) {
+		nvmm_pic_chip_accept(&pic->chip[0], 2U, true);
+		int sirq = nvmm_pic_chip_highest_pending(&pic->chip[1]);
+		if (sirq < 0) {
+			nvmm_pic_update_irq(pic);
+			return (int)(pic->chip[1].vector_base | 7U);
+		}
+		nvmm_pic_chip_accept(&pic->chip[1], (uint8_t)sirq, false);
+		nvmm_pic_update_irq(pic);
+		return (int)(pic->chip[1].vector_base + (uint8_t)sirq);
+	}
+
+	nvmm_pic_chip_accept(&pic->chip[0], (uint8_t)irq, false);
+	nvmm_pic_update_irq(pic);
+	return (int)(pic->chip[0].vector_base + (uint8_t)irq);
+}
+
+static inline void
+nvmm_pic_chip_eoi_highest(struct nvmm_pic_chip *c, bool rotate)
+{
+	for (unsigned int i = 0; i < 8U; i++) {
+		uint8_t irq = (uint8_t)((c->priority_base + 1U + i) & 7U);
+		uint8_t bit = (uint8_t)(1U << irq);
+		if ((c->isr & bit) != 0) {
+			c->isr &= (uint8_t)~bit;
+			if (rotate)
+				c->priority_base = irq;
+			return;
+		}
+	}
+}
+
+static inline void
+nvmm_pic_core_write(struct nvmm_pic_core *pic, uint16_t port, uint8_t val)
+{
+	if (port == 0x4D0U) {
+		/* IRQs 0, 1, 2 are fixed edge-triggered on PC/AT */
+		pic->chip[0].elcr = val & 0xF8U;
+		return;
+	}
+	if (port == 0x4D1U) {
+		/* IRQs 8 and 13 are fixed edge-triggered on PC/AT */
+		pic->chip[1].elcr = val & 0xDEU;
+		return;
+	}
+
+	struct nvmm_pic_chip *c;
+	bool is_data;
+	if (port == 0x20U || port == 0x21U) {
+		c = &pic->chip[0];
+		is_data = (port == 0x21U);
+	} else if (port == 0xA0U || port == 0xA1U) {
+		c = &pic->chip[1];
+		is_data = (port == 0xA1U);
+	} else {
+		return;
+	}
+
+	if (!is_data) {
+		if ((val & 0x10U) != 0) {
+			/* ICW1: initialize controller */
+			c->isr = 0;
+			c->imr = 0;
+			c->priority_base = 7U;
+			c->read_isr = false;
+			c->poll_mode = false;
+			c->smm = false;
+			c->sfnm = false;
+			c->auto_eoi = false;
+			c->rotate_on_aeoi = false;
+			c->expect_icw4 = (val & 0x01U) != 0;
+			c->single_mode = (val & 0x02U) != 0;
+			c->init_state = 1U;
+		} else if ((val & 0x08U) != 0) {
+			/* OCW3 */
+			c->poll_mode = (val & 0x04U) != 0;
+			if ((val & 0x02U) != 0)
+				c->read_isr = (val & 0x01U) != 0;
+			if ((val & 0x40U) != 0)
+				c->smm = (val & 0x20U) != 0;
+		} else {
+			/* OCW2 */
+			uint8_t cmd = (val >> 5) & 0x7U;
+			uint8_t level = val & 0x7U;
+			switch (cmd) {
+			case 0:
+				c->rotate_on_aeoi = false;
+				break;
+			case 1:
+				nvmm_pic_chip_eoi_highest(c, false);
+				break;
+			case 3:
+				c->isr &= (uint8_t)~(1U << level);
+				break;
+			case 4:
+				c->rotate_on_aeoi = true;
+				break;
+			case 5:
+				nvmm_pic_chip_eoi_highest(c, true);
+				break;
+			case 6:
+				c->priority_base = level;
+				break;
+			case 7:
+				c->isr &= (uint8_t)~(1U << level);
+				c->priority_base = level;
+				break;
+			default:
+				break;
+			}
+		}
+	} else {
+		switch (c->init_state) {
+		case 1:
+			/* ICW2: interrupt vector base */
+			c->vector_base = val & 0xF8U;
+			if (c->single_mode)
+				c->init_state = c->expect_icw4 ? 3U : 0U;
+			else
+				c->init_state = 2U;
+			break;
+		case 2:
+			/* ICW3: cascade configuration */
+			c->icw3 = val;
+			c->init_state = c->expect_icw4 ? 3U : 0U;
+			break;
+		case 3:
+			/* ICW4: operating mode */
+			c->auto_eoi = (val & 0x02U) != 0;
+			c->sfnm = (val & 0x10U) != 0;
+			c->init_state = 0U;
+			break;
+		default:
+			/* OCW1: interrupt mask register */
+			c->imr = val;
+			break;
+		}
+	}
+
+	nvmm_pic_update_irq(pic);
+}
+
+static inline uint8_t
+nvmm_pic_core_read(struct nvmm_pic_core *pic, uint16_t port)
+{
+	if (port == 0x4D0U)
+		return pic->chip[0].elcr;
+	if (port == 0x4D1U)
+		return pic->chip[1].elcr;
+
+	struct nvmm_pic_chip *c;
+	bool is_data;
+	if (port == 0x20U || port == 0x21U) {
+		c = &pic->chip[0];
+		is_data = (port == 0x21U);
+	} else if (port == 0xA0U || port == 0xA1U) {
+		c = &pic->chip[1];
+		is_data = (port == 0xA1U);
+	} else {
+		return 0xFFU;
+	}
+
+	if (is_data)
+		return c->imr;
+
+	if (c->poll_mode) {
+		c->poll_mode = false;
+		int irq = nvmm_pic_chip_highest_pending(c);
+		if (irq < 0)
+			return 0;
+		nvmm_pic_chip_accept(c, (uint8_t)irq,
+		    (c == &pic->chip[0] && irq == 2));
+		nvmm_pic_update_irq(pic);
+		return (uint8_t)(0x80U | (uint8_t)irq);
+	}
+
+	return c->read_isr ? c->isr : c->irr;
+}
+
+
+/* =========================================================================
  * VMX / SVM interrupt delivery & HLT wakeup pure logic
  * ========================================================================= */
 

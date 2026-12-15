@@ -25,6 +25,7 @@
 #define VLAPIC_ICRL			0x0300
 #define VLAPIC_ICRH			0x0310
 #define VLAPIC_LVT_TIMER		0x0320
+#define VLAPIC_LVT_LINT0		0x0350
 #define VLAPIC_TMICT			0x0380
 #define VLAPIC_TMCCT			0x0390
 #define VLAPIC_TDCR			0x03E0
@@ -86,6 +87,28 @@ struct nvmm_vioapic {
 	uint64_t rtes[VIOAPIC_RTE_CNT];
 };
 
+/* -------------------------------------------------------------------------- */
+
+/*
+ * Virtual PIC (dual Intel 8259A)
+ */
+
+#define VPIC_MASTER_CMD			0x20
+#define VPIC_MASTER_DATA		0x21
+#define VPIC_SLAVE_CMD			0xA0
+#define VPIC_SLAVE_DATA			0xA1
+#define VPIC_ELCR_MASTER		0x4D0
+#define VPIC_ELCR_SLAVE			0x4D1
+
+#define VPIC_NUM_PINS			16
+
+struct nvmm_vpic {
+	bool present;
+	os_spinlock_t lock;
+	struct nvmm_machine *mach;
+	struct nvmm_pic_core core;
+};
+
 /* vLAPIC */
 int nvmm_vlapic_create(struct nvmm_machine *, struct nvmm_cpu *);
 void nvmm_vlapic_destroy(struct nvmm_machine *, struct nvmm_cpu *);
@@ -106,5 +129,14 @@ int nvmm_vioapic_set_irq(struct nvmm_machine *, int, bool);
 void nvmm_vioapic_eoi(struct nvmm_machine *, struct nvmm_cpu *, uint8_t);
 int nvmm_vioapic_handle_mmio(struct nvmm_machine *, gpaddr_t, bool, void *,
     size_t);
+
+/* vPIC */
+struct nvmm_vpic *nvmm_vpic_create(struct nvmm_machine *);
+void nvmm_vpic_destroy(struct nvmm_vpic *);
+int nvmm_vpic_handle_io(struct nvmm_machine *, uint16_t, bool, void *, size_t);
+int nvmm_vpic_ioctl(struct nvmm_machine *, unsigned long, void *);
+int nvmm_vpic_set_irq(struct nvmm_machine *, int, bool);
+int nvmm_vpic_get_intr(struct nvmm_machine *);
+bool nvmm_vpic_has_pending(struct nvmm_machine *);
 
 #endif /* _NVMM_IRQCHIP_H_ */
