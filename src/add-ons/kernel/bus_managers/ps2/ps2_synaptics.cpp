@@ -19,6 +19,7 @@
 
 #include <keyboard_mouse_driver.h>
 #include <synaptics_intertouch.h>
+#include <util/atomic.h>
 
 #include "ps2_service.h"
 
@@ -1360,6 +1361,9 @@ err4:
 err3:
 	delete_packet_buffer(cookie->synaptics_ring_buffer);
 err2:
+	// don't leave the interrupt handler and the service thread a freed cookie
+	dev->handle_int = NULL;
+	dev->cookie = NULL;
 	free(cookie);
 err1:
 	atomic_and(&dev->flags, ~PS2_FLAG_OPEN);
@@ -1378,12 +1382,14 @@ synaptics_close(void *_cookie)
 	ps2_dev_command_timeout(cookie->dev, PS2_CMD_DISABLE, NULL, 0, NULL, 0,
 		150000);
 
+	// Stop the interrupt handler from using the buffer and semaphore
+	// before they are deleted.
+	atomic_and(&cookie->dev->flags, ~PS2_FLAG_ENABLED);
+	atomic_and(&cookie->dev->flags, ~PS2_FLAG_OPEN);
+
 	delete_packet_buffer(cookie->synaptics_ring_buffer);
 	cookie->synaptics_ring_buffer = NULL;
 	delete_sem(cookie->synaptics_sem);
-
-	atomic_and(&cookie->dev->flags, ~PS2_FLAG_OPEN);
-	atomic_and(&cookie->dev->flags, ~PS2_FLAG_ENABLED);
 
 	// Reset the touchpad so it generate standard ps2 packets instead of
 	// extended ones. If not, BeOS is confused with such packets when rebooting
@@ -1406,7 +1412,17 @@ synaptics_close(void *_cookie)
 status_t
 synaptics_freecookie(void *_cookie)
 {
-	free(_cookie);
+	synaptics_cookie *cookie = (synaptics_cookie*)_cookie;
+
+	// synaptics_hot_plug_is_packet_data() and the service thread find the
+	// cookie through the device. The device may have been opened again since
+	// the close, so only forget the cookie if it is still this one.
+	// handle_int is left alone for that reason as well: it is only called
+	// while the device is enabled, which the close ended.
+	atomic_pointer_test_and_set(&cookie->dev->cookie, (void*)NULL,
+		(void*)cookie);
+
+	free(cookie);
 	return B_OK;
 }
 
@@ -1444,6 +1460,8 @@ synaptics_ioctl(void *_cookie, uint32 op, void *buffer, size_t length)
 		case MS_READ_TOUCHPAD:
 		{
 			TRACE("SYNAPTICS: MS_READ get event\n");
+			// all of it is copied out, don't leak kernel stack contents
+			memset(&read, 0, sizeof(read));
 			if (user_memcpy(&read.timeout, &(((touchpad_read*)buffer)->timeout),
 					sizeof(bigtime_t)) != B_OK)
 				return B_BAD_ADDRESS;
