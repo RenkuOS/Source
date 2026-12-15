@@ -12,10 +12,18 @@
  *  - it is only safe to access its registers with 32-bit accesses,
  *  - it does not report a usable base clock, so the rate is asked from the
  *    VideoCore firmware through the mailbox,
- *  - DMA on the BCM2711 is not cache coherent.
- * To keep things simple and robust, this driver uses PIO transfers. It waits
- * for the controller with the interrupt from the ACPI resources, which it
- * shares with the SDIO controller of the WLAN chip, or polls without one.
+ *  - DMA on the BCM2711 is not cache coherent, and the controller reaches
+ *    only the part of RAM given by the _DMA object of its ACPI parent, at
+ *    a translated bus address on BCM2711 revisions before C0.
+ * By default the CPU moves the data through the data port (PIO). With
+ * "dma sdma" in the driver settings, transfers go by SDMA through one
+ * bounce buffer in that window. The buffer is ordinary cacheable memory,
+ * like the kernel's mapping of all RAM, so that there is never a mapping
+ * of it with other memory attributes; the data cache is cleaned before the
+ * controller reads it and invalidated after the controller wrote it. The
+ * driver waits for the controller with the interrupt from the ACPI
+ * resources, which it shares with the SDIO controller of the WLAN chip, or
+ * polls without one.
  */
 
 
@@ -30,6 +38,7 @@
 
 #include <KernelExport.h>
 #include <condition_variable.h>
+#include <driver_settings.h>
 #include <util/AutoLock.h>
 #include <vm/vm.h>
 
@@ -55,6 +64,7 @@
 
 enum {
 	REG_ARG2 = 0x00,
+	REG_SDMA_ADDRESS = 0x00,
 	REG_BLKSIZECNT = 0x04,
 	REG_ARG1 = 0x08,
 	REG_CMDTM = 0x0c,
@@ -75,6 +85,14 @@ enum {
 	REG_SLOTISR_VER = 0xfc,
 };
 
+// CAPABILITIES
+enum {
+	CAPS_SDMA = 1 << 22,
+};
+
+// BLKSIZECNT: SDMA buffer boundary (bits 12-14), 7 = 512 KiB
+static const uint32 kSdmaBoundary512K = 7 << 12;
+
 // STATUS (present state)
 enum {
 	STATUS_CMD_INHIBIT = 1 << 0,
@@ -89,6 +107,7 @@ enum {
 	CONTROL0_4BIT = 1 << 1,
 	CONTROL0_HIGH_SPEED = 1 << 2,
 	CONTROL0_DMA_MASK = 3 << 3,
+	CONTROL0_DMA_SDMA = 0 << 3,
 	CONTROL0_8BIT = 1 << 5,
 	CONTROL0_POWER_ON = 1 << 8,
 	CONTROL0_VOLTAGE_MASK = 7 << 9,
@@ -168,6 +187,20 @@ enum {
 static const uint32 kBlockSize = 512;
 static const uint32 kDefaultBaseClock = 100000000;
 
+// The bounce buffer holds the largest transfer the DMA attributes of the bus
+// node allow (B_DMA_MAX_SEGMENT_BLOCKS). It is aligned to its size, so that
+// an SDMA transfer never crosses the 512 KiB buffer boundary.
+static const size_t kBounceSize = 512 * 1024;
+
+// Part of RAM the controller can reach, from the _DMA object of its parent:
+// CPU physical addresses [cpuBase, cpuBase + length) appear on the bus at
+// busBase onwards.
+struct emmc2_dma_window {
+	phys_addr_t	cpuBase;
+	uint64		busBase;
+	uint64		length;
+};
+
 device_manager_info* gDeviceManager;
 
 
@@ -198,6 +231,61 @@ clean_invalidate_dcache(void* address, size_t size)
 	for (addr_t p = start; p < end; p += line)
 		asm volatile("dc civac, %0" : : "r"(p) : "memory");
 	asm volatile("dsb sy" : : : "memory");
+#endif
+}
+
+
+enum dcache_operation {
+	DCACHE_CLEAN,
+		// write dirty lines back, before the controller reads the memory
+	DCACHE_INVALIDATE,
+		// drop the lines, after the controller wrote the memory
+	DCACHE_CLEAN_INVALIDATE,
+};
+
+
+/*!	Data cache maintenance to the point of coherency for a range of the
+	(cacheable) DMA bounce buffer, completed by a DSB, so that it is also
+	ordered against the register accesses that start the DMA.
+	The controller does not snoop the CPU caches.
+*/
+static inline void
+sync_dcache(void* address, size_t size, dcache_operation operation)
+{
+#ifdef __aarch64__
+	uint64 ctr;
+	asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+	size_t line = 4 << ((ctr >> 16) & 0xf);
+	addr_t start = (addr_t)address & ~(line - 1);
+	addr_t end = (addr_t)address + size;
+	for (addr_t p = start; p < end; p += line) {
+		switch (operation) {
+			case DCACHE_CLEAN:
+				asm volatile("dc cvac, %0" : : "r"(p) : "memory");
+				break;
+			case DCACHE_INVALIDATE:
+				asm volatile("dc ivac, %0" : : "r"(p) : "memory");
+				break;
+			case DCACHE_CLEAN_INVALIDATE:
+				asm volatile("dc civac, %0" : : "r"(p) : "memory");
+				break;
+		}
+	}
+	asm volatile("dsb sy" : : : "memory");
+#endif
+}
+
+
+/*!	Orders the end of a DMA, seen in the controller's status, before the
+	CPU's following accesses to the bounce buffer.
+*/
+static inline void
+dma_barrier()
+{
+#ifdef __aarch64__
+	asm volatile("dsb sy" : : : "memory");
+#else
+	__sync_synchronize();
 #endif
 }
 
@@ -320,6 +408,7 @@ public:
 							~Emmc2Bus();
 
 			status_t		InitCheck() const { return fStatus; }
+			void			InitDma(const emmc2_dma_window* window);
 
 			status_t		ExecuteCommand(uint8 command, uint32 argument,
 								uint32* response);
@@ -353,8 +442,12 @@ private:
 								bool& isData, uint32& transferMode);
 			status_t		_SendCommand(uint8 command, uint32 argument,
 								uint32* response, uint32 blockCount,
-								uint32 readLength = 0);
+								uint32 readLength = 0, bool dma = false);
+			bool			_UseDma(off_t offset, size_t length) const;
 			status_t		_TransferBlocks(bool isWrite, phys_addr_t address,
+								uint32 count);
+			status_t		_TransferDma(uint8 command, uint32 argument,
+								bool isWrite, phys_addr_t address,
 								uint32 count);
 
 private:
@@ -371,6 +464,16 @@ private:
 			uint32			fPendingInterrupts;
 				// status bits taken from the controller, not yet waited for
 			ConditionVariable fInterruptCondition;
+
+			bool			fUseDma;
+			bool			fDmaWorked;
+			uint64			fDmaFirstBlock;
+			uint64			fDmaBlockCount;
+				// when not 0, only transfers inside these blocks use DMA
+			area_id			fDmaArea;
+			uint8*			fBounce;
+				// kBounceSize bytes, cacheable
+			uint32			fBounceBus;
 };
 
 
@@ -389,7 +492,14 @@ Emmc2Bus::Emmc2Bus(area_id area, addr_t registers, uint32 irq)
 	fCardType(CARD_TYPE_UNKNOWN),
 	fIrq(0),
 	fUseInterrupt(false),
-	fPendingInterrupts(0)
+	fPendingInterrupts(0),
+	fUseDma(false),
+	fDmaWorked(false),
+	fDmaFirstBlock(0),
+	fDmaBlockCount(0),
+	fDmaArea(-1),
+	fBounce(NULL),
+	fBounceBus(0)
 {
 	B_INITIALIZE_SPINLOCK(&fInterruptLock);
 	fInterruptCondition.Init(this, "emmc2 interrupt");
@@ -458,7 +568,91 @@ Emmc2Bus::~Emmc2Bus()
 		_Write(REG_IRPT_EN, 0);
 		remove_io_interrupt_handler(fIrq, &_InterruptHandler, this);
 	}
+	if (fDmaArea >= 0)
+		delete_area(fDmaArea);
 	delete_area(fArea);
+}
+
+
+/*!	Chooses the transfer mode, and for DMA allocates the bounce buffer in
+	\a window (NULL: no DMA window known). PIO unless the driver settings
+	(~/config/settings/kernel/drivers/bcm2711_emmc2) have "dma sdma"; then
+	"dma_first_block <n>" and "dma_block_count <n>" (512-byte blocks of the
+	card) can limit DMA to the transfers that lie inside that range, for
+	testing it on a scratch area of the card.
+*/
+void
+Emmc2Bus::InitDma(const emmc2_dma_window* window)
+{
+	uint32 caps = _Read(REG_CAPABILITIES);
+	void* settings = load_driver_settings("bcm2711_emmc2");
+	const char* setting = get_driver_parameter(settings, "dma", NULL, NULL);
+	bool useDma = setting != NULL && strcmp(setting, "sdma") == 0;
+	const char* first = get_driver_parameter(settings, "dma_first_block",
+		NULL, NULL);
+	const char* count = get_driver_parameter(settings, "dma_block_count",
+		NULL, NULL);
+	if (first != NULL && count != NULL) {
+		fDmaFirstBlock = strtoull(first, NULL, 0);
+		fDmaBlockCount = strtoull(count, NULL, 0);
+	}
+	unload_driver_settings(settings);
+
+	if (useDma && (caps & CAPS_SDMA) == 0) {
+		ERROR("capabilities %#" B_PRIx32 " have no SDMA\n", caps);
+		useDma = false;
+	}
+	if (useDma && window == NULL) {
+		ERROR("no DMA window (_DMA) for the controller\n");
+		useDma = false;
+	}
+
+	if (useDma) {
+		// The SDMA address register takes 32-bit bus addresses.
+		const uint64 kBusLimit = (uint64)1 << 32;
+		uint64 end = window->busBase < kBusLimit
+			? std::min(window->length, kBusLimit - window->busBase) : 0;
+		physical_address_restrictions physical = {};
+		physical.low_address = window->cpuBase;
+		physical.high_address = window->cpuBase + end;
+		physical.alignment = kBounceSize;
+		virtual_address_restrictions virtualRestrictions = {};
+		virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
+		void* address = NULL;
+		// Ordinary cacheable memory: the kernel maps all RAM cacheable, and
+		// a second mapping with other attributes would not be coherent with
+		// that one.
+		fDmaArea = end < kBounceSize ? B_NO_MEMORY
+			: create_area_etc(B_SYSTEM_TEAM, "emmc2 dma bounce", kBounceSize,
+				B_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0, 0,
+				&virtualRestrictions, &physical, &address);
+		physical_entry entry;
+		if (fDmaArea >= 0
+			&& get_memory_map(address, B_PAGE_SIZE, &entry, 1) == B_OK) {
+			// Write back the lines left dirty by clearing the pages.
+			sync_dcache(address, kBounceSize, DCACHE_CLEAN_INVALIDATE);
+			fBounce = (uint8*)address;
+			fBounceBus = entry.address - window->cpuBase + window->busBase;
+		} else {
+			ERROR("cannot allocate the DMA bounce buffer: %s\n",
+				strerror(fDmaArea < 0 ? fDmaArea : B_ERROR));
+			if (fDmaArea >= 0)
+				delete_area(fDmaArea);
+			fDmaArea = -1;
+			useDma = false;
+		}
+	}
+
+	fUseDma = useDma;
+	char range[64] = "";
+	if (useDma && fDmaBlockCount != 0) {
+		snprintf(range, sizeof(range), ", only for blocks %" B_PRIu64 "-%"
+			B_PRIu64, fDmaFirstBlock, fDmaFirstBlock + fDmaBlockCount - 1);
+	}
+	dprintf("emmc2: capabilities %#" B_PRIx32 " %#" B_PRIx32 ", transfers by "
+		"%s, bounce buffer at bus address %#" B_PRIx32 "%s\n", caps,
+		_Read(REG_CAPABILITIES_HI), useDma ? "sdma" : "pio", fBounceBus,
+		range);
 }
 
 
@@ -665,11 +859,12 @@ Emmc2Bus::_ResponseType(uint8 command, uint32 argument, bool& isData,
 
 
 /*!	Sends \a command. A \a readLength other than 0 makes it a command that
-	reads one block of that many bytes, see ReadData().
+	reads one block of that many bytes, see ReadData(). With \a dma, the data
+	goes to or comes from the bounce buffer, see _TransferDma().
 */
 status_t
 Emmc2Bus::_SendCommand(uint8 command, uint32 argument, uint32* response,
-	uint32 blockCount, uint32 readLength)
+	uint32 blockCount, uint32 readLength, bool dma)
 {
 	bool isData;
 	uint32 transferMode;
@@ -694,6 +889,19 @@ Emmc2Bus::_SendCommand(uint8 command, uint32 argument, uint32* response,
 
 	_ClearInterrupts();
 
+	if (isData && dma) {
+		// SDMA from or to the start of the bounce buffer, which is aligned
+		// to the 512 KiB buffer boundary: a transfer never crosses it.
+		// Writing the address (re)starts an SDMA transfer for a controller
+		// that sees a block count left: QEMU's does, and a single block PIO
+		// transfer leaves it at 1. Clear it first.
+		_Write(REG_BLKSIZECNT, 0);
+		_Write(REG_SDMA_ADDRESS, fBounceBus);
+		_Write(REG_CONTROL0, (_Read(REG_CONTROL0) & ~CONTROL0_DMA_MASK)
+			| CONTROL0_DMA_SDMA);
+		transferMode |= TM_DMA;
+		blockSize |= kSdmaBoundary512K;
+	}
 	if (isData)
 		_Write(REG_BLKSIZECNT, (blockCount << 16) | blockSize);
 
@@ -788,6 +996,68 @@ Emmc2Bus::_TransferBlocks(bool isWrite, phys_addr_t address, uint32 count)
 }
 
 
+/*!	Whether the transfer of \a length bytes at byte \a offset of the card
+	goes by DMA: always with DMA on, unless the driver settings limit it to
+	a range of blocks.
+*/
+bool
+Emmc2Bus::_UseDma(off_t offset, size_t length) const
+{
+	if (!fUseDma)
+		return false;
+	if (fDmaBlockCount == 0)
+		return true;
+	uint64 first = offset / kBlockSize;
+	uint64 end = (offset + length) / kBlockSize;
+	return first >= fDmaFirstBlock && end <= fDmaFirstBlock + fDmaBlockCount;
+}
+
+
+/*!	Transfers \a count blocks with \a command through the bounce buffer:
+	for a write, the data is copied into it first; for a read, out of it
+	once the controller signalled the end of the transfer.
+	All CPU accesses to the buffer go through its one cacheable mapping:
+	the lines are written back before the controller reads the buffer, and
+	dropped before and after it writes the buffer (lines can be fetched
+	speculatively at any time while it does).
+*/
+status_t
+Emmc2Bus::_TransferDma(uint8 command, uint32 argument, bool isWrite,
+	phys_addr_t address, uint32 count)
+{
+	size_t length = count * kBlockSize;
+	if (isWrite) {
+		vm_memcpy_from_physical(fBounce, address, length, false);
+		sync_dcache(fBounce, length, DCACHE_CLEAN);
+	} else
+		sync_dcache(fBounce, length, DCACHE_CLEAN_INVALIDATE);
+
+	uint32 response;
+	uint32 status = 0;
+	status_t result = _SendCommand(command, argument, &response, count, 0,
+		true);
+	if (result == B_OK) {
+		// The controller's own data timeout ends a stuck transfer earlier
+		result = _WaitInterrupt(INT_DATA_DONE, 5000000, &status);
+		if (result != B_OK) {
+			ERROR("SDMA of %" B_PRIu32 " blocks failed, status %#" B_PRIx32
+				"\n", count, status);
+			result = result == B_TIMED_OUT ? B_TIMED_OUT : B_IO_ERROR;
+		}
+	}
+	if (result != B_OK)
+		return result;
+
+	if (!isWrite) {
+		dma_barrier();
+		sync_dcache(fBounce, length, DCACHE_INVALIDATE);
+		vm_memcpy_to_physical(address, fBounce, length, false);
+	}
+	fDmaWorked = true;
+	return B_OK;
+}
+
+
 status_t
 Emmc2Bus::DoIO(uint8 command, IOOperation* operation, bool offsetAsSectors)
 {
@@ -819,6 +1089,8 @@ Emmc2Bus::DoIO(uint8 command, IOOperation* operation, bool offsetAsSectors)
 		uint32 blocks = toTransfer / kBlockSize;
 		if (blocks > 0xffff)
 			blocks = 0xffff;
+		if (fUseDma)
+			blocks = std::min(blocks, (uint32)(kBounceSize / kBlockSize));
 		if (!multiple)
 			blocks = 1;
 		toTransfer = blocks * kBlockSize;
@@ -830,11 +1102,27 @@ Emmc2Bus::DoIO(uint8 command, IOOperation* operation, bool offsetAsSectors)
 				: SD_READ_SINGLE_BLOCK;
 		}
 
-		uint32 response;
-		status_t result = _SendCommand(thisCommand, argument, &response,
-			blocks);
-		if (result == B_OK)
-			result = _TransferBlocks(isWrite, vecs->base + vecOffset, blocks);
+		status_t result;
+		if (_UseDma(offset, toTransfer)) {
+			result = _TransferDma(thisCommand, argument, isWrite,
+				vecs->base + vecOffset, blocks);
+			if (result != B_OK && !fDmaWorked) {
+				// DMA has never worked on this controller: retry, and keep
+				// going, with PIO
+				ERROR("SDMA failed: %s, using PIO\n", strerror(result));
+				fUseDma = false;
+				_Reset(CONTROL1_RESET_CMD | CONTROL1_RESET_DATA);
+				_ClearInterrupts();
+				continue;
+			}
+		} else {
+			uint32 response;
+			result = _SendCommand(thisCommand, argument, &response, blocks);
+			if (result == B_OK) {
+				result = _TransferBlocks(isWrite, vecs->base + vecOffset,
+					blocks);
+			}
+		}
 		if (result != B_OK) {
 			_Reset(CONTROL1_RESET_CMD | CONTROL1_RESET_DATA);
 			_ClearInterrupts();
@@ -1039,6 +1327,55 @@ emmc2_parse_crs(ACPI_RESOURCE* resource, void* context)
 }
 
 
+static acpi_status
+emmc2_parse_dma(ACPI_RESOURCE* resource, void* context)
+{
+	emmc2_dma_window* window = (emmc2_dma_window*)context;
+	if (resource->Type == ACPI_RESOURCE_TYPE_ADDRESS64
+		&& window->length == 0) {
+		// As for Linux: the CPU address is the minimum plus the translation
+		// offset, the bus address the minimum.
+		const ACPI_ADDRESS64_ATTRIBUTE& address
+			= resource->Data.Address64.Address;
+		window->cpuBase = address.Minimum + address.TranslationOffset;
+		window->busBase = address.Minimum;
+		window->length = address.AddressLength;
+	}
+	return B_OK;
+}
+
+
+/*!	Reads the DMA window of the controller from the _DMA object of its ACPI
+	parent, given the ACPI path of the controller.
+*/
+static bool
+emmc2_get_dma_window(const char* path, emmc2_dma_window& window)
+{
+	char parentPath[256];
+	strlcpy(parentPath, path, sizeof(parentPath));
+	char* last = strrchr(parentPath, '.');
+	if (last == NULL)
+		return false;
+	*last = '\0';
+
+	acpi_module_info* acpi;
+	if (get_module(B_ACPI_MODULE_NAME, (module_info**)&acpi) != B_OK)
+		return false;
+	window = {};
+	acpi_handle parent;
+	if (acpi->get_handle(NULL, parentPath, &parent) != B_OK
+		|| acpi->walk_resources(parent, (char*)"_DMA", emmc2_parse_dma,
+			&window) != B_OK) {
+		window.length = 0;
+	}
+	put_module(B_ACPI_MODULE_NAME);
+	TRACE("DMA window of %s: CPU %#" B_PRIxPHYSADDR ", bus %#" B_PRIx64
+		", length %#" B_PRIx64 "\n", parentPath, window.cpuBase,
+		window.busBase, window.length);
+	return window.length != 0;
+}
+
+
 // Test hook: define PI_QEMU_TEST to also drive a PCI SDHCI (e.g. QEMU's
 // sdhci-pci) with this driver, to exercise it without Raspberry Pi hardware.
 //#define PI_QEMU_TEST
@@ -1125,8 +1462,9 @@ register_child_devices(void* cookie)
 			{ .string = MMC_BUS_MODULE_NAME }},
 		{ B_DEVICE_BUS, B_STRING_TYPE, { .string = "mmc" }},
 
-		// Transfers are done by PIO one sector at a time, but the layers
-		// above still hand us physical vectors: keep them sector aligned.
+		// Transfers go through the bounce buffer (at most kBounceSize
+		// bytes) or by PIO one sector at a time, but the layers above still
+		// hand us physical vectors: keep them sector aligned.
 		{ B_DMA_ALIGNMENT, B_UINT32_TYPE, { .ui32 = kBlockSize - 1 }},
 		{ B_DMA_MAX_SEGMENT_COUNT, B_UINT32_TYPE, { .ui32 = 1 }},
 		{ B_DMA_MAX_SEGMENT_BLOCKS, B_UINT32_TYPE, { .ui32 = (1 << 10) - 1 }},
@@ -1147,6 +1485,8 @@ init_bus(device_node* node, void** _cookie)
 	gDeviceManager->put_node(parent);
 
 	emmc2_crs crs = {};
+	emmc2_dma_window dmaWindow = {};
+	bool haveDmaWindow = false;
 	const char* busName = NULL;
 	gDeviceManager->get_attr_string(busNode, B_DEVICE_BUS, &busName, false);
 #ifdef PI_QEMU_TEST
@@ -1173,6 +1513,11 @@ init_bus(device_node* node, void** _cookie)
 		if (acpi->walk_resources(device, (ACPI_STRING)"_CRS", emmc2_parse_crs,
 				&crs) != B_OK) {
 			crs.address = 0;
+		}
+		const char* path;
+		if (gDeviceManager->get_attr_string(busNode, ACPI_DEVICE_PATH_ITEM,
+				&path, false) == B_OK) {
+			haveDmaWindow = emmc2_get_dma_window(path, dmaWindow);
 		}
 	}
 	gDeviceManager->put_node(busNode);
@@ -1204,6 +1549,7 @@ init_bus(device_node* node, void** _cookie)
 		delete bus;
 		return status;
 	}
+	bus->InitDma(haveDmaWindow ? &dmaWindow : NULL);
 
 	*_cookie = bus;
 	return B_OK;
