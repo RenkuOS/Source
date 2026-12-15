@@ -29,6 +29,7 @@
 #include "../nvmm.h"
 #include "../nvmm_internal.h"
 #include "nvmm_x86_internal.h"
+#include "nvmm_x86_logic.h"
 
 int vmx_vmlaunch(uint64_t *gprs);
 int vmx_vmresume(uint64_t *gprs);
@@ -846,6 +847,7 @@ struct vmx_cpudata {
 	struct msr_entry *gmsr;
 	paddr_t gmsr_pa;
 	uint64_t gmsr_misc_enable;
+	uint64_t gtsc_aux;
 	uint64_t gcr2;
 	uint64_t gcr8;
 	uint64_t gxcr0;
@@ -972,6 +974,7 @@ vmx_vmclear_remote(os_cpu_t *cpu, paddr_t vmcs_pa)
 
 	os_preempt_disable();
 	curlwp_bindx(bound);
+	(void)bound;
 }
 
 static void
@@ -1267,7 +1270,7 @@ error:
 }
 
 #define VMX_CPUID_MAX_BASIC		0x16
-#define VMX_CPUID_MAX_HYPERVISOR	0x40000000
+#define VMX_CPUID_MAX_HYPERVISOR	0x40000001
 #define VMX_CPUID_MAX_EXTENDED		0x80000008
 static uint32_t vmx_cpuid_max_basic __read_mostly;
 static uint32_t vmx_cpuid_max_extended __read_mostly;
@@ -1332,6 +1335,8 @@ vmx_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		cpudata->gprs[NVMM_X64_GPR_RDX] = 0;
 		break;
 	case 0x00000004: /* Deterministic Cache Parameters */
+		if ((cpudata->gprs[NVMM_X64_GPR_RAX] & 0x1FU) == 0)
+			break;
 		nvcpus = os_atomic_load_uint(&mach->ncpus);
 		clevel = __SHIFTOUT(cpudata->gprs[NVMM_X64_GPR_RAX],
 		    CPUID_0_04_EAX_CACHELEVEL);
@@ -1397,7 +1402,7 @@ vmx_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		switch (ecx) {
 		case 0: /* Threads */
 			cpudata->gprs[NVMM_X64_GPR_RAX] = 0;
-			cpudata->gprs[NVMM_X64_GPR_RBX] = 0;
+			cpudata->gprs[NVMM_X64_GPR_RBX] = 1;
 			cpudata->gprs[NVMM_X64_GPR_RCX] =
 			    __SHIFTIN(ecx, CPUID_0_0B_ECX_LVLNUM) |
 			    __SHIFTIN(CPUID_0_0B_ECX_LVLTYPE_SMT, CPUID_0_0B_ECX_LVLTYPE);
@@ -1405,7 +1410,8 @@ vmx_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			break;
 		case 1: /* Cores */
 			nvcpus = os_atomic_load_uint(&mach->ncpus);
-			cpudata->gprs[NVMM_X64_GPR_RAX] = ilog2(nvcpus);
+			cpudata->gprs[NVMM_X64_GPR_RAX] =
+			    nvmm_cpuid_topo_shift(nvcpus);
 			cpudata->gprs[NVMM_X64_GPR_RBX] = nvcpus;
 			cpudata->gprs[NVMM_X64_GPR_RCX] =
 			    __SHIFTIN(ecx, CPUID_0_0B_ECX_LVLNUM) |
@@ -1491,12 +1497,16 @@ vmx_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 	case 0x40000000: /* Hypervisor Information */
 		cpudata->gprs[NVMM_X64_GPR_RAX] = VMX_CPUID_MAX_HYPERVISOR;
+		cpudata->gprs[NVMM_X64_GPR_RBX] = KVM_SIGNATURE_EBX;
+		cpudata->gprs[NVMM_X64_GPR_RCX] = KVM_SIGNATURE_ECX;
+		cpudata->gprs[NVMM_X64_GPR_RDX] = KVM_SIGNATURE_EDX;
+		break;
+
+	case 0x40000001: /* KVM Features */
+		cpudata->gprs[NVMM_X64_GPR_RAX] = 0x1 | (1 << 3) | (1 << 24);
 		cpudata->gprs[NVMM_X64_GPR_RBX] = 0;
 		cpudata->gprs[NVMM_X64_GPR_RCX] = 0;
 		cpudata->gprs[NVMM_X64_GPR_RDX] = 0;
-		memcpy(&cpudata->gprs[NVMM_X64_GPR_RBX], "___ ", 4);
-		memcpy(&cpudata->gprs[NVMM_X64_GPR_RCX], "NVMM", 4);
-		memcpy(&cpudata->gprs[NVMM_X64_GPR_RDX], " ___", 4);
 		break;
 
 	case 0x80000000:
@@ -1596,7 +1606,7 @@ vmx_exit_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	vmx_inkernel_exec_cpuid(cpudata, eax, ecx);
 	vmx_inkernel_handle_cpuid(mach, vcpu, eax, ecx);
 
-	if (__predict_false(cpuid != NULL)) {
+	if (__predict_false(cpuid != NULL) && nvmm_cpuid_apply_mask(eax, ecx)) {
 		/* del */
 		cpudata->gprs[NVMM_X64_GPR_RAX] &= ~cpuid->u.mask.del.eax;
 		cpudata->gprs[NVMM_X64_GPR_RBX] &= ~cpuid->u.mask.del.ebx;
@@ -1630,6 +1640,38 @@ vmx_exit_hlt(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 	vmx_inkernel_advance();
 	exit->reason = NVMM_VCPU_EXIT_HALTED;
+}
+
+#ifndef MSR_TSC_AUX
+#define MSR_TSC_AUX	0xC0000103
+#endif
+
+static void
+vmx_exit_rdtscp(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
+    struct nvmm_vcpu_exit *exit)
+{
+	struct vmx_cpudata *cpudata = vcpu->cpudata;
+	uint64_t cr4, tsc;
+	uint8_t cpl;
+
+	cr4 = vmx_vmread(VMCS_GUEST_CR4);
+	cpl = (uint8_t)(vmx_vmread(VMCS_GUEST_CS_SELECTOR) & 3ULL);
+	if (!nvmm_rdtscp_allowed((cr4 & CR4_TSD) != 0, cpl)) {
+		vmx_inject_gp(vcpu);
+		exit->reason = NVMM_VCPU_EXIT_NONE;
+		return;
+	}
+
+	/* RDTSCP waits for prior instructions to complete before reading TSC. */
+	__asm __volatile("lfence" ::: "memory");
+	tsc = rdtsc() + cpudata->gtsc_offset;
+
+	cpudata->gprs[NVMM_X64_GPR_RAX] = tsc & 0xFFFFFFFFULL;
+	cpudata->gprs[NVMM_X64_GPR_RDX] = tsc >> 32;
+	cpudata->gprs[NVMM_X64_GPR_RCX] = cpudata->gtsc_aux & 0xFFFFFFFFULL;
+
+	vmx_inkernel_advance();
+	exit->reason = NVMM_VCPU_EXIT_NONE;
 }
 
 #define VMX_QUAL_CR_NUM		__BITS(3,0)
@@ -1689,19 +1731,17 @@ vmx_inkernel_handle_cr0(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	 * from CR3.
 	 */
 
-	if (realcr0 & CR0_PG) {
-		ctls1 = vmx_vmread(VMCS_ENTRY_CTLS);
-		efer = vmx_vmread(VMCS_GUEST_IA32_EFER);
-		if (efer & EFER_LME) {
-			ctls1 |= ENTRY_CTLS_LONG_MODE;
-			efer |= EFER_LMA;
-		} else {
-			ctls1 &= ~ENTRY_CTLS_LONG_MODE;
-			efer &= ~EFER_LMA;
-		}
-		vmx_vmwrite(VMCS_GUEST_IA32_EFER, efer);
-		vmx_vmwrite(VMCS_ENTRY_CTLS, ctls1);
+	ctls1 = vmx_vmread(VMCS_ENTRY_CTLS);
+	efer = vmx_vmread(VMCS_GUEST_IA32_EFER);
+	if ((realcr0 & CR0_PG) && (efer & EFER_LME)) {
+		ctls1 |= ENTRY_CTLS_LONG_MODE;
+		efer |= EFER_LMA;
+	} else {
+		ctls1 &= ~ENTRY_CTLS_LONG_MODE;
+		efer &= ~EFER_LMA;
 	}
+	vmx_vmwrite(VMCS_GUEST_IA32_EFER, efer);
+	vmx_vmwrite(VMCS_ENTRY_CTLS, ctls1);
 
 	oldcr0 = (vmx_vmread(VMCS_CR0_SHADOW) & CR0_STATIC_MASK) |
 	    (vmx_vmread(VMCS_GUEST_CR0) & ~CR0_STATIC_MASK);
@@ -1914,6 +1954,12 @@ vmx_inkernel_handle_msr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			cpudata->gprs[NVMM_X64_GPR_RDX] = (val >> 32);
 			goto handled;
 		}
+		if (exit->u.rdmsr.msr == MSR_TSC_AUX) {
+			val = cpudata->gtsc_aux;
+			cpudata->gprs[NVMM_X64_GPR_RAX] = (val & 0xFFFFFFFFULL);
+			cpudata->gprs[NVMM_X64_GPR_RDX] = (val >> 32);
+			goto handled;
+		}
 		if (exit->u.rdmsr.msr == MSR_IA32_MISC_ENABLE) {
 			val = cpudata->gmsr_misc_enable;
 			cpudata->gprs[NVMM_X64_GPR_RAX] = (val & 0xFFFFFFFF);
@@ -1960,6 +2006,13 @@ vmx_inkernel_handle_msr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 				goto error;
 			}
 			vmx_vmwrite(VMCS_GUEST_IA32_PAT, val);
+			goto handled;
+		}
+		if (exit->u.wrmsr.msr == MSR_TSC_AUX) {
+			val = exit->u.wrmsr.val;
+			if ((val >> 32) != 0)
+				goto error;
+			cpudata->gtsc_aux = val;
 			goto handled;
 		}
 		if (exit->u.wrmsr.msr == MSR_IA32_MISC_ENABLE) {
@@ -2313,7 +2366,7 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		vmx_vmwrite(VMCS_HOST_GDTR_BASE, (uint64_t)os_curcpu_gdt());
 		vmx_vmwrite(VMCS_HOST_GS_BASE, rdmsr(MSR_GSBASE));
 		cpudata->gtsc_want_update = true;
-		vcpu->hcpu_last = hcpu;
+		__atomic_store_n(&vcpu->hcpu_last, hcpu, __ATOMIC_SEQ_CST);
 	}
 
 	vmx_vcpu_guest_dbregs_enter(vcpu);
@@ -2396,11 +2449,18 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		case VMCS_EXITCODE_XSETBV:
 			vmx_exit_xsetbv(mach, vcpu, exit);
 			break;
-		case VMCS_EXITCODE_RDPMC:
+		case VMCS_EXITCODE_VMCALL:
+			cpudata->gprs[NVMM_X64_GPR_RAX] = nvmm_x86_handle_hypercall(
+			    cpudata->gprs[NVMM_X64_GPR_RAX]);
+			vmx_inkernel_advance();
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			break;
 		case VMCS_EXITCODE_RDTSCP:
+			vmx_exit_rdtscp(mach, vcpu, exit);
+			break;
+		case VMCS_EXITCODE_RDPMC:
 		case VMCS_EXITCODE_INVVPID:
 		case VMCS_EXITCODE_INVEPT:
-		case VMCS_EXITCODE_VMCALL:
 		case VMCS_EXITCODE_VMCLEAR:
 		case VMCS_EXITCODE_VMLAUNCH:
 		case VMCS_EXITCODE_VMPTRLD:
@@ -2431,6 +2491,13 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 		/* If no reason to return to userland, keep rolling. */
 		if (os_return_needed()) {
+			if (exit->reason == NVMM_VCPU_EXIT_NONE) {
+				vmx_vcpu_guest_misc_leave(vcpu);
+				vmx_vcpu_guest_dbregs_leave(vcpu);
+				cpudata->vmcs_launched = launched;
+				vmx_vmcs_leave(vcpu);
+				return EINTR;
+			}
 			break;
 		}
 		if (exit->reason != NVMM_VCPU_EXIT_NONE) {

@@ -342,6 +342,18 @@
 #define NVMM_X86_MACH_NCONF	0
 #define NVMM_X86_VCPU_NCONF	2
 
+/* KVM Para-virtualization Interface. */
+#define KVM_CPUID_SIGNATURE	0x40000000
+#define KVM_CPUID_FEATURES	0x40000001
+#define KVM_SIGNATURE_EBX	0x4b4d564b /* "KVMK" */
+#define KVM_SIGNATURE_ECX	0x564b4d56 /* "VMKV" */
+#define KVM_SIGNATURE_EDX	0x0000004d /* "M" */
+#define KVM_ENOSYS		1000
+
+#define KVM_HC_VAPIC_POLL_IRQ	1
+#define KVM_HC_FEATURES		3
+#define KVM_HC_CLOCK_PAIRING	9
+
 struct nvmm_x86_cpuid_mask {
 	uint32_t eax;
 	uint32_t ebx;
@@ -368,6 +380,7 @@ extern const struct nvmm_x86_cpuid_mask nvmm_cpuid_80000008;
 
 bool nvmm_x86_pat_validate(uint64_t);
 uint32_t nvmm_x86_xsave_size(uint64_t);
+uint64_t nvmm_x86_handle_hypercall(uint64_t);
 
 /* -------------------------------------------------------------------------- */
 

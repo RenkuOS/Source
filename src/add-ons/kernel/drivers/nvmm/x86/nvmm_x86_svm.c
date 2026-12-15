@@ -29,6 +29,7 @@
 #include "../nvmm.h"
 #include "../nvmm_internal.h"
 #include "nvmm_x86_internal.h"
+#include "nvmm_x86_logic.h"
 
 void svm_vmrun(paddr_t, uint64_t *, void *);
 
@@ -574,6 +575,7 @@ struct svm_cpudata {
 	bool evt_pending;
 
 	/* Guest state. */
+	uint64_t gtsc_aux;
 	uint64_t gxcr0;
 	uint64_t gprs[NVMM_X64_NGPR];
 	uint64_t drs[NVMM_X64_NDR];
@@ -820,20 +822,29 @@ svm_vcpu_event_commit(struct nvmm_cpu *vcpu)
 }
 
 static inline void
-svm_inkernel_advance(struct vmcb *vmcb)
+svm_inkernel_advance_len(struct vmcb *vmcb, uint8_t len)
 {
-	/*
-	 * Maybe we should also apply single-stepping and debug exceptions.
-	 * Matters for guest-ring3, because it can execute 'cpuid' under a
-	 * debugger.
-	 */
-	vmcb->state.rip = vmcb->ctrl.nrip;
+	if (len != 0) {
+		vmcb->state.rip += len;
+	} else if (vmcb->ctrl.nrip != 0) {
+		vmcb->state.rip = vmcb->ctrl.nrip;
+	} else if (vmcb->ctrl.inst_len != 0) {
+		vmcb->state.rip += vmcb->ctrl.inst_len;
+	} else {
+		vmcb->state.rip += 2;
+	}
 	vmcb->state.rflags &= ~PSL_RF;
 	vmcb->ctrl.intr &= ~VMCB_CTRL_INTR_SHADOW;
 }
 
+static inline void
+svm_inkernel_advance(struct vmcb *vmcb)
+{
+	svm_inkernel_advance_len(vmcb, 0);
+}
+
 #define SVM_CPUID_MAX_BASIC		0xD
-#define SVM_CPUID_MAX_HYPERVISOR	0x40000000
+#define SVM_CPUID_MAX_HYPERVISOR	0x40000001
 #define SVM_CPUID_MAX_EXTENDED		0x8000001F
 static uint32_t svm_cpuid_max_basic __read_mostly;
 static uint32_t svm_cpuid_max_extended __read_mostly;
@@ -957,12 +968,16 @@ svm_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 	case 0x40000000: /* Hypervisor Information */
 		cpudata->vmcb->state.rax = SVM_CPUID_MAX_HYPERVISOR;
+		cpudata->gprs[NVMM_X64_GPR_RBX] = KVM_SIGNATURE_EBX;
+		cpudata->gprs[NVMM_X64_GPR_RCX] = KVM_SIGNATURE_ECX;
+		cpudata->gprs[NVMM_X64_GPR_RDX] = KVM_SIGNATURE_EDX;
+		break;
+
+	case 0x40000001: /* KVM Features */
+		cpudata->vmcb->state.rax = 0x1 | (1 << 3) | (1 << 24);
 		cpudata->gprs[NVMM_X64_GPR_RBX] = 0;
 		cpudata->gprs[NVMM_X64_GPR_RCX] = 0;
 		cpudata->gprs[NVMM_X64_GPR_RDX] = 0;
-		memcpy(&cpudata->gprs[NVMM_X64_GPR_RBX], "___ ", 4);
-		memcpy(&cpudata->gprs[NVMM_X64_GPR_RCX], "NVMM", 4);
-		memcpy(&cpudata->gprs[NVMM_X64_GPR_RDX], " ___", 4);
 		break;
 
 	case 0x80000000:
@@ -1028,6 +1043,8 @@ svm_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		cpudata->gprs[NVMM_X64_GPR_RDX] = 0;
 		break;
 	case 0x8000001D: /* Cache Topology Information */
+		if ((cpudata->vmcb->state.rax & 0x1FU) == 0)
+			break;
 		nvcpus = os_atomic_load_uint(&mach->ncpus);
 		clevel = __SHIFTOUT(cpudata->vmcb->state.rax,
 		    CPUID_8_1D_EAX_CacheLevel);
@@ -1070,6 +1087,37 @@ svm_exit_insn(struct vmcb *vmcb, struct nvmm_vcpu_exit *exit, uint64_t reason)
 {
 	exit->u.insn.npc = vmcb->ctrl.nrip;
 	exit->reason = reason;
+}
+
+#ifndef MSR_TSC_AUX
+#define MSR_TSC_AUX	0xC0000103
+#endif
+
+static void
+svm_exit_rdtscp(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
+    struct nvmm_vcpu_exit *exit)
+{
+	struct svm_cpudata *cpudata = vcpu->cpudata;
+	struct vmcb *vmcb = cpudata->vmcb;
+	uint64_t tsc;
+
+	if (!nvmm_rdtscp_allowed((vmcb->state.cr4 & CR4_TSD) != 0,
+	    vmcb->state.cpl)) {
+		svm_inject_gp(vcpu);
+		exit->reason = NVMM_VCPU_EXIT_NONE;
+		return;
+	}
+
+	/* RDTSCP waits for prior instructions to complete before reading TSC. */
+	__asm __volatile("lfence" ::: "memory");
+	tsc = rdtsc() + vmcb->ctrl.tsc_offset;
+
+	vmcb->state.rax = tsc & 0xFFFFFFFFULL;
+	cpudata->gprs[NVMM_X64_GPR_RDX] = tsc >> 32;
+	cpudata->gprs[NVMM_X64_GPR_RCX] = cpudata->gtsc_aux & 0xFFFFFFFFULL;
+
+	svm_inkernel_advance_len(vmcb, 3);
+	exit->reason = NVMM_VCPU_EXIT_NONE;
 }
 
 #define SVM_EXIT_CRDR_GPR	__BITS(3,0)
@@ -1171,7 +1219,7 @@ svm_exit_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		svm_inkernel_handle_cpuid(mach, vcpu, eax, ecx);
 	}
 
-	if (__predict_false(cpuid != NULL)) {
+	if (__predict_false(cpuid != NULL) && nvmm_cpuid_apply_mask(eax, ecx)) {
 		/* del */
 		cpudata->vmcb->state.rax &= ~cpuid->u.mask.del.eax;
 		cpudata->gprs[NVMM_X64_GPR_RBX] &= ~cpuid->u.mask.del.ebx;
@@ -1291,6 +1339,12 @@ svm_inkernel_handle_msr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			cpudata->gprs[NVMM_X64_GPR_RDX] = (val >> 32);
 			goto handled;
 		}
+		if (exit->u.rdmsr.msr == MSR_TSC_AUX) {
+			val = cpudata->gtsc_aux;
+			vmcb->state.rax = (val & 0xFFFFFFFFULL);
+			cpudata->gprs[NVMM_X64_GPR_RDX] = (val >> 32);
+			goto handled;
+		}
 		for (i = 0; i < __arraycount(msr_ignore_list); i++) {
 			if (msr_ignore_list[i] != exit->u.rdmsr.msr)
 				continue;
@@ -1316,6 +1370,12 @@ svm_inkernel_handle_msr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		if (exit->u.wrmsr.msr == MSR_TSC) {
 			cpudata->gtsc_offset = exit->u.wrmsr.val - rdtsc();
 			cpudata->gtsc_want_update = true;
+			goto handled;
+		}
+		if (exit->u.wrmsr.msr == MSR_TSC_AUX) {
+			if ((exit->u.wrmsr.val >> 32) != 0)
+				goto error;
+			cpudata->gtsc_aux = exit->u.wrmsr.val;
 			goto handled;
 		}
 		for (i = 0; i < __arraycount(msr_ignore_list); i++) {
@@ -1344,7 +1404,13 @@ svm_exit_rdmsr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 	exit->reason = NVMM_VCPU_EXIT_RDMSR;
 	exit->u.rdmsr.msr = (cpudata->gprs[NVMM_X64_GPR_RCX] & 0xFFFFFFFF);
-	exit->u.rdmsr.npc = cpudata->vmcb->ctrl.nrip;
+	if (cpudata->vmcb->ctrl.nrip != 0) {
+		exit->u.rdmsr.npc = cpudata->vmcb->ctrl.nrip;
+	} else if (cpudata->vmcb->ctrl.inst_len != 0) {
+		exit->u.rdmsr.npc = cpudata->vmcb->state.rip + cpudata->vmcb->ctrl.inst_len;
+	} else {
+		exit->u.rdmsr.npc = cpudata->vmcb->state.rip + 2;
+	}
 
 	if (svm_inkernel_handle_msr(mach, vcpu, exit)) {
 		exit->reason = NVMM_VCPU_EXIT_NONE;
@@ -1367,7 +1433,13 @@ svm_exit_wrmsr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	exit->reason = NVMM_VCPU_EXIT_WRMSR;
 	exit->u.wrmsr.msr = (cpudata->gprs[NVMM_X64_GPR_RCX] & 0xFFFFFFFF);
 	exit->u.wrmsr.val = (rdx << 32) | (rax & 0xFFFFFFFF);
-	exit->u.wrmsr.npc = cpudata->vmcb->ctrl.nrip;
+	if (cpudata->vmcb->ctrl.nrip != 0) {
+		exit->u.wrmsr.npc = cpudata->vmcb->ctrl.nrip;
+	} else if (cpudata->vmcb->ctrl.inst_len != 0) {
+		exit->u.wrmsr.npc = cpudata->vmcb->state.rip + cpudata->vmcb->ctrl.inst_len;
+	} else {
+		exit->u.wrmsr.npc = cpudata->vmcb->state.rip + 2;
+	}
 
 	if (svm_inkernel_handle_msr(mach, vcpu, exit)) {
 		exit->reason = NVMM_VCPU_EXIT_NONE;
@@ -1413,9 +1485,16 @@ svm_exit_npf(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	else
 		exit->u.mem.prot = PROT_READ;
 	exit->u.mem.gpa = gpa;
-	exit->u.mem.inst_len = cpudata->vmcb->ctrl.inst_len;
-	memcpy(exit->u.mem.inst_bytes, cpudata->vmcb->ctrl.inst_bytes,
-	    sizeof(exit->u.mem.inst_bytes));
+	if (svm_decode_assist) {
+		exit->u.mem.inst_len = cpudata->vmcb->ctrl.inst_len;
+		if (exit->u.mem.inst_len > 0) {
+			memcpy(exit->u.mem.inst_bytes, cpudata->vmcb->ctrl.inst_bytes,
+			    sizeof(exit->u.mem.inst_bytes));
+		}
+	} else {
+		exit->u.mem.inst_len = 0;
+		memset(exit->u.mem.inst_bytes, 0, sizeof(exit->u.mem.inst_bytes));
+	}
 
 	svm_vcpu_state_provide(vcpu,
 	    NVMM_X64_STATE_GPRS | NVMM_X64_STATE_SEGS |
@@ -1637,6 +1716,7 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	uint64_t machgen;
 	void *hgdt;
 	int hcpu;
+	int error = 0;
 
 	svm_vcpu_state_commit(vcpu);
 	comm->state_cached = 0;
@@ -1656,6 +1736,7 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	if (vcpu->hcpu_last != hcpu) {
 		svm_vmcb_cache_flush_all(vmcb);
 		cpudata->gtsc_want_update = true;
+		__atomic_store_n(&vcpu->hcpu_last, hcpu, __ATOMIC_SEQ_CST);
 	}
 
 	svm_tprtrap_arm(cpudata);
@@ -1675,6 +1756,9 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			svm_vmcb_cache_flush(vmcb, VMCB_CTRL_VMCB_CLEAN_I);
 		}
 
+		vmcb->ctrl.inst_len = 0;
+		memset(vmcb->ctrl.inst_bytes, 0, sizeof(vmcb->ctrl.inst_bytes));
+
 		svm_clgi();
 		os_vmspace_guest_enter(mach->vm, hcpu);
 		svm_vcpu_guest_fpu_enter(vcpu);
@@ -1690,7 +1774,6 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		if (vmcb->ctrl.exitcode != VMCB_EXITCODE_INVALID) {
 			cpudata->gtlb_want_flush = false;
 			cpudata->gtsc_want_update = false;
-			vcpu->hcpu_last = hcpu;
 		}
 		svm_exit_evt(cpudata, vmcb);
 
@@ -1718,6 +1801,9 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		case VMCB_EXITCODE_CPUID:
 			svm_exit_cpuid(mach, vcpu, exit);
 			break;
+		case VMCB_EXITCODE_RDTSCP:
+			svm_exit_rdtscp(mach, vcpu, exit);
+			break;
 		case VMCB_EXITCODE_HLT:
 			svm_exit_hlt(mach, vcpu, exit);
 			break;
@@ -1727,6 +1813,12 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		case VMCB_EXITCODE_MSR:
 			svm_exit_msr(mach, vcpu, exit);
 			break;
+		case VMCB_EXITCODE_VMMCALL:
+			cpudata->vmcb->state.rax = nvmm_x86_handle_hypercall(
+			    cpudata->vmcb->state.rax);
+			svm_inkernel_advance_len(vmcb, 3);
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			break;
 		case VMCB_EXITCODE_SHUTDOWN:
 			exit->reason = NVMM_VCPU_EXIT_SHUTDOWN;
 			break;
@@ -1734,13 +1826,11 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		case VMCB_EXITCODE_RSM:
 		case VMCB_EXITCODE_INVLPGA:
 		case VMCB_EXITCODE_VMRUN:
-		case VMCB_EXITCODE_VMMCALL:
 		case VMCB_EXITCODE_VMLOAD:
 		case VMCB_EXITCODE_VMSAVE:
 		case VMCB_EXITCODE_STGI:
 		case VMCB_EXITCODE_CLGI:
 		case VMCB_EXITCODE_SKINIT:
-		case VMCB_EXITCODE_RDTSCP:
 		case VMCB_EXITCODE_RDPRU:
 		case VMCB_EXITCODE_INVLPGB:
 		case VMCB_EXITCODE_MCOMMIT:
@@ -1769,6 +1859,9 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 		/* If no reason to return to userland, keep rolling. */
 		if (os_return_needed()) {
+			if (exit->reason == NVMM_VCPU_EXIT_NONE) {
+				error = EINTR;
+			}
 			break;
 		}
 		if (exit->reason != NVMM_VCPU_EXIT_NONE) {
@@ -1789,7 +1882,7 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	exit->exitstate.nmi_window_exiting = cpudata->nmi_window_exit;
 	exit->exitstate.evt_pending = cpudata->evt_pending;
 
-	return 0;
+	return error;
 }
 
 /* -------------------------------------------------------------------------- */
