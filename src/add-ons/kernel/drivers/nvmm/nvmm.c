@@ -243,6 +243,13 @@ nvmm_machine_create(struct nvmm_owner *owner,
 		goto fail_comm;
 	}
 
+	/* Allocate IRQ chips */
+	mach->vioapic = nvmm_vioapic_create(mach);
+	if (mach->vioapic == NULL) {
+		error = ENOMEM;
+		goto fail_vioapic;
+	}
+
 	error = (*nvmm_impl->machine_create)(mach);
 	if (error != 0)
 		goto fail_impl;
@@ -253,6 +260,9 @@ nvmm_machine_create(struct nvmm_owner *owner,
 	return 0;
 
 fail_impl:
+	nvmm_vioapic_destroy(mach->vioapic);
+	mach->vioapic = NULL;
+fail_vioapic:
 	os_vmobj_rel(mach->commvmobj);
 	mach->commvmobj = NULL;
 fail_comm:
@@ -282,6 +292,12 @@ nvmm_do_machine_destroy(struct nvmm_machine *mach)
 		nvmm_vcpu_free(mach, vcpu);
 		nvmm_vcpu_put(vcpu);
 		os_atomic_dec_uint(&mach->ncpus);
+	}
+
+	/* Free remaining IRQ chips */
+	if (mach->vioapic != NULL) {
+		nvmm_vioapic_destroy(mach->vioapic);
+		mach->vioapic = NULL;
 	}
 
 	/* Destroy the machine vmspace before freeing machdata so any page-daemon
@@ -1127,6 +1143,38 @@ nvmm_lapic_ctrl(struct nvmm_owner *owner, struct nvmm_ioc_lapic_ctrl *args)
 }
 
 static int
+nvmm_ioapic_ctrl(struct nvmm_owner *owner, struct nvmm_ioc_ioapic_ctrl *args)
+{
+	struct nvmm_machine *mach;
+	int error;
+
+	error = nvmm_machine_get(owner, args->machid, &mach, false);
+	if (error)
+		return error;
+
+	error = nvmm_vioapic_ioctl(mach, NVMM_IOC_IOAPIC_CTRL, args);
+
+	nvmm_machine_put(mach);
+	return error;
+}
+
+static int
+nvmm_ioapic_set_irq(struct nvmm_owner *owner, struct nvmm_ioc_irq_line *args)
+{
+	struct nvmm_machine *mach;
+	int error;
+
+	error = nvmm_machine_get(owner, args->machid, &mach, false);
+	if (error)
+		return error;
+
+	error = nvmm_vioapic_set_irq(mach, args->irq, args->level != 0);
+
+	nvmm_machine_put(mach);
+	return error;
+}
+
+static int
 nvmm_vlapic_msi_ioctl(struct nvmm_owner *owner,
     struct nvmm_ioc_vlapic_msi *args)
 {
@@ -1185,6 +1233,10 @@ nvmm_ioctl(struct nvmm_owner *owner, unsigned long cmd, void *data)
 		return nvmm_ctl(owner, data);
 	case NVMM_IOC_LAPIC_CTRL:
 		return nvmm_lapic_ctrl(owner, data);
+	case NVMM_IOC_IOAPIC_CTRL:
+		return nvmm_ioapic_ctrl(owner, data);
+	case NVMM_IOC_IOAPIC_SET_IRQ:
+		return nvmm_ioapic_set_irq(owner, data);
 	case NVMM_IOC_VLAPIC_MSI:
 		return nvmm_vlapic_msi_ioctl(owner, data);
 	default:

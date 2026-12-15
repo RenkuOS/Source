@@ -36,6 +36,7 @@
 #include "nvmm_os.h"
 
 struct nvmm_vlapic;
+struct nvmm_vioapic;
 
 #define NVMM_MAX_MACHINES	128
 #define NVMM_MAX_VCPUS		128
@@ -110,6 +111,7 @@ struct nvmm_machine {
 	/* Implementation-specific */
 	void *machdata;
 	os_spinlock_t irq_lock;
+	struct nvmm_vioapic *vioapic;
 };
 
 struct nvmm_impl {

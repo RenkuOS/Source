@@ -393,14 +393,22 @@ nvmm_vlapic_handle_mmio(struct nvmm_cpu *vcpu, gpaddr_t gpa, bool is_write,
 
 	case VLAPIC_EOI:
 	{
+		bool have_eoi = false;
+		uint8_t eoi_vec = 0;
+
 		os_spinlock_lock(&vlapic->lock, st);
 		uint8_t vec = nvmm_vlapic_find_highest_vector(vlapic->isr, false);
 		if (vec != 0 || (vlapic->isr[0] & 1U) != 0) {
 			unsigned int i = vec / 32U, j = vec % 32U;
 			vlapic->isr[i] &= ~(1U << j);
 			*(uint32_t *)&vlapic->regs[VLAPIC_ISR_BASE + (i * 16U)] &= ~(1U << j);
+			eoi_vec = vec;
+			have_eoi = true;
 		}
 		os_spinlock_unlock(&vlapic->lock, st);
+
+		if (have_eoi)
+			nvmm_vioapic_eoi(vcpu->mach, vcpu, eoi_vec);
 		break;
 	}
 	case VLAPIC_ICRL:

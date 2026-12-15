@@ -48,6 +48,44 @@ struct nvmm_vlapic {
 	struct nvmm_cpu *vcpu;
 };
 
+/* -------------------------------------------------------------------------- */
+
+/*
+ * Virtual IOAPIC
+ */
+
+#define VIOAPIC_BASE			0xFEC00000
+#define VIOAPIC_SIZE			0x44
+
+#define VIOAPIC_IOREGSEL		0x00
+#define VIOAPIC_IOWIN			0x10
+#define VIOAPIC_EOIR			0x40
+
+#define VIOAPIC_REG_ID			0x00
+#define VIOAPIC_REG_VER			0x01
+#define VIOAPIC_REG_ARB			0x02
+#define VIOAPIC_REG_RTE_BASE		0x10
+
+#define VIOAPIC_RTE_CNT			24
+#define VIOAPIC_RTE_VECTOR		NVMM_VIOAPIC_RTE_VECTOR_MASK
+#define VIOAPIC_RTE_DELMODE		NVMM_VIOAPIC_RTE_DELMODE_MASK
+#define VIOAPIC_RTE_DESTMODE		NVMM_VIOAPIC_RTE_DESTMODE
+#define VIOAPIC_RTE_DELIVS		NVMM_VIOAPIC_RTE_DELIVS
+#define VIOAPIC_RTE_POLARITY		NVMM_VIOAPIC_RTE_POLARITY
+#define VIOAPIC_RTE_REMOTE_IRR		NVMM_VIOAPIC_RTE_REMOTE_IRR
+#define VIOAPIC_RTE_TRIGMODE		NVMM_VIOAPIC_RTE_TRIGMODE
+#define VIOAPIC_RTE_MASK		NVMM_VIOAPIC_RTE_MASK
+#define VIOAPIC_RTE_DEST		__BITS(63, 56)
+
+struct nvmm_vioapic {
+	bool present;
+	os_spinlock_t lock;
+	uint32_t ioregsel;
+	uint32_t id;
+	uint32_t irr;			/* current input pin level bitmap */
+	uint64_t rtes[VIOAPIC_RTE_CNT];
+};
+
 /* vLAPIC */
 int nvmm_vlapic_create(struct nvmm_machine *, struct nvmm_cpu *);
 void nvmm_vlapic_destroy(struct nvmm_machine *, struct nvmm_cpu *);
@@ -59,5 +97,14 @@ bool nvmm_vlapic_has_pending_irr(const struct nvmm_vlapic *);
 bool nvmm_vlapic_sync_interrupts(struct nvmm_cpu *, uint8_t *, bool *);
 int nvmm_vlapic_msi_inject(struct nvmm_machine *, uint64_t, uint32_t);
 int nvmm_vlapic_handle_mmio(struct nvmm_cpu *, gpaddr_t, bool, void *, size_t);
+
+/* vIOAPIC */
+struct nvmm_vioapic *nvmm_vioapic_create(struct nvmm_machine *);
+void nvmm_vioapic_destroy(struct nvmm_vioapic *);
+int nvmm_vioapic_ioctl(struct nvmm_machine *, unsigned long, void *);
+int nvmm_vioapic_set_irq(struct nvmm_machine *, int, bool);
+void nvmm_vioapic_eoi(struct nvmm_machine *, struct nvmm_cpu *, uint8_t);
+int nvmm_vioapic_handle_mmio(struct nvmm_machine *, gpaddr_t, bool, void *,
+    size_t);
 
 #endif /* _NVMM_IRQCHIP_H_ */

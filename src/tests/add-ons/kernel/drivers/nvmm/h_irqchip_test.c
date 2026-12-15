@@ -31,6 +31,71 @@ read_reg32(const uint8_t *regs, uint32_t off)
 
 
 static void
+test_vioapic_logic(void)
+{
+	/* Destination matching: physical, logical flat, broadcast */
+	assert(nvmm_vioapic_dest_matches(0, 0, 0));
+	assert(!nvmm_vioapic_dest_matches(1, 0, 0));
+	assert(nvmm_vioapic_dest_matches(3, 0, 3));
+	assert(nvmm_vioapic_dest_matches(0x05, 1, 0));
+	assert(!nvmm_vioapic_dest_matches(0x05, 1, 1));
+	assert(nvmm_vioapic_dest_matches(0x05, 1, 2));
+	assert(!nvmm_vioapic_dest_matches(0x01, 1, 8));
+	assert(nvmm_vioapic_dest_matches(0xFF, 1, 0));
+	assert(nvmm_vioapic_dest_matches(0xFF, 1, 15));
+
+	/* RTE lower-32 write preserves upper 32 bits and Remote-IRR */
+	uint64_t rte = ((uint64_t)0x02 << 56) | NVMM_VIOAPIC_RTE_REMOTE_IRR
+	    | NVMM_VIOAPIC_RTE_TRIGMODE | NVMM_VIOAPIC_RTE_MASK | 0x30U;
+	bool inject = false;
+	rte = nvmm_vioapic_rte_write_lo(rte,
+	    (uint32_t)(NVMM_VIOAPIC_RTE_TRIGMODE | 0x31U), true, &inject);
+	/* Remote-IRR was already set, so must remain set and NOT double-inject */
+	assert((rte >> 56) == 0x02);
+	assert((rte & NVMM_VIOAPIC_RTE_REMOTE_IRR) != 0);
+	assert((rte & 0xFFU) == 0x31U);
+	assert(!inject);
+
+	/* Unmasking level-triggered RTE with pin asserted & Remote-IRR clear injects */
+	rte = ((uint64_t)0x01 << 56) | NVMM_VIOAPIC_RTE_TRIGMODE
+	    | NVMM_VIOAPIC_RTE_MASK | 0x40U;
+	rte = nvmm_vioapic_rte_write_lo(rte,
+	    (uint32_t)(NVMM_VIOAPIC_RTE_TRIGMODE | 0x40U), true, &inject);
+	assert(inject);
+	assert((rte & NVMM_VIOAPIC_RTE_REMOTE_IRR) != 0);
+
+	/* Edge-triggered: only 0 -> 1 rising edge triggers */
+	uint32_t irr = 0;
+	rte = 0x22U; /* unmasked, edge, vector 0x22 */
+	assert(nvmm_vioapic_set_irq_eval(&rte, &irr, 2, true));
+	assert((irr & (1U << 2)) != 0);
+	assert(!nvmm_vioapic_set_irq_eval(&rte, &irr, 2, true)); /* already high */
+	assert(!nvmm_vioapic_set_irq_eval(&rte, &irr, 2, false));
+	assert((irr & (1U << 2)) == 0);
+	assert(nvmm_vioapic_set_irq_eval(&rte, &irr, 2, true)); /* rising again */
+
+	/* Invalid vector < 16 must not inject */
+	rte = 0x05U;
+	irr = 0;
+	assert(!nvmm_vioapic_set_irq_eval(&rte, &irr, 1, true));
+
+	/* Level-triggered + EOI re-injection */
+	irr = 0;
+	rte = NVMM_VIOAPIC_RTE_TRIGMODE | 0x50U;
+	assert(nvmm_vioapic_set_irq_eval(&rte, &irr, 5, true));
+	assert((rte & NVMM_VIOAPIC_RTE_REMOTE_IRR) != 0);
+	assert(!nvmm_vioapic_set_irq_eval(&rte, &irr, 5, true));
+	/* EOI while pin still high -> clears and immediately re-triggers */
+	assert(nvmm_vioapic_eoi_eval(&rte, irr, 5, 0x50U));
+	assert((rte & NVMM_VIOAPIC_RTE_REMOTE_IRR) != 0);
+	/* Deassert pin, then EOI -> clears Remote-IRR and does not re-trigger */
+	assert(!nvmm_vioapic_set_irq_eval(&rte, &irr, 5, false));
+	assert(!nvmm_vioapic_eoi_eval(&rte, irr, 5, 0x50U));
+	assert((rte & NVMM_VIOAPIC_RTE_REMOTE_IRR) == 0);
+}
+
+
+static void
 test_vlapic_logic(void)
 {
 	/* TDCR divisor decoding */
@@ -265,6 +330,7 @@ test_vlapic_ppr_masked_irr_no_livelock(void)
 int
 main(void)
 {
+	test_vioapic_logic();
 	test_vlapic_logic();
 	test_vmx_irq_state_logic();
 	test_vlapic_reset_and_msi_logic();
