@@ -131,6 +131,71 @@ test_vlapic_logic(void)
 
 
 static void
+test_vpit_logic(void)
+{
+	/* Overflow-safe tick conversion across >5 hours and >1 year */
+	assert(nvmm_vpit_elapsed_ticks(0) == 0);
+	assert(nvmm_vpit_elapsed_ticks(1000000000ULL) == NVMM_VPIT_FREQ_HZ);
+	/* 5 hours = 18000s (previously overflowed uint64_t at ~4.28h) */
+	uint64_t five_hours_ns = 18000ULL * 1000000000ULL;
+	assert(nvmm_vpit_elapsed_ticks(five_hours_ns)
+	    == 18000ULL * NVMM_VPIT_FREQ_HZ);
+	/* 1 year = 31536000s */
+	uint64_t one_year_ns = 31536000ULL * 1000000000ULL;
+	assert(nvmm_vpit_elapsed_ticks(one_year_ns)
+	    == 31536000ULL * NVMM_VPIT_FREQ_HZ);
+
+	/* Clean-room 8254 PIT state machine + port 0x61 channel 2 calibration */
+	assert(nvmm_pit_owns_port(0x40) && nvmm_pit_owns_port(0x43) &&
+	    nvmm_pit_owns_port(0x61));
+	assert(!nvmm_pit_owns_port(0x20) && !nvmm_pit_owns_port(0x3F8));
+
+	struct nvmm_pit_core pit;
+	nvmm_pit_core_init(&pit);
+
+	/* Program channel 0: LSB/MSB, mode 2, reload 11932 (~10 ms) */
+	bool arm = false, periodic = false;
+	uint64_t period_ns = 0;
+	nvmm_pit_core_write(&pit, 0x43, 0x34, 1000000ULL, &arm, &periodic, &period_ns);
+	assert(!arm);
+	nvmm_pit_core_write(&pit, 0x40, 11932 & 0xFF, 1000000ULL, &arm, &periodic, &period_ns);
+	assert(!arm);
+	nvmm_pit_core_write(&pit, 0x40, (11932 >> 8) & 0xFF, 1000000ULL,
+	    &arm, &periodic, &period_ns);
+	assert(arm && periodic);
+	assert(period_ns >= 9900000ULL && period_ns <= 10100000ULL);
+
+	/* Latch and read channel 0 halfway through (~5 ms later) */
+	nvmm_pit_core_write(&pit, 0x43, 0x00, 6000000ULL, &arm, &periodic, &period_ns);
+	uint8_t lo = nvmm_pit_core_read(&pit, 0x40, 6000000ULL);
+	uint8_t hi = nvmm_pit_core_read(&pit, 0x40, 6000000ULL);
+	uint16_t latched = (uint16_t)(lo | ((uint16_t)hi << 8));
+	assert(latched > 5800 && latched < 6100);
+
+	/* Program channel 1 with known value, then write port 0x61:
+	 * channel 1 MUST NOT be corrupted by port 0x61 writes! */
+	nvmm_pit_core_write(&pit, 0x43, 0x70, 1000000ULL, &arm, &periodic, &period_ns);
+	nvmm_pit_core_write(&pit, 0x41, 0x34, 1000000ULL, &arm, &periodic, &period_ns);
+	nvmm_pit_core_write(&pit, 0x41, 0x12, 1000000ULL, &arm, &periodic, &period_ns);
+
+	/* Port 0x61: enable channel 2 gate (bit 0) and program ch2 mode 0 = 1193 (~1 ms) */
+	nvmm_pit_core_write(&pit, 0x61, 0x01, 1000000ULL, &arm, &periodic, &period_ns);
+	assert(!arm);
+	assert(pit.ch[1].reload == 0x1234); /* channel 1 untouched! */
+
+	nvmm_pit_core_write(&pit, 0x43, 0xB0, 1000000ULL, &arm, &periodic, &period_ns);
+	nvmm_pit_core_write(&pit, 0x42, 1193 & 0xFF, 1000000ULL, &arm, &periodic, &period_ns);
+	nvmm_pit_core_write(&pit, 0x42, (1193 >> 8) & 0xFF, 1000000ULL,
+	    &arm, &periodic, &period_ns);
+	/* Before 1 ms elapses, port 0x61 bit 5 (ch2 OUT) is 0 */
+	assert((nvmm_pit_core_read(&pit, 0x61, 1500000ULL) & 0x20U) == 0);
+	/* After 1.5 ms elapses, port 0x61 bit 5 (ch2 OUT) is 1 */
+	assert((nvmm_pit_core_read(&pit, 0x61, 2500000ULL) & 0x20U) != 0);
+}
+
+
+
+static void
 test_vpic_logic(void)
 {
 	assert(nvmm_pic_owns_port(0x20) && nvmm_pic_owns_port(0xA1) &&
@@ -409,6 +474,7 @@ main(void)
 {
 	test_vioapic_logic();
 	test_vlapic_logic();
+	test_vpit_logic();
 	test_vpic_logic();
 	test_vmx_irq_state_logic();
 	test_vlapic_reset_and_msi_logic();

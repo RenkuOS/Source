@@ -413,6 +413,291 @@ nvmm_vlapic_rebased_load_time(uint64_t elapsed_us, uint32_t old_div,
 }
 
 /* =========================================================================
+ * Clean-room Intel 8254 vPIT pure logic
+ * ========================================================================= */
+
+#define NVMM_VPIT_FREQ_HZ	1193182ULL
+#define NVMM_VPIT_NS_PER_SEC	1000000000ULL
+
+struct nvmm_pit_channel {
+	uint32_t reload;
+	uint64_t start_ns;
+	uint16_t latched_count;
+	uint8_t mode;
+	uint8_t rw_mode;
+	uint8_t read_phase;
+	uint8_t write_phase;
+	uint8_t write_lsb;
+	uint8_t latched_status;
+	bool count_latched;
+	bool status_latched;
+	bool gate;
+	bool bcd;
+	bool loaded;
+};
+
+struct nvmm_pit_core {
+	struct nvmm_pit_channel ch[3];
+	uint8_t speaker_ctrl;
+};
+
+static inline uint64_t
+nvmm_vpit_elapsed_ticks(uint64_t elapsed_ns)
+{
+	uint64_t secs = elapsed_ns / NVMM_VPIT_NS_PER_SEC;
+	uint64_t rem_ns = elapsed_ns % NVMM_VPIT_NS_PER_SEC;
+	return secs * NVMM_VPIT_FREQ_HZ +
+	    (rem_ns * NVMM_VPIT_FREQ_HZ) / NVMM_VPIT_NS_PER_SEC;
+}
+
+static inline bool
+nvmm_pit_owns_port(uint16_t port)
+{
+	return (port >= 0x40U && port <= 0x43U) || (port == 0x61U);
+}
+
+static inline void
+nvmm_pit_core_init(struct nvmm_pit_core *pit)
+{
+	memset(pit, 0, sizeof(*pit));
+	for (int i = 0; i < 3; i++) {
+		pit->ch[i].reload = 65536U;
+		pit->ch[i].mode = 3U;
+		pit->ch[i].rw_mode = 3U;
+		pit->ch[i].gate = (i != 2);
+	}
+	pit->speaker_ctrl = 0;
+}
+
+static inline uint16_t
+nvmm_pit_channel_count(const struct nvmm_pit_channel *c, uint64_t now_ns)
+{
+	uint32_t period = (c->reload == 0U) ? 65536U : c->reload;
+	if (!c->loaded || !c->gate)
+		return (uint16_t)(period & 0xFFFFU);
+
+	uint64_t elapsed_ns = (now_ns > c->start_ns) ? (now_ns - c->start_ns) : 0;
+	uint64_t ticks = nvmm_vpit_elapsed_ticks(elapsed_ns);
+
+	switch (c->mode) {
+	case 2:
+	case 3: {
+		uint32_t rem = period - (uint32_t)(ticks % period);
+		return (uint16_t)(rem & 0xFFFFU);
+	}
+	default:
+		/* Modes 0, 1, 4, 5: free-running 16-bit down-counter */
+		return (uint16_t)((period - (ticks & 0xFFFFULL)) & 0xFFFFULL);
+	}
+}
+
+static inline bool
+nvmm_pit_channel_out(const struct nvmm_pit_channel *c, uint64_t now_ns)
+{
+	uint32_t period = (c->reload == 0U) ? 65536U : c->reload;
+	if (!c->loaded)
+		return (c->mode != 0U);
+
+	uint64_t elapsed_ns = (now_ns > c->start_ns) ? (now_ns - c->start_ns) : 0;
+	uint64_t ticks = nvmm_vpit_elapsed_ticks(elapsed_ns);
+
+	switch (c->mode) {
+	case 0:
+		return c->gate && (ticks >= period);
+	case 1:
+		return ticks >= period;
+	case 2:
+		return (ticks % period) != (period - 1U);
+	case 3:
+		return (ticks % period) < ((period + 1U) / 2U);
+	default:
+		return ticks != period;
+	}
+}
+
+static inline void
+nvmm_pit_latch_count(struct nvmm_pit_channel *c, uint64_t now_ns)
+{
+	if (!c->count_latched) {
+		c->latched_count = nvmm_pit_channel_count(c, now_ns);
+		c->count_latched = true;
+		c->read_phase = 0;
+	}
+}
+
+static inline void
+nvmm_pit_latch_status(struct nvmm_pit_channel *c, uint64_t now_ns)
+{
+	if (!c->status_latched) {
+		uint8_t status = (uint8_t)((c->rw_mode & 0x3U) << 4) |
+		    (uint8_t)((c->mode & 0x7U) << 1) |
+		    (c->bcd ? 0x01U : 0x00U);
+		if (nvmm_pit_channel_out(c, now_ns))
+			status |= 0x80U;
+		if (!c->loaded)
+			status |= 0x40U;
+		c->latched_status = status;
+		c->status_latched = true;
+	}
+}
+
+static inline void
+nvmm_pit_core_write(struct nvmm_pit_core *pit, uint16_t port, uint8_t val,
+    uint64_t now_ns, bool *arm_timer, bool *periodic, uint64_t *period_ns)
+{
+	if (arm_timer != NULL)
+		*arm_timer = false;
+	if (periodic != NULL)
+		*periodic = false;
+	if (period_ns != NULL)
+		*period_ns = 0;
+
+	if (port == 0x61U) {
+		bool old_gate = (pit->speaker_ctrl & 0x01U) != 0;
+		pit->speaker_ctrl = val & 0x0FU;
+		bool new_gate = (pit->speaker_ctrl & 0x01U) != 0;
+		pit->ch[2].gate = new_gate;
+		if (!old_gate && new_gate)
+			pit->ch[2].start_ns = now_ns;
+		return;
+	}
+
+	if (port == 0x43U) {
+		uint8_t sc = (val >> 6) & 0x3U;
+		if (sc == 3U) {
+			/* Intel 8254 Read-Back Command */
+			bool latch_count = (val & 0x20U) == 0;
+			bool latch_status = (val & 0x10U) == 0;
+			for (int i = 0; i < 3; i++) {
+				if ((val & (1U << (i + 1))) == 0)
+					continue;
+				if (latch_count)
+					nvmm_pit_latch_count(&pit->ch[i], now_ns);
+				if (latch_status)
+					nvmm_pit_latch_status(&pit->ch[i], now_ns);
+			}
+			return;
+		}
+
+		struct nvmm_pit_channel *c = &pit->ch[sc];
+		uint8_t rw = (val >> 4) & 0x3U;
+		if (rw == 0U) {
+			nvmm_pit_latch_count(c, now_ns);
+			return;
+		}
+
+		uint8_t mode = (val >> 1) & 0x7U;
+		if (mode >= 6U)
+			mode -= 4U;
+		c->rw_mode = rw;
+		c->mode = mode;
+		c->bcd = (val & 0x01U) != 0;
+		c->read_phase = 0;
+		c->write_phase = 0;
+		c->count_latched = false;
+		c->status_latched = false;
+		c->loaded = false;
+		return;
+	}
+
+	if (port < 0x40U || port > 0x42U)
+		return;
+
+	uint8_t ch_idx = (uint8_t)(port - 0x40U);
+	struct nvmm_pit_channel *c = &pit->ch[ch_idx];
+	uint32_t reload = 0;
+	bool complete = false;
+
+	switch (c->rw_mode) {
+	case 1:
+		reload = val;
+		complete = true;
+		break;
+	case 2:
+		reload = (uint32_t)val << 8;
+		complete = true;
+		break;
+	case 3:
+		if (c->write_phase == 0U) {
+			c->write_lsb = val;
+			c->write_phase = 1U;
+		} else {
+			reload = (uint32_t)c->write_lsb | ((uint32_t)val << 8);
+			c->write_phase = 0U;
+			complete = true;
+		}
+		break;
+	default:
+		return;
+	}
+
+	if (!complete)
+		return;
+
+	c->reload = (reload == 0U) ? 65536U : reload;
+	c->start_ns = now_ns;
+	c->loaded = true;
+
+	if (ch_idx == 0U) {
+		if (arm_timer != NULL)
+			*arm_timer = true;
+		if (periodic != NULL)
+			*periodic = (c->mode == 2U || c->mode == 3U);
+		if (period_ns != NULL) {
+			*period_ns = ((uint64_t)c->reload * NVMM_VPIT_NS_PER_SEC) /
+			    NVMM_VPIT_FREQ_HZ;
+		}
+	}
+}
+
+static inline uint8_t
+nvmm_pit_core_read(struct nvmm_pit_core *pit, uint16_t port, uint64_t now_ns)
+{
+	if (port == 0x61U) {
+		uint8_t val = pit->speaker_ctrl & 0x0FU;
+		/* Bit 4: AT refresh detect toggle (~15.085 us half-period) */
+		if (((now_ns / 15085ULL) & 1ULL) != 0)
+			val |= 0x10U;
+		/* Bit 5: PIT channel 2 OUT pin state */
+		if (nvmm_pit_channel_out(&pit->ch[2], now_ns))
+			val |= 0x20U;
+		return val;
+	}
+
+	if (port < 0x40U || port > 0x42U)
+		return 0xFFU;
+
+	struct nvmm_pit_channel *c = &pit->ch[port - 0x40U];
+
+	if (c->status_latched) {
+		c->status_latched = false;
+		return c->latched_status;
+	}
+
+	uint16_t count = c->count_latched ? c->latched_count :
+	    nvmm_pit_channel_count(c, now_ns);
+
+	switch (c->rw_mode) {
+	case 1:
+		c->count_latched = false;
+		return (uint8_t)(count & 0xFFU);
+	case 2:
+		c->count_latched = false;
+		return (uint8_t)(count >> 8);
+	case 3:
+	default:
+		if (c->read_phase == 0U) {
+			c->read_phase = 1U;
+			return (uint8_t)(count & 0xFFU);
+		}
+		c->read_phase = 0U;
+		c->count_latched = false;
+		return (uint8_t)(count >> 8);
+	}
+}
+
+
+/* =========================================================================
  * Clean-room Dual Intel 8259A vPIC pure logic
  * ========================================================================= */
 

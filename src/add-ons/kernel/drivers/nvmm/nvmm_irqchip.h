@@ -109,6 +109,30 @@ struct nvmm_vpic {
 	struct nvmm_pic_core core;
 };
 
+/* -------------------------------------------------------------------------- */
+
+/*
+ * Virtual PIT (Intel 8254)
+ */
+
+struct nvmm_vpit {
+	bool present;
+	bool dying;
+	bool timer_armed;
+	bool tick_pending;
+	bool rearm_pending;
+	bool disarm_pending;
+	bool pending_periodic;
+	bigtime_t pending_period_us;
+	os_spinlock_t lock;
+	struct nvmm_machine *mach;
+	struct nvmm_pit_core core;
+	timer timer;
+	sem_id sem;
+	thread_id thread;
+	volatile bool exit_thread;
+};
+
 /* vLAPIC */
 int nvmm_vlapic_create(struct nvmm_machine *, struct nvmm_cpu *);
 void nvmm_vlapic_destroy(struct nvmm_machine *, struct nvmm_cpu *);
@@ -138,5 +162,10 @@ int nvmm_vpic_ioctl(struct nvmm_machine *, unsigned long, void *);
 int nvmm_vpic_set_irq(struct nvmm_machine *, int, bool);
 int nvmm_vpic_get_intr(struct nvmm_machine *);
 bool nvmm_vpic_has_pending(struct nvmm_machine *);
+
+/* vPIT */
+struct nvmm_vpit *nvmm_vpit_create(struct nvmm_machine *);
+void nvmm_vpit_destroy(struct nvmm_vpit *);
+int nvmm_vpit_handle_io(struct nvmm_machine *, uint16_t, bool, void *, size_t);
 
 #endif /* _NVMM_IRQCHIP_H_ */
