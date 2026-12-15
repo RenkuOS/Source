@@ -2181,6 +2181,8 @@ thread_exit(void)
 			team->LockProcessGroup();
 			kernelTeam->Lock();
 			team->LockTeamAndParent(true);
+
+			scheduler_on_thread_exit(thread, team->parent);
 		} else {
 			threadDeathEntry
 				= (thread_death_entry*)malloc(sizeof(thread_death_entry));
@@ -2189,6 +2191,8 @@ thread_exit(void)
 			// lock
 			kernelTeam->Lock();
 			team->Lock();
+
+			scheduler_on_thread_exit(thread, team);
 		}
 
 		ThreadLocker threadLocker(thread);
