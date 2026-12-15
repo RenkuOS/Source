@@ -28,6 +28,7 @@
 
 #include "../nvmm.h"
 #include "../nvmm_internal.h"
+#include "../nvmm_irqchip.h"
 #include "nvmm_x86_internal.h"
 #include "nvmm_x86_logic.h"
 
@@ -573,6 +574,9 @@ struct svm_cpudata {
 	bool int_window_exit;
 	bool nmi_window_exit;
 	bool evt_pending;
+	bool virq_pending;
+	bool virq_from_vlapic;
+	uint8_t virq_vector;
 
 	/* Guest state. */
 	uint64_t gtsc_aux;
@@ -662,8 +666,10 @@ svm_event_waitexit_disable(struct nvmm_cpu *vcpu, bool nmi)
 		if (!cpudata->tpr.exit_changed) {
 			vmcb->ctrl.intercept_misc1 &= ~VMCB_CTRL_INTERCEPT_VINTR;
 		}
-		vmcb->ctrl.v &= ~(VMCB_CTRL_V_IRQ | VMCB_CTRL_V_IGN_TPR);
-		svm_vmcb_cache_flush(vmcb, VMCB_CTRL_VMCB_CLEAN_TPR);
+		if (!cpudata->virq_pending) {
+			vmcb->ctrl.v &= ~(VMCB_CTRL_V_IRQ | VMCB_CTRL_V_IGN_TPR);
+			svm_vmcb_cache_flush(vmcb, VMCB_CTRL_VMCB_CLEAN_TPR);
+		}
 		cpudata->int_window_exit = false;
 	}
 
@@ -676,7 +682,8 @@ svm_tprtrap_arm(struct svm_cpudata *cpudata)
 	struct vmcb *vmcb = cpudata->vmcb;
 	uint64_t tpr, v;
 
-	if (!cpudata->tpr.exit_changed || cpudata->int_window_exit) {
+	if (!cpudata->tpr.exit_changed || cpudata->int_window_exit ||
+	    cpudata->virq_pending) {
 		return;
 	}
 
@@ -729,20 +736,12 @@ svm_excp_has_error(uint8_t vector)
 }
 
 static int
-svm_vcpu_inject(struct nvmm_cpu *vcpu)
+svm_inject_event(struct nvmm_cpu *vcpu, u_int evtype, uint8_t vector,
+    uint64_t error, bool from_vlapic)
 {
-	struct nvmm_comm_page *comm = vcpu->comm;
 	struct svm_cpudata *cpudata = vcpu->cpudata;
 	struct vmcb *vmcb = cpudata->vmcb;
-	u_int evtype;
-	uint8_t vector;
-	uint64_t error;
 	int type = 0, has_error = 0;
-
-	evtype = comm->event.type;
-	vector = comm->event.vector;
-	error = comm->event.u.excp.error;
-	__insn_barrier();
 
 	switch (evtype) {
 	case NVMM_VCPU_EVENT_EXCP:
@@ -771,43 +770,73 @@ svm_vcpu_inject(struct nvmm_cpu *vcpu)
 		return EINVAL;
 	}
 
-	vmcb->ctrl.eventinj =
-	    __SHIFTIN((uint64_t)vector, VMCB_CTRL_EVENTINJ_VECTOR) |
-	    __SHIFTIN((uint64_t)type, VMCB_CTRL_EVENTINJ_TYPE) |
-	    __SHIFTIN((uint64_t)has_error, VMCB_CTRL_EVENTINJ_EV) |
-	    __SHIFTIN((uint64_t)1, VMCB_CTRL_EVENTINJ_V) |
-	    __SHIFTIN((uint64_t)error, VMCB_CTRL_EVENTINJ_ERRORCODE);
+	/*
+	 * For Hardware Interrupts, use V_IRQ + V_INTR_MASKING so virtual IF
+	 * masking is respected (if IF=0, the interrupt pends until IF=1).
+	 * For Exceptions and NMIs, use EVENTINJ.
+	 */
+	if (type == SVM_EVENT_TYPE_HW_INT) {
+		uint64_t v = vmcb->ctrl.v;
+		uint8_t prio = vector >> 4;
+
+		v &= ~(VMCB_CTRL_V_INTR_VECTOR | VMCB_CTRL_V_INTR_PRIO);
+		v |= __SHIFTIN((uint64_t)vector, VMCB_CTRL_V_INTR_VECTOR);
+		v |= __SHIFTIN((uint64_t)prio, VMCB_CTRL_V_INTR_PRIO);
+		v |= VMCB_CTRL_V_IRQ | VMCB_CTRL_V_INTR_MASKING |
+		    VMCB_CTRL_V_IGN_TPR;
+
+		vmcb->ctrl.v = v;
+		vmcb->ctrl.eventinj = 0;
+		svm_vmcb_cache_flush(vmcb, VMCB_CTRL_VMCB_CLEAN_TPR);
+
+		cpudata->virq_pending = true;
+		cpudata->virq_from_vlapic = from_vlapic;
+		cpudata->virq_vector = vector;
+	} else {
+		vmcb->ctrl.eventinj =
+		    __SHIFTIN((uint64_t)vector, VMCB_CTRL_EVENTINJ_VECTOR) |
+		    __SHIFTIN((uint64_t)type, VMCB_CTRL_EVENTINJ_TYPE) |
+		    __SHIFTIN((uint64_t)has_error, VMCB_CTRL_EVENTINJ_EV) |
+		    __SHIFTIN((uint64_t)1, VMCB_CTRL_EVENTINJ_V) |
+		    __SHIFTIN((uint64_t)error, VMCB_CTRL_EVENTINJ_ERRORCODE);
+	}
 
 	cpudata->evt_pending = true;
 
 	return 0;
 }
 
+static int
+svm_vcpu_inject(struct nvmm_cpu *vcpu)
+{
+	struct nvmm_comm_page *comm = vcpu->comm;
+	u_int evtype;
+	uint8_t vector;
+	uint64_t error;
+
+	evtype = comm->event.type;
+	vector = comm->event.vector;
+	error = comm->event.u.excp.error;
+	__insn_barrier();
+
+	return svm_inject_event(vcpu, evtype, vector, error, false);
+}
+
 static void
 svm_inject_ud(struct nvmm_cpu *vcpu)
 {
-	struct nvmm_comm_page *comm = vcpu->comm;
 	int ret __diagused;
 
-	comm->event.type = NVMM_VCPU_EVENT_EXCP;
-	comm->event.vector = 6;
-	comm->event.u.excp.error = 0;
-
-	ret = svm_vcpu_inject(vcpu);
+	ret = svm_inject_event(vcpu, NVMM_VCPU_EVENT_EXCP, 6, 0, false);
 	OS_ASSERT(ret == 0);
 }
 
 static void
 svm_inject_gp(struct nvmm_cpu *vcpu)
 {
-	struct nvmm_comm_page *comm = vcpu->comm;
 	int ret __diagused;
 
-	comm->event.type = NVMM_VCPU_EVENT_EXCP;
-	comm->event.vector = 13;
-	comm->event.u.excp.error = 0;
-
-	ret = svm_vcpu_inject(vcpu);
+	ret = svm_inject_event(vcpu, NVMM_VCPU_EVENT_EXCP, 13, 0, false);
 	OS_ASSERT(ret == 0);
 }
 
@@ -1249,6 +1278,19 @@ svm_exit_hlt(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	}
 
 	svm_inkernel_advance(cpudata->vmcb);
+
+	/*
+	 * If a virtual IRQ is pending or an IPI/MSI/timer just latched in
+	 * vLAPIC IRR while IF is enabled, resume the kernel run loop directly
+	 * rather than parking in userland HLT wait.
+	 */
+	if (nvmm_hlt_should_resume((vmcb->state.rflags & PSL_I) != 0,
+	    cpudata->virq_pending,
+	    nvmm_vlapic_has_pending_irr(vcpu->vlapic))) {
+		exit->reason = NVMM_VCPU_EXIT_NONE;
+		return;
+	}
+
 	exit->reason = NVMM_VCPU_EXIT_HALTED;
 }
 
@@ -1679,7 +1721,7 @@ svm_exit_evt(struct svm_cpudata *cpudata, struct vmcb *vmcb)
 	uint64_t exitintinfo = vmcb->ctrl.exitintinfo;
 	uint64_t type, vector;
 
-	cpudata->evt_pending = false;
+	cpudata->evt_pending = cpudata->virq_pending;
 
 	if (__predict_true(!(exitintinfo & VMCB_CTRL_EXITINTINFO_V))) {
 		return;
@@ -1745,6 +1787,17 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	svm_vcpu_guest_misc_enter(vcpu);
 
 	while (1) {
+		/* Sync any pending in-kernel IRQCHIP interrupts. */
+		if (!cpudata->evt_pending && !cpudata->virq_pending) {
+			uint8_t vector = 0;
+			bool from_vlapic = false;
+			if (nvmm_vlapic_sync_interrupts(vcpu, &vector,
+			    &from_vlapic)) {
+				svm_inject_event(vcpu, NVMM_VCPU_EVENT_INTR,
+				    vector, 0, from_vlapic);
+			}
+		}
+
 		if (cpudata->gtlb_want_flush) {
 			vmcb->ctrl.tlb_ctrl = svm_ctrl_tlb_flush;
 		} else {
@@ -1760,6 +1813,16 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		memset(vmcb->ctrl.inst_bytes, 0, sizeof(vmcb->ctrl.inst_bytes));
 
 		svm_clgi();
+		if (!cpudata->evt_pending && !cpudata->virq_pending &&
+		    nvmm_vlapic_has_pending_irr(vcpu->vlapic)) {
+			/*
+			 * An IPI, MSI, or timer latched into vLAPIC IRR between
+			 * nvmm_vlapic_sync_interrupts() and svm_clgi(). Re-enter
+			 * the sync step so the wakeup kick is never lost.
+			 */
+			svm_stgi();
+			continue;
+		}
 		os_vmspace_guest_enter(mach->vm, hcpu);
 		svm_vcpu_guest_fpu_enter(vcpu);
 		machgen = svm_htlb_flush(mach, cpudata);
@@ -1770,6 +1833,15 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		svm_stgi();
 
 		svm_vmcb_cache_default(vmcb);
+
+		if (cpudata->virq_pending && !(vmcb->ctrl.v & VMCB_CTRL_V_IRQ)) {
+			if (cpudata->virq_from_vlapic && vcpu->vlapic != NULL) {
+				nvmm_vlapic_interrupt_accepted(vcpu->vlapic,
+				    cpudata->virq_vector);
+			}
+			cpudata->virq_pending = false;
+			cpudata->virq_from_vlapic = false;
+		}
 
 		if (vmcb->ctrl.exitcode != VMCB_EXITCODE_INVALID) {
 			cpudata->gtlb_want_flush = false;
@@ -2651,8 +2723,10 @@ svm_vcpu_configure_tpr(struct svm_cpudata *cpudata, void *data)
 		vmcb->ctrl.intercept_misc1 |= VMCB_CTRL_INTERCEPT_VINTR;
 	} else if (!cpudata->int_window_exit) {
 		vmcb->ctrl.intercept_misc1 &= ~VMCB_CTRL_INTERCEPT_VINTR;
-		vmcb->ctrl.v &= ~VMCB_CTRL_V_IRQ;
-		svm_vmcb_cache_flush(vmcb, VMCB_CTRL_VMCB_CLEAN_TPR);
+		if (!cpudata->virq_pending) {
+			vmcb->ctrl.v &= ~VMCB_CTRL_V_IRQ;
+			svm_vmcb_cache_flush(vmcb, VMCB_CTRL_VMCB_CLEAN_TPR);
+		}
 	}
 
 	svm_vmcb_cache_flush(vmcb, VMCB_CTRL_VMCB_CLEAN_I);
@@ -2948,6 +3022,17 @@ svm_capability(struct nvmm_capability *cap)
 	cap->arch.conf_cpuid_maxops = SVM_NCPUIDS;
 }
 
+static void
+svm_vcpu_intwin(struct nvmm_cpu *vcpu, uint32_t flags)
+{
+	if (flags & 0x01) { /* NVMM_INTWIN_INT */
+		svm_event_waitexit_enable(vcpu, false);
+	}
+	if (flags & 0x02) { /* NVMM_INTWIN_NMI */
+		svm_event_waitexit_enable(vcpu, true);
+	}
+}
+
 const struct nvmm_impl nvmm_x86_svm = {
 	.name = "x86-svm",
 	.ident = svm_ident,
@@ -2967,5 +3052,6 @@ const struct nvmm_impl nvmm_x86_svm = {
 	.vcpu_configure = svm_vcpu_configure,
 	.vcpu_setstate = svm_vcpu_setstate,
 	.vcpu_getstate = svm_vcpu_getstate,
+	.vcpu_intwin = svm_vcpu_intwin,
 	.vcpu_run = svm_vcpu_run
 };
