@@ -779,3 +779,24 @@ Inode::FileSystemBlockToAddr(uint64 block)
 	uint64 readPos = actualBlockToRead * (XFS_MIN_BLOCKSIZE);
 	return readPos;
 }
+
+
+/*!	Returns the number of blocks mapped by the data fork extents. Unlike
+	BlockCount() (di_nblocks), it does not count the blocks of the attribute
+	fork, which a directory with extended attributes also has.
+*/
+uint64
+Inode::DataBlockCount()
+{
+	if (Format() != XFS_DINODE_FMT_EXTENTS)
+		return BlockCount();
+
+	const char* fork = (const char*)DIR_DFORK_PTR(Buffer(), CoreInodeSize());
+	uint64 count = 0;
+	for (xfs_extnum_t i = 0; i < DataExtentsCount(); i++) {
+		uint64 secondHalf;
+		memcpy(&secondHalf, fork + i * 16 + 8, sizeof(secondHalf));
+		count += B_BENDIAN_TO_HOST_INT64(secondHalf) & MASK(21);
+	}
+	return count;
+}
