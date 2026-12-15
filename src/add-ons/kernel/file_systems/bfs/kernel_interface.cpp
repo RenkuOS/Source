@@ -920,7 +920,9 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 
 		if (!inode->IsDeleted()) {
 			Index index(volume);
-			index.UpdateSize(transaction, inode);
+			status = index.UpdateSize(transaction, inode);
+			if (status != B_OK && status != B_BAD_INDEX)
+				return status;
 
 			updateChangeTime = updateModificationTime = true;
 		}
@@ -963,7 +965,10 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 		} else if (!inode->IsDeleted()) {
 			// Index::UpdateLastModified() will set the new time in the inode
 			Index index(volume);
-			index.UpdateLastModified(transaction, inode, newTime);
+			status_t status = index.UpdateLastModified(transaction, inode,
+				newTime);
+			if (status != B_OK && status != B_BAD_INDEX)
+				return status;
 		}
 	}
 
@@ -1281,8 +1286,10 @@ bfs_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 		status = inode->SetName(transaction, newName);
 		if (status == B_OK) {
 			Index index(volume);
-			index.UpdateName(transaction, oldName, newName, inode,
+			status = index.UpdateName(transaction, oldName, newName, inode,
 				false /* we'll notify live queries when finished */);
+			if (status == B_BAD_INDEX)
+				status = B_OK;
 		}
 	}
 
@@ -1528,21 +1535,48 @@ bfs_free_cookie(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 				// we still want this transaction to succeed
 				status = B_OK;
 			}
+
+			// Trimming frees blocks: commit it on its own, so that it is not
+			// undone if updating the indices fails below (as it can when the
+			// disk is full)
+			if ((inode->OldSize() != inode->Size()
+					|| inode->OldLastModified() != inode->LastModified())
+				&& transaction.Done() == B_OK) {
+				status = transaction.Start(volume, inode->BlockNumber());
+				if (status == B_OK)
+					inode->WriteLockInTransaction(transaction);
+			}
 		}
-		if (inode->OldSize() != inode->Size()) {
-			if (inode->InSizeIndex())
-				index.UpdateSize(transaction, inode);
+		if (status == B_OK && inode->OldSize() != inode->Size()) {
+			if (inode->InSizeIndex()) {
+				status = index.UpdateSize(transaction, inode);
+				if (status == B_BAD_INDEX)
+					status = B_OK;
+			}
 			changedSize = true;
 		}
-		if (inode->OldLastModified() != inode->LastModified()) {
+		if (status == B_OK
+			&& inode->OldLastModified() != inode->LastModified()) {
 			if (inode->InLastModifiedIndex()) {
-				index.UpdateLastModified(transaction, inode,
+				status = index.UpdateLastModified(transaction, inode,
 					inode->LastModified());
+				if (status == B_BAD_INDEX)
+					status = B_OK;
 			}
 			changedTime = true;
 
 			// updating the index doesn't write back the inode
-			inode->WriteBack(transaction);
+			if (status == B_OK)
+				status = inode->WriteBack(transaction);
+		}
+
+		if (status != B_OK) {
+			// A failed B+tree update can leave the index half changed, so
+			// the transaction must not be committed; the indices are updated
+			// again when the file is closed the next time.
+			FATAL(("Could not update the indices of inode %" B_PRIdINO ": %s\n",
+				inode->ID(), strerror(status)));
+			changedSize = changedTime = false;
 		}
 
 		if (changedSize || changedTime) {

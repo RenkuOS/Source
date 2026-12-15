@@ -277,6 +277,9 @@ private:
 
 			off_t				fOldSize;
 			off_t				fOldLastModified;
+			off_t				fTransactionOldSize;
+			off_t				fTransactionOldLastModified;
+									// restored when the transaction is aborted
 				// we need those values to ensure we will remove
 				// the correct keys from the indices
 
