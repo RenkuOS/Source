@@ -3,12 +3,16 @@
  * All rights reserved. Distributed under the terms of the MIT License.
  */
 
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef FS_SHELL
 #include "fssh_api_wrapper.h"
 #endif
 #include <file_systems/fs_ops_support.h>
+#ifndef FS_SHELL
+#include <kernel.h>
+#endif
 
 #include "DirectoryIterator.h"
 #include "Inode.h"
@@ -293,6 +297,51 @@ ufs2_open(fs_volume * _volume, fs_vnode *_node, int openMode,
 }
 
 
+#ifndef FS_SHELL
+/*!	Inode::ReadAt() reads from the device into kernel memory only, so reads
+	into userland buffers go through a kernel bounce buffer.
+*/
+static status_t
+ufs2_read_to_user(Inode* inode, off_t pos, uint8* userBuffer,
+	size_t* _length)
+{
+	const size_t kChunkSize = 16 * 1024;
+	size_t length = *_length;
+	*_length = 0;
+	if (length == 0)
+		return B_OK;
+
+	uint8* chunk = (uint8*)malloc(min_c(length, kChunkSize));
+	if (chunk == NULL)
+		return B_NO_MEMORY;
+
+	size_t total = 0;
+	status_t status = B_OK;
+	while (total < length) {
+		size_t toRead = min_c(length - total, kChunkSize);
+		size_t bytesRead = toRead;
+		status = inode->ReadAt(pos + total, chunk, &bytesRead);
+		if (status != B_OK || bytesRead == 0)
+			break;
+		if (user_memcpy(userBuffer + total, chunk, bytesRead) != B_OK) {
+			status = B_BAD_ADDRESS;
+			break;
+		}
+		total += bytesRead;
+		if (bytesRead < toRead)
+			break;
+	}
+
+	free(chunk);
+
+	*_length = total;
+	if (total == 0)
+		return status;
+	return B_OK;
+}
+#endif
+
+
 static status_t
 ufs2_read(fs_volume *_volume, fs_vnode *_node, void *_cookie, off_t pos,
 		 void *buffer, size_t *_length)
@@ -303,6 +352,16 @@ ufs2_read(fs_volume *_volume, fs_vnode *_node, void *_cookie, off_t pos,
 		*_length = 0;
 		return inode->IsDirectory() ? B_IS_A_DIRECTORY : B_BAD_VALUE;
 	}
+
+#ifndef FS_SHELL
+	if (!IS_KERNEL_ADDRESS(buffer)) {
+		if (!IS_USER_ADDRESS(buffer)) {
+			*_length = 0;
+			return B_BAD_ADDRESS;
+		}
+		return ufs2_read_to_user(inode, pos, (uint8*)buffer, _length);
+	}
+#endif
 
 	return inode->ReadAt(pos, (uint8*)buffer, _length);
 }
