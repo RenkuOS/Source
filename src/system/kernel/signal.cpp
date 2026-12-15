@@ -1908,6 +1908,11 @@ send_signal_to_process_group_locked(ProcessGroup* group, const Signal& signal,
 	bool firstTeam = true;
 
 	for (Team* team = group->teams.First(); team != NULL; team = group->teams.GetNext(team)) {
+		// Skip teams the caller cannot see (e.g. host teams when signalling
+		// from within a jail) instead of letting them fail the whole group.
+		if (!team_is_visible(team))
+			continue;
+
 		status_t error = send_signal_to_team(team, signal,
 			flags | B_DO_NOT_RESCHEDULE);
 		// If sending to the first team in the group failed, let the whole call

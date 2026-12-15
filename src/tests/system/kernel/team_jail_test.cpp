@@ -109,6 +109,16 @@ jailed_checks(team_id hostTeam, thread_id hostThread, int readyFD, int goFD)
 	CHECK(kill(hostTeam, SIGUSR1) == -1);
 	CHECK(errno == EPERM);
 
+	// Process group signals skip host teams and still reach the jailed team.
+	sigset_t waitSet;
+	sigemptyset(&waitSet);
+	sigaddset(&waitSet, SIGUSR1);
+	CHECK(sigprocmask(SIG_BLOCK, &waitSet, NULL) == 0);
+	CHECK(killpg(getpgrp(), SIGUSR1) == 0);
+	int receivedSignal = 0;
+	CHECK(sigwait(&waitSet, &receivedSignal) == 0);
+	CHECK(receivedSignal == SIGUSR1);
+
 	// Another team's file descriptor table is not accessible.
 	fdCookie = 0;
 	CHECK(_kern_get_next_fd_info(hostTeam, &fdCookie, &fdInfo,
