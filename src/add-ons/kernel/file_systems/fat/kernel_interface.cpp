@@ -231,6 +231,10 @@ dosfs_mount(fs_volume* volume, const char* device, uint32 flags, const char* arg
 
 	// args is a command line option; dosfs doesn't use any so we can ignore it
 
+	// mount() can be called without a device, which FAT always needs
+	if (device == NULL)
+		return B_BAD_VALUE;
+
 	bool readOnly = (flags & B_MOUNT_READ_ONLY) != 0;
 	if ((flags & ~B_MOUNT_READ_ONLY) != 0) {
 		INFORM("unsupported mount flag(s) %" B_PRIx32 "\n", (flags & ~B_MOUNT_READ_ONLY));
@@ -1203,14 +1207,19 @@ dosfs_ioctl(fs_volume* volume, fs_vnode* vnode, void* cookie, uint32 op, void* b
 
 			size_t count;
 			status = dprintf_fat_dir(bsdVolume, bsdNode, count);
-			if (length >= sizeof(count))
-				memcpy(buffer, &count, sizeof(count));
+			if (length >= sizeof(count) && user_memcpy(buffer, &count, sizeof(count)) != B_OK)
+				RETURN_ERROR(B_BAD_ADDRESS);
 
 			break;
 
 		case FAT_IOCTL_GET_UTF16_LONGNAME:
 		{
 			FUNCTION_START("FAT_IOCTL_GET_UTF16_LONGNAME\n");
+
+			// The buffer may come from userland: it holds the name on input (for directories)
+			// and the UTF-16 name on output; only copy it in and out.
+			if (buffer == NULL)
+				RETURN_ERROR(B_BAD_VALUE);
 
 			msdosfsmount* fatVolume = reinterpret_cast<msdosfsmount*>(bsdVolume->mnt_data);
 			denode* fatNode = reinterpret_cast<denode*>(bsdNode->v_data);
@@ -1238,7 +1247,10 @@ dosfs_ioctl(fs_volume* volume, fs_vnode* vnode, void* cookie, uint32 op, void* b
 			if (bsdNode->v_type == VDIR) {
 				daddr_t dirClust;
 				u_long dirOffset;
-				ComponentName bsdName(0, NOCRED, LOOKUP, 0, reinterpret_cast<char*>(buffer));
+				char name[B_FILE_NAME_LENGTH];
+				if (user_strlcpy(name, reinterpret_cast<const char*>(buffer), sizeof(name)) < B_OK)
+					RETURN_ERROR(B_BAD_ADDRESS);
+				ComponentName bsdName(0, NOCRED, LOOKUP, 0, name);
 				status = B_FROM_POSIX_ERROR(
 					msdosfs_lookup_ino(parentBsdNode, NULL, bsdName.Data(), &dirClust, &dirOffset));
 				if (status != B_OK)
@@ -1260,8 +1272,12 @@ dosfs_ioctl(fs_volume* volume, fs_vnode* vnode, void* cookie, uint32 op, void* b
 				direntryOffset = clusterIndex * fatVolume->pm_bpcluster + fatNode->de_diroffset;
 			}
 
-			status = read_longname(parentBsdNode, direntryOffset, reinterpret_cast<uint16*>(buffer),
-				length / 2);
+			uint16 longName[WIN_MAXLEN + 1];
+			memset(longName, 0, sizeof(longName));
+			size_t copySize = min_c(length, sizeof(longName));
+			status = read_longname(parentBsdNode, direntryOffset, longName, copySize / 2);
+			if (status == B_OK && user_memcpy(buffer, longName, copySize) != B_OK)
+				RETURN_ERROR(B_BAD_ADDRESS);
 		} break;
 #endif
 		default:
@@ -2586,14 +2602,12 @@ dosfs_mkdir(fs_volume* volume, fs_vnode* parent, const char* name, int perms)
 	perms |= S_IFDIR;
 
 	// set fatParent::de_fndoffset and de_fndcnt in preparation for createde
-	vnode* existingBsdNode;
-	status = msdosfs_lookup_ino(bsdParent, &existingBsdNode, bsdName.Data(), NULL, NULL);
-	if (status == 0) {
-		// a directory with this name already exists
-		rw_lock_write_unlock(&existingBsdNode->v_vnlock->haikuRW);
-		put_vnode(volume, (reinterpret_cast<denode*>(existingBsdNode->v_data))->de_inode);
+	daddr_t existingCluster;
+	u_long existingOffset;
+	status = msdosfs_lookup_ino(bsdParent, NULL, bsdName.Data(), &existingCluster,
+		&existingOffset);
+	if (status == 0)
 		return B_FILE_EXISTS;
-	}
 	if (status != EJUSTRETURN)
 		RETURN_ERROR(B_FROM_POSIX_ERROR(status));
 
@@ -2684,6 +2698,7 @@ dosfs_mkdir(fs_volume* volume, fs_vnode* parent, const char* name, int perms)
 	newEntry.de_FileSize = 0;
 
 	// convert newEntry into a new direntry and write it
+	const u_long createdOffset = fatParent->de_fndoffset;
 	rw_lock_write_lock(&fatVolume->pm_fatlock.haikuRW);
 		// lock FAT in case parent must be extended to hold another direntry
 	status = B_FROM_POSIX_ERROR(createde(&newEntry, fatParent, NULL, bsdName.Data()));
@@ -2695,11 +2710,20 @@ dosfs_mkdir(fs_volume* volume, fs_vnode* parent, const char* name, int perms)
 
 	// set up the actual node
 	ino_t inode = DETOI(fatVolume, newCluster, 0);
-	assign_inode(bsdVolume, &inode);
+	status = assign_inode(bsdVolume, &inode);
+	if (status != B_OK) {
+		fatParent->de_fndoffset = createdOffset;
+		if (removede(fatParent, &newEntry) == 0)
+			clusterfree(fatVolume, newCluster);
+		RETURN_ERROR(status);
+	}
 	vnode* bsdNode;
 	status = _dosfs_read_vnode(bsdVolume, inode, &bsdNode);
 	if (status != B_OK) {
-		clusterfree(fatVolume, newCluster);
+		remove_from_vcache(bsdVolume, inode);
+		fatParent->de_fndoffset = createdOffset;
+		if (removede(fatParent, &newEntry) == 0)
+			clusterfree(fatVolume, newCluster);
 		RETURN_ERROR(status);
 	}
 	// parent ino is not accessible in _dosfs_read_vnode
@@ -2707,14 +2731,21 @@ dosfs_mkdir(fs_volume* volume, fs_vnode* parent, const char* name, int perms)
 
 	status = publish_vnode(volume, inode, bsdNode, &gFATVnodeOps, S_IFDIR, 0);
 	if (status != B_OK) {
-		clusterfree(fatVolume, newCluster);
+		discard_clusters(bsdNode, 0);
+		remove_from_vcache(bsdVolume, inode);
+		free(bsdNode->v_data);
+		rw_lock_destroy(&bsdNode->v_vnlock->haikuRW);
+		free(bsdNode);
+		fatParent->de_fndoffset = createdOffset;
+		if (removede(fatParent, &newEntry) == 0)
+			clusterfree(fatVolume, newCluster);
 		RETURN_ERROR(status);
 	}
 
-	put_vnode(volume, inode);
-
 	if ((bsdVolume->mnt_flag & MNT_SYNCHRONOUS) != 0)
 		_dosfs_fsync(bsdNode);
+
+	put_vnode(volume, inode);
 
 	entry_cache_add(volume->id, fatParent->de_inode, name, inode);
 
@@ -3029,16 +3060,16 @@ dosfs_readdir(fs_volume* volume, fs_vnode* vnode, void* cookie, struct dirent* b
 
 			dirBuf->d_dev = volume->id;
 
-			// Is this direntry associated with a chain of previous winentries?
-			if (chkSum != winChksum(fatEntry->deName)) {
+			// Is this direntry associated with a chain of previous winentries? If so, use the long
+			// file name that was assembled from them, unless it can't be used (too long, or the
+			// chain is incomplete).
+			if (chkSum != winChksum(fatEntry->deName)
+				|| mbnambuf_flush(&longName, dirBuf) == NULL) {
 				// no, just read the short file name from this direntry
 				dos2unixfn(fatEntry->deName, reinterpret_cast<u_char*>(dirBuf->d_name),
 					fatEntry->deLowerCase, fatVolume);
 				dirBuf->d_reclen = GENERIC_DIRSIZ(dirBuf);
 				mbnambuf_init(&longName);
-			} else {
-				// yes, use the long file name that was assembled from the previous winentry/ies
-				mbnambuf_flush(&longName, dirBuf);
 			}
 			chkSum = -1;
 
@@ -3532,6 +3563,15 @@ fat_volume_init(vnode* devvp, mount* bsdVolume, const uint64_t fatFlags,
 		INFORM("number of clusters (%ld) exceeds FAT capacity (%" B_PRIu32 ") "
 			"(some clusters are inaccessible)\n", fatVolume->pm_maxcluster + 1, fatCapacity);
 		fatVolume->pm_maxcluster = fatCapacity - 1;
+	}
+	if (fatCapacity <= CLUST_FIRST || fatVolume->pm_maxcluster < CLUST_FIRST) {
+		INFORM("FAT too small\n");
+		RETURN_ERROR(B_BAD_VALUE);
+	}
+	if (FAT32(fatVolume) != 0 && (fatVolume->pm_rootdirblk < CLUST_FIRST
+			|| fatVolume->pm_rootdirblk > fatVolume->pm_maxcluster)) {
+		INFORM("invalid root directory cluster %lu\n", fatVolume->pm_rootdirblk);
+		RETURN_ERROR(B_BAD_VALUE);
 	}
 
 	if (FAT12(fatVolume) != 0)

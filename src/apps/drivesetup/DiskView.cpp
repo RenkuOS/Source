@@ -334,6 +334,7 @@ public:
 
 		PartitionView* view = new PartitionView(name, 1.0,
 			device->Offset(), 0, device->ID(), device);
+		view->SetSelected(device->ID() == fSelectedPartition);
 		fViewMap.Put(device->ID(), view);
 		fView->GetLayout()->AddView(view);
 		_AddSpaces(device, view);

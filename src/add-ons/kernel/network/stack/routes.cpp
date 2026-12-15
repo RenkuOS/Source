@@ -570,6 +570,10 @@ get_route_information(struct net_domain* _domain, void* value, size_t length)
 	if (length < sizeof(route_entry))
 		return B_BAD_VALUE;
 
+	// fill_route_entry() writes behind the entry, up to the given length
+	if (check_request_buffer(value, length) != B_OK)
+		return B_BAD_ADDRESS;
+
 	route_entry entry;
 	if (user_memcpy(&entry, value, sizeof(route_entry)) < B_OK)
 		return B_BAD_ADDRESS;

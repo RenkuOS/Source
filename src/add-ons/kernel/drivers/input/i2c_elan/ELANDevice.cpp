@@ -213,6 +213,9 @@ ELANDevice::Control(uint32 op, void *buffer, size_t length)
 			touchpad_read read;
 			if (length < sizeof(touchpad_read))
 				return B_BUFFER_OVERFLOW;
+
+			// all of it is copied out, don't leak kernel stack contents
+			memset(&read, 0, sizeof(read));
 			if (!IS_USER_ADDRESS(buffer)
 				|| user_memcpy(&read.timeout,
 					&((touchpad_read*)buffer)->timeout,

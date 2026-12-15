@@ -336,7 +336,7 @@ Attribute::_FindAttribute(const uint8* start, const uint8* end, const char* name
 		
 		size_t length = EXT2_XATTR_NAME_LENGTH;
 		if ((name != NULL && _PrefixedName(entry, buffer, &length) == B_OK
-				&& strncmp(name, buffer, length) == 0) || index == i) {
+				&& strcmp(name, buffer) == 0) || index == i) {
 			*_entry = entry;
 			return B_OK;
 		}
@@ -363,10 +363,12 @@ Attribute::_PrefixedName(ext2_xattr_entry* entry, char* _name, size_t* _nameLeng
 	else
 		l = snprintf(_name, *_nameLength, "%s.%d.%.*s",
 			"linux", entry->NameIndex(), entry->NameLength(), entry->name);
-	if (l < 1 || l > *_nameLength - 1)
+	// the name and its terminating null byte must fit into the buffer
+	if (l < 1 || l + 1 > *_nameLength)
 		return ENOBUFS;
-	
-	*_nameLength = l + 1;
+
+	// return the length of the name without the null byte
+	*_nameLength = l;
 	_name[l] = '\0';
 
 	return B_OK;

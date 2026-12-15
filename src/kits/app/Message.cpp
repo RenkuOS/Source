@@ -1306,12 +1306,18 @@ BMessage::_ValidateMessage()
 	if (fFields == NULL || (fHeader->data_size > 0 && fData == NULL))
 		return B_NO_INIT;
 
+	// BMessage keeps the fields' names and data back to back, in the order
+	// of the fields, and _ResizeData() and _UpdateOffsets() rely on it:
+	// with overlapping fields, removing or growing one moves the offsets of
+	// the others out of the data.
+	uint64 expectedOffset = 0;
 	for (uint32 i = 0; i < fieldCount; i++) {
 		field_header* field = &fFields[i];
 		uint64 end = (uint64)field->offset + field->name_length
 			+ field->data_size;
 		if ((field->next_field >= 0
 				&& (uint32)field->next_field >= fieldCount)
+			|| field->offset != expectedOffset
 			|| end > fHeader->data_size
 			|| field->name_length == 0
 			|| fData[field->offset + field->name_length - 1] != '\0'
@@ -1321,6 +1327,11 @@ BMessage::_ValidateMessage()
 			MakeEmpty();
 			return B_BAD_VALUE;
 		}
+		expectedOffset = end;
+	}
+	if (expectedOffset != fHeader->data_size) {
+		MakeEmpty();
+		return B_BAD_VALUE;
 	}
 
 	// The hash chains must end: no field may be reached twice.
@@ -1387,8 +1398,11 @@ BMessage::Unflatten(const char* flatBuffer)
 		return B_BAD_VALUE;
 
 	uint32 format = *(uint32*)flatBuffer;
-	if (format != MESSAGE_FORMAT_HAIKU)
-		return BPrivate::MessageAdapter::Unflatten(format, this, flatBuffer, -1);
+	if (format != MESSAGE_FORMAT_HAIKU) {
+		status_t status = BPrivate::MessageAdapter::Unflatten(format, this,
+			flatBuffer, -1);
+		return status == B_OK ? _ValidateMessage() : status;
+	}
 
 	BMemoryIO io(flatBuffer, SSIZE_MAX);
 	return Unflatten(&io);
@@ -1406,8 +1420,11 @@ BMessage::Unflatten(const void* flatBuffer, size_t flatBufferSize)
 	uint32 format;
 	memcpy(&format, flatBuffer, sizeof(uint32));
 	if (format != MESSAGE_FORMAT_HAIKU) {
-		return BPrivate::MessageAdapter::Unflatten(format, this, flatBuffer,
-			(ssize_t)flatBufferSize);
+		// The other formats are converted with AddData(), which takes any
+		// data: check the result as a native message would be checked.
+		status_t status = BPrivate::MessageAdapter::Unflatten(format, this,
+			flatBuffer, (ssize_t)flatBufferSize);
+		return status == B_OK ? _ValidateMessage() : status;
 	}
 
 	BMemoryIO io(flatBuffer, flatBufferSize);
@@ -1426,8 +1443,10 @@ BMessage::Unflatten(BDataIO* stream)
 	status_t status = stream->ReadExactly(&format, sizeof(uint32));
 	if (status != B_OK)
 		return status == B_PARTIAL_READ ? B_BAD_VALUE : status;
-	if (format != MESSAGE_FORMAT_HAIKU)
-		return BPrivate::MessageAdapter::Unflatten(format, this, stream);
+	if (format != MESSAGE_FORMAT_HAIKU) {
+		status = BPrivate::MessageAdapter::Unflatten(format, this, stream);
+		return status == B_OK ? _ValidateMessage() : status;
+	}
 
 	// native message unflattening
 
@@ -2506,11 +2525,14 @@ BMessage::_SendMessage(port_id port, team_id portOwner, int32 token,
 error:
 	if (cachedReplyPort >= 0) {
 		// Reclaim ownership of cached port, if possible
-		if (!recreateCachedPort && set_port_owner(replyPort, team) == B_OK) {
-			// Flag as available
-			atomic_add(&sReplyPortInUse[cachedReplyPort], -1);
-		} else
+		if (recreateCachedPort
+			|| set_port_owner(replyPort, team) != B_OK) {
 			sReplyPorts[cachedReplyPort] = create_port(1, "tmp_rport");
+		}
+
+		// Flag as available again, whether or not the port was recreated;
+		// otherwise the slot would stay in use for good.
+		atomic_add(&sReplyPortInUse[cachedReplyPort], -1);
 
 		return result;
 	}

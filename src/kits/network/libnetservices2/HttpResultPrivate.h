@@ -46,6 +46,8 @@ struct HttpResultPrivate {
 
 	// Utility functions
 								HttpResultPrivate(int32 identifier);
+								HttpResultPrivate(const HttpResultPrivate&) = delete;
+								~HttpResultPrivate();
 			int32				GetStatusAtomic();
 			bool				CanCancel();
 			void				SetCancel();
@@ -65,6 +67,12 @@ inline HttpResultPrivate::HttpResultPrivate(int32 identifier)
 	data_wait = create_sem(1, name.c_str());
 	if (data_wait < B_OK)
 		throw BRuntimeError(__PRETTY_FUNCTION__, "Cannot create internal sem for httpresult");
+}
+
+
+inline HttpResultPrivate::~HttpResultPrivate()
+{
+	delete_sem(data_wait);
 }
 
 

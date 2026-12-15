@@ -11,10 +11,141 @@
 
 #include <OS.h>
 
+#if defined(_KERNEL_MODE) && (defined(__i386__) || defined(__x86_64__))
+#	include <KernelExport.h>
+#	include <arch_cpu.h>
+#	define HARDWARE_RANDOM_X86
+#endif
+
 
 static uint32	sFastLast	= 0;
 static uint32	sLast		= 0;
 static uint32	sSecureLast	= 0;
+
+
+#ifdef HARDWARE_RANDOM_X86
+
+
+// The instructions are written as bytes: the gcc2 assembler doesn't know them.
+// They set the carry flag when the value is valid.
+
+static inline bool
+rdrand32(uint32& value)
+{
+	uint8 ok;
+	asm volatile(".byte 0x0f, 0xc7, 0xf0; setc %1"	// rdrand %eax
+		: "=a" (value), "=q" (ok) : : "cc");
+	return ok != 0;
+}
+
+
+static inline bool
+rdseed32(uint32& value)
+{
+	uint8 ok;
+	asm volatile(".byte 0x0f, 0xc7, 0xf8; setc %1"	// rdseed %eax
+		: "=a" (value), "=q" (ok) : : "cc");
+	return ok != 0;
+}
+
+
+enum {
+	kHardwareRandomChecked	= 0x1,
+	kRdrandUsable			= 0x2,
+	kRdseedUsable			= 0x4
+};
+
+static int32 sHardwareRandomState = 0;
+	// 0: not checked yet, else kHardwareRandomChecked and the usable ones
+
+
+static bool
+values_change(bool (*read)(uint32&))
+{
+	uint32 first = 0;
+	int valid = 0;
+	for (int i = 0; i < 32 && valid < 9; i++) {
+		uint32 value;
+		if (!read(value))
+			continue;
+		if (valid++ == 0)
+			first = value;
+		else if (value != first)
+			return true;
+	}
+	return false;
+}
+
+
+static int32
+hardware_random_state()
+{
+	int32 state = atomic_get(&sHardwareRandomState);
+	if (state != 0)
+		return state;
+
+	// Some CPUs return the same value and report success: some AMD CPUs all
+	// ones after a resume with old firmware, the 32 bit RDSEED of some Zen 5
+	// CPUs zero (AMD-SB-7055). Don't use an instruction whose values never
+	// change. This runs once, at the first use during boot; it can't see a
+	// CPU that only starts doing it later. The callers also drop each zero
+	// RDSEED and all-ones result.
+	state = kHardwareRandomChecked;
+	if (x86_check_feature(IA32_FEATURE_EXT_RDRND, FEATURE_EXT)) {
+		if (values_change(rdrand32))
+			state |= kRdrandUsable;
+		else
+			dprintf("random: RDRAND gives no changing values, not using it\n");
+	}
+	if (x86_check_feature(IA32_FEATURE_RDSEED, FEATURE_7_EBX)) {
+		if (values_change(rdseed32))
+			state |= kRdseedUsable;
+		else
+			dprintf("random: RDSEED gives no changing values, not using it\n");
+	}
+
+	atomic_set(&sHardwareRandomState, state);
+	return state;
+}
+
+
+static bool
+hardware_random_works()
+{
+	return (hardware_random_state() & (kRdrandUsable | kRdseedUsable)) != 0;
+}
+
+
+static bool
+hardware_random32(uint32& value, bool seed)
+{
+	int32 state = hardware_random_state();
+
+	// RDSEED returns values straight from the entropy source, which suits
+	// seeding, but fails while that is drained. A zero is dropped: the 32 bit
+	// RDSEED of some Zen 5 CPUs returns it with success, and a real one comes
+	// once in 2^32 values. RDRAND comes from a generator the source reseeds,
+	// and is faster; Intel recommends 10 tries.
+	if (seed && (state & kRdseedUsable) != 0) {
+		for (int i = 0; i < 4; i++) {
+			if (rdseed32(value) && value != 0)
+				return true;
+		}
+	}
+
+	if ((state & kRdrandUsable) != 0) {
+		for (int i = 0; i < 10; i++) {
+			if (rdrand32(value))
+				return true;
+		}
+	}
+
+	return false;
+}
+
+
+#endif	// HARDWARE_RANDOM_X86
+
 
 // MD4 helper definitions, based on RFC 1320
 #define F(x, y, z)	(((x) & (y)) | (~(x) & (z)))
@@ -126,3 +257,27 @@ secure_random_value()
 	return random;
 }
 
+
+/*!	Gets 64 bits from the CPU's random number instructions, if it has working
+	ones. Never blocks. Meant to be mixed with other sources, not used alone.
+*/
+bool
+hardware_random_value(uint64* _value)
+{
+#ifdef HARDWARE_RANDOM_X86
+	if (!hardware_random_works())
+		return false;
+
+	uint32 low, high;
+	if (!hardware_random32(low, true) || !hardware_random32(high, true))
+		return false;
+	if (low == 0xffffffff && high == 0xffffffff)
+		return false;
+
+	*_value = (uint64)high << 32 | low;
+	return true;
+#else
+	(void)_value;
+	return false;
+#endif
+}

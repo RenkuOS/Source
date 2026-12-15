@@ -47,7 +47,9 @@ AVCodecEncoder::AVCodecEncoder(uint32 codecID, int bitRateScale)
 	fCodecInitStatus(CODEC_INIT_NEEDED),
 	fFrame(av_frame_alloc()),
 	fSwsContext(NULL),
-	fFramesWritten(0)
+	fSwrContext(NULL),
+	fFramesWritten(0),
+	fFlushed(false)
 {
 	TRACE("AVCodecEncoder::AVCodecEncoder()\n");
 	_Init();
@@ -82,6 +84,7 @@ AVCodecEncoder::~AVCodecEncoder()
 
 	if (fSwsContext != NULL)
 		sws_freeContext(fSwsContext);
+	swr_free(&fSwrContext);
 
 #if LIBAVCODEC_VERSION_MAJOR >= 60
 	av_fifo_freep2(&fAudioFifo);
@@ -234,12 +237,95 @@ AVCodecEncoder::Encode(const void* buffer, int64 frameCount,
 	if (!_OpenCodecIfNeeded())
 		return B_NO_INIT;
 
+	// A drained codec takes no more frames
+	if (fFlushed)
+		return B_NOT_ALLOWED;
+
 	if (fInputFormat.type == B_MEDIA_RAW_AUDIO)
 		return _EncodeAudio(buffer, frameCount, info);
 	else if (fInputFormat.type == B_MEDIA_RAW_VIDEO)
 		return _EncodeVideo(buffer, frameCount, info);
 	else
 		return B_NO_INIT;
+}
+
+
+status_t
+AVCodecEncoder::Flush()
+{
+	TRACE("AVCodecEncoder::Flush()\n");
+
+	// Video encoders are not drained yet: those in the encoder table do not
+	// hold frames back as they are set up here.
+	if (fFlushed || fInputFormat.type != B_MEDIA_RAW_AUDIO
+		|| fCodecInitStatus != CODEC_INIT_DONE) {
+		return B_OK;
+	}
+	fFlushed = true;
+
+	media_encode_info info;
+
+	// Encode the samples left in the FIFO, less than one codec frame, as a
+	// last short frame. FFmpeg pads it for codecs that need full frames.
+	if (fCodecContext->frame_size > 1) {
+		size_t inputFrameSize = (fInputFormat.u.raw_audio.format
+				& media_raw_audio_format::B_AUDIO_SIZE_MASK)
+			* fInputFormat.u.raw_audio.channel_count;
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+		size_t left = av_fifo_can_read(fAudioFifo);
+#else
+		size_t left = av_fifo_size(fAudioFifo);
+#endif
+		int64 frameCount = left / inputFrameSize;
+		if (frameCount > 0) {
+			size_t bufferSize = frameCount * inputFrameSize;
+			uint8* buffer = new(std::nothrow) uint8[bufferSize];
+			if (buffer == NULL)
+				return B_NO_MEMORY;
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+			av_fifo_read(fAudioFifo, buffer, bufferSize);
+#else
+			av_fifo_generic_read(fAudioFifo, buffer, bufferSize, NULL);
+#endif
+			status_t status = _EncodeAudio(buffer, bufferSize, frameCount,
+				&info);
+			delete[] buffer;
+			if (status != B_OK)
+				return status;
+		}
+	}
+
+	// Drain the codec: write every packet it still holds.
+	if (avcodec_send_frame(fCodecContext, NULL) < 0)
+		return B_ERROR;
+
+	AVPacket* packet = av_packet_alloc();
+	if (packet == NULL)
+		return B_NO_MEMORY;
+
+	status_t status = B_OK;
+	int result;
+	while ((result = avcodec_receive_packet(fCodecContext, packet)) == 0) {
+		if (packet->size == 0) {
+			// FLAC ends with a packet that only carries side data (its
+			// final STREAMINFO), timed at the end of the stream; the writer
+			// takes no side data, and muxers like AVI refuse its time stamp.
+			av_packet_unref(packet);
+			continue;
+		}
+		info.start_time = packet->pts;
+		info.flags = (packet->flags & AV_PKT_FLAG_KEY) != 0
+			? B_MEDIA_KEY_FRAME : 0;
+		status = WriteChunk(packet->data, packet->size, &info);
+		av_packet_unref(packet);
+		if (status != B_OK)
+			break;
+	}
+	av_packet_free(&packet);
+
+	if (status == B_OK && result != AVERROR_EOF)
+		status = B_ERROR;
+	return status;
 }
 
 
@@ -268,6 +354,33 @@ set_channel_count(AVCodecContext* context, int count)
 }
 
 
+//! Returns whether \a codec takes audio at \a sampleRate.
+static bool
+codec_takes_sample_rate(const AVCodec* codec, int sampleRate)
+{
+	const int* rates = NULL;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 13, 100)
+	const void* configs = NULL;
+	int count = 0;
+	if (avcodec_get_supported_config(NULL, codec, AV_CODEC_CONFIG_SAMPLE_RATE,
+			0, &configs, &count) >= 0) {
+		rates = (const int*)configs;
+	}
+#else
+	rates = codec->supported_samplerates;
+#endif
+	// Codecs that do not list their rates take any
+	if (rates == NULL)
+		return true;
+
+	for (int i = 0; rates[i] != 0; i++) {
+		if (rates[i] == sampleRate)
+			return true;
+	}
+	return false;
+}
+
+
 status_t
 AVCodecEncoder::_Setup()
 {
@@ -284,10 +397,14 @@ AVCodecEncoder::_Setup()
 		sws_freeContext(fSwsContext);
 		fSwsContext = NULL;
 	}
+	swr_free(&fSwrContext);
 
 	fCodecContext = avcodec_alloc_context3(fCodec);
 	if (fCodecContext == NULL)
 		return B_NO_INIT;
+	// A new context, which has to be opened again
+	fCodecInitStatus = CODEC_INIT_NEEDED;
+	fFlushed = false;
 
 	if (fInputFormat.type == B_MEDIA_RAW_VIDEO) {
 		TRACE("  B_MEDIA_RAW_VIDEO\n");
@@ -308,6 +425,15 @@ AVCodecEncoder::_Setup()
 		fCodecContext->width = fInputFormat.u.raw_video.display.line_width;
 		fCodecContext->height = fInputFormat.u.raw_video.display.line_count;
 		fCodecContext->gop_size = 12;
+
+		// Let the encoders that can (MPEG-1/2/4, MJPEG, DV) split each frame
+		// into slices encoded on all CPUs; FFmpeg's default is one thread.
+		// Not frame threading: it holds frames back, and video encoders are
+		// not drained at the end of the stream.
+		system_info info;
+		get_system_info(&info);
+		fCodecContext->thread_count = info.cpu_count;
+		fCodecContext->thread_type = FF_THREAD_SLICE;
 
 		// TODO: Fix pixel format or setup conversion method...
 		if (fCodec->pix_fmts != NULL) {
@@ -356,27 +482,37 @@ AVCodecEncoder::_Setup()
 		TRACE("  B_MEDIA_RAW_AUDIO\n");
 		// frame rate
 		fCodecContext->sample_rate = (int)fInputFormat.u.raw_audio.frame_rate;
+		// The samples are not resampled: refuse a rate the codec does not take
+		// (libmp3lame goes up to 48 kHz) now, rather than when the codec is
+		// opened at the first frame.
+		if (fCodec != NULL
+			&& !codec_takes_sample_rate(fCodec, fCodecContext->sample_rate)) {
+			fprintf(stderr, "AVCodecEncoder: %s does not take audio at %d Hz\n",
+				fCodec->name, fCodecContext->sample_rate);
+			return B_MEDIA_BAD_FORMAT;
+		}
 		// channels
 		set_channel_count(fCodecContext, fInputFormat.u.raw_audio.channel_count);
 		// raw bitrate
 		rawBitRate = fCodecContext->sample_rate * get_channel_count(fCodecContext)
 			* (fInputFormat.u.raw_audio.format & media_raw_audio_format::B_AUDIO_SIZE_MASK) * 8;
 		// sample format
+		AVSampleFormat inputSampleFormat;
 		switch (fInputFormat.u.raw_audio.format) {
 			case media_raw_audio_format::B_AUDIO_FLOAT:
-				fCodecContext->sample_fmt = AV_SAMPLE_FMT_FLT;
+				inputSampleFormat = AV_SAMPLE_FMT_FLT;
 				break;
 			case media_raw_audio_format::B_AUDIO_DOUBLE:
-				fCodecContext->sample_fmt = AV_SAMPLE_FMT_DBL;
+				inputSampleFormat = AV_SAMPLE_FMT_DBL;
 				break;
 			case media_raw_audio_format::B_AUDIO_INT:
-				fCodecContext->sample_fmt = AV_SAMPLE_FMT_S32;
+				inputSampleFormat = AV_SAMPLE_FMT_S32;
 				break;
 			case media_raw_audio_format::B_AUDIO_SHORT:
-				fCodecContext->sample_fmt = AV_SAMPLE_FMT_S16;
+				inputSampleFormat = AV_SAMPLE_FMT_S16;
 				break;
 			case media_raw_audio_format::B_AUDIO_UCHAR:
-				fCodecContext->sample_fmt = AV_SAMPLE_FMT_U8;
+				inputSampleFormat = AV_SAMPLE_FMT_U8;
 				break;
 
 			case media_raw_audio_format::B_AUDIO_CHAR:
@@ -384,6 +520,8 @@ AVCodecEncoder::_Setup()
 				return B_MEDIA_BAD_FORMAT;
 				break;
 		}
+		fCodecContext->sample_fmt = encoder_sample_format(fCodec,
+			inputSampleFormat);
 #if LIBAVCODEC_VERSION_MAJOR >= 60
 		if (fInputFormat.u.raw_audio.channel_mask == 0) {
 			// guess the channel mask...
@@ -429,6 +567,19 @@ AVCodecEncoder::_Setup()
 			fCodecContext->channel_layout = fInputFormat.u.raw_audio.channel_mask;
 		}
 #endif
+
+		if (fCodecContext->sample_fmt != inputSampleFormat) {
+			// The codec does not take the samples as they come (AAC and
+			// AC-3, for example, only take planar ones): convert them.
+			if (swr_alloc_set_opts2(&fSwrContext, &fCodecContext->ch_layout,
+					fCodecContext->sample_fmt, fCodecContext->sample_rate,
+					&fCodecContext->ch_layout, inputSampleFormat,
+					fCodecContext->sample_rate, 0, NULL) < 0
+				|| swr_init(fSwrContext) < 0) {
+				swr_free(&fSwrContext);
+				return B_NO_INIT;
+			}
+		}
 	} else {
 		TRACE("  UNSUPPORTED MEDIA TYPE!\n");
 		return B_NOT_SUPPORTED;
@@ -475,9 +626,25 @@ AVCodecEncoder::_Setup()
 		fCodecContext->mb_decision = 2;
 	}
 
-	// Unfortunately, we may fail later, when we try to open the codec
-	// for real... but we need to delay this because we still allow
-	// parameter/quality changes.
+	// Open the codec now: some file formats store the codec's header data
+	// (FLAC STREAMINFO, AAC AudioSpecificConfig, the Vorbis and Theora
+	// headers) in their header, which the writer writes before the first
+	// Encode(). A parameter change runs this again and passes the new data.
+	// If the codec cannot be opened, Encode() fails, as before.
+	if (_OpenCodecIfNeeded()) {
+		if (fCodecContext->extradata_size > 0) {
+			WriteTrackInfo(kCodecHeaderTrackInfo, fCodecContext->extradata,
+				fCodecContext->extradata_size);
+		}
+		// Some file formats derive an audio stream's time base from it, and
+		// it is not fixed for every codec (FLAC).
+		if (fInputFormat.type == B_MEDIA_RAW_AUDIO
+			&& fCodecContext->frame_size > 0) {
+			WriteTrackInfo(kCodecFrameSizeTrackInfo,
+				&fCodecContext->frame_size,
+				sizeof(fCodecContext->frame_size));
+		}
+	}
 	return B_OK;
 }
 
@@ -493,7 +660,12 @@ AVCodecEncoder::_OpenCodecIfNeeded()
 
 	fCodecContext->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
 
-	// Some codecs need this to be set before open
+	// Some codecs need this to be set before open. A codec context opened
+	// before (the parameters changed) left its buffers in the frame; the
+	// video frame counter (pts) set by _Setup() stays.
+	int64_t pts = fFrame->pts;
+	av_frame_unref(fFrame);
+	fFrame->pts = pts;
 	fFrame->format = fCodecContext->pix_fmt;
 	fFrame->width = fCodecContext->width;
 	fFrame->height = fCodecContext->height;
@@ -597,10 +769,40 @@ AVCodecEncoder::_EncodeAudio(const uint8* buffer, size_t bufferSize,
 	int result;
 	if (buffer != NULL) {
 		av_frame_unref(fFrame);
+
+		// av_frame_unref() also cleared the sample format and the channel
+		// layout. The frame does not own the samples, so
+		// avcodec_send_frame() copies them, and it needs both to allocate
+		// the copy: without them every frame failed with EINVAL.
+		fFrame->format = fCodecContext->sample_fmt;
+		fFrame->sample_rate = fCodecContext->sample_rate;
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+		if (av_channel_layout_copy(&fFrame->ch_layout,
+				&fCodecContext->ch_layout) < 0) {
+			av_packet_free(&packet);
+			return B_NO_MEMORY;
+		}
+#else
+		fFrame->channel_layout = fCodecContext->channel_layout;
+		fFrame->channels = fCodecContext->channels;
+#endif
 		fFrame->nb_samples = frameCount;
 
-		int count = avcodec_fill_audio_frame(fFrame, get_channel_count(fCodecContext),
-			fCodecContext->sample_fmt, (const uint8_t*)buffer, bufferSize, 1);
+		int count;
+		if (fSwrContext != NULL) {
+			// Convert the samples into a buffer of the frame's own.
+			count = av_frame_get_buffer(fFrame, 0);
+			if (count == 0) {
+				count = swr_convert(fSwrContext, fFrame->extended_data,
+					frameCount, &buffer, frameCount);
+				if (count != frameCount)
+					count = -1;
+			}
+		} else {
+			count = avcodec_fill_audio_frame(fFrame,
+				get_channel_count(fCodecContext), fCodecContext->sample_fmt,
+				(const uint8_t*)buffer, bufferSize, 1);
+		}
 
 		if (count < 0) {
 			TRACE("  avcodec_encode_audio() failed filling data: %d\n", count);

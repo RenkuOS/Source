@@ -47,6 +47,9 @@ static const char *kApplePartitionTypes[] = {
 	"Patches",
 	NULL
 };
+// upper limit for the number of partition map entries we look at
+static const uint32 kMaxPartitionMapEntries = 256;
+
 #if 0
 static const char *kOtherPartitionTypes[] = {
 	"Be_BFS",			// Be's BFS (not specified endian)
@@ -120,7 +123,7 @@ apple_identify_partition(int fd, partition_data *partition, void **_cookie)
 
 	TRACE(("apple: read first chunk (signature = %x)\n", descriptor->signature));
 
-	if (!descriptor->HasValidSignature())
+	if (!descriptor->HasValidSignature() || descriptor->BlockSize() <= 0)
 		return B_ERROR;
 
 	TRACE(("apple: valid partition descriptor!\n"));
@@ -150,27 +153,40 @@ apple_scan_partition(int fd, partition_data *partition, void *_cookie)
 	partition->status = B_PARTITION_VALID;
 	partition->flags |= B_PARTITION_PARTITIONING_SYSTEM
 						| B_PARTITION_READ_ONLY;
-	partition->content_size = descriptor.BlockSize() * descriptor.BlockCount();
+	partition->content_size = (off_t)(uint16)descriptor.BlockSize()
+		* (uint32)descriptor.BlockCount();
 
 	// scan all children
 
 	apple_partition_map partitionMap;
 	uint32 index = 0, cookie = 0;
-	status_t status;
+	uint32 entries = 0, maxEntries = kMaxPartitionMapEntries;
+	status_t status = B_OK;
 
-	while ((status = get_next_partition(fd, descriptor, cookie, partitionMap)) == B_OK) {
+	while (entries < maxEntries
+		&& (status = get_next_partition(fd, descriptor, cookie, partitionMap))
+			== B_OK) {
 		TRACE(("apple: found partition: name = \"%s\", type = \"%s\"\n",
 			partitionMap.name, partitionMap.type));
 
-		if (partitionMap.Start(descriptor) + partitionMap.Size(descriptor) > (uint64)partition->size) {
+		if (entries++ == 0) {
+			// the first entry tells us how many entries the map contains
+			int32 count = partitionMap.MapBlockCount();
+			if (count > 0 && (uint32)count < maxEntries)
+				maxEntries = count;
+		}
+
+		uint64 start = partitionMap.Start(descriptor);
+		uint64 size = partitionMap.Size(descriptor);
+		if (partition->size < 0 || start > (uint64)partition->size
+			|| size > (uint64)partition->size - start) {
 			TRACE(("apple: child partition exceeds existing space (%lld bytes)\n",
-				partitionMap.Size(descriptor)));
+				size));
 			continue;
 		}
 
 		partition_data *child = create_child_partition(partition->id, index++,
-			partition->offset + partitionMap.Start(descriptor),
-			partitionMap.Size(descriptor), -1);
+			partition->offset + start, size, -1);
 		if (child == NULL) {
 			TRACE(("apple: Creating child at index %ld failed\n", index - 1));
 			return B_ERROR;

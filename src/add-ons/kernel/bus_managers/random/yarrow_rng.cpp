@@ -10,6 +10,7 @@
 
 #include <stdlib.h>
 #include <thread.h>
+#include <util/Random.h>
 
 
 //#define TRACE_DRIVER
@@ -149,6 +150,15 @@ reseed(ch_randgen *prandgen, const uint32 initTimes)
 	OCTET x, y;
 
 	x.Q[0] = 0;
+
+	// Seed values from the CPU's random number instructions first, if it has
+	// working ones: unlike the timing below, they are real entropy.
+	for (i = 4 * initTimes; i; i--) {
+		uint64 value;
+		if (!hardware_random_value(&value))
+			break;
+		chseed(prandgen, value);
+	}
 
 	for (j = initTimes; j; j--) {
 		for (i = NK * initTimes; i; i--) {
@@ -295,6 +305,11 @@ yarrow_init()
 	sRandomEnv = new_chrand(8);
 	if (sRandomEnv == NULL)
 		return B_NO_MEMORY;
+
+	uint64 value;
+	dprintf("random: %s\n", hardware_random_value(&value)
+		? "seeded from the CPU's random number instructions"
+		: "no CPU random number instructions, seeded from timing only");
 	return B_OK;
 }
 

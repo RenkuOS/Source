@@ -115,11 +115,21 @@ HIDDevice::HIDDevice(uint16 descriptorAddress, i2c_device_interface* i2c,
 		return;
 	}
 
-	// We pad the allocation size so that we can always read 32 bits at a time
-	// (as done in HIDReportItem) without the need for an additional boundary
-	// check. We don't increase the transfer buffer size though as to not expose
-	// this implementation detail onto the device when scheduling transfers.
-	fTransferBuffer = (uint8 *)malloc(fDescriptor.wMaxInputLength + 3);
+	// The input register always starts with a 2 byte length.
+	if (fDescriptor.wMaxInputLength < 2) {
+		TRACE_ALWAYS("invalid maximum input length %" B_PRIu16 "\n",
+			fDescriptor.wMaxInputLength);
+		fStatus = B_BAD_DATA;
+		return;
+	}
+
+	// The buffer has to hold both what the device may send as input and any
+	// report the descriptor declares, behind the 2 byte length. The
+	// allocation keeps its old 3 byte padding, which is not part of the
+	// transfer buffer size and so never exposed to the device.
+	fTransferBufferSize = max_c((size_t)fDescriptor.wMaxInputLength,
+		fParser.MaxReportSize() + 2);
+	fTransferBuffer = (uint8 *)malloc(fTransferBufferSize + 3);
 	if (fTransferBuffer == NULL) {
 		TRACE_ALWAYS("failed to allocate transfer buffer\n");
 		fStatus = B_NO_MEMORY;
@@ -138,9 +148,9 @@ HIDDevice::HIDDevice(uint16 descriptorAddress, i2c_device_interface* i2c,
 	for (uint32 i = 0; i < fParser.CountReports(HID_REPORT_TYPE_FEATURE); i++) {
 		HIDReport *report = fParser.ReportAt(HID_REPORT_TYPE_FEATURE, i);
 
-		// try to toggle trackpad into a mouse emulated mode
-		// we may remove this once we are capable to handle multitouch events
-		// some trackpads ignore this feature, however
+		// Toggle a trackpad into mouse mode: some trackpads ignore this, but
+		// most then work as a mouse. TouchpadProtocolHandler switches a
+		// Precision Touchpad to touchpad mode again when it takes it.
 		HIDReportItem *deviceMode = report->FindItem(B_HID_USAGE_PAGE_DIGITIZER,
 			B_HID_UID_DIG_DEVICE_MODE);
 
@@ -330,8 +340,12 @@ HIDDevice::_FetchInput()
 	// An input report is read without writing the input register first
 	// (HID over I2C 1.0, section 6.1.3). Some devices accept the register,
 	// others, like the Goodix touchpad 27c6:01e0, then return no report.
+	if (fInputReady != NULL)
+		fInputReady->BeginRead();
 	status_t status = _FetchBuffer(NULL, 0, fTransferBuffer,
 		fDescriptor.wMaxInputLength);
+	if (fInputReady != NULL)
+		fInputReady->EndRead();
 	if (status != B_OK) {
 		atomic_set(&fTransferScheduled, 0);
 		ERROR("failed to fetch HID report\n");
@@ -340,10 +354,11 @@ HIDDevice::_FetchInput()
 
 	uint16 actualLength = fTransferBuffer[0] | (fTransferBuffer[1] << 8);
 
+	// the length comes from the device, it can't be more than was read
 	if (actualLength <= 2 || actualLength == 0xffff)
 		actualLength = 0;
 	else
-		actualLength -= 2;
+		actualLength = min_c(actualLength, fDescriptor.wMaxInputLength) - 2;
 
 	atomic_set(&fTransferScheduled, 0);
 
@@ -549,16 +564,25 @@ HIDDevice::_WriteReport(uint8 type, uint8 id, void *data, size_t reportSize)
 	cmd[dataOffset++] = fDescriptor.wDataRegister >> 8;
 
 	size_t bufferLength = reportSize + 1 + 2;
+	if (bufferLength > 0xffff)
+		return B_BAD_VALUE;
 
-	fTransferBuffer[0] = bufferLength & 0x00ff;
-	fTransferBuffer[1] = (bufferLength & 0xff00) >> 8;
-	fTransferBuffer[2] = id;
+	// Use a buffer of our own: the transfer buffer may be smaller than an
+	// output or feature report, and is used concurrently for input.
+	uint8 *buffer = (uint8 *)malloc(bufferLength);
+	if (buffer == NULL)
+		return B_NO_MEMORY;
 
-	memcpy(fTransferBuffer + 3, data, reportSize);
+	buffer[0] = bufferLength & 0x00ff;
+	buffer[1] = (bufferLength & 0xff00) >> 8;
+	buffer[2] = id;
+
+	memcpy(buffer + 3, data, reportSize);
 
 	status_t status = _ExecCommand(I2C_OP_WRITE_STOP, cmd, cmdLength,
-		fTransferBuffer, bufferLength);
+		buffer, bufferLength);
 
+	free(buffer);
 	return status;
 }
 
@@ -587,6 +611,8 @@ HIDDevice::_FetchReport(uint8 type, uint8 id, size_t reportSize)
 	cmd[dataOffset++] = fDescriptor.wDataRegister >> 8;
 
 	size_t bufferLength = reportSize + reportIdLength + 2;
+	if (bufferLength > fTransferBufferSize)
+		return B_BAD_VALUE;
 
 	status_t status = _FetchBuffer(cmd, cmdLength, fTransferBuffer,
 		bufferLength);
@@ -601,7 +627,7 @@ HIDDevice::_FetchReport(uint8 type, uint8 id, size_t reportSize)
 	if (actualLength <= 2 || actualLength == 0xffff || bufferLength == 0)
 		actualLength = 0;
 	else
-		actualLength -= 2;
+		actualLength = min_c(actualLength, bufferLength) - 2;
 
 	atomic_set(&fTransferScheduled, 0);
 

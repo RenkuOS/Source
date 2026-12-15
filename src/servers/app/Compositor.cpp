@@ -364,9 +364,9 @@ Compositor::_CompositeDamage(BRegion* present)
 			window = window->NextWindow(workspace)) {
 		if (!window->IsHidden()
 			&& window->ServerWindow()->IsDirectlyAccessing()) {
-			BRegion content;
-			window->GetContentRegion(&content);
-			direct.Include(&content);
+			// We only hold the window lock for reading: use the region
+			// SetClipping() stored, not the lazily rebuilt one.
+			direct.Include(&window->CompositeContentRegion());
 		}
 	}
 	damage.Include(&direct);
@@ -430,6 +430,15 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 		return;
 
 	RenderingBuffer* target = interface->DrawingBuffer();
+	// All the drawing below writes 32 bit pixels: without the back buffer
+	// (it can fail to be allocated on a mode change), the front buffer may
+	// have another color space.
+	if (target == NULL || target->Bits() == NULL
+		|| (target->ColorSpace() != B_RGB32
+			&& target->ColorSpace() != B_RGBA32)) {
+		interface->UnlockParallelAccess();
+		return;
+	}
 
 	BAutolock wobbleLocker(fWobbleLock);
 
@@ -1473,6 +1482,7 @@ Compositor::_BlendEdges(RenderingBuffer* target, Window* window,
 					|| corner.kind == WindowShape::RIGHT_BOTTOM) {
 					row = corner.radius - 1 - row;
 				}
+				row = max_c(0, min_c(row, corner.radius - 1));
 
 				const uint8* src = buffer.PixelAt(rect.left, y);
 				uint8* dst = bits + y * bytesPerRow + rect.left * 4;
@@ -1482,6 +1492,7 @@ Compositor::_BlendEdges(RenderingBuffer* target, Window* window,
 						|| corner.kind == WindowShape::RIGHT_BOTTOM) {
 						column = corner.radius - 1 - column;
 					}
+					column = max_c(0, min_c(column, corner.radius - 1));
 
 					uint32 cover = coverage[row * corner.radius + column]
 						* alpha / 255;
@@ -1681,6 +1692,19 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 // #pragma mark - wobbling windows
 
 
+/*!	Huge windows don't wobble: their masks need two bytes per pixel, and
+	are built again on every step their size changes.
+*/
+static bool
+can_wobble(Window* window)
+{
+	const BRect frame = window->Shape().Bounds();
+	return frame.IsValid()
+		&& (uint64)(frame.IntegerWidth() + 1) * (frame.IntegerHeight() + 1)
+			<= 4096 * 4096;
+}
+
+
 /*!	Adds a wobble for \a window, not yet started. The wobble lock must be
 	held.
 */
@@ -1706,6 +1730,9 @@ Compositor::_NewWobble(Window* window)
 void
 Compositor::StartWobble(Window* window, BPoint grab, uint8 wobbliness)
 {
+	if (!can_wobble(window))
+		return;
+
 	{
 		BAutolock _(fWobbleLock);
 
@@ -1730,6 +1757,9 @@ Compositor::StartWobble(Window* window, BPoint grab, uint8 wobbliness)
 void
 Compositor::StartZoomWobble(Window* window, uint8 wobbliness)
 {
+	if (!can_wobble(window))
+		return;
+
 	{
 		BAutolock _(fWobbleLock);
 
@@ -1920,6 +1950,10 @@ Compositor::_StepWobbles()
 			}
 			alive = false;
 		}
+
+		// it may have grown too big to wobble meanwhile
+		if (alive && !can_wobble(window))
+			alive = false;
 
 		if (alive) {
 			if (!wobble->ready)
@@ -2207,12 +2241,14 @@ Compositor::_InitWobbleMasks(Wobble* wobble)
 					|| corner.kind == WindowShape::RIGHT_BOTTOM) {
 					row = corner.radius - 1 - row;
 				}
+				row = max_c(0, min_c(row, corner.radius - 1));
 				for (int32 x = rect.left; x <= rect.right; x++) {
 					int32 column = x - (int32)corner.frame.left;
 					if (corner.kind == WindowShape::RIGHT_TOP
 						|| corner.kind == WindowShape::RIGHT_BOTTOM) {
 						column = corner.radius - 1 - column;
 					}
+					column = max_c(0, min_c(column, corner.radius - 1));
 					wobble->coverage[(size_t)(y - top) * width + x - left]
 						= coverage[row * corner.radius + column];
 				}

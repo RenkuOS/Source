@@ -64,11 +64,14 @@ int
 main(int argc, const char* const* argv)
 {
 	BNetAddress netAddr;
+#ifdef B_HAIKU_32_BIT
+	// BeOS R5 binary compatibility fixes the size on 32-bit only.
 	if (sizeof(netAddr) != 52) {
 		fprintf(stderr, "expected sizeof(netAddr) to be 52 - is %ld\n",
 			sizeof(netAddr));
 		exit(1);
 	}
+#endif
 
 	netAddr.SetTo("localhost", 123);
 	checkNetAddr(netAddr, htonl(0x7F000001), htons(123));
@@ -87,6 +90,12 @@ main(int argc, const char* const* argv)
 	sockaddr.sin_port = htons(54321);
 	netAddr.SetTo(sockaddr);
 	checkNetAddr(netAddr, htonl(0x7F000001), htons(54321));
+
+	if (netAddr.SetTo("localhost", "tcp", "ftp") != B_OK) {
+		fprintf(stderr, "failed to set localhost address for tcp/ftp\n");
+		exit(1);
+	}
+	checkNetAddr(netAddr, htonl(0x7F000001), htons(21));
 
 	printf("Everything went fine.\n");
 	
