@@ -589,6 +589,34 @@ release_read_seqlock(seqlock* lock, uint32 count)
 }
 
 
+/*!	Similar to find_free_message(), but expects the interrupts to be disabled
+	already.
+*/
+static void
+find_free_message_interrupts_disabled(int32 currentCPU,
+	struct smp_msg** _message)
+{
+	TRACE("find_free_message_interrupts_disabled: entry\n");
+
+	acquire_write_spinlock_cpu(currentCPU, &sFreeMessageSpinlock);
+	while (sFreeMessageCount <= 0) {
+		release_write_spinlock(&sFreeMessageSpinlock);
+		process_all_pending_ici(currentCPU);
+		cpu_pause();
+		acquire_write_spinlock_cpu(currentCPU, &sFreeMessageSpinlock);
+	}
+
+	*_message = sFreeMessages;
+	sFreeMessages = (*_message)->next;
+	sFreeMessageCount--;
+
+	release_write_spinlock(&sFreeMessageSpinlock);
+
+	TRACE("find_free_message_interrupts_disabled: returning msg %p\n",
+		*_message);
+}
+
+
 /*!	Finds a free message and gets it.
 	NOTE: has side effect of disabling interrupts
 	return value is the former interrupt state
@@ -599,6 +627,16 @@ find_free_message(struct smp_msg** msg)
 	TRACE("find_free_message: entry\n");
 
 	cpu_status state;
+
+	if (!are_interrupts_enabled()) {
+		// The caller already has interrupts off (for example, a signal
+		// sent with signal_lock held). The ICIs that free messages can't
+		// interrupt us then, so handle our own while we wait, or this CPU
+		// waits forever on messages queued for it.
+		state = disable_interrupts();
+		find_free_message_interrupts_disabled(smp_get_current_cpu(), msg);
+		return state;
+	}
 
 retry:
 	while (sFreeMessageCount <= 0) {
@@ -626,34 +664,6 @@ retry:
 	TRACE("find_free_message: returning msg %p\n", *msg);
 
 	return state;
-}
-
-
-/*!	Similar to find_free_message(), but expects the interrupts to be disabled
-	already.
-*/
-static void
-find_free_message_interrupts_disabled(int32 currentCPU,
-	struct smp_msg** _message)
-{
-	TRACE("find_free_message_interrupts_disabled: entry\n");
-
-	acquire_write_spinlock_cpu(currentCPU, &sFreeMessageSpinlock);
-	while (sFreeMessageCount <= 0) {
-		release_write_spinlock(&sFreeMessageSpinlock);
-		process_all_pending_ici(currentCPU);
-		cpu_pause();
-		acquire_write_spinlock_cpu(currentCPU, &sFreeMessageSpinlock);
-	}
-
-	*_message = sFreeMessages;
-	sFreeMessages = (*_message)->next;
-	sFreeMessageCount--;
-
-	release_write_spinlock(&sFreeMessageSpinlock);
-
-	TRACE("find_free_message_interrupts_disabled: returning msg %p\n",
-		*_message);
 }
 
 
