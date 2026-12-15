@@ -776,9 +776,9 @@ CookieTest::ExplodeTest()
 		// Normal cookies
 		{ "name=value", "http://www.example.com/path/path",
 			{  true,    "name",  "value", "www.example.com", "/path",   false,   false,   true,   BDateTime() } },
-		{ "name=value; domain=example.com; path=/; secure", "http://www.example.com/path/path",
+		{ "name=value; domain=example.com; path=/; secure", "https://www.example.com/path/path",
 			{  true,    "name",  "value",   "example.com",   "/"    ,   true,    false,   true,   BDateTime() } },
-		{ "name=value; httponly; secure", "http://www.example.com/path/path",
+		{ "name=value; httponly; secure", "https://www.example.com/path/path",
 			{  true,    "name",  "value", "www.example.com", "/path",   true,    true,    true,   BDateTime() } },
 		{ "name=value; expires=Wed, 20-Feb-2013 20:00:00 UTC", "http://www.example.com/path/path",
 			{  true,    "name",  "value", "www.example.com", "/path",   false,   false,   false,
@@ -794,8 +794,11 @@ CookieTest::ExplodeTest()
 		{ "name=value; path=/\tevil", "http://www.example.com/path/path",
 			{  false,   "name",  "value", "www.example.com", "/path",   false,   false,   true,   BDateTime() } },
 		// Valid cookie with bad form
-		{ "name=  ;  domain   =example.com  ;path=/;  secure = yup  ; blahblah ;)", "http://www.example.com/path/path",
+		{ "name=  ;  domain   =example.com  ;path=/;  secure = yup  ; blahblah ;)", "https://www.example.com/path/path",
 			{  true,    "name",  "",   "example.com",   "/"    ,   true,    false,   true,   BDateTime() } },
+		// Secure cookie set over http (invalid)
+		{ "name=value; secure", "http://www.example.com/path/path",
+			{  false,   "name",  "value", "www.example.com", "/path",   true,    false,   true,   BDateTime() } },
 		// Invalid path
 		{ "name=value; path=invalid", "http://www.example.com/path/path",
 			{  false,    "name",  "value", "www.example.com", "/path",   false,   false,   true,   BDateTime() } },
@@ -835,6 +838,42 @@ CookieTest::ExplodeTest()
 			CPPUNIT_ASSERT_EQUAL(tests[i].expected.expire.Time_t(),
 				cookie.ExpirationDate());
 	}
+}
+
+
+// draft-ietf-httpbis-rfc6265bis-22, section 5.7, step 16: an insecure
+// connection must not replace or shadow a Secure cookie.
+void
+CookieTest::SecureOverwriteTest()
+{
+	BNetworkCookieJar jar;
+	const BUrl secureUrl("https://www.example.com/login", true);
+	const BUrl url("http://www.example.com/login", true);
+
+	CPPUNIT_ASSERT(jar.AddCookie("s=1; Secure; Path=/login", secureUrl)
+		== B_OK);
+
+	CPPUNIT_ASSERT(jar.AddCookie("s=2; Path=/login", url) == B_NOT_ALLOWED);
+	CPPUNIT_ASSERT(jar.AddCookie("s=3; Path=/login/en", url)
+		== B_NOT_ALLOWED);
+	CPPUNIT_ASSERT(jar.AddCookie("s=4; Domain=example.com; Path=/login", url)
+		== B_NOT_ALLOWED);
+
+	// Paths the Secure cookie does not cover, and other names, are allowed.
+	CPPUNIT_ASSERT(jar.AddCookie("s=5; Path=/", url) == B_OK);
+	CPPUNIT_ASSERT(jar.AddCookie("t=1; Path=/login", url) == B_OK);
+
+	int count = 0;
+	const BNetworkCookie* cookie;
+	for (BNetworkCookieJar::Iterator it = jar.GetIterator();
+			(cookie = it.Next()) != NULL;) {
+		count++;
+		if (cookie->Name() == "s" && cookie->Path() == "/login") {
+			CPPUNIT_ASSERT(cookie->Secure());
+			CPPUNIT_ASSERT_EQUAL(BString("1"), cookie->Value());
+		}
+	}
+	CPPUNIT_ASSERT_EQUAL(3, count);
 }
 
 
@@ -882,6 +921,8 @@ CookieTest::AddTests(BTestSuite& parent)
 		"CookieTest::MaxAgeParsingTest", &CookieTest::MaxAgeParsingTest));
 	suite.addTest(new CppUnit::TestCaller<CookieTest>(
 		"CookieTest::ExplodeTest", &CookieTest::ExplodeTest));
+	suite.addTest(new CppUnit::TestCaller<CookieTest>(
+		"CookieTest::SecureOverwriteTest", &CookieTest::SecureOverwriteTest));
 
 	parent.addTest("CookieTest", &suite);
 }

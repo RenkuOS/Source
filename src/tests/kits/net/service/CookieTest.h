@@ -39,6 +39,7 @@ public:
 			void			PersistantTest();
 			void			OverwriteTest();
 			void			OrderTest();
+			void			SecureOverwriteTest();
 
 			void			ExpireParsingTest();
 			void			PathMatchingTest();
