@@ -90,7 +90,8 @@ DirectoryIterator::GetNext(char* name, size_t* _nameLength, ino_t* _id,
 	size_t utf16CodeUnitCount = EXFAT_FILENAME_MAX_LENGTH / sizeof(uint16);
 	uint16 utf16Name[utf16CodeUnitCount];
 	status_t status = _GetNext(utf16Name, &utf16CodeUnitCount, _id, visitor);
-	if (status == B_OK && utf16CodeUnitCount > 0) {
+	if (status == B_OK) {
+		// _GetNext() made sure that the name is complete and not empty
 		ssize_t lengthOrStatus = utf16le_to_utf8(utf16Name, utf16CodeUnitCount,
 			name, *_nameLength);
 		if (lengthOrStatus < 0) {
@@ -243,6 +244,11 @@ DirectoryIterator::_GetNext(uint16* utf16Name, size_t* _codeUnitCount,
 		} else if (fCurrent->type == EXFAT_ENTRY_TYPE_FILENAME) {
 			chunkCount--;
 			size_t utf16Length = sizeof(fCurrent->file_name.name);
+			if (nameIndex + utf16Length / sizeof(uint16) > nameMax) {
+				// more name entries than fit into the buffer
+				status = B_BAD_DATA;
+				break;
+			}
 			memcpy(utf16Name + nameIndex, fCurrent->file_name.name, utf16Length);
 			nameIndex += utf16Length / sizeof(uint16);
 			TRACE("DirectoryIterator::_GetNext() Filename index: %zu\n",
@@ -253,6 +259,15 @@ DirectoryIterator::_GetNext(uint16* utf16Name, size_t* _codeUnitCount,
 
 		if (chunkCount == 0 || nameIndex >= nameMax)
 			break;
+	}
+
+	// The name length must not be zero, and the name entries must have
+	// supplied all of it; otherwise the caller would use uninitialized
+	// parts of the name buffer.
+	if (status == B_OK
+		&& (*_codeUnitCount == 0 || *_codeUnitCount > nameIndex)) {
+		*_codeUnitCount = 0;
+		status = B_BAD_DATA;
 	}
 
 #ifdef TRACE_EXFAT

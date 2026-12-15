@@ -9614,10 +9614,12 @@ _user_read_link(int fd, const char* userPath, char* userBuffer,
 		status_t status = user_copy_name(path, userPath, B_PATH_NAME_LENGTH);
 		if (status != B_OK)
 			return status;
-
-		if (bufferSize > B_PATH_NAME_LENGTH)
-			bufferSize = B_PATH_NAME_LENGTH;
 	}
+
+	// The file system writes into our kernel buffer, so the size must never
+	// exceed it, no matter how the symlink is specified.
+	if (bufferSize > linkBuffer.BufferSize())
+		bufferSize = linkBuffer.BufferSize();
 
 	size_t newBufferSize = bufferSize;
 	status_t status = common_read_link(fd, userPath ? path : NULL, buffer,
