@@ -146,5 +146,8 @@ int nvmm_vlapic_read(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
 int nvmm_vlapic_write(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
     uint64_t reg, uint64_t val);
 int nvmm_vlapic_msi(struct nvmm_machine *mach, uint64_t addr, uint32_t data);
+int nvmm_vioapic_read(struct nvmm_machine *mach, uint32_t reg, uint64_t *val);
+int nvmm_vioapic_write(struct nvmm_machine *mach, uint32_t reg, uint64_t val);
+int nvmm_vioapic_set_irq(struct nvmm_machine *mach, int irq, bool level);
 
 #endif /* _LIBNVMM_H_ */

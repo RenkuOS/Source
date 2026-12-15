@@ -18,7 +18,7 @@
 #include <string.h>
 
 /* =========================================================================
- * APIC destination matching & vLAPIC / MSI pure logic
+ * vIOAPIC pure logic
  * ========================================================================= */
 
 /*
@@ -30,6 +30,17 @@
  * layout Linux uses in flat mode). Guests that program a custom LDR or use
  * cluster mode are not modeled here and would need LDR/DFR passed in.
  */
+
+#define NVMM_VIOAPIC_RTE_VECTOR_MASK	0x00000000000000FFULL
+#define NVMM_VIOAPIC_RTE_DELMODE_SHIFT	8
+#define NVMM_VIOAPIC_RTE_DELMODE_MASK	0x0000000000000700ULL
+#define NVMM_VIOAPIC_RTE_DESTMODE	(1ULL << 11)
+#define NVMM_VIOAPIC_RTE_DELIVS		(1ULL << 12)
+#define NVMM_VIOAPIC_RTE_POLARITY	(1ULL << 13)
+#define NVMM_VIOAPIC_RTE_REMOTE_IRR	(1ULL << 14)
+#define NVMM_VIOAPIC_RTE_TRIGMODE	(1ULL << 15)
+#define NVMM_VIOAPIC_RTE_MASK		(1ULL << 16)
+#define NVMM_VIOAPIC_RTE_DEST_SHIFT	56
 static inline bool
 nvmm_vioapic_dest_matches(uint8_t dest, uint8_t dest_mode, uint32_t apic_id)
 {
@@ -45,6 +56,117 @@ nvmm_vioapic_dest_matches(uint8_t dest, uint8_t dest_mode, uint32_t apic_id)
 		return false;
 	return ((uint32_t)dest & (1U << apic_id)) != 0;
 }
+
+static inline bool
+nvmm_vioapic_rte_delmode_supported(uint64_t rte)
+{
+	uint64_t delmode = (rte & NVMM_VIOAPIC_RTE_DELMODE_MASK)
+	    >> NVMM_VIOAPIC_RTE_DELMODE_SHIFT;
+	/* Only Fixed (0) and Lowest Priority (1) deliver vectors via IRR/EOI */
+	return delmode == 0ULL || delmode == 1ULL;
+}
+
+static inline uint64_t
+nvmm_vioapic_rte_write_lo(uint64_t old_rte, uint32_t new_lo,
+    bool pin_asserted, bool *should_inject)
+{
+	const uint64_t ro_mask = NVMM_VIOAPIC_RTE_DELIVS |
+	    NVMM_VIOAPIC_RTE_REMOTE_IRR;
+	uint64_t rte = (old_rte & 0xFFFFFFFF00000000ULL) |
+	    ((uint64_t)new_lo & ~ro_mask) | (old_rte & ro_mask);
+
+	if ((rte & NVMM_VIOAPIC_RTE_TRIGMODE) == 0) {
+		/* Edge-triggered pins never hold Remote-IRR */
+		rte &= ~NVMM_VIOAPIC_RTE_REMOTE_IRR;
+	}
+
+	bool inject = false;
+	if ((rte & NVMM_VIOAPIC_RTE_TRIGMODE) != 0 &&
+	    (rte & NVMM_VIOAPIC_RTE_MASK) == 0 &&
+	    (rte & NVMM_VIOAPIC_RTE_REMOTE_IRR) == 0 &&
+	    nvmm_vioapic_rte_delmode_supported(rte) &&
+	    pin_asserted) {
+		uint8_t vec = (uint8_t)(rte & NVMM_VIOAPIC_RTE_VECTOR_MASK);
+		if (vec >= 16U) {
+			rte |= NVMM_VIOAPIC_RTE_REMOTE_IRR;
+			inject = true;
+		}
+	}
+
+	if (should_inject != NULL)
+		*should_inject = inject;
+	return rte;
+}
+
+static inline bool
+nvmm_vioapic_set_irq_eval(uint64_t *rte, uint32_t *irr_mask,
+    uint8_t pin, bool level_high)
+{
+	if (pin >= 32U)
+		return false;
+
+	uint32_t bit = 1U << pin;
+	bool prev_high = (*irr_mask & bit) != 0;
+
+	if (level_high)
+		*irr_mask |= bit;
+	else
+		*irr_mask &= ~bit;
+
+	if (!level_high)
+		return false;
+
+	if ((*rte & NVMM_VIOAPIC_RTE_MASK) != 0)
+		return false;
+
+	if (!nvmm_vioapic_rte_delmode_supported(*rte))
+		return false;
+
+	uint8_t vec = (uint8_t)(*rte & NVMM_VIOAPIC_RTE_VECTOR_MASK);
+	if (vec < 16U)
+		return false;
+
+	if ((*rte & NVMM_VIOAPIC_RTE_TRIGMODE) != 0) {
+		/* Level-triggered: inject once until EOI clears Remote-IRR */
+		if ((*rte & NVMM_VIOAPIC_RTE_REMOTE_IRR) != 0)
+			return false;
+		*rte |= NVMM_VIOAPIC_RTE_REMOTE_IRR;
+		return true;
+	}
+
+	/* Edge-triggered: inject only on 0 -> 1 rising edge */
+	return !prev_high;
+}
+
+static inline bool
+nvmm_vioapic_eoi_eval(uint64_t *rte, uint32_t irr_mask,
+    uint8_t pin, uint8_t vector)
+{
+	if (pin >= 32U)
+		return false;
+
+	if ((*rte & NVMM_VIOAPIC_RTE_TRIGMODE) == 0)
+		return false;
+	if ((uint8_t)(*rte & NVMM_VIOAPIC_RTE_VECTOR_MASK) != vector)
+		return false;
+	if ((*rte & NVMM_VIOAPIC_RTE_REMOTE_IRR) == 0)
+		return false;
+
+	*rte &= ~NVMM_VIOAPIC_RTE_REMOTE_IRR;
+
+	if ((irr_mask & (1U << pin)) != 0 &&
+	    (*rte & NVMM_VIOAPIC_RTE_MASK) == 0 &&
+	    vector >= 16U) {
+		*rte |= NVMM_VIOAPIC_RTE_REMOTE_IRR;
+		return true;
+	}
+
+	return false;
+}
+
+/* =========================================================================
+ * vLAPIC & MSI pure logic
+ * ========================================================================= */
 
 #define NVMM_VLAPIC_REG_ID		0x0020U
 #define NVMM_VLAPIC_REG_VER		0x0030U
