@@ -28,15 +28,6 @@
 
 
 static const uint32 kMsgReadyToRun = 'rdyr';
-// How long an auto-join attempt may take before the next scan starts another
-// one. Each attempt that fails doubles it, so a network that cannot be joined
-// (wrong password, the supplicant asking for one) is not joined again every
-// few seconds.
-static const bigtime_t kMinAutoJoinTimeout = 60000000LL;
-static const bigtime_t kMaxAutoJoinTimeout = 300000000LL;
-// No auto-join while the user joins a network, for instance while he types
-// its password.
-static const bigtime_t kUserJoinTimeout = 120000000LL;
 
 
 AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device,
@@ -48,10 +39,6 @@ AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device,
 	fSLAACClient(NULL),
 	fDHCPv6Client(NULL),
 	fLastMediaStatus(0),
-	fJoiningNetwork(false),
-	fConfigured(false),
-	fJoinStarted(0),
-	fJoinTimeout(kMinAutoJoinTimeout),
 	fAutoIPv4(autoIPv4),
 	fAutoIPv6(autoIPv6)
 {
@@ -202,6 +189,8 @@ AutoconfigLooper::_ReadyToRun()
 			_ConfigureIPv4();
 		if (fAutoIPv6)
 			_ConfigureIPv6();
+		if (!fAutoIPv4 && !fAutoIPv6)
+			fAutoJoin.OnInterfaceConfigured();
 
 		// Also make sure we don't spuriously try to configure again from
 		// a link changed notification that might race us.
@@ -243,11 +232,18 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 				break;
 
 			if ((fLastMediaStatus & IFM_ACTIVE) == 0 && (media & IFM_ACTIVE) != 0) {
+				fAutoJoin.OnLinkUp();
 				// Reconfigure the interface when we have a link again
 				if (fAutoIPv4)
 					_ConfigureIPv4();
 				if (fAutoIPv6)
 					_ConfigureIPv6();
+				if (!fAutoIPv4 && !fAutoIPv6) {
+					// Static addressing needs no DHCP/SLAAC completion; mark
+					// configured on link-up so OnLinkDown() clears the join
+					// lockout cleanly.
+					fAutoJoin.OnInterfaceConfigured();
+				}
 			} else if ((media & IFM_ACTIVE) == 0) {
 				_RemoveClient();
 				_RemoveSLAAC();
@@ -255,9 +251,7 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 				// A link that worked may be re-joined on the next scan; one
 				// that never got an address (the WPA handshake failed) waits
 				// for the timeout of its attempt.
-				if (fConfigured)
-					fJoiningNetwork = false;
-				fConfigured = false;
+				fAutoJoin.OnLinkDown();
 			}
 
 			fLastMediaStatus = media;
@@ -266,24 +260,17 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 
 		case B_NETWORK_WLAN_SCANNED:
 		{
-			if ((fLastMediaStatus & IFM_ACTIVE) != 0
-				|| (fJoiningNetwork
-					&& system_time() - fJoinStarted < fJoinTimeout)) {
+			uint32_t sequence = 0;
+			if (!fAutoJoin.OnScan(system_time(),
+					(fLastMediaStatus & IFM_ACTIVE) != 0, sequence)) {
 				// We already have a link or are already joining.
 				break;
 			}
 
-			// One attempt in flight; if it has not produced a link within
-			// fJoinTimeout (wrong network, supplicant gave up, ...), the
-			// next scan notification retries, after a longer wait.
-			if (fJoiningNetwork)
-				fJoinTimeout = min_c(fJoinTimeout * 2, kMaxAutoJoinTimeout);
-			fJoiningNetwork = true;
-			fJoinStarted = system_time();
-
 			BMessage message(kMsgAutoJoinNetwork);
 			message.AddString("device", fDevice);
-			fTarget.SendMessage(&message);
+			message.AddUInt32("sequence", (uint32)sequence);
+			fTarget.SendMessage(&message, this);
 			break;
 		}
 	}
@@ -307,15 +294,20 @@ AutoconfigLooper::MessageReceived(BMessage* message)
 			break;
 
 		case kMsgUserJoiningNetwork:
-			fJoiningNetwork = true;
-			fJoinStarted = system_time();
-			fJoinTimeout = max_c(fJoinTimeout, kUserJoinTimeout);
+			fAutoJoin.OnUserJoining(system_time());
 			break;
 
 		case kMsgInterfaceConfigured:
-			fConfigured = true;
-			fJoinTimeout = kMinAutoJoinTimeout;
+			fAutoJoin.OnInterfaceConfigured();
 			break;
+
+		case kMsgAutoJoinNotStarted:
+		{
+			uint32 sequence = 0;
+			if (message->FindUInt32("sequence", &sequence) == B_OK)
+				fAutoJoin.OnAutoJoinNotStarted(sequence);
+			break;
+		}
 
 		default:
 			BLooper::MessageReceived(message);

@@ -14,6 +14,8 @@
 #include <String.h>
 #include <netinet6/in6.h>
 
+#include "AutoconfigPolicy.h"
+
 class AutoconfigClient;
 class DHCPv6Client;
 class SLAACClient;
@@ -23,6 +25,9 @@ class SLAACClient;
 static const uint32 kMsgUserJoiningNetwork = 'ujnw';
 // from the net_server: the interface got its address by DHCP
 static const uint32 kMsgInterfaceConfigured = 'ifcf';
+// from the net_server: an auto-join attempt did not start (e.g. no known AP
+// in scan results), so the next scan may retry immediately without backoff
+static const uint32 kMsgAutoJoinNotStarted = 'ajns';
 
 class AutoconfigLooper : public BLooper {
 public:
@@ -52,10 +57,7 @@ private:
 			SLAACClient*		fSLAACClient;
 			DHCPv6Client*		fDHCPv6Client;
 			int32				fLastMediaStatus;
-			bool				fJoiningNetwork;
-			bool				fConfigured;
-			bigtime_t			fJoinStarted;
-			bigtime_t			fJoinTimeout;
+			AutoJoinState		fAutoJoin;
 			bool				fAutoIPv4;
 			bool				fAutoIPv6;
 };

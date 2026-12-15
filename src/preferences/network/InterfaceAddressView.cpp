@@ -286,6 +286,17 @@ InterfaceAddressView::_UpdateSettings()
 
 	settings.SetName(fInterface.Name());
 
+	// If no settings were saved for this interface yet, preserve the default
+	// automatic configuration for the sibling address family so changing one
+	// family (e.g. disabling IPv6) does not silently disable the other.
+	if (settings.CountAddresses() == 0
+		&& (fFamily == AF_INET || fFamily == AF_INET6)) {
+		BNetworkInterfaceAddressSettings siblingAddress;
+		siblingAddress.SetFamily(fFamily == AF_INET ? AF_INET6 : AF_INET);
+		siblingAddress.SetAutoConfigure(true);
+		settings.AddAddress(siblingAddress);
+	}
+
 	// Remove previous address for family
 
 	int32 index = settings.FindFirstAddress(fFamily);
