@@ -114,7 +114,7 @@ private:
 
 	// Redirection
 	bool fMightRedirect = false;
-	int8 fRemainingRedirects;
+	uint8 fRemainingRedirects;
 
 	// Connection counter
 	std::unique_ptr<int32, CounterDeleter> fConnectionCounter;
@@ -690,7 +690,7 @@ BHttpSession::Request::Request(Request& original, const BHttpSession::Redirect& 
 		fRequest.ClearRequestBody();
 	}
 
-	fRemainingRedirects = original.fRemainingRedirects--;
+	fRemainingRedirects = original.fRemainingRedirects - 1;
 
 	// inform the parser when we do a HEAD request, so not to expect content
 	if (fRequest.Method() == BHttpMethod::Head)

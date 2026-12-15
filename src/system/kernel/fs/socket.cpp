@@ -30,7 +30,10 @@
 
 
 #define MAX_SOCKET_ADDRESS_LENGTH	(sizeof(sockaddr_storage))
-#define MAX_SOCKET_OPTION_LENGTH	128
+// Must be large enough for the largest standard socket option structure.
+// The RFC 3678 multicast group_req is 136 bytes and group_source_req is
+// 264 bytes, because sockaddr_storage is 128 bytes.
+#define MAX_SOCKET_OPTION_LENGTH	512
 #define MAX_ANCILLARY_DATA_LENGTH	1024
 
 #define GET_SOCKET_FD_OR_RETURN(fd, kernel, descriptor)	\
@@ -1227,6 +1230,12 @@ _user_getsockopt(int socket, int level, int option, void *userValue,
 
 	// copy value back to userland, not more than the caller's buffer holds
 	if (user_memcpy(userValue, value, min_c(length, userLength)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	// update the value-result length parameter, clamped to what was
+	// actually copied into the caller's buffer
+	socklen_t copiedLength = min_c(length, userLength);
+	if (user_memcpy(_length, &copiedLength, sizeof(socklen_t)) != B_OK)
 		return B_BAD_ADDRESS;
 
 	return B_OK;

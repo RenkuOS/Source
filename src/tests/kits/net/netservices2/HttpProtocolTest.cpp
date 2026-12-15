@@ -850,15 +850,14 @@ HttpIntegrationTest::MalformedFramingTest()
 		BUrl(fTestServer.BaseUrl(), BString("/malformed/valid-chunked")));
 	auto result = fSession.Execute(std::move(request));
 	CPPUNIT_ASSERT(result.Body().text.has_value());
-	CPPUNIT_ASSERT_EQUAL(std::string_view("x"), result.Body().text.value().String());
+	CPPUNIT_ASSERT(result.Body().text.value() == "x");
 
 	auto chunkedContentLengthRequest = BHttpRequest(
 		BUrl(fTestServer.BaseUrl(), BString("/valid/chunked-with-content-length")));
 	auto chunkedContentLengthResult
 		= fSession.Execute(std::move(chunkedContentLengthRequest));
 	CPPUNIT_ASSERT(chunkedContentLengthResult.Body().text.has_value());
-	CPPUNIT_ASSERT_EQUAL(std::string_view("x"),
-		chunkedContentLengthResult.Body().text.value().String());
+	CPPUNIT_ASSERT(chunkedContentLengthResult.Body().text.value() == "x");
 }
 
 

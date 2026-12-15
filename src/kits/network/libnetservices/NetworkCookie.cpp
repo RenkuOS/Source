@@ -209,6 +209,11 @@ BNetworkCookie::ParseCookieString(const BString& string, const BUrl& url)
 	if (!_CanBeSetFromUrl(url))
 		result = B_NOT_ALLOWED;
 
+	// Only a secure connection may set a Secure cookie
+	// (draft-ietf-httpbis-rfc6265bis-22, section 5.7, step 13).
+	if (Secure() && url.Protocol() != "https")
+		result = B_NOT_ALLOWED;
+
 	if (result != B_OK)
 		_Reset();
 

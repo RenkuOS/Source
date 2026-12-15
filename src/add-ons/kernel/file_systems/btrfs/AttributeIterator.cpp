@@ -56,6 +56,14 @@ AttributeIterator::GetNext(char* name, size_t* _nameLength)
 	if (status != B_OK)
 		return status;
 
+	uint32 entryLength = entries[0].Length();
+	if (entries_length < sizeof(btrfs_dir_entry)
+		|| entryLength < sizeof(btrfs_dir_entry)
+		|| entryLength > entries_length) {
+		free(entries);
+		return B_BAD_DATA;
+	}
+
 	btrfs_dir_entry* entry = entries;
 	uint16 current = 0;
 	while (current < entries_length) {
@@ -67,6 +75,11 @@ AttributeIterator::GetNext(char* name, size_t* _nameLength)
 
 	TRACE("DirectoryIterator::GetNext() entries_length %ld name_length %d\n",
 		entries_length, entry->NameLength());
+
+	if ((size_t)entry->NameLength() + 1 > *_nameLength) {
+		free(entries);
+		return B_BUFFER_OVERFLOW;
+	}
 
 	memcpy(name, entry->name, entry->NameLength());
 	name[entry->NameLength()] = '\0';

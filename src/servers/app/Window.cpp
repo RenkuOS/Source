@@ -296,10 +296,26 @@ Window::SetClipping(BRegion* stillAvailableOnScreen)
 			settings.UIColor(B_PANEL_BACKGROUND_COLOR).IsDark(),
 			settings.UIColor(B_PANEL_TEXT_COLOR));
 
+		GetContentRegion(&fCompositeContentRegion);
+
 		fTransparentRegion.MakeEmpty();
 		if (IsTransparent()) {
-			GetContentRegion(&fTransparentRegion);
+			fTransparentRegion = fCompositeContentRegion;
 			fTransparentRegion.IntersectWith(&fCompositeRegion);
+		}
+
+		// Glass is for windows with a border. A window drawing directly to
+		// its buffer, or taking over the screen, is left as it is.
+		fGlassBorderRegion.MakeEmpty();
+		fGlassContentRegion.MakeEmpty();
+		if (fLook != kDesktopWindowLook && fFeel != kDesktopWindowFeel
+			&& fLook != B_NO_BORDER_WINDOW_LOOK
+			&& (fFlags & kWindowScreenFlag) == 0
+			&& !ServerWindow()->HasDirectFrameBufferAccess()) {
+			GetContentRegion(&fGlassContentRegion);
+			fGlassContentRegion.IntersectWith(&fCompositeRegion);
+			fGlassBorderRegion = fCompositeRegion;
+			fGlassBorderRegion.Exclude(&fGlassContentRegion);
 		}
 
 		// The buffer can't be drawn to above or left of the screen, but other

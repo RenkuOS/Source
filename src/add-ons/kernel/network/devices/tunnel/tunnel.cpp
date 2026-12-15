@@ -80,6 +80,19 @@ find_tunnel_device(const char* name)
 }
 
 
+static void
+remove_tunnel_device(tunnel_device* device)
+{
+	MutexLocker devicesLocker(gDevicesLock);
+	for (size_t i = 0; i < B_COUNT_OF(gDevices); i++) {
+		if (gDevices[i] == device) {
+			gDevices[i] = NULL;
+			return;
+		}
+	}
+}
+
+
 //	#pragma mark - devfs device
 
 
@@ -100,8 +113,10 @@ tunnel_open(const char* name, uint32 flags, void** _cookie)
 		return EBUSY;
 
 	tunnel_cookie* cookie = new(std::nothrow) tunnel_cookie;
-	if (cookie == NULL)
+	if (cookie == NULL) {
+		atomic_and(&device->open_count, 0);
 		return B_NO_MEMORY;
+	}
 
 	cookie->device = device;
 	cookie->flags = flags;
@@ -164,8 +179,10 @@ tunnel_read(void* _cookie, off_t position, void* data, size_t* _length)
 
 	const size_t length = min_c(*_length, buffer->size);
 	status = gBufferModule->read(buffer, 0, data, length);
-	if (status != B_OK)
+	if (status != B_OK) {
+		gBufferModule->free(buffer);
 		return status;
+	}
 	*_length = length;
 
 	gBufferModule->free(buffer);
@@ -336,6 +353,7 @@ tunnel_init(const char* name, net_device** _device)
 	status_t status = gStackModule->init_fifo(&device->send_queue,
 		"tunnel send queue", TUNNEL_QUEUE_MAX);
 	if (status != B_OK) {
+		remove_tunnel_device(device);
 		delete device;
 		return status;
 	}
@@ -344,6 +362,7 @@ tunnel_init(const char* name, net_device** _device)
 		"tunnel receive queue", TUNNEL_QUEUE_MAX);
 	if (status != B_OK) {
 		gStackModule->uninit_fifo(&device->send_queue);
+		remove_tunnel_device(device);
 		delete device;
 		return status;
 	}
@@ -354,6 +373,8 @@ tunnel_init(const char* name, net_device** _device)
 	if (status != B_OK) {
 		gStackModule->uninit_fifo(&device->send_queue);
 		gStackModule->uninit_fifo(&device->receive_queue);
+		mutex_destroy(&device->select_lock);
+		remove_tunnel_device(device);
 		delete device;
 		return status;
 	}

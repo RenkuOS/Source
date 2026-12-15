@@ -175,6 +175,9 @@ status_t
 BNetworkRoster::GetNextPersistentNetwork(uint32* cookie,
 	wireless_network& network) const
 {
+	if (cookie == NULL)
+		return B_BAD_VALUE;
+
 	BMessenger networkServer(kNetServerSignature);
 	BMessage message(kMsgGetPersistentNetwork);
 	message.AddInt32("index", (int32)*cookie);
@@ -201,7 +204,6 @@ BNetworkRoster::GetNextPersistentNetwork(uint32* cookie,
 	memset(network.name, 0, sizeof(network.name));
 	strlcpy(network.name, networkName.String(), sizeof(network.name));
 
-	BNetworkAddress address;
 	if (networkMessage.FindFlat("address", &network.address) != B_OK)
 		network.address.Unset();
 
@@ -224,6 +226,7 @@ BNetworkRoster::GetNextPersistentNetwork(uint32* cookie,
 	if (networkMessage.FindUInt32("key_mode", &network.key_mode) != B_OK)
 		network.key_mode = B_KEY_MODE_NONE;
 
+	(*cookie)++;
 	return B_OK;
 }
 

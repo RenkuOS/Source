@@ -21,7 +21,8 @@ BNetworkRequest::BNetworkRequest(const BUrl& url, BDataIO* output,
 	const char* threadName, const char* protocolName)
 	:
 	BUrlRequest(url, output, listener, context, threadName, protocolName),
-	fSocket(NULL)
+	fSocket(NULL),
+	fTimeout(B_INFINITE_TIMEOUT)
 {
 }
 
@@ -43,6 +44,9 @@ BNetworkRequest::Stop()
 void
 BNetworkRequest::SetTimeout(bigtime_t timeout)
 {
+	// Usually called before Run(), when there is no socket yet: keep it
+	// for the socket _MakeRequest() connects.
+	fTimeout = timeout;
 	if (fSocket != NULL)
 		fSocket->SetTimeout(timeout);
 }

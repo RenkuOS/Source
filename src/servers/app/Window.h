@@ -136,6 +136,12 @@ public:
 			// What the compositor shows of this window, on or off screen.
 			const BRegion&		CompositeRegion() const
 									{ return fCompositeRegion; }
+			// The content region as of the last SetClipping(), which runs
+			// with the window lock held for writing; the compositor reads
+			// it holding the lock only for reading, so it must not use
+			// GetContentRegion(), which may rebuild its cached region.
+			const BRegion&		CompositeContentRegion() const
+									{ return fCompositeContentRegion; }
 			const WindowShape&	Shape() const { return fShape; }
 			// What the client is drawing again in an update right now. Until
 			// it is done, the compositor keeps what the screen showed there,
@@ -154,6 +160,13 @@ public:
 									{ return fBufferInterface.IsSet()
 										&& (fFlags & B_TRANSPARENT_WINDOW)
 											!= 0; }
+			// The parts of the window that can be turned to glass by the glass
+			// setting: its border and tab, and its content area. Both are
+			// empty for windows that are never glass, such as the desktop.
+			const BRegion&		GlassBorderRegion() const
+									{ return fGlassBorderRegion; }
+			const BRegion&		GlassContentRegion() const
+									{ return fGlassContentRegion; }
 			// The part of the window that is transparent, its content area.
 			const BRegion&		TransparentRegion() const
 									{ return fTransparentRegion; }
@@ -523,6 +536,8 @@ private:
 
 			// After those, for the same reason.
 			uint32				fDecoratorGeneration;
+			BRegion				fGlassBorderRegion;
+			BRegion				fGlassContentRegion;
 
 			// What the client is redrawing right now, and since when, for
 			// GetUpdatingRegion(); the compositor reads it with the window
@@ -537,6 +552,8 @@ private:
 			// one: kUpdateWaiting until frame fUpdateFrame, then kUpdateDue.
 			int32				fDeferredUpdate;
 			uint32				fUpdateFrame;
+			// See CompositeContentRegion().
+			BRegion				fCompositeContentRegion;
 };
 
 

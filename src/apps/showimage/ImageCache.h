@@ -48,6 +48,9 @@ struct CacheEntry : DoublyLinkedListLinkImpl<CacheEntry> {
 	BitmapOwner*			bitmapOwner;
 	BString					type;
 	BString					mimeType;
+	int32					fullWidth;
+	int32					fullHeight;
+		// size of the picture if bitmap is a reduced image of it, else 0
 };
 
 

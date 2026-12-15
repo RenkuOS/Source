@@ -1012,6 +1012,23 @@ Painter::FillRect(const BRect& r) const
 			return _Clipped(rect);
 		}
 	}
+	if (fDrawingMode == B_OP_ALPHA && fAlphaSrcMode == B_PIXEL_ALPHA
+		&& fAlphaFncMode == B_ALPHA_COMPOSITE
+		&& fMaskedUnpackedScanline == NULL && fIdentityTransform
+		&& fPatternHandler.IsSolid()) {
+		// The generic path covers a pixel aligned rect with whole pixel
+		// spans only, so it replaces with opaque colors and skips fully
+		// transparent ones. Partial alpha stays on the generic path.
+		rgb_color c = fPatternHandler.IsSolidHigh()
+			? fPatternHandler.HighColor() : fPatternHandler.LowColor();
+		BRect rect(a, b);
+		if (c.alpha == 255) {
+			FillRect(rect, c);
+			return _Clipped(rect);
+		}
+		if (c.alpha == 0)
+			return _Clipped(rect);
+	}
 
 	// account for stricter interpretation of coordinates in AGG
 	// the rectangle ranges from the top-left (.0, .0)
@@ -1098,11 +1115,14 @@ Painter::FillRect(const BRect& r, const rgb_color& c) const
 	// fill rects, iterate over clipping boxes
 	fBaseRenderer.first_clip_box();
 	do {
-		int32 x1 = max_c(fBaseRenderer.xmin(), left);
-		int32 x2 = min_c(fBaseRenderer.xmax(), right);
+		int x1 = max_c(fBaseRenderer.xmin(), left);
+		int x2 = min_c(fBaseRenderer.xmax(), right);
 		if (x1 <= x2) {
-			int32 y1 = max_c(fBaseRenderer.ymin(), top);
-			int32 y2 = min_c(fBaseRenderer.ymax(), bottom);
+			int y1 = max_c(fBaseRenderer.ymin(), top);
+			int y2 = min_c(fBaseRenderer.ymax(), bottom);
+			// the buffer may start at a renderer offset (alpha mask canvases)
+			fBaseRenderer.translate_to_base_ren(x1, y1);
+			fBaseRenderer.translate_to_base_ren(x2, y2);
 			uint8* offset = dst + x1 * 4;
 			for (; y1 <= y2; y1++) {
 //					uint32* handle = (uint32*)(offset + y1 * bpr);

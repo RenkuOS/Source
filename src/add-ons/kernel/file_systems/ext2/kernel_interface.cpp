@@ -15,6 +15,7 @@
 #include <fs_cache.h>
 #include <fs_info.h>
 #include <io_requests.h>
+#include <kernel.h>
 #include <NodeMonitor.h>
 #include <util/AutoLock.h>
 
@@ -492,28 +493,59 @@ ext2_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 		case FIOSEEKDATA:
 		case FIOSEEKHOLE:
 		{
-			off_t* offset = (off_t*)buffer;
+			// lseek() passes a kernel buffer, while an ioctl() from userland
+			// passes a user buffer that must not be accessed directly
+			if (buffer == NULL)
+				return B_BAD_VALUE;
+			bool isUser = !IS_KERNEL_ADDRESS(buffer);
+
+			off_t offset;
+			if (isUser) {
+				if (!IS_USER_ADDRESS(buffer)
+					|| user_memcpy(&offset, buffer, sizeof(offset)) != B_OK) {
+					return B_BAD_ADDRESS;
+				}
+			} else
+				memcpy(&offset, buffer, sizeof(offset));
+
 			Inode* inode = (Inode*)_node->private_node;
 
-			if (*offset >= inode->Size())
+			if (offset < 0)
+				return B_BAD_VALUE;
+			if (offset >= inode->Size())
 				return ENXIO;
 
-			while (*offset < inode->Size()) {
+			status_t status = B_OK;
+			bool found = false;
+			while (offset < inode->Size()) {
 				fsblock_t block;
 				uint32 count = 1;
-				status_t status = inode->FindBlock(*offset, block, &count);
+				status = inode->FindBlock(offset, block, &count);
 				if (status != B_OK)
 					return status;
+				if (count == 0)
+					return B_BAD_DATA;
 				if ((block != 0 && cmd == FIOSEEKDATA)
 					|| (block == 0 && cmd == FIOSEEKHOLE)) {
-					return B_OK;
+					found = true;
+					break;
 				}
-				*offset += count * volume->BlockSize();
+				offset += (off_t)count * volume->BlockSize();
 			}
 
-			if (*offset > inode->Size())
-				*offset = inode->Size();
-			return cmd == FIOSEEKDATA ? ENXIO : B_OK;
+			if (!found) {
+				if (offset > inode->Size())
+					offset = inode->Size();
+				status = cmd == FIOSEEKDATA ? ENXIO : B_OK;
+			}
+
+			if (isUser) {
+				if (user_memcpy(buffer, &offset, sizeof(offset)) != B_OK)
+					return B_BAD_ADDRESS;
+			} else
+				memcpy(buffer, &offset, sizeof(offset));
+
+			return status;
 		}
 	}
 
@@ -1250,17 +1282,22 @@ ext2_read_link(fs_volume *_volume, fs_vnode *_node, char *buffer,
 	if (!inode->IsSymLink())
 		return B_BAD_VALUE;
 
+	if (inode->Size() < 0)
+		return B_BAD_DATA;
+
+	// never read more than fits into the buffer
+	size_t bytesToCopy = std::min(static_cast<size_t>(inode->Size()),
+		*_bufferSize);
+
 	if (inode->Size() > EXT2_SHORT_SYMLINK_LENGTH) {
+		if (!inode->HasFileCache())
+			return B_BAD_DATA;
 		status_t result = inode->ReadAt(0, reinterpret_cast<uint8*>(buffer),
-			_bufferSize);
+			&bytesToCopy);
 		if (result != B_OK)
 			return result;
-	} else {
-		size_t bytesToCopy = std::min(static_cast<size_t>(inode->Size()),
-			*_bufferSize);
-
+	} else
 		memcpy(buffer, inode->Node().symlink, bytesToCopy);
-	}
 
 	*_bufferSize = inode->Size();
 	return B_OK;
@@ -1516,17 +1553,25 @@ ext2_read_attr_dir(fs_volume* _volume, fs_vnode* _node,
 	Attribute attribute(inode);
 	TRACE("%s()\n", __FUNCTION__);
 
-	size_t length = bufferSize;
+	*_num = 0;
+
+	// there must be room for the dirent header and at least a one character
+	// name, including its terminating null byte
+	if (bufferSize < offsetof(struct dirent, d_name) + 2)
+		return B_BUFFER_OVERFLOW;
+
+	size_t length = bufferSize - offsetof(struct dirent, d_name);
 	status_t status = attribute.Find(index);
-	if (status == B_ENTRY_NOT_FOUND) {
-		*_num = 0;
+	if (status == B_ENTRY_NOT_FOUND)
 		return B_OK;
-	} else if (status != B_OK)
+	else if (status != B_OK)
 		return status;
 
 	status = attribute.GetName(dirent->d_name, &length);
+	if (status == ENOBUFS)
+		return B_BUFFER_OVERFLOW;
 	if (status != B_OK)
-		return B_OK;
+		return status;
 
 	Volume* volume = (Volume*)_volume->private_volume;
 

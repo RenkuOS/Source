@@ -34,6 +34,7 @@
 #include <MediaDefs.h>
 #include "debug.h"
 #include "hmulti_audio.h"
+#include <kernel.h>
 #include "multi.h"
 
 //#define DEBUG 1
@@ -145,6 +146,9 @@ static int32
 echo_create_group_control(multi_dev *multi, uint32 *index, int32 parent,
 	enum strind_id string, const char* name) {
 	uint32 i = *index;
+	// cards with many busses would have more controls than there is room
+	if (i >= MULTICONTROLSNUM)
+		return parent;
 	(*index)++;
 	multi->controls[i].mix_control.id = MULTI_CONTROL_FIRSTID + i;
 	multi->controls[i].mix_control.parent = parent;
@@ -162,6 +166,9 @@ echo_create_channel_control(multi_dev *multi, uint32 *index, int32 parent, int32
 	MIXER_AUDIO_CHANNEL channel, bool nominal) {
 	uint32 i = *index, id;
 	multi_mixer_control control;
+
+	if (i + 4 > MULTICONTROLSNUM)
+		return;
 	
 	control.mix_control.master = MULTI_CONTROL_MASTERID;
 	control.mix_control.parent = parent;
@@ -579,13 +586,11 @@ echo_get_enabled_channels(echo_dev *card, multi_channel_enable *data)
 }
 
 
-static status_t 
-echo_set_enabled_channels(echo_dev *card, multi_channel_enable *data)
+static status_t
+echo_set_global_format(echo_dev *card, multi_format_info *data)
 {
-	PRINT(("set_enabled_channels 0 : %s\n", B_TEST_CHANNEL(data->enable_bits, 0) ? "enabled": "disabled"));
-	PRINT(("set_enabled_channels 1 : %s\n", B_TEST_CHANNEL(data->enable_bits, 1) ? "enabled": "disabled"));
-	PRINT(("set_enabled_channels 2 : %s\n", B_TEST_CHANNEL(data->enable_bits, 2) ? "enabled": "disabled"));
-	PRINT(("set_enabled_channels 3 : %s\n", B_TEST_CHANNEL(data->enable_bits, 3) ? "enabled": "disabled"));
+	// the format comes from the settings; B_OK, as BeOS would not take
+	// the one B_MULTI_GET_GLOBAL_FORMAT returns otherwise
 	return B_OK;
 }
 
@@ -649,11 +654,18 @@ echo_get_buffers(echo_dev *card, multi_buffer_list *data)
 		if (data->request_playback_channels < data->return_playback_channels) {
 			LOG(("not enough channels\n"));
 		}	
-		for (i = 0; i < current_settings.buffer_count; i++)
-			for (j=0; j<stream->channels; j++)
-				echo_stream_get_nth_buffer(stream, j, i, 
-					&data->playback_buffers[i][channels+j].base,
-					&data->playback_buffers[i][channels+j].stride);
+		// the rows are the caller's (see ../generic/multi.c)
+		for (i = 0; i < current_settings.buffer_count
+				&& i < data->request_playback_buffers; i++) {
+			buffer_desc descs[stream->channels];
+			for (j = 0; j < stream->channels; j++)
+				echo_stream_get_nth_buffer(stream, j, i,
+					&descs[j].base, &descs[j].stride);
+			buffer_desc* row = data->playback_buffers[i];
+			if (row == NULL || !IS_USER_ADDRESS(row + channels)
+				|| user_memcpy(row + channels, descs, sizeof(descs)) != B_OK)
+				return B_BAD_ADDRESS;
+		}
 	}
 	
 	data->return_record_buffers = current_settings.buffer_count;
@@ -669,11 +681,18 @@ echo_get_buffers(echo_dev *card, multi_buffer_list *data)
 		if (data->request_record_channels < data->return_record_channels) {
 			LOG(("not enough channels\n"));
 		}
-		for (i = 0; i < current_settings.buffer_count; i++)
+		// the rows are the caller's (see ../generic/multi.c)
+		for (i = 0; i < current_settings.buffer_count
+				&& i < data->request_record_buffers; i++) {
+			buffer_desc descs[stream->channels];
 			for (j = 0; j < stream->channels; j++)
-				echo_stream_get_nth_buffer(stream, j, i, 
-					&data->record_buffers[i][channels + j].base,
-					&data->record_buffers[i][channels + j].stride);
+				echo_stream_get_nth_buffer(stream, j, i,
+					&descs[j].base, &descs[j].stride);
+			buffer_desc* row = data->record_buffers[i];
+			if (row == NULL || !IS_USER_ADDRESS(row + channels)
+				|| user_memcpy(row + channels, descs, sizeof(descs)) != B_OK)
+				return B_BAD_ADDRESS;
+		}
 	}
 		
 	return B_OK;
@@ -810,8 +829,28 @@ echo_buffer_force_stop(echo_dev *card)
 }
 
 
-static status_t 
-echo_multi_control(void *cookie, uint32 op, void *data, size_t length)
+#define cookie_type echo_dev
+#define get_description echo_get_description
+#define get_enabled_channels echo_get_enabled_channels
+#define get_global_format echo_get_global_format
+#define set_global_format echo_set_global_format
+#define list_mix_channels echo_list_mix_channels
+#define list_mix_controls echo_list_mix_controls
+#define list_mix_connections echo_list_mix_connections
+#define get_mix echo_get_mix
+#define set_mix echo_set_mix
+#define get_buffers echo_get_buffers
+#define buffer_exchange echo_buffer_exchange
+#define buffer_force_stop echo_buffer_force_stop
+#include "../generic/multi.c"
+
+
+/*!	The arguments are copied in and out by ../generic/multi.c: the functions
+	above get kernel copies, except for the rows of the buffer list and the
+	buffer_exchange() argument.
+*/
+static status_t
+echo_multi_control(void *cookie, uint32 op, void *arg, size_t length)
 {
 	echo_dev *card = (echo_dev *)cookie;
 	
@@ -823,72 +862,7 @@ echo_multi_control(void *cookie, uint32 op, void *data, size_t length)
 	}
 #endif
 
-	switch (op) {
-		case B_MULTI_GET_DESCRIPTION: 
-			LOG(("B_MULTI_GET_DESCRIPTION\n"));
-			return echo_get_description(card, (multi_description *)data);
-		case B_MULTI_GET_EVENT_INFO:
-			LOG(("B_MULTI_GET_EVENT_INFO\n"));
-			return B_ERROR;
-		case B_MULTI_SET_EVENT_INFO:
-			LOG(("B_MULTI_SET_EVENT_INFO\n"));
-			return B_ERROR;
-		case B_MULTI_GET_EVENT:
-			LOG(("B_MULTI_GET_EVENT\n"));
-			return B_ERROR;
-		case B_MULTI_GET_ENABLED_CHANNELS:
-			LOG(("B_MULTI_GET_ENABLED_CHANNELS\n"));
-			return echo_get_enabled_channels(card, (multi_channel_enable *)data);
-		case B_MULTI_SET_ENABLED_CHANNELS:
-			LOG(("B_MULTI_SET_ENABLED_CHANNELS\n"));
-			return echo_set_enabled_channels(card, (multi_channel_enable *)data);
-		case B_MULTI_GET_GLOBAL_FORMAT:
-			LOG(("B_MULTI_GET_GLOBAL_FORMAT\n"));
-			return echo_get_global_format(card, (multi_format_info *)data);
-		case B_MULTI_SET_GLOBAL_FORMAT:
-			LOG(("B_MULTI_SET_GLOBAL_FORMAT\n"));
-			return B_OK; /* XXX BUG! we *MUST* return B_OK, returning B_ERROR will prevent 
-						  * BeOS to accept the format returned in B_MULTI_GET_GLOBAL_FORMAT
-						  */
-		case B_MULTI_GET_CHANNEL_FORMATS:
-			LOG(("B_MULTI_GET_CHANNEL_FORMATS\n"));
-			return B_ERROR;
-		case B_MULTI_SET_CHANNEL_FORMATS:	/* only implemented if possible */
-			LOG(("B_MULTI_SET_CHANNEL_FORMATS\n"));
-			return B_ERROR;
-		case B_MULTI_GET_MIX:
-			LOG(("B_MULTI_GET_MIX\n"));
-			return echo_get_mix(card, (multi_mix_value_info *)data);
-		case B_MULTI_SET_MIX:
-			LOG(("B_MULTI_SET_MIX\n"));
-			return echo_set_mix(card, (multi_mix_value_info *)data);
-		case B_MULTI_LIST_MIX_CHANNELS:
-			LOG(("B_MULTI_LIST_MIX_CHANNELS\n"));
-			return echo_list_mix_channels(card, (multi_mix_channel_info *)data);
-		case B_MULTI_LIST_MIX_CONTROLS:
-			LOG(("B_MULTI_LIST_MIX_CONTROLS\n"));
-			return echo_list_mix_controls(card, (multi_mix_control_info *)data);
-		case B_MULTI_LIST_MIX_CONNECTIONS:
-			LOG(("B_MULTI_LIST_MIX_CONNECTIONS\n"));
-			return echo_list_mix_connections(card, (multi_mix_connection_info *)data);
-		case B_MULTI_GET_BUFFERS:			/* Fill out the struct for the first time; doesn't start anything. */
-			LOG(("B_MULTI_GET_BUFFERS\n"));
-			return echo_get_buffers(card, (multi_buffer_list*)data);
-		case B_MULTI_SET_BUFFERS:			/* Set what buffers to use, if the driver supports soft buffers. */
-			LOG(("B_MULTI_SET_BUFFERS\n"));
-			return B_ERROR; /* we do not support soft buffers */
-		case B_MULTI_SET_START_TIME:			/* When to actually start */
-			LOG(("B_MULTI_SET_START_TIME\n"));
-			return B_ERROR;
-		case B_MULTI_BUFFER_EXCHANGE:		/* stop and go are derived from this being called */
-			//TRACE(("B_MULTI_BUFFER_EXCHANGE\n"));
-			return echo_buffer_exchange(card, (multi_buffer_info *)data);
-		case B_MULTI_BUFFER_FORCE_STOP:		/* force stop of playback, nothing in data */
-			LOG(("B_MULTI_BUFFER_FORCE_STOP\n"));
-			return echo_buffer_force_stop(card);
-	}
-	LOG(("ERROR: unknown multi_control %#x\n",op));
-	return B_ERROR;
+	return multi_audio_control_generic(card, op, arg, length);
 }
 
 

@@ -71,7 +71,7 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
     behaved.
     """
     def do_GET(self, write_response=True):
-        if self.path.startswith('/malformed/'):
+        if self.path.startswith(('/malformed/', '/valid/')):
             self._malformed_response()
             return
 

@@ -5,6 +5,7 @@
 
 
 #include <String.h>
+#include <StringList.h>
 #include <Entry.h>
 #include <FindDirectory.h>
 #include <Path.h>
@@ -24,9 +25,17 @@ class FileReadWriteTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(ReadFile_WithLinesLongerThanBufferSize);
 	CPPUNIT_TEST(ReadFile_WithEmptyLines);
 	CPPUNIT_TEST(Read_EmptyFile);
+	CPPUNIT_TEST(ReadFile_WithCRLFLineEndings);
+	CPPUNIT_TEST(ReadFile_WithByteOrderMark);
+	CPPUNIT_TEST(ReadFile_WithOnlyByteOrderMark);
+	CPPUNIT_TEST(ReadFile_WithLastLineWithoutLineEnding);
+	CPPUNIT_TEST(ReadFile_WithCRLFAcrossBufferBoundary);
 	CPPUNIT_TEST_SUITE_END();
 
-	void _TestReadGeneric(BString input, BString& output) {
+	// Writes \a input to a file and reads it back line by line into \a lines.
+	// Next() returns every line without its line ending, including a last
+	// line that has none.
+	void _TestReadGeneric(BString input, BStringList& lines) {
 		// use current folder if can't find temp directory
 		BPath path;
 		if (find_directory(B_SYSTEM_TEMP_DIRECTORY, &path) != B_NO_ERROR)
@@ -46,74 +55,98 @@ class FileReadWriteTest : public CppUnit::TestFixture {
 		BString line;
 
 		while (reader.Next(line)) {
-			output += line.String();
-			output += '\n';
+			lines.Add(line);
 			line.Truncate(0);
 		}
-		output += line.String();
 
 		BEntry entry(fPath);
 		entry.Remove();
 	}
 
+	void _TestLines(BString input, const char* const* expected, int32 count) {
+		BStringList lines;
+		_TestReadGeneric(input, lines);
+
+		CPPUNIT_ASSERT_EQUAL(count, lines.CountStrings());
+		for (int32 i = 0; i < count; i++)
+			CPPUNIT_ASSERT_EQUAL(BString(expected[i]), lines.StringAt(i));
+	}
+
 public:
 	void Read_EmptyFile()
 	{
-		const BString content = "";
-		BString output;
-
-		_TestReadGeneric(content, output);
-
-		CPPUNIT_ASSERT_EQUAL(content, output);
+		_TestLines("", NULL, 0);
 	}
 
 	void ReadFile_WithEmptyLines()
 	{
-		const BString content = "Line 1\n\nLine2\n\n\nLine3\n\n";
-		BString output;
-
-		_TestReadGeneric(content, output);
-
-		CPPUNIT_ASSERT_EQUAL(content, output);
+		const char* const expected[]
+			= { "Line 1", "", "Line2", "", "", "Line3", "" };
+		_TestLines("Line 1\n\nLine2\n\n\nLine3\n\n", expected, 7);
 	}
 
 	void ReadFile_WithoutAnyNewLines()
 	{
-		const BString content = "Line 1";
-		BString output;
-
-		_TestReadGeneric(content, output);
-
-		CPPUNIT_ASSERT_EQUAL(content, output);
+		const char* const expected[] = { "Line 1" };
+		_TestLines("Line 1", expected, 1);
 	}
 
 	void ReadFile_WithLinesLongerThanBufferSize()
 	{
 		BString content;
-		BString line;
+		BString lines[2];
 		int32 high = 8192, low = 4096;
 		for (int32 i = 0; i < 2; i++) {
 			int32 randomLength = rand() % (high - low + 1) + low;
-			line.SetTo('a', randomLength);
-			content += line;
+			lines[i].SetTo('a', randomLength);
+			content += lines[i];
 			content += '\n';
 		}
 
-		BString output;
-
-		_TestReadGeneric(content, output);
-
-		CPPUNIT_ASSERT_EQUAL(content, output);
+		const char* const expected[] = { lines[0].String(), lines[1].String() };
+		_TestLines(content, expected, 2);
 	}
 
 	void ReadFile_WithMultipleLines()
 	{
-		const BString content = "Line 1\nLine 2\nLine 3\n";
-		BString output;
+		const char* const expected[] = { "Line 1", "Line 2", "Line 3" };
+		_TestLines("Line 1\nLine 2\nLine 3\n", expected, 3);
+	}
 
-		_TestReadGeneric(content, output);
+	void ReadFile_WithCRLFLineEndings()
+	{
+		const char* const expected[] = { "Line 1", "", "Line 2", "Line 3" };
+		_TestLines("Line 1\r\n\r\nLine 2\r\nLine 3\r", expected, 4);
+	}
 
-		CPPUNIT_ASSERT_EQUAL(content, output);
+	void ReadFile_WithByteOrderMark()
+	{
+		const char* const expected[] = { "#EXTM3U", "song.mp3" };
+		_TestLines("\xEF\xBB\xBF#EXTM3U\nsong.mp3\n", expected, 2);
+	}
+
+	void ReadFile_WithOnlyByteOrderMark()
+	{
+		_TestLines("\xEF\xBB\xBF", NULL, 0);
+	}
+
+	void ReadFile_WithLastLineWithoutLineEnding()
+	{
+		const char* const expected[] = { "Line 1", "Line 2" };
+		_TestLines("Line 1\nLine 2", expected, 2);
+	}
+
+	void ReadFile_WithCRLFAcrossBufferBoundary()
+	{
+		// FileReadWrite reads 4096 bytes at a time: the '\r' is the last byte
+		// of the first read, the '\n' the first byte of the second.
+		BString first;
+		first.SetTo('a', 4095);
+		BString content(first);
+		content << "\r\nLine 2\r\n";
+
+		const char* const expected[] = { first.String(), "Line 2" };
+		_TestLines(content, expected, 2);
 	}
 };
 

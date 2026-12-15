@@ -38,6 +38,21 @@ using namespace BPrivate::Network;
 static const int32 kHttpBufferSize = 4096;
 
 
+// The Referer sent for a request to another URL: without user name,
+// password or fragment (RFC 9110 section 10.1.3).
+static BString
+referer_for(const BUrl& url)
+{
+	BUrl referer(url);
+	referer.SetUserName("");
+	referer.SetPassword("");
+	BString string = referer.UrlString();
+	if (referer.HasFragment())
+		string.Truncate(string.Length() - referer.Fragment().Length() - 1);
+	return string;
+}
+
+
 namespace BPrivate {
 
 	class CheckedSecureSocket: public BSecureSocket
@@ -393,6 +408,7 @@ BHttpRequest::_ResetOptions()
 	fOptPostFields = NULL;
 	fOptSetCookies = true;
 	fOptDiscardData = false;
+	fOptStopOnError = false;
 	fOptDisableListener = false;
 	fOptAutoReferer = true;
 }
@@ -404,6 +420,8 @@ BHttpRequest::_ProtocolLoop()
 	// Initialize the request redirection loop
 	int8 maxRedirs = fOptMaxRedirs;
 	bool newRequest;
+	bool credentialsSent = false;
+		// Retry with credentials only once after a 401 (per URL)
 
 	do {
 		newRequest = false;
@@ -418,7 +436,7 @@ BHttpRequest::_ProtocolLoop()
 		if (fUrl.HasPort())
 			port = fUrl.Port();
 
-		if (fContext->UseProxy()) {
+		if (fContext->UseProxy() && !fSSL) {
 			host = fContext->GetProxyHost();
 			port = fContext->GetProxyPort();
 		}
@@ -440,7 +458,7 @@ BHttpRequest::_ProtocolLoop()
 
 		// Prepare the referer for the next request if needed
 		if (fOptAutoReferer)
-			fOptReferer = fUrl.UrlString();
+			fOptReferer = referer_for(fUrl);
 
 		switch (StatusCodeClass(fResult.StatusCode())) {
 			case B_HTTP_STATUS_CLASS_INFORMATIONAL:
@@ -481,12 +499,20 @@ BHttpRequest::_ProtocolLoop()
 
 					if (--maxRedirs > 0) {
 						newRequest = true;
+						credentialsSent = false;
 
 						// Redirections may need a switch from http to https.
 						if (fUrl.Protocol() == "https")
 							fSSL = true;
 						else if (fUrl.Protocol() == "http")
 							fSSL = false;
+
+						// No Referer from https to http (RFC 9110
+						// section 10.1.3)
+						if (fOptAutoReferer && !fSSL
+							&& fOptReferer.IStartsWith("https:")) {
+							fOptReferer = "";
+						}
 
 						_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT,
 							"Following: %s\n",
@@ -516,7 +542,8 @@ BHttpRequest::_ProtocolLoop()
 					}
 
 					newRequest = false;
-					if (fOptUsername.Length() > 0 && status == B_OK) {
+					if (fOptUsername.Length() > 0 && status == B_OK
+						&& !credentialsSent) {
 						// If we received an username and password, add them
 						// to the request. This will either change the
 						// credentials for an existing request, or set them
@@ -528,6 +555,7 @@ BHttpRequest::_ProtocolLoop()
 						authentication->SetUserName(fOptUsername);
 						authentication->SetPassword(fOptPassword);
 						newRequest = true;
+						credentialsSent = true;
 					}
 				}
 				break;
@@ -571,7 +599,7 @@ BHttpRequest::_MakeRequest()
 
 	_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Connection to %s on port %d.",
 		fUrl.Authority().String(), fRemoteAddr.Port());
-	status_t connectError = fSocket->Connect(fRemoteAddr);
+	status_t connectError = fSocket->Connect(fRemoteAddr, fTimeout);
 
 	if (connectError != B_OK) {
 		_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR, "Socket connection error %s",
@@ -624,7 +652,10 @@ BHttpRequest::_MakeRequest()
 			bytesRead = fSocket->Read(chunk, kHttpBufferSize);
 
 			if (bytesRead < 0) {
-				readError = bytesRead;
+				// The socket blocks, so B_WOULD_BLOCK means that nothing
+				// arrived within the timeout (SetTimeout()).
+				readError = bytesRead == B_WOULD_BLOCK
+					? B_TIMED_OUT : bytesRead;
 				break;
 			} else if (bytesRead == 0) {
 				// Check if we got the expected number of bytes.
@@ -906,7 +937,12 @@ BHttpRequest::_ParseStatus()
 	statusLine.CopyInto(statusCodeStr, 9, 3);
 	_SetResultStatusCode(atoi(statusCodeStr.String()));
 
-	statusLine.CopyInto(_ResultStatusText(), 13, statusLine.Length() - 13);
+	// The reason phrase is optional (RFC 9112 section 4): "HTTP/1.1 200"
+	// has none.
+	if (statusLine.Length() > 13)
+		statusLine.CopyInto(_ResultStatusText(), 13, statusLine.Length() - 13);
+	else
+		_ResultStatusText().Truncate(0);
 
 	_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Status line received: Code %d (%s)",
 		atoi(statusCodeStr.String()), _ResultStatusText().String());
@@ -1147,7 +1183,8 @@ BHttpRequest::_SendPostData()
 								B_READ_ONLY);
 							char readBuffer[kHttpBufferSize];
 							ssize_t readSize;
-							off_t totalSize;
+							off_t totalSize = 0;
+							off_t sent = 0;
 
 							if (upFile.GetSize(&totalSize) != B_OK)
 								ASSERT(0);
@@ -1156,10 +1193,12 @@ BHttpRequest::_SendPostData()
 								sizeof(readBuffer));
 							while (readSize > 0) {
 								fSocket->Write(readBuffer, readSize);
+								sent += readSize;
+								if (fListener != NULL)
+									fListener->UploadProgress(this, sent,
+										std::max((off_t)0, totalSize));
 								readSize = upFile.Read(readBuffer,
 									sizeof(readBuffer));
-								fListener->UploadProgress(this, readSize,
-									std::max((off_t)0, totalSize));
 							}
 
 							break;

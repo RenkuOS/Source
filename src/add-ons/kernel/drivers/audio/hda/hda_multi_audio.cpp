@@ -71,6 +71,9 @@ format2size(uint32 format)
 
 #define HDA_SETTINGS "hda.settings"
 
+static const uint32 kMaxBufferFrames = 65536;
+	// the most frames per buffer a caller may ask for
+
 static struct {
 	int32 play_buffer_frames;
 	int32 play_buffer_count;
@@ -398,6 +401,10 @@ static int32
 hda_create_group_control(hda_multi *multi, uint32 *index, int32 parent,
 	enum strind_id string, const char* name)
 {
+	// The codec decides how many controls there are: no more than fit.
+	if (*index >= MULTI_MAX_CONTROLS)
+		return parent;
+
 	uint32 i = *index;
 	(*index)++;
 	multi->controls[i].mix_control.id = MULTI_CONTROL_FIRSTID + i;
@@ -419,6 +426,10 @@ hda_create_channel_control(hda_multi* multi, uint32* index, int32 parent,
 {
 	uint32 i = *index, id;
 	hda_multi_mixer_control control;
+
+	// mute and two gains at most
+	if (i + 3 > MULTI_MAX_CONTROLS)
+		return;
 
 	control.nid = widget.node_id;
 	control.input = input;
@@ -491,6 +502,10 @@ hda_create_mux_control(hda_multi *multi, uint32 *index, int32 parent,
 	uint32 i = *index, parent2;
 	hda_multi_mixer_control control;
 	hda_audio_group *audioGroup = multi->group;
+
+	// the mux and one value per input at most
+	if ((uint64)i + 1 + widget.num_inputs > MULTI_MAX_CONTROLS)
+		return;
 
 	control.nid = widget.node_id;
 	control.input = true;
@@ -840,6 +855,8 @@ list_mix_controls(hda_audio_group* audioGroup, multi_mix_control_info* mmci)
 
 	if (hda_create_controls_list(audioGroup->multi) < B_OK)
 		return B_ERROR;
+	if (audioGroup->multi->control_count > (uint32)mmci->control_count)
+		return B_BAD_VALUE;
 	for (uint32 i = 0; i < audioGroup->multi->control_count; i++) {
 		mmc[i] = audioGroup->multi->controls[i].mix_control;
 	}
@@ -853,7 +870,10 @@ static status_t
 list_mix_connections(hda_audio_group* audioGroup,
 	multi_mix_connection_info* data)
 {
-	data->actual_count = 0;
+	// data points to userland
+	int32 count = 0;
+	if (user_memcpy(&data->actual_count, &count, sizeof(count)) != B_OK)
+		return B_BAD_ADDRESS;
 	return B_OK;
 }
 
@@ -1269,6 +1289,27 @@ get_buffers(hda_audio_group* audioGroup, multi_buffer_list* data)
 	   being made */
 
 	data->flags = B_MULTI_BUFFER_PLAYBACK | B_MULTI_BUFFER_RECORD;
+
+	// The channel counts come from userland and size arrays on the stack
+	// below. A stream format holds 1 to 16 channels (CHAN, bits 3:0, HDA
+	// specification 1.0a, page 61).
+	if (audioGroup->playback_stream != NULL
+		&& (data->return_playback_channels < 1
+			|| data->return_playback_channels > 16)) {
+		return B_BAD_VALUE;
+	}
+	if (audioGroup->record_stream != NULL
+		&& (data->return_record_channels < 1
+			|| data->return_record_channels > 16)) {
+		return B_BAD_VALUE;
+	}
+
+	// The buffer sizes in frames come from userland too: bounded, the
+	// stream's buffer size times the buffer count cannot wrap around.
+	if (data->return_playback_buffer_size > kMaxBufferFrames
+		|| data->return_record_buffer_size > kMaxBufferFrames) {
+		return B_BAD_VALUE;
+	}
 
 	/* Copy the settings into the streams */
 

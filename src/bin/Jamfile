@@ -276,6 +276,7 @@ SubInclude HAIKU_TOP src bin rc ;
 SubInclude HAIKU_TOP src bin screen_blanker ;
 SubInclude HAIKU_TOP src bin screenmode ;
 SubInclude HAIKU_TOP src bin sonyctl ;
+SubInclude HAIKU_TOP src bin statusled ;
 SubInclude HAIKU_TOP src bin writembr ;
 
 # debugging tools
