@@ -383,6 +383,11 @@ low_resource(uint32 resource, uint64 requirements, uint32 flags, uint32 timeout)
 			break;
 	}
 
+	// The handlers are only called for the resources marked low, and the
+	// last measurement may not have found this one low: free pages that
+	// waiting threads can't get still count, for example.
+	atomic_or((int32*)&sLowResources, resource);
+
 	ConditionVariableEntry entry;
 	if ((flags & B_RELATIVE_TIMEOUT) == 0 || timeout > 0)
 		sLowResourceWaiterCondition.Add(&entry);

@@ -289,9 +289,16 @@ rule RepositoryCache repoCache : repoInfo : packageFiles
 
 actions RepositoryCache1
 {
+	# package_repo writes "repo" next to the info file. All repository info
+	# files share one directory, so give each cache its own to keep parallel
+	# builds from writing and renaming the same file.
+	tmpDir=$(1).tmp
+	rm -rf $tmpDir
+	mkdir -p $tmpDir
+	cp $(2[2]) $tmpDir/repo.info
 	$(HOST_ADD_BUILD_COMPATIBILITY_LIB_DIR) \
-	$(2[1]) create -q $(2[2-])
-	mv $(1:B=repo) $(1)
+	$(2[1]) create -q $tmpDir/repo.info $(2[3-])
+	mv $tmpDir/repo $(1) && rm -rf $tmpDir
 }
 
 

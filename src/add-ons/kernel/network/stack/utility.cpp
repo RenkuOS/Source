@@ -573,19 +573,43 @@ is_syscall(void)
 	from user space may only point into user space: user_memcpy() accepts any
 	range that does not cross into the kernel, so without this check a program
 	could make the kernel write to or read from a kernel address of its
-	choosing (airos-works/haiku#130). An empty buffer is not accessed, so it
-	passes, whatever its address: is_user_address_range() would test the byte
-	before it.
+	choosing (airos-works/haiku#130). An empty buffer is not accessed, but
+	a request from user space must still not point into the kernel; only
+	\c NULL is accepted as an empty buffer outside user space.
+	is_user_address_range() would test the byte before an empty buffer, so
+	only its start address is checked.
 */
 status_t
 check_request_buffer(const void* buffer, size_t size)
 {
-	if (size == 0)
+	if (!is_syscall())
 		return B_OK;
-	if (is_syscall() && !is_user_address_range(buffer, size))
+
+	if (size == 0) {
+		if (buffer != NULL && !IS_USER_ADDRESS(buffer))
+			return B_BAD_ADDRESS;
+		return B_OK;
+	}
+
+	if (!is_user_address_range(buffer, size))
 		return B_BAD_ADDRESS;
 
 	return B_OK;
+}
+
+
+/*!	Copies \a size bytes to a part of a request structure, like a field of
+	a struct ifreq. Only the start of the request has been checked by the
+	ioctl() syscall, so a field after it could lie in the kernel when the
+	request ends right before it; user_memcpy() would not notice that.
+*/
+status_t
+copy_to_request(void* to, const void* from, size_t size)
+{
+	if (check_request_buffer(to, size) != B_OK)
+		return B_BAD_ADDRESS;
+
+	return user_memcpy(to, from, size);
 }
 
 

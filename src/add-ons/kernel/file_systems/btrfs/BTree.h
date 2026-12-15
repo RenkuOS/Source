@@ -117,6 +117,8 @@ private:
 									void** _value, uint32* _size,
 									uint32* _offset, btree_traversing type)
 									const;
+			status_t			_FindBlock(off_t logical,
+									fsblock_t& physical) const;
 			void				_AddIterator(TreeIterator* iterator);
 			void				_RemoveIterator(TreeIterator* iterator);
 private:
@@ -174,6 +176,8 @@ public:
 		int		SpaceLeft() const;
 
 		off_t	BlockNum() const { return fBlockNumber;}
+		//! False if the block could not be loaded
+		bool	IsValid() const { return fNode != NULL; }
 		bool	IsWritable() const { return fWritable; }
 
 		/*!

@@ -8,6 +8,7 @@
  */
 
 #include <ByteOrder.h>
+#include <DataIO.h>
 #include <Message.h>
 #include <TypeConstants.h>
 
@@ -83,10 +84,13 @@ BNetBuffer::Archive(BMessage* into, bool deep) const
 	if (fInit != B_OK)
 		return B_NO_INIT;
 
-	status_t result = into->AddData("buffer", B_RAW_TYPE, fImpl->Data(),
-		fImpl->BytesRemaining());
+	// The class name lets Instantiate() accept the archive.
+	status_t result = BArchivable::Archive(into, deep);
+	if (result != B_OK)
+		return result;
 
-	return result;
+	// Archive the data the buffer holds, not its free space.
+	return into->AddData("buffer", B_RAW_TYPE, fImpl->Data(), fImpl->Size());
 }
 
 
@@ -218,13 +222,15 @@ BNetBuffer::AppendMessage(const BMessage& data)
 		if (flattenedData == NULL)
 			return B_NO_MEMORY;
 
-		if (data.Flatten(flattenedData, dataSize) == B_OK)
-			result = AppendData((const void*)&flattenedData, dataSize);
+		result = data.Flatten(flattenedData, dataSize);
+		if (result == B_OK)
+			result = AppendData(flattenedData, dataSize);
 
 		delete[] flattenedData;
 	} else {
-		if (data.Flatten(stackFlattenedData, dataSize) == B_OK)
-			result = AppendData((const void*)&stackFlattenedData, dataSize);
+		result = data.Flatten(stackFlattenedData, dataSize);
+		if (result == B_OK)
+			result = AppendData(stackFlattenedData, dataSize);
 	}
 
 	return result;
@@ -359,25 +365,25 @@ BNetBuffer::RemoveMessage(BMessage& data)
 	if (fInit != B_OK)
 		return B_NO_INIT;
 
-	unsigned char* bufferPtr = fImpl->Data();
+	// The buffer starts with a message as AppendMessage() flattened it.
+	// Unflatten it from a stream, which reads only what the message uses and
+	// never more than the buffer holds, then drop those bytes.
+	BMemoryIO input(fImpl->Data(), fImpl->Size());
+	status_t result = data.Unflatten(&input);
+	if (result != B_OK)
+		return result;
 
-	if (*(int32*)bufferPtr != B_MESSAGE_TYPE)
-		return B_ERROR;
+	off_t used = input.Position();
+	char discard[256];
+	while (used > 0) {
+		ssize_t bytesRead = fImpl->Read(discard,
+			min_c(used, (off_t)sizeof(discard)));
+		if (bytesRead <= 0)
+			return bytesRead < 0 ? (status_t)bytesRead : B_ERROR;
+		used -= bytesRead;
+	}
 
-	bufferPtr += sizeof(int32);
-	int32 dataSize = *(int32*)bufferPtr;
-
-	char* flattenedData = new (std::nothrow) char[dataSize];
-	if (flattenedData == NULL)
-		return B_NO_MEMORY;
-
-	status_t result = RemoveData(flattenedData, dataSize);
-	if (result == B_OK)
-		result = data.Unflatten(flattenedData);
-
-	delete[] flattenedData;
-
-	return result;
+	return B_OK;
 }
 
 

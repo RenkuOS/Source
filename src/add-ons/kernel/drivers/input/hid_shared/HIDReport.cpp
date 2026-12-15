@@ -19,6 +19,13 @@
 #include <string.h>
 
 
+// Limits on what a (device supplied) report descriptor may declare: items are
+// extracted 32 bits at a time, and offsets and sizes are kept in 32 bits.
+static const uint32 kMaxItemBits = 32;
+static const uint32 kMaxItemsPerMainItem = 4096;
+static const uint32 kMaxReportBits = 64 * 1024 * 8;
+
+
 #ifdef USERLAND_HID
 void (*HIDReport::sNotifyHook)(HIDReport *report) = NULL;
 #endif
@@ -31,6 +38,7 @@ HIDReport::HIDReport(HIDParser *parser, uint8 type, uint8 id)
 		fReportSize(0),
 		fReportStatus(B_NO_INIT),
 		fCurrentReport(NULL),
+		fCurrentReportLength(0),
 		fBusyCount(0)
 {
 #ifndef USERLAND_HID
@@ -44,7 +52,7 @@ HIDReport::~HIDReport()
 }
 
 
-void
+status_t
 HIDReport::AddMainItem(global_item_state &globalState,
 	local_item_state &localState, main_item_data &mainData,
 	HIDCollection *collection)
@@ -105,6 +113,28 @@ HIDReport::AddMainItem(global_item_state &globalState,
 	TRACE("\t\tstring_minimum: %u\n", localState.string_minimum);
 	TRACE("\t\tstring_maximum: %u\n", localState.string_maximum);
 
+	// The device sends all the bits the descriptor declares, so they are
+	// always counted, even for an item that is not used: the later items
+	// and the transfer size depend on it. Only a report that could not be
+	// transferred at all fails the descriptor.
+	uint64 itemBits = (uint64)globalState.report_size
+		* globalState.report_count;
+	if (fReportSize + itemBits > kMaxReportBits) {
+		TRACE_ALWAYS("report too large\n");
+		return B_BAD_DATA;
+	}
+
+	uint32 endBit = fReportSize + (uint32)itemBits;
+	if (globalState.report_size == 0
+		|| globalState.report_size > kMaxItemBits
+		|| globalState.report_count > kMaxItemsPerMainItem) {
+		TRACE_ALWAYS("report size %" B_PRIu32 " count %" B_PRIu32 " not "
+			"supported, skipping main item\n", globalState.report_size,
+			globalState.report_count);
+		fReportSize = endBit;
+		return B_OK;
+	}
+
 	for (uint32 n = 0; n <localState.usage_stack_used; n++) {
 		if (fUsages.PushBack(localState.usage_stack[n].u.extended) != B_OK) {
 			TRACE_ALWAYS("no memory allocating usages\n");
@@ -131,21 +161,29 @@ HIDReport::AddMainItem(global_item_state &globalState,
 			fReportSize, globalState.report_size, mainData.data_constant == 0,
 			mainData.array_variable == 0, mainData.relative != 0,
 			logicalMinimum, logicalMaximum, usage);
-		if (item == NULL)
+		if (item == NULL) {
+			// users of the item lists don't all expect NULL entries
 			TRACE_ALWAYS("no memory when creating report item\n");
+			break;
+		}
+
+		if (fItems.PushBack(item) == B_NO_MEMORY) {
+			TRACE_ALWAYS("no memory when growing report item list\n");
+			delete item;
+			break;
+		}
 
 		if (collection != NULL)
 			collection->AddItem(item);
 		else
 			TRACE_ALWAYS("main item not part of a collection\n");
 
-		if (fItems.PushBack(item) == B_NO_MEMORY) {
-			TRACE_ALWAYS("no memory when growing report item list\n");
-		}
-
 		fReportSize += globalState.report_size;
 	}
 
+	// also when an item could not be created
+	fReportSize = endBit;
+	return B_OK;
 }
 
 
@@ -154,6 +192,7 @@ HIDReport::SetReport(status_t status, uint8 *report, size_t length)
 {
 	fReportStatus = status;
 	fCurrentReport = report;
+	fCurrentReportLength = report != NULL ? length : 0;
 	if (status == B_OK && length * 8 < fReportSize) {
 		TRACE_ALWAYS("report of %lu bits too small, expected %" B_PRIu32
 			" bits\n", length * 8, fReportSize);
@@ -184,6 +223,7 @@ HIDReport::SendReport()
 		return B_NO_MEMORY;
 
 	fCurrentReport = report;
+	fCurrentReportLength = reportSize;
 	memset(fCurrentReport, 0, reportSize);
 
 	for (int32 i = 0; i < fItems.Count(); i++) {
@@ -197,6 +237,7 @@ HIDReport::SendReport()
 	status_t result = fParser->Device()->SendReport(this);
 
 	fCurrentReport = NULL;
+	fCurrentReportLength = 0;
 	free(report);
 	return result;
 }
@@ -217,7 +258,7 @@ HIDReportItem *
 HIDReport::FindItem(uint16 usagePage, uint16 usageID)
 {
 	for (int32 i = 0; i < fItems.Count(); i++) {
-		if (fItems[i]->UsagePage() == usagePage
+		if (fItems[i] != NULL && fItems[i]->UsagePage() == usagePage
 			&& fItems[i]->UsageID() == usageID)
 			return fItems[i];
 	}

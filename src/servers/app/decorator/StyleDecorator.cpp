@@ -486,6 +486,10 @@ StyleDecorator::_SetSettings(const BMessage& settings, BRegion* updateRegion)
 		// may have again
 		if (!fWindow.tabs_slide && fTabList.CountItems() == 1) {
 			Decorator::Tab* tab = fTabList.ItemAt(i);
+			// the location comes from the application
+			if (!isfinite(location))
+				location = 0;
+			location = std::min(location, fBorderRect.Width());
 			tab->tabLocation = std::max(0.0f, floorf(location));
 			tab->tabOffset = (uint32)tab->tabLocation;
 			continue;
@@ -734,8 +738,11 @@ StyleDecorator::_SyncOut()
 			tab->tabLocation = styleTab.location;
 		// Saved with the window's settings: a lone tab that can't slide keeps
 		// the place it may have again, when it can.
-		if (!fWindow.tabs_slide && count == 1)
-			tab->tabOffset = (uint32)std::max(0.0f, tab->tabLocation);
+		if (!fWindow.tabs_slide && count == 1) {
+			float location = isfinite(tab->tabLocation)
+				? std::min(tab->tabLocation, fBorderRect.Width()) : 0;
+			tab->tabOffset = (uint32)std::max(0.0f, location);
+		}
 		else {
 			tab->tabOffset = tab->tabRect.IsValid() ? (uint32)std::max(0.0f,
 				tab->tabRect.left - fBorderRect.left) : 0;

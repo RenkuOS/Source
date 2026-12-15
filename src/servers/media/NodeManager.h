@@ -70,7 +70,7 @@ public:
 									int32* _inputID);
 			status_t			RescanDefaultNodes();
 			void				DevicePresenceChanged(media_node_id node,
-									bool present);
+									bool present, bool pluggedIn);
 
 	// Management of live nodes
 			status_t			RegisterNode(media_addon_id addOnID,

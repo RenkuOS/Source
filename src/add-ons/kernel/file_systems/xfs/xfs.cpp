@@ -95,6 +95,39 @@ XfsSuperBlock::IsValid() const
 	if (!(IsValidVersion()))
 		return false;
 
+	// Geometry sanity checks, done for all versions since the rest of
+	// the driver uses these values as shifts, divisors and sizes.
+	if (sb_agcount == 0
+		|| sb_agblocks == 0
+		|| sb_dblocks == 0
+		|| sb_sectsize < XFS_MIN_SECTORSIZE
+		|| sb_sectsize > XFS_MAX_SECTORSIZE
+		|| sb_sectlog < XFS_MIN_SECTORSIZE_LOG
+		|| sb_sectlog > XFS_MAX_SECTORSIZE_LOG
+		|| sb_sectsize != (1 << sb_sectlog)
+		|| sb_blocksize < XFS_MIN_BLOCKSIZE
+		|| sb_blocksize > XFS_MAX_BLOCKSIZE
+		|| sb_blocklog < XFS_MIN_BLOCKSIZE_LOG
+		|| sb_blocklog > XFS_MAX_BLOCKSIZE_LOG
+		|| sb_blocksize != (uint32)(1 << sb_blocklog)
+		|| sb_dirblklog >= 32
+		|| sb_dirblklog + sb_blocklog > XFS_MAX_BLOCKSIZE_LOG
+		|| sb_inodesize < INODE_MIN_SIZE
+		|| sb_inodesize > INODE_MAX_SIZE
+		|| sb_inodelog < INODE_MINSIZE_LOG
+		|| sb_inodelog > INODE_MAXSIZE_LOG
+		|| sb_inodesize != (1 << sb_inodelog)
+		|| sb_inodesize > sb_blocksize
+		|| sb_inopblog != sb_blocklog - sb_inodelog
+		|| sb_inopblock != (sb_blocksize >> sb_inodelog)
+		|| sb_agblklog == 0
+		|| sb_agblklog >= 32
+		|| ((uint64)sb_agblocks > ((uint64)1 << sb_agblklog))
+		|| sb_agblklog + sb_inopblog > 32) {
+		ERROR("Sanity checking failed");
+		return false;
+	}
+
 	if ((Version() & XFS_SB_VERSION_NUMBITS) == 4) {
 
 		if (sb_qflags & (XFS_PQUOTA_ENFD | XFS_GQUOTA_ENFD | XFS_PQUOTA_CHKD | XFS_GQUOTA_CHKD)) {
@@ -125,29 +158,6 @@ XfsSuperBlock::IsValid() const
 			enabled to support the sparse chunk allocation
 			algorithm and prevent overlapping inode record.
 	*/
-
-	// Sanity Checking
-	if (sb_agcount <= 0
-		|| sb_sectsize < XFS_MIN_SECTORSIZE
-		|| sb_sectsize > XFS_MAX_SECTORSIZE
-		|| sb_sectlog < XFS_MIN_SECTORSIZE_LOG
-		|| sb_sectlog > XFS_MAX_SECTORSIZE_LOG
-		|| sb_sectsize != (1 << sb_sectlog)
-		|| sb_blocksize < XFS_MIN_BLOCKSIZE
-		|| sb_blocksize > XFS_MAX_BLOCKSIZE
-		|| sb_blocklog < XFS_MIN_BLOCKSIZE_LOG
-		|| sb_blocklog > XFS_MAX_BLOCKSIZE_LOG
-		|| sb_blocksize != (uint32)(1 << sb_blocklog)
-		|| sb_dirblklog + sb_blocklog > XFS_MAX_BLOCKSIZE_LOG
-		|| sb_inodesize < INODE_MIN_SIZE
-		|| sb_inodesize > INODE_MAX_SIZE
-		|| sb_inodelog < INODE_MINSIZE_LOG
-		|| sb_inodelog > INODE_MAXSIZE_LOG
-		|| sb_inodesize != (1 << sb_inodelog)) {
-
-		ERROR("Sanity checking failed");
-		return false;
-	}
 
 	// Valid V5 Superblock
 	return true;
