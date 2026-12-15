@@ -119,6 +119,19 @@ jailed_checks(team_id hostTeam, thread_id hostThread, int readyFD, int goFD)
 	CHECK(sigwait(&waitSet, &receivedSignal) == 0);
 	CHECK(receivedSignal == SIGUSR1);
 
+	// Areas cannot be transferred to teams outside the jail.
+	void* areaAddress = NULL;
+	area_id area = create_area("jail transfer test", &areaAddress,
+		B_ANY_ADDRESS, B_PAGE_SIZE, B_NO_LOCK,
+		B_READ_AREA | B_WRITE_AREA);
+	CHECK(area >= B_OK);
+	if (area >= B_OK) {
+		void* transferAddress = areaAddress;
+		CHECK(_kern_transfer_area(area, &transferAddress, B_ANY_ADDRESS,
+			hostTeam) == B_BAD_TEAM_ID);
+		delete_area(area);
+	}
+
 	// Another team's file descriptor table is not accessible.
 	fdCookie = 0;
 	CHECK(_kern_get_next_fd_info(hostTeam, &fdCookie, &fdInfo,
