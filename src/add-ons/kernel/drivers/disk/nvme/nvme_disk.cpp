@@ -858,12 +858,17 @@ nvme_disk_bounced_io(nvme_disk_handle* handle, io_request* request)
 			strerror(status), request->RemainingBytes());
 		if (status != B_OK)
 			break;
+
+		// OperationFinished() has set the status: reset it, or a failure of the
+		// next operation would not be reported.
+		if (request->RemainingBytes() > 0)
+			request->SetUnfinished();
 	}
 
 	release_sem(handle->info->dma_buffers_sem);
 
 	// Notify() also takes care of UnlockMemory().
-	if (status != B_OK && request->Status() == B_OK)
+	if (!request->IsFinished())
 		request->SetStatusAndNotify(status);
 	else
 		request->NotifyFinished();
