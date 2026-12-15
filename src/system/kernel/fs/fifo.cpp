@@ -274,7 +274,11 @@ struct file_cookie {
 
 RingBuffer::RingBuffer()
 	:
-	fBuffer(NULL)
+	fBuffer(NULL),
+	fBufferSize(0),
+	fWriteHead(0),
+	fWriteAvailable(0),
+	fReadHead(0)
 {
 	mutex_init(&fWriteLock, "fifo ring write");
 }
@@ -310,6 +314,11 @@ RingBuffer::DeleteBuffer()
 		object_cache_free(sRingBufferCache, fBuffer, 0);
 		fBuffer = NULL;
 	}
+
+	// Without a buffer there is nothing to read and no room to write; leave
+	// no stale count behind for Readable() and Writable() to report.
+	fBufferSize = fWriteAvailable = 0;
+	fReadHead = fWriteHead = 0;
 }
 
 
@@ -623,8 +632,10 @@ Inode::ReadDataFromBuffer(void* data, size_t* _length, bool nonBlocking,
 			// End of file wins over O_NONBLOCK: with no writer left there is
 			// nothing to wait for, so read() returns 0 rather than failing
 			// with EAGAIN (POSIX read(), "If no process has the pipe open for
-			// writing, read() shall return 0 to indicate end-of-file").
-			if (fActive && fWriterCount == 0)
+			// writing, read() shall return 0 to indicate end-of-file"). The
+			// same test as in fifo_read(): it holds whether or not the FIFO
+			// was ever active.
+			if (fWriterCount == 0)
 				return B_OK;
 
 			if (nonBlocking)

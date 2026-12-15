@@ -81,6 +81,39 @@ test_writer_gone(void)
 }
 
 
+/*!	A writer wrote, and then every descriptor was closed without reading:
+	the unread data went away with the buffer, so a new reader must see end
+	of file, not a stale byte count. */
+static int
+test_unread_data_discarded(void)
+{
+	int fd = open(kFifoPath, O_RDONLY | O_NONBLOCK);
+	if (fd < 0)
+		return check("open for unread data", false, strerror(errno));
+
+	int writer = open(kFifoPath, O_WRONLY | O_NONBLOCK);
+	if (writer < 0) {
+		close(fd);
+		return check("open O_WRONLY|O_NONBLOCK", false, strerror(errno));
+	}
+	write(writer, "0123456789", 10);
+	close(writer);
+	close(fd);
+
+	fd = open(kFifoPath, O_RDONLY | O_NONBLOCK);
+	if (fd < 0)
+		return check("reopen after unread data", false, strerror(errno));
+
+	char buffer[64];
+	errno = 0;
+	ssize_t bytesRead = read(fd, buffer, sizeof(buffer));
+	int failed = check("unread data gone after close, read returns 0",
+		bytesRead == 0, bytesRead < 0 ? strerror(errno) : "stale data");
+	close(fd);
+	return failed;
+}
+
+
 /*!	poll() already reports POLLHUP here; read() must agree with it. */
 static int
 test_poll_agrees(void)
@@ -114,6 +147,7 @@ main(void)
 
 	int failed = test_never_written();
 	failed |= test_writer_gone();
+	failed |= test_unread_data_discarded();
 	failed |= test_poll_agrees();
 
 	unlink(kFifoPath);
