@@ -120,6 +120,7 @@ jailed_checks(team_id hostTeam, thread_id hostThread, int readyFD, int goFD)
 	// Host-wide operations are denied before their arguments are inspected.
 	CHECK(_kern_mount(NULL, NULL, NULL, 0, NULL, 0) == B_NOT_ALLOWED);
 	CHECK(_kern_unmount(NULL, 0) == B_NOT_ALLOWED);
+	CHECK(_kern_change_root(NULL) == B_NOT_ALLOWED);
 	CHECK(_kern_shutdown(false) == B_NOT_ALLOWED);
 	CHECK(_kern_kernel_debugger(NULL) == B_NOT_ALLOWED);
 	CHECK(_kern_set_clock(CLOCK_REALTIME, 0) == B_NOT_ALLOWED);

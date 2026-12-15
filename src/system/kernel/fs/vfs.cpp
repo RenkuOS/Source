@@ -10293,8 +10293,8 @@ _user_setcwd(int fd, const char* userPath)
 status_t
 _user_change_root(const char* userPath)
 {
-	// only root is allowed to chroot()
-	if (geteuid() != 0)
+	// only root is allowed to chroot(), and not from within a jail
+	if (geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
 
 	// alloc path buffer
