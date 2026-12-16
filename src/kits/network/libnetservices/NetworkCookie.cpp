@@ -555,23 +555,22 @@ BNetworkCookie::IsValidForDomain(const BString& domain) const
 bool
 BNetworkCookie::IsValidForPath(const BString& path) const
 {
+	// RFC 6265 section 5.1.4: the request path itself is matched, not its
+	// directory, so a cookie with Path=/account is sent to /account.
 	const BString& cookiePath = Path();
-	BString normalizedPath = path;
-	int slashPos = normalizedPath.FindLast('/');
-	if (slashPos != normalizedPath.Length() - 1)
-		normalizedPath.Truncate(slashPos + 1);
+	const BString requestPath = path.IsEmpty() ? BString("/") : path;
 
-	if (normalizedPath.Length() < cookiePath.Length())
+	if (requestPath.Length() < cookiePath.Length())
 		return false;
 
 	// The cookie path must be a prefix of the path string, but only
 	// at a path boundary. For example, /foo must not match /foobar.
-	if (normalizedPath.Compare(cookiePath, cookiePath.Length()) != 0)
+	if (requestPath.Compare(cookiePath, cookiePath.Length()) != 0)
 		return false;
 
-	return normalizedPath.Length() == cookiePath.Length()
+	return requestPath.Length() == cookiePath.Length()
 		|| cookiePath.EndsWith("/")
-		|| normalizedPath[cookiePath.Length()] == '/';
+		|| requestPath[cookiePath.Length()] == '/';
 }
 
 
