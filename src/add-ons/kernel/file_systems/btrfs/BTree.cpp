@@ -998,8 +998,13 @@ TreeIterator::_GetEntry(btree_traversing type, void** _value, uint32* _size,
 
 	fKey.SetObjectID(found.ObjectID());
 	fKey.SetOffset(found.Offset());
-	if (fKey.Type() != found.Type() && fKey.Type() != BTRFS_KEY_TYPE_ANY)
+	if (fKey.Type() != found.Type() && fKey.Type() != BTRFS_KEY_TYPE_ANY) {
+		if (_value != NULL) {
+			free(*_value);
+			*_value = NULL;
+		}
 		return B_ENTRY_NOT_FOUND;
+	}
 
 	return B_OK;
 }
