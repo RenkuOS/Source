@@ -387,7 +387,7 @@ RingBuffer::Read(void* data, size_t length, bool isUser, bool* wasFull)
 
 		// move the read head forwards
 		if ((uint32)atomic_test_and_set((int32*)&fReadHead,
-				(readHead + length) % fBufferSize, readHead) == readHead)
+				(readHead + readable) % fBufferSize, readHead) == readHead)
 			break;
 
 		readable = 0;
@@ -612,19 +612,27 @@ Inode::ReadDataFromBuffer(void* data, size_t* _length, bool nonBlocking,
 		TRACE("Inode %p::%s(): wait for request %p to become the first "
 			"request.\n", this, __FUNCTION__, &request);
 
+		// check the list with the lock held before waiting
+		InterruptsSpinLocker readRequestsLocker(fReadRequestsLock);
+		if (fReadRequests.Head() != &request)
+			request.SetNotified(false);
+		readRequestsLocker.Unlock();
+
 		error = WaitForReadRequest(request);
 		if (error != B_OK)
 			return error;
+
+		ASSERT(fReadRequests.Head() == &request);
 	}
 
 	while (dataSize > 0) {
 		// wait until data are available
 		while (fBuffer.Readable() == 0) {
+			if (fWriterCount == 0)
+				return B_OK;
+
 			if (nonBlocking)
 				return B_WOULD_BLOCK;
-
-			if (fActive && fWriterCount == 0)
-				return B_OK;
 
 			TRACE("Inode %p::%s(): wait for data, request %p\n", this, __FUNCTION__,
 				&request);
@@ -1163,13 +1171,11 @@ fifo_read(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 
 	ReadLocker _(inode->ChangeLock());
 
-	if (inode->IsActive() && inode->WriterCount() == 0) {
+	if (inode->WriterCount() == 0 && inode->BytesAvailable() == 0) {
 		// as long there is no writer, and the pipe is empty,
 		// we always just return 0 to indicate end of file
-		if (inode->BytesAvailable() == 0) {
-			*_length = 0;
-			return B_OK;
-		}
+		*_length = 0;
+		return B_OK;
 	}
 
 	// issue read request
