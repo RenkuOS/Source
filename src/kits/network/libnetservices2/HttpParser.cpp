@@ -252,11 +252,14 @@ HttpParser::ParseFields(HttpBuffer& buffer, BHttpFields& fields)
 		// [5] If there is a valid value, then that is the expected size of the body
 		try {
 			auto contentLength = std::string();
+			bool found = false;
 			for (const auto& field: fields) {
 				if (field.Name() == "Content-Length"sv) {
-					if (contentLength.size() == 0)
+					if (!found) {
+						// a value may be empty: it cannot mark the first
 						contentLength = field.Value();
-					else if (contentLength != field.Value()) {
+						found = true;
+					} else if (contentLength != field.Value()) {
 						throw BNetworkRequestError(__PRETTY_FUNCTION__,
 							BNetworkRequestError::ProtocolError,
 							"Multiple Content-Length fields with differing values");

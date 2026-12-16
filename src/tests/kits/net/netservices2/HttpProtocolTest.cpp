@@ -81,11 +81,14 @@ HttpProtocolTest::HttpFieldsTest()
 		try {
 			auto validFieldValue = "VálìdF|êldValue"sv;
 			fields.AddField("Field"sv, validFieldValue);
+			// RFC 9110 section 5.5: a value may be empty and may contain HTAB
+			fields.AddField("Empty"sv, ""sv);
+			fields.AddField("Tab"sv, "a\tb"sv);
 		} catch (...) {
 			CPPUNIT_FAIL("Unexpected exception when passing valid field value");
 		}
 		try {
-			auto invalidFieldValue = "Invalid\tField\0Value";
+			auto invalidFieldValue = "Invalid\001Field";
 			fields.AddField("Field"sv, invalidFieldValue);
 			CPPUNIT_FAIL("Creating a header with an invalid value did not raise an exception");
 		} catch (const BHttpFields::InvalidInput& e) {
@@ -101,11 +104,28 @@ HttpProtocolTest::HttpFieldsTest()
 			fields.AddField(noWhiteSpace);
 			BString extraWhiteSpace("Connection:     close\t\t  \t");
 			fields.AddField(extraWhiteSpace);
+			BString emptyValue("X-Empty:");
+			fields.AddField(emptyValue);
+			bool emptySeen = false;
 			for (const auto& field: fields) {
 				std::string_view name = field.Name();
+				if (name == "X-Empty"sv) {
+					CPPUNIT_ASSERT(field.Value().empty());
+					emptySeen = true;
+					continue;
+				}
 				CPPUNIT_ASSERT_EQUAL("Connection"sv, name);
 				CPPUNIT_ASSERT_EQUAL("close"sv, field.Value());
 			}
+			CPPUNIT_ASSERT(emptySeen);
+
+			// Copying a field with an empty value keeps it empty and named.
+			const BHttpFields copy(fields);
+			auto copied = copy.FindField("X-Empty"sv);
+			CPPUNIT_ASSERT(copied != copy.end());
+			std::string_view copiedName = (*copied).Name();
+			CPPUNIT_ASSERT_EQUAL("X-Empty"sv, copiedName);
+			CPPUNIT_ASSERT((*copied).Value().empty());
 		} catch (const BHttpFields::InvalidInput& e) {
 			CPPUNIT_FAIL(e.input.String());
 			CPPUNIT_FAIL("Unexpected exception when adding a header with an valid value");
