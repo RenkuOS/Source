@@ -464,6 +464,9 @@ BUrl::IsValid() const
 	if (!fHasProtocol)
 		return false;
 
+	if (fHasPort && (fPort < 0 || fPort > 65535))
+		return false;
+
 	if (!_IsProtocolValid())
 		return false;
 
@@ -1233,7 +1236,13 @@ BUrl::SetAuthority(const BString& _authority)
 					offset++;
 					int32 end_port = char_offset_until_fn_false(
 						authority_c, length, offset, _IsPortChar);
-					SetPort(atoi(&authority_c[offset]));
+					// Not atoi(): it overflows. A port above 65535 is kept
+					// (as 65536), so that IsValid() fails instead of the
+					// port being cut to 16 bits later.
+					int port = 0;
+					for (int32 i = offset; i < end_port && port <= 65535; i++)
+						port = port * 10 + (authority_c[i] - '0');
+					SetPort(port > 65535 ? 65536 : port);
 					offset = end_port;
 				}
 
