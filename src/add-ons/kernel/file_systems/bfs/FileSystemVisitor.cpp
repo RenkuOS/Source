@@ -52,10 +52,12 @@ FileSystemVisitor::Next()
 		Vnode vnode;
 
 		if (fIterator == NULL) {
-			if (!fStack.Pop(&fCurrent)) {
+			stack_node node;
+			if (!fStack.Pop(&node)) {
 				// we're done
 				return B_ENTRY_NOT_FOUND;
 			}
+			fCurrent = node.run;
 
 			// open inode
 			vnode.SetTo(fVolume, fCurrent);
@@ -63,17 +65,17 @@ FileSystemVisitor::Next()
 
 			// release the reference we acquired when pushing the node to
 			// the stack
-			put_vnode(fVolume->FSVolume(), fVolume->ToVnode(fCurrent));
+			if (node.referenced)
+				put_vnode(fVolume->FSVolume(), fVolume->ToVnode(fCurrent));
 
 			if (status != B_OK) {
 				if (inode != NULL && inode->IsDeleted())
 					continue;
 
-				status = OpenInodeFailed(status, fVolume->ToBlock(fCurrent),
+				// Return to the caller even if traversal goes on, so that it
+				// can report the error before the next inode is visited.
+				return OpenInodeFailed(status, fVolume->ToBlock(fCurrent),
 					NULL, NULL, NULL);
-				if (status == B_OK)
-					continue;
-				return status;
 			}
 
 			if (inode->IsContainer()) {
@@ -147,7 +149,7 @@ FileSystemVisitor::Next()
 			if (inode->IsContainer() && !inode->IsIndex()) {
 				// push the directory on the stack, it will be visited after
 				// its children
-				fStack.Push(inode->BlockRun());
+				_Push(inode->BlockRun(), true);
 
 				// the inode may be deleted behind our back, we keep a
 				// reference so we can check for this
@@ -162,7 +164,7 @@ FileSystemVisitor::Next()
 		// push it on the stack
 		if ((fFlags & VISIT_ATTRIBUTE_DIRECTORIES)
 				&& !inode->Attributes().IsZero()) {
-			_PushAttributeDirectory(inode);
+			_AcquireAndPush(inode->Attributes());
 		}
 
 		bool visitingCurrentDirectory = inode->BlockRun() == fCurrent;
@@ -205,16 +207,11 @@ FileSystemVisitor::Start(uint32 flags)
 			return vnode.InitCheck();
 
 		vnode.Keep();
-		fStack.Push(fVolume->Root());
+		_Push(fVolume->Root(), true);
 	}
 
-	if (fFlags & VISIT_INDICES) {
-		Vnode vnode(fVolume, fVolume->Indices());
-		if (vnode.InitCheck() == B_OK) {
-			vnode.Keep();
-			fStack.Push(fVolume->Indices());
-		}
-	}
+	if (fFlags & VISIT_INDICES)
+		_AcquireAndPush(fVolume->Indices());
 
 	if (fFlags & VISIT_REMOVED) {
 		// Put removed vnodes to the stack -- they are not reachable by
@@ -224,7 +221,7 @@ FileSystemVisitor::Start(uint32 flags)
 			Vnode vnode(fVolume, inode->ID());
 			if (vnode.InitCheck() == B_OK) {
 				vnode.Keep();
-				fStack.Push(inode->BlockRun());
+				_Push(inode->BlockRun(), true);
 				continue;
 			}
 
@@ -237,7 +234,7 @@ FileSystemVisitor::Start(uint32 flags)
 
 			if ((fFlags & VISIT_ATTRIBUTE_DIRECTORIES) != 0
 				&& !inode->Attributes().IsZero()) {
-				_PushAttributeDirectory(inode);
+				_AcquireAndPush(inode->Attributes());
 			}
 		}
 	}
@@ -260,9 +257,11 @@ FileSystemVisitor::Stop()
 	}
 
 	// release the references to the vnodes on the stack
-	block_run run;
-	while (fStack.Pop(&run))
-		put_vnode(fVolume->FSVolume(), fVolume->ToVnode(run));
+	stack_node node;
+	while (fStack.Pop(&node)) {
+		if (node.referenced)
+			put_vnode(fVolume->FSVolume(), fVolume->ToVnode(node.run));
+	}
 }
 
 
@@ -365,21 +364,28 @@ FileSystemVisitor::TreeIterationFailed(status_t reason, Inode* parent)
 //	#pragma mark - private
 
 
+/*!	Pushes \a run on the stack. \a referenced tells whether the caller has
+	acquired a reference to the vnode, which the stack then owns.
+*/
 void
-FileSystemVisitor::_PushAttributeDirectory(Inode* inode)
+FileSystemVisitor::_Push(block_run run, bool referenced)
 {
-	// We may already be keeping the associated Vnode, so we can't
-	// just call vnode.Keep() here, but rather acquire another reference
-	// to it specifically. A node on the stack holds a reference, so
-	// push the attribute directory only if it could be opened.
-	Vnode attrNode(fVolume, inode->Attributes());
-	if (attrNode.InitCheck() == B_OK) {
-		attrNode.Keep();
-		fStack.Push(inode->Attributes());
-	} else {
-		FATAL(("Could not open the attribute directory %" B_PRIdOFF
-			" of inode %" B_PRIdINO ": %s\n",
-			fVolume->ToBlock(inode->Attributes()), inode->ID(),
-			strerror(attrNode.InitCheck())));
-	}
+	stack_node node;
+	node.run = run;
+	node.referenced = referenced;
+	fStack.Push(node);
+}
+
+
+/*!	Pushes \a run on the stack with a reference of its own. If the inode cannot
+	be opened, it is pushed without one: Next() then tries again, and calls
+	OpenInodeFailed() if that fails as well.
+*/
+void
+FileSystemVisitor::_AcquireAndPush(block_run run)
+{
+	Vnode vnode(fVolume, run);
+	bool referenced = vnode.InitCheck() == B_OK;
+	vnode.Keep();
+	_Push(run, referenced);
 }

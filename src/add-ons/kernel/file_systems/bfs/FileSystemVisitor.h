@@ -52,7 +52,13 @@ public:
 									Inode* parent);
 
 private:
-			void				_PushAttributeDirectory(Inode* inode);
+			struct stack_node {
+				block_run		run;
+				bool			referenced;
+			};
+
+			void				_Push(block_run run, bool referenced);
+			void				_AcquireAndPush(block_run run);
 
 private:
 			Volume*				fVolume;
@@ -60,7 +66,7 @@ private:
 			// state needed when traversing
 			block_run			fCurrent;
 			Inode*				fParent;
-			Stack<block_run>	fStack;
+			Stack<stack_node>	fStack;
 			TreeIterator*		fIterator;
 
 			uint32				fFlags;

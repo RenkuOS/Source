@@ -360,7 +360,8 @@ CheckVisitor::OpenInodeFailed(status_t reason, ino_t id, Inode* parent,
 		strcpy(Control().name, "(node has no name)");
 
 	Control().inode = id;
-	Control().errors = BFS_COULD_NOT_OPEN;
+	Control().mode = 0;
+	Control().errors |= BFS_COULD_NOT_OPEN;
 
 	// TODO: check other error codes; B_IO_ERROR might be a temporary
 	// issue, so it should be guarded by a force mode
