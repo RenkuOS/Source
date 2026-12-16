@@ -2797,7 +2797,12 @@ TreeIterator::Traverse(int8 direction, void* key, uint16* keyLength,
 				// one
 				fDuplicateNode = node->RightLink();
 				if (fDuplicateNode != BPLUSTREE_NULL
-					&& ++fNodesVisited <= fTree->_MaxNodes()
+					&& ++fNodesVisited > fTree->_MaxNodes()) {
+					// the links of a damaged tree form a cycle
+					fDuplicateNode = BPLUSTREE_NULL;
+					RETURN_ERROR(B_BAD_DATA);
+				}
+				if (fDuplicateNode != BPLUSTREE_NULL
 					&& (node = cached.SetTo(fDuplicateNode, false)) != NULL) {
 					fNumDuplicates = node->CountDuplicates(fDuplicateNode,
 						false);
