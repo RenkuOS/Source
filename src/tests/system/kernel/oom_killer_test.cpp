@@ -44,9 +44,12 @@
 #include <Entry.h>
 #include <OS.h>
 #include <Path.h>
+#include <Roster.h>
 
 
 static const size_t kChunk = 1024 * 1024;
+static const char* kDeskbarSignature = "application/x-vnd.Be-TSKB";
+static const char* kDeskbarHogName = "oom killer test: Deskbar hog";
 // Filling RAM and swap takes time.
 static const bigtime_t kTimeout = 300000000;
 
@@ -198,16 +201,34 @@ main(int argc, char** argv)
 		&& info.type != B_APP_IMAGE) {
 	}
 
+	// In "deskbar" mode, the Deskbar team that must survive the hog.
+	team_id deskbar = -1;
 	if (strcmp(mode, "deskbar") == 0) {
+		deskbar = be_roster->TeamFor(kDeskbarSignature);
+		if (deskbar < 0) {
+			printf("FAIL: Deskbar isn't running\n");
+			return 2;
+		}
 		BPath addOn(info.name);
 		addOn.GetParent(&addOn);
 		addOn.Append("oom_killer_test_deskbar");
 		entry_ref ref;
-		get_ref_for_path(addOn.Path(), &ref);
+		if (get_ref_for_path(addOn.Path(), &ref) != B_OK) {
+			printf("FAIL: no %s\n", addOn.Path());
+			return 2;
+		}
 		system_info before;
 		get_system_info(&before);
-		// Fails on purpose once the add-on has taken its memory.
+		// Fails on purpose once the add-on has taken its memory, so the
+		// area is what tells whether it did.
 		BDeskbar().AddItem(&ref);
+		area_info hog;
+		const area_id hogArea = find_area(kDeskbarHogName);
+		if (hogArea < 0 || get_area_info(hogArea, &hog) != B_OK
+			|| hog.team != deskbar) {
+			printf("FAIL: Deskbar didn't take the memory\n");
+			return 2;
+		}
 		system_info after;
 		get_system_info(&after);
 		printf("deskbar: loaded %s, free memory %d -> %d MiB\n", addOn.Path(),
@@ -217,6 +238,10 @@ main(int argc, char** argv)
 
 	if (strcmp(mode, "areas") == 0) {
 		sChurn = fork();
+		if (sChurn < 0) {
+			fprintf(stderr, "fork: %s\n", strerror(errno));
+			return 2;
+		}
 		if (sChurn == 0) {
 			for (int i = 0; i < 3; i++) {
 				resume_thread(spawn_thread(&churn_areas, "churn",
@@ -308,9 +333,11 @@ main(int argc, char** argv)
 			(int)(freeAfter / kChunk), (int)(freeBefore / kChunk), mode);
 		return 1;
 	}
-	size_t checkSize = freeAfter / 2 / kChunk * kChunk;
-	if (checkSize > 64 * kChunk)
-		checkSize = 64 * kChunk;
+	// Clamped before it becomes a size_t, which is 32 bits on x86_gcc2h.
+	uint64 checkBytes = freeAfter / 2 / kChunk * kChunk;
+	if (checkBytes > 64 * kChunk)
+		checkBytes = 64 * kChunk;
+	const size_t checkSize = (size_t)checkBytes;
 	void* check = malloc(checkSize);
 	if (check == NULL) {
 		printf("FAIL: no %d MiB after the %s hog was killed\n",
@@ -329,6 +356,15 @@ main(int argc, char** argv)
 			return 1;
 		}
 		stop_churn();
+	}
+
+	// If Deskbar had been killed first, the hog would have taken its memory
+	// and been killed next, and everything above would look fine.
+	team_info deskbarInfo;
+	if (deskbar >= 0 && (get_team_info(deskbar, &deskbarInfo) != B_OK
+			|| be_roster->TeamFor(kDeskbarSignature) != deskbar)) {
+		printf("FAIL: Deskbar (team %d) was killed\n", (int)deskbar);
+		return 1;
 	}
 
 	printf("PASS: the %s hog was killed after %d s (signal %d)\n", mode,
