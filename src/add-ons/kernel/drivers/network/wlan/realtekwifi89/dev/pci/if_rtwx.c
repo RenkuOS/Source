@@ -5,30 +5,39 @@
 
 /*!	realtekwifi89: the Realtek RTL8852BE (PCI 10ec:b852, chip RTL8852B).
 
-	Stage 1b does what rtw89 does at probe time up to the efuse: at attach
-	it logs the PCI configuration and the chip registers ("before"), reads
-	the chip version, powers the MAC on (power cycling it first if it is
-	already on), reads and parses the efuse, powers the MAC off again, logs
-	the same registers ("after"), checks that the firmware file is
-	reachable, and then fails the attach, so that no interface is
-	published.
+	Stage 1c does what rtw89 does at probe time up to the first message
+	exchange with the firmware: at attach it logs the PCI configuration and
+	the chip registers ("before"), reads the chip version, powers the MAC
+	on, sets up the DMA rings, downloads the firmware over the firmware
+	command channel, reads and parses the efuse, asks the running firmware
+	for its PHY capabilities over the H2C/C2H registers, lists the firmware
+	elements, then stops the DMA, stops the WCPU, powers the MAC off, logs
+	the same registers ("after") and fails the attach, so that no
+	interface is published.
 
 	What it writes:
-	 - PCI configuration space: if memory space decoding is off (as UEFI
-	   leaves it on the IdeaPad Slim 3i), the memory space enable bit, and
-	   only that bit, for the duration of the probe; the command register
-	   is then written back to the value found. Bus mastering, INTx disable
+	 - PCI configuration space: the memory space enable bit if it is off
+	   (as UEFI leaves it on the IdeaPad Slim 3i) for the whole probe, and
+	   the bus master enable bit from the DMA set up until the DMA has been
+	   stopped; the command register is then written back to the value
+	   found. The PHY rate and L1 control bytes rtw89 reads and writes in
+	   rtw89_pci_auto_refclk_cal() (the L1 bit is restored). INTx disable
 	   and the power state are never changed.
-	 - Chip registers: those of the rtw89 power on, efuse read and power
-	   off sequences of the 8852B, in if_rtwx_8852b.c and if_rtwx_efuse.c.
-	   Interrupt masks, DMA engines and rings are left as found; the
-	   firmware is not downloaded.
+	 - Chip registers: those of the rtw89 power on, PCIe pre-init, DMAC
+	   pre-init, firmware download, efuse read, H2C/C2H register message,
+	   DMA stop, WCPU stop and power off sequences of the 8852B, in
+	   if_rtwx_8852b.c, if_rtwx_pci.c, if_rtwx_mac.c, if_rtwx_fw.c and
+	   if_rtwx_efuse.c. The interrupt masks stay as found (all masked):
+	   every wait polls.
+	 - DMA memory: descriptor rings, RX buffers and H2C buffers, below
+	   4 GB (if_rtwx_dma.c), freed once the DMA is verified stopped and bus
+	   mastering is off; leaked if the DMA cannot be stopped.
 	The register window is mapped without the compat layer's
 	bus_alloc_resource(), which would set the memory enable bit and leave
-	it set. No DMA, no interrupt, no net80211.
+	it set. No interrupt handler, no net80211.
 
 	Every line starts with "rtwx: ", and the last one is the stage result,
-	"RTWX-STAGE 1b OK" or "RTWX-STAGE 1b FAIL <step>".
+	"RTWX-STAGE 1c OK" or "RTWX-STAGE 1c FAIL <step>".
 
 	The register meanings come from the rtw89 driver of Linux v7.3.9; the
 	comments name the file and line.
@@ -220,6 +229,14 @@ rtwx_dump_pci_config(struct rtwx_softc* sc)
 	}
 
 	rtwx_dump_extended_capabilities(dev);
+
+	// The vendor byte rtw89 reads in rtw89_pci_cfg_dac() and
+	// rtw89_pci_auto_refclk_cal() (pci.h:1154-1157).
+	uint8_t l1Control = pci_read_config(dev, RTW89_PCIE_L1_CTRL, 1);
+	RTWX_LOG("cfg 0x%03x (L1 control) 0x%02x: L1 %s, 64-bit DMA %s",
+		RTW89_PCIE_L1_CTRL, l1Control,
+		rtwx_yes_no(l1Control & RTW89_PCIE_BIT_L1),
+		rtwx_yes_no(l1Control & RTW89_PCIE_BIT_EN_64BITS));
 	return failure;
 }
 
@@ -582,78 +599,185 @@ rtwx_elapsed_ms(bigtime_t start)
 }
 
 
-/*!	What rtw89_chip_info_setup() (core.c:7371-7425) does on a PCIe 8852B
-	up to the efuse, without the firmware:
-	 - rtw89_read_chip_ver() (core.c:7377),
-	 - rtw89_mac_pwr_on() (core.c:7379), which also reads the secure boot
-	   bits of the efuse,
-	 - from rtw89_chip_efuse_info_setup() (core.c:7262-7298) only
-	   parse_efuse_map and parse_phycap_map. rtw89_mac_partial_init()
-	   before them (mac.c:4307-4340) enables the HCI DMA, sets up the DLE
-	   and HFC, runs the PCI mac_pre_init and downloads the firmware; that
-	   needs DMA and is stage 1c. The efuse reads do not depend on it: rtw89
-	   already reads the efuse inside the power on (mac.c:1557-1563),
-	   before it. rtw89_mac_setup_phycap() asks the firmware, so it waits for
-	   stage 1c too, and so does rtw89_hci_mac_pre_deinit(), the undo of
-	   mac_pre_init.
-	 - rtw89_mac_pwr_off() (core.c:7422). Unlike rtw89, the MAC is also
-	   powered off when the power on failed.
-	Between rtw89_pci_probe() (pci.c:4769-4852) and this, rtw89 enables bus
-	mastering (pci_set_master(), pci.c:3282) and allocates the rings, both
-	of which wait for stage 1c; it writes no chip register there.
+static void
+rtwx_set_bus_master(struct rtwx_softc* sc, bool enable)
+{
+	device_t dev = sc->sc_dev;
+	uint16_t command = pci_read_config(dev, PCI_COMMAND_STATUS_REG, 2);
+	uint16_t value = enable ? command | PCI_COMMAND_MASTER_ENABLE
+		: command & ~PCI_COMMAND_MASTER_ENABLE;
+
+	// The 16-bit write leaves the status register (RW1C bits) alone.
+	pci_write_config(dev, PCI_COMMAND_STATUS_REG, value, 2);
+	RTWX_LOG("command 0x%04x -> 0x%04x: bus mastering %s", command,
+		(uint16_t)pci_read_config(dev, PCI_COMMAND_STATUS_REG, 2),
+		enable ? "on" : "off");
+}
+
+
+/*!	Reads and parses the efuse as rtw89_chip_efuse_info_setup() does after
+	the download (core.c:7281-7287), and checks the MAC address.
+*/
+static const char*
+rtwx_read_efuse(struct rtwx_softc* sc)
+{
+	bigtime_t start = system_time();
+	status_t status = rtwx_parse_efuse_map(sc);
+	if (status == B_OK && !sc->sc_gone)
+		status = rtwx_parse_phycap_map(sc);
+	RTWX_LOG("efuse read: %s, %" B_PRId64 " ms", strerror(status),
+		rtwx_elapsed_ms(start));
+	if (status == B_BAD_DATA)
+		return "efuse-blank";
+	if (status != B_OK)
+		return "efuse";
+
+	static const uint8_t kZero[6];
+	static const uint8_t kBlank[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+	if (memcmp(sc->sc_efuse.addr, kZero, 6) == 0
+		|| memcmp(sc->sc_efuse.addr, kBlank, 6) == 0
+		|| (sc->sc_efuse.addr[0] & 0x01) != 0)
+		return "efuse-mac-address";
+	return NULL;
+}
+
+
+/*!	rtw89_pci_probe() (pci.c:4769-4852) and rtw89_chip_info_setup()
+	(core.c:7371-7425) on a PCIe 8852B, up to the first firmware message:
+	 - rtw89_read_chip_ver() (core.c:7377) and rtw89_mac_pwr_on()
+	   (core.c:7379),
+	 - rtw89_fw_recognize() (core.c:7391) on the file loaded at attach,
+	 - the rings of rtw89_pci_setup_resource() (pci.c:3853-3876) and bus
+	   mastering (pci_set_master(), pci.c:3282), here only from now on,
+	 - rtw89_chip_efuse_info_setup() (core.c:7262-7298):
+	   rtw89_mac_partial_init() (mac.c:4307-4340: HCI DMA on, DMAC pre-init,
+	   PCI mac_pre_init, firmware download; fwdl_preconfig is NULL for AX),
+	   the efuse and phycap maps, rtw89_mac_setup_phycap() (the H2C/C2H
+	   register exchange) and rtw89_hci_mac_pre_deinit(),
+	 - rtw89_fw_recognize_elements() (core.c:7401), listing only,
+	 - then, unlike rtw89, which keeps the rings for later: the DMA stop of
+	   rtw89_pci_ops_deinit(), the WCPU stop, bus mastering off, and
+	   rtw89_mac_pwr_off() (core.c:7422), also when a step failed.
 	Returns the step that failed, or NULL.
 */
 static const char*
-rtwx_probe_chip(struct rtwx_softc* sc)
+rtwx_probe_chip(struct rtwx_softc* sc, const uint8_t* file, size_t fileSize)
 {
 	const char* failure = NULL;
+	const char* step = "chip-version";
+	struct rtwx_firmware firmware;
+	bool busMaster = false;
+	bigtime_t start;
+	status_t status;
 
-	if (rtwx_read_chip_ver(sc) != B_OK)
-		return sc->sc_gone ? "chip-version-device-gone" : "chip-version";
+	if (rtwx_read_chip_ver(sc) != B_OK) {
+		failure = step;
+		goto power_off;
+	}
 	RTWX_LOG("chip: CV %u (%c-cut), ACV %u", sc->sc_cv, 'A' + (char)sc->sc_cv,
 		sc->sc_acv);
 
-	bigtime_t start = system_time();
-	status_t status = rtwx_mac_pwr_on(sc);
+	step = "power-on";
+	start = system_time();
+	status = rtwx_mac_pwr_on(sc);
 	RTWX_LOG("power on: %s, %" B_PRId64 " ms", strerror(status),
 		rtwx_elapsed_ms(start));
-	bool poweredOn = status == B_OK;
-	if (!poweredOn)
-		failure = "power-on";
-	else {
-		RTWX_LOG("power on: WLMAC power state %" B_PRIu32 " (1 is ON)",
-			rtwx_read32_mask(sc, R_AX_IC_PWR_STATE, B_AX_WLMAC_PWR_STE_MASK));
+	if (status != B_OK) {
+		failure = step;
+		goto power_off;
+	}
+	RTWX_LOG("power on: WLMAC power state %" B_PRIu32 " (1 is ON)",
+		rtwx_read32_mask(sc, R_AX_IC_PWR_STATE, B_AX_WLMAC_PWR_STE_MASK));
 
-		start = system_time();
-		status = rtwx_parse_efuse_map(sc);
-		if (status == B_OK && !sc->sc_gone)
-			status = rtwx_parse_phycap_map(sc);
-		RTWX_LOG("efuse read: %s, %" B_PRId64 " ms", strerror(status),
-			rtwx_elapsed_ms(start));
-		if (status == B_BAD_DATA)
-			failure = "efuse-blank";
-		else if (status != B_OK)
-			failure = "efuse";
-		else {
-			static const uint8_t kZero[6];
-			static const uint8_t kBlank[6]
-				= { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
-			if (memcmp(sc->sc_efuse.addr, kZero, 6) == 0
-				|| memcmp(sc->sc_efuse.addr, kBlank, 6) == 0
-				|| (sc->sc_efuse.addr[0] & 0x01) != 0)
-				failure = "efuse-mac-address";
-		}
+	step = "firmware-recognize";
+	if (rtwx_fw_recognize(sc, file, fileSize, &firmware) != B_OK) {
+		failure = step;
+		goto power_off;
 	}
 
-	if (sc->sc_gone)
-		return poweredOn ? "efuse-device-gone" : "power-on-device-gone";
+	step = "dma-alloc";
+	if (rtwx_pci_alloc_rings(sc) != B_OK) {
+		failure = step;
+		goto power_off;
+	}
+	sc->sc_dma_running = true;
+	rtwx_set_bus_master(sc, true);
+	busMaster = true;
+
+	step = "pre-init";
+	start = system_time();
+	rtwx_mac_ctrl_hci_dma_trx(sc, true);
+	status = rtwx_mac_dmac_pre_init(sc);
+	if (status != B_OK)
+		failure = "dmac-pre-init";
+	else {
+		status = rtwx_pci_mac_pre_init(sc);
+		if (status != B_OK)
+			failure = "pci-pre-init";
+	}
+	RTWX_LOG("pre-init: %s, %" B_PRId64 " ms", strerror(status),
+		rtwx_elapsed_ms(start));
+	if (failure != NULL)
+		goto teardown;
+
+	step = "firmware-download";
+	start = system_time();
+	status = rtwx_fw_download(sc, &firmware);
+	RTWX_LOG("firmware download: %s, %" B_PRIu32 " H2C packets, %" B_PRId64
+		" ms", strerror(status), sc->sc_h2c_count, rtwx_elapsed_ms(start));
+	if (status != B_OK) {
+		failure = step;
+		goto teardown;
+	}
+
+	step = "efuse";
+	failure = rtwx_read_efuse(sc);
+	if (failure != NULL)
+		goto teardown;
+
+	step = "phycap";
+	start = system_time();
+	status = rtwx_mac_setup_phycap(sc);
+	RTWX_LOG("phycap H2C/C2H: %s, %" B_PRId64 " ms", strerror(status),
+		rtwx_elapsed_ms(start));
+	if (status != B_OK) {
+		failure = step;
+		goto teardown;
+	}
+
+	rtwx_pci_power_wake(sc, false);
+	rtwx_fw_recognize_elements(sc, file, fileSize);
+
+teardown:
+	if (!sc->sc_gone) {
+		step = "dma-stop";
+		rtwx_pci_rx_peek(sc);
+		rtwx_pci_wait_fwcmd_idle(sc);
+		start = system_time();
+		status = rtwx_pci_deinit(sc);
+		RTWX_LOG("dma stop: %s, %" B_PRId64 " ms", strerror(status),
+			rtwx_elapsed_ms(start));
+		if (status == B_OK)
+			sc->sc_dma_running = false;
+		else if (failure == NULL)
+			failure = step;
+		rtwx_mac_disable_cpu(sc);
+	}
+	if (busMaster)
+		rtwx_set_bus_master(sc, false);
+
+power_off:
+	if (sc->sc_gone) {
+		RTWX_LOG("the device is gone (during %s)", step);
+		return "device-gone";
+	}
 
 	start = system_time();
 	status = rtwx_mac_pwr_off(sc);
 	RTWX_LOG("power off: %s, %" B_PRId64 " ms", strerror(status),
 		rtwx_elapsed_ms(start));
 	if (sc->sc_gone)
-		return "power-off-device-gone";
+		return "device-gone";
 	if (status != B_OK && failure == NULL)
 		failure = "power-off";
 
@@ -671,35 +795,23 @@ rtwx_probe_chip(struct rtwx_softc* sc)
 //	#pragma mark - firmware
 
 
-/*!	Checks that the firmware package is installed: loads the file through
-	the compat firmware API and frees it again.
+/*!	Loads the firmware file through the compat firmware API (the
+	equivalent of rtw89's request_firmware()). Returns NULL if it is
+	missing.
 */
-static const char*
-rtwx_check_firmware(void)
+static const struct firmware*
+rtwx_load_firmware(void)
 {
 	const struct firmware* firmware = firmware_get(RTWX_FIRMWARE_NAME);
 	if (firmware == NULL) {
 		RTWX_LOG("firmware %s: not found under data/firmware/%s",
 			RTWX_FIRMWARE_NAME, gDriverName);
-		return "firmware-missing";
+		return NULL;
 	}
 
-	const uint8_t* data = (const uint8_t*)firmware->data;
-	const char* failure = NULL;
 	RTWX_LOG("firmware %s: %zu bytes (expected %d)", RTWX_FIRMWARE_NAME,
 		firmware->datasize, RTWX_FIRMWARE_SIZE);
-	if (firmware->datasize != RTWX_FIRMWARE_SIZE)
-		failure = "firmware-size";
-	if (firmware->datasize >= 8) {
-		// struct rtw89_mfw_hdr (fw.h:4348-4372): signature 0xff, image
-		// count, two reserved bytes, version major.minor.sub.idx.
-		RTWX_LOG("firmware header: signature 0x%02x, %u images, "
-			"version %u.%u.%u.%u", data[0], data[1], data[4], data[5],
-			data[6], data[7]);
-	}
-
-	firmware_put(firmware, FIRMWARE_UNLOAD);
-	return failure;
+	return firmware;
 }
 
 
@@ -721,8 +833,8 @@ static int
 rtwx_attach(device_t dev)
 {
 	struct rtwx_softc* sc = device_get_softc(dev);
+	const struct firmware* firmware = NULL;
 	const char* failure;
-	const char* firmwareFailure;
 	uint16_t command;
 	bool memoryEnabled = false;
 
@@ -730,8 +842,9 @@ rtwx_attach(device_t dev)
 	sc->sc_dev = dev;
 	sc->sc_mmio_area = -1;
 
-	RTWX_LOG("%s: stage 1b (power on, efuse, power off), PCI %u:%u.%u, "
-		"%04x:%04x, subsystem %04x:%04x, revision 0x%02x", gDriverName,
+	RTWX_LOG("%s: stage 1c (firmware download, first H2C/C2H), PCI "
+		"%u:%u.%u, %04x:%04x, subsystem %04x:%04x, revision 0x%02x",
+		gDriverName,
 		pci_get_bus(dev), pci_get_slot(dev), pci_get_function(dev),
 		pci_get_vendor(dev), pci_get_device(dev), pci_get_subvendor(dev),
 		pci_get_subdevice(dev), pci_get_revid(dev));
@@ -756,29 +869,41 @@ rtwx_attach(device_t dev)
 	if (failure == NULL && !rtwx_dump_registers(sc, "before"))
 		failure = "device-gone";
 	if (failure == NULL) {
-		failure = rtwx_probe_chip(sc);
+		firmware = rtwx_load_firmware();
+		if (firmware == NULL)
+			failure = "firmware-missing";
+	}
+	if (failure == NULL) {
+		failure = rtwx_probe_chip(sc, (const uint8_t*)firmware->data,
+			firmware->datasize);
 		if (!sc->sc_gone)
 			rtwx_dump_registers(sc, "after");
 	}
 
 	if (sc->sc_mmio_area >= B_OK)
 		delete_area(sc->sc_mmio_area);
-	if (memoryEnabled) {
+
+	// Bus mastering is off again by now; the command register goes back
+	// to what it was before any DMA memory is freed.
+	uint16_t current = pci_read_config(dev, PCI_COMMAND_STATUS_REG, 2);
+	if (memoryEnabled || current != command) {
 		pci_write_config(dev, PCI_COMMAND_STATUS_REG, command, 2);
 		RTWX_LOG("command restored to 0x%04x (reads back 0x%04x)", command,
 			(uint16_t)pci_read_config(dev, PCI_COMMAND_STATUS_REG, 2));
 	}
+	RTWX_LOG("cfg 0x%03x (L1 control) 0x%02x at the end", RTW89_PCIE_L1_CTRL,
+		(uint8_t)pci_read_config(dev, RTW89_PCIE_L1_CTRL, 1));
+	if (sc->sc_dmat != NULL)
+		rtwx_pci_free_rings(sc);
+	if (firmware != NULL)
+		firmware_put(firmware, FIRMWARE_UNLOAD);
 
-	firmwareFailure = rtwx_check_firmware();
 	if (failure == NULL)
-		failure = firmwareFailure;
-
-	if (failure == NULL)
-		RTWX_LOG("RTWX-STAGE 1b OK");
+		RTWX_LOG("RTWX-STAGE 1c OK");
 	else
-		RTWX_LOG("RTWX-STAGE 1b FAIL %s", failure);
+		RTWX_LOG("RTWX-STAGE 1c FAIL %s", failure);
 
-	// Stage 1b never attaches: no interface is published.
+	// Stage 1c never attaches: no interface is published.
 	return ENXIO;
 }
 

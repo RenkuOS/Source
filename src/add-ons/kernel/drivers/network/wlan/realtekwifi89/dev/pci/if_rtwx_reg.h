@@ -325,4 +325,215 @@
 	B_AX_CH12_BUSY)
 
 
+/*
+ * Stage 1c, PCI: what rtw89_pci_ops_mac_pre_init_ax() and the ring set up
+ * of the 8852B touch.
+ */
+
+/* reg.h:30, 121-130 */
+#define B_AX_PSUS_OFF_CAPC_EN BIT(14)			/* in R_AX_SYS_PW_CTRL */
+#define B_AX_PCIE_DIS_L2_CTRL_LDO_HCI BIT(15)	/* in R_AX_SYS_SDIO_CTRL */
+#define B_AX_PCIE_DIS_WLSUS_AFT_PDN BIT(14)		/* in R_AX_SYS_SDIO_CTRL */
+#define R_AX_HCI_OPT_CTRL 0x0074
+#define BIT_WAKE_CTRL BIT(5)
+
+/* MDIO access to the PCIe PHY (pci.h:10-57, 74-75, 177-180) */
+#define MDIO_PG0_G1 0
+#define MDIO_PG1_G1 1
+#define MDIO_PG0_G2 2
+#define MDIO_PG1_G2 3
+#define RAC_REG_REV2 0x1B
+#define BAC_CMU_EN_DLY_MASK GENMASK(15, 12)
+#define PCIE_DPHY_DLY_25US 0x1
+#define RAC_REG_FLD_0 0x1D
+#define BAC_AUTOK_N_MASK GENMASK(3, 2)
+#define PCIE_AUTOK_4 0x3
+#define RAC_CTRL_PPR_V1 0x30
+#define B_AX_CALIB_EN BIT(13)
+#define R_AX_MDIO_WDATA 0x10A4
+#define R_AX_MDIO_RDATA 0x10A6
+#define R_AX_MDIO_CFG 0x10A0
+#define B_AX_MDIO_PHY_ADDR_MASK GENMASK(13, 12)
+#define B_AX_MDIO_RFLAG BIT(9)
+#define B_AX_MDIO_WFLAG BIT(8)
+
+/* pci.h:1168-1169, enum rtw89_pcie_phy */
+#define PCIE_PHY_GEN1 0
+#define PCIE_PHY_GEN2 1
+
+/* PCI configuration space, vendor part (pci.h:1140-1157) */
+#define RTW89_PCIE_PHY_RATE 0x82
+#define RTW89_PCIE_PHY_RATE_MASK GENMASK(1, 0)
+#define RTW89_PCIE_L1_CTRL 0x0719
+#define RTW89_PCIE_BIT_EN_64BITS BIT(5)
+#define RTW89_PCIE_BIT_L1 BIT(3)
+
+/* More of R_AX_PCIE_INIT_CFG1 (pci.h:674-687) */
+#define B_AX_PCIE_RXRST_KEEP_REG BIT(23)
+#define B_AX_PCIE_TXRST_KEEP_REG BIT(22)
+#define B_AX_PCIE_MAX_RXDMA_MASK GENMASK(16, 14)
+#define B_AX_LATENCY_CONTROL BIT(12)
+#define B_AX_PCIE_MAX_TXDMA_MASK GENMASK(10, 8)
+#define B_AX_RST_BDRAM BIT(3)
+
+/* pci.h:895-901 */
+#define R_AX_PCIE_INIT_CFG2 0x1004
+#define B_AX_WD_ITVL_IDLE GENMASK(27, 24)
+#define B_AX_WD_ITVL_ACT GENMASK(19, 16)
+#define R_AX_PCIE_PS_CTRL 0x1008
+#define B_AX_L1OFF_PWR_OFF_EN BIT(5)
+
+/* Ring index clear (pci.h:726-742) */
+#define R_AX_TXBD_RWPTR_CLR1 0x1014
+#define B_AX_CLR_CH12_IDX BIT(10)
+#define B_AX_CLR_CH9_IDX BIT(9)
+#define B_AX_CLR_CH8_IDX BIT(8)
+#define B_AX_CLR_ACH3_IDX BIT(3)
+#define B_AX_CLR_ACH2_IDX BIT(2)
+#define B_AX_CLR_ACH1_IDX BIT(1)
+#define B_AX_CLR_ACH0_IDX BIT(0)
+#define R_AX_RXBD_RWPTR_CLR 0x1018
+#define B_AX_CLR_RPQ_IDX BIT(1)
+#define B_AX_CLR_RXQ_IDX BIT(0)
+
+/* The other TX channels of the 8852B (pci.h:563-580, 626-634) */
+#define R_AX_ACH1_TXBD_DESA_L 0x1118
+#define R_AX_ACH2_TXBD_DESA_L 0x1120
+#define R_AX_ACH3_TXBD_DESA_L 0x1128
+#define R_AX_CH8_TXBD_DESA_L 0x1150
+#define R_AX_CH9_TXBD_DESA_L 0x1158
+#define R_AX_ACH1_TXBD_NUM 0x1026
+#define R_AX_ACH2_TXBD_NUM 0x1028
+#define R_AX_ACH3_TXBD_NUM 0x102A
+#define R_AX_CH8_TXBD_NUM 0x1034
+#define R_AX_CH9_TXBD_NUM 0x1036
+
+/* BD RAM partition (pci.h:643-671) */
+#define R_AX_ACH0_BDRAM_CTRL 0x1200
+#define R_AX_ACH1_BDRAM_CTRL 0x1204
+#define R_AX_ACH2_BDRAM_CTRL 0x1208
+#define R_AX_ACH3_BDRAM_CTRL 0x120C
+#define R_AX_CH8_BDRAM_CTRL 0x1220
+#define R_AX_CH9_BDRAM_CTRL 0x1224
+#define R_AX_CH12_BDRAM_CTRL 0x1228
+#define BDRAM_SIDX_MASK GENMASK(7, 0)
+#define BDRAM_MAX_MASK GENMASK(15, 8)
+#define BDRAM_MIN_MASK GENMASK(23, 16)
+
+/* pci.h:938-953, reg.h:418-423 */
+#define R_AX_LBC_WATCHDOG 0x11D8
+#define B_AX_LBC_TIMER GENMASK(7, 4)
+#define B_AX_LBC_FLAG BIT(1)
+#define B_AX_LBC_EN BIT(0)
+#define R_AX_PCIE_EXP_CTRL 0x13F0
+#define B_AX_MAX_TAG_NUM GENMASK(18, 16)
+#define B_AX_SIC_EN_FORCE_CLKREQ BIT(4)
+#define R_AX_PCIE_DBG_CTRL 0x11C0
+#define B_AX_ASFF_FULL_NO_STK BIT(1)
+#define B_AX_EN_STUCK_DBG BIT(0)
+
+/* reg.h:704-705, 1793-1794 */
+#define R_AX_TX_ADDRESS_INFO_MODE_SETTING 0x8810
+#define B_AX_HOST_ADDR_INFO_8B_SEL BIT(0)
+#define R_AX_PKTIN_SETTING 0x9A00
+#define B_AX_WD_ADDR_INFO_LENGTH BIT(1)
+
+/*
+ * The 8852B values of struct rtw89_pci_info (rtw8852be.c:12-35), as the
+ * enum values of pci.h:1208-1290 encode them.
+ */
+#define MAC_AX_TX_BURST_2048B 7
+#define MAC_AX_RX_BURST_128B 3
+#define MAC_AX_WD_DMA_INTVL_256NS 1
+#define MAC_AX_TAG_NUM_8 7
+#define MAC_AX_LBC_TMR_2MS 8
+
+/* Buffer descriptors (pci.h:1122-1131, 1466-1534) */
+#define RTW89_PCI_TXBD_NUM_MAX 256
+#define RTW89_PCI_RX_BUF_SIZE (11454 + 40 + 4)
+#define RTW89_PCI_POLL_BDRAM_RST_CNT 100
+#define RTW89_PCI_MULTITAG 8
+#define RTW89_PCI_TXBD_OPT_LS BIT(14)
+
+
+/*
+ * Stage 1c, firmware: the DMAC pre-init for the download, the download
+ * itself and the H2C/C2H registers.
+ */
+
+/* reg.h:547-582 */
+#define R_AX_HCI_FUNC_EN 0x8380
+#define B_AX_HCI_RXDMA_EN BIT(1)
+#define B_AX_HCI_TXDMA_EN BIT(0)
+#define R_AX_DMAC_CLK_EN 0x8404
+#define B_AX_DLE_WDE_CLK_EN BIT(26)
+#define B_AX_DLE_PLE_CLK_EN BIT(23)
+#define B_AX_DISPATCHER_CLK_EN BIT(18)
+
+/* reg.h:354-355 */
+#define R_AX_SEC_CTRL 0x0C00
+#define B_AX_SEC_IDMEM_SIZE_CONFIG_MASK GENMASK(17, 16)
+
+/* Data link engine: WDE and PLE (reg.h:1159-1162, 1373-1402, 1577-1599) */
+#define R_AX_WDE_PKTBUF_CFG 0x8C08
+#define B_AX_WDE_FREE_PAGE_NUM_MASK GENMASK(28, 16)
+#define B_AX_WDE_START_BOUND_MASK GENMASK(13, 8)
+#define B_AX_WDE_PAGE_SEL_MASK GENMASK(1, 0)
+#define R_AX_PLE_PKTBUF_CFG 0x9008
+#define B_AX_PLE_FREE_PAGE_NUM_MASK GENMASK(28, 16)
+#define B_AX_PLE_START_BOUND_MASK GENMASK(13, 8)
+#define B_AX_PLE_PAGE_SEL_MASK GENMASK(1, 0)
+#define B_AX_WDE_MAX_SIZE_MASK GENMASK(27, 16)
+#define B_AX_WDE_MIN_SIZE_MASK GENMASK(11, 0)
+#define R_AX_WDE_QTA0_CFG 0x8C40
+#define R_AX_WDE_QTA1_CFG 0x8C44
+#define R_AX_WDE_QTA3_CFG 0x8C4C
+#define R_AX_WDE_QTA4_CFG 0x8C50
+#define R_AX_WDE_INI_STATUS 0x8D00
+#define WDE_MGN_INI_RDY (BIT(1) | BIT(0))
+#define B_AX_PLE_MAX_SIZE_MASK GENMASK(27, 16)
+#define B_AX_PLE_MIN_SIZE_MASK GENMASK(11, 0)
+#define R_AX_PLE_QTA0_CFG 0x9040
+#define R_AX_PLE_INI_STATUS 0x9100
+#define PLE_MGN_INI_RDY (BIT(1) | BIT(0))
+
+/* PLE quota registers 0-10 are consecutive (reg.h:1579-1593) */
+#define RTWX_PLE_QTA_CFG(n) (R_AX_PLE_QTA0_CFG + 4 * (n))
+
+/* mac.h:597-614 */
+#define DLE_BOUND_UNIT (8 * 1024)
+#define RTW89_WDE_PG_64 64
+#define RTW89_PLE_PG_128 128
+#define S_AX_WDE_PAGE_SEL_64 0
+#define S_AX_PLE_PAGE_SEL_128 1
+
+/* HCI flow control (reg.h:1086-1096) */
+#define R_AX_HCI_FC_CTRL 0x8A00
+#define B_AX_HCI_FC_CH12_FULL_COND_MASK GENMASK(11, 10)
+#define B_AX_HCI_FC_CH12_EN BIT(3)
+#define B_AX_HCI_FC_EN BIT(0)
+#define R_AX_CH_PAGE_CTRL 0x8A04
+#define B_AX_PREC_PAGE_CH12_MASK GENMASK(24, 16)
+
+/* H2C and C2H registers (reg.h:533-543, 246-251) */
+#define R_AX_H2CREG_DATA0 0x8140
+#define R_AX_C2HREG_DATA0 0x8150
+#define R_AX_H2CREG_CTRL 0x8160
+#define B_AX_H2CREG_TRIGGER BIT(0)
+#define R_AX_C2HREG_CTRL 0x8164
+#define B_AX_UDM1_HALMAC_C2H_ENQ_CNT_MASK GENMASK(15, 12)
+#define B_AX_UDM1_HALMAC_H2C_DEQ_CNT_MASK GENMASK(11, 8)
+#define R_AX_UDM3 0x01FC
+
+/* Firmware debug (reg.h:103-108, 164, 199, 551; mac.h:675, 683) */
+#define R_AX_DBG_CTRL 0x0058
+#define B_AX_DBG_SEL1 GENMASK(23, 16)
+#define B_AX_DBG_SEL0 GENMASK(7, 0)
+#define R_AX_DBG_PORT_SEL 0x00C0
+#define B_AX_SEL_0XC0_MASK GENMASK(17, 16)		/* in R_AX_SYS_STATUS1 */
+#define R_AX_BOOT_DBG 0x83F0
+#define FW_PROG_CNTR_DBG_SEL 0xF2
+#define MAC_DBG_SEL 1
+
+
 #endif	/* _IF_RTWX_REG_H_ */

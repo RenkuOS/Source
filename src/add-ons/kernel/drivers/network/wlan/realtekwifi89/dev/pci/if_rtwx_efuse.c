@@ -515,7 +515,7 @@ rtwx_efuse_mss_v0(uint8_t b1, uint8_t b2)
 
 
 /*!	rtw89_efuse_read_fw_secure_ax(): whether the firmware download must use
-	secure boot (risk R12 in the design). Only logged.
+	secure boot (risk R12 in the design), which stage 1c does not support.
 */
 status_t
 rtwx_efuse_read_fw_secure(struct rtwx_softc* sc)
@@ -534,6 +534,7 @@ rtwx_efuse_read_fw_secure(struct rtwx_softc* sc)
 		v0 = rtwx_efuse_mss_v0(map[0], map[1]);
 		v1 = rtwx_efuse_mss_v1(map[0], map[1]);
 	}
+	sc->sc_efuse.secure_boot = v0 || v1;
 	RTWX_LOG("efuse: security bytes 0x%02x 0x%02x at 0x%x: secure boot %s "
 		"(v0 %d, v1 %d)", map[0], map[1], EFUSE_EXTERNALPN_ADDR_AX,
 		v0 || v1 ? "YES" : "no", v0, v1);

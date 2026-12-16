@@ -27,12 +27,48 @@
 #define RTWX_EFUSE_PHYCAP_SIZE		128
 
 
+/*
+ * DMA rings of stage 1c. The 8852B uses TX channels ACH0-3, CH8, CH9 and
+ * CH12 (the firmware command channel) and RX channels RXQ and RPQ. rtw89
+ * gives every ring 256 descriptors (pci.c:3590-3830); the TX rings keep
+ * that, the RX rings are cut to 32, as only firmware messages arrive
+ * before net80211 is attached.
+ */
+#define RTWX_TXCH_NUM				7
+#define RTWX_TXCH_CH12				6		// index of the FWCMD channel
+#define RTWX_RXCH_NUM				2
+#define RTWX_RXBD_NUM				32
+#define RTWX_RX_BUF_STRIDE			11520	// RTW89_PCI_RX_BUF_SIZE, rounded up
+#define RTWX_H2C_DESC_SIZE			24		// struct rtw89_txwd_body
+#define RTWX_H2C_SLOT_SIZE			2080	// descriptor + 8 + 2020, rounded up
+#define RTWX_DMA_DESC_SIZE			8		// struct rtw89_pci_{tx,rx}_bd_32
+
+struct rtwx_dma_mem {
+	bus_dmamap_t		map;
+	bus_dma_segment_t	segment;
+	int					segments;
+	void*				vaddr;
+	bus_addr_t			paddr;
+	bus_size_t			size;
+};
+
+/*!	A TX or RX buffer descriptor (pci.h:1466-1534); the DMA address is
+	below 4 GB, so the high bits in "option" stay 0.
+*/
+struct rtwx_pci_bd {
+	uint16_t			length;
+	uint16_t			option;
+	uint32_t			address;
+} __attribute__((packed));
+
+
 /*!	What the probe reads from the efuse; the fields rtw89 keeps in
 	struct rtw89_efuse that later stages need.
 */
 struct rtwx_efuse {
 	bool				valid;			// autoload done
 	bool				power_k_valid;
+	bool				secure_boot;
 	uint8_t				addr[6];
 	uint8_t				rfe_type;
 	uint8_t				xtal_cap;
@@ -46,6 +82,19 @@ struct rtwx_softc {
 	uint8_t				sc_cv;			// cut version, CHIP_CAV...
 	uint8_t				sc_acv;			// cut version of the analog die
 	struct rtwx_efuse	sc_efuse;
+
+	// stage 1c, DMA
+	bus_dma_tag_t		sc_dmat;		// 32-bit parent tag
+	struct rtwx_dma_mem	sc_txbd;		// TX descriptor rings
+	struct rtwx_dma_mem	sc_rxbd;		// RX descriptor rings
+	struct rtwx_dma_mem	sc_rxbuf;		// RX buffers
+	struct rtwx_dma_mem	sc_h2cbuf;		// one H2C buffer per CH12 descriptor
+	uint32_t			sc_h2c_wp;		// CH12 host index
+	uint32_t			sc_rx_rp[RTWX_RXCH_NUM];
+	bool				sc_dma_running;	// DMA may run: no freeing
+	uint32_t			sc_h2c_count;
+	uint8_t				sc_h2c_counter;	// H2C register counter (fw.c:9229)
+	uint8_t				sc_c2h_counter;
 };
 
 
@@ -75,6 +124,20 @@ rtwx_read32(struct rtwx_softc* sc, uint32_t reg)
 		return RTW89_R32_DEAD;
 	}
 	return rtwx_check_gone(sc, reg, *(volatile uint32_t*)(sc->sc_mmio + reg));
+}
+
+
+/*!	A 32-bit read without the device-gone check, for registers whose
+	contents are data that may be all ones (C2H words, debug ports).
+*/
+static inline uint32_t
+rtwx_read32_data(struct rtwx_softc* sc, uint32_t reg)
+{
+	if (reg + 4 > RTWX_MMIO_WINDOW) {
+		RTWX_LOG("bug: register 0x%04x is outside the mapped window", reg);
+		return RTW89_R32_DEAD;
+	}
+	return *(volatile uint32_t*)(sc->sc_mmio + reg);
 }
 
 
@@ -159,6 +222,60 @@ status_t	rtwx_read_xtal_si(struct rtwx_softc* sc, uint8_t offset,
 status_t	rtwx_read_chip_ver(struct rtwx_softc* sc);
 status_t	rtwx_mac_pwr_on(struct rtwx_softc* sc);
 status_t	rtwx_mac_pwr_off(struct rtwx_softc* sc);
+
+/* if_rtwx_dma.c */
+status_t	rtwx_dma_init(struct rtwx_softc* sc);
+void		rtwx_dma_fini(struct rtwx_softc* sc);
+status_t	rtwx_dma_alloc(struct rtwx_softc* sc, struct rtwx_dma_mem* mem,
+				bus_size_t size, bus_size_t alignment, const char* name);
+void		rtwx_dma_free(struct rtwx_softc* sc, struct rtwx_dma_mem* mem);
+void		rtwx_dma_sync(struct rtwx_softc* sc, struct rtwx_dma_mem* mem,
+				int operation);
+
+/* if_rtwx_pci.c */
+status_t	rtwx_pci_alloc_rings(struct rtwx_softc* sc);
+void		rtwx_pci_free_rings(struct rtwx_softc* sc);
+void		rtwx_mac_ctrl_hci_dma_trx(struct rtwx_softc* sc, bool enable);
+status_t	rtwx_pci_mac_pre_init(struct rtwx_softc* sc);
+status_t	rtwx_pci_fwcmd_tx(struct rtwx_softc* sc, const void* data,
+				uint32_t length, bool download);
+status_t	rtwx_pci_wait_fwcmd_idle(struct rtwx_softc* sc);
+void		rtwx_pci_rx_peek(struct rtwx_softc* sc);
+void		rtwx_pci_power_wake(struct rtwx_softc* sc, bool up);
+status_t	rtwx_pci_deinit(struct rtwx_softc* sc);
+
+/* if_rtwx_mac.c */
+status_t	rtwx_mac_dmac_pre_init(struct rtwx_softc* sc);
+void		rtwx_mac_disable_cpu(struct rtwx_softc* sc);
+status_t	rtwx_mac_enable_cpu(struct rtwx_softc* sc, uint8_t bootReason,
+				bool download);
+status_t	rtwx_fwdl_check_path_ready(struct rtwx_softc* sc, bool h2c);
+status_t	rtwx_fw_check_rdy(struct rtwx_softc* sc);
+void		rtwx_fw_dl_fail_dump(struct rtwx_softc* sc);
+
+/* if_rtwx_fw.c */
+
+/*!	The image selected from the firmware file (struct rtw89_fw_suit). */
+struct rtwx_firmware {
+	const uint8_t*		data;
+	size_t				size;
+	uint8_t				type;
+	uint8_t				cv;
+	uint8_t				major;
+	uint8_t				minor;
+	uint8_t				sub;
+	uint8_t				index;
+	uint32_t			commit;
+	uint8_t				cmd_version;
+};
+
+status_t	rtwx_fw_recognize(struct rtwx_softc* sc, const uint8_t* data,
+				size_t size, struct rtwx_firmware* firmware);
+status_t	rtwx_fw_download(struct rtwx_softc* sc,
+				const struct rtwx_firmware* firmware);
+void		rtwx_fw_recognize_elements(struct rtwx_softc* sc,
+				const uint8_t* data, size_t size);
+status_t	rtwx_mac_setup_phycap(struct rtwx_softc* sc);
 
 /* if_rtwx_efuse.c */
 status_t	rtwx_efuse_read_fw_secure(struct rtwx_softc* sc);
