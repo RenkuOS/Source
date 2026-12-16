@@ -122,11 +122,8 @@
 #define RTW89_C2H_DONE_ACK_W2_H2C_SEQ	GENMASK(31, 24)
 #define RTW89_C2H_REV_ACK_W2_H2C_SEQ	GENMASK(23, 16)
 
-/* struct rtw89_pci_rpp_fmt (pci.h:1506-1514), rtw8852be.c:33 */
+/* sizeof(struct rtw89_pci_rpp_fmt) (pci.h:1512-1514), rtw8852be.c:33 */
 #define RTW89_PCI_RPP_FMT_SIZE			4
-#define RTW89_PCI_RPP_SEQ				GENMASK(30, 16)
-#define RTW89_PCI_RPP_TX_STATUS			GENMASK(15, 13)
-#define RTW89_PCI_RPP_QSEL				GENMASK(12, 8)
 
 /* unhandled C2Hs logged at the default level before only counting */
 #define RTWX_C2H_UNHANDLED_LOGGED		16
@@ -658,9 +655,8 @@ rtwx_rx_buffer(struct rtwx_softc* sc, const uint8_t* buffer)
 
 
 /*!	One RPQ buffer: rtw89_pci_release_tx_skbs() (pci.c:644-695) walks the
-	release reports (struct rtw89_pci_rpp_fmt) behind the descriptor to
-	free the TX buffers they name. Nothing is sent yet, so they are only
-	counted and, at debug level 3, logged.
+	release reports (struct rtw89_pci_rpp_fmt) behind the descriptor; each
+	frees the TX slot it names (rtwx_tx_release()).
 */
 void
 rtwx_rx_release_report(struct rtwx_softc* sc, const uint8_t* buffer)
@@ -683,10 +679,7 @@ rtwx_rx_release_report(struct rtwx_softc* sc, const uint8_t* buffer)
 	for (uint32_t offset = desc.offset;
 			offset + RTW89_PCI_RPP_FMT_SIZE <= length;
 			offset += RTW89_PCI_RPP_FMT_SIZE) {
-		uint32_t rpp = rtwx_le32(buffer + offset);
 		sc->sc_stats.rpq_reports++;
-		RTWX_DPRINTF(3, "rx RPQ: release report seq %u qsel %u status %u",
-			FIELD_GET(RTW89_PCI_RPP_SEQ, rpp), FIELD_GET(RTW89_PCI_RPP_QSEL, rpp),
-			FIELD_GET(RTW89_PCI_RPP_TX_STATUS, rpp));
+		rtwx_tx_release(sc, rtwx_le32(buffer + offset));
 	}
 }

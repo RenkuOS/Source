@@ -93,8 +93,9 @@ rtwx_tx_bd(struct rtwx_softc* sc, int channel, uint32_t index)
 //	#pragma mark - rings (pci.c:3512-3830)
 
 
-/*!	Allocates the descriptor rings, the RX buffers and the H2C buffers and
-	points every RX descriptor at its buffer, as rtw89_pci_alloc_tx_rings(),
+/*!	Allocates the descriptor rings, the RX buffers, the H2C buffers and the
+	TX slots (WD page and frame, see if_rtwx_tx.c) and points every RX
+	descriptor at its buffer, as rtw89_pci_alloc_tx_rings(),
 	rtw89_pci_alloc_rx_rings() and rtw89_pci_init_rx_bd() do.
 */
 status_t
@@ -121,6 +122,11 @@ rtwx_pci_alloc_rings(struct rtwx_softc* sc)
 		status = rtwx_dma_alloc(sc, &sc->sc_h2cbuf,
 			RTW89_PCI_TXBD_NUM_MAX * RTWX_H2C_SLOT_SIZE, B_PAGE_SIZE,
 			"h2c buffers");
+	}
+	if (status == B_OK) {
+		status = rtwx_dma_alloc(sc, &sc->sc_txbuf,
+			RTWX_TX_RING_NUM * RTWX_TX_SLOTS * RTWX_TX_SLOT_SIZE, B_PAGE_SIZE,
+			"tx slots");
 	}
 	if (status != B_OK) {
 		rtwx_pci_free_rings(sc);
@@ -156,10 +162,12 @@ rtwx_pci_free_rings(struct rtwx_softc* sc)
 		RTWX_NOTE("dma: DMA was not stopped, leaking %" B_PRIu64 " bytes of "
 			"DMA memory rather than freeing it", (uint64_t)(sc->sc_txbd.size
 				+ sc->sc_rxbd.size + sc->sc_rxbuf[0].size
-				+ sc->sc_rxbuf[1].size + sc->sc_h2cbuf.size));
+				+ sc->sc_rxbuf[1].size + sc->sc_h2cbuf.size
+				+ sc->sc_txbuf.size));
 		return;
 	}
 
+	rtwx_dma_free(sc, &sc->sc_txbuf);
 	rtwx_dma_free(sc, &sc->sc_h2cbuf);
 	for (int ring = 0; ring < RTWX_RXCH_NUM; ring++)
 		rtwx_dma_free(sc, &sc->sc_rxbuf[ring]);
@@ -730,6 +738,50 @@ rtwx_pci_wait_fwcmd_idle(struct rtwx_softc* sc)
 }
 
 
+//	#pragma mark - TX rings (pci.c:87-98, 1222-1370)
+
+
+/*!	The hardware index of TX ring \a ring (ACH0-3, CH8): the BDs before it
+	have been fetched (rtw89_pci_txbd_recalc(), pci.c:87-98).
+*/
+uint32_t
+rtwx_pci_tx_hw_index(struct rtwx_softc* sc, int ring)
+{
+	return FIELD_GET(TXBD_HW_IDX_MASK,
+		rtwx_read32(sc, kTxChannels[ring].index));
+}
+
+
+/*!	rtw89_pci_get_avail_txbd_num() (pci.c:1222-1231): one BD is kept free
+	to tell a full ring from an empty one.
+*/
+bool
+rtwx_pci_tx_bd_available(struct rtwx_softc* sc, int ring)
+{
+	const struct rtwx_tx_ring* tx = &sc->sc_txq[ring];
+	uint32_t used = (tx->wp + RTW89_PCI_TXBD_NUM_MAX - tx->rp)
+		% RTW89_PCI_TXBD_NUM_MAX;
+	return used < RTW89_PCI_TXBD_NUM_MAX - 1;
+}
+
+
+/*!	The end of rtw89_pci_txbd_submit() and __rtw89_pci_tx_kick_off()
+	(pci.c:1590-1635, 1332-1345): BD \a index of \a ring points at the WD
+	page, then the new host index \a wp is written.
+*/
+void
+rtwx_pci_tx_submit(struct rtwx_softc* sc, int ring, uint32_t index,
+	uint32_t wdAddress, uint32_t wdLength, uint32_t wp)
+{
+	struct rtwx_pci_bd* bd = rtwx_tx_bd(sc, ring, index);
+	bd->length = htole16(wdLength);
+	bd->option = htole16(RTW89_PCI_TXBD_OPT_LS);
+	bd->address = htole32(wdAddress);
+	rtwx_dma_sync(sc, &sc->sc_txbd, BUS_DMASYNC_PREWRITE);
+	rtwx_write16(sc, kTxChannels[ring].index, wp);
+}
+
+
 //	#pragma mark - interrupts and RX rings (pci.c:146-157, 413-434, 697-1022)
 
 
@@ -886,7 +938,8 @@ rtwx_pci_interrupt(struct rtwx_softc* sc)
 	}
 
 	rtwx_write32(sc, R_AX_PCIE_HISR00, B_AX_RPQDMA_INT | B_AX_RPQBD_FULL_INT);
-	rtwx_pci_poll_rx_ring(sc, RTWX_RXCH_RPQ, RTWX_RXBD_NUM);
+	if (rtwx_pci_poll_rx_ring(sc, RTWX_RXCH_RPQ, RTWX_RXBD_NUM) != 0)
+		rtwx_tx_resume(sc);
 
 	rtwx_write32(sc, R_AX_PCIE_HISR00,
 		B_AX_RXP1DMA_INT | B_AX_RXDMA_INT | B_AX_RDU_INT);

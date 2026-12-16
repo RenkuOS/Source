@@ -5,8 +5,7 @@
 
 /*!	realtekwifi89: the Realtek RTL8852BE (PCI 10ec:b852, chip RTL8852B).
 
-	Stage 3 attaches: an 802.11 interface on OpenBSD's net80211, receiving
-	only (TX is phase 4; management frames are dropped as if sent).
+	An 802.11 station interface on OpenBSD's net80211.
 	 - Attach does what rtw89 does at probe time (rtwx_probe_chip()): chip
 	   version, power on, firmware download over the firmware command
 	   channel, efuse, PHY capabilities, firmware elements, then the DMA
@@ -25,8 +24,12 @@
 	 - Scanning is host driven, as in OpenBSD's iwn and athn: on each scan
 	   channel net80211 picks, the newstate task switches the radio there
 	   and arms a dwell timer, whose expiry moves net80211 to the next
-	   channel (ieee80211_next_scan()). Probe requests are not sent, so the
-	   scan is passive in effect.
+	   channel (ieee80211_next_scan()). net80211 sends probe requests
+	   while it scans actively (IEEE80211_F_ASCAN), and skips the passive
+	   channels then.
+	 - TX: management frames on CH8, data on the AC rings (if_rtwx_tx.c);
+	   frames are freed when queued, their DMA slots when the hardware has
+	   released them.
 	 - Interrupts: MSI only. glue.c masks the device's interrupts in
 	   interrupt context; the handler thread (rtwx_intr()) reads and clears
 	   the sources, releases RPQ, delivers RXQ and unmasks
@@ -869,6 +872,10 @@ rtwx_init_hw(struct rtwx_softc* sc)
 	}
 
 	rtwx_rx_flush_pending(sc, false);
+	rtwx_tx_reset(sc);
+	sc->sc_tx_basic_index = RTWX_TX_RATE_NONE;
+	sc->sc_tx_supp_index = RTWX_TX_RATE_NONE;
+	sc->sc_ra_stbc = sc->sc_ra_ldpc = false;
 	sc->sc_running = true;
 	rtwx_pci_enable_intr(sc);
 	RTWX_NOTE("up: interrupts on");
@@ -876,6 +883,9 @@ rtwx_init_hw(struct rtwx_softc* sc)
 	// (PPDU status during the calibrations); handle them once here rather
 	// than rely on unmasking a pending source to raise an MSI.
 	rtwx_pci_interrupt(sc);
+
+	// mac80211 adds the station interface once the device has started
+	RTWX_STEP("vif", rtwx_vif_init(sc));
 	return sc->sc_gone ? "device-gone" : NULL;
 }
 
@@ -900,9 +910,11 @@ rtwx_stop_chip(struct rtwx_softc* sc)
 	if (!sc->sc_gone) {
 		rtwx_pci_wait_fwcmd_idle(sc);
 		status = rtwx_pci_deinit(sc);
-		if (status == B_OK)
+		if (status == B_OK) {
 			sc->sc_dma_running = false;
-		else
+			// the frames still in flight are gone with the DMA stopped
+			rtwx_tx_stop(sc);
+		} else
 			RTWX_NOTE("stop: the DMA did not stop: %s", strerror(status));
 		rtwx_mac_disable_cpu(sc);
 	}
@@ -1290,10 +1302,23 @@ rtwx_stop(struct ifnet* ifp)
 }
 
 
-/*!	if_start: nothing is sent yet (TX is phase 4). Management frames
-	(probe and authentication requests) are dropped as if sent, data
-	frames stay queued until the interface stops, as in mwx_start() before
-	association.
+/*!	Whether a data frame can be queued: room on BE, where net80211's
+	non-QoS data frames go, and on VO, where EAPOL frames go.
+*/
+static bool
+rtwx_tx_data_available(struct rtwx_softc* sc)
+{
+	return rtwx_tx_ring_available(sc, 0) && rtwx_pci_tx_bd_available(sc, 0)
+		&& rtwx_tx_ring_available(sc, 3) && rtwx_pci_tx_bd_available(sc, 3);
+}
+
+
+/*!	if_start, as mwx_start(): management frames first (also before
+	association), then, in RUN, data frames encapsulated by net80211.
+	Protected frames are encrypted in software (ieee80211_encrypt()), as
+	no key is given to the hardware. When the data rings are full the
+	queue is marked active (oactive) until release reports free slots
+	(rtwx_tx_resume()).
 */
 static void
 rtwx_start(struct ifnet* ifp)
@@ -1301,24 +1326,73 @@ rtwx_start(struct ifnet* ifp)
 	struct rtwx_softc* sc = ifp->if_softc;
 	struct ieee80211com* ic = &sc->sc_ic;
 
-	if ((ifp->if_flags & IFF_RUNNING) == 0)
+	if ((ifp->if_flags & IFF_RUNNING) == 0 || ifq_is_oactive(&ifp->if_snd))
 		return;
 
 	for (;;) {
+		struct ieee80211_node* ni = NULL;
+		bool eapol = false;
 		struct mbuf* m = mq_dequeue(&ic->ic_mgtq);
-		if (m == NULL)
-			break;
+		if (m != NULL) {
+			ni = (struct ieee80211_node*)m->m_pkthdr.ph_cookie;
+		} else {
+			if (ic->ic_state != IEEE80211_S_RUN
+				|| (ic->ic_xflags & IEEE80211_F_TX_MGMT_ONLY) != 0)
+				break;
+			if (!rtwx_tx_data_available(sc)) {
+				ifq_set_oactive(&ifp->if_snd);
+				break;
+			}
+			m = ifq_dequeue(&ifp->if_snd);
+			if (m == NULL)
+				break;
+			if (m->m_len < (int)sizeof(struct ether_header)
+				&& (m = m_pullup(m, sizeof(struct ether_header))) == NULL) {
+				ifp->if_oerrors++;
+				continue;
+			}
+			eapol = mtod(m, struct ether_header*)->ether_type
+				== htons(ETHERTYPE_EAPOL);
+			if ((m = ieee80211_encap(ifp, m, &ni)) == NULL) {
+				ifp->if_oerrors++;
+				continue;
+			}
+		}
 
-		struct ieee80211_node* ni
-			= (struct ieee80211_node*)m->m_pkthdr.ph_cookie;
 		const struct ieee80211_frame* wh
 			= mtod(m, const struct ieee80211_frame*);
-		sc->sc_stats.tx_dropped++;
-		RTWX_DPRINTF(3, "tx: management frame fc 0x%02x dropped (TX not "
-			"implemented)", wh->i_fc[0]);
-		m_freem(m);
+		if ((wh->i_fc[1] & IEEE80211_FC1_PROTECTED) != 0) {
+			struct ieee80211_key* k = ieee80211_get_txkey(ic, wh, ni);
+			if ((m = ieee80211_encrypt(ic, m, k)) == NULL) {
+				ieee80211_release_node(ic, ni);
+				ifp->if_oerrors++;
+				continue;
+			}
+		}
+
+		int error = rtwx_tx_frame(sc, m, eapol);
 		ieee80211_release_node(ic, ni);
+		if (error != 0) {
+			sc->sc_stats.tx_dropped++;
+			ifp->if_oerrors++;
+			continue;
+		}
+		if ((ifp->if_flags & IFF_UP) != 0)
+			ifp->if_timer = 1;
 	}
+}
+
+
+/*!	Called after release reports freed TX slots: sends what waited. */
+void
+rtwx_tx_resume(struct rtwx_softc* sc)
+{
+	struct ifnet* ifp = &sc->sc_ic.ic_if;
+
+	if (!ifq_is_oactive(&ifp->if_snd) || !rtwx_tx_data_available(sc))
+		return;
+	ifq_clr_oactive(&ifp->if_snd);
+	rtwx_start(ifp);
 }
 
 
@@ -1594,11 +1668,6 @@ rtwx_newstate_task(void* arg)
 		{
 			if (!sc->sc_scanning)
 				rtwx_scan_begin(sc);
-			// Nothing is sent yet: scan passively, so that net80211 does
-			// not skip the passive (DFS) channels or ask for probe
-			// requests. ieee80211_begin_scan() sets the flag again; the
-			// first channel it picks is not a passive one.
-			ic->ic_flags &= ~IEEE80211_F_ASCAN;
 			if (ostate == IEEE80211_S_INIT)
 				break;
 

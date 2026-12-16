@@ -46,11 +46,12 @@ extern bool rtwx_bringup;
 
 /*
  * How much of BAR 2 is mapped: the MAC registers up to the end of the CMAC
- * block (R_AX_CMAC_REG_END), then the BB registers and the direct RF
- * windows (RTW89_PHY_CR_BASE + 0xe000 and + 0xf000, rtw8852b.c:970). The
- * BAR is 1 MiB on the RTL8852BE.
+ * block (R_AX_CMAC_REG_END), the BB registers and the direct RF windows
+ * (RTW89_PHY_CR_BASE + 0xe000 and + 0xf000, rtw8852b.c:970), and the
+ * indirect access window of the MAC tables (R_AX_INDIR_ACCESS_ENTRY,
+ * 0x40000, mac.h:302). The BAR is 1 MiB on the RTL8852BE.
  */
-#define RTWX_MMIO_WINDOW			0x20000
+#define RTWX_MMIO_WINDOW			0x80000
 
 /* Sizes of the 8852B efuse maps (rtw8852b.c:1022-1030) */
 #define RTWX_EFUSE_SEC_CTRL_SIZE	4
@@ -79,6 +80,32 @@ extern bool rtwx_bringup;
 #define RTWX_DMA_DESC_SIZE			8		// struct rtw89_pci_{tx,rx}_bd_32
 
 #define RTWX_ONES_REGS_MAX			16
+
+/*
+ * TX slots: per ring (ACH0-3 and the management channel CH8), each slot a
+ * WD page (RTWX_TX_WD_AREA bytes) and the frame behind it. rtw89 keeps
+ * 512 WD pages per ring and maps the frame where it is (pci.h:1124-1125).
+ */
+#define RTWX_TX_RING_NUM			5
+#define RTWX_TX_RING_MGMT			4
+#define RTWX_TX_SLOTS				64
+#define RTWX_TX_SLOT_SIZE			2048
+#define RTWX_TX_WD_AREA				128
+#define RTWX_TX_RATE_NONE			0xff
+
+struct rtwx_tx_ring {
+	uint32_t			wp;			// next BD to fill
+	uint32_t			rp;			// next BD the hardware has not passed
+	uint8_t				bd_slot[RTW89_PCI_TXBD_NUM_MAX];
+	uint8_t				free[RTWX_TX_SLOTS];
+	uint32_t			free_count;
+	uint8_t				slot_state[RTWX_TX_SLOTS];
+	uint32_t			queued;		// since attach
+	uint32_t			released;
+	uint32_t			retry_limit;
+	uint32_t			lifetime;
+	uint32_t			dropped;	// MAC ID drop and others
+};
 
 struct rtwx_dma_mem {
 	bus_dmamap_t		map;
@@ -124,7 +151,8 @@ struct rtwx_stats {
 	uint32_t			rdu;			// RX descriptors unavailable
 	uint32_t			halt_c2h;
 	uint32_t			watchdog;
-	uint32_t			tx_dropped;		// management frames, TX stubbed
+	uint32_t			tx_dropped;		// frames that could not be queued
+	uint32_t			tx_bad_reports;	// release reports for no frame
 };
 
 
@@ -144,6 +172,13 @@ struct rtwx_softc {
 	struct rtwx_dma_mem	sc_rxbd;		// RX descriptor rings
 	struct rtwx_dma_mem	sc_rxbuf[RTWX_RXCH_NUM];	// RX buffers
 	struct rtwx_dma_mem	sc_h2cbuf;		// one H2C buffer per CH12 descriptor
+	struct rtwx_dma_mem	sc_txbuf;		// TX slots
+	struct rtwx_tx_ring	sc_txq[RTWX_TX_RING_NUM];
+	struct rtwx_vif		sc_vif;
+	uint8_t				sc_tx_basic_index;	// lowest basic rate of the BSS
+	uint8_t				sc_tx_supp_index;	// lowest rate the AP supports
+	bool				sc_ra_stbc;
+	bool				sc_ra_ldpc;
 	uint32_t			sc_h2c_wp;		// CH12 host index
 	uint32_t			sc_rx_rp[RTWX_RXCH_NUM];
 	bool				sc_dma_running;	// DMA may run: no freeing
@@ -365,6 +400,10 @@ status_t	rtwx_pci_wait_fwcmd_idle(struct rtwx_softc* sc);
 void		rtwx_pci_power_wake(struct rtwx_softc* sc, bool up);
 status_t	rtwx_pci_mac_post_init(struct rtwx_softc* sc);
 status_t	rtwx_pci_deinit(struct rtwx_softc* sc);
+uint32_t	rtwx_pci_tx_hw_index(struct rtwx_softc* sc, int ring);
+bool		rtwx_pci_tx_bd_available(struct rtwx_softc* sc, int ring);
+void		rtwx_pci_tx_submit(struct rtwx_softc* sc, int ring, uint32_t index,
+				uint32_t wdAddress, uint32_t wdLength, uint32_t wp);
 void		rtwx_pci_config_intr_mask(struct rtwx_softc* sc);
 void		rtwx_pci_enable_intr(struct rtwx_softc* sc);
 void		rtwx_pci_disable_intr(struct rtwx_softc* sc);
@@ -376,8 +415,24 @@ void		rtwx_rx_release_report(struct rtwx_softc* sc,
 				const uint8_t* buffer);
 void		rtwx_rx_flush_pending(struct rtwx_softc* sc, bool deliver);
 
+/* if_rtwx_vif.c */
+void		rtwx_port_update(struct rtwx_softc* sc);
+status_t	rtwx_fw_h2c_role_maintain(struct rtwx_softc* sc, uint8_t mode);
+status_t	rtwx_fw_h2c_join_info(struct rtwx_softc* sc, bool disconnected);
+status_t	rtwx_fw_h2c_cam(struct rtwx_softc* sc);
+void		rtwx_vif_type_mapping(struct rtwx_softc* sc, bool associated);
+status_t	rtwx_vif_init(struct rtwx_softc* sc);
+
+/* if_rtwx_tx.c */
+void		rtwx_tx_reset(struct rtwx_softc* sc);
+bool		rtwx_tx_ring_available(struct rtwx_softc* sc, int ring);
+void		rtwx_tx_release(struct rtwx_softc* sc, uint32_t rpp);
+int			rtwx_tx_frame(struct rtwx_softc* sc, struct mbuf* m, bool eapol);
+void		rtwx_tx_stop(struct rtwx_softc* sc);
+
 /* if_rtwx.c */
 int			rtwx_intr_check(device_t dev);
+void		rtwx_tx_resume(struct rtwx_softc* sc);
 void		rtwx_rx_deliver(struct rtwx_softc* sc, struct mbuf* m, int rssi,
 				uint8_t channel);
 

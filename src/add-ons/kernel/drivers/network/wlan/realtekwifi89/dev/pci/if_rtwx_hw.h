@@ -51,4 +51,29 @@ struct rtwx_firmware {
 };
 
 
+/* enum rtw89_net_type, rtw89_wifi_role, rtw89_upd_mode and rtw89_self_role
+   (core.h:249-286) */
+#define RTW89_NET_TYPE_NO_LINK		0
+#define RTW89_NET_TYPE_INFRA		2
+#define RTW89_WIFI_ROLE_STATION		1
+#define RTW89_ROLE_CREATE			0
+#define RTW89_SELF_ROLE_CLIENT		0
+
+
+/*!	The fields of struct rtw89_vif_link a station uses (core.h): MAC ID 0,
+	port 0, MAC and PHY 0, address and BSSID CAM entry 0.
+*/
+struct rtwx_vif {
+	uint8_t				mac_id;
+	uint8_t				port;
+	uint8_t				net_type;
+	uint8_t				wifi_role;
+	uint8_t				self_role;
+	uint8_t				bssid[6];
+	uint16_t			aid;
+	uint16_t			beacon_int;		// TU, from the BSS
+	uint8_t				dtim;
+};
+
+
 #endif	/* _IF_RTWX_HW_H_ */

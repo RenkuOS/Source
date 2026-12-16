@@ -1474,4 +1474,53 @@
 #define B_AX_RXP1DMA_INT BIT(1)	/* pci.h:239 */
 #define B_AX_RXDMA_INT BIT(0)	/* pci.h:240 */
 
+/*
+ * Stage 4a, TX and the station interface: the port 0 registers of
+ * rtw89_mac_port_update() and the indirect access window of the MAC ID
+ * tables, taken mechanically from reg.h and mac.h (the comment gives the
+ * line). R_AX_INDIR_ACCESS_ENTRY lies at 256 KiB, see RTWX_MMIO_WINDOW.
+ */
+#define R_AX_FILTER_MODEL_ADDR 0x0C04	/* reg.h:357 */
+#define R_AX_PORT_CFG_P0 0xC400	/* reg.h:2381 */
+#define B_AX_BRK_SETUP BIT(16)	/* reg.h:2386 */
+#define B_AX_TBTT_PROHIB_EN BIT(13)	/* reg.h:2389 */
+#define B_AX_BCNTX_EN BIT(12)	/* reg.h:2390 */
+#define B_AX_NET_TYPE_MASK GENMASK(11, 10)	/* reg.h:2391 */
+#define B_AX_TSFTR_RST BIT(5)	/* reg.h:2396 */
+#define B_AX_RX_BSSID_FIT_EN BIT(4)	/* reg.h:2397 */
+#define B_AX_TSF_UDT_EN BIT(3)	/* reg.h:2398 */
+#define B_AX_PORT_FUNC_EN BIT(2)	/* reg.h:2399 */
+#define B_AX_TXBCN_RPT_EN BIT(1)	/* reg.h:2400 */
+#define B_AX_RXBCN_RPT_EN BIT(0)	/* reg.h:2401 */
+#define R_AX_TBTT_PROHIB_P0 0xC404	/* reg.h:2403 */
+#define B_AX_TBTT_HOLD_MASK GENMASK(27, 16)	/* reg.h:2408 */
+#define B_AX_TBTT_SETUP_MASK GENMASK(7, 0)	/* reg.h:2409 */
+#define R_AX_BCN_AREA_P0 0xC408	/* reg.h:2411 */
+#define B_AX_BCN_MSK_AREA_MASK GENMASK(27, 16)	/* reg.h:2416 */
+#define R_AX_BCNERLYINT_CFG_P0 0xC40C	/* reg.h:2419 */
+#define B_AX_BCNERLY_MASK GENMASK(11, 0)	/* reg.h:2424 */
+#define R_AX_TBTTERLYINT_CFG_P0 0xC40E	/* reg.h:2426 */
+#define B_AX_TBTTERLY_MASK GENMASK(11, 0)	/* reg.h:2431 */
+#define R_AX_TBTT_AGG_P0 0xC412	/* reg.h:2433 */
+#define B_AX_TBTT_AGG_NUM_MASK GENMASK(15, 8)	/* reg.h:2438 */
+#define R_AX_BCN_SPACE_CFG_P0 0xC414	/* reg.h:2440 */
+#define B_AX_BCN_SPACE_MASK GENMASK(15, 0)	/* reg.h:2446 */
+#define R_AX_DTIM_CTRL_P0 0xC426	/* reg.h:2480 */
+#define B_AX_DTIM_NUM_MASK GENMASK(15, 8)	/* reg.h:2485 */
+#define R_AX_BCN_CNT_TMR_P0 0xC434	/* reg.h:2497 */
+#define R_AX_MBSSID_CTRL 0xC568	/* reg.h:2526 */
+#define B_AX_P0MB_ALL_MASK GENMASK(23, 1)	/* reg.h:2528 */
+#define R_AX_P0MB_HGQ_WINDOW_CFG_0 0xC590	/* reg.h:2546 */
+#define R_AX_MBSSID_DROP_0 0xC63C	/* reg.h:2604 */
+#define B_AX_PORT_DROP_4_0_MASK GENMASK(20, 16)	/* reg.h:2608 */
+#define R_AX_PTCL_BSS_COLOR_0 0xC6A0	/* reg.h:2637 */
+#define B_AX_BSS_COLOB_AX_PORT_0_MASK GENMASK(5, 0)	/* reg.h:2642 */
+#define R_AX_MD_TSFT_STMP_CTL 0xCA08	/* reg.h:2995 */
+#define B_AX_UPD_HGQMD BIT(1)	/* reg.h:2999 */
+#define B_AX_UPD_TIMIE BIT(0)	/* reg.h:3000 */
+#define R_AX_BCN_PSR_RPT_P0 0xCE84	/* reg.h:3406 */
+#define B_AX_BCAID_P0_MASK GENMASK(10, 0)	/* reg.h:3408 */
+#define R_AX_INDIR_ACCESS_ENTRY 0x40000	/* mac.h:302 */
+
+
 #endif	/* _IF_RTWX_REG_H_ */
