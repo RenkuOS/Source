@@ -615,8 +615,8 @@ void
 BHttpForm::_ExtractNameValuePair(const BString& formString, int32* index)
 {
 	// Look for a name=value pair
-	int16 firstAmpersand = formString.FindFirst("&", *index);
-	int16 firstEqual = formString.FindFirst("=", *index);
+	int32 firstAmpersand = formString.FindFirst("&", *index);
+	int32 firstEqual = formString.FindFirst("=", *index);
 
 	BString name;
 	BString value;
