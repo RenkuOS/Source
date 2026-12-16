@@ -17,6 +17,8 @@
 #define GENMASK(high, low)	((~0U >> (31 - (high))) & (~0U << (low)))
 #define FIELD_GET(mask, value) \
 	(((value) & (mask)) >> __builtin_ctz(mask))
+#define FIELD_PREP(mask, value) \
+	(((uint32_t)(value) << __builtin_ctz(mask)) & (mask))
 
 
 #endif	/* _RTWX_BITS_H_ */
