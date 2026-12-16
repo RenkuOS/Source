@@ -11,18 +11,33 @@
 
 #include <cstdlib>
 #include <cstring>
-#include <ctime>
+#include <unistd.h>
 
 #include <File.h>
+#include <MimeType.h>
 #include <NodeInfo.h>
 #include <TypeConstants.h>
 #include <Url.h>
 
 
-static int32 kBoundaryRandomSize = 16;
+static const size_t kBoundaryRandomBytes = 16;
 
 using namespace std;
 using namespace BPrivate::Network;
+
+
+// A name or file name goes into a quoted string in the part header. Encode
+// what would end it or start a new header line, as browsers do (RFC 7578
+// section 4.2, HTML multipart/form-data encoding).
+static BString
+encode_quoted_value(const BString& value)
+{
+	BString result(value);
+	result.ReplaceAll("\"", "%22");
+	result.ReplaceAll("\r", "%0D");
+	result.ReplaceAll("\n", "%0A");
+	return result;
+}
 
 
 // #pragma mark - BHttpFormData
@@ -651,12 +666,19 @@ BHttpForm::_GenerateMultipartBoundary()
 {
 	fMultipartBoundary = "----------------------------";
 
-	srand(time(NULL));
-		// TODO: Maybe a more robust way to seed the random number
-		// generator is needed?
+	// The boundary must not be guessable by whoever provides the content
+	// (RFC 2046 section 5.1.1). Do not reseed the application's rand().
+	uint8 random[kBoundaryRandomBytes];
+	if (getentropy(random, sizeof(random)) != 0) {
+		for (size_t i = 0; i < sizeof(random); i++)
+			random[i] = (uint8)rand();
+	}
 
-	for (int32 i = 0; i < kBoundaryRandomSize; i++)
-		fMultipartBoundary << (char)(rand() % 10 + '0');
+	static const char kHex[] = "0123456789abcdef";
+	for (size_t i = 0; i < sizeof(random); i++) {
+		fMultipartBoundary << kHex[random[i] >> 4];
+		fMultipartBoundary << kHex[random[i] & 0xf];
+	}
 }
 
 
@@ -668,8 +690,8 @@ BHttpForm::_GetMultipartHeader(const BHttpFormData* element) const
 {
 	BString result;
 	result << "--" << fMultipartBoundary << "\r\n";
-	result << "Content-Disposition: form-data; name=\"" << element->Name()
-		<< '"';
+	result << "Content-Disposition: form-data; name=\""
+		<< encode_quoted_value(element->Name()) << '"';
 
 	switch (element->Type()) {
 		case B_HTTPFORM_UNKNOWN:
@@ -677,14 +699,18 @@ BHttpForm::_GetMultipartHeader(const BHttpFormData* element) const
 
 		case B_HTTPFORM_FILE:
 		{
-			result << "; filename=\"" << element->File().Leaf() << '"';
+			result << "; filename=\""
+				<< encode_quoted_value(element->File().Leaf()) << '"';
 
 			BNode fileNode(element->File().Path());
 			BNodeInfo fileInfo(&fileNode);
 
 			result << "\r\nContent-Type: ";
-			char tempMime[128];
-			if (fileInfo.GetType(tempMime) == B_OK)
+			// GetType() needs B_MIME_TYPE_LENGTH bytes, and does not check
+			// what the attribute holds.
+			char tempMime[B_MIME_TYPE_LENGTH];
+			if (fileInfo.GetType(tempMime) == B_OK
+				&& BMimeType::IsValid(tempMime))
 				result << tempMime;
 			else
 				result << "application/octet-stream";
@@ -695,9 +721,14 @@ BHttpForm::_GetMultipartHeader(const BHttpFormData* element) const
 		case B_HTTPFORM_STRING:
 		case B_HTTPFORM_BUFFER:
 			if (element->IsFile()) {
-				result << "; filename=\"" << element->Filename() << '"';
+				result << "; filename=\""
+					<< encode_quoted_value(element->Filename()) << '"';
 
-				if (element->MimeType().Length() > 0)
+				// The application's type may have parameters, but must not
+				// start a new header line.
+				if (element->MimeType().Length() > 0
+					&& element->MimeType().FindFirst('\r') < 0
+					&& element->MimeType().FindFirst('\n') < 0)
 					result << "\r\nContent-Type: " << element->MimeType();
 				else
 					result << "\r\nContent-Type: text/plain";
