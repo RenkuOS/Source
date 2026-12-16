@@ -419,6 +419,23 @@ BHttpRequest::_ResetOptions()
 }
 
 
+// The host, path and query (and the scheme, through a proxy) go into the
+// request line and the Host field as they are. Parsing a URL string refuses
+// spaces, tabs, CR and LF, but the BUrl setters do not, so a URL built from
+// untrusted parts could add lines of its own to the request. Other control
+// characters are not allowed in a request line either (RFC 9112 section 3).
+static bool
+is_safe_in_request(const BString& string)
+{
+	for (int32 i = 0; i < string.Length(); i++) {
+		unsigned char c = string.ByteAt(i);
+		if (c <= 0x20 || c == 0x7f)
+			return false;
+	}
+	return true;
+}
+
+
 status_t
 BHttpRequest::_ProtocolLoop()
 {
@@ -434,6 +451,14 @@ BHttpRequest::_ProtocolLoop()
 		// Result reset
 		fHeaders.Clear();
 		_ResultHeaders().Clear();
+
+		if (!is_safe_in_request(fUrl.Host()) || !is_safe_in_request(fUrl.Path())
+			|| !is_safe_in_request(fUrl.Request())
+			|| !is_safe_in_request(fUrl.Protocol())) {
+			_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR,
+				"URL with a space or control character: not sent.");
+			return B_BAD_VALUE;
+		}
 
 		BString host = fUrl.Host();
 		int port = fSSL ? 443 : 80;
