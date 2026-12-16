@@ -3826,7 +3826,9 @@ iterative_io_finished_hook(void* cookie, io_request* request, status_t status, b
 	denode* fatNode = reinterpret_cast<denode*>(bsdNode->v_data);
 
 	rw_lock_read_unlock(&bsdNode->v_vnlock->haikuRW);
-	put_vnode(bsdNode->v_mount->mnt_fsvolume, fatNode->de_inode);
+	// This thread reports finished I/O. Freeing a removed node could make it
+	// wait for a lock whose holder waits for that I/O.
+	put_vnode_async(bsdNode->v_mount->mnt_fsvolume, fatNode->de_inode);
 
 	return B_OK;
 }

@@ -114,7 +114,9 @@ iterative_io_finished_hook(void* cookie, io_request* request, status_t status,
 {
 	Inode* inode = (Inode*)cookie;
 	rw_lock_read_unlock(&inode->Lock());
-	put_vnode(inode->GetVolume()->FSVolume(), inode->ID());
+	// This thread reports finished I/O. Freeing a removed node could make it
+	// wait for a lock whose holder waits for that I/O.
+	put_vnode_async(inode->GetVolume()->FSVolume(), inode->ID());
 	return B_OK;
 }
 

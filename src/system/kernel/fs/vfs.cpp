@@ -4057,6 +4057,30 @@ put_vnode(fs_volume* volume, ino_t vnodeID)
 }
 
 
+/*!	Like put_vnode(), but if this was the last reference, the vnode undertaker
+	frees the node, not the calling thread. For threads that must not wait for
+	the locks of a file system, like those that report finished I/O.
+*/
+extern "C" status_t
+put_vnode_async(fs_volume* volume, ino_t vnodeID)
+{
+	struct vnode* vnode;
+
+	rw_lock_read_lock(&sVnodeLock);
+	vnode = lookup_vnode(volume->id, vnodeID);
+	rw_lock_read_unlock(&sVnodeLock);
+
+	if (vnode == NULL) {
+		KDEBUG_ONLY(panic("put_vnode_async(%p, %" B_PRIdINO "): not found!",
+			volume, vnodeID));
+		return B_BAD_VALUE;
+	}
+
+	dec_vnode_ref_count(vnode, false, false);
+	return B_OK;
+}
+
+
 extern "C" status_t
 remove_vnode(fs_volume* volume, ino_t vnodeID)
 {
