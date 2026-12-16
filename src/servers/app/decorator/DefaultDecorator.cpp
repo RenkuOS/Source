@@ -267,35 +267,40 @@ DefaultDecorator::_DrawFrameCorners(BRect rect)
 }
 
 
-/*!	The bottom row of the top tab lies on the outer line of the frame. When
+/*!	The bottom row of each tab lies on the outer line of the frame. When
 	the border is scaled up for a large font, that line is several pixels
-	thick: carry the tab on over the rest of it, so that the frame does not
-	show through below the tab.
+	thick: carry the tabs on over the rest of it, so that the frame does not
+	show through below them.
 */
 void
 DefaultDecorator::_DrawTabFoot(int32 rows)
 {
-	if (rows <= 1 || fTopTab == NULL || !fTopTab->tabRect.IsValid()
-		|| fTopTab->look == kLeftTitledWindowLook) {
+	if (rows <= 1 || fTopTab == NULL || fTopTab->look == kLeftTitledWindowLook)
 		return;
+
+	// stacked windows have a tab for each window
+	for (int32 i = 0; i < fTabList.CountItems(); i++) {
+		Decorator::Tab* tab = fTabList.ItemAt(i);
+		const BRect& tabRect = tab->tabRect;
+		if (!tabRect.IsValid())
+			continue;
+
+		ComponentColors colors;
+		_GetComponentColors(COMPONENT_TAB, colors, tab);
+
+		const BRect foot(tabRect.left, tabRect.bottom + 1, tabRect.right,
+			tabRect.bottom + rows - 1);
+		fDrawingEngine->FillRect(BRect(foot.left + 2, foot.top,
+			foot.right - 2, foot.bottom), colors[COLOR_TAB]);
+		fDrawingEngine->StrokeLine(foot.LeftTop(), foot.LeftBottom(),
+			colors[COLOR_TAB_FRAME_LIGHT]);
+		fDrawingEngine->StrokeLine(BPoint(foot.left + 1, foot.top),
+			BPoint(foot.left + 1, foot.bottom), colors[COLOR_TAB_BEVEL]);
+		fDrawingEngine->StrokeLine(BPoint(foot.right - 1, foot.top),
+			BPoint(foot.right - 1, foot.bottom), colors[COLOR_TAB_SHADOW]);
+		fDrawingEngine->StrokeLine(foot.RightTop(), foot.RightBottom(),
+			colors[COLOR_TAB_FRAME_DARK]);
 	}
-
-	const BRect& tabRect = fTopTab->tabRect;
-	ComponentColors colors;
-	_GetComponentColors(COMPONENT_TAB, colors, fTopTab);
-
-	const BRect foot(tabRect.left, tabRect.bottom + 1, tabRect.right,
-		tabRect.bottom + rows - 1);
-	fDrawingEngine->FillRect(BRect(foot.left + 2, foot.top, foot.right - 2,
-		foot.bottom), colors[COLOR_TAB]);
-	fDrawingEngine->StrokeLine(foot.LeftTop(), foot.LeftBottom(),
-		colors[COLOR_TAB_FRAME_LIGHT]);
-	fDrawingEngine->StrokeLine(BPoint(foot.left + 1, foot.top),
-		BPoint(foot.left + 1, foot.bottom), colors[COLOR_TAB_BEVEL]);
-	fDrawingEngine->StrokeLine(BPoint(foot.right - 1, foot.top),
-		BPoint(foot.right - 1, foot.bottom), colors[COLOR_TAB_SHADOW]);
-	fDrawingEngine->StrokeLine(foot.RightTop(), foot.RightBottom(),
-		colors[COLOR_TAB_FRAME_DARK]);
 }
 
 
@@ -343,7 +348,7 @@ DefaultDecorator::_DrawFrame(BRect rect)
 
 					// grey along the whole bottom of the tab
 					// (overwrites "white" from frame)
-					const int overdraw = (int)ceilf(fBorderWidth / 5.0f);
+					const int overdraw = outer;
 					for (int i = outer; i < outer + overdraw; i++) {
 						fDrawingEngine->StrokeLine(
 							BPoint(fTitleBarRect.left, fTitleBarRect.bottom + i),
