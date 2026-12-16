@@ -92,12 +92,62 @@ BUrlContext::SetProxy(BString host, uint16 port)
 }
 
 
+// The origin a certificate exception is bound to: scheme, host and port.
+static BString
+certificate_origin(const BUrl& url)
+{
+	if (!url.HasHost() || url.Host().IsEmpty())
+		return BString();
+	BString host(url.Host());
+	host.ToLower();
+	int port = url.HasPort() ? url.Port()
+		: (url.Protocol() == "https" ? 443 : 80);
+	BString origin;
+	origin << url.Protocol() << "://" << host << ':' << port;
+	return origin;
+}
+
+
 void
 BUrlContext::AddCertificateException(const BCertificate& certificate)
 {
+	_AddCertificateException(certificate, BString());
+}
+
+
+/*!
+	Accept \a certificate for the origin (scheme, host and port) of \a url
+	only, as browsers do: a certificate accepted for one host must not let
+	another host be impersonated with it.
+*/
+void
+BUrlContext::AddCertificateException(const BCertificate& certificate,
+	const BUrl& url)
+{
+	BString origin = certificate_origin(url);
+	if (origin.IsEmpty())
+		return;
+	_AddCertificateException(certificate, origin);
+}
+
+
+// Keeps fCertificates and fCertificateOrigins the same length. The origin
+// goes in first: an empty origin means any host, so a certificate must not
+// be found before its origin is there.
+void
+BUrlContext::_AddCertificateException(const BCertificate& certificate,
+	const BString& origin)
+{
 	BCertificate* copy = new(std::nothrow) BCertificate(certificate);
-	if (copy != NULL) {
-		fCertificates.AddItem(copy);
+	if (copy == NULL)
+		return;
+	if (!fCertificateOrigins.Add(origin)) {
+		delete copy;
+		return;
+	}
+	if (!fCertificates.AddItem(copy)) {
+		fCertificateOrigins.Remove(fCertificateOrigins.CountStrings() - 1);
+		delete copy;
 	}
 }
 
@@ -173,4 +223,19 @@ BUrlContext::HasCertificateException(const BCertificate& certificate)
 	} comparator(certificate);
 
 	return fCertificates.FindIf(comparator) != NULL;
+}
+
+
+bool
+BUrlContext::HasCertificateException(const BCertificate& certificate,
+	const BUrl& url)
+{
+	BString origin = certificate_origin(url);
+	for (int32 i = 0; i < fCertificates.CountItems(); i++) {
+		const BString& accepted = fCertificateOrigins.StringAt(i);
+		if (*fCertificates.ItemAt(i) == certificate
+			&& (accepted.IsEmpty() || accepted == origin))
+			return true;
+	}
+	return false;
 }

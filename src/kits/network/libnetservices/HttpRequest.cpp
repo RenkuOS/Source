@@ -1379,13 +1379,14 @@ bool
 BHttpRequest::_CertificateVerificationFailed(BCertificate& certificate,
 	const char* message)
 {
-	if (fContext->HasCertificateException(certificate))
+	if (fContext->HasCertificateException(certificate, fUrl))
 		return true;
 
 	if (fListener != NULL
 		&& fListener->CertificateVerificationFailed(this, certificate, message)) {
 		// User asked us to continue anyway, let's add a temporary exception for this certificate
-		fContext->AddCertificateException(certificate);
+		// and this origin
+		fContext->AddCertificateException(certificate, fUrl);
 		return true;
 	}
 
