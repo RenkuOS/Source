@@ -307,7 +307,7 @@ BHttpFields::Field::operator=(BHttpFields::Field&& other) noexcept
 	fName = std::move(other.fName);
 	other.fName.fName = std::string_view();
 	fValue = std::move(other.fValue);
-	fValue = std::string_view();
+	other.fValue = std::string_view();
 	return *this;
 }
 

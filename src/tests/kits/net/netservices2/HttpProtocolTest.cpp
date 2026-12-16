@@ -201,6 +201,15 @@ HttpProtocolTest::HttpFieldsTest()
 		CPPUNIT_ASSERT_EQUAL(copiedFields.CountFields(), 0);
 	}
 
+	// Test move assignment of a single field
+	{
+		BHttpFields::Field field("Accept"sv, "*/*"sv);
+		BHttpFields::Field moved;
+		moved = std::move(field);
+		CPPUNIT_ASSERT(moved.Name() == "Accept"sv);
+		CPPUNIT_ASSERT_EQUAL("*/*"sv, moved.Value());
+	}
+
 	// Test query and modification tools
 	{
 		BHttpFields fields = defaultFields;
