@@ -35,6 +35,7 @@ static const uint32 kMsgSynchronize = 'sync';
 static const uint32 kMsgStopSynchronization = 'stps';
 static const uint32 kMsgSynchronizationResult = 'syrs';
 static const uint32 kMsgNetworkTimeChange = 'ntch';
+static const uint32 kMsgSizeButtons = 'szbt';
 
 
 class Settings {
@@ -81,10 +82,13 @@ public:
 
 			bool			CheckCanRevert();
 private:
+			class SizingLayout;
+
 			void			_InitView();
 			void			_UpdateServerList();
 			void			_DoneSynchronizing();
 			bool			_IsValidServerName(const char* serverName);
+			void			_SizeButtons();
 
 			Settings		fSettings;
 
@@ -102,6 +106,7 @@ private:
 			rgb_color		fInvalidColor;
 
 			thread_id		fUpdateThread;
+			bool			fSizeButtons;
 };
 
 

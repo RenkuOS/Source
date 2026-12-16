@@ -15,7 +15,7 @@
 
 
 class BStringView;
-class BView;
+class PreviewView;
 
 
 class ImageFilter: public BRefFilter {
@@ -50,7 +50,7 @@ public:
 			void			Show();
 
 protected:
-			BView*			fImageView;
+			PreviewView*	fImageView;
 			BStringView*	fResolutionView;
 			BStringView*	fImageTypeView;
 };

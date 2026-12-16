@@ -14,6 +14,7 @@
 #include <TabView.h>
 #include <TabViewPrivate.h>
 
+#include <algorithm>
 #include <new>
 
 #include <math.h>
@@ -33,6 +34,8 @@
 
 #include <binary_compatibility/Support.h>
 #include <private/libroot/libroot_private.h>
+
+#include "TextInput.h"
 
 
 static property_info sPropertyList[] = {
@@ -66,6 +69,7 @@ BTab::BTab(BView* contentsView)
 	fView(contentsView)
 {
 	fTabView = NULL;
+	BTab::Private(this).ClearState();
 	if (fView != NULL)
 		fLabel = fView->Name();
 }
@@ -79,6 +83,7 @@ BTab::BTab(BMessage* archive)
 	fView(NULL)
 {
 	fTabView = NULL;
+	BTab::Private(this).ClearState();
 
 	bool disable;
 
@@ -270,32 +275,40 @@ BTab::DrawFocusMark(BView* owner, BRect frame)
 
 	owner->SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
 
+	// The line is the pixel offset in from the tab's edge at 100%: at the
+	// scale it covers the pixels that pixel covers scaled, rounded down at
+	// both ends as the look draws its frame lines.
 	float offset = IsSelected() ? 3 : 2;
-	switch (fTabView->TabSide()) {
-		case BTabView::kTopSide:
-			owner->StrokeLine(BPoint((frame.left + frame.right - width) / 2.0,
-					frame.bottom - offset),
-				BPoint((frame.left + frame.right + width) / 2.0,
-					frame.bottom - offset));
-			break;
-		case BTabView::kBottomSide:
-			owner->StrokeLine(BPoint((frame.left + frame.right - width) / 2.0,
-					frame.top + offset),
-				BPoint((frame.left + frame.right + width) / 2.0,
-					frame.top + offset));
-			break;
-		case BTabView::kLeftSide:
-			owner->StrokeLine(BPoint(frame.right - offset,
-					(frame.top + frame.bottom - width) / 2.0),
-				BPoint(frame.right - offset,
-					(frame.top + frame.bottom + width) / 2.0));
-			break;
-		case BTabView::kRightSide:
-			owner->StrokeLine(BPoint(frame.left + offset,
-					(frame.top + frame.bottom - width) / 2.0),
-				BPoint(frame.left + offset,
-					(frame.top + frame.bottom + width) / 2.0));
-			break;
+	const float scale = std::max(1.0f, ui_scale());
+	const float last = floorf((offset + 1) * scale + 0.001f) - 1;
+	offset = floorf(offset * scale + 0.001f);
+	for (; offset <= last; offset++) {
+		switch (fTabView->TabSide()) {
+			case BTabView::kTopSide:
+				owner->StrokeLine(BPoint((frame.left + frame.right - width)
+						/ 2.0, frame.bottom - offset),
+					BPoint((frame.left + frame.right + width) / 2.0,
+						frame.bottom - offset));
+				break;
+			case BTabView::kBottomSide:
+				owner->StrokeLine(BPoint((frame.left + frame.right - width)
+						/ 2.0, frame.top + offset),
+					BPoint((frame.left + frame.right + width) / 2.0,
+						frame.top + offset));
+				break;
+			case BTabView::kLeftSide:
+				owner->StrokeLine(BPoint(frame.right - offset,
+						(frame.top + frame.bottom - width) / 2.0),
+					BPoint(frame.right - offset,
+						(frame.top + frame.bottom + width) / 2.0));
+				break;
+			case BTabView::kRightSide:
+				owner->StrokeLine(BPoint(frame.left + offset,
+						(frame.top + frame.bottom - width) / 2.0),
+					BPoint(frame.left + offset,
+						(frame.top + frame.bottom + width) / 2.0));
+				break;
+		}
 	}
 }
 
@@ -329,6 +342,39 @@ BTab::DrawLabel(BView* owner, BRect frame)
 		frame.bottom = center.y + originalFrame.Width() / 2;
 		frame.left = center.x - originalFrame.Height() / 2;
 		frame.right = center.x + originalFrame.Height() / 2;
+	}
+
+	const float scale = ui_scale();
+	if (scale != 1.0f && rotation == 0.0f && Label() != NULL
+		&& fTabView != NULL) {
+		// Put the baseline where it is at 100%, scaled: centred at the
+		// scale, the label of an inactive tab sat up to a pixel lower. The
+		// look insets the frame by whole lines no wider than their 100%
+		// pixels scaled, which gives its insets at 100%.
+		const BRect tabFrame = fTabView->TabFrame(fTabView->IndexOf(this));
+		const float top100 = ceilf((frame.top - tabFrame.top) / scale
+			- 0.25f);
+		const float bottom100 = ceilf((tabFrame.bottom - frame.bottom)
+			/ scale - 0.25f);
+		const float height100 = roundf((tabFrame.Height() + 1) / scale) - 1
+			- top100 - bottom100;
+
+		BFont font;
+		owner->GetFont(&font);
+		font_height fontHeight;
+		font.GetHeight(&fontHeight);
+		const float baseline = frame.top + (int)((frame.Height()
+				- ceilf(fontHeight.ascent) - ceilf(fontHeight.descent) + 1)
+			* 0.5f) + ceilf(fontHeight.ascent);
+
+		font.SetSize(font.Size() / scale);
+		font.GetHeight(&fontHeight);
+		const float baseline100 = top100 + (int)((height100
+				- ceilf(fontHeight.ascent) - ceilf(fontHeight.descent) + 1)
+			* 0.5f) + ceilf(fontHeight.ascent);
+
+		frame.OffsetBy(0, tabFrame.top
+			+ floorf(baseline100 * scale + 0.001f) - baseline);
 	}
 
 	BAffineTransform transform;
@@ -660,10 +706,22 @@ BTabView::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
 		case B_FONTS_UPDATED:
+			if (GetLayout() != NULL && message->HasFloat("be:ui scale ratio"))
+				_FixTabMinSizes(true);
+			// fall through
 		case B_CONTROL_LOOK_UPDATED:
 			if (fFontTabHeight) {
+				// Without a layout, only move the container if it is where
+				// we put it: subclasses may place it themselves.
+				bool layouted = GetLayout() != NULL;
+				bool ours = layouted
+					|| fContainerView->Frame() == _ContainerFrame();
 				_UpdateFontTabHeight();
-				_LayoutContainerView(GetLayout() != NULL);
+				if (ours)
+					_LayoutContainerView(layouted);
+			} else if (GetLayout() != NULL) {
+				// the room around the container follows the scale
+				_LayoutContainerView(true);
 			}
 			BView::MessageReceived(message);
 			break;
@@ -1132,9 +1190,10 @@ BSize
 BTabView::MinSize()
 {
 	BSize size;
-	if (GetLayout())
+	if (GetLayout()) {
+		_FixTabMinSizes(false);
 		size = GetLayout()->MinSize();
-	else {
+	} else {
 		size = _TabsMinSize();
 		BSize containerSize = fContainerView->MinSize();
 		containerSize.width += 2 * _BorderWidth();
@@ -1241,6 +1300,9 @@ BTabView::AddTab(BView* target, BTab* tab)
 	if (fContainerView->GetLayout())
 		fContainerView->GetLayout()->AddView(CountTabs(), target);
 
+	if (target != NULL)
+		BTab::Private(tab).SetAddedSize(target->Bounds().Size());
+
 	fTabList->AddItem(tab);
 	BTab::Private(tab).SetTabView(this);
 
@@ -1266,6 +1328,12 @@ BTabView::RemoveTab(int32 index)
 
 	if (fContainerView->GetLayout())
 		fContainerView->GetLayout()->RemoveItem(index);
+
+	if (BTab::Private(tab).HasFixedMinSize()) {
+		if (tab->View() != NULL)
+			tab->View()->SetExplicitMinSize(BSize());
+		BTab::Private(tab).SetHasFixedMinSize(false);
+	}
 
 	if (CountTabs() == 0)
 		fFocus = -1;
@@ -1435,8 +1503,19 @@ BTabView::_UpdateFontTabHeight()
 {
 	font_height fh;
 	GetFontHeight(&fh);
-	fTabHeight = ceilf(fh.ascent + fh.descent + fh.leading
-		+ (be_control_look->DefaultLabelSpacing() * 1.3f));
+	const float spacing = be_control_look->DefaultLabelSpacing();
+	fTabHeight = ceilf(fh.ascent + fh.descent + fh.leading + spacing * 1.3f);
+
+	const float scale = ui_scale();
+	if (scale != 1.0f) {
+		// at least the height at 100%, scaled
+		BFont font;
+		GetFont(&font);
+		font.SetSize(font.Size() / scale);
+		font.GetHeight(&fh);
+		fTabHeight = std::max(fTabHeight, scale_layout_size(ceilf(fh.ascent
+			+ fh.descent + fh.leading + spacing / scale * 1.3f)));
+	}
 	fFontTabHeight = true;
 }
 
@@ -1474,6 +1553,43 @@ BTabView::_InitContainerView(bool layouted)
 }
 
 
+/*!	A view without a layout gives its bounds as its minimum size. In the card
+	layout, it would then keep whatever size it was last given, and once the
+	window has grown with the user interface scale, it could never shrink
+	again. With \a fix, such a view gets the size it had when it was added as
+	its minimum, until it gets a layout of its own. That is only done on a
+	scale change, which this is about, so that nothing changes otherwise.
+*/
+void
+BTabView::_FixTabMinSizes(bool fix)
+{
+	for (int32 i = 0; BTab* tab = TabAt(i); i++) {
+		BView* view = tab->View();
+		if (view == NULL || view->Parent() != fContainerView)
+			continue;
+
+		BTab::Private tabPrivate(tab);
+		if (view->GetLayout() != NULL) {
+			if (tabPrivate.HasFixedMinSize()) {
+				view->SetExplicitMinSize(BSize());
+				tabPrivate.SetHasFixedMinSize(false);
+			}
+			continue;
+		}
+
+		BSize explicitMin = view->ExplicitMinSize();
+		if (!fix || tabPrivate.HasFixedMinSize()
+			|| !tabPrivate.HasAddedSize() || explicitMin.IsWidthSet()
+			|| explicitMin.IsHeightSet()) {
+			continue;
+		}
+
+		view->SetExplicitMinSize(tabPrivate.AddedSize());
+		tabPrivate.SetHasFixedMinSize(true);
+	}
+}
+
+
 BSize
 BTabView::_TabsMinSize() const
 {
@@ -1493,16 +1609,22 @@ BTabView::_TabsMinSize() const
 }
 
 
+/*!	Returns the room around the container view: the border, and in a
+	layout with the user interface scale above 1, some of the tab view's
+	background inside it, so that the room is scaled.
+*/
 float
 BTabView::_BorderWidth() const
 {
+	// Without a layout, the container may be placed by a subclass.
+	const float scale = GetLayout() != NULL ? ui_scale() : 1.0f;
 	switch (fBorderStyle) {
 		default:
 		case B_FANCY_BORDER:
-			return 3.0f;
+			return std::max(3.0f, roundf(3.0f * scale));
 
 		case B_PLAIN_BORDER:
-			return 1.0f;
+			return std::max(1.0f, roundf(scale));
 
 		case B_NO_BORDER:
 			return 0.0f;
@@ -1530,6 +1652,13 @@ BTabView::_LayoutContainerView(bool layouted)
 				topBorderOffset = -1.0f;
 				break;
 		}
+		if (ui_scale() != 1.0f) {
+			// Our tab height covers its 100% pixels scaled, one more than
+			// the height scaled, which the overlap takes back.
+			topBorderOffset = fFontTabHeight
+				? scale_layout_size(topBorderOffset)
+				: roundf(topBorderOffset * ui_scale());
+		}
 		BGroupLayout* layout = dynamic_cast<BGroupLayout*>(GetLayout());
 		if (layout != NULL) {
 			float inset = borderWidth + TabHeight() - topBorderOffset;
@@ -1553,26 +1682,36 @@ BTabView::_LayoutContainerView(bool layouted)
 			}
 		}
 	} else {
-		BRect bounds = Bounds();
-		switch (fTabSide) {
-			case kTopSide:
-				bounds.top += TabHeight();
-				break;
-			case kBottomSide:
-				bounds.bottom -= TabHeight();
-				break;
-			case kLeftSide:
-				bounds.left += TabHeight();
-				break;
-			case kRightSide:
-				bounds.right -= TabHeight();
-				break;
-		}
-		bounds.InsetBy(borderWidth, borderWidth);
-
-		fContainerView->MoveTo(bounds.left, bounds.top);
-		fContainerView->ResizeTo(bounds.Width(), bounds.Height());
+		BRect frame = _ContainerFrame();
+		fContainerView->MoveTo(frame.left, frame.top);
+		fContainerView->ResizeTo(frame.Width(), frame.Height());
 	}
+}
+
+
+/*!	Returns the frame _LayoutContainerView() gives the container view when
+	the tab view has no layout.
+*/
+BRect
+BTabView::_ContainerFrame() const
+{
+	BRect bounds = Bounds();
+	switch (fTabSide) {
+		case kTopSide:
+			bounds.top += TabHeight();
+			break;
+		case kBottomSide:
+			bounds.bottom -= TabHeight();
+			break;
+		case kLeftSide:
+			bounds.left += TabHeight();
+			break;
+		case kRightSide:
+			bounds.right -= TabHeight();
+			break;
+	}
+	bounds.InsetBy(_BorderWidth(), _BorderWidth());
+	return bounds;
 }
 
 

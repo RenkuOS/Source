@@ -21,6 +21,7 @@
 
 #include <Alert.h>
 #include <AppFileInfo.h>
+#include <ControlLook.h>
 #include <Cursor.h>
 #include <Debug.h>
 #include <Entry.h>
@@ -1088,13 +1089,34 @@ BApplication::DispatchMessage(BMessage* message, BHandler* handler)
 		}
 
 		case B_CONTROL_LOOK_UPDATED:
-			if (!BPrivate::update_control_look())
+			// app_server also sends it when the window decorator changed
+			if (!BPrivate::update_control_look()
+				&& !message->GetBool("be:decorator"))
 				break;
 			// fall through
 		case B_FONTS_UPDATED:
-			if (message->what == B_FONTS_UPDATED
-				&& !BPrivate::update_system_fonts()) {
-				break;
+			if (message->what == B_FONTS_UPDATED) {
+				float oldScale = ui_scale();
+				float oldItemSpacing = be_control_look != NULL
+					? be_control_look->DefaultItemSpacing() : 0;
+				if (!BPrivate::update_system_fonts())
+					break;
+				// the windows grow or shrink with the scale
+				if (ui_scale() != oldScale) {
+					message->AddFloat("be:ui scale ratio",
+						ui_scale() / oldScale);
+					// The scales themselves: by the time a window handles
+					// this, ui_scale() may already be a later change's.
+					message->AddFloat("be:old ui scale", oldScale);
+					message->AddFloat("be:ui scale", ui_scale());
+					// for the layout spacing, see BView::_FontsUpdated()
+					if (be_control_look != NULL) {
+						message->AddFloat("be:old item spacing",
+							oldItemSpacing);
+						message->AddFloat("be:item spacing",
+							be_control_look->DefaultItemSpacing());
+					}
+				}
 			}
 			// fall through
 		case B_COLORS_UPDATED:

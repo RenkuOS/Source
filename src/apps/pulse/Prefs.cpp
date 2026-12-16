@@ -14,12 +14,27 @@
 #include <string.h>
 
 #include <FindDirectory.h>
+#include <fs_attr.h>
 #include <OS.h>
 #include <Path.h>
 #include <Screen.h>
 
 #include "Common.h"
 #include "PulseApp.h"
+
+
+// The mini window's saved size is at 100%; the window is at the scale. It
+// covers the pixels it covers at 100%, as BWindow scales frames.
+static const char* kMiniWindowSizeAt100 = "mini_window_size_at_100%";
+
+
+static BRect
+ScaleSize(BRect rect, float factor)
+{
+	rect.right = rect.left + (rect.Width() + 1) * factor - 1;
+	rect.bottom = rect.top + (rect.Height() + 1) * factor - 1;
+	return rect;
+}
 
 
 Prefs::Prefs()
@@ -55,10 +70,23 @@ Prefs::Prefs()
 	// as number of CPUs could change since boot.
 	ComputeNormalWindowSize();
 
+	// the default size is at 100%, older settings have it in pixels
+	bool miniSizeAt100 = true;
+	attr_info info;
+	if (fFile->GetAttrInfo("mini_window_rect", &info) == B_OK) {
+		miniSizeAt100 = fFile->ReadAttr(kMiniWindowSizeAt100, B_BOOL_TYPE, 0,
+			&miniSizeAt100, 1) == 1 && miniSizeAt100;
+	}
 	r = GetMiniWindowRect();
 	if (!GetRect("mini_window_rect", &mini_window_rect, &r)) {
 		fFatalError = true;
 		return;
+	}
+	if (miniSizeAt100) {
+		PutBool(kMiniWindowSizeAt100, &miniSizeAt100);
+		mini_window_rect = ScaleSize(mini_window_rect, ui_scale());
+		mini_window_rect.right = roundf(mini_window_rect.right);
+		mini_window_rect.bottom = roundf(mini_window_rect.bottom);
 	}
 
 	r.Set(100, 100, 415, 329);
@@ -139,10 +167,10 @@ Prefs::GetNormalWindowHeight()
 	system_info sys_info;
 	get_system_info(&sys_info);
 
-	float height = PROGRESS_MTOP + PROGRESS_MBOTTOM
-		+ sys_info.cpu_count * ITEM_OFFSET;
-	if (PULSEVIEW_MIN_HEIGHT > height)
-		height = PULSEVIEW_MIN_HEIGHT;
+	float height = Scaled(PROGRESS_MTOP + PROGRESS_MBOTTOM
+		+ sys_info.cpu_count * ITEM_OFFSET);
+	if (Scaled(PULSEVIEW_MIN_HEIGHT) > height)
+		height = Scaled(PULSEVIEW_MIN_HEIGHT);
 
 	return height;
 }
@@ -151,7 +179,8 @@ Prefs::GetNormalWindowHeight()
 void
 Prefs::ComputeNormalWindowSize()
 {
-	normal_window_rect.right = normal_window_rect.left + PULSEVIEW_WIDTH;
+	normal_window_rect.right = normal_window_rect.left
+		+ Scaled(PULSEVIEW_WIDTH);
 	normal_window_rect.bottom = normal_window_rect.top + GetNormalWindowHeight();
 }
 
@@ -160,7 +189,7 @@ BRect
 Prefs::GetNormalWindowRect()
 {
 	// Dock the window in the lower right hand corner just like the original
-	BRect r(0, 0, PULSEVIEW_WIDTH, GetNormalWindowHeight());
+	BRect r(0, 0, Scaled(PULSEVIEW_WIDTH), GetNormalWindowHeight());
 	BRect screen_rect = BScreen(B_MAIN_SCREEN_ID).Frame();
 	r.OffsetTo(screen_rect.right - r.Width() - 5, screen_rect.bottom - r.Height() - 5);
 	return r;
@@ -170,12 +199,12 @@ Prefs::GetNormalWindowRect()
 BRect
 Prefs::GetMiniWindowRect()
 {
-	// Lower right hand corner by default
+	// Lower right hand corner by default, once scaled; the size is at 100%
 	BRect screen_rect = BScreen(B_MAIN_SCREEN_ID).Frame();
-	screen_rect.left = screen_rect.right - 30;
-	screen_rect.top = screen_rect.bottom - 150;
-	screen_rect.OffsetBy(-5, -5);
-	return screen_rect;
+	BRect r(0, 0, 30, 150);
+	r.OffsetTo(screen_rect.right - 5 - Scaled(30),
+		screen_rect.bottom - 5 - Scaled(150));
+	return r;
 }
 
 
@@ -281,9 +310,12 @@ Prefs::Save()
 	if (fFatalError)
 		return false;
 
+	BRect miniWindowRect = ScaleSize(mini_window_rect, 1 / ui_scale());
+	bool miniSizeAt100 = true;
 	if (!PutInt("window_mode", &window_mode)
 		|| !PutRect("normal_window_rect", &normal_window_rect)
-		|| !PutRect("mini_window_rect", &mini_window_rect)
+		|| !PutRect("mini_window_rect", &miniWindowRect)
+		|| !PutBool(kMiniWindowSizeAt100, &miniSizeAt100)
 		|| !PutRect("prefs_window_rect", &prefs_window_rect)
 		|| !PutInt("normal_bar_color", &normal_bar_color)
 		|| !PutInt("mini_active_color", &mini_active_color)

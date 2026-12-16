@@ -771,7 +771,7 @@ BMenuItem::_DrawMarkSymbol()
 
 	fSuper->SetHighColor(tint_color(_HighColor(), kMarkTint));
 	fSuper->SetDrawingMode(B_OP_OVER);
-	fSuper->SetPenSize(2.0);
+	fSuper->SetPenSize(std::max(1.0f, roundf(2.0f * ui_scale())));
 	// NOTE: StrokeShape() offsets the shape by the current pen position,
 	// it is not documented in the BeBook, but it is true!
 	fSuper->MovePenTo(B_ORIGIN);

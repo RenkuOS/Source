@@ -36,7 +36,10 @@ All rights reserved.
 
 #include "BarApp.h"
 
+#include <algorithm>
+
 #include <locale.h>
+#include <math.h>
 #include <strings.h>
 
 #include <AppFileInfo.h>
@@ -204,6 +207,7 @@ TBarApp::SaveSettings()
 		prefs.AddBool("top", fSettings.top);
 		prefs.AddInt32("state", fSettings.state);
 		prefs.AddFloat("width", fSettings.width);
+		prefs.AddFloat("minimum width", gMinimumWindowWidth);
 		prefs.AddPoint("switcherLoc", fSettings.switcherLoc);
 		prefs.AddBool("showClock", fSettings.showClock);
 		// applications
@@ -240,10 +244,11 @@ TBarApp::SaveSettings()
 }
 
 
-void
-TBarApp::InitSettings()
+/*!	Returns the minimum window width at 100%.
+*/
+float
+TBarApp::_InitMetrics()
 {
-	// compute metrics
 	sIconGap = ceilf(be_control_look->DefaultLabelSpacing() / 3.0f);
 
 	gDragRegionWidth = be_control_look->ComposeSpacing(B_USE_HALF_ITEM_SPACING);
@@ -261,6 +266,48 @@ TBarApp::InitSettings()
 
 	gMinimumWindowWidth = kGutter + gMinimumTrayWidth + gDragRegionWidth;
 	gMaximumWindowWidth = gMinimumWindowWidth * 2;
+
+	const float scale = ui_scale();
+	if (scale != 1.0f) {
+		// At least the widths at 100% scaled, as the gutters stay one pixel
+		// and the spacings are rounded at each scale.
+		const float iconGap = ceilf(
+			roundf(be_control_look->DefaultLabelSpacing() / scale) / 3.0f);
+		const float dragRegionWidth = ceilf(
+			roundf(be_control_look->DefaultItemSpacing() / scale) * 0.5f);
+		const float replicantWidth = roundf(gMinReplicantWidth / scale);
+		const float minimumWidth = kGutter + iconGap + replicantWidth
+			+ kMinimumReplicantCount * (iconGap + replicantWidth) + kGutter
+			+ dragRegionWidth;
+		// a width covers one pixel more, which is what is scaled
+		gMinimumWindowWidth = std::max(gMinimumWindowWidth,
+			roundf((minimumWidth + 1) * scale) - 1);
+		gMaximumWindowWidth = std::max(gMaximumWindowWidth,
+			roundf((minimumWidth * 2 + 1) * scale) - 1);
+		gMinimumTrayWidth = gMinimumWindowWidth - kGutter - gDragRegionWidth;
+		return minimumWidth;
+	}
+
+	return gMinimumWindowWidth;
+}
+
+
+/*!	Returns \a width, set when the minimum width was \a oldMinimumWidth,
+	for the current minimum width. Widths cover a pixel more, so that the
+	bar covers exactly twice as many pixels at 200%.
+*/
+static float
+scaled_width(float width, float oldMinimumWidth)
+{
+	return roundf((width + 1) * (gMinimumWindowWidth + 1)
+		/ (oldMinimumWidth + 1)) - 1;
+}
+
+
+void
+TBarApp::InitSettings()
+{
+	const float minimumWidth = _InitMetrics();
 
 	// defaults
 	desk_settings settings;
@@ -326,6 +373,10 @@ TBarApp::InitSettings()
 				fDefaultSettings.state);
 			settings.width = prefs.GetFloat("width",
 				fDefaultSettings.width);
+			// a width saved at another scale, as on a scale change; one
+			// saved without its minimum width was saved at 100%
+			settings.width = scaled_width(settings.width,
+				prefs.GetFloat("minimum width", minimumWidth));
 			settings.switcherLoc = prefs.GetPoint("switcherLoc",
 				fDefaultSettings.switcherLoc);
 			settings.showClock = prefs.GetBool("showClock",
@@ -390,6 +441,10 @@ TBarApp::InitSettings()
 	}
 
 	fSettings = settings;
+
+	// what the width is scaled from on a scale change
+	fBaseWidth = fScaledWidth = fSettings.width;
+	fBaseMinimumWidth = gMinimumWindowWidth;
 	fClockSettings = clock;
 }
 
@@ -683,6 +738,47 @@ TBarApp::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case kScaleChanged:
+		{
+			const float oldMinimumWidth = gMinimumWindowWidth;
+			_InitMetrics();
+			const bool scaled = gMinimumWindowWidth != oldMinimumWidth;
+
+			// a new decorator can have another tab height
+			fBarWindow->Lock();
+			const float oldTabHeight = fBarView->TabHeight();
+			fBarView->UpdateTabHeight();
+			const bool tabChanged = fBarView->TabHeight() != oldTabHeight;
+			fBarWindow->Unlock();
+
+			if (!scaled && !tabChanged)
+				break;
+
+			if (scaled) {
+				// keep the width the user dragged the bar to, at the new
+				// scale; scaled from where it was set, not from the last
+				// scale, so that it doesn't drift by rounding
+				if (fSettings.width != fScaledWidth) {
+					fBaseWidth = fSettings.width;
+					fBaseMinimumWidth = oldMinimumWidth;
+				}
+				fSettings.width = std::clamp(
+					scaled_width(fBaseWidth, fBaseMinimumWidth),
+					gMinimumWindowWidth, gMaximumWindowWidth);
+				fScaledWidth = fSettings.width;
+
+				ResizeTeamIcons();
+			}
+
+			fBarWindow->Lock();
+			// app_server would hold the bar to the old scale's limits
+			fBarWindow->SetSizeLimits();
+			fBarView->ReplicantTray()->ScaleChanged();
+			fBarView->UpdatePlacement();
+			fBarWindow->Unlock();
+			break;
+		}
+
 		case 'TASK':
 			fSwitcherMessenger.SendMessage(message);
 			break;
@@ -818,11 +914,8 @@ TBarApp::FetchTeamIcon(team_id team, int32 size)
 			BBitmap* icon = barInfo->icon;
 
 			// restore icon pointer back to setting
-			if (size != fSettings.iconSize) {
-				int32 index = (fSettings.iconSize - kMinimumIconSize)
-					/ kIconSizeInterval;
-				barInfo->icon = barInfo->iconCache[index];
-			}
+			if (size != fSettings.iconSize)
+				_CacheTeamIcon(barInfo);
 
 			return icon;
 		}
@@ -1000,14 +1093,8 @@ TBarApp::ResizeTeamIcons()
 int32
 TBarApp::TeamIconSize()
 {
-	static int32 iconSize = 0, composed = 0;
-	int32 saved = fSettings.iconSize;
-	if (iconSize != saved) {
-		composed = be_control_look->ComposeIconSize(saved).IntegerWidth() + 1;
-		iconSize = saved;
-	}
-
-	return composed;
+	return be_control_look->ComposeIconSize(fSettings.iconSize).IntegerWidth()
+		+ 1;
 }
 
 
@@ -1058,15 +1145,19 @@ TBarApp::_CacheTeamIcon(BarTeamInfo* barInfo, int32 size)
 	if (barInfo == NULL || size < kMinimumIconSize)
 		return B_BAD_VALUE;
 
-	// icon index based on icon size
-	const int32 index = (size - kMinimumIconSize) / kIconSizeInterval;
+	// icon index based on the size in pixels, which follows the scale
+	int32 composed = be_control_look->ComposeIconSize(size).IntegerWidth() + 1;
+	// shortcut: sizes past kMaximumIconSize share the last slot (and leak the
+	// bitmap they replace), fine until the cache holds scaled sizes
+	const int32 index = std::min((composed - kMinimumIconSize)
+		/ kIconSizeInterval, kIconCacheCount - 1);
 
 	// first look in the icon cache
 	barInfo->icon = barInfo->iconCache[index];
-	if (barInfo->icon != NULL)
+	if (barInfo->icon != NULL
+		&& barInfo->icon->Bounds().IntegerWidth() + 1 == composed) {
 		return B_OK;
-
-	int32 composed = be_control_look->ComposeIconSize(size).IntegerWidth() + 1;
+	}
 	BRect iconRect = BRect(0, 0, composed - 1, composed - 1);
 	BBitmap* icon = new BBitmap(iconRect, B_RGBA32);
 
@@ -1122,15 +1213,15 @@ TBarApp::_CacheWindowIcon(WindowIconCache* winCache)
 	if (winCache == NULL)
 		return B_BAD_VALUE;
 
-	// clip font size
-	int32 fontSize = (int32)floorf(be_plain_font->Size());
-	if (fontSize < kMinimumFontSize)
-		fontSize = kMinimumFontSize;
-	if (fontSize > kMaximumFontSize)
-		fontSize = kMaximumFontSize;
+	// icon index based on the icon size, clipped to the cache
+	const BSize iconSize = be_control_look->ComposeIconSize(B_MINI_ICON);
+	int32 pixels = iconSize.IntegerWidth() + 1;
+	if (pixels < kMinimumFontSize)
+		pixels = kMinimumFontSize;
+	if (pixels > kMaximumFontSize)
+		pixels = kMaximumFontSize;
 
-	// icon index based on font size
-	const int32 index = (fontSize - kMinimumFontSize) / kFontSizeInterval;
+	const int32 index = (pixels - kMinimumFontSize) / kFontSizeInterval;
 
 	// first look in the icon cache
 	winCache->icon = winCache->iconCache[index];
@@ -1144,9 +1235,8 @@ TBarApp::_CacheWindowIcon(WindowIconCache* winCache)
 	// icon wasn't in cache, get vector icon from resource and cache it
 	data = (uint8*)AppResSet()->FindResource(B_VECTOR_ICON_TYPE, id, &size);
 	if (data != NULL && size > 0) {
-		// seems valid, scale bitmap according to font size
-		BBitmap* icon = new(std::nothrow) BBitmap(
-			BRect(B_ORIGIN, be_control_look->ComposeIconSize(B_MINI_ICON)),
+		// seems valid, scale bitmap according to the user interface scale
+		BBitmap* icon = new(std::nothrow) BBitmap(BRect(B_ORIGIN, iconSize),
 			B_RGBA32);
 		if (icon != NULL && icon->InitCheck() == B_OK
 			&& BIconUtils::GetVectorIcon(const_cast<const uint8*>(data),

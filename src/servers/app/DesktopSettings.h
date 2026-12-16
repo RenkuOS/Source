@@ -25,6 +25,12 @@ class ServerFont;
 
 static const int32 kMaxWorkspaces = 32;
 
+static const float kMinUIScale = 1.0f;
+static const float kMaxUIScale = 3.0f;
+
+// The user interface scale (1.0 = 100%). System fonts are already scaled by it.
+extern float gUIScale;
+
 enum {
 	kAllSettings		= 0xff,
 	kWorkspacesSettings	= 0x01,
@@ -100,6 +106,7 @@ public:
 			void				SetDefaultPlainFont(const ServerFont& font);
 			void				SetDefaultBoldFont(const ServerFont& font);
 			void				SetDefaultFixedFont(const ServerFont& font);
+			bool				SetUIScale(float scale);
 
 			void				SetScrollBarInfo(const scroll_bar_info& info);
 			void				SetMenuInfo(const menu_info& info);
@@ -134,6 +141,7 @@ public:
 
 private:
 			Desktop*			fDesktop;
+			bool				fFontsChanged;
 };
 
 
