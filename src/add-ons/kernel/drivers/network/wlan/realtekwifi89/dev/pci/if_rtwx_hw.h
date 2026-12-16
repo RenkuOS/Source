@@ -60,6 +60,23 @@ struct rtwx_firmware {
 #define RTW89_SELF_ROLE_CLIENT		0
 
 
+/*!	What rtw89_phy_ra_sta_update() takes from the AP's ieee80211_link_sta:
+	its rates as a bitmap of the band's rate list (bit 0 CCK 1M on 2 GHz,
+	OFDM 6M on 5 GHz), its HT RX MCS mask and capabilities, its spatial
+	streams, and the signal in rtw89's raw units (2 per dB, +110 dBm).
+*/
+struct rtwx_ra_input {
+	uint16_t			supp_rates;
+	bool				ht;
+	uint8_t				ht_rx_mask[4];
+	bool				sgi;
+	bool				stbc;
+	bool				ldpc;
+	uint8_t				rx_nss;
+	uint8_t				rssi;
+};
+
+
 /*!	The fields of struct rtw89_vif_link a station uses (core.h): MAC ID 0,
 	port 0, MAC and PHY 0, address and BSSID CAM entry 0.
 */

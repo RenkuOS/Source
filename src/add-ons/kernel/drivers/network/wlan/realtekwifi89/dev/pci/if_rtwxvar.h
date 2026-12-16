@@ -239,6 +239,10 @@ struct rtwx_softc {
 	// stage 3b, scan
 	struct timeout		sc_scan_to;		// dwell time on a scan channel
 	bool				sc_scanning;
+
+	// stage 4b, join
+	bool				sc_joined;		// the BSSID is in the CAM
+	bool				sc_associated;
 	bigtime_t			sc_scan_start;
 	uint32_t			sc_scan_passes;
 	uint32_t			sc_scan_hops;	// channels visited in this pass
@@ -422,6 +426,14 @@ status_t	rtwx_fw_h2c_join_info(struct rtwx_softc* sc, bool disconnected);
 status_t	rtwx_fw_h2c_cam(struct rtwx_softc* sc);
 void		rtwx_vif_type_mapping(struct rtwx_softc* sc, bool associated);
 status_t	rtwx_vif_init(struct rtwx_softc* sc);
+status_t	rtwx_ra_assoc(struct rtwx_softc* sc, const struct rtwx_ra_input* in,
+				uint64_t* _mask);
+status_t	rtwx_fw_h2c_set_edca(struct rtwx_softc* sc, uint8_t ac, uint8_t aifsn,
+				uint8_t ecwMin, uint8_t ecwMax, uint16_t txop, bool shortSlot);
+status_t	rtwx_vif_set_bssid(struct rtwx_softc* sc, const uint8_t* bssid);
+status_t	rtwx_vif_assoc(struct rtwx_softc* sc, uint16_t aid,
+				uint16_t beaconInterval, uint8_t dtim);
+status_t	rtwx_vif_disconnect(struct rtwx_softc* sc);
 
 /* if_rtwx_tx.c */
 void		rtwx_tx_reset(struct rtwx_softc* sc);

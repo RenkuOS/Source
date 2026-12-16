@@ -1272,6 +1272,7 @@ rtwx_stop(struct ifnet* ifp)
 	task_del(systq, &sc->sc_newstate_task);
 	timeout_del(&sc->sc_scan_to);
 	sc->sc_scanning = false;
+	sc->sc_joined = sc->sc_associated = false;
 
 	ifp->if_timer = 0;
 	ifp->if_flags &= ~IFF_RUNNING;
@@ -1639,6 +1640,197 @@ rtwx_scan_end(struct rtwx_softc* sc)
 }
 
 
+//	#pragma mark - join
+
+
+/* the rates of each band, in mac80211's order (bit i of supp_rates) */
+static const uint8_t kRates2GHz[] = { 2, 4, 11, 22, 12, 18, 24, 36, 48, 72,
+	96, 108 };
+static const uint8_t kRates5GHz[] = { 12, 18, 24, 36, 48, 72, 96, 108 };
+
+
+/*!	The BSS's rates as rtw89 sees them in the station's supp_rates and the
+	BSS's basic_rates: bitmaps over the band's rate list.
+*/
+static void
+rtwx_node_rates(struct rtwx_softc* sc, const struct ieee80211_node* ni,
+	uint16_t* _supported, uint16_t* _basic)
+{
+	bool is2GHz = sc->sc_chan.band_type == RTW89_BAND_2G;
+	const uint8_t* list = is2GHz ? kRates2GHz : kRates5GHz;
+	size_t count = is2GHz ? nitems(kRates2GHz) : nitems(kRates5GHz);
+
+	*_supported = *_basic = 0;
+	for (int i = 0; i < ni->ni_rates.rs_nrates; i++) {
+		uint8_t rate = ni->ni_rates.rs_rates[i];
+		for (size_t j = 0; j < count; j++) {
+			if (list[j] != (rate & IEEE80211_RATE_VAL))
+				continue;
+			*_supported |= 1 << j;
+			if ((rate & IEEE80211_RATE_BASIC) != 0)
+				*_basic |= 1 << j;
+		}
+	}
+}
+
+
+static uint8_t
+rtwx_lowest_index(uint16_t bitmap)
+{
+	return bitmap == 0 ? RTWX_TX_RATE_NONE : __builtin_ctz(bitmap);
+}
+
+
+/*!	EDCA for the four ACs, as mac80211 configures them at association
+	(rtw89_ops_conf_tx()): the AP's WMM parameters, or for an AP without
+	QoS the DCF values mac80211 uses (AIFSN 2, CWmin 15, CWmax 1023).
+*/
+static void
+rtwx_update_edca(struct rtwx_softc* sc)
+{
+	struct ieee80211com* ic = &sc->sc_ic;
+	bool qos = (ic->ic_flags & IEEE80211_F_QOS) != 0
+		&& (ic->ic_bss->ni_flags & IEEE80211_NODE_QOS) != 0;
+	bool shortSlot = (ic->ic_flags & IEEE80211_F_SHSLOT) != 0;
+
+	for (uint8_t ac = 0; ac < EDCA_NUM_AC; ac++) {
+		const struct ieee80211_edca_ac_params* p = &ic->ic_edca_ac[ac];
+		status_t status = qos
+			? rtwx_fw_h2c_set_edca(sc, ac, p->ac_aifsn, p->ac_ecwmin,
+				p->ac_ecwmax, p->ac_txoplimit, shortSlot)
+			: rtwx_fw_h2c_set_edca(sc, ac, 2, 4, 10, 0, shortSlot);
+		if (status != B_OK)
+			RTWX_NOTE("edca: AC %u: %s", ac, strerror(status));
+	}
+	RTWX_DPRINTF(1, "edca: %s, BE aifsn %u cw %u/%u txop %u", qos ? "WMM"
+		: "DCF", qos ? ic->ic_edca_ac[0].ac_aifsn : 2,
+		qos ? ic->ic_edca_ac[0].ac_ecwmin : 4,
+		qos ? ic->ic_edca_ac[0].ac_ecwmax : 10,
+		qos ? ic->ic_edca_ac[0].ac_txoplimit : 0);
+}
+
+
+/*!	ic_updateedca: the AP changed its WMM parameters while associated. */
+static void
+rtwx_updateedca(struct ieee80211com* ic)
+{
+	struct rtwx_softc* sc = ic->ic_softc;
+
+	if (sc->sc_associated)
+		rtwx_update_edca(sc);
+}
+
+
+/*!	Leaves the BSS on the chip side: disassociated (if associated) and the
+	BSSID cleared, as mac80211 does when the station goes away.
+*/
+static void
+rtwx_leave_bss(struct rtwx_softc* sc)
+{
+	static const uint8_t kNoBssid[IEEE80211_ADDR_LEN];
+
+	if (sc->sc_associated) {
+		status_t status = rtwx_vif_disconnect(sc);
+		RTWX_NOTE("leave: %s%s%s", ether_sprintf(sc->sc_vif.bssid),
+			status == B_OK ? "" : ", disconnect: ",
+			status == B_OK ? "" : strerror(status));
+		sc->sc_associated = false;
+		sc->sc_tx_basic_index = RTWX_TX_RATE_NONE;
+		sc->sc_tx_supp_index = RTWX_TX_RATE_NONE;
+		sc->sc_ra_stbc = sc->sc_ra_ldpc = false;
+	}
+	if (sc->sc_joined) {
+		rtwx_vif_set_bssid(sc, kNoBssid);
+		sc->sc_joined = false;
+		sc->sc_tx_basic_index = RTWX_TX_RATE_NONE;
+	}
+}
+
+
+/*!	AUTH: the BSSID goes to the CAM (BSS_CHANGED_BSSID), then what
+	rtw89_core_sta_link_add() does for a station: the RF calibrations of
+	rtw8852b_rfk_channel() on the BSS channel (RX DCK and IQK; its TSSI
+	and DPK are not ported). The management rate becomes the BSS's lowest
+	basic rate, as mac80211 sets basic_rates before authenticating.
+*/
+static void
+rtwx_join_bss(struct rtwx_softc* sc, struct ieee80211_node* ni)
+{
+	if (sc->sc_joined && IEEE80211_ADDR_EQ(sc->sc_vif.bssid, ni->ni_bssid))
+		return;
+	rtwx_leave_bss(sc);
+
+	uint16_t supported, basic;
+	rtwx_node_rates(sc, ni, &supported, &basic);
+	sc->sc_tx_basic_index = rtwx_lowest_index(basic);
+
+	status_t status = rtwx_vif_set_bssid(sc, ni->ni_bssid);
+	sc->sc_joined = true;
+
+	bigtime_t start = system_time();
+	status_t dck = rtwx_rfk_rx_dck(sc);
+	status_t iqk = rtwx_rfk_iqk(sc);
+	RTWX_NOTE("auth: %s ch %u, %d dBm%s; rfk rx dck %s, iqk %s, %" B_PRId64
+		" ms", ether_sprintf(ni->ni_bssid), sc->sc_chan.channel,
+		(int8_t)ni->ni_rssi, status == B_OK ? "" : ", CAM update failed",
+		dck == B_OK ? "ok" : strerror(dck), iqk == B_OK ? "ok" : "FAILED",
+		rtwx_elapsed_ms(start));
+}
+
+
+/*!	RUN: what rtw89 does once mac80211 reports the association
+	(rtw89_ops_vif_cfg_changed() with BSS_CHANGED_ASSOC, mac80211.c:
+	699-720): the station's CMAC table, join info, CAM with the AID, the
+	port with the BSS's beacon interval and DTIM, the rate adaptation
+	(rtw89_phy_ra_assoc()), and mac80211's EDCA configuration.
+*/
+static void
+rtwx_run(struct rtwx_softc* sc, struct ieee80211_node* ni)
+{
+	struct rtwx_ra_input ra;
+	uint16_t basic;
+	uint64_t mask = 0;
+
+	memset(&ra, 0, sizeof(ra));
+	rtwx_node_rates(sc, ni, &ra.supp_rates, &basic);
+	sc->sc_tx_basic_index = rtwx_lowest_index(basic);
+	sc->sc_tx_supp_index = rtwx_lowest_index(ra.supp_rates);
+
+	status_t status = rtwx_vif_assoc(sc, IEEE80211_AID(ni->ni_associd),
+		ni->ni_intval, ni->ni_dtimperiod);
+	sc->sc_associated = true;
+
+	ra.ht = (ni->ni_flags & IEEE80211_NODE_HT) != 0;
+	ra.rx_nss = 1;
+	if (ra.ht) {
+		for (int i = 0; i < 4; i++) {
+			ra.ht_rx_mask[i] = ni->ni_rxmcs[i];
+			if (ni->ni_rxmcs[i] != 0)
+				ra.rx_nss = i + 1;
+		}
+		ra.sgi = (ni->ni_htcaps & IEEE80211_HTCAP_SGI20) != 0;
+		ra.stbc = (ni->ni_htcaps & IEEE80211_HTCAP_RXSTBC_MASK) != 0;
+		ra.ldpc = (ni->ni_htcaps & IEEE80211_HTCAP_LDPC) != 0;
+	}
+	int raw = 2 * ((int8_t)ni->ni_rssi + 110);
+	ra.rssi = raw < 0 ? 0 : raw > 255 ? 255 : raw;
+	status_t raStatus = rtwx_ra_assoc(sc, &ra, &mask);
+	rtwx_update_edca(sc);
+
+	RTWX_NOTE("run: %s ch %u, %d dBm, AID %u, beacon %u TU, DTIM %u%s",
+		ether_sprintf(ni->ni_bssid), sc->sc_chan.channel, (int8_t)ni->ni_rssi,
+		IEEE80211_AID(ni->ni_associd), ni->ni_intval, ni->ni_dtimperiod,
+		status == B_OK ? "" : ", chip side failed");
+	RTWX_NOTE("ra: %s%s, %u streams, sgi %d stbc %d ldpc %d, rate mask "
+		"0x%016" B_PRIx64 ", management rate index %u%s", ra.ht ? "HT20" : "legacy",
+		(ni->ni_flags & IEEE80211_NODE_QOS) != 0 ? " WMM" : "", ra.rx_nss,
+		ra.sgi, ra.stbc, ra.ldpc, mask, sc->sc_tx_basic_index,
+		raStatus == B_OK ? "" : ", H2C failed");
+	RTWX_NOTE("RTWX-STAGE 4 RUN %s ch %u", ether_sprintf(ni->ni_bssid),
+		sc->sc_chan.channel);
+}
+
+
 /*!	The transition of rtwx_newstate(), as the RX and channel side of
 	mac80211's software scan (ieee80211_scan_state_set_channel()) and
 	iwn_newstate()/athn_newstate() in OpenBSD: SCAN puts the radio on the
@@ -1658,6 +1850,11 @@ rtwx_newstate_task(void* arg)
 
 	if ((ifp->if_flags & IFF_RUNNING) == 0)
 		return;
+
+	// leaving RUN, or giving up a join before RUN
+	if (nstate < ostate && nstate <= IEEE80211_S_AUTH
+		&& (nstate != IEEE80211_S_AUTH || ostate == IEEE80211_S_RUN))
+		rtwx_leave_bss(sc);
 
 	switch (nstate) {
 		case IEEE80211_S_INIT:
@@ -1695,6 +1892,12 @@ rtwx_newstate_task(void* arg)
 					ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan),
 					strerror(status));
 			}
+			// idempotent, in case a queued AUTH was folded into a later state
+			rtwx_join_bss(sc, ic->ic_bss);
+			if (nstate == IEEE80211_S_ASSOC) {
+				RTWX_NOTE("assoc: %s", ether_sprintf(ic->ic_bss->ni_bssid));
+			} else if (ostate != IEEE80211_S_RUN)
+				rtwx_run(sc, ic->ic_bss);
 			break;
 		}
 	}
@@ -1887,6 +2090,7 @@ rtwx_attach(device_t dev)
 	sc->sc_newstate = ic->ic_newstate;
 	ic->ic_newstate = rtwx_newstate;
 	ic->ic_bgscan_start = NULL;
+	ic->ic_updateedca = rtwx_updateedca;
 	task_set(&sc->sc_newstate_task, rtwx_newstate_task, sc);
 	timeout_set(&sc->sc_scan_to, rtwx_scan_timeout, sc);
 

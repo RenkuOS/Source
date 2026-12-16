@@ -54,8 +54,12 @@
 #define RF_B							BIT(1)
 #define RF_AB							(RF_A | RF_B)
 
-/* H2C categories, classes and functions (fw.h:4691-4770) */
+/* H2C categories, classes and functions (fw.h:4691-4880) */
 #define H2C_CAT_MAC						0x1
+#define H2C_CAT_OUTSRC					0x2
+#define H2C_CL_OUTSRC_RA				0x1
+#define H2C_FUNC_OUTSRC_RA_MACIDCFG		0x0
+#define H2C_FUNC_USR_EDCA				0xF
 #define H2C_CL_MAC_FW_OFLD				0x9
 #define H2C_CL_MAC_FR_EXCHG				0x5
 #define H2C_FUNC_MAC_CCTLINFO_UD		0x2
@@ -114,6 +118,47 @@
 
 /* the CMAC table H2C (fw.c:3644, fw.h:734-1394) */
 #define H2C_CMC_TBL_LEN					68
+
+/* struct rtw89_h2c_ra (fw.h:420-454) */
+#define RTWX_RA_H2C_LEN					16
+#define RTW89_H2C_RA_W0_MODE			GENMASK(5, 1)
+#define RTW89_H2C_RA_W0_BW_CAP			GENMASK(7, 6)
+#define RTW89_H2C_RA_W0_MACID			GENMASK(15, 8)
+#define RTW89_H2C_RA_W0_INIT_RATE_LV	GENMASK(19, 18)
+#define RTW89_H2C_RA_W0_UPD_ALL			BIT(20)
+#define RTW89_H2C_RA_W0_SGI				BIT(21)
+#define RTW89_H2C_RA_W0_LDPC			BIT(22)
+#define RTW89_H2C_RA_W0_STBC			BIT(23)
+#define RTW89_H2C_RA_W0_SS_NUM			GENMASK(26, 24)
+#define RTW89_H2C_RA_W2_RAMASK_HI32		GENMASK(30, 0)
+#define RTW89_H2C_RA_W3_FIX_GILTF_EN	BIT(11)
+#define RTW89_H2C_RA_W3_FIX_GILTF		GENMASK(14, 12)
+
+/* enum rtw89_ra_mode (core.h:4440-4447) */
+#define RTW89_RA_MODE_CCK				BIT(0)
+#define RTW89_RA_MODE_OFDM				BIT(1)
+#define RTW89_RA_MODE_HT				BIT(2)
+
+/* RA masks (phy.h:31-38) and RA_FLOOR_* (phy.c:156-157) */
+#define RA_MASK_CCK_RATES				0x000000000000000fULL
+#define RA_MASK_OFDM_RATES				0x0000000000000ff0ULL
+#define RA_MASK_SUBCCK_RATES			0x5ULL
+#define RA_MASK_SUBOFDM_RATES			0x10ULL
+#define RA_MASK_HT_1SS_RATES			0x00000000000ff000ULL
+#define RA_MASK_HT_2SS_RATES			0x00000000ff000000ULL
+#define RA_FLOOR_TABLE_SIZE				7
+#define RA_FLOOR_UP_GAP					3
+
+/* rtw89_fw_h2c_set_edca() (fw.c:5273-5300, fw.h:546-573) */
+#define H2C_EDCA_LEN					12
+#define FW_EDCA_PARAM_TXOPLMT_MSK		GENMASK(26, 16)
+#define FW_EDCA_PARAM_CWMAX_MSK			GENMASK(15, 12)
+#define FW_EDCA_PARAM_CWMIN_MSK			GENMASK(11, 8)
+#define FW_EDCA_PARAM_AIFS_MSK			GENMASK(7, 0)
+
+/* enum rtw89_rate_section values (core.h:344-357) */
+#define RTW89_HW_RATE_CCK1				0x0
+#define RTW89_HW_RATE_OFDM6				0x4
 
 
 //	#pragma mark - H2C helpers
@@ -464,5 +509,245 @@ rtwx_vif_init(struct rtwx_softc* sc)
 	RTWX_LOG("vif: MAC ID %u port %u, PORT_CFG_P0 0x%08x, BCN_SPACE 0x%08x",
 		vif->mac_id, vif->port, rtwx_read32(sc, R_AX_PORT_CFG_P0),
 		rtwx_read32(sc, R_AX_BCN_SPACE_CFG_P0));
+	return sc->sc_gone ? B_DEV_NOT_READY : status;
+}
+
+
+//	#pragma mark - association (fw.c:3921-3985, 5273-5300, 5592-5680)
+
+
+/*!	rtw89_fw_h2c_assoc_cmac_tbl() (fw.c:3921-3985) for a station without
+	HE: RTS and data rate fallback off, the RTS retry lowest rate (CCK 1M
+	on 2 GHz, OFDM 6M on 5 GHz), retry limits from the defaults, uplink
+	(ULDL 1), port 0, no packet padding.
+*/
+static status_t
+rtwx_fw_h2c_assoc_cmac_tbl(struct rtwx_softc* sc)
+{
+	uint32_t t[H2C_CMC_TBL_LEN / 4];
+	uint16_t lowest = sc->sc_chan.band_type == RTW89_BAND_2G
+		? RTW89_HW_RATE_CCK1 : RTW89_HW_RATE_OFDM6;
+
+	rtwx_cmc_init(t, sc->sc_vif.mac_id);
+	rtwx_cmc_set(t, 1, BIT(25), 1);				// DISRTSFB
+	rtwx_cmc_set(t, 1, BIT(26), 1);				// DISDATAFB
+	rtwx_cmc_set(t, 2, GENMASK(31, 28), lowest);	// RTS_RTY_LOWEST_RATE
+	rtwx_cmc_set(t, 2, BIT(11), 0);				// RTS_TXCNT_LMT_SEL
+	rtwx_cmc_set(t, 3, BIT(6), 0);				// DATA_TXCNT_LMT_SEL
+	rtwx_cmc_set(t, 7, BIT(17), 1);				// ULDL
+	rtwx_cmc_set(t, 5, GENMASK(2, 0), sc->sc_vif.port);	// MULTI_PORT_ID
+	rtwx_cmc_set(t, 7, GENMASK(21, 20), 0);		// NOMINAL_PKT_PADDING
+	rtwx_cmc_set(t, 7, GENMASK(23, 22), 0);		// NOMINAL_PKT_PADDING40
+	rtwx_cmc_set(t, 7, GENMASK(31, 30), 0);		// NOMINAL_PKT_PADDING80
+	rtwx_cmc_set(t, 8, GENMASK(29, 28), 0);		// NOMINAL_PKT_PADDING160
+	rtwx_cmc_set(t, 6, BIT(13), 0);				// BSR_QUEUE_SIZE_FORMAT
+
+	return rtwx_vif_h2c_mac(sc, H2C_CL_MAC_FR_EXCHG, H2C_FUNC_MAC_CCTLINFO_UD,
+		false, true, t, sizeof(t));
+}
+
+
+/*!	rtw89_phy_ra_mask_rssi() (phy.c:158-188): the low rates a strong signal
+	does not need; \a rssi in rtw89's raw units (2 per dB, +110 dBm).
+*/
+static uint64_t
+rtwx_ra_mask_rssi(uint8_t rssi)
+{
+	uint8_t levels[RA_FLOOR_TABLE_SIZE] = { 30, 44, 48, 52, 56, 60, 100 };
+	uint8_t level = 0;
+
+	rssi >>= 1;
+	for (int i = 0; i < RA_FLOOR_TABLE_SIZE; i++) {
+		levels[i] += RA_FLOOR_UP_GAP;	// i >= ratr_state 0
+		if (rssi < levels[i]) {
+			level = i;
+			break;
+		}
+	}
+	switch (level) {
+		case 0:
+			return 0xffffffffffffffffULL;
+		case 1:
+			return 0xfffffffffffffff0ULL;
+		case 2:
+			return 0xffffffffffffefe0ULL;
+		case 3:
+			return 0xffffffffffffcfc0ULL;
+		case 4:
+			return 0xffffffffffff8f80ULL;
+		default:
+			return 0xffffffffffff0f00ULL;
+	}
+}
+
+
+/*!	rtw89_phy_ra_sta_update() and rtw89_phy_ra_assoc() (phy.c:322-470,
+	731-770) for an AP that is legacy or HT, at 20 MHz (no VHT and HE in
+	OpenBSD's net80211, no configured rate mask), and rtw89_fw_h2c_ra()
+	(fw.c:5592-5680) without CSI (the peer has no VHT or HE beamformer
+	capability rtw89 would look for). Returns the H2C status; \a _mask
+	gets the rate mask sent.
+*/
+status_t
+rtwx_ra_assoc(struct rtwx_softc* sc, const struct rtwx_ra_input* in,
+	uint64_t* _mask)
+{
+	uint64_t mask = 0;
+	uint8_t mode = 0;
+
+	if (in->ht) {
+		mode |= RTW89_RA_MODE_HT;
+		mask |= ((uint64_t)in->ht_rx_mask[3] << 48)
+			| ((uint64_t)in->ht_rx_mask[2] << 36)
+			| ((uint64_t)in->ht_rx_mask[1] << 24)
+			| ((uint64_t)in->ht_rx_mask[0] << 12);
+	}
+	if (sc->sc_chan.band_type == RTW89_BAND_2G) {
+		mask |= in->supp_rates;
+		if ((in->supp_rates & 0xf) != 0)
+			mode |= RTW89_RA_MODE_CCK;
+		if ((in->supp_rates & 0xff0) != 0)
+			mode |= RTW89_RA_MODE_OFDM;
+	} else {
+		mask |= (uint64_t)in->supp_rates << 4;
+		mode |= RTW89_RA_MODE_OFDM;
+	}
+
+	uint64_t backup = mask;
+	if (mode >= RTW89_RA_MODE_HT) {
+		// hal.tx_nss is 2 on this 2T2R card
+		uint64_t high = RA_MASK_HT_1SS_RATES | RA_MASK_HT_2SS_RATES;
+		if ((mode & RTW89_RA_MODE_OFDM) != 0)
+			high |= RA_MASK_SUBOFDM_RATES;
+		if ((mode & RTW89_RA_MODE_CCK) != 0)
+			high |= RA_MASK_SUBCCK_RATES;
+		mask &= high;
+	} else if ((mode & RTW89_RA_MODE_OFDM) != 0)
+		mask &= RA_MASK_OFDM_RATES | RA_MASK_SUBCCK_RATES;
+
+	if (mode != RTW89_RA_MODE_CCK)
+		mask &= rtwx_ra_mask_rssi(in->rssi);
+
+	// rtw89_phy_ra_mask_recover() (phy.c:190-199)
+	const uint64_t legacy = RA_MASK_CCK_RATES | RA_MASK_OFDM_RATES;
+	if ((mask & ~legacy) == 0)
+		mask |= backup & ~legacy;
+	if (mask == 0)
+		mask |= backup & legacy;
+
+	uint8_t rssi = in->rssi >> 1;
+	uint8_t level = rssi > 40 ? 1 : rssi > 20 ? 2 : rssi > 1 ? 3 : 0;
+	uint8_t nss = in->rx_nss < 2 ? in->rx_nss : 2;
+
+	sc->sc_ra_stbc = in->stbc;
+	sc->sc_ra_ldpc = in->ldpc;
+
+	uint32_t w[RTWX_RA_H2C_LEN / 4];
+	w[0] = htole32(FIELD_PREP(RTW89_H2C_RA_W0_MODE, mode)
+		| FIELD_PREP(RTW89_H2C_RA_W0_BW_CAP, RTW89_CHANNEL_WIDTH_20)
+		| FIELD_PREP(RTW89_H2C_RA_W0_MACID, sc->sc_vif.mac_id)
+		| FIELD_PREP(RTW89_H2C_RA_W0_INIT_RATE_LV, level)
+		| RTW89_H2C_RA_W0_UPD_ALL
+		| (in->sgi ? RTW89_H2C_RA_W0_SGI : 0)
+		| (in->ldpc ? RTW89_H2C_RA_W0_LDPC : 0)
+		| (in->stbc ? RTW89_H2C_RA_W0_STBC : 0)
+		| FIELD_PREP(RTW89_H2C_RA_W0_SS_NUM, nss > 0 ? nss - 1 : 0));
+	w[1] = htole32((uint32_t)mask);
+	w[2] = htole32(FIELD_PREP(RTW89_H2C_RA_W2_RAMASK_HI32,
+		(uint32_t)(mask >> 32)));
+	// rtw89_phy_ra_gi_ltf() only applies to HE and EHT stations
+	w[3] = 0;
+
+	*_mask = mask;
+	return rtwx_fw_h2c_send(sc, H2C_CAT_OUTSRC, H2C_CL_OUTSRC_RA,
+		H2C_FUNC_OUTSRC_RA_MACIDCFG, false, false, w, sizeof(w));
+}
+
+
+/*!	____rtw89_conf_tx_edca() (mac80211.c:394-432) with
+	rtw89_fw_h2c_set_edca() (fw.c:5273-5300): one AC; \a ac is net80211's
+	EDCA index, which is the firmware's (BE 0, BK 1, VI 2, VO 3,
+	ac_to_fw_idx, mac80211.c:386-391). AIFS in us is AIFSN slots plus SIFS.
+*/
+status_t
+rtwx_fw_h2c_set_edca(struct rtwx_softc* sc, uint8_t ac, uint8_t aifsn,
+	uint8_t ecwMin, uint8_t ecwMax, uint16_t txop, bool shortSlot)
+{
+	uint8_t slot = shortSlot ? 9 : 20;
+	uint8_t sifs = sc->sc_chan.band_type == RTW89_BAND_2G ? 10 : 16;
+	uint32_t w[H2C_EDCA_LEN / 4];
+
+	memset(w, 0, sizeof(w));
+	w[0] = htole32(FIELD_PREP(GENMASK(1, 0), 0)		// SEL
+		| FIELD_PREP(BIT(3), 0)						// BAND
+		| FIELD_PREP(BIT(4), 0)						// WMM
+		| FIELD_PREP(GENMASK(6, 5), ac));			// AC
+	w[1] = htole32(FIELD_PREP(FW_EDCA_PARAM_TXOPLMT_MSK, txop)
+		| FIELD_PREP(FW_EDCA_PARAM_CWMAX_MSK, ecwMax)
+		| FIELD_PREP(FW_EDCA_PARAM_CWMIN_MSK, ecwMin)
+		| FIELD_PREP(FW_EDCA_PARAM_AIFS_MSK, aifsn * slot + sifs));
+	return rtwx_vif_h2c_mac(sc, H2C_CL_MAC_FW_OFLD, H2C_FUNC_USR_EDCA, false,
+		true, w, sizeof(w));
+}
+
+
+/*!	A BSS is joined (mac80211 sets the BSSID before authentication): the
+	BSSID into the BSSID CAM and the address CAM's TMA (rtw89_ops_
+	link_info_changed() with BSS_CHANGED_BSSID, mac80211.c:768-773). The
+	AX address CAM H2C has no update mode.
+*/
+status_t
+rtwx_vif_set_bssid(struct rtwx_softc* sc, const uint8_t* bssid)
+{
+	memcpy(sc->sc_vif.bssid, bssid, sizeof(sc->sc_vif.bssid));
+	return rtwx_fw_h2c_cam(sc);
+}
+
+
+/*!	The station associated: rtw89_core_sta_link_assoc() (core.c:5866-5967)
+	for the AP, without beamforming, UL OFDMA, beacon tracking, the
+	general packets (for power save) and the beacon filter, then
+	__rtw89_ops_bss_link_assoc()'s port update with the BSS's beacon
+	interval and DTIM period (mac80211.c:675-686).
+*/
+status_t
+rtwx_vif_assoc(struct rtwx_softc* sc, uint16_t aid, uint16_t beaconInterval,
+	uint8_t dtim)
+{
+	struct rtwx_vif* vif = &sc->sc_vif;
+
+	rtwx_vif_type_mapping(sc, true);
+	vif->aid = aid;
+	vif->beacon_int = beaconInterval;
+	vif->dtim = dtim;
+
+	status_t status = rtwx_fw_h2c_assoc_cmac_tbl(sc);
+	if (status == B_OK)
+		status = rtwx_fw_h2c_join_info(sc, false);
+	if (status == B_OK)
+		status = rtwx_fw_h2c_cam(sc);
+	if (status == B_OK)
+		rtwx_port_update(sc);
+	return sc->sc_gone ? B_DEV_NOT_READY : status;
+}
+
+
+/*!	The station left the BSS: rtw89_core_sta_link_disassoc() and
+	rtw89_core_sta_link_disconnect() (core.c:5787-5840): net type back to
+	NO_LINK, the CMAC table, the join info "disconnected" and the address
+	CAM without AID. The port keeps its settings until the next
+	association, as in rtw89.
+*/
+status_t
+rtwx_vif_disconnect(struct rtwx_softc* sc)
+{
+	rtwx_vif_type_mapping(sc, false);
+	sc->sc_vif.aid = 0;
+
+	status_t status = rtwx_fw_h2c_assoc_cmac_tbl(sc);
+	if (status == B_OK)
+		status = rtwx_fw_h2c_join_info(sc, true);
+	if (status == B_OK)
+		status = rtwx_fw_h2c_cam(sc);
 	return sc->sc_gone ? B_DEV_NOT_READY : status;
 }
