@@ -21,35 +21,6 @@ namespace BPrivate {
 
 namespace Network {
 
-class GeolocationListener: public BUrlProtocolListener
-{
-	public:
-		GeolocationListener()
-		{
-			pthread_cond_init(&fCompletion, NULL);
-			pthread_mutex_init(&fLock, NULL);
-		}
-
-		virtual	~GeolocationListener() {
-			pthread_cond_destroy(&fCompletion);
-			pthread_mutex_destroy(&fLock);
-		}
-
-		void ConnectionOpened(BUrlRequest* caller)
-		{
-			pthread_mutex_lock(&fLock);
-		}
-
-		void RequestCompleted(BUrlRequest* caller, bool success) {
-			pthread_cond_signal(&fCompletion);
-			pthread_mutex_unlock(&fLock);
-		}
-
-		pthread_cond_t fCompletion;
-		pthread_mutex_t fLock;
-};
-
-
 BGeolocation::BGeolocation()
 	: fGeolocationService(kDefaultGeolocationService, true),
 	fGeocodingService(kDefaultGeocodingService, true)
@@ -111,12 +82,11 @@ BGeolocation::LocateSelf(float& latitude, float& longitude)
 	if (count < 2)
 		return B_DEVICE_NOT_FOUND;
 
-	GeolocationListener listener;
 	BMallocIO resultBuffer;
 
 	// Send Request (POST JSON message)
 	BUrlRequest* request = BUrlProtocolRoster::MakeRequest(fGeolocationService,
-		&resultBuffer, &listener);
+		&resultBuffer);
 	if (request == NULL)
 		return B_BAD_DATA;
 
@@ -139,16 +109,15 @@ BGeolocation::LocateSelf(float& latitude, float& longitude)
 	BMemoryIO* io = new BMemoryIO(query.String(), query.Length());
 	http->AdoptInputData(io, query.Length());
 
-	status_t result = http->Run();
-	if (result < 0) {
+	thread_id thread = http->Run();
+	if (thread < 0) {
 		delete http;
-		return result;
+		return thread;
 	}
 
-	pthread_mutex_lock(&listener.fLock);
-	while (http->IsRunning())
-		pthread_cond_wait(&listener.fCompletion, &listener.fLock);
-	pthread_mutex_unlock(&listener.fLock);
+	// Deleting a request does not wait for its thread: wait for it here.
+	status_t result;
+	wait_for_thread(thread, &result);
 
 	// Parse reply
 	const BHttpResult& reply = (const BHttpResult&)http->Result();
@@ -158,7 +127,10 @@ BGeolocation::LocateSelf(float& latitude, float& longitude)
 	}
 
 	BMessage data;
-	result = BJson::Parse((char*)resultBuffer.Buffer(), data);
+	// The buffer is not NUL-terminated.
+	BString json((const char*)resultBuffer.Buffer(),
+		(int32)resultBuffer.BufferLength());
+	result = BJson::Parse(json, data);
 	delete http;
 	if (result != B_OK) {
 		return result;
@@ -196,10 +168,9 @@ BGeolocation::Country(const float latitude, const float longitude,
 	url.SetPath("/countryCode");
 	url.SetRequest(requestString);
 
-	GeolocationListener listener;
 	BMallocIO resultBuffer;
 	BUrlRequest* request = BUrlProtocolRoster::MakeRequest(url,
-		&resultBuffer, &listener);
+		&resultBuffer);
 	if (request == NULL)
 		return B_BAD_DATA;
 
@@ -209,17 +180,14 @@ BGeolocation::Country(const float latitude, const float longitude,
 		return B_BAD_DATA;
 	}
 
-	status_t result = http->Run();
-	if (result < 0) {
+	thread_id thread = http->Run();
+	if (thread < 0) {
 		delete http;
-		return result;
+		return thread;
 	}
 
-	pthread_mutex_lock(&listener.fLock);
-	while (http->IsRunning()) {
-		pthread_cond_wait(&listener.fCompletion, &listener.fLock);
-	}
-	pthread_mutex_unlock(&listener.fLock);
+	status_t result;
+	wait_for_thread(thread, &result);
 
 	// Parse reply
 	const BHttpResult& reply = (const BHttpResult&)http->Result();
@@ -228,10 +196,9 @@ BGeolocation::Country(const float latitude, const float longitude,
 		return B_ERROR;
 	}
 
-	off_t length = 0;
-	resultBuffer.GetSize(&length);
-	length -= 2; // Remove \r\n from response
-	BString countryCode((char*)resultBuffer.Buffer(), (int32)length);
+	BString countryCode((const char*)resultBuffer.Buffer(),
+		(int32)resultBuffer.BufferLength());
+	countryCode.RemoveAll("\r").RemoveAll("\n");
 	return country.SetTo(countryCode);
 }
 
