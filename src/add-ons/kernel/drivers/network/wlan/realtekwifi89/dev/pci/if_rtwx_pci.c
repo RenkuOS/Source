@@ -547,6 +547,89 @@ rtwx_pci_mac_pre_init(struct rtwx_softc* sc)
 }
 
 
+/* rtw89_pci_ltr_is_err_reg_val() (pci.h:1731-1734) */
+static bool
+rtwx_pci_ltr_is_err_reg_val(uint32_t value)
+{
+	return value == 0xffffffff || value == RTW89_R32_EA;
+}
+
+
+/*!	rtw89_pci_ltr_set(rtwdev, true) (pci.c:3153-3185), the ltr_set of the
+	8852BE (rtw8852be.c:61): programs the LTR latencies when the host
+	enabled LTR in the device control 2 register
+	(rtw89_pci_dev_ltr_enabled(), pci.c:3042-3051).
+*/
+static status_t
+rtwx_pci_ltr_set(struct rtwx_softc* sc)
+{
+	int cap;
+	if (pci_find_cap(sc->sc_dev, PCI_CAP_PCIEXPRESS, &cap) != 0)
+		return B_OK;
+	uint16_t control2 = pci_read_config(sc->sc_dev, cap + PCI_PCIE_DCSR2, 2);
+	if ((control2 & PCI_PCIE_DCSR2_LTREN) == 0) {
+		RTWX_LOG("pci: LTR not enabled by the host, not set");
+		return B_OK;
+	}
+
+	static const uint32_t kRegisters[] = {
+		R_AX_LTR_CTRL_0, R_AX_LTR_CTRL_1, R_AX_LTR_IDLE_LATENCY,
+		R_AX_LTR_ACTIVE_LATENCY
+	};
+	for (size_t i = 0; i < nitems(kRegisters); i++) {
+		uint32_t value = rtwx_read32_data(sc, kRegisters[i]);
+		if (rtwx_pci_ltr_is_err_reg_val(value)) {
+			RTWX_LOG("pci: LTR register 0x%04x reads 0x%08x", kRegisters[i],
+				value);
+			return B_BAD_VALUE;
+		}
+	}
+
+	rtwx_write32_set(sc, R_AX_LTR_CTRL_0,
+		B_AX_LTR_HW_EN | B_AX_LTR_EN | B_AX_LTR_WD_NOEMP_CHK);
+	rtwx_write32_mask(sc, R_AX_LTR_CTRL_0, B_AX_LTR_SPACE_IDX_MASK,
+		PCI_LTR_SPC_500US);
+	rtwx_write32_mask(sc, R_AX_LTR_CTRL_0, B_AX_LTR_IDLE_TIMER_IDX_MASK,
+		PCI_LTR_IDLE_TIMER_3_2MS);
+	rtwx_write32_mask(sc, R_AX_LTR_CTRL_1, B_AX_LTR_RX0_TH_MASK, 0x28);
+	rtwx_write32_mask(sc, R_AX_LTR_CTRL_1, B_AX_LTR_RX1_TH_MASK, 0x28);
+	rtwx_write32(sc, R_AX_LTR_IDLE_LATENCY, 0x90039003);
+	rtwx_write32(sc, R_AX_LTR_ACTIVE_LATENCY, 0x880b880b);
+	return B_OK;
+}
+
+
+/*!	rtw89_pci_ops_mac_post_init_ax() (pci.c:3238-3268) for the 8852B: LTR,
+	8-byte address info, TX DMA of all channels on, and the PCIe IO and
+	WPDMA stops released. The RX rings stay as rtwx_pci_mac_pre_init() set
+	them up.
+*/
+status_t
+rtwx_pci_mac_post_init(struct rtwx_softc* sc)
+{
+	status_t status = rtwx_pci_ltr_set(sc);
+	if (status != B_OK) {
+		RTWX_LOG("pci: pci ltr set fail");
+		return status;
+	}
+
+	rtwx_write32_set(sc, R_AX_TX_ADDRESS_INFO_MODE_SETTING,
+		B_AX_HOST_ADDR_INFO_8B_SEL);
+	rtwx_write32_clr(sc, R_AX_PKTIN_SETTING, B_AX_WD_ADDR_INFO_LENGTH);
+
+	rtwx_pci_ctrl_txdma_ch(sc, true);
+	rtwx_write32_clr(sc, R_AX_PCIE_DMA_STOP1,
+		B_AX_STOP_WPDMA | B_AX_STOP_PCIEIO);
+
+	RTWX_LOG("pci: post init: LTR_CTRL_0 0x%08x LTR_CTRL_1 0x%08x, "
+		"PCIE_INIT_CFG1 0x%08x, DMA_STOP1 0x%08x",
+		rtwx_read32(sc, R_AX_LTR_CTRL_0), rtwx_read32(sc, R_AX_LTR_CTRL_1),
+		rtwx_read32(sc, R_AX_PCIE_INIT_CFG1),
+		rtwx_read32(sc, R_AX_PCIE_DMA_STOP1));
+	return sc->sc_gone ? B_DEV_NOT_READY : B_OK;
+}
+
+
 //	#pragma mark - firmware command channel (pci.c:1332-1680, core.c)
 
 

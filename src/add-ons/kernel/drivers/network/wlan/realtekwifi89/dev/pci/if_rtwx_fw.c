@@ -76,10 +76,16 @@
 #define H2C_HDR_DEL_TYPE			GENMASK(19, 16)
 #define H2C_HDR_H2C_SEQ				GENMASK(31, 24)
 #define H2C_HDR_TOTAL_LEN			GENMASK(13, 0)
+#define H2C_HDR_REC_ACK				BIT(14)
+#define H2C_HDR_DONE_ACK			BIT(15)
 #define FWCMD_TYPE_H2C				0
 #define H2C_CAT_MAC					0x1
 #define H2C_CL_MAC_FWDL				0x3
 #define H2C_FUNC_MAC_FWHDR_DL		0x0
+#define H2C_CL_MAC_FW_OFLD			0x9
+#define H2C_FUNC_OFLD_CFG			0x14
+#define H2C_OFLD_CFG_LEN			8		// fw.c:5351
+#define RTWX_H2C_MAX_LEN			2000	// payload of one H2C slot
 
 /* Firmware elements (fw.h:4380-4445, 4475-4482, 4570-4578) */
 #define RTW89_FW_ELEMENT_ALIGN		16
@@ -142,16 +148,6 @@ rtwx_le32(const uint8_t* data)
 {
 	return data[0] | (data[1] << 8) | (data[2] << 16)
 		| ((uint32_t)data[3] << 24);
-}
-
-
-static void
-rtwx_write8_mask(struct rtwx_softc* sc, uint32_t reg, uint8_t mask,
-	uint8_t data)
-{
-	uint8_t value = rtwx_read8(sc, reg);
-	rtwx_write8(sc, reg, (value & ~mask) | ((data << __builtin_ctz(mask))
-		& mask));
 }
 
 
@@ -462,6 +458,7 @@ rtwx_fw_download_once(struct rtwx_softc* sc,
 	if (status == B_OK) {
 		sc->sc_h2c_counter = 0;
 		sc->sc_c2h_counter = 0;
+		sc->sc_h2c_seq = 0;
 		rtwx_delay(5000);
 		status = rtwx_fw_check_rdy(sc);
 		if (status != B_OK)
@@ -681,4 +678,67 @@ rtwx_mac_setup_phycap(struct rtwx_softc* sc)
 		FIELD_GET(RTW89_C2HREG_PHYCAP_W3_ANT_RX_NUM, c2h[3]),
 		FIELD_GET(RTW89_C2HREG_PHYCAP_W3_BAND_SEL, c2h[3]));
 	return B_OK;
+}
+
+
+//	#pragma mark - H2C packets (fw.c:1664-1687, 5352-5381)
+
+
+/*!	rtw89_h2c_pkt_set_hdr() and rtw89_h2c_tx(): an 8-byte H2C header
+	(delivery type, category, class, function, sequence number, total
+	length, receive and done ack requests) in front of \a payload, sent
+	on the firmware command channel. On the AX generation every fourth
+	H2C asks for a receive ack. Every H2C is logged.
+*/
+status_t
+rtwx_fw_h2c_send(struct rtwx_softc* sc, uint8_t category, uint8_t class_,
+	uint8_t function, bool recAck, bool doneAck, const void* payload,
+	uint32_t length)
+{
+	if (length > RTWX_H2C_MAX_LEN)
+		return B_BAD_VALUE;
+	uint8_t* packet = (uint8_t*)malloc(H2C_HEADER_LEN + length, M_DEVBUF,
+		M_NOWAIT);
+	if (packet == NULL)
+		return B_NO_MEMORY;
+
+	if (sc->sc_h2c_seq % 4 == 0)
+		recAck = true;
+
+	uint32_t* header = (uint32_t*)packet;
+	header[0] = htole32(FIELD_PREP(H2C_HDR_DEL_TYPE, FWCMD_TYPE_H2C)
+		| FIELD_PREP(H2C_HDR_CAT, category)
+		| FIELD_PREP(H2C_HDR_CLASS, class_)
+		| FIELD_PREP(H2C_HDR_FUNC, function)
+		| FIELD_PREP(H2C_HDR_H2C_SEQ, sc->sc_h2c_seq));
+	header[1] = htole32(FIELD_PREP(H2C_HDR_TOTAL_LEN, length + H2C_HEADER_LEN)
+		| (recAck ? H2C_HDR_REC_ACK : 0) | (doneAck ? H2C_HDR_DONE_ACK : 0));
+	memcpy(packet + H2C_HEADER_LEN, payload, length);
+
+	RTWX_LOG("H2C: cat %u class %u func %u len %u seq %u rack %d dack %d",
+		category, class_, function, length + H2C_HEADER_LEN, sc->sc_h2c_seq,
+		recAck, doneAck);
+	sc->sc_h2c_seq++;
+
+	status_t status = rtwx_pci_fwcmd_tx(sc, packet, length + H2C_HEADER_LEN,
+		false);
+	free(packet, M_DEVBUF, H2C_HEADER_LEN + length);
+	if (status != B_OK)
+		RTWX_LOG("fw: failed to send h2c");
+	return status;
+}
+
+
+/*!	rtw89_fw_h2c_set_ofld_cfg() (fw.c:5352-5381), the last H2C of
+	rtw89_mac_init() (mac.c:4394). rtw89_fw_send_all_early_h2c() before it
+	sends what debugfs queued, nothing here.
+*/
+status_t
+rtwx_fw_h2c_set_ofld_cfg(struct rtwx_softc* sc)
+{
+	static const uint8_t kConfig[H2C_OFLD_CFG_LEN]
+		= { 0x09, 0x00, 0x00, 0x00, 0x5e, 0x00, 0x00, 0x00 };
+
+	return rtwx_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_FW_OFLD,
+		H2C_FUNC_OFLD_CFG, false, true, kConfig, sizeof(kConfig));
 }

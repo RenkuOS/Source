@@ -1,13 +1,14 @@
 /*
  * Copyright(c) 2019-2022  Realtek Corporation
+ * Copyright(c) 2024  Realtek Corporation
  * SPDX-License-Identifier: BSD-3-Clause
  *
- * Register access helpers, XTAL SI access, chip version and the MAC power
- * switch of the RTL8852B, ported from Linux v7.3.9 (commit d88db0afbbce)
- * drivers/net/wireless/realtek/rtw89: core.h, core.c, pci.c, mac.c and
- * rtw8852b.c. Those files are licensed GPL-2.0 OR BSD-3-Clause; they are
- * used here under BSD-3-Clause. The comments give the file and line each
- * function comes from.
+ * Register access helpers, XTAL SI access, chip version, the MAC power
+ * switch and the BB/RF enable of the RTL8852B, ported from Linux v7.3.9
+ * (commit d88db0afbbce) drivers/net/wireless/realtek/rtw89: core.h, core.c,
+ * pci.c, mac.c, rtw8852b.c and rtw8852b_common.c. Those files are licensed
+ * GPL-2.0 OR BSD-3-Clause; they are used here under BSD-3-Clause. The
+ * comments give the file and line each function comes from.
  */
 
 
@@ -112,6 +113,26 @@ void
 rtwx_write8_clr(struct rtwx_softc* sc, uint32_t reg, uint8_t bits)
 {
 	rtwx_write8(sc, reg, rtwx_read8(sc, reg) & ~bits);
+}
+
+
+/* rtw89_write16_mask() (core.h:8238-8249) */
+void
+rtwx_write16_mask(struct rtwx_softc* sc, uint32_t reg, uint16_t mask,
+	uint16_t data)
+{
+	uint16_t value = rtwx_read16(sc, reg);
+	rtwx_write16(sc, reg, (value & ~mask) | FIELD_PREP(mask, data));
+}
+
+
+/* rtw89_write8_mask() (core.h:8252-8263) */
+void
+rtwx_write8_mask(struct rtwx_softc* sc, uint32_t reg, uint8_t mask,
+	uint8_t data)
+{
+	uint8_t value = rtwx_read8(sc, reg);
+	rtwx_write8(sc, reg, (value & ~mask) | FIELD_PREP(mask, data));
 }
 
 
@@ -473,6 +494,47 @@ rtwx_mac_pwr_on(struct rtwx_softc* sc)
 		status = rtwx_power_switch(sc, true);
 	}
 	return status;
+}
+
+
+/*!	__rtw8852bx_mac_enable_bb_rf() (rtw8852b_common.c:1998-2031), the
+	enable_bb_rf chip op of the 8852B (rtw8852b.c:847): BB out of reset,
+	the AFE digital part toggled on, both RF paths enabled over XTAL SI.
+*/
+status_t
+rtwx_8852b_mac_enable_bb_rf(struct rtwx_softc* sc)
+{
+	rtwx_write8_set(sc, R_AX_SYS_FUNC_EN,
+		B_AX_FEN_BBRSTB | B_AX_FEN_BB_GLB_RSTN);
+	rtwx_write32_mask(sc, R_AX_SPS_DIG_ON_CTRL0, B_AX_REG_ZCDC_H_MASK, 0x1);
+	rtwx_write32_set(sc, R_AX_WLRF_CTRL, B_AX_AFC_AFEDIG);
+	rtwx_write32_clr(sc, R_AX_WLRF_CTRL, B_AX_AFC_AFEDIG);
+	rtwx_write32_set(sc, R_AX_WLRF_CTRL, B_AX_AFC_AFEDIG);
+
+	CHECK(rtwx_write_xtal_si(sc, XTAL_SI_WL_RFC_S0, 0xC7, FULL_BIT_MASK));
+	CHECK(rtwx_write_xtal_si(sc, XTAL_SI_WL_RFC_S1, 0xC7, FULL_BIT_MASK));
+
+	rtwx_write8(sc, R_AX_PHYREG_SET, PHYREG_SET_XYN_CYCLE);
+	return sc->sc_gone ? B_DEV_NOT_READY : B_OK;
+}
+
+
+/* __rtw8852bx_mac_disable_bb_rf() (rtw8852b_common.c:2033-2059) */
+status_t
+rtwx_8852b_mac_disable_bb_rf(struct rtwx_softc* sc)
+{
+	rtwx_write32_clr(sc, R_AX_WLRF_CTRL, B_AX_AFC_AFEDIG);
+	rtwx_write8_clr(sc, R_AX_SYS_FUNC_EN,
+		B_AX_FEN_BBRSTB | B_AX_FEN_BB_GLB_RSTN);
+
+	uint8_t value;
+	CHECK(rtwx_read_xtal_si(sc, XTAL_SI_WL_RFC_S0, &value));
+	CHECK(rtwx_write_xtal_si(sc, XTAL_SI_WL_RFC_S0, value & ~XTAL_SI_RF00S_EN,
+		FULL_BIT_MASK));
+	CHECK(rtwx_read_xtal_si(sc, XTAL_SI_WL_RFC_S1, &value));
+	CHECK(rtwx_write_xtal_si(sc, XTAL_SI_WL_RFC_S1, value & ~XTAL_SI_RF10S_EN,
+		FULL_BIT_MASK));
+	return B_OK;
 }
 
 

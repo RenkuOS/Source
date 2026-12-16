@@ -43,6 +43,8 @@
 #define RTWX_H2C_SLOT_SIZE			2080	// descriptor + 8 + 2020, rounded up
 #define RTWX_DMA_DESC_SIZE			8		// struct rtw89_pci_{tx,rx}_bd_32
 
+#define RTWX_ONES_REGS_MAX			16
+
 struct rtwx_dma_mem {
 	bus_dmamap_t		map;
 	bus_dma_segment_t	segment;
@@ -95,23 +97,30 @@ struct rtwx_softc {
 	uint32_t			sc_h2c_count;
 	uint8_t				sc_h2c_counter;	// H2C register counter (fw.c:9229)
 	uint8_t				sc_c2h_counter;
+	uint8_t				sc_h2c_seq;		// H2C packet sequence (fw.c:1686)
+
+	// registers seen reading all ones on a present device (logged once)
+	uint32_t			sc_ones_regs[RTWX_ONES_REGS_MAX];
+	uint32_t			sc_ones_count;
 };
 
 
 //	#pragma mark - register access
 
 
-/*!	Notes a 32-bit read of all ones: the device has dropped off the bus.
-	The sequences check sc_gone after every step and stop.
+/* if_rtwx.c */
+bool		rtwx_confirm_gone(struct rtwx_softc* sc, uint32_t reg);
+
+
+/*!	A 32-bit read of all ones means the device may have dropped off the
+	bus; rtwx_confirm_gone() decides, as some registers legitimately read
+	all ones. The sequences check sc_gone after every step and stop.
 */
 static inline uint32_t
 rtwx_check_gone(struct rtwx_softc* sc, uint32_t reg, uint32_t value)
 {
-	if (value == 0xffffffff && !sc->sc_gone) {
-		RTWX_LOG("register 0x%04x reads 0xffffffff: the device is gone",
-			reg);
+	if (value == 0xffffffff && !sc->sc_gone && rtwx_confirm_gone(sc, reg))
 		sc->sc_gone = true;
-	}
 	return value;
 }
 
@@ -212,6 +221,10 @@ void		rtwx_write16_clr(struct rtwx_softc* sc, uint32_t reg,
 				uint16_t bits);
 void		rtwx_write8_set(struct rtwx_softc* sc, uint32_t reg, uint8_t bits);
 void		rtwx_write8_clr(struct rtwx_softc* sc, uint32_t reg, uint8_t bits);
+void		rtwx_write16_mask(struct rtwx_softc* sc, uint32_t reg,
+				uint16_t mask, uint16_t data);
+void		rtwx_write8_mask(struct rtwx_softc* sc, uint32_t reg,
+				uint8_t mask, uint8_t data);
 status_t	rtwx_poll32(struct rtwx_softc* sc, uint32_t reg, uint32_t mask,
 				bool set, bigtime_t interval, bigtime_t timeout,
 				uint32_t* _value);
@@ -222,6 +235,8 @@ status_t	rtwx_read_xtal_si(struct rtwx_softc* sc, uint8_t offset,
 status_t	rtwx_read_chip_ver(struct rtwx_softc* sc);
 status_t	rtwx_mac_pwr_on(struct rtwx_softc* sc);
 status_t	rtwx_mac_pwr_off(struct rtwx_softc* sc);
+status_t	rtwx_8852b_mac_enable_bb_rf(struct rtwx_softc* sc);
+status_t	rtwx_8852b_mac_disable_bb_rf(struct rtwx_softc* sc);
 
 /* if_rtwx_dma.c */
 status_t	rtwx_dma_init(struct rtwx_softc* sc);
@@ -242,10 +257,20 @@ status_t	rtwx_pci_fwcmd_tx(struct rtwx_softc* sc, const void* data,
 status_t	rtwx_pci_wait_fwcmd_idle(struct rtwx_softc* sc);
 void		rtwx_pci_rx_peek(struct rtwx_softc* sc);
 void		rtwx_pci_power_wake(struct rtwx_softc* sc, bool up);
+status_t	rtwx_pci_mac_post_init(struct rtwx_softc* sc);
 status_t	rtwx_pci_deinit(struct rtwx_softc* sc);
 
 /* if_rtwx_mac.c */
 status_t	rtwx_mac_dmac_pre_init(struct rtwx_softc* sc);
+status_t	rtwx_mac_sys_init(struct rtwx_softc* sc);
+status_t	rtwx_mac_dle_init_scc(struct rtwx_softc* sc);
+status_t	rtwx_mac_hfc_init_scc(struct rtwx_softc* sc);
+status_t	rtwx_mac_dmac_init(struct rtwx_softc* sc);
+status_t	rtwx_mac_cmac_init(struct rtwx_softc* sc);
+status_t	rtwx_mac_enable_imr(struct rtwx_softc* sc);
+status_t	rtwx_mac_set_host_rpr(struct rtwx_softc* sc);
+status_t	rtwx_mac_cfg_ppdu_status(struct rtwx_softc* sc);
+void		rtwx_mac_update_rts_threshold(struct rtwx_softc* sc);
 void		rtwx_mac_disable_cpu(struct rtwx_softc* sc);
 status_t	rtwx_mac_enable_cpu(struct rtwx_softc* sc, uint8_t bootReason,
 				bool download);
@@ -276,6 +301,10 @@ status_t	rtwx_fw_download(struct rtwx_softc* sc,
 void		rtwx_fw_recognize_elements(struct rtwx_softc* sc,
 				const uint8_t* data, size_t size);
 status_t	rtwx_mac_setup_phycap(struct rtwx_softc* sc);
+status_t	rtwx_fw_h2c_send(struct rtwx_softc* sc, uint8_t category,
+				uint8_t class_, uint8_t function, bool recAck, bool doneAck,
+				const void* payload, uint32_t length);
+status_t	rtwx_fw_h2c_set_ofld_cfg(struct rtwx_softc* sc);
 
 /* if_rtwx_efuse.c */
 status_t	rtwx_efuse_read_fw_secure(struct rtwx_softc* sc);
