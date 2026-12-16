@@ -33,6 +33,26 @@ using namespace BPrivate::Network;
 const char* kArchivedCookieMessageName = "be:cookie";
 
 
+// Deletes the cookie lists and the map. The cookies must be deleted first.
+static void
+delete_cookie_lists(BNetworkCookieHashMap* map)
+{
+	if (map == NULL)
+		return;
+
+	map->Lock();
+
+	BNetworkCookieHashMap::Iterator it = map->GetIterator();
+	while (it.HasNext()) {
+		BNetworkCookieList* list = it.Next().value;
+		list->LockForWriting();
+		delete list;
+	}
+
+	delete map;
+}
+
+
 BNetworkCookieJar::BNetworkCookieJar()
 	:
 	fCookieHashMap(new(std::nothrow) PrivateHashMap())
@@ -83,16 +103,7 @@ BNetworkCookieJar::~BNetworkCookieJar()
 	for (Iterator it = GetIterator(); it.Next() != NULL;)
 		delete it.Remove();
 
-	fCookieHashMap->Lock();
-
-	PrivateHashMap::Iterator it = fCookieHashMap->GetIterator();
-	while (it.HasNext()) {
-		BNetworkCookieList* list = it.Next().value;
-		list->LockForWriting();
-		delete list;
-	}
-
-	delete fCookieHashMap;
+	delete_cookie_lists(fCookieHashMap);
 }
 
 
@@ -229,7 +240,11 @@ BNetworkCookieJar::AddCookie(BNetworkCookie* cookie)
 		const BNetworkCookie* c = list->ItemAt(i);
 
 		if (c->Name() == cookie->Name() && c->Path() == cookie->Path()) {
-			list->RemoveItemAt(i);
+			// An iterator keeps a read lock on the list of the cookie it
+			// returned last, so under our write lock the old cookie is not in
+			// use by one. Callers must not keep a cookie from an iterator
+			// once they move it on or destroy it.
+			delete list->RemoveItemAt(i);
 			break;
 		}
 	}
@@ -491,7 +506,7 @@ BNetworkCookieJar::operator=(const BNetworkCookieJar& other)
 
 	fFlattened = other.fFlattened;
 
-	delete fCookieHashMap;
+	delete_cookie_lists(fCookieHashMap);
 	fCookieHashMap = new(std::nothrow) PrivateHashMap();
 
 	for (Iterator it = other.GetIterator(); it.HasNext();) {
@@ -645,13 +660,20 @@ BNetworkCookieJar::Iterator::NextDomain()
 
 	const BNetworkCookie* result = fElement;
 
+	// Remove() cannot take back a cookie returned here: it would remove
+	// the one before fIndex.
+	fLastElement = NULL;
+
 	if (!fIterator->fCookieMapIterator.HasNext()) {
 		fElement = NULL;
 		return result;
 	}
 
-	if (fList != NULL)
-		fList->Unlock();
+	// Keep the read lock on the list of the returned cookie, as _FindNext()
+	// does, so that it is not deleted while the caller uses it.
+	if (fLastList != NULL)
+		fLastList->Unlock();
+	fLastList = fList;
 
 	if (fCookieJar->fCookieHashMap->Lock()) {
 		fList = fIterator->fCookieMapIterator.Next().value;
