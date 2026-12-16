@@ -2666,8 +2666,18 @@ wait_for_child(pid_t child, uint32 flags, siginfo_t& _info,
 
 	pid_t originalChild = child;
 
+	// If SA_NOCLDWAIT is set or SIGCHLD is ignored, children leave no wait
+	// status: we shall wait until all of them are dead and fail with ECHILD.
+	// Death entries the team has already got are passed over as well.
 	bool ignoreFoundEntries = false;
-	bool ignoreFoundEntriesChecked = false;
+	{
+		InterruptsSpinLocker signalLocker(team->signal_lock);
+		struct sigaction& handler = team->SignalActionFor(SIGCHLD);
+		if ((handler.sa_flags & SA_NOCLDWAIT) != 0
+			|| handler.sa_handler == SIG_IGN) {
+			ignoreFoundEntries = true;
+		}
+	}
 
 	while (true) {
 		// lock the team
@@ -2754,23 +2764,6 @@ wait_for_child(pid_t child, uint32 flags, siginfo_t& _info,
 		if (status == B_INTERRUPTED) {
 			T(WaitForChildDone(status));
 			return status;
-		}
-
-		// If SA_NOCLDWAIT is set or SIGCHLD is ignored, we shall wait until
-		// all our children are dead and fail with ECHILD. We check the
-		// condition at this point.
-		if (!ignoreFoundEntriesChecked) {
-			InterruptsSpinLocker signalLocker(team->signal_lock);
-
-			struct sigaction& handler = team->SignalActionFor(SIGCHLD);
-			if ((handler.sa_flags & SA_NOCLDWAIT) != 0
-				|| handler.sa_handler == SIG_IGN) {
-				ignoreFoundEntries = true;
-			}
-
-			signalLocker.Unlock();
-
-			ignoreFoundEntriesChecked = true;
 		}
 	}
 

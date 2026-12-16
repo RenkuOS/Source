@@ -35,6 +35,7 @@ Depends oom_killer_test : oom_killer_test_deskbar ;
 
 SimpleTest fork_thread_exit_test : fork_thread_exit_test.cpp ;
 SimpleTest wait_for_thread_exit_test : wait_for_thread_exit_test.cpp ;
+SimpleTest wait_sigchld_ignored_test : wait_sigchld_ignored_test.cpp ;
 
 SimpleTest signal_fpu_test : signal_fpu_test.cpp ;
 SimpleTest signal_suspend_resume_test : signal_suspend_resume_test.cpp ;
