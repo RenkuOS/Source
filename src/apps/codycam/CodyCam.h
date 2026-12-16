@@ -64,6 +64,7 @@ enum {
 	msg_resolution	= 'reso',
 	msg_photo_size	= 'psiz',
 	msg_web_status	= 'webu',
+	msg_web_secure	= 'webh',
 	msg_media_prefs	= 'mprf'
 };
 
@@ -247,6 +248,8 @@ private:
 			BString					fLocalDirectoryDefault;
 			bool					fDirectoryIsLocal;
 			bool					fDirectoryIsPort;
+			BCheckBox*				fWebSecure;
+			BooleanValueSetting*	fWebSecureSetting;
 			BooleanValueSetting*	fPassiveFtpSetting;
 			ScalarValueSetting*		fWebPortSetting;
 			StringValueSetting*		fFilenameSetting;
