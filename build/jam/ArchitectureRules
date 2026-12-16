@@ -36,7 +36,9 @@ rule ArchitectureSetup architecture
 	local cpu = $(HAIKU_CPU_$(architecture)) ;
 	local archFlags ;
 	switch $(cpu) {
-		case ppc : archFlags += -mcpu=440fp ;
+		case ppc :
+			HAIKU_PPC_CPU ?= 440fp ;
+			archFlags += -mcpu=$(HAIKU_PPC_CPU) ;
 		case arm : archFlags += -march=armv7-a -mfloat-abi=hard ;
 		case arm64 : archFlags += -march=armv8-a+crc ;
 		case x86 : archFlags += -march=pentium ;
@@ -417,7 +419,9 @@ rule KernelArchitectureSetup architecture
 			# relocate the kernel, since the virtual address space layout at
 			# boot time is not fixed.
 			HAIKU_KERNEL_PIC_CCFLAGS = -fPIE ;
-			HAIKU_KERNEL_PIC_LINKFLAGS = -shared -fPIE ;
+			# Keep text and data in separate load segments on 4 KiB pages.
+			HAIKU_KERNEL_PIC_LINKFLAGS = -shared -Bsymbolic -z max-page-size=0x1000 ;
+			HAIKU_KERNEL_ADDON_LINKFLAGS += -z max-page-size=0x1000 ;
 
 		case riscv64 :
 			# Kernel lives within any single 2 GiB address space.
