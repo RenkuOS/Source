@@ -1136,8 +1136,85 @@ rtwx_intr(void* arg)
 }
 
 
+/*!	Whether the 802.11 data frame \a wh of \a length bytes carries an
+	unprotected EAPOL frame (LLC/SNAP with ether type 0x888e).
+*/
+static bool
+rtwx_is_eapol(const struct ieee80211_frame* wh, int length)
+{
+	static const uint8_t kSnapEapol[8]
+		= { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e };
+
+	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_DATA
+		|| (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) != 0)
+		return false;
+	int header = ieee80211_get_hdrlen(wh);
+	return length >= header + (int)sizeof(kSnapEapol)
+		&& memcmp((const uint8_t*)wh + header, kSnapEapol,
+			sizeof(kSnapEapol)) == 0;
+}
+
+
+/*!	Logs the handshake as it goes: EAPOL frames in clear (a few per
+	association) and the port becoming valid, which net80211 does once
+	the pairwise and group keys are installed.
+*/
+static void
+rtwx_log_handshake(struct rtwx_softc* sc, bool received)
+{
+	if (sc->sc_eapol_logged >= RTWX_EAPOL_LOGGED)
+		return;
+	sc->sc_eapol_logged++;
+	RTWX_NOTE("eapol: %s key frame", received ? "received" : "sent");
+}
+
+
+static void
+rtwx_check_port(struct rtwx_softc* sc)
+{
+	struct ieee80211com* ic = &sc->sc_ic;
+
+	if (!sc->sc_associated || sc->sc_port_valid
+		|| (ic->ic_flags & IEEE80211_F_RSNON) == 0
+		|| !ic->ic_bss->ni_port_valid)
+		return;
+	sc->sc_port_valid = true;
+	RTWX_NOTE("rsn: handshake done, port valid (pairwise %s, software "
+		"crypto)", ic->ic_bss->ni_rsncipher == IEEE80211_CIPHER_CCMP
+			? "CCMP" : "TKIP");
+}
+
+
+/*!	ic_set_key and ic_delete_key: no key goes to the hardware; net80211's
+	software crypto handles them (ieee80211_set_key(), as mwx_set_key()
+	also calls it). Logged as handshake progress.
+*/
+static int
+rtwx_set_key(struct ieee80211com* ic, struct ieee80211_node* ni,
+	struct ieee80211_key* k)
+{
+	struct rtwx_softc* sc = ic->ic_softc;
+	int error = ieee80211_set_key(ic, ni, k);
+
+	RTWX_NOTE("key: %s key %u, cipher 0x%x, installed for software crypto%s",
+		(k->k_flags & IEEE80211_KEY_GROUP) != 0 ? "group" : "pairwise",
+		k->k_id, k->k_cipher, error == 0 ? "" : " (failed)");
+	rtwx_check_port(sc);
+	return error;
+}
+
+
+static void
+rtwx_delete_key(struct ieee80211com* ic, struct ieee80211_node* ni,
+	struct ieee80211_key* k)
+{
+	ieee80211_delete_key(ic, ni, k);
+}
+
+
 /*!	Hands a received 802.11 frame (without FCS) to net80211, with the
 	signal in dBm (ic_max_rssi is 0) and the channel the radio was on.
+	Protected frames are decrypted by net80211 (no IEEE80211_RXI_HWDEC).
 */
 void
 rtwx_rx_deliver(struct rtwx_softc* sc, struct mbuf* m, int rssi,
@@ -1167,9 +1244,13 @@ rtwx_rx_deliver(struct rtwx_softc* sc, struct mbuf* m, int rssi,
 	rxi.rxi_rssi = rssi;
 	rxi.rxi_chan = channel;
 
+	if (rtwx_is_eapol(wh, m->m_len))
+		rtwx_log_handshake(sc, true);
+
 	struct ieee80211_node* ni = ieee80211_find_rxnode(ic, wh);
 	ieee80211_input(ifp, m, ni, &rxi);
 	ieee80211_release_node(ic, ni);
+	rtwx_check_port(sc);
 }
 
 
@@ -1371,6 +1452,8 @@ rtwx_start(struct ifnet* ifp)
 			}
 		}
 
+		if (eapol)
+			rtwx_log_handshake(sc, false);
 		int error = rtwx_tx_frame(sc, m, eapol);
 		ieee80211_release_node(ic, ni);
 		if (error != 0) {
@@ -1799,6 +1882,8 @@ rtwx_run(struct rtwx_softc* sc, struct ieee80211_node* ni)
 	status_t status = rtwx_vif_assoc(sc, IEEE80211_AID(ni->ni_associd),
 		ni->ni_intval, ni->ni_dtimperiod);
 	sc->sc_associated = true;
+	sc->sc_port_valid = false;
+	sc->sc_eapol_logged = 0;
 
 	ra.ht = (ni->ni_flags & IEEE80211_NODE_HT) != 0;
 	ra.rx_nss = 1;
@@ -2091,6 +2176,8 @@ rtwx_attach(device_t dev)
 	ic->ic_newstate = rtwx_newstate;
 	ic->ic_bgscan_start = NULL;
 	ic->ic_updateedca = rtwx_updateedca;
+	ic->ic_set_key = rtwx_set_key;
+	ic->ic_delete_key = rtwx_delete_key;
 	task_set(&sc->sc_newstate_task, rtwx_newstate_task, sc);
 	timeout_set(&sc->sc_scan_to, rtwx_scan_timeout, sc);
 

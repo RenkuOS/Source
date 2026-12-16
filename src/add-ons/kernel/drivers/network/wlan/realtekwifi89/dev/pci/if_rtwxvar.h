@@ -130,6 +130,7 @@ struct rtwx_rx_pending {
 
 #define RTWX_RX_PENDING_MAX			16
 #define RTWX_RSSI_UNKNOWN			(-100)	// dBm, a frame without a signal
+#define RTWX_EAPOL_LOGGED			8		// EAPOL frames logged per association
 
 /*!	Counters since attach; the stop line and the scan summaries log them. */
 struct rtwx_stats {
@@ -243,6 +244,10 @@ struct rtwx_softc {
 	// stage 4b, join
 	bool				sc_joined;		// the BSSID is in the CAM
 	bool				sc_associated;
+
+	// stage 4c, WPA2
+	bool				sc_port_valid;	// logged once per association
+	uint32_t			sc_eapol_logged;
 	bigtime_t			sc_scan_start;
 	uint32_t			sc_scan_passes;
 	uint32_t			sc_scan_hops;	// channels visited in this pass
