@@ -927,7 +927,10 @@ btrfs_read_attr_dir(fs_volume* _volume, fs_vnode* _node,
 	TRACE("%s()\n", __FUNCTION__);
 	AttributeIterator* iterator = (AttributeIterator*)_cookie;
 
-	size_t length = bufferSize;
+	if (bufferSize <= offsetof(struct dirent, d_name))
+		return B_BUFFER_OVERFLOW;
+
+	size_t length = bufferSize - offsetof(struct dirent, d_name);
 	status_t status = iterator->GetNext(dirent->d_name, &length);
 	if (status == B_ENTRY_NOT_FOUND) {
 		*_num = 0;
@@ -938,7 +941,11 @@ btrfs_read_attr_dir(fs_volume* _volume, fs_vnode* _node,
 		return status;
 
 	Volume* volume = (Volume*)_volume->private_volume;
+	Inode* inode = (Inode*)_node->private_node;
 	dirent->d_dev = volume->ID();
+	dirent->d_ino = inode->ID();
+	dirent->d_pdev = volume->ID();
+	dirent->d_pino = inode->ID();
 	dirent->d_reclen = offsetof(struct dirent, d_name) + length + 1;
 	*_num = 1;
 
