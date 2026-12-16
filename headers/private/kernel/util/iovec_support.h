@@ -62,6 +62,12 @@ get_iovecs_from_user(const iovec* userVecs, size_t vecCount, iovec* vecs,
 	for (size_t i = 0; i < vecCount; i++) {
 		if (permitNull && vecs[i].iov_base == NULL)
 			continue;
+		if (vecs[i].iov_len == 0) {
+			// Nothing is read from or written to an empty vector, so its
+			// base does not matter (POSIX, and Linux and the BSDs accept
+			// any base, NULL included).
+			continue;
+		}
 		if (!is_user_address_range(vecs[i].iov_base, vecs[i].iov_len)) {
 			return B_BAD_ADDRESS;
 		}
