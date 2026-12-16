@@ -14,7 +14,6 @@
 #include "ConfigView.h"
 #include "qoi.h"
 
-#include <Bitmap.h>
 #include <Catalog.h>
 #include <DataIO.h>
 #include <string.h>
@@ -26,9 +25,13 @@
 #define B_TRANSLATION_CONTEXT "QOITranslator"
 
 
-// qoi.h accepts up to 400 million pixels; decoding needs the pixels twice
-// (qoi_decode()'s buffer and the bitmap), so stay well below that
+// qoi.h accepts up to 400 million pixels; stay well below that
 static const uint64 kMaxPixels = 64 * 1024 * 1024;
+// TranslatorBitmap bounds are floats, exact only up to 2^24
+static const uint32 kMaxSide = 65536;
+// the largest file the encoder writes: header, 5 bytes per pixel (QOI_OP_RGBA)
+// and the end marker
+static const off_t kMaxFileSize = QOI_HEADER_SIZE + kMaxPixels * 5 + 8;
 
 
 static const translation_format sInputFormats[] = {
@@ -103,14 +106,15 @@ QOITranslator::DerivedIdentify(BPositionIO* source,
 
 
 static status_t
-write_bitmap(BBitmap* bitmap, BPositionIO* target)
+write_bitmap(uint8* bits, uint32 width, uint32 height, BPositionIO* target)
 {
 	TranslatorBitmap header;
 	header.magic = B_TRANSLATOR_BITMAP;
-	header.bounds = bitmap->Bounds();
-	header.rowBytes = bitmap->BytesPerRow();
+	header.bounds.Set(0, 0, width - 1, height - 1);
+	header.rowBytes = width * 4;
 	header.colors = B_RGBA32;
-	header.dataSize = bitmap->BitsLength();
+	header.dataSize = header.rowBytes * height;
+	size_t dataSize = header.dataSize;
 
 	swap_data(B_UINT32_TYPE, &header.magic, sizeof(uint32),
 		B_SWAP_HOST_TO_BENDIAN);
@@ -125,10 +129,8 @@ write_bitmap(BBitmap* bitmap, BPositionIO* target)
 
 	if (target->Write(&header, sizeof(header)) != (ssize_t)sizeof(header))
 		return B_ERROR;
-	if (target->Write(bitmap->Bits(), bitmap->BitsLength())
-			!= (ssize_t)bitmap->BitsLength()) {
+	if (target->Write(bits, dataSize) != (ssize_t)dataSize)
 		return B_ERROR;
-	}
 	return B_OK;
 }
 
@@ -143,7 +145,7 @@ QOITranslator::DerivedTranslate(BPositionIO* source,
 
 	if (info->type == QOI_IMAGE_FORMAT && outType == B_TRANSLATOR_BITMAP) {
 		off_t fileSize = source->Seek(0, SEEK_END);
-		if (fileSize < QOI_HEADER_SIZE + 8 || fileSize > 0x10000000LL)
+		if (fileSize < QOI_HEADER_SIZE + 8 || fileSize > kMaxFileSize)
 			return B_ERROR;
 
 		// check the size in the header before anything is allocated
@@ -156,8 +158,10 @@ QOITranslator::DerivedTranslate(BPositionIO* source,
 			| qoiHeader[6] << 8 | qoiHeader[7];
 		uint32 height = (uint32)qoiHeader[8] << 24 | qoiHeader[9] << 16
 			| qoiHeader[10] << 8 | qoiHeader[11];
-		if (width == 0 || height == 0 || (uint64)width * height > kMaxPixels)
+		if (width == 0 || height == 0 || width > kMaxSide || height > kMaxSide
+			|| (uint64)width * height > kMaxPixels) {
 			return B_ERROR;
+		}
 		source->Seek(0, SEEK_SET);
 
 		uint8* buffer = new (std::nothrow) uint8[fileSize];
@@ -185,27 +189,19 @@ QOITranslator::DerivedTranslate(BPositionIO* source,
 			return B_ERROR;
 		}
 
-		BBitmap bitmap(BRect(0, 0, (int32)desc.width - 1,
-			(int32)desc.height - 1), B_RGBA32);
-		if (!bitmap.IsValid()) {
-			free(decoded);
-			return B_ERROR;
-		}
-
+		// RGBA to B_RGBA32 (BGRA in memory), in place
 		uint8* pixels = (uint8*)decoded;
-		for (uint32 y = 0; y < desc.height; y++) {
-			uint8* row = (uint8*)bitmap.Bits() + y * bitmap.BytesPerRow();
-			const uint8* src = pixels + y * desc.width * 4;
-			for (uint32 x = 0; x < desc.width; x++) {
-				row[x * 4 + 0] = src[x * 4 + 2];
-				row[x * 4 + 1] = src[x * 4 + 1];
-				row[x * 4 + 2] = src[x * 4 + 0];
-				row[x * 4 + 3] = src[x * 4 + 3];
-			}
+		size_t pixelCount = (size_t)desc.width * desc.height;
+		for (size_t i = 0; i < pixelCount; i++) {
+			uint8 red = pixels[i * 4];
+			pixels[i * 4] = pixels[i * 4 + 2];
+			pixels[i * 4 + 2] = red;
 		}
-		free(decoded);
 
-		return write_bitmap(&bitmap, target);
+		status_t result = write_bitmap(pixels, desc.width, desc.height,
+			target);
+		free(decoded);
+		return result;
 	}
 
 	if (info->type == B_TRANSLATOR_BITMAP && outType == QOI_IMAGE_FORMAT) {
@@ -227,12 +223,16 @@ QOITranslator::DerivedTranslate(BPositionIO* source,
 			return B_NO_TRANSLATOR;
 		// B_RGB32 has no alpha: its fourth byte is not defined
 		bool hasAlpha = header.colors == B_RGBA32;
-		if ((!hasAlpha && header.colors != B_RGB32) || header.rowBytes == 0)
+		if (!hasAlpha && header.colors != B_RGB32)
+			return B_NO_TRANSLATOR;
+		if (header.rowBytes == 0)
 			return B_ERROR;
 
 		int32 width = header.bounds.IntegerWidth() + 1;
 		int32 height = header.bounds.IntegerHeight() + 1;
-		if (width <= 0 || height <= 0 || (uint64)width * height > kMaxPixels) {
+		if (width <= 0 || height <= 0 || (uint32)width > kMaxSide
+			|| (uint32)height > kMaxSide
+			|| (uint64)width * height > kMaxPixels) {
 			return B_ERROR;
 		}
 		size_t rowBytes = header.rowBytes;
