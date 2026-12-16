@@ -115,6 +115,7 @@ private:
 	// Receive state
 	BHttpStatus fStatus;
 	BHttpFields fFields;
+	bool fResponseStarted = false;
 
 	// Redirection
 	bool fMightRedirect = false;
@@ -927,12 +928,14 @@ BHttpSession::Request::ReceiveResult()
 	auto readEnd = bytesRead == 0;
 
 	// Parse the content in the buffer
+parseResponse:
 	switch (fParser.State()) {
 		case HttpInputStreamState::StatusLine:
 		{
-			if (fBuffer.RemainingBytes() == static_cast<size_t>(bytesRead)) {
-				// In the initial run, the bytes in the buffer will match the bytes read to indicate
-				// the response has started.
+			if (!fResponseStarted && fBuffer.RemainingBytes() > 0) {
+				// The first bytes of the response have arrived. Not again for
+				// the final response after an interim (1xx) one.
+				fResponseStarted = true;
 				SendMessage(UrlEvent::ResponseStarted);
 			}
 
@@ -974,7 +977,9 @@ BHttpSession::Request::ReceiveResult()
 					return true;
 				}
 
-				if (!fMightRedirect) {
+				const bool interim
+					= fStatus.StatusClass() == BHttpStatusClass::Informational;
+				if (!fMightRedirect && !interim) {
 					// we are not redirecting and there is no error, so inform listeners
 					SendMessage(UrlEvent::HttpStatus, [this](BMessage& msg) {
 						msg.AddInt16(UrlEventData::HttpStatusCode, fStatus.code);
@@ -1002,6 +1007,14 @@ BHttpSession::Request::ReceiveResult()
 						"Response did not include a complete header section");
 				}
 				break;
+			}
+
+			if (fParser.State() == HttpInputStreamState::StatusLine) {
+				// That was an interim (1xx) response: drop its fields and parse
+				// the final response, which may already be in the buffer, so do
+				// not wait for the socket.
+				fFields.MakeEmpty();
+				goto parseResponse;
 			}
 
 			// The headers have been received, now set up the rest of the response handling
