@@ -7,9 +7,11 @@
 #include "CookieTest.h"
 
 
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <ctime>
 
 #include <NetworkCookieJar.h>
 
@@ -749,6 +751,41 @@ CookieTest::MaxAgeParsingTest()
 
 
 void
+CookieTest::ExpirationDateTest()
+{
+	BUrl url("http://www.example.com/", true);
+
+	// A session cookie has no expiration date.
+	BNetworkCookie session("name=value", url);
+	CPPUNIT_ASSERT(session.IsSessionCookie());
+	CPPUNIT_ASSERT_EQUAL((time_t)-1, session.ExpirationDate());
+
+	// The date is in UTC whatever the local time zone is.
+	const char* oldTZ = getenv("TZ");
+	BString savedTZ(oldTZ);
+	setenv("TZ", "EST5EDT", 1);
+	tzset();
+	BNetworkCookie dated("name=value; expires=Wed, 20-Feb-2013 20:00:00 GMT",
+		url);
+	time_t inEST = dated.ExpirationDate();
+	if (oldTZ != NULL)
+		setenv("TZ", savedTZ.String(), 1);
+	else
+		unsetenv("TZ");
+	tzset();
+	CPPUNIT_ASSERT_EQUAL((time_t)1361390400, inEST);
+
+	// After 2038, a 32-bit time_t gets the largest value it can hold.
+	BNetworkCookie late("name=value; expires=Sun, 01-Jan-2040 00:00:00 GMT",
+		url);
+	if (sizeof(time_t) == 4)
+		CPPUNIT_ASSERT_EQUAL((time_t)INT_MAX, late.ExpirationDate());
+	else
+		CPPUNIT_ASSERT_EQUAL((time_t)2208988800LL, late.ExpirationDate());
+}
+
+
+void
 CookieTest::ExplodeTest()
 {
 	struct Test {
@@ -834,9 +871,12 @@ CookieTest::ExplodeTest()
 		CPPUNIT_ASSERT(tests[i].expected.httponly == cookie.HttpOnly());
 		CPPUNIT_ASSERT(tests[i].expected.session == cookie.IsSessionCookie());
 
-		if (!cookie.IsSessionCookie())
-			CPPUNIT_ASSERT_EQUAL(tests[i].expected.expire.Time_t(),
-				cookie.ExpirationDate());
+		if (!cookie.IsSessionCookie()) {
+			// SetTime_t() works in UTC, as ExpirationDate() does.
+			BDateTime expiration;
+			expiration.SetTime_t(cookie.ExpirationDate());
+			CPPUNIT_ASSERT(tests[i].expected.expire == expiration);
+		}
 	}
 }
 
@@ -919,6 +959,8 @@ CookieTest::AddTests(BTestSuite& parent)
 		"CookieTest::DomainMatchingTest", &CookieTest::DomainMatchingTest));
 	suite.addTest(new CppUnit::TestCaller<CookieTest>(
 		"CookieTest::MaxAgeParsingTest", &CookieTest::MaxAgeParsingTest));
+	suite.addTest(new CppUnit::TestCaller<CookieTest>(
+		"CookieTest::ExpirationDateTest", &CookieTest::ExpirationDateTest));
 	suite.addTest(new CppUnit::TestCaller<CookieTest>(
 		"CookieTest::ExplodeTest", &CookieTest::ExplodeTest));
 	suite.addTest(new CppUnit::TestCaller<CookieTest>(

@@ -392,7 +392,26 @@ BNetworkCookie::Path() const
 time_t
 BNetworkCookie::ExpirationDate() const
 {
-	return fExpiration.Time_t();
+	// fExpiration is in UTC, as SetTime_t() makes it, but Time_t() would take
+	// it as local time (mktime()). Count the seconds from the epoch here.
+	// Like Time_t(), return -1 for a session cookie (no valid date) and for
+	// a date before 1970.
+	if (!fExpiration.IsValid())
+		return -1;
+
+	int64 days = BDate(1970, 1, 1).Difference(fExpiration.Date());
+	if (days < 0)
+		return -1;
+
+	const BTime& time = fExpiration.Time();
+	int64 seconds = days * 86400 + time.Hour() * 3600 + time.Minute() * 60
+		+ time.Second();
+
+	// time_t has 32 bits on x86: keep a date after 2038 in range.
+	if (sizeof(time_t) == 4 && seconds > INT_MAX)
+		seconds = INT_MAX;
+
+	return (time_t)seconds;
 }
 
 
