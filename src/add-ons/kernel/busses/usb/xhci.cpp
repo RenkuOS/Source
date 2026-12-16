@@ -822,6 +822,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 
 	TRACE("constructing new XHCI host controller driver\n");
 	fInitOK = false;
+	SetDMAHighAddress(fDmaHighAddress);
 
 	// enable busmaster and memory mapped access
 	if (fPci != NULL) {
