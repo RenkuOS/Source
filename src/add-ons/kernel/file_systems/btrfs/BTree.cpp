@@ -787,7 +787,7 @@ BTree::PreviousLeaf(Path* path) const
 	// iterate to the root until satisfy the condition
 	while (true) {
 		node = path->GetNode(level, &slot);
-		if (node == NULL || slot != 0)
+		if (node == NULL || slot > 0)
 			break;
 		level++;
 	}
@@ -798,6 +798,7 @@ BTree::PreviousLeaf(Path* path) const
 		return B_ENTRY_NOT_FOUND;
 
 	path->Move(level, BTREE_BACKWARD);
+	slot--;
 	fsblock_t physicalBlock;
 	// change all nodes below this level and slot to the ending
 	do {
@@ -837,6 +838,7 @@ BTree::NextLeaf(Path* path) const
 		return B_ENTRY_NOT_FOUND;
 
 	path->Move(level, BTREE_FORWARD);
+	slot++;
 	fsblock_t physicalBlock;
 	// change all nodes below this level and slot to the beginning
 	do {
