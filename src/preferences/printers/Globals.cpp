@@ -45,21 +45,21 @@ GetPrinterServerMessenger(BMessenger& msgr)
 }
 
 
-/*!	The name of a transport add-on is what printers store to find it again,
-	so it stays as it is; this is the name shown for it. Like other add-on
-	names, it is translated only if the user wants system names translated.
+/*!	The name of a transport add-on is what printers store to find it again.
+	It is shown like other add-on and application names: translated as a
+	system name, if the user wants system names translated.
 */
 BString
 TransportLabel(const BString& transport)
 {
-	if (transport == "Print To File")
-		return B_TRANSLATE_SYSTEM_NAME("Print to file");
-	if (transport == "USB Port")
-		return B_TRANSLATE_SYSTEM_NAME("USB port");
-	if (transport == "Serial Port")
-		return B_TRANSLATE_SYSTEM_NAME("Serial port");
-	if (transport == "Parallel Port")
-		return B_TRANSLATE_SYSTEM_NAME("Parallel port");
+	// the bundled ones, for the catalog
+	B_TRANSLATE_MARK_SYSTEM_NAME_VOID("HP JetDirect");
+	B_TRANSLATE_MARK_SYSTEM_NAME_VOID("IPP");
+	B_TRANSLATE_MARK_SYSTEM_NAME_VOID("LPR");
+	B_TRANSLATE_MARK_SYSTEM_NAME_VOID("Parallel Port");
+	B_TRANSLATE_MARK_SYSTEM_NAME_VOID("Print To File");
+	B_TRANSLATE_MARK_SYSTEM_NAME_VOID("Serial Port");
+	B_TRANSLATE_MARK_SYSTEM_NAME_VOID("USB Port");
 
-	return transport;
+	return B_TRANSLATE_NOCOLLECT_SYSTEM_NAME(transport.String());
 }
