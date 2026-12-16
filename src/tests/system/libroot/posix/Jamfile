@@ -104,6 +104,7 @@ SimpleTest tst-wprintf2 : tst-wprintf2.c ;
 SimpleTest tst-wscanf : tst-wscanf.c ;
 SimpleTest test_wcfuncs : test_wcfuncs.c ;
 SimpleTest test_wctype : test_wctype.c ;
+SimpleTest utimensat_now_test : utimensat_now_test.c ;
 SimpleTest wcs_test : wcs_test.cpp ;
 SimpleTest pthread_sigqueue : pthread_sigqueue.cpp : [ TargetLibstdc++ ] libbsd.so ;
 
