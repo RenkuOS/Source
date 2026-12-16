@@ -122,7 +122,7 @@ disk_super_block::IsValid() const
 
 	// The journal takes log_start and log_end modulo the log size: it stores
 	// positions in the log, Volume::Initialize() the log's first block. Any
-	// value past the log is damage, and overflowed Journal::FreeLogBlocks().
+	// value past the log is damage.
 	if (LogStart() < 0 || LogStart() > logEnd
 		|| LogEnd() < 0 || LogEnd() > logEnd)
 		return false;
