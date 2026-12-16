@@ -1000,8 +1000,29 @@ free_vnode(struct vnode* vnode, bool reenter)
 	// if the vnode won't be deleted, in which case the changes
 	// will be discarded
 
-	if (!vnode->IsRemoved() && HAS_FS_CALL(vnode, fsync))
+	if (!vnode->IsRemoved() && HAS_FS_CALL(vnode, fsync)) {
+		// Writing back the cache can make the file system take references to
+		// the node (bfs_io() holds one per I/O request), which
+		// acquire_vnode() refuses for a node that has none. Lend it one
+		// meanwhile. With sVnodeLock write locked, no get_vnode() can be
+		// between its busy check and its increment, so nobody else gets a
+		// reference on top of the loan.
+		const bool lendReference = vnode->cache != NULL;
+		if (lendReference) {
+			rw_lock_write_lock(&sVnodeLock);
+			atomic_set(&vnode->ref_count, 1);
+			rw_lock_write_unlock(&sVnodeLock);
+		}
+
 		FS_CALL(vnode, fsync, false);
+
+		if (lendReference) {
+			// An I/O request can drop its reference only after the fsync()
+			// has seen it complete.
+			while (atomic_get(&vnode->ref_count) > 1)
+				snooze(1000);
+		}
+	}
 
 	// Note: If this vnode has a cache attached, there will still be two
 	// references to that cache at this point. The last one belongs to the vnode
