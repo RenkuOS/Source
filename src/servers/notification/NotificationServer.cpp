@@ -10,7 +10,6 @@
 #include "NotificationServer.h"
 
 #include <stdlib.h>
-#include <string.h>
 
 #include <Alert.h>
 #include <Beep.h>
@@ -20,7 +19,6 @@
 #include <NodeInfo.h>
 #include <Notification.h>
 #include <Notifications.h>
-#include <Path.h>
 #include <PropertyInfo.h>
 #include <Roster.h>
 #include <StringFormat.h>
@@ -87,7 +85,14 @@ NotificationServer::_WatchOOMKiller(void* data)
 {
 	const port_id port = (port_id)(addr_t)data;
 	port_message_info info;
-	while (get_port_message_info_etc(port, &info, 0, 0) == B_OK) {
+	while (true) {
+		// a signal or being suspended and resumed interrupts the wait
+		status_t status = get_port_message_info_etc(port, &info, 0, 0);
+		if (status == B_INTERRUPTED)
+			continue;
+		if (status != B_OK)
+			break;
+
 		oom_killer_notification killed;
 		int32 code;
 		if (read_port(port, &code, &killed, sizeof(killed))
@@ -98,13 +103,9 @@ NotificationServer::_WatchOOMKiller(void* data)
 			continue;
 		}
 
-		// The path is everything up to the first argument.
-		killed.args[sizeof(killed.args) - 1] = '\0';
-		char* space = strchr(killed.args, ' ');
-		if (space != NULL)
-			*space = '\0';
-		BPath path(killed.args);
-		const char* name = path.Leaf() != NULL ? path.Leaf() : killed.args;
+		killed.name[sizeof(killed.name) - 1] = '\0';
+		killed.path[sizeof(killed.path) - 1] = '\0';
+		const char* name = killed.name;
 
 		BString content;
 		BStringFormat format(B_TRANSLATE("%name% was quit because the "
@@ -119,7 +120,8 @@ NotificationServer::_WatchOOMKiller(void* data)
 
 		entry_ref ref;
 		BBitmap icon(BRect(0, 0, 31, 31), B_RGBA32);
-		if (get_ref_for_path(killed.args, &ref) == B_OK
+		if (killed.path[0] == '/'
+			&& get_ref_for_path(killed.path, &ref) == B_OK
 			&& BNodeInfo::GetTrackerIcon(&ref, &icon, B_LARGE_ICON) == B_OK) {
 			notification.SetIcon(&icon);
 		}
