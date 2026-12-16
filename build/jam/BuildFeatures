@@ -559,7 +559,7 @@ if [ IsPackageAvailable libjxl ] {
 	ExtractBuildFeatureArchives libjxl :
 		file: base libjxl
 			runtime: lib
-			library: lib/libjxl.so.0.6.1
+			library: $(libDir)/libjxl.so.0.6.1
 		;
 	EnableBuildFeatures libjxl ;
 } else {
