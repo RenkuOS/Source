@@ -1002,4 +1002,219 @@
 #define RR_TM_VAL GENMASK(6, 1)
 
 
+/*
+ * Stage 2c, RF calibration: the BB, RF and MAC registers the 8852B RCK,
+ * DACK, RX DCK and IQK use, taken mechanically from reg.h (the comment
+ * gives the line); BB addresses are relative to RTW89_PHY_CR_BASE.
+ */
+#define B_ADDCK0 GENMASK(9, 8)	/* reg.h:10408 */
+#define B_ADDCK0D_VAL GENMASK(25, 16)	/* reg.h:10403 */
+#define B_ADDCK0D_VAL2 GENMASK(31, 26)	/* reg.h:10402 */
+#define B_ADDCK0_MAN GENMASK(5, 4)	/* reg.h:10409 */
+#define B_ADDCK0_TRG BIT(11)	/* reg.h:10406 */
+#define B_ADDCK0_VAL GENMASK(3, 0)	/* reg.h:10411 */
+#define B_ADDCK1 GENMASK(9, 8)	/* reg.h:10466 */
+#define B_ADDCK1D_VAL GENMASK(25, 16)	/* reg.h:10463 */
+#define B_ADDCK1D_VAL2 GENMASK(31, 26)	/* reg.h:10462 */
+#define B_ADDCK1_MAN GENMASK(5, 4)	/* reg.h:10467 */
+#define B_ADDCK1_TRG BIT(11)	/* reg.h:10465 */
+#define B_ADDCKR0_A0 GENMASK(19, 10)	/* reg.h:10418 */
+#define B_ADDCKR0_A1 GENMASK(9, 0)	/* reg.h:10420 */
+#define B_ADDCKR1_A0 GENMASK(19, 10)	/* reg.h:10475 */
+#define B_ADDCKR1_A1 GENMASK(9, 0)	/* reg.h:10476 */
+#define B_ANAPAR_15 GENMASK(31, 16)	/* reg.h:8844 */
+#define B_ANAPAR_ADCCLK BIT(30)	/* reg.h:8846 */
+#define B_ANAPAR_EN BIT(16)	/* reg.h:8849 */
+#define B_ANAPAR_FLTRST BIT(22)	/* reg.h:8847 */
+#define B_ANAPAR_PW15 GENMASK(31, 24)	/* reg.h:8840 */
+#define B_ANAPAR_PW15_H GENMASK(27, 24)	/* reg.h:8841 */
+#define B_AX_CTN_TXEN_ALL_MASK GENMASK(15, 0)	/* reg.h:2307 */
+#define B_CFIR_LUT_G2 BIT(2)	/* reg.h:10248 */
+#define B_CFIR_LUT_G3 BIT(3)	/* reg.h:10247 */
+#define B_CFIR_LUT_GP GENMASK(1, 0)	/* reg.h:10250 */
+#define B_CFIR_LUT_GP_V1 GENMASK(2, 0)	/* reg.h:10249 */
+#define B_CFIR_LUT_SEL BIT(8)	/* reg.h:10244 */
+#define B_CFIR_LUT_SET BIT(4)	/* reg.h:10245 */
+#define B_CIRST_SYN GENMASK(11, 10)	/* reg.h:8857 */
+#define B_COEF_SEL_IQC BIT(0)	/* reg.h:10216 */
+#define B_DACK10 GENMASK(4, 1)	/* reg.h:10423 */
+#define B_DACK10S GENMASK(31, 24)	/* reg.h:10439 */
+#define B_DACK11 GENMASK(4, 1)	/* reg.h:10429 */
+#define B_DACK11S GENMASK(31, 24)	/* reg.h:10449 */
+#define B_DACK_BIAS00 GENMASK(11, 2)	/* reg.h:10352 */
+#define B_DACK_BIAS01 GENMASK(11, 2)	/* reg.h:10361 */
+#define B_DACK_BIAS10 GENMASK(11, 2)	/* reg.h:10437 */
+#define B_DACK_BIAS11 GENMASK(11, 2)	/* reg.h:10447 */
+#define B_DACK_DADCK00 GENMASK(31, 24)	/* reg.h:10357 */
+#define B_DACK_DADCK01 GENMASK(31, 24)	/* reg.h:10366 */
+#define B_DACK_DADCK10 GENMASK(31, 24)	/* reg.h:10443 */
+#define B_DACK_DADCK11 GENMASK(31, 24)	/* reg.h:10453 */
+#define B_DACK_S0M0 GENMASK(31, 24)	/* reg.h:10354 */
+#define B_DACK_S0M1 GENMASK(31, 24)	/* reg.h:10363 */
+#define B_DACK_S0P0_OK BIT(31)	/* reg.h:10350 */
+#define B_DACK_S0P1_OK BIT(31)	/* reg.h:10359 */
+#define B_DACK_S0P2_OK BIT(2)	/* reg.h:10355 */
+#define B_DACK_S0P3_OK BIT(2)	/* reg.h:10364 */
+#define B_DACK_S1P0_OK BIT(31)	/* reg.h:10435 */
+#define B_DACK_S1P1_OK BIT(31)	/* reg.h:10445 */
+#define B_DACK_S1P2_OK BIT(2)	/* reg.h:10441 */
+#define B_DACK_S1P3_OK BIT(2)	/* reg.h:10451 */
+#define B_DCOF0_V GENMASK(4, 1)	/* reg.h:10339 */
+#define B_DCOF8_V GENMASK(4, 1)	/* reg.h:10345 */
+#define B_DPD_BF_OFDM GENMASK(16, 12)	/* reg.h:9519 */
+#define B_DPD_BF_SCA GENMASK(6, 0)	/* reg.h:9520 */
+#define B_DPD_CFG GENMASK(22, 0)	/* reg.h:10264 */
+#define B_DRCK_LAT BIT(9)	/* reg.h:10368 */
+#define B_DRCK_RS_DONE BIT(3)	/* reg.h:10383 */
+#define B_DRCK_RS_LPS GENMASK(19, 15)	/* reg.h:10382 */
+#define B_DRCK_V1_CV GENMASK(4, 0)	/* reg.h:10380 */
+#define B_DRCK_V1_KICK BIT(6)	/* reg.h:10379 */
+#define B_DRCK_V1_SEL BIT(9)	/* reg.h:10378 */
+#define B_IQKCH_BAND GENMASK(3, 0)	/* reg.h:10321 */
+#define B_IQKCH_BW GENMASK(7, 4)	/* reg.h:10320 */
+#define B_IQKCH_CH GENMASK(15, 8)	/* reg.h:10319 */
+#define B_IQKINF2_FCNT GENMASK(23, 16)	/* reg.h:10323 */
+#define B_IQKINF2_KCNT GENMASK(15, 8)	/* reg.h:10324 */
+#define B_IQKINF_FAIL GENMASK(3, 0)	/* reg.h:10313 */
+#define B_IQKINF_FCOR BIT(0)	/* reg.h:10317 */
+#define B_IQKINF_FFIN BIT(1)	/* reg.h:10316 */
+#define B_IQKINF_FTX BIT(2)	/* reg.h:10315 */
+#define B_IQKINF_F_RX BIT(3)	/* reg.h:10314 */
+#define B_IQKINF_VER GENMASK(31, 24)	/* reg.h:10310 */
+#define B_IQK_DIF4_RXT GENMASK(27, 16)	/* reg.h:10144 */
+#define B_IQK_DIF4_TXT GENMASK(11, 0)	/* reg.h:10145 */
+#define B_IQK_RES_K BIT(28)	/* reg.h:10224 */
+#define B_IQK_RES_RXCFIR GENMASK(3, 0)	/* reg.h:10226 */
+#define B_IQK_RES_TXCFIR GENMASK(11, 8)	/* reg.h:10225 */
+#define B_IQRSN_K1 BIT(28)	/* reg.h:10290 */
+#define B_IQRSN_K2 BIT(16)	/* reg.h:10291 */
+#define B_NCTL_N1_CIP GENMASK(7, 0)	/* reg.h:10134 */
+#define B_NCTL_RPT_FLG BIT(26)	/* reg.h:10132 */
+#define B_P0_NRBW_DBG BIT(30)	/* reg.h:9099 */
+#define B_P0_RFCTM_EN BIT(29)	/* reg.h:9899 */
+#define B_P0_RXCK_ON BIT(19)	/* reg.h:9087 */
+#define B_P0_RXCK_VAL GENMASK(18, 16)	/* reg.h:9088 */
+#define B_P1_DBGMOD_ON BIT(30)	/* reg.h:9440 */
+#define B_P1_RXCK_ON BIT(19)	/* reg.h:9430 */
+#define B_P1_RXCK_VAL GENMASK(18, 16)	/* reg.h:9431 */
+#define B_UPD_CLK_ADC_ON BIT(24)	/* reg.h:8889 */
+#define B_UPD_CLK_ADC_VAL GENMASK(26, 25)	/* reg.h:8888 */
+#define RR_BBDC 0x10005	/* reg.h:8567 */
+#define RR_BBDC_SEL BIT(0)	/* reg.h:8568 */
+#define RR_BIASA 0x60	/* reg.h:8671 */
+#define RR_BIASA_A GENMASK(2, 0)	/* reg.h:8678 */
+#define RR_DCK 0x92	/* reg.h:8734 */
+#define RR_DCK1 0x93	/* reg.h:8740 */
+#define RR_DCK1_CLR GENMASK(3, 0)	/* reg.h:8744 */
+#define RR_DCK_FINE BIT(1)	/* reg.h:8738 */
+#define RR_DCK_LV BIT(0)	/* reg.h:8739 */
+#define RR_LOKVB 0x0a	/* reg.h:8571 */
+#define RR_LOKVB_COI GENMASK(19, 14)	/* reg.h:8572 */
+#define RR_LOKVB_COQ GENMASK(9, 4)	/* reg.h:8573 */
+#define RR_LUTWA 0x33	/* reg.h:8627 */
+#define RR_LUTWA_M1 GENMASK(7, 0)	/* reg.h:8629 */
+#define RR_LUTWD0 0x3f	/* reg.h:8632 */
+#define RR_LUTWE 0xef	/* reg.h:8808 */
+#define RR_LUTWE_LOK BIT(2)	/* reg.h:8809 */
+#define RR_MODOPT 0x01	/* reg.h:8556 */
+#define RR_MOD_IQK GENMASK(19, 4)	/* reg.h:8537 */
+#define RR_MOD_RGM GENMASK(13, 4)	/* reg.h:8541 */
+#define RR_MOD_V_RX 0x3	/* reg.h:8547 */
+#define RR_RCKC 0x1b	/* reg.h:8612 */
+#define RR_RCKC_CA GENMASK(14, 10)	/* reg.h:8613 */
+#define RR_RCKS 0x1c	/* reg.h:8614 */
+#define RR_RSV1 0x05	/* reg.h:8565 */
+#define RR_RSV1_RST BIT(0)	/* reg.h:8566 */
+#define RR_RSV4 0x1f	/* reg.h:8620 */
+#define RR_RXA2 0x8c	/* reg.h:8713 */
+#define RR_RXA2_CC2 GENMASK(8, 7)	/* reg.h:8718 */
+#define RR_RXA2_HATT GENMASK(6, 0)	/* reg.h:8720 */
+#define RR_RXBB 0x83	/* reg.h:8696 */
+#define RR_RXBB_C1G GENMASK(9, 8)	/* reg.h:8700 */
+#define RR_RXBB_C2G GENMASK(16, 10)	/* reg.h:8698 */
+#define RR_RXK 0x20	/* reg.h:8623 */
+#define RR_RXKPLL 0x1e	/* reg.h:8617 */
+#define RR_RXK_SEL2G BIT(8)	/* reg.h:8624 */
+#define RR_RXK_SEL5G BIT(7)	/* reg.h:8625 */
+#define RR_TXG1 0x51	/* reg.h:8642 */
+#define RR_TXG1_ATT1 BIT(11)	/* reg.h:8644 */
+#define RR_TXG1_ATT2 BIT(19)	/* reg.h:8643 */
+#define RR_TXG2 0x52	/* reg.h:8645 */
+#define RR_TXG2_ATT0 BIT(11)	/* reg.h:8646 */
+#define RR_TXGA 0x55	/* reg.h:8648 */
+#define RR_TXGA_LOK_EXT GENMASK(4, 0)	/* reg.h:8650 */
+#define RR_TXIG 0x11	/* reg.h:8574 */
+#define RR_TXIG_GR0 GENMASK(1, 0)	/* reg.h:8577 */
+#define RR_TXIG_GR1 GENMASK(6, 4)	/* reg.h:8576 */
+#define RR_TXIG_TG GENMASK(16, 12)	/* reg.h:8575 */
+#define RR_TXMO 0x58	/* reg.h:8658 */
+#define RR_TXMO_COI GENMASK(19, 15)	/* reg.h:8659 */
+#define RR_TXMO_COQ GENMASK(14, 10)	/* reg.h:8660 */
+#define RR_TXVBUF 0x7c	/* reg.h:8688 */
+#define RR_TXVBUF_DACEN BIT(5)	/* reg.h:8689 */
+#define RR_XALNA2 0x90	/* reg.h:8731 */
+#define RR_XALNA2_SW2 GENMASK(9, 8)	/* reg.h:8732 */
+#define RR_XGLNA2 0x85	/* reg.h:8706 */
+#define RR_XGLNA2_SW GENMASK(1, 0)	/* reg.h:8707 */
+#define R_ADDCK0 0xC0F4	/* reg.h:10405 */
+#define R_ADDCK0D 0xC0F0	/* reg.h:10401 */
+#define R_ADDCK1 0xC1F4	/* reg.h:10464 */
+#define R_ADDCK1D 0xC1F0	/* reg.h:10461 */
+#define R_ADDCKR0 0xC0FC	/* reg.h:10417 */
+#define R_ADDCKR1 0xC1fC	/* reg.h:10474 */
+#define R_ANAPAR 0x032C	/* reg.h:8843 */
+#define R_ANAPAR_PW15 0x030C	/* reg.h:8839 */
+#define R_AX_CTN_TXEN 0xC348	/* reg.h:2289 */
+#define R_CFIR_LUT 0x8154	/* reg.h:10242 */
+#define R_CFIR_SYS 0x8120	/* reg.h:10222 */
+#define R_CIRST 0x035c	/* reg.h:8856 */
+#define R_COEF_SEL 0x8104	/* reg.h:10214 */
+#define R_DACK10 0xC100	/* reg.h:10421 */
+#define R_DACK10S 0xC15C	/* reg.h:10438 */
+#define R_DACK11 0xC120	/* reg.h:10428 */
+#define R_DACK11S 0xC180	/* reg.h:10448 */
+#define R_DACK_BIAS00 0xc048	/* reg.h:10351 */
+#define R_DACK_BIAS01 0xC06C	/* reg.h:10360 */
+#define R_DACK_BIAS10 0xC148	/* reg.h:10436 */
+#define R_DACK_BIAS11 0xC16C	/* reg.h:10446 */
+#define R_DACK_DADCK00 0xC060	/* reg.h:10356 */
+#define R_DACK_DADCK01 0xC084	/* reg.h:10365 */
+#define R_DACK_DADCK10 0xC160	/* reg.h:10442 */
+#define R_DACK_DADCK11 0xC184	/* reg.h:10452 */
+#define R_DACK_S0P0 0xC040	/* reg.h:10349 */
+#define R_DACK_S0P1 0xC064	/* reg.h:10358 */
+#define R_DACK_S0P2 0xC05C	/* reg.h:10353 */
+#define R_DACK_S0P3 0xC080	/* reg.h:10362 */
+#define R_DACK_S1P0 0xC140	/* reg.h:10434 */
+#define R_DACK_S1P1 0xC164	/* reg.h:10444 */
+#define R_DBG32_D 0x1730	/* reg.h:9127 */
+#define R_DCOF0 0xC000	/* reg.h:10337 */
+#define R_DCOF8 0xC020	/* reg.h:10344 */
+#define R_DPD_BF 0x44a0	/* reg.h:9518 */
+#define R_DPD_CH0A 0x81BC	/* reg.h:10260 */
+#define R_DRCK_FH 0xC094	/* reg.h:10367 */
+#define R_DRCK_RS 0xC0D0	/* reg.h:10381 */
+#define R_DRCK_V1 0xC0CC	/* reg.h:10377 */
+#define R_IQKCH 0x9FE4	/* reg.h:10318 */
+#define R_IQKINF 0x9FE0	/* reg.h:10309 */
+#define R_IQKINF2 0x9FE8	/* reg.h:10322 */
+#define R_IQK_DIF4 0x802C	/* reg.h:10143 */
+#define R_IQK_RES 0x8124	/* reg.h:10223 */
+#define R_IQRSN 0x8220	/* reg.h:10289 */
+#define R_KIP_IQP 0x81CC	/* reg.h:10270 */
+#define R_KIP_SYSCFG 0x8088	/* reg.h:10165 */
+#define R_NCTL_N1 0x8010	/* reg.h:10133 */
+#define R_NCTL_RPT 0x8008	/* reg.h:10131 */
+#define R_P0_NRBW 0x12B8	/* reg.h:9098 */
+#define R_P0_RFCTM 0x5864	/* reg.h:9897 */
+#define R_P0_RXCK 0x12A0	/* reg.h:9083 */
+#define R_P1_DBGMOD 0x32B8	/* reg.h:9439 */
+#define R_P1_RXCK 0x32A0	/* reg.h:9427 */
+#define R_PATH0_SAMPL_DLY_T_V1 0xC0D4	/* reg.h:10384 */
+#define R_PATH1_SAMPL_DLY_T_V1 0xC1D4	/* reg.h:10454 */
+#define R_RXIQC 0x813c	/* reg.h:10228 */
+#define R_TXIQC 0x8138	/* reg.h:10227 */
+#define R_UPD_CLK_ADC 0x0700	/* reg.h:8886 */
+
+
 #endif	/* _IF_RTWX_REG_H_ */

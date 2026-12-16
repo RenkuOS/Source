@@ -58,4 +58,31 @@ struct rtwx_bb_gain {
 };
 
 
+/* enum rtw89_band, rtw89_bandwidth and rtw89_subband (core.h:108-126,
+   338-341, 948-953) */
+#define RTW89_BAND_2G				0
+#define RTW89_BAND_5G				1
+#define RTW89_CHANNEL_WIDTH_20		0
+#define RTW89_CHANNEL_WIDTH_40		1
+#define RTW89_CHANNEL_WIDTH_80		2
+#define RTW89_CH_2G					0
+#define RTW89_CH_5G_BAND_1			1
+#define RTW89_CH_5G_BAND_3			3
+#define RTW89_CH_5G_BAND_4			4
+
+/*!	The parts of struct rtw89_chan (core.h:1040-1055) the 8852B code uses:
+	center and primary channel, band, bandwidth, and what rtw89_chan_create()
+	derives from them (chan.c).
+*/
+struct rtwx_chan {
+	uint8_t		channel;
+	uint8_t		primary_channel;
+	uint8_t		band_type;
+	uint8_t		band_width;
+	uint32_t	freq;
+	uint8_t		subband_type;
+	uint8_t		pri_ch_idx;
+};
+
+
 #endif	/* _IF_RTWX_PHY_H_ */

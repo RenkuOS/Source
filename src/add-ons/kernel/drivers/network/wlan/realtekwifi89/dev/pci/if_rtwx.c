@@ -5,7 +5,7 @@
 
 /*!	realtekwifi89: the Realtek RTL8852BE (PCI 10ec:b852, chip RTL8852B).
 
-	Stage 2b does what rtw89 does at probe time, then what it does when the
+	Stage 2c does what rtw89 does at probe time, then what it does when the
 	interface comes up, as far as that runs without interrupts: at attach
 	it logs the PCI configuration and the chip registers ("before"), reads
 	the chip version, powers the MAC on, sets up the DMA rings, downloads
@@ -15,8 +15,8 @@
 	on again, downloads the firmware again and initialises the MAC (data
 	link engine, flow control, DMAC, CMAC, error masks, BB/RF enable),
 	applies the BB, BB gain, radio and NCTL tables of the firmware
-	elements, reads an RF register and the thermal meter back, then stops
-	the DMA, stops the WCPU, powers the MAC off, logs the same
+	elements, reads an RF register and the thermal meter back, runs the RF
+	calibrations (RCK, DACK, RX DCK, IQK), then stops the DMA, stops the WCPU, powers the MAC off, logs the same
 	registers ("after") and fails the attach, so that no interface is
 	published.
 
@@ -45,7 +45,7 @@
 	it set. No interrupt handler, no net80211.
 
 	Every line starts with "rtwx: ", and the last one is the stage result,
-	"RTWX-STAGE 2b OK" or "RTWX-STAGE 2b FAIL <step>".
+	"RTWX-STAGE 2c OK" or "RTWX-STAGE 2c FAIL <step>".
 
 	The register meanings come from the rtw89 driver of Linux v7.3.9; the
 	comments name the file and line.
@@ -794,9 +794,17 @@ rtwx_start_chip(struct rtwx_softc* sc, const struct rtwx_firmware* firmware)
 	RTWX_STEP("rf-table-a", rtwx_phy_init_rf_reg(sc, 0));
 	RTWX_STEP("rf-table-b", rtwx_phy_init_rf_reg(sc, 1));
 
-	// of rtw89_phy_dm_init() (phy.c:8235-8261), only the NCTL table;
+	// of rtw89_phy_dm_init() (phy.c:8235-8261), the NCTL table and the RF
+	// calibrations of rtw8852b_rfk_init() (rtw8852b.c:697-709), on the
+	// default channel, 2 GHz channel 1, 20 MHz (core.c:396-400);
 	// rtw89_btc_ntfy_init() before it is not done
 	RTWX_STEP("rf-nctl", rtwx_phy_init_rf_nctl(sc));
+	rtwx_chan_create(&sc->sc_chan, 1, 1, RTW89_BAND_2G,
+		RTW89_CHANNEL_WIDTH_20);
+	rtwx_rfk_dpk_init(sc);
+	RTWX_STEP("rfk-rck", rtwx_rfk_rck(sc));
+	RTWX_STEP("rfk-dack", rtwx_rfk_dack(sc));
+	RTWX_STEP("rfk-rxdck", rtwx_rfk_rx_dck(sc));
 
 	RTWX_STEP("mac-ppdu-status", rtwx_mac_cfg_ppdu_status(sc));
 	rtwx_mac_update_rts_threshold(sc);
@@ -806,6 +814,12 @@ rtwx_start_chip(struct rtwx_softc* sc, const struct rtwx_firmware* firmware)
 
 	RTWX_STEP("rf-readback", rtwx_rf_readback(sc));
 	RTWX_STEP("thermal", rtwx_rf_read_thermal(sc));
+
+	// rtw8852b_rfk_channel() (rtw8852b.c:711-729), which rtw89 runs when a
+	// station associates on a channel: RX DCK and IQK; TSSI and DPK are
+	// not ported yet. Here on the default channel.
+	RTWX_STEP("rfk-rxdck", rtwx_rfk_rx_dck(sc));
+	RTWX_STEP("rfk-iqk", rtwx_rfk_iqk(sc));
 
 	rtwx_log_host_interrupt_masks(sc);
 	return NULL;
@@ -1020,7 +1034,7 @@ rtwx_attach(device_t dev)
 	sc->sc_dev = dev;
 	sc->sc_mmio_area = -1;
 
-	RTWX_LOG("%s: stage 2b (MAC init and PHY tables), PCI "
+	RTWX_LOG("%s: stage 2c (MAC init, PHY tables, RF calibration), PCI "
 		"%u:%u.%u, %04x:%04x, subsystem %04x:%04x, revision 0x%02x",
 		gDriverName,
 		pci_get_bus(dev), pci_get_slot(dev), pci_get_function(dev),
@@ -1077,9 +1091,9 @@ rtwx_attach(device_t dev)
 		firmware_put(firmware, FIRMWARE_UNLOAD);
 
 	if (failure == NULL)
-		RTWX_LOG("RTWX-STAGE 2b OK");
+		RTWX_LOG("RTWX-STAGE 2c OK");
 	else
-		RTWX_LOG("RTWX-STAGE 2b FAIL %s", failure);
+		RTWX_LOG("RTWX-STAGE 2c FAIL %s", failure);
 
 	// The probe stages never attach: no interface is published.
 	return ENXIO;

@@ -9,6 +9,7 @@
 #include "if_rtwx_reg.h"
 #include "if_rtwx_hw.h"
 #include "if_rtwx_phy.h"
+#include "if_rtwx_rfk.h"
 
 
 #define RTWX_LOG(format, args...)	printf("rtwx: " format "\n", ##args)
@@ -95,6 +96,12 @@ struct rtwx_softc {
 	struct rtwx_bb_gain		sc_bb_gain;
 	uint32_t			sc_rf_cfgch[RTWX_RF_PATH_NUM];	// last table value
 	bool				sc_rf_cfgch_set[RTWX_RF_PATH_NUM];
+
+	// stage 2c, RF calibration
+	struct rtwx_chan		sc_chan;		// the channel the RF is on
+	struct rtwx_dack_info	sc_dack;
+	struct rtwx_iqk_info	sc_iqk;
+	uint8_t				sc_dpk_gs;
 };
 
 
@@ -264,6 +271,8 @@ status_t	rtwx_mac_enable_imr(struct rtwx_softc* sc);
 status_t	rtwx_mac_set_host_rpr(struct rtwx_softc* sc);
 status_t	rtwx_mac_cfg_ppdu_status(struct rtwx_softc* sc);
 void		rtwx_mac_update_rts_threshold(struct rtwx_softc* sc);
+status_t	rtwx_mac_stop_sch_tx(struct rtwx_softc* sc, uint16_t* _txEnable);
+status_t	rtwx_mac_resume_sch_tx(struct rtwx_softc* sc, uint16_t txEnable);
 void		rtwx_mac_disable_cpu(struct rtwx_softc* sc);
 status_t	rtwx_mac_enable_cpu(struct rtwx_softc* sc, uint8_t bootReason,
 				bool download);
@@ -286,6 +295,8 @@ status_t	rtwx_fw_h2c_send(struct rtwx_softc* sc, uint8_t category,
 status_t	rtwx_fw_h2c_set_ofld_cfg(struct rtwx_softc* sc);
 status_t	rtwx_fw_h2c_rf_reg(struct rtwx_softc* sc, uint8_t path,
 				uint8_t page, const uint32_t* data, uint32_t count);
+status_t	rtwx_fw_sch_tx_en(struct rtwx_softc* sc, uint16_t txEnable,
+				uint16_t mask);
 
 /* if_rtwx_phy.c */
 
@@ -312,6 +323,8 @@ typedef void (*rtwx_phy_config_func)(struct rtwx_softc* sc, uint32_t addr,
 	uint32_t data, uint8_t path, void* context,
 	struct rtwx_table_stats* stats);
 
+void		rtwx_chan_create(struct rtwx_chan* chan, uint8_t center,
+				uint8_t primary, uint8_t band, uint8_t width);
 uint32_t	rtwx_phy_read32(struct rtwx_softc* sc, uint32_t addr);
 uint32_t	rtwx_phy_read32_mask(struct rtwx_softc* sc, uint32_t addr,
 				uint32_t mask);
@@ -319,6 +332,10 @@ void		rtwx_phy_write32(struct rtwx_softc* sc, uint32_t addr,
 				uint32_t data);
 void		rtwx_phy_write32_mask(struct rtwx_softc* sc, uint32_t addr,
 				uint32_t mask, uint32_t data);
+void		rtwx_phy_write32_set(struct rtwx_softc* sc, uint32_t addr,
+				uint32_t bits);
+void		rtwx_phy_write32_clr(struct rtwx_softc* sc, uint32_t addr,
+				uint32_t bits);
 status_t	rtwx_phy_init_reg(struct rtwx_softc* sc,
 				const struct rtwx_phy_table* table, const char* name,
 				rtwx_phy_config_func config, void* context,
@@ -338,6 +355,13 @@ bool		rtwx_rf_write(struct rtwx_softc* sc, uint8_t path, uint32_t addr,
 status_t	rtwx_phy_init_rf_reg(struct rtwx_softc* sc, uint8_t path);
 status_t	rtwx_rf_readback(struct rtwx_softc* sc);
 status_t	rtwx_rf_read_thermal(struct rtwx_softc* sc);
+
+/* if_rtwx_rfk.c */
+void		rtwx_rfk_dpk_init(struct rtwx_softc* sc);
+status_t	rtwx_rfk_rck(struct rtwx_softc* sc);
+status_t	rtwx_rfk_dack(struct rtwx_softc* sc);
+status_t	rtwx_rfk_rx_dck(struct rtwx_softc* sc);
+status_t	rtwx_rfk_iqk(struct rtwx_softc* sc);
 
 /* if_rtwx_efuse.c */
 status_t	rtwx_efuse_read_fw_secure(struct rtwx_softc* sc);

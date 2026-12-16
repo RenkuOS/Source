@@ -121,6 +121,12 @@
 #define RTW89_C2HREG_HDR_LEN_MASK	GENMASK(11, 8)
 #define RTW89_FWCMD_H2CREG_FUNC_GET_FEATURE	3
 #define RTW89_FWCMD_C2HREG_FUNC_PHY_CAP		3
+#define RTW89_FWCMD_H2CREG_FUNC_SCH_TX_EN	5
+#define RTW89_FWCMD_C2HREG_FUNC_TX_PAUSE_RPT	4
+#define RTW89_H2CREG_SCH_TX_EN_W0_EN	GENMASK(31, 16)
+#define RTW89_H2CREG_SCH_TX_EN_W1_MASK	GENMASK(15, 0)
+#define RTW89_H2CREG_SCH_TX_EN_W1_BAND	BIT(16)
+#define RTW89_H2CREG_SCH_TX_EN_SIZE	8		// struct rtw89_h2creg_sch_tx_en
 #define RTW89_C2H_TIMEOUT			1000000
 #define RTW89_C2HREG_PHYCAP_W0_RX_NSS	GENMASK(23, 16)
 #define RTW89_C2HREG_PHYCAP_W0_BW	GENMASK(31, 24)
@@ -681,7 +687,7 @@ rtwx_fw_recognize_elements(struct rtwx_softc* sc, const uint8_t* data,
 /* rtw89_fw_write_h2c_reg() */
 static status_t
 rtwx_fw_write_h2c_reg(struct rtwx_softc* sc, uint8_t function,
-	uint32_t contentLength, uint32_t words[RTW89_H2CREG_MAX])
+	uint32_t contentLength, uint32_t words[RTW89_H2CREG_MAX], bool log)
 {
 	bigtime_t waited = 0;
 	while (rtwx_read8(sc, R_AX_H2CREG_CTRL) != 0) {
@@ -709,8 +715,10 @@ rtwx_fw_write_h2c_reg(struct rtwx_softc* sc, uint8_t function,
 		sc->sc_h2c_counter);
 	rtwx_write8(sc, R_AX_H2CREG_CTRL, B_AX_H2CREG_TRIGGER);
 
-	RTWX_LOG("H2C reg: func %u len %u: %08x %08x %08x %08x", function,
-		length, words[0], words[1], words[2], words[3]);
+	if (log) {
+		RTWX_LOG("H2C reg: func %u len %u: %08x %08x %08x %08x", function,
+			length, words[0], words[1], words[2], words[3]);
+	}
 	return B_OK;
 }
 
@@ -718,7 +726,7 @@ rtwx_fw_write_h2c_reg(struct rtwx_softc* sc, uint8_t function,
 /* rtw89_fw_read_c2h_reg() */
 static status_t
 rtwx_fw_read_c2h_reg(struct rtwx_softc* sc, uint8_t* _function,
-	uint32_t words[RTW89_C2HREG_MAX])
+	uint32_t words[RTW89_C2HREG_MAX], bool log)
 {
 	bigtime_t waited = 0;
 	while (rtwx_read8(sc, R_AX_C2HREG_CTRL) == 0) {
@@ -744,8 +752,10 @@ rtwx_fw_read_c2h_reg(struct rtwx_softc* sc, uint8_t* _function,
 	rtwx_write8_mask(sc, H2C_COUNTER_REG, C2H_COUNTER_MASK,
 		sc->sc_c2h_counter);
 
-	RTWX_LOG("C2H reg: func %u len %u: %08x %08x %08x %08x", *_function,
-		length, words[0], words[1], words[2], words[3]);
+	if (log) {
+		RTWX_LOG("C2H reg: func %u len %u: %08x %08x %08x %08x", *_function,
+			length, words[0], words[1], words[2], words[3]);
+	}
 	return B_OK;
 }
 
@@ -761,13 +771,13 @@ rtwx_mac_setup_phycap(struct rtwx_softc* sc)
 		FIELD_PREP(RTW89_H2CREG_GET_FEATURE_PART_NUM, 0), 0, 0, 0
 	};
 	status_t status = rtwx_fw_write_h2c_reg(sc,
-		RTW89_FWCMD_H2CREG_FUNC_GET_FEATURE, 0, h2c);
+		RTW89_FWCMD_H2CREG_FUNC_GET_FEATURE, 0, h2c, true);
 	if (status != B_OK)
 		return status;
 
 	uint32_t c2h[RTW89_C2HREG_MAX];
 	uint8_t function;
-	status = rtwx_fw_read_c2h_reg(sc, &function, c2h);
+	status = rtwx_fw_read_c2h_reg(sc, &function, c2h, true);
 	if (status != B_OK)
 		return status;
 	if (function != RTW89_FWCMD_C2HREG_FUNC_PHY_CAP) {
@@ -864,4 +874,39 @@ rtwx_fw_h2c_rf_reg(struct rtwx_softc* sc, uint8_t path, uint8_t page,
 	return rtwx_fw_h2c_send(sc, H2C_CAT_OUTSRC,
 		path == 0 ? H2C_CL_OUTSRC_RF_REG_A : H2C_CL_OUTSRC_RF_REG_B, page,
 		false, false, data, count * 4);
+}
+
+
+/*!	rtw89_hw_sch_tx_en_h2c() (mac.c:3336-3361): sets the TX enable bits of
+	\a mask of band 0 to \a txEnable through the firmware (a SCH_TX_EN H2C
+	register message answered by a TX_PAUSE_RPT C2H register message), as
+	rtw89 does once the firmware runs. Not logged per message: the RF
+	calibrations do this around every step.
+*/
+status_t
+rtwx_fw_sch_tx_en(struct rtwx_softc* sc, uint16_t txEnable, uint16_t mask)
+{
+	uint32_t h2c[RTW89_H2CREG_MAX] = {
+		FIELD_PREP(RTW89_H2CREG_SCH_TX_EN_W0_EN, txEnable),
+		FIELD_PREP(RTW89_H2CREG_SCH_TX_EN_W1_MASK, mask)
+			| FIELD_PREP(RTW89_H2CREG_SCH_TX_EN_W1_BAND, 0),
+		0, 0
+	};
+	status_t status = rtwx_fw_write_h2c_reg(sc,
+		RTW89_FWCMD_H2CREG_FUNC_SCH_TX_EN,
+		RTW89_H2CREG_SCH_TX_EN_SIZE - RTW89_H2CREG_HDR_LEN, h2c, false);
+	if (status != B_OK)
+		return status;
+
+	uint32_t c2h[RTW89_C2HREG_MAX];
+	uint8_t function;
+	status = rtwx_fw_read_c2h_reg(sc, &function, c2h, false);
+	if (status != B_OK)
+		return status;
+	if (function != RTW89_FWCMD_C2HREG_FUNC_TX_PAUSE_RPT) {
+		RTWX_LOG("fw: expected a TX_PAUSE_RPT answer, got function %u",
+			function);
+		return B_BAD_DATA;
+	}
+	return B_OK;
 }

@@ -857,6 +857,37 @@ rtwx_mac_update_rts_threshold(struct rtwx_softc* sc)
 }
 
 
+//	#pragma mark - scheduler TX (mac.c:3336-3494)
+
+
+/*!	rtw89_mac_stop_sch_tx(rtwdev, 0, &tx_en, RTW89_SCH_TX_SEL_ALL)
+	(mac.c:3420-3456) with rtw89_set_hw_sch_tx_en() (mac.c:3363-3383): the
+	TX enable bits of band 0 are saved in \a _txEnable and cleared; with
+	the firmware running that goes through it (rtwx_fw_sch_tx_en()).
+*/
+status_t
+rtwx_mac_stop_sch_tx(struct rtwx_softc* sc, uint16_t* _txEnable)
+{
+	*_txEnable = rtwx_read16(sc, R_AX_CTN_TXEN);
+
+	status_t status = rtwx_mac_check_cmac_en(sc);
+	if (status != B_OK)
+		return status;
+	return rtwx_fw_sch_tx_en(sc, 0, B_AX_CTN_TXEN_ALL_MASK);
+}
+
+
+/* rtw89_mac_resume_sch_tx() (mac.c:3485-3494) */
+status_t
+rtwx_mac_resume_sch_tx(struct rtwx_softc* sc, uint16_t txEnable)
+{
+	status_t status = rtwx_mac_check_cmac_en(sc);
+	if (status != B_OK)
+		return status;
+	return rtwx_fw_sch_tx_en(sc, txEnable, B_AX_CTN_TXEN_ALL_MASK);
+}
+
+
 //	#pragma mark - WCPU (mac.c:4127-4206)
 
 

@@ -80,17 +80,71 @@ rtwx_phy_write32_mask(struct rtwx_softc* sc, uint32_t addr, uint32_t mask,
 }
 
 
-static void
+void
 rtwx_phy_write32_set(struct rtwx_softc* sc, uint32_t addr, uint32_t bits)
 {
 	rtwx_phy_write32(sc, addr, rtwx_phy_read32(sc, addr) | bits);
 }
 
 
-static void
+void
 rtwx_phy_write32_clr(struct rtwx_softc* sc, uint32_t addr, uint32_t bits)
 {
 	rtwx_phy_write32(sc, addr, rtwx_phy_read32(sc, addr) & ~bits);
+}
+
+
+//	#pragma mark - channel (chan.c:19-160)
+
+
+/*!	rtw89_chan_create() (chan.c:131-160) for 2 GHz and 5 GHz: the center
+	frequency (ieee80211_channel_to_frequency()), the subband
+	(rtw89_get_subband_type(), chan.c:19-50) and the index of the primary
+	20 MHz channel (rtw89_get_primary_chan_idx(), chan.c:85-116).
+*/
+void
+rtwx_chan_create(struct rtwx_chan* chan, uint8_t center, uint8_t primary,
+	uint8_t band, uint8_t width)
+{
+	memset(chan, 0, sizeof(*chan));
+	chan->channel = center;
+	chan->primary_channel = primary;
+	chan->band_type = band;
+	chan->band_width = width;
+
+	uint32_t centerFreq;
+	uint32_t primaryFreq;
+	if (band == RTW89_BAND_2G) {
+		centerFreq = center == 14 ? 2484 : 2407 + center * 5;
+		primaryFreq = primary == 14 ? 2484 : 2407 + primary * 5;
+		chan->subband_type = RTW89_CH_2G;
+	} else {
+		centerFreq = 5000 + center * 5;
+		primaryFreq = 5000 + primary * 5;
+		if (center >= 149)
+			chan->subband_type = RTW89_CH_5G_BAND_4;
+		else if (center >= 100)
+			chan->subband_type = RTW89_CH_5G_BAND_3;
+		else
+			chan->subband_type = RTW89_CH_5G_BAND_1;
+	}
+	chan->freq = centerFreq;
+
+	// RTW89_SC_DONT_CARE 0, _20_UPPER 1, _20_LOWER 2 (core.h:1011-1013)
+	switch (width) {
+		case RTW89_CHANNEL_WIDTH_40:
+			chan->pri_ch_idx = primaryFreq > centerFreq ? 1 : 2;
+			break;
+		case RTW89_CHANNEL_WIDTH_80:
+			if (primaryFreq > centerFreq)
+				chan->pri_ch_idx = 1 + (primaryFreq - centerFreq - 10) / 20 * 2;
+			else
+				chan->pri_ch_idx = 2 + (centerFreq - primaryFreq - 10) / 20 * 2;
+			break;
+		default:
+			chan->pri_ch_idx = 0;
+			break;
+	}
 }
 
 
@@ -336,9 +390,6 @@ rtwx_phy_init_bb_reg(struct rtwx_softc* sc)
 #define BB_GAIN_CFG_TYPE(addr)		(((addr) >> 24) & 0xff)
 
 /* enum rtw89_bandwidth (core.h:948-953), rtw89_phy_bb_rxsc_start_idx */
-#define RTW89_CHANNEL_WIDTH_20		0
-#define RTW89_CHANNEL_WIDTH_40		1
-#define RTW89_CHANNEL_WIDTH_80		2
 #define RTW89_CHANNEL_WIDTH_160		3
 #define RTW89_BB_RXSC_START_IDX_FULL	0
 #define RTW89_BB_RXSC_START_IDX_20		1
