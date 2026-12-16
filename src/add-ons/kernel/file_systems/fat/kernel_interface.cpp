@@ -384,8 +384,10 @@ dosfs_identify_partition(int fd, partition_data* partition, void** _cookie)
 		return status;
 
 	// partially set up a msdosfsmount, enough to read the volume label from the root directory
+	// cleared so that no field parse_bpb() or read_label() reads is left
+	// uninitialized, as pm_curfat once was
 	msdosfsmount dummyVolume;
-	dummyVolume.pm_mountp = NULL;
+	memset(&dummyVolume, 0, sizeof(dummyVolume));
 	switch (type) {
 		case fat12:
 			dummyVolume.pm_fatmask = FAT12_MASK;
