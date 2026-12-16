@@ -352,6 +352,7 @@ private:
 			void				_UpdateIterators(off_t offset, off_t nextOffset,
 									uint16 keyIndex, uint16 splitAt,
 									int8 change);
+			void				_NodeReused();
 			void				_AddIterator(TreeIterator* iterator);
 			void				_RemoveIterator(TreeIterator* iterator);
 
@@ -433,7 +434,8 @@ private:
 			uint16				fNumDuplicates;
 			bool				fIsFragment;
 			off_t				fNodesVisited;
-									// since the last Goto() or Find()
+									// since the last Goto() or Find(), or
+									// since a node has been reused
 };
 
 

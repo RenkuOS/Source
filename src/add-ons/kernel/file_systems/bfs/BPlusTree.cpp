@@ -572,6 +572,7 @@ CachedNode::Allocate(Transaction& transaction, bplustree_node** _node,
 		// set new free node pointer
 		header->free_node_pointer = fNode->left_link;
 		fNode->Initialize();
+		fTree->_NodeReused();
 		return B_OK;
 	}
 
@@ -1028,6 +1029,21 @@ BPlusTree::_AddIterator(TreeIterator* iterator)
 {
 	MutexLocker _(fIteratorLock);
 	fIterators.Add(iterator);
+}
+
+
+/*!	Called when a node from the free list is used again: an iterator that has
+	already visited it may rightly come across it once more.
+*/
+void
+BPlusTree::_NodeReused()
+{
+	MutexLocker _(fIteratorLock);
+
+	SinglyLinkedList<TreeIterator>::ConstIterator iterator
+		= fIterators.GetIterator();
+	while (iterator.HasNext())
+		iterator.Next()->fNodesVisited = 0;
 }
 
 
