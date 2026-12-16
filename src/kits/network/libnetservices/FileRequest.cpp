@@ -8,6 +8,7 @@
 
 
 #include <stdlib.h>
+#include <string.h>
 
 #include <Directory.h>
 #include <File.h>
@@ -45,17 +46,24 @@ BFileRequest::Result() const
 status_t
 BFileRequest::_ProtocolLoop()
 {
-	BNode node(fUrl.Path().String());
+	// The path of a file: URL is percent-encoded (RFC 8089, RFC 3986 section
+	// 2.1). Decode it, but leave "+" alone: it is not a space in a path.
+	BString path = BUrl::UrlDecode(fUrl.Path(), true);
+	if ((size_t)path.Length() != strlen(path.String()))
+		return B_BAD_VALUE;
+			// %00 would cut the path short
+
+	BNode node(path.String());
 
 	if (node.IsSymLink()) {
 		// Traverse the symlink and start over
-		BEntry entry(fUrl.Path().String(), true);
+		BEntry entry(path.String(), true);
 		node = BNode(&entry);
 	}
 
 	ssize_t transferredSize = 0;
 	if (node.IsFile()) {
-		BFile file(fUrl.Path().String(), B_READ_ONLY);
+		BFile file(path.String(), B_READ_ONLY);
 		status_t error = file.InitCheck();
 		if (error != B_OK)
 			return error;
@@ -63,7 +71,7 @@ BFileRequest::_ProtocolLoop()
 		BNodeInfo info(&file);
 		char mimeType[B_MIME_TYPE_LENGTH + 1];
 		if (info.GetType(mimeType) != B_OK)
-			update_mime_info(fUrl.Path().String(), false, true, false);
+			update_mime_info(path.String(), false, true, false);
 		if (info.GetType(mimeType) == B_OK)
 			fResult.SetContentType(mimeType);
 
