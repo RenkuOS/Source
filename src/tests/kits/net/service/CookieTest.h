@@ -44,6 +44,7 @@ public:
 			void			ExpireParsingTest();
 			void			PathMatchingTest();
 			void			DomainMatchingTest();
+			void			IpAddressDomainTest();
 			void			MaxAgeParsingTest();
 			void			ExpirationDateTest();
 

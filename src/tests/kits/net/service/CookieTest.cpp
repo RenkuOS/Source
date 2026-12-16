@@ -704,6 +704,37 @@ CookieTest::DomainMatchingTest()
 }
 
 
+// RFC 6265 section 5.1.3: an IP address domain-matches only itself.
+void
+CookieTest::IpAddressDomainTest()
+{
+	BNetworkCookieJar jar;
+
+	// A server at 10.0.0.1 can't set a cookie for 0.0.1, which would be
+	// sent to every address ending in .0.0.1.
+	const BUrl server("http://10.0.0.1/", true);
+	CPPUNIT_ASSERT(jar.AddCookie("a=1; Domain=0.0.1", server) != B_OK);
+	CPPUNIT_ASSERT(jar.AddCookie("b=1; Domain=10.0.0.1", server) == B_OK);
+
+	// A cookie for the host 0.0.1 is not valid for 10.0.0.1, and the jar
+	// does not look for cookies of 0.0.1 when asked for 10.0.0.1.
+	const BUrl other("http://0.0.1/", true);
+	BNetworkCookie cookie("c=1; Domain=0.0.1", other);
+	CPPUNIT_ASSERT(cookie.IsValidForUrl(other));
+	CPPUNIT_ASSERT(!cookie.IsValidForUrl(server));
+
+	CPPUNIT_ASSERT(jar.AddCookie("c=1; Domain=0.0.1", other) == B_OK);
+	CPPUNIT_ASSERT(_GetCookie(jar, server, "c") == NULL);
+	CPPUNIT_ASSERT(_GetCookie(jar, server, "b") != NULL);
+	CPPUNIT_ASSERT(_GetCookie(jar, other, "c") != NULL);
+
+	// Host names still match their subdomains.
+	const BUrl name("http://www.example.com/", true);
+	BNetworkCookie named("d=1; Domain=example.com", name);
+	CPPUNIT_ASSERT(named.IsValidForUrl(BUrl("http://a.example.com/", true)));
+}
+
+
 void
 CookieTest::MaxAgeParsingTest()
 {
@@ -957,6 +988,8 @@ CookieTest::AddTests(BTestSuite& parent)
 		"CookieTest::PathMatchingTest", &CookieTest::PathMatchingTest));
 	suite.addTest(new CppUnit::TestCaller<CookieTest>(
 		"CookieTest::DomainMatchingTest", &CookieTest::DomainMatchingTest));
+	suite.addTest(new CppUnit::TestCaller<CookieTest>(
+		"CookieTest::IpAddressDomainTest", &CookieTest::IpAddressDomainTest));
 	suite.addTest(new CppUnit::TestCaller<CookieTest>(
 		"CookieTest::MaxAgeParsingTest", &CookieTest::MaxAgeParsingTest));
 	suite.addTest(new CppUnit::TestCaller<CookieTest>(
