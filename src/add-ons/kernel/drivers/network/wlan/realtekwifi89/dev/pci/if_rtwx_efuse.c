@@ -293,16 +293,23 @@ rtwx_8852b_read_efuse(struct rtwx_softc* sc, const uint8_t* map)
 	efuse->thermal[0] = map[EFUSE_8852B_PATH_A_THERM];
 	efuse->thermal[1] = map[EFUSE_8852B_PATH_B_THERM];
 
-	// _decode_efuse_gain() counts an offset as valid unless it is 0xff
-	// (rtw8852b_common.c:206-239)
-	static const uint16_t kGainOffsets[] = {
+	// rtw8852bx_efuse_parsing_gain_offset() with _decode_efuse_gain()
+	// (rtw8852b_common.c:206-239): per gain offset band, path A in the
+	// high, path B in the low signed nibble; valid unless 0xff
+	static const uint16_t kGainOffsets[RTWX_GAIN_OFFSET_NR] = {
 		EFUSE_8852B_RX_GAIN_2G_CCK, EFUSE_8852B_RX_GAIN_2G_OFDM,
 		EFUSE_8852B_RX_GAIN_5G_LOW, EFUSE_8852B_RX_GAIN_5G_MID,
 		EFUSE_8852B_RX_GAIN_5G_HIGH,
 	};
+	struct rtwx_efuse_gain* gain = &sc->sc_efuse_gain;
 	bool gainValid = false;
-	for (size_t i = 0; i < nitems(kGainOffsets); i++)
-		gainValid |= map[kGainOffsets[i]] != 0xff;
+	for (size_t i = 0; i < nitems(kGainOffsets); i++) {
+		uint8_t data = map[kGainOffsets[i]];
+		gain->offset[0][i] = (int8_t)(data & 0xf0) >> 4;
+		gain->offset[1][i] = (int8_t)(data << 4) >> 4;
+		gainValid |= data != 0xff;
+	}
+	gain->offset_valid = gainValid;
 
 	RTWX_LOG("efuse: MAC address %02x:%02x:%02x:%02x:%02x:%02x",
 		efuse->addr[0], efuse->addr[1], efuse->addr[2], efuse->addr[3],
@@ -452,14 +459,33 @@ rtwx_parse_phycap_map(struct rtwx_softc* sc)
 	// rtw8852bx_phycap_parsing_thermal_trim(), _pa_bias_trim()
 	static const uint32_t kThermalTrim[2] = { 0x5DF, 0x5DC };
 	static const uint32_t kPaBiasTrim[2] = { 0x5DE, 0x5DB };
+	struct rtwx_power_trim* trim = &sc->sc_pwr_trim;
+	for (int path = 0; path < 2; path++) {
+		trim->thermal_trim[path] = map[kThermalTrim[path] - base];
+		trim->pa_bias_trim[path] = map[kPaBiasTrim[path] - base];
+		trim->pg_thermal_trim |= trim->thermal_trim[path] != 0xff;
+		trim->pg_pa_bias_trim |= trim->pa_bias_trim[path] != 0xff;
+	}
 
-	// rtw8852bx_phycap_parsing_gain_comp()
-	static const uint32_t kGainComp[] = {
-		0x5BB, 0x5BA, 0x5B9, 0x5B8, 0x590, 0x58F, 0x58E, 0x58D
+	// rtw8852bx_phycap_parsing_gain_comp() (rtw8852b_common.c:409-432):
+	// per path and subband (2G, 5G band 1, unused, 3, 4), the low signed
+	// nibble
+	static const uint32_t kGainComp[2][RTWX_SUBBAND_2GHZ_5GHZ_NR] = {
+		{ 0x5BB, 0x5BA, 0, 0x5B9, 0x5B8 },
+		{ 0x590, 0x58F, 0, 0x58E, 0x58D },
 	};
+	struct rtwx_efuse_gain* gain = &sc->sc_efuse_gain;
 	bool gainComp = false;
-	for (size_t i = 0; i < nitems(kGainComp); i++)
-		gainComp |= map[kGainComp[i] - base] != 0xff;
+	for (int path = 0; path < 2; path++) {
+		for (int i = 0; i < RTWX_SUBBAND_2GHZ_5GHZ_NR; i++) {
+			if (kGainComp[path][i] == 0)
+				continue;
+			uint8_t data = map[kGainComp[path][i] - base];
+			gain->comp[path][i] = (int8_t)(data << 4) >> 4;
+			gainComp |= data != 0xff;
+		}
+	}
+	gain->comp_valid = gainComp;
 
 	RTWX_LOG("efuse: power calibration %s (0x%02x at 0x%x), efuse cv 0x%x "
 		"(0x%02x at 0x%x)", sc->sc_efuse.power_k_valid ? "valid" : "absent",

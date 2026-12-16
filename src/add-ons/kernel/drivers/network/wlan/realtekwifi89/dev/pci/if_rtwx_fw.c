@@ -785,6 +785,13 @@ rtwx_mac_setup_phycap(struct rtwx_softc* sc)
 		return B_BAD_DATA;
 	}
 
+	// rtw89_mac_setup_phycap_part0() (mac.c:3227-3270): RX on path B only
+	// if the firmware reports one RX antenna; the chip has two streams
+	uint32_t rxNss = FIELD_GET(RTW89_C2HREG_PHYCAP_W0_RX_NSS, c2h[0]);
+	sc->sc_rx_nss = rxNss != 0 ? min_c(rxNss, 2) : 2;
+	sc->sc_antenna_rx
+		= FIELD_GET(RTW89_C2HREG_PHYCAP_W3_ANT_RX_NUM, c2h[3]) == 1 ? 2 : 0;
+
 	RTWX_LOG("phycap: rx nss %u, tx nss %u, bw %u, protocol %u, nic %u, wl "
 		"func %u, hw type %u, antennas tx %u rx %u, band sel %u",
 		FIELD_GET(RTW89_C2HREG_PHYCAP_W0_RX_NSS, c2h[0]),

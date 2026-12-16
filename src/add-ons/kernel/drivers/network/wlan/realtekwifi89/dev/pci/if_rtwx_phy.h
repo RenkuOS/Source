@@ -85,4 +85,42 @@ struct rtwx_chan {
 };
 
 
+/*!	The parts of struct rtw89_phy_efuse_gain (core.h:7295-7305) the 8852B
+	uses: RX gain offsets per path and gain offset band (2G CCK, 2G OFDM,
+	5G low, mid, high), the gain compensation per path and subband, and
+	the bases read after the BB table.
+*/
+#define RTWX_GAIN_OFFSET_NR			5
+#define RTWX_SUBBAND_2GHZ_5GHZ_NR	5
+struct rtwx_efuse_gain {
+	bool		offset_valid;
+	bool		comp_valid;
+	int8_t		offset[RTWX_RF_PATH_NUM][RTWX_GAIN_OFFSET_NR];
+	int8_t		offset_base;
+	int8_t		rssi_base;
+	int8_t		comp[RTWX_RF_PATH_NUM][RTWX_SUBBAND_2GHZ_5GHZ_NR];
+};
+
+/* The parts of struct rtw89_power_trim_info (core.h:6955-6963) */
+struct rtwx_power_trim {
+	bool		pg_thermal_trim;
+	bool		pg_pa_bias_trim;
+	uint8_t		thermal_trim[RTWX_RF_PATH_NUM];
+	uint8_t		pa_bias_trim[RTWX_RF_PATH_NUM];
+};
+
+
+/*!	struct rtw89_txpwr_byrate (core.h:825-832) for one band and the first
+	bandwidth: CCK, OFDM, MCS and HE DCM rates per OFDMA and stream count,
+	and the rate offsets.
+*/
+struct rtwx_txpwr_byrate {
+	int8_t		cck[4];
+	int8_t		ofdm[8];
+	int8_t		mcs[2][4][16];
+	int8_t		hedcm[2][2][4];
+	int8_t		offset[8];
+};
+
+
 #endif	/* _IF_RTWX_PHY_H_ */

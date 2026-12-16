@@ -102,6 +102,15 @@ struct rtwx_softc {
 	struct rtwx_dack_info	sc_dack;
 	struct rtwx_iqk_info	sc_iqk;
 	uint8_t				sc_dpk_gs;
+
+	// stage 2d, channel and TX power
+	struct rtwx_efuse_gain	sc_efuse_gain;
+	struct rtwx_power_trim	sc_pwr_trim;
+	uint8_t				sc_antenna_rx;	// 0 (both) or RF_B, from phycap
+	uint8_t				sc_rx_nss;
+	struct rtwx_txpwr_byrate	sc_byr[2];	// 2 GHz, 5 GHz
+	bool				sc_byr_loaded;
+	char				sc_failstep[24];
 };
 
 
@@ -362,6 +371,21 @@ status_t	rtwx_rfk_rck(struct rtwx_softc* sc);
 status_t	rtwx_rfk_dack(struct rtwx_softc* sc);
 status_t	rtwx_rfk_rx_dck(struct rtwx_softc* sc);
 status_t	rtwx_rfk_iqk(struct rtwx_softc* sc);
+
+/* if_rtwx_chan.c */
+status_t	rtwx_set_channel(struct rtwx_softc* sc, const struct rtwx_chan* chan,
+				uint32_t* _lck);
+void		rtwx_bb_sethw(struct rtwx_softc* sc);
+void		rtwx_bb_cfg_txrx_path(struct rtwx_softc* sc);
+void		rtwx_power_trim(struct rtwx_softc* sc);
+
+/* if_rtwx_txpwr.c */
+status_t	rtwx_set_txpwr(struct rtwx_softc* sc, const struct rtwx_chan* chan);
+void		rtwx_set_txpwr_ctrl(struct rtwx_softc* sc);
+void		rtwx_init_txpwr_unit(struct rtwx_softc* sc);
+
+/* if_rtwx_coex.c */
+status_t	rtwx_coex_init_wl_only(struct rtwx_softc* sc);
 
 /* if_rtwx_efuse.c */
 status_t	rtwx_efuse_read_fw_secure(struct rtwx_softc* sc);

@@ -5,7 +5,7 @@
 
 /*!	realtekwifi89: the Realtek RTL8852BE (PCI 10ec:b852, chip RTL8852B).
 
-	Stage 2c does what rtw89 does at probe time, then what it does when the
+	Stage 2d does what rtw89 does at probe time, then what it does when the
 	interface comes up, as far as that runs without interrupts: at attach
 	it logs the PCI configuration and the chip registers ("before"), reads
 	the chip version, powers the MAC on, sets up the DMA rings, downloads
@@ -16,7 +16,10 @@
 	link engine, flow control, DMAC, CMAC, error masks, BB/RF enable),
 	applies the BB, BB gain, radio and NCTL tables of the firmware
 	elements, reads an RF register and the thermal meter back, runs the RF
-	calibrations (RCK, DACK, RX DCK, IQK), then stops the DMA, stops the WCPU, powers the MAC off, logs the same
+	calibrations (RCK, DACK, RX DCK), sets the TX power reference and
+	the Wi-Fi only coexistence, hops over channels 1, 6, 11, 36 and 149
+	with TX power from the firmware elements and the RX DCK and IQK on
+	each, then stops the DMA, stops the WCPU, powers the MAC off, logs the same
 	registers ("after") and fails the attach, so that no interface is
 	published.
 
@@ -45,7 +48,7 @@
 	it set. No interrupt handler, no net80211.
 
 	Every line starts with "rtwx: ", and the last one is the stage result,
-	"RTWX-STAGE 2c OK" or "RTWX-STAGE 2c FAIL <step>".
+	"RTWX-STAGE 2d OK" or "RTWX-STAGE 2d FAIL <step>".
 
 	The register meanings come from the rtw89 driver of Linux v7.3.9; the
 	comments name the file and line.
@@ -729,6 +732,65 @@ rtwx_log_host_interrupt_masks(struct rtwx_softc* sc)
 }
 
 
+/*!	Sets 20 MHz channels 1, 6, 11, 36 and 149 in turn, as rtw89_set_channel()
+	(core.c:600-619) does, reads RF register 0x18 of both dies and paths
+	back, then runs the calibrations of rtw8852b_rfk_channel()
+	(rtw8852b.c:711-729), which rtw89 runs when a station associates on a
+	channel: RX DCK and IQK; its TSSI and DPK are not ported yet. A failed
+	channel switch stops the hops; a failed calibration is reported and
+	the hops go on. Returns the first failure.
+*/
+static const char*
+rtwx_hop_channels(struct rtwx_softc* sc)
+{
+	static const uint8_t kChannels[] = { 1, 6, 11, 36, 149 };
+	const char* failure = NULL;
+
+	for (size_t i = 0; i < nitems(kChannels); i++) {
+		uint8_t ch = kChannels[i];
+		struct rtwx_chan chan;
+		rtwx_chan_create(&chan, ch, ch, ch <= 14 ? RTW89_BAND_2G
+			: RTW89_BAND_5G, RTW89_CHANNEL_WIDTH_20);
+
+		bigtime_t start = system_time();
+		uint32_t lck = 0;
+		status_t status = rtwx_set_channel(sc, &chan, &lck);
+		RTWX_LOG("chan %u (%u MHz): set_channel %s, %" B_PRId64 " ms; RF 0x18 "
+			"A 0x%05x/0x%05x B 0x%05x/0x%05x (analog/digital); LO %s%s", ch,
+			chan.freq, status == B_OK ? "ok" : strerror(status),
+			rtwx_elapsed_ms(start),
+			rtwx_rf_read(sc, 0, RR_CFGCH, RFREG_MASK),
+			rtwx_rf_read(sc, 0, RR_CFGCH_V1, RFREG_MASK),
+			rtwx_rf_read(sc, 1, RR_CFGCH, RFREG_MASK),
+			rtwx_rf_read(sc, 1, RR_CFGCH_V1, RFREG_MASK),
+			(lck & BIT(3)) != 0 ? "TIMEOUT" : rtwx_rf_read(sc, 0, RR_SYNFB,
+				RR_SYNFB_LK) != 0 ? "locked" : "NOT LOCKED",
+			(lck & 7) != 0 ? " (after the lock check fixes)" : "");
+		if (sc->sc_gone)
+			return "device-gone";
+		if (status != B_OK) {
+			snprintf(sc->sc_failstep, sizeof(sc->sc_failstep), "chan-%u", ch);
+			return sc->sc_failstep;
+		}
+
+		start = system_time();
+		status_t dck = rtwx_rfk_rx_dck(sc);
+		status_t iqk = rtwx_rfk_iqk(sc);
+		RTWX_LOG("chan %u: rfk rx dck %s, iqk %s, %" B_PRId64 " ms", ch,
+			dck == B_OK ? "ok" : strerror(dck),
+			iqk == B_OK ? "ok" : "FAILED", rtwx_elapsed_ms(start));
+		if (sc->sc_gone)
+			return "device-gone";
+		if ((dck != B_OK || iqk != B_OK) && failure == NULL) {
+			snprintf(sc->sc_failstep, sizeof(sc->sc_failstep), "rfk-%s-ch%u",
+				dck != B_OK ? "rxdck" : "iqk", ch);
+			failure = sc->sc_failstep;
+		}
+	}
+	return failure;
+}
+
+
 /*!	rtw89_core_start() (core.c:6646-6713) as far as it runs without
 	interrupts, after the probe has powered the chip off again
 	(core.c:7422):
@@ -742,15 +804,18 @@ rtwx_log_host_interrupt_masks(struct rtwx_softc* sc)
 	   enable_imr_ax() for the DMAC and CMAC 0, err_imr_ctrl_ax(),
 	   set_host_rpr_ax()), rtw89_mac_feat_init() (nothing for BA CAM v0,
 	   mac.c:4082-4102), the PCIe mac_post_init and the offload config H2C,
-	 - rtw89_btc_ntfy_poweron(): not done; WL-only coexistence comes later,
+	 - rtw89_btc_ntfy_poweron(): not done (no BT); rtw89_btc_ntfy_init()
+	   as the Wi-Fi only set up of DESIGN 5.1,
 	 - rtw89_chip_reset_bb_rf() (mac.h:1377-1391): disable, then enable,
 	 - rtw89_phy_init_bb_reg() and rtw89_phy_init_rf_reg() with the
 	   tables of the firmware elements (core.c:6679-6681), and the NCTL
 	   table of rtw89_phy_dm_init() (core.c:6685),
 	 - after the PHY init: rtw89_mac_cfg_ppdu_status_bands() and
 	   rtw89_mac_update_rts_threshold() (core.c:6688-6690),
+	 - of rtw89_phy_dm_init(): BB settings, NCTL, RF calibration (RCK,
+	   DACK, RX DCK), TX power reference, power trim, TX/RX path,
 	 - then, as checks: an RF register read back on both paths and the
-	   thermal meter.
+	   thermal meter, and channel hops with their calibrations.
 	rtw89_hci_start(), which enables the interrupts, and everything after
 	it are not done.
 */
@@ -786,7 +851,7 @@ rtwx_start_chip(struct rtwx_softc* sc, const struct rtwx_firmware* firmware)
 	// rtw89_phy_init_bb_reg() (phy.c:1885-1911); bb_postinit is NULL for
 	// the 8852B (rtw8852b.c:850)
 	RTWX_STEP("bb-table", rtwx_phy_init_bb_reg(sc));
-	RTWX_LOG("init: TX power unit init deferred to the TX power stage");
+	rtwx_init_txpwr_unit(sc);
 	RTWX_STEP("bb-gain", rtwx_phy_init_bb_gain(sc));
 	rtwx_phy_bb_reset(sc);
 
@@ -794,17 +859,26 @@ rtwx_start_chip(struct rtwx_softc* sc, const struct rtwx_firmware* firmware)
 	RTWX_STEP("rf-table-a", rtwx_phy_init_rf_reg(sc, 0));
 	RTWX_STEP("rf-table-b", rtwx_phy_init_rf_reg(sc, 1));
 
-	// of rtw89_phy_dm_init() (phy.c:8235-8261), the NCTL table and the RF
-	// calibrations of rtw8852b_rfk_init() (rtw8852b.c:697-709), on the
-	// default channel, 2 GHz channel 1, 20 MHz (core.c:396-400);
-	// rtw89_btc_ntfy_init() before it is not done
-	RTWX_STEP("rf-nctl", rtwx_phy_init_rf_nctl(sc));
+	// rtw89_btc_ntfy_init() (core.c:6683), Wi-Fi only
+	RTWX_STEP("coex", rtwx_coex_init_wl_only(sc));
+
+	// of rtw89_phy_dm_init() (phy.c:8235-8261): the BB settings, the NCTL
+	// table, the RF calibrations of rtw8852b_rfk_init() (rtw8852b.c:
+	// 697-709), the TX power reference, the power trim and the TX/RX path,
+	// on the default channel, 2 GHz channel 1, 20 MHz (core.c:396-400).
+	// The dynamic mechanisms (DIG, CFO, EDCCA, environment monitor, PHY
+	// status parsing) are not started yet.
 	rtwx_chan_create(&sc->sc_chan, 1, 1, RTW89_BAND_2G,
 		RTW89_CHANNEL_WIDTH_20);
+	rtwx_bb_sethw(sc);
+	RTWX_STEP("rf-nctl", rtwx_phy_init_rf_nctl(sc));
 	rtwx_rfk_dpk_init(sc);
 	RTWX_STEP("rfk-rck", rtwx_rfk_rck(sc));
 	RTWX_STEP("rfk-dack", rtwx_rfk_dack(sc));
 	RTWX_STEP("rfk-rxdck", rtwx_rfk_rx_dck(sc));
+	rtwx_set_txpwr_ctrl(sc);
+	rtwx_power_trim(sc);
+	rtwx_bb_cfg_txrx_path(sc);
 
 	RTWX_STEP("mac-ppdu-status", rtwx_mac_cfg_ppdu_status(sc));
 	rtwx_mac_update_rts_threshold(sc);
@@ -815,14 +889,10 @@ rtwx_start_chip(struct rtwx_softc* sc, const struct rtwx_firmware* firmware)
 	RTWX_STEP("rf-readback", rtwx_rf_readback(sc));
 	RTWX_STEP("thermal", rtwx_rf_read_thermal(sc));
 
-	// rtw8852b_rfk_channel() (rtw8852b.c:711-729), which rtw89 runs when a
-	// station associates on a channel: RX DCK and IQK; TSSI and DPK are
-	// not ported yet. Here on the default channel.
-	RTWX_STEP("rfk-rxdck", rtwx_rfk_rx_dck(sc));
-	RTWX_STEP("rfk-iqk", rtwx_rfk_iqk(sc));
+	failure = rtwx_hop_channels(sc);
 
 	rtwx_log_host_interrupt_masks(sc);
-	return NULL;
+	return failure;
 }
 
 
@@ -1034,7 +1104,8 @@ rtwx_attach(device_t dev)
 	sc->sc_dev = dev;
 	sc->sc_mmio_area = -1;
 
-	RTWX_LOG("%s: stage 2c (MAC init, PHY tables, RF calibration), PCI "
+	RTWX_LOG("%s: stage 2d (MAC init, PHY tables, RF calibration, channels), "
+		"PCI "
 		"%u:%u.%u, %04x:%04x, subsystem %04x:%04x, revision 0x%02x",
 		gDriverName,
 		pci_get_bus(dev), pci_get_slot(dev), pci_get_function(dev),
@@ -1091,9 +1162,9 @@ rtwx_attach(device_t dev)
 		firmware_put(firmware, FIRMWARE_UNLOAD);
 
 	if (failure == NULL)
-		RTWX_LOG("RTWX-STAGE 2c OK");
+		RTWX_LOG("RTWX-STAGE 2d OK");
 	else
-		RTWX_LOG("RTWX-STAGE 2c FAIL %s", failure);
+		RTWX_LOG("RTWX-STAGE 2d FAIL %s", failure);
 
 	// The probe stages never attach: no interface is published.
 	return ENXIO;

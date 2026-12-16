@@ -1217,4 +1217,246 @@
 #define R_UPD_CLK_ADC 0x0700	/* reg.h:8886 */
 
 
+/*
+ * Stage 2d, channel, TX power and Wi-Fi only coexistence: the MAC, BB and
+ * RF registers the 8852B channel switch, TX power and coexistence init
+ * use, taken mechanically from reg.h and coex.h (the comment gives the
+ * line); BB addresses are relative to RTW89_PHY_CR_BASE. R_AX_LTE_SW_CFG_*
+ * are offsets behind the LTE indirect access, not MMIO addresses.
+ */
+#define BTC_BREAK_PARAM 0xf0ffffff	/* reg.h:3671 */
+#define B_ADC_FIFO_RST GENMASK(31, 24)	/* reg.h:9318 */
+#define B_ANT_RX_1RCCA_SEG0 GENMASK(17, 14)	/* reg.h:9706 */
+#define B_ANT_RX_1RCCA_SEG1 GENMASK(21, 18)	/* reg.h:9705 */
+#define B_ANT_RX_BT_SEG0 GENMASK(25, 22)	/* reg.h:9704 */
+#define B_ANT_RX_SEG0 GENMASK(3, 0)	/* reg.h:9716 */
+#define B_ASSIGN_SBD_OPT_EN_V1 BIT(31)	/* reg.h:9505 */
+#define B_AX_BAND_MODE BIT(4)	/* reg.h:2593 */
+#define B_AX_BTCCA_BRK_TXOP_EN BIT(9)	/* reg.h:2281 */
+#define B_AX_BTMODE_MASK GENMASK(7, 6)	/* reg.h:93 */
+#define B_AX_BT_CNT_RST BIT(16)	/* reg.h:3686 */
+#define B_AX_BT_RPT_SAMPLE_RATE_MASK GENMASK(5, 0)	/* reg.h:3759 */
+#define B_AX_CHECK_CCK_EN BIT(0)	/* reg.h:2596 */
+#define B_AX_ENBT BIT(5)	/* reg.h:98 */
+#define B_AX_GNT_BT_BB_S0_SW_CTRL BIT(10)	/* reg.h:3792 */
+#define B_AX_GNT_BT_BB_S1_SW_CTRL BIT(26)	/* reg.h:3780 */
+#define B_AX_GNT_BT_POLARITY BIT(8)	/* reg.h:3680 */
+#define B_AX_GNT_BT_RFC_S0_SW_CTRL BIT(14)	/* reg.h:3788 */
+#define B_AX_GNT_BT_RFC_S1_SW_CTRL BIT(30)	/* reg.h:3776 */
+#define B_AX_GNT_WL_BB_S0_SW_CTRL BIT(8)	/* reg.h:3794 */
+#define B_AX_GNT_WL_BB_S0_SW_VAL BIT(9)	/* reg.h:3793 */
+#define B_AX_GNT_WL_BB_S1_SW_CTRL BIT(24)	/* reg.h:3782 */
+#define B_AX_GNT_WL_BB_S1_SW_VAL BIT(25)	/* reg.h:3781 */
+#define B_AX_GNT_WL_RFC_S0_SW_CTRL BIT(12)	/* reg.h:3790 */
+#define B_AX_GNT_WL_RFC_S0_SW_VAL BIT(13)	/* reg.h:3789 */
+#define B_AX_GNT_WL_RFC_S1_SW_CTRL BIT(28)	/* reg.h:3778 */
+#define B_AX_GNT_WL_RFC_S1_SW_VAL BIT(29)	/* reg.h:3777 */
+#define B_AX_PTA_WL_PRI_MASK_BCNQ BIT(8)	/* reg.h:3646 */
+#define B_AX_PTA_WL_TX_EN BIT(1)	/* reg.h:3658 */
+#define B_AX_PWR_REF GENMASK(27, 10)	/* reg.h:3495 */
+#define B_AX_PWR_UL_TB_1T_MASK GENMASK(4, 0)	/* reg.h:3537 */
+#define B_AX_PWR_UL_TB_2T_MASK GENMASK(4, 0)	/* reg.h:3541 */
+#define B_AX_PWR_UL_TB_CTRL_EN BIT(31)	/* reg.h:3535 */
+#define B_AX_RTK_BT_ENABLE BIT(0)	/* reg.h:3754 */
+#define B_AX_RTS_LIMIT_IN_OFDM6 BIT(1)	/* reg.h:2595 */
+#define B_AX_STATIS_BT_EN BIT(2)	/* reg.h:3694 */
+#define B_AX_WL_ACT_MSK BIT(3)	/* reg.h:3693 */
+#define B_AX_WL_RX_CTRL BIT(8)	/* reg.h:3803 */
+#define B_AX_WMAC_RFMOD_MASK GENMASK(1, 0)	/* reg.h:2172 */
+#define B_BTC_PRI_MASK_TX_RESP_V1 BIT(3)	/* reg.h:3675 */
+#define B_BT_DYN_DC_EST_EN_MSK BIT(31)	/* reg.h:9503 */
+#define B_BT_SHARE BIT(14)	/* reg.h:9713 */
+#define B_CHBW_MOD_PRICH GENMASK(11, 8)	/* reg.h:9715 */
+#define B_CHBW_MOD_SBW GENMASK(13, 12)	/* reg.h:9714 */
+#define B_CH_IDX_SEG0 GENMASK(23, 16)	/* reg.h:8905 */
+#define B_DPD_PWR_CW GENMASK(17, 9)	/* reg.h:9871 */
+#define B_DPD_REF GENMASK(8, 0)	/* reg.h:9872 */
+#define B_DPD_TSSI_CW GENMASK(26, 18)	/* reg.h:9870 */
+#define B_ENABLE_CCK BIT(5)	/* reg.h:8890 */
+#define B_FC0_BW_INV GENMASK(6, 0)	/* reg.h:9707 */
+#define B_FC0_BW_SET GENMASK(31, 30)	/* reg.h:9703 */
+#define B_GNT_BT_WGT_EN BIT(21)	/* reg.h:9025 */
+#define B_MAC_SEL_MOD GENMASK(4, 2)	/* reg.h:8949 */
+#define B_P0_EN_SOUND_WO_NDP BIT(1)	/* reg.h:9058 */
+#define B_P0_RFMODE_FTM_RX GENMASK(11, 0)	/* reg.h:9097 */
+#define B_P0_RFMODE_ORI_RX_ALL GENMASK(23, 12)	/* reg.h:9095 */
+#define B_P0_RFMODE_ORI_TXRX_FTM_TX GENMASK(31, 4)	/* reg.h:9092 */
+#define B_P0_RPL1_20_MASK GENMASK(15, 8)	/* reg.h:9725 */
+#define B_P0_RPL1_40_MASK GENMASK(23, 16)	/* reg.h:9724 */
+#define B_P0_RPL1_41_MASK GENMASK(31, 24)	/* reg.h:9723 */
+#define B_P0_RPL1_BIAS_MASK GENMASK(7, 0)	/* reg.h:9728 */
+#define B_P0_RPL1_MASK 0xffffff00	/* reg.h:9726 */
+#define B_P0_RPL1_SHIFT 8	/* reg.h:9727 */
+#define B_P0_RTL2_42_MASK GENMASK(7, 0)	/* reg.h:9733 */
+#define B_P0_RTL2_80_MASK GENMASK(15, 8)	/* reg.h:9732 */
+#define B_P0_RTL2_81_MASK GENMASK(23, 16)	/* reg.h:9731 */
+#define B_P0_RTL2_8A_MASK GENMASK(31, 24)	/* reg.h:9730 */
+#define B_P0_RTL3_82_MASK GENMASK(7, 0)	/* reg.h:9738 */
+#define B_P0_RTL3_83_MASK GENMASK(15, 8)	/* reg.h:9737 */
+#define B_P0_RTL3_84_MASK GENMASK(23, 16)	/* reg.h:9736 */
+#define B_P0_RTL3_89_MASK GENMASK(31, 24)	/* reg.h:9735 */
+#define B_P0_TXPW_RSTB_TSSI BIT(31)	/* reg.h:9938 */
+#define B_P1_EN_SOUND_WO_NDP BIT(1)	/* reg.h:9412 */
+#define B_P1_RFMODE_FTM_RX GENMASK(11, 0)	/* reg.h:9438 */
+#define B_P1_RFMODE_ORI_RX_ALL GENMASK(23, 12)	/* reg.h:9436 */
+#define B_P1_RFMODE_ORI_TXRX_FTM_TX GENMASK(31, 4)	/* reg.h:9433 */
+#define B_P1_TXPW_RSTB_TSSI BIT(31)	/* reg.h:10099 */
+#define B_PATH0_5MDET_EN BIT(12)	/* reg.h:9784 */
+#define B_PATH0_BAND_SEL_MSK_V1 BIT(17)	/* reg.h:9628 */
+#define B_PATH0_BTG_PATH_V1 BIT(22)	/* reg.h:9633 */
+#define B_PATH0_BT_SHARE_V1 BIT(19)	/* reg.h:9631 */
+#define B_PATH0_R_G_OFST_MASK GENMASK(23, 16)	/* reg.h:9623 */
+#define B_PATH1_5MDET_EN BIT(12)	/* reg.h:9798 */
+#define B_PATH1_BAND_SEL_MSK_V1 BIT(17)	/* reg.h:9674 */
+#define B_PATH1_BTG_PATH_V1 BIT(22)	/* reg.h:9679 */
+#define B_PATH1_BT_SHARE_V1 BIT(19)	/* reg.h:9677 */
+#define B_PATH1_G_LNA6_OP1DB_V1 GENMASK(31, 24)	/* reg.h:9656 */
+#define B_PATH1_G_TIA0_LNA6_OP1DB_V1 GENMASK(7, 0)	/* reg.h:9670 */
+#define B_PD_HIT_DIS BIT(9)	/* reg.h:9018 */
+#define B_PMAC_GNT_P1 GENMASK(20, 17)	/* reg.h:8938 */
+#define B_RXCCA_DIS BIT(31)	/* reg.h:9345 */
+#define B_RXHETB_MAX_NSS GENMASK(25, 23)	/* reg.h:9060 */
+#define B_RXHE_MAX_NSS GENMASK(16, 14)	/* reg.h:9061 */
+#define B_RXHE_USER_MAX GENMASK(13, 6)	/* reg.h:9062 */
+#define B_RXHT_MCS_LIMIT GENMASK(9, 8)	/* reg.h:9052 */
+#define B_RXSCOBC_TH GENMASK(18, 0)	/* reg.h:9365 */
+#define B_RXSCOCCK_TH GENMASK(18, 0)	/* reg.h:9367 */
+#define B_RXVHT_MCS_LIMIT GENMASK(22, 21)	/* reg.h:9054 */
+#define B_RX_RPL_OFST_CCK_MASK GENMASK(6, 0)	/* reg.h:9363 */
+#define B_TXFIR_C01 GENMASK(23, 0)	/* reg.h:9325 */
+#define B_TXFIR_C23 GENMASK(23, 0)	/* reg.h:9327 */
+#define B_TXFIR_C45 GENMASK(23, 0)	/* reg.h:9329 */
+#define B_TXFIR_C67 GENMASK(23, 0)	/* reg.h:9331 */
+#define B_TXFIR_C89 GENMASK(23, 0)	/* reg.h:9333 */
+#define B_TXFIR_CAB GENMASK(23, 0)	/* reg.h:9335 */
+#define B_TXFIR_CCD GENMASK(23, 0)	/* reg.h:9337 */
+#define B_TXFIR_CEF GENMASK(23, 0)	/* reg.h:9339 */
+#define B_TXSHAPE_TRIANGULAR_CFG GENMASK(25, 24)	/* reg.h:9515 */
+#define CFGCH_BAND0_5G 1	/* reg.h:8593 */
+#define CFGCH_BAND1_5G 1	/* reg.h:8585 */
+#define CFGCH_BW_20M 3	/* reg.h:8603 */
+#define MAC_AX_BT_MODE_0_3 0	/* reg.h:94 */
+#define MAC_AX_RTK_RATE 5	/* reg.h:3760 */
+#define RR_BIASA_TXA GENMASK(19, 16)	/* reg.h:8672 */
+#define RR_BIASA_TXG GENMASK(15, 12)	/* reg.h:8673 */
+#define RR_CFGCH_BAND0 GENMASK(9, 8)	/* reg.h:8591 */
+#define RR_CFGCH_BAND1 GENMASK(17, 16)	/* reg.h:8583 */
+#define RR_CFGCH_BCN BIT(13)	/* reg.h:8589 */
+#define RR_CFGCH_BW GENMASK(11, 10)	/* reg.h:8601 */
+#define RR_CFGCH_BW2 BIT(12)	/* reg.h:8590 */
+#define RR_CFGCH_CH GENMASK(7, 0)	/* reg.h:8602 */
+#define RR_CFGCH_POW_LCK BIT(15)	/* reg.h:8587 */
+#define RR_CFGCH_TRX_AH BIT(14)	/* reg.h:8588 */
+#define RR_CFGCH_V1 0x10018	/* reg.h:8582 */
+#define RR_LCKST 0xcf	/* reg.h:8782 */
+#define RR_LCKST_BIN BIT(0)	/* reg.h:8783 */
+#define RR_LCK_TRG 0xd3	/* reg.h:8784 */
+#define RR_LCK_TRGSEL BIT(8)	/* reg.h:8785 */
+#define RR_LDO 0xb1	/* reg.h:8767 */
+#define RR_LDO_SEL GENMASK(8, 6)	/* reg.h:8768 */
+#define RR_LPF 0xb7	/* reg.h:8775 */
+#define RR_LPF_BUSY BIT(8)	/* reg.h:8776 */
+#define RR_LUTWA_M2 GENMASK(4, 0)	/* reg.h:8630 */
+#define RR_LUTWD0_LB GENMASK(5, 0)	/* reg.h:8634 */
+#define RR_LUTWE2 0xee	/* reg.h:8805 */
+#define RR_LUTWE2_RTXBW BIT(2)	/* reg.h:8806 */
+#define RR_MMD 0xd5	/* reg.h:8787 */
+#define RR_MMD_RST_EN BIT(8)	/* reg.h:8788 */
+#define RR_MMD_RST_SYN BIT(6)	/* reg.h:8789 */
+#define RR_POW 0xa0	/* reg.h:8759 */
+#define RR_POW_SYN GENMASK(3, 2)	/* reg.h:8760 */
+#define RR_SX 0xaf	/* reg.h:8764 */
+#define RR_SYNFB 0xc5	/* reg.h:8779 */
+#define RR_SYNFB_LK BIT(15)	/* reg.h:8780 */
+#define RR_SYNLUT 0xdd	/* reg.h:8794 */
+#define RR_SYNLUT_MOD BIT(4)	/* reg.h:8795 */
+#define RR_TM2 0x43	/* reg.h:8640 */
+#define RR_TM2_OFF GENMASK(19, 16)	/* reg.h:8641 */
+#define RR_WLSEL 0x02	/* reg.h:8563 */
+#define R_ADC_FIFO 0x20fc	/* reg.h:9317 */
+#define R_ASSIGN_SBD_OPT_V1 0x4440	/* reg.h:9504 */
+#define R_AX_BTC_FUNC_EN 0xDA20	/* reg.h:3656 */
+#define R_AX_BT_COEX_CFG_2 0xDA34	/* reg.h:3677 */
+#define R_AX_BT_COEX_CFG_5 0xDA6C	/* reg.h:3756 */
+#define R_AX_CSR_MODE 0xDA40	/* reg.h:3684 */
+#define R_AX_GPIO_MUXCFG 0x0040	/* reg.h:81 */
+#define R_AX_LTE_CTRL 0xDAF0	/* reg.h:3762 */
+#define R_AX_LTE_RDATA 0xDAF8	/* reg.h:3764 */
+#define R_AX_LTE_SW_CFG_1 0x0038	/* reg.h:3773 */
+#define R_AX_LTE_SW_CFG_2 0x003C	/* reg.h:3801 */
+#define R_AX_LTE_WDATA 0xDAF4	/* reg.h:3763 */
+#define R_AX_PWR_BY_RATE 0xd2c0	/* reg.h:3547 */
+#define R_AX_PWR_COEXT_CTRL 0xD220	/* reg.h:3500 */
+#define R_AX_PWR_LMT 0xd2ec	/* reg.h:3553 */
+#define R_AX_PWR_MACID_LMT_TABLE0 0xD36C	/* reg.h:3562 */
+#define R_AX_PWR_MACID_LMT_TABLE127 0xD568	/* reg.h:3563 */
+#define R_AX_PWR_RATE_CTRL 0xD200	/* reg.h:3493 */
+#define R_AX_PWR_RATE_OFST_CTRL 0xD204	/* reg.h:3499 */
+#define R_AX_PWR_RU_LMT 0xd33c	/* reg.h:3559 */
+#define R_AX_PWR_UL_CTRL0 0xD240	/* reg.h:3508 */
+#define R_AX_PWR_UL_CTRL2 0xD248	/* reg.h:3509 */
+#define R_AX_PWR_UL_TB_1T 0xD28C	/* reg.h:3536 */
+#define R_AX_PWR_UL_TB_2T 0xD290	/* reg.h:3540 */
+#define R_AX_PWR_UL_TB_CTRL 0xD288	/* reg.h:3534 */
+#define R_AX_TDMA_MODE 0xDA4C	/* reg.h:3744 */
+#define R_AX_TXRATE_CHK 0xC628	/* reg.h:2590 */
+#define R_AX_WL_PRI_MSK 0xDA10	/* reg.h:3645 */
+#define R_AX_WMAC_RFMOD 0xC010	/* reg.h:2170 */
+#define R_BTC_BREAK_TABLE 0xDA2C	/* reg.h:3670 */
+#define R_BTC_BT_COEX_MSK_TABLE 0xDA30	/* reg.h:3673 */
+#define R_BT_DYN_DC_EST_EN_V1 0x4420	/* reg.h:9502 */
+#define R_CHBW_MOD_V1 0x49C4	/* reg.h:9712 */
+#define R_DCFO_OPT 0x4494	/* reg.h:9513 */
+#define R_FC0_BW_V1 0x49C0	/* reg.h:9702 */
+#define R_MAC_PIN_SEL 0x0734	/* reg.h:8903 */
+#define R_MAC_SEL 0x09A4	/* reg.h:8944 */
+#define R_P0_AGC_RSVD 0x4ACC	/* reg.h:9756 */
+#define R_P0_EN_SOUND_WO_NDP 0x0D7C	/* reg.h:9057 */
+#define R_P0_RFMODE 0x12AC	/* reg.h:9091 */
+#define R_P0_RFMODE_FTM_RX 0x12B0	/* reg.h:9096 */
+#define R_P0_RFMODE_ORI_RX 0x12AC	/* reg.h:9094 */
+#define R_P0_RPL1 0x49B0	/* reg.h:9722 */
+#define R_P0_RPL2 0x49B4	/* reg.h:9729 */
+#define R_P0_RPL3 0x49B8	/* reg.h:9734 */
+#define R_P1_AGC_RSVD 0x4AD8	/* reg.h:9759 */
+#define R_P1_EN_SOUND_WO_NDP 0x2D7C	/* reg.h:9411 */
+#define R_P1_RFMODE 0x32AC	/* reg.h:9432 */
+#define R_P1_RFMODE_FTM_RX 0x32B0	/* reg.h:9437 */
+#define R_P1_RFMODE_ORI_RX 0x32AC	/* reg.h:9435 */
+#define R_P1_RPL1 0x4A00	/* reg.h:9743 */
+#define R_P1_RPL2 0x4A04	/* reg.h:9744 */
+#define R_P1_RPL3 0x4A08	/* reg.h:9745 */
+#define R_PATH0_5MDET_V1 0x46F8	/* reg.h:9783 */
+#define R_PATH0_BAND_SEL_V1 0x4738	/* reg.h:9627 */
+#define R_PATH0_BTG_PATH_V1 0x4738	/* reg.h:9632 */
+#define R_PATH0_BT_SHARE_V1 0x4738	/* reg.h:9630 */
+#define R_PATH0_G_TIA1_LNA6_OP1DB_V1 0x4694	/* reg.h:9622 */
+#define R_PATH1_5MDET_V1 0x47B8	/* reg.h:9797 */
+#define R_PATH1_BAND_SEL_V1 0x4AA4	/* reg.h:9673 */
+#define R_PATH1_BTG_PATH_V1 0x4AA4	/* reg.h:9678 */
+#define R_PATH1_BT_SHARE_V1 0x4AA4	/* reg.h:9676 */
+#define R_PATH1_G_LNA6_OP1DB_V1 0x476C	/* reg.h:9655 */
+#define R_PATH1_G_TIA0_LNA6_OP1DB_V1 0x4778	/* reg.h:9669 */
+#define R_PATH1_G_TIA1_LNA6_OP1DB_V1 0x4778	/* reg.h:9671 */
+#define R_PD_CTRL 0x0C3C	/* reg.h:9017 */
+#define R_PMAC_GNT 0x0980	/* reg.h:8935 */
+#define R_RXCCA 0x2344	/* reg.h:9344 */
+#define R_RXHE 0x0D80	/* reg.h:9059 */
+#define R_RXHT_MCS_LIMIT 0x0D18	/* reg.h:9051 */
+#define R_RXSCOBC 0x23B0	/* reg.h:9364 */
+#define R_RXSCOCCK 0x23B4	/* reg.h:9366 */
+#define R_RXVHT_MCS_LIMIT 0x0D18	/* reg.h:9053 */
+#define R_RX_RPL_OFST 0x23AC	/* reg.h:9362 */
+#define R_TXFIR0 0x2300	/* reg.h:9324 */
+#define R_TXFIR2 0x2304	/* reg.h:9326 */
+#define R_TXFIR4 0x2308	/* reg.h:9328 */
+#define R_TXFIR6 0x230c	/* reg.h:9330 */
+#define R_TXFIR8 0x2310	/* reg.h:9332 */
+#define R_TXFIRA 0x2314	/* reg.h:9334 */
+#define R_TXFIRC 0x2318	/* reg.h:9336 */
+#define R_TXFIRE 0x231c	/* reg.h:9338 */
+#define BTC_BT_SS_GROUP 0x0	/* coex.h:96 */
+#define BTC_BT_TX_GROUP 0x2	/* coex.h:97 */
+
+
 #endif	/* _IF_RTWX_REG_H_ */
