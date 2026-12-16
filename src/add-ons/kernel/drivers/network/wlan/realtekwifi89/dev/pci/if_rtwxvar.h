@@ -6,13 +6,43 @@
 #define _IF_RTWXVAR_H_
 
 
+#include <net/if.h>
+#include <net/if_media.h>
+#include <netinet/in.h>
+#include <netinet/if_ether.h>
+
+#include <net80211/ieee80211_var.h>
+
 #include "if_rtwx_reg.h"
 #include "if_rtwx_hw.h"
 #include "if_rtwx_phy.h"
 #include "if_rtwx_rfk.h"
 
 
-#define RTWX_LOG(format, args...)	printf("rtwx: " format "\n", ##args)
+/*
+ * Logging. Every line starts with "rtwx: ".
+ *  - RTWX_NOTE: always; the attach banner, the init and stop results, the
+ *    scan summaries, the stage lines and errors the glue reports.
+ *  - RTWX_LOG: the bring-up detail of the earlier stages (tables,
+ *    calibrations, MAC init); at rtwx_debug 1 only while the chip is being
+ *    probed or started (rtwx_bringup), at 2 also on every channel switch.
+ *  - RTWX_DPRINTF(level): per frame and per C2H detail, level 3.
+ * The default level comes from RTWX_DEBUG_LEVEL at compile time.
+ */
+extern int rtwx_debug;
+extern bool rtwx_bringup;
+
+#define RTWX_NOTE(format, args...)	printf("rtwx: " format "\n", ##args)
+#define RTWX_LOG(format, args...) \
+	do { \
+		if (rtwx_debug >= 2 || (rtwx_debug >= 1 && rtwx_bringup)) \
+			printf("rtwx: " format "\n", ##args); \
+	} while (false)
+#define RTWX_DPRINTF(level, format, args...) \
+	do { \
+		if (rtwx_debug >= (level)) \
+			printf("rtwx: " format "\n", ##args); \
+	} while (false)
 
 /*
  * How much of BAR 2 is mapped: the MAC registers up to the end of the CMAC
@@ -33,16 +63,16 @@
 
 
 /*
- * DMA rings of stage 1c. The 8852B uses TX channels ACH0-3, CH8, CH9 and
- * CH12 (the firmware command channel) and RX channels RXQ and RPQ. rtw89
- * gives every ring 256 descriptors (pci.c:3590-3830); the TX rings keep
- * that, the RX rings are cut to 32, as only firmware messages arrive
- * before net80211 is attached.
+ * DMA rings. The 8852B uses TX channels ACH0-3, CH8, CH9 and CH12 (the
+ * firmware command channel) and RX channels RXQ and RPQ. rtw89 gives every
+ * ring 256 descriptors (pci.c:3590-3830), and so does this.
  */
 #define RTWX_TXCH_NUM				7
 #define RTWX_TXCH_CH12				6		// index of the FWCMD channel
 #define RTWX_RXCH_NUM				2
-#define RTWX_RXBD_NUM				32
+#define RTWX_RXCH_RXQ				0
+#define RTWX_RXCH_RPQ				1
+#define RTWX_RXBD_NUM				256
 #define RTWX_RX_BUF_STRIDE			11520	// RTW89_PCI_RX_BUF_SIZE, rounded up
 #define RTWX_H2C_DESC_SIZE			24		// struct rtw89_txwd_body
 #define RTWX_H2C_SLOT_SIZE			2080	// descriptor + 8 + 2020, rounded up
@@ -60,8 +90,47 @@ struct rtwx_dma_mem {
 };
 
 
+/*!	An 802.11 frame waiting for the PPDU status that carries its signal
+	strength; the fields are those rtw89_core_rx_ppdu_match() compares.
+*/
+struct rtwx_rx_pending {
+	struct mbuf*		m;
+	uint16_t			data_rate;
+	uint8_t				bw;
+	uint8_t				gi_ltf;
+	uint8_t				channel;
+};
+
+#define RTWX_RX_PENDING_MAX			16
+#define RTWX_RSSI_UNKNOWN			(-100)	// dBm, a frame without a signal
+
+/*!	Counters since attach; the stop line and the scan summaries log them. */
+struct rtwx_stats {
+	uint32_t			interrupts;
+	uint32_t			rxq_buffers;
+	uint32_t			rpq_buffers;
+	uint32_t			rpq_reports;
+	uint32_t			frames;			// handed to net80211
+	uint32_t			beacons;		// beacons and probe responses
+	uint32_t			ppdu_status;
+	uint32_t			ppdu_matched;	// frames that got their signal
+	uint32_t			no_signal;		// frames without a matching status
+	uint32_t			crc_errors;
+	uint32_t			icv_errors;
+	uint32_t			dropped;		// bad descriptors, no mbuf
+	uint32_t			split;			// frames over several buffers
+	uint32_t			c2h;
+	uint32_t			c2h_unhandled;
+	uint32_t			rdu;			// RX descriptors unavailable
+	uint32_t			halt_c2h;
+	uint32_t			watchdog;
+	uint32_t			tx_dropped;		// management frames, TX stubbed
+};
+
+
 struct rtwx_softc {
 	device_t			sc_dev;
+	struct ieee80211com	sc_ic;
 	area_id				sc_mmio_area;
 	volatile uint8_t*	sc_mmio;
 	bool				sc_gone;		// a register read 0xffffffff
@@ -73,7 +142,7 @@ struct rtwx_softc {
 	bus_dma_tag_t		sc_dmat;		// 32-bit parent tag
 	struct rtwx_dma_mem	sc_txbd;		// TX descriptor rings
 	struct rtwx_dma_mem	sc_rxbd;		// RX descriptor rings
-	struct rtwx_dma_mem	sc_rxbuf;		// RX buffers
+	struct rtwx_dma_mem	sc_rxbuf[RTWX_RXCH_NUM];	// RX buffers
 	struct rtwx_dma_mem	sc_h2cbuf;		// one H2C buffer per CH12 descriptor
 	uint32_t			sc_h2c_wp;		// CH12 host index
 	uint32_t			sc_rx_rp[RTWX_RXCH_NUM];
@@ -110,7 +179,27 @@ struct rtwx_softc {
 	uint8_t				sc_rx_nss;
 	struct rtwx_txpwr_byrate	sc_byr[2];	// 2 GHz, 5 GHz
 	bool				sc_byr_loaded;
-	char				sc_failstep[24];
+
+	// stage 3, attach, interrupts, RX and net80211
+	const struct firmware*	sc_fwfile;	// held until detach: the PHY
+										// tables point into it
+	struct rtwx_firmware	sc_fw;
+	uint16_t			sc_command;		// PCI command register as found
+	void*				sc_ih;
+	bool				sc_msi;
+	bool				sc_chip_up;		// powered on with the DMA set up
+	volatile bool		sc_running;		// interrupts enabled
+	bool				sc_started_once;
+	uint32_t			sc_intrs[3];	// HIMR0, PCIE_HIMR00, PCIE_HIMR10
+	uint8_t				sc_curr_ppdu_cnt;
+	struct rtwx_rx_pending	sc_pending[RTWX_RX_PENDING_MAX];
+	uint32_t			sc_pending_count;
+	struct rtwx_stats	sc_stats;
+	int					(*sc_newstate)(struct ieee80211com*,
+							enum ieee80211_state, int);
+	struct task			sc_newstate_task;
+	enum ieee80211_state	sc_ns_state;
+	int					sc_ns_arg;
 };
 
 
@@ -264,10 +353,24 @@ status_t	rtwx_pci_mac_pre_init(struct rtwx_softc* sc);
 status_t	rtwx_pci_fwcmd_tx(struct rtwx_softc* sc, const void* data,
 				uint32_t length, bool download);
 status_t	rtwx_pci_wait_fwcmd_idle(struct rtwx_softc* sc);
-void		rtwx_pci_rx_peek(struct rtwx_softc* sc);
 void		rtwx_pci_power_wake(struct rtwx_softc* sc, bool up);
 status_t	rtwx_pci_mac_post_init(struct rtwx_softc* sc);
 status_t	rtwx_pci_deinit(struct rtwx_softc* sc);
+void		rtwx_pci_config_intr_mask(struct rtwx_softc* sc);
+void		rtwx_pci_enable_intr(struct rtwx_softc* sc);
+void		rtwx_pci_disable_intr(struct rtwx_softc* sc);
+void		rtwx_pci_interrupt(struct rtwx_softc* sc);
+
+/* if_rtwx_rx.c */
+void		rtwx_rx_buffer(struct rtwx_softc* sc, const uint8_t* buffer);
+void		rtwx_rx_release_report(struct rtwx_softc* sc,
+				const uint8_t* buffer);
+void		rtwx_rx_flush_pending(struct rtwx_softc* sc, bool deliver);
+
+/* if_rtwx.c */
+int			rtwx_intr_check(device_t dev);
+void		rtwx_rx_deliver(struct rtwx_softc* sc, struct mbuf* m, int rssi,
+				uint8_t channel);
 
 /* if_rtwx_mac.c */
 status_t	rtwx_mac_dmac_pre_init(struct rtwx_softc* sc);
@@ -280,6 +383,7 @@ status_t	rtwx_mac_enable_imr(struct rtwx_softc* sc);
 status_t	rtwx_mac_set_host_rpr(struct rtwx_softc* sc);
 status_t	rtwx_mac_cfg_ppdu_status(struct rtwx_softc* sc);
 void		rtwx_mac_update_rts_threshold(struct rtwx_softc* sc);
+void		rtwx_mac_set_rx_fltr(struct rtwx_softc* sc, uint32_t rxFilter);
 status_t	rtwx_mac_stop_sch_tx(struct rtwx_softc* sc, uint16_t* _txEnable);
 status_t	rtwx_mac_resume_sch_tx(struct rtwx_softc* sc, uint16_t txEnable);
 void		rtwx_mac_disable_cpu(struct rtwx_softc* sc);

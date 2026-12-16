@@ -857,6 +857,18 @@ rtwx_mac_update_rts_threshold(struct rtwx_softc* sc)
 }
 
 
+/*!	rtw89_mac_set_rx_fltr() (mac.c:2678-2690) for MAC 0: the filter bits,
+	keeping the maximum MPDU length the CMAC init set.
+*/
+void
+rtwx_mac_set_rx_fltr(struct rtwx_softc* sc, uint32_t rxFilter)
+{
+	uint32_t value = rtwx_read32(sc, R_AX_RX_FLTR_OPT);
+	value = (value & ~B_AX_RX_FLTR_CFG_MASK) | (rxFilter & B_AX_RX_FLTR_CFG_MASK);
+	rtwx_write32(sc, R_AX_RX_FLTR_OPT, value);
+}
+
+
 //	#pragma mark - scheduler TX (mac.c:3336-3494)
 
 

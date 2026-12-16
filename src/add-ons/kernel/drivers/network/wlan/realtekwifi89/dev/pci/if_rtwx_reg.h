@@ -1459,4 +1459,19 @@
 #define BTC_BT_TX_GROUP 0x2	/* coex.h:97 */
 
 
+/*
+ * Stage 3, interrupts and RX: the status bits the interrupt handler clears
+ * and the RX filter bits of a scan, taken mechanically from reg.h and pci.h
+ * (the comment gives the line).
+ */
+#define B_AX_A_BCN_CHK_EN BIT(7)	/* reg.h:3340 */
+#define B_AX_A_BC BIT(2)	/* reg.h:3345 */
+#define B_AX_A_A1_MATCH BIT(1)	/* reg.h:3346 */
+#define B_AX_RX_FLTR_CFG_MASK ((uint32_t)~B_AX_RX_MPDU_MAX_LEN_MASK)	/* reg.h:3353 */
+#define B_AX_RDU_INT BIT(19)	/* pci.h:221 */
+#define B_AX_RPQBD_FULL_INT BIT(20)	/* pci.h:220 */
+#define B_AX_RPQDMA_INT BIT(2)	/* pci.h:238 */
+#define B_AX_RXP1DMA_INT BIT(1)	/* pci.h:239 */
+#define B_AX_RXDMA_INT BIT(0)	/* pci.h:240 */
+
 #endif	/* _IF_RTWX_REG_H_ */

@@ -5,50 +5,39 @@
 
 /*!	realtekwifi89: the Realtek RTL8852BE (PCI 10ec:b852, chip RTL8852B).
 
-	Stage 2d does what rtw89 does at probe time, then what it does when the
-	interface comes up, as far as that runs without interrupts: at attach
-	it logs the PCI configuration and the chip registers ("before"), reads
-	the chip version, powers the MAC on, sets up the DMA rings, downloads
-	the firmware over the firmware command channel, reads and parses the
-	efuse, asks the running firmware for its PHY capabilities over the
-	H2C/C2H registers, lists the firmware elements, powers the MAC off and
-	on again, downloads the firmware again and initialises the MAC (data
-	link engine, flow control, DMAC, CMAC, error masks, BB/RF enable),
-	applies the BB, BB gain, radio and NCTL tables of the firmware
-	elements, reads an RF register and the thermal meter back, runs the RF
-	calibrations (RCK, DACK, RX DCK), sets the TX power reference and
-	the Wi-Fi only coexistence, hops over channels 1, 6, 11, 36 and 149
-	with TX power from the firmware elements and the RX DCK and IQK on
-	each, then stops the DMA, stops the WCPU, powers the MAC off, logs the same
-	registers ("after") and fails the attach, so that no interface is
-	published.
+	Stage 3 attaches: an 802.11 interface on OpenBSD's net80211, receiving
+	only (TX is phase 4; management frames are dropped as if sent).
+	 - Attach does what rtw89 does at probe time (rtwx_probe_chip()): chip
+	   version, power on, firmware download over the firmware command
+	   channel, efuse, PHY capabilities, firmware elements, then the DMA
+	   stopped and the power off. The firmware file stays loaded, as the
+	   PHY tables point into it; the DMA rings and the MSI interrupt stay
+	   set up until detach.
+	 - Bringing the interface up does what rtw89_core_start() does
+	   (rtwx_init_hw()): power on, MAC init with the firmware download,
+	   PHY tables, coexistence, RF calibration, a first channel, the RX
+	   filter of a scan, and the interrupts on. Bringing it down
+	   (rtwx_stop_chip()) masks the interrupts, stops the DMA, verifies it
+	   idle, stops the WCPU and powers the chip off; up, down and up again
+	   start from the same state. net80211 and the driver entry points
+	   run with Giant held (IFF_NEEDSGIANT, non-MPSAFE interrupt and
+	   tasks), which serializes them.
+	 - Interrupts: MSI only. glue.c masks the device's interrupts in
+	   interrupt context; the handler thread (rtwx_intr()) reads and clears
+	   the sources, releases RPQ, delivers RXQ and unmasks
+	   (if_rtwx_pci.c, if_rtwx_rx.c).
 
-	What it writes:
-	 - PCI configuration space: the memory space enable bit if it is off
-	   (as UEFI leaves it on the IdeaPad Slim 3i) for the whole probe, and
-	   the bus master enable bit from the DMA set up until the DMA has been
-	   stopped; the command register is then written back to the value
-	   found. The PHY rate and L1 control bytes rtw89 reads and writes in
-	   rtw89_pci_auto_refclk_cal() (the L1 bit is restored). INTx disable
-	   and the power state are never changed.
-	 - Chip registers: those of the rtw89 power on, PCIe pre-init, DMAC
-	   pre-init, firmware download, efuse read, H2C/C2H register message,
-	   MAC init, PCIe post-init, PHY tables, DMA stop, WCPU stop and power
-	   off sequences of the 8852B, in if_rtwx_8852b.c, if_rtwx_pci.c,
-	   if_rtwx_mac.c, if_rtwx_fw.c, if_rtwx_efuse.c, if_rtwx_phy.c and
-	   if_rtwx_rf.c. The host interrupt
-	   masks (HIMR0, PCIE_HIMR00, PCIE_HIMR10) are never written: every
-	   wait polls. The MAC init sets the MAC-internal error masks, as
-	   rtw89 does; those do not reach the host.
-	 - DMA memory: descriptor rings, RX buffers and H2C buffers, below
-	   4 GB (if_rtwx_dma.c), freed once the DMA is verified stopped and bus
-	   mastering is off; leaked if the DMA cannot be stopped.
-	The register window is mapped without the compat layer's
-	bus_alloc_resource(), which would set the memory enable bit and leave
-	it set. No interrupt handler, no net80211.
+	What it writes to PCI configuration space: the memory space enable bit
+	if it is off, from attach until detach; bus mastering only while the
+	DMA may run; the PHY rate and L1 control bytes of
+	rtw89_pci_auto_refclk_cal() (the L1 bit is restored); MSI through the
+	compat layer. The command register is written back at detach. The
+	register window is mapped without the compat layer's
+	bus_alloc_resource(), which would set the memory enable bit.
 
-	Every line starts with "rtwx: ", and the last one is the stage result,
-	"RTWX-STAGE 2d OK" or "RTWX-STAGE 2d FAIL <step>".
+	Logging: see RTWX_NOTE, RTWX_LOG and RTWX_DPRINTF in if_rtwxvar.h.
+	The attach ends with "RTWX-STAGE 3 ATTACH OK" or
+	"RTWX-STAGE 3 ATTACH FAIL <step>".
 
 	The register meanings come from the rtw89 driver of Linux v7.3.9; the
 	comments name the file and line.
@@ -77,6 +66,13 @@
 
 #include "if_rtwxvar.h"
 
+#include <net/ifq.h>
+#include <net/if_types.h>
+
+
+#define SC_DEV_FOR_PCI				sc->sc_dev
+	// the compat pci_intr_*() macros take the device from here
+
 
 #define PCI_VENDOR_REALTEK			0x10ec
 #define PCI_PRODUCT_REALTEK_RTL8852BE	0xb852
@@ -96,6 +92,13 @@
 #define RTWX_PCIE_ECAP_L1SS			0x001e
 #define RTWX_PCIE_L1SS_CTL1			0x08
 #define RTWX_PCI_MAX_CAPS			48
+
+#ifndef RTWX_DEBUG_LEVEL
+#	define RTWX_DEBUG_LEVEL			1
+#endif
+
+int rtwx_debug = RTWX_DEBUG_LEVEL;
+bool rtwx_bringup = false;
 
 
 static const char*
@@ -271,7 +274,7 @@ rtwx_confirm_gone(struct rtwx_softc* sc, uint32_t reg)
 	uint32_t config = *(volatile uint32_t*)(sc->sc_mmio + R_AX_SYS_CFG1);
 
 	if (id == 0xffffffff || config == 0xffffffff) {
-		RTWX_LOG("register 0x%04x reads 0xffffffff, PCI ID 0x%08x, SYS_CFG1 "
+		RTWX_NOTE("register 0x%04x reads 0xffffffff, PCI ID 0x%08x, SYS_CFG1 "
 			"0x%08x: the device is gone", reg, id, config);
 		return true;
 	}
@@ -634,7 +637,7 @@ rtwx_dump_registers(struct rtwx_softc* sc, const char* label)
 }
 
 
-//	#pragma mark - probe sequence
+//	#pragma mark - chip sequences
 
 
 static int64
@@ -687,8 +690,8 @@ rtwx_read_efuse(struct rtwx_softc* sc)
 }
 
 
-/*!	Logs the result and time of an init step; returns \a step if it
-	failed, NULL otherwise.
+/*!	Logs the result and time of an init step, a failure at every debug
+	level; returns \a step if it failed, NULL otherwise.
 */
 static const char*
 rtwx_init_step(struct rtwx_softc* sc, const char* step, status_t status,
@@ -696,9 +699,13 @@ rtwx_init_step(struct rtwx_softc* sc, const char* step, status_t status,
 {
 	if (sc->sc_gone)
 		status = B_DEV_NOT_READY;
-	RTWX_LOG("init %s: %s, %" B_PRId64 " ms", step,
-		status == B_OK ? "ok" : strerror(status), rtwx_elapsed_ms(start));
-	return status == B_OK ? NULL : step;
+	if (status != B_OK) {
+		RTWX_NOTE("init %s: %s, %" B_PRId64 " ms", step, strerror(status),
+			rtwx_elapsed_ms(start));
+		return step;
+	}
+	RTWX_LOG("init %s: ok, %" B_PRId64 " ms", step, rtwx_elapsed_ms(start));
+	return NULL;
 }
 
 
@@ -712,94 +719,14 @@ rtwx_init_step(struct rtwx_softc* sc, const char* step, status_t status,
 	} while (false)
 
 
-/*!	Logs the host interrupt masks, which this stage never writes, and what
-	rtw89 writes there once it takes interrupts: rtw89_pci_enable_intr()
-	(pci.c) from rtw89_hci_start() at the end of rtw89_core_start(), with
-	the masks of rtw89_pci_config_intr_mask() (pci.c).
-*/
-static void
-rtwx_log_host_interrupt_masks(struct rtwx_softc* sc)
-{
-	RTWX_LOG("interrupts: HIMR0 0x%08x, PCIE_HIMR00 0x%08x, PCIE_HIMR10 "
-		"0x%08x (left as found; rtw89 writes 0x%08x, 0x%08x, 0x%08x only "
-		"when it starts taking interrupts)", rtwx_read32(sc, R_AX_HIMR0),
-		rtwx_read32(sc, R_AX_PCIE_HIMR00), rtwx_read32(sc, R_AX_PCIE_HIMR10),
-		B_AX_HALT_C2H_INT_EN, B_AX_TXDMA_STUCK_INT_EN | B_AX_RXDMA_INT_EN
-			| B_AX_RXP1DMA_INT_EN | B_AX_RPQDMA_INT_EN
-			| B_AX_RXDMA_STUCK_INT_EN | B_AX_RDU_INT_EN
-			| B_AX_RPQBD_FULL_INT_EN | B_AX_HS0ISR_IND_INT_EN,
-		B_AX_HC10ISR_IND_INT_EN);
-}
-
-
-/*!	Sets 20 MHz channels 1, 6, 11, 36 and 149 in turn, as rtw89_set_channel()
-	(core.c:600-619) does, reads RF register 0x18 of both dies and paths
-	back, then runs the calibrations of rtw8852b_rfk_channel()
-	(rtw8852b.c:711-729), which rtw89 runs when a station associates on a
-	channel: RX DCK and IQK; its TSSI and DPK are not ported yet. A failed
-	channel switch stops the hops; a failed calibration is reported and
-	the hops go on. Returns the first failure.
-*/
-static const char*
-rtwx_hop_channels(struct rtwx_softc* sc)
-{
-	static const uint8_t kChannels[] = { 1, 6, 11, 36, 149 };
-	const char* failure = NULL;
-
-	for (size_t i = 0; i < nitems(kChannels); i++) {
-		uint8_t ch = kChannels[i];
-		struct rtwx_chan chan;
-		rtwx_chan_create(&chan, ch, ch, ch <= 14 ? RTW89_BAND_2G
-			: RTW89_BAND_5G, RTW89_CHANNEL_WIDTH_20);
-
-		bigtime_t start = system_time();
-		uint32_t lck = 0;
-		status_t status = rtwx_set_channel(sc, &chan, &lck);
-		RTWX_LOG("chan %u (%u MHz): set_channel %s, %" B_PRId64 " ms; RF 0x18 "
-			"A 0x%05x/0x%05x B 0x%05x/0x%05x (analog/digital); LO %s%s", ch,
-			chan.freq, status == B_OK ? "ok" : strerror(status),
-			rtwx_elapsed_ms(start),
-			rtwx_rf_read(sc, 0, RR_CFGCH, RFREG_MASK),
-			rtwx_rf_read(sc, 0, RR_CFGCH_V1, RFREG_MASK),
-			rtwx_rf_read(sc, 1, RR_CFGCH, RFREG_MASK),
-			rtwx_rf_read(sc, 1, RR_CFGCH_V1, RFREG_MASK),
-			(lck & BIT(3)) != 0 ? "TIMEOUT" : rtwx_rf_read(sc, 0, RR_SYNFB,
-				RR_SYNFB_LK) != 0 ? "locked" : "NOT LOCKED",
-			(lck & 7) != 0 ? " (after the lock check fixes)" : "");
-		if (sc->sc_gone)
-			return "device-gone";
-		if (status != B_OK) {
-			snprintf(sc->sc_failstep, sizeof(sc->sc_failstep), "chan-%u", ch);
-			return sc->sc_failstep;
-		}
-
-		start = system_time();
-		status_t dck = rtwx_rfk_rx_dck(sc);
-		status_t iqk = rtwx_rfk_iqk(sc);
-		RTWX_LOG("chan %u: rfk rx dck %s, iqk %s, %" B_PRId64 " ms", ch,
-			dck == B_OK ? "ok" : strerror(dck),
-			iqk == B_OK ? "ok" : "FAILED", rtwx_elapsed_ms(start));
-		if (sc->sc_gone)
-			return "device-gone";
-		if ((dck != B_OK || iqk != B_OK) && failure == NULL) {
-			snprintf(sc->sc_failstep, sizeof(sc->sc_failstep), "rfk-%s-ch%u",
-				dck != B_OK ? "rxdck" : "iqk", ch);
-			failure = sc->sc_failstep;
-		}
-	}
-	return failure;
-}
-
-
-/*!	rtw89_core_start() (core.c:6646-6713) as far as it runs without
-	interrupts, after the probe has powered the chip off again
-	(core.c:7422):
+/*!	rtw89_core_start() (core.c:6646-6713) up to rtw89_hci_start(), with the
+	DMA rings set up and bus mastering on:
 	 - rtw89_mac_preinit(): rtw89_mac_pwr_on(); mac_func_en is NULL for AX
 	   (mac.c:7489); bb_preinit is NULL for the 8852B (rtw8852b.c:849),
 	 - rtw89_phy_init_bb_afe() (phy.c:1913): nothing without an AFE_PWR_SEQ
 	   element, which this firmware does not have,
 	 - rtw89_mac_init() (mac.c:4360-4399): rtw89_mac_partial_init() (the
-	   firmware download again), the 8852B enable_bb_rf, sys_init_ax(),
+	   firmware download), the 8852B enable_bb_rf, sys_init_ax(),
 	   trx_init_ax() (mac.c:4029-4080: dmac_init_ax(), cmac_init_ax(),
 	   enable_imr_ax() for the DMAC and CMAC 0, err_imr_ctrl_ax(),
 	   set_host_rpr_ax()), rtw89_mac_feat_init() (nothing for BA CAM v0,
@@ -810,17 +737,18 @@ rtwx_hop_channels(struct rtwx_softc* sc)
 	 - rtw89_phy_init_bb_reg() and rtw89_phy_init_rf_reg() with the
 	   tables of the firmware elements (core.c:6679-6681), and the NCTL
 	   table of rtw89_phy_dm_init() (core.c:6685),
-	 - after the PHY init: rtw89_mac_cfg_ppdu_status_bands() and
-	   rtw89_mac_update_rts_threshold() (core.c:6688-6690),
 	 - of rtw89_phy_dm_init(): BB settings, NCTL, RF calibration (RCK,
 	   DACK, RX DCK), TX power reference, power trim, TX/RX path,
+	 - rtw89_mac_cfg_ppdu_status_bands() and rtw89_mac_update_rts_threshold()
+	   (core.c:6688-6690); set_edcca_mode and cfg_phy_rpt are NULL for AX
+	   (mac.c:7498-7499),
 	 - then, as checks: an RF register read back on both paths and the
-	   thermal meter, and channel hops with their calibrations.
-	rtw89_hci_start(), which enables the interrupts, and everything after
-	it are not done.
+	   thermal meter.
+	The power off at the start is the one of the probe (core.c:7422), done
+	again here so that a second start finds the chip as the first did.
 */
 static const char*
-rtwx_start_chip(struct rtwx_softc* sc, const struct rtwx_firmware* firmware)
+rtwx_start_chip(struct rtwx_softc* sc)
 {
 	const char* failure;
 
@@ -832,7 +760,7 @@ rtwx_start_chip(struct rtwx_softc* sc, const struct rtwx_firmware* firmware)
 	rtwx_mac_ctrl_hci_dma_trx(sc, true);
 	RTWX_STEP("mac-dmac-pre-init", rtwx_mac_dmac_pre_init(sc));
 	RTWX_STEP("pci-pre-init", rtwx_pci_mac_pre_init(sc));
-	RTWX_STEP("firmware-download", rtwx_fw_download(sc, firmware));
+	RTWX_STEP("firmware-download", rtwx_fw_download(sc, &sc->sc_fw));
 
 	RTWX_STEP("bb-rf-enable", rtwx_8852b_mac_enable_bb_rf(sc));
 	RTWX_STEP("mac-sys", rtwx_mac_sys_init(sc));
@@ -866,8 +794,8 @@ rtwx_start_chip(struct rtwx_softc* sc, const struct rtwx_firmware* firmware)
 	// table, the RF calibrations of rtw8852b_rfk_init() (rtw8852b.c:
 	// 697-709), the TX power reference, the power trim and the TX/RX path,
 	// on the default channel, 2 GHz channel 1, 20 MHz (core.c:396-400).
-	// The dynamic mechanisms (DIG, CFO, EDCCA, environment monitor, PHY
-	// status parsing) are not started yet.
+	// The dynamic mechanisms (DIG, CFO, EDCCA, environment monitor) are
+	// not started yet.
 	rtwx_chan_create(&sc->sc_chan, 1, 1, RTW89_BAND_2G,
 		RTW89_CHANNEL_WIDTH_20);
 	rtwx_bb_sethw(sc);
@@ -888,40 +816,134 @@ rtwx_start_chip(struct rtwx_softc* sc, const struct rtwx_firmware* firmware)
 
 	RTWX_STEP("rf-readback", rtwx_rf_readback(sc));
 	RTWX_STEP("thermal", rtwx_rf_read_thermal(sc));
+	return NULL;
+}
 
-	failure = rtwx_hop_channels(sc);
 
-	rtwx_log_host_interrupt_masks(sc);
-	return failure;
+/*!	The RX filter of mac80211 while it scans (FIF_BCN_PRBRESP_PROMISC in
+	rtw89_ops_configure_filter(), mac80211.c:341-351): the default filter
+	of the CMAC init without the beacon BSSID check, the broadcast check
+	and the address 1 match.
+*/
+#define RTWX_RX_FLTR_SCAN \
+	(DEFAULT_AX_RX_FLTR & ~(B_AX_A_BCN_CHK_EN | B_AX_A_BC | B_AX_A_A1_MATCH))
+
+
+/*!	What the interface coming up does to the chip: rtwx_start_chip(), the
+	first channel (rtw89_set_channel() from rtw89_ops_config() once mac80211
+	has a channel; here the one rtw89 starts on), the RX filter, and
+	rtw89_hci_start() (rtw89_pci_ops_start(): the interrupts). On the
+	first start after attach, the IQK of rtw8852b_rfk_channel() also runs
+	once on that channel as a check; rtw89 runs it when a station
+	associates. From here on until rtwx_stop_chip() has verified the DMA
+	stopped, the DMA memory is not freed.
+*/
+static const char*
+rtwx_init_hw(struct rtwx_softc* sc)
+{
+	const char* failure;
+
+	sc->sc_chip_up = true;
+	sc->sc_dma_running = true;
+	rtwx_set_bus_master(sc, true);
+
+	failure = rtwx_start_chip(sc);
+	if (failure != NULL)
+		return failure;
+
+	struct rtwx_chan chan;
+	uint32_t lck = 0;
+	rtwx_chan_create(&chan, 1, 1, RTW89_BAND_2G, RTW89_CHANNEL_WIDTH_20);
+	RTWX_STEP("channel", rtwx_set_channel(sc, &chan, &lck));
+
+	if (!sc->sc_started_once) {
+		bigtime_t start = system_time();
+		status_t status = rtwx_rfk_iqk(sc);
+		RTWX_LOG("init: iqk check on channel 1: %s, %" B_PRId64 " ms",
+			status == B_OK ? "ok" : strerror(status), rtwx_elapsed_ms(start));
+	}
+
+	rtwx_mac_set_rx_fltr(sc, RTWX_RX_FLTR_SCAN);
+
+	rtwx_rx_flush_pending(sc, false);
+	sc->sc_running = true;
+	rtwx_pci_enable_intr(sc);
+	RTWX_NOTE("up: interrupts on");
+	// Not in rtw89: the RX rings filled while the interrupts were masked
+	// (PPDU status during the calibrations); handle them once here rather
+	// than rely on unmasking a pending source to raise an MSI.
+	rtwx_pci_interrupt(sc);
+	return sc->sc_gone ? "device-gone" : NULL;
+}
+
+
+/*!	rtw89_core_stop() (core.c:6715-6758) for what runs: rtw89_hci_stop()
+	(the interrupts off), rtw89_hci_deinit() (the DMA stopped, verified
+	idle), the WCPU stopped, bus mastering off and rtw89_mac_pwr_off().
+	Frames waiting for their PPDU status are dropped. If the DMA does not
+	stop, sc_dma_running stays set and the DMA memory is leaked at detach.
+*/
+static status_t
+rtwx_stop_chip(struct rtwx_softc* sc)
+{
+	bigtime_t start = system_time();
+	status_t status = B_OK;
+
+	sc->sc_running = false;
+	if (!sc->sc_gone)
+		rtwx_pci_disable_intr(sc);
+	rtwx_rx_flush_pending(sc, false);
+
+	if (!sc->sc_gone) {
+		rtwx_pci_wait_fwcmd_idle(sc);
+		status = rtwx_pci_deinit(sc);
+		if (status == B_OK)
+			sc->sc_dma_running = false;
+		else
+			RTWX_NOTE("stop: the DMA did not stop: %s", strerror(status));
+		rtwx_mac_disable_cpu(sc);
+	}
+	rtwx_set_bus_master(sc, false);
+
+	if (!sc->sc_gone) {
+		status_t powerStatus = rtwx_mac_pwr_off(sc);
+		if (status == B_OK)
+			status = powerStatus;
+	}
+	sc->sc_chip_up = false;
+	if (sc->sc_gone)
+		status = B_DEV_NOT_READY;
+	RTWX_LOG("stop: %s, %" B_PRId64 " ms", strerror(status),
+		rtwx_elapsed_ms(start));
+	return status;
 }
 
 
 /*!	rtw89_pci_probe() (pci.c:4769-4852) and rtw89_chip_info_setup()
-	(core.c:7371-7425) on a PCIe 8852B, up to the first firmware message:
+	(core.c:7371-7425) on a PCIe 8852B, with the DMA rings allocated:
 	 - rtw89_read_chip_ver() (core.c:7377) and rtw89_mac_pwr_on()
 	   (core.c:7379),
 	 - rtw89_fw_recognize() (core.c:7391) on the file loaded at attach,
-	 - the rings of rtw89_pci_setup_resource() (pci.c:3853-3876) and bus
-	   mastering (pci_set_master(), pci.c:3282), here only from now on,
+	 - bus mastering (pci_set_master(), pci.c:3282), here only while the
+	   DMA runs,
 	 - rtw89_chip_efuse_info_setup() (core.c:7262-7298):
 	   rtw89_mac_partial_init() (mac.c:4307-4340: HCI DMA on, DMAC pre-init,
 	   PCI mac_pre_init, firmware download; fwdl_preconfig is NULL for AX),
 	   the efuse and phycap maps, rtw89_mac_setup_phycap() (the H2C/C2H
 	   register exchange) and rtw89_hci_mac_pre_deinit(),
-	 - rtw89_fw_recognize_elements() (core.c:7401), listing only,
-	 - rtwx_start_chip(): what rtw89_core_start() does when the interface
-	   comes up, without interrupts,
-	 - then, unlike rtw89, which keeps the rings for later: the DMA stop of
-	   rtw89_pci_ops_deinit(), the WCPU stop, bus mastering off, and
-	   rtw89_mac_pwr_off() (core.c:7422), also when a step failed.
+	 - rtw89_fw_recognize_elements() (core.c:7401),
+	 - then the DMA stop of rtw89_pci_ops_deinit(), the WCPU stop, bus
+	   mastering off, and rtw89_mac_pwr_off() (core.c:7422), also when a
+	   step failed.
 	Returns the step that failed, or NULL.
 */
 static const char*
-rtwx_probe_chip(struct rtwx_softc* sc, const uint8_t* file, size_t fileSize)
+rtwx_probe_chip(struct rtwx_softc* sc)
 {
+	const uint8_t* file = (const uint8_t*)sc->sc_fwfile->data;
+	size_t fileSize = sc->sc_fwfile->datasize;
 	const char* failure = NULL;
 	const char* step = "chip-version";
-	struct rtwx_firmware firmware;
 	bool busMaster = false;
 	bigtime_t start;
 	status_t status;
@@ -942,20 +964,13 @@ rtwx_probe_chip(struct rtwx_softc* sc, const uint8_t* file, size_t fileSize)
 		failure = step;
 		goto power_off;
 	}
-	RTWX_LOG("power on: WLMAC power state %" B_PRIu32 " (1 is ON)",
-		rtwx_read32_mask(sc, R_AX_IC_PWR_STATE, B_AX_WLMAC_PWR_STE_MASK));
 
 	step = "firmware-recognize";
-	if (rtwx_fw_recognize(sc, file, fileSize, &firmware) != B_OK) {
+	if (rtwx_fw_recognize(sc, file, fileSize, &sc->sc_fw) != B_OK) {
 		failure = step;
 		goto power_off;
 	}
 
-	step = "dma-alloc";
-	if (rtwx_pci_alloc_rings(sc) != B_OK) {
-		failure = step;
-		goto power_off;
-	}
 	sc->sc_dma_running = true;
 	rtwx_set_bus_master(sc, true);
 	busMaster = true;
@@ -978,7 +993,7 @@ rtwx_probe_chip(struct rtwx_softc* sc, const uint8_t* file, size_t fileSize)
 
 	step = "firmware-download";
 	start = system_time();
-	status = rtwx_fw_download(sc, &firmware);
+	status = rtwx_fw_download(sc, &sc->sc_fw);
 	RTWX_LOG("firmware download: %s, %" B_PRIu32 " H2C packets, %" B_PRId64
 		" ms", strerror(status), sc->sc_h2c_count, rtwx_elapsed_ms(start));
 	if (status != B_OK) {
@@ -1004,16 +1019,9 @@ rtwx_probe_chip(struct rtwx_softc* sc, const uint8_t* file, size_t fileSize)
 	rtwx_pci_power_wake(sc, false);
 	rtwx_fw_recognize_elements(sc, file, fileSize);
 
-	step = "start";
-	start = system_time();
-	failure = rtwx_start_chip(sc, &firmware);
-	RTWX_LOG("start: %s, %" B_PRId64 " ms", failure == NULL ? "ok" : failure,
-		rtwx_elapsed_ms(start));
-
 teardown:
 	if (!sc->sc_gone) {
 		step = "dma-stop";
-		rtwx_pci_rx_peek(sc);
 		rtwx_pci_wait_fwcmd_idle(sc);
 		start = system_time();
 		status = rtwx_pci_deinit(sc);
@@ -1030,7 +1038,7 @@ teardown:
 
 power_off:
 	if (sc->sc_gone) {
-		RTWX_LOG("the device is gone (during %s)", step);
+		RTWX_NOTE("the device is gone (during %s)", step);
 		return "device-gone";
 	}
 
@@ -1066,7 +1074,7 @@ rtwx_load_firmware(void)
 {
 	const struct firmware* firmware = firmware_get(RTWX_FIRMWARE_NAME);
 	if (firmware == NULL) {
-		RTWX_LOG("firmware %s: not found under data/firmware/%s",
+		RTWX_NOTE("firmware %s: not found under data/firmware/%s",
 			RTWX_FIRMWARE_NAME, gDriverName);
 		return NULL;
 	}
@@ -1074,6 +1082,323 @@ rtwx_load_firmware(void)
 	RTWX_LOG("firmware %s: %zu bytes (expected %d)", RTWX_FIRMWARE_NAME,
 		firmware->datasize, RTWX_FIRMWARE_SIZE);
 	return firmware;
+}
+
+
+//	#pragma mark - interrupts and RX
+
+
+/*!	The first half of rtw89_pci_interrupt_handler() (pci.c:1000-1022): with
+	MSI the vector is ours alone, so the interrupt is claimed and, while
+	the interface runs, the device's interrupts are masked until the
+	handler thread has run (rtwx_intr()). Called by glue.c in interrupt
+	context: no locks, register writes only.
+*/
+int
+rtwx_intr_check(device_t dev)
+{
+	struct rtwx_softc* sc = device_get_softc(dev);
+
+	if (sc->sc_running && !sc->sc_gone)
+		rtwx_pci_disable_intr(sc);
+	return 1;
+}
+
+
+/*!	The handler thread, with Giant held: rtw89_pci_interrupt_threadfn() and
+	the NAPI poll (rtwx_pci_interrupt()). Nothing is done once the
+	interface has stopped.
+*/
+static int
+rtwx_intr(void* arg)
+{
+	struct rtwx_softc* sc = arg;
+
+	if (!sc->sc_running || sc->sc_gone)
+		return 0;
+	rtwx_pci_interrupt(sc);
+	return 1;
+}
+
+
+/*!	Hands a received 802.11 frame (without FCS) to net80211, with the
+	signal in dBm (ic_max_rssi is 0) and the channel the radio was on.
+*/
+void
+rtwx_rx_deliver(struct rtwx_softc* sc, struct mbuf* m, int rssi,
+	uint8_t channel)
+{
+	struct ieee80211com* ic = &sc->sc_ic;
+	struct ifnet* ifp = &ic->ic_if;
+	struct ieee80211_rxinfo rxi;
+	const struct ieee80211_frame* wh
+		= mtod(m, const struct ieee80211_frame*);
+
+	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_MGT) {
+		uint8_t subtype = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
+		if (subtype == IEEE80211_FC0_SUBTYPE_BEACON
+			|| subtype == IEEE80211_FC0_SUBTYPE_PROBE_RESP)
+			sc->sc_stats.beacons++;
+	}
+	sc->sc_stats.frames++;
+	RTWX_DPRINTF(3, "rx: frame fc 0x%02x%02x len %d on channel %u, %d dBm",
+		wh->i_fc[0], wh->i_fc[1], m->m_pkthdr.len, channel, rssi);
+
+	memset(&rxi, 0, sizeof(rxi));
+	rxi.rxi_rssi = rssi;
+	rxi.rxi_chan = channel;
+
+	struct ieee80211_node* ni = ieee80211_find_rxnode(ic, wh);
+	ieee80211_input(ifp, m, ni, &rxi);
+	ieee80211_release_node(ic, ni);
+}
+
+
+//	#pragma mark - net80211
+
+
+static const uint8_t kChannels2GHz[] = {
+	1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13
+};
+
+/* UNII-1, -2A, -2C and -3; the 8852B TX power elements cover these */
+static const uint8_t kChannels5GHz[] = {
+	36, 40, 44, 48, 52, 56, 60, 64,
+	100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
+	149, 153, 157, 161, 165
+};
+
+
+/*!	The channels net80211 may use (rtw89's 2 GHz and 5 GHz bands without
+	channel 14 and UNII-4), as mwx_preinit() sets them: the DFS channels
+	52-144 are passive, every channel can do HT (20 MHz only for now).
+*/
+static void
+rtwx_setup_channels(struct rtwx_softc* sc)
+{
+	struct ieee80211com* ic = &sc->sc_ic;
+
+	ic->ic_sup_rates[IEEE80211_MODE_11B] = ieee80211_std_rateset_11b;
+	ic->ic_sup_rates[IEEE80211_MODE_11G] = ieee80211_std_rateset_11g;
+	ic->ic_sup_rates[IEEE80211_MODE_11A] = ieee80211_std_rateset_11a;
+
+	for (size_t i = 0; i < nitems(kChannels2GHz); i++) {
+		uint8_t chan = kChannels2GHz[i];
+		ic->ic_channels[chan].ic_freq
+			= ieee80211_ieee2mhz(chan, IEEE80211_CHAN_2GHZ);
+		ic->ic_channels[chan].ic_flags = IEEE80211_CHAN_CCK
+			| IEEE80211_CHAN_OFDM | IEEE80211_CHAN_DYN | IEEE80211_CHAN_2GHZ
+			| IEEE80211_CHAN_HT;
+	}
+	for (size_t i = 0; i < nitems(kChannels5GHz); i++) {
+		uint8_t chan = kChannels5GHz[i];
+		ic->ic_channels[chan].ic_freq
+			= ieee80211_ieee2mhz(chan, IEEE80211_CHAN_5GHZ);
+		ic->ic_channels[chan].ic_flags = IEEE80211_CHAN_A
+			| IEEE80211_CHAN_HT;
+		if (chan >= 52 && chan <= 144)
+			ic->ic_channels[chan].ic_flags |= IEEE80211_CHAN_PASSIVE;
+	}
+}
+
+
+/*!	if_init: the chip is started and net80211 begins to scan. */
+static int
+rtwx_init(struct ifnet* ifp)
+{
+	struct rtwx_softc* sc = ifp->if_softc;
+	struct ieee80211com* ic = &sc->sc_ic;
+
+	if (sc->sc_gone)
+		return ENXIO;
+
+	RTWX_NOTE("up: begin");
+	bigtime_t start = system_time();
+	rtwx_bringup = true;
+	const char* failure = rtwx_init_hw(sc);
+	rtwx_bringup = false;
+	if (failure != NULL) {
+		RTWX_NOTE("up: failed at %s", failure);
+		rtwx_stop_chip(sc);
+		return EIO;
+	}
+
+	RTWX_NOTE("up: done, %" B_PRId64 " ms, MAC %s",
+		rtwx_elapsed_ms(start), ether_sprintf(ic->ic_myaddr));
+	sc->sc_started_once = true;
+	ifp->if_flags |= IFF_RUNNING;
+	ifq_clr_oactive(&ifp->if_snd);
+
+	// As mwx_init(), iwm_init() and iwx_init(): ieee80211_begin_scan()
+	// sets the mode, which points ic_bss->ni_chan at a channel, before it
+	// asks for SCAN. ieee80211_new_state(SCAN) from INIT does not: the
+	// SCAN case of ieee80211_newstate() reads ic_bss->ni_chan (through
+	// ieee80211_node_abg_mode()) before it begins the scan, and after
+	// attach that is IEEE80211_CHAN_ANYC, NULL.
+	ieee80211_begin_scan(ifp);
+	return 0;
+}
+
+
+/*!	if_stop: net80211 back to INIT, then the chip stopped and powered off.
+	Safe to call when the chip is not up.
+*/
+static void
+rtwx_stop(struct ifnet* ifp)
+{
+	struct rtwx_softc* sc = ifp->if_softc;
+	struct ieee80211com* ic = &sc->sc_ic;
+	bool wasUp = sc->sc_chip_up;
+
+	task_del(systq, &sc->sc_newstate_task);
+
+	ifp->if_timer = 0;
+	ifp->if_flags &= ~IFF_RUNNING;
+	ifq_clr_oactive(&ifp->if_snd);
+	ifq_purge(&ifp->if_snd);
+
+	sc->sc_newstate(ic, IEEE80211_S_INIT, -1);
+	sc->sc_ns_state = IEEE80211_S_INIT;
+
+	if (wasUp) {
+		RTWX_NOTE("down: begin");
+		status_t status = rtwx_stop_chip(sc);
+		const struct rtwx_stats* stats = &sc->sc_stats;
+		RTWX_NOTE("down: %s; %" B_PRIu32 " interrupts, RXQ %" B_PRIu32
+			" RPQ %" B_PRIu32 " buffers, %" B_PRIu32 " frames (%" B_PRIu32
+			" beacons), %" B_PRIu32 " PPDU status (%" B_PRIu32 " paired, %"
+			B_PRIu32 " without signal), errors CRC %" B_PRIu32 " ICV %"
+			B_PRIu32 " dropped %" B_PRIu32 " split %" B_PRIu32 ", C2H %"
+			B_PRIu32 " (%" B_PRIu32 " unhandled), RDU %" B_PRIu32
+			", halt C2H %" B_PRIu32 ", TX dropped %" B_PRIu32,
+			strerror(status), stats->interrupts, stats->rxq_buffers,
+			stats->rpq_buffers, stats->frames, stats->beacons,
+			stats->ppdu_status, stats->ppdu_matched, stats->no_signal,
+			stats->crc_errors, stats->icv_errors, stats->dropped,
+			stats->split, stats->c2h, stats->c2h_unhandled, stats->rdu,
+			stats->halt_c2h, stats->tx_dropped);
+	}
+}
+
+
+/*!	if_start: nothing is sent yet (TX is phase 4). Management frames
+	(probe and authentication requests) are dropped as if sent, data
+	frames stay queued until the interface stops, as in mwx_start() before
+	association.
+*/
+static void
+rtwx_start(struct ifnet* ifp)
+{
+	struct rtwx_softc* sc = ifp->if_softc;
+	struct ieee80211com* ic = &sc->sc_ic;
+
+	if ((ifp->if_flags & IFF_RUNNING) == 0)
+		return;
+
+	for (;;) {
+		struct mbuf* m = mq_dequeue(&ic->ic_mgtq);
+		if (m == NULL)
+			break;
+
+		struct ieee80211_node* ni
+			= (struct ieee80211_node*)m->m_pkthdr.ph_cookie;
+		const struct ieee80211_frame* wh
+			= mtod(m, const struct ieee80211_frame*);
+		sc->sc_stats.tx_dropped++;
+		RTWX_DPRINTF(3, "tx: management frame fc 0x%02x dropped (TX not "
+			"implemented)", wh->i_fc[0]);
+		m_freem(m);
+		ieee80211_release_node(ic, ni);
+	}
+}
+
+
+static void
+rtwx_watchdog(struct ifnet* ifp)
+{
+	ifp->if_timer = 0;
+	ieee80211_watchdog(ifp);
+}
+
+
+static int
+rtwx_ioctl(struct ifnet* ifp, u_long command, caddr_t data)
+{
+	int error = 0;
+	int s = splnet();
+
+	switch (command) {
+		case SIOCSIFADDR:
+			ifp->if_flags |= IFF_UP;
+			// fall through
+		case SIOCSIFFLAGS:
+			if ((ifp->if_flags & IFF_UP) != 0) {
+				if ((ifp->if_flags & IFF_RUNNING) == 0) {
+					rtwx_stop(ifp);
+					error = rtwx_init(ifp);
+				}
+			} else if ((ifp->if_flags & IFF_RUNNING) != 0)
+				rtwx_stop(ifp);
+			break;
+		default:
+			error = ieee80211_ioctl(ifp, command, data);
+			break;
+	}
+
+	if (error == ENETRESET) {
+		error = 0;
+		if ((ifp->if_flags & (IFF_UP | IFF_RUNNING))
+				== (IFF_UP | IFF_RUNNING)) {
+			rtwx_stop(ifp);
+			error = rtwx_init(ifp);
+		}
+	}
+	splx(s);
+	return error;
+}
+
+
+static int
+rtwx_media_change(struct ifnet* ifp)
+{
+	int error = ieee80211_media_change(ifp);
+	if (error != ENETRESET)
+		return error;
+
+	if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING)) {
+		rtwx_stop(ifp);
+		error = rtwx_init(ifp);
+	}
+	return error;
+}
+
+
+/*!	ic_newstate: as in mwx_newstate(), the transition is done in a task,
+	where waiting for the chip is allowed.
+*/
+static int
+rtwx_newstate(struct ieee80211com* ic, enum ieee80211_state nstate, int arg)
+{
+	struct rtwx_softc* sc = ic->ic_softc;
+
+	sc->sc_ns_state = nstate;
+	sc->sc_ns_arg = arg;
+	task_add(systq, &sc->sc_newstate_task);
+	return 0;
+}
+
+
+static void
+rtwx_newstate_task(void* arg)
+{
+	struct rtwx_softc* sc = arg;
+	struct ieee80211com* ic = &sc->sc_ic;
+	struct ifnet* ifp = &ic->ic_if;
+
+	if ((ifp->if_flags & IFF_RUNNING) == 0)
+		return;
+
+	sc->sc_newstate(ic, sc->sc_ns_state, sc->sc_ns_arg);
 }
 
 
@@ -1091,89 +1416,200 @@ rtwx_probe(device_t dev)
 }
 
 
+/*!	Undoes what attach set up, in the reverse order; also the error path
+	of attach. Called without Giant: the interrupt thread takes it, and
+	removing the handler waits for that thread.
+*/
+static void
+rtwx_release(struct rtwx_softc* sc, bool interfaceAttached)
+{
+	struct ieee80211com* ic = &sc->sc_ic;
+	struct ifnet* ifp = &ic->ic_if;
+	device_t dev = sc->sc_dev;
+
+	if (interfaceAttached) {
+		mtx_lock(&Giant);
+		ifp->if_flags &= ~IFF_UP;
+		rtwx_stop(ifp);
+		mtx_unlock(&Giant);
+		taskqueue_drain(taskqueue_fast, &sc->sc_newstate_task);
+	}
+
+	if (sc->sc_ih != NULL) {
+		pci_intr_disestablish(NULL, sc->sc_ih);
+		sc->sc_ih = NULL;
+	}
+	if (sc->sc_msi) {
+		pci_release_msi(dev);
+		sc->sc_msi = false;
+	}
+
+	if (interfaceAttached) {
+		mtx_lock(&Giant);
+		ieee80211_ifdetach(ifp);
+		mtx_unlock(&Giant);
+		taskqueue_drain(taskqueue_fast, &ic->ic_rtm_80211info_task);
+	}
+
+	if (sc->sc_dmat != NULL)
+		rtwx_pci_free_rings(sc);
+	if (sc->sc_fwfile != NULL) {
+		firmware_put(sc->sc_fwfile, FIRMWARE_UNLOAD);
+		sc->sc_fwfile = NULL;
+	}
+	if (sc->sc_mmio_area >= B_OK) {
+		delete_area(sc->sc_mmio_area);
+		sc->sc_mmio_area = -1;
+	}
+
+	// The memory space enable bit as attach found it. Bus mastering stays
+	// off, even if it was on: the DMA memory may be leaked.
+	uint16_t command = pci_read_config(dev, PCI_COMMAND_STATUS_REG, 2);
+	if ((sc->sc_command & PCI_COMMAND_MEM_ENABLE) == 0) {
+		pci_write_config(dev, PCI_COMMAND_STATUS_REG,
+			command & ~PCI_COMMAND_MEM_ENABLE, 2);
+	}
+	if_free_inplace(ifp);
+}
+
+
 static int
 rtwx_attach(device_t dev)
 {
 	struct rtwx_softc* sc = device_get_softc(dev);
-	const struct firmware* firmware = NULL;
+	struct ieee80211com* ic = &sc->sc_ic;
+	struct ifnet* ifp = &ic->ic_if;
+	pci_intr_handle_t ih;
 	const char* failure;
-	uint16_t command;
-	bool memoryEnabled = false;
 
 	memset(sc, 0, sizeof(*sc));
 	sc->sc_dev = dev;
 	sc->sc_mmio_area = -1;
+	sc->sc_curr_ppdu_cnt = 0xff;
+	if_alloc_inplace(ifp, IFT_ETHER);
 
-	RTWX_LOG("%s: stage 2d (MAC init, PHY tables, RF calibration, channels), "
-		"PCI "
-		"%u:%u.%u, %04x:%04x, subsystem %04x:%04x, revision 0x%02x",
-		gDriverName,
-		pci_get_bus(dev), pci_get_slot(dev), pci_get_function(dev),
-		pci_get_vendor(dev), pci_get_device(dev), pci_get_subvendor(dev),
-		pci_get_subdevice(dev), pci_get_revid(dev));
+	RTWX_NOTE("%s: RTL8852BE, PCI %u:%u.%u, %04x:%04x, subsystem %04x:%04x, "
+		"revision 0x%02x", gDriverName, pci_get_bus(dev), pci_get_slot(dev),
+		pci_get_function(dev), pci_get_vendor(dev), pci_get_device(dev),
+		pci_get_subvendor(dev), pci_get_subdevice(dev), pci_get_revid(dev));
 
+	rtwx_bringup = true;
 	failure = rtwx_dump_pci_config(sc);
-	command = pci_read_config(dev, PCI_COMMAND_STATUS_REG, 2);
-	if (failure == NULL && (command & PCI_COMMAND_MEM_ENABLE) == 0) {
+	sc->sc_command = pci_read_config(dev, PCI_COMMAND_STATUS_REG, 2);
+	if (failure == NULL && (sc->sc_command & PCI_COMMAND_MEM_ENABLE) == 0) {
 		// The 16-bit write leaves the status register (RW1C bits) alone.
 		pci_write_config(dev, PCI_COMMAND_STATUS_REG,
-			command | PCI_COMMAND_MEM_ENABLE, 2);
-		memoryEnabled = true;
+			sc->sc_command | PCI_COMMAND_MEM_ENABLE, 2);
 		uint16_t enabled = pci_read_config(dev, PCI_COMMAND_STATUS_REG, 2);
-		RTWX_LOG("command 0x%04x -> 0x%04x: memory space enabled for the "
-			"probe only", command, enabled);
+		RTWX_LOG("command 0x%04x -> 0x%04x: memory space enabled",
+			sc->sc_command, enabled);
 		if ((enabled & PCI_COMMAND_MEM_ENABLE) == 0)
 			failure = "memory-space-enable-failed";
 	}
 	if (failure == NULL)
 		failure = rtwx_map_registers(sc);
-	else
-		RTWX_LOG("chip registers not read: %s", failure);
-	if (failure == NULL && !rtwx_dump_registers(sc, "before"))
+	if (failure == NULL && rtwx_debug >= 2 && !rtwx_dump_registers(sc, "before"))
 		failure = "device-gone";
 	if (failure == NULL) {
-		firmware = rtwx_load_firmware();
-		if (firmware == NULL)
+		sc->sc_fwfile = rtwx_load_firmware();
+		if (sc->sc_fwfile == NULL)
 			failure = "firmware-missing";
 	}
+
+	// MSI only: glue.c claims every interrupt on the vector
 	if (failure == NULL) {
-		failure = rtwx_probe_chip(sc, (const uint8_t*)firmware->data,
-			firmware->datasize);
-		if (!sc->sc_gone)
-			rtwx_dump_registers(sc, "after");
+		if (pci_intr_map_msi(dev, &ih) != 0)
+			failure = "msi";
+		else
+			sc->sc_msi = true;
 	}
-
-	if (sc->sc_mmio_area >= B_OK)
-		delete_area(sc->sc_mmio_area);
-
-	// Bus mastering is off again by now; the command register goes back
-	// to what it was before any DMA memory is freed.
-	uint16_t current = pci_read_config(dev, PCI_COMMAND_STATUS_REG, 2);
-	if (memoryEnabled || current != command) {
-		pci_write_config(dev, PCI_COMMAND_STATUS_REG, command, 2);
-		RTWX_LOG("command restored to 0x%04x (reads back 0x%04x)", command,
-			(uint16_t)pci_read_config(dev, PCI_COMMAND_STATUS_REG, 2));
+	if (failure == NULL) {
+		sc->sc_ih = pci_intr_establish(NULL, ih, IPL_NET, rtwx_intr, sc,
+			gDriverName);
+		if (sc->sc_ih == NULL)
+			failure = "interrupt";
+		else
+			RTWX_NOTE("attach: interrupts established (MSI), masked");
 	}
-	RTWX_LOG("cfg 0x%03x (L1 control) 0x%02x at the end", RTW89_PCIE_L1_CTRL,
-		(uint8_t)pci_read_config(dev, RTW89_PCIE_L1_CTRL, 1));
-	if (sc->sc_dmat != NULL)
-		rtwx_pci_free_rings(sc);
-	if (firmware != NULL)
-		firmware_put(firmware, FIRMWARE_UNLOAD);
+	rtwx_pci_config_intr_mask(sc);
 
+	if (failure == NULL && rtwx_pci_alloc_rings(sc) != B_OK)
+		failure = "dma-alloc";
 	if (failure == NULL)
-		RTWX_LOG("RTWX-STAGE 2d OK");
-	else
-		RTWX_LOG("RTWX-STAGE 2d FAIL %s", failure);
+		failure = rtwx_probe_chip(sc);
+	if (failure == NULL && rtwx_debug >= 2)
+		rtwx_dump_registers(sc, "after");
+	rtwx_bringup = false;
 
-	// The probe stages never attach: no interface is published.
-	return ENXIO;
+	if (failure != NULL) {
+		RTWX_NOTE("RTWX-STAGE 3 ATTACH FAIL %s", failure);
+		rtwx_release(sc, false);
+		return ENXIO;
+	}
+
+	ic->ic_phytype = IEEE80211_T_OFDM;
+	ic->ic_opmode = IEEE80211_M_STA;
+	ic->ic_state = IEEE80211_S_INIT;
+	ic->ic_caps = IEEE80211_C_WEP | IEEE80211_C_RSN | IEEE80211_C_QOS
+		| IEEE80211_C_SHSLOT | IEEE80211_C_SHPREAMBLE;
+
+	// HT20 as mwx_setup_ht(); rate selection will be the firmware's
+	ic->ic_htcaps = IEEE80211_HTCAP_SGI20
+		| (IEEE80211_HTCAP_SMPS_DIS << IEEE80211_HTCAP_SMPS_SHIFT);
+	ic->ic_htxcaps = 0;
+	ic->ic_txbfcaps = 0;
+	ic->ic_aselcaps = 0;
+	ic->ic_ampdu_params = IEEE80211_AMPDU_PARAM_SS_4 | 0x3;	// 64k
+	memset(ic->ic_sup_mcs, 0, sizeof(ic->ic_sup_mcs));
+	ic->ic_sup_mcs[0] = 0xff;
+	if (sc->sc_rx_nss > 1)
+		ic->ic_sup_mcs[1] = 0xff;
+
+	rtwx_setup_channels(sc);
+	ic->ic_ibss_chan = &ic->ic_channels[1];
+	ic->ic_max_rssi = 0;	// RSSI in dBm
+	IEEE80211_ADDR_COPY(ic->ic_myaddr, sc->sc_efuse.addr);
+
+	ifp->if_softc = sc;
+	ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
+	ifp->if_ioctl = rtwx_ioctl;
+	ifp->if_start = rtwx_start;
+	ifp->if_watchdog = rtwx_watchdog;
+	memcpy(ifp->if_xname, gDriverName, IFNAMSIZ);
+
+	if_attach(ifp);
+	ieee80211_ifattach(ifp);
+	ieee80211_media_init(ifp, rtwx_media_change, ieee80211_media_status);
+	IEEE80211_ADDR_COPY(IF_LLADDR(ifp), ic->ic_myaddr);
+
+	sc->sc_newstate = ic->ic_newstate;
+	ic->ic_newstate = rtwx_newstate;
+	ic->ic_bgscan_start = NULL;
+	task_set(&sc->sc_newstate_task, rtwx_newstate_task, sc);
+
+	RTWX_NOTE("MAC %s, RFE type %u, cut %c, %u RX streams, firmware "
+		"%u.%u.%u.%u", ether_sprintf(ic->ic_myaddr), sc->sc_efuse.rfe_type,
+		'A' + (char)sc->sc_cv, sc->sc_rx_nss, sc->sc_fw.major, sc->sc_fw.minor,
+		sc->sc_fw.sub, sc->sc_fw.index);
+	RTWX_NOTE("RTWX-STAGE 3 ATTACH OK");
+	return 0;
+}
+
+
+static int
+rtwx_detach(device_t dev)
+{
+	struct rtwx_softc* sc = device_get_softc(dev);
+
+	rtwx_release(sc, true);
+	return 0;
 }
 
 
 static device_method_t rtwx_pci_methods[] = {
 	DEVMETHOD(device_probe,		rtwx_probe),
 	DEVMETHOD(device_attach,	rtwx_attach),
+	DEVMETHOD(device_detach,	rtwx_detach),
 
 	DEVMETHOD_END
 };

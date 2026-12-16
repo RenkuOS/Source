@@ -4,7 +4,8 @@
  *
  * The PCIe host interface of the RTL8852B (generation AX): the pre-init
  * the MAC needs before a firmware download, the DMA rings, the firmware
- * command channel (CH12) and stopping the DMA again. Ported from Linux
+ * command channel (CH12), the host interrupts, the RX rings and stopping
+ * the DMA again. Ported from Linux
  * v7.3.9 (commit d88db0afbbce) drivers/net/wireless/realtek/rtw89: pci.c,
  * pci.h, mac.h, core.c and rtw8852be.c. Those files are licensed GPL-2.0
  * OR BSD-3-Clause; they are used here under BSD-3-Clause. The comments
@@ -111,10 +112,10 @@ rtwx_pci_alloc_rings(struct rtwx_softc* sc)
 			RTWX_RXCH_NUM * RTWX_RXBD_NUM * RTWX_DMA_DESC_SIZE, B_PAGE_SIZE,
 			"rx descriptors");
 	}
-	if (status == B_OK) {
-		status = rtwx_dma_alloc(sc, &sc->sc_rxbuf,
-			RTWX_RXCH_NUM * RTWX_RXBD_NUM * RTWX_RX_BUF_STRIDE, B_PAGE_SIZE,
-			"rx buffers");
+	// one allocation per ring: 2.8 MiB each, contiguous below 4 GB
+	for (int ring = 0; ring < RTWX_RXCH_NUM && status == B_OK; ring++) {
+		status = rtwx_dma_alloc(sc, &sc->sc_rxbuf[ring],
+			RTWX_RXBD_NUM * RTWX_RX_BUF_STRIDE, B_PAGE_SIZE, "rx buffers");
 	}
 	if (status == B_OK) {
 		status = rtwx_dma_alloc(sc, &sc->sc_h2cbuf,
@@ -127,14 +128,17 @@ rtwx_pci_alloc_rings(struct rtwx_softc* sc)
 	}
 
 	struct rtwx_pci_bd* rx = (struct rtwx_pci_bd*)sc->sc_rxbd.vaddr;
-	for (int i = 0; i < RTWX_RXCH_NUM * RTWX_RXBD_NUM; i++) {
-		rx[i].length = htole16(RTW89_PCI_RX_BUF_SIZE);
-		rx[i].option = 0;
-		rx[i].address = htole32((uint32_t)sc->sc_rxbuf.paddr
-			+ i * RTWX_RX_BUF_STRIDE);
+	for (int ring = 0; ring < RTWX_RXCH_NUM; ring++) {
+		for (int i = 0; i < RTWX_RXBD_NUM; i++) {
+			struct rtwx_pci_bd* bd = &rx[ring * RTWX_RXBD_NUM + i];
+			bd->length = htole16(RTW89_PCI_RX_BUF_SIZE);
+			bd->option = 0;
+			bd->address = htole32((uint32_t)sc->sc_rxbuf[ring].paddr
+				+ i * RTWX_RX_BUF_STRIDE);
+		}
+		rtwx_dma_sync(sc, &sc->sc_rxbuf[ring], BUS_DMASYNC_PREREAD);
 	}
 	rtwx_dma_sync(sc, &sc->sc_rxbd, BUS_DMASYNC_PREWRITE);
-	rtwx_dma_sync(sc, &sc->sc_rxbuf, BUS_DMASYNC_PREREAD);
 
 	sc->sc_h2c_wp = 0;
 	sc->sc_rx_rp[0] = sc->sc_rx_rp[1] = 0;
@@ -149,14 +153,16 @@ void
 rtwx_pci_free_rings(struct rtwx_softc* sc)
 {
 	if (sc->sc_dma_running) {
-		RTWX_LOG("dma: DMA was not stopped, leaking %" B_PRIu64 " bytes of "
+		RTWX_NOTE("dma: DMA was not stopped, leaking %" B_PRIu64 " bytes of "
 			"DMA memory rather than freeing it", (uint64_t)(sc->sc_txbd.size
-				+ sc->sc_rxbd.size + sc->sc_rxbuf.size + sc->sc_h2cbuf.size));
+				+ sc->sc_rxbd.size + sc->sc_rxbuf[0].size
+				+ sc->sc_rxbuf[1].size + sc->sc_h2cbuf.size));
 		return;
 	}
 
 	rtwx_dma_free(sc, &sc->sc_h2cbuf);
-	rtwx_dma_free(sc, &sc->sc_rxbuf);
+	for (int ring = 0; ring < RTWX_RXCH_NUM; ring++)
+		rtwx_dma_free(sc, &sc->sc_rxbuf[ring]);
 	rtwx_dma_free(sc, &sc->sc_rxbd);
 	rtwx_dma_free(sc, &sc->sc_txbd);
 	rtwx_dma_fini(sc);
@@ -724,36 +730,174 @@ rtwx_pci_wait_fwcmd_idle(struct rtwx_softc* sc)
 }
 
 
-/*!	Logs what arrived on RXQ and RPQ: the hardware index (the TX index
-	layout, as rtw89_pci_rxbd_recalc() reads it, pci.c:62-80, 146-157) and
-	the first bytes of each new buffer. Nothing is handed back to the
-	hardware.
+//	#pragma mark - interrupts and RX rings (pci.c:146-157, 413-434, 697-1022)
+
+
+/*!	rtw89_pci_config_intr_mask() (pci.c:3895-3921), not under recovery:
+	halt C2H in HIMR0; TX DMA stuck, RXQ, RXP1, RPQ, RX DMA stuck, RX
+	descriptor unavailable, RPQ BD full and the HS0 indication in
+	PCIE_HIMR00; the HC10 indication in PCIE_HIMR10.
 */
 void
-rtwx_pci_rx_peek(struct rtwx_softc* sc)
+rtwx_pci_config_intr_mask(struct rtwx_softc* sc)
 {
-	rtwx_dma_sync(sc, &sc->sc_rxbuf, BUS_DMASYNC_POSTREAD);
+	sc->sc_intrs[0] = B_AX_HALT_C2H_INT_EN;
+	sc->sc_intrs[1] = B_AX_TXDMA_STUCK_INT_EN | B_AX_RXDMA_INT_EN
+		| B_AX_RXP1DMA_INT_EN | B_AX_RPQDMA_INT_EN | B_AX_RXDMA_STUCK_INT_EN
+		| B_AX_RDU_INT_EN | B_AX_RPQBD_FULL_INT_EN | B_AX_HS0ISR_IND_INT_EN;
+	sc->sc_intrs[2] = B_AX_HC10ISR_IND_INT_EN;
+}
 
+
+/* rtw89_pci_enable_intr() (pci.c:853-859) */
+void
+rtwx_pci_enable_intr(struct rtwx_softc* sc)
+{
+	rtwx_write32(sc, R_AX_HIMR0, sc->sc_intrs[0]);
+	rtwx_write32(sc, R_AX_PCIE_HIMR00, sc->sc_intrs[1]);
+	rtwx_write32(sc, R_AX_PCIE_HIMR10, sc->sc_intrs[2]);
+}
+
+
+/*!	rtw89_pci_disable_intr() (pci.c:861-867). Also called from the
+	interrupt check of glue.c, in interrupt context: register writes only.
+*/
+void
+rtwx_pci_disable_intr(struct rtwx_softc* sc)
+{
+	rtwx_write32(sc, R_AX_HIMR0, 0);
+	rtwx_write32(sc, R_AX_PCIE_HIMR00, 0);
+	rtwx_write32(sc, R_AX_PCIE_HIMR10, 0);
+}
+
+
+/*!	rtw89_pci_recognize_intrs() (pci.c:774-786): the enabled status bits,
+	written back to clear them.
+*/
+static void
+rtwx_pci_recognize_intrs(struct rtwx_softc* sc, uint32_t isrs[3])
+{
+	isrs[0] = rtwx_read32_data(sc, R_AX_HISR0) & sc->sc_intrs[0];
+	isrs[1] = rtwx_read32_data(sc, R_AX_PCIE_HISR00) & sc->sc_intrs[1];
+	isrs[2] = rtwx_read32_data(sc, R_AX_PCIE_HISR10) & sc->sc_intrs[2];
+
+	rtwx_write32(sc, R_AX_HISR0, isrs[0]);
+	rtwx_write32(sc, R_AX_PCIE_HISR00, isrs[1]);
+	rtwx_write32(sc, R_AX_PCIE_HISR10, isrs[2]);
+}
+
+
+/* rtw89_pci_isr_rxd_unavail() (pci.c:747-772), at debug level 3 */
+static void
+rtwx_pci_isr_rxd_unavail(struct rtwx_softc* sc)
+{
 	for (int ring = 0; ring < RTWX_RXCH_NUM; ring++) {
-		uint32_t hw = FIELD_GET(TXBD_HW_IDX_MASK,
-			rtwx_read32(sc, kRxChannels[ring].index));
-		uint32_t count = (hw + RTWX_RXBD_NUM - sc->sc_rx_rp[ring])
-			% RTWX_RXBD_NUM;
-		RTWX_LOG("rx %s: hardware index %u, %u new buffers",
-			kRxChannels[ring].name, hw, count);
+		uint32_t index = rtwx_read32(sc, kRxChannels[ring].index);
+		uint32_t hw = FIELD_GET(TXBD_HW_IDX_MASK, index);
+		uint32_t host = FIELD_GET(TXBD_HOST_IDX_MASK, index);
 
-		for (uint32_t i = 0; i < count && i < 8; i++) {
-			uint32_t index = (sc->sc_rx_rp[ring] + i) % RTWX_RXBD_NUM;
-			const uint8_t* b = (const uint8_t*)sc->sc_rxbuf.vaddr
-				+ (ring * RTWX_RXBD_NUM + index) * RTWX_RX_BUF_STRIDE;
-			RTWX_LOG("rx %s[%u]: %02x %02x %02x %02x %02x %02x %02x %02x "
-				"%02x %02x %02x %02x %02x %02x %02x %02x",
-				kRxChannels[ring].name, index, b[0], b[1], b[2], b[3], b[4],
-				b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
-				b[14], b[15]);
-		}
-		sc->sc_rx_rp[ring] = hw;
+		RTWX_DPRINTF(3, "rx %s: descriptors unavailable%s, index 0x%08x",
+			kRxChannels[ring].name,
+			(hw + 1) % RTWX_RXBD_NUM == host ? " (ring full)" : "", index);
 	}
+}
+
+
+/*!	rtw89_pci_rxbd_recalc() and the loops of rtw89_pci_rxbd_deliver() and
+	rtw89_pci_release_tx(): hands on the buffers the hardware filled since
+	the last call, at most \a budget, then gives them back by writing the
+	host index. The 8852B neither presets the RX index nor checks RX tags
+	(rtw8852be.c:29-31). Returns how many buffers were handled.
+*/
+static uint32_t
+rtwx_pci_poll_rx_ring(struct rtwx_softc* sc, int ring, uint32_t budget)
+{
+	uint32_t index = rtwx_read32(sc, kRxChannels[ring].index);
+	if (sc->sc_gone)
+		return 0;
+
+	uint32_t hw = FIELD_GET(TXBD_HW_IDX_MASK, index);
+	if (hw >= RTWX_RXBD_NUM) {
+		RTWX_NOTE("rx %s: hardware index %u is out of range, index 0x%08x",
+			kRxChannels[ring].name, hw, index);
+		return 0;
+	}
+
+	uint32_t rp = sc->sc_rx_rp[ring];
+	uint32_t count = hw >= rp ? hw - rp : RTWX_RXBD_NUM - (rp - hw);
+	if (count > budget)
+		count = budget;
+	if (count == 0)
+		return 0;
+
+	struct rtwx_dma_mem* buffers = &sc->sc_rxbuf[ring];
+	rtwx_dma_sync(sc, buffers, BUS_DMASYNC_POSTREAD);
+	for (uint32_t i = 0; i < count; i++) {
+		const uint8_t* buffer = (const uint8_t*)buffers->vaddr
+			+ rp * RTWX_RX_BUF_STRIDE;
+		if (ring == RTWX_RXCH_RXQ) {
+			sc->sc_stats.rxq_buffers++;
+			rtwx_rx_buffer(sc, buffer);
+		} else {
+			sc->sc_stats.rpq_buffers++;
+			rtwx_rx_release_report(sc, buffer);
+		}
+		rp = (rp + 1) % RTWX_RXBD_NUM;
+	}
+	rtwx_dma_sync(sc, buffers, BUS_DMASYNC_PREREAD);
+
+	sc->sc_rx_rp[ring] = rp;
+	rtwx_write16(sc, kRxChannels[ring].index, rp);
+	return count;
+}
+
+
+/*!	rtw89_pci_interrupt_threadfn() (pci.c:951-998) and rtw89_pci_napi_poll()
+	(pci.c:4517-4543), run by the interrupt thread with the interrupts
+	masked by rtwx_pci_disable_intr(): recognizes and clears the sources,
+	logs the error ones, releases RPQ and delivers RXQ, then unmasks.
+	NAPI polls 64 buffers and reschedules itself while there are more; this
+	polls up to RTWX_RX_POLL_ROUNDS times 64 buffers, so that one interrupt
+	does bounded work, then unmasks: buffers still filled raise the
+	interrupt again. Halt C2H means the firmware stopped; rtw89 starts its
+	error recovery (SER), which is not ported, so it is only logged.
+*/
+#define RTWX_RX_POLL_BUDGET			64		// NAPI_POLL_WEIGHT
+#define RTWX_RX_POLL_ROUNDS			8
+
+void
+rtwx_pci_interrupt(struct rtwx_softc* sc)
+{
+	uint32_t isrs[3];
+	rtwx_pci_recognize_intrs(sc, isrs);
+	sc->sc_stats.interrupts++;
+
+	if ((isrs[1] & B_AX_RDU_INT) != 0) {
+		sc->sc_stats.rdu++;
+		rtwx_pci_isr_rxd_unavail(sc);
+	}
+	if ((isrs[0] & B_AX_HALT_C2H_INT_EN) != 0) {
+		sc->sc_stats.halt_c2h++;
+		if (sc->sc_stats.halt_c2h <= 4) {
+			RTWX_NOTE("interrupt: halt C2H, HALT_C2H 0x%08x: the firmware "
+				"reports an error (rtw89 would recover with SER, not ported)",
+				rtwx_read32_data(sc, R_AX_HALT_C2H));
+		}
+	}
+
+	rtwx_write32(sc, R_AX_PCIE_HISR00, B_AX_RPQDMA_INT | B_AX_RPQBD_FULL_INT);
+	rtwx_pci_poll_rx_ring(sc, RTWX_RXCH_RPQ, RTWX_RXBD_NUM);
+
+	rtwx_write32(sc, R_AX_PCIE_HISR00,
+		B_AX_RXP1DMA_INT | B_AX_RXDMA_INT | B_AX_RDU_INT);
+	for (int round = 0; round < RTWX_RX_POLL_ROUNDS; round++) {
+		if (rtwx_pci_poll_rx_ring(sc, RTWX_RXCH_RXQ, RTWX_RX_POLL_BUDGET)
+				< RTWX_RX_POLL_BUDGET)
+			break;
+	}
+
+	if (sc->sc_running && !sc->sc_gone)
+		rtwx_pci_enable_intr(sc);
 }
 
 

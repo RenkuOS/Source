@@ -1,6 +1,7 @@
 SubDir HAIKU_TOP src add-ons kernel drivers network wlan realtekwifi89 ;
 
 UseHeaders [ FDirName $(HAIKU_TOP) src libs compat openbsd_network compat ] : true ;
+UseHeaders [ FDirName $(HAIKU_TOP) src libs compat openbsd_wlan ] : true ;
 UseHeaders [ FDirName $(HAIKU_TOP) src libs compat freebsd_network compat ] : true ;
 UsePrivateHeaders net system ;
 UsePrivateKernelHeaders ;
@@ -12,7 +13,6 @@ UseHeaders [ FDirName $(SUBDIR) ] : true ;
 
 SEARCH_SOURCE += [ FDirName $(SUBDIR) dev pci ] ;
 
-# Stage 1a: no net80211 yet, so no openbsd_wlan.a (see glue.c).
 KernelAddon realtekwifi89 :
 	if_rtwx.c
 	if_rtwx_8852b.c
@@ -28,7 +28,9 @@ KernelAddon realtekwifi89 :
 	if_rtwx_chan.c
 	if_rtwx_txpwr.c
 	if_rtwx_coex.c
+	if_rtwx_rx.c
 	glue.c
 	:
+	openbsd_wlan.a
 	libfreebsd_network.a
 	;

@@ -6,15 +6,21 @@
 #include <sys/haiku-module.h>
 
 
-// Stage 1a does not attach net80211 yet, so this is the glue without WLAN
-// support; it becomes HAIKU_FBSD_WLAN_DRIVER_GLUE with OBSD_WLAN, as in
-// mediatekwifi, once the driver publishes an interface.
-HAIKU_FBSD_DRIVER_GLUE(realtekwifi89, rtwx, pci);
+HAIKU_FBSD_WLAN_DRIVER_GLUE(realtekwifi89, rtwx, pci)
 NO_HAIKU_FBSD_MII_DRIVER();
-HAIKU_DRIVER_REQUIREMENTS(0);
+NO_HAIKU_REENABLE_INTERRUPTS();
+HAIKU_DRIVER_REQUIREMENTS(OBSD_WLAN);
 HAIKU_FIRMWARE_VERSION(0);
 NO_HAIKU_FIRMWARE_NAME_MAP();
 
-// Stage 1a sets up no interrupt.
-NO_HAIKU_CHECK_DISABLE_INTERRUPTS();
-NO_HAIKU_REENABLE_INTERRUPTS();
+
+int rtwx_intr_check(device_t dev);
+
+
+int
+HAIKU_CHECK_DISABLE_INTERRUPTS(device_t dev)
+{
+	// Only MSI is used (see rtwx_attach), so every interrupt on our vector
+	// is ours. rtwx_intr_check() masks the device until the handler ran.
+	return rtwx_intr_check(dev);
+}
