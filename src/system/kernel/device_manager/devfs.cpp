@@ -2435,6 +2435,16 @@ devfs_rescan_driver(const char* driverName)
 }
 
 
+/*!	Hardware was plugged in (PCI hot plug): the legacy drivers of the
+	\a subPath device directory ("net") look for devices again.
+*/
+extern "C" status_t
+devfs_probe_new_hardware(const char* subPath)
+{
+	return legacy_driver_probe_hardware(subPath);
+}
+
+
 extern "C" status_t
 devfs_publish_device(const char* path, device_hooks* hooks)
 {

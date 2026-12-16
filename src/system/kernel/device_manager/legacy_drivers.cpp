@@ -1495,6 +1495,36 @@ legacy_driver_rescan(const char* driverName)
 }
 
 
+/*!	New hardware may have come (PCI hot plug): the known drivers of the
+	drivers/dev/\a subPath directory look for devices again. Those that found
+	none before are loaded once more (that runs their init_hardware()), the
+	loaded ones publish anew (the FreeBSD compatibility layer attaches the
+	devices that came then).
+*/
+extern "C" status_t
+legacy_driver_probe_hardware(const char* subPath)
+{
+	char directory[B_PATH_NAME_LENGTH];
+	snprintf(directory, sizeof(directory), "/drivers/dev/%s/", subPath);
+
+	RecursiveLocker locker(sLock);
+
+	DriverTable::Iterator iterator(sDriverHash);
+	while (iterator.HasNext()) {
+		legacy_driver* driver = iterator.Next();
+		if (strstr(driver->path, directory) == NULL)
+			continue;
+
+		bool wasEmpty = driver->devices.IsEmpty();
+		status_t status = republish_driver(driver);
+		if (wasEmpty && status == B_OK && !driver->devices.IsEmpty())
+			dprintf("devfs: %s found new hardware\n", driver->name);
+	}
+
+	return B_OK;
+}
+
+
 extern "C" status_t
 legacy_driver_probe(const char* subPath)
 {

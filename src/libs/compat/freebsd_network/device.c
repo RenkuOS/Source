@@ -601,17 +601,32 @@ __haiku_probe_drivers(device_t device, driver_t *drivers[])
 //	#pragma mark - Misc, Malloc
 
 
+/*!	The root device the device of \a unit was attached below: the units
+	are given out in order, a root's devices come right after it.
+*/
 device_t
 find_root_device(int unit)
 {
 	device_t device = NULL;
+	device_t found = NULL;
 
 	while ((device = list_get_next_item(&sRootDevices, device)) != NULL) {
-		if (device->unit <= unit)
-			return device;
+		if (device->unit <= unit
+			&& (found == NULL || device->unit > found->unit)) {
+			found = device;
+		}
 	}
 
-	return NULL;
+	return found;
+}
+
+
+device_t
+next_root_device(device_t previous)
+{
+	if (sRootDevices.link.next == NULL)
+		return NULL;
+	return list_get_next_item(&sRootDevices, previous);
 }
 
 

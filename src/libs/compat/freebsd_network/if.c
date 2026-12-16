@@ -54,7 +54,7 @@ insert_into_device_name_list(struct ifnet * ifp)
 }
 
 
-static void
+void
 remove_from_device_name_list(struct ifnet * ifp)
 {
 	int i;

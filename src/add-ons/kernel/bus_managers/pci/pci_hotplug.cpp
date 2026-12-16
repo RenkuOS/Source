@@ -14,8 +14,10 @@
 
 #include <lock.h>
 #include <util/AutoLock.h>
+#include <util/atomic.h>
 
 #include <drivers/pci_hotplug.h>
+#include <fs/devfs.h>
 
 #include "pci.h"
 #include "pci_private.h"
@@ -37,6 +39,29 @@
 
 
 static mutex sHotplugLock = MUTEX_INITIALIZER("pci hotplug");
+
+// The watcher looks at the link of the hot plug ports: nothing else tells us
+// when a device behind one comes or goes where the firmware runs the
+// Thunderbolt connection manager (Intel), and the port's hot plug interrupt
+// belongs to the firmware unless it handed it over through _OSC.
+static const bigtime_t kWatchPopulatedInterval = 100000;
+	// a docked machine: an undocked one should use its other network soon
+static const bigtime_t kWatchEmptyInterval = 500000;
+static const bigtime_t kWatchConfirmInterval = 50000;
+static const bigtime_t kWatchRetryInterval = 5000000;
+static const bigtime_t kWatchMaxRetryInterval = 60000000;
+static const bigtime_t kWatchResumeDelay = 1000000;
+	// the drivers resume after the bus, and with them a device that went
+	// away during the sleep; leave them that time
+static const int32 kMaxOrphans = 32;
+static PCIBus* sOrphans[kMaxOrphans];
+static int32 sNextOrphan;
+	// the devices behind hot plug ports that went away: their drivers still
+	// tear down what they set up (MSI vectors), which looks them up
+static thread_id sWatchThread = -1;
+static sem_id sWatchSem = -1;
+static int32 sWatchSuspended;
+static bigtime_t sWatchResumeTime;
 
 
 static uint64
@@ -512,8 +537,20 @@ PCI::_HotplugInitWindows(PCIDev* port)
 }
 
 
+static void
+note_added_classes(PCIBus* bus, pci_hotplug_changes& changes)
+{
+	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
+		if (dev->info.class_base == PCI_network)
+			changes.network_added = true;
+		if (dev->child != NULL)
+			note_added_classes(dev->child, changes);
+	}
+}
+
+
 status_t
-PCI::_HotplugAdd(PCIDev* port)
+PCI::_HotplugAdd(PCIDev* port, pci_hotplug_changes& changes)
 {
 	PCIBus* bus = port->child;
 	uint8 secondary = ReadConfig(port, PCI_secondary_bus, 1);
@@ -560,6 +597,7 @@ PCI::_HotplugAdd(PCIDev* port)
 
 	// make the devices known to the device manager
 	pci_register_devices(_GetDomainData(port->domain)->root_node, bus);
+	note_added_classes(bus, changes);
 	return B_OK;
 }
 
@@ -593,14 +631,26 @@ PCI::_HotplugRelease(PCIBus* bus)
 
 
 void
-PCI::_HotplugRemove(PCIDev* port)
+PCI::_HotplugRemove(PCIDev* port, pci_hotplug_changes& changes)
 {
 	PCIBus* bus = port->child;
 	dprintf("PCI: hot plug: link down behind %02x:%02x.%x\n", port->bus,
 		port->device, port->function);
 
-	pci_unregister_devices(_GetDomainData(port->domain)->root_node, bus);
+	pci_unregister_devices(_GetDomainData(port->domain)->root_node, bus,
+		&changes);
 	_HotplugRelease(bus);
+
+	PCIBus* orphan = new(std::nothrow) PCIBus;
+	if (orphan != NULL) {
+		orphan->parent = NULL;
+		orphan->child = bus->child;
+		orphan->domain = bus->domain;
+		orphan->bus = bus->bus;
+		// the oldest ones are long detached; their devices stay allocated
+		atomic_pointer_set(&sOrphans[sNextOrphan], orphan);
+		atomic_set(&sNextOrphan, (sNextOrphan + 1) % kMaxOrphans);
+	}
 
 	// The device structures stay allocated: drivers and device nodes that
 	// still hold them must not touch freed memory.
@@ -609,7 +659,8 @@ PCI::_HotplugRemove(PCIDev* port)
 
 
 void
-PCI::_HotplugScan(PCIBus* bus, uint32& added, uint32& removed)
+PCI::_HotplugScan(PCIBus* bus, uint32& added, uint32& removed,
+	pci_hotplug_changes& changes)
 {
 	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
 		uint8 capability;
@@ -617,17 +668,38 @@ PCI::_HotplugScan(PCIBus* bus, uint32& added, uint32& removed)
 			bool up = _IsPortLinkUp(dev, capability);
 			bool populated = dev->child->child != NULL;
 			if (up && !populated) {
-				if (_HotplugAdd(dev) == B_OK)
+				if (_HotplugAdd(dev, changes) == B_OK)
 					added++;
 			} else if (!up && populated) {
-				_HotplugRemove(dev);
+				_HotplugRemove(dev, changes);
 				removed++;
 				continue;
 			}
 		}
 		if (dev->child != NULL)
-			_HotplugScan(dev->child, added, removed);
+			_HotplugScan(dev->child, added, removed, changes);
 	}
+}
+
+
+/*!	Finds a device that went away behind a hot plug port. Without the hot
+	plug lock, which callers of FindDevice() may hold: the entries are only
+	ever set, and what they point to is never freed.
+*/
+PCIDev*
+PCI::_FindOrphanDevice(uint8 domain, uint8 bus, uint8 device, uint8 function)
+{
+	int32 next = atomic_get(&sNextOrphan);
+	for (int32 i = 0; i < kMaxOrphans; i++) {
+		int32 index = (next + kMaxOrphans - 1 - i) % kMaxOrphans;
+		PCIBus* orphan = atomic_pointer_get(&sOrphans[index]);
+		if (orphan == NULL)
+			continue;
+		PCIDev* found = _FindDevice(orphan, domain, bus, device, function);
+		if (found != NULL)
+			return found;
+	}
+	return NULL;
 }
 
 
@@ -637,14 +709,187 @@ PCI::RescanHotplug(uint32* _added, uint32* _removed)
 	MutexLocker locker(sHotplugLock);
 
 	uint32 added = 0, removed = 0;
+	pci_hotplug_changes changes;
 	for (uint32 domain = 0; domain < fDomainCount; domain++)
-		_HotplugScan(fDomainData[domain].bus, added, removed);
+		_HotplugScan(fDomainData[domain].bus, added, removed, changes);
+
+	locker.Unlock();
+
+	// Legacy drivers (the FreeBSD network drivers among them) took their
+	// devices when they were loaded, and do not hear from the device manager:
+	// asked for their devices again, they let those that went away go, and
+	// find the ones that came.
+	for (int32 i = 0; i < changes.legacy_driver_count; i++) {
+		dprintf("PCI: hot plug: asking %s for its devices again\n",
+			changes.legacy_drivers[i]);
+		devfs_rescan_driver(changes.legacy_drivers[i]);
+	}
+	if (changes.network_added)
+		devfs_probe_new_hardware("net");
 
 	if (_added != NULL)
 		*_added = added;
 	if (_removed != NULL)
 		*_removed = removed;
 	return B_OK;
+}
+
+
+/*!	Looks for hot plug ports whose link does not match what is behind them:
+	a link that came up over an empty port, or one that went down while
+	nothing answers behind the port anymore (a link that drops for a moment,
+	while it retrains, leaves the devices alone).
+*/
+void
+PCI::_HotplugCheck(PCIBus* bus, bool& populated, bool& changed)
+{
+	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
+		uint8 capability;
+		if (_IsHotplugPort(dev, &capability)) {
+			bool up = _IsPortLinkUp(dev, capability);
+			PCIDev* behind = dev->child->child;
+			if (behind == NULL) {
+				if (up)
+					changed = true;
+				continue;
+			}
+			populated = true;
+			if (!up && ReadConfig(behind, PCI_vendor_id, 2) == 0xffff) {
+				changed = true;
+				continue;
+			}
+		}
+		if (dev->child != NULL)
+			_HotplugCheck(dev->child, populated, changed);
+	}
+}
+
+
+void
+PCI::_HotplugWatch()
+{
+	int32 confirmations = 0;
+	bigtime_t retryInterval = kWatchRetryInterval;
+	while (true) {
+		bigtime_t interval = kWatchEmptyInterval;
+		if (atomic_get(&sWatchSuspended) == 0
+			&& system_time() >= sWatchResumeTime) {
+			bool populated = false, changed = false;
+			MutexLocker locker(sHotplugLock);
+			for (uint32 domain = 0; domain < fDomainCount; domain++) {
+				if (fDomainData[domain].bus != NULL) {
+					_HotplugCheck(fDomainData[domain].bus, populated,
+						changed);
+				}
+			}
+			locker.Unlock();
+
+			// a change has to be seen twice
+			bool fruitless = false;
+			if (changed && ++confirmations >= 2) {
+				uint32 added, removed;
+				RescanHotplug(&added, &removed);
+				if (added != 0 || removed != 0) {
+					dprintf("PCI: hot plug: %" B_PRIu32 " port(s) gained "
+						"devices, %" B_PRIu32 " lost them\n", added, removed);
+					retryInterval = kWatchRetryInterval;
+				} else
+					fruitless = true;
+				confirmations = 0;
+			} else if (!changed) {
+				confirmations = 0;
+				retryInterval = kWatchRetryInterval;
+			}
+
+			if (fruitless) {
+				// a link without a device that answers: try again less and
+				// less often
+				interval = retryInterval;
+				retryInterval = min_c(retryInterval * 2,
+					kWatchMaxRetryInterval);
+			} else if (confirmations > 0)
+				interval = kWatchConfirmInterval;
+			else if (populated)
+				interval = kWatchPopulatedInterval;
+		} else if (atomic_get(&sWatchSuspended) == 0)
+			interval = sWatchResumeTime - system_time();
+		else
+			interval = B_INFINITE_TIMEOUT;
+
+		status_t status = acquire_sem_etc(sWatchSem, 1,
+			interval == B_INFINITE_TIMEOUT ? 0 : B_RELATIVE_TIMEOUT, interval);
+		if (status == B_BAD_SEM_ID)
+			break;
+	}
+}
+
+
+status_t
+PCI::_HotplugWatchThread(void* data)
+{
+	((PCI*)data)->_HotplugWatch();
+	return B_OK;
+}
+
+
+bool
+PCI::_HasHotplugPort(PCIBus* bus)
+{
+	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
+		if (_IsHotplugPort(dev, NULL))
+			return true;
+		if (dev->child != NULL && _HasHotplugPort(dev->child))
+			return true;
+	}
+	return false;
+}
+
+
+/*!	Starts watching the hot plug ports, if there are any. */
+void
+PCI::StartHotplugWatch()
+{
+	MutexLocker locker(sHotplugLock);
+	if (sWatchThread >= 0)
+		return;
+
+	bool found = false;
+	for (uint32 domain = 0; domain < fDomainCount && !found; domain++) {
+		if (fDomainData[domain].bus != NULL)
+			found = _HasHotplugPort(fDomainData[domain].bus);
+	}
+	if (!found)
+		return;
+
+	sWatchSem = create_sem(0, "pci hotplug watch");
+	if (sWatchSem < 0)
+		return;
+	sWatchThread = spawn_kernel_thread(&_HotplugWatchThread,
+		"pci hotplug watch", B_NORMAL_PRIORITY, this);
+	if (sWatchThread < 0) {
+		delete_sem(sWatchSem);
+		sWatchSem = -1;
+		return;
+	}
+	resume_thread(sWatchThread);
+	dprintf("PCI: hot plug: watching the hot plug ports\n");
+}
+
+
+/*!	The system sleeps: the links go down with it, that is no unplug. */
+void
+PCI::SuspendHotplugWatch()
+{
+	atomic_add(&sWatchSuspended, 1);
+}
+
+
+void
+PCI::ResumeHotplugWatch()
+{
+	sWatchResumeTime = system_time() + kWatchResumeDelay;
+	if (atomic_add(&sWatchSuspended, -1) == 1 && sWatchSem >= 0)
+		release_sem_etc(sWatchSem, 1, B_DO_NOT_RESCHEDULE);
 }
 
 

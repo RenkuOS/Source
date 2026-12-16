@@ -2823,7 +2823,11 @@ PCI::FindDevice(uint8 domain, uint8 bus, uint8 device, uint8 function)
 	if (domain >= fDomainCount)
 		return NULL;
 
-	return _FindDevice(fDomainData[domain].bus, domain, bus, device, function);
+	PCIDev* found = _FindDevice(fDomainData[domain].bus, domain, bus, device,
+		function);
+	if (found == NULL)
+		found = _FindOrphanDevice(domain, bus, device, function);
+	return found;
 }
 
 

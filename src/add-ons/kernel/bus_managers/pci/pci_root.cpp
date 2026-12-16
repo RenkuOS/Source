@@ -89,11 +89,52 @@ pci_register_devices(device_node* root, PCIBus* bus)
 
 
 void
-pci_unregister_devices(device_node* root, PCIBus* bus)
+pci_hotplug_changes::AddLegacyDriver(const char* name)
+{
+	for (int32 i = 0; i < legacy_driver_count; i++) {
+		if (strcmp(legacy_drivers[i], name) == 0)
+			return;
+	}
+	if (legacy_driver_count == MAX_LEGACY_DRIVERS)
+		return;
+	strlcpy(legacy_drivers[legacy_driver_count++], name, B_OS_NAME_LENGTH);
+}
+
+
+/*!	Notes the legacy driver that reserved the device of \a node (see
+	pci_reserve_device()): it learns that the device is gone when it is asked
+	for its devices again.
+*/
+static void
+note_legacy_driver(device_node* node, pci_hotplug_changes* changes)
+{
+	device_attr legacyAttrs[] = {
+		{B_DEVICE_BUS, B_STRING_TYPE, {.string = "legacy_driver"}},
+		{}
+	};
+	device_node* legacy = NULL;
+	while (gDeviceManager->get_next_child_node(node, legacyAttrs, &legacy)
+			== B_OK) {
+		device_node* driverNode = NULL;
+		while (gDeviceManager->get_next_child_node(legacy, legacyAttrs,
+				&driverNode) == B_OK) {
+			const char* name;
+			if (gDeviceManager->get_attr_string(driverNode, "legacy_driver",
+					&name, false) == B_OK) {
+				changes->AddLegacyDriver(name);
+			}
+		}
+	}
+}
+
+
+void
+pci_unregister_devices(device_node* root, PCIBus* bus,
+	pci_hotplug_changes* changes)
 {
 	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
 		if (dev->child != NULL)
-			pci_unregister_devices(root, dev->child);
+			pci_unregister_devices(root, dev->child, changes);
 
 		device_attr attrs[] = {
 			{B_DEVICE_BUS, B_STRING_TYPE, {.string = "pci"}},
@@ -105,6 +146,8 @@ pci_unregister_devices(device_node* root, PCIBus* bus)
 		};
 		device_node* node = NULL;
 		if (gDeviceManager->get_next_child_node(root, attrs, &node) == B_OK) {
+			if (changes != NULL)
+				note_legacy_driver(node, changes);
 			gDeviceManager->unregister_node(node);
 			gDeviceManager->put_node(node);
 		}
@@ -118,6 +161,7 @@ pci_root_register_child_devices(void* cookie)
 	domain_data* domainData = (domain_data*)cookie;
 
 	pci_root_traverse(domainData->root_node, domainData->bus);
+	gPCI->StartHotplugWatch();
 
 	return B_OK;
 }
@@ -150,7 +194,13 @@ static status_t
 pci_root_suspend(void* cookie, int32 state)
 {
 	domain_data* domainData = (domain_data*)cookie;
-	return gPCI->SaveState(domainData->bus);
+
+	gPCI->SuspendHotplugWatch();
+
+	status_t status = gPCI->SaveState(domainData->bus);
+	if (status != B_OK)
+		gPCI->ResumeHotplugWatch();
+	return status;
 }
 
 
@@ -159,6 +209,7 @@ pci_root_resume(void* cookie)
 {
 	domain_data* domainData = (domain_data*)cookie;
 	gPCI->RestoreState(domainData->bus);
+	gPCI->ResumeHotplugWatch();
 	return B_OK;
 }
 

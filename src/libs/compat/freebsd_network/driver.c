@@ -47,6 +47,11 @@ const char* gDeviceNameList[MAX_DEVICES + 1];
 struct ifnet* gDevices[MAX_DEVICES];
 int32 gDeviceCount;
 
+static driver_t* sPCIDrivers[8];
+	// the driver's PCI drivers, for the devices that are plugged in later
+static mutex sHotplugLock = MUTEX_INITIALIZER("fbsd hot plug");
+	// serializes attaching and detaching after the driver was loaded
+
 
 status_t
 init_root_device(device_t *_root, int bus_type)
@@ -169,6 +174,11 @@ _fbsd_init_hardware_pci(driver_t* drivers[])
 	while (sProbedDevices[p].bus != BUS_INVALID)
 		p++;
 
+	for (int d = 0; drivers[d] != NULL
+			&& d < (int)B_COUNT_OF(sPCIDrivers) - 1; d++) {
+		sPCIDrivers[d] = drivers[d];
+	}
+
 	status = init_pci();
 	if (status != B_OK)
 		return status;
@@ -223,6 +233,216 @@ _fbsd_init_hardware()
 	__haiku_init_hardware();
 
 	return (sProbedDevices[0].bus != BUS_INVALID) ? B_OK : B_NOT_SUPPORTED;
+}
+
+
+//	#pragma mark - PCI hot plug
+
+
+/*!	Whether the PCI bus manager still has the device: it lets the devices go
+	that were behind a hot plug port whose link went down (a Thunderbolt dock
+	that was unplugged).
+*/
+static bool
+pci_device_present(const pci_info* info)
+{
+	pci_info current;
+	for (int32 i = 0; gPci->get_nth_pci_info(i, &current) == B_OK; i++) {
+		if (current.bus == info->bus && current.device == info->device
+			&& current.function == info->function) {
+			return current.vendor_id == info->vendor_id
+				&& current.device_id == info->device_id;
+		}
+	}
+	return false;
+}
+
+
+static bool
+pci_device_attached(const pci_info* info, device_t except)
+{
+	device_t root = NULL;
+	while ((root = next_root_device(root)) != NULL) {
+		struct root_device_softc* softc
+			= (struct root_device_softc*)root->softc;
+		if (root == except || softc == NULL
+			|| softc->bus != BUS_pci || softc->gone) {
+			continue;
+		}
+		if (softc->pci_info.bus == info->bus
+			&& softc->pci_info.device == info->device
+			&& softc->pci_info.function == info->function) {
+			return true;
+		}
+	}
+	return false;
+}
+
+
+static bool
+root_device_open(device_t root)
+{
+	for (int32 i = 0; i < MAX_DEVICES; i++) {
+		struct ifnet* ifp = gDevices[i];
+		if (ifp != NULL && ifp->root_device == root && ifp->open_count != 0)
+			return true;
+	}
+	return false;
+}
+
+
+/*!	The hardware below \a root went away: its interfaces leave the stack.
+	Their reads fail as those of a removed device do, so the stack lets the
+	interfaces go at once, and their routes with them: another interface
+	(Wi-Fi) carries the traffic then. Their names are no longer published.
+*/
+static void
+root_device_gone(device_t root)
+{
+	struct root_device_softc* softc = (struct root_device_softc*)root->softc;
+	softc->gone = true;
+	dprintf("%s: PCI %d:%d:%d is gone\n", gDriverName, softc->pci_info.bus,
+		softc->pci_info.device, softc->pci_info.function);
+
+	for (int32 i = 0; i < MAX_DEVICES; i++) {
+		struct ifnet* ifp = gDevices[i];
+		if (ifp == NULL || ifp->root_device != root)
+			continue;
+
+		atomic_or(&ifp->flags, DEVICE_GONE);
+		remove_from_device_name_list(ifp);
+		release_sem_etc(ifp->receive_sem, 1, B_RELEASE_ALL);
+		if (ifp->link_state_sem >= 0)
+			release_sem_etc(ifp->link_state_sem, 1, B_DO_NOT_RESCHEDULE);
+	}
+}
+
+
+/*!	Detaches the devices whose hardware went away, once the stack has closed
+	them. Called with the hot plug lock held.
+*/
+static void
+detach_gone_root_devices(void)
+{
+	device_t root = NULL;
+	while ((root = next_root_device(root)) != NULL) {
+		struct root_device_softc* softc
+			= (struct root_device_softc*)root->softc;
+		if (softc == NULL || !softc->gone || root_device_open(root))
+			continue;
+
+		dprintf("%s: detaching PCI %d:%d:%d\n", gDriverName,
+			softc->pci_info.bus, softc->pci_info.device,
+			softc->pci_info.function);
+		device_delete_child(NULL, root);
+		root = NULL;
+			// the list changed: look at it from the start again
+	}
+}
+
+
+void
+_fbsd_detach_gone_devices(void)
+{
+	mutex_lock(&sHotplugLock);
+	detach_gone_root_devices();
+	mutex_unlock(&sHotplugLock);
+}
+
+
+static void
+attach_pci_device(driver_t* driver, const pci_info* info)
+{
+	mutex_lock(&sHotplugLock);
+	mtx_lock(&Giant);
+
+	device_t root, device = NULL;
+	bool attached = false;
+	if (init_root_device(&root, BUS_pci) == B_OK) {
+		if (add_child_device(driver, root, &device) == B_OK) {
+			*get_device_pci_info(root) = *info;
+			attached = device->methods.device_probe(device) >= 0
+				&& device_attach(device) == 0;
+		}
+		if (!attached)
+			device_delete_child(NULL, root);
+	}
+
+	mtx_unlock(&Giant);
+	mutex_unlock(&sHotplugLock);
+
+	dprintf("%s: PCI %d:%d:%d was plugged in: %s\n", gDriverName, info->bus,
+		info->device, info->function, attached ? "attached" : "attach failed");
+	if (!attached) {
+		gPci->unreserve_device(info->bus, info->device, info->function,
+			gDriverName, NULL);
+	}
+}
+
+
+/*!	Attaches the devices that appeared on the PCI bus (behind a hot plug
+	port) since the driver was loaded.
+*/
+static void
+attach_new_pci_devices(void)
+{
+	device_t probeRoot;
+	if (init_root_device(&probeRoot, BUS_pci) != B_OK)
+		return;
+
+	pci_info* info = get_device_pci_info(probeRoot);
+	for (int32 i = 0; gPci->get_nth_pci_info(i, info) == B_OK; i++) {
+		if (pci_device_attached(info, probeRoot))
+			continue;
+
+		struct device device = {};
+		device.parent = probeRoot;
+		device.root = probeRoot;
+		driver_t* driver = __haiku_probe_drivers(&device, sPCIDrivers);
+		if (driver == NULL)
+			continue;
+
+		// The reservation takes the device manager's lock: never take it
+		// under ours.
+		if (gPci->reserve_device(info->bus, info->device, info->function,
+				gDriverName, NULL) != B_OK) {
+			continue;
+		}
+
+		pci_info found = *info;
+		attach_pci_device(driver, &found);
+	}
+
+	device_delete_child(NULL, probeRoot);
+}
+
+
+/*!	The driver's publish_devices() hook: devfs asks for the devices when the
+	driver is loaded, and again after PCI hot plug (see RescanHotplug() in
+	the PCI bus manager). The devices that went away leave, those that came
+	are attached.
+*/
+const char**
+_fbsd_publish_devices(void)
+{
+	if (gPci == NULL || sPCIDrivers[0] == NULL)
+		return gDeviceNameList;
+
+	mutex_lock(&sHotplugLock);
+	device_t root = NULL;
+	while ((root = next_root_device(root)) != NULL) {
+		struct root_device_softc* softc
+			= (struct root_device_softc*)root->softc;
+		if (softc == NULL || softc->bus != BUS_pci || softc->gone)
+			continue;
+		if (!pci_device_present(&softc->pci_info))
+			root_device_gone(root);
+	}
+	detach_gone_root_devices();
+	mutex_unlock(&sHotplugLock);
+
+	attach_new_pci_devices();
+	return gDeviceNameList;
 }
 
 
@@ -319,8 +539,11 @@ err2:
 status_t
 _fbsd_uninit_drivers()
 {
-	for (int i = 0; i < gDeviceCount; i++)
-		device_delete_child(NULL, gDevices[i]->root_device);
+	// every root device, also those whose hardware is gone, and once for
+	// several interfaces of one device
+	device_t root;
+	while ((root = next_root_device(NULL)) != NULL)
+		device_delete_child(NULL, root);
 
 	uninit_wlan_stack();
 	uninit_sysinit();

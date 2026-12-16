@@ -195,8 +195,18 @@ public:
 			void			RestoreState(PCIBus *bus);
 
 			status_t		RescanHotplug(uint32* added, uint32* removed);
+			void			StartHotplugWatch();
+			void			SuspendHotplugWatch();
+			void			ResumeHotplugWatch();
 
 private:
+	static	status_t		_HotplugWatchThread(void* data);
+			void			_HotplugWatch();
+			void			_HotplugCheck(PCIBus* bus, bool& populated,
+								bool& changed);
+			bool			_HasHotplugPort(PCIBus* bus);
+			PCIDev*			_FindOrphanDevice(uint8 domain, uint8 bus,
+								uint8 device, uint8 function);
 			bool			_IsHotplugPort(PCIDev* dev, uint8* capability);
 			bool			_IsPortLinkUp(PCIDev* dev, uint8 capability);
 			void			_HotplugNumberBuses(uint8 domain, uint8 bus,
@@ -206,11 +216,14 @@ private:
 								struct bus_needs& needs);
 			status_t		_HotplugAssignBus(PCIBus* bus);
 			void			_HotplugInitWindows(PCIDev* port);
-			status_t		_HotplugAdd(PCIDev* port);
+			status_t		_HotplugAdd(PCIDev* port,
+								struct pci_hotplug_changes& changes);
 			void			_HotplugRelease(PCIBus* bus);
-			void			_HotplugRemove(PCIDev* port);
+			void			_HotplugRemove(PCIDev* port,
+								struct pci_hotplug_changes& changes);
 			void			_HotplugScan(PCIBus* bus, uint32& added,
-								uint32& removed);
+								uint32& removed,
+								struct pci_hotplug_changes& changes);
 
 			void			_EnumerateBus(uint8 domain, uint8 bus,
 								uint8 *subordinateBus = NULL, uint8 depth = 0,
@@ -292,8 +305,30 @@ private:
 
 extern PCI *gPCI;
 
+/*!	What a hot plug rescan changed, for what has to follow outside of the
+	hot plug lock: the legacy drivers that held a device that went away, and
+	whether network devices came.
+*/
+struct pci_hotplug_changes {
+	enum { MAX_LEGACY_DRIVERS = 8 };
+
+	char	legacy_drivers[MAX_LEGACY_DRIVERS][B_OS_NAME_LENGTH];
+	int32	legacy_driver_count;
+	bool	network_added;
+
+	pci_hotplug_changes()
+		:
+		legacy_driver_count(0),
+		network_added(false)
+	{
+	}
+
+	void AddLegacyDriver(const char* name);
+};
+
 void pci_register_devices(device_node* root, PCIBus* bus);
-void pci_unregister_devices(device_node* root, PCIBus* bus);
+void pci_unregister_devices(device_node* root, PCIBus* bus,
+	pci_hotplug_changes* changes = NULL);
 
 
 
