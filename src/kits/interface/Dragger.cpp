@@ -330,15 +330,17 @@ BDragger::MessageReceived(BMessage* msg)
 			if (fTarget != NULL) {
 				BMessage archive(B_ARCHIVED_OBJECT);
 
-				if (fRelation == TARGET_IS_PARENT)
-					fTarget->Archive(&archive);
-				else if (fRelation == TARGET_IS_CHILD)
-					Archive(&archive);
-				else if (fTarget->Archive(&archive)) {
-					BMessage archivedSelf(B_ARCHIVED_OBJECT);
+				status_t status = fRelation == TARGET_IS_CHILD
+					? Archive(&archive) : fTarget->Archive(&archive);
+				if (status != B_OK)
+					break;
 
-					if (Archive(&archivedSelf))
-						archive.AddMessage("__widget", &archivedSelf);
+				if (fRelation == TARGET_IS_SIBLING) {
+					BMessage archivedSelf(B_ARCHIVED_OBJECT);
+					if (Archive(&archivedSelf) != B_OK
+						|| archive.AddMessage("__widget", &archivedSelf) != B_OK) {
+						break;
+					}
 				}
 
 				archive.AddInt32("be:actions", B_TRASH_TARGET);
