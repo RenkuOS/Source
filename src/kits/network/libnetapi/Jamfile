@@ -32,6 +32,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			SetupFeatureObjectsDir no-ssl ;
 		}
 
+		BindFunctionsLocally [ MultiArchDefaultGristFiles libbnetapi.so ] ;
 		SharedLibrary [ MultiArchDefaultGristFiles libbnetapi.so ] :
 			DynamicBuffer.cpp
 			NetEndpoint.cpp

@@ -42,6 +42,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 		local libmail = [ MultiArchDefaultGristFiles libmail.so ] ;
 		AddResources $(libmail) : libmail.rdef ;
 
+		BindFunctionsLocally $(libmail) ;
 		SharedLibrary $(libmail) :
 			$(sources)
 			:

@@ -9,6 +9,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 	on $(architectureObject) {
 		UsePrivateSystemHeaders ;
 
+		BindFunctionsLocally [ MultiArchDefaultGristFiles libtranslation.so ] ;
 		SharedLibrary [ MultiArchDefaultGristFiles libtranslation.so ] :
 			BitmapStream.cpp
 			FuncTranslator.cpp

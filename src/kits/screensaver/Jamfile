@@ -8,6 +8,7 @@ UsePrivateHeaders screen_saver ;
 local architectureObject ;
 for architectureObject in [ MultiArchSubDirSetup ] {
 	on $(architectureObject) {
+		BindFunctionsLocally [ MultiArchDefaultGristFiles libscreensaver.so ] ;
 		SharedLibrary [ MultiArchDefaultGristFiles libscreensaver.so ] :
 			DefaultSettingsView.cpp
 			ScreenSaver.cpp

@@ -8,6 +8,7 @@ UseHeaders [ FDirName $(HAIKU_TOP) src add-ons kernel drivers bus usb ] : true ;
 local architectureObject ;
 for architectureObject in [ MultiArchSubDirSetup ] {
 	on $(architectureObject) {
+		BindFunctionsLocally [ MultiArchDefaultGristFiles libdevice.so ] ;
 		SharedLibrary [ MultiArchDefaultGristFiles libdevice.so ] :
 			A2D.cpp
 			D2A.cpp
