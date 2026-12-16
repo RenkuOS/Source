@@ -90,6 +90,10 @@ BDataRequest::_ProtocolLoop()
 
 	}
 
+	// The data is percent-encoded (RFC 2397 section 2), also when it is
+	// base64. Strict: '+' is not a space here.
+	data = BUrl::UrlDecode(data, true);
+
 	ArrayDeleter<char> buffer;
 	if (isBase64) {
 		// Check that the base64 data is properly padded (we process characters
