@@ -22,6 +22,11 @@
 	   start from the same state. net80211 and the driver entry points
 	   run with Giant held (IFF_NEEDSGIANT, non-MPSAFE interrupt and
 	   tasks), which serializes them.
+	 - Scanning is host driven, as in OpenBSD's iwn and athn: on each scan
+	   channel net80211 picks, the newstate task switches the radio there
+	   and arms a dwell timer, whose expiry moves net80211 to the next
+	   channel (ieee80211_next_scan()). Probe requests are not sent, so the
+	   scan is passive in effect.
 	 - Interrupts: MSI only. glue.c masks the device's interrupts in
 	   interrupt context; the handler thread (rtwx_intr()) reads and clears
 	   the sources, releases RPQ, delivers RXQ and unmasks
@@ -831,8 +836,8 @@ rtwx_start_chip(struct rtwx_softc* sc)
 
 /*!	What the interface coming up does to the chip: rtwx_start_chip(), the
 	first channel (rtw89_set_channel() from rtw89_ops_config() once mac80211
-	has a channel; here the one rtw89 starts on), the RX filter, and
-	rtw89_hci_start() (rtw89_pci_ops_start(): the interrupts). On the
+	has a channel; here the one rtw89 starts on) and rtw89_hci_start()
+	(rtw89_pci_ops_start(): the interrupts). On the
 	first start after attach, the IQK of rtw8852b_rfk_channel() also runs
 	once on that channel as a check; rtw89 runs it when a station
 	associates. From here on until rtwx_stop_chip() has verified the DMA
@@ -862,8 +867,6 @@ rtwx_init_hw(struct rtwx_softc* sc)
 		RTWX_LOG("init: iqk check on channel 1: %s, %" B_PRId64 " ms",
 			status == B_OK ? "ok" : strerror(status), rtwx_elapsed_ms(start));
 	}
-
-	rtwx_mac_set_rx_fltr(sc, RTWX_RX_FLTR_SCAN);
 
 	rtwx_rx_flush_pending(sc, false);
 	sc->sc_running = true;
@@ -1137,8 +1140,12 @@ rtwx_rx_deliver(struct rtwx_softc* sc, struct mbuf* m, int rssi,
 	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_MGT) {
 		uint8_t subtype = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
 		if (subtype == IEEE80211_FC0_SUBTYPE_BEACON
-			|| subtype == IEEE80211_FC0_SUBTYPE_PROBE_RESP)
+			|| subtype == IEEE80211_FC0_SUBTYPE_PROBE_RESP) {
 			sc->sc_stats.beacons++;
+			// a uint8_t channel is always within sc_scan_beacons
+			if (sc->sc_scanning && sc->sc_scan_beacons[channel] < UINT16_MAX)
+				sc->sc_scan_beacons[channel]++;
+		}
 	}
 	sc->sc_stats.frames++;
 	RTWX_DPRINTF(3, "rx: frame fc 0x%02x%02x len %d on channel %u, %d dBm",
@@ -1251,6 +1258,8 @@ rtwx_stop(struct ifnet* ifp)
 	bool wasUp = sc->sc_chip_up;
 
 	task_del(systq, &sc->sc_newstate_task);
+	timeout_del(&sc->sc_scan_to);
+	sc->sc_scanning = false;
 
 	ifp->if_timer = 0;
 	ifp->if_flags &= ~IFF_RUNNING;
@@ -1388,17 +1397,240 @@ rtwx_newstate(struct ieee80211com* ic, enum ieee80211_state nstate, int arg)
 }
 
 
+//	#pragma mark - scan
+
+
+/*!	The dwell time on a scan channel: beacons come every 102.4 ms, so this
+	sees at least one of every AP that sends them, plus the channel switch.
+*/
+#define RTWX_SCAN_DWELL_MS			200
+
+/*!	Scan passes summarized at the default log level: the first ones, then
+	every RTWX_SCAN_SUMMARY_EVERY-th (net80211 scans again and again while
+	it is not associated).
+*/
+#define RTWX_SCAN_SUMMARY_FIRST		5
+#define RTWX_SCAN_SUMMARY_EVERY		20
+
+
+/*!	Puts the radio on the net80211 channel \a c, at 20 MHz; nothing to do
+	if it is there already. Returns B_BAD_VALUE for no channel.
+*/
+static status_t
+rtwx_set_ic_channel(struct rtwx_softc* sc, struct ieee80211_channel* c)
+{
+	struct ieee80211com* ic = &sc->sc_ic;
+
+	if (c == NULL || c == IEEE80211_CHAN_ANYC || c->ic_flags == 0)
+		return B_BAD_VALUE;
+	u_int number = ieee80211_chan2ieee(ic, c);
+	if (number == 0 || number > IEEE80211_CHAN_MAX)
+		return B_BAD_VALUE;
+
+	uint8_t band = IEEE80211_IS_CHAN_2GHZ(c) ? RTW89_BAND_2G : RTW89_BAND_5G;
+	if (sc->sc_chan.channel == number && sc->sc_chan.band_type == band)
+		return B_OK;
+
+	struct rtwx_chan chan;
+	uint32_t lck = 0;
+	rtwx_chan_create(&chan, number, number, band, RTW89_CHANNEL_WIDTH_20);
+	status_t status = rtwx_set_channel(sc, &chan, &lck);
+	if ((lck & BIT(3)) != 0)
+		RTWX_DPRINTF(2, "scan: channel %u: LO lock check timed out", number);
+	return status;
+}
+
+
+static void
+rtwx_count_node(void* arg, struct ieee80211_node* ni)
+{
+	(*(uint32_t*)arg)++;
+}
+
+
+/*!	Logs a scan pass: the channels visited, the beacons and probe
+	responses heard on each, and the BSSs net80211 knows; at the end of
+	the first pass, the stage line.
+*/
+static void
+rtwx_scan_summary(struct rtwx_softc* sc)
+{
+	struct ieee80211com* ic = &sc->sc_ic;
+	uint32_t nodes = 0;
+	ieee80211_iterate_nodes(ic, rtwx_count_node, &nodes);
+
+	sc->sc_scan_passes++;
+	if (sc->sc_scan_passes <= RTWX_SCAN_SUMMARY_FIRST
+		|| sc->sc_scan_passes % RTWX_SCAN_SUMMARY_EVERY == 0
+		|| rtwx_debug >= 2) {
+		char list[256];
+		size_t used = 0;
+		list[0] = '\0';
+		for (int i = 1; i <= IEEE80211_CHAN_MAX && used < sizeof(list); i++) {
+			if (sc->sc_scan_beacons[i] == 0)
+				continue;
+			int length = snprintf(list + used, sizeof(list) - used, " %d:%u",
+				i, sc->sc_scan_beacons[i]);
+			if (length < 0)
+				break;
+			used += length;
+		}
+		RTWX_NOTE("scan: pass %" B_PRIu32 ", %" B_PRIu32 " channels in %"
+			B_PRId64 " ms%s, beacons per channel:%s; %" B_PRIu32 " BSS",
+			sc->sc_scan_passes, sc->sc_scan_hops,
+			rtwx_elapsed_ms(sc->sc_scan_start),
+			sc->sc_scan_failed != 0 ? " (some channel switches failed)" : "",
+			used != 0 ? list : " none", nodes);
+	}
+	if (sc->sc_scan_passes == 1)
+		RTWX_NOTE("RTWX-STAGE 3 SCAN %" B_PRIu32 " BSS", nodes);
+
+	sc->sc_scan_start = system_time();
+	sc->sc_scan_hops = 0;
+	sc->sc_scan_failed = 0;
+	memset(sc->sc_scan_beacons, 0, sizeof(sc->sc_scan_beacons));
+}
+
+
+/*!	Whether ieee80211_next_scan() (ieee80211_node.c) has a channel left in
+	this pass, with the same rule: passive channels are skipped while the
+	scan is active.
+*/
+static bool
+rtwx_scan_channels_left(struct rtwx_softc* sc)
+{
+	struct ieee80211com* ic = &sc->sc_ic;
+
+	for (int i = 0; i <= IEEE80211_CHAN_MAX; i++) {
+		if (isclr(ic->ic_chan_scan, i))
+			continue;
+		if ((ic->ic_flags & IEEE80211_F_ASCAN) == 0
+			|| (ic->ic_channels[i].ic_flags & IEEE80211_CHAN_PASSIVE) == 0)
+			return true;
+	}
+	return false;
+}
+
+
+/*!	The dwell timer (a callout with Giant held): the next channel, and a
+	summary when this was the last channel of the pass.
+*/
+static void
+rtwx_scan_timeout(void* arg)
+{
+	struct rtwx_softc* sc = arg;
+	struct ieee80211com* ic = &sc->sc_ic;
+	struct ifnet* ifp = &ic->ic_if;
+
+	if ((ifp->if_flags & IFF_RUNNING) == 0 || ic->ic_state != IEEE80211_S_SCAN)
+		return;
+
+	if (!rtwx_scan_channels_left(sc))
+		rtwx_scan_summary(sc);
+	ieee80211_next_scan(ifp);
+}
+
+
+/*!	A scan begins: the RX filter of a scan (rtw89_ops_configure_filter()
+	with FIF_BCN_PRBRESP_PROMISC, which mac80211 sets while it scans).
+	rtw89_core_scan_start() (core.c:7051-7069) also notifies the
+	coexistence (no BT here), runs rfk_scan, which for the 8852B only sets
+	the TSSI default TX AGC (TSSI is not ported), sets EDCCA and TAS (not
+	ported) and updates the address CAM (nothing transmits yet).
+*/
+static void
+rtwx_scan_begin(struct rtwx_softc* sc)
+{
+	rtwx_mac_set_rx_fltr(sc, RTWX_RX_FLTR_SCAN);
+	sc->sc_scanning = true;
+	sc->sc_scan_start = system_time();
+	sc->sc_scan_hops = 0;
+	sc->sc_scan_failed = 0;
+	memset(sc->sc_scan_beacons, 0, sizeof(sc->sc_scan_beacons));
+}
+
+
+/*!	A scan ends: the dwell timer off and the default RX filter of the CMAC
+	init back (rtw89_core_scan_complete(), core.c:7071-7110, and
+	configure_filter without FIF_BCN_PRBRESP_PROMISC).
+*/
+static void
+rtwx_scan_end(struct rtwx_softc* sc)
+{
+	timeout_del(&sc->sc_scan_to);
+	if (!sc->sc_scanning)
+		return;
+	sc->sc_scanning = false;
+	rtwx_mac_set_rx_fltr(sc, DEFAULT_AX_RX_FLTR);
+}
+
+
+/*!	The transition of rtwx_newstate(), as the RX and channel side of
+	mac80211's software scan (ieee80211_scan_state_set_channel()) and
+	iwn_newstate()/athn_newstate() in OpenBSD: SCAN puts the radio on the
+	channel net80211 picked and arms the dwell timer, except from INIT,
+	where ieee80211_begin_scan() picks the first channel and asks for
+	SCAN again; AUTH and later put the radio on the channel of the BSS.
+	A channel that cannot be set is skipped after the dwell time.
+*/
 static void
 rtwx_newstate_task(void* arg)
 {
 	struct rtwx_softc* sc = arg;
 	struct ieee80211com* ic = &sc->sc_ic;
 	struct ifnet* ifp = &ic->ic_if;
+	enum ieee80211_state ostate = ic->ic_state;
+	enum ieee80211_state nstate = sc->sc_ns_state;
 
 	if ((ifp->if_flags & IFF_RUNNING) == 0)
 		return;
 
-	sc->sc_newstate(ic, sc->sc_ns_state, sc->sc_ns_arg);
+	switch (nstate) {
+		case IEEE80211_S_INIT:
+			rtwx_scan_end(sc);
+			break;
+
+		case IEEE80211_S_SCAN:
+		{
+			if (!sc->sc_scanning)
+				rtwx_scan_begin(sc);
+			// Nothing is sent yet: scan passively, so that net80211 does
+			// not skip the passive (DFS) channels or ask for probe
+			// requests. ieee80211_begin_scan() sets the flag again; the
+			// first channel it picks is not a passive one.
+			ic->ic_flags &= ~IEEE80211_F_ASCAN;
+			if (ostate == IEEE80211_S_INIT)
+				break;
+
+			status_t status = rtwx_set_ic_channel(sc, ic->ic_bss->ni_chan);
+			sc->sc_scan_hops++;
+			if (status != B_OK) {
+				sc->sc_scan_failed++;
+				RTWX_DPRINTF(1, "scan: channel %u: %s",
+					ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan),
+					strerror(status));
+			}
+			timeout_add_msec(&sc->sc_scan_to, RTWX_SCAN_DWELL_MS);
+			break;
+		}
+
+		case IEEE80211_S_AUTH:
+		case IEEE80211_S_ASSOC:
+		case IEEE80211_S_RUN:
+		{
+			rtwx_scan_end(sc);
+			status_t status = rtwx_set_ic_channel(sc, ic->ic_bss->ni_chan);
+			if (status != B_OK) {
+				RTWX_NOTE("%s: channel %u: %s",
+					ieee80211_state_name[nstate],
+					ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan),
+					strerror(status));
+			}
+			break;
+		}
+	}
+
+	sc->sc_newstate(ic, nstate, sc->sc_ns_arg);
 }
 
 
@@ -1433,6 +1665,7 @@ rtwx_release(struct rtwx_softc* sc, bool interfaceAttached)
 		rtwx_stop(ifp);
 		mtx_unlock(&Giant);
 		taskqueue_drain(taskqueue_fast, &sc->sc_newstate_task);
+		callout_drain(&sc->sc_scan_to.c);
 	}
 
 	if (sc->sc_ih != NULL) {
@@ -1586,6 +1819,7 @@ rtwx_attach(device_t dev)
 	ic->ic_newstate = rtwx_newstate;
 	ic->ic_bgscan_start = NULL;
 	task_set(&sc->sc_newstate_task, rtwx_newstate_task, sc);
+	timeout_set(&sc->sc_scan_to, rtwx_scan_timeout, sc);
 
 	RTWX_NOTE("MAC %s, RFE type %u, cut %c, %u RX streams, firmware "
 		"%u.%u.%u.%u", ether_sprintf(ic->ic_myaddr), sc->sc_efuse.rfe_type,

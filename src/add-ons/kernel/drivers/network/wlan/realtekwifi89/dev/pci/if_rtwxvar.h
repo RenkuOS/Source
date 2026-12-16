@@ -200,6 +200,15 @@ struct rtwx_softc {
 	struct task			sc_newstate_task;
 	enum ieee80211_state	sc_ns_state;
 	int					sc_ns_arg;
+
+	// stage 3b, scan
+	struct timeout		sc_scan_to;		// dwell time on a scan channel
+	bool				sc_scanning;
+	bigtime_t			sc_scan_start;
+	uint32_t			sc_scan_passes;
+	uint32_t			sc_scan_hops;	// channels visited in this pass
+	uint32_t			sc_scan_failed;	// channel switches that failed
+	uint16_t			sc_scan_beacons[IEEE80211_CHAN_MAX + 1];
 };
 
 
