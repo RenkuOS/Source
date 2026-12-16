@@ -58,6 +58,7 @@ const uint32 kToggleDraggers = 'TDra';
 const uint32 kUnsubscribe = 'Unsb';
 const uint32 kAddTeam = 'AdTm';
 const uint32 kRemoveTeam = 'RmTm';
+const uint32 kUpdateTeamIcon = 'UpIc';
 const uint32 kRestart = 'Rtrt';
 const uint32 kShutDown = 'ShDn';
 
@@ -100,7 +101,8 @@ class TBarWindow;
 class BarTeamInfo {
 public:
 									BarTeamInfo(BList* teams, uint32 flags,
-										char* sig, char* name, BBitmap* icon = NULL);
+										char* sig, char* name, BBitmap* icon = NULL,
+										BBitmap* customIcon = NULL);
 									BarTeamInfo(const BarTeamInfo &info);
 									~BarTeamInfo();
 
@@ -113,6 +115,7 @@ public:
 			char*					sig;
 			char*					name;
 			BBitmap*				icon;
+			BBitmap*				customIcon;
 			BBitmap*				iconCache[kIconCacheCount];
 };
 
@@ -157,6 +160,7 @@ public:
 			int32					TeamIconSize();
 
 			BBitmap*				FetchTeamIcon(team_id team, int32 size);
+			BBitmap*				CopyTeamIcon(team_id team, int32 size);
 			BBitmap*				FetchWindowIcon(bool local = true,
 										bool minimized = false);
 
@@ -164,6 +168,8 @@ private:
 			void					AddTeam(team_id team, uint32 flags,
 										const char* sig, entry_ref*);
 			void					RemoveTeam(team_id);
+			status_t				SetTeamIcon(team_id team,
+										BBitmap* customIcon);
 
 			void					InitSettings();
 			void					SaveSettings();
