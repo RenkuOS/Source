@@ -119,7 +119,8 @@ DirectoryIterator::GetNext(char* name, size_t* _nameLength, ino_t* _id,
 		TRACE("DirectoryIterator::GetNext() cluster: %" B_PRIu32 " id: "
 			"%" B_PRIdINO " name: \"%s\", length: %zu\n", fInode->Cluster(),
 			*_id, name, *_nameLength);
-	} else if (status != B_ENTRY_NOT_FOUND) {
+	} else if (status != B_ENTRY_NOT_FOUND && status != B_BUFFER_OVERFLOW) {
+		// B_BUFFER_OVERFLOW is normal: read_dir() asks again
 		ERROR("DirectoryIterator::GetNext() (%s)\n", strerror(status));
 	}
 
