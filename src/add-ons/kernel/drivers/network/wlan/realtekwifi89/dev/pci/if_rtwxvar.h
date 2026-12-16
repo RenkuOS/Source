@@ -7,6 +7,7 @@
 
 
 #include "if_rtwx_reg.h"
+#include "if_rtwx_hw.h"
 #include "if_rtwx_phy.h"
 
 
@@ -57,28 +58,6 @@ struct rtwx_dma_mem {
 	bus_size_t			size;
 };
 
-/*!	A TX or RX buffer descriptor (pci.h:1466-1534); the DMA address is
-	below 4 GB, so the high bits in "option" stay 0.
-*/
-struct rtwx_pci_bd {
-	uint16_t			length;
-	uint16_t			option;
-	uint32_t			address;
-} __attribute__((packed));
-
-
-/*!	What the probe reads from the efuse; the fields rtw89 keeps in
-	struct rtw89_efuse that later stages need.
-*/
-struct rtwx_efuse {
-	bool				valid;			// autoload done
-	bool				power_k_valid;
-	bool				secure_boot;
-	uint8_t				addr[6];
-	uint8_t				rfe_type;
-	uint8_t				xtal_cap;
-	uint8_t				thermal[2];		// path A, B
-};
 
 struct rtwx_softc {
 	device_t			sc_dev;
@@ -293,20 +272,6 @@ status_t	rtwx_fw_check_rdy(struct rtwx_softc* sc);
 void		rtwx_fw_dl_fail_dump(struct rtwx_softc* sc);
 
 /* if_rtwx_fw.c */
-
-/*!	The image selected from the firmware file (struct rtw89_fw_suit). */
-struct rtwx_firmware {
-	const uint8_t*		data;
-	size_t				size;
-	uint8_t				type;
-	uint8_t				cv;
-	uint8_t				major;
-	uint8_t				minor;
-	uint8_t				sub;
-	uint8_t				index;
-	uint32_t			commit;
-	uint8_t				cmd_version;
-};
 
 status_t	rtwx_fw_recognize(struct rtwx_softc* sc, const uint8_t* data,
 				size_t size, struct rtwx_firmware* firmware);
