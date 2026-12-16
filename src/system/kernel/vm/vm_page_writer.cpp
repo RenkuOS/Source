@@ -638,6 +638,15 @@ ModifiedPageQueue::_PageWriter()
 				|| cache->PageWritesBlocked())
 				continue;
 
+			// The page may also have been freed and used for another cache in
+			// the meantime: then it can be in the queue of another device now,
+			// and requeuing its neighbors below would mix up the two queues.
+			ModifiedPageQueue* pageQueue = cache->ModifiedQueue();
+			if (pageQueue == NULL)
+				pageQueue = vm_page_default_modified_queue();
+			if (pageQueue != this)
+				continue;
+
 			DEBUG_PAGE_ACCESS_START(page);
 
 			// Don't write back wired (locked) pages.
