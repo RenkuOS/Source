@@ -107,6 +107,19 @@ failure(const char* format, ...)
 }
 
 
+//! Setup failures, out of memory included, end the test instead of a check.
+static void*
+xmalloc(size_t size)
+{
+	void* buffer = malloc(size);
+	if (buffer == NULL) {
+		fprintf(stderr, "cannot allocate %zu bytes\n", size);
+		exit(2);
+	}
+	return buffer;
+}
+
+
 static int
 create_file(const char* name, size_t size, uint32 seed)
 {
@@ -119,7 +132,7 @@ create_file(const char* name, size_t size, uint32 seed)
 		exit(2);
 	}
 
-	void* buffer = malloc(kStressChunk);
+	void* buffer = xmalloc(kStressChunk);
 	for (size_t offset = 0; offset < size; offset += kStressChunk) {
 		size_t length = size - offset < kStressChunk
 			? size - offset : kStressChunk;
@@ -223,7 +236,7 @@ test_write_from_own_mapping()
 
 	// the file must still hold what it held
 	evict("fcbusy-write");
-	void* buffer = malloc(kFileSize);
+	void* buffer = xmalloc(kFileSize);
 	if (pread(fd, buffer, kFileSize, 0) != (ssize_t)kFileSize
 		|| check(buffer, kFileSize, 2, 0) >= 0) {
 		failed++;
@@ -245,6 +258,10 @@ test_bad_address()
 
 	void* map = mmap(NULL, kFileSize, PROT_READ | PROT_WRITE,
 		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (map == MAP_FAILED) {
+		fprintf(stderr, "mmap failed: %s\n", strerror(errno));
+		exit(2);
+	}
 	munmap(map, kFileSize);
 
 	ssize_t bytes = pread(fd, map, kFileSize, 0);
@@ -261,6 +278,10 @@ test_bad_address()
 	// memory that cannot be written to is a bad buffer for reading
 	void* readOnly = mmap(NULL, kFileSize, PROT_READ,
 		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (readOnly == MAP_FAILED) {
+		fprintf(stderr, "mmap failed: %s\n", strerror(errno));
+		exit(2);
+	}
 	bytes = pread(fd, readOnly, kFileSize, 0);
 	if (bytes != -1 || errno != B_BAD_ADDRESS) {
 		failure("read into read-only memory: %zd (%s), wanted B_BAD_ADDRESS",
@@ -318,8 +339,8 @@ stress_thread(void* _index)
 	char* buffers[chunks];
 	char* sources[chunks];
 	for (int i = 0; i < chunks; i++) {
-		buffers[i] = (char*)malloc(kStressChunk);
-		sources[i] = (char*)malloc(kStressChunk);
+		buffers[i] = (char*)xmalloc(kStressChunk);
+		sources[i] = (char*)xmalloc(kStressChunk);
 		memset(buffers[i], 0, kStressChunk);
 		fill(sources[i], kStressChunk, seed, (off_t)i * kStressChunk);
 	}
@@ -386,6 +407,10 @@ static void
 test_stress(int seconds, size_t hogMiB)
 {
 	pid_t child = fork();
+	if (child < 0) {
+		fprintf(stderr, "cannot start the memory hog: %s\n", strerror(errno));
+		exit(2);
+	}
 	if (child == 0)
 		hog(hogMiB);
 
