@@ -1168,7 +1168,7 @@ TCPEndpoint::SetReceiveBufferSize(size_t length)
 status_t
 TCPEndpoint::GetOption(int option, void* _value, int* _length)
 {
-	if (*_length != sizeof(int))
+	if (*_length < (int)sizeof(int))
 		return B_BAD_VALUE;
 
 	int* value = (int*)_value;
@@ -1179,10 +1179,12 @@ TCPEndpoint::GetOption(int option, void* _value, int* _length)
 				*value = 1;
 			else
 				*value = 0;
+			*_length = sizeof(int);
 			return B_OK;
 
 		case TCP_MAXSEG:
 			*value = fReceiveMaxSegmentSize;
+			*_length = sizeof(int);
 			return B_OK;
 
 		default:
