@@ -31,6 +31,8 @@
 // decoding holds the pixels twice (libjxl's output buffer and the bitmap),
 // so the size from a small file's header must not be trusted without limit
 static const uint64 kMaxPixels = 64 * 1024 * 1024;
+// BBitmap bounds are floats; keep each side well inside their exact range
+static const uint32 kMaxSide = 65536;
 
 
 static const translation_format sInputFormats[] = {
@@ -147,7 +149,7 @@ decode_jxl(const uint8* data, size_t size, BBitmap** _bitmap)
 		return B_NO_MEMORY;
 
 	JxlDecoderSubscribeEvents(decoder, JXL_DEC_BASIC_INFO
-		| JXL_DEC_FULL_IMAGE);
+		| JXL_DEC_COLOR_ENCODING | JXL_DEC_FULL_IMAGE);
 	JxlDecoderSetInput(decoder, data, size);
 
 	JxlBasicInfo basicInfo;
@@ -169,6 +171,7 @@ decode_jxl(const uint8* data, size_t size, BBitmap** _bitmap)
 			if (JxlDecoderGetBasicInfo(decoder, &basicInfo) != JXL_DEC_SUCCESS)
 				break;
 			if (basicInfo.xsize == 0 || basicInfo.ysize == 0
+				|| basicInfo.xsize > kMaxSide || basicInfo.ysize > kMaxSide
 				|| (uint64)basicInfo.xsize * basicInfo.ysize > kMaxPixels
 				|| basicInfo.have_animation
 				|| (basicInfo.num_color_channels != 1
@@ -177,6 +180,19 @@ decode_jxl(const uint8* data, size_t size, BBitmap** _bitmap)
 			}
 			format.num_channels = basicInfo.num_color_channels
 				+ (basicInfo.alpha_bits != 0 ? 1 : 0);
+		} else if (status == JXL_DEC_COLOR_ENCODING) {
+			// A lossy (XYB) image with an ICC profile would otherwise be
+			// decoded to linear sRGB, which looks far too dark as sRGB.
+			// Other images keep their own colour encoding; this is ignored.
+			JxlColorEncoding sRGB;
+			memset(&sRGB, 0, sizeof(sRGB));
+			sRGB.color_space = basicInfo.num_color_channels == 1
+				? JXL_COLOR_SPACE_GRAY : JXL_COLOR_SPACE_RGB;
+			sRGB.white_point = JXL_WHITE_POINT_D65;
+			sRGB.primaries = JXL_PRIMARIES_SRGB;
+			sRGB.transfer_function = JXL_TRANSFER_FUNCTION_SRGB;
+			sRGB.rendering_intent = JXL_RENDERING_INTENT_RELATIVE;
+			JxlDecoderSetPreferredColorProfile(decoder, &sRGB);
 		} else if (status == JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
 			if (format.num_channels == 0
 				|| JxlDecoderImageOutBufferSize(decoder, &format, &pixelsSize)
@@ -223,6 +239,12 @@ decode_jxl(const uint8* data, size_t size, BBitmap** _bitmap)
 						b = src[x * format.num_channels + 2];
 						a = format.num_channels == 4
 							? src[x * 4 + 3] : 255;
+					}
+					if (basicInfo.alpha_premultiplied && a != 0 && a != 255) {
+						// B_RGBA32 has straight alpha
+						r = (uint8)min_c(255, (r * 255 + a / 2) / a);
+						g = (uint8)min_c(255, (g * 255 + a / 2) / a);
+						b = (uint8)min_c(255, (b * 255 + a / 2) / a);
 					}
 					row[x * 4 + 0] = b;
 					row[x * 4 + 1] = g;
@@ -396,11 +418,14 @@ JXLTranslator::DerivedTranslate(BPositionIO* source,
 			return B_NO_TRANSLATOR;
 		// B_RGB32 has no alpha: its fourth byte is not defined
 		bool hasAlpha = header.colors == B_RGBA32;
-		if ((!hasAlpha && header.colors != B_RGB32) || header.rowBytes == 0)
+		if (!hasAlpha && header.colors != B_RGB32)
+			return B_NO_TRANSLATOR;
+		if (header.rowBytes == 0)
 			return B_ERROR;
 		int32 width = header.bounds.IntegerWidth() + 1;
 		int32 height = header.bounds.IntegerHeight() + 1;
-		if (width <= 0 || height <= 0 || (uint64)width * height > kMaxPixels
+		if (width <= 0 || height <= 0 || (uint32)width > kMaxSide
+			|| (uint32)height > kMaxSide || (uint64)width * height > kMaxPixels
 			|| header.rowBytes < (uint64)width * 4
 			|| (uint64)header.rowBytes * height > header.dataSize) {
 			return B_ERROR;
