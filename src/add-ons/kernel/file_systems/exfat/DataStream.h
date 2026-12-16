@@ -27,6 +27,8 @@ public:
 			status_t			FindBlock(off_t pos, off_t& physical,
 									off_t *_length = NULL, off_t maxRun = 0);
 private:
+			status_t			_CheckChain(cluster_t start, uint32 heap);
+
 			const uint32		kBlockSize;
 			const uint32		kClusterSize;
 			Volume*				fVolume;

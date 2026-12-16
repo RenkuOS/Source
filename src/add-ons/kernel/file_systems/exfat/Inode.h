@@ -85,6 +85,10 @@ public:
 			void		SetCommittedValid(uint64 valid)
 							{ fCommittedValid = valid; }
 			void		ClearChainHint();
+			// 0 not checked yet, 1 the FAT chain ends, -1 it loops
+			int32		ChainState() { return atomic_get(&fChainState); }
+			void		SetChainState(int32 state)
+							{ atomic_set(&fChainState, state); }
 			bool		RecallChain(uint64 index, cluster_t& cluster,
 							uint64& from);
 			void		RememberChain(uint64 index, cluster_t cluster);
@@ -173,6 +177,7 @@ private:
 			int32		fWriteDepth;
 			uint64		fCommittedValid;
 			int64		fChainHint;
+			int32		fChainState;
 			uint32		fLastCluster;
 			uint32		fLastIndex;
 			uint32		fDirCluster;

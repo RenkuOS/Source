@@ -359,6 +359,7 @@ Inode::_Init()
 	fWriteDepth = 0;
 	fCommittedValid = 0;
 	atomic_set64(&fChainHint, -1);
+	atomic_set(&fChainState, 0);
 	fLastCluster = 0;
 	fLastIndex = 0;
 	fDirCluster = 0;
@@ -427,6 +428,8 @@ Inode::AdoptStream(uint32 first, uint64 dataLength, uint64 validLength,
 {
 	if (primary != NULL && primary[0] == EXFAT_ENTRY_TYPE_FILE)
 		memcpy(&fFileEntry, primary, 32);
+	if (first != StartCluster())
+		SetChainState(0);
 	fFileInfoEntry.file_info.SetStartCluster(first);
 	fFileInfoEntry.file_info.SetFlag(flags);
 	fFileInfoEntry.file_info.size2 = B_HOST_TO_LENDIAN_INT64(dataLength);
