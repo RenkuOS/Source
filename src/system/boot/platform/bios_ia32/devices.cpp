@@ -738,6 +738,8 @@ platform_get_boot_partitions(struct stage2_args *args, Node *bootDevice,
 		// offset as reported by the BFS boot block
 		if (offset >= partition->offset
 			&& offset < partition->offset + partition->size) {
+			// A Node has one list link: move the partition, do not share it.
+			list->Remove(partition);
 			bootList->Insert(partition);
 			return B_OK;
 		}

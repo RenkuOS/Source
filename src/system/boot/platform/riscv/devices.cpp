@@ -154,6 +154,8 @@ platform_get_boot_partitions(struct stage2_args* args, Node* bootDevice,
 	boot::Partition *partition = NULL;
 	while ((partition = (boot::Partition *)iterator.Next()) != NULL) {
 		// ToDo: just take the first partition for now
+		// A Node has one list link: move the partition, do not share it.
+		list->Remove(partition);
 		partitionList->Insert(partition);
 		return B_OK;
 	}
