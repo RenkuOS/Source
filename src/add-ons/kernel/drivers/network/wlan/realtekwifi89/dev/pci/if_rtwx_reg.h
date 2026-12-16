@@ -921,4 +921,85 @@
 #define TRXCFG_WAIT_CNT 2000
 
 
+/*
+ * Stage 2b, PHY tables: the BB registers are at RTW89_PHY_CR_BASE in the
+ * register window (rtw89_phy_gen_ax.cr_base, phy.c:9042); the addresses
+ * below are relative to it, as in reg.h.
+ */
+#define RTW89_PHY_CR_BASE 0x10000
+
+/* core.h:47-50 */
+#define MASKDWORD 0xffffffff
+#define RFREG_MASK 0xfffff
+#define INV_RF_DATA 0xffffffff
+#define BYPASS_CR_DATA 0xbabecafe
+
+/* RF addresses with this bit go to the direct window (phy.h:11) */
+#define RTW89_RF_ADDR_ADSEL_MASK BIT(16)
+
+/* Table headlines and conditions (phy.h:13-29) */
+#define PHY_HEADLINE_MASK GENMASK(31, 28)
+#define PHY_HEADLINE_VALID 0xf
+#define PHY_TARGET_MASK GENMASK(27, 0)
+#define PHY_COND_MASK GENMASK(31, 28)
+#define PHY_COND_RFE_MASK GENMASK(23, 16)
+#define PHY_COND_CV_MASK GENMASK(7, 0)
+#define PHY_COND_BRANCH_IF 0x8
+#define PHY_COND_BRANCH_ELIF 0x9
+#define PHY_COND_BRANCH_ELSE 0xa
+#define PHY_COND_BRANCH_END 0xb
+#define PHY_COND_CHECK 0x4
+#define PHY_COND_DONT_CARE 0xff
+
+/* Software SI access to the RF registers (reg.h:8858-8868, 9138-9141) */
+#define R_SWSI_DATA_V1 0x0370
+#define B_SWSI_DATA_BIT_MASK_EN_V1 BIT(31)
+#define B_SWSI_DATA_PATH_V1 GENMASK(30, 28)
+#define B_SWSI_DATA_ADDR_V1 GENMASK(27, 20)
+#define B_SWSI_DATA_VAL_V1 GENMASK(19, 0)
+#define R_SWSI_BIT_MASK_V1 0x0374
+#define R_SWSI_READ_ADDR_V1 0x0378
+#define B_SWSI_READ_ADDR_V1 GENMASK(10, 0)
+#define B_SWSI_READ_ADDR_PATH_V1 GENMASK(10, 8)
+#define B_SWSI_READ_ADDR_ADDR_V1 GENMASK(7, 0)
+#define R_SWSI_V1 0x174C
+#define B_SWSI_R_DATA_DONE_V1 BIT(26)
+#define B_SWSI_R_BUSY_V1 BIT(25)
+#define B_SWSI_W_BUSY_V1 BIT(24)
+
+/* BB reset (reg.h:8891-8893, 9081-9082, 9425-9426) */
+#define R_RSTB_ASYNC 0x0704
+#define B_RSTB_ASYNC_ALL BIT(1)
+#define R_S0_HW_SI_DIS 0x1200
+#define B_S0_HW_SI_DIS_W_R_TRIG GENMASK(30, 28)
+#define R_S1_HW_SI_DIS 0x3200
+#define B_S1_HW_SI_DIS_W_R_TRIG GENMASK(30, 28)
+
+/* TX power reset and TSSI tracking (reg.h:9887-9937, 10079-10098) */
+#define R_P0_TSSI_TRK 0x5818
+#define B_P0_TSSI_TRK_EN BIT(30)
+#define R_P0_TXPW_RSTB 0x58DC
+#define B_P0_TXPW_RSTB_MANON BIT(30)
+#define R_P1_TSSI_TRK 0x7818
+#define B_P1_TSSI_TRK_EN BIT(30)
+#define R_P1_TXPW_RSTB 0x78DC
+#define B_P1_TXPW_RSTB_MANON BIT(30)
+
+/* NCTL (reg.h:9019-9024, 9932, 10093, 10126; phy.c:2001) */
+#define R_IOQ_IQK_DPK 0x0C60
+#define R_GNT_BT_WGT_EN 0x0C6C
+#define R_P0_PATH_RST 0x58AC
+#define R_P1_PATH_RST 0x78AC
+#define R_NCTL_CFG 0x8000
+#define R_NCTL_POLL 0x8080
+
+/* RF registers (reg.h:8535-8639) */
+#define RR_MOD 0x00
+#define RR_MOD_MASK GENMASK(19, 16)
+#define RR_CFGCH 0x18
+#define RR_TM 0x42
+#define RR_TM_TRI BIT(19)
+#define RR_TM_VAL GENMASK(6, 1)
+
+
 #endif	/* _IF_RTWX_REG_H_ */

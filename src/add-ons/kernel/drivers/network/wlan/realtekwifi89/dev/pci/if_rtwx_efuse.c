@@ -290,6 +290,8 @@ rtwx_8852b_read_efuse(struct rtwx_softc* sc, const uint8_t* map)
 	memcpy(efuse->addr, map + EFUSE_8852B_PCIE_MAC_ADDR, sizeof(efuse->addr));
 	efuse->rfe_type = map[EFUSE_8852B_RFE_TYPE];
 	efuse->xtal_cap = map[EFUSE_8852B_XTAL_K];
+	efuse->thermal[0] = map[EFUSE_8852B_PATH_A_THERM];
+	efuse->thermal[1] = map[EFUSE_8852B_PATH_B_THERM];
 
 	// _decode_efuse_gain() counts an offset as valid unless it is 0xff
 	// (rtw8852b_common.c:206-239)

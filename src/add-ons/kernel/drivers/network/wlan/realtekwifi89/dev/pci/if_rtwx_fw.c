@@ -85,14 +85,26 @@
 #define H2C_CL_MAC_FW_OFLD			0x9
 #define H2C_FUNC_OFLD_CFG			0x14
 #define H2C_OFLD_CFG_LEN			8		// fw.c:5351
+#define H2C_CAT_OUTSRC				0x2
+#define H2C_CL_OUTSRC_RF_REG_A		0x8
+#define H2C_CL_OUTSRC_RF_REG_B		0x9
 #define RTWX_H2C_MAX_LEN			2000	// payload of one H2C slot
 
 /* Firmware elements (fw.h:4380-4445, 4475-4482, 4570-4578) */
 #define RTW89_FW_ELEMENT_ALIGN		16
 #define RTW89_FW_ELEMENT_HDR_SIZE	32
+#define RTW89_FW_ELEMENT_AID		12	// le16 aid
+#define RTW89_FW_ELEMENT_REG2_IDX	24	// u.reg2.idx
 #define RTW89_FW_ELEMENT_TXPWR_RFE	26	// u.txpwr.rfe_type
+#define RTW89_FW_ELEMENT_TXPWR_ENT_SZ	27	// u.txpwr.ent_sz
+#define RTW89_FW_ELEMENT_TXPWR_NUM	28	// le32 u.txpwr.num_ents
 #define RTW89_TXPWR_CONF_DFLT_RFE_TYPE	0x0	// core.h:5355
-#define RTW89_FW_ELEMENT_ID_NUM		30
+#define RTW89_FW_ELEMENT_ID_NUM		RTWX_FW_ELEMENT_ID_NUM
+#define RTW89_FW_ELEMENT_ID_BB_REG	2
+#define RTW89_FW_ELEMENT_ID_BB_GAIN	3
+#define RTW89_FW_ELEMENT_ID_RADIO_A	4
+#define RTW89_FW_ELEMENT_ID_RADIO_B	5
+#define RTW89_FW_ELEMENT_ID_RF_NCTL	8
 #define RTW8852B_NEEDED_FW_ELEMENTS	(BIT(2) | BIT(4) | BIT(5) | BIT(8) \
 	| BIT(9) | BIT(10) | BIT(11) | BIT(13) | BIT(14) | BIT(16) | BIT(17) \
 	| BIT(18))
@@ -507,13 +519,90 @@ static const char* const kElementNames[RTW89_FW_ELEMENT_ID_NUM] = {
 };
 
 
+/*!	rtw89_build_phy_tbl_from_elm() (fw.c:1130-1203) for the BB, BB gain,
+	radio A/B and NCTL tables: the first element of each kind is taken,
+	unless its aid is set (the 8852B has no aid, hal->aid stays 0,
+	core.c:7136-7151). A radio table goes to the slot of its u.reg2.idx and
+	is for the path of its element ID.
+*/
+static void
+rtwx_fw_record_phy_table(struct rtwx_softc* sc, const uint8_t* header,
+	uint32_t id, uint32_t length)
+{
+	struct rtwx_phy_table* table;
+	uint8_t path = 0;
+
+	switch (id) {
+		case RTW89_FW_ELEMENT_ID_BB_REG:
+			table = &sc->sc_bb_table;
+			break;
+		case RTW89_FW_ELEMENT_ID_BB_GAIN:
+			table = &sc->sc_bb_gain_table;
+			break;
+		case RTW89_FW_ELEMENT_ID_RADIO_A:
+		case RTW89_FW_ELEMENT_ID_RADIO_B:
+		{
+			uint8_t index = header[RTW89_FW_ELEMENT_REG2_IDX];
+			if (index >= RTWX_RF_PATH_NUM) {
+				RTWX_LOG("fw: radio element for path %u ignored", index);
+				return;
+			}
+			table = &sc->sc_rf_table[index];
+			path = id - RTW89_FW_ELEMENT_ID_RADIO_A;
+			break;
+		}
+		case RTW89_FW_ELEMENT_ID_RF_NCTL:
+			table = &sc->sc_nctl_table;
+			break;
+		default:
+			return;
+	}
+
+	uint16_t aid = header[RTW89_FW_ELEMENT_AID]
+		| (header[RTW89_FW_ELEMENT_AID + 1] << 8);
+	if (aid != 0 || table->regs != NULL)
+		return;
+
+	table->regs = header + RTW89_FW_ELEMENT_HDR_SIZE;
+	table->count = length / 8;
+	table->rf_path = path;
+}
+
+
+/*!	rtw89_fw_recognize_txpwr_from_elm() (fw.c:1206-1250): of the TX power
+	elements of one kind, the last one for the card's RFE type is taken;
+	without one, the default (RFE type 0) one.
+*/
+static void
+rtwx_fw_record_txpwr(struct rtwx_softc* sc, const uint8_t* header,
+	uint32_t id)
+{
+	uint16_t aid = header[RTW89_FW_ELEMENT_AID]
+		| (header[RTW89_FW_ELEMENT_AID + 1] << 8);
+	if (aid != 0)
+		return;
+
+	struct rtwx_txpwr_conf* conf = &sc->sc_txpwr[id];
+	uint8_t rfe = header[RTW89_FW_ELEMENT_TXPWR_RFE];
+	if (rfe != sc->sc_efuse.rfe_type
+		&& (rfe != RTW89_TXPWR_CONF_DFLT_RFE_TYPE || (conf->data != NULL
+			&& conf->rfe_type != RTW89_TXPWR_CONF_DFLT_RFE_TYPE)))
+		return;
+
+	conf->rfe_type = rfe;
+	conf->ent_sz = header[RTW89_FW_ELEMENT_TXPWR_ENT_SZ];
+	conf->num_ents = rtwx_le32(header + RTW89_FW_ELEMENT_TXPWR_NUM);
+	conf->data = header + RTW89_FW_ELEMENT_HDR_SIZE;
+}
+
+
 /*!	The walk of rtw89_fw_recognize_elements(): the elements follow the last
 	multi-firmware image, 16-byte aligned, each a 32-byte header and its
-	contents. They are only listed here (not applied); for the TX power
-	tables the RFE type each instance is for is shown: rtw89 takes the one
-	for the card's RFE type, else the default one (fw.c:1222-1250). The
-	8852B accepts the absence of elements ("transition",
-	rtw8852b.c:945-946).
+	contents. Every element is listed; the PHY tables and the TX power
+	tables for this card are recorded (they point into \a data, which must
+	stay loaded while they are used). For the TX power tables the RFE type
+	each instance is for is shown. The 8852B accepts the absence of
+	elements ("transition", rtw8852b.c:945-946).
 */
 void
 rtwx_fw_recognize_elements(struct rtwx_softc* sc, const uint8_t* data,
@@ -555,6 +644,11 @@ rtwx_fw_recognize_elements(struct rtwx_softc* sc, const uint8_t* data,
 			present |= BIT(id);
 		elements++;
 
+		if (id <= RTW89_FW_ELEMENT_ID_RF_NCTL)
+			rtwx_fw_record_phy_table(sc, header, id, length);
+		else if ((id >= 9 && id <= 17) || (id >= 21 && id <= 26))
+			rtwx_fw_record_txpwr(sc, header, id);
+
 		offset += RTW89_FW_ELEMENT_HDR_SIZE + length;
 		offset = roundup(offset, RTW89_FW_ELEMENT_ALIGN);
 	}
@@ -562,6 +656,22 @@ rtwx_fw_recognize_elements(struct rtwx_softc* sc, const uint8_t* data,
 	uint32_t missing = RTW8852B_NEEDED_FW_ELEMENTS & ~present;
 	RTWX_LOG("fw: %d elements, present 0x%08x, needed elements missing "
 		"0x%08x", elements, present, missing);
+
+	RTWX_LOG("fw: tables: BB %u, BB gain %u, radio A %u (path %u), radio B "
+		"%u (path %u), NCTL %u entries", sc->sc_bb_table.count,
+		sc->sc_bb_gain_table.count, sc->sc_rf_table[0].count,
+		sc->sc_rf_table[0].rf_path, sc->sc_rf_table[1].count,
+		sc->sc_rf_table[1].rf_path, sc->sc_nctl_table.count);
+	for (int id = 0; id < RTW89_FW_ELEMENT_ID_NUM; id++) {
+		const struct rtwx_txpwr_conf* conf = &sc->sc_txpwr[id];
+		if (conf->data == NULL)
+			continue;
+		RTWX_LOG("fw: txpwr %s for card RFE type %u: element of RFE type %u%s,"
+			" %u entries of %u bytes", kElementNames[id],
+			sc->sc_efuse.rfe_type, conf->rfe_type,
+			conf->rfe_type == sc->sc_efuse.rfe_type ? "" : " (default)",
+			conf->num_ents, conf->ent_sz);
+	}
 }
 
 
@@ -741,4 +851,17 @@ rtwx_fw_h2c_set_ofld_cfg(struct rtwx_softc* sc)
 
 	return rtwx_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_FW_OFLD,
 		H2C_FUNC_OFLD_CFG, false, true, kConfig, sizeof(kConfig));
+}
+
+
+/*!	rtw89_fw_h2c_rf_reg() (fw.c:8122-8153): one page of the RF registers
+	rtw89_phy_cofig_rf_reg_store() collected, for the firmware.
+*/
+status_t
+rtwx_fw_h2c_rf_reg(struct rtwx_softc* sc, uint8_t path, uint8_t page,
+	const uint32_t* data, uint32_t count)
+{
+	return rtwx_fw_h2c_send(sc, H2C_CAT_OUTSRC,
+		path == 0 ? H2C_CL_OUTSRC_RF_REG_A : H2C_CL_OUTSRC_RF_REG_B, page,
+		false, false, data, count * 4);
 }

@@ -5,7 +5,7 @@
 
 /*!	realtekwifi89: the Realtek RTL8852BE (PCI 10ec:b852, chip RTL8852B).
 
-	Stage 2a does what rtw89 does at probe time, then what it does when the
+	Stage 2b does what rtw89 does at probe time, then what it does when the
 	interface comes up, as far as that runs without interrupts: at attach
 	it logs the PCI configuration and the chip registers ("before"), reads
 	the chip version, powers the MAC on, sets up the DMA rings, downloads
@@ -14,7 +14,9 @@
 	H2C/C2H registers, lists the firmware elements, powers the MAC off and
 	on again, downloads the firmware again and initialises the MAC (data
 	link engine, flow control, DMAC, CMAC, error masks, BB/RF enable),
-	then stops the DMA, stops the WCPU, powers the MAC off, logs the same
+	applies the BB, BB gain, radio and NCTL tables of the firmware
+	elements, reads an RF register and the thermal meter back, then stops
+	the DMA, stops the WCPU, powers the MAC off, logs the same
 	registers ("after") and fails the attach, so that no interface is
 	published.
 
@@ -28,9 +30,10 @@
 	   and the power state are never changed.
 	 - Chip registers: those of the rtw89 power on, PCIe pre-init, DMAC
 	   pre-init, firmware download, efuse read, H2C/C2H register message,
-	   MAC init, PCIe post-init, DMA stop, WCPU stop and power off
-	   sequences of the 8852B, in if_rtwx_8852b.c, if_rtwx_pci.c,
-	   if_rtwx_mac.c, if_rtwx_fw.c and if_rtwx_efuse.c. The host interrupt
+	   MAC init, PCIe post-init, PHY tables, DMA stop, WCPU stop and power
+	   off sequences of the 8852B, in if_rtwx_8852b.c, if_rtwx_pci.c,
+	   if_rtwx_mac.c, if_rtwx_fw.c, if_rtwx_efuse.c, if_rtwx_phy.c and
+	   if_rtwx_rf.c. The host interrupt
 	   masks (HIMR0, PCIE_HIMR00, PCIE_HIMR10) are never written: every
 	   wait polls. The MAC init sets the MAC-internal error masks, as
 	   rtw89 does; those do not reach the host.
@@ -42,7 +45,7 @@
 	it set. No interrupt handler, no net80211.
 
 	Every line starts with "rtwx: ", and the last one is the stage result,
-	"RTWX-STAGE 2a OK" or "RTWX-STAGE 2a FAIL <step>".
+	"RTWX-STAGE 2b OK" or "RTWX-STAGE 2b FAIL <step>".
 
 	The register meanings come from the rtw89 driver of Linux v7.3.9; the
 	comments name the file and line.
@@ -741,8 +744,13 @@ rtwx_log_host_interrupt_masks(struct rtwx_softc* sc)
 	   mac.c:4082-4102), the PCIe mac_post_init and the offload config H2C,
 	 - rtw89_btc_ntfy_poweron(): not done; WL-only coexistence comes later,
 	 - rtw89_chip_reset_bb_rf() (mac.h:1377-1391): disable, then enable,
+	 - rtw89_phy_init_bb_reg() and rtw89_phy_init_rf_reg() with the
+	   tables of the firmware elements (core.c:6679-6681), and the NCTL
+	   table of rtw89_phy_dm_init() (core.c:6685),
 	 - after the PHY init: rtw89_mac_cfg_ppdu_status_bands() and
-	   rtw89_mac_update_rts_threshold() (core.c:6688-6690).
+	   rtw89_mac_update_rts_threshold() (core.c:6688-6690),
+	 - then, as checks: an RF register read back on both paths and the
+	   thermal meter.
 	rtw89_hci_start(), which enables the interrupts, and everything after
 	it are not done.
 */
@@ -775,11 +783,29 @@ rtwx_start_chip(struct rtwx_softc* sc, const struct rtwx_firmware* firmware)
 	RTWX_STEP("bb-rf-disable", rtwx_8852b_mac_disable_bb_rf(sc));
 	RTWX_STEP("bb-rf-reset", rtwx_8852b_mac_enable_bb_rf(sc));
 
+	// rtw89_phy_init_bb_reg() (phy.c:1885-1911); bb_postinit is NULL for
+	// the 8852B (rtw8852b.c:850)
+	RTWX_STEP("bb-table", rtwx_phy_init_bb_reg(sc));
+	RTWX_LOG("init: TX power unit init deferred to the TX power stage");
+	RTWX_STEP("bb-gain", rtwx_phy_init_bb_gain(sc));
+	rtwx_phy_bb_reset(sc);
+
+	// rtw89_phy_init_rf_reg(rtwdev, false) (phy.c:2005-2039)
+	RTWX_STEP("rf-table-a", rtwx_phy_init_rf_reg(sc, 0));
+	RTWX_STEP("rf-table-b", rtwx_phy_init_rf_reg(sc, 1));
+
+	// of rtw89_phy_dm_init() (phy.c:8235-8261), only the NCTL table;
+	// rtw89_btc_ntfy_init() before it is not done
+	RTWX_STEP("rf-nctl", rtwx_phy_init_rf_nctl(sc));
+
 	RTWX_STEP("mac-ppdu-status", rtwx_mac_cfg_ppdu_status(sc));
 	rtwx_mac_update_rts_threshold(sc);
 	RTWX_LOG("mac: AGG_LEN_HT_0 0x%08x, PPDU_STAT 0x%08x, HW_RPT_FWD 0x%08x",
 		rtwx_mac_read32(sc, R_AX_AGG_LEN_HT_0),
 		rtwx_mac_read32(sc, R_AX_PPDU_STAT), rtwx_read32(sc, R_AX_HW_RPT_FWD));
+
+	RTWX_STEP("rf-readback", rtwx_rf_readback(sc));
+	RTWX_STEP("thermal", rtwx_rf_read_thermal(sc));
 
 	rtwx_log_host_interrupt_masks(sc);
 	return NULL;
@@ -994,7 +1020,7 @@ rtwx_attach(device_t dev)
 	sc->sc_dev = dev;
 	sc->sc_mmio_area = -1;
 
-	RTWX_LOG("%s: stage 2a (MAC init after the firmware download), PCI "
+	RTWX_LOG("%s: stage 2b (MAC init and PHY tables), PCI "
 		"%u:%u.%u, %04x:%04x, subsystem %04x:%04x, revision 0x%02x",
 		gDriverName,
 		pci_get_bus(dev), pci_get_slot(dev), pci_get_function(dev),
@@ -1051,9 +1077,9 @@ rtwx_attach(device_t dev)
 		firmware_put(firmware, FIRMWARE_UNLOAD);
 
 	if (failure == NULL)
-		RTWX_LOG("RTWX-STAGE 2a OK");
+		RTWX_LOG("RTWX-STAGE 2b OK");
 	else
-		RTWX_LOG("RTWX-STAGE 2a FAIL %s", failure);
+		RTWX_LOG("RTWX-STAGE 2b FAIL %s", failure);
 
 	// The probe stages never attach: no interface is published.
 	return ENXIO;

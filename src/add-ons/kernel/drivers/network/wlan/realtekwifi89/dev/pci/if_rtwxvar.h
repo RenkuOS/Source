@@ -7,15 +7,18 @@
 
 
 #include "if_rtwx_reg.h"
+#include "if_rtwx_phy.h"
 
 
 #define RTWX_LOG(format, args...)	printf("rtwx: " format "\n", ##args)
 
 /*
  * How much of BAR 2 is mapped: the MAC registers up to the end of the CMAC
- * block (R_AX_CMAC_REG_END). The BAR is 1 MiB on the RTL8852BE.
+ * block (R_AX_CMAC_REG_END), then the BB registers and the direct RF
+ * windows (RTW89_PHY_CR_BASE + 0xe000 and + 0xf000, rtw8852b.c:970). The
+ * BAR is 1 MiB on the RTL8852BE.
  */
-#define RTWX_MMIO_WINDOW			0x10000
+#define RTWX_MMIO_WINDOW			0x20000
 
 /* Sizes of the 8852B efuse maps (rtw8852b.c:1022-1030) */
 #define RTWX_EFUSE_SEC_CTRL_SIZE	4
@@ -74,6 +77,7 @@ struct rtwx_efuse {
 	uint8_t				addr[6];
 	uint8_t				rfe_type;
 	uint8_t				xtal_cap;
+	uint8_t				thermal[2];		// path A, B
 };
 
 struct rtwx_softc {
@@ -102,6 +106,16 @@ struct rtwx_softc {
 	// registers seen reading all ones on a present device (logged once)
 	uint32_t			sc_ones_regs[RTWX_ONES_REGS_MAX];
 	uint32_t			sc_ones_count;
+
+	// stage 2b, PHY
+	struct rtwx_phy_table	sc_bb_table;
+	struct rtwx_phy_table	sc_bb_gain_table;
+	struct rtwx_phy_table	sc_rf_table[RTWX_RF_PATH_NUM];
+	struct rtwx_phy_table	sc_nctl_table;
+	struct rtwx_txpwr_conf	sc_txpwr[RTWX_FW_ELEMENT_ID_NUM];
+	struct rtwx_bb_gain		sc_bb_gain;
+	uint32_t			sc_rf_cfgch[RTWX_RF_PATH_NUM];	// last table value
+	bool				sc_rf_cfgch_set[RTWX_RF_PATH_NUM];
 };
 
 
@@ -305,6 +319,60 @@ status_t	rtwx_fw_h2c_send(struct rtwx_softc* sc, uint8_t category,
 				uint8_t class_, uint8_t function, bool recAck, bool doneAck,
 				const void* payload, uint32_t length);
 status_t	rtwx_fw_h2c_set_ofld_cfg(struct rtwx_softc* sc);
+status_t	rtwx_fw_h2c_rf_reg(struct rtwx_softc* sc, uint8_t path,
+				uint8_t page, const uint32_t* data, uint32_t count);
+
+/* if_rtwx_phy.c */
+
+/*!	What applying a table did, for the log (rtw89_phy_init_reg(),
+	phy.c:1815-1883, and rtw89_phy_sel_headline(), phy.c:1733-1813).
+*/
+struct rtwx_table_stats {
+	uint32_t	headlines;
+	uint32_t	headline_index;
+	uint32_t	headline_case;		// 1-4 as in rtw89_phy_sel_headline()
+	uint32_t	target;
+	uint32_t	branches;			// IF and ELIF lines
+	uint32_t	checks_taken;		// CHECK lines that matched
+	uint32_t	applied;			// entries handed to the config function
+	uint32_t	skipped;			// entries in branches not taken
+	uint32_t	delays;
+	uint32_t	delay_us;
+	uint32_t	errors;				// failed writes (RF), out of window (BB)
+	uint32_t	first_addr;
+	uint32_t	last_addr;
+};
+
+typedef void (*rtwx_phy_config_func)(struct rtwx_softc* sc, uint32_t addr,
+	uint32_t data, uint8_t path, void* context,
+	struct rtwx_table_stats* stats);
+
+uint32_t	rtwx_phy_read32(struct rtwx_softc* sc, uint32_t addr);
+uint32_t	rtwx_phy_read32_mask(struct rtwx_softc* sc, uint32_t addr,
+				uint32_t mask);
+void		rtwx_phy_write32(struct rtwx_softc* sc, uint32_t addr,
+				uint32_t data);
+void		rtwx_phy_write32_mask(struct rtwx_softc* sc, uint32_t addr,
+				uint32_t mask, uint32_t data);
+status_t	rtwx_phy_init_reg(struct rtwx_softc* sc,
+				const struct rtwx_phy_table* table, const char* name,
+				rtwx_phy_config_func config, void* context,
+				struct rtwx_table_stats* stats);
+void		rtwx_phy_log_table(const char* name,
+				const struct rtwx_table_stats* stats, bigtime_t start);
+status_t	rtwx_phy_init_bb_reg(struct rtwx_softc* sc);
+status_t	rtwx_phy_init_bb_gain(struct rtwx_softc* sc);
+void		rtwx_phy_bb_reset(struct rtwx_softc* sc);
+status_t	rtwx_phy_init_rf_nctl(struct rtwx_softc* sc);
+
+/* if_rtwx_rf.c */
+uint32_t	rtwx_rf_read(struct rtwx_softc* sc, uint8_t path, uint32_t addr,
+				uint32_t mask);
+bool		rtwx_rf_write(struct rtwx_softc* sc, uint8_t path, uint32_t addr,
+				uint32_t mask, uint32_t data);
+status_t	rtwx_phy_init_rf_reg(struct rtwx_softc* sc, uint8_t path);
+status_t	rtwx_rf_readback(struct rtwx_softc* sc);
+status_t	rtwx_rf_read_thermal(struct rtwx_softc* sc);
 
 /* if_rtwx_efuse.c */
 status_t	rtwx_efuse_read_fw_secure(struct rtwx_softc* sc);

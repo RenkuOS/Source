@@ -21,6 +21,8 @@ KernelAddon realtekwifi89 :
 	if_rtwx_pci.c
 	if_rtwx_mac.c
 	if_rtwx_fw.c
+	if_rtwx_phy.c
+	if_rtwx_rf.c
 	glue.c
 	:
 	libfreebsd_network.a
