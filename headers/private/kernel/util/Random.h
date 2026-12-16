@@ -29,6 +29,8 @@ unsigned int	fast_random_value(void);
 unsigned int	random_value(void);
 unsigned int	secure_random_value(void);
 
+void			secure_random_add_entropy(uint64 value);
+
 bool			hardware_random_value(uint64* _value);
 
 #ifdef __cplusplus
