@@ -64,7 +64,8 @@ private:
 									WindowShape::corner_kind kind,
 									rgb_color color);
 			void				_DrawFrameCorners(BRect rect);
-			void				_DrawTabFoot(int32 rows);
+			void				_DrawTabFoot(int32 rows,
+									const rgb_color& grey);
  			void				_DrawButtonBitmap(ServerBitmap* bitmap,
  									bool direct, BRect rect);
 			void				_DrawBlendedRect(DrawingEngine *engine,

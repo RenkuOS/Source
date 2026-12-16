@@ -270,10 +270,11 @@ DefaultDecorator::_DrawFrameCorners(BRect rect)
 /*!	The bottom row of each tab lies on the outer line of the frame. When
 	the border is scaled up for a large font, that line is several pixels
 	thick: carry the tabs on over the rest of it, so that the frame does not
-	show through below them.
+	show through below them. The tabs at the back stop a row short, above
+	the frame's line, and get the grey line below the frame instead.
 */
 void
-DefaultDecorator::_DrawTabFoot(int32 rows)
+DefaultDecorator::_DrawTabFoot(int32 rows, const rgb_color& grey)
 {
 	if (rows <= 1 || fTopTab == NULL || fTopTab->look == kLeftTitledWindowLook)
 		return;
@@ -290,6 +291,11 @@ DefaultDecorator::_DrawTabFoot(int32 rows)
 
 		const BRect foot(tabRect.left, tabRect.bottom + 1, tabRect.right,
 			tabRect.bottom + rows - 1);
+		if (tab != fTopTab) {
+			fDrawingEngine->FillRect(foot, grey);
+			continue;
+		}
+
 		fDrawingEngine->FillRect(BRect(foot.left + 2, foot.top,
 			foot.right - 2, foot.bottom), colors[COLOR_TAB]);
 		fDrawingEngine->StrokeLine(foot.LeftTop(), foot.LeftBottom(),
@@ -344,7 +350,7 @@ DefaultDecorator::_DrawFrame(BRect rect)
 				if (fTitleBarRect.IsValid()) {
 					// the tab covers the outer line of the frame
 					const int outer = (int)ceilf(fBorderWidth / 5.0f);
-					_DrawTabFoot(outer);
+					_DrawTabFoot(outer, colors[2]);
 
 					// grey along the whole bottom of the tab
 					// (overwrites "white" from frame)
@@ -417,7 +423,7 @@ DefaultDecorator::_DrawFrame(BRect rect)
 				if (fTitleBarRect.IsValid() && fTopTab->look != kLeftTitledWindowLook) {
 					// the tab covers the outer line of the frame
 					const int outer = (int)ceilf(fBorderWidth / 3.0f);
-					_DrawTabFoot(outer);
+					_DrawTabFoot(outer, colors[2]);
 
 					// grey along the whole bottom of the tab
 					// (overwrites "white" from frame)
