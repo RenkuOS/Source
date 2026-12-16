@@ -17,10 +17,6 @@
 #include "pr_server.h"
 
 
-#undef B_TRANSLATION_CONTEXT
-#define B_TRANSLATION_CONTEXT "Globals"
-
-
 BString
 ActivePrinterName()
 {
@@ -50,19 +46,20 @@ GetPrinterServerMessenger(BMessenger& msgr)
 
 
 /*!	The name of a transport add-on is what printers store to find it again,
-	so it stays as it is; this is the name shown for it.
+	so it stays as it is; this is the name shown for it. Like other add-on
+	names, it is translated only if the user wants system names translated.
 */
 BString
 TransportLabel(const BString& transport)
 {
 	if (transport == "Print To File")
-		return B_TRANSLATE("Print to file");
+		return B_TRANSLATE_SYSTEM_NAME("Print to file");
 	if (transport == "USB Port")
-		return B_TRANSLATE("USB port");
+		return B_TRANSLATE_SYSTEM_NAME("USB port");
 	if (transport == "Serial Port")
-		return B_TRANSLATE("Serial port");
+		return B_TRANSLATE_SYSTEM_NAME("Serial port");
 	if (transport == "Parallel Port")
-		return B_TRANSLATE("Parallel port");
+		return B_TRANSLATE_SYSTEM_NAME("Parallel port");
 
 	return transport;
 }
