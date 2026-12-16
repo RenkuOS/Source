@@ -37,6 +37,10 @@ using namespace BPrivate::Network;
 
 static const int32 kHttpBufferSize = 4096;
 
+// The most a response may send before the end of its header section: its
+// status line and fields are kept in memory.
+static const off_t kMaxResponseHeaderSize = 256 * 1024;
+
 
 // The Referer sent for a request to another URL: without user name,
 // password or fragment (RFC 9110 section 10.1.3).
@@ -646,6 +650,7 @@ BHttpRequest::_MakeRequest()
 	off_t bytesTotal = 0;
 	size_t previousBufferSize = 0;
 	off_t bytesUnpacked = 0;
+	off_t headerBytesReceived = 0;
 	char* inputTempBuffer = new(std::nothrow) char[kHttpBufferSize];
 	ArrayDeleter<char> inputTempBufferDeleter(inputTempBuffer);
 	ssize_t inputTempSize = kHttpBufferSize;
@@ -685,6 +690,9 @@ BHttpRequest::_MakeRequest()
 
 		previousBufferSize = fInputBuffer.Size();
 
+		if (fRequestStatus < kRequestHeadersReceived && bytesRead > 0)
+			headerBytesReceived += bytesRead;
+
 		if (fRequestStatus < kRequestStatusReceived) {
 			_ParseStatus();
 
@@ -707,6 +715,16 @@ BHttpRequest::_MakeRequest()
 
 		if (fRequestStatus < kRequestHeadersReceived) {
 			_ParseHeaders();
+
+			// Checked once the data is parsed: the read that ends the header
+			// section may also hold the start of the body.
+			if (fRequestStatus < kRequestHeadersReceived
+				&& headerBytesReceived > kMaxResponseHeaderSize) {
+				_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR,
+					"Response header section too large.");
+				readError = B_BAD_DATA;
+				break;
+			}
 
 			if (fRequestStatus >= kRequestHeadersReceived) {
 				_ResultHeaders() = fHeaders;
