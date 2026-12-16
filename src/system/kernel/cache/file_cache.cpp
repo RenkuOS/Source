@@ -1021,34 +1021,51 @@ cache_io(void* ref, void* cookie, off_t offset, addr_t buffer,
 			*_size = 0;
 		}
 
+		// Lock and retry one chunk at a time, the same size do_cache_io()
+		// works in: wired pages can't be paged out, so wiring all of a large
+		// request at once could take every free page and leave us waiting
+		// for one that never comes.
 		const uint32 lockFlags = doWrite ? 0 : B_READ_DEVICE;
-		const size_t lockSize = retrySize;
-		status = lock_memory((void*)retryBuffer, lockSize, lockFlags);
-		if (status != B_OK && status != B_NO_MEMORY) {
-			// The buffer cannot be used (e.g. it is read-only, and we are
-			// reading). Report that like any other bad buffer.
-			status = B_BAD_ADDRESS;
-		}
+		const size_t kMaxRetryChunk = MAX_IO_VECS * B_PAGE_SIZE;
 
-		if (status == B_OK) {
+		status = B_OK;
+		while (retrySize > 0) {
+			const size_t lockSize = min_c(retrySize, kMaxRetryChunk);
+			status = lock_memory((void*)retryBuffer, lockSize, lockFlags);
+			if (status != B_OK) {
+				if (status != B_NO_MEMORY) {
+					// The buffer cannot be used (e.g. it is read-only, and we
+					// are reading). Report that like any other bad buffer.
+					status = B_BAD_ADDRESS;
+				}
+				break;
+			}
+
+			size_t chunkDone = lockSize;
 			thread_get_current_thread()->page_fault_waits_allowed--;
-			status = do_cache_io(ref, cookie, retryOffset, retryBuffer, &retrySize, doWrite);
+			status = do_cache_io(ref, cookie, retryOffset, retryBuffer, &chunkDone,
+				doWrite);
 			thread_get_current_thread()->page_fault_waits_allowed++;
 
 			unlock_memory((void*)retryBuffer, lockSize, lockFlags);
-		}
 
-		if (status != B_OK) {
-			if (retrySize < lockSize) {
-				// do_cache_io() got part of the way
-				*_size += retrySize;
+			if (status != B_OK && chunkDone == lockSize) {
+				// do_cache_io() leaves the size alone when it made no progress
+				chunkDone = 0;
 			}
-			if (*_size != 0)
-				return B_OK;
-			return status;
+
+			*_size += chunkDone;
+			retryOffset += chunkDone;
+			retryBuffer += chunkDone;
+			retrySize -= chunkDone;
+
+			// stop on an error or a short transfer (end of file)
+			if (status != B_OK || chunkDone < lockSize)
+				break;
 		}
 
-		*_size += retrySize;
+		if (status != B_OK && *_size != 0)
+			return B_OK;
 	}
 
 	return status;
