@@ -785,9 +785,24 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 					// tells StopChecking() that we finished the pass
 
 				if (checker->Pass() == BFS_CHECK_PASS_BITMAP) {
-					if (checker->WriteBackCheckBitmap() == B_OK)
+					status_t writeStatus = checker->WriteBackCheckBitmap();
+					if (writeStatus == B_OK) {
+						// this also visits the first node of the index pass
 						status = checker->StartIndexPass();
+					} else
+						checker->Control().status = writeStatus;
 				}
+
+				if (status == B_ENTRY_NOT_FOUND
+					&& checker->IncompleteStatus() != B_OK) {
+					// a rebuilt index may lack an inode
+					checker->Control().status = checker->IncompleteStatus();
+				}
+			}
+
+			if (status != B_OK && status != B_ENTRY_NOT_FOUND) {
+				// the traversal stopped before it was complete
+				checker->Control().status = status;
 			}
 
 			if (status == B_OK) {
