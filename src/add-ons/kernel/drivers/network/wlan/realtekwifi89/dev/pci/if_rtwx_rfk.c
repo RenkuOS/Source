@@ -1446,16 +1446,24 @@ rtwx_rfk_iqk(struct rtwx_softc* sc)
 
 	status = rtwx_mac_resume_sch_tx(sc, txEnable);
 
+	// IQK_RES, TXIQC and RXIQC as _iqk_info_iqk() read them during the
+	// calibration (rtw89's bp_* values), then TXIQC and RXIQC as
+	// _iqk_restore() left them: with the wide band calibration
+	// (IQK_RES 0x505, the CFIR tables) that is nb_txcfir and nb_rxcfir,
+	// 0x40000000 if the part passed.
 	bool failed = false;
 	for (uint8_t path = 0; path < RF_PATH_NUM_8852B; path++) {
 		RTWX_LOG("rfk: iqk S%u ch %u: lok tries %u fail coarse %d fine %d "
 			"(idac 0x%05x vbuf 0x%05x), txk %s, rxk %s; IQK_RES 0x%08x TXIQC "
-			"0x%08x RXIQC 0x%08x", path, iqk->iqk_ch[path],
+			"0x%08x RXIQC 0x%08x, after restore TXIQC 0x%08x RXIQC 0x%08x",
+			path, iqk->iqk_ch[path],
 			iqk->lok_tries[path], iqk->lok_cor_fail[path],
 			iqk->lok_fin_fail[path], iqk->lok_idac[path], iqk->lok_vbuf[path],
 			iqk->iqk_tx_fail[path] ? "FAIL" : "ok",
 			iqk->iqk_rx_fail[path] ? "FAIL" : "ok", iqk->bp_iqkenable[path],
-			iqk->bp_txkresult[path], iqk->bp_rxkresult[path]);
+			iqk->bp_txkresult[path], iqk->bp_rxkresult[path],
+			rtwx_phy_read32(sc, R_TXIQC + (path << 8)),
+			rtwx_phy_read32(sc, R_RXIQC + (path << 8)));
 		failed |= iqk->iqk_tx_fail[path] || iqk->iqk_rx_fail[path];
 	}
 	RTWX_LOG("rfk: iqk: IQKINF 0x%08x, times %u, fail count %u",
