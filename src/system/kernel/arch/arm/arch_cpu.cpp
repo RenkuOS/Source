@@ -17,6 +17,9 @@
 #include <vm/vm.h>
 
 
+bool gARMHasVFPD32 = true;
+
+
 status_t
 arch_cpu_preboot_init_percpu(kernel_args *args, int curr_cpu)
 {
@@ -29,6 +32,9 @@ arch_cpu_init_percpu(kernel_args *args, int curr_cpu)
 {
 	if (curr_cpu != 0)
 		panic("No SMP support on ARM yet!\n");
+
+	// MVFR0[3:0]: 1 = 16 double registers (VFPv3-D16, e.g. Tegra 2), 2 = 32
+	gARMHasVFPD32 = (arm_get_mvfr0() & 0xf) == 2;
 
 	return 0;
 }
