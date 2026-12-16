@@ -33,6 +33,7 @@
 #include <team.h>
 #include <thread.h>
 #include <util/AutoLock.h>
+#include <util/ThreadAutoLock.h>
 #include <vm/vm.h>
 #include <vm/vm_page.h>
 #include <vm/vm_priv.h>
@@ -222,7 +223,8 @@ oom_notifier(void* /*data*/)
 
 
 static void
-notify_killed(team_id team, off_t committed, const char* args)
+notify_killed(team_id team, off_t committed, const char* name,
+	const char* path)
 {
 	if (sNotifySem < 0)
 		return;
@@ -230,7 +232,8 @@ notify_killed(team_id team, off_t committed, const char* args)
 	InterruptsSpinLocker locker(sNotificationLock);
 	sNotification.team = team;
 	sNotification.committed = committed;
-	strlcpy(sNotification.args, args, sizeof(sNotification.args));
+	strlcpy(sNotification.name, name, sizeof(sNotification.name));
+	strlcpy(sNotification.path, path, sizeof(sNotification.path));
 	locker.Unlock();
 
 	release_sem_etc(sNotifySem, 1, B_DO_NOT_RESCHEDULE);
@@ -306,6 +309,7 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 	team_id victimID = -1;
 	off_t victimMemory = 0;
 	char victimArgs[64];
+	char victimName[B_OS_NAME_LENGTH];
 	for (int32 i = 0; i < kMaxTeams; i++) {
 		const team_memory& entry = sTeamMemory[i];
 		if (entry.team < 0 || entry.committed <= victimMemory
@@ -318,13 +322,28 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 		if (!is_protected(team) && team->state < TEAM_STATE_SHUTDOWN) {
 			victimID = entry.team;
 			victimMemory = entry.committed;
+			TeamLocker teamLocker(team);
 			strlcpy(victimArgs, team->Args(), sizeof(victimArgs));
+			strlcpy(victimName, team->Name(), sizeof(victimName));
 		}
 		team->ReleaseReference();
 	}
 
 	if (victimID < 0)
 		return;
+
+	// For the notification's icon. Static, as a path is large for a kernel
+	// stack and the low resource handlers run one at a time.
+	static char victimPath[B_PATH_NAME_LENGTH];
+	victimPath[0] = '\0';
+	image_info image;
+	int32 cookie = 0;
+	while (get_next_image_info(victimID, &cookie, &image) == B_OK) {
+		if (image.type == B_APP_IMAGE) {
+			strlcpy(victimPath, image.name, sizeof(victimPath));
+			break;
+		}
+	}
 
 	if (wiredFull) {
 		dprintf("oom_killer: only %" B_PRIuPHYSADDR " pages aren't wired\n",
@@ -343,7 +362,7 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 		atomic_set(&sLastVictim, victimID);
 		atomic_set64(&sReclaimUntil, sVictimDeadline);
 		vm_page_hurry_team_waiters(victimID);
-		notify_killed(victimID, victimMemory, victimArgs);
+		notify_killed(victimID, victimMemory, victimName, victimPath);
 	}
 }
 
