@@ -702,8 +702,12 @@ _user_resize_partition(partition_id partitionID, int32* _changeCounter,
 	// resize contents first, if shrinking
 	if (child->DiskSystem() && contentSize < child->ContentSize()) {
 		error = child->DiskSystem()->Resize(child, contentSize, DUMMY_JOB_ID);
-		if (error == B_OK)
+		if (error == B_OK) {
+			// listeners are told under the lock, as the resize hooks do
+			locker.Lock();
 			child->SetContentSize(contentSize);
+			locker.Unlock();
+		}
 	}
 
 	// resize the partition
@@ -717,8 +721,12 @@ _user_resize_partition(partition_id partitionID, int32* _changeCounter,
 	if (error == B_OK && child->DiskSystem()
 		&& contentSize > child->ContentSize()) {
 		error = child->DiskSystem()->Resize(child, contentSize, DUMMY_JOB_ID);
-		if (error == B_OK)
+		if (error == B_OK) {
+			// listeners are told under the lock, as the resize hooks do
+			locker.Lock();
 			child->SetContentSize(contentSize);
+			locker.Unlock();
+		}
 	}
 
 	// re-lock and unmark busy
