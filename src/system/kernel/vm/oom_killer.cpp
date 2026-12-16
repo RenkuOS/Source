@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include <KernelExport.h>
+#include <block_cache.h>
 #include <driver_settings.h>
 
 #include <fs/KPath.h>
@@ -220,7 +221,7 @@ notify_killed(team_id team, off_t committed, const char* args)
 
 
 static void
-oom_killer(void* /*data*/, uint32 /*resources*/, int32 /*level*/)
+oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 {
 	// Give the last victim time to die and hand its memory back. A team
 	// leaves the team list before its areas are deleted, so wait for its
@@ -238,16 +239,21 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 /*level*/)
 			space->Put();
 		}
 
+		// sLastVictim is written before sReclaimUntil, and
+		// oom_killer_reclaim_deadline() reads them the other way round.
 		if (!alive) {
-			sSettledTime = system_time() + kSettleTime;
-			atomic_set64(&sReclaimUntil, sSettledTime);
+			// A victim that died long ago, before memory ran short again,
+			// leaves nothing to settle.
+			sSettledTime = system_time() < sVictimDeadline
+				? system_time() + kSettleTime : 0;
 			atomic_set(&sLastVictim, -1);
+			atomic_set64(&sReclaimUntil, sSettledTime);
 		} else if (system_time() > sVictimDeadline) {
 			dprintf("oom_killer: team %" B_PRId32 " doesn't die, giving up on "
 				"it\n", sLastVictim);
 			sGivenUpVictim = sLastVictim;
-			atomic_set64(&sReclaimUntil, 0);
 			atomic_set(&sLastVictim, -1);
+			atomic_set64(&sReclaimUntil, 0);
 		} else
 			return;
 	}
@@ -256,8 +262,13 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 /*level*/)
 	// never be met must not cost another team its life.
 	const off_t available = vm_available_memory();
 	const bigtime_t pageStall = vm_page_longest_reservation_wait();
-	const page_num_t pageable = vm_page_num_pageable_pages();
-	const bool wiredFull = pageable < vm_page_num_pages() / kPageableShare;
+	// The block cache's buffers are wired, but it gives them back when
+	// memory is low, and killing a team doesn't; nor does anything else that
+	// is wired, so only kill for it when pages are really short.
+	const page_num_t pageable = vm_page_num_pageable_pages()
+		+ block_cache_used_memory() / B_PAGE_SIZE;
+	const bool wiredFull = level == B_LOW_RESOURCE_CRITICAL
+		&& pageable < vm_page_num_pages() / kPageableShare;
 	if ((available >= kKillLimit && pageStall < kPageStallLimit && !wiredFull)
 		|| system_time() < sSettledTime) {
 		return;
@@ -304,8 +315,8 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 /*level*/)
 
 	if (kill_team(victimID) == B_OK) {
 		sVictimDeadline = system_time() + kVictimDeadline;
-		atomic_set64(&sReclaimUntil, sVictimDeadline);
 		atomic_set(&sLastVictim, victimID);
+		atomic_set64(&sReclaimUntil, sVictimDeadline);
 		vm_page_hurry_team_waiters(victimID);
 		notify_killed(victimID, victimMemory, victimArgs);
 	}
@@ -319,8 +330,10 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 /*level*/)
 bigtime_t
 oom_killer_reclaim_deadline(team_id team)
 {
-	const team_id victim = atomic_get(&sLastVictim);
+	// A new deadline is set after its victim, so whoever sees the deadline
+	// also sees the victim it belongs to.
 	const bigtime_t until = atomic_get64(&sReclaimUntil);
+	const team_id victim = atomic_get(&sLastVictim);
 	if (team == victim || until <= system_time())
 		return 0;
 	return until;

@@ -4857,6 +4857,19 @@ vm_unreserve_memory_or_swap(uint64 amount)
 #endif
 
 
+/*!	Lets a request of \a team wait until the OOM killer's victim gives its
+	memory back, but not past \a limit.
+*/
+static void
+wait_for_oom_victim(team_id team, bigtime_t limit, bigtime_t& timeout)
+{
+	const bigtime_t reclaim = std::min(oom_killer_reclaim_deadline(team),
+		limit);
+	if (reclaim > timeout)
+		timeout = reclaim;
+}
+
+
 static status_t
 vm_try_reserve_internal(int64& pool, uint32 resource,
 	int64 amount, int priority, bigtime_t absoluteTimeout)
@@ -4893,13 +4906,13 @@ vm_try_reserve_internal(int64& pool, uint32 resource,
 	// A user request that may wait at all waits for the memory of a team the
 	// OOM killer is killing, however long that takes.
 	// At most ten seconds more, since a page fault waits with locks held.
-	if (priority == VM_PRIORITY_USER) {
-		const bigtime_t reclaim = std::min(
-			oom_killer_reclaim_deadline(team_get_current_team_id()),
-			system_time() + 10000000);
-		if (reclaim > absoluteTimeout)
-			absoluteTimeout = reclaim;
-	}
+	const bigtime_t reclaimLimit = system_time() + 10000000;
+	// only user requests wait for a victim; a system request can come
+	// before there is a current team
+	const team_id team = priority == VM_PRIORITY_USER
+		? team_get_current_team_id() : -1;
+	if (priority == VM_PRIORITY_USER)
+		wait_for_oom_victim(team, reclaimLimit, absoluteTimeout);
 
 	// loop until we're out of retries or the timeout occurs
 	int32 retries = 3;
@@ -4911,6 +4924,10 @@ vm_try_reserve_internal(int64& pool, uint32 resource,
 		writeLocker.Unlock();
 		low_resource(resource, requirement,
 			B_ABSOLUTE_TIMEOUT, absoluteTimeout);
+		// The request that makes the killer pick a victim only sees the
+		// deadline now.
+		if (priority == VM_PRIORITY_USER)
+			wait_for_oom_victim(team, reclaimLimit, absoluteTimeout);
 		writeLocker.Lock();
 
 		sNeededMemory -= amount;
