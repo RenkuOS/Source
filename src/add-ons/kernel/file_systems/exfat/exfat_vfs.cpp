@@ -1026,6 +1026,10 @@ device_range(int fd, bool write, off_t offset, void* buffer, size_t length)
 }
 
 
+// the most one pass of exfat_device_transfer() moves
+static const size_t kMaxTransfer = 256 * 1024;
+
+
 status_t
 exfat_device_transfer(Volume* volume, Inode* inode, off_t pos,
 	const iovec* vecs, size_t count, size_t* _numBytes, bool write)
@@ -1054,6 +1058,10 @@ exfat_device_transfer(Volume* volume, Inode* inode, off_t pos,
 		size_t avail = todo - done;
 		if ((off_t)avail > run)
 			avail = (size_t)run;
+		// one pass moves at most 256 KiB; discarding the rest of a long run
+		// in every pass made large writes quadratic
+		if (avail > kMaxTransfer)
+			avail = kMaxTransfer;
 
 		// Metadata goes through the block cache, file data does not. A
 		// cluster that held a directory and now holds file data can still
@@ -1071,8 +1079,6 @@ exfat_device_transfer(Volume* volume, Inode* inode, off_t pos,
 		uint32 skip = (uint32)((uint64)physical & (bsize - 1));
 		if (skip == 0 && avail >= bsize) {
 			size_t aligned = avail & ~((size_t)bsize - 1);
-			if (aligned > 256 * 1024)
-				aligned = 256 * 1024;
 			file_io_vec fileVec;
 			fileVec.offset = physical;
 			fileVec.length = (off_t)aligned;
