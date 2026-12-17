@@ -463,7 +463,14 @@ rtwx_rx_wifi(struct rtwx_softc* sc, const struct rtwx_rx_desc_info* desc,
 		return;
 	}
 	if (length < sizeof(struct ieee80211_frame_min) + IEEE80211_CRC_LEN) {
-		sc->sc_stats.dropped++;
+		// ACK and CTS (the AP's ACK of each of our frames): the control
+		// filter passes them (R_AX_CTRL_FLTR, as rtw89), net80211 has no
+		// use for them and mac80211 drops them too
+		if (length >= 2 && (data[0] & IEEE80211_FC0_TYPE_MASK)
+				== IEEE80211_FC0_TYPE_CTL)
+			sc->sc_stats.ctl_short++;
+		else
+			sc->sc_stats.dropped++;
 		return;
 	}
 
@@ -548,6 +555,26 @@ rtwx_rx_c2h_log(const uint8_t* text, uint32_t length)
 }
 
 
+/*!	Counts an unhandled C2H by its category, class and function. */
+static void
+rtwx_rx_c2h_count(struct rtwx_softc* sc, uint16_t type)
+{
+	struct rtwx_stats* stats = &sc->sc_stats;
+	for (uint32_t i = 0; i < stats->c2h_types; i++) {
+		if (stats->c2h_type[i] == type) {
+			stats->c2h_type_count[i]++;
+			return;
+		}
+	}
+	if (stats->c2h_types == RTWX_C2H_TYPES) {
+		stats->c2h_type_other++;
+		return;
+	}
+	stats->c2h_type[stats->c2h_types] = type;
+	stats->c2h_type_count[stats->c2h_types++] = 1;
+}
+
+
 /*!	rtw89_fw_c2h_cmd_handle() (fw.c:9119-9152) as far as this stage sends
 	H2Cs that are answered: the receive and done acknowledgements and the
 	firmware log of the MAC info class. The firmware gets no
@@ -608,6 +635,7 @@ rtwx_rx_c2h(struct rtwx_softc* sc, const uint8_t* data, uint32_t length)
 	}
 
 	sc->sc_stats.c2h_unhandled++;
+	rtwx_rx_c2h_count(sc, (uint16_t)(category << 14 | class_ << 8 | function));
 	if (sc->sc_stats.c2h_unhandled <= RTWX_C2H_UNHANDLED_LOGGED) {
 		RTWX_NOTE("C2H cat %u class %u func %u len %u not handled", category,
 			class_, function, c2hLength);

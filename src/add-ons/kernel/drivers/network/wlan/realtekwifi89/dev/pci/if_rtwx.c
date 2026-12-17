@@ -1440,16 +1440,43 @@ rtwx_log_stats(struct rtwx_softc* sc, const char* prefix, bool always)
 		return;
 
 	RTWX_NOTE("%s%" B_PRIu32 " interrupts, RXQ %" B_PRIu32 " RPQ %" B_PRIu32
-		" buffers, %" B_PRIu32 " frames (%" B_PRIu32 " beacons), %" B_PRIu32
-		" PPDU status (%" B_PRIu32 " paired, %" B_PRIu32 " without signal), "
-		"errors CRC %" B_PRIu32 " ICV %" B_PRIu32 " dropped %" B_PRIu32
-		" joined %" B_PRIu32 ", C2H %" B_PRIu32 " (%" B_PRIu32 " unhandled), "
-		"RDU %" B_PRIu32 ", halt C2H %" B_PRIu32 ", TX dropped %" B_PRIu32,
-		prefix, stats->interrupts, stats->rxq_buffers, stats->rpq_buffers,
-		stats->frames, stats->beacons, stats->ppdu_status,
-		stats->ppdu_matched, stats->no_signal, stats->crc_errors,
-		stats->icv_errors, stats->dropped, stats->split, stats->c2h,
-		stats->c2h_unhandled, stats->rdu, stats->halt_c2h, stats->tx_dropped);
+		" buffers, %" B_PRIu32 " frames to net80211 (%" B_PRIu32 " beacons, %"
+		B_PRIu32 " without signal), %" B_PRIu32 " PPDU status, %" B_PRIu32
+		" ACK/CTS not passed on, errors CRC %" B_PRIu32 " ICV %" B_PRIu32
+		", lost %" B_PRIu32 ", joined %" B_PRIu32 ", RDU %" B_PRIu32
+		", halt C2H %" B_PRIu32 ", TX dropped %" B_PRIu32, prefix,
+		stats->interrupts, stats->rxq_buffers, stats->rpq_buffers,
+		stats->frames, stats->beacons, stats->no_signal, stats->ppdu_status,
+		stats->ctl_short, stats->crc_errors, stats->icv_errors, stats->dropped,
+		stats->split, stats->rdu, stats->halt_c2h, stats->tx_dropped);
+
+	// the unhandled C2H types, the most frequent first
+	char c2h[160];
+	int c2hLength = 0;
+	bool shown[RTWX_C2H_TYPES] = { false };
+	c2h[0] = '\0';
+	for (int n = 0; n < 4; n++) {
+		int best = -1;
+		for (uint32_t i = 0; i < stats->c2h_types; i++) {
+			if (!shown[i] && (best < 0
+					|| stats->c2h_type_count[i] > stats->c2h_type_count[best]))
+				best = i;
+		}
+		if (best < 0)
+			break;
+		shown[best] = true;
+		uint16_t type = stats->c2h_type[best];
+		c2hLength += snprintf(c2h + c2hLength, sizeof(c2h) - c2hLength,
+			"%scat %u class %u func %u: %" B_PRIu32, n == 0 ? "" : ", ",
+			type >> 14, (type >> 8) & 0x3f, type & 0xff,
+			stats->c2h_type_count[best]);
+		if (c2hLength >= (int)sizeof(c2h))
+			break;
+	}
+	RTWX_NOTE("%sC2H: %" B_PRIu32 ", %" B_PRIu32 " unhandled%s%s%s", prefix,
+		stats->c2h, stats->c2h_unhandled, c2h[0] != '\0' ? " (" : "", c2h,
+		c2h[0] != '\0' ? (stats->c2h_types > 4 || stats->c2h_type_other != 0
+			? ", others)" : ")") : "");
 
 	RTWX_NOTE("%srx: data to us per TID %" B_PRIu32 " %" B_PRIu32 " %" B_PRIu32
 		" %" B_PRIu32 " %" B_PRIu32 " %" B_PRIu32 " %" B_PRIu32 " %" B_PRIu32
@@ -1462,12 +1489,13 @@ rtwx_log_stats(struct rtwx_softc* sc, const char* prefix, bool always)
 
 	struct ieee80211com* ic = &sc->sc_ic;
 	const struct ieee80211_stats* is = &ic->ic_stats;
-	RTWX_NOTE("%snet80211: dup %u, BA below window %u above %u slide %u "
-		"jump %u no buffer %u lost %u gap timeouts %u, CCMP replays %u "
-		"errors %u, decrypt failed %u, input errors %" B_PRIu64, prefix,
+	RTWX_NOTE("%snet80211: duplicates %u, reorder: %u below the window (late "
+		"or duplicate), %u duplicates inside, above %u, slide %u, jump %u, "
+		"lost %u, gap timeouts %u; CCMP replays %u errors %u, decrypt failed "
+		"%u, input errors %" B_PRIu64, prefix,
 		is->is_rx_dup, is->is_ht_rx_frame_below_ba_winstart,
-		is->is_ht_rx_frame_above_ba_winend, is->is_ht_rx_ba_window_slide,
-		is->is_ht_rx_ba_window_jump, is->is_ht_rx_ba_no_buf,
+		is->is_ht_rx_ba_no_buf, is->is_ht_rx_frame_above_ba_winend,
+		is->is_ht_rx_ba_window_slide, is->is_ht_rx_ba_window_jump,
 		is->is_ht_rx_ba_frame_lost, is->is_ht_rx_ba_window_gap_timeout,
 		is->is_ccmp_replays, is->is_ccmp_dec_errs, is->is_rx_wepfail,
 		(uint64)if_get_counter_default(&ic->ic_if, IFCOUNTER_IERRORS));
@@ -1544,9 +1572,10 @@ rtwx_check_rx_stall(struct rtwx_softc* sc)
 		return;
 
 	sc->sc_stall_reported = true;
-	RTWX_NOTE("stall: TID 0 frames to us fell from %" B_PRIu32 " to %"
-		B_PRIu32 " in %u s while %" B_PRIu32 " beacons arrived", before,
-		recent, RTWX_STALL_TICKS * RTWX_TRACK_PERIOD_MS / 1000, beacons);
+	RTWX_NOTE("rx flow: TID 0 data to us fell from %" B_PRIu32 " to %"
+		B_PRIu32 " frames per %u s with the link up (%" B_PRIu32 " beacons): "
+		"a transfer ended or stalled; snapshot follows", before, recent,
+		RTWX_STALL_TICKS * RTWX_TRACK_PERIOD_MS / 1000, beacons);
 	rtwx_log_snapshot(sc);
 }
 

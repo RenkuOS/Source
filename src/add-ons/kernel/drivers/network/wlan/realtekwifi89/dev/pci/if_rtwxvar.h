@@ -170,6 +170,8 @@ struct rtwx_rx_pending {
 #define RTWX_RESTART_MIN_INTERVAL	30000000	// us between two restarts
 
 /*!	Counters since attach; the stop line and the scan summaries log them. */
+#define RTWX_C2H_TYPES				8
+
 struct rtwx_stats {
 	uint32_t			interrupts;
 	uint32_t			rxq_buffers;
@@ -182,7 +184,8 @@ struct rtwx_stats {
 	uint32_t			no_signal;		// frames without a matching status
 	uint32_t			crc_errors;
 	uint32_t			icv_errors;
-	uint32_t			dropped;		// bad descriptors, no mbuf
+	uint32_t			dropped;		// frames lost: bad descriptors, no mbuf
+	uint32_t			ctl_short;		// ACK/CTS: too short for net80211
 	uint32_t			split;			// frames joined from several buffers
 	uint32_t			c2h;
 	uint32_t			c2h_unhandled;
@@ -199,6 +202,12 @@ struct rtwx_stats {
 	uint32_t			rx_not_to_us;	// unicast data for another address
 	uint32_t			rx_nombuf;		// frames without an mbuf (in dropped)
 	uint32_t			rxq_poll_cap;	// interrupts that left RXQ buffers
+	// unhandled C2Hs by type (category << 14 | class << 8 | function), the
+	// first RTWX_C2H_TYPES types seen; the rest in c2h_type_other
+	uint16_t			c2h_type[RTWX_C2H_TYPES];
+	uint32_t			c2h_type_count[RTWX_C2H_TYPES];
+	uint32_t			c2h_types;
+	uint32_t			c2h_type_other;
 };
 
 
