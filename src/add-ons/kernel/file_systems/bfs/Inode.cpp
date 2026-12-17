@@ -1221,6 +1221,8 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 		if (status == B_OK) {
 			// it does - remove its file
 			writeLocker.Unlock();
+			WriteLockInTransaction(transaction);
+				// _RemoveAttribute() may change our attributes run
 			status = _RemoveAttribute(transaction, name, false, NULL);
 		} else {
 			// The attribute type might have been changed - we need to
