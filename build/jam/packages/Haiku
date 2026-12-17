@@ -197,6 +197,9 @@ AddNewDriversToPackage audio hmulti :
 AddNewDriversToPackage hyperv :
 	hyperv_ic@x86,x86_64,arm64
 	;
+AddNewDriversToPackage video :
+	facetimehd@x86,x86_64
+	;
 
 # legacy drivers
 AddDriversToPackage :

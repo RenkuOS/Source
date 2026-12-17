@@ -1,0 +1,15 @@
+SubDir HAIKU_TOP src add-ons media media-add-ons facetimehd ;
+
+UsePrivateHeaders drivers ;
+
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup ] {
+	on $(architectureObject) {
+		Addon [ MultiArchDefaultGristFiles facetimehd.media_addon ] :
+			ColorConvert.cpp
+			FaceTimeHDAddOn.cpp
+			FaceTimeHDProducer.cpp
+			: be media [ TargetLibsupc++ ]
+		;
+	}
+}
