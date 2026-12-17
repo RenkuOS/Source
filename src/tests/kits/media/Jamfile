@@ -6,6 +6,10 @@ SimpleTest VideoDecoder :
 	VideoDecoder.cpp
 	: media be ;
 
+SimpleTest ExitWithTimeSourceTest :
+	ExitWithTimeSourceTest.cpp
+	: media be ;
+
 UnitTestLib libmediatest.so :
 	MediaKitTestAddon.cpp
 
