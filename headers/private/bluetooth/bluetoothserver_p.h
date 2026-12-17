@@ -39,9 +39,25 @@
 
 #define BT_REQ_CONN_STATE               'rdCS'
 #define BT_MSG_GET_CONNECTED_DEVICES    'gtCD'
+	// what the server knows of one device ("address"): name, class, state,
+	// encryption, pairing, service classes, battery
+#define BT_MSG_GET_DEVICE_INFO          'gtDI'
+	// to the Bluetooth preferences: show the device of "address", or do
+	// "action" with it ("audio output")
+#define BT_MSG_SHOW_DEVICE              'shDv'
 	// replies with "name" (string), "class_of_device" (3 bytes), "address"
 	// (string) and "battery" (int32 percent, -1 unknown) for every connected
 	// device
+
+// A bond was made, changed or removed: sent with SendNotices() to whoever
+// watches the server for it (BHandler::StartWatching()), with "adapter" and
+// "address" (B_RAW_TYPE, bdaddr_t) and "change" (int32: 0 made, 1 changed,
+// 2 removed, 3 the bonds of "adapter" were read, no "address")
+#define BT_NOTICE_BONDS_CHANGED         'btBC'
+	// the bonded devices of every controller, without their keys: a
+	// "device" message for each, with "address" (B_RAW_TYPE, bdaddr_t),
+	// "name", "class" (3 bytes) and "service class" (uint16, each)
+#define BT_MSG_GET_BONDED_DEVICES       'btgB'
 
 
 #endif

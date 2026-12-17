@@ -17,7 +17,12 @@
 #include <bluetooth/HCI/btHCI_transport.h>
 #include <bluetooth/HCI/btHCI_command.h>
 
+#include "BondStore.h"
+#include "DeviceCache.h"
 #include "DeviceManager.h"
+#include "KeyVault.h"
+
+class SDPClient;
 #include "HCIDelegate.h"
 #include "LocalDeviceImpl.h"
 #include "SDPServer.h"
@@ -49,7 +54,7 @@ typedef PortListener<struct hci_event_header,
 	24					// Some devices have sent chunks of 24 events(inquiry result)
 	> BluetoothPortListener;
 
-class BluetoothServer : public BApplication
+class BluetoothServer : public BApplication, public BondStore::Listener
 {
 public:
 
@@ -63,6 +68,11 @@ public:
 	virtual void AppActivated(bool act);
 	virtual void MessageReceived(BMessage *message);
 
+	// scripting, for hey and the like (Scripting.cpp)
+	virtual BHandler* ResolveSpecifier(BMessage* message, int32 index,
+		BMessage* specifier, int32 what, const char* property);
+	virtual status_t GetSupportedSuites(BMessage* data);
+
 	static int32 SDPServerThread(void* data);
 	
 	/* Messages reply */
@@ -74,10 +84,25 @@ public:
 
 	void		NotifyWatchers(BMessage* notice);
 	void		StartServices(ServerRemoteDevice* rd);
+	// only reads them, for a device that connected to us
+	void		ReadServices(ServerRemoteDevice* rd);
 	void		DiscoverServices(ServerRemoteDevice* rd);
 	void		NotifyServices(ServerRemoteDevice* rd);
 
     LocalDeviceImpl*    LocateLocalDeviceImpl(hci_id hid);
+
+	// The bonds and the known devices of a controller address, for as long
+	// as the server runs: a controller that comes back on the bus takes
+	// the same ones again, so that two never write the same files.
+	BondStore*			BondStoreFor(const bdaddr_t& adapter);
+	DeviceCache*		DeviceCacheFor(const bdaddr_t& adapter);
+
+	// BondStore::Listener: told to the watchers from the looper
+	virtual	void		BondChanged(const bdaddr_t& adapter,
+							const bdaddr_t& remote, int32 change);
+
+	bool				LinkSecurity(const bdaddr_t& address, bool& bonded,
+							bool& encrypted, bool authenticate);
 
 	/*!	The local devices and their remote devices are used by the looper
 		and by the thread that receives the events of the controllers:
@@ -88,18 +113,30 @@ public:
 private:
 
 	static status_t		_ServicesThread(void* data);
+	static status_t		_ReadServicesThread(void* data);
 
 	void				_AddLocalDevice(const char* path);
 	void				_RemoveLocalDevice(LocalDeviceImpl* device);
 	LocalDeviceImpl*	_LocalDeviceByPath(const char* path);
 	void				_RescanDevices();
+	void				_KeepServiceClasses(ServerRemoteDevice* rd,
+							SDPClient& client);
 
 	LocalDeviceImpl*	LocateDelegateFromMessage(BMessage* message);
+
+	bool				_HandleScripting(BMessage* message);
+	ServerRemoteDevice*	_FindDevice(LocalDeviceImpl* local,
+							BMessage* specifier, int32 what);
 
 	void 				ShowWindow(BWindow* pWindow);
 
 	void				_InstallDeskbarIcon();
 	void				_RemoveDeskbarIcon();
+
+	status_t			_StateDirectory(BPath& path);
+	void				_ImportPairedDevicesFile(BondStore* bonds,
+							DeviceCache* devices);
+	void				_RetirePairedDevicesFile();
 
 	BLocker				fDevicesLock;
 	LocalDevicesList   	fLocalDevicesList;
@@ -115,6 +152,11 @@ private:
 	
 	SDPServer*              fSDPServer;
 	SDPClient*				fSDPClient;
+
+	BLocker					fStoresLock;
+	KeyVault*				fKeyVault;
+	BObjectList<BondStore, true> fBondStores;
+	BObjectList<DeviceCache, true> fDeviceCaches;
 };
 
 #endif

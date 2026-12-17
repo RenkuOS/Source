@@ -74,6 +74,18 @@ private:
 	static	void		_SendTimer(net_timer* timer, void* _endpoint);
 	static	void		_ConfigTimer(net_timer* timer, void* _endpoint);
 			void		_SendQueued();
+			bool		_DeviceHasRoom(size_t size);
+			void		_GiveUpConfiguration(const char* reason);
+
+			enum link_security {
+				LINK_SECURE,
+				LINK_SECURING,
+				LINK_NOT_SECURE,
+			};
+			void		_StartSecurity();
+			link_security _LinkSecurity();
+			bool		_SecurityWait();
+							// true: the channel was refused
 
 			void		_SendChannelConfig();
 			status_t	_MarkEstablished();
@@ -92,6 +104,8 @@ private:
 		LISTEN,
 
 		WAIT_FOR_CONNECTION_RSP,
+		WAIT_FOR_SECURITY,
+			// a channel opened by the device, until its link is encrypted
 		CONFIGURATION,
 		OPEN,
 		WAIT_FOR_DISCONNECTION_RSP,
@@ -101,6 +115,8 @@ private:
 	HciConnection*	fConnection;
 
 	ConditionVariable fCommandWait;
+	ConditionVariable fSendWait;
+		// a writer waits for room in the send queue
 
 	uint16			fChannelID, fDestinationChannelID;
 
@@ -110,6 +126,13 @@ private:
 		// sends our configuration request late, and again when unanswered
 	uint8			fConfigIdent;
 	uint8			fConfigRetries;
+	bool			fConfigPending;
+	bigtime_t		fSecurityDeadline;
+	bigtime_t		fSecurityAskAt;
+		// when to ask for the security, if nobody did by then
+	uint8			fPendingIdent;
+		// of the connection request answered "pending"
+		// the other side answered "pending": the ERTX timer runs
 
 	struct ConfigState {
 		enum : uint8 {
@@ -128,6 +151,9 @@ private:
 		uint16		link_timeout;
 	} fChannelConfig;
 };
+
+
+bool psm_needs_security(uint16 psm);
 
 
 #endif	// L2CAP_ENDPOINT_H
