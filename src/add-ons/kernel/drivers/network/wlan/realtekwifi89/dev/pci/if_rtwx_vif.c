@@ -60,6 +60,19 @@
 #define H2C_CL_OUTSRC_RA				0x1
 #define H2C_FUNC_OUTSRC_RA_MACIDCFG		0x0
 #define H2C_FUNC_USR_EDCA				0xF
+#define H2C_CL_BA_CAM					0xc
+#define H2C_FUNC_MAC_BA_CAM				0x0
+
+/* struct rtw89_h2c_ba_cam (fw.h:1920-1935); the 8852B has BA CAM v0 with
+   two static entries (rtw8852b.c:1017-1019) */
+#define RTWX_BA_CAM_H2C_LEN				8
+#define RTW89_H2C_BA_CAM_W0_VALID		BIT(0)
+#define RTW89_H2C_BA_CAM_W0_INIT_REQ	BIT(1)
+#define RTW89_H2C_BA_CAM_W0_ENTRY_IDX	GENMASK(3, 2)
+#define RTW89_H2C_BA_CAM_W0_TID			GENMASK(7, 4)
+#define RTW89_H2C_BA_CAM_W0_MACID		GENMASK(15, 8)
+#define RTW89_H2C_BA_CAM_W0_BMAP_SIZE	GENMASK(19, 16)
+#define RTW89_H2C_BA_CAM_W0_SSN			GENMASK(31, 20)
 #define H2C_CL_MAC_FW_OFLD				0x9
 #define H2C_CL_MAC_FR_EXCHG				0x5
 #define H2C_FUNC_MAC_CCTLINFO_UD		0x2
@@ -750,4 +763,94 @@ rtwx_vif_disconnect(struct rtwx_softc* sc)
 	if (status == B_OK)
 		status = rtwx_fw_h2c_cam(sc);
 	return sc->sc_gone ? B_DEV_NOT_READY : status;
+}
+
+
+//	#pragma mark - block ack (fw.c:2606-2684, core.c:5588-5657)
+
+
+/*!	rtw89_core_acquire_sta_ba_entry() (core.c:5588-5632): a free static BA
+	CAM entry for \a tid, or, with both taken, the entry of a TID other
+	than 0 and 5 for TID 0 or 5. Returns the entry, or -1: the hardware
+	then keeps the agreement in a dynamic entry of its own.
+*/
+static int
+rtwx_ba_acquire(struct rtwx_softc* sc, uint8_t tid)
+{
+	for (int i = 0; i < RTWX_BA_CAM_NUM; i++) {
+		if (!sc->sc_ba_cam[i].valid) {
+			sc->sc_ba_cam[i].valid = true;
+			sc->sc_ba_cam[i].tid = tid;
+			return i;
+		}
+	}
+	if (tid != 0 && tid != 5)
+		return -1;
+	for (int i = 0; i < RTWX_BA_CAM_NUM; i++) {
+		if (sc->sc_ba_cam[i].tid != 0 && sc->sc_ba_cam[i].tid != 5) {
+			sc->sc_ba_cam[i].tid = tid;
+			return i;
+		}
+	}
+	return -1;
+}
+
+
+/* rtw89_core_release_sta_ba_entry() (core.c:5634-5657) */
+static int
+rtwx_ba_release(struct rtwx_softc* sc, uint8_t tid)
+{
+	for (int i = 0; i < RTWX_BA_CAM_NUM; i++) {
+		if (sc->sc_ba_cam[i].valid && sc->sc_ba_cam[i].tid == tid) {
+			sc->sc_ba_cam[i].valid = false;
+			return i;
+		}
+	}
+	return -1;
+}
+
+
+/*!	rtw89_fw_h2c_ba_cam() (fw.c:2606-2684), BA CAM v0, for the AP's RX
+	Block Ack agreement on \a tid starting at \a ssn with a window of
+	\a bufferSize: a static entry if one is free (else the hardware uses
+	a dynamic one, "it still works", and nothing is sent). With \a valid
+	false, the entry of \a tid is freed. Returns the entry, or -1 if no
+	static entry is involved; a failed H2C is logged.
+*/
+int
+rtwx_ba_cam(struct rtwx_softc* sc, bool valid, uint8_t tid, uint16_t ssn,
+	uint16_t bufferSize)
+{
+	int entry = valid ? rtwx_ba_acquire(sc, tid) : rtwx_ba_release(sc, tid);
+	if (entry < 0)
+		return -1;
+
+	uint32_t w[RTWX_BA_CAM_H2C_LEN / 4];
+	w[0] = FIELD_PREP(RTW89_H2C_BA_CAM_W0_MACID, sc->sc_vif.mac_id)
+		| FIELD_PREP(RTW89_H2C_BA_CAM_W0_ENTRY_IDX, entry);
+	if (valid) {
+		w[0] |= RTW89_H2C_BA_CAM_W0_VALID
+			| FIELD_PREP(RTW89_H2C_BA_CAM_W0_TID, tid)
+			| FIELD_PREP(RTW89_H2C_BA_CAM_W0_BMAP_SIZE, bufferSize > 64 ? 4 : 0)
+			| RTW89_H2C_BA_CAM_W0_INIT_REQ
+			| FIELD_PREP(RTW89_H2C_BA_CAM_W0_SSN, ssn);
+	}
+	w[0] = htole32(w[0]);
+	w[1] = 0;
+
+	status_t status = rtwx_vif_h2c_mac(sc, H2C_CL_BA_CAM, H2C_FUNC_MAC_BA_CAM,
+		false, true, w, sizeof(w));
+	if (status != B_OK)
+		RTWX_NOTE("ba: BA CAM H2C for TID %u: %s", tid, strerror(status));
+	return entry;
+}
+
+
+/*!	Forgets the static BA CAM entries; the firmware and hardware forget
+	theirs when the chip is powered off or the station leaves.
+*/
+void
+rtwx_ba_reset(struct rtwx_softc* sc)
+{
+	memset(sc->sc_ba_cam, 0, sizeof(sc->sc_ba_cam));
 }

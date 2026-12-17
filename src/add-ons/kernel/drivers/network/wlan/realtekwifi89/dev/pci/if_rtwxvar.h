@@ -105,6 +105,8 @@ struct rtwx_tx_ring {
 	uint32_t			retry_limit;
 	uint32_t			lifetime;
 	uint32_t			dropped;	// MAC ID drop and others
+	uint32_t			watch_released;	// released at the last health check
+	uint32_t			watch_ticks;	// checks with frames held, no release
 };
 
 struct rtwx_dma_mem {
@@ -132,6 +134,16 @@ struct rtwx_rx_pending {
 #define RTWX_RSSI_UNKNOWN			(-100)	// dBm, a frame without a signal
 #define RTWX_EAPOL_LOGGED			8		// EAPOL frames logged per association
 
+/* the largest frame joined from several RX buffers: a 14-bit packet size */
+#define RTWX_RX_JOIN_MAX			16383
+
+#define RTWX_BA_CAM_NUM				2		// static BA CAM entries, rtw8852b.c:1017
+
+#define RTWX_TRACK_PERIOD_MS		2000	// RTW89_TRACK_WORK_PERIOD, core.h
+#define RTWX_TX_STUCK_TICKS			3		// health checks without a release
+#define RTWX_STATS_TICKS			150		// counters logged every 5 minutes
+#define RTWX_RESTART_MIN_INTERVAL	30000000	// us between two restarts
+
 /*!	Counters since attach; the stop line and the scan summaries log them. */
 struct rtwx_stats {
 	uint32_t			interrupts;
@@ -146,7 +158,7 @@ struct rtwx_stats {
 	uint32_t			crc_errors;
 	uint32_t			icv_errors;
 	uint32_t			dropped;		// bad descriptors, no mbuf
-	uint32_t			split;			// frames over several buffers
+	uint32_t			split;			// frames joined from several buffers
 	uint32_t			c2h;
 	uint32_t			c2h_unhandled;
 	uint32_t			rdu;			// RX descriptors unavailable
@@ -176,6 +188,10 @@ struct rtwx_softc {
 	struct rtwx_dma_mem	sc_txbuf;		// TX slots
 	struct rtwx_tx_ring	sc_txq[RTWX_TX_RING_NUM];
 	struct rtwx_vif		sc_vif;
+	struct {
+		bool			valid;
+		uint8_t			tid;
+	}					sc_ba_cam[RTWX_BA_CAM_NUM];
 	uint8_t				sc_tx_basic_index;	// lowest basic rate of the BSS
 	uint8_t				sc_tx_supp_index;	// lowest rate the AP supports
 	bool				sc_ra_stbc;
@@ -231,6 +247,10 @@ struct rtwx_softc {
 	struct rtwx_rx_pending	sc_pending[RTWX_RX_PENDING_MAX];
 	uint32_t			sc_pending_count;
 	struct rtwx_stats	sc_stats;
+	uint8_t*			sc_rx_join;		// RTWX_RX_JOIN_MAX bytes, from attach
+	uint32_t			sc_rx_join_len;
+	bool				sc_rx_joining;
+	struct rtwx_rx_desc_info	sc_rx_join_desc;
 	int					(*sc_newstate)(struct ieee80211com*,
 							enum ieee80211_state, int);
 	struct task			sc_newstate_task;
@@ -248,6 +268,15 @@ struct rtwx_softc {
 	// stage 4c, WPA2
 	bool				sc_port_valid;	// logged once per association
 	uint32_t			sc_eapol_logged;
+
+	// stage 5a, health and recovery
+	struct timeout		sc_track_to;	// every RTWX_TRACK_PERIOD_MS
+	struct task			sc_track_task;
+	uint32_t			sc_track_ticks;
+	bigtime_t			sc_last_beacon;	// from the BSS, while associated
+	struct task			sc_restart_task;
+	const char*			sc_restart_reason;
+	bigtime_t			sc_last_restart;
 	bigtime_t			sc_scan_start;
 	uint32_t			sc_scan_passes;
 	uint32_t			sc_scan_hops;	// channels visited in this pass
@@ -440,16 +469,22 @@ status_t	rtwx_vif_assoc(struct rtwx_softc* sc, uint16_t aid,
 				uint16_t beaconInterval, uint8_t dtim);
 status_t	rtwx_vif_disconnect(struct rtwx_softc* sc);
 
+int			rtwx_ba_cam(struct rtwx_softc* sc, bool valid, uint8_t tid,
+				uint16_t ssn, uint16_t bufferSize);
+void		rtwx_ba_reset(struct rtwx_softc* sc);
+
 /* if_rtwx_tx.c */
 void		rtwx_tx_reset(struct rtwx_softc* sc);
 bool		rtwx_tx_ring_available(struct rtwx_softc* sc, int ring);
 void		rtwx_tx_release(struct rtwx_softc* sc, uint32_t rpp);
 int			rtwx_tx_frame(struct rtwx_softc* sc, struct mbuf* m, bool eapol);
 void		rtwx_tx_stop(struct rtwx_softc* sc);
+int			rtwx_tx_check_stuck(struct rtwx_softc* sc);
 
 /* if_rtwx.c */
 int			rtwx_intr_check(device_t dev);
 void		rtwx_tx_resume(struct rtwx_softc* sc);
+void		rtwx_restart_request(struct rtwx_softc* sc, const char* reason);
 void		rtwx_rx_deliver(struct rtwx_softc* sc, struct mbuf* m, int rssi,
 				uint8_t channel);
 

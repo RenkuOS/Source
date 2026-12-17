@@ -271,6 +271,8 @@ rtwx_tx_reset(struct rtwx_softc* sc)
 		struct rtwx_tx_ring* ring = &sc->sc_txq[r];
 		ring->wp = ring->rp = 0;
 		ring->free_count = RTWX_TX_SLOTS;
+		ring->watch_released = ring->released;
+		ring->watch_ticks = 0;
 		for (int i = 0; i < RTWX_TX_SLOTS; i++) {
 			ring->free[i] = RTWX_TX_SLOTS - 1 - i;
 			ring->slot_state[i] = 0;
@@ -528,4 +530,33 @@ rtwx_tx_stop(struct rtwx_softc* sc)
 			ring->dropped, (uint32_t)(RTWX_TX_SLOTS - ring->free_count));
 	}
 	rtwx_tx_reset(sc);
+}
+
+
+/*!	The TX part of the health check (not in rtw89, which relies on its
+	SER and the mac80211 queue timeouts): a ring holding frames whose
+	release reports have not advanced for RTWX_TX_STUCK_TICKS checks is
+	stuck. Returns that ring, or -1.
+*/
+int
+rtwx_tx_check_stuck(struct rtwx_softc* sc)
+{
+	for (int r = 0; r < RTWX_TX_RING_NUM; r++) {
+		struct rtwx_tx_ring* ring = &sc->sc_txq[r];
+		rtwx_tx_reclaim(sc, r);
+		if (ring->free_count == RTWX_TX_SLOTS
+			|| ring->released != ring->watch_released) {
+			ring->watch_released = ring->released;
+			ring->watch_ticks = 0;
+			continue;
+		}
+		if (++ring->watch_ticks >= RTWX_TX_STUCK_TICKS) {
+			RTWX_NOTE("tx %s: stuck, %" B_PRIu32 " frames in flight without "
+				"a release report for %u s", kTxRingNames[r],
+				(uint32_t)(RTWX_TX_SLOTS - ring->free_count),
+				RTWX_TX_STUCK_TICKS * RTWX_TRACK_PERIOD_MS / 1000);
+			return r;
+		}
+	}
+	return -1;
 }

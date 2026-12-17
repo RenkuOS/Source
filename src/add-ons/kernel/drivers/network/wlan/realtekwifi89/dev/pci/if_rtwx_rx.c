@@ -136,24 +136,6 @@ static const uint8_t kPhyStatusIeLength[32] = {
 };
 
 
-/*!	The fields of struct rtw89_rx_desc_info (core.h) the AX path uses. */
-struct rtwx_rx_desc_info {
-	uint16_t	pkt_size;
-	uint8_t		pkt_type;
-	uint8_t		drv_info_size;
-	bool		long_rxdesc;
-	bool		mac_info_valid;
-	uint8_t		bw;
-	uint16_t	data_rate;
-	uint8_t		gi_ltf;
-	uint8_t		ppdu_cnt;
-	bool		icv_err;
-	bool		crc32_err;
-	bool		addr1_match;
-	uint8_t		frame_type;
-	uint32_t	offset;			// of the payload, from the buffer start
-};
-
 /*!	The fields of struct rtw89_rx_phy_ppdu (core.h) used for the signal. */
 struct rtwx_rx_phy_ppdu {
 	const uint8_t*	buf;
@@ -180,7 +162,7 @@ rtwx_le32(const uint8_t* p)
 /*!	rtw89_core_query_rxdesc() (core.c:4095-4149) on the descriptor behind
 	the rxbd_info of a buffer of which \a length bytes were written. Like
 	rtw89 for AX, the shift field is not used. Returns false if the
-	descriptor or the payload it describes does not fit.
+	descriptor does not fit; the payload may continue in later buffers.
 */
 static bool
 rtwx_rx_query_desc(const uint8_t* buffer, uint32_t length,
@@ -219,7 +201,7 @@ rtwx_rx_query_desc(const uint8_t* buffer, uint32_t length,
 	// desc_info->offset + desc_info->rxd_len, as rtw89_pci_rxbd_deliver_skbs()
 	// takes it (pci.c:383)
 	desc->offset = descOffset + desc->drv_info_size * 8 + rxdLength;
-	return desc->offset <= length && desc->pkt_size <= length - desc->offset;
+	return desc->offset <= length;
 }
 
 
@@ -428,7 +410,9 @@ rtwx_rx_ppdu_status(struct rtwx_softc* sc, const struct rtwx_rx_desc_info* desc,
 }
 
 
-/*!	Delivers or frees the frames still waiting for a PPDU status. */
+/*!	Delivers or frees the frames still waiting for a PPDU status; freeing
+	also drops a frame being joined from several buffers.
+*/
 void
 rtwx_rx_flush_pending(struct rtwx_softc* sc, bool deliver)
 {
@@ -443,6 +427,7 @@ rtwx_rx_flush_pending(struct rtwx_softc* sc, bool deliver)
 	}
 	sc->sc_pending_count = 0;
 	sc->sc_curr_ppdu_cnt = 0xff;
+	sc->sc_rx_joining = false;
 }
 
 
@@ -608,49 +593,113 @@ rtwx_rx_c2h(struct rtwx_softc* sc, const uint8_t* data, uint32_t length)
 //	#pragma mark - buffers (pci.c:183-198, 321-411, 572-695)
 
 
+static void
+rtwx_rx_dispatch(struct rtwx_softc* sc, const struct rtwx_rx_desc_info* desc,
+	const uint8_t* data, uint32_t length)
+{
+	switch (desc->pkt_type) {
+		case RTW89_CORE_RX_TYPE_WIFI:
+			rtwx_rx_wifi(sc, desc, data, length);
+			break;
+		case RTW89_CORE_RX_TYPE_PPDU_STAT:
+			rtwx_rx_ppdu_status(sc, desc, data, length);
+			break;
+		case RTW89_CORE_RX_TYPE_C2H:
+			rtwx_rx_c2h(sc, data, length);
+			break;
+		default:
+			RTWX_DPRINTF(3, "rx: unhandled pkt_type=%u", desc->pkt_type);
+			break;
+	}
+}
+
+
+/*!	Drops a frame being joined, as rtw89's err_free_resource path does. */
+static void
+rtwx_rx_join_drop(struct rtwx_softc* sc)
+{
+	if (!sc->sc_rx_joining)
+		return;
+	sc->sc_rx_joining = false;
+	sc->sc_stats.dropped++;
+}
+
+
 /*!	One RXQ buffer, as rtw89_pci_rxbd_deliver_skbs() (pci.c:321-411) and
-	rtw89_core_rx() take it, for a frame in one buffer. rtw89 also joins
-	frames over several buffers; those are only expected for A-MSDUs
-	larger than a buffer, which nothing negotiates yet, so they are
-	counted and dropped.
+	rtw89_core_rx() take it. A frame in one buffer (FS and LS) is handed
+	on in place. A frame over several buffers is joined: the first (FS)
+	carries the descriptor, the following ones only data behind the
+	rxbd_info, the last has LS; the parts are copied into sc_rx_join, at
+	most the descriptor's packet size (rtw89_skb_put_rx_data(), pci.c:
+	277-304, drops a frame that would overflow), and the frame is handed
+	on with the last part. A first part while a frame is being joined, or
+	a following part without one, drops it, as rtw89 does.
 */
 void
 rtwx_rx_buffer(struct rtwx_softc* sc, const uint8_t* buffer)
 {
 	uint32_t info = rtwx_le32(buffer);
 	uint32_t length = FIELD_GET(RTW89_PCI_RXBD_WRITE_SIZE, info);
+	bool first = (info & RTW89_PCI_RXBD_FS) != 0;
+	bool last = (info & RTW89_PCI_RXBD_LS) != 0;
 
-	if ((info & RTW89_PCI_RXBD_FS) == 0 || (info & RTW89_PCI_RXBD_LS) == 0) {
-		sc->sc_stats.split++;
-		RTWX_DPRINTF(3, "rx: buffer with fs/ls %u/%u, len %u dropped",
-			(info & RTW89_PCI_RXBD_FS) != 0, (info & RTW89_PCI_RXBD_LS) != 0,
-			length);
-		return;
-	}
-
-	struct rtwx_rx_desc_info desc;
-	if (length > RTW89_PCI_RX_BUF_SIZE
-		|| !rtwx_rx_query_desc(buffer, length, &desc)) {
+	if (length > RTW89_PCI_RX_BUF_SIZE || length < RTW89_PCI_RXBD_INFO_SIZE) {
+		rtwx_rx_join_drop(sc);
 		sc->sc_stats.dropped++;
-		RTWX_DPRINTF(3, "rx: bad descriptor, info 0x%08x, dropped", info);
 		return;
 	}
 
-	const uint8_t* data = buffer + desc.offset;
-	switch (desc.pkt_type) {
-		case RTW89_CORE_RX_TYPE_WIFI:
-			rtwx_rx_wifi(sc, &desc, data, desc.pkt_size);
-			break;
-		case RTW89_CORE_RX_TYPE_PPDU_STAT:
-			rtwx_rx_ppdu_status(sc, &desc, data, desc.pkt_size);
-			break;
-		case RTW89_CORE_RX_TYPE_C2H:
-			rtwx_rx_c2h(sc, data, desc.pkt_size);
-			break;
-		default:
-			RTWX_DPRINTF(3, "rx: unhandled pkt_type=%u", desc.pkt_type);
-			break;
+	if (first) {
+		struct rtwx_rx_desc_info desc;
+		if (sc->sc_rx_joining || !rtwx_rx_query_desc(buffer, length, &desc)) {
+			rtwx_rx_join_drop(sc);
+			sc->sc_stats.dropped++;
+			RTWX_DPRINTF(3, "rx: bad first buffer, info 0x%08x, dropped", info);
+			return;
+		}
+		uint32_t available = length - desc.offset;
+		if (last) {
+			if (desc.pkt_size > available) {
+				sc->sc_stats.dropped++;
+				return;
+			}
+			rtwx_rx_dispatch(sc, &desc, buffer + desc.offset, desc.pkt_size);
+			return;
+		}
+
+		// rtw89_alloc_skb_for_rx(desc_info->pkt_size), then the first part
+		if (desc.pkt_size > RTWX_RX_JOIN_MAX || available > desc.pkt_size) {
+			sc->sc_stats.dropped++;
+			return;
+		}
+		sc->sc_rx_join_desc = desc;
+		memcpy(sc->sc_rx_join, buffer + desc.offset, available);
+		sc->sc_rx_join_len = available;
+		sc->sc_rx_joining = true;
+		sc->sc_stats.split++;
+		return;
 	}
+
+	if (!sc->sc_rx_joining) {
+		sc->sc_stats.dropped++;
+		RTWX_DPRINTF(3, "rx: no frame to continue, info 0x%08x", info);
+		return;
+	}
+	uint32_t part = length - RTW89_PCI_RXBD_INFO_SIZE;
+	if (part > sc->sc_rx_join_desc.pkt_size - sc->sc_rx_join_len) {
+		rtwx_rx_join_drop(sc);
+		RTWX_DPRINTF(3, "rx: joined frame longer than its packet size");
+		return;
+	}
+	memcpy(sc->sc_rx_join + sc->sc_rx_join_len,
+		buffer + RTW89_PCI_RXBD_INFO_SIZE, part);
+	sc->sc_rx_join_len += part;
+	if (!last)
+		return;
+
+	sc->sc_rx_joining = false;
+	rtwx_rx_dispatch(sc, &sc->sc_rx_join_desc, sc->sc_rx_join,
+		sc->sc_rx_join_len);
 }
 
 

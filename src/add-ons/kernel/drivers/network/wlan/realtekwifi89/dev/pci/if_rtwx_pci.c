@@ -930,11 +930,12 @@ rtwx_pci_interrupt(struct rtwx_softc* sc)
 	}
 	if ((isrs[0] & B_AX_HALT_C2H_INT_EN) != 0) {
 		sc->sc_stats.halt_c2h++;
-		if (sc->sc_stats.halt_c2h <= 4) {
-			RTWX_NOTE("interrupt: halt C2H, HALT_C2H 0x%08x: the firmware "
-				"reports an error (rtw89 would recover with SER, not ported)",
-				rtwx_read32_data(sc, R_AX_HALT_C2H));
-		}
+		uint32_t code = rtwx_read32_data(sc, R_AX_HALT_C2H);
+		RTWX_NOTE("interrupt: halt C2H, HALT_C2H 0x%08x: the firmware "
+			"reports an error", code);
+		// rtw89_ser_notify() runs its L1/L2 recovery; here the chip is
+		// restarted as a whole, as a down and up would
+		rtwx_restart_request(sc, "firmware halted");
 	}
 
 	rtwx_write32(sc, R_AX_PCIE_HISR00, B_AX_RPQDMA_INT | B_AX_RPQBD_FULL_INT);

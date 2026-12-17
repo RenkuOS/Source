@@ -1231,6 +1231,9 @@ rtwx_rx_deliver(struct rtwx_softc* sc, struct mbuf* m, int rssi,
 		if (subtype == IEEE80211_FC0_SUBTYPE_BEACON
 			|| subtype == IEEE80211_FC0_SUBTYPE_PROBE_RESP) {
 			sc->sc_stats.beacons++;
+			if (sc->sc_associated
+				&& IEEE80211_ADDR_EQ(wh->i_addr3, sc->sc_vif.bssid))
+				sc->sc_last_beacon = system_time();
 			// a uint8_t channel is always within sc_scan_beacons
 			if (sc->sc_scanning && sc->sc_scan_beacons[channel] < UINT16_MAX)
 				sc->sc_scan_beacons[channel]++;
@@ -1302,6 +1305,140 @@ rtwx_setup_channels(struct rtwx_softc* sc)
 }
 
 
+//	#pragma mark - health
+
+
+static void rtwx_stop(struct ifnet* ifp);
+static int rtwx_init(struct ifnet* ifp);
+
+
+/*!	Logs the counters since attach (at the stop, and every 5 minutes at
+	debug level 1).
+*/
+static void
+rtwx_log_stats(struct rtwx_softc* sc, const char* prefix, bool always)
+{
+	const struct rtwx_stats* stats = &sc->sc_stats;
+	if (!always && rtwx_debug < 1)
+		return;
+
+	RTWX_NOTE("%s%" B_PRIu32 " interrupts, RXQ %" B_PRIu32 " RPQ %" B_PRIu32
+		" buffers, %" B_PRIu32 " frames (%" B_PRIu32 " beacons), %" B_PRIu32
+		" PPDU status (%" B_PRIu32 " paired, %" B_PRIu32 " without signal), "
+		"errors CRC %" B_PRIu32 " ICV %" B_PRIu32 " dropped %" B_PRIu32
+		" joined %" B_PRIu32 ", C2H %" B_PRIu32 " (%" B_PRIu32 " unhandled), "
+		"RDU %" B_PRIu32 ", halt C2H %" B_PRIu32 ", TX dropped %" B_PRIu32,
+		prefix, stats->interrupts, stats->rxq_buffers, stats->rpq_buffers,
+		stats->frames, stats->beacons, stats->ppdu_status,
+		stats->ppdu_matched, stats->no_signal, stats->crc_errors,
+		stats->icv_errors, stats->dropped, stats->split, stats->c2h,
+		stats->c2h_unhandled, stats->rdu, stats->halt_c2h, stats->tx_dropped);
+}
+
+
+/*!	Asks for the chip to be restarted from a task (a down and an up), for
+	a halted firmware or a stuck TX ring; net80211 then scans and joins
+	again. rtw89's SER recovers a halted firmware in place (L1/L2); that
+	is not ported.
+*/
+void
+rtwx_restart_request(struct rtwx_softc* sc, const char* reason)
+{
+	if (sc->sc_restart_reason != NULL)
+		return;
+	sc->sc_restart_reason = reason;
+	task_add(systq, &sc->sc_restart_task);
+}
+
+
+/*!	The restart, with Giant held. Two restarts within
+	RTWX_RESTART_MIN_INTERVAL leave the interface down instead of looping.
+*/
+static void
+rtwx_restart_task(void* arg)
+{
+	struct rtwx_softc* sc = arg;
+	struct ifnet* ifp = &sc->sc_ic.ic_if;
+	const char* reason = sc->sc_restart_reason;
+
+	sc->sc_restart_reason = NULL;
+	if (reason == NULL || (ifp->if_flags & IFF_RUNNING) == 0)
+		return;
+
+	bigtime_t now = system_time();
+	if (sc->sc_last_restart != 0
+		&& now - sc->sc_last_restart < RTWX_RESTART_MIN_INTERVAL) {
+		RTWX_NOTE("ser: %s again within %u s of the last restart; the "
+			"interface stays down", reason,
+			(unsigned)(RTWX_RESTART_MIN_INTERVAL / 1000000));
+		rtwx_stop(ifp);
+		return;
+	}
+	sc->sc_last_restart = now;
+
+	RTWX_NOTE("ser: %s, restarting the chip", reason);
+	rtwx_stop(ifp);
+	int error = rtwx_init(ifp);
+	RTWX_NOTE("ser: restart %s", error == 0 ? "done" : strerror(error));
+}
+
+
+/*!	The health check of rtw89's track work (rtw89_track_work(), every
+	2 s): the thermal meter (rtw8852b_rfk_track() only tracks DPK, which
+	is not ported), the TX rings, the BSS's beacons (as iwx_rx_bmiss():
+	after ic_bmissthres missed beacons, a directed probe request, and
+	net80211 scans again if it goes unanswered), and the counters every
+	5 minutes.
+*/
+static void
+rtwx_track_task(void* arg)
+{
+	struct rtwx_softc* sc = arg;
+	struct ieee80211com* ic = &sc->sc_ic;
+	struct ifnet* ifp = &ic->ic_if;
+
+	if ((ifp->if_flags & IFF_RUNNING) == 0 || !sc->sc_running)
+		return;
+	sc->sc_track_ticks++;
+
+	rtwx_rf_read_thermal(sc);
+
+	int stuck = rtwx_tx_check_stuck(sc);
+	if (stuck >= 0) {
+		rtwx_restart_request(sc, "TX stuck");
+		return;
+	}
+
+	if (sc->sc_associated && ic->ic_state == IEEE80211_S_RUN
+		&& ic->ic_bss->ni_intval != 0) {
+		bigtime_t interval = (bigtime_t)ic->ic_bss->ni_intval * 1024;
+		int missed = (system_time() - sc->sc_last_beacon) / interval;
+		if (missed > ic->ic_bmissthres && ic->ic_mgt_timer == 0) {
+			RTWX_NOTE("bmiss: no beacon from %s for %d beacon intervals; "
+				"probing it", ether_sprintf(ic->ic_bss->ni_bssid), missed);
+			sc->sc_last_beacon = system_time();
+			IEEE80211_SEND_MGMT(ic, ic->ic_bss,
+				IEEE80211_FC0_SUBTYPE_PROBE_REQ, 0);
+		}
+	}
+
+	if (sc->sc_track_ticks % RTWX_STATS_TICKS == 0)
+		rtwx_log_stats(sc, "stats: ", false);
+}
+
+
+static void
+rtwx_track_timeout(void* arg)
+{
+	struct rtwx_softc* sc = arg;
+
+	if (!sc->sc_running)
+		return;
+	task_add(systq, &sc->sc_track_task);
+	timeout_add_msec(&sc->sc_track_to, RTWX_TRACK_PERIOD_MS);
+}
+
+
 /*!	if_init: the chip is started and net80211 begins to scan. */
 static int
 rtwx_init(struct ifnet* ifp)
@@ -1328,6 +1465,8 @@ rtwx_init(struct ifnet* ifp)
 	sc->sc_started_once = true;
 	ifp->if_flags |= IFF_RUNNING;
 	ifq_clr_oactive(&ifp->if_snd);
+	sc->sc_track_ticks = 0;
+	timeout_add_msec(&sc->sc_track_to, RTWX_TRACK_PERIOD_MS);
 
 	// As mwx_init(), iwm_init() and iwx_init(): ieee80211_begin_scan()
 	// sets the mode, which points ic_bss->ni_chan at a channel, before it
@@ -1352,8 +1491,11 @@ rtwx_stop(struct ifnet* ifp)
 
 	task_del(systq, &sc->sc_newstate_task);
 	timeout_del(&sc->sc_scan_to);
+	timeout_del(&sc->sc_track_to);
+	task_del(systq, &sc->sc_track_task);
 	sc->sc_scanning = false;
 	sc->sc_joined = sc->sc_associated = false;
+	rtwx_ba_reset(sc);
 
 	ifp->if_timer = 0;
 	ifp->if_flags &= ~IFF_RUNNING;
@@ -1366,20 +1508,9 @@ rtwx_stop(struct ifnet* ifp)
 	if (wasUp) {
 		RTWX_NOTE("down: begin");
 		status_t status = rtwx_stop_chip(sc);
-		const struct rtwx_stats* stats = &sc->sc_stats;
-		RTWX_NOTE("down: %s; %" B_PRIu32 " interrupts, RXQ %" B_PRIu32
-			" RPQ %" B_PRIu32 " buffers, %" B_PRIu32 " frames (%" B_PRIu32
-			" beacons), %" B_PRIu32 " PPDU status (%" B_PRIu32 " paired, %"
-			B_PRIu32 " without signal), errors CRC %" B_PRIu32 " ICV %"
-			B_PRIu32 " dropped %" B_PRIu32 " split %" B_PRIu32 ", C2H %"
-			B_PRIu32 " (%" B_PRIu32 " unhandled), RDU %" B_PRIu32
-			", halt C2H %" B_PRIu32 ", TX dropped %" B_PRIu32,
-			strerror(status), stats->interrupts, stats->rxq_buffers,
-			stats->rpq_buffers, stats->frames, stats->beacons,
-			stats->ppdu_status, stats->ppdu_matched, stats->no_signal,
-			stats->crc_errors, stats->icv_errors, stats->dropped,
-			stats->split, stats->c2h, stats->c2h_unhandled, stats->rdu,
-			stats->halt_c2h, stats->tx_dropped);
+		char prefix[64];
+		snprintf(prefix, sizeof(prefix), "down: %s; ", strerror(status));
+		rtwx_log_stats(sc, prefix, true);
 	}
 }
 
@@ -1793,6 +1924,42 @@ rtwx_update_edca(struct rtwx_softc* sc)
 }
 
 
+/*!	ic_ampdu_rx_start: the AP set up an RX Block Ack agreement. rtw89
+	gives it a BA CAM entry (IEEE80211_AMPDU_RX_START in
+	rtw89_ops_ampdu_action(), mac80211.c:1062-1065), so the hardware
+	answers the A-MPDUs with Block Acks; net80211 reorders, as mac80211
+	does for rtw89. Accepted at once: the H2C does not wait.
+*/
+static int
+rtwx_ampdu_rx_start(struct ieee80211com* ic, struct ieee80211_node* ni,
+	uint8_t tid)
+{
+	struct rtwx_softc* sc = ic->ic_softc;
+	const struct ieee80211_rx_ba* ba = &ni->ni_rx_ba[tid];
+
+	if (!sc->sc_associated || tid >= IEEE80211_NUM_TID)
+		return ENOTSUP;
+	int entry = rtwx_ba_cam(sc, true, tid, ba->ba_winstart, ba->ba_winsize);
+	RTWX_NOTE("ba: RX agreement TID %u, SSN %u, window %u, %s", tid,
+		ba->ba_winstart, ba->ba_winsize, entry >= 0 ? "static BA CAM entry"
+			: "dynamic BA CAM entry");
+	return 0;
+}
+
+
+static void
+rtwx_ampdu_rx_stop(struct ieee80211com* ic, struct ieee80211_node* ni,
+	uint8_t tid)
+{
+	struct rtwx_softc* sc = ic->ic_softc;
+
+	if (!sc->sc_associated || tid >= IEEE80211_NUM_TID)
+		return;
+	rtwx_ba_cam(sc, false, tid, 0, 0);
+	RTWX_NOTE("ba: RX agreement TID %u ended", tid);
+}
+
+
 /*!	ic_updateedca: the AP changed its WMM parameters while associated. */
 static void
 rtwx_updateedca(struct ieee80211com* ic)
@@ -1818,6 +1985,7 @@ rtwx_leave_bss(struct rtwx_softc* sc)
 			status == B_OK ? "" : ", disconnect: ",
 			status == B_OK ? "" : strerror(status));
 		sc->sc_associated = false;
+		rtwx_ba_reset(sc);
 		sc->sc_tx_basic_index = RTWX_TX_RATE_NONE;
 		sc->sc_tx_supp_index = RTWX_TX_RATE_NONE;
 		sc->sc_ra_stbc = sc->sc_ra_ldpc = false;
@@ -1882,6 +2050,7 @@ rtwx_run(struct rtwx_softc* sc, struct ieee80211_node* ni)
 	status_t status = rtwx_vif_assoc(sc, IEEE80211_AID(ni->ni_associd),
 		ni->ni_intval, ni->ni_dtimperiod);
 	sc->sc_associated = true;
+	sc->sc_last_beacon = system_time();
 	sc->sc_port_valid = false;
 	sc->sc_eapol_logged = 0;
 
@@ -2023,6 +2192,10 @@ rtwx_release(struct rtwx_softc* sc, bool interfaceAttached)
 		mtx_unlock(&Giant);
 		taskqueue_drain(taskqueue_fast, &sc->sc_newstate_task);
 		callout_drain(&sc->sc_scan_to.c);
+		callout_drain(&sc->sc_track_to.c);
+		taskqueue_drain(taskqueue_fast, &sc->sc_track_task);
+		task_del(systq, &sc->sc_restart_task);
+		taskqueue_drain(taskqueue_fast, &sc->sc_restart_task);
 	}
 
 	if (sc->sc_ih != NULL) {
@@ -2043,6 +2216,10 @@ rtwx_release(struct rtwx_softc* sc, bool interfaceAttached)
 
 	if (sc->sc_dmat != NULL)
 		rtwx_pci_free_rings(sc);
+	if (sc->sc_rx_join != NULL) {
+		free(sc->sc_rx_join, M_DEVBUF, RTWX_RX_JOIN_MAX);
+		sc->sc_rx_join = NULL;
+	}
 	if (sc->sc_fwfile != NULL) {
 		firmware_put(sc->sc_fwfile, FIRMWARE_UNLOAD);
 		sc->sc_fwfile = NULL;
@@ -2125,6 +2302,11 @@ rtwx_attach(device_t dev)
 
 	if (failure == NULL && rtwx_pci_alloc_rings(sc) != B_OK)
 		failure = "dma-alloc";
+	if (failure == NULL) {
+		sc->sc_rx_join = (uint8_t*)malloc(RTWX_RX_JOIN_MAX, M_DEVBUF, M_NOWAIT);
+		if (sc->sc_rx_join == NULL)
+			failure = "rx-join-alloc";
+	}
 	if (failure == NULL)
 		failure = rtwx_probe_chip(sc);
 	if (failure == NULL && rtwx_debug >= 2)
@@ -2143,13 +2325,15 @@ rtwx_attach(device_t dev)
 	ic->ic_caps = IEEE80211_C_WEP | IEEE80211_C_RSN | IEEE80211_C_QOS
 		| IEEE80211_C_SHSLOT | IEEE80211_C_SHPREAMBLE;
 
-	// HT20 as mwx_setup_ht(); rate selection will be the firmware's
-	ic->ic_htcaps = IEEE80211_HTCAP_SGI20
+	// HT20 as mwx_setup_ht(); rate selection is the firmware's. A-MSDUs
+	// up to 7935 bytes and A-MPDUs up to 64 KiB without MPDU spacing, as
+	// rtw89_init_ht_cap() (core.c:6051-6078) advertises them.
+	ic->ic_htcaps = IEEE80211_HTCAP_SGI20 | IEEE80211_HTCAP_AMSDU7935
 		| (IEEE80211_HTCAP_SMPS_DIS << IEEE80211_HTCAP_SMPS_SHIFT);
 	ic->ic_htxcaps = 0;
 	ic->ic_txbfcaps = 0;
 	ic->ic_aselcaps = 0;
-	ic->ic_ampdu_params = IEEE80211_AMPDU_PARAM_SS_4 | 0x3;	// 64k
+	ic->ic_ampdu_params = IEEE80211_AMPDU_PARAM_SS_NONE | 0x3;	// 64k
 	memset(ic->ic_sup_mcs, 0, sizeof(ic->ic_sup_mcs));
 	ic->ic_sup_mcs[0] = 0xff;
 	if (sc->sc_rx_nss > 1)
@@ -2176,10 +2360,15 @@ rtwx_attach(device_t dev)
 	ic->ic_newstate = rtwx_newstate;
 	ic->ic_bgscan_start = NULL;
 	ic->ic_updateedca = rtwx_updateedca;
+	ic->ic_ampdu_rx_start = rtwx_ampdu_rx_start;
+	ic->ic_ampdu_rx_stop = rtwx_ampdu_rx_stop;
 	ic->ic_set_key = rtwx_set_key;
 	ic->ic_delete_key = rtwx_delete_key;
 	task_set(&sc->sc_newstate_task, rtwx_newstate_task, sc);
 	timeout_set(&sc->sc_scan_to, rtwx_scan_timeout, sc);
+	timeout_set(&sc->sc_track_to, rtwx_track_timeout, sc);
+	task_set(&sc->sc_track_task, rtwx_track_task, sc);
+	task_set(&sc->sc_restart_task, rtwx_restart_task, sc);
 
 	RTWX_NOTE("MAC %s, RFE type %u, cut %c, %u RX streams, firmware "
 		"%u.%u.%u.%u", ether_sprintf(ic->ic_myaddr), sc->sc_efuse.rfe_type,

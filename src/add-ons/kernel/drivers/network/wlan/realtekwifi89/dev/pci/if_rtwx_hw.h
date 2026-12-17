@@ -51,6 +51,25 @@ struct rtwx_firmware {
 };
 
 
+/*!	The fields of struct rtw89_rx_desc_info (core.h) the AX path uses. */
+struct rtwx_rx_desc_info {
+	uint16_t	pkt_size;
+	uint8_t		pkt_type;
+	uint8_t		drv_info_size;
+	bool		long_rxdesc;
+	bool		mac_info_valid;
+	uint8_t		bw;
+	uint16_t	data_rate;
+	uint8_t		gi_ltf;
+	uint8_t		ppdu_cnt;
+	bool		icv_err;
+	bool		crc32_err;
+	bool		addr1_match;
+	uint8_t		frame_type;
+	uint32_t	offset;			// of the payload, from the buffer start
+};
+
+
 /* enum rtw89_net_type, rtw89_wifi_role, rtw89_upd_mode and rtw89_self_role
    (core.h:249-286) */
 #define RTW89_NET_TYPE_NO_LINK		0
