@@ -674,7 +674,11 @@ BDragger::_DetermineRelationship()
 			fTarget = Parent();
 		else if (fRelation == TARGET_IS_CHILD)
 			fTarget = ChildAt(0);
-		else
+
+		// The relation can come from an archive: without the parent or
+		// child it names, the dragger has no target (a view added to a
+		// window directly has no parent).
+		if (fTarget == NULL)
 			return B_ERROR;
 	}
 
