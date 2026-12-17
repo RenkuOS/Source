@@ -14,6 +14,8 @@
 
 class MovementMaker {
 public:
+								MovementMaker();
+
 			void				SetSpecs(const touchpad_specs& specs);
 			void				SetSettings(const touchpad_settings& settings);
 

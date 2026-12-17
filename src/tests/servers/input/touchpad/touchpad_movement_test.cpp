@@ -17,7 +17,9 @@
 	  finger, even one that wobbles a bit,
 	- on a pad without pressure, the tap sensitivity sets the longest touch
 	  that is still a tap, instead of being either "always" or "off",
-	- the conversions of HID physical extents and tip pressure.
+	- the conversions of HID physical extents and tip pressure,
+	- a new TouchpadMovement starts without a held button, whatever was in
+	  memory before.
 
 	The tap tests snooze for the length of a touch, so they take about two
 	seconds.
@@ -56,15 +58,16 @@ check(bool passed, const char* name, const char* format, ...)
 }
 
 
-/*!	TouchpadMovement does not initialize all of its state; input_server
-	gets it zeroed in practice. Give each test a zeroed one too, so that the
-	results do not depend on what was on the heap.
+/*!	A TouchpadMovement in memory that is filled with \a fill before it is
+	constructed, so that a test sees what an uninitialized member would do.
 */
 class TestPad {
 public:
-	TestPad(const touchpad_specs& specs, uint8 tapSensibility)
+	TestPad(const touchpad_specs& specs, uint8 tapSensibility,
+		uint8 fill = 0)
 	{
-		fStorage = calloc(1, sizeof(TouchpadMovement));
+		fStorage = malloc(sizeof(TouchpadMovement));
+		memset(fStorage, fill, sizeof(TouchpadMovement));
 		fMovement = new(fStorage) TouchpadMovement;
 		fMovement->click_speed = 500000;
 
@@ -102,10 +105,13 @@ private:
 	mouse_movement _Send(const touchpad_movement& event)
 	{
 		mouse_movement result;
-		bigtime_t repeatTimeout;
-		fMovement->EventToMovement(&event, &result, repeatTimeout);
+		fMovement->EventToMovement(&event, &result, fRepeatTimeout);
 		return result;
 	}
+
+public:
+	bigtime_t fRepeatTimeout;
+private:
 
 	void* fStorage;
 	TouchpadMovement* fMovement;
@@ -335,6 +341,30 @@ test_wobbling_finger()
 }
 
 
+static void
+test_initial_state()
+{
+	// Whatever was in memory before, the first touch moves no button and asks
+	// for no repeated events, and a touch too long for a tap clicks nothing.
+	static const uint8 kFills[] = { 0x01, 0x55, 0xff };
+	for (size_t i = 0; i < sizeof(kFills) / sizeof(kFills[0]); i++) {
+		for (int hid = 0; hid < 2; hid++) {
+			TestPad pad(hid ? hid_specs() : synaptics_specs(), 20, kFills[i]);
+			mouse_movement down = hid ? pad.Touch(1500, 900)
+				: pad.Touch(3000, 3000);
+			bigtime_t repeat = pad.fRepeatTimeout;
+			snooze(300000);
+			mouse_movement up = pad.Lift();
+			check(down.buttons == 0 && up.buttons == 0
+					&& repeat == B_INFINITE_TIMEOUT,
+				"initial state", "%s pad over 0x%02x: buttons 0x%x, 0x%x, "
+				"repeat %s", hid ? "HID" : "PS/2", kFills[i], down.buttons,
+				up.buttons, repeat == B_INFINITE_TIMEOUT ? "none" : "50 ms");
+		}
+	}
+}
+
+
 // #pragma mark - tapping without pressure
 
 
@@ -483,6 +513,7 @@ main()
 	test_zero_delta_frames();
 	test_resting_finger();
 	test_wobbling_finger();
+	test_initial_state();
 	test_tap_without_pressure();
 	test_physical_size();
 	test_pressure_scale();

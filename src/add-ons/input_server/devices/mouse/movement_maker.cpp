@@ -23,6 +23,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <math.h>
 
 #include <util/BitUtils.h>
@@ -145,6 +146,30 @@ three_or_more_fingers(const touchpad_movement* event) {
 
 
 // #pragma mark -
+
+
+MovementMaker::MovementMaker()
+	:
+	xDelta(0),
+	yDelta(0),
+	scrolling_x(0),
+	scrolling_y(0),
+	fSettings(kDefaultTouchpadSettings),
+	fSpeed(1),
+	fAreaWidth(1),
+	fAreaHeight(1),
+	fMovementMakerStarted(false),
+	fPreviousX(0),
+	fPreviousY(0),
+	fDeltaSumX(0),
+	fDeltaSumY(0),
+	fUnitScale(0),
+	fPositionX(0),
+	fPositionY(0),
+	fSmallMovement(3)
+{
+	memset(&fSpecs, 0, sizeof(fSpecs));
+}
 
 
 void
@@ -402,15 +427,27 @@ static const bigtime_t kNoPressureTapStep = 5000;
 
 
 TouchpadMovement::TouchpadMovement()
+	:
+	click_speed(500000),
+	fMovementStarted(false),
+	fScrollingStarted(false),
+	fTapStarted(false),
+	fTapTime(0),
+	fTapMaxDuration(fTapTimeOUT),
+	fTapDeltaX(0),
+	fTapDeltaY(0),
+	fTapClicks(0),
+	fTapFingers(0),
+	fTapdragStarted(false),
+	fValidEdgeMotion(false),
+	fLastEdgeMotion(0),
+	fRestEdgeMotion(0),
+	fDoubleClick(false),
+	fClickLastTime(0),
+	fClickCount(0),
+	fButtonsState(0)
 {
 	CALLED();
-
-	fMovementStarted = false;
-	fScrollingStarted = false;
-	fTapStarted = false;
-	fTapMaxDuration = fTapTimeOUT;
-	fValidEdgeMotion = false;
-	fDoubleClick = false;
 }
 
 TouchpadMovement::~TouchpadMovement() {
