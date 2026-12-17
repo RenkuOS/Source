@@ -626,10 +626,11 @@ TCPEndpoint::Free()
 	if (fState <= SYNCHRONIZE_SENT)
 		return;
 
-	fFlags |= FLAG_CLOSED;
 	if ((fFlags & FLAG_DELETE_ON_CLOSE) == 0) {
-		// we'll be freed later when the 2MSL timer expires
+		// we'll be freed later when the 2MSL timer expires; FLAG_CLOSED stands
+		// for this reference, whoever releases it has to clear the flag
 		gSocketModule->acquire_socket(socket);
+		fFlags |= FLAG_CLOSED;
 
 		// we are only interested in the timer, not in changing state
 		_EnterTimeWait();
@@ -2343,6 +2344,9 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 
 	if ((fFlags & (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE))
 			== (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE)) {
+		// release the reference Free() acquired, but only once: more segments
+		// can arrive before the endpoint is gone
+		fFlags &= ~FLAG_CLOSED;
 
 		locker.Unlock();
 		if (gSocketModule->release_socket(socket))
@@ -3246,6 +3250,7 @@ TCPEndpoint::_TimeWaitTimer(net_timer* timer, void* _endpoint)
 		return;
 	}
 
+	endpoint->fFlags &= ~FLAG_CLOSED;
 	locker.Unlock();
 
 	gSocketModule->release_socket(endpoint->socket);
