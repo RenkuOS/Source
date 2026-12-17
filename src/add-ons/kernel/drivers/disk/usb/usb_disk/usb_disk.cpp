@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <cpu.h>
 #include <kernel.h>
 #include <fs/devfs.h>
 #include <syscall_restart.h>
@@ -1296,6 +1297,13 @@ usb_disk_update_capacity(device_lun *lun)
 			&& dmaLimit.high_address < restrictions.high_address) {
 			restrictions.high_address = dmaLimit.high_address;
 		}
+
+		// Where the controller doesn't snoop the CPU caches, the cache
+		// maintenance around a transfer works on whole cache lines, so the
+		// data must not share a line with other memory: bounce misaligned
+		// vectors (file and block cache I/O is aligned anyway).
+		if (lun->block_size >= CACHE_LINE_SIZE)
+			restrictions.alignment = CACHE_LINE_SIZE;
 
 		DMAResource* dmaResource = new DMAResource;
 		result = dmaResource->Init(restrictions, lun->block_size, 1, 1);
