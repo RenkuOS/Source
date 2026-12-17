@@ -8,6 +8,7 @@
 
 #include "PoorManServer.h"
 
+#include <algorithm>
 #include <errno.h>
 #include <pthread.h>
 #include <string.h>
@@ -294,6 +295,9 @@ int32 PoorManServer::_Listener(void* data)
 }
 
 
+static const size_t kMaxRequestSize = 16 * 1024;
+
+
 int32 PoorManServer::_Worker(void* data)
 {
 	static const struct timeval kTimeVal = {60, 0};
@@ -316,27 +320,43 @@ int32 PoorManServer::_Worker(void* data)
 
 	setsockopt(hc->conn_fd, SOL_SOCKET, SO_RCVTIMEO, &kTimeVal,
 		sizeof(struct timeval));
-	retval = recv(
-		hc->conn_fd,
-		&(hc->read_buf[hc->read_idx]),
-		hc->read_size - hc->read_idx,
-		0
-	);
-	if (retval < 0)
-		goto cleanup;
+	// Read until the request headers are complete. The read buffer starts
+	// at 500 bytes (and is kept for the next connections); grow it like
+	// thttpd does. Reject a request longer than kMaxRequestSize.
+	while (true) {
+		if (hc->read_idx >= kMaxRequestSize) {
+			httpd_send_err(hc, 400, httpd_err400title, (char *)"",
+				httpd_err400form, (char *)"");
+			httpd_write_response(hc);
+			goto cleanup;
+		}
+		if (hc->read_idx >= hc->read_size) {
+			httpd_realloc_str(&hc->read_buf, &hc->read_size,
+				hc->read_size + 1000);
+		}
 
-	hc->read_idx += retval;
-	switch(httpd_got_request(hc)) {
-		case GR_GOT_REQUEST:
+		size_t available = std::min((size_t)hc->read_size, kMaxRequestSize)
+			- hc->read_idx;
+		retval = recv(
+			hc->conn_fd,
+			&(hc->read_buf[hc->read_idx]),
+			available,
+			0
+		);
+		if (retval <= 0)
+			goto cleanup;
+
+		hc->read_idx += retval;
+		int result = httpd_got_request(hc);
+		if (result == GR_GOT_REQUEST)
 			break;
-		case GR_BAD_REQUEST:
+		if (result == GR_BAD_REQUEST) {
 			httpd_send_err(hc, 400,
 				httpd_err400title, (char *)"", httpd_err400form, (char *)"");
-			httpd_write_response(hc);//fall through
-		case GR_NO_REQUEST: //fall through
-		default: //won't happen
+			httpd_write_response(hc);
 			goto cleanup;
-			break;
+		}
+		// GR_NO_REQUEST: the headers are not complete yet
 	}
 	
 	if (httpd_parse_request(hc) < 0) {
