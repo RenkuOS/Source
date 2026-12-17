@@ -589,6 +589,13 @@ setup_queue(void* cookie, uint16 queue, uint16 ringSize, phys_addr_t phy,
 			+ offsetof(struct virtio_pci_common_cfg, queue_select));
 		*queueSelect = queue;
 
+		volatile uint16* queueNotifyOffset = (volatile uint16*)(bus->commonCfgAddr
+			+ offsetof(struct virtio_pci_common_cfg, queue_notify_off));
+		uint64 notifyOffset = (uint64)*queueNotifyOffset
+			* bus->notifyOffsetMultiplier;
+		if (notifyOffset + sizeof(uint16) > bus->notifyLength)
+			return B_BAD_DATA;
+
 		volatile uint16* queueSize = (volatile uint16*)(bus->commonCfgAddr
 			+ offsetof(struct virtio_pci_common_cfg, queue_size));
 		*queueSize = ringSize;
@@ -606,12 +613,6 @@ setup_queue(void* cookie, uint16 queue, uint16 ringSize, phys_addr_t phy,
 			+ offsetof(struct virtio_pci_common_cfg, queue_enable));
 		*queueEnable = 1;
 
-		volatile uint16* queueNotifyOffset = (volatile uint16*)(bus->commonCfgAddr
-			+ offsetof(struct virtio_pci_common_cfg, queue_notify_off));
-		uint64 notifyOffset = (uint64)*queueNotifyOffset
-			* bus->notifyOffsetMultiplier;
-		if (notifyOffset + sizeof(uint16) > bus->notifyLength)
-			return B_BAD_DATA;
 		bus->notifyOffsets[queue] = notifyOffset;
 	} else {
 		legacy_write_16(bus, bus->base_addr + VIRTIO_PCI_QUEUE_SEL, queue);
