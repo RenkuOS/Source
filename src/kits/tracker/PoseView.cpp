@@ -928,6 +928,7 @@ BPoseView::DetachedFromWindow()
 		tracker->StopWatching(this, kSortFolderNamesFirstChanged);
 		tracker->StopWatching(this, kHideDotFilesChanged);
 		tracker->StopWatching(this, kTypeAheadFilteringChanged);
+		tracker->StopWatching(this, kShowZebraStripesChanged);
 		tracker->Unlock();
 	}
 
@@ -1027,6 +1028,7 @@ BPoseView::AttachedToWindow()
 		tracker->StartWatching(this, kSortFolderNamesFirstChanged);
 		tracker->StartWatching(this, kHideDotFilesChanged);
 		tracker->StartWatching(this, kTypeAheadFilteringChanged);
+		tracker->StartWatching(this, kShowZebraStripesChanged);
 		tracker->Unlock();
 	}
 
@@ -2841,6 +2843,10 @@ BPoseView::MessageReceived(BMessage* message)
 						Invalidate();
 						break;
 					}
+
+					case kShowZebraStripesChanged:
+						Invalidate();
+						break;
 
 					case kTransparentSelectionChanged:
 					{
@@ -9673,7 +9679,8 @@ BPoseView::_InvalidatePoseRow(const BRect& poseRect)
 bool
 BPoseView::_ZebraStripingActive() const
 {
-	return !IsDesktopView() && ViewMode() == kListMode;
+	return TrackerSettings().ShowZebraStripes() && !IsDesktopView()
+		&& ViewMode() == kListMode;
 }
 
 

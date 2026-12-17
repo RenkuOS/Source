@@ -42,6 +42,7 @@ public:
 			void				RemoveAllTabs();
 			void				SetTabTitle(int32 index, const char* title);
 			void				SetCurrentTab(int32 index);
+			void				SetTabsEnabled(bool enabled);
 			int32				CurrentTab() const { return fCurrent; }
 			int32				CountTabs() const { return fTabCount; }
 
@@ -63,6 +64,7 @@ private:
 			int32				fTabCount;
 			int32				fTabCapacity;
 			int32				fCurrent;
+			bool				fTabsEnabled;
 			BRect				fPlusFrame;
 };
 
