@@ -1427,6 +1427,46 @@ signal_interrupt_thread(Thread* thread, bool kill)
 }
 
 
+/*!	Returns whether the given pending signals of \a thread should interrupt it.
+	A signal whose action is to ignore it (SIG_IGN, or SIG_DFL for SIGCHLD,
+	SIGWINCH, SIGCONT and the realtime signals) is discarded on delivery, so it
+	must not make a blocking syscall fail with EINTR. Exceptions: a thread
+	waiting in sigwait() or sigsuspend() wakes up for any signal it does not
+	block, and with a debugger installed every signal is still reported.
+
+	The caller must hold \c team->signal_lock.
+*/
+static bool
+signals_interrupt_thread(Thread* thread, sigset_t signals)
+{
+	if (signals == 0)
+		return false;
+
+	Team* team = thread->team;
+	if (thread->wait.type == THREAD_BLOCK_TYPE_SIGNAL
+		|| (atomic_get(&team->debug_info.flags)
+			& B_TEAM_DEBUG_DEBUGGER_INSTALLED) != 0) {
+		return true;
+	}
+
+	for (int32 number = 1; number <= MAX_SIGNAL_NUMBER; number++) {
+		sigset_t mask = SIGNAL_TO_MASK(number);
+		if ((signals & mask) == 0)
+			continue;
+
+		const struct sigaction& action = team->SignalActionFor(number);
+		bool ignored = action.sa_handler == SIG_IGN
+			|| (action.sa_handler == SIG_DFL
+				&& (mask & DEFAULT_IGNORE_SIGNALS) != 0);
+		if (!ignored)
+			return true;
+	}
+
+	// Signals beyond MAX_SIGNAL_NUMBER are kernel-internal ones.
+	return (signals & ~SIGNAL_RANGE_TO_MASK(1, MAX_SIGNAL_NUMBER)) != 0;
+}
+
+
 /*!	Delivers a signal to the \a thread, but doesn't handle the signal -- it just
 	makes sure the thread gets the signal, i.e. unblocks it if needed.
 
@@ -1558,9 +1598,8 @@ send_signal_to_thread_locked(Thread* thread, uint32 signalNumber,
 		}
 		default:
 			// If the signal is not masked, interrupt the thread.
-			if ((thread->AllPendingSignals()
-						& (~thread->sig_block_mask | SIGNAL_TO_MASK(SIGCHLD)))
-					!= 0) {
+			if (signals_interrupt_thread(thread, thread->AllPendingSignals()
+					& (~thread->sig_block_mask | SIGNAL_TO_MASK(SIGCHLD)))) {
 				SpinLocker locker(thread->scheduler_lock);
 				signal_interrupt_thread(thread, false);
 			}
@@ -1803,7 +1842,8 @@ send_signal_to_team_locked(Team* team, uint32 signalNumber, Signal* signal,
 					thread = team->thread_list.GetNext(thread)) {
 				sigset_t nonBlocked = ~thread->sig_block_mask
 					| SIGNAL_TO_MASK(SIGCHLD);
-				if ((thread->AllPendingSignals() & nonBlocked) != 0) {
+				if (signals_interrupt_thread(thread,
+						thread->AllPendingSignals() & nonBlocked)) {
 					SpinLocker locker(thread->scheduler_lock);
 					signal_interrupt_thread(thread, false);
 				}
