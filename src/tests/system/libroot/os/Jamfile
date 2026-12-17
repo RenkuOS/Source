@@ -51,3 +51,7 @@ SEARCH on [ FGristFiles
 		driver_settings.cpp
 		parsedate.cpp
 	] = [ FDirName $(HAIKU_TOP) src system libroot os ] ;
+
+SimpleTest legacy_get_cpu_info_test :
+	legacy_get_cpu_info_test.cpp
+;
