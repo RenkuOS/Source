@@ -62,6 +62,19 @@ make_small(float value)
 	return (int32)truncf(value);
 }
 
+/*!	Returns the movement, in steps before the acceleration, that gives
+	\a steps once accelerated by _GetRawMovement().
+*/
+static inline float
+unaccelerate(float steps, float acceleration)
+{
+	if (steps > 1.0)
+		return 1.0 + (steps - 1.0) / acceleration;
+	if (steps < -1.0)
+		return -1.0 + (steps + 1.0) / acceleration;
+	return steps;
+}
+
 static inline bool
 two_fingers(const touchpad_movement* event) {
 	// TODO: Replace fingerWith related conditions when drivers are adjusted.
@@ -248,28 +261,29 @@ MovementMaker::_GetRawMovement(uint32 posX, uint32 posY)
 	fPreviousX = posX;
 	fPreviousY = posY;
 
-	// compute current delta and reset accumulated delta if
-	// abs() is greater than 1
+	// compute current delta; what is left of it after the whole steps stays
+	// in the accumulated delta for the next event, so that a pad reporting
+	// often, with small steps each time, does not lose part of the movement
 	xDelta = fDeltaSumX / translation;
 	yDelta = fDeltaSumY / translation;
-	if (xDelta > 1.0) {
-		fDeltaSumX = 0.0;
+	if (xDelta > 1.0)
 		xDelta = 1.0 + (xDelta - 1.0) * acceleration;
-	} else if (xDelta < -1.0) {
-		fDeltaSumX = 0.0;
+	else if (xDelta < -1.0)
 		xDelta = -1.0 + (xDelta + 1.0) * acceleration;
-	}
 
-	if (yDelta > 1.0) {
-		fDeltaSumY = 0.0;
+	if (yDelta > 1.0)
 		yDelta = 1.0 + (yDelta - 1.0) * acceleration;
-	} else if (yDelta < -1.0) {
-		fDeltaSumY = 0.0;
+	else if (yDelta < -1.0)
 		yDelta = -1.0 + (yDelta + 1.0) * acceleration;
-	}
 
-	xDelta = make_small(xDelta);
-	yDelta = make_small(yDelta);
+	// the steps made are taken off in raw units, before the acceleration
+	float stepX = make_small(xDelta);
+	float stepY = make_small(yDelta);
+	fDeltaSumX -= unaccelerate(stepX, acceleration) * translation;
+	fDeltaSumY -= unaccelerate(stepY, acceleration) * translation;
+
+	xDelta = stepX;
+	yDelta = stepY;
 }
 
 
