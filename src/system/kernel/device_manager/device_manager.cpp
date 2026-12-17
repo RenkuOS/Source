@@ -317,10 +317,15 @@ publish_directories(const char* subPath)
 		// account for the separating '/'
 
 	void* list = open_module_list_etc(path.Path(), "driver_v1");
+	if (list == NULL)
+		return;
+
 	char name[B_FILE_NAME_LENGTH];
-	size_t nameLength = sizeof(name);
-	while (read_next_module_name(list, name, &nameLength) == B_OK) {
-		if (nameLength == length)
+	for (;;) {
+		size_t nameLength = sizeof(name);
+		if (read_next_module_name(list, name, &nameLength) != B_OK)
+			break;
+		if (nameLength <= length)
 			continue;
 
 		char* leaf = name + length;

@@ -48,7 +48,7 @@ FthdRangeAllocator::Alloc(uint32_t size, uint32_t* outStart)
 {
 	if (size == 0 || outStart == NULL)
 		return false;
-	if (size > UINT32_MAX - (fMinAlign - 1))
+	if (size > 0xffffffffu - (fMinAlign - 1))
 		return false;
 
 	uint32_t aligned = ((size + fMinAlign - 1) / fMinAlign) * fMinAlign;
