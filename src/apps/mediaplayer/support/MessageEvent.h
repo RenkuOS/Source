@@ -27,6 +27,9 @@ class MessageEvent : public Event, public AbstractLOAdapter {
 									BHandler* handler,
 									const BMessage& message);
 								MessageEvent(bigtime_t time,
+									const BMessenger& messenger,
+									const BMessage& message);
+								MessageEvent(bigtime_t time,
 									const BMessenger& messenger);
 	virtual						~MessageEvent();
 
