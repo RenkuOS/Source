@@ -64,6 +64,8 @@ FaceTimeHDProducer::FaceTimeHDProducer(BMediaAddOn* addOn, const char* name,
 	fAutoWhiteBalance(1),
 	fLastParamChange(0)
 {
+	AddNodeKind(B_PHYSICAL_INPUT);
+
 	fDeviceFD = open(devicePath, O_RDWR);
 	if (fDeviceFD < 0) {
 		fInitStatus = B_ENTRY_NOT_FOUND;
