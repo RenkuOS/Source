@@ -1,5 +1,5 @@
 /*
- * Copyright 2026, Haiku, Inc. All rights reserved.
+ * Copyright 2026, The RenkuOS authors.
  * Distributed under the terms of the MIT License.
  *
  * SPDX-License-Identifier: MIT
@@ -41,21 +41,24 @@ handle_signal(int /*sig*/)
 }
 
 
-static bool
+static status_t
 read_als_lux(const char* path, uint32_t* outLux)
 {
 	int fd = open(path, O_RDONLY);
 	if (fd < 0)
-		return false;
+		return errno != 0 ? errno : B_ERROR;
 
 	char buffer[32];
 	ssize_t bytesRead = read(fd, buffer, sizeof(buffer) - 1);
+	int readError = errno;
 	close(fd);
-	if (bytesRead <= 0)
-		return false;
+	if (bytesRead < 0)
+		return readError != 0 ? readError : B_IO_ERROR;
+	if (bytesRead == 0)
+		return B_BAD_DATA;
 
 	buffer[bytesRead] = '\0';
-	return als_parse_lux(buffer, outLux);
+	return als_parse_lux(buffer, outLux) ? B_OK : B_BAD_DATA;
 }
 
 
@@ -172,7 +175,16 @@ main(int argc, char** argv)
 			verbose = true;
 		} else if ((strcmp(argv[i], "-i") == 0
 				|| strcmp(argv[i], "--interval") == 0) && i + 1 < argc) {
-			intervalMs = strtol(argv[++i], NULL, 10);
+			const char* arg = argv[++i];
+			errno = 0;
+			char* end = NULL;
+			long parsed = strtol(arg, &end, 10);
+			if (end == arg || *end != '\0' || errno == ERANGE || parsed <= 0) {
+				fprintf(stderr, "%s: invalid interval '%s'\n", argv[0], arg);
+				usage(argv[0]);
+				return 1;
+			}
+			intervalMs = parsed;
 			if (intervalMs < 200)
 				intervalMs = 200;
 			else if (intervalMs > 60000)
@@ -189,9 +201,10 @@ main(int argc, char** argv)
 	}
 
 	uint32_t initialLux = 0;
-	if (!read_als_lux(alsPath, &initialLux)) {
+	status_t alsStatus = read_als_lux(alsPath, &initialLux);
+	if (alsStatus != B_OK) {
 		fprintf(stderr, "%s: cannot read ambient light sensor at %s: %s\n",
-			argv[0], alsPath, strerror(errno));
+			argv[0], alsPath, strerror(alsStatus));
 		return 1;
 	}
 
@@ -210,7 +223,7 @@ main(int argc, char** argv)
 
 	do {
 		uint32_t lux = 0;
-		if (!read_als_lux(alsPath, &lux)) {
+		if (read_als_lux(alsPath, &lux) != B_OK) {
 			if (!daemonMode) {
 				delete app;
 				return 1;
@@ -231,8 +244,8 @@ main(int argc, char** argv)
 
 		float targetScreen = observedScreen;
 		uint8_t targetKbd = observedKbd;
-		bool changed = als_controller_update(&controller, lux, observedScreen,
-			observedKbd, &targetScreen, &targetKbd);
+		bool changed = als_controller_update(&controller, lux, hasScreen,
+			observedScreen, observedKbd, &targetScreen, &targetKbd);
 
 		if (dryRun || verbose || !daemonMode) {
 			printf("ALS: %u lux -> screen %.0f%%%s",
