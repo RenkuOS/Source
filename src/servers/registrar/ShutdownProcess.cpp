@@ -25,6 +25,7 @@
 #include <ControlLook.h>
 #include <Catalog.h>
 #include <File.h>
+#include <LaunchRoster.h>
 #include <Message.h>
 #include <MessagePrivate.h>
 #include <RegistrarDefs.h>
@@ -744,8 +745,14 @@ ShutdownProcess::Init(BMessage* request)
 	if (fInternalEventSemaphore < 0)
 		RETURN_ERROR(fInternalEventSemaphore);
 
-	// init the app server connection
-	fHasGUI = Registrar::App()->InitGUIContext() == B_OK;
+	// init the app server connection, but only if the launch_daemon knows
+	// the app_server: without it, BMessenger asks the roster for the
+	// app_server's port. That is a synchronous request to ourselves, and
+	// this thread would wait for its own reply forever.
+	BMessage appServerData;
+	fHasGUI = BLaunchRoster().GetData("application/x-vnd.Haiku-app_server",
+			appServerData) == B_OK
+		&& Registrar::App()->InitGUIContext() == B_OK;
 
 	// start watching application quits
 	status_t error = fRoster->AddWatcher(this);

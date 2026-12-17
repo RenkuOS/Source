@@ -37,6 +37,7 @@ using BPrivate::Network::BHttpSession;
 using BPrivate::Network::BHttpStatus;
 using BPrivate::Network::BHttpTime;
 using BPrivate::Network::BHttpTimeFormat;
+using BPrivate::Network::BInvalidUrl;
 using BPrivate::Network::BNetworkRequestError;
 using BPrivate::Network::format_http_time;
 using BPrivate::Network::make_exclusive_borrow;
@@ -80,11 +81,14 @@ HttpProtocolTest::HttpFieldsTest()
 		try {
 			auto validFieldValue = "VálìdF|êldValue"sv;
 			fields.AddField("Field"sv, validFieldValue);
+			// RFC 9110 section 5.5: a value may be empty and may contain HTAB
+			fields.AddField("Empty"sv, ""sv);
+			fields.AddField("Tab"sv, "a\tb"sv);
 		} catch (...) {
 			CPPUNIT_FAIL("Unexpected exception when passing valid field value");
 		}
 		try {
-			auto invalidFieldValue = "Invalid\tField\0Value";
+			auto invalidFieldValue = "Invalid\001Field";
 			fields.AddField("Field"sv, invalidFieldValue);
 			CPPUNIT_FAIL("Creating a header with an invalid value did not raise an exception");
 		} catch (const BHttpFields::InvalidInput& e) {
@@ -100,11 +104,28 @@ HttpProtocolTest::HttpFieldsTest()
 			fields.AddField(noWhiteSpace);
 			BString extraWhiteSpace("Connection:     close\t\t  \t");
 			fields.AddField(extraWhiteSpace);
+			BString emptyValue("X-Empty:");
+			fields.AddField(emptyValue);
+			bool emptySeen = false;
 			for (const auto& field: fields) {
 				std::string_view name = field.Name();
+				if (name == "X-Empty"sv) {
+					CPPUNIT_ASSERT(field.Value().empty());
+					emptySeen = true;
+					continue;
+				}
 				CPPUNIT_ASSERT_EQUAL("Connection"sv, name);
 				CPPUNIT_ASSERT_EQUAL("close"sv, field.Value());
 			}
+			CPPUNIT_ASSERT(emptySeen);
+
+			// Copying a field with an empty value keeps it empty and named.
+			const BHttpFields copy(fields);
+			auto copied = copy.FindField("X-Empty"sv);
+			CPPUNIT_ASSERT(copied != copy.end());
+			std::string_view copiedName = (*copied).Name();
+			CPPUNIT_ASSERT_EQUAL("X-Empty"sv, copiedName);
+			CPPUNIT_ASSERT((*copied).Value().empty());
 		} catch (const BHttpFields::InvalidInput& e) {
 			CPPUNIT_FAIL(e.input.String());
 			CPPUNIT_FAIL("Unexpected exception when adding a header with an valid value");
@@ -178,6 +199,15 @@ HttpProtocolTest::HttpFieldsTest()
 		}
 
 		CPPUNIT_ASSERT_EQUAL(copiedFields.CountFields(), 0);
+	}
+
+	// Test move assignment of a single field
+	{
+		BHttpFields::Field field("Accept"sv, "*/*"sv);
+		BHttpFields::Field moved;
+		moved = std::move(field);
+		CPPUNIT_ASSERT(moved.Name() == "Accept"sv);
+		CPPUNIT_ASSERT_EQUAL("*/*"sv, moved.Value());
 	}
 
 	// Test query and modification tools
@@ -294,6 +324,26 @@ HttpProtocolTest::HttpRequestTest()
 	CPPUNIT_ASSERT(request.IsEmpty());
 	auto url = BUrl("https://www.haiku-os.org", true);
 	request.SetUrl(url);
+	CPPUNIT_ASSERT(request.Url() == url);
+
+	// A host, path or query that would split the request line (set with the
+	// BUrl setters, which do not check) is refused
+	for (int i = 0; i < 3; i++) {
+		auto badUrl = BUrl("https://www.haiku-os.org/a", true);
+		const char* injected = "a HTTP/1.1\r\nX-Injected: yes";
+		if (i == 0)
+			badUrl.SetHost(injected);
+		else if (i == 1)
+			badUrl.SetPath(BString("/") << injected);
+		else
+			badUrl.SetRequest(injected);
+		try {
+			request.SetUrl(badUrl);
+			CPPUNIT_FAIL("A URL with CR LF in it was accepted");
+		} catch (const BInvalidUrl&) {
+			// Correct
+		}
+	}
 	CPPUNIT_ASSERT(request.Url() == url);
 
 	// Add Invalid HTTP fields (should throw)
@@ -850,15 +900,14 @@ HttpIntegrationTest::MalformedFramingTest()
 		BUrl(fTestServer.BaseUrl(), BString("/malformed/valid-chunked")));
 	auto result = fSession.Execute(std::move(request));
 	CPPUNIT_ASSERT(result.Body().text.has_value());
-	CPPUNIT_ASSERT_EQUAL(std::string_view("x"), result.Body().text.value().String());
+	CPPUNIT_ASSERT(result.Body().text.value() == "x");
 
 	auto chunkedContentLengthRequest = BHttpRequest(
 		BUrl(fTestServer.BaseUrl(), BString("/valid/chunked-with-content-length")));
 	auto chunkedContentLengthResult
 		= fSession.Execute(std::move(chunkedContentLengthRequest));
 	CPPUNIT_ASSERT(chunkedContentLengthResult.Body().text.has_value());
-	CPPUNIT_ASSERT_EQUAL(std::string_view("x"),
-		chunkedContentLengthResult.Body().text.value().String());
+	CPPUNIT_ASSERT(chunkedContentLengthResult.Body().text.value() == "x");
 }
 
 

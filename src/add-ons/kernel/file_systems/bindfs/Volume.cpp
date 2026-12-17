@@ -75,9 +75,16 @@ get_list_parameter(void* handle, const char* name, char** _value)
 		}
 	}
 
-	if (parameter == NULL || parameter->value_count <= 0) {
+	if (parameter == NULL) {
 		*_value = NULL;
 		return B_OK;
+	}
+
+	// A parameter without values is still present. Return an empty string so
+	// that callers can distinguish it from an absent parameter.
+	if (parameter->value_count <= 0) {
+		*_value = strdup("");
+		return *_value != NULL ? B_OK : B_NO_MEMORY;
 	}
 
 	size_t length = parameter->value_count;
@@ -159,16 +166,7 @@ Volume::Mount(const char* parameterString)
 	fRootNode = new(std::nothrow) Node(st.st_ino, st.st_mode);
 	if (fRootNode == NULL)
 		RETURN_ERROR(B_NO_MEMORY);
-
-	vnode* rootSourceVnode;
-	error = vfs_get_vnode(fSourceFSVolume->id, fRootNode->ID(), true,
-		&rootSourceVnode);
-	if (error != B_OK) {
-		delete fRootNode;
-		fRootNode = NULL;
-		return error;
-	}
-	fRootNode->SetSourceVnode(rootSourceVnode);
+	fRootNode->SetCreationTime(st.st_crtim);
 
 	_InitVnodeOpsFrom(sourceFSNode);
 
@@ -219,7 +217,9 @@ Volume::IsAllowed(const char* name) const
 status_t
 Volume::_SetFilter(const char* include, const char* exclude)
 {
-	if (include != NULL && include[0] != '\0') {
+	// An empty include list means that nothing is visible. Keep it as an
+	// active filter instead of treating it like an absent parameter.
+	if (include != NULL) {
 		fInclude = strdup(include);
 		if (fInclude == NULL)
 			return B_NO_MEMORY;

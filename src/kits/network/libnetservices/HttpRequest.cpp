@@ -30,12 +30,32 @@
 #include <Socket.h>
 #include <SecureSocket.h>
 #include <StackOrHeapArray.h>
+#include <StringList.h>
 #include <ZlibCompressionAlgorithm.h>
 
 using namespace BPrivate::Network;
 
 
 static const int32 kHttpBufferSize = 4096;
+
+// The most a response may send before the end of its header section: its
+// status line and fields are kept in memory.
+static const off_t kMaxResponseHeaderSize = 256 * 1024;
+
+
+// The Referer sent for a request to another URL: without user name,
+// password or fragment (RFC 9110 section 10.1.3).
+static BString
+referer_for(const BUrl& url)
+{
+	BUrl referer(url);
+	referer.SetUserName("");
+	referer.SetPassword("");
+	BString string = referer.UrlString();
+	if (referer.HasFragment())
+		string.Truncate(string.Length() - referer.Fragment().Length() - 1);
+	return string;
+}
 
 
 namespace BPrivate {
@@ -393,8 +413,26 @@ BHttpRequest::_ResetOptions()
 	fOptPostFields = NULL;
 	fOptSetCookies = true;
 	fOptDiscardData = false;
+	fOptStopOnError = false;
 	fOptDisableListener = false;
 	fOptAutoReferer = true;
+}
+
+
+// The host, path and query (and the scheme, through a proxy) go into the
+// request line and the Host field as they are. Parsing a URL string refuses
+// spaces, tabs, CR and LF, but the BUrl setters do not, so a URL built from
+// untrusted parts could add lines of its own to the request. Other control
+// characters are not allowed in a request line either (RFC 9112 section 3).
+static bool
+is_safe_in_request(const BString& string)
+{
+	for (int32 i = 0; i < string.Length(); i++) {
+		unsigned char c = string.ByteAt(i);
+		if (c <= 0x20 || c == 0x7f)
+			return false;
+	}
+	return true;
 }
 
 
@@ -404,6 +442,8 @@ BHttpRequest::_ProtocolLoop()
 	// Initialize the request redirection loop
 	int8 maxRedirs = fOptMaxRedirs;
 	bool newRequest;
+	bool credentialsSent = false;
+		// Retry with credentials only once after a 401 (per URL)
 
 	do {
 		newRequest = false;
@@ -412,11 +452,27 @@ BHttpRequest::_ProtocolLoop()
 		fHeaders.Clear();
 		_ResultHeaders().Clear();
 
+		if (!is_safe_in_request(fUrl.Host()) || !is_safe_in_request(fUrl.Path())
+			|| !is_safe_in_request(fUrl.Request())
+			|| !is_safe_in_request(fUrl.Protocol())) {
+			_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR,
+				"URL with a space or control character: not sent.");
+			return B_BAD_VALUE;
+		}
+
 		BString host = fUrl.Host();
 		int port = fSSL ? 443 : 80;
 
-		if (fUrl.HasPort())
+		if (fUrl.HasPort()) {
 			port = fUrl.Port();
+			// BNetworkAddress would cut a larger port to 16 bits; this also
+			// covers a redirect to such a URL.
+			if (port < 0 || port > 65535) {
+				_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR,
+					"Port out of range: %d.", port);
+				return B_BAD_VALUE;
+			}
+		}
 
 		if (fContext->UseProxy() && !fSSL) {
 			host = fContext->GetProxyHost();
@@ -440,7 +496,7 @@ BHttpRequest::_ProtocolLoop()
 
 		// Prepare the referer for the next request if needed
 		if (fOptAutoReferer)
-			fOptReferer = fUrl.UrlString();
+			fOptReferer = referer_for(fUrl);
 
 		switch (StatusCodeClass(fResult.StatusCode())) {
 			case B_HTTP_STATUS_CLASS_INFORMATIONAL:
@@ -481,12 +537,20 @@ BHttpRequest::_ProtocolLoop()
 
 					if (--maxRedirs > 0) {
 						newRequest = true;
+						credentialsSent = false;
 
 						// Redirections may need a switch from http to https.
 						if (fUrl.Protocol() == "https")
 							fSSL = true;
 						else if (fUrl.Protocol() == "http")
 							fSSL = false;
+
+						// No Referer from https to http (RFC 9110
+						// section 10.1.3)
+						if (fOptAutoReferer && !fSSL
+							&& fOptReferer.IStartsWith("https:")) {
+							fOptReferer = "";
+						}
 
 						_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT,
 							"Following: %s\n",
@@ -516,7 +580,8 @@ BHttpRequest::_ProtocolLoop()
 					}
 
 					newRequest = false;
-					if (fOptUsername.Length() > 0 && status == B_OK) {
+					if (fOptUsername.Length() > 0 && status == B_OK
+						&& !credentialsSent) {
 						// If we received an username and password, add them
 						// to the request. This will either change the
 						// credentials for an existing request, or set them
@@ -528,6 +593,7 @@ BHttpRequest::_ProtocolLoop()
 						authentication->SetUserName(fOptUsername);
 						authentication->SetPassword(fOptPassword);
 						newRequest = true;
+						credentialsSent = true;
 					}
 				}
 				break;
@@ -549,6 +615,33 @@ BHttpRequest::_ProtocolLoop()
 		return B_RESOURCE_NOT_FOUND;
 
 	return B_OK;
+}
+
+
+// The codings of all the fields called name, in order, lower-cased. Each
+// field is a comma-separated list, and coding names are case-insensitive
+// (RFC 9110 sections 5.3 and 8.4.1, RFC 9112 section 7).
+static void
+get_codings(const BHttpHeaders& headers, const char* name,
+	BStringList& codings)
+{
+	for (int32 i = 0; i < headers.CountHeaders(); i++) {
+		const BHttpHeader& header = headers.HeaderAt(i);
+		if (!header.NameIs(name))
+			continue;
+
+		BStringList list;
+		BString(header.Value()).Split(",", true, list);
+		for (int32 j = 0; j < list.CountStrings(); j++) {
+			BString coding(list.StringAt(j));
+			int32 parameters = coding.FindFirst(';');
+			if (parameters >= 0)
+				coding.Truncate(parameters);
+			coding.Trim().ToLower();
+			if (!coding.IsEmpty())
+				codings.Add(coding);
+		}
+	}
 }
 
 
@@ -610,6 +703,7 @@ BHttpRequest::_MakeRequest()
 	off_t bytesTotal = 0;
 	size_t previousBufferSize = 0;
 	off_t bytesUnpacked = 0;
+	off_t headerBytesReceived = 0;
 	char* inputTempBuffer = new(std::nothrow) char[kHttpBufferSize];
 	ArrayDeleter<char> inputTempBufferDeleter(inputTempBuffer);
 	ssize_t inputTempSize = kHttpBufferSize;
@@ -649,6 +743,9 @@ BHttpRequest::_MakeRequest()
 
 		previousBufferSize = fInputBuffer.Size();
 
+		if (fRequestStatus < kRequestHeadersReceived && bytesRead > 0)
+			headerBytesReceived += bytesRead;
+
 		if (fRequestStatus < kRequestStatusReceived) {
 			_ParseStatus();
 
@@ -672,6 +769,16 @@ BHttpRequest::_MakeRequest()
 		if (fRequestStatus < kRequestHeadersReceived) {
 			_ParseHeaders();
 
+			// Checked once the data is parsed: the read that ends the header
+			// section may also hold the start of the body.
+			if (fRequestStatus < kRequestHeadersReceived
+				&& headerBytesReceived > kMaxResponseHeaderSize) {
+				_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR,
+					"Response header section too large.");
+				readError = B_BAD_DATA;
+				break;
+			}
+
 			if (fRequestStatus >= kRequestHeadersReceived) {
 				_ResultHeaders() = fHeaders;
 
@@ -690,10 +797,24 @@ BHttpRequest::_MakeRequest()
 					fListener->HeadersReceived(this);
 
 
-				if (BString(fHeaders["Transfer-Encoding"]) == "chunked")
+				// The body is chunked if chunked is the last transfer coding
+				// (RFC 9112 section 6.3). Other codings are not asked for.
+				BStringList transferCodings;
+				get_codings(fHeaders, "Transfer-Encoding", transferCodings);
+				int32 transferCount = transferCodings.CountStrings();
+				if (transferCount > 0
+					&& transferCodings.StringAt(transferCount - 1) == "chunked")
 					readByChunks = true;
 
-				BString contentEncoding(fHeaders["Content-Encoding"]);
+				// Only one content coding can be undone. x-gzip is gzip
+				// (RFC 9110 section 8.4.1.3).
+				BStringList contentCodings;
+				get_codings(fHeaders, "Content-Encoding", contentCodings);
+				BString contentEncoding;
+				if (contentCodings.CountStrings() == 1)
+					contentEncoding = contentCodings.StringAt(0);
+				if (contentEncoding == "x-gzip")
+					contentEncoding = "gzip";
 				// We don't advertise "deflate" support (see above), but we
 				// still try to decompress it, if a server ever sends a deflate
 				// stream despite it not being in our Accept-Encoding list.
@@ -709,8 +830,11 @@ BHttpRequest::_MakeRequest()
 					decompressingStreamDeleter.SetTo(decompressingStream);
 				}
 
+				// With a Transfer-Encoding, Content-Length is to be ignored
+				// (RFC 9112 section 6.3): the body ends with the last chunk,
+				// or when the connection closes.
 				int32 index = fHeaders.HasHeader("Content-Length");
-				if (index != B_ERROR)
+				if (index != B_ERROR && transferCount == 0)
 					bytesTotal = atoll(fHeaders.HeaderAt(index).Value());
 				else
 					bytesTotal = -1;
@@ -909,7 +1033,12 @@ BHttpRequest::_ParseStatus()
 	statusLine.CopyInto(statusCodeStr, 9, 3);
 	_SetResultStatusCode(atoi(statusCodeStr.String()));
 
-	statusLine.CopyInto(_ResultStatusText(), 13, statusLine.Length() - 13);
+	// The reason phrase is optional (RFC 9112 section 4): "HTTP/1.1 200"
+	// has none.
+	if (statusLine.Length() > 13)
+		statusLine.CopyInto(_ResultStatusText(), 13, statusLine.Length() - 13);
+	else
+		_ResultStatusText().Truncate(0);
 
 	_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Status line received: Code %d (%s)",
 		atoi(statusCodeStr.String()), _ResultStatusText().String());
@@ -1030,8 +1159,10 @@ BHttpRequest::_SerializeHeaders()
 			}
 
 			BString request(fRequestMethod);
-			outputHeaders.AddHeader("Authorization",
-				authentication.Authorization(fUrl, request));
+			BString authorization
+				= authentication.Authorization(fUrl, request);
+			if (!authorization.IsEmpty())
+				outputHeaders.AddHeader("Authorization", authorization);
 		}
 	}
 
@@ -1150,7 +1281,8 @@ BHttpRequest::_SendPostData()
 								B_READ_ONLY);
 							char readBuffer[kHttpBufferSize];
 							ssize_t readSize;
-							off_t totalSize;
+							off_t totalSize = 0;
+							off_t sent = 0;
 
 							if (upFile.GetSize(&totalSize) != B_OK)
 								ASSERT(0);
@@ -1159,10 +1291,12 @@ BHttpRequest::_SendPostData()
 								sizeof(readBuffer));
 							while (readSize > 0) {
 								fSocket->Write(readBuffer, readSize);
+								sent += readSize;
+								if (fListener != NULL)
+									fListener->UploadProgress(this, sent,
+										std::max((off_t)0, totalSize));
 								readSize = upFile.Read(readBuffer,
 									sizeof(readBuffer));
-								fListener->UploadProgress(this, readSize,
-									std::max((off_t)0, totalSize));
 							}
 
 							break;
@@ -1245,13 +1379,14 @@ bool
 BHttpRequest::_CertificateVerificationFailed(BCertificate& certificate,
 	const char* message)
 {
-	if (fContext->HasCertificateException(certificate))
+	if (fContext->HasCertificateException(certificate, fUrl))
 		return true;
 
 	if (fListener != NULL
 		&& fListener->CertificateVerificationFailed(this, certificate, message)) {
 		// User asked us to continue anyway, let's add a temporary exception for this certificate
-		fContext->AddCertificateException(certificate);
+		// and this origin
+		fContext->AddCertificateException(certificate, fUrl);
 		return true;
 	}
 

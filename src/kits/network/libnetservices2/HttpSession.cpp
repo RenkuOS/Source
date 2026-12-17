@@ -86,6 +86,10 @@ public:
 	int32 Id() const noexcept { return fResult->id; }
 	bool CanCancel() const noexcept { return fResult->CanCancel(); }
 
+	// Inactivity timeout (the request's Timeout(), per read or write)
+	bigtime_t Deadline() const noexcept { return fDeadline; }
+	void ResetDeadline() noexcept;
+
 	// Message helper
 	void SendMessage(uint32 what, std::function<void(BMessage&)> dataFunc = nullptr) const;
 
@@ -111,13 +115,17 @@ private:
 	// Receive state
 	BHttpStatus fStatus;
 	BHttpFields fFields;
+	bool fResponseStarted = false;
 
 	// Redirection
 	bool fMightRedirect = false;
-	int8 fRemainingRedirects;
+	uint8 fRemainingRedirects;
 
 	// Connection counter
 	std::unique_ptr<int32, CounterDeleter> fConnectionCounter;
+
+	// Inactivity timeout
+	bigtime_t fDeadline = B_INFINITE_TIMEOUT;
 };
 
 
@@ -344,6 +352,7 @@ BHttpSession::Impl::ControlThreadFunc(void* arg)
 
 
 static constexpr uint16 EVENT_CANCELLED = 0x4000;
+static constexpr uint16 EVENT_TIMED_OUT = 0x2000;
 
 
 /*static*/ status_t
@@ -356,10 +365,26 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 		object_wait_info{data->fDataQueueSem, B_OBJECT_TYPE_SEMAPHORE, B_EVENT_ACQUIRE_SEMAPHORE});
 
 	while (true) {
-		if (auto status = wait_for_objects(data->objectList.data(), data->objectList.size());
-			status == B_INTERRUPTED)
+		// Wake up for the earliest inactivity deadline, if there is one
+		bigtime_t deadline = B_INFINITE_TIMEOUT;
+		for (const auto& entry: data->connectionMap)
+			deadline = std::min(deadline, entry.second.Deadline());
+
+		ssize_t status;
+		if (deadline == B_INFINITE_TIMEOUT) {
+			status = wait_for_objects(data->objectList.data(),
+				data->objectList.size());
+		} else {
+			status = wait_for_objects_etc(data->objectList.data(),
+				data->objectList.size(), B_ABSOLUTE_TIMEOUT, deadline);
+		}
+		if (status == B_INTERRUPTED)
 			continue;
-		else if (status < 0) {
+		else if (status == B_TIMED_OUT || status == B_WOULD_BLOCK) {
+			// Nothing happened; the expired requests are handled below
+			for (auto& item: data->objectList)
+				item.events = 0;
+		} else if (status < 0) {
 			// Something went inexplicably wrong
 			throw BSystemError("wait_for_objects()", status);
 		}
@@ -382,6 +407,7 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 				auto request = std::move(data->fDataQueue.front());
 				data->fDataQueue.pop_front();
 				auto socket = request.Socket();
+				request.ResetDeadline();
 
 				data->connectionMap.insert(std::make_pair(socket, std::move(request)));
 
@@ -393,16 +419,19 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 			for (auto id: data->fCancelList) {
 				// To cancel, we set a special event status on the
 				// object_wait_info list so that we can handle it below.
-				// Also: the first item in the waitlist is always the semaphore
-				// so the fun starts at offset 1.
-				size_t offset = 0;
+				// Find the entry by socket: new requests are appended to the
+				// list, so it need not be in connectionMap (socket) order.
 				for (auto it = data->connectionMap.cbegin(); it != data->connectionMap.cend();
 					it++) {
-					offset++;
-					if (it->second.Id() == id) {
-						data->objectList[offset].events = EVENT_CANCELLED;
-						break;
+					if (it->second.Id() != id)
+						continue;
+					for (auto& item: data->objectList) {
+						if (item.type == B_OBJECT_TYPE_FD && item.object == it->first) {
+							item.events = EVENT_CANCELLED;
+							break;
+						}
 					}
+					break;
 				}
 			}
 			data->fCancelList.clear();
@@ -410,6 +439,16 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 		} else if ((data->objectList[0].events & B_EVENT_INVALID) == B_EVENT_INVALID) {
 			// The semaphore has been deleted. Start the cleanup
 			break;
+		}
+
+		// Requests with nothing to do past their deadline have timed out
+		bigtime_t now = system_time();
+		for (auto& item: data->objectList) {
+			if (item.type != B_OBJECT_TYPE_FD || item.events != 0)
+				continue;
+			auto it = data->connectionMap.find(item.object);
+			if (it != data->connectionMap.end() && it->second.Deadline() <= now)
+				item.events = EVENT_TIMED_OUT;
 		}
 
 		// Process all objects that are ready
@@ -426,6 +465,9 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 					request.SetError(std::current_exception());
 					error = true;
 				}
+
+				if (!error)
+					request.ResetDeadline();
 
 				// End failed writes
 				if (error) {
@@ -446,15 +488,25 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 				} catch (const Redirect& r) {
 					// Request is redirected, send back to the controlThread
 					// Move existing request into a new request and hand over to the control queue
-					auto lock = AutoLocker<BLocker>(data->fLock);
-					data->fControlQueue.emplace_back(request, r);
-					release_sem(data->fControlQueueSem);
+					try {
+						auto lock = AutoLocker<BLocker>(data->fLock);
+						data->fControlQueue.emplace_back(request, r);
+						release_sem(data->fControlQueueSem);
+					} catch (...) {
+						// The new URL cannot be used (SetUrl() threw, for
+						// example for an ftp: URL). The sibling handler below
+						// does not catch what is thrown in this one.
+						request.SetError(std::current_exception());
+					}
 
 					finished = true;
 				} catch (...) {
 					request.SetError(std::current_exception());
 					finished = true;
 				}
+
+				if (!finished)
+					request.ResetDeadline();
 
 				if (finished) {
 					// Clean up finished requests; including redirected requests
@@ -479,6 +531,19 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 				request.Disconnect();
 				try {
 					throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::Canceled);
+				} catch (...) {
+					request.SetError(std::current_exception());
+				}
+				data->connectionMap.erase(item.object);
+				release_sem(data->fControlQueueSem);
+					// wake up control thread; there may queued requests unblocked.
+				resizeObjectList = true;
+			} else if ((item.events & EVENT_TIMED_OUT) == EVENT_TIMED_OUT) {
+				auto& request = data->connectionMap.find(item.object)->second;
+				request.Disconnect();
+				try {
+					throw BNetworkRequestError(__PRETTY_FUNCTION__,
+						BNetworkRequestError::NetworkError, B_TIMED_OUT);
 				} catch (...) {
 					request.SetError(std::current_exception());
 				}
@@ -690,7 +755,7 @@ BHttpSession::Request::Request(Request& original, const BHttpSession::Redirect& 
 		fRequest.ClearRequestBody();
 	}
 
-	fRemainingRedirects = original.fRemainingRedirects--;
+	fRemainingRedirects = original.fRemainingRedirects - 1;
 
 	// inform the parser when we do a HEAD request, so not to expect content
 	if (fRequest.Method() == BHttpMethod::Head)
@@ -837,6 +902,23 @@ BHttpSession::Request::TransferRequest()
 bool
 BHttpSession::Request::ReceiveResult()
 {
+	// A status or field line can only be parsed once it is all in the buffer.
+	// If the buffer is full without a complete line, make room for a longer
+	// one, up to kMaxHeaderLineSize.
+	if (fParser.State() == HttpInputStreamState::StatusLine
+		|| fParser.State() == HttpInputStreamState::Fields) {
+		fBuffer.Flush();
+		if (fBuffer.RemainingBytes() == fBuffer.Capacity()) {
+			if (fBuffer.Capacity() >= static_cast<size_t>(kMaxHeaderLineSize)) {
+				throw BNetworkRequestError(__PRETTY_FUNCTION__,
+					BNetworkRequestError::ProtocolError,
+					"A status or header line is too long");
+			}
+			fBuffer.Reserve(std::min(fBuffer.Capacity() * 2,
+				static_cast<size_t>(kMaxHeaderLineSize)));
+		}
+	}
+
 	// First: stream data from the socket
 	auto bytesRead = fBuffer.ReadFrom(fSocket.get());
 
@@ -846,12 +928,14 @@ BHttpSession::Request::ReceiveResult()
 	auto readEnd = bytesRead == 0;
 
 	// Parse the content in the buffer
+parseResponse:
 	switch (fParser.State()) {
 		case HttpInputStreamState::StatusLine:
 		{
-			if (fBuffer.RemainingBytes() == static_cast<size_t>(bytesRead)) {
-				// In the initial run, the bytes in the buffer will match the bytes read to indicate
-				// the response has started.
+			if (!fResponseStarted && fBuffer.RemainingBytes() > 0) {
+				// The first bytes of the response have arrived. Not again for
+				// the final response after an interim (1xx) one.
+				fResponseStarted = true;
 				SendMessage(UrlEvent::ResponseStarted);
 			}
 
@@ -893,7 +977,9 @@ BHttpSession::Request::ReceiveResult()
 					return true;
 				}
 
-				if (!fMightRedirect) {
+				const bool interim
+					= fStatus.StatusClass() == BHttpStatusClass::Informational;
+				if (!fMightRedirect && !interim) {
 					// we are not redirecting and there is no error, so inform listeners
 					SendMessage(UrlEvent::HttpStatus, [this](BMessage& msg) {
 						msg.AddInt16(UrlEventData::HttpStatusCode, fStatus.code);
@@ -921,6 +1007,14 @@ BHttpSession::Request::ReceiveResult()
 						"Response did not include a complete header section");
 				}
 				break;
+			}
+
+			if (fParser.State() == HttpInputStreamState::StatusLine) {
+				// That was an interim (1xx) response: drop its fields and parse
+				// the final response, which may already be in the buffer, so do
+				// not wait for the socket.
+				fFields.MakeEmpty();
+				goto parseResponse;
 			}
 
 			// The headers have been received, now set up the rest of the response handling
@@ -1043,6 +1137,25 @@ void
 BHttpSession::Request::Disconnect() noexcept
 {
 	fSocket->Disconnect();
+}
+
+
+/*!
+	\brief Start the inactivity timeout again from now.
+
+	The request's Timeout() is the longest it may go without being able to
+	send or receive anything. An infinite or non-positive timeout means no
+	limit.
+*/
+void
+BHttpSession::Request::ResetDeadline() noexcept
+{
+	bigtime_t timeout = fRequest.Timeout();
+	bigtime_t now = system_time();
+	if (timeout <= 0 || timeout >= B_INFINITE_TIMEOUT - now)
+		fDeadline = B_INFINITE_TIMEOUT;
+	else
+		fDeadline = now + timeout;
 }
 
 

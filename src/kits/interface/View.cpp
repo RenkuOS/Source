@@ -63,6 +63,7 @@
 #include <ToolTip.h>
 #include <ToolTipManager.h>
 #include <TokenSpace.h>
+#include <UnarchivingPrivate.h>
 #include <ViewPrivate.h>
 
 using std::nothrow;
@@ -759,12 +760,37 @@ BView::AllUnarchived(const BMessage* from)
 
 	for (int32 i = 0; err == B_OK && i < count; i++) {
 		BView* child;
-		err = unarchiver.FindObject<BView>("_views", i, child);
+		err = unarchiver.FindObject<BView>("_views", i,
+			BUnarchiver::B_DONT_ASSUME_OWNERSHIP, child);
+		if (err != B_OK)
+			break;
+
+		// BTabView::AllUnarchived() adds the views of its tabs to its
+		// container view before the container's AllUnarchived() runs.
+		if (child != NULL && child->fParent == this)
+			continue;
+
+		// The archive may come from another team: it may name no view, a
+		// view that has a parent, a view that another object owns (the view
+		// of a tab), or this view or one above it. _AddChild() cannot take
+		// some of them, and the others would be deleted twice.
+		if (child == NULL || child->fParent != NULL
+			|| BPrivate::Archiving::IsOwned(from, child)) {
+			err = B_BAD_DATA;
+			break;
+		}
+		for (BView* view = this; view != NULL; view = view->fParent) {
+			if (view == child)
+				err = B_BAD_DATA;
+		}
 		if (err == B_OK)
 			err = _AddChild(child, NULL) ? B_OK : B_ERROR;
+		if (err == B_OK)
+			unarchiver.AssumeOwnership(child);
 	}
 
-	if (err == B_OK) {
+	// Archive() adds the layout only to deep archives.
+	if (err == B_OK && from->HasInt32(kLayoutField)) {
 		BLayout*& layout = fLayoutData->fLayout;
 		err = unarchiver.FindObject(kLayoutField, layout);
 		if (err == B_OK && layout) {
@@ -5122,8 +5148,13 @@ BView::_RemoveSelf()
 void
 BView::_RemoveLayoutItemsFromLayout(bool deleteItems)
 {
-	if (fParent == NULL || fParent->fLayoutData->fLayout == NULL)
+	// A view that is deleted takes its layout items with it, wherever it
+	// is: they point to it. A layout without a target view, or a layout
+	// from an archive, can have items for views without a parent.
+	if (!deleteItems
+		&& (fParent == NULL || fParent->fLayoutData->fLayout == NULL)) {
 		return;
+	}
 
 	int32 index = fLayoutData->fLayoutItems.CountItems();
 	while (index-- > 0) {

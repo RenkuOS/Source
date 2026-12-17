@@ -194,6 +194,7 @@ public:
 
 			void				AddReadRequest(ReadRequest& request);
 			void				RemoveReadRequest(ReadRequest& request);
+			bool				IsFirstReadRequest(ReadRequest& request);
 			status_t			WaitForReadRequest(ReadRequest& request);
 
 			void				NotifyBytesRead(bool wasFull, size_t bytes);
@@ -387,7 +388,7 @@ RingBuffer::Read(void* data, size_t length, bool isUser, bool* wasFull)
 
 		// move the read head forwards
 		if ((uint32)atomic_test_and_set((int32*)&fReadHead,
-				(readHead + length) % fBufferSize, readHead) == readHead)
+				(readHead + readable) % fBufferSize, readHead) == readHead)
 			break;
 
 		readable = 0;
@@ -603,14 +604,24 @@ Inode::ReadDataFromBuffer(void* data, size_t* _length, bool nonBlocking,
 	size_t dataSize = *_length;
 	*_length = 0;
 
-	// wait until our request is first in queue
+	// wait until our request is first in queue: RingBuffer::Read() supports
+	// only one reader at a time
 	status_t error;
-	if (fReadRequests.Head() != &request) {
+	while (!IsFirstReadRequest(request)) {
 		if (nonBlocking)
 			return B_WOULD_BLOCK;
 
 		TRACE("Inode %p::%s(): wait for request %p to become the first "
 			"request.\n", this, __FUNCTION__, &request);
+
+		// A request starts out notified, so WaitForReadRequest() would return
+		// at once. Clear that first, then check again, so that the
+		// notification sent to the new first request is not missed.
+		request.SetNotified(false);
+		if (IsFirstReadRequest(request)) {
+			request.SetNotified(true);
+			break;
+		}
 
 		error = WaitForReadRequest(request);
 		if (error != B_OK)
@@ -679,6 +690,14 @@ Inode::RemoveReadRequest(ReadRequest& request)
 }
 
 
+bool
+Inode::IsFirstReadRequest(ReadRequest& request)
+{
+	InterruptsSpinLocker _(fReadRequestsLock);
+	return fReadRequests.Head() == &request;
+}
+
+
 status_t
 Inode::WaitForReadRequest(ReadRequest& request)
 {
@@ -738,12 +757,12 @@ Inode::NotifyBytesRead(bool wasFull, size_t bytes)
 void
 Inode::NotifyReadDone()
 {
-	// notify next reader, if there's still something to be read
-	if (fBuffer.Readable() > 0) {
-		InterruptsSpinLocker _(fReadRequestsLock);
-		if (ReadRequest* request = fReadRequests.First())
-			request->Notify();
-	}
+	// Notify the next reader: it is now the first request, and waits for that
+	// in ReadDataFromBuffer() even if there is nothing to be read (it must
+	// then see that the last writer is gone, or wait for data itself).
+	InterruptsSpinLocker _(fReadRequestsLock);
+	if (ReadRequest* request = fReadRequests.First())
+		request->Notify();
 }
 
 

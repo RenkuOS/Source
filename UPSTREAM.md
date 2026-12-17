@@ -71,6 +71,7 @@ before it's imported, never cherry-picked verbatim, and the rework is named in i
 | 2026-11-30 | `14fbf43015` | ArchitectureRules: disable error for warning unused-local-typedefs with gcc15 | Keeps the unused-local-typedefs warning from failing the kernel, kernel add-on, and boot loader builds (#716) |
 | 2026-11-30 | `091337982a` | gutenprint: disable warning for gcc15 | Adds `-Wno-sign-compare` for the C++ code of this driver (#716) |
 | 2026-11-30 | `bcd36485e0` | cortex: fix gcc15 warning: unused return value | Casts an intentionally ignored `remove()` result to void (#716) |
+| 2026-12-15 | `9434f6fb93` | btrfs: Fix xattrs traversal | Reading a btrfs extended attribute copied its value to the caller's buffer with `memcpy()` instead of `user_memcpy()`, and listing a file's attributes showed none because the iterator starts at the beginning of the tree and stepped backward from there. Applied over #1357, which changed the same lines in `Attribute::Read()`: the conflict was resolved by keeping #1357's length clamp and taking upstream's `user_memcpy()` call. Our follow-up commit frees the entry buffer when `user_memcpy()` fails, which the import does not |
 
 ## Declined
 

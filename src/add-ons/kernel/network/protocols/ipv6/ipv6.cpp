@@ -15,6 +15,8 @@
 #include <net_datalink.h>
 #include <net_datalink_protocol.h>
 #include <net_device.h>
+#include <net/if_dl.h>
+#include <net/if_types.h>
 #include <net_protocol.h>
 #include <net_stack.h>
 #include <NetBufferUtilities.h>
@@ -172,6 +174,8 @@ class RawSocket
 	: public DoublyLinkedListLinkImpl<RawSocket>, public DatagramSocket<> {
 public:
 							RawSocket(net_socket* socket);
+
+			void			Close();
 };
 
 
@@ -245,6 +249,38 @@ static mutex sMulticastGroupsLock;
 typedef MultiHashTable<MulticastStateHash> MulticastState;
 static MulticastState* sMulticastState;
 
+static IPv6Multicast::InterfaceRelease* sPendingInterfaceReleases;
+
+
+/*!	Locks sMulticastGroupsLock, and releases the interface references that
+	multicast groups gave up while it was held once it is unlocked again.
+	Releasing the last reference destroys the interface, which unregisters
+	its device handlers and so takes the device's receive lock, while
+	deliver_multicast() takes sMulticastGroupsLock with that lock held.
+	Use it wherever a group can be deleted.
+*/
+class MulticastGroupsLocker {
+public:
+	MulticastGroupsLocker()
+	{
+		mutex_lock(&sMulticastGroupsLock);
+	}
+
+	~MulticastGroupsLocker()
+	{
+		IPv6Multicast::InterfaceRelease* release = sPendingInterfaceReleases;
+		sPendingInterfaceReleases = NULL;
+		mutex_unlock(&sMulticastGroupsLock);
+
+		while (release != NULL) {
+			IPv6Multicast::InterfaceRelease* next = release->next;
+			sDatalinkModule->put_interface(release->interface);
+			delete release;
+			release = next;
+		}
+	}
+};
+
 static net_protocol_module_info* sReceivingProtocol[256];
 static mutex sReceivingProtocolLock;
 
@@ -315,6 +351,19 @@ RawSocket::RawSocket(net_socket* socket)
 	:
 	DatagramSocket<>("ipv6 raw socket", socket)
 {
+}
+
+
+/*!	Wakes the readers still blocked in the socket, which is going away: they
+	see EBADF. The socket itself is deleted with the protocol, once nobody
+	can be using it anymore.
+*/
+void
+RawSocket::Close()
+{
+	AutoLocker _(fLock);
+	fSocket->error = EBADF;
+	WakeAll();
 }
 
 
@@ -975,6 +1024,35 @@ fill_sockaddr_in6(sockaddr_in6* target, const in6_addr &address)
 }
 
 
+static bool
+is_invalid_source_address(const in6_addr& source, const in6_addr& destination,
+	net_buffer* buffer, bool wasLocallyDelivered)
+{
+	// A multicast source is never valid (RFC 4291 2.7), and any reply or
+	// ICMP error would go to a multicast address.
+	if (IN6_IS_ADDR_MULTICAST(&source))
+		return true;
+
+	if (IN6_IS_ADDR_LOOPBACK(&source)) {
+		const sockaddr_dl* sourceLink = (const sockaddr_dl*)buffer->source;
+		if (!wasLocallyDelivered
+			&& (buffer->source == NULL || sourceLink->sdl_family != AF_LINK
+				|| sourceLink->sdl_type != IFT_LOOP
+				|| sourceLink->sdl_index != buffer->index))
+			return true;
+	}
+
+	// The unspecified address may only be used as a source while a node
+	// bootstraps (RFC 4291 2.5.2); all such traffic, like duplicate address
+	// detection (RFC 4862), targets multicast destinations.
+	if (IN6_IS_ADDR_UNSPECIFIED(&source)
+		&& !IN6_IS_ADDR_MULTICAST(&destination))
+		return true;
+
+	return false;
+}
+
+
 status_t
 IPv6Multicast::JoinGroup(IPv6GroupInterface* state)
 {
@@ -1005,13 +1083,19 @@ IPv6Multicast::LeaveGroup(IPv6GroupInterface* state)
 
 
 net_interface*
-IPv6Multicast::AcquireInterface(net_interface* interface)
+IPv6Multicast::AcquireInterface(net_interface* interface,
+	InterfaceRelease* release)
 {
+	ASSERT_LOCKED_MUTEX(&sMulticastGroupsLock);
+
 	net_interface* acquired = sDatalinkModule->get_interface(sDomain,
 		interface->index);
 	if (acquired != interface) {
 		// the interface is going away, or the index has been reused
-		sDatalinkModule->put_interface(acquired);
+		if (acquired != NULL)
+			ReleaseInterface(acquired, release);
+		else
+			delete release;
 		return NULL;
 	}
 
@@ -1019,10 +1103,18 @@ IPv6Multicast::AcquireInterface(net_interface* interface)
 }
 
 
+/*!	Gives up an interface reference. It is released, and \a release freed,
+	when the MulticastGroupsLocker that holds sMulticastGroupsLock unlocks.
+*/
 void
-IPv6Multicast::ReleaseInterface(net_interface* interface)
+IPv6Multicast::ReleaseInterface(net_interface* interface,
+	InterfaceRelease* release)
 {
-	sDatalinkModule->put_interface(interface);
+	ASSERT_LOCKED_MUTEX(&sMulticastGroupsLock);
+
+	release->interface = interface;
+	release->next = sPendingInterfaceReleases;
+	sPendingInterfaceReleases = release;
 }
 
 
@@ -1067,7 +1159,7 @@ ipv6_delta_membership(ipv6_protocol* protocol, int option,
 	net_interface* interface, const in6_addr* groupAddr,
 	const in6_addr* sourceAddr)
 {
-	MutexLocker _(sMulticastGroupsLock);
+	MulticastGroupsLocker _;
 
 	IPv6MulticastFilter &filter = protocol->multicast_filter;
 	IPv6GroupInterface* state = NULL;
@@ -1090,6 +1182,29 @@ ipv6_delta_membership(ipv6_protocol* protocol, int option,
 		return status;
 
 	status = ipv6_delta_group(state, option, interface, sourceAddr);
+	filter.ReturnState(state);
+	return status;
+}
+
+
+/*!	Leaves the group \a protocol joined on the interface with the given
+	index, using the interface the group holds. It works when that index no
+	longer gives an interface: while it goes down (ndp_remove_local() leaves
+	the solicited-node groups then) or after it was removed.
+*/
+static status_t
+ipv6_leave_group(ipv6_protocol* protocol, uint32 interfaceIndex,
+	const in6_addr* groupAddr)
+{
+	MulticastGroupsLocker _;
+
+	IPv6MulticastFilter &filter = protocol->multicast_filter;
+	IPv6GroupInterface* state = filter.FindState(*groupAddr, interfaceIndex);
+	if (state == NULL)
+		return B_DEVICE_NOT_FOUND;
+
+	status_t status = ipv6_delta_group(state, IPV6_LEAVE_GROUP,
+		state->Interface(), NULL);
 	filter.ReturnState(state);
 	return status;
 }
@@ -1129,8 +1244,14 @@ ipv6_delta_membership(ipv6_protocol* protocol, int option,
 	else
 		interface = sDatalinkModule->get_interface(sDomain, interfaceIndex);
 
-	if (interface == NULL)
+	if (interface == NULL) {
+		// get_interface() refuses an interface that is going down, so a
+		// group joined on it could never be left, and its reference would
+		// keep the interface from being freed
+		if (option == IPV6_LEAVE_GROUP && interfaceIndex != 0)
+			return ipv6_leave_group(protocol, interfaceIndex, groupAddr);
 		return B_DEVICE_NOT_FOUND;
+	}
 
 	status_t status = ipv6_delta_membership(protocol, option, interface,
 		groupAddr, sourceAddr);
@@ -1259,7 +1380,7 @@ ipv6_protocol::~ipv6_protocol()
 	delete raw;
 	delete multicast_address;
 
-	MutexLocker _(sMulticastGroupsLock);
+	MulticastGroupsLocker _;
 	multicast_filter.ClearStates();
 }
 
@@ -1276,8 +1397,11 @@ ipv6_close(net_protocol* _protocol)
 
 	MutexLocker locker(sRawSocketsLock);
 	sRawSockets.Remove(raw);
-	delete raw;
-	protocol->raw = NULL;
+	locker.Unlock();
+
+	// A reader may still be blocked in the socket: wake it, and leave the
+	// socket to the protocol's destructor.
+	raw->Close();
 
 	return B_OK;
 }
@@ -1737,6 +1861,8 @@ ipv6_receive_data(net_buffer* buffer)
 {
 	TRACE("ReceiveData(%p [%" B_PRIu32 " bytes])", buffer, buffer->size);
 
+	bool wasLocallyDelivered = buffer->interface_address != NULL;
+
 	NetBufferHeaderReader<IPv6Header> bufferHeader(buffer);
 	if (bufferHeader.Status() != B_OK)
 		return bufferHeader.Status();
@@ -1749,11 +1875,6 @@ ipv6_receive_data(net_buffer* buffer)
 
 	uint32 packetLength = header.PayloadLength() + sizeof(ip6_hdr);
 	if (packetLength > buffer->size)
-		return B_BAD_DATA;
-
-	// A multicast source is never valid (RFC 4291 2.7), and any reply or
-	// ICMP error would go to a multicast address.
-	if (IN6_IS_ADDR_MULTICAST(&header.Src()))
 		return B_BAD_DATA;
 
 	// lower layers notion of Broadcast or Multicast have no relevance to us
@@ -1786,6 +1907,14 @@ ipv6_receive_data(net_buffer* buffer)
 
 		// copy over special address types (MSG_BCAST or MSG_MCAST):
 		buffer->msg_flags |= matchedAddressType;
+	}
+
+	if (is_invalid_source_address(header.Src(), header.Dst(), buffer,
+			wasLocallyDelivered)) {
+		char srcbuf[INET6_ADDRSTRLEN];
+		ip6_sprintf(&header.Src(), srcbuf);
+		TRACE("  ipv6_receive_data(): invalid source address %s", srcbuf);
+		return B_BAD_DATA;
 	}
 
 	// set net_buffer's source/destination address

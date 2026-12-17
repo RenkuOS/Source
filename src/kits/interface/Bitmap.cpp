@@ -1088,6 +1088,12 @@ BBitmap::_InitObject(BRect bounds, color_space colorSpace, uint32 flags,
 		else if (bytesPerRow < bpr)
 // NOTE: How does R5 behave?
 			error = B_BAD_VALUE;
+		else if ((int64)bytesPerRow * (bounds.IntegerHeight() + 1) > INT_MAX) {
+			// The size below is computed in int32 and would wrap around (the
+			// app_server refuses such bitmaps too); bytesPerRow can come
+			// from an archive of another team.
+			error = B_BAD_VALUE;
+		}
 	}
 	// allocate the bitmap buffer
 	if (error == B_OK) {

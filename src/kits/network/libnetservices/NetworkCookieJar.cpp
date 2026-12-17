@@ -10,6 +10,7 @@
 
 #include <new>
 #include <stdio.h>
+#include <string.h>
 
 #include <HashMap.h>
 #include <HashString.h>
@@ -30,6 +31,26 @@ using namespace BPrivate::Network;
 
 
 const char* kArchivedCookieMessageName = "be:cookie";
+
+
+// Deletes the cookie lists and the map. The cookies must be deleted first.
+static void
+delete_cookie_lists(BNetworkCookieHashMap* map)
+{
+	if (map == NULL)
+		return;
+
+	map->Lock();
+
+	BNetworkCookieHashMap::Iterator it = map->GetIterator();
+	while (it.HasNext()) {
+		BNetworkCookieList* list = it.Next().value;
+		list->LockForWriting();
+		delete list;
+	}
+
+	delete map;
+}
 
 
 BNetworkCookieJar::BNetworkCookieJar()
@@ -82,16 +103,7 @@ BNetworkCookieJar::~BNetworkCookieJar()
 	for (Iterator it = GetIterator(); it.Next() != NULL;)
 		delete it.Remove();
 
-	fCookieHashMap->Lock();
-
-	PrivateHashMap::Iterator it = fCookieHashMap->GetIterator();
-	while (it.HasNext()) {
-		BNetworkCookieList* list = it.Next().value;
-		list->LockForWriting();
-		delete list;
-	}
-
-	delete fCookieHashMap;
+	delete_cookie_lists(fCookieHashMap);
 }
 
 
@@ -113,6 +125,51 @@ BNetworkCookieJar::AddCookie(const BNetworkCookie& cookie)
 }
 
 
+// Domain-match, RFC 6265 section 5.1.3.
+static bool
+domain_matches(const BString& string, const BString& domain)
+{
+	int32 difference = string.Length() - domain.Length();
+	if (difference < 0)
+		return false;
+	return strcmp(string.String() + difference, domain.String()) == 0
+		&& (difference == 0 || string[difference - 1] == '.');
+}
+
+
+// Path-match, RFC 6265 section 5.1.4.
+static bool
+path_matches(const BString& requestPath, const BString& cookiePath)
+{
+	if (requestPath.Length() < cookiePath.Length()
+		|| requestPath.Compare(cookiePath, cookiePath.Length()) != 0)
+		return false;
+	return requestPath.Length() == cookiePath.Length()
+		|| cookiePath.EndsWith("/")
+		|| requestPath[cookiePath.Length()] == '/';
+}
+
+
+// Whether a cookie from an insecure connection would replace or shadow a
+// Secure cookie, which it must not do (draft-ietf-httpbis-rfc6265bis-22,
+// section 5.7, step 16).
+static bool
+shadows_secure_cookie(const BNetworkCookieJar& jar,
+	const BNetworkCookie& cookie)
+{
+	const BNetworkCookie* existing;
+	for (BNetworkCookieJar::Iterator it = jar.GetIterator();
+			(existing = it.Next()) != NULL;) {
+		if (existing->Secure() && existing->Name() == cookie.Name()
+			&& (domain_matches(existing->Domain(), cookie.Domain())
+				|| domain_matches(cookie.Domain(), existing->Domain()))
+			&& path_matches(cookie.Path(), existing->Path()))
+			return true;
+	}
+	return false;
+}
+
+
 status_t
 BNetworkCookieJar::AddCookie(const BString& cookie, const BUrl& referrer)
 {
@@ -121,6 +178,13 @@ BNetworkCookieJar::AddCookie(const BString& cookie, const BUrl& referrer)
 
 	if (heapCookie == NULL)
 		return B_NO_MEMORY;
+
+	if (heapCookie->IsValid() && !heapCookie->Secure()
+		&& referrer.Protocol() != "https"
+		&& shadows_secure_cookie(*this, *heapCookie)) {
+		delete heapCookie;
+		return B_NOT_ALLOWED;
+	}
 
 	status_t result = AddCookie(heapCookie);
 
@@ -176,7 +240,11 @@ BNetworkCookieJar::AddCookie(BNetworkCookie* cookie)
 		const BNetworkCookie* c = list->ItemAt(i);
 
 		if (c->Name() == cookie->Name() && c->Path() == cookie->Path()) {
-			list->RemoveItemAt(i);
+			// An iterator keeps a read lock on the list of the cookie it
+			// returned last, so under our write lock the old cookie is not in
+			// use by one. Callers must not keep a cookie from an iterator
+			// once they move it on or destroy it.
+			delete list->RemoveItemAt(i);
 			break;
 		}
 	}
@@ -438,7 +506,7 @@ BNetworkCookieJar::operator=(const BNetworkCookieJar& other)
 
 	fFlattened = other.fFlattened;
 
-	delete fCookieHashMap;
+	delete_cookie_lists(fCookieHashMap);
 	fCookieHashMap = new(std::nothrow) PrivateHashMap();
 
 	for (Iterator it = other.GetIterator(); it.HasNext();) {
@@ -592,13 +660,20 @@ BNetworkCookieJar::Iterator::NextDomain()
 
 	const BNetworkCookie* result = fElement;
 
+	// Remove() cannot take back a cookie returned here: it would remove
+	// the one before fIndex.
+	fLastElement = NULL;
+
 	if (!fIterator->fCookieMapIterator.HasNext()) {
 		fElement = NULL;
 		return result;
 	}
 
-	if (fList != NULL)
-		fList->Unlock();
+	// Keep the read lock on the list of the returned cookie, as _FindNext()
+	// does, so that it is not deleted while the caller uses it.
+	if (fLastList != NULL)
+		fLastList->Unlock();
+	fLastList = fList;
 
 	if (fCookieJar->fCookieHashMap->Lock()) {
 		fList = fIterator->fCookieMapIterator.Next().value;
@@ -866,6 +941,13 @@ BNetworkCookieJar::UrlIterator::_SuperDomain()
 		// Makes a copy of the characters from the key. This is important,
 		// because HashString doesn't like SetTo to be called with a substring
 		// of its original string (use-after-free + memcpy overwrite).
+
+	// An IP address has no parent domains (RFC 6265 section 5.1.3). The key
+	// starts with a dot only before the first lookup, of the host itself.
+	if (domain.ByteAt(0) != '.'
+		&& cookie_host_is_ip_address(domain.String()))
+		return false;
+
 	int32 firstDot = domain.FindFirst('.');
 	if (firstDot < 0)
 		return false;
@@ -932,7 +1014,10 @@ BNetworkCookieJar::UrlIterator::_FindPath()
 	while (fList && fIndex < fList->CountItems()) {
 		fElement = fList->ItemAt(fIndex);
 
-		if (fElement->IsValidForPath(fUrl.Path()))
+		// The lists of the parent domains are searched too, so the domain
+		// must still be checked: host-only cookies are only for their own
+		// host. Secure cookies are only for https.
+		if (fElement->IsValidForUrl(fUrl))
 			return true;
 
 		fIndex++;

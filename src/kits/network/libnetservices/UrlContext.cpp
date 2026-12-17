@@ -18,6 +18,20 @@
 using namespace BPrivate::Network;
 
 
+// Authentications are kept per protection space: scheme, host and port
+// (RFC 9110 section 11.5), then the path (RFC 7617 section 2.2).
+static BString
+authentication_origin(const BUrl& url)
+{
+	int port = url.HasPort() ? url.Port()
+		: (url.Protocol() == "https" ? 443 : 80);
+	BString origin;
+	origin.SetToFormat("%s://%s:%d", url.Protocol().String(),
+		url.Host().String(), port);
+	return origin;
+}
+
+
 class BUrlContext::BHttpAuthenticationMap : public
 	SynchronizedHashMap<BPrivate::HashString, BHttpAuthentication*> {};
 
@@ -64,7 +78,7 @@ void
 BUrlContext::AddAuthentication(const BUrl& url,
 	const BHttpAuthentication& authentication)
 {
-	BString domain = url.Host();
+	BString domain = authentication_origin(url);
 	domain += url.Path();
 	BPrivate::HashString hostHash(domain.String(), domain.Length());
 
@@ -92,12 +106,62 @@ BUrlContext::SetProxy(BString host, uint16 port)
 }
 
 
+// The origin a certificate exception is bound to: scheme, host and port.
+static BString
+certificate_origin(const BUrl& url)
+{
+	if (!url.HasHost() || url.Host().IsEmpty())
+		return BString();
+	BString host(url.Host());
+	host.ToLower();
+	int port = url.HasPort() ? url.Port()
+		: (url.Protocol() == "https" ? 443 : 80);
+	BString origin;
+	origin << url.Protocol() << "://" << host << ':' << port;
+	return origin;
+}
+
+
 void
 BUrlContext::AddCertificateException(const BCertificate& certificate)
 {
+	_AddCertificateException(certificate, BString());
+}
+
+
+/*!
+	Accept \a certificate for the origin (scheme, host and port) of \a url
+	only, as browsers do: a certificate accepted for one host must not let
+	another host be impersonated with it.
+*/
+void
+BUrlContext::AddCertificateException(const BCertificate& certificate,
+	const BUrl& url)
+{
+	BString origin = certificate_origin(url);
+	if (origin.IsEmpty())
+		return;
+	_AddCertificateException(certificate, origin);
+}
+
+
+// Keeps fCertificates and fCertificateOrigins the same length. The origin
+// goes in first: an empty origin means any host, so a certificate must not
+// be found before its origin is there.
+void
+BUrlContext::_AddCertificateException(const BCertificate& certificate,
+	const BString& origin)
+{
 	BCertificate* copy = new(std::nothrow) BCertificate(certificate);
-	if (copy != NULL) {
-		fCertificates.AddItem(copy);
+	if (copy == NULL)
+		return;
+	if (!fCertificateOrigins.Add(origin)) {
+		delete copy;
+		return;
+	}
+	if (!fCertificates.AddItem(copy)) {
+		fCertificateOrigins.Remove(fCertificateOrigins.CountStrings() - 1);
+		delete copy;
 	}
 }
 
@@ -115,20 +179,29 @@ BUrlContext::GetCookieJar()
 BHttpAuthentication&
 BUrlContext::GetAuthentication(const BUrl& url)
 {
-	BString domain = url.Host();
-	domain += url.Path();
+	const BString origin = authentication_origin(url);
+	BString path = url.Path();
 
-	BHttpAuthentication* authentication = NULL;
+	// Look for the longest path prefix with an authentication for this
+	// origin: "/dir/x", "/dir/", "/dir", "/", then the origin alone (RFC 7617
+	// section 2.2: a directory covers the paths below it). Then fall back to
+	// the empty one added by the constructor.
+	while (true) {
+		BString key = origin;
+		key += path;
+		BHttpAuthentication* authentication
+			= fAuthenticationMap->Get(HashString(key.String(), key.Length()));
+		if (authentication != NULL)
+			return *authentication;
+		if (path.IsEmpty())
+			break;
+		if (path.EndsWith("/"))
+			path.Truncate(path.Length() - 1);
+		else
+			path.Truncate(path.FindLast('/') + 1);
+	}
 
-	do {
-		authentication = fAuthenticationMap->Get( HashString(domain.String(),
-			domain.Length()));
-
-		domain.Truncate(domain.FindLast('/'));
-
-	} while (authentication == NULL);
-
-	return *authentication;
+	return *fAuthenticationMap->Get(HashString("", 0));
 }
 
 
@@ -173,4 +246,19 @@ BUrlContext::HasCertificateException(const BCertificate& certificate)
 	} comparator(certificate);
 
 	return fCertificates.FindIf(comparator) != NULL;
+}
+
+
+bool
+BUrlContext::HasCertificateException(const BCertificate& certificate,
+	const BUrl& url)
+{
+	BString origin = certificate_origin(url);
+	for (int32 i = 0; i < fCertificates.CountItems(); i++) {
+		const BString& accepted = fCertificateOrigins.StringAt(i);
+		if (*fCertificates.ItemAt(i) == certificate
+			&& (accepted.IsEmpty() || accepted == origin))
+			return true;
+	}
+	return false;
 }

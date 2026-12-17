@@ -1447,6 +1447,7 @@ BNetworkServiceSettings::BNetworkServiceSettings(const BMessage& message)
 	// TODO: user/group is currently ignored!
 
 	fName = message.GetString("name");
+	fEnabled = !message.GetBool("disabled", false);
 
 	// Default family/port/protocol/type for all addresses
 
@@ -1497,21 +1498,24 @@ BNetworkServiceSettings::BNetworkServiceSettings(const BMessage& message)
 		fAddresses.push_back(address);
 	}
 
-	if (i == 0 && (fFamily < 0 || fPort < 0)) {
-		// no address specified
-		printf("service %s has no address specified\n", Name());
-		return;
-	}
+	if (!fStandAlone) {
+		if (i == 0 && (fFamily < 0 || fPort < 0)) {
+			// no address specified
+			printf("service %s has no address specified\n", Name());
+			return;
+		}
 
-	if (i == 0) {
-		// no address specified, but family/port were given; add empty address
-		BNetworkServiceAddressSettings address;
-		address.SetFamily(fFamily);
-		address.SetType(fType);
-		address.SetProtocol(fProtocol);
-		address.Address().SetToWildcard(fFamily, fPort);
+		if (i == 0) {
+			// no address specified, but family/port were given;
+			// add empty address
+			BNetworkServiceAddressSettings address;
+			address.SetFamily(fFamily);
+			address.SetType(fType);
+			address.SetProtocol(fProtocol);
+			address.Address().SetToWildcard(fFamily, fPort);
 
-		fAddresses.push_back(address);
+			fAddresses.push_back(address);
+		}
 	}
 }
 
@@ -1524,7 +1528,8 @@ BNetworkServiceSettings::~BNetworkServiceSettings()
 status_t
 BNetworkServiceSettings::InitCheck() const
 {
-	if (!fName.IsEmpty() && !fArguments.IsEmpty() && CountAddresses() > 0)
+	if (!fName.IsEmpty() && !fArguments.IsEmpty()
+		&& (fStandAlone || CountAddresses() > 0))
 		return B_OK;
 
 	return B_BAD_VALUE;

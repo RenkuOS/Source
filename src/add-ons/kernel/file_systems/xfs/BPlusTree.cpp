@@ -490,20 +490,25 @@ TreeDirectory::GetNext(char* name, size_t* length, xfs_ino_t* ino)
 	}
 	if (fCountOfFilledExtents == 0 || fCurMapIndex >= fCountOfFilledExtents)
 		return B_ENTRY_NOT_FOUND;
-	status = FillBuffer(fSingleDirBlock, 0);
-	if (status != B_OK)
-		return status;
-
 	Volume* volume = fInode->GetVolume();
 
 	void* entry; // This could be unused entry so we should check
-	entry = (void*)(fSingleDirBlock + ExtentDataHeader::Size(fInode));
 
 	uint32 blockNoFromAddress = BLOCKNO_FROM_ADDRESS(fOffset, volume);
 	if (fOffset != 0 && blockNoFromAddress == fCurBlockNumber) {
+		// Continue in the current block, which need not be the first one
+		// of its extent
+		status = FillBuffer(fSingleDirBlock,
+			blockNoFromAddress - fExtents[fCurMapIndex].br_startoff);
+		if (status != B_OK)
+			return status;
 		entry = (void*)(fSingleDirBlock
 			+ BLOCKOFFSET_FROM_ADDRESS(fOffset, fInode));
-		// This gets us a little faster to the next entry
+	} else {
+		status = FillBuffer(fSingleDirBlock, 0);
+		if (status != B_OK)
+			return status;
+		entry = (void*)(fSingleDirBlock + ExtentDataHeader::Size(fInode));
 	}
 
 	uint32 curDirectorySize = fInode->Size();

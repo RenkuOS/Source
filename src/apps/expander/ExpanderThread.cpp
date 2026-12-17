@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <image.h>
+#include <poll.h>
 #include <signal.h>
 #include <string.h>
 #include <termios.h>
@@ -115,13 +116,13 @@ ExpanderThread::ExecuteUnit(void)
 		message.AddString("output", fExpanderOutputBuffer);
 		readSomething = true;
 		if (++lines == 50) {
-			fWindowMessenger->SendMessage(&message);
+			_SendOutput(message);
 			message.MakeEmpty();
 			lines = 0;
 		}
 	}
 	if (lines > 0)
-		fWindowMessenger->SendMessage(&message);
+		_SendOutput(message);
 
 	if (feof(fExpanderOutput))
 		return EOF;
@@ -136,11 +137,37 @@ ExpanderThread::ExecuteUnit(void)
 		}
 	}
 
-	// the streams are non-blocking
-	if (!readSomething)
-		snooze(100000);
+	// The streams are non-blocking. When there was nothing to read, wait
+	// until the command writes to either pipe; the timeout lets
+	// GenericThread see a quit request. When something was read, return
+	// without waiting: more error lines may be in the stream's buffer,
+	// where poll() does not see them.
+	if (!readSomething) {
+		struct pollfd fds[2];
+		fds[0].fd = fStdOut;
+		fds[0].events = POLLIN;
+		// a closed error pipe would make poll() return at once
+		fds[1].fd = feof(fExpanderError) ? -1 : fStdErr;
+		fds[1].events = POLLIN;
+		poll(fds, 2, 100);
+	}
 
 	return B_OK;
+}
+
+
+void
+ExpanderThread::_SendOutput(BMessage& message)
+{
+	// Wait until the window has taken the lines, for at most a second: the
+	// window then sets the pace. Otherwise the output of a long listing
+	// piles up in its queue faster than it can insert it, and the window is
+	// slow to answer until it has caught up. The limit keeps a window that
+	// is busy elsewhere, or that waits for the command itself to stop, from
+	// holding up this thread.
+	BMessage reply;
+	fWindowMessenger->SendMessage(&message, &reply, B_INFINITE_TIMEOUT,
+		1000000);
 }
 
 

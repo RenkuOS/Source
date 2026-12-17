@@ -464,6 +464,9 @@ BUrl::IsValid() const
 	if (!fHasProtocol)
 		return false;
 
+	if (fHasPort && (fPort < 0 || fPort > 65535))
+		return false;
+
 	if (!_IsProtocolValid())
 		return false;
 
@@ -1140,7 +1143,10 @@ BUrl::SetAuthority(const BString& _authority)
 	fHasUserName = false;
 	fHasPassword = false;
 
-	bool hasUsernamePassword = B_ERROR != authority.FindFirst('@');
+	// The user information ends at the last '@', as in the WHATWG URL
+	// parser: "http://a@b.com@c.com/" is for host c.com, not b.com.
+	int32 lastAt = authority.FindLast('@');
+	bool hasUsernamePassword = lastAt >= 0;
 	authority_parse_state state = AUTHORITY_USERNAME;
 	int32 offset = 0;
 	int32 length = authority.Length();
@@ -1153,8 +1159,10 @@ BUrl::SetAuthority(const BString& _authority)
 			case AUTHORITY_USERNAME:
 			{
 				if (hasUsernamePassword) {
-					int32 end_username = char_offset_until_fn_false(
-						authority_c, length, offset, _IsUsernameChar);
+					int32 end_username = offset;
+					while (end_username < lastAt
+						&& authority_c[end_username] != ':')
+						end_username++;
 
 					SetUserName(BString(&authority_c[offset],
 						end_username - offset));
@@ -1171,8 +1179,7 @@ BUrl::SetAuthority(const BString& _authority)
 			{
 				if (hasUsernamePassword && ':' == authority[offset]) {
 					offset++; // move past the delimiter
-					int32 end_password = char_offset_until_fn_false(
-						authority_c, length, offset, _IsPasswordChar);
+					int32 end_password = lastAt;
 
 					SetPassword(BString(&authority_c[offset],
 						end_password - offset));
@@ -1229,7 +1236,13 @@ BUrl::SetAuthority(const BString& _authority)
 					offset++;
 					int32 end_port = char_offset_until_fn_false(
 						authority_c, length, offset, _IsPortChar);
-					SetPort(atoi(&authority_c[offset]));
+					// Not atoi(): it overflows. A port above 65535 is kept
+					// (as 65536), so that IsValid() fails instead of the
+					// port being cut to 16 bits later.
+					int port = 0;
+					for (int32 i = offset; i < end_port && port <= 65535; i++)
+						port = port * 10 + (authority_c[i] - '0');
+					SetPort(port > 65535 ? 65536 : port);
 					offset = end_port;
 				}
 
@@ -1267,8 +1280,9 @@ BUrl::_DoUrlEncodeChunk(const BString& chunk, bool strict, bool directory)
 				result << '+';
 					// In non-strict mode, spaces are encoded by a plus sign
 			} else {
-				char hexString[5];
-				snprintf(hexString, 5, "%X", chunk[i]);
+				char hexString[3];
+				snprintf(hexString, sizeof(hexString), "%02X",
+					(uint8)chunk[i]);
 
 				result << '%' << hexString;
 			}
@@ -1357,7 +1371,7 @@ BUrl::_IsHostValid() const
 bool
 BUrl::_IsProtocolValid() const
 {
-	for (int8 index = 0; index < fProtocol.Length(); index++) {
+	for (int32 index = 0; index < fProtocol.Length(); index++) {
 		char c = fProtocol[index];
 
 		if (index == 0 && !isalpha(c))
@@ -1373,7 +1387,10 @@ BUrl::_IsProtocolValid() const
 bool
 BUrl::_IsUnreserved(char c)
 {
-	return isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~';
+	// RFC 3986 2.3: ASCII letters and digits only, whatever the locale
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		|| (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_'
+		|| c == '~';
 }
 
 
