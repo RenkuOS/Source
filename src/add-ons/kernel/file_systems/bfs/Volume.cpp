@@ -683,6 +683,266 @@ Volume::Initialize(int fd, const char* name, uint32 blockSize,
 }
 
 
+//	#pragma mark - growing
+
+
+/*!	Fills in \a grown as \a superBlock of a volume of \a numBlocks blocks.
+	\a superBlock's journal must be empty.
+*/
+static status_t
+grow_super_block(const disk_super_block& superBlock, off_t numBlocks,
+	disk_super_block& grown)
+{
+	if (numBlocks < superBlock.NumBlocks())
+		return B_NOT_SUPPORTED;
+	if (numBlocks > bfs_max_grown_blocks(superBlock))
+		return B_DEVICE_FULL;
+
+	const uint32 bitsPerBlock = superBlock.BlockSize() * 8;
+	const off_t oldBitmapBlocks
+		= divide_roundup(superBlock.NumBlocks(), bitsPerBlock);
+	const off_t newBitmapBlocks = divide_roundup(numBlocks, bitsPerBlock);
+	const int32 groupShift = superBlock.AllocationGroupShift();
+
+	grown = superBlock;
+	grown.num_blocks = HOST_ENDIAN_TO_BFS_INT64(numBlocks);
+	grown.num_ags = HOST_ENDIAN_TO_BFS_INT32(
+		divide_roundup(numBlocks, 1L << groupShift));
+
+	if (newBitmapBlocks > oldBitmapBlocks) {
+		// bfs_max_grown_blocks() made sure that the journal follows the bitmap,
+		// and that it stays long enough. Its end doesn't move, and a block
+		// run lies in one allocation group, so its new start does as well.
+		block_run log = superBlock.log_blocks;
+		const off_t added = newBitmapBlocks - oldBitmapBlocks;
+		const off_t start = 1 + newBitmapBlocks;
+		if ((start >> groupShift) != log.AllocationGroup())
+			return B_BAD_VALUE;
+		grown.log_blocks = block_run::Run(log.AllocationGroup(),
+			start & ((1L << groupShift) - 1), log.Length() - added);
+		grown.log_start = grown.log_end
+			= HOST_ENDIAN_TO_BFS_INT64(1 + newBitmapBlocks);
+	}
+
+	if (!grown.IsValid())
+		return B_BAD_VALUE;
+
+	return B_OK;
+}
+
+
+/*!	Checks that the bits of the last bitmap block that lie past the end of
+	the volume of \a superBlock are clear, as they become the bits of the
+	new blocks. They always are, unless the bitmap is damaged.
+*/
+static status_t
+check_bitmap_tail(const disk_super_block& superBlock, const uint8* block)
+{
+	const uint32 bitsPerBlock = superBlock.BlockSize() * 8;
+	const off_t used = superBlock.NumBlocks() % bitsPerBlock;
+	if (used == 0)
+		return B_OK;
+
+	const uint32* words = (const uint32*)block;
+	for (uint32 bit = used; bit < bitsPerBlock; bit++) {
+		if ((BFS_ENDIAN_TO_HOST_INT32(words[bit / 32]) & (1UL << (bit % 32)))
+				!= 0) {
+			FATAL(("grow: block bitmap marks blocks past the end of the "
+				"volume as used\n"));
+			return B_BAD_DATA;
+		}
+	}
+	return B_OK;
+}
+
+
+/*!	Writes the grown volume: the new bitmap blocks, which were at the front
+	of the empty journal, cleared, and then the superblock. A crash in
+	between leaves the old volume, as the old superblock still has the
+	journal there, empty.
+*/
+static status_t
+write_grown_volume(int fd, const disk_super_block& superBlock,
+	const disk_super_block& grown)
+{
+	const uint32 blockSize = superBlock.BlockSize();
+	const uint32 bitsPerBlock = blockSize * 8;
+	const off_t oldBitmapBlocks
+		= divide_roundup(superBlock.NumBlocks(), bitsPerBlock);
+	const off_t newBitmapBlocks = divide_roundup(grown.NumBlocks(), bitsPerBlock);
+
+	if (newBitmapBlocks > oldBitmapBlocks) {
+		uint8* zeroes = (uint8*)calloc(1, blockSize);
+		if (zeroes == NULL)
+			return B_NO_MEMORY;
+
+		status_t status = B_OK;
+		for (off_t block = 1 + oldBitmapBlocks;
+				block < 1 + newBitmapBlocks; block++) {
+			if (write_pos(fd, block * blockSize, zeroes, blockSize)
+					!= (ssize_t)blockSize) {
+				status = B_IO_ERROR;
+				break;
+			}
+		}
+		free(zeroes);
+		if (status != B_OK)
+			return status;
+	}
+
+	// the bitmap blocks must be on disk before the superblock points to them
+	ioctl(fd, B_FLUSH_DRIVE_CACHE);
+
+	if (write_pos(fd, 512, &grown, sizeof(disk_super_block))
+			!= sizeof(disk_super_block))
+		return B_IO_ERROR;
+
+	ioctl(fd, B_FLUSH_DRIVE_CACHE);
+	return B_OK;
+}
+
+
+static status_t
+check_device_size(int fd, off_t size)
+{
+	DeviceOpener opener(fd, O_RDONLY);
+	off_t deviceSize;
+	if (opener.Device() < B_OK || opener.GetSize(&deviceSize) != B_OK)
+		return B_ERROR;
+
+	return size <= deviceSize ? B_OK : B_BAD_VALUE;
+}
+
+
+/*!	Grows the BFS volume on \a fd, which is not mounted, to \a size bytes.
+	Its journal must be empty, as it is after a clean unmount.
+*/
+/*static*/ status_t
+Volume::GrowUnmounted(int fd, off_t size)
+{
+	disk_super_block superBlock;
+	status_t status = Identify(fd, &superBlock);
+	if (status != B_OK)
+		return status;
+
+	if (superBlock.Flags() != SUPER_BLOCK_DISK_CLEAN
+		|| superBlock.LogStart() != superBlock.LogEnd()) {
+		// the journal must be replayed first, by mounting the volume
+		return B_NOT_ALLOWED;
+	}
+
+	const off_t numBlocks = size / superBlock.BlockSize();
+	if (numBlocks == superBlock.NumBlocks())
+		return B_OK;
+
+	status = check_device_size(fd, numBlocks * superBlock.BlockSize());
+	if (status != B_OK)
+		return status;
+
+	disk_super_block grown;
+	status = grow_super_block(superBlock, numBlocks, grown);
+	if (status != B_OK)
+		return status;
+
+	const uint32 blockSize = superBlock.BlockSize();
+	const off_t lastBitmapBlock
+		= divide_roundup(superBlock.NumBlocks(), blockSize * 8);
+	uint8* block = (uint8*)malloc(blockSize);
+	if (block == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter blockDeleter(block);
+	if (read_pos(fd, lastBitmapBlock * blockSize, block, blockSize)
+			!= (ssize_t)blockSize)
+		return B_IO_ERROR;
+	status = check_bitmap_tail(superBlock, block);
+	if (status != B_OK)
+		return status;
+
+	return write_grown_volume(fd, superBlock, grown);
+}
+
+
+/*!	Grows the mounted volume to \a size bytes. The device must already be
+	that large.
+*/
+status_t
+Volume::Grow(off_t size)
+{
+	if (IsReadOnly())
+		return B_READ_ONLY_DEVICE;
+
+	const off_t numBlocks = size >> BlockShift();
+	if (numBlocks == NumBlocks())
+		return B_OK;
+
+	status_t status = check_device_size(fDevice, numBlocks << BlockShift());
+	if (status != B_OK)
+		return status;
+
+	MutexLocker volumeLocker(Lock());
+
+	// Flushing starts writing the log entries back, but some may still be
+	// on their way to disk; their blocks must be home before the log can
+	// be cut.
+	for (int32 tries = 0;; tries++) {
+		status = fJournal->FlushLogAndLockJournal();
+		if (status != B_OK)
+			return status;
+		if (fJournal->IsEmpty())
+			break;
+
+		fJournal->Unlock(NULL, true);
+		if (tries == 100)
+			return B_BUSY;
+		snooze(50000);
+	}
+
+	// The journal is empty now, and no transaction can start
+	disk_super_block grown;
+	status = grow_super_block(fSuperBlock, numBlocks, grown);
+	if (status == B_OK) {
+		const off_t lastBitmapBlock = NumBitmapBlocks();
+		const uint8* block;
+		status = block_cache_get_etc(fBlockCache, lastBitmapBlock,
+			(const void**)&block);
+		if (status == B_OK) {
+			status = check_bitmap_tail(fSuperBlock, block);
+			block_cache_put(fBlockCache, lastBitmapBlock);
+		}
+	}
+	if (status == B_OK)
+		status = block_cache_set_num_blocks(fBlockCache, numBlocks);
+	if (status == B_OK)
+		status = write_grown_volume(fDevice, fSuperBlock, grown);
+	if (status != B_OK) {
+		fJournal->Unlock(NULL, true);
+		return status;
+	}
+
+	// the new bitmap blocks were written past the cache, which holds none
+	// of them as they used to be journal blocks; make sure of that
+	const off_t oldBitmapBlocks = NumBitmapBlocks();
+	block_cache_discard(fBlockCache, 1 + oldBitmapBlocks,
+		divide_roundup(numBlocks, BlockSize() * 8) - oldBitmapBlocks);
+
+	fSuperBlock = grown;
+	fLogStart = fSuperBlock.LogStart();
+	fLogEnd = fSuperBlock.LogEnd();
+	fJournal->LogResized();
+
+	fJournal->Unlock(NULL, true);
+	volumeLocker.Unlock();
+
+	// let the allocator see the new allocation groups and free blocks
+	status = fBlockAllocator.Reinitialize();
+	if (status != B_OK) {
+		// the volume has grown, but the allocator can't be used anymore
+		Panic();
+	}
+	return status;
+}
+
+
 /*!	Erase the first boot block, as we don't use it and there
  *	might be leftovers from other file systems. This can cause
  *	confusion for identifying the partition if not erased.
