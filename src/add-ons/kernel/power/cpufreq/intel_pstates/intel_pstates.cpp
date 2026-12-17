@@ -13,6 +13,7 @@
 #include <new>
 
 #include <arch_cpu.h>
+#include <arch/x86/arch_acpi_processor.h>
 #include <cpu.h>
 #include <smp.h>
 #include <util/AutoLock.h>
@@ -272,6 +273,22 @@ init_pstates()
 	sHWPEPP = x86_check_feature(IA32_FEATURE_HWP_EPP, FEATURE_6_EAX);
 	sHWPActive = (x86_check_feature(IA32_FEATURE_HWP, FEATURE_6_EAX)
 		&& sHWPEPP);
+	if (sHWPActive && (x86_read_msr(IA32_MSR_PM_ENABLE) & 1) == 0) {
+		// Firmware that left HWP off may keep handling the HWP
+		// notifications in SMM, and hang once HWP is on, unless the OS told
+		// it through _OSC or _PDC that it handles them itself (Linux
+		// arch_acpi_set_proc_cap_bits(), FreeBSD PR 253288).
+		// Firmware without _OSC or _PDC on any processor has no such
+		// handover, so HWP stays possible there, as on Linux.
+		int32 result = x86_acpi_processor_result(NULL);
+		if (result != X86_ACPI_PROCESSOR_OSC
+			&& result != X86_ACPI_PROCESSOR_PDC
+			&& result != X86_ACPI_PROCESSOR_NO_METHODS) {
+			dprintf("intel_pstates: HWP not enabled, the firmware was not "
+				"told through _OSC or _PDC\n");
+			sHWPActive = false;
+		}
+	}
 	sMinPState = (platformInfo >> 40) & 0xff;
 	sMaxPState = (platformInfo >> 8) & 0xff;
 	if (ratioInLowByte) {
