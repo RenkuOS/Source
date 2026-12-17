@@ -63,6 +63,11 @@ static const float kSynapticsUnitsPerMM = 85;
 // Synaptics units per pointer unit, as in _GetRawMovement()
 static const float kTranslation = 12;
 
+// A resting finger wobbles. On a pad with a known size, the position follows
+// the finger only once it is more than this away from it (0.15 mm), so that
+// the pointer does not move back and forth by a unit.
+static const float kHysteresis = kSynapticsUnitsPerMM * 0.15f;
+
 
 static int32
 make_small(float value)
@@ -81,6 +86,18 @@ unaccelerate(float steps, float acceleration)
 	if (steps < -1.0)
 		return -1.0 + (steps + 1.0) / acceleration;
 	return steps;
+}
+
+
+//!	Returns \a position moved towards \a finger until it is kHysteresis away.
+static float
+follow(float position, float finger)
+{
+	if (finger > position + kHysteresis)
+		return finger - kHysteresis;
+	if (finger < position - kHysteresis)
+		return finger + kHysteresis;
+	return position;
 }
 
 static inline bool
@@ -312,13 +329,14 @@ MovementMaker::_GetRawMovement(uint32 posX, uint32 posY)
 
 
 /*!	_GetRawMovement() for a pad with a known physical size: the movement is
-	that of the finger in Synaptics units, divided by kTranslation. What is
-	left of a pointer unit is kept for the next report, as _GetRawMovement()
-	does, but also when the finger did not move on that axis in this one: a
-	pad that reports often moves one axis of a shallow diagonal only in some
-	reports, and _GetRawMovement() drops what that axis gathered in the
-	others. Nor does it halve small movements or slow down large ones; the
-	pointer moves by the same distance for a millimetre at any speed.
+	that of the finger in Synaptics units, less kHysteresis, divided by
+	kTranslation. What is left of a pointer unit is kept for the next report,
+	as _GetRawMovement() does, but also when the finger did not move on that
+	axis in this one: a pad that reports often moves one axis of a shallow
+	diagonal only in some reports, and _GetRawMovement() drops what that axis
+	gathered in the others. Nor does it halve small movements or slow down
+	large ones; the pointer moves by the same distance for a millimetre at any
+	speed.
 */
 void
 MovementMaker::_GetScaledMovement(uint32 posX, uint32 posY)
@@ -336,6 +354,8 @@ MovementMaker::_GetScaledMovement(uint32 posX, uint32 posY)
 		fDeltaSumY = 0;
 	}
 
+	x = follow(fPositionX, x);
+	y = follow(fPositionY, y);
 	fDeltaSumX += x - fPositionX;
 	fDeltaSumY += y - fPositionY;
 	fPositionX = x;

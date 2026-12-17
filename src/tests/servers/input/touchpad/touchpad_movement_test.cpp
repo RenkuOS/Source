@@ -14,7 +14,7 @@
 	- a pad that reports its physical size moves the pointer by the same
 	  amount per millimetre, however slowly or quickly the finger moves and
 	  whatever the resolution of the pad, and keeps still under a resting
-	  finger,
+	  finger, even one that wobbles a bit,
 	- on a pad without pressure, the tap sensitivity sets the longest touch
 	  that is still a tap, instead of being either "always" or "off",
 	- the conversions of HID physical extents and tip pressure.
@@ -314,6 +314,27 @@ test_resting_finger()
 }
 
 
+static void
+test_wobbling_finger()
+{
+	// A finger that rests and wobbles by up to 4 units (0.16 mm) does not
+	// move the pointer back and forth either, also when it rests where the
+	// pointer is about to move by a unit.
+	TestPad pad(hid_specs(), 20);
+	Totals totals = {};
+	static const int32 kNoise[] = { 0, 4, 0, 4, 2, 0, 4, 1, 0, 3 };
+	for (int32 i = 0; i < 200; i++) {
+		mouse_movement movement = pad.Touch(1500 + kNoise[i % 10],
+			900 + kNoise[(i + 3) % 10]);
+		if (movement.xdelta != 0 || movement.ydelta != 0)
+			totals.events++;
+	}
+	pad.Lift();
+	check(totals.events == 0, "wobbling finger",
+		"%d pointer movements from a resting finger", totals.events);
+}
+
+
 // #pragma mark - tapping without pressure
 
 
@@ -461,6 +482,7 @@ main()
 	test_physical_vertical();
 	test_zero_delta_frames();
 	test_resting_finger();
+	test_wobbling_finger();
 	test_tap_without_pressure();
 	test_physical_size();
 	test_pressure_scale();
