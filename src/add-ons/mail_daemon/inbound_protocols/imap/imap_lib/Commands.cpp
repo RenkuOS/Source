@@ -28,6 +28,26 @@ using namespace BPrivate;
 const size_t kMaxCommandLength = 2048;
 
 
+/*!	Returns \a string as an IMAP quoted string (RFC 3501, 4.3): in double
+	quotes, with any double quote and backslash escaped by a backslash. A
+	mailbox name like "Lists\\haiku" or a password with a double quote
+	otherwise makes the command invalid.
+*/
+static BString
+QuotedString(const BString& string)
+{
+	BString quoted = "\"";
+	for (int32 i = 0; i < string.Length(); i++) {
+		char c = string.ByteAt(i);
+		if (c == '"' || c == '\\')
+			quoted += '\\';
+		quoted += c;
+	}
+	quoted += '"';
+	return quoted;
+}
+
+
 static void
 PutFlag(BString& string, const char* flag)
 {
@@ -167,7 +187,7 @@ BString
 LoginCommand::CommandString()
 {
 	BString command = "LOGIN ";
-	command << "\"" << fUser << "\" " << "\"" << fPassword << "\"";
+	command << QuotedString(fUser) << " " << QuotedString(fPassword);
 
 	return command;
 }
@@ -280,10 +300,7 @@ SelectCommand::CommandString()
 	if (fMailboxName == "")
 		return "";
 
-	BString command = "SELECT \"";
-	command += fMailboxName;
-	command += "\"";
-	return command;
+	return BString("SELECT ") << QuotedString(fMailboxName);
 }
 
 
@@ -730,12 +747,13 @@ BString
 ListCommand::CommandString()
 {
 	BString command = _Command();
-	command += " \"\" \"";
-	if (fPrefix != NULL)
-		command << fEncoding.Encode(fPrefix) << "%";
-	else
-		command += "*";
-	command += "\"";
+	command += " \"\" ";
+	if (fPrefix != NULL) {
+		BString pattern = fEncoding.Encode(fPrefix);
+		pattern += "%";
+		command << QuotedString(pattern);
+	} else
+		command += "\"*\"";
 
 	return command;
 }
@@ -806,10 +824,7 @@ SubscribeCommand::SubscribeCommand(const char* mailboxName)
 BString
 SubscribeCommand::CommandString()
 {
-	BString command = "SUBSCRIBE \"";
-	command += fMailboxName;
-	command += "\"";
-	return command;
+	return BString("SUBSCRIBE ") << QuotedString(fMailboxName);
 }
 
 
@@ -826,10 +841,7 @@ UnsubscribeCommand::UnsubscribeCommand(const char* mailboxName)
 BString
 UnsubscribeCommand::CommandString()
 {
-	BString command = "UNSUBSCRIBE \"";
-	command += fMailboxName;
-	command += "\"";
-	return command;
+	return BString("UNSUBSCRIBE ") << QuotedString(fMailboxName);
 }
 
 
@@ -848,10 +860,7 @@ GetQuotaCommand::GetQuotaCommand(const char* mailboxName)
 BString
 GetQuotaCommand::CommandString()
 {
-	BString command = "GETQUOTAROOT \"";
-	command += fMailboxName;
-	command += "\"";
-	return command;
+	return BString("GETQUOTAROOT ") << QuotedString(fMailboxName);
 }
 
 
