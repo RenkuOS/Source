@@ -168,6 +168,9 @@ static mutex sOrphanedCheckLock
 static int32 sMaxTeams = 2048;
 static int32 sUsedTeams = 1;
 
+// ID source for team jails. 0 is never used, -1 means "not jailed".
+static int32 sNextJailID = 1;
+
 static TeamNotificationService sNotificationService;
 
 static const size_t kTeamUserDataReservedSize	= 128 * B_PAGE_SIZE;
@@ -487,6 +490,7 @@ Team::Team(team_id id, bool kernel)
 	saved_set_uid = real_uid = effective_uid = -1;
 	saved_set_gid = real_gid = effective_gid = -1;
 	syscall_groups = B_SYSCALL_GROUP_ALL;
+	jail = -1;
 
 	// exit status -- setting initialized to false suffices
 	exit.initialized = false;
@@ -1238,7 +1242,8 @@ dump_teams(int argc, char** argv)
 
 	Used in the implementation of getppid (where a process can get its own
 	parent, only) as well as in user_process_info where the information is
-	available to anyone (allowing to display a tree of running processes)
+	available to any team that can see the target (allowing to display a tree
+	of running processes)
 */
 static pid_t
 _getppid(pid_t id)
@@ -1260,6 +1265,12 @@ _getppid(pid_t id)
 
 	Team* team = Team::GetAndLock(id);
 	if (team == NULL) {
+		errno = ESRCH;
+		return -1;
+	}
+
+	if (!team_is_visible(team)) {
+		team->UnlockAndReleaseReference();
 		errno = ESRCH;
 		return -1;
 	}
@@ -1781,9 +1792,10 @@ load_image_internal(char**& _flatArgs, size_t flatArgsSize, int32 argCount,
 	parent->LockTeamAndProcessGroup();
 	team->Lock();
 
-	// inherit the parent's user/group
+	// inherit the parent's user/group and jail
 	inherit_parent_user_and_group(team, parent);
 	team->syscall_groups = atomic_get(&parent->syscall_groups);
+	atomic_set(&team->jail, atomic_get(&parent->jail));
 
 	// get a reference to the parent's I/O context -- we need it to create ours
 	parentIOContext = (parent->id == B_SYSTEM_TEAM) ? NULL : parent->io_context;
@@ -2232,9 +2244,10 @@ fork_team(void)
 
 	team->commpage_address = parentTeam->commpage_address;
 
-	// Inherit the parent's user/group.
+	// Inherit the parent's user/group and jail.
 	inherit_parent_user_and_group(team, parentTeam);
 	team->syscall_groups = atomic_get(&parentTeam->syscall_groups);
+	atomic_set(&team->jail, atomic_get(&parentTeam->jail));
 
 	// inherit signal handlers
 	team->InheritSignalActions(parentTeam);
@@ -2903,6 +2916,9 @@ common_get_team_usage_info(team_id id, int32 who, team_usage_info* info,
 	BReference<Team> teamReference(team, true);
 	TeamLocker teamLocker(team, true);
 
+	if (!team_is_visible(team))
+		return B_BAD_TEAM_ID;
+
 	if ((flags & B_CHECK_PERMISSION) != 0) {
 		uid_t uid = geteuid();
 		if (uid != 0 && uid != team->effective_uid)
@@ -3200,6 +3216,27 @@ team_geteuid(team_id id)
 	if (team == NULL)
 		return (uid_t)-1;
 	return team->effective_uid;
+}
+
+
+/*!	Returns whether the current team may see the given team.
+
+	Unjailed teams see every team. Members of a jail only see teams in the
+	same jail.
+*/
+bool
+team_is_visible(Team* team)
+{
+	Team* current = thread_get_current_thread()->team;
+	int32 jail = atomic_get(&current->jail);
+	return jail < 0 || jail == atomic_get(&team->jail);
+}
+
+
+bool
+team_current_is_jailed(void)
+{
+	return atomic_get(&thread_get_current_thread()->team->jail) >= 0;
 }
 
 
@@ -3958,7 +3995,7 @@ wait_for_team(team_id id, status_t* _returnCode)
 	InterruptsReadSpinLocker teamsLocker(sTeamHashLock);
 
 	Team* team = team_get_team_struct_locked(id);
-	if (team == NULL)
+	if (team == NULL || !team_is_visible(team))
 		return B_BAD_TEAM_ID;
 
 	id = team->id;
@@ -3976,7 +4013,7 @@ kill_team(team_id id)
 	InterruptsReadSpinLocker teamsLocker(sTeamHashLock);
 
 	Team* team = team_get_team_struct_locked(id);
-	if (team == NULL)
+	if (team == NULL || !team_is_visible(team))
 		return B_BAD_TEAM_ID;
 
 	id = team->id;
@@ -4001,6 +4038,9 @@ _get_team_info(team_id id, team_info* info, size_t size)
 		return B_BAD_TEAM_ID;
 	BReference<Team> teamReference(team, true);
 
+	if (!team_is_visible(team))
+		return B_BAD_TEAM_ID;
+
 	// fill in the info
 	return fill_team_info(team, info, size);
 }
@@ -4018,10 +4058,15 @@ _get_next_team_info(int32* cookie, team_info* info, size_t size)
 	team_id lastTeamID = peek_next_thread_id();
 		// TODO: This is broken, since the id can wrap around!
 
-	// get next valid team
+	// get next valid team visible to the caller
 	Team* team = NULL;
-	while (slot < lastTeamID && !(team = team_get_team_struct_locked(slot)))
+	while (slot < lastTeamID) {
+		team = team_get_team_struct_locked(slot);
+		if (team != NULL && team_is_visible(team))
+			break;
+		team = NULL;
 		slot++;
+	}
 
 	if (team == NULL)
 		return B_BAD_TEAM_ID;
@@ -4082,6 +4127,12 @@ getpgid(pid_t id)
 		return -1;
 	}
 
+	if (!team_is_visible(team)) {
+		team->UnlockAndReleaseReference();
+		errno = ESRCH;
+		return -1;
+	}
+
 	// get the team's process group ID
 	pid_t groupID = team->group_id;
 
@@ -4109,6 +4160,12 @@ getsid(pid_t id)
 	// get the team
 	Team* team = Team::GetAndLock(id);
 	if (team == NULL) {
+		errno = ESRCH;
+		return -1;
+	}
+
+	if (!team_is_visible(team)) {
+		team->UnlockAndReleaseReference();
 		errno = ESRCH;
 		return -1;
 	}
@@ -4510,6 +4567,32 @@ _user_exit_team(status_t returnValue)
 
 
 status_t
+_user_enter_team_jail(void)
+{
+	Thread* thread = thread_get_current_thread();
+	Team* team = thread->team;
+	status_t result = B_OK;
+
+	// A jail cannot be entered twice and is inherited from here on. Children
+	// created before this call are not moved into the jail.
+	team->Lock();
+	if (team->main_thread == NULL || team->main_thread != thread
+			|| atomic_get(&team->jail) >= 0) {
+		result = B_NOT_ALLOWED;
+	} else {
+		int32 jail = atomic_add(&sNextJailID, 1);
+		if (jail <= 0)
+			result = B_NO_MEMORY;
+		else
+			atomic_set(&team->jail, jail);
+	}
+	team->Unlock();
+
+	return result;
+}
+
+
+status_t
 _user_kill_team(team_id team)
 {
 	return kill_team(team);
@@ -4607,6 +4690,9 @@ _user_get_extended_team_info(team_id teamID, uint32 flags, void* buffer,
 	if (team == NULL)
 		return B_BAD_TEAM_ID;
 	BReference<Team> teamReference(team, true);
+
+	if (!team_is_visible(team))
+		return B_BAD_TEAM_ID;
 
 	uid_t uid = geteuid();
 	if (uid != 0 && uid != team->effective_uid)

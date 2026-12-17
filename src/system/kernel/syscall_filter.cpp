@@ -103,6 +103,7 @@ static const SyscallGroupEntry kSyscallGroups[] = {
 	{ "_kern_exit_team", ALWAYS, kCheckNone },
 	{ "_kern_restore_signal_frame", ALWAYS, kCheckNone },
 	{ "_kern_restrict_syscalls", ALWAYS, kCheckNone },
+	{ "_kern_enter_team_jail", ALWAYS, kCheckNone },
 
 	// BASIC: atomics and user mutexes
 #ifdef ATOMIC_FUNCS_ARE_SYSCALLS

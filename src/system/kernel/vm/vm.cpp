@@ -5989,6 +5989,14 @@ transfer_area(area_id id, void** _address, uint32 addressSpec, team_id target,
 	}
 
 	if (!kernel) {
+		// A jailed team may only transfer areas to teams in the same jail.
+		Team* targetTeam = Team::Get(target);
+		if (targetTeam == NULL)
+			return B_BAD_TEAM_ID;
+		BReference<Team> targetTeamReference(targetTeam, true);
+		if (!team_is_visible(targetTeam))
+			return B_BAD_TEAM_ID;
+
 		// We need to mark the area cloneable so the following operations work.
 		status = vm_set_area_protection(id,
 			info.protection | B_CLONEABLE_AREA, kernel);

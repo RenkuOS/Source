@@ -25,6 +25,7 @@
 #include <ether_driver.h>
 #include <net_device.h>
 #include <NetUtilities.h>
+#include <team.h>
 
 #include "device_interfaces.h"
 #include "domains.h"
@@ -229,7 +230,7 @@ datalink_control(net_domain* _domain, int32 option, void* value,
 		case SIOCAIFADDR:	/* same as B_SOCKET_ADD_ALIAS */
 		{
 			// add new interface address
-			if (geteuid() != 0)
+			if (geteuid() != 0 || team_current_is_jailed())
 				return B_NOT_ALLOWED;
 			if (*_length > 0 && *_length < sizeof(struct ifaliasreq))
 				return B_BAD_VALUE;
@@ -265,7 +266,7 @@ datalink_control(net_domain* _domain, int32 option, void* value,
 		case SIOCDIFADDR:	/* same as B_SOCKET_REMOVE_ALIAS */
 		{
 			// remove interface (address)
-			if (geteuid() != 0)
+			if (geteuid() != 0 || team_current_is_jailed())
 				return B_NOT_ALLOWED;
 
 			struct ifreq request;

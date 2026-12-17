@@ -17,6 +17,7 @@
 #include <NetUtilities.h>
 
 #include <lock.h>
+#include <team.h>
 #include <util/AutoLock.h>
 
 #include <KernelExport.h>
@@ -407,7 +408,7 @@ control_routes(struct net_interface* _interface, net_domain* domain,
 		_interface, domain, option);
 	Interface* interface = (Interface*)_interface;
 
-	if (geteuid() != 0)
+	if (geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
 
 	switch (option) {

@@ -20,6 +20,7 @@
 
 #include <net_device.h>
 #include <NetUtilities.h>
+#include <team.h>
 
 #include "device_interfaces.h"
 #include "domains.h"
@@ -749,7 +750,7 @@ Interface::Control(net_domain* domain, int32 option, ifreq& request,
 	switch (option) {
 		case SIOCSIFFLAGS:
 		{
-			if (geteuid() != 0)
+			if (geteuid() != 0 || team_current_is_jailed())
 				return B_NOT_ALLOWED;
 			if (length != sizeof(ifreq))
 				return B_BAD_VALUE;
@@ -785,7 +786,7 @@ Interface::Control(net_domain* domain, int32 option, ifreq& request,
 
 		case B_SOCKET_SET_ALIAS:
 		{
-			if (geteuid() != 0)
+			if (geteuid() != 0 || team_current_is_jailed())
 				return B_NOT_ALLOWED;
 			if (length != sizeof(ifaliasreq))
 				return B_BAD_VALUE;
@@ -870,7 +871,7 @@ Interface::Control(net_domain* domain, int32 option, ifreq& request,
 		case SIOCSIFDSTADDR:
 		case SIOCDIFADDR:
 		{
-			if (geteuid() != 0)
+			if (geteuid() != 0 || team_current_is_jailed())
 				return B_NOT_ALLOWED;
 			if (length != sizeof(ifreq))
 				return B_BAD_VALUE;

@@ -27,6 +27,7 @@
 #include <safemode.h>
 #include <scheduler_defs.h>
 #include <smp.h>
+#include <team.h>
 #include <timer.h>
 #include <util/Random.h>
 
@@ -914,6 +915,10 @@ _user_estimate_max_scheduling_latency(thread_id id)
 status_t
 _user_set_scheduler_mode(int32 mode)
 {
+	// The scheduler mode is system-wide, so a jail must not change it.
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	scheduler_mode schedulerMode = static_cast<scheduler_mode>(mode);
 	status_t error = scheduler_set_operation_mode(schedulerMode);
 	if (error == B_OK)

@@ -50,6 +50,7 @@
 #include <StackOrHeapArray.h>
 #include <syscalls.h>
 #include <syscall_restart.h>
+#include <team.h>
 #include <tracing.h>
 #include <usergroup.h>
 #include <util/atomic.h>
@@ -8522,6 +8523,9 @@ _kern_get_next_fd_info(team_id teamID, uint32* _cookie, fd_info* info,
 		return B_BAD_TEAM_ID;
 	BReference<Team> teamReference(team, true);
 
+	if (!team_is_visible(team))
+		return B_BAD_TEAM_ID;
+
 	// now that we have a team reference, its I/O context won't go away
 	const io_context* context = team->io_context;
 	ReadLocker contextLocker(context->lock);
@@ -9070,7 +9074,7 @@ _user_mount(const char* userPath, const char* userDevice,
 	const char* userFileSystem, uint32 flags, const char* userArgs,
 	size_t argsLength)
 {
-	if (geteuid() != 0)
+	if (geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
 
 	char fileSystem[B_FILE_NAME_LENGTH];
@@ -9141,7 +9145,7 @@ _user_mount(const char* userPath, const char* userDevice,
 status_t
 _user_unmount(const char* userPath, uint32 flags)
 {
-	if (geteuid() != 0)
+	if (geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
 
 	if (!IS_USER_ADDRESS(userPath))
@@ -9187,6 +9191,9 @@ _user_read_fs_info(dev_t device, struct fs_info* userInfo)
 status_t
 _user_write_fs_info(dev_t device, const struct fs_info* userInfo, int mask)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	struct fs_info info;
 
 	if (userInfo == NULL)
@@ -10219,6 +10226,9 @@ status_t
 _user_create_index(dev_t device, const char* userName, uint32 type,
 	uint32 flags)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	char name[B_FILE_NAME_LENGTH];
 
 	if (!IS_USER_ADDRESS(userName))
@@ -10257,6 +10267,9 @@ _user_read_index_stat(dev_t device, const char* userName, struct stat* userStat)
 status_t
 _user_remove_index(dev_t device, const char* userName)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	char name[B_FILE_NAME_LENGTH];
 
 	if (!IS_USER_ADDRESS(userName))
@@ -10326,8 +10339,8 @@ _user_setcwd(int fd, const char* userPath)
 status_t
 _user_change_root(const char* userPath)
 {
-	// only root is allowed to chroot()
-	if (geteuid() != 0)
+	// only root is allowed to chroot(), and not from within a jail
+	if (geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
 
 	// alloc path buffer
