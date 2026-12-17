@@ -58,6 +58,11 @@ static PCIBus* sOrphans[kMaxOrphans];
 static int32 sNextOrphan;
 	// the devices behind hot plug ports that went away: their drivers still
 	// tear down what they set up (MSI vectors), which looks them up
+static mutex sReservingDriversLock = MUTEX_INITIALIZER("pci legacy drivers");
+static char sReservingDrivers[16][B_OS_NAME_LENGTH];
+static int32 sReservingDriverCount;
+	// the legacy drivers that reserved PCI devices: those are asked first
+	// when a network device comes
 static thread_id sWatchThread = -1;
 static sem_id sWatchSem = -1;
 static int32 sWatchSuspended;
@@ -537,12 +542,65 @@ PCI::_HotplugInitWindows(PCIDev* port)
 }
 
 
+/*!	Remembers a legacy driver that reserved a PCI device (see
+	pci_reserve_device()).
+*/
+void
+pci_note_reserving_driver(const char* name)
+{
+	MutexLocker locker(sReservingDriversLock);
+	for (int32 i = 0; i < sReservingDriverCount; i++) {
+		if (strcmp(sReservingDrivers[i], name) == 0)
+			return;
+	}
+	if (sReservingDriverCount < (int32)B_COUNT_OF(sReservingDrivers)) {
+		strlcpy(sReservingDrivers[sReservingDriverCount++], name,
+			B_OS_NAME_LENGTH);
+	}
+}
+
+
+/*!	Whether a driver took the device: a legacy driver reserved it, or a
+	device manager driver attached below its node.
+*/
+bool
+pci_device_claimed(PCIDev* device)
+{
+	device_attr matchThis[] = {
+		{B_DEVICE_BUS, B_STRING_TYPE, {.string = "pci"}},
+		{B_PCI_DEVICE_DOMAIN, B_UINT8_TYPE, {.ui8 = device->domain}},
+		{B_PCI_DEVICE_BUS, B_UINT8_TYPE, {.ui8 = device->bus}},
+		{B_PCI_DEVICE_DEVICE, B_UINT8_TYPE, {.ui8 = device->device}},
+		{B_PCI_DEVICE_FUNCTION, B_UINT8_TYPE, {.ui8 = device->function}},
+		{NULL}
+	};
+	device_node* root = gPCI->_GetDomainData(device->domain)->root_node;
+	device_node* node = NULL;
+	if (gDeviceManager->get_next_child_node(root, matchThis, &node) != B_OK)
+		return false;
+
+	device_attr any[] = { {NULL} };
+	device_node* child = NULL;
+	bool claimed = gDeviceManager->get_next_child_node(node, any, &child)
+		== B_OK;
+	if (child != NULL)
+		gDeviceManager->put_node(child);
+	gDeviceManager->put_node(node);
+	return claimed;
+}
+
+
 static void
 note_added_classes(PCIBus* bus, pci_hotplug_changes& changes)
 {
 	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
-		if (dev->info.class_base == PCI_network)
+		if (dev->info.class_base == PCI_network) {
 			changes.network_added = true;
+			if (changes.network_device_count
+					< pci_hotplug_changes::MAX_NETWORK_DEVICES) {
+				changes.network_devices[changes.network_device_count++] = dev;
+			}
+		}
 		if (dev->child != NULL)
 			note_added_classes(dev->child, changes);
 	}
@@ -724,8 +782,32 @@ PCI::RescanHotplug(uint32* _added, uint32* _removed)
 			changes.legacy_drivers[i]);
 		devfs_rescan_driver(changes.legacy_drivers[i]);
 	}
-	if (changes.network_added)
-		devfs_probe_new_hardware("net");
+	if (changes.network_added) {
+		// The drivers that took PCI devices before most likely take this one
+		// too (the adapter of a dock that comes back): they go first, as
+		// loading every network driver takes seconds while a dock's USB
+		// devices come up too.
+		char names[B_COUNT_OF(sReservingDrivers)][B_OS_NAME_LENGTH];
+		int32 count;
+		{
+			MutexLocker namesLocker(sReservingDriversLock);
+			count = sReservingDriverCount;
+			memcpy(names, sReservingDrivers, sizeof(names));
+		}
+		for (int32 i = 0; i < count; i++)
+			devfs_rescan_driver(names[i]);
+
+		bool unclaimed = false;
+		for (int32 i = 0; i < changes.network_device_count; i++) {
+			if (!pci_device_claimed(changes.network_devices[i]))
+				unclaimed = true;
+		}
+		if (unclaimed || changes.network_device_count == 0) {
+			dprintf("PCI: hot plug: looking for a driver for the new network "
+				"device\n");
+			devfs_probe_new_hardware("net");
+		}
+	}
 
 	if (_added != NULL)
 		*_added = added;

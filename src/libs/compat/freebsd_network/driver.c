@@ -159,6 +159,52 @@ report_probed_device(int bus, void* compat_device, driver_t* driver,
 }
 
 
+/*!	Keeps the reservation of a PCI device that was plugged in later, to be
+	let go with the others when the driver is unloaded.
+*/
+static void
+remember_probed_pci_device(driver_t* driver, const pci_info* info)
+{
+	int p = 0;
+	while (p < MAX_DEVICES && sProbedDevices[p].bus != BUS_INVALID)
+		p++;
+	if (p >= MAX_DEVICES - 1)
+		return;
+
+	memset(&sProbedDevices[p], 0, sizeof(sProbedDevices[p]));
+	sProbedDevices[p].bus = BUS_pci;
+	sProbedDevices[p].driver = driver;
+	sProbedDevices[p].pci_info = *info;
+	sProbedDevices[p + 1].bus = BUS_INVALID;
+}
+
+
+/*!	A PCI device that went away: its reservation went with its device node. */
+static void
+forget_probed_pci_device(const pci_info* info)
+{
+	for (int p = 0; p < MAX_DEVICES && sProbedDevices[p].bus != BUS_INVALID;
+			p++) {
+		if (sProbedDevices[p].bus != BUS_pci
+			|| sProbedDevices[p].pci_info.bus != info->bus
+			|| sProbedDevices[p].pci_info.device != info->device
+			|| sProbedDevices[p].pci_info.function != info->function) {
+			continue;
+		}
+
+		int last = p;
+		while (last + 1 < MAX_DEVICES
+			&& sProbedDevices[last + 1].bus != BUS_INVALID) {
+			last++;
+		}
+		memmove(&sProbedDevices[p], &sProbedDevices[p + 1],
+			(last - p) * sizeof(sProbedDevices[0]));
+		sProbedDevices[last].bus = BUS_INVALID;
+		return;
+	}
+}
+
+
 //	#pragma mark - Haiku Driver API
 
 
@@ -334,6 +380,7 @@ detach_gone_root_devices(void)
 		dprintf("%s: detaching PCI %d:%d:%d\n", gDriverName,
 			softc->pci_info.bus, softc->pci_info.device,
 			softc->pci_info.function);
+		forget_probed_pci_device(&softc->pci_info);
 		device_delete_child(NULL, root);
 		root = NULL;
 			// the list changed: look at it from the start again
@@ -366,6 +413,8 @@ attach_pci_device(driver_t* driver, const pci_info* info)
 		}
 		if (!attached)
 			device_delete_child(NULL, root);
+		else
+			remember_probed_pci_device(driver, info);
 	}
 
 	mtx_unlock(&Giant);

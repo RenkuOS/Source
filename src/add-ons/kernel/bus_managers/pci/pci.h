@@ -65,7 +65,8 @@ struct PCIDev {
 
 	pci_resource_range	bar[6];
 	pci_resource_range	window[3];
-		// bridge windows assigned by hot plug: memory, prefetchable, I/O
+		// bridge windows (from the firmware, or assigned by hot plug):
+		// memory, prefetchable, I/O
 	uint64				window_size[3];
 
 	// config space saved by PCI::SaveState() for a suspend to RAM
@@ -310,21 +311,27 @@ extern PCI *gPCI;
 	whether network devices came.
 */
 struct pci_hotplug_changes {
-	enum { MAX_LEGACY_DRIVERS = 8 };
+	enum { MAX_LEGACY_DRIVERS = 8, MAX_NETWORK_DEVICES = 8 };
 
 	char	legacy_drivers[MAX_LEGACY_DRIVERS][B_OS_NAME_LENGTH];
 	int32	legacy_driver_count;
 	bool	network_added;
+	PCIDev*	network_devices[MAX_NETWORK_DEVICES];
+	int32	network_device_count;
 
 	pci_hotplug_changes()
 		:
 		legacy_driver_count(0),
-		network_added(false)
+		network_added(false),
+		network_device_count(0)
 	{
 	}
 
 	void AddLegacyDriver(const char* name);
 };
+
+void pci_note_reserving_driver(const char* name);
+bool pci_device_claimed(PCIDev* device);
 
 void pci_register_devices(device_node* root, PCIBus* bus);
 void pci_unregister_devices(device_node* root, PCIBus* bus,
