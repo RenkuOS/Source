@@ -108,10 +108,13 @@
 int rtwx_debug = RTWX_DEBUG_LEVEL;
 
 /*!	CCMP in the hardware (security CAM); 0 leaves every key to net80211's
-	software crypto, as before.
+	software crypto, as before. Off by default: with hardware CCMP a bulk
+	download on the 8852B stalls after about 40 s while ping still works,
+	and with software crypto it completes; the cause is under
+	investigation. Build with -DRTWX_HW_CRYPTO=1 to test it.
 */
 #ifndef RTWX_HW_CRYPTO
-#	define RTWX_HW_CRYPTO			1
+#	define RTWX_HW_CRYPTO			0
 #endif
 
 int rtwx_hw_crypto = RTWX_HW_CRYPTO;
