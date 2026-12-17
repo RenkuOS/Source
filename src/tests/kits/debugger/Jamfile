@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src tests kits debugger ;
+
+UsePrivateHeaders shared ;
+UsePrivateHeaders [ FDirName debugger util ] ;
+UsePrivateSystemHeaders ;
+
+SimpleTest DebuggerWorkerTwoDependenciesTest :
+	WorkerTwoDependenciesTest.cpp
+	:
+	libdebugger.so be [ TargetLibstdc++ ]
+;
