@@ -37,6 +37,7 @@ StdBinCommands
 	finddir.c
 	get_driver_settings.cpp
 	hd.c
+	kbdbacklight.cpp
 	listarea.c
 	listimage.c
 	listport.c
