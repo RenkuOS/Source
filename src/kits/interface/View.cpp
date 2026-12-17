@@ -5122,8 +5122,13 @@ BView::_RemoveSelf()
 void
 BView::_RemoveLayoutItemsFromLayout(bool deleteItems)
 {
-	if (fParent == NULL || fParent->fLayoutData->fLayout == NULL)
+	// A view that is deleted takes its layout items with it, wherever it
+	// is: they point to it. A layout without a target view, or a layout
+	// from an archive, can have items for views without a parent.
+	if (!deleteItems
+		&& (fParent == NULL || fParent->fLayoutData->fLayout == NULL)) {
 		return;
+	}
 
 	int32 index = fLayoutData->fLayoutItems.CountItems();
 	while (index-- > 0) {
