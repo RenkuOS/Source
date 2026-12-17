@@ -436,11 +436,23 @@ AVCodecEncoder::_Setup()
 		fCodecContext->thread_type = FF_THREAD_SLICE;
 
 		// TODO: Fix pixel format or setup conversion method...
-		if (fCodec->pix_fmts != NULL) {
-			for (int i = 0; fCodec->pix_fmts[i] != AV_PIX_FMT_NONE; i++) {
+		const enum AVPixelFormat* pixelFormats = NULL;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 13, 100)
+		// AVCodec::pix_fmts is deprecated from FFmpeg 7.1
+		int pixelFormatCount = 0;
+		if (avcodec_get_supported_config(fCodecContext, fCodec,
+				AV_CODEC_CONFIG_PIX_FORMAT, 0, (const void**)&pixelFormats,
+				&pixelFormatCount) < 0 || pixelFormatCount == 0) {
+			pixelFormats = NULL;
+		}
+#else
+		pixelFormats = fCodec->pix_fmts;
+#endif
+		if (pixelFormats != NULL) {
+			for (int i = 0; pixelFormats[i] != AV_PIX_FMT_NONE; i++) {
 				// Use the last supported pixel format, which we hope is the
 				// one with the best quality.
-				fCodecContext->pix_fmt = fCodec->pix_fmts[i];
+				fCodecContext->pix_fmt = pixelFormats[i];
 			}
 		}
 
