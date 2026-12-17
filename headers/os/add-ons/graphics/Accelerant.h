@@ -33,6 +33,7 @@ enum {
 	B_UNINIT_ACCELERANT,				/* required */
 	B_GET_ACCELERANT_DEVICE_INFO,		/* required */
 	B_ACCELERANT_RETRACE_SEMAPHORE,		/* optional */
+	B_ACCELERANT_HOTPLUG_SEMAPHORE,		/* optional */
 
 	/* mode configuration */
 	B_ACCELERANT_MODE_COUNT = 0x100,	/* required */
@@ -312,6 +313,7 @@ typedef status_t (*set_brightness)(float brightness);
 typedef status_t (*get_brightness)(float* brightness);
 
 typedef sem_id (*accelerant_retrace_semaphore)(void);
+typedef sem_id (*accelerant_hotplug_semaphore)(void);
 
 typedef status_t (*set_cursor_shape)(uint16 width, uint16 height,
 	uint16 hotX, uint16 hotY, const uint8* andMask, const uint8* xorMask);

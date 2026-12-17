@@ -30,6 +30,7 @@ private:
 
 			std::set<int>		fFDs;
 			bool				fClosed;
+			bool				fClamshell;
 			bool				fLowPower;
 				// what the settings ask for when the lid closes
 			int32				fSchedulerMode;

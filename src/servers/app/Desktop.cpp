@@ -4267,11 +4267,42 @@ Desktop::ScreenChanged(Screen* screen)
 {
 	AutoWriteLocker windowLocker(fWindowLock);
 
+	_SuspendDirectFrameBufferAccess();
+
 	AutoWriteLocker screenLocker(fScreenLock);
-	screen->SetPreferredMode();
+
+	monitor_info info;
+	bool hasInfo = screen->GetMonitorInfo(info) == B_OK;
+
+	status_t status = B_ERROR;
+	if (hasInfo) {
+		bool exactMatch = false;
+		screen_configuration* stored = fWorkspaces[fCurrentWorkspace]
+			.StoredScreenConfiguration().BestFit(screen->ID(), &info,
+				&exactMatch);
+		if (stored != NULL && exactMatch) {
+			display_mode mode = stored->mode;
+			if (screen->HWInterface()->ProposeMode(&mode, &mode, &mode) == B_OK)
+				status = screen->SetMode(mode, true);
+		}
+	}
+
+	if (status != B_OK)
+		status = screen->SetPreferredMode(true);
+
 	screenLocker.Unlock();
 
-	_ScreenChanged(screen);
+	if (status == B_OK) {
+		display_mode mode;
+		screen->GetMode(mode);
+
+		fWorkspaces[fCurrentWorkspace].CurrentScreenConfiguration().Set(
+			screen->ID(), hasInfo ? &info : NULL, screen->Frame(), mode);
+
+		_ScreenChanged(screen);
+	}
+
+	_ResumeDirectFrameBufferAccess();
 }
 
 
