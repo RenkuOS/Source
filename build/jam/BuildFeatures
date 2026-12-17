@@ -550,6 +550,23 @@ if [ IsPackageAvailable libavif1.0_devel ] {
 }
 
 
+# libjxl
+# HaikuPorts has no libjxl_devel package in the build repository, so the
+# headers of the same libjxl version are kept in the tree
+# (headers/private/third_party/jxl). When the libjxl package changes
+# version, update those headers and the library path below together.
+if [ IsPackageAvailable libjxl ] {
+	ExtractBuildFeatureArchives libjxl :
+		file: base libjxl
+			runtime: lib
+			library: $(libDir)/libjxl.so.0.6.1
+		;
+	EnableBuildFeatures libjxl ;
+} else {
+	unavailableBuildFeatures += libjxl ;
+}
+
+
 # live555
 if [ IsPackageAvailable live555_devel ] {
 	ExtractBuildFeatureArchives live555 :
