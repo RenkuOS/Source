@@ -124,6 +124,8 @@ SimpleTest sigsuspend_test : sigsuspend_test.cpp ;
 SimpleTest sig_fault_blocked_test : sig_fault_blocked_test.cpp ;
 SimpleTest sig_corrupt_frame_test : sig_corrupt_frame_test.cpp ;
 
+SimpleTest clear_caches_test : clear_caches_test.cpp ;
+
 SubInclude HAIKU_TOP src tests system kernel cache ;
 SubInclude HAIKU_TOP src tests system kernel fs ;
 SubInclude HAIKU_TOP src tests system kernel disk_device_manager ;
