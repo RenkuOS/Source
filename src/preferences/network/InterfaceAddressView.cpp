@@ -385,10 +385,9 @@ InterfaceAddressView::_UpdateSettings()
 bool
 InterfaceAddressView::_ValidateStaticFields()
 {
-	BNetworkAddress address;
 	BNetworkAddress mask;
 	bool validAddress = valid_address_text(fFamily, fAddressField->Text(),
-		&address);
+		NULL);
 	bool validMask = valid_address_text(fFamily, fNetmaskField->Text(), &mask);
 	if (validMask) {
 		if (fFamily == AF_INET)
@@ -398,22 +397,11 @@ InterfaceAddressView::_ValidateStaticFields()
 	}
 
 	bool validGateway = true;
-	BNetworkAddress gateway;
 	BString gatewayText(fGatewayField->Text());
 	gatewayText.Trim();
 	if (!gatewayText.IsEmpty()) {
 		validGateway = valid_address_text(fFamily, gatewayText.String(),
-			&gateway);
-		if (validGateway && fFamily == AF_INET && validAddress && validMask) {
-			const sockaddr_in& addressIn = (const sockaddr_in&)address.SockAddr();
-			const sockaddr_in& maskIn = (const sockaddr_in&)mask.SockAddr();
-			const sockaddr_in& gatewayIn = (const sockaddr_in&)gateway.SockAddr();
-			uint32 network = ntohl(addressIn.sin_addr.s_addr)
-				& ntohl(maskIn.sin_addr.s_addr);
-			uint32 gatewayNetwork = ntohl(gatewayIn.sin_addr.s_addr)
-				& ntohl(maskIn.sin_addr.s_addr);
-			validGateway = network == gatewayNetwork;
-		}
+			NULL);
 	}
 
 	fAddressField->MarkAsInvalid(!validAddress);
