@@ -1,0 +1,370 @@
+/*
+ * Copyright 2026, Lionel Touati. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+
+#include "HaswellHDMI.h"
+#include "intel_extreme.h"
+
+#include <Accelerant.h>
+#include <stdio.h>
+#include <string.h>
+
+
+// pll.cpp references gInfo and spin() for legacy paths; keep stubs for linking.
+struct accelerant_info* gInfo = NULL;
+extern "C" void spin(long long int) {}
+
+static int sFailures = 0;
+static int sTests = 0;
+
+#define CHECK(cond) \
+	do { \
+		if (!(cond)) { \
+			printf("  FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+			sFailures++; \
+		} \
+	} while (0)
+
+struct mock_reg {
+	addr_t	reg;
+	uint32	value;
+};
+
+struct mock_mmio {
+	mock_reg	regs[64];
+	size_t		regCount;
+	mock_reg	writeLog[128];
+	size_t		writeCount;
+	int			pwPollsUntilOn;
+	bool		pwNeverOn;
+	bool		bufNeverActive;
+	uint32		totalDelayUs;
+};
+
+
+static addr_t
+decode_hsw_reg(addr_t encoded)
+{
+	addr_t block = REGISTER_BLOCK(encoded);
+	addr_t offset = REGISTER_REGISTER(encoded);
+	switch (block) {
+		case REGISTER_BLOCK(REGS_FLAT):
+			return offset;
+		case REGISTER_BLOCK(REGS_NORTH_SHARED):
+			return PCH_NORTH_SHARED_REGISTER_BASE + offset;
+		case REGISTER_BLOCK(REGS_NORTH_PIPE_AND_PORT):
+			return PCH_NORTH_PIPE_AND_PORT_REGISTER_BASE + offset;
+		case REGISTER_BLOCK(REGS_NORTH_PLANE_CONTROL):
+			return PCH_NORTH_PLANE_CONTROL_REGISTER_BASE + offset;
+		case REGISTER_BLOCK(REGS_SOUTH_SHARED):
+			return PCH_SOUTH_SHARED_REGISTER_BASE + offset;
+		case REGISTER_BLOCK(REGS_SOUTH_TRANSCODER_PORT):
+			return PCH_SOUTH_TRANSCODER_AND_PORT_REGISTER_BASE + offset;
+		default:
+			return encoded;
+	}
+}
+
+
+static uint32&
+reg_slot(mock_mmio& mmio, addr_t reg)
+{
+	addr_t flat = decode_hsw_reg(reg);
+	for (size_t i = 0; i < mmio.regCount; i++) {
+		if (mmio.regs[i].reg == flat)
+			return mmio.regs[i].value;
+	}
+	mock_reg& entry = mmio.regs[mmio.regCount < 64 ? mmio.regCount++ : 63];
+	entry.reg = flat;
+	entry.value = 0;
+	return entry.value;
+}
+
+
+static uint32
+mock_read32(void* ctx, addr_t reg)
+{
+	mock_mmio& mmio = *(mock_mmio*)ctx;
+	addr_t flat = decode_hsw_reg(reg);
+	uint32& val = reg_slot(mmio, flat);
+	if (flat == decode_hsw_reg(HSW_PWR_WELL_CTL2)
+		&& (val & HSW_PWR_WELL_ENABLE_REQ) != 0 && !mmio.pwNeverOn) {
+		if (mmio.pwPollsUntilOn > 0)
+			mmio.pwPollsUntilOn--;
+		else
+			val |= HSW_PWR_WELL_STATE_ON;
+	}
+	return val;
+}
+
+
+static void
+mock_write32(void* ctx, addr_t reg, uint32 value)
+{
+	mock_mmio& mmio = *(mock_mmio*)ctx;
+	addr_t flat = decode_hsw_reg(reg);
+	uint32& slot = reg_slot(mmio, flat);
+	slot = value;
+	if ((flat & ~0x700u) == decode_hsw_reg(DDI_BUF_CTL_A)) {
+		if ((value & (uint32)DDI_BUF_CTL_ENABLE) != 0 && !mmio.bufNeverActive)
+			slot &= ~DDI_BUF_IS_IDLE;
+		else
+			slot |= DDI_BUF_IS_IDLE;
+	}
+	if ((flat & ~0x3000u) == decode_hsw_reg(INTEL_DISPLAY_A_PIPE_CONTROL)) {
+		if ((value & (uint32)INTEL_PIPE_ENABLED) != 0)
+			slot |= (uint32)INTEL_PIPE_STATE;
+		else
+			slot &= ~(uint32)INTEL_PIPE_STATE;
+	}
+	if (mmio.writeCount < 128) {
+		mmio.writeLog[mmio.writeCount].reg = flat;
+		mmio.writeLog[mmio.writeCount].value = value;
+		mmio.writeCount++;
+	}
+}
+
+
+static void
+mock_delay_us(void* ctx, uint32 us)
+{
+	((mock_mmio*)ctx)->totalDelayUs += us;
+}
+
+
+static void
+init_mock_mmio(mock_mmio& mmio, hsw_mmio_ops& ops)
+{
+	memset(&mmio, 0, sizeof(mmio));
+	ops.read32 = mock_read32;
+	ops.write32 = mock_write32;
+	ops.delay_us = mock_delay_us;
+	ops.ctx = &mmio;
+}
+
+
+static int
+find_write(const mock_mmio& mmio, addr_t reg, uint32 mask = 0,
+	uint32 expected = 0, size_t start = 0)
+{
+	addr_t flat = decode_hsw_reg(reg);
+	for (size_t i = start; i < mmio.writeCount; i++) {
+		if (mmio.writeLog[i].reg == flat
+			&& (mmio.writeLog[i].value & mask) == expected) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+
+static void
+test_wrpll_encoding_and_bounds()
+{
+	uint32 r2 = 0, n2 = 0, p = 0;
+	uint32 ctl = hsw_wrpll_ctl_value(148500, &r2, &n2, &p);
+	CHECK(ctl != 0 && (ctl & (uint32)WRPLL_PLL_ENABLE) != 0);
+	CHECK((ctl & (3u << 28)) == HSW_WRPLL_REF_LCPLL_2700);
+	CHECK(((ctl >> 16) & 0xff) == n2 && ((ctl >> 8) & 0xff) == p
+		&& (ctl & 0xff) == r2);
+	CHECK(p >= 2 && (p % 2) == 0 && r2 > 0 && n2 > 0);
+	if (p > 0 && r2 > 0) {
+		uint64 freqKHz = (uint64)2700000 * n2 / ((uint64)5 * p * r2);
+		CHECK(freqKHz >= 148400 && freqKHz <= 148600);
+	}
+	CHECK(hsw_wrpll_ctl_value(74250, NULL, NULL, NULL) != 0);
+	CHECK(hsw_wrpll_ctl_value(297000, NULL, NULL, NULL) != 0);
+	CHECK(hsw_wrpll_ctl_value(0, NULL, NULL, NULL) == 0);
+	CHECK(hsw_wrpll_ctl_value(24999, NULL, NULL, NULL) == 0);
+	CHECK(hsw_wrpll_ctl_value(297001, NULL, NULL, NULL) == 0);
+	CHECK(hsw_wrpll_ctl_value(338750, NULL, NULL, NULL) == 0);
+}
+
+
+static void
+test_register_addresses_and_bitfields()
+{
+	CHECK(hsw_port_clk_sel_reg(0) == 0
+		&& decode_hsw_reg(hsw_port_clk_sel_reg(1)) == 0x46104
+		&& decode_hsw_reg(hsw_port_clk_sel_reg(3)) == 0x4610c
+		&& hsw_port_clk_sel_reg(5) == 0);
+	CHECK(hsw_port_clk_sel_value(0) == HSW_PORT_CLK_SEL_WRPLL1
+		&& hsw_port_clk_sel_value(1) == HSW_PORT_CLK_SEL_WRPLL2
+		&& hsw_port_clk_sel_value(2) == HSW_PORT_CLK_SEL_NONE);
+	CHECK(decode_hsw_reg(hsw_trans_clk_sel_reg(0)) == 0x46140
+		&& decode_hsw_reg(hsw_trans_clk_sel_reg(1)) == 0x46144
+		&& decode_hsw_reg(hsw_trans_clk_sel_reg(2)) == 0x46148
+		&& hsw_trans_clk_sel_reg(3) == 0);
+	CHECK(hsw_trans_clk_sel_port(0) == 0
+		&& hsw_trans_clk_sel_port(1) == (2u << 29)
+		&& hsw_trans_clk_sel_port(2) == (3u << 29)
+		&& hsw_trans_clk_sel_port(3) == (4u << 29));
+	CHECK(decode_hsw_reg(hsw_ddi_buf_trans_reg(3, 9)) == 0x64f68
+		&& hsw_ddi_buf_trans_reg(3, 10) == 0);
+	CHECK(decode_hsw_reg(hsw_wm_pipe_reg(0)) == 0x45100
+		&& decode_hsw_reg(hsw_wm_pipe_reg(1)) == 0x45104
+		&& decode_hsw_reg(hsw_wm_pipe_reg(2)) == 0x45200
+		&& hsw_wm_pipe_reg(3) == 0);
+	CHECK(decode_hsw_reg(hsw_wm_linetime_reg(0)) == 0x45270
+		&& decode_hsw_reg(hsw_wm_linetime_reg(1)) == 0x45274
+		&& decode_hsw_reg(hsw_wm_linetime_reg(2)) == 0x45278
+		&& hsw_wm_linetime_reg(3) == 0);
+	CHECK(hsw_wm_linetime_value(3040, 337750) == 0x48u
+		&& hsw_wm_linetime_value(2200, 148500) == 0x77u
+		&& hsw_wm_linetime_value(0, 148500) == 0
+		&& hsw_wm_linetime_value(2200, 0) == 0
+		&& hsw_wm_linetime_value(8000, 25000) == 0x1ffu);
+
+	uint32 func = hsw_trans_ddi_func_ctl(3,
+		B_POSITIVE_HSYNC | B_POSITIVE_VSYNC, true);
+	CHECK((func & (uint32)PIPE_DDI_FUNC_CTL_ENABLE) != 0);
+	CHECK(((func & PIPE_DDI_SELECT_MASK) >> PIPE_DDI_SELECT_SHIFT) == 3);
+	CHECK(((func & PIPE_DDI_MODESEL_MASK) >> PIPE_DDI_MODESEL_SHIFT)
+		== PIPE_DDI_MODE_DVI);
+	CHECK((func & PIPE_DDI_PHSYNC) != 0 && (func & PIPE_DDI_PVSYNC) != 0);
+	CHECK(hsw_ddi_buf_ctl(DDI_BUF_PORT_REVERSAL | 0xdead, true)
+		== ((uint32)DDI_BUF_CTL_ENABLE | DDI_BUF_TRANS_SELECT(9)
+			| DDI_BUF_PORT_REVERSAL));
+}
+
+
+static void
+test_wrpll_selection()
+{
+	mock_mmio mmio;
+	hsw_mmio_ops ops;
+	uint32 pll = 99;
+
+	// Cold state: both WRPLLs disabled -> pick WRPLL1.
+	init_mock_mmio(mmio, ops);
+	CHECK(hsw_select_wrpll(&ops, 3, &pll) == B_OK && pll == 0);
+
+	// WRPLL1 active on DDI B -> DDI C gets WRPLL2.
+	reg_slot(mmio, INTEL_WRPLL_CTL_1_DPLL2) = (uint32)WRPLL_PLL_ENABLE;
+	reg_slot(mmio, hsw_port_clk_sel_reg(1)) = HSW_PORT_CLK_SEL_WRPLL1;
+	CHECK(hsw_select_wrpll(&ops, 2, &pll) == B_OK && pll == 1);
+
+	// Both WRPLL1 (DDI B) and WRPLL2 (DDI C) in use -> DDI D gets B_BUSY.
+	reg_slot(mmio, INTEL_WRPLL_CTL_2_DPLL3) = (uint32)WRPLL_PLL_ENABLE;
+	reg_slot(mmio, hsw_port_clk_sel_reg(2)) = HSW_PORT_CLK_SEL_WRPLL2;
+	CHECK(hsw_select_wrpll(&ops, 3, &pll) == B_BUSY);
+
+	// Re-selecting on DDI C reuses its own WRPLL2 without touching WRPLL1.
+	CHECK(hsw_select_wrpll(&ops, 2, &pll) == B_OK && pll == 1);
+
+	// If another port shares our WRPLL1, do not reuse it; allocate WRPLL2.
+	init_mock_mmio(mmio, ops);
+	reg_slot(mmio, INTEL_WRPLL_CTL_1_DPLL2) = (uint32)WRPLL_PLL_ENABLE;
+	reg_slot(mmio, hsw_port_clk_sel_reg(1)) = HSW_PORT_CLK_SEL_WRPLL1;
+	reg_slot(mmio, hsw_port_clk_sel_reg(2)) = HSW_PORT_CLK_SEL_WRPLL1;
+	CHECK(hsw_select_wrpll(&ops, 2, &pll) == B_OK && pll == 1);
+
+	// Invalid arguments fail cleanly.
+	CHECK(hsw_select_wrpll(&ops, 0, &pll) == B_BAD_VALUE);
+	CHECK(hsw_select_wrpll(&ops, 3, NULL) == B_BAD_VALUE);
+}
+
+
+static void
+test_power_well_enable_and_timeout()
+{
+	mock_mmio mmio;
+	hsw_mmio_ops ops;
+	init_mock_mmio(mmio, ops);
+	mmio.pwPollsUntilOn = 3;
+	CHECK(hsw_enable_power_well(&ops) == B_OK);
+	CHECK((reg_slot(mmio, HSW_PWR_WELL_CTL2)
+		& (HSW_PWR_WELL_ENABLE_REQ | HSW_PWR_WELL_STATE_ON))
+		== (HSW_PWR_WELL_ENABLE_REQ | HSW_PWR_WELL_STATE_ON));
+	CHECK(mmio.totalDelayUs >= 300);
+
+	init_mock_mmio(mmio, ops);
+	mmio.pwNeverOn = true;
+	CHECK(hsw_enable_power_well(&ops) == B_TIMED_OUT);
+}
+
+
+static void
+test_full_hdmi_bringup_and_teardown_sequence()
+{
+	mock_mmio mmio;
+	hsw_mmio_ops ops;
+	init_mock_mmio(mmio, ops);
+	reg_slot(mmio, HSW_WM_PIPE_A_REG) = 0x00100208;
+	reg_slot(mmio, DDI_BUF_CTL_A + 0x300) = DDI_BUF_IS_IDLE;
+
+	CHECK(hsw_pre_enable_hdmi(&ops, 3, 1, 2200, 148500,
+		B_POSITIVE_HSYNC | B_POSITIVE_VSYNC, 0) == B_OK);
+	int wPw = find_write(mmio, 0x45404);
+	int wPll = find_write(mmio, 0x46040);
+	int wPortClk = find_write(mmio, 0x4610c);
+	int wTransClk = find_write(mmio, 0x46144);
+	int wFunc = find_write(mmio, 0x61400);
+	CHECK(wPw >= 0 && wPll > wPw && wPortClk > wPll && wTransClk > wPortClk
+		&& wFunc > wTransClk);
+	CHECK(reg_slot(mmio, 0x45104) == 0x00100208
+		&& reg_slot(mmio, 0x45274) == 0x77u);
+	CHECK((reg_slot(mmio, 0x61400) & (uint32)PIPE_DDI_FUNC_CTL_ENABLE) == 0
+		&& (reg_slot(mmio, 0x64300) & (uint32)DDI_BUF_CTL_ENABLE) == 0);
+
+	CHECK(hsw_finish_enable_hdmi(&ops, 3, 1, 0) == B_OK);
+	CHECK((reg_slot(mmio, 0x61400) & (uint32)PIPE_DDI_FUNC_CTL_ENABLE) != 0
+		&& (reg_slot(mmio, 0x71008) & (uint32)INTEL_PIPE_ENABLED) != 0);
+	CHECK(reg_slot(mmio, 0x64f68) == HSW_DDI_HDMI_TRANS_LO
+		&& reg_slot(mmio, 0x64f6c) == HSW_DDI_HDMI_TRANS_HI);
+	CHECK((reg_slot(mmio, 0x64300) & (uint32)DDI_BUF_CTL_ENABLE) != 0
+		&& (reg_slot(mmio, 0x64300) & DDI_BUF_IS_IDLE) == 0);
+
+	// Reprogramming an enabled WRPLL must disable it first before writing
+	// the new dividers.
+	mmio.writeCount = 0;
+	CHECK(hsw_pre_enable_hdmi(&ops, 3, 1, 1650, 74250,
+		B_POSITIVE_HSYNC | B_POSITIVE_VSYNC, 0) == B_OK);
+	int wPllOff = find_write(mmio, 0x46040, (uint32)WRPLL_PLL_ENABLE, 0);
+	int wPllOn = find_write(mmio, 0x46040, (uint32)WRPLL_PLL_ENABLE,
+		(uint32)WRPLL_PLL_ENABLE, wPllOff >= 0 ? (size_t)(wPllOff + 1) : 0);
+	CHECK(wPllOff >= 0 && wPllOn > wPllOff);
+
+	// Teardown releases WRPLL1 when no other DDI port selects it.
+	hsw_disable_hdmi(&ops, 3, 1);
+	CHECK((reg_slot(mmio, 0x71008) & (uint32)INTEL_PIPE_ENABLED) == 0
+		&& (reg_slot(mmio, 0x61400) & (uint32)PIPE_DDI_FUNC_CTL_ENABLE) == 0
+		&& (reg_slot(mmio, 0x64300) & (uint32)DDI_BUF_CTL_ENABLE) == 0
+		&& reg_slot(mmio, 0x46144) == 0
+		&& reg_slot(mmio, 0x4610c) == HSW_PORT_CLK_SEL_NONE
+		&& (reg_slot(mmio, 0x46040) & (uint32)WRPLL_PLL_ENABLE) == 0);
+
+	// Teardown must keep WRPLL1 enabled if another DDI port still uses it.
+	reg_slot(mmio, 0x46040) = (uint32)WRPLL_PLL_ENABLE;
+	reg_slot(mmio, 0x46104) = HSW_PORT_CLK_SEL_WRPLL1;
+	reg_slot(mmio, 0x4610c) = HSW_PORT_CLK_SEL_WRPLL1;
+	hsw_disable_hdmi(&ops, 3, 1);
+	CHECK(reg_slot(mmio, 0x4610c) == HSW_PORT_CLK_SEL_NONE
+		&& (reg_slot(mmio, 0x46040) & (uint32)WRPLL_PLL_ENABLE) != 0);
+}
+
+
+#define RUN(test) \
+	do { \
+		sTests++; \
+		int before = sFailures; \
+		test(); \
+		printf("%s %s\n", sFailures == before ? "ok    " : "FAILED", #test); \
+	} while (0)
+
+
+int
+main()
+{
+	RUN(test_wrpll_encoding_and_bounds);
+	RUN(test_register_addresses_and_bitfields);
+	RUN(test_wrpll_selection);
+	RUN(test_power_well_enable_and_timeout);
+	RUN(test_full_hdmi_bringup_and_teardown_sequence);
+	printf("%d tests, %d failures\n", sTests, sFailures);
+	return sFailures == 0 ? 0 : 1;
+}
