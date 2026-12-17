@@ -86,6 +86,8 @@ struct rld_export gRuntimeLoader = {
 };
 
 rld_export* __gRuntimeLoader = &gRuntimeLoader;
+int32 __gImageUnloadRequested = 0;
+	// only for libroot's tls.o, see runtime_loader.h
 
 
 void
