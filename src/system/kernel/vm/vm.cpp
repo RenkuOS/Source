@@ -4850,7 +4850,24 @@ vm_try_reserve_internal(int64& pool, uint32 resource,
 			pool -= amount;
 			return B_OK;
 		}
-	} while (--retries > 0 && absoluteTimeout > system_time());
+
+		// Users wait their whole timeout: the OOM killer's victim takes
+		// longer to die than a few passes of the low resource handlers.
+		const bigtime_t now = system_time();
+		if (priority == VM_PRIORITY_USER && now < absoluteTimeout) {
+			writeLocker.Unlock();
+			snooze_until(std::min(now + 100000, absoluteTimeout),
+				B_SYSTEM_TIMEBASE);
+			writeLocker.Lock();
+
+			// what was freed while we slept, also during the last 100 ms
+			if (pool >= amountPlusReserve) {
+				pool -= amount;
+				return B_OK;
+			}
+		}
+	} while ((priority == VM_PRIORITY_USER || --retries > 0)
+		&& absoluteTimeout > system_time());
 
 	return B_NO_MEMORY;
 }
