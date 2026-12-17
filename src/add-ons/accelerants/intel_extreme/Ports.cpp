@@ -1827,6 +1827,16 @@ DisplayPort::IsConnected()
 }
 
 
+bool
+DisplayPort::IsInternalPanel()
+{
+	// As IsConnected() assumes, a laptop's panel is on port A; while the eDP probe is
+	// disabled it is one of these plain DisplayPort objects.
+	return PortIndex() == INTEL_PORT_A
+		&& (gInfo->shared_info->device_type.IsMobile() || _IsEDPPort());
+}
+
+
 addr_t
 DisplayPort::_DDCRegister()
 {
