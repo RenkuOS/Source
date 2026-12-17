@@ -235,3 +235,66 @@ fthd_ae_min_fps(uint32_t targetFpsQ8, bool autoPriority)
 		return FTHD_AE_FPS_MIN;
 	return targetFpsQ8;
 }
+
+
+uint32_t
+fthd_iommu_map_entry_count(uint32_t pageCount)
+{
+	if (pageCount == 0 || pageCount > S2_IOMMU_PAGE_COUNT)
+		return 0;
+	/* get_memory_map() requires one extra entry for the {0, 0} terminator. */
+	return pageCount + 1;
+}
+
+
+uint32_t
+fthd_iommu_isp_address(uint32_t slot)
+{
+	return (slot << 12) | S2_IOMMU_ISP_ADDR_BASE;
+}
+
+
+bool
+fthd_iommu_phys_to_pfn(uint64_t physAddr, uint32_t* outPfn)
+{
+	uint64_t pfn = physAddr >> 12;
+	if (pfn > 0xffffffffULL)
+		return false;
+	if (outPfn != NULL)
+		*outPfn = (uint32_t)pfn;
+	return true;
+}
+
+
+bool
+fthd_acpi_is_cmpe_path(const char* path)
+{
+	if (path == NULL)
+		return false;
+	size_t len = strlen(path);
+	if (len < 4 || strcmp(path + len - 4, "CMPE") != 0)
+		return false;
+	return len == 4 || path[len - 5] == '.' || path[len - 5] == '\\';
+}
+
+
+int32_t
+fthd_clamp_control_value(int32_t value)
+{
+	if (value < 0)
+		return 0;
+	if (value > 255)
+		return 255;
+	return value;
+}
+
+
+uint32_t
+fthd_clamp_fps(uint32_t fps)
+{
+	if (fps < 2)
+		return 2;
+	if (fps > 30)
+		return 30;
+	return fps;
+}

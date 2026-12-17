@@ -79,35 +79,65 @@ fthd_load_file(const char* name, uint8** outData, size_t* outSize)
 }
 
 
+static bool
+fthd_acpi_find_cmpe(acpi_module_info* acpi, const char* base, int depth,
+	char* outPath, size_t outSize)
+{
+	if (depth >= 8)
+		return false;
+
+	char entry[128];
+	void* counter = NULL;
+	for (;;) {
+		status_t status = acpi->get_next_entry(ACPI_TYPE_ANY, base, entry,
+			sizeof(entry), &counter);
+		if (status == B_NO_MEMORY)
+			continue;
+		if (status != B_OK)
+			break;
+
+		uint32 type = acpi->get_object_type(entry);
+		if (type == ACPI_TYPE_METHOD) {
+			if (fthd_acpi_is_cmpe_path(entry)) {
+				strlcpy(outPath, entry, outSize);
+				return true;
+			}
+		} else if (type == ACPI_TYPE_DEVICE || type == ACPI_TYPE_ANY) {
+			if (fthd_acpi_find_cmpe(acpi, entry, depth + 1, outPath, outSize))
+				return true;
+		}
+	}
+	return false;
+}
+
+
 static void
 fthd_acpi_enable_sensor(FthdDevice* dev)
 {
+	(void)dev;
 	acpi_module_info* acpi = NULL;
 	if (get_module(B_ACPI_MODULE_NAME, (module_info**)&acpi) != B_OK)
 		return;
 
-	char path[256];
-	void* counter = NULL;
+	char path[128];
 	bool found = false;
-	while (acpi->get_next_entry(ACPI_TYPE_METHOD, NULL, path, sizeof(path),
-			&counter) == B_OK) {
-		size_t len = strlen(path);
-		if (len >= 4 && strcmp(path + len - 4, "CMPE") == 0) {
-			acpi_object_type arg;
-			memset(&arg, 0, sizeof(arg));
-			arg.object_type = ACPI_TYPE_INTEGER;
-			arg.integer.integer = 1;
+	if (fthd_acpi_find_cmpe(acpi, NULL, 0, path, sizeof(path))) {
+		acpi_object_type arg;
+		memset(&arg, 0, sizeof(arg));
+		arg.object_type = ACPI_TYPE_INTEGER;
+		arg.integer.integer = 1;
 
-			acpi_objects args;
-			args.count = 1;
-			args.pointer = &arg;
+		acpi_objects args;
+		args.count = 1;
+		args.pointer = &arg;
 
-			status_t status = acpi->evaluate_method(NULL, path, &args, NULL);
-			if (status == B_OK) {
-				FTHD_TRACE("enabled sensor CMOS via ACPI %s\n", path);
-				found = true;
-			}
-			break;
+		status_t status = acpi->evaluate_method(NULL, path, &args, NULL);
+		if (status == B_OK) {
+			FTHD_TRACE("enabled sensor CMOS via ACPI %s\n", path);
+			found = true;
+		} else {
+			FTHD_TRACE("ACPI %s evaluation returned %s, continuing\n", path,
+				strerror(status));
 		}
 	}
 
@@ -926,32 +956,27 @@ fthd_isp_set_control(FthdDevice* dev, uint32 id, int32 value)
 {
 	switch (id) {
 		case FACETIMEHD_CTRL_BRIGHTNESS:
-			if (value < 0) value = 0;
-			if (value > 255) value = 255;
-			dev->brightness = value;
+			dev->brightness = fthd_clamp_control_value(value);
 			return dev->fwLoaded ? fthd_cmd_ch_u32(dev,
-				CISP_CMD_CH_SCALER_BRIGHTNESS_SET, 0, (uint32)value) : B_OK;
+				CISP_CMD_CH_SCALER_BRIGHTNESS_SET, 0,
+				(uint32)dev->brightness) : B_OK;
 
 		case FACETIMEHD_CTRL_CONTRAST:
-			if (value < 0) value = 0;
-			if (value > 255) value = 255;
-			dev->contrast = value;
+			dev->contrast = fthd_clamp_control_value(value);
 			return dev->fwLoaded ? fthd_cmd_ch_u32(dev,
-				CISP_CMD_CH_SCALER_CONTRAST_SET, 0, (uint32)value) : B_OK;
+				CISP_CMD_CH_SCALER_CONTRAST_SET, 0,
+				(uint32)dev->contrast) : B_OK;
 
 		case FACETIMEHD_CTRL_SATURATION:
-			if (value < 0) value = 0;
-			if (value > 255) value = 255;
-			dev->saturation = value;
+			dev->saturation = fthd_clamp_control_value(value);
 			return dev->fwLoaded ? fthd_cmd_ch_u32(dev,
-				CISP_CMD_CH_SCALER_SATURATION_SET, 0, (uint32)value) : B_OK;
+				CISP_CMD_CH_SCALER_SATURATION_SET, 0,
+				(uint32)dev->saturation) : B_OK;
 
 		case FACETIMEHD_CTRL_HUE:
-			if (value < 0) value = 0;
-			if (value > 255) value = 255;
-			dev->hue = value;
+			dev->hue = fthd_clamp_control_value(value);
 			return dev->fwLoaded ? fthd_cmd_ch_u32(dev,
-				CISP_CMD_CH_SCALER_HUE_SET, 0, (uint32)value) : B_OK;
+				CISP_CMD_CH_SCALER_HUE_SET, 0, (uint32)dev->hue) : B_OK;
 
 		case FACETIMEHD_CTRL_AUTO_WHITE_BALANCE:
 			dev->autoWhiteBalance = value ? 1 : 0;

@@ -13,6 +13,7 @@
 #include <ParameterWeb.h>
 #include <TimeSource.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <new>
 #include <stdio.h>
@@ -45,7 +46,6 @@ FaceTimeHDProducer::FaceTimeHDProducer(BMediaAddOn* addOn, const char* name,
 	fDeviceFD(-1),
 	fLock("facetimehd producer lock"),
 	fBufferGroup(NULL),
-	fOwnBufferGroup(false),
 	fMaxWidth(FACETIMEHD_DEFAULT_WIDTH),
 	fMaxHeight(FACETIMEHD_DEFAULT_HEIGHT),
 	fActiveWidth(FACETIMEHD_DEFAULT_WIDTH),
@@ -120,8 +120,7 @@ FaceTimeHDProducer::~FaceTimeHDProducer()
 	Quit();
 	_HandleStop();
 
-	if (fOwnBufferGroup && fBufferGroup != NULL)
-		delete fBufferGroup;
+	delete fBufferGroup;
 	fBufferGroup = NULL;
 
 	if (fDeviceFD >= 0) {
@@ -320,11 +319,20 @@ FaceTimeHDProducer::SetBufferGroup(const media_source& forSource,
 		return B_MEDIA_BAD_SOURCE;
 
 	BAutolock locker(fLock);
-	if (fOwnBufferGroup && fBufferGroup != NULL)
-		delete fBufferGroup;
+	if (group == fBufferGroup)
+		return B_OK;
 
+	if (group == NULL && fConnected) {
+		size_t bufSize = (size_t)fActiveWidth * fActiveHeight * 4;
+		group = new (std::nothrow) BBufferGroup(bufSize, 4);
+		if (group == NULL || group->InitCheck() != B_OK) {
+			delete group;
+			return B_NO_MEMORY;
+		}
+	}
+
+	delete fBufferGroup;
 	fBufferGroup = group;
-	fOwnBufferGroup = false;
 	return B_OK;
 }
 
@@ -409,6 +417,8 @@ FaceTimeHDProducer::Connect(status_t error, const media_source& source,
 
 	if (error != B_OK) {
 		fOutput.destination = media_destination::null;
+		delete fBufferGroup;
+		fBufferGroup = NULL;
 		return;
 	}
 
@@ -416,17 +426,15 @@ FaceTimeHDProducer::Connect(status_t error, const media_source& source,
 	fOutput.format = format;
 	fConnectedFormat = format.u.raw_video;
 	fConnected = true;
+	fEnabled = true;
 	strlcpy(ioName, fOutput.name, B_MEDIA_NAME_LENGTH);
 
 	if (fBufferGroup == NULL) {
 		size_t bufSize = (size_t)fActiveWidth * fActiveHeight * 4;
 		fBufferGroup = new (std::nothrow) BBufferGroup(bufSize, 4);
-		if (fBufferGroup != NULL && fBufferGroup->InitCheck() == B_OK) {
-			fOwnBufferGroup = true;
-		} else {
+		if (fBufferGroup == NULL || fBufferGroup->InitCheck() != B_OK) {
 			delete fBufferGroup;
 			fBufferGroup = NULL;
-			fOwnBufferGroup = false;
 		}
 	}
 
@@ -450,13 +458,11 @@ FaceTimeHDProducer::Disconnect(const media_source& what,
 
 	BAutolock locker(fLock);
 	fConnected = false;
+	fEnabled = false;
 	fOutput.destination = media_destination::null;
 
-	if (fOwnBufferGroup && fBufferGroup != NULL) {
-		delete fBufferGroup;
-		fBufferGroup = NULL;
-		fOwnBufferGroup = false;
-	}
+	delete fBufferGroup;
+	fBufferGroup = NULL;
 }
 
 
@@ -475,8 +481,10 @@ FaceTimeHDProducer::EnableOutput(const media_source& what, bool enabled,
 	int32* _deprecated_)
 {
 	(void)_deprecated_;
-	if (what == fOutput.source)
+	if (what == fOutput.source) {
+		BAutolock locker(fLock);
 		fEnabled = enabled;
+	}
 }
 
 
@@ -641,8 +649,11 @@ FaceTimeHDProducer::_HandleStart(bigtime_t performanceTime)
 	if (fDeviceFD < 0)
 		return;
 
-	if (ioctl(fDeviceFD, FACETIMEHD_START_STREAMING, NULL, 0) != 0)
+	if (ioctl(fDeviceFD, FACETIMEHD_START_STREAMING, NULL, 0) != 0) {
+		fprintf(stderr, "FaceTimeHDProducer: START_STREAMING failed: %s\n",
+			strerror(errno));
 		return;
+	}
 
 	fStopCapture = false;
 	fRunning = true;
@@ -734,12 +745,14 @@ FaceTimeHDProducer::_CaptureLoop()
 		hdr->type = B_MEDIA_RAW_VIDEO;
 		hdr->size_used = rgbSize;
 		BTimeSource* timeSource = TimeSource();
+		hdr->time_source = timeSource != NULL ? timeSource->ID() : 0;
+		bigtime_t now = system_time();
 		hdr->start_time = timeSource != NULL
-			? timeSource->PerformanceTimeFor(frame.timestamp)
-			: frame.timestamp;
+			? timeSource->PerformanceTimeFor(now) : now;
 		hdr->file_pos = 0;
 		hdr->orig_size = 0;
 		hdr->data_offset = 0;
+		hdr->u.raw_video.field_gamma = 1.0f;
 		hdr->u.raw_video.field_number = frame.sequence;
 		hdr->u.raw_video.field_sequence = frame.sequence;
 		hdr->u.raw_video.line_count = fActiveHeight;

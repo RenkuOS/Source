@@ -54,11 +54,16 @@ fthd_ensure_firmware_ready(FthdDevice* dev)
 }
 
 
+struct FthdHandle {
+	FthdDevice*	dev;
+};
+
+
 static status_t
-fthd_start_streaming_locked(FthdDevice* dev)
+fthd_start_streaming_locked(FthdDevice* dev, FthdHandle* owner)
 {
 	if (dev->streaming)
-		return B_OK;
+		return (dev->streamOwner == owner) ? B_OK : B_BUSY;
 
 	status_t status = fthd_ensure_firmware_ready(dev);
 	if (status != B_OK)
@@ -75,9 +80,11 @@ fthd_start_streaming_locked(FthdDevice* dev)
 	}
 
 	dev->streaming = true;
+	dev->streamOwner = owner;
 	status = fthd_dma_queue_all_buffers(dev);
 	if (status != B_OK) {
 		dev->streaming = false;
+		dev->streamOwner = NULL;
 		fthd_isp_stop_channel(dev);
 		fthd_dma_free_buffers(dev);
 		return status;
@@ -97,6 +104,7 @@ fthd_stop_streaming_locked(FthdDevice* dev)
 		return B_OK;
 
 	dev->streaming = false;
+	dev->streamOwner = NULL;
 	/* Wake any readers blocked on frameReadySem so they observe !streaming */
 	release_sem_etc(dev->frameReadySem, FTHD_FRAME_BUFFERS,
 		B_DO_NOT_RESCHEDULE);
@@ -164,6 +172,11 @@ static status_t
 fthd_open(void* deviceCookie, const char* path, int openMode, void** _cookie)
 {
 	FthdDevice* dev = (FthdDevice*)deviceCookie;
+	FthdHandle* handle = (FthdHandle*)calloc(1, sizeof(FthdHandle));
+	if (handle == NULL)
+		return B_NO_MEMORY;
+	handle->dev = dev;
+
 	MutexLocker locker(dev->lock);
 
 	dev->openCount++;
@@ -176,7 +189,7 @@ fthd_open(void* deviceCookie, const char* path, int openMode, void** _cookie)
 		}
 	}
 
-	*_cookie = dev;
+	*_cookie = handle;
 	return B_OK;
 }
 
@@ -184,12 +197,15 @@ fthd_open(void* deviceCookie, const char* path, int openMode, void** _cookie)
 static status_t
 fthd_close(void* cookie)
 {
-	FthdDevice* dev = (FthdDevice*)cookie;
+	FthdHandle* handle = (FthdHandle*)cookie;
+	if (handle == NULL)
+		return B_BAD_VALUE;
+	FthdDevice* dev = handle->dev;
 	MutexLocker locker(dev->lock);
 
 	if (dev->openCount > 0)
 		dev->openCount--;
-	if (dev->openCount == 0 && dev->streaming)
+	if (dev->streaming && (dev->openCount == 0 || dev->streamOwner == handle))
 		fthd_stop_streaming_locked(dev);
 
 	return B_OK;
@@ -199,7 +215,7 @@ fthd_close(void* cookie)
 static status_t
 fthd_free(void* cookie)
 {
-	(void)cookie;
+	free(cookie);
 	return B_OK;
 }
 
@@ -207,7 +223,8 @@ fthd_free(void* cookie)
 static status_t
 fthd_read(void* cookie, off_t pos, void* buffer, size_t* _length)
 {
-	FthdDevice* dev = (FthdDevice*)cookie;
+	FthdHandle* handle = (FthdHandle*)cookie;
+	FthdDevice* dev = handle->dev;
 	(void)pos;
 
 	if (buffer == NULL || _length == NULL || *_length == 0)
@@ -216,7 +233,7 @@ fthd_read(void* cookie, off_t pos, void* buffer, size_t* _length)
 	{
 		MutexLocker locker(dev->lock);
 		if (!dev->streaming) {
-			status_t status = fthd_start_streaming_locked(dev);
+			status_t status = fthd_start_streaming_locked(dev, handle);
 			if (status != B_OK) {
 				*_length = 0;
 				return status;
@@ -255,7 +272,8 @@ fthd_write(void* cookie, off_t pos, const void* buffer, size_t* _length)
 static status_t
 fthd_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 {
-	FthdDevice* dev = (FthdDevice*)cookie;
+	FthdHandle* handle = (FthdHandle*)cookie;
+	FthdDevice* dev = handle->dev;
 
 	switch (op) {
 		case FACETIMEHD_GET_INFO:
@@ -308,11 +326,7 @@ fthd_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				&fmt.width, &fmt.height, &fmt.bytes_per_line, &fmt.frame_size);
 			fmt.pixel_format = FACETIMEHD_PIX_FMT_YUYV;
 
-			uint32 fps = fmt.frame_rate;
-			if (fps < 2)
-				fps = 2;
-			if (fps > 30)
-				fps = 30;
+			uint32 fps = fthd_clamp_fps(fmt.frame_rate);
 			fmt.frame_rate = fps;
 
 			dev->activeWidth = fmt.width;
@@ -333,12 +347,16 @@ fthd_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 		case FACETIMEHD_START_STREAMING:
 		{
 			MutexLocker locker(dev->lock);
-			return fthd_start_streaming_locked(dev);
+			return fthd_start_streaming_locked(dev, handle);
 		}
 
 		case FACETIMEHD_STOP_STREAMING:
 		{
 			MutexLocker locker(dev->lock);
+			if (dev->streaming && dev->streamOwner != NULL
+				&& dev->streamOwner != handle) {
+				return B_BUSY;
+			}
 			return fthd_stop_streaming_locked(dev);
 		}
 

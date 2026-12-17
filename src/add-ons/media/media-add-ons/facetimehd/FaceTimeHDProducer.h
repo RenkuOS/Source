@@ -103,7 +103,6 @@ private:
 
 			BLocker			fLock;
 			BBufferGroup*	fBufferGroup;
-			bool			fOwnBufferGroup;
 
 			media_output	fOutput;
 			media_raw_video_format fConnectedFormat;

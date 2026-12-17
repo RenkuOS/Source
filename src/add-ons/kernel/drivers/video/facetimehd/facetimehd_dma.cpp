@@ -25,16 +25,19 @@ fthd_iommu_map_area(FthdDevice* dev, void* virtAddr, size_t size,
 	uint32* outSlot, uint32* outPageCount)
 {
 	uint32 pageCount = (uint32)((size + B_PAGE_SIZE - 1) / B_PAGE_SIZE);
-	if (pageCount == 0 || pageCount > S2_IOMMU_PAGE_COUNT)
+	uint32 entryCount = fthd_iommu_map_entry_count(pageCount);
+	if (entryCount == 0)
 		return B_BAD_VALUE;
 
 	physical_entry* entries = (physical_entry*)malloc(
-		pageCount * sizeof(physical_entry));
+		entryCount * sizeof(physical_entry));
 	if (entries == NULL)
 		return B_NO_MEMORY;
 
-	status_t status = get_memory_map(virtAddr, size, entries, pageCount);
+	status_t status = get_memory_map(virtAddr, size, entries, entryCount);
 	if (status != B_OK) {
+		FTHD_ERROR("get_memory_map failed (%" B_PRIu32 " pages): %s\n",
+			pageCount, strerror(status));
 		free(entries);
 		return status;
 	}
@@ -57,7 +60,8 @@ fthd_iommu_map_area(FthdDevice* dev, void* virtAddr, size_t size,
 		phys_addr_t end = addr + entries[i].size;
 		for (phys_addr_t p = addr; p < end && mappedPages < pageCount;
 				p += B_PAGE_SIZE) {
-			if ((p >> 12) > 0xffffffffULL) {
+			uint32 pfn = 0;
+			if (!fthd_iommu_phys_to_pfn((uint64)p, &pfn)) {
 				free(entries);
 				for (uint32 j = 0; j < pageCount; j++) {
 					fthd_s2_write(dev, S2_IOMMU_TABLE_BASE + (slot + j) * 4, 0);
@@ -66,7 +70,7 @@ fthd_iommu_map_area(FthdDevice* dev, void* virtAddr, size_t size,
 				dev->iommuAlloc.Free(slot);
 				return B_BAD_ADDRESS;
 			}
-			fthd_s2_write(dev, tablePos, (uint32)(p >> 12));
+			fthd_s2_write(dev, tablePos, pfn);
 			tablePos += 4;
 			mappedPages++;
 		}
@@ -172,8 +176,7 @@ fthd_dma_alloc_buffers(FthdDevice* dev)
 		buf->descList.count = 1;
 		buf->descList.desc[0].count = 1;
 		buf->descList.desc[0].pool = 0x02;
-		buf->descList.desc[0].addr0 = (buf->iommuSlot << 12)
-			| S2_IOMMU_ISP_ADDR_BASE;
+		buf->descList.desc[0].addr0 = fthd_iommu_isp_address(buf->iommuSlot);
 		buf->descList.desc[0].tag = (uint64)i;
 
 		buf->state = FTHD_BUF_IDLE;

@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src tests add-ons media media-add-ons facetimehd ;
+
+UsePrivateHeaders drivers ;
+
+SimpleTest FaceTimeHDMediaTest :
+	FaceTimeHDMediaTest.cpp
+	: be media [ TargetLibsupc++ ]
+;

@@ -55,6 +55,12 @@ void		fthd_clamp_format(uint32_t sensorWidth, uint32_t sensorHeight,
 				uint32_t* width, uint32_t* height, uint32_t* bytesPerLine,
 				uint32_t* frameSize);
 uint32_t	fthd_ae_min_fps(uint32_t targetFpsQ8, bool autoPriority);
+uint32_t	fthd_iommu_map_entry_count(uint32_t pageCount);
+uint32_t	fthd_iommu_isp_address(uint32_t slot);
+bool		fthd_iommu_phys_to_pfn(uint64_t physAddr, uint32_t* outPfn);
+bool		fthd_acpi_is_cmpe_path(const char* path);
+int32_t		fthd_clamp_control_value(int32_t value);
+uint32_t	fthd_clamp_fps(uint32_t fps);
 
 
 #ifdef _KERNEL_MODE
@@ -139,6 +145,7 @@ struct FthdDevice {
 	mutex					lock;
 	mutex					cmdLock;
 	int32					openCount;
+	void*					streamOwner;
 	bool					hwInitialized;
 	bool					fwLoaded;
 	bool					streaming;
