@@ -88,12 +88,14 @@ Screen::Shutdown()
 
 
 status_t
-Screen::SetMode(const display_mode& mode)
+Screen::SetMode(const display_mode& mode, bool force)
 {
-	display_mode current;
-	GetMode(current);
-	if (!memcmp(&mode, &current, sizeof(display_mode)))
-		return B_OK;
+	if (!force) {
+		display_mode current;
+		GetMode(current);
+		if (!memcmp(&mode, &current, sizeof(display_mode)))
+			return B_OK;
+	}
 
 	gBitmapManager->SuspendOverlays();
 
@@ -179,14 +181,14 @@ Screen::SetBestMode(uint16 width, uint16 height, uint32 colorSpace,
 
 
 status_t
-Screen::SetPreferredMode()
+Screen::SetPreferredMode(bool force)
 {
 	display_mode mode;
 	status_t status = fHWInterface->GetPreferredMode(&mode);
 	if (status != B_OK)
 		return status;
 
-	return SetMode(mode);
+	return SetMode(mode, force);
 }
 
 

@@ -73,6 +73,8 @@ virtual pipe_index					PipePreference();
 virtual	uint32						MaxPixelClock() { return 0; }
 								// whether a PLL setting exists for the pixel clock (kHz)
 virtual	bool						SupportsPixelClock(uint32 pixelClock) { return true; }
+virtual	bool						KeepWhenDisconnected() { return false; }
+virtual	bool						RefreshConnection() { return false; }
 
 protected:
 		void						_SetName(const char* name);
@@ -244,6 +246,8 @@ virtual	status_t					SetupI2c(i2c_bus *bus);
 virtual status_t					SetupI2cFallback(struct i2c_bus *bus);
 
 virtual	bool						IsConnected();
+virtual	bool						KeepWhenDisconnected();
+virtual	bool						RefreshConnection();
 
 virtual status_t					SetDisplayMode(display_mode* mode,
 										uint32 colorMode);
@@ -266,12 +270,17 @@ private:
 		uint32						fLinkRate;
 		uint32						fLaneCount;
 		uint8						fTrainSet[4];
+		bool						fUsedDdcI2c;
+		uint8						fHaswellWrpll;
+		bool						fHaswellConnected;
+		bool						fHaswellStateValid;
 
 		status_t					_SetPortLinkGen8(const display_timing& timing,
 										uint32 pllSel);
 		bool						_IsInternalPanel();
 
 		bool						_IsComboPhyPort();
+		bool						_IsHaswellHdmiPort();
 		bool						_CanLightPort();
 		bool						_IsPortLit(uint32 transcoder);
 		void						_ProbeSink();

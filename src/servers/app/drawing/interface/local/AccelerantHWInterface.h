@@ -117,6 +117,10 @@ private:
 			status_t			_SetFallbackMode(display_mode& mode) const;
 			void				_SetSystemPalette();
 			void				_SetGrayscalePalette();
+			void				_StartHotplugWatcher();
+			void				_StopHotplugWatcher();
+	static	status_t			_HotplugWatcherEntry(void* data);
+			status_t			_HotplugWatcher();
 
 private:
 			int					fCardFD;
@@ -192,6 +196,10 @@ private:
 			uint32				fKDLDepth;
 
 			sem_id				fRetraceSemaphore;
+			sem_id				fHotplugSemaphore;
+			thread_id			fHotplugThread;
+			int32				fStopHotplugWatcher;
+			int32				fHotplugPending;
 
 	mutable	fill_rect_params*	fRectParams;
 	mutable	uint32				fRectParamsCount;

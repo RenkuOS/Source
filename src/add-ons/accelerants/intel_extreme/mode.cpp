@@ -25,6 +25,7 @@
 
 #include "accelerant_protos.h"
 #include "accelerant.h"
+#include "HaswellHDMI.h"
 #include "pll.h"
 #include "Ports.h"
 #include "utility.h"
@@ -289,13 +290,42 @@ edid_is_high_dpi_internal_panel()
 }
 
 
+//! Refresh live hot-plug state on hot-pluggable ports and assign pipes if newly connected
+static void
+refresh_hotplug_ports()
+{
+	Autolock locker(gInfo->shared_info->accelerant_lock);
+	bool changed = false;
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] != NULL && gInfo->ports[i]->RefreshConnection())
+			changed = true;
+	}
+	if (changed)
+		assign_pipes();
+}
+
+
+//! Whether any port stays in gInfo->ports[] when disconnected (hot-pluggable)
+static bool
+has_hotpluggable_port()
+{
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] != NULL && gInfo->ports[i]->KeepWhenDisconnected())
+			return true;
+	}
+	return false;
+}
+
+
 //! Lowest pixel clock limit (kHz) of the connected ports' sink paths, 0 if none
 static uint32
 max_port_pixel_clock()
 {
 	uint32 limit = 0;
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		uint32 portLimit = gInfo->ports[i] != NULL ? gInfo->ports[i]->MaxPixelClock() : 0;
+		if (gInfo->ports[i] == NULL || !gInfo->ports[i]->IsConnected())
+			continue;
+		uint32 portLimit = gInfo->ports[i]->MaxPixelClock();
 		if (portLimit != 0 && (limit == 0 || portLimit < limit))
 			limit = portLimit;
 	}
@@ -308,8 +338,10 @@ static bool
 ports_support_pixel_clock(uint32 pixelClock)
 {
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] != NULL && !gInfo->ports[i]->SupportsPixelClock(pixelClock))
+		if (gInfo->ports[i] != NULL && gInfo->ports[i]->IsConnected()
+			&& !gInfo->ports[i]->SupportsPixelClock(pixelClock)) {
 			return false;
+		}
 	}
 	return true;
 }
@@ -331,7 +363,7 @@ create_mode_list(void)
 	CALLED();
 
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] == NULL)
+		if (gInfo->ports[i] == NULL || !gInfo->ports[i]->IsConnected())
 			continue;
 
 		status_t status = gInfo->ports[i]->GetEDID(&gInfo->edid_info);
@@ -397,11 +429,17 @@ create_mode_list(void)
 			scaledModeCount = B_COUNT_OF(kScaledHighDPIModes);
 		}
 
+		// Keep full internal panel modes in the static list when a hot-pluggable
+		// port is present; intel_propose_display_mode() enforces the live clock
+		// limit dynamically while HDMI is connected.
+		check_display_mode_hook modeFilter = NULL;
+		if (max_port_pixel_clock() != 0 && !has_hotpluggable_port())
+			modeFilter = limit_modes_for_ports;
+
 		gInfo->mode_list_area = create_display_modes("intel extreme modes",
 			gInfo->has_edid ? &gInfo->edid_info : NULL, scaledModes,
 			scaledModeCount, supportedSpaces, colorSpaceCount,
-			max_port_pixel_clock() != 0 ? limit_modes_for_ports : NULL, &list,
-			&count);
+			modeFilter, &list, &count);
 	}
 
 	if (gInfo->mode_list_area < B_OK)
@@ -530,6 +568,8 @@ intel_propose_display_mode(display_mode* target, const display_mode* low,
 	status_t tunnelResult;
 	if (handle_multimon_tunnel(target, low, high, tunnelResult))
 		return tunnelResult;
+
+	refresh_hotplug_ports();
 
 	display_mode mode = *target;
 
@@ -723,9 +763,7 @@ intel_set_display_mode(display_mode* mode)
 
 	// Go over each port and set the display mode
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] == NULL)
-			continue;
-		if (!gInfo->ports[i]->IsConnected())
+		if (gInfo->ports[i] == NULL || !gInfo->ports[i]->IsConnected())
 			continue;
 
 		status_t status = gInfo->ports[i]->SetDisplayMode(&target, colorMode);
@@ -795,10 +833,117 @@ intel_get_display_mode(display_mode* _currentMode)
 }
 
 
+static void
+get_edid_preferred_size(const edid1_info& edid, uint16& width, uint16& height)
+{
+	width = 0;
+	height = 0;
+	for (uint32 i = 0; i < EDID1_NUM_DETAILED_MONITOR_DESC; i++) {
+		if (edid.detailed_monitor[i].monitor_desc_type
+				!= EDID1_IS_DETAILED_TIMING) {
+			continue;
+		}
+		const edid1_detailed_timing& t
+			= edid.detailed_monitor[i].data.detailed_timing;
+		if (t.h_active >= 640 && t.v_active >= 350) {
+			width = t.h_active;
+			height = t.v_active;
+			return;
+		}
+	}
+}
+
+
 status_t
 intel_get_preferred_mode(display_mode* preferredMode)
 {
 	TRACE("%s\n", __func__);
+	if (preferredMode == NULL)
+		return B_BAD_VALUE;
+
+	if (has_hotpluggable_port() && gInfo->mode_list != NULL
+		&& gInfo->shared_info->mode_count > 0) {
+		refresh_hotplug_ports();
+
+		uint16 panelWidth = 0;
+		uint16 panelHeight = 0;
+		if (gInfo->has_edid)
+			get_edid_preferred_size(gInfo->edid_info, panelWidth, panelHeight);
+		if ((panelWidth == 0 || panelHeight == 0)
+			&& gInfo->shared_info->got_vbt) {
+			panelWidth = gInfo->shared_info->panel_timing.h_display;
+			panelHeight = gInfo->shared_info->panel_timing.v_display;
+		}
+
+		uint32 targetSpace = gInfo->shared_info->current_mode.space;
+		if (targetSpace == 0)
+			targetSpace = B_RGB32;
+		uint32 maxClock = max_port_pixel_clock();
+
+		bool externalConnected = false;
+		uint16 extMaxWidth = 0;
+		uint16 extMaxHeight = 0;
+		for (uint32 i = 0; i < gInfo->port_count; i++) {
+			Port* port = gInfo->ports[i];
+			if (port == NULL || !port->KeepWhenDisconnected()
+				|| !port->IsConnected()) {
+				continue;
+			}
+			externalConnected = true;
+
+			// Prefer the external monitor's own native EDID detailed timing
+			// when it fits the HDMI clock limit and internal panel bounds.
+			edid1_info extEdid;
+			if (port->GetEDID(&extEdid) == B_OK) {
+				uint16 portMaxW = 0;
+				uint16 portMaxH = 0;
+				for (uint32 j = 0; j < EDID1_NUM_DETAILED_MONITOR_DESC; j++) {
+					if (extEdid.detailed_monitor[j].monitor_desc_type
+							!= EDID1_IS_DETAILED_TIMING) {
+						continue;
+					}
+					const edid1_detailed_timing& t
+						= extEdid.detailed_monitor[j].data.detailed_timing;
+					if (t.h_active > portMaxW)
+						portMaxW = t.h_active;
+					if (t.v_active > portMaxH)
+						portMaxH = t.v_active;
+
+					display_mode candidate;
+					if (!hsw_mode_from_edid_timing(&t, targetSpace, &candidate))
+						continue;
+					if (maxClock != 0 && candidate.timing.pixel_clock > maxClock)
+						continue;
+					if (!ports_support_pixel_clock(candidate.timing.pixel_clock))
+						continue;
+					if (panelWidth != 0 && candidate.timing.h_display > panelWidth)
+						continue;
+					if (panelHeight != 0 && candidate.timing.v_display > panelHeight)
+						continue;
+					*preferredMode = candidate;
+					return B_OK;
+				}
+				if (portMaxW != 0 && (extMaxWidth == 0 || portMaxW < extMaxWidth))
+					extMaxWidth = portMaxW;
+				if (portMaxH != 0 && (extMaxHeight == 0 || portMaxH < extMaxHeight))
+					extMaxHeight = portMaxH;
+			}
+		}
+
+		uint16 targetWidth = externalConnected ? 1920 : panelWidth;
+		uint16 targetHeight = externalConnected ? 1080 : panelHeight;
+
+		display_mode selected;
+		if (hsw_select_preferred_mode(gInfo->mode_list,
+				gInfo->shared_info->mode_count, targetSpace,
+				maxClock, extMaxWidth, extMaxHeight,
+				targetWidth, targetHeight, &selected)
+			&& ports_support_pixel_clock(selected.timing.pixel_clock)) {
+			*preferredMode = selected;
+			return B_OK;
+		}
+	}
+
 	display_mode mode;
 
 	if (gInfo->has_edid || !gInfo->shared_info->got_vbt
@@ -821,10 +966,30 @@ intel_get_preferred_mode(display_mode* preferredMode)
 status_t
 intel_get_edid_info(void* info, size_t size, uint32* _version)
 {
-	if (!gInfo->has_edid)
-		return B_ERROR;
+	if (info == NULL || _version == NULL)
+		return B_BAD_VALUE;
 	if (size < sizeof(struct edid1_info))
 		return B_BUFFER_OVERFLOW;
+
+	if (has_hotpluggable_port()) {
+		refresh_hotplug_ports();
+		for (uint32 i = 0; i < gInfo->port_count; i++) {
+			Port* port = gInfo->ports[i];
+			if (port == NULL || !port->KeepWhenDisconnected()
+				|| !port->IsConnected()) {
+				continue;
+			}
+			edid1_info extEdid;
+			if (port->GetEDID(&extEdid) == B_OK) {
+				memcpy(info, &extEdid, sizeof(struct edid1_info));
+				*_version = EDID_VERSION_1;
+				return B_OK;
+			}
+		}
+	}
+
+	if (!gInfo->has_edid)
+		return B_ERROR;
 
 	memcpy(info, &gInfo->edid_info, sizeof(struct edid1_info));
 	*_version = EDID_VERSION_1;

@@ -316,7 +316,7 @@ probe_ports()
 			if (ddiPort == NULL)
 				return B_NO_MEMORY;
 
-			if (ddiPort->IsConnected()) {
+			if (ddiPort->IsConnected() || ddiPort->KeepWhenDisconnected()) {
 				foundDDI = true;
 				gInfo->ports[gInfo->port_count++] = ddiPort;
 			} else
@@ -432,7 +432,7 @@ probe_ports()
 }
 
 
-static status_t
+status_t
 assign_pipes()
 {
 	// TODO: At some point we should "group" ports to pipes with the same mode.
@@ -445,12 +445,23 @@ assign_pipes()
 	bool assigned[gInfo->pipe_count];
 	memset(assigned, 0, gInfo->pipe_count);
 
+	// Preserve pipes already assigned to ports (idempotent for hot-plug).
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] == NULL || gInfo->ports[i]->GetPipe() == NULL)
+			continue;
+		uint32 idx = gInfo->ports[i]->GetPipe()->Index() - INTEL_PIPE_A;
+		if (idx < gInfo->pipe_count)
+			assigned[idx] = true;
+	}
+
 	// Some ports need to be assigned to a fixed pipe on old hardware (or due
 	// to limitations in the current driver on current hardware). Assign those
 	// first
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (!gInfo->ports[i]->IsConnected())
+		if (gInfo->ports[i] == NULL || !gInfo->ports[i]->IsConnected()
+			|| gInfo->ports[i]->GetPipe() != NULL) {
 			continue;
+		}
 
 		pipe_index preference = gInfo->ports[i]->PipePreference();
 		if (preference != INTEL_PIPE_ANY) {
@@ -467,7 +478,8 @@ assign_pipes()
 
 	// In a second pass, assign the remaining ports to the remaining pipes
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i]->IsConnected() && gInfo->ports[i]->GetPipe() == NULL) {
+		if (gInfo->ports[i] != NULL && gInfo->ports[i]->IsConnected()
+			&& gInfo->ports[i]->GetPipe() == NULL) {
 			while (current < gInfo->pipe_count && assigned[current])
 				current++;
 
@@ -740,4 +752,12 @@ intel_accelerant_retrace_semaphore()
 {
 	CALLED();
 	return gInfo->shared_info->vblank_sem;
+}
+
+
+sem_id
+intel_accelerant_hotplug_semaphore()
+{
+	CALLED();
+	return gInfo->shared_info->hotplug_sem;
 }

@@ -31,6 +31,7 @@ struct intel_info {
 	struct intel_shared_info* shared_info;
 	area_id			shared_area;
 	sem_id			vblank_sem;
+	sem_id			hotplug_sem;
 		// kept here as userland can write to shared_info
 
 	struct overlay_registers* overlay_registers;
