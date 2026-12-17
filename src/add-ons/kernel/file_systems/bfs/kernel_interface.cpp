@@ -22,6 +22,7 @@
 // TODO: temporary solution as long as there is no public I/O requests API
 #ifndef FS_SHELL
 #	include <io_requests.h>
+#	include <kernel.h>
 #	include <util/fs_trim_support.h>
 #endif
 
@@ -774,6 +775,13 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 				|| update.length + update.offset > 512) {
 				return B_BAD_VALUE;
 			}
+#ifndef FS_SHELL
+			// the data comes from userland, all of it
+			if (update.data == NULL
+				|| !is_user_address_range(update.data, update.length)) {
+				return B_BAD_ADDRESS;
+			}
+#endif
 			if (user_memcpy((uint8*)&volume->SuperBlock() + update.offset,
 					update.data, update.length) != B_OK) {
 				return B_BAD_ADDRESS;

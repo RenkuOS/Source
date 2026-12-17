@@ -3338,6 +3338,9 @@ has_data(thread_id thread)
 static void
 fill_thread_info(Thread *thread, thread_info *info, size_t size)
 {
+	// clear the name tail and any padding before it reaches userland
+	memset(info, 0, sizeof(thread_info));
+
 	info->thread = thread->id;
 	info->team = thread->team->id;
 
