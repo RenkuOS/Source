@@ -125,6 +125,7 @@ private:
 			struct ipv6_packet_key fKey;
 			uint32				fIndex;
 			bool				fReceivedLastFragment;
+			bool				fCongestionExperienced;
 			bool				fOverlap;
 			uint16				fLastFragmentEnd;
 			int32				fBytesLeft;
@@ -377,6 +378,7 @@ FragmentPacket::FragmentPacket(const ipv6_packet_key &key)
 	fKey(key),
 	fIndex(0),
 	fReceivedLastFragment(false),
+	fCongestionExperienced(false),
 	fOverlap(false),
 	fLastFragmentEnd(0),
 	fBytesLeft(IPV6_MAXPACKET),
@@ -407,6 +409,9 @@ status_t
 FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 	bool lastFragment)
 {
+	if ((buffer->buffer_flags & NET_BUFFER_CONGESTION_EXPERIENCED) != 0)
+		fCongestionExperienced = true;
+
 	// The timer is started once when the packet is created; it is not
 	// restarted here, so that a trickle of fragments cannot keep a packet
 	// alive forever.
@@ -603,6 +608,8 @@ FragmentPacket::Reassemble(net_buffer* to)
 
 	to->index = fIndex;
 		// reset the buffer's device index
+	if (fCongestionExperienced)
+		to->buffer_flags |= NET_BUFFER_CONGESTION_EXPERIENCED;
 
 	return B_OK;
 }
@@ -1727,9 +1734,13 @@ ipv6_send_routed_data(net_protocol* _protocol, struct net_route* route,
 
 	uint32 flowinfo = 0;
 		// TODO: fill in the flow id from somewhere
-	if (protocol) {
+	uint8 serviceType = protocol ? protocol->service_type : 0;
+	if ((buffer->buffer_flags & NET_BUFFER_MARK_ECT) != 0)
+		serviceType = (serviceType & ~0x03) | 0x02;
+		// ECN field set to ECT(0) (RFC 3168)
+	if (serviceType != 0) {
 		// fill in traffic class
-		flowinfo |= htonl(protocol->service_type << 20);
+		flowinfo |= (uint32)serviceType << 20;
 	}
 	// set lower 28 bits
 	header->ip6_flow = htonl(flowinfo) & IPV6_FLOWINFO_MASK;
@@ -1970,6 +1981,9 @@ ipv6_receive_data(net_buffer* buffer)
 		// copy over special address types (MSG_BCAST or MSG_MCAST):
 		buffer->msg_flags |= matchedAddressType;
 	}
+
+	if (((ntohl(header.header.ip6_flow) >> 20) & 0x03) == 0x03)
+		buffer->buffer_flags |= NET_BUFFER_CONGESTION_EXPERIENCED;
 
 	if (is_invalid_source_address(header.Src(), header.Dst(), buffer,
 			wasLocallyDelivered)) {
