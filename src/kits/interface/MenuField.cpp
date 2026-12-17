@@ -289,8 +289,10 @@ BMenuField::BMenuField(BMessage* data)
 	if (data->FindInt32("_align", &align) == B_OK)
 		SetAlignment((alignment)align);
 
-	if (!BUnarchiver::IsArchiveManaged(data))
-		_InitMenuBar(data);
+	// For a managed archive, this makes a menu bar that AllUnarchived()
+	// replaces with the archived one. The unarchiver does not call it when
+	// unarchiving fails, but instantiate_object() returns the field anyway.
+	_InitMenuBar(data);
 
 	unarchiver.Finish();
 }
@@ -378,11 +380,24 @@ BMenuField::AllUnarchived(const BMessage* from)
 {
 	BUnarchiver unarchiver(from);
 
-	status_t err = B_OK;
-	if ((err = BView::AllUnarchived(from)) != B_OK)
-		return err;
+	// Remove the menu bar the archive constructor made, with its menu, so
+	// that the archived one is found.
+	if (fMenuBar != NULL) {
+		RemoveChild(fMenuBar);
+		delete fMenuBar;
+		fMenuBar = NULL;
+		fMenu = NULL;
+		// _InitMenuBar() takes "_disable" again: SetEnabled() would not
+		// disable the new menu bar if this still said disabled
+		fEnabled = true;
+	}
 
+	// Make the menu bar even when this fails: instantiate_object() returns
+	// the menu field anyway, and most methods use it.
+	status_t err = BView::AllUnarchived(from);
 	_InitMenuBar(from);
+	if (err != B_OK)
+		return err;
 
 	if (unarchiver.IsInstantiated(kMenuBarItemField)) {
 		MenuBarLayoutItem*& menuItem = fLayoutData->menu_bar_layout_item;
@@ -1251,16 +1266,30 @@ BMenuField::_InitMenuBar(const BMessage* archive)
 	if (archive->FindBool("be:fixeds", &fixed) == B_OK)
 		fFixedSizeMB = fixed;
 
-	fMenuBar = (BMenuBar*)FindView("_mc_mb_");
+	// The archive may come from another team: the view of that name may be
+	// something else than a menu bar. Only a child counts: FindView() would
+	// also find the menu bar of a menu field in a child, which that field
+	// replaces in its AllUnarchived().
+	fMenuBar = NULL;
+	for (int32 i = 0; BView* child = ChildAt(i); i++) {
+		if (child->Name() != NULL && strcmp(child->Name(), "_mc_mb_") == 0) {
+			fMenuBar = dynamic_cast<BMenuBar*>(child);
+			break;
+		}
+	}
 	if (fMenuBar == NULL) {
+		// adds the menu to the new menu bar
 		_InitMenuBar(new BMenu(""), BRect(0, 0, 100, 15), fFixedSizeMB);
 		InitObject2();
 	} else {
 		fMenuBar->AddFilter(new _BMCFilter_(this, B_MOUSE_DOWN));
 			// this is normally done in InitObject2()
-	}
 
-	_AddMenu(fMenuBar->SubmenuAt(0));
+		// the archived menu bar has its menu already
+		fMenu = fMenuBar->SubmenuAt(0);
+		if (fMenu != NULL)
+			InitMenu(fMenu);
+	}
 
 	bool disable;
 	if (archive->FindBool("_disable", &disable) == B_OK)
