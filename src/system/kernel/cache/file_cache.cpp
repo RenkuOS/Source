@@ -352,10 +352,14 @@ read_pages_and_clear_partial(file_cache_ref* ref, void* cookie, off_t offset,
 	status_t status = vfs_read_pages(ref->vnode, cookie, offset, vecs, count,
 		flags, _numBytes);
 
+	// The file may have been shortened meanwhile, even to before the offset.
+	// Nothing of what we have belongs to it then.
+	const off_t fileSize = ref->cache->virtual_end;
 	generic_size_t bytesEnd = *_numBytes;
-
-	if (offset + (off_t)bytesEnd > ref->cache->virtual_end)
-		bytesEnd = ref->cache->virtual_end - offset;
+	if (offset >= fileSize)
+		bytesEnd = 0;
+	else if (offset + (off_t)bytesEnd > fileSize)
+		bytesEnd = fileSize - offset;
 
 	if (status == B_OK && bytesEnd < bytesUntouched) {
 		// Clear out any leftovers that were not touched by the above read.
