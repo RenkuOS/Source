@@ -2645,6 +2645,30 @@ spawn_kernel_thread_etc(thread_func function, const char *name, int32 priority,
 }
 
 
+/*!	Resumes the thread with the given ID, if it is suspended or about to
+	suspend itself. Unlike resume_thread() this leaves a thread that is running
+	or waiting alone.
+*/
+static void
+resume_thread_if_suspended(thread_id id)
+{
+	Thread* thread = Thread::Get(id);
+	if (thread == NULL)
+		return;
+	BReference<Thread> threadReference(thread, true);
+
+	bool suspended;
+	{
+		InterruptsSpinLocker schedulerLocker(thread->scheduler_lock);
+		suspended = thread->state == B_THREAD_SUSPENDED
+			|| thread->going_to_suspend;
+	}
+
+	if (suspended)
+		resume_thread(id);
+}
+
+
 status_t
 wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeout,
 	status_t *_returnCode)
@@ -2717,8 +2741,12 @@ wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeout,
 
 	// we need to wait for the death of the thread
 
-	resume_thread(id);
-		// make sure we don't wait forever on a suspended thread
+	// Make sure we don't wait forever on a suspended thread. Only resume it if
+	// it is suspended: resuming a running thread makes the next wait in its
+	// current syscall fail with B_INTERRUPTED, and the syscall is not
+	// restarted, so a thread writing to a pipe while another thread joined
+	// it got a short write or EINTR.
+	resume_thread_if_suspended(id);
 
 	status_t status = acquire_sem_etc(exitSem, 1, flags, timeout);
 
