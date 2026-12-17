@@ -145,7 +145,8 @@ typedef struct {
 	uint16		areaEndY;
 
 	uint16		minPressure;
-	// the value you reach when you hammer really hard on the touchpad
+	// the value you reach when you hammer really hard on the touchpad; the
+	// same as minPressure for a touchpad that reports no pressure
 	uint16		realMaxPressure;
 	uint16		maxPressure;
 } touchpad_specs;

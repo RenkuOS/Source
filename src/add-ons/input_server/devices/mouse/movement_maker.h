@@ -91,6 +91,7 @@ private:
 			bool				fScrollingStarted;
 			bool				fTapStarted;
 			bigtime_t			fTapTime;
+			bigtime_t			fTapMaxDuration;
 			int32				fTapDeltaX;
 			int32				fTapDeltaY;
 			int32				fTapClicks;

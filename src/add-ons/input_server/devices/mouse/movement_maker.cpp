@@ -309,6 +309,14 @@ MovementMaker::_ComputeAcceleration(int8 accel_factor)
 
 #define fTapTimeOUT			200000
 
+// A pad that reports no pressure (minPressure == realMaxPressure) cannot tell
+// a light touch from a firm one, so the tap sensitivity sets the longest touch
+// that is still a tap instead: kNoPressureTapBase + kNoPressureTapStep per
+// step of the sensitivity, at most fTapTimeOUT. That is 150 ms at the default
+// of 20, 100 ms at 10, and fTapTimeOUT from 30 up.
+static const bigtime_t kNoPressureTapBase = 50000;
+static const bigtime_t kNoPressureTapStep = 5000;
+
 
 TouchpadMovement::TouchpadMovement()
 {
@@ -317,6 +325,7 @@ TouchpadMovement::TouchpadMovement()
 	fMovementStarted = false;
 	fScrollingStarted = false;
 	fTapStarted = false;
+	fTapMaxDuration = fTapTimeOUT;
 	fValidEdgeMotion = false;
 	fDoubleClick = false;
 }
@@ -618,6 +627,11 @@ TouchpadMovement::_NoTouchToMovement(const touchpad_movement *event,
 		fTapClicks = 0;
 	}
 
+	if (fTapStarted && movement->timestamp - fTapTime > fTapMaxDuration) {
+		TRACE("TouchpadMovement: touch too long for a tap\n");
+		fTapStarted = false;
+	}
+
 	if (fTapStarted || fDoubleClick) {
 		TRACE("TouchpadMovement: tap gesture\n");
 		fTapClicks++;
@@ -790,15 +804,27 @@ TouchpadMovement::_CheckScrollingToMovement(const touchpad_movement *event,
 void
 TouchpadMovement::_CheckTapStarted(const touchpad_movement *event)
 {
-	// use only a fraction of pressure range, the max pressure seems to be
-	// to high
-	float pressure = 20 * (event->zPressure - fSpecs.minPressure)
-		/ (fSpecs.realMaxPressure - fSpecs.minPressure);
-	if (!fTapStarted
-		&& fSettings.tapgesture_sensibility > 0.
-		&& fSettings.tapgesture_sensibility > (20 - pressure)) {
+	bool tap;
+	bigtime_t maxDuration = fTapTimeOUT;
+	if (fSpecs.realMaxPressure <= fSpecs.minPressure) {
+		// no pressure, see kNoPressureTapBase
+		tap = fSettings.tapgesture_sensibility > 0;
+		maxDuration = min_c(kNoPressureTapBase
+			+ fSettings.tapgesture_sensibility * kNoPressureTapStep,
+			(bigtime_t)fTapTimeOUT);
+	} else {
+		// use only a fraction of pressure range, the max pressure seems to be
+		// to high
+		float pressure = 20 * (event->zPressure - fSpecs.minPressure)
+			/ (fSpecs.realMaxPressure - fSpecs.minPressure);
+		tap = fSettings.tapgesture_sensibility > 0.
+			&& fSettings.tapgesture_sensibility > (20 - pressure);
+	}
+
+	if (!fTapStarted && tap) {
 		TRACE("TouchpadMovement: tap started\n");
 		fTapStarted = true;
+		fTapMaxDuration = maxDuration;
 		fTapTime = system_time();
 		fTapDeltaX = 0;
 		fTapDeltaY = 0;

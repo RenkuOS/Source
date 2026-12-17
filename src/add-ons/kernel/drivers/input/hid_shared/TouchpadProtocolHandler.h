@@ -46,6 +46,7 @@ private:
 				HIDReportItem*	tip;
 				HIDReportItem*	confidence;
 				HIDReportItem*	contactID;
+				HIDReportItem*	pressure;
 				HIDReportItem*	x;
 				HIDReportItem*	y;
 			};
@@ -65,6 +66,7 @@ private:
 			HIDReportItem*		fContactCount;
 			HIDReportItem*		fButtons[HID_TOUCHPAD_MAX_BUTTONS];
 			uint32				fButtonCount;
+			bool				fHasPressure;
 
 			uint32				fMinX;
 			uint32				fMinY;
@@ -80,6 +82,7 @@ private:
 			uint32				fFrameCount;
 			uint32				fFrameRemaining;
 			uint32				fFrameButtons;
+			uint8				fFramePressure;
 
 			TouchpadContactTracker fTracker;
 			bigtime_t			fLastReportTime;
