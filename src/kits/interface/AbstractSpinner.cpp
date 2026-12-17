@@ -907,7 +907,7 @@ BArchivable*
 BAbstractSpinner::TextViewLayoutItem::Instantiate(BMessage* from)
 {
 	if (validate_instantiation(from, "BAbstractSpinner::TextViewLayoutItem"))
-		return new LabelLayoutItem(from);
+		return new TextViewLayoutItem(from);
 
 	return NULL;
 }
@@ -971,7 +971,9 @@ BAbstractSpinner::Instantiate(BMessage* data)
 status_t
 BAbstractSpinner::Archive(BMessage* data, bool deep) const
 {
-	status_t status = BControl::Archive(data, deep);
+	// Not deep: the children are the text view and the buttons, which the
+	// archive constructor makes, and which cannot be instantiated.
+	status_t status = BControl::Archive(data, false);
 	data->AddString("class", "Spinner");
 
 	if (status == B_OK)
