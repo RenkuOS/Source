@@ -22,7 +22,10 @@
 
 #include <Entry.h>
 #include <FindDirectory.h>
+#include <MessageRunner.h>
 #include <stdio.h>
+#include <string.h>
+#include <unistd.h>
 #include <syslog.h>
 #include <new>
 
@@ -34,6 +37,105 @@
 
 // the size of one response in an inquiry result event, with or without RSSI
 static const size_t kInquiryResponseSize = 14;
+
+// the setup of a controller, one command at a time
+enum {
+	kInitReset = 0,
+	kInitReadVersion,
+	kInitReadAddress,
+	kInitReadBufferSize,
+	kInitEventMask,
+	kInitSimplePairing,
+	kInitScan,
+	kInitLinkPolicy,
+	kInitClass,
+	kInitName,
+	kInitInquiryResponse,
+	kInitDone
+};
+
+static const uint16 kInitOpcodes[] = {
+	PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_RESET),
+	PACK_OPCODE(OGF_INFORMATIONAL_PARAM, OCF_READ_LOCAL_VERSION),
+	PACK_OPCODE(OGF_INFORMATIONAL_PARAM, OCF_READ_BD_ADDR),
+	PACK_OPCODE(OGF_INFORMATIONAL_PARAM, OCF_READ_BUFFER_SIZE),
+	PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_SET_EVENT_MASK),
+	PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_WRITE_SIMPLE_PAIRING_MODE),
+	PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_WRITE_SCAN_ENABLE),
+	PACK_OPCODE(OGF_LINK_POLICY, OCF_WRITE_DEFAULT_LINK_POLICY),
+	PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_WRITE_CLASS_OF_DEV),
+	PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_WRITE_LOCAL_NAME),
+	PACK_OPCODE(OGF_CONTROL_BASEBAND, 0x0052)
+		// Write Extended Inquiry Response
+};
+
+struct write_extended_inquiry_response {
+	uint8	fec_required;
+	uint8	data[240];
+} __attribute__((packed));
+
+// A laptop with audio, capturing and networking services. A controller
+// starts with no class at all after its reset: other devices then list
+// this computer as of an unknown kind, and the class picked in the
+// Bluetooth preferences was lost at the next start.
+static const uint32 kDefaultDeviceClass = 0x2a010c;
+
+
+/*!	The class the user picked in the Bluetooth preferences, or the default
+	one.
+*/
+static bool
+LoadBluetoothSettings(BMessage& settings)
+{
+	BPath path;
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK
+		|| path.Append("Bluetooth_settings") != B_OK)
+		return false;
+	BFile file(path.Path(), B_READ_ONLY);
+	return file.InitCheck() == B_OK && settings.Unflatten(&file) == B_OK;
+}
+
+
+static uint32
+LocalDeviceClass()
+{
+	BMessage settings;
+	const void* data;
+	ssize_t size;
+	if (LoadBluetoothSettings(settings)
+		&& settings.FindData("DeviceClass", B_RAW_TYPE, &data, &size) == B_OK
+		&& size == sizeof(uint32)) {
+		uint32 record;
+		memcpy(&record, data, sizeof(record));
+		record &= 0xffffff;
+		if (record != 0)
+			return record;
+	}
+	return kDefaultDeviceClass;
+}
+
+
+/*!	The name the user gave this computer in the Bluetooth preferences, or
+	its host name: a controller starts with the name its maker gave it
+	("CSR - bc4").
+*/
+static BString
+LocalDeviceName()
+{
+	BMessage settings;
+	BString name;
+	if (LoadBluetoothSettings(settings)
+		&& settings.FindString("Name", &name) == B_OK && !name.IsEmpty())
+		return name;
+	char host[HCI_DEVICE_NAME_SIZE];
+	if (gethostname(host, sizeof(host)) == 0 && host[0] != '\0') {
+		host[sizeof(host) - 1] = '\0';
+		return host;
+	}
+	return "Haiku";
+}
+
+static const int32 kInitMaxTries = 3;
 
 
 // Factory methods
@@ -74,9 +176,13 @@ LocalDeviceImpl::CreateTransportAccessor(BPath* path)
 LocalDeviceImpl::LocalDeviceImpl(HCIDelegate* hd)
 	:
 	LocalDeviceHandler(hd),
-	fDiscoverable(false)
+	fBonds(NULL),
+	fDevices(NULL),
+	fDiscoverable(false),
+	fInitStep(-1),
+	fInitTries(0),
+	fLmpVersion(0)
 {
-	LoadRemoteDevices();
 }
 
 
@@ -89,7 +195,12 @@ LocalDeviceImpl::~LocalDeviceImpl()
 			_LinkDown(rd);
 	}
 
-	SaveRemoteDevices();
+	// the stores belong to the server, and outlive this controller: one
+	// that comes back on the bus takes them again
+	if (fDevices != NULL)
+		fDevices->Flush();
+	if (fBonds != NULL)
+		fBonds->Flush();
 }
 
 
@@ -107,88 +218,112 @@ LocalDeviceImpl::Unregister()
 }
 
 
+/*!	The address of the controller is known: its bonds and known devices
+	come in, and the bonded devices make the list of the paired ones.
+*/
 void
-LocalDeviceImpl::SaveRemoteDevices()
+LocalDeviceImpl::_AttachStores(const bdaddr_t& address)
 {
-	BMessage devices;
+	if (fBonds != NULL)
+		return;
 
-	for (int32 i = 0; i < fRemoteDevicesList.CountItems(); i++) {
-		ServerRemoteDevice* rd = fRemoteDevicesList.ItemAt(i);
-		BMessage device;
-		bdaddr_t bdaddr = rd->bdaddr;
-		linkkey_t link_key = rd->link_key;
-		device.AddData("bdaddr", B_ANY_TYPE, &bdaddr, sizeof(bdaddr_t));
-		device.AddString("name", rd->friendly_name);
-		device.AddUInt16("clock_offset", rd->clock_offset);
-		device.AddUInt8("pscan_rep_mode", rd->pscan_rep_mode);
-		device.AddData("class_of_device", B_RAW_TYPE, rd->classOfDevice,
-			sizeof(rd->classOfDevice));
-		device.AddData("link key", B_ANY_TYPE, &link_key, sizeof(linkkey_t));
-		device.AddUInt8("link type", rd->link_type);
-
-		devices.AddMessage("remote", &device);
+	BluetoothServer* server = (BluetoothServer*)be_app;
+	fDevices = server->DeviceCacheFor(address);
+	fBonds = server->BondStoreFor(address);
+	if (fBonds == NULL || fDevices == NULL) {
+		syslog(LOG_ERR, "bluetooth_server: the bonds of %s cannot be read\n",
+			bdaddrUtils::ToString(address).String());
+		fBonds = NULL;
+		fDevices = NULL;
+		return;
 	}
 
-	// written aside and then put in place: the keys survive a crash in the
-	// middle
-	BPath path;
-	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK) {
-		path.Append("Bluetooth_paired_devices");
-		BString temporary(path.Path());
-		temporary << ".new";
-		BFile file(temporary.String(),
-			B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
-		if (file.InitCheck() == B_OK && devices.Flatten(&file) == B_OK
-			&& file.Sync() == B_OK) {
-			BEntry entry(temporary.String());
-			entry.Rename(path.Leaf(), true);
+	for (int32 i = 0; i < fDevices->CountRecords(); i++) {
+		DeviceRecord record;
+		if (!fDevices->RecordAt(i, record) || !fBonds->IsBonded(record.address)
+			|| RemoteDeviceByAddr(record.address) != NULL) {
+			continue;
 		}
+		ServerRemoteDevice* rd = new(std::nothrow) ServerRemoteDevice();
+		if (rd == NULL)
+			break;
+		rd->bdaddr = record.address;
+		rd->friendly_name = record.name;
+		rd->clock_offset = record.clockOffset;
+		rd->pscan_rep_mode = record.pageScanRepetitionMode;
+		memcpy(rd->classOfDevice, record.deviceClass,
+			sizeof(rd->classOfDevice));
+		memcpy(rd->serviceClasses, record.serviceClasses,
+			sizeof(rd->serviceClasses));
+		rd->serviceClassCount = record.serviceClassCount;
+		rd->conn_state = RemoteDevice::DISCONNECTED;
+		rd->handle = kInvalidHandle;
+		fRemoteDevicesList.AddItem(rd);
+	}
+
+	// bonds of a device the cache does not know (yet)
+	BMessage bonds;
+	fBonds->Describe(bonds);
+	BMessage bond;
+	for (int32 i = 0; bonds.FindMessage("bond", i, &bond) == B_OK; i++) {
+		const void* data;
+		ssize_t size;
+		if (bond.FindData("address", B_RAW_TYPE, &data, &size) != B_OK
+			|| size != sizeof(bdaddr_t)
+			|| RemoteDeviceByAddr(*(const bdaddr_t*)data) != NULL) {
+			continue;
+		}
+		ServerRemoteDevice* rd = new(std::nothrow) ServerRemoteDevice();
+		if (rd == NULL)
+			break;
+		rd->bdaddr = *(const bdaddr_t*)data;
+		rd->conn_state = RemoteDevice::DISCONNECTED;
+		rd->handle = kInvalidHandle;
+		fRemoteDevicesList.AddItem(rd);
 	}
 }
 
 
+/*!	Keeps what is known of \a rd in the device cache. */
 void
-LocalDeviceImpl::LoadRemoteDevices()
+LocalDeviceImpl::_RememberDevice(ServerRemoteDevice* rd)
 {
-	BPath path;
-	BMessage devices;
-	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK) {
-		path.Append("Bluetooth_paired_devices");
-		BFile file(path.Path(), B_READ_ONLY);
-		if (file.InitCheck()==B_OK)
-			devices.Unflatten(&file);
-	}
+	if (fDevices == NULL)
+		return;
 
-	BMessage device;
-	for (int32 i = 0; devices.FindMessage("remote", i, &device) == B_OK; i++) {
-		ssize_t size;
-		bdaddr_t* bdaddr;
-		if (device.FindData("bdaddr", B_ANY_TYPE, (const void**)&bdaddr, &size)
-				!= B_OK || RemoteDeviceByAddr(*bdaddr) != NULL) {
-			// older files can list a device more than once
-			continue;
-		}
-		ServerRemoteDevice* rd = new ServerRemoteDevice();
-		rd->bdaddr = *bdaddr;
-		device.FindString("name", &rd->friendly_name);
-		device.FindUInt16("clock_offset", &rd->clock_offset);
-		device.FindUInt8("pscan_rep_mode", &rd->pscan_rep_mode);
-		const void* data;
-		if (device.FindData("class_of_device", B_RAW_TYPE, &data, &size) == B_OK
-			&& size == sizeof(rd->classOfDevice)) {
-			memcpy(rd->classOfDevice, data, sizeof(rd->classOfDevice));
-		}
-		// FindData() gives a pointer to the key, not the key
-		rd->link_key = LinkKeyUtils::NullKey();
-		if (device.FindData("link key", B_ANY_TYPE, &data, &size) == B_OK
-			&& size == sizeof(linkkey_t)) {
-			memcpy(&rd->link_key, data, sizeof(linkkey_t));
-		}
-		device.FindUInt8("link type", &rd->link_type);
-		rd->conn_state = RemoteDevice::DISCONNECTED;
-
-		fRemoteDevicesList.AddItem(rd);
+	DeviceRecord record;
+	fDevices->Get(rd->bdaddr, record);
+	record.address = rd->bdaddr;
+	if (!rd->friendly_name.IsEmpty())
+		record.name = rd->friendly_name;
+	if (rd->classOfDevice[0] != 0 || rd->classOfDevice[1] != 0
+		|| rd->classOfDevice[2] != 0) {
+		memcpy(record.deviceClass, rd->classOfDevice,
+			sizeof(record.deviceClass));
 	}
+	record.clockOffset = rd->clock_offset;
+	record.pageScanRepetitionMode = rd->pscan_rep_mode;
+	if (rd->serviceClassCount > 0) {
+		memcpy(record.serviceClasses, rd->serviceClasses,
+			sizeof(record.serviceClasses));
+		record.serviceClassCount = rd->serviceClassCount;
+	}
+	fDevices->Update(record);
+	fDevices->Flush();
+}
+
+
+bool
+LocalDeviceImpl::IsBonded(const bdaddr_t& address) const
+{
+	return fBonds != NULL && fBonds->IsBonded(address);
+}
+
+
+void
+LocalDeviceImpl::ServicesRead(ServerRemoteDevice* rd)
+{
+	_RememberDevice(rd);
 }
 
 
@@ -231,7 +366,12 @@ LocalDeviceImpl::RemoveRemoteDevice(ServerRemoteDevice* rd)
 {
 	while (fRemoteDevicesList.RemoveItem(rd))
 		;
-	SaveRemoteDevices();
+	if (fDevices != NULL) {
+		fDevices->Remove(rd->bdaddr);
+		fDevices->Flush();
+	}
+	if (fBonds != NULL)
+		fBonds->Remove(rd->bdaddr);
 }
 
 
@@ -252,27 +392,34 @@ LocalDeviceImpl::_LinkUp(ServerRemoteDevice* rd, uint16 handle)
 {
 	rd->handle = handle;
 	rd->conn_state = RemoteDevice::CONNECTED;
-	Notifications::Connected(rd);
+	// the user hears of it once the link is secured: a device that refuses
+	// to be called (a Google Home does) brings a link up for a moment only
+	rd->announced = false;
 }
 
 
-/*!	The link to \a rd is gone, or it never came up. The watchers and the user
-	hear about it only when it had been up.
+/*!	The link to \a rd is gone, or it never came up. The watchers hear about
+	it only when it had been up, the user only when it had been told of it.
 */
 void
 LocalDeviceImpl::_LinkDown(ServerRemoteDevice* rd)
 {
 	bool wasConnected = rd->conn_state == RemoteDevice::CONNECTED;
+	bool wasAnnounced = wasConnected && rd->announced;
 
 	rd->conn_state = RemoteDevice::DISCONNECTED;
 	rd->handle = kInvalidHandle;
 	rd->encryption_enabled = 0;
+	rd->keySizeChecked = false;
+	rd->remoteIOKnown = false;
 	rd->outgoing = false;
+	rd->announced = false;
 
 	if (!wasConnected)
 		return;
 
-	Notifications::Disconnected(rd);
+	if (wasAnnounced)
+		Notifications::Disconnected(rd);
 
 	BMessage notice(BT_MSG_DISCONN_COMPLETED);
 	notice.AddUInt8("status", BT_OK);
@@ -340,6 +487,36 @@ LocalDeviceImpl::HandleUnexpectedEvent(struct hci_event_header* event)
 				JumpEventHeader<struct hci_ev_conn_request>(event), NULL);
 			break;
 
+		// a pairing the device started, or whose events came in an order
+		// no request waited for: they are answered all the same
+		case HCI_EVENT_IO_CAPABILITY_REQUEST:
+			IOCapabilityRequest(
+				JumpEventHeader<struct hci_ev_io_capability_request>(event),
+				NULL);
+			break;
+		case HCI_EVENT_IO_CAPABILITY_RESPONSE:
+			IOCapabilityResponse(
+				JumpEventHeader<struct hci_ev_io_capability_response>(event),
+				NULL);
+			break;
+		case HCI_EVENT_USER_CONFIRMATION_REQUEST:
+			UserConfirmationRequest(
+				JumpEventHeader<struct hci_ev_user_confirmation_request>(event),
+				NULL);
+			break;
+		case HCI_EVENT_USER_PASSKEY_NOTIFICATION:
+			UserPasskeyNotification(
+				JumpEventHeader<struct hci_ev_user_passkey_notification>(event));
+			break;
+		case HCI_EVENT_USER_PASSKEY_REQUEST:
+			UserPasskeyRequest(*JumpEventHeader<bdaddr_t>(event));
+			break;
+		case HCI_EVENT_SIMPLE_PAIRING_COMPLETE:
+			SimplePairingComplete(
+				JumpEventHeader<struct hci_ev_simple_pairing_complete>(event),
+				NULL);
+			break;
+
 		case HCI_EVENT_NUM_COMP_PKTS:
 			NumberOfCompletedPackets(
 				JumpEventHeader<struct hci_ev_num_comp_pkts>(event));
@@ -358,8 +535,37 @@ LocalDeviceImpl::HandleUnexpectedEvent(struct hci_event_header* event)
 			EncryptChange(JumpEventHeader<struct hci_ev_encrypt_change>(event));
 			break;
 
+		case HCI_EVENT_CMD_COMPLETE:
+		{
+			// a command the server sent on its own: nobody waits for it, but
+			// a failure must not go unnoticed
+			struct hci_ev_cmd_complete* commandComplete
+				= JumpEventHeader<struct hci_ev_cmd_complete>(event);
+			if (event->elen <= sizeof(struct hci_ev_cmd_complete))
+				break;
+
+			const uint8* params = (const uint8*)(commandComplete + 1);
+			if (commandComplete->opcode == PACK_OPCODE(OGF_STATUS_PARAM,
+					OCF_READ_ENCRYPTION_KEY_SIZE)) {
+				// unknown to older controllers: not worth a warning
+				EncryptionKeySize(
+					(const struct hci_rp_read_encryption_key_size*)params,
+					event->elen - sizeof(struct hci_ev_cmd_complete));
+				break;
+			}
+			if (params[0] != BT_OK) {
+				syslog(LOG_WARNING, "bluetooth_server: %s failed: %s\n",
+					BluetoothCommandOpcode(commandComplete->opcode),
+					BluetoothError(params[0]));
+			}
+			_InitStepDone(commandComplete->opcode, params[0], params,
+				event->elen - sizeof(struct hci_ev_cmd_complete));
+			break;
+		}
+
 		default:
-			TRACE_BT("Couldn't handle the unexpected event with code: %x", event->ecode);
+			TRACE_BT("Couldn't handle the unexpected event with code: %x\n",
+				event->ecode);
 			break;
 	}
 }
@@ -498,6 +704,15 @@ LocalDeviceImpl::HandleExpectedRequest(struct hci_event_header* event,
 				request);
 			break;
 
+		case HCI_EVENT_USER_PASSKEY_NOTIFICATION:
+			UserPasskeyNotification(
+				JumpEventHeader<struct hci_ev_user_passkey_notification>(event));
+			break;
+
+		case HCI_EVENT_USER_PASSKEY_REQUEST:
+			UserPasskeyRequest(*JumpEventHeader<bdaddr_t>(event));
+			break;
+
 		case HCI_EVENT_PIN_CODE_REQ:
 			PinCodeRequest(JumpEventHeader<struct hci_ev_pin_code_req>(event), NULL);
 			break;
@@ -532,6 +747,19 @@ LocalDeviceImpl::HandleEvent(struct hci_event_header* event)
 
 			TRACE_BT("LocalDeviceImpl: Incoming CommandComplete(%d) for %s\n", commandComplete->ncmd,
 				BluetoothCommandOpcode(commandComplete->opcode));
+
+			// The address of the controller, from the setup or from a
+			// client that asked first: the answer goes to the request that
+			// waits for it, and the setup then never sees it.
+			if (commandComplete->opcode == PACK_OPCODE(OGF_INFORMATIONAL_PARAM,
+					OCF_READ_BD_ADDR)
+				&& event->elen >= sizeof(struct hci_ev_cmd_complete)
+					+ sizeof(struct hci_rp_read_bd_addr)) {
+				const struct hci_rp_read_bd_addr* address
+					= (const struct hci_rp_read_bd_addr*)(commandComplete + 1);
+				if (address->status == BT_OK)
+					_AttachStores(address->bdaddr);
+			}
 
 			request = FindPetition(event->ecode, commandComplete->opcode,
 				&eventIndexLocation);
@@ -1038,6 +1266,12 @@ LocalDeviceImpl::CommandStatus(struct hci_ev_cmd_status* event,
 			//printf("Sending reply... %ld\n", status);
 			// debug reply.PrintToStream();
 
+			if (event->status != BT_OK) {
+				// refused (one already runs): the results and the end that
+				// come are the running one's, not this request's
+				ClearWantedEvent(request);
+				break;
+			}
 			ClearWantedEvent(request, HCI_EVENT_CMD_STATUS,
 				PACK_OPCODE(OGF_LINK_CONTROL, OCF_INQUIRY));
 		}
@@ -1417,7 +1651,7 @@ LocalDeviceImpl::RemoteNameRequestComplete(
 				sizeof(remotename->remote_name));
 			if (name != rd->friendly_name) {
 				rd->friendly_name = name;
-				SaveRemoteDevices();
+				_RememberDevice(rd);
 			}
 		}
 	}
@@ -1458,7 +1692,6 @@ LocalDeviceImpl::ConnectionRequest(struct hci_ev_conn_request* event,
 		if (serverRd == NULL) {
 			serverRd = new ServerRemoteDevice();
 			serverRd->bdaddr = event->bdaddr;
-			serverRd->link_key = LinkKeyUtils::NullKey();
 		}
 
 		// A SCO or eSCO link rides on the ACL link of the device, which
@@ -1530,7 +1763,6 @@ LocalDeviceImpl::CreateConnection(BMessage* message)
 	if (rdConn == NULL) {
 		rdConn = new ServerRemoteDevice();
 		rdConn->bdaddr = *bdaddr;
-		rdConn->link_key = LinkKeyUtils::NullKey();
 	}
 
 	rdConn->outgoing = true;
@@ -1716,6 +1948,198 @@ LocalDeviceImpl::AllowRoleSwitch()
 }
 
 
+/*!	Sets the controller up from a known state. A reset first: a controller
+	that was open before, under a previous server, still has its links,
+	scan mode and event mask, which nobody here knows about. Then one command
+	at a time, each sent when the previous one completed: this controller
+	loses commands sent too close to each other, or right after it was
+	opened, so a command that gets no answer is sent again.
+*/
+void
+LocalDeviceImpl::StartInit()
+{
+	fInitStep = kInitReset;
+	fInitTries = 0;
+	_SendInitStep();
+}
+
+
+void
+LocalDeviceImpl::InitTimeout(int32 step, int32 tries)
+{
+	if (step != fInitStep || tries != fInitTries)
+		return;
+
+	if (++fInitTries < kInitMaxTries) {
+		TRACE_BT("LocalDeviceImpl: %s got no answer, sending it again\n",
+			BluetoothCommandOpcode(kInitOpcodes[fInitStep]));
+	} else {
+		syslog(LOG_WARNING, "bluetooth_server: %s got no answer\n",
+			BluetoothCommandOpcode(kInitOpcodes[fInitStep]));
+		fInitStep++;
+		fInitTries = 0;
+	}
+	_SendInitStep();
+}
+
+
+void
+LocalDeviceImpl::_SendInitStep()
+{
+	// the controllers before Bluetooth 2.1 (LMP 4) have no simple pairing
+	while ((fInitStep == kInitEventMask || fInitStep == kInitSimplePairing
+			|| fInitStep == kInitInquiryResponse)
+		&& fLmpVersion < 4) {
+		fInitStep++;
+	}
+	if (fInitStep < 0 || fInitStep >= kInitDone) {
+		fInitStep = -1;
+		TRACE_BT("LocalDeviceImpl: controller ready\n");
+		return;
+	}
+
+	switch (fInitStep) {
+		case kInitReset:
+		{
+			BluetoothCommand<> reset(OGF_CONTROL_BASEBAND, OCF_RESET);
+			fHCIDelegate->IssueCommand(reset.Data(), reset.Size());
+			break;
+		}
+		case kInitReadVersion:
+		{
+			BluetoothCommand<> version(OGF_INFORMATIONAL_PARAM,
+				OCF_READ_LOCAL_VERSION);
+			fHCIDelegate->IssueCommand(version.Data(), version.Size());
+			break;
+		}
+		case kInitReadAddress:
+		{
+			// the bonds and the known devices are those of this address
+			BluetoothCommand<> address(OGF_INFORMATIONAL_PARAM,
+				OCF_READ_BD_ADDR);
+			fHCIDelegate->IssueCommand(address.Data(), address.Size());
+			break;
+		}
+		case kInitReadBufferSize:
+		{
+			// The host shall read it before it sends data (Vol 4, Part E
+			// 4.1.1): the driver learns from the answer how many ACL packets
+			// the controller takes, and their size. Only the preferences
+			// asked for it, when they happened to be open.
+			BluetoothCommand<> bufferSize(OGF_INFORMATIONAL_PARAM,
+				OCF_READ_BUFFER_SIZE);
+			fHCIDelegate->IssueCommand(bufferSize.Data(), bufferSize.Size());
+			break;
+		}
+		case kInitEventMask:
+		{
+			// the default mask of the version 2.0, plus the events of the
+			// simple pairing: IO capability request and response, user
+			// confirmation, passkey request, remote OOB data, pairing
+			// complete, extended inquiry result, passkey and keypress
+			// notification, remote host features
+			BluetoothCommand<typed_command(hci_cp_set_event_mask)>
+				mask(OGF_CONTROL_BASEBAND, OCF_SET_EVENT_MASK);
+			mask->mask = B_HOST_TO_LENDIAN_INT64(0x1c7f1fffffffffffULL);
+			fHCIDelegate->IssueCommand(mask.Data(), mask.Size());
+			break;
+		}
+		case kInitSimplePairing:
+		{
+			BluetoothCommand<typed_command(hci_cp_write_simple_pairing_mode)>
+				mode(OGF_CONTROL_BASEBAND, OCF_WRITE_SIMPLE_PAIRING_MODE);
+			mode->mode = 1;
+			fHCIDelegate->IssueCommand(mode.Data(), mode.Size());
+			break;
+		}
+		case kInitScan:
+			SetConnectable(fDiscoverable);
+			break;
+		case kInitLinkPolicy:
+			AllowRoleSwitch();
+			break;
+		case kInitClass:
+		{
+			uint32 record = LocalDeviceClass();
+			BluetoothCommand<typed_command(hci_write_dev_class)>
+				deviceClass(OGF_CONTROL_BASEBAND, OCF_WRITE_CLASS_OF_DEV);
+			deviceClass->dev_class[0] = record & 0xff;
+			deviceClass->dev_class[1] = (record >> 8) & 0xff;
+			deviceClass->dev_class[2] = (record >> 16) & 0xff;
+			fHCIDelegate->IssueCommand(deviceClass.Data(), deviceClass.Size());
+			break;
+		}
+		case kInitName:
+		{
+			BString name = LocalDeviceName();
+			BluetoothCommand<typed_command(hci_write_local_name)>
+				localName(OGF_CONTROL_BASEBAND, OCF_WRITE_LOCAL_NAME);
+			memset(localName->local_name, 0, HCI_DEVICE_NAME_SIZE);
+			strlcpy(localName->local_name, name.String(),
+				HCI_DEVICE_NAME_SIZE);
+			fHCIDelegate->IssueCommand(localName.Data(), localName.Size());
+			break;
+		}
+		case kInitInquiryResponse:
+		{
+			// The name and the services, in the answer to an inquiry: the
+			// devices that look for us show the name without asking for
+			// it, and some (a Google Home) show the address otherwise.
+			BluetoothCommand<typed_command(write_extended_inquiry_response)>
+				response(OGF_CONTROL_BASEBAND, 0x0052);
+			memset(response->data, 0, sizeof(response->data));
+			response->fec_required = 0;
+			uint8* data = response->data;
+			BString name = LocalDeviceName();
+			size_t nameLength = min_c((size_t)name.Length(), (size_t)200);
+			data[0] = nameLength + 1;
+			data[1] = 0x09;	// complete local name
+			memcpy(data + 2, name.String(), nameLength);
+			data += 2 + nameLength;
+			// complete list of 16-bit service UUIDs: A2DP source and sink,
+			// AVRCP target and controller
+			static const uint16 kServices[] = { 0x110a, 0x110b, 0x110c,
+				0x110e };
+			data[0] = 1 + 2 * B_COUNT_OF(kServices);
+			data[1] = 0x03;
+			for (size_t i = 0; i < B_COUNT_OF(kServices); i++) {
+				data[2 + 2 * i] = kServices[i] & 0xff;
+				data[3 + 2 * i] = kServices[i] >> 8;
+			}
+			fHCIDelegate->IssueCommand(response.Data(), response.Size());
+			break;
+		}
+	}
+
+	BMessage timeout(kMsgInitTimeout);
+	timeout.AddInt32("hci_id", GetID());
+	timeout.AddInt32("step", fInitStep);
+	timeout.AddInt32("tries", fInitTries);
+	BMessageRunner::StartSending(be_app_messenger, &timeout,
+		fInitStep == kInitReset ? 3000000 : 1000000, 1);
+}
+
+
+void
+LocalDeviceImpl::_InitStepDone(uint16 opcode, uint8 status,
+	const uint8* params, size_t length)
+{
+	if (fInitStep < 0 || opcode != kInitOpcodes[fInitStep])
+		return;
+
+	if (fInitStep == kInitReadVersion && status == BT_OK
+		&& length >= sizeof(struct hci_rp_read_loc_version)) {
+		fLmpVersion = ((const struct hci_rp_read_loc_version*)params)
+			->lmp_version;
+	}
+
+	// a step that failed was reported: the next ones are still worth it
+	fInitStep++;
+	fInitTries = 0;
+	_SendInitStep();
+}
+
+
 void
 LocalDeviceImpl::SetConnEncryption(uint16 handle, bool encryption_enabled)
 {
@@ -1768,6 +2192,9 @@ LocalDeviceImpl::Authenticate(uint16 handle)
 	newRequest->AddInt16("eventExpected", HCI_EVENT_CMD_STATUS);
 	newRequest->AddInt16("opcodeExpected", PACK_OPCODE(OGF_LINK_CONTROL, OCF_AUTH_REQUESTED));
 
+	// the controller asks for the key of the device first: when the link
+	// is authenticated long after it came up, no other request waits for it
+	newRequest->AddInt16("eventExpected", HCI_EVENT_LINK_KEY_REQ);
 	newRequest->AddInt16("eventExpected", HCI_EVENT_AUTH_COMPLETE);
 
 	AddWantedEvent(newRequest);
@@ -1798,6 +2225,8 @@ LocalDeviceImpl::ConnectionComplete(struct hci_ev_conn_complete* event)
 			rd->link_type = event->link_type;
 			rd->encryption_enabled = event->encrypt_mode;
 			_LinkUp(rd, event->handle);
+			if (fBonds != NULL)
+				fBonds->Used(rd->bdaddr);
 		}
 
 		TRACE_BT("LocalDeviceImpl: %s: Address %s handle=%#x type=%d encrypt=%d\n", __FUNCTION__,
@@ -1840,12 +2269,13 @@ LocalDeviceImpl::ConnectionComplete(struct hci_ev_conn_complete* event)
 
 		reply.what = BT_MSG_CONN_COMPLETED;
 	} else {
-		linkkey_t nullLinkKey = LinkKeyUtils::NullKey();
+		// A device found in a search and never paired goes again; a
+		// bonded one stays: out of reach is no reason to forget it.
 		if (rd == NULL)
 			;
 		else if (event->status == BT_ACL_CONNECTION_EXISTS) {
 			// the link we asked for is there already, and stays
-		} else if (LinkKeyUtils::Compare(&rd->link_key, &nullLinkKey))
+		} else if (!IsBonded(rd->bdaddr))
 			RemoveRemoteDevice(rd);
 		else
 			_LinkDown(rd);
@@ -1868,7 +2298,13 @@ LocalDeviceImpl::DisconnectionComplete(hci_ev_disconnection_complete_reply* even
 
 	ServerRemoteDevice* rd = RemoteDeviceByHandle(event->handle);
 	bool linkGone = event->status == BT_OK || event->status == BT_NO_CONNECTION;
+	// a device that refused our key while it authenticated the link closes
+	// it with the reason: the key is of no use any more
+	if (rd != NULL && linkGone && rd->encryption_enabled == 0)
+		_ForgetRejectedKey(rd, event->reason);
 	if (rd != NULL && linkGone) {
+		if (fBonds != NULL)
+			fBonds->ConnectionClosed(rd->bdaddr);
 		_LinkDown(rd);
 		return;
 	}
@@ -1886,9 +2322,43 @@ void
 LocalDeviceImpl::PinCodeRequest(struct hci_ev_pin_code_req* event,
 	BMessage* request)
 {
+	// A legacy pairing (before Bluetooth 2.1). Headphones, speakers and game
+	// pads have no keys to type a PIN on: theirs is fixed, "0000" nearly
+	// always, as Android and the GNOME wizard assume. Offered once on their
+	// behalf; if it fails, the next pairing asks the user.
+	ServerRemoteDevice* rd = RemoteDeviceByAddr(event->bdaddr);
+	if (rd != NULL && !rd->autoPinTried && _HasNoKeypad(rd)) {
+		rd->autoPinTried = true;
+		char pin[16] = { '0', '0', '0', '0' };
+		size_t size;
+		void* command = buildPinCodeRequestReply(event->bdaddr, 4, pin, &size);
+		if (command != NULL
+			&& fHCIDelegate->IssueCommand(command, size) != B_ERROR) {
+			syslog(LOG_NOTICE, "bluetooth_server: %s pairs with the PIN "
+				"0000\n", bdaddrUtils::ToString(event->bdaddr).String());
+			return;
+		}
+	}
+
 	TRACE_BT("LocalDeviceImpl: Opening PincodeWindow...");
 	PincodeWindow* iPincode = new PincodeWindow(event->bdaddr, GetID());
 	iPincode->Show();
+}
+
+
+/*!	Whether the device can have no keys to type a PIN with, from its class:
+	audio and video devices, and the peripherals that are not keyboards.
+*/
+bool
+LocalDeviceImpl::_HasNoKeypad(ServerRemoteDevice* rd)
+{
+	// major class in bits 8-12, the keyboard bit of the peripherals in 6
+	uint8 major = rd->classOfDevice[1] & 0x1f;
+	if (major == 0x04)
+		return true;
+	if (major == 0x05)
+		return (rd->classOfDevice[0] & 0x40) == 0;
+	return false;
 }
 
 
@@ -1915,22 +2385,40 @@ void
 LocalDeviceImpl::LinkKeyNotify(hci_ev_link_key_notify* event,
 	BMessage* request)
 {
-	TRACE_BT("LocalDeviceImpl: %s: Address %s, key=%s, type=%d\n", __FUNCTION__,
-		bdaddrUtils::ToString(event->bdaddr).String(),
-		LinkKeyUtils::ToString(event->link_key).String(), event->key_type);
+	// never the key itself: the output of the server may end in a log
+	TRACE_BT("LocalDeviceImpl: %s: Address %s, type=%d\n", __FUNCTION__,
+		bdaddrUtils::ToString(event->bdaddr).String(), event->key_type);
 
 	if (request != NULL)
 		ClearWantedEvent(request);
 
-	ServerRemoteDevice* rd = RemoteDeviceByAddr(event->bdaddr);
-	if (rd == NULL)
+	if (fBonds == NULL) {
+		syslog(LOG_WARNING, "bluetooth_server: a key for %s, but the address "
+			"of the controller is not known: it is not kept\n",
+			bdaddrUtils::ToString(event->bdaddr).String());
 		return;
+	}
 
-	rd->link_key = event->link_key;
-	rd->link_type = event->key_type;
+	// How the pairing went: a simple pairing told what both sides asked
+	// for (we always ask for General Bonding, see IOCapabilityRequest()).
+	// Without a device in the list, nothing is known of it: a legacy
+	// pairing, which is kept.
+	ServerRemoteDevice* rd = RemoteDeviceByAddr(event->bdaddr);
+	PairingContext context;
+	if (rd != NULL) {
+		context.pairedByUs = rd->outgoing;
+		if (rd->remoteIOKnown) {
+			context.simplePairing = true;
+			context.localAuthentication = HCI_AUTH_REQ_NO_MITM_GENERAL_BOND;
+			context.remoteAuthentication = rd->remoteAuthentication;
+		}
+		rd->autoPinTried = false;
+	}
 
-	// keep the key at once: the device needs it to connect again
-	SaveRemoteDevices();
+	if (fBonds->PairingFinished(event->bdaddr, event->link_key,
+			event->key_type, context) == BondStore::kBonded && rd != NULL) {
+		_RememberDevice(rd);
+	}
 }
 
 
@@ -1941,9 +2429,9 @@ LocalDeviceImpl::LinkKeyRequested(struct hci_ev_link_key_req* keyRequested,
 	TRACE_BT("LocalDeviceImpl: %s: Address %s\n", __FUNCTION__,
 		bdaddrUtils::ToString(keyRequested->bdaddr).String());
 
-	ServerRemoteDevice* rd = RemoteDeviceByAddr(keyRequested->bdaddr);
-	linkkey_t nullLinkKey = LinkKeyUtils::NullKey();
-	if (rd == NULL || LinkKeyUtils::Compare(&rd->link_key, &nullLinkKey)) {
+	linkkey_t key;
+	if (fBonds == NULL
+		|| fBonds->KeyForRequest(keyRequested->bdaddr, key) != B_OK) {
 		BluetoothCommand<typed_command(hci_cp_link_key_neg_reply)>
 			linkKeyNegativeReply(OGF_LINK_CONTROL, OCF_LINK_KEY_NEG_REPLY);
 
@@ -1975,7 +2463,7 @@ LocalDeviceImpl::LinkKeyRequested(struct hci_ev_link_key_req* keyRequested,
 		AddWantedEvent(newrequest);
 
 		bdaddrUtils::Copy(linkKeyReply->bdaddr, keyRequested->bdaddr);
-		linkKeyReply->link_key = rd->link_key;
+		linkKeyReply->link_key = key;
 
 		if ((fHCIDelegate)->IssueCommand(linkKeyReply.Data(), linkKeyReply.Size()) == B_ERROR) {
 			TRACE_BT("LocalDeviceImpl: Command issued error for reply %s\n", __FUNCTION__);
@@ -2001,9 +2489,8 @@ LocalDeviceImpl::ReturnLinkKeys(struct hci_ev_return_link_keys* returnedKeys)
 
 	while (numKeys > 0) {
 
-		TRACE_BT("LocalDeviceImpl: Address=%s key=%s\n",
-			bdaddrUtils::ToString(linkKeys->bdaddr).String(),
-			LinkKeyUtils::ToString(linkKeys->link_key).String());
+		TRACE_BT("LocalDeviceImpl: key returned for %s\n",
+			bdaddrUtils::ToString(linkKeys->bdaddr).String());
 
 		linkKeys++;
 		numKeys--;
@@ -2024,6 +2511,19 @@ void
 LocalDeviceImpl::HardwareError(struct hci_ev_hardware_error* event)
 {
 	TRACE_BT("LocalDeviceImpl: %s: hardware code=%#x\n",	__FUNCTION__, event->hardware_code);
+
+	// The controller is in an unknown state and its links are gone: set it
+	// up again from a reset, as Linux does, and let the devices connect
+	// again. The kernel drops its links when the reset completes.
+	syslog(LOG_WARNING, "bluetooth_server: hardware error %#x of the "
+		"controller, resetting it\n", event->hardware_code);
+	for (int32 i = 0; i < fRemoteDevicesList.CountItems(); i++) {
+		ServerRemoteDevice* rd = fRemoteDevicesList.ItemAt(i);
+		if (rd->conn_state != RemoteDevice::DISCONNECTED)
+			_LinkDown(rd);
+	}
+	if (fInitStep < 0)
+		StartInit();
 }
 
 
@@ -2054,9 +2554,14 @@ LocalDeviceImpl::IOCapabilityRequest(struct hci_ev_io_capability_request* event,
 	TRACE_BT("LocalDeviceImpl: IO Capability Request from %s...\n",
 		bdaddrUtils::ToString(event->bdaddr).String());
 
-	// TODO: this should be temporary, need to change this to HCI_IO_CAP_DISPLAY_YES_NO
-	command = buildIOCapabilityRequestReply(event->bdaddr, HCI_IO_CAP_DISPLAY_YES_NO,
-		HCI_OOB_DATA_NOT_PRESENT, HCI_AUTH_REQ_MITM_GENERAL_BOND, &size);
+	// What we can do: show a number and take a yes or a no
+	// (UserConfirmationRequest()), or show the passkey a keyboard types
+	// (UserPasskeyNotification()). No MITM protection asked for: a device
+	// without input or output pairs with Just Works, a device that asks for
+	// it gets the user's confirmation.
+	command = buildIOCapabilityRequestReply(event->bdaddr,
+		HCI_IO_CAP_DISPLAY_YES_NO, HCI_OOB_DATA_NOT_PRESENT,
+		HCI_AUTH_REQ_NO_MITM_GENERAL_BOND, &size);
 
 	BMessage* newrequest = new BMessage;
 
@@ -2067,6 +2572,7 @@ LocalDeviceImpl::IOCapabilityRequest(struct hci_ev_io_capability_request* event,
 	// TODO:Check if there are more events we need to look for
 	newrequest->AddInt16("eventExpected", HCI_EVENT_USER_CONFIRMATION_REQUEST);
 	newrequest->AddInt16("eventExpected", HCI_EVENT_USER_PASSKEY_REQUEST);
+	newrequest->AddInt16("eventExpected", HCI_EVENT_USER_PASSKEY_NOTIFICATION);
 	newrequest->AddInt16("eventExpected", HCI_EVENT_SIMPLE_PAIRING_COMPLETE);
 
 	AddWantedEvent(newrequest);
@@ -2085,6 +2591,13 @@ LocalDeviceImpl::IOCapabilityResponse(struct hci_ev_io_capability_response* even
 	TRACE_BT("LocalDeviceImpl: %s for %s - Capability: 0x%02x, OOB: 0x%02x, Auth: 0x%02x\n",
 		__FUNCTION__, bdaddrUtils::ToString(event->bdaddr).String(), event->capability,
 		event->oob_data, event->authentication);
+
+	ServerRemoteDevice* rd = RemoteDeviceByAddr(event->bdaddr);
+	if (rd != NULL) {
+		rd->remoteIOKnown = true;
+		rd->remoteIOCapability = event->capability;
+		rd->remoteAuthentication = event->authentication;
+	}
 }
 
 
@@ -2097,6 +2610,21 @@ LocalDeviceImpl::UserConfirmationRequest(struct hci_ev_user_confirmation_request
 
 	TRACE_BT("LocalDeviceImpl: User Confirmation Request for %s (Passkey: %06" B_PRIu32 ")\n",
 		bdaddrUtils::ToString(event->bdaddr).String(), event->passkey);
+
+	// As Linux decides: when neither side asks for MITM protection, or the
+	// device has nothing to show a number on, there is nothing to compare
+	// (Just Works) and the pairing is confirmed here. Otherwise the user
+	// compares the numbers, the answer comes in UserConfirmationAnswer().
+	ServerRemoteDevice* rd = RemoteDeviceByAddr(event->bdaddr);
+	if (rd != NULL && rd->remoteIOKnown
+		&& rd->remoteIOCapability != HCI_IO_CAP_NO_INPUT_NO_OUTPUT
+		&& (rd->remoteAuthentication & 0x01) != 0) {
+		Notifications::ConfirmPairing(rd,
+			B_LENDIAN_TO_HOST_INT32(event->passkey), GetID());
+		if (request != NULL)
+			ClearWantedEvent(request);
+		return;
+	}
 
 	command = buildUserConfirmReply(event->bdaddr, &size);
 
@@ -2115,9 +2643,47 @@ LocalDeviceImpl::UserConfirmationRequest(struct hci_ev_user_confirmation_request
 
 
 void
+LocalDeviceImpl::UserConfirmationAnswer(const bdaddr_t& address, bool accept)
+{
+	BluetoothCommand<typed_command(hci_cp_user_confirm_reply)> command(
+		OGF_LINK_CONTROL,
+		accept ? OCF_USER_CONFIRM_REPLY : OCF_USER_CONFIRM_NEG_REPLY);
+	command->bdaddr = address;
+	fHCIDelegate->IssueCommand(command.Data(), command.Size());
+}
+
+
+/*!	A keyboard pairs with Passkey Entry: we show the number, the user types
+	it on the keyboard. The window closes when the pairing ends.
+*/
+void
+LocalDeviceImpl::UserPasskeyNotification(
+	struct hci_ev_user_passkey_notification* event)
+{
+	ServerRemoteDevice* rd = RemoteDeviceByAddr(event->bdaddr);
+	Notifications::ShowPasskey(rd, B_LENDIAN_TO_HOST_INT32(event->passkey));
+}
+
+
+/*!	We said we have no keyboard: a request to type a passkey is refused, the
+	pairing ends at once instead of waiting for its timeout.
+*/
+void
+LocalDeviceImpl::UserPasskeyRequest(const bdaddr_t& address)
+{
+	BluetoothCommand<typed_command(hci_cp_user_passkey_neg_reply)> command(
+		OGF_LINK_CONTROL, OCF_USER_PASSKEY_NEG_REPLY);
+	command->bdaddr = address;
+	fHCIDelegate->IssueCommand(command.Data(), command.Size());
+}
+
+
+void
 LocalDeviceImpl::SimplePairingComplete(struct hci_ev_simple_pairing_complete* event,
 	BMessage* request)
 {
+	Notifications::ClosePairingWindows(event->bdaddr);
+
 	if (event->status == BT_OK) {
 		TRACE_BT("LocalDeviceImpl: %s successfull for %s!\n", __FUNCTION__,
 			bdaddrUtils::ToString(event->bdaddr).String());
@@ -2149,8 +2715,9 @@ LocalDeviceImpl::AuthComplete(struct hci_ev_auth_complete* eventData, BMessage* 
 			handle, status);
 
 		ServerRemoteDevice* rd = RemoteDeviceByHandle(eventData->handle);
+		if (rd != NULL)
+			_ForgetRejectedKey(rd, status);
 		if (rd != NULL && rd->outgoing) {
-			rd->link_key = LinkKeyUtils::NullKey();
 			BMessage disconnReq;
 			bdaddr_t bdaddr = rd->bdaddr;
 			disconnReq.AddData("bdaddr", B_ANY_TYPE, &bdaddr, sizeof(bdaddr_t));
@@ -2173,6 +2740,21 @@ LocalDeviceImpl::AuthComplete(struct hci_ev_auth_complete* eventData, BMessage* 
 }
 
 
+/*!	An authentication failed, or a link went away while it was not
+	secured yet: the bond store decides whether the key is of no use any
+	more (see BondStore::AuthenticationFailed()), and the user hears of it
+	when it is forgotten.
+*/
+void
+LocalDeviceImpl::_ForgetRejectedKey(ServerRemoteDevice* rd, uint8 reason)
+{
+	if (fBonds != NULL
+		&& fBonds->AuthenticationFailed(rd->bdaddr, reason, !rd->outgoing)) {
+		Notifications::KeyRefused(rd);
+	}
+}
+
+
 void
 LocalDeviceImpl::EncryptChange(struct hci_ev_encrypt_change* event)
 {
@@ -2184,14 +2766,86 @@ LocalDeviceImpl::EncryptChange(struct hci_ev_encrypt_change* event)
 		return;
 
 	rd->encryption_enabled = event->encrypt;
-	if (event->status == BT_OK && rd->encryption_enabled != 0) {
-		if (rd->outgoing)
-			((BluetoothServer*)be_app)->StartServices(rd);
-		else {
-			// a device that connects to us opens its channels itself
-			TRACE_BT("LocalDeviceImpl: %s connected to us\n",
-				bdaddrUtils::ToString(rd->bdaddr).String());
+	rd->keySizeChecked = false;
+	if (event->status != BT_OK || rd->encryption_enabled == 0)
+		return;
+
+	// A key shortened to a byte or two can be broken while the link runs
+	// (KNOB): the specification asks to drop links with less than 7 bytes.
+	// The services start once the size is known. A controller before
+	// Bluetooth 3.0 (LMP 5) does not know the command: not asked, its
+	// answer would only delay the services, or keep them off if it got lost.
+	if (fLmpVersion < 5) {
+		_LinkSecured(rd);
+		return;
+	}
+	BluetoothCommand<typed_command(hci_cp_read_encryption_key_size)> command(
+		OGF_STATUS_PARAM, OCF_READ_ENCRYPTION_KEY_SIZE);
+	command->handle = event->handle;
+	if (fHCIDelegate->IssueCommand(command.Data(), command.Size()) == B_ERROR)
+		_LinkSecured(rd);
+}
+
+
+void
+LocalDeviceImpl::EncryptionKeySize(
+	const struct hci_rp_read_encryption_key_size* reply, size_t length)
+{
+	if (length < 1)
+		return;
+	if (reply->status != BT_OK) {
+		// a controller before Bluetooth 3.0 does not know the command:
+		// nothing tells the size then, taken as the full 16 bytes as Linux
+		// does. The handle of the link is not told with the failure: every
+		// encrypted link still waiting goes on.
+		for (int32 i = 0; i < fRemoteDevicesList.CountItems(); i++) {
+			ServerRemoteDevice* rd = fRemoteDevicesList.ItemAt(i);
+			if (rd->conn_state == RemoteDevice::CONNECTED
+				&& rd->encryption_enabled != 0 && !rd->keySizeChecked)
+				_LinkSecured(rd);
 		}
+		return;
+	}
+	if (length < sizeof(*reply))
+		return;
+
+	ServerRemoteDevice* rd = RemoteDeviceByHandle(reply->handle);
+	if (rd == NULL)
+		return;
+	if (fBonds != NULL)
+		fBonds->SetEncryptionKeySize(rd->bdaddr, reply->key_size);
+	if (reply->key_size < 7) {
+		syslog(LOG_WARNING, "bluetooth_server: %s encrypts with a key of %u "
+			"bytes, too short: disconnecting\n",
+			bdaddrUtils::ToString(rd->bdaddr).String(), reply->key_size);
+		BluetoothCommand<typed_command(hci_disconnect)> command(
+			OGF_LINK_CONTROL, OCF_DISCONNECT);
+		command->handle = rd->handle;
+		command->reason = BT_AUTHENTICATION_FAILURE;
+		fHCIDelegate->IssueCommand(command.Data(), command.Size());
+		return;
+	}
+	_LinkSecured(rd);
+}
+
+
+void
+LocalDeviceImpl::_LinkSecured(ServerRemoteDevice* rd)
+{
+	rd->keySizeChecked = true;
+	if (!rd->announced) {
+		rd->announced = true;
+		Notifications::Connected(rd);
+	}
+	if (rd->outgoing)
+		((BluetoothServer*)be_app)->StartServices(rd);
+	else {
+		// a device that connects to us opens its channels itself; what it
+		// offers is read once, if it is not known yet
+		TRACE_BT("LocalDeviceImpl: %s connected to us\n",
+			bdaddrUtils::ToString(rd->bdaddr).String());
+		if (rd->serviceClassCount == 0)
+			((BluetoothServer*)be_app)->ReadServices(rd);
 	}
 }
 

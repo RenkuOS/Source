@@ -18,6 +18,9 @@ public:
 	virtual void AboutRequested();
 
 private:
+	void		_ShowDevice(BMessage* message);
+
+private:
 	BluetoothWindow*	fWindow;
 };
 

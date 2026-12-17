@@ -39,14 +39,6 @@ BluetoothWindow::BluetoothWindow(BRect frame)
 	BWindow(frame, B_TRANSLATE_SYSTEM_NAME("Bluetooth"), B_TITLED_WINDOW,
 		B_NOT_ZOOMABLE | B_AUTO_UPDATE_SIZE_LIMITS)
 {
-	fDefaultsButton = new BButton("defaults", B_TRANSLATE("Defaults"),
-		new BMessage(kMsgSetDefaults), B_WILL_DRAW);
-	fDefaultsButton->SetEnabled(false);
-
-	fRevertButton = new BButton("revert", B_TRANSLATE("Revert"),
-		new BMessage(kMsgRevert), B_WILL_DRAW);
-	fRevertButton->SetEnabled(false);
-
 	// Add the menu bar
 	fMenubar = new BMenuBar(Bounds(), "menu_bar");
 
@@ -84,15 +76,6 @@ BluetoothWindow::BluetoothWindow(BRect frame)
 		.Add(fMenubar)
 		.AddStrut(B_USE_HALF_ITEM_SPACING)
 		.Add(tabView)
-		.AddStrut(B_USE_HALF_ITEM_SPACING)
-		.Add(new BSeparatorView(B_HORIZONTAL))
-		.AddGroup(B_HORIZONTAL)
-			.SetInsets(B_USE_WINDOW_SPACING, B_USE_DEFAULT_SPACING,
-				B_USE_WINDOW_SPACING, B_USE_WINDOW_SPACING)
-			.Add(fDefaultsButton)
-			.Add(fRevertButton)
-			.AddGlue()
-		.End()
 	.End();
 
 	StartWatchingServer();
@@ -106,6 +89,9 @@ BluetoothWindow::StartWatchingServer()
 	BMessage watchReq = BMessage(BT_START_WATCHING_CONNECTIONS);
 	watchReq.AddMessenger("messenger", BMessenger(this));
 	BMessenger(BLUETOOTH_SIGNATURE).SendMessage(&watchReq);
+
+	// the list follows the bonds: a device forgotten elsewhere leaves it
+	StartWatching(BMessenger(BLUETOOTH_SIGNATURE), BT_NOTICE_BONDS_CHANGED);
 }
 
 
@@ -115,6 +101,8 @@ BluetoothWindow::StopWatchingServer()
 	BMessage stopWatchReq = BMessage(BT_STOP_WATCHING_CONNECTIONS);
 	stopWatchReq.AddMessenger("messenger", BMessenger(this));
 	BMessenger(BLUETOOTH_SIGNATURE).SendMessage(&stopWatchReq);
+
+	StopWatching(BMessenger(BLUETOOTH_SIGNATURE), BT_NOTICE_BONDS_CHANGED);
 }
 
 
@@ -132,6 +120,7 @@ BluetoothWindow::MessageReceived(BMessage* message)
 		case BT_MSG_CONN_COMPLETED:
 		case BT_MSG_CONN_FAILED:
 		case BT_MSG_DISCONN_COMPLETED:
+		case B_OBSERVER_NOTICE_CHANGE:
 		{
 			fRemoteDevices->MessageReceived(message);
 		}
@@ -183,6 +172,7 @@ BluetoothWindow::MessageReceived(BMessage* message)
 			break;
 
 		case kMsgAddToRemoteList:
+		case kMsgDeviceForgotten:
 			PostMessage(message, fRemoteDevices);
 			break;
 

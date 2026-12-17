@@ -30,6 +30,8 @@ const uint32 kItemSpace = 7;
 
 static const uint32 kMsgAddToRemoteList = 'aDdL';
 static const uint32 kMsgRefresh = 'rFLd';
+// a device window forgot the device of "address" (string)
+static const uint32 kMsgDeviceForgotten = 'fGdv';
 
 static const int32 kMsgSetConnectionPolicy = 'sCpo';
 static const int32 kMsgSetDeviceClass = 'sDC0';
