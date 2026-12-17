@@ -527,6 +527,7 @@ fthd_cmd_ch_u16(FthdDevice* dev, uint16 opcode, uint32 channel, uint16 value)
 	struct fthd_cmd_ch_u16 cmd;
 	cmd.channel = channel;
 	cmd.value = value;
+	cmd.reserved = 0;
 	uint32 len = sizeof(cmd);
 	return fthd_isp_cmd(dev, opcode, &cmd, sizeof(cmd), &len);
 }

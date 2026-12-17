@@ -16,6 +16,7 @@ static void
 test_wire_struct_sizes()
 {
 	assert(sizeof(fthd_isp_cmd_hdr) == 8);
+	assert(sizeof(fthd_cmd_ch_u16) == 8);
 	assert(sizeof(fthd_isp_chan_desc) == 80);
 	assert(sizeof(fthd_dma_desc) == 40);
 	assert(sizeof(fthd_dma_desc_list) == FTHD_DMA_DESC_LIST_SIZE);

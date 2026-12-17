@@ -233,6 +233,7 @@ struct fthd_cmd_ch_u32 {
 struct fthd_cmd_ch_u16 {
 	uint32_t	channel;
 	uint16_t	value;
+	uint16_t	reserved;
 } __attribute__((packed));
 
 struct fthd_cmd_set_file {
