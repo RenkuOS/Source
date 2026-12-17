@@ -328,8 +328,6 @@ PostCommand(hci_id hciId, net_buffer* buffer)
 
 
 // PostACL
-
-
 status_t
 PostACL(hci_id hciId, net_buffer* buffer)
 {
