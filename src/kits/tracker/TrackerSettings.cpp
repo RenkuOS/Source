@@ -607,6 +607,7 @@ TrackerSettings::SetShowTabs(bool enabled)
 }
 
 
+
 void
 TrackerSettings::RecentCounts(int32* applications, int32* documents,
 	int32* folders)
