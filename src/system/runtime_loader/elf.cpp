@@ -146,8 +146,17 @@ preload_images(image_t **image, int32 *_count = NULL)
 		memcpy(path, imagePath, pathLen);
 		path[pathLen] = '\0';
 
-		// load the image
-		preload_image(path, &image[count++]);
+		// Load the image. One that cannot be loaded is left out, as glibc
+		// does, so that a stale LD_PRELOAD does not keep every program
+		// from starting.
+		status_t status = preload_image(path, &image[count]);
+		if (status < B_OK) {
+			image[count] = NULL;
+			FATAL("%s from LD_PRELOAD cannot be preloaded: %s; ignored\n",
+				path, strerror(status));
+			continue;
+		}
+		count++;
 	}
 
 	KTRACE("rld: preload_images count: %d", count);
@@ -190,8 +199,13 @@ load_immediate_dependencies(image_t *image, bool preload)
 	}
 
 	memset(image->needed, 0, image->num_needed * sizeof(image_t *));
-	if (preload)
-		preload_images(image->needed);
+	if (preload) {
+		// the images that could not be loaded are not in the list
+		int32 loadedCount;
+		preload_images(image->needed, &loadedCount);
+		image->num_needed -= preloadedCount - loadedCount;
+		preloadedCount = loadedCount;
+	}
 	runpath = find_dt_runpath(image);
 	if (runpath == NULL)
 		rpath = find_dt_rpath(image);
