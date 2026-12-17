@@ -32,7 +32,7 @@ test_wire_struct_sizes_and_offsets()
 	assert(sizeof(fthd_cmd_u32) == 4);
 	assert(sizeof(fthd_cmd_ch_u32) == 8);
 
-	/* Regression for commit fa0f5dc50d: firmware reads 8-byte aligned payload */
+	/* Regression: firmware reads 8-byte aligned payload for channel u16 commands */
 	assert(sizeof(fthd_cmd_ch_u16) == 8);
 	assert(offsetof(fthd_cmd_ch_u16, channel) == 0);
 	assert(offsetof(fthd_cmd_ch_u16, value) == 4);

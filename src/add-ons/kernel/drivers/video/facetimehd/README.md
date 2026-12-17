@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # Apple FaceTime HD Camera Driver (`facetimehd`)
 
 Kernel PCIe driver and Media Kit video producer add-on for the Broadcom BCM1570

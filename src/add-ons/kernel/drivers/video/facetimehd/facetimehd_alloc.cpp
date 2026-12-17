@@ -9,10 +9,7 @@
 #include <string.h>
 
 #ifndef _KERNEL_MODE
-#define FACETIMEHD_MIN_WIDTH	320
-#define FACETIMEHD_MIN_HEIGHT	240
-#define FACETIMEHD_DEFAULT_WIDTH 1280
-#define FACETIMEHD_DEFAULT_HEIGHT 720
+#include <facetimehd.h>
 #endif
 
 

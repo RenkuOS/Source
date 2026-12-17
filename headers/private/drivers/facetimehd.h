@@ -7,10 +7,6 @@
 #define _FACETIMEHD_H
 
 
-#include <Drivers.h>
-#include <OS.h>
-
-
 #define FACETIMEHD_DEVICE_DIR		"/dev/video/facetimehd"
 #define FACETIMEHD_DEVICE_PREFIX	"video/facetimehd"
 
@@ -21,6 +17,12 @@
 #define FACETIMEHD_DEFAULT_WIDTH	1280
 #define FACETIMEHD_DEFAULT_HEIGHT	720
 #define FACETIMEHD_DEFAULT_FPS		30
+
+
+#if defined(__HAIKU__) || defined(_KERNEL_MODE)
+
+#include <Drivers.h>
+#include <OS.h>
 
 enum {
 	FACETIMEHD_CTRL_BRIGHTNESS = 1,
@@ -78,6 +80,9 @@ typedef struct facetimehd_control {
 	uint32	id;
 	int32	value;
 } facetimehd_control;
+
+
+#endif /* __HAIKU__ || _KERNEL_MODE */
 
 
 #endif /* _FACETIMEHD_H */

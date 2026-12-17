@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 SubDir HAIKU_TOP src add-ons media media-add-ons facetimehd ;
 
 UsePrivateHeaders drivers ;

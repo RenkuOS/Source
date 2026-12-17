@@ -69,9 +69,22 @@ uint32_t	fthd_clamp_fps(uint32_t fps);
 #include <PCI.h>
 #include <bus/PCI.h>
 #include <device_manager.h>
+#include <kernel.h>
 #include <lock.h>
 #include <condition_variable.h>
 #include <facetimehd.h>
+
+
+static inline bool
+fthd_is_user_range(const void* ptr, size_t size)
+{
+	if (ptr == NULL || size == 0)
+		return false;
+	addr_t start = (addr_t)ptr;
+	if (start + size - 1 < start)
+		return false;
+	return IS_USER_ADDRESS(start) && IS_USER_ADDRESS(start + size - 1);
+}
 
 
 #define FTHD_DRIVER_NAME		"facetimehd"

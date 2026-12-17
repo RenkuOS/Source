@@ -229,6 +229,10 @@ fthd_read(void* cookie, off_t pos, void* buffer, size_t* _length)
 
 	if (buffer == NULL || _length == NULL || *_length == 0)
 		return B_BAD_VALUE;
+	if (!fthd_is_user_range(buffer, *_length)) {
+		*_length = 0;
+		return B_BAD_ADDRESS;
+	}
 
 	{
 		MutexLocker locker(dev->lock);
@@ -280,6 +284,8 @@ fthd_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 		{
 			if (buffer == NULL || length < sizeof(facetimehd_info))
 				return B_BAD_VALUE;
+			if (!fthd_is_user_range(buffer, sizeof(facetimehd_info)))
+				return B_BAD_ADDRESS;
 			MutexLocker locker(dev->lock);
 			facetimehd_info info;
 			memset(&info, 0, sizeof(info));
@@ -299,6 +305,8 @@ fthd_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 		{
 			if (buffer == NULL || length < sizeof(facetimehd_format))
 				return B_BAD_VALUE;
+			if (!fthd_is_user_range(buffer, sizeof(facetimehd_format)))
+				return B_BAD_ADDRESS;
 			MutexLocker locker(dev->lock);
 			facetimehd_format fmt;
 			fmt.width = dev->activeWidth;
@@ -314,6 +322,8 @@ fthd_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 		{
 			if (buffer == NULL || length < sizeof(facetimehd_format))
 				return B_BAD_VALUE;
+			if (!fthd_is_user_range(buffer, sizeof(facetimehd_format)))
+				return B_BAD_ADDRESS;
 			facetimehd_format fmt;
 			if (user_memcpy(&fmt, buffer, sizeof(fmt)) != B_OK)
 				return B_BAD_ADDRESS;
@@ -364,8 +374,12 @@ fthd_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 		{
 			if (buffer == NULL || length < sizeof(facetimehd_frame))
 				return B_BAD_VALUE;
+			if (!fthd_is_user_range(buffer, sizeof(facetimehd_frame)))
+				return B_BAD_ADDRESS;
 			facetimehd_frame frame;
 			if (user_memcpy(&frame, buffer, sizeof(frame)) != B_OK)
+				return B_BAD_ADDRESS;
+			if (!fthd_is_user_range(frame.data, frame.buffer_size))
 				return B_BAD_ADDRESS;
 
 			status_t status = fthd_dma_dequeue_frame(dev, &frame, false);
@@ -378,6 +392,8 @@ fthd_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 		{
 			if (buffer == NULL || length < sizeof(facetimehd_control))
 				return B_BAD_VALUE;
+			if (!fthd_is_user_range(buffer, sizeof(facetimehd_control)))
+				return B_BAD_ADDRESS;
 			facetimehd_control ctrl;
 			if (user_memcpy(&ctrl, buffer, sizeof(ctrl)) != B_OK)
 				return B_BAD_ADDRESS;
@@ -412,6 +428,8 @@ fthd_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 		{
 			if (buffer == NULL || length < sizeof(facetimehd_control))
 				return B_BAD_VALUE;
+			if (!fthd_is_user_range(buffer, sizeof(facetimehd_control)))
+				return B_BAD_ADDRESS;
 			facetimehd_control ctrl;
 			if (user_memcpy(&ctrl, buffer, sizeof(ctrl)) != B_OK)
 				return B_BAD_ADDRESS;

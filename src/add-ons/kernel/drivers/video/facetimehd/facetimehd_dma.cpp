@@ -346,6 +346,12 @@ fthd_dma_dequeue_frame(FthdDevice* dev, facetimehd_frame* frame, bool kernelDst)
 	if (kernelDst) {
 		memcpy(frame->data, buf->virtAddr, copySize);
 	} else {
+		if (!fthd_is_user_range(frame->data, copySize)) {
+			buf->state = FTHD_BUF_IDLE;
+			if (dev->streaming)
+				fthd_dma_requeue_buffer(dev, (uint32)idx);
+			return B_BAD_ADDRESS;
+		}
 		status = user_memcpy(frame->data, buf->virtAddr, copySize);
 		if (status != B_OK) {
 			buf->state = FTHD_BUF_IDLE;
