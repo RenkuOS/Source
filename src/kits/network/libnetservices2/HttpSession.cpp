@@ -225,7 +225,8 @@ BHttpSession::Impl::~Impl() noexcept
 	delete_sem(fControlQueueSem);
 	delete_sem(fDataQueueSem);
 	status_t threadResult;
-	wait_for_thread(fControlThread, &threadResult);
+	while (wait_for_thread(fControlThread, &threadResult) == B_INTERRUPTED)
+		;
 		// The control thread waits for the data thread
 }
 
@@ -408,17 +409,24 @@ BHttpSession::Impl::ControlThreadFunc(void* arg)
 
 	// Clean up and make sure we are quitting
 	if (impl->fQuitting.load()) {
-		// First wait for the data thread to complete
+		// First wait for the data thread to complete. The destructor can
+		// interrupt this, as its wait_for_thread() also resumes this thread.
 		status_t threadResult;
-		wait_for_thread(impl->fDataThread, &threadResult);
-		// Cancel all requests
-		for (auto& request: impl->fControlQueue) {
-			try {
-				throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::Canceled);
-			} catch (...) {
+		while (wait_for_thread(impl->fDataThread, &threadResult) == B_INTERRUPTED)
+			;
+		// Cancel all requests, including those that were connected after the
+		// data thread stopped reading its queue
+		try {
+			throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::Canceled);
+		} catch (...) {
+			for (auto& request: impl->fControlQueue)
 				request.SetError(std::current_exception());
-			}
+			for (auto& request: impl->fDataQueue)
+				request.SetError(std::current_exception());
 		}
+		// The requests in the data queue still count as connections in
+		// fConnectionCount, which is destroyed before the queue.
+		impl->fDataQueue.clear();
 	} else {
 		throw BRuntimeError(
 			__PRETTY_FUNCTION__, "Unknown reason that the controlQueueSem is deleted");
