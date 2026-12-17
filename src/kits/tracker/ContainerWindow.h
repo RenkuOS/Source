@@ -46,6 +46,7 @@ All rights reserved.
 
 
 class BGridView;
+class BScrollView;
 class BSplitView;
 class BGroupLayout;
 class BGroupView;
@@ -316,6 +317,8 @@ protected:
 	BGroupView* fCountContainer;
 	BBreadcrumbBar* fBreadcrumbBar;
 	BTabBar* fTabBar;
+	BScrollView* fSidebarScroll;
+	BMenuItem* fNewTabItem;
 	struct TabSession;
 	TabSession* fTabSessions;
 	int32 fTabSessionCount;
@@ -377,6 +380,7 @@ private:
 	void _NewTab();
 	void _CloseTab(int32 index);
 	void _NotifyLocationChanged();
+	void _UpdateFeatureVisibility();
 	void _SyncCurrentTab();
 	void _EnsureTabCapacity(int32 count);
 	void _UpdateSelectionMIMEInfo();

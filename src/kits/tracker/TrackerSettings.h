@@ -112,6 +112,8 @@ public:
 	void SetShowBreadcrumbBar(bool);
 	bool ShowTabs();
 	void SetShowTabs(bool);
+	bool ShowZebraStripes();
+	void SetShowZebraStripes(bool);
 
 	void RecentCounts(int32* applications, int32* documents,
 		int32* folders);

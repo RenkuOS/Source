@@ -23,6 +23,7 @@ static const bool kDefaultShowNavigator = false;
 static const bool kDefaultShowSidebar = true;
 static const bool kDefaultShowBreadcrumbBar = true;
 static const bool kDefaultShowTabs = true;
+static const bool kDefaultShowZebraStripes = true;
 static const bool kDefaultTransparentSelection = true;
 static const bool kDefaultSortFolderNamesFirst = true;
 static const bool kDefaultHideDotFiles = false;

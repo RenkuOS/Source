@@ -921,6 +921,7 @@ BPoseView::DetachedFromWindow()
 		tracker->StopWatching(this, kSortFolderNamesFirstChanged);
 		tracker->StopWatching(this, kHideDotFilesChanged);
 		tracker->StopWatching(this, kTypeAheadFilteringChanged);
+		tracker->StopWatching(this, kShowZebraStripesChanged);
 		tracker->Unlock();
 	}
 
@@ -1020,6 +1021,7 @@ BPoseView::AttachedToWindow()
 		tracker->StartWatching(this, kSortFolderNamesFirstChanged);
 		tracker->StartWatching(this, kHideDotFilesChanged);
 		tracker->StartWatching(this, kTypeAheadFilteringChanged);
+		tracker->StartWatching(this, kShowZebraStripesChanged);
 		tracker->Unlock();
 	}
 
@@ -2806,6 +2808,10 @@ BPoseView::MessageReceived(BMessage* message)
 						Invalidate();
 						break;
 					}
+
+					case kShowZebraStripesChanged:
+						Invalidate();
+						break;
 
 					case kTransparentSelectionChanged:
 					{
@@ -9440,7 +9446,8 @@ BPoseView::DrawViewCommon(const BRect& updateRect)
 
 			poseRect = pose->CalcRect(location, this, false);
 			if (updateRect.Intersects(poseRect)) {
-				if (!IsDesktopView() && (index % 2 != 0)) {
+				if (TrackerSettings().ShowZebraStripes() && !IsDesktopView()
+					&& (index % 2 != 0)) {
 					// paint the zebra stripe under the row; the pose draws
 					// its text with the low color over most of the row,
 					// so the stripe is applied after drawing instead

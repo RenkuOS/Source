@@ -29,7 +29,8 @@ BTabBar::BTabBar()
 	fTabs(NULL),
 	fTabCount(0),
 	fTabCapacity(0),
-	fCurrent(-1)
+	fCurrent(-1),
+	fTabsEnabled(true)
 {
 	SetViewColor(ui_color(B_PANEL_BACKGROUND_COLOR));
 	SetLowColor(ui_color(B_PANEL_BACKGROUND_COLOR));
@@ -141,10 +142,21 @@ BTabBar::_UpdateVisibility()
 {
 	// macOS Finder behavior: the tab bar only appears once more than
 	// one tab is open; with a single tab it stays hidden
-	if (fTabCount > 1 && IsHidden())
+	if (fTabsEnabled && fTabCount > 1 && IsHidden())
 		Show();
-	else if (fTabCount <= 1 && !IsHidden())
+	else if ((!fTabsEnabled || fTabCount <= 1) && !IsHidden())
 		Hide();
+}
+
+
+void
+BTabBar::SetTabsEnabled(bool enabled)
+{
+	if (fTabsEnabled == enabled)
+		return;
+
+	fTabsEnabled = enabled;
+	_UpdateVisibility();
 }
 
 
