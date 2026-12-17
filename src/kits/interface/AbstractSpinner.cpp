@@ -960,14 +960,27 @@ BAbstractSpinner::BAbstractSpinner(BMessage* data)
 {
 	_InitObject();
 
-	if (data->FindInt32("_align") != B_OK)
-		fAlignment = B_ALIGN_LEFT;
+	// The archive may come from another team: take only values that
+	// Archive() can write.
+	int32 align;
+	if (data->FindInt32("_align", &align) == B_OK
+		&& (align == B_ALIGN_LEFT || align == B_ALIGN_RIGHT
+			|| align == B_ALIGN_CENTER)) {
+		fAlignment = (alignment)align;
+	}
 
-	if (data->FindInt32("_button_style") != B_OK)
-		fButtonStyle = SPINNER_BUTTON_PLUS_MINUS;
+	int32 buttonStyle;
+	if (data->FindInt32("_button_style", &buttonStyle) == B_OK
+		&& buttonStyle >= SPINNER_BUTTON_HORIZONTAL_ARROWS
+		&& buttonStyle <= SPINNER_BUTTON_PLUS_MINUS) {
+		fButtonStyle = (spinner_button_style)buttonStyle;
+	}
 
-	if (data->FindInt32("_divider") != B_OK)
-		fDivider = 0.0f;
+	float divider;
+	if (data->FindFloat("_divider", &divider) == B_OK
+		&& divider >= 0.0f && divider <= Bounds().Width()) {
+		SetDivider(divider);
+	}
 }
 
 
