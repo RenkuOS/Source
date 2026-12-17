@@ -177,8 +177,13 @@ posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *_actions,
 	if (actions == NULL)
 		return EINVAL;
 
-	if (fildes < 0 || fildes >= sysconf(_SC_OPEN_MAX))
+	// POSIX: EBADF if either descriptor is negative or not below
+	// OPEN_MAX, so that the error shows here and not in the child.
+	const long openMax = sysconf(_SC_OPEN_MAX);
+	if (fildes < 0 || fildes >= openMax || newfildes < 0
+		|| newfildes >= openMax) {
 		return EBADF;
+	}
 
 	if (actions->count == actions->size
 		&& posix_spawn_file_actions_extend(actions) != 0) {

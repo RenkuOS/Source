@@ -60,6 +60,7 @@ SourceHdrs pthread_mutex_contention_test.cpp
 	: [ FDirName $(HAIKU_TOP) headers private shared ] ;
 SimpleTest pthread_mutex_contention_test : pthread_mutex_contention_test.cpp ;
 SimpleTest posix_spawn_test : posix_spawn_test.cpp ;
+SimpleTest posix_spawn_file_actions_test : posix_spawn_file_actions_test.c ;
 SimpleTest posix_spawn_threads_test : posix_spawn_threads_test.c ;
 SimpleTest posix_spawn_redir_test : posix_spawn_redir_test.c ;
 SimpleTest posix_spawn_redir_err : posix_spawn_redir_err.c ;
