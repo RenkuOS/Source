@@ -16,6 +16,7 @@
 
 #include <locks.h>
 #include <syscalls.h>
+#include <tls.h>
 #include <util/SplayTree.h>
 
 
@@ -46,11 +47,23 @@ static const size_t kMinimumFreeAreaSize = 16 * kPageSize;
 /*! Size of each area holding free chunk nodes. */
 static const size_t kNodeAreaSize = 16 * kPageSize;
 
+/*! Freed ranges of up to kStashMaximum are collected in kStashCount stashes
+ * (by thread), and added to the free chunks together, kStashSize ranges or
+ * kStashPages pages at a time. */
+static const uint32 kStashCount = 8;
+static const int32 kStashSize = 64;
+static const size_t kStashPages = 64;
+static const size_t kStashMaximum = 8 * kPageSize;
+
 
 namespace {
 
 class PagesAllocator {
 	struct FreeChunk;
+	struct FreedRange {
+		addr_t	address;
+		size_t	size;
+	};
 
 public:
 	PagesAllocator()
@@ -60,6 +73,11 @@ public:
 		fSpareNodes = fUnusedNodes = fUnusedNodesEnd = NULL;
 		fLastArea = -1;
 		memset(fCachedAreaInfos, 0, sizeof(fCachedAreaInfos));
+		for (uint32 i = 0; i < kStashCount; i++) {
+			mutex_init(&fStashes[i].lock, "PagesAllocator stash");
+			fStashes[i].count = 0;
+			fStashes[i].size = 0;
+		}
 	}
 
 	~PagesAllocator()
@@ -69,17 +87,23 @@ public:
 	void BeforeFork()
 	{
 		mutex_lock(&fLock);
+		for (uint32 i = 0; i < kStashCount; i++)
+			mutex_lock(&fStashes[i].lock);
 	}
 
 	void AfterFork(bool parent)
 	{
 		if (parent) {
+			for (uint32 i = 0; i < kStashCount; i++)
+				mutex_unlock(&fStashes[i].lock);
 			mutex_unlock(&fLock);
 		} else {
 			if (fLastArea >= 0)
 				fLastArea = area_for((void*)(fLastAreaTop - 1));
 
 			mutex_init(&fLock, "PagesAllocator lock");
+			for (uint32 i = 0; i < kStashCount; i++)
+				mutex_init(&fStashes[i].lock, "PagesAllocator stash");
 		}
 	}
 
@@ -103,14 +127,14 @@ public:
 			return area;
 		}
 
-		if (fFree >= allocate) {
-			// Try to use memory from the cache.
-			FreeChunk* chunk = fChunksBySizeTree.FindClosest(allocate, true, true);
-			if (chunk != NULL) {
-				address = (void*)_Use(chunk, allocate);
-				cleared = false;
-				return B_OK;
-			}
+		// Try to use memory from the cache, including the stashed ranges.
+		FreeChunk* chunk = _FindFree(allocate);
+		if (chunk == NULL && _Unstash())
+			chunk = _FindFree(allocate);
+		if (chunk != NULL) {
+			address = (void*)_Use(chunk, allocate);
+			cleared = false;
+			return B_OK;
 		}
 
 		// Not enough memory in the cache. Allocate some more.
@@ -132,6 +156,8 @@ public:
 
 		if (allocate <= kLargestUsefulChunk) {
 			FreeChunk* chunk = fChunksByAddressTree.FindClosest(address, false, true);
+			if ((chunk == NULL || chunk->NextAddress() <= address) && _Unstash())
+				chunk = fChunksByAddressTree.FindClosest(address, false, true);
 			if (chunk != NULL && chunk->NextAddress() > address) {
 				// The address is in a free chunk.
 				size_t remainingAfter = chunk->size - (address - chunk->address);
@@ -206,7 +232,36 @@ public:
 		return status;
 	}
 
-	status_t FreePages(void* _address, size_t size)
+	status_t FreePages(void* address, size_t size)
+	{
+		if (size > kStashMaximum)
+			return _Free(address, size);
+
+		// Small ranges go to the thread's stash. When it is full, its ranges
+		// are added to the free chunks at once; the last one through
+		// _Free(), which also returns memory to the system if needed.
+		FreedRange ranges[kStashSize];
+		int32 count = _Stash((addr_t)address, size, ranges);
+		if (count == 0)
+			return B_OK;
+
+		// In the order they were freed: neighbours freed in a row then extend
+		// the preceding chunk instead of merging with the following one.
+		int32 inserted = 0;
+		{
+			MutexLocker locker(fLock);
+			while (inserted < count - 1 && _InsertStashed(ranges[inserted]))
+				inserted++;
+		}
+
+		status_t status = B_OK;
+		for (; inserted < count; inserted++)
+			status = _Free((void*)ranges[inserted].address, ranges[inserted].size);
+		return status;
+	}
+
+private:
+	status_t _Free(void* _address, size_t size)
 	{
 		MutexLocker locker(fLock);
 
@@ -334,6 +389,65 @@ private:
 		fChunksBySizeTree.Insert(chunk);
 
 		return chunk;
+	}
+
+	FreeChunk* _FindFree(size_t size)
+	{
+		if (fFree < size)
+			return NULL;
+		return fChunksBySizeTree.FindClosest(size, true, true);
+	}
+
+	/*!	Puts the range into the calling thread's stash. If that was full, its
+		ranges are moved to \a ranges first, and their count is returned.
+	*/
+	int32 _Stash(addr_t address, size_t size, FreedRange* ranges)
+	{
+		const uint32 index = (uint32)(addr_t)tls_get(TLS_MALLOC_SLOT) % kStashCount;
+		PageStash& stash = fStashes[index];
+		MutexLocker locker(stash.lock);
+
+		int32 count = 0;
+		if (stash.count == kStashSize || stash.size + size > kStashPages * kPageSize) {
+			count = stash.count;
+			memcpy(ranges, stash.ranges, count * sizeof(FreedRange));
+			stash.count = 0;
+			stash.size = 0;
+		}
+		stash.ranges[stash.count].address = address;
+		stash.ranges[stash.count++].size = size;
+		stash.size += size;
+		return count;
+	}
+
+	bool _InsertStashed(const FreedRange& range)
+	{
+		if (_Insert(range.address, range.size) == NULL)
+			return false;
+		fUsed -= range.size;
+		return true;
+	}
+
+	/*!	Adds all stashed ranges to the free chunks. Returns whether there were
+		any. fLock must be held.
+	*/
+	bool _Unstash()
+	{
+		bool unstashed = false;
+		for (uint32 i = 0; i < kStashCount; i++) {
+			PageStash& stash = fStashes[i];
+			MutexLocker locker(stash.lock);
+			int32 inserted = 0;
+			while (inserted < stash.count && _InsertStashed(stash.ranges[inserted]))
+				stash.size -= stash.ranges[inserted++].size;
+			if (inserted == 0)
+				continue;
+			stash.count -= inserted;
+			memmove(stash.ranges, stash.ranges + inserted,
+				stash.count * sizeof(FreedRange));
+			unstashed = true;
+		}
+		return unstashed;
 	}
 
 	/*!	Free chunk nodes live in areas of their own, not in the free pages
@@ -658,6 +772,15 @@ private:
 		addr_t base;
 		addr_t top;
 	} fCachedAreaInfos[8];
+
+	// Locking order: fLock, then a stash's lock.
+	struct PageStash {
+		mutex		lock;
+		int32		count;
+		size_t		size;
+		FreedRange	ranges[kStashSize];
+	} __attribute__((aligned(128))) fStashes[kStashCount];
+		// One stash per cache line (see the heap mutexes in wrapper.c).
 };
 
 } // namespace
