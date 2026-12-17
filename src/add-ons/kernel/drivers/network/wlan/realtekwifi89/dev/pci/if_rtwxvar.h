@@ -115,6 +115,7 @@ struct rtwx_tx_ring {
 	uint32_t			dropped;	// MAC ID drop and others
 	uint32_t			watch_released;	// released at the last health check
 	uint32_t			watch_ticks;	// checks with frames held, no release
+	uint32_t			full;		// frames refused: no slot or no BD
 };
 
 struct rtwx_dma_mem {
@@ -155,7 +156,9 @@ struct rtwx_rx_pending {
 
 #define RTWX_TRACK_PERIOD_MS		2000	// RTW89_TRACK_WORK_PERIOD, core.h
 #define RTWX_TX_STUCK_TICKS			3		// health checks without a release
-#define RTWX_STATS_TICKS			150		// counters logged every 5 minutes
+#define RTWX_STATS_TICKS			15		// counters logged every 30 s in RUN
+#define RTWX_STALL_TICKS			5		// RX flow window of the stall check
+#define RTWX_STALL_MIN_FRAMES		500		// frames per window worth watching
 #define RTWX_RESTART_MIN_INTERVAL	30000000	// us between two restarts
 
 /*!	Counters since attach; the stop line and the scan summaries log them. */
@@ -180,6 +183,14 @@ struct rtwx_stats {
 	uint32_t			watchdog;
 	uint32_t			tx_dropped;		// frames that could not be queued
 	uint32_t			tx_bad_reports;	// release reports for no frame
+	uint32_t			tx_oactive;		// times the send queue was stopped
+	uint32_t			rx_tid[8];		// QoS data frames to us, per TID
+	uint32_t			rx_nonqos;		// non-QoS data frames to us
+	uint32_t			rx_hwdec;		// frames the hardware decrypted
+	uint32_t			rx_bar;			// BlockAckReq frames
+	uint32_t			rx_not_to_us;	// unicast data for another address
+	uint32_t			rx_nombuf;		// frames without an mbuf (in dropped)
+	uint32_t			rxq_poll_cap;	// interrupts that left RXQ buffers
 };
 
 
@@ -293,6 +304,12 @@ struct rtwx_softc {
 	struct task			sc_track_task;
 	uint32_t			sc_track_ticks;
 	bigtime_t			sc_last_beacon;	// from the BSS, while associated
+	// RX stall check: samples of the TID 0 and beacon counters, one per
+	// health check, the last two windows
+	uint32_t			sc_stall_tid0[2 * RTWX_STALL_TICKS + 1];
+	uint32_t			sc_stall_beacons[2 * RTWX_STALL_TICKS + 1];
+	uint32_t			sc_stall_samples;
+	bool				sc_stall_reported;
 	struct task			sc_restart_task;
 	const char*			sc_restart_reason;
 	bigtime_t			sc_last_restart;
@@ -458,6 +475,7 @@ void		rtwx_pci_power_wake(struct rtwx_softc* sc, bool up);
 status_t	rtwx_pci_mac_post_init(struct rtwx_softc* sc);
 status_t	rtwx_pci_deinit(struct rtwx_softc* sc);
 uint32_t	rtwx_pci_tx_hw_index(struct rtwx_softc* sc, int ring);
+void		rtwx_pci_log_rings(struct rtwx_softc* sc, const char* prefix);
 bool		rtwx_pci_tx_bd_available(struct rtwx_softc* sc, int ring);
 void		rtwx_pci_tx_submit(struct rtwx_softc* sc, int ring, uint32_t index,
 				uint32_t wdAddress, uint32_t wdLength, uint32_t wp);
@@ -504,6 +522,7 @@ int			rtwx_tx_frame(struct rtwx_softc* sc, struct mbuf* m, bool eapol,
 				const struct rtwx_tx_sec* sec);
 void		rtwx_tx_stop(struct rtwx_softc* sc);
 int			rtwx_tx_check_stuck(struct rtwx_softc* sc);
+void		rtwx_tx_log_rings(struct rtwx_softc* sc, const char* prefix);
 
 /* if_rtwx.c */
 int			rtwx_intr_check(device_t dev);

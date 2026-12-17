@@ -944,14 +944,54 @@ rtwx_pci_interrupt(struct rtwx_softc* sc)
 
 	rtwx_write32(sc, R_AX_PCIE_HISR00,
 		B_AX_RXP1DMA_INT | B_AX_RXDMA_INT | B_AX_RDU_INT);
-	for (int round = 0; round < RTWX_RX_POLL_ROUNDS; round++) {
+	int round;
+	for (round = 0; round < RTWX_RX_POLL_ROUNDS; round++) {
 		if (rtwx_pci_poll_rx_ring(sc, RTWX_RXCH_RXQ, RTWX_RX_POLL_BUDGET)
 				< RTWX_RX_POLL_BUDGET)
 			break;
 	}
+	if (round == RTWX_RX_POLL_ROUNDS)
+		sc->sc_stats.rxq_poll_cap++;
 
 	if (sc->sc_running && !sc->sc_gone)
 		rtwx_pci_enable_intr(sc);
+}
+
+
+/*!	Logs the host and hardware indexes of the RX rings and the TX rings
+	next to the driver's, for the stall snapshot.
+*/
+void
+rtwx_pci_log_rings(struct rtwx_softc* sc, const char* prefix)
+{
+	char line[256];
+	int length = 0;
+	for (int ring = 0; ring < RTWX_RXCH_NUM; ring++) {
+		uint32_t index = rtwx_read32(sc, kRxChannels[ring].index);
+		length += snprintf(line + length, sizeof(line) - length,
+			"%s%s host %u hw %u driver %" B_PRIu32, ring == 0 ? "" : ", ",
+			kRxChannels[ring].name, (unsigned)FIELD_GET(TXBD_HOST_IDX_MASK,
+				index), (unsigned)FIELD_GET(TXBD_HW_IDX_MASK, index),
+			sc->sc_rx_rp[ring]);
+		if (length >= (int)sizeof(line))
+			break;
+	}
+	RTWX_NOTE("%srx rings: %s", prefix, line);
+
+	length = 0;
+	for (int ring = 0; ring < RTWX_TX_RING_NUM; ring++) {
+		uint32_t index = rtwx_read32(sc, kTxChannels[ring].index);
+		length += snprintf(line + length, sizeof(line) - length,
+			"%s%d host %u hw %u driver %" B_PRIu32 "/%" B_PRIu32,
+			ring == 0 ? "" : ", ", ring,
+			(unsigned)FIELD_GET(TXBD_HOST_IDX_MASK, index),
+			(unsigned)FIELD_GET(TXBD_HW_IDX_MASK, index), sc->sc_txq[ring].wp,
+			sc->sc_txq[ring].rp);
+		if (length >= (int)sizeof(line))
+			break;
+	}
+	RTWX_NOTE("%stx rings (BE, BK, VI, VO, MGMT; driver wp/rp): %s", prefix,
+		line);
 }
 
 

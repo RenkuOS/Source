@@ -492,6 +492,7 @@ rtwx_rx_wifi(struct rtwx_softc* sc, const struct rtwx_rx_desc_info* desc,
 	}
 	struct mbuf* m = MCLGETL(NULL, M_DONTWAIT, frameLength);
 	if (m == NULL) {
+		sc->sc_stats.rx_nombuf++;
 		sc->sc_stats.dropped++;
 		return;
 	}

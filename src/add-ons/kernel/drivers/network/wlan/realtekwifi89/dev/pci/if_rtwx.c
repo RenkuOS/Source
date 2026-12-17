@@ -1312,6 +1312,38 @@ rtwx_rx_deliver(struct rtwx_softc* sc, struct mbuf* m, int rssi,
 				sc->sc_scan_beacons[channel]++;
 		}
 	}
+	uint8_t type = wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK;
+	if (type == IEEE80211_FC0_TYPE_CTL
+		&& (wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK)
+			== IEEE80211_FC0_SUBTYPE_BAR) {
+		sc->sc_stats.rx_bar++;
+		if (m->m_len >= (int)sizeof(struct ieee80211_frame_min) + 4) {
+			const uint8_t* bar = (const uint8_t*)wh
+				+ sizeof(struct ieee80211_frame_min);
+			RTWX_DPRINTF(2, "ba: BlockAckReq TID %u, SSN %u",
+				le16dec(bar) >> 12, le16dec(bar + 2) >> 4);
+		}
+	} else if (type == IEEE80211_FC0_TYPE_DATA && sc->sc_associated) {
+		if (IEEE80211_IS_MULTICAST(wh->i_addr1)) {
+			// group traffic, not counted per TID
+		} else if (!IEEE80211_ADDR_EQ(wh->i_addr1, ic->ic_myaddr)) {
+			// mac80211 drops these (ieee80211_accept_frame()); net80211
+			// relies on the hardware's address filter, and such a frame
+			// would move the reorder window of our own traffic
+			sc->sc_stats.rx_not_to_us++;
+			m_freem(m);
+			return;
+		} else if (ieee80211_has_qos(wh)) {
+			// TIDs 8-15 (TSPEC) are not used without admission control
+			uint8_t tid = ieee80211_get_qos(wh) & IEEE80211_QOS_TID;
+			if (tid < nitems(sc->sc_stats.rx_tid))
+				sc->sc_stats.rx_tid[tid]++;
+		} else
+			sc->sc_stats.rx_nonqos++;
+	}
+	if (hwDecrypted)
+		sc->sc_stats.rx_hwdec++;
+
 	sc->sc_stats.frames++;
 	RTWX_DPRINTF(3, "rx: frame fc 0x%02x%02x len %d on channel %u, %d dBm",
 		wh->i_fc[0], wh->i_fc[1], m->m_pkthdr.len, channel, rssi);
@@ -1392,8 +1424,10 @@ static void rtwx_stop(struct ifnet* ifp);
 static int rtwx_init(struct ifnet* ifp);
 
 
-/*!	Logs the counters since attach (at the stop, and every 5 minutes at
-	debug level 1).
+/*!	Logs the counters since attach (at the stop, and every 30 s in RUN at
+	debug level 1): the chip's, the RX data per TID, net80211's reorder
+	and replay counters, the TX rings, the send queue and, while
+	associated, the RX Block Ack agreements.
 */
 static void
 rtwx_log_stats(struct rtwx_softc* sc, const char* prefix, bool always)
@@ -1413,6 +1447,104 @@ rtwx_log_stats(struct rtwx_softc* sc, const char* prefix, bool always)
 		stats->ppdu_matched, stats->no_signal, stats->crc_errors,
 		stats->icv_errors, stats->dropped, stats->split, stats->c2h,
 		stats->c2h_unhandled, stats->rdu, stats->halt_c2h, stats->tx_dropped);
+
+	RTWX_NOTE("%srx: data to us per TID %" B_PRIu32 " %" B_PRIu32 " %" B_PRIu32
+		" %" B_PRIu32 " %" B_PRIu32 " %" B_PRIu32 " %" B_PRIu32 " %" B_PRIu32
+		", non-QoS %" B_PRIu32 ", hw-decrypted %" B_PRIu32 ", BAR %" B_PRIu32
+		", not to us %" B_PRIu32 ", no mbuf %" B_PRIu32 ", RXQ poll cap %"
+		B_PRIu32, prefix, stats->rx_tid[0], stats->rx_tid[1], stats->rx_tid[2],
+		stats->rx_tid[3], stats->rx_tid[4], stats->rx_tid[5], stats->rx_tid[6],
+		stats->rx_tid[7], stats->rx_nonqos, stats->rx_hwdec, stats->rx_bar,
+		stats->rx_not_to_us, stats->rx_nombuf, stats->rxq_poll_cap);
+
+	struct ieee80211com* ic = &sc->sc_ic;
+	const struct ieee80211_stats* is = &ic->ic_stats;
+	RTWX_NOTE("%snet80211: dup %u, BA below window %u above %u slide %u "
+		"jump %u no buffer %u lost %u gap timeouts %u, CCMP replays %u "
+		"errors %u, decrypt failed %u, input errors %" B_PRIu64, prefix,
+		is->is_rx_dup, is->is_ht_rx_frame_below_ba_winstart,
+		is->is_ht_rx_frame_above_ba_winend, is->is_ht_rx_ba_window_slide,
+		is->is_ht_rx_ba_window_jump, is->is_ht_rx_ba_no_buf,
+		is->is_ht_rx_ba_frame_lost, is->is_ht_rx_ba_window_gap_timeout,
+		is->is_ccmp_replays, is->is_ccmp_dec_errs, is->is_rx_wepfail,
+		(uint64)if_get_counter_default(&ic->ic_if, IFCOUNTER_IERRORS));
+
+	rtwx_tx_log_rings(sc, prefix);
+	struct ifnet* ifp = &ic->ic_if;
+	RTWX_NOTE("%ssend queue: %d frames%s, stopped %" B_PRIu32 " times, %"
+		B_PRIu64 " refused (ENOBUFS)", prefix, ifp->if_snd.ifq_len,
+		ifq_is_oactive(&ifp->if_snd) ? " (stopped)" : "", stats->tx_oactive,
+		(uint64)if_get_counter_default(ifp, IFCOUNTER_OQDROPS));
+
+	if (!sc->sc_associated || ic->ic_bss == NULL)
+		return;
+	char line[256];
+	int length = 0;
+	for (int tid = 0; tid < IEEE80211_NUM_TID; tid++) {
+		const struct ieee80211_rx_ba* ba = &ic->ic_bss->ni_rx_ba[tid];
+		if (ba->ba_state == IEEE80211_BA_INIT)
+			continue;
+		length += snprintf(line + length, sizeof(line) - length,
+			"%sTID %d %s start %u size %u buffered %d", length == 0 ? "" : "; ",
+			tid, ba->ba_state == IEEE80211_BA_AGREED ? "agreed" : "requested",
+			ba->ba_winstart, ba->ba_winsize, ba->ba_gapwait);
+		if (length >= (int)sizeof(line))
+			break;
+	}
+	RTWX_NOTE("%sba: %s", prefix, length != 0 ? line : "no RX agreement");
+}
+
+
+/*!	A one-shot picture of the data path for a stalled RX flow: ring
+	indexes, the frames waiting for a PPDU status, and every counter.
+*/
+static void
+rtwx_log_snapshot(struct rtwx_softc* sc)
+{
+	rtwx_pci_log_rings(sc, "snapshot: ");
+	RTWX_NOTE("snapshot: RX pending %" B_PRIu32 "%s", sc->sc_pending_count,
+		sc->sc_rx_joining ? ", a frame being joined" : "");
+	rtwx_log_stats(sc, "snapshot: ", true);
+}
+
+
+/*!	The RX stall check, once per health check in RUN: when the data frames
+	to us on TID 0 (a bulk download) fall from at least
+	RTWX_STALL_MIN_FRAMES in one window of RTWX_STALL_TICKS checks to under
+	a twentieth of that in the next, while the BSS's beacons still arrive,
+	a snapshot is logged, once until the flow is back.
+*/
+static void
+rtwx_check_rx_stall(struct rtwx_softc* sc)
+{
+	const uint32_t samples = 2 * RTWX_STALL_TICKS + 1;
+	uint32_t now = sc->sc_stall_samples % samples;
+	sc->sc_stall_tid0[now] = sc->sc_stats.rx_tid[0];
+	sc->sc_stall_beacons[now] = sc->sc_stats.beacons;
+	if (++sc->sc_stall_samples < samples)
+		return;
+
+	// with 2 * RTWX_STALL_TICKS + 1 samples, now + 1 is the oldest
+	uint32_t middle = (now + samples - RTWX_STALL_TICKS) % samples;
+	uint32_t oldest = (now + 1) % samples;
+	uint32_t recent = sc->sc_stall_tid0[now] - sc->sc_stall_tid0[middle];
+	uint32_t before = sc->sc_stall_tid0[middle] - sc->sc_stall_tid0[oldest];
+	uint32_t beacons = sc->sc_stall_beacons[now]
+		- sc->sc_stall_beacons[middle];
+
+	if (recent >= RTWX_STALL_MIN_FRAMES) {
+		sc->sc_stall_reported = false;
+		return;
+	}
+	if (sc->sc_stall_reported || before < RTWX_STALL_MIN_FRAMES
+		|| recent * 20 >= before || beacons == 0)
+		return;
+
+	sc->sc_stall_reported = true;
+	RTWX_NOTE("stall: TID 0 frames to us fell from %" B_PRIu32 " to %"
+		B_PRIu32 " in %u s while %" B_PRIu32 " beacons arrived", before,
+		recent, RTWX_STALL_TICKS * RTWX_TRACK_PERIOD_MS / 1000, beacons);
+	rtwx_log_snapshot(sc);
 }
 
 
@@ -1467,8 +1599,8 @@ rtwx_restart_task(void* arg)
 	2 s): the thermal meter (rtw8852b_rfk_track() only tracks DPK, which
 	is not ported), the TX rings, the BSS's beacons (as iwx_rx_bmiss():
 	after ic_bmissthres missed beacons, a directed probe request, and
-	net80211 scans again if it goes unanswered), and the counters every
-	5 minutes.
+	net80211 scans again if it goes unanswered), the RX stall check, and
+	the counters every 30 s in RUN.
 */
 static void
 rtwx_track_task(void* arg)
@@ -1502,8 +1634,14 @@ rtwx_track_task(void* arg)
 		}
 	}
 
-	if (sc->sc_track_ticks % RTWX_STATS_TICKS == 0)
-		rtwx_log_stats(sc, "stats: ", false);
+	if (sc->sc_associated && ic->ic_state == IEEE80211_S_RUN) {
+		rtwx_check_rx_stall(sc);
+		if (sc->sc_track_ticks % RTWX_STATS_TICKS == 0)
+			rtwx_log_stats(sc, "stats: ", false);
+	} else {
+		sc->sc_stall_samples = 0;
+		sc->sc_stall_reported = false;
+	}
 }
 
 
@@ -1634,6 +1772,7 @@ rtwx_start(struct ifnet* ifp)
 				|| (ic->ic_xflags & IEEE80211_F_TX_MGMT_ONLY) != 0)
 				break;
 			if (!rtwx_tx_data_available(sc)) {
+				sc->sc_stats.tx_oactive++;
 				ifq_set_oactive(&ifp->if_snd);
 				break;
 			}

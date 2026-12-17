@@ -498,6 +498,8 @@ rtwx_tx_frame(struct rtwx_softc* sc, struct mbuf* m, bool eapol,
 	int r = rtwx_tx_ring_of_ch(desc.ch_dma);
 	if (r < 0 || !rtwx_tx_ring_available(sc, r)
 		|| !rtwx_pci_tx_bd_available(sc, r)) {
+		if (r >= 0)
+			sc->sc_txq[r].full++;
 		m_freem(m);
 		return ENOBUFS;
 	}
@@ -598,4 +600,29 @@ rtwx_tx_check_stuck(struct rtwx_softc* sc)
 		}
 	}
 	return -1;
+}
+
+
+/*!	Logs the counters of the rings that were used, in one line. */
+void
+rtwx_tx_log_rings(struct rtwx_softc* sc, const char* prefix)
+{
+	char line[384];
+	int length = 0;
+	line[0] = '\0';
+	for (int r = 0; r < RTWX_TX_RING_NUM; r++) {
+		const struct rtwx_tx_ring* ring = &sc->sc_txq[r];
+		if (ring->queued == 0 && ring->full == 0)
+			continue;
+		length += snprintf(line + length, sizeof(line) - length,
+			"%s%s %" B_PRIu32 "/%" B_PRIu32 " in flight %" B_PRIu32 " full %"
+			B_PRIu32 " retry %" B_PRIu32 " life %" B_PRIu32 " drop %" B_PRIu32,
+			length == 0 ? "" : "; ", kTxRingNames[r], ring->queued,
+			ring->released, (uint32_t)(RTWX_TX_SLOTS - ring->free_count),
+			ring->full, ring->retry_limit, ring->lifetime, ring->dropped);
+		if (length >= (int)sizeof(line))
+			break;
+	}
+	RTWX_NOTE("%stx (queued/released): %s", prefix,
+		line[0] != '\0' ? line : "nothing sent");
 }
