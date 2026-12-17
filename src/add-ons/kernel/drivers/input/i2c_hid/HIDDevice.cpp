@@ -338,12 +338,20 @@ HIDDevice::MaybeScheduleTransfer(HIDReport *report)
 		// returns no report or its last one again, and the handler waits
 		// again at once: a touchpad would keep the bus and a CPU busy with
 		// reads. Read at most every kBlindReadInterval, as i2c_elan does.
-		bigtime_t next = fTransferLastschedule + kBlindReadInterval;
-		if (system_time() < next) {
-			status_t status = snooze_etc(next, B_SYSTEM_TIMEBASE,
-				B_ABSOLUTE_TIMEOUT | B_CAN_INTERRUPT);
+		// The pause is never longer than kBlindReadInterval, whatever
+		// fTransferLastschedule holds.
+		bigtime_t wait = fTransferLastschedule + kBlindReadInterval
+			- system_time();
+		if (wait > kBlindReadInterval)
+			wait = kBlindReadInterval;
+		if (wait > 0) {
+			status_t status = snooze_etc(wait, B_SYSTEM_TIMEBASE,
+				B_RELATIVE_TIMEOUT | B_CAN_INTERRUPT);
 			if (status == B_INTERRUPTED || fRemoved) {
+				// Other handlers may wait for the transfer this call took
+				// on: wake them, so that they schedule one themselves.
 				atomic_set(&fTransferScheduled, 0);
+				fParser.SetReport(B_BUSY, NULL, 0);
 				return status == B_INTERRUPTED ? status : ENODEV;
 			}
 		}
