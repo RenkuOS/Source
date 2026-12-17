@@ -554,6 +554,18 @@ hda_widget_get_amplifier_capabilities(hda_audio_group* audioGroup,
 			widget->capabilities.input_amplifier
 				= audioGroup->widget.capabilities.input_amplifier;
 		}
+
+		// CS4208 reports a 0 dB offset of 0 on input pins 0x18/0x1b/0x1c
+		// while 0 dB is actually at step 2 (steps 0/1 are -20/-10 dB).
+		if (audioGroup->codec->vendor_id == CIRRUSLOGIC_VENDORID
+			&& audioGroup->codec->product_id == 0x4208
+			&& (widget->node_id == 0x18 || widget->node_id == 0x1b
+				|| widget->node_id == 0x1c)
+			&& AMP_CAP_NUM_STEPS(widget->capabilities.input_amplifier) >= 2) {
+			widget->capabilities.input_amplifier
+				= (widget->capabilities.input_amplifier & ~AMP_CAP_OFFSET_MASK)
+					| 2;
+		}
 	}
 
 	return B_OK;
@@ -1130,10 +1142,29 @@ hda_widget_is_redundant_adc(hda_audio_group* audioGroup,
 	const hda_widget& widget)
 {
 	const hda_codec* codec = audioGroup->codec;
-	return widget.type == WT_AUDIO_INPUT && widget.node_id == 8
-		&& codec->vendor_id == 0x10ec && codec->product_id == 0x0298
+	if (widget.type != WT_AUDIO_INPUT)
+		return false;
+
+	if (widget.node_id == 8 && codec->vendor_id == REALTEK_VENDORID
+		&& codec->product_id == 0x0298
 		&& (codec->subsystem_id == 0x17aa5062
-			|| codec->subsystem_id == 0x17aa224b);
+			|| codec->subsystem_id == 0x17aa224b)) {
+		return true;
+	}
+
+	// On Apple Macs with CS4208 that have a fixed internal microphone on
+	// pin 0x1c (ADC 9), ADC 7 serves the external mic jack; keeping both
+	// assigns both ADCs to channel 0 of the same capture stream, which
+	// records silence. Desktop Macs without pin 0x1c keep ADC 7.
+	if (widget.node_id == 7 && codec->vendor_id == CIRRUSLOGIC_VENDORID
+		&& codec->product_id == 0x4208
+		&& (codec->subsystem_id >> 16) == 0x106b
+		&& hda_widget_is_fixed_mic(
+			hda_audio_group_get_widget(audioGroup, 0x1c))) {
+		return true;
+	}
+
+	return false;
 }
 
 
@@ -1518,14 +1549,25 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 				}
 				TRACE("UNMUTE/SET INPUT GAIN widget %" B_PRIu32 " "
 					"(gain %" B_PRIu32 ")\n", widget.node_id, gain);
-				for (uint32 i = 0; i < widget.num_inputs; i++) {
+				// On CS4208, input pin complexes have no upstream connection
+				// list entries and keep their input amplifier at index 0.
+				// Scope this to CS4208 so other codecs retain their default
+				// pin amplifier gain.
+				bool isCS4208InputPin = widget.num_inputs == 0
+					&& widget.type == WT_PIN_COMPLEX
+					&& audioGroup->codec->vendor_id == CIRRUSLOGIC_VENDORID
+					&& audioGroup->codec->product_id == 0x4208;
+				uint32 inputCount = isCS4208InputPin ? 1 : widget.num_inputs;
+				for (uint32 i = 0; i < inputCount; i++) {
+					bool unmute = isCS4208InputPin
+						|| widget.active_input == (int32)i;
 					corb_t verb = MAKE_VERB(audioGroup->codec->addr,
 						widget.node_id,
 						VID_SET_AMPLIFIER_GAIN_MUTE,
 						AMP_SET_INPUT | AMP_SET_LEFT_CHANNEL
 							| AMP_SET_RIGHT_CHANNEL
 							| AMP_SET_INPUT_INDEX(i)
-							| ((widget.active_input == (int32)i) ? 0 : AMP_MUTE)
+							| (unmute ? 0 : AMP_MUTE)
 							| gain);
 					hda_send_verbs(audioGroup->codec, &verb, NULL, 1);
 				}
