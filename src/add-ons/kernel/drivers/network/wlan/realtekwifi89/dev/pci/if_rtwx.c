@@ -1,6 +1,13 @@
 /*
  * Copyright 2026, Dru Satori, dru@druware.com.
- * SPDX-License-Identifier: MIT
+ * Copyright(c) 2019-2020  Realtek Corporation
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * This file is BSD-3-Clause rather than MIT because of Realtek's
+ * licensing: much of it follows the probe, start, stop and scan sequences
+ * of the rtw89 driver of Linux v7.3.9 (commit d88db0afbbce),
+ * drivers/net/wireless/realtek/rtw89, whose files are licensed GPL-2.0 OR
+ * BSD-3-Clause and are used here under BSD-3-Clause.
  */
 
 /*!	realtekwifi89: the Realtek RTL8852BE (PCI 10ec:b852, chip RTL8852B).
