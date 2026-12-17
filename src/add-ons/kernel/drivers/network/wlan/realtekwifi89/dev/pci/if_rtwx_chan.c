@@ -10,8 +10,8 @@
  * drivers/net/wireless/realtek/rtw89: core.c, phy.c, rtw8852b.c,
  * rtw8852b_common.c and rtw8852b_rfk.c. Those files are licensed GPL-2.0
  * OR BSD-3-Clause; they are used here under BSD-3-Clause. The comments
- * give the file and line each function comes from. Only 20 MHz channels
- * are supported so far: the 40 and 80 MHz branches are not ported.
+ * give the file and line each function comes from. 20, 40 and 80 MHz
+ * channels are supported; 5, 10 and 160 MHz are not (the 8852B has no 160).
  */
 
 
@@ -52,14 +52,53 @@ rtwx_clamp(int32_t value, int32_t low, int32_t high)
 //	#pragma mark - MAC (rtw8852b_common.c:451-500)
 
 
-/*!	__rtw8852bx_set_channel_mac() for 20 MHz: the RF mode and TX
-	subcarrier for 20 MHz, and the band mode of the rate check.
+/*!	rtw89_phy_get_txsc() (phy.c:805-860) for 20, 40 and 80 MHz: the TX
+	subcarrier index of a \a dbw wide part of the channel holding the
+	primary channel.
+*/
+static uint8_t
+rtwx_get_txsc(const struct rtwx_chan* chan, uint8_t dbw)
+{
+	uint8_t primary = chan->primary_channel;
+	uint8_t central = chan->channel;
+
+	if (chan->band_width == dbw || chan->band_width == RTW89_CHANNEL_WIDTH_20)
+		return 0;
+	if (chan->band_width == RTW89_CHANNEL_WIDTH_40)
+		return primary > central ? 1 : 2;
+	// 80 MHz
+	if (dbw == RTW89_CHANNEL_WIDTH_20) {
+		return primary > central ? (primary - central) >> 1
+			: ((central - primary) >> 1) + 1;
+	}
+	return primary > central ? 9 : 10;
+}
+
+
+/*!	__rtw8852bx_set_channel_mac() (rtw8852b_common.c:451-500): the RF
+	mode and TX subcarrier of the bandwidth, and the band mode of the rate
+	check.
 */
 static void
 rtwx_set_channel_mac(struct rtwx_softc* sc, const struct rtwx_chan* chan)
 {
-	rtwx_write8_clr(sc, R_AX_WMAC_RFMOD, B_AX_WMAC_RFMOD_MASK);
-	rtwx_write32(sc, R_AX_TX_SUB_CARRIER_VALUE, 0);
+	switch (chan->band_width) {
+		case RTW89_CHANNEL_WIDTH_80:
+			rtwx_write8_mask(sc, R_AX_WMAC_RFMOD, B_AX_WMAC_RFMOD_MASK, BIT(1));
+			rtwx_write32(sc, R_AX_TX_SUB_CARRIER_VALUE,
+				rtwx_get_txsc(chan, RTW89_CHANNEL_WIDTH_20)
+				| rtwx_get_txsc(chan, RTW89_CHANNEL_WIDTH_40) << 4);
+			break;
+		case RTW89_CHANNEL_WIDTH_40:
+			rtwx_write8_mask(sc, R_AX_WMAC_RFMOD, B_AX_WMAC_RFMOD_MASK, BIT(0));
+			rtwx_write32(sc, R_AX_TX_SUB_CARRIER_VALUE,
+				rtwx_get_txsc(chan, RTW89_CHANNEL_WIDTH_20));
+			break;
+		default:
+			rtwx_write8_clr(sc, R_AX_WMAC_RFMOD, B_AX_WMAC_RFMOD_MASK);
+			rtwx_write32(sc, R_AX_TX_SUB_CARRIER_VALUE, 0);
+			break;
+	}
 
 	if (chan->channel > 14) {
 		rtwx_write8_clr(sc, R_AX_TXRATE_CHK, B_AX_BAND_MODE);
@@ -361,12 +400,14 @@ rtwx_ctrl_ch(struct rtwx_softc* sc, const struct rtwx_chan* chan)
 }
 
 
-/*!	rtw8852bx_ctrl_bw() for 20 MHz, with rtw8852b_bw_setting() for both
-	paths (ADC and wide band ADC selection), then the RF mode of a path
-	not used for RX.
+/*!	rtw8852bx_ctrl_bw() (rtw8852b_common.c:900-1009) for 20, 40 and
+	80 MHz, with rtw8852b_bw_setting() for both paths (the ADC and wide
+	band ADC selection are the same for the three), then the RF mode of a
+	path not used for RX. \a primary is the primary channel index; on
+	40 MHz it also picks the CCK primary channel.
 */
 static void
-rtwx_ctrl_bw_20(struct rtwx_softc* sc)
+rtwx_ctrl_bw(struct rtwx_softc* sc, uint8_t primary, uint8_t bw)
 {
 	static const uint32_t adc_sel[2] = { 0xC0EC, 0xC1EC };
 	static const uint32_t wbadc_sel[2] = { 0xC0E4, 0xC1E4 };
@@ -374,13 +415,20 @@ rtwx_ctrl_bw_20(struct rtwx_softc* sc)
 	uint32_t rx_path_0 = rtwx_phy_read32_mask(sc, R_CHBW_MOD_V1,
 		B_ANT_RX_SEG0);
 
-	rtwx_phy_write32_mask(sc, R_FC0_BW_V1, B_FC0_BW_SET, 0x0);
+	rtwx_phy_write32_mask(sc, R_FC0_BW_V1, B_FC0_BW_SET,
+		bw == RTW89_CHANNEL_WIDTH_80 ? 0x2 : bw == RTW89_CHANNEL_WIDTH_40
+			? 0x1 : 0x0);
 	rtwx_phy_write32_mask(sc, R_CHBW_MOD_V1, B_CHBW_MOD_SBW, 0x0);
-	rtwx_phy_write32_mask(sc, R_CHBW_MOD_V1, B_CHBW_MOD_PRICH, 0x0);
+	rtwx_phy_write32_mask(sc, R_CHBW_MOD_V1, B_CHBW_MOD_PRICH,
+		bw == RTW89_CHANNEL_WIDTH_20 ? 0x0 : primary);
 	rtwx_phy_write32_mask(sc, R_P0_RFMODE_ORI_RX, B_P0_RFMODE_ORI_RX_ALL,
 		0x333);
 	rtwx_phy_write32_mask(sc, R_P1_RFMODE_ORI_RX, B_P1_RFMODE_ORI_RX_ALL,
 		0x333);
+	if (bw == RTW89_CHANNEL_WIDTH_40) {
+		rtwx_phy_write32_mask(sc, R_RXSC, B_RXSC_EN,
+			primary == RTW89_SC_20_UPPER ? 1 : 0);
+	}
 
 	for (int path = 0; path < 2; path++) {
 		rtwx_phy_write32_mask(sc, adc_sel[path], 0x6000, 0x0);
@@ -406,14 +454,48 @@ rtwx_ctrl_cck_en(struct rtwx_softc* sc, bool enable)
 }
 
 
-/* rtw8852bx_5m_mask() for 20 MHz: the 5 MHz detection is off */
+/*!	rtw8852bx_5m_mask() (rtw8852b_common.c:1022-1074): on 40 MHz, and on
+	80 MHz with the primary channel at an edge, the 5 MHz next to the
+	primary channel's outer edge is masked; off otherwise.
+*/
 static void
-rtwx_5m_mask_20(struct rtwx_softc* sc)
+rtwx_5m_mask(struct rtwx_softc* sc, const struct rtwx_chan* chan)
 {
-	rtwx_phy_write32_mask(sc, R_PATH0_5MDET_V1, B_PATH0_5MDET_EN, 0x0);
-	rtwx_phy_write32_mask(sc, R_PATH1_5MDET_V1, B_PATH1_5MDET_EN, 0x0);
+	uint8_t primary = chan->pri_ch_idx;
+	bool enable = false;
+	bool low = false;
+
+	if (chan->band_width == RTW89_CHANNEL_WIDTH_40) {
+		enable = true;
+		low = primary == RTW89_SC_20_LOWER;
+	} else if (chan->band_width == RTW89_CHANNEL_WIDTH_80) {
+		enable = primary == RTW89_SC_20_UPMOST
+			|| primary == RTW89_SC_20_LOWEST;
+		low = primary == RTW89_SC_20_LOWEST;
+	}
+
+	if (!enable) {
+		rtwx_phy_write32_mask(sc, R_PATH0_5MDET_V1, B_PATH0_5MDET_EN, 0x0);
+		rtwx_phy_write32_mask(sc, R_PATH1_5MDET_V1, B_PATH1_5MDET_EN, 0x0);
+		rtwx_phy_write32_mask(sc, R_ASSIGN_SBD_OPT_V1, B_ASSIGN_SBD_OPT_EN_V1,
+			0x0);
+		return;
+	}
+
+	rtwx_phy_write32_mask(sc, R_PATH0_5MDET_V1, B_PATH0_5MDET_TH, 0x4);
+	rtwx_phy_write32_mask(sc, R_PATH0_5MDET_V1, B_PATH0_5MDET_EN, 0x1);
+	rtwx_phy_write32_mask(sc, R_PATH0_5MDET_V1, B_PATH0_5MDET_SB2,
+		low ? 0x0 : 0x1);
+	rtwx_phy_write32_mask(sc, R_PATH0_5MDET_V1, B_PATH0_5MDET_SB0,
+		low ? 0x1 : 0x0);
+	rtwx_phy_write32_mask(sc, R_PATH1_5MDET_V1, B_PATH1_5MDET_TH, 0x4);
+	rtwx_phy_write32_mask(sc, R_PATH1_5MDET_V1, B_PATH1_5MDET_EN, 0x1);
+	rtwx_phy_write32_mask(sc, R_PATH1_5MDET_V1, B_PATH1_5MDET_SB2,
+		low ? 0x0 : 0x1);
+	rtwx_phy_write32_mask(sc, R_PATH1_5MDET_V1, B_PATH1_5MDET_SB0,
+		low ? 0x1 : 0x0);
 	rtwx_phy_write32_mask(sc, R_ASSIGN_SBD_OPT_V1, B_ASSIGN_SBD_OPT_EN_V1,
-		0x0);
+		0x1);
 }
 
 
@@ -470,7 +552,7 @@ rtwx_set_channel_bb(struct rtwx_softc* sc, const struct rtwx_chan* chan)
 		rtwx_ctrl_sco_cck(sc, chan->primary_channel);
 
 	rtwx_ctrl_ch(sc, chan);
-	rtwx_ctrl_bw_20(sc);
+	rtwx_ctrl_bw(sc, chan->pri_ch_idx, chan->band_width);
 	rtwx_ctrl_cck_en(sc, cck);
 	if (chan->band_type == RTW89_BAND_5G) {
 		rtwx_phy_write32_mask(sc, R_PATH0_BT_SHARE_V1, B_PATH0_BT_SHARE_V1,
@@ -489,7 +571,7 @@ rtwx_set_channel_bb(struct rtwx_softc* sc, const struct rtwx_chan* chan)
 	}
 	rtwx_phy_write32_mask(sc, R_MAC_PIN_SEL, B_CH_IDX_SEG0,
 		rtwx_encode_chan_idx(chan->primary_channel, chan->band_type));
-	rtwx_5m_mask_20(sc);
+	rtwx_5m_mask(sc, chan);
 	rtwx_bb_reset_all(sc);
 }
 
@@ -497,11 +579,11 @@ rtwx_set_channel_bb(struct rtwx_softc* sc, const struct rtwx_chan* chan)
 //	#pragma mark - RF (rtw8852b_rfk.c:3947-4170)
 
 
-/*!	_bw_setting() for 20 MHz: the bandwidth field of RF register 0x18 of
-	the analog (\a dav) or digital die.
+/*!	_bw_setting() (rtw8852b_rfk.c:3947-3987): the bandwidth field of RF
+	register 0x18 of the analog (\a dav) or digital die.
 */
 static void
-rtwx_rf_bw_setting(struct rtwx_softc* sc, uint8_t path, bool dav)
+rtwx_rf_bw_setting(struct rtwx_softc* sc, uint8_t path, uint8_t bw, bool dav)
 {
 	uint32_t addr = dav ? RR_CFGCH : RR_CFGCH_V1;
 	uint32_t value = rtwx_rf_read(sc, path, addr, RFREG_MASK);
@@ -509,7 +591,9 @@ rtwx_rf_bw_setting(struct rtwx_softc* sc, uint8_t path, bool dav)
 		return;
 
 	value &= ~RR_CFGCH_BW;
-	value |= FIELD_PREP(RR_CFGCH_BW, CFGCH_BW_20M);
+	value |= FIELD_PREP(RR_CFGCH_BW, bw == RTW89_CHANNEL_WIDTH_80
+		? CFGCH_BW_80M : bw == RTW89_CHANNEL_WIDTH_40 ? CFGCH_BW_40M
+			: CFGCH_BW_20M);
 	value &= ~(RR_CFGCH_POW_LCK | RR_CFGCH_TRX_AH | RR_CFGCH_BCN
 		| RR_CFGCH_BW2) & RFREG_MASK;
 	value |= RR_CFGCH_BW2;
@@ -624,8 +708,9 @@ rtwx_rf_ch_setting(struct rtwx_softc* sc, uint8_t path, uint8_t central,
 }
 
 
-/*!	rtw8852b_set_channel_rf(): _ctrl_ch(), _ctrl_bw() and _rxbb_bw() (the
-	RX baseband filter for 20 MHz) for both paths.
+/*!	rtw8852b_set_channel_rf() (rtw8852b_rfk.c:4111-4170): _ctrl_ch(),
+	_ctrl_bw() and _rxbb_bw() (the RX baseband filter of the bandwidth)
+	for both paths.
 */
 static uint32_t
 rtwx_set_channel_rf(struct rtwx_softc* sc, const struct rtwx_chan* chan)
@@ -637,15 +722,17 @@ rtwx_set_channel_rf(struct rtwx_softc* sc, const struct rtwx_chan* chan)
 	rtwx_rf_ch_setting(sc, RF_PATH_A, chan->channel, false, &lck);
 	rtwx_rf_ch_setting(sc, RF_PATH_B, chan->channel, false, &lck);
 
-	rtwx_rf_bw_setting(sc, RF_PATH_A, true);
-	rtwx_rf_bw_setting(sc, RF_PATH_B, true);
-	rtwx_rf_bw_setting(sc, RF_PATH_A, false);
-	rtwx_rf_bw_setting(sc, RF_PATH_B, false);
+	rtwx_rf_bw_setting(sc, RF_PATH_A, chan->band_width, true);
+	rtwx_rf_bw_setting(sc, RF_PATH_B, chan->band_width, true);
+	rtwx_rf_bw_setting(sc, RF_PATH_A, chan->band_width, false);
+	rtwx_rf_bw_setting(sc, RF_PATH_B, chan->band_width, false);
 
+	uint8_t rxbb = chan->band_width == RTW89_CHANNEL_WIDTH_80 ? 0xb
+		: chan->band_width == RTW89_CHANNEL_WIDTH_40 ? 0x13 : 0x1b;
 	for (uint8_t path = 0; path < 2; path++) {
 		rtwx_rf_write(sc, path, RR_LUTWE2, RR_LUTWE2_RTXBW, 0x1);
 		rtwx_rf_write(sc, path, RR_LUTWA, RR_LUTWA_M2, 0x12);
-		rtwx_rf_write(sc, path, RR_LUTWD0, RR_LUTWD0_LB, 0x1b);
+		rtwx_rf_write(sc, path, RR_LUTWD0, RR_LUTWD0_LB, rxbb);
 		rtwx_rf_write(sc, path, RR_LUTWE2, RR_LUTWE2_RTXBW, 0x0);
 	}
 	return lck;
@@ -715,7 +802,8 @@ rtwx_ppdu_status_off(struct rtwx_softc* sc)
 }
 
 
-/*!	__rtw89_set_channel() (core.c:568-598) for PHY 0 and a 20 MHz channel:
+/*!	__rtw89_set_channel() (core.c:568-598) for PHY 0 and a 20, 40 or 80 MHz
+	channel:
 	rtw8852b_set_channel_help() (enter: scheduler TX stopped, PPDU status
 	off, TSSI held, ADC off, BB held in reset), the MAC, BB and RF settings
 	of rtw8852b_set_channel(), the TX power (rtw8852bx_set_txpwr()), and
@@ -727,7 +815,9 @@ status_t
 rtwx_set_channel(struct rtwx_softc* sc, const struct rtwx_chan* chan,
 	uint32_t* _lck)
 {
-	if (chan->band_width != RTW89_CHANNEL_WIDTH_20)
+	if (chan->band_width != RTW89_CHANNEL_WIDTH_20
+		&& chan->band_width != RTW89_CHANNEL_WIDTH_40
+		&& chan->band_width != RTW89_CHANNEL_WIDTH_80)
 		return B_NOT_SUPPORTED;
 
 	uint16_t txEnable;

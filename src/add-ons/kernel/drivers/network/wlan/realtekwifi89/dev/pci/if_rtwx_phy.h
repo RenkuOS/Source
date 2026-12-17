@@ -65,6 +65,13 @@ struct rtwx_bb_gain {
 #define RTW89_CHANNEL_WIDTH_20		0
 #define RTW89_CHANNEL_WIDTH_40		1
 #define RTW89_CHANNEL_WIDTH_80		2
+
+/* enum rtw89_sc_offset (core.h:1010-1022): the primary channel index */
+#define RTW89_SC_DONT_CARE			0
+#define RTW89_SC_20_UPPER			1
+#define RTW89_SC_20_LOWER			2
+#define RTW89_SC_20_UPMOST			3
+#define RTW89_SC_20_LOWEST			4
 #define RTW89_CH_2G					0
 #define RTW89_CH_5G_BAND_1			1
 #define RTW89_CH_5G_BAND_3			3

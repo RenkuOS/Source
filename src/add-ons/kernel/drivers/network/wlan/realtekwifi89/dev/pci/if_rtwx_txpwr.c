@@ -11,7 +11,7 @@
  * files are licensed GPL-2.0 OR BSD-3-Clause; they are used here under
  * BSD-3-Clause. The comments give the file and line each function comes
  * from. Without SAR, antenna gain (ACPI) or 6 GHz power constraints, as
- * rtw89 is without them. Only 20 MHz channels are filled so far.
+ * rtw89 is without them. 20, 40 and 80 MHz channels are filled.
  */
 
 
@@ -85,6 +85,9 @@
 #define LMT_CCK_40M					2
 #define LMT_OFDM					4
 #define LMT_MCS_20M					6		// [8][2]
+#define LMT_MCS_40M					22		// [4][2]
+#define LMT_MCS_80M					30		// [2][2]
+#define LMT_MCS_40M_0P5				36
 #define LMT_RU26					0		// [8]
 #define LMT_RU52					8
 #define LMT_RU106					16
@@ -361,34 +364,81 @@ rtwx_read_txpwr_limit(struct rtwx_softc* sc, uint8_t band, uint8_t bw,
 }
 
 
+/* __fill_txpwr_limit_nonbf_bf() (phy.c:2649-2658) */
+static void
+rtwx_fill_limit(struct rtwx_softc* sc, int8_t* lmt, uint32_t offset,
+	uint8_t band, uint8_t bw, uint8_t ntx, uint8_t rs, uint8_t ch)
+{
+	for (uint8_t bf = 0; bf < RTW89_BF_NUM; bf++)
+		lmt[offset + bf] = rtwx_read_txpwr_limit(sc, band, bw, ntx, rs, bf, ch);
+}
+
+
 /*!	rtw89_phy_set_txpwr_limit_ax() (phy.c:3154-3187) with
-	rtw89_phy_fill_txpwr_limit_20m_ax() (phy.c:2660-2673): per TX count a
-	40-byte page from R_AX_PWR_LMT, of which a 20 MHz channel fills CCK 20
-	and 40 MHz, OFDM and the first MCS 20 MHz section, BF and non-BF.
+	rtw89_phy_fill_txpwr_limit_20m_ax(), _40m_ax() and _80m_ax() (phy.c:
+	2660-2752): per TX count a 40-byte page from R_AX_PWR_LMT with the CCK,
+	OFDM and per-section MCS limits of the bandwidth, BF and non-BF.
 	\a page0 gets the 1 TX page for the log.
 */
 static void
 rtwx_set_txpwr_limit(struct rtwx_softc* sc, const struct rtwx_chan* chan,
 	int8_t page0[RTW89_TXPWR_LMT_PAGE_SIZE_AX])
 {
+	uint8_t band = chan->band_type;
+	uint8_t ch = chan->channel;
+	uint8_t pri = chan->primary_channel;
 	uint32_t addr = R_AX_PWR_LMT;
 
 	for (uint8_t ntx = 0; ntx < RTWX_RF_PATH_NUM; ntx++) {
 		int8_t lmt[RTW89_TXPWR_LMT_PAGE_SIZE_AX];
 		memset(lmt, 0, sizeof(lmt));
 
-		for (uint8_t bf = 0; bf < RTW89_BF_NUM; bf++) {
-			lmt[LMT_CCK_20M + bf] = rtwx_read_txpwr_limit(sc,
-				chan->band_type, RTW89_CHANNEL_WIDTH_20, ntx, RTW89_RS_CCK, bf,
-				chan->channel);
-			lmt[LMT_CCK_40M + bf] = rtwx_read_txpwr_limit(sc,
-				chan->band_type, RTW89_CHANNEL_WIDTH_40, ntx, RTW89_RS_CCK, bf,
-				chan->channel);
-			lmt[LMT_OFDM + bf] = rtwx_read_txpwr_limit(sc, chan->band_type,
-				RTW89_CHANNEL_WIDTH_20, ntx, RTW89_RS_OFDM, bf, chan->channel);
-			lmt[LMT_MCS_20M + bf] = rtwx_read_txpwr_limit(sc,
-				chan->band_type, RTW89_CHANNEL_WIDTH_20, ntx, RTW89_RS_MCS, bf,
-				chan->channel);
+		switch (chan->band_width) {
+			case RTW89_CHANNEL_WIDTH_80:
+			{
+				rtwx_fill_limit(sc, lmt, LMT_OFDM, band, RTW89_CHANNEL_WIDTH_20,
+					ntx, RTW89_RS_OFDM, pri);
+				for (int i = 0; i < 4; i++) {
+					rtwx_fill_limit(sc, lmt, LMT_MCS_20M + i * 2, band,
+						RTW89_CHANNEL_WIDTH_20, ntx, RTW89_RS_MCS, ch - 6 + i * 4);
+				}
+				rtwx_fill_limit(sc, lmt, LMT_MCS_40M, band,
+					RTW89_CHANNEL_WIDTH_40, ntx, RTW89_RS_MCS, ch - 4);
+				rtwx_fill_limit(sc, lmt, LMT_MCS_40M + 2, band,
+					RTW89_CHANNEL_WIDTH_40, ntx, RTW89_RS_MCS, ch + 4);
+				rtwx_fill_limit(sc, lmt, LMT_MCS_80M, band,
+					RTW89_CHANNEL_WIDTH_80, ntx, RTW89_RS_MCS, ch);
+				for (int bf = 0; bf < RTW89_BF_NUM; bf++) {
+					int8_t low = lmt[LMT_MCS_40M + bf];
+					int8_t high = lmt[LMT_MCS_40M + 2 + bf];
+					lmt[LMT_MCS_40M_0P5 + bf] = low < high ? low : high;
+				}
+				break;
+			}
+			case RTW89_CHANNEL_WIDTH_40:
+				rtwx_fill_limit(sc, lmt, LMT_CCK_20M, band,
+					RTW89_CHANNEL_WIDTH_20, ntx, RTW89_RS_CCK, ch - 2);
+				rtwx_fill_limit(sc, lmt, LMT_CCK_40M, band,
+					RTW89_CHANNEL_WIDTH_40, ntx, RTW89_RS_CCK, ch);
+				rtwx_fill_limit(sc, lmt, LMT_OFDM, band, RTW89_CHANNEL_WIDTH_20,
+					ntx, RTW89_RS_OFDM, pri);
+				rtwx_fill_limit(sc, lmt, LMT_MCS_20M, band,
+					RTW89_CHANNEL_WIDTH_20, ntx, RTW89_RS_MCS, ch - 2);
+				rtwx_fill_limit(sc, lmt, LMT_MCS_20M + 2, band,
+					RTW89_CHANNEL_WIDTH_20, ntx, RTW89_RS_MCS, ch + 2);
+				rtwx_fill_limit(sc, lmt, LMT_MCS_40M, band,
+					RTW89_CHANNEL_WIDTH_40, ntx, RTW89_RS_MCS, ch);
+				break;
+			default:
+				rtwx_fill_limit(sc, lmt, LMT_CCK_20M, band,
+					RTW89_CHANNEL_WIDTH_20, ntx, RTW89_RS_CCK, ch);
+				rtwx_fill_limit(sc, lmt, LMT_CCK_40M, band,
+					RTW89_CHANNEL_WIDTH_40, ntx, RTW89_RS_CCK, ch);
+				rtwx_fill_limit(sc, lmt, LMT_OFDM, band, RTW89_CHANNEL_WIDTH_20,
+					ntx, RTW89_RS_OFDM, ch);
+				rtwx_fill_limit(sc, lmt, LMT_MCS_20M, band,
+					RTW89_CHANNEL_WIDTH_20, ntx, RTW89_RS_MCS, ch);
+				break;
 		}
 		if (ntx == 0)
 			memcpy(page0, lmt, sizeof(lmt));
@@ -430,8 +480,9 @@ rtwx_find_txpwr_lmt_ru(struct rtwx_softc* sc, uint8_t band, uint8_t ru,
 
 
 /*!	rtw89_phy_set_txpwr_limit_ru_ax() (phy.c:3189-3220) with
-	rtw89_phy_read_txpwr_limit_ru() and the 20 MHz fill (phy.c:2847-2943):
-	RU26, RU52 and RU106 of the first section, per TX count.
+	rtw89_phy_read_txpwr_limit_ru() and the 20, 40 and 80 MHz fills
+	(phy.c:2847-3030): RU26, RU52 and RU106 of each 20 MHz section, per TX
+	count.
 */
 static void
 rtwx_set_txpwr_limit_ru(struct rtwx_softc* sc, const struct rtwx_chan* chan,
@@ -439,18 +490,25 @@ rtwx_set_txpwr_limit_ru(struct rtwx_softc* sc, const struct rtwx_chan* chan,
 {
 	static const uint8_t kRu[3] = { RTW89_RU26, RTW89_RU52, RTW89_RU106 };
 	static const uint8_t kOffset[3] = { LMT_RU26, LMT_RU52, LMT_RU106 };
-	uint8_t ch_idx = rtwx_channel_to_idx(chan->band_type, chan->channel);
 	uint32_t addr = R_AX_PWR_RU_LMT;
+	int sections = chan->band_width == RTW89_CHANNEL_WIDTH_80 ? 4
+		: chan->band_width == RTW89_CHANNEL_WIDTH_40 ? 2 : 1;
+	// the 20 MHz sections from the lowest: ch, ch -/+ 2, ch - 6 .. + 6
+	int first = chan->channel - (sections - 1) * 2;
 
 	for (uint8_t ntx = 0; ntx < RTWX_RF_PATH_NUM; ntx++) {
 		int8_t lmt[RTW89_TXPWR_LMT_RU_PAGE_SIZE_AX];
 		memset(lmt, 0, sizeof(lmt));
 
 		for (int i = 0; i < 3; i++) {
-			int8_t value = rtwx_find_txpwr_lmt_ru(sc, chan->band_type, kRu[i],
-				ntx, RTW89_WW, ch_idx) >> TXPWR_RF_TO_MAC_SHIFT;
-			lmt[kOffset[i]] = rtwx_min3(value, RTW89_SAR_TXPWR_MAC_MAX,
-				TXPWR_NO_CONSTRAINT);
+			for (int section = 0; section < sections; section++) {
+				uint8_t ch_idx = rtwx_channel_to_idx(chan->band_type,
+					first + section * 4);
+				int8_t value = rtwx_find_txpwr_lmt_ru(sc, chan->band_type,
+					kRu[i], ntx, RTW89_WW, ch_idx) >> TXPWR_RF_TO_MAC_SHIFT;
+				lmt[kOffset[i] + section] = rtwx_min3(value,
+					RTW89_SAR_TXPWR_MAC_MAX, TXPWR_NO_CONSTRAINT);
+			}
 		}
 		if (ntx == 0)
 			memcpy(page0, lmt, sizeof(lmt));

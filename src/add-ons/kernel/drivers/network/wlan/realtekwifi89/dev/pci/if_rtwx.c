@@ -1274,7 +1274,9 @@ static const uint8_t kChannels5GHz[] = {
 
 /*!	The channels net80211 may use (rtw89's 2 GHz and 5 GHz bands without
 	channel 14 and UNII-4), as mwx_preinit() sets them: the DFS channels
-	52-144 are passive, every channel can do HT (20 MHz only for now).
+	52-144 are passive, every channel can do HT; on 5 GHz also HT 40 MHz,
+	VHT and VHT 80 MHz. 40 MHz on 2 GHz is left out, as most OpenBSD
+	drivers do: it crowds the band and few APs use it.
 */
 static void
 rtwx_setup_channels(struct rtwx_softc* sc)
@@ -1298,7 +1300,10 @@ rtwx_setup_channels(struct rtwx_softc* sc)
 		ic->ic_channels[chan].ic_freq
 			= ieee80211_ieee2mhz(chan, IEEE80211_CHAN_5GHZ);
 		ic->ic_channels[chan].ic_flags = IEEE80211_CHAN_A
-			| IEEE80211_CHAN_HT;
+			| IEEE80211_CHAN_HT | IEEE80211_CHAN_40MHZ | IEEE80211_CHAN_VHT;
+		// every channel but 165 lies in an 80 MHz block
+		if (chan != 165)
+			ic->ic_channels[chan].ic_xflags |= IEEE80211_CHANX_80MHZ;
 		if (chan >= 52 && chan <= 144)
 			ic->ic_channels[chan].ic_flags |= IEEE80211_CHAN_PASSIVE;
 	}
@@ -1702,11 +1707,54 @@ rtwx_newstate(struct ieee80211com* ic, enum ieee80211_state nstate, int arg)
 #define RTWX_SCAN_SUMMARY_EVERY		20
 
 
-/*!	Puts the radio on the net80211 channel \a c, at 20 MHz; nothing to do
-	if it is there already. Returns B_BAD_VALUE for no channel.
+/*!	The width and center of the channel to use with the BSS \a ni, as
+	mac80211 derives the chandef from the BSS's HT and VHT operation
+	before authenticating (and iwx_phy_ctxt_task() does in OpenBSD):
+	80 MHz if both support VHT 80 MHz there, 40 MHz in the direction of
+	the HT secondary channel offset if both support HT 40 MHz, else
+	20 MHz.
+*/
+static void
+rtwx_bss_chan(struct rtwx_softc* sc, struct ieee80211_node* ni,
+	uint8_t* _center, uint8_t* _width)
+{
+	struct ieee80211com* ic = &sc->sc_ic;
+	struct ieee80211_channel* c = ni->ni_chan;
+	uint8_t primary = ieee80211_chan2ieee(ic, c);
+
+	*_center = primary;
+	*_width = RTW89_CHANNEL_WIDTH_20;
+	if (IEEE80211_IS_CHAN_5GHZ(c) && (ic->ic_flags & IEEE80211_F_VHTON) != 0
+		&& IEEE80211_CHAN_80MHZ_ALLOWED(c)
+		&& ieee80211_node_supports_vht_chan80(ni)) {
+		// the 80 MHz blocks 36-48 ... 132-144 and 149-161
+		uint8_t base = primary >= 149 ? 149 : 36;
+		*_center = base + (primary - base) / 16 * 16 + 6;
+		*_width = RTW89_CHANNEL_WIDTH_80;
+		return;
+	}
+	if ((ic->ic_flags & IEEE80211_F_HTON) != 0
+		&& IEEE80211_CHAN_40MHZ_ALLOWED(c)
+		&& ieee80211_node_supports_ht_chan40(ni)) {
+		uint8_t sco = ni->ni_htop0 & IEEE80211_HTOP0_SCO_MASK;
+		if (sco == IEEE80211_HTOP0_SCO_SCA) {
+			*_center = primary + 2;
+			*_width = RTW89_CHANNEL_WIDTH_40;
+		} else if (sco == IEEE80211_HTOP0_SCO_SCB) {
+			*_center = primary - 2;
+			*_width = RTW89_CHANNEL_WIDTH_40;
+		}
+	}
+}
+
+
+/*!	Puts the radio on the net80211 channel \a c, at 20 MHz, or with \a ni
+	on the BSS's channel and width (rtwx_bss_chan()); nothing to do if it
+	is there already. Returns B_BAD_VALUE for no channel.
 */
 static status_t
-rtwx_set_ic_channel(struct rtwx_softc* sc, struct ieee80211_channel* c)
+rtwx_set_ic_channel(struct rtwx_softc* sc, struct ieee80211_channel* c,
+	struct ieee80211_node* ni)
 {
 	struct ieee80211com* ic = &sc->sc_ic;
 
@@ -1717,15 +1765,25 @@ rtwx_set_ic_channel(struct rtwx_softc* sc, struct ieee80211_channel* c)
 		return B_BAD_VALUE;
 
 	uint8_t band = IEEE80211_IS_CHAN_2GHZ(c) ? RTW89_BAND_2G : RTW89_BAND_5G;
-	if (sc->sc_chan.channel == number && sc->sc_chan.band_type == band)
+	uint8_t center = number;
+	uint8_t width = RTW89_CHANNEL_WIDTH_20;
+	if (ni != NULL)
+		rtwx_bss_chan(sc, ni, &center, &width);
+	if (sc->sc_chan.channel == center && sc->sc_chan.primary_channel == number
+		&& sc->sc_chan.band_type == band && sc->sc_chan.band_width == width)
 		return B_OK;
 
 	struct rtwx_chan chan;
 	uint32_t lck = 0;
-	rtwx_chan_create(&chan, number, number, band, RTW89_CHANNEL_WIDTH_20);
+	rtwx_chan_create(&chan, center, number, band, width);
 	status_t status = rtwx_set_channel(sc, &chan, &lck);
 	if ((lck & BIT(3)) != 0)
-		RTWX_DPRINTF(2, "scan: channel %u: LO lock check timed out", number);
+		RTWX_DPRINTF(2, "channel %u: LO lock check timed out", number);
+	if (width != RTW89_CHANNEL_WIDTH_20) {
+		RTWX_NOTE("channel %u, %u MHz wide (center %u): %s", number,
+			width == RTW89_CHANNEL_WIDTH_80 ? 80 : 40, center,
+			status == B_OK ? "set" : strerror(status));
+	}
 	return status;
 }
 
@@ -2055,17 +2113,34 @@ rtwx_run(struct rtwx_softc* sc, struct ieee80211_node* ni)
 	sc->sc_eapol_logged = 0;
 
 	ra.ht = (ni->ni_flags & IEEE80211_NODE_HT) != 0;
+	ra.vht = (ni->ni_flags & IEEE80211_NODE_VHT) != 0;
+	ra.bw = sc->sc_chan.band_width;
 	ra.rx_nss = 1;
-	if (ra.ht) {
+	if (ra.vht) {
+		ra.vht_rx_mcs_map = ni->ni_vht_rxmcs;
+		for (int n = 1; n <= 4; n++) {
+			if (((ni->ni_vht_rxmcs >> IEEE80211_VHT_MCS_FOR_SS_SHIFT(n)) & 3)
+					!= IEEE80211_VHT_MCS_SS_NOT_SUPP)
+				ra.rx_nss = n;
+		}
+		ra.stbc = (ni->ni_vhtcaps & IEEE80211_VHTCAP_RX_STBC_SS_MASK) != 0;
+		ra.ldpc = (ni->ni_vhtcaps & IEEE80211_VHTCAP_RX_LDPC) != 0;
+	} else if (ra.ht) {
 		for (int i = 0; i < 4; i++) {
 			ra.ht_rx_mask[i] = ni->ni_rxmcs[i];
 			if (ni->ni_rxmcs[i] != 0)
 				ra.rx_nss = i + 1;
 		}
-		ra.sgi = (ni->ni_htcaps & IEEE80211_HTCAP_SGI20) != 0;
 		ra.stbc = (ni->ni_htcaps & IEEE80211_HTCAP_RXSTBC_MASK) != 0;
 		ra.ldpc = (ni->ni_htcaps & IEEE80211_HTCAP_LDPC) != 0;
 	}
+	// the short GI of the link's bandwidth (rtw89_phy_ra_sta_update())
+	if (ra.bw == RTW89_CHANNEL_WIDTH_80)
+		ra.sgi = ra.vht && (ni->ni_vhtcaps & IEEE80211_VHTCAP_SGI80) != 0;
+	else if (ra.bw == RTW89_CHANNEL_WIDTH_40)
+		ra.sgi = ra.ht && (ni->ni_htcaps & IEEE80211_HTCAP_SGI40) != 0;
+	else
+		ra.sgi = ra.ht && (ni->ni_htcaps & IEEE80211_HTCAP_SGI20) != 0;
 	int raw = 2 * ((int8_t)ni->ni_rssi + 110);
 	ra.rssi = raw < 0 ? 0 : raw > 255 ? 255 : raw;
 	status_t raStatus = rtwx_ra_assoc(sc, &ra, &mask);
@@ -2075,8 +2150,11 @@ rtwx_run(struct rtwx_softc* sc, struct ieee80211_node* ni)
 		ether_sprintf(ni->ni_bssid), sc->sc_chan.channel, (int8_t)ni->ni_rssi,
 		IEEE80211_AID(ni->ni_associd), ni->ni_intval, ni->ni_dtimperiod,
 		status == B_OK ? "" : ", chip side failed");
-	RTWX_NOTE("ra: %s%s, %u streams, sgi %d stbc %d ldpc %d, rate mask "
-		"0x%016" B_PRIx64 ", management rate index %u%s", ra.ht ? "HT20" : "legacy",
+	static const char* const kWidth[] = { "20", "40", "80" };
+	RTWX_NOTE("ra: %s%s%s, %u streams, sgi %d stbc %d ldpc %d, rate mask "
+		"0x%016" B_PRIx64 ", management rate index %u%s",
+		ra.vht ? "VHT" : ra.ht ? "HT" : "legacy",
+		ra.vht || ra.ht ? kWidth[ra.bw] : "",
 		(ni->ni_flags & IEEE80211_NODE_QOS) != 0 ? " WMM" : "", ra.rx_nss,
 		ra.sgi, ra.stbc, ra.ldpc, mask, sc->sc_tx_basic_index,
 		raStatus == B_OK ? "" : ", H2C failed");
@@ -2122,7 +2200,8 @@ rtwx_newstate_task(void* arg)
 			if (ostate == IEEE80211_S_INIT)
 				break;
 
-			status_t status = rtwx_set_ic_channel(sc, ic->ic_bss->ni_chan);
+			status_t status = rtwx_set_ic_channel(sc, ic->ic_bss->ni_chan,
+				NULL);
 			sc->sc_scan_hops++;
 			if (status != B_OK) {
 				sc->sc_scan_failed++;
@@ -2139,7 +2218,8 @@ rtwx_newstate_task(void* arg)
 		case IEEE80211_S_RUN:
 		{
 			rtwx_scan_end(sc);
-			status_t status = rtwx_set_ic_channel(sc, ic->ic_bss->ni_chan);
+			status_t status = rtwx_set_ic_channel(sc, ic->ic_bss->ni_chan,
+				ic->ic_bss);
 			if (status != B_OK) {
 				RTWX_NOTE("%s: channel %u: %s",
 					ieee80211_state_name[nstate],
@@ -2329,6 +2409,7 @@ rtwx_attach(device_t dev)
 	// up to 7935 bytes and A-MPDUs up to 64 KiB without MPDU spacing, as
 	// rtw89_init_ht_cap() (core.c:6051-6078) advertises them.
 	ic->ic_htcaps = IEEE80211_HTCAP_SGI20 | IEEE80211_HTCAP_AMSDU7935
+		| IEEE80211_HTCAP_CBW20_40 | IEEE80211_HTCAP_SGI40
 		| (IEEE80211_HTCAP_SMPS_DIS << IEEE80211_HTCAP_SMPS_SHIFT);
 	ic->ic_htxcaps = 0;
 	ic->ic_txbfcaps = 0;
@@ -2338,6 +2419,23 @@ rtwx_attach(device_t dev)
 	ic->ic_sup_mcs[0] = 0xff;
 	if (sc->sc_rx_nss > 1)
 		ic->ic_sup_mcs[1] = 0xff;
+
+	// VHT 80 MHz with SGI and MCS 0-9 on the RX streams, as iwx
+	// advertises it; rtw89_init_vht_cap() (core.c:6080-6131) also offers
+	// 11454-byte MPDUs, STBC, LDPC and beamformee, which this driver does
+	// not set up.
+	ic->ic_vhtcaps = IEEE80211_VHTCAP_MAX_MPDU_LENGTH_3895
+		| (IEEE80211_VHTCAP_MAX_AMPDU_LEN_64K
+			<< IEEE80211_VHTCAP_MAX_AMPDU_LEN_SHIFT)
+		| (IEEE80211_VHTCAP_CHAN_WIDTH_80 << IEEE80211_VHTCAP_CHAN_WIDTH_SHIFT)
+		| IEEE80211_VHTCAP_SGI80;
+	ic->ic_vht_rxmcs = 0;
+	for (int n = 1; n <= IEEE80211_VHT_NUM_SS; n++) {
+		ic->ic_vht_rxmcs |= (n <= (sc->sc_rx_nss > 1 ? 2 : 1)
+			? IEEE80211_VHT_MCS_0_9 : IEEE80211_VHT_MCS_SS_NOT_SUPP)
+			<< IEEE80211_VHT_MCS_FOR_SS_SHIFT(n);
+	}
+	ic->ic_vht_txmcs = ic->ic_vht_rxmcs;
 
 	rtwx_setup_channels(sc);
 	ic->ic_ibss_chan = &ic->ic_channels[1];

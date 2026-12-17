@@ -151,6 +151,7 @@
 #define RTW89_RA_MODE_CCK				BIT(0)
 #define RTW89_RA_MODE_OFDM				BIT(1)
 #define RTW89_RA_MODE_HT				BIT(2)
+#define RTW89_RA_MODE_VHT				BIT(3)
 
 /* RA masks (phy.h:31-38) and RA_FLOOR_* (phy.c:156-157) */
 #define RA_MASK_CCK_RATES				0x000000000000000fULL
@@ -159,6 +160,8 @@
 #define RA_MASK_SUBOFDM_RATES			0x10ULL
 #define RA_MASK_HT_1SS_RATES			0x00000000000ff000ULL
 #define RA_MASK_HT_2SS_RATES			0x00000000ff000000ULL
+#define RA_MASK_VHT_1SS_RATES			0x00000000003ff000ULL
+#define RA_MASK_VHT_2SS_RATES			0x00000003ff000000ULL
 #define RA_FLOOR_TABLE_SIZE				7
 #define RA_FLOOR_UP_GAP					3
 
@@ -594,9 +597,31 @@ rtwx_ra_mask_rssi(uint8_t rssi)
 }
 
 
+/* get_mcs_ra_mask() (phy.c:53-77): VHT MCS per stream from the MCS map */
+static uint64_t
+rtwx_vht_ra_mask(uint16_t map, uint8_t highest, uint8_t gap)
+{
+	uint64_t mask = 0;
+	for (int i = 0, shift = 12; i < 4; i++, map >>= 2, shift += 12) {
+		switch (map & 0x3) {
+			case 2:
+				mask |= ((2ULL << highest) - 1) << shift;
+				break;
+			case 1:
+				mask |= ((2ULL << (highest - gap)) - 1) << shift;
+				break;
+			case 0:
+				mask |= ((2ULL << (highest - gap * 2)) - 1) << shift;
+				break;
+		}
+	}
+	return mask;
+}
+
+
 /*!	rtw89_phy_ra_sta_update() and rtw89_phy_ra_assoc() (phy.c:322-470,
-	731-770) for an AP that is legacy or HT, at 20 MHz (no VHT and HE in
-	OpenBSD's net80211, no configured rate mask), and rtw89_fw_h2c_ra()
+	731-770) for an AP that is legacy, HT or VHT, at 20, 40 or 80 MHz (no
+	HE in OpenBSD's net80211, no configured rate mask), and rtw89_fw_h2c_ra()
 	(fw.c:5592-5680) without CSI (the peer has no VHT or HE beamformer
 	capability rtw89 would look for). Returns the H2C status; \a _mask
 	gets the rate mask sent.
@@ -606,9 +631,16 @@ rtwx_ra_assoc(struct rtwx_softc* sc, const struct rtwx_ra_input* in,
 	uint64_t* _mask)
 {
 	uint64_t mask = 0;
+	uint64_t high = RA_MASK_HT_1SS_RATES | RA_MASK_HT_2SS_RATES;
 	uint8_t mode = 0;
 
-	if (in->ht) {
+	if (in->vht) {
+		// MCS 9 except on 20 MHz, MCS 8 and MCS 7
+		mode |= RTW89_RA_MODE_VHT;
+		mask |= rtwx_vht_ra_mask(in->vht_rx_mcs_map,
+			in->bw == RTW89_CHANNEL_WIDTH_20 ? 8 : 9, 1);
+		high = RA_MASK_VHT_1SS_RATES | RA_MASK_VHT_2SS_RATES;
+	} else if (in->ht) {
 		mode |= RTW89_RA_MODE_HT;
 		mask |= ((uint64_t)in->ht_rx_mask[3] << 48)
 			| ((uint64_t)in->ht_rx_mask[2] << 36)
@@ -629,7 +661,6 @@ rtwx_ra_assoc(struct rtwx_softc* sc, const struct rtwx_ra_input* in,
 	uint64_t backup = mask;
 	if (mode >= RTW89_RA_MODE_HT) {
 		// hal.tx_nss is 2 on this 2T2R card
-		uint64_t high = RA_MASK_HT_1SS_RATES | RA_MASK_HT_2SS_RATES;
 		if ((mode & RTW89_RA_MODE_OFDM) != 0)
 			high |= RA_MASK_SUBOFDM_RATES;
 		if ((mode & RTW89_RA_MODE_CCK) != 0)
@@ -657,7 +688,7 @@ rtwx_ra_assoc(struct rtwx_softc* sc, const struct rtwx_ra_input* in,
 
 	uint32_t w[RTWX_RA_H2C_LEN / 4];
 	w[0] = htole32(FIELD_PREP(RTW89_H2C_RA_W0_MODE, mode)
-		| FIELD_PREP(RTW89_H2C_RA_W0_BW_CAP, RTW89_CHANNEL_WIDTH_20)
+		| FIELD_PREP(RTW89_H2C_RA_W0_BW_CAP, in->bw)
 		| FIELD_PREP(RTW89_H2C_RA_W0_MACID, sc->sc_vif.mac_id)
 		| FIELD_PREP(RTW89_H2C_RA_W0_INIT_RATE_LV, level)
 		| RTW89_H2C_RA_W0_UPD_ALL

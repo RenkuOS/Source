@@ -1523,4 +1523,21 @@
 #define R_AX_INDIR_ACCESS_ENTRY 0x40000	/* mac.h:302 */
 
 
+/*
+ * Stage 5b, 40 and 80 MHz channels: the RF bandwidth codes, the CCK primary
+ * channel and the 5 MHz edge mask, taken mechanically from reg.h (the
+ * comment gives the line); BB addresses are relative to RTW89_PHY_CR_BASE.
+ */
+#define CFGCH_BW_40M 2	/* reg.h:8604 */
+#define CFGCH_BW_80M 1	/* reg.h:8605 */
+#define R_RXSC 0x237C	/* reg.h:9348 */
+#define B_RXSC_EN BIT(0)	/* reg.h:9349 */
+#define B_PATH0_5MDET_SB2 BIT(8)	/* reg.h:9785 */
+#define B_PATH0_5MDET_SB0 BIT(6)	/* reg.h:9786 */
+#define B_PATH0_5MDET_TH GENMASK(5, 0)	/* reg.h:9787 */
+#define B_PATH1_5MDET_SB2 BIT(8)	/* reg.h:9799 */
+#define B_PATH1_5MDET_SB0 BIT(6)	/* reg.h:9800 */
+#define B_PATH1_5MDET_TH GENMASK(5, 0)	/* reg.h:9801 */
+
+
 #endif	/* _IF_RTWX_REG_H_ */

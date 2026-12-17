@@ -81,14 +81,18 @@ struct rtwx_rx_desc_info {
 
 /*!	What rtw89_phy_ra_sta_update() takes from the AP's ieee80211_link_sta:
 	its rates as a bitmap of the band's rate list (bit 0 CCK 1M on 2 GHz,
-	OFDM 6M on 5 GHz), its HT RX MCS mask and capabilities, its spatial
-	streams, and the signal in rtw89's raw units (2 per dB, +110 dBm).
+	OFDM 6M on 5 GHz), its HT RX MCS mask or VHT MCS map and capabilities,
+	the bandwidth of the link, its spatial streams, and the signal in
+	rtw89's raw units (2 per dB, +110 dBm).
 */
 struct rtwx_ra_input {
 	uint16_t			supp_rates;
 	bool				ht;
 	uint8_t				ht_rx_mask[4];
-	bool				sgi;
+	bool				vht;
+	uint16_t			vht_rx_mcs_map;	// 2 bits per stream, as in the IE
+	uint8_t				bw;				// RTW89_CHANNEL_WIDTH_*
+	bool				sgi;			// for that bandwidth
 	bool				stbc;
 	bool				ldpc;
 	uint8_t				rx_nss;
