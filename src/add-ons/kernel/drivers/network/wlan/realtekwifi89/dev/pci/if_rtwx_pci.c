@@ -125,7 +125,7 @@ rtwx_pci_alloc_rings(struct rtwx_softc* sc)
 	}
 	if (status == B_OK) {
 		status = rtwx_dma_alloc(sc, &sc->sc_txbuf,
-			RTWX_TX_RING_NUM * RTWX_TX_SLOTS * RTWX_TX_SLOT_SIZE, B_PAGE_SIZE,
+			rtwx_tx_slots_total() * RTWX_TX_SLOT_SIZE, B_PAGE_SIZE,
 			"tx slots");
 	}
 	if (status != B_OK) {

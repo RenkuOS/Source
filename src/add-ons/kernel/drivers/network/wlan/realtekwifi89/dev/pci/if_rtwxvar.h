@@ -83,12 +83,19 @@ extern bool rtwx_bringup;
 
 /*
  * TX slots: per ring (ACH0-3 and the management channel CH8), each slot a
- * WD page (RTWX_TX_WD_AREA bytes) and the frame behind it. rtw89 keeps
- * 512 WD pages per ring and maps the frame where it is (pci.h:1124-1125).
+ * WD page (RTWX_TX_WD_AREA bytes) and the frame behind it, copied there.
+ * rtw89 keeps 512 WD pages per ring and maps the frame where it is
+ * (pci.h:1124-1125); its rings still hold at most 255 frames, as one of
+ * the 256 BDs stays free (pci.c:1222-1231). BE, which carries the data and
+ * a download's TCP ACKs, gets those 255; the others (BK and VI: data with
+ * those priorities, rare; VO: EAPOL and voice priority; management) 32.
+ * Slot numbers fit a uint8_t (0-254).
  */
 #define RTWX_TX_RING_NUM			5
 #define RTWX_TX_RING_MGMT			4
-#define RTWX_TX_SLOTS				64
+#define RTWX_TX_SLOTS_MAX			255
+#define RTWX_TX_SLOTS_BE			255
+#define RTWX_TX_SLOTS_OTHER			32
 #define RTWX_IFQ_MAXLEN				256		// OpenBSD's IFQ_MAXLEN
 #define RTWX_TX_SLOT_SIZE			2048
 #define RTWX_TX_WD_AREA				128
@@ -106,9 +113,9 @@ struct rtwx_tx_ring {
 	uint32_t			wp;			// next BD to fill
 	uint32_t			rp;			// next BD the hardware has not passed
 	uint8_t				bd_slot[RTW89_PCI_TXBD_NUM_MAX];
-	uint8_t				free[RTWX_TX_SLOTS];
+	uint8_t				free[RTWX_TX_SLOTS_MAX];
 	uint32_t			free_count;
-	uint8_t				slot_state[RTWX_TX_SLOTS];
+	uint8_t				slot_state[RTWX_TX_SLOTS_MAX];
 	uint32_t			queued;		// since attach
 	uint32_t			released;
 	uint32_t			retry_limit;
@@ -517,6 +524,7 @@ void		rtwx_sec_reset(struct rtwx_softc* sc);
 
 /* if_rtwx_tx.c */
 void		rtwx_tx_reset(struct rtwx_softc* sc);
+uint32_t	rtwx_tx_slots_total(void);
 bool		rtwx_tx_ring_available(struct rtwx_softc* sc, int ring);
 void		rtwx_tx_release(struct rtwx_softc* sc, uint32_t rpp);
 int			rtwx_tx_frame(struct rtwx_softc* sc, struct mbuf* m, bool eapol,

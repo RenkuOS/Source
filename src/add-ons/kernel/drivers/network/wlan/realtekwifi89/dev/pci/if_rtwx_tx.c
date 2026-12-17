@@ -272,6 +272,33 @@ rtwx_tx_rate(struct rtwx_softc* sc, uint8_t index)
 //	#pragma mark - slots
 
 
+/*! The slots of ring \a r (see RTWX_TX_SLOTS_MAX). */
+static uint32_t
+rtwx_tx_ring_slots(int r)
+{
+	return r == 0 ? RTWX_TX_SLOTS_BE : RTWX_TX_SLOTS_OTHER;
+}
+
+
+/*! The index of ring \a r's first slot in the slot memory. */
+static uint32_t
+rtwx_tx_ring_first_slot(int r)
+{
+	uint32_t first = 0;
+	for (int i = 0; i < r; i++)
+		first += rtwx_tx_ring_slots(i);
+	return first;
+}
+
+
+/*! The slots of all rings, for the slot memory. */
+uint32_t
+rtwx_tx_slots_total(void)
+{
+	return rtwx_tx_ring_first_slot(RTWX_TX_RING_NUM);
+}
+
+
 /*!	Resets the TX rings' software state; the DMA is stopped (or not set
 	up yet), so every slot is free again.
 */
@@ -281,11 +308,12 @@ rtwx_tx_reset(struct rtwx_softc* sc)
 	for (int r = 0; r < RTWX_TX_RING_NUM; r++) {
 		struct rtwx_tx_ring* ring = &sc->sc_txq[r];
 		ring->wp = ring->rp = 0;
-		ring->free_count = RTWX_TX_SLOTS;
+		uint32_t slots = rtwx_tx_ring_slots(r);
+		ring->free_count = slots;
 		ring->watch_released = ring->released;
 		ring->watch_ticks = 0;
-		for (int i = 0; i < RTWX_TX_SLOTS; i++) {
-			ring->free[i] = RTWX_TX_SLOTS - 1 - i;
+		for (uint32_t i = 0; i < slots; i++) {
+			ring->free[i] = slots - 1 - i;
 			ring->slot_state[i] = 0;
 		}
 	}
@@ -315,7 +343,7 @@ rtwx_tx_reclaim(struct rtwx_softc* sc, int r)
 	while (ring->rp != hw) {
 		uint8_t slot = ring->bd_slot[ring->rp];
 		ring->rp = (ring->rp + 1) % RTW89_PCI_TXBD_NUM_MAX;
-		if (slot >= RTWX_TX_SLOTS
+		if (slot >= rtwx_tx_ring_slots(r)
 			|| (ring->slot_state[slot] & RTWX_TX_SLOT_BUSY) == 0)
 			continue;
 		ring->slot_state[slot] |= RTWX_TX_SLOT_BD_DONE;
@@ -352,7 +380,7 @@ rtwx_tx_release(struct rtwx_softc* sc, uint32_t rpp)
 	uint8_t status = FIELD_GET(RTW89_PCI_RPP_TX_STATUS, rpp);
 	int r = rtwx_tx_ring_of_ch(rtwx_tx_ch_of_qsel(qsel));
 
-	if (r < 0 || seq >= RTWX_TX_SLOTS
+	if (r < 0 || seq >= rtwx_tx_ring_slots(r)
 		|| (sc->sc_txq[r].slot_state[seq] & RTWX_TX_SLOT_BUSY) == 0
 		|| (sc->sc_txq[r].slot_state[seq] & RTWX_TX_SLOT_RELEASED) != 0) {
 		sc->sc_stats.tx_bad_reports++;
@@ -510,7 +538,7 @@ rtwx_tx_frame(struct rtwx_softc* sc, struct mbuf* m, bool eapol,
 	uint8_t slot = ring->free[--ring->free_count];
 	ring->slot_state[slot] = RTWX_TX_SLOT_BUSY;
 
-	uint32_t offset = (r * RTWX_TX_SLOTS + slot) * RTWX_TX_SLOT_SIZE;
+	uint32_t offset = (rtwx_tx_ring_first_slot(r) + slot) * RTWX_TX_SLOT_SIZE;
 	uint8_t* wd = (uint8_t*)sc->sc_txbuf.vaddr + offset;
 	uint32_t paddr = (uint32_t)sc->sc_txbuf.paddr + offset;
 
@@ -568,7 +596,7 @@ rtwx_tx_stop(struct rtwx_softc* sc)
 			B_PRIu32 " retry limit, %" B_PRIu32 " lifetime, %" B_PRIu32
 			" dropped), %" B_PRIu32 " still in flight", kTxRingNames[r],
 			ring->queued, ring->released, ring->retry_limit, ring->lifetime,
-			ring->dropped, (uint32_t)(RTWX_TX_SLOTS - ring->free_count));
+			ring->dropped, (rtwx_tx_ring_slots(r) - ring->free_count));
 	}
 	rtwx_tx_reset(sc);
 }
@@ -585,7 +613,7 @@ rtwx_tx_check_stuck(struct rtwx_softc* sc)
 	for (int r = 0; r < RTWX_TX_RING_NUM; r++) {
 		struct rtwx_tx_ring* ring = &sc->sc_txq[r];
 		rtwx_tx_reclaim(sc, r);
-		if (ring->free_count == RTWX_TX_SLOTS
+		if (ring->free_count == rtwx_tx_ring_slots(r)
 			|| ring->released != ring->watch_released) {
 			ring->watch_released = ring->released;
 			ring->watch_ticks = 0;
@@ -594,7 +622,7 @@ rtwx_tx_check_stuck(struct rtwx_softc* sc)
 		if (++ring->watch_ticks >= RTWX_TX_STUCK_TICKS) {
 			RTWX_NOTE("tx %s: stuck, %" B_PRIu32 " frames in flight without "
 				"a release report for %u s", kTxRingNames[r],
-				(uint32_t)(RTWX_TX_SLOTS - ring->free_count),
+				(rtwx_tx_ring_slots(r) - ring->free_count),
 				RTWX_TX_STUCK_TICKS * RTWX_TRACK_PERIOD_MS / 1000);
 			return r;
 		}
@@ -618,7 +646,7 @@ rtwx_tx_log_rings(struct rtwx_softc* sc, const char* prefix)
 			"%s%s %" B_PRIu32 "/%" B_PRIu32 " in flight %" B_PRIu32 " full %"
 			B_PRIu32 " retry %" B_PRIu32 " life %" B_PRIu32 " drop %" B_PRIu32,
 			length == 0 ? "" : "; ", kTxRingNames[r], ring->queued,
-			ring->released, (uint32_t)(RTWX_TX_SLOTS - ring->free_count),
+			ring->released, (rtwx_tx_ring_slots(r) - ring->free_count),
 			ring->full, ring->retry_limit, ring->lifetime, ring->dropped);
 		if (length >= (int)sizeof(line))
 			break;
