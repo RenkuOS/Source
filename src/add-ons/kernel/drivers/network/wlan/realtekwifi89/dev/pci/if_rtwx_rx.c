@@ -54,6 +54,8 @@
 #define AX_RXD_RX_GI_LTF_MASK			GENMASK(27, 25)
 #define AX_RXD_BW_MASK					GENMASK(31, 30)
 #define AX_RXD_A1_MATCH					BIT(0)
+#define AX_RXD_SW_DEC					BIT(1)
+#define AX_RXD_HW_DEC					BIT(2)
 #define AX_RXD_CRC32_ERR				BIT(9)
 #define AX_RXD_ICV_ERR					BIT(10)
 #define AX_RXD_TYPE_MASK				GENMASK(1, 0)
@@ -125,6 +127,9 @@
 /* sizeof(struct rtw89_pci_rpp_fmt) (pci.h:1512-1514), rtw8852be.c:33 */
 #define RTW89_PCI_RPP_FMT_SIZE			4
 
+/* the CCMP MIC the hardware leaves behind a decrypted frame */
+#define RTWX_CCMP_MIC_LEN				8
+
 /* unhandled C2Hs logged at the default level before only counting */
 #define RTWX_C2H_UNHANDLED_LOGGED		16
 
@@ -190,6 +195,8 @@ rtwx_rx_query_desc(const uint8_t* buffer, uint32_t length,
 	desc->icv_err = (dword3 & AX_RXD_ICV_ERR) != 0;
 	desc->crc32_err = (dword3 & AX_RXD_CRC32_ERR) != 0;
 	desc->addr1_match = (dword3 & AX_RXD_A1_MATCH) != 0;
+	desc->hw_dec = (dword3 & AX_RXD_HW_DEC) != 0;
+	desc->sw_dec = (dword3 & AX_RXD_SW_DEC) != 0;
 
 	uint32_t rxdLength = desc->long_rxdesc
 		? RTW89_RXDESC_LONG_SIZE : RTW89_RXDESC_SHORT_SIZE;
@@ -373,7 +380,8 @@ rtwx_rx_deliver_pending(struct rtwx_softc* sc,
 		} else
 			sc->sc_stats.no_signal++;
 
-		rtwx_rx_deliver(sc, pending->m, rssi, pending->channel);
+		rtwx_rx_deliver(sc, pending->m, rssi, pending->channel,
+			pending->hw_decrypted);
 		pending->m = NULL;
 	}
 	sc->sc_pending_count = 0;
@@ -464,7 +472,24 @@ rtwx_rx_wifi(struct rtwx_softc* sc, const struct rtwx_rx_desc_info* desc,
 		sc->sc_curr_ppdu_cnt = desc->ppdu_cnt;
 	}
 
+	// rtw89_core_update_rx_status() (core.c:4351-4440): hardware decrypted
+	// unless the descriptor also asks for software decryption. The 8852B
+	// leaves the CCMP header and the MIC in the frame; net80211 checks the
+	// PN and strips the header (ieee80211_input_hwdecrypt()), and expects
+	// the driver to strip the MIC, as mac80211 does for rtw89.
+	bool hwDecrypted = desc->hw_dec && !desc->sw_dec;
 	uint32_t frameLength = length - IEEE80211_CRC_LEN;
+	if (hwDecrypted) {
+		const struct ieee80211_frame* wh = (const struct ieee80211_frame*)data;
+		if ((wh->i_fc[1] & IEEE80211_FC1_PROTECTED) != 0) {
+			if (frameLength < sizeof(struct ieee80211_frame_min)
+					+ RTWX_CCMP_MIC_LEN) {
+				sc->sc_stats.dropped++;
+				return;
+			}
+			frameLength -= RTWX_CCMP_MIC_LEN;
+		}
+	}
 	struct mbuf* m = MCLGETL(NULL, M_DONTWAIT, frameLength);
 	if (m == NULL) {
 		sc->sc_stats.dropped++;
@@ -476,14 +501,15 @@ rtwx_rx_wifi(struct rtwx_softc* sc, const struct rtwx_rx_desc_info* desc,
 	if (!desc->long_rxdesc
 		|| (BIT(desc->frame_type) & PPDU_FILTER_BITMAP) == 0) {
 		sc->sc_stats.no_signal++;
-		rtwx_rx_deliver(sc, m, RTWX_RSSI_UNKNOWN, sc->sc_chan.channel);
+		rtwx_rx_deliver(sc, m, RTWX_RSSI_UNKNOWN, sc->sc_chan.channel,
+			hwDecrypted);
 		return;
 	}
 
 	if (sc->sc_pending_count == RTWX_RX_PENDING_MAX) {
 		sc->sc_stats.no_signal++;
 		rtwx_rx_deliver(sc, sc->sc_pending[0].m, RTWX_RSSI_UNKNOWN,
-			sc->sc_pending[0].channel);
+			sc->sc_pending[0].channel, sc->sc_pending[0].hw_decrypted);
 		memmove(&sc->sc_pending[0], &sc->sc_pending[1],
 			(RTWX_RX_PENDING_MAX - 1) * sizeof(sc->sc_pending[0]));
 		sc->sc_pending_count--;
@@ -495,6 +521,7 @@ rtwx_rx_wifi(struct rtwx_softc* sc, const struct rtwx_rx_desc_info* desc,
 	pending->bw = desc->bw;
 	pending->gi_ltf = desc->gi_ltf;
 	pending->channel = sc->sc_chan.channel;
+	pending->hw_decrypted = hwDecrypted;
 }
 
 

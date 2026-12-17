@@ -93,6 +93,14 @@ extern bool rtwx_bringup;
 #define RTWX_TX_WD_AREA				128
 #define RTWX_TX_RATE_NONE			0xff
 
+/*!	A frame the hardware encrypts: its key's security CAM entry and the
+	CCMP header to put behind the 802.11 header.
+*/
+struct rtwx_tx_sec {
+	uint8_t				cam_index;
+	uint8_t				iv[8];
+};
+
 struct rtwx_tx_ring {
 	uint32_t			wp;			// next BD to fill
 	uint32_t			rp;			// next BD the hardware has not passed
@@ -128,6 +136,7 @@ struct rtwx_rx_pending {
 	uint8_t				bw;
 	uint8_t				gi_ltf;
 	uint8_t				channel;
+	bool				hw_decrypted;
 };
 
 #define RTWX_RX_PENDING_MAX			16
@@ -138,6 +147,11 @@ struct rtwx_rx_pending {
 #define RTWX_RX_JOIN_MAX			16383
 
 #define RTWX_BA_CAM_NUM				2		// static BA CAM entries, rtw8852b.c:1017
+
+/* security CAM entries used: a pairwise and up to three group keys need
+   four; the 8852B has 128 (rtw8852b.c:1016) */
+#define RTWX_SEC_CAM_NUM			8
+#define RTWX_HW_KEYS				8		// net80211 keys in the hardware
 
 #define RTWX_TRACK_PERIOD_MS		2000	// RTW89_TRACK_WORK_PERIOD, core.h
 #define RTWX_TX_STUCK_TICKS			3		// health checks without a release
@@ -192,6 +206,11 @@ struct rtwx_softc {
 		bool			valid;
 		uint8_t			tid;
 	}					sc_ba_cam[RTWX_BA_CAM_NUM];
+	uint8_t				sc_sec_cam_map;	// security CAM entries in use
+	struct {
+		struct ieee80211_key*	key;	// NULL: free
+		int				index;		// its security CAM entry
+	}					sc_hw_keys[RTWX_HW_KEYS];
 	uint8_t				sc_tx_basic_index;	// lowest basic rate of the BSS
 	uint8_t				sc_tx_supp_index;	// lowest rate the AP supports
 	bool				sc_ra_stbc;
@@ -472,12 +491,17 @@ status_t	rtwx_vif_disconnect(struct rtwx_softc* sc);
 int			rtwx_ba_cam(struct rtwx_softc* sc, bool valid, uint8_t tid,
 				uint16_t ssn, uint16_t bufferSize);
 void		rtwx_ba_reset(struct rtwx_softc* sc);
+int			rtwx_sec_key_install(struct rtwx_softc* sc, const uint8_t* key,
+				uint8_t keyId, bool pairwise);
+void		rtwx_sec_key_remove(struct rtwx_softc* sc, int index);
+void		rtwx_sec_reset(struct rtwx_softc* sc);
 
 /* if_rtwx_tx.c */
 void		rtwx_tx_reset(struct rtwx_softc* sc);
 bool		rtwx_tx_ring_available(struct rtwx_softc* sc, int ring);
 void		rtwx_tx_release(struct rtwx_softc* sc, uint32_t rpp);
-int			rtwx_tx_frame(struct rtwx_softc* sc, struct mbuf* m, bool eapol);
+int			rtwx_tx_frame(struct rtwx_softc* sc, struct mbuf* m, bool eapol,
+				const struct rtwx_tx_sec* sec);
 void		rtwx_tx_stop(struct rtwx_softc* sc);
 int			rtwx_tx_check_stuck(struct rtwx_softc* sc);
 
@@ -486,7 +510,7 @@ int			rtwx_intr_check(device_t dev);
 void		rtwx_tx_resume(struct rtwx_softc* sc);
 void		rtwx_restart_request(struct rtwx_softc* sc, const char* reason);
 void		rtwx_rx_deliver(struct rtwx_softc* sc, struct mbuf* m, int rssi,
-				uint8_t channel);
+				uint8_t channel, bool hwDecrypted);
 
 /* if_rtwx_mac.c */
 status_t	rtwx_mac_dmac_pre_init(struct rtwx_softc* sc);

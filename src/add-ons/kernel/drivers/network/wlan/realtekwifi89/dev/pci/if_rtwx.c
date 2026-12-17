@@ -106,6 +106,15 @@
 #endif
 
 int rtwx_debug = RTWX_DEBUG_LEVEL;
+
+/*!	CCMP in the hardware (security CAM); 0 leaves every key to net80211's
+	software crypto, as before.
+*/
+#ifndef RTWX_HW_CRYPTO
+#	define RTWX_HW_CRYPTO			1
+#endif
+
+int rtwx_hw_crypto = RTWX_HW_CRYPTO;
 bool rtwx_bringup = false;
 
 
@@ -1185,9 +1194,35 @@ rtwx_check_port(struct rtwx_softc* sc)
 }
 
 
-/*!	ic_set_key and ic_delete_key: no key goes to the hardware; net80211's
-	software crypto handles them (ieee80211_set_key(), as mwx_set_key()
-	also calls it). Logged as handshake progress.
+static int
+rtwx_hw_key_find(struct rtwx_softc* sc, const struct ieee80211_key* k)
+{
+	for (int i = 0; i < RTWX_HW_KEYS; i++) {
+		if (sc->sc_hw_keys[i].key == k)
+			return i;
+	}
+	return -1;
+}
+
+
+/*!	Forgets the keys in the hardware (the station left or the chip
+	stopped); net80211's software state stays.
+*/
+static void
+rtwx_hw_keys_reset(struct rtwx_softc* sc)
+{
+	memset(sc->sc_hw_keys, 0, sizeof(sc->sc_hw_keys));
+	rtwx_sec_reset(sc);
+}
+
+
+/*!	ic_set_key: net80211's software state is always set up
+	(ieee80211_set_key(), as mwx_set_key() also calls it), so a frame the
+	hardware did not decrypt, or a cipher it is not given, still works. A
+	CCMP pairwise or group key also goes to the security CAM, as
+	rtw89_ops_set_key() with rtw89_cam_sec_key_add() (cam.c:465-535) does;
+	TKIP and WEP stay in software (the 8852B has no hw_tkip_crypto), as do
+	integrity group keys. Logged as handshake progress.
 */
 static int
 rtwx_set_key(struct ieee80211com* ic, struct ieee80211_node* ni,
@@ -1195,30 +1230,68 @@ rtwx_set_key(struct ieee80211com* ic, struct ieee80211_node* ni,
 {
 	struct rtwx_softc* sc = ic->ic_softc;
 	int error = ieee80211_set_key(ic, ni, k);
+	int index = -1;
 
-	RTWX_NOTE("key: %s key %u, cipher 0x%x, installed for software crypto%s",
-		(k->k_flags & IEEE80211_KEY_GROUP) != 0 ? "group" : "pairwise",
-		k->k_id, k->k_cipher, error == 0 ? "" : " (failed)");
+	if (error == 0 && rtwx_hw_crypto != 0 && sc->sc_associated
+		&& k->k_cipher == IEEE80211_CIPHER_CCMP
+		&& (k->k_flags & IEEE80211_KEY_IGTK) == 0) {
+		int slot = rtwx_hw_key_find(sc, k);
+		if (slot >= 0) {
+			rtwx_sec_key_remove(sc, sc->sc_hw_keys[slot].index);
+			sc->sc_hw_keys[slot].key = NULL;
+		}
+		slot = rtwx_hw_key_find(sc, NULL);
+		if (slot >= 0) {
+			index = rtwx_sec_key_install(sc, k->k_key, k->k_id,
+				(k->k_flags & IEEE80211_KEY_GROUP) == 0);
+			if (index >= 0) {
+				sc->sc_hw_keys[slot].key = k;
+				sc->sc_hw_keys[slot].index = index;
+			}
+		}
+	}
+
+	if (index >= 0) {
+		RTWX_NOTE("key: %s key %u, CCMP, in the hardware (security CAM %d)",
+			(k->k_flags & IEEE80211_KEY_GROUP) != 0 ? "group" : "pairwise",
+			k->k_id, index);
+	} else {
+		RTWX_NOTE("key: %s key %u, cipher 0x%x, software crypto%s",
+			(k->k_flags & IEEE80211_KEY_GROUP) != 0 ? "group" : "pairwise",
+			k->k_id, k->k_cipher, error == 0 ? "" : " (failed)");
+	}
 	rtwx_check_port(sc);
 	return error;
 }
 
 
+/*!	ic_delete_key: out of the hardware (rtw89_cam_sec_key_del()) while the
+	chip runs, then out of net80211's software state.
+*/
 static void
 rtwx_delete_key(struct ieee80211com* ic, struct ieee80211_node* ni,
 	struct ieee80211_key* k)
 {
+	struct rtwx_softc* sc = ic->ic_softc;
+	int slot = rtwx_hw_key_find(sc, k);
+
+	if (slot >= 0) {
+		if (sc->sc_running)
+			rtwx_sec_key_remove(sc, sc->sc_hw_keys[slot].index);
+		sc->sc_hw_keys[slot].key = NULL;
+	}
 	ieee80211_delete_key(ic, ni, k);
 }
 
 
 /*!	Hands a received 802.11 frame (without FCS) to net80211, with the
 	signal in dBm (ic_max_rssi is 0) and the channel the radio was on.
-	Protected frames are decrypted by net80211 (no IEEE80211_RXI_HWDEC).
+	A frame the hardware decrypted is marked IEEE80211_RXI_HWDEC; net80211
+	decrypts the others.
 */
 void
 rtwx_rx_deliver(struct rtwx_softc* sc, struct mbuf* m, int rssi,
-	uint8_t channel)
+	uint8_t channel, bool hwDecrypted)
 {
 	struct ieee80211com* ic = &sc->sc_ic;
 	struct ifnet* ifp = &ic->ic_if;
@@ -1246,6 +1319,8 @@ rtwx_rx_deliver(struct rtwx_softc* sc, struct mbuf* m, int rssi,
 	memset(&rxi, 0, sizeof(rxi));
 	rxi.rxi_rssi = rssi;
 	rxi.rxi_chan = channel;
+	if (hwDecrypted)
+		rxi.rxi_flags |= IEEE80211_RXI_HWDEC;
 
 	if (rtwx_is_eapol(wh, m->m_len))
 		rtwx_log_handshake(sc, true);
@@ -1501,6 +1576,7 @@ rtwx_stop(struct ifnet* ifp)
 	sc->sc_scanning = false;
 	sc->sc_joined = sc->sc_associated = false;
 	rtwx_ba_reset(sc);
+	rtwx_hw_keys_reset(sc);
 
 	ifp->if_timer = 0;
 	ifp->if_flags &= ~IFF_RUNNING;
@@ -1579,9 +1655,26 @@ rtwx_start(struct ifnet* ifp)
 
 		const struct ieee80211_frame* wh
 			= mtod(m, const struct ieee80211_frame*);
+		struct rtwx_tx_sec sec;
+		const struct rtwx_tx_sec* secp = NULL;
 		if ((wh->i_fc[1] & IEEE80211_FC1_PROTECTED) != 0) {
 			struct ieee80211_key* k = ieee80211_get_txkey(ic, wh, ni);
-			if ((m = ieee80211_encrypt(ic, m, k)) == NULL) {
+			int slot = rtwx_hw_key_find(sc, k);
+			if (slot >= 0) {
+				// the CCMP header ieee80211_ccmp_encrypt() would write;
+				// the hardware encrypts and adds the MIC
+				uint64_t pn = ++k->k_tsc;
+				sec.cam_index = sc->sc_hw_keys[slot].index;
+				sec.iv[0] = pn;
+				sec.iv[1] = pn >> 8;
+				sec.iv[2] = 0;
+				sec.iv[3] = k->k_id << 6 | IEEE80211_WEP_EXTIV;
+				sec.iv[4] = pn >> 16;
+				sec.iv[5] = pn >> 24;
+				sec.iv[6] = pn >> 32;
+				sec.iv[7] = pn >> 40;
+				secp = &sec;
+			} else if ((m = ieee80211_encrypt(ic, m, k)) == NULL) {
 				ieee80211_release_node(ic, ni);
 				ifp->if_oerrors++;
 				continue;
@@ -1590,7 +1683,7 @@ rtwx_start(struct ifnet* ifp)
 
 		if (eapol)
 			rtwx_log_handshake(sc, false);
-		int error = rtwx_tx_frame(sc, m, eapol);
+		int error = rtwx_tx_frame(sc, m, eapol, secp);
 		ieee80211_release_node(ic, ni);
 		if (error != 0) {
 			sc->sc_stats.tx_dropped++;
@@ -2038,6 +2131,8 @@ rtwx_leave_bss(struct rtwx_softc* sc)
 	static const uint8_t kNoBssid[IEEE80211_ADDR_LEN];
 
 	if (sc->sc_associated) {
+		// the keys leave with the address CAM the disconnect writes
+		rtwx_hw_keys_reset(sc);
 		status_t status = rtwx_vif_disconnect(sc);
 		RTWX_NOTE("leave: %s%s%s", ether_sprintf(sc->sc_vif.bssid),
 			status == B_OK ? "" : ", disconnect: ",

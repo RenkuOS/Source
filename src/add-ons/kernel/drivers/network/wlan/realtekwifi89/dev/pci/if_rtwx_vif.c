@@ -60,6 +60,8 @@
 #define H2C_CL_OUTSRC_RA				0x1
 #define H2C_FUNC_OUTSRC_RA_MACIDCFG		0x0
 #define H2C_FUNC_USR_EDCA				0xF
+#define H2C_CL_MAC_SEC_CAM				0xa
+#define H2C_FUNC_MAC_SEC_UPD			0x1
 #define H2C_CL_BA_CAM					0xc
 #define H2C_FUNC_MAC_BA_CAM				0x0
 
@@ -118,6 +120,8 @@
 #define ADDR_CAM_W8_TSF_SYNC			GENMASK(13, 11)
 #define ADDR_CAM_W9_AID12				GENMASK(11, 0)
 #define ADDR_CAM_W9_SEC_ENT_MODE		GENMASK(17, 16)
+#define ADDR_CAM_W9_SEC_ENT0_KEYID		GENMASK(19, 18)
+#define ADDR_CAM_W10_SEC_ENT_VALID		GENMASK(7, 0)
 #define ADDR_CAM_W12_BSSID_IDX			GENMASK(7, 0)
 #define ADDR_CAM_W12_BSSID_OFFSET		GENMASK(15, 8)
 #define ADDR_CAM_W12_BSSID_LEN			GENMASK(23, 16)
@@ -164,6 +168,11 @@
 #define RA_MASK_VHT_2SS_RATES			0x00000003ff000000ULL
 #define RA_FLOOR_TABLE_SIZE				7
 #define RA_FLOOR_UP_GAP					3
+
+/* the security CAM key H2C (fw.h:496-543, 4671; cam.c:10) */
+#define H2C_SEC_CAM_LEN					24
+#define RTW89_SEC_CAM_LEN				20
+#define RTW89_SEC_KEY_TYPE_CCMP128		6		/* core.h:321 */
 
 /* rtw89_fw_h2c_set_edca() (fw.c:5273-5300, fw.h:546-573) */
 #define H2C_EDCA_LEN					12
@@ -396,8 +405,9 @@ rtwx_cam_addr_hash(const uint8_t* address)
 /*!	rtw89_fw_h2c_cam() (fw.c:2322-2376) for the interface's own entry, with
 	rtw89_cam_fill_addr_cam_info() and rtw89_cam_fill_bssid_cam_info()
 	(cam.c:763-928): address CAM 0 (our address as SMA, the BSSID as TMA,
-	MAC ID 0, port 0, the AID once associated) and BSSID CAM 0. The AX
-	format (v0) has no update mode field.
+	MAC ID 0, port 0, the AID once associated, the security CAM entries
+	of the keys) and BSSID CAM 0. The AX format (v0) has no update mode
+	field.
 */
 status_t
 rtwx_fw_h2c_cam(struct rtwx_softc* sc)
@@ -426,9 +436,18 @@ rtwx_fw_h2c_cam(struct rtwx_softc* sc)
 	w[8] = htole32(FIELD_PREP(ADDR_CAM_W8_PORT_INT, vif->port)
 		| FIELD_PREP(ADDR_CAM_W8_TSF_SYNC, vif->port)
 		| FIELD_PREP(ADDR_CAM_W8_MACID, vif->mac_id));
+	uint32_t keyIds = 0;
+	for (int i = 0; i < 7; i++)
+		keyIds |= (uint32_t)(vif->sec_ent_keyid[i] & 0x3) << (i * 2);
 	w[9] = htole32((vif->net_type == RTW89_NET_TYPE_INFRA
 			? FIELD_PREP(ADDR_CAM_W9_AID12, vif->aid & 0xfff) : 0)
-		| FIELD_PREP(ADDR_CAM_W9_SEC_ENT_MODE, RTW89_ADDR_CAM_SEC_NORMAL));
+		| FIELD_PREP(ADDR_CAM_W9_SEC_ENT_MODE, RTW89_ADDR_CAM_SEC_NORMAL)
+		| keyIds << __builtin_ctz(ADDR_CAM_W9_SEC_ENT0_KEYID));
+	w[10] = htole32(FIELD_PREP(ADDR_CAM_W10_SEC_ENT_VALID, vif->sec_ent_valid)
+		| (uint32_t)vif->sec_ent[0] << 8 | (uint32_t)vif->sec_ent[1] << 16
+		| (uint32_t)vif->sec_ent[2] << 24);
+	w[11] = htole32(vif->sec_ent[3] | vif->sec_ent[4] << 8
+		| vif->sec_ent[5] << 16 | (uint32_t)vif->sec_ent[6] << 24);
 	w[12] = htole32(FIELD_PREP(ADDR_CAM_W12_BSSID_IDX, 0)
 		| FIELD_PREP(ADDR_CAM_W12_BSSID_OFFSET, 0)
 		| FIELD_PREP(ADDR_CAM_W12_BSSID_LEN, BSSID_CAM_ENT_SIZE));
@@ -884,4 +903,105 @@ void
 rtwx_ba_reset(struct rtwx_softc* sc)
 {
 	memset(sc->sc_ba_cam, 0, sizeof(sc->sc_ba_cam));
+}
+
+
+//	#pragma mark - security CAM (cam.c:12-130, 140-300, 399-570)
+
+
+/*!	rtw89_cam_get_sec_key_cmd() and rtw89_cam_send_sec_key_cmd() (cam.c:
+	12-100) for a 128-bit CCMP key in security CAM entry \a index.
+*/
+static status_t
+rtwx_fw_h2c_sec_key(struct rtwx_softc* sc, uint8_t index, const uint8_t* key)
+{
+	uint32_t w[H2C_SEC_CAM_LEN / 4];
+
+	memset(w, 0, sizeof(w));
+	w[0] = htole32(FIELD_PREP(GENMASK(7, 0), index)
+		| FIELD_PREP(GENMASK(15, 8), 0)						// offset
+		| FIELD_PREP(GENMASK(23, 16), RTW89_SEC_CAM_LEN));
+	w[1] = htole32(FIELD_PREP(GENMASK(3, 0), RTW89_SEC_KEY_TYPE_CCMP128));
+	for (int i = 0; i < 4; i++)
+		w[2 + i] = htole32(le32dec(key + i * 4));
+	return rtwx_vif_h2c_mac(sc, H2C_CL_MAC_SEC_CAM, H2C_FUNC_MAC_SEC_UPD,
+		true, false, w, sizeof(w));
+}
+
+
+/*!	rtw89_cam_sec_key_install() with rtw89_cam_get_avail_sec_cam(),
+	rtw89_cam_get_addr_cam_key_idx() and __rtw89_cam_attach_sec_cam()
+	(cam.c:102-290, 399-463) for a CCMP key of the station: a free
+	security CAM entry gets the key, a free slot of the address CAM (0-1
+	for a pairwise, 2-4 for a group key, RTW89_ADDR_CAM_SEC_NORMAL) points
+	at it with its key ID, and the address CAM goes to the firmware.
+	Returns the security CAM entry, or -1.
+*/
+int
+rtwx_sec_key_install(struct rtwx_softc* sc, const uint8_t* key,
+	uint8_t keyId, bool pairwise)
+{
+	struct rtwx_vif* vif = &sc->sc_vif;
+	int index = -1;
+	for (int i = 0; i < RTWX_SEC_CAM_NUM; i++) {
+		if ((sc->sc_sec_cam_map & (1u << i)) == 0) {
+			index = i;
+			break;
+		}
+	}
+	int slot = -1;
+	for (int i = pairwise ? 0 : 2; i <= (pairwise ? 1 : 4); i++) {
+		if ((vif->sec_ent_valid & (1u << i)) == 0) {
+			slot = i;
+			break;
+		}
+	}
+	if (index < 0 || slot < 0)
+		return -1;
+
+	if (rtwx_fw_h2c_sec_key(sc, index, key) != B_OK)
+		return -1;
+	sc->sc_sec_cam_map |= 1u << index;
+
+	vif->sec_ent_keyid[slot] = keyId;
+	vif->sec_ent[slot] = index;
+	vif->sec_ent_valid |= 1u << slot;
+	if (rtwx_fw_h2c_cam(sc) != B_OK) {
+		vif->sec_ent_valid &= ~(1u << slot);
+		sc->sc_sec_cam_map &= ~(1u << index);
+		return -1;
+	}
+	return index;
+}
+
+
+/*!	rtw89_cam_sec_key_del() with __rtw89_cam_detach_sec_cam() (cam.c:
+	215-246, 537-566): the address CAM slots pointing at security CAM
+	entry \a index are cleared, the address CAM goes to the firmware, and
+	the entry is free again (rtw89 does not clear the key itself).
+*/
+void
+rtwx_sec_key_remove(struct rtwx_softc* sc, int index)
+{
+	struct rtwx_vif* vif = &sc->sc_vif;
+
+	if (index < 0 || index >= RTWX_SEC_CAM_NUM)
+		return;
+	for (int i = 0; i < 7; i++) {
+		if ((vif->sec_ent_valid & (1u << i)) != 0 && vif->sec_ent[i] == index)
+			vif->sec_ent_valid &= ~(1u << i);
+	}
+	rtwx_fw_h2c_cam(sc);
+	sc->sc_sec_cam_map &= ~(1u << index);
+}
+
+
+/*!	Forgets every key on the chip side, for a station that left (the
+	address CAM is written by the disconnect) or a chip that stopped.
+*/
+void
+rtwx_sec_reset(struct rtwx_softc* sc)
+{
+	sc->sc_vif.sec_ent_valid = 0;
+	sc->sc_sec_cam_map = 0;
 }

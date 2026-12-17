@@ -60,6 +60,11 @@
 #define RTW89_TXWD_INFO0_DATA_LDPC		BIT(11)
 #define RTW89_TXWD_INFO0_DISDATAFB		BIT(10)
 #define RTW89_TXWD_INFO1_DATA_RTY_LOWEST_RATE	GENMASK(24, 16)
+#define RTW89_TXWD_INFO2_SEC_TYPE		GENMASK(12, 9)
+#define RTW89_TXWD_INFO2_SEC_HW_ENC		BIT(8)
+#define RTW89_TXWD_INFO2_SEC_CAM_IDX	GENMASK(7, 0)
+#define RTW89_SEC_KEY_TYPE_CCMP128		6		/* core.h:321 */
+#define RTWX_CCMP_HDRLEN				8		/* IEEE80211_CCMP_HDRLEN */
 #define RTW89_TXWD_INFO4_HW_RTS_EN		BIT(31)
 #define RTW89_TXWD_INFO4_RTS_EN			BIT(27)
 
@@ -133,6 +138,9 @@ struct rtwx_tx_desc {
 	uint16_t	data_retry_lowest_rate;
 	bool		stbc;
 	bool		ldpc;
+	bool		sec_en;
+	uint8_t		sec_type;
+	uint8_t		sec_cam_idx;
 };
 
 
@@ -176,6 +184,9 @@ rtwx_tx_fill_txdesc(const struct rtwx_tx_desc* desc, uint8_t* wd)
 		| (desc->dis_data_fb ? RTW89_TXWD_INFO0_DISDATAFB : 0));
 	info[1] = htole32(FIELD_PREP(RTW89_TXWD_INFO1_DATA_RTY_LOWEST_RATE,
 		desc->data_retry_lowest_rate));
+	info[2] = htole32(FIELD_PREP(RTW89_TXWD_INFO2_SEC_TYPE, desc->sec_type)
+		| (desc->sec_en ? RTW89_TXWD_INFO2_SEC_HW_ENC : 0)
+		| FIELD_PREP(RTW89_TXWD_INFO2_SEC_CAM_IDX, desc->sec_cam_idx));
 	info[4] = htole32((desc->is_bmc ? 0 : RTW89_TXWD_INFO4_RTS_EN)
 		| RTW89_TXWD_INFO4_HW_RTS_EN);
 }
@@ -395,18 +406,26 @@ rtwx_tx_is_bmc(const struct ieee80211_frame* wh)
 	sends without a block ack agreement, to BE), with the rate chosen by
 	the firmware. \a eapol marks an EAPOL frame (rtw89's PACKET_EAPOL:
 	no aggregation, "bk"); it also goes to VO at the lowest rate, as
-	mac80211 gives control port frames priority 7. Returns ENOBUFS if the
-	ring is full, EINVAL for a frame that does not fit a slot.
+	mac80211 gives control port frames priority 7. With \a sec, a
+	protected data frame is encrypted by the hardware: the CCMP header
+	(the IV mac80211 generates for the 8852B, which has no hardware
+	security header, cam.c:497-498) is put behind the 802.11 header and
+	the WD names the key's security CAM entry
+	(rtw89_core_tx_update_sec_key(), core.c:686-746); the hardware
+	appends the MIC. Returns ENOBUFS if the ring is full, EINVAL for a
+	frame that does not fit a slot.
 */
 int
-rtwx_tx_frame(struct rtwx_softc* sc, struct mbuf* m, bool eapol)
+rtwx_tx_frame(struct rtwx_softc* sc, struct mbuf* m, bool eapol,
+	const struct rtwx_tx_sec* sec)
 {
 	struct rtwx_tx_desc desc;
 	const struct ieee80211_frame* wh;
 	uint32_t length = m->m_pkthdr.len;
+	uint32_t extra = sec != NULL ? RTWX_CCMP_HDRLEN : 0;
 
 	if (length < sizeof(struct ieee80211_frame_min)
-		|| length > RTWX_TX_SLOT_SIZE - RTWX_TX_WD_AREA) {
+		|| length + extra > RTWX_TX_SLOT_SIZE - RTWX_TX_WD_AREA) {
 		m_freem(m);
 		return EINVAL;
 	}
@@ -418,7 +437,7 @@ rtwx_tx_frame(struct rtwx_softc* sc, struct mbuf* m, bool eapol)
 	wh = mtod(m, const struct ieee80211_frame*);
 
 	memset(&desc, 0, sizeof(desc));
-	desc.pkt_size = length;
+	desc.pkt_size = length + extra;
 	desc.mac_id = 0;
 	desc.seq = le16toh(*(const uint16_t*)wh->i_seq)
 		>> IEEE80211_SEQ_SEQ_SHIFT;
@@ -433,6 +452,12 @@ rtwx_tx_frame(struct rtwx_softc* sc, struct mbuf* m, bool eapol)
 			|| subtype == (IEEE80211_FC0_SUBTYPE_QOS
 				| IEEE80211_FC0_SUBTYPE_NODATA));
 
+	if ((type != IEEE80211_FC0_TYPE_DATA || null) && sec != NULL) {
+		// protected management frames are encrypted in software, as
+		// rtw89 does without hw_mgmt_tx_encrypt (cam.c:497-498)
+		m_freem(m);
+		return EINVAL;
+	}
 	if (type != IEEE80211_FC0_TYPE_DATA || null) {
 		// rtw89_core_tx_update_mgmt_info() (core.c:906-940)
 		desc.qsel = RTW89_TX_QSEL_B0_MGMT;
@@ -462,6 +487,11 @@ rtwx_tx_frame(struct rtwx_softc* sc, struct mbuf* m, bool eapol)
 		desc.ldpc = sc->sc_ra_ldpc;
 		desc.data_retry_lowest_rate = rtwx_tx_rate(sc, sc->sc_tx_supp_index);
 		desc.hdr_llc_len = ieee80211_get_hdrlen(wh) >> 1;
+		if (sec != NULL) {
+			desc.sec_en = true;
+			desc.sec_type = RTW89_SEC_KEY_TYPE_CCMP128;
+			desc.sec_cam_idx = sec->cam_index;
+		}
 	}
 	desc.ch_dma = rtwx_tx_ch_of_qsel(desc.qsel);
 
@@ -482,7 +512,15 @@ rtwx_tx_frame(struct rtwx_softc* sc, struct mbuf* m, bool eapol)
 	uint8_t* wd = (uint8_t*)sc->sc_txbuf.vaddr + offset;
 	uint32_t paddr = (uint32_t)sc->sc_txbuf.paddr + offset;
 
-	m_copydata(m, 0, length, (caddr_t)(wd + RTWX_TX_WD_AREA));
+	uint8_t* frame = wd + RTWX_TX_WD_AREA;
+	if (sec != NULL) {
+		int header = ieee80211_get_hdrlen(wh);
+		m_copydata(m, 0, header, (caddr_t)frame);
+		memcpy(frame + header, sec->iv, RTWX_CCMP_HDRLEN);
+		m_copydata(m, header, length - header,
+			(caddr_t)(frame + header + RTWX_CCMP_HDRLEN));
+	} else
+		m_copydata(m, 0, length, (caddr_t)frame);
 	m_freem(m);
 	wh = NULL;
 
@@ -492,7 +530,7 @@ rtwx_tx_frame(struct rtwx_softc* sc, struct mbuf* m, bool eapol)
 	wp[0] = htole16(slot | RTW89_PCI_TXWP_VALID);
 	wp[1] = wp[2] = wp[3] = 0;
 	uint8_t* addr = (uint8_t*)(wp + 4);
-	*(uint16_t*)addr = htole16(length);
+	*(uint16_t*)addr = htole16(length + extra);
 	*(uint16_t*)(addr + 2) = htole16(RTW89_PCI_ADDR_MSDU_LS
 		| RTW89_PCI_ADDR_NUM(1));
 	*(uint32_t*)(addr + 4) = htole32(paddr + RTWX_TX_WD_AREA);
@@ -504,8 +542,9 @@ rtwx_tx_frame(struct rtwx_softc* sc, struct mbuf* m, bool eapol)
 		: ring->wp - 1, paddr, RTWX_TX_WD_LEN, ring->wp);
 	ring->queued++;
 
-	RTWX_DPRINTF(3, "tx %s: slot %u, fc 0x%02x%02x len %u seq %u rate 0x%x%s",
-		kTxRingNames[r], slot, fc0, fc1, length, desc.seq,
+	RTWX_DPRINTF(3, "tx %s: slot %u, fc 0x%02x%02x len %u seq %u%s rate 0x%x%s",
+		kTxRingNames[r], slot, fc0, fc1, length + extra, desc.seq,
+		sec != NULL ? " hw-ccmp" : "",
 		desc.use_rate ? desc.data_rate : desc.data_retry_lowest_rate,
 		desc.use_rate ? "" : " (RA)");
 	return 0;

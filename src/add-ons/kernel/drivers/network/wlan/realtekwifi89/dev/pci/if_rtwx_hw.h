@@ -65,6 +65,8 @@ struct rtwx_rx_desc_info {
 	bool		icv_err;
 	bool		crc32_err;
 	bool		addr1_match;
+	bool		hw_dec;
+	bool		sw_dec;
 	uint8_t		frame_type;
 	uint32_t	offset;			// of the payload, from the buffer start
 };
@@ -113,6 +115,11 @@ struct rtwx_vif {
 	uint16_t			aid;
 	uint16_t			beacon_int;		// TU, from the BSS
 	uint8_t				dtim;
+	// the security CAM entries of the address CAM (struct
+	// rtw89_addr_cam_entry, core.h:4576-4600): 0-1 pairwise, 2-4 group
+	uint8_t				sec_ent_valid;
+	uint8_t				sec_ent[7];
+	uint8_t				sec_ent_keyid[7];
 };
 
 
