@@ -2687,6 +2687,10 @@ rtwx_attach(device_t dev)
 	memcpy(ifp->if_xname, gDriverName, IFNAMSIZ);
 
 	if_attach(ifp);
+	// OpenBSD's default send queue (IFQ_MAXLEN, net/ifq.h: 256) instead of
+	// the 50 Haiku's if_attach() sets: a download's TCP ACKs fill 50 while
+	// the BE ring waits for release reports, and senders get ENOBUFS
+	ifq_set_maxlen(&ifp->if_snd, RTWX_IFQ_MAXLEN);
 	ieee80211_ifattach(ifp);
 	ieee80211_media_init(ifp, rtwx_media_change, ieee80211_media_status);
 	IEEE80211_ADDR_COPY(IF_LLADDR(ifp), ic->ic_myaddr);

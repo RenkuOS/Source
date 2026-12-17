@@ -89,6 +89,7 @@ extern bool rtwx_bringup;
 #define RTWX_TX_RING_NUM			5
 #define RTWX_TX_RING_MGMT			4
 #define RTWX_TX_SLOTS				64
+#define RTWX_IFQ_MAXLEN				256		// OpenBSD's IFQ_MAXLEN
 #define RTWX_TX_SLOT_SIZE			2048
 #define RTWX_TX_WD_AREA				128
 #define RTWX_TX_RATE_NONE			0xff
