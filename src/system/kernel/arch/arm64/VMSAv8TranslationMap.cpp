@@ -942,7 +942,37 @@ VMSAv8TranslationMap::Protect(addr_t start, addr_t end, uint32 attributes, uint3
 	ProcessRange(fPageTable, fInitialLevel, start, size, nullptr,
 		[=](uint64_t* ptePtr, uint64_t effectiveVa) {
 			ASSERT(effectiveVa <= end);
-			phys_addr_t pa = *ptePtr & kPteAddrMask;
+			uint64_t pte = atomic_get64((int64_t*)ptePtr);
+
+			// Make the page coherent for instruction fetch before the PTE
+			// allows execution, so that no CPU can fetch stale instructions
+			// through it. The map lock keeps the output address stable; only
+			// the access and dirty bits can change meanwhile.
+			//
+			// Callers don't necessarily hold the cache lock of the page here
+			// (e.g. the vnode cache below a private file mapping), so only
+			// Map() sets icache_synced. A page mapped by this map can't leave
+			// its cache meanwhile. Write access is only granted to pages of
+			// the area's own cache, with that cache locked:
+			// vm_set_area_protection(), set_memory_protection(), and
+			// vm_soft_fault(), which first copies a lower cache's page it is
+			// to write. So the flag is only cleared with the page's cache
+			// locked. The other callers grant no write access
+			// (vm_copy_on_write_area()) or map no file cache pages
+			// (vm_map_physical_memory(), vm_set_area_memory_type()).
+			const bool executable
+				= (attributes & (B_EXECUTE_AREA | B_KERNEL_EXECUTE_AREA)) != 0;
+			const bool writable
+				= (attributes & (B_WRITE_AREA | B_KERNEL_WRITE_AREA)) != 0;
+			if ((pte & kPteValidMask) != 0 && (executable || writable)) {
+				phys_addr_t pa = pte & kPteAddrMask;
+				vm_page* page = icache_tracked_page(pa);
+				if (writable && page != NULL && page->icache_synced)
+					page->icache_synced = false;
+
+				if (executable && (page == NULL || !page->icache_synced))
+					arch_cpu_sync_icache((void*)(KERNEL_PMAP_BASE + pa), B_PAGE_SIZE);
+			}
 
 			// We need to use an atomic compare-swap loop because we must
 			// need to clear somes bits while setting others.
@@ -982,33 +1012,6 @@ VMSAv8TranslationMap::Protect(addr_t start, addr_t end, uint32 attributes, uint3
 						break;
 					}
 				}
-			}
-
-			if (pa == 0)
-				return;
-
-			// Callers don't necessarily hold the cache lock of the page here
-			// (e.g. the vnode cache below a private file mapping), so only
-			// Map() sets icache_synced. A page mapped by this map can't leave
-			// its cache meanwhile. Write access is only granted to pages of
-			// the area's own cache, with that cache locked:
-			// vm_set_area_protection(), set_memory_protection(), and
-			// vm_soft_fault(), which first copies a lower cache's page it is
-			// to write. So the flag is only cleared with the page's cache
-			// locked. The other callers grant no write access
-			// (vm_copy_on_write_area()) or map no file cache pages
-			// (vm_map_physical_memory(), vm_set_area_memory_type()).
-			const bool executable
-				= (attributes & (B_EXECUTE_AREA | B_KERNEL_EXECUTE_AREA)) != 0;
-			const bool writable
-				= (attributes & (B_WRITE_AREA | B_KERNEL_WRITE_AREA)) != 0;
-			if (executable || writable) {
-				vm_page* page = icache_tracked_page(pa);
-				if (writable && page != NULL && page->icache_synced)
-					page->icache_synced = false;
-
-				if (executable && (page == NULL || !page->icache_synced))
-					arch_cpu_sync_icache((void*)(KERNEL_PMAP_BASE + pa), B_PAGE_SIZE);
 			}
 		});
 
