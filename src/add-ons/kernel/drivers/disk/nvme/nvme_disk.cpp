@@ -652,8 +652,10 @@ await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair,
 			return;
 
 		if (info->polling > 0) {
-			entry.Wait(B_RELATIVE_TIMEOUT, min_c(5 * 1000 * 1000,
-				(1 << timeouts) * 1000));
+			if (entry.Wait(B_RELATIVE_TIMEOUT, min_c(5 * 1000 * 1000,
+					(1 << timeouts) * 1000)) != B_OK) {
+				nvme_ctrlr_flush_posted_writes(info->ctrlr);
+			}
 			if (timeouts < 12)
 				timeouts++;
 		} else if (entry.Wait(B_RELATIVE_TIMEOUT, 5 * 1000 * 1000) != B_OK) {
@@ -663,6 +665,11 @@ await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair,
 			// generate interrupts at all.
 
 			TRACE_ERROR("timed out waiting for interrupt!\n");
+
+			// The completion may only be held up on its way to memory, see
+			// nvme_ctrlr_flush_posted_writes(). It can still take a moment
+			// to arrive then; the polling below finds it.
+			nvme_ctrlr_flush_posted_writes(info->ctrlr);
 
 			info->polling++;
 			if (info->polling > 0) {
