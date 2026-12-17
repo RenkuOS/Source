@@ -551,43 +551,54 @@ L2capEndpoint::ReceiveData(net_buffer* buffer)
 L2capEndpoint::_ConfigTimer(net_timer* timer, void* _endpoint)
 {
 	L2capEndpoint* endpoint = (L2capEndpoint*)_endpoint;
+	net_socket* socket = endpoint->socket;
 
-	MutexLocker locker(endpoint->fLock);
-	if (!locker.IsLocked())
+	// Ending the channel unbinds it. Once its listener is closed, that
+	// binding can be the only reference left to a child not yet accepted,
+	// and the endpoint would be deleted right there, on this thread, with
+	// fLock held (the destructor locks it again). A reference of ours,
+	// released with the lock dropped, keeps it until then. It fails if the
+	// socket is already going away: its teardown waits for this timer.
+	if (!gSocketModule->acquire_socket(socket))
 		return;
 
-	if (endpoint->fState == WAIT_FOR_SECURITY) {
-		if (!endpoint->_SecurityWait()
-			|| !gSocketModule->has_parent(endpoint->socket))
-			return;
-
-		// Refused, and never accepted: nobody would ever close it, and it
-		// would keep a place of the listener's backlog. Aborted as TCP does
-		// it, taking a reference first and releasing it with the lock
-		// dropped: the parent's goes with set_aborted(), and the endpoint
-		// may be deleted with the last one.
-		net_socket* socket = endpoint->socket;
-		// the listener may be going away with its children
-		if (!gSocketModule->acquire_socket(socket))
-			return;
-		locker.Unlock();
+	// A channel the device opened, refused before it was ever accepted:
+	// nobody would close it, and it would keep a place of the listener's
+	// backlog. Aborted as TCP does it, with the lock dropped: the parent's
+	// reference goes with set_aborted().
+	if (endpoint->_ConfigTimeout() && gSocketModule->has_parent(socket))
 		gSocketModule->set_aborted(socket);
-		gSocketModule->release_socket(socket);
-		return;
-	}
-	if (endpoint->fState != CONFIGURATION)
-		return;
 
-	if (endpoint->fConfigState.out < ConfigState::SENT)
-		endpoint->_SendChannelConfig();
-	else if (endpoint->fConfigState.out == ConfigState::SENT) {
-		if (endpoint->fConfigPending)
-			endpoint->_GiveUpConfiguration("still pending after ERTX");
-		else if (endpoint->fConfigRetries++ < 3)
-			endpoint->_SendChannelConfig();
+	gSocketModule->release_socket(socket);
+}
+
+
+/*!	The work of the configuration timer, under fLock. Returns whether the
+	channel was refused for the security of its link.
+*/
+bool
+L2capEndpoint::_ConfigTimeout()
+{
+	MutexLocker locker(fLock);
+	if (!locker.IsLocked())
+		return false;
+
+	if (fState == WAIT_FOR_SECURITY)
+		return _SecurityWait();
+	if (fState != CONFIGURATION)
+		return false;
+
+	if (fConfigState.out < ConfigState::SENT)
+		_SendChannelConfig();
+	else if (fConfigState.out == ConfigState::SENT) {
+		if (fConfigPending)
+			_GiveUpConfiguration("still pending after ERTX");
+		else if (fConfigRetries++ < 3)
+			_SendChannelConfig();
 		else
-			endpoint->_GiveUpConfiguration("not answered");
+			_GiveUpConfiguration("not answered");
 	}
+	return false;
 }
 
 

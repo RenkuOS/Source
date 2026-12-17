@@ -73,6 +73,7 @@ private:
 
 	static	void		_SendTimer(net_timer* timer, void* _endpoint);
 	static	void		_ConfigTimer(net_timer* timer, void* _endpoint);
+			bool		_ConfigTimeout();
 			void		_SendQueued();
 			bool		_DeviceHasRoom(size_t size);
 			void		_GiveUpConfiguration(const char* reason);
