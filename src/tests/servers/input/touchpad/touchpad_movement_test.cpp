@@ -9,11 +9,15 @@
 /*!	Tests input_server's touchpad movement maker (movement_maker.cpp) and
 	the HID touchpad unit helpers (hid_shared/TouchpadUnits.h):
 
-	- a PS/2 pad still moves the pointer exactly as before: the totals are
-	  those of the old code,
+	- a pad that reports no physical size (every PS/2 driver) still moves the
+	  pointer exactly as before: the totals are those of the old code,
+	- a pad that reports its physical size moves the pointer by the same
+	  amount per millimetre, however slowly or quickly the finger moves and
+	  whatever the resolution of the pad, and keeps still under a resting
+	  finger,
 	- on a pad without pressure, the tap sensitivity sets the longest touch
 	  that is still a tap, instead of being either "always" or "off",
-	- the conversion of HID tip pressure.
+	- the conversions of HID physical extents and tip pressure.
 
 	The tap tests snooze for the length of a touch, so they take about two
 	seconds.
@@ -135,7 +139,7 @@ swipe(TestPad& pad, uint32 x0, uint32 y0, int32 dx, int32 dy, int32 steps)
 }
 
 
-// #pragma mark - PS/2 pads
+// #pragma mark - pads without a physical size
 
 
 static touchpad_specs
@@ -159,7 +163,8 @@ static void
 test_legacy_unchanged()
 {
 	// The totals were measured with movement_maker.cpp of origin/main
-	// 91cb9c6f4e.
+	// 91cb9c6f4e, before the physical size was used. A pad that reports no
+	// physical size must keep them.
 	struct {
 		const char* name;
 		int32 dx, dy, steps;
@@ -195,22 +200,117 @@ test_legacy_tap_unchanged()
 }
 
 
-// #pragma mark - HID pads
+// #pragma mark - pads with a physical size
 
 
-//! A HID touchpad of 3000 x 1800 units, as TouchpadProtocolHandler gives it.
+//! A HID touchpad 120 x 72 mm with 25 units per millimetre.
 static touchpad_specs
-hid_specs()
+hid_specs(uint16 widthUnits = 3000, uint16 heightUnits = 1800,
+	uint16 widthTenthMM = 1200)
 {
 	touchpad_specs specs = {};
-	specs.edgeMotionWidth = 3000 * 55 / 4000;
-	specs.areaEndX = 3000;
-	specs.areaEndY = 1800;
+	specs.edgeMotionWidth = widthUnits * 55 / 4000;
+	specs.width = widthTenthMM;
+	specs.areaEndX = widthUnits;
+	specs.areaEndY = heightUnits;
 	// no pressure
 	specs.minPressure = 0;
 	specs.realMaxPressure = 0;
 	specs.maxPressure = 255;
 	return specs;
+}
+
+
+static void
+test_physical_mapping()
+{
+	// 85 Synaptics units per millimetre (Synaptics PS/2 TouchPad Interfacing
+	// Guide, section 3.2.4) divided by 12 per pointer unit: 7.08 pointer units
+	// per millimetre, so 60 mm are 425.
+	const int32 kExpected = 60 * 85 / 12;
+
+	struct {
+		const char* name;
+		uint16 widthUnits, widthTenthMM;
+		int32 dx, steps;
+	} kCases[] = {
+		{ "25 units/mm, 1 unit per report", 3000, 1200, 1, 1500 },
+		{ "25 units/mm, 7 units per report", 3000, 1200, 7, 214 },
+		{ "25 units/mm, 150 units per report", 3000, 1200, 150, 10 },
+		{ "10 units/mm, 1 unit per report", 1200, 1200, 1, 600 },
+		{ "40 units/mm, 2 units per report", 4800, 1200, 2, 1200 },
+	};
+
+	for (size_t i = 0; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
+		TestPad pad(hid_specs(kCases[i].widthUnits, 1800,
+			kCases[i].widthTenthMM), 20);
+		Totals right = swipe(pad, 100, 900, kCases[i].dx, 0, kCases[i].steps);
+		Totals left = swipe(pad, 100 + kCases[i].dx * kCases[i].steps, 900,
+			-kCases[i].dx, 0, kCases[i].steps);
+		// The hysteresis holds back at most about one pointer unit.
+		int32 distance = kCases[i].dx * kCases[i].steps;
+		int32 expected = kExpected * distance
+			/ (60 * kCases[i].widthUnits / (kCases[i].widthTenthMM / 10));
+		check(abs(right.x - expected) <= 2 && abs(left.x + expected) <= 2
+				&& right.y == 0 && left.y == 0,
+			"physical mapping", "%s: moved %d / %d, expected %d",
+			kCases[i].name, right.x, left.x, expected);
+	}
+}
+
+
+static void
+test_physical_vertical()
+{
+	// The driver gives both axes the same resolution, so 30 mm are 212
+	// pointer units on y too. (The bottom 15 % of the pad scroll.)
+	TestPad pad(hid_specs(), 20);
+	Totals totals = swipe(pad, 1500, 400, 0, 3, 250);
+	check(abs(totals.y - 30 * 85 / 12) <= 2 && totals.x == 0,
+		"physical mapping, vertical", "moved %d, %d, expected 0, %d",
+		totals.x, totals.y, 30 * 85 / 12);
+}
+
+
+static void
+test_zero_delta_frames()
+{
+	// A diagonal that is mostly horizontal: y changes by 1 unit in only every
+	// fourth report. The old code dropped what y had gathered on each of the
+	// other reports, and the pointer went nearly horizontally.
+	TestPad pad(hid_specs(), 20);
+	Totals totals = {};
+	for (int32 i = 0; i <= 1200; i++) {
+		mouse_movement movement = pad.Touch(100 + i, 400 + i / 4);
+		totals.x += movement.xdelta;
+		totals.y += movement.ydelta;
+	}
+	pad.Lift();
+	// 1200 units are 48 mm, 300 units are 12 mm
+	check(abs(totals.x - 48 * 85 / 12) <= 2
+			&& abs(totals.y - 12 * 85 / 12) <= 2,
+		"accumulator across zero-delta reports", "moved %d, %d, expected %d, %d",
+		totals.x, totals.y, 48 * 85 / 12, 12 * 85 / 12);
+}
+
+
+static void
+test_resting_finger()
+{
+	// A finger that rests and wobbles by a unit (0.04 mm) does not move the
+	// pointer: what is kept of a pointer unit does not add up.
+	TestPad pad(hid_specs(), 20);
+	Totals totals = {};
+	static const int32 kNoise[] = { 0, 1, 0, -1, 1, 1, 0, -1, -1, 0 };
+	for (int32 i = 0; i < 200; i++) {
+		int32 n = kNoise[i % 10];
+		mouse_movement movement = pad.Touch(1500 + n, 900 - n);
+		if (movement.xdelta != 0 || movement.ydelta != 0)
+			totals.events++;
+	}
+	pad.Lift();
+	check(totals.events == 0, "resting finger",
+		"%d pointer movements from a resting finger", totals.events);
 }
 
 
@@ -256,10 +356,50 @@ test_tap_without_pressure()
 			buttons == 1 ? "tap" : "no tap");
 	}
 
+	// a touch that moves the pointer is no tap, however short
+	TestPad pad(hid_specs(), 50);
+	for (int32 i = 0; i < 10; i++)
+		pad.Touch(1000 + i * 10, 900);
+	mouse_movement up = pad.Lift();
+	check(up.buttons == 0, "tap without pressure", "4 mm swipe: %s",
+		up.buttons == 1 ? "tap" : "no tap");
 }
 
 
 // #pragma mark - HID units
+
+
+static void
+test_physical_size()
+{
+	struct {
+		const char* name;
+		int32 minimum, maximum;
+		uint8 exponent;
+		uint32 unit;
+		uint32 expected;
+	} kCases[] = {
+		// 0x11: centimetre, exponent nibble 0xe: -2
+		{ "cm, 10^-2", 0, 1200, 0x0e, 0x11, 1200 },
+		// exponent as a whole byte, as some descriptors give it
+		{ "cm, 10^-2 as a byte", 0, 1200, 0xfe, 0x11, 1200 },
+		{ "cm, 10^-1", 0, 106, 0x0f, 0x11, 1060 },
+		// 0x13: inch
+		{ "inch, 10^-3", 0, 4724, 0x0d, 0x13, 1199 },
+		{ "inch, 10^-2", 0, 472, 0x0e, 0x13, 1198 },
+		{ "no unit", 0, 1200, 0x0e, 0x00, 0 },
+		{ "not a length", 0, 1200, 0x0e, 0x101, 0 },
+		{ "no physical range", 0, 0, 0x0e, 0x11, 0 },
+		{ "too large", 0, 0x7fffffff, 0x00, 0x11, 0 },
+	};
+
+	for (size_t i = 0; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
+		uint32 size = hid_touchpad_physical_size(kCases[i].minimum,
+			kCases[i].maximum, kCases[i].exponent, kCases[i].unit);
+		check(size == kCases[i].expected, "HID physical size",
+			"%s: %u, expected %u", kCases[i].name, size, kCases[i].expected);
+	}
+}
 
 
 static void
@@ -317,7 +457,12 @@ main()
 {
 	test_legacy_unchanged();
 	test_legacy_tap_unchanged();
+	test_physical_mapping();
+	test_physical_vertical();
+	test_zero_delta_frames();
+	test_resting_finger();
 	test_tap_without_pressure();
+	test_physical_size();
 	test_pressure_scale();
 
 	if (sFailures != 0) {

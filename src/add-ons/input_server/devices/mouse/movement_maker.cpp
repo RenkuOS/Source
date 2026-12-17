@@ -55,6 +55,14 @@
 #define SYN_WIDTH				(4100)
 #define SYN_HEIGHT				(3140)
 
+// The resolution of a Synaptics touchpad, in units per millimetre: the
+// Synaptics PS/2 TouchPad Interfacing Guide (511-000275-01 Rev. B), section
+// 3.2.4, gives 85 x 94 as typical. SYN_WIDTH is about the width of such a pad.
+static const float kSynapticsUnitsPerMM = 85;
+
+// Synaptics units per pointer unit, as in _GetRawMovement()
+static const float kTranslation = 12;
+
 
 static int32
 make_small(float value)
@@ -148,6 +156,17 @@ MovementMaker::SetSpecs(const touchpad_specs& specs)
 	// calibrated on the synaptics touchpad; a wider pad would get speed 0
 	fSpeed = min_c(max_c(SYN_WIDTH / fAreaWidth, 1), INT8_MAX);
 	fSmallMovement = 3 / fSpeed;
+
+	// A pad that gives its physical width moves the pointer by the same
+	// distance for a millimetre as a Synaptics pad does, rather than across
+	// the screen by the same part for the same part of the pad: a large pad
+	// is not slower than a small one. The driver gives y the resolution of
+	// x.
+	fUnitScale = 0;
+	if (fSpecs.width != 0) {
+		fUnitScale = kSynapticsUnitsPerMM * fSpecs.width
+			/ (10.0f * fAreaWidth);
+	}
 }
 
 
@@ -218,6 +237,11 @@ MovementMaker::_GetRawMovement(uint32 posX, uint32 posY)
 {
 	CALLED();
 
+	if (fUnitScale > 0) {
+		_GetScaledMovement(posX, posY);
+		return;
+	}
+
 	// calibrated on the synaptics touchpad
 	posX = posX * SYN_WIDTH / fAreaWidth;
 	posY = posY * SYN_HEIGHT / fAreaHeight;
@@ -284,6 +308,45 @@ MovementMaker::_GetRawMovement(uint32 posX, uint32 posY)
 
 	xDelta = stepX;
 	yDelta = stepY;
+}
+
+
+/*!	_GetRawMovement() for a pad with a known physical size: the movement is
+	that of the finger in Synaptics units, divided by kTranslation. What is
+	left of a pointer unit is kept for the next report, as _GetRawMovement()
+	does, but also when the finger did not move on that axis in this one: a
+	pad that reports often moves one axis of a shallow diagonal only in some
+	reports, and _GetRawMovement() drops what that axis gathered in the
+	others. Nor does it halve small movements or slow down large ones; the
+	pointer moves by the same distance for a millimetre at any speed.
+*/
+void
+MovementMaker::_GetScaledMovement(uint32 posX, uint32 posY)
+{
+	CALLED();
+
+	float x = posX * fUnitScale;
+	float y = posY * fUnitScale;
+
+	if (fMovementMakerStarted) {
+		fMovementMakerStarted = false;
+		fPositionX = x;
+		fPositionY = y;
+		fDeltaSumX = 0;
+		fDeltaSumY = 0;
+	}
+
+	fDeltaSumX += x - fPositionX;
+	fDeltaSumY += y - fPositionY;
+	fPositionX = x;
+	fPositionY = y;
+	fPreviousX = (uint32)x;
+	fPreviousY = (uint32)y;
+
+	xDelta = truncf(fDeltaSumX / kTranslation);
+	yDelta = truncf(fDeltaSumY / kTranslation);
+	fDeltaSumX -= xDelta * kTranslation;
+	fDeltaSumY -= yDelta * kTranslation;
 }
 
 

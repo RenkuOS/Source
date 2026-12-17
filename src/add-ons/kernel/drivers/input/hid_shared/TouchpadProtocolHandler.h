@@ -72,6 +72,7 @@ private:
 			uint32				fMinY;
 			uint32				fMaxX;
 			uint32				fMaxY;
+			uint32				fScaledMaxY;
 			touchpad_specs		fSpecs;
 
 			mutex				fLock;

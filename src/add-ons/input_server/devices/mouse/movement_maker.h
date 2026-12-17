@@ -37,6 +37,7 @@ protected:
 
 private:
 			void				_GetRawMovement(uint32 posX, uint32 posY);
+			void				_GetScaledMovement(uint32 posX, uint32 posY);
 			void				_ComputeAcceleration(int8 accel_factor);
 
 			
@@ -49,6 +50,11 @@ protected:
 private:
 			float				fDeltaSumX;
 			float				fDeltaSumY;
+
+			// Synaptics units per unit of the pad, 0 if its size is unknown
+			float				fUnitScale;
+			float				fPositionX;
+			float				fPositionY;
 
 			int8				fSmallMovement;
 };

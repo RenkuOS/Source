@@ -153,14 +153,31 @@ TouchpadProtocolHandler::AddHandlers(HIDDevice& device,
 		handler->fMaxX = x->Maximum() - x->Minimum();
 		handler->fMinY = y->Minimum();
 		handler->fMaxY = y->Maximum() - y->Minimum();
-		handler->fTracker.SetGeometry(handler->fMaxX, handler->fMaxY,
+
+		// With the physical size of the pad, movement_maker moves the
+		// pointer by the same distance for a millimetre on every pad. It
+		// takes the resolution of x for y too: scale y to it.
+		touchpad_specs& specs = handler->fSpecs;
+		uint32 width = hid_touchpad_physical_size(x->PhysicalMinimum(),
+			x->PhysicalMaximum(), x->UnitExponent(), x->Unit());
+		uint32 height = hid_touchpad_physical_size(y->PhysicalMinimum(),
+			y->PhysicalMaximum(), y->UnitExponent(), y->Unit());
+		handler->fScaledMaxY = handler->fMaxY;
+		if (width != 0 && height != 0 && handler->fMaxX <= INT16_MAX) {
+			uint64 scaledMaxY = (uint64)height * handler->fMaxX / width;
+			if (scaledMaxY > 0 && scaledMaxY <= INT16_MAX) {
+				handler->fScaledMaxY = (uint32)scaledMaxY;
+				specs.width = width;
+			}
+		}
+
+		handler->fTracker.SetGeometry(handler->fMaxX, handler->fScaledMaxY,
 			handler->fButtonCount);
 
-		touchpad_specs& specs = handler->fSpecs;
 		specs.areaStartX = 0;
 		specs.areaEndX = handler->fMaxX;
 		specs.areaStartY = 0;
-		specs.areaEndY = handler->fMaxY;
+		specs.areaEndY = handler->fScaledMaxY;
 		// The Synaptics driver uses 55 for a pad about 4000 units wide.
 		specs.edgeMotionWidth = max_c(handler->fMaxX * 55 / 4000, 1);
 		// Without a tip pressure, minPressure and realMaxPressure are the
@@ -178,6 +195,16 @@ TouchpadProtocolHandler::AddHandlers(HIDDevice& device,
 			handler->fButtonCount == 1 ? "" : "s",
 			handler->fContactCount != NULL ? "" : ", no contact count",
 			handler->fHasPressure ? ", pressure" : ", no pressure");
+		if (specs.width != 0) {
+			TRACE_ALWAYS("touchpad: %" B_PRIu32 ".%" B_PRIu32 " x %" B_PRIu32
+				".%" B_PRIu32 " mm, y scaled to %" B_PRIu32 "\n", width / 10,
+				width % 10, height / 10, height % 10, handler->fScaledMaxY);
+		} else {
+			TRACE_ALWAYS("touchpad: no usable physical size (x unit 0x%"
+				B_PRIx32 ", exponent %u, %" B_PRId32 "..%" B_PRId32 ")\n",
+				x->Unit(), x->UnitExponent(), x->PhysicalMinimum(),
+				x->PhysicalMaximum());
+		}
 
 		handler->SetNextHandler(handlerList);
 		handlerList = handler;
@@ -471,6 +498,8 @@ TouchpadProtocolHandler::_ParseReport()
 		c.id = id;
 		c.x = min_c(max_c(x, fMinX) - fMinX, fMaxX);
 		c.y = fMaxY - min_c(max_c(y, fMinY) - fMinY, fMaxY);
+		if (fScaledMaxY != fMaxY)
+			c.y = (uint32)((uint64)c.y * fScaledMaxY / fMaxY);
 	}
 
 	return fFrameRemaining == 0;
