@@ -63,7 +63,8 @@ static const uint32 kNumDefaultSettings
 
 
 JXLTranslator::JXLTranslator()
-	: BaseTranslator(B_TRANSLATE("JPEG XL images"),
+	:
+	BaseTranslator(B_TRANSLATE("JPEG XL images"),
 		B_TRANSLATE("JPEG XL image translator"), JXL_TRANSLATOR_VERSION,
 		sInputFormats, kNumInputFormats, sOutputFormats, kNumOutputFormats,
 		"JXLTranslator_Settings", sDefaultSettings, kNumDefaultSettings,
@@ -111,7 +112,8 @@ JXLTranslator::DerivedIdentify(BPositionIO* source,
 
 
 static status_t
-write_bitmap(BBitmap* bitmap, BPositionIO* target)
+write_bitmap(BBitmap* bitmap, bool headerOnly, bool dataOnly,
+	BPositionIO* target)
 {
 	TranslatorBitmap header;
 	header.magic = B_TRANSLATOR_BITMAP;
@@ -131,9 +133,11 @@ write_bitmap(BBitmap* bitmap, BPositionIO* target)
 	swap_data(B_UINT32_TYPE, &header.dataSize, sizeof(uint32),
 		B_SWAP_HOST_TO_BENDIAN);
 
-	if (target->Write(&header, sizeof(header)) != (ssize_t)sizeof(header))
+	if (!dataOnly
+		&& target->Write(&header, sizeof(header)) != (ssize_t)sizeof(header)) {
 		return B_ERROR;
-	if (target->Write(bitmap->Bits(), bitmap->BitsLength())
+	}
+	if (!headerOnly && target->Write(bitmap->Bits(), bitmap->BitsLength())
 			!= (ssize_t)bitmap->BitsLength()) {
 		return B_ERROR;
 	}
@@ -370,7 +374,7 @@ encode_jxl(const BBitmap* bitmap, bool hasAlpha, BPositionIO* target)
 
 status_t
 JXLTranslator::DerivedTranslate(BPositionIO* source,
-	const translator_info* info, BMessage* /*ioExtension*/, uint32 outType,
+	const translator_info* info, BMessage* ioExtension, uint32 outType,
 	BPositionIO* target, int32 /*baseType*/)
 {
 	if (outType == 0)
@@ -394,7 +398,13 @@ JXLTranslator::DerivedTranslate(BPositionIO* source,
 		delete[] buffer;
 		if (result != B_OK)
 			return result;
-		result = write_bitmap(bitmap, target);
+		bool headerOnly = false;
+		bool dataOnly = false;
+		if (ioExtension != NULL) {
+			ioExtension->FindBool(B_TRANSLATOR_EXT_HEADER_ONLY, &headerOnly);
+			ioExtension->FindBool(B_TRANSLATOR_EXT_DATA_ONLY, &dataOnly);
+		}
+		result = write_bitmap(bitmap, headerOnly, dataOnly, target);
 		delete bitmap;
 		return result;
 	}
