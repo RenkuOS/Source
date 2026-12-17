@@ -2126,9 +2126,9 @@ BMenu::_Track(int* action, long start)
 		if (!LockLooper())
 			break;
 
-		BMenuWindow* window = static_cast<BMenuWindow*>(Window());
+		BMenuWindow* window = dynamic_cast<BMenuWindow*>(Window());
 		BPoint screenLocation = ConvertToScreen(location);
-		if (window->CheckForScrolling(screenLocation)) {
+		if (window != NULL && window->CheckForScrolling(screenLocation)) {
 			UnlockLooper();
 			continue;
 		}
@@ -3838,7 +3838,9 @@ BMenu::_ChooseTrigger(const char* title, int32& index, uint32& trigger,
 void
 BMenu::_UpdateWindowViewSize(const bool &move)
 {
-	BMenuWindow* window = static_cast<BMenuWindow*>(Window());
+	// A menu that is not in a menu window (a replicant on a shelf) is not
+	// sized here.
+	BMenuWindow* window = dynamic_cast<BMenuWindow*>(Window());
 	if (window == NULL)
 		return;
 
