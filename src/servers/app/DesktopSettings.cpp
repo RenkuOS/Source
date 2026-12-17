@@ -33,6 +33,7 @@
 
 DesktopSettingsPrivate::DesktopSettingsPrivate(server_read_only_memory* shared)
 	:
+	fFontSettingsLoadStatus(B_NO_INIT),
 	fShared(*shared)
 {
 	// if the on-disk settings are not complete, the defaults will be kept
@@ -202,6 +203,7 @@ DesktopSettingsPrivate::_Load()
 				gDefaultHintingMode = hinting;
 
 			gFontManager->Unlock();
+			fFontSettingsLoadStatus = B_OK;
 		} else
 			fFontSettingsLoadStatus = EWOULDBLOCK;
 	} else
