@@ -331,9 +331,8 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 	// alive forever.
 
 	if (start >= end) {
-		// Invalid fragment; consume it.
-		gBufferModule->free(buffer);
-		return B_OK;
+		// invalid fragment
+		return B_BAD_DATA;
 	}
 
 	// No data may lie beyond the end of the last fragment, and there can
