@@ -1622,7 +1622,13 @@ BMenu::_InitData(BMessage* archive)
 	fTriggerEnabled = sMenuInfo.triggers_always_shown;
 
 	if (archive != NULL) {
-		archive->FindInt32("_layout", (int32*)&fLayout);
+		// The archive may come from another team.
+		int32 layout;
+		if (archive->FindInt32("_layout", &layout) == B_OK
+			&& (layout == B_ITEMS_IN_ROW || layout == B_ITEMS_IN_COLUMN
+				|| layout == B_ITEMS_IN_MATRIX)) {
+			fLayout = (menu_layout)layout;
+		}
 		archive->FindBool("_rsize_to_fit", &fResizeToFit);
 		bool disabled;
 		if (archive->FindBool("_disable", &disabled) == B_OK)
@@ -1639,14 +1645,22 @@ BMenu::_InitData(BMessage* archive)
 		BMessage msg;
 		for (int32 i = 0; archive->FindMessage("_items", i, &msg) == B_OK; i++) {
 			BArchivable* object = instantiate_object(&msg);
-			if (BMenuItem* item = dynamic_cast<BMenuItem*>(object)) {
-				BRect bounds;
-				if (fLayout == B_ITEMS_IN_MATRIX
-					&& archive->FindRect("_i_frames", i, &bounds) == B_OK)
-					AddItem(item, bounds);
-				else
-					AddItem(item);
+			BMenuItem* item = dynamic_cast<BMenuItem*>(object);
+			if (item == NULL)
+				continue;
+
+			// AddItem(BMenuItem*) calls debugger() for a matrix: an item
+			// without a frame cannot be added to one.
+			bool added;
+			BRect bounds;
+			if (fLayout != B_ITEMS_IN_MATRIX)
+				added = AddItem(item);
+			else {
+				added = archive->FindRect("_i_frames", i, &bounds) == B_OK
+					&& AddItem(item, bounds);
 			}
+			if (!added)
+				delete item;
 		}
 	}
 }
