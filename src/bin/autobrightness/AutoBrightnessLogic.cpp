@@ -1,5 +1,5 @@
 /*
- * Copyright 2026, Haiku, Inc. All rights reserved.
+ * Copyright 2026, The RenkuOS authors.
  * Distributed under the terms of the MIT License.
  *
  * SPDX-License-Identifier: MIT
@@ -157,8 +157,8 @@ als_controller_init(als_controller* state)
 
 bool
 als_controller_update(als_controller* state, uint32_t rawLux,
-	float observedScreen, uint8_t observedKbd, float* outScreen,
-	uint8_t* outKbd)
+	bool hasObservedScreen, float observedScreen, uint8_t observedKbd,
+	float* outScreen, uint8_t* outKbd)
 {
 	if (state == NULL || outScreen == NULL || outKbd == NULL)
 		return false;
@@ -180,7 +180,8 @@ als_controller_update(als_controller* state, uint32_t rawLux,
 
 	// Detect manual F1/F2 or Preferences -> Screen override and preserve it
 	// as a signed bias on the curve instead of fighting the user.
-	if (fabsf(observedScreen - state->last_applied_screen)
+	if (hasObservedScreen
+		&& fabsf(observedScreen - state->last_applied_screen)
 			>= kManualOverrideThreshold) {
 		float baseAtPrev = als_lux_to_screen_brightness(
 			(uint32_t)(state->filtered_lux + 0.5f));

@@ -8,10 +8,10 @@ SEARCH on [ FGristFiles userguide quicktour welcome ]
 SYSTEM_BIN += userguide quicktour welcome ;
 
 SYSTEM_BIN += [ FFilterByBuildFeatures
+	autobrightness
 	cddb_lookup
 	clipboard
 	CortexAddOnHost
-	autobrightness
 	dpms
 	fatfixname
 	FirstBootPrompt
