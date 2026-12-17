@@ -33,6 +33,7 @@
 
 
 static const uint32 kMsgResetDevice = 'rsDv';
+static const uint32 kMsgResetTimeout = 'rsTo';
 static const uint32 kMsgSetConnectable = 'stCn';
 static const uint32 kMsgAllowRoleSwitch = 'alRs';
 #include "Debug.h"
@@ -206,16 +207,15 @@ void BluetoothServer::MessageReceived(BMessage* message)
 			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
 			if (lDeviceImpl == NULL)
 				return;
-			if (lDeviceImpl->Reset() != B_OK) {
+			if (lDeviceImpl->Reset() == B_OK) {
+				// Timeout fallback if HCI_Reset Command Complete never arrives.
+				BMessage timeout(kMsgResetTimeout);
+				timeout.AddInt32("hci_id", lDeviceImpl->GetID());
+				BMessageRunner::StartSending(be_app_messenger, &timeout,
+					2000000, 1);
+			} else {
 				// Fallback if issuing HCI_Reset failed: still schedule setup.
-				BMessage connectable(kMsgSetConnectable);
-				connectable.AddInt32("hci_id", lDeviceImpl->GetID());
-				BMessageRunner::StartSending(be_app_messenger, &connectable,
-					500000, 1);
-				BMessage roleSwitch(kMsgAllowRoleSwitch);
-				roleSwitch.AddInt32("hci_id", lDeviceImpl->GetID());
-				BMessageRunner::StartSending(be_app_messenger, &roleSwitch,
-					1000000, 1);
+				_ScheduleDeviceSetup(lDeviceImpl->GetID());
 			}
 			return;
 		}
@@ -225,14 +225,18 @@ void BluetoothServer::MessageReceived(BMessage* message)
 			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
 			if (lDeviceImpl == NULL)
 				return;
-			BMessage connectable(kMsgSetConnectable);
-			connectable.AddInt32("hci_id", lDeviceImpl->GetID());
-			BMessageRunner::StartSending(be_app_messenger, &connectable,
-				500000, 1);
-			BMessage roleSwitch(kMsgAllowRoleSwitch);
-			roleSwitch.AddInt32("hci_id", lDeviceImpl->GetID());
-			BMessageRunner::StartSending(be_app_messenger, &roleSwitch,
-				1000000, 1);
+			_ScheduleDeviceSetup(lDeviceImpl->GetID());
+			return;
+		}
+
+		case kMsgResetTimeout:
+		{
+			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
+			if (lDeviceImpl == NULL || !lDeviceImpl->CancelPendingReset())
+				return;
+			TRACE_BT("BluetoothServer: HCI_Reset timed out for id=%" B_PRId32
+				", scheduling device setup\n", lDeviceImpl->GetID());
+			_ScheduleDeviceSetup(lDeviceImpl->GetID());
 			return;
 		}
 
@@ -472,10 +476,23 @@ BluetoothServer::_AddLocalDevice(const char* path)
 
 	// Commands sent right after the controller is opened, or right
 	// after another one, can get lost: send HCI_Reset after a short delay
-	// and start SetConnectable/AllowRoleSwitch from its Command Complete.
+	// and start SetConnectable/AllowRoleSwitch from its Command Complete
+	// (or on reset timeout / failure).
 	BMessage reset(kMsgResetDevice);
 	reset.AddInt32("hci_id", lDeviceImpl->GetID());
 	BMessageRunner::StartSending(be_app_messenger, &reset, 200000, 1);
+}
+
+
+void
+BluetoothServer::_ScheduleDeviceSetup(hci_id id)
+{
+	BMessage connectable(kMsgSetConnectable);
+	connectable.AddInt32("hci_id", id);
+	BMessageRunner::StartSending(be_app_messenger, &connectable, 500000, 1);
+	BMessage roleSwitch(kMsgAllowRoleSwitch);
+	roleSwitch.AddInt32("hci_id", id);
+	BMessageRunner::StartSending(be_app_messenger, &roleSwitch, 1000000, 1);
 }
 
 

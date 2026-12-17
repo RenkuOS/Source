@@ -537,6 +537,7 @@ LocalDeviceImpl::HandleEvent(struct hci_event_header* event)
 			if (commandComplete->opcode
 					== PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_RESET)
 				&& atomic_test_and_set(&fResetPending, 0, 1) == 1) {
+				FailPendingRequests();
 				BMessage done(kMsgResetComplete);
 				done.AddInt32("hci_id", GetID());
 				be_app_messenger.SendMessage(&done);
@@ -1709,6 +1710,17 @@ LocalDeviceImpl::Reset()
 			__FUNCTION__);
 	}
 	return status;
+}
+
+
+bool
+LocalDeviceImpl::CancelPendingReset()
+{
+	if (atomic_test_and_set(&fResetPending, 0, 1) != 1)
+		return false;
+
+	FailPendingRequests();
+	return true;
 }
 
 

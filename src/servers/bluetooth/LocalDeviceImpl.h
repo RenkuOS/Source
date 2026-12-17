@@ -90,6 +90,7 @@ public:
 	void DisconnectAll();
 	bool HasLinks();
 	status_t	Reset();
+	bool		CancelPendingReset();
 	void		SetConnectable(bool discoverable = false);
 	bool		IsDiscoverable() const { return fDiscoverable; }
 	void		RequestRemoteName(ServerRemoteDevice* rd);
