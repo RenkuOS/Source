@@ -6,14 +6,21 @@
  * Tests of the HEIC translator's reader and decoder, without the
  * Translation Kit: real files decode to the picture they were made from,
  * transformations included, the size the header gives is the decoded size,
- * and damaged files and files made to take long are refused.
+ * damaged files and files made to take long are refused, and written files
+ * read back as what was written. The HEVC encoder gives the bitstreams of the
+ * Go original (gen2brain/h265), and bitmap streams with a bad header are
+ * refused.
  */
 
 
 #include "HEICDecoder.h"
+#include "HEICEncoder.h"
 #include "HEIFReader.h"
 
+#include <ByteOrder.h>
+#include <DataIO.h>
 #include <OS.h>
+#include <TranslatorFormats.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +29,7 @@
 #include <algorithm>
 #include <vector>
 
+#include "encoder/encoder.h"
 #include "samples.h"
 
 
@@ -389,6 +397,327 @@ test_many_items()
 }
 
 
+// Writes a picture with alpha, reads it back and compares, on one core and
+// on all. White areas must stay white (an RDOQ overflow once made them grey).
+static void
+test_write(const char* name, uint32 width, uint32 height, bool white)
+{
+	printf("write %s\n", name);
+	std::vector<uint8> bits((size_t)width * height * 4);
+	for (uint32 y = 0; y < height; y++) {
+		for (uint32 x = 0; x < width; x++) {
+			uint8* pixel = bits.data() + ((size_t)y * width + x) * 4;
+			int rgb[3] = { 255, 255, 255 };
+			if (!white)
+				gradient_pixel(x * 63 / (width - 1), y * 47 / (height - 1), rgb);
+			pixel[0] = rgb[2];
+			pixel[1] = rgb[1];
+			pixel[2] = rgb[0];
+			pixel[3] = x < width / 2 ? 255 : 128;
+		}
+	}
+
+	std::vector<uint8> files[2];
+	for (int allCores = 0; allCores < 2; allCores++) {
+		CHECK(encode_heic(bits.data(), width, height, width * 4, true, 60,
+			allCores != 0, files[allCores]) == B_OK);
+		HEICImage image;
+		CHECK(decode_heic(files[allCores].data(), files[allCores].size(),
+			image) == B_OK);
+		CHECK(image.width == width && image.height == height);
+		if (image.width != width || image.height != height)
+			continue;
+		int worst = 0;
+		int64 sum = 0;
+		for (size_t i = 0; i < bits.size(); i++) {
+			int difference = abs(image.bits[i] - bits[i]);
+			worst = std::max(worst, difference);
+			sum += difference;
+		}
+		double mean = (double)sum / bits.size();
+		printf("  %s: %zu bytes, largest difference %d, mean %.2f\n",
+			allCores ? "all cores" : "one core", files[allCores].size(), worst,
+			mean);
+		CHECK(worst <= (white ? 8 : 32) && mean <= 2);
+	}
+}
+
+
+// The synthetic frame of the golden test: a wrapping ramp with noise, the
+// same as in the tool that wrote the frames for the Go encoder.
+static uint16
+golden_sample(int plane, int x, int y, int depth)
+{
+	uint32 h = (uint32)x * 73856093u ^ (uint32)y * 19349663u
+		^ (uint32)plane * 83492791u;
+	h ^= h >> 13;
+	h *= 0x5bd1e995u;
+	h ^= h >> 15;
+	uint32 value = ((uint32)x * 4 + (uint32)y * 3 + plane * 60 + (h & 31))
+		& 255;
+	return (uint16)(value << (depth - 8)
+		| ((h >> 8) & ((1u << (depth - 8)) - 1)));
+}
+
+
+struct GoldenCase {
+	int width;
+	int height;
+	hevc::encoder::Chroma chroma;
+	int bitDepth;
+	int qp;
+	int threads;
+	// FNV-1a of the Annex B stream (start code 00 00 00 01 before each NAL
+	// unit) that the Go encoder writes for the frame, SAO off
+	uint64 hash;
+};
+
+
+// The port must give the bitstreams of gen2brain/h265 commit 9f03ee7 with
+// SAO off, byte for byte: a reviewer can recompute the hashes with the Go
+// encoder. One case differs on purpose, see below.
+static void
+test_golden()
+{
+	using hevc::encoder::Chroma;
+	static const GoldenCase kCases[] = {
+		{ 96, 80, Chroma::k420, 8, 22, 1, 0xc296a8a414b8d62fULL },
+		{ 96, 80, Chroma::k420, 8, 37, 1, 0x220976dd9317e20fULL },
+		{ 96, 80, Chroma::k420, 8, 47, 1, 0x8bd96c375bdb55d5ULL },
+		{ 96, 80, Chroma::k420, 10, 22, 1, 0xe2fc98f11b68e3b0ULL },
+		{ 96, 80, Chroma::k420, 10, 37, 1, 0xb6215dedbf8af56bULL },
+		{ 96, 80, Chroma::k420, 10, 47, 1, 0x13b0c21e7820c9fbULL },
+		{ 96, 80, Chroma::k420, 12, 22, 1, 0x1ac48266610f9785ULL },
+		{ 96, 80, Chroma::k420, 12, 37, 1, 0x0675b422967a0a85ULL },
+		{ 96, 80, Chroma::k420, 12, 47, 1, 0x525f626e0a254118ULL },
+		{ 96, 80, Chroma::k422, 8, 22, 1, 0xf64607a25520f9a4ULL },
+		{ 96, 80, Chroma::k422, 8, 37, 1, 0x751c00f8c0541a4dULL },
+		{ 96, 80, Chroma::k422, 8, 47, 1, 0x88cd2825da2a71a3ULL },
+		{ 96, 80, Chroma::k422, 10, 22, 1, 0xadd8bf71fa80bffbULL },
+		{ 96, 80, Chroma::k422, 10, 37, 1, 0xa262b01652ab00bdULL },
+		{ 96, 80, Chroma::k422, 10, 47, 1, 0x021169296fcbd9a4ULL },
+		{ 96, 80, Chroma::k422, 12, 22, 1, 0x2b5b3fd6b384dc6fULL },
+		{ 96, 80, Chroma::k422, 12, 37, 1, 0x87fa7880f40671bfULL },
+		{ 96, 80, Chroma::k422, 12, 47, 1, 0xfafdfdfd8feb6bf4ULL },
+		{ 96, 80, Chroma::k444, 8, 22, 1, 0x459813f44e0b661cULL },
+		{ 96, 80, Chroma::k444, 8, 37, 1, 0xdbd7d4e83f86756cULL },
+		{ 96, 80, Chroma::k444, 8, 47, 1, 0x2ed732a9274baf85ULL },
+		{ 96, 80, Chroma::k444, 10, 22, 1, 0x8a489b45f7acc6c0ULL },
+		{ 96, 80, Chroma::k444, 10, 37, 1, 0xccf3bca013fd4a4cULL },
+		{ 96, 80, Chroma::k444, 10, 47, 1, 0x066a761dea26d948ULL },
+		{ 96, 80, Chroma::k444, 12, 22, 1, 0x53364634c752c663ULL },
+		{ 96, 80, Chroma::k444, 12, 37, 1, 0x9a0c63bbb4047cefULL },
+		{ 96, 80, Chroma::k444, 12, 47, 1, 0x593563c6f3142f0fULL },
+		{ 96, 80, Chroma::kMono, 8, 22, 1, 0x8b44d2d140706ae6ULL },
+		{ 96, 80, Chroma::kMono, 8, 37, 1, 0xd97ba62095a84a37ULL },
+		{ 96, 80, Chroma::kMono, 8, 47, 1, 0x4eeb52bd03303537ULL },
+		// The Go encoder gives 0xfd799f00f506b1e8 here: its RDOQ costs wrap
+		// around, which the commit "keep the RDOQ costs from wrapping
+		// around" stopped.
+		{ 96, 80, Chroma::kMono, 10, 22, 1, 0xbec8c012c069b461ULL },
+		{ 96, 80, Chroma::kMono, 10, 37, 1, 0x69c68687a3176635ULL },
+		{ 96, 80, Chroma::kMono, 10, 47, 1, 0xa4a813e369d03c4fULL },
+		{ 96, 80, Chroma::kMono, 12, 22, 1, 0x9a41bb70eb2a724cULL },
+		{ 96, 80, Chroma::kMono, 12, 37, 1, 0x0d1501a152ebcb89ULL },
+		{ 96, 80, Chroma::kMono, 12, 47, 1, 0x73de0bf30bd7b179ULL },
+		// a wavefront: the Go encoder with Threads(2); 3 threads must give
+		// the same stream
+		{ 200, 136, Chroma::k420, 8, 27, 2, 0x65ff693fe558e3fdULL },
+		{ 200, 136, Chroma::k420, 8, 27, 3, 0x65ff693fe558e3fdULL },
+	};
+
+	printf("golden bitstreams\n");
+	for (const GoldenCase& test : kCases) {
+		int shiftW = test.chroma == Chroma::k420
+			|| test.chroma == Chroma::k422 ? 1 : 0;
+		int shiftH = test.chroma == Chroma::k420 ? 1 : 0;
+		int planes = test.chroma == Chroma::kMono ? 1 : 3;
+		std::vector<uint16> samples[3];
+		std::vector<uint8> bytes[3];
+		for (int p = 0; p < planes; p++) {
+			int w = p ? test.width >> shiftW : test.width;
+			int h = p ? test.height >> shiftH : test.height;
+			for (int y = 0; y < h; y++) {
+				for (int x = 0; x < w; x++) {
+					uint16 v = golden_sample(p, x, y, test.bitDepth);
+					samples[p].push_back(v);
+					bytes[p].push_back((uint8)v);
+				}
+			}
+		}
+
+		hevc::encoder::Options options;
+		options.width = test.width;
+		options.height = test.height;
+		options.qp = test.qp;
+		options.chroma = test.chroma;
+		options.bitDepth = test.bitDepth;
+		options.threads = test.threads;
+		// the colour description the Go tool was given
+		options.color.primaries = 1;
+		options.color.transfer = 13;
+		options.color.matrix = 6;
+		options.color.fullRange = true;
+		hevc::encoder::Frame frame;
+		frame.strideY = test.width;
+		frame.strideC = test.width >> shiftW;
+		if (test.bitDepth > 8) {
+			frame.y16 = samples[0].data();
+			if (planes == 3) {
+				frame.cb16 = samples[1].data();
+				frame.cr16 = samples[2].data();
+			}
+		} else {
+			frame.y = bytes[0].data();
+			if (planes == 3) {
+				frame.cb = bytes[1].data();
+				frame.cr = bytes[2].data();
+			}
+		}
+
+		std::vector<hevc::encoder::NalUnit> nals;
+		CHECK(hevc::encoder::encode_picture(options, frame, nals));
+		uint64 hash = 0xcbf29ce484222325ULL;
+		auto add = [&](uint8 byte) {
+			hash = (hash ^ byte) * 0x100000001b3ULL;
+		};
+		for (const hevc::encoder::NalUnit& nal : nals) {
+			for (uint8 byte : { 0, 0, 0, 1 })
+				add(byte);
+			for (uint8 byte : hevc::encoder::marshal_nal(nal))
+				add(byte);
+		}
+		if (hash != test.hash) {
+			printf("  %dx%d chroma %d, %d bits, QP %d, %d threads: hash "
+				"%016llx\n", test.width, test.height, (int)test.chroma,
+				test.bitDepth, test.qp, test.threads,
+				(unsigned long long)hash);
+		}
+		CHECK(hash == test.hash);
+	}
+}
+
+
+// Writes a translator bitmap stream: the header in big endian, then the rows.
+static void
+bitmap_stream(BMallocIO& stream, float right, float bottom, uint32 rowBytes,
+	color_space colors, uint32 dataSize, const uint8* bits, size_t size)
+{
+	TranslatorBitmap header;
+	header.magic = B_TRANSLATOR_BITMAP;
+	header.bounds.Set(0, 0, right, bottom);
+	header.rowBytes = rowBytes;
+	header.colors = colors;
+	header.dataSize = dataSize;
+	swap_data(B_UINT32_TYPE, &header, sizeof(header), B_SWAP_HOST_TO_BENDIAN);
+	stream.Write(&header, sizeof(header));
+	stream.Write(bits, size);
+	stream.Seek(0, SEEK_SET);
+}
+
+
+// encode_bitmap, the translator's writer: colour spaces it takes give the
+// picture, bad headers are refused before anything is allocated.
+static void
+test_stream()
+{
+	printf("bitmap streams\n");
+	const uint32 width = 40;
+	const uint32 height = 24;
+	std::vector<uint8> bgra(width * height * 4);
+	for (uint32 i = 0; i < width * height; i++) {
+		int rgb[3];
+		gradient_pixel(i % width * 63 / (width - 1),
+			i / width * 47 / (height - 1), rgb);
+		bgra[i * 4] = rgb[2];
+		bgra[i * 4 + 1] = rgb[1];
+		bgra[i * 4 + 2] = rgb[0];
+		bgra[i * 4 + 3] = 255;
+	}
+
+	// every colour space it takes, with 8 bytes of padding a row
+	struct { color_space colors; uint32 pixelBytes; } kSpaces[] = {
+		{ B_RGB32, 4 }, { B_RGBA32, 4 }, { B_RGB32_BIG, 4 },
+		{ B_RGBA32_BIG, 4 }, { B_RGB24, 3 }, { B_RGB24_BIG, 3 },
+		{ B_GRAY8, 1 },
+	};
+	for (const auto& space : kSpaces) {
+		uint32 rowBytes = width * space.pixelBytes + 8;
+		std::vector<uint8> data(rowBytes * height);
+		for (uint32 i = 0; i < width * height; i++) {
+			uint8* out = data.data() + i / width * rowBytes
+				+ i % width * space.pixelBytes;
+			const uint8* in = bgra.data() + i * 4;
+			switch (space.colors) {
+				case B_RGB32_BIG:
+				case B_RGBA32_BIG:
+					out[0] = in[3]; out[1] = in[2]; out[2] = in[1];
+					out[3] = in[0];
+					break;
+				case B_RGB24:
+					memcpy(out, in, 3);
+					break;
+				case B_RGB24_BIG:
+					out[0] = in[2]; out[1] = in[1]; out[2] = in[0];
+					break;
+				case B_GRAY8:
+					out[0] = in[1];
+					break;
+				default:
+					memcpy(out, in, 4);
+					break;
+			}
+		}
+		BMallocIO stream;
+		bitmap_stream(stream, width - 1, height - 1, rowBytes, space.colors,
+			data.size(), data.data(), data.size());
+		std::vector<uint8> file;
+		CHECK(encode_bitmap(&stream, 60, false, file) == B_OK);
+		HEICImage image;
+		CHECK(decode_heic(file.data(), file.size(), image) == B_OK);
+		CHECK(image.width == width && image.height == height);
+		if (image.width != width || image.height != height)
+			continue;
+		int worst = 0;
+		for (uint32 i = 0; i < width * height * 4; i++) {
+			int expected = space.colors == B_GRAY8 && i % 4 != 3
+				? bgra[i / 4 * 4 + 1] : bgra[i];
+			worst = std::max(worst, abs(image.bits[i] - expected));
+		}
+		printf("  colour space 0x%04x: largest difference %d\n",
+			(unsigned)space.colors, worst);
+		CHECK(worst <= 32);
+	}
+
+	struct {
+		const char* name;
+		float right;
+		float bottom;
+		uint32 rowBytes;
+		color_space colors;
+		uint32 dataSize;
+		status_t expected;
+	} kBad[] = {
+		{ "rowBytes below width * 4", 39, 23, 39 * 4, B_RGBA32, 160 * 24,
+			B_ERROR },
+		{ "70000 x 1", 69999, 0, 70000 * 4, B_RGBA32, 70000 * 4, B_ERROR },
+		{ "negative bounds", -2, 23, 160, B_RGBA32, 160 * 24, B_ERROR },
+		{ "dataSize too small", 39, 23, 160, B_RGBA32, 160 * 23, B_ERROR },
+		{ "B_CMAP8", 39, 23, 40, B_CMAP8, 40 * 24, B_NO_TRANSLATOR },
+		{ "too few rows", 39, 47, 160, B_RGBA32, 160 * 48, B_ERROR },
+	};
+	for (const auto& bad : kBad) {
+		BMallocIO stream;
+		bitmap_stream(stream, bad.right, bad.bottom, bad.rowBytes, bad.colors,
+			bad.dataSize, bgra.data(), bgra.size());
+		std::vector<uint8> file;
+		status_t status = encode_bitmap(&stream, 60, false, file);
+		printf("  %s: %s\n", bad.name, strerror(status));
+		CHECK(status == bad.expected);
+	}
+}
+
+
 int
 main()
 {
@@ -401,6 +730,11 @@ main()
 	test_grid_version();
 	test_two_colors();
 	test_many_items();
+	test_write("gradient 61x37", 61, 37, false);
+	test_write("gradient 320x200", 320, 200, false);
+	test_write("white 64x48", 64, 48, true);
+	test_golden();
+	test_stream();
 
 	printf("%d checks, %d failed\n", sTests, sFailures);
 	return sFailures == 0 ? 0 : 1;
