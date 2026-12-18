@@ -4645,6 +4645,17 @@ ServerWindow::_UpdateDrawState(View* view)
 }
 
 
+/*!	Updates the current drawing region in place while the drawing engine is
+	locked and constrained to it (picture playback).
+*/
+void
+ServerWindow::UpdateCurrentDrawingRegion()
+{
+	_UpdateCurrentDrawingRegion();
+	fWindow->GetDrawingEngine()->ClippingRegionChanged();
+}
+
+
 void
 ServerWindow::_UpdateCurrentDrawingRegion()
 {

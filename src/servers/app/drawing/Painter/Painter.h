@@ -63,6 +63,7 @@ public:
 									int32 yOffset = 0);
 
 			void				ConstrainClipping(const BRegion* region);
+			void				ClippingRegionChanged();
 			const BRegion*		ClippingRegion() const
 									{ return fClippingRegion; }
 
