@@ -172,9 +172,11 @@ arch_vm_set_memory_type(VMArea *area, phys_addr_t physicalBase, uint32 type,
 	// when the area was created) on another CPU, whose dirty lines would
 	// otherwise stay behind. The callers have already switched the mappings
 	// and invalidated the TLBs, so no CPU dirties a line again once it has
-	// been through here.
+	// been through here. The outer cache comes last, after every level 1
+	// cache has written its lines back into it.
 	if (type == B_UNCACHED_MEMORY || type == B_WRITE_COMBINING_MEMORY) {
 		call_all_cpus_sync(clean_invalidate_dcache, NULL);
+		arm_outer_cache_flush_range(physicalBase, area->Size());
 	}
 	return B_OK;
 }

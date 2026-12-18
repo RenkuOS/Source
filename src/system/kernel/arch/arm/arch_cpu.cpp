@@ -24,6 +24,9 @@
 bool gARMHasVFPD32 = true;
 
 
+status_t arm_l2_cache_init(kernel_args* args);
+
+
 status_t
 arch_cpu_preboot_init_percpu(kernel_args *args, int curr_cpu)
 {
@@ -59,6 +62,8 @@ arch_cpu_init(kernel_args *args)
 status_t
 arch_cpu_init_post_vm(kernel_args *args)
 {
+	arm_l2_cache_init(args);
+
 	return B_OK;
 }
 

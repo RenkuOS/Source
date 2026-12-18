@@ -152,6 +152,14 @@ status_t arm_clean_dcache_range_pou(addr_t start, addr_t end,
 void arm_local_tlb_invalidate(void);
 void arm_clean_invalidate_dcache_all(void);
 
+// The outer (level 2) cache is not reached by the CP15 cache maintenance
+// operations: memory shared with a DMA engine must also be cleaned or
+// invalidated there, by physical address. No-ops without an outer cache.
+void arm_outer_cache_clean_range(phys_addr_t address, size_t size);
+void arm_outer_cache_flush_range(phys_addr_t address, size_t size);
+	// clean and invalidate
+void arm_outer_cache_idle_sync(void);
+
 static inline void
 arch_cpu_pause(void)
 {
@@ -162,6 +170,10 @@ arch_cpu_pause(void)
 static inline void
 arch_cpu_idle(void)
 {
+	// PL310 erratum 769419: the outer cache does not drain its store buffer
+	// by itself, so a store could stay invisible to the other CPUs and to
+	// devices for as long as this one sleeps
+	arm_outer_cache_idle_sync();
 	wfi();
 }
 
