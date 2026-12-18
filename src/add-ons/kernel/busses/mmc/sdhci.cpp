@@ -289,14 +289,16 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 	// only during command execution, and we don't leave this function with a
 	// command running.
 	// After a command timed out, the controller can keep the inhibit bit set
-	// for a short moment after the reset of the command line. Give it 50ms
-	// before reporting busy: the SDIO probe (CMD5) comes right after CMD8,
-	// which times out on SDIO cards, and was lost that way.
+	// for a short moment after the reset of the command line, and some
+	// controllers (NVIDIA Tegra) still show it busy for a moment after the
+	// previous command ended. Give it 50ms before reporting busy: the SDIO
+	// probe (CMD5) comes right after CMD8, which times out on SDIO cards, and
+	// was lost that way. Poll often, the usual wait is a few microseconds.
 	if (fRegisters->present_state.CommandInhibit()) {
 		bigtime_t deadline = system_time() + 50000;
 		while (fRegisters->present_state.CommandInhibit()
 			&& system_time() < deadline) {
-			snooze(1000);
+			snooze(50);
 		}
 	}
 	if (fRegisters->present_state.CommandInhibit()) {
@@ -500,11 +502,24 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 		return B_ERROR;
 	}
 
+	// The command line can still be marked busy for a moment after the
+	// response arrived, for example when a write starts sending its data
+	// right away (seen on NVIDIA Tegra)
+	bigtime_t stallDeadline = system_time() + 10000;
+	while (fRegisters->present_state.CommandInhibit()
+		&& system_time() < stallDeadline) {
+		snooze(50);
+	}
 	if (fRegisters->present_state.CommandInhibit()) {
-		TRACE("Command execution failed, card stalled\n");
-		// Clear the stall
-		fRegisters->software_reset.ResetCommandLine();
-		return B_ERROR;
+		ERROR("command %d: command line still busy, state %08" B_PRIx32 "\n",
+			command, fRegisters->present_state.Bits());
+		if (!dataCommand) {
+			// Clear the stall
+			fRegisters->software_reset.ResetCommandLine();
+			return B_ERROR;
+		}
+		// A data transfer is running, the data transfer code waits for its
+		// end and handles errors
 	}
 
 	switch (replyType & Command::kReplySizeMask) {
