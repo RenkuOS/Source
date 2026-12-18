@@ -57,7 +57,8 @@ sdhci_generic_interrupt(void* data)
 }
 
 
-SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
+SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll,
+	const SdhciQuirks* quirks)
 	:
 	fRegisters(registers),
 	fIrq(irq),
@@ -81,6 +82,11 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 	fCardInterruptCookie(NULL),
 	fCardInterruptLock(B_SPINLOCK_INITIALIZER)
 {
+	if (quirks != NULL)
+		fQuirks = *quirks;
+	else
+		memset(&fQuirks, 0, sizeof(fQuirks));
+
 	const bool haveIrq = irq != 0 && irq != 0xff;
 	if (!haveIrq) {
 		// The interrupt routing gave this controller no interrupt line. Seen
@@ -131,6 +137,16 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 		return;
 	}
 	fDmaDescriptorsPhysical = entry.address;
+#ifdef __ARM__
+	// The DMA engine does not snoop the CPU caches here: keep the descriptor
+	// table and the bounce buffer out of them
+	fStatus = vm_set_area_memory_type(fDmaArea, entry.address,
+		B_UNCACHED_MEMORY);
+	if (fStatus != B_OK) {
+		ERROR("Could not make the DMA memory uncached\n");
+		return;
+	}
+#endif
 	fBounceBuffer = (uint8*)fDmaDescriptors + B_PAGE_SIZE;
 	fBouncePhysical = entry.address + B_PAGE_SIZE;
 	TRACE("DMA memory: descriptor table at %" B_PRIxPHYSADDR
@@ -140,6 +156,9 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 	// First of all, we have to make sure we are in a sane state. The easiest
 	// way is to reset everything.
 	Reset();
+
+	if (fQuirks.forceCardPresent)
+		fRegisters->host_control.ForceCardInserted();
 
 	TRACE("Controller spec version: %d, vendor version: %#02x\n",
 		fRegisters->host_controller_version.specVersion,
@@ -179,7 +198,7 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 	TRACE("Initial host control: %x\n", fRegisters->host_control.Bits());
 	TRACE("Initial host control 2: %x\n", fRegisters->host_control_2);
 
-	if (fRegisters->host_controller_version.specVersion > 3) {
+	if (_SpecVersion() > 3) {
 		// TODO proper class for manipulating host_control_2
 		fRegisters->host_control_2 &= ~(1<<12);
 		TRACE("Host control 2 after disabling v4 DMA mode: %x\n", fRegisters->host_control_2);
@@ -192,10 +211,17 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 		SetClock(400, false);
 	}
 
-	fRegisters->timeout_control.SetDivider(fRegisters->capabilities.TimeoutClockFrequency(), 500);
+	if (fQuirks.brokenTimeoutValue)
+		fRegisters->timeout_control.SetMaximum();
+	else {
+		fRegisters->timeout_control.SetDivider(
+			fRegisters->capabilities.TimeoutClockFrequency(), 500);
+	}
 
-	// Finally, configure some useful interrupts
-	EnableInterrupts(SDHCI_INT_CMD_CMP | SDHCI_INT_CARD_REM
+	// Finally, configure some useful interrupts. Card removal means nothing
+	// when the card is taken as always present.
+	EnableInterrupts(SDHCI_INT_CMD_CMP
+		| (_IsEmbeddedSlot() ? 0 : SDHCI_INT_CARD_REM)
 		| SDHCI_INT_TRANS_CMP | SDHCI_INT_DATA_TIMEOUT | SDHCI_INT_COMMAND_TIMEOUT);
 
 	// We want to see the other bits in the status register, but not have an
@@ -421,10 +447,8 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 
 	fRegisters->argument = argument;
 
-	if (replyType == Command::kR1bType || dataCommand)
-		fRegisters->transfer_mode = transferMode;
-
-	fRegisters->command.SendCommand(command, replyType);
+	_WriteCommand(command, replyType, transferMode,
+		replyType == Command::kR1bType || dataCommand);
 
 	// Wait for command response to be available ("command complete" interrupt)
 	TRACE("Wait for command complete...");
@@ -577,6 +601,47 @@ SdhciBus::InitCheck()
 }
 
 
+uint8_t
+SdhciBus::_SpecVersion()
+{
+	// 1 is the encoding of version 2.00
+	if (fQuirks.forceSpec200)
+		return 1;
+	return fRegisters->host_controller_version.specVersion;
+}
+
+
+uint32_t
+SdhciBus::_BaseClockKHz()
+{
+	if (fQuirks.baseClockKHz != 0)
+		return fQuirks.baseClockKHz;
+	return fRegisters->capabilities.BaseClockFrequency() * 1000;
+}
+
+
+/*!	Starts a command. The transfer mode register is written too if
+	\a writeTransferMode is set.
+*/
+void
+SdhciBus::_WriteCommand(uint8_t command, uint8_t replyType,
+	uint16 transferMode, bool writeTransferMode)
+{
+	if (fQuirks.combinedCommandWrite) {
+		// A 16 bit write of either register is not reliable here: write both
+		// in one go. The transfer mode is the low half of the 32 bit word.
+		*(volatile uint32_t*)&fRegisters->transfer_mode
+			= ((uint32_t)((command << 8) | replyType) << 16)
+				| (writeTransferMode ? transferMode : 0);
+		return;
+	}
+
+	if (writeTransferMode)
+		fRegisters->transfer_mode = transferMode;
+	fRegisters->command.SendCommand(command, replyType);
+}
+
+
 void
 SdhciBus::Reset()
 {
@@ -591,7 +656,7 @@ SdhciBus::SetClock(int kilohertz, bool allowAuto)
 	// Preset values only choose the divider: the clock must already be
 	// running. It is not when the slot was empty at startup and a card was
 	// inserted later, so set it explicitly then.
-	if (allowAuto && (fRegisters->host_controller_version.specVersion > 2)
+	if (allowAuto && _SpecVersion() > 2
 		&& fRegisters->clock_control.SDEnabled()) {
 		TRACE("Ignoring set_clock, controller support presets\n");
 		fRegisters->host_control_2 |= (1<<15);
@@ -599,17 +664,17 @@ SdhciBus::SetClock(int kilohertz, bool allowAuto)
 		return;
 	}
 
-	int base_clock = fRegisters->capabilities.BaseClockFrequency();
+	int baseClockKHz = _BaseClockKHz();
 	// Try to get as close to the requested frequency as possible, but not
 	// faster: round the divider up. (It used to be rounded down, which went
 	// unnoticed for 400kHz and 25MHz, which divide the usual base clocks
 	// exactly, but made a 52MHz request run at 100MHz on a 200MHz base.)
-	int divider = (base_clock * 1000 + kilohertz - 1) / kilohertz;
+	int divider = (baseClockKHz + kilohertz - 1) / kilohertz;
 
 	// The clock to the card must be stopped while the divider changes
 	fRegisters->clock_control.DisableSD();
 
-	if (fRegisters->host_controller_version.specVersion <= 1) {
+	if (_SpecVersion() <= 1) {
 		// Old controller only support power of two dividers up to 256,
 		// round to next power of two up to 256
 		if (divider > 256)
@@ -626,8 +691,8 @@ SdhciBus::SetClock(int kilohertz, bool allowAuto)
 
 	// Log the value after possible rounding by SetDivider (only even values
 	// are allowed).
-	TRACE("SDCLK frequency: requested %dkHz, effective %dMHz / %d = %dkHz\n", kilohertz,
-		base_clock, divider, base_clock * 1000 / divider);
+	TRACE("SDCLK frequency: requested %dkHz, effective %dkHz / %d = %dkHz\n", kilohertz,
+		baseClockKHz, divider, baseClockKHz / divider);
 
 	// We have set the divider, now we can enable the internal clock.
 	fRegisters->clock_control.EnableInternal();
@@ -666,12 +731,16 @@ static const char* const kStopModeNames[] = { "cmd23", "auto_cmd12", "single" };
 
 
 /*!	Slot type 1 in the capabilities: a device soldered to the board, such as
-	an eMMC. It is always there, card detection means nothing for it.
+	an eMMC. It is always there, card detection means nothing for it. The same
+	goes for a slot whose card is taken as always present (quirk).
 */
 bool
 SdhciBus::_IsEmbeddedSlot()
 {
-	return fRegisters->capabilities.SlotType() == 1;
+	// A controller whose card detection is not used (it is done through a
+	// GPIO instead, or the device is soldered) is handled the same way
+	return fQuirks.forceCardPresent
+		|| fRegisters->capabilities.SlotType() == 1;
 }
 
 
@@ -876,6 +945,70 @@ SdhciBus::_AbortTransfer(const char* reason)
 }
 
 
+#ifdef __ARM__
+/*!	The DMA engine is not coherent with the CPU data caches on ARM. Before a
+	transfer, write back (and for reads also discard) the cached lines of the
+	buffer, so that no dirty line is later evicted over the data the controller
+	wrote; after a read, discard them again, as they may have been fetched
+	speculatively while the transfer was running.
+*/
+static void
+sync_dma_buffer(phys_addr_t address, size_t size, bool isWrite)
+{
+	uint32 ctr;
+	asm volatile ("mrc p15, 0, %0, c0, c0, 1" : "=r" (ctr));
+	const addr_t lineSize = 4 << ((ctr >> 16) & 0xf);
+
+	const phys_addr_t end = address + size;
+	while (address < end) {
+		phys_addr_t page = ROUNDDOWN(address, B_PAGE_SIZE);
+		size_t chunk = std::min(end, page + B_PAGE_SIZE) - address;
+
+		addr_t virtualPage;
+		void* handle;
+		if (vm_get_physical_page(page, &virtualPage, &handle) != B_OK) {
+			panic("sdhci: could not map DMA buffer page %#" B_PRIxPHYSADDR,
+				page);
+			return;
+		}
+
+		addr_t start = virtualPage + (address - page);
+		for (addr_t line = start & ~(lineSize - 1); line < start + chunk;
+				line += lineSize) {
+			if (isWrite) {
+				// DCCMVAC: clean to the point of coherency
+				asm volatile ("mcr p15, 0, %0, c7, c10, 1" : : "r" (line)
+					: "memory");
+			} else {
+				// DCCIMVAC: clean and invalidate to the point of coherency
+				asm volatile ("mcr p15, 0, %0, c7, c14, 1" : : "r" (line)
+					: "memory");
+			}
+		}
+		asm volatile ("dsb" : : : "memory");
+
+		// The outer cache too. For reads, discard the inner lines again, so
+		// that none of them is refilled from it with old data meanwhile.
+		if (isWrite)
+			arm_outer_cache_clean_range(address, chunk);
+		else {
+			arm_outer_cache_flush_range(address, chunk);
+			for (addr_t line = start & ~(lineSize - 1); line < start + chunk;
+					line += lineSize) {
+				// DCIMVAC: invalidate to the point of coherency
+				asm volatile ("mcr p15, 0, %0, c7, c6, 1" : : "r" (line)
+					: "memory");
+			}
+			asm volatile ("dsb" : : : "memory");
+		}
+
+		vm_put_physical_page(virtualPage, handle);
+		address += chunk;
+	}
+}
+#endif
+
+
 /*!	Runs one data command and its data phase.
 	\a physical is used for DMA. For PIO, the data is copied from/to \a buffer
 	if it is not NULL (kernel address), and from/to \a physical otherwise.
@@ -988,6 +1121,23 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 			break;
 	}
 
+#ifdef __ARM__
+	// The descriptor table and the bounce buffer are uncached, any other
+	// buffer has to be made coherent with the caches by hand. The barrier
+	// makes sure the descriptors are in memory before the transfer starts.
+	const bool cachedBuffer = dataMode != kDataModePio
+		&& (vecs != NULL || physical < fDmaDescriptorsPhysical
+			|| physical >= fDmaDescriptorsPhysical + 2 * B_PAGE_SIZE);
+	if (cachedBuffer) {
+		if (vecs != NULL) {
+			for (uint32 i = 0; i < vecCount; i++)
+				sync_dma_buffer(vecs[i].base, vecs[i].length, isWrite);
+		} else
+			sync_dma_buffer(physical, length, isWrite);
+	}
+	asm volatile ("dsb" : : : "memory");
+#endif
+
 	// For multiple block transfers, the DMA boundary is set to the largest
 	// value. The device node properties make sure the DMA resource never gives
 	// us a buffer crossing it, but SDMA boundary interrupts are handled below
@@ -1051,8 +1201,16 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 					status = B_IO_ERROR;
 					break;
 				}
-				if ((live & readyBit) != 0
-					|| (fRegisters->present_state.Bits() & bufferEnableBit) != 0)
+				// With earlyBufferReadEnable (Tegra 2) the buffer read
+				// enable bit counts only once the controller stopped
+				// receiving (read transfer active, bit 9, clear): it is set
+				// while a block is still coming in, and a block read then was
+				// half old data, the rest of the block left for the next read.
+				uint32 present = fRegisters->present_state.Bits();
+				bool bufferEnabled = (present & bufferEnableBit) != 0
+					&& (isWrite || !fQuirks.earlyBufferReadEnable
+						|| (present & (1 << 9)) == 0);
+				if ((live & readyBit) != 0 || bufferEnabled)
 					break;
 				bigtime_t now = system_time();
 				if (now >= deadline) {
@@ -1194,6 +1352,16 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 	}
 
 	fRegisters->interrupt_status = kDataStatusBits;
+
+#ifdef __ARM__
+	if (cachedBuffer && !isWrite) {
+		if (vecs != NULL) {
+			for (uint32 i = 0; i < vecCount; i++)
+				sync_dma_buffer(vecs[i].base, vecs[i].length, false);
+		} else
+			sync_dma_buffer(physical, length, false);
+	}
+#endif
 	return B_OK;
 }
 
@@ -1303,13 +1471,13 @@ SdhciBus::_SelectTransferMode()
 	TRACE_ALWAYS("controller: spec %d, SDMA %s, ADMA2 %s, high speed %s, DDR50 %s, "
 		"SDR104/HS200 %s, HS400 (Intel bit 63) %s, base clock %u MHz; card "
 		"type %d (%s addressing), RCA %u\n",
-		fRegisters->host_controller_version.specVersion,
+		_SpecVersion(),
 		canSdma ? "yes" : "no", canAdma ? "yes" : "no",
 		fRegisters->capabilities.HighSpeed() ? "yes" : "no",
 		fRegisters->capabilities.DDR50Support() ? "yes" : "no",
 		fRegisters->capabilities.SDR104Support() ? "yes" : "no",
 		fRegisters->capabilities.IntelHS400Support() ? "yes" : "no",
-		fRegisters->capabilities.BaseClockFrequency(), fCardType,
+		_BaseClockKHz() / 1000, fCardType,
 		step == 1 ? "sector" : "byte", fSelectedRca);
 
 	// Order of preference. CMD23 is the normal way for eMMC, auto CMD12 for SD
@@ -1517,7 +1685,6 @@ SdhciBus::_ExecuteTuning()
 		fRegisters->block_size.ConfigureTransfer(blockSize, 0);
 		fRegisters->block_count = 1;
 		fRegisters->argument = 0;
-		fRegisters->transfer_mode = (uint16)TransferMode::kRead;
 
 		// While tuning, the controller does not report "command complete":
 		// the buffer read ready status is the only sign that the device
@@ -1525,8 +1692,9 @@ SdhciBus::_ExecuteTuning()
 		// ExecuteCommand(), which waits for command complete (that is what
 		// made the first version of this give up after 5s, although the
 		// tuning block had arrived).
-		fRegisters->command.SendCommand(MMC_SEND_TUNING_BLOCK,
-			Command::kR1Type | Command::kDataPresent);
+		_WriteCommand(MMC_SEND_TUNING_BLOCK,
+			Command::kR1Type | Command::kDataPresent,
+			(uint16)TransferMode::kRead, true);
 
 		// Wait for the tuning block (buffer read ready), 50ms at most
 		bigtime_t deadline = system_time() + 50000;
@@ -1660,18 +1828,22 @@ SdhciBus::SetTiming(int timing, uint32 flags)
 	hostControl2 |= uhsMode;
 	if ((flags & MMC_TIMING_SIGNALING_1V8) != 0)
 		hostControl2 |= 1 << 3;
-	fRegisters->host_control_2 = hostControl2;
+	// Host Control 2 only exists from version 3.00 of the specification on:
+	// leave it alone on a controller known to implement an older one
+	if (!fQuirks.forceSpec200)
+		fRegisters->host_control_2 = hostControl2;
 
-	fRegisters->host_control.SetHighSpeed(highSpeed);
+	if (!fQuirks.noHighSpeedBit)
+		fRegisters->host_control.SetHighSpeed(highSpeed);
 
 	// Also starts the clock to the card again
 	SetClock(kilohertz, false);
 
 	const bool signaling18 = (flags & MMC_TIMING_SIGNALING_1V8) != 0;
 #ifdef TRACE_SDHCI
-	const int baseClock = fRegisters->capabilities.BaseClockFrequency();
-	const int divider = (baseClock * 1000 + kilohertz - 1) / kilohertz;
-	const int effective = baseClock * 1000
+	const int baseClockKHz = _BaseClockKHz();
+	const int divider = (baseClockKHz + kilohertz - 1) / kilohertz;
+	const int effective = baseClockKHz
 		/ (divider <= 1 ? 1 : (divider + 1) / 2 * 2);
 	TRACE("timing %s%s: clock about %d kHz, host control %02x, host "
 		"control 2 %04x\n", name, signaling18 ? " (1.8V signaling)" : "",
@@ -2173,6 +2345,8 @@ register_child_devices(void* cookie)
 		status = register_child_devices_pci(cookie);
 	else if (strcmp(bus, "acpi") == 0)
 		status = register_child_devices_acpi(cookie);
+	else if (strcmp(bus, "fdt") == 0)
+		status = register_child_devices_fdt(cookie);
 	else
 		status = B_BAD_VALUE;
 
@@ -2245,7 +2419,7 @@ supports_device(device_node* parent)
 {
 	const char* bus;
 
-	// make sure parent is either an ACPI or PCI SDHCI device node
+	// make sure parent is an ACPI, FDT or PCI SDHCI device node
 	if (gDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false)
 		!= B_OK) {
 		TRACE("Could not find required attribute device/bus\n");
@@ -2256,6 +2430,8 @@ supports_device(device_node* parent)
 		return supports_device_pci(parent);
 	else if (strcmp(bus, "acpi") == 0)
 		return supports_device_acpi(parent);
+	else if (strcmp(bus, "fdt") == 0)
+		return supports_device_fdt(parent);
 
 	return 0.0f;
 }
@@ -2361,7 +2537,7 @@ set_card_interrupt(void* controller, void (*handler)(void*), void* cookie)
 }
 
 
-// Root device that binds to the ACPI or PCI bus. It will register an mmc_bus_interface
+// Root device that binds to the ACPI, FDT or PCI bus. It will register an mmc_bus_interface
 // node for each SD slot in the device.
 static driver_module_info sSDHCIDevice = {
 	{
@@ -2383,5 +2559,6 @@ module_info* modules[] = {
 	(module_info* )&sSDHCIDevice,
 	(module_info* )&gSDHCIPCIDeviceModule,
 	(module_info* )&gSDHCIACPIDeviceModule,
+	(module_info* )&gSDHCIFDTDeviceModule,
 	NULL
 };

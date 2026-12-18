@@ -416,6 +416,8 @@ AddBootModuleSymlinksToPackage
 	designware_mmc@riscv64
 	sdhci
 	bcm2711_emmc2@arm64
+	# sdhci powers the Tegra slots through it
+	tegra_gpio@arm
 	sunxi_mmc@arm64
 	usb
 	usb_disk
