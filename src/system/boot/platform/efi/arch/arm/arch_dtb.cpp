@@ -58,6 +58,14 @@ static addr_range sL2Regs;
 static addr_range sTegraUSBRegs[3];
 static uint32 sTegraUSBCount;
 static addr_range sTegraCARRegs;
+static addr_range sTegraGPIORegs;
+// GPIOs to drive active to switch a radio on (Tegra GPIO number, active low)
+static struct {
+	uint32 pin;
+	bool activeLow;
+} sRadioGPIOs[4];
+static uint32 sRadioGPIOCount;
+static bool sIsAC100;
 
 
 /*!	The TWD runs at PERIPHCLK, whose rate the device tree usually doesn't
@@ -140,6 +148,35 @@ arch_handle_fdt(const void* fdt, int node)
 		&& dtb_has_fdt_string(compatible, compatibleLen, "nvidia,tegra20-car")) {
 		dtb_get_reg(fdt, node, 0, sTegraCARRegs);
 	}
+	if (sTegraGPIORegs.start == 0
+		&& dtb_has_fdt_string(compatible, compatibleLen, "nvidia,tegra20-gpio")) {
+		dtb_get_reg(fdt, node, 0, sTegraGPIORegs);
+	}
+	// U-Boot's own device tree of the Toshiba AC100 has no rfkill node: use
+	// the GPIOs of Linux' one (reset PD1, shutdown PK5, both active high)
+	if (dtb_has_fdt_string(compatible, compatibleLen, "compal,paz00"))
+		sIsAC100 = true;
+
+	// the wireless module stays in reset and powered down until its reset
+	// and shutdown GPIOs are driven active (cells: controller, pin, flags)
+	if (dtb_has_fdt_string(compatible, compatibleLen, "rfkill-gpio")) {
+		static const char* const kProperties[] = { "reset-gpios",
+			"shutdown-gpios" };
+		for (uint32 i = 0; i < B_COUNT_OF(kProperties); i++) {
+			int length;
+			const uint32* cells = (const uint32*)fdt_getprop(fdt, node,
+				kProperties[i], &length);
+			if (cells == NULL || length < 12
+				|| sRadioGPIOCount >= B_COUNT_OF(sRadioGPIOs)) {
+				continue;
+			}
+			sRadioGPIOs[sRadioGPIOCount].pin = fdt32_to_cpu(cells[1]);
+			sRadioGPIOs[sRadioGPIOCount].activeLow
+				= (fdt32_to_cpu(cells[2]) & 1) != 0;
+			sRadioGPIOCount++;
+		}
+	}
+
 	// the kernel resets the machine through it
 	if (gKernelArgs.arch_args.pmc.start == 0
 		&& dtb_has_fdt_string(compatible, compatibleLen, "nvidia,tegra20-pmc")) {
@@ -261,9 +298,44 @@ arch_quiesce_usb(void)
 }
 
 
+/*!	Switches the radios of rfkill-gpio nodes on, as Linux does when they are
+	not blocked: drives their GPIOs active, as outputs in GPIO mode.
+*/
+static void
+enable_radio_gpios(void)
+{
+	if (sTegraGPIORegs.start == 0)
+		return;
+
+	if (sRadioGPIOCount == 0 && sIsAC100) {
+		sRadioGPIOs[0].pin = 25;
+		sRadioGPIOs[0].activeLow = false;
+		sRadioGPIOs[1].pin = 85;
+		sRadioGPIOs[1].activeLow = false;
+		sRadioGPIOCount = 2;
+	}
+
+	for (uint32 i = 0; i < sRadioGPIOCount; i++) {
+		uint32 pin = sRadioGPIOs[i].pin;
+		// 32 GPIOs per bank, 8 per port; the masked registers at 0x800 take
+		// the bits to change in their upper byte
+		addr_t port = (addr_t)sTegraGPIORegs.start + (pin / 32) * 0x80
+			+ ((pin % 32) / 8) * 4;
+		uint32 bit = 1U << (pin % 8);
+		uint32 value = sRadioGPIOs[i].activeLow ? 0 : bit;
+		*(volatile uint32*)(port + 0x820) = (bit << 8) | value;	// output
+		*(volatile uint32*)(port + 0x810) = (bit << 8) | bit;	// enable
+		*(volatile uint32*)(port + 0x800) = (bit << 8) | bit;	// GPIO mode
+		dprintf("radio: GPIO %" B_PRIu32 " set %s\n", pin,
+			value != 0 ? "high" : "low");
+	}
+}
+
+
 void
 arch_dtb_set_kernel_args(void)
 {
+	enable_radio_gpios();
 	intc_info &interrupt_controller = gKernelArgs.arch_args.interrupt_controller;
 	dprintf("Chosen interrupt controller:\n");
 	if (interrupt_controller.kind[0] == 0) {
