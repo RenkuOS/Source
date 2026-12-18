@@ -146,6 +146,8 @@ public:
 									off_t& offset);
 
 			status_t			ReadAt(off_t pos, uint8* buffer, size_t* length);
+			status_t			ReadFileAt(off_t pos, uint8* buffer,
+									size_t* length);
 			status_t			WriteAt(Transaction& transaction, off_t pos,
 									const uint8* buffer, size_t* length);
 			status_t			FillGapWithZeros(off_t oldSize, off_t newSize);
@@ -266,7 +268,8 @@ private:
 			rw_lock				fGapLock;
 				// WriteAt(): held exclusively by a write that grows the file
 				// (across the growth, zeroing the gap and its own data),
-				// shared by all others; always taken before fLock
+				// shared by all others and by ReadFileAt(); always taken
+				// before fLock
 			Volume*				fVolume;
 			ino_t				fID;
 			BPlusTree*			fTree;
