@@ -44,6 +44,9 @@ struct Options {
 	Chroma chroma = Chroma::k420;
 	// 8 to 12; above 8 the samples come in the 16-bit planes of Frame
 	int bitDepth = 8;
+	// More than one codes the coding tree block rows at once as a wavefront
+	// (7.3.8.1), for a slightly larger stream.
+	int threads = 1;
 	ColorDescription color;
 };
 

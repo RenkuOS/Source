@@ -164,7 +164,7 @@ IntraEncoder<P>::_MarkTU(int x, int y, int n)
 {
 	int blocksWide = fWidth / 4;
 	for (int j = 0; j < n / 4; j++) {
-		uint8_t* row = fEdges.data() + (y / 4 + j) * blocksWide + x / 4;
+		uint8_t* row = fEdges + (y / 4 + j) * blocksWide + x / 4;
 		if (j == 0) {
 			for (int i = 0; i < n / 4; i++)
 				row[i] |= kEdgeH;
@@ -219,7 +219,7 @@ IntraEncoder<P>::_DeblockEdge(int x, int y, bool vertical)
 			continue;
 		}
 		if (beta != 0 && tc != 0) {
-			plan[k >> 2] = luma_plan(fRecon[0].data(), base + k * line, line,
+			plan[k >> 2] = luma_plan(fRecon[0], base + k * line, line,
 				step, beta, tc);
 		}
 
@@ -235,16 +235,16 @@ IntraEncoder<P>::_DeblockEdge(int x, int y, bool vertical)
 		ptrdiff_t cBase = static_cast<ptrdiff_t>(qy >> fShiftH) * fStrideC
 			+ (qx >> fShiftW);
 		for (int l = 0; l < lines; l++) {
-			chroma_filter(fRecon[1].data(), cBase + l * cLine, cStep, tcC,
+			chroma_filter(fRecon[1], cBase + l * cLine, cStep, tcC,
 				maxValue);
-			chroma_filter(fRecon[2].data(), cBase + l * cLine, cStep, tcC,
+			chroma_filter(fRecon[2], cBase + l * cLine, cStep, tcC,
 				maxValue);
 		}
 	}
 
 	for (int g = 0; g < 2; g++) {
 		if (plan[g].mode != LumaPlan::kNone) {
-			luma_filter(fRecon[0].data(), base + g * 4 * line, line, step,
+			luma_filter(fRecon[0], base + g * 4 * line, line, step,
 				plan[g], fBitDepth);
 		}
 	}
