@@ -222,10 +222,18 @@ nvmm_machine_create(struct nvmm_owner *owner,
 	mach->gpa_begin = 0;
 	mach->gpa_end = NVMM_MAX_RAM;
 	mach->vm = os_vmspace_create(mach->gpa_begin, mach->gpa_end);
+	if (mach->vm == NULL) {
+		error = ENOMEM;
+		goto fail_vm;
+	}
 
 	/* Create the comm vmobj. */
 	mach->commvmobj = os_vmobj_create(
 	    NVMM_MAX_VCPUS * NVMM_COMM_PAGE_SIZE);
+	if (mach->commvmobj == NULL) {
+		error = ENOMEM;
+		goto fail_comm;
+	}
 
 	(*nvmm_impl->machine_create)(mach);
 
@@ -233,6 +241,15 @@ nvmm_machine_create(struct nvmm_owner *owner,
 	nvmm_machine_put(mach);
 
 	return 0;
+
+fail_comm:
+	os_vmspace_destroy(mach->vm);
+	mach->vm = NULL;
+fail_vm:
+	mach->owner = NULL;
+	nvmm_machine_free(mach);
+	nvmm_machine_put(mach);
+	return error;
 }
 
 static void
@@ -306,6 +323,8 @@ nvmm_machine_configure(struct nvmm_owner *owner,
 
 	allocsz = nvmm_impl->mach_conf_sizes[op];
 	data = os_mem_alloc(allocsz);
+	if (data == NULL)
+		return ENOMEM;
 
 	error = nvmm_machine_get(owner, args->machid, &mach, true);
 	if (error) {
@@ -424,6 +443,8 @@ nvmm_vcpu_configure(struct nvmm_owner *owner,
 
 	allocsz = nvmm_impl->vcpu_conf_sizes[op];
 	data = os_mem_alloc(allocsz);
+	if (data == NULL)
+		return ENOMEM;
 
 	error = nvmm_machine_get(owner, args->machid, &mach, false);
 	if (error) {
