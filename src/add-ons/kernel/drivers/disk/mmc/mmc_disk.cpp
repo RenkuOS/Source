@@ -28,6 +28,13 @@
 
 #include <AutoDeleter.h>
 
+#ifdef __ARM__
+extern "C" {
+#include <libfdt.h>
+}
+extern void* gFDT;
+#endif
+
 
 // Verbose tracing, including one line per read and write call. That also
 // fills the syslog fast enough to push the boot messages out of it.
@@ -198,6 +205,49 @@ mmc_disk_register_device(device_node* node)
 }
 
 
+/*!	The internal eMMC of the Toshiba AC100 starts with what its NVIDIA Tegra 2
+	boots from (BCT, partition table, bootloader), then Android's recovery and
+	boot images and its partition table: no partition table can be written
+	there, and a write there may leave the machine unable to start from the
+	eMMC. Haiku lives from 16 MB on, so the first 16 MB are never written,
+	whatever asks for it. The settings can move the limit
+	("emmc_protect_mb 0" switches it off).
+*/
+static off_t
+mmc_disk_protected_size(void* settings)
+{
+#ifdef __ARM__
+	if (gFDT == NULL
+		|| fdt_node_check_compatible(gFDT, 0, "compal,paz00") != 0) {
+		return 0;
+	}
+	const char* value = get_driver_parameter(settings, "emmc_protect_mb", NULL,
+		NULL);
+	off_t megabytes = value != NULL ? strtoll(value, NULL, 10) : 16;
+	return megabytes > 0 ? megabytes * 1024 * 1024 : 0;
+#else
+	(void)settings;
+	return 0;
+#endif
+}
+
+
+static bool
+mmc_disk_write_allowed(mmc_disk_driver_info* info, off_t offset)
+{
+	if (offset >= info->protectedEnd)
+		return true;
+
+	static int32 sRefusedCount = 0;
+	if (atomic_add(&sRefusedCount, 1) < 10) {
+		dprintf("mmc_disk: refused a write at %" B_PRIdOFF ", in the protected "
+			"first %" B_PRIdOFF " MB of the eMMC\n", offset,
+			info->protectedEnd / 1024 / 1024);
+	}
+	return false;
+}
+
+
 static status_t
 mmc_disk_execute_iorequest(void* data, IOOperation* operation)
 {
@@ -207,6 +257,11 @@ mmc_disk_execute_iorequest(void* data, IOOperation* operation)
 	if (operation->IsWrite() && info->readOnly) {
 		info->scheduler->OperationCompleted(operation, B_READ_ONLY_DEVICE, 0);
 		return B_READ_ONLY_DEVICE;
+	}
+	if (operation->IsWrite()
+		&& !mmc_disk_write_allowed(info, operation->Offset())) {
+		info->scheduler->OperationCompleted(operation, B_PERMISSION_DENIED, 0);
+		return B_PERMISSION_DENIED;
 	}
 
 	uint8_t command;
@@ -922,6 +977,7 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 	info->cacheEnabled = false;
 	info->wantCache = true;
 	info->cacheDirty = 0;
+	info->protectedEnd = 0;
 
 	if (info->isMMC) {
 		// Options in /boot/home/config/settings/kernel/drivers/mmc_disk:
@@ -930,6 +986,7 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 		//   emmc_bus_width 4			widest bus to try
 		bool writeEnable = true;
 		void* handle = load_driver_settings("mmc_disk");
+		info->protectedEnd = mmc_disk_protected_size(handle);
 		if (handle != NULL) {
 			writeEnable = get_driver_boolean_parameter(handle,
 				"emmc_write_enable", true, true);
@@ -965,6 +1022,10 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 			unload_driver_settings(handle);
 		}
 		info->readOnly = !writeEnable;
+		if (info->protectedEnd > 0) {
+			dprintf("mmc_disk: Toshiba AC100 eMMC, the first %" B_PRIdOFF
+				" MB are never written\n", info->protectedEnd / 1024 / 1024);
+		}
 
 		TRACE("eMMC device, RCA %u, %s addressing, %s, bus width up to %d "
 			"bits, speed up to %s, write cache %s%s\n", info->rca,
@@ -1237,13 +1298,15 @@ mmc_block_trim(mmc_disk_driver_info* info, fs_trim_data* trimData)
 	STATIC_ASSERT(sizeof(deviceSize) <= sizeof(uint64));
 	ASSERT(deviceSize >= 0);
 
-	// Do not trim past device end
+	// Do not trim past device end, nor in the protected area
 	for (uint32 i = 0; i < trimData->range_count; i++) {
 		uint64 offset = trimData->ranges[i].offset;
 		uint64& size = trimData->ranges[i].size;
 
 		if (offset >= (uint64)deviceSize)
 			return B_BAD_VALUE;
+		if (!mmc_disk_write_allowed(info, (off_t)offset))
+			return B_PERMISSION_DENIED;
 		size = min_c(size, (uint64)deviceSize - offset);
 	}
 
