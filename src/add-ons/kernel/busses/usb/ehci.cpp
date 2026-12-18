@@ -11,6 +11,7 @@
 #include <stdio.h>
 
 #include <driver_settings.h>
+#include <ByteOrder.h>
 #include <bus/FDT.h>
 #include <bus/PCI.h>
 #include <USB3.h>
