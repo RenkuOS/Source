@@ -43,6 +43,7 @@ public:
 									{ return fVolume->VnodeToBlock(fID); }
 
 			rw_lock&			Lock() { return fLock; }
+			rw_lock&			GapLock() { return fGapLock; }
 			ReadLocker			ReadLock() { return ReadLocker(fLock); }
 			void				WriteLockInTransaction(Transaction& transaction);
 
@@ -268,8 +269,9 @@ private:
 			rw_lock				fGapLock;
 				// WriteAt(): held exclusively by a write that grows the file
 				// (across the growth, zeroing the gap and its own data),
-				// shared by all others and by ReadFileAt(); always taken
-				// before fLock
+				// shared by all others and by ReadFileAt(), exclusively by
+				// bfs_write_stat() for a size change; always taken before the
+				// transaction and fLock
 			Volume*				fVolume;
 			ino_t				fID;
 			BPlusTree*			fTree;

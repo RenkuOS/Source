@@ -910,6 +910,11 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 	bfs_inode& node = inode->Node();
 	bool updateChangeTime = false, updateModificationTime = false;
 
+	// A size change holds the gap lock like a write that grows the file: a
+	// read must not find the new blocks before they are zeroed, and a write
+	// must not land in them before. It comes before the transaction.
+	WriteLocker gapLocker((mask & B_STAT_SIZE) != 0 ? &inode->GapLock() : NULL);
+
 	Transaction transaction(volume, inode->BlockNumber());
 	inode->WriteLockInTransaction(transaction);
 
