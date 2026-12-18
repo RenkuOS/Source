@@ -66,6 +66,28 @@ _pl1_entry:
 	// flush TLB
 	MCR p15, 0, r1, c8, c7, 0
 
+	// On a Cortex-A9 MPCore the table walks and the cache and TLB maintenance
+	// operations are only coherent once the CPU takes part in SMP
+	// (ACTLR.SMP and ACTLR.FW). The bits may be read-only, so only write them
+	// when they are not set yet.
+	mrc		p15, 0, r9, c0, c0, 0	// MIDR
+	movw	r10, #0xfff0			// no literal pool: this code is copied
+	movt	r10, #0xff0f			// to a trampoline page
+	and		r9, r9, r10
+	movw	r10, #0xc090
+	movt	r10, #0x410f			// ARM Cortex-A9
+	cmp		r9, r10
+	bne		1f
+	mrc		p15, 0, r9, c0, c0, 5	// MPIDR
+	tst		r9, #0x40000000			// U bit: uniprocessor
+	bne		1f
+	mrc		p15, 0, r9, c1, c0, 1	// ACTLR
+	tst		r9, #0x40				// SMP
+	orreq	r9, r9, #0x41			// SMP | FW
+	mcreq	p15, 0, r9, c1, c0, 1
+	isb
+1:
+
 	// set TTBR0
 	// cacheability attributes for the page tables are:
 	// Normal Memory, Inner/Outer Write-Back no Write-Allocate Cacheable
@@ -73,7 +95,8 @@ _pl1_entry:
 	// Note that this relies on ARMv7 multiprocessing extensions
 	// on uniprocessors we need only the flag 0x01 i.e. Inner Cacheable
 
-	orr		r5, r5, #0x59
+	// and Shareable (0x02): the walks of all CPUs see the same tables
+	orr		r5, r5, #0x5b
 	mcr		p15, 0, r5, c2, c0, 0
 
 	// initialize TTBCR to zero (no LPAE, use only TTBR0)
@@ -92,18 +115,22 @@ _pl1_entry:
 	// - memory type 0 is Strongly Ordered
 	// - memory type 1 is Shareable Device
 	// - all others are normal memory
-	// - NS/DS bits are configured as 'pass-through'
+	// - all Normal and Device memory is Shareable, whatever the S bit of its
+	//   descriptor (NS0/NS1, DS0/DS1), so that the caches of all CPUs of
+	//   a multiprocessor are coherent for it
 	// - all Shareable Normal memory regions are Outer Shareable
 	mov		r9, #0x0000aaa4
-	orr		r9, #0x000a0000
+	orr		r9, #0x000f0000
 	mcr		p15, 0, r9, c10, c2, 0
 
 	// set NMRR as follows:
 	// - memory type 2 is Inner/Outer Write-Through
-	// - memory type 3 is Inner/Outer Write-Back, no Write-Allocate
+	// - memory type 3 (all normal memory) is Inner/Outer Write-Back,
+	//   Write-Allocate, as Linux uses it on Cortex-A9: without, every store
+	//   that misses the cache goes to memory
 	// - don't care about the rest
-	mov		r9, #0x000000e0
-	orr		r9, #0x00e00000
+	mov		r9, #0x00000060
+	orr		r9, #0x00600000
 	mcr		p15, 0, r9, c10, c2, 1
 
 	// ensure the PRRR and NMRR registers are updated before enabling MMU
