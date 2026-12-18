@@ -53,6 +53,11 @@ class EHCI : public BusManager {
 public:
 									EHCI(pci_info *info, pci_device_module_info* pci,
 										pci_device* device, Stack *stack, device_node *node);
+									EHCI(phys_addr_t registers,
+										size_t registersSize,
+										size_t capabilityOffset, uint32 irq,
+										uint32 flags, Stack *stack,
+										device_node *node);
 									~EHCI();
 
 		status_t					Start();
@@ -85,7 +90,22 @@ virtual	status_t					NotifyPipeChange(Pipe *pipe,
 
 virtual	const char *				TypeName() const { return "ehci"; }
 
+		// The controller has an integrated transaction translator (e.g.
+		// ChipIdea/TDI cores like NVIDIA Tegra's): no companion controllers,
+		// full and low speed devices stay on the EHCI ports, the port speed is
+		// in PORTSC and the controller must be put in host mode after a reset.
+static	const uint32				kIntegratedTT = 1 << 0;
+
 private:
+									EHCI(Stack *stack, device_node *node);
+
+		status_t					_MapRegisters(phys_addr_t physicalAddress,
+										size_t mapSize, size_t offset);
+		void						_ReadCapabilities();
+		status_t					_PrepareController();
+		bool						_UsePolling();
+		status_t					_FinishInit();
+
 		// Controller resets
 		status_t					ControllerReset();
 		status_t					LightReset();
@@ -280,6 +300,8 @@ inline	uint32						ReadCapReg32(uint32 reg);
 		uint32						fIRQ;
 		bool						fUseMSI;
 		spinlock					fInterruptLock;
+
+		uint32						fFlags;
 };
 
 
