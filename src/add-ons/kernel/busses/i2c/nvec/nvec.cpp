@@ -174,6 +174,13 @@ struct nvec_device {
 	thread_id			pollThread;
 	volatile bool		stopping;
 
+	// ec_request(): one request at a time, waiting for its reply
+	mutex				requestLock;
+	sem_id				requestSem;
+	volatile int32		requestClass;	// -1 when no request is waiting
+	volatile int32		requestSubCommand;
+	nvec_msg			reply;
+
 	// keyboard
 	spinlock			keyLock;
 	raw_key_info		keys[NVEC_KEY_COUNT];
@@ -207,6 +214,21 @@ struct nvec_device {
 	int32				clicks;
 	bigtime_t			lastClick;
 	bigtime_t			clickSpeed;
+
+	// the touchpad in absolute mode (Elantech hardware version 3), see
+	// setup_absolute_mode()
+	bool				absolute;		// it sends 6 byte packets
+	volatile bool		absoluteLost;	// it reset itself: set it up again
+	volatile bool		settingUp;		// its resets are ours meanwhile
+	uint32				firmwareVersion;
+	touchpad_specs		specs;			// areaEndX is 0 when it never was
+	uint8				absolutePacket[6];
+	uint32				absolutePosition;
+	uint32				lastX;
+	uint32				lastY;
+	touchpad_movement	touchpadEvents[NVEC_MOUSE_COUNT];
+	uint32				touchpadHead;
+	uint32				touchpadTail;
 };
 
 
@@ -840,6 +862,9 @@ static const uint8 kMouseEnable[] = { NVEC_PS2, PS2_SEND_COMMAND, 0xf4, 1 };
 // and touchpad_rate (10-200 reports/s).
 static uint8 sTouchpadResolution = 3;
 static uint8 sTouchpadRate = 200;
+// the Elantech absolute mode, for two finger scrolling and the touchpad
+// preferences; "touchpad_absolute false" keeps the relative mode
+static bool sTouchpadAbsolute = true;
 
 
 static void
@@ -856,6 +881,8 @@ load_touchpad_settings()
 		if (resolution >= 0 && resolution <= 3)
 			sTouchpadResolution = resolution;
 	}
+	sTouchpadAbsolute = get_driver_boolean_parameter(handle,
+		"touchpad_absolute", true, true);
 	value = get_driver_parameter(handle, "touchpad_rate", NULL, NULL);
 	if (value != NULL) {
 		// the rates PS/2 mice accept
@@ -890,9 +917,174 @@ configure_touchpad(nvec_device* device)
 }
 
 
+/*!	Adds a touchpad event for the input server. When the queue is full, an
+	event with the same buttons and fingers as the newest one replaces it
+	(the positions are absolute), else the oldest entry makes room.
+*/
+static void
+queue_touchpad_event(nvec_device* device, const touchpad_movement& event)
+{
+	bool full = false;
+	InterruptsSpinLocker locker(device->mouseLock);
+	if (device->touchpadHead - device->touchpadTail >= NVEC_MOUSE_COUNT) {
+		touchpad_movement& newest = device->touchpadEvents[
+			(device->touchpadHead - 1) % NVEC_MOUSE_COUNT];
+		if (newest.buttons == event.buttons
+			&& newest.fingers == event.fingers) {
+			newest = event;
+			return;
+		}
+		device->touchpadTail++;
+		full = true;
+	}
+	device->touchpadEvents[device->touchpadHead % NVEC_MOUSE_COUNT] = event;
+	device->touchpadHead++;
+	locker.Unlock();
+
+	if (!full)
+		release_sem_etc(device->mouseSem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+/*!	A 6 byte packet of the Elantech hardware version 3 (without checksum),
+	as in Haiku's ps2_elantech and Linux:
+		byte 0: N1 N0 W3 W2  0  1  R  L
+		byte 1: P7 P6 P5 P4 X11 X10 X9 X8
+		byte 2: X7 .. X0
+		byte 3:  0  0 W1 W0  0  0  1  0
+		byte 4: P3 P1 P2 P0 Y11 Y10 Y9 Y8
+		byte 5: Y7 .. Y0
+	With two fingers, a head packet (the first finger) is followed by a
+	tail packet (the second one), with 1 1 instead of 0 1 in byte 0, bits
+	3-2, and 1 1 0 0 instead of 0 0 1 0 in byte 3, bits 3-0.
+*/
+static void
+handle_absolute_packet(nvec_device* device, const uint8* packet)
+{
+	// sent while the touchpad debounces: no position at all
+	static const uint8 kDebounce[] = { 0xc4, 0xff, 0xff, 0x02, 0xff, 0xff };
+	if (memcmp(packet, kDebounce, sizeof(kDebounce)) == 0)
+		return;
+	// the second finger: the movement maker only follows the first one
+	if ((packet[0] & 0x0c) == 0x0c)
+		return;
+
+	uint32 fingers = packet[0] >> 6;
+	uint32 x = (packet[1] & 0x0f) << 8 | packet[2];
+	uint32 y = (packet[4] & 0x0f) << 8 | packet[5];
+	// no finger, or a position on the very edge that came out of the
+	// blue: the pointer must not jump
+	if (fingers == 0 || ((x == 0 || y == 0) && device->lastX != 0)) {
+		x = device->lastX;
+		y = device->lastY;
+	}
+	x = min_c(x, (uint32)device->specs.areaEndX);
+	y = min_c(y, (uint32)device->specs.areaEndY);
+	device->lastX = x;
+	device->lastY = y;
+
+	touchpad_movement event;
+	memset(&event, 0, sizeof(event));
+	event.buttons = packet[0] & 3;
+	if (fingers != 0) {
+		event.xPosition = x;
+		event.yPosition = y;
+		event.zPressure = (packet[1] & 0xf0) | (packet[4] >> 4);
+	}
+	// else no position and no pressure: the movement maker takes the
+	// finger as lifted only then, and the next touch starts a new movement
+	// instead of going on from where the finger left
+	event.fingers = (1 << fingers) - 1;
+	// The movement maker reads the width as the Synaptics touchpads report
+	// it: 0 for two fingers, 1 for three, 4-7 for one finger of normal
+	// width (as ps2_elantech's finger_width_hack()).
+	uint8 width = ((packet[0] & 0x30) >> 2) | ((packet[3] & 0x30) >> 4);
+	if (fingers == 2)
+		width = 0;
+	else if (fingers > 2)
+		width = 1;
+	else if (width < 4)
+		width = 4;
+	event.fingerWidth = width;
+
+	queue_touchpad_event(device, event);
+}
+
+
+static inline bool
+starts_absolute_packet(uint8 byte)
+{
+	return (byte & 0x0c) == 0x04 || (byte & 0x0c) == 0x0c;
+}
+
+
+/*!	The EC does not always keep the bytes of a packet in one message (4
+	and 2 bytes were seen), so the packets are found by their fixed bits.
+*/
+static void
+handle_absolute_byte(nvec_device* device, uint8 byte)
+{
+	// "aa 00" outside of a packet: the touchpad reset itself, and is back
+	// in relative mode. Neither byte can start a packet.
+	bool reset = device->absolutePosition == 0 && device->selfTestByte
+		&& byte == 0x00;
+	device->selfTestByte = false;
+	if (reset) {
+		if (!device->settingUp) {
+			TRACE_ALWAYS("the touchpad was reset, setting it up again\n");
+			device->absoluteLost = true;
+		}
+		return;
+	}
+
+	bigtime_t now = system_time();
+	if (device->absolutePosition != 0
+		&& now - device->lastMouseByte > 100000) {
+		device->absolutePosition = 0;
+	}
+	device->lastMouseByte = now;
+
+	if (device->absolutePosition == 0 && !starts_absolute_packet(byte)) {
+		device->selfTestByte = byte == 0xaa;
+		return;
+	}
+	uint8* packet = device->absolutePacket;
+	packet[device->absolutePosition++] = byte;
+
+	if (device->absolutePosition == 4) {
+		bool head = (packet[0] & 0x0c) == 0x04 && (packet[3] & 0xcf) == 0x02;
+		bool tail = (packet[0] & 0x0c) == 0x0c && (packet[3] & 0xce) == 0x0c;
+		if (!head && !tail) {
+			// out of step: start over at the next byte that can start one
+			uint8 rest[3];
+			memcpy(rest, packet + 1, sizeof(rest));
+			device->absolutePosition = 0;
+			for (int i = 0; i < 3; i++) {
+				if (device->absolutePosition == 0
+					&& !starts_absolute_packet(rest[i])) {
+					continue;
+				}
+				packet[device->absolutePosition++] = rest[i];
+			}
+			return;
+		}
+	}
+	if (device->absolutePosition < 6)
+		return;
+	device->absolutePosition = 0;
+
+	handle_absolute_packet(device, packet);
+}
+
+
 static void
 handle_mouse_byte(nvec_device* device, uint8 byte)
 {
+	if (device->absolute) {
+		handle_absolute_byte(device, byte);
+		return;
+	}
+
 	// "aa 00" instead of a packet: the touchpad reset itself (or the EC did)
 	// and passed its self test; it sends nothing until it is enabled again
 	// (as in Linux' psmouse). The 0xaa has bit 3 set, so it was taken as the
@@ -1078,6 +1270,9 @@ enable_input_again(nvec_device* device)
 }
 
 
+static void start_touchpad(nvec_device* device);
+
+
 /*!	Checks on the transport every 100 ms, see check_lost_interrupt() and
 	check_stalled_transfer().
 */
@@ -1105,6 +1300,11 @@ poll_thread(void* data)
 			snooze(100000);
 			check_lost_interrupt(device);
 			check_stalled_transfer(device);
+			// the requests wait for their replies: not in the rx thread
+			if (device->absoluteLost) {
+				device->absoluteLost = false;
+				start_touchpad(device);
+			}
 		}
 	}
 	return B_OK;
@@ -1127,6 +1327,15 @@ rx_thread(void* data)
 				continue;
 			message = device->rxMessages[device->rxTail % NVEC_RX_COUNT];
 			device->rxTail++;
+		}
+
+		if (!is_event(&message) && device->requestClass >= 0
+			&& (message.data[0] & 0x8f) == device->requestClass
+			&& message.size >= 3
+			&& message.data[2] == device->requestSubCommand) {
+			device->reply = message;
+			device->requestClass = -1;
+			release_sem(device->requestSem);
 		}
 
 		switch (message.data[0] & 0x8f) {
@@ -1172,18 +1381,6 @@ start_ec(nvec_device* device)
 	static const uint8 kKeyboardWakeKeys[] = { NVEC_KBD,
 		KBD_CNFG_WAKE_KEY_REPORTING, 1 };
 	static const uint8 kKeyboardLEDs[] = { NVEC_KBD, KBD_SET_LEDS, 0 };
-	// touchpad: the EC keeps its state while the machine is off. Stop it
-	// streaming, reset it (answers fa aa 00), set the default (3 byte
-	// packet) mode with our resolution and rate and enable it, then have the
-	// EC stream its bytes to us: streaming first left it silent after a warm
-	// boot.
-	static const uint8 kMouseStopStream[] = { NVEC_PS2,
-		PS2_CANCEL_AUTO_RECEIVE };
-	// one 3 byte packet at a time: with 6 (as in Linux) the EC holds every
-	// packet back until the next one comes, and the pointer moves in pairs
-	static const uint8 kMouseStream[] = { NVEC_PS2, PS2_AUTO_RECEIVE_N, 3 };
-	static const uint8 kMouseReset[] = { NVEC_PS2, PS2_SEND_COMMAND, 0xff,
-		3 };
 
 	nvec_write(device, kGlobalEvents, sizeof(kGlobalEvents));
 	nvec_write(device, kFirmwareVersion, sizeof(kFirmwareVersion));
@@ -1201,12 +1398,236 @@ start_ec(nvec_device* device)
 	nvec_write(device, kKeyboardWake, sizeof(kKeyboardWake));
 	nvec_write(device, kKeyboardWakeKeys, sizeof(kKeyboardWakeKeys));
 	nvec_write(device, kKeyboardLEDs, sizeof(kKeyboardLEDs));
+}
 
-	nvec_write(device, kMouseStopStream, sizeof(kMouseStopStream));
-	nvec_write(device, kMouseReset, sizeof(kMouseReset));
-	configure_touchpad(device);
-	nvec_write(device, kMouseEnable, sizeof(kMouseEnable));
-	nvec_write(device, kMouseStream, sizeof(kMouseStream));
+
+/*!	Sends one request to the EC and waits for the reply with the same type
+	and sub-command. Not in the rx thread, which passes the reply on.
+*/
+static status_t
+ec_request(nvec_device* device, const uint8* request, uint32 size,
+	nvec_msg* reply)
+{
+	MutexLocker locker(device->requestLock);
+	while (acquire_sem_etc(device->requestSem, 1, B_RELATIVE_TIMEOUT, 0)
+			== B_OK) {
+	}
+	device->requestSubCommand = request[1];
+	device->requestClass = request[0];
+
+	status_t status = nvec_write(device, request, size);
+	if (status == B_OK) {
+		status = acquire_sem_etc(device->requestSem, 1, B_RELATIVE_TIMEOUT,
+			1000000);
+	}
+	device->requestClass = -1;
+	if (status == B_OK && reply != NULL)
+		*reply = device->reply;
+	return status;
+}
+
+
+/*!	Sends a byte to the touchpad and checks that it acknowledged it (0xfa);
+	the bytes of its answer go to \a answer.
+*/
+static status_t
+touchpad_command(nvec_device* device, uint8 byte, uint8* answer = NULL,
+	uint32 answerSize = 0)
+{
+	const uint8 request[] = { NVEC_PS2, PS2_SEND_COMMAND, byte,
+		(uint8)(answerSize + 1) };
+	nvec_msg reply;
+	status_t status = ec_request(device, request, sizeof(request), &reply);
+	if (status != B_OK)
+		return status;
+
+	// 06 <size> 01 <status> fa <answer>
+	if (reply.size < 5 + answerSize || reply.data[3] != 0
+		|| reply.data[4] != 0xfa) {
+		return B_IO_ERROR;
+	}
+	if (answerSize > 0)
+		memcpy(answer, reply.data + 5, answerSize);
+	return B_OK;
+}
+
+
+/*!	A Synaptics style query, which the Elantech touchpads answer too: the
+	command goes two bits at a time as "set resolution" arguments.
+*/
+static status_t
+elantech_sliced_query(nvec_device* device, uint8 command, uint8* answer)
+{
+	if (touchpad_command(device, 0xe6) != B_OK)
+		return B_ERROR;
+	for (int shift = 6; shift >= 0; shift -= 2) {
+		if (touchpad_command(device, 0xe8) != B_OK
+			|| touchpad_command(device, (command >> shift) & 3) != B_OK) {
+			return B_ERROR;
+		}
+	}
+	return touchpad_command(device, 0xe9, answer, 3);
+}
+
+
+//! The query of the Elantech hardware versions 3 and 4.
+static status_t
+elantech_query(nvec_device* device, uint8 command, uint8* answer)
+{
+	if (touchpad_command(device, 0xf8) != B_OK
+		|| touchpad_command(device, command) != B_OK) {
+		return B_ERROR;
+	}
+	return touchpad_command(device, 0xe9, answer, 3);
+}
+
+
+static status_t
+elantech_write_register(nvec_device* device, uint8 reg, uint8 value)
+{
+	const uint8 bytes[] = { 0xf8, 0x00, 0xf8, reg, 0xf8, value, 0xe6 };
+	for (size_t i = 0; i < sizeof(bytes); i++) {
+		if (touchpad_command(device, bytes[i]) != B_OK)
+			return B_ERROR;
+	}
+	return B_OK;
+}
+
+
+static status_t
+elantech_read_register(nvec_device* device, uint8 reg, uint8* value)
+{
+	const uint8 bytes[] = { 0xf8, 0x00, 0xf8, reg };
+	for (size_t i = 0; i < sizeof(bytes); i++) {
+		if (touchpad_command(device, bytes[i]) != B_OK)
+			return B_ERROR;
+	}
+	uint8 answer[3];
+	if (touchpad_command(device, 0xe9, answer, 3) != B_OK)
+		return B_ERROR;
+	*value = answer[0];
+	return B_OK;
+}
+
+
+/*!	Puts an Elantech touchpad of hardware version 3, the AC100's, in
+	absolute mode, as Haiku's ps2_elantech does. Fails for anything else.
+*/
+static status_t
+setup_absolute_mode(nvec_device* device)
+{
+	// the Elantech "magic knock" answers 3c 03 and 00 or c8
+	uint8 answer[3];
+	if (touchpad_command(device, 0xe6) != B_OK
+		|| touchpad_command(device, 0xe6) != B_OK
+		|| touchpad_command(device, 0xe6) != B_OK
+		|| touchpad_command(device, 0xe9, answer, 3) != B_OK) {
+		return B_ERROR;
+	}
+	if (answer[0] != 0x3c || answer[1] != 0x03
+		|| (answer[2] != 0x00 && answer[2] != 0xc8)) {
+		return B_NOT_SUPPORTED;
+	}
+
+	if (elantech_sliced_query(device, 0x01, answer) != B_OK)
+		return B_ERROR;
+	uint32 version = answer[0] << 16 | answer[1] << 8 | answer[2];
+	// version 3, and packets without a checksum (the AC100 has 0x150500)
+	if (((version >> 16) & 0x0f) != 5 || (version & 0x4000) != 0) {
+		TRACE_ALWAYS("Elantech firmware %#" B_PRIx32 " not supported\n",
+			version);
+		return B_NOT_SUPPORTED;
+	}
+	device->firmwareVersion = version;
+
+	// ps2_elantech: these do not work in absolute mode
+	if (elantech_query(device, 0x03, answer) != B_OK)
+		return B_ERROR;
+	if (answer[1] == 0x74)
+		return B_NOT_SUPPORTED;
+
+	if (elantech_query(device, 0x00, answer) != B_OK)
+		return B_ERROR;
+	// The AC100's touchpad answers 1134 x 378, but its positions go up to
+	// twice that (2252 x 743 were seen, at any resolution): with the range
+	// it tells, half of the pad pinned the pointer to the edge.
+	uint32 xMax = ((answer[0] & 0x0f) << 8 | answer[1]) * 2;
+	uint32 yMax = ((answer[0] & 0xf0) << 4 | answer[2]) * 2;
+	if (xMax == 0 || yMax == 0)
+		return B_ERROR;
+
+	// the sliced query changed the resolution: back to the defaults
+	uint8 value;
+	if (touchpad_command(device, 0xf6) != B_OK
+		|| elantech_write_register(device, 0x10, 0x0b) != B_OK
+		|| elantech_read_register(device, 0x10, &value) != B_OK) {
+		return B_ERROR;
+	}
+	if (value != 0x0b) {
+		TRACE_ALWAYS("the touchpad did not take the absolute mode (%#x)\n",
+			value);
+		elantech_write_register(device, 0x10, 0);
+		return B_ERROR;
+	}
+
+	// as ps2_elantech
+	device->specs.edgeMotionWidth = 55;
+	device->specs.areaStartX = 0;
+	device->specs.areaEndX = xMax;
+	device->specs.areaStartY = 0;
+	device->specs.areaEndY = yMax;
+	device->specs.minPressure = 1;
+		// ps2_elantech has 0, which takes a lifted finger for a touch
+	device->specs.realMaxPressure = 50;
+	device->specs.maxPressure = 255;
+	TRACE_ALWAYS("Elantech touchpad %#" B_PRIx32 " in absolute mode, "
+		"%" B_PRIu32 " x %" B_PRIu32 "\n", version, xMax, yMax);
+	return B_OK;
+}
+
+
+/*!	The EC keeps the touchpad's state while the machine is off: stop its
+	stream, reset it, set it up and enable it, then have the EC stream its
+	bytes to us (streaming first left it silent after a warm boot). The
+	requests wait for their replies, so this cannot run in the rx thread.
+*/
+static void
+start_touchpad(nvec_device* device)
+{
+	static const uint8 kStopStream[] = { NVEC_PS2, PS2_CANCEL_AUTO_RECEIVE };
+
+	device->settingUp = true;
+	ec_request(device, kStopStream, sizeof(kStopStream), NULL);
+	uint8 answer[2];
+	touchpad_command(device, 0xff, answer, 2);
+		// answers aa 00 once it passed its self test
+
+	bool absolute = sTouchpadAbsolute && setup_absolute_mode(device) == B_OK;
+	if (!absolute) {
+		if (device->absolute)
+			TRACE_ALWAYS("the touchpad is back in relative mode\n");
+		// the defaults, with our resolution and rate
+		touchpad_command(device, 0xf6);
+		touchpad_command(device, 0xe8);
+		touchpad_command(device, sTouchpadResolution);
+		touchpad_command(device, 0xf3);
+		touchpad_command(device, sTouchpadRate);
+	}
+
+	InterruptsSpinLocker locker(device->mouseLock);
+	device->absolute = absolute;
+	device->absolutePosition = 0;
+	device->packetPosition = 0;
+	device->selfTestByte = false;
+	locker.Unlock();
+
+	touchpad_command(device, 0xf4);
+	// one packet at a time: with two (as in Linux) the EC holds every packet
+	// back until the next one comes, and the pointer moves in pairs
+	const uint8 stream[] = { NVEC_PS2, PS2_AUTO_RECEIVE_N,
+		(uint8)(absolute ? 6 : 3) };
+	ec_request(device, stream, sizeof(stream), NULL);
+	device->settingUp = false;
 }
 
 
@@ -1263,7 +1684,7 @@ nvec_open(void* cookie, const char* path, int openMode, void** _cookie)
 	handle->device = (nvec_device*)cookie;
 	if (strstr(path, "keyboard") != NULL)
 		handle->kind = NVEC_KEYBOARD;
-	else if (strstr(path, "mouse") != NULL)
+	else if (strstr(path, "mouse") != NULL || strstr(path, "touchpad") != NULL)
 		handle->kind = NVEC_MOUSE;
 	else
 		handle->kind = NVEC_POWER_BUTTON;
@@ -1418,6 +1839,43 @@ read_movement(nvec_device* device, void* buffer)
 }
 
 
+/*!	The input server's read of a touchpad: an event in absolute mode, a
+	movement if the touchpad fell back to relative mode.
+*/
+static status_t
+read_touchpad(nvec_device* device, void* buffer)
+{
+	touchpad_read read;
+	if (!IS_USER_ADDRESS(buffer)
+		|| user_memcpy(&read.timeout, &((touchpad_read*)buffer)->timeout,
+			sizeof(read.timeout)) != B_OK) {
+		return B_BAD_ADDRESS;
+	}
+
+	while (true) {
+		status_t status = acquire_sem_etc(device->mouseSem, 1,
+			B_CAN_INTERRUPT | B_RELATIVE_TIMEOUT, read.timeout);
+		if (status != B_OK)
+			return status;
+
+		InterruptsSpinLocker locker(device->mouseLock);
+		if (device->touchpadTail != device->touchpadHead) {
+			read.event = MS_READ_TOUCHPAD;
+			read.u.touchpad = device->touchpadEvents[
+				device->touchpadTail++ % NVEC_MOUSE_COUNT];
+		} else if (device->movementTail != device->movementHead) {
+			read.event = MS_READ;
+			read.u.mouse = device->movements[
+				device->movementTail++ % NVEC_MOUSE_COUNT];
+		} else
+			continue;
+		locker.Unlock();
+
+		return user_memcpy(buffer, &read, sizeof(read));
+	}
+}
+
+
 static status_t
 nvec_control(void* cookie, uint32 op, void* buffer, size_t length)
 {
@@ -1496,6 +1954,22 @@ nvec_control(void* cookie, uint32 op, void* buffer, size_t length)
 		case MS_READ:
 			return read_movement(device, buffer);
 
+		case MS_IS_TOUCHPAD:
+			// asked once by the input server: a touchpad that falls back to
+			// relative mode later stays one, and sends movements
+			if (device->specs.areaEndX == 0)
+				return B_DEV_INVALID_IOCTL;
+			if (buffer == NULL)
+				return B_OK;
+			if (!IS_USER_ADDRESS(buffer))
+				return B_BAD_ADDRESS;
+			return user_memcpy(buffer, &device->specs, sizeof(device->specs));
+
+		case MS_READ_TOUCHPAD:
+			if (device->specs.areaEndX == 0)
+				return B_DEV_INVALID_IOCTL;
+			return read_touchpad(device, buffer);
+
 		case MS_NUM_EVENTS:
 		{
 			int32 count;
@@ -1567,6 +2041,9 @@ nvec_init_driver(device_node* node, void** _cookie)
 	device->keyLock = B_SPINLOCK_INITIALIZER;
 	device->mouseLock = B_SPINLOCK_INITIALIZER;
 	mutex_init(&device->powerButtonLock, "nvec power button");
+	mutex_init(&device->requestLock, "nvec request");
+	device->requestSem = -1;
+	device->requestClass = -1;
 	device->registersArea = -1;
 	device->rxSem = device->txSem = device->transferSem = device->keySem
 		= device->mouseSem = -1;
@@ -1614,9 +2091,10 @@ nvec_init_driver(device_node* node, void** _cookie)
 	device->transferSem = create_sem(0, "nvec transfer");
 	device->keySem = create_sem(0, "nvec keys");
 	device->mouseSem = create_sem(0, "nvec movements");
+	device->requestSem = create_sem(0, "nvec request");
 	if (device->rxSem < B_OK || device->txSem < B_OK
 		|| device->transferSem < B_OK || device->keySem < B_OK
-		|| device->mouseSem < B_OK) {
+		|| device->mouseSem < B_OK || device->requestSem < B_OK) {
 		status = B_NO_MORE_SEMS;
 		goto err;
 	}
@@ -1639,6 +2117,7 @@ nvec_init_driver(device_node* node, void** _cookie)
 
 	load_touchpad_settings();
 	start_ec(device);
+	start_touchpad(device);
 
 	device->pollThread = spawn_kernel_thread(poll_thread, "nvec poll",
 		B_LOW_PRIORITY, device);
@@ -1653,6 +2132,8 @@ nvec_init_driver(device_node* node, void** _cookie)
 err:
 	TRACE_ALWAYS("init failed: %s\n", strerror(status));
 	mutex_destroy(&device->powerButtonLock);
+	mutex_destroy(&device->requestLock);
+	delete_sem(device->requestSem);
 	delete_sem(device->rxSem);
 	delete_sem(device->txSem);
 	delete_sem(device->transferSem);
@@ -1676,11 +2157,13 @@ nvec_uninit_driver(void* cookie)
 	device->stopping = true;
 	remove_io_interrupt_handler(device->irq, nvec_interrupt, device);
 	mutex_destroy(&device->powerButtonLock);
+	mutex_destroy(&device->requestLock);
 	delete_sem(device->rxSem);
 	delete_sem(device->txSem);
 	delete_sem(device->transferSem);
 	delete_sem(device->keySem);
 	delete_sem(device->mouseSem);
+	delete_sem(device->requestSem);
 	status_t result;
 	wait_for_thread(device->rxThread, &result);
 	wait_for_thread(device->txThread, &result);
@@ -1699,8 +2182,12 @@ nvec_register_child_devices(void* cookie)
 	status_t status = gDeviceManager->publish_device(device->node,
 		"input/keyboard/nvec/0", NVEC_DEVICE_MODULE_NAME);
 	if (status == B_OK) {
+		// the input server and the Input preferences take what is under
+		// "touchpad" for one
 		status = gDeviceManager->publish_device(device->node,
-			"input/mouse/nvec/0", NVEC_DEVICE_MODULE_NAME);
+			device->specs.areaEndX != 0
+				? "input/touchpad/nvec/0" : "input/mouse/nvec/0",
+			NVEC_DEVICE_MODULE_NAME);
 	}
 	if (status == B_OK) {
 		status = gDeviceManager->publish_device(device->node,
