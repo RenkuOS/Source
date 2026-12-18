@@ -31,6 +31,7 @@
 #include <oom_killer_defs.h>
 #include <smp.h>
 #include <team.h>
+#include <thread.h>
 #include <util/AutoLock.h>
 #include <vm/vm.h>
 #include <vm/vm_page.h>
@@ -335,6 +336,13 @@ oom_killer_reclaim_deadline(team_id team)
 	const bigtime_t until = atomic_get64(&sReclaimUntil);
 	const team_id victim = atomic_get(&sLastVictim);
 	if (team == victim || until <= system_time())
+		return 0;
+	// Holding another team's address space, as vm_resize_area() does for
+	// every team that maps an area, may hold up the victim's death; app_server
+	// growing a bitmap area the victim shares did. Not waiting fails the
+	// request, as it did before requests waited for a victim.
+	Thread* thread = thread_get_current_thread();
+	if (thread != NULL && thread->foreign_address_space_locks > 0)
 		return 0;
 	return until;
 }

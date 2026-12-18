@@ -322,6 +322,9 @@ struct Thread : TeamThreadIteratorEntry<thread_id>, KernelReferenceable {
 		// usually allocated at the safe side of the stack
 	int				kernel_errno;
 		// kernel "errno" differs from its userspace alter ego
+	int32			foreign_address_space_locks;
+		// locks this thread holds on other teams' address spaces; only
+		// modified by the thread itself
 
 	// user_time, kernel_time, and last_time are only written by the thread
 	// itself, so they can be read by the thread without lock. Holding the

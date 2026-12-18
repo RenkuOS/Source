@@ -292,6 +292,7 @@ Thread::Thread(const char* name, thread_id threadID, struct cpu_ent* cpu)
 	user_stack_base(0),
 	user_local_storage(0),
 	kernel_errno(0),
+	foreign_address_space_locks(0),
 	user_time(0),
 	kernel_time(0),
 	last_time(0),
