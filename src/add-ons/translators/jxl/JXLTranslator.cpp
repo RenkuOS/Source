@@ -227,6 +227,8 @@ decode_jxl(const uint8* data, size_t size, BBitmap** _bitmap)
 				break;
 			}
 
+			// libjxl returns straight alpha, also for premultiplied images
+			// (ConvertToExternal() undoes the premultiplication)
 			for (uint32 y = 0; y < basicInfo.ysize; y++) {
 				uint8* row = (uint8*)bitmap->Bits() + y * bitmap->BytesPerRow();
 				const uint8* src = pixels
@@ -243,12 +245,6 @@ decode_jxl(const uint8* data, size_t size, BBitmap** _bitmap)
 						b = src[x * format.num_channels + 2];
 						a = format.num_channels == 4
 							? src[x * 4 + 3] : 255;
-					}
-					if (basicInfo.alpha_premultiplied && a != 0 && a != 255) {
-						// B_RGBA32 has straight alpha
-						r = (uint8)min_c(255, (r * 255 + a / 2) / a);
-						g = (uint8)min_c(255, (g * 255 + a / 2) / a);
-						b = (uint8)min_c(255, (b * 255 + a / 2) / a);
 					}
 					row[x * 4 + 0] = b;
 					row[x * 4 + 1] = g;
