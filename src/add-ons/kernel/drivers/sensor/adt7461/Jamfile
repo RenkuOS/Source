@@ -1,0 +1,5 @@
+SubDir HAIKU_TOP src add-ons kernel drivers sensor adt7461 ;
+
+KernelAddon adt7461 :
+	adt7461.cpp
+	;
