@@ -9,13 +9,25 @@
 #ifndef CONFIGVIEW_H
 #define CONFIGVIEW_H
 
-#include <View.h>
+#include <GroupView.h>
+
+class BCheckBox;
+class BSlider;
+class TranslatorSettings;
 
 
-class ConfigView : public BView {
+class ConfigView : public BGroupView {
 public:
-				ConfigView(uint32 flags = B_WILL_DRAW);
-	virtual		~ConfigView();
+							ConfigView(TranslatorSettings* settings);
+	virtual					~ConfigView();
+
+	virtual void			AttachedToWindow();
+	virtual void			MessageReceived(BMessage* message);
+
+private:
+			TranslatorSettings*	fSettings;
+			BSlider*		fQualitySlider;
+			BCheckBox*		fAllCoresCheckBox;
 };
 
 #endif	// CONFIGVIEW_H
