@@ -18,10 +18,25 @@
 	The CPU timer events come from the Cortex-A9 private timers, which run at
 	a quarter of the CPU clock: every change tells the kernel the new rate.
 
-	The CPUs stay at the rate the firmware set until set_frequency()
-	chooses another one. "disabled true" in the driver settings
-	(~/config/settings/kernel/drivers/tegra20_cpufreq) keeps the module
-	from loading.
+	A governor thread looks at the load of the CPUs every 50 ms (the busier
+	one counts, as both share the clock) and follows the scheduler's mode,
+	as ProcessController sets it:
+	- low latency (the default): above 80 % load the highest rate at once;
+	  after 150 ms below 30 % one rate down, not below 456 MHz;
+	- power saving: one rate up above 80 %, one down after 150 ms below
+	  30 %, down to 216 MHz.
+	While userland threads of real time priority run often (at least 3 times
+	in 50 ms: playing audio or video, moving the mouse), and for a second
+	after, it stays at 760 MHz at least (456 MHz in power saving). A single
+	periodic thread does not count: a media time source publishing its time
+	every 50 ms runs as long as the output is connected, also in silence. The
+	scheduler's hooks only count the runs, they run with interrupts disabled.
+
+	A rate chosen through set_frequency() stops the governor,
+	set_frequency(0) starts it again. In the driver settings
+	(~/config/settings/kernel/drivers/tegra20_cpufreq), "governor false"
+	leaves the CPUs at full speed until a rate is chosen by hand, and
+	"disabled true" keeps the module from loading.
 */
 
 
@@ -33,6 +48,11 @@
 #include <driver_settings.h>
 #include <lock.h>
 #include <util/AutoLock.h>
+
+#include <cpu.h>
+#include <smp.h>
+#include <team.h>
+#include <thread.h>
 
 #include <libfdt.h>
 
@@ -180,6 +200,26 @@ static uint32 sBaseKHz;
 static enum scheduler_mode sSchedulerMode = SCHEDULER_MODE_LOW_LATENCY;
 static int32 sCurrent;					// index into sPoints
 
+// governor
+#define GOVERNOR_INTERVAL			50000
+#define HIGH_LOAD					80		// percent
+#define LOW_LOAD					30
+#define LOW_LOAD_SAMPLES			3		// before going one rate down
+#define REAL_TIME_HOLD				1000000
+#define REAL_TIME_RUNS				3		// in one interval: media playing
+#define LOW_LATENCY_FLOOR_MHZ		456
+#define POWER_SAVING_FLOOR_MHZ		216
+#define REAL_TIME_FLOOR_MHZ			760
+#define REAL_TIME_POWER_SAVING_MHZ	456
+
+static thread_id sGovernor = -1;
+static volatile bool sGovernorQuit;
+static volatile bool sAutomatic;
+static int32 sRealTimeRuns;			// userland real time threads seen
+static int32 sLastLoad;
+static int32 sLastRealTimeRuns;		// in the last interval
+static bigtime_t sTimeAt[RATE_COUNT];
+static uint32 sChanges;
 
 
 //	#pragma mark - fuses
@@ -532,16 +572,26 @@ set_point_locked(uint32 mhz)
 	TRACE("%" B_PRIu32 " MHz, %" B_PRIu32 " mV\n", point->mhz,
 		point->millivolts);
 	sCurrent = find_index(point->mhz);
+	sChanges++;
 	return B_OK;
 }
 
 
+/*!	\a mhz = 0 hands the rate to the governor; any other rate of the table
+	is kept until the governor gets it back.
+*/
 static status_t
 set_frequency(uint32 mhz)
 {
+	if (mhz == 0) {
+		sAutomatic = sGovernor >= 0;
+		return sAutomatic ? B_OK : B_NOT_SUPPORTED;
+	}
+
 	MutexLocker locker(sLock);
 	if (find_point(mhz) == NULL)
 		return B_BAD_VALUE;
+	sAutomatic = false;
 	return set_point_locked(mhz);
 }
 
@@ -575,7 +625,18 @@ describe(char* buffer, size_t size)
 			sPoints[i].mhz, sPoints[i].millivolts);
 	}
 	length += snprintf(buffer + min_c(length, size), size - min_c(length, size),
-		" MHz/mV\n");
+		" MHz/mV\ngovernor: %s, load %" B_PRId32 " %%, real time runs %"
+		B_PRId32 ", %" B_PRIu32 " changes; seconds at each rate:",
+		sGovernor < 0 ? "off"
+			: sAutomatic ? "on" : "stopped (rate chosen by hand)",
+		sLastLoad, sLastRealTimeRuns, sChanges);
+	for (int32 i = 0; i < sPointCount; i++) {
+		length += snprintf(buffer + min_c(length, size),
+			size - min_c(length, size), " %" B_PRIu32 ":%" B_PRId64,
+			sPoints[i].mhz, sTimeAt[i] / 1000000);
+	}
+	length += snprintf(buffer + min_c(length, size), size - min_c(length, size),
+		"\n");
 	return min_c(length, size);
 }
 
@@ -587,9 +648,26 @@ set_scheduler_mode(enum scheduler_mode mode)
 }
 
 
+/*!	The scheduler calls these on every context switch, with interrupts
+	disabled, while the thread leaving the CPU is still the current one: they
+	only note whether it is a userland thread of real time priority (audio,
+	video, input). The governor decides on its own.
+*/
+static inline void
+note_thread()
+{
+	Thread* thread = thread_get_current_thread();
+	if (thread != NULL && thread->priority >= B_REAL_TIME_DISPLAY_PRIORITY
+		&& thread->team != team_get_kernel_team()) {
+		atomic_add(&sRealTimeRuns, 1);
+	}
+}
+
+
 static status_t
 increase_performance(int delta)
 {
+	note_thread();
 	return B_OK;
 }
 
@@ -597,7 +675,138 @@ increase_performance(int delta)
 static status_t
 decrease_performance(int delta)
 {
+	note_thread();
 	return B_OK;
+}
+
+
+//	#pragma mark - governor
+
+
+/*!	The load of the busier CPU since the last call, in percent. */
+static int32
+cpu_load(bigtime_t* lastActive, bigtime_t& lastTime)
+{
+	bigtime_t now = system_time();
+	bigtime_t elapsed = now - lastTime;
+	lastTime = now;
+
+	int32 load = 0;
+	int32 count = min_c(smp_get_num_cpus(), SMP_MAX_CPUS);
+	for (int32 i = 0; i < count; i++) {
+		bigtime_t active = cpu_get_active_time(i);
+		bigtime_t busy = active - lastActive[i];
+		lastActive[i] = active;
+		if (gCPU[i].disabled || elapsed <= 0)
+			continue;
+		int32 cpuLoad = (int32)(busy * 100 / elapsed);
+		if (cpuLoad > load)
+			load = cpuLoad;
+	}
+	return min_c(load, 100);
+}
+
+
+static int32
+index_at_least(uint32 mhz)
+{
+	for (int32 i = 0; i < sPointCount; i++) {
+		if (sPoints[i].mhz >= mhz)
+			return i;
+	}
+	return sPointCount - 1;
+}
+
+
+static status_t
+governor_thread(void*)
+{
+	bigtime_t lastActive[SMP_MAX_CPUS];
+	bigtime_t lastTime = system_time();
+	for (int32 i = 0; i < SMP_MAX_CPUS; i++)
+		lastActive[i] = i < smp_get_num_cpus() ? cpu_get_active_time(i) : 0;
+
+	int32 lowSamples = 0;
+	int32 lastRealTimeRuns = atomic_get(&sRealTimeRuns);
+	bigtime_t realTimeUntil = 0;
+	bigtime_t lastAccount = system_time();
+
+	while (!sGovernorQuit) {
+		snooze(GOVERNOR_INTERVAL);
+
+		int32 load = cpu_load(lastActive, lastTime);
+		sLastLoad = load;
+		bigtime_t now = system_time();
+
+		int32 realTimeRuns = atomic_get(&sRealTimeRuns);
+		sLastRealTimeRuns = realTimeRuns - lastRealTimeRuns;
+		lastRealTimeRuns = realTimeRuns;
+		if (sLastRealTimeRuns >= REAL_TIME_RUNS)
+			realTimeUntil = now + REAL_TIME_HOLD;
+
+		MutexLocker locker(sLock);
+		sTimeAt[sCurrent] += now - lastAccount;
+		lastAccount = now;
+		if (!sAutomatic)
+			continue;
+
+		bool powerSaving = sSchedulerMode == SCHEDULER_MODE_POWER_SAVING;
+		int32 floor = index_at_least(powerSaving
+			? POWER_SAVING_FLOOR_MHZ : LOW_LATENCY_FLOOR_MHZ);
+		if (now < realTimeUntil) {
+			floor = max_c(floor, index_at_least(powerSaving
+				? REAL_TIME_POWER_SAVING_MHZ : REAL_TIME_FLOOR_MHZ));
+		}
+		int32 highest = sPointCount - 1;
+
+		int32 target = sCurrent;
+		if (load > HIGH_LOAD) {
+			lowSamples = 0;
+			target = powerSaving ? sCurrent + 1 : highest;
+		} else if (load < LOW_LOAD) {
+			if (++lowSamples >= LOW_LOAD_SAMPLES) {
+				lowSamples = 0;
+				target = sCurrent - 1;
+			}
+		} else
+			lowSamples = 0;
+
+		target = max_c(floor, min_c(target, highest));
+		if (target != sCurrent)
+			set_point_locked(sPoints[target].mhz);
+	}
+	return B_OK;
+}
+
+
+static void
+start_governor()
+{
+	void* settings = load_driver_settings("tegra20_cpufreq");
+	bool enabled = get_driver_boolean_parameter(settings, "governor", true,
+		true);
+	unload_driver_settings(settings);
+
+	sGovernorQuit = false;
+	sGovernor = spawn_kernel_thread(&governor_thread, "tegra20 cpufreq",
+		B_REAL_TIME_DISPLAY_PRIORITY, NULL);
+	if (sGovernor < 0)
+		return;
+	sAutomatic = enabled;
+	resume_thread(sGovernor);
+}
+
+
+static void
+stop_governor()
+{
+	if (sGovernor < 0)
+		return;
+	sGovernorQuit = true;
+	status_t result;
+	wait_for_thread(sGovernor, &result);
+	sGovernor = -1;
+	sAutomatic = false;
 }
 
 
@@ -607,6 +816,7 @@ decrease_performance(int delta)
 static void
 uninit()
 {
+	stop_governor();
 	delete_area(sCARArea);
 	sCARArea = -1;
 	sCAR = NULL;
@@ -661,6 +871,7 @@ init()
 	sTWDBaseFrequency = tegra_twd_frequency();
 	sCurrent = find_index(khz / 1000);
 	arm_set_cpu_frequency((uint64)khz * 1000);
+	start_governor();
 
 	TRACE_ALWAYS("CPU at %" B_PRIu32 " MHz, %" B_PRIu32 " mV; %" B_PRId32
 		" operating points\n", khz / 1000, millivolts, sPointCount);
