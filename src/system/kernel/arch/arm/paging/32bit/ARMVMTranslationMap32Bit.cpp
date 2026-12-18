@@ -356,13 +356,15 @@ ARMVMTranslationMap32Bit::UnmapPage(VMArea* area, addr_t address,
 			// PageUnmapped() will unlock for us
 
 		PageUnmapped(area, (oldEntry & ARM_PTE_ADDRESS_MASK) / B_PAGE_SIZE,
-			(oldEntry & ARM_MMU_L2_FLAG_AP0) != 0, (oldEntry & ARM_MMU_L2_FLAG_AP2) != 0,
+			(oldEntry & ARM_MMU_L2_FLAG_AP0) != 0,
+			(oldEntry & ARM_MMU_L2_FLAG_AP2) == 0,
 			updatePageQueue);
 	} else {
 		uint32 flags = PAGE_PRESENT;
 		if ((oldEntry & ARM_MMU_L2_FLAG_AP0) != 0)
 			flags |= PAGE_ACCESSED;
-		if ((oldEntry & ARM_MMU_L2_FLAG_AP2) != 0)
+		// AP[2] (read only) is set as long as the page was not written to
+		if ((oldEntry & ARM_MMU_L2_FLAG_AP2) == 0)
 			flags |= PAGE_MODIFIED;
 		*_flags = flags;
 	}
@@ -426,7 +428,7 @@ ARMVMTranslationMap32Bit::UnmapPages(VMArea* area, addr_t base, size_t size,
 				page_num_t page = (oldEntry & ARM_PTE_ADDRESS_MASK) / B_PAGE_SIZE;
 				PageUnmapped(area, page,
 					(oldEntry & ARM_MMU_L2_FLAG_AP0) != 0,
-					(oldEntry & ARM_MMU_L2_FLAG_AP2) != 0,
+					(oldEntry & ARM_MMU_L2_FLAG_AP2) == 0,
 					updatePageQueue, &queue);
 			}
 		}
@@ -473,12 +475,14 @@ ARMVMTranslationMap32Bit::Query(addr_t va, phys_addr_t *_physical,
 		pd[index] & ARM_PDE_ADDRESS_MASK);
 	page_table_entry entry = pt[VADDR_TO_PTENT(va)];
 
-	if ((entry & ARM_PTE_TYPE_MASK) != 0)
-		*_physical = (entry & ARM_PTE_ADDRESS_MASK);
-
 	*_flags = ARMPagingMethod32Bit::PageTableEntryFlagsToAttributes(entry);
-	if (*_physical != 0)
+
+	// physical page 0 is ordinary memory on some SoCs (e.g. NVIDIA Tegra), so
+	// the entry type, not the address, tells whether the page is mapped
+	if ((entry & ARM_PTE_TYPE_MASK) != 0) {
+		*_physical = (entry & ARM_PTE_ADDRESS_MASK);
 		*_flags |= PAGE_PRESENT;
+	}
 
 	pinner.Unlock();
 
@@ -508,12 +512,14 @@ ARMVMTranslationMap32Bit::QueryInterrupt(addr_t va, phys_addr_t *_physical,
 			pd[index] & ARM_PDE_ADDRESS_MASK);
 	page_table_entry entry = pt[VADDR_TO_PTENT(va)];
 
-	if ((entry & ARM_PTE_TYPE_MASK) != 0)
-		*_physical = (entry & ARM_PTE_ADDRESS_MASK);
-
 	*_flags = ARMPagingMethod32Bit::PageTableEntryFlagsToAttributes(entry);
-	if (*_physical != 0)
+
+	// physical page 0 is ordinary memory on some SoCs (e.g. NVIDIA Tegra), so
+	// the entry type, not the address, tells whether the page is mapped
+	if ((entry & ARM_PTE_TYPE_MASK) != 0) {
+		*_physical = (entry & ARM_PTE_ADDRESS_MASK);
 		*_flags |= PAGE_PRESENT;
+	}
 
 	return B_OK;
 }
@@ -582,6 +588,19 @@ ARMVMTranslationMap32Bit::Protect(addr_t start, addr_t end, uint32 attributes,
 				if (oldEntry == entry)
 					break;
 				entry = oldEntry;
+			}
+
+			// There is no dirty bit: a page counts as modified as long as it
+			// is mapped writable (AP[2] clear). When it becomes read-only,
+			// keep that in the page, or it would look clean afterwards and
+			// could be dropped, like the relocated data of a library that is
+			// made read-only once relocated.
+			if ((oldEntry & ARM_MMU_L2_FLAG_AP2) == 0
+				&& (newProtectionFlags & ARM_MMU_L2_FLAG_AP2) != 0) {
+				vm_page* page = vm_lookup_page(
+					(oldEntry & ARM_PTE_ADDRESS_MASK) / B_PAGE_SIZE);
+				if (page != NULL)
+					page->modified = true;
 			}
 
 			if ((oldEntry & ARM_MMU_L2_FLAG_AP0) != 0) {
