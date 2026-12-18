@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src servers led ;
+
+AddResources led_server : led_server.rdef ;
+
+Application led_server :
+	LEDServer.cpp
+	: be bnetapi network [ TargetLibsupc++ ]
+	;

@@ -1,0 +1,15 @@
+resource app_signature "application/x-vnd.RenkuOS-led_server";
+
+resource app_flags B_EXCLUSIVE_LAUNCH | B_BACKGROUND_APP;
+
+resource app_version {
+	major  = 1,
+	middle = 0,
+	minor  = 0,
+
+	variety = B_APPV_FINAL,
+	internal = 0,
+
+	short_info = "led_server",
+	long_info = "led_server ©2026 Andrea Bernardi"
+};
