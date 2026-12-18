@@ -3,14 +3,16 @@
  * Distributed under the terms of the MIT License.
  * SPDX-License-Identifier: MIT
  *
- * HEIC image translator for Haiku (reading only). The container is read by
+ * HEIC image translator for Haiku. Reading: the container is read by
  * HEIFReader, the HEVC pictures are decoded by the hevc.js decoder
- * (src/libs/hevc) and converted to B_RGBA32.
+ * (src/libs/hevc) and converted to B_RGBA32. Writing: HEICEncoder, with the
+ * HEVC encoder ported from gen2brain/h265 (src/libs/hevc/encoder).
  */
 
 #include "HEICTranslator.h"
 #include "ConfigView.h"
 #include "HEICDecoder.h"
+#include "HEICEncoder.h"
 #include "HEIFReader.h"
 
 #include <Catalog.h>
@@ -19,6 +21,7 @@
 #include <string.h>
 
 #include <new>
+#include <vector>
 
 
 #undef B_TRANSLATION_CONTEXT
@@ -37,12 +40,16 @@ static const translation_format sInputFormats[] = {
 
 static const translation_format sOutputFormats[] = {
 	{ B_TRANSLATOR_BITMAP, B_TRANSLATOR_BITMAP, 1, 1,
-		"image/x-be-bitmap", "Be Bitmap Format (HEICTranslator)" }
+		"image/x-be-bitmap", "Be Bitmap Format (HEICTranslator)" },
+	{ HEIC_IMAGE_FORMAT, B_TRANSLATOR_BITMAP, 1, 1,
+		"image/heic", "HEIC image" }
 };
 
 static const TranSetting sDefaultSettings[] = {
 	{ B_TRANSLATOR_EXT_HEADER_ONLY, TRAN_SETTING_BOOL, false },
-	{ B_TRANSLATOR_EXT_DATA_ONLY, TRAN_SETTING_BOOL, false }
+	{ B_TRANSLATOR_EXT_DATA_ONLY, TRAN_SETTING_BOOL, false },
+	{ HEIC_SETTING_QUALITY, TRAN_SETTING_INT32, 60 },
+	{ HEIC_SETTING_ALL_CORES, TRAN_SETTING_BOOL, true }
 };
 
 static const uint32 kNumInputFormats
@@ -122,8 +129,10 @@ HEICTranslator::DerivedIdentify(BPositionIO* source,
 	const translation_format* inFormat, BMessage* /*ioExtension*/,
 	translator_info* info, uint32 outType)
 {
-	if (outType != 0 && outType != B_TRANSLATOR_BITMAP)
+	if (outType != 0 && outType != B_TRANSLATOR_BITMAP
+		&& outType != HEIC_IMAGE_FORMAT) {
 		return B_NO_TRANSLATOR;
+	}
 
 	// an ftyp box first, with one of the HEIC brands as major or
 	// compatible brand
@@ -166,6 +175,8 @@ HEICTranslator::DerivedTranslate(BPositionIO* source,
 	const translator_info* info, BMessage* ioExtension, uint32 outType,
 	BPositionIO* target, int32 /*baseType*/)
 {
+	if (info->type == B_TRANSLATOR_BITMAP && outType == HEIC_IMAGE_FORMAT)
+		return _Encode(source, target);
 	if (outType == 0)
 		outType = B_TRANSLATOR_BITMAP;
 	if (info->type != HEIC_IMAGE_FORMAT || outType != B_TRANSLATOR_BITMAP)
@@ -215,10 +226,25 @@ HEICTranslator::DerivedTranslate(BPositionIO* source,
 }
 
 
-BView*
-HEICTranslator::NewConfigView(TranslatorSettings* /*settings*/)
+// Writes a bitmap as HEIC.
+status_t
+HEICTranslator::_Encode(BPositionIO* source, BPositionIO* target)
 {
-	return new (std::nothrow) ConfigView();
+	std::vector<uint8> file;
+	status_t status = encode_bitmap(source,
+		fSettings->SetGetInt32(HEIC_SETTING_QUALITY),
+		fSettings->SetGetBool(HEIC_SETTING_ALL_CORES), file);
+	if (status != B_OK)
+		return status;
+	return target->Write(file.data(), file.size()) == (ssize_t)file.size()
+		? B_OK : B_ERROR;
+}
+
+
+BView*
+HEICTranslator::NewConfigView(TranslatorSettings* settings)
+{
+	return new (std::nothrow) ConfigView(settings);
 }
 
 
