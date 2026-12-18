@@ -46,6 +46,9 @@ AddFilesToPackage add-ons kernel busses ata :
 	ide_isa@x86
 	;
 
+AddFilesToPackage add-ons kernel busses gpio :
+	tegra_gpio@arm
+	;
 AddFilesToPackage add-ons kernel busses i2c :
 	i801_smbus@x86,x86_64
 	pch_i2c@x86,x86_64,riscv64
