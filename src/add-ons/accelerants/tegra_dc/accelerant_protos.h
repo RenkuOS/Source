@@ -50,6 +50,21 @@ uint32 tegra_dc_dpms_capabilities(void);
 uint32 tegra_dc_dpms_mode(void);
 status_t tegra_dc_set_dpms_mode(uint32 mode);
 
+// overlay
+uint32 tegra_dc_overlay_count(const display_mode* mode);
+const uint32* tegra_dc_overlay_supported_spaces(const display_mode* mode);
+uint32 tegra_dc_overlay_supported_features(uint32 colorSpace);
+const overlay_buffer* tegra_dc_allocate_overlay_buffer(color_space space,
+	uint16 width, uint16 height);
+status_t tegra_dc_release_overlay_buffer(const overlay_buffer* buffer);
+status_t tegra_dc_get_overlay_constraints(const display_mode* mode,
+	const overlay_buffer* buffer, overlay_constraints* constraints);
+overlay_token tegra_dc_allocate_overlay(void);
+status_t tegra_dc_release_overlay(overlay_token overlayToken);
+status_t tegra_dc_configure_overlay(overlay_token overlayToken,
+	const overlay_buffer* buffer, const overlay_window* window,
+	const overlay_view* view);
+
 #ifdef __cplusplus
 }
 #endif

@@ -10,6 +10,7 @@ Addon tegra_dc.accelerant :
 	cursor.cpp
 	hooks.cpp
 	mode.cpp
+	overlay.cpp
 	power.cpp
 	: libaccelerantscommon.a
 ;
