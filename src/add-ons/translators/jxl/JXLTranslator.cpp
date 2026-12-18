@@ -227,11 +227,11 @@ decode_jxl(const uint8* data, size_t size, BBitmap** _bitmap)
 				break;
 			}
 
-			for (uint32_t y = 0; y < basicInfo.ysize; y++) {
+			for (uint32 y = 0; y < basicInfo.ysize; y++) {
 				uint8* row = (uint8*)bitmap->Bits() + y * bitmap->BytesPerRow();
 				const uint8* src = pixels
 					+ y * (size_t)basicInfo.xsize * format.num_channels;
-				for (uint32_t x = 0; x < basicInfo.xsize; x++) {
+				for (uint32 x = 0; x < basicInfo.xsize; x++) {
 					uint8 r, g, b, a;
 					if (basicInfo.num_color_channels == 1) {
 						r = g = b = src[x * format.num_channels];
@@ -309,11 +309,11 @@ encode_jxl(const BBitmap* bitmap, bool hasAlpha, BPositionIO* target)
 		JxlEncoderDestroy(encoder);
 		return B_NO_MEMORY;
 	}
-	for (uint32_t y = 0; y < info.ysize; y++) {
+	for (uint32 y = 0; y < info.ysize; y++) {
 		const uint8* row = (const uint8*)bitmap->Bits()
 			+ y * bitmap->BytesPerRow();
 		uint8* dst = pixels + y * (size_t)info.xsize * channels;
-		for (uint32_t x = 0; x < info.xsize; x++) {
+		for (uint32 x = 0; x < info.xsize; x++) {
 			dst[x * channels + 0] = row[x * 4 + 2];
 			dst[x * channels + 1] = row[x * 4 + 1];
 			dst[x * channels + 2] = row[x * 4 + 0];

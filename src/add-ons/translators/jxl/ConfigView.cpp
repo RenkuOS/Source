@@ -7,7 +7,6 @@
  */
 
 #include "ConfigView.h"
-#include "JXLTranslator.h"
 
 #include <Catalog.h>
 #include <LayoutBuilder.h>
@@ -19,7 +18,8 @@
 
 
 ConfigView::ConfigView(uint32 flags)
-	: BView("JXLTranslator Settings", flags)
+	:
+	BView("JXLTranslator Settings", flags)
 {
 	SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 
