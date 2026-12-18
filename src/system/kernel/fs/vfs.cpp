@@ -986,6 +986,26 @@ create_new_vnode_and_lock(dev_t mountID, ino_t vnodeID, struct vnode*& _vnode,
 }
 
 
+/*!	Frees the pages of a removed vnode that is about to be freed. They are
+	never written back, but until they are freed, its modified pages count
+	toward the device's modified page quota, and a writer can wait for that
+	while holding a lock that the file system's remove_vnode() needs.
+	The vnode must be busy, have no references, and the caller must not hold
+	the sVnodeLock, the vnode's lock or its cache's lock.
+*/
+static void
+discard_removed_vnode_pages(struct vnode* vnode)
+{
+	if (!vnode->IsRemoved() || vnode->cache == NULL)
+		return;
+
+	VMCache* cache = vnode->cache;
+	cache->Lock();
+	cache->Discard(0, cache->virtual_end);
+	cache->Unlock();
+}
+
+
 /*!	Frees the vnode and all resources it has acquired, and removes
 	it from the vnode hash as well as from its mount structure.
 	Will also make sure that any cache modifications are written back.
@@ -1024,6 +1044,9 @@ free_vnode(struct vnode* vnode, bool reenter)
 				snooze(1000);
 		}
 	}
+
+	// Free the pages of a removed node before the file system removes it.
+	discard_removed_vnode_pages(vnode);
 
 	// Note: If this vnode has a cache attached, there will still be two
 	// references to that cache at this point. The last one belongs to the vnode
@@ -1136,6 +1159,11 @@ dec_vnode_ref_count(struct vnode* vnode, bool alwaysFree, bool reenter)
 		if (alwaysFree || reenter) {
 			free_vnode(vnode, reenter);
 		} else {
+			// The undertaker frees one node at a time, and it can wait in a
+			// file system for a writer that waits for the modified page quota.
+			// Free the pages now, so that queued nodes do not count toward it.
+			discard_removed_vnode_pages(vnode);
+
 			InterruptsSpinLocker locker(sToBeFreedVnodesLock);
 			sToBeFreedVnodes.Add(vnode);
 			locker.Unlock();
