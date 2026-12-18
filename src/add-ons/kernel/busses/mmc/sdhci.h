@@ -119,6 +119,7 @@ class SdhciBus {
 			void				_LogCardStatus(const char* when,
 									uint32 status);
 			status_t			_SelectTransferMode();
+			void				_ResyncDevice(const char* when);
 			status_t			_VerifyTransfers(const char* what);
 			status_t			_ExecuteTuning();
 
