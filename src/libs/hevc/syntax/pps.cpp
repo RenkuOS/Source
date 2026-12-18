@@ -37,6 +37,10 @@ bool PPS::parse(BitstreamReader& bs, const SPS& sps) {
 
     pps_cb_qp_offset = bs.read_se();
     pps_cr_qp_offset = bs.read_se();
+    // §7.4.3.3: the offsets index the chroma QP tables, keep them in range
+    if (pps_cb_qp_offset < -12 || pps_cb_qp_offset > 12 ||
+        pps_cr_qp_offset < -12 || pps_cr_qp_offset > 12)
+        return false;
     pps_slice_chroma_qp_offsets_present_flag = bs.read_flag();
 
     weighted_pred_flag = bs.read_flag();

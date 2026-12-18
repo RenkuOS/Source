@@ -425,6 +425,15 @@ bool SliceHeader::parse(BitstreamReader& bs, const SPS& sps, const PPS& pps,
         slice_cb_qp_offset = bs.read_se();
         slice_cr_qp_offset = bs.read_se();
     }
+    // §7.4.7.1: out of range QPs would index the scaling tables out of bounds
+    if (SliceQpY < -sps.QpBdOffsetY || SliceQpY > 51 ||
+        slice_cb_qp_offset < -12 || slice_cb_qp_offset > 12 ||
+        slice_cr_qp_offset < -12 || slice_cr_qp_offset > 12 ||
+        pps.pps_cb_qp_offset + slice_cb_qp_offset < -12 ||
+        pps.pps_cb_qp_offset + slice_cb_qp_offset > 12 ||
+        pps.pps_cr_qp_offset + slice_cr_qp_offset < -12 ||
+        pps.pps_cr_qp_offset + slice_cr_qp_offset > 12)
+        return false;
 
     // cu_chroma_qp_offset_enabled_flag — only if chroma_qp_offset_list_enabled_flag
     // (PPS range extension, not Main profile) — skip

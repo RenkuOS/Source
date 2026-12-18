@@ -157,7 +157,9 @@ bool BitstreamReader::eof() const {
 }
 
 void BitstreamReader::seek_to_byte(size_t pos) {
-    assert(pos <= size_);
+    // An entry point offset from a damaged slice header can point past the end.
+    if (pos > size_)
+        throw std::runtime_error("BitstreamReader: seek past end of data");
     bit_pos_ = pos * 8;
     byte_pos_ = pos;
     cache_ = 0;
@@ -227,8 +229,10 @@ std::vector<uint8_t> extract_rbsp(const uint8_t* nal_data, size_t nal_size,
             p++;
         }
     }
-    std::memcpy(rbsp.data() + out, nal_data + from, nal_size - from);
-    out += nal_size - from;
+    if (nal_size > from) {  // rbsp.data() may be null for an empty NAL
+        std::memcpy(rbsp.data() + out, nal_data + from, nal_size - from);
+        out += nal_size - from;
+    }
     rbsp.resize(out);
     return rbsp;
 }

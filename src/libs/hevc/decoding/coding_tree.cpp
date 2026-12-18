@@ -10,6 +10,7 @@
 #include "common/simd.h"
 
 #include <cstring>
+#include <stdexcept>
 #include <algorithm>
 
 namespace hevc {
@@ -1336,6 +1337,10 @@ void decode_transform_unit(DecodingContext& ctx, int x0, int y0,
     if ((cbf_luma || cbf_cb || cbf_cr || cbf_cb2 || cbf_cr2) &&
         pps.cu_qp_delta_enabled_flag && !ctx.IsCuQpDeltaCoded) {
         ctx.CuQpDeltaVal = decode_cu_qp_delta(cabac);
+        // §7.4.9.14: a delta out of range gives a negative QP
+        if (ctx.CuQpDeltaVal < -(26 + sps.QpBdOffsetY / 2) ||
+            ctx.CuQpDeltaVal > 25 + sps.QpBdOffsetY / 2)
+            throw std::runtime_error("cu_qp_delta out of range");
         ctx.IsCuQpDeltaCoded = true;
     }
 
