@@ -27,6 +27,11 @@ bool gARMHasVFPD32 = true;
 status_t
 arch_cpu_preboot_init_percpu(kernel_args *args, int curr_cpu)
 {
+	// Haiku does not use ASIDs: user mappings are not global and are tagged
+	// with CONTEXTIDR.ASID, which the firmware may have left non-zero
+	asm volatile ("mcr p15, 0, %0, c13, c0, 1" : : "r" (0));
+	asm volatile ("isb");
+
 	return B_OK;
 }
 
@@ -73,6 +78,36 @@ arch_cpu_shutdown(bool reboot)
 
 	// never reached
 	return B_ERROR;
+}
+
+
+/*!	Writes back and discards the whole level 1 data cache of the current CPU,
+	e.g. before memory that was cached is accessed through a non-cacheable
+	mapping, so that no dirty line can be evicted over it later.
+*/
+void
+arm_clean_invalidate_dcache_all(void)
+{
+	asm volatile ("mcr p15, 2, %0, c0, c0, 0" : : "r" (0));
+	asm volatile ("isb");
+	uint32 ccsidr;
+	asm volatile ("mrc p15, 1, %0, c0, c0, 0" : "=r" (ccsidr));
+
+	uint32 lineShift = (ccsidr & 7) + 4;
+	uint32 ways = ((ccsidr >> 3) & 0x3ff) + 1;
+	uint32 sets = ((ccsidr >> 13) & 0x7fff) + 1;
+	uint32 wayShift = ways > 1 ? __builtin_clz(ways - 1) : 0;
+
+	dsb();
+	for (uint32 way = 0; way < ways; way++) {
+		for (uint32 set = 0; set < sets; set++) {
+			// DCCISW: clean and invalidate by set/way
+			uint32 value = (way << wayShift) | (set << lineShift);
+			asm volatile ("mcr p15, 0, %0, c7, c14, 2" : : "r" (value)
+				: "memory");
+		}
+	}
+	dsb();
 }
 
 
@@ -197,8 +232,8 @@ arch_cpu_invalidate_TLB_page(addr_t page)
 	// ensure visibility of the update to translation table walks
 	dsb();
 
-	// TLBIMVAIS(page)
-	asm volatile ("mcr p15, 0, %0, c8, c3, 1"
+	// TLBIMVAAIS(page): for all ASIDs, user mappings are not global
+	asm volatile ("mcr p15, 0, %0, c8, c3, 3"
 		: : "r" (page));
 
 	// ensure completion of TLB invalidation
@@ -212,9 +247,11 @@ arch_cpu_invalidate_tlb_range(intptr_t, addr_t start, addr_t end)
 	// ensure visibility of the update to translation table walks
 	dsb();
 
+	// TLBIMVAAIS: by address for all ASIDs (user mappings are not global),
+	// on all CPUs (early during boot the others ignore the ICIs)
 	int32 num_pages = end / B_PAGE_SIZE - start / B_PAGE_SIZE;
 	while (num_pages-- >= 0) {
-		asm volatile ("mcr p15, 0, %[c8format], c8, c6, 1"
+		asm volatile ("mcr p15, 0, %[c8format], c8, c3, 3"
 			: : [c8format] "r" (start) );
 		start += B_PAGE_SIZE;
 	}
@@ -231,8 +268,10 @@ arch_cpu_invalidate_tlb_list(intptr_t, addr_t pages[], int num_pages)
 	// ensure visibility of the update to translation table walks
 	dsb();
 
+	// TLBIMVAAIS: by address for all ASIDs (user mappings are not global),
+	// on all CPUs (early during boot the others ignore the ICIs)
 	for (int i = 0; i < num_pages; i++) {
-		asm volatile ("mcr p15, 0, %[c8format], c8, c6, 1":
+		asm volatile ("mcr p15, 0, %[c8format], c8, c3, 3":
 			: [c8format] "r" (pages[i]) );
 	}
 
@@ -242,15 +281,17 @@ arch_cpu_invalidate_tlb_list(intptr_t, addr_t pages[], int num_pages)
 }
 
 
+/*!	Drops all TLB entries of all CPUs (TLBIALLIS): the other CPUs may hold
+	translations of kernel mappings that changed, e.g. while they wait for
+	the boot CPU early during boot, ignoring the ICIs.
+*/
 void
 arch_cpu_global_tlb_invalidate(void)
 {
 	// ensure visibility of the update to translation table walks
 	dsb();
 
-	uint32 Rd = 0;
-	asm volatile ("mcr p15, 0, %[c8format], c8, c7, 0"
-		: : [c8format] "r" (Rd) );
+	asm volatile ("mcr p15, 0, %0, c8, c3, 0" : : "r" (0) : "memory");
 
 	// ensure completion of TLB invalidation
 	dsb();
@@ -258,12 +299,21 @@ arch_cpu_global_tlb_invalidate(void)
 }
 
 
+/*!	Drops all TLB entries of the current CPU only (TLBIALL). */
+void
+arm_local_tlb_invalidate(void)
+{
+	dsb();
+	asm volatile ("mcr p15, 0, %0, c8, c7, 0" : : "r" (0) : "memory");
+	dsb();
+	isb();
+}
+
+
 void
 arch_cpu_user_tlb_invalidate(intptr_t)
-{/*
-	cpu_ops.flush_insn_pipeline();
-	cpu_ops.flush_atc_user();
-	cpu_ops.flush_insn_pipeline();
-*/
-#warning WRITEME
+{
+	// User mappings are not tagged with an ASID, so drop all TLB entries;
+	// every CPU running the address space gets this through an ICI
+	arm_local_tlb_invalidate();
 }

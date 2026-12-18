@@ -187,6 +187,14 @@ ARMVMTranslationMap32Bit::Map(addr_t va, phys_addr_t pa, uint32 attributes,
 
 		TRACE("map_tmap: asked for free page for pgtable. 0x%lx\n", pgtable);
 
+		// the page was cleared through the cache, make sure the table walker
+		// does not see stale memory
+		{
+			ThreadCPUPinner pinner(thread_get_current_thread());
+			arm_clean_dcache_range(fPageMapper->GetPageTableAt(pgtable),
+				B_PAGE_SIZE);
+		}
+
 		// put it in the pgdir
 		ARMPagingMethod32Bit::PutPageTableInPageDir(&pd[index], pgtable,
 			(va < KERNEL_BASE) ? ARM_MMU_L1_FLAG_PXN : 0);

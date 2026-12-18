@@ -13,6 +13,7 @@
 #include <KernelExport.h>
 
 #include <kernel.h>
+#include <smp.h>
 #include <boot/kernel_args.h>
 
 #include <vm/vm.h>
@@ -131,9 +132,29 @@ arch_vm_unset_memory_type(VMArea *area)
 }
 
 
+static void
+clean_invalidate_dcache(void* /*cookie*/, int /*cpu*/)
+{
+	arm_clean_invalidate_dcache_all();
+}
+
+
 status_t
 arch_vm_set_memory_type(VMArea *area, phys_addr_t physicalBase, uint32 type,
 	uint32 *effectiveType)
 {
+	// Memory that was mapped cacheable before may still have lines in the
+	// data cache; write them back and discard them, or they could later be
+	// evicted over data written through the new, non-cacheable mapping (e.g.
+	// by a DMA engine).
+	// The level 1 caches are per CPU and the whole-cache operation only
+	// reaches the one it runs on: the pages may have been written (cleared,
+	// when the area was created) on another CPU, whose dirty lines would
+	// otherwise stay behind. The callers have already switched the mappings
+	// and invalidated the TLBs, so no CPU dirties a line again once it has
+	// been through here.
+	if (type == B_UNCACHED_MEMORY || type == B_WRITE_COMBINING_MEMORY) {
+		call_all_cpus_sync(clean_invalidate_dcache, NULL);
+	}
 	return B_OK;
 }
