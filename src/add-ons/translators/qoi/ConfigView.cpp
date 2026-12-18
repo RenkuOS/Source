@@ -36,15 +36,15 @@ ConfigView::ConfigView(uint32 flags)
 	BStringView* versionView = new BStringView("version", version);
 
 	BStringView* copyrightView
-		= new BStringView("copyright ", B_UTF8_COPYRIGHT " 2026 Johan Wagenheim");
+		= new BStringView("copyright", B_UTF8_COPYRIGHT "2026 Johan Wagenheim");
+	BStringView* modificationsView
+		= new BStringView("modifications", B_UTF8_COPYRIGHT "2026 Akakor");
 
-	BString qoiInfo = B_TRANSLATE("Based on QOI (Quite OK Image) implementation");
-	BStringView* copyrightView2 = new BStringView("copyright2", qoiInfo.String());
-
-	BStringView* copyrightView3
-		= new BStringView("copyright3", "QOI format by Dominic Szablewski:");
-
-	BStringView* copyrightView4 = new BStringView("copyright4", "https://qoiformat.org/");
+	BStringView* libraryView = new BStringView("library",
+		B_TRANSLATE("Based on qoi.h, the QOI reference codec"));
+	BStringView* libraryCopyrightView = new BStringView("library copyright",
+		B_UTF8_COPYRIGHT "2021 Dominic Szablewski");
+	BStringView* formatView = new BStringView("format", "https://qoiformat.org/");
 
 	// Build the layout
 	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
@@ -52,10 +52,11 @@ ConfigView::ConfigView(uint32 flags)
 		.Add(titleView)
 		.Add(versionView)
 		.Add(copyrightView)
+		.Add(modificationsView)
 		.AddGlue()
-		.Add(copyrightView2)
-		.Add(copyrightView3)
-		.Add(copyrightView4);
+		.Add(libraryView)
+		.Add(libraryCopyrightView)
+		.Add(formatView);
 }
 
 
