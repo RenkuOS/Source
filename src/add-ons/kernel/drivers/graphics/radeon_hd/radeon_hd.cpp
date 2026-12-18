@@ -81,25 +81,35 @@ mapAtomBIOSACPI(radeon_info &info, uint32& romSize)
 		return B_BAD_DATA;
 	}
 
+	// The table can hold one image per GPU, stored back to back. Walk them
+	// all until we find the one for this device.
 	uint64 imageOffset = vfct->VBIOSImageOffset;
-	if (imageOffset + sizeof(VFCT_IMAGE_HEADER) > tableSize) {
-		ERROR("%s: ACPI VFCT image header outside table (offset %" B_PRIu64
-			", table %" B_PRIu32 " bytes)\n", __func__, imageOffset,
-			tableSize);
-		put_module(B_ACPI_MODULE_NAME);
-		return B_BAD_DATA;
+	bool found = false;
+	while (imageOffset + sizeof(VFCT_IMAGE_HEADER) <= tableSize) {
+		vbios = (GOP_VBIOS_CONTENT*)((char*)vfct + imageOffset);
+		vhdr = &vbios->VbiosHeader;
+		TRACE("%s: ACPI VFCT contains a BIOS for: %" B_PRIx32 ":%" B_PRIx32
+			":%" B_PRId32 " %04x:%04x (offset %" B_PRIu64 ", %" B_PRIu32
+			" bytes, table %" B_PRIu32 " bytes)\n", __func__, vhdr->PCIBus,
+			vhdr->PCIDevice, vhdr->PCIFunction, vhdr->VendorID,
+			vhdr->DeviceID, imageOffset, vhdr->ImageLength, tableSize);
+
+		if (info.pci->vendor_id == vhdr->VendorID
+			&& info.pci->device_id == vhdr->DeviceID
+			&& info.pci->bus == vhdr->PCIBus
+			&& info.pci->device == vhdr->PCIDevice
+			&& info.pci->function == vhdr->PCIFunction) {
+			found = true;
+			break;
+		}
+
+		if (vhdr->ImageLength == 0)
+			break;
+		imageOffset += sizeof(VFCT_IMAGE_HEADER) + (uint64)vhdr->ImageLength;
 	}
 
-	vbios = (GOP_VBIOS_CONTENT*)((char*)vfct + imageOffset);
-	vhdr = &vbios->VbiosHeader;
-	TRACE("%s: ACPI VFCT contains a BIOS for: %" B_PRIx32 ":%" B_PRIx32 ":%"
-		B_PRId32 " %04x:%04x\n", __func__,
-		vhdr->PCIBus, vhdr->PCIDevice, vhdr->PCIFunction, vhdr->VendorID, vhdr->DeviceID);
-
-	if (info.pci->vendor_id != vhdr->VendorID || info.pci->device_id != vhdr->DeviceID
-		|| info.pci->bus != vhdr->PCIBus || info.pci->device != vhdr->PCIDevice
-		|| info.pci->function != vhdr->PCIFunction) {
-		TRACE("%s: not valid AtomBIOS rom for current device\n", __func__);
+	if (!found) {
+		TRACE("%s: no AtomBIOS rom for current device\n", __func__);
 		put_module(B_ACPI_MODULE_NAME);
 		return B_ERROR;
 	}
