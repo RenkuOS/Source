@@ -57,7 +57,7 @@ status_t vm_init_post_sem(struct kernel_args *args);
 status_t vm_init_post_thread(struct kernel_args *args);
 status_t vm_init_post_modules(struct kernel_args *args);
 void oom_killer_init(void);
-bool oom_killer_protects(const char* path);
+bool oom_killer_protects(const char* path, char** _normalizedPath);
 bigtime_t oom_killer_reclaim_deadline(team_id team);
 void vm_free_kernel_args(struct kernel_args *args);
 void vm_free_unused_boot_loader_range(addr_t start, addr_t end);
