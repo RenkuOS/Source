@@ -1519,6 +1519,7 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 			ehci_sitd *sitd = splitRequest[i];
 			LinkSITDescriptors(sitd, &fSitdEntries[sitd->frame]);
 		}
+		bool wasIdle = fFirstIsochronousTransfer == NULL;
 		if (fLastIsochronousTransfer != NULL)
 			fLastIsochronousTransfer->link = data;
 		else if (fFirstIsochronousTransfer == NULL)
@@ -1527,8 +1528,12 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 		SetIsoAnchor(pipe, currentFrame);
 		UnlockIsochronous();
 
-		release_sem_etc(fFinishIsochronousTransfersSem, 1,
-			B_DO_NOT_RESCHEDULE);
+		// The completion interrupt wakes the finisher; a wakeup here only
+		// arms its fallback timeout, see FinishIsochronousTransfers().
+		if (wasIdle) {
+			release_sem_etc(fFinishIsochronousTransfersSem, 1,
+				B_DO_NOT_RESCHEDULE);
+		}
 		return B_OK;
 	}
 
@@ -1612,6 +1617,7 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 	TRACE("isochronous filled itds count %d\n", itdIndex);
 
 	// Add transfer to the list
+	bool wasIdle = fFirstIsochronousTransfer == NULL;
 	result = AddPendingIsochronousTransfer(transfer, isoRequest,
 		itdIndex - 1, directionIn, bufferPhy, bufferLog,
 		transfer->DataLength());
@@ -1635,9 +1641,12 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 	// 20 ms of audio delivered every 21 ms, i.e. 44.1 kHz played at 42 kHz.
 	SetIsoAnchor(pipe, currentFrame);
 
-	// Wake up the isochronous finisher thread
-	release_sem_etc(fFinishIsochronousTransfersSem, 1 /*frameCount*/,
-		B_DO_NOT_RESCHEDULE);
+	// The completion interrupt wakes the finisher; a wakeup here only arms
+	// its fallback timeout, see FinishIsochronousTransfers().
+	if (wasIdle) {
+		release_sem_etc(fFinishIsochronousTransfersSem, 1,
+			B_DO_NOT_RESCHEDULE);
+	}
 
 	return B_OK;
 }
@@ -1964,8 +1973,14 @@ EHCI::Interrupt()
 
 	if (asyncAdvance)
 		release_sem_etc(fAsyncAdvanceSem, 1, B_DO_NOT_RESCHEDULE);
-	if (finishTransfers)
+	if (finishTransfers) {
 		release_sem_etc(fFinishTransfersSem, 1, B_DO_NOT_RESCHEDULE);
+		// isochronous transfers complete with this same interrupt
+		if (fFirstIsochronousTransfer != NULL) {
+			release_sem_etc(fFinishIsochronousTransfersSem, 1,
+				B_DO_NOT_RESCHEDULE);
+		}
+	}
 
 	return result;
 }
@@ -2541,25 +2556,51 @@ EHCI::FinishIsochronousThread(void *data)
 void
 EHCI::FinishIsochronousTransfers()
 {
-	/* This thread stays one position behind the controller and processes every
-	* isochronous descriptor. Once it finds the last isochronous descriptor
-	* of a transfer, it processes the entire transfer.
+	/* This thread follows the controller through the frame list and processes
+	* every isochronous descriptor of the frames it has finished. Once it finds
+	* the last isochronous descriptor of a transfer, it processes the entire
+	* transfer.
 	*/
+	// The next frame to look at: each pass resumes where the previous one
+	// stopped, so no frame is skipped while a stream runs.
+	uint32 nextFrame = EHCI_VFRAMELIST_ENTRIES_COUNT;
 	while (!fStopThreads) {
-		// Go to sleep if there are no isochronous transfers to process
-		if (acquire_sem(fFinishIsochronousTransfersSem) != B_OK)
+		// The controller interrupts at the end of every transfer (the last
+		// descriptor carries IOC), and that is what wakes this thread. Submits
+		// only wake it when the list was empty. They used to wake it on every
+		// transfer while each pass took one: with two streams ending in the
+		// same frame, as a headset's IN and OUT do, the count grew without
+		// bound and the thread never slept, polling the frame index every
+		// millisecond. With transfers queued, the timeout is a fallback for a
+		// lost interrupt.
+		bigtime_t timeout = fFirstIsochronousTransfer != NULL
+			? 50000 : B_INFINITE_TIMEOUT;
+		status_t waitStatus = acquire_sem_etc(fFinishIsochronousTransfersSem,
+			1, B_RELATIVE_TIMEOUT, timeout);
+		if (waitStatus != B_OK && waitStatus != B_TIMED_OUT)
+			return;
+		if (fStopThreads)
 			return;
 
-		bool transferDone = false;
-
 		uint32 frame = (ReadOpReg(EHCI_FRINDEX) / 8 )
-			& (EHCI_FRAMELIST_ENTRIES_COUNT - 1);
+			& (EHCI_VFRAMELIST_ENTRIES_COUNT - 1);
+		// Walk up to and including the frame the controller is in now: the
+		// interrupt may arrive before it has left the frame that completed.
+		uint32 endFrame = (frame + 1) & (EHCI_VFRAMELIST_ENTRIES_COUNT - 1);
 		uint32 currentFrame = (frame + EHCI_VFRAMELIST_ENTRIES_COUNT - 5)
 			& (EHCI_VFRAMELIST_ENTRIES_COUNT - 1);
+		if (nextFrame < EHCI_VFRAMELIST_ENTRIES_COUNT
+			&& ((endFrame - nextFrame) & (EHCI_VFRAMELIST_ENTRIES_COUNT - 1))
+				<= EHCI_VFRAMELIST_ENTRIES_COUNT / 2) {
+			// Resume. Far behind (the thread was held up, or the stream
+			// stopped a while ago) start close to the controller instead.
+			currentFrame = nextFrame;
+		}
 		uint32 loop = 0;
 
-		// Process the frame list until one transfer is processed
-		while (!transferDone && loop++ < EHCI_VFRAMELIST_ENTRIES_COUNT) {
+		// Process the frames the controller is done with
+		while (currentFrame != endFrame
+			&& loop++ < EHCI_VFRAMELIST_ENTRIES_COUNT) {
 			// wait 1ms in order to be sure to be one position behind
 			// the controller
 			while (currentFrame == (((ReadOpReg(EHCI_FRINDEX) / 8)
@@ -2657,7 +2698,6 @@ EHCI::FinishIsochronousTransfers()
 					}
 
 					itd = itd->prev;
-					transferDone = true;
 				} else {
 					TRACE("FinishIsochronousTransfers not end of transfer\n");
 					itd = itd->prev;
@@ -2707,14 +2747,12 @@ EHCI::FinishIsochronousTransfers()
 					finishedStatus[finishedCount] = status;
 					finishedLength[finishedCount] = actualLength;
 					finishedCount++;
-					transferDone = true;
 				}
 				sitd = previous;
 			}
 
-			// The finisher is time-based: each wakeup it starts a few frames
-			// behind the controller and stops after finalising one transfer,
-			// so over a long stream it can land mid-transfer and leave
+			// The finisher can restart a few frames behind the controller
+			// (see the top of the loop), so it can land mid-transfer and leave
 			// earlier descriptors of a finished transfer still chained in
 			// frames this pass never walked. Freeing one of those below would
 			// return its memory to the pool while fItdEntries[frame], or a
@@ -2755,6 +2793,7 @@ EHCI::FinishIsochronousTransfers()
 			fFrameBandwidth[currentFrame] = MAX_AVAILABLE_BANDWIDTH;
 			currentFrame = (currentFrame + 1) % EHCI_VFRAMELIST_ENTRIES_COUNT;
 		}
+		nextFrame = currentFrame;
 	}
 }
 
