@@ -1,5 +1,5 @@
 /*
- * Copyright 2026, idumych, idumych@gmail.com.
+ * Copyright 2026, Ian Dumych, idumych@gmail.com.
  * SPDX-License-Identifier: MIT
  */
 
@@ -21,6 +21,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#include <OS.h>
 
 
 struct BlockedRead {
@@ -97,10 +99,12 @@ test_read_after_close(void)
 
 	errno = 0;
 	bytesRead = read(leader, buffer, sizeof(buffer));
+	const int readError = errno;
+		// before check() prints, which may change errno
 	failed |= check("read after the follower closed fails", bytesRead < 0,
 		"it succeeded");
-	failed |= check("  and fails with EIO, not EBADF", errno == EIO,
-		strerror(errno));
+	failed |= check("  and fails with EIO, not EBADF", readError == EIO,
+		strerror(readError));
 
 	close(leader);
 	return failed;
@@ -122,12 +126,22 @@ test_read_waiting_at_close(void)
 		return 1;
 	}
 
-	// Give the reader time to block before the follower goes away.
-	usleep(200000);
+	// Close only once the reader waits in read(): a read that starts after
+	// the close doesn't test the wake-up.
+	const thread_id reader = get_pthread_thread_id(thread);
+	bool waiting = false;
+	for (int i = 0; i < 200 && !waiting; i++) {
+		usleep(10000);
+		thread_info info;
+		waiting = get_thread_info(reader, &info) == B_OK
+			&& info.state == B_THREAD_WAITING;
+	}
 	close(follower);
 	pthread_join(thread, NULL);
 
-	int failed = check("waiting read fails when the follower closes",
+	int failed = check("reader waits in read() before the close", waiting,
+		"it never blocked");
+	failed |= check("waiting read fails when the follower closes",
 		request.bytesRead < 0, "it succeeded");
 	failed |= check("  and fails with EIO, not EBADF", request.error == EIO,
 		strerror(request.error));
