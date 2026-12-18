@@ -1,0 +1,9 @@
+SubDir HAIKU_TOP src add-ons media media-add-ons hdmi ;
+
+UsePrivateHeaders graphics [ FDirName graphics tegra_dc ]
+	[ FDirName graphics common ] ;
+
+Addon hdmi.media_addon :
+	HDMIAddOn.cpp
+	: be media [ TargetLibsupc++ ]
+;
