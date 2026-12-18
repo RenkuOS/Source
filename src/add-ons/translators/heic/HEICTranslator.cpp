@@ -65,16 +65,17 @@ read_be(const uint8* data, uint32 bytes)
 }
 
 
+// Writes a B_RGBA32 bitmap; bits may be NULL for the header alone.
 status_t
-write_image(const HEICImage& image, bool headerOnly, bool dataOnly,
-	BPositionIO* target)
+write_image(const uint8* bits, uint32 width, uint32 height, bool headerOnly,
+	bool dataOnly, BPositionIO* target)
 {
 	TranslatorBitmap header;
 	header.magic = B_TRANSLATOR_BITMAP;
-	header.bounds.Set(0, 0, image.width - 1, image.height - 1);
-	header.rowBytes = image.width * 4;
+	header.bounds.Set(0, 0, width - 1, height - 1);
+	header.rowBytes = width * 4;
 	header.colors = B_RGBA32;
-	header.dataSize = header.rowBytes * image.height;
+	header.dataSize = header.rowBytes * height;
 	size_t dataSize = header.dataSize;
 
 	swap_data(B_UINT32_TYPE, &header.magic, sizeof(uint32),
@@ -92,7 +93,7 @@ write_image(const HEICImage& image, bool headerOnly, bool dataOnly,
 		&& target->Write(&header, sizeof(header)) != (ssize_t)sizeof(header)) {
 		return B_ERROR;
 	}
-	if (!headerOnly && target->Write(image.bits, dataSize) != (ssize_t)dataSize)
+	if (!headerOnly && target->Write(bits, dataSize) != (ssize_t)dataSize)
 		return B_ERROR;
 	return B_OK;
 }
@@ -173,27 +174,43 @@ HEICTranslator::DerivedTranslate(BPositionIO* source,
 	off_t fileSize = source->Seek(0, SEEK_END);
 	if (fileSize < 16 || fileSize > kMaxFileSize)
 		return B_ERROR;
-	source->Seek(0, SEEK_SET);
 	uint8* buffer = new (std::nothrow) uint8[fileSize];
 	if (buffer == NULL)
 		return B_NO_MEMORY;
-	if (source->Read(buffer, fileSize) != fileSize) {
-		delete[] buffer;
-		return B_ERROR;
+	// a stream other than a file may return less than asked
+	for (off_t done = 0; done < fileSize;) {
+		ssize_t bytes = source->ReadAt(done, buffer + done, fileSize - done);
+		if (bytes <= 0) {
+			delete[] buffer;
+			return B_ERROR;
+		}
+		done += bytes;
 	}
 
-	HEICImage image;
-	status_t status = decode_heic(buffer, (size_t)fileSize, image);
-	delete[] buffer;
-	if (status == B_OK) {
-		bool headerOnly = false;
-		bool dataOnly = false;
-		if (ioExtension != NULL) {
-			ioExtension->FindBool(B_TRANSLATOR_EXT_HEADER_ONLY, &headerOnly);
-			ioExtension->FindBool(B_TRANSLATOR_EXT_DATA_ONLY, &dataOnly);
-		}
-		status = write_image(image, headerOnly, dataOnly, target);
+	bool headerOnly = false;
+	bool dataOnly = false;
+	if (ioExtension != NULL) {
+		ioExtension->FindBool(B_TRANSLATOR_EXT_HEADER_ONLY, &headerOnly);
+		ioExtension->FindBool(B_TRANSLATOR_EXT_DATA_ONLY, &dataOnly);
 	}
+
+	status_t status;
+	if (headerOnly) {
+		// the size is in the container; nothing needs decoding
+		uint32 width;
+		uint32 height;
+		status = heic_size(buffer, (size_t)fileSize, &width, &height);
+		if (status == B_OK)
+			status = write_image(NULL, width, height, true, dataOnly, target);
+	} else {
+		HEICImage image;
+		status = decode_heic(buffer, (size_t)fileSize, image);
+		if (status == B_OK) {
+			status = write_image(image.bits, image.width, image.height, false,
+				dataOnly, target);
+		}
+	}
+	delete[] buffer;
 	return status;
 }
 

@@ -51,5 +51,9 @@ struct HEICImage {
 // pixel in B_RGBA32 order. Images over 64 Mi pixels are refused.
 status_t decode_heic(const uint8* data, size_t size, HEICImage& image);
 
+// The size decode_heic gives the image, from the container alone.
+status_t heic_size(const uint8* data, size_t size, uint32* width,
+	uint32* height);
+
 
 #endif	// HEIC_DECODER_H

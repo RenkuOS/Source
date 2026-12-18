@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include <new>
+#include <utility>
 #include <vector>
 
 #include "decoding/decoder.h"
@@ -508,10 +509,15 @@ decode_image(const HEIFReader& reader, const HEIFItem* item, Image& image)
 		reader.ReferenceAt(item->id, HEIF_FOURCC('d', 'i', 'm', 'g'), 0));
 	uint32 tileWidth;
 	uint32 tileHeight;
+	// 6.6.2.3: only the last column and row may reach past the image, so a
+	// grid cannot make a small image decode many large tiles
 	if (first == NULL || !item_size(reader, first, &tileWidth, &tileHeight)
 		|| tileWidth == 0 || tileHeight == 0
+		|| (uint64)tileWidth * tileHeight > kMaxPixels
 		|| (uint64)tileWidth * columns < image.width
-		|| (uint64)tileHeight * rows < image.height) {
+		|| (uint64)tileHeight * rows < image.height
+		|| (uint64)tileWidth * (columns - 1) >= image.width
+		|| (uint64)tileHeight * (rows - 1) >= image.height) {
 		return B_BAD_DATA;
 	}
 
@@ -578,45 +584,63 @@ alpha_item(const HEIFReader& reader, const HEIFItem* item)
 }
 
 
-// clap: crop to the clean aperture, given as fractions around the centre.
-void
-apply_clean_aperture(const HEIFProperty* clap, Image& image)
+// clap: the clean aperture, given as fractions around the centre, as a
+// rectangle of a width x height image; false when it does not fit, and the
+// image is then left whole.
+bool
+clean_aperture(const HEIFProperty* clap, uint32 width, uint32 height,
+	uint32* _left, uint32* _top, uint32* _width, uint32* _height)
 {
 	if (clap->size < 32)
-		return;
+		return false;
 	const uint8* data = clap->data;
 	double values[4];
 	for (int i = 0; i < 4; i++) {
 		int32 numerator = (int32)read_be(data + i * 8, 4);
 		uint32 denominator = read_be(data + i * 8 + 4, 4);
 		if (denominator == 0)
-			return;
+			return false;
 		// width and height are unsigned, the offsets signed
 		values[i] = (i < 2 ? (double)(uint32)numerator : (double)numerator)
 			/ denominator;
 	}
-	double left = values[2] + (image.width - 1) / 2.0 - (values[0] - 1) / 2.0;
-	double top = values[3] + (image.height - 1) / 2.0 - (values[1] - 1) / 2.0;
+	double left = values[2] + (width - 1) / 2.0 - (values[0] - 1) / 2.0;
+	double top = values[3] + (height - 1) / 2.0 - (values[1] - 1) / 2.0;
 	double cropLeft = floor(left + 0.5);
 	double cropTop = floor(top + 0.5);
 	double cropWidth = floor(values[0] + 0.5);
 	double cropHeight = floor(values[1] + 0.5);
 	if (cropLeft < 0 || cropTop < 0 || cropWidth < 1 || cropHeight < 1
-		|| cropLeft + cropWidth > image.width
-		|| cropTop + cropHeight > image.height) {
-		return;
+		|| cropLeft + cropWidth > width || cropTop + cropHeight > height) {
+		return false;
 	}
+	*_left = (uint32)cropLeft;
+	*_top = (uint32)cropTop;
+	*_width = (uint32)cropWidth;
+	*_height = (uint32)cropHeight;
+	return true;
+}
 
-	Image cropped;
-	if (!cropped.Allocate((uint32)cropWidth, (uint32)cropHeight,
-			image.channels)) {
+
+void
+apply_clean_aperture(const HEIFProperty* clap, Image& image)
+{
+	uint32 left;
+	uint32 top;
+	uint32 width;
+	uint32 height;
+	if (!clean_aperture(clap, image.width, image.height, &left, &top, &width,
+			&height)) {
 		return;
 	}
-	for (uint32 y = 0; y < cropped.height; y++) {
-		memcpy(cropped.bits + (size_t)y * cropped.width * image.channels,
-			image.bits + (((size_t)(cropTop + y) * image.width)
-				+ (size_t)cropLeft) * image.channels,
-			cropped.width * image.channels);
+	Image cropped;
+	if (!cropped.Allocate(width, height, image.channels))
+		return;
+	for (uint32 y = 0; y < height; y++) {
+		memcpy(cropped.bits + (size_t)y * width * image.channels,
+			image.bits + ((size_t)(top + y) * image.width + left)
+				* image.channels,
+			(size_t)width * image.channels);
 	}
 	image.Swap(cropped);
 }
@@ -693,6 +717,41 @@ apply_mirror(const HEIFProperty* imir, Image& image)
 
 
 }	// namespace
+
+
+status_t
+heic_size(const uint8* data, size_t size, uint32* _width, uint32* _height)
+{
+	HEIFReader reader;
+	status_t status = reader.Parse(data, size);
+	if (status != B_OK)
+		return status;
+
+	const HEIFItem* primary = reader.FindItem(reader.PrimaryItemID());
+	uint32 width;
+	uint32 height;
+	status = image_size(reader, primary, &width, &height);
+	if (status != B_OK)
+		return status;
+
+	// the transformations of decode_heic, on the size alone
+	const HEIFProperty* property;
+	for (uint32 i = 0; (property = reader.PropertyAt(primary, i)) != NULL;
+			i++) {
+		uint32 left;
+		uint32 top;
+		if (property->type == HEIF_FOURCC('c', 'l', 'a', 'p')) {
+			clean_aperture(property, width, height, &left, &top, &width,
+				&height);
+		} else if (property->type == HEIF_FOURCC('i', 'r', 'o', 't')
+			&& property->size >= 1 && (property->data[0] & 1) != 0) {
+			std::swap(width, height);
+		}
+	}
+	*_width = width;
+	*_height = height;
+	return B_OK;
+}
 
 
 status_t
