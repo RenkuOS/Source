@@ -478,6 +478,9 @@ struct Team : TeamThreadIteratorEntry<team_id>, KernelReferenceable,
 	struct xsi_sem_context *xsi_sem_context;
 	struct team_death_entry *death_entry;	// protected by fLock
 	struct team_arg *exec_args;	// protected by fLock
+	char			*executable_path;
+		// normalized path of the executable, NULL if unknown; for the OOM
+		// killer, which can't look at images. Protected by fLock.
 	ThreadDeathEntryList	dead_threads;
 
 	// protected by the team's fLock

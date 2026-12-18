@@ -292,6 +292,11 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 	off_t victimMemory = 0;
 	char victimArgs[64];
 	char victimName[B_OS_NAME_LENGTH];
+	// For the notification's icon. Static, as a path is large for a kernel
+	// stack and the low resource handlers run one at a time. It comes from
+	// the team, not its images: the image lock is held by fork() while it
+	// allocates, so this thread must not wait for it.
+	static char victimPath[B_PATH_NAME_LENGTH];
 	for (int32 i = 0; i < kMaxTeams; i++) {
 		const team_memory& entry = sTeamMemory[i];
 		if (entry.team < 0 || entry.team == sGivenUpVictim
@@ -307,25 +312,14 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 			TeamLocker teamLocker(team);
 			strlcpy(victimArgs, team->Args(), sizeof(victimArgs));
 			strlcpy(victimName, team->Name(), sizeof(victimName));
+			strlcpy(victimPath, team->executable_path != NULL
+				? team->executable_path : "", sizeof(victimPath));
 		}
 		team->ReleaseReference();
 	}
 
 	if (victimID < 0)
 		return;
-
-	// For the notification's icon. Static, as a path is large for a kernel
-	// stack and the low resource handlers run one at a time.
-	static char victimPath[B_PATH_NAME_LENGTH];
-	victimPath[0] = '\0';
-	image_info image;
-	int32 cookie = 0;
-	while (get_next_image_info(victimID, &cookie, &image) == B_OK) {
-		if (image.type == B_APP_IMAGE) {
-			strlcpy(victimPath, image.name, sizeof(victimPath));
-			break;
-		}
-	}
 
 	if (wiredFull) {
 		dprintf("oom_killer: only %" B_PRIuPHYSADDR " pages aren't wired\n",
@@ -389,15 +383,20 @@ oom_killer_reclaim_deadline(team_id team)
 	shortcut: the path is checked before the loader opens it, so swapping a
 	directory link in between could start another program protected; it
 	isn't a security boundary.
+	\a _normalizedPath is set to the real location, which the caller frees,
+	or to \c NULL. It is kept as Team::executable_path, for notifications.
 */
 bool
-oom_killer_protects(const char* path)
+oom_killer_protects(const char* path, char** _normalizedPath)
 {
+	*_normalizedPath = NULL;
 	KPath normalized;
 	if (normalized.SetTo(path, KPath::NORMALIZE | KPath::TRAVERSE_LEAF_LINK)
 			!= B_OK) {
 		return false;
 	}
+	*_normalizedPath = strdup(normalized.Path());
+		// may be NULL; the team then has no icon in a notification
 	const char* const kProtected = "/boot/system/servers/";
 	return strncmp(normalized.Path(), kProtected, strlen(kProtected)) == 0
 		|| strcmp(normalized.Path(), "/boot/system/Tracker") == 0

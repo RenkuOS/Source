@@ -452,6 +452,7 @@ Team::Team(team_id id, bool kernel)
 	xsi_sem_context = NULL;
 	death_entry = NULL;
 	exec_args = NULL;
+	executable_path = NULL;
 
 	dead_children.condition_variable.Init(&dead_children, "team children");
 	dead_children.count = 0;
@@ -561,6 +562,8 @@ Team::~Team()
 
 	delete job_control_entry;
 		// usually already NULL and transferred to the parent
+
+	free(executable_path);
 
 	arch_team_delete_team_struct(this);
 
@@ -1826,8 +1829,12 @@ load_image_internal(char**& _flatArgs, size_t flatArgsSize, int32 argCount,
 		// args are owned by the team_arg structure now
 
 	team->SetArgs(path, teamArgs->flat_args + 1, argCount - 1);
-	if (oom_killer_protects(path))
+	char* executablePath;
+	if (oom_killer_protects(path, &executablePath))
 		atomic_or(&team->flags, TEAM_FLAG_OOM_PROTECTED);
+	team->Lock();
+	team->executable_path = executablePath;
+	team->Unlock();
 
 	// create a new io_context for this team
 	// remove any fds that have the CLOEXEC flag set (emulating BeOS behaviour)
@@ -2055,10 +2062,16 @@ exec_team_args(struct team_arg* teamArgs)
 	teamLocker.Unlock();
 
 	team->SetArgs(path, teamArgs->flat_args + 1, teamArgs->arg_count - 1);
-	if (oom_killer_protects(path))
+	char* executablePath;
+	if (oom_killer_protects(path, &executablePath))
 		atomic_or(&team->flags, TEAM_FLAG_OOM_PROTECTED);
 	else
 		atomic_and(&team->flags, ~TEAM_FLAG_OOM_PROTECTED);
+	teamLocker.Lock();
+	char* oldExecutablePath = team->executable_path;
+	team->executable_path = executablePath;
+	teamLocker.Unlock();
+	free(oldExecutablePath);
 
 	// TODO: remove team resources if there are any left
 	// thread_atkernel_exit() might not be called at all
@@ -2251,12 +2264,19 @@ fork_team(void)
 	if (team == NULL)
 		return B_NO_MEMORY;
 
+	// Copied before the teams are locked: nothing may wait for memory with
+	// a team locked, since the OOM killer locks its victim. Only exec
+	// changes the path, and it first waits for this thread to leave.
+	char* executablePath = parentTeam->executable_path != NULL
+		? strdup(parentTeam->executable_path) : NULL;
+
 	parentTeam->LockTeamAndProcessGroup();
 	team->Lock();
 
 	team->SetName(parentTeam->Name());
 	team->SetArgs(parentTeam->Args());
 	atomic_or(&team->flags, parentTeam->flags & TEAM_FLAG_OOM_PROTECTED);
+	team->executable_path = executablePath;
 
 	team->commpage_address = parentTeam->commpage_address;
 
