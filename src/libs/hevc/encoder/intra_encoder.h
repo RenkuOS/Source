@@ -13,7 +13,9 @@
 #include "encoder/cabac_writer.h"
 #include "encoder/encoder.h"
 
+#include <array>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace hevc::encoder {
@@ -33,6 +35,8 @@ struct RefSamples {
 // How many of the 35 intra modes are coded in full after the SATD sweep.
 constexpr int kModeShortlist = 6;
 
+struct Wave;
+
 
 // Codes one picture as a single intra slice of 64x64 coding tree blocks. P is
 // the sample type: uint8_t for 8 bits, uint16_t for 9 to 12.
@@ -40,9 +44,12 @@ template<typename P>
 class IntraEncoder {
 public:
 	// The planes are the coded picture, padded to a multiple of 16; chroma is
-	// null for monochrome.
+	// null for monochrome. More than one thread codes the rows as a
+	// wavefront (entropy_coding_sync_enabled_flag).
 	std::vector<uint8_t> Slice(const P* y, const P* cb, const P* cr, int width,
-		int height, Chroma chroma, int qp, int bitDepth);
+		int height, Chroma chroma, int qp, int bitDepth, int threads);
+
+	bool Wavefront() const { return fWavefront; }
 
 private:
 	struct Block {
@@ -121,7 +128,12 @@ private:
 
 	// coding
 	std::vector<uint8_t> _CodeSlice(int qp);
-	std::vector<uint8_t> _SliceRBSP(const std::vector<uint8_t>& data) const;
+	std::vector<uint8_t> _SliceRBSP(
+		const std::vector<std::vector<uint8_t>>& data) const;
+	std::vector<std::vector<uint8_t>> _EncodeWavefront(int rows, int cols,
+		int workers);
+	bool _WaveRow(Wave& wave, int k, int rows, int cols,
+		std::vector<uint8_t>& substream);
 	void _Reset(int qp);
 	void _Tree(int x0, int y0, int log2Size, int depth);
 	void _CuSize(int x0, int y0, int depth);
@@ -218,16 +230,29 @@ private:
 	// the same weight at eight bits, which the RDOQ weighs by
 	int64_t fLambdaBase = 1;
 
-	const P* fSrc[3] = {};
-	std::vector<P> fRecon[3];
+	int fThreads = 1;
+	bool fWavefront = false;
 
-	// per 16x16 block: the luma mode and the coding tree depth; per 4x4
-	// block of each plane, luma then chroma: whether it is reconstructed;
-	// per 4x4 luma block: where a transform block begins
-	std::vector<int> fModes;
-	std::vector<uint8_t> fDepth;
-	std::vector<uint8_t> fCoded[2];
-	std::vector<uint8_t> fEdges;
+	const P* fSrc[3] = {};
+
+	// The picture's reconstruction and, per 16x16 block, the luma mode and
+	// the coding tree depth; per 4x4 block of each plane, luma then chroma,
+	// whether it is reconstructed; per 4x4 luma block, where a transform
+	// block begins. Shared with the wavefront's row workers, which are
+	// copies of this encoder.
+	struct Tables {
+		std::vector<P> recon[3];
+		std::vector<int> modes;
+		std::vector<uint8_t> depth;
+		std::vector<uint8_t> coded[2];
+		std::vector<uint8_t> edges;
+	};
+	std::shared_ptr<Tables> fTables;
+	P* fRecon[3] = {};
+	int* fModes = nullptr;
+	uint8_t* fDepth = nullptr;
+	uint8_t* fCoded[2] = {};
+	uint8_t* fEdges = nullptr;
 
 	BitWriter fBits;
 	CabacWriter fCabac;

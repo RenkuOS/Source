@@ -15,9 +15,15 @@
 
 #include "decoding/transform.h"
 
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <system_error>
+#include <thread>
 
 namespace hevc::encoder {
 
@@ -425,7 +431,7 @@ remaining_bits(int32_t v, int rice)
 // The candidate list of 8.4.2. A block on the top edge of its coding tree
 // block has no candidate above it.
 void
-most_probable_modes(const std::vector<int>& modes, int blocksWide, int x,
+most_probable_modes(const int* modes, int blocksWide, int x,
 	int y, int cand[3])
 {
 	int candA = x > 0 ? modes[y * blocksWide + x - 1] : kIntraDC;
@@ -571,7 +577,7 @@ regrow(std::vector<T>& v, size_t n)
 template<typename P>
 std::vector<uint8_t>
 IntraEncoder<P>::Slice(const P* y, const P* cb, const P* cr, int width,
-	int height, Chroma chroma, int qp, int bitDepth)
+	int height, Chroma chroma, int qp, int bitDepth, int threads)
 {
 	fWidth = width;
 	fHeight = height;
@@ -599,6 +605,7 @@ IntraEncoder<P>::Slice(const P* y, const P* cb, const P* cr, int width,
 			break;
 	}
 	fStrideC = width >> fShiftW;
+	fThreads = threads;
 	return _CodeSlice(qp);
 }
 
@@ -611,28 +618,162 @@ IntraEncoder<P>::_CodeSlice(int qp)
 
 	int rows = ctb_count(fHeight);
 	int cols = ctb_count(fWidth);
-	fBits = BitWriter();
-	fBits.data.reserve(fHint);
-	fCabac.init(&fBits, fQp);
-	for (int k = 0; k < rows; k++) {
-		for (int x = 0; x < cols; x++) {
-			_Tree(x * 64, k * 64, 6, 0);
-			fCabac.encode_terminate(k == rows - 1 && x == cols - 1);
+	fWavefront = fThreads > 1 && rows > 1 && cols > 1;
+	std::vector<std::vector<uint8_t>> substreams;
+	if (fWavefront) {
+		try {
+			substreams = _EncodeWavefront(rows, cols, std::min(fThreads, rows));
+		} catch (const std::system_error&) {
+			// no thread could be started: code the picture on this one
+			fWavefront = false;
+			_Reset(qp);
 		}
+	}
+	if (!fWavefront) {
+		fBits = BitWriter();
+		fBits.data.reserve(fHint);
+		fCabac.init(&fBits, fQp);
+		for (int k = 0; k < rows; k++) {
+			for (int x = 0; x < cols; x++) {
+				_Tree(x * 64, k * 64, 6, 0);
+				fCabac.encode_terminate(k == rows - 1 && x == cols - 1);
+			}
+		}
+		substreams.push_back(std::move(fCabac.bytes()));
 	}
 
 	_DeblockRecon();
 
-	std::vector<uint8_t> out = _SliceRBSP(fCabac.bytes());
+	std::vector<uint8_t> out = _SliceRBSP(substreams);
 	fHint = out.size() + out.size() / 8;
 	return out;
+}
+
+
+// The row progress the wavefront synchronises on: done[k] counts the coding
+// tree blocks of row k that are reconstructed, and contexts[k] is the state
+// 9.3.1 hands to the row below, valid once done[k] reaches two.
+struct Wave {
+	std::mutex lock;
+	std::condition_variable changed;
+	std::vector<int> done;
+	std::vector<std::array<uint8_t, kContexts>> contexts;
+	bool failed = false;
+
+	explicit Wave(int rows) : done(rows, 0), contexts(rows) {}
+
+	// Waits until row k has n blocks; false when another row failed.
+	bool Await(int k, int n)
+	{
+		std::unique_lock<std::mutex> hold(lock);
+		changed.wait(hold, [&] { return done[k] >= n || failed; });
+		return !failed;
+	}
+
+	void Advance(int k, int n, const uint8_t* state = nullptr)
+	{
+		{
+			std::lock_guard<std::mutex> hold(lock);
+			if (state != nullptr)
+				std::copy_n(state, kContexts, contexts[k].data());
+			done[k] = n;
+		}
+		changed.notify_all();
+	}
+
+	void Fail()
+	{
+		{
+			std::lock_guard<std::mutex> hold(lock);
+			failed = true;
+		}
+		changed.notify_all();
+	}
+};
+
+
+// 7.3.8.1 with the coding tree block rows coded at once, each two blocks
+// behind the row above, which carries 9.3.1's contexts down and leaves the
+// samples 8.4.4.2.2 reads reconstructed. Each worker is a copy of this
+// encoder: the picture's tables stay shared, the writers and the scratch
+// are its own. The output does not depend on the number of workers.
+template<typename P>
+std::vector<std::vector<uint8_t>>
+IntraEncoder<P>::_EncodeWavefront(int rows, int cols, int workers)
+{
+	Wave wave(rows);
+	std::vector<std::vector<uint8_t>> substreams(rows);
+	std::vector<std::exception_ptr> errors(workers);
+	auto work = [&](int id) {
+		try {
+			auto row = std::make_unique<IntraEncoder<P>>(*this);
+			for (int k = id; k < rows; k += workers) {
+				if (!row->_WaveRow(wave, k, rows, cols, substreams[k]))
+					return;
+			}
+		} catch (...) {
+			errors[id] = std::current_exception();
+			wave.Fail();
+		}
+	};
+
+	std::vector<std::thread> threads;
+	try {
+		for (int id = 1; id < workers; id++)
+			threads.emplace_back(work, id);
+	} catch (...) {
+		// the rows of a worker that did not start would never come: stop
+		// the others and let the caller code the picture without threads
+		wave.Fail();
+		for (std::thread& thread : threads)
+			thread.join();
+		throw;
+	}
+	work(0);
+	for (std::thread& thread : threads)
+		thread.join();
+	for (const std::exception_ptr& error : errors) {
+		if (error)
+			std::rethrow_exception(error);
+	}
+	return substreams;
+}
+
+
+template<typename P>
+bool
+IntraEncoder<P>::_WaveRow(Wave& wave, int k, int rows, int cols,
+	std::vector<uint8_t>& substream)
+{
+	fBits = BitWriter();
+	fCabac.init(&fBits, fQp);
+	if (k > 0) {
+		if (!wave.Await(k - 1, std::min(2, cols)))
+			return false;
+		std::copy_n(wave.contexts[k - 1].data(), kContexts, fCabac.state);
+	}
+	for (int x = 0; x < cols; x++) {
+		if (k > 0 && !wave.Await(k - 1, std::min(x + 2, cols)))
+			return false;
+		_Tree(x * 64, k * 64, 6, 0);
+		bool last = k == rows - 1 && x == cols - 1;
+		fCabac.encode_terminate(last);
+		wave.Advance(k, x + 1, x == std::min(1, cols - 1) ? fCabac.state
+			: nullptr);
+		// end_of_subset_one_bit
+		if (!last && x == cols - 1)
+			fCabac.encode_terminate(1);
+	}
+	substream = std::move(fCabac.bytes());
+	return true;
 }
 
 
 // The slice segment header in front of the slice data.
 template<typename P>
 std::vector<uint8_t>
-IntraEncoder<P>::_SliceRBSP(const std::vector<uint8_t>& data) const
+IntraEncoder<P>::_SliceRBSP(const std::vector<std::vector<uint8_t>>& data)
+	const
 {
 	BitWriter w;
 	w.bit(1);		// first_slice_segment_in_pic_flag
@@ -643,10 +784,41 @@ IntraEncoder<P>::_SliceRBSP(const std::vector<uint8_t>& data) const
 	// slice_loop_filter_across_slices_enabled_flag, there while a loop
 	// filter is on
 	w.bit(1);
+	if (fWavefront) {
+		// 7.4.7.1 counts the entry points in the bytes a decoder sees, with
+		// the emulation prevention of 7.3.1.1; the header ends on a set bit,
+		// so no run of zeros carries over into the data
+		std::vector<uint32_t> sizes;
+		int zeros = 0;
+		for (size_t i = 0; i < data.size(); i++) {
+			uint32_t n = 0;
+			for (uint8_t b : data[i]) {
+				if (zeros == 2 && b <= 3) {
+					n++;
+					zeros = 0;
+				}
+				n++;
+				zeros = b == 0 ? zeros + 1 : 0;
+			}
+			if (i + 1 < data.size())
+				sizes.push_back(n);
+		}
+		w.ue(static_cast<uint32_t>(sizes.size()));
+		if (!sizes.empty()) {
+			uint32_t largest = *std::max_element(sizes.begin(), sizes.end());
+			int bits = 1;
+			while ((largest >> bits) != 0)
+				bits++;
+			w.ue(bits - 1);
+			for (uint32_t n : sizes)
+				w.bits(n - 1, bits);
+		}
+	}
 	w.rbsp_trailing_bits();
 
 	std::vector<uint8_t> out = std::move(w.data);
-	out.insert(out.end(), data.begin(), data.end());
+	for (const std::vector<uint8_t>& substream : data)
+		out.insert(out.end(), substream.begin(), substream.end());
 	return out;
 }
 
@@ -666,14 +838,23 @@ IntraEncoder<P>::_Reset(int qp)
 	size_t lumaSize = static_cast<size_t>(fWidth) * fHeight;
 	size_t chromaSize = fChromaArrayType == 0 ? 0
 		: lumaSize >> (fShiftW + fShiftH);
-	regrow(fRecon[0], lumaSize);
-	regrow(fRecon[1], chromaSize);
-	regrow(fRecon[2], chromaSize);
-	regrow(fModes, lumaSize / 256);
-	regrow(fDepth, lumaSize / 256);
-	regrow(fCoded[0], lumaSize / 16);
-	regrow(fCoded[1], chromaSize / 16);
-	regrow(fEdges, lumaSize / 16);
+	if (fTables == nullptr)
+		fTables = std::make_shared<Tables>();
+	Tables& t = *fTables;
+	for (int c = 0; c < 3; c++) {
+		regrow(t.recon[c], c == 0 ? lumaSize : chromaSize);
+		fRecon[c] = t.recon[c].data();
+	}
+	regrow(t.modes, lumaSize / 256);
+	regrow(t.depth, lumaSize / 256);
+	regrow(t.coded[0], lumaSize / 16);
+	regrow(t.coded[1], chromaSize / 16);
+	regrow(t.edges, lumaSize / 16);
+	fModes = t.modes.data();
+	fDepth = t.depth.data();
+	fCoded[0] = t.coded[0].data();
+	fCoded[1] = t.coded[1].data();
+	fEdges = t.edges.data();
 }
 
 
@@ -1049,7 +1230,7 @@ IntraEncoder<P>::_Tu8(int x, int y, int mode)
 		split.cbfY[j] = result.cbf;
 	}
 	int64_t splitCost = _RdCost(_Distortion(0, x, y, 8,
-		fRecon[0].data() + y * fWidth + x, fWidth), _Tu8Rate(split, mode));
+		fRecon[0] + y * fWidth + x, fWidth), _Tu8Rate(split, mode));
 
 	_SaveTu8(kept, x, y);
 	_LoadTu8(before, x, y);
@@ -1063,7 +1244,7 @@ IntraEncoder<P>::_Tu8(int x, int y, int mode)
 	std::copy_n(result.coef, 64, chosen.y8);
 	chosen.cbfY8 = result.cbf;
 	if (splitCost < _RdCost(_Distortion(0, x, y, 8,
-			fRecon[0].data() + y * fWidth + x, fWidth),
+			fRecon[0] + y * fWidth + x, fWidth),
 			_Tu8Rate(chosen, mode))) {
 		chosen = split;
 		_LoadTu8(kept, x, y);
@@ -1122,8 +1303,8 @@ template<typename P>
 void
 IntraEncoder<P>::_SaveTu8(Tu8State& s, int x, int y) const
 {
-	save_rect(s.y, fRecon[0].data(), fWidth, x, y, 8, 8);
-	save_rect(s.coded, fCoded[0].data(), fWidth / 4, x / 4, y / 4, 2, 2);
+	save_rect(s.y, fRecon[0], fWidth, x, y, 8, 8);
+	save_rect(s.coded, fCoded[0], fWidth / 4, x / 4, y / 4, 2, 2);
 }
 
 
@@ -1131,8 +1312,8 @@ template<typename P>
 void
 IntraEncoder<P>::_LoadTu8(const Tu8State& s, int x, int y)
 {
-	load_rect(fRecon[0].data(), s.y, fWidth, x, y, 8, 8);
-	load_rect(fCoded[0].data(), s.coded, fWidth / 4, x / 4, y / 4, 2, 2);
+	load_rect(fRecon[0], s.y, fWidth, x, y, 8, 8);
+	load_rect(fCoded[0], s.coded, fWidth / 4, x / 4, y / 4, 2, 2);
 }
 
 
@@ -1305,7 +1486,7 @@ template<typename P>
 int64_t
 IntraEncoder<P>::_CuDistortion(int x0, int y0, int n) const
 {
-	int64_t dist = _Distortion(0, x0, y0, n, fRecon[0].data() + y0 * fWidth
+	int64_t dist = _Distortion(0, x0, y0, n, fRecon[0] + y0 * fWidth
 		+ x0, fWidth);
 	int cx = x0 >> fShiftW;
 	int cy = y0 >> fShiftH;
@@ -1313,7 +1494,7 @@ IntraEncoder<P>::_CuDistortion(int x0, int y0, int n) const
 	for (int c = 1; c < 3; c++) {
 		for (int t = 0; t < _ChromaTBs(); t++) {
 			int y = cy + t * cn;
-			dist += _Distortion(c, cx, y, cn, fRecon[c].data() + y * fStrideC
+			dist += _Distortion(c, cx, y, cn, fRecon[c] + y * fStrideC
 				+ cx, fStrideC);
 		}
 	}
@@ -1334,11 +1515,11 @@ IntraEncoder<P>::_Save(CuState& s, int x0, int y0, size_t base)
 	s.nbits = fBits.nbits;
 
 	int blocksWide = fWidth / 16;
-	save_rect(s.y, fRecon[0].data(), fWidth, x0, y0, 32, 32);
-	save_rect(s.modes, fModes.data(), blocksWide, x0 / 16, y0 / 16, 2, 2);
-	save_rect(s.depth, fDepth.data(), blocksWide, x0 / 16, y0 / 16, 2, 2);
-	save_rect(s.codedY, fCoded[0].data(), fWidth / 4, x0 / 4, y0 / 4, 8, 8);
-	save_rect(s.edges, fEdges.data(), fWidth / 4, x0 / 4, y0 / 4, 8, 8);
+	save_rect(s.y, fRecon[0], fWidth, x0, y0, 32, 32);
+	save_rect(s.modes, fModes, blocksWide, x0 / 16, y0 / 16, 2, 2);
+	save_rect(s.depth, fDepth, blocksWide, x0 / 16, y0 / 16, 2, 2);
+	save_rect(s.codedY, fCoded[0], fWidth / 4, x0 / 4, y0 / 4, 8, 8);
+	save_rect(s.edges, fEdges, fWidth / 4, x0 / 4, y0 / 4, 8, 8);
 	if (fChromaArrayType == 0)
 		return;
 
@@ -1346,9 +1527,9 @@ IntraEncoder<P>::_Save(CuState& s, int x0, int y0, size_t base)
 	int ch = 32 >> fShiftH;
 	int cx = x0 >> fShiftW;
 	int cy = y0 >> fShiftH;
-	save_rect(s.cb, fRecon[1].data(), fStrideC, cx, cy, cw, ch);
-	save_rect(s.cr, fRecon[2].data(), fStrideC, cx, cy, cw, ch);
-	save_rect(s.codedC, fCoded[1].data(), fStrideC / 4, cx / 4, cy / 4, cw / 4,
+	save_rect(s.cb, fRecon[1], fStrideC, cx, cy, cw, ch);
+	save_rect(s.cr, fRecon[2], fStrideC, cx, cy, cw, ch);
+	save_rect(s.codedC, fCoded[1], fStrideC / 4, cx / 4, cy / 4, cw / 4,
 		ch / 4);
 }
 
@@ -1366,11 +1547,11 @@ IntraEncoder<P>::_Load(const CuState& s, int x0, int y0, size_t base)
 	fBits.nbits = s.nbits;
 
 	int blocksWide = fWidth / 16;
-	load_rect(fRecon[0].data(), s.y, fWidth, x0, y0, 32, 32);
-	load_rect(fModes.data(), s.modes, blocksWide, x0 / 16, y0 / 16, 2, 2);
-	load_rect(fDepth.data(), s.depth, blocksWide, x0 / 16, y0 / 16, 2, 2);
-	load_rect(fCoded[0].data(), s.codedY, fWidth / 4, x0 / 4, y0 / 4, 8, 8);
-	load_rect(fEdges.data(), s.edges, fWidth / 4, x0 / 4, y0 / 4, 8, 8);
+	load_rect(fRecon[0], s.y, fWidth, x0, y0, 32, 32);
+	load_rect(fModes, s.modes, blocksWide, x0 / 16, y0 / 16, 2, 2);
+	load_rect(fDepth, s.depth, blocksWide, x0 / 16, y0 / 16, 2, 2);
+	load_rect(fCoded[0], s.codedY, fWidth / 4, x0 / 4, y0 / 4, 8, 8);
+	load_rect(fEdges, s.edges, fWidth / 4, x0 / 4, y0 / 4, 8, 8);
 	if (fChromaArrayType == 0)
 		return;
 
@@ -1378,9 +1559,9 @@ IntraEncoder<P>::_Load(const CuState& s, int x0, int y0, size_t base)
 	int ch = 32 >> fShiftH;
 	int cx = x0 >> fShiftW;
 	int cy = y0 >> fShiftH;
-	load_rect(fRecon[1].data(), s.cb, fStrideC, cx, cy, cw, ch);
-	load_rect(fRecon[2].data(), s.cr, fStrideC, cx, cy, cw, ch);
-	load_rect(fCoded[1].data(), s.codedC, fStrideC / 4, cx / 4, cy / 4, cw / 4,
+	load_rect(fRecon[1], s.cb, fStrideC, cx, cy, cw, ch);
+	load_rect(fRecon[2], s.cr, fStrideC, cx, cy, cw, ch);
+	load_rect(fCoded[1], s.codedC, fStrideC / 4, cx / 4, cy / 4, cw / 4,
 		ch / 4);
 }
 
@@ -1396,7 +1577,7 @@ IntraEncoder<P>::_CodeBlock(const Block& b, bool rdoq)
 	_PrepareRef(b);
 	BlockResult result = _BlockData(b, rdoq);
 	int stride = _Stride(b.cIdx);
-	P* recon = fRecon[b.cIdx].data();
+	P* recon = fRecon[b.cIdx];
 	for (int j = 0; j < b.n; j++)
 		std::copy_n(result.block + j * b.n, b.n, recon + (b.y + j) * stride + b.x);
 	_MarkCoded(b.cIdx, b.x, b.y, b.n);
@@ -1410,7 +1591,7 @@ template<typename P>
 void
 IntraEncoder<P>::_MarkCoded(int cIdx, int x, int y, int n)
 {
-	uint8_t* coded = fCoded[std::min(cIdx, 1)].data();
+	uint8_t* coded = fCoded[std::min(cIdx, 1)];
 	int blocksWide = _Stride(cIdx) / 4;
 	for (int j = 0; j < n / 4; j++)
 		std::fill_n(coded + (y / 4 + j) * blocksWide + x / 4, n / 4, 1);
@@ -1473,9 +1654,9 @@ IntraEncoder<P>::_PrepareRef(const Block& b)
 {
 	int n = b.n;
 	int stride = _Stride(b.cIdx);
-	const P* recon = fRecon[b.cIdx].data();
-	int rows = static_cast<int>(fRecon[b.cIdx].size() / stride);
-	const uint8_t* coded = fCoded[std::min(b.cIdx, 1)].data();
+	const P* recon = fRecon[b.cIdx];
+	int rows = b.cIdx == 0 ? fHeight : fHeight >> fShiftH;
+	const uint8_t* coded = fCoded[std::min(b.cIdx, 1)];
 	int blocksWide = stride / 4;
 	RefSamples& base = fScratch.base;
 	bool* avail = fScratch.avail;
