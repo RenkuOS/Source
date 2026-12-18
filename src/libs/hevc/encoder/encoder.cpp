@@ -83,8 +83,9 @@ struct Headers {
 	int bitDepth;
 	uint8_t level;
 	ColorDescription color;
+	bool wavefront;
 
-	Headers(const Options& o)
+	Headers(const Options& o, bool sync)
 		:
 		width(coded_size(o.width)),
 		height(coded_size(o.height)),
@@ -93,7 +94,8 @@ struct Headers {
 		chromaFormat(chroma_format_idc(o.chroma)),
 		bitDepth(std::max(o.bitDepth, 8)),
 		level(level_idc(width * height)),
-		color(o.color)
+		color(o.color),
+		wavefront(sync)
 	{
 		subsampling(o.chroma, subW, subH);
 	}
@@ -224,7 +226,7 @@ struct Headers {
 		return std::move(w.data);
 	}
 
-	static std::vector<uint8_t> PPS()
+	std::vector<uint8_t> PPS() const
 	{
 		BitWriter w;
 		w.ue(0);
@@ -243,7 +245,7 @@ struct Headers {
 		w.se(0);
 		w.se(0);
 		w.bits(0, 5);
-		w.bit(0);	// entropy_coding_sync_enabled_flag
+		w.bit(wavefront);	// entropy_coding_sync_enabled_flag
 		w.bit(1);	// pps_loop_filter_across_slices_enabled_flag
 		w.bit(1);	// deblocking_filter_control_present_flag
 		w.bit(0);
@@ -324,13 +326,13 @@ encode_planes(const Options& o, const P* const planes[3], int strideY,
 	auto encoder = std::make_unique<IntraEncoder<P>>();
 	std::vector<uint8_t> slice = encoder->Slice(padded[0].data(),
 		mono ? nullptr : padded[1].data(), mono ? nullptr : padded[2].data(),
-		cw, ch, o.chroma, o.qp, o.bitDepth);
+		cw, ch, o.chroma, o.qp, o.bitDepth, o.threads);
 
-	Headers headers(o);
+	Headers headers(o, encoder->Wavefront());
 	nals.clear();
 	nals.push_back({ kNalVPS, headers.VPS() });
 	nals.push_back({ kNalSPS, headers.SPS() });
-	nals.push_back({ kNalPPS, Headers::PPS() });
+	nals.push_back({ kNalPPS, headers.PPS() });
 	nals.push_back({ kNalIdrNLP, std::move(slice) });
 	return true;
 }
@@ -358,7 +360,7 @@ std::vector<uint8_t>
 profile_tier_level(const Options& options)
 {
 	BitWriter w;
-	Headers(options).ProfileTier(w);
+	Headers(options, false).ProfileTier(w);
 	return std::move(w.data);
 }
 
