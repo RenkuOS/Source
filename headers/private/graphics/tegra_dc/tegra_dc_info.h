@@ -55,6 +55,24 @@ enum {
 		// uint32, backlight duty cycle 1 - 256
 	TEGRA_DC_SET_DPMS_MODE,
 		// uint32, B_DPMS_*
+	TEGRA_DC_SET_CURSOR_BITMAP,
+		// tegra_dc_cursor_bitmap
+	TEGRA_DC_MOVE_CURSOR,
+		// uint16[2], x and y of the hot spot
+	TEGRA_DC_SHOW_CURSOR,
+		// uint32, 0 hides
+};
+
+
+#define TEGRA_DC_CURSOR_SIZE		64
+
+struct tegra_dc_cursor_bitmap {
+	uint16			width;
+	uint16			height;
+	uint16			hot_x;
+	uint16			hot_y;
+	uint32			bytes_per_row;
+	const void*		bits;			// B_RGBA32, in the caller's address space
 };
 
 

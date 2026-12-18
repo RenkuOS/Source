@@ -36,6 +36,13 @@ status_t tegra_dc_get_frame_buffer_config(frame_buffer_config* config);
 status_t tegra_dc_get_pixel_clock_limits(display_mode* mode, uint32* _low,
 	uint32* _high);
 
+// cursor
+status_t tegra_dc_set_cursor_bitmap(uint16 width, uint16 height, uint16 hotX,
+	uint16 hotY, color_space colorSpace, uint16 bytesPerRow,
+	const uint8* bitmapData);
+void tegra_dc_move_cursor(uint16 x, uint16 y);
+void tegra_dc_show_cursor(bool isVisible);
+
 // brightness and display power
 status_t tegra_dc_set_brightness(float brightness);
 status_t tegra_dc_get_brightness(float* brightness);

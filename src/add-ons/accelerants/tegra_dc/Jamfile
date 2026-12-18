@@ -7,6 +7,7 @@ UsePrivateHeaders shared ;
 
 Addon tegra_dc.accelerant :
 	accelerant.cpp
+	cursor.cpp
 	hooks.cpp
 	mode.cpp
 	power.cpp

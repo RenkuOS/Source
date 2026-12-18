@@ -83,6 +83,10 @@ extern void* gFDT;
 #define SCANOUT_BASE				0x1f800000
 #define SCANOUT_SIZE				0x500000
 
+// The cursor image, 64x64 B8G8R8A8, after room for a 32 bit frame buffer
+#define CURSOR_OFFSET				0x400000
+#define CURSOR_BYTES_PER_ROW		(TEGRA_DC_CURSOR_SIZE * 4)
+
 #define PANEL_WIDTH					1024
 #define PANEL_HEIGHT				600
 
@@ -184,6 +188,16 @@ struct tegra_dc_device {
 	int32				panel_power_pin;
 	bool				panel_power_high;	// level that switches it on
 	bool				panel_asleep;		// window A parked, panel off
+
+	// hardware cursor, on window C
+	bool				cursor_ready;	// window C and blending set up
+	bool				cursor_shown;
+	int32				cursor_x;		// hot spot on screen
+	int32				cursor_y;
+	uint16				cursor_width;
+	uint16				cursor_height;
+	uint16				cursor_hot_x;
+	uint16				cursor_hot_y;
 };
 
 
@@ -265,7 +279,7 @@ fill_mode(display_mode& mode, color_space space)
 	mode.space = space;
 	mode.virtual_width = PANEL_WIDTH;
 	mode.virtual_height = PANEL_HEIGHT;
-	mode.flags = B_8_BIT_DAC | B_PARALLEL_ACCESS;
+	mode.flags = B_8_BIT_DAC | B_PARALLEL_ACCESS | B_HARDWARE_CURSOR;
 	if (sDevice.shared_info->has_backlight)
 		mode.flags |= B_DPMS;
 }
@@ -593,6 +607,140 @@ set_screen_power(uint32 mode)
 }
 
 
+//	#pragma mark - cursor
+
+
+/*!	The cursor is window C, the top window: a 64x64 B8G8R8A8 image blended
+	with its alpha over window A. Linux does the same on the Tegra 2, whose
+	own hardware cursor only has two colors.
+*/
+static void
+setup_cursor_window()
+{
+	select_window(WINDOW_C_SELECT);
+	write_dc(WIN_OPTIONS, 0);
+	write_dc(WIN_COLOR_DEPTH, COLOR_DEPTH_B8G8R8A8);
+	write_dc(WIN_H_INITIAL_DDA, 0);
+	write_dc(WIN_V_INITIAL_DDA, 0);
+	write_dc(WIN_DDA_INCREMENT, DDA_INCREMENT_1_TO_1);
+	write_dc(WIN_LINE_STRIDE, CURSOR_BYTES_PER_ROW);
+	write_dc(WIN_BUF_STRIDE, 0);
+	write_dc(WIN_BUFFER_ADDR_MODE, 0);
+	write_dc(WINBUF_START_ADDR, SCANOUT_BASE + CURSOR_OFFSET);
+
+	// Window C by the alpha of its pixels, wherever it is
+	const uint32 alpha = BLEND_CONTROL_ALPHA | BLEND_WEIGHT1(255)
+		| BLEND_WEIGHT0(255);
+	write_dc(WIN_BLEND_NOKEY, BLEND_WEIGHT1(255) | BLEND_WEIGHT0(255));
+	write_dc(WIN_BLEND_1WIN, alpha);
+	write_dc(WIN_BLEND_2WIN_X, alpha);
+	write_dc(WIN_BLEND_2WIN_Y, alpha);
+	write_dc(WIN_BLEND_3WIN, alpha);
+
+	// Window A takes what window C leaves
+	select_window(WINDOW_A_SELECT);
+	write_dc(WIN_BLEND_2WIN_Y, BLEND_CONTROL_DEPENDENT);
+	write_dc(WIN_BLEND_3WIN, BLEND_CONTROL_DEPENDENT);
+
+	// High priority memory requests for window C too, as U-Boot set them for
+	// window A
+	write_dc(DC_DISP_MEM_HIGH_PRIORITY,
+		(read_dc(DC_DISP_MEM_HIGH_PRIORITY) & ~(0x7fu << 16)) | (0x20u << 16));
+	write_dc(DC_DISP_MEM_HIGH_PRIORITY_TIMER,
+		(read_dc(DC_DISP_MEM_HIGH_PRIORITY_TIMER) & ~(0x3fu << 16))
+			| (1u << 16));
+
+	write_dc(DC_CMD_STATE_CONTROL, STATE_GENERAL_UPDATE | STATE_WIN_A_UPDATE
+		| STATE_WIN_C_UPDATE);
+	read_dc(DC_CMD_STATE_CONTROL);
+	write_dc(DC_CMD_STATE_CONTROL, STATE_GENERAL_ACT_REQ | STATE_WIN_A_ACT_REQ
+		| STATE_WIN_C_ACT_REQ);
+
+	sDevice.cursor_ready = true;
+}
+
+
+/*!	Places window C over the cursor image. A window must lie inside the
+	active display, and its position cannot be negative: a cursor partly
+	off the screen is cropped, by starting to read the image further in.
+	The change takes effect at the next frame.
+*/
+static void
+update_cursor_window()
+{
+	int32 left = sDevice.cursor_x - sDevice.cursor_hot_x;
+	int32 top = sDevice.cursor_y - sDevice.cursor_hot_y;
+	int32 right = left + sDevice.cursor_width;
+	int32 bottom = top + sDevice.cursor_height;
+
+	int32 skipX = left < 0 ? -left : 0;
+	int32 skipY = top < 0 ? -top : 0;
+	if (right > PANEL_WIDTH)
+		right = PANEL_WIDTH;
+	if (bottom > PANEL_HEIGHT)
+		bottom = PANEL_HEIGHT;
+	left += skipX;
+	top += skipY;
+
+	bool visible = sDevice.cursor_shown && right > left && bottom > top;
+
+	select_window(WINDOW_C_SELECT);
+	if (!visible) {
+		write_dc(WIN_OPTIONS, 0);
+	} else {
+		uint32 width = right - left;
+		uint32 height = bottom - top;
+		write_dc(WIN_POSITION, (top << 16) | left);
+		write_dc(WIN_SIZE, (height << 16) | width);
+		write_dc(WIN_PRESCALED_SIZE, (height << 16) | (width * 4));
+		write_dc(WINBUF_ADDR_H_OFFSET, skipX * 4);
+		write_dc(WINBUF_ADDR_V_OFFSET, skipY);
+		write_dc(WIN_OPTIONS, WIN_OPTIONS_ENABLE);
+	}
+	select_window(WINDOW_A_SELECT);
+
+	write_dc(DC_CMD_STATE_CONTROL, STATE_WIN_C_UPDATE);
+	read_dc(DC_CMD_STATE_CONTROL);
+	write_dc(DC_CMD_STATE_CONTROL, STATE_WIN_C_ACT_REQ);
+}
+
+
+static status_t
+load_cursor_image(const tegra_dc_cursor_bitmap& cursor)
+{
+	if (cursor.width == 0 || cursor.height == 0
+		|| cursor.width > TEGRA_DC_CURSOR_SIZE
+		|| cursor.height > TEGRA_DC_CURSOR_SIZE
+		|| cursor.hot_x >= cursor.width || cursor.hot_y >= cursor.height
+		|| cursor.bytes_per_row < cursor.width * 4u) {
+		return B_BAD_VALUE;
+	}
+
+	// Copy the image row by row, transparent around it
+	uint8* image = sDevice.scanout + CURSOR_OFFSET;
+	uint8 row[CURSOR_BYTES_PER_ROW];
+	for (uint32 y = 0; y < TEGRA_DC_CURSOR_SIZE; y++) {
+		memset(row, 0, sizeof(row));
+		if (y < cursor.height
+			&& user_memcpy(row, (const uint8*)cursor.bits
+				+ y * cursor.bytes_per_row, cursor.width * 4) != B_OK) {
+			return B_BAD_ADDRESS;
+		}
+		memcpy(image + y * CURSOR_BYTES_PER_ROW, row, sizeof(row));
+	}
+
+	if (!sDevice.cursor_ready)
+		setup_cursor_window();
+
+	sDevice.cursor_width = cursor.width;
+	sDevice.cursor_height = cursor.height;
+	sDevice.cursor_hot_x = cursor.hot_x;
+	sDevice.cursor_hot_y = cursor.hot_y;
+	update_cursor_window();
+	return B_OK;
+}
+
+
 //	#pragma mark - interrupts
 
 
@@ -859,6 +1007,46 @@ tegra_dc_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			if (op == TEGRA_DC_SET_BRIGHTNESS)
 				return set_backlight_duty(value);
 			return set_screen_power(value);
+		}
+
+		case TEGRA_DC_SET_CURSOR_BITMAP:
+		{
+			tegra_dc_cursor_bitmap cursor;
+			if (length < sizeof(cursor)
+				|| user_memcpy(&cursor, buffer, sizeof(cursor)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			MutexLocker locker(sDevice.lock);
+			return load_cursor_image(cursor);
+		}
+
+		case TEGRA_DC_MOVE_CURSOR:
+		{
+			uint16 position[2];
+			if (length < sizeof(position)
+				|| user_memcpy(position, buffer, sizeof(position)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			MutexLocker locker(sDevice.lock);
+			sDevice.cursor_x = position[0];
+			sDevice.cursor_y = position[1];
+			if (sDevice.cursor_ready)
+				update_cursor_window();
+			return B_OK;
+		}
+
+		case TEGRA_DC_SHOW_CURSOR:
+		{
+			uint32 show;
+			if (length < sizeof(show)
+				|| user_memcpy(&show, buffer, sizeof(show)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			MutexLocker locker(sDevice.lock);
+			sDevice.cursor_shown = show != 0;
+			if (sDevice.cursor_ready)
+				update_cursor_window();
+			return B_OK;
 		}
 
 		case TEGRA_DC_SET_DISPLAY_MODE:

@@ -6,6 +6,22 @@
 
 #include "accelerant_protos.h"
 
+#include <driver_settings.h>
+
+
+/*!	"hardware_cursor false" in the tegra_dc driver settings leaves the
+	cursor to app_server.
+*/
+static bool
+hardware_cursor_enabled()
+{
+	void* settings = load_driver_settings("tegra_dc");
+	bool enabled = get_driver_boolean_parameter(settings, "hardware_cursor",
+		true, true);
+	unload_driver_settings(settings);
+	return enabled;
+}
+
 
 extern "C" void*
 get_accelerant_hook(uint32 feature, void* data)
@@ -46,6 +62,17 @@ get_accelerant_hook(uint32 feature, void* data)
 			return (void*)tegra_dc_get_frame_buffer_config;
 		case B_GET_PIXEL_CLOCK_LIMITS:
 			return (void*)tegra_dc_get_pixel_clock_limits;
+
+		// cursor
+		case B_SET_CURSOR_BITMAP:
+			return hardware_cursor_enabled()
+				? (void*)tegra_dc_set_cursor_bitmap : NULL;
+		case B_MOVE_CURSOR:
+			return hardware_cursor_enabled()
+				? (void*)tegra_dc_move_cursor : NULL;
+		case B_SHOW_CURSOR:
+			return hardware_cursor_enabled()
+				? (void*)tegra_dc_show_cursor : NULL;
 
 		// brightness and display power
 		case B_SET_BRIGHTNESS:
