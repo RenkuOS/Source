@@ -81,6 +81,12 @@
 #define TEGRA20_APB_MISC_BASE		0x70000000
 #define TEGRA_PINMUX_TRI_DTF		0x20	// tristate register, bit 12
 #define TEGRA_PINMUX_MUX_DTF		0x98	// mux register, bits 30-31
+#define TEGRA20_PWM_BASE			0x7000a000	// channel 0: backlight
+#define TEGRA20_CLK_PWM				17
+#define TEGRA_PWM_ENABLE			(1U << 31)
+#define TEGRA_PWM_DUTY_SHIFT		16
+#define TEGRA_PWM_DUTY_MASK			(0x1ffU << 16)	// 0 - 256
+#define BACKLIGHT_LEVELS			16
 
 // message types
 enum {
@@ -156,6 +162,11 @@ struct nvec_device {
 
 	area_id				registersArea;
 	volatile uint8*		registers;
+	area_id				pwmArea;
+	volatile uint32*	pwm;			// backlight, if its clock runs
+	int32				backlightLevel;	// 1 - BACKLIGHT_LEVELS
+	bool				lidClosed;		// the backlight is off meanwhile
+	uint32				lidPwm;			// the enable bit before the lid closed
 	uint32				requestGPIO;
 	bool				requestActiveLow;
 	bool				requestGPIOAcquired;
@@ -216,6 +227,10 @@ struct nvec_device {
 	mutex				powerButtonLock;
 	uint8				powerButtonPressed;
 	select_sync_pool*	powerButtonSelectPool;
+	// the lid, watched by the power_daemon as an ACPI lid: protected by
+	// powerButtonLock too
+	bool				lidChanged;		// not read since it changed
+	select_sync_pool*	lidSelectPool;
 
 	// touchpad
 	spinlock			mouseLock;
@@ -272,6 +287,7 @@ enum nvec_device_kind {
 	NVEC_MOUSE,
 	NVEC_BATTERY,
 	NVEC_POWER_BUTTON,
+	NVEC_LID,
 };
 
 
@@ -769,6 +785,106 @@ put_key(nvec_device* device, uint32 keycode, bool down)
 }
 
 
+/*!	The backlight keys (Fn + F4 and F5) change the duty cycle of the PWM
+	driving the backlight, if the firmware left it running. The display
+	driver sets it too (the brightness of the Screen preferences, and the
+	backlight off while the screen sleeps), so the keys start from what the
+	PWM holds, not from the level they last set.
+*/
+static void
+change_backlight(nvec_device* device, int32 delta)
+{
+	if (device->pwm == NULL || device->lidClosed)
+		return;
+
+	uint32 pwm = *device->pwm;
+	uint32 duty = (pwm & TEGRA_PWM_DUTY_MASK) >> TEGRA_PWM_DUTY_SHIFT;
+	if ((pwm & TEGRA_PWM_ENABLE) != 0 && duty != 0)
+		device->backlightLevel = (duty * BACKLIGHT_LEVELS + 128) / 256;
+
+	int32 level = device->backlightLevel + delta;
+	if (level < 1)
+		level = 1;
+	if (level > BACKLIGHT_LEVELS)
+		level = BACKLIGHT_LEVELS;
+	device->backlightLevel = level;
+
+	duty = level * 256 / BACKLIGHT_LEVELS;
+	*device->pwm = (*device->pwm & ~TEGRA_PWM_DUTY_MASK) | TEGRA_PWM_ENABLE
+		| (duty << TEGRA_PWM_DUTY_SHIFT);
+	TRACE_ALWAYS("backlight level %" B_PRId32 ", PWM %#" B_PRIx32 "\n", level,
+		*device->pwm);
+}
+
+
+/*!	Switches the backlight off while the lid is closed. */
+static void
+set_lid_closed(nvec_device* device, bool closed)
+{
+	if (closed == device->lidClosed)
+		return;
+	device->lidClosed = closed;
+	TRACE_ALWAYS("lid %s\n", closed ? "closed" : "open");
+
+	{
+		// tell the power_daemon
+		MutexLocker locker(device->powerButtonLock);
+		device->lidChanged = true;
+		if (device->lidSelectPool != NULL)
+			notify_select_event_pool(device->lidSelectPool, B_SELECT_READ);
+	}
+
+	if (device->pwm == NULL)
+		return;
+	// Only the enable bit: the duty belongs to the display driver, which sets
+	// it to 0 while the screen sleeps. Saving and restoring the whole
+	// register, a screen that went to sleep with the lid closed woke up with
+	// the backlight off.
+	if (closed) {
+		device->lidPwm = *device->pwm & TEGRA_PWM_ENABLE;
+		*device->pwm &= ~TEGRA_PWM_ENABLE;
+	} else
+		*device->pwm |= device->lidPwm;
+}
+
+
+static void
+setup_backlight(nvec_device* device)
+{
+	area_id area;
+	volatile uint8* car;
+	if (map_registers("tegra car", TEGRA20_CAR_BASE, &area, &car) != B_OK)
+		return;
+	uint32 bit = 1U << (TEGRA20_CLK_PWM % 32);
+	uint32 bank = TEGRA20_CLK_PWM / 32;
+	bool clocked = (*(volatile uint32*)(car + TEGRA_CAR_CLK_OUT_ENB(bank))
+		& bit) != 0;
+	bool inReset = (*(volatile uint32*)(car + TEGRA_CAR_RST_DEVICES(bank))
+		& bit) != 0;
+	delete_area(area);
+
+	// a register access to a device without clock can hang the bus
+	if (!clocked || inReset) {
+		TRACE_ALWAYS("backlight PWM not running (clock %d, reset %d)\n",
+			clocked, inReset);
+		return;
+	}
+
+	volatile uint8* pwm;
+	if (map_registers("tegra pwm", TEGRA20_PWM_BASE, &device->pwmArea, &pwm)
+			!= B_OK) {
+		return;
+	}
+	device->pwm = (volatile uint32*)pwm;
+	uint32 duty = (*device->pwm & TEGRA_PWM_DUTY_MASK) >> TEGRA_PWM_DUTY_SHIFT;
+	device->backlightLevel = (duty * BACKLIGHT_LEVELS + 128) / 256;
+	if (device->backlightLevel < 1)
+		device->backlightLevel = BACKLIGHT_LEVELS;
+	TRACE_ALWAYS("backlight PWM %#" B_PRIx32 ", level %" B_PRId32 "\n",
+		*device->pwm, device->backlightLevel);
+}
+
+
 static void
 power_button_pressed(nvec_device* device)
 {
@@ -815,8 +931,8 @@ release_locked_button(nvec_device* device, uint32 scancode)
 	volume and other functions, and the EC sends F1 to F12 for them with or
 	without Fn. The ones with a standard meaning become the consumer keys of
 	other keyboards, which the Shortcuts preferences map to setvolume by
-	default. F5 (display), F6 and F7 (backlight), F8 (Wi-Fi) and F9
-	(touchpad, the EC switches it itself) stay function keys.
+	default. F5 (display), F6 and F7 (backlight, handled above), F8 (Wi-Fi)
+	and F9 (touchpad, the EC switches it itself) stay function keys.
 */
 static uint32
 ac100_keycode(uint32 scancode)
@@ -857,6 +973,17 @@ handle_scan_code(nvec_device* device, uint8 code)
 	device->extendedKey = false;
 	bool down = (code & 0x80) == 0;
 	uint32 scancode = (code & 0x7f) | (extended ? 0x80 : 0);
+
+	// the backlight keys (Fn + the sun keys) come as F7 and F6 on the AC100
+	// (e0 39 and e0 3a on other NVEC keyboards)
+	if (scancode == 0x41 || scancode == 0x40 || scancode == 0xb9
+		|| scancode == 0xba) {
+		if (down) {
+			change_backlight(device,
+				scancode == 0x41 || scancode == 0xb9 ? 1 : -1);
+		}
+		return;
+	}
 
 	if (scancode == 0 || scancode > B_COUNT_OF(kATKeycodeMap)) {
 		TRACE_ALWAYS("unknown key %s%#x\n", extended ? "0xe0 " : "", code);
@@ -1503,6 +1630,13 @@ rx_thread(void* data)
 				handle_battery_message(device, &message);
 				break;
 
+			case NVEC_SYSTEM_EVT:
+				// the system status changed: c5 04 00 00 02 00 has the
+				// lid closed
+				if (message.size >= 6)
+					set_lid_closed(device, (message.data[4] & LID_SWITCH) != 0);
+				break;
+
 			case NVEC_SYS:
 				if (message.size >= 6 && message.data[2] == GET_SYSTEM_STATUS) {
 					device->acOnline = message_uint16(&message) != 0;
@@ -1546,9 +1680,9 @@ start_ec(nvec_device* device)
 	nvec_write(device, kFirmwareVersion, sizeof(kFirmwareVersion));
 	nvec_write(device, kUnmuteSpeakers, sizeof(kUnmuteSpeakers));
 
-	// power button events; the mask bytes are system state 23-16, 31-24,
-	// 7-0, 15-8
-	uint32 mask = PWR_BUTTON;
+	// lid switch and power button events; the mask bytes are system state
+	// 23-16, 31-24, 7-0, 15-8
+	uint32 mask = LID_SWITCH | PWR_BUTTON;
 	uint8 events[] = { NVEC_SYS, CNF_EVENT_REPORTING, 1,
 		(uint8)(mask >> 16), (uint8)(mask >> 24), (uint8)mask,
 		(uint8)(mask >> 8) };
@@ -1848,6 +1982,8 @@ nvec_open(void* cookie, const char* path, int openMode, void** _cookie)
 		handle->kind = NVEC_MOUSE;
 	else if (strstr(path, "button") != NULL)
 		handle->kind = NVEC_POWER_BUTTON;
+	else if (strstr(path, "lid") != NULL)
+		handle->kind = NVEC_LID;
 	else
 		handle->kind = NVEC_BATTERY;
 	*_cookie = handle;
@@ -1874,16 +2010,24 @@ static status_t
 nvec_read(void* cookie, off_t position, void* buffer, size_t* _length)
 {
 	nvec_handle* handle = (nvec_handle*)cookie;
-	if (handle->kind != NVEC_POWER_BUTTON || *_length < 1) {
+	if ((handle->kind != NVEC_POWER_BUTTON && handle->kind != NVEC_LID)
+		|| *_length < 1) {
 		*_length = 0;
 		return B_NOT_ALLOWED;
 	}
 
-	// 1 if the button was pressed since the last read
+	// the button: 1 if it was pressed since the last read; the lid: 1 when
+	// it is open, 0 when it is closed, as the ACPI lid
 	nvec_device* device = handle->device;
 	MutexLocker locker(device->powerButtonLock);
-	uint8 pressed = device->powerButtonPressed;
-	device->powerButtonPressed = 0;
+	uint8 pressed;
+	if (handle->kind == NVEC_LID) {
+		pressed = device->lidClosed ? 0 : 1;
+		device->lidChanged = false;
+	} else {
+		pressed = device->powerButtonPressed;
+		device->powerButtonPressed = 0;
+	}
 	locker.Unlock();
 
 	if (!IS_USER_ADDRESS(buffer)
@@ -1899,14 +2043,19 @@ static status_t
 nvec_select(void* cookie, uint8 event, selectsync* sync)
 {
 	nvec_handle* handle = (nvec_handle*)cookie;
-	if (handle->kind != NVEC_POWER_BUTTON || event != B_SELECT_READ)
+	if ((handle->kind != NVEC_POWER_BUTTON && handle->kind != NVEC_LID)
+		|| event != B_SELECT_READ) {
 		return B_BAD_VALUE;
+	}
 
 	nvec_device* device = handle->device;
+	bool lid = handle->kind == NVEC_LID;
 	MutexLocker locker(device->powerButtonLock);
-	status_t status = add_select_sync_pool_entry(
-		&device->powerButtonSelectPool, sync, event);
-	if (status == B_OK && device->powerButtonPressed != 0)
+	status_t status = add_select_sync_pool_entry(lid
+		? &device->lidSelectPool : &device->powerButtonSelectPool, sync,
+		event);
+	if (status == B_OK
+		&& (lid ? device->lidChanged : device->powerButtonPressed != 0))
 		notify_select_event(sync, event);
 	return status;
 }
@@ -1916,13 +2065,16 @@ static status_t
 nvec_deselect(void* cookie, uint8 event, selectsync* sync)
 {
 	nvec_handle* handle = (nvec_handle*)cookie;
-	if (handle->kind != NVEC_POWER_BUTTON || event != B_SELECT_READ)
+	if ((handle->kind != NVEC_POWER_BUTTON && handle->kind != NVEC_LID)
+		|| event != B_SELECT_READ) {
 		return B_BAD_VALUE;
+	}
 
 	nvec_device* device = handle->device;
 	MutexLocker locker(device->powerButtonLock);
-	return remove_select_sync_pool_entry(&device->powerButtonSelectPool,
-		sync, event);
+	return remove_select_sync_pool_entry(handle->kind == NVEC_LID
+		? &device->lidSelectPool : &device->powerButtonSelectPool, sync,
+		event);
 }
 
 
@@ -2271,10 +2423,12 @@ nvec_init_driver(device_node* node, void** _cookie)
 	device->mouseLock = B_SPINLOCK_INITIALIZER;
 	device->batteryLock = B_SPINLOCK_INITIALIZER;
 	mutex_init(&device->powerButtonLock, "nvec power button");
+	device->lidChanged = true;
+		// the power_daemon reads the state of the lid when it starts
 	mutex_init(&device->requestLock, "nvec request");
 	device->requestSem = -1;
 	device->requestClass = -1;
-	device->registersArea = -1;
+	device->registersArea = device->pwmArea = -1;
 	device->rxSem = device->txSem = device->transferSem = device->keySem
 		= device->mouseSem = -1;
 	device->repeatDelay = 300000;
@@ -2332,6 +2486,7 @@ nvec_init_driver(device_node* node, void** _cookie)
 	status = setup_hardware(device);
 	if (status != B_OK)
 		goto err;
+	setup_backlight(device);
 
 	status = install_io_interrupt_handler(device->irq, nvec_interrupt, device,
 		0);
@@ -2370,6 +2525,7 @@ err:
 	delete_sem(device->keySem);
 	delete_sem(device->mouseSem);
 	delete_area(device->registersArea);
+	delete_area(device->pwmArea);
 	release_request_gpio(device);
 	delete device;
 	return status;
@@ -2399,6 +2555,7 @@ nvec_uninit_driver(void* cookie)
 	wait_for_thread(device->txThread, &result);
 	wait_for_thread(device->pollThread, &result);
 	delete_area(device->registersArea);
+	delete_area(device->pwmArea);
 	release_request_gpio(device);
 	delete device;
 }
@@ -2426,6 +2583,10 @@ nvec_register_child_devices(void* cookie)
 	if (status == B_OK) {
 		status = gDeviceManager->publish_device(device->node,
 			"power/button/power_nvec", NVEC_DEVICE_MODULE_NAME);
+	}
+	if (status == B_OK) {
+		status = gDeviceManager->publish_device(device->node,
+			"power/nvec_lid/0", NVEC_DEVICE_MODULE_NAME);
 	}
 	return status;
 }
