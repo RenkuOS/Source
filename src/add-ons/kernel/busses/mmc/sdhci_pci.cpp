@@ -185,7 +185,8 @@ register_child_devices_pci(void* cookie)
 			{ B_DMA_ALIGNMENT, B_UINT32_TYPE, { .ui32 = 511 }},
 			{ B_DMA_HIGH_ADDRESS, B_UINT64_TYPE, { .ui64 = 0x100000000LL }},
 			{ B_DMA_BOUNDARY, B_UINT32_TYPE, { .ui32 = (1 << 19) - 1 }},
-			{ B_DMA_MAX_SEGMENT_COUNT, B_UINT32_TYPE, { .ui32 = 1 }},
+			// ADMA2 takes them all in one command (see SdhciBus::DoIO())
+			{ B_DMA_MAX_SEGMENT_COUNT, B_UINT32_TYPE, { .ui32 = 128 }},
 			{ B_DMA_MAX_SEGMENT_BLOCKS, B_UINT32_TYPE, { .ui32 = (1 << 10) - 1 }},
 
 			// private data to identify device

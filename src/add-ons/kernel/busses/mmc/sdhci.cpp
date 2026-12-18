@@ -883,8 +883,15 @@ SdhciBus::_AbortTransfer(const char* reason)
 status_t
 SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 	uint32 blockSize, bool isWrite, int dataMode, int stopMode,
-	phys_addr_t physical, uint8* buffer, bigtime_t timeout)
+	phys_addr_t physical, uint8* buffer, bigtime_t timeout,
+	const generic_io_vec* vecs, uint32 vecCount)
 {
+	// With ADMA2, the data may also be given as a list of physical ranges
+	// (\a vecs) instead of \a physical: one descriptor table covers them all,
+	// and the whole list is a single command.
+	if (vecs != NULL && dataMode != kDataModeAdma2)
+		return B_BAD_VALUE;
+
 	const bool multi = command == SD_READ_MULTIPLE_BLOCKS
 		|| command == SD_WRITE_MULTIPLE_BLOCKS
 		|| (command == SDIO_IO_RW_EXTENDED && blockCount > 1);
@@ -930,19 +937,30 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 		{
 			const uint32 maxDescriptors = B_PAGE_SIZE / sizeof(adma2_descriptor);
 			uint32 count = 0;
-			phys_addr_t address = physical;
-			size_t remaining = length;
-			while (remaining > 0) {
-				if (count >= maxDescriptors)
+			size_t total = 0;
+			const uint32 rangeCount = vecs != NULL ? vecCount : 1;
+			for (uint32 i = 0; i < rangeCount; i++) {
+				phys_addr_t address = vecs != NULL ? vecs[i].base : physical;
+				size_t remaining = vecs != NULL ? vecs[i].length : length;
+				if ((address & 3) != 0 || (remaining & 3) != 0
+					|| (uint64)address + remaining > 0x100000000ULL) {
 					return B_BAD_VALUE;
-				size_t chunk = std::min(remaining, kAdma2MaxTransferLength);
-				adma2_descriptor& descriptor = fDmaDescriptors[count++];
-				descriptor.attributes = kAdma2Valid | kAdma2ActTran;
-				descriptor.length = chunk;
-				descriptor.address = (uint32)address;
-				address += chunk;
-				remaining -= chunk;
+				}
+				total += remaining;
+				while (remaining > 0) {
+					if (count >= maxDescriptors)
+						return B_BAD_VALUE;
+					size_t chunk = std::min(remaining, kAdma2MaxTransferLength);
+					adma2_descriptor& descriptor = fDmaDescriptors[count++];
+					descriptor.attributes = kAdma2Valid | kAdma2ActTran;
+					descriptor.length = chunk;
+					descriptor.address = (uint32)address;
+					address += chunk;
+					remaining -= chunk;
+				}
 			}
+			if (count == 0 || total != length)
+				return B_BAD_VALUE;
 			// The last descriptor ends the table
 			fDmaDescriptors[count - 1].attributes |= kAdma2End | kAdma2Interrupt;
 
@@ -1183,7 +1201,8 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 status_t
 SdhciBus::_TransferBlocks(bool isWrite, uint32 argument, uint32 argumentStep,
 	uint32 blockCount, int dataMode, int stopMode, phys_addr_t physical,
-	uint8* buffer, bigtime_t timeout)
+	uint8* buffer, bigtime_t timeout, const generic_io_vec* vecs,
+	uint32 vecCount)
 {
 	if (stopMode == kStopModeSingle) {
 		uint8 command = isWrite ? SD_WRITE_SINGLE_BLOCK : SD_READ_SINGLE_BLOCK;
@@ -1216,7 +1235,7 @@ SdhciBus::_TransferBlocks(bool isWrite, uint32 argument, uint32 argumentStep,
 
 	uint8 command = isWrite ? SD_WRITE_MULTIPLE_BLOCKS : SD_READ_MULTIPLE_BLOCKS;
 	return _TransferChunk(command, argument, blockCount, kBlockSize, isWrite,
-		dataMode, stopMode, physical, buffer, timeout);
+		dataMode, stopMode, physical, buffer, timeout, vecs, vecCount);
 }
 
 
@@ -1700,6 +1719,39 @@ SdhciBus::DoIO(uint8_t command, IOOperation* operation, bool offsetAsSectors)
 
 	const generic_io_vec* vecs = operation->Vecs();
 	generic_size_t vecOffset = 0;
+
+	// ADMA2 gathers the physical ranges of the whole operation in one
+	// descriptor table: one command instead of one per range (often a single
+	// page), whose overhead dominated the transfer time.
+	if (fDataMode == kDataModeAdma2 && fStopMode != kStopModeSingle) {
+		uint32 vecCount = operation->VecCount();
+		generic_size_t total = 0;
+		for (uint32 i = 0; i < vecCount; i++)
+			total += vecs[i].length;
+		if (vecCount > 1 && total == length && length / kBlockSize <= 0xffff) {
+			uint32 argument = offset / (offsetAsSectors ? kBlockSize : 1);
+			status_t status = _TransferBlocks(isWrite, argument,
+				offsetAsSectors ? 1 : kBlockSize, length / kBlockSize,
+				fDataMode, fStopMode, 0, NULL, kTransferTimeout, vecs,
+				vecCount);
+			static int32 sGatherLogCount = 0;
+			if (atomic_add(&sGatherLogCount, 1) < 3) {
+				TRACE_ALWAYS("%s of %" B_PRIuGENADDR " bytes in %" B_PRIu32
+					" ranges as one ADMA2 transfer: %s\n",
+					isWrite ? "write" : "read", length, vecCount,
+					strerror(status));
+			}
+			if (status == B_OK)
+				return B_OK;
+			if (status != B_BAD_VALUE) {
+				ERROR("%s of %" B_PRIuGENADDR " bytes in %" B_PRIu32 " ranges at %"
+					B_PRIdOFF " failed: %s\n", isWrite ? "write" : "read",
+					length, vecCount, offset, strerror(status));
+				return status;
+			}
+			// the ranges did not fit the descriptor table: one by one
+		}
+	}
 
 	while (length > 0) {
 		size_t toCopy = std::min((generic_size_t)length,
