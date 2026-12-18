@@ -337,9 +337,11 @@ SYSTEM_ADD_ONS_DRIVERS_NET += [ FFilterByBuildFeatures
 		realtekwifi8187
 		zydwifi1211
 	}@ # x86,x86_64,riscv64,arm64
-	# athp needs 64-bit pointers, and has only been tested on x86_64.
+	# athp needs 64-bit pointers, and broadcom43xxac uses C11; both have only been
+	# tested on x86_64.
 	x86_64 @{
 		atheros10kwifi
+		broadcom43xxac
 	}@ # x86_64
 ] ;
 
