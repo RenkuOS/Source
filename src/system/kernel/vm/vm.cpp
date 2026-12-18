@@ -2802,13 +2802,15 @@ vm_area_get_locked_cache(VMArea* area)
 /*!	Tells \a count about the memory every RAM cache that areas map
 	directly has committed: once with the team of its oldest area (its
 	owner, which may be the kernel) and \a cloner -1, then once for every
-	other team with an area of it. Only takes locks that are never held
+	other team with an area of it. With \a ramOnly, only caches that can't
+	be swapped out are counted. Only takes locks that are never held
 	while waiting for memory, so it can be used when memory runs out.
 	\a count must not block.
 */
 void
-vm_count_committed_memory(void (*count)(team_id owner, team_id cloner,
-	off_t committed, void* data), void* data)
+vm_count_committed_memory(bool ramOnly,
+	void (*count)(team_id owner, team_id cloner, off_t committed, void* data),
+	void* data)
 {
 	VMAreas::ReadLock();
 	rw_lock_read_lock(&gAreaCacheLock);
@@ -2822,6 +2824,10 @@ vm_count_committed_memory(void (*count)(team_id owner, team_id cloner,
 			|| cache->areas.Last() != area) {
 			continue;
 		}
+#if ENABLE_SWAP_SUPPORT
+		if (ramOnly && dynamic_cast<VMAnonymousCache*>(cache) != NULL)
+			continue;
+#endif
 
 		const team_id owner = area->address_space->ID();
 		const off_t committed = cache->Commitment();
@@ -4788,6 +4794,22 @@ vm_available_memory(void)
 {
 	InterruptsWriteSpinLocker locker(sAvailableMemoryLock);
 	return vm_available_memory_locked();
+}
+
+
+/*!	Whether vm_available_memory() is low for want of RAM rather than of
+	memory and swap: memory that can be swapped out is reserved from the
+	latter only, so a team that holds it gives back none of the former.
+*/
+bool
+vm_available_memory_is_ram(void)
+{
+#if ENABLE_SWAP_SUPPORT
+	InterruptsWriteSpinLocker locker(sAvailableMemoryLock);
+	return sAvailableMemory < sAvailableMemoryAndSwap;
+#else
+	return false;
+#endif
 }
 
 

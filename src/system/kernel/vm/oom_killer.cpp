@@ -148,13 +148,13 @@ is_protected(team_id id)
 	frees it once the others are gone too.
 */
 static void
-count_team_memory()
+count_team_memory(bool ramOnly)
 {
 	for (int32 i = 0; i < kMaxTeams; i++)
 		sTeamMemory[i].team = -1;
 	sProxyCount = 0;
 
-	vm_count_committed_memory(&count_cache, NULL);
+	vm_count_committed_memory(ramOnly, &count_cache, NULL);
 
 	// Teams are looked up only now, with the VM locks released.
 	for (int32 i = 0; i < sProxyCount; i++) {
@@ -275,9 +275,15 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 		return;
 	}
 
+	// When only the memory figure is low, and low for want of RAM, killing a
+	// team gives back only what it holds that can't be swapped out: count
+	// just that, so that a team holding none of it isn't killed for nothing.
+	const bool ramOnly = available < kKillLimit && pageStall < kPageStallLimit
+		&& !wiredFull && vm_available_memory_is_ram();
+
 	// shortcut: counts only the cache each area maps, so memory shared with
 	// a fork() parent counts for nobody; good enough to find a hog.
-	count_team_memory();
+	count_team_memory(ramOnly);
 
 	team_id victimID = -1;
 	off_t victimMemory = 0;

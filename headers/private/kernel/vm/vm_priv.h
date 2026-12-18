@@ -51,7 +51,8 @@ status_t vm_try_reserve_memory_or_swap(uint64 bytes, int priority, bigtime_t tim
 extern rw_lock gAreaCacheLock;
 	// protects area->cache and changes to a cache's area list
 
-void vm_count_committed_memory(void (*count)(team_id owner, team_id cloner,
+void vm_count_committed_memory(bool ramOnly,
+	void (*count)(team_id owner, team_id cloner,
 	off_t committed, void* data), void* data);
 
 void vm_debug_init();
