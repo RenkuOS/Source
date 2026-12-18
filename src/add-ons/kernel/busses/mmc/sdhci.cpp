@@ -1085,7 +1085,9 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 		// and cannot be lost. SDMA stops at each buffer boundary, writing the
 		// address register again lets it continue.
 		static int32 sFallbackLogCount = 0;
-		bigtime_t deadline = system_time() + timeout;
+		bigtime_t start = system_time();
+		bigtime_t deadline = start + timeout;
+		bool sawDataLineBusy = false;
 		while (true) {
 			uint32 live = fRegisters->interrupt_status;
 			uint32 recorded = fCommandResult;
@@ -1102,10 +1104,17 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 				fRegisters->system_address = fRegisters->system_address;
 				continue;
 			}
-			if (!fRegisters->present_state.DataInhibit()) {
+			if (fRegisters->present_state.DataInhibit())
+				sawDataLineBusy = true;
+			else if (sawDataLineBusy || system_time() - start > 250000) {
 				// The controller sets the status bit and releases the data
 				// line together, so the bit may simply have arrived between
 				// the two register reads above. Check once more.
+				// Only once the data line was seen busy, though: for a read,
+				// it only becomes busy when the device starts sending, and
+				// a read taken as done before that left the data of the
+				// previous transfer in the buffer (seen on the Toshiba AC100
+				// eMMC: the backup GPT read returned the primary header).
 				uint32 again = fRegisters->interrupt_status | fCommandResult;
 				if ((again & kDataErrorBits) != 0) {
 					status = B_IO_ERROR;
@@ -1114,9 +1123,10 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 				if ((again & SDHCI_INT_TRANS_CMP) != 0)
 					break;
 				if (atomic_add(&sFallbackLogCount, 1) < 5) {
-					TRACE("transfer end detected from the data line state, "
-						"transfer complete status not seen (command %u)\n",
-						command);
+					TRACE_ALWAYS("transfer end detected from the data line "
+						"state, transfer complete status not seen (command "
+						"%u, %s)\n", command,
+						sawDataLineBusy ? "line was busy" : "after 250ms");
 				}
 				break;
 			}
