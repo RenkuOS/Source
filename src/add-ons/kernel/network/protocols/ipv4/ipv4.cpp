@@ -1939,37 +1939,44 @@ ipv4_send_data(net_protocol* _protocol, net_buffer* buffer)
 			offsetof(ipv4_header, destination)>(buffer));
 	}
 
-	// handle IP_MULTICAST_IF
-	struct sockaddr_in multicastAddress;
-	if (protocol != NULL) {
-		fill_sockaddr_in(&multicastAddress,
-			protocol->multicast_address.sin_addr.s_addr);
-	}
-	if (IN_MULTICAST(ntohl(
-			((sockaddr_in*)buffer->destination)->sin_addr.s_addr))
-		&& protocol != NULL
-		&& multicastAddress.sin_addr.s_addr != htonl(INADDR_ANY)) {
-		net_interface_address* address = sDatalinkModule->get_interface_address(
-			(sockaddr*)&multicastAddress);
-		if (address == NULL || (address->interface->flags & IFF_UP) == 0) {
-			sDatalinkModule->put_interface_address(address);
-			return EADDRNOTAVAIL;
-		}
-
-		sDatalinkModule->put_interface_address(buffer->interface_address);
-		buffer->interface_address = address;
-			// the buffer takes over ownership of the address
-
-		net_route* route = sDatalinkModule->get_route(sDomain, address->local);
-		if (route == NULL)
-			return ENETUNREACH;
-
-		status_t status = sDatalinkModule->send_routed_data(route, buffer);
-		sDatalinkModule->put_route(sDomain, route);
-		return status;
-	}
-
+	// the datalink module sends multicast datagrams out of the interface
+	// IP_MULTICAST_IF chose, see ipv4_get_multicast_interface_address()
 	return sDatalinkModule->send_data(protocol, sDomain, buffer);
+}
+
+
+status_t
+ipv4_get_multicast_interface_address(net_protocol* _protocol,
+	const struct sockaddr* destination, net_interface_address** _address)
+{
+	ipv4_protocol* protocol = (ipv4_protocol*)_protocol;
+	*_address = NULL;
+
+	if (destination == NULL || destination->sa_family != AF_INET
+		|| !IN_MULTICAST(ntohl(
+			((const sockaddr_in*)destination)->sin_addr.s_addr))) {
+		return B_OK;
+	}
+
+	// setsockopt() only ever changes the address in multicast_address, so
+	// it can be read without a lock. No lock may be held here anyway: the
+	// lookup below can release the last reference to an interface, which
+	// takes its device's receive lock.
+	struct sockaddr_in multicastAddress;
+	fill_sockaddr_in(&multicastAddress,
+		protocol->multicast_address.sin_addr.s_addr);
+	if (multicastAddress.sin_addr.s_addr == htonl(INADDR_ANY))
+		return B_OK;
+
+	net_interface_address* address = sDatalinkModule->get_interface_address(
+		(sockaddr*)&multicastAddress);
+	if (address == NULL || (address->interface->flags & IFF_UP) == 0) {
+		sDatalinkModule->put_interface_address(address);
+		return EADDRNOTAVAIL;
+	}
+
+	*_address = address;
+	return B_OK;
 }
 
 
@@ -2447,7 +2454,8 @@ net_protocol_module_info gIPv4Module = {
 	NULL,		// process_ancillary_data()
 	ipv4_process_ancillary_data_no_container,
 	NULL,		// send_data_no_buffer()
-	NULL		// read_data_no_buffer()
+	NULL,		// read_data_no_buffer()
+	ipv4_get_multicast_interface_address
 };
 
 module_dependency module_dependencies[] = {
