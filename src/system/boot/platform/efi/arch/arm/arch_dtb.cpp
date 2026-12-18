@@ -105,8 +105,13 @@ arch_handle_fdt(const void* fdt, int node)
 				return;
 			info->id = fdt32_to_cpu(*(uint32*)fdt_getprop(fdt, node,
 				"reg", NULL));
+			const char* enableMethod = (const char*)fdt_getprop(fdt, node,
+				"enable-method", NULL);
+			info->psci = enableMethod != NULL
+				&& strcmp(enableMethod, "psci") == 0;
 			dprintf("cpu\n");
-			dprintf("  id: %" B_PRIu32 "\n", info->id);
+			dprintf("  id: %" B_PRIu32 "%s\n", info->id,
+				info->psci ? ", PSCI" : "");
 
 		}
 	}
@@ -117,6 +122,15 @@ arch_handle_fdt(const void* fdt, int node)
 
 	if (compatible == NULL)
 		return;
+
+	if (dtb_has_fdt_string(compatible, compatibleLen, "arm,psci")
+		|| dtb_has_fdt_string(compatible, compatibleLen, "arm,psci-0.2")
+		|| dtb_has_fdt_string(compatible, compatibleLen, "arm,psci-1.0")) {
+		const char* method = (const char*)fdt_getprop(fdt, node, "method",
+			NULL);
+		if (method != NULL)
+			arch_smp_set_psci_method(method);
+	}
 
 	intc_info &interrupt_controller = gKernelArgs.arch_args.interrupt_controller;
 	if (interrupt_controller.kind[0] == 0) {
@@ -147,6 +161,13 @@ arch_handle_fdt(const void* fdt, int node)
 	if (sTegraCARRegs.start == 0
 		&& dtb_has_fdt_string(compatible, compatibleLen, "nvidia,tegra20-car")) {
 		dtb_get_reg(fdt, node, 0, sTegraCARRegs);
+	}
+	// the second CPU of a Tegra 2 is started through it and the clock and
+	// reset controller
+	if (dtb_has_fdt_string(compatible, compatibleLen, "nvidia,tegra20-flowctrl")) {
+		addr_range flow;
+		dtb_get_reg(fdt, node, 0, flow);
+		arch_smp_set_tegra20((addr_t)flow.start);
 	}
 	if (sTegraGPIORegs.start == 0
 		&& dtb_has_fdt_string(compatible, compatibleLen, "nvidia,tegra20-gpio")) {
