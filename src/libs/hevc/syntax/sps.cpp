@@ -400,8 +400,10 @@ static void skip_hrd_parameters(BitstreamReader& bs, bool common_inf_present,
     }
 }
 
-// §E.2.1 — vui_parameters(): read and discarded, nothing in it affects decoding
-static void skip_vui_parameters(BitstreamReader& bs, uint32_t max_sub_layers_minus1) {
+// §E.2.1 — vui_parameters(): read and discarded, nothing in it affects decoding,
+// apart from the video signal type, kept for the caller's colour conversion
+static void skip_vui_parameters(BitstreamReader& bs, uint32_t max_sub_layers_minus1,
+                                SPS& sps) {
     // aspect_ratio_info_present_flag
     bool aspect_ratio_info_present = bs.read_flag();
     if (aspect_ratio_info_present) {
@@ -420,12 +422,12 @@ static void skip_vui_parameters(BitstreamReader& bs, uint32_t max_sub_layers_min
     bool video_signal_type_present = bs.read_flag();
     if (video_signal_type_present) {
         bs.read_bits(3);  // video_format
-        bs.read_flag();   // video_full_range_flag
-        bool colour_description_present = bs.read_flag();
-        if (colour_description_present) {
+        sps.video_full_range_flag = bs.read_flag();
+        sps.colour_description_present_flag = bs.read_flag();
+        if (sps.colour_description_present_flag) {
             bs.read_bits(8);   // colour_primaries
             bs.read_bits(8);   // transfer_characteristics
-            bs.read_bits(8);   // matrix_coeffs
+            sps.matrix_coeffs = static_cast<uint8_t>(bs.read_bits(8));
         }
     }
     // chroma_loc_info_present_flag
@@ -675,7 +677,7 @@ bool SPS::parse(BitstreamReader& bs) {
 
     vui_parameters_present_flag = bs.read_flag();
     if (vui_parameters_present_flag) {
-        skip_vui_parameters(bs, sps_max_sub_layers_minus1);
+        skip_vui_parameters(bs, sps_max_sub_layers_minus1, *this);
     }
 
     bool sps_extension_present_flag = bs.read_flag();

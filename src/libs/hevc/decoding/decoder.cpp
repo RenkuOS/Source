@@ -119,6 +119,10 @@ DecodeStatus Decoder::decode_picture(const std::vector<NalUnit>& nals,
     }
     pic->cvs_id = cvs_id_;
 
+    pic->video_full_range = sps->video_full_range_flag;
+    pic->matrix_coeffs = sps->colour_description_present_flag
+        ? sps->matrix_coeffs : 2;
+
     // Set conformance window
     if (sps->conformance_window_flag) {
         pic->conf_win_left = sps->conf_win_left_offset * sps->SubWidthC;

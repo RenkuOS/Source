@@ -128,6 +128,11 @@ struct SPS {
 
     bool vui_parameters_present_flag = false;
 
+    // VUI video signal type (§E.3.1), for the colour conversion of the output
+    bool video_full_range_flag = false;
+    bool colour_description_present_flag = false;
+    uint8_t matrix_coeffs = 2;  // unspecified
+
     // SPS range extension flags (§7.3.2.2.2) — inferred 0 for Main profile
     bool cabac_bypass_alignment_enabled_flag = false;
 

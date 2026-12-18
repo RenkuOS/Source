@@ -30,6 +30,11 @@ struct Picture {
     int bit_depth_chroma = 8;
     ChromaFormat chroma_format = ChromaFormat::YUV420;
 
+    // VUI video signal type of the SPS (§E.3.1): full range, and the matrix
+    // coefficients of ITU-T H.273 (2 = unspecified)
+    bool video_full_range = false;
+    int matrix_coeffs = 2;
+
     // Conformance window (in luma samples, spec §7.4.3.2.1)
     int conf_win_left = 0;
     int conf_win_right = 0;

@@ -33,6 +33,8 @@ struct SuppressedPicture {
 class Decoder {
 public:
     Decoder() = default;
+    // threads: worker threads for wavefront rows; 0 means one per core
+    explicit Decoder(int threads) : thread_pool_(threads) {}
 
     // Decode a complete bitstream (batch mode)
     DecodeStatus decode(const uint8_t* data, size_t size);
