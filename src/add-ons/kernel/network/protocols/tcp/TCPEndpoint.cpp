@@ -2369,9 +2369,49 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 }
 
 
+/*!	Maps an ICMP or ICMPv6 destination unreachable error to the error a
+	connection attempt that it ends reports, or returns B_OK for any other
+	error. The mapping follows the one UDP uses.
+*/
+static status_t
+unreachable_error_to_errno(net_error error)
+{
+	switch (error) {
+		case B_NET_ERROR_UNREACH_NET:
+		case B_NET_ERROR_UNREACH_NET_UNKNOWN:
+		case B_NET_ERROR_UNREACH_NET_TOS:
+			return ENETUNREACH;
+
+		case B_NET_ERROR_UNREACH_HOST:
+		case B_NET_ERROR_UNREACH_SOURCE_FAIL:
+		case B_NET_ERROR_UNREACH_HOST_UNKNOWN:
+		case B_NET_ERROR_UNREACH_ISOLATED:
+		case B_NET_ERROR_UNREACH_HOST_TOS:
+		case B_NET_ERROR_UNREACH_HOST_PRECEDENCE:
+		case B_NET_ERROR_UNREACH_PRECEDENCE_CUTOFF:
+		case B_NET_ERROR_UNREACH_BEYONDSCOPE:
+			return EHOSTUNREACH;
+
+		case B_NET_ERROR_UNREACH_PROTOCOL:
+		case B_NET_ERROR_UNREACH_PORT:
+		case B_NET_ERROR_UNREACH_NET_PROHIBITED:
+		case B_NET_ERROR_UNREACH_HOST_PROHIBITED:
+		case B_NET_ERROR_UNREACH_FILTER_PROHIBITED:
+			return ECONNREFUSED;
+
+		default:
+			return B_OK;
+	}
+}
+
+
+/*!	Handles an ICMP or ICMPv6 error about one of our segments. \a sequence
+	is the sequence number of that segment, as quoted in the error message.
+	Returns B_OK if the error has been dealt with.
+*/
 status_t
 TCPEndpoint::ErrorReceived(net_error error, net_error_data* errorData,
-	net_buffer* data)
+	tcp_sequence sequence)
 {
 	MutexLocker locker(fLock);
 
@@ -2384,7 +2424,38 @@ TCPEndpoint::ErrorReceived(net_error error, net_error_data* errorData,
 		return B_OK;
 	}
 
-	return B_ERROR;
+	// A destination unreachable error ends a connection that is still being
+	// established, so that connect() fails at once instead of waiting for
+	// its timeout. This includes the soft errors (network or host
+	// unreachable) that RFC 1122 4.2.3.9 says not to abort on, as Linux and
+	// RFC 5461 4.1 do: for a connection attempt, they mean the peer cannot
+	// be reached that way. Synchronized connections are left alone: they
+	// do not give up on retransmissions, and RFC 5927 recommends against
+	// letting ICMP errors reset them.
+	status_t status = unreachable_error_to_errno(error);
+	if (status == B_OK
+		|| (fState != SYNCHRONIZE_SENT && fState != SYNCHRONIZE_RECEIVED))
+		return B_ERROR;
+
+	// RFC 5927 4.1: the error must be about a segment that is still
+	// unacknowledged, here our SYN or SYN-ACK, or it may be forged.
+	if (sequence < fSendUnacknowledged || sequence >= fSendMax)
+		return B_ERROR;
+
+	TRACE("ErrorReceived(): connection attempt failed: %s", strerror(status));
+	_HandleReset(status);
+
+	if ((fFlags & (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE))
+			== (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE)) {
+		// as in SegmentReceived(): release the reference Free() acquired,
+		// our caller still holds one
+		fFlags &= ~FLAG_CLOSED;
+
+		locker.Unlock();
+		gSocketModule->release_socket(socket);
+	}
+
+	return B_OK;
 }
 
 

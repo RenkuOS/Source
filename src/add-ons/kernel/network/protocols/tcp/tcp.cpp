@@ -790,14 +790,13 @@ tcp_error_received(net_error error, net_error_data* errorData, net_buffer* data)
 	net_domain* domain = data->interface_address->domain;
 	net_address_module_info* addressModule = domain->address_module;
 
-	NetBufferHeaderReader<tcp_header> bufferHeader(data);
-	if (bufferHeader.Status() < B_OK)
-		return bufferHeader.Status();
-
-	tcp_header& header = bufferHeader.Data();
-
-	uint16 headerLength = header.HeaderLength();
-	if (headerLength < sizeof(tcp_header))
+	// An ICMP error need only quote the first 8 bytes of our segment (RFC 792),
+	// which hold the ports and the sequence number: that is all we use.
+	tcp_header header;
+	if (data->size < offsetof(tcp_header, acknowledge))
+		return B_BAD_DATA;
+	if (gBufferModule->read(data, 0, &header,
+			min_c(data->size, sizeof(tcp_header))) != B_OK)
 		return B_BAD_DATA;
 
 	EndpointManager* endpointManager = endpoint_manager_for(domain);
@@ -816,9 +815,14 @@ tcp_error_received(net_error error, net_error_data* errorData, net_buffer* data)
 		return B_ERROR;
 	}
 
-	status_t status = endpoint->ErrorReceived(error, errorData, data);
+	status_t status = endpoint->ErrorReceived(error, errorData,
+		ntohl(header.sequence));
 
 	gSocketModule->release_socket(endpoint->socket);
+
+	// the buffer is ours once we accept it
+	if (status == B_OK)
+		gBufferModule->free(data);
 	return status;
 }
 
