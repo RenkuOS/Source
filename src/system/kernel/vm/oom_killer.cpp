@@ -344,6 +344,14 @@ oom_killer_reclaim_deadline(team_id team)
 	Thread* thread = thread_get_current_thread();
 	if (thread != NULL && thread->foreign_address_space_locks > 0)
 		return 0;
+	// A server may hold memory for the victim itself, as app_server does its
+	// bitmaps, and waits with its own address space locked: none of its
+	// threads can fault in a page, nor free that memory, until the wait ends.
+	// app_server froze, and the next team was killed.
+	if (thread != NULL && thread->team != NULL && thread->team->id == team
+		&& is_protected(thread->team)) {
+		return 0;
+	}
 	return until;
 }
 
