@@ -1504,7 +1504,7 @@ FUSEVolume::ReadStat(void* _node, struct stat* st)
 	if (nodeLocker.Status() != B_OK)
 		RETURN_ERROR(nodeLocker.Status());
 
-	*st = {};
+	memset(st, 0, sizeof(struct stat));
 	st->st_dev = GetID();
 	st->st_ino = node->id;
 	st->st_blksize = 2048;
