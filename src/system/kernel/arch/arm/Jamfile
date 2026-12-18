@@ -42,6 +42,7 @@ KernelMergeObject kernel_arch_arm.o :
 
 	arch_int_gicv2.cpp
 	arch_timer_generic.cpp
+	arch_timer_a9_twd.cpp
 
 	# SoC minimal kernel-required support
 	# (timers, interrupts, rtc?)

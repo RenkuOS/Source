@@ -43,6 +43,7 @@ typedef struct {
 	addr_range			l2Cache;	// PL310 outer cache controller
 	uint32				l2TagLatency;	// as in its latency registers, 0 if
 	uint32				l2DataLatency;	// the device tree does not say
+	uint32				timerFrequency;	// in Hz, if the timer needs it
 } _PACKED arch_kernel_args;
 
 #endif	/* KERNEL_ARCH_ARM_KERNEL_ARGS_H */
