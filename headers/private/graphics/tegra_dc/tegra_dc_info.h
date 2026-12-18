@@ -67,6 +67,39 @@ enum {
 		// area_id
 	TEGRA_DC_CONFIGURE_OVERLAY,
 		// tegra_dc_overlay_config
+	TEGRA_DC_GET_HDMI_STATUS,
+		// tegra_dc_hdmi_status
+	TEGRA_DC_RECONNECT_HDMI,
+		// nothing: the HDMI output reads its driver settings again
+	TEGRA_DC_SET_HDMI_VIDEO,
+		// tegra_dc_hdmi_video: a video on the whole HDMI screen, or not
+};
+
+
+struct tegra_dc_hdmi_video {
+	uint32			enable;
+	area_id			handle;			// an overlay buffer, as allocated
+	uint32			space;			// B_YCbCr422 or B_RGB32
+	uint32			bytes_per_row;
+	uint16			width;
+	uint16			height;
+};
+
+
+struct tegra_dc_hdmi_status {
+	bool			plugged;		// the hot plug line is up
+	bool			active;			// the output runs
+	bool			has_edid;
+	bool			hdmi_sink;		// rather than DVI
+	bool			dvi;			// sending DVI
+	bool			enabled;		// not turned off in the settings
+	bool			video;			// showing a video, not the panel
+	char			screen_name[16];
+	uint16			width;
+	uint16			height;
+	uint32			pixel_clock;	// kHz
+	uint16			h_total;
+	uint16			v_total;
 };
 
 

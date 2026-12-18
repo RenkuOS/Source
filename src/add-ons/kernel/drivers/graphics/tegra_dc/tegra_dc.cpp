@@ -43,6 +43,7 @@
 #include <gpio/tegra.h>
 #include <libfdt.h>
 
+#include "hdmi.h"
 #include "tegra_dc_info.h"
 
 
@@ -409,6 +410,7 @@ program_display_mode(const display_mode& mode)
 	tegra_dc_shared_info& info = *sDevice.shared_info;
 	fill_mode(info.current_mode, (color_space)mode.space);
 	info.bytes_per_row = bytesPerRow;
+	hdmi_set_source(colorDepth, bytesPerRow);
 
 	// The kernel debugger writes the screen too
 	frame_buffer_update((addr_t)sDevice.scanout, PANEL_WIDTH, PANEL_HEIGHT,
@@ -725,6 +727,8 @@ update_cursor_window()
 	top += skipY;
 
 	bool visible = sDevice.cursor_shown && right > left && bottom > top;
+	hdmi_set_cursor(visible, SCANOUT_BASE + CURSOR_OFFSET, left, top,
+		visible ? right - left : 0, visible ? bottom - top : 0, skipX, skipY);
 
 	select_window(WINDOW_C_SELECT);
 	if (!visible) {
@@ -958,6 +962,9 @@ configure_overlay(const tegra_dc_overlay_config& config)
 		setup_overlay_window();
 
 	if (!config.enable) {
+		hdmi_overlay hidden = {};
+		hdmi_set_overlay(hidden);
+
 		select_window(WINDOW_B_SELECT);
 		write_dc(WIN_OPTIONS, 0);
 		select_window(WINDOW_A_SELECT);
@@ -1052,6 +1059,78 @@ configure_overlay(const tegra_dc_overlay_config& config)
 	read_dc(DC_CMD_STATE_CONTROL);
 	write_dc(DC_CMD_STATE_CONTROL, STATE_GENERAL_ACT_REQ | STATE_WIN_A_ACT_REQ
 		| STATE_WIN_B_ACT_REQ);
+
+	hdmi_overlay mirror;
+	mirror.visible = true;
+	mirror.physical = sDevice.overlay_buffers[slot].physical;
+	mirror.color_depth = colorDepth;
+	mirror.byte_swap = byteSwap;
+	mirror.options = options;
+	mirror.bytes_per_pixel = bytesPerPixel;
+	mirror.bytes_per_row = config.bytes_per_row;
+	mirror.source_x = sourceX;
+	mirror.source_y = config.source_y;
+	mirror.source_width = config.source_width;
+	mirror.source_height = config.source_height;
+	mirror.x = config.x;
+	mirror.y = config.y;
+	mirror.width = config.width;
+	mirror.height = config.height;
+	mirror.color_key = config.color_key;
+	mirror.key_lower = config.key_lower;
+	mirror.key_upper = config.key_upper;
+	hdmi_set_overlay(mirror);
+	return B_OK;
+}
+
+
+/*!	Shows an overlay buffer on the whole HDMI screen, or the mirrored panel
+	again. Window B of display controller B has the same filters and color
+	space conversion as the panel's.
+*/
+static status_t
+set_hdmi_video(const tegra_dc_hdmi_video& config)
+{
+	hdmi_video video = {};
+	if (!config.enable) {
+		hdmi_set_video(video);
+		return B_OK;
+	}
+
+	int32 slot = find_overlay_buffer(config.handle);
+	if (slot < 0 || config.width < 2 || config.height < 2)
+		return B_BAD_VALUE;
+
+	video.options = WIN_OPTIONS_ENABLE | WIN_OPTIONS_H_FILTER
+		| WIN_OPTIONS_V_FILTER;
+	switch (config.space) {
+		case B_YCbCr422:
+			video.bytes_per_pixel = 2;
+			video.color_depth = COLOR_DEPTH_YCbCr422;
+			video.byte_swap = BYTE_SWAP_SWAP2;
+			video.options |= WIN_OPTIONS_CSC;
+			break;
+		case B_RGB32:
+		case B_RGBA32:
+			video.bytes_per_pixel = 4;
+			video.color_depth = COLOR_DEPTH_B8G8R8A8;
+			break;
+		default:
+			return B_BAD_VALUE;
+	}
+	if ((config.bytes_per_row & 7) != 0
+		|| config.width * video.bytes_per_pixel > config.bytes_per_row
+		|| (uint32)config.height * config.bytes_per_row
+			> sDevice.overlay_buffers[slot].size) {
+		return B_BAD_VALUE;
+	}
+
+	video.enabled = true;
+	video.physical = sDevice.overlay_buffers[slot].physical;
+	video.bytes_per_row = config.bytes_per_row;
+	video.width = config.width;
+	video.height = config.height;
+	hdmi_set_video(video);
 	return B_OK;
 }
 
@@ -1117,6 +1196,8 @@ uninit_device()
 		}
 	}
 	uninit_panel_power();
+
+	hdmi_stop();
 
 	if (sDevice.overlay_ready) {
 		tegra_dc_overlay_config hide = {};
@@ -1229,6 +1310,12 @@ init_device()
 		return status;
 	}
 	enable_vblank_interrupt(true);
+
+	// An external screen shows the same frame buffer
+	status = hdmi_start(SCANOUT_BASE, PANEL_WIDTH, PANEL_HEIGHT,
+		depth32 ? COLOR_DEPTH_B8G8R8A8 : COLOR_DEPTH_B5G6R5, info.bytes_per_row);
+	if (status != B_OK)
+		ERROR("no HDMI output: %s\n", strerror(status));
 
 	dprintf("tegra_dc: %" B_PRIu32 "x%" B_PRIu32 " panel, pixel clock %"
 		B_PRIu32 " kHz, totals %" B_PRIu32 "x%" B_PRIu32 ", %s\n",
@@ -1413,6 +1500,30 @@ tegra_dc_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			}
 			MutexLocker locker(sDevice.lock);
 			return configure_overlay(config);
+		}
+
+		case TEGRA_DC_GET_HDMI_STATUS:
+		{
+			tegra_dc_hdmi_status status;
+			hdmi_get_status(status);
+			if (length < sizeof(status))
+				return B_BAD_VALUE;
+			return user_memcpy(buffer, &status, sizeof(status));
+		}
+
+		case TEGRA_DC_RECONNECT_HDMI:
+			hdmi_reconnect();
+			return B_OK;
+
+		case TEGRA_DC_SET_HDMI_VIDEO:
+		{
+			tegra_dc_hdmi_video config;
+			if (length < sizeof(config)
+				|| user_memcpy(&config, buffer, sizeof(config)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			MutexLocker locker(sDevice.lock);
+			return set_hdmi_video(config);
 		}
 
 		case TEGRA_DC_SET_DISPLAY_MODE:
