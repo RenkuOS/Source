@@ -32,8 +32,8 @@
 	every 50 ms runs as long as the output is connected, also in silence. The
 	scheduler's hooks only count the runs, they run with interrupts disabled.
 
-	A rate chosen through set_frequency() stops the governor,
-	set_frequency(0) starts it again. In the driver settings
+	Writing "cclk <MHz>" to tegra_dvfs chooses a rate by hand and stops the
+	governor, "cclk auto" starts it again. In the driver settings
 	(~/config/settings/kernel/drivers/tegra20_cpufreq), "governor false"
 	leaves the CPUs at full speed until a rate is chosen by hand, and
 	"disabled true" keeps the module from loading.

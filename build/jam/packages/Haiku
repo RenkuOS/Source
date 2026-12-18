@@ -244,6 +244,9 @@ AddDriversToPackage misc :
 	<driver>mem
 	nvmm@x86_64
 	;
+AddDriversToPackage power :
+	tegra_dvfs@arm
+	;
 AddDriversToPackage net
 	: $(SYSTEM_ADD_ONS_DRIVERS_NET) ;
 AddDriversToPackage ports :
