@@ -13,6 +13,7 @@
 #include <KernelExport.h>
 
 #include <arch/cpu.h>
+#include <cpu.h>
 #include <boot/kernel_args.h>
 #include <kernel.h>
 #include <thread.h>
@@ -24,6 +25,7 @@
 bool gARMHasVFPD32 = true;
 
 
+void arch_int_init_secondary_cpu(int32 cpu);
 status_t arm_l2_cache_init(kernel_args* args);
 
 
@@ -42,19 +44,39 @@ arch_cpu_preboot_init_percpu(kernel_args *args, int curr_cpu)
 status_t
 arch_cpu_init_percpu(kernel_args *args, int curr_cpu)
 {
+	// the boot CPU sets its exceptions up in arch_int_init()
 	if (curr_cpu != 0)
-		panic("No SMP support on ARM yet!\n");
+		arch_int_init_secondary_cpu(curr_cpu);
+
+	// Branch prediction: the firmware switches it on for the boot CPU only,
+	// the others come out of reset without; a busy loop then runs about
+	// three times slower on them
+	uint32 control;
+	asm volatile("mrc p15, 0, %0, c1, c0, 0" : "=r" (control));
+	if ((control & (1 << 11)) == 0) {
+		asm volatile("mcr p15, 0, %0, c7, c5, 6; dsb; isb" : : "r" (0));
+			// BPIALL
+		asm volatile("mcr p15, 0, %0, c1, c0, 0; isb"
+			: : "r" (control | (1 << 11)));
+	}
 
 	// MVFR0[3:0]: 1 = 16 double registers (VFPv3-D16, e.g. Tegra 2), 2 = 32
 	gARMHasVFPD32 = (arm_get_mvfr0() & 0xf) == 2;
 
-	return 0;
+	return B_OK;
 }
 
 
 status_t
 arch_cpu_init(kernel_args *args)
 {
+	// one package of single threaded cores, as on all ARMv7 multiprocessors
+	for (uint32 i = 0; i < args->num_cpus; i++) {
+		cpu_ent* cpu = &gCPU[i];
+		cpu->topology_id[CPU_TOPOLOGY_PACKAGE] = 0;
+		cpu->topology_id[CPU_TOPOLOGY_CORE] = i;
+		cpu->topology_id[CPU_TOPOLOGY_SMT] = 0;
+	}
 	return B_OK;
 }
 
