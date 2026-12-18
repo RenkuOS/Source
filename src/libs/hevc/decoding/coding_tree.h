@@ -177,14 +177,17 @@ void decode_transform_tree(DecodingContext& ctx, int x0, int y0,
                            int xBase, int yBase,
                            int log2TrafoSize, int trafoDepth,
                            int blkIdx,
-                           bool cbf_cb_parent, bool cbf_cr_parent);
+                           bool cbf_cb_parent, bool cbf_cr_parent,
+                           bool cbf_cb_parent2 = false,
+                           bool cbf_cr_parent2 = false);
 
 // Decode a transform unit (§7.3.8.11)
 void decode_transform_unit(DecodingContext& ctx, int x0, int y0,
                            int xBase, int yBase,
                            int log2TrafoSize, int trafoDepth,
                            int blkIdx,
-                           bool cbf_luma, bool cbf_cb, bool cbf_cr);
+                           bool cbf_luma, bool cbf_cb, bool cbf_cr,
+                           bool cbf_cb2 = false, bool cbf_cr2 = false);
 
 // PCM mode (§7.3.10.2)
 void decode_pcm_samples(DecodingContext& ctx, int x0, int y0, int log2CbSize);

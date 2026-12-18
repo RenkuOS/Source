@@ -86,8 +86,37 @@ bool PPS::parse(BitstreamReader& bs, const SPS& sps) {
     log2_parallel_merge_level_minus2 = bs.read_ue();
     slice_segment_header_extension_present_flag = bs.read_flag();
 
-    // pps_extension_present_flag — skip extensions
-    // Not needed for Main profile decoding
+    // §7.3.2.3.2: the range extension changes how slices are parsed; its
+    // tools are not implemented, so a PPS that turns one on is refused.
+    // Other extensions do not affect the decoding of the base layer.
+    bool pps_extension_present_flag = bs.read_flag();
+    if (pps_extension_present_flag) {
+        bool pps_range_extension_flag = bs.read_flag();
+        bs.read_flag();     // pps_multilayer_extension_flag
+        bs.read_flag();     // pps_3d_extension_flag
+        bs.read_flag();     // pps_scc_extension_flag
+        bs.read_bits(4);    // pps_extension_4bits
+        if (pps_range_extension_flag) {
+            uint32_t log2_max_transform_skip_block_size_minus2 = 0;
+            if (transform_skip_enabled_flag)
+                log2_max_transform_skip_block_size_minus2 = bs.read_ue();
+            bool cross_component_prediction_enabled_flag = bs.read_flag();
+            bool chroma_qp_offset_list_enabled_flag = bs.read_flag();
+            if (chroma_qp_offset_list_enabled_flag) {
+                HEVC_LOG(PARSE, "PPS rejected: chroma QP offset lists%s", "");
+                return false;
+            }
+            uint32_t log2_sao_offset_scale_luma = bs.read_ue();
+            uint32_t log2_sao_offset_scale_chroma = bs.read_ue();
+            if (log2_max_transform_skip_block_size_minus2 != 0 ||
+                cross_component_prediction_enabled_flag ||
+                log2_sao_offset_scale_luma != 0 ||
+                log2_sao_offset_scale_chroma != 0) {
+                HEVC_LOG(PARSE, "PPS rejected: range extension tools%s", "");
+                return false;
+            }
+        }
+    }
 
     // Compute derived values
     Log2MinCuQpDeltaSize = sps.CtbLog2SizeY - static_cast<int>(diff_cu_qp_delta_depth);

@@ -319,6 +319,13 @@ static int derive_chroma_intra_mode(int coded_mode, int luma_mode) {
     return mode;
 }
 
+// §8.4.3, Table 8-3: the chroma mode of 4:2:2, whose chroma blocks are twice
+// as high as wide in luma terms
+static const uint8_t kChroma422Mode[35] = {
+    0, 1, 2, 2, 2, 2, 3, 5, 7, 8, 10, 12, 13, 15, 17, 18, 19, 20,
+    21, 22, 23, 23, 24, 24, 25, 25, 26, 27, 27, 28, 28, 29, 29, 30, 31,
+};
+
 // ============================================================
 // QP derivation (§8.6.1)
 // ============================================================
@@ -1166,11 +1173,23 @@ void decode_prediction_unit_intra(DecodingContext& ctx, int x0, int y0,
     }
 
     // Chroma mode
-    if (sps.ChromaArrayType != 0) {
+    if (sps.ChromaArrayType == 3) {
+        // §7.3.8.5: in 4:4:4, one chroma mode per prediction block
+        for (int j = 0; j < cbSize; j += pbOffset) {
+            for (int i = 0; i < cbSize; i += pbOffset) {
+                int coded_chroma = decode_intra_chroma_pred_mode(cabac);
+                int chroma_mode = derive_chroma_intra_mode(coded_chroma,
+                    ctx.intra_mode_at(x0 + i, y0 + j));
+                ctx.set_chroma_mode(x0 + i, y0 + j, pbOffset, chroma_mode);
+            }
+        }
+    } else if (sps.ChromaArrayType != 0) {
         int coded_chroma = decode_intra_chroma_pred_mode(cabac);
         // For 4:2:0/4:2:2, one chroma mode per CU
         int luma_mode_for_chroma = ctx.intra_mode_at(x0, y0);
         int chroma_mode = derive_chroma_intra_mode(coded_chroma, luma_mode_for_chroma);
+        if (sps.ChromaArrayType == 2)
+            chroma_mode = kChroma422Mode[chroma_mode];
         ctx.set_chroma_mode(x0, y0, cbSize, chroma_mode);
         HEVC_LOG(INTRA, "CU (%d,%d) chroma_mode=%d (coded=%d luma=%d)",
                  x0, y0, chroma_mode, coded_chroma, luma_mode_for_chroma);
@@ -1185,7 +1204,8 @@ void decode_transform_tree(DecodingContext& ctx, int x0, int y0,
                            int xBase, int yBase,
                            int log2TrafoSize, int trafoDepth,
                            int blkIdx,
-                           bool cbf_cb_parent, bool cbf_cr_parent) {
+                           bool cbf_cb_parent, bool cbf_cr_parent,
+                           bool cbf_cb_parent2, bool cbf_cr_parent2) {
     auto& sps = *ctx.sps;
     auto& cabac = *ctx.cabac;
 
@@ -1226,16 +1246,24 @@ void decode_transform_tree(DecodingContext& ctx, int x0, int y0,
 
     // §7.3.8.8: Chroma CBF parsed when log2TrafoSize > 2 (4:2:0) or ChromaArrayType == 3
     // When not parsed, inherit parent values for deferred chroma (§7.3.8.10 cbfDepthC)
+    // 4:2:2 stacks two chroma blocks per component, each with its own flag
+    // once the tree stops splitting them apart (cbf_cb2, cbf_cr2)
     bool cbf_cb = cbf_cb_parent, cbf_cr = cbf_cr_parent;
+    bool cbf_cb2 = cbf_cb_parent2, cbf_cr2 = cbf_cr_parent2;
     if ((log2TrafoSize > 2 && sps.ChromaArrayType != 0) ||
         sps.ChromaArrayType == 3) {
+        bool second = sps.ChromaArrayType == 2 &&
+                      (!split || log2TrafoSize == 3);
+        cbf_cb2 = cbf_cr2 = false;
         if (trafoDepth == 0 || cbf_cb_parent) {
             cbf_cb = decode_cbf_chroma(cabac, trafoDepth);
+            if (second) cbf_cb2 = decode_cbf_chroma(cabac, trafoDepth);
         } else {
             cbf_cb = false;
         }
         if (trafoDepth == 0 || cbf_cr_parent) {
             cbf_cr = decode_cbf_chroma(cabac, trafoDepth);
+            if (second) cbf_cr2 = decode_cbf_chroma(cabac, trafoDepth);
         } else {
             cbf_cr = false;
         }
@@ -1246,23 +1274,23 @@ void decode_transform_tree(DecodingContext& ctx, int x0, int y0,
         int y1 = y0 + (1 << (log2TrafoSize - 1));
 
         decode_transform_tree(ctx, x0, y0, x0, y0, log2TrafoSize - 1,
-                              trafoDepth + 1, 0, cbf_cb, cbf_cr);
+                              trafoDepth + 1, 0, cbf_cb, cbf_cr, cbf_cb2, cbf_cr2);
         decode_transform_tree(ctx, x1, y0, x0, y0, log2TrafoSize - 1,
-                              trafoDepth + 1, 1, cbf_cb, cbf_cr);
+                              trafoDepth + 1, 1, cbf_cb, cbf_cr, cbf_cb2, cbf_cr2);
         decode_transform_tree(ctx, x0, y1, x0, y0, log2TrafoSize - 1,
-                              trafoDepth + 1, 2, cbf_cb, cbf_cr);
+                              trafoDepth + 1, 2, cbf_cb, cbf_cr, cbf_cb2, cbf_cr2);
         decode_transform_tree(ctx, x1, y1, x0, y0, log2TrafoSize - 1,
-                              trafoDepth + 1, 3, cbf_cb, cbf_cr);
+                              trafoDepth + 1, 3, cbf_cb, cbf_cr, cbf_cb2, cbf_cr2);
     } else {
         // Leaf: read cbf_luma and decode transform unit
         bool cbf_luma = true;
         if (cu.pred_mode == PredMode::MODE_INTRA || trafoDepth != 0 ||
-            cbf_cb || cbf_cr) {
+            cbf_cb || cbf_cr || cbf_cb2 || cbf_cr2) {
             cbf_luma = decode_cbf_luma(cabac, trafoDepth);
         }
 
         decode_transform_unit(ctx, x0, y0, xBase, yBase, log2TrafoSize, trafoDepth, blkIdx,
-                              cbf_luma, cbf_cb, cbf_cr);
+                              cbf_luma, cbf_cb, cbf_cr, cbf_cb2, cbf_cr2);
 
         // Phase 6: store TU info for deblocking
         if (ctx.cbf_luma_grid && ctx.log2_tu_size_grid) {
@@ -1295,7 +1323,8 @@ void decode_transform_unit(DecodingContext& ctx, int x0, int y0,
                            int xBase, int yBase,
                            int log2TrafoSize, int /*trafoDepth*/,
                            int blkIdx,
-                           bool cbf_luma, bool cbf_cb, bool cbf_cr) {
+                           bool cbf_luma, bool cbf_cb, bool cbf_cr,
+                           bool cbf_cb2, bool cbf_cr2) {
     auto& sps = *ctx.sps;
     auto& pps = *ctx.pps;
     auto& cabac = *ctx.cabac;
@@ -1304,7 +1333,7 @@ void decode_transform_unit(DecodingContext& ctx, int x0, int y0,
     int trSize = 1 << log2TrafoSize;
 
     // QP delta
-    if ((cbf_luma || cbf_cb || cbf_cr) &&
+    if ((cbf_luma || cbf_cb || cbf_cr || cbf_cb2 || cbf_cr2) &&
         pps.cu_qp_delta_enabled_flag && !ctx.IsCuQpDeltaCoded) {
         ctx.CuQpDeltaVal = decode_cu_qp_delta(cabac);
         ctx.IsCuQpDeltaCoded = true;
@@ -1371,21 +1400,33 @@ void decode_transform_unit(DecodingContext& ctx, int x0, int y0,
 
     }
 
-    // Chroma residual (4:2:0: chroma TU is log2TrafoSize-1, min 2)
+    // Chroma residual (4:2:0 and 4:2:2: chroma TU is log2TrafoSize-1, min 2;
+    // 4:4:4: the size of the luma TU)
     if (sps.ChromaArrayType != 0) {
-        int log2TrafoSizeC = std::max(2, log2TrafoSize - 1);
+        const bool chroma444 = sps.ChromaArrayType == 3;
+        int log2TrafoSizeC = chroma444 ? log2TrafoSize
+                                       : std::max(2, log2TrafoSize - 1);
         int trSizeC = 1 << log2TrafoSizeC;
 
-        // For 4:2:0 with log2TrafoSize==2, chroma is deferred to blkIdx==3
-        bool processChroma = (log2TrafoSize > 2) || (blkIdx == 3);
+        // For 4:2:0 and 4:2:2 with log2TrafoSize==2, chroma is deferred to
+        // blkIdx==3
+        bool processChroma = chroma444 || (log2TrafoSize > 2) || (blkIdx == 3);
 
         // §7.3.8.10: chroma position uses xBase/yBase when log2TrafoSize==2
-        int xC = (sps.ChromaArrayType != 3 && log2TrafoSize == 2) ? xBase : x0;
-        int yC = (sps.ChromaArrayType != 3 && log2TrafoSize == 2) ? yBase : y0;
+        int xC = (!chroma444 && log2TrafoSize == 2) ? xBase : x0;
+        int yCBase = (!chroma444 && log2TrafoSize == 2) ? yBase : y0;
+
+        // §7.3.8.10: 4:2:2 codes two square chroma blocks per component, the
+        // second below the first (luma rows are chroma rows there); both Cb
+        // blocks come before the Cr blocks
+        const int blockCount = sps.ChromaArrayType == 2 ? 2 : 1;
 
         if (processChroma) {
             for (int cIdx = 1; cIdx <= 2; cIdx++) {
-                bool cbf_c = (cIdx == 1) ? cbf_cb : cbf_cr;
+            for (int block = 0; block < blockCount; block++) {
+                int yC = yCBase + (block << log2TrafoSizeC);
+                bool cbf_c = (cIdx == 1) ? (block == 0 ? cbf_cb : cbf_cb2)
+                                         : (block == 0 ? cbf_cr : cbf_cr2);
                 if (cbf_c) {
                     int16_t coefficients[32 * 32];
                     int16_t scaled[32 * 32];
@@ -1409,7 +1450,9 @@ void decode_transform_unit(DecodingContext& ctx, int x0, int y0,
                                         ctx.sh->slice_cr_qp_offset;
                         int qPi = Clip3(-sps.QpBdOffsetC, 57, qpY + qpOffset);
                         int qPc;
-                        if (qPi < 0) qPc = qPi;
+                        // §8.6.1: Table 8-10 is for 4:2:0 only
+                        if (sps.ChromaArrayType != 1) qPc = std::min(qPi, 51);
+                        else if (qPi < 0) qPc = qPi;
                         else if (qPi < 58) qPc = qpChromaTable[qPi];
                         else qPc = qPi - 6;
                         int qpPrimeC = qPc + sps.QpBdOffsetC;
@@ -1445,6 +1488,7 @@ void decode_transform_unit(DecodingContext& ctx, int x0, int y0,
                     reconstruct_block(ctx, xC, yC, log2TrafoSizeC, cIdx,
                                      pred_samples, nullptr);
                 }
+            }
             }
         }
     }

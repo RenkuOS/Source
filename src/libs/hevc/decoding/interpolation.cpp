@@ -407,9 +407,12 @@ static void inter_prediction(DecodingContext& ctx,
             : predFlagL0 ? ctx.dpb->ref_pic_list0(refIdx) : ctx.dpb->ref_pic_list1(refIdx);
         const int fracBits = (cIdx == 0) ? 2 : 3;
         const int fracMask = (1 << fracBits) - 1;
-        if (refPic && (mv.x & fracMask) == 0 && (mv.y & fracMask) == 0) {
-            const int xInt = xPb / subW + (mv.x >> fracBits);
-            const int yInt = yPb / subH + (mv.y >> fracBits);
+        // §8.5.3.2.10: the chroma MV in 1/8 chroma samples
+        const int mvX = (cIdx == 0) ? mv.x : mv.x * 2 / subW;
+        const int mvY = (cIdx == 0) ? mv.y : mv.y * 2 / subH;
+        if (refPic && (mvX & fracMask) == 0 && (mvY & fracMask) == 0) {
+            const int xInt = xPb / subW + (mvX >> fracBits);
+            const int yInt = yPb / subH + (mvY >> fracBits);
             const int picW = refPic->width[cIdx];
             const int picH = refPic->height[cIdx];
             const ptrdiff_t stride = refPic->stride[cIdx];
@@ -460,8 +463,10 @@ static void inter_prediction(DecodingContext& ctx,
                 // §8.5.3.3.2: chroma MV derivation from luma MV
                 // mvC = (mvL * SubWidth/Height + 2) >> 2... actually:
                 // xFracC and yFracC in 1/8 pel
-                int mvCx = mvL0.x;
-                int mvCy = mvL0.y;
+                // §8.5.3.2.10: mvCLX = mvLX * 2 / SubWidthC (and SubHeightC),
+                // in 1/8 chroma samples; the luma MV itself in 4:2:0
+                int mvCx = mvL0.x * 2 / subW;
+                int mvCy = mvL0.y * 2 / subH;
                 // §8.5.3.3: chroma MV = luma MV for 4:2:0, but at 1/8 pel precision
                 // xIntC = (xPb/SubWidthC) + (mvCx >> (1 + cShiftX))
                 // Wait, for 4:2:0: the chroma MV is just luma MV / 2 in full units,
@@ -501,10 +506,12 @@ static void inter_prediction(DecodingContext& ctx,
             } else {
                 int xPbC = xPb / subW;
                 int yPbC = yPb / subH;
-                int xInt = xPbC + (mvL1.x >> 3);
-                int yInt = yPbC + (mvL1.y >> 3);
-                int xFrac = mvL1.x & 7;
-                int yFrac = mvL1.y & 7;
+                int mvCx = mvL1.x * 2 / subW;
+                int mvCy = mvL1.y * 2 / subH;
+                int xInt = xPbC + (mvCx >> 3);
+                int yInt = yPbC + (mvCy >> 3);
+                int xFrac = mvCx & 7;
+                int yFrac = mvCy & 7;
                 interpolate_chroma(*refPic, cIdx, xInt, yInt, xFrac, yFrac,
                                     compW, compH, bitDepth, predL1);
             }

@@ -111,9 +111,12 @@ static void build_reference_samples(const DecodingContext& ctx, int x0, int y0,
     // but preceding in Z-scan order. Simplified: available if before current TU
     // in raster scan (ry < yC) or (ry == yC..yC+nTbS-1 and rx < xC)
     // or the sample is in a CTU that precedes the current CTU.
-    int ctbSize = (cIdx > 0) ? sps.CtbSizeY / sps.SubWidthC : sps.CtbSizeY;
-    int curCtbX = xC / ctbSize;
-    int curCtbY = yC / ctbSize;
+    // CTB size in component samples; 4:2:2 chroma CTBs are half as wide
+    // as they are high
+    int ctbWidth = (cIdx > 0) ? sps.CtbSizeY / sps.SubWidthC : sps.CtbSizeY;
+    int ctbHeight = (cIdx > 0) ? sps.CtbSizeY / sps.SubHeightC : sps.CtbSizeY;
+    int curCtbX = xC / ctbWidth;
+    int curCtbY = yC / ctbHeight;
 
     // Z-scan address from min-CB coordinates within a CTU
     // Interleave bits: x in even positions, y in odd positions
@@ -133,8 +136,8 @@ static void build_reference_samples(const DecodingContext& ctx, int x0, int y0,
     auto is_decoded = [&](int rx, int ry) -> bool {
         if (rx < 0 || ry < 0 || rx >= picW || ry >= picH) return false;
 
-        int refCtbX = rx / ctbSize;
-        int refCtbY = ry / ctbSize;
+        int refCtbX = rx / ctbWidth;
+        int refCtbY = ry / ctbHeight;
 
         // Different CTU: available if CTU was already decoded AND in same slice/tile (§6.4.1)
         if (refCtbX != curCtbX || refCtbY != curCtbY) {

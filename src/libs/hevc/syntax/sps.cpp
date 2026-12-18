@@ -501,14 +501,13 @@ bool SPS::parse(BitstreamReader& bs) {
                  sps_seq_parameter_set_id, chroma_format_idc);
         return false;
     }
-    if (chroma_format_idc == 2 || chroma_format_idc == 3) {
-        HEVC_LOG(PARSE, "SPS rejected: chroma_format_idc=%u is not supported",
-                 chroma_format_idc);
+    if (chroma_format_idc == 3)
+        separate_colour_plane_flag = bs.read_flag();
+    // Colour planes coded as three monochrome pictures are not implemented
+    if (separate_colour_plane_flag) {
+        HEVC_LOG(PARSE, "SPS rejected: separate_colour_plane_flag%s", "");
         return false;
     }
-
-    // Unreachable since 4:4:4 is rejected above; §7.4.3.2.1 infers 0 otherwise.
-    separate_colour_plane_flag = false;
 
     pic_width_in_luma_samples = bs.read_ue();
     pic_height_in_luma_samples = bs.read_ue();
@@ -687,15 +686,27 @@ bool SPS::parse(BitstreamReader& bs) {
         /*bool sps_3d_extension_flag =*/ bs.read_flag();
         /*bool sps_extension_5bits =*/ bs.read_bits(5);
         if (sps_range_extension_flag) {
-            /*bool transform_skip_rotation_enabled_flag =*/ bs.read_flag();
-            /*bool transform_skip_context_enabled_flag =*/ bs.read_flag();
-            /*bool implicit_rdpcm_enabled_flag =*/ bs.read_flag();
-            /*bool explicit_rdpcm_enabled_flag =*/ bs.read_flag();
-            /*bool extended_precision_processing_flag =*/ bs.read_flag();
+            bool transform_skip_rotation_enabled_flag = bs.read_flag();
+            bool transform_skip_context_enabled_flag = bs.read_flag();
+            bool implicit_rdpcm_enabled_flag = bs.read_flag();
+            bool explicit_rdpcm_enabled_flag = bs.read_flag();
+            bool extended_precision_processing_flag = bs.read_flag();
             intra_smoothing_disabled_flag = bs.read_flag();
-            /*bool high_precision_offsets_enabled_flag =*/ bs.read_flag();
-            /*bool persistent_rice_adaptation_enabled_flag =*/ bs.read_flag();
+            bool high_precision_offsets_enabled_flag = bs.read_flag();
+            bool persistent_rice_adaptation_enabled_flag = bs.read_flag();
             cabac_bypass_alignment_enabled_flag = bs.read_flag();
+            // The other range extension tools are not implemented: refuse
+            // the stream rather than decode it wrongly
+            if (transform_skip_rotation_enabled_flag ||
+                transform_skip_context_enabled_flag ||
+                implicit_rdpcm_enabled_flag || explicit_rdpcm_enabled_flag ||
+                extended_precision_processing_flag ||
+                high_precision_offsets_enabled_flag ||
+                persistent_rice_adaptation_enabled_flag ||
+                cabac_bypass_alignment_enabled_flag) {
+                HEVC_LOG(PARSE, "SPS rejected: range extension tools%s", "");
+                return false;
+            }
         }
     }
 
