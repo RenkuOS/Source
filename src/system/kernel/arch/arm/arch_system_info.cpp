@@ -63,6 +63,16 @@ measure_cpu_frequency()
 }
 
 
+/*!	For the drivers that change the CPU clock: the frequency to report from
+	now on, instead of the one measured once.
+*/
+extern "C" void
+arm_set_cpu_frequency(uint64 frequency)
+{
+	sCPUFrequency = frequency;
+}
+
+
 static uint64
 cpu_frequency()
 {

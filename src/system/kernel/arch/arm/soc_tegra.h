@@ -26,6 +26,12 @@ public:
 	void Clear();
 	status_t PerCpuInit();
 
+	// The private timers run at a quarter of the CPU clock: whoever changes
+	// that clock tells the new rate, see tegra_twd_set_frequency()
+	uint32 TWDFrequency() const { return fTWDFrequency; }
+	status_t SetTWDFrequency(uint32 frequency);
+	static TegraTimer* Instance() { return sTegraTimer; }
+
 	static status_t Init(phys_addr_t regBase, uint32 interrupt,
 		phys_addr_t twdBase = 0, uint32 twdInterrupt = 0,
 		uint32 twdFrequency = 0)
@@ -47,6 +53,9 @@ private:
 	static int32 _HandleEventInterrupt(void* data);
 	static int32 _HandleWrapInterrupt(void* data);
 	static int32 _HandleTWDInterrupt(void* data);
+	static void _RescaleTWD(void* data, int cpu);
+
+	static TegraTimer* sTegraTimer;
 
 	area_id fRegArea;
 	volatile uint32* fRegs;
@@ -62,6 +71,12 @@ private:
 	int32 fTWDInterrupt;
 	uint32 volatile fTWDFrequency;
 };
+
+
+extern "C" {
+uint32 tegra_twd_frequency(void);
+status_t tegra_twd_set_frequency(uint32 frequency);
+}
 
 
 #endif /* ARCH_ARM_SOC_TEGRA_H */

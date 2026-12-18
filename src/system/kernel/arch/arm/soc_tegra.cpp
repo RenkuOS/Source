@@ -54,6 +54,9 @@ write_reg(volatile uint32* regs, uint32 offset, uint32 value)
 }
 
 
+TegraTimer* TegraTimer::sTegraTimer = NULL;
+
+
 TegraTimer::TegraTimer(phys_addr_t regBase, uint32 interrupt,
 	phys_addr_t twdBase, uint32 twdInterrupt, uint32 twdFrequency)
 	:
@@ -71,6 +74,8 @@ TegraTimer::TegraTimer(phys_addr_t regBase, uint32 interrupt,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, regBase, false);
 	if (fRegArea < 0)
 		panic("Cannot map Tegra timer registers!");
+
+	sTegraTimer = this;
 
 	// TIMERUS is already running at 1 MHz, set up by the boot firmware
 	fLastCount = read_reg(fRegs, TIMERUS_CNTR_1US);
@@ -227,3 +232,84 @@ TegraTimer::_HandleWrapInterrupt(void* data)
 	return B_HANDLED_INTERRUPT;
 }
 
+
+struct twd_rescale {
+	uint32	oldFrequency;
+	uint32	newFrequency;
+};
+
+
+/*!	Runs on every CPU, with interrupts disabled: the event pending on this
+	CPU's private timer keeps its time, counted in ticks of the new rate.
+*/
+/* static */ void
+TegraTimer::_RescaleTWD(void* data, int cpu)
+{
+	twd_rescale* rescale = (twd_rescale*)data;
+	volatile uint32* twd = sTegraTimer->fTWD;
+
+	uint32 control = read_reg(twd, TWD_CONTROL);
+	if ((control & TWD_CONTROL_ENABLE) == 0)
+		return;
+	uint32 count = read_reg(twd, TWD_COUNTER);
+	if (count == 0)
+		return;
+
+	uint64 ticks = (uint64)count * rescale->newFrequency
+		/ rescale->oldFrequency;
+	if (ticks < 1)
+		ticks = 1;
+	if (ticks > 0xffffffff)
+		ticks = 0xffffffff;
+	write_reg(twd, TWD_CONTROL, 0);
+	write_reg(twd, TWD_LOAD, (uint32)ticks);
+	write_reg(twd, TWD_CONTROL, control);
+}
+
+
+/*!	The CPU clock, and with it the private timers, now runs at a different
+	rate. Call it right after the change, with interrupts enabled: the timers
+	of all CPUs are rescaled at once. Between the change and this call,
+	pending events are off by the ratio of the two rates; the caller keeps
+	that short.
+*/
+status_t
+TegraTimer::SetTWDFrequency(uint32 frequency)
+{
+	if (fTWD == NULL)
+		return B_NOT_SUPPORTED;
+	if (frequency == 0)
+		return B_BAD_VALUE;
+
+	twd_rescale rescale;
+	rescale.oldFrequency = fTWDFrequency;
+	rescale.newFrequency = frequency;
+	if (rescale.oldFrequency == frequency)
+		return B_OK;
+
+	// New timeouts use the new rate from now on, pending ones are converted
+	fTWDFrequency = frequency;
+	call_all_cpus_sync(&_RescaleTWD, &rescale);
+	return B_OK;
+}
+
+
+//	#pragma mark - interface for the CPU clock drivers
+
+
+uint32
+tegra_twd_frequency(void)
+{
+	TegraTimer* timer = TegraTimer::Instance();
+	return timer != NULL ? timer->TWDFrequency() : 0;
+}
+
+
+status_t
+tegra_twd_set_frequency(uint32 frequency)
+{
+	TegraTimer* timer = TegraTimer::Instance();
+	if (timer == NULL)
+		return B_NOT_SUPPORTED;
+	return timer->SetTWDFrequency(frequency);
+}
