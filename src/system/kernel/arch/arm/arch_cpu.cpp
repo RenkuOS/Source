@@ -11,6 +11,7 @@
 
 
 #include <KernelExport.h>
+#include <driver_settings.h>
 
 #include <arch/cpu.h>
 #include <cpu.h>
@@ -81,10 +82,48 @@ arch_cpu_init(kernel_args *args)
 }
 
 
+// NVIDIA Tegra power management controller: a write of MAIN_RST to its
+// control register resets the whole chip
+#define TEGRA_PMC_CNTRL				0x00
+#define TEGRA_PMC_CNTRL_MAIN_RST	(1 << 4)
+
+static volatile uint32* sTegraPMC;
+// A reboot resets the chip. With U-Boot installed on its eMMC, the Toshiba
+// AC100 comes back to Haiku from there. When U-Boot is loaded over USB (RCM)
+// instead, a chip reset starts the stock bootloader: "arm_reboot_resets
+// false" in the kernel settings then switches the machine off on a reboot.
+static bool sRebootResets = true;
+
+extern "C" void arm_tegra_prepare_reset(void);
+
+// set by the driver that can switch the machine off, like the embedded
+// controller of the Toshiba AC100
+extern "C" {
+void (*gArmPowerOffHook)(void) = NULL;
+}
+
+
 status_t
 arch_cpu_init_post_vm(kernel_args *args)
 {
 	arm_l2_cache_init(args);
+
+	void* settings = load_driver_settings("kernel");
+	sRebootResets = get_driver_boolean_parameter(settings, "arm_reboot_resets",
+		true, true);
+	unload_driver_settings(settings);
+
+	if (args->arch_args.pmc.start != 0) {
+		void* address;
+		area_id area = map_physical_memory("tegra pmc",
+			args->arch_args.pmc.start & ~(phys_addr_t)(B_PAGE_SIZE - 1),
+			B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &address);
+		if (area >= B_OK) {
+			sTegraPMC = (volatile uint32*)((addr_t)address
+				+ (args->arch_args.pmc.start & (B_PAGE_SIZE - 1)));
+		}
+	}
 
 	return B_OK;
 }
@@ -100,6 +139,22 @@ arch_cpu_init_post_modules(kernel_args *args)
 status_t
 arch_cpu_shutdown(bool reboot)
 {
+	if (reboot && !sRebootResets && gArmPowerOffHook != NULL) {
+		dprintf("reboot: switching off instead (\"arm_reboot_resets false\" "
+			"in the kernel settings)\n");
+		reboot = false;
+	}
+
+	if (reboot && sTegraPMC != NULL) {
+		arm_tegra_prepare_reset();
+		disable_interrupts();
+		sTegraPMC[TEGRA_PMC_CNTRL / 4] |= TEGRA_PMC_CNTRL_MAIN_RST;
+		spin(100000);
+	}
+
+	if (!reboot && gArmPowerOffHook != NULL)
+		gArmPowerOffHook();
+
 	while(1)
 		arch_cpu_idle();
 
