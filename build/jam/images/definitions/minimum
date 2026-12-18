@@ -107,6 +107,7 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 	su
 	sysinfo
 	system_time
+	systemsleep
 	tcptester
 	telnet
 	telnetd
