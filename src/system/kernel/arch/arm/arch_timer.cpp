@@ -25,6 +25,7 @@
 
 #include "soc_pxa.h"
 #include "soc_omap3.h"
+#include "soc_tegra.h"
 #include "arch_timer_a9_twd.h"
 
 //#define TRACE_ARCH_TIMER
@@ -67,6 +68,15 @@ arch_init_timer(kernel_args *args)
 	} else if (strncmp(args->arch_args.timer.kind, TIMER_KIND_PXA,
 		sizeof(args->arch_args.timer.kind)) == 0) {
 		PXATimer::Init(args->arch_args.timer.regs.start);
+	} else if (strncmp(args->arch_args.timer.kind, TIMER_KIND_TEGRA,
+		sizeof(args->arch_args.timer.kind)) == 0) {
+		// with several CPUs, each takes its events from its private timer
+		bool perCPUEvents = args->num_cpus > 1
+			&& args->arch_args.twd.start != 0;
+		TegraTimer::Init(args->arch_args.timer.regs.start,
+			args->arch_args.timer.interrupt,
+			perCPUEvents ? args->arch_args.twd.start : 0,
+			args->arch_args.twdInterrupt, args->arch_args.timerFrequency);
 	} else if (strncmp(args->arch_args.timer.kind, TIMER_KIND_A9_TWD,
 		sizeof(args->arch_args.timer.kind)) == 0) {
 		A9TWDTimer::Init(args->arch_args.timer.regs.start,

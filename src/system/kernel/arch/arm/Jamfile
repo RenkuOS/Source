@@ -50,6 +50,7 @@ KernelMergeObject kernel_arch_arm.o :
 	soc_pxa.cpp
 	soc_omap3.cpp
 	soc_sun4i.cpp
+	soc_tegra.cpp
 
 	# paging
 	arm_physical_page_mapper_large_memory.cpp
