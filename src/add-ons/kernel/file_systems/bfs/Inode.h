@@ -283,6 +283,10 @@ private:
 				// we need those values to ensure we will remove
 				// the correct keys from the indices
 
+			bool				fCreatedInTransaction;
+				// published by a transaction that has not ended yet, see
+				// TransactionDone()
+
 			mutable recursive_lock fSmallDataLock;
 			SinglyLinkedList<AttributeIterator> fIterators;
 };
