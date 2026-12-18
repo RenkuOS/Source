@@ -15,6 +15,7 @@
 
 #include "decoding/transform.h"
 
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
@@ -381,6 +382,30 @@ has_coefficients(const int32_t* coef, int count)
 			return true;
 	}
 	return false;
+}
+
+
+// int64 arithmetic that stops at the limits instead of wrapping. The squared
+// error of a large coefficient at a high QP does not fit in 64 bits; wrapped,
+// it made dropping the coefficient look free, and a flat white area came out
+// grey. Where nothing overflows, the results are the plain sums and products.
+int64_t
+saturated_add(int64_t a, int64_t b)
+{
+	int64_t sum;
+	if (__builtin_add_overflow(a, b, &sum))
+		return a > 0 ? INT64_MAX : INT64_MIN;
+	return sum;
+}
+
+
+int64_t
+saturated_mul(int64_t a, int64_t b)
+{
+	int64_t product;
+	if (__builtin_mul_overflow(a, b, &product))
+		return (a < 0) != (b < 0) ? INT64_MIN : INT64_MAX;
+	return product;
 }
 
 
@@ -1563,7 +1588,7 @@ IntraEncoder<P>::_Rdoq(int32_t* coef, const int32_t* raw, int n, int qp,
 	int64_t lambda = fLambdaBase << 19;
 	auto levelError = [&](int64_t error) {
 		int64_t e = error >> shift;
-		return e * e * dist;
+		return saturated_mul(saturated_mul(e, e), dist);
 	};
 
 	int log2 = log2_of(n);
@@ -1649,13 +1674,14 @@ IntraEncoder<P>::_Rdoq(int32_t* coef, const int32_t* raw, int n, int qp,
 			int64_t zero = levelError(t);
 
 			int32_t best = 0;
-			int64_t chosen = zero + lambda * fCabac.bin_bits(sig, 0);
+			int64_t chosen = saturated_add(zero, lambda * fCabac.bin_bits(sig, 0));
 			int64_t sigBits = lambda * fCabac.bin_bits(sig, 0);
 			for (int32_t level = nearest; level >= std::max(1, nearest - 1);
 					level--) {
-				int64_t c = levelError(t - (static_cast<int64_t>(level) << qbits))
-					+ lambda * (fCabac.bin_bits(sig, 1)
-						+ level_bits(fCabac, st, level, cIdx));
+				int64_t c = saturated_add(
+					levelError(t - (static_cast<int64_t>(level) << qbits)),
+					lambda * (fCabac.bin_bits(sig, 1)
+						+ level_bits(fCabac, st, level, cIdx)));
 				if (c < chosen) {
 					best = level;
 					chosen = c;
@@ -1666,8 +1692,8 @@ IntraEncoder<P>::_Rdoq(int32_t* coef, const int32_t* raw, int n, int qp,
 			cost[scan] = chosen;
 			costZero[scan] = zero;
 			costSig[scan] = sigBits;
-			dropped += zero;
-			coded += chosen;
+			dropped = saturated_add(dropped, zero);
+			coded = saturated_add(coded, chosen);
 			if (best == 0)
 				continue;
 			int32_t level = std::min(best, int32_t(0x7fff));
@@ -1679,8 +1705,8 @@ IntraEncoder<P>::_Rdoq(int32_t* coef, const int32_t* raw, int n, int qp,
 			continue;
 		int ctx = kCtxSigCoeffGroupFlag + std::min(prevCsbf, 1)
 			+ (cIdx > 0 ? 2 : 0);
-		if (dropped + lambda * fCabac.bin_bits(ctx, 0)
-				>= coded + lambda * fCabac.bin_bits(ctx, 1)) {
+		if (saturated_add(dropped, lambda * fCabac.bin_bits(ctx, 0))
+				>= saturated_add(coded, lambda * fCabac.bin_bits(ctx, 1))) {
 			continue;
 		}
 		csbf[yS * sbWidth + xS] = false;
@@ -1718,7 +1744,7 @@ IntraEncoder<P>::_Truncate(int32_t* coef, const ScanPos* sbScan,
 
 	int64_t base = 0;
 	for (int scan = 0; scan <= last; scan++)
-		base += cost[scan];
+		base = saturated_add(base, cost[scan]);
 
 	int64_t best = int64_t(1) << 62;
 	int bestLast = last;
@@ -1729,8 +1755,8 @@ IntraEncoder<P>::_Truncate(int32_t* coef, const ScanPos* sbScan,
 			base -= costSig[scan];
 			continue;
 		}
-		int64_t total = base - costSig[scan]
-			+ lambda * _LastBits(index, n, cIdx, scanIdx);
+		int64_t total = saturated_add(base - costSig[scan],
+			lambda * _LastBits(index, n, cIdx, scanIdx));
 		if (total < best) {
 			best = total;
 			bestLast = scan;
@@ -1738,7 +1764,7 @@ IntraEncoder<P>::_Truncate(int32_t* coef, const ScanPos* sbScan,
 		// Past a level above one there is nothing left worth dropping.
 		if (level > 1)
 			break;
-		base += costZero[scan] - cost[scan];
+		base = saturated_add(base, costZero[scan] - cost[scan]);
 	}
 
 	for (int scan = bestLast + 1; scan <= last; scan++)
