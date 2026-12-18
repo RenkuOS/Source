@@ -159,6 +159,66 @@ churn_areas(void*)
 
 static pid_t sChurn = -1;
 
+// The teams there before the hog, but for the area churn team, which is
+// stopped on purpose: the killer must take none of them.
+static const int32 kMaxTeams = 256;
+static team_info sTeams[kMaxTeams];
+static int32 sTeamCount = 0;
+
+
+static void
+remember_teams()
+{
+	int32 cookie = 0;
+	sTeamCount = 0;
+	while (sTeamCount < kMaxTeams
+		&& get_next_team_info(&cookie, &sTeams[sTeamCount]) == B_OK) {
+		if (sTeams[sTeamCount].team != sChurn)
+			sTeamCount++;
+	}
+}
+
+
+/*!	Whether the syslog says the OOM killer killed \a team. Teams also end on
+	their own, like a shell command run while the test does.
+*/
+static bool
+was_killed(team_id team)
+{
+	FILE* log = fopen("/var/log/syslog", "r");
+	if (log == NULL)
+		return true;
+	char killed[64];
+	snprintf(killed, sizeof(killed), "killing team %d (", (int)team);
+	char line[512];
+	bool found = false;
+	while (!found && fgets(line, sizeof(line), log) != NULL)
+		found = strstr(line, killed) != NULL;
+	fclose(log);
+	return found;
+}
+
+
+/*!	Prints the teams there before the hog that the OOM killer killed, and
+	returns how many.
+*/
+static int32
+count_lost_teams()
+{
+	int32 lost = 0;
+	for (int32 i = 0; i < sTeamCount; i++) {
+		team_info info;
+		if (get_team_info(sTeams[i].team, &info) == B_OK
+			|| !was_killed(sTeams[i].team)) {
+			continue;
+		}
+		printf("  team %d (%s) was killed\n", (int)sTeams[i].team,
+			sTeams[i].args);
+		lost++;
+	}
+	return lost;
+}
+
 
 static void
 stop_churn()
@@ -261,6 +321,7 @@ main(int argc, char** argv)
 	get_system_info(&memory);
 	const uint64 freeBefore = memory.free_memory;
 
+	remember_teams();
 	fflush(stdout);
 	pid_t child = fork();
 	if (child < 0) {
@@ -364,6 +425,12 @@ main(int argc, char** argv)
 	if (deskbar >= 0 && (get_team_info(deskbar, &deskbarInfo) != B_OK
 			|| be_roster->TeamFor(kDeskbarSignature) != deskbar)) {
 		printf("FAIL: Deskbar (team %d) was killed\n", (int)deskbar);
+		return 1;
+	}
+
+	// A team killed while the hog's memory was still coming back.
+	if (count_lost_teams() > 0) {
+		printf("FAIL: other teams were killed with the %s hog\n", mode);
 		return 1;
 	}
 
