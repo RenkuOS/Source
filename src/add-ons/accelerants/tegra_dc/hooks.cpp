@@ -46,6 +46,18 @@ get_accelerant_hook(uint32 feature, void* data)
 			return (void*)tegra_dc_get_frame_buffer_config;
 		case B_GET_PIXEL_CLOCK_LIMITS:
 			return (void*)tegra_dc_get_pixel_clock_limits;
+
+		// brightness and display power
+		case B_SET_BRIGHTNESS:
+			return (void*)tegra_dc_set_brightness;
+		case B_GET_BRIGHTNESS:
+			return (void*)tegra_dc_get_brightness;
+		case B_DPMS_CAPABILITIES:
+			return (void*)tegra_dc_dpms_capabilities;
+		case B_DPMS_MODE:
+			return (void*)tegra_dc_dpms_mode;
+		case B_SET_DPMS_MODE:
+			return (void*)tegra_dc_set_dpms_mode;
 	}
 
 	return NULL;

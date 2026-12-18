@@ -40,6 +40,8 @@ panel_mode(display_mode& mode, color_space space)
 	mode.virtual_width = mode.timing.h_display;
 	mode.virtual_height = mode.timing.v_display;
 	mode.flags = B_8_BIT_DAC | B_PARALLEL_ACCESS;
+	if (gInfo->shared_info->has_backlight)
+		mode.flags |= B_DPMS;
 }
 
 

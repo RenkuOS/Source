@@ -9,5 +9,6 @@ Addon tegra_dc.accelerant :
 	accelerant.cpp
 	hooks.cpp
 	mode.cpp
+	power.cpp
 	: libaccelerantscommon.a
 ;

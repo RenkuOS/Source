@@ -36,6 +36,13 @@ status_t tegra_dc_get_frame_buffer_config(frame_buffer_config* config);
 status_t tegra_dc_get_pixel_clock_limits(display_mode* mode, uint32* _low,
 	uint32* _high);
 
+// brightness and display power
+status_t tegra_dc_set_brightness(float brightness);
+status_t tegra_dc_get_brightness(float* brightness);
+uint32 tegra_dc_dpms_capabilities(void);
+uint32 tegra_dc_dpms_mode(void);
+status_t tegra_dc_set_dpms_mode(uint32 mode);
+
 #ifdef __cplusplus
 }
 #endif

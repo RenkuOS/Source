@@ -16,6 +16,14 @@
 
 	The driver only publishes its device when it finds this state. Otherwise
 	app_server keeps using the generic frame buffer driver.
+
+	While the screen sleeps (any DPMS mode but on), the backlight is off,
+	window A stops reading the frame buffer and, if the device tree names the
+	GPIO that switches the panel's supply, the panel is switched off too
+	(about 0.9 W on the AC100). The display controller keeps running, so the
+	vertical blank interrupt and the retrace semaphore go on. The setting
+	"panel_power_off false" in ~/config/settings/kernel/drivers/tegra_dc
+	keeps the panel powered.
 */
 
 
@@ -25,12 +33,14 @@
 #include <KernelExport.h>
 #include <OS.h>
 #include <boot_item.h>
+#include <driver_settings.h>
 #include <frame_buffer_console.h>
 #include <graphic_driver.h>
 #include <lock.h>
 #include <util/AutoLock.h>
 #include <vm/vm.h>
 
+#include <gpio/tegra.h>
 #include <libfdt.h>
 
 #include "tegra_dc_info.h"
@@ -54,6 +64,15 @@ extern void* gFDT;
 #define CAR_RST_DEVICES_L			0x004
 #define CAR_CLK_OUT_ENB_L			0x010
 #define CAR_DISP1_BIT				(1u << 27)
+#define CAR_PWM_BIT					(1u << 17)
+
+// The panel backlight: channel 0 of the PWM controller. The embedded
+// controller driver (nvec) changes it too, for the brightness keys and the
+// lid; the register itself is the state both start from.
+#define TEGRA20_PWM_BASE			0x7000a000
+#define PWM_ENABLE					(1u << 31)
+#define PWM_DUTY_SHIFT				16
+#define PWM_DUTY_MASK				(0x1ffu << 16)	// 0 - 256
 
 #define TEGRA20_DC_A_BASE			0x54200000
 #define TEGRA20_DC_SIZE				0x10000
@@ -155,6 +174,16 @@ struct tegra_dc_device {
 
 	area_id				shared_area;
 	tegra_dc_shared_info* shared_info;
+
+	area_id				pwm_area;
+	volatile uint32*	pwm;
+	uint32				saved_pwm;		// the duty, while the screen sleeps
+
+	// the GPIO switching the panel's supply, if the device tree names one
+	tegra_gpio_interface* gpio;
+	int32				panel_power_pin;
+	bool				panel_power_high;	// level that switches it on
+	bool				panel_asleep;		// window A parked, panel off
 };
 
 
@@ -237,6 +266,8 @@ fill_mode(display_mode& mode, color_space space)
 	mode.virtual_width = PANEL_WIDTH;
 	mode.virtual_height = PANEL_HEIGHT;
 	mode.flags = B_8_BIT_DAC | B_PARALLEL_ACCESS;
+	if (sDevice.shared_info->has_backlight)
+		mode.flags |= B_DPMS;
 }
 
 
@@ -336,6 +367,232 @@ program_display_mode(const display_mode& mode)
 }
 
 
+//	#pragma mark - backlight
+
+
+static bool
+pwm_running()
+{
+	area_id area;
+	volatile uint32* car = map_registers("tegra car", TEGRA20_CAR_BASE,
+		B_PAGE_SIZE, &area);
+	if (car == NULL)
+		return false;
+	bool running = (car[CAR_CLK_OUT_ENB_L / 4] & CAR_PWM_BIT) != 0
+		&& (car[CAR_RST_DEVICES_L / 4] & CAR_PWM_BIT) == 0;
+	delete_area(area);
+	return running;
+}
+
+
+static uint32
+backlight_duty()
+{
+	uint32 pwm = *sDevice.pwm;
+	if ((pwm & PWM_ENABLE) == 0)
+		return 0;
+	return (pwm & PWM_DUTY_MASK) >> PWM_DUTY_SHIFT;
+}
+
+
+static status_t
+set_backlight_duty(uint32 duty)
+{
+	if (duty < 1 || duty > 256)
+		return B_BAD_VALUE;
+	if (sDevice.shared_info->dpms_mode != B_DPMS_ON) {
+		// takes effect when the screen wakes up
+		sDevice.saved_pwm = duty << PWM_DUTY_SHIFT;
+		return B_OK;
+	}
+	*sDevice.pwm = (*sDevice.pwm & ~PWM_DUTY_MASK) | PWM_ENABLE
+		| (duty << PWM_DUTY_SHIFT);
+	return B_OK;
+}
+
+
+//	#pragma mark - panel power
+
+
+/*!	Finds the GPIO of the regulator the panel's "power-supply" names, as in
+	the AC100's device tree: a "regulator-fixed" with "gpio" on the Tegra
+	GPIO controller ("+3VS,vdd_pnl", GPIO A4). Returns the pin, or -1.
+*/
+static int32
+find_panel_power_pin(bool& activeHigh)
+{
+	if (gFDT == NULL)
+		return -1;
+
+	int panel = fdt_path_offset(gFDT, "/panel");
+	if (panel < 0)
+		return -1;
+	int length;
+	const fdt32_t* supply = (const fdt32_t*)fdt_getprop(gFDT, panel,
+		"power-supply", &length);
+	if (supply == NULL || length < (int)sizeof(fdt32_t))
+		return -1;
+	int regulator = fdt_node_offset_by_phandle(gFDT, fdt32_to_cpu(*supply));
+	if (regulator < 0
+		|| fdt_node_check_compatible(gFDT, regulator, "regulator-fixed") != 0)
+		return -1;
+
+	// <&gpio pin flags>
+	const fdt32_t* gpio = (const fdt32_t*)fdt_getprop(gFDT, regulator, "gpio",
+		&length);
+	if (gpio == NULL || length < 3 * (int)sizeof(fdt32_t))
+		return -1;
+	int controller = fdt_node_offset_by_phandle(gFDT, fdt32_to_cpu(gpio[0]));
+	if (controller < 0 || fdt_node_check_compatible(gFDT, controller,
+			"nvidia,tegra20-gpio") != 0) {
+		return -1;
+	}
+	uint32 pin = fdt32_to_cpu(gpio[1]);
+	if (pin >= TEGRA_GPIO_PIN_COUNT)
+		return -1;
+
+	// a fixed regulator is active low unless it says otherwise
+	activeHigh = fdt_getprop(gFDT, regulator, "enable-active-high", NULL)
+		!= NULL;
+	return pin;
+}
+
+
+/*!	Takes the GPIO of the panel's supply, if there is one and switching the
+	panel off is not disabled. It stays on, as the firmware left it.
+*/
+static void
+init_panel_power()
+{
+	sDevice.panel_power_pin = -1;
+	sDevice.panel_asleep = false;
+
+	void* settings = load_driver_settings("tegra_dc");
+	bool enabled = get_driver_boolean_parameter(settings, "panel_power_off",
+		true, true);
+	unload_driver_settings(settings);
+	if (!enabled)
+		return;
+
+	bool activeHigh;
+	int32 pin = find_panel_power_pin(activeHigh);
+	if (pin < 0)
+		return;
+	if (get_module(TEGRA_GPIO_MODULE_NAME, (module_info**)&sDevice.gpio)
+			!= B_OK) {
+		sDevice.gpio = NULL;
+		return;
+	}
+	if (sDevice.gpio->acquire(pin, "tegra_dc") != B_OK
+		|| sDevice.gpio->configure_output(pin, activeHigh) != B_OK) {
+		ERROR("cannot take the panel power GPIO %" B_PRId32 "\n", pin);
+		sDevice.gpio->release(pin, "tegra_dc");
+		put_module(TEGRA_GPIO_MODULE_NAME);
+		sDevice.gpio = NULL;
+		return;
+	}
+	sDevice.panel_power_pin = pin;
+	sDevice.panel_power_high = activeHigh;
+}
+
+
+static void
+uninit_panel_power()
+{
+	if (sDevice.gpio == NULL)
+		return;
+	if (sDevice.panel_power_pin >= 0)
+		sDevice.gpio->release(sDevice.panel_power_pin, "tegra_dc");
+	put_module(TEGRA_GPIO_MODULE_NAME);
+	sDevice.gpio = NULL;
+	sDevice.panel_power_pin = -1;
+}
+
+
+/*!	Stops window A reading the frame buffer, then switches the panel's supply
+	off. The backlight must be off already. The display controller keeps its
+	timing, and with it the vertical blank interrupt.
+*/
+static void
+panel_sleep()
+{
+	if (sDevice.panel_asleep)
+		return;
+
+	select_window(WINDOW_A_SELECT);
+	write_dc(WIN_OPTIONS, read_dc(WIN_OPTIONS) & ~WIN_OPTIONS_ENABLE);
+	commit_window_a();
+
+	// the controller sends the background color from the next frame on
+	snooze(20000);
+	if (sDevice.panel_power_pin >= 0) {
+		sDevice.gpio->write(sDevice.panel_power_pin,
+			!sDevice.panel_power_high);
+	}
+	sDevice.panel_asleep = true;
+}
+
+
+/*!	Powers the panel, gives it valid frames again, and waits until it shows
+	them, before the backlight goes on.
+*/
+static void
+panel_wake()
+{
+	if (!sDevice.panel_asleep)
+		return;
+
+	if (sDevice.panel_power_pin >= 0) {
+		sDevice.gpio->write(sDevice.panel_power_pin,
+			sDevice.panel_power_high);
+		// the supply rises and the panel starts up
+		snooze(50000);
+	}
+
+	select_window(WINDOW_A_SELECT);
+	write_dc(WIN_OPTIONS, read_dc(WIN_OPTIONS) | WIN_OPTIONS_ENABLE);
+	commit_window_a();
+
+	// a few frames, so that the backlight does not show the panel starting
+	snooze(50000);
+	sDevice.panel_asleep = false;
+}
+
+
+/*!	The panel has no power saving modes of its own: all of them switch the
+	backlight off, stop window A and the panel (see panel_sleep()), and on
+	again as it was.
+*/
+static status_t
+set_screen_power(uint32 mode)
+{
+	uint32& current = sDevice.shared_info->dpms_mode;
+	if (mode != B_DPMS_ON && mode != B_DPMS_STAND_BY && mode != B_DPMS_SUSPEND
+		&& mode != B_DPMS_OFF) {
+		return B_BAD_VALUE;
+	}
+	if (mode == current)
+		return B_OK;
+
+	// The screen sleeps with the duty at 0 and gets its duty back when it
+	// wakes. The enable bit belongs to the lid (nvec switches it off while
+	// the lid is closed): if both saved and restored the whole register, a
+	// screen that went to sleep with the lid closed woke up with the
+	// backlight off for good.
+	if (current == B_DPMS_ON) {
+		sDevice.saved_pwm = *sDevice.pwm & PWM_DUTY_MASK;
+		*sDevice.pwm &= ~PWM_DUTY_MASK;
+		panel_sleep();
+	} else if (mode == B_DPMS_ON) {
+		panel_wake();
+		*sDevice.pwm = (*sDevice.pwm & ~PWM_DUTY_MASK) | sDevice.saved_pwm;
+	}
+
+	current = mode;
+	return B_OK;
+}
+
+
 //	#pragma mark - interrupts
 
 
@@ -387,16 +644,30 @@ enable_vblank_interrupt(bool enable)
 static void
 uninit_device()
 {
+	// leave the screen on, for the frame buffer console and whoever comes
+	// next
+	if (sDevice.panel_asleep) {
+		panel_wake();
+		if (sDevice.pwm != NULL) {
+			*sDevice.pwm = (*sDevice.pwm & ~PWM_DUTY_MASK)
+				| sDevice.saved_pwm;
+		}
+	}
+	uninit_panel_power();
+
 	if (sDevice.shared_info != NULL) {
 		enable_vblank_interrupt(false);
 		remove_io_interrupt_handler(TEGRA20_DC_A_INTERRUPT, vblank_interrupt,
 			NULL);
 		delete_sem(sDevice.shared_info->vblank_sem);
 	}
+	delete_area(sDevice.pwm_area);
 	delete_area(sDevice.shared_area);
 	delete_area(sDevice.scanout_area);
 	delete_area(sDevice.registers_area);
 	sDevice.shared_area = sDevice.scanout_area = sDevice.registers_area = -1;
+	sDevice.pwm_area = -1;
+	sDevice.pwm = NULL;
 	sDevice.shared_info = NULL;
 	sDevice.scanout = NULL;
 	sDevice.registers = NULL;
@@ -440,6 +711,16 @@ init_device()
 	info.mode_list_area = -1;
 	info.frame_buffer_size = SCANOUT_SIZE;
 	read_timing(info.timing);
+
+	// The backlight, if the firmware left its PWM running: accessing a device
+	// without its clock hangs the bus
+	info.dpms_mode = B_DPMS_ON;
+	if (pwm_running()) {
+		sDevice.pwm = map_registers("tegra_dc backlight", TEGRA20_PWM_BASE,
+			B_PAGE_SIZE, &sDevice.pwm_area);
+		info.has_backlight = sDevice.pwm != NULL;
+	}
+	init_panel_power();
 
 	// The mode the firmware left
 	select_window(WINDOW_A_SELECT);
@@ -553,6 +834,33 @@ tegra_dc_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			return _user_get_area_info(area, (area_info*)buffer);
 		}
 
+		case TEGRA_DC_GET_BRIGHTNESS:
+		{
+			if (sDevice.pwm == NULL)
+				return B_NOT_SUPPORTED;
+			uint32 duty = backlight_duty();
+			if (sDevice.shared_info->dpms_mode != B_DPMS_ON) {
+				duty = (sDevice.saved_pwm & PWM_DUTY_MASK) >> PWM_DUTY_SHIFT;
+			}
+			return user_memcpy(buffer, &duty, sizeof(uint32));
+		}
+
+		case TEGRA_DC_SET_BRIGHTNESS:
+		case TEGRA_DC_SET_DPMS_MODE:
+		{
+			if (sDevice.pwm == NULL)
+				return B_NOT_SUPPORTED;
+			uint32 value;
+			if (length < sizeof(uint32)
+				|| user_memcpy(&value, buffer, sizeof(uint32)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			MutexLocker locker(sDevice.lock);
+			if (op == TEGRA_DC_SET_BRIGHTNESS)
+				return set_backlight_duty(value);
+			return set_screen_power(value);
+		}
+
 		case TEGRA_DC_SET_DISPLAY_MODE:
 		{
 			display_mode mode;
@@ -651,6 +959,8 @@ init_driver(void)
 {
 	memset(&sDevice, 0, sizeof(sDevice));
 	sDevice.registers_area = sDevice.scanout_area = sDevice.shared_area = -1;
+	sDevice.pwm_area = -1;
+	sDevice.panel_power_pin = -1;
 	mutex_init(&sDevice.lock, "tegra_dc");
 	return B_OK;
 }

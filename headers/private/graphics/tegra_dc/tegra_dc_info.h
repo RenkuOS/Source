@@ -32,6 +32,9 @@ struct tegra_dc_shared_info {
 	sem_id			vblank_sem;
 	uint32			vblank_count;		// vertical blank interrupts so far
 
+	bool			has_backlight;		// the backlight PWM runs
+	uint32			dpms_mode;			// B_DPMS_*
+
 	edid1_info		edid_info;
 	bool			has_edid;
 };
@@ -46,6 +49,12 @@ enum {
 		// area_info of a clone of the scanout memory in the caller
 	TEGRA_DC_SET_DISPLAY_MODE,
 		// display_mode
+	TEGRA_DC_GET_BRIGHTNESS,
+		// uint32, backlight duty cycle 0 - 256
+	TEGRA_DC_SET_BRIGHTNESS,
+		// uint32, backlight duty cycle 1 - 256
+	TEGRA_DC_SET_DPMS_MODE,
+		// uint32, B_DPMS_*
 };
 
 
