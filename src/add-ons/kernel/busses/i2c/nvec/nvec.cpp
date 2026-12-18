@@ -20,10 +20,12 @@
 
 #include <new>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <ByteOrder.h>
 #include <KernelExport.h>
+#include <driver_settings.h>
 #include <device_manager.h>
 #include <bus/FDT.h>
 
@@ -120,6 +122,7 @@ enum {
 #define NVEC_RX_COUNT				16	// powers of two
 #define NVEC_TX_COUNT				16
 #define NVEC_KEY_COUNT				64
+#define NVEC_MOUSE_COUNT			32
 
 
 struct nvec_msg {
@@ -187,11 +190,29 @@ struct nvec_device {
 	mutex				powerButtonLock;
 	uint8				powerButtonPressed;
 	select_sync_pool*	powerButtonSelectPool;
+
+	// touchpad
+	spinlock			mouseLock;
+	mouse_movement		movements[NVEC_MOUSE_COUNT];
+	uint32				movementHead;
+	uint32				movementTail;
+	sem_id				mouseSem;
+	uint8				packet[3];
+	uint32				packetPosition;
+	bool				selfTestByte;	// an 0xaa came instead of a packet
+	uint32				buttons;
+	bool				leftMasked;	// the left button of the touchpad is
+									// ignored until it reports it released
+	bigtime_t			lastMouseByte;
+	int32				clicks;
+	bigtime_t			lastClick;
+	bigtime_t			clickSpeed;
 };
 
 
 enum nvec_device_kind {
 	NVEC_KEYBOARD,
+	NVEC_MOUSE,
 	NVEC_POWER_BUTTON,
 };
 
@@ -669,7 +690,7 @@ tx_thread(void* data)
 }
 
 
-//	#pragma mark - keyboard
+//	#pragma mark - keyboard and touchpad
 
 
 static void
@@ -699,6 +720,36 @@ power_button_pressed(nvec_device* device)
 		notify_select_event_pool(device->powerButtonSelectPool,
 			B_SELECT_READ);
 	}
+}
+
+
+static void queue_movement(nvec_device* device, uint32 buttons,
+	int32 xdelta, int32 ydelta, bigtime_t now);
+
+
+/*!	Typing while the left button is held means it was locked by the
+	touchpad (a tap and a half), not pressed on purpose: the key releases
+	it. The modifiers (shift, control, alt, the Windows keys, caps lock)
+	go with clicks and leave it alone. Called from the receive thread, as
+	the touchpad bytes are.
+*/
+static void
+release_locked_button(nvec_device* device, uint32 scancode)
+{
+	switch (scancode) {
+		case 0x2a: case 0x36:	// shift
+		case 0x1d: case 0x9d:	// control
+		case 0x38: case 0xb8:	// alt
+		case 0xdb: case 0xdc: case 0xdd:	// Windows and menu keys
+		case 0x3a:				// caps lock
+			return;
+	}
+	if ((device->buttons & 1) == 0)
+		return;
+
+	device->buttons &= ~1U;
+	device->leftMasked = true;
+	queue_movement(device, device->buttons, 0, 0, system_time());
 }
 
 
@@ -754,6 +805,8 @@ handle_scan_code(nvec_device* device, uint8 code)
 		return;
 	}
 
+	if (down)
+		release_locked_button(device, scancode);
 	put_key(device, ac100_keycode(scancode), down);
 }
 
@@ -774,6 +827,175 @@ handle_key_event(nvec_device* device, const nvec_msg* message)
 
 	for (uint32 i = 1; i < (eventSize == NVEC_3BYTES ? 3u : 2u); i++)
 		handle_scan_code(device, message->data[i]);
+}
+
+
+// the touchpad's default (3 byte packet) mode, and enabling its reports
+static const uint8 kMouseDefaults[] = { NVEC_PS2, PS2_SEND_COMMAND, 0xf6, 1 };
+static const uint8 kMouseEnable[] = { NVEC_PS2, PS2_SEND_COMMAND, 0xf4, 1 };
+
+// The defaults (4 counts/mm, 100 reports/s) move the pointer in coarse
+// steps; 8 counts/mm gives steps half as large. Both can be set in the
+// "nvec" driver settings: touchpad_resolution 0-3 (1, 2, 4 or 8 counts/mm)
+// and touchpad_rate (10-200 reports/s).
+static uint8 sTouchpadResolution = 3;
+static uint8 sTouchpadRate = 200;
+
+
+static void
+load_touchpad_settings()
+{
+	void* handle = load_driver_settings("nvec");
+	if (handle == NULL)
+		return;
+
+	const char* value = get_driver_parameter(handle, "touchpad_resolution",
+		NULL, NULL);
+	if (value != NULL) {
+		int resolution = strtol(value, NULL, 10);
+		if (resolution >= 0 && resolution <= 3)
+			sTouchpadResolution = resolution;
+	}
+	value = get_driver_parameter(handle, "touchpad_rate", NULL, NULL);
+	if (value != NULL) {
+		// the rates PS/2 mice accept
+		static const int kRates[] = { 10, 20, 40, 60, 80, 100, 200 };
+		int rate = strtol(value, NULL, 10);
+		for (size_t i = 0; i < B_COUNT_OF(kRates); i++) {
+			if (rate == kRates[i])
+				sTouchpadRate = rate;
+		}
+	}
+	unload_driver_settings(handle);
+}
+
+
+/*!	Puts the touchpad in its default mode with our resolution and rate. It
+	does not enable its reports.
+*/
+static void
+configure_touchpad(nvec_device* device)
+{
+	const uint8 setResolution[] = { NVEC_PS2, PS2_SEND_COMMAND, 0xe8, 1 };
+	const uint8 resolution[] = { NVEC_PS2, PS2_SEND_COMMAND,
+		sTouchpadResolution, 1 };
+	const uint8 setRate[] = { NVEC_PS2, PS2_SEND_COMMAND, 0xf3, 1 };
+	const uint8 rate[] = { NVEC_PS2, PS2_SEND_COMMAND, sTouchpadRate, 1 };
+
+	nvec_write(device, kMouseDefaults, sizeof(kMouseDefaults));
+	nvec_write(device, setResolution, sizeof(setResolution));
+	nvec_write(device, resolution, sizeof(resolution));
+	nvec_write(device, setRate, sizeof(setRate));
+	nvec_write(device, rate, sizeof(rate));
+}
+
+
+static void
+handle_mouse_byte(nvec_device* device, uint8 byte)
+{
+	// "aa 00" instead of a packet: the touchpad reset itself (or the EC did)
+	// and passed its self test; it sends nothing until it is enabled again
+	// (as in Linux' psmouse). The 0xaa has bit 3 set, so it was taken as the
+	// first byte of a packet: the 0x00 comes second.
+	bool reset = device->packetPosition == 1 && device->selfTestByte
+		&& byte == 0x00;
+	device->selfTestByte = device->packetPosition == 0 && byte == 0xaa;
+	if (reset) {
+		device->packetPosition = 0;
+		TRACE_ALWAYS("the touchpad was reset, enabling it again\n");
+		configure_touchpad(device);
+		nvec_write(device, kMouseEnable, sizeof(kMouseEnable));
+		return;
+	}
+
+	// The bytes of a packet come close together: after a pause a new packet
+	// starts, as Linux' psmouse resyncs
+	bigtime_t now = system_time();
+	if (device->packetPosition != 0 && now - device->lastMouseByte > 100000)
+		device->packetPosition = 0;
+	device->lastMouseByte = now;
+
+	// the first byte of a packet always has bit 3 set: this resyncs on the
+	// self test result (0xaa 0x00) that follows a reset. A fast movement
+	// may set the overflow bits; the packet still has the buttons.
+	if (device->packetPosition == 0 && (byte & 0x08) == 0)
+		return;
+	device->packet[device->packetPosition++] = byte;
+	if (device->packetPosition < 3)
+		return;
+	device->packetPosition = 0;
+
+	const uint8* packet = device->packet;
+	uint32 buttons = packet[0] & 7;
+	int32 xdelta = ((packet[0] & 0x10) ? ~0xff : 0) | packet[1];
+	int32 ydelta = ((packet[0] & 0x20) ? ~0xff : 0) | packet[2];
+	if ((packet[0] & 0x40) != 0)
+		xdelta = (packet[0] & 0x10) ? -255 : 255;
+	if ((packet[0] & 0x80) != 0)
+		ydelta = (packet[0] & 0x20) ? -255 : 255;
+	// A tap and a half "locks" the left button in the touchpad, until the
+	// next tap; typing then selects what is typed. A key released it (see
+	// release_locked_button()): the touchpad still reports it pressed,
+	// which is ignored until it reports it released.
+	if (device->leftMasked) {
+		if ((buttons & 1) == 0)
+			device->leftMasked = false;
+		else
+			buttons &= ~1U;
+	}
+
+	if (buttons != 0 && device->buttons == 0) {
+		if (device->lastClick + device->clickSpeed > now)
+			device->clicks++;
+		else
+			device->clicks = 1;
+		device->lastClick = now;
+	}
+	device->buttons = buttons;
+
+	queue_movement(device, buttons, xdelta, ydelta, now);
+}
+
+
+/*!	Adds a movement for the input server; a full queue keeps the button
+	changes, the movements of the newest entry add up.
+*/
+static void
+queue_movement(nvec_device* device, uint32 buttons, int32 xdelta,
+	int32 ydelta, bigtime_t now)
+{
+	bool full = false;
+	InterruptsSpinLocker locker(device->mouseLock);
+	if (device->movementHead - device->movementTail >= NVEC_MOUSE_COUNT) {
+		// Full: a button change must not get lost. The movement goes into
+		// the newest entry if the buttons stay, else the oldest entry makes
+		// room.
+		mouse_movement& newest = device->movements[
+			(device->movementHead - 1) % NVEC_MOUSE_COUNT];
+		if (newest.buttons == buttons) {
+			newest.xdelta += xdelta;
+			newest.ydelta += ydelta;
+			newest.timestamp = now;
+			return;
+		}
+		device->movementTail++;
+		full = true;
+	}
+
+	mouse_movement& movement
+		= device->movements[device->movementHead % NVEC_MOUSE_COUNT];
+	memset(&movement, 0, sizeof(movement));
+	movement.buttons = buttons;
+	movement.xdelta = xdelta;
+	movement.ydelta = ydelta;
+	movement.clicks = device->clicks;
+	movement.timestamp = now;
+	device->movementHead++;
+	locker.Unlock();
+
+	// a full queue keeps its count: the oldest entry made room
+	if (!full)
+		release_sem_etc(device->mouseSem, 1, B_DO_NOT_RESCHEDULE);
 }
 
 
@@ -851,6 +1073,8 @@ enable_input_again(nvec_device* device)
 	nvec_write(device, kGlobalEvents, sizeof(kGlobalEvents));
 	snooze(50000);
 	nvec_write(device, kKeyboardEnable, sizeof(kKeyboardEnable));
+	snooze(50000);
+	nvec_write(device, kMouseEnable, sizeof(kMouseEnable));
 }
 
 
@@ -910,6 +1134,13 @@ rx_thread(void* data)
 				handle_key_event(device, &message);
 				break;
 
+			case NVEC_PS2_EVT:
+				for (uint32 i = 0; i < message.data[1]
+						&& i + 2 < message.size; i++) {
+					handle_mouse_byte(device, message.data[2 + i]);
+				}
+				break;
+
 			case NVEC_CNTL:
 				if (message.size >= 8 && message.data[2] == GET_FIRMWARE_VERSION) {
 					TRACE_ALWAYS("EC firmware version %02x.%02x.%02x / %02x\n",
@@ -941,6 +1172,18 @@ start_ec(nvec_device* device)
 	static const uint8 kKeyboardWakeKeys[] = { NVEC_KBD,
 		KBD_CNFG_WAKE_KEY_REPORTING, 1 };
 	static const uint8 kKeyboardLEDs[] = { NVEC_KBD, KBD_SET_LEDS, 0 };
+	// touchpad: the EC keeps its state while the machine is off. Stop it
+	// streaming, reset it (answers fa aa 00), set the default (3 byte
+	// packet) mode with our resolution and rate and enable it, then have the
+	// EC stream its bytes to us: streaming first left it silent after a warm
+	// boot.
+	static const uint8 kMouseStopStream[] = { NVEC_PS2,
+		PS2_CANCEL_AUTO_RECEIVE };
+	// one 3 byte packet at a time: with 6 (as in Linux) the EC holds every
+	// packet back until the next one comes, and the pointer moves in pairs
+	static const uint8 kMouseStream[] = { NVEC_PS2, PS2_AUTO_RECEIVE_N, 3 };
+	static const uint8 kMouseReset[] = { NVEC_PS2, PS2_SEND_COMMAND, 0xff,
+		3 };
 
 	nvec_write(device, kGlobalEvents, sizeof(kGlobalEvents));
 	nvec_write(device, kFirmwareVersion, sizeof(kFirmwareVersion));
@@ -958,6 +1201,12 @@ start_ec(nvec_device* device)
 	nvec_write(device, kKeyboardWake, sizeof(kKeyboardWake));
 	nvec_write(device, kKeyboardWakeKeys, sizeof(kKeyboardWakeKeys));
 	nvec_write(device, kKeyboardLEDs, sizeof(kKeyboardLEDs));
+
+	nvec_write(device, kMouseStopStream, sizeof(kMouseStopStream));
+	nvec_write(device, kMouseReset, sizeof(kMouseReset));
+	configure_touchpad(device);
+	nvec_write(device, kMouseEnable, sizeof(kMouseEnable));
+	nvec_write(device, kMouseStream, sizeof(kMouseStream));
 }
 
 
@@ -971,6 +1220,14 @@ nvec_power_off()
 
 	static const uint8 kNoEvents[] = { NVEC_SLEEP, GLOBAL_EVENTS, 0 };
 	static const uint8 kPowerDown[] = { NVEC_SLEEP, AP_PWR_DOWN };
+	// as Linux does: the EC keeps the touchpad's state while the machine is
+	// off
+	static const uint8 kMouseDisable[] = { NVEC_PS2, PS2_SEND_COMMAND, 0xf5,
+		1 };
+	static const uint8 kMouseStopStream[] = { NVEC_PS2,
+		PS2_CANCEL_AUTO_RECEIVE };
+	nvec_write(device, kMouseDisable, sizeof(kMouseDisable));
+	nvec_write(device, kMouseStopStream, sizeof(kMouseStopStream));
 	nvec_write(device, kNoEvents, sizeof(kNoEvents));
 	nvec_write(device, kPowerDown, sizeof(kPowerDown));
 
@@ -1006,6 +1263,8 @@ nvec_open(void* cookie, const char* path, int openMode, void** _cookie)
 	handle->device = (nvec_device*)cookie;
 	if (strstr(path, "keyboard") != NULL)
 		handle->kind = NVEC_KEYBOARD;
+	else if (strstr(path, "mouse") != NULL)
+		handle->kind = NVEC_MOUSE;
 	else
 		handle->kind = NVEC_POWER_BUTTON;
 	*_cookie = handle;
@@ -1136,6 +1395,30 @@ read_key(nvec_device* device, void* buffer)
 
 
 static status_t
+read_movement(nvec_device* device, void* buffer)
+{
+	while (true) {
+		status_t status = acquire_sem_etc(device->mouseSem, 1, B_CAN_INTERRUPT,
+			0);
+		if (status != B_OK)
+			return status;
+
+		InterruptsSpinLocker locker(device->mouseLock);
+		if (device->movementTail == device->movementHead)
+			continue;
+		mouse_movement movement
+			= device->movements[device->movementTail % NVEC_MOUSE_COUNT];
+		device->movementTail++;
+		locker.Unlock();
+
+		if (!IS_USER_ADDRESS(buffer))
+			return B_BAD_ADDRESS;
+		return user_memcpy(buffer, &movement, sizeof(movement));
+	}
+}
+
+
+static status_t
 nvec_control(void* cookie, uint32 op, void* buffer, size_t length)
 {
 	nvec_handle* handle = (nvec_handle*)cookie;
@@ -1208,6 +1491,24 @@ nvec_control(void* cookie, uint32 op, void* buffer, size_t length)
 		}
 		return B_DEV_INVALID_IOCTL;
 	}
+
+	switch (op) {
+		case MS_READ:
+			return read_movement(device, buffer);
+
+		case MS_NUM_EVENTS:
+		{
+			int32 count;
+			get_sem_count(device->mouseSem, &count);
+			return count;
+		}
+
+		case MS_SET_CLICKSPEED:
+			if (!IS_USER_ADDRESS(buffer))
+				return B_BAD_ADDRESS;
+			return user_memcpy(&device->clickSpeed, buffer,
+				sizeof(bigtime_t));
+	}
 	return B_DEV_INVALID_IOCTL;
 }
 
@@ -1264,12 +1565,14 @@ nvec_init_driver(device_node* node, void** _cookie)
 	device->node = node;
 	device->lock = B_SPINLOCK_INITIALIZER;
 	device->keyLock = B_SPINLOCK_INITIALIZER;
+	device->mouseLock = B_SPINLOCK_INITIALIZER;
 	mutex_init(&device->powerButtonLock, "nvec power button");
 	device->registersArea = -1;
 	device->rxSem = device->txSem = device->transferSem = device->keySem
-		= -1;
+		= device->mouseSem = -1;
 	device->repeatDelay = 300000;
 	device->repeatRate = 35000;
+	device->clickSpeed = 500000;
 
 	status_t status;
 	{
@@ -1310,8 +1613,10 @@ nvec_init_driver(device_node* node, void** _cookie)
 	device->txSem = create_sem(0, "nvec tx");
 	device->transferSem = create_sem(0, "nvec transfer");
 	device->keySem = create_sem(0, "nvec keys");
+	device->mouseSem = create_sem(0, "nvec movements");
 	if (device->rxSem < B_OK || device->txSem < B_OK
-		|| device->transferSem < B_OK || device->keySem < B_OK) {
+		|| device->transferSem < B_OK || device->keySem < B_OK
+		|| device->mouseSem < B_OK) {
 		status = B_NO_MORE_SEMS;
 		goto err;
 	}
@@ -1332,6 +1637,7 @@ nvec_init_driver(device_node* node, void** _cookie)
 	resume_thread(device->rxThread);
 	resume_thread(device->txThread);
 
+	load_touchpad_settings();
 	start_ec(device);
 
 	device->pollThread = spawn_kernel_thread(poll_thread, "nvec poll",
@@ -1351,6 +1657,7 @@ err:
 	delete_sem(device->txSem);
 	delete_sem(device->transferSem);
 	delete_sem(device->keySem);
+	delete_sem(device->mouseSem);
 	delete_area(device->registersArea);
 	release_request_gpio(device);
 	delete device;
@@ -1373,6 +1680,7 @@ nvec_uninit_driver(void* cookie)
 	delete_sem(device->txSem);
 	delete_sem(device->transferSem);
 	delete_sem(device->keySem);
+	delete_sem(device->mouseSem);
 	status_t result;
 	wait_for_thread(device->rxThread, &result);
 	wait_for_thread(device->txThread, &result);
@@ -1390,6 +1698,10 @@ nvec_register_child_devices(void* cookie)
 
 	status_t status = gDeviceManager->publish_device(device->node,
 		"input/keyboard/nvec/0", NVEC_DEVICE_MODULE_NAME);
+	if (status == B_OK) {
+		status = gDeviceManager->publish_device(device->node,
+			"input/mouse/nvec/0", NVEC_DEVICE_MODULE_NAME);
+	}
 	if (status == B_OK) {
 		status = gDeviceManager->publish_device(device->node,
 			"power/button/power_nvec", NVEC_DEVICE_MODULE_NAME);
