@@ -94,9 +94,9 @@ static int dump_syscall_tracing(int argc, char** argv);
 static generic_syscall*
 find_generic_syscall(const char* subsystem)
 {
-	// sGenericSyscallLock must be held, for reading (_user_generic_syscall())
-	// or for writing (register/unregister_generic_syscall()); there is no
-	// assert that accepts both.
+	// Held for reading by _user_generic_syscall() and for writing by
+	// register/unregister_generic_syscall(); the read assert accepts both.
+	ASSERT_READ_LOCKED_RW_LOCK(&sGenericSyscallLock);
 
 	GenericSyscallList::Iterator iterator = sGenericSyscalls.GetIterator();
 
