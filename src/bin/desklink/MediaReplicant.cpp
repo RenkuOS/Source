@@ -124,6 +124,7 @@ public:
 	virtual void			AttachedToWindow();
 	virtual void			MouseDown(BPoint point);
 	virtual void			Draw(BRect updateRect);
+	virtual void			FrameResized(float width, float height);
 	virtual void			MessageReceived(BMessage* message);
 
 private:
@@ -204,6 +205,7 @@ MediaReplicant::AttachedToWindow()
 {
 	AdoptParentColors();
 	SetDrawingMode(B_OP_OVER);
+	SetFlags(Flags() | B_FRAME_EVENTS);
 
 	_ConnectMixer();
 
@@ -219,6 +221,18 @@ MediaReplicant::Draw(BRect rect)
 		isMuted = fMixerControl->IsMuted();
 
 	DrawBitmap(isMuted ? fMutedIcon : fIcon);
+}
+
+
+void
+MediaReplicant::FrameResized(float width, float height)
+{
+	// Deskbar resizes its items when the user interface scale changes
+	delete fIcon;
+	delete fMutedIcon;
+	fIcon = fMutedIcon = NULL;
+	_Init();
+	Invalidate();
 }
 
 

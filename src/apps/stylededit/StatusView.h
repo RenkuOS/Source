@@ -33,6 +33,7 @@ public:
 			void			SetStatus(BMessage* mesage);
 			void			SetRef(const entry_ref& ref);
 	virtual	void			AttachedToWindow();
+	virtual	void			MessageReceived(BMessage* message);
 	virtual void			GetPreferredSize(float* _width, float* _height);
 	virtual	void			ResizeToPreferred();
 	virtual	void			Draw(BRect bounds);

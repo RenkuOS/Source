@@ -23,6 +23,7 @@ public:
 
 	virtual	void			AttachedToWindow();
 	virtual	void			Draw(BRect updateRect);
+	virtual	void			GetPreferredSize(float* _width, float* _height);
 	virtual	void			MessageReceived(BMessage *message);
 	virtual	void			MouseDown(BPoint point);
 

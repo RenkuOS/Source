@@ -11,6 +11,9 @@
 #ifndef COMMON_H
 #define COMMON_H
 
+#include <InterfaceDefs.h>
+#include <math.h>
+
 enum {
 	NORMAL_WINDOW_MODE = 0,
 	MINI_WINDOW_MODE,
@@ -29,6 +32,20 @@ enum {
 	CPUBUTTON_HEIGHT = 16,
 	ITEM_OFFSET = 27
 };
+
+// The sizes above are at 100%; this gives them at the user interface scale.
+static inline float
+Scaled(float value)
+{
+	return roundf(value * ui_scale());
+}
+
+// The size of a BDragger, which grows with the scale.
+static inline float
+DraggerSize()
+{
+	return ceilf(8 * ui_scale()) - 1;
+}
 
 #define APP_SIGNATURE				"application/x-vnd.Haiku-Pulse"
 

@@ -19,6 +19,7 @@ public:
 								BMessage* message);
 							~FakeScrollBar(void);
 
+	virtual	void			MessageReceived(BMessage* message);
 	virtual	void			MouseDown(BPoint point);
 	virtual	void			MouseMoved(BPoint point, uint32 transit,
 								const BMessage *message);
@@ -34,6 +35,7 @@ public:
 			void			SetFromScrollBarInfo(const scroll_bar_info &info);
 
 private:
+			void			_UpdateSize();
 			void			_DrawArrowButton(int32 direction, BRect r,
 								const BRect& updateRect);
 

@@ -27,6 +27,8 @@ public:
 							UnicodeBlockView(const char* name);
 	virtual					~UnicodeBlockView();
 
+	virtual	void			MessageReceived(BMessage* message);
+
 			void			SetFilter(const char* filter);
 			const char*		Filter() const
 								{ return fFilter.String(); }
@@ -48,6 +50,7 @@ public:
 private:
 			void			_UpdateBlocks();
 			void			_CreateBlocks();
+			void			_SetSizes();
 
 private:
 			BObjectList<BlockListItem, true> fBlocks;
