@@ -186,8 +186,10 @@ port_on_pipe(pipe_index pipe)
 {
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
 		Port* port = gInfo->ports[i];
-		if (port != NULL && port->GetPipe() != NULL && port->GetPipe()->Index() == pipe)
+		if (port != NULL && port->IsConnected() && port->GetPipe() != NULL
+			&& port->GetPipe()->Index() == pipe) {
 			return port;
+		}
 	}
 	return NULL;
 }
