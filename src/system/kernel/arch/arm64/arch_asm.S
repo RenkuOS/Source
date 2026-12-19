@@ -216,12 +216,15 @@ FUNCTION(_fp_save):
 	str x1, [x0], #8
 	str x2, [x0], #8
 
-	// reset FPCR and FPSR to prevent userspace state affecting kernel
+	// reset FPCR and FPSR to prevent userspace state affecting kernel,
+	// writing them only when they are not 0 already
+	cbz x1, 1f
 	msr FPSR, xzr
-	cmp x2, xzr
-	beq 1f
-	msr FPCR, xzr
 1:
+	cmp x2, xzr
+	beq 2f
+	msr FPCR, xzr
+2:
 	ret
 FUNCTION_END(_fp_save)
 
@@ -243,16 +246,20 @@ FUNCTION(_fp_restore):
 	ldp q28, q29, [x0], #32
 	ldp q30, q31, [x0], #32
 
+	// avoid restoring FPSR if it hasn't changed
 	ldr x1, [x0], #8
+	mrs x3, FPSR
+	cmp x3, x1
+	beq 1f
 	msr FPSR, x1
-
+1:
 	// avoid restoring FPCR if it hasn't changed
 	ldr x2, [x0], #8
 	mrs x3, FPCR
 	cmp x3, x2
-	beq 1f
+	beq 2f
 	msr FPCR, x2
-1:
+2:
 	ret
 FUNCTION_END(_fp_restore)
 
