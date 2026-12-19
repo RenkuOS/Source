@@ -335,6 +335,8 @@ publish_directories(const char* subPath)
 		close_module_list(list);
 	} else {
 		// TODO: implement module directory traversal!
+		if (subPath[0] == '\0')
+			devfs_publish_directory("video");
 	}
 }
 
@@ -1720,6 +1722,10 @@ device_node::_GetNextDriverPath(void*& cookie, KPath& _path)
 					case PCI_video:
 						_AddPath(*stack, "drivers", "video");
 						break;
+					case PCI_multimedia_other:
+						_AddPath(*stack, "drivers", "video");
+						_AddPath(*stack, "drivers");
+						break;
 					default:
 						_AddPath(*stack, "drivers");
 						break;
@@ -2076,7 +2082,9 @@ device_node::Probe(const char* devicePath, uint32 updateCycle)
 			} else if (!strcmp(devicePath, "graphics")) {
 				matches = type == PCI_display;
 			} else if (!strcmp(devicePath, "video")) {
-				matches = type == PCI_multimedia && subType == PCI_video;
+				matches = type == PCI_multimedia
+					&& (subType == PCI_video
+						|| subType == PCI_multimedia_other);
 			} else if (!strcmp(devicePath, "power")) {
 				matches = type == PCI_data_acquisition;
 			} else if (!strcmp(devicePath, "input")) {
