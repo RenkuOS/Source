@@ -498,8 +498,7 @@ exfat_open(fs_volume* /*_volume*/, fs_vnode* _node, int openMode,
 	cookie->last_notification = system_time();
 
 	if ((openMode & O_TRUNC) != 0 && inode->IsFile() && inode->Size() != 0) {
-		if ((openMode & O_ACCMODE) == O_RDONLY
-			|| (inode->Attributes() & EXFAT_ENTRY_ATTRIB_READ_ONLY) != 0)
+		if ((openMode & O_ACCMODE) == O_RDONLY)
 			return B_NOT_ALLOWED;
 		inode->WriteLock();
 		status = exfat_set_file_size(inode, 0);
