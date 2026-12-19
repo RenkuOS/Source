@@ -74,7 +74,8 @@ LocalDeviceImpl::CreateTransportAccessor(BPath* path)
 LocalDeviceImpl::LocalDeviceImpl(HCIDelegate* hd)
 	:
 	LocalDeviceHandler(hd),
-	fDiscoverable(false)
+	fDiscoverable(false),
+	fResetPending(0)
 {
 	LoadRemoteDevices();
 }
@@ -532,6 +533,15 @@ LocalDeviceImpl::HandleEvent(struct hci_event_header* event)
 
 			TRACE_BT("LocalDeviceImpl: Incoming CommandComplete(%d) for %s\n", commandComplete->ncmd,
 				BluetoothCommandOpcode(commandComplete->opcode));
+
+			if (commandComplete->opcode
+					== PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_RESET)
+				&& atomic_test_and_set(&fResetPending, 0, 1) == 1) {
+				FailPendingRequests();
+				BMessage done(kMsgResetComplete);
+				done.AddInt32("hci_id", GetID());
+				be_app_messenger.SendMessage(&done);
+			}
 
 			request = FindPetition(event->ecode, commandComplete->opcode,
 				&eventIndexLocation);
@@ -1683,6 +1693,34 @@ LocalDeviceImpl::RequestRemoteName(ServerRemoteDevice* rd)
 		ClearWantedEvent(request);
 	}
 	free(command);
+}
+
+
+status_t
+LocalDeviceImpl::Reset()
+{
+	// Reset the controller into clean HCI state (required by Bluetooth Core
+	// Spec and exits Apple EFI HID-proxy mode on Broadcom Mac controllers).
+	BluetoothCommand<> reset(OGF_CONTROL_BASEBAND, OCF_RESET);
+	atomic_set(&fResetPending, 1);
+	status_t status = fHCIDelegate->IssueCommand(reset.Data(), reset.Size());
+	if (status != B_OK) {
+		atomic_set(&fResetPending, 0);
+		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n",
+			__FUNCTION__);
+	}
+	return status;
+}
+
+
+bool
+LocalDeviceImpl::CancelPendingReset()
+{
+	if (atomic_test_and_set(&fResetPending, 0, 1) != 1)
+		return false;
+
+	FailPendingRequests();
+	return true;
 }
 
 
