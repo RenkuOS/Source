@@ -1093,7 +1093,13 @@ Inode::ReadAttribute(const char* name, int32 type, off_t pos, uint8* buffer,
 	Inode* attribute;
 	status_t status = GetAttribute(name, &attribute);
 	if (status == B_OK) {
-		status = attribute->ReadAt(pos, (uint8*)buffer, _length);
+		// Like read(), wait for a write that grows the attribute. An attribute
+		// file only grows inside a transaction that is already running
+		// (WriteAttribute(), or _MakeSpaceForSmallData() moving it out of the
+		// small_data section), so its gap lock is only held exclusively by the
+		// owner of the journal; callers in a transaction (CheckVisitor) can
+		// wait for it, too.
+		status = attribute->ReadFileAt(pos, (uint8*)buffer, _length);
 
 		ReleaseAttribute(attribute);
 	}
@@ -1595,6 +1601,24 @@ status_t
 Inode::ReadAt(off_t pos, uint8* buffer, size_t* _length)
 {
 	return file_cache_read(FileCache(), NULL, pos, buffer, _length);
+}
+
+
+/*!	Reads file data for read(). Unlike ReadAt(), it waits for a write that
+	grows the file: such a write raises the size and allocates the new blocks
+	before its data is in the file cache, and a read in between would get the
+	old contents of those blocks from the disk, which may be the data of a
+	deleted file.
+	The caller must not hold fLock or be in a transaction: a growing write
+	holds fGapLock while it waits for both.
+*/
+status_t
+Inode::ReadFileAt(off_t pos, uint8* buffer, size_t* _length)
+{
+	rw_lock_read_lock(&fGapLock);
+	status_t status = ReadAt(pos, buffer, _length);
+	rw_lock_read_unlock(&fGapLock);
+	return status;
 }
 
 
