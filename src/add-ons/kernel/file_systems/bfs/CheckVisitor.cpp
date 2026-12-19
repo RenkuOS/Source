@@ -80,9 +80,16 @@ CheckVisitor::StartBitmapPass()
 	if (!GetVolume()->Indices().IsZero())
 		flags |= VISIT_INDICES;
 
-	Start(flags);
+	status_t status = Start(flags);
+	if (status != B_OK) {
+		Stop();
+		free(fCheckBitmap);
+		fCheckBitmap = NULL;
+		recursive_lock_unlock(&GetVolume()->Allocator().Lock());
+		GetVolume()->GetJournal(0)->Unlock(NULL, true);
+	}
 
-	return B_OK;
+	return status;
 }
 
 
@@ -178,7 +185,11 @@ CheckVisitor::StartIndexPass()
 		return status;
 	}
 
-	Start(VISIT_REGULAR);
+	status = Start(VISIT_REGULAR);
+	if (status != B_OK) {
+		Control().status = status;
+		return status;
+	}
 	return Next();
 }
 
@@ -349,7 +360,8 @@ CheckVisitor::OpenInodeFailed(status_t reason, ino_t id, Inode* parent,
 		strcpy(Control().name, "(node has no name)");
 
 	Control().inode = id;
-	Control().errors = BFS_COULD_NOT_OPEN;
+	Control().mode = 0;
+	Control().errors |= BFS_COULD_NOT_OPEN;
 
 	// TODO: check other error codes; B_IO_ERROR might be a temporary
 	// issue, so it should be guarded by a force mode
@@ -365,6 +377,41 @@ CheckVisitor::OpenInodeFailed(status_t reason, ino_t id, Inode* parent,
 		Control().status = B_OK;
 	}
 
+	return B_OK;
+}
+
+
+status_t
+CheckVisitor::OpenRemovedInodeFailed(status_t reason, Inode* inode)
+{
+	// The thread that frees the inode waits for the journal, and frees the
+	// inode's blocks once we are done. If they were not in our bitmap, a repair
+	// would free them first, and they could be in use again by then.
+	return _CheckInodeBlocks(inode, NULL);
+}
+
+
+status_t
+CheckVisitor::DuplicateDirectoryFound(block_run run, Inode* parent,
+	const char* treeName)
+{
+	if (Pass() != BFS_CHECK_PASS_BITMAP)
+		return B_OK;
+
+	if (treeName != NULL) {
+		strlcpy(Control().name, treeName, B_FILE_NAME_LENGTH);
+		FATAL(("directory %" B_PRIdOFF " has another entry \"%s\" in inode %"
+			B_PRIdINO "\n", GetVolume()->ToBlock(run), treeName, parent->ID()));
+	} else {
+		FATAL(("attribute directory %" B_PRIdOFF " of inode %" B_PRIdINO
+			" is already in use\n", GetVolume()->ToBlock(run), parent->ID()));
+	}
+
+	// The directory is not visited a second time, so its blocks have to be
+	// reported here. If it is an attribute directory, VisitInode() follows for
+	// the inode that refers to it, and keeps this error.
+	Control().errors |= BFS_BLOCKS_ALREADY_SET;
+	Control().stats.already_set += run.Length();
 	return B_OK;
 }
 
