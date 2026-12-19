@@ -223,15 +223,21 @@ HciPacketHandler(void* data, int32 code, size_t size)
 	TRACE("%s: to assemble %" B_PRIuSIZE " bytes of 0x%" B_PRIx32 "\n",
 		__func__, size, deviceId);
 
-	if (bluetoothDevice != NULL) {
-		return Assemble(bluetoothDevice, Bluetooth::CodeHandler::Protocol(code),
-			data, size);
-	} else {
-		ERROR("%s: Device 0x%" B_PRIx32 " could not be matched\n", __func__,
-			deviceId);
+	if (bluetoothDevice == NULL) {
+		// Typically what was still queued for a radio that has just been
+		// closed. Nothing wants it now; the next packet may be for another.
+		static int32 sUnmatched = 0;
+		int32 unmatched = atomic_add(&sUnmatched, 1) + 1;
+		if ((unmatched & (unmatched - 1)) == 0) {
+			ERROR("%s: Device 0x%" B_PRIx32 " could not be matched (%"
+				B_PRId32 " packets so far)\n", __func__, deviceId,
+				unmatched);
+		}
+		return B_OK;
 	}
 
-	return B_ERROR;
+	return Assemble(bluetoothDevice, Bluetooth::CodeHandler::Protocol(code),
+		data, size);
 }
 
 
