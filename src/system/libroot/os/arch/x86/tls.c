@@ -76,6 +76,11 @@ tls_set(int32 index, void *value)
 void* __attribute__((__regparm__(1)))
 ___tls_get_addr(struct tls_index* ti)
 {
+	void* address = __rld_get_tls_address_fast(
+		tls_address(TLS_BASE_ADDRESS_SLOT), ti->module, ti->offset);
+	if (address != NULL)
+		return address;
+
 	return __gRuntimeLoader->get_tls_address(ti->module, ti->offset);
 }
 

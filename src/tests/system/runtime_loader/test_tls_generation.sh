@@ -11,3 +11,4 @@ gcc -O2 -Wall -Wextra -fPIC -shared "$source_dir/tls_generation_module.c" -o lib
 gcc -O2 -Wall -Wextra -fPIC -shared "$source_dir/tls_generation_module.c" -o libb.so
 gcc -O2 -Wall -Wextra "$source_dir/tls_generation_test.c" -o tls_generation_test
 ./tls_generation_test ./liba.so ./libb.so
+./tls_generation_test ./liba.so ./libb.so add-on
