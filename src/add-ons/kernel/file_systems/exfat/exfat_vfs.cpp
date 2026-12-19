@@ -965,15 +965,21 @@ exfat_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 		release_parent(volume, &parent);
 	}
 	if (status == B_OK && pos > inode->ValidSize()) {
-		size_t gap = (size_t)(pos - inode->ValidSize());
+		// the gap can be larger than a size_t on 32-bit; every byte of it
+		// must be zeroed, or reads would return what the reused clusters
+		// held before
+		off_t gap = pos - inode->ValidSize();
 		off_t at = inode->ValidSize();
 		while (gap > 0) {
-			size_t piece = gap > sizeof(kZeroPage) ? sizeof(kZeroPage) : gap;
+			size_t piece = gap > (off_t)sizeof(kZeroPage)
+				? sizeof(kZeroPage) : (size_t)gap;
 			status = file_cache_write(inode->FileCache(), NULL, at, kZeroPage, &piece);
-			if (status != B_OK || piece == 0)
+			if (status == B_OK && piece == 0)
+				status = B_IO_ERROR;
+			if (status != B_OK)
 				break;
 			at += (off_t)piece;
-			gap -= piece;
+			gap -= (off_t)piece;
 		}
 	}
 	size_t written = *length;
