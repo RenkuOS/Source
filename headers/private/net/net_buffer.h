@@ -19,6 +19,10 @@
 enum net_buffer_flags {
 	NET_BUFFER_L3_CHECKSUM_VALID = (1 << 0),
 	NET_BUFFER_L4_CHECKSUM_VALID = (1 << 1),
+	NET_BUFFER_CONGESTION_EXPERIENCED = (1 << 2),
+		// inbound: the ECN field of the network header indicated congestion
+	NET_BUFFER_MARK_ECT = (1 << 3),
+		// outbound: the transport asks for the packet to be sent ECT(0)
 };
 
 
