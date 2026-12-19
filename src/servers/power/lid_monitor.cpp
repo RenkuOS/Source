@@ -11,9 +11,11 @@
 
 #include <Accelerant.h>
 #include <FindDirectory.h>
+#include <NetworkAddress.h>
 #include <NetworkDevice.h>
 #include <NetworkInterface.h>
 #include <NetworkRoster.h>
+#include <OS.h>
 #include <Path.h>
 #include <Screen.h>
 #include <Server.h>
@@ -27,6 +29,24 @@
 #include <string.h>
 #include <syslog.h>
 #include <unistd.h>
+
+
+static void
+leave_wireless_network(BNetworkDevice& device)
+{
+	BNetworkAddress address;
+	uint32 cookie = 0;
+	if (device.GetNextAssociatedNetwork(cookie, address) == B_OK)
+		device.LeaveNetwork(address);
+	else
+		device.LeaveNetwork("");
+
+	// Give wpa_supplicant and net80211 a brief moment to send MLME deauth
+	// and drop link before clearing IFF_UP so no stale association or
+	// delayed link-down event leaks into the next lid-open reconnect.
+	for (int32 attempt = 0; attempt < 10 && device.HasLink(); attempt++)
+		snooze(20000);
+}
 
 
 /*!	Switches the screen on or off. The daemon starts without a connection to
@@ -144,6 +164,7 @@ LidMonitor::_LidClosed()
 		BNetworkDevice device(interface.Name());
 		if (!device.IsWireless())
 			continue;
+		leave_wireless_network(device);
 		if (interface.SetFlags(flags
 				& ~(IFF_UP | IFF_AUTO_CONFIGURED | IFF_CONFIGURING)) == B_OK)
 			fInterfacesDown.Add(interface.Name());
@@ -167,8 +188,10 @@ LidMonitor::_LidOpened()
 	// address, as at boot
 	for (int32 i = 0; i < fInterfacesDown.CountStrings(); i++) {
 		BNetworkInterface interface(fInterfacesDown.StringAt(i).String());
-		interface.SetFlags(interface.Flags() | IFF_UP);
-		interface.AutoConfigure(AF_INET);
+		if (interface.AutoConfigure(AF_INET) != B_OK
+			|| (interface.Flags() & IFF_UP) == 0) {
+			interface.SetFlags(interface.Flags() | IFF_UP);
+		}
 	}
 	fInterfacesDown.MakeEmpty();
 
