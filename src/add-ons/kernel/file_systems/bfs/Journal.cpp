@@ -1005,6 +1005,16 @@ Journal::_FlushLog(bool canWait, bool flushBlocks, bool alreadyLocked)
 }
 
 
+/*!	Writes the current log entry to disk, so that all changes made so far
+	survive a crash (they will be replayed from the log).
+*/
+status_t
+Journal::FlushLog()
+{
+	return _FlushLog(true, false);
+}
+
+
 /*!	Flushes the current log entry to disk, and also writes back all dirty
 	blocks for this volume (completing all open transactions).
 */
