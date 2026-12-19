@@ -53,6 +53,8 @@ typedef struct io_context {
 	int32		ref_count;
 	uint32		table_size;
 	uint32		num_used_fds;
+	uint32		first_free_fd;
+		// all slots below it are in use; may be lower than the first free one
 	struct file_descriptor **fds;
 	struct select_info **select_infos;
 	uint8		*fds_close_on_exec;
