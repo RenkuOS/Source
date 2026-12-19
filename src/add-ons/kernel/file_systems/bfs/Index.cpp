@@ -90,6 +90,12 @@ Index::SetTo(const char* name)
 			"NULL pointer\n"));
 		return B_ERROR;
 	}
+	if (fNode->Tree() == NULL) {
+		// only a damaged volume has an index without a B+tree
+		FATAL(("index \"%s\" at %" B_PRIdINO " has no B+tree\n", name, id));
+		fNode = NULL;
+		return B_BAD_DATA;
+	}
 
 	vnode.Keep();
 	return B_OK;
