@@ -172,7 +172,7 @@ static void get_device_name(struct devfs_vnode* vnode, char* buffer,
 static status_t unpublish_node(struct devfs* fs, devfs_vnode* node,
 	mode_t type);
 static status_t publish_device(struct devfs* fs, const char* path,
-	BaseDevice* device);
+	BaseDevice* device, mode_t mode);
 
 
 // The one and only allowed devfs instance
@@ -797,7 +797,7 @@ out:
 
 
 static status_t
-publish_device(struct devfs* fs, const char* path, BaseDevice* device)
+publish_device(struct devfs* fs, const char* path, BaseDevice* device, mode_t mode)
 {
 	TRACE(("publish_device(path = \"%s\", device = %p)\n", path, device));
 
@@ -830,7 +830,7 @@ publish_device(struct devfs* fs, const char* path, BaseDevice* device)
 		return status;
 
 	// all went fine, let's initialize the node
-	node->stream.type = S_IFCHR | 0644;
+	node->stream.type = S_IFCHR | mode;
 	node->stream.u.dev.device = device;
 	device->SetID(node->id);
 
@@ -2183,7 +2183,7 @@ devfs_publish_file_device(const char* path, const char* filePath)
 		return error;
 
 	// publish the device
-	error = publish_device(sDeviceFileSystem, path, device);
+	error = publish_device(sDeviceFileSystem, path, device, 0644);
 	if (error != B_OK)
 		return error;
 
@@ -2348,7 +2348,12 @@ devfs_unpublish_device(const char* path, bool disconnect)
 status_t
 devfs_publish_device(const char* path, BaseDevice* device)
 {
-	return publish_device(sDeviceFileSystem, path, device);
+	mode_t mode = 0644;
+	// disk devices can only be opened by root
+	if (strncmp(path, "disk/", 5) == 0)
+		mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP;
+
+	return publish_device(sDeviceFileSystem, path, device, mode);
 }
 
 
