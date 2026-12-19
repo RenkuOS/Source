@@ -68,6 +68,7 @@ requires {
 #ifdef HAIKU_REGULAR_BUILD
 #if defined(HAIKU_PACKAGING_ARCH_x86_64)
 	atheros10k_wifi_firmwares
+	realtek_rtw89_wifi_firmwares
 #endif
 	intel_bluetooth_firmwares
 	intel_wifi_firmwares
