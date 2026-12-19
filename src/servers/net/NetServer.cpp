@@ -112,7 +112,8 @@ private:
 			status_t			_RemoveInterface(const char* name);
 			status_t			_DisableInterface(const char* name);
 			bool				_TestForInterface(const char* name);
-			status_t			_ConfigureInterface(BMessage& interface);
+			status_t			_ConfigureInterface(BMessage& interface,
+									bool fromSettings = false);
 			status_t			_ConfigureResolver(
 									BMessage& resolverConfiguration);
 			status_t			_WriteResolverConfiguration();
@@ -302,7 +303,25 @@ NetServer::MessageReceived(BMessage* message)
 
 		case kMsgAutoJoinNetwork:
 		{
-			_AutoJoinNetwork(*message);
+			status_t status = _AutoJoinNetwork(*message);
+			if (status == B_ENTRY_NOT_FOUND) {
+				// No known network appeared in this scan (e.g. initial boot
+				// scan before all channels were probed). Clear the in-flight
+				// join lockout only for the current looper so real join
+				// failures still back off and stale loopers are ignored.
+				const char* device = message->GetString("device", NULL);
+				uint32 sequence = 0;
+				if (device != NULL
+					&& _IsFromLooperForDevice(*message, device)
+					&& message->FindUInt32("sequence", &sequence) == B_OK) {
+					AutoconfigLooper* looper = _LooperForDevice(device);
+					if (looper != NULL) {
+						BMessage notStarted(kMsgAutoJoinNotStarted);
+						notStarted.AddUInt32("sequence", sequence);
+						looper->PostMessage(&notStarted);
+					}
+				}
+			}
 			break;
 		}
 
@@ -536,7 +555,7 @@ NetServer::_DisableInterface(const char* name)
 
 
 status_t
-NetServer::_ConfigureInterface(BMessage& message)
+NetServer::_ConfigureInterface(BMessage& message, bool fromSettings)
 {
 	const char* name;
 	if (message.FindString("device", &name) != B_OK)
@@ -544,10 +563,15 @@ NetServer::_ConfigureInterface(BMessage& message)
 
 	_RememberResolverInterface(name);
 
-	bool startAutoConfig = false;
-	bool autoIPv4 = false;
-	bool autoIPv6 = false;
-	bool sawIPv6 = false;
+	InterfaceAutoconfigInput policyInput;
+	policyInput.sawIPv4 = false;
+	policyInput.sawIPv6 = false;
+	policyInput.explicitAutoIPv4 = false;
+	policyInput.explicitAutoIPv6 = false;
+	policyInput.isWireless = false;
+	policyInput.isEthernetOrWireless = false;
+	policyInput.isLoopback = false;
+	policyInput.fromSettings = fromSettings;
 
 	int32 flags;
 	if (message.FindInt32("flags", &flags) != B_OK)
@@ -599,23 +623,27 @@ NetServer::_ConfigureInterface(BMessage& message)
 			&addressMessage) == B_OK; index++) {
 		BNetworkInterfaceAddressSettings addressSettings(addressMessage);
 
-		if (addressSettings.Family() == AF_INET6)
-			sawIPv6 = true;
+		if (addressSettings.Family() == AF_INET)
+			policyInput.sawIPv4 = true;
+		else if (addressSettings.Family() == AF_INET6)
+			policyInput.sawIPv6 = true;
 		if (addressSettings.IsAutoConfigure()) {
-			startAutoConfig = true;
 			if (addressSettings.Family() == AF_INET6)
-				autoIPv6 = true;
+				policyInput.explicitAutoIPv6 = true;
 			else
-				autoIPv4 = true;
+				policyInput.explicitAutoIPv4 = true;
 		}
 
 		// set address/mask/broadcast/peer
 
-		if (!addressSettings.Address().IsEmpty()
+		bool hasAddressFields = !addressSettings.Address().IsEmpty()
 			|| !addressSettings.Mask().IsEmpty()
 			|| !addressSettings.Broadcast().IsEmpty()
-			|| !addressSettings.Peer().IsEmpty()
-			|| !addressSettings.IsAutoConfigure()) {
+			|| !addressSettings.Peer().IsEmpty();
+		bool shouldClearExisting = !addressSettings.IsAutoConfigure()
+			&& addressSettings.Family() != AF_UNSPEC
+			&& interface.FindFirstAddress(addressSettings.Family()) >= 0;
+		if (hasAddressFields || shouldClearExisting) {
 			BNetworkInterfaceAddress interfaceAddress;
 			interfaceAddress.SetAddress(addressSettings.Address());
 			interfaceAddress.SetMask(addressSettings.Mask());
@@ -703,21 +731,29 @@ NetServer::_ConfigureInterface(BMessage& message)
 		}
 	}
 
-	if (!sawIPv6)
-		autoIPv6 = true;
+	BNetworkDevice networkDevice(name);
+	policyInput.isWireless = networkDevice.IsWireless();
+	policyInput.isLoopback = (interface.Flags() & IFF_LOOPBACK) != 0;
+	policyInput.isEthernetOrWireless = policyInput.isWireless
+		|| (!policyInput.isLoopback
+			&& (interface.Flags() & IFF_POINTOPOINT) == 0
+			&& strncmp(name, "/dev/net/", 9) == 0);
+
+	InterfaceAutoconfigDecision policy
+		= resolve_interface_autoconfig(policyInput);
 
 	// When automatic IPv6 configuration runs, SLAACClient creates the
 	// link-local address itself after duplicate-address detection. Static
 	// interfaces and interfaces without IPv6 configuration retain the legacy
 	// immediate link-local address.
-	if (!autoIPv6)
+	if (!policy.autoIPv6)
 		_ConfigureIPv6LinkLocal(name);
 
-	if (startAutoConfig || autoIPv6) {
+	if (policy.needsLooper) {
 		// start auto configuration
 		if (_LooperForDevice(name) == NULL) {
 			AutoconfigLooper* looper = new AutoconfigLooper(this, name,
-				autoIPv4, autoIPv6);
+				policy.autoIPv4, policy.autoIPv6);
 			looper->Run();
 			fDeviceMap[name] = looper;
 		}
@@ -1149,7 +1185,7 @@ NetServer::_ConfigureDevices(const char* startPath,
 		if (S_ISBLK(stat.st_mode) || S_ISCHR(stat.st_mode)) {
 			if (suggestedInterface != NULL
 				&& suggestedInterface->SetString("device", path.Path()) == B_OK
-				&& _ConfigureInterface(*suggestedInterface) == B_OK)
+				&& _ConfigureInterface(*suggestedInterface, true) == B_OK)
 				suggestedInterface = NULL;
 			else
 				_ConfigureDevice(path.Path());
@@ -1192,7 +1228,7 @@ NetServer::_ConfigureInterfacesFromSettings(BStringList& devicesSet,
 			}
 		}
 
-		if (_ConfigureInterface(interface) == B_OK)
+		if (_ConfigureInterface(interface, true) == B_OK)
 			devicesSet.Add(device);
 	}
 }
@@ -1422,6 +1458,7 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 
 	// Choose among configured networks
 
+	bool attemptedJoin = false;
 	uint32 cookie = 0;
 	BMessage networkMessage;
 	while (fSettings.GetNextNetwork(cookie, networkMessage) == B_OK) {
@@ -1462,6 +1499,7 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 				continue;
 			}
 
+			attemptedJoin = true;
 			status = _JoinNetwork(message, mac != NULL ? &link : NULL,
 				network.name);
 			printf("auto join network \"%s\": %s\n", network.name,
@@ -1471,7 +1509,7 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 		}
 	}
 
-	return B_NO_INIT;
+	return attemptedJoin ? B_NO_INIT : B_ENTRY_NOT_FOUND;
 }
 
 
