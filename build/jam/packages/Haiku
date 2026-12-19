@@ -46,6 +46,9 @@ AddFilesToPackage add-ons kernel busses ata :
 	ide_isa@x86
 	;
 
+AddFilesToPackage add-ons kernel busses gpio :
+	tegra_gpio@arm
+	;
 AddFilesToPackage add-ons kernel busses i2c :
 	i801_smbus@x86,x86_64
 	pch_i2c@x86,x86_64,riscv64
@@ -413,6 +416,8 @@ AddBootModuleSymlinksToPackage
 	designware_mmc@riscv64
 	sdhci
 	bcm2711_emmc2@arm64
+	# sdhci powers the Tegra slots through it
+	tegra_gpio@arm
 	sunxi_mmc@arm64
 	usb
 	usb_disk

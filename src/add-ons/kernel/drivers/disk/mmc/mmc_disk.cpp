@@ -28,6 +28,13 @@
 
 #include <AutoDeleter.h>
 
+#ifdef __ARM__
+extern "C" {
+#include <libfdt.h>
+}
+extern void* gFDT;
+#endif
+
 
 // Verbose tracing, including one line per read and write call. That also
 // fills the syslog fast enough to push the boot messages out of it.
@@ -198,6 +205,49 @@ mmc_disk_register_device(device_node* node)
 }
 
 
+/*!	The internal eMMC of the Toshiba AC100 starts with what its NVIDIA Tegra 2
+	boots from (BCT, partition table, bootloader), then Android's recovery and
+	boot images and its partition table: no partition table can be written
+	there, and a write there may leave the machine unable to start from the
+	eMMC. Haiku lives from 16 MB on, so the first 16 MB are never written,
+	whatever asks for it. The settings can move the limit
+	("emmc_protect_mb 0" switches it off).
+*/
+static off_t
+mmc_disk_protected_size(void* settings)
+{
+#ifdef __ARM__
+	if (gFDT == NULL
+		|| fdt_node_check_compatible(gFDT, 0, "compal,paz00") != 0) {
+		return 0;
+	}
+	const char* value = get_driver_parameter(settings, "emmc_protect_mb", NULL,
+		NULL);
+	off_t megabytes = value != NULL ? strtoll(value, NULL, 10) : 16;
+	return megabytes > 0 ? megabytes * 1024 * 1024 : 0;
+#else
+	(void)settings;
+	return 0;
+#endif
+}
+
+
+static bool
+mmc_disk_write_allowed(mmc_disk_driver_info* info, off_t offset)
+{
+	if (offset >= info->protectedEnd)
+		return true;
+
+	static int32 sRefusedCount = 0;
+	if (atomic_add(&sRefusedCount, 1) < 10) {
+		dprintf("mmc_disk: refused a write at %" B_PRIdOFF ", in the protected "
+			"first %" B_PRIdOFF " MB of the eMMC\n", offset,
+			info->protectedEnd / 1024 / 1024);
+	}
+	return false;
+}
+
+
 static status_t
 mmc_disk_execute_iorequest(void* data, IOOperation* operation)
 {
@@ -207,6 +257,11 @@ mmc_disk_execute_iorequest(void* data, IOOperation* operation)
 	if (operation->IsWrite() && info->readOnly) {
 		info->scheduler->OperationCompleted(operation, B_READ_ONLY_DEVICE, 0);
 		return B_READ_ONLY_DEVICE;
+	}
+	if (operation->IsWrite()
+		&& !mmc_disk_write_allowed(info, operation->Offset())) {
+		info->scheduler->OperationCompleted(operation, B_PERMISSION_DENIED, 0);
+		return B_PERMISSION_DENIED;
 	}
 
 	uint8_t command;
@@ -245,6 +300,57 @@ mmc_disk_read_ext_csd(mmc_disk_driver_info* info, uint8* extCsd)
 		return B_NOT_SUPPORTED;
 	return info->mmc->read_data(info->parent, info->parentCookie, info->rca,
 		MMC_SEND_EXT_CSD, 0, extCsd, kExtCsdSize);
+}
+
+
+/*!	Reads the EXT_CSD until two reads agree on the fields that never change
+	and these make sense. The size of the device comes from it: on the
+	Toshiba AC100 the first read came back corrupted at times, with a sector
+	count of 1.96 TB for a 16 GB eMMC, and the partition scan then kept
+	reading past the end of the device, so the boot volume was never found.
+*/
+static status_t
+mmc_disk_read_ext_csd_checked(mmc_disk_driver_info* info, uint8* extCsd,
+	bool largerThan2GB)
+{
+	uint8* check = (uint8*)malloc(kExtCsdSize);
+	if (check == NULL)
+		return B_NO_MEMORY;
+
+	status_t error = B_ERROR;
+	for (int attempt = 0; attempt < 5; attempt++) {
+		if (attempt > 0)
+			snooze(10000);
+
+		error = mmc_disk_read_ext_csd(info, extCsd);
+		if (error != B_OK)
+			continue;
+		error = mmc_disk_read_ext_csd(info, check);
+		if (error != B_OK)
+			continue;
+
+		// EXT_CSD_STRUCTURE is at most 2 and EXT_CSD_REV at most 8 (eMMC
+		// 5.1); a device larger than 2GB has its size in SEC_COUNT only
+		uint32 sectors = ext_csd_sector_count(extCsd);
+		bool plausible = extCsd[kExtCsdStructure] <= 2
+			&& extCsd[kExtCsdRevision] <= 8
+			&& (!largerThan2GB
+				|| (uint64)sectors * kBlockSize > 2LL * 1024 * 1024 * 1024);
+		if (plausible && ext_csd_same_device(extCsd, check)) {
+			free(check);
+			return B_OK;
+		}
+
+		ERROR("EXT_CSD read %d not usable: sectors %" B_PRIu32 " and %"
+			B_PRIu32 ", revision %u and %u, structure %u and %u\n", attempt,
+			sectors, ext_csd_sector_count(check), extCsd[kExtCsdRevision],
+			check[kExtCsdRevision], extCsd[kExtCsdStructure],
+			check[kExtCsdStructure]);
+		error = B_IO_ERROR;
+	}
+
+	free(check);
+	return error;
 }
 
 
@@ -693,7 +799,11 @@ mmc_disk_get_emmc_geometry(mmc_disk_driver_info* info, mmc_disk_csd& csd,
 		return B_NO_MEMORY;
 
 	memset(extCsd, 0, kExtCsdSize);
-	status_t error = mmc_disk_read_ext_csd(info, extCsd);
+	// C_SIZE 0xFFF in the CSD: the device is larger than 2GB
+	bool largerThan2GB = ((csd.bits[0] >> 54) & 0x3FF)
+		== 0x3FF && (csd.bits[1] & 0x3) == 0x3;
+	status_t error = mmc_disk_read_ext_csd_checked(info, extCsd,
+		largerThan2GB);
 	if (error == B_OK) {
 		sectorCount = ext_csd_sector_count(extCsd);
 		TRACE("EXT_CSD: revision %u, structure %u, device type %02x, "
@@ -867,6 +977,7 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 	info->cacheEnabled = false;
 	info->wantCache = true;
 	info->cacheDirty = 0;
+	info->protectedEnd = 0;
 
 	if (info->isMMC) {
 		// Options in /boot/home/config/settings/kernel/drivers/mmc_disk:
@@ -875,6 +986,7 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 		//   emmc_bus_width 4			widest bus to try
 		bool writeEnable = true;
 		void* handle = load_driver_settings("mmc_disk");
+		info->protectedEnd = mmc_disk_protected_size(handle);
 		if (handle != NULL) {
 			writeEnable = get_driver_boolean_parameter(handle,
 				"emmc_write_enable", true, true);
@@ -910,6 +1022,10 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 			unload_driver_settings(handle);
 		}
 		info->readOnly = !writeEnable;
+		if (info->protectedEnd > 0) {
+			dprintf("mmc_disk: Toshiba AC100 eMMC, the first %" B_PRIdOFF
+				" MB are never written\n", info->protectedEnd / 1024 / 1024);
+		}
 
 		TRACE("eMMC device, RCA %u, %s addressing, %s, bus width up to %d "
 			"bits, speed up to %s, write cache %s%s\n", info->rca,
@@ -1182,13 +1298,15 @@ mmc_block_trim(mmc_disk_driver_info* info, fs_trim_data* trimData)
 	STATIC_ASSERT(sizeof(deviceSize) <= sizeof(uint64));
 	ASSERT(deviceSize >= 0);
 
-	// Do not trim past device end
+	// Do not trim past device end, nor in the protected area
 	for (uint32 i = 0; i < trimData->range_count; i++) {
 		uint64 offset = trimData->ranges[i].offset;
 		uint64& size = trimData->ranges[i].size;
 
 		if (offset >= (uint64)deviceSize)
 			return B_BAD_VALUE;
+		if (!mmc_disk_write_allowed(info, (off_t)offset))
+			return B_PERMISSION_DENIED;
 		size = min_c(size, (uint64)deviceSize - offset);
 	}
 

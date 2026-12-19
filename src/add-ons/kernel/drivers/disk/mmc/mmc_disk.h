@@ -51,6 +51,9 @@ typedef struct {
 		// The volatile write cache is on: writes must be flushed
 	int32 cacheDirty;
 		// Something was written since the last flush
+	off_t protectedEnd;
+		// writes and trims below this offset are refused (see
+		// mmc_disk_protected_size())
 
 	device_geometry geometry;
 

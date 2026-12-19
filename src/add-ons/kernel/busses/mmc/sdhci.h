@@ -19,6 +19,9 @@
 #include "mmc.h"
 
 
+struct generic_io_vec;
+
+
 // A single entry of the ADMA2 descriptor table, in the 32-bit address format.
 // See SD Host Controller Simplified Specification, section 1.13.
 struct adma2_descriptor {
@@ -59,9 +62,34 @@ enum sdhci_stop_mode {
 };
 
 
+// Deviations of a controller from the SD Host Controller specification, set
+// by the code that attaches it (see sdhci_fdt.cpp)
+struct SdhciQuirks {
+	// SDCLK base clock in kHz, when the capabilities register doesn't have it
+	uint32	baseClockKHz;
+	// the host controller version register is unreliable, assume 2.00
+	bool	forceSpec200;
+	// the data timeout counter value can't be computed, use the maximum
+	bool	brokenTimeoutValue;
+	// the controller's card detect line is not used (card detect through a
+	// GPIO, or non removable device): take the card as always present
+	bool	forceCardPresent;
+	// the transfer mode and command registers must be written together, in
+	// one 32 bit access
+	bool	combinedCommandWrite;
+	// there is no high speed enable bit in the host control register
+	bool	noHighSpeedBit;
+	// the buffer read enable bit of the present state is set while a block
+	// is still coming in: in PIO reads it only counts once the read transfer
+	// active bit is clear
+	bool	earlyBufferReadEnable;
+};
+
+
 class SdhciBus {
 	public:
-								SdhciBus(struct registers* registers, uint8_t irq, bool poll);
+								SdhciBus(struct registers* registers, uint8_t irq, bool poll,
+									const SdhciQuirks* quirks = NULL);
 								~SdhciBus();
 
 			void				EnableInterrupts(uint32_t mask);
@@ -95,6 +123,11 @@ class SdhciBus {
 
 			bool				_IsMMC() const
 									{ return is_mmc_card_type(fCardType); }
+			uint8_t				_SpecVersion();
+			uint32_t			_BaseClockKHz();
+			void				_WriteCommand(uint8_t command,
+									uint8_t replyType, uint16 transferMode,
+									bool writeTransferMode);
 			bool				_IsEmbeddedSlot();
 			bool				_IsCardPresent();
 			bool				_UsesSectorAddressing() const;
@@ -109,16 +142,21 @@ class SdhciBus {
 									uint32 blockSize, bool isWrite,
 									int dataMode, int stopMode,
 									phys_addr_t physical, uint8* buffer,
-									bigtime_t timeout);
+									bigtime_t timeout,
+									const generic_io_vec* vecs = NULL,
+									uint32 vecCount = 0);
 			status_t			_TransferBlocks(bool isWrite,
 									uint32 argument, uint32 argumentStep,
 									uint32 blockCount, int dataMode,
 									int stopMode, phys_addr_t physical,
-									uint8* buffer, bigtime_t timeout);
+									uint8* buffer, bigtime_t timeout,
+									const generic_io_vec* vecs = NULL,
+									uint32 vecCount = 0);
 			void				_AbortTransfer(const char* reason);
 			void				_LogCardStatus(const char* when,
 									uint32 status);
 			status_t			_SelectTransferMode();
+			void				_ResyncDevice(const char* when);
 			status_t			_VerifyTransfers(const char* what);
 			status_t			_ExecuteTuning();
 
@@ -131,6 +169,7 @@ class SdhciBus {
 			status_t			fStatus;
 			thread_id			fWorkerThread;
 			card_type			fCardType;
+			SdhciQuirks			fQuirks;
 
 			// Page 0 holds the ADMA2 descriptor table, the rest is a bounce
 			// buffer for the self test, for ReadData() and for SDIO
@@ -332,6 +371,8 @@ class TimeoutControl {
 
 			fBits = i - 13;
 		}
+
+		void SetMaximum() { fBits = 14; }
 	private:
 		volatile  uint8_t fBits;
 } __attribute__((packed));
@@ -486,6 +527,12 @@ class HostControl {
 				value &= ~kHighSpeed;
 		}
 
+		// Take the card detect state from the test level, set to "inserted"
+		void ForceCardInserted()
+		{
+			value |= kCardDetectSignalSelection | kCardDetectTestLevel;
+		}
+
 		// TODO add other bits for LED control, etc.
 
 		uint8 Bits() { return value; }
@@ -505,6 +552,9 @@ class HostControl {
 
 		static const uint8_t kDataTransferWidthMask
 			= kDataTransfer4Bit | kDataTransfer8Bit;
+
+		static const uint8_t kCardDetectTestLevel = 1 << 6;
+		static const uint8_t kCardDetectSignalSelection = 1 << 7;
 	private:
 		volatile uint8_t value;
 } __attribute__((packed));
@@ -637,15 +687,18 @@ struct sdhci_crs {
 };
 
 extern float supports_device_acpi(device_node* parent);
+extern float supports_device_fdt(device_node* parent);
 extern float supports_device_pci(device_node* parent);
 
 extern status_t register_child_devices_acpi(void* cookie);
+extern status_t register_child_devices_fdt(void* cookie);
 extern status_t register_child_devices_pci(void* cookie);
 
 extern status_t init_device_pci(device_node* node, SdhciDevice* context);
 extern void uninit_device_pci(SdhciDevice* context, device_node* pciParent);
 
 extern status_t init_bus_acpi(device_node* node, void** bus_cookie);
+extern status_t init_bus_fdt(device_node* node, void** bus_cookie);
 extern status_t init_bus_pci(device_node* node, void** bus_cookie);
 
 extern void uninit_bus(void* bus_cookie);
@@ -669,6 +722,7 @@ void set_card_interrupt(void* controller, void (*handler)(void*),
 	void* cookie);
 
 extern mmc_bus_interface gSDHCIACPIDeviceModule;
+extern mmc_bus_interface gSDHCIFDTDeviceModule;
 extern mmc_bus_interface gSDHCIPCIDeviceModule;
 
 extern device_manager_info* gDeviceManager;
