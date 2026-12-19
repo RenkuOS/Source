@@ -133,6 +133,34 @@ add_safe_mode_settings(const char* settings)
 		return B_OK;
 
 	size_t length = strlen(settings);
+
+	// Append to an existing safemode settings entry if one is already present,
+	// because early kernel lookup (get_option_from_kernel_args()) stops at the
+	// first matching driver_settings_file entry.
+	for (driver_settings_file* file = gKernelArgs.driver_settings;
+			file != NULL; file = file->next) {
+		if (strcmp(file->name, B_SAFEMODE_DRIVER_SETTINGS) != 0)
+			continue;
+
+		bool needNewline = file->size > 0
+			&& file->buffer[file->size - 1] != '\n';
+		size_t newLength = file->size + (needNewline ? 1 : 0) + length;
+		char* buffer = (char*)kernel_args_malloc(newLength + 1);
+		if (buffer == NULL)
+			return B_NO_MEMORY;
+
+		memcpy(buffer, file->buffer, file->size);
+		size_t pos = file->size;
+		if (needNewline)
+			buffer[pos++] = '\n';
+		memcpy(buffer + pos, settings, length + 1);
+
+		kernel_args_free(file->buffer);
+		file->buffer = buffer;
+		file->size = newLength;
+		return B_OK;
+	}
+
 	char* buffer = (char*)kernel_args_malloc(length + 1);
 	if (buffer == NULL)
 		return B_NO_MEMORY;
