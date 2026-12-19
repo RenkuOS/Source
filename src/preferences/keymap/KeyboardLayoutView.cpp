@@ -663,6 +663,13 @@ KeyboardLayoutView::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case B_FONTS_UPDATED:
+			// keep a family picked in the Font menu, take the new size
+			fBaseFont.SetSize(be_plain_font->Size());
+			SetBaseFont(fBaseFont);
+			fSpecialFont = *be_fixed_font;
+			break;
+
 		default:
 			BView::MessageReceived(message);
 			break;

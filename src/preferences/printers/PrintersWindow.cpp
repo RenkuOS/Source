@@ -12,6 +12,8 @@
 
 #include <stdio.h>
 
+#include <algorithm>
+
 #include <Application.h>
 #include <Button.h>
 #include <Catalog.h>
@@ -228,6 +230,12 @@ PrintersWindow::MessageReceived(BMessage* msg)
 			}
 		}	break;
 
+		case B_FONTS_UPDATED:
+			// the views have their new fonts: size them as a new window would
+			_SetSizes();
+			Inherited::MessageReceived(msg);
+			break;
+
 		default:
 			Inherited::MessageReceived(msg);
 	}
@@ -337,9 +345,6 @@ PrintersWindow::_BuildGUI()
 		fPrinterListView, B_FOLLOW_ALL, B_WILL_DRAW | B_FRAME_EVENTS,
 		false, true, B_FANCY_BORDER);
 
-	printerScrollView->SetExplicitMinSize(
-		BSize(be_plain_font->Size() * 30, B_SIZE_UNSET));
-
 	float padding = be_control_look->DefaultItemSpacing();
 
 	BLayoutBuilder::Group<>(printersBox, B_HORIZONTAL, padding)
@@ -395,14 +400,32 @@ PrintersWindow::_BuildGUI()
 		.AddStrut(B_USE_DEFAULT_SPACING)
 		.Add(fJobsBox);
 
-		// There is a better solution?
-	Layout(true);
-	if (fPrintTestPage->Bounds().Width() > fRestart->Bounds().Width())
-		fRestart->SetExplicitMinSize(
-			BSize(fPrintTestPage->Bounds().Width(), B_SIZE_UNSET));
-	else
-		fPrintTestPage->SetExplicitMinSize(
-			BSize(fRestart->Bounds().Width(), B_SIZE_UNSET));
+	_SetSizes();
+}
+
+
+/*!	Sets the sizes that follow the font, as in a window made with the fonts
+	there are now.
+*/
+void
+PrintersWindow::_SetSizes()
+{
+	BView* printerScrollView = FindView("printer_scroller");
+	if (printerScrollView != NULL) {
+		printerScrollView->SetExplicitMinSize(
+			BSize(be_plain_font->Size() * 30, B_SIZE_UNSET));
+	}
+
+	// the buttons of both boxes are as wide as the widest of them
+	BView* buttons[] = { FindView("add"), fRemove, fMakeDefault,
+		fPrintTestPage, fCancel, fRestart };
+	float width = 0;
+	for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); i++) {
+		if (buttons[i] != NULL)
+			width = std::max(width, buttons[i]->PreferredSize().Width());
+	}
+	fPrintTestPage->SetExplicitMinSize(BSize(width, B_SIZE_UNSET));
+	fRestart->SetExplicitMinSize(BSize(width, B_SIZE_UNSET));
 }
 
 

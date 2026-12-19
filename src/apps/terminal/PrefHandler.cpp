@@ -16,6 +16,7 @@
 
 #include "PrefHandler.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +29,7 @@
 #include <File.h>
 #include <Font.h>
 #include <GraphicsDefs.h>
+#include <InterfaceDefs.h>
 #include <Locale.h>
 #include <Message.h>
 #include <NodeInfo.h>
@@ -497,7 +499,8 @@ PrefHandler::_ConfirmFont(const BFont *fallbackFont)
 	fallbackFont->GetFamilyAndStyle(&family, &style);
 	setString(PREF_HALF_FONT_FAMILY, family);
 	setString(PREF_HALF_FONT_STYLE, style);
-	setInt32(PREF_HALF_FONT_SIZE, fallbackFont->Size());
+	setInt32(PREF_HALF_FONT_SIZE, roundf(fallbackFont->Size() / ui_scale()));
+		// the size at 100%, as it is shown at the scale
 }
 
 

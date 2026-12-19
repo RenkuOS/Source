@@ -39,6 +39,7 @@ public:
 private:
 	ScreenSettings*	fSettings;
 	void		_BuildGUI();
+	void		_SetSizes();
 	bool		_IsSelected(PrinterItem* printer);
 	void		_UpdatePrinterButtons();
 	void		_UpdateJobButtons();

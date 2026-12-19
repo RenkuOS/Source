@@ -359,6 +359,7 @@ private:
 	friend class BackgroundView;
 
 	void _UpdateSelectionMIMEInfo();
+	void _UpdateCountViewMinSize();
 	void _AddFolderIcon();
 	void _PassMessageToAddOn(BMessage*);
 	void _NewTemplateSubmenu(entry_ref);

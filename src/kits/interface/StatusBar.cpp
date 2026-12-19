@@ -12,6 +12,8 @@
 /*! BStatusBar displays a "percentage-of-completion" gauge. */
 #include <StatusBar.h>
 
+#include <algorithm>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +25,40 @@
 #include <Region.h>
 
 #include <binary_compatibility/Interface.h>
+
+
+/*!	The height of the label row above the bar of \a view, worked out at 100%
+	and scaled at the user interface scale, so that the bar sits as low as
+	at 100%, scaled.
+*/
+static float
+label_height(const BView* view)
+{
+	font_height fontHeight;
+	view->GetFontHeight(&fontHeight);
+	float height = ceilf(fontHeight.ascent + fontHeight.descent) + 6;
+
+	const float scale = ui_scale();
+	if (scale != 1.0f) {
+		BFont font;
+		view->GetFont(&font);
+		font.SetSize(font.Size() / scale);
+		font.GetHeight(&fontHeight);
+		height = std::max(height, roundf((ceilf(fontHeight.ascent
+			+ fontHeight.descent) + 6) * scale));
+	}
+	return height;
+}
+
+
+/*!	The width of the bar's frame: its two lines are each as wide as the
+	control look draws them, the 100% pixel scaled and rounded down.
+*/
+static float
+frame_width()
+{
+	return floorf(2 * std::max(1.0f, ui_scale()) + 0.001f);
+}
 
 enum internalFlags {
 	kCustomBarColor = 1
@@ -207,11 +243,8 @@ BStatusBar::GetPreferredSize(float* _width, float* _height)
 
 	if (_height) {
 		float labelHeight = 0;
-		if (_HasText()) {
-			font_height fontHeight;
-			GetFontHeight(&fontHeight);
-			labelHeight = ceilf(fontHeight.ascent + fontHeight.descent) + 6;
-		}
+		if (_HasText())
+			labelHeight = label_height(this);
 
 		*_height = labelHeight + BarHeight();
 	}
@@ -283,7 +316,8 @@ BStatusBar::Draw(BRect updateRect)
 	font_height fontHeight;
 	GetFontHeight(&fontHeight);
 	BRect barFrame = _BarFrame(&fontHeight);
-	BRect outerFrame = barFrame.InsetByCopy(-2, -2);
+	const float frameWidth = frame_width();
+	BRect outerFrame = barFrame.InsetByCopy(-frameWidth, -frameWidth);
 
 	BRegion background(updateRect);
 	background.Exclude(outerFrame);
@@ -575,12 +609,24 @@ BStatusBar::BarColor() const
 float
 BStatusBar::BarHeight() const
 {
-	if (!fCustomBarHeight && fBarHeight == -1) {
-		// the default bar height is as height as the label
+	if (!fCustomBarHeight) {
+		// the default bar height is as height as the label; at least its
+		// 100% height scaled at the user interface scale. Worked out each
+		// time, so that it follows font and scale changes.
 		font_height fontHeight;
 		GetFontHeight(&fontHeight);
-		const_cast<BStatusBar *>(this)->fBarHeight = fontHeight.ascent
-			+ fontHeight.descent + 5;
+		float height = fontHeight.ascent + fontHeight.descent + 5;
+
+		const float scale = ui_scale();
+		if (scale != 1.0f) {
+			BFont font;
+			GetFont(&font);
+			font.SetSize(font.Size() / scale);
+			font.GetHeight(&fontHeight);
+			height = std::max(height, roundf((ceilf(fontHeight.ascent
+				+ fontHeight.descent + 5) + 1) * scale) - 1);
+		}
+		const_cast<BStatusBar *>(this)->fBarHeight = height;
 	}
 
 	return ceilf(fBarHeight);
@@ -771,19 +817,15 @@ BStatusBar::_SetTextData(BString& text, const char* source,
 	Returns the inner bar frame without the surrounding bevel.
 */
 BRect
-BStatusBar::_BarFrame(const font_height* fontHeight) const
+BStatusBar::_BarFrame(const font_height*) const
 {
-	float top = 2;
-	if (_HasText()) {
-		if (fontHeight == NULL) {
-			font_height height;
-			GetFontHeight(&height);
-			top = ceilf(height.ascent + height.descent) + 6;
-		} else
-			top = ceilf(fontHeight->ascent + fontHeight->descent) + 6;
-	}
+	const float frameWidth = frame_width();
+	float top = frameWidth;
+	if (_HasText())
+		top = label_height(this);
 
-	return BRect(2, top, Bounds().right - 2, top + BarHeight() - 4);
+	return BRect(frameWidth, top, Bounds().right - frameWidth,
+		top + BarHeight() - 2 * frameWidth);
 }
 
 
