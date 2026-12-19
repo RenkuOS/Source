@@ -124,8 +124,33 @@ arm_get_fp(void)
 }
 
 
+/*!	Cleans the data cache lines covering the given range to the point of
+	coherency. The translation table walker does not necessarily look into the
+	L1 data cache (e.g. on Cortex-A9 without ACTLR.SMP), so page table updates
+	must be pushed out before they are used.
+*/
+static inline void
+arm_clean_dcache_range(const void* address, size_t size)
+{
+	uint32 ctr;
+	asm volatile ("mrc p15, 0, %0, c0, c0, 1" : "=r" (ctr));
+	addr_t lineSize = 4 << ((ctr >> 16) & 0xf);
+
+	addr_t line = (addr_t)address & ~(lineSize - 1);
+	addr_t end = (addr_t)address + size;
+	dsb();
+	for (; line < end; line += lineSize)
+		asm volatile ("mcr p15, 0, %0, c7, c10, 1" : : "r" (line) : "memory");
+	dsb();
+}
+
+
 void arch_cpu_invalidate_TLB_page(addr_t page);
 void arm_sync_icache_page(phys_addr_t physicalAddress);
+status_t arm_clean_dcache_range_pou(addr_t start, addr_t end,
+	addr_t lineSize, void (**faultHandler)(void));
+void arm_local_tlb_invalidate(void);
+void arm_clean_invalidate_dcache_all(void);
 
 static inline void
 arch_cpu_pause(void)

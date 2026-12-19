@@ -81,6 +81,9 @@ ARMPagingStructures32Bit::Init(page_directory_entry* virtualPageDir,
 				NUM_KERNEL_PGDIR_ENTS * sizeof(page_directory_entry));
 		}
 
+		arm_clean_dcache_range(pgdir_virt,
+			ARM_MMU_L1_TABLE_ENTRY_COUNT * sizeof(page_directory_entry));
+
 		sPagingStructuresList.Add(this);
 
 		release_spinlock(&sPagingStructuresListLock);
@@ -127,6 +130,8 @@ ARMPagingStructures32Bit::UpdateAllPageDirs(int index,
 	InterruptsSpinLocker locker(sPagingStructuresListLock);
 
 	PagingStructuresList::ConstIterator it = sPagingStructuresList.GetIterator();
-	while (ARMPagingStructures32Bit* info = it.Next())
+	while (ARMPagingStructures32Bit* info = it.Next()) {
 		info->pgdir_virt[index] = entry;
+		arm_clean_dcache_range(&info->pgdir_virt[index], sizeof(entry));
+	}
 }
