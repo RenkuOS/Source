@@ -398,6 +398,9 @@ MouseDevice::_ControlThread()
 
 #if USE_REGULAR_INTERVAL
 		snooze_until(nextTransferTime, B_SYSTEM_TIMEBASE);
+		bigtime_t now = system_time();
+		if (now > nextTransferTime)
+			nextTransferTime = now;
 		nextTransferTime += kTransferDelay;
 #endif
 

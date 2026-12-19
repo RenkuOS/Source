@@ -74,6 +74,7 @@ class PadBlocker : public BInputServerFilter
 	private:
 		bigtime_t 			_lastKeyUp; //timestamp of last B_KEY_DOWN
 		bigtime_t 			_threshold;
+		bool				_blockedButtonDown;
 		status_t			GetSettingsPath(BPath& path);
 };
 
@@ -93,6 +94,7 @@ PadBlocker::PadBlocker()
 {
 	_lastKeyUp = 0;
 	_threshold = 300; //~one third of a second?
+	_blockedButtonDown = false;
 
 	touchpad_settings settings;
 
@@ -179,7 +181,51 @@ filter_result PadBlocker::Filter(BMessage *message, BList *outList)
 			bigtime_t now = system_time();
 			// if less than the threshold has passed, tell input server
 			// to ignore this message
-			if ((now - _lastKeyUp) < _threshold) res = B_SKIP_MESSAGE;
+			if ((now - _lastKeyUp) < _threshold) {
+				_blockedButtonDown = true;
+				res = B_SKIP_MESSAGE;
+			}
+			break;
+		}
+
+		case B_MOUSE_UP:
+		{
+			int32 device;
+			if (!_blockedButtonDown)
+				break;
+
+			if (message->FindInt32("be:device_subtype", &device) != B_OK
+				|| device != B_TOUCHPAD_POINTING_DEVICE)
+				break;
+
+			int32 buttons = 0;
+			message->FindInt32("buttons", &buttons);
+			if (buttons == 0)
+				_blockedButtonDown = false;
+			res = B_SKIP_MESSAGE;
+			break;
+		}
+
+		case B_MOUSE_MOVED:
+		{
+			int32 device;
+			if (_threshold == 0)
+				break;
+
+			if (message->FindInt32("be:device_subtype", &device) != B_OK
+				|| device != B_TOUCHPAD_POINTING_DEVICE)
+				break;
+
+			// Suppress accidental palm brushes while typing, but never
+			// interrupt an active button drag.
+			int32 buttons = 0;
+			message->FindInt32("buttons", &buttons);
+			if (buttons != 0)
+				break;
+
+			bigtime_t now = system_time();
+			if ((now - _lastKeyUp) < _threshold)
+				res = B_SKIP_MESSAGE;
 			break;
 		}
 
