@@ -141,6 +141,8 @@ static void sta_flush_table(struct sta_table *);
 #define	MATCH_MESHID		0x20000	/* meshid mismatch */
 static int match_bss(struct ieee80211vap *,
 	const struct ieee80211_scan_state *, struct sta_entry *, int);
+static int match_ssid(const uint8_t *, int,
+	const struct ieee80211_scan_ssid[]);
 static void adhoc_age(struct ieee80211_scan_state *);
 
 static __inline int
@@ -412,8 +414,35 @@ found:
 	 * If looking for a quick choice and nothing's
 	 * been found check here.
 	 */
-	if (PICK1ST(ss) && match_bss(vap, ss, se, IEEE80211_MSG_SCAN) == 0)
-		ss->ss_flags |= IEEE80211_SCAN_GOTPICK;
+	if (PICK1ST(ss)) {
+#ifdef __HAIKU__
+		/*
+		 * IEEE80211_IOC_HAIKU_SCAN_HINT narrows a running scan under
+		 * the com lock, which is not held here: it stores the SSID,
+		 * then ss_nssid, then the flags, with a write barrier after
+		 * each.  Read them in the opposite order.
+		 */
+		rmb();
+		if ((ss->ss_flags & IEEE80211_SCAN_NOJOIN) != 0 &&
+		    ss->ss_nssid > 0) {
+			rmb();
+			/*
+			 * For NOJOIN early-stop scans (e.g. boot fast-path),
+			 * wpa_supplicant performs security matching later so
+			 * match ESS + SSID without requiring IEEE80211_F_PRIVACY.
+			 * When a 5 GHz hint is active, do not stop on a 2.4 GHz
+			 * AP before checking the hinted 5 GHz channel.
+			 */
+			if ((ise->se_capinfo & IEEE80211_CAPINFO_ESS) != 0 &&
+			    (vap->iv_scan_hint_freq < 4900 ||
+			     curchan->ic_freq >= 4900) &&
+			    match_ssid(ise->se_ssid, ss->ss_nssid, ss->ss_ssid))
+				ss->ss_flags |= IEEE80211_SCAN_GOTPICK;
+		} else
+#endif
+		if (match_bss(vap, ss, se, IEEE80211_MSG_SCAN) == 0)
+			ss->ss_flags |= IEEE80211_SCAN_GOTPICK;
+	}
 
 	return 1;
 #undef PICK1ST
@@ -709,7 +738,8 @@ makescanlist(struct ieee80211_scan_state *ss, struct ieee80211vap *vap,
 	ss->ss_last = 0;
 
 	/*
-	 * Group channels by band starting with the current/last BSS band so dual-band radios perform at most one band
+	 * Group channels by band starting with the current/last BSS band (or
+	 * persisted boot hint) so dual-band radios perform at most one band
 	 * switch per scan instead of repeatedly toggling 2.4 GHz <-> 5 GHz.
 	 */
 	prefchan = ic->ic_bsschan;
@@ -717,6 +747,11 @@ makescanlist(struct ieee80211_scan_state *ss, struct ieee80211vap *vap,
 	if (prefchan != NULL && prefchan != IEEE80211_CHAN_ANYC) {
 		preffreq = prefchan->ic_freq;
 		prefer_5ghz = IEEE80211_IS_CHAN_5GHZ(prefchan) ? 1 : 0;
+#ifdef __HAIKU__
+	} else if (vap->iv_scan_hint_freq != 0) {
+		preffreq = vap->iv_scan_hint_freq;
+		prefer_5ghz = (preffreq >= 4900) ? 1 : 0;
+#endif
 	} else {
 		prefchan = ic->ic_curchan;
 		if (prefchan != NULL && prefchan != IEEE80211_CHAN_ANYC) {
@@ -1407,6 +1442,10 @@ notfound:
 		st->st_newscan = 1;
 		return 0;			/* restart scan */
 	}
+#ifdef __HAIKU__
+	if (ss->ss_flags & IEEE80211_SCAN_NOJOIN)
+		return sta_has_fresh_match(ss);
+#endif
 	selbs = select_bss(ss, vap, IEEE80211_MSG_SCAN);
 	if (ss->ss_flags & IEEE80211_SCAN_NOJOIN)
 		return (selbs != NULL);

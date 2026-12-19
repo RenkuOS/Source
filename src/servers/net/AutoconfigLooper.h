@@ -23,6 +23,9 @@ class SLAACClient;
 static const uint32 kMsgUserJoiningNetwork = 'ujnw';
 // from the net_server: the interface got its address by DHCP
 static const uint32 kMsgInterfaceConfigured = 'ifcf';
+// from the net_server: the auto join asked for with "started" found no
+// network to join
+static const uint32 kMsgAutoJoinNotStarted = 'ajns';
 
 class AutoconfigLooper : public BLooper {
 public:

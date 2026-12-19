@@ -141,6 +141,8 @@ private:
 									const BNetworkAddress* address = NULL,
 									const char* name = NULL);
 			void				_RememberNetwork(const BMessage& message);
+			void				_ApplyWifiScanHint(const char* device);
+			void				_SaveWifiScanHint(const char* device);
 			void				_InterfaceConfigured(const char* device);
 			status_t			_LeaveNetwork(const BMessage& message);
 
@@ -181,6 +183,198 @@ set_80211(const char* name, int32 type, void* data,
 		return errno;
 
 	return B_OK;
+}
+
+
+static status_t
+get_80211(const char* name, int32 type, void* data, int32 length)
+{
+	FileDescriptorCloser socket(::socket(AF_INET, SOCK_DGRAM, 0));
+	if (!socket.IsSet())
+		return errno;
+
+	struct ieee80211req ireq;
+	memset(&ireq, 0, sizeof(ireq));
+	strlcpy(ireq.i_name, name, IF_NAMESIZE);
+	ireq.i_type = type;
+	ireq.i_len = length;
+	ireq.i_data = data;
+
+	if (ioctl(socket.Get(), SIOCG80211, &ireq, sizeof(struct ieee80211req))
+		< 0)
+		return errno;
+
+	return B_OK;
+}
+
+
+static bool
+wifi_hint_path(BPath& path)
+{
+	return find_directory(B_SYSTEM_CACHE_DIRECTORY, &path, true) == B_OK
+		&& path.Append("net_server_wifi_hint") == B_OK;
+}
+
+
+static bool
+valid_wifi_hint_token(const char* text, size_t maxLength)
+{
+	if (text == NULL || text[0] == '\0')
+		return false;
+	size_t length = 0;
+	for (; text[length] != '\0'; length++) {
+		unsigned char c = (unsigned char)text[length];
+		if (c < 0x20 || c == 0x7f || c == '\t')
+			return false;
+		if (length >= maxLength)
+			return false;
+	}
+	return length > 0;
+}
+
+
+static bool
+parse_wifi_hint_line(char* line, const char*& outDevice, uint16& outFreq,
+	const char*& outSsid)
+{
+	size_t len = strlen(line);
+	while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+		line[--len] = '\0';
+
+	char* tab1 = strchr(line, '\t');
+	if (tab1 == NULL)
+		return false;
+	*tab1++ = '\0';
+	char* tab2 = strchr(tab1, '\t');
+	if (tab2 == NULL)
+		return false;
+	*tab2++ = '\0';
+
+	char* end = NULL;
+	long freq = strtol(tab1, &end, 10);
+	if (end == tab1 || *end != '\0' || freq < 2300 || freq > 6000)
+		return false;
+	if (!valid_wifi_hint_token(line, IF_NAMESIZE - 1)
+		|| !valid_wifi_hint_token(tab2, IEEE80211_NWID_LEN))
+		return false;
+
+	outDevice = line;
+	outFreq = (uint16)freq;
+	outSsid = tab2;
+	return true;
+}
+
+
+static bool
+load_wifi_hint(const char* device, uint16& outFreq, BString& outSsid)
+{
+	if (!valid_wifi_hint_token(device, IF_NAMESIZE - 1))
+		return false;
+
+	BPath path;
+	if (!wifi_hint_path(path))
+		return false;
+
+	int fd = open(path.Path(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	FILE* file = fdopen(fd, "r");
+	if (file == NULL) {
+		close(fd);
+		return false;
+	}
+
+	bool found = false;
+	char line[256];
+	int32 count = 0;
+	while (count < 64 && fgets(line, sizeof(line), file) != NULL) {
+		count++;
+		const char* parsedDevice = NULL;
+		const char* parsedSsid = NULL;
+		uint16 parsedFreq = 0;
+		if (!parse_wifi_hint_line(line, parsedDevice, parsedFreq, parsedSsid)
+			|| strcmp(parsedDevice, device) != 0)
+			continue;
+
+		outFreq = parsedFreq;
+		outSsid = parsedSsid;
+		found = true;
+		break;
+	}
+	fclose(file);
+	return found;
+}
+
+
+static void
+save_wifi_hint(const char* device, uint16 freq, const char* ssid)
+{
+	if (!valid_wifi_hint_token(device, IF_NAMESIZE - 1)
+		|| freq < 2300 || freq > 6000
+		|| !valid_wifi_hint_token(ssid, IEEE80211_NWID_LEN)) {
+		return;
+	}
+
+	BPath path;
+	if (!wifi_hint_path(path))
+		return;
+
+	typedef std::map<std::string, std::pair<uint16, std::string> > HintMap;
+	HintMap hints;
+	int inFd = open(path.Path(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (inFd >= 0) {
+		FILE* file = fdopen(inFd, "r");
+		if (file == NULL) {
+			close(inFd);
+		} else {
+			char line[256];
+			while (hints.size() < 64
+				&& fgets(line, sizeof(line), file) != NULL) {
+				const char* parsedDevice = NULL;
+				const char* parsedSsid = NULL;
+				uint16 parsedFreq = 0;
+				if (!parse_wifi_hint_line(line, parsedDevice, parsedFreq,
+						parsedSsid))
+					continue;
+				hints[parsedDevice] = std::make_pair(parsedFreq,
+					std::string(parsedSsid));
+			}
+			fclose(file);
+		}
+	}
+
+	HintMap::const_iterator existing = hints.find(device);
+	if (existing != hints.end() && existing->second.first == freq
+		&& existing->second.second == ssid) {
+		return;
+	}
+
+	hints[device] = std::make_pair(freq, std::string(ssid));
+
+	char temporary[B_PATH_NAME_LENGTH + 16];
+	snprintf(temporary, sizeof(temporary), "%s.new", path.Path());
+	unlink(temporary);
+	int outFd = open(temporary,
+		O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+	if (outFd < 0)
+		return;
+	FILE* out = fdopen(outFd, "w");
+	if (out == NULL) {
+		close(outFd);
+		unlink(temporary);
+		return;
+	}
+
+	for (HintMap::const_iterator it = hints.begin(); it != hints.end(); ++it) {
+		fprintf(out, "%s\t%u\t%s\n", it->first.c_str(),
+			(unsigned)it->second.first, it->second.second.c_str());
+	}
+
+	bool ok = fflush(out) == 0 && fsync(fileno(out)) == 0;
+	if (fclose(out) != 0)
+		ok = false;
+	if (!ok || rename(temporary, path.Path()) != 0)
+		unlink(temporary);
 }
 
 
@@ -302,7 +496,17 @@ NetServer::MessageReceived(BMessage* message)
 
 		case kMsgAutoJoinNetwork:
 		{
-			_AutoJoinNetwork(*message);
+			int64 started;
+			if (_AutoJoinNetwork(*message) != B_OK
+				&& message->FindInt64("started", &started) == B_OK) {
+				AutoconfigLooper* looper
+					= _LooperForDevice(message->GetString("device", ""));
+				if (looper != NULL) {
+					BMessage notStarted(kMsgAutoJoinNotStarted);
+					notStarted.AddInt64("started", started);
+					looper->PostMessage(&notStarted);
+				}
+			}
 			break;
 		}
 
@@ -701,6 +905,12 @@ NetServer::_ConfigureInterface(BMessage& message)
 					interface.Name(), networkName, strerror(status));
 			}
 		}
+	}
+
+	if (!autoConfigured && (interface.Flags() & IFF_UP) != 0) {
+		BNetworkDevice networkDevice(name);
+		if (networkDevice.IsWireless() && !networkDevice.HasLink())
+			_ApplyWifiScanHint(name);
 	}
 
 	if (!sawIPv6)
@@ -1670,6 +1880,74 @@ NetServer::_RememberNetwork(const BMessage& message)
 }
 
 
+void
+NetServer::_ApplyWifiScanHint(const char* device)
+{
+	uint16 freq = 0;
+	BString ssid;
+	if (!load_wifi_hint(device, freq, ssid))
+		return;
+
+	BMessage saved;
+	if (fSettings.GetNetwork(ssid.String(), saved) != B_OK)
+		return;
+	if (fCanceledJoins.find(join_key(device, ssid.String()))
+			!= fCanceledJoins.end()) {
+		return;
+	}
+
+	struct ieee80211_haiku_scan_hint hint;
+	memset(&hint, 0, sizeof(hint));
+	hint.i_freq = freq;
+	size_t ssidLength = ssid.Length();
+	if (ssidLength > IEEE80211_NWID_LEN)
+		ssidLength = IEEE80211_NWID_LEN;
+	hint.i_ssid_len = (uint8_t)ssidLength;
+	memcpy(hint.i_ssid, ssid.String(), ssidLength);
+
+	if (set_80211(device, IEEE80211_IOC_HAIKU_SCAN_HINT, &hint,
+			sizeof(hint)) == B_OK) {
+		syslog(LOG_INFO, "net_server: applied Wi-Fi scan hint for %s "
+			"(%u MHz, \"%s\")\n", device, (unsigned)freq, ssid.String());
+	}
+}
+
+
+void
+NetServer::_SaveWifiScanHint(const char* device)
+{
+	BNetworkDevice networkDevice(device);
+	if (!networkDevice.IsWireless() || !networkDevice.HasLink())
+		return;
+
+	wireless_network network;
+	uint32 cookie = 0;
+	if (networkDevice.GetNextAssociatedNetwork(cookie, network) != B_OK)
+		return;
+
+	size_t length = strnlen(network.name, sizeof(network.name));
+	if (length == 0)
+		return;
+	BString ssid(network.name, length);
+
+	BMessage saved;
+	if (fSettings.GetNetwork(ssid.String(), saved) != B_OK)
+		return;
+	if (network.authentication_mode > B_NETWORK_AUTHENTICATION_NONE
+		&& !saved.HasUInt32("authentication_mode")
+		&& !saved.HasString("password")) {
+		return;
+	}
+
+	struct ieee80211_channel chan;
+	memset(&chan, 0, sizeof(chan));
+	if (get_80211(device, IEEE80211_IOC_CURCHAN, &chan, sizeof(chan)) != B_OK)
+		return;
+
+	save_wifi_hint(device, chan.ic_freq, ssid.String());
+}
+
+
 /*!	The DHCP client configured \a device: whatever network it is on works. */
 void
 NetServer::_InterfaceConfigured(const char* device)
@@ -1680,6 +1958,8 @@ NetServer::_InterfaceConfigured(const char* device)
 		_RememberNetwork(pending->second);
 		fPendingJoins.erase(pending);
 	}
+
+	_SaveWifiScanHint(device);
 
 	AutoconfigLooper* looper = _LooperForDevice(device);
 	if (looper != NULL)
