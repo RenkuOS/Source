@@ -336,16 +336,25 @@ enum {
 	FLAG_DELETING				= 0x2000,
 	FLAG_POLICY_PENDING			= 0x4000,
 		// connect()'s SYN waits for the connection policy to decide
-	FLAG_AUTO_SEND_BUFFER_SIZE	= 0x8000
+	FLAG_AUTO_SEND_BUFFER_SIZE	= 0x8000,
 		// the send buffer grows with the connection (no SO_SNDBUF set)
+	FLAG_ECN_ENABLED			= 0x10000,
+		// negotiate ECN on connect(); cleared when a SYN retransmission
+		// suggests the path cannot cope with the ECN-setup flags
+	FLAG_ECN_NEGOTIATED			= 0x20000,
+		// the handshake established an ECN-capable connection (RFC 3168)
+	FLAG_ECN_ECHO				= 0x40000,
+		// congestion was signalled to us; echo ECE until the peer sends CWR
+	FLAG_ECN_CWR				= 0x80000,
+		// we reacted to congestion; owe the peer a CWR on new data
+	FLAG_CLOSE_REFERENCE		= 0x100000,
+		// Free() acquired the socket reference a full TIME_WAIT endpoint uses
+	FLAG_TIME_WAIT_EXPIRED		= 0x200000
+		// the full endpoint's 2MSL timer already fired
 };
 
 static const size_t kMaxAutoSendBufferSize = 4 * 1024 * 1024;
 	// the most the send buffer grows to by itself (like Linux's tcp_wmem)
-
-
-static const int kTimestampFactor = 1000;
-	// conversion factor between usec system time and msec tcp time
 
 
 static inline status_t
@@ -401,7 +410,7 @@ is_establishing(tcp_state state)
 static inline uint32
 tcp_now()
 {
-	return system_time() / kTimestampFactor;
+	return system_time() / TCP_TIMESTAMP_FACTOR;
 }
 
 
@@ -431,6 +440,8 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	:
 	ProtocolSocket(socket),
 	fManager(NULL),
+	fListenBacklog(0),
+	fSyncacheCount(0),
 	fOptions(0),
 	fSendWindowShift(0),
 	fReceiveWindowShift(0),
@@ -466,10 +477,12 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fSendSizingTimestamp(0),
 	fCongestionWindow(0),
 	fSlowStartThreshold(0),
+	fEcnReactionSequence(0),
 	fState(CLOSED),
-	fFlags(FLAG_OPTION_WINDOW_SCALE | FLAG_OPTION_TIMESTAMP
+	fFlags(FLAG_OPTION_WINDOW_SCALE | FLAG_OPTION_TIMESTAMP | FLAG_ECN_ENABLED
 		| FLAG_OPTION_SACK_PERMITTED | FLAG_AUTO_RECEIVE_BUFFER_SIZE
-		| FLAG_AUTO_SEND_BUFFER_SIZE)
+		| FLAG_AUTO_SEND_BUFFER_SIZE),
+	fTimeWaitCompressed(false)
 {
 	// TODO: to be replaced with a real read/write locking strategy!
 	mutex_init(&fLock, "tcp lock");
@@ -573,8 +586,10 @@ TCPEndpoint::Close()
 	TRACE("Close()");
 	T(APICall(this, "close"));
 
-	if (fState == LISTEN)
+	if (fState == LISTEN) {
 		delete_sem(fAcceptSemaphore);
+		fManager->RemoveSyncacheEntries(this);
+	}
 
 	if (fState == SYNCHRONIZE_SENT || fState == LISTEN) {
 		// TODO: what about linger in case of SYNCHRONIZE_SENT?
@@ -638,11 +653,16 @@ TCPEndpoint::Free()
 	if (fState <= SYNCHRONIZE_SENT)
 		return;
 
+	fFlags |= FLAG_CLOSED;
 	if ((fFlags & FLAG_DELETE_ON_CLOSE) == 0) {
-		// we'll be freed later when the 2MSL timer expires; FLAG_CLOSED stands
-		// for this reference, whoever releases it has to clear the flag
+		// A socket already in TIME_WAIT can move to the compressed hash
+		// before another reference is taken for the full-endpoint timer.
+		if (fState == TIME_WAIT && _CompressTimeWait())
+			return;
+
+		// we'll be freed later when the 2MSL timer expires
 		gSocketModule->acquire_socket(socket);
-		fFlags |= FLAG_CLOSED;
+		fFlags |= FLAG_CLOSE_REFERENCE;
 
 		// we are only interested in the timer, not in changing state
 		_EnterTimeWait();
@@ -676,6 +696,7 @@ TCPEndpoint::Connect(const sockaddr* address)
 	// otherwise endpoint is considered already connected
 	if (fState == LISTEN) {
 		// this socket is about to connect; remove pending connections in the backlog
+		fManager->RemoveSyncacheEntries(this);
 		gSocketModule->set_max_backlog(socket, 0);
 	} else if (fState == ESTABLISHED) {
 		return EISCONN;
@@ -852,6 +873,15 @@ TCPEndpoint::Listen(int count)
 		}
 	}
 
+	fListenBacklog = (uint32)count;
+	if (fListenBacklog > 256)
+		fListenBacklog = 256;
+
+	const uint32 backlogLimit = tcp_pending_backlog_limit(fListenBacklog);
+	const uint32 children
+		= (uint32)gSocketModule->count_children(socket);
+	fManager->RemoveSyncacheEntries(this,
+		children >= backlogLimit ? 0 : backlogLimit - children);
 	gSocketModule->set_max_backlog(socket, count);
 
 	fFlags |= FLAG_CAN_NOTIFY;
@@ -1291,6 +1321,51 @@ TCPEndpoint::_EnterTimeWait()
 }
 
 
+/*!	Replaces this endpoint's externally visible TIME_WAIT state by a compact
+	entry in the endpoint manager. This is only possible once the user has
+	closed the socket: before then the full endpoint still has to answer
+	socket calls. If Free() already acquired the full-endpoint timer
+	reference, marking DELETE_ON_CLOSE makes the input path drop it, just as
+	happens when that timer expires or RFC 6191 retires the endpoint.
+*/
+bool
+TCPEndpoint::_CompressTimeWait()
+{
+	if (fState != TIME_WAIT
+		|| (fFlags & (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE
+			| FLAG_TIME_WAIT_EXPIRED)) != FLAG_CLOSED
+		|| fTimeWaitCompressed) {
+		return false;
+	}
+
+	// SegmentReceived() compresses after arming the full-endpoint timer, and
+	// Free() compresses an endpoint that entered TIME_WAIT before closing.
+	// Cancelling the timer is what keeps its hook from releasing the close
+	// reference as well. If the hook is already running it owns that reference
+	// instead; compressing now would release the same reference twice.
+	// Preserve the full endpoint's remaining 2MSL deadline. Compression must
+	// not turn a socket the user held open in TIME_WAIT into a fresh 2MSL.
+	const bigtime_t expires = fTimeWaitTimer.due;
+	if (!gStackModule->cancel_timer(&fTimeWaitTimer))
+		return false;
+	T(TimerSet(this, "time-wait", -1));
+
+	if (!fManager->CompressTimeWait(this, expires,
+			(fFlags & FLAG_OPTION_TIMESTAMP) != 0,
+			(fFlags & FLAG_ECN_NEGOTIATED) != 0,
+			(fFlags & FLAG_ECN_ECHO) != 0)) {
+		const bigtime_t remaining = expires - system_time();
+		gStackModule->set_timer(&fTimeWaitTimer, remaining > 0 ? remaining : 0);
+		T(TimerSet(this, "time-wait", remaining > 0 ? remaining : 0));
+		return false;
+	}
+
+	if ((fFlags & FLAG_CLOSE_REFERENCE) != 0)
+		fFlags |= FLAG_DELETE_ON_CLOSE;
+	return true;
+}
+
+
 void
 TCPEndpoint::_UpdateTimeWait()
 {
@@ -1466,6 +1541,7 @@ TCPEndpoint::_DuplicateAcknowledge(tcp_segment_header &segment)
 			fRecover = fSendMax.Number() - 1;
 			fSlowStartThreshold = max_c(fPreviousFlightSize / 2, 2 * fSendMaxSegmentSize);
 			fCongestionWindow = fSlowStartThreshold + 3 * fSendMaxSegmentSize;
+			fEcnReactionSequence = fSendMax;
 			fSendNext = segment.acknowledge;
 			_SendQueued();
 			TRACE("_DuplicateAcknowledge(): packet sent under fast restransmit on the receipt of 3rd dup ack");
@@ -1777,6 +1853,18 @@ TCPEndpoint::_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 
 	_PrepareReceivePath(segment);
 
+	if ((segment.flags & (TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
+			| TCP_FLAG_CONGESTION_WINDOW_REDUCED))
+			== (TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
+				| TCP_FLAG_CONGESTION_WINDOW_REDUCED)) {
+		// the peer requests an ECN-capable connection (RFC 3168 6.1.1)
+		fFlags |= FLAG_ECN_NEGOTIATED;
+	}
+	segment.flags &= ~(TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
+		| TCP_FLAG_CONGESTION_WINDOW_REDUCED);
+		// these bits negotiate ECN on a SYN; they are not a congestion
+		// indication or response for the connection that is being created
+
 	// send SYN+ACK
 	status_t status = _SendAcknowledge();
 
@@ -1803,10 +1891,156 @@ TCPEndpoint::_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 }
 
 
+/*!	Materializes a completed SYN-cache entry as the endpoint accept() will
+	return. The compressed entry represents work the old path did in _Spawn()
+	before sending the first SYN-ACK; here that segment is already on the wire,
+	so the send-side sequence state is seeded as if it had just consumed the
+	SYN, while the receive path is still negotiated from a reconstruction of
+	the peer's original SYN.
+*/
+status_t
+TCPEndpoint::_SpawnFromSyncache(TCPEndpoint* parent,
+	const SyncacheEntry& entry, tcp_segment_header& segment, net_buffer* buffer,
+	int32& action)
+{
+	MutexLocker _(fLock);
+	action = DROP;
+
+	TRACE("SpawnFromSyncache()");
+	// Reset the local address, so a failure cannot leave an invalid
+	// address behind.
+	(*LocalAddress())->sa_len = 0;
+
+	status_t status = ProtocolSocket::Open();
+	if (status != B_OK) {
+		T(Error(this, "opening failed", __LINE__));
+		return status;
+	}
+
+	fState = SYNCHRONIZE_RECEIVED;
+	T(Spawn(parent, this));
+
+	fManager = parent->fManager;
+
+	status = fManager->BindChild(this, entry.LocalAddress());
+	if (status != B_OK) {
+		T(Error(this, "binding failed", __LINE__));
+		fState = CLOSED;
+		T(State(this));
+		return status;
+	}
+	status = _PrepareSendPath(entry.PeerAddress());
+	if (status != B_OK) {
+		T(Error(this, "prepare send faild", __LINE__));
+		fState = CLOSED;
+		T(State(this));
+		return status;
+	}
+
+	fOptions = parent->fOptions;
+	fAcceptSemaphore = parent->fAcceptSemaphore;
+	// an SO_SNDBUF set on the listening socket applies to its connections
+	fFlags = (fFlags & ~FLAG_AUTO_SEND_BUFFER_SIZE)
+		| (parent->fFlags & FLAG_AUTO_SEND_BUFFER_SIZE);
+
+	uint8 synchronizeFlags = TCP_FLAG_SYNCHRONIZE;
+	if ((entry.fFlags & SYNCACHE_OPTION_ECN) != 0) {
+		synchronizeFlags |= TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
+			| TCP_FLAG_CONGESTION_WINDOW_REDUCED;
+	}
+
+	tcp_segment_header synchronize(synchronizeFlags);
+	synchronize.sequence = entry.fInitialReceiveSequence;
+	synchronize.advertised_window = entry.fAdvertisedWindow;
+	synchronize.max_segment_size = entry.fPeerMaxSegmentSize;
+	synchronize.window_shift = entry.fPeerWindowShift;
+	synchronize.timestamp_value = entry.fPeerTimestamp;
+	if ((entry.fFlags & SYNCACHE_OPTIONS_ENABLED) != 0) {
+		if ((entry.fFlags & SYNCACHE_OPTION_WINDOW_SCALE) != 0)
+			synchronize.options |= TCP_HAS_WINDOW_SCALE;
+		if ((entry.fFlags & SYNCACHE_OPTION_TIMESTAMP) != 0)
+			synchronize.options |= TCP_HAS_TIMESTAMPS;
+		if ((entry.fFlags & SYNCACHE_OPTION_SACK_PERMITTED) != 0)
+			synchronize.options |= TCP_SACK_PERMITTED;
+	}
+
+	_PrepareReceivePath(synchronize);
+
+	// The peer only ever saw the SYN-ACK described by the entry. Reproduce
+	// the receive-window scaling it carried even if the listener's buffers
+	// were changed while the handshake was in flight.
+	if ((entry.fFlags & SYNCACHE_OPTION_WINDOW_SCALE) != 0)
+		fReceiveWindowShift = entry.fReceiveWindowShift;
+	else
+		fReceiveWindowShift = 0;
+
+	if ((entry.fFlags & SYNCACHE_OPTION_ECN) != 0)
+		fFlags |= FLAG_ECN_NEGOTIATED;
+
+	// The stateless SYN-ACK consumed the entry's ISS exactly as the first
+	// _PrepareAndSend() in _Spawn() would have.
+	fInitialSendSequence = entry.fInitialSendSequence;
+	fEcnReactionSequence = fInitialSendSequence;
+	fSendUnacknowledged = fInitialSendSequence;
+	fSendNext = fInitialSendSequence + 1;
+	fSendMax = fSendNext;
+	fSendUrgentOffset = fInitialSendSequence;
+	fRecover = fInitialSendSequence.Number();
+	fSendQueue.SetInitialSequence(fSendNext);
+
+	fLastAcknowledgeSent = entry.fInitialReceiveSequence + 1;
+	const uint8 advertisedShift
+		= (entry.fFlags & SYNCACHE_OPTION_WINDOW_SCALE) != 0
+			? entry.fReceiveWindowShift : 0;
+	const uint32 advertisedWindow = min_c((uint32)TCP_MAX_WINDOW,
+		entry.fReceiveBufferSize >> advertisedShift) << advertisedShift;
+	fReceiveMaxAdvertised = fReceiveNext + advertisedWindow;
+
+	action = _Receive(segment, buffer);
+	return B_OK;
+}
+
+
 int32
 TCPEndpoint::_ListenReceive(tcp_segment_header& segment, net_buffer* buffer)
 {
 	TRACE("ListenReceive()");
+
+	SyncacheEntry syncacheEntry;
+	switch (fManager->ProcessSyncacheSegment(segment, buffer, syncacheEntry)) {
+		case SYNCACHE_SEGMENT_COMPLETE: {
+			// The handshake is complete: only now pay for the full endpoint.
+			net_socket* newSocket;
+			if (gSocketModule->spawn_pending_socket(socket, &newSocket) < B_OK) {
+				T(Error(this, "spawning failed", __LINE__));
+				fManager->FinishSyncacheCompletion(syncacheEntry, false);
+				return DROP;
+			}
+
+			TCPEndpoint* child = (TCPEndpoint*)newSocket->first_protocol;
+			int32 action = DROP;
+			status_t status = child->_SpawnFromSyncache(this, syncacheEntry,
+				segment, buffer, action);
+			fManager->FinishSyncacheCompletion(syncacheEntry, status == B_OK);
+			// Defer set_aborted() until the child lock is released.
+			if (child->State() == CLOSED)
+				gSocketModule->set_aborted(newSocket);
+			return action;
+		}
+
+		case SYNCACHE_SEGMENT_RETRANSMIT:
+			fManager->SendSyncacheAcknowledge(syncacheEntry);
+			return DROP;
+
+		case SYNCACHE_SEGMENT_RESET:
+			return DROP | RESET;
+
+		case SYNCACHE_SEGMENT_DROP:
+			return DROP;
+
+		case SYNCACHE_SEGMENT_NONE:
+			break;
+	}
 
 	// Essentially, we accept only TCP_FLAG_SYNCHRONIZE in this state,
 	// but the error behaviour differs
@@ -1831,6 +2065,45 @@ TCPEndpoint::_ListenReceive(tcp_segment_header& segment, net_buffer* buffer)
 				break;
 		}
 	}
+
+	// A SYN carrying data cannot be compressed without queueing the payload
+	// as well. Keep the legacy eager endpoint for that corner case; ordinary
+	// SYNs, including the ones a flood consists of, only allocate an entry.
+	if (buffer->size == 0) {
+		int receiveMaxSegmentSize = _MaxSegmentSize(buffer->source);
+		net_route* route = gDatalinkModule->get_route(Domain(), buffer->source);
+		if (receiveMaxSegmentSize <= 0 || route == NULL) {
+			if (route != NULL)
+				gDatalinkModule->put_route(Domain(), route);
+			return DROP;
+		}
+
+		const bool local = (route->flags & RTF_LOCAL) != 0;
+		gDatalinkModule->put_route(Domain(), route);
+
+		uint8 receiveWindowShift = 0;
+		while (receiveWindowShift < TCP_MAX_WINDOW_SHIFT
+			&& (0xffffUL << receiveWindowShift) < socket->receive.buffer_size) {
+			receiveWindowShift++;
+		}
+		if (receiveWindowShift < 8 && !local)
+			receiveWindowShift = 8;
+
+		bool duplicate = false;
+		status_t status = fManager->InsertSyncache(this, segment, buffer,
+			receiveMaxSegmentSize, receiveWindowShift, socket->receive.buffer_size,
+			(fOptions & TCP_NOOPT) == 0, syncacheEntry, duplicate);
+		if (status == B_OK || duplicate)
+			fManager->SendSyncacheAcknowledge(syncacheEntry);
+		return DROP;
+	}
+
+	// SYNs carrying data still use eager endpoints. Apply the same combined
+	// backlog accounting to them before paying for the socket.
+	const uint32 backlogLimit = tcp_pending_backlog_limit(fListenBacklog);
+	const uint32 children = (uint32)gSocketModule->count_children(socket);
+	if (fManager->CountSyncacheEntries(this) + children >= backlogLimit)
+		return DROP;
 
 	// spawn new endpoint for accept()
 	net_socket* newSocket;
@@ -1884,6 +2157,18 @@ TCPEndpoint::_SynchronizeSentReceive(tcp_segment_header &segment,
 		fSendUnacknowledged = segment.acknowledge;
 	_PrepareReceivePath(segment);
 
+	if ((fFlags & FLAG_ECN_ENABLED) != 0
+		&& (segment.flags & TCP_FLAG_ACKNOWLEDGE) != 0
+		&& (segment.flags & TCP_FLAG_CONGESTION_NOTIFICATION_ECHO) != 0
+		&& (segment.flags & TCP_FLAG_CONGESTION_WINDOW_REDUCED) == 0) {
+		// the SYN-ACK agrees to an ECN-capable connection (RFC 3168 6.1.1)
+		fFlags |= FLAG_ECN_NEGOTIATED;
+	}
+	segment.flags &= ~(TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
+		| TCP_FLAG_CONGESTION_WINDOW_REDUCED);
+		// as on the passive side, these are negotiation bits on a SYN-ACK,
+		// not congestion signals for the connection that is being created
+
 	if (segment.flags & TCP_FLAG_ACKNOWLEDGE) {
 		_MarkEstablished();
 	} else {
@@ -1902,6 +2187,51 @@ TCPEndpoint::_SynchronizeSentReceive(tcp_segment_header &segment,
 		// we handled this flag now, it must not be set for further processing
 
 	return _Receive(segment, buffer) | IMMEDIATE_ACKNOWLEDGE;
+}
+
+
+/*!	Processes ECN state for a segment whose sequence number has been
+	accepted. ECE is a congestion signal only when carried by a valid ACK;
+	CE and CWR belong to the receive direction and are valid on any accepted
+	segment.
+*/
+void
+TCPEndpoint::_ProcessECN(tcp_segment_header& segment, net_buffer* buffer,
+	bool validAcknowledge)
+{
+	if ((fFlags & FLAG_ECN_NEGOTIATED) == 0)
+		return;
+
+	// the peer acknowledges our congestion response: stop echoing
+	if ((segment.flags & TCP_FLAG_CONGESTION_WINDOW_REDUCED) != 0)
+		fFlags &= ~FLAG_ECN_ECHO;
+
+	if ((buffer->buffer_flags & NET_BUFFER_CONGESTION_EXPERIENCED) != 0) {
+		// data we received was marked by a congested router: echo the
+		// indication back to the sender until it answers with CWR
+		fFlags |= FLAG_ECN_ECHO;
+	}
+
+	if (!validAcknowledge
+		|| (segment.flags & TCP_FLAG_CONGESTION_NOTIFICATION_ECHO) == 0
+		|| (fFlags & FLAG_RECOVERY) != 0
+		|| (fFlags & FLAG_ECN_CWR) != 0
+		|| fSendUnacknowledged < fEcnReactionSequence) {
+		return;
+	}
+
+	// the peer echoes congestion on data we sent: react like for a loss
+	// indication, but at most once per window of data -- the echo persists
+	// until our CWR, so the sequence and pending-CWR guards prevent one mark
+	// from halving the window repeatedly while no new data is available
+	uint32 flightSize = (fSendMax - fSendUnacknowledged).Number();
+	fSlowStartThreshold = max_c(flightSize / 2, 2 * fSendMaxSegmentSize);
+	if (fCongestionWindow > fSlowStartThreshold)
+		fCongestionWindow = fSlowStartThreshold;
+	fEcnReactionSequence = fSendMax;
+	fFlags |= FLAG_ECN_CWR;
+	TRACE("Receive(): ECN congestion echo, window reduced to %"
+		B_PRIu32, fCongestionWindow);
 }
 
 
@@ -1935,6 +2265,7 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 			// this is a pure acknowledge segment - we're on the sending end
 			if (fSendUnacknowledged < segment.acknowledge
 				&& fSendMax >= segment.acknowledge) {
+				_ProcessECN(segment, buffer, true);
 				_Acknowledged(segment);
 				return DROP;
 			}
@@ -1942,6 +2273,7 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 			&& fReceiveQueue.IsContiguous()
 			&& fReceiveQueue.Free() >= segmentLength
 			&& (fFlags & FLAG_NO_RECEIVE) == 0) {
+			_ProcessECN(segment, buffer, true);
 			if (_AddData(segment, buffer))
 				_NotifyReader();
 
@@ -2035,6 +2367,15 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 		// received a SYN within the data stream
 		return DROP | RESET;
 	}
+
+	const bool validAcknowledge
+		= (segment.flags & TCP_FLAG_ACKNOWLEDGE) != 0
+			&& segment.acknowledge >= fSendUnacknowledged
+			&& fSendMax >= segment.acknowledge;
+	// CE and CWR are receive-direction state and must be observed on every
+	// sequence-accepted segment, even when a reordered acknowledgement is
+	// stale. validAcknowledge only gates the ECE congestion reaction.
+	_ProcessECN(segment, buffer, validAcknowledge);
 
 	// TODO: Check this! Why do we advertize a window outside of what we should
 	// buffer?
@@ -2308,6 +2649,13 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 		(uint32)segment.advertised_window << fSendWindowShift, buffer));
 	int32 segmentAction = DROP;
 
+	if (fTimeWaitCompressed) {
+		// This reference was already in flight when the tuple moved to the
+		// compressed hash. Dropping one duplicate is preferable to letting the
+		// zombie endpoint diverge from the compact state that new input uses.
+		return DROP;
+	}
+
 	switch (fState) {
 		case LISTEN:
 			segmentAction = _ListenReceive(segment, buffer);
@@ -2354,12 +2702,14 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 		segmentAction &= ~RESET;
 	}
 
-	if ((fFlags & (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE))
-			== (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE)) {
-		// release the reference Free() acquired, but only once: more segments
-		// can arrive before the endpoint is gone
-		fFlags &= ~FLAG_CLOSED;
+	if (fState == TIME_WAIT)
+		_CompressTimeWait();
 
+	if ((fFlags & (FLAG_CLOSE_REFERENCE | FLAG_DELETE_ON_CLOSE))
+			== (FLAG_CLOSE_REFERENCE | FLAG_DELETE_ON_CLOSE)) {
+		// release the reference Free() acquired, but only once: more
+		// segments can arrive before the endpoint is gone
+		fFlags &= ~FLAG_CLOSE_REFERENCE;
 		locker.Unlock();
 		if (gSocketModule->release_socket(socket))
 			segmentAction |= DELETED_ENDPOINT;
@@ -2406,10 +2756,17 @@ TCPEndpoint::_PrepareSendSegment()
 
 		case SYNCHRONIZE_SENT:
 			flags = TCP_FLAG_SYNCHRONIZE;
+			if ((fFlags & FLAG_ECN_ENABLED) != 0) {
+				// request an ECN-capable connection (RFC 3168 6.1.1)
+				flags |= TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
+					| TCP_FLAG_CONGESTION_WINDOW_REDUCED;
+			}
 			break;
 
 		case SYNCHRONIZE_RECEIVED:
 			flags = TCP_FLAG_SYNCHRONIZE | TCP_FLAG_ACKNOWLEDGE;
+			if ((fFlags & FLAG_ECN_NEGOTIATED) != 0)
+				flags |= TCP_FLAG_CONGESTION_NOTIFICATION_ECHO;
 			break;
 
 		case ESTABLISHED:
@@ -2424,6 +2781,12 @@ TCPEndpoint::_PrepareSendSegment()
 		default:
 			break;
 	}
+
+	// echo congestion indications back to the sender until it acknowledges
+	// the reduction with CWR -- but never on a SYN, where the bit is part of
+	// the ECN negotiation instead of the echo
+	if ((fFlags & FLAG_ECN_ECHO) != 0 && (flags & TCP_FLAG_SYNCHRONIZE) == 0)
+		flags |= TCP_FLAG_CONGESTION_NOTIFICATION_ECHO;
 
 	tcp_segment_header segment(flags);
 
@@ -2505,6 +2868,19 @@ TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
 
 	PROBE(buffer, sendWindow);
 
+	bool sendCongestionWindowReduced = false;
+	if ((fFlags & FLAG_ECN_NEGOTIATED) != 0 && buffer->size > 0 && !isRetransmit) {
+		// RFC 3168: only data packets are marked ECT(0), and retransmissions
+		// never are -- a forged congestion indication on a retransmission
+		// would be an attack vector with no robustness benefit
+		buffer->buffer_flags |= NET_BUFFER_MARK_ECT;
+		if ((fFlags & FLAG_ECN_CWR) != 0) {
+			// the first new data segment after the reduction carries CWR
+			segment.flags |= TCP_FLAG_CONGESTION_WINDOW_REDUCED;
+			sendCongestionWindowReduced = true;
+		}
+	}
+
 	status_t status = add_tcp_header(AddressModule(), segment, buffer);
 	if (status != B_OK) {
 		gBufferModule->free(buffer);
@@ -2525,6 +2901,9 @@ TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
 		gBufferModule->free(buffer);
 		return status;
 	}
+
+	if (sendCongestionWindowReduced)
+		fFlags &= ~FLAG_ECN_CWR;
 
 	fSendNext += size;
 	if (fSendMax < fSendNext)
@@ -2848,7 +3227,7 @@ TCPEndpoint::_SendQueued(bool force)
 
 		length -= segmentLength;
 		segment.flags &= ~(TCP_FLAG_SYNCHRONIZE | TCP_FLAG_RESET
-			| TCP_FLAG_FINISH);
+			| TCP_FLAG_FINISH | TCP_FLAG_CONGESTION_WINDOW_REDUCED);
 
 		if (retransmit)
 			break;
@@ -2890,6 +3269,7 @@ TCPEndpoint::_PrepareSendPath(const sockaddr* peer)
 	fSendMax = fInitialSendSequence;
 	fSendUrgentOffset = fInitialSendSequence;
 	fRecover = fInitialSendSequence.Number();
+	fEcnReactionSequence = fInitialSendSequence;
 
 	// we are counting the SYN here
 	fSendQueue.SetInitialSequence(fSendNext + 1);
@@ -3056,6 +3436,7 @@ TCPEndpoint::_Retransmit()
 		fCongestionWindow = fSendMaxSegmentSize;
 	} else {
 		_ResetSlowStart();
+		fEcnReactionSequence = fSendMax;
 		fDuplicateAcknowledgeCount = 0;
 		// Do exponential back off of the retransmit timeout
 		fRetransmitTimeout *= 2;
@@ -3065,6 +3446,9 @@ TCPEndpoint::_Retransmit()
 
 	fSendNext = fSendUnacknowledged;
 	if (fState == SYNCHRONIZE_SENT) {
+		fFlags &= ~FLAG_ECN_ENABLED;
+			// the first unanswered SYN may have been dropped by a middlebox
+			// that cannot cope with the ECN-setup flags -- retry without
 		if (_SendAcknowledge() == B_OK)
 			fRetransmitInitialCount++;
 		gStackModule->set_timer(&fRetransmitTimer, fRetransmitTimeout);
@@ -3135,7 +3519,7 @@ TCPEndpoint::_UpdateRoundTripTime(int32 roundTripTime, int32 expectedSamples)
 		fSmoothedRoundTripTime = roundTripTime;
 		fRoundTripVariation = roundTripTime / 2;
 		fRetransmitTimeout = (fSmoothedRoundTripTime + max_c(100, fRoundTripVariation * 4))
-				* kTimestampFactor;
+				* TCP_TIMESTAMP_FACTOR;
 	} else {
 		int32 delta = fSmoothedRoundTripTime - roundTripTime;
 		if (delta < 0)
@@ -3143,7 +3527,7 @@ TCPEndpoint::_UpdateRoundTripTime(int32 roundTripTime, int32 expectedSamples)
 		fRoundTripVariation += (delta - fRoundTripVariation) / (expectedSamples * 4);
 		fSmoothedRoundTripTime += (roundTripTime - fSmoothedRoundTripTime) / (expectedSamples * 8);
 		fRetransmitTimeout = (fSmoothedRoundTripTime + max_c(100, fRoundTripVariation * 4))
-			* kTimestampFactor;
+			* TCP_TIMESTAMP_FACTOR;
 	}
 
 	if (fRetransmitTimeout > TCP_MAX_RETRANSMIT_TIMEOUT)
@@ -3257,12 +3641,13 @@ TCPEndpoint::_TimeWaitTimer(net_timer* timer, void* _endpoint)
 	if (!locker.IsLocked() || (endpoint->fFlags & FLAG_DELETING) != 0)
 		return;
 
-	if ((endpoint->fFlags & FLAG_CLOSED) == 0) {
+	endpoint->fFlags |= FLAG_TIME_WAIT_EXPIRED;
+	if ((endpoint->fFlags & FLAG_CLOSE_REFERENCE) == 0) {
 		endpoint->fFlags |= FLAG_DELETE_ON_CLOSE;
 		return;
 	}
 
-	endpoint->fFlags &= ~FLAG_CLOSED;
+	endpoint->fFlags &= ~FLAG_CLOSE_REFERENCE;
 	locker.Unlock();
 
 	gSocketModule->release_socket(endpoint->socket);
