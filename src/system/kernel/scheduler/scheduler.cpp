@@ -19,6 +19,7 @@
 #include <AutoDeleter.h>
 #include <cpu.h>
 #include <debug.h>
+#include <driver_settings.h>
 #include <interrupts.h>
 #include <kernel.h>
 #include <kscheduler.h>
@@ -55,6 +56,7 @@ bool gSingleCore;
 bool gTrackCoreLoad;
 bool gBurstScheduling;
 bool gTrackCPULoad;
+bool gSleeperPenalty = true;
 
 }	// namespace Scheduler
 
@@ -161,6 +163,8 @@ scheduler_enqueue_in_run_queue(Thread *thread)
 
 	ThreadData* threadData = thread->scheduler_data;
 
+	if (!gSleeperPenalty)
+		threadData->CreditSleep();
 	if (threadData->ShouldCancelPenalty())
 		threadData->CancelPenalty();
 
@@ -790,6 +794,14 @@ scheduler_init()
 		gBurstScheduling ? "on" : "off");
 
 	scheduler_set_operation_mode(SCHEDULER_MODE_LOW_LATENCY);
+
+	// "scheduler_sleeper_penalty false" in the kernel settings stops
+	// lowering the priority of threads that block before their quantum ends
+	void* settings = load_driver_settings("kernel");
+	gSleeperPenalty = get_driver_boolean_parameter(settings,
+		"scheduler_sleeper_penalty", true, true);
+	unload_driver_settings(settings);
+	dprintf("scheduler: sleeper penalty %s\n", gSleeperPenalty ? "on" : "off");
 
 	init_debug_commands();
 
