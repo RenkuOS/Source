@@ -121,6 +121,7 @@ private:
 
 			// Latched physical clickpad button & press/release anti-jitter
 			uint8				fLatchedClickButton;
+			uint8				fLastRawButtons;
 			uint8				fPrevPhysicalButtons;
 			bigtime_t			fClickStabilizeUntil;
 			int32				fClickStabilizeAccumX;
@@ -130,6 +131,7 @@ private:
 			bool				fTwoFingerScrollBrokenOut;
 			uint32				fScrollStartX;
 			uint32				fScrollStartY;
+			bool				fWasMultiFinger;
 };
 
 
