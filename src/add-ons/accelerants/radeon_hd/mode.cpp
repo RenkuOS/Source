@@ -383,6 +383,16 @@ is_mode_supported(display_mode* mode)
 			case CONNECTOR_OBJECT_ID_HDMI_TYPE_A:
 				tmdsMaxKHz = info.dceMajor >= 6 ? 340000 : 165000;
 				break;
+			case CONNECTOR_OBJECT_ID_DISPLAYPORT:
+				// An HDMI or DVI sink on a dual-mode port, or behind a
+				// passive adapter, is driven with TMDS too (as Linux
+				// radeon_dp_mode_valid())
+				if (!connector->dualModeTMDS)
+					break;
+				tmdsMaxKHz = info.dceMajor >= 6
+					&& edid_is_hdmi_sink(&gDisplay[crtid]->edidData)
+					? 340000 : 165000;
+				break;
 		}
 		if (tmdsMaxKHz != 0 && pixelClock > tmdsMaxKHz) {
 			TRACE("%s: rejecting %" B_PRIu32 "x%" B_PRIu32 ", pixel clock %"

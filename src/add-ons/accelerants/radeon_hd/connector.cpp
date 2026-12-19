@@ -992,11 +992,12 @@ connector_is_dp(uint32 connectorIndex)
 {
 	connector_info* connector = gConnector[connectorIndex];
 
-	// Traditional DisplayPort connector, or DP over USBC
+	// Traditional DisplayPort connector, or DP over USBC, unless it drives
+	// an HDMI or DVI sink
 	if (connector->type == VIDEO_CONNECTOR_DP
 		|| connector->type == VIDEO_CONNECTOR_EDP
 		|| connector->type == VIDEO_CONNECTOR_USBC) {
-		return true;
+		return !connector->dualModeTMDS;
 	}
 
 	// DisplayPort bridge on external encoder
