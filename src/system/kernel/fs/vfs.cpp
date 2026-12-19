@@ -2963,6 +2963,10 @@ get_new_fd(struct fd_ops* ops, struct fs_mount* mount, struct vnode* vnode,
 			// FIFOs, and sockets specially, so we allow seeking all others.
 			default:
 				descriptor->pos = 0;
+				// A read from a character device (a terminal) may wait for a
+				// long time; it must not hold the position lock that a write
+				// to the same descriptor needs.
+				descriptor->atomic_pos = !S_ISCHR(vnode->Type());
 				break;
 		}
 	}
