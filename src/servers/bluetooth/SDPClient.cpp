@@ -242,13 +242,19 @@ SDPClient::_ParseAttrLists(BMallocIO* attrListsDataIO)
 
 	SDPDataIO attrLists(attrListsDataIO);
 	attrLists.ReadSeq();
+	if (attrLists.ReadingStatus() != B_OK)
+		return;
 
+	// A read that fails does not move on: stop at the first error, or a
+	// record longer than the data would be parsed forever.
 	size_t attrListSize = 0;
-	while ((attrListSize = attrLists.ReadSeq())) {
+	while ((attrListSize = attrLists.ReadSeq()) != 0
+		&& attrLists.ReadingStatus() == B_OK) {
 
 		off_t endPos = attrListsDataIO->Position() + attrListSize;
 		BMessage attrListMsg;
-		while (attrListsDataIO->Position() < endPos) {
+		while (attrListsDataIO->Position() < endPos
+			&& attrLists.ReadingStatus() == B_OK) {
 			uint16 attrID = attrLists.ReadNumber<uint16>();
 
 			// attribute id's strings are formated in hex to match the bluetooth specification
@@ -259,8 +265,9 @@ SDPClient::_ParseAttrLists(BMallocIO* attrListsDataIO)
 
 			attrLists.ParseNext(&attrListMsg, attrIdStr);
 		}
-		if (attrLists.ReadingStatus() == B_OK)
-			fRemoteDevice->services.AddMessage("service", &attrListMsg);
+		if (attrLists.ReadingStatus() != B_OK)
+			break;
+		fRemoteDevice->services.AddMessage("service", &attrListMsg);
 	}
 	TRACE_BT("SDP: Finished parsing\n");
 }
