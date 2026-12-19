@@ -336,8 +336,12 @@ send_command(hci_id hid, snet_buffer* snbuf)
 	bt_usb_dev* bdev = fetch_device(NULL, hid);
 	status_t err = B_OK;
 
-	if (bdev == NULL)
+	if (bdev == NULL) {
+		// the command is ours to free, as when the device is going away
+		if (snbuf != NULL)
+			snb_free(snbuf);
 		return B_ERROR;
+	}
 
 	// TODO: check if device is actually ready for this
 	// TODO: mutex
