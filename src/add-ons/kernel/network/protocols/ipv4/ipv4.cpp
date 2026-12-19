@@ -107,6 +107,7 @@ private:
 			struct ipv4_packet_key fKey;
 			uint32				fIndex;
 			bool				fReceivedLastFragment;
+			bool				fCongestionExperienced;
 			uint16				fLastFragmentEnd;
 			int32				fBytesLeft;
 			int32				fMemory;
@@ -313,6 +314,7 @@ FragmentPacket::FragmentPacket(const ipv4_packet_key& key)
 	fKey(key),
 	fIndex(0),
 	fReceivedLastFragment(false),
+	fCongestionExperienced(false),
 	fLastFragmentEnd(0),
 	fBytesLeft(IP_MAXPACKET),
 	fMemory(0),
@@ -342,6 +344,9 @@ status_t
 FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 	bool lastFragment)
 {
+	if ((buffer->buffer_flags & NET_BUFFER_CONGESTION_EXPERIENCED) != 0)
+		fCongestionExperienced = true;
+
 	// The timer is started once when the packet is created; it is not
 	// restarted here, so that a trickle of fragments cannot keep a packet
 	// alive forever.
@@ -564,6 +569,8 @@ FragmentPacket::Reassemble(net_buffer* to)
 
 	to->index = fIndex;
 		// reset the buffer's device index
+	if (fCongestionExperienced)
+		to->buffer_flags |= NET_BUFFER_CONGESTION_EXPERIENCED;
 
 	return B_OK;
 }
@@ -1857,6 +1864,9 @@ ipv4_send_routed_data(net_protocol* _protocol, struct net_route* route,
 		header->version = IPV4_VERSION;
 		header->header_length = sizeof(ipv4_header) / 4;
 		header->service_type = protocol ? protocol->service_type : 0;
+		if ((buffer->buffer_flags & NET_BUFFER_MARK_ECT) != 0)
+			header->service_type = (header->service_type & ~0x03) | 0x02;
+			// ECN field set to ECT(0) (RFC 3168)
 		header->total_length = htons(buffer->size);
 		header->id = htons(atomic_add(&sPacketID, 1));
 		header->fragment_offset = 0;
@@ -2140,6 +2150,9 @@ ipv4_receive_data(net_buffer* buffer)
 			buffer->msg_flags |= matchedAddressType;
 		}
 	}
+
+	if ((header.service_type & 0x03) == 0x03)
+		buffer->buffer_flags |= NET_BUFFER_CONGESTION_EXPERIENCED;
 
 	if (is_invalid_source_address(header.source, buffer, wasLocallyDelivered)) {
 		TRACE("  ipv4_receive_data(): invalid source address %x",
