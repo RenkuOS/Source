@@ -71,9 +71,7 @@
  * Porting of vWaitCRT1VerticalRetrace() (refcode/xgi_dac.c:633-657): wait
  * for a full retrace cycle (not yet in retrace -> enters retrace -> exits
  * retrace) via the standard VGA Input Status 1 register, bit 3
- * (IS_BIT_VERT_ACTIVE). Same I/O port as out_att()'s flip-flop reset
- * (relIO+0x5A / 0x3DA), already proven correct by the working CRTC/PLL
- * code in DisplayModes.cpp.
+ * (IS_BIT_VERT_ACTIVE).
  *
  * The refcode calls this from Volari_ShowCursor()/Volari_HideCursor()
  * (not from LoadCursorImage) - i.e. right after flipping the cursor
@@ -81,19 +79,20 @@
  * latches the enable/address bits at the next vblank, writing them
  * without ever waiting for one (as this code did before) could explain
  * why the cursor only shows up intermittently.
+ *
+ * Every in8()/out8() here is a GET_PIO/SET_PIO ioctl round-trip (see
+ * accelerant.h), so polling this bit directly from here - up to 0x10000
+ * times per phase, twice - cost up to ~131000 ioctl calls per show/hide.
+ * The actual poll loop now runs in the kernel driver (XGI_WAIT_VRETRACE,
+ * driver.cpp), bounded by wall-clock time instead of an iteration count;
+ * this is a single ioctl regardless of how long the wait takes.
  */
 static void
 xgi_wait_vertical_retrace(void)
 {
-	uint16 relIO = gInfo.sharedInfo->ioBase;
-	uint16 pStat = (relIO != 0) ? (relIO + 0x5A) : 0x3DA;
-	int32 count = 0x10000;
-
-	while (--count > 0 && !(in8(pStat) & 0x08))
-		;
-	count = 0x10000;
-	while (--count > 0 && (in8(pStat) & 0x08))
-		;
+	XgiWaitVretrace wv;
+	wv.magic = XGI_PRIVATE_DATA_MAGIC;
+	ioctl(gInfo.deviceFD, XGI_WAIT_VRETRACE, &wv, sizeof(wv));
 }
 
 /*
@@ -193,19 +192,6 @@ xgi_set_cursor_shape(uint16 width, uint16 height, uint16 hotX, uint16 hotY,
 	 * as a (mask, source) pair per line - see xgi_build_cursor_bitmap().
 	 */
 	xgi_build_cursor_bitmap(width, height, localAnd, localXor, cursorBuffer);
-
-	/* Dump every real row (up to height) as written to VRAM, to compare
-	 * full bitmaps between a working and a failing cursor instead of
-	 * just the first few rows / opaque-pixel counts. */
-	uint32 dumpRows = (height < 64) ? height : 64;
-	for (uint32 row = 0; row < dumpRows; row++) {
-		uint8* r = cursorBuffer + row * 16;
-		debug_printf("xgi.accelerant: cursorbuf row%" B_PRIu32
-			": mask=%02x%02x%02x%02x%02x%02x%02x%02x"
-			" src=%02x%02x%02x%02x%02x%02x%02x%02x\n", row,
-			r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7],
-			r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]);
-	}
 
 	/* Program cursor address in MMIO 0x8500 */
 	uint32 ctrl = read32(XGI_REG_CURSOR_CTRL);

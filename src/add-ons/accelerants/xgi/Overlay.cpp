@@ -69,11 +69,26 @@
 
 #define XGI_MAX_OVERLAY_BUFFERS 4
 
+/*
+ * The video overlay register block (XGI_VI_INDEX_*) only exists at
+ * RelIO + 0x02/0x03, i.e. only when the chip's relocated I/O BAR (BAR2) is
+ * actually present (ioBase != 0). Unlike the SEQ/CRTC/GRC/ATT/MISC ports
+ * (out_seq()/out_crt()/etc. in DisplayModes.cpp), there is no legacy/fixed
+ * VGA port that aliases to this block when ioBase == 0 - it simply isn't
+ * reachable that way. Treating 0x3C4 as a "fallback" for it (the previous
+ * behaviour here) silently overwrote the real VGA Sequencer index/data
+ * port instead, since 0x3C4/0x3C5 *is* the Sequencer's legacy port
+ * (out_seq()'s own fallback). These are now hard no-ops when ioBase == 0;
+ * xgi_overlay_count() also reports no overlay support in that case so
+ * app_server never reaches them through the normal overlay path.
+ */
 static inline void
 SetVideoReg(uint8 reg, uint8 data)
 {
 	uint16 relIO = gInfo.sharedInfo->ioBase;
-	uint16 pIndex = (relIO != 0) ? (relIO + 0x02) : 0x3C4;
+	if (relIO == 0)
+		return;
+	uint16 pIndex = relIO + 0x02;
 	uint16 pData = pIndex + 1;
 	out8(reg, pIndex);
 	out8(data, pData);
@@ -83,7 +98,9 @@ static inline uint8
 GetVideoReg(uint8 reg)
 {
 	uint16 relIO = gInfo.sharedInfo->ioBase;
-	uint16 pIndex = (relIO != 0) ? (relIO + 0x02) : 0x3C4;
+	if (relIO == 0)
+		return 0;
+	uint16 pIndex = relIO + 0x02;
 	uint16 pData = pIndex + 1;
 	out8(reg, pIndex);
 	return in8(pData);
@@ -110,6 +127,12 @@ uint32
 xgi_overlay_count(const display_mode* mode)
 {
 	if (mode == NULL || mode->virtual_height == 0)
+		return 0;
+	/* No relocated I/O BAR -> the video overlay register block (RelIO +
+	 * 0x02/0x03) is not reachable at all on this path - see SetVideoReg()/
+	 * GetVideoReg() above. Report no overlay support rather than letting
+	 * app_server allocate/configure an overlay that can never be driven. */
+	if (gInfo.sharedInfo->ioBase == 0)
 		return 0;
 	return 1;
 }

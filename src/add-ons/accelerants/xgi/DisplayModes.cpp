@@ -407,8 +407,14 @@ is_mode_usable(display_mode* mode)
 	else if (mode->space == B_CMAP8)
 		bpp = 1;
 
+	/* Compare against cursorOffset, not frameBufferSize: the command queue
+	 * and the cursor shape buffer live in a reserved block at the top of
+	 * VRAM (see map_device()/init_command_queue() in the kernel driver),
+	 * starting at cursorOffset. A mode using the full nominal
+	 * frameBufferSize would silently overlap that block - same boundary
+	 * Overlay.cpp already uses for its own allocations. */
 	uint32 size = mode->virtual_width * mode->virtual_height * bpp;
-	if (size > gInfo.sharedInfo->frameBufferSize)
+	if (size > gInfo.sharedInfo->cursorOffset)
 		return false;
 
 	if (mode->timing.pixel_clock > gInfo.sharedInfo->maxPixelClock)
@@ -542,8 +548,10 @@ xgi_set_display_mode(display_mode* modeToSet)
 	/* Align pitch to 64 bytes */
 	pitch = (pitch + 63) & ~63;
 
+	/* See is_mode_usable() above: cursorOffset, not frameBufferSize, is the
+	 * real top boundary of the area available to the mode's framebuffer. */
 	uint32 totalSize = pitch * proposed.virtual_height;
-	if (totalSize > gInfo.sharedInfo->frameBufferSize)
+	if (totalSize > gInfo.sharedInfo->cursorOffset)
 		return B_NO_MEMORY;
 
 	/* Update Framebuffer Configuration */

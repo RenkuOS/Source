@@ -261,8 +261,12 @@ xgi_screen_to_screen_blit(engine_token* et, blit_params* list, uint32 count)
 	if (et == NULL || list == NULL || count == 0 || gInfo.regs == NULL)
 		return;
 
-	gInfo.sharedInfo->engine.lock.Lock();
-
+	/* No internal locking here: app_server already holds
+	 * gInfo.sharedInfo->engine.lock via acquire_engine() for the entire
+	 * duration of this call (Accelerant Kit contract) and releases it via
+	 * release_engine() afterwards. Re-acquiring the same non-recursive
+	 * benaphore here deadlocked the first blit/fill issued on working
+	 * hardware. */
 	uint32 pitch = gInfo.sharedInfo->frameBufferConfig.bytes_per_row;
 	uint32 bppCode = get_bpp_code((color_space)gInfo.sharedInfo->currentMode.space);
 
@@ -320,8 +324,6 @@ xgi_screen_to_screen_blit(engine_token* et, blit_params* list, uint32 count)
 			| XGI_CMD_DSTVIDEO | cmdDir;
 		xgi_queue_push(XGI_BR_CMD, cmd);
 	}
-
-	gInfo.sharedInfo->engine.lock.Release();
 }
 
 void
@@ -331,8 +333,8 @@ xgi_fill_rectangle(engine_token* et, uint32 color, fill_rect_params* list,
 	if (et == NULL || list == NULL || count == 0 || gInfo.regs == NULL)
 		return;
 
-	gInfo.sharedInfo->engine.lock.Lock();
-
+	/* See xgi_screen_to_screen_blit() above: app_server already holds the
+	 * engine benaphore here via acquire_engine(), do not re-lock it. */
 	uint32 pitch = gInfo.sharedInfo->frameBufferConfig.bytes_per_row;
 	uint32 bppCode = get_bpp_code((color_space)gInfo.sharedInfo->currentMode.space);
 
@@ -353,8 +355,6 @@ xgi_fill_rectangle(engine_token* et, uint32 color, fill_rect_params* list,
 		uint32 cmd = (XGI_ROP_COPY_PAT << 8) | XGI_CMD_PATFG | XGI_CMD_BITBLT | bppCode | XGI_CMD_DSTVIDEO;
 		xgi_queue_push(XGI_BR_CMD, cmd);
 	}
-
-	gInfo.sharedInfo->engine.lock.Release();
 }
 
 void
@@ -363,8 +363,8 @@ xgi_invert_rectangle(engine_token* et, fill_rect_params* list, uint32 count)
 	if (et == NULL || list == NULL || count == 0 || gInfo.regs == NULL)
 		return;
 
-	gInfo.sharedInfo->engine.lock.Lock();
-
+	/* See xgi_screen_to_screen_blit() above: app_server already holds the
+	 * engine benaphore here via acquire_engine(), do not re-lock it. */
 	uint32 pitch = gInfo.sharedInfo->frameBufferConfig.bytes_per_row;
 	uint32 bppCode = get_bpp_code((color_space)gInfo.sharedInfo->currentMode.space);
 
@@ -384,8 +384,6 @@ xgi_invert_rectangle(engine_token* et, fill_rect_params* list, uint32 count)
 		uint32 cmd = (XGI_ROP_INVERT_DST << 8) | XGI_CMD_BITBLT | bppCode | XGI_CMD_DSTVIDEO;
 		xgi_queue_push(XGI_BR_CMD, cmd);
 	}
-
-	gInfo.sharedInfo->engine.lock.Release();
 }
 
 void

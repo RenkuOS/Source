@@ -72,6 +72,29 @@
 
 AccelerantInfo gInfo;
 
+static void
+release_common(void)
+{
+	if (gInfo.modeListArea >= B_OK)
+		delete_area(gInfo.modeListArea);
+	if (gInfo.frameBufferArea >= B_OK)
+		delete_area(gInfo.frameBufferArea);
+	if (gInfo.regsArea >= B_OK)
+		delete_area(gInfo.regsArea);
+	if (gInfo.sharedInfoArea >= B_OK)
+		delete_area(gInfo.sharedInfoArea);
+
+	gInfo.modeListArea = -1;
+	gInfo.modeList = NULL;
+	gInfo.modeCount = 0;
+	gInfo.frameBufferArea = -1;
+	gInfo.frameBuffer = NULL;
+	gInfo.regsArea = -1;
+	gInfo.regs = NULL;
+	gInfo.sharedInfoArea = -1;
+	gInfo.sharedInfo = NULL;
+}
+
 static status_t
 init_common(int fd, bool isClone)
 {
@@ -131,46 +154,12 @@ init_common(int fd, bool isClone)
 	/* Initialize display modes */
 	status_t status = xgi_create_mode_list();
 	if (status != B_OK) {
-		xgi_uninit_accelerant();
+		/* Not yet the owner of accelerantInUse (that's only claimed by
+		 * xgi_init_accelerant after init_common succeeds) - release our
+		 * own cloned resources without touching another instance's
+		 * ownership flag. */
+		release_common();
 		return status;
-	}
-
-	/* Initial display mode setup */
-	if (!isClone) {
-		display_mode targetMode;
-		memset(&targetMode, 0, sizeof(targetMode));
-
-		if (gInfo.sharedInfo->hasBootMode && gInfo.sharedInfo->bootWidth > 0
-			&& gInfo.sharedInfo->bootHeight > 0) {
-			/* Construct display mode from bootloader mode */
-			targetMode.timing.pixel_clock = (gInfo.sharedInfo->bootWidth
-				* gInfo.sharedInfo->bootHeight * 60) / 1000;
-			targetMode.timing.h_display = gInfo.sharedInfo->bootWidth;
-			targetMode.timing.h_sync_start = targetMode.timing.h_display + 16;
-			targetMode.timing.h_sync_end = targetMode.timing.h_sync_start + 96;
-			targetMode.timing.h_total = targetMode.timing.h_sync_end + 48;
-			targetMode.timing.v_display = gInfo.sharedInfo->bootHeight;
-			targetMode.timing.v_sync_start = targetMode.timing.v_display + 1;
-			targetMode.timing.v_sync_end = targetMode.timing.v_sync_start + 3;
-			targetMode.timing.v_total = targetMode.timing.v_sync_end + 32;
-			targetMode.timing.flags = 0;
-
-			targetMode.space = (gInfo.sharedInfo->bootDepth == 16)
-				? B_RGB16 : B_RGB32;
-			targetMode.virtual_width = targetMode.timing.h_display;
-			targetMode.virtual_height = targetMode.timing.v_display;
-			targetMode.h_display_start = 0;
-			targetMode.v_display_start = 0;
-			targetMode.flags = 0;
-			if (gInfo.sharedInfo->settings.hardcursor)
-				targetMode.flags |= B_HARDWARE_CURSOR;
-		} else if (gInfo.modeCount > 0) {
-			targetMode = gInfo.modeList[0];
-		}
-
-		if (targetMode.timing.h_display > 0) {
-			xgi_set_display_mode(&targetMode);
-		}
 	}
 
 	return B_OK;
@@ -180,41 +169,63 @@ status_t
 xgi_init_accelerant(int fd)
 {
 	status_t status = init_common(fd, false);
-	if (status == B_OK) {
-		if (gInfo.sharedInfo->accelerantInUse) {
-			xgi_uninit_accelerant();
-			return B_NOT_ALLOWED;
-		}
-		gInfo.sharedInfo->accelerantInUse = true;
+	if (status != B_OK)
+		return status;
+
+	if (gInfo.sharedInfo->accelerantInUse) {
+		/* Another instance already owns this device - back out without
+		 * touching its accelerantInUse flag or the display mode it set
+		 * up. */
+		release_common();
+		return B_NOT_ALLOWED;
 	}
-	return status;
+	gInfo.sharedInfo->accelerantInUse = true;
+
+	/* Initial display mode setup, now that we know we're the owner */
+	display_mode targetMode;
+	memset(&targetMode, 0, sizeof(targetMode));
+
+	if (gInfo.sharedInfo->hasBootMode && gInfo.sharedInfo->bootWidth > 0
+		&& gInfo.sharedInfo->bootHeight > 0) {
+		/* Construct display mode from bootloader mode */
+		targetMode.timing.pixel_clock = (gInfo.sharedInfo->bootWidth
+			* gInfo.sharedInfo->bootHeight * 60) / 1000;
+		targetMode.timing.h_display = gInfo.sharedInfo->bootWidth;
+		targetMode.timing.h_sync_start = targetMode.timing.h_display + 16;
+		targetMode.timing.h_sync_end = targetMode.timing.h_sync_start + 96;
+		targetMode.timing.h_total = targetMode.timing.h_sync_end + 48;
+		targetMode.timing.v_display = gInfo.sharedInfo->bootHeight;
+		targetMode.timing.v_sync_start = targetMode.timing.v_display + 1;
+		targetMode.timing.v_sync_end = targetMode.timing.v_sync_start + 3;
+		targetMode.timing.v_total = targetMode.timing.v_sync_end + 32;
+		targetMode.timing.flags = 0;
+
+		targetMode.space = (gInfo.sharedInfo->bootDepth == 16)
+			? B_RGB16 : B_RGB32;
+		targetMode.virtual_width = targetMode.timing.h_display;
+		targetMode.virtual_height = targetMode.timing.v_display;
+		targetMode.h_display_start = 0;
+		targetMode.v_display_start = 0;
+		targetMode.flags = 0;
+		if (gInfo.sharedInfo->settings.hardcursor)
+			targetMode.flags |= B_HARDWARE_CURSOR;
+	} else if (gInfo.modeCount > 0) {
+		targetMode = gInfo.modeList[0];
+	}
+
+	if (targetMode.timing.h_display > 0)
+		xgi_set_display_mode(&targetMode);
+
+	return B_OK;
 }
 
 void
 xgi_uninit_accelerant(void)
 {
-	if (gInfo.sharedInfo != NULL && !gInfo.isClone) {
+	if (gInfo.sharedInfo != NULL && !gInfo.isClone)
 		gInfo.sharedInfo->accelerantInUse = false;
-	}
 
-	if (gInfo.modeListArea >= B_OK)
-		delete_area(gInfo.modeListArea);
-	if (gInfo.frameBufferArea >= B_OK)
-		delete_area(gInfo.frameBufferArea);
-	if (gInfo.regsArea >= B_OK)
-		delete_area(gInfo.regsArea);
-	if (gInfo.sharedInfoArea >= B_OK)
-		delete_area(gInfo.sharedInfoArea);
-
-	gInfo.modeListArea = -1;
-	gInfo.modeList = NULL;
-	gInfo.modeCount = 0;
-	gInfo.frameBufferArea = -1;
-	gInfo.frameBuffer = NULL;
-	gInfo.regsArea = -1;
-	gInfo.regs = NULL;
-	gInfo.sharedInfoArea = -1;
-	gInfo.sharedInfo = NULL;
+	release_common();
 }
 
 status_t
