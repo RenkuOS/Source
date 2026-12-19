@@ -5,18 +5,21 @@
  * SPDX-License-Identifier: MIT
  *
  * Apple System Management Controller (ACPI device APP0001) driver for
- * Intel-based Mac systems. Exposes keyboard backlight control (SMC key
- * "LKSB") at /dev/misc/kbd_backlight: reading returns the current level
- * (0..255), and writing accepts an absolute level ("0".."255"), a percentage
- * ("0%".."100%"), or a signed relative step ("+25", "-25").
+ * Intel-based Mac systems. Exposes:
+ * - /dev/misc/kbd_backlight: keyboard backlight control (SMC key "LKSB")
+ * - /dev/power/apple_smc_thermal/0: SMC temperature sensors ("T***", sp78)
+ * - /dev/power/apple_smc_fans/0: SMC fan speeds and limits ("FNum", "F%d*")
  *
- * The LPC I/O port protocol, status flag handshaking, and "LKSB" key format
- * were checked against Linux's drivers/hwmon/applesmc.c; no code was taken
- * from Linux.
+ * The LPC I/O port protocol, status flag handshaking, and key formats were
+ * checked against Linux's drivers/hwmon/applesmc.c; no code was taken from
+ * Linux.
  */
 
 
+#include "apple_smc_logic.h"
+
 #include <ACPI.h>
+#include <AutoDeleter.h>
 #include <ByteOrder.h>
 #include <Drivers.h>
 #include <ISA.h>
@@ -36,7 +39,13 @@ extern "C" {
 
 #define APPLE_SMC_DRIVER_MODULE_NAME	"drivers/power/apple_smc/driver_v1"
 #define APPLE_SMC_DEVICE_MODULE_NAME	"drivers/power/apple_smc/device_v1"
+#define APPLE_SMC_THERMAL_MODULE_NAME	"drivers/power/apple_smc/thermal_v1"
+#define APPLE_SMC_FANS_MODULE_NAME		"drivers/power/apple_smc/fans_v1"
 #define KBD_BACKLIGHT_PATH				"misc/kbd_backlight"
+#define THERMAL_DEVICE_PATH				"power/apple_smc_thermal/0"
+#define FANS_DEVICE_PATH				"power/apple_smc_fans/0"
+
+#define SMC_REPORT_BUFFER_SIZE			4096
 
 #define SMC_ACPI_HID					"APP0001"
 
@@ -53,6 +62,7 @@ extern "C" {
 // SMC command bytes
 #define SMC_CMD_READ_KEY				0x10
 #define SMC_CMD_WRITE_KEY				0x11
+#define SMC_CMD_GET_KEY_BY_INDEX		0x12
 #define SMC_CMD_GET_KEY_INFO			0x13
 
 #define SMC_INITIAL_WAIT_US				8
@@ -61,6 +71,7 @@ extern "C" {
 
 #define SMC_KEY_COUNT					"#KEY"
 #define SMC_KEY_KBD_BACKLIGHT			"LKSB"
+#define SMC_KEY_FAN_COUNT				"FNum"
 
 //#define TRACE_APPLE_SMC
 #ifdef TRACE_APPLE_SMC
@@ -75,12 +86,34 @@ static device_manager_info* sDeviceManager;
 static isa_module_info* sISA;
 
 
+typedef struct smc_rpm_key_info {
+	char			key[5];
+	char			type[4];
+	uint8			length;
+	bool			supported;
+} smc_rpm_key_info;
+
+
+typedef struct smc_fan_info {
+	uint8				index;
+	char				label[SMC_FAN_LABEL_MAX];
+	smc_rpm_key_info	actual;
+	smc_rpm_key_info	min;
+	smc_rpm_key_info	max;
+	smc_rpm_key_info	target;
+} smc_fan_info;
+
+
 typedef struct apple_smc_device {
 	device_node*	node;
 	uint32			io_base;
 	uint32			io_length;
 	bool			has_kbd_backlight;
 	uint8			kbd_backlight;
+	uint8			fan_count;
+	smc_fan_info	fans[SMC_MAX_FANS];
+	uint32			temp_sensor_count;
+	char			temp_keys[SMC_MAX_TEMP_SENSORS][5];
 	mutex			lock;
 } apple_smc_device;
 
@@ -316,6 +349,140 @@ smc_set_kbd_backlight_locked(apple_smc_device* device, uint8 level)
 }
 
 
+static void
+smc_probe_rpm_key_locked(apple_smc_device* device, uint8 fanIndex,
+	const char suffix[2], smc_rpm_key_info* outInfo)
+{
+	memset(outInfo, 0, sizeof(*outInfo));
+	if (!smc_format_fan_key(fanIndex, suffix, outInfo->key))
+		return;
+
+	uint8 keyInfo[6];
+	memset(keyInfo, 0, sizeof(keyInfo));
+	if (smc_read_key(device, SMC_CMD_GET_KEY_INFO, outInfo->key, keyInfo,
+			sizeof(keyInfo)) != B_OK) {
+		return;
+	}
+
+	uint8 length = keyInfo[0];
+	const char* type = (const char*)&keyInfo[1];
+	if ((length == 2 && memcmp(type, "fpe2", 4) == 0)
+		|| (length == 4 && memcmp(type, "flt ", 4) == 0)) {
+		memcpy(outInfo->type, type, 4);
+		outInfo->length = length;
+		outInfo->supported = true;
+	}
+}
+
+
+static bool
+smc_read_rpm_key_locked(apple_smc_device* device,
+	const smc_rpm_key_info* keyInfo, uint32* outRpm)
+{
+	if (!keyInfo->supported || keyInfo->length == 0 || keyInfo->length > 4)
+		return false;
+
+	uint8 raw[4];
+	memset(raw, 0, sizeof(raw));
+	if (smc_read_key(device, SMC_CMD_READ_KEY, keyInfo->key, raw,
+			keyInfo->length) != B_OK) {
+		return false;
+	}
+
+	uint32_t rpm = 0;
+	if (!smc_decode_fan_rpm(keyInfo->type, raw, keyInfo->length, &rpm))
+		return false;
+
+	*outRpm = rpm;
+	return true;
+}
+
+
+static void
+smc_probe_fans_locked(apple_smc_device* device)
+{
+	uint8 countByte = 0;
+	if (smc_read_key(device, SMC_CMD_READ_KEY, SMC_KEY_FAN_COUNT, &countByte,
+			sizeof(countByte)) != B_OK) {
+		return;
+	}
+
+	uint8 fanLimit = min_c(countByte, (uint8)SMC_MAX_FANS);
+	for (uint8 i = 0; i < fanLimit; i++) {
+		smc_fan_info fan;
+		memset(&fan, 0, sizeof(fan));
+		fan.index = i;
+
+		smc_probe_rpm_key_locked(device, i, "Ac", &fan.actual);
+		if (!fan.actual.supported)
+			continue;
+
+		smc_probe_rpm_key_locked(device, i, "Mn", &fan.min);
+		smc_probe_rpm_key_locked(device, i, "Mx", &fan.max);
+		smc_probe_rpm_key_locked(device, i, "Tg", &fan.target);
+
+		char idKey[5];
+		if (smc_format_fan_key(i, "ID", idKey)) {
+			uint8 idKeyInfo[6];
+			memset(idKeyInfo, 0, sizeof(idKeyInfo));
+			if (smc_read_key(device, SMC_CMD_GET_KEY_INFO, idKey, idKeyInfo,
+					sizeof(idKeyInfo)) == B_OK
+				&& idKeyInfo[0] > 4 && idKeyInfo[0] <= 16) {
+				uint8 idPayload[16];
+				memset(idPayload, 0, sizeof(idPayload));
+				if (smc_read_key(device, SMC_CMD_READ_KEY, idKey, idPayload,
+						idKeyInfo[0]) == B_OK) {
+					smc_parse_fan_label(idPayload, idKeyInfo[0], fan.label,
+						sizeof(fan.label));
+				}
+			}
+		}
+
+		device->fans[device->fan_count++] = fan;
+	}
+}
+
+
+static void
+smc_probe_temp_sensors_locked(apple_smc_device* device, uint32 keyCount)
+{
+	uint32 scanLimit = min_c(keyCount, (uint32)SMC_MAX_KEYS_SCAN);
+	for (uint32 i = 0;
+			i < scanLimit && device->temp_sensor_count < SMC_MAX_TEMP_SENSORS;
+			i++) {
+		char indexKey[4];
+		indexKey[0] = (char)((i >> 24) & 0xFF);
+		indexKey[1] = (char)((i >> 16) & 0xFF);
+		indexKey[2] = (char)((i >> 8) & 0xFF);
+		indexKey[3] = (char)(i & 0xFF);
+
+		uint8 keyBytes[4];
+		if (smc_read_key(device, SMC_CMD_GET_KEY_BY_INDEX, indexKey, keyBytes,
+				sizeof(keyBytes)) != B_OK) {
+			continue;
+		}
+		if (keyBytes[0] != 'T')
+			continue;
+
+		uint8 keyInfo[6];
+		memset(keyInfo, 0, sizeof(keyInfo));
+		if (smc_read_key(device, SMC_CMD_GET_KEY_INFO, (const char*)keyBytes,
+				keyInfo, sizeof(keyInfo)) != B_OK) {
+			continue;
+		}
+
+		if (!smc_is_temp_key((const char*)keyBytes, (const char*)&keyInfo[1],
+				keyInfo[0])) {
+			continue;
+		}
+
+		char* slot = device->temp_keys[device->temp_sensor_count++];
+		memcpy(slot, keyBytes, 4);
+		slot[4] = '\0';
+	}
+}
+
+
 //	#pragma mark - device module API
 
 
@@ -464,6 +631,154 @@ apple_smc_control(void* cookie, uint32 op, void* arg, size_t length)
 }
 
 
+static status_t
+apple_smc_readonly_write(void* cookie, off_t position, const void* buffer,
+	size_t* _length)
+{
+	*_length = 0;
+	return B_NOT_ALLOWED;
+}
+
+
+static status_t
+apple_smc_thermal_read(void* cookie, off_t position, void* buffer,
+	size_t* _length)
+{
+	apple_smc_device* device = (apple_smc_device*)cookie;
+	if (position > 0 || *_length == 0) {
+		*_length = 0;
+		return B_OK;
+	}
+	if (!IS_USER_ADDRESS(buffer)) {
+		*_length = 0;
+		return B_BAD_ADDRESS;
+	}
+
+	uint32 count = device->temp_sensor_count;
+	if (count == 0) {
+		*_length = 0;
+		return B_OK;
+	}
+
+	smc_temp_reading* readings = (smc_temp_reading*)calloc(count,
+		sizeof(smc_temp_reading));
+	if (readings == NULL) {
+		*_length = 0;
+		return B_NO_MEMORY;
+	}
+	MemoryDeleter readingsDeleter(readings);
+
+	char* report = (char*)malloc(SMC_REPORT_BUFFER_SIZE);
+	if (report == NULL) {
+		*_length = 0;
+		return B_NO_MEMORY;
+	}
+	MemoryDeleter reportDeleter(report);
+
+	{
+		MutexLocker locker(device->lock);
+		for (uint32 i = 0; i < count; i++) {
+			memcpy(readings[i].key, device->temp_keys[i], 5);
+			uint8 raw[2];
+			if (smc_read_key(device, SMC_CMD_READ_KEY, device->temp_keys[i],
+					raw, sizeof(raw)) != B_OK) {
+				continue;
+			}
+			int32_t milliC = smc_decode_sp78(raw);
+			if (smc_is_valid_temp_mc(milliC)) {
+				readings[i].milli_celsius = milliC;
+				readings[i].valid = true;
+			}
+		}
+	}
+
+	size_t reportLength = smc_format_thermal_report(readings, count, report,
+		SMC_REPORT_BUFFER_SIZE);
+	size_t toCopy = min_c(reportLength, *_length);
+	if (toCopy > 0 && user_memcpy(buffer, report, toCopy) != B_OK) {
+		*_length = 0;
+		return B_BAD_ADDRESS;
+	}
+
+	*_length = toCopy;
+	return B_OK;
+}
+
+
+static status_t
+apple_smc_fans_read(void* cookie, off_t position, void* buffer,
+	size_t* _length)
+{
+	apple_smc_device* device = (apple_smc_device*)cookie;
+	if (position > 0 || *_length == 0) {
+		*_length = 0;
+		return B_OK;
+	}
+	if (!IS_USER_ADDRESS(buffer)) {
+		*_length = 0;
+		return B_BAD_ADDRESS;
+	}
+
+	uint8 count = device->fan_count;
+	if (count == 0) {
+		*_length = 0;
+		return B_OK;
+	}
+
+	smc_fan_reading* readings = (smc_fan_reading*)calloc(count,
+		sizeof(smc_fan_reading));
+	if (readings == NULL) {
+		*_length = 0;
+		return B_NO_MEMORY;
+	}
+	MemoryDeleter readingsDeleter(readings);
+
+	char* report = (char*)malloc(1024);
+	if (report == NULL) {
+		*_length = 0;
+		return B_NO_MEMORY;
+	}
+	MemoryDeleter reportDeleter(report);
+
+	{
+		MutexLocker locker(device->lock);
+		for (uint8 i = 0; i < count; i++) {
+			const smc_fan_info* info = &device->fans[i];
+			readings[i].index = info->index;
+			strlcpy(readings[i].label, info->label, sizeof(readings[i].label));
+
+			uint32 rpm = 0;
+			if (smc_read_rpm_key_locked(device, &info->actual, &rpm)) {
+				readings[i].actual_rpm = rpm;
+				readings[i].has_actual = true;
+			}
+			if (smc_read_rpm_key_locked(device, &info->min, &rpm)) {
+				readings[i].min_rpm = rpm;
+				readings[i].has_min = true;
+			}
+			if (smc_read_rpm_key_locked(device, &info->max, &rpm)) {
+				readings[i].max_rpm = rpm;
+				readings[i].has_max = true;
+			}
+			if (smc_read_rpm_key_locked(device, &info->target, &rpm)) {
+				readings[i].target_rpm = rpm;
+				readings[i].has_target = true;
+			}
+		}
+	}
+
+	size_t reportLength = smc_format_fans_report(readings, count, report, 1024);
+	size_t toCopy = min_c(reportLength, *_length);
+	if (toCopy > 0 && user_memcpy(buffer, report, toCopy) != B_OK) {
+		*_length = 0;
+		return B_BAD_ADDRESS;
+	}
+
+	*_length = toCopy;
+	return B_OK;
+}
+
+
 //	#pragma mark - driver module API
 
 
@@ -573,9 +888,14 @@ apple_smc_init_driver(device_node* node, void** _driverCookie)
 		}
 	}
 
-	dprintf("apple_smc: SMC at %#" B_PRIx32 ", %" B_PRIu32 " keys%s\n",
+	smc_probe_fans_locked(device);
+	smc_probe_temp_sensors_locked(device, keyCount);
+
+	dprintf("apple_smc: SMC at %#" B_PRIx32 ", %" B_PRIu32 " keys%s, "
+		"%u fans, %" B_PRIu32 " temp sensors\n",
 		device->io_base, keyCount,
-		device->has_kbd_backlight ? ", keyboard backlight supported" : "");
+		device->has_kbd_backlight ? ", keyboard backlight supported" : "",
+		(unsigned)device->fan_count, device->temp_sensor_count);
 
 	*_driverCookie = device;
 	return B_OK;
@@ -595,11 +915,41 @@ static status_t
 apple_smc_register_child_devices(void* driverCookie)
 {
 	apple_smc_device* device = (apple_smc_device*)driverCookie;
-	if (!device->has_kbd_backlight)
-		return B_OK;
+	status_t status = B_OK;
 
-	return sDeviceManager->publish_device(device->node, KBD_BACKLIGHT_PATH,
-		APPLE_SMC_DEVICE_MODULE_NAME);
+	if (device->has_kbd_backlight) {
+		status_t kbdStatus = sDeviceManager->publish_device(device->node,
+			KBD_BACKLIGHT_PATH, APPLE_SMC_DEVICE_MODULE_NAME);
+		if (kbdStatus != B_OK) {
+			ERROR("failed to publish %s: %s\n", KBD_BACKLIGHT_PATH,
+				strerror(kbdStatus));
+			status = kbdStatus;
+		}
+	}
+
+	if (device->temp_sensor_count > 0) {
+		status_t thermalStatus = sDeviceManager->publish_device(device->node,
+			THERMAL_DEVICE_PATH, APPLE_SMC_THERMAL_MODULE_NAME);
+		if (thermalStatus != B_OK) {
+			ERROR("failed to publish %s: %s\n", THERMAL_DEVICE_PATH,
+				strerror(thermalStatus));
+			if (status == B_OK)
+				status = thermalStatus;
+		}
+	}
+
+	if (device->fan_count > 0) {
+		status_t fansStatus = sDeviceManager->publish_device(device->node,
+			FANS_DEVICE_PATH, APPLE_SMC_FANS_MODULE_NAME);
+		if (fansStatus != B_OK) {
+			ERROR("failed to publish %s: %s\n", FANS_DEVICE_PATH,
+				strerror(fansStatus));
+			if (status == B_OK)
+				status = fansStatus;
+		}
+	}
+
+	return status;
 }
 
 
@@ -650,8 +1000,56 @@ struct device_module_info apple_smc_device_module = {
 };
 
 
+struct device_module_info apple_smc_thermal_device_module = {
+	{
+		APPLE_SMC_THERMAL_MODULE_NAME,
+		0,
+		NULL
+	},
+
+	apple_smc_init_device,
+	apple_smc_uninit_device,
+	NULL,	// removed
+
+	apple_smc_open,
+	apple_smc_close,
+	apple_smc_free,
+	apple_smc_thermal_read,
+	apple_smc_readonly_write,
+	NULL,	// io
+	apple_smc_control,
+	NULL,	// select
+	NULL	// deselect
+};
+
+
+struct device_module_info apple_smc_fans_device_module = {
+	{
+		APPLE_SMC_FANS_MODULE_NAME,
+		0,
+		NULL
+	},
+
+	apple_smc_init_device,
+	apple_smc_uninit_device,
+	NULL,	// removed
+
+	apple_smc_open,
+	apple_smc_close,
+	apple_smc_free,
+	apple_smc_fans_read,
+	apple_smc_readonly_write,
+	NULL,	// io
+	apple_smc_control,
+	NULL,	// select
+	NULL	// deselect
+};
+
+
 module_info* modules[] = {
 	(module_info*)&apple_smc_driver_module,
 	(module_info*)&apple_smc_device_module,
+	(module_info*)&apple_smc_thermal_device_module,
+	(module_info*)&apple_smc_fans_device_module,
 	NULL
 };
