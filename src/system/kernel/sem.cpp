@@ -772,16 +772,16 @@ switch_sem_etc(sem_id semToBeReleased, sem_id id, int32 count,
 		return B_NOT_ALLOWED;
 	}
 
-	// What the waiting threads want, net_count - count, must stay in range,
-	// and B_RELEASE_ALL adds it to net_count when it wakes them, so that sum
-	// must fit, too.
-	if ((int64)sSems[slot].u.used.net_count
-			+ (sSems[slot].u.used.net_count - sSems[slot].u.used.count)
-			+ count > INT32_MAX) {
+	// Only an acquire that blocks adds to what the waiting threads want,
+	// net_count - count. That total must stay in range, as B_RELEASE_ALL
+	// releases it in one go.
+	bool willBlock = (int64)sSems[slot].u.used.count - count < 0;
+	if (willBlock && (int64)sSems[slot].u.used.net_count
+			- sSems[slot].u.used.count + count > INT32_MAX) {
 		return B_BAD_VALUE;
 	}
 
-	if (sSems[slot].u.used.count - count < 0) {
+	if (willBlock) {
 		if ((flags & B_RELATIVE_TIMEOUT) != 0 && timeout <= 0) {
 			// immediate timeout
 			return B_WOULD_BLOCK;
@@ -968,7 +968,9 @@ release_sem_etc(sem_id id, int32 count, uint32 flags)
 		if (thread_is_blocked(entry->thread)) {
 			// The thread is still waiting. If its count is satisfied,
 			// unblock it. Otherwise we can't unblock any other thread.
-			if (entry->count > (sSems[slot].u.used.net_count + count)) {
+			// net_count + count can be past INT32_MAX for B_RELEASE_ALL,
+			// which releases what all waiting threads want.
+			if (entry->count > (int64)sSems[slot].u.used.net_count + count) {
 				sSems[slot].u.used.count += count;
 				sSems[slot].u.used.net_count += count;
 				break;
@@ -1111,8 +1113,8 @@ _get_next_sem_info(team_id teamID, int32 *_cookie, struct sem_info *info,
 
 
 /*!	Gives the semaphore to another team. With \a checkPermission, a caller
-	that isn't root may only give away semaphores of its own team, and not to
-	the kernel, which never frees them.
+	that isn't root may only give away semaphores of its own team, only to a
+	team of the same user, and not to the kernel, which never frees them.
 */
 static status_t
 set_sem_owner_etc(sem_id id, team_id newTeamID, bool checkPermission)
@@ -1134,8 +1136,10 @@ set_sem_owner_etc(sem_id id, team_id newTeamID, bool checkPermission)
 
 	bool restricted = checkPermission && geteuid() != 0;
 	team_id currentTeam = team_get_current_team_id();
-	if (restricted && newTeam->id == team_get_kernel_team_id())
+	if (restricted && (newTeam->id == team_get_kernel_team_id()
+			|| team_geteuid(newTeam->id) != geteuid())) {
 		return B_NOT_ALLOWED;
+	}
 
 	InterruptsSpinLocker semListLocker(sSemsSpinlock);
 	SpinLocker semLocker(sSems[slot].lock);
