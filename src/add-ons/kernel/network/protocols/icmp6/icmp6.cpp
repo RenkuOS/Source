@@ -100,6 +100,10 @@ icmp6_to_net_error(uint8 type, uint8 code)
 				case ICMP6_DST_UNREACH_NOROUTE:
 					return B_NET_ERROR_UNREACH_NET;
 				case ICMP6_DST_UNREACH_ADMIN:
+				case ICMP6_DST_UNREACH_POLICY:
+				case ICMP6_DST_UNREACH_REJROUTE:
+					// RFC 4443 3.1: codes 5 and 6 are more informative
+					// subsets of code 1
 					return B_NET_ERROR_UNREACH_NET_PROHIBITED;
 				case ICMP6_DST_UNREACH_BEYONDSCOPE:
 					return B_NET_ERROR_UNREACH_BEYONDSCOPE;
