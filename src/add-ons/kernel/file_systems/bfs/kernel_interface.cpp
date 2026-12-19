@@ -338,6 +338,14 @@ bfs_get_vnode(fs_volume* _volume, ino_t id, fs_vnode* _node, int* _type,
 		return status;
 	}
 
+	// The inode's block_run is used for its block from now on (to free it,
+	// and by the file system walkers to get it again), so it must name the
+	// block it was read from.
+	if (node->inode_num != volume->ToBlockRun(id)) {
+		FATAL(("inode at %" B_PRIdINO " has another block_run!\n", id));
+		return B_BAD_DATA;
+	}
+
 	Inode* inode = new(std::nothrow) Inode(volume, id);
 	if (inode == NULL)
 		return B_NO_MEMORY;
