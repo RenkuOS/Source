@@ -15,6 +15,9 @@
 	  method list lock, so the next IS_SET_METHOD hung the input_server
 	  looper. Press Alt+Space once before running this test to check it;
 	  if it fails, input_server no longer answers and you have to reboot.
+	- touchpad clickpad stabilization, latched multi-finger click identity,
+	  crisp 10 ms tap release, and two-finger tap with settle wobble and
+	  staggered lift-off.
 */
 
 
@@ -191,12 +194,185 @@ test_method_lock()
 }
 
 
+static void
+test_touchpad_click_and_tap()
+{
+	touchpad_specs specs;
+	memset(&specs, 0, sizeof(specs));
+	specs.areaStartX = 0;
+	specs.areaEndX = 4100;
+	specs.areaStartY = 0;
+	specs.areaEndY = 2812;
+	specs.realMaxPressure = 50;
+	specs.maxPressure = 255;
+
+	touchpad_settings settings = kDefaultTouchpadSettings;
+	settings.scroll_rightrange = 0.0f;
+	settings.scroll_bottomrange = 0.0f;
+	settings.finger_click = true;
+	settings.software_button_areas = false;
+	settings.scroll_twofinger = true;
+	settings.scroll_twofinger_horizontal = true;
+	settings.scroll_twofinger_natural_scrolling = true;
+
+	// 1. Click stabilization absorbs tiny finger-roll jitter right on press,
+	//    while larger deliberate motion breaks out cleanly into a drag.
+	{
+		TouchpadMovement tm;
+		tm.SetSettings(settings);
+		tm.SetSpecs(specs);
+		tm.click_speed = 500000;
+
+		touchpad_movement ev;
+		memset(&ev, 0, sizeof(ev));
+		ev.zPressure = 40;
+		ev.fingers = 0x01;
+		ev.fingerWidth = 5;
+		ev.xPosition = 2000;
+		ev.yPosition = 1400;
+
+		mouse_movement res;
+		bigtime_t timeout = B_INFINITE_TIMEOUT;
+		tm.EventToMovement(&ev, &res, timeout);
+
+		// Press clickpad with a tiny 20-unit fingertip roll (~1-2 px)
+		ev.buttons = 1;
+		ev.xPosition = 2020;
+		ev.yPosition = 1415;
+		tm.EventToMovement(&ev, &res, timeout);
+		report(res.buttons == 1 && res.xdelta == 0 && res.ydelta == 0,
+			"click stabilization suppresses small press jitter", "");
+
+		// Large drag breaks through stabilization immediately
+		ev.xPosition = 2200;
+		ev.yPosition = 1415;
+		tm.EventToMovement(&ev, &res, timeout);
+		report(res.buttons == 1 && res.xdelta > 5,
+			"deliberate drag breaks out of click stabilization", "");
+	}
+
+	// 2. Latched 2-finger click stays right-button even if one finger lifts
+	//    slightly before the physical switch releases.
+	{
+		TouchpadMovement tm;
+		tm.SetSettings(settings);
+		tm.SetSpecs(specs);
+
+		touchpad_movement ev;
+		memset(&ev, 0, sizeof(ev));
+		ev.zPressure = 40;
+		ev.fingers = 0x03;
+		ev.fingerWidth = 0;
+		ev.buttons = 1;
+		ev.xPosition = 2000;
+		ev.yPosition = 1400;
+
+		mouse_movement res;
+		bigtime_t timeout = B_INFINITE_TIMEOUT;
+		tm.EventToMovement(&ev, &res, timeout);
+		bool pressedRight = (res.buttons == 2);
+
+		// Lift one finger while switch is still pressed
+		ev.fingers = 0x01;
+		ev.fingerWidth = 5;
+		tm.EventToMovement(&ev, &res, timeout);
+		bool stayedRight = (res.buttons == 2);
+
+		report(pressedRight && stayedRight,
+			"latched 2-finger click stays right-button while held", "");
+	}
+
+	// 3. Crisp 1-finger tap emits down then schedules 10 ms release (not 200 ms).
+	{
+		TouchpadMovement tm;
+		tm.SetSettings(settings);
+		tm.SetSpecs(specs);
+		tm.click_speed = 500000;
+
+		touchpad_movement ev;
+		memset(&ev, 0, sizeof(ev));
+		ev.zPressure = 40;
+		ev.fingers = 0x01;
+		ev.fingerWidth = 5;
+		ev.xPosition = 2000;
+		ev.yPosition = 1400;
+
+		mouse_movement res;
+		bigtime_t timeout = B_INFINITE_TIMEOUT;
+		tm.EventToMovement(&ev, &res, timeout);
+
+		// Lift finger
+		memset(&ev, 0, sizeof(ev));
+		ev.fingerWidth = 4;
+		tm.EventToMovement(&ev, &res, timeout);
+		bool tappedDown = (res.buttons == 1 && timeout <= 15000);
+
+		// Next tick emits crisp button release
+		tm.EventToMovement(&ev, &res, timeout);
+		bool tappedUp = (res.buttons == 0 && timeout == B_INFINITE_TIMEOUT);
+
+		report(tappedDown && tappedUp,
+			"crisp tap emits immediate press and 10ms release", "");
+	}
+
+	// 4. Two-finger tap with minor settle wobble and staggered 1-finger lift
+	//    must still emit right-click with zero stray scroll or cursor twitch.
+	{
+		TouchpadMovement tm;
+		tm.SetSettings(settings);
+		tm.SetSpecs(specs);
+		tm.click_speed = 500000;
+
+		touchpad_movement ev;
+		memset(&ev, 0, sizeof(ev));
+		ev.zPressure = 40;
+		ev.fingers = 0x03;
+		ev.fingerWidth = 0;
+		ev.xPosition = 2000;
+		ev.yPosition = 1400;
+
+		mouse_movement res;
+		bigtime_t timeout = B_INFINITE_TIMEOUT;
+		tm.EventToMovement(&ev, &res, timeout);
+
+		// Slight 25-unit finger settle wobble (below 40-unit scroll deadzone)
+		ev.xPosition = 2010;
+		ev.yPosition = 1425;
+		tm.EventToMovement(&ev, &res, timeout);
+		bool noStrayScroll = (res.wheel_xdelta == 0 && res.wheel_ydelta == 0);
+
+		// Staggered lift: 1 finger lifts first while other shifts slightly
+		ev.fingers = 0x01;
+		ev.fingerWidth = 5;
+		ev.xPosition = 2030;
+		ev.yPosition = 1445;
+		tm.EventToMovement(&ev, &res, timeout);
+		bool noTwitch = (res.xdelta == 0 && res.ydelta == 0);
+
+		// Final finger lifts -> right-click down
+		memset(&ev, 0, sizeof(ev));
+		ev.fingerWidth = 4;
+		tm.EventToMovement(&ev, &res, timeout);
+		bool rightDown = (res.buttons == 2 && timeout <= 15000);
+
+		// Crisp release
+		tm.EventToMovement(&ev, &res, timeout);
+		bool rightUp = (res.buttons == 0);
+
+		report(noStrayScroll && noTwitch && rightDown && rightUp,
+			"2-finger tap with settle wobble and staggered lift right-clicks",
+			"");
+	}
+}
+
+
 int
 main()
 {
 	test_touchpad_area("touchpad area of width 0", 100, 100);
 	test_touchpad_area("touchpad area of width 5000", 0, 5000);
 	test_touchpad_area("touchpad area of width 40000", 0, 40000);
+	test_touchpad_click_and_tap();
 	test_short_mouse_map();
 	test_method_lock();
 

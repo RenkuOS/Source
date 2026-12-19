@@ -69,6 +69,19 @@ static const float kTranslation = 12;
 // the pointer does not move back and forth by a unit.
 static const float kHysteresis = kSynapticsUnitsPerMM * 0.15f;
 
+// Click stabilization window and breakout threshold (in pixels^2) to absorb
+// fingertip roll when pressing/releasing a mechanical clickpad switch.
+static const bigtime_t kClickStabilizeWindow = 80000;
+static const int32 kClickStabilizeThresholdSq = 36;
+
+// Quick tap release timeout (10 ms) so taps release crisply without a 200 ms
+// stuck-button hold.
+static const bigtime_t kTapReleaseTimeout = 10000;
+
+// Two-finger scroll breakout deadzone (raw pad units) so stationary 2-finger
+// taps never emit stray scroll ticks or cancel right-click taps.
+static const int32 kTwoFingerScrollDeadzone = 40;
+
 
 static int32
 make_small(float value)
@@ -89,6 +102,19 @@ unaccelerate(float steps, float acceleration)
 	return steps;
 }
 
+static inline int
+finger_count(const touchpad_movement* event)
+{
+	if (event->fingers != 0)
+		return count_set_bits(event->fingers);
+	// Legacy Synaptics fallback when driver does not populate fingers mask
+	if (event->fingerWidth == 0)
+		return 2;
+	if (event->fingerWidth == 1)
+		return 3;
+	return (event->fingerWidth >= 4 && event->fingerWidth <= 7) ? 1 : 0;
+}
+
 
 //!	Returns \a position moved towards \a finger until it is kHysteresis away.
 static float
@@ -102,46 +128,30 @@ follow(float position, float finger)
 }
 
 static inline bool
-two_fingers(const touchpad_movement* event) {
-	// TODO: Replace fingerWith related conditions when drivers are adjusted.
-	// They seem to be taken from specifics of Synaptics device driver values
-	// for w where 0 means 2 fingers and 1 is means 3 or more fingers.
-	return count_set_bits(event->fingers) == 2
-//		|| event->nFingers == 2
-		|| event->fingerWidth == 0;
+two_fingers(const touchpad_movement* event)
+{
+	return finger_count(event) == 2;
 }
 
 
 static inline bool
-two_or_more_fingers(const touchpad_movement* event) {
-	// TODO: Replace fingerWith related conditions when drivers are adjusted.
-	// They seem to be taken from specifics of Synaptics device driver values
-	// for w where 0 means 2 fingers and 1 is means 3 or more fingers.
-	return count_set_bits(event->fingers) >= 2
-//		|| event->nFingers >= 2
-		|| event->fingerWidth == 0 || event->fingerWidth == 1;
+two_or_more_fingers(const touchpad_movement* event)
+{
+	return finger_count(event) >= 2;
 }
 
 
 static inline bool
-three_fingers(const touchpad_movement* event) {
-	// TODO: Replace fingerWith related conditions when drivers are adjusted.
-	// They seem to be taken from specifics of Synaptics device driver values
-	// for w where 0 means 2 fingers and 1 is means 3 or more fingers.
-	return count_set_bits(event->fingers) == 3
-//		|| event->nFingers = 3
-		|| event->fingerWidth == 1; // This is 3 or more fingers for Synaptic
+three_fingers(const touchpad_movement* event)
+{
+	return finger_count(event) == 3;
 }
 
 
 static inline bool
-three_or_more_fingers(const touchpad_movement* event) {
-	// TODO: Replace fingerWith related conditions when drivers are adjusted.
-	// They seem to be taken from specifics of Synaptics device driver values
-	// for w where 0 means 2 fingers and 1 is means 3 or more fingers.
-	return count_set_bits(event->fingers) > 2
-//		|| event->nFingers > 2
-		|| event->fingerWidth == 1;
+three_or_more_fingers(const touchpad_movement* event)
+{
+	return finger_count(event) >= 3;
 }
 
 
@@ -223,6 +233,8 @@ MovementMaker::StartNewMovment()
 		fSettings.scroll_ystepsize = 1;
 
 	fMovementMakerStarted = true;
+	fDeltaSumX = 0;
+	fDeltaSumY = 0;
 	scrolling_x = 0;
 	scrolling_y = 0;
 }
@@ -415,7 +427,7 @@ MovementMaker::_ComputeAcceleration(int8 accel_factor)
 // #pragma mark -
 
 
-#define fTapTimeOUT			200000
+#define fTapTimeOUT			250000
 
 // A pad that reports no pressure (minPressure == realMaxPressure) cannot tell
 // a light touch from a firm one, so the tap sensitivity sets the longest touch
@@ -439,13 +451,22 @@ TouchpadMovement::TouchpadMovement()
 	fTapClicks(0),
 	fTapFingers(0),
 	fTapdragStarted(false),
+	fPendingTapRelease(false),
 	fValidEdgeMotion(false),
 	fLastEdgeMotion(0),
 	fRestEdgeMotion(0),
 	fDoubleClick(false),
 	fClickLastTime(0),
 	fClickCount(0),
-	fButtonsState(0)
+	fButtonsState(0),
+	fLatchedClickButton(0),
+	fPrevPhysicalButtons(0),
+	fClickStabilizeUntil(0),
+	fClickStabilizeAccumX(0),
+	fClickStabilizeAccumY(0),
+	fTwoFingerScrollBrokenOut(false),
+	fScrollStartX(0),
+	fScrollStartY(0)
 {
 	CALLED();
 }
@@ -501,19 +522,46 @@ TouchpadMovement::EventToMovement(const touchpad_movement* _event, mouse_movemen
 	movement->clicks = 0;
 	movement->timestamp = system_time();
 
+	// Finish a pending tap click cleanly with a crisp release before any next
+	// event so taps never linger as held buttons for 200 ms.
+	if (fPendingTapRelease && _event->buttons == 0) {
+		fPendingTapRelease = false;
+		movement->buttons = kNoButton;
+		_UpdateButtons(movement);
+		repeatTimeout = B_INFINITE_TIMEOUT;
+		return B_OK;
+	}
+	fPendingTapRelease = false;
+
+	// Latch physical clickpad button emulation on press so lifting one of
+	// multiple fingers slightly early does not flip button identity mid-click.
 	touchpad_movement event2 = *_event;
-	if (!_ClickFingerButtonEmulator(&event2))
-		_SoftwareButtonAreas(&event2);
+	if (event2.buttons == 0) {
+		fLatchedClickButton = 0;
+	} else if (fLatchedClickButton != 0) {
+		event2.buttons = fLatchedClickButton;
+	} else {
+		if (!_ClickFingerButtonEmulator(&event2))
+			_SoftwareButtonAreas(&event2);
+		fLatchedClickButton = event2.buttons;
+	}
 	const touchpad_movement* event = &event2;
+
+	// Start a brief click-stabilization window on physical button transitions
+	// to suppress finger-pad roll when clicking small UI targets.
+	if (event->buttons != fPrevPhysicalButtons) {
+		fPrevPhysicalButtons = event->buttons;
+		fClickStabilizeUntil = movement->timestamp + kClickStabilizeWindow;
+		fClickStabilizeAccumX = 0;
+		fClickStabilizeAccumY = 0;
+	}
 
 	if ((movement->timestamp - fTapTime) > fTapTimeOUT) {
 		if (fTapStarted)
 			TRACE("TouchpadMovement: tap gesture timed out\n");
 		fTapStarted = false;
-		if (!fDoubleClick
-			|| (movement->timestamp - fTapTime) > 2 * fTapTimeOUT) {
-			fTapClicks = 0;
-		}
+		fTapClicks = 0;
+		fTapFingers = 0;
 	}
 
 	if (fTapStarted) {
@@ -545,7 +593,9 @@ TouchpadMovement::EventToMovement(const touchpad_movement* _event, mouse_movemen
 		_NoTouchToMovement(event, movement);
 
 
-	if (fTapdragStarted || fValidEdgeMotion) {
+	if (fPendingTapRelease) {
+		repeatTimeout = kTapReleaseTimeout;
+	} else if (fTapdragStarted || fValidEdgeMotion) {
 		// We want the current event to be repeated in 50ms if no other
 		// events occur in the interim.
 		repeatTimeout = 1000 * 50;
@@ -729,22 +779,10 @@ TouchpadMovement::_NoTouchToMovement(const touchpad_movement *event,
 	fMovementStarted = false;
 	fLastEdgeMotion = 0;
 
-	if (fTapdragStarted
-		&& (movement->timestamp - fTapTime) < fTapTimeOUT) {
-		buttons = kLeftButton;
-	}
-
-	// if the movement stopped switch off the tap drag when timeout is expired
-	if ((movement->timestamp - fTapTime) > fTapTimeOUT) {
-		if (fTapdragStarted)
-			TRACE("TouchpadMovement: tap drag gesture timed out\n");
-		fTapdragStarted = false;
-		fValidEdgeMotion = false;
-	}
-
 	if (abs(fTapDeltaX) > 15 || abs(fTapDeltaY) > 15) {
 		fTapStarted = false;
 		fTapClicks = 0;
+		fTapFingers = 0;
 	}
 
 	if (fTapStarted && movement->timestamp - fTapTime > fTapMaxDuration) {
@@ -752,28 +790,21 @@ TouchpadMovement::_NoTouchToMovement(const touchpad_movement *event,
 		fTapStarted = false;
 	}
 
-	if (fTapStarted || fDoubleClick) {
+	if (fTapStarted && buttons == 0) {
 		TRACE("TouchpadMovement: tap gesture\n");
-		fTapClicks++;
+		if (fTapFingers == 2)
+			buttons = kRightButton;
+		else if (fTapFingers == 3)
+			buttons = kMiddleButton;
+		else
+			buttons = kLeftButton;
 
-		if (fTapClicks > 1) {
-			TRACE("TouchpadMovement: empty click\n");
-			buttons = kNoButton;
-			fTapClicks = 0;
-			fDoubleClick = true;
-		} else {
-			if (fTapFingers == 2) {
-				buttons = kRightButton;
-			} else if (fTapFingers == 3) {
-				buttons = kMiddleButton;
-			} else {
-				buttons = kLeftButton;
-				fTapdragStarted = true;
-			}
-			fTapStarted = false;
-			fDoubleClick = false;
-			fTapFingers = 0;
-		}
+		fTapStarted = false;
+		fTapClicks = 0;
+		fTapFingers = 0;
+		fDoubleClick = false;
+		fTapdragStarted = false;
+		fPendingTapRelease = true;
 	}
 
 	movement->buttons = buttons;
@@ -795,14 +826,41 @@ TouchpadMovement::_MoveToMovement(const touchpad_movement *event, mouse_movement
 		StartNewMovment();
 	}
 
+	// During the staggered lift-off of an active multi-finger tap (one finger
+	// lifting slightly before the others), hold cursor steady so the tap is
+	// not canceled or jittered before the final finger lifts.
+	if (fTapStarted && fTapFingers >= 2 && event->buttons == 0
+		&& !two_or_more_fingers(event)) {
+		movement->xdelta = 0;
+		movement->ydelta = 0;
+		movement->buttons = kNoButton;
+		_UpdateButtons(movement);
+		return;
+	}
+
 	GetMovement(event->xPosition, event->yPosition);
 
 	movement->xdelta = make_small(xDelta);
 	movement->ydelta = make_small(yDelta);
 
+	// Suppress tiny fingertip-roll deltas during the brief click stabilization
+	// window unless the user moves past the breakout threshold (drag).
+	if (movement->timestamp < fClickStabilizeUntil) {
+		fClickStabilizeAccumX += movement->xdelta;
+		fClickStabilizeAccumY += movement->ydelta;
+		int32 distSq = fClickStabilizeAccumX * fClickStabilizeAccumX
+			+ fClickStabilizeAccumY * fClickStabilizeAccumY;
+		if (distSq < kClickStabilizeThresholdSq) {
+			movement->xdelta = 0;
+			movement->ydelta = 0;
+		} else {
+			fClickStabilizeUntil = 0;
+		}
+	}
+
 	// tap gesture
-	fTapDeltaX += make_small(xDelta);
-	fTapDeltaY += make_small(yDelta);
+	fTapDeltaX += movement->xdelta;
+	fTapDeltaY += movement->ydelta;
 
 	if (fTapdragStarted) {
 		movement->buttons = kLeftButton;
@@ -894,6 +952,23 @@ TouchpadMovement::_CheckScrollingToMovement(const touchpad_movement *event,
 
 	if (!fScrollingStarted) {
 		fScrollingStarted = true;
+		fTwoFingerScrollBrokenOut = !isTwoFingerScrolling;
+		fScrollStartX = event->xPosition;
+		fScrollStartY = event->yPosition;
+		StartNewMovment();
+	}
+
+	// Hold off emitting two-finger scroll ticks until fingers actually move
+	// past a small deadzone so stationary 2-finger right-click taps never
+	// accidentally scroll or cancel themselves.
+	if (isTwoFingerScrolling && !fTwoFingerScrollBrokenOut) {
+		int32 dx = abs((int32)event->xPosition - (int32)fScrollStartX);
+		int32 dy = abs((int32)event->yPosition - (int32)fScrollStartY);
+		if (dx < kTwoFingerScrollDeadzone && dy < kTwoFingerScrollDeadzone) {
+			fButtonsState = movement->buttons;
+			return true;
+		}
+		fTwoFingerScrollBrokenOut = true;
 		StartNewMovment();
 	}
 
@@ -911,6 +986,7 @@ TouchpadMovement::_CheckScrollingToMovement(const touchpad_movement *event,
 	if (movement->wheel_xdelta != 0 || movement->wheel_ydelta != 0) {
 		fTapStarted = false;
 		fTapClicks = 0;
+		fTapFingers = 0;
 		fTapdragStarted = false;
 		fValidEdgeMotion = false;
 	}
