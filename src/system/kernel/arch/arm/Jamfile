@@ -12,6 +12,7 @@ KernelMergeObject kernel_arch_arm.o :
 	acpi_irq_routing_table.cpp
 	arch_commpage.cpp
 	arch_cpu.cpp
+	arch_l2_cache.cpp
 	arch_debug_console.cpp
 	arch_debug.cpp
 	arch_elf.cpp
