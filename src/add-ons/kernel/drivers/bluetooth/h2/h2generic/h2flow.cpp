@@ -194,6 +194,8 @@ acl_flow_init(bt_usb_dev* bdev)
 	bdev->cmdSentAt = 0;
 	bdev->cmdRetried = NULL;
 	bdev->eventPartLength = 0;
+	bdev->eventRxErrors = 0;
+	bdev->aclRxErrors = 0;
 	bdev->aclNoCreditsSince = 0;
 	bdev->aclStarvedTold = false;
 	memset(bdev->aclLinks, 0, sizeof(bdev->aclLinks));
