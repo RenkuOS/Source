@@ -267,6 +267,17 @@ Index::Update(Transaction& transaction, const char* name, int32 type,
 		if (status == B_ENTRY_NOT_FOUND) {
 			// That's not nice, but no reason to let the whole thing fail
 			INFORM(("Could not find value in index \"%s\"!\n", name));
+
+			// The size and last_modified indices are only updated when the
+			// file is closed. After a crash while it was open, the inode can
+			// be ahead of its entry there: remove the entry by its value,
+			// or it stays in the index for good.
+			if (strcmp(name, "size") == 0
+				|| strcmp(name, "last_modified") == 0) {
+				status = _RemoveByValue(transaction, tree, inode->ID());
+				if (status != B_OK && status != B_ENTRY_NOT_FOUND)
+					return status;
+			}
 		} else if (status == B_BAD_VALUE) {
 			// Too short for this index: the tree never took it (see
 			// BPlusTree::_IsValidKeyLength()), and the new key still goes in
@@ -288,6 +299,32 @@ Index::Update(Transaction& transaction, const char* name, int32 type,
 	}
 
 	RETURN_ERROR(status);
+}
+
+
+/*!	Removes the entry of the inode \a id from \a tree, whatever its key.
+	This goes through the whole index, so it is only meant for an entry that
+	could not be found under the key it should have.
+*/
+status_t
+Index::_RemoveByValue(Transaction& transaction, BPlusTree* tree, ino_t id)
+{
+	TreeIterator iterator(tree);
+
+	uint8 key[MAX_INDEX_KEY_LENGTH + 1];
+	uint16 length;
+	off_t value;
+	status_t status;
+	while ((status = iterator.GetNextEntry(key, &length,
+			MAX_INDEX_KEY_LENGTH + 1, &value)) == B_OK) {
+		if (value != id)
+			continue;
+
+		INFORM(("Removing stale index entry of inode %" B_PRIdINO "\n", id));
+		return tree->Remove(transaction, key, length, id);
+	}
+
+	return status;
 }
 
 
