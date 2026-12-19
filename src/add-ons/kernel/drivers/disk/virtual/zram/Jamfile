@@ -1,0 +1,9 @@
+SubDir HAIKU_TOP src add-ons kernel drivers disk virtual zram ;
+
+SubDirHdrs $(HAIKU_TOP) src system kernel device_manager ;
+UsePrivateKernelHeaders ;
+
+KernelAddon zram :
+	Lz4.cpp
+	zram.cpp
+	;

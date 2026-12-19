@@ -1,0 +1,6 @@
+SubDir HAIKU_TOP src tests add-ons kernel drivers zram ;
+
+UsePrivateHeaders drivers ;
+
+# lz4_test.cpp runs on the build host; its header says how to build it.
+SimpleTest zram_test : zram_test.cpp ;
