@@ -87,6 +87,7 @@
 
 
 static const char* const kDefaultSwapPath = "/var/swap";
+static const char* const kZramDevicePath = "/dev/disk/virtual/zram/0/raw";
 
 struct swap_file : DoublyLinkedListLinkImpl<swap_file> {
 	int				fd;
@@ -1713,6 +1714,18 @@ swap_init(void)
 void
 swap_init_post_modules()
 {
+	// "zram true" in the virtual_memory settings: swap to compressed memory
+	// first, before any swap file. It needs no writable disk.
+	if (void* settings = load_driver_settings("virtual_memory")) {
+		const bool zram = get_driver_boolean_parameter(settings, "zram", false,
+			true);
+		unload_driver_settings(settings);
+		if (zram) {
+			status_t error = swap_file_add(kZramDevicePath);
+			dprintf("%s: zram swap: %s\n", __func__, strerror(error));
+		}
+	}
+
 	// Never try to create a swap file on a read-only device - when booting
 	// from CD, the write overlay is used.
 	if (gReadOnlyBootDevice)
