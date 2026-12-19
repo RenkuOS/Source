@@ -23,6 +23,7 @@
 #include <low_resource_manager.h>
 #include <thread.h>
 #include <vfs.h>
+#include <vm/swap_discard.h>
 #include <vm/vm.h>
 #include <vm/vm_priv.h>
 #include <vm/vm_page.h>
@@ -269,8 +270,10 @@ PageWriteWrapper::Done(status_t result)
 		// keep trying to write it over and over again. We keep
 		// non-temporary pages in the modified queue, though, so they don't
 		// get lost in the inactive queue.
-		dprintf("PageWriteWrapper: Failed to write page %p: %s\n", fPage,
-			strerror(result));
+		if (result != B_SWAP_PAGE_REFUSED) {
+			dprintf("PageWriteWrapper: Failed to write page %p: %s\n", fPage,
+				strerror(result));
+		}
 
 		fPage->modified = true;
 		if (!fCache->temporary)
