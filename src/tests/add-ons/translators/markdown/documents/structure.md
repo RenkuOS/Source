@@ -33,4 +33,4 @@ See <https://example.com/path> and <user@example.com>.
 
 [ref]: https://example.org "Title"
 
-<div>raw HTML is ignored in text</div>
+<div>raw HTML is shown as text</div>
