@@ -618,6 +618,17 @@ init_driver(void)
 
 	load_settings();
 
+	/* gDeviceInfo is a static array, zero-initialized at load - that
+	 * leaves sharedArea at 0 for every slot, which satisfies
+	 * uninit_driver()'s "sharedArea >= B_OK" check (B_OK == 0) even for
+	 * slots the probe below never finds a device for. uninit_driver()
+	 * would then call uninit_device() on such a slot, whose sharedInfo
+	 * is still NULL, and unmap_device() dereferences it unconditionally.
+	 * Mark every slot "not initialized" up front so only the ones a
+	 * device is actually found for below become eligible. */
+	for (uint32 i = 0; i < MAX_DEVICES; i++)
+		gDeviceInfo[i].sharedArea = -1;
+
 	uint32 count = 0;
 	pci_info pciInfo;
 	for (int32 index = 0; count < MAX_DEVICES
