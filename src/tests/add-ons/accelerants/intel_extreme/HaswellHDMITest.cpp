@@ -520,21 +520,26 @@ test_hdmi_hpd_live_detection()
 	reg_slot(mmio, SHOTPLUG_CTL_DDI) = (1u << 4) | 0x00010101u;
 	reg_slot(mmio, SDEISR) = (1u << 23);
 
-	CHECK(hsw_hdmi_hpd_connected(NULL, 3) == false);
-	CHECK(hsw_hdmi_hpd_connected(&ops, 0) == false);
-	CHECK(hsw_hdmi_hpd_connected(&ops, 3) == true);
+	CHECK(hsw_hdmi_hpd_state(NULL, 3) == HSW_HPD_UNKNOWN);
+	CHECK(hsw_hdmi_hpd_state(&ops, 0) == HSW_HPD_UNKNOWN);
+	// First call enables DDI D HPD and reports UNKNOWN so caller falls back
+	// rather than reading an unsettled SDEISR bit
+	CHECK(hsw_hdmi_hpd_state(&ops, 3) == HSW_HPD_UNKNOWN);
 	// Must enable DDI D (1<<20), preserve DDI B (1<<4), and NOT write W1C status bits
 	CHECK(reg_slot(mmio, SHOTPLUG_CTL_DDI) == ((1u << 20) | (1u << 4)));
-	CHECK(hsw_hdmi_hpd_connected(&ops, 2) == false);
 
 	// Steady-state poll when enable bit is already set performs 0 MMIO writes
 	mmio.writeCount = 0;
-	CHECK(hsw_hdmi_hpd_connected(&ops, 3) == true);
+	CHECK(hsw_hdmi_hpd_state(&ops, 3) == HSW_HPD_CONNECTED);
 	CHECK(mmio.writeCount == 0);
 
-	// Unplug clears live bit -> returns false
+	// DDI C first call also enables HPD and returns UNKNOWN; next call sees DISCONNECTED
+	CHECK(hsw_hdmi_hpd_state(&ops, 2) == HSW_HPD_UNKNOWN);
+	CHECK(hsw_hdmi_hpd_state(&ops, 2) == HSW_HPD_DISCONNECTED);
+
+	// Unplug clears live bit -> returns DISCONNECTED
 	reg_slot(mmio, SDEISR) = 0;
-	CHECK(hsw_hdmi_hpd_connected(&ops, 3) == false);
+	CHECK(hsw_hdmi_hpd_state(&ops, 3) == HSW_HPD_DISCONNECTED);
 }
 
 int

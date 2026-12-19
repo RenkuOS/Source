@@ -79,9 +79,15 @@ status_t	hsw_select_wrpll(const hsw_mmio_ops* ops, uint32 ddi,
 				uint32* _wrpllIndex);
 bool		hsw_edp_uses_pipe_a(uint32 currentFuncCtl);
 uint32		hsw_edp_func_ctl_input(uint32 currentFuncCtl, bool usePanelFitter);
+
+enum hsw_hpd_state {
+	HSW_HPD_DISCONNECTED = 0,
+	HSW_HPD_CONNECTED = 1,
+	HSW_HPD_UNKNOWN = 2,
+};
 uint32		hsw_hpd_enable_bit(uint32 ddi);
 uint32		hsw_hpd_live_bit(uint32 ddi);
-bool		hsw_hdmi_hpd_connected(const hsw_mmio_ops* ops, uint32 ddi);
+hsw_hpd_state hsw_hdmi_hpd_state(const hsw_mmio_ops* ops, uint32 ddi);
 
 status_t	hsw_enable_power_well(const hsw_mmio_ops* ops);
 status_t	hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops,
