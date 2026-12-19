@@ -72,6 +72,7 @@ before it's imported, never cherry-picked verbatim, and the rework is named in i
 | 2026-11-30 | `091337982a` | gutenprint: disable warning for gcc15 | Adds `-Wno-sign-compare` for the C++ code of this driver (#716) |
 | 2026-11-30 | `bcd36485e0` | cortex: fix gcc15 warning: unused return value | Casts an intentionally ignored `remove()` result to void (#716) |
 | 2026-12-15 | `9434f6fb93` | btrfs: Fix xattrs traversal | Reading a btrfs extended attribute copied its value to the caller's buffer with `memcpy()` instead of `user_memcpy()`, and listing a file's attributes showed none because the iterator starts at the beginning of the tree and stepped backward from there. Applied over #1357, which changed the same lines in `Attribute::Read()`: the conflict was resolved by keeping #1357's length clamp and taking upstream's `user_memcpy()` call. Our follow-up commit frees the entry buffer when `user_memcpy()` fails, which the import does not |
+| 2026-12-19 | `ce17eedf6b` | scsi: fix drives not detected on virtio-scsi, for non-zero luns | Disks at a LUN other than 0 on virtio-scsi were not detected: the "not connected" peripheral qualifier had the wrong value, a not-connected LUN 0 ended the scan, and every command carried the LUN in CDB byte 1, which is reserved after SCSI-2; it is now set only for SCSI-1/2 devices (upstream #17059) |
 
 ## Declined
 
