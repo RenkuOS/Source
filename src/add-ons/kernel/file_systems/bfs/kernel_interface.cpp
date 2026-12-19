@@ -1742,7 +1742,7 @@ bfs_remove_dir(fs_volume* _volume, fs_vnode* _directory, const char* name)
 			notify_entry_removed(volume->ID(), directory->ID(), name, id);
 		else {
 			entry_cache_add(volume->ID(), directory->ID(), name, id);
-			entry_cache_add(volume->ID(), id, "..", id);
+			entry_cache_add(volume->ID(), id, "..", directory->ID());
 		}
 	}
 
@@ -2071,6 +2071,7 @@ bfs_remove_attr(fs_volume* _volume, fs_vnode* _node, const char* name)
 		return status;
 
 	Transaction transaction(volume, inode->BlockNumber());
+	inode->WriteLockInTransaction(transaction);
 
 	status = inode->RemoveAttribute(transaction, name);
 	if (status == B_OK)

@@ -282,6 +282,7 @@ private:
 									// restored when the transaction is aborted
 				// we need those values to ensure we will remove
 				// the correct keys from the indices
+			bool				fTransactionOldDeleted;
 
 			mutable recursive_lock fSmallDataLock;
 			SinglyLinkedList<AttributeIterator> fIterators;
