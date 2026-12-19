@@ -181,6 +181,9 @@ private:
 			int32				_CalcFirstSelected(int32 after);
 			int32				_CalcLastSelected(int32 before);
 			void				_RecalcItemTops(int32 start, int32 end = -1);
+			float				_ScrollAnchorTop() const;
+			void				_UpdateScrollAnchor();
+			void				_ScrollToAnchor();
 
 	virtual void				DrawItem(BListItem* item, BRect itemRect,
 									bool complete = false);
@@ -200,8 +203,10 @@ private:
 			BMessage*			fSelectMessage;
 			BScrollView*		fScrollView;
 			track_data*			fTrack;
+			int32				fScrollAnchorIndex;
+			float				fScrollAnchorPart;
 
-			uint32				_reserved[4];
+			uint32				_reserved[2];
 };
 
 

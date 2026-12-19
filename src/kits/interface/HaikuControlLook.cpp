@@ -83,14 +83,15 @@ HaikuControlLook::DefaultLabelAlignment() const
 float
 HaikuControlLook::DefaultLabelSpacing() const
 {
-	return ceilf(be_plain_font->Size() / 2.0);
+	return ceilf(6.0f * ui_scale());
 }
 
 
 float
 HaikuControlLook::DefaultItemSpacing() const
 {
-	return ceilf(be_plain_font->Size() * 0.85);
+	// the spacing at 100%, scaled, so that it is twice as large at 200%
+	return roundf(ceilf(10.2f) * ui_scale());
 }
 
 
@@ -2367,6 +2368,41 @@ HaikuControlLook::DrawLabel(BView* view, const char* label, const rgb_color& bas
 }
 
 
+/*!	Whether BFont::TruncateString() with B_TRUNCATE_END would change \a string,
+	decided as it does, with one server round trip instead of its two.
+*/
+static bool
+needs_end_truncation(const BFont& font, const BString& string, float width)
+{
+	int32 charCount = string.CountChars();
+	if (charCount == 0)
+		return false;
+
+	float* escapements = new(std::nothrow) float[charCount];
+	if (escapements == NULL)
+		return true;
+
+	font.GetEscapements(string.String(), charCount, NULL, escapements);
+
+	// as truncate_string() measures it
+	width += 1.f / 128;
+	const float fontSize = font.Size();
+	float totalWidth = 0;
+	bool truncate = false;
+	for (int32 i = 0; i < charCount; i++) {
+		float charWidth = escapements[i] * fontSize;
+		if (totalWidth + charWidth > width) {
+			truncate = true;
+			break;
+		}
+		totalWidth += charWidth;
+	}
+
+	delete[] escapements;
+	return truncate;
+}
+
+
 void
 HaikuControlLook::DrawLabel(BView* view, const char* label, const BBitmap* icon,
 	BRect rect, const BRect& updateRect, const rgb_color& base, uint32 flags,
@@ -2408,7 +2444,8 @@ HaikuControlLook::DrawLabel(BView* view, const char* label, const BBitmap* icon,
 	BFont font;
 	view->GetFont(&font);
 
-	font.TruncateString(&truncatedLabel, B_TRUNCATE_END, availableWidth);
+	if (needs_end_truncation(font, truncatedLabel, availableWidth))
+		font.TruncateString(&truncatedLabel, B_TRUNCATE_END, availableWidth);
 	width += ceilf(font.StringWidth(truncatedLabel.String()));
 
 	font_height fontHeight;
@@ -2450,7 +2487,7 @@ HaikuControlLook::GetFrameInsets(frame_type frameType, uint32 flags, float& _lef
 
 	switch (frameType) {
 		case B_BUTTON_FRAME:
-			inset = (flags & B_DEFAULT_BUTTON) != 0 ? 5 : 2;
+			inset = 2;
 			break;
 		case B_GROUP_FRAME:
 		case B_MENU_FIELD_FRAME:
@@ -2462,7 +2499,13 @@ HaikuControlLook::GetFrameInsets(frame_type frameType, uint32 flags, float& _lef
 			break;
 	}
 
-	inset = ceilf(inset * (be_plain_font->Size() / 12.0f));
+	inset = ceilf(inset * ui_scale());
+
+	if (frameType == B_BUTTON_FRAME && (flags & B_DEFAULT_BUTTON) != 0) {
+		// 3 more at 100%, scaled as BButton::MakeDefault() grows a button
+		// without a layout, so that both are as large at any scale
+		inset += std::max(1.0f, roundf(3 * ui_scale()));
+	}
 
 	_left = inset;
 	_top = inset;
@@ -2598,15 +2641,18 @@ HaikuControlLook::_DrawButtonFrame(BView* view, BRect& rect,
 		edgeShadowColor = _EdgeColor(defaultIndicatorColor, true, flags);
 
 		// draw default button indicator
-		// Allow a 1-pixel border of the background to come through.
-		rect.InsetBy(1, 1);
+		// Allow a 1-pixel border of the background to come through. Both
+		// follow the scale, as the frame insets do.
+		float scale = ui_scale();
+		float gap = std::max(1.0f, roundf(scale));
+		int32 width = (int32)(std::max(1.0f, roundf(3 * scale)) - gap);
+		rect.InsetBy(gap, gap);
 
 		view->SetHighColor(defaultIndicatorColor);
-		view->StrokeRoundRect(rect, leftTopRadius, leftTopRadius);
-		rect.InsetBy(1, 1);
-
-		view->StrokeRoundRect(rect, leftTopRadius, leftTopRadius);
-		rect.InsetBy(1, 1);
+		for (int32 i = 0; i < width; i++) {
+			view->StrokeRoundRect(rect, leftTopRadius, leftTopRadius);
+			rect.InsetBy(1, 1);
+		}
 	} else {
 		cornerBgColor = background;
 		if ((flags & B_BLEND_FRAME) != 0) {

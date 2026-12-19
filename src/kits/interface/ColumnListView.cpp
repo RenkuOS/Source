@@ -1520,6 +1520,9 @@ BColumnListView::InvalidateRow(BRow* row)
 void
 BColumnListView::SetFont(const BFont* font, uint32 mask)
 {
+	// The view's own font too, so that it follows the system font, which
+	// BView sets through this method.
+	BView::SetFont(font, mask);
 	fOutlineView->SetFont(font, mask);
 	fTitleView->SetFont(font, mask);
 }
