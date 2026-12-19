@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons translators heic ;
+
+# The reader, the decoder and the writer of the HEIC translator, which need
+# the HEVC decoder and encoder (C++17, so not for gcc 2).
+SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons translators heic ] ;
+SubDirHdrs [ FDirName $(HAIKU_TOP) src libs hevc ] ;
+
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup ] {
+	on $(architectureObject) {
+		if $(TARGET_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) != 1 {
+			SimpleTest [ MultiArchDefaultGristFiles HEICTranslatorTest ] :
+				HEICTranslatorTest.cpp
+				HEICDecoder.cpp
+				HEICEncoder.cpp
+				HEIFReader.cpp
+				: be [ MultiArchDefaultGristFiles libhevc.a ]
+				[ TargetLibstdc++ ]
+			;
+			SEARCH on [ FGristFiles HEICDecoder.cpp HEICEncoder.cpp HEIFReader.cpp ]
+				= [ FDirName $(HAIKU_TOP) src add-ons translators heic ] ;
+		}
+	}
+}

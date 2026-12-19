@@ -6,6 +6,7 @@ SubInclude HAIKU_TOP src libs bsd ;
 SubInclude HAIKU_TOP src libs compat ;
 SubInclude HAIKU_TOP src libs glut ;
 SubInclude HAIKU_TOP src libs gnu ;
+SubInclude HAIKU_TOP src libs hevc ;
 SubInclude HAIKU_TOP src libs icon ;
 SubInclude HAIKU_TOP src libs iconv ;
 SubInclude HAIKU_TOP src libs libsolv ;

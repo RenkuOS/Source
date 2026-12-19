@@ -1,0 +1,24 @@
+/*
+ * Copyright 2026 Akakor. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
+ */
+
+resource(0, "BEOS:TYPE") #'MIMS' "application/x-vnd.Be-meta-mime";
+
+resource(1, "META:TYPE") "image/heic";
+
+/* an ftyp box with one of the HEIC brands as major brand */
+resource(2, "META:SNIFF_RULE") "0.60 [4] (\"ftypheic\" | \"ftypheix\" | \"ftypheim\" | \"ftypheis\")";
+
+resource(3, "META:S:DESC") #'MSDC' "HEIC image";
+
+resource(4, "META:L:DESC") #'MSDC' "High Efficiency Image File Format (HEVC)";
+
+resource(5, "META:PREF_APP") #'MIMS' "application/x-vnd.Haiku-ShowImage";
+
+resource(6, "META:EXTENS") message(234) {
+	"extensions" = "heic",
+	"extensions" = "heif",
+	"type" = "image/heic"
+};
