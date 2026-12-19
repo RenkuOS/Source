@@ -177,6 +177,26 @@ os_ipi_unicast(os_cpu_t *cpu, void (*func)(void *, int), void *arg)
 }
 
 
+extern "C" void
+haiku_vcpu_kick(int hcpu)
+{
+	if (hcpu < 0 || hcpu >= smp_get_num_cpus())
+		return;
+
+	/*
+	 * Disable interrupts across the current-CPU check and smp_send_ici()
+	 * so this thread cannot migrate onto hcpu in between (which triggers
+	 * ASSERT(targetCPU != currentCPU) in smp_send_ici).
+	 */
+	cpu_status state = disable_interrupts();
+	if (hcpu != smp_get_current_cpu()) {
+		smp_send_ici((int32)hcpu, SMP_MSG_CALL_FUNCTION, 0, 0, 0, NULL,
+			SMP_MSG_FLAG_ASYNC);
+	}
+	restore_interrupts(state);
+}
+
+
 extern "C" int
 haiku_thread_pin()
 {
