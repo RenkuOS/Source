@@ -46,7 +46,7 @@ struct nvmm_owner nvmm_root_owner;
 /* -------------------------------------------------------------------------- */
 
 static int
-nvmm_machine_alloc(struct nvmm_machine **ret)
+nvmm_machine_alloc(struct nvmm_owner *owner, struct nvmm_machine **ret)
 {
 	struct nvmm_machine *mach;
 	size_t i;
@@ -54,13 +54,17 @@ nvmm_machine_alloc(struct nvmm_machine **ret)
 	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
 		mach = &machines[i];
 
+		if (__atomic_load_n(&mach->present, __ATOMIC_ACQUIRE))
+			continue;
+
 		os_rwl_wlock(&mach->lock);
 		if (mach->present) {
 			os_rwl_unlock(&mach->lock);
 			continue;
 		}
 
-		mach->present = true;
+		__atomic_store_n(&mach->owner, owner, __ATOMIC_RELAXED);
+		__atomic_store_n(&mach->present, true, __ATOMIC_RELEASE);
 		mach->time = os_time();
 		*ret = mach;
 		os_atomic_inc_uint(&nvmm_nmachines);
@@ -75,7 +79,8 @@ nvmm_machine_free(struct nvmm_machine *mach)
 {
 	OS_ASSERT(os_rwl_wheld(&mach->lock));
 	OS_ASSERT(mach->present);
-	mach->present = false;
+	__atomic_store_n(&mach->present, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&mach->owner, NULL, __ATOMIC_RELEASE);
 	os_atomic_dec_uint(&nvmm_nmachines);
 }
 
@@ -91,6 +96,11 @@ nvmm_machine_get(struct nvmm_owner *owner, nvmm_machid_t machid,
 	mach = &machines[machid];
 
 	if (__predict_false(writer)) {
+		if (!__atomic_load_n(&mach->present, __ATOMIC_ACQUIRE))
+			return ENOENT;
+		if (__atomic_load_n(&mach->owner, __ATOMIC_ACQUIRE) != owner &&
+		    owner != &nvmm_root_owner)
+			return EPERM;
 		os_rwl_wlock(&mach->lock);
 	} else {
 		os_rwl_rlock(&mach->lock);
@@ -208,12 +218,9 @@ nvmm_machine_create(struct nvmm_owner *owner,
 	struct nvmm_machine *mach;
 	int error;
 
-	error = nvmm_machine_alloc(&mach);
+	error = nvmm_machine_alloc(owner, &mach);
 	if (error)
 		return error;
-
-	/* Curproc owns the machine. */
-	mach->owner = owner;
 
 	/* Zero out the host mappings. */
 	memset(&mach->hmap, 0, sizeof(mach->hmap));
@@ -1007,6 +1014,10 @@ nvmm_kill_machines(struct nvmm_owner *owner)
 
 	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
 		mach = &machines[i];
+
+		if (!__atomic_load_n(&mach->present, __ATOMIC_ACQUIRE) ||
+		    __atomic_load_n(&mach->owner, __ATOMIC_ACQUIRE) != owner)
+			continue;
 
 		os_rwl_wlock(&mach->lock);
 
