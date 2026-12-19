@@ -11,3 +11,6 @@ Application multisend : multisend.c : libnetwork.so ;
 
 SimpleTest mcast_group_req_test : mcast_group_req_test.c
 	: $(TARGET_NETWORK_LIBS) ;
+
+SimpleTest multicast_loop_test : multicast_loop_test.c
+	: $(TARGET_NETWORK_LIBS) ;

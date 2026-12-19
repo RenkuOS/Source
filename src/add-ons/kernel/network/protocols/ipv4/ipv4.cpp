@@ -1905,27 +1905,24 @@ ipv4_send_routed_data(net_protocol* _protocol, struct net_route* route,
 	}
 
 	if ((buffer->msg_flags & MSG_MCAST) != 0
-		&& (protocol != NULL && protocol->multicast_loopback)) {
-		// copy an IP multicast packet to the input queue of the loopback
-		// interface
+		&& (protocol != NULL && protocol->multicast_loopback)
+		&& (interface->flags & IFF_LOOPBACK) == 0
+		&& route->interface_address->local != NULL) {
+		// IP_MULTICAST_LOOP: deliver a copy to the members of the group on
+		// the outgoing interface on this host, as if it had been received
+		// there. On a loopback interface, the packet itself comes back.
 		net_buffer *loopbackBuffer = gBufferModule->duplicate(buffer);
 		if (loopbackBuffer == NULL)
 			return B_NO_MEMORY;
 		status_t status = B_ERROR;
 
-		// get the IPv4 loopback address
-		struct sockaddr loopbackAddress;
-		gIPv4AddressModule.get_loopback_address(&loopbackAddress);
-
-		// get the matching interface address if any
-		net_interface_address* address =
-			sDatalinkModule->get_interface_address(&loopbackAddress);
-		if (address == NULL || (address->interface->flags & IFF_UP) == 0) {
-			sDatalinkModule->put_interface_address(address);
-		} else {
+		net_interface_address* address = sDatalinkModule->get_interface_address(
+			route->interface_address->local);
+		if (address != NULL) {
 			sDatalinkModule->put_interface_address(
 				loopbackBuffer->interface_address);
 			loopbackBuffer->interface_address = address;
+				// the buffer takes over ownership of the address
 			status = ipv4_receive_data(loopbackBuffer);
 		}
 
