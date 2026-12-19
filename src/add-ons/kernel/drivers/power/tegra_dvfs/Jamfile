@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src add-ons kernel drivers power tegra_dvfs ;
+
+UsePrivateHeaders drivers ;
+UsePrivateKernelHeaders ;
+
+KernelAddon tegra_dvfs :
+	tegra_dvfs.cpp
+	;
