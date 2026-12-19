@@ -18,6 +18,14 @@
 
 
 #define APPLE_TP_MAX_PACKET_SIZE	544
+#define APPLE_TP_MAX_RAW_FINGERS	16
+
+
+struct apple_raw_contact {
+	int32	x;
+	int32	y;
+	bool	isEdgePalm;
+};
 
 
 struct wellspring_config;
@@ -77,6 +85,11 @@ private:
 			touchpad_contact	fFrame[HID_TOUCHPAD_MAX_CONTACTS];
 			uint32				fFrameCount;
 			uint32				fFrameButtons;
+
+			// Per-contact edge-palm classification latched when each contact
+			// lands so pressing hard near the edge mid-gesture never flickers.
+			apple_raw_contact	fRawContacts[APPLE_TP_MAX_RAW_FINGERS];
+			uint32				fRawContactCount;
 
 			TouchpadContactTracker fTracker;
 			bigtime_t			fStaleWaitElapsed;
