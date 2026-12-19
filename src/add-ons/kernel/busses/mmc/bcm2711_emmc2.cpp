@@ -13,8 +13,9 @@
  *  - it does not report a usable base clock, so the rate is asked from the
  *    VideoCore firmware through the mailbox,
  *  - DMA on the BCM2711 is not cache coherent.
- * To keep things simple and robust, this driver uses PIO transfers and polls
- * the interrupt status register instead of relying on interrupts.
+ * To keep things simple and robust, this driver uses PIO transfers. It waits
+ * for the controller with the interrupt from the ACPI resources, which it
+ * shares with the SDIO controller of the WLAN chip, or polls without one.
  */
 
 
@@ -28,6 +29,8 @@
 #include "acpi.h"
 
 #include <KernelExport.h>
+#include <condition_variable.h>
+#include <util/AutoLock.h>
 #include <vm/vm.h>
 
 #include "IOSchedulerSimple.h"
@@ -312,7 +315,8 @@ is_raspberry_pi_firmware()
 
 class Emmc2Bus {
 public:
-							Emmc2Bus(area_id area, addr_t registers);
+							Emmc2Bus(area_id area, addr_t registers,
+								uint32 irq);
 							~Emmc2Bus();
 
 			status_t		InitCheck() const { return fStatus; }
@@ -331,12 +335,17 @@ public:
 			void			Terminate();
 
 private:
+	static	int32			_InterruptHandler(void* data);
+
 	inline	uint32			_Read(uint32 offset)
 								{ return fRegisters[offset / 4]; }
 	inline	void			_Write(uint32 offset, uint32 value)
 								{ fRegisters[offset / 4] = value; }
 
 			status_t		_Reset(uint32 bits);
+			uint32			_CollectInterrupts();
+			void			_CheckInterruptDelivery(uint32 wanted);
+			void			_ClearInterrupts();
 			status_t		_WaitStatusClear(uint32 bits, bigtime_t timeout);
 			status_t		_WaitInterrupt(uint32 bits, bigtime_t timeout,
 								uint32* _status);
@@ -355,17 +364,36 @@ private:
 			uint32			fBaseClock;
 			card_type		fCardType;
 			uint32			fBuffer[kBlockSize / 4];
+
+			uint32			fIrq;
+			bool			fUseInterrupt;
+			spinlock		fInterruptLock;
+			uint32			fPendingInterrupts;
+				// status bits taken from the controller, not yet waited for
+			ConditionVariable fInterruptCondition;
 };
 
 
-Emmc2Bus::Emmc2Bus(area_id area, addr_t registers)
+// Interrupts signalled to the CPU when there is an IRQ: those waited for in
+// _WaitInterrupt() and the errors. INT_ERROR is a summary of the error bits.
+static const uint32 kSignalledInterrupts = INT_CMD_DONE | INT_DATA_DONE
+	| INT_WRITE_READY | INT_READ_READY | INT_ERROR | INT_ALL_ERRORS;
+
+
+Emmc2Bus::Emmc2Bus(area_id area, addr_t registers, uint32 irq)
 	:
 	fArea(area),
 	fRegisters((volatile uint32*)registers),
 	fStatus(B_NO_INIT),
 	fBaseClock(0),
-	fCardType(CARD_TYPE_UNKNOWN)
+	fCardType(CARD_TYPE_UNKNOWN),
+	fIrq(0),
+	fUseInterrupt(false),
+	fPendingInterrupts(0)
 {
+	B_INITIALIZE_SPINLOCK(&fInterruptLock);
+	fInterruptCondition.Init(this, "emmc2 interrupt");
+
 	uint32 caps = _Read(REG_CAPABILITIES);
 	TRACE("controller version %#" B_PRIx32 ", capabilities %#" B_PRIx32
 		" %#" B_PRIx32 "\n", _Read(REG_SLOTISR_VER) >> 16, caps,
@@ -385,11 +413,27 @@ Emmc2Bus::Emmc2Bus(area_id area, addr_t registers)
 		return;
 	}
 
-	// We poll, so enable all status bits but do not signal any interrupt.
+	// Enable all status bits but the card detect ones; signal an interrupt
+	// only for what we wait for, and only once the handler is installed.
 	_Write(REG_IRPT_EN, 0);
 	_Write(REG_IRPT_MASK, 0xffffffff & ~(INT_CARD | INT_CARD_INSERT
 		| INT_CARD_REMOVE));
 	_Write(REG_INTERRUPT, 0xffffffff);
+
+	if (irq != 0) {
+		status_t status = install_io_interrupt_handler(irq,
+			&_InterruptHandler, this, 0);
+		if (status == B_OK) {
+			fIrq = irq;
+			fUseInterrupt = true;
+			_Write(REG_IRPT_EN, kSignalledInterrupts);
+			dprintf("emmc2: using interrupt %" B_PRIu32 "\n", irq);
+		} else {
+			ERROR("cannot install handler for interrupt %" B_PRIu32 ": %s, "
+				"polling\n", irq, strerror(status));
+		}
+	} else
+		dprintf("emmc2: no interrupt resource, polling\n");
 
 	// Power on at 3.3V, no DMA, 1 bit bus
 	uint32 control0 = _Read(REG_CONTROL0);
@@ -410,7 +454,79 @@ Emmc2Bus::Emmc2Bus(area_id area, addr_t registers)
 Emmc2Bus::~Emmc2Bus()
 {
 	Terminate();
+	if (fIrq != 0) {
+		_Write(REG_IRPT_EN, 0);
+		remove_io_interrupt_handler(fIrq, &_InterruptHandler, this);
+	}
 	delete_area(fArea);
+}
+
+
+/*!	The interrupt line is shared with the SDIO controller: only claim the
+	interrupt when one of our signalled status bits is set. Clearing them
+	lowers the (level triggered) line; they are kept for _WaitInterrupt().
+*/
+int32
+Emmc2Bus::_InterruptHandler(void* data)
+{
+	Emmc2Bus* bus = (Emmc2Bus*)data;
+	if (!bus->fUseInterrupt)
+		return B_UNHANDLED_INTERRUPT;
+
+	SpinLocker locker(bus->fInterruptLock);
+	if (bus->_CollectInterrupts() == 0)
+		return B_UNHANDLED_INTERRUPT;
+	locker.Unlock();
+
+	bus->fInterruptCondition.NotifyAll();
+	return B_INVOKE_SCHEDULER;
+}
+
+
+/*!	Moves the set status bits from the controller to fPendingInterrupts.
+	The status register is write-1-to-clear, and the interrupt handler and,
+	when polling, _WaitInterrupt() call this: fInterruptLock must be held, so
+	that a bit set again between the read and the write of one of them is
+	not cleared by the other unseen.
+*/
+uint32
+Emmc2Bus::_CollectInterrupts()
+{
+	uint32 status = _Read(REG_INTERRUPT) & kSignalledInterrupts;
+	if (status != 0) {
+		_Write(REG_INTERRUPT, status);
+		fPendingInterrupts |= status;
+	}
+	return status;
+}
+
+
+/*!	Called when a wait for the interrupt timed out. If one of \a wanted is
+	still set in the controller a millisecond later, the interrupt handler
+	did not run for it: the interrupt is not delivered (wrong resource, or
+	routing). Poll from now on rather than wait the full timeout each time.
+*/
+void
+Emmc2Bus::_CheckInterruptDelivery(uint32 wanted)
+{
+	if ((_Read(REG_INTERRUPT) & wanted) == 0)
+		return;
+	spin(1000);
+	if ((_Read(REG_INTERRUPT) & wanted) == 0)
+		return;
+
+	ERROR("interrupt %" B_PRIu32 " is not delivered, polling\n", fIrq);
+	fUseInterrupt = false;
+	_Write(REG_IRPT_EN, 0);
+}
+
+
+void
+Emmc2Bus::_ClearInterrupts()
+{
+	InterruptsSpinLocker locker(fInterruptLock);
+	_Write(REG_INTERRUPT, 0xffffffff);
+	fPendingInterrupts = 0;
 }
 
 
@@ -441,28 +557,51 @@ Emmc2Bus::_WaitStatusClear(uint32 bits, bigtime_t timeout)
 }
 
 
-/*!	Polls the interrupt status register until one of \a bits, or an error,
-	is signalled. The bits found are cleared and returned in \a _status.
+/*!	Waits until one of \a bits, or an error, is signalled: for the interrupt
+	if there is one, by polling the status register otherwise. The bits found
+	are cleared and returned in \a _status.
 */
 status_t
 Emmc2Bus::_WaitInterrupt(uint32 bits, bigtime_t timeout, uint32* _status)
 {
+	const uint32 wanted = bits | INT_ERROR | INT_ALL_ERRORS;
 	bigtime_t end = system_time() + timeout;
 	int32 spins = 0;
 	while (true) {
-		uint32 status = _Read(REG_INTERRUPT);
-		if ((status & (bits | INT_ERROR | INT_ALL_ERRORS)) != 0) {
-			_Write(REG_INTERRUPT, status & (bits | INT_ERROR | INT_ALL_ERRORS));
+		// Added before looking at the status, so that a notification in
+		// between is not lost
+		ConditionVariableEntry entry;
+		if (fUseInterrupt)
+			fInterruptCondition.Add(&entry);
+
+		// With the interrupt, only the handler clears the status bits: when
+		// they are cleared here, the line can drop between the interrupt
+		// controller signalling it and the CPU taking it, which the GIC then
+		// reports as a spurious interrupt.
+		InterruptsSpinLocker locker(fInterruptLock);
+		if (!fUseInterrupt)
+			_CollectInterrupts();
+		uint32 status = fPendingInterrupts;
+		if ((status & wanted) != 0) {
+			fPendingInterrupts &= ~(status & wanted);
+			locker.Unlock();
 			*_status = status;
 			if ((status & (INT_ERROR | INT_ALL_ERRORS)) != 0)
 				return B_ERROR;
 			return B_OK;
 		}
+		locker.Unlock();
+
 		if (system_time() > end) {
 			*_status = status;
 			return B_TIMED_OUT;
 		}
-		if (++spins < 1000)
+		if (fUseInterrupt) {
+			if (entry.Wait(B_ABSOLUTE_TIMEOUT,
+					std::min(end, system_time() + 100000)) == B_TIMED_OUT) {
+				_CheckInterruptDelivery(wanted);
+			}
+		} else if (++spins < 1000)
 			spin(1);
 		else
 			snooze(100);
@@ -553,7 +692,7 @@ Emmc2Bus::_SendCommand(uint8 command, uint32 argument, uint32* response,
 		return B_BUSY;
 	}
 
-	_Write(REG_INTERRUPT, 0xffffffff);
+	_ClearInterrupts();
 
 	if (isData)
 		_Write(REG_BLKSIZECNT, (blockCount << 16) | blockSize);
@@ -572,7 +711,7 @@ Emmc2Bus::_SendCommand(uint8 command, uint32 argument, uint32* response,
 				B_PRIx32 "\n", command, argument, status);
 		}
 		_Reset(CONTROL1_RESET_CMD | CONTROL1_RESET_DATA);
-		_Write(REG_INTERRUPT, 0xffffffff);
+		_ClearInterrupts();
 		return timeout ? B_TIMED_OUT : B_IO_ERROR;
 	}
 
@@ -698,7 +837,7 @@ Emmc2Bus::DoIO(uint8 command, IOOperation* operation, bool offsetAsSectors)
 			result = _TransferBlocks(isWrite, vecs->base + vecOffset, blocks);
 		if (result != B_OK) {
 			_Reset(CONTROL1_RESET_CMD | CONTROL1_RESET_DATA);
-			_Write(REG_INTERRUPT, 0xffffffff);
+			_ClearInterrupts();
 			return result;
 		}
 
@@ -741,7 +880,7 @@ Emmc2Bus::ReadData(uint8 command, uint32 argument, void* buffer,
 		ERROR("read of %" B_PRIuSIZE " bytes with command %u failed, "
 			"status %#" B_PRIx32 "\n", length, command, status);
 		_Reset(CONTROL1_RESET_CMD | CONTROL1_RESET_DATA);
-		_Write(REG_INTERRUPT, 0xffffffff);
+		_ClearInterrupts();
 		return result == B_TIMED_OUT ? B_TIMED_OUT : B_IO_ERROR;
 	}
 
@@ -866,6 +1005,7 @@ Emmc2Bus::Terminate()
 struct emmc2_crs {
 	phys_addr_t	address;
 	size_t		length;
+	uint32		irq;
 };
 
 
@@ -885,6 +1025,14 @@ emmc2_parse_crs(ACPI_RESOURCE* resource, void* context)
 				crs->address = resource->Data.Memory32.Minimum;
 				crs->length = resource->Data.Memory32.AddressLength;
 			}
+			break;
+		case ACPI_RESOURCE_TYPE_EXTENDED_IRQ:
+			if (crs->irq == 0 && resource->Data.ExtendedIrq.InterruptCount > 0)
+				crs->irq = resource->Data.ExtendedIrq.Interrupts[0];
+			break;
+		case ACPI_RESOURCE_TYPE_IRQ:
+			if (crs->irq == 0 && resource->Data.Irq.InterruptCount > 0)
+				crs->irq = resource->Data.Irq.Interrupts[0];
 			break;
 	}
 	return B_OK;
@@ -1045,7 +1193,8 @@ init_bus(device_node* node, void** _cookie)
 	if (area < 0)
 		return area;
 
-	Emmc2Bus* bus = new(std::nothrow) Emmc2Bus(area, (addr_t)registers);
+	Emmc2Bus* bus = new(std::nothrow) Emmc2Bus(area, (addr_t)registers,
+		crs.irq);
 	if (bus == NULL) {
 		delete_area(area);
 		return B_NO_MEMORY;
