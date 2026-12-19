@@ -34,9 +34,27 @@ using namespace BNetworkKit;
 #define B_TRANSLATION_CONTEXT "VPNInterfaceAddOn"
 
 
-static const char* kOpenVPNServiceName = "openvpn";
-static const char* kOpenVPNLauncher = "/bin/openvpn_client";
 static const uint32 kMsgToggleService = 'tgls';
+
+
+enum VPNType {
+	kTypeOpenVPN,
+	kTypeWireGuard,
+	kTypeCount
+};
+
+
+struct VPNTypeInfo {
+	const char* serviceName;
+	const char* launcherPath;
+	const char* packageLabel;
+};
+
+
+static const VPNTypeInfo kVPNTypes[] = {
+	{ "openvpn", "/bin/openvpn_client", "openvpn" },
+	{ "wireguard", "/bin/wireguard_client", "wireguard_tools" },
+};
 
 
 class VPNInterfaceAddOn : public BNetworkSettingsAddOn {
@@ -46,13 +64,14 @@ public:
 	virtual						~VPNInterfaceAddOn();
 
 	virtual	BNetworkSettingsItem*
-								CreateNextItem(uint32& cookie);
+							CreateNextItem(uint32& cookie);
 };
 
 
 class VPNInterfaceView : public BGroupView {
 public:
-								VPNInterfaceView(BNetworkSettings& settings);
+								VPNInterfaceView(BNetworkSettings& settings,
+									VPNType type);
 	virtual						~VPNInterfaceView();
 
 	virtual	void				AttachedToWindow();
@@ -63,6 +82,7 @@ public:
 			void				SettingsUpdated(uint32 which);
 
 private:
+			const char*			_ServiceName() const;
 			bool				_HasService() const;
 			bool				_IsEnabled() const;
 			bool				_IsRunning() const;
@@ -72,9 +92,11 @@ private:
 			bool				_StoreWithFeedback(bool enabled,
 								const BString& configPath);
 			void				_UpdateEnableButton();
+			bool				_RequiredBinariesExist() const;
 
 private:
 			BNetworkSettings&	fSettings;
+			VPNType				fType;
 			BTextControl*		fConfigControl;
 			BButton*			fEnableButton;
 			BString				fInitialConfigPath;
@@ -85,11 +107,12 @@ private:
 
 class VPNInterfaceItem : public BNetworkSettingsItem {
 public:
-								VPNInterfaceItem(BNetworkSettings& settings);
+								VPNInterfaceItem(BNetworkSettings& settings,
+									VPNType type);
 	virtual						~VPNInterfaceItem();
 
 	virtual	BNetworkSettingsType
-								Type() const;
+							Type() const;
 
 	virtual BListItem*			ListItem();
 	virtual BView*				View();
@@ -100,6 +123,7 @@ public:
 
 private:
 			BNetworkSettings&	fSettings;
+			VPNType				fType;
 			BListItem*			fItem;
 			VPNInterfaceView*	fView;
 };
@@ -108,24 +132,72 @@ private:
 // #pragma mark -
 
 
-VPNInterfaceView::VPNInterfaceView(BNetworkSettings& settings)
+static BString
+type_title(VPNType type)
+{
+	switch (type) {
+		case kTypeWireGuard:
+			return B_TRANSLATE("WireGuard");
+		case kTypeOpenVPN:
+		default:
+			return B_TRANSLATE("OpenVPN");
+	}
+}
+
+
+static BString
+type_description(VPNType type)
+{
+	switch (type) {
+		case kTypeWireGuard:
+			return B_TRANSLATE(
+				"Connect this computer to a WireGuard peer. Enter a readable "
+				"absolute path of a wg-quick style configuration file; "
+				"cryptography and the tunnel protocol are handled by the "
+				"optional wireguard_tools package. Interface addresses of the "
+				"configuration are assigned, but DNS settings and full-tunnel "
+				"policy routing are not applied. The control enables or "
+				"disables the service and does not prove that the tunnel is "
+				"currently connected.");
+		case kTypeOpenVPN:
+		default:
+			return B_TRANSLATE(
+				"Connect this computer to an OpenVPN server. Enter a readable "
+				"absolute OpenVPN client configuration path; cryptography and "
+				"the tunnel protocol are handled by the optional openvpn "
+				"package. The control enables or disables the service and "
+				"does not prove that the tunnel is currently connected.");
+	}
+}
+
+
+static BString
+type_connection_label(VPNType type)
+{
+	switch (type) {
+		case kTypeWireGuard:
+			return B_TRANSLATE("WireGuard connection");
+		case kTypeOpenVPN:
+		default:
+			return B_TRANSLATE("OpenVPN connection");
+	}
+}
+
+
+VPNInterfaceView::VPNInterfaceView(BNetworkSettings& settings, VPNType type)
 	:
 	BGroupView(B_VERTICAL),
 	fSettings(settings),
+	fType(type),
 	fHadService(false),
 	fWasEnabled(false)
 {
-	BStringView* titleView = new BStringView("title", B_TRANSLATE("OpenVPN"));
+	BStringView* titleView = new BStringView("title", type_title(type));
 	titleView->SetFont(be_bold_font);
 	titleView->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
 
 	BTextView* descriptionView = new BTextView("description");
-	descriptionView->SetText(B_TRANSLATE(
-		"Connect this computer to an OpenVPN server. Enter a readable "
-		"absolute OpenVPN client configuration path; cryptography and the tunnel "
-		"protocol are handled by the optional openvpn package. The control "
-		"enables or disables the service and does not prove that the tunnel is "
-		"currently connected."));
+	descriptionView->SetText(type_description(type));
 	descriptionView->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 	descriptionView->MakeEditable(false);
 
@@ -196,7 +268,7 @@ VPNInterfaceView::Revert()
 
 	fConfigControl->SetText(fInitialConfigPath);
 	if (!fHadService) {
-		status_t status = fSettings.RemoveService(kOpenVPNServiceName);
+		status_t status = fSettings.RemoveService(_ServiceName());
 		return status == B_ENTRY_NOT_FOUND ? B_OK : status;
 	}
 	return _Store(fWasEnabled, fInitialConfigPath);
@@ -211,18 +283,25 @@ VPNInterfaceView::SettingsUpdated(uint32 which)
 }
 
 
+const char*
+VPNInterfaceView::_ServiceName() const
+{
+	return kVPNTypes[fType].serviceName;
+}
+
+
 bool
 VPNInterfaceView::_HasService() const
 {
 	BMessage service;
-	return fSettings.GetService(kOpenVPNServiceName, service) == B_OK;
+	return fSettings.GetService(_ServiceName(), service) == B_OK;
 }
 
 
 bool
 VPNInterfaceView::_IsEnabled() const
 {
-	BNetworkServiceSettings service = fSettings.Service(kOpenVPNServiceName);
+	BNetworkServiceSettings service = fSettings.Service(_ServiceName());
 	return service.Name() != NULL && service.IsEnabled();
 }
 
@@ -230,7 +309,7 @@ VPNInterfaceView::_IsEnabled() const
 bool
 VPNInterfaceView::_IsRunning() const
 {
-	BNetworkServiceSettings service = fSettings.Service(kOpenVPNServiceName);
+	BNetworkServiceSettings service = fSettings.Service(_ServiceName());
 	return service.Name() != NULL && service.IsEnabled() && service.IsRunning();
 }
 
@@ -238,7 +317,7 @@ VPNInterfaceView::_IsRunning() const
 BString
 VPNInterfaceView::_StoredConfigPath() const
 {
-	BNetworkServiceSettings service = fSettings.Service(kOpenVPNServiceName);
+	BNetworkServiceSettings service = fSettings.Service(_ServiceName());
 	int32 count = service.CountArguments();
 	if (count >= 2)
 		return service.ArgumentAt(count - 1);
@@ -250,10 +329,10 @@ status_t
 VPNInterfaceView::_Store(bool enabled, const BString& configPath)
 {
 	BNetworkServiceSettings service;
-	service.SetName(kOpenVPNServiceName);
+	service.SetName(_ServiceName());
 	service.SetStandAlone(true);
 	service.SetEnabled(enabled);
-	service.AddArgument(kOpenVPNLauncher);
+	service.AddArgument(kVPNTypes[fType].launcherPath);
 	service.AddArgument(configPath.String());
 
 	BMessage message;
@@ -274,12 +353,36 @@ VPNInterfaceView::_StoreWithFeedback(bool enabled, const BString& configPath)
 	}
 
 	BString text(B_TRANSLATE(
-		"Could not save the OpenVPN connection settings: %error"));
+		"Could not save the %type connection settings: %error"));
+	text.ReplaceFirst("%type", type_title(fType));
 	text.ReplaceFirst("%error", strerror(status));
-	BAlert* alert = new BAlert(B_TRANSLATE("Could not save settings"), text.String(),
-		B_TRANSLATE("OK"));
+	BAlert* alert = new BAlert(B_TRANSLATE("Could not save settings"),
+		text.String(), B_TRANSLATE("OK"));
 	alert->Go();
 	return false;
+}
+
+
+/*!	Checks that the executables the launcher for this VPN type depends on
+	are installed. Both wireguard-go and wg(8) are required for WireGuard.
+*/
+bool
+VPNInterfaceView::_RequiredBinariesExist() const
+{
+	switch (fType) {
+		case kTypeWireGuard:
+		{
+			BEntry daemon("/bin/wireguard-go");
+			BEntry control("/bin/wg");
+			return daemon.Exists() && control.Exists();
+		}
+		case kTypeOpenVPN:
+		default:
+		{
+			BEntry binary("/bin/openvpn");
+			return binary.Exists();
+		}
+	}
 }
 
 
@@ -291,11 +394,13 @@ VPNInterfaceView::_Toggle()
 		return;
 	}
 
-	BEntry openvpn("/bin/openvpn");
-	if (!openvpn.Exists()) {
-		BAlert* alert = new BAlert(B_TRANSLATE("OpenVPN is not installed"),
-			B_TRANSLATE("Install the openvpn package before creating a connection."),
-			B_TRANSLATE("OK"));
+	if (!_RequiredBinariesExist()) {
+		BString text(B_TRANSLATE(
+			"Install the %package package before creating a connection."));
+		text.ReplaceFirst("%package", kVPNTypes[fType].packageLabel);
+		BString title(B_TRANSLATE("%type is not installed"));
+		title.ReplaceFirst("%type", type_title(fType));
+		BAlert* alert = new BAlert(title, text, B_TRANSLATE("OK"));
 		alert->Go();
 		return;
 	}
@@ -303,35 +408,43 @@ VPNInterfaceView::_Toggle()
 	BString configPath = fConfigControl->Text();
 	configPath.Trim();
 	if (configPath.IsEmpty()) {
+		BString text(B_TRANSLATE(
+			"Enter the path to a %type configuration file."));
+		text.ReplaceFirst("%type", type_title(fType));
 		BAlert* alert = new BAlert(B_TRANSLATE("Missing configuration"),
-			B_TRANSLATE("Enter the path to an OpenVPN configuration file."),
-			B_TRANSLATE("OK"));
+			text, B_TRANSLATE("OK"));
 		alert->Go();
 		return;
 	}
 
 	if (configPath[0] != '/') {
+		BString text(B_TRANSLATE(
+			"The %type configuration path must start with '/'."));
+		text.ReplaceFirst("%type", type_title(fType));
 		BAlert* alert = new BAlert(B_TRANSLATE("Use an absolute path"),
-			B_TRANSLATE("The OpenVPN configuration path must start with '/'."),
-			B_TRANSLATE("OK"));
+			text, B_TRANSLATE("OK"));
 		alert->Go();
 		return;
 	}
 
 	BEntry entry(configPath);
 	if (!entry.Exists()) {
+		BString text(B_TRANSLATE(
+			"The selected %type configuration file does not exist."));
+		text.ReplaceFirst("%type", type_title(fType));
 		BAlert* alert = new BAlert(B_TRANSLATE("Configuration not found"),
-			B_TRANSLATE("The selected OpenVPN configuration file does not exist."),
-			B_TRANSLATE("OK"));
+			text, B_TRANSLATE("OK"));
 		alert->Go();
 		return;
 	}
 
 	BFile file(configPath, B_READ_ONLY);
 	if (file.InitCheck() != B_OK) {
+		BString text(B_TRANSLATE(
+			"The selected %type configuration file cannot be read."));
+		text.ReplaceFirst("%type", type_title(fType));
 		BAlert* alert = new BAlert(B_TRANSLATE("Configuration is not readable"),
-			B_TRANSLATE("The selected OpenVPN configuration file cannot be read."),
-			B_TRANSLATE("OK"));
+			text, B_TRANSLATE("OK"));
 		alert->Go();
 		return;
 	}
@@ -351,11 +464,12 @@ VPNInterfaceView::_UpdateEnableButton()
 // #pragma mark -
 
 
-VPNInterfaceItem::VPNInterfaceItem(BNetworkSettings& settings)
+VPNInterfaceItem::VPNInterfaceItem(BNetworkSettings& settings, VPNType type)
 	:
 	fSettings(settings),
-	fItem(new ServiceListItem(kOpenVPNServiceName,
-		B_TRANSLATE("OpenVPN connection"), settings)),
+	fType(type),
+	fItem(new ServiceListItem(kVPNTypes[type].serviceName,
+		type_connection_label(type), settings)),
 	fView(NULL)
 {
 }
@@ -388,7 +502,7 @@ BView*
 VPNInterfaceItem::View()
 {
 	if (fView == NULL)
-		fView = new VPNInterfaceView(fSettings);
+		fView = new VPNInterfaceView(fSettings, fType);
 
 	return fView;
 }
@@ -436,8 +550,11 @@ VPNInterfaceAddOn::~VPNInterfaceAddOn()
 BNetworkSettingsItem*
 VPNInterfaceAddOn::CreateNextItem(uint32& cookie)
 {
-	if (cookie++ == 0)
-		return new VPNInterfaceItem(Settings());
+	if (cookie < (uint32)kTypeCount) {
+		VPNType type = (VPNType)cookie;
+		cookie++;
+		return new VPNInterfaceItem(Settings(), type);
+	}
 
 	return NULL;
 }
