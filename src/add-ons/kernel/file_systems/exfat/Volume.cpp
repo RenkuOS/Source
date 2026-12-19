@@ -2,6 +2,8 @@
  * Copyright 2008-2010, Axel Dörfler, axeld@pinc-software.de.
  * Copyright 2011-2019, Jérôme Duval, jerome.duval@gmail.com.
  * Copyright 2014 Haiku, Inc. All rights reserved.
+ * Copyright 2026 Janos Szenfner.
+ * Copyright 2026 R5OS Contributors.
  *
  * Distributed under the terms of the MIT License.
  *
@@ -85,39 +87,33 @@ exfat_super_block::IsValid()
 		return false;
 	if (version_minor != 0 || version_major != 1)
 		return false;
-
-	// blocks must be between 512 bytes and 4 KiB, and clusters may not be
-	// larger than 32 MiB
-	if (BlockShift() < 9 || BlockShift() > 12)
-		return false;
-	if (BlocksPerClusterShift() > 25
-		|| BlockShift() + BlocksPerClusterShift() > 25)
-		return false;
 	if (FatCount() == 0 || FatCount() > 2)
 		return false;
-	// the FAT, the cluster heap and the root directory must be within
-	// the volume
-	if (NumBlocks() == 0 || ClusterCount() == 0 || FatLength() == 0)
+	if (NumBlocks() == 0 || FatLength() == 0)
 		return false;
-	if ((NumBlocks() >> (63 - BlockShift())) != 0
-		|| ClusterCount() > 0xfffffff5)
+	if (block_shift < 9 || block_shift > 12)
 		return false;
-	if (RootDirCluster() < EXFAT_FIRST_DATA_CLUSTER
-		|| (uint64)RootDirCluster()
-			>= (uint64)ClusterCount() + EXFAT_FIRST_DATA_CLUSTER)
+	// the volume's size in bytes must fit in an off_t (#906)
+	if ((NumBlocks() >> (63 - block_shift)) != 0)
 		return false;
-
-	uint64 blockSize = 1ULL << BlockShift();
-	uint64 fatEntries = (uint64)FatLength() * blockSize / sizeof(cluster_t);
-	if (fatEntries < (uint64)ClusterCount() + EXFAT_FIRST_DATA_CLUSTER)
+	if (blocks_per_cluster_shift > (uint8)(25 - block_shift))
 		return false;
-	if ((uint64)FirstFatBlock() >= NumBlocks()
-		|| (uint64)FatLength() * FatCount() > NumBlocks() - FirstFatBlock())
+	uint32 clusters = ClusterCount();
+	if (clusters < 1 || clusters > 0xfffffff5u)
 		return false;
-
-	uint64 clusterBlocks = (uint64)ClusterCount() << BlocksPerClusterShift();
-	if ((uint64)FirstDataBlock() >= NumBlocks()
-		|| clusterBlocks > NumBlocks() - FirstDataBlock())
+	if (RootDirCluster() < 2 || (uint64)RootDirCluster() > (uint64)clusters + 1)
+		return false;
+	if (FirstFatBlock() >= FirstDataBlock())
+		return false;
+	if ((uint64)FatLength() * FatCount()
+			> (uint64)FirstDataBlock() - FirstFatBlock())
+		return false;
+	uint64 fatEntries = (uint64)FatLength() * (1ULL << BlockShift())
+		/ sizeof(cluster_t);
+	if (fatEntries < (uint64)clusters + EXFAT_FIRST_DATA_CLUSTER)
+		return false;
+	if ((uint64)FirstDataBlock()
+			+ ((uint64)clusters << blocks_per_cluster_shift) > NumBlocks())
 		return false;
 
 	return true;
@@ -135,6 +131,9 @@ Volume::Volume(fs_volume* volume)
 	fNextId(1)
 {
 	mutex_init(&fLock, "exfat volume");
+	mutex_init(&fAllocLock, "exfat allocation");
+	memset(&fStore, 0, sizeof(fStore));
+	memset(&fDisk, 0, sizeof(fDisk));
 	fInodesClusterTree = new InodesClusterTree;
 	fInodesInoTree = new InodesInoTree;
 	memset(fName, 0, sizeof(fName));
@@ -144,8 +143,16 @@ Volume::Volume(fs_volume* volume)
 Volume::~Volume()
 {
 	TRACE("Volume destructor.\n");
+	while (struct node* node = fNodeTree.FindMin()) {
+		fNodeTree.Remove(node);
+		fInoTree.Remove(node);
+		delete node;
+	}
 	delete fInodesClusterTree;
 	delete fInodesInoTree;
+	exfat_disk_close(&fDisk);
+	mutex_destroy(&fAllocLock);
+	mutex_destroy(&fLock);
 }
 
 
@@ -166,8 +173,7 @@ Volume::Name() const
 status_t
 Volume::Mount(const char* deviceName, uint32 flags)
 {
-	flags |= B_MOUNT_READ_ONLY;
-		// we only support read-only for now
+	// Read-write unless the device, the mount, or a failed check says otherwise.
 
 	if ((flags & B_MOUNT_READ_ONLY) != 0) {
 		TRACE("Volume::Mount(): Read only\n");
@@ -217,6 +223,10 @@ Volume::Mount(const char* deviceName, uint32 flags)
 
 	TRACE("Volume::Mount(): Initialized block cache: %p\n", fBlockCache);
 
+	status = FinishMount();
+	if (status != B_OK)
+		return status;
+
 	ino_t rootIno;
 	// ready
 	{
@@ -247,6 +257,9 @@ Volume::Mount(const char* deviceName, uint32 flags)
 }
 
 
+static bool is_media_gone(status_t status);
+
+
 status_t
 Volume::Unmount()
 {
@@ -254,6 +267,9 @@ Volume::Unmount()
 
 	TRACE("Volume::Unmount(): Putting root node\n");
 	put_vnode(fFSVolume, RootNode()->ID());
+	status_t syncStatus = SyncDisk(true);
+	if (syncStatus != B_OK && is_media_gone(syncStatus))
+		MarkReadOnly();
 	TRACE("Volume::Unmount(): Deleting the block cache\n");
 	block_cache_delete(fBlockCache, !IsReadOnly());
 	TRACE("Volume::Unmount(): Closing device\n");
@@ -290,10 +306,6 @@ Volume::ClusterToBlock(cluster_t cluster, fsblock_t &block)
 	block = ((fsblock_t)(cluster - EXFAT_FIRST_DATA_CLUSTER)
 		<< SuperBlock().BlocksPerClusterShift())
 		+ SuperBlock().FirstDataBlock();
-	if (block + (1 << SuperBlock().BlocksPerClusterShift())
-			> SuperBlock().NumBlocks()) {
-		return B_BAD_DATA;
-	}
 	TRACE("Volume::ClusterToBlock() cluster %" B_PRIu32 " %u %" B_PRIu32 ": %"
 		B_PRIu64 ", %" B_PRIu32 "\n", cluster,
 		SuperBlock().BlocksPerClusterShift(), SuperBlock().FirstDataBlock(),
@@ -305,33 +317,26 @@ Volume::ClusterToBlock(cluster_t cluster, fsblock_t &block)
 cluster_t
 Volume::NextCluster(cluster_t _cluster)
 {
-	// clusters outside of the cluster heap, and unreadable FAT blocks end
-	// the chain
 	if (_cluster < EXFAT_FIRST_DATA_CLUSTER
-		|| (uint64)_cluster
-			>= (uint64)SuperBlock().ClusterCount() + EXFAT_FIRST_DATA_CLUSTER)
-		return EXFAT_CLUSTER_END;
-
+		|| (_cluster - EXFAT_FIRST_DATA_CLUSTER) >= SuperBlock().ClusterCount())
+		return 0;
 	uint32 clusterPerBlock = fBlockSize / sizeof(cluster_t);
 	CachedBlock block(this);
-	fsblock_t blockNum = (fsblock_t)SuperBlock().FirstFatBlock()
+	fsblock_t blockNum = SuperBlock().FirstFatBlock()
 		+ _cluster / clusterPerBlock;
-	if (blockNum >= (uint64)SuperBlock().FirstFatBlock()
-			+ SuperBlock().FatLength())
-		return EXFAT_CLUSTER_END;
-
+	if (blockNum >= (uint64)SuperBlock().FirstFatBlock() + SuperBlock().FatLength())
+		return 0;
 	cluster_t *cluster = (cluster_t *)block.SetTo(blockNum);
 	if (cluster == NULL)
-		return EXFAT_CLUSTER_END;
+		return 0;
 	cluster += _cluster % clusterPerBlock;
 	cluster_t next = B_LENDIAN_TO_HOST_INT32(*cluster);
 	TRACE("Volume::NextCluster() cluster %" B_PRIu32 " next %" B_PRIu32 "\n",
 		_cluster, next);
 	if (next != EXFAT_CLUSTER_END
 		&& (next < EXFAT_FIRST_DATA_CLUSTER
-			|| (uint64)next
-				>= (uint64)SuperBlock().ClusterCount() + EXFAT_FIRST_DATA_CLUSTER))
-		return EXFAT_CLUSTER_END;
+			|| (next - EXFAT_FIRST_DATA_CLUSTER) >= SuperBlock().ClusterCount()))
+		return 0;
 	return next;
 }
 
@@ -351,7 +356,8 @@ Volume::FindInode(cluster_t cluster)
 
 
 ino_t
-Volume::GetIno(cluster_t cluster, uint32 offset, ino_t parent)
+Volume::GetIno(cluster_t cluster, uint32 offset, ino_t parent,
+	uint32 dirCluster, uint64 dirLength, uint8 dirFlags, bool dirRoot)
 {
 	struct node_key key;
 	key.cluster = cluster;
@@ -360,32 +366,72 @@ Volume::GetIno(cluster_t cluster, uint32 offset, ino_t parent)
 	MutexLocker locker(fLock);
 	struct node* node = fNodeTree.Lookup(key);
 	if (node != NULL) {
+		if (dirLength != 0 || dirRoot || dirCluster >= 2) {
+			node->dir_cluster = dirCluster;
+			node->dir_length = dirLength;
+			node->dir_flags = dirFlags;
+			node->dir_root = dirRoot;
+		}
 		TRACE("Volume::GetIno() cached cluster %" B_PRIu32 " offset %" B_PRIu32
 			" ino %" B_PRIdINO "\n", cluster, offset, node->ino);
 		return node->ino;
 	}
-	node = new struct node();
+	node = new(std::nothrow) struct node();
+	if (node == NULL)
+		return 0;
 	node->key = key;
 	node->ino = _NextID();
 	node->parent = parent;
-	fNodeTree.Insert(node);
-	fInoTree.Insert(node);
+	node->dir_cluster = dirCluster;
+	node->dir_length = dirLength;
+	node->dir_flags = dirFlags;
+	node->dir_root = dirRoot;
+	if (!fNodeTree.Insert(node)) {
+		struct node* existing = fNodeTree.Lookup(key);
+		delete node;
+		return existing != NULL ? existing->ino : 0;
+	}
+	if (!fInoTree.Insert(node)) {
+		fNodeTree.Remove(node);
+		delete node;
+		return 0;
+	}
 	TRACE("Volume::GetIno() new cluster %" B_PRIu32 " offset %" B_PRIu32
 		" ino %" B_PRIdINO "\n", cluster, offset, node->ino);
 	return node->ino;
 }
 
 
-struct node_key*
-Volume::GetNode(ino_t ino, ino_t &parent)
+bool
+Volume::GetNode(ino_t ino, struct node_key& key, ino_t& parent,
+	uint32& dirCluster, uint64& dirLength, uint8& dirFlags, bool& dirRoot)
 {
 	MutexLocker locker(fLock);
 	struct node* node = fInoTree.Lookup(ino);
-	if (node != NULL) {
-		parent = node->parent;
-		return &node->key;
-	}
-	return NULL;
+	if (node == NULL)
+		return false;
+	key = node->key;
+	parent = node->parent;
+	dirCluster = node->dir_cluster;
+	dirLength = node->dir_length;
+	dirFlags = node->dir_flags;
+	dirRoot = node->dir_root;
+	return true;
+}
+
+
+void
+Volume::SetDir(ino_t ino, uint32 dirCluster, uint64 dirLength, uint8 dirFlags,
+	bool dirRoot)
+{
+	MutexLocker locker(fLock);
+	struct node* node = fInoTree.Lookup(ino);
+	if (node == NULL)
+		return;
+	node->dir_cluster = dirCluster;
+	node->dir_length = dirLength;
+	node->dir_flags = dirFlags;
+	node->dir_root = dirRoot;
 }
 
 
@@ -409,3 +455,287 @@ Volume::Identify(int fd, exfat_super_block* superBlock)
 
 	return B_OK;
 }
+
+
+
+static status_t
+exfat_store_read(void* cookie, uint64 block, void* buffer, uint32 blocks)
+{
+	Volume* volume = (Volume*)cookie;
+	// the block cache panics on block numbers outside of the volume
+	uint64 volumeBlocks = volume->SuperBlock().NumBlocks();
+	if (block > volumeBlocks || blocks > volumeBlocks - block)
+		return B_BAD_DATA;
+	uint8* out = (uint8*)buffer;
+	for (uint32 index = 0; index < blocks; index++) {
+		const void* data = block_cache_get(volume->BlockCache(),
+			(off_t)(block + index));
+		if (data == NULL)
+			return B_IO_ERROR;
+		memcpy(out, data, volume->BlockSize());
+		block_cache_put(volume->BlockCache(), (off_t)(block + index));
+		out += volume->BlockSize();
+	}
+	return B_OK;
+}
+
+
+static status_t
+exfat_store_write(void* cookie, uint64 block, const void* buffer, uint32 blocks)
+{
+	Volume* volume = (Volume*)cookie;
+	// the block cache panics on block numbers outside of the volume
+	uint64 volumeBlocks = volume->SuperBlock().NumBlocks();
+	if (block > volumeBlocks || blocks > volumeBlocks - block)
+		return B_BAD_DATA;
+	const uint8* in = (const uint8*)buffer;
+	for (uint32 index = 0; index < blocks; index++) {
+		void* data = block_cache_get_writable(volume->BlockCache(),
+			(off_t)(block + index), -1);
+		if (data == NULL)
+			return B_IO_ERROR;
+		memcpy(data, in, volume->BlockSize());
+		block_cache_set_dirty(volume->BlockCache(), (off_t)(block + index),
+			true, -1);
+		block_cache_put(volume->BlockCache(), (off_t)(block + index));
+		in += volume->BlockSize();
+	}
+	return B_OK;
+}
+
+
+static status_t
+exfat_store_flush(void* cookie, uint64 block, uint32 blocks)
+{
+	Volume* volume = (Volume*)cookie;
+	if (blocks == 0)
+		return block_cache_sync(volume->BlockCache());
+	return block_cache_sync_etc(volume->BlockCache(), (off_t)block, blocks);
+}
+
+
+status_t
+Volume::FlushDrive()
+{
+	// ioctl() here is the libroot wrapper: a failure is -1 and the status
+	// is in errno. fd_ioctl() also turns B_DEV_INVALID_IOCTL into ENOTTY
+	// before that return, so the driver code itself never arrives.
+	int result = ioctl(fDevice, B_FLUSH_DRIVE_CACHE);
+	if (result == 0)
+		return B_OK;
+	status_t error = result == -1 ? errno : (status_t)result;
+	if (error == B_DEV_INVALID_IOCTL || error == ENOTTY
+		|| error == B_UNSUPPORTED || error == B_NOT_SUPPORTED
+		|| error == B_BAD_VALUE)
+		return B_OK;
+	return error != 0 ? error : B_ERROR;
+}
+
+
+static status_t
+exfat_store_drive_flush(void* cookie)
+{
+	return ((Volume*)cookie)->FlushDrive();
+}
+
+
+status_t
+Volume::FinishMount()
+{
+	fStore.cookie = this;
+	fStore.read = exfat_store_read;
+	fStore.write = exfat_store_write;
+	fStore.flush = exfat_store_flush;
+	fStore.drive_flush = exfat_store_drive_flush;
+
+	uint8* boot = (uint8*)malloc(BlockSize());
+	if (boot == NULL)
+		return B_NO_MEMORY;
+	status_t status = exfat_store_read(this, 0, boot, 1);
+	if (status == B_OK)
+		status = exfat_disk_open(&fStore, boot, &fDisk);
+	free(boot);
+	if (status != B_OK)
+		return status;
+	if (!fDisk.can_write)
+		fFlags |= VOLUME_READ_ONLY;
+	if (fDisk.read_only_reason[0] != '\0')
+		dprintf("exfat: %s, mounting read-only\n", fDisk.read_only_reason);
+	return B_OK;
+}
+
+
+extern status_t exfat_commit_inode(Inode* inode, bool flushDrive);
+
+static bool
+is_media_gone(status_t status)
+{
+	return status == B_DEV_NO_MEDIA || status == B_DEV_NOT_READY
+		|| status == ENODEV || status == B_FILE_ERROR
+		|| status == B_IO_ERROR || status == B_DEV_MEDIA_CHANGED
+		|| status == B_DEV_WRITE_ERROR || status == B_DEV_READ_ERROR;
+}
+
+
+void
+Volume::RegisterInode(Inode* inode)
+{
+	if (inode == NULL || inode->ID() == 0)
+		return;
+	MutexLocker locker(fLock);
+	if (fInodesInoTree->Lookup(inode->ID()) == NULL)
+		fInodesInoTree->Insert(inode);
+}
+
+
+void
+Volume::UnregisterInode(Inode* inode)
+{
+	if (inode == NULL || inode->ID() == 0)
+		return;
+	MutexLocker locker(fLock);
+	if (fInodesInoTree->Lookup(inode->ID()) == inode)
+		fInodesInoTree->Remove(inode);
+}
+
+
+status_t
+Volume::SyncOpenInodes()
+{
+	status_t result = B_OK;
+	for (;;) {
+		ino_t batch[32];
+		size_t count = 0;
+		{
+			MutexLocker locker(fLock);
+			InodesInoTree::Iterator it = fInodesInoTree->GetIterator();
+			while (Inode* inode = it.Next()) {
+				if (inode->NeedsCommit()) {
+					batch[count++] = inode->ID();
+					if (count == sizeof(batch) / sizeof(batch[0]))
+						break;
+				}
+			}
+		}
+		if (count == 0)
+			break;
+		for (size_t i = 0; i < count; i++) {
+			Inode* inode = NULL;
+			if (get_vnode(fFSVolume, batch[i], (void**)&inode) != B_OK)
+				continue;
+			status_t st = exfat_commit_inode(inode, false);
+			put_vnode(fFSVolume, batch[i]);
+			if (st != B_OK) {
+				if (is_media_gone(st)) {
+					MarkReadOnly();
+					return st;
+				}
+				if (result == B_OK)
+					result = st;
+			}
+		}
+		if (result != B_OK)
+			break;
+	}
+	return result;
+}
+
+
+status_t
+Volume::SyncDisk(bool unmounting)
+{
+	if (IsReadOnly())
+		return B_OK;
+	if (!unmounting) {
+		status_t openStatus = SyncOpenInodes();
+		if (openStatus != B_OK)
+			return openStatus;
+	}
+	MutexLocker allocation(fAllocLock);
+	if (IsReadOnly() || !fDisk.dirty)
+		return B_OK;
+	status_t status = exfat_sync(&fStore, &fDisk);
+	if (is_media_gone(status)) {
+		dprintf("exfat: media removed during sync (%s), marking read-only\n",
+			strerror(status));
+		MarkReadOnly();
+		return status;
+	}
+	if (status != B_OK)
+		dprintf("exfat: sync failed, volume stays dirty\n");
+	return status;
+}
+
+
+status_t
+Volume::MoveNode(ino_t ino, cluster_t cluster, uint32 offset, ino_t parent)
+{
+	MutexLocker locker(fLock);
+	struct node* node = fInoTree.Lookup(ino);
+	if (node == NULL)
+		return B_ENTRY_NOT_FOUND;
+	struct node_key oldKey = node->key;
+	ino_t oldParent = node->parent;
+	fNodeTree.Remove(node);
+	node->key.cluster = cluster;
+	node->key.offset = offset;
+	node->parent = parent;
+	struct node* occupying = fNodeTree.Lookup(node->key);
+	if (occupying != NULL && occupying != node) {
+		fInoTree.Remove(occupying);
+		fNodeTree.Remove(occupying);
+		delete occupying;
+	}
+	if (!fNodeTree.Insert(node)) {
+		node->key = oldKey;
+		node->parent = oldParent;
+		if (!fNodeTree.Insert(node)) {
+			fInoTree.Remove(node);
+			delete node;
+		}
+		return B_ERROR;
+	}
+	return B_OK;
+}
+
+
+void
+Volume::ForgetIno(ino_t ino)
+{
+	MutexLocker locker(fLock);
+	struct node* node = fInoTree.Lookup(ino);
+	if (node == NULL)
+		return;
+	fNodeTree.Remove(node);
+	fInoTree.Remove(node);
+	delete node;
+}
+
+
+void
+Volume::MarkReadOnly()
+{
+	atomic_or(&fFlags, VOLUME_READ_ONLY);
+	fDisk.can_write = false;
+}
+
+
+uint64
+Volume::ChainBytes(cluster_t start)
+{
+	uint64 bytes = 0;
+	cluster_t cluster = start;
+	uint32 guard = SuperBlock().ClusterCount() + 2;
+	while (guard > 0) {
+		guard--;
+		if (cluster < 2 || cluster >= 0xfffffff8)
+			break;
+		bytes += ClusterSize();
+		cluster_t next = NextCluster(cluster);
+		if (next < 2 || next >= 0xfffffff8 || next == cluster)
+			break;
+		cluster = next;
+	}
+	return bytes;
+}
+

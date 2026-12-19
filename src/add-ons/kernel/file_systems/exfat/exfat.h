@@ -1,6 +1,7 @@
 /*
  * Copyright 2011-2019, Jérôme Duval, jerome.duval@gmail.com.
  * Copyright 2014 Haiku, Inc. All Rights reserved.
+ * Copyright 2026 R5OS Contributors.
  *
  * Distributed under the terms of the MIT License.
  *
@@ -88,9 +89,11 @@ struct exfat_super_block {
 #define EXFAT_ENTRY_TYPE_FILEINFO		0xc0
 #define EXFAT_ENTRY_TYPE_FILENAME		0xc1
 #define EXFAT_CLUSTER_END				0xffffffff
+#define EXFAT_ENTRY_ATTRIB_READ_ONLY	0x01
 #define EXFAT_ENTRY_ATTRIB_SUBDIR		0x10
 
-#define EXFAT_ENTRY_FLAG_CONTIGUOUS		0x3
+#define EXFAT_ENTRY_FLAG_CONTIGUOUS		0x02
+	// "NoFatChain": the clusters follow each other, the FAT is not used
 
 #define EXFAT_FILENAME_MAX_LENGTH		512
 
