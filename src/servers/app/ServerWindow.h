@@ -109,8 +109,7 @@ public:
 			void				ResyncDrawState();
 
 						// TODO: Change this
-	inline	void				UpdateCurrentDrawingRegion()
-									{ _UpdateCurrentDrawingRegion(); };
+			void				UpdateCurrentDrawingRegion();
 
 private:
 			bool				_HasOwnView(View* view);
