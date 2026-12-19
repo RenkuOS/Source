@@ -527,6 +527,7 @@ bfs_write_pages(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 		bytesLeft -= bytes;
 	}
 
+	inode->SetDataWritten();
 	return status;
 }
 
@@ -555,6 +556,11 @@ bfs_io(fs_volume* _volume, fs_vnode* _node, void* _cookie, io_request* request)
 #endif
 		RETURN_ERROR(B_BAD_VALUE);
 	}
+
+#ifndef FS_SHELL
+	if (io_request_is_write(request))
+		inode->SetDataWritten();
+#endif
 
 	// We lock the node here and will unlock it in the "finished" hook.
 	rw_lock_read_lock(&inode->Lock());
@@ -906,12 +912,28 @@ bfs_fsync(fs_volume* _volume, fs_vnode* _node, bool dataOnly)
 	if (status != B_OK)
 		return status;
 
-	// The file size, block allocations and directory entries changed by
-	// recent transactions only reach the disk when the log is written.
-	// Write it now, so that they survive a crash as well.
 	if (volume->IsReadOnly())
 		return B_OK;
-	return volume->GetJournal(inode->BlockNumber())->FlushLog();
+
+	// The VFS also calls fsync() for every unused vnode it frees (after
+	// each unlink() even for the directory). Writing the log for those
+	// would make large deletes and copies crawl; they only need the caches
+	// written back. A real fsync() always comes with an open descriptor.
+	if (!inode->IsOpen())
+		return B_OK;
+
+	// The file size, block allocations and directory entries changed by
+	// recent transactions only reach the disk when the log is written.
+	// Write it now, so that they survive a crash as well. Writing the log
+	// ends with flushing the drive's cache, which also covers the file data
+	// written by Sync() above; if there was nothing to write, flush it here.
+	bool dataWritten = inode->TestAndClearDataWritten();
+	bool logWritten;
+	status = volume->GetJournal(inode->BlockNumber())->FlushLog(&logWritten);
+	if (status == B_OK && dataWritten && !logWritten)
+		ioctl(volume->Device(), B_FLUSH_DRIVE_CACHE);
+
+	return status;
 }
 
 
@@ -1107,6 +1129,7 @@ bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 	if (status == B_OK) {
 		// register the cookie
 		*_cookie = cookie;
+		inode->Opened();
 
 		if (created) {
 			notify_entry_created(volume->ID(), directory->ID(), name,
@@ -1493,6 +1516,7 @@ bfs_open(fs_volume* _volume, fs_vnode* _node, int openMode, void** _cookie)
 	fileCacheEnabler.Detach();
 	cookieDeleter.Detach();
 	*_cookie = cookie;
+	inode->Opened();
 	return B_OK;
 }
 
@@ -1688,6 +1712,7 @@ bfs_free_cookie(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 	if ((cookie->open_mode & O_NOCACHE) != 0 && inode->FileCache() != NULL)
 		file_cache_enable(inode->FileCache());
 
+	inode->Closed();
 	delete cookie;
 	return B_OK;
 }
@@ -1844,6 +1869,7 @@ bfs_open_dir(fs_volume* _volume, fs_vnode* _node, void** _cookie)
 		RETURN_ERROR(B_NO_MEMORY);
 
 	*_cookie = iterator;
+	inode->Opened();
 	return B_OK;
 }
 
@@ -1915,6 +1941,7 @@ bfs_close_dir(fs_volume* /*_volume*/, fs_vnode* /*node*/, void* /*_cookie*/)
 static status_t
 bfs_free_dir_cookie(fs_volume* _volume, fs_vnode* node, void* _cookie)
 {
+	((Inode*)node->private_node)->Closed();
 	delete (TreeIterator*)_cookie;
 	return B_OK;
 }
@@ -2009,7 +2036,11 @@ bfs_create_attr(fs_volume* _volume, fs_vnode* _node, const char* name,
 	Inode* inode = (Inode*)_node->private_node;
 	Attribute attribute(inode);
 
-	return attribute.Create(name, type, openMode, (attr_cookie**)_cookie);
+	status_t status = attribute.Create(name, type, openMode,
+		(attr_cookie**)_cookie);
+	if (status == B_OK)
+		inode->Opened();
+	return status;
 }
 
 
@@ -2022,7 +2053,10 @@ bfs_open_attr(fs_volume* _volume, fs_vnode* _node, const char* name,
 	Inode* inode = (Inode*)_node->private_node;
 	Attribute attribute(inode);
 
-	return attribute.Open(name, openMode, (attr_cookie**)_cookie);
+	status_t status = attribute.Open(name, openMode, (attr_cookie**)_cookie);
+	if (status == B_OK)
+		inode->Opened();
+	return status;
 }
 
 
@@ -2036,6 +2070,7 @@ bfs_close_attr(fs_volume* _volume, fs_vnode* _file, void* cookie)
 static status_t
 bfs_free_attr_cookie(fs_volume* _volume, fs_vnode* _file, void* cookie)
 {
+	((Inode*)_file->private_node)->Closed();
 	delete (attr_cookie*)cookie;
 	return B_OK;
 }
