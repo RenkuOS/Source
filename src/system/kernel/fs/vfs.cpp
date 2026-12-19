@@ -6897,6 +6897,8 @@ common_write_stat(struct file_descriptor* descriptor, const struct stat* stat,
 		&& (statMask & B_STAT_SIZE) != 0) {
 		return B_BAD_VALUE;
 	}
+	if ((statMask & B_STAT_SIZE) != 0 && stat->st_size < 0)
+		return B_BAD_VALUE;
 
 	if (!HAS_FS_CALL(vnode, write_stat))
 		return B_READ_ONLY_DEVICE;
@@ -6930,6 +6932,9 @@ common_path_write_stat(int fd, char* path, bool traverseLeafLink,
 {
 	FUNCTION(("common_write_stat: fd: %d, path '%s', stat %p, stat_mask %d, "
 		"kernel %d\n", fd, path, stat, statMask, kernel));
+
+	if ((statMask & B_STAT_SIZE) != 0 && stat->st_size < 0)
+		return B_BAD_VALUE;
 
 	VnodePutter vnode;
 	status_t status = fd_and_path_to_vnode(fd, path, traverseLeafLink, vnode,
@@ -7228,6 +7233,9 @@ attr_write_stat(struct file_descriptor* descriptor, const struct stat* stat,
 	struct vnode* vnode = descriptor->u.vnode;
 
 	FUNCTION(("attr_write_stat: stat = %p, statMask %d\n", stat, statMask));
+
+	if ((statMask & B_STAT_SIZE) != 0 && stat->st_size < 0)
+		return B_BAD_VALUE;
 
 	if (!HAS_FS_CALL(vnode, write_attr_stat))
 		return B_READ_ONLY_DEVICE;
