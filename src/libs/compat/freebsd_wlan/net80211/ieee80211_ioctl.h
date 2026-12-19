@@ -797,6 +797,17 @@ struct ieee80211_haiku_join_req {
 	uint8 i_key[];
 #endif
 };
+
+/*
+	Haiku extension: hint preferred frequency and SSID for fast initial scan.
+*/
+#define IEEE80211_IOC_HAIKU_SCAN_HINT			0x6003
+struct ieee80211_haiku_scan_hint {
+	uint16_t	i_freq;				/* preferred MHz, or 0 */
+	uint8_t		i_ssid_len;			/* 0..IEEE80211_NWID_LEN */
+	uint8_t		i_reserved;
+	uint8_t		i_ssid[IEEE80211_NWID_LEN];
+};
 #endif /* __HAIKU__ */
 
 /*

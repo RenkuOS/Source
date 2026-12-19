@@ -619,7 +619,17 @@ struct ieee80211vap {
 	struct ieee80211_rx_histogram	*rx_histogram;
 	struct ieee80211_tx_histogram	*tx_histogram;
 
+#ifdef __HAIKU__
+	uint16_t		iv_scan_hint_freq;
+	uint16_t		iv_scan_hint_flags;
+#define	IEEE80211_SCAN_HINT_ACTIVE	0x0001	/* scan narrowed by the hint */
+#define	IEEE80211_SCAN_HINT_NOJOIN	0x0002	/* the hint added SCAN_NOJOIN */
+#define	IEEE80211_SCAN_HINT_ONCE	0x0004	/* the hint added SCAN_ONCE */
+	uint16_t		iv_scan_hint_pad[2];
+	uint64_t		iv_spare[35];
+#else
 	uint64_t		iv_spare[36];
+#endif
 };
 MALLOC_DECLARE(M_80211_VAP);
 

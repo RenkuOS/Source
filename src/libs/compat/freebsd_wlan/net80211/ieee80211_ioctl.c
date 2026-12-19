@@ -2676,6 +2676,16 @@ ieee80211_scanreq(struct ieee80211vap *vap, struct ieee80211_scan_req *sr)
 	for (i = 0; i < sr->sr_nssid; i++)
 		if (sr->sr_ssid[i].len > IEEE80211_NWID_LEN)
 			return EINVAL;
+#ifdef __HAIKU__
+	/*
+	 * wpa_supplicant sends a single zero-length SSID for broadcast wildcard
+	 * scans; normalize it to nssid=0 so cache lookups do not require an
+	 * empty beacon SSID (hidden AP) and broadcast probes are not duplicated.
+	 */
+	if (sr->sr_nssid == 1 && sr->sr_ssid[0].len == 0 &&
+	    (sr->sr_flags & IEEE80211_IOC_SCAN_NOBCAST) == 0)
+		sr->sr_nssid = 0;
+#endif
 	/* cleanse flags just in case, could reject if invalid flags */
 	sr->sr_flags &= IEEE80211_IOC_SCAN_FLAGS;
 
@@ -2725,6 +2735,9 @@ ieee80211_scanreq(struct ieee80211vap *vap, struct ieee80211_scan_req *sr)
 
 	if (vap->iv_state == IEEE80211_S_INIT) {
 		/* NB: clobbers previous settings */
+#ifdef __HAIKU__
+		vap->iv_scan_hint_flags = 0;
+#endif
 		vap->iv_scanreq_flags = sr->sr_flags;
 		vap->iv_scanreq_duration = sr->sr_duration;
 		vap->iv_scanreq_nssid = sr->sr_nssid;
@@ -2739,7 +2752,14 @@ ieee80211_scanreq(struct ieee80211vap *vap, struct ieee80211_scan_req *sr)
 	} else {
 		vap->iv_flags_ext &= ~IEEE80211_FEXT_SCANREQ;
 		IEEE80211_UNLOCK(ic);
-		if (sr->sr_flags & IEEE80211_IOC_SCAN_CHECK) {
+		if ((sr->sr_flags & IEEE80211_IOC_SCAN_CHECK)
+#ifdef __HAIKU__
+		    || (vap->iv_opmode == IEEE80211_M_STA &&
+		        (sr->sr_flags & IEEE80211_IOC_SCAN_FLUSH) == 0 &&
+		        (sr->sr_flags & (IEEE80211_IOC_SCAN_NOJOIN |
+		            IEEE80211_IOC_SCAN_NOPICK)) != 0)
+#endif
+		    ) {
 			error = ieee80211_check_scan(vap, sr->sr_flags,
 			    sr->sr_duration, sr->sr_mindwell, sr->sr_maxdwell,
 			    sr->sr_nssid,
@@ -3167,6 +3187,94 @@ ieee80211_ioctl_set80211(struct ieee80211vap *vap, u_long cmd, struct ieee80211r
 	case IEEE80211_IOC_SCAN_REQ:
 		error = ieee80211_ioctl_scanreq(vap, ireq);
 		break;
+#ifdef __HAIKU__
+	case IEEE80211_IOC_HAIKU_SCAN_HINT: {
+		struct ieee80211_haiku_scan_hint hint;
+		struct ieee80211_scan_state *ss;
+		uint16_t valid_freq = 0;
+
+		if (vap->iv_opmode != IEEE80211_M_STA)
+			return EOPNOTSUPP;
+		if (ireq->i_len != sizeof(hint))
+			return EINVAL;
+		error = copyin(ireq->i_data, &hint, sizeof(hint));
+		if (error != 0)
+			return error;
+		if (hint.i_ssid_len > IEEE80211_NWID_LEN)
+			return EINVAL;
+
+		IEEE80211_LOCK(ic);
+		if (hint.i_freq != 0) {
+			int j;
+			for (j = 0; j < ic->ic_nchans; j++) {
+				if (ic->ic_channels[j].ic_freq == hint.i_freq) {
+					valid_freq = hint.i_freq;
+					break;
+				}
+			}
+		}
+		vap->iv_scan_hint_freq = valid_freq;
+		if (vap->iv_state == IEEE80211_S_INIT && hint.i_ssid_len > 0) {
+			vap->iv_scanreq_flags = IEEE80211_SCAN_ACTIVE |
+			    IEEE80211_SCAN_ONCE | IEEE80211_SCAN_NOJOIN |
+			    IEEE80211_SCAN_PICK1ST;
+			vap->iv_scanreq_duration = IEEE80211_SCAN_FOREVER;
+			vap->iv_scanreq_mindwell = 0;
+			vap->iv_scanreq_maxdwell = 0;
+			vap->iv_scanreq_ssid[0].len = hint.i_ssid_len;
+			memcpy(vap->iv_scanreq_ssid[0].ssid, hint.i_ssid,
+			    hint.i_ssid_len);
+			vap->iv_scanreq_nssid = 1;
+			vap->iv_flags_ext |= IEEE80211_FEXT_SCANREQ;
+			/* without the hint: the default scan, that joins */
+			vap->iv_scan_hint_flags = IEEE80211_SCAN_HINT_ACTIVE |
+			    IEEE80211_SCAN_HINT_NOJOIN | IEEE80211_SCAN_HINT_ONCE;
+		} else if ((ic->ic_flags & IEEE80211_F_SCAN) != 0 &&
+		    (ss = ic->ic_scan) != NULL && ss->ss_vap == vap &&
+		    (ss->ss_flags & IEEE80211_SCAN_BGSCAN) == 0 &&
+		    ss->ss_nssid == 0 && hint.i_ssid_len > 0) {
+			int k;
+			uint16_t hintflags = IEEE80211_SCAN_HINT_ACTIVE;
+
+			/* what to take back if the hinted SSID is not there */
+			if ((ss->ss_flags & IEEE80211_SCAN_NOJOIN) == 0)
+				hintflags |= IEEE80211_SCAN_HINT_NOJOIN;
+			/*
+			 * sta_add() reads these without the com lock: store the
+			 * SSID before ss_nssid, and that before the flags.
+			 */
+			ss->ss_ssid[0].len = hint.i_ssid_len;
+			memcpy(ss->ss_ssid[0].ssid, hint.i_ssid,
+			    hint.i_ssid_len);
+			if (valid_freq != 0) {
+				for (k = ss->ss_next; k < ss->ss_last; k++) {
+					if (ss->ss_chans[k]->ic_freq == valid_freq) {
+						if (k > ss->ss_next) {
+							struct ieee80211_channel *c =
+							    ss->ss_chans[k];
+							memmove(&ss->ss_chans[ss->ss_next + 1],
+							    &ss->ss_chans[ss->ss_next],
+							    (k - ss->ss_next) *
+							    sizeof(ss->ss_chans[0]));
+							ss->ss_chans[ss->ss_next] = c;
+						}
+						break;
+					}
+				}
+			}
+			wmb();
+			ss->ss_nssid = 1;
+			wmb();
+			ss->ss_flags |= IEEE80211_SCAN_PICK1ST |
+			    IEEE80211_SCAN_NOJOIN;
+			wmb();
+			vap->iv_scan_hint_flags = hintflags;
+		}
+		IEEE80211_UNLOCK(ic);
+		error = 0;
+		break;
+	}
+#endif
 	case IEEE80211_IOC_SCAN_CANCEL:
 		IEEE80211_DPRINTF(vap, IEEE80211_MSG_SCAN,
 		    "%s: cancel scan\n", __func__);

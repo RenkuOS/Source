@@ -18,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/sockio.h>
 
+#include <NetworkDevice.h>
 #include <NetworkInterface.h>
 #include <NetworkNotifications.h>
 
@@ -206,6 +207,28 @@ AutoconfigLooper::_ReadyToRun()
 		// Also make sure we don't spuriously try to configure again from
 		// a link changed notification that might race us.
 		fLastMediaStatus |= IFM_ACTIVE;
+	} else {
+		// If an initial fast scan already completed before we began watching
+		// WLAN events, kick off auto-join from the cached scan results now.
+		BNetworkDevice device(fDevice.String());
+		if (device.IsWireless()) {
+			wireless_network* networks = NULL;
+			uint32 count = 0;
+			if (device.GetNetworks(networks, count) == B_OK) {
+				delete[] networks;
+				if (count > 0 && !fJoiningNetwork) {
+					fJoiningNetwork = true;
+					fJoinStarted = system_time();
+					BMessage join(kMsgAutoJoinNetwork);
+					join.AddString("device", fDevice);
+					// These may be the results of another network: the
+					// net_server tells if it has none to join, so that
+					// the next scan is not ignored.
+					join.AddInt64("started", fJoinStarted);
+					fTarget.SendMessage(&join);
+				}
+			}
+		}
 	}
 }
 
@@ -310,6 +333,12 @@ AutoconfigLooper::MessageReceived(BMessage* message)
 			fJoiningNetwork = true;
 			fJoinStarted = system_time();
 			fJoinTimeout = max_c(fJoinTimeout, kUserJoinTimeout);
+			break;
+
+		case kMsgAutoJoinNotStarted:
+			// unless another attempt has started since
+			if (message->GetInt64("started", -1) == fJoinStarted)
+				fJoiningNetwork = false;
 			break;
 
 		case kMsgInterfaceConfigured:
