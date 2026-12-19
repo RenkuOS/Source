@@ -91,7 +91,8 @@ ThreadEnqueuer::operator()(ThreadData* thread)
 void
 scheduler_dump_thread_data(Thread* thread)
 {
-	thread->scheduler_data->Dump();
+	if (thread->scheduler_data != NULL)
+		thread->scheduler_data->Dump();
 }
 
 
@@ -563,6 +564,7 @@ void
 scheduler_on_thread_destroy(Thread* thread)
 {
 	delete thread->scheduler_data;
+	thread->scheduler_data = NULL;
 }
 
 
