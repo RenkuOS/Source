@@ -2973,7 +2973,13 @@ TreeIterator::Dump()
 bool
 bplustree_header::IsValid() const
 {
+	// BFS writes nodes of BPLUSTREE_NODE_SIZE bytes only, as BeOS did; a node
+	// must fit in a block. Check the sizes from the disk before dividing by
+	// them or subtracting from them (in IsValidLink()): a tree has at least
+	// the header node.
 	return Magic() == BPLUSTREE_MAGIC
+		&& NodeSize() == BPLUSTREE_NODE_SIZE
+		&& MaximumSize() >= NodeSize()
 		&& (RootNode() % NodeSize()) == 0
 		&& IsValidLink(RootNode())
 		&& IsValidLink(FreeNode());
