@@ -44,6 +44,13 @@ public:
 
 	inline	uint32			FreeLogBlocks() const;
 
+			uint32			RetiredBelow() const
+								{ return (uint32)atomic_get(
+									(int32*)&fRetiredBelow); }
+								// log entries with a lower sequence number
+								// can no longer be replayed
+
+			bool			HasRoomFor(uint32 blocks, bool forLog) const;
 			status_t		MoveLog(block_run newLog);
 			void			LogResized();
 			bool			IsEmpty();
@@ -61,6 +68,7 @@ private:
 								bool* _written = NULL);
 			uint32			_TransactionSize() const;
 			void			_WrapLogPositions();
+			void			_FlushAndPromoteRetired();
 			status_t		_WriteTransactionToLog();
 			status_t		_CheckRunArray(const run_array* array);
 			status_t		_ReplayRunArray(int32* start);
@@ -86,6 +94,17 @@ private:
 			int32			fTransactionID;
 			bool			fHasSubtransaction;
 			bool			fSeparateSubTransactions;
+			int32			fPendingFreesAtStart;
+				// pending block allocator frees when the current
+				// (sub-)transaction started; an abort discards the rest
+
+			uint32			fNextSequence;
+				// sequence number of the next log entry
+			uint32			fRetiredPending;
+				// log start has moved past the entries below this, but
+				// that may not have reached the disk yet
+			int32			fRetiredBelow;
+				// ... and this, after a drive cache flush (atomic)
 
 			thread_id		fLogFlusher;
 			sem_id			fLogFlusherSem;
@@ -213,6 +232,9 @@ private:
 	Transaction(const Transaction& other);
 	Transaction& operator=(const Transaction& other);
 		// no implementation
+
+	friend class Journal;
+		// to make changes in its current transaction while writing it
 
 	Journal*				fJournal;
 	TransactionListeners	fListeners;

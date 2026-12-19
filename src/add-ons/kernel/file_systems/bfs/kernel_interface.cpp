@@ -966,6 +966,13 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 	bfs_inode& node = inode->Node();
 	bool updateChangeTime = false, updateModificationTime = false;
 
+	// Before the gap lock: it may wait for the log to be written, and readers
+	// of this file would wait with it.
+	if ((mask & B_STAT_SIZE) != 0 && stat->st_size > inode->Size()) {
+		volume->Allocator().PrepareDataAllocation(
+			(stat->st_size - inode->Size()) >> volume->BlockShift());
+	}
+
 	// A size change holds the gap lock like a write that grows the file: a
 	// read must not find the new blocks before they are zeroed, and a write
 	// must not land in them before. It comes before the transaction.
@@ -1164,6 +1171,11 @@ bfs_create_symlink(fs_volume* _volume, fs_vnode* _directory, const char* name,
 	status_t status = directory->CheckPermissions(W_OK);
 	if (status < B_OK)
 		RETURN_ERROR(status);
+
+	if (strlen(path) >= SHORT_SYMLINK_NAME_LENGTH) {
+		volume->Allocator().PrepareDataAllocation(
+			strlen(path) >> volume->BlockShift());
+	}
 
 	Transaction transaction(volume, directory->BlockNumber());
 
@@ -1558,15 +1570,31 @@ bfs_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 	if (cookie->open_mode & O_APPEND)
 		pos = inode->Size();
 
-	Transaction transaction;
-		// We are not starting the transaction here, since
-		// it might not be needed at all (the contents of
-		// regular files aren't logged)
+	status_t status;
+	size_t length = *_length;
+	for (int32 attempt = 0; ; attempt++) {
+		{
+			Transaction transaction;
+				// We are not starting the transaction here, since
+				// it might not be needed at all (the contents of
+				// regular files aren't logged)
 
-	status_t status = inode->WriteAt(transaction, pos, (const uint8*)buffer,
-		_length);
-	if (status == B_OK)
-		status = transaction.Done();
+			*_length = length;
+			status = inode->WriteAt(transaction, pos, (const uint8*)buffer,
+				_length);
+			if (status == B_OK)
+				status = transaction.Done();
+		}
+		if (status != B_DEVICE_FULL || attempt > 0
+			|| !volume->Allocator().HasDelayedFrees())
+			break;
+
+		// Blocks freed recently are only used for file data once the log
+		// no longer holds a copy of their old contents (see
+		// BlockAllocator::Free()). Writing back the log and all blocks
+		// makes them available.
+		volume->GetJournal(0)->FlushLogAndBlocks();
+	}
 	if (status == B_OK) {
 		InodeReadLocker locker(inode);
 
@@ -2100,6 +2128,9 @@ bfs_write_attr(fs_volume* _volume, fs_vnode* _file, void* _cookie,
 	attr_cookie* cookie = (attr_cookie*)_cookie;
 	Volume* volume = (Volume*)_volume->private_volume;
 	Inode* inode = (Inode*)_file->private_node;
+
+	volume->Allocator().PrepareDataAllocation(
+		*_length >> volume->BlockShift());
 
 	Transaction transaction(volume, inode->BlockNumber());
 	Attribute attribute(inode, cookie);
