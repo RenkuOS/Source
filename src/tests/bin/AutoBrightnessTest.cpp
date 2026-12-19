@@ -134,27 +134,33 @@ test_controller_deadband_and_manual_bias()
 
 	float targetScreen = 0.0f;
 	uint8_t targetKbd = 0;
+	bool screenChanged = false;
+	bool kbdChanged = false;
 
 	// Initial sample at 30 lux (screen curve = 0.40, kbd backlight = 75)
-	bool changed = als_controller_update(&state, 30, true, 0.80f, 0,
-		&targetScreen, &targetKbd);
+	bool changed = als_controller_update(&state, 30, true, 0.80f, true, 0,
+		&targetScreen, &targetKbd, &screenChanged, &kbdChanged);
 	CHECK(changed);
+	CHECK(screenChanged);
+	CHECK(kbdChanged);
 	CHECK_NEAR(targetScreen, 0.40f, 0.005f);
 	CHECK(targetKbd == 75);
 
 	// Tiny lux jitter (30 -> 31 -> 29) stays within deadband -> no update
-	changed = als_controller_update(&state, 31, true, targetScreen, targetKbd,
-		&targetScreen, &targetKbd);
+	changed = als_controller_update(&state, 31, true, targetScreen, true,
+		targetKbd, &targetScreen, &targetKbd, &screenChanged, &kbdChanged);
 	CHECK(!changed);
-	changed = als_controller_update(&state, 29, true, targetScreen, targetKbd,
-		&targetScreen, &targetKbd);
+	CHECK(!screenChanged && !kbdChanged);
+	changed = als_controller_update(&state, 29, true, targetScreen, true,
+		targetKbd, &targetScreen, &targetKbd, &screenChanged, &kbdChanged);
 	CHECK(!changed);
+	CHECK(!screenChanged && !kbdChanged);
 
 	// User manually presses F2 to raise brightness by +0.20 (0.40 -> 0.60)
 	// Controller must detect manual override and record +0.20 bias instead of
 	// fighting the user back down to 0.40!
-	changed = als_controller_update(&state, 30, true, 0.60f, targetKbd,
-		&targetScreen, &targetKbd);
+	changed = als_controller_update(&state, 30, true, 0.60f, true, targetKbd,
+		&targetScreen, &targetKbd, &screenChanged, &kbdChanged);
 	CHECK(!changed);
 	CHECK_NEAR(state.user_bias, 0.20f, 0.005f);
 
@@ -162,8 +168,8 @@ test_controller_deadband_and_manual_bias()
 	// Run a few samples so EMA converges
 	for (int i = 0; i < 12; i++) {
 		changed = als_controller_update(&state, 300, true,
-			i == 0 ? 0.60f : targetScreen, targetKbd,
-			&targetScreen, &targetKbd);
+			i == 0 ? 0.60f : targetScreen, true, targetKbd,
+			&targetScreen, &targetKbd, &screenChanged, &kbdChanged);
 	}
 	CHECK(targetScreen >= 0.90f && targetScreen <= 1.00f);
 	CHECK(targetKbd == 0);
@@ -178,31 +184,97 @@ test_controller_without_observed_screen()
 
 	float targetScreen = 0.0f;
 	uint8_t targetKbd = 0;
+	bool screenChanged = false;
+	bool kbdChanged = false;
 
 	// In --dry-run / --no-screen / failed GetBrightness() mode, observedScreen
 	// stays at a fixed placeholder (0.5f) with hasObservedScreen = false.
 	// The controller must never misinterpret that placeholder as a manual user
 	// override or accumulate spurious user_bias.
-	bool changed = als_controller_update(&state, 10, false, 0.5f, 0,
-		&targetScreen, &targetKbd);
+	bool changed = als_controller_update(&state, 10, false, 0.5f, true, 0,
+		&targetScreen, &targetKbd, &screenChanged, &kbdChanged);
 	CHECK(changed);
 	CHECK_NEAR(targetScreen, 0.25f, 0.005f);
 	CHECK_NEAR(state.user_bias, 0.0f, 0.0001f);
 
 	for (int i = 0; i < 5; i++) {
-		changed = als_controller_update(&state, 10, false, 0.5f, targetKbd,
-			&targetScreen, &targetKbd);
+		changed = als_controller_update(&state, 10, false, 0.5f, true,
+			targetKbd, &targetScreen, &targetKbd, &screenChanged, &kbdChanged);
 		CHECK(!changed);
 		CHECK_NEAR(state.user_bias, 0.0f, 0.0001f);
 		CHECK_NEAR(targetScreen, 0.25f, 0.005f);
 	}
 
 	for (int i = 0; i < 12; i++) {
-		als_controller_update(&state, 300, false, 0.5f, targetKbd,
-			&targetScreen, &targetKbd);
+		als_controller_update(&state, 300, false, 0.5f, true, targetKbd,
+			&targetScreen, &targetKbd, &screenChanged, &kbdChanged);
 		CHECK_NEAR(state.user_bias, 0.0f, 0.0001f);
 	}
 	CHECK_NEAR(targetScreen, 0.78f, 0.03f);
+}
+
+
+static void
+test_controller_display_only_mode()
+{
+	als_controller state;
+	als_controller_init(&state);
+
+	float targetScreen = 0.0f;
+	uint8_t targetKbd = 0;
+	bool screenChanged = false;
+	bool kbdChanged = false;
+
+	// With --no-kbd or missing /dev/misc/kbd_backlight (hasObservedKbd = false,
+	// observedKbd = 0), dim light (<= 40 lux) must not trigger kbdChanged or
+	// undo small (< 0.03) manual screen tweaks on steady polls.
+	bool changed = als_controller_update(&state, 10, true, 0.50f, false, 0,
+		&targetScreen, &targetKbd, &screenChanged, &kbdChanged);
+	CHECK(changed && screenChanged && !kbdChanged);
+	CHECK_NEAR(targetScreen, 0.25f, 0.005f);
+
+	for (int i = 0; i < 5; i++) {
+		changed = als_controller_update(&state, 10, true, 0.27f, false, 0,
+			&targetScreen, &targetKbd, &screenChanged, &kbdChanged);
+		CHECK(!changed && !screenChanged && !kbdChanged);
+	}
+}
+
+
+static void
+test_controller_manual_kbd_override()
+{
+	als_controller state;
+	als_controller_init(&state);
+
+	float targetScreen = 0.0f;
+	uint8_t targetKbd = 0;
+	bool screenChanged = false;
+	bool kbdChanged = false;
+
+	// At 50 lux (hysteresis band, kbd ON = 40), user sets kbdbacklight 150:
+	// must retain 150 instead of reverting to 40 on the next poll.
+	bool changed = als_controller_update(&state, 50, true, 0.45f, true, 40,
+		&targetScreen, &targetKbd, &screenChanged, &kbdChanged);
+	CHECK(changed && targetKbd == 40);
+
+	changed = als_controller_update(&state, 50, true, targetScreen, true, 150,
+		&targetScreen, &targetKbd, &screenChanged, &kbdChanged);
+	CHECK(!changed && !kbdChanged && targetKbd == 150 && state.kbd_bias == 110);
+
+	changed = als_controller_update(&state, 50, true, targetScreen, true, 150,
+		&targetScreen, &targetKbd, &screenChanged, &kbdChanged);
+	CHECK(!changed && targetKbd == 150);
+
+	// In a dark room (20 lux -> 110), user sets kbdbacklight 0: stays off.
+	als_controller_init(&state);
+	changed = als_controller_update(&state, 20, true, 0.30f, true, 0,
+		&targetScreen, &targetKbd, &screenChanged, &kbdChanged);
+	CHECK(changed && targetKbd == 110);
+
+	changed = als_controller_update(&state, 20, true, targetScreen, true, 0,
+		&targetScreen, &targetKbd, &screenChanged, &kbdChanged);
+	CHECK(!changed && !kbdChanged && targetKbd == 0 && state.kbd_bias == -110);
 }
 
 
@@ -215,6 +287,8 @@ main()
 	RUN_TEST(test_step_toward);
 	RUN_TEST(test_controller_deadband_and_manual_bias);
 	RUN_TEST(test_controller_without_observed_screen);
+	RUN_TEST(test_controller_display_only_mode);
+	RUN_TEST(test_controller_manual_kbd_override);
 
 	printf("AutoBrightnessTest: %d tests run, %d failures\n", sTests, sFailures);
 	return sFailures == 0 ? 0 : 1;
