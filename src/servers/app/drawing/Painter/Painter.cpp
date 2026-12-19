@@ -56,6 +56,7 @@
 #include "BitmapPainter.h"
 #include "DrawingMode.h"
 #include "GlobalSubpixelSettings.h"
+#include "LinearGradientSpan.h"
 #include "PatternHandler.h"
 #include "RenderingBuffer.h"
 #include "ServerBitmap.h"
@@ -2396,6 +2397,20 @@ Painter::_MakeGradient(Array& array, const BGradient& gradient) const
 }
 
 
+//! The span generator of _RasterizePath() for a gradient function.
+template<typename GradientFunction, class ColorArray>
+struct gradient_span {
+	typedef agg::span_gradient<agg::rgba8, agg::span_interpolator_linear<>,
+		GradientFunction, ColorArray> type;
+};
+
+
+template<class ColorArray>
+struct gradient_span<agg::gradient_x, ColorArray> {
+	typedef LinearGradientSpan<agg::rgba8, ColorArray> type;
+};
+
+
 template<class VertexSource, typename GradientFunction>
 void
 Painter::_RasterizePath(VertexSource& path, const BGradient& gradient,
@@ -2407,8 +2422,8 @@ Painter::_RasterizePath(VertexSource& path, const BGradient& gradient,
 	typedef agg::span_interpolator_linear<> interpolator_type;
 	typedef agg::pod_auto_array<agg::rgba8, 256> color_array_type;
 	typedef agg::span_allocator<agg::rgba8> span_allocator_type;
-	typedef agg::span_gradient<agg::rgba8, interpolator_type,
-				GradientFunction, color_array_type> span_gradient_type;
+	typedef typename gradient_span<GradientFunction, color_array_type>::type
+				span_gradient_type;
 	typedef agg::renderer_scanline_aa<renderer_base, span_allocator_type,
 				span_gradient_type> renderer_gradient_type;
 
