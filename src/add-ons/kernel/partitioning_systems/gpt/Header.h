@@ -26,6 +26,8 @@ public:
 
 			status_t			InitCheck() const;
 			bool				IsDirty() const;
+			bool				IsBackupOnly() const
+									{ return fBackupOnly; }
 
 			uint64				FirstUsableBlock() const
 									{ return fHeader.FirstUsableBlock(); }
@@ -76,6 +78,9 @@ private:
 			gpt_table_header	fBackupHeader;
 			uint8*				fEntries;
 			bool				fDirty;
+			bool				fBackupOnly;
+				// only the backup table is valid: the start of the disk
+				// holds something else and is never written
 };
 
 

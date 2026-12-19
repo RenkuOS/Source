@@ -1,0 +1,1454 @@
+/*
+ * Copyright 2026, Haiku, Inc. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ */
+
+
+/*!	Embedded controller of the Toshiba AC100 ("nvidia,nvec"). It is the I2C
+	bus master and talks to an NVIDIA Tegra 2 I2C controller in slave mode;
+	when we have something to say, we pull a GPIO line to ask it to read from
+	us. It handles the built-in keyboard, the touchpad (a PS/2 mouse behind it),
+	the battery and the power switch.
+
+	Protocol and hardware sequence after Linux' drivers/staging/nvec.
+
+	Messages are a type byte, a length byte and the payload. Events have bit 7
+	of the type set, and may also have a fixed size of 2 or 3 bytes. The
+	keyboard sends PS/2 scan code set 1, the touchpad standard PS/2 packets.
+*/
+
+
+#include <new>
+#include <stdio.h>
+#include <string.h>
+
+#include <ByteOrder.h>
+#include <KernelExport.h>
+#include <device_manager.h>
+#include <bus/FDT.h>
+
+#include <fs/select_sync_pool.h>
+#include <gpio/tegra.h>
+#include <kernel.h>
+#include <lock.h>
+#include <util/AutoLock.h>
+
+#include <ATKeymap.h>
+#include <keyboard_mouse_driver.h>
+
+
+#define TRACE_ALWAYS(x...)	dprintf("nvec: " x)
+//#define TRACE_NVEC
+#ifdef TRACE_NVEC
+#	define TRACE(x...)		TRACE_ALWAYS(x)
+#else
+#	define TRACE(x...)
+#endif
+
+#define NVEC_DRIVER_MODULE_NAME	"busses/i2c/nvec/driver_v1"
+#define NVEC_DEVICE_MODULE_NAME	"busses/i2c/nvec/device_v1"
+
+
+// Tegra 2 I2C controller, slave part
+#define I2C_CNFG					0x00
+#define I2C_CNFG_PACKET_MODE_EN		(1 << 10)
+#define I2C_CNFG_NEW_MASTER_SFM		(1 << 11)
+#define I2C_CNFG_DEBOUNCE_CNT_SHIFT	12
+#define I2C_SL_CNFG					0x20
+#define I2C_SL_NEWSL				(1 << 2)
+#define I2C_SL_RCVD					0x24
+#define I2C_SL_STATUS				0x28
+#define I2C_SL_ADDR1				0x2c
+#define I2C_SL_ADDR2				0x30
+#define I2C_SL_DELAY_COUNT			0x3c
+
+// slave status
+#define I2C_SL_IRQ					(1 << 3)
+#define END_TRANS					(1 << 4)
+#define RCVD						(1 << 2)
+#define RNW							(1 << 1)
+
+// Tegra 2 clock and reset controller, pin multiplexer and GPIO controller
+#define TEGRA20_CAR_BASE			0x60006000
+#define TEGRA_CAR_RST_DEVICES(bank)	(0x04 + (bank) * 4)
+#define TEGRA_CAR_CLK_OUT_ENB(bank)	(0x10 + (bank) * 4)
+#define TEGRA_CAR_CLK_SOURCE_I2C3	0x1b8
+#define TEGRA20_CLK_I2C3			67
+#define TEGRA20_PLLP_KHZ			216000
+#define TEGRA20_APB_MISC_BASE		0x70000000
+#define TEGRA_PINMUX_TRI_DTF		0x20	// tristate register, bit 12
+#define TEGRA_PINMUX_MUX_DTF		0x98	// mux register, bits 30-31
+
+// message types
+enum {
+	NVEC_SYS		= 1,
+	NVEC_BAT		= 2,
+	NVEC_SLEEP		= 4,
+	NVEC_KBD		= 5,
+	NVEC_PS2		= 6,
+	NVEC_CNTL		= 7,
+	NVEC_OEM0		= 0x0d,
+	NVEC_KB_EVT		= 0x80,
+	NVEC_PS2_EVT	= 0x81,
+	NVEC_SYSTEM_EVT	= 0x85,
+};
+
+// event sizes, bits 5-6 of the type byte
+enum {
+	NVEC_2BYTES		= 0,
+	NVEC_3BYTES		= 1,
+	NVEC_VAR_SIZE	= 2,
+};
+
+// commands
+#define GLOBAL_EVENTS				0	// NVEC_SLEEP
+#define AP_PWR_DOWN					1
+#define CNF_EVENT_REPORTING			1	// NVEC_SYS
+#define GET_FIRMWARE_VERSION		0x15	// NVEC_CNTL
+#define KBD_CNFG_WAKE				3	// NVEC_KBD
+#define KBD_CNFG_WAKE_KEY_REPORTING	4
+#define KBD_SET_LEDS				0xed
+#define KBD_ENABLE					0xf4
+#define PS2_SEND_COMMAND			1	// NVEC_PS2
+#define PS2_AUTO_RECEIVE_N			3
+#define PS2_CANCEL_AUTO_RECEIVE		4
+#define GET_SYSTEM_STATUS			0	// NVEC_SYS
+#define LID_SWITCH					(1 << 1)
+#define PWR_BUTTON					(1 << 15)
+
+#define NVEC_MSG_SIZE				34
+#define NVEC_RX_COUNT				16	// powers of two
+#define NVEC_TX_COUNT				16
+#define NVEC_KEY_COUNT				64
+
+
+struct nvec_msg {
+	uint8	data[NVEC_MSG_SIZE];
+	uint32	size;
+	uint32	pos;
+};
+
+
+struct nvec_device {
+	device_node*		node;
+
+	area_id				registersArea;
+	volatile uint8*		registers;
+	uint32				requestGPIO;
+	bool				requestActiveLow;
+	bool				requestGPIOAcquired;
+	uint32				slaveAddress;
+	uint64				irq;
+
+	// everything below up to the next comment is used by the interrupt
+	// handler, under the lock
+	spinlock			lock;
+	int32				state;
+	nvec_msg*			rx;
+	nvec_msg			rxMessages[NVEC_RX_COUNT];
+	uint32				rxHead;		// next to fill
+	uint32				rxTail;		// next to dispatch
+	nvec_msg*			tx;
+	nvec_msg			txMessages[NVEC_TX_COUNT];
+	uint32				txHead;		// being sent
+	uint32				txTail;		// next free one
+	nvec_msg			txNoOp;
+	uint32				protocolErrors;
+	uint32				interrupts;
+	uint32				lostInterrupts;
+	// check_lost_interrupt(): the interrupt count when it found one pending
+	uint32				pendingInterrupts;
+	int32				pendingChecks;
+	// check_stalled_transfer(): the interrupt count at the last check
+	uint32				stalledInterrupts;
+	uint32				events;
+
+	sem_id				rxSem;		// a message came in
+	sem_id				txSem;		// a message was queued
+	sem_id				transferSem;	// the EC answered
+	thread_id			rxThread;
+	thread_id			txThread;
+	thread_id			pollThread;
+	volatile bool		stopping;
+
+	// keyboard
+	spinlock			keyLock;
+	raw_key_info		keys[NVEC_KEY_COUNT];
+	uint32				keyHead;
+	uint32				keyTail;
+	sem_id				keySem;
+	uint32				repeatKey;
+	bigtime_t			repeatDelay;
+	bigtime_t			repeatRate;
+	bigtime_t			currentRepeatDelay;
+	bool				extendedKey;	// an 0xe0 prefix came
+
+	// power button, watched by the power_daemon
+	mutex				powerButtonLock;
+	uint8				powerButtonPressed;
+	select_sync_pool*	powerButtonSelectPool;
+};
+
+
+enum nvec_device_kind {
+	NVEC_KEYBOARD,
+	NVEC_POWER_BUTTON,
+};
+
+
+struct nvec_handle {
+	nvec_device*		device;
+	nvec_device_kind	kind;
+};
+
+
+static device_manager_info* gDeviceManager;
+static nvec_device* sPowerOffDevice;
+static tegra_gpio_interface* sTegraGPIO;
+
+extern "C" void (*gArmPowerOffHook)(void);
+
+
+//	#pragma mark - hardware
+
+
+static inline uint32
+read_reg(nvec_device* device, uint32 offset)
+{
+	return *(volatile uint32*)(device->registers + offset);
+}
+
+
+static inline void
+write_reg(nvec_device* device, uint32 offset, uint32 value)
+{
+	*(volatile uint32*)(device->registers + offset) = value;
+}
+
+
+/*!	Drives the request line: asserted asks the EC to read from us. Masked
+	writes need no lock, the line is set from the interrupt handler, too.
+*/
+static void
+set_request(nvec_device* device, bool asserted)
+{
+	bool level = asserted != device->requestActiveLow;
+	// the EC is asked to read when the line goes low
+	level = !level;
+	if (sTegraGPIO != NULL)
+		sTegraGPIO->write(device->requestGPIO, level);
+}
+
+
+static void
+release_request_gpio(nvec_device* device)
+{
+	if (sTegraGPIO == NULL)
+		return;
+	if (device->requestGPIOAcquired)
+		sTegraGPIO->release(device->requestGPIO, "nvec");
+	device->requestGPIOAcquired = false;
+	put_module(TEGRA_GPIO_MODULE_NAME);
+	sTegraGPIO = NULL;
+}
+
+
+static status_t
+map_registers(const char* name, phys_addr_t physical, area_id* _area,
+	volatile uint8** _address)
+{
+	void* address;
+	area_id area = map_physical_memory(name,
+		physical & ~(phys_addr_t)(B_PAGE_SIZE - 1), B_PAGE_SIZE,
+		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+		&address);
+	if (area < B_OK)
+		return area;
+
+	*_area = area;
+	*_address = (volatile uint8*)address + (physical & (B_PAGE_SIZE - 1));
+	return B_OK;
+}
+
+
+static void
+setup_slave(nvec_device* device)
+{
+	write_reg(device, I2C_CNFG, I2C_CNFG_NEW_MASTER_SFM
+		| I2C_CNFG_PACKET_MODE_EN | (2 << I2C_CNFG_DEBOUNCE_CNT_SHIFT));
+	write_reg(device, I2C_SL_CNFG, I2C_SL_NEWSL);
+	write_reg(device, I2C_SL_DELAY_COUNT, 0x1e);
+	write_reg(device, I2C_SL_ADDR1, device->slaveAddress >> 1);
+	write_reg(device, I2C_SL_ADDR2, 0);
+}
+
+
+/*!	Clocks the controller, routes its pins and sets the request line up. The
+	firmware does not use the EC, so nothing of this can be taken for granted.
+*/
+static status_t
+setup_hardware(nvec_device* device)
+{
+	area_id area;
+	volatile uint8* car;
+	status_t status = map_registers("tegra car", TEGRA20_CAR_BASE, &area,
+		&car);
+	if (status != B_OK)
+		return status;
+
+	uint32 bank = TEGRA20_CLK_I2C3 / 32;
+	uint32 bit = 1U << (TEGRA20_CLK_I2C3 % 32);
+	volatile uint32* reset = (volatile uint32*)(car
+		+ TEGRA_CAR_RST_DEVICES(bank));
+	volatile uint32* enable = (volatile uint32*)(car
+		+ TEGRA_CAR_CLK_OUT_ENB(bank));
+	volatile uint32* source = (volatile uint32*)(car
+		+ TEGRA_CAR_CLK_SOURCE_I2C3);
+
+	// 8 times the bus clock of 80 kHz, from PLLP; integer divider + 1
+	*enable |= bit;
+	uint32 divider = (TEGRA20_PLLP_KHZ + 639) / 640 - 1;
+	*source = (*source & ~((3U << 30) | 0xffff)) | divider;
+	*reset |= bit;
+	spin(2);
+	*reset &= ~bit;
+	delete_area(area);
+
+	volatile uint8* misc;
+	status = map_registers("tegra apb misc", TEGRA20_APB_MISC_BASE, &area,
+		&misc);
+	if (status != B_OK)
+		return status;
+	// function 0 of the "dtf" pin group is I2C3; take it out of tristate
+	volatile uint32* mux = (volatile uint32*)(misc + TEGRA_PINMUX_MUX_DTF);
+	*mux &= ~(3U << 30);
+	volatile uint32* tristate = (volatile uint32*)(misc
+		+ TEGRA_PINMUX_TRI_DTF);
+	*tristate &= ~(1U << 12);
+	delete_area(area);
+
+	// the request line, not asserted: the EC is asked to read when it
+	// goes low
+	// (setup_hardware() runs again when the controller is restarted)
+	if (sTegraGPIO == NULL) {
+		status = get_module(TEGRA_GPIO_MODULE_NAME,
+			(module_info**)&sTegraGPIO);
+		if (status != B_OK) {
+			sTegraGPIO = NULL;
+			return status;
+		}
+	}
+	if (!device->requestGPIOAcquired) {
+		status = sTegraGPIO->acquire(device->requestGPIO, "nvec");
+		if (status != B_OK)
+			return status;
+		device->requestGPIOAcquired = true;
+	}
+	status = sTegraGPIO->configure_output(device->requestGPIO,
+		!device->requestActiveLow);
+	if (status != B_OK)
+		return status;
+
+
+	setup_slave(device);
+	return B_OK;
+}
+
+
+/*!	The EC has been seen to stop talking in the middle of a message it sent
+	(state 4, no interrupt pending), keyboard and touchpad included. Starts
+	the controller over, as at boot, so that the EC finds an idle bus again.
+*/
+static void
+restart_controller(nvec_device* device)
+{
+	area_id area;
+	volatile uint8* car;
+	if (map_registers("tegra car", TEGRA20_CAR_BASE, &area, &car) != B_OK)
+		return;
+
+	uint32 bank = TEGRA20_CLK_I2C3 / 32;
+	uint32 bit = 1U << (TEGRA20_CLK_I2C3 % 32);
+	volatile uint32* reset = (volatile uint32*)(car
+		+ TEGRA_CAR_RST_DEVICES(bank));
+
+	InterruptsSpinLocker locker(device->lock);
+	TRACE_ALWAYS("the EC does not answer (state %" B_PRId32 ", status %#"
+		B_PRIx32 "), restarting the controller\n", device->state,
+		read_reg(device, I2C_SL_STATUS));
+	*reset |= bit;
+	spin(2);
+	*reset &= ~bit;
+	setup_slave(device);
+	device->state = 0;
+	device->rx = NULL;
+	locker.Unlock();
+
+	delete_area(area);
+}
+
+
+//	#pragma mark - transport
+
+
+static bool
+is_event(const nvec_msg* message)
+{
+	return (message->data[0] & 0x80) != 0;
+}
+
+
+static uint32
+message_size(const nvec_msg* message)
+{
+	uint32 eventSize = (message->data[0] >> 5) & 3;
+	if (!is_event(message) || eventSize == NVEC_VAR_SIZE)
+		return message->pos >= 2 ? message->data[1] + 2 : 0;
+	if (eventSize == NVEC_2BYTES)
+		return 2;
+	if (eventSize == NVEC_3BYTES)
+		return 3;
+	return 0;
+}
+
+
+//! Called with the lock held.
+static void
+protocol_error(nvec_device* device, uint32 status, bool reset)
+{
+	if (device->protocolErrors++ < 16) {
+		TRACE_ALWAYS("unexpected status %#" B_PRIx32 " in state %" B_PRId32
+			"\n", status, device->state);
+	}
+	if (reset)
+		device->state = 0;
+}
+
+
+//! Called with the lock held: picks the message the EC is about to read.
+static void
+start_tx(nvec_device* device)
+{
+	if (device->txHead == device->txTail) {
+		// the EC wants to read, but we have nothing: send a no-op
+		static const uint8 kNoOp[] = { 2, NVEC_CNTL, 2 };
+		memcpy(device->txNoOp.data, kNoOp, sizeof(kNoOp));
+		device->txNoOp.size = sizeof(kNoOp);
+		device->tx = &device->txNoOp;
+	} else
+		device->tx = &device->txMessages[device->txHead % NVEC_TX_COUNT];
+	device->tx->pos = 0;
+}
+
+
+//! Called with the lock held.
+static void
+rx_completed(nvec_device* device)
+{
+	nvec_msg* message = device->rx;
+	device->state = 0;
+	device->rx = NULL;
+
+	if (message->pos != message_size(message)) {
+		if (device->protocolErrors++ < 16) {
+			TRACE_ALWAYS("incomplete message %#x: %" B_PRIu32 " of %" B_PRIu32
+				" bytes\n", message->data[0], message->pos,
+				message_size(message));
+		}
+		// the battery answers are often incomplete, still count them
+		if (message->data[0] == NVEC_BAT)
+			release_sem_etc(device->transferSem, 1, B_DO_NOT_RESCHEDULE);
+		return;
+	}
+
+	message->size = message->pos;
+	device->rxHead++;
+	if (is_event(message))
+		device->events++;
+	if (!is_event(message))
+		release_sem_etc(device->transferSem, 1, B_DO_NOT_RESCHEDULE);
+	release_sem_etc(device->rxSem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+static int32
+nvec_interrupt(void* data)
+{
+	nvec_device* device = (nvec_device*)data;
+	InterruptsSpinLocker locker(device->lock);
+
+	uint32 status = read_reg(device, I2C_SL_STATUS);
+	device->interrupts++;
+	const uint32 irqMask = I2C_SL_IRQ | END_TRANS | RCVD | RNW;
+	if ((status & irqMask) == 0 && (status & ~irqMask) != 0) {
+		protocol_error(device, status, false);
+		return B_HANDLED_INTERRUPT;
+	}
+	if ((status & I2C_SL_IRQ) == 0)
+		return B_UNHANDLED_INTERRUPT;
+
+	// the EC did not ask to read, so it sent us something
+	uint32 received = 0;
+	if ((status & RNW) == 0) {
+		received = read_reg(device, I2C_SL_RCVD);
+		if ((status & RCVD) != 0)
+			write_reg(device, I2C_SL_RCVD, 0);
+	}
+
+	if (status == (I2C_SL_IRQ | RCVD))
+		device->state = 0;
+
+	uint8 toSend = 0xff;
+	switch (device->state) {
+		case 0:
+			// the start of a transfer, checked below
+			if (status != (I2C_SL_IRQ | RCVD))
+				protocol_error(device, status, false);
+			break;
+
+		case 1:
+			// command byte
+			if (status != I2C_SL_IRQ) {
+				protocol_error(device, status, true);
+			} else if (device->rxHead - device->rxTail >= NVEC_RX_COUNT) {
+				// nobody reads the messages anymore
+				device->state = 0;
+			} else {
+				device->rx
+					= &device->rxMessages[device->rxHead % NVEC_RX_COUNT];
+				device->rx->data[0] = received;
+				device->rx->pos = 1;
+				device->state = 2;
+			}
+			break;
+
+		case 2:
+			// first byte after the command
+			if (status == (I2C_SL_IRQ | RNW | RCVD)) {
+				spin(33);
+				if (device->rx->data[0] != 0x01) {
+					protocol_error(device, status, true);
+					device->rx = NULL;
+					break;
+				}
+				// the EC reads our message
+				device->rx = NULL;
+				device->state = 3;
+				start_tx(device);
+				toSend = device->tx->data[0];
+				device->tx->pos = 1;
+			} else if (status == I2C_SL_IRQ) {
+				device->rx->data[1] = received;
+				device->rx->pos = 2;
+				device->state = 4;
+			} else
+				protocol_error(device, status, true);
+			break;
+
+		case 3:
+			// the EC reads a message from us
+			if ((status & END_TRANS) != 0) {
+				if (device->tx->pos != device->tx->size) {
+					// stopped early: send it again
+					device->tx->pos = 0;
+					set_request(device, true);
+				} else
+					device->state = 0;
+			} else if ((status & RNW) == 0 || (status & RCVD) != 0) {
+				protocol_error(device, status, true);
+			} else if (device->tx->pos < device->tx->size) {
+				toSend = device->tx->data[device->tx->pos++];
+			} else {
+				protocol_error(device, status, true);
+			}
+			break;
+
+		case 4:
+			// the EC sends us a message
+			if ((status & (END_TRANS | RNW)) == END_TRANS)
+				rx_completed(device);
+			else if ((status & (RNW | RCVD)) != 0)
+				protocol_error(device, status, true);
+			else if (device->rx->pos < NVEC_MSG_SIZE)
+				device->rx->data[device->rx->pos++] = received;
+			break;
+
+		default:
+			device->state = 0;
+			break;
+	}
+
+	// a new transfer to us begins with our address
+	if ((status & (RCVD | RNW)) == RCVD) {
+		if (received != device->slaveAddress)
+			protocol_error(device, received, false);
+		device->state = 1;
+	}
+
+	// send a byte if one is asked for, but not at the end of the transfer
+	if ((status & (RNW | END_TRANS)) == RNW)
+		write_reg(device, I2C_SL_RCVD, toSend);
+
+	// the first byte is out, the request has been seen
+	if (status == (I2C_SL_IRQ | RNW | RCVD))
+		set_request(device, false);
+
+	// the controller needs some time between accesses (Linux does the same)
+	spin(100);
+
+	return B_HANDLED_INTERRUPT;
+}
+
+
+/*!	Queues a message for the EC; \a data starts with the message type. */
+static status_t
+nvec_write(nvec_device* device, const uint8* data, uint32 size)
+{
+	if (size + 1 > NVEC_MSG_SIZE)
+		return B_BAD_VALUE;
+
+	InterruptsSpinLocker locker(device->lock);
+	if (device->txTail - device->txHead >= NVEC_TX_COUNT)
+		return B_WOULD_BLOCK;
+
+	nvec_msg* message = &device->txMessages[device->txTail % NVEC_TX_COUNT];
+	message->data[0] = size;
+	memcpy(message->data + 1, data, size);
+	message->size = size + 1;
+	message->pos = 0;
+	device->txTail++;
+	locker.Unlock();
+
+	release_sem(device->txSem);
+	return B_OK;
+}
+
+
+/*!	Sends the queued messages one after the other: asks the EC to read, and
+	waits for its answer before going on.
+*/
+static status_t
+tx_thread(void* data)
+{
+	nvec_device* device = (nvec_device*)data;
+
+	while (!device->stopping) {
+		if (acquire_sem(device->txSem) != B_OK)
+			break;
+
+		int32 tries = 0;
+		while (!device->stopping) {
+			set_request(device, true);
+			// The EC answers within milliseconds. When it does not, the
+			// controller is started over at once: until then the keyboard
+			// and the touchpad are dead too (seen once for 15 s, with the
+			// former 5 s wait and a restart after the second timeout).
+			status_t status = acquire_sem_etc(device->transferSem, 1,
+				B_RELATIVE_TIMEOUT, 2000000);
+
+			if (status != B_OK)
+				restart_controller(device);
+
+			InterruptsSpinLocker locker(device->lock);
+			if (status == B_OK || ++tries >= 3) {
+				if (status != B_OK) {
+					TRACE_ALWAYS("no answer to message %#x, dropping it\n",
+						device->txMessages[device->txHead % NVEC_TX_COUNT]
+							.data[1]);
+				}
+				device->txHead++;
+				break;
+			}
+			TRACE_ALWAYS("timeout waiting for the EC, trying again\n");
+			device->txMessages[device->txHead % NVEC_TX_COUNT].pos = 0;
+			locker.Unlock();
+			set_request(device, false);
+		}
+	}
+	return B_OK;
+}
+
+
+//	#pragma mark - keyboard
+
+
+static void
+put_key(nvec_device* device, uint32 keycode, bool down)
+{
+	InterruptsSpinLocker locker(device->keyLock);
+	if (device->keyHead - device->keyTail >= NVEC_KEY_COUNT)
+		return;
+
+	raw_key_info& info = device->keys[device->keyHead % NVEC_KEY_COUNT];
+	info.timestamp = system_time();
+	info.keycode = keycode;
+	info.is_keydown = down;
+	device->keyHead++;
+	locker.Unlock();
+
+	release_sem_etc(device->keySem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+static void
+power_button_pressed(nvec_device* device)
+{
+	MutexLocker locker(device->powerButtonLock);
+	device->powerButtonPressed = 1;
+	if (device->powerButtonSelectPool != NULL) {
+		notify_select_event_pool(device->powerButtonSelectPool,
+			B_SELECT_READ);
+	}
+}
+
+
+/*!	The keys of the AC100's top row have no F labels: they show media,
+	volume and other functions, and the EC sends F1 to F12 for them with or
+	without Fn. The ones with a standard meaning become the consumer keys of
+	other keyboards, which the Shortcuts preferences map to setvolume by
+	default. F5 (display), F6 and F7 (backlight), F8 (Wi-Fi) and F9
+	(touchpad, the EC switches it itself) stay function keys.
+*/
+static uint32
+ac100_keycode(uint32 scancode)
+{
+	switch (scancode) {
+		case 0x3b:	// F1
+			return HID_CONSUMER(SCAN_PREVIOUS_TRACK);
+		case 0x3c:	// F2
+			return HID_CONSUMER(PLAY_PAUSE);
+		case 0x3d:	// F3
+			return HID_CONSUMER(STOP);
+		case 0x3e:	// F4
+			return HID_CONSUMER(SCAN_NEXT_TRACK);
+		case 0x44:	// F10
+			return HID_CONSUMER(VOLUME_DECREMENT);
+		case 0x57:	// F11
+			return HID_CONSUMER(VOLUME_INCREMENT);
+		case 0x58:	// F12
+			return HID_CONSUMER(MUTE);
+	}
+
+	return kATKeycodeMap[scancode - 1];
+}
+
+
+/*!	Handles one byte of PS/2 scan code set 1; extended codes come with an
+	0xe0 prefix.
+*/
+static void
+handle_scan_code(nvec_device* device, uint8 code)
+{
+	if (code == 0xe0) {
+		device->extendedKey = true;
+		return;
+	}
+
+	bool extended = device->extendedKey;
+	device->extendedKey = false;
+	bool down = (code & 0x80) == 0;
+	uint32 scancode = (code & 0x7f) | (extended ? 0x80 : 0);
+
+	if (scancode == 0 || scancode > B_COUNT_OF(kATKeycodeMap)) {
+		TRACE_ALWAYS("unknown key %s%#x\n", extended ? "0xe0 " : "", code);
+		return;
+	}
+
+	put_key(device, ac100_keycode(scancode), down);
+}
+
+
+static void
+handle_key_event(nvec_device* device, const nvec_msg* message)
+{
+	uint32 eventSize = (message->data[0] >> 5) & 3;
+	if (eventSize == NVEC_VAR_SIZE) {
+		// only the power button comes like this (e0 5e e0 de); it is no
+		// key: the power_daemon asks to shut down
+		if (message->size >= 4 && message->data[1] >= 2
+			&& message->data[2] == 0xe0 && message->data[3] == 0x5e) {
+			power_button_pressed(device);
+		}
+		return;
+	}
+
+	for (uint32 i = 1; i < (eventSize == NVEC_3BYTES ? 3u : 2u); i++)
+		handle_scan_code(device, message->data[i]);
+}
+
+
+/*!	Seen once on the AC100: right after a spurious interrupt of the GIC the
+	slave controller kept an interrupt pending (status 0x8) that never reached
+	nvec_interrupt(), and the EC waited for us for good, keyboard and touchpad
+	included. An interrupt that stays pending while the counter does not move
+	for two checks (100 ms apart) is handled from here instead.
+*/
+static void
+check_lost_interrupt(nvec_device* device)
+{
+	if ((read_reg(device, I2C_SL_STATUS) & I2C_SL_IRQ) == 0) {
+		device->pendingChecks = 0;
+		return;
+	}
+	if (device->pendingChecks == 0
+		|| device->interrupts != device->pendingInterrupts) {
+		device->pendingChecks = 1;
+		device->pendingInterrupts = device->interrupts;
+		return;
+	}
+	if (++device->pendingChecks < 3)
+		return;
+
+	device->pendingChecks = 0;
+	if (device->lostInterrupts++ < 16) {
+		TRACE_ALWAYS("interrupt pending without being handled (state %"
+			B_PRId32 "), handling it here\n", device->state);
+	}
+	nvec_interrupt(device);
+}
+
+
+/*!	The EC has been seen to stop in the middle of a message it sent (state 4,
+	no interrupt pending): nothing gets through anymore, keyboard and touchpad
+	included, until the controller is started over. tx_thread() only does so
+	once a request of ours went unanswered twice, 10 seconds later. A message
+	takes about a millisecond, so a transfer that did not move since the last
+	check, 100 ms ago, is given up here.
+*/
+static void
+check_stalled_transfer(nvec_device* device)
+{
+	InterruptsSpinLocker locker(device->lock);
+	bool stalled = device->state != 0
+		&& device->interrupts == device->stalledInterrupts
+		&& (read_reg(device, I2C_SL_STATUS) & I2C_SL_IRQ) == 0;
+	device->stalledInterrupts = device->interrupts;
+	bool sending = device->txHead != device->txTail;
+	locker.Unlock();
+
+	if (!stalled)
+		return;
+
+	restart_controller(device);
+	// the message the EC may have been about to read is still ours to send
+	if (sending)
+		set_request(device, true);
+}
+
+
+/*!	The EC sometimes stops sending keyboard and touchpad events, while it
+	still answers requests (seen on the AC100, after a minute or after
+	hours). Enabling the events, the keyboard and the touchpad again, as at
+	start, brings them back. These requests change nothing when the input
+	already works, so they are simply sent after a while without events.
+*/
+static void
+enable_input_again(nvec_device* device)
+{
+	static const uint8 kGlobalEvents[] = { NVEC_SLEEP, GLOBAL_EVENTS, 1 };
+	static const uint8 kKeyboardEnable[] = { NVEC_KBD, KBD_ENABLE };
+
+	nvec_write(device, kGlobalEvents, sizeof(kGlobalEvents));
+	snooze(50000);
+	nvec_write(device, kKeyboardEnable, sizeof(kKeyboardEnable));
+}
+
+
+/*!	Checks on the transport every 100 ms, see check_lost_interrupt() and
+	check_stalled_transfer().
+*/
+static status_t
+poll_thread(void* data)
+{
+	nvec_device* device = (nvec_device*)data;
+	uint32 lastEvents = 0;
+	int32 quietRounds = 0;
+	int32 reenabled = 0;
+
+	while (!device->stopping) {
+		// About 30 seconds without any event: wake the input up again
+		if (device->events != lastEvents) {
+			lastEvents = device->events;
+			quietRounds = 0;
+		} else if (++quietRounds >= 6) {
+			quietRounds = 0;
+			if (reenabled++ < 20)
+				TRACE_ALWAYS("no events for 30 s, enabling the input again\n");
+			enable_input_again(device);
+		}
+
+		for (int32 i = 0; i < 50 && !device->stopping; i++) {
+			snooze(100000);
+			check_lost_interrupt(device);
+			check_stalled_transfer(device);
+		}
+	}
+	return B_OK;
+}
+
+
+static status_t
+rx_thread(void* data)
+{
+	nvec_device* device = (nvec_device*)data;
+
+	while (!device->stopping) {
+		if (acquire_sem(device->rxSem) != B_OK)
+			break;
+
+		nvec_msg message;
+		{
+			InterruptsSpinLocker locker(device->lock);
+			if (device->rxTail == device->rxHead)
+				continue;
+			message = device->rxMessages[device->rxTail % NVEC_RX_COUNT];
+			device->rxTail++;
+		}
+
+		switch (message.data[0] & 0x8f) {
+			case NVEC_KB_EVT:
+				handle_key_event(device, &message);
+				break;
+
+			case NVEC_CNTL:
+				if (message.size >= 8 && message.data[2] == GET_FIRMWARE_VERSION) {
+					TRACE_ALWAYS("EC firmware version %02x.%02x.%02x / %02x\n",
+						message.data[4], message.data[5], message.data[6],
+						message.data[7]);
+					break;
+				}
+				// fall through
+
+			default:
+				break;
+		}
+	}
+	return B_OK;
+}
+
+
+static void
+start_ec(nvec_device* device)
+{
+	static const uint8 kGlobalEvents[] = { NVEC_SLEEP, GLOBAL_EVENTS, 1 };
+	static const uint8 kFirmwareVersion[] = { NVEC_CNTL,
+		GET_FIRMWARE_VERSION };
+	// the EC holds the speaker amplifier in shutdown (EC_MUTE#) until it is
+	// told otherwise; Linux sends the same OEM request ("unmute speakers?")
+	static const uint8 kUnmuteSpeakers[] = { NVEC_OEM0, 0x10, 0x59, 0x95 };
+	static const uint8 kKeyboardEnable[] = { NVEC_KBD, KBD_ENABLE };
+	static const uint8 kKeyboardWake[] = { NVEC_KBD, KBD_CNFG_WAKE, 1, 1 };
+	static const uint8 kKeyboardWakeKeys[] = { NVEC_KBD,
+		KBD_CNFG_WAKE_KEY_REPORTING, 1 };
+	static const uint8 kKeyboardLEDs[] = { NVEC_KBD, KBD_SET_LEDS, 0 };
+
+	nvec_write(device, kGlobalEvents, sizeof(kGlobalEvents));
+	nvec_write(device, kFirmwareVersion, sizeof(kFirmwareVersion));
+	nvec_write(device, kUnmuteSpeakers, sizeof(kUnmuteSpeakers));
+
+	// power button events; the mask bytes are system state 23-16, 31-24,
+	// 7-0, 15-8
+	uint32 mask = PWR_BUTTON;
+	uint8 events[] = { NVEC_SYS, CNF_EVENT_REPORTING, 1,
+		(uint8)(mask >> 16), (uint8)(mask >> 24), (uint8)mask,
+		(uint8)(mask >> 8) };
+	nvec_write(device, events, sizeof(events));
+
+	nvec_write(device, kKeyboardEnable, sizeof(kKeyboardEnable));
+	nvec_write(device, kKeyboardWake, sizeof(kKeyboardWake));
+	nvec_write(device, kKeyboardWakeKeys, sizeof(kKeyboardWakeKeys));
+	nvec_write(device, kKeyboardLEDs, sizeof(kKeyboardLEDs));
+}
+
+
+/*!	Called by the kernel to switch the machine off. */
+static void
+nvec_power_off()
+{
+	nvec_device* device = sPowerOffDevice;
+	if (device == NULL)
+		return;
+
+	static const uint8 kNoEvents[] = { NVEC_SLEEP, GLOBAL_EVENTS, 0 };
+	static const uint8 kPowerDown[] = { NVEC_SLEEP, AP_PWR_DOWN };
+	nvec_write(device, kNoEvents, sizeof(kNoEvents));
+	nvec_write(device, kPowerDown, sizeof(kPowerDown));
+
+	// the EC cuts the power some seconds after it has read the message
+	TRACE_ALWAYS("power off requested, waiting for the EC\n");
+}
+
+
+//	#pragma mark - device module API
+
+
+static status_t
+nvec_init_device(void* driverCookie, void** _cookie)
+{
+	*_cookie = driverCookie;
+	return B_OK;
+}
+
+
+static void
+nvec_uninit_device(void* cookie)
+{
+}
+
+
+static status_t
+nvec_open(void* cookie, const char* path, int openMode, void** _cookie)
+{
+	nvec_handle* handle = new(std::nothrow) nvec_handle;
+	if (handle == NULL)
+		return B_NO_MEMORY;
+
+	handle->device = (nvec_device*)cookie;
+	if (strstr(path, "keyboard") != NULL)
+		handle->kind = NVEC_KEYBOARD;
+	else
+		handle->kind = NVEC_POWER_BUTTON;
+	*_cookie = handle;
+	return B_OK;
+}
+
+
+static status_t
+nvec_close(void* cookie)
+{
+	return B_OK;
+}
+
+
+static status_t
+nvec_free(void* cookie)
+{
+	delete (nvec_handle*)cookie;
+	return B_OK;
+}
+
+
+static status_t
+nvec_read(void* cookie, off_t position, void* buffer, size_t* _length)
+{
+	nvec_handle* handle = (nvec_handle*)cookie;
+	if (handle->kind != NVEC_POWER_BUTTON || *_length < 1) {
+		*_length = 0;
+		return B_NOT_ALLOWED;
+	}
+
+	// 1 if the button was pressed since the last read
+	nvec_device* device = handle->device;
+	MutexLocker locker(device->powerButtonLock);
+	uint8 pressed = device->powerButtonPressed;
+	device->powerButtonPressed = 0;
+	locker.Unlock();
+
+	if (!IS_USER_ADDRESS(buffer)
+		|| user_memcpy(buffer, &pressed, sizeof(pressed)) != B_OK) {
+		return B_BAD_ADDRESS;
+	}
+	*_length = 1;
+	return B_OK;
+}
+
+
+static status_t
+nvec_select(void* cookie, uint8 event, selectsync* sync)
+{
+	nvec_handle* handle = (nvec_handle*)cookie;
+	if (handle->kind != NVEC_POWER_BUTTON || event != B_SELECT_READ)
+		return B_BAD_VALUE;
+
+	nvec_device* device = handle->device;
+	MutexLocker locker(device->powerButtonLock);
+	status_t status = add_select_sync_pool_entry(
+		&device->powerButtonSelectPool, sync, event);
+	if (status == B_OK && device->powerButtonPressed != 0)
+		notify_select_event(sync, event);
+	return status;
+}
+
+
+static status_t
+nvec_deselect(void* cookie, uint8 event, selectsync* sync)
+{
+	nvec_handle* handle = (nvec_handle*)cookie;
+	if (handle->kind != NVEC_POWER_BUTTON || event != B_SELECT_READ)
+		return B_BAD_VALUE;
+
+	nvec_device* device = handle->device;
+	MutexLocker locker(device->powerButtonLock);
+	return remove_select_sync_pool_entry(&device->powerButtonSelectPool,
+		sync, event);
+}
+
+
+static status_t
+nvec_write_hook(void* cookie, off_t position, const void* buffer,
+	size_t* _length)
+{
+	*_length = 0;
+	return B_NOT_ALLOWED;
+}
+
+
+static status_t
+read_key(nvec_device* device, void* buffer)
+{
+	while (true) {
+		status_t status = acquire_sem_etc(device->keySem, 1,
+			B_CAN_INTERRUPT | B_RELATIVE_TIMEOUT,
+			device->repeatKey != 0 ? device->currentRepeatDelay
+				: B_INFINITE_TIMEOUT);
+
+		raw_key_info info;
+		if (status == B_TIMED_OUT) {
+			// the EC does not repeat keys itself
+			if (device->repeatKey == 0)
+				continue;
+			info.timestamp = system_time();
+			info.keycode = device->repeatKey;
+			info.is_keydown = true;
+			device->currentRepeatDelay = device->repeatRate;
+		} else if (status != B_OK) {
+			return status;
+		} else {
+			InterruptsSpinLocker locker(device->keyLock);
+			if (device->keyTail == device->keyHead)
+				continue;
+			info = device->keys[device->keyTail % NVEC_KEY_COUNT];
+			device->keyTail++;
+			locker.Unlock();
+
+			if (info.is_keydown) {
+				device->repeatKey = info.keycode;
+				device->currentRepeatDelay = device->repeatDelay;
+			} else if (info.keycode == device->repeatKey)
+				device->repeatKey = 0;
+		}
+
+		if (!IS_USER_ADDRESS(buffer))
+			return B_BAD_ADDRESS;
+		return user_memcpy(buffer, &info, sizeof(info));
+	}
+}
+
+
+static status_t
+nvec_control(void* cookie, uint32 op, void* buffer, size_t length)
+{
+	nvec_handle* handle = (nvec_handle*)cookie;
+	nvec_device* device = handle->device;
+
+	if (handle->kind == NVEC_KEYBOARD) {
+		switch (op) {
+			case KB_READ:
+				return read_key(device, buffer);
+
+			case KB_GET_KEYBOARD_ID:
+			{
+				uint16 id = 0xab83;
+				if (!IS_USER_ADDRESS(buffer))
+					return B_BAD_ADDRESS;
+				return user_memcpy(buffer, &id, sizeof(id));
+			}
+
+			case KB_SET_LEDS:
+			{
+				uint8 leds[3];
+				if (!IS_USER_ADDRESS(buffer)
+					|| user_memcpy(leds, buffer, sizeof(leds)) != B_OK) {
+					return B_BAD_ADDRESS;
+				}
+				// all three bits are needed for the caps lock LED to light
+				// up (as in Linux, a firmware bug?)
+				uint8 message[] = { NVEC_KBD, KBD_SET_LEDS,
+					(uint8)(leds[1] ? 7 : 0) };
+				return nvec_write(device, message, sizeof(message));
+			}
+
+			case KB_SET_KEY_REPEAT_RATE:
+			{
+				int32 rate;
+				if (!IS_USER_ADDRESS(buffer)
+					|| user_memcpy(&rate, buffer, sizeof(rate)) != B_OK) {
+					return B_BAD_ADDRESS;
+				}
+				if (rate <= 0 || rate > 1000000)
+					return B_BAD_VALUE;
+				device->repeatRate = 10000000 / rate;
+				return B_OK;
+			}
+
+			case KB_GET_KEY_REPEAT_RATE:
+			{
+				int32 rate = 10000000 / device->repeatRate;
+				if (!IS_USER_ADDRESS(buffer))
+					return B_BAD_ADDRESS;
+				return user_memcpy(buffer, &rate, sizeof(rate));
+			}
+
+			case KB_SET_KEY_REPEAT_DELAY:
+				if (!IS_USER_ADDRESS(buffer))
+					return B_BAD_ADDRESS;
+				return user_memcpy(&device->repeatDelay, buffer,
+					sizeof(bigtime_t));
+
+			case KB_GET_KEY_REPEAT_DELAY:
+				if (!IS_USER_ADDRESS(buffer))
+					return B_BAD_ADDRESS;
+				return user_memcpy(buffer, &device->repeatDelay,
+					sizeof(bigtime_t));
+
+			case KB_SET_CONTROL_ALT_DEL_TIMEOUT:
+			case KB_CANCEL_CONTROL_ALT_DEL:
+			case KB_DELAY_CONTROL_ALT_DEL:
+				return B_OK;
+		}
+		return B_DEV_INVALID_IOCTL;
+	}
+	return B_DEV_INVALID_IOCTL;
+}
+
+
+//	#pragma mark - driver module API
+
+
+static float
+nvec_supports_device(device_node* parent)
+{
+	const char* compatible;
+	if (gDeviceManager->get_attr_string(parent, "fdt/compatible", &compatible,
+			false) != B_OK || strcmp(compatible, "nvidia,nvec") != 0) {
+		return -1.0f;
+	}
+
+	return 0.8f;
+}
+
+
+static status_t
+nvec_register_device(device_node* parent)
+{
+	device_attr attrs[] = {
+		{ B_DEVICE_PRETTY_NAME, B_STRING_TYPE,
+			{ .string = "NVIDIA embedded controller" }},
+		{}
+	};
+
+	return gDeviceManager->register_node(parent, NVEC_DRIVER_MODULE_NAME,
+		attrs, NULL, NULL);
+}
+
+
+static uint32
+fdt_get_uint32(fdt_device_module_info* module, fdt_device* dev,
+	const char* name, uint32 index, uint32 defaultValue)
+{
+	int length;
+	const uint32* cells = (const uint32*)module->get_prop(dev, name, &length);
+	if (cells == NULL || length < (int)((index + 1) * sizeof(uint32)))
+		return defaultValue;
+	return B_BENDIAN_TO_HOST_INT32(cells[index]);
+}
+
+
+static status_t
+nvec_init_driver(device_node* node, void** _cookie)
+{
+	nvec_device* device = new(std::nothrow) nvec_device;
+	if (device == NULL)
+		return B_NO_MEMORY;
+	memset((void*)device, 0, sizeof(*device));
+	device->node = node;
+	device->lock = B_SPINLOCK_INITIALIZER;
+	device->keyLock = B_SPINLOCK_INITIALIZER;
+	mutex_init(&device->powerButtonLock, "nvec power button");
+	device->registersArea = -1;
+	device->rxSem = device->txSem = device->transferSem = device->keySem
+		= -1;
+	device->repeatDelay = 300000;
+	device->repeatRate = 35000;
+
+	status_t status;
+	{
+		device_node* parent = gDeviceManager->get_parent_node(node);
+		fdt_device_module_info* fdt;
+		fdt_device* fdtDevice;
+		status = gDeviceManager->get_driver(parent,
+			(driver_module_info**)&fdt, (void**)&fdtDevice);
+		gDeviceManager->put_node(parent);
+		if (status != B_OK)
+			goto err;
+
+		uint64 registers, length;
+		if (!fdt->get_reg(fdtDevice, 0, &registers, &length)
+			|| !fdt->get_interrupt(fdtDevice, 0, NULL, &device->irq)) {
+			status = B_BAD_DATA;
+			goto err;
+		}
+		// <phandle gpio flags>
+		device->requestGPIO = fdt_get_uint32(fdt, fdtDevice, "request-gpios",
+			1, 0xaa);
+		device->requestActiveLow = (fdt_get_uint32(fdt, fdtDevice,
+			"request-gpios", 2, 0) & 1) != 0;
+		device->slaveAddress = fdt_get_uint32(fdt, fdtDevice, "slave-addr", 0,
+			0x8a);
+
+		status = map_registers("nvec", registers, &device->registersArea,
+			&device->registers);
+		if (status != B_OK)
+			goto err;
+		TRACE_ALWAYS("controller at %#" B_PRIx64 ", IRQ %" B_PRIu64
+			", request GPIO %" B_PRIu32 ", address %#" B_PRIx32 "\n",
+			registers, device->irq, device->requestGPIO,
+			device->slaveAddress);
+	}
+
+	device->rxSem = create_sem(0, "nvec rx");
+	device->txSem = create_sem(0, "nvec tx");
+	device->transferSem = create_sem(0, "nvec transfer");
+	device->keySem = create_sem(0, "nvec keys");
+	if (device->rxSem < B_OK || device->txSem < B_OK
+		|| device->transferSem < B_OK || device->keySem < B_OK) {
+		status = B_NO_MORE_SEMS;
+		goto err;
+	}
+
+	status = setup_hardware(device);
+	if (status != B_OK)
+		goto err;
+
+	status = install_io_interrupt_handler(device->irq, nvec_interrupt, device,
+		0);
+	if (status != B_OK)
+		goto err;
+
+	device->rxThread = spawn_kernel_thread(rx_thread, "nvec rx",
+		B_URGENT_DISPLAY_PRIORITY, device);
+	device->txThread = spawn_kernel_thread(tx_thread, "nvec tx",
+		B_URGENT_DISPLAY_PRIORITY, device);
+	resume_thread(device->rxThread);
+	resume_thread(device->txThread);
+
+	start_ec(device);
+
+	device->pollThread = spawn_kernel_thread(poll_thread, "nvec poll",
+		B_LOW_PRIORITY, device);
+	resume_thread(device->pollThread);
+
+	sPowerOffDevice = device;
+	gArmPowerOffHook = &nvec_power_off;
+
+	*_cookie = device;
+	return B_OK;
+
+err:
+	TRACE_ALWAYS("init failed: %s\n", strerror(status));
+	mutex_destroy(&device->powerButtonLock);
+	delete_sem(device->rxSem);
+	delete_sem(device->txSem);
+	delete_sem(device->transferSem);
+	delete_sem(device->keySem);
+	delete_area(device->registersArea);
+	release_request_gpio(device);
+	delete device;
+	return status;
+}
+
+
+static void
+nvec_uninit_driver(void* cookie)
+{
+	nvec_device* device = (nvec_device*)cookie;
+
+	gArmPowerOffHook = NULL;
+	sPowerOffDevice = NULL;
+
+	device->stopping = true;
+	remove_io_interrupt_handler(device->irq, nvec_interrupt, device);
+	mutex_destroy(&device->powerButtonLock);
+	delete_sem(device->rxSem);
+	delete_sem(device->txSem);
+	delete_sem(device->transferSem);
+	delete_sem(device->keySem);
+	status_t result;
+	wait_for_thread(device->rxThread, &result);
+	wait_for_thread(device->txThread, &result);
+	wait_for_thread(device->pollThread, &result);
+	delete_area(device->registersArea);
+	release_request_gpio(device);
+	delete device;
+}
+
+
+static status_t
+nvec_register_child_devices(void* cookie)
+{
+	nvec_device* device = (nvec_device*)cookie;
+
+	status_t status = gDeviceManager->publish_device(device->node,
+		"input/keyboard/nvec/0", NVEC_DEVICE_MODULE_NAME);
+	if (status == B_OK) {
+		status = gDeviceManager->publish_device(device->node,
+			"power/button/power_nvec", NVEC_DEVICE_MODULE_NAME);
+	}
+	return status;
+}
+
+
+//	#pragma mark -
+
+
+module_dependency module_dependencies[] = {
+	{ B_DEVICE_MANAGER_MODULE_NAME, (module_info**)&gDeviceManager },
+	{}
+};
+
+
+static struct device_module_info sNvecDevice = {
+	{
+		NVEC_DEVICE_MODULE_NAME,
+		0,
+		NULL
+	},
+
+	nvec_init_device,
+	nvec_uninit_device,
+	NULL,	// device_removed
+
+	nvec_open,
+	nvec_close,
+	nvec_free,
+	nvec_read,
+	nvec_write_hook,
+	NULL,	// io
+	nvec_control,
+	nvec_select,
+	nvec_deselect,
+};
+
+
+static struct driver_module_info sNvecDriver = {
+	{
+		NVEC_DRIVER_MODULE_NAME,
+		0,
+		NULL
+	},
+
+	nvec_supports_device,
+	nvec_register_device,
+	nvec_init_driver,
+	nvec_uninit_driver,
+	nvec_register_child_devices,
+	NULL,	// rescan
+	NULL,	// device_removed
+};
+
+
+module_info* modules[] = {
+	(module_info*)&sNvecDriver,
+	(module_info*)&sNvecDevice,
+	NULL
+};
