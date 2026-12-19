@@ -503,6 +503,44 @@ test_edp_panel_fitter_input_routing()
 		printf("%s %s\n", sFailures == before ? "ok    " : "FAILED", #test); \
 	} while (0)
 
+static void
+test_hdmi_hpd_live_detection()
+{
+	CHECK(hsw_hpd_enable_bit(0) == 0 && hsw_hpd_enable_bit(1) == (1u << 4)
+		&& hsw_hpd_enable_bit(2) == (1u << 12)
+		&& hsw_hpd_enable_bit(3) == (1u << 20) && hsw_hpd_enable_bit(4) == 0);
+	CHECK(hsw_hpd_live_bit(0) == 0 && hsw_hpd_live_bit(1) == (1u << 21)
+		&& hsw_hpd_live_bit(2) == (1u << 22)
+		&& hsw_hpd_live_bit(3) == (1u << 23) && hsw_hpd_live_bit(4) == 0);
+
+	mock_mmio mmio;
+	hsw_mmio_ops ops;
+	init_mock_mmio(mmio, ops);
+	// Existing Port B enable bit + latched W1C status bits must be handled safely
+	reg_slot(mmio, SHOTPLUG_CTL_DDI) = (1u << 4) | 0x00010101u;
+	reg_slot(mmio, SDEISR) = (1u << 23);
+
+	CHECK(hsw_hdmi_hpd_state(NULL, 3) == HSW_HPD_UNKNOWN);
+	CHECK(hsw_hdmi_hpd_state(&ops, 0) == HSW_HPD_UNKNOWN);
+	// First call enables DDI D HPD and reports UNKNOWN so caller falls back
+	// rather than reading an unsettled SDEISR bit
+	CHECK(hsw_hdmi_hpd_state(&ops, 3) == HSW_HPD_UNKNOWN);
+	// Must enable DDI D (1<<20), preserve DDI B (1<<4), and NOT write W1C status bits
+	CHECK(reg_slot(mmio, SHOTPLUG_CTL_DDI) == ((1u << 20) | (1u << 4)));
+
+	// Steady-state poll when enable bit is already set performs 0 MMIO writes
+	mmio.writeCount = 0;
+	CHECK(hsw_hdmi_hpd_state(&ops, 3) == HSW_HPD_CONNECTED);
+	CHECK(mmio.writeCount == 0);
+
+	// DDI C first call also enables HPD and returns UNKNOWN; next call sees DISCONNECTED
+	CHECK(hsw_hdmi_hpd_state(&ops, 2) == HSW_HPD_UNKNOWN);
+	CHECK(hsw_hdmi_hpd_state(&ops, 2) == HSW_HPD_DISCONNECTED);
+
+	// Unplug clears live bit -> returns DISCONNECTED
+	reg_slot(mmio, SDEISR) = 0;
+	CHECK(hsw_hdmi_hpd_state(&ops, 3) == HSW_HPD_DISCONNECTED);
+}
 
 int
 main()
@@ -513,6 +551,7 @@ main()
 	RUN(test_power_well_enable_and_timeout);
 	RUN(test_full_hdmi_bringup_and_teardown_sequence);
 	RUN(test_edp_panel_fitter_input_routing);
+	RUN(test_hdmi_hpd_live_detection);
 	printf("%d tests, %d failures\n", sTests, sFailures);
 	return sFailures == 0 ? 0 : 1;
 }
