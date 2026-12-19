@@ -148,6 +148,8 @@ public:
 			status_t			ReadAt(off_t pos, uint8* buffer, size_t* length);
 			status_t			WriteAt(Transaction& transaction, off_t pos,
 									const uint8* buffer, size_t* length);
+			status_t			Append(Transaction& transaction,
+									const uint8* buffer, size_t* length);
 			status_t			FillGapWithZeros(off_t oldSize, off_t newSize);
 
 			status_t			SetFileSize(Transaction& transaction,
@@ -267,6 +269,8 @@ private:
 				// WriteAt(): held exclusively by a write that grows the file
 				// (across the growth, zeroing the gap and its own data),
 				// shared by all others; always taken before fLock
+				// Append(): held exclusively from reading the size to the end
+				// of the write
 			Volume*				fVolume;
 			ino_t				fID;
 			BPlusTree*			fTree;
