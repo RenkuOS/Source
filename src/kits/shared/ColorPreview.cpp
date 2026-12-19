@@ -31,13 +31,22 @@ static const rgb_color kRed = make_color(255, 0, 0, 255);
 namespace BPrivate {
 
 
+//!	The preview is a square six "M"s wide in the view's font.
+static BSize
+preview_size(BView* view)
+{
+	float size = roundf(view->StringWidth("M") * 6);
+	return BSize(size, size);
+}
+
+
 BColorPreview::BColorPreview(const char* name, const char* label, BMessage* message, uint32 flags)
 	:
 	BControl(name, label, message, flags),
 	fColor(kRed),
 	fMessageRunner(NULL)
 {
-	SetExplicitSize(BSize(roundf(StringWidth("M") * 6), roundf(StringWidth("M") * 6)));
+	SetExplicitSize(preview_size(this));
 	SetExplicitAlignment(BAlignment(B_ALIGN_HORIZONTAL_CENTER, B_ALIGN_VERTICAL_CENTER));
 }
 
@@ -121,6 +130,12 @@ BColorPreview::MessageReceived(BMessage* message)
 			_DragColor(where);
 			break;
 		}
+
+		case B_FONTS_UPDATED:
+			// the size follows the font, which may have just changed
+			SetExplicitSize(preview_size(this));
+			BControl::MessageReceived(message);
+			break;
 
 		default:
 			BControl::MessageReceived(message);

@@ -32,6 +32,7 @@ class DeskbarReplicant : public BView {
 		virtual	void	DetachedFromWindow();
 
 		virtual	void	Draw(BRect updateRect);
+		virtual	void	FrameResized(float width, float height);
 
 		virtual	void	MessageReceived(BMessage* message);
 		virtual	void	MouseDown(BPoint where);

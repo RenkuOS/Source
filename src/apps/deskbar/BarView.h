@@ -96,6 +96,7 @@ public:
 			void			SaveSettings();
 
 			void			UpdatePlacement();
+			void			UpdateTabHeight();
 			void			ChangeState(bool vertical, bool left, bool top, int32 state,
 								bool aSync = false);
 
@@ -166,6 +167,7 @@ public:
 			TBarMenuBar*		BarMenuBar() const;
 			TDragRegion*		DragRegion() const { return fDragRegion; }
 			TReplicantTray*		ReplicantTray() const { return fReplicantTray; }
+			bool			IsResizing() const;
 
 			float			TeamMenuItemHeight() const;
 			float			TabHeight() const { return fTabHeight; };
