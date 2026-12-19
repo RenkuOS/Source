@@ -113,6 +113,7 @@ int nvmm_vcpu_configure(struct nvmm_machine *, struct nvmm_vcpu *, uint64_t,
 int nvmm_vcpu_setstate(struct nvmm_machine *, struct nvmm_vcpu *, uint64_t);
 int nvmm_vcpu_getstate(struct nvmm_machine *, struct nvmm_vcpu *, uint64_t);
 int nvmm_vcpu_inject(struct nvmm_machine *, struct nvmm_vcpu *);
+int nvmm_vcpu_intwin(struct nvmm_machine *, struct nvmm_vcpu *, uint32_t);
 int nvmm_vcpu_run(struct nvmm_machine *, struct nvmm_vcpu *);
 
 int nvmm_gpa_map(struct nvmm_machine *, uintptr_t, gpaddr_t, size_t, int);
@@ -131,5 +132,11 @@ int nvmm_assist_mem(struct nvmm_machine *, struct nvmm_vcpu *);
 int nvmm_ctl(int, void *, size_t);
 
 int nvmm_vcpu_dump(struct nvmm_machine *, struct nvmm_vcpu *);
+
+int nvmm_vlapic_read(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
+    uint64_t reg, uint64_t *val);
+int nvmm_vlapic_write(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
+    uint64_t reg, uint64_t val);
+int nvmm_vlapic_msi(struct nvmm_machine *mach, uint64_t addr, uint32_t data);
 
 #endif /* _LIBNVMM_H_ */
