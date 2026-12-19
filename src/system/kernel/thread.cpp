@@ -2056,7 +2056,7 @@ dump_thread_list(int argc, char **argv)
 		argv++;
 		argc--;
 		if (argc == 0) {
-			kprintf("calling: Not enough arguments.\n");
+			print_debugger_command_usage(argv[-1]);
 			return -1;
 		}
 
