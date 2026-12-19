@@ -52,7 +52,8 @@ Header::Header(int fd, uint64 lastBlock, uint32 blockSize)
 	fBlockSize(blockSize),
 	fStatus(B_NO_INIT),
 	fEntries(NULL),
-	fDirty(false)
+	fDirty(false),
+	fBackupOnly(false)
 {
 	// TODO: check the correctness of the protective MBR and warn if invalid
 
@@ -84,12 +85,18 @@ Header::Header(int fd, uint64 lastBlock, uint32 blockSize)
 		return;
 
 	if (fStatus != B_OK) {
-		// Recreate primary header from the backup
+		// Use the backup table, and keep it the only one: on some machines
+		// the start of the disk belongs to something else (on NVIDIA Tegra
+		// systems, what the chip boots from), and a GPT is only kept at the
+		// end of the disk. So the primary header is never written back.
 		fHeader = fBackupHeader;
 		fHeader.SetAbsoluteBlock(EFI_HEADER_LOCATION);
 		fHeader.SetEntriesBlock(EFI_PARTITION_ENTRIES_BLOCK);
 		fHeader.SetAlternateBlock(lastBlock);
 		fDirty = true;
+		fBackupOnly = true;
+		dprintf("gpt: only the backup table at block %" B_PRIu64 " is valid, "
+			"the start of the disk will not be written\n", lastBlock);
 	} else if (status != B_OK) {
 		// Recreate backup header from primary
 		_SetBackupHeaderFromPrimary(lastBlock);
@@ -138,7 +145,8 @@ Header::Header(uint64 lastBlock, uint32 blockSize)
 	fBlockSize(blockSize),
 	fStatus(B_NO_INIT),
 	fEntries(NULL),
-	fDirty(true)
+	fDirty(true),
+	fBackupOnly(false)
 {
 	TRACE(("EFI::Header: Initialize GPT, block size %" B_PRIu32 "\n",
 		blockSize));
@@ -210,11 +218,13 @@ Header::WriteEntry(int fd, uint32 entryIndex)
 {
 	off_t entryOffset = entryIndex * fHeader.EntrySize();
 
-	status_t status = _Write(fd,
-		fHeader.EntriesBlock() * fBlockSize + entryOffset,
-		fEntries + entryOffset, fHeader.EntrySize());
-	if (status != B_OK)
-		return status;
+	status_t status = B_OK;
+	if (!fBackupOnly) {
+		status = _Write(fd, fHeader.EntriesBlock() * fBlockSize + entryOffset,
+			fEntries + entryOffset, fHeader.EntrySize());
+		if (status != B_OK)
+			return status;
+	}
 
 	// Update header, too -- the entries CRC changed
 	status = _WriteHeader(fd);
@@ -233,6 +243,9 @@ Header::WriteEntry(int fd, uint32 entryIndex)
 status_t
 Header::Write(int fd)
 {
+	if (fBackupOnly)
+		return B_NOT_ALLOWED;
+
 	// Try to write the protective MBR
 	PartitionMap partitionMap;
 	PrimaryPartition *partition = NULL;
@@ -277,10 +290,12 @@ Header::_WriteHeader(int fd)
 {
 	_UpdateCRC();
 
-	status_t status = _Write(fd, fHeader.AbsoluteBlock() * fBlockSize,
-		&fHeader, sizeof(gpt_table_header));
-	if (status != B_OK)
-		return status;
+	if (!fBackupOnly) {
+		status_t status = _Write(fd, fHeader.AbsoluteBlock() * fBlockSize,
+			&fHeader, sizeof(gpt_table_header));
+		if (status != B_OK)
+			return status;
+	}
 
 	return _Write(fd, fBackupHeader.AbsoluteBlock() * fBlockSize,
 		&fBackupHeader, sizeof(gpt_table_header));
