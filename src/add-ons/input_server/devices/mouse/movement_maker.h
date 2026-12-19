@@ -37,6 +37,9 @@ protected:
 			int16				fAreaWidth;
 			int16				fAreaHeight;
 
+			float				fLastScrollRawX;
+			float				fLastScrollRawY;
+
 private:
 			void				_GetRawMovement(uint32 posX, uint32 posY);
 			void				_GetScaledMovement(uint32 posX, uint32 posY);
@@ -81,6 +84,9 @@ public:
 			status_t			EventToMovement(const touchpad_movement *event,
 									mouse_movement *movement, bigtime_t &repeatTimeout);
 
+			bool				ConsumeWorkspaceSwipe(int32& deltaX,
+									int32& deltaY);
+
 			bigtime_t			click_speed;
 private:
 			void				_UpdateButtons(mouse_movement *movement);
@@ -95,6 +101,11 @@ private:
 	inline	bool				_CheckScrollingToMovement(const touchpad_movement *event,
 									mouse_movement *movement);
 	inline	void				_CheckTapStarted(const touchpad_movement *event);
+	inline	void				_StopInertia();
+	inline	void				_StepInertia(mouse_movement *movement);
+	inline	bool				_HandleMultiFingerGestures(
+									const touchpad_movement *event,
+									mouse_movement *movement);
 
 
 			bool				fMovementStarted;
@@ -127,11 +138,34 @@ private:
 			int32				fClickStabilizeAccumX;
 			int32				fClickStabilizeAccumY;
 
-			// Two-finger scroll breakout deadzone for stationary 2-finger taps
+			// Soft axis-lock and inertial (momentum) two-finger scrolling
+			bool				fWasTwoFingerScrolling;
 			bool				fTwoFingerScrollBrokenOut;
 			uint32				fScrollStartX;
 			uint32				fScrollStartY;
 			bool				fWasMultiFinger;
+			bool				fInertiaActive;
+			float				fScrollLockX;
+			float				fScrollLockY;
+			float				fScrollVelX;
+			float				fScrollVelY;
+			float				fInertiaAccumX;
+			float				fInertiaAccumY;
+			bigtime_t			fLastScrollTime;
+			bigtime_t			fLastInertiaTime;
+
+			// Three-finger drag and four-finger workspace swipe gestures
+			bool				fThreeFingerActive;
+			bool				fThreeFingerDragging;
+			float				fThreeFingerAccumX;
+			float				fThreeFingerAccumY;
+
+			bool				fFourFingerActive;
+			bool				fFourFingerTriggered;
+			int32				fFourFingerStartX;
+			int32				fFourFingerStartY;
+			int32				fPendingSwipeX;
+			int32				fPendingSwipeY;
 };
 
 
