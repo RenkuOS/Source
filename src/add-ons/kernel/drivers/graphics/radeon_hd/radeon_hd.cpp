@@ -929,14 +929,20 @@ radeon_hd_init(radeon_info &info)
 		// else legacy_read_disabled_bios
 	}
 
-	if (biosStatus != B_OK) {
+	if (biosStatus != B_OK && gDeviceNames[1] != NULL) {
+		// The shadow rom belongs to the card the firmware booted from,
+		// which need not be this one. mapAtomBIOS() can't tell the
+		// AtomBIOS of another card apart (cards of the same model have
+		// the same PCI IDs), so only use it when there is one card.
+		ERROR("%s: card (%" B_PRId32 "): Can't find an AtomBIOS rom, and "
+			"the shadow rom may be another card's\n", __func__, info.id);
+	} else if (biosStatus != B_OK) {
 		// *** very last resort, shadow bios VGA rom
 		ERROR("%s: Can't find an AtomBIOS rom! Trying shadow rom...\n",
 			__func__);
 
 		// This works as long as the primary card is what this driver
-		// is loaded for. Multiple cards may pose the risk of loading
-		// the wrong AtomBIOS for the wrong card.
+		// is loaded for, which is why it is only tried with one card.
 
 		uint32 romBase = 0xC0000;
 		uint32 romSize = 128 * 1024;
