@@ -14,6 +14,7 @@ SimpleTest thread_affinity_other : thread_affinity_other.cpp ;
 
 if $(TARGET_ARCH) = arm64 {
 	SimpleTest arm64_debugger_test : arm64_debugger_test.cpp ;
+	SimpleTest arm64_syscall_fp_test : arm64_syscall_fp_test.cpp ;
 }
 
 SimpleTest pipe_fd_table_full_test : pipe_fd_table_full_test.cpp ;
