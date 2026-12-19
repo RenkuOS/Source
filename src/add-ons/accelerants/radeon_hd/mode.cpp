@@ -393,6 +393,17 @@ radeon_propose_display_mode(display_mode* target, const display_mode* low,
 	if (handle_multimon_tunnel(target, low, high, tunnelResult))
 		return tunnelResult;
 
+	// The Screen preferences ask for a twice as high frame buffer to put
+	// the displays one above the other, which isn't supported. Only refuse
+	// it here: a set mode that high is a double buffered one.
+	if (target->virtual_height == 2 * target->timing.v_display
+		&& target->virtual_width == target->timing.h_display
+		&& combine_capable()) {
+		TRACE("%s: combining displays vertically isn't supported\n",
+			__func__);
+		return B_BAD_VALUE;
+	}
+
 	if (!is_mode_supported(target))
 		return B_BAD_VALUE;
 
@@ -540,16 +551,20 @@ is_mode_supported_on_display(uint32 crtid, display_mode* mode)
 	}
 
 	// With the render node, GPU clients own the memory above the display's
-	// part of the frame buffer, and the screen starts at offset 0.
-	if (info.display_memory_size != 0) {
+	// part of the frame buffer, and the screen starts at offset 0. Without
+	// it, the display has all of the mapped frame buffer (in kB). A combined
+	// mode's frame buffer is twice as wide, so it may not fit either way.
+	uint64 displayMemory = info.display_memory_size != 0
+		? info.display_memory_size : (uint64)info.frame_buffer_size * 1024;
+	if (displayMemory != 0) {
 		uint32 bytesPerPixel = (get_mode_bpp(mode) + 7) / 8;
 		uint64 size = (uint64)display_crtc_pitch(mode->virtual_width,
 			bytesPerPixel) * bytesPerPixel * mode->virtual_height;
-		if (size > info.display_memory_size) {
+		if (size > displayMemory) {
 			TRACE("%s: rejecting %" B_PRIu32 "x%" B_PRIu32 ", its frame "
 				"buffer (%" B_PRIu64 " bytes) is over the display's %"
-				B_PRIu32 " bytes\n", __func__, (uint32)mode->virtual_width,
-				(uint32)mode->virtual_height, size, info.display_memory_size);
+				B_PRIu64 " bytes\n", __func__, (uint32)mode->virtual_width,
+				(uint32)mode->virtual_height, size, displayMemory);
 			return false;
 		}
 	}
@@ -659,9 +674,8 @@ is_mode_supported(display_mode* mode)
 	if (is_mode_sane(mode) != B_OK)
 		return false;
 
-	// A twice as wide (or high) frame buffer is the Screen preferences'
-	// combine mode. Side by side needs two displays; one above the other
-	// isn't supported.
+	// A twice as wide frame buffer is the Screen preferences' combine
+	// mode, which needs two displays.
 	if (mode->virtual_width == 2 * mode->timing.h_display
 		&& !combine_capable()) {
 		TRACE("%s: combining displays needs two of them\n", __func__);
@@ -675,14 +689,6 @@ is_mode_supported(display_mode* mode)
 			__func__, mode->timing.h_display);
 		return false;
 	}
-	if (mode->virtual_height == 2 * mode->timing.v_display
-		&& mode->virtual_width == mode->timing.h_display
-		&& combine_capable()) {
-		TRACE("%s: combining displays vertically isn't supported\n",
-			__func__);
-		return false;
-	}
-
 	// Combined, each display shows one half, so both have to be able to.
 	if (is_combine_mode(mode)) {
 		for (uint32 crtid = 0; crtid < MAX_DISPLAY; crtid++) {
