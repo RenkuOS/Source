@@ -169,6 +169,20 @@ ColorsView::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case B_FONTS_UPDATED:
+		{
+			// The picker follows the scale, so does the height taken from it.
+			float ratio;
+			BView* pickerParent = fColorPreview->Parent();
+			if (message->FindFloat("be:ui scale ratio", &ratio) == B_OK) {
+				float height = pickerParent->ExplicitMaxSize().height;
+				pickerParent->SetExplicitMaxSize(
+					BSize(B_SIZE_UNSET, roundf(height * ratio)));
+			}
+			BView::MessageReceived(message);
+			break;
+		}
+
 		default:
 			BView::MessageReceived(message);
 			break;

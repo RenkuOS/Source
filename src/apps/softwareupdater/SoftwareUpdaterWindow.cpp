@@ -11,6 +11,8 @@
 
 #include "SoftwareUpdaterWindow.h"
 
+#include <math.h>
+
 #include <Alert.h>
 #include <AppDefs.h>
 #include <Application.h>
@@ -661,6 +663,15 @@ SoftwareUpdaterWindow::_SetState(uint32 state)
 			status_t result = fInitialSettings.FindRect(kKeyWindowFrame,
 				&windowFrame);
 			if (result == B_OK) {
+				if (fInitialSettings.GetBool(kKeyWindowSizeAt100Percent)) {
+					// the size is saved at 100%, older settings have it
+					// in pixels
+					const float scaling = ui_scale();
+					windowFrame.right = roundf(windowFrame.left
+						+ (windowFrame.Width() + 1) * scaling - 1);
+					windowFrame.bottom = roundf(windowFrame.top
+						+ (windowFrame.Height() + 1) * scaling - 1);
+				}
 				if (screenFrame.Contains(windowFrame)) {
 					ResizeTo(windowFrame.Width(), windowFrame.Height());
 					windowResized = true;
@@ -742,7 +753,13 @@ SoftwareUpdaterWindow::_WriteSettings()
 	if (status == B_OK) {
 		BMessage settings;
 		settings.AddBool(kKeyShowDetails, fShowMoreDetails);
-		settings.AddRect(kKeyWindowFrame, Frame());
+		// the size at 100%, the position on screen
+		BRect frame = Frame();
+		const float scaling = ui_scale();
+		frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+		frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+		settings.AddRect(kKeyWindowFrame, frame);
+		settings.AddBool(kKeyWindowSizeAt100Percent, true);
 		settings.AddBool(kKeyAutoCleanUpAdminDirectory, fAutoCleanUpAdminDirectory);
 		status = settings.Flatten(&file);
 	}

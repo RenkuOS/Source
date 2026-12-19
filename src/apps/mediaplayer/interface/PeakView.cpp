@@ -9,6 +9,7 @@
 
 #include "PeakView.h"
 
+#include <math.h>
 #include <new>
 #include <stdio.h>
 #include <string.h>
@@ -229,12 +230,14 @@ PeakView::Pulse()
 BSize
 PeakView::MinSize()
 {
-	float minWidth = 20 + 4;
-	float minHeight = 2 * 8 - 1 + 4;
+	// the 100% size scaled, so that it covers twice the pixels at 200%
+	const float scale = ui_scale();
+	float minWidth = roundf((20 + 4 + 1) * scale) - 1;
+	float minHeight = roundf((2 * 8 - 1 + 4 + 1) * scale) - 1;
 	if (fDisplayLabels) {
 		font_height fh;
 		GetFontHeight(&fh);
-		minWidth = max_c(60.0, minWidth);
+		minWidth = max_c(roundf(61 * scale) - 1, minWidth);
 		minHeight += ceilf(fh.ascent + fh.descent);
 	}
 	return BSize(minWidth, minHeight);
