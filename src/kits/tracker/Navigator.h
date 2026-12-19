@@ -41,10 +41,13 @@ All rights reserved.
 #include "Model.h"
 
 
+class BSpaceLayoutItem;
 class BTextControl;
 class BEntry;
 
 namespace BPrivate {
+
+class ViewModeControl;
 
 enum NavigationAction
 {
@@ -69,6 +72,9 @@ public:
 	~BNavigator();
 
 	void UpdateLocation(const Model* newmodel, int32 action);
+	void ResetLocation(const Model* model);
+	void UpdateViewMode(uint32 viewMode);
+	void SetModernPresentation(bool modern);
 
 	BContainerWindow* Window() const;
 
@@ -89,9 +95,12 @@ protected:
 private:
 	BPath fPath;
 	BTextControl* fLocation;
+	BSpaceLayoutItem* fModernGlue;
 
 	BObjectList<BPath, true> fBackHistory;
 	BObjectList<BPath, true> fForwHistory;
+	ViewModeControl* fViewModeControl;
+	bool fModernPresentation;
 
 	typedef BView _inherited;
 };
