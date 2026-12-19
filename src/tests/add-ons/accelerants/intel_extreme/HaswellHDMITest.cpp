@@ -520,21 +520,156 @@ test_hdmi_hpd_live_detection()
 	reg_slot(mmio, SHOTPLUG_CTL_DDI) = (1u << 4) | 0x00010101u;
 	reg_slot(mmio, SDEISR) = (1u << 23);
 
-	CHECK(hsw_hdmi_hpd_connected(NULL, 3) == false);
-	CHECK(hsw_hdmi_hpd_connected(&ops, 0) == false);
-	CHECK(hsw_hdmi_hpd_connected(&ops, 3) == true);
+	CHECK(hsw_hdmi_hpd_state(NULL, 3) == HSW_HPD_UNKNOWN);
+	CHECK(hsw_hdmi_hpd_state(&ops, 0) == HSW_HPD_UNKNOWN);
+	// First call enables DDI D HPD and reports UNKNOWN so caller falls back
+	// rather than reading an unsettled SDEISR bit
+	CHECK(hsw_hdmi_hpd_state(&ops, 3) == HSW_HPD_UNKNOWN);
 	// Must enable DDI D (1<<20), preserve DDI B (1<<4), and NOT write W1C status bits
 	CHECK(reg_slot(mmio, SHOTPLUG_CTL_DDI) == ((1u << 20) | (1u << 4)));
-	CHECK(hsw_hdmi_hpd_connected(&ops, 2) == false);
 
 	// Steady-state poll when enable bit is already set performs 0 MMIO writes
 	mmio.writeCount = 0;
-	CHECK(hsw_hdmi_hpd_connected(&ops, 3) == true);
+	CHECK(hsw_hdmi_hpd_state(&ops, 3) == HSW_HPD_CONNECTED);
 	CHECK(mmio.writeCount == 0);
 
-	// Unplug clears live bit -> returns false
+	// DDI C first call also enables HPD and returns UNKNOWN; next call sees DISCONNECTED
+	CHECK(hsw_hdmi_hpd_state(&ops, 2) == HSW_HPD_UNKNOWN);
+	CHECK(hsw_hdmi_hpd_state(&ops, 2) == HSW_HPD_DISCONNECTED);
+
+	// Unplug clears live bit -> returns DISCONNECTED
 	reg_slot(mmio, SDEISR) = 0;
-	CHECK(hsw_hdmi_hpd_connected(&ops, 3) == false);
+	CHECK(hsw_hdmi_hpd_state(&ops, 3) == HSW_HPD_DISCONNECTED);
+}
+
+
+struct mock_hotplug_probe {
+	bool	edidOk;
+	bool	canLight;
+	bool	biosLit;
+	int		edidProbeCount;
+	int		failEdidCount;
+};
+
+
+static bool
+mock_probe_edid_and_can_light(void* ctx, bool* _edidOk)
+{
+	mock_hotplug_probe* probe = (mock_hotplug_probe*)ctx;
+	probe->edidProbeCount++;
+	bool ok = probe->edidOk;
+	if (probe->failEdidCount > 0) {
+		probe->failEdidCount--;
+		ok = false;
+	}
+	if (_edidOk != NULL)
+		*_edidOk = ok;
+	return ok && probe->canLight;
+}
+
+
+static bool
+mock_has_enabled_transcoder(void* ctx)
+{
+	return ((mock_hotplug_probe*)ctx)->biosLit;
+}
+
+
+static void
+init_mock_hotplug(hsw_hotplug_state& st, mock_hotplug_probe& probe,
+	hsw_hotplug_probe_ops& ops)
+{
+	memset(&st, 0, sizeof(st));
+	st.lastHpd = -1;
+	memset(&probe, 0, sizeof(probe));
+	probe.edidOk = true;
+	probe.canLight = true;
+	ops.read_edid_and_can_light = mock_probe_edid_and_can_light;
+	ops.has_enabled_transcoder = mock_has_enabled_transcoder;
+	ops.ctx = &probe;
+}
+
+
+static void
+test_hdmi_hotplug_state_machine()
+{
+	hsw_hotplug_state st;
+	mock_hotplug_probe probe;
+	hsw_hotplug_probe_ops ops;
+	hsw_hotplug_result res;
+
+	// 1. Readable EDID + broken HPD (always low) next to an internal panel:
+	// first probe is UNKNOWN (connects via EDID with sawHpdHigh=false);
+	// subsequent HPD DISCONNECTED polls must NOT drop or tear it down.
+	init_mock_hotplug(st, probe, ops);
+	hsw_hotplug_step(&st, HSW_HPD_UNKNOWN, true, false, false, &ops, &res);
+	CHECK(st.valid && st.connected && !st.sawHpdHigh && res.changed
+		&& !res.clearCachedEdid && !res.teardownHardware);
+	hsw_hotplug_step(&st, HSW_HPD_DISCONNECTED, true, true, true, &ops, &res);
+	CHECK(st.connected && !res.changed && !res.teardownHardware);
+
+	// 2. Last connected display protection: sole HDMI monitor turned off /
+	// standby drops HPD after previously asserting HPD high; neither query nor
+	// mode-set may disconnect or tear down the last display.
+	init_mock_hotplug(st, probe, ops);
+	hsw_hotplug_step(&st, HSW_HPD_UNKNOWN, false, false, false, &ops, &res);
+	CHECK(st.connected);
+	hsw_hotplug_step(&st, HSW_HPD_CONNECTED, false, false, true, &ops, &res);
+	CHECK(st.connected && st.sawHpdHigh && !res.changed);
+	hsw_hotplug_step(&st, HSW_HPD_DISCONNECTED, false, false, true, &ops, &res);
+	CHECK(st.connected && !res.changed && !res.teardownHardware);
+	hsw_hotplug_step(&st, HSW_HPD_DISCONNECTED, false, true, true, &ops, &res);
+	CHECK(st.connected && !res.changed && !res.teardownHardware);
+
+	// 3. Unplug next to another connected display: PROPOSE_DISPLAY_MODE
+	// (allowTeardown=false) marks disconnected without touching hardware;
+	// SET_DISPLAY_MODE (allowTeardown=true) triggers hardware teardown once.
+	hsw_hotplug_step(&st, HSW_HPD_DISCONNECTED, true, false, true, &ops, &res);
+	CHECK(!st.connected && st.needsTeardown && res.changed && res.clearCachedEdid
+		&& !res.teardownHardware);
+	hsw_hotplug_step(&st, HSW_HPD_DISCONNECTED, true, true, true, &ops, &res);
+	CHECK(!st.connected && !st.needsTeardown && !res.changed
+		&& res.teardownHardware);
+	// Second allowTeardown call does not double-teardown.
+	hsw_hotplug_step(&st, HSW_HPD_DISCONNECTED, true, true, false, &ops, &res);
+	CHECK(!res.teardownHardware);
+
+	// 4. Standby/replug between query and mode-set: HPD returns CONNECTED
+	// before SET_DISPLAY_MODE clears needsTeardown without tearing down pipe.
+	init_mock_hotplug(st, probe, ops);
+	hsw_hotplug_step(&st, HSW_HPD_CONNECTED, true, false, true, &ops, &res);
+	hsw_hotplug_step(&st, HSW_HPD_DISCONNECTED, true, false, true, &ops, &res);
+	CHECK(!st.connected && st.needsTeardown);
+	hsw_hotplug_step(&st, HSW_HPD_CONNECTED, true, false, true, &ops, &res);
+	CHECK(st.connected && !st.needsTeardown && res.changed
+		&& !res.clearCachedEdid && !res.teardownHardware);
+
+	// 5. EDID retry on hot-plug (up to HSW_HOTPLUG_EDID_RETRIES attempts),
+	// then stops polling until cable is unplugged.
+	init_mock_hotplug(st, probe, ops);
+	probe.failEdidCount = 2;
+	hsw_hotplug_step(&st, HSW_HPD_CONNECTED, true, false, false, &ops, &res);
+	CHECK(!st.connected && probe.edidProbeCount == 1);
+	hsw_hotplug_step(&st, HSW_HPD_CONNECTED, true, false, false, &ops, &res);
+	CHECK(!st.connected && probe.edidProbeCount == 2);
+	hsw_hotplug_step(&st, HSW_HPD_CONNECTED, true, false, false, &ops, &res);
+	CHECK(st.connected && res.changed && probe.edidProbeCount == 3);
+
+	init_mock_hotplug(st, probe, ops);
+	probe.edidOk = false;
+	for (int i = 0; i < 6; i++)
+		hsw_hotplug_step(&st, HSW_HPD_CONNECTED, true, false, false, &ops, &res);
+	CHECK(!st.connected && probe.edidProbeCount == (int)HSW_HOTPLUG_EDID_RETRIES);
+
+	// 6. Boot with HPD initially DISCONNECTED and BIOS-enabled transcoder:
+	// connects via BIOS fallback and stays alive on later HPD_DISCONNECTED.
+	init_mock_hotplug(st, probe, ops);
+	probe.edidOk = false;
+	probe.biosLit = true;
+	hsw_hotplug_step(&st, HSW_HPD_DISCONNECTED, true, false, false, &ops, &res);
+	CHECK(st.valid && st.connected && !st.sawHpdHigh && res.changed);
+	hsw_hotplug_step(&st, HSW_HPD_DISCONNECTED, true, true, true, &ops, &res);
+	CHECK(st.connected && !res.teardownHardware);
 }
 
 int
@@ -547,6 +682,7 @@ main()
 	RUN(test_full_hdmi_bringup_and_teardown_sequence);
 	RUN(test_edp_panel_fitter_input_routing);
 	RUN(test_hdmi_hpd_live_detection);
+	RUN(test_hdmi_hotplug_state_machine);
 	printf("%d tests, %d failures\n", sTests, sFailures);
 	return sFailures == 0 ? 0 : 1;
 }

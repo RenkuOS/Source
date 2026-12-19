@@ -225,23 +225,138 @@ hsw_hpd_live_bit(uint32 ddi)
 }
 
 
-bool
-hsw_hdmi_hpd_connected(const hsw_mmio_ops* ops, uint32 ddi)
+hsw_hpd_state
+hsw_hdmi_hpd_state(const hsw_mmio_ops* ops, uint32 ddi)
 {
 	if (ops == NULL || ops->read32 == NULL || ops->write32 == NULL)
-		return false;
+		return HSW_HPD_UNKNOWN;
 
 	uint32 enableBit = hsw_hpd_enable_bit(ddi);
 	uint32 liveBit = hsw_hpd_live_bit(ddi);
 	if (enableBit == 0 || liveBit == 0)
-		return false;
+		return HSW_HPD_UNKNOWN;
 
 	uint32 ctl = ops->read32(ops->ctx, SHOTPLUG_CTL_DDI);
 	if ((ctl & enableBit) == 0) {
 		hsw_write_posted(ops, SHOTPLUG_CTL_DDI,
 			(ctl & ~HSW_SHOTPLUG_STATUS_MASK) | enableBit);
+		// Live state in SDEISR may not have settled immediately after
+		// enabling HPD detection; let the caller fall back on this probe.
+		return HSW_HPD_UNKNOWN;
 	}
-	return (ops->read32(ops->ctx, SDEISR) & liveBit) != 0;
+	return (ops->read32(ops->ctx, SDEISR) & liveBit) != 0
+		? HSW_HPD_CONNECTED : HSW_HPD_DISCONNECTED;
+}
+
+
+static bool
+hsw_hotplug_probe(const hsw_hotplug_probe_ops* probeOps, bool* _edidOk,
+	bool* _biosLit)
+{
+	bool edidOk = false;
+	bool canLight = false;
+	if (probeOps != NULL && probeOps->read_edid_and_can_light != NULL)
+		canLight = probeOps->read_edid_and_can_light(probeOps->ctx, &edidOk);
+
+	bool biosLit = !edidOk && probeOps != NULL
+		&& probeOps->has_enabled_transcoder != NULL
+		&& probeOps->has_enabled_transcoder(probeOps->ctx);
+	if (_edidOk != NULL)
+		*_edidOk = edidOk;
+	if (_biosLit != NULL)
+		*_biosLit = biosLit;
+	return (edidOk && canLight) || biosLit;
+}
+
+
+void
+hsw_hotplug_step(hsw_hotplug_state* state, hsw_hpd_state hpdState,
+	bool otherConnectedDisplays, bool allowTeardown, bool hasPipe,
+	const hsw_hotplug_probe_ops* probeOps, hsw_hotplug_result* result)
+{
+	if (result == NULL)
+		return;
+	result->changed = false;
+	result->clearCachedEdid = false;
+	result->teardownHardware = false;
+	if (state == NULL)
+		return;
+
+	if (hpdState == HSW_HPD_DISCONNECTED) {
+		if (!state->valid) {
+			bool biosLit = probeOps != NULL
+				&& probeOps->has_enabled_transcoder != NULL
+				&& probeOps->has_enabled_transcoder(probeOps->ctx);
+			state->connected = biosLit;
+			state->sawHpdHigh = false;
+			state->needsTeardown = false;
+			state->lastHpd = (int8)hpdState;
+			state->edidRetries = 0;
+			state->valid = true;
+			result->changed = biosLit;
+			return;
+		}
+
+		state->lastHpd = (int8)hpdState;
+		state->edidRetries = 0;
+
+		if (state->connected) {
+			// Keep the last connected display alive across standby/off HPD drops,
+			// and keep monitors whose HPD was never seen high (EDID/BIOS fallback).
+			if (!state->sawHpdHigh || !otherConnectedDisplays) {
+				state->needsTeardown = false;
+				return;
+			}
+
+			state->connected = false;
+			state->sawHpdHigh = false;
+			state->needsTeardown = hasPipe;
+			result->clearCachedEdid = true;
+			result->changed = true;
+		}
+
+		if (allowTeardown && state->needsTeardown) {
+			state->needsTeardown = false;
+			result->teardownHardware = hasPipe;
+		}
+		return;
+	}
+
+	if (hpdState == HSW_HPD_CONNECTED) {
+		state->sawHpdHigh = true;
+		if (state->valid && state->connected) {
+			state->lastHpd = (int8)hpdState;
+			state->needsTeardown = false;
+			state->edidRetries = 0;
+			return;
+		}
+
+		if (state->valid && state->lastHpd == (int8)hpdState
+			&& state->edidRetries >= HSW_HOTPLUG_EDID_RETRIES) {
+			return;
+		}
+	} else {
+		if (state->valid && state->lastHpd == (int8)hpdState)
+			return;
+		state->edidRetries = 0;
+	}
+
+	const bool wasConnected = state->connected;
+	const bool nowConnected = hsw_hotplug_probe(probeOps, NULL, NULL);
+
+	state->connected = nowConnected;
+	if (nowConnected)
+		state->needsTeardown = false;
+	state->lastHpd = (int8)hpdState;
+	state->valid = true;
+	if (hpdState == HSW_HPD_CONNECTED && !nowConnected) {
+		if (state->edidRetries < HSW_HOTPLUG_EDID_RETRIES)
+			state->edidRetries++;
+	} else {
+		state->edidRetries = 0;
+	}
+
+	result->changed = (wasConnected != nowConnected);
 }
 
 status_t

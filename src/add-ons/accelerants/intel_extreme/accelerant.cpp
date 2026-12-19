@@ -226,6 +226,8 @@ has_connected_port(port_index portIndex, uint32 type)
 {
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
 		Port* port = gInfo->ports[i];
+		if (!is_port_connected(port))
+			continue;
 		if (type != INTEL_PORT_TYPE_ANY && port->Type() != type)
 			continue;
 		if (portIndex != INTEL_PORT_ANY && port->PortIndex() != portIndex)
@@ -316,8 +318,10 @@ probe_ports()
 			if (ddiPort == NULL)
 				return B_NO_MEMORY;
 
-			if (ddiPort->IsConnected() || ddiPort->KeepWhenDisconnected()) {
-				foundDDI = true;
+			const bool connected = ddiPort->IsConnected();
+			if (connected || ddiPort->KeepWhenDisconnected()) {
+				if (connected)
+					foundDDI = true;
 				gInfo->ports[gInfo->port_count++] = ddiPort;
 			} else
 				delete ddiPort;
@@ -410,8 +414,14 @@ probe_ports()
 			delete analogPort;
 	}
 
-	if (gInfo->port_count == 0)
+	if (!has_connected_port(INTEL_PORT_ANY, INTEL_PORT_TYPE_ANY)) {
+		for (uint32 i = 0; i < gInfo->port_count; i++) {
+			delete gInfo->ports[i];
+			gInfo->ports[i] = NULL;
+		}
+		gInfo->port_count = 0;
 		return B_ERROR;
+	}
 
 	// Activate reference clocks if needed
 	if (gInfo->shared_info->pch_info == INTEL_PCH_IBX
@@ -445,10 +455,12 @@ assign_pipes()
 	bool assigned[gInfo->pipe_count];
 	memset(assigned, 0, gInfo->pipe_count);
 
-	// Preserve pipes already assigned to ports (idempotent for hot-plug).
+	// Preserve pipes already assigned to ports (including ports pending teardown).
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] == NULL || gInfo->ports[i]->GetPipe() == NULL)
+		if (gInfo->ports[i] == NULL
+			|| gInfo->ports[i]->GetPipe() == NULL) {
 			continue;
+		}
 		uint32 idx = gInfo->ports[i]->GetPipe()->Index() - INTEL_PIPE_A;
 		if (idx < gInfo->pipe_count)
 			assigned[idx] = true;
@@ -458,7 +470,7 @@ assign_pipes()
 	// to limitations in the current driver on current hardware). Assign those
 	// first
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] == NULL || !gInfo->ports[i]->IsConnected()
+		if (!is_port_connected(gInfo->ports[i])
 			|| gInfo->ports[i]->GetPipe() != NULL) {
 			continue;
 		}
@@ -478,7 +490,7 @@ assign_pipes()
 
 	// In a second pass, assign the remaining ports to the remaining pipes
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] != NULL && gInfo->ports[i]->IsConnected()
+		if (is_port_connected(gInfo->ports[i])
 			&& gInfo->ports[i]->GetPipe() == NULL) {
 			while (current < gInfo->pipe_count && assigned[current])
 				current++;

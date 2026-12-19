@@ -186,8 +186,10 @@ port_on_pipe(pipe_index pipe)
 {
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
 		Port* port = gInfo->ports[i];
-		if (port != NULL && port->GetPipe() != NULL && port->GetPipe()->Index() == pipe)
+		if (is_port_connected(port) && port->GetPipe() != NULL
+			&& port->GetPipe()->Index() == pipe) {
 			return port;
+		}
 	}
 	return NULL;
 }
@@ -309,7 +311,7 @@ is_only_display(Port* panelPort)
 {
 	uint32 count = 0;
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] == NULL)
+		if (!is_port_connected(gInfo->ports[i]))
 			continue;
 		if (panelPort != NULL ? gInfo->ports[i] != panelPort : ++count > 1)
 			return false;
@@ -318,18 +320,28 @@ is_only_display(Port* panelPort)
 }
 
 
-//! Refresh live hot-plug state on hot-pluggable ports and assign pipes if newly connected
+//! Refresh live hot-plug state under accelerant_lock and assign pipes if needed
 static void
-refresh_hotplug_ports()
+refresh_hotplug_ports_locked(bool allowTeardown)
 {
-	Autolock locker(gInfo->shared_info->accelerant_lock);
 	bool changed = false;
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] != NULL && gInfo->ports[i]->RefreshConnection())
+		if (gInfo->ports[i] != NULL
+			&& gInfo->ports[i]->RefreshConnection(allowTeardown)) {
 			changed = true;
+		}
 	}
-	if (changed)
+	if (changed || allowTeardown)
 		assign_pipes();
+}
+
+
+//! Refresh live hot-plug state; hardware teardown runs only in intel_set_display_mode()
+static void
+refresh_hotplug_ports(bool allowTeardown)
+{
+	Autolock locker(gInfo->shared_info->accelerant_lock);
+	refresh_hotplug_ports_locked(allowTeardown);
 }
 
 
@@ -345,13 +357,27 @@ has_hotpluggable_port()
 }
 
 
+//! Whether any connected port drives an internal panel (LVDS/eDP)
+static bool
+has_internal_panel()
+{
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (is_port_connected(gInfo->ports[i])
+			&& gInfo->ports[i]->IsInternalPanel()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+
 //! Lowest pixel clock limit (kHz) of the connected ports' sink paths, 0 if none
 static uint32
 max_port_pixel_clock()
 {
 	uint32 limit = 0;
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] == NULL || !gInfo->ports[i]->IsConnected())
+		if (!is_port_connected(gInfo->ports[i]))
 			continue;
 		uint32 portLimit = gInfo->ports[i]->MaxPixelClock();
 		if (portLimit != 0 && (limit == 0 || portLimit < limit))
@@ -366,7 +392,7 @@ static bool
 ports_support_pixel_clock(uint32 pixelClock)
 {
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] != NULL && gInfo->ports[i]->IsConnected()
+		if (is_port_connected(gInfo->ports[i])
 			&& !gInfo->ports[i]->SupportsPixelClock(pixelClock)) {
 			return false;
 		}
@@ -393,7 +419,7 @@ create_mode_list(void)
 	Port* edidPort = NULL;
 
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] == NULL || !gInfo->ports[i]->IsConnected())
+		if (!is_port_connected(gInfo->ports[i]))
 			continue;
 
 		status_t status = gInfo->ports[i]->GetEDID(&gInfo->edid_info);
@@ -462,11 +488,14 @@ create_mode_list(void)
 		}
 
 		// Keep full internal panel modes in the static list when a hot-pluggable
-		// port is present; intel_propose_display_mode() enforces the live clock
-		// limit dynamically while HDMI is connected.
+		// port is present next to an internal panel; intel_propose_display_mode()
+		// enforces the live clock limit while HDMI is connected. Without an
+		// internal panel, keep static filtering so refused modes are omitted.
 		check_display_mode_hook modeFilter = NULL;
-		if (max_port_pixel_clock() != 0 && !has_hotpluggable_port())
+		if (max_port_pixel_clock() != 0
+			&& (!has_hotpluggable_port() || !has_internal_panel())) {
 			modeFilter = limit_modes_for_ports;
+		}
 
 		gInfo->mode_list_area = create_display_modes("intel extreme modes",
 			gInfo->has_edid ? &gInfo->edid_info : NULL, scaledModes,
@@ -601,7 +630,10 @@ intel_propose_display_mode(display_mode* target, const display_mode* low,
 	if (handle_multimon_tunnel(target, low, high, tunnelResult))
 		return tunnelResult;
 
-	refresh_hotplug_ports();
+	// Refresh connection state and EDID for live clock/mode validation
+	// without tearing down display hardware during a query; unplugged port
+	// teardown happens in intel_set_display_mode().
+	refresh_hotplug_ports(false);
 
 	display_mode mode = *target;
 
@@ -676,6 +708,8 @@ intel_set_display_mode(display_mode* mode)
 
 	intel_shared_info &sharedInfo = *gInfo->shared_info;
 	Autolock locker(sharedInfo.accelerant_lock);
+
+	refresh_hotplug_ports_locked(true);
 
 	// First register dump
 	//dump_registers();

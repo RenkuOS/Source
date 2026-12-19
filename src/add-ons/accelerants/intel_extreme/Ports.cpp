@@ -2584,10 +2584,10 @@ DigitalDisplayInterface::DigitalDisplayInterface(port_index index,
 	fMaxTmdsClock(0),
 	fLinkRate(0),
 	fLaneCount(0),
-	fUsedDdcI2c(false),
-	fHaswellConnected(false),
-	fHaswellStateValid(false)
+	fUsedDdcI2c(false)
 {
+	memset(&fHaswellHotplug, 0, sizeof(fHaswellHotplug));
+	fHaswellHotplug.lastHpd = -1;
 	// As of Haswell, Intel decided to change eDP ports to a "DDI" bus...
 	// on a dare because the hardware engineers were drunk one night.
 	memset(fDpcd, 0, sizeof(fDpcd));
@@ -2804,7 +2804,48 @@ DigitalDisplayInterface::KeepWhenDisconnected()
 
 
 bool
-DigitalDisplayInterface::RefreshConnection()
+DigitalDisplayInterface::_HasEnabledTranscoder()
+{
+	// scan all our non-eDP pipes to find the one connected to the current port and check it's enabled
+	// (Gen12 has no eDP transcoder, its 4th one is a regular transcoder D)
+	const uint32 transcoderCount
+		= gInfo->shared_info->device_type.Generation() >= 12 ? 4 : 3;
+	for (uint32 pipeCnt = 0; pipeCnt < transcoderCount; pipeCnt++) {
+		uint32 pipeState = read32(ddi_func_ctl_register(pipeCnt));
+		if (ddi_func_ctl_port(pipeState) == (uint32)PortIndex()) {
+			TRACE("%s: PIPE_DDI_FUNC_CTL nr %" B_PRIx32 ": 0x%" B_PRIx32 "\n",
+				__func__, pipeCnt + 1, pipeState);
+			// See if the BIOS enabled our output as it indicates it's in use
+			if ((pipeState & PIPE_DDI_FUNC_CTL_ENABLE) != 0)
+				return true;
+		}
+	}
+	return false;
+}
+
+
+bool
+DigitalDisplayInterface::_HswProbeEdidAndCanLight(void* ctx, bool* _edidOk)
+{
+	DigitalDisplayInterface* self = (DigitalDisplayInterface*)ctx;
+	self->fEDIDState = B_NO_INIT;
+	self->fUsedDdcI2c = false;
+	bool edidOk = self->HasEDID();
+	if (_edidOk != NULL)
+		*_edidOk = edidOk;
+	return edidOk && self->_CanLightPort();
+}
+
+
+bool
+DigitalDisplayInterface::_HswHasEnabledTranscoder(void* ctx)
+{
+	return ((DigitalDisplayInterface*)ctx)->_HasEnabledTranscoder();
+}
+
+
+bool
+DigitalDisplayInterface::RefreshConnection(bool allowTeardown)
 {
 	if (!_IsHaswellHdmiPort() || _IsInternalPanel())
 		return false;
@@ -2813,33 +2854,46 @@ DigitalDisplayInterface::RefreshConnection()
 	hsw_mmio_ops ops;
 	init_hsw_mmio_ops(&ops);
 
-	bool hpdLive = hsw_hdmi_hpd_connected(&ops, ddi);
-	if (fHaswellStateValid && hpdLive == fHaswellConnected)
-		return false;
+	const hsw_hpd_state hpdState = hsw_hdmi_hpd_state(&ops, ddi);
 
-	if (!hpdLive) {
-		if (fPipe != NULL) {
-			const uint32 transcoder = fPipe->Index() - INTEL_PIPE_A;
-			if (_IsPortLit(transcoder))
-				hsw_disable_hdmi(&ops, ddi, transcoder);
-			fPipe->Enable(false);
+	bool otherConnectedDisplays = false;
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] != NULL && gInfo->ports[i] != this
+			&& is_port_connected(gInfo->ports[i])) {
+			otherConnectedDisplays = true;
+			break;
 		}
-		fEDIDState = B_NO_INIT;
-		fUsedDdcI2c = false;
-		fHaswellConnected = false;
-		fHaswellStateValid = true;
-		TRACE("%s: Haswell %s disconnected (HPD low)\n", __func__, PortName());
-		return true;
 	}
 
-	fEDIDState = B_NO_INIT;
-	fUsedDdcI2c = false;
-	bool edidOk = HasEDID();
-	fHaswellConnected = edidOk && _CanLightPort();
-	fHaswellStateValid = true;
-	TRACE("%s: Haswell %s hot-plug probe: hpd=1 edid=%d connected=%d\n",
-		__func__, PortName(), edidOk, fHaswellConnected);
-	return true;
+	hsw_hotplug_probe_ops probeOps;
+	probeOps.read_edid_and_can_light = _HswProbeEdidAndCanLight;
+	probeOps.has_enabled_transcoder = _HswHasEnabledTranscoder;
+	probeOps.ctx = this;
+
+	hsw_hotplug_result result;
+	hsw_hotplug_step(&fHaswellHotplug, hpdState, otherConnectedDisplays,
+		allowTeardown, fPipe != NULL, &probeOps, &result);
+
+	if (result.clearCachedEdid) {
+		fEDIDState = B_NO_INIT;
+		fUsedDdcI2c = false;
+	}
+
+	if (result.teardownHardware && fPipe != NULL) {
+		const uint32 transcoder = fPipe->Index() - INTEL_PIPE_A;
+		if (_IsPortLit(transcoder))
+			hsw_disable_hdmi(&ops, ddi, transcoder);
+		fPipe->Enable(false);
+		fPipe = NULL;
+		TRACE("%s: Haswell %s torn down on unplug (HPD low)\n", __func__,
+			PortName());
+	}
+
+	if (result.changed) {
+		TRACE("%s: Haswell %s hpd=%d connected=%d\n", __func__, PortName(),
+			hpdState, fHaswellHotplug.connected);
+	}
+	return result.changed;
 }
 
 
@@ -2847,9 +2901,9 @@ bool
 DigitalDisplayInterface::IsConnected()
 {
 	if (_IsHaswellHdmiPort() && !_IsInternalPanel()) {
-		if (!fHaswellStateValid)
-			RefreshConnection();
-		return fHaswellConnected;
+		if (!fHaswellHotplug.valid)
+			RefreshConnection(false);
+		return fHaswellHotplug.connected;
 	}
 
 	addr_t portRegister = _PortRegister();
@@ -2945,20 +2999,9 @@ DigitalDisplayInterface::IsConnected()
 		return false;
 	}
 
-	// scan all our non-eDP pipes to find the one connected to the current port and check it's enabled
-	// (Gen12 has no eDP transcoder, its 4th one is a regular transcoder D)
-	const uint32 transcoderCount
-		= gInfo->shared_info->device_type.Generation() >= 12 ? 4 : 3;
-	for (uint32 pipeCnt = 0; pipeCnt < transcoderCount; pipeCnt++) {
-		pipeState = read32(ddi_func_ctl_register(pipeCnt));
-		if (ddi_func_ctl_port(pipeState) == (uint32)PortIndex()) {
-			TRACE("%s: PIPE_DDI_FUNC_CTL nr %" B_PRIx32 ": 0x%" B_PRIx32 "\n", __func__, pipeCnt + 1, pipeState);
-			// See if the BIOS enabled our output as it indicates it's in use
-			if (pipeState & PIPE_DDI_FUNC_CTL_ENABLE) {
-				TRACE("%s: Connected\n", __func__);
-				return true;
-			}
-		}
+	if (_HasEnabledTranscoder()) {
+		TRACE("%s: Connected\n", __func__);
+		return true;
 	}
 
 	// A screen on a port the BIOS left dark: Gen12 combo PHYs can be lit at mode set
