@@ -28,6 +28,14 @@ static const uint16 kVendorApple = 0x05ac;
 // Calibration target width matching movement_maker's SYN_WIDTH (4100)
 static const uint32 kTargetWidth = 4100;
 
+// Physical width of the pad in tenths of a millimetre. With it, movement_maker
+// moves the pointer by the distance the finger moved (and ignores a wobbling
+// finger) instead of by the part of the pad it crossed, which suits the
+// small steps of 125 Hz reports. The glass trackpads of these MacBooks are
+// about 104 mm wide (the size hint libinput uses for Apple USB touchpads is
+// 104x75 mm); the packets do not tell.
+static const uint16 kPhysicalWidth = 1040;
+
 // Maximum fingers per hardware packet
 static const uint32 kMaxRawFingers = APPLE_TP_MAX_RAW_FINGERS;
 
@@ -126,6 +134,8 @@ AppleTouchpadProtocolHandler::AppleTouchpadProtocolHandler(HIDDevice* device,
 	fTracker.SetGeometry(fScaledMaxX, fScaledMaxY, 1);
 
 	memset(&fSpecs, 0, sizeof(fSpecs));
+	// fScaledMaxY gives y the resolution of x, as the width asks for
+	fSpecs.width = kPhysicalWidth;
 	fSpecs.areaEndX = fScaledMaxX;
 	fSpecs.areaEndY = fScaledMaxY;
 	fSpecs.edgeMotionWidth = max_c(fScaledMaxX * 55 / 4000, (uint32)1);
@@ -345,7 +355,10 @@ AppleTouchpadProtocolHandler::_ReadMovement(touchpad_movement* movement,
 		if (fTracker.PopPendingMovement(movement))
 			return B_OK;
 
-		bool contactsDown = fTracker.HasActiveContacts();
+		// Contacts rejected as palms count too: their history must expire
+		// like that of fingers, or the next touch there is taken for a palm.
+		bool contactsDown = fTracker.HasActiveContacts()
+			|| fRawContactCount != 0;
 		if (!contactsDown)
 			fStaleWaitElapsed = 0;
 
