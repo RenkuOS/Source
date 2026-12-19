@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src add-ons kernel drivers audio tegra ;
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders audio gpio i2c ;
+
+KernelAddon tegra_audio :
+	tegra_audio.cpp
+	;
