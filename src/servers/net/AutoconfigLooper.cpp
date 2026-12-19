@@ -18,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/sockio.h>
 
+#include <NetworkDevice.h>
 #include <NetworkInterface.h>
 #include <NetworkNotifications.h>
 
@@ -62,6 +63,7 @@ AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device,
 
 AutoconfigLooper::~AutoconfigLooper()
 {
+	stop_watching_network(this);
 	_RemoveClient();
 	_RemoveSLAAC();
 	_RemoveDHCPv6();
@@ -226,6 +228,20 @@ AutoconfigLooper::_IsConfiguring(int family) const
 
 
 void
+AutoconfigLooper::_RequestAutoJoin()
+{
+	if (fJoiningNetwork)
+		fJoinTimeout = min_c(fJoinTimeout * 2, kMaxAutoJoinTimeout);
+	fJoiningNetwork = true;
+	fJoinStarted = system_time();
+
+	BMessage message(kMsgAutoJoinNetwork);
+	message.AddString("device", fDevice);
+	fTarget.SendMessage(&message);
+}
+
+
+void
 AutoconfigLooper::_ReadyToRun()
 {
 	start_watching_network(
@@ -241,6 +257,20 @@ AutoconfigLooper::_ReadyToRun()
 		// Also make sure we don't spuriously try to configure again from
 		// a link changed notification that might race us.
 		fLastMediaStatus |= IFM_ACTIVE;
+	} else {
+		// If the interface already completed an initial scan before this
+		// looper started watching, inspect cached scan results immediately
+		// rather than waiting for the next periodic scan.
+		BNetworkDevice device(fDevice.String());
+		if (device.IsWireless()) {
+			wireless_network* networks = NULL;
+			uint32 count = 0;
+			if (device.GetNetworks(networks, count) == B_OK) {
+				delete[] networks;
+				if (count > 0 && !fJoiningNetwork)
+					_RequestAutoJoin();
+			}
+		}
 	}
 }
 
@@ -311,14 +341,7 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 			// One attempt in flight; if it has not produced a link within
 			// fJoinTimeout (wrong network, supplicant gave up, ...), the
 			// next scan notification retries, after a longer wait.
-			if (fJoiningNetwork)
-				fJoinTimeout = min_c(fJoinTimeout * 2, kMaxAutoJoinTimeout);
-			fJoiningNetwork = true;
-			fJoinStarted = system_time();
-
-			BMessage message(kMsgAutoJoinNetwork);
-			message.AddString("device", fDevice);
-			fTarget.SendMessage(&message);
+			_RequestAutoJoin();
 			break;
 		}
 	}
@@ -359,6 +382,10 @@ AutoconfigLooper::MessageReceived(BMessage* message)
 			fJoinTimeout = kMinAutoJoinTimeout;
 			break;
 		}
+
+		case kMsgAutoJoinNotStarted:
+			fJoiningNetwork = false;
+			break;
 
 		default:
 			BLooper::MessageReceived(message);
