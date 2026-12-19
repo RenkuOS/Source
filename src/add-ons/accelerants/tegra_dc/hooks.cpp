@@ -1,0 +1,64 @@
+/*
+ * Copyright 2026, Andrea Bernardi
+ * SPDX-License-Identifier: MIT
+ */
+
+
+#include "accelerant_protos.h"
+
+
+extern "C" void*
+get_accelerant_hook(uint32 feature, void* data)
+{
+	switch (feature) {
+		// general
+		case B_INIT_ACCELERANT:
+			return (void*)tegra_dc_init_accelerant;
+		case B_UNINIT_ACCELERANT:
+			return (void*)tegra_dc_uninit_accelerant;
+		case B_CLONE_ACCELERANT:
+			return (void*)tegra_dc_clone_accelerant;
+		case B_ACCELERANT_CLONE_INFO_SIZE:
+			return (void*)tegra_dc_accelerant_clone_info_size;
+		case B_GET_ACCELERANT_CLONE_INFO:
+			return (void*)tegra_dc_get_accelerant_clone_info;
+		case B_GET_ACCELERANT_DEVICE_INFO:
+			return (void*)tegra_dc_get_accelerant_device_info;
+		case B_ACCELERANT_RETRACE_SEMAPHORE:
+			return (void*)tegra_dc_accelerant_retrace_semaphore;
+
+		// modes
+		case B_ACCELERANT_MODE_COUNT:
+			return (void*)tegra_dc_accelerant_mode_count;
+		case B_GET_MODE_LIST:
+			return (void*)tegra_dc_get_mode_list;
+		case B_PROPOSE_DISPLAY_MODE:
+			return (void*)tegra_dc_propose_display_mode;
+		case B_SET_DISPLAY_MODE:
+			return (void*)tegra_dc_set_display_mode;
+		case B_GET_DISPLAY_MODE:
+			return (void*)tegra_dc_get_display_mode;
+		case B_GET_PREFERRED_DISPLAY_MODE:
+			return (void*)tegra_dc_get_preferred_display_mode;
+		case B_GET_EDID_INFO:
+			return (void*)tegra_dc_get_edid_info;
+		case B_GET_FRAME_BUFFER_CONFIG:
+			return (void*)tegra_dc_get_frame_buffer_config;
+		case B_GET_PIXEL_CLOCK_LIMITS:
+			return (void*)tegra_dc_get_pixel_clock_limits;
+
+		// brightness and display power
+		case B_SET_BRIGHTNESS:
+			return (void*)tegra_dc_set_brightness;
+		case B_GET_BRIGHTNESS:
+			return (void*)tegra_dc_get_brightness;
+		case B_DPMS_CAPABILITIES:
+			return (void*)tegra_dc_dpms_capabilities;
+		case B_DPMS_MODE:
+			return (void*)tegra_dc_dpms_mode;
+		case B_SET_DPMS_MODE:
+			return (void*)tegra_dc_set_dpms_mode;
+	}
+
+	return NULL;
+}
