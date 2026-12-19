@@ -40,6 +40,7 @@ static const uint32 kMsgToggleService = 'tgls';
 enum VPNType {
 	kTypeOpenVPN,
 	kTypeWireGuard,
+	kTypeIPsec,
 	kTypeCount
 };
 
@@ -54,6 +55,7 @@ struct VPNTypeInfo {
 static const VPNTypeInfo kVPNTypes[] = {
 	{ "openvpn", "/bin/openvpn_client", "openvpn" },
 	{ "wireguard", "/bin/wireguard_client", "wireguard_tools" },
+	{ "ipsec", "/bin/ipsec_client", "strongswan" },
 };
 
 
@@ -138,6 +140,8 @@ type_title(VPNType type)
 	switch (type) {
 		case kTypeWireGuard:
 			return B_TRANSLATE("WireGuard");
+		case kTypeIPsec:
+			return B_TRANSLATE("IPsec");
 		case kTypeOpenVPN:
 		default:
 			return B_TRANSLATE("OpenVPN");
@@ -149,6 +153,15 @@ static BString
 type_description(VPNType type)
 {
 	switch (type) {
+		case kTypeIPsec:
+			return B_TRANSLATE(
+				"Connect this computer to an IPsec peer. Enter a readable "
+				"absolute path of a swanctl configuration file containing "
+				"exactly one connection; the IKE protocol, cryptography, "
+				"and the tunnel are handled by the optional strongswan "
+				"package, which also assigns virtual addresses and routes. "
+				"The control enables or disables the service and does not "
+				"prove that the tunnel is currently connected.");
 		case kTypeWireGuard:
 			return B_TRANSLATE(
 				"Connect this computer to a WireGuard peer. Enter a readable "
@@ -177,6 +190,8 @@ type_connection_label(VPNType type)
 	switch (type) {
 		case kTypeWireGuard:
 			return B_TRANSLATE("WireGuard connection");
+		case kTypeIPsec:
+			return B_TRANSLATE("IPsec connection");
 		case kTypeOpenVPN:
 		default:
 			return B_TRANSLATE("OpenVPN connection");
@@ -374,6 +389,12 @@ VPNInterfaceView::_RequiredBinariesExist() const
 		{
 			BEntry daemon("/bin/wireguard-go");
 			BEntry control("/bin/wg");
+			return daemon.Exists() && control.Exists();
+		}
+		case kTypeIPsec:
+		{
+			BEntry daemon("/system/lib/ipsec/charon");
+			BEntry control("/bin/swanctl");
 			return daemon.Exists() && control.Exists();
 		}
 		case kTypeOpenVPN:
