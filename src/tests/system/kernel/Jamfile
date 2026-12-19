@@ -7,6 +7,9 @@ SimpleTest advisory_locking_test : advisory_locking_test.cpp ;
 
 SimpleTest exec_coherency_test : exec_coherency_test.cpp ;
 SimpleTest profiler_detach_test : profiler_detach_test.cpp ;
+# the test checks the callers recorded through the frame pointer chain
+ObjectC++Flags profiler_stack_trace_test.cpp : -fno-omit-frame-pointer ;
+SimpleTest profiler_stack_trace_test : profiler_stack_trace_test.cpp ;
 SimpleTest scheduler_cpu_count_test : scheduler_cpu_count_test.cpp ;
 SimpleTest scheduler_latency_test : scheduler_latency_test.cpp
 	: [ TargetLibstdc++ ] ;

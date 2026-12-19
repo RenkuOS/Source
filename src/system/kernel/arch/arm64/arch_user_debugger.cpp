@@ -50,7 +50,7 @@ get_cpu_state(iframe* frame, debug_cpu_state* cpuState)
 }
 
 
-static iframe*
+iframe*
 arm64_get_user_iframe(Thread* thread)
 {
 	iframe_stack* iframes = &thread->arch_info.iframes;
