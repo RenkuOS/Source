@@ -722,22 +722,39 @@ void b43ac_core_module_exit(void)
 	g_module_inited = false;
 }
 
+static volatile int32_t g_attached_devices = 0;
+
 void *b43ac_core_attach_pci(const struct b43ac_pci_info *info)
 {
+	int32_t expected = 0;
+	if (!__atomic_compare_exchange_n(&g_attached_devices, &expected, 1,
+			false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		pr_warn("b43ac: rejecting second device (single-device compat glue)\n");
+		return NULL;
+	}
+
 	if (!g_module_inited) {
-		if (b43ac_core_module_init() != 0)
+		if (b43ac_core_module_init() != 0) {
+			__atomic_store_n(&g_attached_devices, 0, __ATOMIC_RELEASE);
 			return NULL;
+		}
 	}
 	if (!g_b43ac_pci_driver || !g_b43ac_pci_driver->probe) {
 		pr_err("bcma-next PCI bridge driver not registered!\n");
+		b43ac_core_module_exit();
+		__atomic_store_n(&g_attached_devices, 0, __ATOMIC_RELEASE);
 		return NULL;
 	}
 
 	struct b43ac_pci_ctx *ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
-	if (!ctx)
+	if (!ctx) {
+		b43ac_core_module_exit();
+		__atomic_store_n(&g_attached_devices, 0, __ATOMIC_RELEASE);
 		return NULL;
+	}
 
 	ctx->info = *info;
+	spin_lock_init(&ctx->key_lock);
 
 	struct pci_dev *pdev = &ctx->pdev;
 	device_initialize(&pdev->dev);
@@ -771,7 +788,11 @@ void *b43ac_core_attach_pci(const struct b43ac_pci_info *info)
 	if (err) {
 		pr_err("bcma-next PCI probe failed: %d\n", err);
 		b43ac_devres_release_all(&pdev->dev);
+		if (b43ac_get_active_pci_ctx() == ctx)
+			b43ac_set_active_pci_ctx(NULL);
 		kfree(ctx);
+		b43ac_core_module_exit();
+		__atomic_store_n(&g_attached_devices, 0, __ATOMIC_RELEASE);
 		return NULL;
 	}
 
@@ -784,7 +805,11 @@ void *b43ac_core_attach_pci(const struct b43ac_pci_info *info)
 		if (g_b43ac_pci_driver && g_b43ac_pci_driver->remove)
 			g_b43ac_pci_driver->remove(pdev);
 		b43ac_devres_release_all(&pdev->dev);
+		if (b43ac_get_active_pci_ctx() == ctx)
+			b43ac_set_active_pci_ctx(NULL);
 		kfree(ctx);
+		b43ac_core_module_exit();
+		__atomic_store_n(&g_attached_devices, 0, __ATOMIC_RELEASE);
 		return NULL;
 	}
 
@@ -811,6 +836,7 @@ void b43ac_core_detach_pci(void *handle)
 
 	/* Stop workqueue thread & free DMA pool cleanly for devfs driver unload/reload */
 	b43ac_core_module_exit();
+	__atomic_store_n(&g_attached_devices, 0, __ATOMIC_RELEASE);
 }
 
 int b43ac_core_hardirq(void *handle)
@@ -915,37 +941,48 @@ static void b43ac_stop_all_ampdu(struct b43ac_pci_ctx *ctx)
 	}
 }
 
-static void b43ac_clear_all_keys(struct b43ac_pci_ctx *ctx)
-{
-	if (!ctx || !ctx->hw || !ctx->hw->ops || !ctx->hw->ops->set_key || !ctx->vif)
-		return;
-
-	struct ieee80211_hw *hw = ctx->hw;
-	if (ctx->started && hw->ops->flush)
-		hw->ops->flush(hw, ctx->vif, ~0U, false);
-
-	if (ctx->ptk_slot.valid) {
-		ctx->ptk_slot.valid = false;
-		if (ctx->started)
-			hw->ops->set_key(hw, DISABLE_KEY, ctx->vif,
-				ctx->ap_sta_added ? ctx->ap_sta : NULL, &ctx->ptk_slot.u.conf);
-	}
-	for (int i = 0; i < 4; i++) {
-		if (ctx->gtk_slots[i].valid) {
-			ctx->gtk_slots[i].valid = false;
-			if (ctx->started)
-				hw->ops->set_key(hw, DISABLE_KEY, ctx->vif, NULL,
-					&ctx->gtk_slots[i].u.conf);
-		}
-	}
-}
-
 static void b43ac_wait_tx_submitters(struct b43ac_pci_ctx *ctx)
 {
 	for (int i = 0;
 	     i < 1000 && __atomic_load_n(&ctx->tx_submitting, __ATOMIC_ACQUIRE) > 0;
 	     i++) {
 		usleep_range(50, 100);
+	}
+}
+
+static void b43ac_clear_all_keys(struct b43ac_pci_ctx *ctx)
+{
+	if (!ctx || !ctx->hw || !ctx->hw->ops || !ctx->hw->ops->set_key || !ctx->vif)
+		return;
+
+	unsigned long kflags;
+	bool ptk_was_valid;
+	bool gtk_was_valid[4];
+
+	spin_lock_irqsave(&ctx->key_lock, kflags);
+	ptk_was_valid = ctx->ptk_slot.valid;
+	ctx->ptk_slot.valid = false;
+	for (int i = 0; i < 4; i++) {
+		gtk_was_valid[i] = ctx->gtk_slots[i].valid;
+		ctx->gtk_slots[i].valid = false;
+	}
+	spin_unlock_irqrestore(&ctx->key_lock, kflags);
+
+	b43ac_wait_tx_submitters(ctx);
+
+	struct ieee80211_hw *hw = ctx->hw;
+	if (ctx->started && hw->ops->flush)
+		hw->ops->flush(hw, ctx->vif, ~0U, false);
+
+	if (ptk_was_valid && ctx->started) {
+		hw->ops->set_key(hw, DISABLE_KEY, ctx->vif,
+			ctx->ap_sta_added ? ctx->ap_sta : NULL, &ctx->ptk_slot.u.conf);
+	}
+	for (int i = 0; i < 4; i++) {
+		if (gtk_was_valid[i] && ctx->started) {
+			hw->ops->set_key(hw, DISABLE_KEY, ctx->vif, NULL,
+				&ctx->gtk_slots[i].u.conf);
+		}
 	}
 }
 
@@ -1164,13 +1201,19 @@ int b43ac_core_set_key(void *handle, bool set, bool pairwise, uint8_t key_idx,
 	struct ieee80211_hw *hw = ctx->hw;
 	struct b43ac_hw_key_slot *slot = pairwise ? &ctx->ptk_slot : &ctx->gtk_slots[key_idx];
 	struct ieee80211_sta *sta = pairwise ? (ctx->ap_sta_added ? ctx->ap_sta : NULL) : NULL;
+	unsigned long kflags;
 
 	if (!set) {
-		if (!slot->valid)
+		bool was_valid;
+		spin_lock_irqsave(&ctx->key_lock, kflags);
+		was_valid = slot->valid;
+		slot->valid = false;
+		spin_unlock_irqrestore(&ctx->key_lock, kflags);
+		if (!was_valid)
 			return 0;
+		b43ac_wait_tx_submitters(ctx);
 		if (hw->ops->flush)
 			hw->ops->flush(hw, ctx->vif, ~0U, false);
-		slot->valid = false;
 		return hw->ops->set_key(hw, DISABLE_KEY, ctx->vif, sta, &slot->u.conf);
 	}
 
@@ -1180,10 +1223,15 @@ int b43ac_core_set_key(void *handle, bool set, bool pairwise, uint8_t key_idx,
 		return -ENODEV;
 
 	/* Clear any previous key in this slot first (e.g. GTK/PTK rekey) */
-	if (slot->valid) {
+	bool had_prev;
+	spin_lock_irqsave(&ctx->key_lock, kflags);
+	had_prev = slot->valid;
+	slot->valid = false;
+	spin_unlock_irqrestore(&ctx->key_lock, kflags);
+	if (had_prev) {
+		b43ac_wait_tx_submitters(ctx);
 		if (hw->ops->flush)
 			hw->ops->flush(hw, ctx->vif, ~0U, false);
-		slot->valid = false;
 		hw->ops->set_key(hw, DISABLE_KEY, ctx->vif, sta, &slot->u.conf);
 	}
 
@@ -1198,8 +1246,10 @@ int b43ac_core_set_key(void *handle, bool set, bool pairwise, uint8_t key_idx,
 
 	int err = hw->ops->set_key(hw, SET_KEY, ctx->vif, sta, &slot->u.conf);
 	if (err == 0) {
-		slot->valid = true;
+		spin_lock_irqsave(&ctx->key_lock, kflags);
 		slot->pairwise = pairwise;
+		slot->valid = true;
+		spin_unlock_irqrestore(&ctx->key_lock, kflags);
 		pr_info("b43ac: HW CCMP %s key installed (idx=%u hw_idx=%u)\n",
 			pairwise ? "PTK" : "GTK", (unsigned int)slot->u.conf.keyidx,
 			(unsigned int)slot->u.conf.hw_key_idx);
@@ -1268,6 +1318,24 @@ void b43ac_core_set_assoc(void *handle, const struct b43ac_assoc_params *ap)
 	struct ieee80211_vif *vif = ctx->vif;
 
 	if (ap && ap->assoc) {
+		/* If roaming directly to a new BSSID/AID while still associated,
+		 * tear down the previous STA, keys, and A-MPDU sessions first. */
+		if (ctx->ap_sta_added && ctx->ap_sta &&
+		    (memcmp(ctx->ap_sta->addr, ap->bssid, ETH_ALEN) != 0 ||
+		     ctx->ap_sta->aid != ap->aid)) {
+			b43ac_stop_all_ampdu(ctx);
+			b43ac_clear_all_keys(ctx);
+			if (hw->ops->sta_state) {
+				hw->ops->sta_state(hw, vif, ctx->ap_sta,
+					IEEE80211_STA_AUTHORIZED, IEEE80211_STA_ASSOC);
+				hw->ops->sta_state(hw, vif, ctx->ap_sta,
+					IEEE80211_STA_ASSOC, IEEE80211_STA_NONE);
+				hw->ops->sta_state(hw, vif, ctx->ap_sta,
+					IEEE80211_STA_NONE, IEEE80211_STA_NOTEXIST);
+			}
+			ctx->ap_sta_added = false;
+		}
+
 		ether_addr_copy(vif->cfg.ap_addr, ap->bssid);
 		vif->bss_conf.bssid = vif->cfg.ap_addr;
 		vif->cfg.assoc = true;
@@ -1385,6 +1453,34 @@ int b43ac_core_tx(void *handle, const uint8_t *frame, size_t len,
 		return -ENOBUFS;
 	}
 
+	/* Snapshot requested hardware CCMP key under key_lock; drop frame rather
+	 * than transmitting unencrypted if the key slot is invalid (e.g. rekey). */
+	bool has_hw_key = false;
+	u8 hw_key_snapshot[sizeof(ctx->ptk_slot.u.raw)];
+	if (txp->hw_key_idx >= 0) {
+		unsigned long kflags;
+		uint8_t gtk_mask = 0;
+		bool ptk_valid;
+		spin_lock_irqsave(&ctx->key_lock, kflags);
+		ptk_valid = ctx->ptk_slot.valid;
+		for (int ki = 0; ki < 4; ki++) {
+			if (ctx->gtk_slots[ki].valid)
+				gtk_mask |= (uint8_t)(1U << (unsigned int)ki);
+		}
+		if (b43ac_tx_hw_key_allowed(txp->hw_key_idx, ptk_valid, gtk_mask)) {
+			const struct b43ac_hw_key_slot *slot =
+				(txp->hw_key_idx == B43AC_HW_KEY_PTK)
+				? &ctx->ptk_slot : &ctx->gtk_slots[txp->hw_key_idx];
+			memcpy(hw_key_snapshot, slot->u.raw, sizeof(hw_key_snapshot));
+			has_hw_key = true;
+		}
+		spin_unlock_irqrestore(&ctx->key_lock, kflags);
+		if (!has_hw_key) {
+			__atomic_sub_fetch(&ctx->tx_submitting, 1, __ATOMIC_RELEASE);
+			return -EACCES;
+		}
+	}
+
 	struct sk_buff *skb = alloc_skb((unsigned int)len + 64, GFP_ATOMIC);
 	if (!skb) {
 		__atomic_sub_fetch(&ctx->tx_submitting, 1, __ATOMIC_RELEASE);
@@ -1408,12 +1504,12 @@ int b43ac_core_tx(void *handle, const uint8_t *frame, size_t len,
 	if (txp->is_mgmt)
 		info->flags |= IEEE80211_TX_CTL_USE_MINRATE;
 
-	/* Attach hardware CCMP key when offloaded (including encrypted EAPOL rekey frames) */
-	if (txp->hw_key_idx >= 0) {
-		if (txp->hw_key_idx == B43AC_HW_KEY_PTK && ctx->ptk_slot.valid)
-			info->control.hw_key = &ctx->ptk_slot.u.conf;
-		else if (txp->hw_key_idx < 4 && ctx->gtk_slots[txp->hw_key_idx].valid)
-			info->control.hw_key = &ctx->gtk_slots[txp->hw_key_idx].u.conf;
+	/* Point hw_key at the skb's immutable snapshot so concurrent rekeys
+	 * cannot mutate key state under a queued frame. */
+	if (has_hw_key) {
+		BUILD_BUG_ON(sizeof(hw_key_snapshot) > sizeof(skb->hw_key_buf));
+		memcpy(skb->hw_key_buf, hw_key_snapshot, sizeof(hw_key_snapshot));
+		info->control.hw_key = (struct ieee80211_key_conf *)skb->hw_key_buf;
 	}
 
 	if (txp->is_vht && !txp->is_mgmt) {

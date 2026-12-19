@@ -288,6 +288,37 @@ test_offchannel_scan_guards(void)
 	assert(b43ac_chandef_changed(2437, 40, 2447, 2437, 40, 2427));
 }
 
+static void
+test_tx_key_and_roam_guards(void)
+{
+	/* Unencrypted / SW-encrypted frames (hw_key_idx < 0) always allowed */
+	assert(b43ac_tx_hw_key_allowed(B43AC_HW_KEY_NONE, false, 0));
+	assert(b43ac_tx_hw_key_allowed(B43AC_HW_KEY_NONE, true, 0x0f));
+
+	/* PTK frame requires valid PTK slot (must drop during rekey / clear) */
+	assert(!b43ac_tx_hw_key_allowed(B43AC_HW_KEY_PTK, false, 0x0f));
+	assert(b43ac_tx_hw_key_allowed(B43AC_HW_KEY_PTK, true, 0));
+
+	/* GTK frame requires matching valid GTK slot (0..3) */
+	assert(!b43ac_tx_hw_key_allowed(0, true, 0x0e));
+	assert(b43ac_tx_hw_key_allowed(0, false, 0x01));
+	assert(b43ac_tx_hw_key_allowed(3, false, 0x08));
+	assert(!b43ac_tx_hw_key_allowed(3, true, 0x07));
+
+	/* Out-of-range hw_key_idx must be rejected */
+	assert(!b43ac_tx_hw_key_allowed(5, true, 0x0f));
+	assert(!b43ac_tx_hw_key_allowed(120, true, 0x0f));
+
+	/* Roaming teardown: INIT/SCAN always tear down; leaving RUN for AUTH/ASSOC
+	 * must also tear down old ap_sta and keys before re-associating. */
+	assert(b43ac_newstate_needs_teardown(false, true, false));
+	assert(b43ac_newstate_needs_teardown(true, true, false));
+	assert(b43ac_newstate_needs_teardown(true, false, false));  /* RUN -> AUTH/ASSOC */
+	assert(!b43ac_newstate_needs_teardown(false, false, false)); /* AUTH -> ASSOC */
+	assert(!b43ac_newstate_needs_teardown(false, false, true));  /* ASSOC -> RUN */
+	assert(!b43ac_newstate_needs_teardown(true, false, true));   /* RUN -> RUN */
+}
+
 int
 main(void)
 {
@@ -299,6 +330,7 @@ main(void)
 	test_tx_status_succeeded();
 	test_rssi_to_net80211();
 	test_offchannel_scan_guards();
+	test_tx_key_and_roam_guards();
 	printf("test_b43ac_vht: all tests passed\n");
 	return 0;
 }

@@ -53,6 +53,40 @@ static void format_linux_printk(char *out, size_t out_size, const char *fmt, va_
 			p += 3;
 			continue;
 		}
+		if (p[0] == '%' && p[1] == '*' && p[2] == 'p' && p[3] == 'h') {
+			int len = va_arg(ap, int);
+			const u8 *buf = va_arg(ap, const u8 *);
+			char sep = ' ';
+			p += 4;
+			if (*p == 'C') {
+				sep = ':';
+				p++;
+			} else if (*p == 'D') {
+				sep = '-';
+				p++;
+			} else if (*p == 'N') {
+				sep = '\0';
+				p++;
+			}
+			if (buf && len > 0) {
+				if (len > 64)
+					len = 64;
+				for (int i = 0; i < len && pos + 1 < out_size; i++) {
+					int n;
+					if (i > 0 && sep != '\0')
+						n = snprintf(out + pos, out_size - pos, "%c%02x", sep, buf[i]);
+					else
+						n = snprintf(out + pos, out_size - pos, "%02x", buf[i]);
+					if (n > 0)
+						pos += ((size_t)n < out_size - pos) ? (size_t)n : (out_size - 1 - pos);
+				}
+			} else {
+				int n = snprintf(out + pos, out_size - pos, "(null)");
+				if (n > 0)
+					pos += ((size_t)n < out_size - pos) ? (size_t)n : (out_size - 1 - pos);
+			}
+			continue;
+		}
 		if (p[0] == '%' && p[1] == 'p' && p[2] == 'M') {
 			const u8 *mac = va_arg(ap, const u8 *);
 			int n;
@@ -74,13 +108,21 @@ static void format_linux_printk(char *out, size_t out_size, const char *fmt, va_
 			continue;
 		}
 		if (p[0] == '%') {
-			/* Copy one standard printf format specifier and format it */
-			char spec[32];
+			/* Copy one standard printf format specifier and expand any '*' args */
+			char spec[48];
 			size_t si = 0;
 			spec[si++] = *p++;
 			while (*p && si < sizeof(spec) - 2 &&
 			       strchr("diuoxXfFeEgGaAcspn", *p) == NULL) {
-				spec[si++] = *p++;
+				if (*p == '*') {
+					int star = va_arg(ap, int);
+					int wn = snprintf(spec + si, sizeof(spec) - 1 - si, "%d", star);
+					if (wn > 0 && si + (size_t)wn < sizeof(spec) - 1)
+						si += (size_t)wn;
+					p++;
+				} else {
+					spec[si++] = *p++;
+				}
 			}
 			if (*p)
 				spec[si++] = *p++;
@@ -233,32 +275,33 @@ void get_random_bytes(void *buf, size_t nbytes)
 
 void *kmalloc(size_t size, gfp_t flags)
 {
+	bool atomic = (flags & GFP_ATOMIC) != 0;
 	if (flags & __GFP_ZERO)
-		return haiku_calloc(1, size ? size : 1);
-	return haiku_malloc(size ? size : 1);
+		return haiku_calloc_flags(1, size ? size : 1, atomic);
+	return haiku_malloc_flags(size ? size : 1, atomic);
 }
 
 void *kzalloc(size_t size, gfp_t flags)
 {
-	(void)flags;
-	return haiku_calloc(1, size ? size : 1);
+	return haiku_calloc_flags(1, size ? size : 1, (flags & GFP_ATOMIC) != 0);
 }
 
 void *kcalloc(size_t n, size_t size, gfp_t flags)
 {
-	(void)flags;
-	return haiku_calloc(n ? n : 1, size ? size : 1);
+	return haiku_calloc_flags(n ? n : 1, size ? size : 1,
+		(flags & GFP_ATOMIC) != 0);
 }
 
 void *kmalloc_array(size_t n, size_t size, gfp_t flags)
 {
+	if (size != 0 && n > ((size_t)-1) / size)
+		return NULL;
 	return kmalloc(n * size, flags);
 }
 
 void *krealloc(const void *p, size_t new_size, gfp_t flags)
 {
-	(void)flags;
-	return haiku_realloc((void *)p, new_size);
+	return haiku_realloc_flags((void *)p, new_size, (flags & GFP_ATOMIC) != 0);
 }
 
 void *kmemdup(const void *src, size_t len, gfp_t gfp)
@@ -318,7 +361,7 @@ void b43ac_devres_release_all(struct device *dev)
  * Spinlocks, Mutexes, Completions
  * ========================================================================= */
 
-void b43ac_spin_lock(spinlock_t *lock)
+static inline void b43ac_spin_lock_raw(spinlock_t *lock)
 {
 	while (__atomic_exchange_n(&lock->lock, 1, __ATOMIC_ACQUIRE) != 0) {
 		while (__atomic_load_n(&lock->lock, __ATOMIC_RELAXED) != 0)
@@ -326,36 +369,46 @@ void b43ac_spin_lock(spinlock_t *lock)
 	}
 }
 
-void b43ac_spin_unlock(spinlock_t *lock)
+static inline void b43ac_spin_unlock_raw(spinlock_t *lock)
 {
 	__atomic_store_n(&lock->lock, 0, __ATOMIC_RELEASE);
+}
+
+void b43ac_spin_lock(spinlock_t *lock)
+{
+	unsigned long flags = haiku_disable_interrupts();
+	b43ac_spin_lock_raw(lock);
+	lock->irq_flags = flags;
+}
+
+void b43ac_spin_unlock(spinlock_t *lock)
+{
+	unsigned long flags = lock->irq_flags;
+	b43ac_spin_unlock_raw(lock);
+	haiku_restore_interrupts(flags);
 }
 
 unsigned long b43ac_spin_lock_irqsave(spinlock_t *lock)
 {
 	unsigned long flags = haiku_disable_interrupts();
-	b43ac_spin_lock(lock);
+	b43ac_spin_lock_raw(lock);
 	return flags;
 }
 
 void b43ac_spin_unlock_irqrestore(spinlock_t *lock, unsigned long flags)
 {
-	b43ac_spin_unlock(lock);
+	b43ac_spin_unlock_raw(lock);
 	haiku_restore_interrupts(flags);
 }
 
 void b43ac_spin_lock_irq(spinlock_t *lock)
 {
-	unsigned long flags = haiku_disable_interrupts();
 	b43ac_spin_lock(lock);
-	lock->irq_flags = flags;
 }
 
 void b43ac_spin_unlock_irq(spinlock_t *lock)
 {
-	unsigned long flags = lock->irq_flags;
 	b43ac_spin_unlock(lock);
-	haiku_restore_interrupts(flags);
 }
 
 struct b43ac_mutex_impl {
@@ -492,26 +545,39 @@ void complete(struct completion *x)
 
 void complete_all(struct completion *x)
 {
-	complete(x);
+	struct b43ac_comp_impl *c = ensure_comp(x);
+	__atomic_store_n(&x->done, 2, __ATOMIC_RELEASE);
+	haiku_release_sem_noresched(c->sem);
 }
 
 void wait_for_completion(struct completion *x)
 {
 	struct b43ac_comp_impl *c = ensure_comp(x);
-	while (!__atomic_load_n(&x->done, __ATOMIC_ACQUIRE))
+	bool waited = false;
+	int32_t done;
+	while ((done = __atomic_load_n(&x->done, __ATOMIC_ACQUIRE)) == 0) {
 		haiku_acquire_sem(c->sem);
+		waited = true;
+	}
+	if (waited && done == 2)
+		haiku_release_sem_noresched(c->sem);
 }
 
 unsigned long wait_for_completion_timeout(struct completion *x, unsigned long timeout_jiffies)
 {
 	struct b43ac_comp_impl *c = ensure_comp(x);
 	int64_t end_us = haiku_system_time_us() + (int64_t)timeout_jiffies * 1000LL;
-	while (!__atomic_load_n(&x->done, __ATOMIC_ACQUIRE)) {
+	bool waited = false;
+	int32_t done;
+	while ((done = __atomic_load_n(&x->done, __ATOMIC_ACQUIRE)) == 0) {
 		int64_t rem = end_us - haiku_system_time_us();
 		if (rem <= 0)
 			return 0;
 		haiku_acquire_sem_timeout(c->sem, rem);
+		waited = true;
 	}
+	if (waited && done == 2)
+		haiku_release_sem_noresched(c->sem);
 	int64_t rem = end_us - haiku_system_time_us();
 	return rem > 0 ? (unsigned long)(rem / 1000LL) : 1;
 }
@@ -623,7 +689,7 @@ bool queue_work(struct workqueue_struct *wq, struct work_struct *work)
 	(void)wq;
 
 	spin_lock_irqsave(&g_wq_lock, flags);
-	if (!work->pending) {
+	if (!work->pending && work->cancelling == 0) {
 		work->pending = 1;
 		list_add_tail(&work->entry, &g_wq_pending);
 		queued = true;
@@ -650,7 +716,7 @@ bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork,
 		return queue_work(wq, &dwork->work);
 
 	spin_lock_irqsave(&g_wq_lock, flags);
-	if (dwork->scheduled || dwork->work.pending) {
+	if (dwork->scheduled || dwork->work.pending || dwork->work.cancelling != 0) {
 		spin_unlock_irqrestore(&g_wq_lock, flags);
 		return false;
 	}
@@ -682,6 +748,7 @@ bool cancel_work_sync(struct work_struct *work)
 	bool was_pending = false;
 
 	spin_lock_irqsave(&g_wq_lock, flags);
+	work->cancelling++;
 	if (work->pending) {
 		list_del_init(&work->entry);
 		work->pending = 0;
@@ -691,6 +758,10 @@ bool cancel_work_sync(struct work_struct *work)
 
 	while (__atomic_load_n(&work->running, __ATOMIC_ACQUIRE))
 		haiku_snooze_us(1000);
+
+	spin_lock_irqsave(&g_wq_lock, flags);
+	work->cancelling--;
+	spin_unlock_irqrestore(&g_wq_lock, flags);
 	return was_pending;
 }
 
@@ -716,10 +787,30 @@ bool cancel_delayed_work(struct delayed_work *dwork)
 
 bool cancel_delayed_work_sync(struct delayed_work *dwork)
 {
-	bool c = cancel_delayed_work(dwork);
+	unsigned long flags;
+	bool cancelled = false;
+
+	spin_lock_irqsave(&g_wq_lock, flags);
+	dwork->work.cancelling++;
+	if (dwork->scheduled) {
+		list_del_init(&dwork->timer_entry);
+		dwork->scheduled = 0;
+		cancelled = true;
+	}
+	if (dwork->work.pending) {
+		list_del_init(&dwork->work.entry);
+		dwork->work.pending = 0;
+		cancelled = true;
+	}
+	spin_unlock_irqrestore(&g_wq_lock, flags);
+
 	while (__atomic_load_n(&dwork->work.running, __ATOMIC_ACQUIRE))
 		haiku_snooze_us(1000);
-	return c;
+
+	spin_lock_irqsave(&g_wq_lock, flags);
+	dwork->work.cancelling--;
+	spin_unlock_irqrestore(&g_wq_lock, flags);
+	return cancelled;
 }
 
 void flush_work(struct work_struct *work)
@@ -1121,6 +1212,8 @@ dma_addr_t dma_map_single(struct device *dev, void *ptr, size_t size, enum dma_d
 	}
 
 	if (pool_slot < 0) {
+		if (!haiku_interrupts_enabled())
+			return DMA_MAPPING_ERROR;
 		bool force_32bit = (mask <= 0xffffffffULL);
 		area = haiku_create_dma_area("b43ac_bounce", size, force_32bit, &bvirt, &bphys);
 		if (area < 0)
@@ -1852,7 +1945,7 @@ void b43_sysfs_unregister(struct b43_wldev *dev) { (void)dev; }
 
 int b43_pio_init(struct b43_wldev *dev) { (void)dev; return -EOPNOTSUPP; }
 void b43_pio_free(struct b43_wldev *dev) { (void)dev; }
-int b43_pio_tx(struct b43_wldev *dev, struct sk_buff *skb) { (void)dev; kfree_skb(skb); return -EOPNOTSUPP; }
+int b43_pio_tx(struct b43_wldev *dev, struct sk_buff *skb) { (void)dev; (void)skb; return -EOPNOTSUPP; }
 void b43_pio_handle_txstatus(struct b43_wldev *dev, const struct b43_txstatus *status) { (void)dev; (void)status; }
 void b43_pio_rx(struct b43_pio_rxqueue *q) { (void)q; }
 void b43_pio_tx_suspend(struct b43_wldev *dev) { (void)dev; }

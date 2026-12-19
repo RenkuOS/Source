@@ -396,6 +396,33 @@ static inline bool b43ac_chandef_changed(int old_freq, int old_bw, int old_cf1,
 	return old_freq != new_freq || old_bw != new_bw || old_cf1 != new_cf1;
 }
 
+static inline bool b43ac_tx_hw_key_allowed(int8_t hw_key_idx, bool ptk_valid,
+		uint8_t gtk_valid_mask)
+{
+	/*
+	 * Frames that net80211 marked for hardware CCMP offload (hw_key_idx >= 0)
+	 * must never be transmitted without a valid hardware key slot (e.g. during
+	 * a rekey or after key teardown), or they would leave unencrypted.
+	 */
+	if (hw_key_idx < 0)
+		return true;
+	if (hw_key_idx == B43AC_HW_KEY_PTK)
+		return ptk_valid;
+	if (hw_key_idx < 4)
+		return (gtk_valid_mask & (uint8_t)(1U << (unsigned int)hw_key_idx)) != 0U;
+	return false;
+}
+
+static inline bool b43ac_newstate_needs_teardown(bool from_run,
+		bool to_init_or_scan, bool to_run)
+{
+	/*
+	 * Tear down hardware STA/key state on INIT/SCAN and whenever leaving RUN
+	 * for AUTH/ASSOC (roaming), so the new AP gets a fresh ap_sta and PTK.
+	 */
+	return to_init_or_scan || (from_run && !to_run);
+}
+
 /* Frame transmission */
 bool b43ac_core_tx_paused(void *handle);
 bool b43ac_core_tx_busy(void *handle);

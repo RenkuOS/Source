@@ -42,7 +42,8 @@ struct b43ac_pci_ctx {
 	bool chan_switching;
 	unsigned int rx_filter;
 
-	/* Hardware CCMP key slots (fixed storage so hw_key pointers never dangle) */
+	/* Hardware CCMP key slots (guarded by key_lock; copied per-skb on TX) */
+	spinlock_t key_lock;
 	struct b43ac_hw_key_slot ptk_slot;
 	struct b43ac_hw_key_slot gtk_slots[4];
 

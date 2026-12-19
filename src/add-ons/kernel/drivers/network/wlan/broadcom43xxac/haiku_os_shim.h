@@ -17,8 +17,11 @@ extern "C" {
 #endif
 
 void    *haiku_malloc(size_t size);
+void    *haiku_malloc_flags(size_t size, bool atomic);
 void    *haiku_calloc(size_t n, size_t size);
+void    *haiku_calloc_flags(size_t n, size_t size, bool atomic);
 void    *haiku_realloc(void *ptr, size_t size);
+void    *haiku_realloc_flags(void *ptr, size_t size, bool atomic);
 void     haiku_free(void *ptr);
 
 void     haiku_vdprintf(const char *fmt, va_list ap);
@@ -31,6 +34,7 @@ void     haiku_snooze_us(int64_t us);
 
 unsigned long haiku_disable_interrupts(void);
 void     haiku_restore_interrupts(unsigned long state);
+bool     haiku_interrupts_enabled(void);
 
 int32_t  haiku_create_sem(int32_t count, const char *name);
 int32_t  haiku_delete_sem(int32_t sem);

@@ -802,6 +802,7 @@ b43ac_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 	struct b43ac_vap *bvp = B43AC_VAP(vap);
 	struct ieee80211com *ic = vap->iv_ic;
 	struct b43ac_softc *sc = ic->ic_softc;
+	enum ieee80211_state ostate = vap->iv_state;
 	int err;
 
 	err = bvp->bv_newstate(vap, nstate, arg);
@@ -832,7 +833,9 @@ b43ac_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 			b43ac_set_channel(ic);
 			b43ac_core_set_assoc(sc->sc_core, &ap);
 		}
-	} else if (nstate == IEEE80211_S_INIT || nstate == IEEE80211_S_SCAN) {
+	} else if (b43ac_newstate_needs_teardown(ostate == IEEE80211_S_RUN,
+		    nstate == IEEE80211_S_INIT || nstate == IEEE80211_S_SCAN,
+		    nstate == IEEE80211_S_RUN)) {
 		sc->sc_hw_ptk_active = false;
 		sc->sc_hw_gtk_mask = 0;
 		b43ac_core_set_assoc(sc->sc_core, NULL);
@@ -1012,9 +1015,13 @@ b43ac_pci_attach(device_t dev)
 	pinfo.on_wake_queues = b43ac_cb_wake_queues;
 
 	sc->sc_core = b43ac_core_attach_pci(&pinfo);
-	if (sc->sc_core == NULL || !sc->sc_caps_ready) {
+	if (sc->sc_core == NULL) {
 		device_printf(dev, "b43ac core attach failed\n");
 		goto fail_intr;
+	}
+	if (!sc->sc_caps_ready) {
+		device_printf(dev, "b43ac core capabilities unavailable\n");
+		goto fail_core;
 	}
 
 	/* Attach to FreeBSD net80211 stack */
@@ -1098,10 +1105,14 @@ b43ac_pci_attach(device_t dev)
 	return 0;
 
 fail_core:
+	bus_teardown_intr(dev, sc->sc_irq_res, sc->sc_irq_handle);
+	sc->sc_irq_handle = NULL;
 	b43ac_core_detach_pci(sc->sc_core);
 	sc->sc_core = NULL;
+	goto fail_irq;
 fail_intr:
 	bus_teardown_intr(dev, sc->sc_irq_res, sc->sc_irq_handle);
+	sc->sc_irq_handle = NULL;
 fail_irq:
 	bus_release_resource(dev, SYS_RES_IRQ, sc->sc_irq_rid, sc->sc_irq_res);
 	if (sc->sc_msi)
