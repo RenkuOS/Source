@@ -28,6 +28,8 @@ struct b43ac_pci_ctx {
 	irq_handler_t irq_handler;
 	irq_handler_t irq_thread_fn;
 	void *irq_dev_id;
+	int32_t irq_active;
+	bool irq_stopping;
 
 	/* Registered mac80211 hw & STA vif/sta state */
 	struct ieee80211_hw *hw;
@@ -42,7 +44,8 @@ struct b43ac_pci_ctx {
 	bool chan_switching;
 	unsigned int rx_filter;
 
-	/* Hardware CCMP key slots (fixed storage so hw_key pointers never dangle) */
+	/* Hardware CCMP key slots (guarded by key_lock; copied per-skb on TX) */
+	spinlock_t key_lock;
 	struct b43ac_hw_key_slot ptk_slot;
 	struct b43ac_hw_key_slot gtk_slots[4];
 

@@ -55,6 +55,14 @@ On a Linux or BSD host (or any system with `b43-fwcutter` >= 019 installed):
    `/boot/system/non-packaged/data/firmware/broadcom43xxac/` or
    `/boot/system/data/firmware/broadcom43xxac/` are picked up automatically.
 
+## Packaging
+
+`broadcom43xxac` is packaged as the standalone optional package
+`broadcom43xxac_wifi.hpkg` (see `src/data/package_infos/generic/broadcom43xxac_wifi`,
+`build/jam/packages/Broadcom43xxAcWifi`, `build/jam/HaikuPackages`, and
+`build/jam/repositories/Renku`) and is intentionally excluded from `haiku.hpkg`
+and default `HaikuImage` builds per `DECISIONS.md` D3.
+
 ## Unit Tests
 
 Host C99 unit tests (VHT MCS/rate tables, fallback ladder, RSSI clamping,

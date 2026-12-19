@@ -46,6 +46,7 @@ struct sk_buff {
 	struct skb_shared_info shinfo;
 	void *haiku_cookie;
 	int16_t pool_slot;
+	u8 hw_key_buf[64] __aligned(8);
 };
 
 struct sk_buff_head {

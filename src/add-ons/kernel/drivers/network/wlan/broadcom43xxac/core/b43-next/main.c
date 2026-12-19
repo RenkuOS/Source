@@ -8391,6 +8391,8 @@ static int b43_one_core_attach(struct b43_bus_dev *dev, struct b43_wl *wl)
 	wldev->bad_frames_preempt = modparam_bad_frames_preempt;
 	INIT_LIST_HEAD(&wldev->list);
 	init_completion(&wldev->fw_load_complete);
+	if (wldev->fw_load_complete.sem == NULL)
+		return -ENOMEM;
 	ratelimit_state_init(&wldev->txerr_dump_rs,
 			     B43_AC_TXERR_DUMP_INTERVAL, 1);
 	ratelimit_set_flags(&wldev->txerr_dump_rs, RATELIMIT_MSG_ON_RELEASE);

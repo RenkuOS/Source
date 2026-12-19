@@ -17,6 +17,8 @@
 #include <sys/rman.h>
 #include <sys/socket.h>
 #include <sys/mbuf.h>
+#include <sys/sx.h>
+#include <sys/taskqueue.h>
 #include <sys/firmware.h>
 
 #include <machine/bus.h>
@@ -31,6 +33,7 @@
 #include <net80211/ieee80211_var.h>
 #include <net80211/ieee80211_radiotap.h>
 #include <net80211/ieee80211_ratectl.h>
+#include <net80211/ieee80211_vht.h>
 
 #include <dev/pci/pcivar.h>
 #include <dev/pci/pcireg.h>
@@ -56,6 +59,7 @@ struct b43ac_softc {
 	device_t             sc_dev;
 	struct ieee80211com  sc_ic;
 	struct mtx           sc_mtx;
+	struct sx            sc_state_sx;
 
 	int                  sc_mem_rid;
 	struct resource     *sc_mem_res;
@@ -68,16 +72,19 @@ struct b43ac_softc {
 	struct b43ac_hw_caps sc_caps;
 	bool                 sc_caps_ready;
 	bool                 sc_running;
+	bool                 sc_detaching;
 	bool                 sc_scanning;
 
-	/* Hardware CCMP key tracking & TX A-MPDU hooks */
-	bool                 sc_hw_ptk_active;
-	uint8_t              sc_hw_gtk_mask;
+	/* Deferred TX queue & A-MPDU hooks */
+	struct mbufq         sc_txq;
+	struct task          sc_tx_task;
 	int                (*sc_addba_response)(struct ieee80211_node *,
 	                        struct ieee80211_tx_ampdu *, int, int, int);
 	void               (*sc_addba_stop)(struct ieee80211_node *,
 	                        struct ieee80211_tx_ampdu *);
 };
+
+static void b43ac_tx_task_cb(void *arg, int pending);
 
 static const struct b43ac_pci_dev_entry {
 	uint16_t    vid;
@@ -88,8 +95,10 @@ static const struct b43ac_pci_dev_entry {
 	{ B43AC_PCI_VENDOR_BROADCOM, 0x43b1, "Broadcom BCM4352 802.11ac Wireless LAN" },
 	{ B43AC_PCI_VENDOR_BROADCOM, 0x43b3, "Broadcom BCM4352 802.11ac Wireless LAN" },
 	{ B43AC_PCI_VENDOR_BROADCOM, 0x4360, "Broadcom BCM4360 802.11ac Wireless LAN" },
-	{ B43AC_PCI_VENDOR_BROADCOM, 0x43a9, "Broadcom BCM4352 802.11ac Wireless LAN" },
-	{ B43AC_PCI_VENDOR_BROADCOM, 0x43aa, "Broadcom BCM4352 802.11ac Wireless LAN" },
+	/*
+	 * Single-band / alternate-revision PCI IDs (0x43a1, 0x43a2, 0x43b2) are
+	 * intentionally omitted until they can be verified on real hardware.
+	 */
 	{ 0, 0, NULL }
 };
 
@@ -146,6 +155,41 @@ b43ac_cb_hw_registered(void *fbsd_dev, const struct b43ac_hw_caps *caps)
 }
 
 static void
+b43ac_drain_txq_drop(struct b43ac_softc *sc)
+{
+	struct mbufq drop;
+	struct mbuf *m;
+
+	mbufq_init(&drop, IFQ_MAXLEN);
+	mtx_lock(&sc->sc_mtx);
+	mbufq_concat(&drop, &sc->sc_txq);
+	mtx_unlock(&sc->sc_mtx);
+
+	while ((m = mbufq_dequeue(&drop)) != NULL) {
+		struct ieee80211_node *ni =
+			(struct ieee80211_node *)m->m_pkthdr.rcvif;
+		m->m_pkthdr.rcvif = NULL;
+		if (ni != NULL)
+			ieee80211_free_node(ni);
+		m_freem(m);
+	}
+}
+
+static void
+b43ac_kick_txq(struct b43ac_softc *sc)
+{
+	bool schedule;
+
+	mtx_lock(&sc->sc_mtx);
+	schedule = sc->sc_running && !sc->sc_detaching &&
+		!mbufq_empty(&sc->sc_txq);
+	mtx_unlock(&sc->sc_mtx);
+
+	if (schedule)
+		taskqueue_enqueue(taskqueue_thread, &sc->sc_tx_task);
+}
+
+static void
 b43ac_cb_rx_frame(void *fbsd_dev, const uint8_t *data, size_t len,
 	int rssi_dbm, int noise_dbm, int freq_mhz, uint32_t flags)
 {
@@ -156,27 +200,10 @@ b43ac_cb_rx_frame(void *fbsd_dev, const uint8_t *data, size_t len,
 	struct ieee80211_frame_min *wh;
 	int rssi_rel;
 	(void)freq_mhz;
-	(void)flags;
 
-	if (!sc->sc_running || len < sizeof(struct ieee80211_frame_min))
+	if (!__atomic_load_n(&sc->sc_running, __ATOMIC_ACQUIRE) ||
+	    len < sizeof(struct ieee80211_frame_min))
 		return;
-
-	/*
-	 * Guard against passing an un-decrypted protected data frame into
-	 * net80211 when a hardware CCMP key is active (ccmp_decap skips SW
-	 * decrypt when IEEE80211_KEY_SWDECRYPT is clear).
-	 */
-	if (len >= sizeof(struct ieee80211_frame)) {
-		const struct ieee80211_frame *f = (const struct ieee80211_frame *)data;
-		if ((f->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA &&
-		    (f->i_fc[1] & IEEE80211_FC1_PROTECTED) != 0 &&
-		    (flags & B43AC_RX_FLAG_DECRYPTED) == 0) {
-			bool is_mc = IEEE80211_IS_MULTICAST(f->i_addr1);
-			if ((!is_mc && sc->sc_hw_ptk_active) ||
-			    (is_mc && sc->sc_hw_gtk_mask != 0))
-				return;
-		}
-	}
 
 	m = m_get2((int)len, M_NOWAIT, MT_DATA, M_PKTHDR);
 	if (m == NULL)
@@ -190,6 +217,49 @@ b43ac_cb_rx_frame(void *fbsd_dev, const uint8_t *data, size_t len,
 
 	wh = mtod(m, struct ieee80211_frame_min *);
 	ni = ieee80211_find_rxnode(ic, wh);
+
+	/*
+	 * Guard against passing an un-decrypted protected data frame into
+	 * net80211 when net80211 relies on hardware decryption for the key
+	 * (IEEE80211_KEY_SWDECRYPT clear).
+	 */
+	if (len >= sizeof(struct ieee80211_frame)) {
+		const struct ieee80211_frame *f =
+			(const struct ieee80211_frame *)wh;
+		bool is_prot_data =
+			((f->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA) &&
+			((f->i_fc[1] & IEEE80211_FC1_PROTECTED) != 0);
+		if (is_prot_data && (flags & B43AC_RX_FLAG_DECRYPTED) == 0) {
+			bool key_defined = false;
+			bool sw_decrypt = false;
+			if (ni != NULL && ni->ni_vap != NULL) {
+				int hdrlen = ieee80211_hdrsize(f);
+				const struct ieee80211_key *k = NULL;
+				if (IEEE80211_IS_MULTICAST(f->i_addr1) ||
+				    IEEE80211_KEY_UNDEFINED(&ni->ni_ucastkey)) {
+					if ((int)len >= hdrlen + IEEE80211_WEP_IVLEN + 1) {
+						uint8_t keyid = data[hdrlen + IEEE80211_WEP_IVLEN];
+						k = &ni->ni_vap->iv_nw_keys[keyid >> 6];
+					}
+				} else {
+					k = &ni->ni_ucastkey;
+				}
+				if (k != NULL && !IEEE80211_KEY_UNDEFINED(k)) {
+					uint32_t kflags = __atomic_load_n(&k->wk_flags,
+						__ATOMIC_ACQUIRE);
+					key_defined = true;
+					sw_decrypt = (kflags & IEEE80211_KEY_SWDECRYPT) != 0;
+				}
+			}
+			if (b43ac_rx_drop_undecrypted(true, false, key_defined, sw_decrypt)) {
+				if (ni != NULL)
+					ieee80211_free_node(ni);
+				m_freem(m);
+				return;
+			}
+		}
+	}
+
 	if (ni != NULL) {
 		if ((ni->ni_flags & (IEEE80211_NODE_HT | IEEE80211_NODE_VHT)) != 0)
 			m->m_flags |= M_AMPDU;
@@ -203,8 +273,8 @@ b43ac_cb_rx_frame(void *fbsd_dev, const uint8_t *data, size_t len,
 static void
 b43ac_cb_tx_done(void *fbsd_dev, void *cookie_ptr, bool acked, uint8_t retries)
 {
+	struct b43ac_softc *sc = (struct b43ac_softc *)fbsd_dev;
 	struct b43ac_tx_cookie *cookie = (struct b43ac_tx_cookie *)cookie_ptr;
-	(void)fbsd_dev;
 
 	if (cookie == NULL)
 		return;
@@ -231,6 +301,9 @@ b43ac_cb_tx_done(void *fbsd_dev, void *cookie_ptr, bool acked, uint8_t retries)
 	}
 
 	free(cookie, M_DEVBUF);
+
+	if (sc != NULL && sc->sc_core != NULL && !b43ac_core_tx_busy(sc->sc_core))
+		b43ac_kick_txq(sc);
 }
 
 static void
@@ -242,7 +315,9 @@ b43ac_cb_stop_queues(void *fbsd_dev)
 static void
 b43ac_cb_wake_queues(void *fbsd_dev)
 {
-	(void)fbsd_dev;
+	struct b43ac_softc *sc = (struct b43ac_softc *)fbsd_dev;
+	if (sc != NULL)
+		b43ac_kick_txq(sc);
 }
 
 /* =========================================================================
@@ -350,20 +425,19 @@ b43ac_select_tx_rate(struct ieee80211com *ic, struct ieee80211_node *ni,
 		return;
 
 	if (txp->is_vht) {
-		if (IEEE80211_IS_CHAN_VHT80(ic->ic_curchan) &&
-		    ni->ni_chw != NET80211_STA_RX_BW_20) {
+		if (ni != NULL && ieee80211_vht_check_tx_bw(ni, NET80211_STA_RX_BW_80)) {
 			txp->bw_mhz = 80;
 			txp->short_gi = (ni->ni_vhtcap & IEEE80211_VHTCAP_SHORT_GI_80) != 0;
-		} else if ((IEEE80211_IS_CHAN_VHT40(ic->ic_curchan) ||
-		            IEEE80211_IS_CHAN_HT40(ic->ic_curchan)) &&
-		           ni->ni_chw != NET80211_STA_RX_BW_20) {
+		} else if (ni != NULL && ieee80211_vht_check_tx_bw(ni, NET80211_STA_RX_BW_40)) {
 			txp->bw_mhz = 40;
 			txp->short_gi = (ni->ni_htcap & IEEE80211_HTCAP_SHORTGI40) != 0;
 		} else {
 			txp->bw_mhz = 20;
-			txp->short_gi = (ni->ni_htcap & IEEE80211_HTCAP_SHORTGI20) != 0;
+			txp->short_gi = (ni != NULL &&
+				(ni->ni_htcap & IEEE80211_HTCAP_SHORTGI20) != 0);
 		}
-		txp->use_ldpc = (ni->ni_vhtcap & IEEE80211_VHTCAP_RXLDPC) != 0;
+		txp->use_ldpc = (ni != NULL &&
+			(ni->ni_vhtcap & IEEE80211_VHTCAP_RXLDPC) != 0);
 	} else if (txp->is_ht) {
 		if (IEEE80211_IS_CHAN_HT40(ic->ic_curchan) &&
 		    ni->ni_chw == NET80211_STA_RX_BW_40) {
@@ -383,11 +457,13 @@ b43ac_select_tx_rate(struct ieee80211com *ic, struct ieee80211_node *ni,
 
 static int
 b43ac_send_mbuf(struct b43ac_softc *sc, struct ieee80211_node *ni,
-	struct mbuf *m, const struct ieee80211_bpf_params *params, bool is_raw)
+	struct mbuf *m, const struct ieee80211_bpf_params *params, bool is_raw,
+	bool allow_queue)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ieee80211_frame *wh;
-	struct mbuf *m_lin;
+	uint8_t *lin = NULL;
+	const uint8_t *tx_buf;
 	struct b43ac_tx_params txp;
 	struct b43ac_tx_cookie *cookie;
 	int8_t hw_key_idx = B43AC_HW_KEY_NONE;
@@ -399,33 +475,49 @@ b43ac_send_mbuf(struct b43ac_softc *sc, struct ieee80211_node *ni,
 	 * Ownership contracts in FreeBSD/Haiku net80211:
 	 * - ic_transmit (!is_raw): on non-zero return, ieee80211_parent_xmitpkt()
 	 *   reads m->m_pkthdr.rcvif, frees ni and m, and bumps OERRORS. So early
-	 *   rejects must leave m and m->m_pkthdr.rcvif intact; once m is mutated
-	 *   (e.g. crypto_encap/m_defrag), we own it and return 0 on failure.
+	 *   rejects must leave m and m->m_pkthdr.rcvif intact; returning 0 after
+	 *   queuing into sc_txq transfers ownership to sc_txq; once m is mutated
+	 *   (e.g. crypto_encap), we own it and return 0 on failure.
 	 * - ic_raw_xmit (is_raw): on non-zero return, ieee80211_raw_output()
 	 *   frees ni (NOT m), so we free m only and return the error.
 	 */
-	if (!sc->sc_running || sc->sc_core == NULL) {
+	if (!__atomic_load_n(&sc->sc_running, __ATOMIC_ACQUIRE) ||
+	    sc->sc_core == NULL) {
 		if (is_raw)
 			m_freem(m);
 		return ENETDOWN;
 	}
 
+	if (m->m_pkthdr.len <= 0 || m->m_pkthdr.len > 4096 ||
+	    m->m_len < (int)sizeof(struct ieee80211_frame_min)) {
+		if (is_raw)
+			m_freem(m);
+		return EMSGSIZE;
+	}
+
 	/*
 	 * Apply TX backpressure BEFORE assigning BA sequence numbers or CCMP
-	 * packet numbers, so dropped frames never create sequence-space holes.
+	 * packet numbers, so queued/deferred frames never create sequence-space holes.
 	 */
 	wh = mtod(m, struct ieee80211_frame *);
-	is_data_frame = (m->m_len >= 1) &&
-		((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA);
+	is_data_frame = ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA);
 	if (b43ac_should_defer_tx(
 	        __atomic_load_n(&sc->sc_scanning, __ATOMIC_ACQUIRE) ||
-	            (ic->ic_flags & IEEE80211_F_SCAN) != 0 ||
 	            b43ac_core_tx_paused(sc->sc_core),
-	        is_raw, is_data_frame))
-		return ENOBUFS;
-	if (!is_raw && is_data_frame && (m->m_flags & M_EAPOL) == 0 &&
-	    b43ac_core_tx_busy(sc->sc_core))
-		return ENOBUFS;
+	        is_raw, is_data_frame && (m->m_flags & M_EAPOL) == 0) ||
+	    (!is_raw && is_data_frame && (m->m_flags & M_EAPOL) == 0 &&
+	        b43ac_core_tx_busy(sc->sc_core))) {
+		if (!allow_queue || is_raw)
+			return ENOBUFS;
+		mtx_lock(&sc->sc_mtx);
+		if (!sc->sc_running || sc->sc_detaching) {
+			mtx_unlock(&sc->sc_mtx);
+			return ENETDOWN;
+		}
+		err = (mbufq_enqueue(&sc->sc_txq, m) == 0) ? 0 : ENOBUFS;
+		mtx_unlock(&sc->sc_mtx);
+		return err;
+	}
 
 	/* Point of no return for ic_transmit: we now own m and ni. */
 	if (!is_raw)
@@ -459,15 +551,9 @@ b43ac_send_mbuf(struct b43ac_softc *sc, struct ieee80211_node *ni,
 		wh = mtod(m, struct ieee80211_frame *);
 	}
 
-	/* Linearize mbuf chain for contiguous copy into Linux sk_buff */
-	if (m->m_next != NULL) {
-		m_lin = m_defrag(m, M_NOWAIT);
-		if (m_lin == NULL) {
-			err = ENOBUFS;
-			goto fail_consumed;
-		}
-		m = m_lin;
-		wh = mtod(m, struct ieee80211_frame *);
+	if (m->m_pkthdr.len <= 0 || m->m_pkthdr.len > 4096) {
+		err = EMSGSIZE;
+		goto fail_consumed;
 	}
 
 	memset(&txp, 0, sizeof(txp));
@@ -485,8 +571,22 @@ b43ac_send_mbuf(struct b43ac_softc *sc, struct ieee80211_node *ni,
 	b43ac_select_tx_rate(ic, ni, wh, params, (uint32_t)m->m_pkthdr.len,
 		is_ampdu_mpdu, &txp);
 
+	if (m->m_next == NULL && m->m_len >= m->m_pkthdr.len) {
+		tx_buf = mtod(m, const uint8_t *);
+	} else {
+		/* Multi-mbuf chains (including > 2048 B frames) must be copied cleanly. */
+		lin = malloc((size_t)m->m_pkthdr.len, M_DEVBUF, M_NOWAIT);
+		if (lin == NULL) {
+			err = ENOBUFS;
+			goto fail_consumed;
+		}
+		m_copydata(m, 0, m->m_pkthdr.len, (caddr_t)lin);
+		tx_buf = lin;
+	}
+
 	cookie = malloc(sizeof(*cookie), M_DEVBUF, M_NOWAIT | M_ZERO);
 	if (cookie == NULL) {
+		free(lin, M_DEVBUF);
 		err = ENOMEM;
 		goto fail_consumed;
 	}
@@ -495,11 +595,12 @@ b43ac_send_mbuf(struct b43ac_softc *sc, struct ieee80211_node *ni,
 	cookie->pktlen = m->m_pkthdr.len;
 	cookie->is_data = !txp.is_mgmt && !txp.no_ack;
 
-	err = b43ac_core_tx(sc->sc_core, mtod(m, const uint8_t *),
+	err = b43ac_core_tx(sc->sc_core, tx_buf,
 		(size_t)m->m_pkthdr.len, &txp, cookie);
+	free(lin, M_DEVBUF);
 	if (err != 0) {
 		free(cookie, M_DEVBUF);
-		err = (err == -ENOBUFS) ? ENOBUFS : EIO;
+		err = (err == B43AC_ERR_NOBUFS) ? ENOBUFS : EIO;
 		goto fail_consumed;
 	}
 
@@ -522,7 +623,7 @@ b43ac_transmit(struct ieee80211com *ic, struct mbuf *m)
 {
 	struct b43ac_softc *sc = ic->ic_softc;
 	struct ieee80211_node *ni = (struct ieee80211_node *)m->m_pkthdr.rcvif;
-	return b43ac_send_mbuf(sc, ni, m, NULL, false);
+	return b43ac_send_mbuf(sc, ni, m, NULL, false, true);
 }
 
 static int
@@ -530,7 +631,65 @@ b43ac_raw_xmit(struct ieee80211_node *ni, struct mbuf *m,
 	const struct ieee80211_bpf_params *params)
 {
 	struct b43ac_softc *sc = ni->ni_ic->ic_softc;
-	return b43ac_send_mbuf(sc, ni, m, params, true);
+	return b43ac_send_mbuf(sc, ni, m, params, true, false);
+}
+
+static void
+b43ac_tx_task_cb(void *arg, int pending)
+{
+	struct b43ac_softc *sc = (struct b43ac_softc *)arg;
+	(void)pending;
+
+	for (;;) {
+		struct mbuf *m;
+		struct ieee80211_node *ni;
+		bool running;
+		int err;
+
+		mtx_lock(&sc->sc_mtx);
+		running = sc->sc_running && !sc->sc_detaching &&
+			sc->sc_core != NULL;
+		m = mbufq_dequeue(&sc->sc_txq);
+		if (m == NULL) {
+			mtx_unlock(&sc->sc_mtx);
+			break;
+		}
+		mtx_unlock(&sc->sc_mtx);
+
+		ni = (struct ieee80211_node *)m->m_pkthdr.rcvif;
+		if (!running) {
+			m->m_pkthdr.rcvif = NULL;
+			if (ni != NULL)
+				ieee80211_free_node(ni);
+			m_freem(m);
+			continue;
+		}
+
+		err = b43ac_send_mbuf(sc, ni, m, NULL, false, false);
+		if (err == ENOBUFS) {
+			mtx_lock(&sc->sc_mtx);
+			if (sc->sc_running && !sc->sc_detaching) {
+				mbufq_prepend(&sc->sc_txq, m);
+				mtx_unlock(&sc->sc_mtx);
+				break;
+			}
+			mtx_unlock(&sc->sc_mtx);
+			m->m_pkthdr.rcvif = NULL;
+			if (ni != NULL)
+				ieee80211_free_node(ni);
+			m_freem(m);
+			break;
+		}
+		if (err != 0) {
+			m->m_pkthdr.rcvif = NULL;
+			if (ni != NULL) {
+				if (ni->ni_vap != NULL && ni->ni_vap->iv_ifp != NULL)
+					if_inc_counter(ni->ni_vap->iv_ifp, IFCOUNTER_OERRORS, 1);
+				ieee80211_free_node(ni);
+			}
+			m_freem(m);
+		}
+	}
 }
 
 /* =========================================================================
@@ -547,6 +706,7 @@ b43ac_getradiocaps(struct ieee80211com *ic, int maxchans, int *nchans,
 	uint8_t ch5g[48];
 	int n2 = 0, n5 = 0;
 	uint32_t i;
+	int k;
 
 	for (i = 0; i < sc->sc_caps.n_channels; i++) {
 		const struct b43ac_channel_info *ci = &sc->sc_caps.channels[i];
@@ -578,6 +738,24 @@ b43ac_getradiocaps(struct ieee80211com *ic, int maxchans, int *nchans,
 		setbit(bands, IEEE80211_MODE_11NG);
 		ieee80211_add_channel_list_2ghz(chans, maxchans, nchans,
 			ch2g, n2, bands, NET80211_CBW_FLAG_HT40);
+	}
+
+	/* Preserve passive-scan (NO_IR) and DFS regulatory flags. Since the
+	 * Linux compat layer has no regulatory DB, also apply conservative
+	 * PASSIVE / DFS defaults for 2.4 GHz ch12-13 and 5 GHz UNII-2 (52-144). */
+	for (k = 0; k < *nchans; k++) {
+		uint32_t rflags = b43ac_chan_default_reg_flags(chans[k].ic_ieee);
+		for (i = 0; i < sc->sc_caps.n_channels; i++) {
+			const struct b43ac_channel_info *ci = &sc->sc_caps.channels[i];
+			if (ci->hw_value == chans[k].ic_ieee) {
+				rflags |= ci->flags;
+				break;
+			}
+		}
+		if ((rflags & B43AC_CHAN_FLAG_NO_IR) != 0)
+			chans[k].ic_flags |= IEEE80211_CHAN_PASSIVE;
+		if ((rflags & B43AC_CHAN_FLAG_RADAR) != 0)
+			chans[k].ic_flags |= IEEE80211_CHAN_DFS | IEEE80211_CHAN_PASSIVE;
 	}
 }
 
@@ -623,6 +801,7 @@ b43ac_scan_end(struct ieee80211com *ic)
 	if (sc->sc_core != NULL)
 		b43ac_core_scan_end(sc->sc_core);
 	__atomic_store_n(&sc->sc_scanning, false, __ATOMIC_RELEASE);
+	b43ac_kick_txq(sc);
 }
 
 static void
@@ -693,21 +872,23 @@ b43ac_key_set(struct ieee80211vap *vap, const struct ieee80211_key *k)
 	    k->wk_cipher->ic_cipher != IEEE80211_CIPHER_AES_CCM)
 		return 1;
 
-	if (!sc->sc_running || sc->sc_core == NULL)
-		return 0;
+	if (!__atomic_load_n(&sc->sc_running, __ATOMIC_ACQUIRE) ||
+	    sc->sc_core == NULL) {
+		struct ieee80211_key *wk = __DECONST(struct ieee80211_key *, k);
+		wk->wk_flags |= IEEE80211_KEY_SWCRYPT;
+		return 1;
+	}
 
 	pairwise = !ieee80211_is_key_global(vap, k);
 	idx = pairwise ? 0 : (uint8_t)k->wk_keyix;
 
 	err = b43ac_core_set_key(sc->sc_core, true, pairwise, idx,
 		k->wk_key, k->wk_keylen, k->wk_macaddr);
-	if (err != 0)
-		return 0;
-
-	if (pairwise)
-		sc->sc_hw_ptk_active = true;
-	else if (idx < 4)
-		sc->sc_hw_gtk_mask |= (uint8_t)(1U << idx);
+	if (err != 0) {
+		struct ieee80211_key *wk = __DECONST(struct ieee80211_key *, k);
+		wk->wk_flags |= IEEE80211_KEY_SWCRYPT;
+		return 1;
+	}
 
 	return 1;
 }
@@ -726,11 +907,6 @@ b43ac_key_delete(struct ieee80211vap *vap, const struct ieee80211_key *k)
 
 	pairwise = !ieee80211_is_key_global(vap, k);
 	idx = pairwise ? 0 : (uint8_t)k->wk_keyix;
-
-	if (pairwise)
-		sc->sc_hw_ptk_active = false;
-	else if (idx < 4)
-		sc->sc_hw_gtk_mask &= (uint8_t)~(1U << idx);
 
 	if (sc->sc_core != NULL)
 		b43ac_core_set_key(sc->sc_core, false, pairwise, idx,
@@ -773,24 +949,35 @@ b43ac_parent(struct ieee80211com *ic)
 {
 	struct b43ac_softc *sc = ic->ic_softc;
 	bool startall = false;
+	bool stop_core = false;
 
+	sx_xlock(&sc->sc_state_sx);
 	if (ic->ic_nrunning > 0) {
-		if (!sc->sc_running) {
+		if (!sc->sc_detaching && !sc->sc_running) {
 			if (b43ac_core_start(sc->sc_core, ic->ic_macaddr) == 0) {
-				sc->sc_running = true;
+				mtx_lock(&sc->sc_mtx);
+				__atomic_store_n(&sc->sc_running, true, __ATOMIC_RELEASE);
+				mtx_unlock(&sc->sc_mtx);
 				b43ac_set_channel(ic);
 				startall = true;
 			}
-		} else {
+		} else if (sc->sc_running) {
 			b43ac_update_promisc(ic);
 		}
-	} else if (sc->sc_running) {
-		sc->sc_running = false;
-		__atomic_store_n(&sc->sc_scanning, false, __ATOMIC_RELEASE);
-		sc->sc_hw_ptk_active = false;
-		sc->sc_hw_gtk_mask = 0;
-		b43ac_core_stop(sc->sc_core);
+	} else {
+		mtx_lock(&sc->sc_mtx);
+		if (sc->sc_running) {
+			__atomic_store_n(&sc->sc_running, false, __ATOMIC_RELEASE);
+			stop_core = true;
+		}
+		mtx_unlock(&sc->sc_mtx);
+		if (stop_core) {
+			__atomic_store_n(&sc->sc_scanning, false, __ATOMIC_RELEASE);
+			b43ac_drain_txq_drop(sc);
+			b43ac_core_stop(sc->sc_core);
+		}
 	}
+	sx_xunlock(&sc->sc_state_sx);
 
 	if (startall)
 		ieee80211_start_all(ic);
@@ -802,19 +989,25 @@ b43ac_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 	struct b43ac_vap *bvp = B43AC_VAP(vap);
 	struct ieee80211com *ic = vap->iv_ic;
 	struct b43ac_softc *sc = ic->ic_softc;
+	enum ieee80211_state ostate = vap->iv_state;
+	struct b43ac_assoc_params ap;
+	bool do_assoc = false;
+	bool do_teardown = false;
 	int err;
+
+	IEEE80211_LOCK_ASSERT(ic);
 
 	err = bvp->bv_newstate(vap, nstate, arg);
 	if (err != 0)
 		return err;
 
-	if (sc->sc_core == NULL || !sc->sc_running)
+	if (sc->sc_core == NULL ||
+	    !__atomic_load_n(&sc->sc_running, __ATOMIC_ACQUIRE))
 		return 0;
 
 	if (nstate == IEEE80211_S_RUN) {
 		struct ieee80211_node *ni = vap->iv_bss;
 		if (ni != NULL) {
-			struct b43ac_assoc_params ap;
 			memset(&ap, 0, sizeof(ap));
 			ap.assoc = true;
 			IEEE80211_ADDR_COPY(ap.bssid, ni->ni_bssid);
@@ -829,13 +1022,26 @@ b43ac_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 			ap.is_vht = (ni->ni_flags & IEEE80211_NODE_VHT) != 0;
 			ap.vht_cap_info = ni->ni_vhtcap;
 			ap.vht_rx_mcs_map = ni->ni_vht_mcsinfo.rx_mcs_map;
+			do_assoc = true;
+		}
+	} else if (b43ac_newstate_needs_teardown(ostate == IEEE80211_S_RUN,
+		    nstate == IEEE80211_S_INIT || nstate == IEEE80211_S_SCAN,
+		    nstate == IEEE80211_S_RUN)) {
+		do_teardown = true;
+	}
+
+	if (do_assoc || do_teardown) {
+		/* Drop IEEE80211_LOCK around blocking HW flush / wl->mutex calls
+		 * so the RX/TX-completion path never deadlocks against newstate. */
+		IEEE80211_UNLOCK(ic);
+		if (do_assoc) {
 			b43ac_set_channel(ic);
 			b43ac_core_set_assoc(sc->sc_core, &ap);
+		} else {
+			b43ac_drain_txq_drop(sc);
+			b43ac_core_set_assoc(sc->sc_core, NULL);
 		}
-	} else if (nstate == IEEE80211_S_INIT || nstate == IEEE80211_S_SCAN) {
-		sc->sc_hw_ptk_active = false;
-		sc->sc_hw_gtk_mask = 0;
-		b43ac_core_set_assoc(sc->sc_core, NULL);
+		IEEE80211_LOCK(ic);
 	}
 
 	return 0;
@@ -950,6 +1156,9 @@ b43ac_pci_attach(device_t dev)
 
 	sc->sc_dev = dev;
 	mtx_init(&sc->sc_mtx, device_get_nameunit(dev), MTX_NETWORK_LOCK, MTX_DEF);
+	sx_init(&sc->sc_state_sx, "b43ac_state");
+	mbufq_init(&sc->sc_txq, IFQ_MAXLEN);
+	TASK_INIT(&sc->sc_tx_task, 0, b43ac_tx_task_cb, sc);
 
 	pci_enable_busmaster(dev);
 
@@ -1012,9 +1221,13 @@ b43ac_pci_attach(device_t dev)
 	pinfo.on_wake_queues = b43ac_cb_wake_queues;
 
 	sc->sc_core = b43ac_core_attach_pci(&pinfo);
-	if (sc->sc_core == NULL || !sc->sc_caps_ready) {
+	if (sc->sc_core == NULL) {
 		device_printf(dev, "b43ac core attach failed\n");
 		goto fail_intr;
+	}
+	if (!sc->sc_caps_ready) {
+		device_printf(dev, "b43ac core capabilities unavailable\n");
+		goto fail_core;
 	}
 
 	/* Attach to FreeBSD net80211 stack */
@@ -1029,8 +1242,7 @@ b43ac_pci_attach(device_t dev)
 		IEEE80211_C_SHSLOT |
 		IEEE80211_C_SHPREAMBLE |
 		IEEE80211_C_WPA |
-		IEEE80211_C_WME |
-		IEEE80211_C_BGSCAN;
+		IEEE80211_C_WME;
 
 	/* Hardware WPA2-CCMP offload (WEP/TKIP stay in software) */
 	ic->ic_cryptocaps = IEEE80211_CRYPTO_AES_CCM;
@@ -1098,10 +1310,14 @@ b43ac_pci_attach(device_t dev)
 	return 0;
 
 fail_core:
+	bus_teardown_intr(dev, sc->sc_irq_res, sc->sc_irq_handle);
+	sc->sc_irq_handle = NULL;
 	b43ac_core_detach_pci(sc->sc_core);
 	sc->sc_core = NULL;
+	goto fail_irq;
 fail_intr:
 	bus_teardown_intr(dev, sc->sc_irq_res, sc->sc_irq_handle);
+	sc->sc_irq_handle = NULL;
 fail_irq:
 	bus_release_resource(dev, SYS_RES_IRQ, sc->sc_irq_rid, sc->sc_irq_res);
 	if (sc->sc_msi)
@@ -1109,6 +1325,8 @@ fail_irq:
 fail_mem:
 	bus_release_resource(dev, SYS_RES_MEMORY, sc->sc_mem_rid, sc->sc_mem_res);
 fail_mtx:
+	b43ac_drain_txq_drop(sc);
+	sx_destroy(&sc->sc_state_sx);
 	mtx_destroy(&sc->sc_mtx);
 	return ENXIO;
 }
@@ -1118,11 +1336,22 @@ b43ac_pci_detach(device_t dev)
 {
 	struct b43ac_softc *sc = device_get_softc(dev);
 	struct ieee80211com *ic = &sc->sc_ic;
+	bool stop_core = false;
 
+	sx_xlock(&sc->sc_state_sx);
+	mtx_lock(&sc->sc_mtx);
+	sc->sc_detaching = true;
 	if (sc->sc_running) {
-		sc->sc_running = false;
-		b43ac_core_stop(sc->sc_core);
+		__atomic_store_n(&sc->sc_running, false, __ATOMIC_RELEASE);
+		stop_core = true;
 	}
+	mtx_unlock(&sc->sc_mtx);
+	if (stop_core)
+		b43ac_core_stop(sc->sc_core);
+	sx_xunlock(&sc->sc_state_sx);
+
+	b43ac_drain_txq_drop(sc);
+	taskqueue_drain(taskqueue_thread, &sc->sc_tx_task);
 
 	ieee80211_ifdetach(ic);
 
@@ -1140,6 +1369,7 @@ b43ac_pci_detach(device_t dev)
 	if (sc->sc_msi)
 		pci_release_msi(dev);
 	bus_release_resource(dev, SYS_RES_MEMORY, sc->sc_mem_rid, sc->sc_mem_res);
+	sx_destroy(&sc->sc_state_sx);
 	mtx_destroy(&sc->sc_mtx);
 
 	return 0;
@@ -1149,10 +1379,20 @@ static int
 b43ac_pci_shutdown(device_t dev)
 {
 	struct b43ac_softc *sc = device_get_softc(dev);
+	bool stop_core = false;
+
+	sx_xlock(&sc->sc_state_sx);
+	mtx_lock(&sc->sc_mtx);
+	sc->sc_detaching = true;
 	if (sc->sc_running) {
-		sc->sc_running = false;
-		b43ac_core_stop(sc->sc_core);
+		__atomic_store_n(&sc->sc_running, false, __ATOMIC_RELEASE);
+		stop_core = true;
 	}
+	mtx_unlock(&sc->sc_mtx);
+	if (stop_core)
+		b43ac_core_stop(sc->sc_core);
+	sx_xunlock(&sc->sc_state_sx);
+	b43ac_drain_txq_drop(sc);
 	return 0;
 }
 

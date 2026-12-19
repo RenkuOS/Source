@@ -8,34 +8,98 @@
 
 #include <KernelExport.h>
 #include <OS.h>
+struct kernel_args;
+#include <heap.h>
+#include <interrupts.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+
+void *
+haiku_malloc_flags(size_t size, bool atomic)
+{
+	if (!are_interrupts_enabled()) {
+		static volatile int32 sIrqAllocWarned = 0;
+		if (__atomic_exchange_n(&sIrqAllocWarned, 1, __ATOMIC_RELAXED) == 0) {
+			dprintf("b43ac: BUG: memory allocation attempted with interrupts "
+				"disabled (size=%zu, atomic=%d)\n", size, atomic ? 1 : 0);
+		}
+		return NULL;
+	}
+	uint32 flags = atomic
+		? (HEAP_DONT_WAIT_FOR_MEMORY | HEAP_DONT_LOCK_KERNEL_SPACE) : 0;
+	return malloc_etc(size ? size : 1, flags);
+}
 
 
 void *
 haiku_malloc(size_t size)
 {
-	return malloc(size ? size : 1);
+	return haiku_malloc_flags(size, false);
+}
+
+
+void *
+haiku_calloc_flags(size_t n, size_t size, bool atomic)
+{
+	size_t count = n ? n : 1;
+	size_t elem = size ? size : 1;
+	if (count > ((size_t)-1) / elem)
+		return NULL;
+	size_t total = count * elem;
+	void *ptr = haiku_malloc_flags(total, atomic);
+	if (ptr != NULL)
+		memset(ptr, 0, total);
+	return ptr;
 }
 
 
 void *
 haiku_calloc(size_t n, size_t size)
 {
-	return calloc(n ? n : 1, size ? size : 1);
+	return haiku_calloc_flags(n, size, false);
+}
+
+
+void *
+haiku_realloc_flags(void *ptr, size_t size, bool atomic)
+{
+	if (!are_interrupts_enabled()) {
+		static volatile int32 sIrqReallocWarned = 0;
+		if (__atomic_exchange_n(&sIrqReallocWarned, 1, __ATOMIC_RELAXED) == 0) {
+			dprintf("b43ac: BUG: memory reallocation attempted with interrupts "
+				"disabled (size=%zu, atomic=%d)\n", size, atomic ? 1 : 0);
+		}
+		return NULL;
+	}
+	uint32 flags = atomic
+		? (HEAP_DONT_WAIT_FOR_MEMORY | HEAP_DONT_LOCK_KERNEL_SPACE) : 0;
+	return realloc_etc(ptr, size ? size : 1, flags);
 }
 
 
 void *
 haiku_realloc(void *ptr, size_t size)
 {
-	return realloc(ptr, size ? size : 1);
+	return haiku_realloc_flags(ptr, size, false);
 }
 
 
 void
 haiku_free(void *ptr)
 {
+	if (ptr == NULL)
+		return;
+	if (!are_interrupts_enabled()) {
+		static volatile int32 sIrqFreeWarned = 0;
+		if (__atomic_exchange_n(&sIrqFreeWarned, 1, __ATOMIC_RELAXED) == 0) {
+			dprintf("b43ac: BUG: memory free attempted with interrupts "
+				"disabled\n");
+		}
+		free_etc(ptr, HEAP_DONT_LOCK_KERNEL_SPACE);
+		return;
+	}
 	free(ptr);
 }
 
@@ -98,6 +162,13 @@ void
 haiku_restore_interrupts(unsigned long state)
 {
 	restore_interrupts((cpu_status)state);
+}
+
+
+bool
+haiku_interrupts_enabled(void)
+{
+	return are_interrupts_enabled();
 }
 
 

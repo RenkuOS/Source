@@ -251,11 +251,16 @@ test_offchannel_scan_guards(void)
 	assert(!b43ac_should_defer_tx(false, true, true));
 	assert(!b43ac_should_defer_tx(false, false, false));
 
-	/* Scanning: defer non-raw data frames, allow raw/PS-null and mgmt/probes */
+	/* Scanning: defer non-raw data frames, allow raw/PS-null, mgmt/probes, and EAPOL */
 	assert(b43ac_should_defer_tx(true, false, true));
 	assert(!b43ac_should_defer_tx(true, true, true));
 	assert(!b43ac_should_defer_tx(true, false, false));
 	assert(!b43ac_should_defer_tx(true, true, false));
+
+	/* Channel passive/DFS flag masks remain distinct */
+	assert(B43AC_CHAN_FLAG_NO_IR != 0U);
+	assert(B43AC_CHAN_FLAG_RADAR != 0U);
+	assert((B43AC_CHAN_FLAG_NO_IR & B43AC_CHAN_FLAG_RADAR) == 0U);
 
 	/* Do not overwrite operating chandef while off-channel scanning */
 	assert(b43ac_should_update_oper_chandef(false));
@@ -288,6 +293,66 @@ test_offchannel_scan_guards(void)
 	assert(b43ac_chandef_changed(2437, 40, 2447, 2437, 40, 2427));
 }
 
+static void
+test_tx_key_and_roam_guards(void)
+{
+	/* Unencrypted / SW-encrypted frames (hw_key_idx < 0) always allowed */
+	assert(b43ac_tx_hw_key_allowed(B43AC_HW_KEY_NONE, false, 0));
+	assert(b43ac_tx_hw_key_allowed(B43AC_HW_KEY_NONE, true, 0x0f));
+
+	/* PTK frame requires valid PTK slot (must drop during rekey / clear) */
+	assert(!b43ac_tx_hw_key_allowed(B43AC_HW_KEY_PTK, false, 0x0f));
+	assert(b43ac_tx_hw_key_allowed(B43AC_HW_KEY_PTK, true, 0));
+
+	/* GTK frame requires matching valid GTK slot (0..3) */
+	assert(!b43ac_tx_hw_key_allowed(0, true, 0x0e));
+	assert(b43ac_tx_hw_key_allowed(0, false, 0x01));
+	assert(b43ac_tx_hw_key_allowed(3, false, 0x08));
+	assert(!b43ac_tx_hw_key_allowed(3, true, 0x07));
+
+	/* Out-of-range hw_key_idx must be rejected */
+	assert(!b43ac_tx_hw_key_allowed(5, true, 0x0f));
+	assert(!b43ac_tx_hw_key_allowed(120, true, 0x0f));
+
+	/* Roaming teardown: INIT/SCAN always tear down; leaving RUN for AUTH/ASSOC
+	 * must also tear down old ap_sta and keys before re-associating. */
+	assert(b43ac_newstate_needs_teardown(false, true, false));
+	assert(b43ac_newstate_needs_teardown(true, true, false));
+	assert(b43ac_newstate_needs_teardown(true, false, false));  /* RUN -> AUTH/ASSOC */
+	assert(!b43ac_newstate_needs_teardown(false, false, false)); /* AUTH -> ASSOC */
+	assert(!b43ac_newstate_needs_teardown(false, false, true));  /* ASSOC -> RUN */
+	assert(!b43ac_newstate_needs_teardown(true, false, true));   /* RUN -> RUN */
+}
+
+static void
+test_rx_crypto_and_reg_defaults(void)
+{
+	/* Hardware-decrypted or unprotected frames pass through */
+	assert(!b43ac_rx_drop_undecrypted(false, false, false, false));
+	assert(!b43ac_rx_drop_undecrypted(true, true, true, false));
+
+	/* Un-decrypted protected data drops unless SW decrypt is active on key */
+	assert(b43ac_rx_drop_undecrypted(true, false, true, false));
+	assert(b43ac_rx_drop_undecrypted(true, false, false, false));
+	assert(b43ac_rx_drop_undecrypted(true, false, false, true));
+	assert(!b43ac_rx_drop_undecrypted(true, false, true, true));
+
+	/* Default conservative regulatory flags for 2G ch12-13 & 5G ch52-144 */
+	assert(b43ac_chan_default_reg_flags(1) == 0U);
+	assert(b43ac_chan_default_reg_flags(11) == 0U);
+	assert(b43ac_chan_default_reg_flags(12) == B43AC_CHAN_FLAG_NO_IR);
+	assert(b43ac_chan_default_reg_flags(13) == B43AC_CHAN_FLAG_NO_IR);
+	assert(b43ac_chan_default_reg_flags(36) == 0U);
+	assert(b43ac_chan_default_reg_flags(48) == 0U);
+	assert(b43ac_chan_default_reg_flags(52) ==
+		(B43AC_CHAN_FLAG_NO_IR | B43AC_CHAN_FLAG_RADAR));
+	assert(b43ac_chan_default_reg_flags(100) ==
+		(B43AC_CHAN_FLAG_NO_IR | B43AC_CHAN_FLAG_RADAR));
+	assert(b43ac_chan_default_reg_flags(144) ==
+		(B43AC_CHAN_FLAG_NO_IR | B43AC_CHAN_FLAG_RADAR));
+	assert(b43ac_chan_default_reg_flags(149) == 0U);
+}
+
 int
 main(void)
 {
@@ -299,6 +364,8 @@ main(void)
 	test_tx_status_succeeded();
 	test_rssi_to_net80211();
 	test_offchannel_scan_guards();
+	test_tx_key_and_roam_guards();
+	test_rx_crypto_and_reg_defaults();
 	printf("test_b43ac_vht: all tests passed\n");
 	return 0;
 }
