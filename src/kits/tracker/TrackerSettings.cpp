@@ -71,6 +71,10 @@ private:
 	BooleanValueSetting* fShowFullPathInTitleBar;
 	BooleanValueSetting* fSingleWindowBrowse;
 	BooleanValueSetting* fShowNavigator;
+	BooleanValueSetting* fShowSidebar;
+	BooleanValueSetting* fShowBreadcrumbBar;
+	BooleanValueSetting* fShowTabs;
+	BooleanValueSetting* fShowZebraStripes;
 	BooleanValueSetting* fShowSelectionWhenInactive;
 	BooleanValueSetting* fTransparentSelection;
 	BooleanValueSetting* fSortFolderNamesFirst;
@@ -133,6 +137,10 @@ TTrackerState::TTrackerState()
 	fShowFullPathInTitleBar(NULL),
 	fSingleWindowBrowse(NULL),
 	fShowNavigator(NULL),
+	fShowSidebar(NULL),
+	fShowBreadcrumbBar(NULL),
+	fShowTabs(NULL),
+	fShowZebraStripes(NULL),
 	fShowSelectionWhenInactive(NULL),
 	fTransparentSelection(NULL),
 	fSortFolderNamesFirst(NULL),
@@ -163,6 +171,10 @@ TTrackerState::TTrackerState(const TTrackerState&)
 	fShowFullPathInTitleBar(NULL),
 	fSingleWindowBrowse(NULL),
 	fShowNavigator(NULL),
+	fShowSidebar(NULL),
+	fShowBreadcrumbBar(NULL),
+	fShowTabs(NULL),
+	fShowZebraStripes(NULL),
 	fShowSelectionWhenInactive(NULL),
 	fTransparentSelection(NULL),
 	fSortFolderNamesFirst(NULL),
@@ -225,6 +237,10 @@ TTrackerState::LoadSettingsIfNeeded()
 	Add(fSingleWindowBrowse
 		= new BooleanValueSetting("SingleWindowBrowse", kDefaultSingleWindowBrowse));
 	Add(fShowNavigator = new BooleanValueSetting("ShowNavigator", kDefaultShowNavigator));
+	Add(fShowSidebar = new BooleanValueSetting("ShowSidebar", kDefaultShowSidebar));
+	Add(fShowBreadcrumbBar = new BooleanValueSetting("ShowBreadcrumbBar", kDefaultShowBreadcrumbBar));
+	Add(fShowTabs = new BooleanValueSetting("ShowTabs", kDefaultShowTabs));
+	Add(fShowZebraStripes = new BooleanValueSetting("ShowZebraStripes", kDefaultShowZebraStripes));
 	Add(fTransparentSelection
 		= new BooleanValueSetting("TransparentSelection", kDefaultTransparentSelection));
 	Add(fSortFolderNamesFirst
@@ -532,6 +548,62 @@ void
 TrackerSettings::SetShowNavigator(bool enabled)
 {
 	gTrackerState.fShowNavigator->SetValue(enabled);
+}
+
+
+bool
+TrackerSettings::ShowSidebar()
+{
+	return gTrackerState.fShowSidebar->Value();
+}
+
+
+void
+TrackerSettings::SetShowSidebar(bool enabled)
+{
+	gTrackerState.fShowSidebar->SetValue(enabled);
+}
+
+
+bool
+TrackerSettings::ShowBreadcrumbBar()
+{
+	return gTrackerState.fShowBreadcrumbBar->Value();
+}
+
+
+void
+TrackerSettings::SetShowBreadcrumbBar(bool enabled)
+{
+	gTrackerState.fShowBreadcrumbBar->SetValue(enabled);
+}
+
+
+bool
+TrackerSettings::ShowTabs()
+{
+	return gTrackerState.fShowTabs->Value();
+}
+
+
+void
+TrackerSettings::SetShowTabs(bool enabled)
+{
+	gTrackerState.fShowTabs->SetValue(enabled);
+}
+
+
+bool
+TrackerSettings::ShowZebraStripes()
+{
+	return gTrackerState.fShowZebraStripes->Value();
+}
+
+
+void
+TrackerSettings::SetShowZebraStripes(bool enabled)
+{
+	gTrackerState.fShowZebraStripes->SetValue(enabled);
 }
 
 
