@@ -1598,6 +1598,24 @@ Inode::ReadAt(off_t pos, uint8* buffer, size_t* _length)
 }
 
 
+/*!	Reads file data for read(). Unlike ReadAt(), it waits for a write that
+	grows the file: such a write raises the size and allocates the new blocks
+	before its data is in the file cache, and a read in between would get the
+	old contents of those blocks from the disk, which may be the data of a
+	deleted file.
+	The caller must not hold fLock or be in a transaction: a growing write
+	holds fGapLock while it waits for both.
+*/
+status_t
+Inode::ReadFileAt(off_t pos, uint8* buffer, size_t* _length)
+{
+	rw_lock_read_lock(&fGapLock);
+	status_t status = ReadAt(pos, buffer, _length);
+	rw_lock_read_unlock(&fGapLock);
+	return status;
+}
+
+
 status_t
 Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	size_t* _length)
