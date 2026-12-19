@@ -452,14 +452,10 @@ os_vmspace_destroy(os_vmspace_t *vm)
 		map->Unlock();
 	}
 
-	// RemoveAndPut() deletes the areas, but Put() deletes only an address
-	// space that it finds in the table of team address spaces, and this one
-	// (ID -1) was never put there. Nobody else holds a reference any more,
-	// so delete it here; that also frees its translation map.
-	VMAddressSpace* addressSpace = vm->address_space;
-	addressSpace->RemoveAndPut();
-	ASSERT(addressSpace->RefCount() == 0);
-	delete addressSpace;
+	// RemoveAndPut() deletes the areas and drops the last reference; for an
+	// NVMM address space (ID -1), Put() deletes the address space directly
+	// once fRefCount reaches 0 (and frees its translation map).
+	vm->address_space->RemoveAndPut();
 	os_mem_free(vm, sizeof(os_vmspace_t));
 }
 
