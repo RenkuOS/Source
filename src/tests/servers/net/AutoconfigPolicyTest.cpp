@@ -242,6 +242,14 @@ test_autojoin_stale_not_started_ignored_after_user_join_or_link_up()
 	CHECK(state.Timeout() == kAutoJoinMinTimeout);
 	state.OnLinkDown();
 	CHECK(state.OnScan(25 * kSec, false, seq2) == true);
+
+	// If link comes up transiently (e.g. association succeeds) then drops before
+	// OnInterfaceConfigured() because WPA handshake fails, OnAutoJoinNotStarted
+	// with that attempt's sequence still clears the 60s lockout.
+	state.OnLinkUp();
+	state.OnLinkDown();
+	state.OnAutoJoinNotStarted(seq2);
+	CHECK(state.OnScan(26 * kSec, false, seq1) == true);
 }
 
 
