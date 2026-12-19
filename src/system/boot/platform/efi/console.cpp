@@ -253,14 +253,18 @@ static void update_screen_size(void)
 
 static efi_guid sConsoleControlGuid = EFI_CONSOLE_CONTROL_PROTOCOL_GUID;
 static efi_console_control_protocol* sConsoleControl;
+static bool sConsoleControlProbed;
 
 
 void
 set_console_control_mode(efi_console_control_screen_mode mode)
 {
-	if (sConsoleControl == NULL) {
-		kBootServices->LocateProtocol(&sConsoleControlGuid, NULL,
-			(void**)&sConsoleControl);
+	if (!sConsoleControlProbed) {
+		sConsoleControlProbed = true;
+		if (kBootServices->LocateProtocol(&sConsoleControlGuid, NULL,
+				(void**)&sConsoleControl) != EFI_SUCCESS) {
+			sConsoleControl = NULL;
+		}
 	}
 	if (sConsoleControl != NULL)
 		sConsoleControl->SetMode(sConsoleControl, mode);

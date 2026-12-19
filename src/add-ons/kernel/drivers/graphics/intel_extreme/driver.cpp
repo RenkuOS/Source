@@ -22,6 +22,7 @@
 #include <SupportDefs.h>
 
 #include <boot_item.h>
+#include <driver_settings.h>
 #include <frame_buffer_console.h>
 
 
@@ -237,8 +238,25 @@ mutex gLock;
 
 
 static bool
+force_intel_igpu_bind()
+{
+	bool forceBind = false;
+	void* settings = load_driver_settings("intel_extreme");
+	if (settings != NULL) {
+		forceBind = get_driver_boolean_parameter(settings,
+			"force_bind", false, true);
+		unload_driver_settings(settings);
+	}
+	return forceBind;
+}
+
+
+static bool
 other_gpu_owns_boot_framebuffer(const pci_info& intelInfo)
 {
+	if (force_intel_igpu_bind())
+		return false;
+
 	frame_buffer_boot_info* bufferInfo
 		= (frame_buffer_boot_info*)get_boot_item(FRAME_BUFFER_BOOT_INFO, NULL);
 	if (bufferInfo == NULL || bufferInfo->physical_frame_buffer == 0)
@@ -276,7 +294,8 @@ other_gpu_owns_boot_framebuffer(const pci_info& intelInfo)
 			if (fbAddr >= base && (fbAddr - base) < size) {
 				ERROR("skipping Intel GPU (%02x:%02x.%x); active boot "
 					"framebuffer 0x%" B_PRIx64 " belongs to %04x:%04x "
-					"(%02x:%02x.%x)\n",
+					"(%02x:%02x.%x) (set 'force_bind true' in intel_extreme "
+					"driver settings to override)\n",
 					intelInfo.bus, intelInfo.device, intelInfo.function,
 					fbAddr, other.vendor_id, other.device_id,
 					other.bus, other.device, other.function);
