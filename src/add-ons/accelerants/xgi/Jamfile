@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons accelerants xgi ;
+
+UsePrivateHeaders graphics ;
+UsePrivateHeaders [ FDirName graphics xgi ] ;
+UsePrivateHeaders [ FDirName graphics common ] ;
+
+Addon xgi.accelerant :
+	InitAccelerant.cpp
+	DisplayModes.cpp
+	Pll.cpp
+	Cursor.cpp
+	Engine.cpp
+	Overlay.cpp
+	: be libaccelerantscommon.a
+;
+
+Depends xgi.accelerant : xgi ;
