@@ -1046,6 +1046,8 @@ Journal::Lock(Transaction* owner, bool separateSubTransactions)
 			return fTransactionID;
 		}
 
+		fVolume->Allocator().TransactionStarted();
+
 		cache_add_transaction_listener(fVolume->BlockCache(), fTransactionID,
 			TRANSACTION_IDLE, _TransactionIdle, this);
 	}
@@ -1064,6 +1066,9 @@ Journal::Unlock(Transaction* owner, bool success)
 			status_t status = _TransactionDone(success);
 			if (status != B_OK)
 				return status;
+
+			if (!success)
+				fVolume->Allocator().TransactionAborted();
 
 			// Unlocking the inodes might trigger new transactions, but we
 			// cannot reuse the current one anymore, as this one is already
