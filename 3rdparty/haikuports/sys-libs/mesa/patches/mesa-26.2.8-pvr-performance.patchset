@@ -1,0 +1,587 @@
+From 7ee43e18e4526d9a75fc1d2d520a94c73c5c3ad7 Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Sat, 28 Nov 2026 22:01:15 +0100
+Subject: [PATCH 1/4] pvr: GPU-only and uncached memory types on Haiku
+
+The JH7110 is not cache coherent and the kernel driver keeps the CPU
+caches of every mapped, cached buffer in step with the GPU around each
+job. With a single HOST_VISIBLE | HOST_CACHED-like memory type, zink's
+always mapped heaps made that tens of megabytes per frame.
+
+On Haiku memory now comes in three types: the GPU's alone, never
+mapped; mapped past the CPU caches, for what the CPU writes; and mapped
+cached, only for what the CPU reads back. GLTeapot on zink goes from 43
+to 55 frames per second.
+
+Signed-off-by: atomozero <bernardi.andrea@gmail.com>
+---
+ src/imagination/vulkan/pvr_device.c          | 15 +++++++++--
+ src/imagination/vulkan/pvr_physical_device.c | 27 ++++++++++++++++++++
+ 2 files changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_device.c b/src/imagination/vulkan/pvr_device.c
+index ab08482..79beaff 100644
+--- a/src/imagination/vulkan/pvr_device.c
++++ b/src/imagination/vulkan/pvr_device.c
+@@ -345,12 +345,23 @@ VkResult pvr_AllocateMemory(VkDevice _device,
+        * types as an array that's indexed by pAllocateInfo->memoryTypeIndex so
+        * that they can be looked up.
+        */
++      /* Memory the CPU maps cached may be read back and stays in the CPU
++       * caches; other mappable memory is written by the CPU only. */
++      uint32_t bo_flags = 0;
++      if (mem_type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++         bo_flags |= PVR_WINSYS_BO_FLAG_CPU_ACCESS;
++#if DETECT_OS_HAIKU
++      if (mem_type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
++         bo_flags |= PVR_WINSYS_BO_FLAG_CPU_READ;
++#else
++      if (mem_type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++         bo_flags |= PVR_WINSYS_BO_FLAG_CPU_READ;
++#endif
+       result = device->ws->ops->buffer_create(device->ws,
+                                               pAllocateInfo->allocationSize,
+                                               alignment,
+                                               type,
+-                                              PVR_WINSYS_BO_FLAG_CPU_ACCESS |
+-                                                 PVR_WINSYS_BO_FLAG_CPU_READ,
++                                              bo_flags,
+                                               &mem->bo);
+       if (result != VK_SUCCESS)
+          goto err_vk_device_memory_destroy;
+diff --git a/src/imagination/vulkan/pvr_physical_device.c b/src/imagination/vulkan/pvr_physical_device.c
+index b4c8c9e..bbf5c45 100644
+--- a/src/imagination/vulkan/pvr_physical_device.c
++++ b/src/imagination/vulkan/pvr_physical_device.c
+@@ -1204,12 +1204,39 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
+    pdevice->memory.memoryHeaps[0].size = pvr_compute_heap_size(instance);
+    pdevice->memory.memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+ 
++#if DETECT_OS_HAIKU
++   /* The JH7110 is not cache coherent. As on GPUs with write-combined
++    * mappings, memory the CPU maps is uncached unless HOST_CACHED is asked
++    * for; the kernel driver keeps only that one in step with the GPU around
++    * every job. Applications that keep large heaps mapped (zink) would
++    * otherwise have all of them synced around every job.
++    *  0: the GPU's alone (images, render targets), never mapped;
++    *  1: mapped past the CPU caches, for what the CPU writes;
++    *  2: mapped through the caches, for what the CPU reads back.
++    */
++   pdevice->memory.memoryTypeCount = 3;
++   pdevice->memory.memoryTypes[0].propertyFlags =
++      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++   pdevice->memory.memoryTypes[0].heapIndex = 0;
++   pdevice->memory.memoryTypes[1].propertyFlags =
++      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++   pdevice->memory.memoryTypes[1].heapIndex = 0;
++   pdevice->memory.memoryTypes[2].propertyFlags =
++      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++   pdevice->memory.memoryTypes[2].heapIndex = 0;
++#else
+    pdevice->memory.memoryTypeCount = 1;
+    pdevice->memory.memoryTypes[0].propertyFlags =
+       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    pdevice->memory.memoryTypes[0].heapIndex = 0;
++#endif
+ 
+    pvr_physical_device_get_supported_extensions(&supported_extensions, instance);
+    pvr_physical_device_get_supported_features(&pdevice->dev_info,
+-- 
+2.39.5
+
+
+From 4c7cceaf3b8c07ef5defcda8e1c7e00db8bb7694 Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Sat, 28 Nov 2026 22:31:28 +0100
+Subject: [PATCH 2/4] pvr: keep render target data sets for the next render of
+ the same size
+
+Dynamic rendering gives every vkCmdBeginRendering() a render state of its
+own, freed with the command buffer, so every render created a render
+target data set with its free lists and destroyed it again: a third of
+the time of zink's rendering thread, mostly in the kernel allocating and
+clearing the parameter buffers.
+
+A data set no render target holds goes to a small cache of the device
+and the next render of the same size, samples and layers takes it from
+there, as a framebuffer keeps its data sets across renders. The FIXME in
+pvr_dynamic_render_info_create() asked for this.
+
+Signed-off-by: atomozero <bernardi.andrea@gmail.com>
+---
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c | 20 ++++--
+ src/imagination/vulkan/pvr_arch_device.c     |  3 +
+ src/imagination/vulkan/pvr_device.h          |  9 +++
+ src/imagination/vulkan/pvr_rt_dataset.c      | 72 +++++++++++++++++++-
+ src/imagination/vulkan/pvr_rt_dataset.h      | 11 +++
+ 5 files changed, 108 insertions(+), 7 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 2d8da1e..d405d53 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -3223,12 +3223,20 @@ static inline VkResult pvr_render_targets_datasets_create(
+       if (render_target->valid_mask & BITFIELD_BIT(view_idx))
+          continue;
+ 
+-      result = pvr_arch_render_target_dataset_create(device,
+-                                                     rstate->width,
+-                                                     rstate->height,
+-                                                     hw_render->sample_count,
+-                                                     layers,
+-                                                     &rt_dataset);
++      rt_dataset = pvr_rt_dataset_cache_get(device,
++                                            rstate->width,
++                                            rstate->height,
++                                            hw_render->sample_count,
++                                            layers);
++      result = rt_dataset != NULL
++                  ? VK_SUCCESS
++                  : pvr_arch_render_target_dataset_create(
++                       device,
++                       rstate->width,
++                       rstate->height,
++                       hw_render->sample_count,
++                       layers,
++                       &rt_dataset);
+       if (result != VK_SUCCESS) {
+          pvr_render_targets_datasets_destroy(render_target);
+          pthread_mutex_unlock(&render_target->mutex);
+diff --git a/src/imagination/vulkan/pvr_arch_device.c b/src/imagination/vulkan/pvr_arch_device.c
+index 64b0e32..2b509d4 100644
+--- a/src/imagination/vulkan/pvr_arch_device.c
++++ b/src/imagination/vulkan/pvr_arch_device.c
+@@ -23,6 +23,7 @@
+ #include "pvr_entrypoints.h"
+ #include "pvr_framebuffer.h"
+ #include "pvr_free_list.h"
++#include "pvr_rt_dataset.h"
+ #include "pvr_instance.h"
+ #include "pvr_job_render.h"
+ #include "pvr_macros.h"
+@@ -851,6 +852,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
+ 
+    simple_mtx_init(&device->rs_mtx, mtx_plain);
+    list_inithead(&device->render_states);
++   pvr_rt_dataset_cache_init(device);
+ 
+    *pDevice = pvr_device_to_handle(device);
+ 
+@@ -936,6 +938,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
+    }
+    simple_mtx_unlock(&device->rs_mtx);
+    simple_mtx_destroy(&device->rs_mtx);
++   pvr_rt_dataset_cache_finish(device);
+ 
+    pvr_arch_border_color_table_finish(device);
+    pvr_robustness_buffer_finish(device);
+diff --git a/src/imagination/vulkan/pvr_device.h b/src/imagination/vulkan/pvr_device.h
+index 24fd0bf..4f7ba7e 100644
+--- a/src/imagination/vulkan/pvr_device.h
++++ b/src/imagination/vulkan/pvr_device.h
+@@ -149,6 +149,15 @@ struct pvr_device {
+ 
+    simple_mtx_t rs_mtx;
+    struct list_head render_states;
++
++   /* Render target datasets no render state uses, kept for the next render
++    * of the same size (pvr_rt_dataset_cache_get()): dynamic rendering gives
++    * every vkCmdBeginRendering() its own render state, so it would create
++    * and destroy a data set and its free lists for every render.
++    */
++   simple_mtx_t rt_dataset_cache_mtx;
++   struct list_head rt_dataset_cache;
++   uint32_t rt_dataset_cache_count;
+ };
+ 
+ struct pvr_device_memory {
+diff --git a/src/imagination/vulkan/pvr_rt_dataset.c b/src/imagination/vulkan/pvr_rt_dataset.c
+index 8f110ce..05d1c93 100644
+--- a/src/imagination/vulkan/pvr_rt_dataset.c
++++ b/src/imagination/vulkan/pvr_rt_dataset.c
+@@ -60,7 +60,9 @@ void pvr_rt_vheap_rtc_data_fini(struct pvr_rt_dataset *rt_dataset)
+    rt_dataset->vheap_rtc_bo = NULL;
+ }
+ 
+-void pvr_render_target_dataset_destroy(struct pvr_rt_dataset *rt_dataset)
++#define PVR_RT_DATASET_CACHE_SIZE 8
++
++static void pvr_render_target_dataset_free(struct pvr_rt_dataset *rt_dataset)
+ {
+    struct pvr_device *device = rt_dataset->device;
+ 
+@@ -74,3 +76,71 @@ void pvr_render_target_dataset_destroy(struct pvr_rt_dataset *rt_dataset)
+ 
+    vk_free(&device->vk.alloc, rt_dataset);
+ }
++
++void pvr_rt_dataset_cache_init(struct pvr_device *device)
++{
++   simple_mtx_init(&device->rt_dataset_cache_mtx, mtx_plain);
++   list_inithead(&device->rt_dataset_cache);
++   device->rt_dataset_cache_count = 0;
++}
++
++void pvr_rt_dataset_cache_finish(struct pvr_device *device)
++{
++   list_for_each_entry_safe (struct pvr_rt_dataset,
++                             rt_dataset,
++                             &device->rt_dataset_cache,
++                             cache_link) {
++      list_del(&rt_dataset->cache_link);
++      pvr_render_target_dataset_free(rt_dataset);
++   }
++   device->rt_dataset_cache_count = 0;
++   simple_mtx_destroy(&device->rt_dataset_cache_mtx);
++}
++
++/* A data set no render target holds any longer: the GPU is done with it, as
++ * the command buffers that used it were reset or freed. */
++void pvr_render_target_dataset_destroy(struct pvr_rt_dataset *rt_dataset)
++{
++   struct pvr_device *device = rt_dataset->device;
++   struct pvr_rt_dataset *oldest = NULL;
++
++   simple_mtx_lock(&device->rt_dataset_cache_mtx);
++   list_add(&rt_dataset->cache_link, &device->rt_dataset_cache);
++   if (++device->rt_dataset_cache_count > PVR_RT_DATASET_CACHE_SIZE) {
++      oldest = list_last_entry(&device->rt_dataset_cache,
++                               struct pvr_rt_dataset,
++                               cache_link);
++      list_del(&oldest->cache_link);
++      device->rt_dataset_cache_count--;
++   }
++   simple_mtx_unlock(&device->rt_dataset_cache_mtx);
++
++   if (oldest)
++      pvr_render_target_dataset_free(oldest);
++}
++
++struct pvr_rt_dataset *pvr_rt_dataset_cache_get(struct pvr_device *device,
++                                                uint32_t width,
++                                                uint32_t height,
++                                                uint32_t samples,
++                                                uint32_t layers)
++{
++   struct pvr_rt_dataset *found = NULL;
++
++   simple_mtx_lock(&device->rt_dataset_cache_mtx);
++   list_for_each_entry (struct pvr_rt_dataset,
++                        rt_dataset,
++                        &device->rt_dataset_cache,
++                        cache_link) {
++      if (rt_dataset->width == width && rt_dataset->height == height &&
++          rt_dataset->samples == samples && rt_dataset->layers == layers) {
++         list_del(&rt_dataset->cache_link);
++         device->rt_dataset_cache_count--;
++         found = rt_dataset;
++         break;
++      }
++   }
++   simple_mtx_unlock(&device->rt_dataset_cache_mtx);
++
++   return found;
++}
+diff --git a/src/imagination/vulkan/pvr_rt_dataset.h b/src/imagination/vulkan/pvr_rt_dataset.h
+index c0e56aa..047d885 100644
+--- a/src/imagination/vulkan/pvr_rt_dataset.h
++++ b/src/imagination/vulkan/pvr_rt_dataset.h
+@@ -24,6 +24,9 @@ struct pvr_winsys_rt_dataset;
+ struct pvr_rt_dataset {
+    struct pvr_device *device;
+ 
++   /* in pvr_device::rt_dataset_cache while no render target holds it */
++   struct list_head cache_link;
++
+    /* RT dataset information */
+    uint32_t width;
+    uint32_t height;
+@@ -70,6 +73,14 @@ void pvr_rt_vheap_rtc_data_fini(struct pvr_rt_dataset *rt_dataset);
+ 
+ void pvr_render_target_dataset_destroy(struct pvr_rt_dataset *rt_dataset);
+ 
++struct pvr_rt_dataset *pvr_rt_dataset_cache_get(struct pvr_device *device,
++                                                uint32_t width,
++                                                uint32_t height,
++                                                uint32_t samples,
++                                                uint32_t layers);
++void pvr_rt_dataset_cache_init(struct pvr_device *device);
++void pvr_rt_dataset_cache_finish(struct pvr_device *device);
++
+ static inline void
+ pvr_render_targets_datasets_destroy(struct pvr_render_target *render_target)
+ {
+-- 
+2.39.5
+
+
+From 8d5bed590dcb4636a5443ca194145227fffa3b7e Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Sat, 28 Nov 2026 22:31:28 +0100
+Subject: [PATCH 3/4] pvr: keep the binaries of internal shaders
+
+The end of tile and load op shaders of a render come out the same render
+after render, but dynamic rendering builds and compiles them again for
+every vkCmdBeginRendering(): a quarter of the time of zink's rendering
+thread went to the PCO compiler.
+
+build_shader() now keeps the binary and data of what it compiles, keyed
+by a BLAKE3 hash of the NIR and the starting data, and hands out a copy
+(pco_shader_from_binary()) when the same shader comes again. The cache
+is dropped once it holds 256 shaders.
+
+GLTeapot on zink goes from 62-70 to about 85-95 frames per second.
+
+Signed-off-by: atomozero <bernardi.andrea@gmail.com>
+---
+ src/imagination/pco/pco.c        |  32 +++++++++
+ src/imagination/pco/pco.h        |   7 ++
+ src/imagination/vulkan/pvr_usc.c | 112 +++++++++++++++++++++++++++++++
+ 3 files changed, 151 insertions(+)
+
+diff --git a/src/imagination/pco/pco.c b/src/imagination/pco/pco.c
+index 5751d8f..57a5548 100644
+--- a/src/imagination/pco/pco.c
++++ b/src/imagination/pco/pco.c
+@@ -105,6 +105,38 @@ pco_shader *pco_shader_create(pco_ctx *ctx, nir_shader *nir, void *mem_ctx)
+    return shader;
+ }
+ 
++/**
++ * \brief Sets up a finished PCO shader from its data and binary, as a cache
++ * of compiled shaders keeps them; it has no IR.
++ *
++ * \param[in] ctx PCO compiler context.
++ * \param[in] stage Shader stage.
++ * \param[in] data Shader data.
++ * \param[in] binary Shader binary.
++ * \param[in] size Size of the binary in bytes.
++ * \return The PCO shader.
++ */
++pco_shader *pco_shader_from_binary(pco_ctx *ctx,
++                                   mesa_shader_stage stage,
++                                   const pco_data *data,
++                                   const void *binary,
++                                   unsigned size,
++                                   void *mem_ctx)
++{
++   pco_shader *shader = rzalloc_size(mem_ctx, sizeof(*shader));
++
++   shader->ctx = ctx;
++   shader->stage = stage;
++   shader->is_internal = true;
++   shader->is_legalized = true;
++   list_inithead(&shader->funcs);
++   shader->data = *data;
++   util_dynarray_init(&shader->binary, shader);
++   memcpy(util_dynarray_grow_bytes(&shader->binary, 1, size), binary, size);
++
++   return shader;
++}
++
+ /**
+  * \brief Sets up a PCO cf node.
+  *
+diff --git a/src/imagination/pco/pco.h b/src/imagination/pco/pco.h
+index 71b1ecc..80e2196 100644
+--- a/src/imagination/pco/pco.h
++++ b/src/imagination/pco/pco.h
+@@ -56,6 +56,13 @@ pco_data *pco_shader_data(pco_shader *shader);
+ unsigned pco_shader_binary_size(pco_shader *shader);
+ const void *pco_shader_binary_data(pco_shader *shader);
+ 
++pco_shader *pco_shader_from_binary(pco_ctx *ctx,
++                                   mesa_shader_stage stage,
++                                   const pco_data *data,
++                                   const void *binary,
++                                   unsigned size,
++                                   void *mem_ctx);
++
+ void pco_validate_shader(pco_shader *shader, const char *when);
+ 
+ void pco_print_shader_stats(pco_shader *shader, FILE *fp);
+diff --git a/src/imagination/vulkan/pvr_usc.c b/src/imagination/vulkan/pvr_usc.c
+index 7c86d01..523ada1 100644
+--- a/src/imagination/vulkan/pvr_usc.c
++++ b/src/imagination/vulkan/pvr_usc.c
+@@ -26,10 +26,110 @@
+ #include "pvr_pass.h"
+ #include "pvr_sampler.h"
+ #include "pvr_usc.h"
++#include "nir/nir_serialize.h"
++#include "util/blob.h"
++#include "util/hash_table.h"
+ #include "util/macros.h"
++#include "util/mesa-blake3.h"
++#include "util/ralloc.h"
++#include "util/simple_mtx.h"
+ 
+ #define PVR_MAX_SAMPLE_COUNT 8
+ 
++/* Internal shaders built for a render (end of tile, load ops) come out the
++ * same render after render, but dynamic rendering builds them again for
++ * every vkCmdBeginRendering(). Their binaries are kept by the NIR they are
++ * compiled from and the data they start with.
++ */
++#define PVR_USC_CACHE_MAX 256
++
++struct pvr_usc_cache_entry {
++   blake3_hash key;
++   mesa_shader_stage stage;
++   pco_data data;
++   unsigned size;
++   uint8_t binary[];
++};
++
++static simple_mtx_t usc_cache_mtx = SIMPLE_MTX_INITIALIZER;
++static struct hash_table *usc_cache;
++
++static uint32_t usc_cache_hash(const void *key)
++{
++   uint32_t hash;
++   memcpy(&hash, key, sizeof(hash));
++   return hash;
++}
++
++static bool usc_cache_equal(const void *a, const void *b)
++{
++   return memcmp(a, b, sizeof(blake3_hash)) == 0;
++}
++
++static void usc_cache_key(pco_ctx *ctx,
++                          nir_shader *nir,
++                          const pco_data *data,
++                          blake3_hash key)
++{
++   struct blob blob;
++   blob_init(&blob);
++   blob_write_bytes(&blob, &ctx, sizeof(ctx));
++   blob_write_bytes(&blob, data, sizeof(*data));
++   nir_serialize(&blob, nir, false);
++   _mesa_blake3_compute(blob.data, blob.size, key);
++   blob_finish(&blob);
++}
++
++static pco_shader *usc_cache_find(pco_ctx *ctx, const blake3_hash key)
++{
++   pco_shader *shader = NULL;
++
++   simple_mtx_lock(&usc_cache_mtx);
++   struct hash_entry *found =
++      usc_cache ? _mesa_hash_table_search(usc_cache, key) : NULL;
++   if (found) {
++      const struct pvr_usc_cache_entry *entry = found->data;
++      shader = pco_shader_from_binary(ctx,
++                                      entry->stage,
++                                      &entry->data,
++                                      entry->binary,
++                                      entry->size,
++                                      NULL);
++   }
++   simple_mtx_unlock(&usc_cache_mtx);
++
++   return shader;
++}
++
++static void usc_cache_add(const blake3_hash key,
++                          mesa_shader_stage stage,
++                          pco_shader *shader)
++{
++   const unsigned size = pco_shader_binary_size(shader);
++
++   simple_mtx_lock(&usc_cache_mtx);
++   if (usc_cache && _mesa_hash_table_num_entries(usc_cache) >=
++                       PVR_USC_CACHE_MAX) {
++      ralloc_free(usc_cache);
++      usc_cache = NULL;
++   }
++   if (!usc_cache)
++      usc_cache = _mesa_hash_table_create(NULL, usc_cache_hash,
++                                          usc_cache_equal);
++
++   struct pvr_usc_cache_entry *entry =
++      usc_cache ? ralloc_size(usc_cache, sizeof(*entry) + size) : NULL;
++   if (entry) {
++      memcpy(entry->key, key, sizeof(entry->key));
++      entry->stage = stage;
++      entry->data = *pco_shader_data(shader);
++      entry->size = size;
++      memcpy(entry->binary, pco_shader_binary_data(shader), size);
++      _mesa_hash_table_insert(usc_cache, entry->key, entry);
++   }
++   simple_mtx_unlock(&usc_cache_mtx);
++}
++
+ /**
+  * Common function to build a NIR shader and export the binary.
+  *
+@@ -40,6 +140,16 @@
+  */
+ static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+ {
++   blake3_hash key;
++   usc_cache_key(ctx, nir, data, key);
++
++   pco_shader *cached = usc_cache_find(ctx, key);
++   if (cached) {
++      ralloc_free(nir);
++      return cached;
++   }
++
++   const mesa_shader_stage stage = nir->info.stage;
+    pco_preprocess_nir(ctx, nir, data);
+    pco_lower_nir(ctx, nir, data);
+    pco_postprocess_nir(ctx, nir, data);
+@@ -49,6 +159,8 @@ static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+    pco_process_ir(ctx, shader);
+    pco_encode_ir(ctx, shader);
+ 
++   usc_cache_add(key, stage, shader);
++
+    return shader;
+ }
+ 
+-- 
+2.39.5
+
+
+From fedcaae39e609984b425c088b30a898de7d01428 Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Sun, 29 Nov 2026 00:09:55 +0100
+Subject: [PATCH 4/4] pvr: start a fresh render on a data set taken from the
+ cache
+
+A data set comes back to the cache with need_frag set when the render
+that used it was left suspended, or its fragment half was not
+submitted. The next render of the same size took it as the rest of that
+render and did not start a new one.
+
+Signed-off-by: atomozero <bernardi.andrea@gmail.com>
+---
+ src/imagination/vulkan/pvr_rt_dataset.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/imagination/vulkan/pvr_rt_dataset.c b/src/imagination/vulkan/pvr_rt_dataset.c
+index 05d1c93..596d85c 100644
+--- a/src/imagination/vulkan/pvr_rt_dataset.c
++++ b/src/imagination/vulkan/pvr_rt_dataset.c
+@@ -136,6 +136,9 @@ struct pvr_rt_dataset *pvr_rt_dataset_cache_get(struct pvr_device *device,
+           rt_dataset->samples == samples && rt_dataset->layers == layers) {
+          list_del(&rt_dataset->cache_link);
+          device->rt_dataset_cache_count--;
++         /* A render left suspended, or half submitted, set need_frag: the
++          * next render would then go on with it instead of starting. */
++         rt_dataset->need_frag = false;
+          found = rt_dataset;
+          break;
+       }
+-- 
+2.39.5
+
