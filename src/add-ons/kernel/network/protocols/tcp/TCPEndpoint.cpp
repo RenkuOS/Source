@@ -2242,9 +2242,17 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 			if (buffer->size == 0 && !windowChanged
 				&& (segment.flags & TCP_FLAG_FINISH) == 0 && fSendUnacknowledged != fSendMax) {
 				TRACE("Receive(): duplicate ack!");
-				if (fFRTOState != FRTO_NONE)
-					_FRTOAcknowledgeAction(segment.acknowledge, true, false,
-						false);
+				if (fFRTOState != FRTO_NONE) {
+					const bool sentNewData = fFRTOState == FRTO_SECOND_ACK;
+					int32 frtoAction = _FRTOAcknowledgeAction(segment.acknowledge,
+						true, false, false);
+					if (frtoAction == FRTO_ACTION_CONVENTIONAL && sentNewData) {
+						// RFC 5682 step 3a: leave the new-data probe behind and
+						// restart conventional go-back-N recovery at SND.UNA.
+						fSendNext = segment.acknowledge;
+						_SendQueued();
+					}
+				}
 				_DuplicateAcknowledge(segment);
 			}
 		} else if (segment.acknowledge < fSendUnacknowledged) {
@@ -2255,19 +2263,26 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 			bool sendFRTONewData = false;
 			bool spuriousRTO = false;
 			if (fFRTOState != FRTO_NONE) {
+				const bool sentNewData = fFRTOState == FRTO_SECOND_ACK;
 				uint32 flightSizeAfterAcknowledge
 					= (fSendMax - segment.acknowledge).Number();
-				int32 action = _FRTOAcknowledgeAction(segment.acknowledge,
+				int32 frtoAction = _FRTOAcknowledgeAction(segment.acknowledge,
 					false, fSendWindow > flightSizeAfterAcknowledge,
 					fSendQueue.Available(fSendMax) != 0);
 
-				if (action == FRTO_ACTION_SEND_NEW) {
+				if (frtoAction == FRTO_ACTION_CONVENTIONAL && sentNewData) {
+					// The probe phase is over. Rewind before _Acknowledged() so
+					// its final queued send resumes go-back-N at the new SND.UNA.
+					fSendNext = segment.acknowledge;
+				}
+
+				if (frtoAction == FRTO_ACTION_SEND_NEW) {
 					// Skip the remaining retransmissions. The new-data probes
 					// themselves are sent after the acknowledgment has been
 					// processed, when the window and SND.UNA are current.
 					fSendNext = fSendMax;
 					sendFRTONewData = true;
-				} else if (action == FRTO_ACTION_SPURIOUS) {
+				} else if (frtoAction == FRTO_ACTION_SPURIOUS) {
 					// The timeout was spurious. Follow the RFC 4015 response:
 					// the window may cover what remains in flight after this
 					// acknowledgment plus the burst a connection is allowed to
@@ -2280,7 +2295,7 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 					fCongestionWindow = flightSizeAfterAcknowledge
 						+ min_c(bytesAcknowledged, initialWindow);
 					fSlowStartThreshold = fFRTOPipePrevious;
-					fRecover = segment.acknowledge;
+					fRecover = segment.acknowledge - 1;
 					fFlags &= ~FLAG_RTO_RECOVERY;
 					fSendNext = fSendMax;
 					spuriousRTO = true;
