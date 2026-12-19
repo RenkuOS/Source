@@ -222,6 +222,7 @@ SYSTEM_ADD_ONS_MEDIA += [ FFilterByBuildFeatures
 	cortex_logging_consumer.media_addon
 	dvb.media_addon@x86
 	equalizer.media_addon
+	facetimehd.media_addon@x86,x86_64
 	hmulti_audio.media_addon
 	#legacy.media_addon
 	mixer.media_addon

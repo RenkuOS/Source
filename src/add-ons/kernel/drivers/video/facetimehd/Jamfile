@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons kernel drivers video facetimehd ;
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders drivers ;
+
+KernelAddon facetimehd :
+	facetimehd.cpp
+	facetimehd_alloc.cpp
+	facetimehd_dma.cpp
+	facetimehd_hw.cpp
+	facetimehd_isp.cpp
+;
