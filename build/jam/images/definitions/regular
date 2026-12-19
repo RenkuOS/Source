@@ -203,6 +203,7 @@ SYSTEM_ADD_ONS_TRANSLATORS += [ FFilterByBuildFeatures
 	ICOTranslator
 	ICNSTranslator@libicns
 	JPEGTranslator@jpeg	JPEG2000Translator@jasper
+	MarkdownTranslator@!gcc2
 	PCXTranslator
 	PNGTranslator@libpng
 	PPMTranslator

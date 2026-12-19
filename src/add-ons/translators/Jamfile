@@ -7,6 +7,7 @@ SubInclude HAIKU_TOP src add-ons translators hvif ;
 SubInclude HAIKU_TOP src add-ons translators ico ;
 SubInclude HAIKU_TOP src add-ons translators jpeg ;
 SubInclude HAIKU_TOP src add-ons translators jpeg2000 ;
+SubInclude HAIKU_TOP src add-ons translators markdown ;
 SubInclude HAIKU_TOP src add-ons translators pcx ;
 SubInclude HAIKU_TOP src add-ons translators png ;
 SubInclude HAIKU_TOP src add-ons translators ppm ;
