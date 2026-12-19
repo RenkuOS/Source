@@ -57,6 +57,9 @@
 #endif
 
 
+using BPrivate::menu_field_margin;
+
+
 static const float kMinMenuBarWidth = 20.0f;
 	// found by experimenting on BeOS R5
 
@@ -466,11 +469,12 @@ BMenuField::AllAttached()
 		if (item != NULL) {
 			float right;
 			fMenuBar->GetItemMargins(NULL, NULL, &right, NULL);
-			width = item->Frame().Width() + kVMargin + _MenuBarOffset() + right;
+			width = item->Frame().Width() + menu_field_margin()
+				+ _MenuBarOffset() + right;
 		}
 	}
 
-	ResizeTo(width, fMenuBar->Bounds().Height() + kVMargin * 2);
+	ResizeTo(width, fMenuBar->Bounds().Height() + menu_field_margin() * 2);
 
 	TRACE("width: %.2f, height: %.2f\n", Frame().Width(), Frame().Height());
 }
@@ -720,13 +724,13 @@ BMenuField::SetDivider(float position)
 	} else {
 		BRect dirty(fMenuBar->Frame());
 
-		fMenuBar->MoveTo(_MenuBarOffset(), kVMargin);
+		fMenuBar->MoveTo(_MenuBarOffset(), menu_field_margin());
 
 		if (fFixedSizeMB)
 			fMenuBar->ResizeTo(_MenuBarWidth(), dirty.Height());
 
 		dirty = dirty | fMenuBar->Frame();
-		dirty.InsetBy(-kVMargin, -kVMargin);
+		dirty.InsetBy(-menu_field_margin(), -menu_field_margin());
 
 		Invalidate(dirty);
 	}
@@ -998,8 +1002,9 @@ BMenuField::DoLayout()
 
 	// menu bar
 	BRect dirty(fMenuBar->Frame());
-	BRect menuBarFrame(divider + kVMargin, kVMargin, size.width - kVMargin,
-		size.height - kVMargin);
+	const float margin = menu_field_margin();
+	BRect menuBarFrame(divider + margin, margin, size.width - margin,
+		size.height - margin);
 
 	// place the menu bar and set the divider
 	BLayoutUtils::AlignInFrame(fMenuBar, menuBarFrame);
@@ -1008,7 +1013,7 @@ BMenuField::DoLayout()
 
 	// invalidate dirty region
 	dirty = dirty | fMenuBar->Frame();
-	dirty.InsetBy(-kVMargin, -kVMargin);
+	dirty.InsetBy(-margin, -margin);
 
 	Invalidate(dirty);
 }
@@ -1097,7 +1102,7 @@ BMenuField::_DrawLabel(BRect updateRect)
 	if (menuPrivate.State() != MENU_STATE_CLOSED) {
 		// highlight the background of the label grey (like BeOS R5)
 		SetLowColor(ui_color(B_MENU_SELECTED_BACKGROUND_COLOR));
-		BRect fillRect(rect.InsetByCopy(0, kVMargin));
+		BRect fillRect(rect.InsetByCopy(0, menu_field_margin()));
 		FillRect(fillRect, B_SOLID_LOW);
 		textColor = ui_color(B_MENU_SELECTED_ITEM_TEXT_COLOR);
 	} else
@@ -1116,7 +1121,8 @@ BMenuField::_DrawMenuBar(BRect updateRect)
 {
 	CALLED();
 
-	BRect rect(fMenuBar->Frame().InsetByCopy(-kVMargin, -kVMargin));
+	const float margin = menu_field_margin();
+	BRect rect(fMenuBar->Frame().InsetByCopy(-margin, -margin));
 	if (!rect.IsValid() || !rect.Intersects(updateRect))
 		return;
 
@@ -1230,9 +1236,9 @@ BMenuField::_InitMenuBar(BMenu* menu, BRect frame, bool fixedSize)
 		fMenuBar = new _BMCMenuBar_(this);
 	} else {
 		frame.left = _MenuBarOffset();
-		frame.top = kVMargin;
-		frame.right -= kVMargin;
-		frame.bottom -= kVMargin;
+		frame.top = menu_field_margin();
+		frame.right -= menu_field_margin();
+		frame.bottom -= menu_field_margin();
 
 		TRACE("frame(%.1f, %.1f, %.1f, %.1f) (%.2f, %.2f)\n",
 			frame.left, frame.top, frame.right, frame.bottom,
@@ -1402,8 +1408,8 @@ BMenuField::_ValidateLayoutData()
 
 	// compute our minimal (== preferred) size
 	BSize min(fLayoutData->menu_bar_min);
-	min.width += 2 * kVMargin;
-	min.height += 2 * kVMargin;
+	min.width += 2 * menu_field_margin();
+	min.height += 2 * menu_field_margin();
 
 	if (divider > 0)
 		min.width += divider;
@@ -1423,14 +1429,14 @@ BMenuField::_ValidateLayoutData()
 float
 BMenuField::_MenuBarOffset() const
 {
-	return std::max(fDivider + kVMargin, kVMargin);
+	return std::max(fDivider + menu_field_margin(), menu_field_margin());
 }
 
 
 float
 BMenuField::_MenuBarWidth() const
 {
-	return Bounds().Width() - (_MenuBarOffset() + kVMargin);
+	return Bounds().Width() - (_MenuBarOffset() + menu_field_margin());
 }
 
 
@@ -1661,8 +1667,8 @@ BMenuField::MenuBarLayoutItem::BaseMinSize()
 	fParent->_ValidateLayoutData();
 
 	BSize size = fParent->fLayoutData->menu_bar_min;
-	size.width += 2 * kVMargin;
-	size.height += 2 * kVMargin;
+	size.width += 2 * menu_field_margin();
+	size.height += 2 * menu_field_margin();
 
 	return size;
 }

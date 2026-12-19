@@ -11,6 +11,8 @@
 
 #include <StringItem.h>
 
+#include <algorithm>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -128,9 +130,23 @@ BStringItem::Update(BView* owner, const BFont* font)
 	font->GetHeight(&fheight);
 
 	fBaselineOffset = 2 + ceilf(fheight.ascent + fheight.leading / 2);
+	float height = ceilf(fheight.ascent) + ceilf(fheight.descent)
+		+ ceilf(fheight.leading) + 4;
 
-	SetHeight(ceilf(fheight.ascent) + ceilf(fheight.descent)
-		+ ceilf(fheight.leading) + 4);
+	const float scale = ui_scale();
+	if (scale != 1.0f) {
+		// Worked out at 100% and scaled, so that the rows are as high as at
+		// 100%, scaled, and the text sits as low in them.
+		BFont font100(*font);
+		font100.SetSize(font->Size() / scale);
+		font100.GetHeight(&fheight);
+		fBaselineOffset = roundf((2 + ceilf(fheight.ascent
+			+ fheight.leading / 2)) * scale);
+		height = std::max(height, roundf((ceilf(fheight.ascent)
+			+ ceilf(fheight.descent) + ceilf(fheight.leading) + 4) * scale));
+	}
+
+	SetHeight(height);
 }
 
 

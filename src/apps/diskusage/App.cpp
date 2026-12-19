@@ -10,6 +10,7 @@
 
 #include "App.h"
 
+#include <math.h>
 #include <stdio.h>
 
 #include <Entry.h>
@@ -75,6 +76,7 @@ void
 App::ReadyToRun()
 {
 	BRect frame;
+	bool sizeAt100Percent = true;
 
 	BPath path;
 	BFile settingsFile;
@@ -87,6 +89,16 @@ App::ReadyToRun()
 		// use default window frame
 		frame.Set(0, 0, kDefaultPieSize, kDefaultPieSize);
 		frame.OffsetTo(50, 50);
+	} else
+		sizeAt100Percent = settings.GetBool("window size at 100%");
+
+	if (sizeAt100Percent) {
+		// the size is at 100%, older settings have it in pixels
+		const float scaling = ui_scale();
+		frame.right = roundf(frame.left
+			+ (frame.Width() + 1) * scaling - 1);
+		frame.bottom = roundf(frame.top
+			+ (frame.Height() + 1) * scaling - 1);
 	}
 
 	fMainWindow = new MainWindow(frame);
@@ -105,11 +117,17 @@ App::ReadyToRun()
 bool
 App::QuitRequested()
 {
-	// Save the settings.
+	// Save the settings, the size at 100%, the position on screen.
+	BRect frame = fMainWindow->Frame();
+	const float scaling = ui_scale();
+	frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+	frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+
 	BPath path;
 	BFile settingsFile;
 	BMessage settings;
-	if (settings.AddRect("window frame", fMainWindow->Frame()) != B_OK
+	if (settings.AddRect("window frame", frame) != B_OK
+		|| settings.AddBool("window size at 100%", true) != B_OK
 		|| find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK
 		|| path.Append("DiskUsage") != B_OK
 		|| settingsFile.SetTo(path.Path(),

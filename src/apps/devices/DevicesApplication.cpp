@@ -6,6 +6,8 @@
  *		Pieter Panman
  */
 
+#include <math.h>
+
 #include <Alert.h>
 #include <Application.h>
 #include <Catalog.h>
@@ -19,6 +21,16 @@
 
 #undef B_TRANSLATION_CONTEXT
 #define B_TRANSLATION_CONTEXT "DevicesApplication"
+
+// The window's minimum size at 100%, scaled: it covers the pixels a window of
+// this size covers at 100%, as BWindow scales frames.
+static BSize
+min_window_size()
+{
+	const float scaling = ui_scale();
+	return BSize(roundf(641 * scaling) - 1, roundf(361 * scaling) - 1);
+}
+
 
 class DevicesApplication : public BApplication {
 public:
@@ -64,14 +76,26 @@ DevicesWindow::DevicesWindow()
 	BLayoutBuilder::Group<>(this, B_VERTICAL)
 		.SetInsets(0)
 		.Add(fDevicesView = new DevicesView((OrderByType)orderBy));
-	GetLayout()->SetExplicitMinSize(BSize(640, 360));
+	GetLayout()->SetExplicitMinSize(min_window_size());
 
 	BRect frame;
 	if (settings.FindRect("window_frame", &frame) == B_OK) {
+		if (settings.GetBool("window_size_at_100%")) {
+			// the size is saved at 100%, older settings have it in pixels
+			const float scaling = ui_scale();
+			frame.right = roundf(frame.left
+				+ (frame.Width() + 1) * scaling - 1);
+			frame.bottom = roundf(frame.top
+				+ (frame.Height() + 1) * scaling - 1);
+		}
 		MoveTo(frame.LeftTop());
 		ResizeTo(frame.Width(), frame.Height());
 		MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
 	} else {
+		// the default size is at 100%
+		const float scaling = ui_scale();
+		ResizeTo(roundf((Frame().Width() + 1) * scaling) - 1,
+			roundf((Frame().Height() + 1) * scaling) - 1);
 		CenterOnScreen();
 	}
 }
@@ -101,6 +125,11 @@ DevicesWindow::MessageReceived(BMessage* message)
 		case kMsgFilterChanged:
 		case kMsgClearFilter:
 			fDevicesView->MessageReceived(message);
+			break;
+
+		case B_FONTS_UPDATED:
+			GetLayout()->SetExplicitMinSize(min_window_size());
+			BWindow::MessageReceived(message);
 			break;
 
 		default:
@@ -143,8 +172,16 @@ DevicesWindow::_SaveSettings()
 	if (status != B_OK)
 		return status;
 
+	// the size at 100%, the position on screen
+	BRect frame = Frame();
+	const float scaling = ui_scale();
+	frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+	frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+
 	BMessage settings('devs');
-	status = settings.AddRect("window_frame", Frame());
+	status = settings.AddRect("window_frame", frame);
+	if (status == B_OK)
+		status = settings.AddBool("window_size_at_100%", true);
 	if (status == B_OK)
 		status = settings.AddInt32("sort_by", (int32)fDevicesView->OrderBy());
 
