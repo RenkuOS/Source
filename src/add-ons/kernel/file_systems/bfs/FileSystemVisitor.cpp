@@ -133,11 +133,10 @@ FileSystemVisitor::Next()
 			vnode.SetTo(fVolume, id);
 			status = vnode.Get(&inode);
 			if (status != B_OK) {
-				status = OpenInodeFailed(status, id, fParent, treeName,
+				// Return to the caller even if traversal goes on, so that it
+				// can report the error before the next entry is visited.
+				return OpenInodeFailed(status, id, fParent, treeName,
 					fIterator);
-				if (status == B_OK)
-					continue;
-				return status;
 			}
 
 			status = VisitDirectoryEntry(inode, fParent, treeName);
@@ -295,7 +294,9 @@ FileSystemVisitor::VisitInode(Inode* inode, const char* treeName)
 	will be provided. Otherwise, they will be \c NULL.
 
 	\return
-	- \c B_OK : The traversal continues to the next inode
+	- \c B_OK : The traversal continues with the next inode. If the inode
+	  was a directory entry, Next() returns \c B_OK right away, so that the
+	  caller can report the failure; VisitInode() is not called for it.
 	- Other : The traversal stops and the error code is propagated to the
 	  caller of Next().
 */
