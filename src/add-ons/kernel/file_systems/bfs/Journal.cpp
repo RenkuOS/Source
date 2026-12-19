@@ -975,8 +975,12 @@ Journal::_WriteTransactionToLog()
 	true, we allow the lock to be held when the function is called.
 */
 status_t
-Journal::_FlushLog(bool canWait, bool flushBlocks, bool alreadyLocked)
+Journal::_FlushLog(bool canWait, bool flushBlocks, bool alreadyLocked,
+	bool* _written)
 {
+	if (_written != NULL)
+		*_written = false;
+
 	status_t status = canWait ? recursive_lock_lock(&fLock)
 		: recursive_lock_trylock(&fLock);
 	if (status != B_OK)
@@ -993,8 +997,10 @@ Journal::_FlushLog(bool canWait, bool flushBlocks, bool alreadyLocked)
 
 	if (fUnwrittenTransactions != 0) {
 		status = _WriteTransactionToLog();
-		if (status < B_OK)
+		if (status < B_OK) {
 			FATAL(("writing current log entry failed: %s\n", strerror(status)));
+		} else if (_written != NULL)
+			*_written = true;
 	}
 
 	if (flushBlocks)
@@ -1006,12 +1012,14 @@ Journal::_FlushLog(bool canWait, bool flushBlocks, bool alreadyLocked)
 
 
 /*!	Writes the current log entry to disk, so that all changes made so far
-	survive a crash (they will be replayed from the log).
+	survive a crash (they will be replayed from the log). Writing it ends
+	with flushing the drive's cache; \a _written tells whether that happened
+	(there may have been nothing to write).
 */
 status_t
-Journal::FlushLog()
+Journal::FlushLog(bool* _written)
 {
-	return _FlushLog(true, false);
+	return _FlushLog(true, false, false, _written);
 }
 
 
