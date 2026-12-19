@@ -7,6 +7,7 @@
 
 #include "PoorManWindow.h"
 
+#include <math.h>
 #include <string.h>
 #include <time.h>
 #include <arpa/inet.h>
@@ -44,6 +45,15 @@
 #define TIME_FORMAT B_MEDIUM_TIME_FORMAT
 
 
+// A size at 100% at the user interface scale, covering the pixels it covers
+// at 100%, as BWindow scales frames.
+static float
+scaled_size(float size, float scale = ui_scale())
+{
+	return roundf((size + 1) * scale) - 1;
+}
+
+
 PoorManWindow::PoorManWindow(BRect frame)
 	:
 	BWindow(frame, STR_APP_NAME, B_TITLED_WINDOW, B_AUTO_UPDATE_SIZE_LIMITS),
@@ -65,14 +75,16 @@ PoorManWindow::PoorManWindow(BRect frame)
 	fMaxConnections = (int16)32;
 
 	fIsZoomed = true;
-	fLastWidth = 318.0f;
-	fLastHeight = 320.0f;
+	fLastWidth = scaled_size(318.0f);
+	fLastHeight = scaled_size(320.0f);
 	this->fFrame = frame;
 	fSetwindowFrame.Set(112.0f, 60.0f, 492.0f, 340.0f);
 
 	// PoorMan Window
-	SetSizeLimits(318, 1600, 53, 1200);
+	SetSizeLimits(scaled_size(318), scaled_size(1600), scaled_size(53),
+		scaled_size(1200));
 	// limit the size of the size of the window
+	ResizeTo(fLastWidth, fLastHeight);
 
 	// -----------------------------------------------------------------
 	// Three Labels
@@ -277,6 +289,19 @@ PoorManWindow::MessageReceived(BMessage* message)
 
 			break;
 		}
+		case B_FONTS_UPDATED:
+		{
+			// The window takes the new scale, and the size it is zoomed
+			// back to must, too.
+			float ratio;
+			if (!fIsZoomed
+				&& message->FindFloat("be:ui scale ratio", &ratio) == B_OK) {
+				fLastWidth = scaled_size(fLastWidth, ratio);
+				fLastHeight = scaled_size(fLastHeight, ratio);
+			}
+			BWindow::MessageReceived(message);
+			break;
+		}
 		default:
 			BWindow::MessageReceived(message);
 			break;
@@ -344,7 +369,7 @@ PoorManWindow::Zoom(BPoint origin, float width, float height)
 	if (fIsZoomed) {
 		// Change to the Minimal size
 		fIsZoomed = false;
-		ResizeTo(318, 53);
+		ResizeTo(scaled_size(318), scaled_size(53));
 	} else {
 		// Change to the Zoomed size
 		fIsZoomed = true;
@@ -634,8 +659,16 @@ PoorManWindow::ReadSettings()
 		fLastWidth = 318.0f;
 	if (m.FindFloat("fLastHeight", &fLastHeight) != B_OK)
 		fLastHeight = 320.0f;
+	if (m.GetBool("size at 100%") || !m.HasFloat("fLastWidth")) {
+		// older settings have the size in pixels
+		fLastWidth = scaled_size(fLastWidth);
+		fLastHeight = scaled_size(fLastHeight);
+	}
 
-	fIsZoomed?ResizeTo(fLastWidth, fLastHeight):ResizeTo(318, 53);
+	if (fIsZoomed)
+		ResizeTo(fLastWidth, fLastHeight);
+	else
+		ResizeTo(scaled_size(318), scaled_size(53));
 	MoveTo(fFrame.left, fFrame.top);
 
 	fLogFile = new BFile(fLogPath.String(), B_CREATE_FILE | B_WRITE_ONLY
@@ -676,8 +709,10 @@ PoorManWindow::SaveSettings()
 	m.AddRect("frame", fFrame);
 	m.AddRect("fSetwindowFrame", fSetwindowFrame);
 	m.AddBool("fIsZoomed", fIsZoomed);
-	m.AddFloat("fLastWidth", fLastWidth);
-	m.AddFloat("fLastHeight", fLastHeight);
+	// the size at 100%
+	m.AddFloat("fLastWidth", (fLastWidth + 1) / ui_scale() - 1);
+	m.AddFloat("fLastHeight", (fLastHeight + 1) / ui_scale() - 1);
+	m.AddBool("size at 100%", true);
 
 	if (find_directory(B_USER_SETTINGS_DIRECTORY, &p) != B_OK)
 		return B_ERROR;

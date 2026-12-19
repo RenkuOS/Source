@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <assert.h>
+#include <math.h>
 
 #include <Application.h>
 #include <Catalog.h>
@@ -40,9 +41,10 @@ CalcWindow::CalcWindow(BRect frame, BMessage* settings)
 	BScreen screen(this);
 	rgb_color baseColor = screen.DesktopColor();
 
-	// Size Limits are defined in CalcView.h
-	SetSizeLimits(kMinimumWidthBasic, kMaximumWidthBasic,
-		kMinimumHeightBasic, kMaximumHeightBasic);
+	// Size Limits are defined in CalcView.h, at 100%
+	const float scaling = ui_scale();
+	SetSizeLimits(kMinimumWidthBasic * scaling, kMaximumWidthBasic * scaling,
+		kMinimumHeightBasic * scaling, kMaximumHeightBasic * scaling);
 
 	frame.OffsetTo(B_ORIGIN);
 	fCalcView = new CalcView(Frame(), baseColor, settings);
@@ -60,6 +62,12 @@ CalcWindow::CalcWindow(BRect frame, BMessage* settings)
 
 	BRect rect;
 	if (settings->FindRect("window frame", &rect) == B_OK) {
+		if (settings->GetBool("window size at 100%")) {
+			// the size is saved at 100%, older settings have it in pixels
+			const float scaling = ui_scale();
+			rect.right = roundf(rect.left + (rect.Width() + 1) * scaling - 1);
+			rect.bottom = roundf(rect.top + (rect.Height() + 1) * scaling - 1);
+		}
 		SetFrame(rect);
 		MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
 	} else
@@ -142,7 +150,15 @@ CalcWindow::QuitRequested()
 status_t
 CalcWindow::SaveSettings(BMessage* archive) const
 {
-	status_t ret = archive->AddRect("window frame", Frame());
+	// the size at 100%, the position on screen
+	BRect frame = Frame();
+	const float scaling = ui_scale();
+	frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+	frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+
+	status_t ret = archive->AddRect("window frame", frame);
+	if (ret == B_OK)
+		ret = archive->AddBool("window size at 100%", true);
 	if (ret < B_OK)
 		return ret;
 

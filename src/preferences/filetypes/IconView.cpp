@@ -597,6 +597,16 @@ IconView::DetachedFromWindow()
 void
 IconView::MessageReceived(BMessage* message)
 {
+	if (message->what == B_FONTS_UPDATED) {
+		// the icon is drawn at its size at the user interface scale
+		const BRect iconRect(BPoint(0, 0),
+			be_control_look->ComposeIconSize(fIconSize));
+		if (iconRect != fIconRect) {
+			fIconRect = iconRect;
+			Update();
+		}
+	}
+
 	if (message->WasDropped() && message->ReturnAddress() != BMessenger(this)
 		&& AcceptsDrag(message)) {
 		// set icon from message

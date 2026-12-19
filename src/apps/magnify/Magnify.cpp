@@ -576,6 +576,22 @@ TWindow::MessageReceived(BMessage* m)
 		case msg_copy_image:
 			fFatBits->CopyImage();
 			break;
+
+		case B_FONTS_UPDATED:
+		{
+			// The info above the pixels was measured with the old font.
+			fFontHeight = FontHeight(fInfo, true);
+			fInfoHeight = (fFontHeight * 2) + (3 * 5);
+			if (InfoIsShowing())
+				fFatBits->MoveTo(10, fInfoHeight);
+
+			// A new scale sizes the window, otherwise make room here.
+			float ratio;
+			if (m->FindFloat("be:ui scale ratio", &ratio) != B_OK)
+				ResizeWindow(fHPixelCount, fVPixelCount);
+			break;
+		}
+
 		default:
 			BWindow::MessageReceived(m);
 			break;
@@ -1086,7 +1102,8 @@ TInfoView::Draw(BRect updateRect)
 	dynamic_cast<TWindow*>(Window())->PixelCount(&hPixelCount, &vPixelCount);
 	int32 pixelSize = dynamic_cast<TWindow*>(Window())->PixelSize();
 
-	MovePenTo(15 + fPopUp->Bounds().Width(), fFontHeight + 5);
+	float textLeft = fPopUp->Frame().right + roundf(6 * ui_scale());
+	MovePenTo(textLeft, fFontHeight + 5);
 
 	static BStringFormat format(B_TRANSLATE_COMMENT("%width × %height  @ {0, plural, "
 		"one{# pixel/pixel} other{# pixels/pixel}}",
@@ -1117,7 +1134,7 @@ TInfoView::Draw(BRect updateRect)
 	snprintf(str, sizeof(str), "R: %i G: %i B: %i (#%02x%02x%02x)",
 		color.red, color.green, color.blue, color.red, color.green, color.blue);
 
-	MovePenTo(15 + fPopUp->Bounds().Width(), fFontHeight*2+5);
+	MovePenTo(textLeft, fFontHeight*2+5);
 	invalRect.Set(10, fFontHeight+7, 10 + StringWidth(fRGBStr), fFontHeight*2+7);
 	SetHighColor(ViewColor());
 	FillRect(invalRect);
@@ -1184,15 +1201,40 @@ TInfoView::FrameResized(float width, float height)
 
 
 void
+TInfoView::MessageReceived(BMessage* message)
+{
+	if (message->what == B_FONTS_UPDATED) {
+		fFontHeight = FontHeight(this, true);
+
+		// made in pixels: make it again at the new size
+		fPopUp->RemoveSelf();
+		delete fPopUp;
+		AddMenu();
+	}
+
+	BBox::MessageReceived(message);
+}
+
+
+void
 TInfoView::AddMenu()
 {
 	fMenu = new TMenu(dynamic_cast<TWindow*>(Window()), "");
 	BuildInfoMenu(fMenu);
 
-	BRect r(9, 11, 22, 27);
-	fPopUp = new BMenuField( r, "region menu", NULL, fMenu, true,
+	fPopUp = new BMenuField(_PopUpFrame(), "region menu", NULL, fMenu, true,
 		B_FOLLOW_LEFT | B_FOLLOW_TOP);
 	AddChild(fPopUp);
+}
+
+
+BRect
+TInfoView::_PopUpFrame() const
+{
+	// in pixels at 100%
+	float scale = ui_scale();
+	return BRect(roundf(9 * scale), roundf(11 * scale), roundf(22 * scale),
+		roundf(27 * scale));
 }
 
 
