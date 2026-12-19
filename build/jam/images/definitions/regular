@@ -207,6 +207,7 @@ SYSTEM_ADD_ONS_TRANSLATORS += [ FFilterByBuildFeatures
 	PNGTranslator@libpng
 	PPMTranslator
 	PSDTranslator
+	QOITranslator
 	RAWTranslator
 	RTFTranslator
 	SGITranslator
