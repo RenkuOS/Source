@@ -7,6 +7,7 @@
 #include <sys/time.h>
 
 #include "Debug.h"
+#include "HIDProfile.h"
 #include "SDPClient.h"
 
 
@@ -273,5 +274,5 @@ status_t
 SDPClient::_NotifyHIDProfile(BMessage* attrList)
 {
 	TRACE_BT("Notifying HID Profile...\n");
-	return B_NOT_SUPPORTED;
+	return HIDProfile::Connect(fRemoteDevice->bdaddr, *attrList);
 }
