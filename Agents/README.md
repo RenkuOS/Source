@@ -21,10 +21,33 @@ disagree, the documents win.
 
 ## Using them
 
-Copy or symlink the folders under `skills/` into the directory your tool reads
-skills from, for example `.claude/skills/` for Claude Code or `.agents/skills/`
-for tools that use that layout. The rules are meant to be loaded on every task;
-how to do that depends on the tool.
+`AGENTS.md` points here, so a tool that reads it can open a `SKILL.md` from
+this folder when you ask for it by name. That is all the pointer does. For a
+skill to show up as a command, or to load by itself when a task matches its
+description, the tool has to find it in its own skills directory.
+
+Symlink the skills there from the top of the tree. For Claude Code:
+
+    mkdir -p .claude/skills
+    for s in Agents/skills/*; do ln -s "../../$s" .claude/skills/; done
+
+For tools that read `.agents/skills/`, Antigravity among them:
+
+    mkdir -p .agents/skills
+    for s in Agents/skills/*; do ln -s "../../$s" .agents/skills/; done
+
+For any other tool, look up where it reads skills from and link or copy the
+folders under `skills/` there. A symlink follows the tree; a copy has to be
+refreshed by hand when the skills change.
+
+The rules are meant to be loaded on every task. Link them the same way into
+the tool's rules directory if it has one (`.agents/rules/`, `.claude/rules/`):
+
+    mkdir -p .agents/rules
+    for r in Agents/rules/*; do ln -s "../../$r" .agents/rules/; done
+
+The tree does not ignore these tool directories. Keep the links out of your
+commits, for example by listing the directories in `.git/info/exclude`.
 
 `pr-preflight.sh` needs only `git` and `python3`:
 
