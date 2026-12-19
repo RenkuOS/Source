@@ -60,6 +60,7 @@
 #include <user_mutex.h>
 #include <vfs.h>
 #include <vm/vm.h>
+#include <boot/boot_timeline.h>
 #include <boot/kernel_args.h>
 
 #include "vm/VMAnonymousCache.h"
@@ -139,6 +140,7 @@ _start(kernel_args *bootKernelArgs, int currentCPU)
 		dprintf("Welcome to kernel debugger output!\n");
 		dprintf("Haiku revision: %s, debug level: %d\n", get_haiku_revision(),
 			KDEBUG_LEVEL);
+		boot_timeline_mark("kernel_entry");
 
 		// init modules
 		TRACE("init CPU\n");
@@ -296,6 +298,7 @@ static int32
 main2(void* /*unused*/)
 {
 	TRACE("start of main2: initializing devices\n");
+	boot_timeline_mark("main2");
 
 #if SYSTEM_PROFILER
 	start_system_profiler(SYSTEM_PROFILE_SIZE, SYSTEM_PROFILE_STACK_DEPTH,
@@ -321,6 +324,7 @@ main2(void* /*unused*/)
 
 	TRACE("Init modules\n");
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_1_INIT_MODULES);
+	boot_timeline_mark("init_modules");
 	module_init_post_threads();
 
 	// init userland debugging
@@ -334,10 +338,12 @@ main2(void* /*unused*/)
 	/* bootstrap all the filesystems */
 	TRACE("Bootstrap file systems\n");
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_2_BOOTSTRAP_FS);
+	boot_timeline_mark("bootstrap_fs");
 	vfs_bootstrap_file_systems();
 
 	TRACE("Init Device Manager\n");
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_3_INIT_DEVICES);
+	boot_timeline_mark("init_devices");
 	device_manager_init(&sKernelArgs);
 
 	TRACE("Add preloaded old-style drivers\n");
@@ -347,7 +353,9 @@ main2(void* /*unused*/)
 
 	TRACE("Mount boot file system\n");
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_4_MOUNT_BOOT_FS);
+	boot_timeline_mark("mount_boot_fs");
 	vfs_mount_boot_file_system(&sKernelArgs);
+	boot_timeline_mark("boot_fs_mounted");
 
 #if ENABLE_SWAP_SUPPORT
 	TRACE("swap_init_post_modules\n");
@@ -356,6 +364,7 @@ main2(void* /*unused*/)
 
 	// CPU specific modules may now be available
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_5_INIT_CPU_MODULES);
+	boot_timeline_mark("init_cpu_modules");
 	cpu_init_post_modules(&sKernelArgs);
 
 	TRACE("vm_init_post_modules\n");
@@ -408,6 +417,9 @@ main2(void* /*unused*/)
 				args[0], thread);
 		}
 	}
+
+	boot_timeline_mark("launch_daemon");
+	boot_timeline_print();
 
 	return 0;
 }
