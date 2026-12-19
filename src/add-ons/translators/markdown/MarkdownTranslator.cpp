@@ -13,6 +13,8 @@
 #include <Errors.h>
 #include <Font.h>
 #include <LayoutBuilder.h>
+#include <Node.h>
+#include <NodeInfo.h>
 #include <StringView.h>
 #include <TextView.h>
 #include <TypeConstants.h>
@@ -34,7 +36,7 @@
 
 namespace {
 
-const size_t kIdentifyBufferSize = 64 * 1024;
+const size_t kIdentifyBufferSize = 4096;
 
 const translation_format sInputFormats[] = {
 	{
@@ -112,6 +114,20 @@ public:
 				B_UTF8_COPYRIGHT "2016-2026 Martin Mitáš"));
 	}
 };
+
+
+// True when the source is a file whose type is text/markdown, as Tracker and
+// mimeset give .md files.
+bool
+IsMarkdownFile(BPositionIO* source)
+{
+	BNode* node = dynamic_cast<BNode*>(source);
+	if (node == NULL)
+		return false;
+	char type[B_MIME_TYPE_LENGTH];
+	return BNodeInfo(node).GetType(type) == B_OK
+		&& strcasecmp(type, "text/markdown") == 0;
+}
 
 
 status_t
@@ -374,9 +390,14 @@ MarkdownTranslator::Identify(BPositionIO* inSource,
 			outInfo->quality = 0.9f;
 			outInfo->capability = 0.95f;
 		} else if (outType == HTML_TEXT_FORMAT) {
-			// no other translator makes HTML out of text
-			outInfo->quality = 0.6f;
-			outInfo->capability = 0.85f;
+			// No other translator makes HTML out of text, so a .txt, .c or
+			// .xml file would be rendered as Markdown: only a file of type
+			// text/markdown is taken. Its type is not enough for TEXT and
+			// STXT, where StyledEdit would save the rendered text over it.
+			if (!IsMarkdownFile(inSource))
+				return B_NO_TRANSLATOR;
+			outInfo->quality = 0.9f;
+			outInfo->capability = 0.95f;
 		} else {
 			// Without a hint the text is not known to be Markdown, and the
 			// plain text translator must win, also for files under 20 bytes

@@ -13,6 +13,7 @@ extern "C" {
 #include "entity.h"
 }
 
+#include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -25,10 +26,16 @@ extern "C" {
 namespace MarkdownCore {
 namespace {
 
+// Raw HTML is shown as text in every output: the translator is given
+// arbitrary files, and HTML from them must not run in a browser.
 const uint32_t kParserFlags = MD_FLAG_TABLES | MD_FLAG_STRIKETHROUGH
-	| MD_FLAG_TASKLISTS | MD_FLAG_PERMISSIVEAUTOLINKS;
+	| MD_FLAG_TASKLISTS | MD_FLAG_PERMISSIVEAUTOLINKS | MD_FLAG_NOHTML;
 
-const size_t kSniffLimit = 64 * 1024;
+const size_t kSniffLimit = 4096;
+
+// Nested quotes and list items each indent every line of their content;
+// md4c does not limit the nesting, so the indentation is capped.
+const size_t kMaxLinePrefix = 64;
 
 const Color kLinkColor = { 0, 0, 204, 255 };
 const float kHeadingScale[6] = { 2.0f, 1.6f, 1.35f, 1.15f, 1.05f, 1.0f };
@@ -163,8 +170,6 @@ private:
 		bool ordered = false;
 		bool tight = true;
 		unsigned nextNumber = 1;
-		unsigned indent = 0;
-		unsigned itemContinuation = 0;
 		unsigned itemCount = 0;
 	};
 
@@ -177,6 +182,9 @@ private:
 
 		Kind kind = kRoot;
 		bool hadBlock = false;
+		// what the container puts before each of its lines: "> " for a
+		// quote, the width of the marker for a list item
+		unsigned width = 0;
 	};
 
 	struct LinkState {
@@ -192,18 +200,17 @@ private:
 	Style CurrentStyle() const;
 	void AppendWithStyle(const char* text, size_t size, const Style& style);
 	void AppendWithStyle(const std::string& text, const Style& style);
-	std::string QuotePrefix() const;
-	unsigned CurrentContinuation() const;
+	std::string LinePrefix() const;
 	void EnsureLineStart();
 	void EnsureNewLine();
 	void ForceNewLine();
 	void BlankLine();
 	void InlineText(const char* text, size_t size);
 	void CodeText(const MD_CHAR* text, MD_SIZE size);
-	void WriteMarker(unsigned indent, const std::string& marker);
+	void WriteMarker(const std::string& marker);
 	void BeginLeafBlock();
 	void BeginNestedBlock();
-	void PushContainer(ContainerState::Kind kind);
+	void PushContainer(ContainerState::Kind kind, unsigned width = 0);
 	void EnterList(bool ordered, bool tight, unsigned start);
 
 	Document& fDocument;
@@ -279,19 +286,18 @@ Builder::AppendWithStyle(const std::string& text, const Style& style)
 
 
 std::string
-Builder::QuotePrefix() const
+Builder::LinePrefix() const
 {
 	std::string prefix;
-	for (int i = 0; i < fQuoteDepth; i++)
-		prefix += "> ";
+	for (const ContainerState& container : fContainers) {
+		if (prefix.size() >= kMaxLinePrefix)
+			break;
+		if (container.kind == ContainerState::kQuote)
+			prefix += "> ";
+		else if (container.kind == ContainerState::kItem)
+			prefix.append(container.width, ' ');
+	}
 	return prefix;
-}
-
-
-unsigned
-Builder::CurrentContinuation() const
-{
-	return fLists.empty() ? 0 : fLists.back().itemContinuation;
 }
 
 
@@ -301,9 +307,7 @@ Builder::EnsureLineStart()
 	if (!fAtLineStart)
 		return;
 
-	std::string prefix = QuotePrefix();
-	prefix.append(CurrentContinuation(), ' ');
-	AppendWithStyle(prefix, CurrentStyle());
+	AppendWithStyle(LinePrefix(), CurrentStyle());
 	fAtLineStart = false;
 }
 
@@ -380,16 +384,14 @@ Builder::CodeText(const MD_CHAR* text, MD_SIZE size)
 
 
 void
-Builder::WriteMarker(unsigned indent, const std::string& marker)
+Builder::WriteMarker(const std::string& marker)
 {
 	if (!fAtLineStart && fLineHasText) {
 		EnsureNewLine();
 	}
 
 	if (fAtLineStart) {
-		std::string prefix = QuotePrefix();
-		prefix.append(indent, ' ');
-		prefix += marker;
+		std::string prefix = LinePrefix() + marker;
 		AppendWithStyle(prefix, CurrentStyle());
 		fAtLineStart = false;
 	} else {
@@ -401,11 +403,12 @@ Builder::WriteMarker(unsigned indent, const std::string& marker)
 
 
 void
-Builder::PushContainer(ContainerState::Kind kind)
+Builder::PushContainer(ContainerState::Kind kind, unsigned width)
 {
 	ContainerState container;
 	container.kind = kind;
 	container.hadBlock = false;
+	container.width = width;
 	fContainers.push_back(container);
 }
 
@@ -413,6 +416,11 @@ Builder::PushContainer(ContainerState::Kind kind)
 void
 Builder::BeginLeafBlock()
 {
+	// in a tight list item the text is not in a paragraph block, so a
+	// block that follows it in the item starts its own line here
+	if (fLineHasText)
+		EnsureNewLine();
+
 	if (fContainers.empty())
 		return;
 
@@ -438,6 +446,11 @@ Builder::BeginLeafBlock()
 void
 Builder::BeginNestedBlock()
 {
+	// in a tight list item the text is not in a paragraph block, so a
+	// block that follows it in the item starts its own line here
+	if (fLineHasText)
+		EnsureNewLine();
+
 	if (fContainers.empty())
 		return;
 
@@ -466,8 +479,6 @@ Builder::EnterList(bool ordered, bool tight, unsigned start)
 	list.ordered = ordered;
 	list.tight = tight;
 	list.nextNumber = ordered ? start : 1;
-	list.indent = CurrentContinuation();
-	list.itemContinuation = list.indent;
 	fLists.push_back(list);
 }
 
@@ -483,8 +494,9 @@ Builder::EnterBlock(MD_BLOCKTYPE type, void* detail)
 		case MD_BLOCK_QUOTE:
 			BeginNestedBlock();
 			fQuoteDepth++;
+			// right after a list marker only this quote's "> " is missing
 			if (!fAtLineStart && !fLineHasText)
-				AppendWithStyle(QuotePrefix(), CurrentStyle());
+				AppendWithStyle("> ", 2, CurrentStyle());
 			PushContainer(ContainerState::kQuote);
 			break;
 
@@ -533,10 +545,9 @@ Builder::EnterBlock(MD_BLOCKTYPE type, void* detail)
 				columns += 4;
 			}
 
-			list.itemContinuation = list.indent + columns;
 			list.itemCount++;
-			WriteMarker(list.indent, marker);
-			PushContainer(ContainerState::kItem);
+			WriteMarker(marker);
+			PushContainer(ContainerState::kItem, columns);
 			break;
 		}
 
@@ -974,6 +985,42 @@ AppendHtml(const MD_CHAR* text, MD_SIZE size, void* userdata)
 }
 
 
+// Replaces link and image targets that would run code or carry a document
+// of their own in a browser (javascript:, vbscript:, data:) with "#". With
+// raw HTML off, md4c writes every href and src itself, URL-escaped, so the
+// attribute value ends at the next quote.
+void
+NeutralizeUrls(std::string& html)
+{
+	static const char* const kAttributes[] = { "<a href=\"", "<img src=\"" };
+	static const char* const kSchemes[] = { "javascript", "vbscript", "data" };
+
+	for (const char* attribute : kAttributes) {
+		size_t length = strlen(attribute);
+		size_t position = 0;
+		while ((position = html.find(attribute, position)) != std::string::npos) {
+			size_t start = position + length;
+			size_t end = html.find('"', start);
+			if (end == std::string::npos)
+				break;
+			size_t colon = html.find(':', start);
+			std::string scheme;
+			if (colon < end) {
+				for (size_t i = start; i < colon; i++)
+					scheme.push_back(tolower((unsigned char)html[i]));
+			}
+			for (const char* blocked : kSchemes) {
+				if (scheme == blocked) {
+					html.replace(start, end - start, "#");
+					end = start + 1;
+					break;
+				}
+			}
+			position = end;
+		}
+	}
+}
+
 } // namespace
 
 
@@ -1026,6 +1073,7 @@ RenderHtml(const char* input, size_t size, std::string& html)
 		return false;
 	}
 
+	NeutralizeUrls(html);
 	html += "</body>\n</html>\n";
 	return true;
 }

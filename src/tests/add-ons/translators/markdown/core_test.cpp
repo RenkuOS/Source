@@ -307,6 +307,78 @@ TestHtml()
 		"HTML skips BOM");
 }
 
+static Document
+RenderText(const char* input)
+{
+	Document document;
+	Check(MarkdownCore::Render(input, strlen(input), document),
+		"render succeeds");
+	return document;
+}
+
+
+// Quotes and list items inside each other: each line gets the prefixes of
+// its containers in order, and a quote right after a list marker adds only
+// its own "> ".
+static void
+TestNesting()
+{
+	const std::string bullet = "\xE2\x80\xA2 ";
+	CheckText(RenderText("> - > text\n> - > more\n"),
+		"> " + bullet + "> text\n> " + bullet + "> more\n",
+		"quote in an item in a quote");
+	CheckText(RenderText("- item\n\n  > quoted\n  > again\n"),
+		bullet + "item\n\n  > quoted again\n", "quote in a loose item");
+	CheckText(RenderText("- one\n  - two\n    > deep\n"),
+		bullet + "one\n  " + bullet + "two\n    > deep\n",
+		"quote after the text of a tight item");
+
+	// md4c does not limit the nesting; the indentation of a line is capped
+	std::string deep(100000, '>');
+	deep += " x\n";
+	// hard line breaks: every line of the paragraph is prefixed
+	for (int i = 0; i < 1000; i++)
+		deep += "y\\\n";
+	Document document;
+	Check(MarkdownCore::Render(deep.data(), deep.size(), document),
+		"deep quotes render");
+	Check(document.text.size() < 2 * deep.size(),
+		"deep quotes do not multiply the output");
+}
+
+
+// Raw HTML is shown as text, and links that would run code in a browser
+// lose their target.
+static void
+TestUnsafeHtml()
+{
+	const char* input = "<script>alert(1)</script>\n\nhi <b>x</b>\n";
+	CheckText(RenderText(input), "<script>alert(1)</script>\n\nhi <b>x</b>\n",
+		"raw HTML in text");
+	std::string html;
+	Check(MarkdownCore::RenderHtml(input, strlen(input), html),
+		"raw HTML renders");
+	Check(html.find("<script") == std::string::npos
+		&& html.find("&lt;script&gt;") != std::string::npos
+		&& html.find("<b>") == std::string::npos,
+		"raw HTML is escaped in HTML");
+
+	const char* links = "[a](javascript:alert(1)) [b](JavaScript:x) "
+		"[c](data:text/html,x) ![d](data:image/png;base64,AA) "
+		"<javascript:alert(2)> [f](vbscript:x) [e](https://example.org)\n";
+	Check(MarkdownCore::RenderHtml(links, strlen(links), html),
+		"links render");
+	Check(html.find("href=\"javascript") == std::string::npos
+		&& html.find("href=\"JavaScript") == std::string::npos
+		&& html.find("href=\"data") == std::string::npos
+		&& html.find("src=\"data") == std::string::npos
+		&& html.find("href=\"vbscript") == std::string::npos,
+		"script and data targets are removed");
+	Check(html.find("<a href=\"https://example.org\">e</a>")
+		!= std::string::npos, "other targets stay");
+}
+
+
 static void
 TestText()
 {
@@ -348,6 +420,8 @@ main()
 	TestTables();
 	TestEntitiesAndBreaks();
 	TestHtml();
+	TestNesting();
+	TestUnsafeHtml();
 	TestText();
 
 	if (sFailures == 0) {

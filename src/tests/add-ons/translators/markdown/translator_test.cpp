@@ -8,7 +8,9 @@
 #include <ByteOrder.h>
 #include <DataIO.h>
 #include <FindDirectory.h>
+#include <File.h>
 #include <Font.h>
+#include <NodeInfo.h>
 #include <Path.h>
 #include <TextView.h>
 #include <image.h>
@@ -22,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <string>
 
@@ -523,8 +526,9 @@ TestRoster(BTranslatorRoster& roster, const char* path)
 // Next to the plain text translator, as in the system roster: text that is
 // not known to be Markdown must go to the plain text translator for TEXT and
 // STXT, or StyledEdit would show the rendered text and save it over the
-// original. With the text/markdown hint, and for HTML, the Markdown
-// translator is chosen.
+// original. HTML is only made with the text/markdown hint or from a file of
+// that type; with the hint the Markdown translator is also chosen for TEXT
+// and STXT.
 static void
 TestNextToPlainText(const char* path)
 {
@@ -567,8 +571,14 @@ TestNextToPlainText(const char* path)
 		translator_info info;
 		status_t status = roster.Identify(&input, NULL, &info, 0, NULL,
 			kHtmlFormat);
+		Check(status != B_OK,
+			(what + " is not made into HTML without a hint").c_str());
+
+		input.Seek(0, SEEK_SET);
+		status = roster.Identify(&input, NULL, &info, 0, "text/markdown",
+			kHtmlFormat);
 		Check(status == B_OK && info.type == kMarkdownFormat,
-			(what + " goes to the Markdown translator for HTML").c_str());
+			(what + " is made into HTML with a hint").c_str());
 
 		input.Seek(0, SEEK_SET);
 		status = roster.Identify(&input, NULL, &info, 0, "text/markdown",
@@ -576,6 +586,33 @@ TestNextToPlainText(const char* path)
 		Check(status == B_OK && info.type == kMarkdownFormat,
 			(what + " goes to the Markdown translator with a hint").c_str());
 	}
+
+	// a file of type text/markdown is made into HTML, also without a hint,
+	// but StyledEdit still gets it as it is
+	const char* testFile = "/tmp/markdown_translator_test.md";
+	{
+		BFile file(testFile, B_READ_WRITE | B_CREATE_FILE | B_ERASE_FILE);
+		file.Write(sources[4], strlen(sources[4]));
+		translator_info info;
+		file.Seek(0, SEEK_SET);
+		Check(roster.Identify(&file, NULL, &info, 0, NULL, kHtmlFormat) != B_OK,
+			"a file without a type is not made into HTML");
+		BNodeInfo(&file).SetType("text/markdown");
+		file.Seek(0, SEEK_SET);
+		status_t status = roster.Identify(&file, NULL, &info, 0, NULL,
+			kHtmlFormat);
+		Check(status == B_OK && info.type == kMarkdownFormat,
+			"a text/markdown file is made into HTML");
+		file.Seek(0, SEEK_SET);
+		BTextView* view = new BTextView(BRect(0, 0, 300, 200), "view",
+			BRect(0, 0, 300, 200), B_FOLLOW_NONE);
+		status = BTranslationUtils::GetStyledText(&file, view, &roster);
+		Check(status == B_OK
+			&& std::string(view->Text(), view->TextLength()) == sources[4],
+			"GetStyledText leaves a text/markdown file as it is");
+		delete view;
+	}
+	unlink(testFile);
 
 	// StyledEdit's path: the text view gets the file as it is
 	BMallocIO input;

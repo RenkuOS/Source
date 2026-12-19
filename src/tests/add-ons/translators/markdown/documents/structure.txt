@@ -26,3 +26,5 @@ See https://example.com/path and user@example.com.
 [Alt text] and [empty-alt.png]
 
 reference link (https://example.org)
+
+<div>raw HTML is shown as text</div>
