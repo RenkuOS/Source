@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+#include <AppServerLink.h>
 #include <Autolock.h>
 #include <Debug.h>
 #include <Directory.h>
@@ -28,6 +29,7 @@
 #include <FindDirectory.h>
 #include <NodeMonitor.h>
 #include <Path.h>
+#include <ServerProtocol.h>
 #include <String.h>
 #include <View.h>
 
@@ -101,6 +103,8 @@ private:
 									float& historyDeltaX,
 									float& historyDeltaY) const;
 			uint32				_RemapButtons(uint32 buttons) const;
+			void				_SwitchWorkspace(int32 deltaX,
+									int32 deltaY) const;
 
 private:
 			MouseInputDevice&	fTarget;
@@ -398,6 +402,9 @@ MouseDevice::_ControlThread()
 
 #if USE_REGULAR_INTERVAL
 		snooze_until(nextTransferTime, B_SYSTEM_TIMEBASE);
+		bigtime_t now = system_time();
+		if (now > nextTransferTime)
+			nextTransferTime = now;
 		nextTransferTime += kTransferDelay;
 #endif
 
@@ -415,24 +422,38 @@ MouseDevice::_ControlThread()
 			touchpad_read read;
 			read.timeout = touchpadEventTimeout;
 
-			status_t status = ioctl(fDevice, MS_READ_TOUCHPAD, &read, sizeof(read));
-			if (status < 0)
-				status = errno;
-			if (status == B_TIMED_OUT || status == B_WOULD_BLOCK || status == B_BAD_DATA) {
+			status_t status;
+			if (touchpadEventTimeout == 0) {
+				status = B_OK;
 				read.event = MS_READ_TOUCHPAD;
 				read.u.touchpad = lastTouchpadMovement;
-			} else if (status != B_OK && status != B_INTERRUPTED) {
-				LOG_ERROR("Mouse (touchpad) device exiting, %s\n", strerror(errno));
-				_ControlThreadCleanup();
-				// TOAST!
-				return;
+			} else {
+				status = ioctl(fDevice, MS_READ_TOUCHPAD, &read, sizeof(read));
+				if (status < 0)
+					status = errno;
+				if (status == B_TIMED_OUT || status == B_WOULD_BLOCK || status == B_BAD_DATA) {
+					read.event = MS_READ_TOUCHPAD;
+					read.u.touchpad = lastTouchpadMovement;
+				} else if (status != B_OK && status != B_INTERRUPTED) {
+					LOG_ERROR("Mouse (touchpad) device exiting, %s\n", strerror(errno));
+					_ControlThreadCleanup();
+					// TOAST!
+					return;
+				}
 			}
 
 			if (read.event == MS_READ_TOUCHPAD) {
 				status = fTouchpadMovementMaker.EventToMovement(&read.u.touchpad,
 					&movements, touchpadEventTimeout);
-				if (status == B_OK)
+				if (status == B_OK) {
 					lastTouchpadMovement = read.u.touchpad;
+					int32 swipeX = 0;
+					int32 swipeY = 0;
+					if (fTouchpadMovementMaker.ConsumeWorkspaceSwipe(
+							swipeX, swipeY)) {
+						_SwitchWorkspace(swipeX, swipeY);
+					}
+				}
 			} else if (read.event == MS_READ) {
 				movements = read.u.mouse;
 				touchpadEventTimeout = -1;
@@ -755,6 +776,62 @@ MouseDevice::_RemapButtons(uint32 buttons) const
 	}
 
 	return newButtons;
+}
+
+
+void
+MouseDevice::_SwitchWorkspace(int32 deltaX, int32 deltaY) const
+{
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_GET_WORKSPACE_LAYOUT);
+
+	status_t status;
+	int32 columns = 0;
+	int32 rows = 0;
+	if (link.FlushWithReply(status) != B_OK || status != B_OK)
+		return;
+
+	link.Read<int32>(&columns);
+	link.Read<int32>(&rows);
+	if (columns <= 0 || rows <= 0 || columns > 64 || rows > 64)
+		return;
+
+	int32 total = columns * rows;
+	int32 current = current_workspace();
+	if (current < 0 || current >= total)
+		return;
+
+	int32 next = current;
+	if (deltaX != 0 && columns == 1 && rows > 1) {
+		int32 nextRow = current + deltaX;
+		if (nextRow < 0)
+			nextRow = 0;
+		else if (nextRow >= rows)
+			nextRow = rows - 1;
+		next = nextRow;
+	} else {
+		int32 nextColumn = current % columns + deltaX;
+		if (nextColumn >= columns)
+			nextColumn = columns - 1;
+		else if (nextColumn < 0)
+			nextColumn = 0;
+
+		int32 nextRow = current / columns + deltaY;
+		if (nextRow >= rows)
+			nextRow = rows - 1;
+		else if (nextRow < 0)
+			nextRow = 0;
+
+		next = nextColumn + nextRow * columns;
+	}
+
+	if (next != current) {
+		BPrivate::AppServerLink activateLink;
+		activateLink.StartMessage(AS_ACTIVATE_WORKSPACE);
+		activateLink.Attach<int32>(next);
+		activateLink.Attach<bool>(false);
+		activateLink.Flush();
+	}
 }
 
 
