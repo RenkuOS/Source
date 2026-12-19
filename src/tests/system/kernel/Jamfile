@@ -35,6 +35,10 @@ SimpleTest fork_thread_exit_test : fork_thread_exit_test.cpp ;
 SimpleTest signal_fpu_test : signal_fpu_test.cpp ;
 SimpleTest signal_suspend_resume_test : signal_suspend_resume_test.cpp ;
 
+if $(TARGET_ARCH) = arm64 || $(TARGET_ARCH) = x86_64 {
+	SimpleTest fpu_state_test : fpu_state_test.cpp ;
+}
+
 SimpleTest mlock_race_test : mlock_race_test.c ;
 
 if $(TARGET_ARCH) = x86_64 {
