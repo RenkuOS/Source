@@ -1,0 +1,2975 @@
+From 82062234d4c462e4690f7c63ce3059e64e08ad4c Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Sat, 28 Nov 2026 21:32:02 +0100
+Subject: [PATCH 1/3] pvr: Haiku winsys on the powervr_jh7110 kernel driver
+
+A third winsys for the pvr Vulkan driver, next to the DRM and pvrsrvkm
+ones, for Haiku and the powervr_jh7110 kernel driver of the StarFive
+JH7110 (BXE-4-32): compute, render and transfer jobs, free lists and
+HWRT data sets through the same command streams as the DRM interface.
+Jobs are submitted synchronously and signal a CPU vk_sync, with
+vk_sync_timeline on top for timeline semaphores.
+
+The device is found by opening /dev/gpu/powervr_jh7110 instead of DRM
+enumeration; the driver build-sha comes from
+disk_cache_get_function_identifier() where there is no build-id. The fd
+based external memory, fence and semaphore extensions are off on Haiku.
+Application memory (VkDeviceMemory, PVR_WINSYS_BO_FLAG_CPU_READ) stays in
+the CPU caches and is synced while mapped; the driver's own buffers are
+mapped uncached. A context reset caused by another client is only
+logged.
+
+The transfer prepares, about 390 KB, move from the stack to the heap:
+more than a thread has on Haiku.
+
+Signed-off-by: atomozero <bernardi.andrea@gmail.com>
+---
+ src/imagination/vulkan/meson.build            |  32 +-
+ .../vulkan/pvr_arch_job_transfer.c            |  50 +-
+ src/imagination/vulkan/pvr_device.c           |   3 +-
+ src/imagination/vulkan/pvr_instance.c         |  60 ++
+ src/imagination/vulkan/pvr_physical_device.c  |  49 +-
+ src/imagination/vulkan/pvr_physical_device.h  |   6 +
+ src/imagination/vulkan/pvr_wsi.c              |   8 +
+ .../vulkan/winsys/haiku/powervr_jh7110.h      | 300 ++++++++
+ .../vulkan/winsys/haiku/pvr_haiku.c           | 457 ++++++++++++
+ .../vulkan/winsys/haiku/pvr_haiku.h           | 176 +++++
+ .../vulkan/winsys/haiku/pvr_haiku_bo.c        | 245 +++++++
+ .../vulkan/winsys/haiku/pvr_haiku_job.c       | 671 ++++++++++++++++++
+ .../vulkan/winsys/haiku/pvr_haiku_public.h    |  20 +
+ .../vulkan/winsys/haiku/pvr_haiku_sync.c      | 179 +++++
+ src/imagination/vulkan/winsys/pvr_winsys.c    |  34 +-
+ src/imagination/vulkan/winsys/pvr_winsys.h    |   8 +
+ .../vulkan/winsys/pvr_winsys_helper.c         |  21 +
+ .../vulkan/winsys/pvr_winsys_helper.h         |   5 +
+ 18 files changed, 2296 insertions(+), 28 deletions(-)
+ create mode 100644 src/imagination/vulkan/winsys/haiku/powervr_jh7110.h
+ create mode 100644 src/imagination/vulkan/winsys/haiku/pvr_haiku.c
+ create mode 100644 src/imagination/vulkan/winsys/haiku/pvr_haiku.h
+ create mode 100644 src/imagination/vulkan/winsys/haiku/pvr_haiku_bo.c
+ create mode 100644 src/imagination/vulkan/winsys/haiku/pvr_haiku_job.c
+ create mode 100644 src/imagination/vulkan/winsys/haiku/pvr_haiku_public.h
+ create mode 100644 src/imagination/vulkan/winsys/haiku/pvr_haiku_sync.c
+
+diff --git a/src/imagination/vulkan/meson.build b/src/imagination/vulkan/meson.build
+index c51c086..f1157bf 100644
+--- a/src/imagination/vulkan/meson.build
++++ b/src/imagination/vulkan/meson.build
+@@ -29,13 +29,26 @@ pvr_drirc = custom_target(
+   ],
+ )
+ 
+-pvr_files = files(
+-  'winsys/powervr/pvr_drm.c',
+-  'winsys/powervr/pvr_drm_bo.c',
+-  'winsys/powervr/pvr_drm_job_compute.c',
+-  'winsys/powervr/pvr_drm_job_null.c',
+-  'winsys/powervr/pvr_drm_job_render.c',
+-  'winsys/powervr/pvr_drm_job_transfer.c',
++if host_machine.system() == 'haiku'
++  # the powervr_jh7110 kernel driver instead of DRM
++  pvr_winsys_files = files(
++    'winsys/haiku/pvr_haiku.c',
++    'winsys/haiku/pvr_haiku_bo.c',
++    'winsys/haiku/pvr_haiku_job.c',
++    'winsys/haiku/pvr_haiku_sync.c',
++  )
++else
++  pvr_winsys_files = files(
++    'winsys/powervr/pvr_drm.c',
++    'winsys/powervr/pvr_drm_bo.c',
++    'winsys/powervr/pvr_drm_job_compute.c',
++    'winsys/powervr/pvr_drm_job_null.c',
++    'winsys/powervr/pvr_drm_job_render.c',
++    'winsys/powervr/pvr_drm_job_transfer.c',
++  )
++endif
++
++pvr_files = pvr_winsys_files + files(
+   'winsys/pvr_winsys.c',
+   'winsys/pvr_winsys_helper.c',
+   'pvr_bo.c',
+@@ -65,7 +78,6 @@ pvr_includes = [
+ 
+ pvr_deps = [
+   dep_csbgen,
+-  dep_libdrm,
+   dep_valgrind,
+   idep_mesautil,
+   idep_pco_uscgen_programs,
+@@ -79,6 +91,10 @@ pvr_flags = [
+   no_override_init_args,
+ ]
+ 
++if host_machine.system() != 'haiku'
++  pvr_deps += dep_libdrm
++endif
++
+ common_per_arch_files = [
+   pvr_entrypoints[0],
+   pvr_drirc[1],
+diff --git a/src/imagination/vulkan/pvr_arch_job_transfer.c b/src/imagination/vulkan/pvr_arch_job_transfer.c
+index df05efe..da5f473 100644
+--- a/src/imagination/vulkan/pvr_arch_job_transfer.c
++++ b/src/imagination/vulkan/pvr_arch_job_transfer.c
+@@ -5945,14 +5945,15 @@ static VkResult pvr_submit_transfer(struct pvr_transfer_ctx *ctx,
+                                                 signal_sync);
+ }
+ 
+-static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
+-                                   struct pvr_transfer_cmd *transfer_cmd,
+-                                   struct vk_sync *wait,
+-                                   struct vk_sync *signal_sync)
++static VkResult
++pvr_queue_transfer_prepared(struct pvr_transfer_ctx *ctx,
++                            struct pvr_transfer_cmd *transfer_cmd,
++                            struct vk_sync *wait,
++                            struct vk_sync *signal_sync,
++                            struct pvr_transfer_submit *submit)
+ {
+    struct pvr_transfer_prep_data *prep_data = NULL;
+    struct pvr_transfer_prep_data *prev_prep_data;
+-   struct pvr_transfer_submit submit = { 0U };
+    bool finished = false;
+    uint32_t pass = 0U;
+    VkResult result;
+@@ -5979,7 +5980,7 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
+ 
+    while (!finished) {
+       prev_prep_data = prep_data;
+-      prep_data = &submit.prep_array[submit.prep_count++];
++      prep_data = &submit->prep_array[submit->prep_count++];
+ 
+       /* Clear down the memory before we write to this prep. */
+       memset(prep_data, 0U, sizeof(*prep_data));
+@@ -6005,17 +6006,17 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
+          return result;
+ 
+       /* Submit if we have finished the blit or if we are out of prepares. */
+-      if (finished || submit.prep_count == ARRAY_SIZE(submit.prep_array)) {
++      if (finished || submit->prep_count == ARRAY_SIZE(submit->prep_array)) {
+          result = pvr_submit_transfer(ctx,
+-                                      &submit,
++                                      submit,
+                                       wait,
+                                       finished ? signal_sync : NULL);
+          if (result != VK_SUCCESS)
+             return result;
+ 
+          /* Check if we need to reset prep_count. */
+-         if (submit.prep_count == ARRAY_SIZE(submit.prep_array))
+-            submit.prep_count = 0U;
++         if (submit->prep_count == ARRAY_SIZE(submit->prep_array))
++            submit->prep_count = 0U;
+       }
+ 
+       pass++;
+@@ -6024,6 +6025,35 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
+    return VK_SUCCESS;
+ }
+ 
++/* The prepares take hundreds of KB: more than the stack of a thread has on
++ * some systems (256 KB on Haiku).
++ */
++static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
++                                   struct pvr_transfer_cmd *transfer_cmd,
++                                   struct vk_sync *wait,
++                                   struct vk_sync *signal_sync)
++{
++   struct pvr_transfer_submit *submit;
++   VkResult result;
++
++   submit = vk_zalloc(&ctx->device->vk.alloc,
++                      sizeof(*submit),
++                      8,
++                      VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++   if (!submit)
++      return vk_error(ctx->device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   result = pvr_queue_transfer_prepared(ctx,
++                                        transfer_cmd,
++                                        wait,
++                                        signal_sync,
++                                        submit);
++
++   vk_free(&ctx->device->vk.alloc, submit);
++
++   return result;
++}
++
+ VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
+                                       struct pvr_sub_cmd_transfer *sub_cmd,
+                                       struct vk_sync *wait_sync,
+diff --git a/src/imagination/vulkan/pvr_device.c b/src/imagination/vulkan/pvr_device.c
+index 11df218..ab08482 100644
+--- a/src/imagination/vulkan/pvr_device.c
++++ b/src/imagination/vulkan/pvr_device.c
+@@ -349,7 +349,8 @@ VkResult pvr_AllocateMemory(VkDevice _device,
+                                               pAllocateInfo->allocationSize,
+                                               alignment,
+                                               type,
+-                                              PVR_WINSYS_BO_FLAG_CPU_ACCESS,
++                                              PVR_WINSYS_BO_FLAG_CPU_ACCESS |
++                                                 PVR_WINSYS_BO_FLAG_CPU_READ,
+                                               &mem->bo);
+       if (result != VK_SUCCESS)
+          goto err_vk_device_memory_destroy;
+diff --git a/src/imagination/vulkan/pvr_instance.c b/src/imagination/vulkan/pvr_instance.c
+index da1f495..220d6a0 100644
+--- a/src/imagination/vulkan/pvr_instance.c
++++ b/src/imagination/vulkan/pvr_instance.c
+@@ -13,8 +13,17 @@
+ #include "pvr_instance.h"
+ 
+ #include <fcntl.h>
++#include <unistd.h>
++
++#include "util/detect_os.h"
++#if DETECT_OS_HAIKU
++#include "util/disk_cache.h"
++#include "util/mesa-sha1.h"
++#include "winsys/haiku/pvr_haiku_public.h"
++#else
+ #include <xf86drm.h>
+ #include <xf86drmMode.h>
++#endif
+ 
+ #include "vk_alloc.h"
+ #include "vk_log.h"
+@@ -65,6 +74,7 @@ static const struct vk_instance_extension_table pvr_instance_extensions = {
+    .EXT_swapchain_colorspace = PVR_USE_WSI_PLATFORM,
+ };
+ 
++#if !DETECT_OS_HAIKU
+ static VkResult pvr_get_drm_devices(void *const obj,
+                                     drmDevicePtr *const devices,
+                                     const int max_devices,
+@@ -297,10 +307,59 @@ out_free_drm_device_ptrs:
+ out:
+    return result;
+ }
++#endif /* !DETECT_OS_HAIKU */
++
++#if DETECT_OS_HAIKU
++/* No DRM: the GPU is the one of the powervr_jh7110 kernel driver. */
++static VkResult
++pvr_physical_device_enumerate(struct vk_instance *const vk_instance)
++{
++   struct pvr_instance *const instance =
++      container_of(vk_instance, struct pvr_instance, vk);
++   struct pvr_physical_device *pdevice;
++   VkResult result;
++
++   if (access(PVR_HAIKU_DEVICE_PATH, R_OK | W_OK) != 0)
++      return VK_SUCCESS;
++
++   pdevice = vk_alloc(&vk_instance->alloc,
++                      sizeof(*pdevice),
++                      8,
++                      VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
++   if (!pdevice)
++      return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   result = pvr_physical_device_init(pdevice, instance, NULL, NULL);
++   if (result != VK_SUCCESS) {
++      vk_free(&vk_instance->alloc, pdevice);
++      /* no usable GPU is not an error of the instance */
++      return result == VK_ERROR_OUT_OF_HOST_MEMORY ? result : VK_SUCCESS;
++   }
++
++   list_add(&pdevice->vk.link, &vk_instance->physical_devices.list);
++   return VK_SUCCESS;
++}
++#endif /* DETECT_OS_HAIKU */
+ 
+ static bool
+ pvr_get_driver_build_sha(struct pvr_instance *instance)
+ {
++#if DETECT_OS_HAIKU
++   /* No build-id lookup: identify the driver by its binary, as
++    * disk_cache_get_function_identifier() does. */
++   struct mesa_sha1 ctx;
++   uint8_t sha1[SHA1_DIGEST_LENGTH];
++
++   _mesa_sha1_init(&ctx);
++   if (!disk_cache_get_function_identifier(pvr_get_driver_build_sha, &ctx)) {
++      mesa_loge("Failed to identify the driver binary.");
++      return false;
++   }
++   _mesa_sha1_final(&ctx, sha1);
++   memset(instance->driver_build_sha, 0, sizeof(instance->driver_build_sha));
++   memcpy(instance->driver_build_sha, sha1, sizeof(sha1));
++   return true;
++#else
+    const struct build_id_note *note;
+    unsigned build_id_len;
+ 
+@@ -320,6 +379,7 @@ pvr_get_driver_build_sha(struct pvr_instance *instance)
+    copy_build_id_to_sha1(instance->driver_build_sha, note);
+ 
+    return true;
++#endif
+ }
+ 
+ static void pvr_init_dri_options(struct pvr_instance *instance)
+diff --git a/src/imagination/vulkan/pvr_physical_device.c b/src/imagination/vulkan/pvr_physical_device.c
+index 51af21a..b4c8c9e 100644
+--- a/src/imagination/vulkan/pvr_physical_device.c
++++ b/src/imagination/vulkan/pvr_physical_device.c
+@@ -12,7 +12,12 @@
+ 
+ #include "pvr_physical_device.h"
+ 
++#include "util/detect_os.h"
++#if DETECT_OS_HAIKU
++#include "winsys/haiku/pvr_haiku_public.h"
++#else
+ #include <sys/sysmacros.h>
++#endif
+ 
+ #include "git_sha1.h"
+ 
+@@ -42,6 +47,12 @@ void pvr_physical_device_dump_info(const struct pvr_physical_device *pdevice,
+                                    char *const *comp_display,
+                                    char *const *comp_render)
+ {
++#if DETECT_OS_HAIKU
++   /* no DRM versions to tell */
++   (void)pdevice;
++   (void)comp_display;
++   (void)comp_render;
++#else
+    drmVersionPtr version_display = NULL, version_render;
+    struct pvr_device_dump_info info = { 0 };
+ 
+@@ -75,6 +86,7 @@ void pvr_physical_device_dump_info(const struct pvr_physical_device *pdevice,
+ 
+    drmFreeVersion(version_display);
+    drmFreeVersion(version_render);
++#endif
+ }
+ 
+ void pvr_physical_device_destroy(struct vk_physical_device *vk_pdevice)
+@@ -134,11 +146,12 @@ static void pvr_physical_device_get_supported_extensions(
+       .KHR_driver_properties = true,
+       .KHR_dynamic_rendering = true,
+       .KHR_external_fence = true,
+-      .KHR_external_fence_fd = true,
++      /* Haiku: no fd sharing (dma-buf, sync files) in the winsys */
++      .KHR_external_fence_fd = !DETECT_OS_HAIKU,
+       .KHR_external_memory = true,
+-      .KHR_external_memory_fd = true,
++      .KHR_external_memory_fd = !DETECT_OS_HAIKU,
+       .KHR_external_semaphore = true,
+-      .KHR_external_semaphore_fd = true,
++      .KHR_external_semaphore_fd = !DETECT_OS_HAIKU,
+       .KHR_format_feature_flags2 = false,
+       .KHR_get_memory_requirements2 = true,
+       .KHR_incremental_present = PVR_USE_WSI_PLATFORM,
+@@ -191,18 +204,19 @@ static void pvr_physical_device_get_supported_extensions(
+       .EXT_depth_clip_enable = true,
+       .EXT_device_memory_report = true,
+       .EXT_display_control = PVR_USE_WSI_PLATFORM_DISPLAY,
+-      .EXT_image_drm_format_modifier = true,
++      .EXT_image_drm_format_modifier = !DETECT_OS_HAIKU,
+       .EXT_extended_dynamic_state = true,
+       .EXT_extended_dynamic_state2 = true,
+       .EXT_extended_dynamic_state3 = true,
+-      .EXT_external_memory_dma_buf = true,
++      .EXT_external_memory_dma_buf = !DETECT_OS_HAIKU,
+       .EXT_host_query_reset = true,
+       .EXT_image_2d_view_of_3d = true,
+       .EXT_index_type_uint8 = true,
+       .EXT_line_rasterization = true,
+-      .EXT_map_memory_placed = true,
++      /* Haiku: buffers stay at the address of their area clone */
++      .EXT_map_memory_placed = !DETECT_OS_HAIKU,
+       .EXT_non_seamless_cube_map = true,
+-      .EXT_physical_device_drm = true,
++      .EXT_physical_device_drm = !DETECT_OS_HAIKU,
+       .EXT_private_data = true,
+       .EXT_provoking_vertex = true,
+       .EXT_queue_family_foreign = true,
+@@ -933,6 +947,7 @@ static bool pvr_physical_device_get_properties(
+       .maxCustomBorderColorSamplers =
+          get_custom_border_color_samplers(&pdevice->dev_info),
+ 
++#if !DETECT_OS_HAIKU
+       /* VK_EXT_physical_device_drm */
+       .drmHasPrimary = pdevice->has_primary,
+       .drmPrimaryMajor = (int64_t) major(pdevice->primary_devid),
+@@ -940,6 +955,7 @@ static bool pvr_physical_device_get_properties(
+       .drmHasRender = true,
+       .drmRenderMajor = (int64_t) major(pdevice->render_devid),
+       .drmRenderMinor = (int64_t) minor(pdevice->render_devid),
++#endif
+ 
+       /* Vulkan 1.2 / VK_KHR_depth_stencil_resolve */
+       .supportedDepthResolveModes =
+@@ -1095,6 +1111,24 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
+    char *render_path;
+    VkResult result;
+ 
++#if DETECT_OS_HAIKU
++   (void)primary_path;
++   (void)primary_stat;
++   (void)render_stat;
++   (void)drm_render_device;
++   (void)drm_display_device;
++   render_path = vk_strdup(&instance->vk.alloc,
++                           PVR_HAIKU_DEVICE_PATH,
++                           VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
++   if (!render_path) {
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      goto err_out;
++   }
++   display_path = NULL;
++   pdevice->has_primary = false;
++   pdevice->primary_devid = 0;
++   pdevice->render_devid = 0;
++#else
+    render_path = vk_strdup(&instance->vk.alloc,
+                            drm_render_device->nodes[DRM_NODE_RENDER],
+                            VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
+@@ -1131,6 +1165,7 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
+       goto err_vk_free_display_path;
+    }
+    pdevice->render_devid = render_stat.st_rdev;
++#endif /* DETECT_OS_HAIKU */
+ 
+    result =
+       pvr_winsys_create(render_path, display_path, true,
+diff --git a/src/imagination/vulkan/pvr_physical_device.h b/src/imagination/vulkan/pvr_physical_device.h
+index 20f410b..cde74b8 100644
+--- a/src/imagination/vulkan/pvr_physical_device.h
++++ b/src/imagination/vulkan/pvr_physical_device.h
+@@ -18,7 +18,13 @@
+ 
+ #include <stdint.h>
+ #include <sys/types.h>
++#include "util/detect_os.h"
++#if DETECT_OS_HAIKU
++/* no DRM: the device is the powervr_jh7110 driver's */
++typedef struct pvr_haiku_no_drm_device *drmDevicePtr;
++#else
+ #include <xf86drm.h>
++#endif
+ 
+ #include "util/mesa-blake3.h"
+ 
+diff --git a/src/imagination/vulkan/pvr_wsi.c b/src/imagination/vulkan/pvr_wsi.c
+index 55132ab..e79522e 100644
+--- a/src/imagination/vulkan/pvr_wsi.c
++++ b/src/imagination/vulkan/pvr_wsi.c
+@@ -30,7 +30,11 @@
+ #include <stddef.h>
+ #include <stdbool.h>
+ #include <vulkan/vulkan.h>
++
++#include "util/detect_os.h"
++#if !DETECT_OS_HAIKU
+ #include <xf86drm.h>
++#endif
+ 
+ #include "pvr_device.h"
+ #include "pvr_entrypoints.h"
+@@ -51,6 +55,7 @@ static PFN_vkVoidFunction pvr_wsi_proc_addr(VkPhysicalDevice physicalDevice,
+    return vk_instance_get_proc_addr_unchecked(&pdevice->instance->vk, pName);
+ }
+ 
++#if !DETECT_OS_HAIKU
+ static bool pvr_can_present_on_device(VkPhysicalDevice pdevice, int fd)
+ {
+    drmDevicePtr device;
+@@ -64,6 +69,7 @@ static bool pvr_can_present_on_device(VkPhysicalDevice pdevice, int fd)
+ 
+    return match;
+ }
++#endif
+ 
+ VkResult pvr_wsi_init(struct pvr_physical_device *pdevice)
+ {
+@@ -80,7 +86,9 @@ VkResult pvr_wsi_init(struct pvr_physical_device *pdevice)
+       return result;
+ 
+    pdevice->wsi_device.supports_modifiers = true;
++#if !DETECT_OS_HAIKU
+    pdevice->wsi_device.can_present_on_device = pvr_can_present_on_device;
++#endif
+    pdevice->vk.wsi_device = &pdevice->wsi_device;
+ 
+    return VK_SUCCESS;
+diff --git a/src/imagination/vulkan/winsys/haiku/powervr_jh7110.h b/src/imagination/vulkan/winsys/haiku/powervr_jh7110.h
+new file mode 100644
+index 0000000..65bcf67
+--- /dev/null
++++ b/src/imagination/vulkan/winsys/haiku/powervr_jh7110.h
+@@ -0,0 +1,300 @@
++/*
++ * Copyright 2026, The RenkuOS authors.
++ * Distributed under the terms of the MIT License.
++ *
++ * Interface of the driver of the Imagination PowerVR BXE-4-32 GPU of the
++ * StarFive JH7110 (Milk-V Mars, VisionFive 2): /dev/gpu/powervr_jh7110.
++ *
++ * Every open file is a client with its own GPU address space (as a Linux
++ * pvr VM context): buffers are mapped into it at addresses the client
++ * chooses in the general heap, and its compute contexts run there. A buffer
++ * is a kernel area the driver clones into the calling team; the CPU sees it
++ * through the cache, and the driver writes the caches back around every job
++ * (the JH7110 is not cache coherent).
++ */
++#ifndef _POWERVR_JH7110_H
++#define _POWERVR_JH7110_H
++
++
++#include <Drivers.h>
++#include <OS.h>
++
++
++#define POWERVR_JH7110_DEVICE		"/dev/gpu/powervr_jh7110"
++#define POWERVR_JH7110_API_VERSION	2
++	// 2: render and transfer contexts, free lists, HWRT data sets and
++	// POWERVR_SUBMIT_JOBS; version 1 clients keep working
++
++// general heap of the GPU address space (pvr_rogue_heap_config.h)
++#define POWERVR_GENERAL_HEAP_BASE	0x8000000000ULL
++#define POWERVR_GENERAL_HEAP_SIZE	0x2000000000ULL
++
++
++enum {
++	POWERVR_GET_INFO = B_DEVICE_OP_CODES_END + 0x5000,
++	POWERVR_CREATE_BUFFER,
++	POWERVR_DELETE_BUFFER,
++	POWERVR_MAP_BUFFER,
++	POWERVR_UNMAP_BUFFER,
++	POWERVR_CREATE_CONTEXT,
++	POWERVR_DELETE_CONTEXT,
++	POWERVR_SUBMIT_COMPUTE,
++	POWERVR_WAIT,
++	POWERVR_GET_STATISTICS,
++	POWERVR_CREATE_FREE_LIST,
++	POWERVR_DELETE_FREE_LIST,
++	POWERVR_CREATE_HWRT_DATASET,
++	POWERVR_DELETE_HWRT_DATASET,
++	POWERVR_SUBMIT_JOBS,
++	POWERVR_SET_BUFFER_CPU_ACCESS,
++	POWERVR_GET_PERF_COUNTERS,
++};
++
++
++struct powervr_info {
++	uint32		api_version;
++	uint32		core_clock_mhz;
++	uint64		bvnc;				// 36.50.54.182 as 0x00240032003600b6
++	uint16		firmware_major;
++	uint16		firmware_minor;
++	uint32		firmware_build;
++	uint64		general_heap_base;
++	uint64		general_heap_size;
++	uint32		page_size;
++	uint32		reserved[7];
++};
++
++#define POWERVR_BUFFER_SYNC_WHEN_MAPPED	0x01
++	// the caches are only kept in step with the GPU while the client says
++	// it accesses the buffer with the CPU (POWERVR_SET_BUFFER_CPU_ACCESS);
++	// without it, every mapped buffer is synced around every job
++#define POWERVR_BUFFER_UNCACHED			0x02
++	// the clone in the caller's team bypasses the CPU caches (the uncached
++	// port of the DDR): never synced, fast for the CPU to write, slow to read
++
++struct powervr_create_buffer {
++	uint64		size;				// rounded up to pages
++	uint32		flags;				// POWERVR_BUFFER_*
++	int32		handle;				// out
++	area_id		area;				// out: cloned into the caller's team
++	uint32		reserved;
++	void*		address;			// out
++};
++	// The pages are below 4 GB.
++
++struct powervr_map_buffer {
++	int32		handle;
++	uint32		flags;				// POWERVR_MAP_*
++	uint64		offset;				// into the buffer, page aligned
++	uint64		size;				// page granular, 0 = rest of the buffer
++	uint64		device_address;		// page aligned, inside one of the heaps
++									// of the Rogue layout: general, PDS
++									// code and data, USC code, transfer
++									// fragment, vis test
++};
++
++#define POWERVR_MAP_READ_ONLY		0x01
++
++// The client starts (access != 0) or stops using a buffer created with
++// POWERVR_BUFFER_SYNC_WHEN_MAPPED with the CPU; the calls nest.
++struct powervr_buffer_cpu_access {
++	int32		handle;
++	uint32		access;
++};
++
++struct powervr_unmap_buffer {
++	uint64		device_address;
++	uint64		size;
++};
++
++enum {
++	POWERVR_CONTEXT_COMPUTE = 1,
++	POWERVR_CONTEXT_RENDER,			// geometry and fragment
++	POWERVR_CONTEXT_TRANSFER,		// transfer fragment
++};
++
++struct powervr_create_context {
++	uint32		type;				// POWERVR_CONTEXT_*
++	uint32		priority;			// 0 low, 1 normal, 2 high
++	int32		handle;				// out
++	uint32		reserved;
++	// version 2, optional for compute: the context's static state as
++	// Mesa's pvr driver packs it (the stream of DRM_PVR_STATIC_*, as
++	// drm_pvr_ioctl_create_context_args::static_context_state)
++	const void*	static_state;
++	uint32		static_state_size;
++	uint32		reserved2;
++	uint64		callstack_address;	// render: the VDM call stack
++};
++
++// A free list of the parameter buffer (drm_pvr_ioctl_create_free_list_args).
++// The driver allocates the pages and writes their addresses into the list
++// at free_list_address, a mapped range of at least max_pages entries.
++struct powervr_create_free_list {
++	uint64		free_list_address;
++	uint32		initial_pages;
++	uint32		max_pages;
++	uint32		grow_pages;
++	uint32		grow_threshold;		// percent
++	int32		handle;				// out
++	uint32		reserved;
++};
++
++#define POWERVR_HWRT_FREE_LIST_LOCAL	0
++#define POWERVR_HWRT_FREE_LIST_GLOBAL	1
++
++// Render target data (drm_pvr_ioctl_create_hwrt_dataset_args): two sets of
++// render data sharing one geometry data, so two frames can be in flight.
++struct powervr_create_hwrt_dataset {
++	uint64		tpc_address;
++	uint32		tpc_size;
++	uint32		tpc_stride;
++	uint64		vheap_table_address;
++	uint64		rtc_address;
++	struct {
++		uint64	pm_mlist_address;
++		uint64	macrotile_array_address;
++		uint64	region_header_address;
++	} rt_data[2];
++	int32		free_lists[2];		// POWERVR_HWRT_FREE_LIST_*, both
++									// required (the render target's and
++									// the global one it grows from)
++	uint32		width;
++	uint32		height;
++	uint32		samples;
++	uint32		layers;
++	uint32		isp_merge_lower_x;
++	uint32		isp_merge_lower_y;
++	uint32		isp_merge_scale_x;
++	uint32		isp_merge_scale_y;
++	uint32		isp_merge_upper_x;
++	uint32		isp_merge_upper_y;
++	uint32		region_header_size;
++	int32		handle;				// out
++};
++
++// The CDM registers of a compute job (rogue_fwif_compute_regs), packed as
++// the hardware wants them (Mesa csbgen/rogue/cr.xml).
++struct powervr_compute_registers {
++	uint64		tpu_border_colour_table;
++	uint64		cdm_ctrl_stream_base;
++	uint64		cdm_context_state_base;
++	uint32		cdm_resume_pds1;
++	uint32		cdm_item;
++	uint32		compute_cluster;
++	uint32		tpu_tag_cdm_ctrl;
++};
++
++#define POWERVR_SUBMIT_PREVENT_ALL_OVERLAP	0x04	// ROGUE_COMPUTE_FLAG_*
++#define POWERVR_SUBMIT_SINGLE_CORE			0x20
++
++struct powervr_submit_compute {
++	int32		context;
++	uint32		flags;				// POWERVR_SUBMIT_*
++	struct powervr_compute_registers registers;
++	uint32		sequence;			// out: wait for this value
++	uint32		reserved;
++};
++
++#define POWERVR_WAIT_CONTEXT_RESET	0x01
++	// a job of the context was stopped by a hardware recovery and skipped
++#define POWERVR_WAIT_PAGE_FAULT		0x02
++	// ... because of a page fault, at fault_address
++
++enum {
++	POWERVR_JOB_GEOMETRY = 0,		// drm_pvr_job_type
++	POWERVR_JOB_FRAGMENT,
++	POWERVR_JOB_COMPUTE,
++	POWERVR_JOB_TRANSFER,
++};
++
++// flags of a job, as DRM_PVR_SUBMIT_JOB_*_CMD_*
++#define POWERVR_GEOMETRY_FIRST				0x01
++#define POWERVR_GEOMETRY_LAST				0x02
++#define POWERVR_GEOMETRY_SINGLE_CORE		0x04
++#define POWERVR_FRAGMENT_SINGLE_CORE		0x01
++#define POWERVR_FRAGMENT_DEPTH_BUFFER		0x02
++#define POWERVR_FRAGMENT_STENCIL_BUFFER		0x04
++#define POWERVR_FRAGMENT_PREVENT_CDM_OVERLAP	0x08
++#define POWERVR_FRAGMENT_SCRATCH_BUFFER		0x10
++#define POWERVR_FRAGMENT_GET_VIS_RESULTS	0x20
++#define POWERVR_FRAGMENT_PARTIAL_RENDER		0x40
++#define POWERVR_FRAGMENT_DISABLE_PIXEL_MERGE	0x80
++#define POWERVR_COMPUTE_PREVENT_ALL_OVERLAP	0x01
++#define POWERVR_COMPUTE_SINGLE_CORE			0x02
++#define POWERVR_TRANSFER_SINGLE_CORE		0x01
++
++// One job (drm_pvr_job): stream is the command stream Mesa's pvr driver
++// builds (pvr_rogue_fwif_stream.h); flags are DRM_PVR_SUBMIT_JOB_*_CMD_*.
++// A render is a geometry job, a partial render fragment job (run only if
++// the parameter buffer fills up) and optionally the fragment job, of the
++// same context and data set, in one submit, as Mesa's pvr driver does.
++struct powervr_job {
++	uint32		type;				// POWERVR_JOB_*
++	int32		context;
++	uint32		flags;
++	uint32		stream_size;
++	const void*	stream;
++	int32		hwrt_dataset;		// geometry and fragment, else -1
++	uint32		hwrt_index;			// 0 or 1
++	uint32		sequence;			// out: POWERVR_WAIT for this value
++	uint32		reserved;
++};
++
++// Jobs are queued in order without waiting; a context's sequence numbers
++// count all its jobs, and a completed sequence means every job of the
++// context up to it has completed.
++struct powervr_submit_jobs {
++	struct powervr_job* jobs;
++	uint32		count;
++	uint32		reserved;
++};
++
++struct powervr_wait {
++	int32		context;
++	uint32		sequence;
++	bigtime_t	timeout;			// relative, B_INFINITE_TIMEOUT allowed
++	uint32		completed;			// out: last completed sequence
++	uint32		flags;				// out: POWERVR_WAIT_*, since the last wait
++	uint32		reset_reason;		// out: rogue_context_reset_reason
++	uint32		reserved;
++	uint64		fault_address;		// out
++};
++
++// The free running performance counters of the GPU (ROGUE_CR_PERF_*):
++// 32 bit, they wrap around every few seconds at the core clock. Phases count
++// the geometry (TA), fragment (3D) and compute jobs run, cycles the clock
++// cycles the GPU spent in each, stalls the cycles a cache (SLC) bank waited
++// for memory.
++struct powervr_perf_counters {
++	bigtime_t	time;				// when they were read
++	uint32		core_clock_mhz;
++	uint32		ta_phases;
++	uint32		fragment_phases;
++	uint32		compute_phases;
++	uint32		ta_cycles;
++	uint32		fragment_cycles;
++	uint32		compute_cycles;
++	uint32		ta_or_fragment_cycles;
++	uint32		slc_read_stalls;
++	uint32		slc_write_stalls;
++	uint32		reserved[6];
++};
++
++struct powervr_statistics {
++	uint32		jobs_submitted;
++	uint32		jobs_completed;
++	uint32		interrupts;
++	uint32		mmu_page_faults;
++	uint32		hardware_recoveries;
++	uint32		firmware_restarts;
++	uint32		free_list_grows;		// version 2: parameter buffer grows
++	uint32		free_list_reconstructions;	// ... and rebuilds after a reset
++	uint32		cache_sync_megabytes;	// written back around the jobs
++	uint32		cache_sync_milliseconds;
++	uint32		wait_milliseconds;		// clients blocked in POWERVR_WAIT
++	uint32		reserved[5];
++};
++
++
++#endif	// _POWERVR_JH7110_H
+diff --git a/src/imagination/vulkan/winsys/haiku/pvr_haiku.c b/src/imagination/vulkan/winsys/haiku/pvr_haiku.c
+new file mode 100644
+index 0000000..5cec873
+--- /dev/null
++++ b/src/imagination/vulkan/winsys/haiku/pvr_haiku.c
+@@ -0,0 +1,457 @@
++/*
++ * Copyright © 2026 The RenkuOS authors.
++ * Copyright © 2022 Imagination Technologies Ltd.
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ * Winsys creation, device information and heaps. The heap layout, the
++ * static data areas and the runtime limits are the ones Linux'
++ * drm/imagination reports through DRM_PVR_DEV_QUERY (pvr_vm.c, pvr_drv.c,
++ * pvr_free_list.c), computed here for the device the kernel driver found.
++ */
++
++#include <errno.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#include "pvr_csb.h"
++#include "pvr_device_info.h"
++#include "pvr_haiku.h"
++#include "pvr_haiku_public.h"
++#include "pvr_winsys.h"
++#include "pvr_winsys_helper.h"
++#include "util/log.h"
++#include "util/os_misc.h"
++#include "util/u_atomic.h"
++#include "util/u_math.h"
++#include "vk_alloc.h"
++#include "vk_log.h"
++
++/* pvr_rogue_heap_config.h */
++#define ROGUE_GENERAL_HEAP_BASE 0x8000000000ull
++#define ROGUE_GENERAL_HEAP_SIZE (128ull << 30)
++#define ROGUE_PDSCODEDATA_HEAP_BASE 0xDA00000000ull
++#define ROGUE_PDSCODEDATA_HEAP_SIZE (4ull << 30)
++#define ROGUE_USCCODE_HEAP_BASE 0xE000000000ull
++#define ROGUE_USCCODE_HEAP_SIZE (4ull << 30)
++#define ROGUE_TRANSFER_FRAG_HEAP_BASE 0xE400000000ull
++#define ROGUE_TRANSFER_FRAG_HEAP_SIZE (16ull << 30)
++#define ROGUE_VISTEST_HEAP_BASE 0xF200000000ull
++#define ROGUE_VISTEST_HEAP_SIZE (2ull << 20)
++
++/* pvr_rogue_fwif_client.h, pvr_rogue_defs.h, pvr_free_list.h */
++#define ROGUE_PM_PAGE_SIZE 4096u
++#define ROGUE_PM_MAX_FREELIST_SIZE (2ull << 30)
++#define ROGUE_MAX_COMPUTE_SHARED_REGISTERS (2u * 1024u)
++#define FREE_LIST_MIN_PAGES 50u
++#define FREE_LIST_MIN_PAGES_BRN66011 40u
++#define FREE_LIST_MIN_PAGES_ROGUEXE 25u
++
++/* drm/imagination pvr_vm.c static_data_areas: in the general heap the
++ * fence at 0 (128 bytes) and the YUV CSC table at 128 (1 KB), in the PDS
++ * heap VDM sync at 0 and EOT at 128, in the USC heap VDM sync at 0. */
++#define GENERAL_STATIC_DATA_SIZE (128u + 1024u)
++#define PDS_STATIC_DATA_SIZE (128u + 128u)
++#define USC_STATIC_DATA_SIZE 128u
++
++VkResult pvr_haiku_ioctl(int fd, uint32_t op, void *data, size_t size,
++                         VkResult error)
++{
++   if (ioctl(fd, op, data, size) < 0) {
++      return vk_errorf(NULL, error, "powervr_jh7110 ioctl %#x failed: %s",
++                       op, strerror(errno));
++   }
++   return VK_SUCCESS;
++}
++
++/* drm/imagination pvr_drv.c */
++static uint32_t
++rogue_common_store_partition_space_size(const struct pvr_device_info *info)
++{
++   const uint32_t max_partitions =
++      PVR_GET_FEATURE_VALUE(info, max_partitions, 0);
++   const uint32_t tile_size_x = PVR_GET_FEATURE_VALUE(info, tile_size_x, 0);
++   const uint32_t tile_size_y = PVR_GET_FEATURE_VALUE(info, tile_size_y, 0);
++
++   if (tile_size_x == 16 && tile_size_y == 16) {
++      return tile_size_x * tile_size_y * max_partitions *
++             PVR_GET_FEATURE_VALUE(info, usc_min_output_registers_per_pix, 0);
++   }
++
++   return max_partitions * 1024;
++}
++
++static uint32_t
++rogue_common_store_alloc_region_size(const struct pvr_device_info *info)
++{
++   const uint32_t common_store_size_in_dwords =
++      PVR_GET_FEATURE_VALUE(info, common_store_size_in_dwords, 512 * 4 * 4);
++   const uint32_t alloc_region_size = common_store_size_in_dwords -
++                                      (256U * 4U) -
++                                      rogue_common_store_partition_space_size(
++                                         info);
++
++   if (PVR_HAS_QUIRK(info, 44079)) {
++      const uint32_t common_store_split_point = 768U * 4U * 4U;
++      return MIN2(common_store_split_point - (256U * 4U), alloc_region_size);
++   }
++
++   return alloc_region_size;
++}
++
++static uint32_t rogue_num_phantoms(const struct pvr_device_info *info)
++{
++   return DIV_ROUND_UP(PVR_GET_FEATURE_VALUE(info, num_clusters, 1), 4);
++}
++
++static uint32_t rogue_max_coeffs(const struct pvr_device_info *info)
++{
++   uint32_t max_coeff_additional_portion = ROGUE_MAX_VERTEX_SHARED_REGISTERS;
++   uint32_t pending_allocation_shared_regs = 2U * 1024U;
++   uint32_t pending_allocation_coeff_regs = 0U;
++   const uint32_t tiles_in_flight =
++      PVR_GET_FEATURE_VALUE(info, isp_max_tiles_in_flight, 0);
++   const uint32_t max_coeff_pixel_portion =
++      DIV_ROUND_UP(tiles_in_flight, rogue_num_phantoms(info)) *
++      ROGUE_MAX_PIXEL_SHARED_REGISTERS;
++
++   if (PVR_HAS_QUIRK(info, 48492) && !PVR_HAS_FEATURE(info, compute_overlap))
++      pending_allocation_coeff_regs = 2U * 1024U;
++
++   if (PVR_HAS_ERN(info, 38748))
++      pending_allocation_shared_regs = 0;
++
++   if (PVR_HAS_ERN(info, 38020))
++      max_coeff_additional_portion += ROGUE_MAX_COMPUTE_SHARED_REGISTERS;
++
++   return rogue_common_store_alloc_region_size(info) +
++          pending_allocation_coeff_regs -
++          (max_coeff_pixel_portion + max_coeff_additional_portion +
++           pending_allocation_shared_regs);
++}
++
++static uint32_t
++rogue_cdm_max_local_mem_size_regs(const struct pvr_device_info *info)
++{
++   uint32_t available_coeffs_in_dwords = rogue_max_coeffs(info);
++
++   if (PVR_HAS_QUIRK(info, 48492) && PVR_HAS_FEATURE(info, roguexe) &&
++       !PVR_HAS_FEATURE(info, compute_overlap)) {
++      /* The driver must not use the 2 reserved lines. */
++      available_coeffs_in_dwords -= ROGUE_CSRM_LINE_SIZE_IN_DWORDS * 2;
++   }
++
++   return MIN2(available_coeffs_in_dwords,
++               (ROGUE_CDMCTRL_KERNEL0_USC_COMMON_SIZE_UNIT_SIZE *
++                ROGUE_CDMCTRL_KERNEL0_USC_COMMON_SIZE_MAX_SIZE) >>
++                  2);
++}
++
++static uint32_t free_list_min_pages(const struct pvr_device_info *info)
++{
++   if (PVR_HAS_FEATURE(info, roguexe)) {
++      return PVR_HAS_QUIRK(info, 66011) ? FREE_LIST_MIN_PAGES_BRN66011
++                                        : FREE_LIST_MIN_PAGES_ROGUEXE;
++   }
++   return FREE_LIST_MIN_PAGES;
++}
++
++static VkResult
++pvr_haiku_winsys_device_info_init(struct pvr_winsys *ws,
++                                  struct pvr_device_info *dev_info,
++                                  struct pvr_device_runtime_info *runtime_info)
++{
++   struct pvr_haiku_winsys *haiku_ws = to_pvr_haiku_winsys(ws);
++
++   if (pvr_device_info_init(dev_info, haiku_ws->bvnc)) {
++      return vk_errorf(NULL,
++                       VK_ERROR_INCOMPATIBLE_DRIVER,
++                       "Unsupported BVNC: %u.%u.%u.%u",
++                       PVR_BVNC_UNPACK_B(haiku_ws->bvnc),
++                       PVR_BVNC_UNPACK_V(haiku_ws->bvnc),
++                       PVR_BVNC_UNPACK_N(haiku_ws->bvnc),
++                       PVR_BVNC_UNPACK_C(haiku_ws->bvnc));
++   }
++
++   runtime_info->core_count = 1;
++   runtime_info->num_phantoms = rogue_num_phantoms(dev_info);
++   runtime_info->min_free_list_size =
++      (uint64_t)free_list_min_pages(dev_info) * ROGUE_PM_PAGE_SIZE;
++   runtime_info->max_free_list_size = ROGUE_PM_MAX_FREELIST_SIZE;
++   runtime_info->reserved_shared_size =
++      rogue_common_store_alloc_region_size(dev_info);
++   runtime_info->total_reserved_partition_size =
++      rogue_common_store_partition_space_size(dev_info);
++   runtime_info->max_coeffs = rogue_max_coeffs(dev_info);
++   runtime_info->cdm_max_local_mem_size_regs =
++      rogue_cdm_max_local_mem_size_regs(dev_info);
++
++   return VK_SUCCESS;
++}
++
++static void pvr_haiku_winsys_get_heaps_info(struct pvr_winsys *ws,
++                                            struct pvr_winsys_heaps *heaps)
++{
++   struct pvr_haiku_winsys *haiku_ws = to_pvr_haiku_winsys(ws);
++
++   heaps->general_heap = &haiku_ws->general_heap;
++   heaps->pds_heap = &haiku_ws->pds_heap;
++   heaps->transfer_frag_heap = &haiku_ws->transfer_frag_heap;
++   heaps->usc_heap = &haiku_ws->usc_heap;
++   heaps->vis_test_heap = &haiku_ws->vis_test_heap;
++   /* the kernel driver has no region header heap: the general one */
++   heaps->rgn_hdr_heap = &haiku_ws->general_heap;
++}
++
++static VkResult pvr_haiku_heap_init(struct pvr_haiku_winsys *haiku_ws,
++                                    struct pvr_winsys_heap *heap,
++                                    uint64_t base,
++                                    uint64_t size,
++                                    uint64_t static_data_size,
++                                    struct pvr_winsys_static_data_offsets
++                                       offsets)
++{
++   const uint64_t carveout_size =
++      ALIGN_POT(static_data_size, haiku_ws->base.page_size);
++
++   heap->ws = &haiku_ws->base;
++   heap->base_addr = PVR_DEV_ADDR(base);
++   heap->static_data_carveout_addr = PVR_DEV_ADDR(base);
++   heap->size = size;
++   heap->static_data_carveout_size = carveout_size;
++   heap->page_size = haiku_ws->base.page_size;
++   heap->log2_page_size = haiku_ws->base.log2_page_size;
++   heap->static_data_offsets = offsets;
++
++   util_vma_heap_init(&heap->vma_heap, base + carveout_size,
++                      size - carveout_size);
++   heap->vma_heap.alloc_high = false;
++
++   /* the heap finish function is the last thing called: count from 0 */
++   p_atomic_set(&heap->ref_count, 0);
++   if (pthread_mutex_init(&heap->lock, NULL)) {
++      util_vma_heap_finish(&heap->vma_heap);
++      return vk_error(NULL, VK_ERROR_INITIALIZATION_FAILED);
++   }
++   return VK_SUCCESS;
++}
++
++static void pvr_haiku_finish_heaps(struct pvr_haiku_winsys *haiku_ws)
++{
++   struct pvr_winsys_heap *heaps[] = {
++      &haiku_ws->general_heap,       &haiku_ws->pds_heap,
++      &haiku_ws->usc_heap,           &haiku_ws->transfer_frag_heap,
++      &haiku_ws->vis_test_heap,
++   };
++
++   for (uint32_t i = 0; i < ARRAY_SIZE(heaps); i++) {
++      if (heaps[i]->ws == NULL)
++         continue;
++      if (!pvr_winsys_helper_winsys_heap_finish(heaps[i]))
++         vk_errorf(NULL, VK_ERROR_UNKNOWN, "Heap %u still in use", i);
++   }
++}
++
++static VkResult pvr_haiku_setup_heaps(struct pvr_haiku_winsys *haiku_ws)
++{
++   const struct pvr_winsys_static_data_offsets general_offsets = {
++      .fence = 0,
++      .yuv_csc = 128,
++   };
++   const struct pvr_winsys_static_data_offsets pds_offsets = {
++      .vdm_sync = 0,
++      .eot = 128,
++   };
++   const struct pvr_winsys_static_data_offsets usc_offsets = {
++      .vdm_sync = 0,
++   };
++   const struct pvr_winsys_static_data_offsets no_offsets = { 0 };
++   VkResult result;
++
++   result = pvr_haiku_heap_init(haiku_ws, &haiku_ws->general_heap,
++                                ROGUE_GENERAL_HEAP_BASE,
++                                ROGUE_GENERAL_HEAP_SIZE,
++                                GENERAL_STATIC_DATA_SIZE, general_offsets);
++   if (result == VK_SUCCESS) {
++      result = pvr_haiku_heap_init(haiku_ws, &haiku_ws->pds_heap,
++                                   ROGUE_PDSCODEDATA_HEAP_BASE,
++                                   ROGUE_PDSCODEDATA_HEAP_SIZE,
++                                   PDS_STATIC_DATA_SIZE, pds_offsets);
++   }
++   if (result == VK_SUCCESS) {
++      result = pvr_haiku_heap_init(haiku_ws, &haiku_ws->usc_heap,
++                                   ROGUE_USCCODE_HEAP_BASE,
++                                   ROGUE_USCCODE_HEAP_SIZE,
++                                   USC_STATIC_DATA_SIZE, usc_offsets);
++   }
++   if (result == VK_SUCCESS) {
++      result = pvr_haiku_heap_init(haiku_ws, &haiku_ws->transfer_frag_heap,
++                                   ROGUE_TRANSFER_FRAG_HEAP_BASE,
++                                   ROGUE_TRANSFER_FRAG_HEAP_SIZE, 0,
++                                   no_offsets);
++   }
++   if (result == VK_SUCCESS) {
++      result = pvr_haiku_heap_init(haiku_ws, &haiku_ws->vis_test_heap,
++                                   ROGUE_VISTEST_HEAP_BASE,
++                                   ROGUE_VISTEST_HEAP_SIZE, 0, no_offsets);
++   }
++   if (result != VK_SUCCESS)
++      pvr_haiku_finish_heaps(haiku_ws);
++   return result;
++}
++
++/* The static data areas are only reserved here, as in the DRM winsys:
++ * Mesa fills them through pvr_winsys_helper_fill_static_memory(). */
++static VkResult
++pvr_haiku_heap_alloc_carveout(struct pvr_winsys_heap *const heap,
++                              const pvr_dev_addr_t carveout_dev_addr,
++                              uint64_t size,
++                              uint64_t alignment,
++                              struct pvr_winsys_vma **const vma_out)
++{
++   struct pvr_haiku_winsys_vma *vma =
++      vk_zalloc(heap->ws->alloc, sizeof(*vma), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!vma)
++      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   alignment = MAX2(alignment, heap->page_size);
++   vma->base.dev_addr = carveout_dev_addr;
++   vma->base.heap = heap;
++   vma->base.size = ALIGN_POT(size, alignment);
++   p_atomic_inc(&heap->ref_count);
++
++   *vma_out = &vma->base;
++   return VK_SUCCESS;
++}
++
++struct pvr_haiku_winsys_full {
++   struct pvr_haiku_winsys ws;
++   struct pvr_winsys_vma *general_vma;
++   struct pvr_winsys_vma *pds_vma;
++   struct pvr_winsys_vma *usc_vma;
++};
++
++static void pvr_haiku_winsys_destroy(struct pvr_winsys *ws)
++{
++   struct pvr_haiku_winsys_full *full =
++      container_of(to_pvr_haiku_winsys(ws), struct pvr_haiku_winsys_full, ws);
++   pvr_winsys_helper_free_static_memory(full->general_vma,
++                                        full->pds_vma,
++                                        full->usc_vma);
++   pvr_haiku_finish_heaps(&full->ws);
++   /* pvr_winsys_destroy() closes the device */
++   vk_free(ws->alloc, full);
++}
++
++static const struct pvr_winsys_ops haiku_winsys_ops = {
++   .destroy = pvr_haiku_winsys_destroy,
++   .device_info_init = pvr_haiku_winsys_device_info_init,
++   .get_heaps_info = pvr_haiku_winsys_get_heaps_info,
++   .buffer_create = pvr_haiku_winsys_buffer_create,
++   .buffer_create_from_fd = pvr_haiku_winsys_buffer_create_from_fd,
++   .buffer_destroy = pvr_haiku_winsys_buffer_destroy,
++   .buffer_get_fd = pvr_haiku_winsys_buffer_get_fd,
++   .buffer_map = pvr_haiku_winsys_buffer_map,
++   .buffer_unmap = pvr_haiku_winsys_buffer_unmap,
++   .heap_alloc = pvr_haiku_winsys_heap_alloc,
++   .heap_free = pvr_haiku_winsys_heap_free,
++   .vma_map = pvr_haiku_winsys_vma_map,
++   .vma_unmap = pvr_haiku_winsys_vma_unmap,
++   .free_list_create = pvr_haiku_winsys_free_list_create,
++   .free_list_destroy = pvr_haiku_winsys_free_list_destroy,
++   .render_target_dataset_create =
++      pvr_haiku_winsys_render_target_dataset_create,
++   .render_target_dataset_destroy =
++      pvr_haiku_winsys_render_target_dataset_destroy,
++   .render_ctx_create = pvr_haiku_winsys_render_ctx_create,
++   .render_ctx_destroy = pvr_haiku_winsys_render_ctx_destroy,
++   .render_submit = pvr_haiku_winsys_render_submit,
++   .compute_ctx_create = pvr_haiku_winsys_compute_ctx_create,
++   .compute_ctx_destroy = pvr_haiku_winsys_compute_ctx_destroy,
++   .compute_submit = pvr_haiku_winsys_compute_submit,
++   .transfer_ctx_create = pvr_haiku_winsys_transfer_ctx_create,
++   .transfer_ctx_destroy = pvr_haiku_winsys_transfer_ctx_destroy,
++   .transfer_submit = pvr_haiku_winsys_transfer_submit,
++   .null_job_submit = pvr_haiku_winsys_null_job_submit,
++};
++
++VkResult pvr_haiku_winsys_create(int fd,
++                                 const VkAllocationCallbacks *alloc,
++                                 struct pvr_winsys **const ws_out)
++{
++   struct powervr_info info;
++   VkResult result;
++
++   memset(&info, 0, sizeof(info));
++   result = pvr_haiku_ioctl(fd, POWERVR_GET_INFO, &info, sizeof(info),
++                            VK_ERROR_INITIALIZATION_FAILED);
++   if (result != VK_SUCCESS)
++      return result;
++   if (info.api_version < POWERVR_JH7110_API_VERSION) {
++      return vk_errorf(NULL, VK_ERROR_INCOMPATIBLE_DRIVER,
++                       "powervr_jh7110 interface %u, expected %u",
++                       info.api_version, POWERVR_JH7110_API_VERSION);
++   }
++
++   struct pvr_haiku_winsys_full *full =
++      vk_zalloc(alloc, sizeof(*full), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!full)
++      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   struct pvr_haiku_winsys *haiku_ws = &full->ws;
++   haiku_ws->base.ops = &haiku_winsys_ops;
++   haiku_ws->base.render_fd = fd;
++   haiku_ws->base.display_fd = -1;
++   haiku_ws->base.alloc = alloc;
++   haiku_ws->base.page_size = info.page_size;
++   haiku_ws->base.log2_page_size = util_logbase2(info.page_size);
++   haiku_ws->base.features.supports_threaded_submit = false;
++   haiku_ws->bvnc = info.bvnc;
++
++   /* jobs are synchronous: a CPU sync object, and timelines on top; the
++    * queue creates its job syncs from syncobj_type */
++   haiku_ws->base.syncobj_type = pvr_haiku_sync_type;
++   haiku_ws->base.sync_types[0] = &haiku_ws->base.syncobj_type;
++   haiku_ws->base.timeline_syncobj_type =
++      vk_sync_timeline_get_type(&haiku_ws->base.syncobj_type);
++   haiku_ws->base.sync_types[1] = &haiku_ws->base.timeline_syncobj_type.sync;
++   haiku_ws->base.sync_types[2] = NULL;
++
++   result = pvr_haiku_setup_heaps(haiku_ws);
++   if (result != VK_SUCCESS)
++      goto err_free;
++
++   result = pvr_winsys_helper_allocate_static_memory(&haiku_ws->base,
++                                                     pvr_haiku_heap_alloc_carveout,
++                                                     &haiku_ws->general_heap,
++                                                     &haiku_ws->pds_heap,
++                                                     &haiku_ws->usc_heap,
++                                                     &full->general_vma,
++                                                     &full->pds_vma,
++                                                     &full->usc_vma);
++   if (result != VK_SUCCESS)
++      goto err_finish_heaps;
++
++   result = pvr_winsys_helper_fill_static_memory(&haiku_ws->base,
++                                                 full->general_vma,
++                                                 full->pds_vma,
++                                                 full->usc_vma);
++   if (result != VK_SUCCESS)
++      goto err_free_static_memory;
++
++   *ws_out = &haiku_ws->base;
++   return VK_SUCCESS;
++
++err_free_static_memory:
++   pvr_winsys_helper_free_static_memory(full->general_vma,
++                                        full->pds_vma,
++                                        full->usc_vma);
++err_finish_heaps:
++   pvr_haiku_finish_heaps(haiku_ws);
++err_free:
++   vk_free(alloc, full);
++   return result;
++}
+diff --git a/src/imagination/vulkan/winsys/haiku/pvr_haiku.h b/src/imagination/vulkan/winsys/haiku/pvr_haiku.h
+new file mode 100644
+index 0000000..ca5c1b1
+--- /dev/null
++++ b/src/imagination/vulkan/winsys/haiku/pvr_haiku.h
+@@ -0,0 +1,176 @@
++/*
++ * Copyright © 2026 The RenkuOS authors.
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ * Winsys of the pvr Vulkan driver on Haiku: the powervr_jh7110 kernel
++ * driver (/dev/gpu/powervr_jh7110, headers/private/drivers/powervr_jh7110.h
++ * in the Haiku/RenkuOS tree, copied here).
++ *
++ * Each open file of the device is one GPU address space, like a DRM pvr VM
++ * context. Buffers are kernel areas cloned into the team when they are
++ * created; mapping them for the CPU only hands out that address. Jobs are
++ * submitted synchronously: the winsys queues a submit's jobs, waits for the
++ * last one and only then signals the submit's syncs, so every vk_sync this
++ * winsys creates is a plain CPU object (pvr_haiku_sync).
++ */
++
++#ifndef PVR_HAIKU_H
++#define PVR_HAIKU_H
++
++#include <pthread.h>
++#include <stdint.h>
++
++#include <vulkan/vulkan.h>
++
++#include "pvr_winsys.h"
++#include "util/macros.h"
++#include "vk_sync.h"
++#include "vk_sync_timeline.h"
++
++#include "powervr_jh7110.h"
++
++struct pvr_haiku_winsys {
++   struct pvr_winsys base;
++
++   uint64_t bvnc;
++
++   struct pvr_winsys_heap general_heap;
++   struct pvr_winsys_heap pds_heap;
++   struct pvr_winsys_heap transfer_frag_heap;
++   struct pvr_winsys_heap usc_heap;
++   struct pvr_winsys_heap vis_test_heap;
++};
++
++struct pvr_haiku_winsys_bo {
++   struct pvr_winsys_bo base;
++   int32_t handle;
++   void *address;
++   /* the creator and every GPU mapping (VMA) hold a reference, as the DRM
++    * winsys does: a buffer destroyed while mapped goes with its last
++    * mapping */
++   uint32_t ref_count;
++};
++
++struct pvr_haiku_winsys_vma {
++   struct pvr_winsys_vma base;
++};
++
++struct pvr_haiku_winsys_compute_ctx {
++   struct pvr_winsys_compute_ctx base;
++   int32_t handle;
++};
++
++struct pvr_haiku_sync {
++   struct vk_sync base;
++   pthread_mutex_t lock;
++   pthread_cond_t cond;
++   bool signaled;
++};
++
++extern const struct vk_sync_type pvr_haiku_sync_type;
++
++#define to_pvr_haiku_winsys(ws) \
++   container_of((ws), struct pvr_haiku_winsys, base)
++#define to_pvr_haiku_winsys_bo(bo) \
++   container_of((bo), struct pvr_haiku_winsys_bo, base)
++#define to_pvr_haiku_winsys_compute_ctx(ctx) \
++   container_of((ctx), struct pvr_haiku_winsys_compute_ctx, base)
++
++/* pvr_haiku.c */
++VkResult pvr_haiku_ioctl(int fd, uint32_t op, void *data, size_t size,
++                         VkResult error);
++
++/* pvr_haiku_bo.c */
++VkResult pvr_haiku_winsys_buffer_create(struct pvr_winsys *ws,
++                                        uint64_t size,
++                                        uint64_t alignment,
++                                        enum pvr_winsys_bo_type type,
++                                        uint32_t flags,
++                                        struct pvr_winsys_bo **const bo_out);
++VkResult pvr_haiku_winsys_buffer_create_from_fd(
++   struct pvr_winsys *ws,
++   int fd,
++   struct pvr_winsys_bo **const bo_out);
++void pvr_haiku_winsys_buffer_destroy(struct pvr_winsys_bo *bo);
++VkResult pvr_haiku_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
++                                        int *const fd_out);
++VkResult pvr_haiku_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr);
++VkResult pvr_haiku_winsys_buffer_unmap(struct pvr_winsys_bo *bo,
++                                       bool reserve);
++VkResult pvr_haiku_winsys_heap_alloc(struct pvr_winsys_heap *heap,
++                                     uint64_t size,
++                                     uint64_t alignment,
++                                     struct pvr_winsys_vma **vma_out);
++void pvr_haiku_winsys_heap_free(struct pvr_winsys_vma *vma);
++VkResult pvr_haiku_winsys_vma_map(struct pvr_winsys_vma *vma,
++                                  struct pvr_winsys_bo *bo,
++                                  uint64_t offset,
++                                  uint64_t size,
++                                  pvr_dev_addr_t *dev_addr_out);
++void pvr_haiku_winsys_vma_unmap(struct pvr_winsys_vma *vma);
++
++/* pvr_haiku_job.c */
++extern const struct pvr_winsys_ops pvr_haiku_winsys_job_ops;
++VkResult pvr_haiku_winsys_free_list_create(
++   struct pvr_winsys *ws,
++   struct pvr_winsys_vma *free_list_vma,
++   uint32_t initial_num_pages,
++   uint32_t max_num_pages,
++   uint32_t grow_num_pages,
++   uint32_t grow_threshold,
++   struct pvr_winsys_free_list *parent_free_list,
++   struct pvr_winsys_free_list **const free_list_out);
++void pvr_haiku_winsys_free_list_destroy(struct pvr_winsys_free_list *list);
++VkResult pvr_haiku_winsys_render_target_dataset_create(
++   struct pvr_winsys *ws,
++   const struct pvr_winsys_rt_dataset_create_info *create_info,
++   const struct pvr_device_info *dev_info,
++   struct pvr_winsys_rt_dataset **const rt_dataset_out);
++void pvr_haiku_winsys_render_target_dataset_destroy(
++   struct pvr_winsys_rt_dataset *rt_dataset);
++VkResult pvr_haiku_winsys_render_ctx_create(
++   struct pvr_winsys *ws,
++   struct pvr_winsys_render_ctx_create_info *create_info,
++   const struct pvr_device_info *dev_info,
++   struct pvr_winsys_render_ctx **const ctx_out);
++void pvr_haiku_winsys_render_ctx_destroy(struct pvr_winsys_render_ctx *ctx);
++VkResult pvr_haiku_winsys_render_submit(
++   const struct pvr_winsys_render_ctx *ctx,
++   const struct pvr_winsys_render_submit_info *submit_info,
++   const struct pvr_device_info *dev_info,
++   struct vk_sync *signal_sync_geom,
++   struct vk_sync *signal_sync_frag);
++VkResult pvr_haiku_winsys_compute_ctx_create(
++   struct pvr_winsys *ws,
++   const struct pvr_winsys_compute_ctx_create_info *create_info,
++   const struct pvr_device_info *dev_info,
++   struct pvr_winsys_compute_ctx **const ctx_out);
++void pvr_haiku_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx);
++VkResult pvr_haiku_winsys_compute_submit(
++   const struct pvr_winsys_compute_ctx *ctx,
++   const struct pvr_winsys_compute_submit_info *submit_info,
++   const struct pvr_device_info *dev_info,
++   struct vk_sync *signal_sync);
++VkResult pvr_haiku_winsys_transfer_ctx_create(
++   struct pvr_winsys *ws,
++   const struct pvr_winsys_transfer_ctx_create_info *create_info,
++   struct pvr_winsys_transfer_ctx **const ctx_out);
++void pvr_haiku_winsys_transfer_ctx_destroy(
++   struct pvr_winsys_transfer_ctx *ctx);
++VkResult pvr_haiku_winsys_transfer_submit(
++   const struct pvr_winsys_transfer_ctx *ctx,
++   const struct pvr_winsys_transfer_submit_info *submit_info,
++   const struct pvr_device_info *dev_info,
++   struct vk_sync *signal_sync);
++VkResult pvr_haiku_winsys_null_job_submit(struct pvr_winsys *ws,
++                                          struct vk_sync_wait *waits,
++                                          uint32_t wait_count,
++                                          struct vk_sync_signal *signal_sync);
++
++/* pvr_haiku_sync.c */
++bool pvr_haiku_sync_is_haiku(const struct vk_sync *sync);
++void pvr_haiku_sync_signal_now(struct vk_sync *sync);
++VkResult pvr_haiku_sync_wait(struct vk_sync *sync, uint64_t abs_timeout_ns);
++
++#endif /* PVR_HAIKU_H */
+diff --git a/src/imagination/vulkan/winsys/haiku/pvr_haiku_bo.c b/src/imagination/vulkan/winsys/haiku/pvr_haiku_bo.c
+new file mode 100644
+index 0000000..e13a83e
+--- /dev/null
++++ b/src/imagination/vulkan/winsys/haiku/pvr_haiku_bo.c
+@@ -0,0 +1,245 @@
++/*
++ * Copyright © 2026 The RenkuOS authors.
++ * Copyright © 2022 Imagination Technologies Ltd.
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ * Buffers and GPU virtual address ranges. A buffer is a kernel area the
++ * driver clones into this team when it is created, so mapping it for the
++ * CPU only hands out that address; the GPU sees it once a VMA maps it.
++ *
++ * The JH7110 is not cache coherent: the kernel driver writes back and
++ * invalidates the caches of the buffers the CPU uses around every job.
++ * Mesa only touches a buffer through bo->map, so the winsys tells the
++ * driver when a buffer is mapped and unmapped, and render targets and other
++ * buffers the CPU never maps are left alone. The driver's own buffers
++ * (command streams, shader code, descriptors) are only written by the CPU:
++ * they bypass the CPU caches altogether and are never synced. Application
++ * memory, which may be read back, stays cached.
++ */
++
++#include <string.h>
++
++#include "pvr_haiku.h"
++#include "pvr_winsys_helper.h"
++#include "util/u_atomic.h"
++#include "util/u_math.h"
++#include "vk_alloc.h"
++#include "vk_log.h"
++
++VkResult pvr_haiku_winsys_buffer_create(struct pvr_winsys *ws,
++                                        uint64_t size,
++                                        uint64_t alignment,
++                                        enum pvr_winsys_bo_type type,
++                                        uint32_t flags,
++                                        struct pvr_winsys_bo **const bo_out)
++{
++   struct pvr_haiku_winsys_bo *bo;
++   struct powervr_create_buffer request;
++   VkResult result;
++
++   /* Areas are page aligned; display buffers are ordinary ones here. */
++   if (alignment > ws->page_size)
++      size = ALIGN_POT(size, alignment);
++
++   bo = vk_zalloc(ws->alloc, sizeof(*bo), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!bo)
++      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   memset(&request, 0, sizeof(request));
++   request.size = size;
++   request.flags = (flags & PVR_WINSYS_BO_FLAG_CPU_READ)
++                      ? POWERVR_BUFFER_SYNC_WHEN_MAPPED
++                      : POWERVR_BUFFER_UNCACHED;
++   result = pvr_haiku_ioctl(ws->render_fd, POWERVR_CREATE_BUFFER, &request,
++                            sizeof(request), VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   if (result != VK_SUCCESS) {
++      vk_free(ws->alloc, bo);
++      return result;
++   }
++
++   bo->base.ws = ws;
++   bo->base.size = request.size;
++   bo->base.map = NULL;
++   bo->base.is_imported = false;
++   bo->handle = request.handle;
++   bo->address = request.address;
++   bo->ref_count = 1;
++
++   *bo_out = &bo->base;
++   return VK_SUCCESS;
++}
++
++VkResult pvr_haiku_winsys_buffer_create_from_fd(
++   struct pvr_winsys *ws,
++   int fd,
++   struct pvr_winsys_bo **const bo_out)
++{
++   return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
++}
++
++static void pvr_haiku_buffer_acquire(struct pvr_haiku_winsys_bo *bo)
++{
++   p_atomic_inc(&bo->ref_count);
++}
++
++static void pvr_haiku_buffer_release(struct pvr_haiku_winsys_bo *bo)
++{
++   struct pvr_winsys *ws = bo->base.ws;
++   int32_t handle = bo->handle;
++
++   if (p_atomic_dec_return(&bo->ref_count) != 0)
++      return;
++
++   pvr_haiku_ioctl(ws->render_fd, POWERVR_DELETE_BUFFER, &handle,
++                   sizeof(handle), VK_ERROR_UNKNOWN);
++   vk_free(ws->alloc, bo);
++}
++
++void pvr_haiku_winsys_buffer_destroy(struct pvr_winsys_bo *bo)
++{
++   pvr_haiku_buffer_release(to_pvr_haiku_winsys_bo(bo));
++}
++
++VkResult pvr_haiku_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
++                                        int *const fd_out)
++{
++   return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
++}
++
++static VkResult pvr_haiku_buffer_cpu_access(struct pvr_haiku_winsys_bo *bo,
++                                            bool access)
++{
++   struct powervr_buffer_cpu_access request = {
++      .handle = bo->handle,
++      .access = access,
++   };
++
++   return pvr_haiku_ioctl(bo->base.ws->render_fd,
++                          POWERVR_SET_BUFFER_CPU_ACCESS, &request,
++                          sizeof(request), VK_ERROR_MEMORY_MAP_FAILED);
++}
++
++VkResult pvr_haiku_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
++{
++   struct pvr_haiku_winsys_bo *haiku_bo = to_pvr_haiku_winsys_bo(bo);
++   VkResult result;
++
++   assert(!bo->map);
++   /* The buffer stays at the address of its clone. */
++   if (addr != NULL && addr != haiku_bo->address)
++      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
++
++   result = pvr_haiku_buffer_cpu_access(haiku_bo, true);
++   if (result != VK_SUCCESS)
++      return result;
++
++   bo->map = haiku_bo->address;
++   return VK_SUCCESS;
++}
++
++VkResult pvr_haiku_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve)
++{
++   assert(bo->map);
++   bo->map = NULL;
++   return pvr_haiku_buffer_cpu_access(to_pvr_haiku_winsys_bo(bo), false);
++}
++
++VkResult pvr_haiku_winsys_heap_alloc(struct pvr_winsys_heap *heap,
++                                     uint64_t size,
++                                     uint64_t alignment,
++                                     struct pvr_winsys_vma **vma_out)
++{
++   struct pvr_haiku_winsys_vma *vma;
++   VkResult result;
++
++   vma = vk_zalloc(heap->ws->alloc, sizeof(*vma), 8,
++                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!vma)
++      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   result = pvr_winsys_helper_heap_alloc(heap, size, alignment, &vma->base);
++   if (result != VK_SUCCESS) {
++      vk_free(heap->ws->alloc, vma);
++      return result;
++   }
++
++   *vma_out = &vma->base;
++   return VK_SUCCESS;
++}
++
++void pvr_haiku_winsys_heap_free(struct pvr_winsys_vma *vma)
++{
++   struct pvr_winsys_heap *heap = vma->heap;
++   const uint64_t carveout_addr = heap->static_data_carveout_addr.addr;
++
++   assert(!vma->bo);
++
++   if (vma->dev_addr.addr >= carveout_addr &&
++       vma->dev_addr.addr <
++          carveout_addr + heap->static_data_carveout_size) {
++      /* the static data areas are only counted */
++      p_atomic_dec(&heap->ref_count);
++   } else {
++      pvr_winsys_helper_heap_free(vma);
++   }
++
++   vk_free(heap->ws->alloc, vma);
++}
++
++VkResult pvr_haiku_winsys_vma_map(struct pvr_winsys_vma *vma,
++                                  struct pvr_winsys_bo *bo,
++                                  uint64_t offset,
++                                  uint64_t size,
++                                  pvr_dev_addr_t *dev_addr_out)
++{
++   struct pvr_haiku_winsys_bo *haiku_bo = to_pvr_haiku_winsys_bo(bo);
++   const uint64_t page_size = vma->heap->page_size;
++   const uint64_t virt_offset = offset & (page_size - 1);
++   const uint64_t aligned_virt_size = ALIGN_POT(virt_offset + size, page_size);
++   struct powervr_map_buffer request;
++   VkResult result;
++
++   assert(!vma->bo);
++
++   if (ALIGN_POT(offset + size, page_size) > bo->size ||
++       aligned_virt_size > vma->size) {
++      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
++   }
++
++   memset(&request, 0, sizeof(request));
++   request.handle = haiku_bo->handle;
++   request.offset = offset - virt_offset;
++   request.size = aligned_virt_size;
++   request.device_address = vma->dev_addr.addr;
++   result = pvr_haiku_ioctl(bo->ws->render_fd, POWERVR_MAP_BUFFER, &request,
++                            sizeof(request), VK_ERROR_MEMORY_MAP_FAILED);
++   if (result != VK_SUCCESS)
++      return result;
++
++   pvr_haiku_buffer_acquire(haiku_bo);
++   vma->bo = bo;
++   vma->bo_offset = offset;
++   vma->mapped_size = aligned_virt_size;
++   if (dev_addr_out)
++      *dev_addr_out = PVR_DEV_ADDR_OFFSET(vma->dev_addr, virt_offset);
++
++   return VK_SUCCESS;
++}
++
++void pvr_haiku_winsys_vma_unmap(struct pvr_winsys_vma *vma)
++{
++   struct pvr_haiku_winsys_bo *haiku_bo = to_pvr_haiku_winsys_bo(vma->bo);
++   struct powervr_unmap_buffer request;
++
++   assert(vma->bo);
++
++   memset(&request, 0, sizeof(request));
++   request.device_address = vma->dev_addr.addr;
++   request.size = vma->mapped_size;
++   pvr_haiku_ioctl(vma->bo->ws->render_fd, POWERVR_UNMAP_BUFFER, &request,
++                   sizeof(request), VK_ERROR_UNKNOWN);
++
++   vma->bo = NULL;
++   pvr_haiku_buffer_release(haiku_bo);
++}
+diff --git a/src/imagination/vulkan/winsys/haiku/pvr_haiku_job.c b/src/imagination/vulkan/winsys/haiku/pvr_haiku_job.c
+new file mode 100644
+index 0000000..1763fd5
+--- /dev/null
++++ b/src/imagination/vulkan/winsys/haiku/pvr_haiku_job.c
+@@ -0,0 +1,671 @@
++/*
++ * Copyright © 2026 The RenkuOS authors.
++ * Copyright © 2022 Imagination Technologies Ltd.
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ * Free lists, render target data sets, contexts and jobs, after the DRM
++ * winsys (winsys/powervr/pvr_drm_job_*.c): the kernel driver takes the same
++ * command streams and static states. Jobs are submitted synchronously: the
++ * winsys waits for the CPU syncs of a submit, queues its jobs, waits for
++ * the last one and then signals the submit's syncs.
++ */
++
++#include <string.h>
++
++#include "pvr_csb.h"
++#include "pvr_device_info.h"
++#include "pvr_haiku.h"
++#include "util/log.h"
++#include "util/os_time.h"
++#include "vk_alloc.h"
++#include "vk_log.h"
++
++#define PVR_HAIKU_JOB_TIMEOUT 10000000 /* us: well above any job */
++
++struct pvr_haiku_winsys_free_list {
++   struct pvr_winsys_free_list base;
++   int32_t handle;
++   struct pvr_haiku_winsys_free_list *parent;
++};
++
++struct pvr_haiku_winsys_rt_dataset {
++   struct pvr_winsys_rt_dataset base;
++   int32_t handle;
++};
++
++struct pvr_haiku_winsys_render_ctx {
++   struct pvr_winsys_render_ctx base;
++   int32_t handle;
++};
++
++struct pvr_haiku_winsys_transfer_ctx {
++   struct pvr_winsys_transfer_ctx base;
++   int32_t handle;
++};
++
++#define to_haiku_free_list(list) \
++   container_of((list), struct pvr_haiku_winsys_free_list, base)
++#define to_haiku_rt_dataset(dataset) \
++   container_of((dataset), const struct pvr_haiku_winsys_rt_dataset, base)
++
++static uint32_t pvr_haiku_priority(enum pvr_winsys_ctx_priority priority)
++{
++   switch (priority) {
++   case PVR_WINSYS_CTX_PRIORITY_LOW:
++      return 0;
++   case PVR_WINSYS_CTX_PRIORITY_HIGH:
++      return 2;
++   default:
++      return 1;
++   }
++}
++
++/* All syncs are signaled by synchronous submits: by the time the runtime
++ * hands us a wait sync it is signaled or about to be, from the CPU. */
++static VkResult pvr_haiku_wait_for_sync(struct vk_sync *sync)
++{
++   if (sync == NULL)
++      return VK_SUCCESS;
++   /* the runtime turns timeline points into binary syncs of our type */
++   if (!pvr_haiku_sync_is_haiku(sync))
++      return vk_error(NULL, VK_ERROR_UNKNOWN);
++   return pvr_haiku_sync_wait(sync, OS_TIMEOUT_INFINITE);
++}
++
++static VkResult pvr_haiku_create_context(struct pvr_winsys *ws,
++                                         uint32_t type,
++                                         enum pvr_winsys_ctx_priority priority,
++                                         const void *static_state,
++                                         uint32_t static_state_size,
++                                         uint64_t callstack_address,
++                                         int32_t *handle_out)
++{
++   struct powervr_create_context request;
++   VkResult result;
++
++   memset(&request, 0, sizeof(request));
++   request.type = type;
++   request.priority = pvr_haiku_priority(priority);
++   request.static_state = static_state;
++   request.static_state_size = static_state_size;
++   request.callstack_address = callstack_address;
++   result = pvr_haiku_ioctl(ws->render_fd, POWERVR_CREATE_CONTEXT, &request,
++                            sizeof(request), VK_ERROR_INITIALIZATION_FAILED);
++   if (result == VK_SUCCESS)
++      *handle_out = request.handle;
++   return result;
++}
++
++static void pvr_haiku_delete_context(struct pvr_winsys *ws, int32_t handle)
++{
++   pvr_haiku_ioctl(ws->render_fd, POWERVR_DELETE_CONTEXT, &handle,
++                   sizeof(handle), VK_ERROR_UNKNOWN);
++}
++
++/* Queues the jobs of one context and waits for the last of them. */
++static VkResult pvr_haiku_submit_and_wait(struct pvr_winsys *ws,
++                                          int32_t context,
++                                          struct powervr_job *jobs,
++                                          uint32_t count)
++{
++   struct powervr_submit_jobs submit;
++   struct powervr_wait wait;
++   VkResult result;
++
++   memset(&submit, 0, sizeof(submit));
++   submit.jobs = jobs;
++   submit.count = count;
++   /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */
++   result = pvr_haiku_ioctl(ws->render_fd, POWERVR_SUBMIT_JOBS, &submit,
++                            sizeof(submit), VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   if (result != VK_SUCCESS)
++      return result;
++
++   memset(&wait, 0, sizeof(wait));
++   wait.context = context;
++   wait.sequence = jobs[count - 1].sequence;
++   wait.timeout = PVR_HAIKU_JOB_TIMEOUT;
++   result = pvr_haiku_ioctl(ws->render_fd, POWERVR_WAIT, &wait, sizeof(wait),
++                            VK_ERROR_DEVICE_LOST);
++   if (result != VK_SUCCESS)
++      return result;
++
++   if (wait.flags & POWERVR_WAIT_CONTEXT_RESET) {
++      /* rogue_context_reset_reason: 1 and 3 are this context's own lockup
++       * and overrun; the other reasons mean it was reset with the GPU for
++       * someone else's fault (innocent), as Linux, which only logs them */
++      const bool guilty = wait.reset_reason == 1 || wait.reset_reason == 3;
++      if (!guilty) {
++         mesa_logw("powervr_jh7110: context reset with the GPU (reason %u)",
++                   wait.reset_reason);
++      } else {
++         mesa_loge("powervr_jh7110: job reset (reason %u)",
++                   wait.reset_reason);
++         if (wait.flags & POWERVR_WAIT_PAGE_FAULT) {
++            mesa_loge("powervr_jh7110: GPU page fault at 0x%llx",
++                      (unsigned long long)wait.fault_address);
++         }
++         return vk_error(NULL, VK_ERROR_DEVICE_LOST);
++      }
++   }
++
++   return VK_SUCCESS;
++}
++
++/* free lists */
++
++VkResult pvr_haiku_winsys_free_list_create(
++   struct pvr_winsys *ws,
++   struct pvr_winsys_vma *free_list_vma,
++   uint32_t initial_num_pages,
++   uint32_t max_num_pages,
++   uint32_t grow_num_pages,
++   uint32_t grow_threshold,
++   struct pvr_winsys_free_list *parent_free_list,
++   struct pvr_winsys_free_list **const free_list_out)
++{
++   struct pvr_haiku_winsys_free_list *list;
++   struct powervr_create_free_list request;
++   VkResult result;
++
++   list = vk_zalloc(ws->alloc, sizeof(*list), 8,
++                    VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!list)
++      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   memset(&request, 0, sizeof(request));
++   request.free_list_address = free_list_vma->dev_addr.addr;
++   request.initial_pages = initial_num_pages;
++   request.max_pages = max_num_pages;
++   request.grow_pages = grow_num_pages;
++   request.grow_threshold = grow_threshold;
++   /* Returns VK_ERROR_INITIALIZATION_FAILED to match pvrsrv. */
++   result = pvr_haiku_ioctl(ws->render_fd, POWERVR_CREATE_FREE_LIST,
++                            &request, sizeof(request),
++                            VK_ERROR_INITIALIZATION_FAILED);
++   if (result != VK_SUCCESS) {
++      vk_free(ws->alloc, list);
++      return result;
++   }
++
++   list->base.ws = ws;
++   list->handle = request.handle;
++   if (parent_free_list)
++      list->parent = to_haiku_free_list(parent_free_list);
++
++   *free_list_out = &list->base;
++   return VK_SUCCESS;
++}
++
++void pvr_haiku_winsys_free_list_destroy(struct pvr_winsys_free_list *free_list)
++{
++   struct pvr_haiku_winsys_free_list *list = to_haiku_free_list(free_list);
++   struct pvr_winsys *ws = free_list->ws;
++   int32_t handle = list->handle;
++
++   pvr_haiku_ioctl(ws->render_fd, POWERVR_DELETE_FREE_LIST, &handle,
++                   sizeof(handle), VK_ERROR_UNKNOWN);
++   vk_free(ws->alloc, list);
++}
++
++/* render target data sets */
++
++VkResult pvr_haiku_winsys_render_target_dataset_create(
++   struct pvr_winsys *ws,
++   const struct pvr_winsys_rt_dataset_create_info *create_info,
++   const struct pvr_device_info *dev_info,
++   struct pvr_winsys_rt_dataset **const rt_dataset_out)
++{
++   struct pvr_haiku_winsys_free_list *local_list =
++      to_haiku_free_list(create_info->local_free_list);
++   struct pvr_haiku_winsys_rt_dataset *dataset;
++   struct powervr_create_hwrt_dataset request;
++   VkResult result;
++
++   STATIC_ASSERT(ARRAY_SIZE(request.rt_data) ==
++                 ARRAY_SIZE(create_info->rt_datas));
++
++   /* the kernel driver wants both, as Linux: the render target's free list
++    * and the global one it grows from */
++   if (!local_list->parent) {
++      return vk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
++                       "render target free list without a parent");
++   }
++
++   dataset = vk_zalloc(ws->alloc, sizeof(*dataset), 8,
++                       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!dataset)
++      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   memset(&request, 0, sizeof(request));
++   request.tpc_address = create_info->tpc_dev_addr.addr;
++   request.tpc_size = create_info->tpc_size;
++   request.tpc_stride = create_info->tpc_stride;
++   request.vheap_table_address = create_info->vheap_table_dev_addr.addr;
++   request.rtc_address = create_info->rtc_dev_addr.addr;
++   for (uint32_t i = 0; i < ARRAY_SIZE(request.rt_data); i++) {
++      request.rt_data[i].pm_mlist_address =
++         create_info->rt_datas[i].pm_mlist_dev_addr.addr;
++      request.rt_data[i].macrotile_array_address =
++         create_info->rt_datas[i].macrotile_array_dev_addr.addr;
++      request.rt_data[i].region_header_address =
++         create_info->rt_datas[i].rgn_header_dev_addr.addr;
++   }
++   request.free_lists[POWERVR_HWRT_FREE_LIST_LOCAL] = local_list->handle;
++   request.free_lists[POWERVR_HWRT_FREE_LIST_GLOBAL] =
++      local_list->parent->handle;
++   request.width = create_info->width;
++   request.height = create_info->height;
++   request.samples = create_info->samples;
++   request.layers = create_info->layers;
++   request.isp_merge_lower_x = create_info->isp_merge_lower_x;
++   request.isp_merge_lower_y = create_info->isp_merge_lower_y;
++   request.isp_merge_scale_x = create_info->isp_merge_scale_x;
++   request.isp_merge_scale_y = create_info->isp_merge_scale_y;
++   request.isp_merge_upper_x = create_info->isp_merge_upper_x;
++   request.isp_merge_upper_y = create_info->isp_merge_upper_y;
++   request.region_header_size = create_info->rgn_header_size;
++
++   /* Returns VK_ERROR_INITIALIZATION_FAILED to match pvrsrv. */
++   result = pvr_haiku_ioctl(ws->render_fd, POWERVR_CREATE_HWRT_DATASET,
++                            &request, sizeof(request),
++                            VK_ERROR_INITIALIZATION_FAILED);
++   if (result != VK_SUCCESS) {
++      vk_free(ws->alloc, dataset);
++      return result;
++   }
++
++   dataset->base.ws = ws;
++   dataset->handle = request.handle;
++   *rt_dataset_out = &dataset->base;
++   return VK_SUCCESS;
++}
++
++void pvr_haiku_winsys_render_target_dataset_destroy(
++   struct pvr_winsys_rt_dataset *rt_dataset)
++{
++   struct pvr_haiku_winsys_rt_dataset *dataset =
++      container_of(rt_dataset, struct pvr_haiku_winsys_rt_dataset, base);
++   struct pvr_winsys *ws = rt_dataset->ws;
++   int32_t handle = dataset->handle;
++
++   pvr_haiku_ioctl(ws->render_fd, POWERVR_DELETE_HWRT_DATASET, &handle,
++                   sizeof(handle), VK_ERROR_UNKNOWN);
++   vk_free(ws->alloc, dataset);
++}
++
++/* render */
++
++static void pvr_haiku_render_ctx_static_state_init(
++   const struct pvr_winsys_render_ctx_create_info *create_info,
++   uint8_t *stream_ptr_start,
++   uint32_t *stream_len_ptr)
++{
++   const struct pvr_rogue_winsys_render_ctx_static_state *ws_static_state =
++      &create_info->static_state.rogue;
++   uint64_t *stream_ptr = (uint64_t *)stream_ptr_start;
++
++   /* Leave space for stream header. */
++   stream_ptr += pvr_cmd_length(KMD_STREAM_HDR) / 2;
++
++   *stream_ptr++ = ws_static_state->vdm_ctx_state_base_addr;
++   /* geom_reg_vdm_context_state_resume_addr is unused and zeroed. */
++   *stream_ptr++ = 0;
++   *stream_ptr++ = ws_static_state->geom_ctx_state_base_addr;
++
++   for (uint32_t i = 0; i < ARRAY_SIZE(ws_static_state->geom_state); i++) {
++      *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_store_task0;
++      *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_store_task1;
++      *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_store_task2;
++      /* {store, resume}_task{3, 4} are unused and zeroed. */
++      *stream_ptr++ = 0;
++      *stream_ptr++ = 0;
++
++      *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_resume_task0;
++      *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_resume_task1;
++      *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_resume_task2;
++      /* {store, resume}_task{3, 4} are unused and zeroed. */
++      *stream_ptr++ = 0;
++      *stream_ptr++ = 0;
++   }
++
++   *stream_len_ptr = ((uint8_t *)stream_ptr - stream_ptr_start);
++
++   pvr_csb_pack ((uint64_t *)stream_ptr_start, KMD_STREAM_HDR, value) {
++      value.length = *stream_len_ptr;
++   }
++}
++
++VkResult pvr_haiku_winsys_render_ctx_create(
++   struct pvr_winsys *ws,
++   struct pvr_winsys_render_ctx_create_info *create_info,
++   const struct pvr_device_info *dev_info,
++   struct pvr_winsys_render_ctx **const ctx_out)
++{
++   uint8_t static_state[192] __attribute__((aligned(8)));
++   uint32_t static_state_size;
++   struct pvr_haiku_winsys_render_ctx *ctx;
++   VkResult result;
++
++   ctx = vk_zalloc(ws->alloc, sizeof(*ctx), 8,
++                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!ctx)
++      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   pvr_haiku_render_ctx_static_state_init(create_info, static_state,
++                                          &static_state_size);
++   result = pvr_haiku_create_context(ws, POWERVR_CONTEXT_RENDER,
++                                     create_info->priority, static_state,
++                                     static_state_size,
++                                     create_info->vdm_callstack_addr.addr,
++                                     &ctx->handle);
++   if (result != VK_SUCCESS) {
++      vk_free(ws->alloc, ctx);
++      return result;
++   }
++
++   ctx->base.ws = ws;
++   *ctx_out = &ctx->base;
++   return VK_SUCCESS;
++}
++
++void pvr_haiku_winsys_render_ctx_destroy(struct pvr_winsys_render_ctx *ctx)
++{
++   struct pvr_haiku_winsys_render_ctx *haiku_ctx =
++      container_of(ctx, struct pvr_haiku_winsys_render_ctx, base);
++
++   pvr_haiku_delete_context(ctx->ws, haiku_ctx->handle);
++   vk_free(ctx->ws->alloc, haiku_ctx);
++}
++
++static uint32_t pvr_haiku_geometry_flags(
++   const struct pvr_winsys_geometry_state_flags *flags)
++{
++   return (flags->is_first_geometry ? POWERVR_GEOMETRY_FIRST : 0) |
++          (flags->is_last_geometry ? POWERVR_GEOMETRY_LAST : 0) |
++          (flags->use_single_core ? POWERVR_GEOMETRY_SINGLE_CORE : 0);
++}
++
++static uint32_t pvr_haiku_fragment_flags(
++   const struct pvr_winsys_fragment_state_flags *flags)
++{
++   return (flags->use_single_core ? POWERVR_FRAGMENT_SINGLE_CORE : 0) |
++          (flags->has_depth_buffer ? POWERVR_FRAGMENT_DEPTH_BUFFER : 0) |
++          (flags->has_stencil_buffer ? POWERVR_FRAGMENT_STENCIL_BUFFER : 0) |
++          (flags->prevent_cdm_overlap
++              ? POWERVR_FRAGMENT_PREVENT_CDM_OVERLAP : 0) |
++          (flags->get_vis_results ? POWERVR_FRAGMENT_GET_VIS_RESULTS : 0) |
++          (flags->has_spm_scratch_buffer
++              ? POWERVR_FRAGMENT_SCRATCH_BUFFER : 0) |
++          (flags->disable_pixel_merging
++              ? POWERVR_FRAGMENT_DISABLE_PIXEL_MERGE : 0);
++}
++
++VkResult pvr_haiku_winsys_render_submit(
++   const struct pvr_winsys_render_ctx *ctx,
++   const struct pvr_winsys_render_submit_info *submit_info,
++   const struct pvr_device_info *dev_info,
++   struct vk_sync *signal_sync_geom,
++   struct vk_sync *signal_sync_frag)
++{
++   const struct pvr_haiku_winsys_render_ctx *haiku_ctx =
++      container_of(ctx, const struct pvr_haiku_winsys_render_ctx, base);
++   const struct pvr_haiku_winsys_rt_dataset *dataset =
++      to_haiku_rt_dataset(submit_info->rt_dataset);
++   const struct pvr_winsys_geometry_state *geom = &submit_info->geometry;
++   const struct pvr_winsys_fragment_state *frag = &submit_info->fragment;
++   const struct pvr_winsys_fragment_state *pr = &submit_info->fragment_pr;
++   struct powervr_job jobs[3];
++   uint32_t count = 0;
++   VkResult result;
++
++   result = pvr_haiku_wait_for_sync(geom->wait);
++   if (result != VK_SUCCESS)
++      return result;
++   if (submit_info->has_fragment_job) {
++      result = pvr_haiku_wait_for_sync(frag->wait);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
++   memset(jobs, 0, sizeof(jobs));
++   jobs[count++] = (struct powervr_job){
++      .type = POWERVR_JOB_GEOMETRY,
++      .context = haiku_ctx->handle,
++      .flags = pvr_haiku_geometry_flags(&geom->flags),
++      .stream_size = geom->fw_stream_len,
++      .stream = geom->fw_stream,
++      .hwrt_dataset = dataset->handle,
++      .hwrt_index = submit_info->rt_data_idx,
++   };
++   /* run only if the geometry phase runs out of parameter buffer */
++   jobs[count++] = (struct powervr_job){
++      .type = POWERVR_JOB_FRAGMENT,
++      .context = haiku_ctx->handle,
++      .flags = POWERVR_FRAGMENT_PARTIAL_RENDER |
++               pvr_haiku_fragment_flags(&pr->flags),
++      .stream_size = pr->fw_stream_len,
++      .stream = pr->fw_stream,
++      .hwrt_dataset = dataset->handle,
++      .hwrt_index = submit_info->rt_data_idx,
++   };
++   if (submit_info->has_fragment_job) {
++      jobs[count++] = (struct powervr_job){
++         .type = POWERVR_JOB_FRAGMENT,
++         .context = haiku_ctx->handle,
++         .flags = pvr_haiku_fragment_flags(&frag->flags),
++         .stream_size = frag->fw_stream_len,
++         .stream = frag->fw_stream,
++         .hwrt_dataset = dataset->handle,
++         .hwrt_index = submit_info->rt_data_idx,
++      };
++   }
++
++   result = pvr_haiku_submit_and_wait(ctx->ws, haiku_ctx->handle, jobs,
++                                      count);
++   if (result != VK_SUCCESS)
++      return result;
++
++   if (signal_sync_geom)
++      pvr_haiku_sync_signal_now(signal_sync_geom);
++   if (signal_sync_frag)
++      pvr_haiku_sync_signal_now(signal_sync_frag);
++   return VK_SUCCESS;
++}
++
++/* transfer */
++
++VkResult pvr_haiku_winsys_transfer_ctx_create(
++   struct pvr_winsys *ws,
++   const struct pvr_winsys_transfer_ctx_create_info *create_info,
++   struct pvr_winsys_transfer_ctx **const ctx_out)
++{
++   struct pvr_haiku_winsys_transfer_ctx *ctx;
++   VkResult result;
++
++   ctx = vk_zalloc(ws->alloc, sizeof(*ctx), 8,
++                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!ctx)
++      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   result = pvr_haiku_create_context(ws, POWERVR_CONTEXT_TRANSFER,
++                                     create_info->priority, NULL, 0, 0,
++                                     &ctx->handle);
++   if (result != VK_SUCCESS) {
++      vk_free(ws->alloc, ctx);
++      return result;
++   }
++
++   ctx->base.ws = ws;
++   *ctx_out = &ctx->base;
++   return VK_SUCCESS;
++}
++
++void pvr_haiku_winsys_transfer_ctx_destroy(struct pvr_winsys_transfer_ctx *ctx)
++{
++   struct pvr_haiku_winsys_transfer_ctx *haiku_ctx =
++      container_of(ctx, struct pvr_haiku_winsys_transfer_ctx, base);
++
++   pvr_haiku_delete_context(ctx->ws, haiku_ctx->handle);
++   vk_free(ctx->ws->alloc, haiku_ctx);
++}
++
++VkResult pvr_haiku_winsys_transfer_submit(
++   const struct pvr_winsys_transfer_ctx *ctx,
++   const struct pvr_winsys_transfer_submit_info *submit_info,
++   const struct pvr_device_info *dev_info,
++   struct vk_sync *signal_sync)
++{
++   const struct pvr_haiku_winsys_transfer_ctx *haiku_ctx =
++      container_of(ctx, const struct pvr_haiku_winsys_transfer_ctx, base);
++   struct powervr_job job;
++   VkResult result;
++
++   assert(submit_info->cmd_count == 1);
++
++   result = pvr_haiku_wait_for_sync(submit_info->wait);
++   if (result != VK_SUCCESS)
++      return result;
++
++   memset(&job, 0, sizeof(job));
++   job.type = POWERVR_JOB_TRANSFER;
++   job.context = haiku_ctx->handle;
++   job.flags = submit_info->cmds[0].flags.use_single_core
++                  ? POWERVR_TRANSFER_SINGLE_CORE : 0;
++   job.stream_size = submit_info->cmds[0].fw_stream_len;
++   job.stream = submit_info->cmds[0].fw_stream;
++   job.hwrt_dataset = -1;
++
++   result = pvr_haiku_submit_and_wait(ctx->ws, haiku_ctx->handle, &job, 1);
++   if (result != VK_SUCCESS)
++      return result;
++
++   if (signal_sync)
++      pvr_haiku_sync_signal_now(signal_sync);
++   return VK_SUCCESS;
++}
++
++/* compute */
++
++static void pvr_haiku_compute_ctx_static_state_init(
++   const struct pvr_winsys_compute_ctx_create_info *create_info,
++   uint8_t *stream_ptr_start,
++   uint32_t *stream_len_ptr)
++{
++   const struct pvr_rogue_winsys_compute_ctx_static_state *ws_static_state =
++      &create_info->static_state.rogue;
++   uint64_t *stream_ptr = (uint64_t *)stream_ptr_start;
++
++   /* Leave space for stream header. */
++   stream_ptr += pvr_cmd_length(KMD_STREAM_HDR) / 2;
++
++   *stream_ptr++ = ws_static_state->cdm_ctx_store_pds0;
++   *stream_ptr++ = ws_static_state->cdm_ctx_store_pds1;
++   *stream_ptr++ = ws_static_state->cdm_ctx_terminate_pds;
++   *stream_ptr++ = ws_static_state->cdm_ctx_terminate_pds1;
++   *stream_ptr++ = ws_static_state->cdm_ctx_resume_pds0;
++   *stream_ptr++ = ws_static_state->cdm_ctx_store_pds0_b;
++   *stream_ptr++ = ws_static_state->cdm_ctx_resume_pds0_b;
++
++   *stream_len_ptr = ((uint8_t *)stream_ptr - stream_ptr_start);
++
++   pvr_csb_pack ((uint64_t *)stream_ptr_start, KMD_STREAM_HDR, value) {
++      value.length = *stream_len_ptr;
++   }
++}
++
++VkResult pvr_haiku_winsys_compute_ctx_create(
++   struct pvr_winsys *ws,
++   const struct pvr_winsys_compute_ctx_create_info *create_info,
++   const struct pvr_device_info *dev_info,
++   struct pvr_winsys_compute_ctx **const ctx_out)
++{
++   uint8_t static_state[64] __attribute__((aligned(8)));
++   uint32_t static_state_size;
++   struct pvr_haiku_winsys_compute_ctx *ctx;
++   VkResult result;
++
++   ctx = vk_zalloc(ws->alloc, sizeof(*ctx), 8,
++                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!ctx)
++      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   pvr_haiku_compute_ctx_static_state_init(create_info, static_state,
++                                           &static_state_size);
++   result = pvr_haiku_create_context(ws, POWERVR_CONTEXT_COMPUTE,
++                                     create_info->priority, static_state,
++                                     static_state_size, 0, &ctx->handle);
++   if (result != VK_SUCCESS) {
++      vk_free(ws->alloc, ctx);
++      return result;
++   }
++
++   ctx->base.ws = ws;
++   *ctx_out = &ctx->base;
++   return VK_SUCCESS;
++}
++
++void pvr_haiku_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
++{
++   struct pvr_haiku_winsys_compute_ctx *haiku_ctx =
++      to_pvr_haiku_winsys_compute_ctx(ctx);
++
++   pvr_haiku_delete_context(ctx->ws, haiku_ctx->handle);
++   vk_free(ctx->ws->alloc, haiku_ctx);
++}
++
++VkResult pvr_haiku_winsys_compute_submit(
++   const struct pvr_winsys_compute_ctx *ctx,
++   const struct pvr_winsys_compute_submit_info *submit_info,
++   const struct pvr_device_info *dev_info,
++   struct vk_sync *signal_sync)
++{
++   const struct pvr_haiku_winsys_compute_ctx *haiku_ctx =
++      container_of(ctx, const struct pvr_haiku_winsys_compute_ctx, base);
++   struct powervr_job job;
++   VkResult result;
++
++   result = pvr_haiku_wait_for_sync(submit_info->wait);
++   if (result != VK_SUCCESS)
++      return result;
++
++   memset(&job, 0, sizeof(job));
++   job.type = POWERVR_JOB_COMPUTE;
++   job.context = haiku_ctx->handle;
++   job.flags =
++      (submit_info->flags.prevent_all_overlap
++          ? POWERVR_COMPUTE_PREVENT_ALL_OVERLAP : 0) |
++      (submit_info->flags.use_single_core ? POWERVR_COMPUTE_SINGLE_CORE : 0);
++   job.stream_size = submit_info->fw_stream_len;
++   job.stream = submit_info->fw_stream;
++   job.hwrt_dataset = -1;
++
++   result = pvr_haiku_submit_and_wait(ctx->ws, haiku_ctx->handle, &job, 1);
++   if (result != VK_SUCCESS)
++      return result;
++
++   if (signal_sync)
++      pvr_haiku_sync_signal_now(signal_sync);
++   return VK_SUCCESS;
++}
++
++/* null job */
++
++VkResult pvr_haiku_winsys_null_job_submit(struct pvr_winsys *ws,
++                                          struct vk_sync_wait *waits,
++                                          uint32_t wait_count,
++                                          struct vk_sync_signal *signal_sync)
++{
++   for (uint32_t i = 0; i < wait_count; i++) {
++      VkResult result = pvr_haiku_wait_for_sync(waits[i].sync);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++   if (signal_sync && signal_sync->sync) {
++      if (!pvr_haiku_sync_is_haiku(signal_sync->sync))
++         return vk_error(NULL, VK_ERROR_UNKNOWN);
++      pvr_haiku_sync_signal_now(signal_sync->sync);
++   }
++   return VK_SUCCESS;
++}
+diff --git a/src/imagination/vulkan/winsys/haiku/pvr_haiku_public.h b/src/imagination/vulkan/winsys/haiku/pvr_haiku_public.h
+new file mode 100644
+index 0000000..c4d544e
+--- /dev/null
++++ b/src/imagination/vulkan/winsys/haiku/pvr_haiku_public.h
+@@ -0,0 +1,20 @@
++/*
++ * Copyright © 2026 The RenkuOS authors.
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef PVR_HAIKU_PUBLIC_H
++#define PVR_HAIKU_PUBLIC_H
++
++#include <vulkan/vulkan.h>
++
++#include "pvr_winsys.h"
++
++#define PVR_HAIKU_DEVICE_PATH "/dev/gpu/powervr_jh7110"
++
++VkResult pvr_haiku_winsys_create(int fd,
++                                 const VkAllocationCallbacks *alloc,
++                                 struct pvr_winsys **const ws_out);
++
++#endif /* PVR_HAIKU_PUBLIC_H */
+diff --git a/src/imagination/vulkan/winsys/haiku/pvr_haiku_sync.c b/src/imagination/vulkan/winsys/haiku/pvr_haiku_sync.c
+new file mode 100644
+index 0000000..b9d6d2d
+--- /dev/null
++++ b/src/imagination/vulkan/winsys/haiku/pvr_haiku_sync.c
+@@ -0,0 +1,179 @@
++/*
++ * Copyright © 2026 The RenkuOS authors.
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ * A binary vk_sync the CPU signals. The winsys submits every job
++ * synchronously and signals the job's sync once the job has completed, so
++ * nothing else is needed; timeline semaphores come from vk_sync_timeline
++ * on top of it.
++ */
++
++#include <errno.h>
++#include <time.h>
++
++#include "pvr_haiku.h"
++#include "util/os_time.h"
++#include "vk_log.h"
++
++static VkResult pvr_haiku_sync_init(struct vk_device *device,
++                                    struct vk_sync *sync,
++                                    uint64_t initial_value);
++
++/* The winsys keeps its copy of the type (pvr_winsys::syncobj_type): the
++ * syncs are told apart by their init function. */
++bool pvr_haiku_sync_is_haiku(const struct vk_sync *sync)
++{
++   return sync->type->init == pvr_haiku_sync_type.init;
++}
++
++static struct pvr_haiku_sync *to_haiku_sync(struct vk_sync *sync)
++{
++   assert(pvr_haiku_sync_is_haiku(sync));
++   return container_of(sync, struct pvr_haiku_sync, base);
++}
++
++static VkResult pvr_haiku_sync_init(struct vk_device *device,
++                                    struct vk_sync *sync,
++                                    uint64_t initial_value)
++{
++   struct pvr_haiku_sync *haiku_sync = to_haiku_sync(sync);
++
++   if (pthread_mutex_init(&haiku_sync->lock, NULL))
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   pthread_condattr_t attributes;
++   pthread_condattr_init(&attributes);
++   pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC);
++   int error = pthread_cond_init(&haiku_sync->cond, &attributes);
++   pthread_condattr_destroy(&attributes);
++   if (error) {
++      pthread_mutex_destroy(&haiku_sync->lock);
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++   haiku_sync->signaled = initial_value != 0;
++   return VK_SUCCESS;
++}
++
++static void pvr_haiku_sync_finish(struct vk_device *device,
++                                  struct vk_sync *sync)
++{
++   struct pvr_haiku_sync *haiku_sync = to_haiku_sync(sync);
++
++   pthread_cond_destroy(&haiku_sync->cond);
++   pthread_mutex_destroy(&haiku_sync->lock);
++}
++
++void pvr_haiku_sync_signal_now(struct vk_sync *sync)
++{
++   struct pvr_haiku_sync *haiku_sync = to_haiku_sync(sync);
++
++   pthread_mutex_lock(&haiku_sync->lock);
++   haiku_sync->signaled = true;
++   pthread_cond_broadcast(&haiku_sync->cond);
++   pthread_mutex_unlock(&haiku_sync->lock);
++}
++
++static VkResult pvr_haiku_sync_signal(struct vk_device *device,
++                                      struct vk_sync *sync,
++                                      uint64_t value)
++{
++   pvr_haiku_sync_signal_now(sync);
++   return VK_SUCCESS;
++}
++
++static VkResult pvr_haiku_sync_reset(struct vk_device *device,
++                                     struct vk_sync *sync)
++{
++   struct pvr_haiku_sync *haiku_sync = to_haiku_sync(sync);
++
++   pthread_mutex_lock(&haiku_sync->lock);
++   haiku_sync->signaled = false;
++   pthread_mutex_unlock(&haiku_sync->lock);
++   return VK_SUCCESS;
++}
++
++static bool pvr_haiku_sync_is_signaled(struct vk_sync *sync)
++{
++   struct pvr_haiku_sync *haiku_sync = to_haiku_sync(sync);
++
++   pthread_mutex_lock(&haiku_sync->lock);
++   const bool signaled = haiku_sync->signaled;
++   pthread_mutex_unlock(&haiku_sync->lock);
++   return signaled;
++}
++
++/* Waits on one sync until it is signaled or abs_timeout_ns (monotonic). */
++static VkResult pvr_haiku_sync_wait_one(struct vk_sync *sync,
++                                        uint64_t abs_timeout_ns)
++{
++   struct pvr_haiku_sync *haiku_sync = to_haiku_sync(sync);
++   VkResult result = VK_SUCCESS;
++
++   pthread_mutex_lock(&haiku_sync->lock);
++   while (!haiku_sync->signaled) {
++      if (abs_timeout_ns == OS_TIMEOUT_INFINITE) {
++         pthread_cond_wait(&haiku_sync->cond, &haiku_sync->lock);
++         continue;
++      }
++      struct timespec deadline = {
++         .tv_sec = abs_timeout_ns / 1000000000ull,
++         .tv_nsec = abs_timeout_ns % 1000000000ull,
++      };
++      if (pthread_cond_timedwait(&haiku_sync->cond, &haiku_sync->lock,
++                                 &deadline) == ETIMEDOUT &&
++          !haiku_sync->signaled) {
++         result = VK_TIMEOUT;
++         break;
++      }
++   }
++   pthread_mutex_unlock(&haiku_sync->lock);
++   return result;
++}
++
++VkResult pvr_haiku_sync_wait(struct vk_sync *sync, uint64_t abs_timeout_ns)
++{
++   return pvr_haiku_sync_wait_one(sync, abs_timeout_ns);
++}
++
++static VkResult pvr_haiku_sync_wait_many(struct vk_device *device,
++                                         uint32_t wait_count,
++                                         const struct vk_sync_wait *waits,
++                                         enum vk_sync_wait_flags wait_flags,
++                                         uint64_t abs_timeout_ns)
++{
++   if (wait_flags & VK_SYNC_WAIT_ANY) {
++      /* polled: the syncs are signaled by the submitting thread */
++      while (true) {
++         for (uint32_t i = 0; i < wait_count; i++) {
++            if (pvr_haiku_sync_is_signaled(waits[i].sync))
++               return VK_SUCCESS;
++         }
++         if (abs_timeout_ns != OS_TIMEOUT_INFINITE &&
++             os_time_get_nano() >= abs_timeout_ns) {
++            return VK_TIMEOUT;
++         }
++         os_time_sleep(100);
++      }
++   }
++
++   for (uint32_t i = 0; i < wait_count; i++) {
++      VkResult result = pvr_haiku_sync_wait_one(waits[i].sync,
++                                                abs_timeout_ns);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++   return VK_SUCCESS;
++}
++
++const struct vk_sync_type pvr_haiku_sync_type = {
++   .size = sizeof(struct pvr_haiku_sync),
++   .features = VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_GPU_WAIT |
++               VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_RESET |
++               VK_SYNC_FEATURE_CPU_SIGNAL | VK_SYNC_FEATURE_WAIT_ANY |
++               VK_SYNC_FEATURE_WAIT_PENDING,
++   .init = pvr_haiku_sync_init,
++   .finish = pvr_haiku_sync_finish,
++   .signal = pvr_haiku_sync_signal,
++   .reset = pvr_haiku_sync_reset,
++   .wait_many = pvr_haiku_sync_wait_many,
++};
+diff --git a/src/imagination/vulkan/winsys/pvr_winsys.c b/src/imagination/vulkan/winsys/pvr_winsys.c
+index 64c5c76..d9badbd 100644
+--- a/src/imagination/vulkan/winsys/pvr_winsys.c
++++ b/src/imagination/vulkan/winsys/pvr_winsys.c
+@@ -23,13 +23,20 @@
+ 
+ #include <fcntl.h>
+ #include <stdbool.h>
++#include <unistd.h>
+ #include <vulkan/vulkan.h>
+-#include <xf86drm.h>
+ 
+-#include "powervr/pvr_drm_public.h"
+ #include "pvr_winsys.h"
++#include "util/detect_os.h"
+ #include "vk_log.h"
+ 
++#if DETECT_OS_HAIKU
++#include "haiku/pvr_haiku_public.h"
++#else
++#include <xf86drm.h>
++#include "powervr/pvr_drm_public.h"
++#endif
++
+ #if defined(PVR_SUPPORT_SERVICES_DRIVER)
+ #   include "pvrsrvkm/pvr_srv_public.h"
+ #endif
+@@ -48,6 +55,28 @@ void pvr_winsys_destroy(struct pvr_winsys *ws)
+       close(render_fd);
+ }
+ 
++#if DETECT_OS_HAIKU
++VkResult pvr_winsys_create(const char *render_path,
++                           const char *display_path,
++                           bool keep_display_master,
++                           const VkAllocationCallbacks *alloc,
++                           struct pvr_winsys **const ws_out)
++{
++   VkResult result;
++   int render_fd = open(render_path, O_RDWR | O_CLOEXEC);
++   if (render_fd < 0) {
++      return vk_errorf(NULL,
++                       VK_ERROR_INITIALIZATION_FAILED,
++                       "Failed to open render device %s",
++                       render_path);
++   }
++
++   result = pvr_haiku_winsys_create(render_fd, alloc, ws_out);
++   if (result != VK_SUCCESS)
++      close(render_fd);
++   return result;
++}
++#else
+ VkResult pvr_winsys_create(const char *render_path,
+                            const char *display_path,
+                            bool keep_display_master,
+@@ -125,3 +154,4 @@ err_close_render_fd:
+ err_out:
+    return result;
+ }
++#endif /* DETECT_OS_HAIKU */
+diff --git a/src/imagination/vulkan/winsys/pvr_winsys.h b/src/imagination/vulkan/winsys/pvr_winsys.h
+index 90b2292..ea91641 100644
+--- a/src/imagination/vulkan/winsys/pvr_winsys.h
++++ b/src/imagination/vulkan/winsys/pvr_winsys.h
+@@ -115,6 +115,14 @@ enum pvr_winsys_bo_type {
+  */
+ #define PVR_WINSYS_BO_FLAG_PM_FW_PROTECT BITFIELD_BIT(2U)
+ 
++/**
++ * \brief Flag passed to #pvr_winsys_ops.buffer_create to indicate that the
++ * application may read the buffer back with the CPU (VkDeviceMemory), so it
++ * stays in the CPU caches on platforms that tell these apart (Haiku on the
++ * non coherent JH7110); the driver's own buffers are written by the CPU.
++ */
++#define PVR_WINSYS_BO_FLAG_CPU_READ BITFIELD_BIT(3U)
++
+ struct pvr_winsys_bo {
+    struct pvr_winsys *ws;
+    void *map;
+diff --git a/src/imagination/vulkan/winsys/pvr_winsys_helper.c b/src/imagination/vulkan/winsys/pvr_winsys_helper.c
+index 5dcd402..f32b3a2 100644
+--- a/src/imagination/vulkan/winsys/pvr_winsys_helper.c
++++ b/src/imagination/vulkan/winsys/pvr_winsys_helper.c
+@@ -25,7 +25,10 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <vulkan/vulkan.h>
++#include "util/detect_os.h"
++#if !DETECT_OS_HAIKU
+ #include <xf86drm.h>
++#endif
+ 
+ #include "pco/pco_data.h"
+ #include "pco_uscgen_programs.h"
+@@ -38,6 +41,22 @@
+ #include "util/u_atomic.h"
+ #include "vk_log.h"
+ 
++#if DETECT_OS_HAIKU
++/* no dumb buffers: display buffers are ordinary ones on Haiku */
++VkResult pvr_winsys_helper_display_buffer_create(struct pvr_winsys *const ws,
++                                                 uint64_t size,
++                                                 uint32_t *const handle_out)
++{
++   return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
++}
++
++VkResult pvr_winsys_helper_display_buffer_destroy(struct pvr_winsys *ws,
++                                                  uint32_t handle)
++{
++   return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
++}
++
++#else
+ VkResult pvr_winsys_helper_display_buffer_create(struct pvr_winsys *const ws,
+                                                  uint64_t size,
+                                                  uint32_t *const handle_out)
+@@ -74,6 +93,8 @@ VkResult pvr_winsys_helper_display_buffer_destroy(struct pvr_winsys *ws,
+                     VK_ERROR_UNKNOWN);
+ }
+ 
++#endif
++
+ bool pvr_winsys_helper_winsys_heap_finish(struct pvr_winsys_heap *const heap)
+ {
+    if (p_atomic_read(&heap->ref_count) != 0)
+diff --git a/src/imagination/vulkan/winsys/pvr_winsys_helper.h b/src/imagination/vulkan/winsys/pvr_winsys_helper.h
+index d975be1..e7b39c9 100644
+--- a/src/imagination/vulkan/winsys/pvr_winsys_helper.h
++++ b/src/imagination/vulkan/winsys/pvr_winsys_helper.h
+@@ -31,7 +31,10 @@
+ #include <string.h>
+ #include <sys/mman.h>
+ #include <sys/types.h>
++#include "util/detect_os.h"
++#if !DETECT_OS_HAIKU
+ #include <xf86drm.h>
++#endif
+ 
+ #include "pvr_types.h"
+ #include "vk_log.h"
+@@ -144,6 +147,7 @@ pvr_munmap(void *const addr, const size_t len, bool reserve)
+    return VK_SUCCESS;
+ }
+ 
++#if !DETECT_OS_HAIKU
+ #define pvr_ioctlf(fd, request, arg, error, fmt, args...) \
+    ({                                                     \
+       VkResult _result = VK_SUCCESS;                      \
+@@ -165,5 +169,6 @@ pvr_munmap(void *const addr, const size_t len, bool reserve)
+ 
+ #define pvr_ioctl(fd, request, arg, error) \
+    pvr_ioctlf(fd, request, arg, error, "ioctl " #request " failed")
++#endif
+ 
+ #endif /* PVR_WINSYS_HELPER_H */
+-- 
+2.39.5
+
+
+From 44b81b603a38ce24786adaba6173c61f6c5a4589 Mon Sep 17 00:00:00 2001
+From: Augustin Cavalier <waddlesplash@gmail.com>
+Date: Fri, 2 Jan 2026 09:42:13 -0600
+Subject: [PATCH 2/3] renderdoc: Add Haiku platform support
+
+---
+ include/renderdoc_app.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/include/renderdoc_app.h b/include/renderdoc_app.h
+index b2d10c5..debd0c7 100644
+--- a/include/renderdoc_app.h
++++ b/include/renderdoc_app.h
+@@ -35,7 +35,7 @@
+ 
+ #if defined(WIN32) || defined(__WIN32__) || defined(_WIN32) || defined(_MSC_VER)
+ #define RENDERDOC_CC __cdecl
+-#elif defined(__linux__)
++#elif defined(__linux__) || defined(__HAIKU__)
+ #define RENDERDOC_CC
+ #elif defined(__APPLE__)
+ #define RENDERDOC_CC
+-- 
+2.39.5
+
+
+From 3be337ec3718f7af8d6e729825eed2ddee490f15 Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Sat, 28 Nov 2026 21:41:28 +0100
+Subject: [PATCH 3/3] pvr: build the Haiku winsys with Mesa 26.2
+
+The static context state streams carry their length in a plain u64 now,
+as the DRM winsys writes them, ERNs are enhancements, the driver
+build-sha is a BLAKE3 hash and the per-kernel local memory limit is
+spelt out, since the csbgen headers need an arch build. pvr_device.h and
+pvr_image.c leave the DRM bits out where there is no DRM.
+
+Signed-off-by: atomozero <bernardi.andrea@gmail.com>
+---
+ src/imagination/vulkan/pvr_device.h             |  3 +++
+ src/imagination/vulkan/pvr_image.c              |  3 +++
+ src/imagination/vulkan/pvr_instance.c           | 11 ++++-------
+ src/imagination/vulkan/winsys/haiku/pvr_haiku.c | 14 ++++++++------
+ .../vulkan/winsys/haiku/pvr_haiku_job.c         | 17 ++++++-----------
+ 5 files changed, 24 insertions(+), 24 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_device.h b/src/imagination/vulkan/pvr_device.h
+index 75177a1..24fd0bf 100644
+--- a/src/imagination/vulkan/pvr_device.h
++++ b/src/imagination/vulkan/pvr_device.h
+@@ -14,7 +14,10 @@
+ #ifndef PVR_DEVICE_H
+ #define PVR_DEVICE_H
+ 
++#include "util/detect_os.h"
++#if !DETECT_OS_HAIKU
+ #include <xf86drm.h>
++#endif
+ 
+ #include "vk_device.h"
+ #include "vk_device_memory.h"
+diff --git a/src/imagination/vulkan/pvr_image.c b/src/imagination/vulkan/pvr_image.c
+index 654ba77..13f0581 100644
+--- a/src/imagination/vulkan/pvr_image.c
++++ b/src/imagination/vulkan/pvr_image.c
+@@ -307,6 +307,8 @@ void pvr_image_init(struct pvr_device *device,
+    image->plane_count = vk_format_get_plane_count(image->vk.format);
+    image->alignment = device->pdevice->ws->page_size;
+ 
++#if DETECT_OS_LINUX || DETECT_OS_BSD
++   /* vk_image only has the modifier where DRM is */
+    if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+       VkResult res = pvr_pick_modifier(pCreateInfo,
+                                        pbe_stride_align,
+@@ -316,6 +318,7 @@ void pvr_image_init(struct pvr_device *device,
+ 
+       assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR);
+    }
++#endif
+ 
+    pvr_image_init_memlayout(image);
+    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
+diff --git a/src/imagination/vulkan/pvr_instance.c b/src/imagination/vulkan/pvr_instance.c
+index 220d6a0..d89ae82 100644
+--- a/src/imagination/vulkan/pvr_instance.c
++++ b/src/imagination/vulkan/pvr_instance.c
+@@ -18,7 +18,7 @@
+ #include "util/detect_os.h"
+ #if DETECT_OS_HAIKU
+ #include "util/disk_cache.h"
+-#include "util/mesa-sha1.h"
++#include "util/mesa-blake3.h"
+ #include "winsys/haiku/pvr_haiku_public.h"
+ #else
+ #include <xf86drm.h>
+@@ -347,17 +347,14 @@ pvr_get_driver_build_sha(struct pvr_instance *instance)
+ #if DETECT_OS_HAIKU
+    /* No build-id lookup: identify the driver by its binary, as
+     * disk_cache_get_function_identifier() does. */
+-   struct mesa_sha1 ctx;
+-   uint8_t sha1[SHA1_DIGEST_LENGTH];
++   blake3_hasher ctx;
+ 
+-   _mesa_sha1_init(&ctx);
++   _mesa_blake3_init(&ctx);
+    if (!disk_cache_get_function_identifier(pvr_get_driver_build_sha, &ctx)) {
+       mesa_loge("Failed to identify the driver binary.");
+       return false;
+    }
+-   _mesa_sha1_final(&ctx, sha1);
+-   memset(instance->driver_build_sha, 0, sizeof(instance->driver_build_sha));
+-   memcpy(instance->driver_build_sha, sha1, sizeof(sha1));
++   _mesa_blake3_final(&ctx, instance->driver_build_sha);
+    return true;
+ #else
+    const struct build_id_note *note;
+diff --git a/src/imagination/vulkan/winsys/haiku/pvr_haiku.c b/src/imagination/vulkan/winsys/haiku/pvr_haiku.c
+index 5cec873..516cd04 100644
+--- a/src/imagination/vulkan/winsys/haiku/pvr_haiku.c
++++ b/src/imagination/vulkan/winsys/haiku/pvr_haiku.c
+@@ -16,7 +16,6 @@
+ #include <sys/ioctl.h>
+ #include <unistd.h>
+ 
+-#include "pvr_csb.h"
+ #include "pvr_device_info.h"
+ #include "pvr_haiku.h"
+ #include "pvr_haiku_public.h"
+@@ -66,6 +65,11 @@ VkResult pvr_haiku_ioctl(int fd, uint32_t op, void *data, size_t size,
+    return VK_SUCCESS;
+ }
+ 
++/* ROGUE_MAX_PER_KERNEL_LOCAL_MEM_SIZE_REGS: the CDMCTRL_KERNEL0 USC
++ * common size, 64 byte units up to 256 of them, in dword registers (the
++ * csbgen header cannot be included outside an arch build) */
++#define PVR_HAIKU_MAX_KERNEL_LOCAL_MEM_REGS ((64U * 256U) >> 2)
++
+ /* drm/imagination pvr_drv.c */
+ static uint32_t
+ rogue_common_store_partition_space_size(const struct pvr_device_info *info)
+@@ -120,10 +124,10 @@ static uint32_t rogue_max_coeffs(const struct pvr_device_info *info)
+    if (PVR_HAS_QUIRK(info, 48492) && !PVR_HAS_FEATURE(info, compute_overlap))
+       pending_allocation_coeff_regs = 2U * 1024U;
+ 
+-   if (PVR_HAS_ERN(info, 38748))
++   if (PVR_HAS_ENHANCEMENT(info, 38748))
+       pending_allocation_shared_regs = 0;
+ 
+-   if (PVR_HAS_ERN(info, 38020))
++   if (PVR_HAS_ENHANCEMENT(info, 38020))
+       max_coeff_additional_portion += ROGUE_MAX_COMPUTE_SHARED_REGISTERS;
+ 
+    return rogue_common_store_alloc_region_size(info) +
+@@ -144,9 +148,7 @@ rogue_cdm_max_local_mem_size_regs(const struct pvr_device_info *info)
+    }
+ 
+    return MIN2(available_coeffs_in_dwords,
+-               (ROGUE_CDMCTRL_KERNEL0_USC_COMMON_SIZE_UNIT_SIZE *
+-                ROGUE_CDMCTRL_KERNEL0_USC_COMMON_SIZE_MAX_SIZE) >>
+-                  2);
++               PVR_HAIKU_MAX_KERNEL_LOCAL_MEM_REGS);
+ }
+ 
+ static uint32_t free_list_min_pages(const struct pvr_device_info *info)
+diff --git a/src/imagination/vulkan/winsys/haiku/pvr_haiku_job.c b/src/imagination/vulkan/winsys/haiku/pvr_haiku_job.c
+index 1763fd5..c823c90 100644
+--- a/src/imagination/vulkan/winsys/haiku/pvr_haiku_job.c
++++ b/src/imagination/vulkan/winsys/haiku/pvr_haiku_job.c
+@@ -13,7 +13,6 @@
+ 
+ #include <string.h>
+ 
+-#include "pvr_csb.h"
+ #include "pvr_device_info.h"
+ #include "pvr_haiku.h"
+ #include "util/log.h"
+@@ -306,8 +305,8 @@ static void pvr_haiku_render_ctx_static_state_init(
+       &create_info->static_state.rogue;
+    uint64_t *stream_ptr = (uint64_t *)stream_ptr_start;
+ 
+-   /* Leave space for stream header. */
+-   stream_ptr += pvr_cmd_length(KMD_STREAM_HDR) / 2;
++   /* Leave space for the stream header: one u64, the length. */
++   stream_ptr++;
+ 
+    *stream_ptr++ = ws_static_state->vdm_ctx_state_base_addr;
+    /* geom_reg_vdm_context_state_resume_addr is unused and zeroed. */
+@@ -332,9 +331,7 @@ static void pvr_haiku_render_ctx_static_state_init(
+ 
+    *stream_len_ptr = ((uint8_t *)stream_ptr - stream_ptr_start);
+ 
+-   pvr_csb_pack ((uint64_t *)stream_ptr_start, KMD_STREAM_HDR, value) {
+-      value.length = *stream_len_ptr;
+-   }
++   *((uint64_t *)stream_ptr_start) = *stream_len_ptr;
+ }
+ 
+ VkResult pvr_haiku_winsys_render_ctx_create(
+@@ -557,8 +554,8 @@ static void pvr_haiku_compute_ctx_static_state_init(
+       &create_info->static_state.rogue;
+    uint64_t *stream_ptr = (uint64_t *)stream_ptr_start;
+ 
+-   /* Leave space for stream header. */
+-   stream_ptr += pvr_cmd_length(KMD_STREAM_HDR) / 2;
++   /* Leave space for the stream header: one u64, the length. */
++   stream_ptr++;
+ 
+    *stream_ptr++ = ws_static_state->cdm_ctx_store_pds0;
+    *stream_ptr++ = ws_static_state->cdm_ctx_store_pds1;
+@@ -570,9 +567,7 @@ static void pvr_haiku_compute_ctx_static_state_init(
+ 
+    *stream_len_ptr = ((uint8_t *)stream_ptr - stream_ptr_start);
+ 
+-   pvr_csb_pack ((uint64_t *)stream_ptr_start, KMD_STREAM_HDR, value) {
+-      value.length = *stream_len_ptr;
+-   }
++   *((uint64_t *)stream_ptr_start) = *stream_len_ptr;
+ }
+ 
+ VkResult pvr_haiku_winsys_compute_ctx_create(
+-- 
+2.39.5
+
