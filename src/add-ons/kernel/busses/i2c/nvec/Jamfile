@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src add-ons kernel busses i2c nvec ;
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders device drivers gpio input ;
+
+KernelAddon nvec :
+	nvec.cpp
+	;
