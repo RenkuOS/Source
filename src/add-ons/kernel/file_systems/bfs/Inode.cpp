@@ -984,6 +984,9 @@ Inode::FindSmallData(const bfs_inode* node, const char* name) const
 
 /*!	Returns a pointer to the node's name if present in the small data
 	section, NULL otherwise.
+	A name that is not terminated is treated as missing: such an inode must
+	still be accessible, so that checkfs can restore its name from the parent
+	directory.
 	You need to hold the fSmallDataLock when you call this method
 */
 const char*
@@ -994,8 +997,11 @@ Inode::Name(const bfs_inode* node) const
 	small_data* smallData = NULL;
 	while (_GetNextSmallData((bfs_inode*)node, &smallData) == B_OK) {
 		if (*smallData->Name() == FILE_NAME_NAME
-			&& smallData->NameSize() == FILE_NAME_NAME_LENGTH)
+			&& smallData->NameSize() == FILE_NAME_NAME_LENGTH) {
+			if (smallData->Data()[smallData->DataSize()] != '\0')
+				return NULL;
 			return (const char*)smallData->Data();
+		}
 	}
 	return NULL;
 }
