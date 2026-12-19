@@ -74,6 +74,7 @@ LidMonitor::LidMonitor()
 	:
 	fClosed(false),
 	fLowPower(true),
+	fDisableWifi(false),
 	fSchedulerMode(-1)
 {
 	DIR* dir = opendir(kPowerDevices);
@@ -92,8 +93,21 @@ LidMonitor::LidMonitor()
 		closedir(dir);
 	}
 
+	_LoadSettings();
+}
+
+
+void
+LidMonitor::_LoadSettings()
+{
 	// "lid_closed_low_power false" in ~/config/settings/power_daemon keeps
-	// everything running while the lid is closed
+	// everything running while the lid is closed.
+	// "lid_closed_disable_wifi true" takes down wireless interfaces while the
+	// lid is closed; the default (false) keeps Wi-Fi associated for instant
+	// wake when the lid reopens.
+	fLowPower = true;
+	fDisableWifi = false;
+
 	BPath path;
 	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK
 		&& path.Append("power_daemon") == B_OK) {
@@ -101,6 +115,8 @@ LidMonitor::LidMonitor()
 		if (settings != NULL) {
 			fLowPower = get_driver_boolean_parameter(settings,
 				"lid_closed_low_power", true, true);
+			fDisableWifi = get_driver_boolean_parameter(settings,
+				"lid_closed_disable_wifi", false, true);
 			unload_driver_settings(settings);
 		}
 	}
@@ -131,6 +147,8 @@ LidMonitor::HandleEvent(int fd)
 	fClosed = closed;
 
 	syslog(LOG_INFO, "power_daemon: lid %s\n", closed ? "closed" : "open");
+	if (closed)
+		_LoadSettings();
 	if (!fLowPower)
 		return;
 
@@ -143,7 +161,8 @@ LidMonitor::HandleEvent(int fd)
 
 /*!	While the lid is closed, nobody looks at the screen or types: the screen
 	is switched off (DPMS, which also cuts the panel where the driver can),
-	the scheduler saves power, and the wireless networks are left.
+	the scheduler saves power, and wireless interfaces are optionally taken
+	down when lid_closed_disable_wifi is enabled.
 */
 void
 LidMonitor::_LidClosed()
@@ -154,20 +173,24 @@ LidMonitor::_LidClosed()
 	set_scheduler_mode(SCHEDULER_MODE_POWER_SAVING);
 
 	fInterfacesDown.MakeEmpty();
-	BNetworkRoster& roster = BNetworkRoster::Default();
-	BNetworkInterface interface;
-	uint32 cookie = 0;
-	while (roster.GetNextInterface(&cookie, interface) == B_OK) {
-		int32 flags = interface.Flags();
-		if ((flags & IFF_UP) == 0 || (flags & IFF_LOOPBACK) != 0)
-			continue;
-		BNetworkDevice device(interface.Name());
-		if (!device.IsWireless())
-			continue;
-		leave_wireless_network(device);
-		if (interface.SetFlags(flags
-				& ~(IFF_UP | IFF_AUTO_CONFIGURED | IFF_CONFIGURING)) == B_OK)
-			fInterfacesDown.Add(interface.Name());
+	if (fDisableWifi) {
+		BNetworkRoster& roster = BNetworkRoster::Default();
+		BNetworkInterface interface;
+		uint32 cookie = 0;
+		while (roster.GetNextInterface(&cookie, interface) == B_OK) {
+			int32 flags = interface.Flags();
+			if ((flags & IFF_UP) == 0 || (flags & IFF_LOOPBACK) != 0)
+				continue;
+			BNetworkDevice device(interface.Name());
+			if (!device.IsWireless())
+				continue;
+			leave_wireless_network(device);
+			if (interface.SetFlags(flags
+					& ~(IFF_UP | IFF_AUTO_CONFIGURED | IFF_CONFIGURING))
+					== B_OK) {
+				fInterfacesDown.Add(interface.Name());
+			}
+		}
 	}
 
 	syslog(LOG_INFO, "power_daemon: lid closed: screen off, power saving, "
