@@ -15,6 +15,7 @@ SimpleTest SyslogTest : SyslogTest.cpp ;
 SimpleTest brk_test : brk_test.c ;
 SimpleTest brk_foreign_area_test : brk_foreign_area_test.c ;
 SimpleTest calloc_test : calloc_test.c ;
+SimpleTest calloc_reuse_test : calloc_reuse_test.c ;
 SimpleTest <test>chmod : chmod.cpp ;
 SimpleTest clearenv : clearenv.cpp ;
 SimpleTest dirent_test : dirent_test.cpp ;
@@ -27,6 +28,7 @@ SimpleTest locale_test : locale_test.cpp ;
 SimpleTest locale_startup_race_test : locale_startup_race_test.c ;
 SimpleTest locale_thread_exit_test : locale_thread_exit_test.cpp
 	: [ TargetLibstdc++ ] ;
+SimpleTest malloc_pages_stress_test : malloc_pages_stress_test.c ;
 SimpleTest malloc_usable_size_test : malloc_usable_size_test.c ;
 SimpleTest memalign_test : memalign_test.cpp : [ TargetLibsupc++ ] ;
 SimpleTest mprotect_test : mprotect_test.cpp ;
