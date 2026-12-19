@@ -4,6 +4,8 @@
  */
 #include <arch/real_time_clock.h>
 
+#include <arch_cpu.h>
+#include <arm64_system_time.h>
 #include <real_time_clock.h>
 #include <real_time_data.h>
 #include <smp.h>
@@ -24,6 +26,16 @@ arch_rtc_init(kernel_args *args, struct real_time_data *data)
 		// behind (the time spent in ExitBootServices() and early kernel init).
 	if (sBootSeconds == 0)
 		dprintf("arch_rtc_init: no time from the firmware, starting at 1970\n");
+
+	// For libroot's system_time(), see __arch_init_time()
+	const arm64_system_time_conversion& conversion
+		= __arm64_system_time_conversion;
+	data->arch_data.system_time_conversion = conversion;
+	dprintf("arch_rtc_init: CNTFRQ %" B_PRIu64 " Hz, us = ticks * %" B_PRIu64
+		" + (ticks * %#" B_PRIx64 ") >> %" B_PRIu32 "%s\n",
+		READ_SPECIALREG(CNTFRQ_EL0), conversion.integer, conversion.fraction,
+		64 + conversion.shift,
+		conversion.counter_erratum != 0 ? ", A64 erratum UNKNOWN1" : "");
 	return B_OK;
 }
 

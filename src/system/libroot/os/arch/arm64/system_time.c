@@ -5,18 +5,24 @@
 #include <OS.h>
 
 #include <arch_cpu.h>
+#include <arm64_system_time.h>
 #include <libroot_private.h>
+
+
+struct arm64_system_time_conversion __arm64_system_time_conversion;
 
 
 bigtime_t
 system_time(void)
 {
+	// Loaded before the barrier, so the loads overlap it.
+	const struct arm64_system_time_conversion conversion
+		= __arm64_system_time_conversion;
 	uint64 ticks;
-	uint64 freq;
+
 	// Prevent reordering which could cause time to jump back.
 	arm64_isb();
-	ticks = arm64_read_counter();
-	asm volatile("mrs %0, CNTFRQ_EL0": "=r" (freq));
+	ticks = arm64_read_counter(conversion.counter_erratum != 0);
 
-	return (ticks / freq) * 1000000 + (ticks % freq) * 1000000 / freq;
+	return arm64_ticks_to_system_time(ticks, &conversion);
 }
