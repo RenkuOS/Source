@@ -132,6 +132,9 @@ struct bluetooth_device : DoublyLinkedListLinkImpl<bluetooth_device> {
 	uint16						mtu;
 	int32						aclRoom;
 		// ACL packets the driver still takes, -1: no limit
+	int32						references;
+		// the HCI module's: the receive thread working on the device right
+		// now; UnregisterDriver() waits for it
 };
 #else
 struct bluetooth_device;
