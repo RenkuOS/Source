@@ -42,6 +42,9 @@ extern "C" void _sPrintf(const char* format, ...);
 #define ERROR(x...) _sPrintf("radeon_hd: " x)
 
 
+static bool is_mode_supported_on_display(uint32 crtid, display_mode* mode);
+
+
 status_t
 create_mode_list(void)
 {
@@ -96,9 +99,7 @@ radeon_get_preferred_mode(display_mode* preferredMode)
 	uint8_t crtc = 0;
 
 	if (gDisplay[crtc]->preferredMode.virtual_width > 0
-		&& gDisplay[crtc]->preferredMode.virtual_height > 0
-		&& is_mode_supported(&gDisplay[crtc]->preferredMode)) {
-		// only offer it when every attached (mirrored) display can show it
+		&& gDisplay[crtc]->preferredMode.virtual_height > 0) {
 		TRACE("%s: preferred mode was found for display %" B_PRIu8 "\n",
 			__func__, crtc);
 		memcpy(preferredMode, &gDisplay[crtc]->preferredMode,
@@ -167,10 +168,16 @@ radeon_dpms_set(uint8 id, int mode)
 void
 radeon_dpms_set_hook(int mode)
 {
-	// Power every attached display, as they all mirror the same frame buffer
+	// Power every display that mirrors the frame buffer; one that was left
+	// out of the mirror has no current mode and stays off.
 	for (uint8 crtcID = 0; crtcID < MAX_DISPLAY; crtcID++) {
-		if (gDisplay[crtcID]->attached)
-			radeon_dpms_set(crtcID, mode);
+		if (!gDisplay[crtcID]->attached)
+			continue;
+		if (crtcID != 0
+			&& gDisplay[crtcID]->currentMode.timing.pixel_clock == 0) {
+			continue;
+		}
+		radeon_dpms_set(crtcID, mode);
 	}
 }
 
@@ -257,12 +264,26 @@ radeon_set_display_mode(display_mode* mode)
 	if (!is_mode_supported(mode))
 		return B_BAD_VALUE;
 
-	// Mirror mode: every attached display scans the same frame buffer out
-	// with the same mode. Each CRTC is programmed independently, so a
-	// failure on one leaves the others running.
+	// Mirror mode: every attached display that can show the mode scans the
+	// same frame buffer out with it. Display 0 decides which modes there are;
+	// another display that can't show this one (a laptop panel only takes
+	// its native timing) is left out and switched off. Each CRTC is
+	// programmed independently, so a failure on one leaves the others
+	// running.
 	for (uint8 crtcID = 0; crtcID < MAX_DISPLAY; crtcID++) {
-		if (gDisplay[crtcID]->attached)
-			radeon_set_display_mode_on(crtcID, mode);
+		if (!gDisplay[crtcID]->attached)
+			continue;
+		if (crtcID != 0 && !is_mode_supported_on_display(crtcID, mode)) {
+			TRACE("%s: display %" B_PRIu8 " can't show this mode, switching "
+				"it off\n", __func__, crtcID);
+			if (gDisplay[crtcID]->powered) {
+				encoder_dpms_set(crtcID, B_DPMS_OFF);
+				display_crtc_dpms(crtcID, B_DPMS_OFF);
+			}
+			memset(&gDisplay[crtcID]->currentMode, 0, sizeof(display_mode));
+			continue;
+		}
+		radeon_set_display_mode_on(crtcID, mode);
 	}
 
 	#ifdef TRACE_MODE
@@ -482,16 +503,9 @@ is_mode_supported(display_mode* mode)
 	if (is_mode_sane(mode) != B_OK)
 		return false;
 
-	// All attached displays mirror the same mode, so only offer and accept
-	// what every one of them can show.
-	for (uint32 crtid = 0; crtid < MAX_DISPLAY; crtid++) {
-		if (gDisplay[crtid]->attached == false)
-			continue;
-		if (!is_mode_supported_on_display(crtid, mode))
-			return false;
-	}
-
-	return true;
+	// Display 0 decides which modes there are; the other displays mirror
+	// a mode only if they can show it (see radeon_set_display_mode()).
+	return is_mode_supported_on_display(0, mode);
 }
 
 
