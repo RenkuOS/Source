@@ -1,0 +1,70 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Copyright 2026, Haiku b43ac port.
+ * Internal shared context between linux_compat.c and mac80211_compat.c.
+ */
+#ifndef B43AC_INTERNAL_H_
+#define B43AC_INTERNAL_H_
+
+#include "b43ac_bridge.h"
+#include <linux/pci.h>
+#include <linux/interrupt.h>
+#include <net/mac80211.h>
+
+struct b43ac_hw_key_slot {
+	bool valid;
+	bool pairwise;
+	union {
+		struct ieee80211_key_conf conf;
+		u8 raw[sizeof(struct ieee80211_key_conf) + 32];
+	} u;
+};
+
+struct b43ac_pci_ctx {
+	struct b43ac_pci_info info;
+	struct pci_dev pdev;
+
+	/* Registered threaded IRQ handler from b43-next */
+	irq_handler_t irq_handler;
+	irq_handler_t irq_thread_fn;
+	void *irq_dev_id;
+
+	/* Registered mac80211 hw & STA vif/sta state */
+	struct ieee80211_hw *hw;
+	bool hw_registered;
+	bool started;
+
+	struct ieee80211_vif *vif;
+	struct ieee80211_sta *ap_sta;
+	bool ap_sta_added;
+	bool need_bss_restore;
+	bool offchannel;
+	bool chan_switching;
+	unsigned int rx_filter;
+
+	/* Hardware CCMP key slots (guarded by key_lock; copied per-skb on TX) */
+	spinlock_t key_lock;
+	struct b43ac_hw_key_slot ptk_slot;
+	struct b43ac_hw_key_slot gtk_slots[4];
+
+	/* Active TX A-MPDU TIDs bitmask */
+	uint16_t ampdu_tx_mask;
+
+	/* Atomic count of TX frames currently queued/in-flight in b43-next */
+	int32_t tx_inflight;
+	/* Atomic count of threads currently submitting a frame in b43ac_core_tx */
+	int32_t tx_submitting;
+};
+
+struct b43ac_pci_ctx *b43ac_find_pci_ctx_by_dev(struct device *dev);
+struct b43ac_pci_ctx *b43ac_get_active_pci_ctx(void);
+void b43ac_set_active_pci_ctx(struct b43ac_pci_ctx *ctx);
+
+int  b43ac_wq_init(void);
+void b43ac_wq_exit(void);
+void b43ac_dma_pool_init(void);
+void b43ac_dma_pool_exit(void);
+
+extern struct pci_driver *g_b43ac_pci_driver;
+
+#endif /* B43AC_INTERNAL_H_ */

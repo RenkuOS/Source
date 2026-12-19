@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons kernel drivers network wlan broadcom43xxac ;
+
+UseHeaders [ FDirName $(HAIKU_TOP) src libs compat freebsd_network compat ]
+	: true ;
+UseHeaders [ FDirName $(HAIKU_TOP) src libs compat freebsd_wlan ] : true ;
+UsePrivateHeaders net system ;
+UsePrivateKernelHeaders ;
+
+SubDirCcFlags [ FDefines _KERNEL=1 FBSD_DRIVER=1 ]
+	-Wno-format
+	-Wno-unused
+	-Wno-uninitialized
+	;
+
+UseHeaders [ FDirName $(SUBDIR) ] : true ;
+
+KernelAddon broadcom43xxac :
+	if_b43ac.c
+	haiku_os.c
+	glue.c
+	:
+	b43ac_core.a
+	freebsd_wlan.a
+	libfreebsd_network.a
+	;
+
+SubInclude HAIKU_TOP src add-ons kernel drivers network wlan broadcom43xxac core ;
