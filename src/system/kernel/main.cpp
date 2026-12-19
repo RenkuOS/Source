@@ -218,6 +218,7 @@ _start(kernel_args *bootKernelArgs, int currentCPU)
 		TRACE("init VM threads\n");
 		vm_init_post_thread(&sKernelArgs);
 		low_resource_manager_init_post_thread();
+		oom_killer_init();
 		TRACE("init DPC\n");
 		dpc_init();
 		TRACE("init VFS\n");

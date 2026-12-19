@@ -1024,7 +1024,10 @@ VMCache::InsertAreaLocked(VMArea* area)
 	T(InsertArea(this, area));
 	AssertLocked();
 
+	// vm_count_committed_memory() walks the list holding just this lock.
+	rw_lock_write_lock(&gAreaCacheLock);
 	areas.Insert(area, false);
+	rw_lock_write_unlock(&gAreaCacheLock);
 
 	AcquireStoreRef();
 }
@@ -1045,7 +1048,10 @@ VMCache::RemoveArea(VMArea* area)
 
 	AutoLocker<VMCache> locker(this);
 
+	// vm_count_committed_memory() walks the list holding just this lock.
+	rw_lock_write_lock(&gAreaCacheLock);
 	areas.Remove(area);
+	rw_lock_write_unlock(&gAreaCacheLock);
 }
 
 
