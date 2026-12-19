@@ -1,0 +1,44 @@
+/*
+ * Copyright 2026, Andrea Bernardi
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef TEGRA_DC_ACCELERANT_PROTOS_H
+#define TEGRA_DC_ACCELERANT_PROTOS_H
+
+
+#include <Accelerant.h>
+#include <video_overlay.h>
+
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// general
+status_t tegra_dc_init_accelerant(int fd);
+ssize_t tegra_dc_accelerant_clone_info_size(void);
+void tegra_dc_get_accelerant_clone_info(void* data);
+status_t tegra_dc_clone_accelerant(void* data);
+void tegra_dc_uninit_accelerant(void);
+status_t tegra_dc_get_accelerant_device_info(accelerant_device_info* info);
+sem_id tegra_dc_accelerant_retrace_semaphore(void);
+
+// modes
+uint32 tegra_dc_accelerant_mode_count(void);
+status_t tegra_dc_get_mode_list(display_mode* modes);
+status_t tegra_dc_propose_display_mode(display_mode* target,
+	const display_mode* low, const display_mode* high);
+status_t tegra_dc_set_display_mode(display_mode* mode);
+status_t tegra_dc_get_display_mode(display_mode* currentMode);
+status_t tegra_dc_get_preferred_display_mode(display_mode* preferredMode);
+status_t tegra_dc_get_edid_info(void* info, size_t size, uint32* _version);
+status_t tegra_dc_get_frame_buffer_config(frame_buffer_config* config);
+status_t tegra_dc_get_pixel_clock_limits(display_mode* mode, uint32* _low,
+	uint32* _high);
+
+#ifdef __cplusplus
+}
+#endif
+
+
+#endif	// TEGRA_DC_ACCELERANT_PROTOS_H
