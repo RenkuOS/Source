@@ -36,4 +36,29 @@ usb_prepare_dma_area(area_id area, void* address, size_t size)
 }
 
 
+/*!	Creates a physically contiguous kernel area for memory shared with a
+	controller. With \a highAddress 0, the memory lies below 4 GiB, as the USB
+	stack always required. Otherwise it lies entirely below \a highAddress
+	(exclusive), for controllers that can reach less (from the platform's
+	DMA window).
+*/
+static inline area_id
+usb_create_dma_area(const char* name, void** address, size_t size,
+	phys_addr_t highAddress)
+{
+	if (highAddress == 0) {
+		return create_area(name, address, B_ANY_KERNEL_ADDRESS, size,
+			B_32_BIT_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+	}
+
+	virtual_address_restrictions virtualRestrictions = {};
+	virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
+	physical_address_restrictions physicalRestrictions = {};
+	physicalRestrictions.high_address = highAddress;
+	return create_area_etc(B_SYSTEM_TEAM, name, size, B_CONTIGUOUS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0, 0, &virtualRestrictions,
+		&physicalRestrictions, address);
+}
+
+
 #endif // _USB_DMA_H
