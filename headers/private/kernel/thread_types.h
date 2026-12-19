@@ -49,6 +49,11 @@ enum team_state {
 	// team has executed exec*()
 #define	TEAM_FLAG_DUMP_CORE	0x02
 	// a core dump is in progress
+#define	TEAM_FLAG_OOM_PROTECTED	0x04
+	// runs a system server; the OOM killer leaves it alone
+
+#define	TEAM_DYING_RESERVE_SPENT	(1 << 30)
+	// in Team::dying_reserve_pages
 
 typedef enum job_control_state {
 	JOB_CONTROL_STATE_NONE,
@@ -317,6 +322,9 @@ struct Thread : TeamThreadIteratorEntry<thread_id>, KernelReferenceable {
 		// usually allocated at the safe side of the stack
 	int				kernel_errno;
 		// kernel "errno" differs from its userspace alter ego
+	int32			foreign_address_space_locks;
+		// locks this thread holds on other teams' address spaces; only
+		// modified by the thread itself
 
 	// user_time, kernel_time, and last_time are only written by the thread
 	// itself, so they can be read by the thread without lock. Holding the
@@ -461,6 +469,9 @@ struct Team : TeamThreadIteratorEntry<team_id>, KernelReferenceable,
 		// average CPU burst of the threads and teams this team started that
 		// have exited; the scheduler starts new ones from it
 		// (scheduler_on_thread_exit())
+	int32			dying_reserve_pages;
+		// pages its dying threads took from the user page reserve, with
+		// TEAM_DYING_RESERVE_SPENT set once they may take no more
 	struct io_context *io_context;
 	struct user_mutex_context *user_mutex_context;
 	struct realtime_sem_context	*realtime_sem_context;
