@@ -541,7 +541,8 @@ ndp_remove_local_entry(ipv6_datalink_protocol* protocol, const sockaddr* local,
 		net_interface_address* address = NULL;
 		while (sDatalinkModule->get_next_interface_address(protocol->interface,
 				&address)) {
-			if (address->local == NULL || address->local->sa_family != AF_INET6)
+			if (address->local == NULL || address->local->sa_family != AF_INET6
+				|| ((sockaddr_in6*)address->local)->sin6_addr == inetAddress)
 				continue;
 
 			memcpy(&protocol->local_address,
@@ -1143,6 +1144,27 @@ ipv6_datalink_change_address(net_datalink_protocol* _protocol,
 			if ((protocol->interface->flags & IFF_UP) != 0) {
 				// Update NDP entry for the local address
 
+				// Forget the old address first, so that the new one can take
+				// its place as the sender of neighbor solicitations
+
+				if (oldAddress != NULL && oldAddress->sa_family == AF_INET6) {
+					ndp_remove_local_entry(protocol, oldAddress, true);
+
+					// remove IPv6 multicast route (ff00::/8)
+					sockaddr_in6 socketAddress;
+					memset(&socketAddress, 0, sizeof(sockaddr_in6));
+					socketAddress.sin6_family = AF_INET6;
+					socketAddress.sin6_len = sizeof(sockaddr_in6);
+					socketAddress.sin6_addr.s6_addr[0] = 0xff;
+
+					net_route route;
+					memset(&route, 0, sizeof(net_route));
+					route.destination = (sockaddr*)&socketAddress;
+					route.mask = (sockaddr*)&socketAddress;
+					route.flags = 0;
+					sDatalinkModule->remove_route(address->domain, &route);
+				}
+
 				if (newAddress != NULL && newAddress->sa_family == AF_INET6) {
 					status_t status = ndp_set_local_entry(protocol, newAddress);
 					if (status != B_OK)
@@ -1161,24 +1183,6 @@ ipv6_datalink_change_address(net_datalink_protocol* _protocol,
 					route.mask = (sockaddr*)&socketAddress;
 					route.flags = 0;
 					sDatalinkModule->add_route(address->domain, &route);
-				}
-
-				if (oldAddress != NULL && oldAddress->sa_family == AF_INET6) {
-					ndp_remove_local_entry(protocol, oldAddress, true);
-
-					// remove IPv6 multicast route (ff00::/8)
-					sockaddr_in6 socketAddress;
-					memset(&socketAddress, 0, sizeof(sockaddr_in6));
-					socketAddress.sin6_family = AF_INET6;
-					socketAddress.sin6_len = sizeof(sockaddr_in6);
-					socketAddress.sin6_addr.s6_addr[0] = 0xff;
-
-					net_route route;
-					memset(&route, 0, sizeof(net_route));
-					route.destination = (sockaddr*)&socketAddress;
-					route.mask = (sockaddr*)&socketAddress;
-					route.flags = 0;
-					sDatalinkModule->remove_route(address->domain, &route);
 				}
 			}
 			break;
