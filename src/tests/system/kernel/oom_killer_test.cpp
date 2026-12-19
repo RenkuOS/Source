@@ -220,6 +220,33 @@ count_lost_teams()
 }
 
 
+/*!	Prints what the threads of \a team wait for, to tell why it doesn't die.
+	Not with ps: when memory and swap have run out, every page fault of a
+	new shell and ps waits behind those of the hog's threads, and starting
+	them took over ten minutes in a QEMU run.
+*/
+static void
+print_threads(team_id team)
+{
+	static const char* kStates[] = { "?", "running", "ready", "receiving",
+		"asleep", "suspended", "waiting" };
+	thread_info thread;
+	int32 cookie = 0;
+	while (get_next_thread_info(team, &cookie, &thread) == B_OK) {
+		const char* state = thread.state >= 1
+			&& thread.state < (int32)B_COUNT_OF(kStates)
+				? kStates[thread.state] : "?";
+		printf("  thread %d (%s): %s", (int)thread.thread, thread.name, state);
+		sem_info sem;
+		if (thread.state == B_THREAD_WAITING && thread.sem >= 0
+			&& get_sem_info(thread.sem, &sem) == B_OK) {
+			printf(" for semaphore %d (%s)", (int)thread.sem, sem.name);
+		}
+		printf("\n");
+	}
+}
+
+
 static void
 stop_churn()
 {
@@ -358,11 +385,7 @@ main(int argc, char** argv)
 		free(asked[--askedCount]);
 
 	if (result == 0) {
-		// What the hog's threads wait for, to tell why it doesn't die.
-		char command[64];
-		snprintf(command, sizeof(command), "ps -a %d", (int)child);
-		fflush(stdout);
-		system(command);
+		print_threads(child);
 		kill(child, SIGKILL);
 		waitpid(child, &status, 0);
 		printf("FAIL: the %s hog was still alive after %d s\n", mode,
