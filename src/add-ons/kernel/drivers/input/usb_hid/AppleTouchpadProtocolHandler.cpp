@@ -29,7 +29,7 @@ static const uint16 kVendorApple = 0x05ac;
 static const uint32 kTargetWidth = 4100;
 
 // Maximum fingers per hardware packet
-static const uint32 kMaxRawFingers = 16;
+static const uint32 kMaxRawFingers = APPLE_TP_MAX_RAW_FINGERS;
 
 // Palm rejection thresholds on Wellspring tool_major / touch_major (max 2048).
 // Keep the main pad threshold conservative so hard-pressed clickpad fingers
@@ -109,6 +109,7 @@ AppleTouchpadProtocolHandler::AppleTouchpadProtocolHandler(HIDDevice* device,
 	fHasPacket(false),
 	fFrameCount(0),
 	fFrameButtons(0),
+	fRawContactCount(0),
 	fStaleWaitElapsed(0),
 	fLastEmitTime(0)
 {
@@ -412,6 +413,7 @@ AppleTouchpadProtocolHandler::_ReadMovement(touchpad_movement* movement,
 			// Active wait reached stale timeout with contacts down: release.
 			fFrameCount = 0;
 			fFrameButtons = 0;
+			fRawContactCount = 0;
 		} else {
 			if (packetStatus == B_CANCELED)
 				continue;
@@ -464,8 +466,13 @@ AppleTouchpadProtocolHandler::_ParsePacket(const uint8* data, size_t length)
 		return false;
 
 	const uint8* base = data + format.headerSize + format.fingerDelta;
+	int32 edgeMargin = rawWidth * kEdgePalmZonePercent / 100;
+
+	apple_raw_contact candidates[APPLE_TP_MAX_RAW_FINGERS];
+	uint32 candidateCount = 0;
+
 	for (size_t i = 0; i < rawCount; i++) {
-		if (fFrameCount >= HID_TOUCHPAD_MAX_CONTACTS)
+		if (candidateCount >= APPLE_TP_MAX_RAW_FINGERS)
 			break;
 
 		const uint8* record = base + i * format.fingerSize;
@@ -491,18 +498,70 @@ AppleTouchpadProtocolHandler::_ParsePacket(const uint8* data, size_t length)
 		rawY = min_c(max_c(rawY, (int32)fConfig.yMin), (int32)fConfig.yMax)
 			- (int32)fConfig.yMin;
 
-		int32 edgeMargin = rawWidth * kEdgePalmZonePercent / 100;
-		if ((rawX < edgeMargin || rawX > rawWidth - edgeMargin)
+		apple_raw_contact& cand = candidates[candidateCount++];
+		cand.x = rawX;
+		cand.y = rawY;
+		cand.isEdgePalm = (rawX < edgeMargin || rawX > rawWidth - edgeMargin)
 			&& (toolMajor > kEdgePalmToolMajorThreshold
-				|| touchMajor > kEdgePalmTouchMajorThreshold)) {
-			continue;
+				|| touchMajor > kEdgePalmTouchMajorThreshold);
+	}
+
+	// Match current raw contacts to the previous frame by proximity so each
+	// contact's palm-vs-finger classification is latched once on touch-down
+	// and never flickers mid-gesture if a finger presses harder near an edge.
+	bool prevUsed[APPLE_TP_MAX_RAW_FINGERS];
+	bool candMatched[APPLE_TP_MAX_RAW_FINGERS];
+	memset(prevUsed, 0, sizeof(prevUsed));
+	memset(candMatched, 0, sizeof(candMatched));
+
+	int64 maxMatchDist = rawWidth / 6;
+	int64 maxMatchDistSq = maxMatchDist * maxMatchDist;
+
+	while (true) {
+		int bestPrev = -1;
+		int bestCand = -1;
+		int64 bestDistSq = maxMatchDistSq;
+
+		for (uint32 p = 0; p < fRawContactCount; p++) {
+			if (prevUsed[p])
+				continue;
+			for (uint32 c = 0; c < candidateCount; c++) {
+				if (candMatched[c])
+					continue;
+				int64 dx = (int64)candidates[c].x - fRawContacts[p].x;
+				int64 dy = (int64)candidates[c].y - fRawContacts[p].y;
+				int64 distSq = dx * dx + dy * dy;
+				if (distSq <= bestDistSq) {
+					bestDistSq = distSq;
+					bestPrev = (int)p;
+					bestCand = (int)c;
+				}
+			}
 		}
+
+		if (bestPrev < 0)
+			break;
+
+		prevUsed[bestPrev] = true;
+		candMatched[bestCand] = true;
+		candidates[bestCand].isEdgePalm = fRawContacts[bestPrev].isEdgePalm;
+	}
+
+	memcpy(fRawContacts, candidates,
+		candidateCount * sizeof(apple_raw_contact));
+	fRawContactCount = candidateCount;
+
+	for (uint32 i = 0; i < candidateCount; i++) {
+		if (candidates[i].isEdgePalm)
+			continue;
+		if (fFrameCount >= HID_TOUCHPAD_MAX_CONTACTS)
+			break;
 
 		// Wellspring raw Y already increases upwards, matching movement_maker.
 		touchpad_contact& c = fFrame[fFrameCount++];
 		c.id = 0;
-		c.x = (uint32)((int64)rawX * fScaledMaxX / rawWidth);
-		c.y = (uint32)((int64)rawY * fScaledMaxY / rawHeight);
+		c.x = (uint32)((int64)candidates[i].x * fScaledMaxX / rawWidth);
+		c.y = (uint32)((int64)candidates[i].y * fScaledMaxY / rawHeight);
 	}
 
 	return true;

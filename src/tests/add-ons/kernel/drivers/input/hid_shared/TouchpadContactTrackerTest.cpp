@@ -54,7 +54,7 @@ check(bool condition, const char* name)
 
 
 static void
-test_bottom_right_single_finger_click_is_left()
+test_bottom_right_single_finger_click_is_right()
 {
 	TouchpadContactTracker tracker;
 	tracker.SetGeometry(4100, 2812, 1);
@@ -66,21 +66,39 @@ test_bottom_right_single_finger_click_is_left()
 	check(tracker.ProcessFrame(count, 0, &mov), "bottom-right hover emits");
 	tracker.CommitMovement(mov);
 
-	// Press clickpad with 1 finger in bottom-right: must remain LEFT so
-	// userspace software_button_areas preference controls corner right-click
+	// Press clickpad with 1 finger in bottom-right: maps to RIGHT button so
+	// clickpad right-clicking works with default Input settings
 	count = tracker.AssignSlotsByProximity(frame, 1);
 	check(tracker.ProcessFrame(count, TOUCHPAD_BUTTON_LEFT, &mov),
 		"bottom-right 1-finger press emits");
-	check(mov.buttons == TOUCHPAD_BUTTON_LEFT,
-		"bottom-right 1-finger click stays TOUCHPAD_BUTTON_LEFT");
+	check(mov.buttons == TOUCHPAD_BUTTON_RIGHT,
+		"bottom-right 1-finger click maps to TOUCHPAD_BUTTON_RIGHT");
 	check(mov.xPosition == 3500 && mov.yPosition == 200,
 		"bottom-right 1-finger click preserves coordinates");
 	tracker.CommitMovement(mov);
 
-	count = tracker.AssignSlotsByProximity(frame, 1);
+	// Sliding out of corner while switch stays held keeps RIGHT latched
+	touchpad_contact dragged[1] = { { 1, 1000, 1500 } };
+	count = tracker.AssignSlotsByProximity(dragged, 1);
+	check(tracker.ProcessFrame(count, TOUCHPAD_BUTTON_LEFT, &mov),
+		"bottom-right 1-finger held drag emits");
+	check(mov.buttons == TOUCHPAD_BUTTON_RIGHT,
+		"bottom-right 1-finger click keeps RIGHT latched while held");
+	tracker.CommitMovement(mov);
+
+	count = tracker.AssignSlotsByProximity(dragged, 1);
 	check(tracker.ProcessFrame(count, 0, &mov),
 		"bottom-right 1-finger release emits");
 	check(mov.buttons == 0, "bottom-right 1-finger release clears buttons");
+	tracker.CommitMovement(mov);
+
+	// Single finger press in bottom-left stays LEFT
+	touchpad_contact leftCorner[1] = { { 1, 600, 200 } };
+	count = tracker.AssignSlotsByProximity(leftCorner, 1);
+	check(tracker.ProcessFrame(count, TOUCHPAD_BUTTON_LEFT, &mov),
+		"bottom-left 1-finger press emits");
+	check(mov.buttons == TOUCHPAD_BUTTON_LEFT,
+		"bottom-left 1-finger click stays TOUCHPAD_BUTTON_LEFT");
 	tracker.CommitMovement(mov);
 }
 
@@ -194,7 +212,7 @@ test_four_finger_contacts_reported_in_mask()
 int
 main()
 {
-	test_bottom_right_single_finger_click_is_left();
+	test_bottom_right_single_finger_click_is_right();
 	test_thumb_bottom_right_with_index_drag_masks_to_one_finger();
 	test_multi_finger_clicks_preserve_finger_count_for_userspace();
 	test_four_finger_contacts_reported_in_mask();

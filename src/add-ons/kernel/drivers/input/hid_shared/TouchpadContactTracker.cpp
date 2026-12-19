@@ -421,14 +421,18 @@ TouchpadContactTracker::_TrackPosition(touchpad_movement* movement, int count)
 	fingers so right-clicking works reliably across the whole pad.
 */
 int
-TouchpadContactTracker::_ClickFingers(int count) const
+TouchpadContactTracker::_ClickFingers(int count,
+	const touchpad_contact** presser) const
 {
+	const touchpad_contact* lowest = NULL;
 	int low = 0;
 	uint32 minY = 0xffffffffu;
 	uint32 maxY = 0;
 	for (int i = 0; i < HID_TOUCHPAD_MAX_CONTACTS; i++) {
 		if ((fFingerMask & (1u << i)) == 0)
 			continue;
+		if (lowest == NULL || fContacts[i].y < lowest->y)
+			lowest = &fContacts[i];
 		if (fContacts[i].y < fMaxY / 5)
 			low++;
 		if (fContacts[i].y < minY)
@@ -437,16 +441,17 @@ TouchpadContactTracker::_ClickFingers(int count) const
 			maxY = fContacts[i].y;
 	}
 
+	*presser = lowest;
 	if (count == 2 && low == 1 && maxY > minY + fMaxY / 4)
 		return 1;
 	return count;
 }
 
 
-/*!	Masks a resting bottom-edge thumb during clickpad press/drag while leaving
-	multi-finger click and tap button policies to userspace (movement_maker) so
-	all Input preferences (finger_click, software_button_areas, tap sensitivity)
-	are honored without double-emulation.
+/*!	Handles single-finger bottom-right corner right-click (so default Input
+	settings keep right-click working on clickpads) and masks a resting
+	bottom-edge thumb during clickpad press/drag, while leaving multi-finger
+	click and tap button policies to userspace (movement_maker).
 */
 bool
 TouchpadContactTracker::_EmulateButtons(touchpad_movement* movement, int count)
@@ -459,17 +464,29 @@ TouchpadContactTracker::_EmulateButtons(touchpad_movement* movement, int count)
 	if (fButtonCount <= 1 && (movement->buttons & TOUCHPAD_BUTTON_LEFT) != 0) {
 		if (!fContactClicked) {
 			fContactClicked = true;
-			// A single finger click, or a thumb pressing the bottom edge while
-			// another finger rests higher up, masks extra contacts to one
-			// finger so userspace performs a normal left-button click-drag
-			// rather than switching to two-finger right-click or scrolling.
-			fMaskExtraFingers = _ClickFingers(count) <= 1;
+			const touchpad_contact* presser = NULL;
+			int fingers = _ClickFingers(count, &presser);
+			// A single finger pressing the bottom-right corner maps to right
+			// button (latched until release) so default settings work on both
+			// i2c_hid PTP and Wellspring clickpads. A thumb at the bottom with
+			// an index finger higher up (count == 2, fingers == 1) stays left
+			// button and masks extra fingers for click-and-drag.
+			if (count == 1 && presser != NULL && presser->y < fMaxY / 5
+				&& presser->x > fMaxX / 2) {
+				fClickButton = TOUCHPAD_BUTTON_RIGHT;
+			} else {
+				fClickButton = TOUCHPAD_BUTTON_LEFT;
+			}
+			fMaskExtraFingers = fingers <= 1;
 		}
+		movement->buttons
+			= (movement->buttons & ~TOUCHPAD_BUTTON_LEFT) | fClickButton;
 		if (fMaskExtraFingers && count >= 2) {
 			movement->fingers &= -movement->fingers;
 			movement->fingerWidth = 5;
 		}
 	} else {
+		fClickButton = 0;
 		fContactClicked = false;
 		fMaskExtraFingers = false;
 	}
@@ -481,6 +498,7 @@ TouchpadContactTracker::_EmulateButtons(touchpad_movement* movement, int count)
 void
 TouchpadContactTracker::_ResetContact()
 {
+	fClickButton = 0;
 	fContactClicked = false;
 	fMaskExtraFingers = false;
 }

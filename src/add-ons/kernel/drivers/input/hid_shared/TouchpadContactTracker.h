@@ -66,7 +66,8 @@ public:
 private:
 			void				_TrackPosition(touchpad_movement* movement,
 									int count);
-			int					_ClickFingers(int count) const;
+			int					_ClickFingers(int count,
+									const touchpad_contact** presser) const;
 			bool				_EmulateButtons(touchpad_movement* movement,
 									int count);
 			void				_ResetContact();
@@ -90,7 +91,8 @@ private:
 			touchpad_movement	fQueuedMovement;
 			bool				fHasQueuedMovement;
 
-			// Click-drag resting-thumb masking state.
+			// Clickpad button latch & resting-thumb masking state.
+			uint32				fClickButton;
 			bool				fContactClicked;
 			bool				fMaskExtraFingers;
 };
