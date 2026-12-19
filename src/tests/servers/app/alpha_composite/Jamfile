@@ -1,9 +1,19 @@
 SubDir HAIKU_TOP src tests servers app alpha_composite ;
 
+SubDirHdrs [ FDirName $(HAIKU_TOP) src servers app drawing ] ;
+
 SimpleTest AlphaCompositeExactTest :
 	AlphaCompositeExactTest.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
 
 SimpleTest AlphaCompositeBenchmark :
 	AlphaCompositeBenchmark.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
+
+SimpleTest BlendLine32Test :
+	BlendLine32Test.cpp
+	: [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
+
+SimpleTest OverlayFillTest :
+	OverlayFillTest.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
