@@ -1712,6 +1712,28 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	length differences of more than just 4 GB, and it never uses
 	the log, even if the INODE_LOGGED flag is set.
 */
+/*!	Writes at the end of the file (O_APPEND). Holding fGapLock exclusively
+	from reading the size to the end of the write keeps another write from
+	growing the file in between: two appending writers would otherwise both
+	write at the same old end (POSIX.1-2017 XSH write(): no modification
+	between moving to the end and writing). WriteAt() takes fGapLock again,
+	which its write holder may do.
+*/
+status_t
+Inode::Append(Transaction& transaction, const uint8* buffer, size_t* _length)
+{
+	WriteLocker gapLocker(fGapLock);
+
+	off_t pos;
+	{
+		InodeReadLocker locker(this);
+		pos = Size();
+	}
+
+	return WriteAt(transaction, pos, buffer, _length);
+}
+
+
 status_t
 Inode::FillGapWithZeros(off_t pos, off_t newSize)
 {
