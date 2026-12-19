@@ -50,12 +50,14 @@ public:
 	}
 
 
-	status_t Trigger(int32 code, TYPE* buffer, size_t size)
+	status_t Trigger(int32 code, TYPE* buffer, size_t size,
+		bigtime_t timeout = B_INFINITE_TIMEOUT)
 	{
 		if (buffer == NULL)
 			return B_ERROR;
 
-		return write_port(fPort, code, buffer, size);
+		return write_port_etc(fPort, code, buffer, size, B_RELATIVE_TIMEOUT,
+			timeout);
 	}
 
 

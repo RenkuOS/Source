@@ -46,7 +46,9 @@ int32 api_version = B_CUR_DRIVER_API_VERSION;
 
 typedef PortListener<void,
 	HCI_MAX_FRAME_SIZE, // Event Body can hold max 255 + 2 header
-	24					// Some devices have sent chunks of 24 events(inquiry result)
+	128					// Some devices have sent chunks of 24 events(inquiry
+						// result); and packets wait here while the thread
+						// waits for the bluetooth_server
 	> BluetoothRawDataPort;
 
 
@@ -82,6 +84,16 @@ FindDeviceByID(hci_id hid)
 }
 
 
+static int32 sDroppedPackets = 0;
+
+
+/*!	Called by the transport drivers, from wherever their data arrives: for
+	USB radios that is the host controller's completion thread, which
+	completes the transfers of every device on that controller. It must not
+	wait. When the port is full the receive thread is not keeping up (it
+	waits for a bluetooth_server that does not read its own port), and the
+	packet is dropped.
+*/
 status_t
 PostTransportPacket(hci_id hid, bt_packet_t type, void* data, size_t count)
 {
@@ -90,7 +102,17 @@ PostTransportPacket(hci_id hid, bt_packet_t type, void* data, size_t count)
 	Bluetooth::CodeHandler::SetDevice(&code, hid);
 	Bluetooth::CodeHandler::SetProtocol(&code, type);
 
-	return BluetoothRXPort->Trigger(code, data, count);
+	status_t status = BluetoothRXPort->Trigger(code, data, count, 0);
+	if (status == B_WOULD_BLOCK || status == B_TIMED_OUT) {
+		int32 dropped = atomic_add(&sDroppedPackets, 1) + 1;
+		if ((dropped & (dropped - 1)) == 0) {
+			// 1, 2, 4, 8, ...: enough to see it happen without a flood
+			ERROR("%s: receive queue full, %" B_PRId32 " packets dropped so "
+				"far\n", __func__, dropped);
+		}
+		status = B_BUSY;
+	}
+	return status;
 }
 
 
