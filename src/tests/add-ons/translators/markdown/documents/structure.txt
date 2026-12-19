@@ -1,0 +1,28 @@
+Setext Heading
+
+Sub heading
+
+Paragraph with a hard break
+and the next line.
+
+A fenced code block:
+
+int main(void)
+{
+    return 0;
+}
+
+An indented block:
+
+indented code
+second line
+
+> Outer quote
+
+> • quoted item
+
+See https://example.com/path and user@example.com.
+
+[Alt text] and [empty-alt.png]
+
+reference link (https://example.org)
