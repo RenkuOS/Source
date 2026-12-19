@@ -518,10 +518,12 @@ icmp6_error_reply(net_protocol* protocol, net_buffer* buffer, net_error error,
 
 	// RFC 4443 2.4 (e.3) (e.4):
 	// a datagram to an IP multicast or broadcast address,
-	// except for ICMP6_PACKET_TOO_BIG ICMP6_PARAM_PROB ICMP6_PARAMPROB_OPTION
+	// except for ICMP6_PACKET_TOO_BIG and ICMP6_PARAM_PROB with code
+	// ICMP6_PARAMPROB_OPTION
 	if ((buffer->msg_flags & (MSG_BCAST | MSG_MCAST)) != 0
-		&& icmpType != ICMP6_PACKET_TOO_BIG && icmpType != ICMP6_PARAM_PROB
-		&& icmpType != ICMP6_PARAMPROB_OPTION) {
+		&& icmpType != ICMP6_PACKET_TOO_BIG
+		&& (icmpType != ICMP6_PARAM_PROB
+			|| icmpCode != ICMP6_PARAMPROB_OPTION)) {
 		return B_ERROR;
 	}
 
