@@ -82,6 +82,21 @@ static const bigtime_t kTapReleaseTimeout = 10000;
 // taps never emit stray scroll ticks or cancel right-click taps.
 static const int32 kTwoFingerScrollDeadzone = 40;
 
+// Inertial two-finger scroll parameters.
+static const bigtime_t kInertiaFlickWindow = 80000;
+static const bigtime_t kInertiaTickInterval = 16000;
+static const float kInertiaMinLaunchSpeed = 2.0f;
+static const float kInertiaStopSpeed = 0.8f;
+static const float kInertiaMaxSpeed = 60.0f;
+static const float kInertiaDecayPerFrame = 0.91f;
+
+// Three-finger drag breakout threshold (pixels^2) so quick 3-finger taps still
+// register as middle clicks while sliding 3 fingers drags smoothly.
+static const float kThreeFingerDragThresholdSq = 64.0f;
+
+// Four-finger workspace swipe threshold (in raw pad coordinates).
+static const int32 kFourFingerSwipeThreshold = 350;
+
 
 static int32
 make_small(float value)
@@ -152,6 +167,13 @@ static inline bool
 three_or_more_fingers(const touchpad_movement* event)
 {
 	return finger_count(event) >= 3;
+}
+
+
+static inline bool
+four_fingers(const touchpad_movement* event)
+{
+	return finger_count(event) >= 4;
 }
 
 
@@ -237,6 +259,8 @@ MovementMaker::StartNewMovment()
 	fDeltaSumY = 0;
 	scrolling_x = 0;
 	scrolling_y = 0;
+	fLastScrollRawX = 0;
+	fLastScrollRawY = 0;
 }
 
 
@@ -261,6 +285,8 @@ MovementMaker::GetScrolling(uint32 posX, uint32 posY, bool reverse)
 	_ComputeAcceleration(fSettings.scroll_acceleration);
 
 	if (fSettings.scroll_xstepsize > 0) {
+		fLastScrollRawX = (directionMultiplier * xDelta)
+			/ fSettings.scroll_xstepsize;
 		scrolling_x += directionMultiplier * xDelta;
 
 		stepsX = make_small(scrolling_x / fSettings.scroll_xstepsize);
@@ -268,11 +294,14 @@ MovementMaker::GetScrolling(uint32 posX, uint32 posY, bool reverse)
 		scrolling_x -= stepsX * fSettings.scroll_xstepsize;
 		xDelta = stepsX;
 	} else {
+		fLastScrollRawX = 0;
 		scrolling_x = 0;
 		xDelta = 0;
 	}
 
 	if (fSettings.scroll_ystepsize > 0) {
+		fLastScrollRawY = (-1.0f * directionMultiplier * yDelta)
+			/ fSettings.scroll_ystepsize;
 		scrolling_y += directionMultiplier * yDelta;
 
 		stepsY = make_small(scrolling_y / fSettings.scroll_ystepsize);
@@ -280,6 +309,7 @@ MovementMaker::GetScrolling(uint32 posX, uint32 posY, bool reverse)
 		scrolling_y -= stepsY * fSettings.scroll_ystepsize;
 		yDelta = -1 * stepsY;
 	} else {
+		fLastScrollRawY = 0;
 		scrolling_y = 0;
 		yDelta = 0;
 	}
@@ -465,16 +495,50 @@ TouchpadMovement::TouchpadMovement()
 	fClickStabilizeUntil(0),
 	fClickStabilizeAccumX(0),
 	fClickStabilizeAccumY(0),
+	fWasTwoFingerScrolling(false),
 	fTwoFingerScrollBrokenOut(false),
 	fScrollStartX(0),
 	fScrollStartY(0),
-	fWasMultiFinger(false)
+	fWasMultiFinger(false),
+	fInertiaActive(false),
+	fScrollLockX(0),
+	fScrollLockY(0),
+	fScrollVelX(0),
+	fScrollVelY(0),
+	fInertiaAccumX(0),
+	fInertiaAccumY(0),
+	fLastScrollTime(0),
+	fLastInertiaTime(0),
+	fThreeFingerActive(false),
+	fThreeFingerDragging(false),
+	fThreeFingerAccumX(0),
+	fThreeFingerAccumY(0),
+	fFourFingerActive(false),
+	fFourFingerTriggered(false),
+	fFourFingerStartX(0),
+	fFourFingerStartY(0),
+	fPendingSwipeX(0),
+	fPendingSwipeY(0)
 {
 	CALLED();
 }
 
 TouchpadMovement::~TouchpadMovement() {
 	CALLED();
+}
+
+
+bool
+TouchpadMovement::ConsumeWorkspaceSwipe(int32& deltaX, int32& deltaY)
+{
+	if (fPendingSwipeX == 0 && fPendingSwipeY == 0)
+		return false;
+
+	deltaX = fPendingSwipeX;
+	deltaY = fPendingSwipeY;
+	fPendingSwipeX = 0;
+	fPendingSwipeY = 0;
+	return true;
 }
 
 
@@ -575,14 +639,22 @@ TouchpadMovement::EventToMovement(const touchpad_movement* _event, mouse_movemen
 			fTapFingers = 2;
 		else if (fTapFingers < 3 && three_fingers(event))
 			fTapFingers = 3;
+		else if (four_fingers(event))
+			fTapStarted = false;
 	}
 
 	if (event->buttons || two_or_more_fingers(event)) {
 		fTapClicks = 0;
 		fTapdragStarted = false;
 		fDoubleClick = false;
-		if (event->buttons)
+		if (event->buttons) {
 			fTapStarted = false;
+			fThreeFingerActive = false;
+			fThreeFingerDragging = false;
+			fFourFingerActive = false;
+			fFourFingerTriggered = false;
+			_StopInertia();
+		}
 		if ((fSettings.edge_motion
 			& (B_EDGE_MOTION_ON_BUTTON_CLICK_MOVE | B_EDGE_MOTION_ON_BUTTON_CLICK_DRAG)) != 0)
 			fValidEdgeMotion = false;
@@ -593,14 +665,19 @@ TouchpadMovement::EventToMovement(const touchpad_movement* _event, mouse_movemen
 		&& ((event->fingerWidth >= 4 && event->fingerWidth <= 7)
 			|| two_or_more_fingers(event))
 		&& (event->xPosition != 0 || event->yPosition != 0)) {
+		// Any contact immediately stops inertial scrolling.
+		_StopInertia();
+
 		// The touch pad is in touch with at least one finger
 		bool isMultiFinger = two_or_more_fingers(event);
 		if (fWasMultiFinger && !isMultiFinger)
 			StartNewMovment();
 		fWasMultiFinger = isMultiFinger;
 
-		if (!_CheckScrollingToMovement(event, movement))
-			_MoveToMovement(event, movement);
+		if (!_HandleMultiFingerGestures(event, movement)) {
+			if (!_CheckScrollingToMovement(event, movement))
+				_MoveToMovement(event, movement);
+		}
 	} else {
 		fWasMultiFinger = false;
 		_NoTouchToMovement(event, movement);
@@ -609,6 +686,8 @@ TouchpadMovement::EventToMovement(const touchpad_movement* _event, mouse_movemen
 
 	if (fPendingTapRelease || fDoubleClick) {
 		repeatTimeout = kTapReleaseTimeout;
+	} else if (fInertiaActive) {
+		repeatTimeout = kInertiaTickInterval;
 	} else if (fTapdragStarted || fValidEdgeMotion) {
 		// We want the current event to be repeated in 50ms if no other
 		// events occur in the interim.
@@ -617,6 +696,167 @@ TouchpadMovement::EventToMovement(const touchpad_movement* _event, mouse_movemen
 		repeatTimeout = B_INFINITE_TIMEOUT;
 
 	return B_OK;
+}
+
+
+void
+TouchpadMovement::_StopInertia()
+{
+	fInertiaActive = false;
+	fScrollVelX = 0;
+	fScrollVelY = 0;
+	fInertiaAccumX = 0;
+	fInertiaAccumY = 0;
+}
+
+
+void
+TouchpadMovement::_StepInertia(mouse_movement* movement)
+{
+	if (!fInertiaActive)
+		return;
+
+	bigtime_t now = movement->timestamp;
+	float dt = (now - fLastInertiaTime) / 1000000.0f;
+	if (dt < 0.0f)
+		dt = 0.0f;
+	else if (dt > 0.05f)
+		dt = 0.05f;
+	fLastInertiaTime = now;
+
+	fInertiaAccumX += fScrollVelX * dt;
+	fInertiaAccumY += fScrollVelY * dt;
+
+	int32 stepX = make_small(fInertiaAccumX);
+	int32 stepY = make_small(fInertiaAccumY);
+	fInertiaAccumX -= stepX;
+	fInertiaAccumY -= stepY;
+
+	movement->wheel_xdelta = stepX;
+	movement->wheel_ydelta = stepY;
+
+	float decay = powf(kInertiaDecayPerFrame, dt / 0.016f);
+	fScrollVelX *= decay;
+	fScrollVelY *= decay;
+
+	if (fabsf(fScrollVelX) < kInertiaStopSpeed
+		&& fabsf(fScrollVelY) < kInertiaStopSpeed) {
+		_StopInertia();
+	}
+}
+
+
+bool
+TouchpadMovement::_HandleMultiFingerGestures(const touchpad_movement* event,
+	mouse_movement* movement)
+{
+	if (event->buttons != 0)
+		return false;
+
+	// Four-finger swipe: switch workspaces left/right/up/down once per gesture.
+	if (four_fingers(event)) {
+		if (fThreeFingerDragging) {
+			fThreeFingerDragging = false;
+			fThreeFingerActive = false;
+		}
+		fScrollingStarted = false;
+		fWasTwoFingerScrolling = false;
+		fTapStarted = false;
+
+		if (!fFourFingerActive) {
+			fFourFingerActive = true;
+			fFourFingerTriggered = false;
+			fFourFingerStartX = (int32)event->xPosition;
+			fFourFingerStartY = (int32)event->yPosition;
+		} else if (!fFourFingerTriggered) {
+			int32 dx = (int32)event->xPosition - fFourFingerStartX;
+			int32 dy = (int32)event->yPosition - fFourFingerStartY;
+			int32 dir = fSettings.scroll_twofinger_natural_scrolling ? -1 : 1;
+			if (abs(dx) >= kFourFingerSwipeThreshold
+				&& abs(dx) > abs(dy) * 3 / 2) {
+				fPendingSwipeX = (dx > 0) ? dir : -dir;
+				fFourFingerTriggered = true;
+			} else if (abs(dy) >= kFourFingerSwipeThreshold
+				&& abs(dy) > abs(dx) * 3 / 2) {
+				fPendingSwipeY = (dy > 0) ? -dir : dir;
+				fFourFingerTriggered = true;
+			}
+		}
+
+		movement->buttons = kNoButton;
+		_UpdateButtons(movement);
+		return true;
+	}
+
+	if (fFourFingerActive) {
+		fFourFingerActive = false;
+		fFourFingerTriggered = false;
+		fMovementStarted = false;
+		// Suppress accidental 1/2/3-finger tap while lifting from a 4-finger swipe.
+		fTapStarted = false;
+		return true;
+	}
+
+	// Three-finger drag: sliding with 3 fingers drags with the primary button
+	// while a stationary quick 3-finger tap still emits a middle click on lift.
+	if (three_fingers(event)) {
+		fScrollingStarted = false;
+		fWasTwoFingerScrolling = false;
+
+		if (!fThreeFingerActive) {
+			fThreeFingerActive = true;
+			fThreeFingerDragging = false;
+			fThreeFingerAccumX = 0;
+			fThreeFingerAccumY = 0;
+			fMovementStarted = true;
+			StartNewMovment();
+			_CheckTapStarted(event);
+			movement->buttons = kNoButton;
+			_UpdateButtons(movement);
+			return true;
+		}
+
+		GetMovement(event->xPosition, event->yPosition);
+		if (!fThreeFingerDragging) {
+			fThreeFingerAccumX += xDelta;
+			fThreeFingerAccumY += yDelta;
+			float distSq = fThreeFingerAccumX * fThreeFingerAccumX
+				+ fThreeFingerAccumY * fThreeFingerAccumY;
+			if (distSq >= kThreeFingerDragThresholdSq) {
+				fThreeFingerDragging = true;
+				fTapStarted = false;
+				fTapClicks = 0;
+				movement->xdelta = make_small(fThreeFingerAccumX);
+				movement->ydelta = make_small(fThreeFingerAccumY);
+				fThreeFingerAccumX -= movement->xdelta;
+				fThreeFingerAccumY -= movement->ydelta;
+				movement->buttons = kLeftButton;
+				_UpdateButtons(movement);
+			}
+		} else {
+			movement->xdelta = make_small(xDelta);
+			movement->ydelta = make_small(yDelta);
+			movement->buttons = kLeftButton;
+			_UpdateButtons(movement);
+		}
+		return true;
+	}
+
+	if (fThreeFingerActive) {
+		bool wasDragging = fThreeFingerDragging;
+		fThreeFingerActive = false;
+		fThreeFingerDragging = false;
+		if (wasDragging) {
+			// Release left button cleanly when fingers drop out of 3-finger drag.
+			fMovementStarted = false;
+			fTapStarted = false;
+			movement->buttons = kNoButton;
+			_UpdateButtons(movement);
+			return true;
+		}
+	}
+
+	return false;
 }
 
 
@@ -792,6 +1032,32 @@ TouchpadMovement::_NoTouchToMovement(const touchpad_movement *event,
 	fScrollingStarted = false;
 	fMovementStarted = false;
 	fLastEdgeMotion = 0;
+	fThreeFingerActive = false;
+	fThreeFingerDragging = false;
+	fFourFingerActive = false;
+	fFourFingerTriggered = false;
+	fScrollLockX = 0;
+	fScrollLockY = 0;
+
+	// Launch inertial scrolling if fingers just lifted from an active
+	// two-finger flick (not a stop-and-lift).
+	if (fWasTwoFingerScrolling) {
+		fWasTwoFingerScrolling = false;
+		if (buttons == 0
+			&& (movement->timestamp - fLastScrollTime) < kInertiaFlickWindow
+			&& (fabsf(fScrollVelX) >= kInertiaMinLaunchSpeed
+				|| fabsf(fScrollVelY) >= kInertiaMinLaunchSpeed)) {
+			fInertiaActive = true;
+			fLastInertiaTime = movement->timestamp;
+			fInertiaAccumX = 0;
+			fInertiaAccumY = 0;
+		} else {
+			_StopInertia();
+		}
+	}
+
+	if (fInertiaActive && buttons == 0)
+		_StepInertia(movement);
 
 	if (fTapdragStarted
 		&& (movement->timestamp - fTapTime) < fTapTimeOUT) {
@@ -969,6 +1235,9 @@ TouchpadMovement::_CheckScrollingToMovement(const touchpad_movement *event,
 		if (!two_or_more_fingers(event)) {
 			if (fScrollingStarted) {
 				fScrollingStarted = false;
+				fWasTwoFingerScrolling = false;
+				fScrollLockX = 0;
+				fScrollLockY = 0;
 				StartNewMovment();
 			}
 
@@ -1003,6 +1272,11 @@ TouchpadMovement::_CheckScrollingToMovement(const touchpad_movement *event,
 		fTwoFingerScrollBrokenOut = !isTwoFingerScrolling;
 		fScrollStartX = event->xPosition;
 		fScrollStartY = event->yPosition;
+		fScrollLockX = 0;
+		fScrollLockY = 0;
+		fScrollVelX = 0;
+		fScrollVelY = 0;
+		fLastScrollTime = movement->timestamp;
 		StartNewMovment();
 	}
 
@@ -1030,6 +1304,46 @@ TouchpadMovement::_CheckScrollingToMovement(const touchpad_movement *event,
 		movement->wheel_xdelta = 0;
 	else if (isSideScrollingH && !isSideScrollingV)
 		movement->wheel_ydelta = 0;
+
+	// Soft axis-lock & velocity tracking for two-finger scrolling
+	if (isTwoFingerScrolling) {
+		float rawX = isSideScrollingH ? fLastScrollRawX : 0.0f;
+		float rawY = isSideScrollingV ? fLastScrollRawY : 0.0f;
+
+		fScrollLockX = fScrollLockX * 0.85f + fabsf(rawX);
+		fScrollLockY = fScrollLockY * 0.85f + fabsf(rawY);
+		if (fScrollLockY > 2.5f * fScrollLockX + 0.15f) {
+			movement->wheel_xdelta = 0;
+			rawX = 0.0f;
+		} else if (fScrollLockX > 2.5f * fScrollLockY + 0.15f) {
+			movement->wheel_ydelta = 0;
+			rawY = 0.0f;
+		}
+
+		bigtime_t now = movement->timestamp;
+		float dt = (now - fLastScrollTime) / 1000000.0f;
+		if (dt < 0.004f)
+			dt = 0.004f;
+		else if (dt > 0.05f)
+			dt = 0.05f;
+
+		if (rawX != 0.0f || rawY != 0.0f) {
+			float instX = rawX / dt;
+			float instY = rawY / dt;
+			fScrollVelX = fScrollVelX * 0.65f + instX * 0.35f;
+			fScrollVelY = fScrollVelY * 0.65f + instY * 0.35f;
+			if (fScrollVelX > kInertiaMaxSpeed)
+				fScrollVelX = kInertiaMaxSpeed;
+			else if (fScrollVelX < -kInertiaMaxSpeed)
+				fScrollVelX = -kInertiaMaxSpeed;
+			if (fScrollVelY > kInertiaMaxSpeed)
+				fScrollVelY = kInertiaMaxSpeed;
+			else if (fScrollVelY < -kInertiaMaxSpeed)
+				fScrollVelY = -kInertiaMaxSpeed;
+			fLastScrollTime = now;
+			fWasTwoFingerScrolling = true;
+		}
+	}
 
 	if (movement->wheel_xdelta != 0 || movement->wheel_ydelta != 0) {
 		fTapStarted = false;
