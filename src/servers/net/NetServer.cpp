@@ -1545,6 +1545,7 @@ NetServer::_JoinNetwork(const BMessage& message, const BNetworkAddress* address,
 	}
 
 	BString string;
+	uint32 authenticationMode = 0;
 	if ((message.FindString("authentication", &string) == B_OK
 			&& !string.IsEmpty())
 		|| (found && networkMessage.FindString("authentication", &string)
@@ -1563,7 +1564,33 @@ NetServer::_JoinNetwork(const BMessage& message, const BNetworkAddress* address,
 			network.key_mode = B_KEY_MODE_NONE;
 			network.cipher = network.group_cipher = B_NETWORK_CIPHER_WEP_40;
 		} else if (string.ICompare("none") != 0 && string.ICompare("open") != 0) {
-			fprintf(stderr, "%s: invalid authentication mode.\n", name);
+			fprintf(stderr, "%s: invalid authentication mode.\n",
+				name != NULL ? name : "");
+			askForConfig = true;
+		}
+	} else if (found
+		&& networkMessage.FindUInt32("authentication_mode",
+			&authenticationMode) == B_OK) {
+		askForConfig = false;
+		if (authenticationMode == B_NETWORK_AUTHENTICATION_WPA2) {
+			network.authentication_mode = B_NETWORK_AUTHENTICATION_WPA2;
+			network.key_mode = B_KEY_MODE_IEEE802_1X;
+			network.cipher = network.group_cipher = B_NETWORK_CIPHER_CCMP;
+		} else if (authenticationMode == B_NETWORK_AUTHENTICATION_WPA) {
+			network.authentication_mode = B_NETWORK_AUTHENTICATION_WPA;
+			network.key_mode = B_KEY_MODE_IEEE802_1X;
+			network.cipher = network.group_cipher = B_NETWORK_CIPHER_TKIP;
+		} else if (authenticationMode == B_NETWORK_AUTHENTICATION_WEP) {
+			network.authentication_mode = B_NETWORK_AUTHENTICATION_WEP;
+			network.key_mode = B_KEY_MODE_NONE;
+			network.cipher = network.group_cipher = B_NETWORK_CIPHER_WEP_40;
+		} else if (authenticationMode == B_NETWORK_AUTHENTICATION_NONE) {
+			network.authentication_mode = B_NETWORK_AUTHENTICATION_NONE;
+			network.key_mode = B_KEY_MODE_NONE;
+			network.cipher = network.group_cipher = 0;
+		} else {
+			fprintf(stderr, "%s: invalid authentication mode.\n",
+				name != NULL ? name : "");
 			askForConfig = true;
 		}
 	}
