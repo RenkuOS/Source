@@ -80,6 +80,7 @@ const struct supported_uarts {
 #elif defined(__ARM__)
 	{ "arm,pl011", UART_KIND_PL011, &get_uart<ArchUARTPL011> },
 	{ "brcm,bcm2835-aux-uart", UART_KIND_8250, &get_uart<DebugUART8250> },
+	{ "nvidia,tegra20-uart", UART_KIND_8250, &get_uart<DebugUART8250> },
 #elif defined(__aarch64__)
 	{ "arm,pl011", UART_KIND_PL011, &get_uart<ArchUARTPL011> },
 	{ "fsl,s32-linflexuart", UART_KIND_LINFLEX, &get_uart<ArchUARTlinflex> },
@@ -375,6 +376,25 @@ dtb_get_size_cells(const void* fdt, int node)
 }
 
 
+/*!	Reads a number of up to three cells; for three cells (PCI addresses) the
+	leading cell with the address space flags is skipped.
+*/
+static uint64
+read_cells(const uint32* cells, uint32 count)
+{
+	switch (count) {
+		case 1:
+			return fdt32_to_cpu(cells[0]);
+		case 2:
+			return ((uint64)fdt32_to_cpu(cells[0]) << 32) | fdt32_to_cpu(cells[1]);
+		case 3:
+			return ((uint64)fdt32_to_cpu(cells[1]) << 32) | fdt32_to_cpu(cells[2]);
+		default:
+			return 0;
+	}
+}
+
+
 bool
 dtb_get_reg(const void* fdt, int node, size_t idx, addr_range& range)
 {
@@ -403,48 +423,50 @@ dtb_get_reg(const void* fdt, int node, size_t idx, addr_range& range)
 		default: panic("unsupported sizeCells");
 	}
 
-	int parent = fdt_parent_offset(fdt, node);
-	if (parent >= 0) {
-		uint32 parentAddressCells = dtb_get_address_cells(fdt, parent);
+	// Translate the address through the "ranges" of every parent bus up to
+	// the root, as devices can sit behind several levels of buses.
+	int child = node;
+	while (true) {
+		int parent = fdt_parent_offset(fdt, child);
+		if (parent < 0 || fdt_parent_offset(fdt, parent) < 0) {
+			// the root node does not translate
+			break;
+		}
 
-		uint32 rangesSize = 0;
-		uint32 *ranges = (uint32 *)fdt_getprop(fdt, parent, "ranges", (int *)&rangesSize);
-		if (ranges == NULL)
-			return true;
+		int rangesLength;
+		const uint32* ranges = (const uint32*)fdt_getprop(fdt, parent, "ranges",
+			&rangesLength);
+		if (ranges == NULL) {
+			// not translatable, keep what we have
+			break;
+		}
 
-		uint32 rangesPos = 0;
-		while (rangesSize >= (rangesPos + parentAddressCells + addressCells + sizeCells)) {
-			addr_t childAddress;
-			addr_t parentAddress;
-			size_t rangeSize;
+		uint32 childCells = dtb_get_address_cells(fdt, child);
+		uint32 parentCells = dtb_get_address_cells(fdt, parent);
+		uint32 rangeSizeCells = dtb_get_size_cells(fdt, child);
+		uint32 entryCells = childCells + parentCells + rangeSizeCells;
 
-			if (addressCells == 1) {
-				childAddress = fdt32_to_cpu(*(uint32*)(ranges+rangesPos));
-			} else {
-				childAddress = fdt64_to_cpu(*(uint64*)(ranges+rangesPos));
-			}
-			rangesPos += addressCells;
+		// an empty "ranges" means an identity mapping
+		bool translated = rangesLength == 0;
+		for (int i = 0; !translated
+				&& (i + 1) * entryCells * 4 <= (uint32)rangesLength; i++) {
+			const uint32* entry = ranges + i * entryCells;
+			uint64 childAddress = read_cells(entry, childCells);
+			uint64 parentAddress = read_cells(entry + childCells, parentCells);
+			uint64 rangeSize = read_cells(entry + childCells + parentCells,
+				rangeSizeCells);
 
-			if (parentAddressCells == 1) {
-				parentAddress = fdt32_to_cpu(*(uint32*)(ranges+rangesPos));
-			} else {
-				parentAddress = fdt64_to_cpu(*(uint64*)(ranges+rangesPos));
-			}
-			rangesPos += parentAddressCells;
-
-			if (sizeCells == 1) {
-				rangeSize = fdt32_to_cpu(*(uint32*)(ranges+rangesPos));
-			} else {
-				rangeSize = fdt64_to_cpu(*(uint64*)(ranges+rangesPos));
-			}
-			rangesPos += sizeCells;
-
-			if ((range.start >= childAddress) && (range.start <= childAddress + rangeSize)) {
-				range.start -= childAddress;
-				range.start += parentAddress;
-				break;
+			if (range.start >= childAddress
+				&& range.start - childAddress < rangeSize) {
+				range.start = range.start - childAddress + parentAddress;
+				translated = true;
 			}
 		}
+
+		if (!translated)
+			break;
+
+		child = parent;
 	}
 
 	return true;
@@ -591,7 +613,10 @@ dtb_handle_fdt(const void* fdt, int node)
 					uart.clock);
 				dtb_get_uart_register_layout(fdt, node, uart);
 				gUART->SetRegisterLayout(uart.reg_shift, uart.reg_io_width);
-				gUARTSkipInit = fdt_getprop(fdt, node, "skip-init", NULL) != NULL;
+				// Without a known input clock we cannot compute a baud
+				// divisor, so keep what the firmware has set up
+				gUARTSkipInit = fdt_getprop(fdt, node, "skip-init", NULL) != NULL
+					|| uart.clock <= 0;
 			}
 		}
 	}
