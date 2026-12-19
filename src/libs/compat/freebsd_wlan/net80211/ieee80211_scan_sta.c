@@ -606,20 +606,37 @@ sweepchannels(struct ieee80211_scan_state *ss, struct ieee80211vap *vap,
 		ss->ss_chans[ss->ss_last++] = c;
 }
 
+static int
+scanlist_is_5ghz(uint16_t mode)
+{
+	switch (mode) {
+	case IEEE80211_MODE_11A:
+	case IEEE80211_MODE_TURBO_A:
+	case IEEE80211_MODE_STURBO_A:
+	case IEEE80211_MODE_11NA:
+	case IEEE80211_MODE_VHT_5GHZ:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
 static void
-makescanlist(struct ieee80211_scan_state *ss, struct ieee80211vap *vap,
-	const struct scanlist table[])
+makescanlist_pass(struct ieee80211_scan_state *ss, struct ieee80211vap *vap,
+	const struct scanlist table[], int want_5ghz)
 {
 	const struct scanlist *scan;
 	enum ieee80211_phymode mode;
 
-	ss->ss_last = 0;
 	/*
 	 * Use the table of ordered channels to construct the list
 	 * of channels for scanning.  Any channels in the ordered
 	 * list not in the master list will be discarded.
 	 */
 	for (scan = table; scan->list != NULL; scan++) {
+		if (scanlist_is_5ghz(scan->mode) != want_5ghz)
+			continue;
+
 		mode = scan->mode;
 
 		switch (mode) {
@@ -677,24 +694,77 @@ makescanlist(struct ieee80211_scan_state *ss, struct ieee80211vap *vap,
 		 */
 		add_channels(vap, ss, mode, scan->list, scan->count);
 	}
+}
+
+static void
+makescanlist(struct ieee80211_scan_state *ss, struct ieee80211vap *vap,
+	const struct scanlist table[])
+{
+	struct ieee80211com *ic = vap->iv_ic;
+	struct ieee80211_channel *prefchan;
+	uint16_t preffreq;
+	int prefer_5ghz;
+	int i;
+
+	ss->ss_last = 0;
+
+	/*
+	 * Group channels by band starting with the current/last BSS band so dual-band radios perform at most one band
+	 * switch per scan instead of repeatedly toggling 2.4 GHz <-> 5 GHz.
+	 */
+	prefchan = ic->ic_bsschan;
+	preffreq = 0;
+	if (prefchan != NULL && prefchan != IEEE80211_CHAN_ANYC) {
+		preffreq = prefchan->ic_freq;
+		prefer_5ghz = IEEE80211_IS_CHAN_5GHZ(prefchan) ? 1 : 0;
+	} else {
+		prefchan = ic->ic_curchan;
+		if (prefchan != NULL && prefchan != IEEE80211_CHAN_ANYC) {
+			preffreq = prefchan->ic_freq;
+			prefer_5ghz = IEEE80211_IS_CHAN_5GHZ(prefchan) ? 1 : 0;
+		} else {
+			prefer_5ghz = 0;
+		}
+	}
+
+	makescanlist_pass(ss, vap, table, prefer_5ghz);
+	makescanlist_pass(ss, vap, table, !prefer_5ghz);
 
 	/*
 	 * Add the channels from the ic that are not present
 	 * in the table.
 	 */
 	sweepchannels(ss, vap, table);
+
+	/*
+	 * Probe the last-known operating frequency first so reconnects on the
+	 * same AP avoid an initial channel/band switch and discover it first.
+	 */
+	if (preffreq != 0) {
+		for (i = 1; i < ss->ss_last; i++) {
+			if (ss->ss_chans[i]->ic_freq == preffreq) {
+				struct ieee80211_channel *c = ss->ss_chans[i];
+				memmove(&ss->ss_chans[1], &ss->ss_chans[0],
+				    i * sizeof(ss->ss_chans[0]));
+				ss->ss_chans[0] = c;
+				break;
+			}
+		}
+	}
 }
 
-static const uint16_t rcl1[] =		/* 8 FCC channel: 52, 56, 60, 64, 36, 40, 44, 48 */
-{ 5260, 5280, 5300, 5320, 5180, 5200, 5220, 5240 };
+static const uint16_t rcl1_active[] =	/* 4 UNII-1 non-DFS channels: 36, 40, 44, 48 */
+{ 5180, 5200, 5220, 5240 };
+static const uint16_t rcl1_dfs[] =	/* 4 UNII-2 DFS channels: 52, 56, 60, 64 */
+{ 5260, 5280, 5300, 5320 };
 static const uint16_t rcl2[] =		/* 4 MKK channels: 34, 38, 42, 46 */
 { 5170, 5190, 5210, 5230 };
 static const uint16_t rcl3[] =		/* 2.4Ghz ch: 1,6,11,7,13 */
 { 2412, 2437, 2462, 2442, 2472 };
-static const uint16_t rcl4[] =		/* 5 FCC channel: 149, 153, 161, 165 */
+static const uint16_t rcl4[] =		/* 5 FCC channel: 149, 153, 157, 161, 165 */
 { 5745, 5765, 5785, 5805, 5825 };
-static const uint16_t rcl7[] =		/* 11 ETSI channel: 100,104,108,112,116,120,124,128,132,136,140 */
-{ 5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700 };
+static const uint16_t rcl7[] =		/* 12 ETSI/UNII-2e channels: 100..144 */
+{ 5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720 };
 static const uint16_t rcl8[] =		/* 2.4Ghz ch: 2,3,4,5,8,9,10,12 */
 { 2417, 2422, 2427, 2432, 2447, 2452, 2457, 2467 };
 static const uint16_t rcl9[] =		/* 2.4Ghz ch: 14 */
@@ -720,11 +790,13 @@ static const uint16_t rcl13[] =	/* dynamic Turbo channels */
 
 static const struct scanlist staScanTable[] = {
 	{ IEEE80211_MODE_11B,   	X(rcl3) },
-	{ IEEE80211_MODE_11A,   	X(rcl1) },
-	{ IEEE80211_MODE_11A,   	X(rcl2) },
 	{ IEEE80211_MODE_11B,   	X(rcl8) },
 	{ IEEE80211_MODE_11B,   	X(rcl9) },
+	{ IEEE80211_MODE_11B,		X(rcl10) },
+	{ IEEE80211_MODE_11A,   	X(rcl1_active) },
 	{ IEEE80211_MODE_11A,   	X(rcl4) },
+	{ IEEE80211_MODE_11A,   	X(rcl2) },
+	{ IEEE80211_MODE_11A,   	X(rcl1_dfs) },
 #ifdef ATH_TURBO_SCAN
 	{ IEEE80211_MODE_STURBO_A,	X(rcl5) },
 	{ IEEE80211_MODE_STURBO_A,	X(rcl6) },
@@ -732,7 +804,6 @@ static const struct scanlist staScanTable[] = {
 	{ IEEE80211_MODE_TURBO_A,	X(rcl13) },
 #endif /* ATH_TURBO_SCAN */
 	{ IEEE80211_MODE_11A,		X(rcl7) },
-	{ IEEE80211_MODE_11B,		X(rcl10) },
 	{ IEEE80211_MODE_11A,		X(rcl11) },
 #ifdef ATH_TURBO_SCAN
 	{ IEEE80211_MODE_TURBO_G,	X(rcl12) },
@@ -1249,6 +1320,30 @@ select_bss(struct ieee80211_scan_state *ss, struct ieee80211vap *vap, int debug)
 	return selbs;
 }
 
+#ifdef __HAIKU__
+static int
+sta_has_fresh_match(struct ieee80211_scan_state *ss)
+{
+	struct sta_table *st = ss->ss_priv;
+	struct sta_entry *se;
+	int found = 0;
+
+	IEEE80211_SCAN_TABLE_LOCK(st);
+	TAILQ_FOREACH(se, &st->st_entry, se_list) {
+		/* only what the last scan itself saw */
+		if (se->se_notseen != 0)
+			continue;
+		if (ss->ss_nssid == 0 ||
+		    match_ssid(se->base.se_ssid, ss->ss_nssid, ss->ss_ssid)) {
+			found = 1;
+			break;
+		}
+	}
+	IEEE80211_SCAN_TABLE_UNLOCK(st);
+	return found;
+}
+#endif
+
 /*
  * Pick an ap or ibss network to join or find a channel
  * to use to start an ibss network.
@@ -1267,6 +1362,16 @@ sta_pick_bss(struct ieee80211_scan_state *ss, struct ieee80211vap *vap)
 		sta_update_notseen(st);
 		st->st_newscan = 0;
 	}
+#ifdef __HAIKU__
+	if (ss->ss_flags & IEEE80211_SCAN_CHKCACHE) {
+		/*
+		 * A scan-only request asks whether the cache can stand in
+		 * for a scan: only with a result of the last scan, which
+		 * the NOPICK case below does not ask for.
+		 */
+		return sta_has_fresh_match(ss);
+	}
+#endif
 	if (ss->ss_flags & IEEE80211_SCAN_NOPICK) {
 		/*
 		 * Manual/background scan, don't select+join the
