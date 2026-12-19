@@ -4995,6 +4995,9 @@ check_protection(team_id& team, uint32* protection)
 static void
 fill_area_info(struct VMArea* area, area_info* info, size_t size)
 {
+	// clear the bytes after the name and the padding, the info may be
+	// copied to userland
+	memset(info, 0, sizeof(area_info));
 	strlcpy(info->name, area->name, B_OS_NAME_LENGTH);
 	info->area = area->id;
 	info->address = (void*)area->Base();
@@ -6307,7 +6310,8 @@ _user_clone_area(const char* userName, void** userAddress, uint32 addressSpec,
 		return clonedArea;
 
 	if (user_memcpy(userAddress, &address, sizeof(address)) < B_OK) {
-		delete_area(clonedArea);
+		// delete_area() only deletes areas of the kernel
+		vm_delete_area(VMAddressSpace::CurrentID(), clonedArea, false);
 		return B_BAD_ADDRESS;
 	}
 
@@ -6350,7 +6354,8 @@ _user_create_area(const char* userName, void** userAddress, uint32 addressSpec,
 
 	if (area >= B_OK
 		&& user_memcpy(userAddress, &address, sizeof(address)) < B_OK) {
-		delete_area(area);
+		// delete_area() only deletes areas of the kernel
+		vm_delete_area(VMAddressSpace::CurrentID(), area, false);
 		return B_BAD_ADDRESS;
 	}
 
@@ -6407,8 +6412,10 @@ _user_map_file(const char* userName, void** userAddress, uint32 addressSpec,
 	if (area < B_OK)
 		return area;
 
-	if (user_memcpy(userAddress, &address, sizeof(address)) < B_OK)
+	if (user_memcpy(userAddress, &address, sizeof(address)) < B_OK) {
+		vm_delete_area(VMAddressSpace::CurrentID(), area, false);
 		return B_BAD_ADDRESS;
+	}
 
 	return area;
 }
