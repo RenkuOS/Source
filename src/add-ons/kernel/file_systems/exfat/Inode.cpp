@@ -279,8 +279,12 @@ mode_t
 Inode::Mode() const
 {
 	mode_t mode = S_IRUSR | S_IRGRP | S_IROTH;
+	// Windows sets the read-only attribute on customised folders
+	// (desktop.ini) without meaning it; like Linux, only files take it
+	uint16 attributes = fFileEntry.file.Attribs();
 	if (!fVolume->IsReadOnly()
-		&& (fFileEntry.file.Attribs() & EXFAT_ENTRY_ATTRIB_READ_ONLY) == 0)
+		&& ((attributes & EXFAT_ENTRY_ATTRIB_READ_ONLY) == 0
+			|| (attributes & EXFAT_ENTRY_ATTRIB_SUBDIR) != 0))
 		mode |= S_IWUSR | S_IWGRP | S_IWOTH;
 	if (fFileEntry.file.Attribs() & EXFAT_ENTRY_ATTRIB_SUBDIR)
 		mode |= S_IFDIR | S_IXUSR | S_IXGRP | S_IXOTH;

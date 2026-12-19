@@ -818,7 +818,10 @@ exfat_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 		if (grand.held)
 			fill_node(grand.inode, &grand.node, NULL);
 		fill_node(inode, &node, parent.held ? &parent.node : NULL);
-		if (status == B_OK && (mask & B_STAT_MODE) != 0) {
+		// a directory keeps its read-only attribute as it is, see
+		// Inode::Mode()
+		if (status == B_OK && (mask & B_STAT_MODE) != 0
+			&& (node.attributes & EXFAT_ENTRY_ATTRIB_SUBDIR) == 0) {
 			uint16 attributes = node.attributes;
 			if ((stat->st_mode & S_IWUSR) == 0)
 				attributes |= 0x01;
