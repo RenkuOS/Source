@@ -868,6 +868,9 @@ virtio_net_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 
 		case ETHER_SETPROMISC:
 		{
+			if (IS_USER_ADDRESS(buffer) && geteuid() != 0)
+				return B_NOT_ALLOWED;
+
 			TRACE("ioctl: set promisc\n");
 			int32 value;
 			if (length != sizeof(value))
@@ -881,6 +884,9 @@ virtio_net_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 		}
 		case ETHER_NONBLOCK:
 		{
+			if (IS_USER_ADDRESS(buffer) && geteuid() != 0)
+				return B_NOT_ALLOWED;
+
 			TRACE("ioctl: non blocking ? %s\n",
 				info->nonblocking ? "yes" : "no");
 			int32 value;
@@ -893,6 +899,9 @@ virtio_net_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 		}
 		case ETHER_ADDMULTI:
 		{
+			if (IS_USER_ADDRESS(buffer))
+				return B_NOT_ALLOWED;
+
 			uint32 i, multiCount = info->multiCount;
 			ether_address_t address;
 			TRACE("ioctl: add multicast\n");
@@ -926,6 +935,9 @@ virtio_net_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 		}
 		case ETHER_REMMULTI:
 		{
+			if (IS_USER_ADDRESS(buffer))
+				return B_NOT_ALLOWED;
+
 			uint32 i, multiCount = info->multiCount;
 			ether_address_t address;
 			TRACE("ioctl: remove multicast\n");

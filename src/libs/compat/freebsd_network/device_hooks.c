@@ -231,6 +231,9 @@ compat_control(void *cookie, uint32 op, void *arg, size_t length)
 
 		case ETHER_NONBLOCK:
 		{
+			if (IS_USER_ADDRESS(arg) && geteuid() != 0)
+				return B_NOT_ALLOWED;
+
 			int32 value;
 			if (length < 4)
 				return B_BAD_VALUE;
@@ -245,6 +248,9 @@ compat_control(void *cookie, uint32 op, void *arg, size_t length)
 
 		case ETHER_SETPROMISC:
 		{
+			if (IS_USER_ADDRESS(arg) && geteuid() != 0)
+				return B_NOT_ALLOWED;
+
 			int32 value;
 			if (length < 4)
 				return B_BAD_VALUE;
@@ -291,6 +297,9 @@ compat_control(void *cookie, uint32 op, void *arg, size_t length)
 		case ETHER_ADDMULTI:
 		case ETHER_REMMULTI:
 		{
+			if (IS_USER_ADDRESS(arg) && geteuid() != 0)
+				return B_NOT_ALLOWED;
+
 			struct sockaddr_dl address;
 
 			if ((ifp->if_flags & IFF_MULTICAST) == 0)
@@ -337,6 +346,9 @@ compat_control(void *cookie, uint32 op, void *arg, size_t length)
 		}
 
 		case ETHER_SET_LINK_STATE_SEM:
+			if (IS_USER_ADDRESS(arg) && geteuid() != 0)
+				return B_NOT_ALLOWED;
+
 			if (user_memcpy(&ifp->link_state_sem, arg, sizeof(sem_id)) < B_OK) {
 				ifp->link_state_sem = -1;
 				return B_BAD_ADDRESS;
@@ -359,6 +371,9 @@ compat_control(void *cookie, uint32 op, void *arg, size_t length)
 
 		case SIOCGIFSTATS:
 		{
+			if (!IS_KERNEL_ADDRESS(arg))
+				return B_BAD_ADDRESS;
+
 			struct ifreq_stats stats;
 			stats.receive.packets = ifp->if_data.ifi_ipackets;
 			stats.receive.errors = ifp->if_data.ifi_ierrors;
@@ -371,8 +386,6 @@ compat_control(void *cookie, uint32 op, void *arg, size_t length)
 			stats.send.multicast_packets = ifp->if_data.ifi_omcasts;
 			stats.send.dropped = ifp->if_data.ifi_oqdrops;
 			stats.collisions = ifp->if_data.ifi_collisions;
-			// The network stack passes a kernel buffer, a program that opened
-			// the device directly a user one; user_memcpy() handles both.
 			return user_memcpy(arg, &stats, sizeof(stats));
 		}
 
@@ -380,8 +393,11 @@ compat_control(void *cookie, uint32 op, void *arg, size_t length)
 		case SIOCSIFMEDIA:
 		case SIOCSIFMTU:
 		{
-			// The driver accesses the request directly, so give it a kernel
-			// copy, whether it came from the network stack or from userland.
+			if (!IS_KERNEL_ADDRESS(arg))
+				return B_BAD_ADDRESS;
+
+			// The driver accesses the request directly, so give it its own
+			// copy.
 			struct ifreq request;
 			caddr_t data = NULL;
 			if (arg != NULL) {
