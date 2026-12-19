@@ -98,6 +98,7 @@ AddFilesToPackage add-ons kernel file_systems
 	: $(SYSTEM_ADD_ONS_FILE_SYSTEMS) ;
 AddFilesToPackage add-ons kernel generic :
 	ata_adapter
+	bcm2711_mailbox@arm64
 	bios@x86,x86_64
 	dpc
 	dw_axi_dma@riscv64
