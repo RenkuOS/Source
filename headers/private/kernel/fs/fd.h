@@ -7,6 +7,7 @@
 
 
 #include <vfs.h>
+#include <lock.h>
 #include <team.h>
 #include <thread.h>
 
@@ -64,6 +65,10 @@ struct file_descriptor {
 	void	*cookie;
 	int32	open_mode;
 	off_t	pos;
+	bool	atomic_pos;
+		// read(), write() and lseek() hold pos_lock while they use pos
+		// (not for character devices, see get_new_fd())
+	mutex	pos_lock;
 };
 
 
