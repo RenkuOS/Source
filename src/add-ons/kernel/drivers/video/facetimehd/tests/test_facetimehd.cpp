@@ -467,6 +467,46 @@ test_yuyv_to_rgb32()
 }
 
 
+static void
+test_channel_ring_validation()
+{
+	const size_t kBarSize = 0x08000000u; /* 128 MiB S2_MEM BAR */
+
+	/* Valid rings: aligned, non-zero, within BAR */
+	assert(fthd_channel_ring_valid(kBarSize, 0x00800000u, 16));
+	assert(fthd_channel_ring_valid(kBarSize, 0, 1));
+	assert(fthd_channel_ring_valid(kBarSize,
+		(uint32_t)(kBarSize - FTHD_RING_ENTRY_SIZE), 1));
+	assert(fthd_channel_ring_valid(kBarSize,
+		(uint32_t)(kBarSize - 64u * FTHD_RING_ENTRY_SIZE), 64));
+
+	/* Zero ring size or zero BAR size */
+	assert(!fthd_channel_ring_valid(kBarSize, 0x1000, 0));
+	assert(!fthd_channel_ring_valid(0, 0, 1));
+
+	/* Unaligned ring offset */
+	assert(!fthd_channel_ring_valid(kBarSize, 0x1001, 4));
+	assert(!fthd_channel_ring_valid(kBarSize, 0x1002, 4));
+
+	/* Past end of BAR */
+	assert(!fthd_channel_ring_valid(kBarSize, (uint32_t)kBarSize, 1));
+	assert(!fthd_channel_ring_valid(kBarSize,
+		(uint32_t)(kBarSize - FTHD_RING_ENTRY_SIZE + 4), 1));
+	assert(!fthd_channel_ring_valid(kBarSize,
+		(uint32_t)(kBarSize - FTHD_RING_ENTRY_SIZE), 2));
+
+	/* Integer overflow in size * FTHD_RING_ENTRY_SIZE */
+	assert(!fthd_channel_ring_valid(kBarSize, 0x1000, 0x04000000u));
+	assert(!fthd_channel_ring_valid(kBarSize, 0x1000, 0xffffffffu));
+
+	/* Integer overflow in offset + size * FTHD_RING_ENTRY_SIZE */
+	assert(!fthd_channel_ring_valid(kBarSize, 0xffffffc0u, 2));
+	assert(!fthd_channel_ring_valid(kBarSize, 0xfffffffcu, 1));
+
+	printf("PASS: test_channel_ring_validation\n");
+}
+
+
 int
 main()
 {
@@ -474,6 +514,7 @@ main()
 	test_range_allocator_basic_and_coalescing();
 	test_range_allocator_edge_cases_and_stress();
 	test_iommu_helpers();
+	test_channel_ring_validation();
 	test_acpi_cmpe_path_matching();
 	test_calibration_selection();
 	test_crop_and_format();

@@ -301,44 +301,41 @@ dump_device_nodes(int argc, char** argv)
 static void
 publish_directories(const char* subPath)
 {
-	if (subPath[0]) {
-		// we only support the top-level directory for modules
-		return;
-	}
+	if (gBootDevice < 0) {
+		if (subPath[0]) {
+			// we only support the top-level directory for modules
+			return;
+		}
 
-	// Iterate over known new-style driver modules to publish their top-level
-	// /dev/<category> directories (e.g. /dev/video) even when no legacy
-	// driver exists under drivers/dev/<category>.
-	KPath path("drivers");
-	if (path.Append(subPath) != B_OK)
-		return;
+		// we can only iterate over the known modules to find all directories
+		KPath path("drivers");
+		if (path.Append(subPath) != B_OK)
+			return;
 
-	size_t length = strlen(path.Path()) + 1;
-		// account for the separating '/'
+		size_t length = strlen(path.Path()) + 1;
+			// account for the separating '/'
 
-	void* list = open_module_list_etc(path.Path(), "driver_v1");
-	if (list == NULL)
-		return;
-
-	char name[B_FILE_NAME_LENGTH];
-	for (;;) {
+		void* list = open_module_list_etc(path.Path(), "driver_v1");
+		char name[B_FILE_NAME_LENGTH];
 		size_t nameLength = sizeof(name);
-		if (read_next_module_name(list, name, &nameLength) != B_OK)
-			break;
-		if (nameLength <= length)
-			continue;
+		while (read_next_module_name(list, name, &nameLength) == B_OK) {
+			if (nameLength == length)
+				continue;
 
-		char* leaf = name + length;
-		char* end = strchr(leaf, '/');
-		if (end != NULL)
-			end[0] = '\0';
+			char* leaf = name + length;
+			char* end = strchr(leaf, '/');
+			if (end != NULL)
+				end[0] = '\0';
 
-		path.SetTo(subPath);
-		path.Append(leaf);
+			path.SetTo(subPath);
+			path.Append(leaf);
 
-		devfs_publish_directory(path.Path());
+			devfs_publish_directory(path.Path());
+		}
+		close_module_list(list);
+	} else {
+		// TODO: implement module directory traversal!
 	}
-	close_module_list(list);
 }
 
 
@@ -1723,10 +1720,6 @@ device_node::_GetNextDriverPath(void*& cookie, KPath& _path)
 					case PCI_video:
 						_AddPath(*stack, "drivers", "video");
 						break;
-					case PCI_multimedia_other:
-						_AddPath(*stack, "drivers", "video");
-						_AddPath(*stack, "drivers");
-						break;
 					default:
 						_AddPath(*stack, "drivers");
 						break;
@@ -2083,9 +2076,7 @@ device_node::Probe(const char* devicePath, uint32 updateCycle)
 			} else if (!strcmp(devicePath, "graphics")) {
 				matches = type == PCI_display;
 			} else if (!strcmp(devicePath, "video")) {
-				matches = type == PCI_multimedia
-					&& (subType == PCI_video
-						|| subType == PCI_multimedia_other);
+				matches = type == PCI_multimedia && subType == PCI_video;
 			} else if (!strcmp(devicePath, "power")) {
 				matches = type == PCI_data_acquisition;
 			} else if (!strcmp(devicePath, "input")) {

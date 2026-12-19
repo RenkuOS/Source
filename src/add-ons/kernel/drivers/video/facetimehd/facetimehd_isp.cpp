@@ -391,6 +391,9 @@ fthd_irq_handler(void* data)
 {
 	FthdDevice* dev = (FthdDevice*)data;
 
+	if (atomic_get(&dev->irqEnabled) == 0)
+		return B_UNHANDLED_INTERRUPT;
+
 	acquire_spinlock(&dev->ioLock);
 	uint32 pending = fthd_isp_read(dev, ISP_IRQ_STATUS);
 	release_spinlock(&dev->ioLock);
@@ -415,8 +418,13 @@ fthd_irq_worker(void* data)
 		if (status != B_OK || dev->stopWorker)
 			break;
 
+		MutexLocker workerLocker(dev->irqWorkerLock);
+		if (dev->stopWorker || atomic_get(&dev->irqEnabled) == 0)
+			continue;
+
 		int iterations = 0;
-		while (iterations++ < 500 && !dev->stopWorker) {
+		while (iterations++ < 500 && !dev->stopWorker
+				&& atomic_get(&dev->irqEnabled) != 0) {
 			cpu_status state = disable_interrupts();
 			acquire_spinlock(&dev->ioLock);
 			uint32 pending = fthd_isp_read(dev, ISP_IRQ_STATUS);
@@ -450,7 +458,7 @@ fthd_irq_worker(void* data)
 
 		if (iterations >= 500) {
 			FTHD_ERROR("IRQ stuck, leaving interrupts masked\n");
-		} else if (!dev->stopWorker) {
+		} else if (!dev->stopWorker && atomic_get(&dev->irqEnabled) != 0) {
 			dev->pci->write_pci_config(dev->pciDevice, FTHD_PCI_CFG_IRQ_MASK,
 				4, FTHD_PCI_CFG_IRQ_ENABLE_BIT);
 		}
@@ -499,8 +507,7 @@ fthd_isp_cmd(FthdDevice* dev, uint16 opcode, void* payload, uint32 reqLen,
 	}
 
 	if (opcode == CISP_CMD_POWER_DOWN) {
-		MutexLocker allocLocker(dev->allocLock);
-		dev->memAlloc.Free(reqOffset);
+		/* Leave reqOffset quarantined until ISP reset/uninit. */
 		return B_OK;
 	}
 
@@ -508,17 +515,22 @@ fthd_isp_cmd(FthdDevice* dev, uint16 opcode, void* payload, uint32 reqLen,
 	if (status != B_OK) {
 		if (respLen != NULL)
 			*respLen = 0;
-		MutexLocker allocLocker(dev->allocLock);
-		dev->memAlloc.Free(reqOffset);
+		/* Firmware still owns the ring entry and may write a late response;
+		 * keep reqOffset quarantined in memAlloc until ISP reset. */
+		FTHD_ERROR("command 0x%04x timed out; quarantining S2 buffer 0x%"
+			B_PRIx32 "\n", opcode, reqOffset);
 		return status;
 	}
 
 	fthd_mem_copy_from(dev, &hdr, reqOffset, sizeof(hdr));
 	uint32 addrFlags = fthd_mem_read(dev, entry + FTHD_RING_OFF_ADDR_FLAGS);
 	if (respLen != NULL && *respLen > 0 && payload != NULL) {
-		uint32 respOff = (addrFlags & ~3u) + sizeof(hdr);
-		if (fthd_mem_range_valid(dev, respOff, *respLen))
-			fthd_mem_copy_from(dev, payload, respOff, *respLen);
+		uint32 respAddr = addrFlags & ~3u;
+		if (respAddr <= 0xffffffffu - (uint32)sizeof(hdr)) {
+			uint32 respOff = respAddr + (uint32)sizeof(hdr);
+			if (fthd_mem_range_valid(dev, respOff, *respLen))
+				fthd_mem_copy_from(dev, payload, respOff, *respLen);
+		}
 	}
 
 	{
@@ -606,13 +618,26 @@ fthd_parse_channels(FthdDevice* dev, uint32 tableOffset, uint32 numChannels)
 
 	dev->numChannels = numChannels;
 	for (uint32 i = 0; i < numChannels; i++) {
-		uint32 descOff = tableOffset + i * 256;
+		uint32 delta = i * 256u;
+		if (tableOffset > 0xffffffffu - delta) {
+			fthd_free_channels(dev);
+			return B_BAD_DATA;
+		}
+		uint32 descOff = tableOffset + delta;
 		if (!fthd_mem_range_valid(dev, descOff, sizeof(fthd_isp_chan_desc))) {
 			fthd_free_channels(dev);
 			return B_BAD_DATA;
 		}
 		fthd_isp_chan_desc desc;
 		fthd_mem_copy_from(dev, &desc, descOff, sizeof(desc));
+
+		if (!fthd_channel_ring_valid(dev->s2MemSize, desc.offset, desc.size)) {
+			FTHD_ERROR("channel %" B_PRIu32 " has out-of-range ring "
+				"(offset=0x%" B_PRIx32 ", size=%" B_PRIu32 ")\n",
+				i, desc.offset, desc.size);
+			fthd_free_channels(dev);
+			return B_BAD_DATA;
+		}
 
 		FthdChannel* chan = (FthdChannel*)calloc(1, sizeof(FthdChannel));
 		if (chan == NULL) {
@@ -655,61 +680,9 @@ fthd_parse_channels(FthdDevice* dev, uint32 tableOffset, uint32 numChannels)
 }
 
 
-status_t
-fthd_isp_boot(FthdDevice* dev)
+static status_t
+fthd_isp_boot_stage2(FthdDevice* dev)
 {
-	uint8* fwData = NULL;
-	size_t fwSize = 0;
-	status_t status = fthd_load_file("firmware.bin", &fwData, &fwSize);
-	if (status != B_OK) {
-		FTHD_ERROR("firmware.bin not found in data/firmware/facetimehd/\n");
-		return status;
-	}
-
-	if (fwSize > FTHD_S2_FW_REGION_SIZE) {
-		FTHD_ERROR("firmware.bin too large (%" B_PRIuSIZE " bytes)\n", fwSize);
-		free(fwData);
-		return B_BAD_DATA;
-	}
-
-	/* Initialize S2 MEM allocator and reserve first 8 MiB at offset 0 for firmware */
-	{
-		MutexLocker allocLocker(dev->allocLock);
-		uint32 memSize = (uint32)dev->s2MemSize;
-		if (memSize > 0x08000000u)
-			memSize = 0x08000000u;
-		dev->memAlloc.Init(memSize, B_PAGE_SIZE);
-		if (!dev->memAlloc.Alloc(FTHD_S2_FW_REGION_SIZE, &dev->fwMemOffset)
-			|| dev->fwMemOffset != 0) {
-			free(fwData);
-			return B_NO_MEMORY;
-		}
-	}
-
-	fthd_mem_copy_to(dev, dev->fwMemOffset, fwData, fwSize);
-	free(fwData);
-
-	fthd_acpi_enable_sensor(dev);
-
-	fthd_isp_write(dev, ISP_FW_CHAN_CTRL, 0);
-	fthd_isp_write(dev, ISP_FW_QUEUE_CTRL, 0);
-	fthd_isp_write(dev, ISP_FW_SIZE, 0);
-	fthd_isp_write(dev, ISP_FW_HEAP_SIZE, 0);
-	fthd_isp_write(dev, ISP_FW_HEAP_ADDR, 0);
-	fthd_isp_write(dev, ISP_FW_HEAP_SIZE2, 0);
-	fthd_isp_write(dev, ISP_REG_C3018, 0);
-	fthd_isp_write(dev, ISP_REG_C301C, 0);
-	fthd_isp_write(dev, ISP_IRQ_CLEAR, 0xffffffffu);
-
-	for (uint32 off = ISP_FW_CHAN_START; off <= ISP_FW_CHAN_END; off += 8) {
-		fthd_isp_write(dev, off, 0xffffffffu);
-		fthd_isp_write(dev, off + 4, 0);
-	}
-
-	/* Release ISP core from reset */
-	fthd_isp_write(dev, ISP_REG_40008, 0x80000000u);
-	fthd_isp_write(dev, ISP_REG_40004, 0x1);
-
 	int retries;
 	for (retries = 0; retries < 1000; retries++) {
 		if ((fthd_isp_read(dev, ISP_IRQ_STATUS) & ISP_IRQ_PENDING_MASK) != 0)
@@ -724,7 +697,12 @@ fthd_isp_boot(FthdDevice* dev)
 	fthd_isp_write(dev, ISP_IRQ_CLEAR, 0xffffffffu);
 
 	uint32 numChannels = fthd_isp_read(dev, ISP_FW_CHAN_CTRL);
-	uint32 queueSize = fthd_isp_read(dev, ISP_FW_QUEUE_CTRL) + 1;
+	uint32 rawQueueSize = fthd_isp_read(dev, ISP_FW_QUEUE_CTRL);
+	if (rawQueueSize == 0xffffffffu) {
+		FTHD_ERROR("ISP firmware reported invalid queue size\n");
+		return B_BAD_DATA;
+	}
+	uint32 queueSize = rawQueueSize + 1;
 	uint32 heapSize = fthd_isp_read(dev, ISP_FW_HEAP_SIZE);
 
 	FTHD_TRACE("ISP woke: %" B_PRIu32 " channels, queue %" B_PRIu32
@@ -789,7 +767,7 @@ fthd_isp_boot(FthdDevice* dev)
 	}
 
 	uint32 tableOffset = fthd_isp_read(dev, ISP_FW_CHAN_CTRL);
-	status = fthd_parse_channels(dev, tableOffset, numChannels);
+	status_t status = fthd_parse_channels(dev, tableOffset, numChannels);
 	if (status != B_OK)
 		return status;
 
@@ -809,8 +787,72 @@ fthd_isp_boot(FthdDevice* dev)
 	}
 	if (retries >= 1000) {
 		FTHD_ERROR("ISP magic handshake timeout\n");
-		fthd_free_channels(dev);
 		return B_TIMED_OUT;
+	}
+
+	return B_OK;
+}
+
+
+status_t
+fthd_isp_boot(FthdDevice* dev)
+{
+	uint8* fwData = NULL;
+	size_t fwSize = 0;
+	status_t status = fthd_load_file("firmware.bin", &fwData, &fwSize);
+	if (status != B_OK) {
+		FTHD_ERROR("firmware.bin not found in data/firmware/facetimehd/\n");
+		return status;
+	}
+
+	if (fwSize > FTHD_S2_FW_REGION_SIZE) {
+		FTHD_ERROR("firmware.bin too large (%" B_PRIuSIZE " bytes)\n", fwSize);
+		free(fwData);
+		return B_BAD_DATA;
+	}
+
+	/* Initialize S2 MEM allocator and reserve first 8 MiB at offset 0 for firmware */
+	{
+		MutexLocker allocLocker(dev->allocLock);
+		uint32 memSize = (uint32)dev->s2MemSize;
+		if (memSize > 0x08000000u)
+			memSize = 0x08000000u;
+		dev->memAlloc.Init(memSize, B_PAGE_SIZE);
+		if (!dev->memAlloc.Alloc(FTHD_S2_FW_REGION_SIZE, &dev->fwMemOffset)
+			|| dev->fwMemOffset != 0) {
+			free(fwData);
+			return B_NO_MEMORY;
+		}
+	}
+
+	fthd_mem_copy_to(dev, dev->fwMemOffset, fwData, fwSize);
+	free(fwData);
+
+	fthd_acpi_enable_sensor(dev);
+
+	fthd_isp_write(dev, ISP_FW_CHAN_CTRL, 0);
+	fthd_isp_write(dev, ISP_FW_QUEUE_CTRL, 0);
+	fthd_isp_write(dev, ISP_FW_SIZE, 0);
+	fthd_isp_write(dev, ISP_FW_HEAP_SIZE, 0);
+	fthd_isp_write(dev, ISP_FW_HEAP_ADDR, 0);
+	fthd_isp_write(dev, ISP_FW_HEAP_SIZE2, 0);
+	fthd_isp_write(dev, ISP_REG_C3018, 0);
+	fthd_isp_write(dev, ISP_REG_C301C, 0);
+	fthd_isp_write(dev, ISP_IRQ_CLEAR, 0xffffffffu);
+
+	for (uint32 off = ISP_FW_CHAN_START; off <= ISP_FW_CHAN_END; off += 8) {
+		fthd_isp_write(dev, off, 0xffffffffu);
+		fthd_isp_write(dev, off + 4, 0);
+	}
+
+	/* Release ISP core from reset */
+	fthd_isp_write(dev, ISP_REG_40008, 0x80000000u);
+	fthd_isp_write(dev, ISP_REG_40004, 0x1);
+
+	status = fthd_isp_boot_stage2(dev);
+	if (status != B_OK) {
+		fthd_isp_uninit(dev);
+		return status;
 	}
 
 	FTHD_TRACE("ISP firmware booted successfully\n");

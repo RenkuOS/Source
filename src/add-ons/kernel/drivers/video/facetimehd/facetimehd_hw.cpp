@@ -6,6 +6,8 @@
 
 #include "facetimehd_priv.h"
 
+#include <util/AutoLock.h>
+
 
 static uint32
 lcg_next(uint32* state)
@@ -426,6 +428,8 @@ fthd_hw_disable_aspm(FthdDevice* dev)
 void
 fthd_hw_irq_enable(FthdDevice* dev)
 {
+	MutexLocker workerLocker(dev->irqWorkerLock);
+	atomic_set(&dev->irqEnabled, 1);
 	fthd_isp_write(dev, ISP_IRQ_ENABLE, 0xf8);
 	dev->pci->write_pci_config(dev->pciDevice, FTHD_PCI_CFG_IRQ_MASK, 4,
 		FTHD_PCI_CFG_IRQ_ENABLE_BIT);
@@ -435,7 +439,13 @@ fthd_hw_irq_enable(FthdDevice* dev)
 void
 fthd_hw_irq_disable(FthdDevice* dev)
 {
+	atomic_set(&dev->irqEnabled, 0);
 	fthd_isp_write(dev, ISP_IRQ_ENABLE, 0);
+	dev->pci->write_pci_config(dev->pciDevice, FTHD_PCI_CFG_IRQ_MASK, 4, 0);
+
+	/* Synchronize with any in-flight IRQ worker burst so it cannot touch
+	 * channels or unmask PCI interrupts after this returns. */
+	MutexLocker workerLocker(dev->irqWorkerLock);
 	dev->pci->write_pci_config(dev->pciDevice, FTHD_PCI_CFG_IRQ_MASK, 4, 0);
 }
 

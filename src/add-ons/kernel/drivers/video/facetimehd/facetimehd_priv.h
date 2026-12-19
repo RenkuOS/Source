@@ -58,6 +58,8 @@ uint32_t	fthd_ae_min_fps(uint32_t targetFpsQ8, bool autoPriority);
 uint32_t	fthd_iommu_map_entry_count(uint32_t pageCount);
 uint32_t	fthd_iommu_isp_address(uint32_t slot);
 bool		fthd_iommu_phys_to_pfn(uint64_t physAddr, uint32_t* outPfn);
+bool		fthd_channel_ring_valid(size_t s2MemSize, uint32_t offset,
+				uint32_t size);
 bool		fthd_acpi_is_cmpe_path(const char* path);
 int32_t		fthd_clamp_control_value(int32_t value);
 uint32_t	fthd_clamp_fps(uint32_t fps);
@@ -149,7 +151,9 @@ struct FthdDevice {
 	uint32					irq;
 	bool					msiEnabled;
 	bool					irqInstalled;
+	int32					irqEnabled;
 	spinlock				ioLock;
+	mutex					irqWorkerLock;
 	sem_id					irqWorkSem;
 	thread_id				irqWorkerThread;
 	volatile bool			stopWorker;

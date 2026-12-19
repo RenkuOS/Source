@@ -264,6 +264,22 @@ fthd_iommu_phys_to_pfn(uint64_t physAddr, uint32_t* outPfn)
 
 
 bool
+fthd_channel_ring_valid(size_t s2MemSize, uint32_t offset, uint32_t size)
+{
+	if (size == 0 || (offset & 3u) != 0)
+		return false;
+	if (size > 0xffffffffu / FTHD_RING_ENTRY_SIZE)
+		return false;
+	uint32_t byteSize = size * FTHD_RING_ENTRY_SIZE;
+	if (offset > 0xffffffffu - byteSize)
+		return false;
+	if ((size_t)offset > s2MemSize)
+		return false;
+	return (size_t)byteSize <= s2MemSize - (size_t)offset;
+}
+
+
+bool
 fthd_acpi_is_cmpe_path(const char* path)
 {
 	if (path == NULL)

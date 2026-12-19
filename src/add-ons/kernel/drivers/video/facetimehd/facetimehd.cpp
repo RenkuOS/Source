@@ -498,7 +498,10 @@ fthd_init_driver(device_node* node, void** _driverCookie)
 	dev->ispIoArea = -1;
 	dev->irqWorkSem = -1;
 	dev->irqWorkerThread = -1;
+	dev->irqEnabled = 0;
 	dev->frameReadySem = -1;
+	for (uint32 i = 0; i < FTHD_FRAME_BUFFERS; i++)
+		dev->buffers[i].area = -1;
 	dev->ddrModel = 4;
 	dev->ddrSpeed = 450;
 	dev->activeWidth = FACETIMEHD_DEFAULT_WIDTH;
@@ -518,6 +521,7 @@ fthd_init_driver(device_node* node, void** _driverCookie)
 	mutex_init(&dev->lock, "facetimehd lock");
 	mutex_init(&dev->cmdLock, "facetimehd cmd");
 	mutex_init(&dev->allocLock, "facetimehd alloc");
+	mutex_init(&dev->irqWorkerLock, "facetimehd irq worker");
 
 	device_node* parent = sDeviceManager->get_parent_node(node);
 	status_t status = sDeviceManager->get_driver(parent,
@@ -627,6 +631,7 @@ err_bars:
 	if (dev->s2IoArea >= 0)
 		delete_area(dev->s2IoArea);
 err_mutex:
+	mutex_destroy(&dev->irqWorkerLock);
 	mutex_destroy(&dev->allocLock);
 	mutex_destroy(&dev->cmdLock);
 	mutex_destroy(&dev->lock);
@@ -684,6 +689,7 @@ fthd_uninit_driver(void* driverCookie)
 	if (dev->s2IoArea >= 0)
 		delete_area(dev->s2IoArea);
 
+	mutex_destroy(&dev->irqWorkerLock);
 	mutex_destroy(&dev->allocLock);
 	mutex_destroy(&dev->cmdLock);
 	mutex_destroy(&dev->lock);

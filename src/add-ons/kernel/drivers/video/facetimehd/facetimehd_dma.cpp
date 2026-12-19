@@ -117,12 +117,16 @@ fthd_dma_alloc_buffers(FthdDevice* dev)
 	if (alignedSize == 0)
 		return B_BAD_VALUE;
 
-	/* Reset completed frame queue */
+	/* Reset completed frame queue and buffer state */
 	cpu_status state = disable_interrupts();
 	acquire_spinlock(&dev->frameQueueLock);
 	dev->doneHead = 0;
 	dev->doneTail = 0;
 	dev->doneCount = 0;
+	dev->bufferCount = 0;
+	dev->frameSequence = 0;
+	for (uint32 i = 0; i < FTHD_FRAME_BUFFERS; i++)
+		dev->buffers[i].state = FTHD_BUF_FREE;
 	release_spinlock(&dev->frameQueueLock);
 	restore_interrupts(state);
 
@@ -130,9 +134,6 @@ fthd_dma_alloc_buffers(FthdDevice* dev)
 	while (acquire_sem_etc(dev->frameReadySem, 1, B_RELATIVE_TIMEOUT, 0)
 			== B_OK) {
 	}
-
-	dev->bufferCount = 0;
-	dev->frameSequence = 0;
 
 	for (uint32 i = 0; i < FTHD_FRAME_BUFFERS; i++) {
 		FthdFrameBuffer* buf = &dev->buffers[i];
@@ -158,17 +159,19 @@ fthd_dma_alloc_buffers(FthdDevice* dev)
 			return status;
 		}
 
+		bool descAllocated = false;
 		{
 			MutexLocker allocLocker(dev->allocLock);
-			if (!dev->memAlloc.Alloc(FTHD_DMA_DESC_LIST_SIZE,
-					&buf->descOffset)) {
-				fthd_iommu_unmap(dev, buf->iommuSlot, buf->iommuPages);
-				buf->iommuPages = 0;
-				delete_area(buf->area);
-				buf->area = -1;
-				fthd_dma_free_buffers(dev);
-				return B_NO_MEMORY;
-			}
+			descAllocated = dev->memAlloc.Alloc(FTHD_DMA_DESC_LIST_SIZE,
+				&buf->descOffset);
+		}
+		if (!descAllocated) {
+			fthd_iommu_unmap(dev, buf->iommuSlot, buf->iommuPages);
+			buf->iommuPages = 0;
+			delete_area(buf->area);
+			buf->area = -1;
+			fthd_dma_free_buffers(dev);
+			return B_NO_MEMORY;
 		}
 
 		memset(&buf->descList, 0, sizeof(buf->descList));
@@ -179,8 +182,12 @@ fthd_dma_alloc_buffers(FthdDevice* dev)
 		buf->descList.desc[0].addr0 = fthd_iommu_isp_address(buf->iommuSlot);
 		buf->descList.desc[0].tag = (uint64)i;
 
+		state = disable_interrupts();
+		acquire_spinlock(&dev->frameQueueLock);
 		buf->state = FTHD_BUF_IDLE;
 		dev->bufferCount++;
+		release_spinlock(&dev->frameQueueLock);
+		restore_interrupts(state);
 	}
 
 	return B_OK;
@@ -190,11 +197,26 @@ fthd_dma_alloc_buffers(FthdDevice* dev)
 void
 fthd_dma_free_buffers(FthdDevice* dev)
 {
+	bool allocated[FTHD_FRAME_BUFFERS];
+
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&dev->frameQueueLock);
+	dev->bufferCount = 0;
+	dev->doneHead = 0;
+	dev->doneTail = 0;
+	dev->doneCount = 0;
 	for (uint32 i = 0; i < FTHD_FRAME_BUFFERS; i++) {
-		FthdFrameBuffer* buf = &dev->buffers[i];
-		if (buf->state == FTHD_BUF_FREE)
+		allocated[i] = (dev->buffers[i].state != FTHD_BUF_FREE);
+		dev->buffers[i].state = FTHD_BUF_FREE;
+	}
+	release_spinlock(&dev->frameQueueLock);
+	restore_interrupts(state);
+
+	for (uint32 i = 0; i < FTHD_FRAME_BUFFERS; i++) {
+		if (!allocated[i])
 			continue;
 
+		FthdFrameBuffer* buf = &dev->buffers[i];
 		if (buf->descOffset != 0) {
 			MutexLocker allocLocker(dev->allocLock);
 			dev->memAlloc.Free(buf->descOffset);
@@ -209,21 +231,27 @@ fthd_dma_free_buffers(FthdDevice* dev)
 			buf->area = -1;
 		}
 		buf->virtAddr = NULL;
-		buf->state = FTHD_BUF_FREE;
 	}
-	dev->bufferCount = 0;
 }
 
 
 status_t
 fthd_dma_requeue_buffer(FthdDevice* dev, uint32 index)
 {
-	if (index >= dev->bufferCount)
+	FthdFrameBuffer* buf = NULL;
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&dev->frameQueueLock);
+	if (index < dev->bufferCount) {
+		buf = &dev->buffers[index];
+		buf->state = FTHD_BUF_HW_QUEUED;
+	}
+	release_spinlock(&dev->frameQueueLock);
+	restore_interrupts(state);
+
+	if (buf == NULL)
 		return B_BAD_VALUE;
 
-	FthdFrameBuffer* buf = &dev->buffers[index];
 	buf->descList.field0 = 1;
-	buf->state = FTHD_BUF_HW_QUEUED;
 
 	fthd_mem_copy_to(dev, buf->descOffset, &buf->descList,
 		sizeof(buf->descList));
@@ -233,13 +261,23 @@ fthd_dma_requeue_buffer(FthdDevice* dev, uint32 index)
 	status_t status = fthd_ring_send(dev, dev->chanBufH2T, buf->descOffset,
 		FTHD_DMA_DESC_LIST_SIZE, 0x30000000u, &entry);
 	if (status != B_OK) {
-		buf->state = FTHD_BUF_IDLE;
+		state = disable_interrupts();
+		acquire_spinlock(&dev->frameQueueLock);
+		if (index < dev->bufferCount && buf->state == FTHD_BUF_HW_QUEUED)
+			buf->state = FTHD_BUF_IDLE;
+		release_spinlock(&dev->frameQueueLock);
+		restore_interrupts(state);
 		return status;
 	}
 
 	status = fthd_ring_wait(dev, dev->chanBufH2T, entry, 2000000);
 	if (status != B_OK) {
-		buf->state = FTHD_BUF_IDLE;
+		state = disable_interrupts();
+		acquire_spinlock(&dev->frameQueueLock);
+		if (index < dev->bufferCount && buf->state == FTHD_BUF_HW_QUEUED)
+			buf->state = FTHD_BUF_IDLE;
+		release_spinlock(&dev->frameQueueLock);
+		restore_interrupts(state);
 		return status;
 	}
 
@@ -272,33 +310,34 @@ fthd_dma_handle_t2h(FthdDevice* dev, uint32 descOffset)
 	if (count > 4)
 		count = 4;
 
+	bigtime_t now = system_time();
 	for (uint32 i = 0; i < count; i++) {
 		uint64 tag = list.desc[i].tag;
-		if (tag >= dev->bufferCount)
-			continue;
-
-		uint32 idx = (uint32)tag;
-		FthdFrameBuffer* buf = &dev->buffers[idx];
-		if (buf->state != FTHD_BUF_HW_QUEUED)
-			continue;
-
-		buf->sequence = dev->frameSequence++;
-		buf->timestamp = system_time();
-		buf->state = FTHD_BUF_DONE;
+		bool wakeReader = false;
 
 		cpu_status state = disable_interrupts();
 		acquire_spinlock(&dev->frameQueueLock);
-		if (dev->doneCount < FTHD_FRAME_BUFFERS) {
-			dev->doneQueue[dev->doneTail] = (int32)idx;
-			dev->doneTail = (dev->doneTail + 1) % FTHD_FRAME_BUFFERS;
-			dev->doneCount++;
-			release_spinlock(&dev->frameQueueLock);
-			restore_interrupts(state);
-			release_sem_etc(dev->frameReadySem, 1, B_DO_NOT_RESCHEDULE);
-		} else {
-			release_spinlock(&dev->frameQueueLock);
-			restore_interrupts(state);
+		if (tag < dev->bufferCount) {
+			uint32 idx = (uint32)tag;
+			FthdFrameBuffer* buf = &dev->buffers[idx];
+			if (buf->state == FTHD_BUF_HW_QUEUED) {
+				buf->sequence = dev->frameSequence++;
+				buf->timestamp = now;
+				buf->state = FTHD_BUF_DONE;
+
+				if (dev->doneCount < FTHD_FRAME_BUFFERS) {
+					dev->doneQueue[dev->doneTail] = (int32)idx;
+					dev->doneTail = (dev->doneTail + 1) % FTHD_FRAME_BUFFERS;
+					dev->doneCount++;
+					wakeReader = true;
+				}
+			}
 		}
+		release_spinlock(&dev->frameQueueLock);
+		restore_interrupts(state);
+
+		if (wakeReader)
+			release_sem_etc(dev->frameReadySem, 1, B_DO_NOT_RESCHEDULE);
 	}
 }
 
@@ -322,6 +361,10 @@ fthd_dma_dequeue_frame(FthdDevice* dev, facetimehd_frame* frame, bool kernelDst)
 		return B_INTERRUPTED;
 
 	int32 idx = -1;
+	uint8* virtAddr = NULL;
+	uint32 sequence = 0;
+	bigtime_t timestamp = 0;
+
 	cpu_status state = disable_interrupts();
 	acquire_spinlock(&dev->frameQueueLock);
 	if (dev->doneCount > 0) {
@@ -329,42 +372,54 @@ fthd_dma_dequeue_frame(FthdDevice* dev, facetimehd_frame* frame, bool kernelDst)
 		dev->doneHead = (dev->doneHead + 1) % FTHD_FRAME_BUFFERS;
 		dev->doneCount--;
 	}
+	if (idx >= 0 && (uint32)idx < dev->bufferCount) {
+		FthdFrameBuffer* buf = &dev->buffers[idx];
+		if (buf->virtAddr != NULL && buf->state == FTHD_BUF_DONE) {
+			virtAddr = buf->virtAddr;
+			sequence = buf->sequence;
+			timestamp = buf->timestamp;
+		} else {
+			idx = -1;
+		}
+	} else {
+		idx = -1;
+	}
 	release_spinlock(&dev->frameQueueLock);
 	restore_interrupts(state);
 
-	if (idx < 0 || (uint32)idx >= dev->bufferCount)
-		return B_ERROR;
-
-	FthdFrameBuffer* buf = &dev->buffers[idx];
-	if (buf->virtAddr == NULL || buf->state != FTHD_BUF_DONE)
+	if (idx < 0 || virtAddr == NULL)
 		return B_ERROR;
 
 	size_t copySize = dev->frameSize;
 	if (copySize > frame->buffer_size)
 		copySize = frame->buffer_size;
 
+	status = B_OK;
 	if (kernelDst) {
-		memcpy(frame->data, buf->virtAddr, copySize);
+		memcpy(frame->data, virtAddr, copySize);
 	} else {
-		if (!fthd_is_user_range(frame->data, copySize)) {
-			buf->state = FTHD_BUF_IDLE;
-			if (dev->streaming)
-				fthd_dma_requeue_buffer(dev, (uint32)idx);
-			return B_BAD_ADDRESS;
-		}
-		status = user_memcpy(frame->data, buf->virtAddr, copySize);
-		if (status != B_OK) {
-			buf->state = FTHD_BUF_IDLE;
-			if (dev->streaming)
-				fthd_dma_requeue_buffer(dev, (uint32)idx);
-			return status;
-		}
+		if (!fthd_is_user_range(frame->data, copySize))
+			status = B_BAD_ADDRESS;
+		else
+			status = user_memcpy(frame->data, virtAddr, copySize);
+	}
+
+	state = disable_interrupts();
+	acquire_spinlock(&dev->frameQueueLock);
+	if ((uint32)idx < dev->bufferCount)
+		dev->buffers[idx].state = FTHD_BUF_IDLE;
+	release_spinlock(&dev->frameQueueLock);
+	restore_interrupts(state);
+
+	if (status != B_OK) {
+		if (dev->streaming)
+			fthd_dma_requeue_buffer(dev, (uint32)idx);
+		return status;
 	}
 
 	frame->bytes_used = copySize;
-	frame->sequence = buf->sequence;
-	frame->timestamp = buf->timestamp;
-	buf->state = FTHD_BUF_IDLE;
+	frame->sequence = sequence;
+	frame->timestamp = timestamp;
 
 	if (dev->streaming)
 		fthd_dma_requeue_buffer(dev, (uint32)idx);
