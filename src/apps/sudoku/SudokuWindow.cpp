@@ -6,6 +6,7 @@
 
 #include "SudokuWindow.h"
 
+#include <math.h>
 #include <stdio.h>
 
 #include <Alert.h>
@@ -154,10 +155,18 @@ SudokuWindow::SudokuWindow()
 
 	BRect frame;
 	if (settings.FindRect("window frame", &frame) == B_OK) {
+		if (settings.GetBool("window size at 100%")) {
+			// the size is saved at 100%, older settings have it in pixels
+			const float scaling = ui_scale();
+			frame.right = roundf(frame.left
+				+ (frame.Width() + 1) * scaling - 1);
+			frame.bottom = roundf(frame.top
+				+ (frame.Height() + 1) * scaling - 1);
+		}
 		MoveTo(frame.LeftTop());
 		ResizeTo(frame.Width(), frame.Height());
 	} else {
-		float scaling = std::max(1.0f, be_plain_font->Size() / 12.0f);
+		float scaling = ui_scale();
 		ResizeTo(Frame().Width() * scaling, Frame().Height() * scaling);
 	}
 
@@ -342,8 +351,16 @@ SudokuWindow::_SaveSettings()
 	if (status != B_OK)
 		return status;
 
+	// the size at 100%, the position on screen
+	BRect frame = Frame();
+	const float scaling = ui_scale();
+	frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+	frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+
 	BMessage settings('sudo');
-	status = settings.AddRect("window frame", Frame());
+	status = settings.AddRect("window frame", frame);
+	if (status == B_OK)
+		status = settings.AddBool("window size at 100%", true);
 	if (status == B_OK)
 		status = fSudokuView->SaveState(settings);
 	if (status == B_OK && fStoredState != NULL)

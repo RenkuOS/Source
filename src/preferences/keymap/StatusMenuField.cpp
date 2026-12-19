@@ -98,9 +98,11 @@ StatusMenuItem::GetContentSize(float* _width, float* _height)
 	float height;
 	BMenuItem::GetContentSize(&width, &height);
 
-	// prevent label from drawing over icon
+	// leave room for the icon next to the label, also when there is no
+	// icon now; not from the menu's width, or the menu could never become
+	// narrower again
 	if (_width != NULL)
-		*_width = Menu()->Bounds().Width() - IconRect().Width() - Spacing() * 4;
+		*_width = width + Spacing() + IconSize().Width() + 1;
 
 	if (_height != NULL)
 		*_height = height;
@@ -164,6 +166,37 @@ StatusMenuField::~StatusMenuField()
 {
 	delete fStopIcon;
 	delete fWarnIcon;
+}
+
+
+void
+StatusMenuField::MessageReceived(BMessage* message)
+{
+	if (message->what == B_FONTS_UPDATED) {
+		// make the icons again at the new size
+		const BRect iconRect = _IconRect();
+		if ((fStopIcon != NULL && fStopIcon->Bounds() != iconRect)
+			|| (fWarnIcon != NULL && fWarnIcon->Bounds() != iconRect)) {
+			StatusMenuItem* item = dynamic_cast<StatusMenuItem*>(MenuItem());
+			bool showsStop = item != NULL && item->Icon() != NULL
+				&& item->Icon() == fStopIcon;
+			bool showsWarn = item != NULL && item->Icon() != NULL
+				&& item->Icon() == fWarnIcon;
+
+			delete fStopIcon;
+			delete fWarnIcon;
+			fStopIcon = NULL;
+			fWarnIcon = NULL;
+			_FillIcons();
+
+			if (showsStop)
+				ShowStopIcon(true);
+			else if (showsWarn)
+				ShowWarnIcon(true);
+		}
+	}
+
+	BMenuField::MessageReceived(message);
 }
 
 

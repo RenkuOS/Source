@@ -594,10 +594,10 @@ Desktop::Init()
 			HWInterface()->SetBrightness(stored->brightness);
 	}
 
-	// now that the mode is set, see if we should increase the default font size
+	// now that the mode is set, pick a scale for high resolution screens
 	if (fSettings->DefaultPlainFont() == *gFontManager->DefaultPlainFont()
 			&& !fSettings->DidLoadFontSettings()) {
-		float fontSize = fSettings->DefaultPlainFont().Size();
+		float scale = 1.0f;
 		gScreenManager->Lock();
 		Screen* screen = gScreenManager->ScreenAt(0);
 		if (screen != NULL) {
@@ -605,17 +605,13 @@ Desktop::Init()
 			screen->GetMode(mode);
 
 			if (mode.virtual_width > 3840 && mode.virtual_height > 2160)
-				fontSize *= 2.0f;
+				scale = 2.0f;
 			else if (mode.virtual_width > 1920 && mode.virtual_height > 1080)
-				fontSize *= 1.5f;
+				scale = 1.5f;
 		}
 		gScreenManager->Unlock();
 
-		// modify settings without saving them
-		const_cast<ServerFont&>(fSettings->DefaultPlainFont()).SetSize(fontSize);
-		const_cast<ServerFont&>(fSettings->DefaultBoldFont()).SetSize(fontSize);
-		const_cast<ServerFont&>(fSettings->DefaultFixedFont()).SetSize(fontSize);
-		const_cast<menu_info&>(fSettings->MenuInfo()).font_size = fontSize;
+		fSettings->SetUIScale(scale, false);
 	}
 
 #if 1
@@ -629,7 +625,7 @@ Desktop::Init()
 	}
 #endif
 
-	fCursorManager.InitializeCursors(fSettings->DefaultBoldFont().Size() / 12.0f);
+	fCursorManager.InitializeCursors(gUIScale);
 
 	fVirtualScreen.HWInterface()->MoveCursorTo(
 		fVirtualScreen.Frame().Width() / 2,
@@ -784,6 +780,8 @@ Desktop::SetCursor(ServerCursor* newCursor)
 
 	if (newCursor == NULL)
 		newCursor = fCursorManager.GetCursor(B_CURSOR_ID_SYSTEM_DEFAULT);
+	else
+		newCursor = fCursorManager.CurrentCursorFor(newCursor);
 
 	if (newCursor == fCursor)
 		return;
@@ -807,6 +805,7 @@ Desktop::SetManagementCursor(ServerCursor* newCursor)
 {
 	AutoWriteLocker _(fWindowLock);
 
+	newCursor = fCursorManager.CurrentCursorFor(newCursor);
 	if (newCursor == fManagementCursor)
 		return;
 
@@ -2096,7 +2095,12 @@ Desktop::FontsChanged(Window* window)
 
 	RebuildAndRedrawAfterWindowChange(window, dirty);
 
-	fCursorManager.InitializeCursors(fSettings->DefaultBoldFont().Size() / 12.0f);
+	if (fCursorManager.InitializeCursors(gUIScale)) {
+		// The cursors shown still have the old scale; replace them
+		SetCursor(fCursor.Get());
+		if (fManagementCursor.IsSet())
+			SetManagementCursor(fManagementCursor.Get());
+	}
 }
 
 
