@@ -20,9 +20,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <cpu.h>
 #include <kernel.h>
 #include <fs/devfs.h>
 #include <syscall_restart.h>
+#include <usb_ioctl.h>
 #include <util/AutoLock.h>
 
 #include "IOSchedulerSimple.h"
@@ -1284,6 +1286,24 @@ usb_disk_update_capacity(device_lun *lun)
 		dma_restrictions restrictions = {};
 		restrictions.high_address = UINT32_MAX;
 		restrictions.max_transfer_size = maxTransferSize;
+
+		// The I/O is done on physical vectors. If the controller reaches less
+		// than 4 GiB (the Raspberry Pi 4's xHCI: 3 GiB), the DMAResource
+		// bounces whatever lies above its limit.
+		usb_dma_high_address dmaLimit = {};
+		dmaLimit.device = lun->device->device;
+		if (gUSBModule->usb_ioctl(USB_IOCTL_GET_DMA_HIGH_ADDRESS, &dmaLimit,
+				sizeof(dmaLimit)) == B_OK && dmaLimit.high_address != 0
+			&& dmaLimit.high_address < restrictions.high_address) {
+			restrictions.high_address = dmaLimit.high_address;
+		}
+
+		// Where the controller doesn't snoop the CPU caches, the cache
+		// maintenance around a transfer works on whole cache lines, so the
+		// data must not share a line with other memory: bounce misaligned
+		// vectors (file and block cache I/O is aligned anyway).
+		if (lun->block_size >= CACHE_LINE_SIZE)
+			restrictions.alignment = CACHE_LINE_SIZE;
 
 		DMAResource* dmaResource = new DMAResource;
 		result = dmaResource->Init(restrictions, lun->block_size, 1, 1);

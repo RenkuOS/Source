@@ -127,7 +127,8 @@ public:
 	static	status_t			AddTo(Stack *stack);
 
 								XHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stack *stack,
-									device_node* node, bool trbPrefetchQuirk);
+									device_node* node, bool trbPrefetchQuirk,
+									phys_addr_t dmaHighAddress);
 								~XHCI();
 
 	virtual	const char *		TypeName() const { return "xhci"; }
@@ -214,6 +215,10 @@ private:
 			void				FinishTransfers();
 
 			// Descriptor management
+			status_t			_AllocateChunk(void** logicalAddress,
+									phys_addr_t* physicalAddress, size_t size);
+			status_t			_FreeChunk(void* logicalAddress,
+									phys_addr_t physicalAddress, size_t size);
 			xhci_td *			CreateDescriptor(uint32 trbCount,
 									uint32 bufferCount, size_t bufferSize);
 			void				FreeDescriptor(xhci_td *descriptor);
@@ -299,6 +304,12 @@ private:
 			bool				fBayTrail;
 			uint32				fTrbPad;
 			uint32				fRingStride;
+
+			// Exclusive end of the controller's DMA window, 0 if it is not
+			// restricted beyond 4 GiB; fAllocator is then NULL and the stack's
+			// chunk allocator is used.
+			phys_addr_t			fDmaHighAddress;
+			PhysicalMemoryAllocator* fAllocator;
 
 			area_id				fErstArea;
 			xhci_erst_element *	fErst;

@@ -26,6 +26,7 @@
 #include <vm/vm.h>
 
 #include "xhci.h"
+#include "PhysicalMemoryAllocator.h"
 #ifdef __riscv
 #include "xhci_jh7110.h"
 #endif
@@ -129,6 +130,7 @@ typedef struct {
 
 	pci_info pciinfo;
 	bool trb_prefetch_quirk;
+	phys_addr_t dma_high_address;
 
 	device_node* node;
 	device_node* driver_node;
@@ -183,6 +185,100 @@ xhci_acpi_parse_crs(ACPI_RESOURCE* resource, void* context)
 }
 
 
+// The _DMA object of the controller's ACPI parent: the part of the CPU's
+// physical address space the controller can reach. On the Raspberry Pi 4
+// (SCB0) that is the first 3 GiB.
+struct xhci_acpi_dma {
+	uint32		count;
+	uint64		minimum;
+	uint64		translation;
+	uint64		length;
+};
+
+
+static acpi_status
+xhci_acpi_parse_dma(ACPI_RESOURCE* resource, void* context)
+{
+	xhci_acpi_dma* dma = (xhci_acpi_dma*)context;
+	switch (resource->Type) {
+		case ACPI_RESOURCE_TYPE_ADDRESS32:
+			if (resource->Data.Address32.ResourceType != ACPI_MEMORY_RANGE)
+				break;
+			dma->minimum = resource->Data.Address32.Address.Minimum;
+			dma->translation
+				= resource->Data.Address32.Address.TranslationOffset;
+			dma->length = resource->Data.Address32.Address.AddressLength;
+			dma->count++;
+			break;
+		case ACPI_RESOURCE_TYPE_ADDRESS64:
+			if (resource->Data.Address64.ResourceType != ACPI_MEMORY_RANGE)
+				break;
+			dma->minimum = resource->Data.Address64.Address.Minimum;
+			dma->translation
+				= resource->Data.Address64.Address.TranslationOffset;
+			dma->length = resource->Data.Address64.Address.AddressLength;
+			dma->count++;
+			break;
+	}
+	return B_OK;
+}
+
+
+/*!	Reads the DMA window of the controller from the _DMA object of its ACPI
+	parent. \a _highAddress is set to the exclusive end of the window, or to 0
+	if there is no _DMA or the window covers the 4 GiB this driver uses anyway.
+	The driver writes CPU physical addresses into the TRBs and contexts, so
+	only a single window starting at 0 without translation can be honoured;
+	for anything else it fails rather than risk DMA to the wrong memory.
+*/
+static status_t
+xhci_acpi_dma_high_address(device_node* acpiNode, phys_addr_t* _highAddress)
+{
+	*_highAddress = 0;
+
+	const char* path;
+	if (gDeviceManager->get_attr_string(acpiNode, ACPI_DEVICE_PATH_ITEM, &path,
+			false) != B_OK) {
+		return B_OK;
+	}
+	char parentPath[256];
+	strlcpy(parentPath, path, sizeof(parentPath));
+	char* last = strrchr(parentPath, '.');
+	if (last == NULL)
+		return B_OK;
+	*last = '\0';
+
+	acpi_module_info* acpi;
+	if (get_module(B_ACPI_MODULE_NAME, (module_info**)&acpi) != B_OK)
+		return B_OK;
+	xhci_acpi_dma dma = {};
+	acpi_handle parent;
+	if (acpi->get_handle(NULL, parentPath, &parent) != B_OK
+		|| acpi->walk_resources(parent, (char*)"_DMA", xhci_acpi_parse_dma,
+			&dma) != B_OK) {
+		dma.count = 0;
+	}
+	put_module(B_ACPI_MODULE_NAME);
+	if (dma.count == 0)
+		return B_OK;
+
+	if (dma.count > 1 || dma.minimum != 0 || dma.translation != 0
+		|| dma.length == 0) {
+		TRACE_MODULE_ERROR("ACPI: unsupported DMA window in %s._DMA (%"
+			B_PRIu32 " ranges, minimum %#" B_PRIx64 ", translation %#" B_PRIx64
+			", length %#" B_PRIx64 ")\n", parentPath, dma.count, dma.minimum,
+			dma.translation, dma.length);
+		return B_NOT_SUPPORTED;
+	}
+
+	dprintf("xhci: DMA window 0 - %#" B_PRIx64 " (%s._DMA)\n",
+		dma.length - 1, parentPath);
+	if (dma.length < ((uint64)1 << 32))
+		*_highAddress = dma.length;
+	return B_OK;
+}
+
+
 static status_t
 init_device_acpi(device_node* node, xhci_pci_sim_info* bus)
 {
@@ -191,7 +287,11 @@ init_device_acpi(device_node* node, xhci_pci_sim_info* bus)
 	device_node* acpiParent = gDeviceManager->get_parent_node(node);
 	gDeviceManager->get_driver(acpiParent, (driver_module_info**)&acpi,
 		(void**)&device);
+	status_t status = xhci_acpi_dma_high_address(acpiParent,
+		&bus->dma_high_address);
 	gDeviceManager->put_node(acpiParent);
+	if (status != B_OK)
+		return B_DEVICE_NOT_FOUND;
 
 	xhci_acpi_crs crs = {};
 	if (acpi->walk_resources(device, (ACPI_STRING)"_CRS", xhci_acpi_parse_crs,
@@ -303,7 +403,7 @@ init_bus(device_node* node, void** bus_cookie)
 		return B_ERROR;
 
 	XHCI *xhci = new(std::nothrow) XHCI(&bus->pciinfo, bus->pci, bus->device,
-		stack, node, bus->trb_prefetch_quirk);
+		stack, node, bus->trb_prefetch_quirk, bus->dma_high_address);
 	if (xhci == NULL) {
 		return B_NO_MEMORY;
 	}
@@ -663,7 +763,7 @@ module_info* modules[] = {
 
 
 XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Stack *stack,
-	device_node* node, bool trbPrefetchQuirk)
+	device_node* node, bool trbPrefetchQuirk, phys_addr_t dmaHighAddress)
 	:	BusManager(stack, node),
 		fRegisterArea(-1),
 		fRegisters(NULL),
@@ -680,6 +780,8 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 				&& info->device_id == PCI_DEVICE_VIA_VL805_XHCI)
 			? XHCI_TRB_PREFETCH_PAD : 0),
 		fRingStride(XHCI_ENDPOINT_RING_SIZE + fTrbPad),
+		fDmaHighAddress(dmaHighAddress),
+		fAllocator(NULL),
 		fErstArea(-1),
 		fDcbaArea(-1),
 		fCmdCompSem(-1),
@@ -720,6 +822,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 
 	TRACE("constructing new XHCI host controller driver\n");
 	fInitOK = false;
+	SetDMAHighAddress(fDmaHighAddress);
 
 	// enable busmaster and memory mapped access
 	if (fPci != NULL) {
@@ -854,6 +957,18 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		return;
 	}
 
+	if (fDmaHighAddress != 0) {
+		// The stack's chunk allocator is shared by all controllers and was
+		// not created with this controller's DMA window in mind: use our own.
+		fAllocator = new(std::nothrow) PhysicalMemoryAllocator(
+			"XHCI DMA window allocator", 8, B_PAGE_SIZE * 32, 64,
+			fDmaHighAddress);
+		if (fAllocator == NULL || fAllocator->InitCheck() != B_OK) {
+			TRACE_ERROR("failed to create the DMA window allocator\n");
+			return;
+		}
+	}
+
 	fCmdCompSem = create_sem(0, "XHCI Command Complete");
 	fFinishTransfersSem = create_sem(0, "XHCI Finish Transfers");
 	fEventSem = create_sem(0, "XHCI Event");
@@ -964,6 +1079,8 @@ XHCI::~XHCI()
 		fPci->disable_msi(fDevice);
 		fPci->unconfigure_msi(fDevice);
 	}
+
+	delete fAllocator;
 }
 
 
@@ -1066,7 +1183,7 @@ XHCI::Start()
 	// allocate Device Context Base Address array
 	phys_addr_t dmaAddress;
 	fDcbaArea = fStack->AllocateArea((void **)&fDcba, &dmaAddress,
-		sizeof(*fDcba), "DCBA Area");
+		sizeof(*fDcba), "DCBA Area", fDmaHighAddress);
 	if (fDcbaArea < B_OK) {
 		TRACE_ERROR("unable to create the DCBA area\n");
 		return B_ERROR;
@@ -1083,7 +1200,8 @@ XHCI::Start()
 	for (uint32 i = 0; i < fScratchpadCount; i++) {
 		phys_addr_t scratchDmaAddress;
 		fScratchpadArea[i] = fStack->AllocateArea((void **)&fScratchpad[i],
-			&scratchDmaAddress, B_PAGE_SIZE, "Scratchpad Area");
+			&scratchDmaAddress, B_PAGE_SIZE, "Scratchpad Area",
+			fDmaHighAddress);
 		if (fScratchpadArea[i] < B_OK) {
 			TRACE_ERROR("unable to create the scratchpad area\n");
 			return B_ERROR;
@@ -1100,7 +1218,7 @@ XHCI::Start()
 	fErstArea = fStack->AllocateArea((void **)&addr, &dmaAddress,
 		(XHCI_MAX_COMMANDS + XHCI_MAX_EVENTS) * sizeof(xhci_trb)
 		+ sizeof(xhci_erst_element),
-		"USB XHCI ERST CMD_RING and EVENT_RING Area");
+		"USB XHCI ERST CMD_RING and EVENT_RING Area", fDmaHighAddress);
 
 	if (fErstArea < B_OK) {
 		TRACE_ERROR("unable to create the ERST AND RING area\n");
@@ -1381,6 +1499,8 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 	if (transfer->IsPhysical()) {
 		trbSize = 0;
 		trbCount = 0;
+		const generic_addr_t dmaLimit
+			= fDmaHighAddress != 0 ? fDmaHighAddress : UINT32_MAX;
 
 		// Only this fragment goes into the TD (USB_MAX_FRAGMENT_SIZE caps
 		// it; FinishTransfers() submits the rest). Vectors already consumed
@@ -1389,8 +1509,10 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 		generic_size_t left = fragmentLength;
 		for (size_t i = 0; i < transfer->VectorCount() && left > 0; i++) {
 			// There's an XHCI context parameter to indicate if the controller is
-			// 64-bit capable, but for consistency we require 32-bit DMA.
-			if ((transferVec[i].base + transferVec[i].length) > UINT32_MAX)
+			// 64-bit capable, but for consistency we require 32-bit DMA, and
+			// the platform may restrict it further (_DMA). The caller has to
+			// bounce anything outside (usb_disk's DMAResource does).
+			if ((transferVec[i].base + transferVec[i].length) > dmaLimit)
 				return B_BAD_VALUE;
 
 			generic_size_t offset = 0;
@@ -1820,6 +1942,29 @@ XHCI::NotifyPipeChange(Pipe *pipe, usb_change change)
 }
 
 
+/*!	Chunks of memory shared with the controller: from our own allocator if
+	the controller's DMA window is restricted, otherwise from the stack's.
+*/
+status_t
+XHCI::_AllocateChunk(void** logicalAddress, phys_addr_t* physicalAddress,
+	size_t size)
+{
+	if (fAllocator != NULL)
+		return fAllocator->Allocate(size, logicalAddress, physicalAddress);
+	return fStack->AllocateChunk(logicalAddress, physicalAddress, size);
+}
+
+
+status_t
+XHCI::_FreeChunk(void* logicalAddress, phys_addr_t physicalAddress,
+	size_t size)
+{
+	if (fAllocator != NULL)
+		return fAllocator->Deallocate(size, logicalAddress, physicalAddress);
+	return fStack->FreeChunk(logicalAddress, physicalAddress, size);
+}
+
+
 xhci_td *
 XHCI::CreateDescriptor(uint32 trbCount, uint32 bufferCount, size_t bufferSize)
 {
@@ -1832,7 +1977,7 @@ XHCI::CreateDescriptor(uint32 trbCount, uint32 bufferCount, size_t bufferSize)
 		// Just use the physical memory allocator while in KDL; it's less
 		// secure than using the regular heap, but it's easier to deal with.
 		phys_addr_t dummy;
-		fStack->AllocateChunk((void **)&result, &dummy, sizeof(xhci_td));
+		_AllocateChunk((void **)&result, &dummy, sizeof(xhci_td));
 	}
 
 	if (result == NULL) {
@@ -1843,7 +1988,7 @@ XHCI::CreateDescriptor(uint32 trbCount, uint32 bufferCount, size_t bufferSize)
 	// We always allocate 1 more TRB than requested, so that
 	// _LinkDescriptorForPipe() has room to insert a link TRB.
 	trbCount++;
-	if (fStack->AllocateChunk((void **)&result->trbs, &result->trb_addr,
+	if (_AllocateChunk((void **)&result->trbs, &result->trb_addr,
 			((trbCount + fTrbPad) * sizeof(xhci_trb))) < B_OK) {
 		TRACE_ERROR("failed to allocate TRBs\n");
 		FreeDescriptor(result);
@@ -1865,7 +2010,7 @@ XHCI::CreateDescriptor(uint32 trbCount, uint32 bufferCount, size_t bufferSize)
 				(sizeof(void*) + sizeof(phys_addr_t)));
 		} else {
 			phys_addr_t dummy;
-			fStack->AllocateChunk((void **)&result->buffers, &dummy,
+			_AllocateChunk((void **)&result->buffers, &dummy,
 				bufferCount * (sizeof(void*) + sizeof(phys_addr_t)));
 		}
 		if (result->buffers == NULL) {
@@ -1882,7 +2027,7 @@ XHCI::CreateDescriptor(uint32 trbCount, uint32 bufferCount, size_t bufferSize)
 		// allocator can handle), we allocate only one buffer and segment it.
 		size_t totalSize = bufferSize * bufferCount;
 		if (totalSize < (32 * B_PAGE_SIZE)) {
-			if (fStack->AllocateChunk(&result->buffers[0],
+			if (_AllocateChunk(&result->buffers[0],
 					&result->buffer_addrs[0], totalSize) < B_OK) {
 				TRACE_ERROR("unable to allocate space for large buffer (size %ld)\n",
 					totalSize);
@@ -1898,7 +2043,7 @@ XHCI::CreateDescriptor(uint32 trbCount, uint32 bufferCount, size_t bufferSize)
 		} else {
 			// Otherwise, we allocate each buffer individually.
 			for (uint32 i = 0; i < bufferCount; i++) {
-				if (fStack->AllocateChunk(&result->buffers[i],
+				if (_AllocateChunk(&result->buffers[i],
 						&result->buffer_addrs[i], bufferSize) < B_OK) {
 					TRACE_ERROR("unable to allocate space for a buffer (size "
 						"%" B_PRIuSIZE ", count %" B_PRIu32 ")\n",
@@ -1934,7 +2079,7 @@ XHCI::FreeDescriptor(xhci_td *descriptor)
 	const bool inKDL = debug_debugger_running();
 
 	if (descriptor->trbs != NULL) {
-		fStack->FreeChunk(descriptor->trbs, descriptor->trb_addr,
+		_FreeChunk(descriptor->trbs, descriptor->trb_addr,
 			((descriptor->trb_count + fTrbPad)
 				* sizeof(xhci_trb)));
 	}
@@ -1942,13 +2087,13 @@ XHCI::FreeDescriptor(xhci_td *descriptor)
 		size_t totalSize = descriptor->buffer_size * descriptor->buffer_count;
 		if (totalSize < (32 * B_PAGE_SIZE)) {
 			// This was allocated as one contiguous buffer.
-			fStack->FreeChunk(descriptor->buffers[0], descriptor->buffer_addrs[0],
+			_FreeChunk(descriptor->buffers[0], descriptor->buffer_addrs[0],
 				totalSize);
 		} else {
 			for (uint32 i = 0; i < descriptor->buffer_count; i++) {
 				if (descriptor->buffers[i] == NULL)
 					continue;
-				fStack->FreeChunk(descriptor->buffers[i], descriptor->buffer_addrs[i],
+				_FreeChunk(descriptor->buffers[i], descriptor->buffer_addrs[i],
 					descriptor->buffer_size);
 			}
 		}
@@ -1956,7 +2101,7 @@ XHCI::FreeDescriptor(xhci_td *descriptor)
 		if (!inKDL) {
 			free(descriptor->buffers);
 		} else {
-			fStack->FreeChunk(descriptor->buffers, 0,
+			_FreeChunk(descriptor->buffers, 0,
 				descriptor->buffer_count * (sizeof(void*) + sizeof(phys_addr_t)));
 		}
 	}
@@ -1964,7 +2109,7 @@ XHCI::FreeDescriptor(xhci_td *descriptor)
 	if (!inKDL)
 		free(descriptor);
 	else
-		fStack->FreeChunk(descriptor, 0, sizeof(xhci_td));
+		_FreeChunk(descriptor, 0, sizeof(xhci_td));
 }
 
 
@@ -2060,7 +2205,7 @@ XHCI::AllocateDevice(Hub *parent, int8 hubAddress, uint8 hubPort,
 
 	device->input_ctx_area = fStack->AllocateArea((void **)&device->input_ctx,
 		&device->input_ctx_addr, sizeof(*device->input_ctx) << fContextSizeShift,
-		"XHCI input context");
+		"XHCI input context", fDmaHighAddress);
 	if (device->input_ctx_area < B_OK) {
 		TRACE_ERROR("unable to create a input context area\n");
 		CleanupDevice(device);
@@ -2173,7 +2318,7 @@ XHCI::AllocateDevice(Hub *parent, int8 hubAddress, uint8 hubPort,
 
 	device->device_ctx_area = fStack->AllocateArea((void **)&device->device_ctx,
 		&device->device_ctx_addr, sizeof(*device->device_ctx) << fContextSizeShift,
-		"XHCI device context");
+		"XHCI device context", fDmaHighAddress);
 	if (device->device_ctx_area < B_OK) {
 		TRACE_ERROR("unable to create a device context area\n");
 		CleanupDevice(device);
@@ -2183,7 +2328,7 @@ XHCI::AllocateDevice(Hub *parent, int8 hubAddress, uint8 hubPort,
 
 	device->trb_area = fStack->AllocateArea((void **)&device->trbs,
 		&device->trb_addr, sizeof(xhci_trb) * (XHCI_MAX_ENDPOINTS - 1)
-			* fRingStride, "XHCI endpoint trbs");
+			* fRingStride, "XHCI endpoint trbs", fDmaHighAddress);
 	if (device->trb_area < B_OK) {
 		TRACE_ERROR("unable to create a device trbs area\n");
 		CleanupDevice(device);
