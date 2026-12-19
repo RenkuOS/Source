@@ -214,8 +214,26 @@ InterfaceAddress::SetTo(const ifaliasreq& request)
 		status = SetDestination((const sockaddr*)&request.ifra_broadaddr);
 	if (status == B_OK)
 		status = SetMask((const sockaddr*)&request.ifra_mask);
+	if (status == B_OK)
+		SetUserFlags(request.ifra_flags);
 
 	return status;
+}
+
+
+/*!	Replaces the flags user space may change (IFAF_USER_FLAGS) with the
+	ones in \a userFlags, and returns whether they changed.
+*/
+bool
+InterfaceAddress::SetUserFlags(uint32 userFlags)
+{
+	uint32 newFlags = (flags & ~IFAF_USER_FLAGS)
+		| (userFlags & IFAF_USER_FLAGS);
+	if (newFlags == flags)
+		return false;
+
+	flags = newFlags;
+	return true;
 }
 
 
@@ -361,6 +379,7 @@ InterfaceAddress::Dump(size_t index, bool hideInterface)
 		strcpy(buffer, "-");
 	kprintf("    destination: %s\n", buffer);
 
+	kprintf("    flags:       %#" B_PRIx32 "\n", flags);
 	kprintf("    ref count:   %" B_PRId32 "\n", CountReferences());
 }
 
@@ -861,7 +880,15 @@ Interface::Control(net_domain* domain, int32 option, ifreq& request,
 					(sockaddr*)&aliasRequest.ifra_destination);
 			}
 
+			bool flagsChanged = false;
+			if (status == B_OK)
+				flagsChanged = address->SetUserFlags(aliasRequest.ifra_flags);
+
 			address->ReleaseReference();
+			locker.Unlock();
+
+			if (flagsChanged)
+				notify_interface_changed(this);
 			return status;
 		}
 
@@ -919,6 +946,12 @@ Interface::Control(net_domain* domain, int32 option, ifreq& request,
 					// Note, even if setting the address failed, the empty
 					// address added here will still be added to the interface.
 				}
+			}
+
+			if (option == SIOCSIFADDR) {
+				// The request has no flags: an address set this way has not
+				// been configured automatically.
+				address->SetUserFlags(0);
 			}
 
 			return _ChangeAddress(locker, address, option,
