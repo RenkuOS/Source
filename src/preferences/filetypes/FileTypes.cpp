@@ -24,6 +24,7 @@
 #include <Resources.h>
 #include <Screen.h>
 
+#include <math.h>
 #include <stdio.h>
 #include <strings.h>
 
@@ -44,7 +45,8 @@ public:
 								~Settings();
 
 			const BMessage&		Message() const { return fMessage; }
-			void				UpdateFrom(BMessage* message);
+			void				UpdateFrom(BMessage* message,
+									bool sizesAt100Percent = false);
 
 private:
 			void				_SetDefaults();
@@ -100,7 +102,8 @@ Settings::Settings()
 	if (settings.Unflatten(&file) == B_OK) {
 		// We don't unflatten into our default message to make sure
 		// nothing is lost (because of old or corrupted on disk settings)
-		UpdateFrom(&settings);
+		// Older settings have the frames in pixels.
+		UpdateFrom(&settings, settings.GetBool("frame sizes at 100%"));
 		fUpdated = false;
 	}
 }
@@ -120,20 +123,25 @@ Settings::~Settings()
 }
 
 
+/*!	The frames are kept with their size at 100% and their position on
+	screen; those in \a message are in pixels unless \a sizesAt100Percent.
+*/
 void
-Settings::UpdateFrom(BMessage* message)
+Settings::UpdateFrom(BMessage* message, bool sizesAt100Percent)
 {
-	BRect frame;
-	if (message->FindRect("file_types_frame", &frame) == B_OK)
-		fMessage.ReplaceRect("file_types_frame", frame);
-
-	if (message->FindRect("app_types_frame", &frame) == B_OK)
-		fMessage.ReplaceRect("app_types_frame", frame);
-
-	// "app_type_initial_frame" is omitted because it is not meant to be updated
-
-	if (message->FindRect("app_type_next_frame", &frame) == B_OK)
-		fMessage.ReplaceRect("app_type_next_frame", frame);
+	const float scaling = sizesAt100Percent ? 1 : ui_scale();
+	const char* names[] = { "file_types_frame", "app_types_frame",
+		"app_type_next_frame" };
+		// "app_type_initial_frame" is omitted because it is not meant to be
+		// updated
+	for (size_t i = 0; i < B_COUNT_OF(names); i++) {
+		BRect frame;
+		if (message->FindRect(names[i], &frame) == B_OK) {
+			frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+			frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+			fMessage.ReplaceRect(names[i], frame);
+		}
+	}
 
 	bool showIcons;
 	if (message->FindBool("show_icons", &showIcons) == B_OK)
@@ -160,6 +168,7 @@ Settings::_SetDefaults()
 	fMessage.AddRect("app_types_frame", BRect(100.0f, 100.0f, 540.0f, 480.0f));
 	fMessage.AddRect("app_type_initial_frame", BRect(100.0f, 110.0f, 250.0f, 340.0f));
 	fMessage.AddRect("app_type_next_frame", BRect(100.0f, 110.0f, 250.0f, 340.0f));
+	fMessage.AddBool("frame sizes at 100%", true);
 	fMessage.AddBool("show_icons", true);
 	fMessage.AddBool("show_rule", false);
 	fMessage.AddFloat("left_split_weight", 0.2);
@@ -530,6 +539,19 @@ error_alert(const char* message, status_t status, alert_type type)
 		B_TRANSLATE("OK"), NULL, NULL, B_WIDTH_AS_USUAL, type);
 		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
 		alert->Go();
+}
+
+
+/*!	Returns the window \a frame from the settings, whose size is at 100%,
+	at the user interface scale.
+*/
+BRect
+scaled_frame(BRect frame)
+{
+	const float scaling = ui_scale();
+	frame.right = roundf(frame.left + (frame.Width() + 1) * scaling - 1);
+	frame.bottom = roundf(frame.top + (frame.Height() + 1) * scaling - 1);
+	return frame;
 }
 
 

@@ -12,6 +12,7 @@
 #include "HWindow.h"
 #include "HEventList.h"
 
+#include <math.h>
 #include <stdio.h>
 
 #include <Alert.h>
@@ -77,6 +78,15 @@ HWindow::HWindow(BRect rect, const char* name)
 		BMessage msg;
 		if (file.InitCheck() == B_OK && msg.Unflatten(&file) == B_OK) {
 			if (msg.FindRect("frame", &fFrame) == B_OK) {
+				if (msg.GetBool("window size at 100%")) {
+					// the size is saved at 100%, older settings have it
+					// in pixels
+					const float scaling = ui_scale();
+					fFrame.right = roundf(fFrame.left
+						+ (fFrame.Width() + 1) * scaling - 1);
+					fFrame.bottom = roundf(fFrame.top
+						+ (fFrame.Height() + 1) * scaling - 1);
+				}
 				MoveTo(fFrame.LeftTop());
 				ResizeTo(fFrame.Width(), fFrame.Height());
 			}
@@ -112,7 +122,13 @@ HWindow::~HWindow()
 		BFile file(path.Path(), B_WRITE_ONLY | B_CREATE_FILE);
 
 		if (file.InitCheck() == B_OK) {
-			msg.AddRect("frame", fFrame);
+			// the size at 100%, the position on screen
+			BRect frame = fFrame;
+			const float scaling = ui_scale();
+			frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+			frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+			msg.AddRect("frame", frame);
+			msg.AddBool("window size at 100%", true);
 			msg.AddRef("last_path", &fPathRef);
 			msg.Flatten(&file);
 		}
@@ -286,6 +302,20 @@ HWindow::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case B_FONTS_UPDATED:
+		{
+			// the views have their new fonts: size them as a new window would
+			BMenuField* menuField
+				= dynamic_cast<BMenuField*>(FindView("filemenu"));
+			BButton* stopButton = dynamic_cast<BButton*>(FindView("stop"));
+			if (menuField != NULL && stopButton != NULL)
+				_SetSizes(menuField, stopButton);
+			fEventList->ResizeAllColumnsToPreferred();
+			_UpdateZoomLimits();
+			BWindow::MessageReceived(message);
+			break;
+		}
+
 		default:
 			BWindow::MessageReceived(message);
 	}
@@ -321,13 +351,9 @@ HWindow::_InitGUI()
 
 	BString label(B_TRANSLATE("Sound file:"));
 	BMenuField* menuField = new BMenuField("filemenu", label, menu);
-	menuField->SetDivider(menuField->StringWidth(label) + 10);
-
-	BSize buttonsSize(be_plain_font->Size() * 2.5, be_plain_font->Size() * 2.5);
 
 	BButton* stopbutton = new BButton("stop", kStopLabel, new BMessage(M_STOP_MESSAGE));
 	stopbutton->SetEnabled(false);
-	stopbutton->SetExplicitSize(buttonsSize);
 
 	// We need at least one view to trigger B_PULSE_NEEDED events which we will
 	// intercept in DispatchMessage to trigger the buttons enabling or disabling.
@@ -335,7 +361,8 @@ HWindow::_InitGUI()
 
 	fPlayButton = new BButton("play", kPlayLabel, new BMessage(M_PLAY_MESSAGE));
 	fPlayButton->SetEnabled(false);
-	fPlayButton->SetExplicitSize(buttonsSize);
+
+	_SetSizes(menuField, stopbutton);
 
 	BLayoutBuilder::Group<>(this, B_VERTICAL)
 		.SetInsets(B_USE_WINDOW_SPACING)
@@ -357,6 +384,20 @@ HWindow::_InitGUI()
 	menuField->SetEnabled(false);
 
 	_UpdateZoomLimits();
+}
+
+
+/*!	Sets the sizes that follow the font, as in a window made with the fonts
+	there are now.
+*/
+void
+HWindow::_SetSizes(BMenuField* menuField, BButton* stopButton)
+{
+	menuField->SetDivider(menuField->StringWidth(menuField->Label()) + 10);
+
+	BSize buttonsSize(be_plain_font->Size() * 2.5, be_plain_font->Size() * 2.5);
+	stopButton->SetExplicitSize(buttonsSize);
+	fPlayButton->SetExplicitSize(buttonsSize);
 }
 
 
