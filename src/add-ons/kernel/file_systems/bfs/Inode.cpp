@@ -305,6 +305,13 @@ InodeAllocator::_TransactionListener(int32 id, int32 event, void* _inode)
 //	#pragma mark -
 
 
+static bool
+is_valid_stream_size(Volume* volume, off_t size)
+{
+	return size >= 0 && (size >> volume->BlockShift()) <= volume->NumBlocks();
+}
+
+
 status_t
 bfs_inode::InitCheck(Volume* volume) const
 {
@@ -323,6 +330,17 @@ bfs_inode::InitCheck(Volume* volume) const
 		|| attributes.AllocationGroup() < 0
 		|| attributes.Start() > (1L << volume->AllocationGroupShift()))
 		RETURN_ERROR(B_BAD_DATA);
+
+	// The data stream's sizes come from the disk, and are used to compute
+	// offsets and block counts: BFS files have no holes, so none of them
+	// can exceed the volume. A short symlink keeps its target there instead.
+	if (!S_ISLNK(Mode()) || (Flags() & INODE_LONG_SYMLINK) != 0) {
+		if (!is_valid_stream_size(volume, data.Size())
+			|| !is_valid_stream_size(volume, data.MaxDirectRange())
+			|| !is_valid_stream_size(volume, data.MaxIndirectRange())
+			|| !is_valid_stream_size(volume, data.MaxDoubleIndirectRange()))
+			RETURN_ERROR(B_BAD_DATA);
+	}
 
 	if (Flags() & INODE_DELETED)
 		return B_NOT_ALLOWED;
@@ -1462,6 +1480,10 @@ Inode::AllocatedSize() const
 			- data.MaxIndirectRange();
 		int32 indirectSize = double_indirect_max_indirect_size(
 			data.double_indirect.Length(), fVolume->BlockSize());
+		if (indirectSize <= 0) {
+			// damaged: a double indirect range, but no run for it
+			return size;
+		}
 
 		size += (2 * data.double_indirect.Length()
 				+ doubleIndirectSize / indirectSize)
