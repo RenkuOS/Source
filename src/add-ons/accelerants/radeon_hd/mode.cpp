@@ -207,7 +207,7 @@ radeon_set_display_mode_on(uint8 crtcID, display_mode* mode)
 
 	// *** CRT controler mode set
 	// Set up PLL for connector
-	pll_pick(connectorIndex);
+	pll_pick(connectorIndex, crtcID);
 	pll_info* pll = &gConnector[connectorIndex]->encoder.pll;
 	TRACE("%s: pll %d selected for connector %" B_PRIu32 "\n", __func__,
 		pll->id, connectorIndex);

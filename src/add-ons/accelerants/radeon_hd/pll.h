@@ -116,7 +116,7 @@ status_t pll_limit_probe(pll_info* pll);
 status_t pll_ppll_ss_probe(pll_info* pll, uint32 ssID);
 status_t pll_asic_ss_probe(pll_info* pll, uint32 ssID);
 status_t pll_set(display_mode* mode, uint8 crtcID);
-status_t pll_pick(uint32 connectorIndex);
+status_t pll_pick(uint32 connectorIndex, uint8 crtcID);
 
 
 #endif /* RADEON_HD_PLL_H */
