@@ -202,6 +202,30 @@ TExpandoMenuBar::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case kUpdateTeamIcon:
+		{
+			team_id team = -1;
+			if (message->FindInt32("team", &team) != B_OK)
+				break;
+
+			TBarApp* app = static_cast<TBarApp*>(be_app);
+			int32 iconSize = app->Settings()->iconSize;
+			int32 itemCount = CountItems();
+			for (int32 i = 0; i < itemCount; i++) {
+				TTeamMenuItem* teamItem = dynamic_cast<TTeamMenuItem*>(ItemAt(i));
+				if (teamItem != NULL && teamItem->Teams() != NULL
+					&& teamItem->Teams()->HasItem((void*)(addr_t)team)) {
+					BBitmap* icon = app->CopyTeamIcon(team, iconSize);
+					if (icon != NULL) {
+						teamItem->SetIcon(icon);
+						Invalidate(teamItem->Frame());
+					}
+					break;
+				}
+			}
+			break;
+		}
+
 		case B_SOME_APP_QUIT:
 		{
 			team_id team = -1;
