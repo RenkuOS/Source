@@ -209,8 +209,12 @@ radeon_init_accelerant(int device)
 	TRACE("%s enter\n", __func__);
 
 	status_t status = init_common(device, false);
-	if (status != B_OK)
+	if (status != B_OK) {
+		// init_common() freed gInfo; radeon_retrace_stop_on_unload() must
+		// not use it when the image is unloaded
+		gInfo = NULL;
 		return status;
+	}
 
 	radeon_shared_info &info = *gInfo->shared_info;
 
