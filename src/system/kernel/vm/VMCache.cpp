@@ -813,6 +813,8 @@ VMCache::InsertPage(vm_page* page, off_t offset)
 	page->cache_offset = (page_num_t)(offset >> PAGE_SHIFT);
 	page_count++;
 	page->SetCacheRef(fCacheRef);
+	page->icache_synced = false;
+		// a page entering a cache gets new contents
 
 #if KDEBUG
 	vm_page* otherPage = pages.Lookup(page->cache_offset);
@@ -1219,6 +1221,7 @@ VMCache::Resize(off_t newSize, int priority)
 			if (page != NULL) {
 				vm_memset_physical(page->physical_page_number * B_PAGE_SIZE
 					+ partialBytes, 0, B_PAGE_SIZE - partialBytes);
+				page->icache_synced = false;
 			}
 		}
 	}
