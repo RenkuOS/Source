@@ -10,6 +10,7 @@
 #include "interfaces.h"
 
 #include <net/if_dl.h>
+#include <netinet6/in6.h>
 #include <new>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,6 +79,47 @@ struct AddressHashDefinition {
 };
 
 typedef BOpenHashTable<AddressHashDefinition, true, false> AddressTable;
+
+
+static bool
+ipv6_is_unique_local(const in6_addr& address)
+{
+	return (address.s6_addr[0] & 0xfe) == 0xfc;
+}
+
+
+static bool
+ipv6_is_unspecified(const in6_addr& address)
+{
+	for (size_t i = 0; i < sizeof(address.s6_addr); i++) {
+		if (address.s6_addr[i] != 0)
+			return false;
+	}
+	return true;
+}
+
+
+static bool
+ipv6_is_loopback(const in6_addr& address)
+{
+	for (size_t i = 0; i < sizeof(address.s6_addr) - 1; i++) {
+		if (address.s6_addr[i] != 0)
+			return false;
+	}
+	return address.s6_addr[15] == 1;
+}
+
+
+static bool
+ipv6_is_global_unicast(const in6_addr& address)
+{
+	return !ipv6_is_unspecified(address)
+		&& !ipv6_is_loopback(address)
+		&& !IN6_IS_ADDR_MULTICAST(&address)
+		&& !IN6_IS_ADDR_LINKLOCAL(&address)
+		&& !IN6_IS_ADDR_SITELOCAL(&address)
+		&& !ipv6_is_unique_local(address);
+}
 
 
 static recursive_lock sLock;
@@ -577,6 +619,88 @@ Interface::AddressForDestination(net_domain* domain,
 	}
 
 	return NULL;
+}
+
+
+/*!	Returns a reference to the most suitable local address for sending to
+	\a destination through this interface, or NULL when this family
+	has no better selection than the route's pinned interface address.
+
+	For IPv6, link-local sources are restricted to link-local destinations.
+	For global destinations, global sources are preferred over unique-local
+	and site-local sources before comparing prefix lengths, following the
+	RFC 6724 label preference. The longest matching prefix is then preferred.
+	If several otherwise eligible addresses have the same score, the preferred
+	candidate (normally the route's pinned address) wins. That preserves the
+	previous source-selection behavior for off-link routes. For other families
+	NULL is returned, so callers keep using the route's pinned interface
+	address as before.
+*/
+InterfaceAddress*
+Interface::SourceAddressForDestination(net_domain* domain,
+	const sockaddr* destination, const InterfaceAddress* preferred)
+{
+	RecursiveLocker locker(fLock);
+
+	if (domain->family != AF_INET6 || destination == NULL
+		|| destination->sa_family != AF_INET6) {
+		// only IPv6 benefits from scope-aware selection; other families
+		// must keep the route's pinned interface address, so there is no
+		// better selection to offer here
+		return NULL;
+	}
+
+	const in6_addr& destination6
+		= ((const sockaddr_in6*)destination)->sin6_addr;
+	bool destinationLinkScope = IN6_IS_ADDR_LINKLOCAL(&destination6)
+		|| IN6_IS_ADDR_MC_LINKLOCAL(&destination6);
+	bool destinationGlobalScope = !destinationLinkScope
+		&& !IN6_IS_ADDR_SITELOCAL(&destination6)
+		&& !ipv6_is_unique_local(destination6);
+
+	InterfaceAddress* fallback = NULL;
+	InterfaceAddress* best = NULL;
+	int32 bestScopeRank = -1;
+	int32 bestPrefixLength = -1;
+
+	AddressList::Iterator iterator = fAddresses.GetIterator();
+	while (InterfaceAddress* address = iterator.Next()) {
+		if (address->domain != domain || !address->LocalIsDefined())
+			continue;
+
+		if (fallback == NULL)
+			fallback = address;
+
+		const in6_addr& local6
+			= ((const sockaddr_in6*)address->local)->sin6_addr;
+		bool sourceLinkScope = IN6_IS_ADDR_LINKLOCAL(&local6);
+		if (sourceLinkScope != destinationLinkScope)
+			continue;
+
+		int32 scopeRank = destinationGlobalScope
+			&& ipv6_is_global_unicast(local6) ? 1 : 0;
+		int32 prefixLength = 0;
+		if (domain->address_module->equal_masked_addresses(address->local,
+				destination, address->mask)) {
+			prefixLength
+				= domain->address_module->first_mask_bit(address->mask);
+		}
+
+		if (best == NULL || scopeRank > bestScopeRank
+				|| (scopeRank == bestScopeRank
+					&& (prefixLength > bestPrefixLength
+						|| (prefixLength == bestPrefixLength
+							&& address == preferred)))) {
+			best = address;
+			bestScopeRank = scopeRank;
+			bestPrefixLength = prefixLength;
+		}
+	}
+
+	InterfaceAddress* selected = best != NULL ? best : fallback;
+	if (selected != NULL)
+		selected->AcquireReference();
+	return selected;
 }
 
 
