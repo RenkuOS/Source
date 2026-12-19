@@ -128,6 +128,7 @@ private:
 			bool				fTwoFingerScrollBrokenOut;
 			uint32				fScrollStartX;
 			uint32				fScrollStartY;
+			bool				fWasMultiFinger;
 };
 
 

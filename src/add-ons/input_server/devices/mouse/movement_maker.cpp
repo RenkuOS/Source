@@ -432,10 +432,11 @@ MovementMaker::_ComputeAcceleration(int8 accel_factor)
 // A pad that reports no pressure (minPressure == realMaxPressure) cannot tell
 // a light touch from a firm one, so the tap sensitivity sets the longest touch
 // that is still a tap instead: kNoPressureTapBase + kNoPressureTapStep per
-// step of the sensitivity, at most fTapTimeOUT. That is 150 ms at the default
-// of 20, 100 ms at 10, and fTapTimeOUT from 30 up.
+// step of the sensitivity, at most kNoPressureTapMax. That is 150 ms at the
+// default of 20, 100 ms at 10, and kNoPressureTapMax from 30 up.
 static const bigtime_t kNoPressureTapBase = 50000;
 static const bigtime_t kNoPressureTapStep = 5000;
+static const bigtime_t kNoPressureTapMax = 200000;
 
 
 TouchpadMovement::TouchpadMovement()
@@ -466,7 +467,8 @@ TouchpadMovement::TouchpadMovement()
 	fClickStabilizeAccumY(0),
 	fTwoFingerScrollBrokenOut(false),
 	fScrollStartX(0),
-	fScrollStartY(0)
+	fScrollStartY(0),
+	fWasMultiFinger(false)
 {
 	CALLED();
 }
@@ -522,16 +524,20 @@ TouchpadMovement::EventToMovement(const touchpad_movement* _event, mouse_movemen
 	movement->clicks = 0;
 	movement->timestamp = system_time();
 
-	// Finish a pending tap click cleanly with a crisp release before any next
-	// event so taps never linger as held buttons for 200 ms.
-	if (fPendingTapRelease && _event->buttons == 0) {
+	// If a multi-finger tap release is pending and a physical button press
+	// arrives first, emit the tap release now and request an immediate replay
+	// so the physical click sees a clean 0 -> pressed transition. When
+	// _event->buttons == 0, clear the flag and let normal event handling emit
+	// buttons == 0 while still processing any real touch report.
+	if (fPendingTapRelease) {
 		fPendingTapRelease = false;
-		movement->buttons = kNoButton;
-		_UpdateButtons(movement);
-		repeatTimeout = B_INFINITE_TIMEOUT;
-		return B_OK;
+		if (_event->buttons != 0) {
+			movement->buttons = kNoButton;
+			_UpdateButtons(movement);
+			repeatTimeout = 0;
+			return B_OK;
+		}
 	}
-	fPendingTapRelease = false;
 
 	// Latch physical clickpad button emulation on press so lifting one of
 	// multiple fingers slightly early does not flip button identity mid-click.
@@ -574,6 +580,7 @@ TouchpadMovement::EventToMovement(const touchpad_movement* _event, mouse_movemen
 	if (event->buttons || two_or_more_fingers(event)) {
 		fTapClicks = 0;
 		fTapdragStarted = false;
+		fDoubleClick = false;
 		if (event->buttons)
 			fTapStarted = false;
 		if ((fSettings.edge_motion
@@ -587,13 +594,20 @@ TouchpadMovement::EventToMovement(const touchpad_movement* _event, mouse_movemen
 			|| two_or_more_fingers(event))
 		&& (event->xPosition != 0 || event->yPosition != 0)) {
 		// The touch pad is in touch with at least one finger
+		bool isMultiFinger = two_or_more_fingers(event);
+		if (fWasMultiFinger && !isMultiFinger)
+			StartNewMovment();
+		fWasMultiFinger = isMultiFinger;
+
 		if (!_CheckScrollingToMovement(event, movement))
 			_MoveToMovement(event, movement);
-	} else
+	} else {
+		fWasMultiFinger = false;
 		_NoTouchToMovement(event, movement);
+	}
 
 
-	if (fPendingTapRelease) {
+	if (fPendingTapRelease || fDoubleClick) {
 		repeatTimeout = kTapReleaseTimeout;
 	} else if (fTapdragStarted || fValidEdgeMotion) {
 		// We want the current event to be repeated in 50ms if no other
@@ -779,6 +793,19 @@ TouchpadMovement::_NoTouchToMovement(const touchpad_movement *event,
 	fMovementStarted = false;
 	fLastEdgeMotion = 0;
 
+	if (fTapdragStarted
+		&& (movement->timestamp - fTapTime) < fTapTimeOUT) {
+		buttons = kLeftButton;
+	}
+
+	// if the movement stopped switch off the tap drag when timeout is expired
+	if ((movement->timestamp - fTapTime) > fTapTimeOUT) {
+		if (fTapdragStarted)
+			TRACE("TouchpadMovement: tap drag gesture timed out\n");
+		fTapdragStarted = false;
+		fValidEdgeMotion = false;
+	}
+
 	if (abs(fTapDeltaX) > 15 || abs(fTapDeltaY) > 15) {
 		fTapStarted = false;
 		fTapClicks = 0;
@@ -790,21 +817,34 @@ TouchpadMovement::_NoTouchToMovement(const touchpad_movement *event,
 		fTapStarted = false;
 	}
 
-	if (fTapStarted && buttons == 0) {
+	if ((fTapStarted || fDoubleClick) && event->buttons == 0) {
 		TRACE("TouchpadMovement: tap gesture\n");
-		if (fTapFingers == 2)
-			buttons = kRightButton;
-		else if (fTapFingers == 3)
-			buttons = kMiddleButton;
-		else
-			buttons = kLeftButton;
+		fTapClicks++;
 
-		fTapStarted = false;
-		fTapClicks = 0;
-		fTapFingers = 0;
-		fDoubleClick = false;
-		fTapdragStarted = false;
-		fPendingTapRelease = true;
+		if (fTapClicks > 1 && fTapFingers < 2) {
+			TRACE("TouchpadMovement: empty click\n");
+			buttons = kNoButton;
+			fTapClicks = 0;
+			fDoubleClick = true;
+		} else {
+			if (fTapFingers == 2) {
+				buttons = kRightButton;
+				fPendingTapRelease = true;
+				fTapClicks = 0;
+				fTapdragStarted = false;
+			} else if (fTapFingers == 3) {
+				buttons = kMiddleButton;
+				fPendingTapRelease = true;
+				fTapClicks = 0;
+				fTapdragStarted = false;
+			} else {
+				buttons = kLeftButton;
+				fTapdragStarted = true;
+			}
+			fTapStarted = false;
+			fDoubleClick = false;
+			fTapFingers = 0;
+		}
 	}
 
 	movement->buttons = buttons;
@@ -826,22 +866,30 @@ TouchpadMovement::_MoveToMovement(const touchpad_movement *event, mouse_movement
 		StartNewMovment();
 	}
 
-	// During the staggered lift-off of an active multi-finger tap (one finger
-	// lifting slightly before the others), hold cursor steady so the tap is
-	// not canceled or jittered before the final finger lifts.
-	if (fTapStarted && fTapFingers >= 2 && event->buttons == 0
-		&& !two_or_more_fingers(event)) {
-		movement->xdelta = 0;
-		movement->ydelta = 0;
-		movement->buttons = kNoButton;
-		_UpdateButtons(movement);
-		return;
-	}
-
 	GetMovement(event->xPosition, event->yPosition);
 
 	movement->xdelta = make_small(xDelta);
 	movement->ydelta = make_small(yDelta);
+
+	// During the staggered lift-off of an active multi-finger tap (one finger
+	// lifting slightly before the others), hold the cursor steady while motion
+	// stays within the tap drift threshold; deliberate 1-finger movement beyond
+	// the threshold cancels the tap and resumes normal cursor motion.
+	if (fTapStarted && fTapFingers >= 2 && event->buttons == 0
+		&& !two_or_more_fingers(event)) {
+		fTapDeltaX += movement->xdelta;
+		fTapDeltaY += movement->ydelta;
+		if (abs(fTapDeltaX) <= 15 && abs(fTapDeltaY) <= 15) {
+			movement->xdelta = 0;
+			movement->ydelta = 0;
+			movement->buttons = kNoButton;
+			_UpdateButtons(movement);
+			return;
+		}
+		fTapStarted = false;
+		fTapFingers = 0;
+		fTapClicks = 0;
+	}
 
 	// Suppress tiny fingertip-roll deltas during the brief click stabilization
 	// window unless the user moves past the breakout threshold (drag).
@@ -1007,7 +1055,7 @@ TouchpadMovement::_CheckTapStarted(const touchpad_movement *event)
 		tap = fSettings.tapgesture_sensibility > 0;
 		maxDuration = min_c(kNoPressureTapBase
 			+ fSettings.tapgesture_sensibility * kNoPressureTapStep,
-			(bigtime_t)fTapTimeOUT);
+			kNoPressureTapMax);
 	} else {
 		// use only a fraction of pressure range, the max pressure seems to be
 		// to high
