@@ -31,13 +31,19 @@ static const uint32 kTargetWidth = 4100;
 // Maximum fingers per hardware packet
 static const uint32 kMaxRawFingers = 16;
 
-// Palm rejection threshold on Wellspring tool_major (max 2048)
+// Palm rejection thresholds on Wellspring tool_major / touch_major (max 2048).
+// Keep the main pad threshold conservative so hard-pressed clickpad fingers
+// are never dropped; contacts near the outer left/right 8% edge use stricter
+// thresholds so resting palms or thumb bases do not trigger false contacts.
 static const int16 kPalmToolMajorThreshold = 1500;
+static const int16 kEdgePalmToolMajorThreshold = 1100;
+static const int16 kEdgePalmTouchMajorThreshold = 1000;
+static const int32 kEdgePalmZonePercent = 8;
 
-// Coalesce pure mid-gesture motion packets to ~62 Hz (matching PS/2 Synaptics)
-// so movement_maker and MouseDevice::_ComputeAcceleration receive normal-sized
-// per-event deltas instead of tiny 125-250 Hz steps.
-static const bigtime_t kMinMotionInterval = 16000;
+// Coalesce pure mid-gesture motion packets to ~125 Hz (matching
+// MouseInputDevice's transfer rate) so movement_maker gets smooth, full-rate
+// deltas and accurate inertial scroll velocity estimates.
+static const bigtime_t kMinMotionInterval = 8000;
 
 enum wellspring_type {
 	WELLSPRING_TYPE2 = 0,
@@ -422,10 +428,9 @@ AppleTouchpadProtocolHandler::_ReadMovement(touchpad_movement* movement,
 
 		if (!immediate) {
 			const touchpad_movement& last = fTracker.LastMovement();
-			bool stateChanged = fTracker.PendingRelease()
-				|| movement->buttons != last.buttons
+			bool stateChanged = movement->buttons != last.buttons
 				|| movement->fingerWidth != last.fingerWidth
-				|| (movement->fingers == 0) != (last.fingers == 0);
+				|| movement->fingers != last.fingers;
 			bigtime_t emitNow = system_time();
 			if (!stateChanged && emitNow - fLastEmitTime < kMinMotionInterval)
 				continue;
@@ -485,6 +490,13 @@ AppleTouchpadProtocolHandler::_ParsePacket(const uint8* data, size_t length)
 			- (int32)fConfig.xMin;
 		rawY = min_c(max_c(rawY, (int32)fConfig.yMin), (int32)fConfig.yMax)
 			- (int32)fConfig.yMin;
+
+		int32 edgeMargin = rawWidth * kEdgePalmZonePercent / 100;
+		if ((rawX < edgeMargin || rawX > rawWidth - edgeMargin)
+			&& (toolMajor > kEdgePalmToolMajorThreshold
+				|| touchMajor > kEdgePalmTouchMajorThreshold)) {
+			continue;
+		}
 
 		// Wellspring raw Y already increases upwards, matching movement_maker.
 		touchpad_contact& c = fFrame[fFrameCount++];
