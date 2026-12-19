@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: MIT
  *
  * Pure register encoding and bring-up sequencing for Haswell (Gen 7.5)
- * DDI HDMI/DVI outputs.
+ * DDI HDMI/DVI outputs and Pipe A eDP panel-fitter scaling.
  */
 #ifndef HASWELL_HDMI_H
 #define HASWELL_HDMI_H
@@ -24,6 +24,14 @@
 #define HSW_WM_LINETIME_BASE		(0x5270 | REGS_NORTH_SHARED)
 #define HSW_PORT_CLK_SEL_BASE		(0x6100 | REGS_NORTH_SHARED)
 #define HSW_DDI_BUF_TRANS_BASE		(0x4e00 | REGS_NORTH_PIPE_AND_PORT)
+
+// eDP input select in PIPE_DDI_FUNC_CTL_EDP (bits 14:12) and Panel Fitter A
+#define HSW_EDP_INPUT_MASK			(7u << 12)
+#define HSW_EDP_INPUT_A_ON			(0u << 12)
+#define HSW_EDP_INPUT_A_ONOFF		(4u << 12)
+#define HSW_EDP_INPUT_B_ONOFF		(5u << 12)
+#define HSW_EDP_INPUT_C_ONOFF		(6u << 12)
+#define HSW_PF_FILTER_MED_3x3		(1u << 23)
 
 // Power Well 2, WRPLL_CTL, PORT_CLK_SEL, HDMI clock limits, and DDI swing
 #define HSW_PWR_WELL_ENABLE_REQ		(1u << 31)
@@ -65,8 +73,14 @@ uint32		hsw_trans_ddi_func_ctl(uint32 ddi, uint32 timingFlags, bool enable);
 uint32		hsw_ddi_buf_ctl(uint32 preservedBits, bool enable);
 status_t	hsw_select_wrpll(const hsw_mmio_ops* ops, uint32 ddi,
 				uint32* _wrpllIndex);
+bool		hsw_edp_uses_pipe_a(uint32 currentFuncCtl);
+uint32		hsw_edp_func_ctl_input(uint32 currentFuncCtl, bool usePanelFitter);
 
 status_t	hsw_enable_power_well(const hsw_mmio_ops* ops);
+status_t	hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops,
+				bool usePanelFitter, uint32 srcWidth, uint32 srcHeight,
+				uint32 panelWidth, uint32 panelHeight, uint32 panelHTotal,
+				uint32 panelPixelClockKHz);
 status_t	hsw_pre_enable_hdmi(const hsw_mmio_ops* ops, uint32 ddi,
 				uint32 transcoder, uint32 hTotal, uint32 pixelClockKHz,
 				uint32 timingFlags, uint32 wrpllIndex);

@@ -3182,9 +3182,14 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 		}
 	}
 
-	// Setup PanelFitter
+	const bool haswellEdp = _IsInternalPanel()
+		&& gInfo->shared_info->device_type.InGroup(INTEL_GROUP_HAS)
+		&& hsw_edp_uses_pipe_a(read32(PIPE_DDI_FUNC_CTL_EDP));
+
+	// Setup PanelFitter (Haswell eDP reprograms PIPESRC_A, Panel Fitter A,
+	// and TRANS_DDI_FUNC_CTL_EDP atomically while Transcoder eDP is off below).
 	PanelFitter* fitter = fPipe->PFT();
-	if (fitter != NULL)
+	if (!haswellEdp && fitter != NULL)
 		fitter->Enable(hardwareTarget);
 
 	// skip FDI as it never applies to DDI (on gen7 and 8 only for the real analog VGA port)
@@ -3248,7 +3253,25 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 	}
 
 	// Program target display mode
-	fPipe->ConfigureTimings(target, !needsScaling);
+	if (haswellEdp) {
+		hsw_mmio_ops ops;
+		init_hsw_mmio_ops(&ops);
+		status_t status = hsw_configure_edp_panel_fitter(&ops, needsScaling,
+			target->timing.h_display, target->timing.v_display,
+			hardwareTarget.h_display, hardwareTarget.v_display,
+			hardwareTarget.h_total, hardwareTarget.pixel_clock);
+		if (status != B_OK) {
+			ERROR("%s: Haswell eDP panel fitter setup failed: %s\n", __func__,
+				strerror(status));
+			// On timeout, hsw_configure_edp_panel_fitter() restored Transcoder
+			// eDP and Plane A; fPipe->Configure() already ran, leave fCurrentMode unchanged.
+			return status;
+		}
+		if (!needsScaling)
+			fPipe->ConfigureTimings(target, true);
+	} else {
+		fPipe->ConfigureTimings(target, !needsScaling);
+	}
 	_SetPortLinkGen8(hardwareTarget, pllSel);
 	if (enablePort)
 		_FinishEnablePort(transcoder);
