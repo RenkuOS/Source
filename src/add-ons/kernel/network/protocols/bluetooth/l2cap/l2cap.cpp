@@ -235,9 +235,13 @@ l2cap_receive_data(net_buffer* buffer)
 		return EMSGSIZE;
 	}
 
+	// The buffer is ours from here on: the ACL layer forgets it whatever
+	// comes back. Every path below passes it on or frees it.
 	NetBufferHeaderReader<l2cap_basic_header> bufferHeader(buffer);
-	if (bufferHeader.Status() != B_OK)
+	if (bufferHeader.Status() != B_OK) {
+		gBufferModule->free(buffer);
 		return ENOBUFS;
+	}
 
 	uint16 length = le16toh(bufferHeader->length);
 	uint16 dcid = le16toh(bufferHeader->dcid);
@@ -249,6 +253,7 @@ l2cap_receive_data(net_buffer* buffer)
 	if (length != buffer->size) {
 		ERROR("l2cap: payload length mismatch, packetlen=%d, bufferlen=%" B_PRIu32 "\n",
 			length, buffer->size);
+		gBufferModule->free(buffer);
 		return EMSGSIZE;
 	}
 
@@ -272,27 +277,57 @@ l2cap_receive_data(net_buffer* buffer)
 		case L2CAP_CONNECTIONLESS_CID:
 		{
 			NetBufferHeaderReader<l2cap_connectionless_header> connlessHeader(buffer);
+			if (connlessHeader.Status() != B_OK) {
+				gBufferModule->free(buffer);
+				return EMSGSIZE;
+			}
 			const uint16 psm = le16toh(connlessHeader->psm);
 			L2capEndpoint* endpoint = gL2capEndpointManager.GetForPSM(psm);
-			if (endpoint == NULL)
+			if (endpoint == NULL) {
+				gBufferModule->free(buffer);
 				return ECONNRESET;
+			}
 
 			connlessHeader.Remove();
 			buffer->interface_address = NULL;
 
 			status = endpoint->ReceiveData(buffer);
+			if (status != B_OK)
+				gBufferModule->free(buffer);
 			gSocketModule->release_socket(endpoint->socket);
 			break;
 		}
 
 		default:
 		{
+			// The channel numbers are handed out for the whole machine, but
+			// a channel belongs to the link it was opened on: what another
+			// device sends with its number is not this channel's data.
+			HciConnection* connection = connection_for(buffer);
 			L2capEndpoint* endpoint = gL2capEndpointManager.GetForChannel(dcid);
-			if (endpoint == NULL)
+			if (endpoint == NULL) {
+				gBufferModule->free(buffer);
 				return ECONNRESET;
+			}
+			if (connection == NULL || !endpoint->IsOnConnection(connection)) {
+				static bigtime_t sComplainedAt = 0;
+				bigtime_t now = system_time();
+				if (now - sComplainedAt > 5000000) {
+					sComplainedAt = now;
+					dprintf("l2cap: data for channel %#x from a link (handle "
+						"%#x) that is not the channel's, dropped\n", dcid,
+						connection != NULL ? connection->handle : 0);
+				}
+				gSocketModule->release_socket(endpoint->socket);
+				gBufferModule->free(buffer);
+				return ECONNRESET;
+			}
 
+			// it points into the link, which may go before the data is read
 			buffer->interface_address = NULL;
 			status = endpoint->ReceiveData(buffer);
+			if (status != B_OK)
+				gBufferModule->free(buffer);
 			gSocketModule->release_socket(endpoint->socket);
 			break;
 		}
