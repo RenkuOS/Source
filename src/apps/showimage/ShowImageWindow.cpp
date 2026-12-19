@@ -110,6 +110,25 @@ enum {
 };
 
 
+// the tool bar's buttons and their icons
+static const struct {
+	uint32	command;
+	uint32	icon;
+} kToolBarIcons[] = {
+	{ MSG_FILE_PREV, kIconGoPrevious },
+	{ MSG_FILE_NEXT, kIconGoNext },
+	{ MSG_SLIDE_SHOW, kIconMediaMovieLibrary },
+	{ MSG_SELECTION_MODE, kIconDrawRectangularSelection },
+	{ kMsgOriginalSize, kIconZoomOriginal },
+	{ kMsgFitToWindow, kIconZoomFitBest },
+	{ MSG_ZOOM_IN, kIconZoomIn },
+	{ MSG_ZOOM_OUT, kIconZoomOut },
+	{ MSG_PAGE_PREV, kIconPagePrevious },
+	{ MSG_PAGE_NEXT, kIconPageNext },
+	{ MSG_FULL_SCREEN, kIconViewWindowed }
+};
+
+
 //	#pragma mark -- ShowImageWindow
 
 
@@ -137,6 +156,7 @@ ShowImageWindow::ShowImageWindow(BRect frame, const entry_ref& ref,
 	fFullScreen(false),
 	fShowCaption(true),
 	fShowToolBar(true),
+	fFitAfterScale(false),
 	fPrintSettings(NULL),
 	fFullWidth(0),
 	fFullHeight(0),
@@ -625,6 +645,21 @@ void
 ShowImageWindow::Zoom(BPoint origin, float width, float height)
 {
 	_ToggleFullScreen();
+}
+
+
+void
+ShowImageWindow::FrameResized(float width, float height)
+{
+	// The window took its size at a new scale: an image fitted to it is
+	// fitted again, as in a window opened at that scale.
+	if (fFitAfterScale) {
+		fFitAfterScale = false;
+		if (fImageView->IsFittedToBounds())
+			fImageView->FitToBounds();
+	}
+
+	BWindow::FrameResized(width, height);
 }
 
 
@@ -1139,6 +1174,13 @@ ShowImageWindow::MessageReceived(BMessage* message)
 			}
 			break;
 		}
+
+		case B_FONTS_UPDATED:
+			_UpdateToolBarIcons();
+			if (message->HasFloat("be:ui scale ratio"))
+				fFitAfterScale = true;
+			BWindow::MessageReceived(message);
+			break;
 
 		default:
 			BWindow::MessageReceived(message);
@@ -1759,6 +1801,48 @@ ShowImageWindow::_SetToolBarVisible(bool visible, bool animate)
 }
 
 
+/*!	Gives the tool bar's buttons their icons at the size of the user
+	interface scale, after it changed, and the tool bar its new insets and
+	height.
+*/
+void
+ShowImageWindow::_UpdateToolBarIcons()
+{
+	for (size_t i = 0; i < sizeof(kToolBarIcons) / sizeof(kToolBarIcons[0]);
+			i++) {
+		BButton* button = fToolBar->FindButton(kToolBarIcons[i].command);
+		if (button == NULL)
+			continue;
+		BBitmap* icon = create_tool_bar_icon(kToolBarIcons[i].icon);
+		if (icon == NULL)
+			continue;
+		if (button->IconBitmap(B_INACTIVE_ICON_BITMAP) == NULL
+			|| button->IconBitmap(B_INACTIVE_ICON_BITMAP)->Bounds()
+				!= icon->Bounds()) {
+			button->SetIcon(icon);
+		}
+		delete icon;
+	}
+
+	// the insets from the new item spacing, as a new window has them
+	_SetToolBarBorder(!fFullScreen);
+
+	const float offset = fToolBar->MinSize().height
+		- fToolBar->Bounds().Height();
+	if (offset == 0)
+		return;
+
+	fToolBar->ResizeBy(0, offset);
+	if (fToolBarVisible) {
+		fScrollArea->MoveBy(0, offset);
+		fScrollArea->ResizeBy(0, -offset);
+	} else {
+		// keep it out of view
+		fToolBar->MoveBy(0, -offset);
+	}
+}
+
+
 void
 ShowImageWindow::_SetToolBarBorder(bool visible)
 {
@@ -1782,10 +1866,13 @@ ShowImageWindow::QuitRequested()
 
 	ShowImageSettings* settings = my_app->Settings();
 	if (settings->Lock()) {
-		if (fFullScreen)
-			settings->SetRect("WindowFrame", fWindowFrame);
-		else
-			settings->SetRect("WindowFrame", Frame());
+		// the size at 100%, the position on screen
+		BRect frame = fFullScreen ? fWindowFrame : Frame();
+		const float scaling = ui_scale();
+		frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+		frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+		settings->SetRect("WindowFrame", frame);
+		settings->SetBool("WindowSizeAt100%", true);
 		settings->Unlock();
 	}
 

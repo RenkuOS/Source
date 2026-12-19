@@ -720,9 +720,7 @@ BPose::MoveTo(BPoint point, BPoseView* poseView, bool invalidate)
 			border_view->MoveBy(point.x - oldLocation.x, point.y - oldLocation.y);
 	}
 
-	float scale = 1.0;
-	if (poseView->ViewMode() == kIconMode)
-		scale = (float)poseView->IconSizeInt() / 32.0;
+	const float scale = poseView->LocationScale();
 
 	fLocation.x = point.x / scale;
 	fLocation.y = point.y / scale;
@@ -864,9 +862,7 @@ BPose::DrawToggleSwitch(BRect, BPoseView*)
 BPoint
 BPose::Location(const BPoseView* poseView) const
 {
-	float scale = 1.0;
-	if (poseView->ViewMode() == kIconMode)
-		scale = (float)poseView->IconSizeInt() / 32.0;
+	const float scale = poseView->LocationScale();
 
 	return BPoint(fLocation.x * scale, fLocation.y * scale);
 }
@@ -875,9 +871,7 @@ BPose::Location(const BPoseView* poseView) const
 void
 BPose::SetLocation(BPoint point, const BPoseView* poseView)
 {
-	float scale = 1.0;
-	if (poseView->ViewMode() == kIconMode)
-		scale = (float)poseView->IconSizeInt() / 32.0;
+	const float scale = poseView->LocationScale();
 
 	fLocation = BPoint(floorf(point.x / scale), floorf(point.y / scale));
 	if (isinff(fLocation.x) || isinff(fLocation.y))

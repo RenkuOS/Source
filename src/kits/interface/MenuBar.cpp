@@ -298,6 +298,18 @@ BMenuBar::Draw(BRect updateRect)
 void
 BMenuBar::MessageReceived(BMessage* message)
 {
+	if (message->what == B_FONTS_UPDATED) {
+		// Margins as set by _InitData() follow the plain font, those the
+		// application chose are left alone.
+		float left, top, right, bottom;
+		GetItemMargins(&left, &top, &right, &bottom);
+		if (top > 0 && left == right && top == bottom
+			&& fabsf(left - 4 * top) < 0.01f) {
+			_InitItemMargins();
+			InvalidateLayout();
+		}
+	}
+
 	BMenu::MessageReceived(message);
 }
 
@@ -736,11 +748,18 @@ BMenuBar::_RestoreFocus()
 
 
 void
-BMenuBar::_InitData(menu_layout layout)
+BMenuBar::_InitItemMargins()
 {
 	const float fontSize = be_plain_font->Size();
 	float lr = fontSize * 2.0f / 3.0f, tb = fontSize / 6.0f;
 	SetItemMargins(lr, tb, lr, tb);
+}
+
+
+void
+BMenuBar::_InitData(menu_layout layout)
+{
+	_InitItemMargins();
 
 	fBorders = BControlLook::B_ALL_BORDERS;
 	fLastBounds = new BRect(Bounds());
