@@ -899,8 +899,19 @@ bfs_fsync(fs_volume* _volume, fs_vnode* _node, bool dataOnly)
 {
 	FUNCTION();
 
+	Volume* volume = (Volume*)_volume->private_volume;
 	Inode* inode = (Inode*)_node->private_node;
-	return inode->Sync();
+
+	status_t status = inode->Sync();
+	if (status != B_OK)
+		return status;
+
+	// The file size, block allocations and directory entries changed by
+	// recent transactions only reach the disk when the log is written.
+	// Write it now, so that they survive a crash as well.
+	if (volume->IsReadOnly())
+		return B_OK;
+	return volume->GetJournal(inode->BlockNumber())->FlushLog();
 }
 
 
