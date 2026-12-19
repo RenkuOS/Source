@@ -60,11 +60,28 @@ rule ArchitectureSetup architecture
 	# initial state for flags etc.
 	HAIKU_C++_$(architecture) ?= $(HAIKU_CC_$(architecture)) ;
 	HAIKU_LINK_$(architecture) ?= $(HAIKU_CC_$(architecture)) ;
+	if $(HAIKU_CC_IS_CLANG_$(architecture)) = 1
+			&& ! [ Match "(lld)$" : $(HAIKU_LD_$(architecture)) ] {
+		# clang's Haiku driver defaults to lld; link with the configured GNU ld
+		HAIKU_LINK_$(architecture) += -fuse-ld=bfd ;
+	}
 
 	HAIKU_ASFLAGS_$(architecture) += $(archFlags) -nostdinc ;
 	HAIKU_CCFLAGS_$(architecture) += $(ccBaseFlags) -nostdinc ;
 	HAIKU_C++FLAGS_$(architecture) += $(ccBaseFlags) -nostdinc ;
 	HAIKU_LINKFLAGS_$(architecture) += $(ccBaseFlags) ;
+
+	if $(HAIKU_CC_IS_CLANG_$(architecture)) = 1 && $(cpu) in arm64 x86_64 {
+		# Use GCC's wint_t (unsigned int, the _wint_t.h fallback; clang
+		# predefines int) so it mangles as in GCC-built code. arm64 also
+		# needs GCC's signed int wchar_t.
+		local wcharFlags = -U__WINT_TYPE__ ;
+		if $(cpu) = arm64 {
+			wcharFlags += -Xclang -fwchar-type=int -Xclang -fsigned-wchar ;
+		}
+		HAIKU_CCFLAGS_$(architecture) += $(wcharFlags) ;
+		HAIKU_C++FLAGS_$(architecture) += $(wcharFlags) ;
+	}
 
 	# strip is required
 	if ! $(HAIKU_STRIP_$(architecture)) {
@@ -539,7 +556,9 @@ rule KernelArchitectureSetup architecture
 				# bios_ia32 is non-PIC
 				HAIKU_BOOT_$(bootTarget:U)_CCFLAGS += -fno-pic -march=pentium ;
 				HAIKU_BOOT_$(bootTarget:U)_C++FLAGS += -fno-pic -march=pentium ;
-				if $(HAIKU_CC_IS_CLANG_$(architecture)) = 1 {
+				# lld lacks the Haiku emulation; GNU ld (also used with clang) has it
+				if $(HAIKU_CC_IS_CLANG_$(architecture)) = 1
+						&& [ Match "(lld)$" : $(HAIKU_LD_$(architecture)) ] {
 					HAIKU_BOOT_$(bootTarget:U)_LDFLAGS += -m elf_i386 ;
 				} else {
 					HAIKU_BOOT_$(bootTarget:U)_LDFLAGS += -m elf_i386_haiku ;
@@ -552,7 +571,9 @@ rule KernelArchitectureSetup architecture
 				# pxe_ia32 is non-PIC
 				HAIKU_BOOT_$(bootTarget:U)_CCFLAGS += -fno-pic -march=pentium ;
 				HAIKU_BOOT_$(bootTarget:U)_C++FLAGS += -fno-pic -march=pentium ;
-				if $(HAIKU_CC_IS_CLANG_$(architecture)) = 1 {
+				# lld lacks the Haiku emulation; GNU ld (also used with clang) has it
+				if $(HAIKU_CC_IS_CLANG_$(architecture)) = 1
+						&& [ Match "(lld)$" : $(HAIKU_LD_$(architecture)) ] {
 					HAIKU_BOOT_$(bootTarget:U)_LDFLAGS += -m elf_i386 ;
 				} else {
 					HAIKU_BOOT_$(bootTarget:U)_LDFLAGS += -m elf_i386_haiku ;

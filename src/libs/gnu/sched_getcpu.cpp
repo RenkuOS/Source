@@ -12,7 +12,12 @@
 
 #include <pthread.h>
 
-#include <x86gprintrin.h>
+#ifdef __clang__
+// clang's x86gprintrin.h lacks __rdtscp and _rdpid_u32
+#	include <x86intrin.h>
+#else
+#	include <x86gprintrin.h>
+#endif
 
 #define IA32_FEATURE_RDPID			(1 << 22) // RDPID Instruction
 #define IA32_FEATURE_AMD_EXT_RDTSCP		(1 << 27) // rdtscp instruction
@@ -39,7 +44,7 @@ __sched_cpu_rdtscp()
 }
 
 
-static int
+static int __attribute__((target("rdpid")))
 __sched_cpu_rdpid()
 {
 	return _rdpid_u32();

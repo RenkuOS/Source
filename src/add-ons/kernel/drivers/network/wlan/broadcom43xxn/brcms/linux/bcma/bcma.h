@@ -274,5 +274,10 @@ int bcma_core_enable(struct bcma_device* core, u32 flags);
 void bcma_core_set_clockmode(struct bcma_device* core,
 	enum bcma_clkmode clkmode);
 
+void bcma_host_pci_up(struct bcma_bus* bus);
+void bcma_host_pci_down(struct bcma_bus* bus);
+void bcma_host_pci_irq_ctl(struct bcma_bus* bus, struct bcma_device* core,
+	bool enable);
+
 
 #endif	// BRCMS_LINUX_BCMA_BCMA_H

@@ -8,7 +8,12 @@
 
 #include <stdint.h>
 
-#include <x86gprintrin.h>
+#ifdef __clang__
+// clang's x86gprintrin.h lacks __rdtscp and _rdpid_u32
+#	include <x86intrin.h>
+#else
+#	include <x86gprintrin.h>
+#endif
 
 
 static uint64_t cv_factor;

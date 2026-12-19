@@ -743,7 +743,8 @@ RNDISDevice::_GetOID(uint32 oid, void* buffer, size_t length)
 
 	acquire_sem(fNotifyControlSem);
 
-	uint8 response[length + 24] = {0};
+	uint8 response[length + 24];
+	memset(response, 0, sizeof(response));
 	result = _ReadResponse(response, length + 24);
 	if (result != B_OK) {
 		TRACE_ALWAYS("GetOID read response failed: %s\n", strerror(result));
