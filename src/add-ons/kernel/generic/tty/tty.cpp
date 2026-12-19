@@ -686,7 +686,13 @@ ReaderLocker::AcquireReader(bigtime_t timeout, size_t bytesNeeded)
 		&& fCookie->other_tty->opened_count > 0) {
 		TRACE(("ReaderLocker::AcquireReader() opened_count %" B_PRId32 "\n",
 			fCookie->other_tty->opened_count));
-		return B_FILE_ERROR;
+		// The other end was open and has been closed: that is an I/O error,
+		// not a bad descriptor. Ours is perfectly valid. POSIX read():
+		// "the master side of a pseudo-terminal [...] shall fail and set
+		// errno to [EIO]" once the slave side is closed; Linux and the BSDs
+		// return EIO here, and programs rely on it to detect the child going
+		// away.
+		return B_IO_ERROR;
 	}
 
 	// We are not the first in queue or currently there's nothing to read:
@@ -1493,8 +1499,10 @@ tty_close_cookie(tty_cookie* cookie)
 		// an own request.
 
 		// Notify the other TTY first; it doesn't accept any read/writes
-		// while there is only one end.
-		cookie->other_tty->reader_queue.NotifyError(B_FILE_ERROR);
+		// while there is only one end. Its readers get B_IO_ERROR, the same
+		// as ReaderLocker::AcquireReader() returns for a read that starts
+		// after this end is gone: their own descriptors are still valid.
+		cookie->other_tty->reader_queue.NotifyError(B_IO_ERROR);
 		cookie->other_tty->writer_queue.NotifyError(B_FILE_ERROR);
 
 		RecursiveLocker requestLocker(gTTYRequestLock);
