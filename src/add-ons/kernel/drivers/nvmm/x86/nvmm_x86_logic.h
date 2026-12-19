@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * Pure x86 CPUID / RDTSCP helper logic for NVMM VMX and SVM backends.
+ * Pure x86 CPUID and KVM hypercall helper logic for NVMM VMX and SVM backends.
  * Header-only with zero kernel dependencies so it can be unit-tested on host.
  */
 
@@ -11,10 +11,33 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-static inline bool
-nvmm_rdtscp_allowed(bool cr4_tsd, uint8_t cpl)
+#define KVM_EPERM		1
+#define KVM_ENOSYS		1000
+
+#define KVM_HC_VAPIC_POLL_IRQ	1
+#define KVM_HC_FEATURES		3
+
+/*
+ * Handle a KVM hypercall when NVMM_MACH_CONF_KVM_PV is enabled on the machine.
+ * Matches KVM semantics: ring > 0 returns -KVM_EPERM, and outside 64-bit mode
+ * only the low 32 bits of RAX (EAX) carry the hypercall number.
+ */
+static inline uint64_t
+nvmm_x86_handle_hypercall(uint64_t nr, uint8_t cpl, bool is_64bit)
 {
-	return !cr4_tsd || (cpl == 0U);
+	if (cpl != 0U)
+		return (uint64_t)-(int64_t)KVM_EPERM;
+
+	if (!is_64bit)
+		nr &= 0xFFFFFFFFULL;
+
+	switch (nr) {
+	case KVM_HC_VAPIC_POLL_IRQ:
+	case KVM_HC_FEATURES:
+		return 0;
+	default:
+		return (uint64_t)-(int64_t)KVM_ENOSYS;
+	}
 }
 
 /*

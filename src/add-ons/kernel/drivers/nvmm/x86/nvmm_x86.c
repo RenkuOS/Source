@@ -506,16 +506,3 @@ nvmm_x86_xsave_size(uint64_t xcr0 __unused)
 
 	return size;
 }
-
-uint64_t
-nvmm_x86_handle_hypercall(uint64_t nr)
-{
-	switch (nr) {
-	case KVM_HC_VAPIC_POLL_IRQ:
-		return 0;
-	case KVM_HC_FEATURES:
-		return 0;
-	default:
-		return (uint64_t)-(int)KVM_ENOSYS;
-	}
-}

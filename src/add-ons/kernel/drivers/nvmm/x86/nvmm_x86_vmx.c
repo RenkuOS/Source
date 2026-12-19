@@ -805,6 +805,12 @@ static uint64_t vmx_xcr0_mask __read_mostly;
 
 struct vmx_machdata {
 	volatile uint64_t mach_htlb_gen;
+	bool kvm_pv;
+};
+
+static const size_t vmx_mach_conf_sizes[NVMM_X86_MACH_NCONF] = {
+	[NVMM_MACH_CONF_MD(NVMM_MACH_CONF_KVM_PV)] =
+	    sizeof(struct nvmm_mach_conf_kvm_pv)
 };
 
 static const size_t vmx_vcpu_conf_sizes[NVMM_X86_VCPU_NCONF] = {
@@ -847,7 +853,6 @@ struct vmx_cpudata {
 	struct msr_entry *gmsr;
 	paddr_t gmsr_pa;
 	uint64_t gmsr_misc_enable;
-	uint64_t gtsc_aux;
 	uint64_t gcr2;
 	uint64_t gcr8;
 	uint64_t gxcr0;
@@ -1270,7 +1275,7 @@ error:
 }
 
 #define VMX_CPUID_MAX_BASIC		0x16
-#define VMX_CPUID_MAX_HYPERVISOR	0x40000001
+#define VMX_CPUID_MAX_HYPERVISOR	0x40000000
 #define VMX_CPUID_MAX_EXTENDED		0x80000008
 static uint32_t vmx_cpuid_max_basic __read_mostly;
 static uint32_t vmx_cpuid_max_extended __read_mostly;
@@ -1496,14 +1501,28 @@ vmx_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		break;
 
 	case 0x40000000: /* Hypervisor Information */
-		cpudata->gprs[NVMM_X64_GPR_RAX] = VMX_CPUID_MAX_HYPERVISOR;
-		cpudata->gprs[NVMM_X64_GPR_RBX] = KVM_SIGNATURE_EBX;
-		cpudata->gprs[NVMM_X64_GPR_RCX] = KVM_SIGNATURE_ECX;
-		cpudata->gprs[NVMM_X64_GPR_RDX] = KVM_SIGNATURE_EDX;
+		if (((struct vmx_machdata *)mach->machdata)->kvm_pv) {
+			cpudata->gprs[NVMM_X64_GPR_RAX] = KVM_CPUID_FEATURES;
+			cpudata->gprs[NVMM_X64_GPR_RBX] = KVM_SIGNATURE_EBX;
+			cpudata->gprs[NVMM_X64_GPR_RCX] = KVM_SIGNATURE_ECX;
+			cpudata->gprs[NVMM_X64_GPR_RDX] = KVM_SIGNATURE_EDX;
+		} else {
+			cpudata->gprs[NVMM_X64_GPR_RAX] = VMX_CPUID_MAX_HYPERVISOR;
+			cpudata->gprs[NVMM_X64_GPR_RBX] = 0;
+			cpudata->gprs[NVMM_X64_GPR_RCX] = 0;
+			cpudata->gprs[NVMM_X64_GPR_RDX] = 0;
+			memcpy(&cpudata->gprs[NVMM_X64_GPR_RBX], "___ ", 4);
+			memcpy(&cpudata->gprs[NVMM_X64_GPR_RCX], "NVMM", 4);
+			memcpy(&cpudata->gprs[NVMM_X64_GPR_RDX], " ___", 4);
+		}
 		break;
 
 	case 0x40000001: /* KVM Features */
-		cpudata->gprs[NVMM_X64_GPR_RAX] = 0x1 | (1 << 3) | (1 << 24);
+		if (((struct vmx_machdata *)mach->machdata)->kvm_pv) {
+			cpudata->gprs[NVMM_X64_GPR_RAX] = 0x1 | (1 << 3) | (1 << 24);
+		} else {
+			cpudata->gprs[NVMM_X64_GPR_RAX] = 0;
+		}
 		cpudata->gprs[NVMM_X64_GPR_RBX] = 0;
 		cpudata->gprs[NVMM_X64_GPR_RCX] = 0;
 		cpudata->gprs[NVMM_X64_GPR_RDX] = 0;
@@ -1594,7 +1613,9 @@ vmx_exit_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			eax = vmx_cpuid_max_basic;
 		}
 	} else if (eax < 0x80000000) {
-		if (__predict_false(eax > VMX_CPUID_MAX_HYPERVISOR)) {
+		uint32_t max_hv = ((struct vmx_machdata *)mach->machdata)->kvm_pv
+		    ? KVM_CPUID_FEATURES : VMX_CPUID_MAX_HYPERVISOR;
+		if (__predict_false(eax > max_hv)) {
 			eax = vmx_cpuid_max_basic;
 		}
 	} else {
@@ -1640,38 +1661,6 @@ vmx_exit_hlt(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 	vmx_inkernel_advance();
 	exit->reason = NVMM_VCPU_EXIT_HALTED;
-}
-
-#ifndef MSR_TSC_AUX
-#define MSR_TSC_AUX	0xC0000103
-#endif
-
-static void
-vmx_exit_rdtscp(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
-    struct nvmm_vcpu_exit *exit)
-{
-	struct vmx_cpudata *cpudata = vcpu->cpudata;
-	uint64_t cr4, tsc;
-	uint8_t cpl;
-
-	cr4 = vmx_vmread(VMCS_GUEST_CR4);
-	cpl = (uint8_t)(vmx_vmread(VMCS_GUEST_CS_SELECTOR) & 3ULL);
-	if (!nvmm_rdtscp_allowed((cr4 & CR4_TSD) != 0, cpl)) {
-		vmx_inject_gp(vcpu);
-		exit->reason = NVMM_VCPU_EXIT_NONE;
-		return;
-	}
-
-	/* RDTSCP waits for prior instructions to complete before reading TSC. */
-	__asm __volatile("lfence" ::: "memory");
-	tsc = rdtsc() + cpudata->gtsc_offset;
-
-	cpudata->gprs[NVMM_X64_GPR_RAX] = tsc & 0xFFFFFFFFULL;
-	cpudata->gprs[NVMM_X64_GPR_RDX] = tsc >> 32;
-	cpudata->gprs[NVMM_X64_GPR_RCX] = cpudata->gtsc_aux & 0xFFFFFFFFULL;
-
-	vmx_inkernel_advance();
-	exit->reason = NVMM_VCPU_EXIT_NONE;
 }
 
 #define VMX_QUAL_CR_NUM		__BITS(3,0)
@@ -1954,12 +1943,6 @@ vmx_inkernel_handle_msr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			cpudata->gprs[NVMM_X64_GPR_RDX] = (val >> 32);
 			goto handled;
 		}
-		if (exit->u.rdmsr.msr == MSR_TSC_AUX) {
-			val = cpudata->gtsc_aux;
-			cpudata->gprs[NVMM_X64_GPR_RAX] = (val & 0xFFFFFFFFULL);
-			cpudata->gprs[NVMM_X64_GPR_RDX] = (val >> 32);
-			goto handled;
-		}
 		if (exit->u.rdmsr.msr == MSR_IA32_MISC_ENABLE) {
 			val = cpudata->gmsr_misc_enable;
 			cpudata->gprs[NVMM_X64_GPR_RAX] = (val & 0xFFFFFFFF);
@@ -2006,13 +1989,6 @@ vmx_inkernel_handle_msr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 				goto error;
 			}
 			vmx_vmwrite(VMCS_GUEST_IA32_PAT, val);
-			goto handled;
-		}
-		if (exit->u.wrmsr.msr == MSR_TSC_AUX) {
-			val = exit->u.wrmsr.val;
-			if ((val >> 32) != 0)
-				goto error;
-			cpudata->gtsc_aux = val;
 			goto handled;
 		}
 		if (exit->u.wrmsr.msr == MSR_IA32_MISC_ENABLE) {
@@ -2331,6 +2307,16 @@ vmx_exit_evt(struct vmx_cpudata *cpudata)
 	cpudata->evt_pending = true;
 }
 
+#define VMX_SEG_ATTRIB_TYPE		__BITS(3,0)
+#define VMX_SEG_ATTRIB_S		__BIT(4)
+#define VMX_SEG_ATTRIB_DPL		__BITS(6,5)
+#define VMX_SEG_ATTRIB_P		__BIT(7)
+#define VMX_SEG_ATTRIB_AVL		__BIT(12)
+#define VMX_SEG_ATTRIB_L		__BIT(13)
+#define VMX_SEG_ATTRIB_DEF		__BIT(14)
+#define VMX_SEG_ATTRIB_G		__BIT(15)
+#define VMX_SEG_ATTRIB_UNUSABLE		__BIT(16)
+
 static int
 vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
     struct nvmm_vcpu_exit *exit)
@@ -2450,15 +2436,27 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			vmx_exit_xsetbv(mach, vcpu, exit);
 			break;
 		case VMCS_EXITCODE_VMCALL:
-			cpudata->gprs[NVMM_X64_GPR_RAX] = nvmm_x86_handle_hypercall(
-			    cpudata->gprs[NVMM_X64_GPR_RAX]);
-			vmx_inkernel_advance();
+			if (((struct vmx_machdata *)mach->machdata)->kvm_pv) {
+				uint8_t cpl = (uint8_t)__SHIFTOUT(
+				    vmx_vmread(VMCS_GUEST_SS_ACCESS_RIGHTS),
+				    VMX_SEG_ATTRIB_DPL);
+				bool is_64bit =
+				    (vmx_vmread(VMCS_GUEST_IA32_EFER) &
+				    EFER_LMA) != 0 &&
+				    (vmx_vmread(VMCS_GUEST_CS_ACCESS_RIGHTS) &
+				    VMX_SEG_ATTRIB_L) != 0;
+				cpudata->gprs[NVMM_X64_GPR_RAX] =
+				    nvmm_x86_handle_hypercall(
+				    cpudata->gprs[NVMM_X64_GPR_RAX],
+				    cpl, is_64bit);
+				vmx_inkernel_advance();
+			} else {
+				vmx_inject_ud(vcpu);
+			}
 			exit->reason = NVMM_VCPU_EXIT_NONE;
 			break;
-		case VMCS_EXITCODE_RDTSCP:
-			vmx_exit_rdtscp(mach, vcpu, exit);
-			break;
 		case VMCS_EXITCODE_RDPMC:
+		case VMCS_EXITCODE_RDTSCP:
 		case VMCS_EXITCODE_INVVPID:
 		case VMCS_EXITCODE_INVEPT:
 		case VMCS_EXITCODE_VMCLEAR:
@@ -2491,13 +2489,6 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 		/* If no reason to return to userland, keep rolling. */
 		if (os_return_needed()) {
-			if (exit->reason == NVMM_VCPU_EXIT_NONE) {
-				vmx_vcpu_guest_misc_leave(vcpu);
-				vmx_vcpu_guest_dbregs_leave(vcpu);
-				cpudata->vmcs_launched = launched;
-				vmx_vmcs_leave(vcpu);
-				return EINTR;
-			}
 			break;
 		}
 		if (exit->reason != NVMM_VCPU_EXIT_NONE) {
@@ -2551,16 +2542,6 @@ vmx_vcpu_msr_allow(uint8_t *bitmap, uint64_t msr, bool read, bool write)
 		bitmap[2048 + byte] &= ~__BIT(bitoff);
 	}
 }
-
-#define VMX_SEG_ATTRIB_TYPE		__BITS(3,0)
-#define VMX_SEG_ATTRIB_S		__BIT(4)
-#define VMX_SEG_ATTRIB_DPL		__BITS(6,5)
-#define VMX_SEG_ATTRIB_P		__BIT(7)
-#define VMX_SEG_ATTRIB_AVL		__BIT(12)
-#define VMX_SEG_ATTRIB_L		__BIT(13)
-#define VMX_SEG_ATTRIB_DEF		__BIT(14)
-#define VMX_SEG_ATTRIB_G		__BIT(15)
-#define VMX_SEG_ATTRIB_UNUSABLE		__BIT(16)
 
 static void
 vmx_vcpu_setstate_seg(const struct nvmm_x64_state_seg *segs, int idx)
@@ -3339,7 +3320,20 @@ vmx_machine_destroy(struct nvmm_machine *mach)
 static int
 vmx_machine_configure(struct nvmm_machine *mach, uint64_t op, void *data)
 {
-	panic("%s: impossible", __func__);
+	struct vmx_machdata *machdata = mach->machdata;
+
+	switch (op) {
+	case NVMM_MACH_CONF_MD(NVMM_MACH_CONF_KVM_PV): {
+		struct nvmm_mach_conf_kvm_pv *conf = data;
+		if (conf->rsvd != 0)
+			return EINVAL;
+		machdata->kvm_pv = (conf->enable != 0);
+		return 0;
+	}
+	default:
+		panic("%s: impossible", __func__);
+		return EINVAL;
+	}
 }
 
 /* -------------------------------------------------------------------------- */
@@ -3764,7 +3758,7 @@ const struct nvmm_impl nvmm_x86_vmx = {
 	.fini = vmx_fini,
 	.capability = vmx_capability,
 	.mach_conf_max = NVMM_X86_MACH_NCONF,
-	.mach_conf_sizes = NULL,
+	.mach_conf_sizes = vmx_mach_conf_sizes,
 	.vcpu_conf_max = NVMM_X86_VCPU_NCONF,
 	.vcpu_conf_sizes = vmx_vcpu_conf_sizes,
 	.state_size = sizeof(struct nvmm_x64_state),

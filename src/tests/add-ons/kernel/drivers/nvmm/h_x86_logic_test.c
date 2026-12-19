@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * Host-runnable unit tests for NVMM x86 CPUID and RDTSCP pure logic.
+ * Host-runnable unit tests for NVMM x86 CPUID and KVM hypercall pure logic.
  * Build & run with:
  *   cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
  *       -Isrc/add-ons/kernel/drivers/nvmm/x86 \
@@ -14,14 +14,27 @@
 #include "nvmm_x86_logic.h"
 
 static void
-test_rdtscp_privilege(void)
+test_kvm_hypercall(void)
 {
-	assert(nvmm_rdtscp_allowed(false, 0));
-	assert(nvmm_rdtscp_allowed(false, 3));
-	assert(nvmm_rdtscp_allowed(true, 0));
-	assert(!nvmm_rdtscp_allowed(true, 1));
-	assert(!nvmm_rdtscp_allowed(true, 2));
-	assert(!nvmm_rdtscp_allowed(true, 3));
+	/* Ring > 0 always gets -KVM_EPERM */
+	assert(nvmm_x86_handle_hypercall(KVM_HC_VAPIC_POLL_IRQ, 1, true)
+	    == (uint64_t)-(int64_t)KVM_EPERM);
+	assert(nvmm_x86_handle_hypercall(KVM_HC_FEATURES, 3, true)
+	    == (uint64_t)-(int64_t)KVM_EPERM);
+	assert(nvmm_x86_handle_hypercall(KVM_HC_VAPIC_POLL_IRQ, 3, false)
+	    == (uint64_t)-(int64_t)KVM_EPERM);
+
+	/* Ring 0 supported hypercalls */
+	assert(nvmm_x86_handle_hypercall(KVM_HC_VAPIC_POLL_IRQ, 0, true) == 0);
+	assert(nvmm_x86_handle_hypercall(KVM_HC_FEATURES, 0, true) == 0);
+	assert(nvmm_x86_handle_hypercall(99, 0, true)
+	    == (uint64_t)-(int64_t)KVM_ENOSYS);
+
+	/* Outside 64-bit mode, high 32 bits of RAX are ignored (EAX only) */
+	assert(nvmm_x86_handle_hypercall(0xDEAD000000000000ULL | KVM_HC_VAPIC_POLL_IRQ,
+	    0, false) == 0);
+	assert(nvmm_x86_handle_hypercall(0xDEAD000000000000ULL | KVM_HC_VAPIC_POLL_IRQ,
+	    0, true) == (uint64_t)-(int64_t)KVM_ENOSYS);
 }
 
 static void
@@ -61,7 +74,7 @@ test_cpuid_topo_shift(void)
 int
 main(void)
 {
-	test_rdtscp_privilege();
+	test_kvm_hypercall();
 	test_cpuid_subleaf_mask_guard();
 	test_cpuid_topo_shift();
 	printf("h_x86_logic_test: ALL TESTS PASSED\n");

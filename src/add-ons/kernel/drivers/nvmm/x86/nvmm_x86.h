@@ -319,6 +319,13 @@ struct nvmm_x64_state {
 
 /* -------------------------------------------------------------------------- */
 
+#define NVMM_MACH_CONF_KVM_PV	NVMM_MACH_CONF_MD_BEGIN
+
+struct nvmm_mach_conf_kvm_pv {
+	uint32_t enable:1;
+	uint32_t rsvd:31;
+};
+
 #define NVMM_VCPU_CONF_CPUID	NVMM_VCPU_CONF_MD_BEGIN
 #define NVMM_VCPU_CONF_TPR	(NVMM_VCPU_CONF_MD_BEGIN + 1)
 
