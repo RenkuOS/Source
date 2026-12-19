@@ -66,21 +66,50 @@ BluetoothRawDataPort* BluetoothRXPort;
 status_t HciPacketHandler(void* data, int32 code, size_t size);
 
 
-bluetooth_device*
-FindDeviceByID(hci_id hid)
+static bluetooth_device*
+FindDeviceLocked(hci_id hid)
 {
-	bluetooth_device* device;
-
 	DoublyLinkedList<bluetooth_device>::Iterator iterator
 		= sDeviceList.GetIterator();
 
 	while (iterator.HasNext()) {
-		device = iterator.Next();
+		bluetooth_device* device = iterator.Next();
 		if (device->index == hid)
 			return device;
 	}
 
 	return NULL;
+}
+
+
+bluetooth_device*
+FindDeviceByID(hci_id hid)
+{
+	MutexLocker _(sListLock);
+	return FindDeviceLocked(hid);
+}
+
+
+/*!	The device, held for the caller until it calls ReleaseDevice():
+	UnregisterDriver() does not free it before then. For the receive
+	thread; the senders are kept apart from UnregisterDriver() by
+	sSendLock.
+*/
+static bluetooth_device*
+AcquireDevice(hci_id hid)
+{
+	MutexLocker _(sListLock);
+	bluetooth_device* device = FindDeviceLocked(hid);
+	if (device != NULL)
+		atomic_add(&device->references, 1);
+	return device;
+}
+
+
+static void
+ReleaseDevice(bluetooth_device* device)
+{
+	atomic_add(&device->references, -1);
 }
 
 
@@ -240,7 +269,7 @@ HciPacketHandler(void* data, int32 code, size_t size)
 {
 	hci_id deviceId = Bluetooth::CodeHandler::Device(code);
 
-	bluetooth_device* bluetoothDevice = FindDeviceByID(deviceId);
+	bluetooth_device* bluetoothDevice = AcquireDevice(deviceId);
 
 	TRACE("%s: to assemble %" B_PRIuSIZE " bytes of 0x%" B_PRIx32 "\n",
 		__func__, size, deviceId);
@@ -258,8 +287,10 @@ HciPacketHandler(void* data, int32 code, size_t size)
 		return B_OK;
 	}
 
-	return Assemble(bluetoothDevice, Bluetooth::CodeHandler::Protocol(code),
-		data, size);
+	status_t status = Assemble(bluetoothDevice,
+		Bluetooth::CodeHandler::Protocol(code), data, size);
+	ReleaseDevice(bluetoothDevice);
+	return status;
 }
 
 
@@ -285,6 +316,7 @@ RegisterDriver(bt_hci_transport_hooks* hooks, bluetooth_device** _device)
 	device->supportedPacketTypes = (HCI_DM1 | HCI_DH1 | HCI_HV1);
 	device->linkMode = (HCI_LM_ACCEPT);
 	device->mtu = L2CAP_MTU_MINIMUM; // TODO: ensure specs min value
+	device->references = 0;
 
 	MutexLocker _(&sListLock);
 
@@ -324,11 +356,22 @@ UnregisterDriver(hci_id id)
 	if (btCoreData != NULL)
 		btCoreData->RemoveConnections(id);
 
-	MutexLocker sendLocker(sSendLock);
-	if (device->GetDoublyLinkedListLink()->next != NULL
-		|| device->GetDoublyLinkedListLink()->previous != NULL
-		|| device == sDeviceList.Head())
+	{
+		MutexLocker listLocker(sListLock);
+		if (FindDeviceLocked(id) != device)
+			return B_ERROR;
 		sDeviceList.Remove(device);
+	}
+
+	// No one finds it any more. The receive thread may still be working on
+	// it (it may wait a moment for the bluetooth_server), as may a thread
+	// sending through it (they hold sSendLock).
+	while (atomic_get(&device->references) > 0)
+		snooze(1000);
+
+	MutexLocker sendLocker(sSendLock);
+	for (int index = 0; index < HCI_NUM_PACKET_TYPES; index++)
+		ResetAssembly(device, (bt_packet_t)index);
 
 	delete device;
 
@@ -433,6 +476,7 @@ PostACL(hci_id hciId, net_buffer* buffer)
 status_t
 PostSCO(hci_id hciId, net_buffer* buffer)
 {
+	MutexLocker sendLocker(sSendLock);
 	bluetooth_device* device = FindDeviceByID(hciId);
 
 	if (device == NULL) {
@@ -496,6 +540,8 @@ bluetooth_std_ops(int32 op, ...)
 
 			new (&sDeviceList) DoublyLinkedList<bluetooth_device>;
 				// static C++ objects are not initialized in the module startup
+			mutex_init(&sListLock, "bluetooth devices");
+				// before the receive thread can look for a device
 
 			BluetoothRXPort = new BluetoothRawDataPort(BT_RX_PORT_NAME,
 				(BluetoothRawDataPort::port_listener_func)&HciPacketHandler);
@@ -513,8 +559,6 @@ bluetooth_std_ops(int32 op, ...)
 				ERROR("%s: Link change semaphore failed\n", __func__);
 				return sLinkChangeSemaphore;
 			}
-
-			mutex_init(&sListLock, "bluetooth devices");
 
 			// status = InitializeAclConnectionThread();
 			ERROR("%s: Connection Thread error\n", __func__);
