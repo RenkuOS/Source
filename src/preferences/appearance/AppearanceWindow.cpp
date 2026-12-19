@@ -92,6 +92,12 @@ AppearanceWindow::MessageReceived(BMessage *message)
 			_UpdateButtons();
 			break;
 
+		case B_FONTS_UPDATED:
+			// shrink back too when the scale or a font gets smaller
+			ResizeToPreferred();
+			_UpdateButtons();
+			break;
+
 		case kMsgSetDefaults:
 			fFontSettings->SetDefaults();
 			fColorsView->SetDefaults();

@@ -100,8 +100,8 @@ public:
 		get_scroll_bar_info(&fScrollBarInfo);
 #endif
 
-		fScrollBarInfo.min_knob_size = (int32)(fScrollBarInfo.min_knob_size *
-				(be_plain_font->Size() / 12.0f));
+		fScrollBarInfo.min_knob_size = (int32)(fScrollBarInfo.min_knob_size
+			* ui_scale());
 	}
 
 	~Private()
