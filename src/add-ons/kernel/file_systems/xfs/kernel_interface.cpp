@@ -174,7 +174,7 @@ xfs_put_vnode(fs_volume *_volume, fs_vnode *_node, bool reenter)
 static bool
 xfs_can_page(fs_volume *_volume, fs_vnode *_node, void *_cookie)
 {
-	return B_NOT_SUPPORTED;
+	return false;
 }
 
 

@@ -3,6 +3,7 @@
  * Distributed under the terms of the MIT License.
  */
 
+#include <arpa/inet.h>
 #include <ByteOrder.h>
 #include <NetBufferUtilities.h>
 #include <net_buffer.h>
