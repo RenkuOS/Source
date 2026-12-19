@@ -1,0 +1,60 @@
+SUMMARY="OpenCL C library of LLVM"
+DESCRIPTION="libclc implements the library requirements of the OpenCL C \
+programming language. This package has its SPIR-V targets for Mesa, \
+whose OpenCL C compiler (mesa_clc) compiles Mesa's internal kernels \
+against them."
+HOMEPAGE="https://libclc.llvm.org/"
+COPYRIGHT="2011-2025 The LLVM project contributors"
+LICENSE="Apache v2 with LLVM Exception"
+REVISION="1"
+# The sources of the llvm21 port
+SOURCE_URI="https://github.com/llvm/llvm-project/releases/download/llvmorg-$portVersion/llvm-project-$portVersion.src.tar.xz"
+CHECKSUM_SHA256="4633a23617fa31a3ea51242586ea7fb1da7140e426bd62fc164261fe036aa142"
+SOURCE_DIR="llvm-project-$portVersion.src"
+
+ARCHITECTURES="all !x86_gcc2"
+
+llvmMajor=21
+
+PROVIDES="
+	libclc21 = $portVersion
+	devel:libclc = $portVersion
+	"
+REQUIRES="
+	haiku
+	"
+
+BUILD_REQUIRES="
+	haiku_devel
+	devel:libLLVM >= $llvmMajor
+	"
+BUILD_PREREQUIRES="
+	cmd:clang >= $llvmMajor
+	cmd:cmake
+	cmd:gcc
+	cmd:ld
+	cmd:llvm_config >= $llvmMajor
+	cmd:llvm_spirv
+	cmd:make
+	cmd:python3
+	"
+
+BUILD()
+{
+	# Only the SPIR-V targets Mesa uses, with the llvm21 port's tools
+	cmake -B build -S libclc -DCMAKE_BUILD_TYPE=Release \
+		$cmakeDirArgs \
+		-DLLVM_DIR=$libDir/cmake/llvm \
+		-DLIBCLC_TARGETS_TO_BUILD="spirv-mesa3d-;spirv64-mesa3d-"
+	make -C build $jobArgs
+}
+
+INSTALL()
+{
+	make -C build install
+
+	# pkg-config looks for libclc.pc with the other development files
+	mkdir -p $developLibDir/pkgconfig
+	mv $dataDir/pkgconfig/libclc.pc $developLibDir/pkgconfig/
+	rmdir $dataDir/pkgconfig
+}

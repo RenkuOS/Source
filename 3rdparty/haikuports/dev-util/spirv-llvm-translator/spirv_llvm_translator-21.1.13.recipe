@@ -1,0 +1,88 @@
+SUMMARY="Bi-directional translator between SPIR-V and LLVM IR"
+DESCRIPTION="The LLVM/SPIR-V Bi-Directional Translator is a library and a \
+tool (llvm-spirv) for translation between LLVM IR and SPIR-V. Mesa's \
+OpenCL C compiler (mesa_clc) links the library; libclc uses the tool to \
+build its SPIR-V targets."
+HOMEPAGE="https://github.com/KhronosGroup/SPIRV-LLVM-Translator"
+COPYRIGHT="2014-2026 Khronos Group Inc.
+	2014-2026 Advanced Micro Devices, Inc."
+LICENSE="UIUC"
+REVISION="1"
+SOURCE_URI="https://github.com/KhronosGroup/SPIRV-LLVM-Translator/archive/refs/tags/v$portVersion.tar.gz"
+CHECKSUM_SHA256="f80d32d266df54eeb75e41b87ed4ea4bfdbe8f0eaea510de1d7cc3f088ebbd9d"
+SOURCE_FILENAME="SPIRV-LLVM-Translator-$portVersion.tar.gz"
+SOURCE_DIR="SPIRV-LLVM-Translator-$portVersion"
+
+ARCHITECTURES="all !x86_gcc2"
+SECONDARY_ARCHITECTURES="x86"
+
+# The translator follows the LLVM release it is built against
+llvmMajor=21
+libVersion="$llvmMajor"
+
+commandBinDir=$binDir
+commandSuffix=$secondaryArchSuffix
+if [ "$targetArchitecture" = x86_gcc2 ]; then
+	commandBinDir=$prefix/bin
+	commandSuffix=
+fi
+
+PROVIDES="
+	spirv_llvm_translator$secondaryArchSuffix = $portVersion
+	cmd:llvm_spirv$commandSuffix = $portVersion
+	lib:libLLVMSPIRVLib$secondaryArchSuffix = $libVersion
+	"
+REQUIRES="
+	haiku$secondaryArchSuffix
+	lib:libLLVM$secondaryArchSuffix >= $llvmMajor
+	"
+
+PROVIDES_devel="
+	spirv_llvm_translator${secondaryArchSuffix}_devel = $portVersion
+	devel:libLLVMSPIRVLib$secondaryArchSuffix = $libVersion
+	"
+REQUIRES_devel="
+	spirv_llvm_translator$secondaryArchSuffix == $portVersion base
+	"
+
+BUILD_REQUIRES="
+	haiku${secondaryArchSuffix}_devel
+	devel:libLLVM$secondaryArchSuffix >= $llvmMajor
+	devel:spirv_headers$secondaryArchSuffix
+	"
+BUILD_PREREQUIRES="
+	cmd:cmake
+	cmd:gcc$secondaryArchSuffix
+	cmd:ld$secondaryArchSuffix
+	cmd:llvm_config >= $llvmMajor
+	cmd:make
+	cmd:pkg_config$secondaryArchSuffix
+	"
+
+BUILD()
+{
+	# The SPIR-V headers of the spirv_headers package, where the build
+	# looks for them, instead of a git checkout it fetches itself
+	mkdir -p spirv-headers
+	ln -sfn $includeDir spirv-headers/include
+
+	cmake -B build -S . -DCMAKE_BUILD_TYPE=Release \
+		$cmakeDirArgs \
+		-DCMAKE_INSTALL_BINDIR=$commandBinDir \
+		-DBUILD_SHARED_LIBS=ON \
+		-DLLVM_DIR=$libDir/cmake/llvm \
+		-DLLVM_EXTERNAL_SPIRV_HEADERS_SOURCE_DIR=$sourceDir/spirv-headers \
+		-DLLVM_SPIRV_INCLUDE_TESTS=OFF
+	make -C build $jobArgs
+}
+
+INSTALL()
+{
+	make -C build install
+
+	prepareInstalledDevelLib libLLVMSPIRVLib
+	fixPkgconfig
+
+	packageEntries devel \
+		$developDir
+}
