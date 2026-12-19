@@ -21,7 +21,7 @@ TreeDirectory::TreeDirectory(Inode* inode)
 	fOffsetOfSingleDirBlock(-1),
 	fCurMapIndex(0),
 	fOffset(0),
-	fCurBlockNumber(0)
+	fCurBlockNumber((uint32)-1)
 {
 	for (int i = 0; i < MAX_TREE_DEPTH; i++) {
 		fPathForLeaves[i].type = 0;
@@ -473,7 +473,7 @@ TreeDirectory::Rewind()
 	// Keep the gathered extents, they are still valid
 	fCurMapIndex = 0;
 	fOffset = 0;
-	fCurBlockNumber = 0;
+	fCurBlockNumber = (uint32)-1;
 	return B_OK;
 }
 
