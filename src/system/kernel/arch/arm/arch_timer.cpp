@@ -25,6 +25,7 @@
 
 #include "soc_pxa.h"
 #include "soc_omap3.h"
+#include "arch_timer_a9_twd.h"
 
 //#define TRACE_ARCH_TIMER
 #ifdef TRACE_ARCH_TIMER
@@ -66,6 +67,10 @@ arch_init_timer(kernel_args *args)
 	} else if (strncmp(args->arch_args.timer.kind, TIMER_KIND_PXA,
 		sizeof(args->arch_args.timer.kind)) == 0) {
 		PXATimer::Init(args->arch_args.timer.regs.start);
+	} else if (strncmp(args->arch_args.timer.kind, TIMER_KIND_A9_TWD,
+		sizeof(args->arch_args.timer.kind)) == 0) {
+		A9TWDTimer::Init(args->arch_args.timer.regs.start,
+			args->arch_args.timer.interrupt, args->arch_args.timerFrequency);
 	} else {
 		panic("No hardware timer found!\n");
 	}
