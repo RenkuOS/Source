@@ -94,119 +94,119 @@ PostTransportPacket(hci_id hid, bt_packet_t type, void* data, size_t count)
 }
 
 
+/*!	Forgets what was gathered of a packet of that type: what follows starts
+	a new packet.
+*/
+static void
+ResetAssembly(bluetooth_device* device, bt_packet_t type)
+{
+	if (device->fBuffersRx[type] != NULL)
+		gBufferModule->free(device->fBuffersRx[type]);
+	device->fBuffersRx[type] = NULL;
+	device->fExpectedPacketSize[type] = 0;
+}
+
+
+/*!	Puts what the transport driver hands over together into HCI packets.
+	A transfer may hold several packets, and a packet may span transfers;
+	it always starts at the start of one. The data comes from the device:
+	what makes no sense is dropped, never trusted.
+*/
 status_t
-Assemble(bluetooth_device* bluetoothDevice, bt_packet_t type, void* data,
+Assemble(bluetooth_device* bluetoothDevice, bt_packet_t type, void* _data,
 	size_t count)
 {
-	net_buffer* nbuf = bluetoothDevice->fBuffersRx[type];
+	if (type != BT_EVENT && type != BT_ACL) {
+		// Nothing above takes SCO data yet.
+		return B_OK;
+	}
 
-	size_t currentPacketLen = 0;
-
-	while (count) {
+	const uint8* data = (const uint8*)_data;
+	while (count > 0) {
+		net_buffer* nbuf = bluetoothDevice->fBuffersRx[type];
 
 		if (nbuf == NULL) {
-			// new buffer incoming
-			switch (type) {
-				case BT_EVENT:
-					if (count >= HCI_EVENT_HDR_SIZE) {
-						struct hci_event_header* headerPacket
-							= (struct hci_event_header*)data;
-						bluetoothDevice->fExpectedPacketSize[type]
-							= HCI_EVENT_HDR_SIZE + headerPacket->elen;
-
-						if (count >= bluetoothDevice->fExpectedPacketSize[type]) {
-							// the whole packet is here so it can be already posted.
-							TRACE("%s: EVENT posted in HCI!!!\n", __func__);
-							btCoreData->PostEvent(bluetoothDevice, data,
-								bluetoothDevice->fExpectedPacketSize[type]);
-
-						} else {
-							nbuf = gBufferModule->create(
-								bluetoothDevice->fExpectedPacketSize[type]);
-							bluetoothDevice->fBuffersRx[type] = nbuf;
-
-							nbuf->protocol = type;
-						}
-
-					} else {
-						panic("EVENT frame corrupted\n");
-						return EILSEQ;
-					}
-					break;
-
-				case BT_ACL:
-					if (count >= HCI_ACL_HDR_SIZE) {
-						struct hci_acl_header* headerPkt = (struct hci_acl_header*)data;
-
-						bluetoothDevice->fExpectedPacketSize[type] = HCI_ACL_HDR_SIZE
-							+ B_LENDIAN_TO_HOST_INT16(headerPkt->alen);
-
-						// Create the buffer -> TODO: this allocation can fail
-						nbuf = gBufferModule->create(
-							bluetoothDevice->fExpectedPacketSize[type]);
-						bluetoothDevice->fBuffersRx[type] = nbuf;
-
-						nbuf->protocol = type;
-					} else {
-						panic("ACL frame corrupted\n");
-						return EILSEQ;
-					}
-					break;
-
-				case BT_SCO:
-
-					break;
-
-				default:
-					panic("unknown packet type in assembly");
-					break;
-			}
-
-			currentPacketLen = bluetoothDevice->fExpectedPacketSize[type];
-
-		} else {
-			// Continuation of a packet
-			currentPacketLen = bluetoothDevice->fExpectedPacketSize[type] - nbuf->size;
-		}
-		if (nbuf != NULL) {
-			currentPacketLen = min_c(currentPacketLen, count);
-
-			gBufferModule->append(nbuf, data, currentPacketLen);
-
-			if ((bluetoothDevice->fExpectedPacketSize[type] - nbuf->size) == 0) {
-
-				switch (nbuf->protocol) {
-					case BT_EVENT:
-						panic("need to send full buffer to btdatacore!\n");
-						btCoreData->PostEvent(bluetoothDevice, data,
-							bluetoothDevice->fExpectedPacketSize[type]);
-
-						break;
-					case BT_ACL:
-						// TODO: device descriptor has been fetched better not
-						// pass id again
-						TRACE("%s: ACL parsed in ACL!\n", __func__);
-						AclAssembly(nbuf, bluetoothDevice->index);
-						break;
-					default:
-
-						break;
+			// a new packet
+			size_t expected;
+			if (type == BT_EVENT) {
+				if (count < HCI_EVENT_HDR_SIZE) {
+					ERROR("%s: event of %" B_PRIuSIZE " bytes dropped\n",
+						__func__, count);
+					return EILSEQ;
 				}
+				const struct hci_event_header* header
+					= (const struct hci_event_header*)data;
+				expected = HCI_EVENT_HDR_SIZE + header->elen;
 
-				bluetoothDevice->fBuffersRx[type] = nbuf = NULL;
-				bluetoothDevice->fExpectedPacketSize[type] = 0;
+				if (count >= expected) {
+					// the whole packet is here so it can be already posted.
+					TRACE("%s: EVENT posted in HCI!!!\n", __func__);
+					btCoreData->PostEvent(bluetoothDevice, (void*)data,
+						expected);
+					count -= expected;
+					data += expected;
+					continue;
+				}
 			} else {
-				if (type == BT_ACL) {
-					TRACE("%s: ACL Packet not filled size %" B_PRIu32
-						" expected=%" B_PRIuSIZE "\n", __func__, nbuf->size,
-						bluetoothDevice->fExpectedPacketSize[type]);
+				if (count < HCI_ACL_HDR_SIZE) {
+					ERROR("%s: ACL packet of %" B_PRIuSIZE " bytes dropped\n",
+						__func__, count);
+					return EILSEQ;
 				}
+				const struct hci_acl_header* header
+					= (const struct hci_acl_header*)data;
+				expected = HCI_ACL_HDR_SIZE
+					+ B_LENDIAN_TO_HOST_INT16(header->alen);
 			}
 
+			nbuf = gBufferModule->create(expected);
+			if (nbuf == NULL) {
+				// The rest of the packet, in later transfers, will not make
+				// sense either; nothing better can be done without memory.
+				return B_NO_MEMORY;
+			}
+			nbuf->protocol = type;
+			bluetoothDevice->fBuffersRx[type] = nbuf;
+			bluetoothDevice->fExpectedPacketSize[type] = expected;
 		}
-		// in case in the pipe there is info about the next buffer
-		count -= currentPacketLen;
-		data = (void*)((uint8*)data + currentPacketLen);
+
+		// what the packet still needs, as much of it as is here
+		const size_t chunk = min_c(
+			bluetoothDevice->fExpectedPacketSize[type] - nbuf->size, count);
+		if (gBufferModule->append(nbuf, data, chunk) != B_OK) {
+			ResetAssembly(bluetoothDevice, type);
+			return B_NO_MEMORY;
+		}
+		count -= chunk;
+		data += chunk;
+
+		if (nbuf->size < bluetoothDevice->fExpectedPacketSize[type]) {
+			if (type == BT_ACL) {
+				TRACE("%s: ACL Packet not filled size %" B_PRIu32
+					" expected=%" B_PRIuSIZE "\n", __func__, nbuf->size,
+					bluetoothDevice->fExpectedPacketSize[type]);
+			}
+			continue;
+		}
+
+		// The packet is complete.
+		bluetoothDevice->fBuffersRx[type] = NULL;
+		bluetoothDevice->fExpectedPacketSize[type] = 0;
+
+		if (type == BT_EVENT) {
+			// an event that came in pieces: posted like a whole one
+			uint8 event[HCI_EVENT_HDR_SIZE + 255];
+			const size_t size = nbuf->size;
+			status_t status = gBufferModule->read(nbuf, 0, event, size);
+			gBufferModule->free(nbuf);
+			if (status == B_OK)
+				btCoreData->PostEvent(bluetoothDevice, event, size);
+		} else {
+			// TODO: device descriptor has been fetched better not
+			// pass id again
+			TRACE("%s: ACL parsed in ACL!\n", __func__);
+			AclAssembly(nbuf, bluetoothDevice->index);
+		}
 	}
 
 	return B_OK;
