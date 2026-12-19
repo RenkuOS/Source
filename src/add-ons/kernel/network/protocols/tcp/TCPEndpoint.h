@@ -73,6 +73,7 @@ private:
 			void		_StartPersistTimer();
 			void		_EnterTimeWait();
 			void		_UpdateTimeWait();
+			bool		_CompressTimeWait();
 			void		_Close();
 			void		_CancelConnectionTimers();
 
@@ -95,6 +96,10 @@ private:
 			void		_HandleReset(status_t error);
 			int32		_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 							net_buffer* buffer);
+			status_t	_SpawnFromSyncache(TCPEndpoint* parent,
+							const SyncacheEntry& entry,
+							tcp_segment_header& segment, net_buffer* buffer,
+							int32& action);
 			int32		_ListenReceive(tcp_segment_header& segment,
 							net_buffer* buffer);
 			int32		_SynchronizeSentReceive(tcp_segment_header& segment,
@@ -102,6 +107,8 @@ private:
 			int32		_SegmentReceived(tcp_segment_header& segment,
 							net_buffer* buffer);
 			bool		_RetireForSynchronize(tcp_segment_header& segment);
+			void		_ProcessECN(tcp_segment_header& segment,
+							net_buffer* buffer, bool validAcknowledge);
 			int32		_Receive(tcp_segment_header& segment,
 							net_buffer* buffer);
 			void		_UpdateTimestamps(tcp_segment_header& segment,
@@ -121,6 +128,8 @@ private:
 			int			_CheckPolicy();
 			void		_UpdateRoundTripTime(int32 roundTripTime, int32 expectedSamples);
 			void		_ResetSlowStart();
+			uint32		_InitialCongestionWindow() const;
+			void		_ReduceCongestionWindowAfterIdle();
 			void		_DuplicateAcknowledge(tcp_segment_header& segment);
 
 	static	void		_TimeWaitTimer(net_timer* timer, void* _endpoint);
@@ -146,6 +155,8 @@ private:
 	ConditionVariable
 					fSendCondition;
 	sem_id			fAcceptSemaphore;
+	uint32			fListenBacklog;
+	uint32			fSyncacheCount;
 	uint8			fOptions;
 
 	uint8			fSendWindowShift;
@@ -184,7 +195,9 @@ private:
 	int32			fSmoothedRoundTripTime;
 	int32			fRoundTripVariation;
 	uint32			fSendTime;
+	uint32			fLastDataSendTime;
 	tcp_sequence	fRoundTripStartSequence;
+	tcp_sequence	fTimeoutRetransmitEnd;
 	bigtime_t		fRetransmitTimeout;
 	uint32			fRetransmitInitialCount;
 	team_id			fPolicyTeam;
@@ -199,9 +212,13 @@ private:
 
 	uint32			fCongestionWindow;
 	uint32			fSlowStartThreshold;
+	tcp_sequence	fEcnReactionSequence;
+		// end of the window a congestion reaction happened for; a further
+		// congestion indication is honored only once this is acknowledged
 
 	tcp_state		fState;
 	uint32			fFlags;
+	bool			fTimeWaitCompressed;
 
 	// timer
 	net_timer		fRetransmitTimer;

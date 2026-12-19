@@ -828,6 +828,19 @@ socket_count_connected(net_socket* _parent)
 }
 
 
+/*!	Counts all unaccepted children, whether their handshake is still pending
+	or they are already waiting in the connected queue.
+*/
+ssize_t
+socket_count_children(net_socket* _parent)
+{
+	net_socket_private* parent = (net_socket_private*)_parent;
+
+	MutexLocker _(parent->lock);
+	return parent->child_count;
+}
+
+
 status_t
 socket_set_max_backlog(net_socket* _socket, uint32 backlog)
 {
@@ -1902,5 +1915,6 @@ net_socket_module_info gNetSocketModule = {
 	socket_shutdown,
 	socket_socketpair,
 
-	socket_get_owner
+	socket_get_owner,
+	socket_count_children
 };
