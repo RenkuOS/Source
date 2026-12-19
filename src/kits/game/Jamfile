@@ -11,6 +11,7 @@ if $(TARGET_PLATFORM) = haiku {
 	local architectureObject ;
 	for architectureObject in [ MultiArchSubDirSetup ] {
 		on $(architectureObject) {
+			BindFunctionsLocally [ MultiArchDefaultGristFiles libgame.so ] ;
 			SharedLibrary [ MultiArchDefaultGristFiles libgame.so ] :
 				# Public Game Kit
 				DirectWindow.cpp

@@ -17,6 +17,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 		SEARCH_SOURCE += [ FDirName $(SUBDIR) experimental ] ;
 		SEARCH_SOURCE += [ FDirName $(SUBDIR) legacy ] ;
 
+		BindFunctionsLocally [ MultiArchDefaultGristFiles libmedia.so ] ;
 		SharedLibrary [ MultiArchDefaultGristFiles libmedia.so ] :
 			# Public Media Kit
 			Buffer.cpp
