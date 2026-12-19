@@ -29,7 +29,10 @@
 #include <TextView.h>
 #include <Window.h>
 
+#include <algorithm>
+
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -180,6 +183,8 @@ class WorkspacesWindow : public BWindow {
 		float GetScreenBorderOffset() { return 2.0 * fBorderWidth; }
 
 	private:
+		void _UpdateDecoratorSize();
+
 		WorkspacesSettings *fSettings;
 		WorkspacesView *fWorkspacesView;
 		float	fTabHeight;
@@ -223,6 +228,26 @@ WorkspacesSettings::WorkspacesSettings()
 		if (settings.Unflatten(&file) == B_OK) {
 			fLoaded = settings.FindRect("window", &fWindowFrame) == B_OK
 				&& settings.FindRect("screen", &fScreenFrame) == B_OK;
+			if (fLoaded && settings.GetBool("window size at 100%")) {
+				// the size is saved at 100%, older settings have it in pixels
+				const float scaling = ui_scale();
+				fWindowFrame.right = roundf(fWindowFrame.left
+					+ (fWindowFrame.Width() + 1) * scaling - 1);
+				fWindowFrame.bottom = roundf(fWindowFrame.top
+					+ (fWindowFrame.Height() + 1) * scaling - 1);
+
+				// a window that has become larger stays on the screen
+				if (fWindowFrame.right > fScreenFrame.right) {
+					fWindowFrame.OffsetBy(std::max(fScreenFrame.left
+						- fWindowFrame.left,
+						fScreenFrame.right - fWindowFrame.right), 0);
+				}
+				if (fWindowFrame.bottom > fScreenFrame.bottom) {
+					fWindowFrame.OffsetBy(0, std::max(fScreenFrame.top
+						- fWindowFrame.top,
+						fScreenFrame.bottom - fWindowFrame.bottom));
+				}
+			}
 			settings.FindBool("auto-raise", &fAutoRaising);
 			settings.FindBool("always on top", &fAlwaysOnTop);
 			if (settings.FindBool("has title", &fHasTitle) != B_OK)
@@ -270,8 +295,15 @@ WorkspacesSettings::~WorkspacesSettings()
 
 	// switch on wheel saved by view later on
 
+	// the size at 100%, the position on screen
+	BRect frame = fWindowFrame;
+	const float scaling = ui_scale();
+	frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+	frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+
 	BMessage settings('wksp');
-	if (settings.AddRect("window", fWindowFrame) == B_OK
+	if (settings.AddRect("window", frame) == B_OK
+		&& settings.AddBool("window size at 100%", true) == B_OK
 		&& settings.AddRect("screen", fScreenFrame) == B_OK
 		&& settings.AddBool("auto-raise", fAutoRaising) == B_OK
 		&& settings.AddBool("always on top", fAlwaysOnTop) == B_OK
@@ -719,16 +751,11 @@ WorkspacesWindow::WorkspacesWindow(WorkspacesSettings *settings)
 	fWorkspacesView(NULL)
 {
 	// Turn window decor on to grab decor widths.
-	BMessage windowSettings;
-	float borderWidth = 0;
-
+	fTabHeight = 0;
+	fBorderWidth = 0;
 	SetLook(B_TITLED_WINDOW_LOOK);
-	if (GetDecoratorSettings(&windowSettings) == B_OK) {
-		BRect tabFrame = windowSettings.FindRect("tab frame");
-		borderWidth = windowSettings.FindFloat("border width");
-		fTabHeight = tabFrame.Height();
-		fBorderWidth = borderWidth;
-	}
+	_UpdateDecoratorSize();
+	float borderWidth = fBorderWidth;
 
 	if (!fSettings->SettingsLoaded()) {
 		// No settings, compute a reasonable default frame.
@@ -893,6 +920,13 @@ WorkspacesWindow::MessageReceived(BMessage *message)
 			PostMessage(message, ChildAt(0));
 			break;
 
+		case B_FONTS_UPDATED:
+		case B_CONTROL_LOOK_UPDATED:
+			// the decorator or its size may have changed
+			_UpdateDecoratorSize();
+			BWindow::MessageReceived(message);
+			break;
+
 		case kMsgToggleBorder:
 		{
 			bool enable = false;
@@ -907,6 +941,7 @@ WorkspacesWindow::MessageReceived(BMessage *message)
 			else
 				SetLook(B_NO_BORDER_WINDOW_LOOK);
 
+			_UpdateDecoratorSize();
 			fSettings->SetHasBorder(enable);
 			break;
 		}
@@ -922,6 +957,8 @@ WorkspacesWindow::MessageReceived(BMessage *message)
 				SetLook(B_TITLED_WINDOW_LOOK);
 			else
 				SetLook(B_MODAL_WINDOW_LOOK);
+
+			_UpdateDecoratorSize();
 
 			// No matter what the setting for title, we must force the border on
 			fSettings->SetHasBorder(true);
@@ -974,6 +1011,8 @@ WorkspacesWindow::MessageReceived(BMessage *message)
 bool
 WorkspacesWindow::QuitRequested()
 {
+	// the frame is otherwise saved only when the window is moved
+	fSettings->SetWindowFrame(Frame());
 	be_app->PostMessage(B_QUIT_REQUESTED);
 	return true;
 }
@@ -988,6 +1027,31 @@ WorkspacesWindow::SetAutoRaise(bool enable)
 		ChildAt(0)->SetEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
 	else
 		ChildAt(0)->SetEventMask(0);
+}
+
+
+/*!	Takes the tab height and border width from the decorator, as far as the
+	window's look shows them; the others keep the values they had.
+*/
+void
+WorkspacesWindow::_UpdateDecoratorSize()
+{
+	if (Look() == B_NO_BORDER_WINDOW_LOOK)
+		return;
+
+	BMessage windowSettings;
+	if (GetDecoratorSettings(&windowSettings) != B_OK)
+		return;
+
+	float borderWidth;
+	if (windowSettings.FindFloat("border width", &borderWidth) == B_OK)
+		fBorderWidth = borderWidth;
+
+	BRect tabFrame;
+	if (Look() == B_TITLED_WINDOW_LOOK
+		&& windowSettings.FindRect("tab frame", &tabFrame) == B_OK) {
+		fTabHeight = tabFrame.Height();
+	}
 }
 
 

@@ -163,8 +163,6 @@ CharacterWindow::CharacterWindow()
 	fCharacterView->SetTarget(this, kMsgCharacterChanged);
 
 	fGlyphView = new BStringView("glyph", "");
-	fGlyphView->SetExplicitMaxSize(BSize(B_SIZE_UNSET,
-		fGlyphView->PreferredSize().Height()));
 
 	// TODO: have a context object shared by CharacterView/UnicodeBlockView
 	bool show;
@@ -216,19 +214,8 @@ CharacterWindow::CharacterWindow()
 	fFontSizeSlider->SetValue(fontSize);
 
 	fCodeView = new BStringView("code", "-");
-	fCodeView->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED,
-		fCodeView->PreferredSize().Height()));
 
-	// Set minimum width for character pane to prevent UI
-	// from jumping when longer code strings are displayed.
-	// use 'w' character for sizing as it's likely the widest
-	// character for a Latin font.  40 characters is a little
-	// wider than needed so hopefully this covers other
-	// non-Latin fonts that may be wider.
-	BFont viewFont;
-	fCodeView->GetFont(&viewFont);
-	fCharacterView->SetExplicitMinSize(BSize(viewFont.StringWidth("w") * 40,
-		B_SIZE_UNSET));
+	_SetSizes();
 
 	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
 		.Add(menuBar)
@@ -439,10 +426,40 @@ CharacterWindow::MessageReceived(BMessage* message)
 			fFilterControl->MakeFocus();
 			break;
 
+		case B_FONTS_UPDATED:
+			// the views have their new fonts: size them as a new window would
+			_SetSizes();
+			BWindow::MessageReceived(message);
+			break;
+
 		default:
 			BWindow::MessageReceived(message);
 			break;
 	}
+}
+
+
+/*!	Sets the sizes that follow the font, as in a window made with the fonts
+	there are now.
+*/
+void
+CharacterWindow::_SetSizes()
+{
+	fGlyphView->SetExplicitMaxSize(BSize(B_SIZE_UNSET,
+		fGlyphView->PreferredSize().Height()));
+	fCodeView->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED,
+		fCodeView->PreferredSize().Height()));
+
+	// Set minimum width for character pane to prevent UI
+	// from jumping when longer code strings are displayed.
+	// use 'w' character for sizing as it's likely the widest
+	// character for a Latin font.  40 characters is a little
+	// wider than needed so hopefully this covers other
+	// non-Latin fonts that may be wider.
+	BFont viewFont;
+	fCodeView->GetFont(&viewFont);
+	fCharacterView->SetExplicitMinSize(BSize(viewFont.StringWidth("w") * 40,
+		B_SIZE_UNSET));
 }
 
 

@@ -11,6 +11,8 @@
 
 #include "TextInput.h"
 
+#include <algorithm>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -145,7 +147,8 @@ _BTextInput_::MakeFocus(bool state)
     if (Window() != NULL) {
         if (BTextControl* parent = dynamic_cast<BTextControl*>(Parent())) {
             BRect frame = Frame();
-            frame.InsetBy(-1.0, -1.0);
+            float margin = text_control_frame_margin();
+            frame.InsetBy(-margin, -margin);
             parent->Invalidate(frame);
         }
     }
@@ -159,6 +162,14 @@ _BTextInput_::MinSize()
 	// we always add at least one pixel vertical inset top/bottom for
 	// the text rect.
 	min.width = min.height * 3;
+
+	if (ui_scale() != 1.0f) {
+		// the size at 100%, scaled
+		float height = ceilf(text_view_line_height_at_100(this) + 2.0);
+		min.height = std::max(min.height, scale_layout_size(height));
+		min.width = scale_layout_size(height * 3);
+	}
+
 	return BLayoutUtils::ComposeSize(ExplicitMinSize(), min);
 }
 
@@ -300,6 +311,34 @@ _BTextInput_::TextControl()
 		debugger("_BTextInput_ should have a BTextControl as parent");
 
 	return textControl;
+}
+
+
+/*!	Returns the height BTextView::LineHeight() gives for an empty \a view at
+	100%: for the font of its first character at its size divided by the user
+	interface scale. Sizes worked out from it, and then scaled with
+	scale_layout_size(), are the sizes at 100% scaled.
+*/
+float
+text_view_line_height_at_100(const BTextView* view)
+{
+	BFont font;
+	view->GetFontAndColor(0, &font, NULL);
+	font.SetSize(font.Size() / ui_scale());
+
+	font_height fontHeight;
+	font.GetHeight(&fontHeight);
+	return ceilf(fontHeight.ascent + fontHeight.descent) + 1;
+}
+
+
+/*!	Scales \a size, a width or height at 100% as a layout uses it, that is
+	one pixel less than the pixels it covers, so that the pixels are scaled.
+*/
+float
+scale_layout_size(float size)
+{
+	return roundf((size + 1) * ui_scale()) - 1;
 }
 
 

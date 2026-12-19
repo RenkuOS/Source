@@ -118,6 +118,7 @@ void DeskbarView::AttachedToWindow()
 {
 	BView::AttachedToWindow();
 	AdoptParentColors();
+	SetFlags(Flags() | B_FRAME_EVENTS);
 
 	if (ViewUIColor() == B_NO_COLOR)
 		SetLowColor(ViewColor());
@@ -300,6 +301,17 @@ DeskbarView::MessageReceived(BMessage* message)
 		default:
 			BView::MessageReceived(message);
 	}
+}
+
+
+void
+DeskbarView::FrameResized(float width, float height)
+{
+	// Deskbar resizes its items when the user interface scale changes
+	for (int i = 0; i < kStatusCount; i++)
+		delete fBitmaps[i];
+	_InitBitmaps();
+	Invalidate();
 }
 
 

@@ -90,6 +90,34 @@ StatusView::AttachedToWindow()
 
 
 void
+StatusView::MessageReceived(BMessage* message)
+{
+	if (message->what == B_FONTS_UPDATED) {
+		// the font is sized to fit the scroll bar next to it
+		SetFont(be_plain_font);
+		BPrivate::AdoptScrollBarFontSize(this);
+
+		// The scroll view has kept the room beside the scroll bar, scaled
+		// with the ratio: take that as the old width, so that only the
+		// real difference is moved.
+		float ratio;
+		if (message->FindFloat("be:ui scale ratio", &ratio) == B_OK) {
+			fPreferredSize.width = roundf(fPreferredSize.width * ratio);
+			ResizeTo(fPreferredSize.width, Bounds().Height());
+		}
+		BScrollBar* scrollBar = fScrollView->ScrollBar(B_HORIZONTAL);
+		fCellWidth[kPositionCell] = 0;
+			// only grows otherwise
+		ResizeToPreferred();
+		MoveTo(0, scrollBar->Frame().top);
+		Invalidate();
+	}
+
+	BView::MessageReceived(message);
+}
+
+
+void
 StatusView::GetPreferredSize(float* _width, float* _height)
 {
 	_ValidatePreferredSize();

@@ -7,6 +7,8 @@
 
 #include "SplitLayout.h"
 
+#include <algorithm>
+#include <math.h>
 #include <new>
 #include <stdio.h>
 
@@ -161,7 +163,7 @@ BSplitLayout::BSplitLayout(orientation orientation, float spacing)
 	fRightInset(0),
 	fTopInset(0),
 	fBottomInset(0),
-	fSplitterSize(6),
+	fSplitterSize(DefaultSplitterSize(ui_scale())),
 	fSpacing(BControlLook::ComposeSpacing(spacing)),
 
 	fSplitterItems(),
@@ -203,7 +205,7 @@ BSplitLayout::BSplitLayout(BMessage* from)
 	fRightInset(0),
 	fTopInset(0),
 	fBottomInset(0),
-	fSplitterSize(6),
+	fSplitterSize(DefaultSplitterSize(ui_scale())),
 	fSpacing(be_control_look->DefaultItemSpacing()),
 
 	fSplitterItems(),
@@ -326,6 +328,16 @@ BSplitLayout::SetOrientation(orientation orientation)
 
 		InvalidateLayout();
 	}
+}
+
+
+/*!	The splitters' size at the user interface \a scale: 6 pixels at 100%,
+	scaled to whole pixels, as everything around them is.
+*/
+/*static*/ float
+BSplitLayout::DefaultSplitterSize(float scale)
+{
+	return std::max(1.0f, roundf(6 * std::max(1.0f, scale)));
 }
 
 
