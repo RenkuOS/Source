@@ -108,7 +108,9 @@ private:
 			BRect				_PaletteSelectorFrame(uint8 colorIndex) const;
 			BRect				_RampFrame(uint8 rampIndex) const;
 			void				_SetCellSize(float size);
+			float				_RequestedCellSize() const;
 			float				_TextRectOffset();
+			void				_UpdateSizes();
 
 	private:
 			BRect				fPaletteFrame;
@@ -130,6 +132,8 @@ private:
 			int16				fFocusedRamp;
 			int16				fClickedRamp;
 			uint32				_reserved[3];
+				// [0]: the cell size asked for, see _RequestedCellSize()
+				// [1]: not 0 while the sizes don't follow the font yet
 };
 
 inline void
