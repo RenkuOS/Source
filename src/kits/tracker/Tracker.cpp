@@ -1668,6 +1668,7 @@ TTracker::ShowSettingsWindow()
 {
 	if (fSettingsWindow == NULL) {
 		fSettingsWindow = new TrackerSettingsWindow();
+		fSettingsWindow->ShowPage(TrackerSettingsWindow::kWindowsSettings);
 		fSettingsWindow->Show();
 	} else {
 		if (fSettingsWindow->Lock()) {
