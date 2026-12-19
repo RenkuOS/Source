@@ -53,6 +53,9 @@
 	// assumed time to write a page (in microseconds) until a device's write
 	// speed has been measured (about 4 MB/s): before that, the quota would not
 	// limit its modified pages at all
+#define PAGE_WRITER_IDLE_PASS_BREAK				250000
+	// how long the page writer rests after it went through its whole queue
+	// and found nothing it can write
 
 ConditionVariable ModifiedPageQueue::sUnderQuotaCondition;
 int64 ModifiedPageQueue::sGlobalModifiedCount = 0;
@@ -577,6 +580,7 @@ ModifiedPageQueue::_PageWriter()
 
 		page_num_t modifiedPages = queue.Count();
 		if (modifiedPages == 0) {
+			_SetUnwritablePages(0);
 			if (!IsOverQuota()) {
 				// If write_modified_page_range() wrote out pages, or if
 				// modified pages were discarded, there could be waiters.
@@ -619,6 +623,10 @@ ModifiedPageQueue::_PageWriter()
 #endif
 
 		page_num_t maxPagesToSee = modifiedPages;
+
+		// pages we cannot write as long as their vnode is on its way out
+		page_num_t unwritablePages = 0;
+		VMCache* unwritableCache = NULL;
 
 		while (numPages < kNumPages && maxPagesToSee > 0) {
 			vm_page *page = next_modified_page(queue, maxPagesToSee);
@@ -676,11 +684,15 @@ ModifiedPageQueue::_PageWriter()
 			}
 
 			// We need our own reference to the store, as it might currently be
-			// destroyed.
-			if (cache->AcquireUnreferencedStoreRef() != B_OK) {
+			// destroyed. Then the page stays where it is: whoever frees the
+			// vnode writes the page or drops it. That can take as long as a
+			// file system lock is waited for, so such pages are counted (and
+			// their vnode is asked for once only in a row of them).
+			if (cache == unwritableCache
+				|| cache->AcquireUnreferencedStoreRef() != B_OK) {
 				DEBUG_PAGE_ACCESS_END(page);
-				cacheLocker.Unlock();
-				thread_yield();
+				unwritableCache = cache;
+				unwritablePages++;
 				continue;
 			}
 
@@ -719,8 +731,25 @@ ModifiedPageQueue::_PageWriter()
 #ifdef TRACE_VM_PAGE_WRITER
 		pageCollectionTime += system_time();
 #endif
-		if (numPages == 0)
+		// What cannot be written does not count against the quota. (A run
+		// that got full did not see the whole queue: then this is the least
+		// there is.)
+		_SetUnwritablePages(unwritablePages);
+
+		if (numPages == 0) {
+			// Through the whole queue, and no page in it can be written now:
+			// they are busy (being written by someone else) or belong to
+			// vnodes that are being freed. With kNumPages or more of them we
+			// would be back here at once, and go round at full speed for as
+			// long as that takes. That is forever if what keeps the pages
+			// waits for someone who waits for the quota, and the page writers
+			// keep the CPUs from the threads that could end it. Tell those
+			// who wait for the quota, and rest.
+			if (!IsOverQuota())
+				sUnderQuotaCondition.NotifyAll();
+			snooze(PAGE_WRITER_IDLE_PASS_BREAK);
 			continue;
+		}
 
 		// write pages to disk and do all the cleanup
 		bigtime_t runStart = system_time();
@@ -979,7 +1008,7 @@ ModifiedPageQueue::~ModifiedPageQueue()
 	atomic_add64(&sGlobalModifiedCount, -fLastReportedModifiedCount);
 	atomic_add64(&sGlobalEstimatedWriteDuration,
 		-fLastReportedEstimatedWriteDuration);
-	if (fLastReportedModifiedCount != 0)
+	if (fLastReportedEstimatedWriteDuration != 0)
 		atomic_add(&sActiveQueueCount, -1);
 	fLastReportedModifiedCount = 0;
 	fLastReportedEstimatedWriteDuration = 0;
@@ -1008,16 +1037,50 @@ ModifiedPageQueue::StartWriter(const char* name)
 }
 
 
+void
+ModifiedPageQueue::_SetUnwritablePages(page_num_t count)
+{
+	InterruptsSpinLocker _(fLock);
+	fUnwritablePages = count;
+}
+
+
+/*!	Whether writing out the queue's pages, and \a additionalPages more, is
+	estimated to take longer than the quota allows.
+
+	Only pages the page writer can write count: those it found it cannot
+	(their vnode is being freed) leave the queue when someone else is done
+	with them, and that someone may be waiting, directly or not, for a thread
+	that waits for the quota with a file system lock held.
+
+	For the same reason a queue with nothing it can write is never over the
+	quota, whatever \a additionalPages come to: it holds no share of what
+	can be written, and waiting would not make its writer write anything.
+*/
 bool
 ModifiedPageQueue::IsOverQuota(page_num_t additionalPages)
 {
 	InterruptsSpinLocker _(fLock);
 
-	bigtime_t estimatedWriteDuration = (fCount * fLastAveragePageWriteDuration);
+	// (fUnwritablePages is from the page writer's last pass: since then
+	// pages it could not write may have left the queue and new ones come in.
+	// Until its next pass, up to fCount pages count as unwritable, which can
+	// include new ones it could write in place of ones that left.)
+	if (fUnwritablePages > fCount)
+		fUnwritablePages = fCount;
+	const page_num_t writablePages = fCount - fUnwritablePages;
+
+	// (fLastAveragePageWriteDuration is at least 1: the estimate is 0 only
+	// when there is nothing to write)
+	bigtime_t estimatedWriteDuration
+		= writablePages * fLastAveragePageWriteDuration;
 	if ((int64)fCount != fLastReportedModifiedCount
 			|| estimatedWriteDuration != fLastReportedEstimatedWriteDuration) {
-		if ((fCount == 0) != (fLastReportedModifiedCount == 0))
-			atomic_add(&sActiveQueueCount, fCount != 0 ? 1 : -1);
+		if ((estimatedWriteDuration == 0)
+				!= (fLastReportedEstimatedWriteDuration == 0)) {
+			atomic_add(&sActiveQueueCount,
+				estimatedWriteDuration != 0 ? 1 : -1);
+		}
 		atomic_add64(&sGlobalModifiedCount, fCount - fLastReportedModifiedCount);
 		fLastReportedModifiedCount = fCount;
 
@@ -1025,6 +1088,9 @@ ModifiedPageQueue::IsOverQuota(page_num_t additionalPages)
 			estimatedWriteDuration - fLastReportedEstimatedWriteDuration);
 		fLastReportedEstimatedWriteDuration = estimatedWriteDuration;
 	}
+
+	if (writablePages == 0)
+		return false;
 
 	bigtime_t additionalPagesDuration = fLastAveragePageWriteDuration * additionalPages;
 	if ((estimatedWriteDuration + additionalPagesDuration)
