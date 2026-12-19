@@ -17,7 +17,7 @@ disagree, the documents win.
 | `skills/strict-code-reviewer/` | Pre-PR review of C/C++ changes: memory and lifetimes, ABI, locking and interrupts, security, architecture, and the `REVIEW.md` gates. `references/renkuos-pr-checklist.md` holds the defect catalog; `scripts/pr-preflight.sh` checks size, commits, and style locally. |
 | `skills/security-reviewer/` | Defensive security audit by subsystem. `references/linux-cve-patterns-for-renku.md` maps recent Linux kernel CVE classes to RenkuOS and Haiku primitives. |
 | `skills/cpp-tdd/` | Test-first workflow for C/C++ changes with the tree's test harnesses. |
-| `rules/` | Two short always-on rules: test-first with hypothesis-driven debugging, and DRY/KISS/SOLID. |
+| `rules/` | Two short always-on rules: a preference for test-first work with hypothesis-driven debugging, and DRY/KISS/SOLID. |
 
 ## Using them
 
@@ -53,9 +53,13 @@ commits, for example by listing the directories in `.git/info/exclude`.
 
     Agents/skills/strict-code-reviewer/scripts/pr-preflight.sh --base origin/main --head HEAD
 
-It is stricter than the `policy checks` job in a few places (it fails on a
-commit subject over 72 characters, for one), so a pass here does not replace
-CI and a failure here is not always a CI failure.
+It repeats the size, sign-off, trailer, and license checks of the `policy
+checks` job (`.github/workflows/lint.yml`) and is meant to agree with it on
+those. It is stricter in two places: it fails on a commit subject over 72
+characters, where CI only warns, and it wants a license line on new scripts,
+Markdown files, and Jamfiles, where CI looks at C, C++, and assembly only. The
+rest of what it prints (`REVIEW.md` §4 paths, style, risky calls) are warnings
+that CI does not give. A pass here does not replace CI.
 
 ## What to expect from them
 

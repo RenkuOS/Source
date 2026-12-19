@@ -1,26 +1,28 @@
 ---
 trigger: always_on
-description: Enforces Test-Driven Development (Red-Green-Refactor) for all new code and Hypothesis-Driven Debugging when diagnosing or fixing bugs, divergences, or regressions.
+description: Prefers Test-Driven Development (Red-Green-Refactor) for new code and Hypothesis-Driven Debugging when diagnosing or fixing bugs, divergences, or regressions.
 ---
 <!-- SPDX-License-Identifier: MIT -->
 
 # TDD & Hypothesis-Driven Debugging Rule
 
-All new code and bug fixes in this repository must follow strict Test-Driven Development (Red-Green-Refactor) and scientific hypothesis-driven debugging.
+For new code and bug fixes, prefer Test-Driven Development (Red-Green-Refactor) and hypothesis-driven debugging wherever the path can be isolated in a test.
 
-## 1. Strict Red-Green-Refactor (New Features & Behavior Changes)
+This is a working method, not project policy. `REVIEW.md` and `CONTRIBUTING.md` require a "How this was tested" section in the pull request; they do not require an in-tree test for every change. Where no test is practical, say so and say how the change was tested instead.
+
+## 1. Red-Green-Refactor (New Features & Behavior Changes)
 
 1. **RED — Write a Failing Test First:**
    - Before writing production code, write a focused automated test describing the desired behavior (using the appropriate test harness: `CppUnit`/`UnitTester` under `src/tests/`, a standalone C/C++ regression test under `src/tests/system/kernel/`, an in-kernel test under `src/tests/system/kernel/unit/`, or a QEMU boot/integration test when testing kernel/hardware paths).
    - Build and run the test to verify it fails for the expected reason.
-   - **Rule:** Never write production code until a failing test has been demonstrated (unless a path genuinely cannot be isolated in a test, in which case state why explicitly before proceeding).
+   - Prefer to see the test fail before writing production code. If the path cannot be isolated in a test, state why before proceeding.
 
 2. **GREEN — Implement the Minimal Production Code:**
    - Write the smallest, cleanest production change required to make the failing test pass.
    - Re-run the new test and the relevant existing test suite to confirm all pass cleanly.
 
 3. **REFACTOR — Clean, Simplify & Verify:**
-   - Refactor production and test code for clarity, maintainability, and strict adherence to **DRY, KISS, and SOLID** principles.
+   - Refactor production and test code for clarity, maintainability, and **DRY, KISS, and SOLID** principles.
    - Verify resource lifetimes, locking/concurrency, error handling, and zero regressions across affected targets and tests.
 
 ## 2. Hypothesis-Driven Debugging (Bugs, Divergences & Regressions)

@@ -11,7 +11,7 @@ Battle-tested checklist distilled from real `RenkuOS/Source` code reviews (`REVI
   - Check `git diff --shortstat origin/main...HEAD`. Total insertions + deletions (including stacked commits while a base PR is still open!) must be `< 1,000` lines, or `policy checks` fails unless a maintainer applies `oversize-approved`.
   - When a feature exceeds ~800 lines, split along natural seams: **Part 1** = pure decode/state/policy helpers + host ASan/UBSan unit tests; **Part 2** = kernel/driver/kit wiring + packaging.
 - **High-risk path isolation (`§4`):**
-  - Paths under `src/system/kernel/**`, `src/system/boot/**`, `src/system/runtime_loader/**`, and **filesystem write paths** require **2 write-access approvals** (filesystem read-only paths need 1) and an explicit **Revert Plan** section in the PR description.
+  - Changes under the paths listed in `REVIEW.md §4` (kernel, boot loader, `runtime_loader`, `libroot`, kernel busses, file system write paths, the package kit and packagefs, key handling, `headers/os/**`, and the build system; `REVIEW.md` is the list, not this summary) require **2 write-access approvals** (filesystem read-only paths need 1) and an explicit **Revert Plan** section in the PR description. A change to `headers/os/**` also needs an ABI-impact note.
   - Never bundle a `§4` kernel/boot change into a driver or userland PR — split it into its own small, independently revertible PR.
 - **Auto-fail PR hygiene (`CodeReviewer` / `AGENTS.md`):**
   - `Author:` must be the real human contributor (never an AI tool name).
@@ -96,7 +96,7 @@ Battle-tested checklist distilled from real `RenkuOS/Source` code reviews (`REVI
    Agents/skills/strict-code-reviewer/scripts/pr-preflight.sh \
      --base origin/main --head HEAD [--allow-oversize] [--check-headers]
    ```
-   Mirrors `RenkuOS/Source` `policy checks` (`< 1,000`-line `§2` cap, `§4` core-path isolation, `<= 72`-char commit subjects, `Signed-off-by:`, human `Author:`, paired `Ported-from:`/`Ported-from-license:`, SPDX headers on every new file including Jamfiles/`README.md`, Haiku `<= 100`-col & leading `&&`/`||` style, and static security traps).
+   Mirrors `RenkuOS/Source` `policy checks` (`< 1,000`-line `§2` cap, `§4` core-path isolation, `<= 72`-char commit subjects, `Signed-off-by:` with a name and an email address, a warning when the `Author:` looks like a tool, paired `Ported-from:`/`Ported-from-license:`, an SPDX line or Haiku MIT notice on every new file including Jamfiles/`README.md`, Haiku `<= 100`-col & leading `&&`/`||` style, and static security traps).
 2. **Host ASan/UBSan + TSan, fault-injection, and fuzzing tests** for driver, ring, and parser changes: mock the kernel primitives the code uses (a non-recursive mutex that detects self-deadlock, an IRQ-disciplined spinlock, bounds-checked MMIO, an allocator that fails on the N-th call), run IRQ/teardown races under `-fsanitize=thread`, and fuzz untrusted firmware/key/ring parsers under `-fsanitize=address,undefined`.
 3. **Target `x86_64` build:** `(cd <your x86_64 build directory> && jam -q -j8 <affected targets and test targets>)`
 4. **Target `x86_gcc2h` build:** Build the same targets (including `SimpleTest`/`UnitTester` binaries) in the official `ghcr.io/renkuos/cross-compiler:x86_gcc2h-*` container mounted at `/gen` (`-w /gen -sHAIKU_TOP=/src -sHAIKU_REVISION=hrev0`).
