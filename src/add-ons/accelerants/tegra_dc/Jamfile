@@ -1,0 +1,15 @@
+SubDir HAIKU_TOP src add-ons accelerants tegra_dc ;
+
+UsePrivateHeaders graphics ;
+UsePrivateHeaders [ FDirName graphics tegra_dc ] ;
+UsePrivateHeaders [ FDirName graphics common ] ;
+UsePrivateHeaders shared ;
+
+Addon tegra_dc.accelerant :
+	accelerant.cpp
+	cursor.cpp
+	hooks.cpp
+	mode.cpp
+	power.cpp
+	: libaccelerantscommon.a
+;

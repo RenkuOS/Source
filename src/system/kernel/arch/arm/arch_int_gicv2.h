@@ -18,6 +18,7 @@ public:
 	void SendMulticastIci(CPUSet& cpuSet);
 	void SendBroadcastIci();
 	status_t PerCpuInit();
+	int32 AssignToCpu(int32 irq, int32 cpu);
 private:
 	volatile uint32_t *fGicdRegs;
 	volatile uint32_t *fGiccRegs;
