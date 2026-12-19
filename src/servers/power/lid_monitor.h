@@ -25,6 +25,7 @@ public:
 	virtual	const std::set<int>&
 								FDs() const { return fFDs; }
 private:
+			void				_LoadSettings();
 			void				_LidClosed();
 			void				_LidOpened();
 
@@ -32,6 +33,8 @@ private:
 			bool				fClosed;
 			bool				fLowPower;
 				// what the settings ask for when the lid closes
+			bool				fDisableWifi;
+				// whether to disconnect and down Wi-Fi while lid is closed
 			int32				fSchedulerMode;
 				// before the lid closed
 			BStringList			fInterfacesDown;
