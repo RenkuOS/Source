@@ -477,7 +477,8 @@ datalink_send_data(net_protocol* protocol, net_domain* domain,
 	}
 
 	if (multicastAddress != NULL) {
-		status = get_device_route(domain, multicastAddress->interface->index,
+		status = get_device_route(domain,
+			multicastAddress->interface->device->index,
 			&route);
 		if (status == B_OK) {
 			// the direct route has no address to send from
