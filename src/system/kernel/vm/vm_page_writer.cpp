@@ -400,9 +400,22 @@ void
 PageWriteTransfer::SetStatus(status_t status, size_t transferred)
 {
 	// only succeed if all pages up to the last one have been written fully
-	// and the last page has at least been written partially
-	if (status == B_OK && transferred <= (fPageCount - 1) * B_PAGE_SIZE)
+	// and the last page has at least been written partially -- or all up to
+	// the end of the cache: a truncate while the pages were written makes
+	// the file system stop at the new end, and the pages after it are no
+	// longer in the cache (Resize() takes them away from the writer). A
+	// shorter write is B_PARTIAL_WRITE: the file was cut (and maybe grown
+	// again) meanwhile; it is not a failed disk write. (Read without the
+	// cache lock: a stale, larger end only gives B_PARTIAL_WRITE as before.
+	// On 32-bit, the read can tear while the file grows across a 4 GiB
+	// boundary, and a too small value could then take a short write for a
+	// complete one; that needs a cut, a regrow and the tear at the same
+	// moment.)
+	if (status == B_OK && transferred <= (fPageCount - 1) * B_PAGE_SIZE
+		&& ((off_t)fOffset << PAGE_SHIFT) + (off_t)transferred
+			< fCache->virtual_end) {
 		status = B_PARTIAL_WRITE;
+	}
 
 	fStatus = status;
 }
