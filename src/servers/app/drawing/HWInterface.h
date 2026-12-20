@@ -198,6 +198,16 @@ public:
 									const team_id* ownerTeams, uint32 count,
 									uint64* _sequence = NULL)
 									{ return B_NOT_SUPPORTED; }
+	virtual bool				SupportsCompositionLayers() const
+									{ return false; }
+	virtual bool				SupportsUnderlayLayers() const
+									{ return false; }
+	virtual bool				HasActiveCompositionLayers() const
+									{ return false; }
+	virtual status_t			CaptureFrame(void* buffer, uint32 bytesPerRow,
+									uint32 width, uint32 height,
+									color_space space)
+									{ return B_NOT_SUPPORTED; }
 
 	// frame buffer access (you need to ReadLock!)
 			RenderingBuffer*	DrawingBuffer() const;

@@ -226,6 +226,163 @@ TestCapabilityEnforcementAndBounds()
 }
 
 
+static void
+TestUnderlayCapabilityAndFlag()
+{
+	FakeAccelerant acc = { 0x100, 42, 0, 0, 0 };
+	composition_layer_caps noUnderlayCaps = {
+		4, RENKU_LAYER_CAP_ALPHA | RENKU_LAYER_CAP_SCALING
+	};
+	composition_layer_caps underlayCaps = {
+		4, RENKU_LAYER_CAP_ALPHA | RENKU_LAYER_CAP_SCALING
+			| RENKU_LAYER_CAP_UNDERLAY
+	};
+	int32_t team = 42;
+
+	composition_layer_desc layer = MakeValidLayer(0x100);
+	layer.flags = RENKU_LAYER_FLAG_UNDERLAY;
+
+	CHECK(composition_layers_commit(&noUnderlayCaps, 1920, 1080,
+		sizeof(composition_layer_desc), &layer, &team, 1, FakeValidate,
+		FakeCommit, &acc, NULL, kNotSupported, kBadValue, kPerm) == kBadValue);
+	CHECK(acc.commitCalls == 0);
+
+	CHECK(composition_layers_commit(&underlayCaps, 1920, 1080,
+		sizeof(composition_layer_desc), &layer, &team, 1, FakeValidate,
+		FakeCommit, &acc, NULL, kNotSupported, kBadValue, kPerm) == kOK);
+	CHECK(acc.commitCalls == 1);
+}
+
+
+static void
+TestCaptureRequestValidation()
+{
+	uint32_t dummyBuf[4] = {};
+
+	CHECK(composition_capture_request_valid(32, 32, dummyBuf, 1920 * 4,
+		1920, 1080, true));
+	CHECK(composition_capture_request_valid(32, 32, dummyBuf, 7680 * 4,
+		7680, 4320, true));
+
+	CHECK(!composition_capture_request_valid(16, 32, dummyBuf, 1920 * 4,
+		1920, 1080, true));
+	CHECK(!composition_capture_request_valid(32, 32, NULL, 1920 * 4,
+		1920, 1080, true));
+	CHECK(!composition_capture_request_valid(32, 32, dummyBuf, 1920 * 4,
+		0, 1080, true));
+	CHECK(!composition_capture_request_valid(32, 32, dummyBuf, 1920 * 4,
+		1920, 0, true));
+	CHECK(!composition_capture_request_valid(32, 32, dummyBuf, 1920 * 4,
+		7681, 1080, true));
+	CHECK(!composition_capture_request_valid(32, 32, dummyBuf, 1920 * 4 - 4,
+		1920, 1080, true));
+	CHECK(!composition_capture_request_valid(32, 32, dummyBuf, 0xFFFFFFFFU,
+		1920, 1080, true));
+	CHECK(!composition_capture_request_valid(32, 32, dummyBuf, 1920 * 4,
+		1920, 1080, false));
+}
+
+
+static void
+TestAlphaPunchAndPremultipliedSrcOver()
+{
+	/* Legacy B_RGB32 copy forces alpha = 0xFF */
+	uint32_t src[2] = { 0x00112233U, 0x7F445566U };
+	uint32_t dst[2] = { 0, 0 };
+	composition_copy_opaque_span(dst, src, 2);
+	CHECK(dst[0] == 0xFF112233U);
+	CHECK(dst[1] == 0xFF445566U);
+
+	/* Underlay punch writes transparent 0x00000000 */
+	composition_punch_underlay_span(dst, 2);
+	CHECK(dst[0] == 0x00000000U);
+	CHECK(dst[1] == 0x00000000U);
+
+	/* Black shadow (alpha=100) over punched hole -> premul (0,0,0,100) */
+	uint8_t px[4] = { 0, 0, 0, 0 };
+	composition_blend_over_premul(px, 0, 0, 0, 100);
+	CHECK(px[0] == 0 && px[1] == 0 && px[2] == 0 && px[3] == 100);
+
+	/* Composite that shadow over underlay pixel (200, 100, 50) */
+	uint8_t out[4] = { 0, 0, 0, 0 };
+	const uint8_t underlay[4] = { 200, 100, 50, 255 };
+	composition_composite_desktop_over_underlay(out, px, underlay);
+	CHECK(out[0] == (uint8_t)((200 * 155 + 127) / 255));
+	CHECK(out[1] == (uint8_t)((100 * 155 + 127) / 255));
+	CHECK(out[2] == (uint8_t)((50 * 155 + 127) / 255));
+	CHECK(out[3] == 255);
+
+	/* Translucent white menu (240,240,240, a=200) over punched hole */
+	uint8_t menuPx[4] = { 0, 0, 0, 0 };
+	composition_blend_over_premul(menuPx, 240, 240, 240, 200);
+	CHECK(menuPx[0] == 188 && menuPx[3] == 200);
+	const uint8_t u100[4] = { 100, 100, 100, 255 };
+	composition_composite_desktop_over_underlay(out, menuPx, u100);
+	CHECK(out[0] == (uint8_t)(188 + (100 * 55 + 127) / 255));
+
+	/* Shadow over opaque background preserves alpha = 255 */
+	uint8_t opaquePx[4] = { 200, 100, 50, 255 };
+	composition_blend_over_premul(opaquePx, 0, 0, 0, 100);
+	CHECK(opaquePx[3] == 255);
+	CHECK(opaquePx[0] == (uint8_t)((200 * 155 + 127) / 255));
+}
+
+
+static void
+TestCopyOpaqueSpanVectorizedAndUnaligned()
+{
+	/* Verify all alignments mod 16 and lengths (0..33) with guard sentinels. */
+	static const size_t kLengths[] = { 0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 33 };
+	const uint32_t kGuard = 0xDEADBEEFU;
+	uint32_t srcBuf[64];
+	uint32_t dstBuf[64];
+
+	for (size_t i = 0; i < 64; i++)
+		srcBuf[i] = (uint32_t)((i * 0x010203U) & 0x00FFFFFFU)
+			| (uint32_t)((i & 0x7FU) << 24);
+
+	for (size_t srcOff = 0; srcOff < 4; srcOff++) {
+		for (size_t dstOff = 0; dstOff < 4; dstOff++) {
+			for (size_t li = 0; li < sizeof(kLengths) / sizeof(kLengths[0]);
+				li++) {
+				size_t len = kLengths[li];
+				for (size_t i = 0; i < 64; i++)
+					dstBuf[i] = kGuard;
+
+				composition_copy_opaque_span(dstBuf + 1 + dstOff,
+					srcBuf + 1 + srcOff, len);
+
+				CHECK(dstBuf[dstOff] == kGuard);
+				CHECK(dstBuf[1 + dstOff + len] == kGuard);
+				for (size_t i = 0; i < len; i++) {
+					uint32_t expected = srcBuf[1 + srcOff + i] | 0xFF000000U;
+					CHECK(dstBuf[1 + dstOff + i] == expected);
+				}
+			}
+		}
+	}
+}
+
+
+static void
+TestOverlayTokenOnlyFastPath()
+{
+	/* Token swap on already-active overlay with identical geometry -> sync only */
+	CHECK(composition_overlay_sync_only(100, 200, true, true));
+	/* Same non-zero token re-registered -> sync only (pokes zero-wake idle) */
+	CHECK(composition_overlay_sync_only(100, 100, true, true));
+	/* First activation (oldId == 0) or deactivation (newId == 0) -> full composite */
+	CHECK(!composition_overlay_sync_only(0, 200, true, true));
+	CHECK(!composition_overlay_sync_only(100, 0, true, true));
+	/* Geometry changed -> full composite */
+	CHECK(!composition_overlay_sync_only(100, 200, false, true));
+	CHECK(!composition_overlay_sync_only(100, 100, false, true));
+	/* Not yet promoted active -> full composite */
+	CHECK(!composition_overlay_sync_only(100, 200, true, false));
+	CHECK(!composition_overlay_sync_only(100, 100, true, false));
+}
+
+
 int
 main()
 {
@@ -234,6 +391,11 @@ main()
 	TestRejectsUnauthorizedTeamWithoutCommitting();
 	TestRejectsZeroHandleAndTooManyLayersAndZeroCap();
 	TestCapabilityEnforcementAndBounds();
+	TestUnderlayCapabilityAndFlag();
+	TestCaptureRequestValidation();
+	TestAlphaPunchAndPremultipliedSrcOver();
+	TestCopyOpaqueSpanVectorizedAndUnaligned();
+	TestOverlayTokenOnlyFastPath();
 
 	printf("%d of %d checks failed\n", sFailures, sChecks);
 	return sFailures == 0 ? 0 : 1;
