@@ -137,6 +137,9 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fAccUpdateConnectedDisplays(NULL),
 	fAccFlushRegion(NULL),
 	fAccSetDamageReporting(NULL),
+	fDamageReportingLock("damage reporting"),
+	fDamageReportingRequested(false),
+	fHasBackBuffer(false),
 	fDisplayThread(-1),
 	fDisplayQuitSem(-1),
 	fInternalPanelOn(true),
@@ -909,10 +912,12 @@ AccelerantHWInterface::_UpdateBackBuffer()
 		? fBackBuffer->InitCheck() : B_NO_MEMORY;
 	if (status < B_OK) {
 		fBackBuffer.Unset();
+		_SetHasBackBuffer(false);
 		return status;
 	}
 	// clear out backbuffer, alpha is 255 this way
 	memset(fBackBuffer->Bits(), 255, fBackBuffer->BitsLength());
+	_SetHasBackBuffer(true);
 	return B_OK;
 }
 
@@ -1733,8 +1738,31 @@ AccelerantHWInterface::_CopyBackToFront(/*const*/ BRegion& region)
 void
 AccelerantHWInterface::SetDamageReporting(bool complete)
 {
+	BAutolock _(fDamageReportingLock);
+	fDamageReportingRequested = complete;
+	_ApplyDamageReportingLocked();
+}
+
+
+void
+AccelerantHWInterface::_SetHasBackBuffer(bool hasBackBuffer)
+{
+	BAutolock _(fDamageReportingLock);
+	if (fHasBackBuffer == hasBackBuffer)
+		return;
+
+	fHasBackBuffer = hasBackBuffer;
+	_ApplyDamageReportingLocked();
+}
+
+
+void
+AccelerantHWInterface::_ApplyDamageReportingLocked()
+{
+	// Without a back buffer, drawing writes the front buffer directly and
+	// _CopyToFront() never runs.
 	if (fAccSetDamageReporting != NULL)
-		fAccSetDamageReporting(complete);
+		fAccSetDamageReporting(fDamageReportingRequested && fHasBackBuffer);
 }
 
 

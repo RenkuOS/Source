@@ -327,7 +327,8 @@ typedef sem_id (*accelerant_retrace_semaphore)(void);
 
 typedef void (*accelerant_flush_region)(const fill_rect_params* rects,
 	uint32 count);
-	/* The pixels in rects changed; same coordinates as fill_rectangle(). */
+	/* The pixels in rects changed, in coordinates relative to the current
+	   write page (0..virtual_width - 1, 0..virtual_height - 1). */
 typedef void (*accelerant_set_damage_reporting)(bool complete);
 	/* While complete, every change to the frame buffer is passed to
 	   flush_region() and nothing else writes it, so a driver that copies the

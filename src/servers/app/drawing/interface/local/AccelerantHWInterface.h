@@ -113,6 +113,8 @@ private:
 			status_t			_UpdateModeList();
 			status_t			_UpdateFrameBufferConfig();
 			status_t			_UpdateBackBuffer();
+			void				_SetHasBackBuffer(bool hasBackBuffer);
+			void				_ApplyDamageReportingLocked();
 			BRect				_DrawingBounds() const;
 			void				_RegionToRectParams(/*const*/ BRegion* region,
 									uint32* count) const;
@@ -168,6 +170,9 @@ private:
 			// damage reporting hooks
 			accelerant_flush_region	fAccFlushRegion;
 			accelerant_set_damage_reporting fAccSetDamageReporting;
+			BLocker				fDamageReportingLock;
+			bool				fDamageReportingRequested;
+			bool				fHasBackBuffer;
 			thread_id			fDisplayThread;
 			sem_id				fDisplayQuitSem;
 			bool				fInternalPanelOn;
