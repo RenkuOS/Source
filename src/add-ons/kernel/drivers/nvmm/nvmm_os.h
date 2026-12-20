@@ -429,6 +429,9 @@ void		os_vmspace_destroy(os_vmspace_t *);
 int		os_vmspace_fault(os_vmspace_t *, vaddr_t, vm_prot_t);
 
 os_vmobj_t *	os_vmobj_create(voff_t);
+#if defined(__HAIKU__)
+os_vmobj_t *	os_vmobj_attach_user(os_vmmap_t *, vaddr_t, vsize_t, voff_t *);
+#endif
 void		os_vmobj_ref(os_vmobj_t *);
 void		os_vmobj_rel(os_vmobj_t *);
 
