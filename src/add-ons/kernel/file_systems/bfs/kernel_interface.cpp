@@ -1474,6 +1474,12 @@ bfs_open(fs_volume* _volume, fs_vnode* _node, int openMode, void** _cookie)
 		if ((openMode & O_RWMASK) == O_RDONLY)
 			return B_NOT_ALLOWED;
 
+		// Like a size change through bfs_write_stat(), this waits for the
+		// writes in progress: one that is cut while it copies its data into
+		// the file cache returns a short count. It comes before the
+		// transaction.
+		WriteLocker gapLocker(inode->GapLock());
+
 		Transaction transaction(volume, inode->BlockNumber());
 		inode->WriteLockInTransaction(transaction);
 
