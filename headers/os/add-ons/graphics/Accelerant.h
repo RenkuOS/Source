@@ -86,6 +86,10 @@ enum {
 	B_ACCELERANT_FLUSH_REGION = 0x10000000,	/* optional */
 	B_ACCELERANT_SET_DAMAGE_REPORTING,		/* optional */
 	B_ACCELERANT_GET_PRESENT_FEEDBACK = 0x10000002,	/* optional */
+	B_ACCELERANT_GET_COLOR_CAPABILITIES = 0x10000100,	/* optional */
+	B_ACCELERANT_SET_GAMMA_LUT,							/* optional */
+	B_ACCELERANT_SET_COLOR_TRANSFORM,					/* optional */
+	B_ACCELERANT_SET_HDR_METADATA,						/* optional */
 	B_ACCELERANT_SUSPEND = 0x10000200,		/* optional */
 	B_ACCELERANT_RESUME,					/* optional */
 	B_ACCELERANT_GET_LAYER_CAPABILITIES = 0x10000300,	/* optional */
@@ -351,6 +355,36 @@ typedef struct {
 
 typedef status_t (*accelerant_get_present_feedback)(
 	accelerant_present_feedback* feedback);
+
+enum {
+	B_ACCELERANT_COLOR_GAMMA_LUT	= 0x01,
+	B_ACCELERANT_COLOR_TRANSFORM	= 0x02,
+	B_ACCELERANT_COLOR_HDR_METADATA	= 0x04
+};
+
+typedef struct {
+	uint32	size;					/* sizeof(accelerant_color_capabilities) */
+	uint32	flags;					/* B_ACCELERANT_COLOR_* */
+	uint32	gamma_lut_entries;
+} accelerant_color_capabilities;
+
+typedef struct {
+	uint32	size;					/* sizeof(accelerant_hdr_metadata) */
+	uint32	transfer_function;		/* 0 = SDR, 1 = PQ, 2 = HLG */
+	uint16	max_luminance;			/* cd/m^2 */
+	uint16	max_frame_average_luminance;
+} accelerant_hdr_metadata;
+
+typedef status_t (*accelerant_get_color_capabilities)(
+	accelerant_color_capabilities* caps);
+typedef status_t (*accelerant_set_gamma_lut)(const uint16* red,
+	const uint16* green, const uint16* blue, uint32 entries);
+	/* entries == 0 restores the identity ramp. */
+typedef status_t (*accelerant_set_color_transform)(const float* matrix);
+	/* 9-element row-major 3x3 matrix in linear light; NULL restores identity. */
+typedef status_t (*accelerant_set_hdr_metadata)(
+	const accelerant_hdr_metadata* metadata);
+	/* NULL restores SDR output. */
 
 typedef status_t (*accelerant_suspend)(void);
 typedef status_t (*accelerant_resume)(void);

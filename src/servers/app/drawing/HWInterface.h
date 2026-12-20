@@ -144,6 +144,19 @@ public:
 	virtual status_t			SetBrightness(float) = 0;
 	virtual status_t			GetBrightness(float*) = 0;
 
+	virtual status_t			GetColorCapabilities(
+									accelerant_color_capabilities* caps)
+									{ return B_NOT_SUPPORTED; }
+	virtual status_t			SetGammaLUT(const uint16* red,
+									const uint16* green, const uint16* blue,
+									uint32 entries)
+									{ return B_NOT_SUPPORTED; }
+	virtual status_t			SetColorTransform(const float* matrix)
+									{ return B_NOT_SUPPORTED; }
+	virtual status_t			SetHDRMetadata(
+									const accelerant_hdr_metadata* metadata)
+									{ return B_NOT_SUPPORTED; }
+
 	virtual status_t			GetAccelerantPath(BString& path);
 	virtual status_t			GetDriverPath(BString& path);
 
