@@ -115,8 +115,8 @@ protected:
 	virtual void RestoreWindowState(AttributeStreamNode*);
 	virtual void RestoreWindowState(const BMessage&);
 	virtual void RestoreState(const BMessage&);
-	using BContainerWindow::SaveWindowState;
 	virtual void SaveWindowState(AttributeStreamNode*);
+	virtual void SaveWindowState(BMessage&) const;
 
 	virtual void AddMenus();
 	virtual void AddFileMenu(BMenu* menu);
