@@ -349,15 +349,16 @@ struct nvmm_x86_cpuid_mask {
 	uint32_t edx;
 };
 
-/* FPU area + XSAVE header. */
+/* FPU area + XSAVE header + AVX YMM_Hi128 state component. */
 struct nvmm_x86_xsave {
 	struct nvmm_x64_state_fpu fpu;
 	uint64_t xstate_bv;
 	uint64_t xcomp_bv;
 	uint8_t rsvd0[8];
 	uint8_t rsvd[40];
+	uint8_t ymm_hi[256];
 };
-CTASSERT(sizeof(struct nvmm_x86_xsave) == 512 + 64);
+CTASSERT(sizeof(struct nvmm_x86_xsave) == 512 + 64 + 256);
 
 extern const struct nvmm_x64_state nvmm_x86_reset_state;
 extern const struct nvmm_x86_cpuid_mask nvmm_cpuid_00000001;
