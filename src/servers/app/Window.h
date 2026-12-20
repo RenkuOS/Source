@@ -142,6 +142,24 @@ public:
 			// GetContentRegion(), which may rebuild its cached region.
 			const BRegion&		CompositeContentRegion() const
 									{ return fCompositeContentRegion; }
+
+			// Optional hardware composition layer overlay (external buffer)
+			void				SetHardwareOverlay3D(uint32 imageId,
+									uint32 srcWidth, uint32 srcHeight,
+									uint32 flags = 0,
+									const BRect& viewFrame = BRect());
+			void				ClearHardwareOverlay3D();
+			void				GetHardwareOverlay3D(uint32& imageId,
+									uint32& srcWidth, uint32& srcHeight,
+									uint32& flags, BRect& viewFrame) const;
+			void				SetHardwareOverlay3DActive(bool active);
+			bool				IsHardwareOverlay3DActive() const;
+			uint32				HardwareOverlay3DImageId() const
+									{ return fHardwareOverlay3DImageId; }
+			uint32				HardwareOverlay3DWidth() const
+									{ return fHardwareOverlay3DWidth; }
+			uint32				HardwareOverlay3DHeight() const
+									{ return fHardwareOverlay3DHeight; }
 			const WindowShape&	Shape() const { return fShape; }
 			// What the client is drawing again in an update right now. Until
 			// it is done, the compositor keeps what the screen showed there,
@@ -554,6 +572,15 @@ private:
 			uint32				fUpdateFrame;
 			// See CompositeContentRegion().
 			BRegion				fCompositeContentRegion;
+
+			// Optional hardware composition layer metadata (kept last for ABI).
+			mutable BLocker		fOverlay3DLock;
+			uint32				fHardwareOverlay3DImageId;
+			uint32				fHardwareOverlay3DWidth;
+			uint32				fHardwareOverlay3DHeight;
+			uint32				fHardwareOverlay3DFlags;
+			BRect				fHardwareOverlay3DFrame;
+			int32				fHardwareOverlay3DActive;
 };
 
 

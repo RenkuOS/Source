@@ -421,6 +421,15 @@ enum {
 	AS_BEGIN_WINDOW_DRAG		= 'RSwd',
 };
 
+// RenkuOS: hardware composition layer registration for external buffers.
+// Payload: int32 clientToken, uint32 scanoutToken (0 = clear),
+// uint32 srcWidth, uint32 srcHeight, uint32 flags, BRect viewFrameInWindow.
+// Replies B_OK + uint8 active (1 if hardware layer is active; 0 if client
+// should fall back to 2D BBitmap drawing).
+enum {
+	AS_SET_3D_OVERLAY			= 'RS3o',
+};
+
 // bitmap allocation flags
 enum {
 	kAllocator			= 0x1,

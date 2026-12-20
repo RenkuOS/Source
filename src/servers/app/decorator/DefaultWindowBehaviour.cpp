@@ -263,9 +263,12 @@ struct DefaultWindowBehaviour::DragState : MouseTrackingState {
 			delta = fWindow->Frame().LeftTop() - oldLeftTop;
 
 			// Only once the window really moves, as a click on the tab also
-			// starts a drag.
+			// starts a drag. Skip drag transparency on windows backed by an
+			// active 3D hardware underlay so Compositor::_CollectHardware3DOverlays
+			// does not demote the underlay mid-drag.
 			if (!fSeeThrough && delta != BPoint(0, 0)
 				&& fDesktop->GetCompositor() != NULL
+				&& !fWindow->IsHardwareOverlay3DActive()
 				&& DesktopSettings(fDesktop).CompositedDragTransparency()) {
 				fSeeThrough = true;
 				fWindow->SetCompositeAlpha(kDraggedWindowAlpha);
