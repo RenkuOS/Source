@@ -25,6 +25,9 @@
 #include <edid.h>
 #include <safemode.h>
 #include <team.h>
+#include <vm/VMAddressSpace.h>
+#include <vm/VMArea.h>
+#include <vm/VMCache.h>
 #else
 #define mutex_lock(...)
 #define mutex_unlock(...)
@@ -223,7 +226,8 @@ render_glyph(int32 column, int32 row, uint8 glyph, uint8 attr)
 static void
 draw_cursor(int32 x, int32 y)
 {
-	if (x < 0 || y < 0)
+	if (x < 0 || y < 0 || x >= sConsole.columns || y >= sConsole.rows
+		|| sConsole.font == NULL)
 		return;
 
 	x *= sConsole.font->glyphWidth * sConsole.bytes_per_pixel;
@@ -275,8 +279,8 @@ console_move_cursor(int32 x, int32 y)
 static void
 console_put_glyph(int32 x, int32 y, uint8 glyph, uint8 attr)
 {
-	if (x >= sConsole.columns || y >= sConsole.rows
-		|| !frame_buffer_console_available())
+	if (x < 0 || y < 0 || x >= sConsole.columns || y >= sConsole.rows
+		|| sConsole.font == NULL || !frame_buffer_console_available())
 		return;
 
 	render_glyph(x, y, glyph, attr);
@@ -287,17 +291,29 @@ static void
 console_fill_glyph(int32 x, int32 y, int32 width, int32 height, uint8 glyph,
 	uint8 attr)
 {
-	if (x >= sConsole.columns || y >= sConsole.rows
+	if (width <= 0 || height <= 0 || sConsole.font == NULL
 		|| !frame_buffer_console_available())
 		return;
 
-	int32 left = x + width;
-	if (left > sConsole.columns)
-		left = sConsole.columns;
+	if (x < 0) {
+		if (x <= -width)
+			return;
+		width += x;
+		x = 0;
+	}
+	if (y < 0) {
+		if (y <= -height)
+			return;
+		height += y;
+		y = 0;
+	}
+	if (x >= sConsole.columns || y >= sConsole.rows)
+		return;
 
-	int32 bottom = y + height;
-	if (bottom > sConsole.rows)
-		bottom = sConsole.rows;
+	int32 left = (width > sConsole.columns - x)
+		? sConsole.columns : x + width;
+	int32 bottom = (height > sConsole.rows - y)
+		? sConsole.rows : y + height;
 
 	for (; y < bottom; y++) {
 		for (int32 x2 = x; x2 < left; x2++) {
@@ -311,7 +327,13 @@ static void
 console_blit(int32 srcx, int32 srcy, int32 width, int32 height, int32 destx,
 	int32 desty)
 {
-	if (!frame_buffer_console_available())
+	if (width <= 0 || height <= 0 || srcx < 0 || srcy < 0
+		|| destx < 0 || desty < 0
+		|| srcx > sConsole.columns || srcy > sConsole.rows
+		|| destx > sConsole.columns || desty > sConsole.rows
+		|| width > sConsole.columns - srcx || width > sConsole.columns - destx
+		|| height > sConsole.rows - srcy || height > sConsole.rows - desty
+		|| sConsole.font == NULL || !frame_buffer_console_available())
 		return;
 
 	height *= sConsole.font->glyphHeight;
@@ -422,6 +444,48 @@ frame_buffer_console_available(void)
 }
 
 
+static bool
+validate_fb_geometry(int32 width, int32 height, int32 depth,
+	int32 bytesPerRow, bool allowVgaSub8, uint64* _totalSize)
+{
+	switch (depth) {
+		case 1:
+		case 4:
+			if (!allowVgaSub8)
+				return false;
+			break;
+		case 8:
+		case 15:
+		case 16:
+		case 24:
+		case 30:
+		case 32:
+			break;
+		default:
+			return false;
+	}
+
+	if (width <= 0 || width > 16384 || height <= 0 || height > 16384)
+		return false;
+	if (bytesPerRow <= 0 || bytesPerRow > 65536)
+		return false;
+
+	int32 bytesPerPixel = (depth + 7) / 8;
+	if (depth >= 8
+		&& (uint64)bytesPerRow < (uint64)width * (uint64)bytesPerPixel) {
+		return false;
+	}
+
+	uint64 totalSize = (uint64)height * (uint64)bytesPerRow;
+	if (totalSize == 0 || totalSize > ((uint64)256 << 20))
+		return false;
+
+	if (_totalSize != NULL)
+		*_totalSize = totalSize;
+	return true;
+}
+
+
 status_t
 frame_buffer_update(addr_t baseAddress, int32 width, int32 height, int32 depth,
 	int32 bytesPerRow)
@@ -438,24 +502,47 @@ frame_buffer_update(addr_t baseAddress, int32 width, int32 height, int32 depth,
 	}
 #endif
 
+	if (baseAddress != 0
+		&& !validate_fb_geometry(width, height, depth, bytesPerRow, true,
+			NULL)) {
+		return B_BAD_VALUE;
+	}
+
 	mutex_lock(&sConsole.lock);
 
-	if (width <= 1920 || height <= 1080)
-		sConsole.font = &smallFont;
-	else
-		sConsole.font = &bigFont;
+	FramebufferFont* font = (width <= 1920 || height <= 1080)
+		? &smallFont : &bigFont;
+	int32 bytesPerPixel = (depth + 7) / 8;
+	int32 columns = width / font->glyphWidth;
+	int32 rows = height / font->glyphHeight;
 
-	sConsole.frame_buffer = baseAddress;
+#ifndef _BOOT_MODE
+	cpu_status state = disable_interrupts();
+	// Hide framebuffer on the local CPU and order clearing sConsole.frame_buffer
+	// before geometry updates so a local panic IPI sees consistent state.
+	sConsole.frame_buffer = 0;
+	memory_write_barrier();
+#endif
+
+	sConsole.font = font;
 	sConsole.width = width;
 	sConsole.height = height;
 	sConsole.depth = depth;
-	sConsole.bytes_per_pixel = (depth + 7) / 8;
+	sConsole.bytes_per_pixel = bytesPerPixel;
 	sConsole.bytes_per_row = bytesPerRow;
-	sConsole.columns = sConsole.width / sConsole.font->glyphWidth;
-	sConsole.rows = sConsole.height / sConsole.font->glyphHeight;
+	sConsole.columns = columns;
+	sConsole.rows = rows;
 	// initially, the cursor is hidden
 	sConsole.cursor_x = -1;
 	sConsole.cursor_y = -1;
+
+#ifndef _BOOT_MODE
+	memory_write_barrier();
+	sConsole.frame_buffer = baseAddress;
+	restore_interrupts(state);
+#else
+	sConsole.frame_buffer = baseAddress;
+#endif
 
 	TRACE(("framebuffer mapped at %p, %ld columns, %ld rows\n",
 		(void*)sConsole.frame_buffer, sConsole.columns, sConsole.rows));
@@ -565,11 +652,37 @@ status_t
 _user_frame_buffer_update(addr_t baseAddress, int32 width, int32 height,
 	int32 depth, int32 bytesPerRow)
 {
-	debug_stop_screen_debug_output();
-
 	if (geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
-	if (IS_USER_ADDRESS(baseAddress) && baseAddress != 0)
+
+	debug_stop_screen_debug_output();
+
+	if (baseAddress == 0)
+		return frame_buffer_update(0, 0, 0, 0, 0);
+
+	if (IS_USER_ADDRESS(baseAddress))
+		return B_BAD_ADDRESS;
+
+	uint64 totalSize = 0;
+	if (!validate_fb_geometry(width, height, depth, bytesPerRow, false,
+			&totalSize)) {
+		return B_BAD_VALUE;
+	}
+
+	// Verify baseAddress refers to a mapped kernel device/framebuffer area
+	// large enough to hold the entire framebuffer.
+	VMAddressSpace* kernelSpace = VMAddressSpace::Kernel();
+	kernelSpace->ReadLock();
+	VMArea* area = kernelSpace->LookupArea(baseAddress);
+	bool valid = area != NULL
+		&& (area->cache_type == CACHE_TYPE_DEVICE
+			|| area->wiring == B_FULL_LOCK
+			|| area->wiring == B_CONTIGUOUS)
+		&& baseAddress >= area->Base()
+		&& (baseAddress - area->Base()) <= area->Size()
+		&& totalSize <= area->Size() - (baseAddress - area->Base());
+	kernelSpace->ReadUnlock();
+	if (!valid)
 		return B_BAD_ADDRESS;
 
 	return frame_buffer_update(baseAddress, width, height, depth, bytesPerRow);

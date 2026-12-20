@@ -82,6 +82,17 @@ update_cursor(int32 x, int32 y)
 static inline void
 move_cursor(int32 x, int32 y)
 {
+	if (sScreen.columns <= 0 || sScreen.rows <= 0)
+		return;
+	if (x < 0)
+		x = 0;
+	else if (x >= sScreen.columns)
+		x = sScreen.columns - 1;
+	if (y < 0)
+		y = 0;
+	else if (y >= sScreen.rows)
+		y = sScreen.rows - 1;
+
 	sScreen.x = x;
 	sScreen.y = y;
 	update_cursor(x, y);
@@ -551,8 +562,10 @@ parse_character(char c)
 			// parse args
 			switch (c) {
 				case '0'...'9':
-					sScreen.args[sScreen.arg_count] *= 10;
-					sScreen.args[sScreen.arg_count] += c - '0';
+					if (sScreen.args[sScreen.arg_count] < 1000000) {
+						sScreen.args[sScreen.arg_count] *= 10;
+						sScreen.args[sScreen.arg_count] += c - '0';
+					}
 					break;
 				case ';':
 					sScreen.state = CONSOLE_STATE_NEW_ARG;
