@@ -22,6 +22,7 @@ extern "C" {
 #include <arch/x86/arch_system_info.h>
 #include <kernel/heap.h>
 #include <kernel/smp.h>
+#include <kernel/team.h>
 #include <kernel/thread.h>
 
 #include <sys/ioccom.h>
@@ -59,9 +60,21 @@ x86_get_cpuid2(uint32_t eax, uint32_t ecx, cpuid_desc_t *descriptors)
 }
 
 
+static uint8 sHostFpuState[SMP_MAX_CPUS][512] __attribute__((aligned(64)));
+static uint64 sHostDbRegs[SMP_MAX_CPUS][8] __attribute__((aligned(64)));
+
+
 extern "C" int
 haiku_get_xsave_mask()
 {
+	cpuid_info info;
+	if (get_current_cpuid(&info, 1, 0) != B_OK)
+		return 0;
+	if ((info.regs.ecx & IA32_FEATURE_EXT_OSXSAVE) == 0)
+		return 0;
+	if ((x86_get_cr4() & CR4_OSXSAVE) == 0)
+		return 0;
+
 	// NVMM doesn't support any registers beyond SSE (yet).
 	return IA32_XCR0_X87 | IA32_XCR0_SSE;
 }
@@ -70,26 +83,18 @@ haiku_get_xsave_mask()
 extern "C" void
 haiku_curthread_save_fpu()
 {
-#if KDEBUG
-	uint32 sseControl;
-	asm volatile("stmxcsr %0" : "=m" (sseControl));
-	if ((sseControl & ~0x3F) != 0x1F80) {
-		cpu_status status = disable_interrupts();
-		dprintf("nvmm: curthread_save_fpu: non-default MXCSR\n");
-		restore_interrupts(status);
-	}
-#endif
+	int32 cpu = smp_get_current_cpu();
+	ASSERT(cpu >= 0 && cpu < SMP_MAX_CPUS);
+	asm volatile("fxsaveq %0" : "=m" (sHostFpuState[cpu][0]) :: "memory");
 }
 
 
 extern "C" void
 haiku_curthread_restore_fpu()
 {
-	// Haiku allows FPU usage in the kernel, so saving/restoring the overall
-	// FPU state isn't needed. However, on x86, MXCSR is callee-saved, so we
-	// have to reset it when "restoring" state.
-	uint32 sseControl = 0x1F80;
-	asm volatile("ldmxcsr %0" : : "m" (sseControl));
+	int32 cpu = smp_get_current_cpu();
+	ASSERT(cpu >= 0 && cpu < SMP_MAX_CPUS);
+	asm volatile("fxrstorq %0" :: "m" (sHostFpuState[cpu][0]) : "memory");
 }
 
 
@@ -255,9 +260,31 @@ os_mtx_lock(os_mtx_t *lock)
 
 
 extern "C" void
+x86_curthread_save_dbregs()
+{
+	int32 cpu = smp_get_current_cpu();
+	ASSERT(cpu >= 0 && cpu < SMP_MAX_CPUS);
+	sHostDbRegs[cpu][0] = x86_get_dr0();
+	sHostDbRegs[cpu][1] = x86_get_dr1();
+	sHostDbRegs[cpu][2] = x86_get_dr2();
+	sHostDbRegs[cpu][3] = x86_get_dr3();
+	sHostDbRegs[cpu][4] = x86_get_dr6();
+	sHostDbRegs[cpu][5] = x86_get_dr7();
+}
+
+
+extern "C" void
 x86_curthread_restore_dbregs()
 {
-	// TODO: If necessary, restore kernel debug registers from arch_team_debug_info
+	int32 cpu = smp_get_current_cpu();
+	ASSERT(cpu >= 0 && cpu < SMP_MAX_CPUS);
+	x86_set_dr7(0);
+	x86_set_dr0(sHostDbRegs[cpu][0]);
+	x86_set_dr1(sHostDbRegs[cpu][1]);
+	x86_set_dr2(sHostDbRegs[cpu][2]);
+	x86_set_dr3(sHostDbRegs[cpu][3]);
+	x86_set_dr6(sHostDbRegs[cpu][4]);
+	x86_set_dr7(sHostDbRegs[cpu][5]);
 }
 
 
@@ -557,13 +584,18 @@ os_vmspace_get_vmmap(os_vmspace_t *vm)
 extern "C" os_vmobj_t *
 os_vmobj_create(voff_t size)
 {
+	if (size <= 0)
+		return NULL;
+
+	uint64 pages = ((uint64)size + PAGE_SIZE - 1) / PAGE_SIZE;
+	if (pages == 0 || pages > (uint64)INT32_MAX)
+		return NULL;
+
 	os_vmobj_t *ret = (os_vmobj_t *)os_mem_alloc(sizeof(os_vmobj_t));
 	if (ret == NULL)
 		return NULL;
 
-	int32 numPages = size / PAGE_SIZE;
-	if (size % PAGE_SIZE != 0)
-		numPages++;
+	int32 numPages = (int32)pages;
 
 	// TODO: We can't enable swapping unless we know A/D bits are supported.
 	status_t status = VMCacheFactory::CreateAnonymousCache(ret->cache, false,
@@ -645,6 +677,9 @@ static int
 os_vmobj_map(os_vmmap_t *map, vaddr_t *addr, vsize_t size, os_vmobj_t *vmobj,
 	voff_t offset, bool wired, bool fixed, bool shared __unused, int prot, int maxprot)
 {
+	if (vmobj == NULL || vmobj->cache == NULL)
+		return B_BAD_VALUE;
+
 	// The address space first, then the cache, like the rest of the VM: a
 	// fault (vm_soft_fault()) holds the address space and waits for the
 	// cache, so the other way round a guest or host fault on this cache
@@ -779,23 +814,28 @@ int32 api_version = B_CUR_DRIVER_API_VERSION;
 static const char *sDevices[] = { "misc/nvmm", NULL };
 
 
+static bool
+haiku_is_privileged(void)
+{
+	return geteuid() == 0 && !team_current_is_jailed();
+}
+
+
 static status_t
 nvmm_open_hook(const char *name, uint32 flags, void **cookie)
 {
 	if (!(flags & O_CLOEXEC))
 		return B_BAD_VALUE;
-
-	struct nvmm_owner *owner;
+	if (!haiku_is_privileged())
+		return B_NOT_ALLOWED;
 	if ((flags & O_ACCMODE) == O_WRONLY)
-		owner = &nvmm_root_owner;
-	else {
-		owner = (struct nvmm_owner *)os_mem_alloc(sizeof(*owner));
-		if (owner == NULL)
-			return B_NO_MEMORY;
+		return B_NOT_ALLOWED;
 
-		owner->pid = getpid();
-	}
+	struct nvmm_owner *owner = (struct nvmm_owner *)os_mem_alloc(sizeof(*owner));
+	if (owner == NULL)
+		return B_NO_MEMORY;
 
+	owner->pid = getpid();
 	*cookie = owner;
 	return B_OK;
 }
@@ -808,7 +848,8 @@ nvmm_close_hook(void *cookie)
 		return B_NO_INIT;
 
 	struct nvmm_owner *owner = (struct nvmm_owner *)cookie;
-	nvmm_kill_machines(owner);
+	if (owner != &nvmm_root_owner)
+		nvmm_kill_machines(owner);
 	return B_OK;
 }
 
@@ -831,16 +872,27 @@ nvmm_control_hook(void *cookie, uint32 op, void *data, size_t len)
 {
 	len = IOCPARM_LEN(op);
 	BStackOrHeapArray<char, 128> kernel_data(len);
+	if (!kernel_data.IsValid())
+		return B_NO_MEMORY;
 
-	status_t status = user_memcpy(kernel_data, data, len);
-	if (status < 0)
-		return status;
+	if (len > 0) {
+		if ((op & IOC_IN) != 0) {
+			status_t status = os_copy_from_user(data, kernel_data, len);
+			if (status < 0)
+				return status;
+		} else {
+			memset(kernel_data, 0, len);
+		}
+	}
 
-	status_t ioctl_status = nvmm_ioctl((struct nvmm_owner *)cookie, op, kernel_data);
+	status_t ioctl_status = nvmm_ioctl((struct nvmm_owner *)cookie, op,
+		kernel_data);
 
-	status = user_memcpy(data, kernel_data, len);
-	if (status < 0)
-		return status;
+	if (len > 0 && (op & IOC_OUT) != 0) {
+		status_t status = os_copy_to_user(kernel_data, data, len);
+		if (status < 0)
+			return status;
+	}
 
 	return ioctl_status;
 }

@@ -387,7 +387,10 @@ bool os_preempt_disabled();
 static inline int
 os_copy_from_user(const void *uaddr, void *kaddr, size_t len)
 {
-	if (!IS_USER_ADDRESS(uaddr))
+	if (len == 0)
+		return 0;
+	if (!IS_USER_ADDRESS(uaddr) || (addr_t)uaddr + len < (addr_t)uaddr
+	    || !IS_USER_ADDRESS((const char *)uaddr + len - 1))
 		return B_BAD_ADDRESS;
 	return user_memcpy(kaddr, uaddr, len);
 }
@@ -395,7 +398,10 @@ os_copy_from_user(const void *uaddr, void *kaddr, size_t len)
 static inline int
 os_copy_to_user(const void *kaddr, void *uaddr, size_t len)
 {
-	if (!IS_USER_ADDRESS(uaddr))
+	if (len == 0)
+		return 0;
+	if (!IS_USER_ADDRESS(uaddr) || (addr_t)uaddr + len < (addr_t)uaddr
+	    || !IS_USER_ADDRESS((const char *)uaddr + len - 1))
 		return B_BAD_ADDRESS;
 	return user_memcpy(uaddr, kaddr, len);
 }
