@@ -461,39 +461,41 @@ datalink_send_data(net_protocol* protocol, net_domain* domain,
 	net_route* route = NULL;
 	status_t status;
 
-	// The domain protocol decides on which interface multicast datagrams go
-	// out (IP_MULTICAST_IF): the routing table would send them through the
-	// default route instead.
-	net_interface_address* multicastAddress = NULL;
-	net_protocol* domainProtocol = protocol;
-	while (domainProtocol != NULL && domainProtocol->module != domain->module)
-		domainProtocol = domainProtocol->next;
-	if (domainProtocol != NULL
-		&& domain->module->get_multicast_interface_address != NULL) {
-		status = domain->module->get_multicast_interface_address(
-			domainProtocol, buffer->destination, &multicastAddress);
-		if (status != B_OK)
-			return status;
-	}
-
-	if (multicastAddress != NULL) {
-		status = get_device_route(domain,
-			multicastAddress->interface->device->index,
-			&route);
-		if (status == B_OK) {
-			// the direct route has no address to send from
-			status = domain->address_module->update_to(buffer->source,
-				multicastAddress->local);
-			if (status != B_OK)
-				put_route(domain, route);
-		}
-		((InterfaceAddress*)multicastAddress)->ReleaseReference();
-	} else if (protocol != NULL && protocol->socket != NULL
+	// SO_BINDTODEVICE wins over IP_MULTICAST_IF, as on Linux. Otherwise the
+	// domain protocol decides on which interface multicast datagrams go out:
+	// the routing table would send them through the default route instead.
+	if (protocol != NULL && protocol->socket != NULL
 		&& protocol->socket->bound_to_device != 0) {
 		status = get_device_route(domain, protocol->socket->bound_to_device,
 			&route);
-	} else
-		status = get_buffer_route(domain, buffer, &route);
+	} else {
+		net_interface_address* multicastAddress = NULL;
+		net_protocol* domainProtocol = protocol;
+		while (domainProtocol != NULL
+			&& domainProtocol->module != domain->module)
+			domainProtocol = domainProtocol->next;
+		if (domainProtocol != NULL
+			&& domain->module->get_multicast_interface_address != NULL) {
+			status = domain->module->get_multicast_interface_address(
+				domainProtocol, buffer->destination, &multicastAddress);
+			if (status != B_OK)
+				return status;
+		}
+
+		if (multicastAddress != NULL) {
+			status = get_device_route(domain,
+				multicastAddress->interface->device->index, &route);
+			if (status == B_OK) {
+				// the direct route has no address to send from
+				status = domain->address_module->update_to(buffer->source,
+					multicastAddress->local);
+				if (status != B_OK)
+					put_route(domain, route);
+			}
+			((InterfaceAddress*)multicastAddress)->ReleaseReference();
+		} else
+			status = get_buffer_route(domain, buffer, &route);
+	}
 
 	TRACE("  route status: %s\n", strerror(status));
 
