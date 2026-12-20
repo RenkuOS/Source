@@ -35,6 +35,7 @@
 #include <disk_device_manager/KDiskSystem.h>
 #include <disk_device_manager/KPartitionVisitor.h>
 #include <driver_settings.h>
+#include <drivers/zram.h>
 #include <fs/fd.h>
 #include <fs/KPath.h>
 #include <fs_info.h>
@@ -87,7 +88,6 @@
 
 
 static const char* const kDefaultSwapPath = "/var/swap";
-static const char* const kZramDevicePath = "/dev/disk/virtual/zram/0/raw";
 
 struct swap_file : DoublyLinkedListLinkImpl<swap_file> {
 	int				fd;
@@ -1721,7 +1721,7 @@ swap_init_post_modules()
 			true);
 		unload_driver_settings(settings);
 		if (zram) {
-			status_t error = swap_file_add(kZramDevicePath);
+			status_t error = swap_file_add(ZRAM_DEVICE_PATH);
 			dprintf("%s: zram swap: %s\n", __func__, strerror(error));
 		}
 	}

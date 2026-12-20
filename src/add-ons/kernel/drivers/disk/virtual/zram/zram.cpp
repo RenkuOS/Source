@@ -554,8 +554,12 @@ configured_size()
 
 	if (void* handle = load_driver_settings("zram")) {
 		const char* value = get_driver_parameter(handle, "size", NULL, NULL);
-		if (value != NULL)
-			size = strtoll(value, NULL, 10) * 1024 * 1024;
+		if (value != NULL) {
+			// in MiB; clamped first, so that it can't overflow
+			size = std::min((off_t)strtoll(value, NULL, 10),
+				kMaxSize / 1024 / 1024)
+				* 1024 * 1024;
+		}
 		unload_driver_settings(handle);
 	}
 	// More than RAM can't be backed even if everything compressed well,
@@ -579,9 +583,29 @@ dump_zram(int /*argc*/, char** /*argv*/)
 //	#pragma mark - driver
 
 
+/*!	Whether "zram true" is in the virtual_memory settings, where the swap
+	code reads it: without it, there is no device to take memory or to show
+	up as a disk.
+*/
+static bool
+zram_enabled()
+{
+	void* settings = load_driver_settings("virtual_memory");
+	if (settings == NULL)
+		return false;
+	const bool enabled = get_driver_boolean_parameter(settings, "zram", false,
+		true);
+	unload_driver_settings(settings);
+	return enabled;
+}
+
+
 static float
 zram_supports_device(device_node* parent)
 {
+	if (!zram_enabled())
+		return -1;
+
 	const char* bus = NULL;
 	if (sDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false)
 			== B_OK
