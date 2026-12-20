@@ -1078,6 +1078,14 @@ TFilePanel::RestoreWindowState(AttributeStreamNode* node)
 }
 
 
+// Not a using declaration: gcc 2.95 refuses one next to an overload.
+void
+TFilePanel::SaveWindowState(BMessage& message) const
+{
+	_inherited::SaveWindowState(message);
+}
+
+
 /*!	Saves the frame without the room an application left for views of its
 	own, which it adds again when it shows the panel.
 */
