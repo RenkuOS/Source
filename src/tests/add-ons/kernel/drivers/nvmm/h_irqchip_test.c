@@ -2,8 +2,16 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 RenkuOS Contributors
  * All rights reserved.
+ *
+ * Host-runnable unit tests for NVMM vLAPIC and MSI pure logic.
+ * Build & run with:
+ *   cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+ *       -Isrc/add-ons/kernel/drivers/nvmm \
+ *       src/tests/add-ons/kernel/drivers/nvmm/h_irqchip_test.c \
+ *       -o /tmp/h_irqchip_test && /tmp/h_irqchip_test
  */
 
+#undef NDEBUG
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>

@@ -21,6 +21,15 @@
  * APIC destination matching & vLAPIC / MSI pure logic
  * ========================================================================= */
 
+/*
+ * Match an IOAPIC / MSI / IPI destination against a target vLAPIC.
+ *
+ * Physical mode (dest_mode == 0): exact match on APIC ID, or 0xFF broadcast.
+ * Logical mode (dest_mode != 0): assumes flat destination model (DFR = all
+ * ones) with guest LDR programmed as (1U << apic_id) for APIC IDs 0..7 (the
+ * layout Linux uses in flat mode). Guests that program a custom LDR or use
+ * cluster mode are not modeled here and would need LDR/DFR passed in.
+ */
 static inline bool
 nvmm_vioapic_dest_matches(uint8_t dest, uint8_t dest_mode, uint32_t apic_id)
 {
@@ -133,6 +142,11 @@ nvmm_vlapic_tdcr_divisor(uint32_t tdcr)
 	return (code == 7U) ? 1U : (2U << code);
 }
 
+/*
+ * Return the highest set vector in an 8x32-bit APIC IRR/ISR bitmap, or 0 when
+ * no qualifying vector is set (0 is the "none" sentinel: valid deliverable x86
+ * interrupt vectors are >= 16, so callers should treat 0 as absent).
+ */
 static inline uint8_t
 nvmm_vlapic_find_highest_vector(const uint32_t words[8], bool skip_below_16)
 {
