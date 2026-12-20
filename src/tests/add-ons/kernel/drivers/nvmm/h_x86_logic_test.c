@@ -14,6 +14,16 @@
 #include "nvmm_x86_logic.h"
 
 static void
+test_vmx_cpl(void)
+{
+	assert(nvmm_x86_vmx_cpl(0ULL, 0ULL, 3ULL << 5) == 0U);
+	assert(nvmm_x86_vmx_cpl(0ULL, 1ULL << 17, 3ULL << 5) == 0U);
+	assert(nvmm_x86_vmx_cpl(1ULL, 1ULL << 17, 0ULL) == 3U);
+	for (uint8_t dpl = 0; dpl < 4U; dpl++)
+		assert(nvmm_x86_vmx_cpl(1ULL, 0ULL, (uint64_t)dpl << 5) == dpl);
+}
+
+static void
 test_kvm_hypercall(void)
 {
 	/* Ring > 0 always gets -KVM_EPERM */
@@ -74,6 +84,7 @@ test_cpuid_topo_shift(void)
 int
 main(void)
 {
+	test_vmx_cpl();
 	test_kvm_hypercall();
 	test_cpuid_subleaf_mask_guard();
 	test_cpuid_topo_shift();

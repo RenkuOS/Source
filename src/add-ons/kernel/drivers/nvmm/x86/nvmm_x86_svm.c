@@ -1121,6 +1121,7 @@ svm_exit_wcr4(struct nvmm_cpu *vcpu, struct nvmm_vcpu_exit *exit)
 
 	if ((newval & ~cpudata->cr4_valid) != 0) {
 		svm_inject_gp(vcpu);
+		exit->reason = NVMM_VCPU_EXIT_NONE;
 		return;
 	}
 
@@ -2661,10 +2662,14 @@ svm_tlb_flush(struct pmap *pm)
 }
 #endif
 
-static void
+static int
 svm_machine_create(struct nvmm_machine *mach)
 {
 	struct svm_machdata *machdata;
+
+	machdata = os_mem_zalloc(sizeof(struct svm_machdata));
+	if (machdata == NULL)
+		return ENOMEM;
 
 	/* Fill in pmap info. */
 #if defined(__NetBSD__)
@@ -2676,11 +2681,11 @@ svm_machine_create(struct nvmm_machine *mach)
 	pmap->pm_tlb_flush = svm_tlb_flush;
 #endif
 
-	machdata = os_mem_zalloc(sizeof(struct svm_machdata));
 	mach->machdata = machdata;
 
 	/* Start with an hTLB flush everywhere. */
 	machdata->mach_htlb_gen = 1;
+	return 0;
 }
 
 static void

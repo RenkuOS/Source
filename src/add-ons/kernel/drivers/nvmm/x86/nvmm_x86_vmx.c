@@ -2437,9 +2437,10 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			break;
 		case VMCS_EXITCODE_VMCALL:
 			if (((struct vmx_machdata *)mach->machdata)->kvm_pv) {
-				uint8_t cpl = (uint8_t)__SHIFTOUT(
-				    vmx_vmread(VMCS_GUEST_SS_ACCESS_RIGHTS),
-				    VMX_SEG_ATTRIB_DPL);
+				uint8_t cpl = nvmm_x86_vmx_cpl(
+				    vmx_vmread(VMCS_GUEST_CR0),
+				    vmx_vmread(VMCS_GUEST_RFLAGS),
+				    vmx_vmread(VMCS_GUEST_SS_ACCESS_RIGHTS));
 				bool is_64bit =
 				    (vmx_vmread(VMCS_GUEST_IA32_EFER) &
 				    EFER_LMA) != 0 &&
@@ -3145,7 +3146,14 @@ vmx_vcpu_create(struct nvmm_machine *mach, struct nvmm_cpu *vcpu)
 	if (error)
 		goto error;
 
+#ifdef __HAIKU__
+	if (os_cpuset_init(&cpudata->htlb_want_flush) != B_OK) {
+		error = ENOMEM;
+		goto error;
+	}
+#else
 	os_cpuset_init(&cpudata->htlb_want_flush);
+#endif
 
 	/* Init the VCPU info. */
 	vmx_vcpu_init(mach, vcpu);
@@ -3164,6 +3172,7 @@ error:
 	if (cpudata->gmsr_pa) {
 		os_contigpa_free(cpudata->gmsr_pa, (vaddr_t)cpudata->gmsr, 1);
 	}
+	vcpu->cpudata = NULL;
 	os_pagemem_free(cpudata, sizeof(*cpudata));
 	return error;
 }
@@ -3289,11 +3298,15 @@ vmx_tlb_flush(struct pmap *pm)
 }
 #endif
 
-static void
+static int
 vmx_machine_create(struct nvmm_machine *mach)
 {
 	struct pmap *pmap = os_vmspace_pmap(mach->vm);
 	struct vmx_machdata *machdata;
+
+	machdata = os_mem_zalloc(sizeof(struct vmx_machdata));
+	if (machdata == NULL)
+		return ENOMEM;
 
 	/* Transform into an EPT pmap. */
 #if defined(__NetBSD__) || defined(__HAIKU__)
@@ -3304,11 +3317,11 @@ vmx_machine_create(struct nvmm_machine *mach)
 	pmap_ept_transform(pmap, vmx_ept_has_ad ? 0 : PMAP_EMULATE_AD_BITS);
 #endif
 
-	machdata = os_mem_zalloc(sizeof(struct vmx_machdata));
 	mach->machdata = machdata;
 
 	/* Start with an hTLB flush everywhere. */
 	machdata->mach_htlb_gen = 1;
+	return 0;
 }
 
 static void

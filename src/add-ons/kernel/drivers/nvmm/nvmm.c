@@ -241,13 +241,18 @@ nvmm_machine_create(struct nvmm_owner *owner,
 		goto fail_comm;
 	}
 
-	(*nvmm_impl->machine_create)(mach);
+	error = (*nvmm_impl->machine_create)(mach);
+	if (error != 0)
+		goto fail_impl;
 
 	args->machid = mach->machid;
 	nvmm_machine_put(mach);
 
 	return 0;
 
+fail_impl:
+	os_vmobj_rel(mach->commvmobj);
+	mach->commvmobj = NULL;
 fail_comm:
 	os_vmspace_destroy(mach->vm);
 	mach->vm = NULL;
