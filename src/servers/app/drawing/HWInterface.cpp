@@ -788,9 +788,14 @@ HWInterface::_CopyToFront(uint8* src, uint32 srcBPR, int32 x, int32 y,
 	int32 right, int32 bottom) const
 {
 	if (fRotation != 0) {
+		// the rotation moves the rectangle on the way to the front buffer
+		RenderingBuffer* front = FrontBuffer();
+		_FrontBufferChanged(0, 0, front->Width() - 1, front->Height() - 1);
 		_CopyToFrontRotated(src, srcBPR, x, y, right, bottom);
 		return;
 	}
+
+	_FrontBufferChanged(x, y, right, bottom);
 
 	RenderingBuffer* frontBuffer = FrontBuffer();
 

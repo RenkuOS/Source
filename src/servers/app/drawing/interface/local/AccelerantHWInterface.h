@@ -94,11 +94,14 @@ public:
 	virtual	status_t			CopyBackToFront(const BRect& frame);
 	virtual	status_t			PresentRegion(const BRegion& region);
 	virtual	void				SetPageFlipping(bool enable);
+	virtual	void				SetDamageReporting(bool complete);
 
 protected:
 	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);
 
 	virtual	void				_DrawCursor(IntRect area) const;
+	virtual	void				_FrontBufferChanged(int32 left, int32 top,
+									int32 right, int32 bottom) const;
 
 private:
 			int					_OpenGraphicsDevice(int deviceNumber);
@@ -161,6 +164,10 @@ private:
 			get_brightness		fAccGetBrightness;
 
 			update_connected_displays fAccUpdateConnectedDisplays;
+
+			// damage reporting hooks
+			accelerant_flush_region	fAccFlushRegion;
+			accelerant_set_damage_reporting fAccSetDamageReporting;
 			thread_id			fDisplayThread;
 			sem_id				fDisplayQuitSem;
 			bool				fInternalPanelOn;

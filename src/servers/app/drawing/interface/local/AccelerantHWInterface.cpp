@@ -135,6 +135,8 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fAccGetBrightness(NULL),
 
 	fAccUpdateConnectedDisplays(NULL),
+	fAccFlushRegion(NULL),
+	fAccSetDamageReporting(NULL),
 	fDisplayThread(-1),
 	fDisplayQuitSem(-1),
 	fInternalPanelOn(true),
@@ -447,6 +449,14 @@ AccelerantHWInterface::_SetupDefaultHooks()
 	fAccSetBrightness = (set_brightness)fAccelerantHook(B_SET_BRIGHTNESS, NULL);
 	fAccUpdateConnectedDisplays = (update_connected_displays)fAccelerantHook(
 		B_UPDATE_CONNECTED_DISPLAYS, NULL);
+
+	// damage reporting
+	fAccFlushRegion = (accelerant_flush_region)fAccelerantHook(
+		B_ACCELERANT_FLUSH_REGION, NULL);
+	fAccSetDamageReporting = (accelerant_set_damage_reporting)fAccelerantHook(
+		B_ACCELERANT_SET_DAMAGE_REPORTING, NULL);
+	if (fAccFlushRegion == NULL)
+		fAccSetDamageReporting = NULL;
 
 	return B_OK;
 }
@@ -1717,6 +1727,38 @@ void
 AccelerantHWInterface::_CopyBackToFront(/*const*/ BRegion& region)
 {
 	return HWInterface::_CopyBackToFront(region);
+}
+
+
+void
+AccelerantHWInterface::SetDamageReporting(bool complete)
+{
+	if (fAccSetDamageReporting != NULL)
+		fAccSetDamageReporting(complete);
+}
+
+
+void
+AccelerantHWInterface::_FrontBufferChanged(int32 left, int32 top,
+	int32 right, int32 bottom) const
+{
+	if (fAccFlushRegion == NULL)
+		return;
+
+	// fill_rect_params are 16 bit and constrained to the virtual screen
+	RenderingBuffer* front = FrontBuffer();
+	int32 maxX = std::min((int32)front->Width() - 1, (int32)UINT16_MAX);
+	int32 maxY = std::min((int32)front->Height() - 1, (int32)UINT16_MAX);
+	left = std::max(left, (int32)0);
+	top = std::max(top, (int32)0);
+	right = std::min(right, maxX);
+	bottom = std::min(bottom, maxY);
+	if (left > right || top > bottom)
+		return;
+
+	fill_rect_params rect = { (uint16)left, (uint16)top, (uint16)right,
+		(uint16)bottom };
+	fAccFlushRegion(&rect, 1);
 }
 
 
