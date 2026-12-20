@@ -3678,6 +3678,41 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			break;
 		}
 
+		case AS_SET_3D_OVERLAY:
+		{
+			// RenkuOS: hardware composition layer registration.
+			int32 clientToken = -1;
+			uint32 scanoutToken = 0;
+			uint32 srcWidth = 0;
+			uint32 srcHeight = 0;
+			uint32 flags = 0;
+			BRect viewFrame;
+			status_t status = link.Read<int32>(&clientToken);
+			if (status == B_OK)
+				status = link.Read<uint32>(&scanoutToken);
+			if (status == B_OK)
+				status = link.Read<uint32>(&srcWidth);
+			if (status == B_OK)
+				status = link.Read<uint32>(&srcHeight);
+			if (status == B_OK)
+				status = link.Read<uint32>(&flags);
+			if (status == B_OK)
+				status = link.Read<BRect>(&viewFrame);
+
+			bool active = false;
+			if (status == B_OK) {
+				status = fDesktop->SetWindowHardwareOverlay3D(clientToken,
+					fClientTeam, scanoutToken, srcWidth, srcHeight, flags,
+					viewFrame, active);
+			}
+
+			fLink.StartMessage(status);
+			if (status == B_OK)
+				fLink.Attach<uint8>(active ? 1 : 0);
+			fLink.Flush();
+			break;
+		}
+
 		case AS_SCREEN_OBSERVER_START:
 		{
 			// RenkuOS: start following changes to the screen. The first

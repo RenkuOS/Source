@@ -8,6 +8,7 @@
 
 #include <vector>
 
+#include <Accelerant.h>
 #include <GraphicsDefs.h>
 #include <Locker.h>
 #include <OS.h>
@@ -18,6 +19,7 @@
 
 
 class Desktop;
+class HWInterface;
 class RenderingBuffer;
 class Window;
 class WindowWobble;
@@ -49,6 +51,10 @@ public:
 			// Notes what has to be drawn again. This can be called from
 			// anywhere, and doesn't wait for anything.
 			void				Composite(const BRegion& damage);
+
+			// Schedules a hardware layer-only update (swapchain flip or
+			// same-token poke) without re-compositing unchanged 2D pixels.
+			void				SyncOverlaysOnly();
 
 			// The frame that will show what is passed to Composite() from now
 			// on. Windows hear about each frame through FramePresented().
@@ -116,6 +122,7 @@ private:
 				// The parts drawn by themselves, for a window that isn't
 				// wobbling
 				BRegion			opaque;
+				BRegion			underlayPunch;
 				BRegion			clear;
 				BRegion			edge;
 				// Where what is behind is blurred first, and the part that is
@@ -125,14 +132,39 @@ private:
 				uint8			tintAlpha;
 			};
 
+			struct PendingOverlays {
+				static const uint32 kMax = 32;
+				accelerant_layer layers[kMax];
+				team_id			teams[kMax];
+				uint32			count;
+				bool			dirty;
+				PendingOverlays() : count(0), dirty(false) {}
+			};
+
 	static	status_t			_ThreadEntry(void* data);
 			void				_Run();
 			void				_WaitForFrame();
-			void				_CompositeDamage(BRegion* present = NULL);
+			void				_CompositeDamage(BRegion* present = NULL,
+									PendingOverlays* pendingOverlays = NULL);
 			void				_Composite(const BRegion& damage,
 									const BRegion& moved,
-									BRegion* present = NULL);
-			void				_Present(const BRegion& region);
+									BRegion* present = NULL,
+									PendingOverlays* pendingOverlays = NULL);
+			void				_Present(const BRegion& region,
+									const PendingOverlays* pendingOverlays);
+			void				_CollectOverlaysOnly(
+									PendingOverlays* pendingOverlays);
+			uint32				_CollectHardware3DOverlays(
+									HWInterface* interface,
+									RenderingBuffer* target,
+									accelerant_layer* outLayers,
+									team_id* outTeams, uint32 maxOut,
+									BRegion& underlayRegion);
+			void				_CommitPendingLayers(HWInterface* interface,
+									const accelerant_layer* layers,
+									const team_id* teams, uint32 count);
+			void				_PunchUnderlay(RenderingBuffer* target,
+									const BRegion& region);
 
 	static	status_t			_HelperEntry(void* data);
 			void				_Help();
@@ -217,6 +249,7 @@ private:
 private:
 			Desktop*			fDesktop;
 			BLocker				fLock;
+			BLocker				fPresentLock;
 
 			BLocker				fDamageLock;
 			BRegion				fDamage;
@@ -224,6 +257,7 @@ private:
 			BRegion				fMoved;
 			uint32				fFrame;
 			bool				fWakePending;
+			bool				fOverlaysOnlyDirty;
 			sem_id				fWakeSem;
 			thread_id			fThread;
 			volatile bool		fQuit;
@@ -257,6 +291,8 @@ private:
 			uint8				fGlass;
 			uint8				fGlassOpacity;
 			bool				fBandHasGlass;
+			bool				fUnderlayAlpha;
+			bool				fPrevUnderlayAlpha;
 			// The windows that may have glass, from the front to the back,
 			// as found by _GetGlassDamage()
 			std::vector<GlassWindow>

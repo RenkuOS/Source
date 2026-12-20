@@ -21,6 +21,7 @@
 
 #include "Desktop.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -2350,6 +2351,46 @@ Desktop::BeginWindowDrag(int32 clientToken, team_id team)
 		return B_NOT_ALLOWED;
 
 	return window->BeginDrag(fLastMousePosition) ? B_OK : B_NOT_ALLOWED;
+}
+
+
+status_t
+Desktop::SetWindowHardwareOverlay3D(int32 clientToken, team_id team,
+	uint32 scanoutToken, uint32 srcWidth, uint32 srcHeight, uint32 flags,
+	const BRect& viewFrameInWindow, bool& outActive)
+{
+	AutoReadLocker _(fWindowLock);
+	outActive = false;
+
+	Window* window = FindWindowByClientToken(clientToken, team);
+	if (window == NULL)
+		return B_BAD_VALUE;
+
+	if (scanoutToken == 0) {
+		window->ClearHardwareOverlay3D();
+		return B_OK;
+	}
+
+	if (srcWidth == 0 || srcHeight == 0 || srcWidth > 8192 || srcHeight > 8192)
+		return B_BAD_VALUE;
+
+	if (!isfinite(viewFrameInWindow.left) || !isfinite(viewFrameInWindow.top)
+		|| !isfinite(viewFrameInWindow.right)
+		|| !isfinite(viewFrameInWindow.bottom)) {
+		return B_BAD_VALUE;
+	}
+
+	// Sanitize client layer flags: unprivileged apps may only pass approved
+	// external-buffer handle and pixel-format bits.
+	static const uint32 kOverlayFlagScanoutToken = (1U << 2);
+	static const uint32 kOverlayFlagFormatRGBA8888 = (1U << 3);
+	uint32 safeFlags = kOverlayFlagScanoutToken
+		| (flags & kOverlayFlagFormatRGBA8888);
+
+	window->SetHardwareOverlay3D(scanoutToken, srcWidth, srcHeight, safeFlags,
+		viewFrameInWindow);
+	outActive = window->IsHardwareOverlay3DActive();
+	return B_OK;
 }
 
 
