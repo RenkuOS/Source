@@ -1378,8 +1378,17 @@ AccelerantHWInterface::Resume()
 		}
 	}
 
-	if (restoreMode)
-		return SetMode(modeToRestore);
+	if (restoreMode) {
+		status_t modeStatus = SetMode(modeToRestore);
+		if (modeStatus != B_OK) {
+			AutoWriteLocker _(this);
+			if (fDisplayMode.virtual_width == 0
+				&& fDisplayMode.virtual_height == 0) {
+				fDisplayMode = modeToRestore;
+			}
+		}
+		return modeStatus;
+	}
 	return B_OK;
 }
 

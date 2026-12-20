@@ -174,7 +174,6 @@ enum {
 	AS_SET_DPMS,
 	AS_GET_DPMS_STATE,
 	AS_GET_DPMS_CAPABILITIES,
-	AS_SET_DISPLAY_SUSPENDED,
 
 	AS_SCREEN_SET_BRIGHTNESS,
 	AS_SCREEN_GET_BRIGHTNESS,
@@ -420,6 +419,12 @@ enum {
 // and replies B_OK if the window now follows the pointer.
 enum {
 	AS_BEGIN_WINDOW_DRAG		= 'RSwd',
+};
+
+// RenkuOS: suspend or resume the display via optional accelerant power hooks.
+// Root-only; takes a bool (suspended) and replies with status_t.
+enum {
+	AS_SET_DISPLAY_SUSPENDED	= 'RSds',
 };
 
 // bitmap allocation flags
