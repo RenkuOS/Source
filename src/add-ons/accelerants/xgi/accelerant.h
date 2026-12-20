@@ -44,13 +44,15 @@
  *
  * SPDX-License-Identifier: BSD-3-Clause
  *
- * This header documents hardware behavior described in the XFree86/X.Org
- * xf86-video-xgi reference driver (vendored under refcode/ in the haiku
- * fork this driver was ported from; see Ported-from trailers on the
- * commit that introduced it) - specifically refcode/xgi_accel.h and
- * refcode/xgi_cursor.c, licensed by Alan Hourihane/Thomas Winischhofer
- * under the XFree86 License and BSD-3-Clause respectively; refcode/
- * xgi_dac.c, licensed BSD-3-Clause by Thomas Winischhofer except for
+ * This header documents hardware behavior described in the upstream
+ * XFree86/X.Org xf86-video-xgi reference driver
+ * (https://gitlab.freedesktop.org/xorg/driver/xf86-video-xgi; not
+ * vendored in this tree, nor in the haiku fork this driver was ported
+ * from - see Ported-from trailers on the commit that introduced it) -
+ * specifically xgi_accel.h and xgi_cursor.c, licensed by Alan
+ * Hourihane/Thomas Winischhofer under the XFree86 License and
+ * BSD-3-Clause respectively; xgi_dac.c, licensed BSD-3-Clause by
+ * Thomas Winischhofer except for
  * compute_vclk()/XGICalcClock(), which it separately attributes to Alan
  * Hourihane under the XFree86 License - without copying code or data
  * tables from them. This driver/accelerant module as a whole is
@@ -153,7 +155,7 @@
 #define XGI_STATUS_2D_IDLE		0x80000000
 
 /* 2D engine command queue (ring buffer in VRAM) control registers -
- * refcode/xgi_accel.h. The BitBlt registers (XGI_BR_*) are never poked
+ * xf86-video-xgi's xgi_accel.h. The BitBlt registers (XGI_BR_*) are never poked
  * directly; each "register write" is a (header, value) pair pushed into
  * the ring at SharedInfo::cmdQueue.swWP, see Engine.cpp:xgi_queue_push(). */
 #define XGI_REG_CMDQUEUE_BASE	0x85C0	/* ring buffer VRAM offset (set once at init) */
@@ -175,7 +177,7 @@
  * (AND, XOR) planes - see Cursor.cpp:xgi_build_cursor_bitmap() for the
  * derivation (traced against Xorg's xf86HWCurs.c, which implements the
  * HARDWARE_CURSOR_* flags declared for this chip in
- * refcode/xgi_cursor.c:198-204). Mask-plane-first is what that trace
+ * xf86-video-xgi's xgi_cursor.c:198-204). Mask-plane-first is what that trace
  * gives for XGI's flag combination; kept as a #define rather than
  * hardcoded in case a detail doesn't hold on actual silicon. */
 #define XGI_CURSOR_SWAP_PLANES	1
@@ -297,7 +299,7 @@ void		out_att(uint8 index, uint8 val);
 void		out_misc(uint8 val);
 
 /* PLL (VCLK) divider calculation - Pll.cpp. Porting of compute_vclk()/
- * XGICalcClock() from refcode/xgi_dac.c. */
+ * XGICalcClock() from xf86-video-xgi's xgi_dac.c. */
 struct XgiPllParams {
 	uint8	sr2b;
 	uint8	sr2c;

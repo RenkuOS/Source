@@ -44,9 +44,13 @@
  *
  * SPDX-License-Identifier: BSD-3-Clause AND HPND
  *
- * init_command_queue() below ports Volari_InitCmdQueue()
- * (refcode/xgi_accel.c:106-257), which is Copyright (C) 1998, 1999 by
- * Alan Hourihane, Wigan, England (parts Copyright (C) 2001-2004 Thomas
+ * init_command_queue() below ports Volari_InitCmdQueue() from the
+ * upstream XFree86/X.Org xf86-video-xgi reference driver
+ * (https://gitlab.freedesktop.org/xorg/driver/xf86-video-xgi; not
+ * vendored in this tree, nor in the haiku fork this driver was ported
+ * from - see Ported-from trailers on the commit that introduced it),
+ * xgi_accel.c:106-257, which is Copyright (C) 1998, 1999 by Alan
+ * Hourihane, Wigan, England (parts Copyright (C) 2001-2004 Thomas
  * Winischhofer). Upstream's own comment calls this "the XFree86
  * license," but that line was added in 2006 - three years after
  * XFree86 introduced a materially different "License 1.1" with a
@@ -54,16 +58,12 @@
  * actually written in 1998-99, reproduced below, predates and lacks
  * that clause: it is the license SPDX catalogs as HPND, not
  * XFree86-1.1. The XGI_WAIT_VRETRACE ioctl ports
- * vWaitCRT1VerticalRetrace() (refcode/xgi_dac.c:633-657), and
- * VOLARI_CURSOR_SHAPE_SIZE/maxPixelClock reference refcode/xgi.h:453
- * and the compute_vclk() range (refcode/xgi_dac.c:66-167); those are
- * Copyright (C) 2001-2004 Thomas Winischhofer and licensed
- * BSD-3-Clause. All of the above is from the XFree86/X.Org
- * xf86-video-xgi reference driver vendored under refcode/ in the haiku
- * fork this driver was ported from (see Ported-from trailers on the
- * commit that introduced it). Neither license is MIT (an earlier
- * commit in this module's history mistakenly declared the whole module
- * MIT-licensed; it is not).
+ * vWaitCRT1VerticalRetrace() (xgi_dac.c:633-657), and
+ * VOLARI_CURSOR_SHAPE_SIZE/maxPixelClock reference xgi.h:453 and the
+ * compute_vclk() range (xgi_dac.c:66-167); those are Copyright (C)
+ * 2001-2004 Thomas Winischhofer and licensed BSD-3-Clause. Neither
+ * license is MIT (an earlier commit in this module's history
+ * mistakenly declared the whole module MIT-licensed; it is not).
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -87,7 +87,7 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *
- * The HPND license notice governing refcode/xgi_accel.c (Copyright
+ * The HPND license notice governing xf86-video-xgi's xgi_accel.c (Copyright
  * (C) 1998, 1999 by Alan Hourihane, Wigan, England; parts Copyright (C)
  * 2001-2004 Thomas Winischhofer; written by Alan Hourihane, Mike
  * Chapman, Juanjo Santamarta, Mitani Hiroshi, David Thomas, Thomas
@@ -268,17 +268,18 @@ unlock_and_detect_vram(DeviceInfo& device, uint32& frameBufferSize)
 		memConfig, frameBufferSize / (1024 * 1024));
 }
 
-#define VOLARI_CURSOR_SHAPE_SIZE	(64 * 64 * 4)	/* refcode/xgi.h:453 */
+#define VOLARI_CURSOR_SHAPE_SIZE	(64 * 64 * 4)	/* xf86-video-xgi's xgi.h:453 */
 
 /*
- * Porting of Volari_InitCmdQueue (refcode/xgi_accel.c:106-257). The Volari
- * BitBlt engine is fed through a ring buffer in VRAM, not direct MMIO
- * register pokes - see the SharedInfo::cmdQueue comment in
+ * Porting of Volari_InitCmdQueue (xf86-video-xgi's xgi_accel.c:106-257).
+ * The Volari BitBlt engine is fed through a ring buffer in VRAM, not
+ * direct MMIO register pokes - see the SharedInfo::cmdQueue comment in
  * DriverInterface.h for why this turned out to matter for the cursor too.
  *
- * refcode distinguishes PCI_CHIP_XGIXG20 (64-bit/2-word queue entries) from
- * every other chip (128-bit/4-word entries, with 2 GR_NIL_CMD padding
- * words). The refcode table only lists XG20 and XG40 explicitly; XG21/XG27
+ * xf86-video-xgi distinguishes PCI_CHIP_XGIXG20 (64-bit/2-word queue
+ * entries) from every other chip (128-bit/4-word entries, with 2
+ * GR_NIL_CMD padding words). That project's table only lists XG20 and
+ * XG40 explicitly; XG21/XG27
  * are newer revisions of the same "Z" lineage as XG20 and are assumed to
  * share its entry format here, while XG40/41/42/47 ("V" lineage) use the
  * 4-word format - this assumption is verified on real hardware for XG20
@@ -559,7 +560,7 @@ init_device(DeviceInfo& device)
 	device.sharedInfo->device = device.pciInfo.device;
 	device.sharedInfo->function = device.pciInfo.function;
 	/* Limit intrinsic to the PLL divider search (compute_vclk range,
-	 * refcode/xgi_dac.c:66-167); not chip-family dependent. */
+	 * xf86-video-xgi's xgi_dac.c:66-167); not chip-family dependent. */
 	device.sharedInfo->maxPixelClock = 250000;
 
 	device.sharedInfo->colorSpaceCount = 3;
@@ -880,8 +881,8 @@ device_ioctl(void* cookie, uint32 msg, void* buf, size_t len)
 			if (wv.magic != XGI_PRIVATE_DATA_MAGIC)
 				return B_BAD_VALUE;
 
-			/* Porting of vWaitCRT1VerticalRetrace() (refcode/xgi_dac.c:
-			 * 633-657): wait for a full retrace cycle (not yet in retrace
+			/* Porting of vWaitCRT1VerticalRetrace() (xf86-video-xgi's
+			 * xgi_dac.c:633-657): wait for a full retrace cycle (not yet in retrace
 			 * -> enters retrace -> exits retrace) via the standard VGA
 			 * Input Status 1 register, bit 3 (IS_BIT_VERT_ACTIVE). Done
 			 * here in-kernel, with a single direct in8() per poll, instead

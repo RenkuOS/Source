@@ -45,11 +45,12 @@
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * This header documents hardware behavior (register layout, cmdQueue
- * design) described in the XFree86/X.Org xf86-video-xgi reference driver
- * (vendored under refcode/ in the haiku fork this driver was ported
- * from; see Ported-from trailers on the commit that introduced it),
- * specifically refcode/xgi_accel.c, licensed by Alan Hourihane and
- * others under the XFree86 License - without copying code or data
+ * design) described in the upstream XFree86/X.Org xf86-video-xgi
+ * reference driver (https://gitlab.freedesktop.org/xorg/driver/
+ * xf86-video-xgi; not vendored in this tree, nor in the haiku fork this
+ * driver was ported from - see Ported-from trailers on the commit that
+ * introduced it) - specifically xgi_accel.c, licensed by Alan Hourihane
+ * and others under the XFree86 License - without copying code or data
  * tables from it. This driver/accelerant module as a whole is licensed
  * BSD-3-Clause; see DisplayModes.cpp, Pll.cpp, Engine.cpp and driver.cpp
  * for the specific ported algorithms/tables and their exact upstream
@@ -271,7 +272,8 @@ struct SharedInfo {
 		uint32		count;
 	} engine;
 
-	/* 2D engine command queue (Volari_InitCmdQueue in refcode/xgi_accel.c).
+	/* 2D engine command queue (Volari_InitCmdQueue in xf86-video-xgi's
+	 * xgi_accel.c).
 	 * The Volari BitBlt engine does not accept direct MMIO pokes to its
 	 * BR(x) registers - commands are submitted through a ring buffer in
 	 * VRAM, with the engine told where that ring lives via MMIO 0x85C0.

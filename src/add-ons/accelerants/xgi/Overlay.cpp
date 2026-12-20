@@ -45,7 +45,8 @@
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * This file is original to this driver/accelerant port, not ported from
- * refcode/. It is licensed BSD-3-Clause along with the rest of this
+ * the upstream xf86-video-xgi reference driver. It is licensed
+ * BSD-3-Clause along with the rest of this
  * module; see DriverInterface.h for this module's full provenance notes
  * (an earlier commit in this module's history mistakenly declared the
  * whole module MIT-licensed; it is not).
