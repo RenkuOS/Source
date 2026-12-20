@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <stack>
 
+#include "CompositionLayers.h"
 #include "DrawState.h"
 #include "GlyphLayoutEngine.h"
 #include "Painter.h"
@@ -1405,10 +1406,50 @@ DrawingEngine::ReadBitmap(ServerBitmap* bitmap, bool drawCursor, BRect bounds,
 	bounds = bounds & clip;
 	AutoFloatingOverlaysHider _(fGraphicsCard, bounds);
 
-	status_t result = bitmap->ImportBits(buffer->Bits(), buffer->BitsLength(),
-		buffer->BytesPerRow(), buffer->ColorSpace(),
-		bounds.LeftTop(), BPoint(0, 0),
-		bounds.IntegerWidth() + 1, bounds.IntegerHeight() + 1);
+	status_t result = B_ERROR;
+	if (fGraphicsCard->HasActiveCompositionLayers()
+		&& fGraphicsCard->Rotation() == 0 && bounds.IsValid()) {
+		int32 left = (int32)bounds.left;
+		int32 top = (int32)bounds.top;
+		int32 captureW = bounds.IntegerWidth() + 1;
+		int32 captureH = bounds.IntegerHeight() + 1;
+		if (left >= 0 && top >= 0 && captureW > 0 && captureH > 0
+			&& (uint32)left + (uint32)captureW <= buffer->Width()
+			&& (uint32)top + (uint32)captureH <= buffer->Height()
+			&& (uint32)left + (uint32)captureW <= 65536U
+			&& (uint32)top + (uint32)captureH <= 65536U
+			&& (uint32)captureW <= RENKU_CAPTURE_MAX_WIDTH
+			&& (uint32)captureH <= RENKU_CAPTURE_MAX_HEIGHT) {
+			uint32 rowBytes = (uint32)captureW * 4U;
+			uint64 totalBytes = (uint64)rowBytes * (uint64)captureH;
+			if (totalBytes <= RENKU_CAPTURE_MAX_BYTES
+				&& totalBytes <= (uint64)(~(size_t)0)) {
+				uint8* captured = new(std::nothrow) uint8[(size_t)totalBytes];
+				if (captured != NULL) {
+					fill_rect_params source;
+					source.left = (uint16)left;
+					source.top = (uint16)top;
+					source.right = (uint16)(left + captureW - 1);
+					source.bottom = (uint16)(top + captureH - 1);
+					if (fGraphicsCard->CaptureFrame(captured, rowBytes, source,
+							(uint32)captureW, (uint32)captureH, B_RGB32)
+							== B_OK) {
+						result = bitmap->ImportBits(captured,
+							(size_t)totalBytes, rowBytes, B_RGB32,
+							BPoint(0, 0), BPoint(0, 0), captureW, captureH);
+					}
+					delete[] captured;
+				}
+			}
+		}
+	}
+
+	if (result != B_OK) {
+		result = bitmap->ImportBits(buffer->Bits(), buffer->BitsLength(),
+			buffer->BytesPerRow(), buffer->ColorSpace(),
+			bounds.LeftTop(), BPoint(0, 0),
+			bounds.IntegerWidth() + 1, bounds.IntegerHeight() + 1);
+	}
 
 	if (drawCursor) {
 		ServerCursorReference cursorRef = fGraphicsCard->Cursor();

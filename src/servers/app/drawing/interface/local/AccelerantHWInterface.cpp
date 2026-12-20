@@ -163,6 +163,8 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fAccGetLayerCapabilities(NULL),
 	fAccValidateLayerBuffer(NULL),
 	fAccCommitLayers(NULL),
+	fAccCaptureFrame(NULL),
+	fCommittedLayerCount(0),
 
 	fModeCount(0),
 	fModeList(NULL),
@@ -508,6 +510,9 @@ AccelerantHWInterface::_UpdateHooksAfterModeChange()
 			B_ACCELERANT_VALIDATE_LAYER_BUFFER, NULL);
 	fAccCommitLayers = (accelerant_commit_layers)fAccelerantHook(
 		B_ACCELERANT_COMMIT_LAYERS, NULL);
+	fAccCaptureFrame = (accelerant_capture_frame)fAccelerantHook(
+		B_ACCELERANT_CAPTURE_FRAME, NULL);
+	atomic_set(&fCommittedLayerCount, 0);
 	memset(&fLayerCaps, 0, sizeof(fLayerCaps));
 	if (composition_layers_hooks_usable(fAccGetLayerCapabilities != NULL,
 			fAccValidateLayerBuffer != NULL, fAccCommitLayers != NULL)) {
@@ -542,6 +547,13 @@ AccelerantHWInterface::Shutdown()
 	}
 
 	if (fAccelerantHook != NULL) {
+		fAccGetLayerCapabilities = NULL;
+		fAccValidateLayerBuffer = NULL;
+		fAccCommitLayers = NULL;
+		fAccCaptureFrame = NULL;
+		atomic_set(&fCommittedLayerCount, 0);
+		memset(&fLayerCaps, 0, sizeof(fLayerCaps));
+
 		uninit_accelerant uninitAccelerant
 			= (uninit_accelerant)fAccelerantHook(B_UNINIT_ACCELERANT, NULL);
 		if (uninitAccelerant != NULL)
@@ -1656,8 +1668,12 @@ AccelerantHWInterface::CommitLayers(const accelerant_layer* layers,
 			sizeof(accelerant_layer), NULL, NULL, count,
 			validate_layer_adapter, commit_layers_adapter, &context,
 			sequencePtr, B_NOT_SUPPORTED, B_BAD_VALUE, B_PERMISSION_DENIED);
-		if (status == B_OK && _sequence != NULL)
-			*_sequence = sequence;
+		if (status == B_OK) {
+			if (count == 0)
+				atomic_set(&fCommittedLayerCount, 0);
+			if (_sequence != NULL)
+				*_sequence = sequence;
+		}
 		return status;
 	}
 
@@ -1745,9 +1761,73 @@ AccelerantHWInterface::CommitLayers(const accelerant_layer* layers,
 		front->Height(), sizeof(accelerant_layer), descs.Get(), teams.Get(),
 		count, validate_layer_adapter, commit_layers_adapter, &context,
 		sequencePtr, B_NOT_SUPPORTED, B_BAD_VALUE, B_PERMISSION_DENIED);
-	if (status == B_OK && _sequence != NULL)
-		*_sequence = sequence;
+	if (status == B_OK) {
+		atomic_set(&fCommittedLayerCount, (int32)count);
+		if (_sequence != NULL)
+			*_sequence = sequence;
+	}
 	return status;
+}
+
+
+bool
+AccelerantHWInterface::SupportsCompositionLayers() const
+{
+	return fAccCommitLayers != NULL && fAccValidateLayerBuffer != NULL
+		&& fLayerCaps.max_layers > 0;
+}
+
+
+bool
+AccelerantHWInterface::SupportsUnderlayLayers() const
+{
+	return SupportsCompositionLayers()
+		&& (fLayerCaps.flags & B_ACCELERANT_LAYER_CAP_UNDERLAY) != 0;
+}
+
+
+bool
+AccelerantHWInterface::HasActiveCompositionLayers() const
+{
+	return atomic_get(&fCommittedLayerCount) > 0;
+}
+
+
+status_t
+AccelerantHWInterface::CaptureFrame(void* buffer, uint32 bytesPerRow,
+	const fill_rect_params& source, uint32 width, uint32 height,
+	color_space space)
+{
+	if (fAccCaptureFrame == NULL)
+		return B_NOT_SUPPORTED;
+
+	RenderingBuffer* front = FrontBuffer();
+	if (front == NULL)
+		return B_NO_INIT;
+
+	composition_rect srcRect;
+	srcRect.left = source.left;
+	srcRect.top = source.top;
+	srcRect.right = source.right;
+	srcRect.bottom = source.bottom;
+
+	bool supportedSpace = (space == B_RGB32 || space == B_RGBA32);
+	if (!composition_capture_request_valid(sizeof(accelerant_capture_request),
+			sizeof(accelerant_capture_request), buffer, bytesPerRow, width,
+			height, srcRect, front->Width(), front->Height(), supportedSpace)) {
+		return B_BAD_VALUE;
+	}
+
+	accelerant_capture_request request;
+	memset(&request, 0, sizeof(request));
+	request.size = sizeof(request);
+	request.buffer = buffer;
+	request.bytes_per_row = bytesPerRow;
+	request.width = width;
+	request.height = height;
+	request.space = space;
+	request.source = source;
+	return fAccCaptureFrame(&request);
 }
 
 
