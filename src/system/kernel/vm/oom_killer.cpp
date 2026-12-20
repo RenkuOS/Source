@@ -188,6 +188,22 @@ static oom_killer_notification sNotification;
 static sem_id sNotifySem = -1;
 
 
+static bool
+port_is_trusted(port_id port)
+{
+	port_info info;
+	if (port < 0 || get_port_info(port, &info) != B_OK)
+		return false;
+	Team* owner = Team::Get(info.team);
+	if (owner == NULL)
+		return false;
+	const bool trusted = is_protected(owner)
+		&& strcmp(info.name, OOM_KILLER_PORT_NAME) == 0;
+	owner->ReleaseReference();
+	return trusted;
+}
+
+
 /*!	Tells notification_server about kills. A thread of its own, since
 	writing to a port allocates and can wait for memory, which the low
 	resource manager thread must not do.
@@ -195,6 +211,7 @@ static sem_id sNotifySem = -1;
 static status_t
 oom_notifier(void* /*data*/)
 {
+	port_id trustedPort = -1;
 	while (acquire_sem(sNotifySem) == B_OK) {
 		oom_killer_notification notification;
 		{
@@ -203,20 +220,14 @@ oom_notifier(void* /*data*/)
 		}
 
 		// Only the protected team that made the port gets to hear it; port
-		// names aren't unique.
-		const port_id port = find_port(OOM_KILLER_PORT_NAME);
-		port_info info;
-		if (port < 0 || get_port_info(port, &info) != B_OK)
+		// names aren't unique. Once found, keep using that port, so another
+		// one made later with the same name can't stand in for it.
+		if (!port_is_trusted(trustedPort))
+			trustedPort = find_port(OOM_KILLER_PORT_NAME);
+		if (!port_is_trusted(trustedPort))
 			continue;
-		Team* owner = Team::Get(info.team);
-		if (owner == NULL)
-			continue;
-		const bool trusted = is_protected(owner);
-		owner->ReleaseReference();
-		if (trusted) {
-			write_port_etc(port, OOM_KILLER_TEAM_KILLED, &notification,
-				sizeof(notification), B_RELATIVE_TIMEOUT, 0);
-		}
+		write_port_etc(trustedPort, OOM_KILLER_TEAM_KILLED, &notification,
+			sizeof(notification), B_RELATIVE_TIMEOUT, 0);
 	}
 	return B_OK;
 }
@@ -307,6 +318,7 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 	count_team_memory(ramOnly);
 
 	team_id victimID = -1;
+	Team* victim = NULL;
 	off_t victimMemory = 0;
 	char victimArgs[64];
 	char victimName[B_OS_NAME_LENGTH];
@@ -327,17 +339,29 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 		if (!is_protected(team) && team->state < TEAM_STATE_SHUTDOWN) {
 			victimID = entry.team;
 			victimMemory = entry.committed;
-			TeamLocker teamLocker(team);
 			strlcpy(victimArgs, team->Args(), sizeof(victimArgs));
 			strlcpy(victimName, team->Name(), sizeof(victimName));
-			strlcpy(victimPath, team->executable_path != NULL
-				? team->executable_path : "", sizeof(victimPath));
-		}
-		team->ReleaseReference();
+			if (victim != NULL)
+				victim->ReleaseReference();
+			victim = team;
+		} else
+			team->ReleaseReference();
 	}
 
-	if (victimID < 0)
+	if (victim == NULL)
 		return;
+
+	// Only try the team lock: a thread of the victim can hold it while it
+	// waits for memory (team_allocate_user_thread() resizes an area), and
+	// that memory may be what this kill frees. Without the lock the
+	// notification just has no icon.
+	victimPath[0] = '\0';
+	if (victim->TryLock()) {
+		if (victim->executable_path != NULL)
+			strlcpy(victimPath, victim->executable_path, sizeof(victimPath));
+		victim->Unlock();
+	}
+	victim->ReleaseReference();
 
 	if (wiredFull) {
 		dprintf("oom_killer: only %" B_PRIuPHYSADDR " pages aren't wired\n",
