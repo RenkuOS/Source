@@ -1321,6 +1321,21 @@ BlockWriter::_Data(cached_block* block) const
 }
 
 
+/*!	Returns the error of a read_pos() or writev_pos() call that returned
+	\a result instead of the full size. A negative \a result comes with the
+	error in errno (in the kernel, too). A positive \a result means that the
+	device failed in the middle of the request; errno is not set then.
+*/
+static status_t
+transfer_error(ssize_t result)
+{
+	if (result < 0 && errno != B_OK)
+		return errno;
+
+	return B_IO_ERROR;
+}
+
+
 status_t
 BlockWriter::_WriteBlocks(cached_block** blocks, uint32 count)
 {
@@ -1346,12 +1361,10 @@ BlockWriter::_WriteBlocks(cached_block** blocks, uint32 count)
 
 	if (written != (ssize_t)(blockSize * count)) {
 		TB(Error(fCache, blocks[0]->block_number, "write failed", written));
-		status_t error = errno;
+		status_t error = transfer_error(written);
 		TRACE_ALWAYS("could not write back %" B_PRIu32 " blocks (start block %" B_PRIdOFF "): %s\n",
 			count, blocks[0]->block_number, strerror(error));
-		if (written < 0 && error != 0)
-			return error;
-		return B_IO_ERROR;
+		return error;
 	}
 
 	return B_OK;
@@ -2219,11 +2232,9 @@ retry:
 			cache->RemoveBlock(block);
 			TB(Error(cache, blockNumber, "read failed", bytesRead));
 
-			status_t error = errno;
+			status_t error = transfer_error(bytesRead);
 			TRACE_ALWAYS("could not read block %" B_PRIdOFF ": bytesRead: %zd,"
 				" error: %s\n", blockNumber, bytesRead, strerror(error));
-			if (error == B_OK)
-				return B_IO_ERROR;
 			return error;
 		}
 		TB(Read(cache, block));
