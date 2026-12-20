@@ -138,6 +138,9 @@ public:
 	virtual uint32				DPMSMode() = 0;
 	virtual uint32				DPMSCapabilities() = 0;
 
+	virtual status_t			Suspend() { return B_NOT_SUPPORTED; }
+	virtual status_t			Resume() { return B_NOT_SUPPORTED; }
+
 	virtual status_t			SetBrightness(float) = 0;
 	virtual status_t			GetBrightness(float*) = 0;
 
