@@ -559,8 +559,9 @@ NetworkTimeView::_InitView()
 	fSynchronizeButton = new BButton("update", B_TRANSLATE("Synchronize"),
 		new BMessage(kMsgSynchronize));
 
-	SetLayout(new SizingLayout(this));
-	BLayoutBuilder::Group<>(GroupLayout())
+	SizingLayout* layout = new SizingLayout(this);
+	SetLayout(layout);
+	BLayoutBuilder::Group<>(layout)
 		.AddGroup(B_VERTICAL, B_USE_SMALL_SPACING)
 			.AddGroup(B_HORIZONTAL, B_USE_SMALL_SPACING)
 				.Add(fServerTextControl)

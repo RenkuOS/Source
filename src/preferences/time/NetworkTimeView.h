@@ -83,6 +83,8 @@ public:
 			bool			CheckCanRevert();
 private:
 			class SizingLayout;
+			friend class SizingLayout;
+				// gcc 2.95 gives a nested class no access of its own
 
 			void			_InitView();
 			void			_UpdateServerList();
