@@ -45,12 +45,12 @@
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * xgi_wait_vertical_retrace() below ports vWaitCRT1VerticalRetrace()
- * (refcode/xgi_dac.c:633-657), called from the same places
- * Volari_ShowCursor()/Volari_HideCursor() (refcode/xgi_cursor.c) call it,
- * both from the XFree86/X.Org xf86-video-xgi reference driver vendored
- * under refcode/ in the haiku fork this driver was ported from (see
- * Ported-from trailers on the commit that introduced it). Both refcode/
- * xgi_dac.c and refcode/xgi_cursor.c are, per their own headers,
+ * (xf86-video-xgi's xgi_dac.c:633-657), called from the same places
+ * Volari_ShowCursor()/Volari_HideCursor() (xf86-video-xgi's xgi_cursor.c)
+ * call it. xf86-video-xgi (https://gitlab.freedesktop.org/xorg/driver/
+ * xf86-video-xgi; not vendored in this tree, nor in the haiku fork this
+ * driver was ported from - see Ported-from trailers on the commit that
+ * introduced it) is, per xgi_dac.c's and xgi_cursor.c's own headers,
  * copyright Thomas Winischhofer and licensed BSD-3-Clause. (An earlier
  * commit in this module's history mistakenly declared the whole module
  * MIT-licensed; it is not.)
@@ -83,12 +83,12 @@
 #include <string.h>
 
 /*
- * Porting of vWaitCRT1VerticalRetrace() (refcode/xgi_dac.c:633-657): wait
- * for a full retrace cycle (not yet in retrace -> enters retrace -> exits
- * retrace) via the standard VGA Input Status 1 register, bit 3
- * (IS_BIT_VERT_ACTIVE).
+ * Porting of vWaitCRT1VerticalRetrace() (xf86-video-xgi's
+ * xgi_dac.c:633-657): wait for a full retrace cycle (not yet in retrace
+ * -> enters retrace -> exits retrace) via the standard VGA Input Status 1
+ * register, bit 3 (IS_BIT_VERT_ACTIVE).
  *
- * The refcode calls this from Volari_ShowCursor()/Volari_HideCursor()
+ * xf86-video-xgi calls this from Volari_ShowCursor()/Volari_HideCursor()
  * (not from LoadCursorImage) - i.e. right after flipping the cursor
  * enable bit, matching xgi_show_cursor() here. If the hardware only
  * latches the enable/address bits at the next vblank, writing them
@@ -115,7 +115,7 @@ xgi_wait_vertical_retrace(void)
  * planes directly: the Xorg reference driver declares
  * HARDWARE_CURSOR_INVERT_MASK | HARDWARE_CURSOR_AND_SOURCE_WITH_MASK |
  * HARDWARE_CURSOR_SWAP_SOURCE_AND_MASK for this chip
- * (refcode/xgi_cursor.c:198-204), which describe a transform relative to
+ * (xf86-video-xgi's xgi_cursor.c:198-204), which describe a transform relative to
  * X11's own (source, mask) cursor convention - not BeOS' AND/XOR one.
  * Traced against the actual transform code (Xorg xf86HWCurs.c,
  * RealizeCursorInterleave0(), formerly xf86Cursor.c) to derive the
@@ -286,7 +286,7 @@ xgi_show_cursor(bool isVisible)
 
 	gInfo.sharedInfo->cursor.visible = isVisible;
 
-	/* refcode/xgi_cursor.c:68,82 - Volari_ShowCursor/HideCursor both wait
+	/* xf86-video-xgi's xgi_cursor.c:68,82 - Volari_ShowCursor/HideCursor both wait
 	 * for a full retrace cycle right after flipping the enable bit. */
 	xgi_wait_vertical_retrace();
 
