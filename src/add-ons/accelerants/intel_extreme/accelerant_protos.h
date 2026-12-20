@@ -52,6 +52,8 @@ void intel_set_indexed_colors(uint count, uint8 first, uint8* colorData,
 uint32 intel_dpms_capabilities(void);
 uint32 intel_dpms_mode(void);
 status_t intel_set_dpms_mode(uint32 flags);
+status_t intel_suspend(void);
+status_t intel_resume(void);
 
 // cursor
 status_t intel_set_cursor_shape(uint16 width, uint16 height, uint16 hotX,

@@ -205,3 +205,19 @@ intel_set_dpms_mode(uint32 mode)
 	return B_OK;
 }
 
+
+status_t
+intel_suspend(void)
+{
+	CALLED();
+	return intel_set_dpms_mode(B_DPMS_OFF);
+}
+
+
+status_t
+intel_resume(void)
+{
+	CALLED();
+	return intel_set_dpms_mode(B_DPMS_ON);
+}
+
