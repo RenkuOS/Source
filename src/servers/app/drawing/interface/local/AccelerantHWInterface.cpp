@@ -20,6 +20,7 @@
 #include <new>
 
 #include <dirent.h>
+#include <common/color_management.h>
 #include <edid.h>
 #include <driver_settings.h>
 #include <fcntl.h>
@@ -140,6 +141,10 @@ AccelerantHWInterface::AccelerantHWInterface()
 	// brightness hooks
 	fAccSetBrightness(NULL),
 	fAccGetBrightness(NULL),
+	fAccGetColorCapabilities(NULL),
+	fAccSetGammaLUT(NULL),
+	fAccSetColorTransform(NULL),
+	fAccSetHDRMetadata(NULL),
 
 	fAccUpdateConnectedDisplays(NULL),
 	fAccFlushRegion(NULL),
@@ -477,6 +482,15 @@ AccelerantHWInterface::_SetupDefaultHooks()
 	// brightness
 	fAccGetBrightness = (get_brightness)fAccelerantHook(B_GET_BRIGHTNESS, NULL);
 	fAccSetBrightness = (set_brightness)fAccelerantHook(B_SET_BRIGHTNESS, NULL);
+	fAccGetColorCapabilities
+		= (accelerant_get_color_capabilities)fAccelerantHook(
+			B_ACCELERANT_GET_COLOR_CAPABILITIES, NULL);
+	fAccSetGammaLUT = (accelerant_set_gamma_lut)fAccelerantHook(
+		B_ACCELERANT_SET_GAMMA_LUT, NULL);
+	fAccSetColorTransform = (accelerant_set_color_transform)fAccelerantHook(
+		B_ACCELERANT_SET_COLOR_TRANSFORM, NULL);
+	fAccSetHDRMetadata = (accelerant_set_hdr_metadata)fAccelerantHook(
+		B_ACCELERANT_SET_HDR_METADATA, NULL);
 	fAccUpdateConnectedDisplays = (update_connected_displays)fAccelerantHook(
 		B_UPDATE_CONNECTED_DISPLAYS, NULL);
 	fAccGetPresentFeedback
@@ -1411,6 +1425,67 @@ AccelerantHWInterface::GetBrightness(float* brightness)
 		return B_UNSUPPORTED;
 
 	return fAccGetBrightness(brightness);
+}
+
+
+status_t
+AccelerantHWInterface::GetColorCapabilities(
+	accelerant_color_capabilities* caps)
+{
+	AutoReadLocker _(this);
+
+	if (fAccGetColorCapabilities == NULL)
+		return B_NOT_SUPPORTED;
+	if (caps == NULL || caps->size < sizeof(accelerant_color_capabilities))
+		return B_BAD_VALUE;
+
+	return fAccGetColorCapabilities(caps);
+}
+
+
+status_t
+AccelerantHWInterface::SetGammaLUT(const uint16* red, const uint16* green,
+	const uint16* blue, uint32 entries)
+{
+	AutoWriteLocker _(this);
+
+	if (fAccSetGammaLUT == NULL)
+		return B_NOT_SUPPORTED;
+	if (!color_gamma_lut_args_valid(red, green, blue, entries))
+		return B_BAD_VALUE;
+
+	return fAccSetGammaLUT(red, green, blue, entries);
+}
+
+
+status_t
+AccelerantHWInterface::SetColorTransform(const float* matrix)
+{
+	AutoWriteLocker _(this);
+
+	if (fAccSetColorTransform == NULL)
+		return B_NOT_SUPPORTED;
+	if (!color_transform_matrix_valid(matrix))
+		return B_BAD_VALUE;
+
+	return fAccSetColorTransform(matrix);
+}
+
+
+status_t
+AccelerantHWInterface::SetHDRMetadata(const accelerant_hdr_metadata* metadata)
+{
+	AutoWriteLocker _(this);
+
+	if (fAccSetHDRMetadata == NULL)
+		return B_NOT_SUPPORTED;
+	if (metadata != NULL
+		&& !color_hdr_metadata_valid(metadata->size,
+			sizeof(accelerant_hdr_metadata), metadata->transfer_function)) {
+		return B_BAD_VALUE;
+	}
+
+	return fAccSetHDRMetadata(metadata);
 }
 
 
