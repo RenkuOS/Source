@@ -63,7 +63,12 @@ static const bigtime_t kVictimDeadline = 10000000;
 static team_id sLastVictim = -1;
 static bigtime_t sReclaimUntil = 0;
 	// until when teams waiting for memory may expect the victim's back
-static team_id sGivenUpVictim = -1;
+// Teams that didn't die in time; a few, so that two stuck teams aren't
+// killed by turns while nothing comes back. Team IDs aren't reused soon.
+static const int32 kGivenUpVictims = 8;
+static team_id sGivenUpVictims[kGivenUpVictims] = {
+	-1, -1, -1, -1, -1, -1, -1, -1 };
+static int32 sNextGivenUpVictim = 0;
 static bigtime_t sVictimDeadline = 0;
 static bigtime_t sSettledTime = 0;
 
@@ -73,6 +78,17 @@ is_protected(Team* team)
 {
 	return team == team_get_kernel_team()
 		|| (atomic_get(&team->flags) & TEAM_FLAG_OOM_PROTECTED) != 0;
+}
+
+
+static bool
+given_up_on(team_id team)
+{
+	for (int32 i = 0; i < kGivenUpVictims; i++) {
+		if (sGivenUpVictims[i] == team)
+			return true;
+	}
+	return false;
 }
 
 
@@ -252,9 +268,11 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 		} else if (system_time() > sVictimDeadline) {
 			dprintf("oom_killer: team %" B_PRId32 " doesn't die, giving up on "
 				"it\n", sLastVictim);
-			sGivenUpVictim = sLastVictim;
-			atomic_set(&sLastVictim, -1);
+			sGivenUpVictims[sNextGivenUpVictim] = sLastVictim;
+			sNextGivenUpVictim = (sNextGivenUpVictim + 1) % kGivenUpVictims;
+			// Deadline first: the victim must never see one without itself.
 			atomic_set64(&sReclaimUntil, 0);
+			atomic_set(&sLastVictim, -1);
 		} else
 			return;
 	}
@@ -290,8 +308,8 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 	char victimArgs[64];
 	for (int32 i = 0; i < kMaxTeams; i++) {
 		const team_memory& entry = sTeamMemory[i];
-		if (entry.team < 0 || entry.team == sGivenUpVictim
-			|| entry.committed <= victimMemory)
+		if (entry.team < 0 || entry.committed <= victimMemory
+			|| given_up_on(entry.team))
 			continue;
 
 		Team* team = Team::Get(entry.team);
@@ -374,15 +392,19 @@ oom_killer_reclaim_deadline(team_id team)
 bool
 oom_killer_protects(const char* path)
 {
+	// Normalizing allocates, and can fail when memory is short, which is when
+	// a server that launch_daemon restarts most needs protection: compare
+	// the path as given then, unless ".." could lead out of the directory.
 	KPath normalized;
 	if (normalized.SetTo(path, KPath::NORMALIZE | KPath::TRAVERSE_LEAF_LINK)
-			!= B_OK) {
+			== B_OK) {
+		path = normalized.Path();
+	} else if (strstr(path, "/..") != NULL)
 		return false;
-	}
 	const char* const kProtected = "/boot/system/servers/";
-	return strncmp(normalized.Path(), kProtected, strlen(kProtected)) == 0
-		|| strcmp(normalized.Path(), "/boot/system/Tracker") == 0
-		|| strcmp(normalized.Path(), "/boot/system/Deskbar") == 0;
+	return strncmp(path, kProtected, strlen(kProtected)) == 0
+		|| strcmp(path, "/boot/system/Tracker") == 0
+		|| strcmp(path, "/boot/system/Deskbar") == 0;
 }
 
 
