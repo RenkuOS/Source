@@ -178,7 +178,10 @@ InodeAllocator::~InodeAllocator()
 				fTransaction->RemoveListener(fInode->fTree);
 			fTransaction->RemoveListener(fInode);
 
-			remove_vnode(volume->FSVolume(), fInode->ID());
+			// While the volume is initialized, New() made no vnode, and
+			// there is no fs_volume to remove one from.
+			if (!volume->IsInitializing())
+				remove_vnode(volume->FSVolume(), fInode->ID());
 		} else
 			volume->Free(*fTransaction, fRun);
 	}
