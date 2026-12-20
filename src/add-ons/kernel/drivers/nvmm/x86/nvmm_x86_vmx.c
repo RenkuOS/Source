@@ -1474,6 +1474,18 @@ vmx_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		cpudata->gprs[NVMM_X64_GPR_RDX] = 0;
 		break;
 	case 0x00000015: /* TSC and Nominal Core Crystal Clock Information */
+		/*
+		 * Linux sets its local APIC timer to the host's crystal clock
+		 * when this leaf has one, but the virtual machine monitor
+		 * emulates that timer at a rate of its own: the guest's timers
+		 * then fire far too early, again and again. Report no crystal,
+		 * so the guest measures the timer instead.
+		 */
+		cpudata->gprs[NVMM_X64_GPR_RAX] = 0;
+		cpudata->gprs[NVMM_X64_GPR_RBX] = 0;
+		cpudata->gprs[NVMM_X64_GPR_RCX] = 0;
+		cpudata->gprs[NVMM_X64_GPR_RDX] = 0;
+		break;
 	case 0x00000016: /* Processor Frequency Information */
 		break;
 
@@ -2321,6 +2333,7 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		}
 
 		vmx_cli();
+		os_vmspace_guest_enter(mach->vm, hcpu);
 		vmx_vcpu_guest_fpu_enter(vcpu);
 		machgen = vmx_htlb_flush(mach, cpudata);
 		x86_set_cr2(cpudata->gcr2);
@@ -2332,6 +2345,7 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		cpudata->gcr2 = x86_get_cr2();
 		vmx_htlb_flush_ack(cpudata, machgen);
 		vmx_vcpu_guest_fpu_leave(vcpu);
+		os_vmspace_guest_leave(mach->vm, hcpu);
 		vmx_sti();
 
 		if (__predict_false(ret != 0)) {
@@ -3219,11 +3233,11 @@ vmx_tlb_flush(struct pmap *pm)
 	os_atomic_inc_64(&machdata->mach_htlb_gen);
 
 	/*
-	 * Send a dummy IPI to each CPU. The IPIs cause #VMEXITs. Afterwards the
-	 * VCPU loops will see that their 'vcpu_htlb_gen' is out of sync, and
-	 * will each flush their own TLB.
+	 * Send a dummy IPI to each CPU running the guest. The IPIs cause
+	 * #VMEXITs. Afterwards the VCPU loops will see that their
+	 * 'vcpu_htlb_gen' is out of sync, and will each flush their own TLB.
 	 */
-	os_ipi_kickall();
+	os_ipi_kick(mach->vm);
 }
 #endif
 

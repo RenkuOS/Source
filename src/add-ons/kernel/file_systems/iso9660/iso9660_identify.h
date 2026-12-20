@@ -38,6 +38,7 @@ struct iso9660_info {
 	char *joliet_name;
 
 	off_t max_blocks;
+	uint32 logical_block_size;
 
 private:
 	void _SetString(char **string, const char *newString, uint32 newLength);

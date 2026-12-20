@@ -181,6 +181,31 @@ static const int32 kGopherBufferSize = 4096;
 static const bool kInlineImages = true;
 
 
+// Schemes a gopher "URL:" selector may link to. Others (javascript:, data:,
+// file: ...) would run in or read from the page; those items link to the
+// gopher selector instead.
+static const char* kUrlSelectorSchemes[] = {
+	"http", "https", "ftp", "gopher", "mailto", "news", "nntp", "telnet",
+	"irc", "ircs", "ssh", "gemini", NULL
+};
+
+
+static bool
+is_allowed_url_selector(const BString& url)
+{
+	int32 colon = url.FindFirst(':');
+	if (colon <= 0)
+		return false;
+	BString scheme;
+	url.CopyInto(scheme, 0, colon);
+	for (int i = 0; kUrlSelectorSchemes[i] != NULL; i++) {
+		if (scheme.ICompare(kUrlSelectorSchemes[i]) == 0)
+			return true;
+	}
+	return false;
+}
+
+
 BGopherRequest::BGopherRequest(const BUrl& url, BDataIO* output,
 	BUrlProtocolListener* listener, BUrlContext* context)
 	:
@@ -247,7 +272,7 @@ BGopherRequest::_ProtocolLoop()
 
 	_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Connection to %s on port %d.",
 		fUrl.Authority().String(), fRemoteAddr.Port());
-	status_t connectError = fSocket->Connect(fRemoteAddr);
+	status_t connectError = fSocket->Connect(fRemoteAddr, fTimeout);
 
 	if (connectError != B_OK) {
 		_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR, "Socket connection error %s",
@@ -527,6 +552,7 @@ BGopherRequest::_ParseInput(bool last)
 				link << fields.StringAt(FIELD_HOST);
 				if (fields.StringAt(FIELD_PORT) != "23")
 					link << ":" << fields.StringAt(FIELD_PORT);
+				_HTMLEscapeString(link);
 
 				item << "<a href=\"" << link << "\">"
 						"<span class=\"telnet\">" << title << "</span></a>"
@@ -543,6 +569,7 @@ BGopherRequest::_ParseInput(bool last)
 				link << fields.StringAt(FIELD_HOST);
 				if (fields.StringAt(FIELD_PORT) != "23")
 					link << ":" << fields.StringAt(FIELD_PORT);
+				_HTMLEscapeString(link);
 
 				item << "<a href=\"" << link << "\">"
 						"<span class=\"telnet\">" << title << "</span></a>"
@@ -562,6 +589,7 @@ BGopherRequest::_ParseInput(bool last)
 				link << fields.StringAt(FIELD_HOST);
 				if (fields.StringAt(FIELD_PORT) != "105")
 					link << ":" << fields.StringAt(FIELD_PORT);
+				_HTMLEscapeString(link);
 
 				item << "<a href=\"" << link << "\">"
 						"<span class=\"cso\">" << title << "</span></a>"
@@ -589,8 +617,12 @@ BGopherRequest::_ParseInput(bool last)
 			case GOPHER_TYPE_HTML:
 				/* cf. gopher://pineapple.vg/1 */
 				if (fields.StringAt(FIELD_SELECTOR).StartsWith("URL:")) {
-					link = fields.StringAt(FIELD_SELECTOR);
-					link.Remove(0, 4);
+					BString url = fields.StringAt(FIELD_SELECTOR);
+					url.Remove(0, 4);
+					if (is_allowed_url_selector(url)) {
+						link = url;
+						_HTMLEscapeString(link);
+					}
 				}
 				/* cf. gopher://sdf.org/1/sdf/classes/ */
 
@@ -636,7 +668,7 @@ BGopherRequest::_ParseInput(bool last)
 							//"controls=\"controls\" "
 							//"width=\"300\" height=\"300\" "
 							"alt=\"" << title << "\"/>"
-						"<span>[player]</span></audio>"
+						"<span>[player]</span></video>"
 						"<br/>\n";
 				break;
 			default:
@@ -649,8 +681,10 @@ BGopherRequest::_ParseInput(bool last)
 		}
 
 		if (fPosition == 0) {
-			if (pageTitle.Length() == 0)
-				pageTitle << "Index of " << Url();
+			if (pageTitle.Length() == 0) {
+				BString url = Url().UrlString();
+				pageTitle << "Index of " << _HTMLEscapeString(url);
+			}
 
 			const char *uplink = ".";
 			if (fPath.EndsWith("/"))
@@ -717,7 +751,7 @@ BGopherRequest::_ParseInput(bool last)
 			"</body>\n"
 			"</html>\n";
 
-		if (fListener != NULL) {
+		if (fOutput != NULL) {
 			size_t written = 0;
 			status_t error = fOutput->WriteExactly(footer.String(),
 				footer.Length(), &written);
@@ -743,5 +777,7 @@ BGopherRequest::_HTMLEscapeString(BString &str)
 	str.ReplaceAll("&", "&amp;");
 	str.ReplaceAll("<", "&lt;");
 	str.ReplaceAll(">", "&gt;");
+	str.ReplaceAll("\"", "&quot;");
+	str.ReplaceAll("'", "&#39;");
 	return str;
 }

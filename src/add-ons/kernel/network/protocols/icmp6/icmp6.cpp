@@ -110,6 +110,8 @@ icmp6_to_net_error(uint8 type, uint8 code)
 				default:
 					break;
 			}
+			break;
+
 		case ICMP6_PARAM_PROB:
 			return B_NET_ERROR_PARAMETER_PROBLEM;
 
@@ -125,6 +127,8 @@ icmp6_to_net_error(uint8 type, uint8 code)
 				default:
 					break;
 			}
+			break;
+
 		default:
 			break;
 	}
@@ -413,13 +417,14 @@ icmp6_receive_data(net_buffer *buffer)
 			header.Sync();
 
 			*ICMP6ChecksumField(reply) = Checksum::PseudoHeader(addressModule,
-				gBufferModule, buffer, IPPROTO_ICMPV6);
+				gBufferModule, reply, IPPROTO_ICMPV6);
 
 			status_t status = domain->module->send_data(NULL, reply);
 			if (status < B_OK) {
 				gBufferModule->free(reply);
 				return status;
 			}
+			break;
 		}
 
 		case ICMP6_DST_UNREACH:

@@ -34,7 +34,7 @@ public:
 		HIDParser *				Parser() { return fParser; };
 		HIDDevice *				Device() { return fParser->Device(); };
 
-		void					AddMainItem(global_item_state &globalState,
+		status_t				AddMainItem(global_item_state &globalState,
 									local_item_state &localState,
 									main_item_data &mainData,
 									HIDCollection *collection);
@@ -43,6 +43,8 @@ public:
 									size_t length);
 									// only stores, see NotifyListeners()
 		uint8 *					CurrentReport() { return fCurrentReport; };
+		size_t					CurrentReportLength()
+									{ return fCurrentReportLength; };
 		status_t				ReportStatus() { return fReportStatus; };
 		void					NotifyListeners();
 
@@ -83,6 +85,7 @@ private:
 
 		status_t				fReportStatus;
 		uint8 *					fCurrentReport;
+		size_t					fCurrentReportLength;
 		int32					fBusyCount;
 
 		Vector<uint32>			fUsages;

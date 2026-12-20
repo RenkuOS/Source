@@ -88,8 +88,8 @@ BUrlProtocolAsynchronousListener::MessageReceived(BMessage* message)
 
 		case B_URL_PROTOCOL_HOSTNAME_RESOLVED:
 			{
-				const char* ip;
-				message->FindString("url:ip", &ip);
+				// The key BUrlProtocolDispatchingListener uses
+				const char* ip = message->FindString("url:hostIp");
 
 				HostnameResolved(caller, ip);
 			}

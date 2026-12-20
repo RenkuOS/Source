@@ -97,7 +97,8 @@ atari_identify_partition(int fd, partition_data *partition, void **_cookie)
 	if (arb->MaxPartitionSize() < 10)
 		weight -= 20;
 
-	if ((arb->BadSectorsStart()+arb->BadSectorsCount())*(off_t)SECTSZ > partition->size)
+	if (((off_t)arb->BadSectorsStart() + arb->BadSectorsCount())
+			* (off_t)SECTSZ > partition->size)
 		return B_ERROR;
 
 	/* check each partition */
@@ -118,7 +119,9 @@ atari_identify_partition(int fd, partition_data *partition, void **_cookie)
 			if ((arb->BadSectorsStart() < p->Start()) &&
 				((arb->BadSectorsStart() + arb->BadSectorsCount()) > p->Start()))
 				weight -= 10;
-			if ((p->Start()+p->Size())*(off_t)SECTSZ > partition->size)
+			// add in 64 bits, so that the sum cannot wrap around
+			if (((off_t)p->Start() + p->Size()) * (off_t)SECTSZ
+					> partition->size)
 				return B_ERROR;
 			/* should check partitions don't overlap each other... */
 		} else {
@@ -172,7 +175,9 @@ atari_scan_partition(int fd, partition_data *partition, void *_cookie)
 		if (!(p->Flags() & ATARI_PART_EXISTS))
 			continue;
 		TRACE(("atari: file system: %.3s\n", p->id));
-		if ((p->Start() + p->Size())*(uint64)SECTSZ > (uint64)partition->size) {
+		// add in 64 bits, so that the sum cannot wrap around
+		if (partition->size < 0 || ((uint64)p->Start() + p->Size())
+				* (uint64)SECTSZ > (uint64)partition->size) {
 			TRACE(("atari: child partition exceeds existing space (%lld bytes)\n", p->Size()*SECTSZ));
 			continue;
 		}

@@ -169,6 +169,17 @@ bfs_free_identify_partition_cookie(partition_data* partition, void* _cookie)
 //	#pragma mark -
 
 
+#ifndef FS_SHELL
+// The mounted volumes by partition, so that the disk device manager can grow
+// a mounted volume when it grows its partition.
+typedef DoublyLinkedList<Volume, DoublyLinkedListMemberGetLink<Volume,
+	&Volume::fMountedLink> > MountedVolumeList;
+
+static mutex sMountedVolumesLock = MUTEX_INITIALIZER("bfs mounted volumes");
+static MountedVolumeList sMountedVolumes;
+#endif
+
+
 static status_t
 bfs_mount(fs_volume* _volume, const char* device, uint32 flags,
 	const char* args, ino_t* _rootID)
@@ -189,6 +200,12 @@ bfs_mount(fs_volume* _volume, const char* device, uint32 flags,
 	_volume->ops = &gBFSVolumeOps;
 	*_rootID = volume->ToVnode(volume->Root());
 
+#ifndef FS_SHELL
+	MutexLocker mountedLocker(sMountedVolumesLock);
+	sMountedVolumes.Add(volume);
+	mountedLocker.Unlock();
+#endif
+
 	INFORM(("mounted \"%s\" (root node at %" B_PRIdINO ", device = %s)\n",
 		volume->Name(), *_rootID, device));
 	return B_OK;
@@ -200,6 +217,12 @@ bfs_unmount(fs_volume* _volume)
 {
 	FUNCTION();
 	Volume* volume = (Volume*)_volume->private_volume;
+
+#ifndef FS_SHELL
+	MutexLocker mountedLocker(sMountedVolumesLock);
+	sMountedVolumes.Remove(volume);
+	mountedLocker.Unlock();
+#endif
 
 	status_t status = volume->Unmount();
 	delete volume;
@@ -920,7 +943,9 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 
 		if (!inode->IsDeleted()) {
 			Index index(volume);
-			index.UpdateSize(transaction, inode);
+			status = index.UpdateSize(transaction, inode);
+			if (status != B_OK && status != B_BAD_INDEX)
+				return status;
 
 			updateChangeTime = updateModificationTime = true;
 		}
@@ -963,7 +988,10 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 		} else if (!inode->IsDeleted()) {
 			// Index::UpdateLastModified() will set the new time in the inode
 			Index index(volume);
-			index.UpdateLastModified(transaction, inode, newTime);
+			status_t status = index.UpdateLastModified(transaction, inode,
+				newTime);
+			if (status != B_OK && status != B_BAD_INDEX)
+				return status;
 		}
 	}
 
@@ -1281,8 +1309,10 @@ bfs_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 		status = inode->SetName(transaction, newName);
 		if (status == B_OK) {
 			Index index(volume);
-			index.UpdateName(transaction, oldName, newName, inode,
+			status = index.UpdateName(transaction, oldName, newName, inode,
 				false /* we'll notify live queries when finished */);
+			if (status == B_BAD_INDEX)
+				status = B_OK;
 		}
 	}
 
@@ -1528,21 +1558,48 @@ bfs_free_cookie(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 				// we still want this transaction to succeed
 				status = B_OK;
 			}
+
+			// Trimming frees blocks: commit it on its own, so that it is not
+			// undone if updating the indices fails below (as it can when the
+			// disk is full)
+			if ((inode->OldSize() != inode->Size()
+					|| inode->OldLastModified() != inode->LastModified())
+				&& transaction.Done() == B_OK) {
+				status = transaction.Start(volume, inode->BlockNumber());
+				if (status == B_OK)
+					inode->WriteLockInTransaction(transaction);
+			}
 		}
-		if (inode->OldSize() != inode->Size()) {
-			if (inode->InSizeIndex())
-				index.UpdateSize(transaction, inode);
+		if (status == B_OK && inode->OldSize() != inode->Size()) {
+			if (inode->InSizeIndex()) {
+				status = index.UpdateSize(transaction, inode);
+				if (status == B_BAD_INDEX)
+					status = B_OK;
+			}
 			changedSize = true;
 		}
-		if (inode->OldLastModified() != inode->LastModified()) {
+		if (status == B_OK
+			&& inode->OldLastModified() != inode->LastModified()) {
 			if (inode->InLastModifiedIndex()) {
-				index.UpdateLastModified(transaction, inode,
+				status = index.UpdateLastModified(transaction, inode,
 					inode->LastModified());
+				if (status == B_BAD_INDEX)
+					status = B_OK;
 			}
 			changedTime = true;
 
 			// updating the index doesn't write back the inode
-			inode->WriteBack(transaction);
+			if (status == B_OK)
+				status = inode->WriteBack(transaction);
+		}
+
+		if (status != B_OK) {
+			// A failed B+tree update can leave the index half changed, so
+			// the transaction must not be committed; the indices are updated
+			// again when the file is closed the next time.
+			FATAL(("Could not update the indices of inode %" B_PRIdINO ": %s\n",
+				inode->ID(), strerror(status)));
+			changedSize = changedTime = false;
 		}
 
 		if (changedSize || changedTime) {
@@ -2337,7 +2394,50 @@ bfs_get_supported_operations(partition_data* partition, uint32 mask)
 	// TODO: We should at least check the partition size.
 	return B_DISK_SYSTEM_SUPPORTS_INITIALIZING
 		| B_DISK_SYSTEM_SUPPORTS_CONTENT_NAME
+		| B_DISK_SYSTEM_SUPPORTS_RESIZING
+		| B_DISK_SYSTEM_SUPPORTS_RESIZING_WHILE_MOUNTED
 		| B_DISK_SYSTEM_SUPPORTS_WRITING;
+}
+
+
+/*!	Volumes can only grow; Volume::Grow() checks how far.
+*/
+static bool
+bfs_validate_resize(partition_data* partition, off_t* size)
+{
+	if (partition->block_size > 0)
+		*size -= *size % partition->block_size;
+
+	return *size >= partition->content_size;
+}
+
+
+static status_t
+bfs_resize(int fd, partition_id partitionID, off_t size, disk_job_id job)
+{
+	update_disk_device_job_progress(job, 0);
+
+	Volume* mounted = NULL;
+#ifndef FS_SHELL
+	// The disk device manager has marked the partition busy, so it can't be
+	// unmounted while we grow it.
+	MutexLocker mountedLocker(sMountedVolumesLock);
+	for (MountedVolumeList::Iterator it = sMountedVolumes.GetIterator();
+			Volume* volume = it.Next();) {
+		if (volume->FSVolume()->partition == partitionID) {
+			mounted = volume;
+			break;
+		}
+	}
+	mountedLocker.Unlock();
+#endif
+
+	status_t status = mounted != NULL
+		? mounted->Grow(size) : Volume::GrowUnmounted(fd, size);
+
+	if (status == B_OK)
+		update_disk_device_job_progress(job, 1);
+	return status;
 }
 
 
@@ -2555,7 +2655,7 @@ static file_system_module_info sBeFileSystem = {
 	0
 //	| B_DISK_SYSTEM_SUPPORTS_CHECKING
 //	| B_DISK_SYSTEM_SUPPORTS_REPAIRING
-//	| B_DISK_SYSTEM_SUPPORTS_RESIZING
+	| B_DISK_SYSTEM_SUPPORTS_RESIZING
 //	| B_DISK_SYSTEM_SUPPORTS_MOVING
 //	| B_DISK_SYSTEM_SUPPORTS_SETTING_CONTENT_NAME
 //	| B_DISK_SYSTEM_SUPPORTS_SETTING_CONTENT_PARAMETERS
@@ -2565,7 +2665,7 @@ static file_system_module_info sBeFileSystem = {
 //	| B_DISK_SYSTEM_SUPPORTS_DEFRAGMENTING_WHILE_MOUNTED
 //	| B_DISK_SYSTEM_SUPPORTS_CHECKING_WHILE_MOUNTED
 //	| B_DISK_SYSTEM_SUPPORTS_REPAIRING_WHILE_MOUNTED
-//	| B_DISK_SYSTEM_SUPPORTS_RESIZING_WHILE_MOUNTED
+	| B_DISK_SYSTEM_SUPPORTS_RESIZING_WHILE_MOUNTED
 //	| B_DISK_SYSTEM_SUPPORTS_MOVING_WHILE_MOUNTED
 //	| B_DISK_SYSTEM_SUPPORTS_SETTING_CONTENT_NAME_WHILE_MOUNTED
 //	| B_DISK_SYSTEM_SUPPORTS_SETTING_CONTENT_PARAMETERS_WHILE_MOUNTED
@@ -2583,7 +2683,7 @@ static file_system_module_info sBeFileSystem = {
 	/* capability querying operations */
 	&bfs_get_supported_operations,
 
-	NULL,	// validate_resize
+	&bfs_validate_resize,
 	NULL,	// validate_move
 	NULL,	// validate_set_content_name
 	NULL,	// validate_set_content_parameters
@@ -2595,7 +2695,7 @@ static file_system_module_info sBeFileSystem = {
 	/* writing */
 	NULL,	// defragment
 	NULL,	// repair
-	NULL,	// resize
+	&bfs_resize,
 	NULL,	// move
 	NULL,	// set_content_name
 	NULL,	// set_content_parameters

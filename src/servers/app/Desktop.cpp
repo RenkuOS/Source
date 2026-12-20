@@ -26,6 +26,8 @@
 #include <strings.h>
 #include <syslog.h>
 
+#include <vector>
+
 #include <Debug.h>
 #include <debugger.h>
 #include <DirectWindow.h>
@@ -571,8 +573,11 @@ Desktop::Init()
 		fCompositor.SetTo(new(std::nothrow) Compositor(this));
 		if (fCompositor.IsSet() && fCompositor->InitCheck() != B_OK)
 			fCompositor.Unset();
-		if (fCompositor.IsSet())
+		if (fCompositor.IsSet()) {
 			HWInterface()->SetPageFlipping(true);
+			fCompositor->SetGlass(fSettings->CompositedGlass(),
+				fSettings->CompositedGlassOpacity());
+		}
 	}
 	debug_printf("app_server: desktop is %scomposited\n",
 		fCompositor.IsSet() ? "" : "not ");
@@ -699,11 +704,21 @@ Desktop::SendMessageToAllClients(BMessage* message)
 void
 Desktop::BroadcastToAllWindows(int32 code)
 {
-	AutoReadLocker _(fWindowLock);
+	// Post without holding the lock: a window thread waiting for it cannot
+	// drain its port, and a full port would block us forever.
+	std::vector<port_id> ports;
+	{
+		AutoReadLocker _(fWindowLock);
+		for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+				window = window->NextWindow(kAllWindowList)) {
+			ports.push_back(window->ServerWindow()->MessagePort());
+		}
+	}
 
-	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
-			window = window->NextWindow(kAllWindowList)) {
-		window->ServerWindow()->PostMessage(code);
+	for (size_t i = 0; i < ports.size(); i++) {
+		BPrivate::LinkSender link(ports[i]);
+		link.StartMessage(code);
+		link.Flush();
 	}
 }
 
@@ -1258,6 +1273,33 @@ Desktop::MapEmulatedScreenPoint(team_id team, BPoint& where)
 	}
 
 	return fScreenEmulation->MapPoint(where);
+}
+
+
+bool
+Desktop::HasDirectFrontBufferAccess()
+{
+	if (IsDirectScreenLocked())
+		return true;
+
+	if (!LockSingleWindow())
+		return true;
+
+	bool direct = false;
+	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+			window = window->NextWindow(kAllWindowList)) {
+		// Composited direct windows draw into their own WindowBuffer, which
+		// the compositor composites into DrawingBuffer(). Only non-composited
+		// direct windows write straight to HWInterface::FrontBuffer().
+		if (window->ServerWindow()->IsDirectlyAccessing()
+			&& window->BufferInterface() == NULL) {
+			direct = true;
+			break;
+		}
+	}
+
+	UnlockSingleWindow();
+	return direct;
 }
 
 
@@ -2631,6 +2673,27 @@ Desktop::WindowShapesChanged()
 	// can't see that anything has changed.
 	BRegion dirty(fVirtualScreen.Frame());
 	fCompositor->Composite(dirty);
+}
+
+
+/*!	Rounded corners have been switched on or off. A rounded panel
+	(B_ROUNDED_WINDOW) has no frame while they are on, so the decorators lay
+	out their windows again before the shapes are updated.
+*/
+void
+Desktop::RoundedCornersChanged()
+{
+	AutoWriteLocker _(fWindowLock);
+
+	if (fCompositor.IsSet()) {
+		// FontsChanged() is what lays a decorator out again.
+		for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+				window = window->NextWindow(kAllWindowList)) {
+			window->FontsChanged(NULL);
+		}
+	}
+
+	WindowShapesChanged();
 }
 
 
@@ -4272,7 +4335,20 @@ Desktop::RebuildAndRedrawAfterWindowChange(Window* changedWindow,
 		// comes from the other windows' buffers.
 		// In a stack, only the top window draws.
 		changedWindow->TopLayerStackWindow()->ProcessDirtyRegion(dirty, dirty);
-		fCompositor->Composite(dirty);
+
+		// The outline may have changed without the window's frame changing,
+		// as when a tab slides along, and then the shadow around the changed
+		// part has to be drawn again as well.
+		BRegion damage;
+		const int32 margin = WindowShape::ShadowMargin();
+		const int32 offset = WindowShape::ShadowOffset();
+		for (int32 i = 0; i < dirty.CountRects(); i++) {
+			BRect rect = dirty.RectAt(i);
+			rect.InsetBy(-margin, -margin);
+			rect.bottom += offset;
+			damage.Include(rect);
+		}
+		fCompositor->Composite(damage);
 		return;
 	}
 
@@ -4350,6 +4426,46 @@ Desktop::ScreenChanged(Screen* screen)
 }
 
 
+/*!	A display was connected or disconnected. The screen gets what is stored
+	for the monitor connected now, as at boot: its mode and rotation, or the
+	preferred mode without rotation for a monitor that has nothing stored.
+*/
+void
+Desktop::DisplaysChanged(Screen* screen)
+{
+	AutoWriteLocker windowLocker(fWindowLock);
+
+	_SuspendDirectFrameBufferAccess();
+
+	// The rotation belongs to the screen, not to a workspace: it is stored in
+	// the first workspace only (see SetScreenRotation()).
+	monitor_info info;
+	bool hasInfo = screen->GetMonitorInfo(info) == B_OK;
+	screen_configuration* stored = fWorkspaces[0].StoredScreenConfiguration()
+		.BestFit(screen->ID(), hasInfo ? &info : NULL);
+	int32 rotation = stored != NULL ? stored->rotation : 0;
+
+	if (screen->Rotation() != rotation) {
+		AutoWriteLocker screenLocker(fScreenLock);
+		screen->SetRotation(rotation);
+	}
+
+	// A new mode already went through _ScreenChanged(); otherwise the
+	// rotation or the panel state may still have changed, which the input
+	// server also needs to know (it ignores a dark panel's touch screen).
+	uint32 changedScreens = _SetCurrentWorkspaceConfiguration();
+	int32 index = 0;
+	while (index < fVirtualScreen.CountScreens()
+		&& fVirtualScreen.ScreenAt(index) != screen) {
+		index++;
+	}
+	if ((changedScreens & (1 << index)) == 0)
+		_ScreenChanged(screen);
+
+	_ResumeDirectFrameBufferAccess();
+}
+
+
 void
 Desktop::_ScreenChanged(Screen* screen)
 {
@@ -4361,7 +4477,8 @@ Desktop::_ScreenChanged(Screen* screen)
 
 	// update our cached screen region
 	fScreenRegion.Set(screen->Frame());
-	gInputManager->UpdateScreenBounds(screen->Frame(), screen->Rotation());
+	gInputManager->UpdateScreenBounds(screen->Frame(), screen->Rotation(),
+		screen->HWInterface()->InternalPanelOn());
 
 	BRegion background;
 	_RebuildClippingForAllWindows(background);
@@ -4429,7 +4546,10 @@ Desktop::_ActivateApp(team_id team)
 }
 
 
-void
+/*!	Returns a mask of the screens whose mode changed, by their index in the
+	virtual screen.
+*/
+uint32
 Desktop::_SetCurrentWorkspaceConfiguration()
 {
 	ASSERT_MULTI_WRITE_LOCKED(fWindowLock);
@@ -4454,10 +4574,12 @@ Desktop::_SetCurrentWorkspaceConfiguration()
 		fWorkspaces[fCurrentWorkspace].CurrentScreenConfiguration(),
 		&changedScreens);
 
-	for (int32 i = 0; changedScreens != 0; i++, changedScreens /= 2) {
-		if ((changedScreens & (1 << i)) != 0)
+	uint32 changed = changedScreens;
+	for (int32 i = 0; changed != 0; i++, changed /= 2) {
+		if ((changed & (1 << i)) != 0)
 			_ScreenChanged(fVirtualScreen.ScreenAt(i));
 	}
+	return changedScreens;
 }
 
 

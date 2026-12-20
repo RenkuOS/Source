@@ -91,6 +91,7 @@ private:
 			void		_MoveAudioFramesToRawDecodedAudioAndUpdateStartTimes();
 			status_t	_DecodeNextAudioFrameChunk();
 			status_t	_DecodeSomeAudioFramesIntoEmptyDecodedDataBuffer();
+			status_t	_FlushAudioFramesFromDecoderBuffer();
 			void		_UpdateMediaHeaderForAudioFrame();
 
 			status_t	_DecodeNextVideoFrame();
@@ -153,6 +154,10 @@ private:
 			int					fBlockAlign;
 
 			color_space			fOutputColorSpace;
+			int32				fOutputWidth;
+			int32				fOutputHeight;
+									// video only: set on first frame
+
 			int32				fOutputFrameCount;
 			float				fOutputFrameRate;
 									// only for audio streams

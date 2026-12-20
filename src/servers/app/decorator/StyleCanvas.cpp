@@ -141,7 +141,8 @@ private:
 	static void _SetPattern(decor_canvas* canvas, const pattern* pattern)
 	{
 		if (DrawingEngine* engine = _Self(canvas)->_Engine())
-			engine->SetPattern(*pattern);
+			if (pattern != NULL)
+				engine->SetPattern(*pattern);
 	}
 
 	static void _StrokeLine(decor_canvas* canvas, decor_point start,
@@ -221,7 +222,11 @@ private:
 		decor_rect destination)
 	{
 		DrawingEngine* engine = _Self(canvas)->_Engine();
-		if (engine == NULL || bits == NULL || width <= 0 || height <= 0)
+		// ServerBitmap::BitsLength() is an int32, so the bitmap's size in
+		// bytes (4 per pixel) must fit in one, too
+		if (engine == NULL || bits == NULL || width <= 0 || height <= 0
+			|| width > 32768 || height > 32768 || bytesPerRow < width * 4
+			|| (int64)width * height > 0x1fffffff)
 			return;
 
 		BReference<UtilityBitmap> bitmap(new(std::nothrow) UtilityBitmap(
@@ -229,11 +234,11 @@ private:
 		if (bitmap.Get() == NULL || bitmap->Bits() == NULL)
 			return;
 
-		const int32 rowBytes = bitmap->BytesPerRow();
-		const int32 copy = rowBytes < bytesPerRow ? rowBytes : bytesPerRow;
+		const size_t rowBytes = bitmap->BytesPerRow();
+		const size_t copy = width * 4;
 		for (int32 y = 0; y < height; y++) {
-			memcpy(bitmap->Bits() + y * rowBytes,
-				(const uint8*)bits + y * bytesPerRow, copy);
+			memcpy(bitmap->Bits() + (size_t)y * rowBytes,
+				(const uint8*)bits + (size_t)y * bytesPerRow, copy);
 		}
 		engine->DrawBitmap(bitmap.Get(), to_rect(source), to_rect(destination));
 	}

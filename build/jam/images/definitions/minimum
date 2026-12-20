@@ -102,6 +102,7 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 	setversion
 	setvolume
 	shutdown
+	statusled@riscv64
 	strace
 	su
 	sysinfo
@@ -358,6 +359,7 @@ SYSTEM_ADD_ONS_DRIVERS_POWER = [ FFilterByBuildFeatures
 
 SYSTEM_ADD_ONS_DRIVERS_SENSOR = [ FFilterByBuildFeatures
 	acpi_als@x86,x86_64
+	kionix_accel@x86,x86_64
 ] ;
 
 
@@ -370,6 +372,7 @@ SYSTEM_ADD_ONS_BUS_MANAGERS = [ FFilterByBuildFeatures
 	isa@x86,x86_64
 	mmc
 	scsi
+	spi@x86,x86_64
 	pci
 	ps2@x86,x86_64
 	fdt@riscv64,arm,arm64
@@ -392,6 +395,7 @@ SYSTEM_ADD_ONS_FILE_SYSTEMS =
 	packagefs
 	ramfs
 	reiserfs
+	squashfs
 	udf
 	write_overlay
 ;

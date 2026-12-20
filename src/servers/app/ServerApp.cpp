@@ -24,6 +24,7 @@
 #include "ServerApp.h"
 
 #include <new>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <syslog.h>
@@ -3648,9 +3649,10 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			if (bitmap != NULL) {
 				if (Compositor* compositor = fDesktop->GetCompositor())
 					compositor->Flush();
+				bool preferBackBuffer = !fDesktop->HasDirectFrontBufferAccess();
 				if (fDesktop->GetDrawingEngine()->LockExclusiveAccess()) {
 					success = fDesktop->GetDrawingEngine()->ReadBitmap(bitmap,
-						drawCursor, bounds) == B_OK;
+						drawCursor, bounds, preferBackBuffer) == B_OK;
 					fDesktop->GetDrawingEngine()->UnlockExclusiveAccess();
 				}
 			}
@@ -3973,7 +3975,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				LockedDesktopSettings settings(fDesktop);
 				settings.SetCompositedRoundedCorners(rounded);
 			}
-			fDesktop->WindowShapesChanged();
+			fDesktop->RoundedCornersChanged();
 			break;
 		}
 		case AS_GET_COMPOSITED_ROUNDED_CORNERS:
@@ -4085,6 +4087,47 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			break;
 		}
 
+		case AS_SET_COMPOSITED_GLASS:
+		case AS_SET_COMPOSITED_GLASS_OPACITY:
+		{
+			uint8 value;
+			if (link.Read<uint8>(&value) != B_OK)
+				break;
+
+			Compositor* compositor = fDesktop->GetCompositor();
+			{
+				// The compositor gets both, in the order they are changed.
+				LockedDesktopSettings settings(fDesktop);
+				if (code == AS_SET_COMPOSITED_GLASS)
+					settings.SetCompositedGlass(min_c(value, 2));
+				else
+					settings.SetCompositedGlassOpacity(min_c(value, 100));
+				if (compositor != NULL) {
+					compositor->SetGlass(settings.CompositedGlass(),
+						settings.CompositedGlassOpacity());
+				}
+			}
+
+			if (compositor != NULL)
+				fDesktop->WindowShapesChanged();
+			break;
+		}
+		case AS_GET_COMPOSITED_GLASS:
+		{
+			DesktopSettings settings(fDesktop);
+			fLink.StartMessage(B_OK);
+			fLink.Attach<uint8>(settings.CompositedGlass());
+			fLink.Flush();
+			break;
+		}
+		case AS_GET_COMPOSITED_GLASS_OPACITY:
+		{
+			DesktopSettings settings(fDesktop);
+			fLink.StartMessage(B_OK);
+			fLink.Attach<uint8>(settings.CompositedGlassOpacity());
+			fLink.Flush();
+			break;
+		}
 		case AS_SET_COMPOSITED_LAMP_EFFECT:
 		{
 			bool lamp;
@@ -4305,6 +4348,10 @@ ServerApp::_CreateWindow(int32 code, BPrivate::LinkReceiver& link,
 		link.Read<int32>(&bitmapToken);
 
 	link.Read<BRect>(&frame);
+	// Windows lie on whole pixels; BWindow rounds its frame, other clients
+	// may not.
+	frame.Set(roundf(frame.left), roundf(frame.top), roundf(frame.right),
+		roundf(frame.bottom));
 	link.Read<uint32>(&look);
 	link.Read<uint32>(&feel);
 	link.Read<uint32>(&flags);

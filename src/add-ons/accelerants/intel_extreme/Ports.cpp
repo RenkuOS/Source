@@ -24,6 +24,7 @@
 #include "intel_extreme.h"
 
 #include "FlexibleDisplayInterface.h"
+#include "HaswellHDMI.h"
 #include "PanelFitter.h"
 #include "TigerLakePLL.h"
 #include "ValleyViewPLL.h"
@@ -1878,6 +1879,16 @@ DisplayPort::IsConnected()
 }
 
 
+bool
+DisplayPort::IsInternalPanel()
+{
+	// As IsConnected() assumes, a laptop's panel is on port A; while the eDP probe is
+	// disabled it is one of these plain DisplayPort objects.
+	return PortIndex() == INTEL_PORT_A
+		&& (gInfo->shared_info->device_type.IsMobile() || _IsEDPPort());
+}
+
+
 addr_t
 DisplayPort::_DDCRegister()
 {
@@ -2528,12 +2539,44 @@ DigitalDisplayInterface::DigitalDisplayInterface(port_index index,
 	fDualModeType(0),
 	fMaxTmdsClock(0),
 	fLinkRate(0),
-	fLaneCount(0)
+	fLaneCount(0),
+	fUsedDdcI2c(false)
 {
 	// As of Haswell, Intel decided to change eDP ports to a "DDI" bus...
 	// on a dare because the hardware engineers were drunk one night.
 	memset(fDpcd, 0, sizeof(fDpcd));
 	memset(fTrainSet, 0, sizeof(fTrainSet));
+}
+
+
+static uint32
+hsw_accelerant_read32(void*, addr_t reg)
+{
+	return read32(reg);
+}
+
+
+static void
+hsw_accelerant_write32(void*, addr_t reg, uint32 value)
+{
+	write32(reg, value);
+}
+
+
+static void
+hsw_accelerant_delay_us(void*, uint32 us)
+{
+	snooze(us);
+}
+
+
+static void
+init_hsw_mmio_ops(hsw_mmio_ops* ops)
+{
+	ops->read32 = hsw_accelerant_read32;
+	ops->write32 = hsw_accelerant_write32;
+	ops->delay_us = hsw_accelerant_delay_us;
+	ops->ctx = NULL;
 }
 
 
@@ -2587,7 +2630,8 @@ DigitalDisplayInterface::Power(bool enabled)
 		enabled ? "true" : "false");
 
 	// Never run a transcoder without a port clock behind it (a port we failed to light)
-	if (enabled && _IsComboPhyPort() && !_IsPortLit(fPipe->Index() - INTEL_PIPE_A)) {
+	if (enabled && (_IsComboPhyPort() || _IsHaswellHdmiPort())
+		&& !_IsPortLit(fPipe->Index() - INTEL_PIPE_A)) {
 		ERROR("%s: %s is not lit, keeping its pipe off\n", __func__, PortName());
 		return B_ERROR;
 	}
@@ -2631,7 +2675,7 @@ DigitalDisplayInterface::SetPipe(Pipe* pipe)
 	if (ddi_func_ctl_port(funcCtl) == (uint32)PortIndex()) {
 		TRACE("%s: %s: transcoder %c is routed to it by the BIOS\n", __func__, PortName(),
 			(char)('A' + transcoder));
-	} else if (_IsComboPhyPort()) {
+	} else if (_IsComboPhyPort() || _IsHaswellHdmiPort()) {
 		TRACE("%s: %s: transcoder %c not routed yet, will be set up at mode set\n", __func__,
 			PortName(), (char)('A' + transcoder));
 	} else {
@@ -2657,10 +2701,15 @@ DigitalDisplayInterface::SetupI2c(i2c_bus *bus)
 {
 	CALLED();
 
+	fUsedDdcI2c = false;
 	const uint32 deviceConfigCount = gInfo->shared_info->device_config_count;
 	if (gInfo->shared_info->device_type.Generation() >= 6 && deviceConfigCount > 0) {
-		if (!_IsDisplayPortInVBT())
-			return Port::SetupI2c(bus);
+		if (!_IsDisplayPortInVBT()) {
+			status_t status = Port::SetupI2c(bus);
+			if (status == B_OK)
+				fUsedDdcI2c = true;
+			return status;
+		}
 	}
 
 	return _SetupDpAuxI2c(bus);
@@ -2675,7 +2724,10 @@ DigitalDisplayInterface::SetupI2cFallback(i2c_bus *bus)
 	const uint32 deviceConfigCount = gInfo->shared_info->device_config_count;
 	if (gInfo->shared_info->device_type.Generation() >= 6 && deviceConfigCount > 0
 		&& _IsDisplayPortInVBT() && _IsHdmiInVBT()) {
-		return Port::SetupI2c(bus);
+		status_t status = Port::SetupI2c(bus);
+		if (status == B_OK)
+			fUsedDdcI2c = true;
+		return status;
 	}
 
 	return B_ERROR;
@@ -3049,6 +3101,57 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 	// Gen12 combo PHY: keep what the BIOS lit when possible (a TMDS port only gets a new pixel
 	// clock below, a DP link is kept if the mode fits it), else bring the port up ourselves.
 	const uint32 transcoder = fPipe->Index() - INTEL_PIPE_A;
+
+	if (_IsHaswellHdmiPort() && fUsedDdcI2c && !_IsInternalPanel()) {
+		const uint32 ddi = PortIndex() - INTEL_PORT_A;
+		hsw_mmio_ops ops;
+		init_hsw_mmio_ops(&ops);
+
+		if (_IsPortLit(transcoder))
+			hsw_disable_hdmi(&ops, ddi, transcoder);
+
+		uint32 wrpllIndex = 0;
+		status_t status = hsw_select_wrpll(&ops, ddi, &wrpllIndex);
+		if (status != B_OK) {
+			ERROR("%s: no free WRPLL available for Haswell %s: %s\n", __func__,
+				PortName(), strerror(status));
+			return status;
+		}
+
+		status = hsw_pre_enable_hdmi(&ops, ddi, transcoder,
+			hardwareTarget.h_total, hardwareTarget.pixel_clock,
+			hardwareTarget.flags, wrpllIndex);
+		if (status != B_OK) {
+			ERROR("%s: Haswell HDMI pre-enable failed on %s: %s\n", __func__,
+				PortName(), strerror(status));
+			return status;
+		}
+
+		PanelFitter* fitter = fPipe->PFT();
+		if (fitter != NULL)
+			fitter->Disable();
+
+		fPipe->ConfigureTimings(target, true);
+
+		status = hsw_finish_enable_hdmi(&ops, ddi, transcoder,
+			_BufferControlBits());
+		if (status != B_OK) {
+			ERROR("%s: Haswell HDMI enable failed on %s: %s\n", __func__,
+				PortName(), strerror(status));
+			hsw_disable_hdmi(&ops, ddi, transcoder);
+			return status;
+		}
+
+		TRACE("%s: Haswell %s lit on transcoder %c (WRPLL%u): "
+			"DDI_BUF_CTL 0x%" B_PRIx32 ", TRANS_DDI_FUNC_CTL 0x%" B_PRIx32
+			", PIPE_CONF 0x%" B_PRIx32 "\n", __func__, PortName(),
+			(char)('A' + transcoder), (unsigned)(wrpllIndex + 1),
+			read32(_PortRegister()), read32(ddi_func_ctl_register(transcoder)),
+			read32(INTEL_DISPLAY_A_PIPE_CONTROL + 0x1000 * transcoder));
+
+		memcpy(&fCurrentMode, target, sizeof(display_mode));
+		return B_OK;
+	}
 	bool enablePort = false;
 	bool keepLink = false;
 	if (_IsComboPhyPort()) {
@@ -3079,9 +3182,14 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 		}
 	}
 
-	// Setup PanelFitter
+	const bool haswellEdp = _IsInternalPanel()
+		&& gInfo->shared_info->device_type.InGroup(INTEL_GROUP_HAS)
+		&& hsw_edp_uses_pipe_a(read32(PIPE_DDI_FUNC_CTL_EDP));
+
+	// Setup PanelFitter (Haswell eDP reprograms PIPESRC_A, Panel Fitter A,
+	// and TRANS_DDI_FUNC_CTL_EDP atomically while Transcoder eDP is off below).
 	PanelFitter* fitter = fPipe->PFT();
-	if (fitter != NULL)
+	if (!haswellEdp && fitter != NULL)
 		fitter->Enable(hardwareTarget);
 
 	// skip FDI as it never applies to DDI (on gen7 and 8 only for the real analog VGA port)
@@ -3145,7 +3253,25 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 	}
 
 	// Program target display mode
-	fPipe->ConfigureTimings(target, !needsScaling);
+	if (haswellEdp) {
+		hsw_mmio_ops ops;
+		init_hsw_mmio_ops(&ops);
+		status_t status = hsw_configure_edp_panel_fitter(&ops, needsScaling,
+			target->timing.h_display, target->timing.v_display,
+			hardwareTarget.h_display, hardwareTarget.v_display,
+			hardwareTarget.h_total, hardwareTarget.pixel_clock);
+		if (status != B_OK) {
+			ERROR("%s: Haswell eDP panel fitter setup failed: %s\n", __func__,
+				strerror(status));
+			// On timeout, hsw_configure_edp_panel_fitter() restored Transcoder
+			// eDP and Plane A; fPipe->Configure() already ran, leave fCurrentMode unchanged.
+			return status;
+		}
+		if (!needsScaling)
+			fPipe->ConfigureTimings(target, true);
+	} else {
+		fPipe->ConfigureTimings(target, !needsScaling);
+	}
 	_SetPortLinkGen8(hardwareTarget, pllSel);
 	if (enablePort)
 		_FinishEnablePort(transcoder);
@@ -3189,13 +3315,18 @@ DigitalDisplayInterface::MaxPixelClock()
 		return dp_max_link_rate(fDpcd) * lanes / 3;
 	}
 
-	// TMDS: the dual mode adaptor's limit and, on a combo PHY port, the monitor's own
+	// TMDS: the dual mode adaptor's limit and, on a combo PHY or Haswell
+	// HDMI port, the monitor's own.
+	const bool isHaswellHdmi = _IsHaswellHdmiPort() && fUsedDdcI2c
+		&& !_IsInternalPanel();
 	uint32 limit = fMaxTmdsClock;
-	if (_IsComboPhyPort() && fEDIDState == B_OK) {
+	if ((_IsComboPhyPort() || isHaswellHdmi) && fEDIDState == B_OK) {
 		uint32 monitorLimit = edid_max_pixel_clock(fEDIDInfo);
 		if (monitorLimit != 0 && (limit == 0 || monitorLimit < limit))
 			limit = monitorLimit;
 	}
+	if (isHaswellHdmi && (limit == 0 || limit > HSW_HDMI_MAX_PIXEL_CLOCK))
+		limit = HSW_HDMI_MAX_PIXEL_CLOCK;
 	return limit;
 }
 
@@ -3206,6 +3337,9 @@ DigitalDisplayInterface::MaxPixelClock()
 bool
 DigitalDisplayInterface::SupportsPixelClock(uint32 pixelClock)
 {
+	if (_IsHaswellHdmiPort() && fUsedDdcI2c && !_IsInternalPanel())
+		return hsw_wrpll_ctl_value(pixelClock, NULL, NULL, NULL) != 0;
+
 	if (!_IsComboPhyPort() || fPipe == NULL || _IsInternalPanel())
 		return true;
 
@@ -3239,10 +3373,23 @@ DigitalDisplayInterface::_IsComboPhyPort()
 }
 
 
-//! Whether this port can be lit by us: a BIOS-initialized combo PHY and a sink we can drive.
+bool
+DigitalDisplayInterface::_IsHaswellHdmiPort()
+{
+	return gInfo->shared_info->device_type.InGroup(INTEL_GROUP_HAS)
+		&& PortIndex() >= INTEL_PORT_B && PortIndex() <= INTEL_PORT_D
+		&& _IsHdmiInVBT();
+}
+
+
+//! Whether this port can be lit by us: a BIOS-initialized combo PHY or
+//! Haswell HDMI port, and a sink we can drive.
 bool
 DigitalDisplayInterface::_CanLightPort()
 {
+	if (_IsHaswellHdmiPort())
+		return fUsedDdcI2c;
+
 	if (!_IsComboPhyPort() || fDualModeType == kDualModeLspcon)
 		return false;
 

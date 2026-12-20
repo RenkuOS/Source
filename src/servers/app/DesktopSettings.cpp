@@ -33,6 +33,7 @@
 
 DesktopSettingsPrivate::DesktopSettingsPrivate(server_read_only_memory* shared)
 	:
+	fFontSettingsLoadStatus(B_NO_INIT),
 	fShared(*shared)
 {
 	// if the on-disk settings are not complete, the defaults will be kept
@@ -93,6 +94,8 @@ DesktopSettingsPrivate::_SetDefaults()
 	fCompositedDragTransparency = COMPOSITED_DRAG_TRANSPARENCY_DEFAULT;
 	fCompositedWobblyWindows = COMPOSITED_WOBBLY_WINDOWS_DEFAULT;
 	fCompositedWobbliness = COMPOSITED_WOBBLINESS_DEFAULT;
+	fCompositedGlass = COMPOSITED_GLASS_DEFAULT;
+	fCompositedGlassOpacity = COMPOSITED_GLASS_OPACITY_DEFAULT;
 	fCompositedLampEffect = COMPOSITED_LAMP_EFFECT_DEFAULT;
 	gDefaultHintingMode = HINTING_MODE_ON;
 	gSubpixelAverageWeight = 120;
@@ -200,6 +203,7 @@ DesktopSettingsPrivate::_Load()
 				gDefaultHintingMode = hinting;
 
 			gFontManager->Unlock();
+			fFontSettingsLoadStatus = B_OK;
 		} else
 			fFontSettingsLoadStatus = EWOULDBLOCK;
 	} else
@@ -331,6 +335,18 @@ DesktopSettingsPrivate::_Load()
 			if (settings.FindInt8("composited wobbliness", &wobbliness)
 					== B_OK && wobbliness >= 0 && wobbliness <= 100) {
 				fCompositedWobbliness = wobbliness;
+			}
+
+			int8 glass;
+			if (settings.FindInt8("composited glass", &glass) == B_OK
+				&& glass >= 0 && glass <= 2) {
+				fCompositedGlass = glass;
+			}
+
+			int8 glassOpacity;
+			if (settings.FindInt8("composited glass opacity", &glassOpacity)
+					== B_OK && glassOpacity >= 0 && glassOpacity <= 100) {
+				fCompositedGlassOpacity = glassOpacity;
 			}
 
 			bool lamp;
@@ -510,6 +526,9 @@ DesktopSettingsPrivate::Save(uint32 mask)
 			settings.AddBool("composited wobbly windows",
 				fCompositedWobblyWindows);
 			settings.AddInt8("composited wobbliness", fCompositedWobbliness);
+			settings.AddInt8("composited glass", fCompositedGlass);
+			settings.AddInt8("composited glass opacity",
+				fCompositedGlassOpacity);
 			settings.AddBool("composited lamp effect", fCompositedLampEffect);
 			settings.AddInt8("subpixel average weight", gSubpixelAverageWeight);
 			settings.AddBool("subpixel ordering", gSubpixelOrderingRGB);
@@ -890,6 +909,36 @@ DesktopSettingsPrivate::CompositedWobbliness() const
 
 
 void
+DesktopSettingsPrivate::SetCompositedGlass(uint8 glass)
+{
+	fCompositedGlass = glass;
+	Save(kAppearanceSettings);
+}
+
+
+uint8
+DesktopSettingsPrivate::CompositedGlass() const
+{
+	return fCompositedGlass;
+}
+
+
+void
+DesktopSettingsPrivate::SetCompositedGlassOpacity(uint8 opacity)
+{
+	fCompositedGlassOpacity = opacity;
+	Save(kAppearanceSettings);
+}
+
+
+uint8
+DesktopSettingsPrivate::CompositedGlassOpacity() const
+{
+	return fCompositedGlassOpacity;
+}
+
+
+void
 DesktopSettingsPrivate::SetCompositedLampEffect(bool lamp)
 {
 	fCompositedLampEffect = lamp;
@@ -1148,6 +1197,20 @@ DesktopSettings::CompositedWobbliness() const
 }
 
 
+uint8
+DesktopSettings::CompositedGlass() const
+{
+	return fSettings->CompositedGlass();
+}
+
+
+uint8
+DesktopSettings::CompositedGlassOpacity() const
+{
+	return fSettings->CompositedGlassOpacity();
+}
+
+
 bool
 DesktopSettings::CompositedLampEffect() const
 {
@@ -1196,7 +1259,8 @@ DesktopSettings::ControlLook() const
 LockedDesktopSettings::LockedDesktopSettings(Desktop* desktop)
 	:
 	DesktopSettings(desktop),
-	fDesktop(desktop)
+	fDesktop(desktop),
+	fFontsChanged(false)
 {
 #if DEBUG
 	if (desktop->fWindowLock.IsReadLocked())
@@ -1210,6 +1274,11 @@ LockedDesktopSettings::LockedDesktopSettings(Desktop* desktop)
 LockedDesktopSettings::~LockedDesktopSettings()
 {
 	fDesktop->UnlockAllWindows();
+
+	// Not while holding the lock: a window whose port is full can only drain
+	// it once it gets the lock itself.
+	if (fFontsChanged)
+		fDesktop->BroadcastToAllWindows(AS_SYSTEM_FONT_CHANGED);
 }
 
 
@@ -1224,7 +1293,7 @@ void
 LockedDesktopSettings::SetDefaultBoldFont(const ServerFont &font)
 {
 	fSettings->SetDefaultBoldFont(font);
-	fDesktop->BroadcastToAllWindows(AS_SYSTEM_FONT_CHANGED);
+	fFontsChanged = true;
 }
 
 
@@ -1323,6 +1392,20 @@ void
 LockedDesktopSettings::SetCompositedWobbliness(uint8 wobbliness)
 {
 	fSettings->SetCompositedWobbliness(wobbliness);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedGlass(uint8 glass)
+{
+	fSettings->SetCompositedGlass(glass);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedGlassOpacity(uint8 opacity)
+{
+	fSettings->SetCompositedGlassOpacity(opacity);
 }
 
 

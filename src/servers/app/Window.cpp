@@ -272,15 +272,9 @@ Window::SetClipping(BRegion* stillAvailableOnScreen)
 		std::vector< ::Decorator::ShapeRect> shape;
 		bool hasRoundedCorners = false;
 		if (::Decorator* decorator = Decorator()) {
-			DefaultDecorator* standard = dynamic_cast<DefaultDecorator*>(decorator);
-			RoundedDecorator* rounded = dynamic_cast<RoundedDecorator*>(decorator);
-			if (standard != NULL && standard->HasRoundedCorners()) {
-				hasRoundedCorners = true;
-				standard->GetRoundedShape(shape);
-			} else if (rounded != NULL && RoundedDecorator::IsActive(fDesktop)) {
-				hasRoundedCorners = true;
-				rounded->GetRoundedShape(shape);
-			} else
+			hasRoundedCorners
+				= RoundedDecorator::RoundsCorners(decorator, &shape);
+			if (!hasRoundedCorners)
 				decorator->GetShape(shape);
 		}
 		if (shape.empty()) {
@@ -296,10 +290,26 @@ Window::SetClipping(BRegion* stillAvailableOnScreen)
 			settings.UIColor(B_PANEL_BACKGROUND_COLOR).IsDark(),
 			settings.UIColor(B_PANEL_TEXT_COLOR));
 
+		GetContentRegion(&fCompositeContentRegion);
+
 		fTransparentRegion.MakeEmpty();
 		if (IsTransparent()) {
-			GetContentRegion(&fTransparentRegion);
+			fTransparentRegion = fCompositeContentRegion;
 			fTransparentRegion.IntersectWith(&fCompositeRegion);
+		}
+
+		// Glass is for windows with a border. A window drawing directly to
+		// its buffer, or taking over the screen, is left as it is.
+		fGlassBorderRegion.MakeEmpty();
+		fGlassContentRegion.MakeEmpty();
+		if (fLook != kDesktopWindowLook && fFeel != kDesktopWindowFeel
+			&& fLook != B_NO_BORDER_WINDOW_LOOK
+			&& (fFlags & kWindowScreenFlag) == 0
+			&& !ServerWindow()->HasDirectFrameBufferAccess()) {
+			GetContentRegion(&fGlassContentRegion);
+			fGlassContentRegion.IntersectWith(&fCompositeRegion);
+			fGlassBorderRegion = fCompositeRegion;
+			fGlassBorderRegion.Exclude(&fGlassContentRegion);
 		}
 
 		// The buffer can't be drawn to above or left of the screen, but other
@@ -2031,6 +2041,7 @@ Window::ValidWindowFlags()
 		| B_AUTO_UPDATE_SIZE_LIMITS
 		| B_CLOSE_ON_ESCAPE
 		| B_TRANSPARENT_WINDOW
+		| B_ROUNDED_WINDOW
 		| B_NO_SERVER_SIDE_WINDOW_MODIFIERS
 		| kWindowScreenFlag
 		| kAcceptKeyboardFocusFlag;

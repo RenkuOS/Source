@@ -48,6 +48,7 @@ BNetEndpoint::BNetEndpoint(BMessage* archive)
 	:
 	fStatus(B_NO_INIT),
 	fFamily(AF_INET),
+	fType(SOCK_STREAM),
 	fProtocol(0),
 	fSocket(-1),
 	fTimeout(B_INFINITE_TIMEOUT)
@@ -354,16 +355,19 @@ BNetEndpoint::Bind(const BNetAddress& address)
 	if (status != B_OK)
 		return status;
 
+	// Close() resets fStatus, so set the error after it, as Connect() does.
 	if (bind(fSocket, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-		fStatus = errno;
+		status_t error = errno;
 		Close();
+		fStatus = error;
 		return B_ERROR;
 	}
 
 	socklen_t addrSize = sizeof(addr);
 	if (getsockname(fSocket, (struct sockaddr *)&addr, &addrSize) < 0) {
-		fStatus = errno;
+		status_t error = errno;
 		Close();
+		fStatus = error;
 		return B_ERROR;
 	}
 

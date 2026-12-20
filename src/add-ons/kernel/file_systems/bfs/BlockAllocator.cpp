@@ -648,15 +648,25 @@ BlockAllocator::Reinitialize()
 		return status;
 
 	recursive_lock_lock(&fLock);
-		// the lock will be unlocked in the call to Initialize()
+		// the lock will be unlocked by _Initialize()
 
 	fVolume->GetJournal(0)->Unlock(NULL, true);
 		// unlock the journal here: we only need to make sure that no one
 		// starts a transaction before we get the allocator lock, as that
 		// would cause a deadlock
 
+	// Initialize() would lock again before handing the lock to its thread,
+	// which a recursive lock can't do; scan the bitmap here instead, still
+	// holding the lock, so no one sees the groups half built.
 	delete[] fGroups;
-	return Initialize();
+	status = Initialize(false);
+	if (status != B_OK) {
+		fGroups = NULL;
+		recursive_lock_unlock(&fLock);
+		return status;
+	}
+
+	return _Initialize(this);
 }
 
 

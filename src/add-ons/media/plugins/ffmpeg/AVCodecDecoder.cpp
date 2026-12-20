@@ -116,6 +116,8 @@ AVCodecDecoder::AVCodecDecoder()
 	fBlockAlign(0),
 
 	fOutputColorSpace(B_NO_COLOR_SPACE),
+	fOutputWidth(0),
+	fOutputHeight(0),
 	fOutputFrameCount(0),
 	fOutputFrameRate(1.0),
 	fOutputFrameSize(0),
@@ -585,6 +587,9 @@ AVCodecDecoder::_NegotiateVideoOutputFormat(media_format* inOutFormat)
 #else
 	fFormatConversionFunc = 0;
 #endif
+
+	fOutputWidth = 0;
+	fOutputHeight = 0;
 
 	free(fChunkBuffer);
 	fChunkBuffer = NULL;
@@ -1154,6 +1159,8 @@ AVCodecDecoder::_DecodeNextAudioFrameChunk()
 	while (fDecodedDataBufferSize == 0) {
 		status_t loadingChunkStatus
 			= _LoadNextChunkIfNeededAndAssignStartTime();
+		if (loadingChunkStatus == B_LAST_BUFFER_ERROR)
+			return _FlushAudioFramesFromDecoderBuffer();
 		if (loadingChunkStatus != B_OK)
 			return loadingChunkStatus;
 
@@ -1180,6 +1187,38 @@ AVCodecDecoder::_DecodeNextAudioFrameChunk()
 		fAudioDecodeError = false;
 	}
 
+	return B_OK;
+}
+
+
+/*!	\brief Gets the audio frames the decoder still holds once there are no
+		more chunks, and stores the next of them in the fDecodedDataBuffer.
+
+	Some decoders hold decoded frames back, frame-threaded ones (FLAC, for
+	example) at least one per thread. Without this, the end of the stream
+	would be lost.
+
+	\returns B_OK One more chunk of audio frames is in fDecodedDataBuffer.
+	\returns B_LAST_BUFFER_ERROR The decoder holds no more audio frames.
+*/
+status_t
+AVCodecDecoder::_FlushAudioFramesFromDecoderBuffer()
+{
+	assert(fDecodedDataBufferSize == 0);
+
+	// Tell the decoder that no more data follows. After the first time,
+	// this fails with AVERROR_EOF, which changes nothing.
+	avcodec_send_packet(fCodecContext, NULL);
+
+	av_frame_unref(fDecodedDataBuffer);
+	fDecodedDataBufferOffset = 0;
+
+	if (avcodec_receive_frame(fCodecContext, fDecodedDataBuffer) != 0
+		|| fDecodedDataBuffer->nb_samples <= 0) {
+		return B_LAST_BUFFER_ERROR;
+	}
+
+	fDecodedDataBufferSize = fDecodedDataBuffer->nb_samples;
 	return B_OK;
 }
 
@@ -1591,6 +1630,20 @@ AVCodecDecoder::_CopyChunkToChunkBufferAndAddPadding(const void* chunk,
 status_t
 AVCodecDecoder::_HandleNewVideoFrameAndUpdateSystemState()
 {
+	// TODO: we should support size changes
+	if (fOutputWidth == 0 || fOutputHeight == 0) {
+		fOutputWidth = fRawDecodedPicture->width;
+		fOutputHeight = fRawDecodedPicture->height;
+	} else if (fRawDecodedPicture->width != fOutputWidth
+		|| fRawDecodedPicture->height != fOutputHeight) {
+		fprintf(stderr,
+			"AVCodecDecoder: video size changed from %dx%d to "
+			"%dx%d mid-stream, not supported\n", (int)fOutputWidth,
+			(int)fOutputHeight, fRawDecodedPicture->width,
+			fRawDecodedPicture->height);
+		return B_LAST_BUFFER_ERROR;
+	}
+
 	_UpdateMediaHeaderForVideoFrame();
 	status_t postProcessStatus = _DeinterlaceAndColorConvertVideoFrame();
 	if (postProcessStatus != B_OK)

@@ -292,6 +292,7 @@ Thread::Thread(const char* name, thread_id threadID, struct cpu_ent* cpu)
 	user_stack_base(0),
 	user_local_storage(0),
 	kernel_errno(0),
+	foreign_address_space_locks(0),
 	user_time(0),
 	kernel_time(0),
 	last_time(0),
@@ -762,13 +763,26 @@ enter_userspace(Thread* thread, UserThreadEntryArguments* args)
 	} else {
 		// This is a fork()ed thread.
 
-		// Update select TLS values, do not clear the whole array.
-		arch_cpu_enable_user_access();
+		// Update select TLS values, do not clear the whole array. The TLS
+		// page is still shared copy-on-write with the parent, and the fault
+		// that copies it fails when memory is short. Go through
+		// user_memcpy(), so that this fails the thread instead of being an
+		// unhandled page fault in kernel space.
 		addr_t* userTls = (addr_t*)thread->user_local_storage;
-		ASSERT(userTls[TLS_BASE_ADDRESS_SLOT] == thread->user_local_storage);
-		userTls[TLS_THREAD_ID_SLOT] = tls[TLS_THREAD_ID_SLOT];
-		userTls[TLS_USER_THREAD_SLOT] = tls[TLS_USER_THREAD_SLOT];
-		arch_cpu_disable_user_access();
+#if KDEBUG
+		addr_t base;
+		if (user_memcpy(&base, &userTls[TLS_BASE_ADDRESS_SLOT], sizeof(base))
+				== B_OK) {
+			ASSERT(base == thread->user_local_storage);
+		}
+#endif
+		if (user_memcpy(&userTls[TLS_THREAD_ID_SLOT], &tls[TLS_THREAD_ID_SLOT],
+				sizeof(addr_t)) != B_OK
+			|| user_memcpy(&userTls[TLS_USER_THREAD_SLOT],
+				&tls[TLS_USER_THREAD_SLOT], sizeof(addr_t)) != B_OK) {
+			free(args->forkArgs);
+			return B_BAD_ADDRESS;
+		}
 
 		// Copy the fork args onto the stack and free them.
 		arch_fork_arg archArgs = *args->forkArgs;
@@ -1263,6 +1277,9 @@ send_data_etc(thread_id id, int32 code, const void *buffer, size_t bufferSize,
 	if (target == NULL)
 		return B_BAD_THREAD_ID;
 	BReference<Thread> targetReference(target, true);
+
+	if (!team_is_visible(target->team))
+		return B_BAD_THREAD_ID;
 
 	// get the write semaphore
 	ThreadLocker targetLocker(target);
@@ -2168,6 +2185,8 @@ thread_exit(void)
 			team->LockProcessGroup();
 			kernelTeam->Lock();
 			team->LockTeamAndParent(true);
+
+			scheduler_on_thread_exit(thread, team->parent);
 		} else {
 			threadDeathEntry
 				= (thread_death_entry*)malloc(sizeof(thread_death_entry));
@@ -2176,6 +2195,8 @@ thread_exit(void)
 			// lock
 			kernelTeam->Lock();
 			team->Lock();
+
+			scheduler_on_thread_exit(thread, team);
 		}
 
 		ThreadLocker threadLocker(thread);
@@ -2640,6 +2661,11 @@ wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeout,
 
 	Thread* thread = Thread::GetAndLock(id);
 	if (thread != NULL) {
+		if (!team_is_visible(thread->team)) {
+			thread->UnlockAndReleaseReference();
+			return B_BAD_THREAD_ID;
+		}
+
 		// remember the semaphore we have to wait on and place our death entry
 		exitSem = thread->exit.sem;
 		if (exitSem >= 0)
@@ -3144,8 +3170,12 @@ user_unblock_thread(thread_id threadID, status_t status)
 	BReference<Thread> threadReference(thread, true);
 	ThreadLocker threadLocker(thread, true);
 
-	if (thread->user_thread == NULL)
+	// The thread's user_thread is only accessible in its own team's address
+	// space, so only threads of the caller's team can be unblocked.
+	if (thread->user_thread == NULL
+		|| thread->team != thread_get_current_thread()->team) {
 		return B_NOT_ALLOWED;
+	}
 
 	InterruptsSpinLocker locker(thread->scheduler_lock);
 
@@ -3179,6 +3209,9 @@ thread_check_permissions(const Thread* currentThread, const Thread* thread,
 		return true;
 
 	if (thread->team->id == team_get_kernel_team_id())
+		return false;
+
+	if (!team_is_visible(thread->team))
 		return false;
 
 	if (thread->team == currentThread->team
@@ -3380,6 +3413,9 @@ _get_thread_info(thread_id id, thread_info *info, size_t size)
 	BReference<Thread> threadReference(thread, true);
 	ThreadLocker threadLocker(thread, true);
 
+	if (!team_is_visible(thread->team))
+		return B_BAD_THREAD_ID;
+
 	// fill the info -- also requires the scheduler lock to be held
 	InterruptsSpinLocker locker(thread->scheduler_lock);
 
@@ -3404,6 +3440,9 @@ _get_next_thread_info(team_id teamID, int32 *_cookie, thread_info *info,
 		return B_BAD_VALUE;
 	BReference<Team> teamReference(team, true);
 	TeamLocker teamLocker(team, true);
+
+	if (!team_is_visible(team))
+		return B_BAD_VALUE;
 
 	Thread* thread = NULL;
 
@@ -3467,7 +3506,7 @@ find_thread(const char* name)
 
 	for (ThreadHashTable::Iterator it = sThreadHash.GetIterator();
 			Thread* thread = it.Next();) {
-		if (!thread->visible)
+		if (!thread->visible || !team_is_visible(thread->team))
 			continue;
 
 		if (strcmp(thread->name, name) == 0)
@@ -3524,6 +3563,9 @@ thread_set_thread_priority(thread_id id, int32 priority, bool kernel)
 		return B_BAD_THREAD_ID;
 	BReference<Thread> threadReference(thread, true);
 	ThreadLocker threadLocker(thread, true);
+
+	if (!team_is_visible(thread->team))
+		return B_BAD_THREAD_ID;
 
 	// check whether the change is allowed
 	if (thread_is_idle_thread(thread) || !thread_check_permissions(
@@ -4132,6 +4174,8 @@ _user_get_thread_affinity(thread_id id, void* userMask, size_t userMaskSize)
 
 		if (thread->team == team_get_kernel_team())
 			return B_NOT_ALLOWED;
+		if (!team_is_visible(thread->team))
+			return B_BAD_THREAD_ID;
 		if (thread->team != thread_get_current_thread()->team && geteuid() != 0)
 			return B_NOT_ALLOWED;
 
@@ -4183,6 +4227,8 @@ _user_set_thread_affinity(thread_id id, const void* userMask, size_t size)
 
 	if (thread->team == team_get_kernel_team())
 		return B_NOT_ALLOWED;
+	if (!team_is_visible(thread->team))
+		return B_BAD_THREAD_ID;
 	if (thread->team != thread_get_current_thread()->team && geteuid() != 0)
 		return B_NOT_ALLOWED;
 

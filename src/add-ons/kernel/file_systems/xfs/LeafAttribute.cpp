@@ -91,7 +91,7 @@ LeafAttribute::_FillLeafBuffer()
 	if (fMap->br_state != 0)
 		return B_BAD_VALUE;
 
-	int len = fInode->DirBlockSize();
+	int len = fInode->BlockSize();
 	fLeafBuffer = new(std::nothrow) char[len];
 	if (fLeafBuffer == NULL)
 		return B_NO_MEMORY;
@@ -295,7 +295,9 @@ LeafAttribute::Lookup(const char* name, size_t* nameLength)
 
 	hashLowerBound<AttrLeafEntry>(entry, left, right, hashValueOfRequest);
 
-	while (B_BENDIAN_TO_HOST_INT32(entry[left].hashval) == hashValueOfRequest) {
+	while (left < numberOfLeafEntries
+		&& B_BENDIAN_TO_HOST_INT32(entry[left].hashval)
+			== hashValueOfRequest) {
 
 		uint32 offset = B_BENDIAN_TO_HOST_INT16(entry[left].nameidx);
 		TRACE("offset:(%" B_PRIu16 ")\n", offset);

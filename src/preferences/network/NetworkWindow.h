@@ -46,6 +46,8 @@ private:
 			void				_BuildProfilesMenu(BMenu* menu, int32 what);
 			void				_ScanInterfaces();
 			void				_ScanAddOns();
+			void				_AddInterface(const char* name);
+			void				_RemoveInterface(const char* name);
 			BNetworkSettingsItem*
 								_SettingsItemFor(BListItem* item);
 			void				_SortItemsUnder(BListItem* item);

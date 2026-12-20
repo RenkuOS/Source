@@ -8,8 +8,11 @@ for architectureObject in [ MultiArchSubDirSetup arm64 ] {
 		UsePrivateSystemHeaders ;
 
 		MergeObject <$(architecture)>posix_string_arch_$(TARGET_ARCH).o :
+			memchr.S
 			memcpy.S
 			memset.S
+			strlen.S
+			strnlen.S
 			;
 	}
 }

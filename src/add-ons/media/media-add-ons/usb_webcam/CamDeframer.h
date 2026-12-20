@@ -48,6 +48,8 @@ virtual ssize_t		WriteAt(off_t pos, const void *buffer, size_t size);
 virtual status_t	WaitFrame(bigtime_t timeout);
 virtual status_t	GetFrame(CamFrame **frame, bigtime_t *stamp); // caller deletes
 virtual status_t	DropFrame();
+					// packets of the frame being written were lost
+virtual void		PacketsLost();
 
 status_t	RegisterSOFTags(const uint8 **tags, int count, size_t len, size_t skip);
 status_t	RegisterEOFTags(const uint8 **tags, int count, size_t len, size_t skip);

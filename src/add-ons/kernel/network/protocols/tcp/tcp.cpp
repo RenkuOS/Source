@@ -13,6 +13,7 @@
 #include "TCPEndpoint.h"
 #include "tcp.h"
 
+#include <net_policy.h>
 #include <net_protocol.h>
 #include <net_stat.h>
 
@@ -47,6 +48,7 @@ net_buffer_module_info *gBufferModule;
 net_datalink_module_info *gDatalinkModule;
 net_socket_module_info *gSocketModule;
 net_stack_module_info *gStackModule;
+net_policy_module_info *gPolicyModule;
 
 
 static EndpointManager* sEndpointManagers[AF_MAX];
@@ -196,7 +198,10 @@ process_options(tcp_segment_header &segment, net_buffer *buffer, size_t size)
 			return;
 		}
 
-		gBufferModule->read(buffer, sizeof(tcp_header), optionsBuffer, size);
+		if (gBufferModule->read(buffer, sizeof(tcp_header), optionsBuffer,
+				size) != B_OK) {
+			return;
+		}
 		option = (tcp_option *)optionsBuffer;
 	}
 
@@ -237,7 +242,8 @@ process_options(tcp_segment_header &segment, net_buffer *buffer, size_t size)
 					segment.options |= TCP_SACK_PERMITTED;
 				break;
 			case TCP_OPTION_SACK:
-				if (option->length >= 2 && size >= option->length) {
+				if (option->length >= 2 && size >= option->length
+					&& (option->length - 2) % sizeof(tcp_sack) == 0) {
 					segment.options |= TCP_HAS_SACK;
 					segment.sackCount = min_c((option->length - 2)
 						/ sizeof(tcp_sack), MAX_SACK_BLKS);
@@ -253,7 +259,7 @@ process_options(tcp_segment_header &segment, net_buffer *buffer, size_t size)
 
 		if (length < 0) {
 			length = option->length;
-			if (length == 0 || length > (ssize_t)size)
+			if (length < 2 || length > (ssize_t)size)
 				break;
 		}
 
@@ -738,21 +744,28 @@ tcp_receive_data(net_buffer* buffer)
 		return B_ERROR;
 	}
 
-	int32 segmentAction = DROP;
+	int32 segmentAction;
 
-	TCPEndpoint* endpoint = endpointManager->FindConnection(
-		buffer->destination, buffer->source);
-	if (endpoint != NULL) {
-		segmentAction = endpoint->SegmentReceived(segment, buffer);
+	// A TIME_WAIT endpoint retired by a new SYN asks for a REDISPATCH, which
+	// normally finds the listener; it cannot ask twice, as it is now CLOSED.
+	do {
+		segmentAction = DROP;
 
-		// There are some states in which the socket could have been deleted
-		// while handling a segment. If this flag is set in segmentAction
-		// then we know the socket has been freed and can skip releasing
-		// the reference acquired in EndpointManager::FindConnection().
-		if ((segmentAction & DELETED_ENDPOINT) == 0)
-			gSocketModule->release_socket(endpoint->socket);
-	} else if ((segment.flags & TCP_FLAG_RESET) == 0)
-		segmentAction = DROP | RESET;
+		TCPEndpoint* endpoint = endpointManager->FindConnection(
+			buffer->destination, buffer->source);
+		if (endpoint != NULL) {
+			segmentAction = endpoint->SegmentReceived(segment, buffer);
+
+			// There are some states in which the socket could have been
+			// deleted while handling a segment. If this flag is set in
+			// segmentAction then we know the socket has been freed and can
+			// skip releasing the reference acquired in
+			// EndpointManager::FindConnection().
+			if ((segmentAction & DELETED_ENDPOINT) == 0)
+				gSocketModule->release_socket(endpoint->socket);
+		} else if ((segment.flags & TCP_FLAG_RESET) == 0)
+			segmentAction = DROP | RESET;
+	} while ((segmentAction & REDISPATCH) != 0);
 
 	if ((segmentAction & RESET) != 0) {
 		// send reset
@@ -865,6 +878,11 @@ tcp_init()
 	if (status < B_OK)
 		return status;
 
+	if (get_module(NET_POLICY_MODULE_NAME, (module_info**)&gPolicyModule)
+			!= B_OK) {
+		gPolicyModule = NULL;
+	}
+
 	add_debugger_command("tcp_endpoints", dump_endpoints,
 		"lists all open TCP endpoints");
 	add_debugger_command("tcp_endpoint", dump_endpoint,
@@ -879,6 +897,9 @@ tcp_uninit()
 {
 	remove_debugger_command("tcp_endpoint", dump_endpoint);
 	remove_debugger_command("tcp_endpoints", dump_endpoints);
+
+	if (gPolicyModule != NULL)
+		put_module(NET_POLICY_MODULE_NAME);
 
 	rw_lock_destroy(&sEndpointManagersLock);
 

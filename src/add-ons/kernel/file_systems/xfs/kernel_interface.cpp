@@ -174,7 +174,7 @@ xfs_put_vnode(fs_volume *_volume, fs_vnode *_node, bool reenter)
 static bool
 xfs_can_page(fs_volume *_volume, fs_vnode *_node, void *_cookie)
 {
-	return B_NOT_SUPPORTED;
+	return false;
 }
 
 
@@ -231,6 +231,7 @@ xfs_lookup(fs_volume *_volume, fs_vnode *_directory, const char *name,
 		delete iterator;
 		return status;
 	}
+	delete iterator;
 
 	entry_cache_add(volume->ID(), directory->ID(), name, *_vnodeID);
 	return get_vnode(volume->FSVolume(), *_vnodeID, NULL);

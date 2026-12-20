@@ -718,6 +718,7 @@ void x86_init_fpu();
 bool x86_check_feature(uint32 feature, enum x86_feature_type type);
 bool x86_use_pat();
 void* x86_get_double_fault_stack(int32 cpu, size_t* _size);
+void* x86_get_debug_exception_stack(int32 cpu, size_t* _size);
 int32 x86_double_fault_get_cpu(void);
 
 void x86_invalid_exception(iframe* frame);

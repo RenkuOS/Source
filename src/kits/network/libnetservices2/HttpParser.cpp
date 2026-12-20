@@ -127,6 +127,13 @@ is_chunked_transfer_encoding(const std::string& value)
 // #pragma mark -- HttpParser
 
 
+void
+HttpParser::SetLimitDecompressedBody(bool limit) noexcept
+{
+	fLimitDecompressedBody = limit;
+}
+
+
 /*!
 	\brief Explicitly mark the response as having no content.
 
@@ -192,6 +199,10 @@ HttpParser::ParseStatus(HttpBuffer& buffer, BHttpStatus& status)
 	The fields are parsed incrementally, meaning that even if the full header is not yet in the
 	\a buffer, it will still parse all complete fields and store them in the \a fields.
 
+	After the fields of an interim (1xx) response, the parser expects the
+	status line of the next response again (State() is StatusLine); the caller
+	should drop those fields.
+
 	After all fields have been parsed, it will determine the properties of the request body.
 	This means it will determine whether there is any content compression, if there is a body,
 	and if so if it has a fixed size or not.
@@ -220,13 +231,22 @@ HttpParser::ParseFields(HttpBuffer& buffer, BHttpFields& fields)
 		return false;
 	}
 
+	// An interim response (1xx, RFC 9110 section 15.2) has no content: the
+	// final response follows it on the same connection, so expect a status
+	// line again.
+	if (fStatus.StatusClass() == BHttpStatusClass::Informational) {
+		fStreamState = HttpInputStreamState::StatusLine;
+		return true;
+	}
+
 	// Determine the properties for the body
 	// RFC 7230 section 3.3.3 has a prioritized list of 7 rules around determining the body:
 	std::optional<off_t> bodyBytesTotal = std::nullopt;
 	if (fBodyType == HttpBodyType::NoContent || fStatus.StatusCode() == BHttpStatusCode::NoContent
 		|| fStatus.StatusCode() == BHttpStatusCode::NotModified) {
-		// [1] In case of HEAD (set previously), status codes 1xx (TODO!), status code 204 or 304,
-		// no content [2] NOT SUPPORTED: when doing a CONNECT request, no content
+		// [1] In case of HEAD (set previously), status codes 1xx (above),
+		// status code 204 or 304, no content [2] NOT SUPPORTED: when doing a
+		// CONNECT request, no content
 		fBodyType = HttpBodyType::NoContent;
 		fStreamState = HttpInputStreamState::Done;
 	} else if (auto header = fields.FindField("Transfer-Encoding"sv);
@@ -252,11 +272,14 @@ HttpParser::ParseFields(HttpBuffer& buffer, BHttpFields& fields)
 		// [5] If there is a valid value, then that is the expected size of the body
 		try {
 			auto contentLength = std::string();
+			bool found = false;
 			for (const auto& field: fields) {
 				if (field.Name() == "Content-Length"sv) {
-					if (contentLength.size() == 0)
+					if (!found) {
+						// a value may be empty: it cannot mark the first
 						contentLength = field.Value();
-					else if (contentLength != field.Value()) {
+						found = true;
+					} else if (contentLength != field.Value()) {
 						throw BNetworkRequestError(__PRETTY_FUNCTION__,
 							BNetworkRequestError::ProtocolError,
 							"Multiple Content-Length fields with differing values");
@@ -307,7 +330,8 @@ HttpParser::ParseFields(HttpBuffer& buffer, BHttpFields& fields)
 	// Check Content-Encoding for compression
 	auto header = fields.FindField("Content-Encoding"sv);
 	if (header != fields.end() && (header->Value() == "gzip" || header->Value() == "deflate")) {
-		fBodyParser = std::make_unique<HttpBodyDecompression>(std::move(fBodyParser));
+		fBodyParser = std::make_unique<HttpBodyDecompression>(std::move(fBodyParser),
+			fLimitDecompressedBody);
 	}
 
 	return true;
@@ -604,6 +628,12 @@ HttpChunkedBodyParser::ParseBody(HttpBuffer& buffer, HttpTransferFunction writeT
 class HttpBodyDecompression::OutputStream : public BDataIO
 {
 public:
+	OutputStream(bool limitDecompressedBody)
+		:
+		fLimitDecompressedBody(limitDecompressedBody)
+	{
+	}
+
 	void Begin(HttpTransferFunction& target)
 	{
 		fTarget = &target;
@@ -620,10 +650,11 @@ public:
 	{
 		if (fTarget == nullptr)
 			return B_ERROR;
-		if (size > kMaximumDecompressedBodySize - fTotalBytesWritten) {
+		if (fLimitDecompressedBody
+			&& size > kMaximumDecompressedBodySize - fTotalBytesWritten) {
 			throw BNetworkRequestError(__PRETTY_FUNCTION__,
 				BNetworkRequestError::ProtocolError,
-				"Decompressed HTTP response body exceeds the maximum supported size");
+				"Decompressed in-memory HTTP response body exceeds the maximum supported size");
 		}
 
 		size_t bytesWritten = (*fTarget)(static_cast<const std::byte*>(buffer), size);
@@ -636,6 +667,7 @@ public:
 	}
 
 private:
+	bool fLimitDecompressedBody;
 	HttpTransferFunction* fTarget = nullptr;
 	size_t fBytesWritten = 0;
 	size_t fTotalBytesWritten = 0;
@@ -647,9 +679,10 @@ HttpBodyDecompression::~HttpBodyDecompression() = default;
 /*!
 	\brief Set up a decompression stream that decompresses the data read by \a bodyParser.
 */
-HttpBodyDecompression::HttpBodyDecompression(std::unique_ptr<HttpBodyParser> bodyParser)
+HttpBodyDecompression::HttpBodyDecompression(std::unique_ptr<HttpBodyParser> bodyParser,
+	bool limitDecompressedBody)
 {
-	fOutputStream = std::make_unique<OutputStream>();
+	fOutputStream = std::make_unique<OutputStream>(limitDecompressedBody);
 
 	BDataIO* stream = nullptr;
 	auto result = BZlibCompressionAlgorithm().CreateDecompressingOutputStream(

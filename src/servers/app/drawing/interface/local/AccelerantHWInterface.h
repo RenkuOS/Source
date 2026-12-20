@@ -33,6 +33,10 @@ public:
 	virtual	status_t			SetMode(const display_mode& mode);
 	virtual	void				GetMode(display_mode* mode);
 	virtual	status_t			SetRotation(int32 degrees);
+	virtual	bool				InternalPanelOn() const
+									{ return fInternalPanelOn; }
+	virtual	bool				ModeSetPending() const
+									{ return fModeSetPending; }
 
 	virtual status_t			GetDeviceInfo(accelerant_device_info* info);
 
@@ -118,6 +122,8 @@ private:
 			void				_SetSystemPalette();
 			void				_SetGrayscalePalette();
 
+	static	status_t			_DisplayThread(void* data);
+
 private:
 			int					fCardFD;
 			image_id			fAccelerantImage;
@@ -153,6 +159,12 @@ private:
 			// brightness hooks
 			set_brightness		fAccSetBrightness;
 			get_brightness		fAccGetBrightness;
+
+			update_connected_displays fAccUpdateConnectedDisplays;
+			thread_id			fDisplayThread;
+			sem_id				fDisplayQuitSem;
+			bool				fInternalPanelOn;
+			bool				fModeSetPending;
 
 			// overlay hooks
 			overlay_count				fAccOverlayCount;

@@ -549,6 +549,33 @@ acpi_GetInteger(acpi_handle acpiCookie,
 }
 
 
+/*!	Some firmware reports a device as absent although it is fitted: the
+	Teclast X98 Air III selects no accelerometer (ACCS 3, where its
+	KXCJ9000 needs 1). The device's driver checks that the chip answers.
+*/
+static bool
+pch_i2c_hidden_but_fitted(const char* path)
+{
+	static const char* const kHardwareIDs[] = {
+		"KXCJ9000",		// Kionix accelerometer, kionix_accel
+	};
+
+	char* hid = NULL;
+	if (gACPI->get_device_info(path, &hid, NULL, 0, NULL, NULL) != B_OK
+		|| hid == NULL) {
+		return false;
+	}
+
+	bool fitted = false;
+	for (size_t i = 0; i < B_COUNT_OF(kHardwareIDs); i++) {
+		if (strcmp(hid, kHardwareIDs[i]) == 0)
+			fitted = true;
+	}
+	free(hid);
+	return fitted;
+}
+
+
 /*!	Registers the I2C device that \a object describes, if it is one.
 
 	A device that can not be registered is skipped, and the scan goes on with
@@ -578,8 +605,10 @@ pch_i2c_scan_bus_callback(acpi_handle object, uint32 nestingLevel,
 	// skip absent devices
 	int64 sta;
 	status = acpi_GetInteger(object, "_STA", &sta);
-	if (status == B_OK && (sta & ACPI_STA_DEVICE_PRESENT) == 0)
+	if (status == B_OK && (sta & ACPI_STA_DEVICE_PRESENT) == 0
+		&& !pch_i2c_hidden_but_fitted(path)) {
 		return B_OK;
+	}
 
 	// Attach devices for I2C resources. Children that are not I2C clients,
 	// like an ADAU7002 microphone bridge without any _CRS, are skipped:

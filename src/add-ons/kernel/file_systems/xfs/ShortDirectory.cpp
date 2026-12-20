@@ -79,6 +79,20 @@ ShortDirectory::EntrySize(int namelen)
 }
 
 
+/*!	Checks that the whole entry, including its file type and inode number,
+	lies inside the short form data of the inode.
+*/
+bool
+ShortDirectory::_EntryFits(ShortFormEntry* entry)
+{
+	size_t size = fInode->Size();
+	size_t offset = (char*)entry - (char*)fHeader;
+	if (offset + sizeof(ShortFormEntry) > size)
+		return false;
+	return offset + EntrySize(entry->namelen) <= size;
+}
+
+
 status_t
 ShortDirectory::Rewind()
 {
@@ -105,11 +119,14 @@ ShortDirectory::Lookup(const char* name, size_t length, xfs_ino_t* ino)
 		return B_OK;
 	}
 
+	if (HeaderSize() > (size_t)fInode->Size())
+		return B_BAD_DATA;
+
 	ShortFormEntry* entry = FirstEntry();
-	TRACE("Length of first entry: (%" B_PRIu8 "),offset of first entry:"
-		"(%" B_PRIu16 ")\n", entry->namelen, B_BENDIAN_TO_HOST_INT16(entry->offset.i));
 
 	for (int i = 0; i < fHeader->count; i++) {
+		if (!_EntryFits(entry))
+			return B_BAD_DATA;
 		if (xfs_name_comp(name, length, entry->name, entry->namelen)) {
 			*ino = GetEntryIno(entry);
 			return B_OK;
@@ -148,11 +165,14 @@ ShortDirectory::GetNext(char* name, size_t* length, xfs_ino_t* ino)
 		return B_OK;
 	}
 
+	if (HeaderSize() > (size_t)fInode->Size())
+		return B_BAD_DATA;
+
 	ShortFormEntry* entry = FirstEntry();
-	TRACE("Length of first entry: (%" B_PRIu8 "),offset of first entry:"
-		"(%" B_PRIu16 ")\n", entry->namelen, B_BENDIAN_TO_HOST_INT16(entry->offset.i));
 
 	for (int i = 0; i < fHeader->count; i++) {
+		if (!_EntryFits(entry))
+			return B_BAD_DATA;
 		uint16 curOffset = B_BENDIAN_TO_HOST_INT16(entry->offset.i);
 		if (curOffset > fLastEntryOffset) {
 

@@ -80,11 +80,16 @@ public:
 	void TransferRequest();
 	bool ReceiveResult();
 	void Disconnect() noexcept;
+	void AbandonSocket() noexcept;
 
 	// Object information
 	int Socket() const noexcept { return fSocket->Socket(); }
 	int32 Id() const noexcept { return fResult->id; }
 	bool CanCancel() const noexcept { return fResult->CanCancel(); }
+
+	// Inactivity timeout (the request's Timeout(), per read or write)
+	bigtime_t Deadline() const noexcept { return fDeadline; }
+	void ResetDeadline() noexcept;
 
 	// Message helper
 	void SendMessage(uint32 what, std::function<void(BMessage&)> dataFunc = nullptr) const;
@@ -111,13 +116,17 @@ private:
 	// Receive state
 	BHttpStatus fStatus;
 	BHttpFields fFields;
+	bool fResponseStarted = false;
 
 	// Redirection
 	bool fMightRedirect = false;
-	int8 fRemainingRedirects;
+	uint8 fRemainingRedirects;
 
 	// Connection counter
 	std::unique_ptr<int32, CounterDeleter> fConnectionCounter;
+
+	// Inactivity timeout
+	bigtime_t fDeadline = B_INFINITE_TIMEOUT;
 };
 
 
@@ -134,11 +143,14 @@ public:
 
 private:
 		// Thread functions
+	static status_t ControlThreadEntry(void* arg);
+	static status_t DataThreadEntry(void* arg);
 	static status_t ControlThreadFunc(void* arg);
 	static status_t DataThreadFunc(void* arg);
 
 	// Helper functions
 	std::vector<BHttpSession::Request> GetRequestsForControlThread();
+	void SetFailed(BError& error);
 
 private:
 		// constants (can be accessed unlocked)
@@ -155,6 +167,8 @@ private:
 	std::list<BHttpSession::Request> fControlQueue;
 	std::deque<BHttpSession::Request> fDataQueue;
 	std::vector<int32> fCancelList;
+	std::exception_ptr fFailure;
+		// set when one of the threads ended because of an internal error
 
 	// data owned by the controlThread
 	using Host = std::pair<BString, int>;
@@ -183,8 +197,8 @@ BHttpSession::Impl::Impl()
 	:
 	fControlQueueSem(create_sem(0, "http:control")),
 	fDataQueueSem(create_sem(0, "http:data")),
-	fControlThread(spawn_thread(ControlThreadFunc, "http:control", B_NORMAL_PRIORITY, this)),
-	fDataThread(spawn_thread(DataThreadFunc, "http:data", B_NORMAL_PRIORITY, this))
+	fControlThread(spawn_thread(ControlThreadEntry, "http:control", B_NORMAL_PRIORITY, this)),
+	fDataThread(spawn_thread(DataThreadEntry, "http:data", B_NORMAL_PRIORITY, this))
 {
 	// check initialization of semaphores
 	if (fControlQueueSem < 0)
@@ -211,7 +225,8 @@ BHttpSession::Impl::~Impl() noexcept
 	delete_sem(fControlQueueSem);
 	delete_sem(fDataQueueSem);
 	status_t threadResult;
-	wait_for_thread(fControlThread, &threadResult);
+	while (wait_for_thread(fControlThread, &threadResult) == B_INTERRUPTED)
+		;
 		// The control thread waits for the data thread
 }
 
@@ -223,6 +238,10 @@ BHttpSession::Impl::Execute(BHttpRequest&& request, BBorrow<BDataIO> target, BMe
 
 	auto retval = BHttpResult(wRequest.Result());
 	auto lock = AutoLocker<BLocker>(fLock);
+	if (fFailure) {
+		wRequest.SetError(fFailure);
+		return retval;
+	}
 	fControlQueue.push_back(std::move(wRequest));
 	release_sem(fControlQueueSem);
 	return retval;
@@ -272,6 +291,70 @@ BHttpSession::Impl::SetMaxHosts(size_t maxConnections)
 }
 
 
+/*!
+	\brief Put the session in the failed state, after an internal error ended one of its threads.
+
+	The requests in the queues get the error, and so do all later ones.
+*/
+void
+BHttpSession::Impl::SetFailed(BError& error)
+{
+	status_t status = B_ERROR;
+	if (auto systemError = dynamic_cast<BSystemError*>(&error))
+		status = systemError->Error();
+
+	auto lock = AutoLocker<BLocker>(fLock);
+	if (!fFailure) {
+		fFailure = std::make_exception_ptr(BNetworkRequestError(__PRETTY_FUNCTION__,
+			BNetworkRequestError::SystemError, status, error.DebugMessage()));
+	}
+
+	for (auto& request: fControlQueue)
+		request.SetError(fFailure);
+	fControlQueue.clear();
+	for (auto& request: fDataQueue)
+		request.SetError(fFailure);
+	fDataQueue.clear();
+}
+
+
+/*static*/ status_t
+BHttpSession::Impl::ControlThreadEntry(void* arg)
+{
+	BHttpSession::Impl* impl = static_cast<BHttpSession::Impl*>(arg);
+	try {
+		return ControlThreadFunc(arg);
+	} catch (BError& error) {
+		impl->SetFailed(error);
+	}
+
+	// The data thread finishes the requests that are already connected. The
+	// destructor only waits for this thread, so it must not end first.
+	status_t threadResult;
+	while (wait_for_thread(impl->fDataThread, &threadResult) == B_INTERRUPTED)
+		;
+	return B_ERROR;
+}
+
+
+/*static*/ status_t
+BHttpSession::Impl::DataThreadEntry(void* arg)
+{
+	BHttpSession::Impl* impl = static_cast<BHttpSession::Impl*>(arg);
+	try {
+		return DataThreadFunc(arg);
+	} catch (BError& error) {
+		impl->SetFailed(error);
+	}
+
+	// fFailure does not change once it is set
+	for (auto& entry: impl->connectionMap)
+		entry.second.SetError(impl->fFailure);
+	impl->connectionMap.clear();
+	return B_ERROR;
+}
+
+
 /*static*/ status_t
 BHttpSession::Impl::ControlThreadFunc(void* arg)
 {
@@ -314,7 +397,11 @@ BHttpSession::Impl::ControlThreadFunc(void* arg)
 			}
 
 			impl->fLock.Lock();
-			impl->fDataQueue.push_back(std::move(request));
+			if (impl->fFailure) {
+				// The data thread is gone
+				request.SetError(impl->fFailure);
+			} else
+				impl->fDataQueue.push_back(std::move(request));
 			impl->fLock.Unlock();
 			release_sem(impl->fDataQueueSem);
 		}
@@ -322,17 +409,24 @@ BHttpSession::Impl::ControlThreadFunc(void* arg)
 
 	// Clean up and make sure we are quitting
 	if (impl->fQuitting.load()) {
-		// First wait for the data thread to complete
+		// First wait for the data thread to complete. The destructor can
+		// interrupt this, as its wait_for_thread() also resumes this thread.
 		status_t threadResult;
-		wait_for_thread(impl->fDataThread, &threadResult);
-		// Cancel all requests
-		for (auto& request: impl->fControlQueue) {
-			try {
-				throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::Canceled);
-			} catch (...) {
+		while (wait_for_thread(impl->fDataThread, &threadResult) == B_INTERRUPTED)
+			;
+		// Cancel all requests, including those that were connected after the
+		// data thread stopped reading its queue
+		try {
+			throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::Canceled);
+		} catch (...) {
+			for (auto& request: impl->fControlQueue)
 				request.SetError(std::current_exception());
-			}
+			for (auto& request: impl->fDataQueue)
+				request.SetError(std::current_exception());
 		}
+		// The requests in the data queue still count as connections in
+		// fConnectionCount, which is destroyed before the queue.
+		impl->fDataQueue.clear();
 	} else {
 		throw BRuntimeError(
 			__PRETTY_FUNCTION__, "Unknown reason that the controlQueueSem is deleted");
@@ -344,6 +438,7 @@ BHttpSession::Impl::ControlThreadFunc(void* arg)
 
 
 static constexpr uint16 EVENT_CANCELLED = 0x4000;
+static constexpr uint16 EVENT_TIMED_OUT = 0x2000;
 
 
 /*static*/ status_t
@@ -356,10 +451,26 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 		object_wait_info{data->fDataQueueSem, B_OBJECT_TYPE_SEMAPHORE, B_EVENT_ACQUIRE_SEMAPHORE});
 
 	while (true) {
-		if (auto status = wait_for_objects(data->objectList.data(), data->objectList.size());
-			status == B_INTERRUPTED)
+		// Wake up for the earliest inactivity deadline, if there is one
+		bigtime_t deadline = B_INFINITE_TIMEOUT;
+		for (const auto& entry: data->connectionMap)
+			deadline = std::min(deadline, entry.second.Deadline());
+
+		ssize_t status;
+		if (deadline == B_INFINITE_TIMEOUT) {
+			status = wait_for_objects(data->objectList.data(),
+				data->objectList.size());
+		} else {
+			status = wait_for_objects_etc(data->objectList.data(),
+				data->objectList.size(), B_ABSOLUTE_TIMEOUT, deadline);
+		}
+		if (status == B_INTERRUPTED)
 			continue;
-		else if (status < 0) {
+		else if (status == B_TIMED_OUT || status == B_WOULD_BLOCK) {
+			// Nothing happened; the expired requests are handled below
+			for (auto& item: data->objectList)
+				item.events = 0;
+		} else if (status < 0) {
 			// Something went inexplicably wrong
 			throw BSystemError("wait_for_objects()", status);
 		}
@@ -382,6 +493,7 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 				auto request = std::move(data->fDataQueue.front());
 				data->fDataQueue.pop_front();
 				auto socket = request.Socket();
+				request.ResetDeadline();
 
 				data->connectionMap.insert(std::make_pair(socket, std::move(request)));
 
@@ -393,16 +505,19 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 			for (auto id: data->fCancelList) {
 				// To cancel, we set a special event status on the
 				// object_wait_info list so that we can handle it below.
-				// Also: the first item in the waitlist is always the semaphore
-				// so the fun starts at offset 1.
-				size_t offset = 0;
+				// Find the entry by socket: new requests are appended to the
+				// list, so it need not be in connectionMap (socket) order.
 				for (auto it = data->connectionMap.cbegin(); it != data->connectionMap.cend();
 					it++) {
-					offset++;
-					if (it->second.Id() == id) {
-						data->objectList[offset].events = EVENT_CANCELLED;
-						break;
+					if (it->second.Id() != id)
+						continue;
+					for (auto& item: data->objectList) {
+						if (item.type == B_OBJECT_TYPE_FD && item.object == it->first) {
+							item.events = EVENT_CANCELLED;
+							break;
+						}
 					}
+					break;
 				}
 			}
 			data->fCancelList.clear();
@@ -410,6 +525,16 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 		} else if ((data->objectList[0].events & B_EVENT_INVALID) == B_EVENT_INVALID) {
 			// The semaphore has been deleted. Start the cleanup
 			break;
+		}
+
+		// Requests with nothing to do past their deadline have timed out
+		bigtime_t now = system_time();
+		for (auto& item: data->objectList) {
+			if (item.type != B_OBJECT_TYPE_FD || item.events != 0)
+				continue;
+			auto it = data->connectionMap.find(item.object);
+			if (it != data->connectionMap.end() && it->second.Deadline() <= now)
+				item.events = EVENT_TIMED_OUT;
 		}
 
 		// Process all objects that are ready
@@ -426,6 +551,9 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 					request.SetError(std::current_exception());
 					error = true;
 				}
+
+				if (!error)
+					request.ResetDeadline();
 
 				// End failed writes
 				if (error) {
@@ -446,15 +574,27 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 				} catch (const Redirect& r) {
 					// Request is redirected, send back to the controlThread
 					// Move existing request into a new request and hand over to the control queue
-					auto lock = AutoLocker<BLocker>(data->fLock);
-					data->fControlQueue.emplace_back(request, r);
-					release_sem(data->fControlQueueSem);
+					try {
+						auto lock = AutoLocker<BLocker>(data->fLock);
+						if (data->fFailure)
+							std::rethrow_exception(data->fFailure);
+						data->fControlQueue.emplace_back(request, r);
+						release_sem(data->fControlQueueSem);
+					} catch (...) {
+						// The new URL cannot be used (SetUrl() threw, for
+						// example for an ftp: URL). The sibling handler below
+						// does not catch what is thrown in this one.
+						request.SetError(std::current_exception());
+					}
 
 					finished = true;
 				} catch (...) {
 					request.SetError(std::current_exception());
 					finished = true;
 				}
+
+				if (!finished)
+					request.ResetDeadline();
 
 				if (finished) {
 					// Clean up finished requests; including redirected requests
@@ -486,18 +626,39 @@ BHttpSession::Impl::DataThreadFunc(void* arg)
 				release_sem(data->fControlQueueSem);
 					// wake up control thread; there may queued requests unblocked.
 				resizeObjectList = true;
+			} else if ((item.events & EVENT_TIMED_OUT) == EVENT_TIMED_OUT) {
+				auto& request = data->connectionMap.find(item.object)->second;
+				request.Disconnect();
+				try {
+					throw BNetworkRequestError(__PRETTY_FUNCTION__,
+						BNetworkRequestError::NetworkError, B_TIMED_OUT);
+				} catch (...) {
+					request.SetError(std::current_exception());
+				}
+				data->connectionMap.erase(item.object);
+				release_sem(data->fControlQueueSem);
+					// wake up control thread; there may queued requests unblocked.
+				resizeObjectList = true;
 			} else if (item.events == 0) {
 				// No events for this item, skip
 				continue;
 			} else {
-				// Likely to be B_EVENT_INVALID. This should not happen
+				// Likely to be B_EVENT_INVALID: something else in the team
+				// closed the socket. Only this request fails. The descriptor
+				// number may be in use again, so it must not be closed here.
 				auto& request = data->connectionMap.find(item.object)->second;
-				request.SendMessage(UrlEvent::DebugMessage, [](BMessage& msg) {
-					msg.AddUInt32(UrlEventData::DebugType, UrlEventData::DebugError);
-					msg.AddString(UrlEventData::DebugMessage, "Unexpected event; socket deleted?");
-				});
-				throw BRuntimeError(
-					__PRETTY_FUNCTION__, "Socket was deleted at an unexpected time");
+				request.AbandonSocket();
+				try {
+					throw BNetworkRequestError(__PRETTY_FUNCTION__,
+						BNetworkRequestError::SystemError, B_FILE_ERROR,
+						"Socket was deleted at an unexpected time");
+				} catch (...) {
+					request.SetError(std::current_exception());
+				}
+				data->connectionMap.erase(item.object);
+				release_sem(data->fControlQueueSem);
+					// wake up control thread; there may be queued requests unblocked.
+				resizeObjectList = true;
 			}
 		}
 
@@ -587,7 +748,11 @@ BHttpSession::Impl::GetRequestsForControlThread()
 			}
 			auto [newIt, success] = fConnectionCount.insert({host, 1});
 			if (!success) {
-				throw BRuntimeError(__PRETTY_FUNCTION__, "Cannot insert into fConnectionCount");
+				// Cannot happen, the host was not found above
+				request.SetError(std::make_exception_ptr(BNetworkRequestError(
+					__PRETTY_FUNCTION__, BNetworkRequestError::SystemError, B_ERROR,
+					"Cannot insert into fConnectionCount")));
+				return true;
 			}
 			request.SetCounter(std::addressof(newIt->second));
 		}
@@ -668,6 +833,7 @@ BHttpSession::Request::Request(BHttpRequest&& request, BBorrow<BDataIO> target, 
 	// check if there is a target
 	if (target.HasValue())
 		fResult->bodyTarget = std::move(target);
+	fParser.SetLimitDecompressedBody(!fResult->bodyTarget.HasValue());
 
 	// inform the parser when we do a HEAD request, so not to expect content
 	if (fRequest.Method() == BHttpMethod::Head)
@@ -690,7 +856,8 @@ BHttpSession::Request::Request(Request& original, const BHttpSession::Redirect& 
 		fRequest.ClearRequestBody();
 	}
 
-	fRemainingRedirects = original.fRemainingRedirects--;
+	fRemainingRedirects = original.fRemainingRedirects - 1;
+	fParser.SetLimitDecompressedBody(!fResult->bodyTarget.HasValue());
 
 	// inform the parser when we do a HEAD request, so not to expect content
 	if (fRequest.Method() == BHttpMethod::Head)
@@ -837,6 +1004,23 @@ BHttpSession::Request::TransferRequest()
 bool
 BHttpSession::Request::ReceiveResult()
 {
+	// A status or field line can only be parsed once it is all in the buffer.
+	// If the buffer is full without a complete line, make room for a longer
+	// one, up to kMaxHeaderLineSize.
+	if (fParser.State() == HttpInputStreamState::StatusLine
+		|| fParser.State() == HttpInputStreamState::Fields) {
+		fBuffer.Flush();
+		if (fBuffer.RemainingBytes() == fBuffer.Capacity()) {
+			if (fBuffer.Capacity() >= static_cast<size_t>(kMaxHeaderLineSize)) {
+				throw BNetworkRequestError(__PRETTY_FUNCTION__,
+					BNetworkRequestError::ProtocolError,
+					"A status or header line is too long");
+			}
+			fBuffer.Reserve(std::min(fBuffer.Capacity() * 2,
+				static_cast<size_t>(kMaxHeaderLineSize)));
+		}
+	}
+
 	// First: stream data from the socket
 	auto bytesRead = fBuffer.ReadFrom(fSocket.get());
 
@@ -846,12 +1030,14 @@ BHttpSession::Request::ReceiveResult()
 	auto readEnd = bytesRead == 0;
 
 	// Parse the content in the buffer
+parseResponse:
 	switch (fParser.State()) {
 		case HttpInputStreamState::StatusLine:
 		{
-			if (fBuffer.RemainingBytes() == static_cast<size_t>(bytesRead)) {
-				// In the initial run, the bytes in the buffer will match the bytes read to indicate
-				// the response has started.
+			if (!fResponseStarted && fBuffer.RemainingBytes() > 0) {
+				// The first bytes of the response have arrived. Not again for
+				// the final response after an interim (1xx) one.
+				fResponseStarted = true;
 				SendMessage(UrlEvent::ResponseStarted);
 			}
 
@@ -893,7 +1079,9 @@ BHttpSession::Request::ReceiveResult()
 					return true;
 				}
 
-				if (!fMightRedirect) {
+				const bool interim
+					= fStatus.StatusClass() == BHttpStatusClass::Informational;
+				if (!fMightRedirect && !interim) {
 					// we are not redirecting and there is no error, so inform listeners
 					SendMessage(UrlEvent::HttpStatus, [this](BMessage& msg) {
 						msg.AddInt16(UrlEventData::HttpStatusCode, fStatus.code);
@@ -921,6 +1109,14 @@ BHttpSession::Request::ReceiveResult()
 						"Response did not include a complete header section");
 				}
 				break;
+			}
+
+			if (fParser.State() == HttpInputStreamState::StatusLine) {
+				// That was an interim (1xx) response: drop its fields and parse
+				// the final response, which may already be in the buffer, so do
+				// not wait for the socket.
+				fFields.MakeEmpty();
+				goto parseResponse;
 			}
 
 			// The headers have been received, now set up the rest of the response handling
@@ -1043,6 +1239,38 @@ void
 BHttpSession::Request::Disconnect() noexcept
 {
 	fSocket->Disconnect();
+}
+
+
+/*!
+	\brief Give up the socket without closing it, because something else closed it already.
+
+	The descriptor number may belong to another file by now. The destructor of BSocket would
+	close that one, so the object is leaked on purpose.
+*/
+void
+BHttpSession::Request::AbandonSocket() noexcept
+{
+	fSocket.release();
+}
+
+
+/*!
+	\brief Start the inactivity timeout again from now.
+
+	The request's Timeout() is the longest it may go without being able to
+	send or receive anything. An infinite or non-positive timeout means no
+	limit.
+*/
+void
+BHttpSession::Request::ResetDeadline() noexcept
+{
+	bigtime_t timeout = fRequest.Timeout();
+	bigtime_t now = system_time();
+	if (timeout <= 0 || timeout >= B_INFINITE_TIMEOUT - now)
+		fDeadline = B_INFINITE_TIMEOUT;
+	else
+		fDeadline = now + timeout;
 }
 
 
