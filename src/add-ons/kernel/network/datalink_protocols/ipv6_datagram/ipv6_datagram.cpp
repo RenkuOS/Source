@@ -896,7 +896,13 @@ ndp_timer(struct net_timer* timer, void* data)
 
 		default:
 		{
-			if (entry->timer_state > NDP_STATE_LAST_REQUEST)
+			// ndp_remove_protocol_entries() can clear entry->protocol while
+			// this runs without sCacheLock, so read it only once. ~ndp_entry()
+			// waits for this timer before the protocol is deleted, which keeps
+			// the local valid.
+			net_datalink_protocol* protocol
+				= atomic_pointer_get(&entry->protocol);
+			if (entry->timer_state > NDP_STATE_LAST_REQUEST || protocol == NULL)
 				break;
 
 			TRACE(("  send request for NDP entry %p!\n", entry));
@@ -921,7 +927,7 @@ ndp_timer(struct net_timer* timer, void* data)
 
 			// we're trying to resolve the address, so keep sending requests
 			status_t status = ndp_send_request(
-				(ipv6_datalink_protocol*)entry->protocol, request);
+				(ipv6_datalink_protocol*)protocol, request);
 			if (status < B_OK)
 				gBufferModule->free(request);
 
@@ -1043,9 +1049,35 @@ ipv6_datalink_init(net_interface* interface, net_domain* domain,
 }
 
 
+static void
+ndp_remove_protocol_entries(net_datalink_protocol* protocol)
+{
+	MutexLocker locker(sCacheLock);
+
+	AddressCache::Iterator iterator(sCache);
+	while (iterator.HasNext()) {
+		ndp_entry* entry = iterator.Next();
+		if (entry->protocol != protocol)
+			continue;
+
+		sCache->Remove(entry);
+		entry->flags |= NDP_FLAG_REMOVED;
+		entry->protocol = NULL;
+
+		locker.Unlock();
+		delete entry;
+		locker.Lock();
+
+		iterator.Rewind();
+	}
+}
+
+
 static status_t
 ipv6_datalink_uninit(net_datalink_protocol* protocol)
 {
+	ndp_remove_protocol_entries(protocol);
+
 	sStackModule->unregister_device_handler(protocol->interface->device,
 		B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_IPV6));
 
