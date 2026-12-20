@@ -31,6 +31,19 @@ VMTranslationMap::~VMTranslationMap()
 }
 
 
+/*!	Frees the paging structures (page tables and the like) in the range
+	[start, end] that map nothing anymore. Called after an area of a user
+	address space was unmapped; the address space must be write-locked.
+
+	The default implementation does nothing: the structures are kept until the
+	address space is deleted.
+*/
+void
+VMTranslationMap::FreeUnusedPagingStructures(addr_t start, addr_t end)
+{
+}
+
+
 /*!	Unmaps a range of pages of an area.
 
 	The default implementation just iterates over all virtual pages of the
