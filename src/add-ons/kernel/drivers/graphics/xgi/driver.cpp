@@ -816,6 +816,26 @@ device_free(void* cookie)
 	return B_OK;
 }
 
+/* XGI_GET_PIO/XGI_SET_PIO let userland poke an arbitrary x86 I/O port by
+ * number, guarded only by a magic-number check - that would otherwise let
+ * any process that can open this device reach ports far outside the
+ * graphics hardware (PCI config 0xCF8/0xCFC, disk controllers, etc). Limit
+ * them to the standard VGA range and this device's own relocated I/O
+ * window (BAR2). */
+static bool
+xgi_pio_port_allowed(DeviceInfo* device, uint16 port)
+{
+	if (port >= 0x3B0 && port <= 0x3DF)
+		return true;
+
+	uint16 ioBase = device->sharedInfo->ioBase;
+	uint16 ioSize = device->sharedInfo->ioSize;
+	if (ioSize != 0 && port >= ioBase && port < (uint32)ioBase + ioSize)
+		return true;
+
+	return false;
+}
+
 static status_t
 device_ioctl(void* cookie, uint32 msg, void* buf, size_t len)
 {
@@ -860,6 +880,8 @@ device_ioctl(void* cookie, uint32 msg, void* buf, size_t len)
 				return B_BAD_ADDRESS;
 			if (pio.magic != XGI_PRIVATE_DATA_MAGIC)
 				return B_BAD_VALUE;
+			if (!xgi_pio_port_allowed(device, pio.port))
+				return B_NOT_ALLOWED;
 			pio.value = in8(pio.port);
 			return user_memcpy(buf, &pio, sizeof(pio));
 		}
@@ -870,6 +892,8 @@ device_ioctl(void* cookie, uint32 msg, void* buf, size_t len)
 				return B_BAD_ADDRESS;
 			if (pio.magic != XGI_PRIVATE_DATA_MAGIC)
 				return B_BAD_VALUE;
+			if (!xgi_pio_port_allowed(device, pio.port))
+				return B_NOT_ALLOWED;
 			out8(pio.value, pio.port);
 			return B_OK;
 		}
