@@ -6,6 +6,7 @@
 
 #include "LocalDeviceHandler.h"
 
+#include <bluetooth/bdaddrUtils.h>
 #include <bluetooth/bluetooth_error.h>
 
 
@@ -78,6 +79,40 @@ LocalDeviceHandler::ClearWantedEvent(BMessage* msg)
 {
 	fEventsWanted.Lock();
 	fEventsWanted.RemoveMessage(msg);
+	fEventsWanted.Unlock();
+}
+
+
+/*!	Removes the petition that expects \a opcode for the device at
+	\a address and carries the number \a attempt: one a Create Connection
+	without an answer left behind would take an event of a later attempt.
+	A petition whose command got its answer no longer expects the opcode,
+	and the attempt number keeps a later attempt's petition safe.
+*/
+void
+LocalDeviceHandler::ClearPetitionByAddress(const bdaddr_t& address,
+	uint16 opcode, uint32 attempt)
+{
+	fEventsWanted.Lock();
+	for (int32 index = 0; index < fEventsWanted.CountMessages(); index++) {
+		BMessage* petition = fEventsWanted.FindMessage(index);
+		const bdaddr_t* petitionAddress;
+		ssize_t size;
+		int16 opcodeFound;
+		uint32 attemptFound;
+		if (petition->FindData("bdaddr", B_ANY_TYPE,
+				(const void**)&petitionAddress, &size) == B_OK
+			&& size == (ssize_t)sizeof(bdaddr_t)
+			&& bdaddrUtils::Compare(*petitionAddress, address)
+			&& petition->FindUInt32("attempt", &attemptFound) == B_OK
+			&& attemptFound == attempt
+			&& petition->FindInt16("opcodeExpected", &opcodeFound) == B_OK
+			&& (uint16)opcodeFound == opcode) {
+			fEventsWanted.RemoveMessage(petition);
+			delete petition;
+			break;
+		}
+	}
 	fEventsWanted.Unlock();
 }
 
