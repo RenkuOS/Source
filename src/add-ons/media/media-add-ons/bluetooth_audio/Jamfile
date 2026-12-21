@@ -6,6 +6,8 @@ SubDirC++Flags -D__STDC_CONSTANT_MACROS ;
 
 local sources =
 	A2dpStream.cpp
+	BluetoothAudioAddOn.cpp
+	BluetoothAudioNode.cpp
 	;
 
 local architectureObject ;
@@ -22,9 +24,13 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 		UseHeaders [ FDirName $(ffmpegHeaders) libavcodec ] ;
 		UseHeaders [ FDirName $(ffmpegHeaders) libavutil ] ;
 
-		# the media add-on that uses it comes next
-		StaticLibrary [ MultiArchDefaultGristFiles libbluetooth_a2dp.a ] :
+		Addon [ MultiArchDefaultGristFiles bluetooth_audio.media_addon ] :
 			$(sources)
+			:
+			# the SBC encoder (from the FFmpeg optional package)
+			[ BuildFeatureAttribute ffmpeg : libraries ]
+
+			be bluetooth media network [ TargetLibsupc++ ]
 		;
 	}
 }
