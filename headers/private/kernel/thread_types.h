@@ -660,7 +660,8 @@ private:
 			BKernel::PendingSignals	fPendingSignals;
 									// protected by signal_lock
 			struct sigaction 	fSignalActions[MAX_SIGNAL_NUMBER];
-									// indexed signal - 1, protected by fLock
+									// indexed signal - 1, protected by
+									// signal_lock
 
 			UserTimerList		fUserTimers;			// protected by fLock
 			TeamTimeUserTimerList fCPUTimeUserTimers;
