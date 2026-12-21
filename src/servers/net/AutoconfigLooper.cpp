@@ -128,11 +128,7 @@ AutoconfigLooper::_ConfigureIPv4()
 		AddHandler(fCurrentClient);
 	}
 
-	// set IFF_CONFIGURING flag on interface
-
-	BNetworkInterface interface(fDevice.String());
-	int32 flags = interface.Flags() & ~IFF_AUTO_CONFIGURED;
-	interface.SetFlags(flags | IFF_CONFIGURING);
+	_SetConfiguring(AF_INET, true);
 
 	if (fCurrentClient->Start() == B_OK)
 		return;
@@ -152,9 +148,15 @@ AutoconfigLooper::_ConfigureIPv4Failed()
 	// TODO: have a look at zeroconf
 	// TODO: this could also be done add-on based
 
+	if (!_IsConfiguring(AF_INET)) {
+		// The interface got an IPv4 address in the mean time
+		return;
+	}
+
 	BNetworkInterface interface(fDevice.String());
 	if ((interface.Flags() & IFF_CONFIGURING) == 0) {
 		// Someone else configured the interface in the mean time
+		fConfiguringFamilies.erase(AF_INET);
 		return;
 	}
 
@@ -187,6 +189,39 @@ AutoconfigLooper::_ConfigureIPv4Failed()
 	message.AddMessage("address", &address);
 
 	fTarget.SendMessage(&message, this);
+}
+
+
+/*!	Notes whether the address \a family is being configured. The interface
+	shows IFF_CONFIGURING as long as any family is.
+*/
+void
+AutoconfigLooper::_SetConfiguring(int family, bool configuring)
+{
+	if (configuring)
+		fConfiguringFamilies.insert(family);
+	else if (fConfiguringFamilies.erase(family) == 0)
+		return;
+
+	BNetworkInterface interface(fDevice.String());
+	int32 flags = interface.Flags();
+	if (configuring) {
+		// As before, the interface no longer counts as configured while
+		// the new configuration runs
+		flags = (flags & ~IFF_AUTO_CONFIGURED) | IFF_CONFIGURING;
+	} else if (fConfiguringFamilies.empty())
+		flags &= ~IFF_CONFIGURING;
+	else
+		return;
+
+	interface.SetFlags(flags);
+}
+
+
+bool
+AutoconfigLooper::_IsConfiguring(int family) const
+{
+	return fConfiguringFamilies.find(family) != fConfiguringFamilies.end();
 }
 
 
@@ -313,9 +348,17 @@ AutoconfigLooper::MessageReceived(BMessage* message)
 			break;
 
 		case kMsgInterfaceConfigured:
+		{
+			int32 family;
+			for (int32 index = 0; message->FindInt32("family", index, &family)
+					== B_OK; index++) {
+				_SetConfiguring(family, false);
+			}
+
 			fConfigured = true;
 			fJoinTimeout = kMinAutoJoinTimeout;
 			break;
+		}
 
 		default:
 			BLooper::MessageReceived(message);

@@ -37,7 +37,7 @@ SimpleTest NetworkAddressBracketTest : NetworkAddressBracketTest.cpp
 	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be ;
 
 SimpleTest InterfaceAddressFlagsTest : InterfaceAddressFlagsTest.cpp
-	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be ;
+	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be [ TargetLibstdc++ ] ;
 
 UseHeaders [ FDirName $(HAIKU_TOP) src kits network libnetapi ] ;
 
