@@ -28,6 +28,9 @@ struct net_device_interface;
 // Additional address flags
 #define IFAF_DIRECT_ADDRESS		0x1000
 
+// Address flags that user space may set and read
+#define IFAF_USER_FLAGS			(IFAF_AUTO_CONFIGURED | IFAF_CONFIGURING)
+
 
 struct InterfaceAddress : DoublyLinkedListLinkImpl<InterfaceAddress>,
 		net_interface_address, BReferenceable {
@@ -37,6 +40,7 @@ struct InterfaceAddress : DoublyLinkedListLinkImpl<InterfaceAddress>,
 	virtual						~InterfaceAddress();
 
 			status_t			SetTo(const ifaliasreq& request);
+			bool				SetUserFlags(uint32 userFlags);
 
 			status_t			SetLocal(const sockaddr* to);
 			status_t			SetDestination(const sockaddr* to);

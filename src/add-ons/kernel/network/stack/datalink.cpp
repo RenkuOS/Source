@@ -992,6 +992,12 @@ interface_protocol_control(net_datalink_protocol* _protocol, int32 option,
 						->ifra_destination,
 					sizeof(sockaddr_storage));
 			}
+			if (status == B_OK) {
+				uint32 flags = address->flags & IFAF_USER_FLAGS;
+				status = copy_to_request(
+					&((struct ifaliasreq*)argument)->ifra_flags, &flags,
+					sizeof(flags));
+			}
 
 			address->ReleaseReference();
 
