@@ -1501,6 +1501,10 @@ copy_user_process_args(const char* const* userFlatArgs, size_t flatArgsSize,
 		return B_BAD_ADDRESS;
 	}
 
+	// the aligned tail is copied to the new image's stack as well
+	memset((char*)flatArgs + flatArgsSize, 0,
+		_ALIGN(flatArgsSize) - flatArgsSize);
+
 	// check and relocate the array
 	status_t error = B_OK;
 	// the strings follow the two NULL terminated pointer arrays
@@ -2775,6 +2779,8 @@ wait_for_child(pid_t child, uint32 flags, siginfo_t& _info,
 	// When we got here, we have a valid death entry, and already got
 	// unregistered from the team or group. Fill in the returned info.
 	memset(&_info, 0, sizeof(_info));
+	memset(&_usage_info, 0, sizeof(_usage_info));
+		// stopped and continued children have no usage info
 	_info.si_signo = SIGCHLD;
 	_info.si_pid = foundEntry.thread;
 	_info.si_uid = foundEntry.signaling_user;
@@ -4705,6 +4711,8 @@ _user_get_team_usage_info(team_id team, int32 who, team_usage_info* userInfo,
 		return B_BAD_VALUE;
 
 	team_usage_info info;
+	memset(&info, 0, sizeof(info));
+		// it is copied out also when the call failed
 	status_t status = common_get_team_usage_info(team, who, &info,
 		B_CHECK_PERMISSION);
 
