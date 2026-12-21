@@ -918,6 +918,8 @@ _user_set_scheduler_mode(int32 mode)
 	// The scheduler mode is system-wide, so a jail must not change it.
 	if (team_current_is_jailed())
 		return B_NOT_ALLOWED;
+	if (geteuid() != 0)
+		return B_PERMISSION_DENIED;
 
 	scheduler_mode schedulerMode = static_cast<scheduler_mode>(mode);
 	status_t error = scheduler_set_operation_mode(schedulerMode);
