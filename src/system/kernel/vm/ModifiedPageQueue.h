@@ -29,18 +29,23 @@ public:
 private:
 	static	status_t			_WriterThreadEntry(void* _this);
 			status_t			_PageWriter();
+			void				_SetUnwritablePages(page_num_t count);
 
 private:
 			thread_id			fWriterThread;
 			BinarySemaphore		fPageWriterCondition;
 
 			bigtime_t			fLastAveragePageWriteDuration;
+			page_num_t			fUnwritablePages = 0;
+				// pages the page writer found it cannot write, see
+				// IsOverQuota()
 
 private:
 	static	ConditionVariable	sUnderQuotaCondition;
 	static	int64				sGlobalModifiedCount;
 	static	int32				sActiveQueueCount;
-									// queues with modified pages, as last reported
+									// queues with modified pages they can
+									// write, as last reported
 			int64				fLastReportedModifiedCount = 0;
 
 	static	bigtime_t			sGlobalEstimatedWriteDuration;
