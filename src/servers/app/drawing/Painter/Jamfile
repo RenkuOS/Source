@@ -12,6 +12,7 @@ UseBuildFeatureHeaders freetype ;
 
 SEARCH_SOURCE += [ FDirName $(SUBDIR) drawing_modes ] ;
 SEARCH_SOURCE += [ FDirName $(SUBDIR) bitmap_painter ] ;
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src servers app drawing ] ;
 
 local PAINTER_ARCH_SOURCES ;
 if $(TARGET_ARCH) = x86 {
@@ -33,6 +34,10 @@ StaticLibrary libpainter.a :
 	BitmapPainter.cpp
 
 	AGGTextRenderer.cpp
+
+	# from ../: libpainter.a is linked after libasdrawing.a, so both can
+	# use it from here
+	ParallelRows.cpp
 
 	$(PAINTER_ARCH_SOURCES)
 ;
