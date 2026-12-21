@@ -218,10 +218,19 @@ l2cap_handle_configuration_rsp(HciConnection* conn, L2capEndpoint* endpoint,
 		return B_OK;
 	}
 
+	// The ident's reference is released by our caller, after this. But an
+	// answer that makes the endpoint give up its configuration while the
+	// ident is still its own (a continued answer) releases it under the
+	// endpoint's lock, and closing the channel then drops its binding: the
+	// last two references of a child of a closed listener. Ours keeps the
+	// endpoint until the lock is dropped, as for the requests.
+	if (!gSocketModule->acquire_socket(endpoint->socket))
+		return B_ERROR;
 	endpoint->_HandleConfigurationRsp(ident, scid, flags, result,
 		options.mtu_set ? &options.mtu : NULL,
 		options.flush_timeout_set ? &options.flush_timeout : NULL,
 		options.qos_set ? &options.qos : NULL);
+	gSocketModule->release_socket(endpoint->socket);
 	return B_OK;
 }
 
@@ -303,8 +312,16 @@ l2cap_handle_info_req(HciConnection* conn, uint8 ident, net_buffer* buffer)
 	uint8 replyCode = 0;
 	switch (type) {
 		case l2cap_information_req::TYPE_CONNECTIONLESS_MTU:
+		case l2cap_information_req::TYPE_EXTENDED_FEATURES:
 			reply = make_l2cap_information_rsp(replyCode, type,
 				l2cap_information_rsp::RESULT_SUCCESS, L2CAP_MTU_DEFAULT);
+			break;
+
+		case l2cap_information_req::TYPE_FIXED_CHANNELS:
+			// none, as the extended features tell: not supported is the
+			// answer the specification expects
+			reply = make_l2cap_information_rsp(replyCode, type,
+				l2cap_information_rsp::RESULT_NOT_SUPPORTED, 0);
 			break;
 
 	    default:
