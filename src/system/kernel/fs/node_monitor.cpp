@@ -51,6 +51,8 @@ struct monitor_listener {
 	NotificationListener *listener;
 	uint32				flags;
 	node_monitor		*monitor;
+	io_context			*context;
+		// the I/O context (team) the listener belongs to
 };
 
 typedef DoublyLinkedList<monitor_listener, DoublyLinkedListMemberGetLink<
@@ -137,7 +139,8 @@ class NodeMonitorService : public NotificationService {
 		status_t _GetMonitor(io_context *context, dev_t device, ino_t node,
 			bool addIfNecessary, node_monitor **_monitor,
 			bool isVolumeListener);
-		monitor_listener *_MonitorListenerFor(node_monitor* monitor,
+		monitor_listener *_MonitorListenerFor(io_context* context,
+			node_monitor* monitor,
 			NotificationListener& notificationListener);
 		status_t _AddMonitorListener(io_context *context,
 			node_monitor* monitor, uint32 flags,
@@ -275,7 +278,7 @@ NodeMonitorService::_RemoveListener(io_context *context, dev_t device,
 		return B_BAD_VALUE;
 
 	// see if it has the listener we are looking for
-	monitor_listener* listener = _MonitorListenerFor(monitor,
+	monitor_listener* listener = _MonitorListenerFor(context, monitor,
 		notificationListener);
 	if (listener == NULL)
 		return B_BAD_VALUE;
@@ -382,15 +385,16 @@ NodeMonitorService::_GetMonitor(io_context *context, dev_t device, ino_t node,
 	Must be called with monitors lock hold.
 */
 monitor_listener*
-NodeMonitorService::_MonitorListenerFor(node_monitor* monitor,
-	NotificationListener& notificationListener)
+NodeMonitorService::_MonitorListenerFor(io_context* context,
+	node_monitor* monitor, NotificationListener& notificationListener)
 {
 	MonitorListenerList::Iterator iterator
 		= monitor->listeners.GetIterator();
 
 	while (monitor_listener* listener = iterator.Next()) {
-		// does this listener match?
-		if (*listener->listener == notificationListener)
+		// does this listener of the same team match?
+		if (listener->context == context
+			&& *listener->listener == notificationListener)
 			return listener;
 	}
 
@@ -403,7 +407,11 @@ NodeMonitorService::_AddMonitorListener(io_context *context,
 	node_monitor* monitor, uint32 flags,
 	NotificationListener& notificationListener)
 {
-	monitor_listener *listener = new(std::nothrow) monitor_listener;
+	// Check the limit here: a monitor that exists already is shared, so
+	// _GetMonitor() doesn't count new listeners on it.
+	monitor_listener *listener = NULL;
+	if (context->num_monitors < context->max_monitors)
+		listener = new(std::nothrow) monitor_listener;
 	if (listener == NULL) {
 		// no memory for the listener, so remove the monitor as well if needed
 		if (monitor->listeners.IsEmpty())
@@ -416,6 +424,7 @@ NodeMonitorService::_AddMonitorListener(io_context *context,
 	listener->listener = &notificationListener;
 	listener->flags = flags;
 	listener->monitor = monitor;
+	listener->context = context;
 
 	monitor->listeners.Add(listener);
 	list_add_link_to_head(&context->node_monitors, listener);
@@ -464,7 +473,8 @@ NodeMonitorService::_UpdateListener(io_context *context, dev_t device,
 
 	MonitorListenerList::Iterator iterator = monitor->listeners.GetIterator();
 	while (monitor_listener* listener = iterator.Next()) {
-		if (*listener->listener == notificationListener) {
+		if (listener->context == context
+			&& *listener->listener == notificationListener) {
 			if (addFlags)
 				listener->flags |= flags;
 			else
@@ -1021,7 +1031,8 @@ NodeMonitorService::UpdateUserListener(io_context *context, dev_t device,
 
 	MonitorListenerList::Iterator iterator = monitor->listeners.GetIterator();
 	while (monitor_listener* listener = iterator.Next()) {
-		if (*listener->listener == userListener) {
+		if (listener->context == context
+			&& *listener->listener == userListener) {
 			listener->flags |= flags;
 			return B_OK;
 		}
