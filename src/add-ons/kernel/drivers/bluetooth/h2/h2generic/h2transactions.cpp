@@ -153,8 +153,8 @@ event_complete(void* cookie, status_t status, void* data, size_t actual_len)
 	if (bdev == NULL)
 		return;
 
-	if (status == B_CANCELED || status == B_DEV_CRC_ERROR)
-		return; // or not running anymore...
+	if (status == B_CANCELED)
+		return; // not running anymore
 
 	// a transfer lost: where the events stand is not known any more
 	if (status != B_OK)
@@ -199,8 +199,8 @@ acl_rx_complete(void* cookie, status_t status, void* data, size_t actual_len)
 	if (bdev == NULL)
 		return;
 
-	if (status == B_CANCELED || status == B_DEV_CRC_ERROR)
-		return; // or not running anymore...
+	if (status == B_CANCELED)
+		return; // not running anymore
 
 	if (status != B_OK && start_rx_recovery(bdev, data, false))
 		return;
