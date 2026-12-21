@@ -22,6 +22,7 @@
 
 #include <Entry.h>
 #include <FindDirectory.h>
+#include <MessageRunner.h>
 #include <stdio.h>
 #include <syslog.h>
 #include <new>
@@ -533,6 +534,11 @@ LocalDeviceImpl::HandleEvent(struct hci_event_header* event)
 			TRACE_BT("LocalDeviceImpl: Incoming CommandComplete(%d) for %s\n", commandComplete->ncmd,
 				BluetoothCommandOpcode(commandComplete->opcode));
 
+			if (commandComplete->opcode
+					== PACK_OPCODE(OGF_INFORMATIONAL_PARAM, OCF_READ_BUFFER_SIZE)) {
+				_KeepBufferSize(commandComplete);
+			}
+
 			request = FindPetition(event->ecode, commandComplete->opcode,
 				&eventIndexLocation);
 
@@ -723,21 +729,7 @@ LocalDeviceImpl::CommandComplete(struct hci_ev_cmd_complete* event,
 				= JumpEventHeader<struct hci_rp_read_buffer_size,
 				struct hci_ev_cmd_complete>(event);
 
-			if (buffer->status == BT_OK) {
-
-				if (!IsPropertyAvailable("acl_mtu"))
-					fProperties->AddInt16("acl_mtu", buffer->acl_mtu);
-
-				if (!IsPropertyAvailable("sco_mtu"))
-					fProperties->AddInt8("sco_mtu", buffer->sco_mtu);
-
-				if (!IsPropertyAvailable("acl_max_pkt"))
-					fProperties->AddInt16("acl_max_pkt", buffer->acl_max_pkt);
-
-				if (!IsPropertyAvailable("sco_max_pkt"))
-					fProperties->AddInt16("sco_max_pkt", buffer->sco_max_pkt);
-
-			}
+			// _KeepBufferSize() kept it
 
 			TRACE_BT("LocalDeviceImpl: Reply for Read Buffer Size %x\n", buffer->status);
 
@@ -1534,6 +1526,7 @@ LocalDeviceImpl::CreateConnection(BMessage* message)
 	}
 
 	rdConn->outgoing = true;
+	rdConn->connect_attempt++;
 	message->FindString("name", &rdConn->friendly_name);
 	message->FindUInt8("pscan_rep_mode", &rdConn->pscan_rep_mode);
 	message->FindUInt16("clock_offset", &rdConn->clock_offset);
@@ -1569,6 +1562,9 @@ LocalDeviceImpl::CreateConnection(BMessage* message)
 
 	if (fHCIDelegate->IssueCommand(command.Data(), command.Size()) == B_ERROR) {
 		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
+		// it is not being connected: it can be asked for again
+		if (rdConn->conn_state == RemoteDevice::CONNECTING)
+			_LinkDown(rdConn);
 		return;
 	} else {
 		TRACE_BT("LocalDeviceImpl: Command issued for %s\n", __FUNCTION__);
@@ -1704,6 +1700,56 @@ LocalDeviceImpl::SetConnectable(bool discoverable)
 }
 
 
+/*!	Asks the controller for the size and number of the ACL packets it
+	takes. Its driver keeps the answer: until then it does not know how
+	many packets it may give the controller, and the stack cuts the L2CAP
+	packets at the minimum of 48 bytes, too small for audio to keep up.
+	Applications ask too (LocalDevice), but none might run. Returns false
+	when the answer is known already: _KeepBufferSize() keeps it, whoever
+	asked.
+*/
+bool
+LocalDeviceImpl::ReadBufferSize()
+{
+	if (IsPropertyAvailable("acl_mtu"))
+		return false;
+
+	size_t size;
+	void* command = buildReadBufferSize(&size);
+	if (command == NULL)
+		return true;
+
+	if (fHCIDelegate->IssueCommand(command, size) == B_ERROR)
+		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
+	free(command);
+	return true;
+}
+
+
+/*!	Keeps what the controller answered to a Read Buffer Size. It is not
+	asked with a petition: one left after a command that was lost would
+	take the answer an application waits for.
+*/
+void
+LocalDeviceImpl::_KeepBufferSize(struct hci_ev_cmd_complete* event)
+{
+	struct hci_rp_read_buffer_size* buffer
+		= JumpEventHeader<struct hci_rp_read_buffer_size,
+		struct hci_ev_cmd_complete>(event);
+	if (buffer->status != BT_OK)
+		return;
+
+	if (!IsPropertyAvailable("acl_mtu"))
+		fProperties->AddInt16("acl_mtu", buffer->acl_mtu);
+	if (!IsPropertyAvailable("sco_mtu"))
+		fProperties->AddInt8("sco_mtu", buffer->sco_mtu);
+	if (!IsPropertyAvailable("acl_max_pkt"))
+		fProperties->AddInt16("acl_max_pkt", buffer->acl_max_pkt);
+	if (!IsPropertyAvailable("sco_max_pkt"))
+		fProperties->AddInt16("sco_max_pkt", buffer->sco_max_pkt);
+}
+
+
 void
 LocalDeviceImpl::AllowRoleSwitch()
 {
@@ -1713,6 +1759,116 @@ LocalDeviceImpl::AllowRoleSwitch()
 	policy->policy = B_HOST_TO_LENDIAN_INT16(HCI_LINK_POLICY_ROLE_SWITCH);
 	if (fHCIDelegate->IssueCommand(policy.Data(), policy.Size()) == B_ERROR)
 		TRACE_BT("LocalDeviceImpl: Command issued error for link policy\n");
+}
+
+
+/*!	Connects the next paired audio device (speakers, headphones) from
+	\a index on that is not connected: unlike keyboards and mice, these wait
+	for the computer to connect them. Returns whether it started a
+	connection, and moves \a index past that device. A controller pages one
+	device at a time, so the caller waits before asking for the next one.
+*/
+bool
+LocalDeviceImpl::ReconnectAudioDevice(int32& index)
+{
+	static const uint8 kMajorClassAudioVideo = 0x04;
+
+	for (; index < fRemoteDevicesList.CountItems(); index++) {
+		ServerRemoteDevice* rd = fRemoteDevicesList.ItemAt(index);
+		if ((rd->classOfDevice[1] & 0x1f) != kMajorClassAudioVideo
+			|| !_CanReconnect(rd)) {
+			continue;
+		}
+
+		_Reconnect(rd);
+		index++;
+		return true;
+	}
+
+	return false;
+}
+
+
+/*!	Connects the paired device with the address \a address, for a client
+	that needs a link to it (an audio output that has something to play).
+	Returns whether it started a connection: not when the device is not
+	paired, or is connected or connecting already.
+*/
+bool
+LocalDeviceImpl::ConnectPairedDevice(const bdaddr_t& address)
+{
+	ServerRemoteDevice* rd = RemoteDeviceByAddr(address);
+	if (rd == NULL || !_CanReconnect(rd))
+		return false;
+
+	_Reconnect(rd);
+	return true;
+}
+
+
+bool
+LocalDeviceImpl::_CanReconnect(ServerRemoteDevice* rd)
+{
+	linkkey_t nullKey = LinkKeyUtils::NullKey();
+	return rd->conn_state == RemoteDevice::DISCONNECTED
+		&& !LinkKeyUtils::Compare(&rd->link_key, &nullKey);
+}
+
+
+void
+LocalDeviceImpl::_Reconnect(ServerRemoteDevice* rd)
+{
+	// what every controller can do; the features give more when known
+	static const int16 kBasicPacketTypes
+		= HCI_DM1 | HCI_DH1 | HCI_DM3 | HCI_DH3 | HCI_DM5 | HCI_DH5;
+
+	TRACE_BT("LocalDeviceImpl: reconnecting %s\n", rd->friendly_name.String());
+
+	BMessage request(BT_REQ_CREATE_CONN);
+	request.AddData("bdaddr", B_ANY_TYPE, &rd->bdaddr, sizeof(bdaddr_t));
+	request.AddString("name", rd->friendly_name);
+	request.AddUInt32("record", rd->classOfDevice[0]
+		| rd->classOfDevice[1] << 8 | rd->classOfDevice[2] << 16);
+	int16 packetType;
+	if (fProperties->FindInt16("packet_type", &packetType) != B_OK)
+		packetType = kBasicPacketTypes;
+	request.AddUInt16("packet type", (uint16)packetType);
+	request.AddUInt8("pscan_rep_mode", rd->pscan_rep_mode);
+	request.AddUInt16("clock_offset", rd->clock_offset);
+	bool roleSwitch;
+	if (fProperties->FindBool("role_switch_capable", &roleSwitch) != B_OK)
+		roleSwitch = false;
+	request.AddUInt8("role_switch", roleSwitch ? 1 : 0);
+
+	CreateConnection(&request);
+
+	// A command or its answer can get lost, and then no Connection Complete
+	// comes: without this, the device would stay CONNECTING, and never be
+	// connected again. The attempt number keeps the timeout of an earlier
+	// attempt from ending this one.
+	BMessage timeout(kMsgConnectTimeout);
+	timeout.AddInt32("hci_id", GetID());
+	timeout.AddData("bdaddr", B_ANY_TYPE, &rd->bdaddr, sizeof(bdaddr_t));
+	timeout.AddUInt32("attempt", rd->connect_attempt);
+	BMessageRunner::StartSending(be_app_messenger, &timeout,
+		kConnectTimeout, 1);
+}
+
+
+/*!	A connection asked for by _Reconnect() that got no answer: the device
+	can be connected again.
+*/
+void
+LocalDeviceImpl::ConnectTimedOut(const bdaddr_t& address, uint32 attempt)
+{
+	ServerRemoteDevice* rd = RemoteDeviceByAddr(address);
+	if (rd != NULL && rd->connect_attempt == attempt
+		&& rd->conn_state == RemoteDevice::CONNECTING
+		&& rd->handle == kInvalidHandle) {
+		TRACE_BT("LocalDeviceImpl: no answer connecting %s\n",
+			rd->friendly_name.String());
+		_LinkDown(rd);
+	}
 }
 
 
