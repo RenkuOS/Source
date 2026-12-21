@@ -180,8 +180,17 @@ Hub::Hub(Object *parent, int8 hubAddress, uint8 hubPort,
 		TRACE_ALWAYS("SuperSpeed hub depth set to %u\n", hubDepth);
 	}
 
-	usb_interface_list *list = Configuration()->interface;
-	Object *object = GetStack()->GetObject(list->active->endpoint[0].handle);
+	// The first interface may be missing if the device described it with
+	// an invalid interface number.
+	const usb_configuration_info *configuration = Configuration();
+	usb_interface_list *list = configuration != NULL
+		&& configuration->interface_count > 0
+		? configuration->interface : NULL;
+	Object *object = NULL;
+	if (list != NULL && list->active != NULL
+		&& list->active->endpoint_count > 0) {
+		object = GetStack()->GetObject(list->active->endpoint[0].handle);
+	}
 	if (object != NULL && (object->Type() & USB_OBJECT_INTERRUPT_PIPE) != 0) {
 		fInterruptPipe = (InterruptPipe *)object;
 		fInterruptPipe->QueueInterrupt(fInterruptStatus,
