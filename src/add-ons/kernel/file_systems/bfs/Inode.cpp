@@ -205,6 +205,26 @@ InodeAllocator::New(block_run* parentRun, mode_t mode, uint32 publishFlags,
 		RETURN_ERROR(status);
 	}
 
+	// A damaged block bitmap can mark the block of an inode in use as free.
+	// Publishing a second vnode with that ID would panic the VFS. The vnode of
+	// a removed inode is fine: bfs_remove_vnode() frees the block before the VFS
+	// forgets the vnode, and new_vnode() waits for that.
+	// The VFS also has a vnode while get_vnode() tries to load an inode that has
+	// been removed in the meantime. It goes away once bfs_get_vnode() has
+	// failed, so look again for up to two seconds.
+	bool removed = false;
+	for (int32 tries = 400; !volume->IsInitializing()
+			&& get_vnode_removed(volume->FSVolume(), volume->ToVnode(fRun),
+				&removed) == B_OK && !removed; tries--) {
+		if (tries == 0) {
+			FATAL(("InodeAllocator::New(): block %" B_PRIdOFF " is free in "
+				"the bitmap, but inode %" B_PRIdINO " is in use there!\n",
+				volume->ToBlock(fRun), volume->ToVnode(fRun)));
+			RETURN_ERROR(B_BAD_DATA);
+		}
+		snooze(5000);
+	}
+
 	run = fRun;
 	fInode = new(std::nothrow) Inode(volume, *fTransaction,
 		volume->ToVnode(run), mode, run);
