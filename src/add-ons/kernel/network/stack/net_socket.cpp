@@ -1536,8 +1536,11 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 			if (buffer->size + bytes > socket->send.buffer_size)
 				bytes = socket->send.buffer_size - buffer->size;
 
-			if (gNetBufferModule.append(buffer, data, bytes) < B_OK) {
+			status_t status = gNetBufferModule.append(buffer, data, bytes);
+			if (status < B_OK) {
 				gNetBufferModule.free(buffer);
+				if (status == B_BAD_ADDRESS)
+					return bytesSent > 0 ? bytesSent : status;
 				return ENOBUFS;
 			}
 
