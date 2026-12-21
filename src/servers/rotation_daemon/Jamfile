@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src servers rotation_daemon ;
+
+UsePrivateHeaders drivers interface ;
+
+AddResources rotation_daemon : rotation_daemon.rdef ;
+
+Application rotation_daemon :
+	RotationDaemon.cpp
+	;
+
+LinkAgainst rotation_daemon : be [ TargetLibstdc++ ] ;
