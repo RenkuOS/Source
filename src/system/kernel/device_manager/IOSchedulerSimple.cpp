@@ -225,12 +225,6 @@ IOSchedulerSimple::Init(const char* name)
 	fMinOwnerBandwidth = fBlockSize * 1024;
 	fMaxOwnerBandwidth = fBlockSize * 4096;
 
-	// What an operation takes of its owner's quantum at least: a command has
-	// a fixed cost on every device, so an owner of many small operations (the
-	// page writer with a fragmented file, a page per extent) would otherwise
-	// keep a slow device for a hundred commands and more per turn.
-	fMinOperationBandwidth = fMinOwnerBandwidth / 8;
-
 	// start threads
 	char buffer[B_OS_NAME_LENGTH];
 	strlcpy(buffer, name, sizeof(buffer));
@@ -533,12 +527,17 @@ IOSchedulerSimple::_PrepareRequestOperations(IORequest* request,
 
 
 /*!	What \a operation takes of its owner's quantum and of the iteration: its
-	length, but no less than what a command costs by itself.
+	length, but no less than what a command costs by itself. A command has a
+	fixed cost on every device, so an owner of many small operations (the page
+	writer with a fragmented file, a page per extent) would otherwise keep a
+	slow device for a hundred commands and more per turn.
+	Computed rather than kept in a field: drivers allocate the scheduler, and
+	its size stays what they were built with.
 */
 off_t
 IOSchedulerSimple::_OperationBandwidth(IOOperation* operation) const
 {
-	return max_c((off_t)operation->Length(), fMinOperationBandwidth);
+	return max_c((off_t)operation->Length(), fMinOwnerBandwidth / 8);
 }
 
 
