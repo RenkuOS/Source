@@ -14,7 +14,11 @@
 
 #include <arch/cpu.h>
 #include <boot/kernel_args.h>
+#include <kernel.h>
+#include <thread.h>
 #include <vm/vm.h>
+#include <vm/VMAddressSpace.h>
+#include <vm/VMTranslationMap.h>
 
 
 bool gARMHasVFPD32 = true;
@@ -72,12 +76,85 @@ arch_cpu_shutdown(bool reboot)
 }
 
 
+static addr_t
+dcache_line_size()
+{
+	// CTR.DminLine: the smallest data cache line, in words
+	uint32 ctr;
+	asm volatile ("mrc p15, 0, %0, c0, c0, 1" : "=r" (ctr));
+	return 4 << ((ctr >> 16) & 0xf);
+}
+
+
+static void
+invalidate_icaches()
+{
+	// ICIALLUIS and BPIALLIS: the instruction caches and branch predictors
+	// of every CPU
+	asm volatile ("mcr p15, 0, %0, c7, c1, 0" : : "r" (0) : "memory");
+	asm volatile ("mcr p15, 0, %0, c7, c1, 6" : : "r" (0) : "memory");
+	dsb();
+	isb();
+}
+
+
+/*!	Makes the code just written at \a address visible to the instruction
+	fetches, as clear_caches() asks for it (a JIT does, after it wrote code
+	through the data cache): the data cache lines of the range are cleaned to
+	the point of unification by address, then the instruction caches and
+	branch predictors are invalidated. Invalidating the instruction cache
+	alone could let the CPU fetch the old code from memory while the new one
+	is still in the data cache.
+	The range may be a userland one, which the caller does not vouch for.
+	Only the pages mapped in it are cleaned, without faulting the others in:
+	a page that is not mapped has no lines at this address, and when it gets
+	mapped executable, arm_sync_icache_page() makes it coherent.
+*/
 void
 arch_cpu_sync_icache(void *address, size_t len)
 {
-	uint32 Rd = 0;
-	asm volatile ("mcr p15, 0, %[c7format], c7, c5, 0"
-		: : [c7format] "r" (Rd) );
+	addr_t start = (addr_t)address;
+	addr_t end = start + len;
+	if (end < start)
+		end = ~(addr_t)0;
+	if (IS_USER_ADDRESS(start) && end > (addr_t)USER_TOP + 1)
+		end = (addr_t)USER_TOP + 1;
+
+	VMAddressSpace* addressSpace = IS_USER_ADDRESS(start)
+		? VMAddressSpace::GetCurrent() : VMAddressSpace::GetKernel();
+	if (addressSpace == NULL)
+		return;
+	VMTranslationMap* map = addressSpace->TranslationMap();
+
+	Thread* thread = thread_get_current_thread();
+	void (*noFaultHandler)(void) = NULL;
+	void (**faultHandler)(void) = thread != NULL
+		? &thread->fault_handler : &noFaultHandler;
+	const addr_t lineSize = dcache_line_size();
+
+	dsb();
+	while (start < end) {
+		addr_t pageEnd = ROUNDDOWN(start, B_PAGE_SIZE) + B_PAGE_SIZE;
+		if (pageEnd > end || pageEnd == 0)
+			pageEnd = end;
+
+		phys_addr_t physicalAddress;
+		uint32 flags = 0;
+		map->Lock();
+		status_t status = map->Query(start, &physicalAddress, &flags);
+		map->Unlock();
+		if (status == B_OK && (flags & PAGE_PRESENT) != 0) {
+			// should the page be unmapped meanwhile, the fault handler
+			// ends its cleaning
+			arm_clean_dcache_range_pou(start, pageEnd, lineSize,
+				faultHandler);
+		}
+		start = pageEnd;
+	}
+	dsb();
+	addressSpace->Put();
+
+	invalidate_icaches();
 }
 
 
@@ -102,24 +179,15 @@ arm_sync_icache_page(phys_addr_t physicalAddress)
 		return;
 	}
 
-	uint32 ctr;
-	asm volatile ("mrc p15, 0, %0, c0, c0, 1" : "=r" (ctr));
-	const addr_t lineSize = 4 << ((ctr >> 16) & 0xf);
-
+	// a page mapped by the kernel does not fault
+	void (*noFaultHandler)(void) = NULL;
 	dsb();
-	for (addr_t line = virtualAddress; line < virtualAddress + B_PAGE_SIZE;
-			line += lineSize) {
-		// DCCMVAU: clean to the point of unification
-		asm volatile ("mcr p15, 0, %0, c7, c11, 1" : : "r" (line) : "memory");
-	}
+	arm_clean_dcache_range_pou(virtualAddress, virtualAddress + B_PAGE_SIZE,
+		dcache_line_size(), &noFaultHandler);
 	dsb();
 	vm_put_physical_page_current_cpu(virtualAddress, handle);
 
-	// ICIALLUIS and BPIALLIS
-	asm volatile ("mcr p15, 0, %0, c7, c1, 0" : : "r" (0) : "memory");
-	asm volatile ("mcr p15, 0, %0, c7, c1, 6" : : "r" (0) : "memory");
-	dsb();
-	isb();
+	invalidate_icaches();
 }
 
 
