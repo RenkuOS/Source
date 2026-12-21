@@ -18,7 +18,9 @@
 struct oom_killer_notification {
 	team_id	team;
 	int64	committed;	// bytes the team held
-	char	args[64];	// its path and arguments, maybe cut short
+	char	name[B_OS_NAME_LENGTH];	// the team's name, its executable's leaf
+	char	path[B_PATH_NAME_LENGTH];
+		// its executable's absolute path, empty if unknown
 };
 
 

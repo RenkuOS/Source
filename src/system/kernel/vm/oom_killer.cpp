@@ -33,6 +33,7 @@
 #include <team.h>
 #include <thread.h>
 #include <util/AutoLock.h>
+#include <util/ThreadAutoLock.h>
 #include <vm/vm.h>
 #include <vm/vm_page.h>
 #include <vm/vm_priv.h>
@@ -63,7 +64,12 @@ static const bigtime_t kVictimDeadline = 10000000;
 static team_id sLastVictim = -1;
 static bigtime_t sReclaimUntil = 0;
 	// until when teams waiting for memory may expect the victim's back
-static team_id sGivenUpVictim = -1;
+// Teams that didn't die in time; a few, so that two stuck teams aren't
+// killed by turns while nothing comes back. Team IDs aren't reused soon.
+static const int32 kGivenUpVictims = 8;
+static team_id sGivenUpVictims[kGivenUpVictims] = {
+	-1, -1, -1, -1, -1, -1, -1, -1 };
+static int32 sNextGivenUpVictim = 0;
 static bigtime_t sVictimDeadline = 0;
 static bigtime_t sSettledTime = 0;
 
@@ -73,6 +79,17 @@ is_protected(Team* team)
 {
 	return team == team_get_kernel_team()
 		|| (atomic_get(&team->flags) & TEAM_FLAG_OOM_PROTECTED) != 0;
+}
+
+
+static bool
+given_up_on(team_id team)
+{
+	for (int32 i = 0; i < kGivenUpVictims; i++) {
+		if (sGivenUpVictims[i] == team)
+			return true;
+	}
+	return false;
 }
 
 
@@ -171,6 +188,22 @@ static oom_killer_notification sNotification;
 static sem_id sNotifySem = -1;
 
 
+static bool
+port_is_trusted(port_id port)
+{
+	port_info info;
+	if (port < 0 || get_port_info(port, &info) != B_OK)
+		return false;
+	Team* owner = Team::Get(info.team);
+	if (owner == NULL)
+		return false;
+	const bool trusted = is_protected(owner)
+		&& strcmp(info.name, OOM_KILLER_PORT_NAME) == 0;
+	owner->ReleaseReference();
+	return trusted;
+}
+
+
 /*!	Tells notification_server about kills. A thread of its own, since
 	writing to a port allocates and can wait for memory, which the low
 	resource manager thread must not do.
@@ -178,6 +211,7 @@ static sem_id sNotifySem = -1;
 static status_t
 oom_notifier(void* /*data*/)
 {
+	port_id trustedPort = -1;
 	while (acquire_sem(sNotifySem) == B_OK) {
 		oom_killer_notification notification;
 		{
@@ -186,27 +220,22 @@ oom_notifier(void* /*data*/)
 		}
 
 		// Only the protected team that made the port gets to hear it; port
-		// names aren't unique.
-		const port_id port = find_port(OOM_KILLER_PORT_NAME);
-		port_info info;
-		if (port < 0 || get_port_info(port, &info) != B_OK)
+		// names aren't unique. Once found, keep using that port, so another
+		// one made later with the same name can't stand in for it.
+		if (!port_is_trusted(trustedPort))
+			trustedPort = find_port(OOM_KILLER_PORT_NAME);
+		if (!port_is_trusted(trustedPort))
 			continue;
-		Team* owner = Team::Get(info.team);
-		if (owner == NULL)
-			continue;
-		const bool trusted = is_protected(owner);
-		owner->ReleaseReference();
-		if (trusted) {
-			write_port_etc(port, OOM_KILLER_TEAM_KILLED, &notification,
-				sizeof(notification), B_RELATIVE_TIMEOUT, 0);
-		}
+		write_port_etc(trustedPort, OOM_KILLER_TEAM_KILLED, &notification,
+			sizeof(notification), B_RELATIVE_TIMEOUT, 0);
 	}
 	return B_OK;
 }
 
 
 static void
-notify_killed(team_id team, off_t committed, const char* args)
+notify_killed(team_id team, off_t committed, const char* name,
+	const char* path)
 {
 	if (sNotifySem < 0)
 		return;
@@ -214,7 +243,8 @@ notify_killed(team_id team, off_t committed, const char* args)
 	InterruptsSpinLocker locker(sNotificationLock);
 	sNotification.team = team;
 	sNotification.committed = committed;
-	strlcpy(sNotification.args, args, sizeof(sNotification.args));
+	strlcpy(sNotification.name, name, sizeof(sNotification.name));
+	strlcpy(sNotification.path, path, sizeof(sNotification.path));
 	locker.Unlock();
 
 	release_sem_etc(sNotifySem, 1, B_DO_NOT_RESCHEDULE);
@@ -252,9 +282,11 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 		} else if (system_time() > sVictimDeadline) {
 			dprintf("oom_killer: team %" B_PRId32 " doesn't die, giving up on "
 				"it\n", sLastVictim);
-			sGivenUpVictim = sLastVictim;
-			atomic_set(&sLastVictim, -1);
+			sGivenUpVictims[sNextGivenUpVictim] = sLastVictim;
+			sNextGivenUpVictim = (sNextGivenUpVictim + 1) % kGivenUpVictims;
+			// Deadline first: the victim must never see one without itself.
 			atomic_set64(&sReclaimUntil, 0);
+			atomic_set(&sLastVictim, -1);
 		} else
 			return;
 	}
@@ -286,12 +318,19 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 	count_team_memory(ramOnly);
 
 	team_id victimID = -1;
+	Team* victim = NULL;
 	off_t victimMemory = 0;
 	char victimArgs[64];
+	char victimName[B_OS_NAME_LENGTH];
+	// For the notification's icon. Static, as a path is large for a kernel
+	// stack and the low resource handlers run one at a time. It comes from
+	// the team, not its images: the image lock is held by fork() while it
+	// allocates, so this thread must not wait for it.
+	static char victimPath[B_PATH_NAME_LENGTH];
 	for (int32 i = 0; i < kMaxTeams; i++) {
 		const team_memory& entry = sTeamMemory[i];
-		if (entry.team < 0 || entry.team == sGivenUpVictim
-			|| entry.committed <= victimMemory)
+		if (entry.team < 0 || entry.committed <= victimMemory
+			|| given_up_on(entry.team))
 			continue;
 
 		Team* team = Team::Get(entry.team);
@@ -301,12 +340,28 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 			victimID = entry.team;
 			victimMemory = entry.committed;
 			strlcpy(victimArgs, team->Args(), sizeof(victimArgs));
-		}
-		team->ReleaseReference();
+			strlcpy(victimName, team->Name(), sizeof(victimName));
+			if (victim != NULL)
+				victim->ReleaseReference();
+			victim = team;
+		} else
+			team->ReleaseReference();
 	}
 
-	if (victimID < 0)
+	if (victim == NULL)
 		return;
+
+	// Only try the team lock: a thread of the victim can hold it while it
+	// waits for memory (team_allocate_user_thread() resizes an area), and
+	// that memory may be what this kill frees. Without the lock the
+	// notification just has no icon.
+	victimPath[0] = '\0';
+	if (victim->TryLock()) {
+		if (victim->executable_path != NULL)
+			strlcpy(victimPath, victim->executable_path, sizeof(victimPath));
+		victim->Unlock();
+	}
+	victim->ReleaseReference();
 
 	if (wiredFull) {
 		dprintf("oom_killer: only %" B_PRIuPHYSADDR " pages aren't wired\n",
@@ -325,7 +380,7 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 		atomic_set(&sLastVictim, victimID);
 		atomic_set64(&sReclaimUntil, sVictimDeadline);
 		vm_page_hurry_team_waiters(victimID);
-		notify_killed(victimID, victimMemory, victimArgs);
+		notify_killed(victimID, victimMemory, victimName, victimPath);
 	}
 }
 
@@ -370,19 +425,28 @@ oom_killer_reclaim_deadline(team_id team)
 	shortcut: the path is checked before the loader opens it, so swapping a
 	directory link in between could start another program protected; it
 	isn't a security boundary.
+	\a _normalizedPath is set to the real location, which the caller frees,
+	or to \c NULL. It is kept as Team::executable_path, for notifications.
 */
 bool
-oom_killer_protects(const char* path)
+oom_killer_protects(const char* path, char** _normalizedPath)
 {
+	// Normalizing allocates, and can fail when memory is short, which is when
+	// a server that launch_daemon restarts most needs protection: compare
+	// the path as given then, unless ".." could lead out of the directory.
+	*_normalizedPath = NULL;
 	KPath normalized;
 	if (normalized.SetTo(path, KPath::NORMALIZE | KPath::TRAVERSE_LEAF_LINK)
-			!= B_OK) {
+			== B_OK) {
+		path = normalized.Path();
+		*_normalizedPath = strdup(path);
+			// may be NULL; the team then has no icon in a notification
+	} else if (strstr(path, "/..") != NULL)
 		return false;
-	}
 	const char* const kProtected = "/boot/system/servers/";
-	return strncmp(normalized.Path(), kProtected, strlen(kProtected)) == 0
-		|| strcmp(normalized.Path(), "/boot/system/Tracker") == 0
-		|| strcmp(normalized.Path(), "/boot/system/Deskbar") == 0;
+	return strncmp(path, kProtected, strlen(kProtected)) == 0
+		|| strcmp(path, "/boot/system/Tracker") == 0
+		|| strcmp(path, "/boot/system/Deskbar") == 0;
 }
 
 

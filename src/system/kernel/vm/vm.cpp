@@ -6969,7 +6969,13 @@ dontneed_address_range(team_id team, addr_t address, addr_t size)
 			cacheChainLocker.Unlock();
 			locker.Unlock();
 			vm_page_unreserve_pages(&reservation);
-			vm_page_reserve_pages(&reservation, newPages, VM_PRIORITY_USER);
+			// up to a chunk: more than a killed thread may take from the
+			// reserve, so let it die instead of waiting
+			if (!vm_page_reserve_pages_killable(&reservation, newPages,
+					VM_PRIORITY_USER)) {
+				status = B_INTERRUPTED;
+				break;
+			}
 			continue;
 		}
 
