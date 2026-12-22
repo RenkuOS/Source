@@ -196,6 +196,7 @@ InstallPackageProcess::RunInternal()
 	} catch (BNothingToDoException& ex) {
 		HDINFO("Nothing to do while installing package %s: %s", packageNameString,
 			ex.Message().String());
+		SetPackageState(fPackageName, state);
 		return B_OK;
 	} catch (BException& ex) {
 		HDERROR("Exception occurred while installing package %s: %s", packageNameString,
