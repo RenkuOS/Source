@@ -34,6 +34,10 @@ namespace BHPKG {
 namespace BPrivate {
 
 
+// the maximum nesting depth of an attribute tree; real packages stay far
+// below it (a path of B_PATH_NAME_LENGTH has at most 512 components)
+static const int kMaxAttributeTreeLevel = 1024;
+
 static const uint16 kAttributeTypes[B_HPKG_ATTRIBUTE_ID_ENUM_COUNT] = {
 	#define B_DEFINE_HPKG_ATTRIBUTE(id, type, name, constant)	\
 		B_HPKG_ATTRIBUTE_TYPE_##type,
@@ -1160,6 +1164,12 @@ ReaderImplBase::_ParseAttributeTree(AttributeHandlerContext* context)
 				return error;
 
 			continue;
+		}
+
+		if (hasChildren && level >= kMaxAttributeTreeLevel) {
+			fErrorOutput->PrintError("Error: Invalid %s section: "
+				"attributes nested too deeply\n", fCurrentSection->name);
+			return B_BAD_DATA;
 		}
 
 		AttributeHandler* childHandler = NULL;
