@@ -706,8 +706,14 @@ register_device_handler(struct net_device* device, int32 type,
 	DeviceHandlerList::Iterator iterator
 		= interface->receive_funcs.GetIterator();
 	while (net_device_handler* handler = iterator.Next()) {
-		if (handler->type == type && !handler->removed)
+		if (handler->type == type && !handler->removed) {
+			if (handler->func == receiveFunc && handler->cookie == cookie) {
+				// identical registration - share the handler
+				handler->ref_count++;
+				return B_OK;
+			}
 			return B_ERROR;
+		}
 	}
 
 	// Add new handler
@@ -719,6 +725,7 @@ register_device_handler(struct net_device* device, int32 type,
 	handler->func = receiveFunc;
 	handler->type = type;
 	handler->cookie = cookie;
+	handler->ref_count = 1;
 	handler->removed = false;
 	interface->receive_funcs.Add(handler);
 	return B_OK;
@@ -748,6 +755,10 @@ unregister_device_handler(struct net_device* device, int32 type)
 	while (net_device_handler* handler = iterator.Next()) {
 		if (handler->type == type && !handler->removed) {
 			// found it
+			if (handler->ref_count > 1) {
+				handler->ref_count--;
+				return B_OK;
+			}
 			if (handler != interface->running_handler) {
 				iterator.Remove();
 				delete handler;
