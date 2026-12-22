@@ -745,6 +745,37 @@ Interface::AddressForLocal(net_domain* domain, const sockaddr* local)
 }
 
 
+/*!	Returns whether an address of this interface other than \a except
+	already has the non-empty \a local address in \a domain.
+	An interface holds each local address once: copies would share one ARP
+	entry and one set of routes, and removing either copy would take them
+	from the other.
+*/
+bool
+Interface::HasLocalAddress(net_domain* domain, const sockaddr* local,
+	const InterfaceAddress* except)
+{
+	if (local == NULL
+		|| domain->address_module->is_empty_address(local, false)) {
+		return false;
+	}
+
+	RecursiveLocker locker(fLock);
+
+	AddressList::Iterator iterator = fAddresses.GetIterator();
+	while (InterfaceAddress* address = iterator.Next()) {
+		if (address != except && address->domain == domain
+			&& address->local != NULL
+			&& domain->address_module->equal_addresses(address->local,
+				local)) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+
 status_t
 Interface::AddAddress(InterfaceAddress* address)
 {
@@ -1073,6 +1104,10 @@ Interface::Control(net_domain* domain, int32 option, ifreq& request,
 			}
 
 			if (option == SIOCSIFADDR) {
+				// Refuse before touching the flags of the address.
+				if (HasLocalAddress(domain, (sockaddr*)&newAddress, address))
+					return B_FILE_EXISTS;
+
 				// The request has no flags: an address set this way has not
 				// been configured automatically.
 				address->SetUserFlags(0);
@@ -1341,6 +1376,12 @@ Interface::_ChangeAddress(RecursiveLocker& locker, InterfaceAddress* address,
 		return B_OK;
 	}
 
+	if (option == SIOCSIFADDR && newAddress.ss_family != AF_UNSPEC
+		&& HasLocalAddress(address->domain, (sockaddr*)&newAddress,
+			address)) {
+		return B_FILE_EXISTS;
+	}
+
 	// TODO: mark this address busy or call while holding the lock!
 	address->AcquireReference();
 	locker.Unlock();
@@ -1489,6 +1530,10 @@ add_interface_address(Interface* interface, net_domain_private* domain,
 		return B_NO_MEMORY;
 
 	status_t status = address->SetTo(request);
+	if (status == B_OK && interface->HasLocalAddress(domain, address->local,
+			NULL)) {
+		status = B_FILE_EXISTS;
+	}
 	if (status == B_OK)
 		status = interface->CreateDomainDatalinkIfNeeded(domain);
 	if (status == B_OK)

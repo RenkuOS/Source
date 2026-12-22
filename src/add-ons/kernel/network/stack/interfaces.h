@@ -133,6 +133,9 @@ public:
 									const InterfaceAddress* preferred = NULL);
 			InterfaceAddress*	AddressForLocal(net_domain* domain,
 									const sockaddr* local);
+			bool				HasLocalAddress(net_domain* domain,
+									const sockaddr* local,
+									const InterfaceAddress* except);
 
 			status_t			AddAddress(InterfaceAddress* address);
 			void				RemoveAddress(InterfaceAddress* address);
