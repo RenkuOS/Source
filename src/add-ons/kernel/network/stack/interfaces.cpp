@@ -612,6 +612,45 @@ Interface::FirstUnconfiguredForFamily(int family)
 }
 
 
+/*!	Returns a reference to the address of this interface that a route
+	through \a gateway in \a domain uses as its source: for IPv4 the
+	configured address whose subnet holds the gateway, else the first
+	configured one; else, and always for IPv6 (which chooses its source for
+	each destination, see SourceAddressForDestination()), the first address
+	of the family, which may be unconfigured.
+*/
+InterfaceAddress*
+Interface::AddressForRoute(net_domain* domain, const sockaddr* gateway)
+{
+	RecursiveLocker locker(fLock);
+
+	InterfaceAddress* configured = NULL;
+	if (domain->family == AF_INET) {
+		AddressList::Iterator iterator = fAddresses.GetIterator();
+		while (InterfaceAddress* address = iterator.Next()) {
+			if (address->domain != domain || !address->LocalIsDefined())
+				continue;
+
+			if (gateway != NULL && gateway->sa_family == AF_INET
+				&& address->mask != NULL
+				&& domain->address_module->equal_masked_addresses(
+					address->local, gateway, address->mask)) {
+				address->AcquireReference();
+				return address;
+			}
+			if (configured == NULL)
+				configured = address;
+		}
+	}
+
+	if (configured == NULL)
+		configured = _FirstForFamily(domain->family);
+	if (configured != NULL)
+		configured->AcquireReference();
+	return configured;
+}
+
+
 /*!	Returns a reference to the InterfaceAddress that has the specified
 	\a destination address.
 */

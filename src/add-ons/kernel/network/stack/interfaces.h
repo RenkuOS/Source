@@ -126,6 +126,8 @@ public:
 
 			InterfaceAddress*	FirstForFamily(int family);
 			InterfaceAddress*	FirstUnconfiguredForFamily(int family);
+			InterfaceAddress*	AddressForRoute(net_domain* domain,
+									const sockaddr* gateway);
 			InterfaceAddress*	AddressForDestination(net_domain* domain,
 									const sockaddr* destination);
 			InterfaceAddress*	SourceAddressForDestination(net_domain* domain,
