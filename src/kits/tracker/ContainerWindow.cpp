@@ -415,6 +415,7 @@ BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags,
 	fAttrMenu(NULL),
 	fWindowMenu(NULL),
 	fFileMenu(NULL),
+	fGoMenu(NULL),
 	fArrangeByItem(NULL),
 	fSelectionWindow(NULL),
 	fTaskLoop(NULL),
@@ -708,6 +709,11 @@ BContainerWindow::RepopulateMenus()
 		if (fAttrMenu != NULL) {
 			fMenuBar->RemoveItem(fAttrMenu);
 			delete fAttrMenu;
+		}
+
+		if (fGoMenu != NULL) {
+			fMenuBar->RemoveItem(fGoMenu);
+			delete fGoMenu;
 		}
 
 		if (ShouldAddMenus()) {
@@ -1710,6 +1716,14 @@ BContainerWindow::AddMenus()
 	fWindowMenu = new TLiveWindowMenu(B_TRANSLATE("Window"), this);
 	fMenuBar->AddItem(fWindowMenu, 1);
 	AddWindowMenu(fWindowMenu);
+
+	fGoMenu = new BMenu(B_TRANSLATE("Go"));
+	BMenuItem* connectItem = new BMenuItem(
+		B_TRANSLATE("Connect to server" B_UTF8_ELLIPSIS),
+		new BMessage(kConnectToServer));
+	connectItem->SetTarget(be_app);
+	fGoMenu->AddItem(connectItem);
+	fMenuBar->AddItem(fGoMenu);
 
 	// create Attributes menu, add it later
 	fAttrMenu = new BMenu(B_TRANSLATE("Attributes"));

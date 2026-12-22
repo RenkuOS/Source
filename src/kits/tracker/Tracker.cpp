@@ -80,6 +80,7 @@ All rights reserved.
 #include "OpenWithWindow.h"
 #include "PoseView.h"
 #include "QueryContainerWindow.h"
+#include "MountServerDialog.h"
 #include "StatusWindow.h"
 #include "TaskLoop.h"
 #include "Thread.h"
@@ -542,6 +543,15 @@ TTracker::MessageReceived(BMessage* message)
 			BDeskWindow* desktop = GetDeskWindow();
 			AutoLock<BWindow> lock(desktop);
 			desktop->PostMessage(message, desktop);
+			break;
+		}
+
+		case kConnectToServer:
+		{
+			// transient dialog: it closes (and deletes) itself after a
+			// successful mount or when the user cancels
+			MountServerDialog* dialog = new MountServerDialog();
+			dialog->Show();
 			break;
 		}
 
