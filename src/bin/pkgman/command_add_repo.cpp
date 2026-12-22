@@ -8,7 +8,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <Entry.h>
 #include <Errors.h>
+#include <StringList.h>
 #include <SupportDefs.h>
 #include <Url.h>
 
@@ -16,6 +18,7 @@
 #include <package/Context.h>
 #include <package/RefreshRepositoryRequest.h>
 #include <package/PackageRoster.h>
+#include <package/RepositoryConfig.h>
 
 #include "Command.h"
 #include "DecisionProvider.h"
@@ -98,6 +101,10 @@ AddRepoCommand::Execute(int argc, const char* const* argv)
 	DecisionProvider decisionProvider(interactive);
 	JobStateListener listener;
 	BContext context(decisionProvider, listener);
+	// a failed refresh must come back here to remove the repository again
+	JobStateListener refreshListener(0);
+	BContext refreshContext(decisionProvider, refreshListener);
+	BPackageRoster roster;
 
 	status_t result;
 	for (int i = 0; i < urlCount; ++i) {
@@ -108,6 +115,11 @@ AddRepoCommand::Execute(int argc, const char* const* argv)
 			DIE(result, "request for adding repository \"%s\" failed",
 				repoURLs[i]);
 		}
+		BStringList existingNames;
+		result = roster.GetRepositoryNames(existingNames);
+		if (result != B_OK)
+			DIE(result, "failed to get the list of repositories");
+
 		AddRepositoryRequest addRequest(context, repoURLs[i], asUserRepository);
 		result = addRequest.Process(true);
 		if (result != B_OK) {
@@ -120,13 +132,22 @@ AddRepoCommand::Execute(int argc, const char* const* argv)
 
 		// now refresh the repo-cache of the new repository
 		BString repoName = addRequest.RepositoryName();
-		BPackageRoster roster;
 		BRepositoryConfig repoConfig;
-		roster.GetRepositoryConfig(repoName, &repoConfig);
-
-		BRefreshRepositoryRequest refreshRequest(context, repoConfig);
-		result = refreshRequest.Process(true);
+		result = roster.GetRepositoryConfig(repoName, &repoConfig);
 		if (result != B_OK) {
+			DIE(result, "failed to get the configuration of repository \"%s\"",
+				repoName.String());
+		}
+
+		BRefreshRepositoryRequest refreshRequest(refreshContext, repoConfig);
+		result = refreshRequest.Process(false);
+		if (result != B_OK) {
+			// Don't leave a repository behind that has no cache. One that
+			// was overwritten has lost its old configuration already.
+			if (!existingNames.HasString(repoName)) {
+				BEntry entry(repoConfig.Entry());
+				entry.Remove();
+			}
 			if (result != B_CANCELED) {
 				DIE(result, "request for refreshing repository \"%s\" failed",
 					repoName.String());
