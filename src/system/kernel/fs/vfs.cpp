@@ -2081,8 +2081,17 @@ disconnect_mount_or_vnode_fds(struct fs_mount* mount,
 
 		for (uint32 i = 0; i < context->table_size; i++) {
 			struct file_descriptor* descriptor = context->fds[i];
-			if (descriptor == NULL || (descriptor->open_mode & O_DISCONNECTED) != 0)
+			if (descriptor == NULL)
 				continue;
+
+			if ((atomic_get(&descriptor->open_mode) & O_DISCONNECTED) != 0) {
+				// Disconnected through another slot or team that shares it
+				// (dup(), fork()): the select infos of this slot still have
+				// to be deselected.
+				if (context->select_infos[i] != NULL)
+					disconnect_fd(context, i, descriptor);
+				continue;
+			}
 
 			if (!inc_fd_ref_count(descriptor)) {
 				// disconnected and closed via another team in the meantime
@@ -2095,10 +2104,10 @@ disconnect_mount_or_vnode_fds(struct fs_mount* mount,
 			struct vnode* vnode = fd_vnode(descriptor);
 			if (vnodeToDisconnect != NULL) {
 				if (vnode == vnodeToDisconnect)
-					disconnect_fd(descriptor);
+					disconnect_fd(context, i, descriptor);
 			} else if ((vnode != NULL && vnode->mount == mount)
 				|| (vnode == NULL && descriptor->u.mount == mount))
-				disconnect_fd(descriptor);
+				disconnect_fd(context, i, descriptor);
 
 			put_fd(descriptor);
 		}
