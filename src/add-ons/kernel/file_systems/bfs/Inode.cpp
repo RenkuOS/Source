@@ -551,6 +551,7 @@ Inode::WriteLockInTransaction(Transaction& transaction)
 	// restored if it is aborted (see TransactionDone())
 	fTransactionOldSize = fOldSize;
 	fTransactionOldLastModified = fOldLastModified;
+	fTransactionOldDeleted = IsDeleted();
 
 	transaction.AddListener(this);
 }
@@ -1280,6 +1281,8 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 		if (status == B_OK) {
 			// it does - remove its file
 			writeLocker.Unlock();
+			WriteLockInTransaction(transaction);
+				// _RemoveAttribute() may change our attributes run
 			status = _RemoveAttribute(transaction, name, false, NULL);
 		} else {
 			// The attribute type might have been changed - we need to
@@ -2716,6 +2719,9 @@ void
 Inode::TransactionDone(bool success)
 {
 	if (!success) {
+		const bool wasDeleted = IsDeleted();
+		status_t status = B_OK;
+
 		if (fCreatedInTransaction) {
 			// The block on disk does not hold this inode anymore, it could
 			// hold anything: do not read it. Leave the inode without data
@@ -2729,7 +2735,7 @@ Inode::TransactionDone(bool success)
 		} else {
 			// Revert any changes made to the cached bfs_inode
 			// TODO: return code gets eaten
-			UpdateNodeFromDisk();
+			status = UpdateNodeFromDisk();
 		}
 
 		// The indices are reverted as well
@@ -2745,6 +2751,20 @@ Inode::TransactionDone(bool success)
 				| INODE_DELETED);
 			Node().flags |= HOST_ENDIAN_TO_BFS_INT32(INODE_DONT_FREE_SPACE);
 			remove_vnode(fVolume->FSVolume(), ID());
+		} else {
+			if (status != B_OK && !fTransactionOldDeleted) {
+				// We cannot read the old flags, but know that it was not
+				// deleted
+				Node().flags &= ~HOST_ENDIAN_TO_BFS_INT32(INODE_DELETED);
+				Node().flags |= HOST_ENDIAN_TO_BFS_INT32(INODE_IN_USE);
+			}
+			if (wasDeleted && !IsDeleted()) {
+				// The removal has been reverted: the node is back in its
+				// directory, so the VFS must not remove it with the last
+				// reference. Our own reference is only put in
+				// RemovedFromTransaction().
+				unremove_vnode(fVolume->FSVolume(), ID());
+			}
 		}
 	}
 
