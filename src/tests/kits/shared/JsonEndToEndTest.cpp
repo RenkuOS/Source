@@ -297,6 +297,14 @@ class JsonEndToEndTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(TestArrayA);
 	CPPUNIT_TEST(TestArrayB);
 	CPPUNIT_TEST(TestObjectA);
+	CPPUNIT_TEST(TestTabsLeading);
+	CPPUNIT_TEST(TestTabsTrailing);
+	CPPUNIT_TEST(TestTabsBeforeColon);
+	CPPUNIT_TEST(TestTabsAfterColon);
+	CPPUNIT_TEST(TestTabsInsideObjectBrackets);
+	CPPUNIT_TEST(TestTabsBeforeComma);
+	CPPUNIT_TEST(TestTabsAfterComma);
+	CPPUNIT_TEST(TestTabsInsideArrayBrackets);
 	CPPUNIT_TEST(TestStringUnterminated);
 	CPPUNIT_TEST(TestArrayUnterminated);
 	CPPUNIT_TEST(TestObjectUnterminated);
@@ -388,6 +396,47 @@ public:
 	void TestObjectA()
 	{
 		_TestParseAndWrite(JSON_SAMPLE_OBJECT_A_IN, JSON_SAMPLE_OBJECT_A_EXPECTED_OUT);
+	}
+
+	void TestTabsLeading()
+	{
+		_TestParseAndWrite(JSON_SAMPLE_TABS_LEADING_IN, JSON_SAMPLE_TABS_OBJECT_EXPECTED_OUT);
+	}
+
+	void TestTabsTrailing()
+	{
+		_TestParseAndWrite(JSON_SAMPLE_TABS_TRAILING_IN, JSON_SAMPLE_TABS_OBJECT_EXPECTED_OUT);
+	}
+
+	void TestTabsBeforeColon()
+	{
+		_TestParseAndWrite(JSON_SAMPLE_TABS_BEFORE_COLON_IN, JSON_SAMPLE_TABS_OBJECT_EXPECTED_OUT);
+	}
+
+	void TestTabsAfterColon()
+	{
+		_TestParseAndWrite(JSON_SAMPLE_TABS_AFTER_COLON_IN, JSON_SAMPLE_TABS_OBJECT_EXPECTED_OUT);
+	}
+
+	void TestTabsInsideObjectBrackets()
+	{
+		_TestParseAndWrite(JSON_SAMPLE_TABS_OBJECT_BRACKETS_IN,
+			JSON_SAMPLE_TABS_OBJECT_EXPECTED_OUT);
+	}
+
+	void TestTabsBeforeComma()
+	{
+		_TestParseAndWrite(JSON_SAMPLE_TABS_BEFORE_COMMA_IN, JSON_SAMPLE_TABS_ARRAY_EXPECTED_OUT);
+	}
+
+	void TestTabsAfterComma()
+	{
+		_TestParseAndWrite(JSON_SAMPLE_TABS_AFTER_COMMA_IN, JSON_SAMPLE_TABS_ARRAY_EXPECTED_OUT);
+	}
+
+	void TestTabsInsideArrayBrackets()
+	{
+		_TestParseAndWrite(JSON_SAMPLE_TABS_ARRAY_BRACKETS_IN, JSON_SAMPLE_TABS_ARRAY_EXPECTED_OUT);
 	}
 
 	void TestStringUnterminated()
