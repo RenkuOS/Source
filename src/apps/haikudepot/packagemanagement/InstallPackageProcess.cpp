@@ -165,6 +165,11 @@ InstallPackageProcess::RunInternal()
 	// SetPackageState() replaces the package in the model.
 	PackageInfoRef package = FindPackageByName(fPackageName);
 
+	if (!package.IsSet()) {
+		HDERROR("installing, but the package [%s] is not present", fPackageName.String());
+		return B_ENTRY_NOT_FOUND;
+	}
+
 	packageManager->SetCurrentActionPackage(package, true);
 	packageManager->AddProgressListener(this);
 
