@@ -110,6 +110,12 @@ inline status_t
 CachedBlock::SetTo(off_t block)
 {
 	Unset();
+	if (!fVolume->IsValidBlockRange(block)) {
+		FATAL(("CachedBlock: block %" B_PRIdOFF " is not on the volume\n",
+			block));
+		return B_BAD_DATA;
+	}
+
 	fBlockNumber = block;
 	return block_cache_get_etc(fVolume->BlockCache(), block, (const void**)&fBlock);
 }
@@ -126,6 +132,12 @@ inline status_t
 CachedBlock::SetToWritable(Transaction& transaction, off_t block, bool empty)
 {
 	Unset();
+	if (!fVolume->IsValidBlockRange(block)) {
+		FATAL(("CachedBlock: block %" B_PRIdOFF " is not on the volume\n",
+			block));
+		return B_BAD_DATA;
+	}
+
 	fBlockNumber = block;
 
 	if (empty) {

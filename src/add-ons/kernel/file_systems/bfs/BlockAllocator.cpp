@@ -1389,7 +1389,9 @@ BlockAllocator::Trim(uint64 offset, uint64 size, uint64& trimmedSize)
 		AllocationGroup& group = fGroups[groupIndex];
 
 		for (uint32 block = firstBlock; block < group.NumBitmapBlocks(); block++) {
-			cached.SetTo(group, block);
+			status_t setStatus = cached.SetTo(group, block);
+			if (setStatus != B_OK)
+				return setStatus;
 
 			for (uint32 i = firstBit; i < cached.NumBlockBits(); i++) {
 				if (cached.IsUsed(i)) {

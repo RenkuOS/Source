@@ -449,6 +449,12 @@ CachedNode::InternalSetTo(Transaction* transaction, off_t offset)
 
 	const int32 blockOffset = (offset - fileOffset) / volume->BlockSize();
 	const off_t newBlockNumber = volume->ToBlock(run) + blockOffset;
+#if !_BOOT_MODE
+	if (!volume->IsValidBlockRange(newBlockNumber)) {
+		Unset();
+		RETURN_ERROR(B_BAD_DATA);
+	}
+#endif
 
 	uint8* block = NULL;
 	if (transaction == NULL && fBlock != NULL && fBlockNumber == newBlockNumber) {
