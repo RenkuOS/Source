@@ -61,6 +61,8 @@
 // quota get an error. The page writer then rests this long between its tries.
 #define PAGE_WRITER_FAILING_LIMIT				(5 * 1000 * 1000)
 #define PAGE_WRITER_FAILING_BREAK				(100 * 1000)
+// The page writer prints failed writes at most this often.
+#define PAGE_WRITER_LOG_INTERVAL				(10 * 1000 * 1000)
 
 ConditionVariable ModifiedPageQueue::sUnderQuotaCondition;
 int64 ModifiedPageQueue::sGlobalModifiedCount = 0;
@@ -113,7 +115,7 @@ public:
 
 	void PrepareNextRun();
 	void AddPage(vm_page* page);
-	uint32 Go(status_t& _error);
+	uint32 Go(uint32& _failedPages, status_t& _error);
 
 	void PageWritten(PageWriteTransfer* transfer, status_t status,
 		bool partialTransfer, size_t bytesTransferred);
@@ -463,11 +465,15 @@ PageWriterRun::AddPage(vm_page* page)
 
 
 /*!	Writes all pages previously added.
+	\param _failedPages Set to the number of pages whose write failed. Pages
+		of a short write are not counted: the file was cut after we took them.
+	\param _error Set to the error of the last such page.
 	\return The number of pages that could not be written or otherwise handled.
 */
 uint32
-PageWriterRun::Go(status_t& _error)
+PageWriterRun::Go(uint32& _failedPages, status_t& _error)
 {
+	_failedPages = 0;
 	_error = B_OK;
 
 	atomic_set(&fPendingTransfers, fTransferCount);
@@ -485,16 +491,20 @@ PageWriterRun::Go(status_t& _error)
 
 	// mark pages depending on whether they could be written or not
 
-	uint32 failedPages = 0;
+	uint32 unwrittenPages = 0;
 	uint32 wrapperIndex = 0;
 	for (uint32 i = 0; i < fTransferCount; i++) {
 		PageWriteTransfer& transfer = fTransfers[i];
+		const status_t status = transfer.Status();
 		transfer.Cache()->Lock();
 
 		for (uint32 j = 0; j < transfer.PageCount(); j++) {
-			if (!fWrappers[wrapperIndex++].Done(transfer.Status())) {
-				failedPages++;
-				_error = transfer.Status();
+			if (!fWrappers[wrapperIndex++].Done(status)) {
+				unwrittenPages++;
+				if (status != B_PARTIAL_WRITE) {
+					_failedPages++;
+					_error = status;
+				}
 			}
 		}
 
@@ -516,7 +526,7 @@ PageWriterRun::Go(status_t& _error)
 		}
 	}
 
-	return failedPages;
+	return unwrittenPages;
 }
 
 
@@ -577,6 +587,9 @@ ModifiedPageQueue::_PageWriter()
 
 	page_num_t pagesSinceLastSuccessfulWrite = 0;
 	page_num_t failedPagesInARow = 0;
+	uint32 unloggedFailedPages = 0;
+	status_t lastError = B_OK;
+	bigtime_t lastFailureLog = -PAGE_WRITER_LOG_INTERVAL;
 
 	while (fWriterThread >= 0) {
 		if (queue.Count() < kNumPages && sUnderQuotaCondition.EntriesCount() == 0) {
@@ -586,6 +599,21 @@ ModifiedPageQueue::_PageWriter()
 		}
 
 		page_num_t modifiedPages = queue.Count();
+
+		// Print every failed write, also those of runs that wrote some of
+		// their pages (a few bad blocks), but not more than one line every
+		// PAGE_WRITER_LOG_INTERVAL: a disk that is gone fails again and again,
+		// also when writers that cut their files empty the queue in between.
+		// The wait above ends at least every PAGES_FLUSH_DURATION_LOCAL_QUOTA,
+		// so the rest is printed even when no run comes.
+		if (unloggedFailedPages != 0
+			&& system_time() - lastFailureLog >= PAGE_WRITER_LOG_INTERVAL) {
+			dprintf("page writer: failed to write %" B_PRIu32 " pages: %s\n",
+				unloggedFailedPages, strerror(lastError));
+			unloggedFailedPages = 0;
+			lastFailureLog = system_time();
+		}
+
 		if (modifiedPages == 0) {
 			_SetUnwritablePages(0);
 			failedPagesInARow = 0;
@@ -762,8 +790,9 @@ ModifiedPageQueue::_PageWriter()
 
 		// write pages to disk and do all the cleanup
 		bigtime_t runStart = system_time();
+		uint32 failedPages;
 		status_t error;
-		uint32 failedPages = run.Go(error);
+		uint32 unwrittenPages = run.Go(failedPages, error);
 
 #ifdef TRACE_VM_PAGE_WRITER
 		// debug output only...
@@ -783,28 +812,33 @@ ModifiedPageQueue::_PageWriter()
 		}
 #endif
 
-		if (failedPages == numPages)
+		if (unwrittenPages == numPages)
 			pagesSinceLastSuccessfulWrite += modifiedPages - maxPagesToSee;
 		else
 			pagesSinceLastSuccessfulWrite = 0;
 
-		if (failedPages == 0 && numPages >= 8) {
+		if (unwrittenPages == 0 && numPages >= 8) {
 			// At least 1 us: a device writing into its cache could measure
 			// 0, and a queue with an estimate of 0 would never wait
 			fLastAveragePageWriteDuration
 				= max_c((system_time() - runStart) / numPages, 1);
 		}
 
-		if (failedPages == numPages) {
-			if (failedPagesInARow == 0) {
-				dprintf("page writer: failed to write %" B_PRIu32 " pages: "
-					"%s\n", failedPages, strerror(error));
-			}
+		// (printed at the top of the loop)
+		if (failedPages != 0) {
+			unloggedFailedPages += failedPages;
+			lastError = error;
+		}
+
+		if (failedPages != 0 && unwrittenPages == numPages) {
 			// (the same pages may fail again and again: count them once)
 			failedPagesInARow = min_c(failedPagesInARow + failedPages,
 				max_c(modifiedPages, numPages));
-		} else
+		} else {
+			// Something was written, or nothing failed (the short writes
+			// of a file that was cut): the device works.
 			failedPagesInARow = 0;
+		}
 		_SetFailedPages(failedPagesInARow);
 
 		const bool failing = _IsFailing();
