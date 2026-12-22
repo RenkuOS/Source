@@ -244,7 +244,9 @@ public:
 class ReaderImplBase::AttributeHandler
 	: public SinglyLinkedListLinkImpl<AttributeHandler> {
 public:
-			void*				operator new(size_t size, AttributeHandlerContext* context);
+			void*				operator new(size_t size,
+									AttributeHandlerContext* context)
+									throw();
 			void				operator delete(void* pointer);
 
 								AttributeHandler();

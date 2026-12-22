@@ -132,7 +132,8 @@ ReaderImplBase::AttributeHandler::NotifyDone(
 
 
 void*
-ReaderImplBase::AttributeHandler::operator new(size_t size, AttributeHandlerContext* context)
+ReaderImplBase::AttributeHandler::operator new(size_t size,
+	AttributeHandlerContext* context) throw()
 {
 	return context->handlersAllocator.Allocate(size);
 }
