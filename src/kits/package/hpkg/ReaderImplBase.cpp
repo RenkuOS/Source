@@ -1155,8 +1155,13 @@ ReaderImplBase::_ParseAttributeTree(AttributeHandlerContext* context)
 		if (tag == 0) {
 			AttributeHandler* handler = PopAttributeHandler();
 			error = handler->NotifyDone(context);
-			if (error != B_OK)
+			if (error != B_OK) {
+				// The handler is no longer on the stack, so the cleanup won't
+				// free it. Free it now, before its parent.
+				if (level > 0)
+					handler->Delete(context);
 				return error;
+			}
 			if (level-- == 0)
 				return B_OK;
 
