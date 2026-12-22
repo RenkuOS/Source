@@ -1,0 +1,28 @@
+diff --git a/absl/base/internal/sysinfo.cc b/absl/base/internal/sysinfo.cc
+index 19fef81..45f3842 100644
+--- a/absl/base/internal/sysinfo.cc
++++ b/absl/base/internal/sysinfo.cc
+@@ -65,6 +65,10 @@
+ #include <rtems.h>
+ #endif
+ 
++#if defined(__HAIKU__)
++#include <OS.h>
++#endif
++
+ #if defined(__Fuchsia__)
+ #include <zircon/process.h>
+ #endif
+@@ -475,6 +479,12 @@ pid_t GetTID() {
+   return static_cast<pid_t>(zx_thread_self());
+ }
+ 
++#elif defined(__HAIKU__)
++
++// RenkuOS: pthread_t is a pointer; the kernel's thread
++// id is the TID (3rdparty/pdfium).
++pid_t GetTID() { return static_cast<pid_t>(find_thread(nullptr)); }
++
+ #elif defined(__FREERTOS__)
+ 
+ pid_t GetTID() {

@@ -1,0 +1,15 @@
+diff --git a/build_config.h b/build_config.h
+index 0e3bcb4..9e54f98 100644
+--- a/build_config.h
++++ b/build_config.h
+@@ -100,6 +100,10 @@
+ // We really are using glibc, not uClibc pretending to be glibc.
+ #define LIBC_GLIBC 1
+ #endif
++#elif defined(__HAIKU__)
++// RenkuOS: built as GN target_os "linux" (POSIX, ELF,
++// GCC); RenkuOS's PDFium build only (3rdparty/pdfium).
++#define OS_LINUX 1
+ #elif defined(_WIN32)
+ #define OS_WIN 1
+ #elif defined(__Fuchsia__)

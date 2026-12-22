@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: MIT
+#
+# Builds the pdfium_devel package that the PDF translator links, from PDFium's
+# source. Started by hand, when 3rdparty/pdfium changes. A maintainer then
+# uploads the package to the firmware-mirror release, see
+# 3rdparty/pdfium/README.md.
+name: PDFium package
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          . .github/toolchain.pin
+          docker run --rm -v "${PWD}:/src" -w /src \
+            -e HOME=/tmp -e TERM=dumb -e HAIKU_REVISION=hrev59000 \
+            "ghcr.io/renkuos/cross-compiler:x86_64-${BUILDTOOLS_REV:-master}" \
+            bash -euo pipefail -c '
+              git config --global --add safe.directory "*"
+              apt-get update -qq
+              apt-get install -y -qq ninja-build python3
+              prefix=/tools/cross-tools-x86_64/bin/x86_64-unknown-haiku-
+              mkdir -p generated.x86_64
+              cd generated.x86_64
+              ../configure --cross-tools-prefix "$prefix" \
+                --distro-compatibility default
+              # the package tool, and the headers of the libraries that
+              # PDFium takes from the system
+              jam -q -j"$(nproc)" "<build>package" PNGTranslator \
+                JPEGTranslator app_server
+              ../3rdparty/pdfium/build-pdfium.sh . "$prefix" /tmp/pdfium
+              mkdir -p /src/out
+              cp /tmp/pdfium/*.hpkg /src/out/
+            '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pdfium_devel
+          path: out/*.hpkg
+          if-no-files-found: error
