@@ -2661,23 +2661,24 @@ wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeout,
 
 	Thread* thread = Thread::GetAndLock(id);
 	if (thread != NULL) {
-		if (!team_is_visible(thread->team)) {
-			thread->UnlockAndReleaseReference();
-			return B_BAD_THREAD_ID;
+		// thread_exit() moves the thread to the kernel team, which a jailed
+		// team can't see. Such a thread is handled like one that is gone.
+		if (team_is_visible(thread->team)) {
+			// remember the semaphore we have to wait on and place our death
+			// entry
+			exitSem = thread->exit.sem;
+			if (exitSem >= 0)
+				thread->exit.waiters.Add(&death, false);
 		}
 
-		// remember the semaphore we have to wait on and place our death entry
-		exitSem = thread->exit.sem;
-		if (exitSem >= 0)
-			thread->exit.waiters.Add(&death, false);
-
 		thread->UnlockAndReleaseReference();
+	}
 
-		if (exitSem < 0)
-			return B_BAD_THREAD_ID;
-	} else {
-		// we couldn't find this thread -- maybe it's already gone, and we'll
-		// find its death entry in our team
+	if (exitSem < 0) {
+		// We couldn't find this thread, or it is exiting and no longer accepts
+		// waiters. Either way it is gone or about to be, and if it is one of
+		// our threads or a child team's main thread, thread_exit() has
+		// already put its death entry into our team.
 		Team* team = thread_get_current_thread()->team;
 		TeamLocker teamLocker(team);
 
