@@ -17,6 +17,7 @@
 
 #include "driver.h"
 #include "hda_codec_defs.h"
+#include "hda_cs8409.h"
 
 
 //#define TRACE_HDA_VERBS
@@ -1571,6 +1572,8 @@ hda_hw_stop(hda_controller* controller)
 	// Power off the audio functions
 	for (uint32 index = 0; index < controller->active_codec->num_audio_groups; index++) {
 		hda_audio_group* audioGroup = controller->active_codec->audio_groups[index];
+		// A client may close the device without stopping first.
+		hda_cs8409_playback_stop(audioGroup);
 		corb_t verb = MAKE_VERB(audioGroup->codec->addr, audioGroup->widget.node_id,
 			VID_SET_POWER_STATE, 3);
 		hda_send_verbs(audioGroup->codec, &verb, NULL, 1);
