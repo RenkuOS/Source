@@ -374,7 +374,9 @@ bfs_put_vnode(fs_volume* _volume, fs_vnode* _node, bool reenter)
 
 	// since a directory's size can be changed without having it opened,
 	// we need to take care about their preallocated blocks here
-	if (!volume->IsReadOnly() && !volume->IsCheckingThread()
+	// While checkfs runs, leave them to the next time: it holds the journal we
+	// would wait for, and it may wait for this (busy) vnode itself.
+	if (!volume->IsReadOnly() && volume->CheckVisitor() == NULL
 		&& inode->NeedsTrimming()) {
 		Transaction transaction(volume, inode->BlockNumber());
 
@@ -728,6 +730,7 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 
 			if (user_memcpy(&checker->Control(), buffer,
 					sizeof(check_control)) != B_OK) {
+				volume->DeleteCheckVisitor();
 				return B_BAD_ADDRESS;
 			}
 
