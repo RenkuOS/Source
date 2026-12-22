@@ -57,6 +57,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			MiniMenuField.cpp
 			Model.cpp
 			MountMenu.cpp
+			MountServerDialog.cpp
 			Navigator.cpp
 			NavMenu.cpp
 			NodePreloader.cpp
@@ -132,6 +133,7 @@ DoCatalogs libtracker.so :
 	LocalizedFolders.h
 	Model.cpp
 	MountMenu.cpp
+	MountServerDialog.cpp
 	NavMenu.cpp
 	OpenWithWindow.cpp
 	PoseView.cpp

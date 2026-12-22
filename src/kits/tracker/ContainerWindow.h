@@ -332,6 +332,7 @@ protected:
 	BMenu* fAttrMenu;
 	BMenu* fWindowMenu;
 	BMenu* fFileMenu;
+	BMenu* fGoMenu;
 	BMenuItem* fArrangeByItem;
 
 	SelectionWindow* fSelectionWindow;
