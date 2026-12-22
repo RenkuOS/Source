@@ -167,6 +167,11 @@ net_error_to_icmp(net_error error, uint8& type, uint8& code)
 			code = ICMP6_DST_UNREACH_BEYONDSCOPE;
 			break;
 
+		case B_NET_ERROR_MESSAGE_SIZE:
+			type = ICMP6_PACKET_TOO_BIG;
+			code = 0;
+			break;
+
 		// time exceeded
 		case B_NET_ERROR_TRANSIT_TIME_EXCEEDED:
 			type = ICMP6_TIME_EXCEEDED;
@@ -495,6 +500,10 @@ icmp6_error_reply(net_protocol* protocol, net_buffer* buffer, net_error error,
 
 	TRACE("  icmp type %u, code %u\n", icmpType, icmpCode);
 
+	// there is no ICMPv6 message for this error
+	if (icmpType == 0)
+		return B_BAD_VALUE;
+
 	struct ip6_hdr header;
 	if (gBufferModule->restore_header(buffer, 0, &header, sizeof(header)) != B_OK)
 		return B_BAD_VALUE;
@@ -555,10 +564,10 @@ icmp6_error_reply(net_protocol* protocol, net_buffer* buffer, net_error error,
 	if (errorData != NULL) {
 		switch (error) {
 			case B_NET_ERROR_PARAMETER_PROBLEM:
-				icmpHeader->icmp6_pptr = errorData->error_offset;
+				icmpHeader->icmp6_pptr = htonl(errorData->error_offset);
 				break;
 			case B_NET_ERROR_MESSAGE_SIZE:
-				icmpHeader->icmp6_mtu = htons(errorData->mtu);
+				icmpHeader->icmp6_mtu = htonl(errorData->mtu);
 				break;
 
 			default:
