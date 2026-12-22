@@ -1400,6 +1400,11 @@ _user_start_watching(dev_t device, ino_t node, uint32 flags, port_id port,
 {
 	io_context *context = get_current_io_context(false);
 
+	// a chrooted team may only watch what is below its root
+	status_t status = vfs_check_watch_visible(device, node, false);
+	if (status != B_OK)
+		return status;
+
 	UserNodeListener listener(port, token);
 	return sNodeMonitorService.UpdateUserListener(context, device, node, flags,
 		listener);
