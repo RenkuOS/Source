@@ -77,6 +77,7 @@ private:
 
 			void				_ResetOptions();
 			status_t			_ProtocolLoop();
+			status_t			_Connect();
 			status_t			_MakeRequest();
 
 			BString				_SerializeRequest();
