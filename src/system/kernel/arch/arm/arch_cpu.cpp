@@ -11,8 +11,10 @@
 
 
 #include <KernelExport.h>
+#include <driver_settings.h>
 
 #include <arch/cpu.h>
+#include <cpu.h>
 #include <boot/kernel_args.h>
 #include <kernel.h>
 #include <thread.h>
@@ -24,9 +26,18 @@
 bool gARMHasVFPD32 = true;
 
 
+void arch_int_init_secondary_cpu(int32 cpu);
+status_t arm_l2_cache_init(kernel_args* args);
+
+
 status_t
 arch_cpu_preboot_init_percpu(kernel_args *args, int curr_cpu)
 {
+	// Haiku does not use ASIDs: user mappings are not global and are tagged
+	// with CONTEXTIDR.ASID, which the firmware may have left non-zero
+	asm volatile ("mcr p15, 0, %0, c13, c0, 1" : : "r" (0));
+	asm volatile ("isb");
+
 	return B_OK;
 }
 
@@ -34,26 +45,86 @@ arch_cpu_preboot_init_percpu(kernel_args *args, int curr_cpu)
 status_t
 arch_cpu_init_percpu(kernel_args *args, int curr_cpu)
 {
+	// the boot CPU sets its exceptions up in arch_int_init()
 	if (curr_cpu != 0)
-		panic("No SMP support on ARM yet!\n");
+		arch_int_init_secondary_cpu(curr_cpu);
+
+	// Branch prediction: the firmware switches it on for the boot CPU only,
+	// the others come out of reset without; a busy loop then runs about
+	// three times slower on them
+	uint32 control;
+	asm volatile("mrc p15, 0, %0, c1, c0, 0" : "=r" (control));
+	if ((control & (1 << 11)) == 0) {
+		asm volatile("mcr p15, 0, %0, c7, c5, 6; dsb; isb" : : "r" (0));
+			// BPIALL
+		asm volatile("mcr p15, 0, %0, c1, c0, 0; isb"
+			: : "r" (control | (1 << 11)));
+	}
 
 	// MVFR0[3:0]: 1 = 16 double registers (VFPv3-D16, e.g. Tegra 2), 2 = 32
 	gARMHasVFPD32 = (arm_get_mvfr0() & 0xf) == 2;
 
-	return 0;
+	return B_OK;
 }
 
 
 status_t
 arch_cpu_init(kernel_args *args)
 {
+	// one package of single threaded cores, as on all ARMv7 multiprocessors
+	for (uint32 i = 0; i < args->num_cpus; i++) {
+		cpu_ent* cpu = &gCPU[i];
+		cpu->topology_id[CPU_TOPOLOGY_PACKAGE] = 0;
+		cpu->topology_id[CPU_TOPOLOGY_CORE] = i;
+		cpu->topology_id[CPU_TOPOLOGY_SMT] = 0;
+	}
 	return B_OK;
+}
+
+
+// NVIDIA Tegra power management controller: a write of MAIN_RST to its
+// control register resets the whole chip
+#define TEGRA_PMC_CNTRL				0x00
+#define TEGRA_PMC_CNTRL_MAIN_RST	(1 << 4)
+
+static volatile uint32* sTegraPMC;
+// A reboot resets the chip. With U-Boot installed on its eMMC, the Toshiba
+// AC100 comes back to Haiku from there. When U-Boot is loaded over USB (RCM)
+// instead, a chip reset starts the stock bootloader: "arm_reboot_resets
+// false" in the kernel settings then switches the machine off on a reboot.
+static bool sRebootResets = true;
+
+extern "C" void arm_tegra_prepare_reset(void);
+
+// set by the driver that can switch the machine off, like the embedded
+// controller of the Toshiba AC100
+extern "C" {
+void (*gArmPowerOffHook)(void) = NULL;
 }
 
 
 status_t
 arch_cpu_init_post_vm(kernel_args *args)
 {
+	arm_l2_cache_init(args);
+
+	void* settings = load_driver_settings("kernel");
+	sRebootResets = get_driver_boolean_parameter(settings, "arm_reboot_resets",
+		true, true);
+	unload_driver_settings(settings);
+
+	if (args->arch_args.pmc.start != 0) {
+		void* address;
+		area_id area = map_physical_memory("tegra pmc",
+			args->arch_args.pmc.start & ~(phys_addr_t)(B_PAGE_SIZE - 1),
+			B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &address);
+		if (area >= B_OK) {
+			sTegraPMC = (volatile uint32*)((addr_t)address
+				+ (args->arch_args.pmc.start & (B_PAGE_SIZE - 1)));
+		}
+	}
+
 	return B_OK;
 }
 
@@ -68,11 +139,57 @@ arch_cpu_init_post_modules(kernel_args *args)
 status_t
 arch_cpu_shutdown(bool reboot)
 {
+	if (reboot && !sRebootResets && gArmPowerOffHook != NULL) {
+		dprintf("reboot: switching off instead (\"arm_reboot_resets false\" "
+			"in the kernel settings)\n");
+		reboot = false;
+	}
+
+	if (reboot && sTegraPMC != NULL) {
+		arm_tegra_prepare_reset();
+		disable_interrupts();
+		sTegraPMC[TEGRA_PMC_CNTRL / 4] |= TEGRA_PMC_CNTRL_MAIN_RST;
+		spin(100000);
+	}
+
+	if (!reboot && gArmPowerOffHook != NULL)
+		gArmPowerOffHook();
+
 	while(1)
 		arch_cpu_idle();
 
 	// never reached
 	return B_ERROR;
+}
+
+
+/*!	Writes back and discards the whole level 1 data cache of the current CPU,
+	e.g. before memory that was cached is accessed through a non-cacheable
+	mapping, so that no dirty line can be evicted over it later.
+*/
+void
+arm_clean_invalidate_dcache_all(void)
+{
+	asm volatile ("mcr p15, 2, %0, c0, c0, 0" : : "r" (0));
+	asm volatile ("isb");
+	uint32 ccsidr;
+	asm volatile ("mrc p15, 1, %0, c0, c0, 0" : "=r" (ccsidr));
+
+	uint32 lineShift = (ccsidr & 7) + 4;
+	uint32 ways = ((ccsidr >> 3) & 0x3ff) + 1;
+	uint32 sets = ((ccsidr >> 13) & 0x7fff) + 1;
+	uint32 wayShift = ways > 1 ? __builtin_clz(ways - 1) : 0;
+
+	dsb();
+	for (uint32 way = 0; way < ways; way++) {
+		for (uint32 set = 0; set < sets; set++) {
+			// DCCISW: clean and invalidate by set/way
+			uint32 value = (way << wayShift) | (set << lineShift);
+			asm volatile ("mcr p15, 0, %0, c7, c14, 2" : : "r" (value)
+				: "memory");
+		}
+	}
+	dsb();
 }
 
 
@@ -197,8 +314,8 @@ arch_cpu_invalidate_TLB_page(addr_t page)
 	// ensure visibility of the update to translation table walks
 	dsb();
 
-	// TLBIMVAIS(page)
-	asm volatile ("mcr p15, 0, %0, c8, c3, 1"
+	// TLBIMVAAIS(page): for all ASIDs, user mappings are not global
+	asm volatile ("mcr p15, 0, %0, c8, c3, 3"
 		: : "r" (page));
 
 	// ensure completion of TLB invalidation
@@ -212,9 +329,11 @@ arch_cpu_invalidate_tlb_range(intptr_t, addr_t start, addr_t end)
 	// ensure visibility of the update to translation table walks
 	dsb();
 
+	// TLBIMVAAIS: by address for all ASIDs (user mappings are not global),
+	// on all CPUs (early during boot the others ignore the ICIs)
 	int32 num_pages = end / B_PAGE_SIZE - start / B_PAGE_SIZE;
 	while (num_pages-- >= 0) {
-		asm volatile ("mcr p15, 0, %[c8format], c8, c6, 1"
+		asm volatile ("mcr p15, 0, %[c8format], c8, c3, 3"
 			: : [c8format] "r" (start) );
 		start += B_PAGE_SIZE;
 	}
@@ -231,8 +350,10 @@ arch_cpu_invalidate_tlb_list(intptr_t, addr_t pages[], int num_pages)
 	// ensure visibility of the update to translation table walks
 	dsb();
 
+	// TLBIMVAAIS: by address for all ASIDs (user mappings are not global),
+	// on all CPUs (early during boot the others ignore the ICIs)
 	for (int i = 0; i < num_pages; i++) {
-		asm volatile ("mcr p15, 0, %[c8format], c8, c6, 1":
+		asm volatile ("mcr p15, 0, %[c8format], c8, c3, 3":
 			: [c8format] "r" (pages[i]) );
 	}
 
@@ -242,15 +363,17 @@ arch_cpu_invalidate_tlb_list(intptr_t, addr_t pages[], int num_pages)
 }
 
 
+/*!	Drops all TLB entries of all CPUs (TLBIALLIS): the other CPUs may hold
+	translations of kernel mappings that changed, e.g. while they wait for
+	the boot CPU early during boot, ignoring the ICIs.
+*/
 void
 arch_cpu_global_tlb_invalidate(void)
 {
 	// ensure visibility of the update to translation table walks
 	dsb();
 
-	uint32 Rd = 0;
-	asm volatile ("mcr p15, 0, %[c8format], c8, c7, 0"
-		: : [c8format] "r" (Rd) );
+	asm volatile ("mcr p15, 0, %0, c8, c3, 0" : : "r" (0) : "memory");
 
 	// ensure completion of TLB invalidation
 	dsb();
@@ -258,12 +381,21 @@ arch_cpu_global_tlb_invalidate(void)
 }
 
 
+/*!	Drops all TLB entries of the current CPU only (TLBIALL). */
+void
+arm_local_tlb_invalidate(void)
+{
+	dsb();
+	asm volatile ("mcr p15, 0, %0, c8, c7, 0" : : "r" (0) : "memory");
+	dsb();
+	isb();
+}
+
+
 void
 arch_cpu_user_tlb_invalidate(intptr_t)
-{/*
-	cpu_ops.flush_insn_pipeline();
-	cpu_ops.flush_atc_user();
-	cpu_ops.flush_insn_pipeline();
-*/
-#warning WRITEME
+{
+	// User mappings are not tagged with an ASID, so drop all TLB entries;
+	// every CPU running the address space gets this through an ICI
+	arm_local_tlb_invalidate();
 }

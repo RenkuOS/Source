@@ -60,8 +60,12 @@ AddFilesToPackage add-ons kernel busses ata :
 	ide_isa@x86
 	;
 
+AddFilesToPackage add-ons kernel busses gpio :
+	tegra_gpio@arm
+	;
 AddFilesToPackage add-ons kernel busses i2c :
 	i801_smbus@x86,x86_64
+	tegra_i2c@arm
 	pch_i2c@x86,x86_64,riscv64
 	;
 AddFilesToPackage add-ons kernel busses mmc :
@@ -240,6 +244,7 @@ AddDriversToPackage dvb :
 	;
 AddDriversToPackage graphics
 	: $(SYSTEM_ADD_ONS_DRIVERS_GRAPHICS) ;
+AddDriversToPackage graphics : tegra_dc@arm ;
 AddDriversToPackage gpu :
 	powervr_jh7110@riscv64
 	;
@@ -445,6 +450,7 @@ AddBootModuleSymlinksToPackage
 # add-ons
 AddFilesToPackage add-ons accelerants :
 	framebuffer.accelerant
+	tegra_dc.accelerant@arm
 	vesa.accelerant@arm64
 		# hyperv_video uses it; x86 gets it from SYSTEM_ADD_ONS_ACCELERANTS
 	virtio_gpu.accelerant
