@@ -1,0 +1,13 @@
+
+resource(0, "BEOS:TYPE") #'MIMS' "application/x-vnd.Be-meta-mime";
+
+resource(1, "META:TYPE") "image/x-olympus-orf";
+
+resource(2, "META:SNIFF_RULE") "0.60 (\"IIRO\" | \"IIRS\" | \"MMOR\")";
+
+resource(3, "META:S:DESC") #'MSDC' "Olympus RAW image";
+
+resource(4, "META:EXTENS") message(234) {
+	"extensions" = "orf",
+	"type" = "image/x-olympus-orf"
+};

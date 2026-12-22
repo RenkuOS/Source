@@ -1,0 +1,13 @@
+
+resource(0, "BEOS:TYPE") #'MIMS' "application/x-vnd.Be-meta-mime";
+
+resource(1, "META:TYPE") "image/x-fuji-raf";
+
+resource(2, "META:SNIFF_RULE") "0.60 (\"FUJIFILMCCD-RAW\")";
+
+resource(3, "META:S:DESC") #'MSDC' "Fujifilm RAW image";
+
+resource(4, "META:EXTENS") message(234) {
+	"extensions" = "raf",
+	"type" = "image/x-fuji-raf"
+};

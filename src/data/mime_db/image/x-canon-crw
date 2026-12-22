@@ -1,0 +1,13 @@
+
+resource(0, "BEOS:TYPE") #'MIMS' "application/x-vnd.Be-meta-mime";
+
+resource(1, "META:TYPE") "image/x-canon-crw";
+
+resource(2, "META:SNIFF_RULE") "0.60 [6](\"HEAPCCDR\")";
+
+resource(3, "META:S:DESC") #'MSDC' "Canon RAW image";
+
+resource(4, "META:EXTENS") message(234) {
+	"extensions" = "crw",
+	"type" = "image/x-canon-crw"
+};

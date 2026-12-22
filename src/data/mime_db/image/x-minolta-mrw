@@ -1,0 +1,13 @@
+
+resource(0, "BEOS:TYPE") #'MIMS' "application/x-vnd.Be-meta-mime";
+
+resource(1, "META:TYPE") "image/x-minolta-mrw";
+
+resource(2, "META:SNIFF_RULE") "0.60 (\"\\000MRM\")";
+
+resource(3, "META:S:DESC") #'MSDC' "Minolta RAW image";
+
+resource(4, "META:EXTENS") message(234) {
+	"extensions" = "mrw",
+	"type" = "image/x-minolta-mrw"
+};
