@@ -1608,8 +1608,9 @@ BPackageManager::_WritePackageNames(BPackageInstallationLocation location,
 		content << '\n';
 
 	// write to a temporary file first, so that the list is never cut short
+	// one per process, so that two of them can't write to the same one
 	BString temporaryPath(path.Path());
-	temporaryPath << ".tmp";
+	temporaryPath << ".tmp." << getpid();
 	BFile file(temporaryPath.String(),
 		B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
 	error = file.InitCheck();
