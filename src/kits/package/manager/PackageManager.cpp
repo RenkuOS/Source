@@ -10,7 +10,11 @@
 
 #include <package/manager/PackageManager.h>
 
+#include <errno.h>
+#include <fcntl.h>
 #include <glob.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 #include <vector>
 
@@ -34,6 +38,7 @@
 #include <package/solver/SolverResult.h>
 
 #include <CopyEngine.h>
+#include <RemoveEngine.h>
 #include <package/ActivationTransaction.h>
 #include <package/DaemonClient.h>
 #include <package/PackagesDirectoryDefs.h>
@@ -1066,21 +1071,32 @@ void
 BPackageManager::_ApplyPackageChanges(bool fromMostSpecific,
 	bool optionalReinstalls)
 {
-	int32 count = fInstalledRepositories.CountItems();
-	if (fromMostSpecific) {
-		for (int32 i = count - 1; i >= 0; i--)
-			_PreparePackageChanges(*fInstalledRepositories.ItemAt(i),
-				optionalReinstalls);
-	} else {
-		for (int32 i = 0; i < count; i++)
-			_PreparePackageChanges(*fInstalledRepositories.ItemAt(i),
-				optionalReinstalls);
+	int32 committed = 0;
+	try {
+		int32 count = fInstalledRepositories.CountItems();
+		if (fromMostSpecific) {
+			for (int32 i = count - 1; i >= 0; i--)
+				_PreparePackageChanges(*fInstalledRepositories.ItemAt(i),
+					optionalReinstalls);
+		} else {
+			for (int32 i = 0; i < count; i++)
+				_PreparePackageChanges(*fInstalledRepositories.ItemAt(i),
+					optionalReinstalls);
+		}
+
+		for (; Transaction* transaction = fTransactions.ItemAt(committed);
+				committed++) {
+			_CommitPackageChanges(*transaction);
+		}
+	} catch (...) {
+		// Don't leave the directories of the failed transactions behind, each
+		// with a copy of every download.
+		for (int32 i = committed;
+				Transaction* transaction = fTransactions.ItemAt(i); i++) {
+			transaction->RemoveDirectory();
+		}
+		throw;
 	}
-
-	for (int32 i = 0; Transaction* transaction = fTransactions.ItemAt(i); i++)
-		_CommitPackageChanges(*transaction);
-
-// TODO: Clean up the transaction directories on error!
 }
 
 
@@ -1128,6 +1144,9 @@ BPackageManager::_PreparePackageChanges(
 	status_t error = fInstallationInterface->PrepareTransaction(*transaction);
 	if (error != B_OK)
 		DIE(error, "Failed to create transaction");
+	error = transaction->LockDirectory();
+	if (error != B_OK)
+		DIE(error, "Failed to lock the transaction directory");
 
 	// reinstalls whose download failed, by the installed package's file name
 	BStringList skippedReinstalls;
@@ -1167,6 +1186,15 @@ BPackageManager::_PreparePackageChanges(
 					// If there are multiple matching files, pick the largest
 					// one (the others are most likely partial downloads)
 					for (size_t i = 0; i < globbuf.gl_pathc; i++) {
+						// not from a transaction that is still running
+						BPath directory;
+						if (BPath(globbuf.gl_pathv[i]).GetParent(&directory)
+								!= B_OK
+							|| Transaction::IsDirectoryInUse(
+								directory.Path())) {
+							continue;
+						}
+
 						off_t size = 0;
 						BNode node(globbuf.gl_pathv[i]);
 						if (node.GetSize(&size) == B_OK && size > bestSize) {
@@ -1267,11 +1295,7 @@ retryDownload:
 	BActivationTransaction& activation = transaction->ActivationTransaction();
 	if (activation.PackagesToActivate().IsEmpty()
 		&& activation.PackagesToDeactivate().IsEmpty()) {
-		BEntry directoryEntry;
-		if (transaction->TransactionDirectory().GetEntry(&directoryEntry)
-				== B_OK) {
-			directoryEntry.Remove();
-		}
+		transaction->RemoveDirectory();
 		fTransactions.RemoveItem(transaction);
 	}
 }
@@ -1297,10 +1321,7 @@ BPackageManager::_CommitPackageChanges(Transaction& transaction)
 	fUserInteractionHandler->ProgressTransactionCommitted(
 		installationRepository, transactionResult);
 
-	BEntry transactionDirectoryEntry;
-	if ((error = transaction.TransactionDirectory()
-			.GetEntry(&transactionDirectoryEntry)) != B_OK
-		|| (error = transactionDirectoryEntry.Remove()) != B_OK) {
+	if ((error = transaction.RemoveDirectory()) != B_OK) {
 		fUserInteractionHandler->Warn(error,
 			B_TRANSLATE("Failed to remove transaction directory"));
 	}
@@ -1906,13 +1927,86 @@ BPackageManager::Transaction::Transaction(InstalledRepository& repository)
 	:
 	fRepository(repository),
 	fTransaction(),
-	fTransactionDirectory()
+	fTransactionDirectory(),
+	fLockFD(-1)
 {
 }
 
 
 BPackageManager::Transaction::~Transaction()
 {
+	if (fLockFD >= 0)
+		close(fLockFD);
+}
+
+
+/*!	Locks the transaction directory for as long as this transaction exists,
+	so that other processes leave it alone.
+*/
+status_t
+BPackageManager::Transaction::LockDirectory()
+{
+	BPath path;
+	status_t error = path.SetTo(&fTransactionDirectory,
+		PACKAGES_DIRECTORY_TRANSACTION_LOCK_FILE);
+	if (error != B_OK)
+		return error;
+
+	int fd = open(path.Path(), O_RDWR | O_CREAT, 0644);
+	if (fd < 0)
+		return errno;
+	if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+		error = errno;
+		close(fd);
+		return error;
+	}
+
+	fLockFD = fd;
+	return B_OK;
+}
+
+
+/*!	Removes the transaction directory with everything in it.
+*/
+status_t
+BPackageManager::Transaction::RemoveDirectory()
+{
+	BEntry entry;
+	BPath path;
+	status_t error = fTransactionDirectory.GetEntry(&entry);
+	if (error == B_OK)
+		error = entry.GetPath(&path);
+	if (error == B_OK) {
+		fTransactionDirectory.Unset();
+		error = BRemoveEngine().RemoveEntry(BRemoveEngine::Entry(path.Path()));
+	}
+
+	// unlock only once it's gone, so that nobody takes it over meanwhile
+	if (fLockFD >= 0) {
+		close(fLockFD);
+		fLockFD = -1;
+	}
+	return error;
+}
+
+
+/*!	Returns whether the transaction directory at \a path belongs to a
+	transaction that is still running, in this or another process.
+*/
+/*static*/ bool
+BPackageManager::Transaction::IsDirectoryInUse(const char* path)
+{
+	BPath lockPath;
+	if (lockPath.SetTo(path, PACKAGES_DIRECTORY_TRANSACTION_LOCK_FILE) != B_OK)
+		return false;
+
+	int fd = open(lockPath.Path(), O_RDONLY);
+	if (fd < 0)
+		return false;
+
+	bool inUse = flock(fd, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+	close(fd);
+	return inUse;
 }
 
 
