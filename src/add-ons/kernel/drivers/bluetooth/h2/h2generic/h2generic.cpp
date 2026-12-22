@@ -21,6 +21,8 @@
 
 #include <btModules.h>
 
+#include "bluetooth/HCI/btHCI_command.h"
+#include "bluetooth/HCI/btHCI_event.h"
 #include "bluetooth/HCI/btHCI_transport.h"
 #include "h2cfg.h"
 #include "h2debug.h"
@@ -297,12 +299,18 @@ device_added(usb_device dev, void** cookie)
 	// info to our driver. If this code increases too much reconsider
 	// this implementation
 	desc = usb->get_device_descriptor(dev);
-	if (desc->vendor_id == 0x0a5c
-		&& (desc->product_id == 0x200a
-			|| desc->product_id == 0x2009
-			|| desc->product_id == 0x2035)) {
-
-		new_bt_dev->driver_info = BT_WILL_NEED_A_RESET | BT_SCO_NOT_WORKING;
+	if (desc->vendor_id == 0x0a5c || desc->vendor_id == 0x05ac) {
+		// Broadcom controllers, also the ones in Macs, can come up
+		// rejecting configuration commands with Command Disallowed until
+		// they get an HCI_Reset. In Macs, the controller first runs the
+		// Bluetooth HID proxy of the firmware.
+		new_bt_dev->driver_info |= BT_WILL_NEED_A_RESET;
+		if (desc->vendor_id == 0x0a5c
+			&& (desc->product_id == 0x200a
+				|| desc->product_id == 0x2009
+				|| desc->product_id == 0x2035)) {
+			new_bt_dev->driver_info |= BT_SCO_NOT_WORKING;
+		}
 
 	} else if (intel_needs_firmware(desc))
 		new_bt_dev->intel_firmware = true;
@@ -329,40 +337,46 @@ device_added(usb_device dev, void** cookie)
 	TRACE("%s: Found %" B_PRIuSIZE " interfaces. Expected 3\n", __func__,
 		config->interface_count);
 
-	// Find endpoints that we need
+	// Find endpoints that we need. The HCI endpoints are the first ones:
+	// interrupt and bulk on interface 0, isochronous on interface 1. Some
+	// controllers have more interfaces with bulk endpoints of their own (a
+	// vendor interface in the Broadcom ones of Macs): the ACL data sent
+	// there never left, and the ACL data of the controller was never read.
 	for (size_t i = 0; i < config->interface_count; i++) {
 		uif = config->interface[i].active;
 		for (e = 0; e < uif->descr->num_endpoints; e++) {
 
 			ep = &uif->endpoint[e];
+			bool in = (ep->descr->endpoint_address
+				& USB_ENDPOINT_ADDR_DIR_IN) != 0;
 			switch (ep->descr->attributes & USB_ENDPOINT_ATTR_MASK) {
 				case USB_ENDPOINT_ATTR_INTERRUPT:
-					if (ep->descr->endpoint_address & USB_ENDPOINT_ADDR_DIR_IN) {
+					if (in && new_bt_dev->intr_in_ep == NULL) {
 						new_bt_dev->intr_in_ep = ep;
 						new_bt_dev->max_packet_size_intr_in = ep->descr->max_packet_size;
 						TRACE("%s: INT in\n", __func__);
-					} else {
+					} else if (!in) {
 						TRACE("%s: INT out\n", __func__);
 					}
 					break;
 
 				case USB_ENDPOINT_ATTR_BULK:
-					if (ep->descr->endpoint_address & USB_ENDPOINT_ADDR_DIR_IN) {
+					if (in && new_bt_dev->bulk_in_ep == NULL) {
 						new_bt_dev->bulk_in_ep = ep;
 						new_bt_dev->max_packet_size_bulk_in = ep->descr->max_packet_size;
 						TRACE("%s: BULK in\n", __func__);
-					} else {
+					} else if (!in && new_bt_dev->bulk_out_ep == NULL) {
 						new_bt_dev->bulk_out_ep = ep;
 						new_bt_dev->max_packet_size_bulk_out = ep->descr->max_packet_size;
 						TRACE("%s: BULK out\n", __func__);
 					}
 					break;
 				case USB_ENDPOINT_ATTR_ISOCHRONOUS:
-					if (ep->descr->endpoint_address & USB_ENDPOINT_ADDR_DIR_IN) {
+					if (in && new_bt_dev->iso_in_ep == NULL) {
 						new_bt_dev->iso_in_ep = ep;
 						new_bt_dev->max_packet_size_iso_in = ep->descr->max_packet_size;
 						TRACE("%s: ISO in found\n", __func__);
-					} else {
+					} else if (!in && new_bt_dev->iso_out_ep == NULL) {
 						new_bt_dev->iso_out_ep = ep;
 						new_bt_dev->max_packet_size_iso_out = ep->descr->max_packet_size;
 						TRACE("%s: ISO out found\n", __func__);
@@ -517,6 +531,93 @@ submit_nbuffer(hci_id hid, net_buffer* nbuf)
 }
 
 
+static const bigtime_t kResetTimeout = 5000000;
+
+struct reset_wait {
+	sem_id		sem;
+	status_t	status;
+	size_t		length;
+	uint8		event[HCI_MAX_EVENT_SIZE];
+};
+
+
+static void
+reset_event_complete(void* cookie, status_t status, void* data,
+	size_t actualLength)
+{
+	reset_wait* wait = (reset_wait*)cookie;
+	wait->status = status;
+	wait->length = actualLength;
+	release_sem_etc(wait->sem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+/*!	Sends an HCI_Reset and waits for its Command Complete event. This runs
+	when the device is opened, before the stack reads events, so it reads
+	the interrupt endpoint itself: no other command can reach the controller
+	before the reset is done.
+*/
+static status_t
+reset_controller(bt_usb_dev* bdev)
+{
+	const uint16 opcode = PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_RESET);
+	uint8 command[3] = { (uint8)(opcode & 0xff), (uint8)(opcode >> 8), 0 };
+
+	reset_wait* wait = (reset_wait*)calloc(1, sizeof(reset_wait));
+	if (wait == NULL)
+		return B_NO_MEMORY;
+	wait->sem = create_sem(0, "h2generic reset");
+	if (wait->sem < 0) {
+		status_t status = wait->sem;
+		free(wait);
+		return status;
+	}
+
+	size_t actualLength;
+	status_t status = usb->send_request(bdev->dev, bdev->ctrl_req, 0, 0, 0,
+		sizeof(command), command, &actualLength);
+
+	usb_pipe pipe = bdev->intr_in_ep->handle;
+	bigtime_t deadline = system_time() + kResetTimeout;
+	while (status == B_OK) {
+		status = usb->queue_interrupt(pipe, wait->event, sizeof(wait->event),
+			reset_event_complete, wait);
+		if (status != B_OK)
+			break;
+
+		status = acquire_sem_etc(wait->sem, 1, B_ABSOLUTE_TIMEOUT, deadline);
+		if (status != B_OK) {
+			// The canceled transfer still calls back
+			usb->cancel_queued_transfers(pipe);
+			if (acquire_sem_etc(wait->sem, 1, B_RELATIVE_TIMEOUT, 1000000)
+					!= B_OK) {
+				// The USB stack may still use it: leak it. The transfer
+				// may still be queued too, and take the first event.
+				return B_BUSY;
+			}
+			break;
+		}
+
+		status = wait->status;
+		const uint8* event = wait->event;
+		if (status == B_OK && wait->length >= 6
+			&& event[0] == HCI_EVENT_CMD_COMPLETE
+			&& (event[3] | (event[4] << 8)) == opcode) {
+			if (event[5] != 0) {
+				ERROR("%s: reset failed, status 0x%02x\n", __func__, event[5]);
+				status = B_IO_ERROR;
+			}
+			break;
+		}
+		// Not the reply to the reset: read on
+	}
+
+	delete_sem(wait->sem);
+	free(wait);
+	return status;
+}
+
+
 // implements the POSIX open()
 static status_t
 device_open(const char* name, uint32 flags, void **cookie)
@@ -559,6 +660,24 @@ device_open(const char* name, uint32 flags, void **cookie)
 		if (status != B_OK) {
 			ERROR("%s: Intel firmware setup failed: %s\n", __func__,
 				strerror(status));
+		}
+	}
+
+	if ((bdev->driver_info & BT_WILL_NEED_A_RESET) != 0 && bdev->connected) {
+		status_t status = reset_controller(bdev);
+		if (status != B_OK) {
+			ERROR("%s: controller reset failed: %s\n", __func__,
+				strerror(status));
+		}
+		if (status == B_BUSY) {
+			// A read of the interrupt endpoint could not be called back,
+			// and takes the next event. Not again on that pipe: the next
+			// open goes without the reset.
+			bdev->driver_info &= ~BT_WILL_NEED_A_RESET;
+			release_sem(bdev->lock);
+			atomic_and((int32*)&bdev->state, ~RUNNING);
+			*cookie = NULL;
+			return B_BUSY;
 		}
 	}
 
