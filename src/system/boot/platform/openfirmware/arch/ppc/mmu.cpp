@@ -191,17 +191,36 @@ is_physical_allocated(void *address, size_t size)
 
 
 static bool
-is_physical_memory(void *address, size_t size)
+is_physical_memory(void *address, size_t size = 1)
 {
 	return is_address_range_covered(gKernelArgs.physical_memory_range,
 		gKernelArgs.num_physical_memory_ranges, (addr_t)address, size);
 }
 
 
-static bool
-is_physical_memory(void *address)
+static status_t
+reserve_firmware_memory(void* address, size_t size)
 {
-	return is_physical_memory(address, 1);
+	// A translation can start outside RAM and still cover RAM pages.
+	// Reserve just the RAM that map_range() will map, including partial pages.
+	uint64 start = ROUNDDOWN((addr_t)address, B_PAGE_SIZE);
+	uint64 end = start + ROUNDUP((uint64)size, B_PAGE_SIZE);
+	if (end > (uint64)UINT32_MAX + 1 || size > UINT32_MAX - (B_PAGE_SIZE - 1))
+		return B_BAD_VALUE;
+
+	for (uint32 i = 0; i < gKernelArgs.num_physical_memory_ranges; i++) {
+		const addr_range& range = gKernelArgs.physical_memory_range[i];
+		uint64 base = max_c(start, range.start);
+		uint64 limit = min_c(end, range.start + range.size);
+		if (base >= limit)
+			continue;
+
+		status_t error = insert_physical_allocated_range(base, limit - base);
+		if (error != B_OK)
+			return error;
+	}
+
+	return B_OK;
 }
 
 
@@ -374,11 +393,8 @@ find_allocated_ranges(void *oldPageTable, void *pageTable,
 			map->virtual_address, map->length,
 			map->physical_address, map->mode);
 
-		// insert range in physical allocated, if it points to physical memory
-
-		if (is_physical_memory(map->physical_address)
-			&& insert_physical_allocated_range((addr_t)map->physical_address,
-				map->length) != B_OK) {
+		if (reserve_firmware_memory(map->physical_address, map->length)
+			!= B_OK) {
 			dprintf("cannot map physical allocated range "
 				"(num ranges = %" B_PRIu32 ")!\n",
 				gKernelArgs.num_physical_allocated_ranges);
@@ -657,11 +673,7 @@ map_callback(struct of_arguments *args)
 	int mode = args->Argument(3);
 	intptr_t &error = args->ReturnValue(0);
 
-	// insert range in physical allocated if needed
-
-	if (is_physical_memory(physicalAddress)
-		&& insert_physical_allocated_range((addr_t)physicalAddress, length)
-			!= B_OK) {
+	if (reserve_firmware_memory(physicalAddress, length) != B_OK) {
 		error = -1;
 		return OF_FAILED;
 	}
