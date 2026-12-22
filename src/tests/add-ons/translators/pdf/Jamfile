@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons translators pdf ;
+
+# Tests the PDF translator of the running system.
+SimpleTest pdf_translator_test :
+	pdf_translator_test.cpp
+	: be translation [ TargetLibsupc++ ]
+;
