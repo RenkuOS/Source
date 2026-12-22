@@ -356,8 +356,11 @@ ELANDevice::_Sleep()
 status_t
 ELANDevice::_ReadReport(touchpad_movement* movement, bigtime_t timeout)
 {
-	bigtime_t deadline = timeout < 0
-		? B_INFINITE_TIMEOUT : system_time() + timeout;
+	// The input server waits with B_INFINITE_TIMEOUT; adding that to the
+	// current time would overflow, and every call would time out at once.
+	bigtime_t start = system_time();
+	bigtime_t deadline = timeout < 0 || timeout >= B_INFINITE_TIMEOUT - start
+		? B_INFINITE_TIMEOUT : start + timeout;
 
 	// Without an input ready line the touchpad is read at a fixed rate.
 	bool mustWait = fInputReady == NULL;
