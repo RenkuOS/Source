@@ -614,6 +614,12 @@ Journal::ReplayLog()
 	}
 
 	PRINT(("replaying worked fine!\n"));
+
+	// The replayed blocks must be on disk before the log is marked as empty,
+	// or a crash could lose them without another replay. If that call fails,
+	// we can't do anything about it anyway.
+	ioctl(fVolume->Device(), B_FLUSH_DRIVE_CACHE);
+
 	fVolume->SuperBlock().log_start = HOST_ENDIAN_TO_BFS_INT64(logEnd);
 	fVolume->SuperBlock().log_end = HOST_ENDIAN_TO_BFS_INT64(logEnd);
 	fVolume->LogStart() = logEnd;
@@ -662,6 +668,15 @@ Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
 	Journal* journal = logEntry->GetJournal();
 	disk_super_block& superBlock = journal->fVolume->SuperBlock();
 	bool update = false;
+
+	// The blocks of this transaction have been written back in place, but
+	// may still sit in the drive's cache. They must be on disk before the
+	// log start moves past the entry, or a crash could leave a transaction
+	// that is neither replayed nor complete on disk. The flush is done
+	// before taking fEntriesLock, so that it does not hold up new log
+	// entries; if this entry is not the first one, the log start does not
+	// move now, and the flush of the first one covers these blocks again.
+	ioctl(journal->fVolume->Device(), B_FLUSH_DRIVE_CACHE);
 
 	// Set log_start pointer if possible...
 
