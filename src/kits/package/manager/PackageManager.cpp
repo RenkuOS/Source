@@ -1504,6 +1504,27 @@ BPackageManager::_GetPackageNames(const BSolverPackageSpecifierList& packages,
 }
 
 
+/*!	Returns whether \a package replaces (REPLACES, as a renamed package does)
+	one of the \a removedPackages that isn't in \a autoInstalled, i.e. one
+	that was installed on purpose.
+*/
+static bool
+replaces_wanted_package(BSolverPackage* package,
+	BPackageManager::PackageList& removedPackages,
+	const BStringList& autoInstalled)
+{
+	const BStringList& replaces = package->Info().ReplacesList();
+	for (int32 i = 0; BSolverPackage* removed = removedPackages.ItemAt(i);
+			i++) {
+		if (replaces.HasString(removed->Name())
+			&& !autoInstalled.HasString(removed->Name())) {
+			return true;
+		}
+	}
+	return false;
+}
+
+
 void
 BPackageManager::_UpdateAutoInstalledPackages(
 	const BStringList& requestedPackages, const BStringList& installedPackages)
@@ -1513,16 +1534,21 @@ BPackageManager::_UpdateAutoInstalledPackages(
 	_ReadPackageNames(installationRepository.Location(),
 		kAutoInstalledPackagesFileName, autoInstalled);
 
-	// newly installed packages nobody asked for are dependencies
+	// newly installed packages nobody asked for are dependencies, unless
+	// they take the place of a package that wasn't one
 	bool changed = false;
 	PackageList& packagesToActivate
 		= installationRepository.PackagesToActivate();
+	PackageList& packagesToDeactivate
+		= installationRepository.PackagesToDeactivate();
 	for (int32 i = 0; BSolverPackage* package = packagesToActivate.ItemAt(i);
 			i++) {
 		const BString& name = package->Name();
 		if (requestedPackages.HasString(name)
 			|| installedPackages.HasString(name)
-			|| autoInstalled.HasString(name)) {
+			|| autoInstalled.HasString(name)
+			|| replaces_wanted_package(package, packagesToDeactivate,
+				autoInstalled)) {
 			continue;
 		}
 		if (!autoInstalled.Add(name))
