@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <package/manager/Exceptions.h>
 
@@ -72,6 +73,11 @@ int
 main(int argc, const char* const* argv)
 {
 	CommandManager::Default()->InitCommands(kProgramName);
+
+	// Prompts check for input on the file descriptor before reading an answer
+	// that isn't typed on a terminal, so stdio mustn't buffer ahead of it.
+	if (!isatty(STDIN_FILENO))
+		setvbuf(stdin, NULL, _IONBF, 0);
 
 	if (argc < 2)
 		print_usage_and_exit(true);

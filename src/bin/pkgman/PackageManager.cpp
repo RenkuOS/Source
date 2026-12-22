@@ -75,6 +75,9 @@ PackageManager::HandleProblems()
 {
 	printf("Encountered problems:\n");
 
+	// nobody can choose a solution without a terminal or any input
+	bool interactive = fInteractive && stdin_has_answer();
+
 	int32 problemCount = fSolver->CountProblems();
 	for (int32 i = 0; i < problemCount; i++) {
 		// print problem and possible solutions
@@ -94,7 +97,7 @@ PackageManager::HandleProblems()
 			}
 		}
 
-		if (!fInteractive)
+		if (!interactive)
 			continue;
 
 		// let the user choose a solution
@@ -130,7 +133,7 @@ PackageManager::HandleProblems()
 		}
 	}
 
-	if (problemCount > 0 && !fInteractive)
+	if (problemCount > 0 && !interactive)
 		exit(1);
 }
 
