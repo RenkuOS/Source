@@ -343,6 +343,11 @@ public:
 									AttributeHandlerContext* context, uint8 id,
 									const AttributeValue& value,
 									AttributeHandler** _handler);
+
+	virtual	status_t			NotifyDone(AttributeHandlerContext* context);
+
+private:
+			bool				fHaveOperator;
 };
 
 

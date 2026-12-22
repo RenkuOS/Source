@@ -316,7 +316,8 @@ ReaderImplBase::PackageResolvableExpressionAttributeHandler
 	::PackageResolvableExpressionAttributeHandler(
 		BPackageInfoAttributeValue& packageInfoValue)
 	:
-	super(packageInfoValue)
+	super(packageInfoValue),
+	fHaveOperator(false)
 {
 }
 
@@ -337,6 +338,7 @@ ReaderImplBase::PackageResolvableExpressionAttributeHandler::HandleAttribute(
 			}
 			fPackageInfoValue.resolvableExpression.op
 				= (BPackageResolvableOperator)value.unsignedInt;
+			fHaveOperator = true;
 			break;
 
 		case B_HPKG_ATTRIBUTE_ID_PACKAGE_VERSION_MAJOR:
@@ -366,6 +368,23 @@ ReaderImplBase::PackageResolvableExpressionAttributeHandler::HandleAttribute(
 	}
 
 	return B_OK;
+}
+
+
+status_t
+ReaderImplBase::PackageResolvableExpressionAttributeHandler::NotifyDone(
+	AttributeHandlerContext* context)
+{
+	// A version without an operator would silently become "<".
+	if (fPackageInfoValue.resolvableExpression.haveOpAndVersion
+		&& !fHaveOperator) {
+		context->errorOutput->PrintError("Error: Invalid package attribute "
+			"section: package resolvable-expression has a version but no "
+			"operator\n");
+		return B_BAD_DATA;
+	}
+
+	return super::NotifyDone(context);
 }
 
 
