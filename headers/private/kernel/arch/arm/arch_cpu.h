@@ -143,6 +143,19 @@ arch_cpu_idle(void)
 }
 
 
+/*!	Waits for an interrupt with interrupts disabled: returns once one is
+	pending (it is handled when interrupts are enabled again). For suspend
+	to idle (s2idle.cpp), which must not miss the wake-up between deciding
+	to wait and waiting.
+*/
+static inline void
+arch_cpu_wait_for_interrupt(void)
+{
+	// WFI also ends on a masked interrupt
+	arch_cpu_idle();
+}
+
+
 #ifdef __cplusplus
 };
 #endif
