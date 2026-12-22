@@ -12,3 +12,11 @@ SubDirHdrs $(HAIKU_TOP) src kits package ;
 
 SimpleTest fetch_file_job_test : fetch_file_job_test.cpp
 	: package be $(TARGET_NETWORK_LIBS) [ TargetLibstdc++ ] ;
+
+UnitTestLib libpackagetest.so :
+	PackageTestAddon.cpp
+
+	PackageVersionTest.cpp
+
+	: package be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
