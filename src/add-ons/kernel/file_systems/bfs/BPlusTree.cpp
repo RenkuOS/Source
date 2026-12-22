@@ -130,13 +130,12 @@ struct TreeCheck {
 		fLevelCount(0),
 		fFreeCount(0),
 		fNodeSize(tree->NodeSize()),
-		fMaxLevels(tree->fHeader.MaxNumberOfLevels()),
+		fMaxLevels(_LevelLimit(tree)),
 		fFoundErrors(0),
 		fVisited(tree->Stream()->Size() / tree->NodeSize()),
 		fVisitedFragment(tree->Stream()->Size() / tree->NodeSize())
 	{
-		fPreviousOffsets = (off_t*)malloc(
-			sizeof(off_t) * tree->fHeader.MaxNumberOfLevels());
+		fPreviousOffsets = (off_t*)malloc(sizeof(off_t) * fMaxLevels);
 		if (fPreviousOffsets != NULL) {
 			for (size_t i = 0; i < fMaxLevels; i++)
 				fPreviousOffsets[i] = BPLUSTREE_NULL;
@@ -146,6 +145,21 @@ struct TreeCheck {
 	~TreeCheck()
 	{
 		free(fPreviousOffsets);
+	}
+
+	// The number of levels comes from the disk; it sizes PreviousOffset() and
+	// bounds the recursion of _ValidateChildren(). A level is only added when
+	// the root is full, so each level had at least twice as many nodes as the
+	// one above it, and nodes are never given back to the stream: a tree of
+	// at most 2^53 nodes cannot have 64 levels.
+	static uint32 _LevelLimit(BPlusTree* tree)
+	{
+		return max_c(1, min_c(tree->fHeader.MaxNumberOfLevels(), 64));
+	}
+
+	uint32 LevelLimit() const
+	{
+		return fMaxLevels;
 	}
 
 	status_t InitCheck() const
@@ -2423,7 +2437,7 @@ BPlusTree::_ValidateChildren(TreeCheck& check, uint32 level, off_t offset,
 		check.FoundError();
 		return B_OK;
 	}
-	if (level >= fHeader.MaxNumberOfLevels()) {
+	if (level >= fHeader.MaxNumberOfLevels() || level >= check.LevelLimit()) {
 		dprintf("inode %" B_PRIdOFF ": maximum level surpassed at %" B_PRIdOFF
 			"!\n", fStream->ID(), offset);
 		check.FoundError();
