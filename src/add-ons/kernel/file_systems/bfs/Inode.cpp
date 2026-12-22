@@ -150,9 +150,6 @@ public:
 			status_t		Keep(fs_vnode_ops* vnodeOps, uint32 publishFlags);
 
 private:
-	static	void			_TransactionListener(int32 id, int32 event,
-								void* _inode);
-
 			Transaction*	fTransaction;
 			block_run		fRun;
 			Inode*			fInode;
@@ -300,25 +297,17 @@ InodeAllocator::Keep(fs_vnode_ops* vnodeOps, uint32 publishFlags)
 			publishFlags);
 	}
 
-	if (status == B_OK) {
-		cache_add_transaction_listener(volume->BlockCache(), fTransaction->ID(),
-			TRANSACTION_ABORTED, &_TransactionListener, fInode);
+	if (status == B_OK && !volume->IsInitializing()
+		&& (publishFlags & BFS_DO_NOT_PUBLISH_VNODE) == 0) {
+		// The caller may still fail after this, and abort the transaction:
+		// then the inode has to go again (see Inode::TransactionDone()).
+		fInode->fCreatedInTransaction = true;
 	}
 
 	fTransaction = NULL;
 	fInode = NULL;
 
 	return status;
-}
-
-
-/*static*/ void
-InodeAllocator::_TransactionListener(int32 id, int32 event, void* _inode)
-{
-	Inode* inode = (Inode*)_inode;
-
-	if (event == TRANSACTION_ABORTED)
-		panic("transaction %d aborted, inode %p still around!\n", (int)id, inode);
 }
 
 
@@ -364,7 +353,8 @@ Inode::Inode(Volume* volume, ino_t id)
 	fTree(NULL),
 	fAttributes(NULL),
 	fCache(NULL),
-	fMap(NULL)
+	fMap(NULL),
+	fCreatedInTransaction(false)
 {
 	PRINT(("Inode::Inode(volume = %p, id = %" B_PRIdINO ") @ %p\n",
 		volume, id, this));
@@ -399,7 +389,8 @@ Inode::Inode(Volume* volume, Transaction& transaction, ino_t id, mode_t mode,
 	fTree(NULL),
 	fAttributes(NULL),
 	fCache(NULL),
-	fMap(NULL)
+	fMap(NULL),
+	fCreatedInTransaction(false)
 {
 	PRINT(("Inode::Inode(volume = %p, transaction = %p, id = %" B_PRIdINO
 		") @ %p\n", volume, &transaction, id, this));
@@ -1231,8 +1222,11 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 		// check if the data fits into the small_data section again
 		NodeGetter node(fVolume);
 		status = node.SetToWritable(transaction, this);
-		if (status != B_OK)
+		if (status != B_OK) {
+			writeLocker.Unlock();
+			ReleaseAttribute(attribute);
 			return status;
+		}
 
 		status = _AddSmallData(transaction, node, name, type, pos, buffer,
 			*_length);
@@ -2609,14 +2603,39 @@ void
 Inode::TransactionDone(bool success)
 {
 	if (!success) {
-		// Revert any changes made to the cached bfs_inode
-		// TODO: return code gets eaten
-		UpdateNodeFromDisk();
+		if (fCreatedInTransaction) {
+			// The block on disk does not hold this inode anymore, it could
+			// hold anything: do not read it. Leave the inode without data
+			// instead, so that nothing writes to its runs, which the abort
+			// has freed already.
+			memset(&fNode.data, 0, sizeof(fNode.data));
+			if (fCache != NULL)
+				file_cache_set_size(fCache, 0);
+			if (fMap != NULL)
+				file_map_set_size(fMap, 0);
+		} else {
+			// Revert any changes made to the cached bfs_inode
+			// TODO: return code gets eaten
+			UpdateNodeFromDisk();
+		}
 
 		// The indices are reverted as well
 		fOldSize = fTransactionOldSize;
 		fOldLastModified = fTransactionOldLastModified;
+
+		if (fCreatedInTransaction) {
+			// The aborted transaction created this inode: its block, and its
+			// entry in the parent directory are gone again, and the space is
+			// free already. The vnode has been published, though, and must
+			// not stay around: a new inode in the same block would get it.
+			Node().flags &= ~HOST_ENDIAN_TO_BFS_INT32(INODE_IN_USE
+				| INODE_DELETED);
+			Node().flags |= HOST_ENDIAN_TO_BFS_INT32(INODE_DONT_FREE_SPACE);
+			remove_vnode(fVolume->FSVolume(), ID());
+		}
 	}
+
+	fCreatedInTransaction = false;
 }
 
 
