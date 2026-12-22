@@ -222,7 +222,8 @@ CleanUpAdminDirectoryRequest::CreateInitialJobs()
 
 	CleanUpAdminDirectoryJob* cleanUpJob
 		= new (std::nothrow) CleanUpAdminDirectoryJob(fContext,
-			"", fLocationInfo, fCleanupBefore, fMinimumStatesToKeep);
+			"Cleaning up old states", fLocationInfo, fCleanupBefore,
+			fMinimumStatesToKeep);
 	if (cleanUpJob == NULL)
 		return B_NO_MEMORY;
 	if ((result = QueueJob(cleanUpJob)) != B_OK) {
