@@ -109,7 +109,5 @@ main(int argc, const char* const* argv)
 				strerror(exception.Error()));
 		}
 		return 1;
-	} catch (BAbortedByUserException&) {
-		return 0;
 	}
 }
