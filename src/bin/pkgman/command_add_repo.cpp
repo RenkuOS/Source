@@ -36,6 +36,13 @@ static const char* const kShortUsage =
 static const char* const kLongUsage =
 	"Usage: %program% %command% <repo-URL> [<repo-URL> ...]\n"
 	"Adds one or more repositories by downloading them from the given URL(s).\n"
+	"\n"
+	"Options:\n"
+	"  -u, --user\n"
+	"    Add the repositories for the current user only.\n"
+	"  -y, --yes\n"
+	"    Non-interactive mode. Overwrite an existing repository configuration\n"
+	"    of the same name without asking.\n"
 	"\n";
 
 
@@ -47,16 +54,18 @@ int
 AddRepoCommand::Execute(int argc, const char* const* argv)
 {
 	bool asUserRepository = false;
+	bool interactive = true;
 
 	while (true) {
 		static struct option sLongOptions[] = {
 			{ "help", no_argument, 0, 'h' },
 			{ "user", no_argument, 0, 'u' },
+			{ "yes", no_argument, 0, 'y' },
 			{ 0, 0, 0, 0 }
 		};
 
 		opterr = 0; // don't print errors
-		int c = getopt_long(argc, (char**)argv, "hu", sLongOptions, NULL);
+		int c = getopt_long(argc, (char**)argv, "huy", sLongOptions, NULL);
 		if (c == -1)
 			break;
 
@@ -67,6 +76,10 @@ AddRepoCommand::Execute(int argc, const char* const* argv)
 
 			case 'u':
 				asUserRepository = true;
+				break;
+
+			case 'y':
+				interactive = false;
 				break;
 
 			default:
@@ -82,7 +95,7 @@ AddRepoCommand::Execute(int argc, const char* const* argv)
 	const char* const* repoURLs = argv + optind;
 	int urlCount = argc - optind;
 
-	DecisionProvider decisionProvider;
+	DecisionProvider decisionProvider(interactive);
 	JobStateListener listener;
 	BContext context(decisionProvider, listener);
 
