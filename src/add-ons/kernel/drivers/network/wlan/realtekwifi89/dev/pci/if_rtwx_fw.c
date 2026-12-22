@@ -626,7 +626,7 @@ rtwx_fw_recognize_elements(struct rtwx_softc* sc, const uint8_t* data,
 		const uint8_t* header = data + offset;
 		uint32_t id = rtwx_le32(header);
 		uint32_t length = rtwx_le32(header + 4);
-		if (offset + length >= size) {
+		if (offset + RTW89_FW_ELEMENT_HDR_SIZE + length > size) {
 			RTWX_LOG("fw: element size exceeds the file");
 			break;
 		}
