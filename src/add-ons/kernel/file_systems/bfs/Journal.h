@@ -35,7 +35,7 @@ public:
 			size_t			CurrentTransactionSize() const;
 			bool			CurrentTransactionTooLarge() const;
 
-			status_t		FlushLog(bool* _written = NULL);
+			status_t		FlushLog(bool* _flushed = NULL);
 			status_t		FlushLogAndBlocks();
 			status_t		FlushLogAndLockJournal();
 
@@ -65,11 +65,13 @@ private:
 
 			status_t		_FlushLog(bool canWait, bool flushBlocks,
 								bool alreadyLocked = false,
-								bool* _written = NULL);
+								bool* _flushed = NULL);
 			uint32			_TransactionSize() const;
 			void			_WrapLogPositions();
 			void			_FlushAndPromoteRetired();
-			status_t		_WriteTransactionToLog();
+			void			_RetireWrittenEntries();
+			void			_KeepAppliedFrees();
+			status_t		_WriteTransactionToLog(bool* _flushed = NULL);
 			status_t		_CheckRunArray(const run_array* array);
 			status_t		_ReplayRunArray(int32* start);
 			status_t		_TransactionDone(bool success);
@@ -97,6 +99,9 @@ private:
 			int32			fPendingFreesAtStart;
 				// pending block allocator frees when the current
 				// (sub-)transaction started; an abort discards the rest
+			int32			fPendingFreesAtBatchStart;
+				// ... and when the transaction that is not in the log yet
+				// started, for an abort of all of it
 
 			uint32			fNextSequence;
 				// sequence number of the next log entry
@@ -105,6 +110,11 @@ private:
 				// that may not have reached the disk yet
 			int32			fRetiredBelow;
 				// ... and this, after a drive cache flush (atomic)
+			mutex			fRetireLock;
+				// serializes _RetireWrittenEntries()
+			int32			fRetireRequested;
+			int32			fFlushRequested;
+				// work for the log flusher thread (atomic)
 
 			thread_id		fLogFlusher;
 			sem_id			fLogFlusherSem;

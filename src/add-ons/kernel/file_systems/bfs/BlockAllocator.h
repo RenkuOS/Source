@@ -58,7 +58,7 @@ public:
 
 			status_t		ApplyPendingFrees(Transaction& transaction,
 								bool forLog = false);
-			void			KeepAppliedFrees();
+			int32			KeepAppliedFrees();
 			int32			CountPendingFrees() const
 								{ return fNumPendingFrees; }
 			bool			HasUnappliedFrees() const
