@@ -36,9 +36,9 @@ extern "C" {
 
 
 #define write32(address, data) \
-	(*((volatile uint32*)(address)) = (data))
+	(*reinterpret_cast<volatile uint32*>(address) = (data))
 #define read32(address) \
-	(*((volatile uint32*)(address)))
+	(*reinterpret_cast<volatile uint32*>(address))
 
 
 
@@ -60,6 +60,7 @@ enum pch_version {
 	PCH_EMAG,
 	PCH_HASWELL,
 	PCH_ATOM,
+	PCH_BRASWELL,
 	PCH_SKYLAKE,
 	PCH_APL,
 	PCH_CANNONLAKE,
@@ -71,13 +72,27 @@ enum pch_version {
 struct pch_i2c_crs {
 	uint16	i2c_addr;
 	uint32	irq;
-    uint8	irq_triggering;
+	uint8	irq_triggering;
 	uint8	irq_polarity;
 	uint8	irq_shareable;
-	uint8	bus_speed;
+	uint32	bus_speed;
 
 	uint32	addr_bas;
 	uint32	addr_len;
+
+	// ACPICA uses the same fields for IRQ and ExtendedIRQ, but their
+	// interrupt numbers have different widths. An empty descriptor
+	// supplies no line and must not overwrite a previously valid IRQ.
+	template<typename Interrupt>
+	void SetInterrupt(const Interrupt& descriptor)
+	{
+		if (descriptor.InterruptCount == 0)
+			return;
+		irq = descriptor.Interrupts[0];
+		irq_triggering = descriptor.Triggering;
+		irq_polarity = descriptor.Polarity;
+		irq_shareable = descriptor.Shareable;
+	}
 };
 
 
@@ -117,7 +132,10 @@ typedef struct {
 	uint32 masterConfig;
 
 	// transfer
+	// The caller owns busy through cleanup. The IRQ only reports completion.
+	spinlock irq_lock;
 	int32	busy;
+	int32	stopped;
 	ConditionVariable wait_read, wait_write, wait_busy;
 	i2c_op	op;
 	void*	buffer;

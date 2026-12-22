@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2026 Haiku Terra Touchpad Port contributors
  * Copyright 2020, Jérôme Duval, jerome.duval@gmail.com.
  * Distributed under the terms of the MIT License.
  */
@@ -19,7 +20,7 @@ extern "C" {
 }
 
 
-struct {
+static const struct {
 	const char* name;
 	pch_version version;
 } pch_acpi_devices [] = {
@@ -36,6 +37,7 @@ struct {
 	{"80860AAC", PCH_ATOM},
 	{"80865AAC", PCH_ATOM},
 	{"80860F41", PCH_ATOM},
+	{"808622C1", PCH_BRASWELL},	// Braswell, including the Terra touchpad bus
 	{"808662C1", PCH_ATOM},
 	{"AMD0010", PCH_ATOM},
 	{"AMDI0010", PCH_ATOM},
@@ -43,6 +45,29 @@ struct {
 	{"APMC0D0F", PCH_EMAG},
 	{NULL, PCH_NONE}
 };
+
+// Probe and initialization must select the same controller variant.
+static pch_version
+pch_i2c_acpi_version(const char* name)
+{
+	if (name != NULL) {
+		for (size_t i = 0; pch_acpi_devices[i].name != NULL; i++) {
+			if (strcmp(name, pch_acpi_devices[i].name) == 0)
+				return pch_acpi_devices[i].version;
+		}
+	}
+	return PCH_NONE;
+}
+
+
+// The semaphore at P-Unit register 0x07 belongs to Bay Trail. Do not
+// access it on Braswell or Cherry Trail, even if the I2C registers match.
+static bool
+pch_i2c_semaphore_supported(pch_version version, bool shared)
+{
+	return !shared || version != PCH_BRASWELL;
+}
+
 
 struct pch_i2c_region_context {
 	// Must be the first member: ACPICA passes the handler context to the
@@ -231,15 +256,9 @@ pch_i2c_scan_parse_callback(ACPI_RESOURCE *res, void *context)
 	struct pch_i2c_crs* crs = (struct pch_i2c_crs*)context;
 
 	if (res->Type == ACPI_RESOURCE_TYPE_IRQ) {
-		crs->irq = res->Data.Irq.Interrupts[0];
-		crs->irq_triggering = res->Data.Irq.Triggering;
-		crs->irq_polarity = res->Data.Irq.Polarity;
-		crs->irq_shareable = res->Data.Irq.Shareable;
+		crs->SetInterrupt(res->Data.Irq);
 	} else if (res->Type == ACPI_RESOURCE_TYPE_EXTENDED_IRQ) {
-		crs->irq = res->Data.ExtendedIrq.Interrupts[0];
-		crs->irq_triggering = res->Data.ExtendedIrq.Triggering;
-		crs->irq_polarity = res->Data.ExtendedIrq.Polarity;
-		crs->irq_shareable = res->Data.ExtendedIrq.Shareable;
+		crs->SetInterrupt(res->Data.ExtendedIrq);
 	} else if (res->Type == ACPI_RESOURCE_TYPE_FIXED_MEMORY32) {
 		crs->addr_bas = res->Data.FixedMemory32.Address;
 		crs->addr_len = res->Data.FixedMemory32.AddressLength;
@@ -303,29 +322,51 @@ init_device(device_node* node, void** device_cookie)
 	if (bus == NULL)
 		return B_NO_MEMORY;
 
-	acpi_device_module_info* acpi;
-	acpi_device device;
+	acpi_device_module_info* acpi = NULL;
+	acpi_device device = NULL;
+	bool hasSemaphore = false;
 	{
 		device_node* acpiParent = gDeviceManager->get_parent_node(node);
-		gDeviceManager->get_driver(acpiParent, (driver_module_info**)&acpi,
-			(void**)&device);
-
-		const char* name;
-		if (gDeviceManager->get_attr_string(acpiParent, ACPI_DEVICE_HID_ITEM, &name, false)
-			== B_OK) {
-
-			size_t device = 0;
-
-			while (pch_acpi_devices[device].name) {
-				if (strcmp(name, pch_acpi_devices[device].name) == 0) {
-					bus->info.version = pch_acpi_devices[device].version;
-					break;
-				}
-				device++;
-			}
+		if (acpiParent == NULL) {
+			free(bus);
+			return B_ENTRY_NOT_FOUND;
+		}
+		driver_module_info* driver;
+		void* cookie;
+		status = gDeviceManager->get_driver(acpiParent, &driver, &cookie);
+		if (status != B_OK || driver == NULL || cookie == NULL) {
+			gDeviceManager->put_node(acpiParent);
+			free(bus);
+			return status != B_OK ? status : B_BAD_DATA;
 		}
 
+		acpi = reinterpret_cast<acpi_device_module_info*>(driver);
+		device = static_cast<acpi_device>(cookie);
+
+		const char* name;
+		status = gDeviceManager->get_attr_string(acpiParent,
+			ACPI_DEVICE_HID_ITEM, &name, false);
+		if (status == B_OK)
+			bus->info.version = pch_i2c_acpi_version(name);
+		if (status == B_OK && bus->info.version == PCH_BRASWELL) {
+			// evaluate_method() returns B_ERROR for both a missing method
+			// and an error executing it. Check for the method first.
+			const char* path;
+			status = gDeviceManager->get_attr_string(acpiParent,
+				ACPI_DEVICE_PATH_ITEM, &path, false);
+			acpi_handle controller;
+			if (status == B_OK)
+				status = gACPI->get_handle(NULL, path, &controller);
+			if (status == B_OK) {
+				acpi_handle handle;
+				hasSemaphore = gACPI->get_handle(controller, "_SEM", &handle) == B_OK;
+			}
+		}
 		gDeviceManager->put_node(acpiParent);
+		if (status != B_OK || bus->info.version == PCH_NONE) {
+			free(bus);
+			return status != B_OK ? status : B_DEVICE_NOT_FOUND;
+		}
 	}
 
 	if (!pch_i2c_acpi_is_enabled(acpi, device)) {
@@ -344,6 +385,8 @@ init_device(device_node* node, void** device_cookie)
 
 	// Attach devices for I2C resources
 	struct pch_i2c_crs crs = {};
+	crs.irq = UINT32_MAX;
+		// IRQ zero is valid. Require an explicit interrupt resource.
 	status = acpi->walk_resources(device, (ACPI_STRING)"_CRS",
 		pch_i2c_scan_parse_callback, &crs);
 	if (status != B_OK) {
@@ -351,7 +394,7 @@ init_device(device_node* node, void** device_cookie)
 		free(bus);
 		return status;
 	}
-	if (crs.addr_bas == 0 || crs.addr_len == 0) {
+	if (crs.addr_bas == 0 || crs.addr_len == 0 || crs.irq == UINT32_MAX) {
 		TRACE("skipping non configured I2C devices\n");
 		free(bus);
 		return B_BAD_VALUE;
@@ -364,9 +407,20 @@ init_device(device_node* node, void** device_cookie)
 		acpi_data buffer;
 		buffer.pointer = &object;
 		buffer.length = sizeof(object);
-		if (acpi->evaluate_method(device, "_SEM", NULL, &buffer) == B_OK
-			&& object.object_type == ACPI_TYPE_INTEGER
-			&& object.integer.integer == 1) {
+		bool valid = acpi->evaluate_method(device, "_SEM", NULL, &buffer) == B_OK
+			&& object.object_type == ACPI_TYPE_INTEGER;
+		bool shared = valid && object.integer.integer != 0;
+		if ((hasSemaphore && !valid)
+			|| !pch_i2c_semaphore_supported(bus->info.version, shared)) {
+			ERROR("unsupported 808622C1 _SEM at %#" B_PRIx32 "\n", crs.addr_bas);
+			free(bus);
+			return B_NOT_SUPPORTED;
+		}
+		if (bus->info.version == PCH_BRASWELL) {
+			dprintf("pch_i2c: 808622C1 at %#" B_PRIx32 ": %s\n", crs.addr_bas,
+				valid ? "_SEM returned zero" : "no _SEM");
+		}
+		if (valid && object.integer.integer == 1) {
 			dprintf("pch_i2c: bus at %#" B_PRIx32 " is shared with the "
 				"P-Unit (PMIC bus), using its semaphore\n", crs.addr_bas);
 			bus->info.punit_semaphore = true;
@@ -434,17 +488,11 @@ supports_device(device_node* parent)
 		return 0.0;
 	}
 
-	size_t device = 0;
+	if (pch_i2c_acpi_version(name) == PCH_NONE)
+		return 0.0f;
 
-	while (pch_acpi_devices[device].name) {
-		if (strcmp(name, pch_acpi_devices[device].name) == 0) {
-			TRACE("PCH I2C device found! name %s\n", name);
-			return 0.6f;
-		}
-		device++;
-	}
-
-	return 0.0f;
+	TRACE("PCH I2C device found! name %s\n", name);
+	return 0.6f;
 }
 
 
