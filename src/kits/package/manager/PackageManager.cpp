@@ -1168,6 +1168,13 @@ BPackageManager::_PreparePackageChanges(
 		RemoteRepository* remoteRepository
 			= dynamic_cast<RemoteRepository*>(package->Repository());
 		if (remoteRepository != NULL) {
+			// nothing would check the download
+			if (package->Info().Checksum().IsEmpty()) {
+				DIE(B_BAD_DATA, "Repository %s lists no checksum for package "
+					"%s", remoteRepository->Name().String(),
+					package->Info().Name().String());
+			}
+
 			bool reusingDownload = false;
 
 			// Check for matching files in already existing transaction
