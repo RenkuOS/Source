@@ -438,11 +438,22 @@ keyboard_close(void *_cookie)
 
 	TRACE("ps2: keyboard_close enter\n");
 
-	if (atomic_add(&sKeyboardOpenCount, -1) == 1) {
+	MutexLocker locker(sInitializeLock);
+	bool lastReader;
+	{
+		// Drain IRQ and timer handlers before freeing their packet buffer.
+		// The initialize lock also prevents an open from replacing the buffer
+		// while the last close releases it. Allocation stays outside the
+		// receive spinlock.
+		InterruptsSpinLocker receiveLocker(gPS2Lock);
+		lastReader = atomic_add(&sKeyboardOpenCount, -1) == 1;
+		if (lastReader)
+			atomic_and(&ps2_device[PS2_DEVICE_KEYB].flags, ~PS2_FLAG_ENABLED);
+	}
+
+	if (lastReader) {
 		delete_packet_buffer(sKeyBuffer);
 		delete_sem(sKeyboardSem);
-
-		atomic_and(&ps2_device[PS2_DEVICE_KEYB].flags, ~PS2_FLAG_ENABLED);
 
 		sKeyboardIds[0] = sKeyboardIds[1] = 0;
 	}

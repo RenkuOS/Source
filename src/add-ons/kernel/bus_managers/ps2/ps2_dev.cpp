@@ -300,6 +300,9 @@ ps2_dev_handle_int(ps2_dev* dev)
 			if (data == PS2_REPLY_ACK) {
 				atomic_or(&dev->flags, PS2_FLAG_ACK);
 			} else if (data == PS2_REPLY_RESEND || data == PS2_REPLY_ERROR) {
+				// No reply follows a negative acknowledgement. Dispatch any
+				// subsequent input even before the waiting thread runs.
+				atomic_and(&dev->flags, ~PS2_FLAG_CMD);
 				atomic_or(&dev->flags, PS2_FLAG_NACK);
 			} else if ((flags & PS2_FLAG_GETID)
 				&& (data == 0 || data == 3 || data == 4)) {
@@ -406,116 +409,142 @@ status_t
 standard_command_timeout(ps2_dev* dev, uint8 cmd, const uint8* out,
 	int out_count, uint8* in, int in_count, bigtime_t timeout)
 {
+	if (dev == NULL || out_count < 0 || in_count < 0
+		|| (out_count > 0 && out == NULL) || (in_count > 0 && in == NULL))
+		return B_BAD_VALUE;
+	if (timeout <= 0)
+		return B_TIMED_OUT;
+
 	TRACE("ps2: ps2_dev_command cmd 0x%02x, out-count %d, in-count %d, "
 		"dev %s\n", cmd, out_count, in_count, dev->name);
-	for (int i = 0; i < out_count; i++)
-		TRACE("ps2: ps2_dev_command tx: 0x%02x\n", out[i]);
 
 	MutexLocker controllerLocker(gControllerLock);
 
 	int32 sem_count;
 	status_t res = get_sem_count(dev->result_sem, &sem_count);
-	if (res == B_OK && sem_count != 0) {
-		TRACE("ps2: ps2_dev_command: sem_count %" B_PRId32 ", fixing!\n",
-			sem_count);
-		if (sem_count > 0)
-			acquire_sem_etc(dev->result_sem, sem_count, 0, 0);
-		else
-			release_sem_etc(dev->result_sem, -sem_count, 0);
+	if (res != B_OK)
+		return res;
+	if (sem_count < 0)
+		return B_BUSY;
+	if (sem_count > 0) {
+		res = acquire_sem_etc(dev->result_sem, sem_count,
+			B_RELATIVE_TIMEOUT, 0);
+		if (res != B_OK)
+			return res;
 	}
 
-	dev->result_buf_cnt = in_count;
-	dev->result_buf_idx = 0;
-	dev->result_buf = in;
-
-	res = B_OK;
-	for (int i = -1; res == B_OK && i < out_count; i++) {
-		atomic_and(&dev->flags,
-			~(PS2_FLAG_ACK | PS2_FLAG_NACK | PS2_FLAG_GETID | PS2_FLAG_RESEND));
-
-		if (!(atomic_get(&dev->flags) & PS2_FLAG_KEYB)) {
-			uint8 prefix_cmd;
-			if (gActiveMultiplexingEnabled)
-				prefix_cmd = 0x90 + dev->idx;
-			else
-				prefix_cmd = 0xd4;
-			res = ps2_wait_write();
-			if (res == B_OK)
-				ps2_write_ctrl(prefix_cmd);
-		}
-
-		res = ps2_wait_write();
-		if (res == B_OK) {
-			if (i == -1) {
-				if (cmd == PS2_CMD_GET_DEVICE_ID)
-					atomic_or(&dev->flags, PS2_FLAG_CMD | PS2_FLAG_GETID);
-				else if (cmd == PS2_CMD_RESEND)
-					atomic_or(&dev->flags, PS2_FLAG_CMD | PS2_FLAG_RESEND);
-				else
-					atomic_or(&dev->flags, PS2_FLAG_CMD);
-				ps2_write_data(cmd);
-			} else {
-				ps2_write_data(out[i]);
-			}
-		}
-
-#ifdef TRACE_PS2_DEV
-		bigtime_t start = system_time();
-#endif
-		res = acquire_sem_etc(dev->result_sem, 1, B_RELATIVE_TIMEOUT, timeout);
-
-		if (res != B_OK)
-			atomic_and(&dev->flags, ~PS2_FLAG_CMD);
-
-#ifdef TRACE_PS2_DEV
-		TRACE("ps2: ps2_dev_command wait for ack res 0x%08" B_PRIx32 ", "
-			"wait-time %" B_PRId64 "\n", res, system_time() - start);
-#endif
-		if (atomic_get(&dev->flags) & PS2_FLAG_ACK) {
-			TRACE("ps2: ps2_dev_command got ACK\n");
-		}
-
-		if (atomic_get(&dev->flags) & PS2_FLAG_NACK) {
-			atomic_and(&dev->flags, ~PS2_FLAG_CMD);
-			res = B_IO_ERROR;
-			TRACE("ps2: ps2_dev_command got NACK\n");
-		}
-
-		if (res != B_OK)
-			break;
+	{
+		InterruptsSpinLocker locker(gPS2Lock);
+		atomic_and(&dev->flags, ~(PS2_FLAG_CMD | PS2_FLAG_ACK | PS2_FLAG_NACK
+			| PS2_FLAG_GETID | PS2_FLAG_RESEND));
+		dev->result_buf_cnt = 0;
+		dev->result_buf_idx = 0;
+		dev->result_buf = in;
 	}
 
+	// Only the IRQ and timer paths receive bytes. A thread-level poll cannot
+	// safely call input handlers, and dropping unrelated bytes loses key-ups.
+	// The stack timer must be cancelled outside gPS2Lock before returning.
+	timer commandTimer = {};
+	if (gPS2Polling) {
+		res = add_timer(&commandTimer, ps2_command_timer, 1000,
+			B_PERIODIC_TIMER);
+	}
 	if (res == B_OK) {
-		if (in_count == 0) {
-			atomic_and(&dev->flags, ~PS2_FLAG_CMD);
-		} else {
+		// Slow pass-through devices can need the full timeout for each
+		// ACK. Keep the reply wait separate from the outgoing bytes.
+		for (int i = -1; res == B_OK && i < out_count; i++) {
+			if (!(atomic_get(&dev->flags) & PS2_FLAG_KEYB)) {
+				uint8 prefix_cmd = gActiveMultiplexingEnabled
+					? 0x90 + dev->idx : PS2_CTRL_WRITE_AUX;
+				res = ps2_wait_write();
+				if (res != B_OK)
+					break;
+				ps2_write_ctrl(prefix_cmd);
+			}
+
+			res = ps2_wait_write();
+			if (res != B_OK)
+				break;
+
+			const uint8 byte = i == -1 ? cmd : out[i];
+			{
+				// Publish the receive state and send the byte together, so
+				// an IRQ cannot see a partly initialized command or buffer.
+				InterruptsSpinLocker locker(gPS2Lock);
+				atomic_and(&dev->flags, ~(PS2_FLAG_ACK | PS2_FLAG_NACK
+					| PS2_FLAG_GETID | PS2_FLAG_RESEND));
+				int32 flags = PS2_FLAG_CMD;
+				if (i == -1 && cmd == PS2_CMD_GET_DEVICE_ID)
+					flags |= PS2_FLAG_GETID;
+				else if (i == -1 && cmd == PS2_CMD_RESEND)
+					flags |= PS2_FLAG_RESEND;
+				// Reply data follows the last outgoing byte's ACK.
+				if (i == out_count - 1)
+					dev->result_buf_cnt = in_count;
+				atomic_or(&dev->flags, flags);
+				ps2_write_data(byte);
+			}
+
 #ifdef TRACE_PS2_DEV
-			bigtime_t start = system_time();
+			const bigtime_t sent = system_time();
 #endif
 			res = acquire_sem_etc(dev->result_sem, 1, B_RELATIVE_TIMEOUT,
 				timeout);
-
-			atomic_and(&dev->flags, ~PS2_FLAG_CMD);
-
-			if (dev->result_buf_cnt != 0) {
-				TRACE("ps2: ps2_dev_command error: %d rx bytes not received\n",
-					dev->result_buf_cnt);
-				in_count -= dev->result_buf_cnt;
-				dev->result_buf_cnt = 0;
+			if (res == B_OK && (atomic_get(&dev->flags) & PS2_FLAG_NACK)) {
+				TRACE("ps2: tx 0x%02x NACK after %" B_PRId64 " us\n",
+					byte, system_time() - sent);
 				res = B_IO_ERROR;
+			} else {
+				TRACE("ps2: tx 0x%02x %s after %" B_PRId64 " us\n", byte,
+					res == B_OK ? "ACK" : strerror(res), system_time() - sent);
 			}
-
-#ifdef TRACE_PS2_DEV
-			TRACE("ps2: ps2_dev_command wait for input res 0x%08" B_PRIx32 ", "
-				"wait-time %" B_PRId64 "\n", res, system_time() - start);
-			for (i = 0; i < in_count; i++)
-				TRACE("ps2: ps2_dev_command rx: 0x%02x\n", in[i]);
-#endif
 		}
+
+		if (res == B_OK && in_count > 0) {
+#ifdef TRACE_PS2_DEV
+			const bigtime_t waiting = system_time();
+#endif
+			res = acquire_sem_etc(dev->result_sem, 1, B_RELATIVE_TIMEOUT,
+				timeout);
+			TRACE("ps2: reply %s after %" B_PRId64 " us\n", strerror(res),
+				system_time() - waiting);
+		}
+
+		// Haiku waits for a timer callback on another CPU to finish. Holding
+		// gPS2Lock here would deadlock that callback.
+		if (gPS2Polling)
+			cancel_timer(&commandTimer);
 	}
 
-	TRACE("ps2: ps2_dev_command result: %s\n", strerror(res));
+#ifdef TRACE_PS2_DEV
+	int received;
+#endif
+	{
+		// An IRQ can still run after timer cancellation. Clear the command
+		// and its buffer under the receive lock before the caller can reuse
+		// its memory, even when a write failed or the wait timed out.
+		InterruptsSpinLocker locker(gPS2Lock);
+		atomic_and(&dev->flags, ~(PS2_FLAG_CMD | PS2_FLAG_ACK | PS2_FLAG_NACK
+			| PS2_FLAG_GETID | PS2_FLAG_RESEND));
+		if (res == B_OK && dev->result_buf_cnt != 0)
+			res = B_IO_ERROR;
+#ifdef TRACE_PS2_DEV
+		received = dev->result_buf_idx;
+#endif
+		dev->result_buf = NULL;
+		dev->result_buf_cnt = 0;
+		dev->result_buf_idx = 0;
+	}
 
+#ifdef TRACE_PS2_DEV
+	// No interrupt can append to the caller's buffer after detachment.
+	for (int i = 0; i < received; i++)
+		TRACE("ps2: rx 0x%02x\n", in[i]);
+	if (received < in_count)
+		TRACE("ps2: missing %d reply bytes\n", in_count - received);
+#endif
+	TRACE("ps2: ps2_dev_command result: %s\n", strerror(res));
 	return res;
 }
 
