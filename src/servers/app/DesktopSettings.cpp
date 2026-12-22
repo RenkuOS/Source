@@ -687,6 +687,23 @@ DesktopSettingsPrivate::SetUIScale(float scale, bool save)
 }
 
 
+/*!	Sets the scale Desktop::Init() picks for the screen when there are no
+	font settings, without saving it.
+
+	Before the scale existed, Desktop::Init() enlarged the fonts there instead,
+	and set the menu font to the enlarged plain size on every boot. A menu size
+	saved in that time is the enlarged size, not a 100% one, so the menu starts
+	from the 100% plain size, as it did then. Otherwise 18 pt saved at 150%
+	would become 27 pt.
+*/
+void
+DesktopSettingsPrivate::SetAutoUIScale(float scale)
+{
+	fMenuFontSize = fPlainSize;
+	SetUIScale(scale, false);
+}
+
+
 void
 DesktopSettingsPrivate::SetScrollBarInfo(const scroll_bar_info& info)
 {

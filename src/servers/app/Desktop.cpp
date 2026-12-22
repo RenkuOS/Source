@@ -611,7 +611,7 @@ Desktop::Init()
 		}
 		gScreenManager->Unlock();
 
-		fSettings->SetUIScale(scale, false);
+		fSettings->SetAutoUIScale(scale);
 	}
 
 #if 1

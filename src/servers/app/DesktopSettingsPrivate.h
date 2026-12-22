@@ -41,6 +41,7 @@ public:
 			const ServerFont&	DefaultFixedFont() const;
 
 			void				SetUIScale(float scale, bool save);
+			void				SetAutoUIScale(float scale);
 
 			void				SetScrollBarInfo(const scroll_bar_info &info);
 			const scroll_bar_info& ScrollBarInfo() const;
