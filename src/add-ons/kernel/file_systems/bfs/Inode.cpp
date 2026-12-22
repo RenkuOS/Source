@@ -354,6 +354,17 @@ bfs_inode::InitCheck(Volume* volume) const
 	if (Flags() & INODE_DELETED)
 		return B_NOT_ALLOWED;
 
+	// The small_data items must lie within the inode, and their names must
+	// be terminated: their sizes come from the disk, and the code that
+	// walks, compares and removes them trusts them.
+	const small_data* item = const_cast<bfs_inode*>(this)->SmallDataStart();
+	while (!item->IsLast(this)) {
+		if ((addr_t)item + item->Size() > (addr_t)this + InodeSize()
+			|| item->Name()[item->NameSize()] != '\0')
+			RETURN_ERROR(B_BAD_DATA);
+		item = item->Next();
+	}
+
 	// TODO: Add some tests to check the integrity of the other stuff here,
 	// especially for the data_stream!
 
