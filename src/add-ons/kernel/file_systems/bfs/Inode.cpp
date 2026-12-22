@@ -2987,8 +2987,11 @@ Inode::Create(Transaction& transaction, Inode* parent, const char* name,
 	}
 
 	// Everything worked well until this point, we have a fully
-	// initialized inode, and we want to keep it
-	allocator.Keep(vnodeOps, publishFlags);
+	// initialized inode, and we want to keep it. If it cannot be written,
+	// the allocator still owns it, and frees it with the transaction.
+	status = allocator.Keep(vnodeOps, publishFlags);
+	if (status != B_OK)
+		RETURN_ERROR(status);
 
 	if (_created)
 		*_created = true;
