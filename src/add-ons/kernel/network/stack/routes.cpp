@@ -166,11 +166,12 @@ find_route(net_domain* _domain, const sockaddr* address)
 		net_route_private* route = iterator.Next();
 
 		if (route->mask) {
-			sockaddr maskedAddress;
+			// Large enough for any family: IPv6 writes a sockaddr_in6.
+			sockaddr_storage maskedAddress;
 			domain->address_module->mask_address(address, route->mask,
-				&maskedAddress);
-			if (!domain->address_module->equal_addresses(&maskedAddress,
-					route->destination))
+				(sockaddr*)&maskedAddress);
+			if (!domain->address_module->equal_addresses(
+					(sockaddr*)&maskedAddress, route->destination))
 				continue;
 		} else if (!domain->address_module->equal_addresses(address,
 				route->destination))
