@@ -228,6 +228,10 @@ When working on RenkuOS:
 
 For ambiguous policy questions, consult `PlanAndGovernance/DECISIONS.md` first.
 
+## Agent Skills
+
+Optional review skills and rules for coding agents live in `Agents/`. See `Agents/README.md` for what is there and how to install them into your tool. They are aids for the contributor, not policy: where a skill and this file or the governance documents disagree, the documents win.
+
 ## Current Project State
 
 Some governance documents describe the intended future state rather than mechanisms currently enforced by GitHub.
