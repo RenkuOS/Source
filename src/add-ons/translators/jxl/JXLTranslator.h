@@ -19,7 +19,7 @@
 
 
 #define JXL_TRANSLATOR_VERSION B_TRANSLATION_MAKE_VERSION(0, 1, 0)
-#define JXL_IMAGE_FORMAT 'jxl '
+#define JXL_IMAGE_FORMAT 'JXL '
 
 
 class JXLTranslator : public BaseTranslator {
