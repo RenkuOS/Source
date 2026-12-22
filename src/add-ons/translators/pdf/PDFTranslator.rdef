@@ -1,0 +1,19 @@
+/*
+ * Copyright 2026 Akakor. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
+ */
+
+resource app_signature "application/x-vnd.Haiku-PDFTranslator";
+
+resource app_version {
+	major  = 1,
+	middle = 0,
+	minor  = 0,
+
+	variety = B_APPV_FINAL,
+	internal = 0,
+
+	short_info = "1.0.0",
+	long_info  = "Haiku PDFTranslator Add-On"
+};

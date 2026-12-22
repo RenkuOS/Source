@@ -76,6 +76,7 @@ SYSTEM_ADD_ONS_TRANSLATORS += [ FFilterByBuildFeatures
 	JPEGTranslator@jpeg	JPEG2000Translator@jasper
 	JXLTranslator@libjxl
 	PCXTranslator
+	PDFTranslator@pdfium
 	PNGTranslator@libpng
 	PPMTranslator
 	PSDTranslator
