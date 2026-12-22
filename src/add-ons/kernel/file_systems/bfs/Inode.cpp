@@ -394,7 +394,8 @@ Inode::Inode(Volume* volume, ino_t id)
 	fMap(NULL),
 	fCreatedInTransaction(false),
 	fOpenCount(0),
-	fDataWritten(0)
+	fDataWritten(0),
+	fDataSynced(0)
 {
 	PRINT(("Inode::Inode(volume = %p, id = %" B_PRIdINO ") @ %p\n",
 		volume, id, this));
@@ -432,7 +433,8 @@ Inode::Inode(Volume* volume, Transaction& transaction, ino_t id, mode_t mode,
 	fMap(NULL),
 	fCreatedInTransaction(false),
 	fOpenCount(0),
-	fDataWritten(0)
+	fDataWritten(0),
+	fDataSynced(0)
 {
 	PRINT(("Inode::Inode(volume = %p, transaction = %p, id = %" B_PRIdINO
 		") @ %p\n", volume, &transaction, id, this));
@@ -2635,6 +2637,22 @@ sync_block_run(Volume* volume, block_run run)
 		RETURN_ERROR(B_BAD_DATA);
 
 	return block_cache_sync_etc(volume->BlockCache(), block, run.Length());
+}
+
+
+/*!	Marks the data written up to generation \a written (see DataWritten()) as
+	being on disk. Never goes back, if a later fsync() was faster.
+*/
+void
+Inode::SetDataSynced(int32 written)
+{
+	while (true) {
+		int32 synced = atomic_get(&fDataSynced);
+		if ((int32)((uint32)written - (uint32)synced) <= 0)
+			return;
+		if (atomic_test_and_set(&fDataSynced, written, synced) == synced)
+			return;
+	}
 }
 
 

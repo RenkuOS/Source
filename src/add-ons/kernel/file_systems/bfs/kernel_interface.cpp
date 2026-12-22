@@ -113,6 +113,12 @@ iterative_io_finished_hook(void* cookie, io_request* request, status_t status,
 	bool partialTransfer, size_t bytesTransferred)
 {
 	Inode* inode = (Inode*)cookie;
+#ifndef FS_SHELL
+	if (io_request_is_write(request))
+		inode->SetDataWritten();
+		// again now that the data reached the device: a fsync() that
+		// started while the request was running must flush it as well
+#endif
 	rw_lock_read_unlock(&inode->Lock());
 	// This thread reports finished I/O. Freeing a removed node could make it
 	// wait for a lock whose holder waits for that I/O.
@@ -927,11 +933,15 @@ bfs_fsync(fs_volume* _volume, fs_vnode* _node, bool dataOnly)
 	// Write it now, so that they survive a crash as well. Writing the log
 	// ends with flushing the drive's cache, which also covers the file data
 	// written by Sync() above; if there was nothing to write, flush it here.
-	bool dataWritten = inode->TestAndClearDataWritten();
-	bool logWritten;
-	status = volume->GetJournal(inode->BlockNumber())->FlushLog(&logWritten);
-	if (status == B_OK && dataWritten && !logWritten)
-		ioctl(volume->Device(), B_FLUSH_DRIVE_CACHE);
+	int32 dataWritten = inode->DataWritten();
+	bool flushed;
+	status = volume->GetJournal(inode->BlockNumber())->FlushLog(&flushed);
+	if (status == B_OK && !flushed && !inode->DataSynced(dataWritten)) {
+		if (ioctl(volume->Device(), B_FLUSH_DRIVE_CACHE) == 0)
+			flushed = true;
+	}
+	if (status == B_OK && flushed)
+		inode->SetDataSynced(dataWritten);
 
 	return status;
 }

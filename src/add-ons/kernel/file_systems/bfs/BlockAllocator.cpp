@@ -1605,14 +1605,16 @@ BlockAllocator::ApplyPendingFrees(Transaction& transaction, bool forLog)
 /*!	The runs applied so far can no longer be undone: the journal calls this
 	once the transaction is written to the log, and when it starts a new
 	(sub-)transaction (an abort then only undoes the new one).
+	Returns how many runs it took off the start of the list.
 */
-void
+int32
 BlockAllocator::KeepAppliedFrees()
 {
 	RecursiveLocker lock(fLock);
 
-	if (fNumAppliedFrees == 0)
-		return;
+	int32 kept = fNumAppliedFrees;
+	if (kept == 0)
+		return 0;
 
 	for (int32 i = 0; i < fNumAppliedFrees; i++)
 		fPendingBlocks -= fPendingFrees[i].Length();
@@ -1621,6 +1623,7 @@ BlockAllocator::KeepAppliedFrees()
 		(fNumPendingFrees - fNumAppliedFrees) * sizeof(block_run));
 	fNumPendingFrees -= fNumAppliedFrees;
 	fNumAppliedFrees = 0;
+	return kept;
 }
 
 
@@ -1699,9 +1702,9 @@ BlockAllocator::_SetUsedBlocks(off_t usedBlocks)
 }
 
 
-/*!	The journal calls this whenever it writes the log (or the transaction is
-	aborted): the blocks allocated so far are now part of the state the log
-	describes (or free again).
+/*!	The journal calls this whenever it writes the log: the blocks allocated
+	so far are now part of the state the log describes. (It is also used to
+	clear the list when the allocator goes away or the groups change.)
 */
 void
 BlockAllocator::ForgetBatchAllocations()
