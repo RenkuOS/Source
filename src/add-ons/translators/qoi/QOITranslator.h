@@ -20,7 +20,7 @@
 
 
 #define QOI_TRANSLATOR_VERSION B_TRANSLATION_MAKE_VERSION(0, 2, 0)
-#define QOI_IMAGE_FORMAT 'qoif'
+#define QOI_IMAGE_FORMAT 'QOI '
 
 
 class QOITranslator : public BaseTranslator {
