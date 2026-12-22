@@ -1614,6 +1614,12 @@ SdhciBus::DoIO(uint8_t command, IOOperation* operation, bool offsetAsSectors)
 	// We can only read complete sectors
 	ASSERT(length % kBlockSize == 0);
 
+	// The command argument is 32 bits: in bytes or in sectors, the end of
+	// the transfer must fit in it, or the address would wrap around.
+	const off_t unit = offsetAsSectors ? kBlockSize : 1;
+	if (offset < 0 || (uint64)(offset + length) / unit > ((uint64)1 << 32))
+		return B_BAD_VALUE;
+
 	_SelectTransferMode();
 
 	const generic_io_vec* vecs = operation->Vecs();

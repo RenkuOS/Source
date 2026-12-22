@@ -255,7 +255,10 @@ SDPClient::_ParseAttrLists(BMallocIO* attrListsDataIO)
 		BMessage attrListMsg;
 		while (attrListsDataIO->Position() < endPos
 			&& attrLists.ReadingStatus() == B_OK) {
+			off_t startPos = attrListsDataIO->Position();
 			uint16 attrID = attrLists.ReadNumber<uint16>();
+			if (attrLists.ReadingStatus() != B_OK)
+				break;
 
 			// attribute id's strings are formated in hex to match the bluetooth specification
 			// section 5 in assigned numbers specs:
@@ -264,6 +267,11 @@ SDPClient::_ParseAttrLists(BMallocIO* attrListsDataIO)
 			attrIdStr.SetToFormat("0x%04X", attrID);
 
 			attrLists.ParseNext(&attrListMsg, attrIdStr);
+
+			// a failed or empty parse would loop here forever
+			if (attrLists.ReadingStatus() != B_OK
+				|| attrListsDataIO->Position() <= startPos)
+				break;
 		}
 		if (attrLists.ReadingStatus() != B_OK)
 			break;

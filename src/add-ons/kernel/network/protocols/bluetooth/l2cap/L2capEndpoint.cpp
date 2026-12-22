@@ -533,10 +533,20 @@ L2capEndpoint::SendData(net_buffer* buffer)
 }
 
 
+/*!	On success the buffer belongs to the endpoint; on error, it is still the
+	caller's. With a \a connection, the data came on a channel: it is accepted
+	only on an open channel, and from the link the channel was opened on.
+*/
 status_t
-L2capEndpoint::ReceiveData(net_buffer* buffer)
+L2capEndpoint::ReceiveData(net_buffer* buffer, HciConnection* connection)
 {
 	CALLED();
+	if (connection != NULL) {
+		MutexLocker locker(fLock);
+		if (fState != OPEN || fConnection != connection)
+			return ENOTCONN;
+	}
+
 	// FIXME: Check address specified in net_buffer!
 	status_t status = gStackModule->fifo_enqueue_buffer(&fReceiveQueue, buffer);
 
@@ -700,7 +710,10 @@ L2capEndpoint::_SendQueued()
 		header->dcid = B_HOST_TO_LENDIAN_INT16(fDestinationChannelID);
 
 		buffer->type = fConnection->handle;
-		btDevices->PostACL(fConnection->ndevice->index, buffer);
+		// Hid is the device index, and is set even before the connection
+		// complete event gives the connection its ndevice
+		// PostACL() frees the buffer if it fails
+		btDevices->PostACL(fConnection->Hid, buffer);
 	}
 
 	if (noRoom)
@@ -730,6 +743,17 @@ L2capEndpoint::_DeviceHasRoom(size_t size)
 	// the HCI layer cuts it in packets of the device's size
 	int32 packets = (size + device->mtu - 1) / device->mtu;
 	return packets <= room;
+}
+
+
+/*!	Whether the channel was opened on \a connection: channel IDs are not per
+	link here, so a command from another link must not reach it.
+*/
+bool
+L2capEndpoint::IsOnConnection(HciConnection* connection)
+{
+	MutexLocker locker(fLock);
+	return fConnection != NULL && fConnection == connection;
 }
 
 

@@ -97,10 +97,16 @@ parse_configuration_options(net_buffer* buffer, size_t offset, uint16 length,
 {
 	while (offset < length) {
 		l2cap_configuration_option option;
-		if (gBufferModule->read(buffer, offset, &option, sizeof(option)) != B_OK)
+		if (offset + sizeof(option) > length
+			|| gBufferModule->read(buffer, offset, &option, sizeof(option)) != B_OK)
+			break;
+
+		// the option must lie within this command
+		if (offset + sizeof(option) + option.length > length)
 			break;
 
 		l2cap_configuration_option_value value;
+		memset(&value, 0, sizeof(value));
 		if (gBufferModule->read(buffer, offset + sizeof(option), &value,
 				min_c(sizeof(value), option.length)) != B_OK) {
 			break;
@@ -111,16 +117,23 @@ parse_configuration_options(net_buffer* buffer, size_t offset, uint16 length,
 
 		switch (option.type) {
 			case l2cap_configuration_option::OPTION_MTU:
+				// a short option would leave the value partly unread
+				if (option.length < sizeof(value.mtu))
+					break;
 				options.mtu = le16toh(value.mtu);
 				options.mtu_set = true;
 				break;
 
 			case l2cap_configuration_option::OPTION_FLUSH_TIMEOUT:
+				if (option.length < sizeof(value.flush_timeout))
+					break;
 				options.flush_timeout = le16toh(value.flush_timeout);
 				options.flush_timeout_set = true;
 				break;
 
 			case l2cap_configuration_option::OPTION_QOS:
+				if (option.length < sizeof(value.qos))
+					break;
 				options.qos.flags = value.qos.flags;
 				options.qos.service_type = value.qos.service_type;
 				options.qos.token_rate = le32toh(value.qos.token_rate);
@@ -138,8 +151,10 @@ parse_configuration_options(net_buffer* buffer, size_t offset, uint16 length,
 				// Unknown option: we need to reject it.
 				if (options.rejected == NULL)
 					options.rejected = gBufferModule->create(128);
-				gBufferModule->append_cloned(options.rejected, buffer, offset,
-					sizeof(option) + option.length);
+				if (options.rejected != NULL) {
+					gBufferModule->append_cloned(options.rejected, buffer, offset,
+						sizeof(option) + option.length);
+				}
 			}
 		}
 
@@ -157,6 +172,11 @@ l2cap_handle_configuration_req(HciConnection* conn, uint8 ident, net_buffer* buf
 
 	const uint16 dcid = le16toh(command->dcid);
 	L2capEndpoint* endpoint = gL2capEndpointManager.GetForChannel(dcid);
+	if (endpoint != NULL && !endpoint->IsOnConnection(conn)) {
+		// channel IDs are global here: another link must not reach it
+		gSocketModule->release_socket(endpoint->socket);
+		endpoint = NULL;
+	}
 	if (endpoint == NULL) {
 		ERROR("l2cap: unexpected configuration req: channel does not exist (cid=%d)\n", dcid);
 		send_l2cap_command_reject(conn, ident,
@@ -174,6 +194,8 @@ l2cap_handle_configuration_req(HciConnection* conn, uint8 ident, net_buffer* buf
 		// Reject without doing anything else.
 		send_l2cap_configuration_rsp(conn, ident, endpoint->DestinationChannelID(), 0,
 			l2cap_configuration_rsp::RESULT_UNKNOWN_OPTION, options.rejected);
+		// the response got a clone of it
+		gBufferModule->free(options.rejected);
 		gSocketModule->release_socket(endpoint->socket);
 		return B_OK;
 	}
@@ -213,6 +235,7 @@ l2cap_handle_configuration_rsp(HciConnection* conn, L2capEndpoint* endpoint,
 
 	if (options.rejected != NULL) {
 		// Reject without doing anything else.
+		gBufferModule->free(options.rejected);
 		send_l2cap_command_reject(conn, ident,
 			l2cap_command_reject::REJECTED_NOT_UNDERSTOOD, 0, 0, 0);
 		return B_OK;
@@ -244,6 +267,11 @@ l2cap_handle_disconnection_req(HciConnection* conn, uint8 ident, net_buffer* buf
 
 	const uint16 dcid = le16toh(command->dcid);
 	L2capEndpoint* endpoint = gL2capEndpointManager.GetForChannel(dcid);
+	if (endpoint != NULL && !endpoint->IsOnConnection(conn)) {
+		// channel IDs are global here: another link must not reach it
+		gSocketModule->release_socket(endpoint->socket);
+		endpoint = NULL;
+	}
 	if (endpoint == NULL) {
 		ERROR("l2cap: unexpected disconnection req: channel does not exist (cid=%d)\n", dcid);
 		send_l2cap_command_reject(conn, ident,
@@ -331,6 +359,9 @@ l2cap_handle_info_req(HciConnection* conn, uint8 ident, net_buffer* buffer)
 			break;
 	}
 
+	if (reply == NULL)
+		return ENOMEM;
+
 	return send_l2cap_command(conn, replyCode, ident, reply);
 }
 
@@ -414,10 +445,8 @@ send_l2cap_command(HciConnection* conn, uint8 code, uint8 ident, net_buffer* com
 		basicHeader->dcid = htole16(L2CAP_SIGNALING_CID);
 	}
 	command->type = conn->handle;
-	status_t status = btDevices->PostACL(conn->Hid, command);
-	if (status != B_OK)
-		gBufferModule->free(command);
-	return status;
+	// PostACL() frees the command if it fails
+	return btDevices->PostACL(conn->Hid, command);
 }
 
 
@@ -524,8 +553,10 @@ l2cap_handle_signaling_command(HciConnection* connection, net_buffer* buffer)
 
 	while (buffer->size != 0) {
 		NetBufferHeaderReader<l2cap_command_header> commandHeader(buffer);
-		if (commandHeader.Status() != B_OK)
+		if (commandHeader.Status() != B_OK) {
+			gBufferModule->free(buffer);
 			return ENOBUFS;
+		}
 
 		const uint8 code = commandHeader->code;
 		const uint8 ident = commandHeader->ident;
@@ -549,6 +580,7 @@ l2cap_handle_signaling_command(HciConnection* connection, net_buffer* buffer)
 				&& btCoreData->free_command_ident(connection, ident)
 				&& endpoint != NULL)
 				gSocketModule->release_socket(endpoint->socket);
+			gBufferModule->free(buffer);
 			return EMSGSIZE;
 		}
 
