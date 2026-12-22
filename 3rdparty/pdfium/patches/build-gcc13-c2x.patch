@@ -1,0 +1,15 @@
+diff --git a/config/compiler/BUILD.gn b/config/compiler/BUILD.gn
+index 91780b4..ec86415 100644
+--- a/config/compiler/BUILD.gn
++++ b/config/compiler/BUILD.gn
+@@ -711,6 +711,10 @@ config("compiler") {
+       # See: https://learn.microsoft.com/en-us/cpp/build/reference/zc-cplusplus
+       cflags_cc += [ "/Zc:__cplusplus" ]
+     }
++  } else if (!is_clang) {
++    # RenkuOS: GCC 13 knows C23 only as -std=c2x (3rdparty/pdfium).
++    cflags_c += [ "-std=c2x" ]
++    cflags_cc += [ "-std=c++20" ]
+   } else {
+     cflags_c += [ "-std=c23" ]
+ 

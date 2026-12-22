@@ -1,0 +1,15 @@
+diff --git a/core/fxcrt/fx_memory_wrappers.h b/core/fxcrt/fx_memory_wrappers.h
+index 0bd5e5f..5266835 100644
+--- a/core/fxcrt/fx_memory_wrappers.h
++++ b/core/fxcrt/fx_memory_wrappers.h
+@@ -82,8 +82,8 @@ struct FxPartitionAllocAllocator {
+   }
+ 
+   // There's no state, so they are all the same,
+-  bool operator==(const FxPartitionAllocAllocator& that) { return true; }
+-  bool operator!=(const FxPartitionAllocAllocator& that) { return false; }
++  bool operator==(const FxPartitionAllocAllocator& that) const { return true; }
++  bool operator!=(const FxPartitionAllocAllocator& that) const { return false; }
+ };
+ 
+ // Used to put backing store for std::vector<> and such into the

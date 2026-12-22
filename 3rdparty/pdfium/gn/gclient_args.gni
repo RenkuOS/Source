@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026 R5 Operating System Contributors
+# Modifications Copyright 2026 Akakor
+#
+# gclient writes this file in a normal PDFium checkout.
+
+build_with_chromium = false
+checkout_android = false
+checkout_android_prebuilts_build_tools = false
+checkout_android_native_support = false
+checkout_ios_webkit = false
+checkout_nacl = false
+checkout_openxr = false
+checkout_rust = false
+checkout_src_internal = false
+checkout_skia = false
+generate_location_tags = false

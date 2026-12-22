@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026 R5 Operating System Contributors
+# Modifications Copyright 2026 Akakor
+#
+# RenkuOS's cross compiler as a GN toolchain: PDFium is built as target_os
+# "linux" (POSIX, ELF), with GCC.
+
+import("//build/toolchain/gcc_toolchain.gni")
+
+declare_args() {
+  # path and prefix of the tools, up to "gcc"
+  cross_prefix = ""
+}
+
+gcc_toolchain("x64") {
+  cc = "${cross_prefix}gcc"
+  cxx = "${cross_prefix}g++"
+  readelf = "${cross_prefix}readelf"
+  nm = "${cross_prefix}nm"
+  ar = "${cross_prefix}ar"
+  ld = cxx
+
+  toolchain_args = {
+    current_cpu = "x64"
+    current_os = "linux"
+    use_remoteexec = false
+    is_clang = false
+  }
+}
