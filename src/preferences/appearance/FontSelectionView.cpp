@@ -61,6 +61,17 @@ extern status_t _get_system_default_font_(const char* which,
 static float sRequestedScale = 0.0f;
 
 
+/*!	Returns the 100% size of a size the system has at its scale, kept to a
+	hundredth of a point as the app_server does, so that default sizes compare
+	equal at scales like 115%.
+*/
+static float
+unscaled_size(float size)
+{
+	return roundf(size / ui_scale() * 100) / 100;
+}
+
+
 // #pragma mark -
 
 
@@ -77,7 +88,7 @@ FontSelectionView::FontSelectionView(const char* name,
 		fCurrentFont = *currentFont;
 
 	// Show and keep sizes at 100%, the system has them multiplied by the scale
-	fCurrentFont.SetSize(fCurrentFont.Size() / ui_scale());
+	fCurrentFont.SetSize(unscaled_size(fCurrentFont.Size()));
 	fSavedFont = fCurrentFont;
 
 	fFontsMenu = new BPopUpMenu("font menu");
@@ -345,7 +356,7 @@ FontSelectionView::_FollowSystemFont()
 {
 	BFont font;
 	_GetSystemFont(font);
-	font.SetSize(font.Size() / ui_scale());
+	font.SetSize(unscaled_size(font.Size()));
 
 	if (same_font(font, fCurrentFont)) {
 		// the system has caught up with this view
