@@ -1362,7 +1362,7 @@ AccelerantHWInterface::Resume()
 			return B_NOT_SUPPORTED;
 		}
 		if (!display_power_should_resume(&fPowerState))
-			return B_OK;
+			return B_NO_INIT;
 
 		status_t status = fAccResume();
 		restoreMode = display_power_record_resume(&fPowerState,
