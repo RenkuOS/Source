@@ -107,6 +107,7 @@ init_driver(void)
 			mutex_init(&gCards[gNumCards].pio_lock, "hda immediate command");
 			gCards[gNumCards].pci_info = info;
 			gCards[gNumCards].opened = 0;
+			mutex_init(&gCards[gNumCards].verb_lock, "hda verbs");
 			sprintf(path, DEVFS_PATH_FORMAT, gNumCards);
 			gCards[gNumCards++].devfs_path = strdup(path);
 
@@ -139,6 +140,7 @@ uninit_driver(void)
 		mutex_destroy(&gCards[i].pio_lock);
 		free((void*)gCards[i].devfs_path);
 		gCards[i].devfs_path = NULL;
+		mutex_destroy(&gCards[i].verb_lock);
 	}
 
 	put_module(B_PCI_MODULE_NAME);

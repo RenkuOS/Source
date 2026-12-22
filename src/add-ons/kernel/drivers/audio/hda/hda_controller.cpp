@@ -12,6 +12,7 @@
 
 #include <algorithm>
 
+#include <util/AutoLock.h>
 #include <vm/vm.h>
 
 #include "driver.h"
@@ -1222,6 +1223,10 @@ hda_send_verbs(hda_codec* codec, corb_t* verbs, uint32* responses, uint32 count)
 		mutex_unlock(&controller->pio_lock);
 		return status;
 	}
+
+	// Threads that send at the same time would take the same CORB entries
+	// and each other's responses.
+	MutexLocker locker(controller->verb_lock);
 
 	codec->response_count = 0;
 
