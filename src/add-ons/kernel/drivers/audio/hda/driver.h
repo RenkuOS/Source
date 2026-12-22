@@ -275,6 +275,8 @@ struct hda_audio_group {
 
 	uint32			association_count;
 	uint32			gpio;
+	// no usable analog converter; streams use digital (HDMI/DP) outputs
+	bool			digital;
 
 	hda_widget*		widgets;
 	hda_association		associations[MAX_ASSOCIATIONS];
@@ -304,6 +306,8 @@ struct hda_codec {
 	sem_id		response_sem;
 	uint32		responses[MAX_CODEC_RESPONSES];
 	uint32		response_count;
+	// a verb went unanswered; its response may still be in flight
+	bool		verb_timeout;
 
 	sem_id		unsol_response_sem;
 	thread_id	unsol_response_thread;
@@ -361,7 +365,8 @@ hda_widget* hda_audio_group_get_widget(hda_audio_group* audioGroup, uint32 nodeI
 
 status_t hda_audio_group_get_widgets(hda_audio_group* audioGroup,
 	hda_stream* stream);
-hda_codec* hda_codec_new(hda_controller* controller, uint32 cad);
+hda_codec* hda_codec_new(hda_controller* controller, uint32 cad,
+	bool allowDigital, bool* _allGroupsSkipped);
 void hda_codec_delete(hda_codec* codec);
 
 /* hda_multi_audio.c */

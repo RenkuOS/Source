@@ -695,6 +695,14 @@ hda_stream_delete(hda_stream* stream)
 	if (stream->buffer_descriptors_area >= 0)
 		delete_area(stream->buffer_descriptors_area);
 
+	// unregister from the controller's dispatch table, where
+	// hda_stream_new() put it: the interrupt handler and hda_hw_stop()
+	// must not reach a freed stream
+	for (uint32 i = 0; i < HDA_MAX_STREAMS; i++) {
+		if (stream->controller->streams[i] == stream)
+			stream->controller->streams[i] = NULL;
+	}
+
 	free(stream);
 }
 
@@ -1013,8 +1021,12 @@ hda_stream_setup_buffers(hda_audio_group* audioGroup, hda_stream* stream,
 		hda_widget* widget = hda_audio_group_get_widget(audioGroup,
 			stream->io_widgets[i]);
 		if ((widget->capabilities.audio & AUDIO_CAP_DIGITAL) != 0) {
+			// The payload of this verb is the digital converter control
+			// byte (HDA 1.0a 7.3.3.9), not the stream format; without the
+			// DIGEN bit set the converter transmits nothing.
 			verb[0] = MAKE_VERB(codec->addr, stream->io_widgets[i],
-				VID_SET_DIGITAL_CONVERTER_CONTROL1, format);
+				VID_SET_DIGITAL_CONVERTER_CONTROL1,
+				DIGITAL_CONVERTER_ENABLE);
 			hda_send_verbs(codec, verb, response, 1);
 		}
 	}
@@ -1060,8 +1072,11 @@ hda_send_verbs(hda_codec* codec, corb_t* verbs, uint32* responses, uint32 count)
 		controller->Write16(HDAC_CORB_WRITE_POS, controller->corb_write_pos);
 		status_t status = acquire_sem_etc(codec->response_sem, queued,
 			B_RELATIVE_TIMEOUT, 50000ULL);
-		if (status != B_OK)
+		if (status != B_OK) {
+			// the response may still arrive; remember that one is in flight
+			codec->verb_timeout = true;
 			return status;
+		}
 	}
 
 	if (responses != NULL) {
@@ -1303,16 +1318,45 @@ hda_hw_init(hda_controller* controller)
 	}
 	controller->Write16(HDAC_STATE_STATUS, stateStatus);
 
-	// Create codecs
-	for (uint32 index = 0; index < HDA_MAX_CODECS; index++) {
-		if ((stateStatus & (1 << index)) != 0)
-			hda_codec_new(controller, index);
-	}
-	for (uint32 index = 0; index < HDA_MAX_CODECS; index++) {
-		if (controller->codecs[index]
-			&& controller->codecs[index]->num_audio_groups > 0) {
-			controller->active_codec = controller->codecs[index];
-			break;
+	// Create codecs. The stream dispatch slots in streams[] and the single
+	// published device are per controller, so a digital-only (HDMI or
+	// DisplayPort) codec is only accepted when the first, analog-only pass
+	// left the controller without any audio group, as on a graphics card.
+	// The second pass stops at its first success for the same reason:
+	// every playback stream a later codec created would overwrite the
+	// dispatch slot of the one actually published. Only a codec whose
+	// groups were all cleanly skipped is retried: one that failed talking
+	// to the driver is not re-created, as a late response to a verb of the
+	// deleted instance would be credited to the new one at the same
+	// address.
+	{
+		uint32 retryDigital = 0;
+		for (uint32 index = 0; index < HDA_MAX_CODECS; index++) {
+			if ((stateStatus & (1 << index)) == 0)
+				continue;
+			bool allGroupsSkipped = false;
+			hda_codec_new(controller, index, false, &allGroupsSkipped);
+			if (allGroupsSkipped)
+				retryDigital |= 1 << index;
+		}
+		for (uint32 index = 0; index < HDA_MAX_CODECS; index++) {
+			if (controller->codecs[index]
+				&& controller->codecs[index]->num_audio_groups > 0) {
+				controller->active_codec = controller->codecs[index];
+				break;
+			}
+		}
+		if (controller->active_codec == NULL) {
+			for (uint32 index = 0; index < HDA_MAX_CODECS; index++) {
+				if ((retryDigital & (1 << index)) == 0)
+					continue;
+				hda_codec* codec = hda_codec_new(controller, index, true,
+					NULL);
+				if (codec != NULL && codec->num_audio_groups > 0) {
+					controller->active_codec = codec;
+					break;
+				}
+			}
 		}
 	}
 
