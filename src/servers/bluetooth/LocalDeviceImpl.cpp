@@ -1408,13 +1408,14 @@ LocalDeviceImpl::RemoteNameRequestComplete(
 	BMessage reply;
 
 	if (remotename->status == BT_OK) {
-		reply.AddString("friendlyname", (const char*)remotename->remote_name );
+		// the 248 byte name is not NUL terminated when it fills the field
+		BString name((const char*)remotename->remote_name,
+			sizeof(remotename->remote_name));
+		reply.AddString("friendlyname", name);
 
 		// keep it, for the list of the paired devices
 		ServerRemoteDevice* rd = RemoteDeviceByAddr(remotename->bdaddr);
 		if (rd != NULL) {
-			BString name((const char*)remotename->remote_name,
-				sizeof(remotename->remote_name));
 			if (name != rd->friendly_name) {
 				rd->friendly_name = name;
 				SaveRemoteDevices();
