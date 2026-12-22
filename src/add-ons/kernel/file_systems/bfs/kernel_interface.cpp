@@ -980,8 +980,13 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 			// We must not keep the inode locked during a write operation,
 			// or else we might deadlock.
 			rw_lock_write_unlock(&inode->Lock());
-			inode->FillGapWithZeros(oldSize, inode->Size());
+			status = inode->FillGapWithZeros(oldSize, inode->Size());
 			rw_lock_write_lock(&inode->Lock());
+
+			// Blocks that were not zeroed would show what they held
+			// before: fail, and the aborted transaction takes the size back
+			if (status != B_OK)
+				return status;
 		}
 
 		if (!inode->IsDeleted()) {
