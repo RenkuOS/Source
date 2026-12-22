@@ -188,7 +188,7 @@ operator==(tcp_sequence a, tcp_sequence b)
 #define TCP_PERSIST_TIMEOUT				1000000		// 1 sec
 
 // Minimum retransmit timeout (consider delayed ack)
-#define TCP_MIN_RETRANSMIT_TIMEOUT		200000		// 200 msecs
+#define TCP_MIN_RETRANSMIT_TIMEOUT		500000		// 500 milliseconds
 // Maximum retransmit timeout (per RFC6298)
 #define TCP_MAX_RETRANSMIT_TIMEOUT		60000000	// 60 secs
 // New value for timeout in case of lost SYN (RFC 6298)
