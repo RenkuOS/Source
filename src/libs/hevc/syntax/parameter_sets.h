@@ -22,6 +22,13 @@ public:
     // Returns true if parsing succeeded
     bool process_nal(const NalUnit& nal);
 
+    // SPSs with a larger coded picture are not accepted (0: no limit but
+    // that of the levels)
+    void set_max_picture_size(uint32_t width, uint32_t height) {
+        max_width_ = width;
+        max_height_ = height;
+    }
+
     // Parse a slice header using active parameter sets
     // Returns true if parsing succeeded (PPS/SPS must be available)
     bool parse_slice_header(SliceHeader& sh, const NalUnit& nal);
@@ -57,6 +64,9 @@ private:
     std::array<uint32_t, 64> pps_sps_generation_{};
     std::array<uint32_t, 16> sps_generation_{};
     bool parse_pps_rbsp(int pps_id);
+
+    uint32_t max_width_ = 0;
+    uint32_t max_height_ = 0;
 
     int active_sps_id_ = -1;
     int active_pps_id_ = -1;

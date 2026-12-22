@@ -36,6 +36,14 @@ public:
     // threads: worker threads for wavefront rows; 0 means one per core
     explicit Decoder(int threads) : thread_pool_(threads) {}
 
+    // For a still image: decode() stops after the first picture, and an SPS
+    // with a larger coded size is not accepted (0: no limit but that of the
+    // levels).
+    void set_still_picture(uint32_t max_width, uint32_t max_height) {
+        still_picture_ = true;
+        ps_mgr_.set_max_picture_size(max_width, max_height);
+    }
+
     // Decode a complete bitstream (batch mode)
     DecodeStatus decode(const uint8_t* data, size_t size);
 
@@ -73,6 +81,7 @@ private:
                                  size_t first_vcl_idx, size_t vcl_count);
 
     ParameterSetManager ps_mgr_;
+    bool still_picture_ = false;
     DPB dpb_;
 
     // Output pictures (accumulated across all decoded pictures)

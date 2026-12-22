@@ -21,6 +21,12 @@ bool ParameterSetManager::process_nal(const NalUnit& nal) {
             if (!sps.parse(bs)) return false;
             int id = static_cast<int>(sps.sps_seq_parameter_set_id);
             if (id > 15) return false;
+            if (max_width_ != 0 && (sps.pic_width_in_luma_samples > max_width_ ||
+                                    sps.pic_height_in_luma_samples > max_height_)) {
+                fprintf(stderr, "SPS %d: the picture is larger than the limit\n", id);
+                sps_[id].reset();
+                return false;
+            }
             sps_[id] = std::move(sps);
             sps_generation_[id]++;
             return true;
@@ -31,8 +37,8 @@ bool ParameterSetManager::process_nal(const NalUnit& nal) {
             if (pps_id > 63 || sps_id > 15) return false;
             pps_rbsp_[pps_id] = nal.rbsp;
             pps_[pps_id].reset();  // a PPS replaced is never used in its old form
-            // Parsed now when its SPS is there, at activation otherwise
-            if (get_sps(static_cast<int>(sps_id))) return parse_pps_rbsp(static_cast<int>(pps_id));
+            // Parsed at activation: its tables have an entry for every CTB of
+            // the picture, too much for each of many PPSs that are not used
             return true;
         }
         default:

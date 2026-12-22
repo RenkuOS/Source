@@ -99,6 +99,10 @@ struct DecodingContext {
     uint16_t* slice_idx = nullptr;         // array [PicSizeInCtbsY], indexed by CtbAddrInRs
     int current_slice_idx = 0;             // slice index being decoded (set before each decode_slice_segment_data)
 
+    // CtbAddrInTs after the last CTB the slice segment being decoded can have:
+    // the start of the next segment, or the end of the picture
+    int slice_segment_end_ts = 0;
+
     // Phase 10: per-slice headers for correct filter parameter lookup
     const SliceHeader* const* slice_headers = nullptr;  // array of pointers, indexed by slice_idx
     int num_slices = 0;

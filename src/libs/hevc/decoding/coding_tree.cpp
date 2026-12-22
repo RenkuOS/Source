@@ -722,7 +722,7 @@ bool decode_slice_segment_data(DecodingContext& ctx, BitstreamReader& bs,
 
         if (!end_of_slice) {
             CtbAddrInTs++;
-            if (CtbAddrInTs >= sps.PicSizeInCtbsY) break;
+            if (CtbAddrInTs >= ctx.slice_segment_end_ts) break;
             CtbAddrInRs = pps.CtbAddrTsToRs[CtbAddrInTs];
 
             // Tile boundary (§7.3.8.1): each tile is a substream. Seek to its

@@ -2,6 +2,7 @@
 #include "common/thread_pool.h"
 
 #include <cstdlib>
+#include <system_error>
 
 namespace hevc {
 
@@ -25,9 +26,15 @@ ThreadPool::ThreadPool(int num_threads) {
         num_threads = static_cast<int>(std::thread::hardware_concurrency());
         if (num_threads <= 0) num_threads = 4;
     }
+    // A pool of one is not used: the callers then decode on their own thread
+    if (num_threads == 1) return;
     workers_.reserve(num_threads);
-    for (int i = 0; i < num_threads; i++) {
-        workers_.emplace_back(&ThreadPool::worker_loop, this);
+    try {
+        for (int i = 0; i < num_threads; i++) {
+            workers_.emplace_back(&ThreadPool::worker_loop, this);
+        }
+    } catch (const std::system_error&) {
+        // No more threads to be had: go on with those that started
     }
 #endif
 }

@@ -41,6 +41,7 @@ DecodeStatus Decoder::decode(const uint8_t* data, size_t size) {
 
             auto status = decode_picture(nals, first_vcl, vcl_count);
             if (status != DecodeStatus::OK) return status;
+            if (still_picture_) return DecodeStatus::OK;
         } else if (type == NalUnitType::EOS_NUT || type == NalUnitType::EOB_NUT) {
             // §8.1: the first picture after it is an IRAP with NoRaslOutputFlag = 1
             dpb_.end_of_sequence();
@@ -223,6 +224,14 @@ DecodeStatus Decoder::decode_picture(const std::vector<NalUnit>& nals,
                 fprintf(stderr, "Error: failed to parse slice header for slice %zu\n", s);
                 return DecodeStatus::ERROR;
             }
+            // §7.4.7.1: all slice segments of a picture use the same PPS, and
+            // their addresses increase in tile scan
+            if (ps_mgr_.active_pps() != pps ||
+                pps->CtbAddrRsToTs[slice_headers[s].slice_segment_address] <=
+                    pps->CtbAddrRsToTs[slice_headers[s - 1].slice_segment_address]) {
+                fprintf(stderr, "Error: slice %zu is out of order\n", s);
+                return DecodeStatus::ERROR;
+            }
             // §7.4.7.1: dependent slices inherit fields from the independent slice
             // The entry points belong to the segment, not to the slice.
             if (slice_headers[s].dependent_slice_segment_flag) {
@@ -251,6 +260,10 @@ DecodeStatus Decoder::decode_picture(const std::vector<NalUnit>& nals,
 
         ctx.sh = &slice_headers[s];
         ctx.current_slice_idx = slice_of_segment[s];
+        // No CTB is decoded twice, whatever the data of a segment says
+        ctx.slice_segment_end_ts = s + 1 < vcl_count
+            ? pps->CtbAddrRsToTs[slice_headers[s + 1].slice_segment_address]
+            : sps->PicSizeInCtbsY;
 
         // §8.3.4, §8.3.5 — Reference picture lists and collocated picture, per
         // slice: each has its own num_ref_idx_active, list modification and
