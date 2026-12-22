@@ -12,6 +12,7 @@
 
 #include <string.h>
 
+#include <algorithm>
 #include <new>
 
 
@@ -91,6 +92,12 @@ next_box(Cursor& cursor, Box& box)
 	return true;
 }
 
+bool
+item_before(const HEIFItem& a, const HEIFItem& b)
+{
+	return a.id < b.id;
+}
+
 }	// namespace
 
 
@@ -154,11 +161,12 @@ HEIFReader::Parse(const uint8* data, size_t size)
 const HEIFItem*
 HEIFReader::FindItem(uint32 id) const
 {
-	for (uint32 i = 0; i < fItemCount; i++) {
-		if (fItems[i].id == id)
-			return &fItems[i];
-	}
-	return NULL;
+	HEIFItem key;
+	key.id = id;
+	const HEIFItem* end = fItems + fItemCount;
+	const HEIFItem* item = std::lower_bound((const HEIFItem*)fItems, end, key,
+		item_before);
+	return item != end && item->id == id ? item : NULL;
 }
 
 
@@ -166,13 +174,6 @@ HEIFItem*
 HEIFReader::_FindItem(uint32 id)
 {
 	return const_cast<HEIFItem*>(FindItem(id));
-}
-
-
-const HEIFItem*
-HEIFReader::ItemAt(uint32 index) const
-{
-	return index < fItemCount ? &fItems[index] : NULL;
 }
 
 
@@ -198,42 +199,14 @@ HEIFReader::PropertyAt(const HEIFItem* item, uint32 index) const
 }
 
 
-uint32
-HEIFReader::CountReferences(uint32 from, uint32 type) const
+const HEIFReference*
+HEIFReader::FindReference(uint32 from, uint32 type) const
 {
-	uint32 count = 0;
 	for (uint32 i = 0; i < fReferenceCount; i++) {
 		if (fReferences[i].from == from && fReferences[i].type == type)
-			count += fReferences[i].targetCount;
+			return &fReferences[i];
 	}
-	return count;
-}
-
-
-uint32
-HEIFReader::ReferenceAt(uint32 from, uint32 type, uint32 index) const
-{
-	for (uint32 i = 0; i < fReferenceCount; i++) {
-		const HEIFReference& reference = fReferences[i];
-		if (reference.from != from || reference.type != type)
-			continue;
-		if (index < reference.targetCount)
-			return fTargets[reference.firstTarget + index];
-		index -= reference.targetCount;
-	}
-	return 0;
-}
-
-
-bool
-HEIFReader::References(uint32 from, uint32 type, uint32 to) const
-{
-	uint32 count = CountReferences(from, type);
-	for (uint32 i = 0; i < count; i++) {
-		if (ReferenceAt(from, type, i) == to)
-			return true;
-	}
-	return false;
+	return NULL;
 }
 
 
@@ -267,6 +240,9 @@ HEIFReader::ItemData(const HEIFItem* item, uint8** _data, size_t* _size,
 		if (length == 0 && item->extentCount == 1)
 			length = sourceSize - extent.offset;
 		if (length > sourceSize - extent.offset)
+			return B_BAD_DATA;
+		// empty extents would make many of them free
+		if (length == 0)
 			return B_BAD_DATA;
 		total += length;
 		if (total > maxSize)
@@ -393,11 +369,17 @@ HEIFReader::_ParseItemInfo(const uint8* data, size_t size)
 		item.type = (uint32)infe.Read(4);
 		if (!infe.ok)
 			return B_BAD_DATA;
-		if (FindItem(item.id) != NULL)
-			return B_BAD_DATA;
 		fItemCount++;
 	}
-	return cursor.ok ? B_OK : B_BAD_DATA;
+	if (!cursor.ok)
+		return B_BAD_DATA;
+
+	std::sort(fItems, fItems + fItemCount, item_before);
+	for (uint32 i = 1; i < fItemCount; i++) {
+		if (fItems[i].id == fItems[i - 1].id)
+			return B_BAD_DATA;
+	}
+	return B_OK;
 }
 
 

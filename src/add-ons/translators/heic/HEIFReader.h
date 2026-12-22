@@ -57,8 +57,6 @@ public:
 
 			uint32				PrimaryItemID() const { return fPrimary; }
 			const HEIFItem*		FindItem(uint32 id) const;
-			uint32				CountItems() const { return fItemCount; }
-			const HEIFItem*		ItemAt(uint32 index) const;
 
 			// The property of the given type, the last one if there are
 			// several. NULL if the item has none.
@@ -67,14 +65,18 @@ public:
 			const HEIFProperty*	PropertyAt(const HEIFItem* item,
 									uint32 index) const;
 
-			// Items that "from" references with this type, in their order.
-			uint32				CountReferences(uint32 from,
+			uint32				CountReferences() const
+									{ return fReferenceCount; }
+			const HEIFReference& ReferenceAt(uint32 index) const
+									{ return fReferences[index]; }
+			// The references of an item with the given type. The standard
+			// allows one such box for an item; the first counts.
+			const HEIFReference* FindReference(uint32 from,
 									uint32 type) const;
-			uint32				ReferenceAt(uint32 from, uint32 type,
-									uint32 index) const;
-			// Whether "from" references "to" with this type.
-			bool				References(uint32 from, uint32 type,
-									uint32 to) const;
+			// The items a reference points at, in their order.
+			const uint32*		Targets(const HEIFReference& reference) const
+									{ return fTargets
+										+ reference.firstTarget; }
 
 			// The item's data, in one buffer the caller frees with delete[].
 			status_t			ItemData(const HEIFItem* item, uint8** _data,
@@ -104,7 +106,7 @@ private:
 			size_t				fItemDataSize;
 
 			uint32				fPrimary;
-			HEIFItem*			fItems;
+			HEIFItem*			fItems;			// sorted by id
 			uint32				fItemCount;
 			Extent*				fExtents;
 			HEIFProperty*		fProperties;

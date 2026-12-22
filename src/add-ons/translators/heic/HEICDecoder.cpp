@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <new>
 #include <utility>
 #include <vector>
@@ -26,6 +27,10 @@
 // so the size from a file's header must not be trusted without limit
 static const uint64 kMaxPixels = 64 * 1024 * 1024;
 static const size_t kMaxItemSize = 256 * 1024 * 1024;
+
+// what the tiles of a grid may take together beyond the size of the file:
+// each has a copy of the parameter sets, and tiles can share their data
+static const uint64 kMaxSharedData = 64 * 1024 * 1024;
 
 static const uint32 kTypeHVC1 = HEIF_FOURCC('h', 'v', 'c', '1');
 static const uint32 kTypeGrid = HEIF_FOURCC('g', 'r', 'i', 'd');
@@ -81,6 +86,8 @@ item_size(const HEIFReader& reader, const HEIFItem* item, uint32* _width,
 }
 
 
+// An item can have two colr boxes, one of type nclx and an ICC profile, in
+// any order.
 ColorInfo
 item_color(const HEIFReader& reader, const HEIFItem* item)
 {
@@ -88,15 +95,25 @@ item_color(const HEIFReader& reader, const HEIFItem* item)
 	info.present = false;
 	info.matrix = 2;		// unspecified
 	info.fullRange = false;
-	const HEIFProperty* colr = reader.FindProperty(item,
-		HEIF_FOURCC('c', 'o', 'l', 'r'));
-	if (colr != NULL && colr->size >= 11
-		&& read_be(colr->data, 4) == HEIF_FOURCC('n', 'c', 'l', 'x')) {
-		info.present = true;
-		info.matrix = read_be(colr->data + 8, 2);
-		info.fullRange = (colr->data[10] & 0x80) != 0;
+	const HEIFProperty* colr;
+	for (uint32 i = 0; (colr = reader.PropertyAt(item, i)) != NULL; i++) {
+		if (colr->type == HEIF_FOURCC('c', 'o', 'l', 'r') && colr->size >= 11
+			&& read_be(colr->data, 4) == HEIF_FOURCC('n', 'c', 'l', 'x')) {
+			info.present = true;
+			info.matrix = read_be(colr->data + 8, 2);
+			info.fullRange = (colr->data[10] & 0x80) != 0;
+		}
 	}
 	return info;
+}
+
+
+// The largest coded size of a tile of the given size: the encoder fills it
+// up to whole coding blocks, of at most 64 samples.
+uint32
+coded_size(uint32 size)
+{
+	return (size + 63) & ~(uint32)63;
 }
 
 
@@ -155,35 +172,44 @@ annex_b_stream(const uint8* hvcC, size_t hvcCSize, const uint8* data,
 }
 
 
-// Decodes one HEVC-coded item.
+// Decodes one HEVC-coded item, whose coded picture is at most maxWidth x
+// maxHeight (0: the limits of the HEVC levels). Its data is taken off
+// "budget", the bytes that may still be decoded. The caller deletes the
+// decoded picture.
 status_t
-decode_hevc(const HEIFReader& reader, const HEIFItem* item,
-	DecodedPicture& decoded)
+decode_hevc(const HEIFReader& reader, const HEIFItem* item, uint32 maxWidth,
+	uint32 maxHeight, uint64& budget, DecodedPicture** _decoded)
 {
 	const HEIFProperty* hvcC = reader.FindProperty(item,
 		HEIF_FOURCC('h', 'v', 'c', 'C'));
-	if (hvcC == NULL)
+	if (hvcC == NULL || hvcC->size >= budget)
 		return B_BAD_DATA;
+	budget -= hvcC->size;
 
 	uint8* data;
 	size_t size;
-	status_t status = reader.ItemData(item, &data, &size, kMaxItemSize);
+	status_t status = reader.ItemData(item, &data, &size,
+		(size_t)std::min(budget, (uint64)kMaxItemSize));
 	if (status != B_OK)
 		return status;
+	budget -= size;
 
 	// the decoder reports broken streams and failed allocations with
-	// exceptions
+	// exceptions, its constructor included
+	DecodedPicture* decoded = NULL;
 	try {
+		decoded = new DecodedPicture;
+		decoded->decoder.set_still_picture(maxWidth, maxHeight);
 		std::vector<uint8> stream;
 		status = annex_b_stream(hvcC->data, hvcC->size, data, size, stream);
 		if (status == B_OK) {
 			status = B_BAD_DATA;
-			if (decoded.decoder.decode(stream.data(), stream.size())
+			if (decoded->decoder.decode(stream.data(), stream.size())
 					== hevc::DecodeStatus::OK) {
 				std::vector<hevc::Picture*> pictures
-					= decoded.decoder.output_pictures();
+					= decoded->decoder.output_pictures();
 				if (!pictures.empty()) {
-					decoded.picture = pictures[0];
+					decoded->picture = pictures[0];
 					status = B_OK;
 				}
 			}
@@ -194,7 +220,12 @@ decode_hevc(const HEIFReader& reader, const HEIFItem* item,
 		status = B_BAD_DATA;
 	}
 	delete[] data;
-	return status;
+	if (status != B_OK) {
+		delete decoded;
+		return status;
+	}
+	*_decoded = decoded;
+	return B_OK;
 }
 
 
@@ -464,27 +495,29 @@ image_size(const HEIFReader& reader, const HEIFItem* item, uint32* _width,
 }
 
 
-// Decodes an image item (an HEVC picture or a grid of them) into the image,
-// which must have the item's size.
+// Decodes an image item (an HEVC picture or a grid of them) of a file of
+// fileSize bytes into the image, which must have the item's size.
 status_t
-decode_image(const HEIFReader& reader, const HEIFItem* item, Image& image)
+decode_image(const HEIFReader& reader, const HEIFItem* item, uint64 fileSize,
+	Image& image)
 {
 	ColorInfo color = item_color(reader, item);
+	uint64 budget = fileSize + kMaxSharedData;
+	DecodedPicture* decoded;
 
 	if (item->type == kTypeHVC1) {
-		DecodedPicture* decoded = new (std::nothrow) DecodedPicture;
-		if (decoded == NULL)
-			return B_NO_MEMORY;
-		status_t status = decode_hevc(reader, item, *decoded);
-		if (status == B_OK) {
-			uint32 width;
-			uint32 height;
-			picture_size(*decoded->picture, &width, &height);
-			if (width < image.width || height < image.height)
-				status = B_BAD_DATA;
-			else
-				status = put_picture(*decoded->picture, color, image, 0, 0);
-		}
+		// one picture, so without a limit from ispe: Apple's encoder codes a
+		// small image in a much larger picture
+		status_t status = decode_hevc(reader, item, 0, 0, budget, &decoded);
+		if (status != B_OK)
+			return status;
+		uint32 width;
+		uint32 height;
+		picture_size(*decoded->picture, &width, &height);
+		if (width < image.width || height < image.height)
+			status = B_BAD_DATA;
+		else
+			status = put_picture(*decoded->picture, color, image, 0, 0);
 		delete decoded;
 		return status;
 	}
@@ -500,30 +533,36 @@ decode_image(const HEIFReader& reader, const HEIFItem* item, Image& image)
 	uint32 columns = size >= 4 ? data[3] + 1 : 0;
 	delete[] data;
 
-	uint32 tileCount = reader.CountReferences(item->id,
+	const HEIFReference* reference = reader.FindReference(item->id,
 		HEIF_FOURCC('d', 'i', 'm', 'g'));
-	if (rows == 0 || tileCount != rows * columns)
+	if (rows == 0 || reference == NULL
+		|| reference->targetCount != rows * columns) {
 		return B_BAD_DATA;
+	}
+	uint32 tileCount = reference->targetCount;
+	const uint32* tiles = reader.Targets(*reference);
 
-	const HEIFItem* first = reader.FindItem(
-		reader.ReferenceAt(item->id, HEIF_FOURCC('d', 'i', 'm', 'g'), 0));
+	const HEIFItem* first = reader.FindItem(tiles[0]);
 	uint32 tileWidth;
 	uint32 tileHeight;
-	// 6.6.2.3: only the last column and row may reach past the image, so a
-	// grid cannot make a small image decode many large tiles
+	// 6.6.2.3: only the last column and row may reach past the image. With
+	// the size decode_hevc() gives the decoder for a tile, and the limit on
+	// the coded size of all tiles, a small image cannot make it decode more
+	// than a large one does.
 	if (first == NULL || !item_size(reader, first, &tileWidth, &tileHeight)
 		|| tileWidth == 0 || tileHeight == 0
 		|| (uint64)tileWidth * tileHeight > kMaxPixels
 		|| (uint64)tileWidth * columns < image.width
 		|| (uint64)tileHeight * rows < image.height
 		|| (uint64)tileWidth * (columns - 1) >= image.width
-		|| (uint64)tileHeight * (rows - 1) >= image.height) {
+		|| (uint64)tileHeight * (rows - 1) >= image.height
+		|| (uint64)coded_size(tileWidth) * coded_size(tileHeight) * tileCount
+			> 2 * kMaxPixels) {
 		return B_BAD_DATA;
 	}
 
 	for (uint32 i = 0; i < tileCount; i++) {
-		const HEIFItem* tile = reader.FindItem(
-			reader.ReferenceAt(item->id, HEIF_FOURCC('d', 'i', 'm', 'g'), i));
+		const HEIFItem* tile = reader.FindItem(tiles[i]);
 		if (tile == NULL || tile->type != kTypeHVC1)
 			return B_BAD_DATA;
 		uint32 left = (i % columns) * tileWidth;
@@ -531,22 +570,19 @@ decode_image(const HEIFReader& reader, const HEIFItem* item, Image& image)
 		if (left >= image.width || top >= image.height)
 			continue;
 
-		DecodedPicture* decoded = new (std::nothrow) DecodedPicture;
-		if (decoded == NULL)
-			return B_NO_MEMORY;
-		status = decode_hevc(reader, tile, *decoded);
-		if (status == B_OK) {
-			ColorInfo tileColor = color.present
-				? color : item_color(reader, tile);
-			uint32 width;
-			uint32 height;
-			picture_size(*decoded->picture, &width, &height);
-			if (width != tileWidth || height != tileHeight)
-				status = B_BAD_DATA;
-			else {
-				status = put_picture(*decoded->picture, tileColor, image,
-					left, top);
-			}
+		status = decode_hevc(reader, tile, coded_size(tileWidth),
+			coded_size(tileHeight), budget, &decoded);
+		if (status != B_OK)
+			return status;
+		ColorInfo tileColor = color.present ? color : item_color(reader, tile);
+		uint32 width;
+		uint32 height;
+		picture_size(*decoded->picture, &width, &height);
+		if (width != tileWidth || height != tileHeight)
+			status = B_BAD_DATA;
+		else {
+			status = put_picture(*decoded->picture, tileColor, image, left,
+				top);
 		}
 		delete decoded;
 		if (status != B_OK)
@@ -560,12 +596,17 @@ decode_image(const HEIFReader& reader, const HEIFItem* item, Image& image)
 const HEIFItem*
 alpha_item(const HEIFReader& reader, const HEIFItem* item)
 {
-	for (uint32 i = 0; i < reader.CountItems(); i++) {
-		const HEIFItem* candidate = reader.ItemAt(i);
-		if (!reader.References(candidate->id, HEIF_FOURCC('a', 'u', 'x', 'l'),
-				item->id)) {
+	for (uint32 i = 0; i < reader.CountReferences(); i++) {
+		const HEIFReference& reference = reader.ReferenceAt(i);
+		if (reference.type != HEIF_FOURCC('a', 'u', 'x', 'l'))
 			continue;
-		}
+		const uint32* targets = reader.Targets(reference);
+		const uint32* end = targets + reference.targetCount;
+		if (std::find(targets, end, item->id) == end)
+			continue;
+		const HEIFItem* candidate = reader.FindItem(reference.from);
+		if (candidate == NULL)
+			continue;
 		const HEIFProperty* auxC = reader.FindProperty(candidate,
 			HEIF_FOURCC('a', 'u', 'x', 'C'));
 		if (auxC == NULL || auxC->size < 5)
@@ -770,7 +811,7 @@ decode_heic(const uint8* data, size_t size, HEICImage& image)
 		return status;
 	if (!image.Allocate(width, height, 4))
 		return B_NO_MEMORY;
-	status = decode_image(reader, primary, image);
+	status = decode_image(reader, primary, size, image);
 	if (status != B_OK)
 		return status;
 
@@ -783,7 +824,7 @@ decode_heic(const uint8* data, size_t size, HEICImage& image)
 		&& alphaWidth == width && alphaHeight == height) {
 		Image plane;
 		if (plane.Allocate(width, height, 1)
-			&& decode_image(reader, alpha, plane) == B_OK) {
+			&& decode_image(reader, alpha, size, plane) == B_OK) {
 			for (size_t i = 0; i < (size_t)width * height; i++)
 				image.bits[i * 4 + 3] = plane.bits[i];
 		}
