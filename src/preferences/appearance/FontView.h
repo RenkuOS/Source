@@ -41,6 +41,7 @@ public:
 
 private:
 			void				_UpdateLabelColumn();
+			void				_SetScale(int32 percent);
 			void				_UpdateScaleLabel();
 
 			BSlider*			fScaleSlider;

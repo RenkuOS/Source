@@ -118,7 +118,7 @@ FontView::SetDefaults()
 
 	fScaleSlider->SetValue(kDefaultScale / kScaleStep);
 	_UpdateScaleLabel();
-	set_ui_scale(kDefaultScale / 100.0f);
+	_SetScale(kDefaultScale);
 }
 
 
@@ -155,13 +155,15 @@ FontView::MessageReceived(BMessage* message)
 
 		case kMsgSetScale:
 			_UpdateScaleLabel();
-			set_ui_scale(fScaleSlider->Value() * kScaleStep / 100.0f);
+			_SetScale(fScaleSlider->Value() * kScaleStep);
 			Window()->PostMessage(kMsgUpdate);
 			break;
 
 		case B_FONTS_UPDATED:
-			// the scale may have been changed elsewhere
-			fScaleSlider->SetValue((int32)roundf(ui_scale() * 100 / kScaleStep));
+			// The scale may have been changed elsewhere. Until the system
+			// announces the one asked for here, the slider stays at it.
+			fScaleSlider->SetValue((int32)roundf(
+				FontSelectionView::RequestedScale() * 100 / kScaleStep));
 			_UpdateScaleLabel();
 			// the labels' width follows the scale
 			_UpdateLabelColumn();
@@ -189,7 +191,7 @@ FontView::Revert()
 
 	fScaleSlider->SetValue(fSavedScale / kScaleStep);
 	_UpdateScaleLabel();
-	set_ui_scale(fSavedScale / 100.0f);
+	_SetScale(fSavedScale);
 }
 
 
@@ -222,6 +224,16 @@ FontView::IsRevertable()
 		|| fBoldView->IsRevertable()
 		|| fFixedView->IsRevertable()
 		|| fMenuView->IsRevertable();
+}
+
+
+//!	Asks the system for a scale, in percent.
+void
+FontView::_SetScale(int32 percent)
+{
+	const float scale = percent / 100.0f;
+	FontSelectionView::SetRequestedScale(scale);
+	set_ui_scale(scale);
 }
 
 

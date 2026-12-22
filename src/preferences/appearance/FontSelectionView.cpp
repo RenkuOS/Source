@@ -57,6 +57,10 @@ extern status_t _get_system_default_font_(const char* which,
 	font_family family, font_style style, float* _size);
 
 
+// The scale Appearance last asked for, until the system announces it
+static float sRequestedScale = 0.0f;
+
+
 // #pragma mark -
 
 
@@ -389,13 +393,38 @@ FontSelectionView::_UpdateSystemFont()
 
 		strlcpy(info.f_family, (const char*)family, B_FONT_FAMILY_LENGTH);
 		strlcpy(info.f_style, (const char*)style, B_FONT_STYLE_LENGTH);
-		info.font_size = fCurrentFont.Size() * ui_scale();
+		info.font_size = fCurrentFont.Size() * RequestedScale();
 
 		set_menu_info(&info);
 	} else {
 		_set_system_font_(Name(), family, style,
-			fCurrentFont.Size() * ui_scale());
+			fCurrentFont.Size() * RequestedScale());
 	}
+}
+
+
+/*!	Notes the scale Appearance just asked for. set_ui_scale() doesn't wait,
+	and ui_scale() changes only when B_FONTS_UPDATED arrives, but the
+	app_server divides the font sizes it gets after the request by the new
+	scale. Sizes sent until then are multiplied by this one.
+*/
+void
+FontSelectionView::SetRequestedScale(float scale)
+{
+	sRequestedScale = scale;
+}
+
+
+/*!	The scale to send font sizes at: the one last asked for, until the
+	system has announced it, and then the system's.
+*/
+float
+FontSelectionView::RequestedScale()
+{
+	if (sRequestedScale == ui_scale())
+		sRequestedScale = 0.0f;
+
+	return sRequestedScale > 0.0f ? sRequestedScale : ui_scale();
 }
 
 
