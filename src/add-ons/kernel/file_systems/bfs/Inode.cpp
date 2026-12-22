@@ -178,7 +178,10 @@ InodeAllocator::~InodeAllocator()
 				fTransaction->RemoveListener(fInode->fTree);
 			fTransaction->RemoveListener(fInode);
 
-			remove_vnode(volume->FSVolume(), fInode->ID());
+			// While the volume is initialized, New() made no vnode, and
+			// there is no fs_volume to remove one from.
+			if (!volume->IsInitializing())
+				remove_vnode(volume->FSVolume(), fInode->ID());
 		} else
 			volume->Free(*fTransaction, fRun);
 	}
@@ -227,6 +230,12 @@ InodeAllocator::New(block_run* parentRun, mode_t mode, uint32 publishFlags,
 		volume->ToVnode(run), mode, run);
 	if (fInode == NULL)
 		RETURN_ERROR(B_NO_MEMORY);
+	if (fInode->Node().magic1 != HOST_ENDIAN_TO_BFS_INT32(INODE_MAGIC1)) {
+		// The constructor could not get the block of the inode (no memory)
+		delete fInode;
+		fInode = NULL;
+		RETURN_ERROR(B_NO_MEMORY);
+	}
 
 	if (!volume->IsInitializing()
 		&& (publishFlags & BFS_DO_NOT_PUBLISH_VNODE) == 0) {
@@ -428,6 +437,9 @@ Inode::Inode(Volume* volume, Transaction& transaction, ino_t id, mode_t mode,
 	rw_lock_init(&fGapLock, "bfs inode gap");
 	recursive_lock_init(&fSmallDataLock, "bfs inode small data");
 
+	// (InodeAllocator::New() sees from the magic if this failed)
+	memset(&fNode, 0, sizeof(bfs_inode));
+
 	NodeGetter node(volume);
 	status_t status = node.SetToWritable(transaction, this, true);
 	if (status != B_OK) {
@@ -435,8 +447,6 @@ Inode::Inode(Volume* volume, Transaction& transaction, ino_t id, mode_t mode,
 			strerror(status)));
 		return;
 	}
-
-	memset(&fNode, 0, sizeof(bfs_inode));
 
 	// Initialize the bfs_inode structure -- it's not written back to disk
 	// here, because it will be done so already when the inode could be
@@ -3080,8 +3090,11 @@ Inode::Create(Transaction& transaction, Inode* parent, const char* name,
 	}
 
 	// Everything worked well until this point, we have a fully
-	// initialized inode, and we want to keep it
-	allocator.Keep(vnodeOps, publishFlags);
+	// initialized inode, and we want to keep it. If it cannot be written,
+	// the allocator still owns it, and frees it with the transaction.
+	status = allocator.Keep(vnodeOps, publishFlags);
+	if (status != B_OK)
+		RETURN_ERROR(status);
 
 	if (_created)
 		*_created = true;
