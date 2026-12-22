@@ -810,6 +810,10 @@ Volume::_AddInitialPackages()
 					break;
 				_RemovePackageContent(activePackage, NULL, false);
 			}
+
+			// None of the packages is in the node tree anymore. Forget them, so
+			// that the destructor doesn't try to remove their content again.
+			_RemoveAllPackages();
 			RETURN_ERROR(error);
 		}
 	}
@@ -1120,7 +1124,8 @@ Volume::_AddPackageContentRootNode(Package* package,
 
 /*!	Recursively iterates through the descendents of the given package root node
 	and removes all package nodes from the node tree in post-order, until
-	encountering \a endPackageNode (if non-null).
+	encountering \a endPackageNode (if non-null), the node that could not be
+	added. Its ancestors are removed as well.
 	Due to limited kernel stack space we avoid deep recursive function calls
 	and rather use the package node stack implied by the tree.
 */
@@ -1136,10 +1141,18 @@ Volume::_RemovePackageContentRootNode(Package* package,
 
 	do {
 		if (packageNode == endPackageNode) {
-			// unlock all directories
-			while (directory != NULL) {
+			// The end node itself hasn't been added, but its ancestors have.
+			// Remove them on the way up, unlocking all directories.
+			while (true) {
+				packageNode = packageNode->Parent();
 				directory->WriteUnlock();
 				directory = directory->GetParentUnchecked();
+					// the parent is still locked, so this is safe
+				if (packageNode == NULL)
+					break;
+
+				_RemovePackageNode(directory, packageNode,
+					directory->FindChild(packageNode->Name()), notify);
 			}
 			break;
 		}
