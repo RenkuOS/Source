@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons translators pdf ;
+
+SubDirHdrs [ FDirName $(SUBDIR) $(DOTDOT) shared ] ;
+UsePrivateHeaders interface ;
+
+AddResources PDFTranslator : PDFTranslator.rdef ;
+
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup ] {
+	on $(architectureObject) {
+		if [ FIsBuildFeatureEnabled pdfium ] {
+			UseBuildFeatureHeaders pdfium ;
+			Includes [ FGristFiles PDFHelper.cpp ]
+				: [ BuildFeatureAttribute pdfium : headers ] ;
+
+			Translator [ MultiArchDefaultGristFiles PDFTranslator ] :
+				PDFMain.cpp
+				PDFTranslator.cpp
+				PDFHelper.cpp
+				ConfigView.cpp
+				: be translation
+					[ MultiArchDefaultGristFiles libtranslatorsutils.a ]
+					[ BuildFeatureAttribute pdfium : library ]
+					[ BuildFeatureAttribute freetype : library ]
+					[ BuildFeatureAttribute icu : libraries ]
+					[ BuildFeatureAttribute jpeg : library ]
+					[ BuildFeatureAttribute libpng : library ]
+					[ BuildFeatureAttribute zlib : library ]
+					[ TargetLibstdc++ ] localestub
+				: true
+			;
+
+			# An application may have its own copies of the libraries in PDFium.
+			LINKFLAGS on [ MultiArchDefaultGristFiles PDFTranslator ]
+				+= -Wl,--exclude-libs,libpdfium.a -Wl,--gc-sections ;
+		}
+	}
+}
+
+DoCatalogs PDFTranslator :
+	x-vnd.Haiku-PDFTranslator
+	:
+	PDFMain.cpp
+	ConfigView.cpp
+	PDFTranslator.cpp
+;
