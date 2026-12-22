@@ -13,3 +13,7 @@ SimpleTest multi_audio_test :
 SEARCH on [ FGristFiles
 		argv.c
 	] = [ FDirName $(HAIKU_TOP) src tests add-ons kernel file_systems fs_shell ] ;
+
+ObjectHdrs [ FGristFiles intel_sst_test.o ]
+	: [ FDirName $(HAIKU_TOP) src add-ons kernel drivers audio intel_sst ] ;
+SimpleTest intel_sst_test : intel_sst_test.cpp ;

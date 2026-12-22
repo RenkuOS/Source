@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026, Jason K. Firth <jkfirth@gmail.com>
+# Intel SST Jamfile. Build the ACPI owner without a board codec or firmware.
+
+SubDir HAIKU_TOP src add-ons kernel drivers audio intel_sst ;
+
+SubDirC++Flags -fno-rtti ;
+UsePrivateKernelHeaders ;
+SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers acpi acpica include ] ;
+SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers acpi acpica include platform ] ;
+
+KernelAddon intel_sst :
+	intel_sst.cpp
+	SstFirmware.cpp
+;
