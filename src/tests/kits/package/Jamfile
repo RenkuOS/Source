@@ -2,3 +2,9 @@ SubDir HAIKU_TOP src tests kits package ;
 
 SimpleTest make_repo : make_repo.cpp : package be ;
 
+
+UsePrivateHeaders package netservices shared ;
+SubDirHdrs $(HAIKU_TOP) src kits package ;
+
+SimpleTest fetch_file_job_test : fetch_file_job_test.cpp
+	: package be $(TARGET_NETWORK_LIBS) [ TargetLibstdc++ ] ;
