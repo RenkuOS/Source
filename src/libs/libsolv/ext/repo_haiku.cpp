@@ -86,6 +86,7 @@ static void add_resolvable_expressions(Repo *repo, Offset &dependencies,
             flags |= REL_EQ;
             break;
           case B_PACKAGE_RESOLVABLE_OP_NOT_EQUAL:
+            flags |= REL_LT | REL_GT;
             break;
           case B_PACKAGE_RESOLVABLE_OP_GREATER_EQUAL:
             flags |= REL_GT | REL_EQ;
