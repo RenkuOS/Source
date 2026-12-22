@@ -517,7 +517,8 @@ BHttpRequest::_ProtocolLoop()
 				if (code == B_HTTP_STATUS_MOVED_PERMANENTLY
 					|| code == B_HTTP_STATUS_FOUND
 					|| code == B_HTTP_STATUS_SEE_OTHER
-					|| code == B_HTTP_STATUS_TEMPORARY_REDIRECT) {
+					|| code == B_HTTP_STATUS_TEMPORARY_REDIRECT
+					|| code == B_HTTP_STATUS_PERMANENT_REDIRECT) {
 					BString locationUrl = fHeaders["Location"];
 
 					fUrl = BUrl(fUrl, locationUrl);
