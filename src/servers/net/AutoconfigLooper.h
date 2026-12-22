@@ -26,6 +26,8 @@ static const uint32 kMsgUserJoiningNetwork = 'ujnw';
 // from the net_server: the interface got its address by DHCP, for the
 // address families in "family"
 static const uint32 kMsgInterfaceConfigured = 'ifcf';
+// from the net_server: an auto-join request found no network to join
+static const uint32 kMsgAutoJoinNotStarted = 'ajns';
 
 class AutoconfigLooper : public BLooper {
 public:
@@ -48,6 +50,7 @@ private:
 			void				_ConfigureIPv4Failed();
 			void				_SetConfiguring(int family, bool configuring);
 			bool				_IsConfiguring(int family) const;
+			void				_RequestAutoJoin();
 			void				_ReadyToRun();
 			void				_NetworkMonitorNotification(BMessage* message);
 
