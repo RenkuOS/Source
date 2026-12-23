@@ -140,6 +140,31 @@ start_rx_recovery(bt_usb_dev* bdev, void* data, bool event)
 }
 
 
+// After this many failed receives in a row an endpoint is given up: a
+// device that keeps failing would otherwise be retried for ever.
+#define MAX_RX_ERRORS_IN_A_ROW	16
+
+
+/*!	A receive that failed is retried through the recovery thread (which
+	clears the endpoint's halt and checks that the device is still there),
+	unless the endpoint failed too often in a row. Returns false only when
+	it was given up; the buffer is then back in its room.
+*/
+static bool
+retry_failed_rx(bt_usb_dev* bdev, void* data, status_t status, bool event)
+{
+	int32* errors = event ? &bdev->eventRxErrors : &bdev->aclRxErrors;
+	if (atomic_add(errors, 1) + 1 > MAX_RX_ERRORS_IN_A_ROW) {
+		reuse_room(event ? &bdev->eventRoom : &bdev->aclRoom, data);
+		ERROR("%s: %s receive failed %d times in a row (%s), given up\n",
+			__func__, event ? "event" : "ACL", MAX_RX_ERRORS_IN_A_ROW,
+			strerror(status));
+		return false;
+	}
+	return true;
+}
+
+
 void
 event_complete(void* cookie, status_t status, void* data, size_t actual_len)
 {
@@ -153,15 +178,22 @@ event_complete(void* cookie, status_t status, void* data, size_t actual_len)
 	if (bdev == NULL)
 		return;
 
-	if (status == B_CANCELED || status == B_DEV_CRC_ERROR)
-		return; // or not running anymore...
+	if (status == B_CANCELED)
+		return; // not running anymore
 
-	// a transfer lost: where the events stand is not known any more
-	if (status != B_OK)
+	// A transfer lost: where the events stand is not known any more. A CRC
+	// error is retried like the others: with no transfer queued, no event
+	// would come any more until the radio is opened again.
+	if (status != B_OK) {
 		bdev->eventPartLength = 0;
-	if (status != B_OK && start_rx_recovery(bdev, data, true))
-		return;
-	if (status != B_OK || actual_len == 0)
+		if (!retry_failed_rx(bdev, data, status, true))
+			return;
+		if (start_rx_recovery(bdev, data, true))
+			return;
+		goto resubmit;
+	}
+	atomic_set(&bdev->eventRxErrors, 0);
+	if (actual_len == 0)
 		goto resubmit;
 
 	acl_flow_event(bdev, data, actual_len);
@@ -199,12 +231,19 @@ acl_rx_complete(void* cookie, status_t status, void* data, size_t actual_len)
 	if (bdev == NULL)
 		return;
 
-	if (status == B_CANCELED || status == B_DEV_CRC_ERROR)
-		return; // or not running anymore...
+	if (status == B_CANCELED)
+		return; // not running anymore
 
-	if (status != B_OK && start_rx_recovery(bdev, data, false))
-		return;
-	if (status != B_OK || actual_len == 0)
+	// a CRC error is retried like the others (see event_complete())
+	if (status != B_OK) {
+		if (!retry_failed_rx(bdev, data, status, false))
+			return;
+		if (start_rx_recovery(bdev, data, false))
+			return;
+		goto resubmit;
+	}
+	atomic_set(&bdev->aclRxErrors, 0);
+	if (actual_len == 0)
 		goto resubmit;
 
 	if (gDiagnostics) {
