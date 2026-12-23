@@ -221,6 +221,8 @@ BPositionIO::ReadAtExactly(off_t position, void* buffer, size_t size,
 
 	while (bytesRemaining > 0) {
 		ssize_t bytesRead = ReadAt(position, out, bytesRemaining);
+		if (bytesRead == B_INTERRUPTED)
+			continue;
 		if (bytesRead < 0) {
 			if (bytesRead == B_INTERRUPTED)
 				continue;
@@ -255,6 +257,8 @@ BPositionIO::WriteAtExactly(off_t position, const void* buffer, size_t size,
 
 	while (bytesRemaining > 0) {
 		ssize_t bytesWritten = WriteAt(position, in, bytesRemaining);
+		if (bytesWritten == B_INTERRUPTED)
+			continue;
 		if (bytesWritten < 0) {
 			if (bytesWritten == B_INTERRUPTED)
 				continue;
