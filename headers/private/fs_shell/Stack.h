@@ -43,12 +43,13 @@ template<class T> class Stack {
 		fssh_status_t Push(T value)
 		{
 			if (fUsed >= fMax) {
-				fMax += 16;
-				T *newArray = (T *)realloc(fArray, fMax * sizeof(T));
+				T *newArray = (T *)realloc(fArray,
+					(fMax + 16) * sizeof(T));
 				if (newArray == NULL)
 					return FSSH_B_NO_MEMORY;
 
 				fArray = newArray;
+				fMax += 16;
 			}
 			fArray[fUsed++] = value;
 			return FSSH_B_OK;

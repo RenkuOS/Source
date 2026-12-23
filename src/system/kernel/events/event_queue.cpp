@@ -36,6 +36,10 @@ enum {
 };
 
 
+static const int kEventInfoChunkSize = 16;
+static const int kMaxWaitInfos = 1024;
+
+
 #define EVENT_BEHAVIOR(events) ((events) & (B_EVENT_LEVEL_TRIGGERED | B_EVENT_ONE_SHOT))
 #define USER_EVENTS(events) ((events) & ~B_EVENT_PRIVATE_MASK)
 
@@ -211,6 +215,11 @@ EventQueue::Closed()
 status_t
 EventQueue::Select(int32 object, uint16 type, int32* _events, void* userData)
 {
+	// A semaphore notifies its selectors with interrupts disabled, and
+	// _Notify() has to lock fQueueLock.
+	if (type == B_OBJECT_TYPE_SEMAPHORE)
+		return B_NOT_SUPPORTED;
+
 	MutexLocker locker(&fQueueLock);
 
 	const uint32 events = *_events;
@@ -646,44 +655,59 @@ _user_event_queue_select(int queue, event_wait_info* userInfos, int numInfos)
 	if (userInfos == NULL || !IS_USER_ADDRESS(userInfos))
 		return B_BAD_ADDRESS;
 
-	BStackOrHeapArray<event_wait_info, 16> infos(numInfos);
-	if (!infos.IsValid())
-		return B_NO_MEMORY;
-
 	file_descriptor* descriptor;
 	GET_QUEUE_FD_OR_RETURN(queue, false, descriptor);
 	FileDescriptorPutter _(descriptor);
 
 	EventQueue* eventQueue = (EventQueue*)descriptor->cookie;
 
-	if (user_memcpy(infos, userInfos, sizeof(event_wait_info) * numInfos) != B_OK)
-		return B_BAD_ADDRESS;
-
-	status_t result = B_OK;
-
-	for (int i = 0; i < numInfos; i++) {
-		status_t error;
-		if (infos[i].events > 0) {
-			error = eventQueue->Select(infos[i].object, infos[i].type,
-				&infos[i].events, infos[i].user_data);
-		} else if (infos[i].events < 0) {
-			uint32 selectedEvents = 0;
-			error = eventQueue->Query(infos[i].object, infos[i].type,
-				&selectedEvents, &infos[i].user_data);
-			if (error == B_OK)
-				infos[i].events = selectedEvents;
-		} else /* == 0 */ {
-			error = eventQueue->Deselect(infos[i].object, infos[i].type);
-		}
-
-		if (error != B_OK) {
-			infos[i].events = error;
-			result = B_ERROR;
+	// The infos are copied in chunks, so that the kernel memory used does
+	// not depend on the count the caller passes. Check that all of them can
+	// be read first, so that a bad buffer changes nothing.
+	event_wait_info infos[kEventInfoChunkSize];
+	for (int start = 0; start < numInfos; start += kEventInfoChunkSize) {
+		const int count = min_c(numInfos - start, kEventInfoChunkSize);
+		if (user_memcpy(infos, userInfos + start,
+				sizeof(event_wait_info) * count) != B_OK) {
+			return B_BAD_ADDRESS;
 		}
 	}
 
-	if (user_memcpy(userInfos, infos, sizeof(event_wait_info) * numInfos) != B_OK)
-		return B_BAD_ADDRESS;
+	status_t result = B_OK;
+
+	for (int start = 0; start < numInfos; start += kEventInfoChunkSize) {
+		const int count = min_c(numInfos - start, kEventInfoChunkSize);
+		if (user_memcpy(infos, userInfos + start,
+				sizeof(event_wait_info) * count) != B_OK) {
+			return B_BAD_ADDRESS;
+		}
+
+		for (int i = 0; i < count; i++) {
+			status_t error;
+			if (infos[i].events > 0) {
+				error = eventQueue->Select(infos[i].object, infos[i].type,
+					&infos[i].events, infos[i].user_data);
+			} else if (infos[i].events < 0) {
+				uint32 selectedEvents = 0;
+				error = eventQueue->Query(infos[i].object, infos[i].type,
+					&selectedEvents, &infos[i].user_data);
+				if (error == B_OK)
+					infos[i].events = selectedEvents;
+			} else /* == 0 */ {
+				error = eventQueue->Deselect(infos[i].object, infos[i].type);
+			}
+
+			if (error != B_OK) {
+				infos[i].events = error;
+				result = B_ERROR;
+			}
+		}
+
+		if (user_memcpy(userInfos + start, infos,
+				sizeof(event_wait_info) * count) != B_OK) {
+			return B_BAD_ADDRESS;
+		}
+	}
 
 	return result;
 }
@@ -703,9 +727,17 @@ _user_event_queue_wait(int queue, event_wait_info* userInfos, int numInfos,
 	if ((flags & (B_RELATIVE_TIMEOUT | B_ABSOLUTE_TIMEOUT)) == 0)
 		timeout = B_INFINITE_TIMEOUT;
 
+	// Fewer events than asked for may be returned at any time, so a larger
+	// count only means that the rest come with the next wait.
+	numInfos = min_c(numInfos, kMaxWaitInfos);
+
 	BStackOrHeapArray<event_wait_info, 16> infos(numInfos);
 	if (!infos.IsValid())
 		return B_NO_MEMORY;
+	if (numInfos > 0) {
+		// the padding is copied to userland too
+		memset(infos, 0, sizeof(event_wait_info) * numInfos);
+	}
 
 	file_descriptor* descriptor;
 	GET_QUEUE_FD_OR_RETURN(queue, false, descriptor);
@@ -717,9 +749,10 @@ _user_event_queue_wait(int queue, event_wait_info* userInfos, int numInfos,
 	if (result < 0)
 		return syscall_restart_handle_timeout_post(result, timeout);
 
+	// only the first result infos were filled in
 	status_t status = B_OK;
-	if (numInfos != 0)
-		status = user_memcpy(userInfos, infos, sizeof(event_wait_info) * numInfos);
+	if (result > 0)
+		status = user_memcpy(userInfos, infos, sizeof(event_wait_info) * result);
 
 	return status == B_OK ? result : status;
 }

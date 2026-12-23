@@ -151,7 +151,10 @@ InputServer::InputServer()
 	fMouseSettings(),
 	fChars(NULL),
 	fScreen(B_MAIN_SCREEN_ID),
+	fFrameLock("input server screen frame"),
 	fRotation(0),
+	fInternalPanelOn(true),
+	fTouchPressed(false),
 	fEventQueueLock("input server event queue"),
 	fReplicantMessenger(NULL),
 	fInputMethodWindow(NULL),
@@ -220,18 +223,26 @@ InputServer::_InitKeyboardMouseStates()
 	// find the center of the screen
 	// fMousePos is then set to the center of the screen.
 
-	fFrame = fScreen.Frame();
-	if (fFrame == BRect(0, 0, 0, 0))
-		fFrame = BRect(0, 0, 799, 599);
+	BRect frame = fScreen.Frame();
+	if (frame == BRect(0, 0, 0, 0))
+		frame = BRect(0, 0, 799, 599);
 
+	int32 rotation = 0;
 	BPrivate::BPrivateScreen* screen
 		= BPrivate::BPrivateScreen::Get(B_MAIN_SCREEN_ID.id);
 	if (screen != NULL) {
-		screen->GetRotation(&fRotation);
+		screen->GetRotation(&rotation);
 		BPrivate::BPrivateScreen::Put(screen);
 	}
-	fMousePos = BPoint((int32)((fFrame.right + 1) / 2),
-		(int32)((fFrame.bottom + 1) / 2));
+
+	{
+		// the event thread may already be running
+		BAutolock frameLock(fFrameLock);
+		fFrame = frame;
+		fRotation = rotation;
+		fMousePos = BPoint((int32)((fFrame.right + 1) / 2),
+			(int32)((fFrame.bottom + 1) / 2));
+	}
 
 	memset(&fKeyInfo, 0, sizeof(fKeyInfo));
 
@@ -583,15 +594,21 @@ InputServer::MessageReceived(BMessage* message)
 			int32 rotation;
 			if (message->FindInt32("rotation", &rotation) != B_OK)
 				rotation = 0;
+			fInternalPanelOn = message->GetBool("internal_panel_on", true);
 
-			if (frame == fFrame && rotation == fRotation)
-				break;
+			BPoint pos;
+			{
+				// the event thread reads these while it sanitizes events
+				BAutolock frameLock(fFrameLock);
+				if (frame == fFrame && rotation == fRotation)
+					break;
 
-			fRotation = rotation;
+				fRotation = rotation;
 
-			BPoint pos(fMousePos.x * frame.Width() / fFrame.Width(),
-				fMousePos.y * frame.Height() / fFrame.Height());
-			fFrame = frame;
+				pos.Set(fMousePos.x * frame.Width() / fFrame.Width(),
+					fMousePos.y * frame.Height() / fFrame.Height());
+				fFrame = frame;
+			}
 
 			BMessage set;
 			set.AddPoint("where", pos);
@@ -1254,6 +1271,10 @@ void
 InputServer::SetActiveMethod(BInputServerMethod* method)
 {
 	CALLED();
+	// fActiveMethod is guarded by gInputMethodListLocker, which the event
+	// loop holds while it filters through the active method.
+	BAutolock lock(gInputMethodListLocker);
+
 	if (fActiveMethod)
 		fActiveMethod->fOwner->MethodActivated(false);
 
@@ -1261,6 +1282,28 @@ InputServer::SetActiveMethod(BInputServerMethod* method)
 
 	if (fActiveMethod)
 		fActiveMethod->fOwner->MethodActivated(true);
+}
+
+
+BRect
+InputServer::ScreenFrame()
+{
+	BAutolock frameLock(fFrameLock);
+	return fFrame;
+}
+
+
+/*!	Called by the add-on manager with gInputMethodListLocker held, before
+	\a method is deleted: falls back to the keymap method if \a method is
+	the active one.
+*/
+void
+InputServer::MethodRemoved(BInputServerMethod* method)
+{
+	BAutolock lock(gInputMethodListLocker);
+
+	if (fActiveMethod == method)
+		SetActiveMethod(&gKeymapMethod);
 }
 
 
@@ -1668,8 +1711,11 @@ InputServer::_UpdateMouseAndKeys(EventList& events)
 			case B_MOUSE_DOWN:
 			case B_MOUSE_UP:
 			case B_MOUSE_MOVED:
+			{
+				BAutolock frameLock(fFrameLock);
 				event->FindPoint("where", &fMousePos);
 				break;
+			}
 
 			case B_KEY_DOWN:
 			case B_UNMAPPED_KEY_DOWN:
@@ -1730,6 +1776,18 @@ InputServer::_SanitizeEvents(EventList& events)
 {
 	CALLED();
 
+	// Take a snapshot of the screen state; the looper changes it when the
+	// screen configuration changes.
+	BPoint mousePos;
+	BRect screenFrame;
+	int32 rotation;
+	{
+		BAutolock frameLock(fFrameLock);
+		mousePos = fMousePos;
+		screenFrame = fFrame;
+		rotation = fRotation;
+	}
+
 	for (int32 index = 0; BMessage* event = (BMessage*)events.ItemAt(index);
 			index++) {
 		switch (event->what) {
@@ -1750,8 +1808,8 @@ InputServer::_SanitizeEvents(EventList& events)
 
 				if (event->FindInt32("x", &x) == B_OK
 					&& event->FindInt32("y", &y) == B_OK) {
-					where.x = fMousePos.x + x;
-					where.y = fMousePos.y - y;
+					where.x = mousePos.x + x;
+					where.y = mousePos.y - y;
 
 					event->RemoveName("x");
 					event->RemoveName("y");
@@ -1762,6 +1820,19 @@ InputServer::_SanitizeEvents(EventList& events)
 						"\n", where.x, where.y, x, y));
 				} else if (event->FindFloat("x", &absX) == B_OK
 					&& event->FindFloat("y", &absY) == B_OK) {
+					if (event->GetBool("be:built_in_touch_screen", false)) {
+						// The picture of a dark panel is on another display,
+						// where its touch positions mean nothing. A touch that
+						// began while it was on still gets its release.
+						if (!fInternalPanelOn && !fTouchPressed) {
+							events.RemoveItemAt(index);
+							delete event;
+							index--;
+							continue;
+						}
+						fTouchPressed = event->GetInt32("buttons", 0) != 0;
+					}
+
 					// The device gives us absolute screen coords in range 0..1;
 					// convert them to absolute screen position
 					// (the message is supposed to contain the original
@@ -1770,7 +1841,7 @@ InputServer::_SanitizeEvents(EventList& events)
 					// turns.
 					float deviceX = absX;
 					float deviceY = absY;
-					switch (fRotation) {
+					switch (rotation) {
 						case 90:
 							absX = deviceY;
 							absY = 1 - deviceX;
@@ -1784,8 +1855,8 @@ InputServer::_SanitizeEvents(EventList& events)
 							absY = deviceX;
 							break;
 					}
-					where.x = absX * fFrame.Width();
-					where.y = absY * fFrame.Height();
+					where.x = absX * screenFrame.Width();
+					where.y = absY * screenFrame.Height();
 
 					event->RemoveName("x");
 					event->RemoveName("y");
@@ -1798,7 +1869,7 @@ InputServer::_SanitizeEvents(EventList& events)
 				// point to the message.
 				where.x = roundf(where.x);
 				where.y = roundf(where.y);
-				where.ConstrainTo(fFrame);
+				where.ConstrainTo(screenFrame);
 				if (event->ReplacePoint("where", where) != B_OK)
 					event->AddPoint("where", where);
 
@@ -1836,12 +1907,20 @@ InputServer::_MethodizeEvents(EventList& events)
 {
 	CALLED();
 
-	if (fActiveMethod == NULL)
-		return true;
+	{
+		// Hold the method list lock while the active method is used, so
+		// that it cannot be removed and unloaded under us. The add-on
+		// manager takes its own lock before this one, never the other way
+		// round, and this thread holds no other lock here.
+		BAutolock methodLock(gInputMethodListLocker);
 
-	int32 count = events.CountItems();
-	for (int32 i = 0; i < count;) {
-		_FilterEvent(fActiveMethod, events, i, count);
+		if (fActiveMethod == NULL)
+			return true;
+
+		int32 count = events.CountItems();
+		for (int32 i = 0; i < count;) {
+			_FilterEvent(fActiveMethod, events, i, count);
+		}
 	}
 
 	{
@@ -2010,8 +2089,13 @@ InputServer::_DispatchEvent(BMessage* event)
 		case B_MOUSE_DOWN:
 		case B_MOUSE_UP:
 			if (fCursorBuffer) {
-				atomic_set((int32*)&fCursorBuffer->pos, (uint32)fMousePos.x << 16UL
-					| ((uint32)fMousePos.y & 0xffff));
+				BPoint mousePos;
+				{
+					BAutolock frameLock(fFrameLock);
+					mousePos = fMousePos;
+				}
+				atomic_set((int32*)&fCursorBuffer->pos,
+					(uint32)mousePos.x << 16UL | ((uint32)mousePos.y & 0xffff));
 				if (atomic_or(&fCursorBuffer->read, 1) == 0)
 					release_sem(fCursorSem);
         	}

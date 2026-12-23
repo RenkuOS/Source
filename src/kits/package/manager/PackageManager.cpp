@@ -404,6 +404,7 @@ BPackageManager::_UninstallPackages(PackageList& foundPackages)
 {
 	InstalledRepository& installationRepository = InstallationRepository();
 	status_t error;
+	int32 requestedCount = foundPackages.CountItems();
 	int32 disabledCount = 0;
 	for (;;) {
 		// Determine the inverse base package closure for the found packages
@@ -471,6 +472,8 @@ BPackageManager::_UninstallPackages(PackageList& foundPackages)
 			break;
 	}
 
+	_CheckSystemPackagesKept(foundPackages, requestedCount);
+
 	for (;;) {
 		error = fSolver->VerifyInstallation(BSolver::B_VERIFY_ALLOW_UNINSTALL);
 		if (error != B_OK)
@@ -531,6 +534,43 @@ BPackageManager::_UninstallPackages(PackageList& foundPackages)
 				autoInstalled) != B_OK) {
 			fUserInteractionHandler->Warn(B_OK, B_TRANSLATE("Failed to write "
 				"the list of auto-installed packages"));
+		}
+	}
+}
+
+
+void
+BPackageManager::_CheckSystemPackagesKept(const PackageList& packages,
+	int32 requestedCount)
+{
+	// Removing the system package or the boot loader leaves a system that
+	// does not boot, so never do that, whatever else it is a consequence of.
+	static const char* const kSystemPackages[] = { "haiku", "haiku_loader" };
+
+	if (InstallationRepository().Location()
+			!= B_PACKAGE_INSTALLATION_LOCATION_SYSTEM) {
+		return;
+	}
+
+	for (int32 i = 0; BSolverPackage* package = packages.ItemAt(i); i++) {
+		for (size_t k = 0; k < B_COUNT_OF(kSystemPackages); k++) {
+			if (package->Name() != kSystemPackages[k])
+				continue;
+
+			BString requested;
+			for (int32 j = 0; j < requestedCount; j++) {
+				if (j > 0)
+					requested << ", ";
+				requested << '"' << packages.ItemAt(j)->Name() << '"';
+			}
+
+			if (i < requestedCount) {
+				DIE("Not uninstalling %s: the system does not boot without "
+					"\"%s\"", requested.String(), package->Name().String());
+			}
+			DIE("Not uninstalling %s: the system package \"%s\" would have "
+				"to go as well, and the system would no longer boot",
+				requested.String(), package->Name().String());
 		}
 	}
 }

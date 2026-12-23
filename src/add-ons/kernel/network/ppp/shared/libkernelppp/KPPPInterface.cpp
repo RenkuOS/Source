@@ -25,7 +25,10 @@
 #include <cstring>
 #include <arpa/inet.h>
 
+#include <unistd.h>
+
 #include <ByteOrder.h>
+#include <kernel.h>
 #include <net_buffer.h>
 #include <net_stack.h>
 #include <ppp_device.h>
@@ -403,6 +406,73 @@ KPPPInterface::PacketOverhead() const
 }
 
 
+/*!	\brief Copies what the caller of Control() passed: with \a fromUser, from
+	userland, checked; otherwise it is kernel memory.
+*/
+static status_t
+ppp_copy_in(void *to, const void *from, size_t size, bool fromUser)
+{
+	if (from == NULL)
+		return B_BAD_VALUE;
+	if (!fromUser) {
+		memcpy(to, from, size);
+		return B_OK;
+	}
+	if (!IS_USER_ADDRESS(from) || user_memcpy(to, from, size) != B_OK)
+		return B_BAD_ADDRESS;
+	return B_OK;
+}
+
+
+//!	The counterpart of ppp_copy_in(): gives a result back to the caller.
+static status_t
+ppp_copy_out(void *to, const void *from, size_t size, bool fromUser)
+{
+	if (to == NULL)
+		return B_BAD_VALUE;
+	if (!fromUser) {
+		memcpy(to, from, size);
+		return B_OK;
+	}
+	if (!IS_USER_ADDRESS(to) || user_memcpy(to, from, size) != B_OK)
+		return B_BAD_ADDRESS;
+	return B_OK;
+}
+
+
+//!	The ops that only report something: anyone may use them.
+static bool
+ppp_is_query_op(uint32 op)
+{
+	switch (op) {
+		case PPPC_GET_INTERFACE_INFO:
+		case PPPC_GET_STATISTICS:
+		case PPPC_HAS_INTERFACE_SETTINGS:
+		case PPPC_GET_DEVICE_INFO:
+		case PPPC_GET_PROTOCOL_INFO:
+		case PPPC_GET_SIMPLE_HANDLER_INFO:
+			return true;
+	}
+	return false;
+}
+
+
+//!	The ops that write their result to the data they were given.
+static bool
+ppp_has_output(uint32 op)
+{
+	switch (op) {
+		case PPPC_GET_INTERFACE_INFO:
+		case PPPC_GET_STATISTICS:
+		case PPPC_GET_DEVICE_INFO:
+		case PPPC_GET_PROTOCOL_INFO:
+		case PPPC_GET_SIMPLE_HANDLER_INFO:
+			return true;
+	}
+	return false;
+}
+
+
 /*!	\brief Allows accessing additional functions.
 
 	This is normally called by userland apps to get information about the interface.
@@ -424,13 +494,21 @@ KPPPInterface::Control(uint32 op, void *data, size_t length)
 {
 	TRACE("%s:%s\n", __FILE__, __func__);
 
-        control_net_module_args* args = (control_net_module_args*)data;
-        if (op != NET_STACK_CONTROL_NET_MODULE) {
+	if (op != NET_STACK_CONTROL_NET_MODULE || data == NULL) {
 		dprintf("unknow op!!\n");
 		return B_BAD_VALUE;
 	}
 
-	switch (args->op) {
+	// The ioctl() argument comes here as it is: from userland, every pointer
+	// in it and behind it is userland memory, read and written only by copy.
+	const bool fromUser = IS_USER_ADDRESS(data);
+
+	control_net_module_args args;
+	status_t status = ppp_copy_in(&args, data, sizeof(args), fromUser);
+	if (status != B_OK)
+		return status;
+
+	switch (args.op) {
 		case PPPC_COUNT_INTERFACES:
 		{
 			// should be implepented
@@ -442,286 +520,210 @@ KPPPInterface::Control(uint32 op, void *data, size_t length)
 		case PPPC_GET_INTERFACES:
 		{
 			dprintf("PPPC_GET_INTERFACES\n");
-			ppp_get_interfaces_info* info = (ppp_get_interfaces_info*)args->data;
-			dprintf("info->interfaces: %p\n", info->interfaces);
-			*(info->interfaces) = 1;
-			info->resultCount = 1;
+			ppp_get_interfaces_info info;
+			if (args.length < sizeof(info))
+				return B_ERROR;
+			status = ppp_copy_in(&info, args.data, sizeof(info), fromUser);
+			if (status != B_OK)
+				return status;
 
-			return B_OK;
+			info.resultCount = 0;
+			if (info.count > 0) {
+				ppp_interface_id id = 1;
+				status = ppp_copy_out(info.interfaces, &id, sizeof(id),
+					fromUser);
+				if (status != B_OK)
+					return status;
+				info.resultCount = 1;
+			}
+
+			return ppp_copy_out(args.data, &info, sizeof(info), fromUser);
 		}
 
 		case PPPC_CONTROL_INTERFACE:
 		{
 			dprintf("PPPC_CONTROL_INTERFACE\n");
-			ppp_control_info* control = (ppp_control_info*)args->data;
+			ppp_control_info control;
+			if (args.length < sizeof(control))
+				return B_ERROR;
+			status = ppp_copy_in(&control, args.data, sizeof(control),
+				fromUser);
+			if (status != B_OK)
+				return status;
 
-			switch (control->op) {
-			case PPPC_GET_INTERFACE_INFO:
-			{
-				dprintf("PPPC_GET_INTERFACE_INFO\n");
-				if (control->length < sizeof(ppp_interface_info_t) || !control->data) {
-					dprintf("size wrong!\n");
-					return B_ERROR;
-				}
+			return _ControlInterface(control, fromUser);
+		}
 
-				ppp_interface_info *info = (ppp_interface_info*) control->data;
-				dprintf("info addr:%p\n", info);
-				memset(info, 0, sizeof(ppp_interface_info_t));
-				if (Name())
-					strncpy(info->name, Name(), PPP_HANDLER_NAME_LENGTH_LIMIT);
+		default:
+			// The interface ops are only taken inside PPPC_CONTROL_INTERFACE:
+			// here, they used to work on the ioctl() argument itself.
+			dprintf("bad ppp_interface_control!\n");
+			return B_BAD_VALUE;
+	}
 
-				if (Ifnet())
-					info->if_unit = Ifnet()->index;
-				else
-					info->if_unit = -1;
-				info->mode = Mode();
-				info->state = State();
-				info->phase = Phase();
-				info->localAuthenticationStatus =
-					StateMachine().LocalAuthenticationStatus();
-				info->peerAuthenticationStatus =
-					StateMachine().PeerAuthenticationStatus();
-				info->localPFCState = LocalPFCState();
-				info->peerPFCState = PeerPFCState();
-				info->pfcOptions = PFCOptions();
-				info->protocolsCount = CountProtocols();
-				info->optionHandlersCount = LCP().CountOptionHandlers();
-				info->LCPExtensionsCount = 0;
-				info->childrenCount = CountChildren();
-				info->MRU = MRU();
-				info->interfaceMTU = InterfaceMTU();
-				info->connectAttempt = fConnectAttempt;
-				info->connectRetriesLimit = fConnectRetriesLimit;
-				info->connectRetryDelay = ConnectRetryDelay();
-				info->reconnectDelay = ReconnectDelay();
-				info->connectedSince = ConnectedSince();
-				info->idleSince = IdleSince();
-				info->disconnectAfterIdleSince = DisconnectAfterIdleSince();
-				info->doesConnectOnDemand = DoesConnectOnDemand();
-				info->doesAutoReconnect = DoesAutoReconnect();
-				info->hasDevice = Device();
-				info->isMultilink = IsMultilink();
-				info->hasParent = Parent();
-				break;
-			}
+	return B_OK;
+}
 
-			case PPPC_SET_USERNAME:
-			{
-				dprintf("PPPC_SET_USERNAME\n");
-				if (control->length > PPP_HANDLER_NAME_LENGTH_LIMIT || !control->data) {
-					dprintf("size wrong!\n");
-					return B_ERROR;
-				}
 
-				MutexLocker locker(fLock);
-				// login information can only be changed before we authenticate
-				if (Phase() >= PPP_AUTHENTICATION_PHASE)
-					return B_NOT_ALLOWED;
+/*!	\brief Does what one ppp_control_info asks, for the interface or one of
+	its handlers.
 
-				free(fUsername);
-				fUsername = control->data ? strdup((const char*) control->data) : strdup("");
-				dprintf("set ppp user name to %s\n", fUsername);
+	Its data is copied into the kernel, and back for the ops that give a
+	result. From userland, all but the query ops need root.
+*/
+status_t
+KPPPInterface::_ControlInterface(const ppp_control_info& control, bool fromUser)
+{
+	uint32 op = control.op;
+	void *data = control.data;
+	size_t length = control.length;
 
-				break;
-			}
+	// the handler ops pass the op and data of the handler in another
+	// ppp_control_info
+	ppp_control_info handlerControl;
+	bool isHandlerOp = false;
+	switch (control.op) {
+		case PPPC_CONTROL_DEVICE:
+		case PPPC_CONTROL_PROTOCOL:
+		case PPPC_CONTROL_OPTION_HANDLER:
+		case PPPC_CONTROL_LCP_EXTENSION:
+		case PPPC_CONTROL_CHILD:
+		{
+			if (length < sizeof(handlerControl) || data == NULL)
+				return B_ERROR;
+			status_t status = ppp_copy_in(&handlerControl, data,
+				sizeof(handlerControl), fromUser);
+			if (status != B_OK)
+				return status;
 
-			case PPPC_SET_PASSWORD:
-			{
-				dprintf("PPPC_SET_PASSWORD\n");
-				if (control->length > PPP_HANDLER_NAME_LENGTH_LIMIT || !control->data) {
-					dprintf("size wrong!\n");
-					return B_ERROR;
-				}
+			isHandlerOp = true;
+			op = handlerControl.op;
+			data = handlerControl.data;
+			length = handlerControl.length;
+			break;
+		}
+	}
 
-				MutexLocker locker(fLock);
-				// login information can only be changed before we authenticate
-				if (Phase() >= PPP_AUTHENTICATION_PHASE)
-					return B_NOT_ALLOWED;
+	if (fromUser && !ppp_is_query_op(op) && geteuid() != 0)
+		return B_NOT_ALLOWED;
 
-				free(fPassword);
-				fPassword = control->data ? strdup((const char*) control->data) : strdup("");
-				dprintf("set ppp password to %s!\n", fPassword);
-				break;
-			}
+	// The settings hold pointers of their own: not to be followed in userland
+	if (fromUser && op == PPPC_HAS_INTERFACE_SETTINGS)
+		return B_NOT_SUPPORTED;
 
-			case PPPC_SET_ASK_BEFORE_CONNECTING:
-			{
-				dprintf("PPPC_SET_ASK_BEFORE_CONNECTING\n");
-				if (control->length < sizeof(uint32) || !control->data) {
-					dprintf("size wrong!\n");
-					return B_ERROR;
-				}
+	// Every op works on a structure of at most _PPP_INFO_T_SIZE_ bytes, or a
+	// name: it is used from a kernel copy, NUL terminated for the names.
+	// (uint64 for the alignment of the structures)
+	uint64 alignedBuffer[(_PPP_INFO_T_SIZE_ + 1 + 7) / 8];
+	char *buffer = (char*)alignedBuffer;
+	void *kernelData = NULL;
+	size_t kernelLength = 0;
+	if (data != NULL) {
+		kernelLength = min_c(length, (size_t)_PPP_INFO_T_SIZE_);
+		if (fromUser) {
+			status_t status = ppp_copy_in(buffer, data, kernelLength, true);
+			if (status != B_OK)
+				return status;
+			buffer[kernelLength] = '\0';
+			kernelData = buffer;
+		} else {
+			// in the kernel, the settings are passed as they are
+			kernelData = data;
+			kernelLength = length;
+		}
+	}
 
-				SetAskBeforeConnecting(*((uint32*)control->data));
-				dprintf("goto PPPC_SET_ASK_BEFORE_CONNECTING here!\n");
-				break;
-			}
-
-			case PPPC_GET_STATISTICS:
-			{
-				dprintf("PPPC_GET_STATISTICS\n");
-				if (control->length < sizeof(ppp_statistics) || !control->data) {
-					dprintf("size wrong!\n");
-					return B_ERROR;
-				}
-
-				dprintf("should PPPC_GET_STATISTICS here!\n");
-
-				memcpy(control->data, &fStatistics, sizeof(ppp_statistics));
-				break;
-			}
-
-			case PPPC_HAS_INTERFACE_SETTINGS:
-			{
-				dprintf("PPPC_HAS_INTERFACE_SETTINGS\n");
-				if (control->length < sizeof(driver_settings) || !control->data) {
-					dprintf("size wrong!\n");
-					return B_ERROR;
-				}
-
-				dprintf("should PPPC_HAS_INTERFACE_SETTINGS here!\n");
-
-				if (equal_interface_settings(Settings(), (driver_settings*)control->data))
-					return B_OK;
-				else
-					return B_ERROR;
-				break;
-
-			}
-
-			case PPPC_ENABLE_REPORTS:
-			{
-				dprintf("PPPC_ENABLE_REPORTS\n");
-				if (control->length < sizeof(ppp_report_request) || !control->data) {
-					dprintf("size wrong!\n");
-					return B_ERROR;
-				}
-
-				dprintf("should PPPC_ENABLE_REPORTS here!\n");
-
-				MutexLocker locker(fLock);
-				ppp_report_request *request = (ppp_report_request*) control->data;
-				// first, we send an initial state report
-				if (request->type == PPP_CONNECTION_REPORT) {
-					ppp_report_packet report;
-					report.type = PPP_CONNECTION_REPORT;
-					report.code = StateMachine().fLastConnectionReportCode;
-					report.length = sizeof(fID);
-					KPPPReportManager::SendReport(request->thread, &report);
-					if (request->flags & PPP_REMOVE_AFTER_REPORT)
-						return B_OK;
-				}
-				ReportManager().EnableReports(request->type, request->thread,
-					request->flags);
-				break;
-			}
-
-			case PPPC_DISABLE_REPORTS:
-			{
-				dprintf("PPPC_DISABLE_REPORTS\n");
-				if (control->length < sizeof(ppp_report_request) || !control->data) {
-					dprintf("size wrong!\n");
-					return B_ERROR;
-				}
-
-				dprintf("should PPPC_DISABLE_REPORTS here!\n");
-
-				ppp_report_request *request = (ppp_report_request*) control->data;
-				ReportManager().DisableReports(request->type, request->thread);
-				break;
-			}
-
+	status_t status;
+	if (!isHandlerOp)
+		status = _InterfaceControl(op, kernelData, kernelLength);
+	else {
+		switch (control.op) {
 			case PPPC_CONTROL_DEVICE:
-			{
 				dprintf("PPPC_CONTROL_DEVICE\n");
-				if (control->length < sizeof(ppp_control_info) || !control->data)
-					return B_ERROR;
-
-				ppp_control_info *controlInfo = (ppp_control_info*) control->data;
-				if (controlInfo->index != 0 || !Device()) {
+				if (handlerControl.index != 0 || !Device()) {
 					dprintf("index is 0 or no Device\n");
 					return B_BAD_INDEX;
 				}
-
-				return Device()->Control(controlInfo->op, controlInfo->data, controlInfo->length);
-			}
+				status = Device()->Control(op, kernelData, kernelLength);
+				break;
 
 			case PPPC_CONTROL_PROTOCOL:
 			{
 				dprintf("PPPC_CONTROL_PROTOCOL\n");
-				if (control->length < sizeof(ppp_control_info) || !control->data)
-					return B_ERROR;
-
-				ppp_control_info *controlInfo = (ppp_control_info*) control->data;
-				KPPPProtocol *protocol = ProtocolAt(controlInfo->index);
+				KPPPProtocol *protocol = ProtocolAt(handlerControl.index);
 				if (!protocol)
 					return B_BAD_INDEX;
-
-				return protocol->Control(controlInfo->op, controlInfo->data, controlInfo->length);
+				status = protocol->Control(op, kernelData, kernelLength);
+				break;
 			}
 
 			case PPPC_CONTROL_OPTION_HANDLER:
 			{
 				dprintf("PPPC_CONTROL_OPTION_HANDLER\n");
-				if (control->length < sizeof(ppp_control_info) || !control->data)
-					return B_ERROR;
-
-				ppp_control_info *controlInfo = (ppp_control_info*) control->data;
-				KPPPOptionHandler *optionHandler = LCP().OptionHandlerAt(controlInfo->index);
+				KPPPOptionHandler *optionHandler
+					= LCP().OptionHandlerAt(handlerControl.index);
 				if (!optionHandler) {
 					dprintf("optionHandler no avail\n");
 					return B_BAD_INDEX;
 				}
-
-				return optionHandler->Control(controlInfo->op, controlInfo->data,
-					controlInfo->length);
+				status = optionHandler->Control(op, kernelData, kernelLength);
+				break;
 			}
 
 			case PPPC_CONTROL_LCP_EXTENSION:
 			{
 				dprintf("PPPC_CONTROL_LCP_EXTENSION\n");
-				if (control->length < sizeof(ppp_control_info) || !control->data)
-					return B_ERROR;
-
-				ppp_control_info *controlInfo = (ppp_control_info*) control->data;
-				KPPPLCPExtension *lcpExtension = LCP().LCPExtensionAt(controlInfo->index);
+				KPPPLCPExtension *lcpExtension
+					= LCP().LCPExtensionAt(handlerControl.index);
 				if (!lcpExtension)
 					return B_BAD_INDEX;
-
-				return lcpExtension->Control(controlInfo->op, controlInfo->data,
-					controlInfo->length);
+				status = lcpExtension->Control(op, kernelData, kernelLength);
+				break;
 			}
 
 			case PPPC_CONTROL_CHILD:
+			default:
 			{
 				dprintf("PPPC_CONTROL_CHILD\n");
-				if (control->length < sizeof(ppp_control_info) || !control->data)
-					return B_ERROR;
-
-				ppp_control_info *controlInfo = (ppp_control_info*) control->data;
-				KPPPInterface *child = ChildAt(controlInfo->index);
+				KPPPInterface *child = ChildAt(handlerControl.index);
 				if (!child)
 					return B_BAD_INDEX;
-
-				return child->Control(controlInfo->op, controlInfo->data, controlInfo->length);
+				// like the handlers, on the copy
+				status = child->_InterfaceControl(op, kernelData,
+					kernelLength);
+				break;
 			}
-
-			default :
-				return B_ERROR;
 		}
+	}
 
-			return B_OK;
-		}
+	if (status == B_OK && fromUser && kernelData != NULL && ppp_has_output(op))
+		status = ppp_copy_out(data, kernelData, kernelLength, true);
 
+	return status;
+}
+
+
+/*!	\brief The interface ops of Control(), on kernel memory: \a data was
+	copied by _ControlInterface().
+*/
+status_t
+KPPPInterface::_InterfaceControl(uint32 op, void *data, size_t length)
+{
+	switch (op) {
 		case PPPC_GET_INTERFACE_INFO:
 		{
-			if (length < sizeof(ppp_interface_info_t) || !data)
+			dprintf("PPPC_GET_INTERFACE_INFO\n");
+			if (length < sizeof(ppp_interface_info_t) || !data) {
+				dprintf("size wrong!\n");
 				return B_ERROR;
+			}
 
 			ppp_interface_info *info = (ppp_interface_info*) data;
+			dprintf("info addr:%p\n", info);
 			memset(info, 0, sizeof(ppp_interface_info_t));
 			if (Name())
 				strncpy(info->name, Name(), PPP_HANDLER_NAME_LENGTH_LIMIT);
+
 			if (Ifnet())
 				info->if_unit = Ifnet()->index;
 			else
@@ -759,8 +761,11 @@ KPPPInterface::Control(uint32 op, void *data, size_t length)
 
 		case PPPC_SET_USERNAME:
 		{
-			if (!data)
+			dprintf("PPPC_SET_USERNAME\n");
+			if (length > PPP_HANDLER_NAME_LENGTH_LIMIT || !data) {
+				dprintf("size wrong!\n");
 				return B_ERROR;
+			}
 
 			MutexLocker locker(fLock);
 			// login information can only be changed before we authenticate
@@ -769,13 +774,18 @@ KPPPInterface::Control(uint32 op, void *data, size_t length)
 
 			free(fUsername);
 			fUsername = data ? strdup((const char*) data) : strdup("");
+			dprintf("set ppp user name to %s\n", fUsername);
+
 			break;
 		}
 
 		case PPPC_SET_PASSWORD:
 		{
-			if (!data)
+			dprintf("PPPC_SET_PASSWORD\n");
+			if (length > PPP_HANDLER_NAME_LENGTH_LIMIT || !data) {
+				dprintf("size wrong!\n");
 				return B_ERROR;
+			}
 
 			MutexLocker locker(fLock);
 			// login information can only be changed before we authenticate
@@ -784,15 +794,22 @@ KPPPInterface::Control(uint32 op, void *data, size_t length)
 
 			free(fPassword);
 			fPassword = data ? strdup((const char*) data) : strdup("");
+			dprintf("set ppp password\n");
 			break;
 		}
 
 		case PPPC_SET_ASK_BEFORE_CONNECTING:
-			if (length < sizeof(uint32) || !data)
+		{
+			dprintf("PPPC_SET_ASK_BEFORE_CONNECTING\n");
+			if (length < sizeof(uint32) || !data) {
+				dprintf("size wrong!\n");
 				return B_ERROR;
+			}
 
 			SetAskBeforeConnecting(*((uint32*)data));
+			dprintf("goto PPPC_SET_ASK_BEFORE_CONNECTING here!\n");
 			break;
+		}
 
 		case PPPC_SET_MRU:
 			if (length < sizeof(uint32) || !data)
@@ -815,20 +832,47 @@ KPPPInterface::Control(uint32 op, void *data, size_t length)
 			SetAutoReconnect(*((uint32*)data));
 			break;
 
-		case PPPC_HAS_INTERFACE_SETTINGS:
-			if (length < sizeof(driver_settings) || !data)
+		case PPPC_GET_STATISTICS:
+		{
+			dprintf("PPPC_GET_STATISTICS\n");
+			if (length < sizeof(ppp_statistics) || !data) {
+				dprintf("size wrong!\n");
 				return B_ERROR;
+			}
 
-			if (equal_interface_settings(Settings(), (driver_settings*) data))
+			dprintf("should PPPC_GET_STATISTICS here!\n");
+
+			memcpy(data, &fStatistics, sizeof(ppp_statistics));
+			break;
+		}
+
+		case PPPC_HAS_INTERFACE_SETTINGS:
+		{
+			dprintf("PPPC_HAS_INTERFACE_SETTINGS\n");
+			if (length < sizeof(driver_settings) || !data) {
+				dprintf("size wrong!\n");
+				return B_ERROR;
+			}
+
+			dprintf("should PPPC_HAS_INTERFACE_SETTINGS here!\n");
+
+			if (equal_interface_settings(Settings(), (driver_settings*)data))
 				return B_OK;
 			else
 				return B_ERROR;
 			break;
 
+		}
+
 		case PPPC_ENABLE_REPORTS:
 		{
-			if (length < sizeof(ppp_report_request) || !data)
+			dprintf("PPPC_ENABLE_REPORTS\n");
+			if (length < sizeof(ppp_report_request) || !data) {
+				dprintf("size wrong!\n");
 				return B_ERROR;
+			}
+
+			dprintf("should PPPC_ENABLE_REPORTS here!\n");
 
 			MutexLocker locker(fLock);
 			ppp_report_request *request = (ppp_report_request*) data;
@@ -849,90 +893,21 @@ KPPPInterface::Control(uint32 op, void *data, size_t length)
 
 		case PPPC_DISABLE_REPORTS:
 		{
-			if (length < sizeof(ppp_report_request) || !data)
+			dprintf("PPPC_DISABLE_REPORTS\n");
+			if (length < sizeof(ppp_report_request) || !data) {
+				dprintf("size wrong!\n");
 				return B_ERROR;
+			}
+
+			dprintf("should PPPC_DISABLE_REPORTS here!\n");
 
 			ppp_report_request *request = (ppp_report_request*) data;
 			ReportManager().DisableReports(request->type, request->thread);
 			break;
 		}
 
-		case PPPC_GET_STATISTICS:
-			if (length < sizeof(ppp_statistics) || !data)
-				return B_ERROR;
-
-			memcpy(data, &fStatistics, sizeof(ppp_statistics));
-			break;
-
-		case PPPC_CONTROL_DEVICE:
-		{
-			if (length < sizeof(ppp_control_info) || !data)
-				return B_ERROR;
-
-			ppp_control_info *control = (ppp_control_info*) data;
-			if (control->index != 0 || !Device())
-				return B_BAD_INDEX;
-
-			return Device()->Control(control->op, control->data, control->length);
-		}
-
-		case PPPC_CONTROL_PROTOCOL:
-		{
-			if (length < sizeof(ppp_control_info) || !data)
-				return B_ERROR;
-
-			ppp_control_info *control = (ppp_control_info*) data;
-			KPPPProtocol *protocol = ProtocolAt(control->index);
-			if (!protocol)
-				return B_BAD_INDEX;
-
-			return protocol->Control(control->op, control->data, control->length);
-		}
-
-		case PPPC_CONTROL_OPTION_HANDLER:
-		{
-			if (length < sizeof(ppp_control_info) || !data)
-				return B_ERROR;
-
-			ppp_control_info *control = (ppp_control_info*) data;
-			KPPPOptionHandler *optionHandler = LCP().OptionHandlerAt(control->index);
-			if (!optionHandler)
-				return B_BAD_INDEX;
-
-			return optionHandler->Control(control->op, control->data,
-				control->length);
-		}
-
-		case PPPC_CONTROL_LCP_EXTENSION:
-		{
-			if (length < sizeof(ppp_control_info) || !data)
-				return B_ERROR;
-
-			ppp_control_info *control = (ppp_control_info*) data;
-			KPPPLCPExtension *lcpExtension = LCP().LCPExtensionAt(control->index);
-			if (!lcpExtension)
-				return B_BAD_INDEX;
-
-			return lcpExtension->Control(control->op, control->data,
-				control->length);
-		}
-
-		case PPPC_CONTROL_CHILD:
-		{
-			if (length < sizeof(ppp_control_info) || !data)
-				return B_ERROR;
-
-			ppp_control_info *control = (ppp_control_info*) data;
-			KPPPInterface *child = ChildAt(control->index);
-			if (!child)
-				return B_BAD_INDEX;
-
-			return child->Control(control->op, control->data, control->length);
-		}
-
 		default:
-			dprintf("bad ppp_interface_control!\n");
-			return B_BAD_VALUE;
+			return B_ERROR;
 	}
 
 	return B_OK;

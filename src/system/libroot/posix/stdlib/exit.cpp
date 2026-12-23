@@ -15,6 +15,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #include <new>
 
@@ -295,8 +296,26 @@ abort()
 		debugger("abort() called");
 	}
 
+	// SIGABRT being blocked must not keep it from being delivered.
+	sigset_t abortSet;
+	sigemptyset(&abortSet);
+	sigaddset(&abortSet, SIGABRT);
+	sigprocmask(SIG_UNBLOCK, &abortSet, NULL);
+
 	raise(SIGABRT);
-	exit(EXIT_FAILURE);
+
+	// The handler returned, or SIGABRT is ignored: abort() must still
+	// terminate the process abnormally (POSIX). Restore the default action
+	// and raise SIGABRT again, as glibc and FreeBSD do.
+	struct sigaction defaultAction = {};
+	defaultAction.sa_handler = SIG_DFL;
+	sigemptyset(&defaultAction.sa_mask);
+	sigaction(SIGABRT, &defaultAction, NULL);
+	sigprocmask(SIG_UNBLOCK, &abortSet, NULL);
+	raise(SIGABRT);
+
+	// Not reached.
+	_exit(EXIT_FAILURE);
 }
 
 

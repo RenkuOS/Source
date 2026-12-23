@@ -155,7 +155,9 @@ _BMCMenuBar_::Instantiate(BMessage* data)
 void
 _BMCMenuBar_::AttachedToWindow()
 {
-	fMenuField = static_cast<BMenuField*>(Parent());
+	// A menu bar unarchived from another team's message may be attached
+	// without a menu field, or to another kind of view.
+	fMenuField = dynamic_cast<BMenuField*>(Parent());
 
 	// Don't cause the KeyMenuBar to change by being attached
 	BMenuBar* menuBar = Window()->KeyMenuBar();
@@ -174,7 +176,7 @@ _BMCMenuBar_::AttachedToWindow()
 void
 _BMCMenuBar_::Draw(BRect updateRect)
 {
-	if ((Flags() & B_SUPPORTS_LAYOUT) == 0) {
+	if ((Flags() & B_SUPPORTS_LAYOUT) == 0 && fMenuField != NULL) {
 		if (fFixedSize) {
 			// Set the width of the menu bar because the menu bar bounds may have
 			// been expanded by the selected menu item.
@@ -226,7 +228,7 @@ _BMCMenuBar_::FrameResized(float width, float height)
 	float diff = width - fPreviousWidth;
 	fPreviousWidth = width;
 
-	if (Window() != NULL && diff != 0) {
+	if (Window() != NULL && fMenuField != NULL && diff != 0) {
 		BRect dirty(fMenuField->Bounds());
 		if (diff > 0) {
 			// clean up the dirty right border of
@@ -298,7 +300,8 @@ _BMCMenuBar_::SetMaxContentWidth(float width)
 void
 _BMCMenuBar_::SetEnabled(bool enabled)
 {
-	fMenuField->SetEnabled(enabled);
+	if (fMenuField != NULL)
+		fMenuField->SetEnabled(enabled);
 
 	BMenuBar::SetEnabled(enabled);
 }

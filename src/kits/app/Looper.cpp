@@ -26,6 +26,7 @@
 #include <MessageQueue.h>
 #include <Messenger.h>
 #include <PropertyInfo.h>
+#include <TLS.h>
 
 #include <AppMisc.h>
 #include <AutoLocker.h>
@@ -55,6 +56,15 @@ enum {
 	BLOOPER_PROCESS_INTERNALLY = 0,
 	BLOOPER_HANDLER_BY_INDEX
 };
+
+// The buffer ReadMessageFromPort() hands to ConvertToMessage(), and its size,
+// in a TLS slot (ConvertToMessage() only gets the buffer).
+struct raw_message {
+	const void*	buffer;
+	ssize_t		size;
+};
+static int32 sRawMessageSlot = tls_allocate();
+
 
 static property_info sLooperPropInfo[] = {
 	{
@@ -1085,7 +1095,17 @@ BLooper::_task0_(void* arg)
 void*
 BLooper::ReadRawFromPort(int32* msgCode, bigtime_t timeout)
 {
+	ssize_t bufferSize;
+	return _ReadRawFromPort(msgCode, &bufferSize, timeout);
+}
+
+
+void*
+BLooper::_ReadRawFromPort(int32* msgCode, ssize_t* _bufferSize,
+	bigtime_t timeout)
+{
 	PRINT(("BLooper::ReadRawFromPort()\n"));
+	*_bufferSize = 0;
 	uint8* buffer = NULL;
 	ssize_t bufferSize;
 
@@ -1116,6 +1136,7 @@ BLooper::ReadRawFromPort(int32* msgCode, bigtime_t timeout)
 	PRINT(("BLooper::ReadRawFromPort() read: %.4s, %p (%d bytes)\n",
 		(char*)msgCode, buffer, bufferSize));
 
+	*_bufferSize = bufferSize;
 	return buffer;
 }
 
@@ -1127,11 +1148,19 @@ BLooper::ReadMessageFromPort(bigtime_t timeout)
 	int32 msgCode;
 	BMessage* message = NULL;
 
-	void* buffer = ReadRawFromPort(&msgCode, timeout);
+	ssize_t bufferSize;
+	void* buffer = _ReadRawFromPort(&msgCode, &bufferSize, timeout);
 	if (buffer == NULL)
 		return NULL;
 
+	// ConvertToMessage() only gets the buffer, but must not read past it:
+	// the data comes from whoever wrote to our port.
+	raw_message rawMessage = { buffer, bufferSize };
+	if (sRawMessageSlot >= 0)
+		tls_set(sRawMessageSlot, &rawMessage);
 	message = ConvertToMessage(buffer, msgCode);
+	if (sRawMessageSlot >= 0)
+		tls_set(sRawMessageSlot, NULL);
 	free(buffer);
 
 	PRINT(("BLooper::ReadMessageFromPort() done: %p\n", message));
@@ -1147,7 +1176,15 @@ BLooper::ConvertToMessage(void* buffer, int32 code)
 		return NULL;
 
 	BMessage* message = new BMessage();
-	if (message->Unflatten((const char*)buffer) != B_OK) {
+	status_t status;
+	const raw_message* rawMessage = NULL;
+	if (sRawMessageSlot >= 0)
+		rawMessage = (const raw_message*)tls_get(sRawMessageSlot);
+	if (rawMessage != NULL && buffer == rawMessage->buffer)
+		status = message->Unflatten(buffer, rawMessage->size);
+	else
+		status = message->Unflatten((const char*)buffer);
+	if (status != B_OK) {
 		PRINT(("BLooper::ConvertToMessage(): unflattening message failed\n"));
 		delete message;
 		message = NULL;

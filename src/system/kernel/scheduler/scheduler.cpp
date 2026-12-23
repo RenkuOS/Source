@@ -25,8 +25,10 @@
 #include <kscheduler.h>
 #include <listeners.h>
 #include <load_tracking.h>
+#include <safemode.h>
 #include <scheduler_defs.h>
 #include <smp.h>
+#include <team.h>
 #include <timer.h>
 #include <util/Random.h>
 
@@ -52,6 +54,7 @@ scheduler_mode_operations* gCurrentMode;
 
 bool gSingleCore;
 bool gTrackCoreLoad;
+bool gBurstScheduling;
 bool gTrackCPULoad;
 bool gSleeperPenalty = true;
 
@@ -784,6 +787,12 @@ scheduler_init()
 	if (result != B_OK)
 		panic("scheduler_init: failed to initialize scheduler\n");
 
+	// "scheduler_burst false" in the kernel settings brings back the old
+	// penalty, one priority level per used-up quantum, cancelled by sleeping
+	gBurstScheduling = get_safemode_boolean("scheduler_burst", true);
+	dprintf("scheduler: burst-based priority penalty %s\n",
+		gBurstScheduling ? "on" : "off");
+
 	scheduler_set_operation_mode(SCHEDULER_MODE_LOW_LATENCY);
 
 	// "scheduler_sleeper_penalty false" in the kernel settings stops
@@ -803,6 +812,21 @@ scheduler_init()
 		"Analyzes scheduler tracing information for a given thread.\n"
 		"  <thread>  - ID of the thread.\n", 0);
 #endif
+}
+
+
+/*!	Folds an exiting thread's CPU bursts into the average its creator passes
+	on to the threads and teams it starts later (ThreadData::Init()).
+*/
+void
+scheduler_on_thread_exit(Thread* thread, Team* creator)
+{
+	if (!gBurstScheduling || creator == NULL)
+		return;
+
+	bigtime_t burst = thread->scheduler_data->BurstForInheritance();
+	int64 average = atomic_get64(&creator->scheduler_child_burst);
+	atomic_set64(&creator->scheduler_child_burst, (average * 3 + burst) / 4);
 }
 
 
@@ -883,7 +907,7 @@ _user_estimate_max_scheduling_latency(thread_id id)
 	ThreadData* threadData = thread->scheduler_data;
 	CoreEntry* core = threadData->Core();
 	if (core == NULL)
-		core = &gCoreEntries[get_random<int32>() % gCoreCount];
+		core = &gCoreEntries[get_random<uint32>() % (uint32)gCoreCount];
 
 	int32 threadCount = core->ThreadCount();
 	if (core->CPUCount() > 0)
@@ -903,6 +927,12 @@ _user_estimate_max_scheduling_latency(thread_id id)
 status_t
 _user_set_scheduler_mode(int32 mode)
 {
+	// The scheduler mode is system-wide, so a jail must not change it.
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+	if (geteuid() != 0)
+		return B_PERMISSION_DENIED;
+
 	scheduler_mode schedulerMode = static_cast<scheduler_mode>(mode);
 	status_t error = scheduler_set_operation_mode(schedulerMode);
 	if (error == B_OK)

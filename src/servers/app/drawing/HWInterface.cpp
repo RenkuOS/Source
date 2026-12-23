@@ -16,7 +16,16 @@
 #include <unistd.h>
 
 #include <Autolock.h>
+
 #include <vesa/vesa_info.h>
+
+#if defined(__aarch64__)
+	// GCC's arm_neon.h trips -Werror=narrowing in C++
+#	pragma GCC diagnostic push
+#	pragma GCC diagnostic ignored "-Wnarrowing"
+#	include <arm_neon.h>
+#	pragma GCC diagnostic pop
+#endif
 
 #include "drawing_support.h"
 
@@ -31,6 +40,65 @@ using std::nothrow;
 
 
 namespace {
+
+#if defined(__aarch64__)
+
+/*!	Copies fewer than 64 bytes, a multiple of 4, with at most one store of
+	each size, smallest first, so that a copy ending at a 64-byte boundary
+	only uses aligned stores.
+*/
+static inline void
+copy_short(uint8* dst, const uint8* src, uint32 bytes)
+{
+	if ((bytes & 4) != 0) {
+		vst1_lane_u32((uint32*)dst, vld1_dup_u32((const uint32*)src), 0);
+		dst += 4;
+		src += 4;
+	}
+	if ((bytes & 8) != 0) {
+		vst1_u8(dst, vld1_u8(src));
+		dst += 8;
+		src += 8;
+	}
+	if ((bytes & 16) != 0) {
+		vst1q_u8(dst, vld1q_u8(src));
+		dst += 16;
+		src += 16;
+	}
+	if ((bytes & 32) != 0)
+		vst1q_u8_x2(dst, vld1q_u8_x2(src));
+}
+
+
+/*!	Copies one row of 32-bit pixels to the front buffer; \a dst must be
+	4-byte aligned and \a bytes a multiple of 4.
+
+	The frame buffer is mapped write-combining (Normal non-cacheable). On a
+	Cortex-A72, memcpy() writes it at about 0.5 GB/s for half of the
+	destination alignments, while this loop, which fills each 64-byte line
+	with one aligned 64-byte store, reaches about 2 GB/s on one core at every
+	alignment, more than memcpy() on four cores.
+*/
+static void
+copy_row_to_front(uint8* dst, const uint8* src, int32 bytes)
+{
+	uint32 head = (0 - (addr_t)dst) & 63;
+	if (head > (uint32)bytes)
+		head = bytes;
+	copy_short(dst, src, head);
+	dst += head;
+	src += head;
+	bytes -= head;
+
+	for (; bytes >= 64; bytes -= 64) {
+		vst1q_u8_x4(dst, vld1q_u8_x4(src));
+		dst += 64;
+		src += 64;
+	}
+	copy_short(dst, src, bytes);
+}
+
+#else	// !__aarch64__
 
 struct RowCopy {
 	uint8*			dst;
@@ -53,6 +121,8 @@ copy_rows(void* cookie, int32 first, int32 count)
 		src += copy.srcBPR;
 	}
 }
+
+#endif	// !__aarch64__
 
 }	// namespace
 
@@ -86,6 +156,8 @@ HWInterface::HWInterface()
 	fVGADevice(-1),
 	fRotation(0),
 	fListeners(20),
+	fListenerLock("hw interface listener lock"),
+	fDisplaysListener(NULL),
 	fScreenObserverLock("screen observer lock"),
 	fScreenObserverCount(0),
 	fCursorGeneration(0)
@@ -627,6 +699,7 @@ HWInterface::ShowFloatingOverlays()
 bool
 HWInterface::AddListener(HWInterfaceListener* listener)
 {
+	BAutolock _(fListenerLock);
 	if (listener && !fListeners.HasItem(listener))
 		return fListeners.AddItem(listener);
 	return false;
@@ -636,7 +709,19 @@ HWInterface::AddListener(HWInterfaceListener* listener)
 void
 HWInterface::RemoveListener(HWInterfaceListener* listener)
 {
+	BAutolock _(fListenerLock);
 	fListeners.RemoveItem(listener);
+}
+
+
+/*!	Sets the one listener that hears about displays that are connected or
+	disconnected. It has to live as long as this interface.
+*/
+void
+HWInterface::SetDisplaysListener(HWInterfaceListener* listener)
+{
+	BAutolock _(fListenerLock);
+	fDisplaysListener = listener;
 }
 
 
@@ -772,9 +857,15 @@ HWInterface::_CopyToFront(uint8* src, uint32 srcBPR, int32 x, int32 y,
 	int32 right, int32 bottom) const
 {
 	if (fRotation != 0) {
+		// the rotation moves the rectangle on the way to the front buffer
 		_CopyToFrontRotated(src, srcBPR, x, y, right, bottom);
+		RenderingBuffer* front = FrontBuffer();
+		_FrontBufferChanged(0, 0, front->Width() - 1, front->Height() - 1);
 		return;
 	}
+
+	int32 origLeft = x;
+	int32 origTop = y;
 
 	RenderingBuffer* frontBuffer = FrontBuffer();
 
@@ -791,6 +882,14 @@ HWInterface::_CopyToFront(uint8* src, uint32 srcBPR, int32 x, int32 y,
 			if (bytes > 0) {
 				// offset to left top pixel in dest buffer
 				dst += y * dstBPR + x * 4;
+#if defined(__aarch64__)
+				// one core, see copy_row_to_front()
+				for (; y <= bottom; y++) {
+					copy_row_to_front(dst, src, bytes);
+					dst += dstBPR;
+					src += srcBPR;
+				}
+#else
 				// large areas on several cores: frame buffers written
 				// without the CPU cache are slow to write from one
 				RowCopy copy = { dst, src, dstBPR, srcBPR, bytes };
@@ -806,6 +905,7 @@ HWInterface::_CopyToFront(uint8* src, uint32 srcBPR, int32 x, int32 y,
 					dst += dstBPR;
 					src += srcBPR;
 				}
+#endif
 			}
 			break;
 		}
@@ -1001,8 +1101,11 @@ HWInterface::_CopyToFront(uint8* src, uint32 srcBPR, int32 x, int32 y,
 		default:
 			fprintf(stderr, "HWInterface::CopyBackToFront() - unsupported "
 				"front buffer format! (0x%x)\n", frontBuffer->ColorSpace());
-			break;
+			return;
 	}
+
+	// report after writing so a reader sees finished pixels
+	_FrontBufferChanged(origLeft, origTop, right, bottom);
 }
 
 
@@ -1281,7 +1384,11 @@ HWInterface::_NotifyFrameBufferChanged()
 {
 	_WholeScreenChanged();
 
-	BList listeners(fListeners);
+	BList listeners;
+	{
+		BAutolock _(fListenerLock);
+		listeners = fListeners;
+	}
 	int32 count = listeners.CountItems();
 	for (int32 i = 0; i < count; i++) {
 		HWInterfaceListener* listener
@@ -1294,13 +1401,33 @@ HWInterface::_NotifyFrameBufferChanged()
 void
 HWInterface::_NotifyScreenChanged()
 {
-	BList listeners(fListeners);
+	BList listeners;
+	{
+		BAutolock _(fListenerLock);
+		listeners = fListeners;
+	}
 	int32 count = listeners.CountItems();
 	for (int32 i = 0; i < count; i++) {
 		HWInterfaceListener* listener
 			= (HWInterfaceListener*)listeners.ItemAtFast(i);
 		listener->ScreenChanged(this);
 	}
+}
+
+
+void
+HWInterface::_NotifyDisplaysChanged()
+{
+	// Not the listener list: this runs on the display thread without the
+	// interface lock, and window threads delete the drawing engines in that
+	// list at any time.
+	HWInterfaceListener* listener;
+	{
+		BAutolock _(fListenerLock);
+		listener = fDisplaysListener;
+	}
+	if (listener != NULL)
+		listener->DisplaysChanged(this);
 }
 
 

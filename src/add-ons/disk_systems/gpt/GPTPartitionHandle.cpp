@@ -148,6 +148,69 @@ GPTPartitionHandle::GetPartitioningInfo(BPartitioningInfo* info)
 }
 
 
+/*!	Returns where \a child could end at most: at the end of the free space
+	that follows it directly, or where it ends now.
+*/
+static off_t
+max_child_end(const BPartitioningInfo& info, BMutablePartition* parent,
+	const BMutablePartition* child)
+{
+	off_t childEnd = child->Offset() + child->Size();
+	off_t nextChild = parent->Offset() + parent->Size();
+	for (int32 i = 0; i < parent->CountChildren(); i++) {
+		off_t offset = parent->ChildAt(i)->Offset();
+		if (offset >= childEnd && offset < nextChild)
+			nextChild = offset;
+	}
+
+	for (int32 i = 0; i < info.CountPartitionableSpaces(); i++) {
+		off_t spaceOffset, spaceSize;
+		info.GetPartitionableSpaceAt(i, &spaceOffset, &spaceSize);
+		if (spaceOffset >= childEnd && spaceOffset < nextChild)
+			return spaceOffset + spaceSize;
+	}
+	return childEnd;
+}
+
+
+status_t
+GPTPartitionHandle::ValidateResizeChild(const BMutablePartition* child,
+	off_t* size)
+{
+	BPartitioningInfo info;
+	status_t status = GetPartitioningInfo(&info);
+	if (status != B_OK)
+		return status;
+
+	// round like the kernel's GPT module, which takes disks into account
+	// that hide that their blocks are 4096 bytes
+	const off_t blockSize = max_c(Partition()->BlockSize(), 4096);
+	off_t maxSize = max_child_end(info, Partition(), child) - child->Offset();
+	off_t newSize = min_c(*size, maxSize);
+	newSize -= newSize % blockSize;
+	if (newSize < blockSize)
+		return B_BAD_VALUE;
+
+	*size = newSize;
+	return B_OK;
+}
+
+
+status_t
+GPTPartitionHandle::ResizeChild(BMutablePartition* child, off_t size)
+{
+	off_t validated = size;
+	status_t status = ValidateResizeChild(child, &validated);
+	if (status != B_OK)
+		return status;
+	if (validated != size)
+		return B_BAD_VALUE;
+
+	child->SetSize(size);
+	return B_OK;
+}
+
+
 status_t
 GPTPartitionHandle::GetParameterEditor(B_PARAMETER_EDITOR_TYPE type,
 	BPartitionParameterEditor** editor)

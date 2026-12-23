@@ -164,6 +164,9 @@ enum FileType {
 	NF4NAMEDATTR	= 9		/* Named Attribute */
 };
 
+// The largest READ or WRITE the client issues, whatever the server offers.
+static const uint32 kNFS4MaxIOSize = 1024 * 1024;
+
 static const mode_t sNFSFileTypeToHaiku[] = {
 	S_IFREG, S_IFREG, S_IFDIR, S_IFBLK, S_IFCHR, S_IFLNK, S_IFSOCK, S_IFIFO,
 	S_IFDIR, S_IFREG

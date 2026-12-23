@@ -2,7 +2,7 @@ SubDir HAIKU_TOP src tests kits interface ;
 
 AddSubDirSupportedPlatforms libbe_test ;
 
-UsePrivateHeaders interface shared ;
+UsePrivateHeaders app interface shared ;
 
 # Let Jam know where to find some of our source files
 SEARCH_SOURCE += [ FDirName $(SUBDIR) balert ] ;
@@ -144,6 +144,11 @@ SimpleTest SliderTest :
 	Slider.cpp
 	Control.cpp
 	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest ViewStateTest :
+	ViewStateTest.cpp
+	: be
 	;
 
 SimpleTest TruncateString :

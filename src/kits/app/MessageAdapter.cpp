@@ -277,6 +277,10 @@ MessageAdapter::ConvertToKMessage(const BMessage* from, KMessage& to)
 	if (from == NULL)
 		return B_BAD_VALUE;
 
+	// make empty and init what of the target message
+	to.Unset();
+	to.SetWhat(from->what);
+
 	BMessage::Private fromPrivate(const_cast<BMessage*>(from));
 	BMessage::message_header* header = fromPrivate.GetMessageHeader();
 	uint8* data = fromPrivate.GetMessageData();
@@ -307,6 +311,7 @@ MessageAdapter::ConvertToKMessage(const BMessage* from, KMessage& to)
 			}
 		}
 	}
+
 	return B_OK;
 }
 
@@ -737,7 +742,8 @@ MessageAdapter::_UnflattenDanoMessage(uint32 format, BMessage *into,
 	if (format == MESSAGE_FORMAT_DANO_SWAPPED)
 		reader.SetSwap(true);
 
-	ssize_t size;
+	// The sizes in the format are 32 bit, also on 64 bit systems.
+	int32 size;
 	reader(size);
 
 	dano_message_header header;
@@ -860,14 +866,14 @@ MessageAdapter::_UnflattenDanoMessage(uint32 format, BMessage *into,
 				ssize_t dataOffset = dano_data_offset(fieldBuffer, fieldSize,
 					sizeof(dano_variable_size_array), field->name_length);
 				if (dataOffset < 0 || fieldSize - dataOffset
-						< (ssize_t)(sizeof(int32) + sizeof(ssize_t))) {
+						< (ssize_t)(sizeof(int32) + sizeof(int32))) {
 					return B_BAD_DATA;
 				}
 
 				int32 count = *(int32 *)(fieldBuffer + dataOffset);
 				dataOffset += sizeof(int32);
-				ssize_t totalSize = *(ssize_t *)(fieldBuffer + dataOffset);
-				dataOffset += sizeof(ssize_t);
+				int32 totalSize = *(int32 *)(fieldBuffer + dataOffset);
+				dataOffset += sizeof(int32);
 
 				if (count < 0 || totalSize < 0
 					|| totalSize > fieldSize - dataOffset

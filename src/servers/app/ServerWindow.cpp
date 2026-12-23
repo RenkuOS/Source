@@ -190,7 +190,8 @@ ServerWindow::ServerWindow(const char* title, ServerApp* app,
 	fCurrentDrawingRegion(),
 	fCurrentDrawingRegionValid(false),
 
-	fIsDirectlyAccessing(false)
+	fIsDirectlyAccessing(false),
+	fWritesFrontBuffer(false)
 {
 	STRACE(("ServerWindow(%s)::ServerWindow()\n", title));
 
@@ -216,6 +217,8 @@ ServerWindow::~ServerWindow()
 	STRACE(("ServerWindow(%s@%p):~ServerWindow()\n", fTitle, this));
 
 	BPrivate::gDefaultTokens.RemoveToken(fServerToken);
+
+	_SetWritesFrontBuffer(false);
 
 	if (!fWindow->IsOffscreenWindow()) {
 		fWindowAddedToDesktop = false;
@@ -1006,11 +1009,13 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				Title()));
 
 			int32 size;
-			if (fWindow.IsSet() && link.Read<int32>(&size) == B_OK) {
-				char buffer[size];
-				if (link.Read(buffer, size) == B_OK) {
+			if (fWindow.IsSet() && link.Read<int32>(&size) == B_OK
+				&& size > 0) {
+				// The size comes from the client: no stack array of it.
+				BStackOrHeapArray<char, 1024> buffer(size);
+				if (buffer.IsValid() && link.Read(buffer, size) == B_OK) {
 					BMessage settings;
-					if (settings.Unflatten(buffer) == B_OK)
+					if (settings.Unflatten(buffer, size) == B_OK)
 						fDesktop->SetWindowDecoratorSettings(
 							fWindow.Get(), settings);
 				}
@@ -2349,8 +2354,8 @@ fDesktop->LockSingleWindow();
 			if (bufferSize > 0) {
 				char* buffer = new (nothrow) char[bufferSize];
 				BMessage dragMessage;
-				if (link.Read(buffer, bufferSize) == B_OK
-					&& dragMessage.Unflatten(buffer) == B_OK) {
+				if (buffer != NULL && link.Read(buffer, bufferSize) == B_OK
+					&& dragMessage.Unflatten(buffer, bufferSize) == B_OK) {
 						BReference<ServerBitmap> bitmap(
 							fServerApp->GetBitmap(bitmapToken), true);
 						// TODO: possible deadlock
@@ -2383,8 +2388,8 @@ fDesktop->LockSingleWindow();
 			if (bufferSize > 0) {
 				char* buffer = new (nothrow) char[bufferSize];
 				BMessage dragMessage;
-				if (link.Read(buffer, bufferSize) == B_OK
-					&& dragMessage.Unflatten(buffer) == B_OK) {
+				if (buffer != NULL && link.Read(buffer, bufferSize) == B_OK
+					&& dragMessage.Unflatten(buffer, bufferSize) == B_OK) {
 						// TODO: possible deadlock
 fDesktop->UnlockSingleWindow();
 						fDesktop->EventDispatcher().SetDragMessage(dragMessage,
@@ -4207,7 +4212,7 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<int32>(&token);
 
 			BReference<ServerPicture> appendPicture(App()->GetPicture(token), true);
-			if (appendPicture != NULL) {
+			if (appendPicture != NULL && appendPicture.Get() != picture) {
 				//picture->SyncState(fCurrentView);
 				appendPicture->AppendPicture(picture);
 			}
@@ -4534,6 +4539,7 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		"%" B_PRId32 ")\n", bufferState, driverState));
 
 	status_t status;
+	bool frontBuffer = false;
 	WindowBuffer* buffer = NULL;
 	if (fWindow->BufferInterface() != NULL) {
 		buffer = const_cast<WindowBuffer*>(
@@ -4564,6 +4570,11 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		// connected before the screen was rotated stays stopped.
 		return;
 	} else {
+		// app_server can't report to the driver what the application draws:
+		// it does so before the application may start.
+		frontBuffer = true;
+		if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_START)
+			_SetWritesFrontBuffer(true);
 		status = fDirectWindowInfo->SetState(
 			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
 			fDesktop->HWInterface()->FrontBuffer(), fWindow->Frame(),
@@ -4581,10 +4592,25 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		// within the given timeout. Or something else went wrong.
 		// Deleting this member should make it crash.
 		fDirectWindowInfo.Unset();
-	} else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_START)
+		_SetWritesFrontBuffer(false);
+	} else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_START) {
 		fIsDirectlyAccessing = true;
-	else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_STOP)
+		_SetWritesFrontBuffer(frontBuffer);
+	} else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_STOP) {
 		fIsDirectlyAccessing = false;
+		_SetWritesFrontBuffer(false);
+	}
+}
+
+
+void
+ServerWindow::_SetWritesFrontBuffer(bool writes)
+{
+	if (writes == fWritesFrontBuffer || fDesktop == NULL)
+		return;
+
+	fWritesFrontBuffer = writes;
+	fDesktop->FrontBufferWritersChanged(writes ? 1 : -1);
 }
 
 
@@ -4640,6 +4666,17 @@ ServerWindow::_UpdateDrawState(View* view)
 		view->PenToScreenTransform().Apply(&leftTop);
 		drawingEngine->SetDrawState(view->CurrentState(), leftTop.x, leftTop.y);
 	}
+}
+
+
+/*!	Updates the current drawing region in place while the drawing engine is
+	locked and constrained to it (picture playback).
+*/
+void
+ServerWindow::UpdateCurrentDrawingRegion()
+{
+	_UpdateCurrentDrawingRegion();
+	fWindow->GetDrawingEngine()->ClippingRegionChanged();
 }
 
 

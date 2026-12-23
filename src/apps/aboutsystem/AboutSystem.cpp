@@ -132,6 +132,12 @@ static const char* kRalinkFirmware = B_TRANSLATE_MARK("Ralink WiFi Firmware");
 static const char* kBroadcomFirmware
 	= B_TRANSLATE_MARK("Broadcom (bcm43xx firmware)");
 #endif
+#ifdef __aarch64__
+static const char* kCypressFirmware
+	= B_TRANSLATE_MARK("Cypress (wireless firmware)");
+static const char* kSynapticsFirmware
+	= B_TRANSLATE_MARK("Synaptics (wireless firmware)");
+#endif
 
 
 //	#pragma mark - TranslationComparator function
@@ -1628,10 +1634,8 @@ AboutView::_CreateCreditsView()
 	int32 year = tm->tm_year + 1900;
 	if (year < 2008)
 		year = 2008;
-	BString text;
-	text.SetToFormat(
-		B_TRANSLATE(COPYRIGHT_STRING "2001-%" B_PRId32 " The RenkuOS authors. "),
-		year);
+	BString text(
+		B_TRANSLATE(COPYRIGHT_STRING "2026-present The RenkuOS authors. "));
 
 	fCreditsView->SetFontAndColor(be_plain_font, B_FONT_ALL, &fTextColor);
 	fCreditsView->Insert(text.String());
@@ -2110,6 +2114,20 @@ AboutView::_CreateCreditsView()
 		.SetLicense(kBroadcomFirmware)
 		.SetURL("https://git.kernel.org/pub/scm/linux/kernel/git/firmware/"
 			"linux-firmware.git"));
+#endif
+
+#ifdef __aarch64__
+	// Raspberry Pi 4 / Pi 400 Wi-Fi firmware
+	_AddPackageCredit(PackageCredit("Cypress CYW43455 Wi-Fi firmware")
+		.SetCopyright(B_TRANSLATE(COPYRIGHT_STRING
+			"Cypress Semiconductor Corporation. All rights reserved."))
+		.SetLicense(kCypressFirmware)
+		.SetURL("https://github.com/RPi-Distro/firmware-nonfree"));
+	_AddPackageCredit(PackageCredit("Synaptics BCM43456 Wi-Fi firmware")
+		.SetCopyright(B_TRANSLATE(COPYRIGHT_STRING
+			"Synaptics Incorporated. All rights reserved."))
+		.SetLicense(kSynapticsFirmware)
+		.SetURL("https://github.com/RPi-Distro/firmware-nonfree"));
 #endif
 
 	// Gutenprint

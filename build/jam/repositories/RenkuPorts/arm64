@@ -1,5 +1,6 @@
 # The arm64 packages the RenkuOSPorts repository in HaikuPorts/arm64 lacks:
 # WebKit and the mesa, glu and other packages it needs, for WebPositive.
+# CI checks each package against arm64.sha256: update it with these pins.
 RemotePackageRepository RenkuPorts
 	: arm64
 	: https://renkuports.druware.com/repo/arm64

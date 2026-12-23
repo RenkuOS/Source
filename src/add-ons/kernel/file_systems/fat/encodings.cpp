@@ -1061,9 +1061,12 @@ generate_label_sjis(const uchar* utf8, uchar label[11])
 		s++;
 	for (state = 0; state < 11;) {
 		if (is_initial_sjis_byte(*s)) {
-			if (state < 10)
+			// A two byte character: copy the second byte with the first,
+			// so that it is not taken for an ASCII one.
+			if (state < 10 && s[1] != 0) {
 				label[state++] = *(s++);
-			else
+				label[state++] = *(s++);
+			} else
 				break;
 		} else {
 			if (*s == 0)

@@ -393,6 +393,14 @@ enum {
 
 	// A window's contents from its compositor buffer, scaled into a bitmap
 	AS_GET_WINDOW_PREVIEW,
+	// Hidden windows and windows on other workspaces keep their last picture
+	AS_KEEP_WINDOW_PREVIEWS,
+	AS_SET_COMPOSITED_LAMP_EFFECT,
+	AS_GET_COMPOSITED_LAMP_EFFECT,
+	AS_SET_COMPOSITED_GLASS,
+	AS_GET_COMPOSITED_GLASS,
+	AS_SET_COMPOSITED_GLASS_OPACITY,
+	AS_GET_COMPOSITED_GLASS_OPACITY,
 
 	AS_LAST_CODE
 };

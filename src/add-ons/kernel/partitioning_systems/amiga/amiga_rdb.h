@@ -165,6 +165,32 @@ struct disk_environment {
 		return uint64(LastCylinder() + 1 - FirstCylinder()) * BlocksPerTrack() * Surfaces()
 			* BlockSize();
 	}
+
+	// Computes the byte range of the partition without overflowing, and
+	// fails for an empty or inconsistent geometry.
+	bool GetRange(uint64& _start, uint64& _size) const
+	{
+		uint64 blockSize = BlockSize();
+		// both factors fit into 32 bits, so their product cannot overflow
+		uint64 blocksPerCylinder = uint64(BlocksPerTrack()) * Surfaces();
+		if (blockSize == 0 || blocksPerCylinder == 0
+			|| LastCylinder() < FirstCylinder())
+			return false;
+
+		uint64 cylinderSize = blocksPerCylinder;
+		if (cylinderSize > ~(uint64)0 / blockSize)
+			return false;
+		cylinderSize *= blockSize;
+
+		uint64 cylinders = uint64(LastCylinder()) - FirstCylinder() + 1;
+		if (cylinders > ~(uint64)0 / cylinderSize
+			|| FirstCylinder() > ~(uint64)0 / cylinderSize)
+			return false;
+
+		_start = uint64(FirstCylinder()) * cylinderSize;
+		_size = cylinders * cylinderSize;
+		return _start <= ~(uint64)0 - _size;
+	}
 };
 
 

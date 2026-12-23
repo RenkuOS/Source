@@ -287,10 +287,10 @@ display_end(const radeon_info& info)
 
 	frame_buffer_boot_info* boot
 		= (frame_buffer_boot_info*)get_boot_item(FRAME_BUFFER_BOOT_INFO, NULL);
-	uint64 mapped = (uint64)shared.frame_buffer_size * 1024;
-	if (boot != NULL && boot->physical_frame_buffer >= shared.frame_buffer_phys
-		&& boot->physical_frame_buffer < shared.frame_buffer_phys + mapped) {
-		uint64 bootEnd = boot->physical_frame_buffer - shared.frame_buffer_phys
+	uint64 mapped = (uint64)info.frame_buffer_size * 1024;
+	if (boot != NULL && boot->physical_frame_buffer >= info.frame_buffer_phys
+		&& boot->physical_frame_buffer < info.frame_buffer_phys + mapped) {
+		uint64 bootEnd = boot->physical_frame_buffer - info.frame_buffer_phys
 			+ (uint64)boot->bytes_per_row * boot->height;
 		end = max_c(end, bootEnd);
 	}
@@ -315,7 +315,7 @@ radeon_gpu_create(radeon_info& info)
 
 	// CONFIG_MEMSIZE, as radeon_hd_init() read it, and the frame buffer
 	// BAR, through which the CPU sees the carve-out.
-	uint64 memSize = (uint64)info.shared_info->graphics_memory_size * 1024;
+	uint64 memSize = (uint64)info.graphics_memory_size * 1024;
 	uint64 barSize = frame_buffer_bar_size(*info.pci);
 
 	uint64 vramSize = min_c(min_c(mcSize, memSize), barSize);
@@ -547,7 +547,7 @@ lock_engine(radeon_client* client, radeon_engine*& _engine)
 
 		uint64 regionOffset = gpu->vramSize - RADEON_GPU_ENGINE_RESERVED_BYTES;
 		gfx8::Engine* gfxEngine = new(std::nothrow) gfx8::Engine(
-			(volatile uint32*)info.registers, info.shared_info->frame_buffer,
+			(volatile uint32*)info.registers, info.frame_buffer,
 			gpu->vramGpuBase, gpu->vramSize, regionOffset,
 			RADEON_GPU_ENGINE_RESERVED_BYTES, info.pci, gPCI);
 		if (gfxEngine == NULL) {
@@ -609,17 +609,20 @@ static const bigtime_t kIdleWaitMargin = 1000000;
 	lock was dropped the loop starts over, since another thread of the
 	client may have submitted meanwhile.
 
-	Every submission signals within the hang timeout (the engine recovers
-	or stops, which signals everything), so each wait is bounded by it.
-	B_TIMED_OUT if the work still hasn't finished after that; the caller
-	must then not free anything the GPU may use. Another thread of the same
-	client that keeps submitting can keep this waiting, but only for that
-	client's own call.
+	The engine signals some submission within the hang timeout as long as
+	work is outstanding (or recovers or stops, which signals everything),
+	but the client's last one may be queued behind others: the deadline
+	starts again whenever the signalled sequence moves, as the engine's
+	hang timer does. B_TIMED_OUT if nothing signalled for that long; the
+	caller must then not free anything the GPU may use. Another thread of
+	the same client that keeps submitting can keep this waiting, but only
+	for that client's own call.
 */
 static status_t
 wait_client_idle(radeon_client* client)
 {
 	uint64 waitedFor = 0;
+	uint64 progress = 0;
 	bigtime_t deadline = 0;
 
 	while (true) {
@@ -638,8 +641,9 @@ wait_client_idle(radeon_client* client)
 			return B_OK;
 
 		bigtime_t now = system_time();
-		if (sequence != waitedFor) {
+		if (sequence != waitedFor || signalled != progress) {
 			waitedFor = sequence;
+			progress = signalled;
 			deadline = now + RADEON_GPU_HANG_TIMEOUT_US + kIdleWaitMargin;
 		} else if (now >= deadline) {
 			LOG("team %" B_PRId32 ": sequence %" B_PRIu64 " still not "
@@ -666,8 +670,8 @@ wait_client_idle(radeon_client* client)
 static status_t
 wait_for_sequence(radeon_client* client, uint64 sequence)
 {
-	bigtime_t deadline = system_time() + RADEON_GPU_HANG_TIMEOUT_US
-		+ kIdleWaitMargin;
+	uint64 progress = 0;
+	bigtime_t deadline = 0;
 
 	while (true) {
 		radeon_engine* engine = existing_engine(client);
@@ -678,7 +682,12 @@ wait_for_sequence(radeon_client* client, uint64 sequence)
 		uint64 signalled = engine->engine->LastSignalled64();
 		if (signalled >= sequence)
 			return B_OK;
-		if (system_time() >= deadline) {
+		// Restarted whenever the engine signals more, see wait_client_idle().
+		bigtime_t now = system_time();
+		if (deadline == 0 || signalled != progress) {
+			progress = signalled;
+			deadline = now + RADEON_GPU_HANG_TIMEOUT_US + kIdleWaitMargin;
+		} else if (now >= deadline) {
 			LOG("team %" B_PRId32 ": sequence %" B_PRIu64 " still not "
 				"signalled (last %" B_PRIu64 ") after the hang timeout\n",
 				client->team, sequence, signalled);
@@ -1170,7 +1179,7 @@ static status_t
 create_client_vm(radeon_client* client, gfx8::Engine* engine)
 {
 	ClientVmAllocator* allocator = new(std::nothrow) ClientVmAllocator(
-		client->gpu, client->info->shared_info->frame_buffer);
+		client->gpu, client->info->frame_buffer);
 	if (allocator == NULL)
 		return B_NO_MEMORY;
 
@@ -1358,7 +1367,7 @@ allocate_bo_memory(radeon_client* client, radeon_bo& bo, uint64 alignment)
 			gpu->allocations++;
 		mutex_unlock(&gpu->lock);
 		if (status == B_OK) {
-			memset(client->info->shared_info->frame_buffer + bo.offset, 0,
+			memset(client->info->frame_buffer + bo.offset, 0,
 				bo.size);
 		}
 		return status;
@@ -1550,7 +1559,7 @@ bo_map_cpu(radeon_client* client, void* buffer, size_t length)
 			area = vm_map_physical_memory(client->team, "radeon_hd bo",
 				&address, B_RANDOMIZED_ANY_ADDRESS | B_WRITE_COMBINING_MEMORY,
 				bo.size, protection | B_SHARED_AREA,
-				client->info->shared_info->frame_buffer_phys + bo.offset,
+				client->info->frame_buffer_phys + bo.offset,
 				false);
 		} else {
 			area = vm_clone_area(client->team, "radeon_hd bo", &address,

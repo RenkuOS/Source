@@ -25,6 +25,18 @@
 #if defined(HAIKU_TARGET_PLATFORM_HAIKU) || defined(HAIKU_TARGET_PLATFORM_LIBBE_TEST)
 	#include <unicode/idna.h>
 	#include <unicode/stringpiece.h>
+
+// Host names are converted as browsers do, following "domain to ASCII" in the
+// WHATWG URL standard: UTS #46 non-transitional processing, with CheckBidi
+// and CheckJoiners. CheckHyphens and VerifyDnsLength are off there, so those
+// errors are ignored: hosts like "r3---sn-x.example.com" and a trailing dot
+// are valid.
+static const uint32_t kIDNAOptions = UIDNA_CHECK_BIDI | UIDNA_CHECK_CONTEXTJ
+	| UIDNA_NONTRANSITIONAL_TO_ASCII | UIDNA_NONTRANSITIONAL_TO_UNICODE;
+static const uint32_t kIgnoredIDNAErrors = UIDNA_ERROR_EMPTY_LABEL
+	| UIDNA_ERROR_LABEL_TOO_LONG | UIDNA_ERROR_DOMAIN_NAME_TOO_LONG
+	| UIDNA_ERROR_LEADING_HYPHEN | UIDNA_ERROR_TRAILING_HYPHEN
+	| UIDNA_ERROR_HYPHEN_3_4;
 #endif
 
 
@@ -45,9 +57,7 @@ BUrl::BUrl(const char* url, bool encode)
 	fHost(),
 	fPort(0),
 	fPath(),
-	fRequest(),
-	fHasHost(false),
-	fHasFragment(false)
+	fRequest()
 {
 	SetUrlString(url, encode);
 }
@@ -87,9 +97,6 @@ BUrl::BUrl(const BUrl& other)
 	fPath(other.fPath),
 	fRequest(other.fRequest),
 	fFragment(other.fFragment),
-	fUrlStringValid(other.fUrlStringValid),
-	fAuthorityValid(other.fAuthorityValid),
-	fUserInfoValid(other.fUserInfoValid),
 	fHasProtocol(other.fHasProtocol),
 	fHasUserName(other.fHasUserName),
 	fHasPassword(other.fHasPassword),
@@ -99,15 +106,9 @@ BUrl::BUrl(const BUrl& other)
 	fHasRequest(other.fHasRequest),
 	fHasFragment(other.fHasFragment)
 {
-	if (fUrlStringValid)
-		fUrlString = other.fUrlString;
-
-	if (fAuthorityValid)
-		fAuthority = other.fAuthority;
-
-	if (fUserInfoValid)
-		fUserInfo = other.fUserInfo;
-
+	fUrlString = other.fUrlString;
+	fAuthority = other.fAuthority;
+	fUserInfo = other.fUserInfo;
 }
 
 
@@ -121,12 +122,14 @@ BUrl::BUrl(const BUrl& base, const BString& location)
 	fPort(0),
 	fPath(),
 	fRequest(),
-	fAuthorityValid(false),
-	fUserInfoValid(false),
+	fFragment(),
+	fHasProtocol(false),
 	fHasUserName(false),
 	fHasPassword(false),
 	fHasHost(false),
 	fHasPort(false),
+	fHasPath(false),
+	fHasRequest(false),
 	fHasFragment(false)
 {
 	// This implements the algorithm in RFC3986, Section 5.2.
@@ -235,7 +238,7 @@ BUrl::SetProtocol(const BString& protocol)
 {
 	fProtocol = protocol;
 	fHasProtocol = !fProtocol.IsEmpty();
-	fUrlStringValid = false;
+	_RegenerateCachedStrings();
 	return *this;
 }
 
@@ -245,9 +248,7 @@ BUrl::SetUserName(const BString& user)
 {
 	fUser = user;
 	fHasUserName = !fUser.IsEmpty();
-	fUrlStringValid = false;
-	fAuthorityValid = false;
-	fUserInfoValid = false;
+	_RegenerateCachedStrings();
 	return *this;
 }
 
@@ -257,9 +258,7 @@ BUrl::SetPassword(const BString& password)
 {
 	fPassword = password;
 	fHasPassword = !fPassword.IsEmpty();
-	fUrlStringValid = false;
-	fAuthorityValid = false;
-	fUserInfoValid = false;
+	_RegenerateCachedStrings();
 	return *this;
 }
 
@@ -267,10 +266,9 @@ BUrl::SetPassword(const BString& password)
 BUrl&
 BUrl::SetHost(const BString& host)
 {
-	fHost = host;
+	fHost = BString(host);
 	fHasHost = !fHost.IsEmpty();
-	fUrlStringValid = false;
-	fAuthorityValid = false;
+	_RegenerateCachedStrings();
 	return *this;
 }
 
@@ -280,8 +278,7 @@ BUrl::SetPort(int port)
 {
 	fPort = port;
 	fHasPort = (port != 0);
-	fUrlStringValid = false;
-	fAuthorityValid = false;
+	_RegenerateCachedStrings();
 	return *this;
 }
 
@@ -375,7 +372,7 @@ BUrl::SetRequest(const BString& request)
 {
 	fRequest = request;
 	fHasRequest = !fRequest.IsEmpty();
-	fUrlStringValid = false;
+	_RegenerateCachedStrings();
 	return *this;
 }
 
@@ -385,7 +382,7 @@ BUrl::SetFragment(const BString& fragment)
 {
 	fFragment = fragment;
 	fHasFragment = true;
-	fUrlStringValid = false;
+	_RegenerateCachedStrings();
 	return *this;
 }
 
@@ -396,28 +393,6 @@ BUrl::SetFragment(const BString& fragment)
 const BString&
 BUrl::UrlString() const
 {
-	if (!fUrlStringValid) {
-		fUrlString.Truncate(0);
-
-		if (HasProtocol()) {
-			fUrlString << fProtocol << ':';
-		}
-
-		if (HasAuthority()) {
-			fUrlString << "//";
-			fUrlString << Authority();
-		}
-		fUrlString << Path();
-
-		if (HasRequest())
-			fUrlString << '?' << fRequest;
-
-		if (HasFragment())
-			fUrlString << '#' << fFragment;
-
-		fUrlStringValid = true;
-	}
-
 	return fUrlString;
 }
 
@@ -446,15 +421,6 @@ BUrl::Password() const
 const BString&
 BUrl::UserInfo() const
 {
-	if (!fUserInfoValid) {
-		fUserInfo = fUser;
-
-		if (HasPassword())
-			fUserInfo << ':' << fPassword;
-
-		fUserInfoValid = true;
-	}
-
 	return fUserInfo;
 }
 
@@ -476,18 +442,6 @@ BUrl::Port() const
 const BString&
 BUrl::Authority() const
 {
-	if (!fAuthorityValid) {
-		fAuthority.Truncate(0);
-
-		if (HasUserInfo())
-			fAuthority << UserInfo() << '@';
-		fAuthority << Host();
-
-		if (HasPort())
-			fAuthority << ':' << fPort;
-
-		fAuthorityValid = true;
-	}
 	return fAuthority;
 }
 
@@ -520,6 +474,9 @@ bool
 BUrl::IsValid() const
 {
 	if (!fHasProtocol)
+		return false;
+
+	if (fHasPort && (fPort < 0 || fPort > 65535))
 		return false;
 
 	if (!_IsProtocolValid())
@@ -619,7 +576,10 @@ status_t
 BUrl::IDNAToAscii()
 {
 	UErrorCode err = U_ZERO_ERROR;
-	icu::IDNA* converter = icu::IDNA::createUTS46Instance(0, err);
+	icu::IDNA* converter = icu::IDNA::createUTS46Instance(kIDNAOptions, err);
+	if (U_FAILURE(err))
+		return B_ERROR;
+
 	icu::IDNAInfo info;
 
 	BString result;
@@ -629,10 +589,11 @@ BUrl::IDNAToAscii()
 
 	delete converter;
 
-	if (U_FAILURE(err))
+	if (U_FAILURE(err) || (info.getErrors() & ~kIgnoredIDNAErrors) != 0)
 		return B_ERROR;
 
 	fHost = result;
+	_RegenerateCachedStrings();
 	return B_OK;
 }
 #endif
@@ -643,7 +604,10 @@ status_t
 BUrl::IDNAToUnicode()
 {
 	UErrorCode err = U_ZERO_ERROR;
-	icu::IDNA* converter = icu::IDNA::createUTS46Instance(0, err);
+	icu::IDNA* converter = icu::IDNA::createUTS46Instance(kIDNAOptions, err);
+	if (U_FAILURE(err))
+		return B_ERROR;
+
 	icu::IDNAInfo info;
 
 	BString result;
@@ -653,10 +617,11 @@ BUrl::IDNAToUnicode()
 
 	delete converter;
 
-	if (U_FAILURE(err))
+	if (U_FAILURE(err) || (info.getErrors() & ~kIgnoredIDNAErrors) != 0)
 		return B_ERROR;
 
 	fHost = result;
+	_RegenerateCachedStrings();
 	return B_OK;
 }
 #endif
@@ -805,17 +770,9 @@ BUrl::operator!=(BUrl& other) const
 const BUrl&
 BUrl::operator=(const BUrl& other)
 {
-	fUrlStringValid = other.fUrlStringValid;
-	if (fUrlStringValid)
-		fUrlString = other.fUrlString;
-
-	fAuthorityValid = other.fAuthorityValid;
-	if (fAuthorityValid)
-		fAuthority = other.fAuthority;
-
-	fUserInfoValid = other.fUserInfoValid;
-	if (fUserInfoValid)
-		fUserInfo = other.fUserInfo;
+	fUrlString = other.fUrlString;
+	fAuthority = other.fAuthority;
+	fUserInfo = other.fUserInfo;
 
 	fProtocol = other.fProtocol;
 	fUser = other.fUser;
@@ -835,6 +792,7 @@ BUrl::operator=(const BUrl& other)
 	fHasRequest = other.fHasRequest;
 	fHasFragment = other.fHasFragment;
 
+	_RegenerateCachedStrings();
 	return *this;
 }
 
@@ -885,10 +843,7 @@ BUrl::_ResetFields()
 	fRequest.Truncate(0);
 	fFragment.Truncate(0);
 
-	// Force re-generation of these fields
-	fUrlStringValid = false;
-	fUserInfoValid = false;
-	fAuthorityValid = false;
+	_RegenerateCachedStrings();
 }
 
 
@@ -971,8 +926,10 @@ char_offset_until_fn_false(const char* url, int32 len, int32 offset,
  * This function takes a URL in string-form and parses the components of the URL out.
  */
 status_t
-BUrl::_ExplodeUrlString(const BString& url, uint32 flags)
+BUrl::_ExplodeUrlString(const BString& _url, uint32 flags)
 {
+	BString url(_url);
+
 	_ResetFields();
 
 	// RFC3986, Appendix C; the URL should not contain whitespace or delimiters
@@ -1106,6 +1063,7 @@ BUrl::_ExplodeUrlString(const BString& url, uint32 flags)
 
 	if (forceHasHost)
 		fHasHost = true;
+	_RegenerateCachedStrings();
 
 	return B_OK;
 }
@@ -1134,6 +1092,43 @@ BUrl::_MergePath(const BString& relative) const
 }
 
 
+void
+BUrl::_RegenerateCachedStrings()
+{
+	fUserInfo = fUser;
+
+	if (HasPassword())
+		fUserInfo << ':' << fPassword;
+
+	fAuthority.Truncate(0);
+
+	if (HasUserInfo())
+		fAuthority << UserInfo() << '@';
+	fAuthority << Host();
+
+	if (HasPort())
+		fAuthority << ':' << fPort;
+
+	fUrlString.Truncate(0);
+
+	if (HasProtocol()) {
+		fUrlString << fProtocol << ':';
+	}
+
+	if (HasAuthority()) {
+		fUrlString << "//";
+		fUrlString << Authority();
+	}
+	fUrlString << Path();
+
+	if (HasRequest())
+		fUrlString << '?' << fRequest;
+
+	if (HasFragment())
+		fUrlString << '#' << fFragment;
+}
+
+
 // This sets the path without normalizing it. If fed with a path that has . or
 // .. segments, this would make the URL invalid.
 void
@@ -1141,7 +1136,7 @@ BUrl::_SetPathUnsafe(const BString& path)
 {
 	fPath = path;
 	fHasPath = true; // RFC says an empty path is still a path
-	fUrlStringValid = false;
+	_RegenerateCachedStrings();
 }
 
 
@@ -1154,9 +1149,9 @@ enum authority_parse_state {
 };
 
 void
-BUrl::SetAuthority(const BString& authority)
+BUrl::SetAuthority(const BString& _authority)
 {
-	fAuthority = authority;
+	BString authority(_authority);
 
 	fUser.Truncate(0);
 	fPassword.Truncate(0);
@@ -1166,7 +1161,10 @@ BUrl::SetAuthority(const BString& authority)
 	fHasUserName = false;
 	fHasPassword = false;
 
-	bool hasUsernamePassword = B_ERROR != fAuthority.FindFirst('@');
+	// The user information ends at the last '@', as in the WHATWG URL
+	// parser: "http://a@b.com@c.com/" is for host c.com, not b.com.
+	int32 lastAt = authority.FindLast('@');
+	bool hasUsernamePassword = lastAt >= 0;
 	authority_parse_state state = AUTHORITY_USERNAME;
 	int32 offset = 0;
 	int32 length = authority.Length();
@@ -1179,8 +1177,10 @@ BUrl::SetAuthority(const BString& authority)
 			case AUTHORITY_USERNAME:
 			{
 				if (hasUsernamePassword) {
-					int32 end_username = char_offset_until_fn_false(
-						authority_c, length, offset, _IsUsernameChar);
+					int32 end_username = offset;
+					while (end_username < lastAt
+						&& authority_c[end_username] != ':')
+						end_username++;
 
 					SetUserName(BString(&authority_c[offset],
 						end_username - offset));
@@ -1197,8 +1197,7 @@ BUrl::SetAuthority(const BString& authority)
 			{
 				if (hasUsernamePassword && ':' == authority[offset]) {
 					offset++; // move past the delimiter
-					int32 end_password = char_offset_until_fn_false(
-						authority_c, length, offset, _IsPasswordChar);
+					int32 end_password = lastAt;
 
 					SetPassword(BString(&authority_c[offset],
 						end_password - offset));
@@ -1255,7 +1254,13 @@ BUrl::SetAuthority(const BString& authority)
 					offset++;
 					int32 end_port = char_offset_until_fn_false(
 						authority_c, length, offset, _IsPortChar);
-					SetPort(atoi(&authority_c[offset]));
+					// Not atoi(): it overflows. A port above 65535 is kept
+					// (as 65536), so that IsValid() fails instead of the
+					// port being cut to 16 bits later.
+					int port = 0;
+					for (int32 i = offset; i < end_port && port <= 65535; i++)
+						port = port * 10 + (authority_c[i] - '0');
+					SetPort(port > 65535 ? 65536 : port);
 					offset = end_port;
 				}
 
@@ -1275,6 +1280,7 @@ BUrl::SetAuthority(const BString& authority)
 	// TODO however, there is no way to unset the authority once it is set...
 	// We may want to take a const char* parameter and allow NULL.
 	fHasHost = true;
+	_RegenerateCachedStrings();
 }
 
 
@@ -1292,8 +1298,9 @@ BUrl::_DoUrlEncodeChunk(const BString& chunk, bool strict, bool directory)
 				result << '+';
 					// In non-strict mode, spaces are encoded by a plus sign
 			} else {
-				char hexString[5];
-				snprintf(hexString, 5, "%X", chunk[i]);
+				char hexString[3];
+				snprintf(hexString, sizeof(hexString), "%02X",
+					(uint8)chunk[i]);
 
 				result << '%' << hexString;
 			}
@@ -1382,7 +1389,7 @@ BUrl::_IsHostValid() const
 bool
 BUrl::_IsProtocolValid() const
 {
-	for (int8 index = 0; index < fProtocol.Length(); index++) {
+	for (int32 index = 0; index < fProtocol.Length(); index++) {
 		char c = fProtocol[index];
 
 		if (index == 0 && !isalpha(c))
@@ -1398,7 +1405,10 @@ BUrl::_IsProtocolValid() const
 bool
 BUrl::_IsUnreserved(char c)
 {
-	return isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~';
+	// RFC 3986 2.3: ASCII letters and digits only, whatever the locale
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		|| (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_'
+		|| c == '~';
 }
 
 
@@ -1494,9 +1504,7 @@ BUrl::UrlEncode(bool strict)
 	fFragment = _DoUrlEncodeChunk(fFragment, strict, false);
 	fPath = _DoUrlEncodeChunk(fPath, strict, true);
 
-	fUrlStringValid = false;
-	fAuthorityValid = false;
-	fUserInfoValid = false;
+	_RegenerateCachedStrings();
 }
 
 
@@ -1509,7 +1517,5 @@ BUrl::UrlDecode(bool strict)
 	fFragment = _DoUrlDecodeChunk(fFragment, strict);
 	fPath = _DoUrlDecodeChunk(fPath, strict);
 
-	fUrlStringValid = false;
-	fAuthorityValid = false;
-	fUserInfoValid = false;
+	_RegenerateCachedStrings();
 }

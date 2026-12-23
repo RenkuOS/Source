@@ -1,0 +1,13 @@
+SubDir HAIKU_TOP src add-ons kernel drivers graphics tegra_dc ;
+
+UsePrivateHeaders [ FDirName graphics common ] ;
+UsePrivateHeaders [ FDirName graphics tegra_dc ] ;
+UsePrivateHeaders gpio ;
+UsePrivateKernelHeaders ;
+UseLibraryHeaders [ FDirName libfdt ] ;
+
+KernelAddon tegra_dc :
+	tegra_dc.cpp
+	:
+	kernel_fdt.a
+	;

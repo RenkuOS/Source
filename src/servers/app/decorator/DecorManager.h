@@ -88,11 +88,17 @@ public:
 
 private:
 			DecorAddOn*			_LoadDecor(BString path, status_t &error);
+									// must be called with fLock held
 			BString				_LoadedKey(const BString& path) const;
 			bool				_LoadSettingsFromDisk();
 			bool				_SaveSettingsToDisk();
 
 private:
+			// Guards the fields below; window threads and ServerApp threads
+			// all use them. It is only ever taken last: nothing that locks
+			// a window or the desktop may be called while it is held.
+	mutable	BLocker				fLock;
+
 			DecorAddOn			fDefaultDecor;
 			DecorAddOn*			fCurrentDecor;
 			DecorAddOn*			fPreviewDecor;

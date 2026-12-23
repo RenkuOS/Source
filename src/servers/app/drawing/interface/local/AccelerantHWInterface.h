@@ -33,6 +33,10 @@ public:
 	virtual	status_t			SetMode(const display_mode& mode);
 	virtual	void				GetMode(display_mode* mode);
 	virtual	status_t			SetRotation(int32 degrees);
+	virtual	bool				InternalPanelOn() const
+									{ return fInternalPanelOn; }
+	virtual	bool				ModeSetPending() const
+									{ return fModeSetPending; }
 
 	virtual status_t			GetDeviceInfo(accelerant_device_info* info);
 
@@ -90,11 +94,14 @@ public:
 	virtual	status_t			CopyBackToFront(const BRect& frame);
 	virtual	status_t			PresentRegion(const BRegion& region);
 	virtual	void				SetPageFlipping(bool enable);
+	virtual	void				SetDamageReporting(bool complete);
 
 protected:
 	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);
 
 	virtual	void				_DrawCursor(IntRect area) const;
+	virtual	void				_FrontBufferChanged(int32 left, int32 top,
+									int32 right, int32 bottom) const;
 
 private:
 			int					_OpenGraphicsDevice(int deviceNumber);
@@ -106,6 +113,8 @@ private:
 			status_t			_UpdateModeList();
 			status_t			_UpdateFrameBufferConfig();
 			status_t			_UpdateBackBuffer();
+			void				_SetHasBackBuffer(bool hasBackBuffer);
+			void				_ApplyDamageReportingLocked();
 			BRect				_DrawingBounds() const;
 			void				_RegionToRectParams(/*const*/ BRegion* region,
 									uint32* count) const;
@@ -117,6 +126,8 @@ private:
 			status_t			_SetFallbackMode(display_mode& mode) const;
 			void				_SetSystemPalette();
 			void				_SetGrayscalePalette();
+
+	static	status_t			_DisplayThread(void* data);
 
 private:
 			int					fCardFD;
@@ -153,6 +164,19 @@ private:
 			// brightness hooks
 			set_brightness		fAccSetBrightness;
 			get_brightness		fAccGetBrightness;
+
+			update_connected_displays fAccUpdateConnectedDisplays;
+
+			// damage reporting hooks
+			accelerant_flush_region	fAccFlushRegion;
+			accelerant_set_damage_reporting fAccSetDamageReporting;
+			BLocker				fDamageReportingLock;
+			bool				fDamageReportingRequested;
+			bool				fHasBackBuffer;
+			thread_id			fDisplayThread;
+			sem_id				fDisplayQuitSem;
+			bool				fInternalPanelOn;
+			bool				fModeSetPending;
 
 			// overlay hooks
 			overlay_count				fAccOverlayCount;

@@ -307,6 +307,8 @@ notify_sem_select_events(struct sem_entry* sem, uint16 events)
 static void
 fill_sem_info(struct sem_entry* sem, sem_info* info, size_t size)
 {
+	// clear the bytes after the name, the info is copied to userland
+	memset(info, 0, sizeof(sem_info));
 	info->sem = sem->id;
 	info->team = sem->u.used.owner;
 	strlcpy(info->name, sem->u.used.name, sizeof(info->name));
@@ -651,7 +653,7 @@ remove_thread_from_sem(queued_thread *entry, struct sem_entry *sem)
 void
 sem_delete_owned_sems(Team* team)
 {
-	while (true) {
+	while (!list_is_empty(&team->sem_list)) {
 		char* name;
 
 		{
@@ -659,8 +661,7 @@ sem_delete_owned_sems(Team* team)
 			InterruptsLocker _;
 			SpinLocker semListLocker(sSemsSpinlock);
 			sem_entry* sem = (sem_entry*)list_remove_head_item(&team->sem_list);
-			if (sem == NULL)
-				break;
+			ASSERT(sem != NULL);
 
 			// delete the semaphore
 			SpinLocker semLocker(sem->lock);
@@ -771,7 +772,16 @@ switch_sem_etc(sem_id semToBeReleased, sem_id id, int32 count,
 		return B_NOT_ALLOWED;
 	}
 
-	if (sSems[slot].u.used.count - count < 0) {
+	// Only an acquire that blocks adds to what the waiting threads want,
+	// net_count - count. That total must stay in range, as B_RELEASE_ALL
+	// releases it in one go.
+	bool willBlock = (int64)sSems[slot].u.used.count - count < 0;
+	if (willBlock && (int64)sSems[slot].u.used.net_count
+			- sSems[slot].u.used.count + count > INT32_MAX) {
+		return B_BAD_VALUE;
+	}
+
+	if (willBlock) {
 		if ((flags & B_RELATIVE_TIMEOUT) != 0 && timeout <= 0) {
 			// immediate timeout
 			return B_WOULD_BLOCK;
@@ -909,6 +919,14 @@ release_sem_etc(sem_id id, int32 count, uint32 flags)
 		return B_NOT_ALLOWED;
 	}
 
+	// Neither counter may overflow: net_count >= count and net_count >= 0,
+	// so bounding net_count + count covers both. Check before changing
+	// anything.
+	if ((flags & B_RELEASE_ALL) == 0
+		&& count > INT32_MAX - sSems[slot].u.used.net_count) {
+		return B_BAD_VALUE;
+	}
+
 	KTRACE("release_sem_etc(sem: %ld, count: %ld, flags: 0x%lx)", id, count,
 		flags);
 
@@ -950,7 +968,9 @@ release_sem_etc(sem_id id, int32 count, uint32 flags)
 		if (thread_is_blocked(entry->thread)) {
 			// The thread is still waiting. If its count is satisfied,
 			// unblock it. Otherwise we can't unblock any other thread.
-			if (entry->count > (sSems[slot].u.used.net_count + count)) {
+			// net_count + count can be past INT32_MAX for B_RELEASE_ALL,
+			// which releases what all waiting threads want.
+			if (entry->count > (int64)sSems[slot].u.used.net_count + count) {
 				sSems[slot].u.used.count += count;
 				sSems[slot].u.used.net_count += count;
 				break;
@@ -1092,8 +1112,12 @@ _get_next_sem_info(team_id teamID, int32 *_cookie, struct sem_info *info,
 }
 
 
-status_t
-set_sem_owner(sem_id id, team_id newTeamID)
+/*!	Gives the semaphore to another team. With \a checkPermission, a caller
+	that isn't root may only give away semaphores of its own team, only to a
+	team of the same user, and not to the kernel, which never frees them.
+*/
+static status_t
+set_sem_owner_etc(sem_id id, team_id newTeamID, bool checkPermission)
 {
 	if (sSemsActive == false)
 		return B_NO_MORE_SEMS;
@@ -1110,6 +1134,13 @@ set_sem_owner(sem_id id, team_id newTeamID)
 		return B_BAD_TEAM_ID;
 	BReference<Team> newTeamReference(newTeam, true);
 
+	bool restricted = checkPermission && geteuid() != 0;
+	team_id currentTeam = team_get_current_team_id();
+	if (restricted && (newTeam->id == team_get_kernel_team_id()
+			|| team_geteuid(newTeam->id) != geteuid())) {
+		return B_NOT_ALLOWED;
+	}
+
 	InterruptsSpinLocker semListLocker(sSemsSpinlock);
 	SpinLocker semLocker(sSems[slot].lock);
 
@@ -1118,11 +1149,21 @@ set_sem_owner(sem_id id, team_id newTeamID)
 		return B_BAD_SEM_ID;
 	}
 
+	if (restricted && sSems[slot].u.used.owner != currentTeam)
+		return B_NOT_ALLOWED;
+
 	list_remove_link(&sSems[slot].u.used.team_link);
 	list_add_item(&newTeam->sem_list, &sSems[slot].u.used.team_link);
 
 	sSems[slot].u.used.owner = newTeam->id;
 	return B_OK;
+}
+
+
+status_t
+set_sem_owner(sem_id id, team_id newTeamID)
+{
+	return set_sem_owner_etc(id, newTeamID, false);
 }
 
 
@@ -1295,5 +1336,5 @@ _user_get_next_sem_info(team_id team, int32 *userCookie, struct sem_info *userIn
 status_t
 _user_set_sem_owner(sem_id id, team_id team)
 {
-	return set_sem_owner(id, team);
+	return set_sem_owner_etc(id, team, true);
 }

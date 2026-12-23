@@ -132,7 +132,10 @@ jobs:
       # package set, a partial cache still lands and jam fetches only the
       # difference. After the first run this removes the dependency on
       # eu.hpkg.haiku-os.org being up.
+      # Not arm64: its packages are fetched fresh each run, and a cached
+      # RenkuPorts or older release package would be pinned by arm64-pins.sh.
       - name: Cache dependency packages
+        if: matrix.arch != 'arm64'
         uses: actions/cache@v4
         with:
           path: generated.${{ matrix.arch }}/download
@@ -199,6 +202,9 @@ jobs:
           # it against its pinned SHA-256, as jam would.
           python3 .github/scripts/fetch-jam-downloads.py "${DL}"
           .github/scripts/arm64-pins.sh "${DL}" > build/jam/repositories/HaikuPorts/arm64
+          # WebKit and the packages it needs come from the RenkuPorts
+          # repository. After arm64-pins.sh, so they stay out of HaikuPorts.
+          .github/scripts/renkuports-fetch.sh "${DL}"
           echo "packages: $(ls "${DL}" | grep -c '\.hpkg$')"
 
       # The build fetches prebuilt dependency packages from the upstream Haiku

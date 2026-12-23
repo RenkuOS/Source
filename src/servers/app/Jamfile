@@ -61,6 +61,7 @@ local app_server_src =
 	DrawState.cpp
 	EventDispatcher.cpp
 	EventStream.cpp
+	GlassBlur.cpp
 	InputManager.cpp
 	IntPoint.cpp
 	IntRect.cpp
@@ -89,6 +90,7 @@ local app_server_src =
 	WindowBuffer.cpp
 	WindowList.cpp
 	WindowShape.cpp
+	WindowLamp.cpp
 	WindowWobble.cpp
 	Workspace.cpp
 	WorkspacesView.cpp

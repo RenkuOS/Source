@@ -44,6 +44,13 @@ struct radeon_info {
 	struct radeon_shared_info* shared_info;
 	area_id			shared_area;
 
+	// Kernel copies of the frame buffer fields of shared_info: userland can
+	// clone and write that area, so the kernel must not trust it.
+	uint8*			frame_buffer;
+	addr_t			frame_buffer_phys;
+	uint32			frame_buffer_size;		// in KB
+	uint32			graphics_memory_size;	// in KB
+
 	uint32			pciID;
 	const char*		deviceName;
 	uint16			chipsetID;
