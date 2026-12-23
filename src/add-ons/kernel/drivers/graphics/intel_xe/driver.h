@@ -1,0 +1,97 @@
+/*
+ * Copyright 2026, RenkuOS contributors.
+ * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef INTEL_XE_DRIVER_H
+#define INTEL_XE_DRIVER_H
+
+
+#include <Drivers.h>
+#include <KernelExport.h>
+#include <PCI.h>
+
+#include <lock.h>
+
+#include "intel_xe.h"
+
+
+#define DRIVER_NAME	"intel_xe"
+#define TRACE(x...)	dprintf(DRIVER_NAME ": " x)
+
+
+//!	Bump allocator over the usable part of stolen memory (GSM-relative).
+class StolenAllocator {
+public:
+			void		Init(uint64 start, uint64 end);
+			status_t	Allocate(uint64 size, uint64 alignment,
+							uint64* _offset);
+			void		Reset();
+
+private:
+			uint64		fStart;
+			uint64		fEnd;
+			uint64		fNext;
+};
+
+
+struct intel_xe_info {
+	pci_info		pci;
+	char			name[64];
+	int32			open_count;
+
+	// BAR0, uncached: registers at 0, GGTT entries at 8 MiB
+	area_id			mmio_area;
+	uint8*			mmio;
+	uint64			bar2_base;
+	uint64			bar2_size;
+
+	area_id			shared_area;
+	intel_xe_shared_info* shared;
+
+	// what the firmware left running on pipe A, captured at open
+	uint32			gop_plane_ctl;
+	uint32			gop_plane_surf;		//!< PLANE_SURF value incl. low bits
+	uint32			gop_ggtt;
+	uint32			gop_pages;
+	uint64			gop_stolen;			//!< GSM-relative address
+	uint64			gop_pte_flags;		//!< PTE bits other than the address
+
+	// INTEL_XE_SCANOUT_*; in adopt mode no fb_* GGTT range exists and
+	// neither PLANE_SURF nor any GGTT entry is ever written
+	uint32			scanout_mode;
+	uint64			free_pte;			//!< value of unused GGTT entries
+
+	// our scanout buffer (takeover mode)
+	StolenAllocator	stolen;
+	uint64			fb_stolen;			//!< GSM-relative address
+	uint32			fb_ggtt;
+	uint32			fb_pages;
+	area_id			fb_area;			//!< ours, or the firmware's in adopt
+	uint8*			fb;
+	bool			taken_over;
+
+	bool			has_backlight;
+	uint32			pwm_frequency;
+};
+
+
+extern device_hooks gDeviceHooks;
+extern intel_xe_info* gInfo;
+extern mutex gLock;
+
+//! What the arm file asked for.
+enum arm_request {
+	ARM_AUTO,
+	ARM_ADOPT,
+	ARM_TAKEOVER,
+};
+
+status_t	intel_xe_init(intel_xe_info& info, arm_request request);
+void		intel_xe_uninit(intel_xe_info& info);
+status_t	intel_xe_takeover(intel_xe_info& info);
+status_t	intel_xe_set_brightness(intel_xe_info& info, uint32 perMille);
+status_t	intel_xe_get_brightness(intel_xe_info& info, uint32* _perMille);
+
+
+#endif	/* INTEL_XE_DRIVER_H */
