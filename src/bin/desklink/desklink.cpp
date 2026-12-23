@@ -116,12 +116,14 @@ main(int argc, char **argv)
 			break;
 
 		if (strcmp(argv[i], "--list") == 0) {
-			int32 count = deskbar.CountItems();
 			int32 found = 0;
 			int32 j = 0;
 			printf("Deskbar items:\n");
 
-			while (found < count) {
+			// The IDs have gaps, so this goes on until it has seen as many
+			// items as there are. That number is asked for each time: an
+			// item that is removed meanwhile would never be found.
+			while (found < (int32)deskbar.CountItems()) {
 				const char *name = NULL;
 				if (deskbar.GetItemInfo(j, &name) == B_OK) {
 					printf("Item %" B_PRId32 ": '%s'\n", j, name);
