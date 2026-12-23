@@ -469,6 +469,11 @@ CommitTransactionHandler::_ApplyChanges()
 		// create an old state directory
 		_CreateOldStateDirectory();
 
+		// packagefs reads a pre-uninstall script from the package file in
+		// the packages directory: run the scripts of packages a new package
+		// of the same file name replaces before that file is moved out.
+		_RunPreUninstallScripts(true);
+
 		// The boot loader boots the system package the activation file
 		// names, so the old packages stay in the packages directory until
 		// the new activation file is in place. Only those a new package of
@@ -479,8 +484,8 @@ CommitTransactionHandler::_ApplyChanges()
 		// move packages to activate to packages directory
 		_AddPackagesToActivate();
 
-		// run pre-uninstall scripts, before their packages vanish.
-		_RunPreUninstallScripts();
+		// run the other pre-uninstall scripts, before their packages vanish.
+		_RunPreUninstallScripts(false);
 
 		// activate/deactivate packages and create users, groups, settings files.
 		_ChangePackageActivation(fAddedPackages, fPackagesToDeactivate);
@@ -612,13 +617,7 @@ CommitTransactionHandler::_RemovePackagesToDeactivate(bool all)
 			continue;
 		}
 
-		bool replaced = all;
-		for (int32 i = 0; !replaced && i < fPackagesToActivate.CountItems();
-				i++) {
-			replaced = fPackagesToActivate.ItemAt(i)->FileName()
-				== package->FileName();
-		}
-		if (!replaced)
+		if (!all && !_IsReplacedByFileName(package))
 			continue;
 
 		if (!all) {
@@ -636,6 +635,17 @@ CommitTransactionHandler::_RemovePackagesToDeactivate(bool all)
 				"directory\n", package->FileName().String());
 		}
 	}
+}
+
+
+bool
+CommitTransactionHandler::_IsReplacedByFileName(Package* package)
+{
+	for (int32 i = 0; i < fPackagesToActivate.CountItems(); i++) {
+		if (fPackagesToActivate.ItemAt(i)->FileName() == package->FileName())
+			return true;
+	}
+	return false;
 }
 
 
@@ -1556,15 +1566,16 @@ CommitTransactionHandler::_RunPostInstallScripts()
 
 
 void
-CommitTransactionHandler::_RunPreUninstallScripts()
+CommitTransactionHandler::_RunPreUninstallScripts(bool replacedOnly)
 {
-	// Note this runs in the correct order, so dependents get uninstalled before
-	// the packages they depend on.  No need for a reversed loop.
+	// Note PackageSet is ordered by pointer, not by dependencies.
 	for (PackageSet::iterator it = fPackagesToDeactivate.begin();
 		it != fPackagesToDeactivate.end(); ++it) {
 		Package* package = *it;
-		if (!package->IsActive())
+		if (!package->IsActive()
+			|| _IsReplacedByFileName(package) != replacedOnly) {
 			continue;
+		}
 		fCurrentPackage = package;
 		const BStringList& scripts = package->Info().PreUninstallScripts();
 		int32 count = scripts.CountStrings();

@@ -74,6 +74,7 @@ private:
 			void				_ApplyChanges();
 			void				_CreateOldStateDirectory();
 			void				_RemovePackagesToDeactivate(bool all);
+			bool				_IsReplacedByFileName(Package* package);
 			void				_MovePackageToOldStateDirectory(
 									Package* package);
 			void				_AddPackagesToActivate();
@@ -101,7 +102,7 @@ private:
 			void				_RevertUserGroupChanges();
 
 			void				_RunPostInstallScripts();
-			void				_RunPreUninstallScripts();
+			void				_RunPreUninstallScripts(bool replacedOnly);
 			void				_RunPostOrPreScript(Package* package,
 									const BString& script,
 									bool postNotPre);
