@@ -58,15 +58,23 @@ __BEGIN_DECLS
 extern const fenv_t	__fe_dfl_env;
 #define	FE_DFL_ENV	(&__fe_dfl_env)
 
-/* We need to be able to map status flag positions to mask flag positions */
-#define _FPUSW_SHIFT	16
+/*
+ * The environment is the VFP status and control register (FPSCR). Its
+ * cumulative exception flags (bits 0-4) match the FE_* exception values, the
+ * trap enable bits sit 8 bits higher, and the rounding mode is RMode
+ * (bits 22-23).
+ */
+#define _FPUSW_SHIFT	8
 #define	_ENABLE_MASK	(FE_ALL_EXCEPT << _FPUSW_SHIFT)
 
-#ifdef	ARM_HARD_FLOAT
-#define	__rfs(__fpsr)	__asm __volatile("rfs %0" : "=r" (*(__fpsr)))
-#define	__wfs(__fpsr)	__asm __volatile("wfs %0" : : "r" (__fpsr))
+#define	_FPSCR_RMODE_SHIFT	22
+#define	_FPSCR_RMODE_MASK	(0x3 << _FPSCR_RMODE_SHIFT)
+
+#ifdef	__ARM_FP
+#define	__rfs(__fpsr)	__asm __volatile("vmrs %0, fpscr" : "=r" (*(__fpsr)))
+#define	__wfs(__fpsr)	__asm __volatile("vmsr fpscr, %0" : : "r" (__fpsr))
 #else
-#define __rfs(__fpsr)
+#define __rfs(__fpsr)	(*(__fpsr) = 0)
 #define __wfs(__fpsr)
 #endif
 
@@ -124,20 +132,44 @@ fetestexcept(int __excepts)
 static __inline int
 fegetround(void)
 {
+	/* FPSCR RMode: nearest, plus infinity, minus infinity, zero */
+	static const int __modes[] = {
+		FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO
+	};
+	fexcept_t __fpsr;
 
-	/*
-	 * Apparently, the rounding mode is specified as part of the
-	 * instruction format on ARM, so the dynamic rounding mode is
-	 * indeterminate.  Some FPUs may differ.
-	 */
-	return (-1);
+	__rfs(&__fpsr);
+	return (__modes[(__fpsr & _FPSCR_RMODE_MASK) >> _FPSCR_RMODE_SHIFT]);
 }
 
 static __inline int
 fesetround(int __round)
 {
+	fexcept_t __fpsr;
+	uint32_t __rmode;
 
-	return (-1);
+	switch (__round) {
+	case FE_TONEAREST:
+		__rmode = 0;
+		break;
+	case FE_UPWARD:
+		__rmode = 1;
+		break;
+	case FE_DOWNWARD:
+		__rmode = 2;
+		break;
+	case FE_TOWARDZERO:
+		__rmode = 3;
+		break;
+	default:
+		return (-1);
+	}
+
+	__rfs(&__fpsr);
+	__fpsr &= ~_FPSCR_RMODE_MASK;
+	__fpsr |= __rmode << _FPSCR_RMODE_SHIFT;
+	__wfs(__fpsr);
+	return (0);
 }
 
 static __inline int

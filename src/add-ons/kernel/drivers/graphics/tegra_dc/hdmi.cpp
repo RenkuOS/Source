@@ -49,10 +49,13 @@ extern "C" status_t arm_dvc_i2c_write(uint8 address, uint8 reg,
 
 // Clock and reset controller
 #define TEGRA20_CAR_BASE			0x60006000
-#define CAR_RST_DEVICES_L			0x004
-#define CAR_RST_DEVICES_H			0x008
-#define CAR_CLK_OUT_ENB_L			0x010
-#define CAR_CLK_OUT_ENB_H			0x014
+// These change single bits, so that the drivers sharing them need no lock.
+#define CAR_RST_DEV_SET(bank)		(0x300 + (bank) * 8)
+#define CAR_RST_DEV_CLR(bank)		(0x304 + (bank) * 8)
+#define CAR_CLK_ENB_SET(bank)		(0x320 + (bank) * 8)
+#define CAR_CLK_ENB_CLR(bank)		(0x324 + (bank) * 8)
+#define CAR_BANK_L					0
+#define CAR_BANK_H					1
 #define CAR_PLLD_BASE				0x0d0
 #define CAR_PLLD_MISC				0x0dc
 #define CAR_CLK_SOURCE_DISP2		0x13c
@@ -180,6 +183,8 @@ extern "C" status_t arm_dvc_i2c_write(uint8 address, uint8 reg,
 #define DC_DISP_COLOR_KEY0_LOWER	0x436
 #define DC_DISP_COLOR_KEY0_UPPER	0x437
 #define BLEND_CKEY0					1u
+#define MAX_H_DDA_2_BYTES			0x8000
+#define MAX_H_DDA_4_BYTES			0x4000
 #define MAX_V_DDA					0xf000
 #define WIN_BLEND_NOKEY				0x70f
 #define WIN_BLEND_1WIN				0x710
@@ -247,6 +252,7 @@ extern "C" status_t arm_dvc_i2c_write(uint8 address, uint8 reg,
 #define HDMI_CTRL_MAX_AC_PACKET(x)	(((uint32)(x) & 0x1f) << 16)
 #define HDMI_CTRL_ENABLE			(1u << 30)
 #define HDMI_REKEY					56
+#define HDMI_MIN_H_BLANK			(HDMI_REKEY + 18)
 #define HDMI_VSYNC_WINDOW			0x46
 #define VSYNC_WINDOW_END(x)			((uint32)(x) & 0x3ff)
 #define VSYNC_WINDOW_START(x)		(((uint32)(x) & 0x3ff) << 16)
@@ -330,6 +336,9 @@ struct tmds_settings {
 
 
 static struct {
+	// held while a screen is connected or disconnected, taken before the lock
+	mutex			connect_lock;
+	// the state and the registers, only held for short
 	mutex			lock;
 	thread_id		thread;
 	volatile bool	quit;
@@ -441,19 +450,16 @@ map_registers(const char* name, phys_addr_t base, size_t size, area_id* _area)
 	back into reset and stops its clock.
 */
 static void
-enable_block(uint32 enableRegister, uint32 resetRegister, uint32 bit,
-	bool enable)
+enable_block(uint32 bank, uint32 bit, bool enable)
 {
+	write_car(CAR_RST_DEV_SET(bank), bit);
 	if (enable) {
-		write_car(resetRegister, read_car(resetRegister) | bit);
-		write_car(enableRegister, read_car(enableRegister) | bit);
+		write_car(CAR_CLK_ENB_SET(bank), bit);
 		snooze(1000);
-		write_car(resetRegister, read_car(resetRegister) & ~bit);
+		write_car(CAR_RST_DEV_CLR(bank), bit);
 		spin(10);
-	} else {
-		write_car(resetRegister, read_car(resetRegister) | bit);
-		write_car(enableRegister, read_car(enableRegister) & ~bit);
-	}
+	} else
+		write_car(CAR_CLK_ENB_CLR(bank), bit);
 }
 
 
@@ -517,7 +523,7 @@ setup_ddc()
 {
 	write_car(CAR_CLK_SOURCE_I2C2, CAR_SOURCE_PLL_P
 		| ((216000 + 8 * DDC_BUS_KHZ - 1) / (8 * DDC_BUS_KHZ) - 1));
-	enable_block(CAR_CLK_OUT_ENB_H, CAR_RST_DEVICES_H, CAR_I2C2_BIT, true);
+	enable_block(CAR_BANK_H, CAR_I2C2_BIT, true);
 
 	volatile uint32* i2c = sHdmi.i2c;
 	i2c[I2C_CNFG / 4] = I2C_CNFG_NEW_MASTER_FSM | I2C_CNFG_PACKET_MODE
@@ -699,6 +705,13 @@ parse_detailed_timing(const uint8* d, hdmi_mode& mode)
 		|| hActive < 640 || vActive < 480) {
 		return false;
 	}
+	// the sync pulses lie inside the blanking, and the data packets of HDMI
+	// need some of it too
+	if (hSyncWidth == 0 || vSyncWidth == 0 || hBlank < HDMI_MIN_H_BLANK
+		|| hSyncOffset + hSyncWidth >= hBlank
+		|| vSyncOffset + vSyncWidth >= vBlank) {
+		return false;
+	}
 
 	mode.pixel_clock = pixelClock;
 	mode.h_display = hActive;
@@ -802,8 +815,8 @@ is_hdmi_sink(const uint8* edid, uint32 size)
 	if (size < 256 || edid[128] != 0x02)
 		return false;
 	const uint8* cea = edid + 128;
-	uint32 end = cea[2];
-	for (uint32 i = 4; i < end && i < 127;) {
+	uint32 end = min_c(cea[2], 127);
+	for (uint32 i = 4; i + 3 < end;) {
 		uint32 tag = cea[i] >> 5;
 		uint32 length = cea[i] & 0x1f;
 		if (tag == 3 && length >= 3 && cea[i + 1] == 0x03
@@ -1043,6 +1056,10 @@ program_video_window()
 	uint32 y = (mode.v_display - height) / 2;
 	uint32 hIncrement = dda_increment(video.width, width);
 	uint32 vIncrement = dda_increment(video.height, height);
+	uint32 maxHIncrement = video.bytes_per_pixel == 2
+		? MAX_H_DDA_2_BYTES : MAX_H_DDA_4_BYTES;
+	bool visible = width > 1 && height > 1 && hIncrement <= maxHIncrement
+		&& vIncrement <= MAX_V_DDA;
 
 	write_dc(DC_CMD_DISPLAY_WINDOW_HEADER, WINDOW_B_SELECT);
 	write_dc(WIN_COLOR_DEPTH, video.color_depth);
@@ -1060,7 +1077,7 @@ program_video_window()
 	write_dc(WINBUF_START_ADDR, video.physical);
 	write_dc(WINBUF_ADDR_H_OFFSET, 0);
 	write_dc(WINBUF_ADDR_V_OFFSET, 0);
-	write_dc(WIN_OPTIONS, video.options);
+	write_dc(WIN_OPTIONS, visible ? video.options : 0);
 	write_dc(DC_CMD_DISPLAY_WINDOW_HEADER, WINDOW_A_SELECT);
 
 	write_dc(DC_CMD_STATE_CONTROL, STATE_GENERAL_UPDATE | STATE_WIN_A_UPDATE
@@ -1090,7 +1107,8 @@ program_overlay_window()
 	height = min_c(height, sHdmi.mode.v_display - y);
 	uint32 hIncrement = dda_increment(overlay.source_width, width);
 	uint32 vIncrement = dda_increment(overlay.source_height, height);
-	uint32 maxHIncrement = overlay.bytes_per_pixel == 2 ? 0x8000 : 0x4000;
+	uint32 maxHIncrement = overlay.bytes_per_pixel == 2
+		? MAX_H_DDA_2_BYTES : MAX_H_DDA_4_BYTES;
 	bool visible = overlay.visible && width > 1 && height > 1
 		&& hIncrement <= maxHIncrement && vIncrement <= MAX_V_DDA;
 
@@ -1139,7 +1157,7 @@ start_display_controller()
 	const hdmi_mode& mode = sHdmi.mode;
 
 	write_car(CAR_CLK_SOURCE_DISP2, CAR_SOURCE_PLL_D_OUT0);
-	enable_block(CAR_CLK_OUT_ENB_L, CAR_RST_DEVICES_L, CAR_DISP2_BIT, true);
+	enable_block(CAR_BANK_L, CAR_DISP2_BIT, true);
 
 	write_dc(DC_CMD_INT_ENABLE, 0);
 	write_dc(DC_CMD_INT_MASK, 0);
@@ -1203,7 +1221,7 @@ stop_display_controller()
 	snooze(40000);
 	write_dc(DC_CMD_DISPLAY_POWER_CONTROL, 0);
 
-	enable_block(CAR_CLK_OUT_ENB_L, CAR_RST_DEVICES_L, CAR_DISP2_BIT, false);
+	enable_block(CAR_BANK_L, CAR_DISP2_BIT, false);
 }
 
 
@@ -1317,7 +1335,7 @@ start_hdmi(bool hdmiSink)
 	const hdmi_mode& mode = sHdmi.mode;
 
 	write_car(CAR_CLK_SOURCE_HDMI, CAR_SOURCE_PLL_D_OUT0);
-	enable_block(CAR_CLK_OUT_ENB_H, CAR_RST_DEVICES_H, CAR_HDMI_BIT, true);
+	enable_block(CAR_BANK_H, CAR_HDMI_BIT, true);
 
 	// Power the serializer's PLL up
 	write_hdmi(HDMI_SOR_PLL0, read_hdmi(HDMI_SOR_PLL0) & ~SOR_PLL_PDBG);
@@ -1337,7 +1355,7 @@ start_hdmi(bool hdmiSink)
 
 	uint32 hBlank = mode.h_total - mode.h_display;
 	uint32 control = HDMI_CTRL_REKEY(HDMI_REKEY)
-		| HDMI_CTRL_MAX_AC_PACKET((hBlank - HDMI_REKEY - 18) / 32);
+		| HDMI_CTRL_MAX_AC_PACKET((hBlank - HDMI_MIN_H_BLANK) / 32);
 	if (hdmiSink)
 		control |= HDMI_CTRL_ENABLE;
 	write_hdmi(HDMI_CTRL, control);
@@ -1418,13 +1436,14 @@ stop_hdmi()
 	write_hdmi(HDMI_GENERIC_CTRL, 0);
 	write_hdmi(HDMI_SOR_PLL0, read_hdmi(HDMI_SOR_PLL0) | SOR_PLL_PWR
 		| SOR_PLL_PDBG);
-	enable_block(CAR_CLK_OUT_ENB_H, CAR_RST_DEVICES_H, CAR_HDMI_BIT, false);
+	enable_block(CAR_BANK_H, CAR_HDMI_BIT, false);
 }
 
 
 //	#pragma mark - connect and disconnect
 
 
+//!	Both locks must be held.
 static void
 disconnect()
 {
@@ -1440,15 +1459,21 @@ disconnect()
 }
 
 
+/*!	Only the connect lock must be held: the screen may take seconds to
+	answer, while the cursor and the video on the panel must go on.
+*/
 static void
 connect()
 {
 	void* settings = load_driver_settings("tegra_dc");
-	tmds_settings& tmds = sHdmi.tmds;
+	tmds_settings tmds = {};
 	// "hdmi_output false" leaves the HDMI block off with a screen plugged in
-	sHdmi.output_enabled = get_driver_boolean_parameter(settings,
-		"hdmi_output", true, true);
-	if (!sHdmi.output_enabled) {
+	bool outputEnabled = get_driver_boolean_parameter(settings, "hdmi_output",
+		true, true);
+	mutex_lock(&sHdmi.lock);
+	sHdmi.output_enabled = outputEnabled;
+	mutex_unlock(&sHdmi.lock);
+	if (!outputEnabled) {
 		unload_driver_settings(settings);
 		dprintf("tegra_dc: hdmi: output turned off in the settings\n");
 		return;
@@ -1494,7 +1519,10 @@ connect()
 			attempt, strerror(status), sHdmi.i2c[I2C_INT_STATUS / 4]);
 	}
 
+	MutexLocker locker(sHdmi.lock);
+
 	bool hdmiSink = true;
+	sHdmi.tmds = tmds;
 	sHdmi.mode = k720p;
 	sHdmi.screen_name[0] = '\0';
 	sHdmi.has_edid = status == B_OK;
@@ -1566,11 +1594,13 @@ hot_plug_thread(void*)
 			// the line kept its new level for two polls
 			plugged = now;
 			stable = 0;
+			MutexLocker connectLocker(sHdmi.connect_lock);
 			MutexLocker locker(sHdmi.lock);
 			sHdmi.plugged = plugged;
-			if (plugged)
+			if (plugged) {
+				locker.Unlock();
 				connect();
-			else
+			} else
 				disconnect();
 		}
 		snooze(POLL_INTERVAL);
@@ -1612,6 +1642,7 @@ hdmi_start(uint32 physical, uint16 width, uint16 height, uint32 colorDepth,
 
 	sHdmi.car_area = sHdmi.gpio_area = sHdmi.i2c_area = sHdmi.dc_area
 		= sHdmi.hdmi_area = -1;
+	mutex_init(&sHdmi.connect_lock, "tegra_dc hdmi connect");
 	mutex_init(&sHdmi.lock, "tegra_dc hdmi");
 	sHdmi.physical = physical;
 	sHdmi.width = width;
@@ -1633,6 +1664,7 @@ hdmi_start(uint32 physical, uint16 width, uint16 height, uint32 colorDepth,
 		|| sHdmi.dc == NULL || sHdmi.hdmi == NULL) {
 		unmap_all();
 		mutex_destroy(&sHdmi.lock);
+		mutex_destroy(&sHdmi.connect_lock);
 		return B_NO_MEMORY;
 	}
 	sHdmi.i2c += (TEGRA20_I2C2_BASE & 0xfff) / 4;
@@ -1644,6 +1676,7 @@ hdmi_start(uint32 physical, uint16 width, uint16 height, uint32 colorDepth,
 		status_t status = sHdmi.thread;
 		unmap_all();
 		mutex_destroy(&sHdmi.lock);
+		mutex_destroy(&sHdmi.connect_lock);
 		return status;
 	}
 	resume_thread(sHdmi.thread);
@@ -1663,11 +1696,12 @@ hdmi_stop()
 	wait_for_thread(sHdmi.thread, &result);
 	sHdmi.thread = -1;
 
+	mutex_lock(&sHdmi.connect_lock);
 	mutex_lock(&sHdmi.lock);
 	disconnect();
-	mutex_unlock(&sHdmi.lock);
 	unmap_all();
 	mutex_destroy(&sHdmi.lock);
+	mutex_destroy(&sHdmi.connect_lock);
 }
 
 
@@ -1709,6 +1743,7 @@ hdmi_get_status(tegra_dc_hdmi_status& status)
 		return;
 
 	MutexLocker locker(sHdmi.lock);
+	status.available = true;
 	status.plugged = sHdmi.plugged;
 	status.active = sHdmi.active;
 	status.enabled = sHdmi.output_enabled;
@@ -1734,10 +1769,28 @@ hdmi_reconnect()
 	if (sHdmi.thread <= 0)
 		return;
 
+	MutexLocker connectLocker(sHdmi.connect_lock);
 	MutexLocker locker(sHdmi.lock);
 	disconnect();
-	if (sHdmi.plugged)
+	bool plugged = sHdmi.plugged;
+	locker.Unlock();
+	if (plugged)
 		connect();
+}
+
+
+static void
+set_video_locked(const hdmi_video& video)
+{
+	bool changed = video.enabled != sHdmi.video.enabled;
+	sHdmi.video = video;
+	if (!sHdmi.active)
+		return;
+	if (changed) {
+		program_mirror_window();
+		program_cursor_window();
+	}
+	program_overlay_window();
 }
 
 
@@ -1749,15 +1802,56 @@ hdmi_set_video(const hdmi_video& video)
 		return;
 
 	MutexLocker locker(sHdmi.lock);
-	bool changed = video.enabled != sHdmi.video.enabled;
-	sHdmi.video = video;
-	if (!sHdmi.active)
+	set_video_locked(video);
+}
+
+
+/*!	Waits until window B shows what it was last set to: that happens at the
+	next frame boundary, and until then it reads the buffer from before.
+*/
+void
+hdmi_wait_for_video()
+{
+	// thread ids are positive; before hdmi_start() it is 0
+	if (sHdmi.thread <= 0)
 		return;
-	if (changed) {
-		program_mirror_window();
-		program_cursor_window();
+
+	bigtime_t timeout = system_time() + 100000;
+	while (system_time() < timeout) {
+		MutexLocker locker(sHdmi.lock);
+		if (!sHdmi.active
+			|| (read_dc(DC_CMD_STATE_CONTROL) & STATE_WIN_B_ACT_REQ) == 0) {
+			return;
+		}
+		locker.Unlock();
+		snooze(1000);
 	}
-	program_overlay_window();
+}
+
+
+/*!	The buffer is about to be freed: stops showing it, and returns once it is
+	not read any more.
+*/
+void
+hdmi_release_buffer(uint32 physical)
+{
+	// thread ids are positive; before hdmi_start() it is 0
+	if (sHdmi.thread <= 0)
+		return;
+
+	MutexLocker locker(sHdmi.lock);
+	if (sHdmi.video.enabled && sHdmi.video.physical == physical) {
+		hdmi_video off = {};
+		set_video_locked(off);
+	}
+	if (sHdmi.overlay.visible && sHdmi.overlay.physical == physical) {
+		sHdmi.overlay.visible = false;
+		if (sHdmi.active)
+			program_overlay_window();
+	}
+	locker.Unlock();
+
+	hdmi_wait_for_video();
 }
 
 

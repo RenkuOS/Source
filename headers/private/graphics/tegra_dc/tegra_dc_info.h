@@ -87,6 +87,7 @@ struct tegra_dc_hdmi_video {
 
 
 struct tegra_dc_hdmi_status {
+	bool			available;		// not with "hdmi false" in the settings
 	bool			plugged;		// the hot plug line is up
 	bool			active;			// the output runs
 	bool			has_edid;
