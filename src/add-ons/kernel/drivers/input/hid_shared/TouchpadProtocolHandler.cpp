@@ -16,6 +16,7 @@
 #include "HIDDevice.h"
 #include "HIDReport.h"
 #include "HIDReportItem.h"
+#include "TouchpadUnits.h"
 
 #include <new>
 #include <kernel.h>
@@ -48,9 +49,11 @@ TouchpadProtocolHandler::TouchpadProtocolHandler(HIDReport& report)
 	fFingerItemCount(0),
 	fContactCount(NULL),
 	fButtonCount(0),
+	fHasPressure(false),
 	fFrameCount(0),
 	fFrameRemaining(0),
 	fFrameButtons(0),
+	fFramePressure(0),
 	fLastReportTime(0),
 	fStaleReleases(0),
 	fReadErrors(0)
@@ -120,6 +123,14 @@ TouchpadProtocolHandler::AddHandlers(HIDDevice& device,
 
 		memcpy(handler->fFingerItems, fingers, sizeof(fingers));
 		handler->fFingerItemCount = fingerCount;
+		handler->fHasPressure = true;
+		for (uint32 j = 0; j < fingerCount; j++) {
+			HIDReportItem* pressure = fingers[j].pressure;
+			if (pressure == NULL || pressure->Signed()
+				|| pressure->Maximum() <= pressure->Minimum()) {
+				handler->fHasPressure = false;
+			}
+		}
 		handler->fContactCount = inputReport->FindItem(
 			B_HID_USAGE_PAGE_DIGITIZER, B_HID_UID_DIG_CONTACT_COUNT);
 
@@ -142,25 +153,58 @@ TouchpadProtocolHandler::AddHandlers(HIDDevice& device,
 		handler->fMaxX = x->Maximum() - x->Minimum();
 		handler->fMinY = y->Minimum();
 		handler->fMaxY = y->Maximum() - y->Minimum();
-		handler->fTracker.SetGeometry(handler->fMaxX, handler->fMaxY,
+
+		// With the physical size of the pad, movement_maker moves the
+		// pointer by the same distance for a millimetre on every pad. It
+		// takes the resolution of x for y too: scale y to it.
+		touchpad_specs& specs = handler->fSpecs;
+		uint32 width = hid_touchpad_physical_size(x->PhysicalMinimum(),
+			x->PhysicalMaximum(), x->UnitExponent(), x->Unit());
+		uint32 height = hid_touchpad_physical_size(y->PhysicalMinimum(),
+			y->PhysicalMaximum(), y->UnitExponent(), y->Unit());
+		handler->fScaledMaxY = handler->fMaxY;
+		if (width != 0 && height != 0 && handler->fMaxX <= INT16_MAX) {
+			uint64 scaledMaxY = (uint64)height * handler->fMaxX / width;
+			if (scaledMaxY > 0 && scaledMaxY <= INT16_MAX) {
+				handler->fScaledMaxY = (uint32)scaledMaxY;
+				specs.width = width;
+			}
+		}
+
+		handler->fTracker.SetGeometry(handler->fMaxX, handler->fScaledMaxY,
 			handler->fButtonCount);
 
-		touchpad_specs& specs = handler->fSpecs;
 		specs.areaStartX = 0;
 		specs.areaEndX = handler->fMaxX;
 		specs.areaStartY = 0;
-		specs.areaEndY = handler->fMaxY;
+		specs.areaEndY = handler->fScaledMaxY;
 		// The Synaptics driver uses 55 for a pad about 4000 units wide.
 		specs.edgeMotionWidth = max_c(handler->fMaxX * 55 / 4000, 1);
+		// Without a tip pressure, minPressure and realMaxPressure are the
+		// same: movement_maker then knows the pressure says nothing about
+		// how light a touch was, and lets the tap sensitivity limit how long
+		// a tap may last instead.
 		specs.minPressure = 0;
-		specs.realMaxPressure = 50;
+		specs.realMaxPressure = handler->fHasPressure
+			? HID_TOUCHPAD_MAX_PRESSURE : 0;
 		specs.maxPressure = 255;
 
 		TRACE_ALWAYS("touchpad: report %u, %" B_PRIu32 " contacts, %" B_PRIu32
-			"x%" B_PRIu32 ", %" B_PRIu32 " button%s%s\n", inputReport->ID(),
+			"x%" B_PRIu32 ", %" B_PRIu32 " button%s%s%s\n", inputReport->ID(),
 			fingerCount, handler->fMaxX, handler->fMaxY, handler->fButtonCount,
 			handler->fButtonCount == 1 ? "" : "s",
-			handler->fContactCount != NULL ? "" : ", no contact count");
+			handler->fContactCount != NULL ? "" : ", no contact count",
+			handler->fHasPressure ? ", pressure" : ", no pressure");
+		if (specs.width != 0) {
+			TRACE_ALWAYS("touchpad: %" B_PRIu32 ".%" B_PRIu32 " x %" B_PRIu32
+				".%" B_PRIu32 " mm, y scaled to %" B_PRIu32 "\n", width / 10,
+				width % 10, height / 10, height % 10, handler->fScaledMaxY);
+		} else {
+			TRACE_ALWAYS("touchpad: no usable physical size (x unit 0x%"
+				B_PRIx32 ", exponent %u, %" B_PRId32 "..%" B_PRId32 ")\n",
+				x->Unit(), x->UnitExponent(), x->PhysicalMinimum(),
+				x->PhysicalMaximum());
+		}
 
 		handler->SetNextHandler(handlerList);
 		handlerList = handler;
@@ -214,6 +258,9 @@ TouchpadProtocolHandler::_FindFingers(HIDReport& report,
 						break;
 					case B_HID_UID_DIG_CONTACT_IDENTIFIER:
 						finger.contactID = item;
+						break;
+					case B_HID_UID_DIG_TIP_PRESSURE:
+						finger.pressure = item;
 						break;
 				}
 			}
@@ -381,6 +428,8 @@ TouchpadProtocolHandler::_ReadMovement(touchpad_movement* movement,
 
 		int count = fTracker.AssignSlotsByID(fFrame, fFrameCount);
 		fFrameCount = 0;
+		if (fHasPressure)
+			fTracker.SetContactPressure(fFramePressure);
 		if (!fTracker.ProcessFrame(count, fFrameButtons, movement))
 			continue;
 
@@ -407,6 +456,7 @@ TouchpadProtocolHandler::_ParseReport()
 		fFrameRemaining = contactCount;
 
 		fFrameButtons = 0;
+		fFramePressure = 1;
 		for (uint32 i = 0; i < HID_TOUCHPAD_MAX_BUTTONS; i++) {
 			uint32 pressed;
 			if (read_item(fButtons[i], pressed) && (pressed & 1) != 0)
@@ -434,11 +484,22 @@ TouchpadProtocolHandler::_ParseReport()
 		if (fFrameCount == HID_TOUCHPAD_MAX_CONTACTS)
 			continue;
 
+		// The position is that of one contact, but which one is decided
+		// later; the hardest pressed is good enough for the tap test.
+		uint32 pressure;
+		if (fHasPressure && read_item(items.pressure, pressure)) {
+			fFramePressure = max_c(fFramePressure, hid_touchpad_pressure(
+				pressure, items.pressure->Minimum(),
+				items.pressure->Maximum()));
+		}
+
 		// movement_maker expects y to grow upwards, as on Synaptics pads.
 		touchpad_contact& c = fFrame[fFrameCount++];
 		c.id = id;
 		c.x = min_c(max_c(x, fMinX) - fMinX, fMaxX);
 		c.y = fMaxY - min_c(max_c(y, fMinY) - fMinY, fMaxY);
+		if (fScaledMaxY != fMaxY)
+			c.y = (uint32)((uint64)c.y * fScaledMaxY / fMaxY);
 	}
 
 	return fFrameRemaining == 0;

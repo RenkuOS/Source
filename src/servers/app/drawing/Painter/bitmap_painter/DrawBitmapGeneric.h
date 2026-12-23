@@ -29,6 +29,92 @@ struct ImageAccessor<PixFmt, Tile> {
 };
 
 
+/*!	agg::span_image_filter_rgba_bilinear without the taps whose weight is
+	0. On an axis that is not scaled and lands on whole pixels the fraction
+	is always 0 (ShadowBlur's stretched edges), so only two of the four
+	taps count. Leaving out terms that add 0 changes nothing.
+*/
+template<class Source, class Interpolator>
+class span_image_filter_rgba_bilinear_sparse
+	: public agg::span_image_filter<Source, Interpolator> {
+public:
+	typedef agg::span_image_filter<Source, Interpolator> base_type;
+	typedef typename Source::color_type color_type;
+	typedef typename Source::order_type order_type;
+	typedef typename color_type::value_type value_type;
+	typedef typename color_type::calc_type calc_type;
+
+	span_image_filter_rgba_bilinear_sparse(Source& source,
+		Interpolator& interpolator)
+		:
+		base_type(source, interpolator, 0)
+	{
+	}
+
+	void generate(color_type* span, int x, int y, unsigned len)
+	{
+		using namespace agg;
+		base_type::interpolator().begin(x + base_type::filter_dx_dbl(),
+			y + base_type::filter_dy_dbl(), len);
+		do {
+			int x_hr;
+			int y_hr;
+			base_type::interpolator().coordinates(&x_hr, &y_hr);
+			x_hr -= base_type::filter_dx_int();
+			y_hr -= base_type::filter_dy_int();
+			const int x_lr = x_hr >> image_subpixel_shift;
+			const int y_lr = y_hr >> image_subpixel_shift;
+			x_hr &= image_subpixel_mask;
+			y_hr &= image_subpixel_mask;
+
+			calc_type fg[4];
+			fg[0] = fg[1] = fg[2] = fg[3]
+				= image_subpixel_scale * image_subpixel_scale / 2;
+
+			const value_type* p
+				= (const value_type*)base_type::source().span(x_lr, y_lr, 2);
+			_Add(fg, p, (image_subpixel_scale - x_hr)
+				* (image_subpixel_scale - y_hr));
+			if (y_hr == 0) {
+				if (x_hr != 0) {
+					p = (const value_type*)base_type::source().next_x();
+					_Add(fg, p, x_hr * image_subpixel_scale);
+				}
+			} else if (x_hr == 0) {
+				p = (const value_type*)base_type::source().next_y();
+				_Add(fg, p, image_subpixel_scale * y_hr);
+			} else {
+				p = (const value_type*)base_type::source().next_x();
+				_Add(fg, p, x_hr * (image_subpixel_scale - y_hr));
+				p = (const value_type*)base_type::source().next_y();
+				_Add(fg, p, (image_subpixel_scale - x_hr) * y_hr);
+				p = (const value_type*)base_type::source().next_x();
+				_Add(fg, p, x_hr * y_hr);
+			}
+
+			const int shift = image_subpixel_shift * 2;
+			span->r = value_type(fg[order_type::R] >> shift);
+			span->g = value_type(fg[order_type::G] >> shift);
+			span->b = value_type(fg[order_type::B] >> shift);
+			span->a = value_type(fg[order_type::A] >> shift);
+
+			++span;
+			++base_type::interpolator();
+		} while (--len);
+	}
+
+private:
+	//! Adds \a weight times the four channels at \a p to \a fg.
+	static void _Add(calc_type* fg, const value_type* p, unsigned weight)
+	{
+		fg[0] += weight * p[0];
+		fg[1] += weight * p[1];
+		fg[2] += weight * p[2];
+		fg[3] += weight * p[3];
+	}
+};
+
+
 template<typename FillMode>
 struct DrawBitmapGeneric {
 	static void
@@ -94,7 +180,7 @@ struct DrawBitmapGeneric {
 
 		if ((options & B_FILTER_BITMAP_BILINEAR) != 0) {
 			// image filter (bilinear)
-			typedef agg::span_image_filter_rgba_bilinear<
+			typedef span_image_filter_rgba_bilinear_sparse<
 				source_type, interpolator_type> span_gen_type;
 			span_gen_type spanGenerator(source, interpolator);
 

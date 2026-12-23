@@ -48,6 +48,15 @@ devfs_publish_partition(const char *path, const partition_info *info)
 
 
 extern "C" status_t
+devfs_set_partition_size(const char* devicePath, const char* name, off_t size)
+{
+	printf("set partition size: %s (name \"%s\", size %lld)\n", devicePath,
+		name, size);
+	return B_OK;
+}
+
+
+extern "C" status_t
 devfs_rename_partition(const char* devicePath, const char* oldName, const char* newName)
 {
 	printf("rename partition: %s (oldName \"%s\", newName \"%s\")\n",

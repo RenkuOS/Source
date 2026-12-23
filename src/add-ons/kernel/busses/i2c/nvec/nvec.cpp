@@ -1,6 +1,8 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ *
+ * SPDX-License-Identifier: MIT
  */
 
 
@@ -154,6 +156,8 @@ struct nvec_msg {
 	uint8	data[NVEC_MSG_SIZE];
 	uint32	size;
 	uint32	pos;
+	bool	isAnswer;	// received: the answer to the message sent as
+	uint32	request;	// number "request" (txHead)
 };
 
 
@@ -186,6 +190,7 @@ struct nvec_device {
 	uint32				txHead;		// being sent
 	uint32				txTail;		// next free one
 	nvec_msg			txNoOp;
+	bool				txSent;		// txHead was read, not yet answered
 	uint32				protocolErrors;
 	uint32				interrupts;
 	uint32				lostInterrupts;
@@ -207,8 +212,8 @@ struct nvec_device {
 	// ec_request(): one request at a time, waiting for its reply
 	mutex				requestLock;
 	sem_id				requestSem;
-	volatile int32		requestClass;	// -1 when no request is waiting
-	volatile int32		requestSubCommand;
+	bool				requestWaiting;	// these are under the lock above
+	uint32				requestIndex;	// its number in txMessages
 	nvec_msg			reply;
 
 	// keyboard
@@ -217,6 +222,7 @@ struct nvec_device {
 	uint32				keyHead;
 	uint32				keyTail;
 	sem_id				keySem;
+	int32				keyboardOpenCount;
 	uint32				repeatKey;
 	bigtime_t			repeatDelay;
 	bigtime_t			repeatRate;
@@ -231,6 +237,11 @@ struct nvec_device {
 	// powerButtonLock too
 	bool				lidChanged;		// not read since it changed
 	select_sync_pool*	lidSelectPool;
+	// the AC adapter, watched by the power_daemon as an ACPI one: protected
+	// by powerButtonLock too
+	bool				acOnline;
+	bool				acChanged;		// not read since it changed
+	select_sync_pool*	acSelectPool;
 
 	// touchpad
 	spinlock			mouseLock;
@@ -266,7 +277,7 @@ struct nvec_device {
 
 	// battery and power supply, polled
 	spinlock			batteryLock;
-	bool				acOnline;
+	uint32				batteryValues;	// a bit for each BAT_* value we got
 	bool				batteryPresent;
 	uint32				batteryState;
 	uint32				batteryPercent;
@@ -286,6 +297,7 @@ enum nvec_device_kind {
 	NVEC_KEYBOARD,
 	NVEC_MOUSE,
 	NVEC_BATTERY,
+	NVEC_AC,
 	NVEC_POWER_BUTTON,
 	NVEC_LID,
 };
@@ -422,28 +434,20 @@ setup_hardware(nvec_device* device)
 	*tristate &= ~(1U << 12);
 	delete_area(area);
 
-	// the request line, not asserted: the EC is asked to read when it
-	// goes low
-	// (setup_hardware() runs again when the controller is restarted)
-	if (sTegraGPIO == NULL) {
-		status = get_module(TEGRA_GPIO_MODULE_NAME,
-			(module_info**)&sTegraGPIO);
-		if (status != B_OK) {
-			sTegraGPIO = NULL;
-			return status;
-		}
+	// the request line, not asserted: low asks the EC to read
+	status = get_module(TEGRA_GPIO_MODULE_NAME, (module_info**)&sTegraGPIO);
+	if (status != B_OK) {
+		sTegraGPIO = NULL;
+		return status;
 	}
-	if (!device->requestGPIOAcquired) {
-		status = sTegraGPIO->acquire(device->requestGPIO, "nvec");
-		if (status != B_OK)
-			return status;
-		device->requestGPIOAcquired = true;
-	}
+	status = sTegraGPIO->acquire(device->requestGPIO, "nvec");
+	if (status != B_OK)
+		return status;
+	device->requestGPIOAcquired = true;
 	status = sTegraGPIO->configure_output(device->requestGPIO,
 		!device->requestActiveLow);
 	if (status != B_OK)
 		return status;
-
 
 	setup_slave(device);
 	return B_OK;
@@ -536,6 +540,19 @@ start_tx(nvec_device* device)
 }
 
 
+/*!	Called with the lock held. Only once the EC has read the message at txHead
+	is this its answer, and not a late one to a message given up on.
+*/
+static void
+answer_received(nvec_device* device)
+{
+	if (!device->txSent)
+		return;
+	device->txSent = false;
+	release_sem_etc(device->transferSem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
 //! Called with the lock held.
 static void
 rx_completed(nvec_device* device)
@@ -552,16 +569,18 @@ rx_completed(nvec_device* device)
 		}
 		// the battery answers are often incomplete, still count them
 		if (message->data[0] == NVEC_BAT)
-			release_sem_etc(device->transferSem, 1, B_DO_NOT_RESCHEDULE);
+			answer_received(device);
 		return;
 	}
 
 	message->size = message->pos;
+	message->isAnswer = !is_event(message) && device->txSent;
+	message->request = device->txHead;
 	device->rxHead++;
 	if (is_event(message))
 		device->events++;
-	if (!is_event(message))
-		release_sem_etc(device->transferSem, 1, B_DO_NOT_RESCHEDULE);
+	else
+		answer_received(device);
 	release_sem_etc(device->rxSem, 1, B_DO_NOT_RESCHEDULE);
 }
 
@@ -653,6 +672,10 @@ nvec_interrupt(void* data)
 				protocol_error(device, status, true);
 			} else if (device->tx->pos < device->tx->size) {
 				toSend = device->tx->data[device->tx->pos++];
+				if (device->tx->pos == device->tx->size
+					&& device->tx != &device->txNoOp) {
+					device->txSent = true;
+				}
 			} else {
 				protocol_error(device, status, true);
 			}
@@ -695,9 +718,12 @@ nvec_interrupt(void* data)
 }
 
 
-/*!	Queues a message for the EC; \a data starts with the message type. */
+/*!	Queues a message for the EC; \a data starts with the message type.
+	\a waiting is for ec_request(), which waits for the answer.
+*/
 static status_t
-nvec_write(nvec_device* device, const uint8* data, uint32 size)
+nvec_write(nvec_device* device, const uint8* data, uint32 size,
+	bool waiting = false)
 {
 	if (size + 1 > NVEC_MSG_SIZE)
 		return B_BAD_VALUE;
@@ -711,12 +737,19 @@ nvec_write(nvec_device* device, const uint8* data, uint32 size)
 	memcpy(message->data + 1, data, size);
 	message->size = size + 1;
 	message->pos = 0;
+	if (waiting) {
+		device->requestWaiting = true;
+		device->requestIndex = device->txTail;
+	}
 	device->txTail++;
 	locker.Unlock();
 
 	release_sem(device->txSem);
 	return B_OK;
 }
+
+
+static void release_repeating_key(nvec_device* device);
 
 
 /*!	Sends the queued messages one after the other: asks the EC to read, and
@@ -741,10 +774,19 @@ tx_thread(void* data)
 			status_t status = acquire_sem_etc(device->transferSem, 1,
 				B_RELATIVE_TIMEOUT, 2000000);
 
-			if (status != B_OK)
+			if (status != B_OK) {
 				restart_controller(device);
+				release_repeating_key(device);
+			}
 
 			InterruptsSpinLocker locker(device->lock);
+			device->txSent = false;
+			if (status != B_OK) {
+				// an answer that came just now is too late
+				locker.Unlock();
+				acquire_sem_etc(device->transferSem, 1, B_RELATIVE_TIMEOUT, 0);
+				locker.Lock();
+			}
 			if (status == B_OK || ++tries >= 3) {
 				if (status != B_OK) {
 					TRACE_ALWAYS("no answer to message %#x, dropping it\n",
@@ -767,12 +809,20 @@ tx_thread(void* data)
 //	#pragma mark - keyboard and touchpad
 
 
+/*!	Queues a key for the input server. When the queue is full, a key-down is
+	dropped, but never a key-up, which would leave the key repeating: it takes
+	the place of the oldest entry.
+*/
 static void
 put_key(nvec_device* device, uint32 keycode, bool down)
 {
 	InterruptsSpinLocker locker(device->keyLock);
-	if (device->keyHead - device->keyTail >= NVEC_KEY_COUNT)
-		return;
+	bool full = device->keyHead - device->keyTail >= NVEC_KEY_COUNT;
+	if (full) {
+		if (down)
+			return;
+		device->keyTail++;
+	}
 
 	raw_key_info& info = device->keys[device->keyHead % NVEC_KEY_COUNT];
 	info.timestamp = system_time();
@@ -781,7 +831,21 @@ put_key(nvec_device* device, uint32 keycode, bool down)
 	device->keyHead++;
 	locker.Unlock();
 
-	release_sem_etc(device->keySem, 1, B_DO_NOT_RESCHEDULE);
+	// a full queue keeps its count: the oldest entry made room
+	if (!full)
+		release_sem_etc(device->keySem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+/*!	Releases the key that repeats, if any: the EC lost events, and the one
+	that said it was released may be among them.
+*/
+static void
+release_repeating_key(nvec_device* device)
+{
+	uint32 key = device->repeatKey;
+	if (key != 0)
+		put_key(device, key, false);
 }
 
 
@@ -1371,16 +1435,54 @@ message_string(const nvec_msg* message, char* string)
 }
 
 
+// what does not change while a battery is in
+static const uint8 kDetails[] = { BAT_LAST_FULL_CHARGE_CAPACITY,
+	BAT_DESIGN_CAPACITY, BAT_CRITICAL_CAPACITY, BAT_MANUFACTURER, BAT_MODEL,
+	BAT_TYPE };
+
+
 static void
 request_battery_details(nvec_device* device)
 {
-	static const uint8 kDetails[] = { BAT_LAST_FULL_CHARGE_CAPACITY,
-		BAT_DESIGN_CAPACITY, BAT_CRITICAL_CAPACITY, BAT_MANUFACTURER,
-		BAT_MODEL, BAT_TYPE };
 	for (size_t i = 0; i < B_COUNT_OF(kDetails); i++) {
 		uint8 request[] = { NVEC_BAT, kDetails[i] };
 		nvec_write(device, request, sizeof(request));
 	}
+}
+
+
+/*!	The EC's answers are often incomplete: asks for one of the details that
+	did not come yet. Returns whether there was one.
+*/
+static bool
+request_missing_detail(nvec_device* device)
+{
+	InterruptsSpinLocker locker(device->batteryLock);
+	bool present = device->batteryPresent;
+	uint32 values = device->batteryValues;
+	locker.Unlock();
+
+	for (size_t i = 0; present && i < B_COUNT_OF(kDetails); i++) {
+		if ((values & (1 << kDetails[i])) == 0) {
+			uint8 request[] = { NVEC_BAT, kDetails[i] };
+			nvec_write(device, request, sizeof(request));
+			return true;
+		}
+	}
+	return false;
+}
+
+
+static void
+set_ac_online(nvec_device* device, bool online)
+{
+	MutexLocker locker(device->powerButtonLock);
+	if (online == device->acOnline)
+		return;
+	device->acOnline = online;
+	device->acChanged = true;
+	if (device->acSelectPool != NULL)
+		notify_select_event_pool(device->acSelectPool, B_SELECT_READ);
 }
 
 
@@ -1403,6 +1505,8 @@ handle_battery_message(nvec_device* device, const nvec_msg* message)
 			uint8 status = message->data[4];
 			bool present = (status & 1) != 0;
 			requestDetails = present && !device->batteryPresent;
+			if (requestDetails)
+				device->batteryValues = 0;
 			device->batteryPresent = present;
 			switch ((status >> 1) & 3) {
 				case 0:
@@ -1449,6 +1553,8 @@ handle_battery_message(nvec_device* device, const nvec_msg* message)
 			message_string(message, device->type);
 			break;
 	}
+	if (message->data[2] < 32)
+		device->batteryValues |= 1 << message->data[2];
 	locker.Unlock();
 
 	if (requestDetails)
@@ -1509,6 +1615,7 @@ check_stalled_transfer(nvec_device* device)
 		return;
 
 	restart_controller(device);
+	release_repeating_key(device);
 	// the message the EC may have been about to read is still ours to send
 	if (sending)
 		set_request(device, true);
@@ -1526,6 +1633,8 @@ enable_input_again(nvec_device* device)
 {
 	static const uint8 kGlobalEvents[] = { NVEC_SLEEP, GLOBAL_EVENTS, 1 };
 	static const uint8 kKeyboardEnable[] = { NVEC_KBD, KBD_ENABLE };
+
+	release_repeating_key(device);
 
 	nvec_write(device, kGlobalEvents, sizeof(kGlobalEvents));
 	snooze(50000);
@@ -1548,13 +1657,14 @@ poll_thread(void* data)
 	static const uint8 kBatteryValues[] = { BAT_SLOT_STATUS, BAT_VOLTAGE,
 		BAT_CURRENT, BAT_CAPACITY_REMAINING };
 	uint32 next = 0;
+	int32 detailRequests = 0;
 	uint32 lastEvents = 0;
 	int32 quietRounds = 0;
 	int32 reenabled = 0;
 
 	while (!device->stopping) {
 		// About 30 seconds without any event: wake the input up again
-		if (device->events != lastEvents) {
+		if (device->events != lastEvents || device->settingUp) {
 			lastEvents = device->events;
 			quietRounds = 0;
 		} else if (++quietRounds >= 6) {
@@ -1564,13 +1674,26 @@ poll_thread(void* data)
 			enable_input_again(device);
 		}
 
-		static const uint8 kSystemStatus[] = { NVEC_SYS, GET_SYSTEM_STATUS };
-		nvec_write(device, kSystemStatus, sizeof(kSystemStatus));
-		snooze(100000);
+		// Not while others are still waiting to be sent: an EC that does not
+		// answer them takes longer for each than we wait here.
+		InterruptsSpinLocker locker(device->lock);
+		bool idle = device->txHead == device->txTail;
+		locker.Unlock();
+		if (idle && !device->settingUp) {
+			static const uint8 kSystemStatus[] = { NVEC_SYS,
+				GET_SYSTEM_STATUS };
+			nvec_write(device, kSystemStatus, sizeof(kSystemStatus));
+			snooze(100000);
 
-		uint8 request[] = { NVEC_BAT,
-			kBatteryValues[next++ % B_COUNT_OF(kBatteryValues)] };
-		nvec_write(device, request, sizeof(request));
+			uint8 request[] = { NVEC_BAT,
+				kBatteryValues[next++ % B_COUNT_OF(kBatteryValues)] };
+			nvec_write(device, request, sizeof(request));
+			snooze(100000);
+
+			// some batteries may not have all of them: not for ever
+			if (detailRequests < 60 && request_missing_detail(device))
+				detailRequests++;
+		}
 
 		for (int32 i = 0; i < 50 && !device->stopping; i++) {
 			snooze(100000);
@@ -1603,15 +1726,20 @@ rx_thread(void* data)
 				continue;
 			message = device->rxMessages[device->rxTail % NVEC_RX_COUNT];
 			device->rxTail++;
-		}
 
-		if (!is_event(&message) && device->requestClass >= 0
-			&& (message.data[0] & 0x8f) == device->requestClass
-			&& message.size >= 3
-			&& message.data[2] == device->requestSubCommand) {
-			device->reply = message;
-			device->requestClass = -1;
-			release_sem(device->requestSem);
+			if (device->requestWaiting && message.isAnswer
+				&& message.request == device->requestIndex) {
+				const uint8* request = device->txMessages[
+					message.request % NVEC_TX_COUNT].data + 1;
+				if (message.size >= 3
+					&& (message.data[0] & 0x8f) == request[0]
+					&& message.data[2] == request[1]) {
+					device->reply = message;
+					device->requestWaiting = false;
+					release_sem_etc(device->requestSem, 1,
+						B_DO_NOT_RESCHEDULE);
+				}
+			}
 		}
 
 		switch (message.data[0] & 0x8f) {
@@ -1639,7 +1767,10 @@ rx_thread(void* data)
 
 			case NVEC_SYS:
 				if (message.size >= 6 && message.data[2] == GET_SYSTEM_STATUS) {
-					device->acOnline = message_uint16(&message) != 0;
+					// Linux takes any bit of it for the AC adapter, but the
+					// lid and the power button have theirs here too
+					set_ac_online(device, (message_uint16(&message)
+						& ~(LID_SWITCH | PWR_BUTTON)) != 0);
 					break;
 				}
 				break;
@@ -1649,11 +1780,7 @@ rx_thread(void* data)
 					TRACE_ALWAYS("EC firmware version %02x.%02x.%02x / %02x\n",
 						message.data[4], message.data[5], message.data[6],
 						message.data[7]);
-					break;
 				}
-				// fall through
-
-			default:
 				break;
 		}
 	}
@@ -1706,15 +1833,24 @@ ec_request(nvec_device* device, const uint8* request, uint32 size,
 	while (acquire_sem_etc(device->requestSem, 1, B_RELATIVE_TIMEOUT, 0)
 			== B_OK) {
 	}
-	device->requestSubCommand = request[1];
-	device->requestClass = request[0];
 
-	status_t status = nvec_write(device, request, size);
-	if (status == B_OK) {
+	status_t status = nvec_write(device, request, size, true);
+	if (status != B_OK)
+		return status;
+
+	// tx_thread() may still be sending it, for up to three times: given up
+	// on before, its answer would be taken for that of the next request
+	bool sending;
+	do {
 		status = acquire_sem_etc(device->requestSem, 1, B_RELATIVE_TIMEOUT,
 			1000000);
-	}
-	device->requestClass = -1;
+
+		InterruptsSpinLocker spinLocker(device->lock);
+		sending = (int32)(device->txHead - device->requestIndex) <= 0;
+		if (status != B_TIMED_OUT || !sending)
+			device->requestWaiting = false;
+	} while (status == B_TIMED_OUT && sending);
+
 	if (status == B_OK && reply != NULL)
 		*reply = device->reply;
 	return status;
@@ -1851,13 +1987,14 @@ setup_absolute_mode(nvec_device* device)
 		return B_ERROR;
 
 	// the sliced query changed the resolution: back to the defaults
-	uint8 value;
-	if (touchpad_command(device, 0xf6) != B_OK
-		|| elantech_write_register(device, 0x10, 0x0b) != B_OK
-		|| elantech_read_register(device, 0x10, &value) != B_OK) {
+	if (touchpad_command(device, 0xf6) != B_OK)
 		return B_ERROR;
-	}
-	if (value != 0x0b) {
+	uint8 value = 0;
+	if (elantech_write_register(device, 0x10, 0x0b) != B_OK
+		|| elantech_read_register(device, 0x10, &value) != B_OK
+		|| value != 0x0b) {
+		// It may have taken it all the same, but would be read as in
+		// relative mode: put it back
 		TRACE_ALWAYS("the touchpad did not take the absolute mode (%#x)\n",
 			value);
 		elantech_write_register(device, 0x10, 0);
@@ -1984,8 +2121,20 @@ nvec_open(void* cookie, const char* path, int openMode, void** _cookie)
 		handle->kind = NVEC_POWER_BUTTON;
 	else if (strstr(path, "lid") != NULL)
 		handle->kind = NVEC_LID;
+	else if (strstr(path, "acpi_ac") != NULL)
+		handle->kind = NVEC_AC;
 	else
 		handle->kind = NVEC_BATTERY;
+
+	if (handle->kind == NVEC_KEYBOARD
+		&& atomic_add(&handle->device->keyboardOpenCount, 1) == 0) {
+		// what was typed while no one was reading is of no use anymore; the
+		// count left in the semaphore does no harm, see read_key()
+		InterruptsSpinLocker locker(handle->device->keyLock);
+		handle->device->keyTail = handle->device->keyHead;
+		handle->device->repeatKey = 0;
+	}
+
 	*_cookie = handle;
 	return B_OK;
 }
@@ -2001,8 +2150,28 @@ nvec_close(void* cookie)
 static status_t
 nvec_free(void* cookie)
 {
-	delete (nvec_handle*)cookie;
+	nvec_handle* handle = (nvec_handle*)cookie;
+	if (handle->kind == NVEC_KEYBOARD)
+		atomic_add(&handle->device->keyboardOpenCount, -1);
+	delete handle;
 	return B_OK;
+}
+
+
+/*!	The select pool of the devices that can be read, NULL for the others. */
+static select_sync_pool**
+select_pool(nvec_handle* handle)
+{
+	switch (handle->kind) {
+		case NVEC_POWER_BUTTON:
+			return &handle->device->powerButtonSelectPool;
+		case NVEC_AC:
+			return &handle->device->acSelectPool;
+		case NVEC_LID:
+			return &handle->device->lidSelectPool;
+		default:
+			return NULL;
+	}
 }
 
 
@@ -2010,28 +2179,30 @@ static status_t
 nvec_read(void* cookie, off_t position, void* buffer, size_t* _length)
 {
 	nvec_handle* handle = (nvec_handle*)cookie;
-	if ((handle->kind != NVEC_POWER_BUTTON && handle->kind != NVEC_LID)
-		|| *_length < 1) {
+	if (select_pool(handle) == NULL || *_length < 1) {
 		*_length = 0;
 		return B_NOT_ALLOWED;
 	}
 
-	// the button: 1 if it was pressed since the last read; the lid: 1 when
-	// it is open, 0 when it is closed, as the ACPI lid
+	// the button: 1 if it was pressed since the last read; the AC adapter: 1
+	// while it is connected; the lid: 1 while it is open; as the ACPI ones
 	nvec_device* device = handle->device;
 	MutexLocker locker(device->powerButtonLock);
-	uint8 pressed;
-	if (handle->kind == NVEC_LID) {
-		pressed = device->lidClosed ? 0 : 1;
+	uint8 value;
+	if (handle->kind == NVEC_AC) {
+		value = device->acOnline ? 1 : 0;
+		device->acChanged = false;
+	} else if (handle->kind == NVEC_LID) {
+		value = device->lidClosed ? 0 : 1;
 		device->lidChanged = false;
 	} else {
-		pressed = device->powerButtonPressed;
+		value = device->powerButtonPressed;
 		device->powerButtonPressed = 0;
 	}
 	locker.Unlock();
 
 	if (!IS_USER_ADDRESS(buffer)
-		|| user_memcpy(buffer, &pressed, sizeof(pressed)) != B_OK) {
+		|| user_memcpy(buffer, &value, sizeof(value)) != B_OK) {
 		return B_BAD_ADDRESS;
 	}
 	*_length = 1;
@@ -2043,19 +2214,19 @@ static status_t
 nvec_select(void* cookie, uint8 event, selectsync* sync)
 {
 	nvec_handle* handle = (nvec_handle*)cookie;
-	if ((handle->kind != NVEC_POWER_BUTTON && handle->kind != NVEC_LID)
-		|| event != B_SELECT_READ) {
+	select_sync_pool** pool = select_pool(handle);
+	if (pool == NULL || event != B_SELECT_READ)
 		return B_BAD_VALUE;
-	}
 
 	nvec_device* device = handle->device;
-	bool lid = handle->kind == NVEC_LID;
 	MutexLocker locker(device->powerButtonLock);
-	status_t status = add_select_sync_pool_entry(lid
-		? &device->lidSelectPool : &device->powerButtonSelectPool, sync,
-		event);
-	if (status == B_OK
-		&& (lid ? device->lidChanged : device->powerButtonPressed != 0))
+	status_t status = add_select_sync_pool_entry(pool, sync, event);
+	bool readable = device->powerButtonPressed != 0;
+	if (handle->kind == NVEC_AC)
+		readable = device->acChanged;
+	else if (handle->kind == NVEC_LID)
+		readable = device->lidChanged;
+	if (status == B_OK && readable)
 		notify_select_event(sync, event);
 	return status;
 }
@@ -2065,16 +2236,12 @@ static status_t
 nvec_deselect(void* cookie, uint8 event, selectsync* sync)
 {
 	nvec_handle* handle = (nvec_handle*)cookie;
-	if ((handle->kind != NVEC_POWER_BUTTON && handle->kind != NVEC_LID)
-		|| event != B_SELECT_READ) {
+	select_sync_pool** pool = select_pool(handle);
+	if (pool == NULL || event != B_SELECT_READ)
 		return B_BAD_VALUE;
-	}
 
-	nvec_device* device = handle->device;
-	MutexLocker locker(device->powerButtonLock);
-	return remove_select_sync_pool_entry(handle->kind == NVEC_LID
-		? &device->lidSelectPool : &device->powerButtonSelectPool, sync,
-		event);
+	MutexLocker locker(handle->device->powerButtonLock);
+	return remove_select_sync_pool_entry(pool, sync, event);
 }
 
 
@@ -2097,7 +2264,7 @@ read_key(nvec_device* device, void* buffer)
 				: B_INFINITE_TIMEOUT);
 
 		raw_key_info info;
-		if (status == B_TIMED_OUT) {
+		if (status == B_TIMED_OUT || status == B_WOULD_BLOCK) {
 			// the EC does not repeat keys itself
 			if (device->repeatKey == 0)
 				continue;
@@ -2160,6 +2327,8 @@ static status_t
 read_touchpad(nvec_device* device, void* buffer)
 {
 	touchpad_read read;
+	memset(&read, 0, sizeof(read));
+		// don't leak kernel stack contents
 	if (!IS_USER_ADDRESS(buffer)
 		|| user_memcpy(&read.timeout, &((touchpad_read*)buffer)->timeout,
 			sizeof(read.timeout)) != B_OK) {
@@ -2210,7 +2379,10 @@ battery_control(nvec_device* device, uint32 op, void* buffer)
 			InterruptsSpinLocker locker(device->batteryLock);
 			if (device->batteryPresent) {
 				info.state = device->batteryState;
+				// not before the charge is known: it is asked for last
 				if (device->critical != 0
+					&& (device->batteryValues & (1 << BAT_CAPACITY_REMAINING))
+						!= 0
 					&& device->remaining <= device->critical) {
 					info.state |= BATTERY_CRITICAL_STATE;
 				}
@@ -2312,10 +2484,17 @@ nvec_control(void* cookie, uint32 op, void* buffer, size_t length)
 			}
 
 			case KB_SET_KEY_REPEAT_DELAY:
-				if (!IS_USER_ADDRESS(buffer))
+			{
+				bigtime_t delay;
+				if (!IS_USER_ADDRESS(buffer)
+					|| user_memcpy(&delay, buffer, sizeof(delay)) != B_OK) {
 					return B_BAD_ADDRESS;
-				return user_memcpy(&device->repeatDelay, buffer,
-					sizeof(bigtime_t));
+				}
+				if (delay <= 0)
+					return B_BAD_VALUE;
+				device->repeatDelay = delay;
+				return B_OK;
+			}
 
 			case KB_GET_KEY_REPEAT_DELAY:
 				if (!IS_USER_ADDRESS(buffer))
@@ -2427,7 +2606,6 @@ nvec_init_driver(device_node* node, void** _cookie)
 		// the power_daemon reads the state of the lid when it starts
 	mutex_init(&device->requestLock, "nvec request");
 	device->requestSem = -1;
-	device->requestClass = -1;
 	device->registersArea = device->pwmArea = -1;
 	device->rxSem = device->txSem = device->transferSem = device->keySem
 		= device->mouseSem = -1;
@@ -2502,11 +2680,16 @@ nvec_init_driver(device_node* node, void** _cookie)
 
 	load_touchpad_settings();
 	start_ec(device);
-	start_touchpad(device);
 
+	// the poll thread gets the EC going again should it stall meanwhile
+	device->settingUp = true;
 	device->pollThread = spawn_kernel_thread(poll_thread, "nvec poll",
 		B_LOW_PRIORITY, device);
 	resume_thread(device->pollThread);
+
+	// here and not in the poll thread: what it finds decides which device is
+	// published
+	start_touchpad(device);
 
 	sPowerOffDevice = device;
 	gArmPowerOffHook = &nvec_power_off;
@@ -2542,8 +2725,6 @@ nvec_uninit_driver(void* cookie)
 
 	device->stopping = true;
 	remove_io_interrupt_handler(device->irq, nvec_interrupt, device);
-	mutex_destroy(&device->powerButtonLock);
-	mutex_destroy(&device->requestLock);
 	delete_sem(device->rxSem);
 	delete_sem(device->txSem);
 	delete_sem(device->transferSem);
@@ -2554,6 +2735,8 @@ nvec_uninit_driver(void* cookie)
 	wait_for_thread(device->rxThread, &result);
 	wait_for_thread(device->txThread, &result);
 	wait_for_thread(device->pollThread, &result);
+	mutex_destroy(&device->powerButtonLock);
+	mutex_destroy(&device->requestLock);
 	delete_area(device->registersArea);
 	delete_area(device->pwmArea);
 	release_request_gpio(device);
@@ -2579,6 +2762,11 @@ nvec_register_child_devices(void* cookie)
 	if (status == B_OK) {
 		status = gDeviceManager->publish_device(device->node,
 			"power/nvec_battery/0", NVEC_DEVICE_MODULE_NAME);
+	}
+	if (status == B_OK) {
+		// where the power_daemon looks for it; there is no ACPI here
+		status = gDeviceManager->publish_device(device->node,
+			"power/acpi_ac/0", NVEC_DEVICE_MODULE_NAME);
 	}
 	if (status == B_OK) {
 		status = gDeviceManager->publish_device(device->node,

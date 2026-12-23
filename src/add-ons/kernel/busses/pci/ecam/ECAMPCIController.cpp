@@ -177,6 +177,15 @@ ECAMPCIController::GetMaxBusDevices(int32& count)
 
 
 status_t
+ECAMPCIController::GetBusRange(uint8& startBus, uint8& endBus)
+{
+	startBus = fStartBusNumber;
+	endBus = fEndBusNumber;
+	return B_OK;
+}
+
+
+status_t
 ECAMPCIController::ReadIrq(uint8 bus, uint8 device, uint8 function,
 	uint8 pin, uint8& irq)
 {
