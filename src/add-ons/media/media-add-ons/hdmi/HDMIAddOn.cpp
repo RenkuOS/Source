@@ -29,6 +29,7 @@
 #include <StringList.h>
 #include <TimeSource.h>
 
+#include <driver_settings.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -53,50 +54,63 @@ enum {
 static const char* kModeValues[] = { NULL, "preferred", "720p" };
 
 
-/*!	The tegra_dc driver settings file: lines of "key value", kept as they
-	are except for the keys changed here.
+/*!	Whether the display driver has an HDMI output, and it is not left off
+	with "hdmi false" in the driver's settings.
+*/
+static bool
+has_hdmi_output()
+{
+	int device = open(kDevice, O_RDWR);
+	if (device < 0)
+		return false;
+	tegra_dc_hdmi_status status;
+	bool available = ioctl(device, TEGRA_DC_GET_HDMI_STATUS, &status,
+		sizeof(status)) == 0 && status.available;
+	close(device);
+	return available;
+}
+
+
+/*!	Changes the tegra_dc driver settings file: lines of "key value", kept as
+	they are except for the keys changed here.
 */
 class DriverSettings {
 public:
 	DriverSettings()
+		:
+		fStatus(B_OK)
 	{
 		find_directory(B_USER_SETTINGS_DIRECTORY, &fPath);
 		fPath.Append("kernel/drivers/tegra_dc");
 
 		BFile file(fPath.Path(), B_READ_ONLY);
-		off_t size;
-		if (file.InitCheck() != B_OK || file.GetSize(&size) != B_OK
-			|| size > 65536) {
+		fStatus = file.InitCheck();
+		if (fStatus == B_ENTRY_NOT_FOUND) {
+			// no settings yet
+			fStatus = B_OK;
 			return;
 		}
+		off_t size;
+		if (fStatus == B_OK)
+			fStatus = file.GetSize(&size);
+		if (fStatus == B_OK && size > 65536)
+			fStatus = B_FILE_ERROR;
+		if (fStatus != B_OK)
+			return;
+
 		BString text;
 		char* buffer = text.LockBuffer(size + 1);
+		if (buffer == NULL) {
+			fStatus = B_NO_MEMORY;
+			return;
+		}
 		ssize_t bytes = file.Read(buffer, size);
 		text.UnlockBuffer(bytes >= 0 ? bytes : 0);
-		text.Split("\n", true, fLines);
-	}
-
-	BString Get(const char* key) const
-	{
-		for (int32 i = 0; i < fLines.CountStrings(); i++) {
-			BString line = fLines.StringAt(i);
-			line.Trim();
-			if (line.StartsWith(BString(key) << " ")
-				|| line.StartsWith(BString(key) << "\t")) {
-				BString value(line.String() + strlen(key));
-				return value.Trim();
-			}
+		if (bytes != size) {
+			fStatus = bytes < 0 ? (status_t)bytes : B_IO_ERROR;
+			return;
 		}
-		return BString();
-	}
-
-	bool GetBool(const char* key, bool defaultValue) const
-	{
-		BString value = Get(key);
-		if (value.IsEmpty())
-			return defaultValue;
-		return value == "true" || value == "on" || value == "yes"
-			|| value == "1" || value == "enabled";
+		text.Split("\n", true, fLines);
 	}
 
 	void Set(const char* key, const char* value)
@@ -113,24 +127,41 @@ public:
 			fLines.Add(BString(key) << " " << value);
 	}
 
+	/*!	Not without having read the whole file before, as the other settings
+		in it would be lost; for the same reason it is replaced at once.
+	*/
 	status_t Save() const
 	{
+		if (fStatus != B_OK)
+			return fStatus;
+
 		BPath directory;
 		fPath.GetParent(&directory);
 		create_directory(directory.Path(), 0755);
 
-		BFile file(fPath.Path(), B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
+		BString newPath(fPath.Path());
+		newPath << ".new";
+		BFile file(newPath.String(),
+			B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
 		if (file.InitCheck() != B_OK)
 			return file.InitCheck();
 		BString text = fLines.Join("\n");
 		text << "\n";
 		ssize_t written = file.Write(text.String(), text.Length());
-		return written == text.Length() ? B_OK : B_IO_ERROR;
+		status_t status = written == text.Length() ? file.Sync() : B_IO_ERROR;
+		if (status == B_OK
+			&& rename(newPath.String(), fPath.Path()) != 0) {
+			status = errno;
+		}
+		if (status != B_OK)
+			unlink(newPath.String());
+		return status;
 	}
 
 private:
 	BPath				fPath;
 	BStringList			fLines;
+	status_t			fStatus;
 };
 
 
@@ -456,7 +487,8 @@ HDMINode::_DeleteBuffers()
 	if (fBufferCount == 0)
 		return;
 
-	// the panel again on the HDMI screen, before the buffers go
+	// the panel again on the HDMI screen, before the buffers go; the driver
+	// frees them only once they are not shown any more
 	tegra_dc_hdmi_video off = {};
 	ioctl(fDevice, TEGRA_DC_SET_HDMI_VIDEO, &off, sizeof(off));
 	for (int32 i = 0; i < fBufferCount; i++) {
@@ -545,15 +577,17 @@ HDMINode::GetParameterValue(int32 id, bigtime_t* _lastChange, void* value,
 	if (*_size < sizeof(int32))
 		return B_NO_MEMORY;
 
-	DriverSettings settings;
+	// as the driver reads them
+	void* settings = load_driver_settings("tegra_dc");
 	int32 result;
 	switch (id) {
 		case PARAMETER_OUTPUT:
-			result = settings.GetBool("hdmi_output", true);
+			result = get_driver_boolean_parameter(settings, "hdmi_output",
+				true, true);
 			break;
 		case PARAMETER_MODE:
 		{
-			BString mode = settings.Get("hdmi_mode");
+			BString mode = get_driver_parameter(settings, "hdmi_mode", "", "");
 			result = 0;
 			for (int32 i = 1; i < (int32)B_COUNT_OF(kModeValues); i++) {
 				if (mode == kModeValues[i])
@@ -562,14 +596,18 @@ HDMINode::GetParameterValue(int32 id, bigtime_t* _lastChange, void* value,
 			break;
 		}
 		case PARAMETER_DVI:
-			result = settings.GetBool("hdmi_dvi", false);
+			result = get_driver_boolean_parameter(settings, "hdmi_dvi", false,
+				true);
 			break;
 		case PARAMETER_SIGNAL:
-			result = atoi(settings.Get("hdmi_drive_current").String()) > 15;
+			result = strtoul(get_driver_parameter(settings,
+				"hdmi_drive_current", "15", "15"), NULL, 0) > 15;
 			break;
 		default:
+			unload_driver_settings(settings);
 			return B_BAD_VALUE;
 	}
+	unload_driver_settings(settings);
 
 	*(int32*)value = result;
 	*_size = sizeof(int32);
@@ -660,8 +698,8 @@ public:
 	virtual status_t InitCheck(const char** _failureText)
 	{
 		// only where the display driver has an HDMI output
-		if (access(kDevice, F_OK) != 0) {
-			*_failureText = "no tegra_dc display driver";
+		if (!has_hdmi_output()) {
+			*_failureText = "no HDMI output of the tegra_dc display driver";
 			return B_ERROR;
 		}
 		return B_OK;
@@ -669,12 +707,12 @@ public:
 
 	virtual int32 CountFlavors()
 	{
-		return access(kDevice, F_OK) == 0 ? 1 : 0;
+		return has_hdmi_output() ? 1 : 0;
 	}
 
 	virtual status_t GetFlavorAt(int32 index, const flavor_info** _info)
 	{
-		if (index != 0 || access(kDevice, F_OK) != 0)
+		if (index != 0 || !has_hdmi_output())
 			return B_BAD_INDEX;
 		*_info = &fInfo;
 		return B_OK;
