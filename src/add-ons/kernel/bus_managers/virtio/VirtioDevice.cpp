@@ -167,6 +167,9 @@ status_t
 VirtioDevice::ClearFeature(uint64 feature)
 {
 	fFeatures &= ~feature;
+	if (fVirtio1 && (fController->get_status(fCookie)
+			& VIRTIO_CONFIG_STATUS_FEATURES_OK) != 0)
+		return B_OK;
 	return fController->write_guest_features(fCookie, fFeatures);
 }
 

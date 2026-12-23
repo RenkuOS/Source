@@ -10,6 +10,7 @@
 
 
 #include <GameSoundDefs.h>
+#include <Locker.h>
 #include <MediaDefs.h>
 #include <MediaNode.h>
 
@@ -69,7 +70,7 @@ protected:
 			GameProducer *			fNode;
 
 private:
-			
+			mutable BLocker			fLock;
 			bool					fIsConnected;
 			bool					fIsPlaying;
 			

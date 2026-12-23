@@ -209,8 +209,10 @@ BTextControl::BTextControl(BMessage* archive)
 
 	_InitData(Label(), archive);
 
-	if (!BUnarchiver::IsArchiveManaged(archive))
-		_InitText(NULL, archive);
+	// For a managed archive, this makes a text view that AllUnarchived()
+	// replaces with the archived one. The unarchiver does not call it when
+	// unarchiving fails, but instantiate_object() returns the control anyway.
+	_InitText(NULL, archive);
 
 	status_t err = B_OK;
 	if (archive->HasFloat("_divide"))
@@ -286,11 +288,22 @@ BTextControl::AllArchived(BMessage* into) const
 status_t
 BTextControl::AllUnarchived(const BMessage* from)
 {
-	status_t err;
-	if ((err = BControl::AllUnarchived(from)) != B_OK)
-		return err;
+	// Remove the text view the archive constructor made, so that the
+	// archived one is found.
+	if (fText != NULL) {
+		if ((fText->Flags() & B_NAVIGABLE) != 0)
+			BView::SetFlags(Flags() | B_NAVIGABLE);
+		RemoveChild(fText);
+		delete fText;
+		fText = NULL;
+	}
 
+	// Make the text view even when this fails: instantiate_object() returns
+	// the control anyway, and every method uses it.
+	status_t err = BControl::AllUnarchived(from);
 	_InitText(NULL, from);
+	if (err != B_OK)
+		return err;
 
 	BUnarchiver unarchiver(from);
 	if (unarchiver.IsInstantiated(kTextViewItemField)) {
@@ -1134,8 +1147,20 @@ BTextControl::SetMaskChar(char c)
 void
 BTextControl::_InitText(const char* initialText, const BMessage* archive)
 {
-	if (archive)
-		fText = static_cast<BPrivate::_BTextInput_*>(FindView("_input_"));
+	if (archive) {
+		// The archive may come from another team: the view of that name
+		// may be something else than a text input. Only a child counts:
+		// FindView() would also find the text view of a text control in a
+		// child, which that control replaces in its AllUnarchived().
+		fText = NULL;
+		for (int32 i = 0; BView* child = ChildAt(i); i++) {
+			if (child->Name() != NULL
+				&& strcmp(child->Name(), "_input_") == 0) {
+				fText = dynamic_cast<BPrivate::_BTextInput_*>(child);
+				break;
+			}
+		}
+	}
 
 	if (fText == NULL) {
 		BRect bounds(Bounds());
@@ -1326,13 +1351,17 @@ BTextControl::LabelLayoutItem::LabelLayoutItem(BMessage* from)
 	fFrame()
 {
 	from->FindRect(kFrameField, &fFrame);
+
+	// The control sets fParent in its AllUnarchived(). The archive can
+	// come from another team and name this item without its control:
+	// the items then stay hidden and take no space.
 }
 
 
 bool
 BTextControl::LabelLayoutItem::IsVisible()
 {
-	return !fParent->IsHidden(fParent);
+	return fParent != NULL && !fParent->IsHidden(fParent);
 }
 
 
@@ -1354,7 +1383,8 @@ void
 BTextControl::LabelLayoutItem::SetFrame(BRect frame)
 {
 	fFrame = frame;
-	fParent->_UpdateFrame();
+	if (fParent != NULL)
+		fParent->_UpdateFrame();
 }
 
 
@@ -1375,6 +1405,9 @@ BTextControl::LabelLayoutItem::View()
 BSize
 BTextControl::LabelLayoutItem::BaseMinSize()
 {
+	if (fParent == NULL)
+		return BSize(-1, -1);
+
 	fParent->_ValidateLayoutData();
 
 	if (!fParent->Label())
@@ -1410,6 +1443,9 @@ BTextControl::LabelLayoutItem::BaseAlignment()
 BRect
 BTextControl::LabelLayoutItem::FrameInParent() const
 {
+	if (fParent == NULL)
+		return fFrame;
+
 	return fFrame.OffsetByCopy(-fParent->Frame().left, -fParent->Frame().top);
 }
 
@@ -1462,7 +1498,7 @@ BTextControl::TextViewLayoutItem::TextViewLayoutItem(BMessage* from)
 bool
 BTextControl::TextViewLayoutItem::IsVisible()
 {
-	return !fParent->IsHidden(fParent);
+	return fParent != NULL && !fParent->IsHidden(fParent);
 }
 
 
@@ -1484,7 +1520,8 @@ void
 BTextControl::TextViewLayoutItem::SetFrame(BRect frame)
 {
 	fFrame = frame;
-	fParent->_UpdateFrame();
+	if (fParent != NULL)
+		fParent->_UpdateFrame();
 }
 
 
@@ -1505,6 +1542,9 @@ BTextControl::TextViewLayoutItem::View()
 BSize
 BTextControl::TextViewLayoutItem::BaseMinSize()
 {
+	if (fParent == NULL)
+		return BSize(-1, -1);
+
 	fParent->_ValidateLayoutData();
 
 	BSize size = fParent->fLayoutData->text_view_min;
@@ -1546,6 +1586,9 @@ BTextControl::TextViewLayoutItem::BaseAlignment()
 BRect
 BTextControl::TextViewLayoutItem::FrameInParent() const
 {
+	if (fParent == NULL)
+		return fFrame;
+
 	return fFrame.OffsetByCopy(-fParent->Frame().left, -fParent->Frame().top);
 }
 

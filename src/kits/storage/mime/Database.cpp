@@ -118,7 +118,8 @@ Database::InitCheck() const
 status_t
 Database::Install(const char *type)
 {
-	if (type == NULL)
+	// The type is used as a path in the database.
+	if (!is_valid_type(type))
 		return B_BAD_VALUE;
 
 	BEntry entry;
@@ -634,8 +635,15 @@ Database::SetSupportedTypes(const char *type, const BMessage *types, bool fullSy
 	if (type == NULL || types == NULL)
 		return B_BAD_VALUE;
 
-	// Install the types
+	// Each supported type is installed as a path in the database: refuse the
+	// whole list if any of them can't be, before anything is written.
 	const char *supportedType;
+	for (int32 i = 0; types->FindString("types", i, &supportedType) == B_OK; i++) {
+		if (!is_valid_type(supportedType))
+			return B_BAD_VALUE;
+	}
+
+	// Install the types
 	for (int32 i = 0; types->FindString("types", i, &supportedType) == B_OK; i++) {
 		if (!fLocation->IsInstalled(supportedType)) {
 			if (Install(supportedType) != B_OK)

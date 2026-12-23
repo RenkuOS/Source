@@ -130,6 +130,15 @@ X86PCIController::UninitDriver()
 }
 
 
+status_t
+X86PCIController::GetBusRange(uint8& startBus, uint8& endBus)
+{
+	startBus = 0;
+	endBus = 0xff;
+	return B_OK;
+}
+
+
 //#pragma mark - PCI controller
 
 
@@ -411,6 +420,15 @@ status_t
 X86PCIControllerMethPcie::GetMaxBusDevices(int32& count)
 {
 	return fECAMPCIController.GetMaxBusDevices(count);
+}
+
+
+status_t
+X86PCIControllerMethPcie::GetBusRange(uint8& startBus, uint8& endBus)
+{
+	startBus = fECAMPCIController.fStartBusNumber;
+	endBus = fECAMPCIController.fEndBusNumber;
+	return B_OK;
 }
 
 

@@ -146,9 +146,11 @@ static const operating_point_source kOperatingPoints[] = {
 	{ 312, 800, 0x0f, 0x4 },
 	{ 456, 750, 0x0c, 0x3 },
 	{ 456, 800, 0x03, 0x6 },
+	{ 456, 800, 0x0c, 0x4 },
 	{ 456, 825, 0x03, 0x1 },
 	{ 608, 750, 0x08, 0x3 },
 	{ 608, 800, 0x04, 0x6 },
+	{ 608, 800, 0x08, 0x4 },
 	{ 608, 825, 0x04, 0x1 },
 	{ 608, 850, 0x03, 0x6 },
 	{ 608, 900, 0x03, 0x1 },
@@ -156,6 +158,8 @@ static const operating_point_source kOperatingPoints[] = {
 	{ 760, 800, 0x08, 0x4 },
 	{ 760, 850, 0x04, 0x6 },
 	{ 760, 875, 0x04, 0x1 },
+	{ 760, 875, 0x02, 0x2 },
+	{ 760, 875, 0x03, 0x4 },
 	{ 760, 900, 0x01, 0x2 },
 	{ 760, 975, 0x03, 0x1 },
 	{ 816, 800, 0x08, 0x7 },
@@ -167,6 +171,7 @@ static const operating_point_source kOperatingPoints[] = {
 	{ 912, 900, 0x04, 0x2 },
 	{ 912, 925, 0x04, 0x1 },
 	{ 912, 950, 0x02, 0x6 },
+	{ 912, 950, 0x05, 0x4 },
 	{ 912, 1000, 0x01, 0x2 },
 	{ 912, 1050, 0x03, 0x1 },
 	{ 1000, 875, 0x08, 0x7 },
@@ -174,6 +179,7 @@ static const operating_point_source kOperatingPoints[] = {
 	{ 1000, 950, 0x04, 0x4 },
 	{ 1000, 975, 0x04, 0x1 },
 	{ 1000, 1000, 0x02, 0x6 },
+	{ 1000, 1000, 0x01, 0x4 },
 	{ 1000, 1025, 0x01, 0x2 },
 	{ 1000, 1100, 0x03, 0x1 },
 };
@@ -199,6 +205,7 @@ static uint32 sTWDBaseFrequency;	// the private timer rate at sBaseKHz
 static uint32 sBaseKHz;
 static enum scheduler_mode sSchedulerMode = SCHEDULER_MODE_LOW_LATENCY;
 static int32 sCurrent;					// index into sPoints
+static int32 sHighest;					// the last one the core supply allows
 
 // governor
 #define GOVERNOR_INTERVAL			50000
@@ -390,8 +397,13 @@ set_cpu_millivolts(uint32 millivolts)
 	status = arm_dvc_i2c_write(TPS6586X_ADDRESS, TPS6586X_SM1V1, &value, 1);
 	if (status != B_OK)
 		return status;
-	uint8 go = TPS6586X_VCC1_SM1_GO;
-	status = arm_dvc_i2c_write(TPS6586X_ADDRESS, TPS6586X_VCC1, &go, 1);
+	// the register has the bits of other supplies too: keep them
+	uint8 control;
+	status = arm_dvc_i2c_read(TPS6586X_ADDRESS, TPS6586X_VCC1, &control, 1);
+	if (status != B_OK)
+		return status;
+	control |= TPS6586X_VCC1_SM1_GO;
+	status = arm_dvc_i2c_write(TPS6586X_ADDRESS, TPS6586X_VCC1, &control, 1);
 	if (status != B_OK)
 		return status;
 
@@ -404,6 +416,23 @@ set_cpu_millivolts(uint32 millivolts)
 	if (status != B_OK)
 		return status;
 	return actual == millivolts ? B_OK : B_ERROR;
+}
+
+
+/*!	The core supply must stay above the CPU supply: finds the highest
+	operating point it leaves room for.
+*/
+static void
+update_highest_point()
+{
+	sHighest = sPointCount - 1;
+	uint32 core;
+	if (read_millivolts(TPS6586X_SM0V1, TPS6586X_VCC1_SM0_V2, &core) != B_OK)
+		return;
+	while (sHighest > 0
+		&& sPoints[sHighest].millivolts + CORE_OVER_CPU_MV > core) {
+		sHighest--;
+	}
 }
 
 
@@ -563,9 +592,13 @@ set_point_locked(uint32 mhz)
 			point->mhz, strerror(status));
 		// whatever went wrong: a voltage that is enough for the rate the CPU
 		// is at
-		const operating_point* now = find_point(cpu_clock_khz() / 1000);
-		if (now != NULL)
-			set_cpu_millivolts(now->millivolts);
+		int32 now = find_index(cpu_clock_khz() / 1000);
+		if (now >= 0) {
+			sCurrent = now;
+			set_cpu_millivolts(sPoints[now].millivolts);
+		}
+		if (status == B_NOT_ALLOWED)
+			update_highest_point();
 		return status;
 	}
 
@@ -757,12 +790,11 @@ governor_thread(void*)
 			floor = max_c(floor, index_at_least(powerSaving
 				? REAL_TIME_POWER_SAVING_MHZ : REAL_TIME_FLOOR_MHZ));
 		}
-		int32 highest = sPointCount - 1;
 
 		int32 target = sCurrent;
 		if (load > HIGH_LOAD) {
 			lowSamples = 0;
-			target = powerSaving ? sCurrent + 1 : highest;
+			target = powerSaving ? sCurrent + 1 : sHighest;
 		} else if (load < LOW_LOAD) {
 			if (++lowSamples >= LOW_LOAD_SAMPLES) {
 				lowSamples = 0;
@@ -771,7 +803,7 @@ governor_thread(void*)
 		} else
 			lowSamples = 0;
 
-		target = max_c(floor, min_c(target, highest));
+		target = min_c(max_c(floor, target), sHighest);
 		if (target != sCurrent)
 			set_point_locked(sPoints[target].mhz);
 	}
@@ -870,11 +902,13 @@ init()
 	sBaseKHz = khz;
 	sTWDBaseFrequency = tegra_twd_frequency();
 	sCurrent = find_index(khz / 1000);
+	update_highest_point();
 	arm_set_cpu_frequency((uint64)khz * 1000);
 	start_governor();
 
 	TRACE_ALWAYS("CPU at %" B_PRIu32 " MHz, %" B_PRIu32 " mV; %" B_PRId32
-		" operating points\n", khz / 1000, millivolts, sPointCount);
+		" operating points, the core supply allows %" B_PRIu32 " MHz\n",
+		khz / 1000, millivolts, sPointCount, sPoints[sHighest].mhz);
 	return B_OK;
 }
 
