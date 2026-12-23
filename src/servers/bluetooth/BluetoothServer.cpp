@@ -617,7 +617,7 @@ BluetoothServer::LinkSecurity(const bdaddr_t& address, bool& bonded,
 		bonded = !LinkKeyUtils::Compare(&rd->link_key, &nullKey);
 		encrypted = rd->encryption_enabled != 0;
 		if (authenticate && bonded && !encrypted)
-			device->Authenticate(rd->handle);
+			device->Authenticate(rd->handle, true);
 		return true;
 	}
 	return false;
