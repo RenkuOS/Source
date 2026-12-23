@@ -873,7 +873,8 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 {
 	// With ADMA2, the data may also be given as a list of physical ranges
 	// (\a vecs) instead of \a physical: one descriptor table covers them all,
-	// and the whole list is a single command.
+	// and the whole list is a single command. B_NOT_SUPPORTED means that the
+	// ranges cannot be described that way, and that the command was not sent.
 	if (vecs != NULL && dataMode != kDataModeAdma2)
 		return B_BAD_VALUE;
 
@@ -929,12 +930,12 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 				size_t remaining = vecs != NULL ? vecs[i].length : length;
 				if ((address & 3) != 0 || (remaining & 3) != 0
 					|| (uint64)address + remaining > 0x100000000ULL) {
-					return B_BAD_VALUE;
+					return B_NOT_SUPPORTED;
 				}
 				total += remaining;
 				while (remaining > 0) {
 					if (count >= maxDescriptors)
-						return B_BAD_VALUE;
+						return B_NOT_SUPPORTED;
 					size_t chunk = std::min(remaining, kAdma2MaxTransferLength);
 					adma2_descriptor& descriptor = fDmaDescriptors[count++];
 					descriptor.attributes = kAdma2Valid | kAdma2ActTran;
@@ -945,7 +946,7 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 				}
 			}
 			if (count == 0 || total != length)
-				return B_BAD_VALUE;
+				return B_NOT_SUPPORTED;
 			// The last descriptor ends the table
 			fDmaDescriptors[count - 1].attributes |= kAdma2End | kAdma2Interrupt;
 
@@ -1654,10 +1655,13 @@ SdhciBus::DoIO(uint8_t command, IOOperation* operation, bool offsetAsSectors)
 			total += vecs[i].length;
 		if (vecCount > 1 && total == length && length / kBlockSize <= 0xffff) {
 			uint32 argument = offset / (offsetAsSectors ? kBlockSize : 1);
+			// One command now moves up to 32 MiB, and a slow card writes only
+			// a few MB/s: allow a second per MiB on top.
+			const bigtime_t timeout = kTransferTimeout
+				+ (bigtime_t)(length >> 20) * 1000000;
 			status_t status = _TransferBlocks(isWrite, argument,
 				offsetAsSectors ? 1 : kBlockSize, length / kBlockSize,
-				fDataMode, fStopMode, 0, NULL, kTransferTimeout, vecs,
-				vecCount);
+				fDataMode, fStopMode, 0, NULL, timeout, vecs, vecCount);
 			static int32 sGatherLogCount = 0;
 			if (atomic_add(&sGatherLogCount, 1) < 3) {
 				TRACE_ALWAYS("%s of %" B_PRIuGENADDR " bytes in %" B_PRIu32
@@ -1667,7 +1671,7 @@ SdhciBus::DoIO(uint8_t command, IOOperation* operation, bool offsetAsSectors)
 			}
 			if (status == B_OK)
 				return B_OK;
-			if (status != B_BAD_VALUE) {
+			if (status != B_NOT_SUPPORTED) {
 				ERROR("%s of %" B_PRIuGENADDR " bytes in %" B_PRIu32 " ranges at %"
 					B_PRIdOFF " failed: %s\n", isWrite ? "write" : "read",
 					length, vecCount, offset, strerror(status));
