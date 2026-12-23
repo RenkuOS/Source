@@ -16,4 +16,9 @@ SimpleTest epub_core_test :
 		[ TargetLibsupc++ ]
 ;
 
+SimpleTest epub_translator_test :
+	translator_test.cpp
+	: be translation [ TargetLibsupc++ ]
+;
+
 SEARCH on [ FGristFiles EPUBCore.cpp ] = $(translatorDir) ;
