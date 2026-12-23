@@ -1510,10 +1510,22 @@ rtwx_log_stats(struct rtwx_softc* sc, const char* prefix, bool always)
 
 	rtwx_tx_log_rings(sc, prefix);
 	struct ifnet* ifp = &ic->ic_if;
-	RTWX_NOTE("%ssend queue: %d frames%s, stopped %" B_PRIu32 " times, %"
-		B_PRIu64 " refused (ENOBUFS)", prefix, ifp->if_snd.ifq_len,
-		ifq_is_oactive(&ifp->if_snd) ? " (stopped)" : "", stats->tx_oactive,
-		(uint64)if_get_counter_default(ifp, IFCOUNTER_OQDROPS));
+	RTWX_NOTE("%ssend queue: %d frames%s, stopped %" B_PRIu32 " times "
+		"(%" B_PRId64 " ms in all, longest %" B_PRId64 " ms), %" B_PRIu64
+		" refused (ENOBUFS); BE at most %" B_PRIu32 " in flight", prefix,
+		ifp->if_snd.ifq_len, ifq_is_oactive(&ifp->if_snd) ? " (stopped)" : "",
+		stats->tx_oactive, sc->sc_tx_stop_total / 1000,
+		sc->sc_tx_stop_max / 1000,
+		(uint64)if_get_counter_default(ifp, IFCOUNTER_OQDROPS),
+		sc->sc_tx_be_max_in_flight);
+	static const char* const kRaModes[] = { "legacy", "HT", "VHT", "HE" };
+	if (sc->sc_ra_reports != 0) {
+		RTWX_NOTE("%stx rate (firmware report %" B_PRIu32 "): %s rate 0x%02x "
+			"(HT MCS %u / VHT NSS %u MCS %u), bw %u, gi/ltf %u", prefix,
+			sc->sc_ra_reports, kRaModes[sc->sc_ra_mode & 3], sc->sc_ra_rate,
+			sc->sc_ra_rate & 0x1f, (sc->sc_ra_rate >> 4) + 1,
+			sc->sc_ra_rate & 0xf, sc->sc_ra_bw, sc->sc_ra_giltf);
+	}
 
 	if (!sc->sc_associated || ic->ic_bss == NULL)
 		return;
@@ -1723,6 +1735,7 @@ rtwx_init(struct ifnet* ifp)
 	sc->sc_started_once = true;
 	ifp->if_flags |= IFF_RUNNING;
 	ifq_clr_oactive(&ifp->if_snd);
+	sc->sc_tx_stop_since = 0;
 	sc->sc_track_ticks = 0;
 	timeout_add_msec(&sc->sc_track_to, RTWX_TRACK_PERIOD_MS);
 
@@ -1759,6 +1772,7 @@ rtwx_stop(struct ifnet* ifp)
 	ifp->if_timer = 0;
 	ifp->if_flags &= ~IFF_RUNNING;
 	ifq_clr_oactive(&ifp->if_snd);
+	sc->sc_tx_stop_since = 0;
 	ifq_purge(&ifp->if_snd);
 
 	sc->sc_newstate(ic, IEEE80211_S_INIT, -1);
@@ -1813,6 +1827,8 @@ rtwx_start(struct ifnet* ifp)
 				break;
 			if (!rtwx_tx_data_available(sc)) {
 				sc->sc_stats.tx_oactive++;
+				if (sc->sc_tx_stop_since == 0)
+					sc->sc_tx_stop_since = system_time();
 				ifq_set_oactive(&ifp->if_snd);
 				break;
 			}
@@ -1883,6 +1899,13 @@ rtwx_tx_resume(struct rtwx_softc* sc)
 
 	if (!ifq_is_oactive(&ifp->if_snd) || !rtwx_tx_data_available(sc))
 		return;
+	if (sc->sc_tx_stop_since != 0) {
+		bigtime_t stopped = system_time() - sc->sc_tx_stop_since;
+		sc->sc_tx_stop_total += stopped;
+		if (stopped > sc->sc_tx_stop_max)
+			sc->sc_tx_stop_max = stopped;
+		sc->sc_tx_stop_since = 0;
+	}
 	ifq_clr_oactive(&ifp->if_snd);
 	rtwx_start(ifp);
 }

@@ -571,6 +571,9 @@ rtwx_tx_frame(struct rtwx_softc* sc, struct mbuf* m, bool eapol,
 	rtwx_pci_tx_submit(sc, r, ring->wp == 0 ? RTW89_PCI_TXBD_NUM_MAX - 1
 		: ring->wp - 1, paddr, RTWX_TX_WD_LEN, ring->wp);
 	ring->queued++;
+	if (r == 0 && rtwx_tx_ring_slots(r) - ring->free_count
+			> sc->sc_tx_be_max_in_flight)
+		sc->sc_tx_be_max_in_flight = rtwx_tx_ring_slots(r) - ring->free_count;
 
 	RTWX_DPRINTF(3, "tx %s: slot %u, fc 0x%02x%02x len %u seq %u%s rate 0x%x%s",
 		kTxRingNames[r], slot, fc0, fc1, length + extra, desc.seq,

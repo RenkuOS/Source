@@ -321,6 +321,17 @@ struct rtwx_softc {
 	struct task			sc_track_task;
 	uint32_t			sc_track_ticks;
 	bigtime_t			sc_last_beacon;	// from the BSS, while associated
+	// TX diagnostics: how long the send queue stays stopped, the most BE
+	// frames in flight, the firmware's last rate report (C2H RA STS_RPT)
+	bigtime_t			sc_tx_stop_since;	// 0: not stopped
+	bigtime_t			sc_tx_stop_total;
+	bigtime_t			sc_tx_stop_max;
+	uint32_t			sc_tx_be_max_in_flight;
+	uint32_t			sc_ra_reports;
+	uint8_t				sc_ra_mode;		// 0 legacy, 1 HT, 2 VHT, 3 HE
+	uint8_t				sc_ra_rate;
+	uint8_t				sc_ra_bw;
+	uint8_t				sc_ra_giltf;
 	// RX stall check: samples of the TID 0 and beacon counters, one per
 	// health check, the last two windows
 	uint32_t			sc_stall_tid0[2 * RTWX_STALL_TICKS + 1];

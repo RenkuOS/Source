@@ -113,6 +113,15 @@
 #define RTW89_C2H_HDR_W0_FUNC			GENMASK(15, 8)
 #define RTW89_C2H_HDR_W1_LEN			GENMASK(13, 0)
 #define RTW89_C2H_CAT_MAC				1
+#define RTW89_C2H_CAT_OUTSRC			2
+#define RTW89_PHY_C2H_CLASS_RA			1
+#define RTW89_PHY_C2H_FUNC_STS_RPT		0
+/* struct rtw89_c2h_ra_rpt, AX format (fw.h:4016-4030) */
+#define RTW89_C2H_RA_RPT_W2_MACID		GENMASK(15, 0)
+#define RTW89_C2H_RA_RPT_W3_MCSNSS		GENMASK(6, 0)
+#define RTW89_C2H_RA_RPT_W3_MD_SEL		GENMASK(9, 8)
+#define RTW89_C2H_RA_RPT_W3_GILTF		GENMASK(12, 10)
+#define RTW89_C2H_RA_RPT_W3_BW			GENMASK(14, 13)
 #define RTW89_MAC_C2H_CLASS_INFO		0x0
 #define RTW89_MAC_C2H_FUNC_REC_ACK		0
 #define RTW89_MAC_C2H_FUNC_DONE_ACK		1
@@ -598,6 +607,23 @@ rtwx_rx_c2h(struct rtwx_softc* sc, const uint8_t* data, uint32_t length)
 		rtwx_le32(data + 4));
 	if (c2hLength < RTW89_C2H_HEADER_LEN || c2hLength > length)
 		c2hLength = length;
+
+	// the firmware's rate report (rtw89_phy_c2h_ra_rpt(), phy.c:3300-3384):
+	// kept for the statistics; rtw89 hands it to mac80211's rate info
+	if (category == RTW89_C2H_CAT_OUTSRC && class_ == RTW89_PHY_C2H_CLASS_RA
+		&& function == RTW89_PHY_C2H_FUNC_STS_RPT
+		&& c2hLength >= RTW89_C2H_HEADER_LEN + 8) {
+		uint32_t w2 = rtwx_le32(data + RTW89_C2H_HEADER_LEN);
+		uint32_t w3 = rtwx_le32(data + RTW89_C2H_HEADER_LEN + 4);
+		if (FIELD_GET(RTW89_C2H_RA_RPT_W2_MACID, w2) == 0) {
+			sc->sc_ra_reports++;
+			sc->sc_ra_mode = FIELD_GET(RTW89_C2H_RA_RPT_W3_MD_SEL, w3);
+			sc->sc_ra_rate = FIELD_GET(RTW89_C2H_RA_RPT_W3_MCSNSS, w3);
+			sc->sc_ra_bw = FIELD_GET(RTW89_C2H_RA_RPT_W3_BW, w3);
+			sc->sc_ra_giltf = FIELD_GET(RTW89_C2H_RA_RPT_W3_GILTF, w3);
+		}
+		return;
+	}
 
 	if (category == RTW89_C2H_CAT_MAC && class_ == RTW89_MAC_C2H_CLASS_INFO) {
 		switch (function) {
