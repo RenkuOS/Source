@@ -9,6 +9,10 @@
 #include "fp_arch.h"
 
 #if LDBL_MANT_DIG == 53 && LDBL_MAX_EXP == 1024
+/* The long double wrappers call these internal double implementations. */
+double exp10(double);
+void sincos(double, double *, double *);
+int __fpclassify(double);
 #elif LDBL_MANT_DIG == 64 && LDBL_MAX_EXP == 16384 && __BYTE_ORDER == __LITTLE_ENDIAN
 union ldshape {
 	long double f;

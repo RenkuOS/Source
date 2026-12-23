@@ -407,8 +407,9 @@ BTranslationUtils::GetStyledText(BPositionIO* source, BTextView* intoView,
 		const size_t kStyleHeaderSize =
 			sizeof(TranslatorStyledTextStyleHeader);
 		if (mallocIO.BufferLength() >= offset + kStyleHeaderSize) {
-			TranslatorStyledTextStyleHeader styleHeader =
-				*(reinterpret_cast<const TranslatorStyledTextStyleHeader *>(buffer + offset));
+			// Not aligned: it follows the text
+			TranslatorStyledTextStyleHeader styleHeader;
+			memcpy(&styleHeader, buffer + offset, kStyleHeaderSize);
 			swap_data(B_UINT32_TYPE, &styleHeader.header, kRecordHeaderSize, B_SWAP_BENDIAN_TO_HOST);
 			swap_data(B_UINT32_TYPE, &styleHeader.apply_offset, sizeof(uint32), B_SWAP_BENDIAN_TO_HOST);
 			swap_data(B_UINT32_TYPE, &styleHeader.apply_length, sizeof(uint32), B_SWAP_BENDIAN_TO_HOST);
