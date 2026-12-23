@@ -135,6 +135,10 @@ FetchFileJob::Execute()
 		fHttpError = false;
 		fBadRange = false;
 		BHttpRequest* http = dynamic_cast<BHttpRequest*>(fUrlRequest);
+		// Don't let a redirect, at any hop, take an https download to
+		// plain http.
+		if (http != NULL)
+			http->SetRefuseDowngrade(true);
 		if (http != NULL && fTargetFile.GetSize(&fResumePosition) == B_OK
 			&& fResumePosition > 0) {
 			http->SetRangeStart(fResumePosition);
@@ -295,13 +299,6 @@ FetchFileJob::RequestCompleted(BUrlRequest* request, bool success)
 		}
 	}
 
-	// Don't let a redirect take an https download to plain http.
-	if (fError == B_OK && fFileURL.IStartsWith("https:")
-		&& request->Url().Protocol() != "https") {
-		fprintf(stderr, "refusing redirect of '%s' to '%s'\n",
-			fFileURL.String(), request->Url().UrlString().String());
-		fError = B_NOT_ALLOWED;
-	}
 }
 
 

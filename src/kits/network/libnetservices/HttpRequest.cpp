@@ -242,6 +242,15 @@ BHttpRequest::SetStopOnError(bool stop)
 }
 
 
+/*!	Refuse to follow a redirect from https to plain http, at any hop.
+*/
+void
+BHttpRequest::SetRefuseDowngrade(bool refuse)
+{
+	fOptRefuseDowngrade = refuse;
+}
+
+
 void
 BHttpRequest::SetUserName(const BString& name)
 {
@@ -414,6 +423,7 @@ BHttpRequest::_ResetOptions()
 	fOptSetCookies = true;
 	fOptDiscardData = false;
 	fOptStopOnError = false;
+	fOptRefuseDowngrade = false;
 	fOptDisableListener = false;
 	fOptAutoReferer = true;
 }
@@ -539,6 +549,14 @@ BHttpRequest::_ProtocolLoop()
 					if (--maxRedirs > 0) {
 						newRequest = true;
 						credentialsSent = false;
+
+						if (fOptRefuseDowngrade && fSSL
+							&& fUrl.Protocol() != "https") {
+							_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR,
+								"Refusing redirect from https to %s",
+								fUrl.UrlString().String());
+							return B_NOT_ALLOWED;
+						}
 
 						// Redirections may need a switch from http to https.
 						if (fUrl.Protocol() == "https")
