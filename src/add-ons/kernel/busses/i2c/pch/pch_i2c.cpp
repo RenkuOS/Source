@@ -6,6 +6,7 @@
 
 #include <new>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <ACPI.h>
@@ -13,6 +14,7 @@
 #include <bus/PCI.h>
 
 #include <AutoDeleter.h>
+#include <driver_settings.h>
 
 
 #include <cpu.h>
@@ -26,6 +28,8 @@ acpi_module_info* gACPI;
 static int32 sACPIUsers;
 	// front-ends that hold the ACPI module, see pch_i2c_acpi_std_ops()
 static pci_module_info* sPCI;
+static int32 sFaultInjected;
+	// the fault injection fires once per boot, on whichever bus comes first
 
 
 //	#pragma mark - P-Unit semaphore (Intel Bay Trail)
@@ -504,6 +508,90 @@ note_bus_working(pch_i2c_sim_info* bus)
 }
 
 
+//	#pragma mark - fault injection
+
+
+/*!	Reads the attended-only fault injection from the driver settings file
+	(~/config/settings/kernel/drivers/pch_i2c). It is off unless the file
+	says:
+		inject_abort_once true
+	which ends one read in the middle of a byte, once per boot, so that the
+	recovery can be tested. Optional:
+		inject_abort_delay 60			seconds after attach (60 by default)
+		inject_abort_base 0x80800000	only on the bus at this address
+		inject_abort_reset true			reset the controller instead of
+										aborting the read
+*/
+static void
+load_fault_injection(pch_i2c_sim_info* bus)
+{
+	void* settings = load_driver_settings("pch_i2c");
+	if (settings == NULL)
+		return;
+
+	if (get_driver_boolean_parameter(settings, "inject_abort_once", false,
+			false)) {
+		const char* base = get_driver_parameter(settings, "inject_abort_base",
+			NULL, NULL);
+		if (base == NULL || strtoull(base, NULL, 0) == bus->base_addr) {
+			const char* delay = get_driver_parameter(settings,
+				"inject_abort_delay", "60", "60");
+			bus->inject_time = system_time()
+				+ strtoll(delay, NULL, 10) * 1000000LL;
+			bus->inject_reset = get_driver_boolean_parameter(settings,
+				"inject_abort_reset", false, false)
+				&& bus->version >= PCH_SKYLAKE;
+			ERROR("FAULT INJECTION ARMED on bus 0x%" B_PRIxPHYSADDR ": %s one "
+				"read mid-byte in %s s\n", bus->base_addr,
+				bus->inject_reset ? "reset the controller during" : "abort",
+				delay);
+		}
+	}
+
+	unload_driver_settings(settings);
+}
+
+
+/*!	Ends the read that was just queued in the middle of its second byte, if
+	the fault injection is armed and due. Called before waiting for the
+	bytes.
+*/
+static void
+maybe_inject_fault(pch_i2c_sim_info* bus, i2c_addr slaveAddress,
+	size_t length)
+{
+	if (bus->inject_time == 0 || length < 2
+		|| system_time() < bus->inject_time) {
+		return;
+	}
+	bus->inject_time = 0;
+	if (atomic_test_and_set(&sFaultInjected, 1, 0) != 0)
+		return;
+
+	// once the first byte arrived, the second one is on the bus; a byte
+	// takes 22.5 us at 400 kHz
+	bigtime_t timeout = system_time() + 2000;
+	while (read32(bus->registers + PCH_IC_RXFLR) == 0
+		&& system_time() < timeout) {
+		spin(1);
+	}
+	spin(10);
+
+	if (bus->inject_reset) {
+		write32(bus->registers + PCH_SUP_RESETS, 0);
+		write32(bus->registers + PCH_SUP_RESETS,
+			PCH_SUP_RESETS_FUNC | PCH_SUP_RESETS_IDMA);
+	} else {
+		write32(bus->registers + PCH_IC_ENABLE,
+			PCH_IC_ENABLE_ENABLE | PCH_IC_ENABLE_ABORT);
+	}
+
+	ERROR("FAULT INJECTION: %s a read of %" B_PRIuSIZE " bytes from 0x%x "
+		"mid-byte\n", bus->inject_reset ? "reset the controller during"
+			: "aborted", length, slaveAddress);
+}
+
+
 static status_t
 exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 	const void *cmdBuffer, size_t cmdLength, void* dataBuffer,
@@ -617,6 +705,8 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 		while (IS_READ_OP(op) && (txLimit == 0 || i == dataLength)) {
 			write32(bus->registers + PCH_IC_INTR_MASK,
 				PCH_IC_INTR_STAT_RX_FULL | PCH_IC_INTR_STAT_TX_ABRT);
+			if (readPos == 0)
+				maybe_inject_fault(bus, slaveAddress, dataLength);
 
 			// Sleep until the interrupt handler wakes us up. A wake-up does
 			// not mean that bytes arrived: it can come from an RX_FULL that
@@ -1036,6 +1126,7 @@ init_bus(device_node* node, void** bus_cookie)
 		bus->fs_hcnt, bus->fs_lcnt, bus->sda_hold_time);
 
 	program_controller(bus);
+	load_fault_injection(bus);
 
 	status = install_io_interrupt_handler(bus->irq,
 		(interrupt_handler)pch_i2c_interrupt_handler, bus, 0);

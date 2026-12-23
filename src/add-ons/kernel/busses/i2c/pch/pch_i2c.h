@@ -138,6 +138,10 @@ typedef struct {
 	uint32		refused;		// transfers, since the last summary
 	bigtime_t	last_summary;
 
+	// attended-only fault injection, see load_fault_injection()
+	bigtime_t	inject_time;	// 0 if off
+	bool		inject_reset;
+
 	mutex	lock;
 	status_t (*scan_bus)(i2c_bus_cookie cookie);
 
