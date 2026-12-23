@@ -1465,6 +1465,7 @@
  * (the comment gives the line).
  */
 #define B_AX_A_BCN_CHK_EN BIT(7)	/* reg.h:3340 */
+#define B_AX_A_MC BIT(3)	/* reg.h:3344 */
 #define B_AX_A_BC BIT(2)	/* reg.h:3345 */
 #define B_AX_A_A1_MATCH BIT(1)	/* reg.h:3346 */
 #define B_AX_RX_FLTR_CFG_MASK ((uint32_t)~B_AX_RX_MPDU_MAX_LEN_MASK)	/* reg.h:3353 */

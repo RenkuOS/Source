@@ -340,6 +340,7 @@ struct rtwx_softc {
 	bool				sc_stall_reported;
 	struct task			sc_restart_task;
 	struct timeout		sc_restart_to;	// the backoff before a restart
+	uint32_t			sc_rx_filter;	// R_AX_RX_FLTR_OPT bits outside a scan
 	const char*			sc_restart_reason;	// a restart is pending
 	uint32_t			sc_restart_attempt;	// restarts since the chip settled
 	bigtime_t			sc_last_restart;

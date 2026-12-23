@@ -1433,6 +1433,7 @@ rtwx_setup_channels(struct rtwx_softc* sc)
 
 static void rtwx_stop(struct ifnet* ifp);
 static int rtwx_init(struct ifnet* ifp);
+static void rtwx_update_rx_filter(struct rtwx_softc* sc);
 
 
 /*!	Logs the counters since attach (at the stop, and every 30 s in RUN at
@@ -1766,6 +1767,9 @@ rtwx_init(struct ifnet* ifp)
 	sc->sc_tx_stop_since = 0;
 	sc->sc_track_ticks = 0;
 	timeout_add_msec(&sc->sc_track_to, RTWX_TRACK_PERIOD_MS);
+	// the CMAC init wrote the default filter; apply the interface's flags
+	sc->sc_rx_filter = DEFAULT_AX_RX_FLTR;
+	rtwx_update_rx_filter(sc);
 
 	// As mwx_init(), iwm_init() and iwx_init(): ieee80211_begin_scan()
 	// sets the mode, which points ic_bss->ni_chan at a channel, before it
@@ -1950,6 +1954,7 @@ rtwx_watchdog(struct ifnet* ifp)
 static int
 rtwx_ioctl(struct ifnet* ifp, u_long command, caddr_t data)
 {
+	struct rtwx_softc* sc = ifp->if_softc;
 	int error = 0;
 	int s = splnet();
 
@@ -1958,11 +1963,15 @@ rtwx_ioctl(struct ifnet* ifp, u_long command, caddr_t data)
 			ifp->if_flags |= IFF_UP;
 			// fall through
 		case SIOCSIFFLAGS:
+			// only the UP/RUNNING transition starts or stops the chip; a
+			// change of IFF_PROMISC or IFF_ALLMULTI while running only
+			// updates the RX filter
 			if ((ifp->if_flags & IFF_UP) != 0) {
 				if ((ifp->if_flags & IFF_RUNNING) == 0) {
 					rtwx_stop(ifp);
 					error = rtwx_init(ifp);
-				}
+				} else
+					rtwx_update_rx_filter(sc);
 			} else if ((ifp->if_flags & IFF_RUNNING) != 0)
 				rtwx_stop(ifp);
 			break;
@@ -2220,9 +2229,48 @@ rtwx_scan_begin(struct rtwx_softc* sc)
 }
 
 
-/*!	A scan ends: the dwell timer off and the default RX filter of the CMAC
-	init back (rtw89_core_scan_complete(), core.c:7071-7110, and
-	configure_filter without FIF_BCN_PRBRESP_PROMISC).
+/*!	The RX filter outside a scan, as rtw89_ops_configure_filter()
+	(mac80211.c) builds it from the default of the CMAC init: promiscuous
+	(FIF_OTHER_BSS there) drops the address 1 match, all-multicast
+	(FIF_ALLMULTI) the multicast check.
+*/
+static uint32_t
+rtwx_rx_filter(struct rtwx_softc* sc)
+{
+	struct ifnet* ifp = &sc->sc_ic.ic_if;
+	uint32_t filter = DEFAULT_AX_RX_FLTR;
+
+	if ((ifp->if_flags & IFF_PROMISC) != 0)
+		filter &= ~B_AX_A_A1_MATCH;
+	if ((ifp->if_flags & IFF_ALLMULTI) != 0)
+		filter &= ~B_AX_A_MC;
+	return filter;
+}
+
+
+/*!	Applies a change of IFF_PROMISC or IFF_ALLMULTI to the running chip:
+	only the RX filter register, as configure_filter does, no restart.
+	During a scan the scan filter (wider) stays until rtwx_scan_end().
+*/
+static void
+rtwx_update_rx_filter(struct rtwx_softc* sc)
+{
+	uint32_t filter = rtwx_rx_filter(sc);
+	if (filter == sc->sc_rx_filter)
+		return;
+	sc->sc_rx_filter = filter;
+	if (!sc->sc_chip_up || sc->sc_scanning)
+		return;
+	rtwx_mac_set_rx_fltr(sc, filter);
+	RTWX_NOTE("rx filter: promiscuous %s, all multicast %s",
+		(filter & B_AX_A_A1_MATCH) == 0 ? "on" : "off",
+		(filter & B_AX_A_MC) == 0 ? "on" : "off");
+}
+
+
+/*!	A scan ends: the dwell timer off and the RX filter outside a scan back
+	(rtw89_core_scan_complete(), core.c:7071-7110, and configure_filter
+	without FIF_BCN_PRBRESP_PROMISC).
 */
 static void
 rtwx_scan_end(struct rtwx_softc* sc)
@@ -2231,7 +2279,8 @@ rtwx_scan_end(struct rtwx_softc* sc)
 	if (!sc->sc_scanning)
 		return;
 	sc->sc_scanning = false;
-	rtwx_mac_set_rx_fltr(sc, DEFAULT_AX_RX_FLTR);
+	sc->sc_rx_filter = rtwx_rx_filter(sc);
+	rtwx_mac_set_rx_fltr(sc, sc->sc_rx_filter);
 }
 
 
