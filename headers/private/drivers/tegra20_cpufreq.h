@@ -26,6 +26,10 @@ typedef struct tegra20_cpufreq_module_info {
 	uint32				(*frequency)(void);
 	//!	The operating points and the current one, as text.
 	size_t				(*describe)(char* buffer, size_t size);
+	/*!	Keeps the CPU supply and clock as they are, while the caller changes
+		the core supply. The voltages of the two depend on each other. */
+	void				(*lock_supplies)(void);
+	void				(*unlock_supplies)(void);
 } tegra20_cpufreq_module_info;
 
 

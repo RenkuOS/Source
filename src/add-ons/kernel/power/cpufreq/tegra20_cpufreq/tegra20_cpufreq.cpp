@@ -713,6 +713,22 @@ decrease_performance(int delta)
 }
 
 
+static void
+lock_supplies()
+{
+	mutex_lock(&sLock);
+}
+
+
+static void
+unlock_supplies()
+{
+	// the core supply may have changed
+	update_highest_point();
+	mutex_unlock(&sLock);
+}
+
+
 //	#pragma mark - governor
 
 
@@ -942,6 +958,8 @@ static tegra20_cpufreq_module_info sTegra20CPUFreq = {
 	set_frequency,
 	frequency,
 	describe,
+	lock_supplies,
+	unlock_supplies,
 };
 
 

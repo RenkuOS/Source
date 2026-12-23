@@ -10,7 +10,8 @@
 	domain, and the rates of the PLLs, the CPU and the system bus. Writing
 	"core <mV>", "cpu <mV>" or "rtc <mV>" moves a supply in steps of 25 mV,
 	within the limits of the AC100 and keeping the core 120 mV above the CPU
-	and within 170 mV of the RTC domain, as Linux does.
+	and within 170 mV of the RTC domain, as Linux does. "cpu" is refused while
+	the cpufreq module is in use, as the voltage depends on the clock.
 
 	Writing "cclk <MHz>" asks the cpufreq module (tegra20_cpufreq) for an
 	operating point: the CPU clock with the CPU supply the fuses of the chip
@@ -390,8 +391,12 @@ step_supply(const supply& supply, uint32 millivolts)
 
 	value = (value & ~0x1f) | ((millivolts - 725) / DVM_STEP_MV);
 	status = write_pmic(supply.voltageRegister, value);
+	// the register has the bits of other supplies too: keep them
+	uint8 control;
 	if (status == B_OK)
-		status = write_pmic(supply.controlRegister, supply.goBit);
+		status = read_pmic(supply.controlRegister, &control);
+	if (status == B_OK)
+		status = write_pmic(supply.controlRegister, control | supply.goBit);
 	if (status != B_OK)
 		return status;
 
@@ -407,15 +412,9 @@ step_supply(const supply& supply, uint32 millivolts)
 
 
 static status_t
-set_supply(int32 index, uint32 target)
+set_supply_locked(int32 index, uint32 target)
 {
 	const supply& supply = kSupplies[index];
-	if (target < supply.minMillivolts || target > supply.maxMillivolts
-		|| (target - 725) % DVM_STEP_MV != 0) {
-		return B_BAD_VALUE;
-	}
-
-	MutexLocker locker(sLock);
 
 	uint32 millivolts[SUPPLY_COUNT];
 	for (int32 i = 0; i < SUPPLY_COUNT; i++) {
@@ -449,6 +448,36 @@ set_supply(int32 index, uint32 target)
 			return status;
 	}
 	return B_OK;
+}
+
+
+static status_t
+set_supply(int32 index, uint32 target)
+{
+	const supply& supply = kSupplies[index];
+	if (target < supply.minMillivolts || target > supply.maxMillivolts
+		|| (target - 725) % DVM_STEP_MV != 0) {
+		return B_BAD_VALUE;
+	}
+
+	MutexLocker locker(sLock);
+
+	// The cpufreq module moves the CPU supply on its own. If it cannot be
+	// loaded now, it will not be later either: nobody else changes supplies.
+	tegra20_cpufreq_module_info* cpufreq;
+	if (get_module(TEGRA20_CPUFREQ_MODULE_NAME, (module_info**)&cpufreq)
+			!= B_OK) {
+		return set_supply_locked(index, target);
+	}
+
+	status_t status = B_NOT_ALLOWED;
+	if (index != SUPPLY_CPU) {
+		cpufreq->lock_supplies();
+		status = set_supply_locked(index, target);
+		cpufreq->unlock_supplies();
+	}
+	put_module(TEGRA20_CPUFREQ_MODULE_NAME);
+	return status;
 }
 
 
@@ -555,7 +584,7 @@ set_system_clock(uint32 mhz)
 {
 	uint32 ratio = 0;
 	if (mhz != 72) {
-		if (mhz == 0 || 1200 % mhz != 0 || 1200 / mhz < 2 || mhz > 240)
+		if (mhz != 120 && mhz != 150 && mhz != 200 && mhz != 240)
 			return B_BAD_VALUE;
 		ratio = 1200 / mhz - 2;
 		uint32 core;
@@ -637,7 +666,11 @@ tegra_dvfs_write(void* cookie, off_t position, const void* buffer,
 	}
 
 	if (strcmp(command, "cclk") == 0) {
-		status_t status = set_cpu_clock(strtoul(value, NULL, 10));
+		// 0 gives the clock back to the governor
+		uint32 mhz = strtoul(value, NULL, 10);
+		status_t status = B_BAD_VALUE;
+		if (mhz != 0 || strncmp(value, "auto", 4) == 0)
+			status = set_cpu_clock(mhz);
 		if (status != B_OK)
 			*_length = 0;
 		return status;
