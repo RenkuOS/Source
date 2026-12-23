@@ -85,7 +85,8 @@ cleanup()
 	for repo in pkgmantest pkgmantest-unchecked; do
 		echo yes | quiet $PKGMAN drop-repo $repo
 	done
-	for package in pkgmantest_foo pkgmantest_foo2 pkgmantest_unchecked; do
+	for package in pkgmantest_foo pkgmantest_foo2 pkgmantest_unchecked \
+			pkgmantest_a_kept pkgmantest_gone; do
 		quiet $PKGMAN uninstall -y $package
 	done
 	[ -e $auto ] && sed -i '/^pkgmantest_/d' $auto
@@ -98,10 +99,12 @@ cleanup
 make_package pkgmantest_foo 1.0
 make_package pkgmantest_foo2 1.0 'replaces { pkgmantest_foo }'
 make_package pkgmantest_gone 1.0
+make_package pkgmantest_a_kept 1.0
+	# downloaded before pkgmantest_gone
 make_repo r1 pkgmantest pkgmantest_foo-1.0-1-any.hpkg \
-	pkgmantest_gone-1.0-1-any.hpkg
+	pkgmantest_gone-1.0-1-any.hpkg pkgmantest_a_kept-1.0-1-any.hpkg
 make_repo r2 pkgmantest pkgmantest_foo2-1.0-1-any.hpkg
-rm "$work/r1/packages/pkgmantest_gone-1.0-1-any.hpkg"
+mv "$work/r1/packages/pkgmantest_gone-1.0-1-any.hpkg" "$work"
 	# its download fails
 
 # transactions
@@ -109,7 +112,19 @@ quiet $PKGMAN add-repo "file://$work/r1"
 before=$(transaction_count)
 quiet $PKGMAN install -y pkgmantest_gone
 check "a failed install fails" [ $? -ne 0 ]
-check "a failed install leaves no transaction directory" \
+check "a failed install with nothing downloaded leaves no directory" \
+	[ "$(transaction_count)" -eq "$before" ]
+for i in 1 2 3; do
+	quiet $PKGMAN install -y pkgmantest_a_kept pkgmantest_gone
+done
+check "failed installs leave one directory with one copy of a download" \
+	[ "$(transaction_count)" -le $((before + 1)) -a \
+		"$(ls $admin/transaction-*/pkgmantest_a_kept-* 2> /dev/null \
+			| wc -l)" -eq 1 ]
+mv "$work/pkgmantest_gone-1.0-1-any.hpkg" "$work/r1/packages"
+$PKGMAN install -y pkgmantest_a_kept pkgmantest_gone > "$work/output" 2>&1
+check "the next install reuses the download" grep -q Re-using "$work/output"
+check "a successful install leaves no transaction directory" \
 	[ "$(transaction_count)" -eq "$before" ]
 
 if type make_unchecked_repo > /dev/null 2>&1; then
