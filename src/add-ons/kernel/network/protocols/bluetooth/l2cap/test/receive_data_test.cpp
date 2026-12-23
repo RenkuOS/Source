@@ -228,8 +228,12 @@ struct L2capEndpoint {
 		return connection == link;
 	}
 
-	status_t ReceiveData(net_buffer* buffer)
+	status_t ReceiveData(net_buffer* buffer, HciConnection* from = NULL)
 	{
+		// as the endpoint's own check: only from the link it is on
+		if (from != NULL && from != connection)
+			return ENOTCONN;
+
 		// as fifo_enqueue_buffer(): a buffer that does not fit stays the
 		// caller's
 		if (queueFull)
