@@ -306,16 +306,24 @@ STATIC_FUNCTION(intr_bottom):
 	// exception.
 	orq		$X86_EFLAGS_RESUME, IFRAME_flags(%rbp)
 
+	// Save the FPU state the interrupted kernel code may be using: x87 and
+	// SSE only (gKernelXsaveMask). The other states XSAVE knows (AVX,
+	// AVX-512: 2.7 kB with those, on a kernel stack of 16 kB, for every
+	// interrupt and page fault nested in kernel mode) are not used by kernel
+	// code, and userland's are not live here: they were saved to the thread
+	// when it entered the kernel through an interrupt, and are not preserved
+	// across a syscall. Kernel code that loads such state must keep
+	// interrupts disabled while it is live.
 	// xsave needs a 64-byte alignment
 	andq	$~63, %rsp
-	movq	(gFPUSaveLength), %rcx
+	movq	(gKernelFPUSaveLength), %rcx
 	subq	%rcx, %rsp
 	leaq	(%rsp), %rdi
 	shrq	$3, %rcx
 	movq	$0, %rax
 	rep stosq
-	movl	(gXsaveMask), %eax
-	movl	(gXsaveMask+4), %edx
+	movl	(gKernelXsaveMask), %eax
+	movl	(gKernelXsaveMask+4), %edx
 	movq	%rsp, %rdi
 	CODEPATCH_START
 	fxsaveq	(%rdi)
@@ -326,8 +334,8 @@ STATIC_FUNCTION(intr_bottom):
 	movq	IFRAME_vector(%rbp), %rax
 	call	*gInterruptHandlerTable(, %rax, 8)
 
-	movl	(gXsaveMask), %eax
-	movl	(gXsaveMask+4), %edx
+	movl	(gKernelXsaveMask), %eax
+	movl	(gKernelXsaveMask+4), %edx
 	movq	%rsp, %rdi
 	CODEPATCH_START
 	fxrstorq	(%rdi)

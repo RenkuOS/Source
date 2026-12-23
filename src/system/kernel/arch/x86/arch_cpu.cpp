@@ -93,6 +93,10 @@ extern addr_t _vzeroall;
 extern addr_t _xrstor_initial;
 uint64 gXsaveMask;
 uint64 gFPUSaveLength = 512;
+// What an interrupt or exception in kernel mode saves on the kernel stack
+// (see intr_bottom): the state kernel code uses, x87 and SSE.
+uint64 gKernelXsaveMask;
+uint64 gKernelFPUSaveLength = 512;
 bool gHasXsave = false;
 bool gHasXsavec = false;
 #endif
@@ -1698,6 +1702,10 @@ arch_cpu_init_post_vm(kernel_args* args)
 		gFPUSaveLength = cpuid.regs.ebx;
 		if (gFPUSaveLength > sizeof(((struct arch_thread *)0)->user_fpu_state))
 			gFPUSaveLength = 832;
+
+		// the legacy region and the XSAVE header
+		gKernelXsaveMask = IA32_XCR0_X87 | IA32_XCR0_SSE;
+		gKernelFPUSaveLength = 512 + 64;
 
 		arch_altcodepatch_replace(ALTCODEPATCH_TAG_XSAVE,
 			gHasXsavec ? &_xsavec : &_xsave, 4);
