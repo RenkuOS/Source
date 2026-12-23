@@ -126,9 +126,11 @@ static const operating_point_source kOperatingPoints[] = {
 	{ 312, 800, 0x0f, 0x4 },
 	{ 456, 750, 0x0c, 0x3 },
 	{ 456, 800, 0x03, 0x6 },
+	{ 456, 800, 0x0c, 0x4 },
 	{ 456, 825, 0x03, 0x1 },
 	{ 608, 750, 0x08, 0x3 },
 	{ 608, 800, 0x04, 0x6 },
+	{ 608, 800, 0x08, 0x4 },
 	{ 608, 825, 0x04, 0x1 },
 	{ 608, 850, 0x03, 0x6 },
 	{ 608, 900, 0x03, 0x1 },
@@ -136,6 +138,8 @@ static const operating_point_source kOperatingPoints[] = {
 	{ 760, 800, 0x08, 0x4 },
 	{ 760, 850, 0x04, 0x6 },
 	{ 760, 875, 0x04, 0x1 },
+	{ 760, 875, 0x02, 0x2 },
+	{ 760, 875, 0x03, 0x4 },
 	{ 760, 900, 0x01, 0x2 },
 	{ 760, 975, 0x03, 0x1 },
 	{ 816, 800, 0x08, 0x7 },
@@ -147,6 +151,7 @@ static const operating_point_source kOperatingPoints[] = {
 	{ 912, 900, 0x04, 0x2 },
 	{ 912, 925, 0x04, 0x1 },
 	{ 912, 950, 0x02, 0x6 },
+	{ 912, 950, 0x05, 0x4 },
 	{ 912, 1000, 0x01, 0x2 },
 	{ 912, 1050, 0x03, 0x1 },
 	{ 1000, 875, 0x08, 0x7 },
@@ -154,6 +159,7 @@ static const operating_point_source kOperatingPoints[] = {
 	{ 1000, 950, 0x04, 0x4 },
 	{ 1000, 975, 0x04, 0x1 },
 	{ 1000, 1000, 0x02, 0x6 },
+	{ 1000, 1000, 0x01, 0x4 },
 	{ 1000, 1025, 0x01, 0x2 },
 	{ 1000, 1100, 0x03, 0x1 },
 };
@@ -350,8 +356,13 @@ set_cpu_millivolts(uint32 millivolts)
 	status = arm_dvc_i2c_write(TPS6586X_ADDRESS, TPS6586X_SM1V1, &value, 1);
 	if (status != B_OK)
 		return status;
-	uint8 go = TPS6586X_VCC1_SM1_GO;
-	status = arm_dvc_i2c_write(TPS6586X_ADDRESS, TPS6586X_VCC1, &go, 1);
+	// the register has the bits of other supplies too: keep them
+	uint8 control;
+	status = arm_dvc_i2c_read(TPS6586X_ADDRESS, TPS6586X_VCC1, &control, 1);
+	if (status != B_OK)
+		return status;
+	control |= TPS6586X_VCC1_SM1_GO;
+	status = arm_dvc_i2c_write(TPS6586X_ADDRESS, TPS6586X_VCC1, &control, 1);
 	if (status != B_OK)
 		return status;
 
@@ -523,9 +534,11 @@ set_point_locked(uint32 mhz)
 			point->mhz, strerror(status));
 		// whatever went wrong: a voltage that is enough for the rate the CPU
 		// is at
-		const operating_point* now = find_point(cpu_clock_khz() / 1000);
-		if (now != NULL)
-			set_cpu_millivolts(now->millivolts);
+		int32 now = find_index(cpu_clock_khz() / 1000);
+		if (now >= 0) {
+			sCurrent = now;
+			set_cpu_millivolts(sPoints[now].millivolts);
+		}
 		return status;
 	}
 
