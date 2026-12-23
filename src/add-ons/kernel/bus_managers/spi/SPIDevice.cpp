@@ -24,7 +24,14 @@ SPIDevice::GetConfig(spi_device_config* config)
 {
 	if (config == NULL)
 		return B_BAD_VALUE;
+
+	status_t status = fBus->Lock();
+	if (status != B_OK)
+		return status;
+
 	*config = fConfig;
+
+	fBus->Unlock();
 	return B_OK;
 }
 
@@ -37,19 +44,35 @@ SPIDevice::SetConfig(const spi_device_config* config)
 		return B_BAD_VALUE;
 	}
 
-	// The chip select is wired; a driver cannot move to another one.
-	if (config->chip_select != fConfig.chip_select)
-		return B_NOT_ALLOWED;
+	// A message uses fConfig for as long as it holds the bus.
+	status_t status = fBus->Lock();
+	if (status != B_OK)
+		return status;
 
-	fConfig = *config;
-	return B_OK;
+	// The chip select is wired; a driver cannot move to another one.
+	if (config->chip_select == fConfig.chip_select)
+		fConfig = *config;
+	else
+		status = B_NOT_ALLOWED;
+
+	fBus->Unlock();
+	return status;
 }
 
 
 status_t
 SPIDevice::Transfer(const spi_transfer* transfers, size_t count)
 {
-	return fBus->Transfer(&fConfig, transfers, count);
+	// Hold the bus from before fConfig is read, so that SetConfig() cannot
+	// change it under a message that waits for the bus or is running.
+	status_t status = fBus->AcquireBus();
+	if (status != B_OK)
+		return status;
+
+	status = fBus->Transfer(&fConfig, transfers, count);
+
+	fBus->ReleaseBus();
+	return status;
 }
 
 
