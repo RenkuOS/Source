@@ -20,6 +20,10 @@
 
 namespace BPrivate {
 
+
+// how deeply messages nested in a KMessage are converted
+static const int32 kMaxKMessageNesting = 32;
+
 #define R5_MESSAGE_FLAG_VALID			0x01
 #define R5_MESSAGE_FLAG_INCLUDE_TARGET	0x02
 #define R5_MESSAGE_FLAG_INCLUDE_REPLY	0x04
@@ -318,10 +322,15 @@ MessageAdapter::ConvertToKMessage(const BMessage* from, KMessage& to)
 
 /*static*/ status_t
 MessageAdapter::_ConvertFromKMessage(const KMessage *fromMessage,
-	BMessage *toMessage)
+	BMessage *toMessage, int32 depth)
 {
 	if (!fromMessage || !toMessage)
 		return B_BAD_VALUE;
+
+	// each nested message is converted recursively: don't let a message from
+	// a file or another team run the stack out
+	if (depth >= kMaxKMessageNesting)
+		return B_BAD_DATA;
 
 	// make empty and init what of the target message
 	toMessage->MakeEmpty();
@@ -351,7 +360,8 @@ MessageAdapter::_ConvertFromKMessage(const KMessage *fromMessage,
 					KMessage message;
 					if (message.SetTo(data, size) == B_OK) {
 						BMessage bMessage;
-						result = _ConvertFromKMessage(&message, &bMessage);
+						result = _ConvertFromKMessage(&message, &bMessage,
+							depth + 1);
 						if (result < B_OK)
 							return result;
 
