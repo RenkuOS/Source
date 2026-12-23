@@ -2666,20 +2666,6 @@ wait_for_child(pid_t child, uint32 flags, siginfo_t& _info,
 
 	pid_t originalChild = child;
 
-	// If SA_NOCLDWAIT is set or SIGCHLD is ignored, children leave no wait
-	// status: we shall wait until all of them are dead and fail with ECHILD.
-	// Death entries the team has already got are passed over as well. This
-	// is about dead children only: stopped and continued ones are reported.
-	bool ignoreFoundEntries = false;
-	{
-		InterruptsSpinLocker signalLocker(team->signal_lock);
-		struct sigaction& handler = team->SignalActionFor(SIGCHLD);
-		if ((handler.sa_flags & SA_NOCLDWAIT) != 0
-			|| handler.sa_handler == SIG_IGN) {
-			ignoreFoundEntries = true;
-		}
-	}
-
 	while (true) {
 		// lock the team
 		TeamLocker teamLocker(team);
@@ -2721,18 +2707,17 @@ wait_for_child(pid_t child, uint32 flags, siginfo_t& _info,
 			foundEntry = *entry;
 
 			// unless WNOWAIT has been specified, "consume" the wait state
-			if (entry->state == JOB_CONTROL_STATE_DEAD) {
-				// The child is dead. Reap its death entry. A death entry
-				// that is passed over is reaped whatever the flags.
-				if ((flags & WNOWAIT) == 0 || ignoreFoundEntries) {
+			if ((flags & WNOWAIT) == 0) {
+				if (entry->state == JOB_CONTROL_STATE_DEAD) {
+					// The child is dead. Reap its death entry.
 					freeDeathEntry = entry;
 					team->dead_children.entries.Remove(entry);
 					team->dead_children.count--;
+				} else {
+					// The child is well. Reset its job control state.
+					team_set_job_control_state(entry->team,
+						JOB_CONTROL_STATE_NONE, NULL);
 				}
-			} else if ((flags & WNOWAIT) == 0) {
-				// The child is well. Reset its job control state.
-				team_set_job_control_state(entry->team,
-					JOB_CONTROL_STATE_NONE, NULL);
 			}
 		}
 
@@ -2746,18 +2731,8 @@ wait_for_child(pid_t child, uint32 flags, siginfo_t& _info,
 		teamLocker.Unlock();
 
 		// we got our entry and can return to our caller
-		if (status == B_OK) {
-			if (ignoreFoundEntries
-				&& foundEntry.state == JOB_CONTROL_STATE_DEAD) {
-				// ... unless we shall ignore found death entries. A stopped
-				// or continued child is reported as usual.
-				delete freeDeathEntry;
-				freeDeathEntry = NULL;
-				continue;
-			}
-
+		if (status == B_OK)
 			break;
-		}
 
 		if (status != B_WOULD_BLOCK || (flags & WNOHANG) != 0) {
 			T(WaitForChildDone(status));
