@@ -338,8 +338,8 @@ private:
 				return error;
 		}
 
-		// sanity check
-		if (endOffset < offset)
+		// sanity check: a chunk is read into a buffer of fChunkSize bytes
+		if (endOffset < offset || endOffset - offset > fChunkSize)
 			return B_BAD_DATA;
 
 		_offset = fOffset + fOffsetTableSize + offset;
