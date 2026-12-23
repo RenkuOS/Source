@@ -20,6 +20,9 @@
 bool
 stdin_has_answer()
 {
+	// The prompt has no newline: make sure whoever answers can see it.
+	fflush(stdout);
+
 	if (isatty(STDIN_FILENO))
 		return true;
 
