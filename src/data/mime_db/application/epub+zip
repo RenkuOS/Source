@@ -1,0 +1,69 @@
+/*
+ * Copyright 2026 Akakor. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
+ */
+
+resource(0, "BEOS:TYPE") #'MIMS' "application/x-vnd.Be-meta-mime";
+
+resource(1, "META:TYPE") "application/epub+zip";
+
+/* the first file in the archive, "mimetype", is stored */
+resource(2, "META:SNIFF_RULE") "0.80 [30] (\"mimetypeapplication/epub+zip\")";
+
+resource(3, "META:S:DESC") #'MSDC' "EPUB book";
+
+resource(4, "META:L:DESC") #'MLDC' "EPUB electronic book";
+
+resource(5, "META:PREF_APP") #'MSIG' "application/x-vnd.Haiku-StyledEdit";
+
+resource(6, "META:EXTENS") message(234) {
+	"extensions" = "epub",
+	"type" = "application/epub+zip"
+};
+
+resource(8, "META:ATTR_INFO") message(233) {
+	"attr:name" = "META:title",
+	"attr:name" = "META:author",
+	"attr:name" = "META:keyw",
+	"attr:name" = "EPUB:publisher",
+	"attr:name" = "EPUB:language",
+	"attr:name" = "EPUB:date",
+	"attr:name" = "EPUB:identifier",
+	"attr:public_name" = "Title",
+	"attr:public_name" = "Author",
+	"attr:public_name" = "Keywords",
+	"attr:public_name" = "Publisher",
+	"attr:public_name" = "Language",
+	"attr:public_name" = "Published",
+	"attr:public_name" = "Identifier",
+	"attr:type" = 'CSTR',
+	"attr:type" = 'CSTR',
+	"attr:type" = 'CSTR',
+	"attr:type" = 'CSTR',
+	"attr:type" = 'CSTR',
+	"attr:type" = 'CSTR',
+	"attr:type" = 'CSTR',
+	"attr:viewable" = true,
+	"attr:viewable" = true,
+	"attr:viewable" = true,
+	"attr:viewable" = true,
+	"attr:viewable" = true,
+	"attr:viewable" = true,
+	"attr:viewable" = true,
+	"attr:editable" = true,
+	"attr:editable" = true,
+	"attr:editable" = true,
+	"attr:editable" = true,
+	"attr:editable" = true,
+	"attr:editable" = true,
+	"attr:editable" = true,
+	"attr:width" = 200,
+	"attr:width" = 150,
+	"attr:width" = 150,
+	"attr:width" = 150,
+	"attr:width" = 60,
+	"attr:width" = 90,
+	"attr:width" = 120,
+	"type" = "application/epub+zip"
+};
