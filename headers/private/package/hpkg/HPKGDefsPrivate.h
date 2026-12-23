@@ -70,6 +70,11 @@ struct hpkg_repo_header {
 };
 
 
+// the biggest repository sections readers accept (uncompressed)
+static const size_t kMaxRepositoryInfoSize		= 1 * 1024 * 1024;
+static const size_t kMaxRepositoryPackagesSize	= 64 * 1024 * 1024;
+
+
 // attribute tag arithmetics
 // (using 7 bits for id, 3 for type, 1 for hasChildren and 2 for encoding)
 static inline uint16
