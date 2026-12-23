@@ -4,8 +4,8 @@
  * Distributed under the terms of the MIT License.
  * SPDX-License-Identifier: MIT
  *
- * Picks the timing to drive an HDMI monitor with from its EDID, in the form
- * the Raspberry Pi firmware's SET_TIMING property tag takes.
+ * The timings of an HDMI monitor's EDID the Raspberry Pi 4 can send, in the
+ * form the Raspberry Pi firmware's SET_TIMING property tag takes.
  */
 #ifndef BCM2711_EDID_TIMING_H
 #define BCM2711_EDID_TIMING_H
@@ -106,20 +106,116 @@ usable_timing(const firmware_timing& t, uint32 maxClock)
 }
 
 
-/*!	Picks the timing to drive a monitor with: its preferred timing (the
-	first detailed timing) when the output can send it, otherwise the largest
-	of the other detailed timings it can send (base block and CTA extension),
-	the faster one of two of the same size. Without an HDMI vendor block in
-	the CTA extension the monitor is driven as DVI.
-	\a edid holds \a length bytes: the base block and, if there is one, the
-	CTA extension.
+/*!	The CTA-861 video formats (\a code, aspect ratio in the flags) and the
+	VESA DMT modes (code 0) a monitor may list without a detailed timing.
+*/
+static const struct {
+	uint8	code;
+	uint8	flags;			// as firmware_timing's
+	uint32	clock;
+	uint16	h[4];
+	uint16	v[4];
+} kKnownTimings[] = {
+	{ 1, 0x10, 25175, {640, 656, 752, 800}, {480, 490, 492, 525} },
+	{ 2, 0x10, 27000, {720, 736, 798, 858}, {480, 489, 495, 525} },
+	{ 3, 0x20, 27000, {720, 736, 798, 858}, {480, 489, 495, 525} },
+	{ 4, 0x23, 74250, {1280, 1390, 1430, 1650}, {720, 725, 730, 750} },
+	{ 16, 0x23, 148500, {1920, 2008, 2052, 2200}, {1080, 1084, 1089, 1125} },
+	{ 17, 0x10, 27000, {720, 732, 796, 864}, {576, 581, 586, 625} },
+	{ 18, 0x20, 27000, {720, 732, 796, 864}, {576, 581, 586, 625} },
+	{ 19, 0x23, 74250, {1280, 1720, 1760, 1980}, {720, 725, 730, 750} },
+	{ 31, 0x23, 148500, {1920, 2448, 2492, 2640}, {1080, 1084, 1089, 1125} },
+	{ 32, 0x23, 74250, {1920, 2558, 2602, 2750}, {1080, 1084, 1089, 1125} },
+	{ 33, 0x23, 74250, {1920, 2448, 2492, 2640}, {1080, 1084, 1089, 1125} },
+	{ 34, 0x23, 74250, {1920, 2008, 2052, 2200}, {1080, 1084, 1089, 1125} },
+	{ 93, 0x23, 297000, {3840, 5116, 5204, 5500}, {2160, 2168, 2178, 2250} },
+	{ 94, 0x23, 297000, {3840, 4896, 4984, 5280}, {2160, 2168, 2178, 2250} },
+	{ 95, 0x23, 297000, {3840, 4016, 4104, 4400}, {2160, 2168, 2178, 2250} },
+	{ 96, 0x23, 594000, {3840, 4896, 4984, 5280}, {2160, 2168, 2178, 2250} },
+	{ 97, 0x23, 594000, {3840, 4016, 4104, 4400}, {2160, 2168, 2178, 2250} },
+	{ 0, 0x03, 40000, {800, 840, 968, 1056}, {600, 601, 605, 628} },
+	{ 0, 0x00, 65000, {1024, 1048, 1184, 1344}, {768, 771, 777, 806} },
+	{ 0, 0x02, 83500, {1280, 1352, 1480, 1680}, {800, 803, 809, 831} },
+	{ 0, 0x03, 108000, {1280, 1328, 1440, 1688}, {1024, 1025, 1028, 1066} },
+	{ 0, 0x03, 85500, {1360, 1424, 1536, 1792}, {768, 771, 777, 795} },
+	{ 0, 0x02, 106500, {1440, 1520, 1672, 1904}, {900, 903, 909, 934} },
+	{ 0, 0x03, 108000, {1600, 1624, 1704, 1800}, {900, 901, 904, 1000} },
+	{ 0, 0x03, 162000, {1600, 1664, 1856, 2160}, {1200, 1201, 1204, 1250} },
+	{ 0, 0x02, 146250, {1680, 1784, 1960, 2240}, {1050, 1053, 1059, 1089} },
+	{ 0, 0x01, 154000, {1920, 1968, 2000, 2080}, {1200, 1203, 1209, 1235} },
+};
+
+
+/*!	Looks up the CTA-861 video format \a code or, with \a code 0, the first
+	known timing of \a width x \a height at \a refresh Hz.
 */
 static inline bool
-preferred_edid_timing(const uint8* edid, size_t length, uint32 maxClock,
+known_timing(uint32 code, uint32 width, uint32 height, uint32 refresh,
 	firmware_timing& timing)
 {
+	for (size_t i = 0; i < B_COUNT_OF(kKnownTimings); i++) {
+		firmware_timing t = {};
+		t.video_id_code = kKnownTimings[i].code;
+		t.flags = kKnownTimings[i].flags;
+		t.clock = kKnownTimings[i].clock;
+		t.hdisplay = kKnownTimings[i].h[0];
+		t.hsync_start = kKnownTimings[i].h[1];
+		t.hsync_end = kKnownTimings[i].h[2];
+		t.htotal = kKnownTimings[i].h[3];
+		t.vdisplay = kKnownTimings[i].v[0];
+		t.vsync_start = kKnownTimings[i].v[1];
+		t.vsync_end = kKnownTimings[i].v[2];
+		t.vtotal = kKnownTimings[i].v[3];
+		t.vrefresh = refresh_rate(t);
+		if (code != 0 ? t.video_id_code == code
+				: t.hdisplay == width && t.vdisplay == height
+					&& t.vrefresh == refresh) {
+			timing = t;
+			return true;
+		}
+	}
+	return false;
+}
+
+
+/*!	Adds \a t to the list unless the output cannot send it or the list has
+	a timing of its size and refresh rate already.
+*/
+static inline void
+add_timing(firmware_timing* timings, uint32& count, uint32 maxCount,
+	const firmware_timing& t, uint32 maxClock)
+{
+	if (count == maxCount || !usable_timing(t, maxClock))
+		return;
+	for (uint32 i = 0; i < count; i++) {
+		if (timings[i].hdisplay == t.hdisplay
+			&& timings[i].vdisplay == t.vdisplay
+			&& timings[i].vrefresh == t.vrefresh) {
+			return;
+		}
+	}
+	timings[count++] = t;
+}
+
+
+/*!	Fills \a timings with up to \a maxCount timings of the monitor's EDID
+	the HDMI output can send: the detailed timings (base block, then CTA
+	extension), the CTA short video descriptors, then the established and
+	standard timings that are known DMT or CTA timings, and 640x480 at
+	60 Hz. One per size and refresh rate, the first found. The first is the
+	one to drive the monitor with: its preferred timing (the first detailed
+	timing) when the output can send it, otherwise the largest one, the
+	faster one of two of the same size. Without an HDMI vendor block in the
+	CTA extension the monitor is driven as DVI.
+	\a edid holds \a length bytes: the base block and, if there is one, the
+	CTA extension. Returns the number of timings, 0 for none.
+*/
+static inline uint32
+edid_timings(const uint8* edid, size_t length, uint32 maxClock,
+	firmware_timing* timings, uint32 maxCount)
+{
 	if (length < 128 || !valid_edid_block(edid, true))
-		return false;
+		return 0;
 
 	const uint8* cta = edid + 128;
 	uint32 ctaEnd = 0;
@@ -130,52 +226,95 @@ preferred_edid_timing(const uint8* edid, size_t length, uint32 maxClock,
 
 	// detailed timing descriptors: four in the base block, the rest of the
 	// CTA extension after its data blocks
-	const uint8* descriptors[4 + 6];
 	uint32 count = 0;
-	for (uint32 offset = 54; offset + 18 <= 126; offset += 18)
-		descriptors[count++] = edid + offset;
+	firmware_timing t;
+	for (uint32 offset = 54; offset + 18 <= 126; offset += 18) {
+		if (decode_detailed_timing(edid + offset, t))
+			add_timing(timings, count, maxCount, t, maxClock);
+	}
 	for (uint32 offset = ctaEnd; ctaEnd != 0 && offset + 18 <= 127;
 			offset += 18) {
-		descriptors[count++] = cta + offset;
+		if (decode_detailed_timing(cta + offset, t))
+			add_timing(timings, count, maxCount, t, maxClock);
 	}
 
-	bool found = false;
-	for (uint32 i = 0; i < count; i++) {
-		firmware_timing t;
-		if (!decode_detailed_timing(descriptors[i], t)
-			|| !usable_timing(t, maxClock)) {
-			continue;
-		}
-		if (found) {
-			uint32 area = (uint32)t.hdisplay * t.vdisplay;
-			uint32 bestArea = (uint32)timing.hdisplay * timing.vdisplay;
-			if (area < bestArea
-				|| (area == bestArea && t.vrefresh <= timing.vrefresh)) {
-				continue;
-			}
-		}
-		timing = t;
-		found = true;
-		if (i == 0)
-			break;
-	}
-	if (!found)
-		return false;
-
-	// HDMI vendor-specific data block (IEEE OUI 00-0c-03)
+	// CTA data blocks: video (tag 2) and the HDMI vendor-specific block
+	// (tag 3, IEEE OUI 00-0c-03)
 	bool hdmi = false;
-	for (uint32 i = 4; i < ctaEnd && !hdmi;) {
+	for (uint32 i = 4; i < ctaEnd;) {
+		uint32 tag = cta[i] >> 5;
 		uint32 size = cta[i] & 0x1f;
-		hdmi = (cta[i] >> 5) == 3 && size >= 3 && i + 3 < ctaEnd
-			&& cta[i + 1] == 0x03 && cta[i + 2] == 0x0c && cta[i + 3] == 0;
+		if (i + size >= ctaEnd)
+			break;
+		hdmi |= tag == 3 && size >= 3 && cta[i + 1] == 0x03
+			&& cta[i + 2] == 0x0c && cta[i + 3] == 0;
+		for (uint32 j = 1; tag == 2 && j <= size; j++) {
+			// codes 1 - 64 may carry the "native" bit
+			uint32 code = cta[i + j];
+			if (code >= 129 && code <= 192)
+				code &= 0x7f;
+			if (known_timing(code, 0, 0, 0, t))
+				add_timing(timings, count, maxCount, t, maxClock);
+		}
 		i += size + 1;
 	}
-	if (!hdmi) {
-		// DVI has no info frames to carry a video code or an aspect ratio
-		timing.flags = (timing.flags & 3) | TIMING_DVI;
-		timing.video_id_code = 0;
+
+	// established timings at 60 Hz, then the standard timings
+	static const struct { uint8 byte, bit; uint16 width, height; }
+		kEstablished[] = {
+			{ 35, 5, 640, 480 }, { 35, 0, 800, 600 }, { 36, 3, 1024, 768 }
+		};
+	for (size_t i = 0; i < B_COUNT_OF(kEstablished); i++) {
+		if ((edid[kEstablished[i].byte] & (1 << kEstablished[i].bit)) != 0
+			&& known_timing(0, kEstablished[i].width, kEstablished[i].height,
+				60, t)) {
+			add_timing(timings, count, maxCount, t, maxClock);
+		}
 	}
-	return true;
+	for (uint32 offset = 38; offset < 54; offset += 2) {
+		if (edid[offset] <= 1)
+			continue;
+		uint32 width = (edid[offset] + 31) * 8;
+		static const uint8 kAspect[4][2]
+			= { {16, 10}, {4, 3}, {5, 4}, {16, 9} };
+		const uint8* aspect = kAspect[edid[offset + 1] >> 6];
+		uint32 height = width * aspect[1] / aspect[0];
+		if (known_timing(0, width, height, (edid[offset + 1] & 0x3f) + 60, t))
+			add_timing(timings, count, maxCount, t, maxClock);
+	}
+	if (count == 0)
+		return 0;
+
+	// Every sink has to take 640x480 at 60 Hz (CTA-861-H section 3.2), even
+	// if its EDID does not list it.
+	if (known_timing(1, 0, 0, 0, t))
+		add_timing(timings, count, maxCount, t, maxClock);
+
+	// The preferred timing was added first if it can be sent.
+	firmware_timing first;
+	if (!decode_detailed_timing(edid + 54, first)
+		|| !usable_timing(first, maxClock)) {
+		uint32 best = 0;
+		for (uint32 i = 1; i < count; i++) {
+			uint32 area = (uint32)timings[i].hdisplay * timings[i].vdisplay;
+			uint32 bestArea = (uint32)timings[best].hdisplay
+				* timings[best].vdisplay;
+			if (area > bestArea || (area == bestArea
+					&& timings[i].vrefresh > timings[best].vrefresh)) {
+				best = i;
+			}
+		}
+		t = timings[best];
+		memmove(timings + 1, timings, best * sizeof(firmware_timing));
+		timings[0] = t;
+	}
+
+	for (uint32 i = 0; !hdmi && i < count; i++) {
+		// DVI has no info frames to carry a video code or an aspect ratio
+		timings[i].flags = (timings[i].flags & 3) | TIMING_DVI;
+		timings[i].video_id_code = 0;
+	}
+	return count;
 }
 
 
