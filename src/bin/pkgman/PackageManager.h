@@ -67,6 +67,7 @@ private:
 private:
 			void				_PrintResult(InstalledRepository&
 									installationRepository);
+			void				_EndProgressLine();
 
 private:
 			DecisionProvider	fDecisionProvider;
@@ -76,6 +77,7 @@ private:
 			bool				fInteractive;
 
 			bool				fShowProgress;
+			bool				fProgressLineOpen;
 			off_t				fLastBytes;
 			bigtime_t			fLastRateCalcTime;
 			float				fDownloadRate;

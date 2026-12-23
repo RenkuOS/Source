@@ -41,7 +41,9 @@ PackageManager::PackageManager(BPackageInstallationLocation location,
 	BPackageManager::UserInteractionHandler(),
 	fDecisionProvider(interactive),
 	fClientInstallationInterface(),
-	fInteractive(interactive)
+	fInteractive(interactive),
+	fShowProgress(false),
+	fProgressLineOpen(false)
 {
 }
 
@@ -62,6 +64,8 @@ PackageManager::SetInteractive(bool interactive)
 void
 PackageManager::JobFailed(BSupportKit::BJob* job)
 {
+	_EndProgressLine();
+
 	BString error = job->ErrorString();
 	if (error.Length() > 0) {
 		error.ReplaceAll("\n", "\n*** ");
@@ -159,6 +163,8 @@ PackageManager::ConfirmChanges(bool fromMostSpecific)
 void
 PackageManager::Warn(status_t error, const char* format, ...)
 {
+	_EndProgressLine();
+
 	va_list args;
 	va_start(args, format);
 	vfprintf(stderr, format, args);
@@ -186,6 +192,7 @@ PackageManager::ProgressPackageDownloadStarted(const char* packageName)
 		// the name now: connecting to the server can take a while.
 		printf("%6s %s", percentString, packageName);
 		fflush(stdout);
+		fProgressLineOpen = true;
 	} else {
 		// Without the progress bar, say what we wait for: connecting to the
 		// server can take a while.
@@ -278,6 +285,7 @@ PackageManager::ProgressPackageDownloadComplete(const char* packageName)
 		// Erase the line, return to the start, and reset colors
 		printf("\r\33[2K\r\x1B[0m");
 	}
+	fProgressLineOpen = false;
 
 	char byteBuffer[32];
 	char percentString[32];
@@ -427,4 +435,19 @@ PackageManager::_PrintResult(InstalledRepository& installationRepository)
 // contain the file size. Which is probably correct. The file size (and possibly
 // other information) should, however, be provided by the repository cache in
 // some way. Extend BPackageInfo? Create a BPackageFileInfo?
+}
+
+
+/*!	Ends the download progress line, which has no newline yet, so that a
+	message printed while a download is shown starts on a line of its own.
+*/
+void
+PackageManager::_EndProgressLine()
+{
+	if (!fProgressLineOpen)
+		return;
+
+	printf("\x1B[0m\n");
+	fflush(stdout);
+	fProgressLineOpen = false;
 }
