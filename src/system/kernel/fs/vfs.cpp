@@ -1805,15 +1805,16 @@ release_advisory_lock(struct vnode* vnode, struct io_context* context,
 					return B_NO_MEMORY;
 				}
 
-				lock->end = flock->l_start - 1;
-
 				secondLock->bound_to = context;
 				secondLock->team = lock->team;
 				secondLock->session = lock->session;
 				// values must already be normalized when getting here
 				secondLock->start = flock->l_start + flock->l_len;
+				// the second part keeps the old end, so take it before the cut
 				secondLock->end = lock->end;
 				secondLock->shared = lock->shared;
+
+				lock->end = flock->l_start - 1;
 
 				locking->locks.Add(secondLock);
 			}
