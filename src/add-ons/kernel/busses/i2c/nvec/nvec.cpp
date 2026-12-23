@@ -75,8 +75,10 @@
 
 // Tegra 2 clock and reset controller, pin multiplexer and GPIO controller
 #define TEGRA20_CAR_BASE			0x60006000
-#define TEGRA_CAR_RST_DEVICES(bank)	(0x04 + (bank) * 4)
-#define TEGRA_CAR_CLK_OUT_ENB(bank)	(0x10 + (bank) * 4)
+// these change single bits: other drivers use the same registers
+#define TEGRA_CAR_RST_DEV_SET(bank)	(0x300 + (bank) * 8)
+#define TEGRA_CAR_RST_DEV_CLR(bank)	(0x304 + (bank) * 8)
+#define TEGRA_CAR_CLK_ENB_SET(bank)	(0x320 + (bank) * 8)
 #define TEGRA_CAR_CLK_SOURCE_I2C3	0x1b8
 #define TEGRA20_CLK_I2C3			67
 #define TEGRA20_PLLP_KHZ			216000
@@ -389,20 +391,16 @@ setup_hardware(nvec_device* device)
 
 	uint32 bank = TEGRA20_CLK_I2C3 / 32;
 	uint32 bit = 1U << (TEGRA20_CLK_I2C3 % 32);
-	volatile uint32* reset = (volatile uint32*)(car
-		+ TEGRA_CAR_RST_DEVICES(bank));
-	volatile uint32* enable = (volatile uint32*)(car
-		+ TEGRA_CAR_CLK_OUT_ENB(bank));
 	volatile uint32* source = (volatile uint32*)(car
 		+ TEGRA_CAR_CLK_SOURCE_I2C3);
 
 	// 8 times the bus clock of 80 kHz, from PLLP; integer divider + 1
-	*enable |= bit;
+	*(volatile uint32*)(car + TEGRA_CAR_CLK_ENB_SET(bank)) = bit;
 	uint32 divider = (TEGRA20_PLLP_KHZ + 639) / 640 - 1;
 	*source = (*source & ~((3U << 30) | 0xffff)) | divider;
-	*reset |= bit;
+	*(volatile uint32*)(car + TEGRA_CAR_RST_DEV_SET(bank)) = bit;
 	spin(2);
-	*reset &= ~bit;
+	*(volatile uint32*)(car + TEGRA_CAR_RST_DEV_CLR(bank)) = bit;
 	delete_area(area);
 
 	volatile uint8* misc;
@@ -452,16 +450,14 @@ restart_controller(nvec_device* device)
 
 	uint32 bank = TEGRA20_CLK_I2C3 / 32;
 	uint32 bit = 1U << (TEGRA20_CLK_I2C3 % 32);
-	volatile uint32* reset = (volatile uint32*)(car
-		+ TEGRA_CAR_RST_DEVICES(bank));
 
 	InterruptsSpinLocker locker(device->lock);
 	TRACE_ALWAYS("the EC does not answer (state %" B_PRId32 ", status %#"
 		B_PRIx32 "), restarting the controller\n", device->state,
 		read_reg(device, I2C_SL_STATUS));
-	*reset |= bit;
+	*(volatile uint32*)(car + TEGRA_CAR_RST_DEV_SET(bank)) = bit;
 	spin(2);
-	*reset &= ~bit;
+	*(volatile uint32*)(car + TEGRA_CAR_RST_DEV_CLR(bank)) = bit;
 	setup_slave(device);
 	device->state = 0;
 	device->rx = NULL;
