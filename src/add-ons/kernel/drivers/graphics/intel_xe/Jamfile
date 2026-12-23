@@ -1,3 +1,12 @@
 SubDir HAIKU_TOP src add-ons kernel drivers graphics intel_xe ;
 
+UsePrivateHeaders [ FDirName graphics intel_xe ] ;
+UsePrivateKernelHeaders ;
+
+KernelAddon intel_xe :
+	device.cpp
+	driver.cpp
+	intel_xe.cpp
+	;
+
 SubInclude HAIKU_TOP src add-ons kernel drivers graphics intel_xe probe ;

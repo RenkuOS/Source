@@ -32,6 +32,8 @@ enum {
 	INTEL_XE_PROBE_READ_GGTT,
 	//! ACPI OpRegion (8 KiB) and the VBT it points at.
 	INTEL_XE_PROBE_READ_OPREGION,
+	//! GGTT entries of the fixed sample windows (kXeGgttSampleWindows).
+	INTEL_XE_PROBE_READ_GGTT_WINDOWS,
 };
 
 
@@ -115,6 +117,17 @@ typedef struct {
 	uint32	_reserved;
 	uint64	ptes[INTEL_XE_PROBE_MAX_PTES];
 } intel_xe_probe_ggtt;
+
+
+#define INTEL_XE_PROBE_MAX_WINDOWS	8
+#define INTEL_XE_PROBE_WINDOW_PTES	512
+
+typedef struct {
+	uint32	abi_version;
+	uint32	window_count;
+	uint32	windows[INTEL_XE_PROBE_MAX_WINDOWS];	//!< GGTT addresses
+	uint64	ptes[INTEL_XE_PROBE_MAX_WINDOWS][INTEL_XE_PROBE_WINDOW_PTES];
+} intel_xe_probe_ggtt_windows;
 
 
 #define INTEL_XE_OPREGION_SIZE	(8 * 1024)
