@@ -102,6 +102,8 @@ public:
 
 	status_t GetMaxBusDevices(int32& count);
 
+	status_t GetBusRange(uint8& startBus, uint8& endBus);
+
 	status_t ReadIrq(
 				uint8 bus, uint8 device, uint8 function,
 				uint8 pin, uint8& irq);
@@ -128,6 +130,8 @@ protected:
 	AreaDeleter fRegsArea;
 	uint8 volatile* fRegs{};
 	uint64 fRegsLen{};
+	uint8 fStartBusNumber{};
+	uint8 fEndBusNumber{255};
 
 	Vector<pci_resource_range> fResourceRanges;
 };
@@ -142,9 +146,6 @@ public:
 protected:
 	status_t ReadResourceInfo() final;
 	status_t ReadResourceInfo(device_node* parent);
-
-	uint8 fStartBusNumber{};
-	uint8 fEndBusNumber{};
 
 private:
 	friend class X86PCIControllerMethPcie;

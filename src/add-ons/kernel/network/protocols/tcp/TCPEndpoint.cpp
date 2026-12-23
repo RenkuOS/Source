@@ -2746,6 +2746,24 @@ TCPEndpoint::_RetransmitSynchronizeAcknowledge()
 
 
 /*!	Sends one or more TCP segments with the data waiting in the queue. */
+/*!	Arms the retransmit timer unless some timer is already running that
+	will eventually drive _SendQueued() again. Needed when a segment could not
+	be sent at all: the data is then not counted as sent, nothing is in flight
+	for it, and no retransmit timer may be running. Without a timer the send
+	would never be retried and the connection would stall for good, see
+	issue #1140.
+*/
+void
+TCPEndpoint::_EnsureSendIsRetried()
+{
+	if (!gStackModule->is_timer_active(&fRetransmitTimer)
+		&& !gStackModule->is_timer_active(&fPersistTimer)) {
+		gStackModule->set_timer(&fRetransmitTimer, fRetransmitTimeout);
+		T(TimerSet(this, "retransmit", fRetransmitTimeout));
+	}
+}
+
+
 status_t
 TCPEndpoint::_SendQueued(bool force)
 {
@@ -2821,22 +2839,27 @@ TCPEndpoint::_SendQueued(bool force)
 		}
 
 		net_buffer *buffer = gBufferModule->create(256);
-		if (buffer == NULL)
+		if (buffer == NULL) {
+			_EnsureSendIsRetried();
 			return B_NO_MEMORY;
+		}
 
 		status_t status = B_OK;
 		if (segmentLength > 0)
 			status = fSendQueue.Get(buffer, fSendNext, segmentLength);
 		if (status < B_OK) {
 			gBufferModule->free(buffer);
+			_EnsureSendIsRetried();
 			return status;
 		}
 
 		sendWindow -= buffer->size;
 
 		status = _PrepareAndSend(segment, buffer, retransmit);
-		if (status != B_OK)
+		if (status != B_OK) {
+			_EnsureSendIsRetried();
 			return status;
+		}
 
 		if (shouldStartRetransmitTimer) {
 			TRACE("starting initial retransmit timer of: %" B_PRIdBIGTIME,
@@ -2879,8 +2902,14 @@ TCPEndpoint::_PrepareSendPath(const sockaddr* peer)
 	}
 
 	// make sure connection does not already exist
+	net_interface_address* sourceAddress
+		= gDatalinkModule->select_source_address(fRoute, peer);
+	const sockaddr* source = sourceAddress != NULL
+		? sourceAddress->local : fRoute->interface_address->local;
 	status_t status = fManager->SetConnection(this, *LocalAddress(), peer,
-		fRoute->interface_address->local);
+		source);
+	if (sourceAddress != NULL)
+		gDatalinkModule->put_interface_address(sourceAddress);
 	if (status < B_OK)
 		return status;
 

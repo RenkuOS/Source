@@ -235,9 +235,12 @@ l2cap_receive_data(net_buffer* buffer)
 		return EMSGSIZE;
 	}
 
+	// the buffer is ours from here on: it is freed on every error
 	NetBufferHeaderReader<l2cap_basic_header> bufferHeader(buffer);
-	if (bufferHeader.Status() != B_OK)
+	if (bufferHeader.Status() != B_OK) {
+		gBufferModule->free(buffer);
 		return ENOBUFS;
+	}
 
 	uint16 length = le16toh(bufferHeader->length);
 	uint16 dcid = le16toh(bufferHeader->dcid);
@@ -249,6 +252,7 @@ l2cap_receive_data(net_buffer* buffer)
 	if (length != buffer->size) {
 		ERROR("l2cap: payload length mismatch, packetlen=%d, bufferlen=%" B_PRIu32 "\n",
 			length, buffer->size);
+		gBufferModule->free(buffer);
 		return EMSGSIZE;
 	}
 
@@ -272,28 +276,45 @@ l2cap_receive_data(net_buffer* buffer)
 		case L2CAP_CONNECTIONLESS_CID:
 		{
 			NetBufferHeaderReader<l2cap_connectionless_header> connlessHeader(buffer);
+			if (connlessHeader.Status() != B_OK) {
+				gBufferModule->free(buffer);
+				return ENOBUFS;
+			}
 			const uint16 psm = le16toh(connlessHeader->psm);
 			L2capEndpoint* endpoint = gL2capEndpointManager.GetForPSM(psm);
-			if (endpoint == NULL)
+			if (endpoint == NULL) {
+				gBufferModule->free(buffer);
 				return ECONNRESET;
+			}
 
 			connlessHeader.Remove();
 			buffer->interface_address = NULL;
 
 			status = endpoint->ReceiveData(buffer);
 			gSocketModule->release_socket(endpoint->socket);
+			if (status != B_OK)
+				gBufferModule->free(buffer);
 			break;
 		}
 
 		default:
 		{
-			L2capEndpoint* endpoint = gL2capEndpointManager.GetForChannel(dcid);
-			if (endpoint == NULL)
+			// channel IDs are global here: the channel must be open, and
+			// on the link the data came on
+			struct HciConnection* connection = connection_for(buffer);
+			L2capEndpoint* endpoint = NULL;
+			if (connection != NULL)
+				endpoint = gL2capEndpointManager.GetForChannel(dcid);
+			if (endpoint == NULL) {
+				gBufferModule->free(buffer);
 				return ECONNRESET;
+			}
 
 			buffer->interface_address = NULL;
-			status = endpoint->ReceiveData(buffer);
+			status = endpoint->ReceiveData(buffer, connection);
 			gSocketModule->release_socket(endpoint->socket);
+			if (status != B_OK)
+				gBufferModule->free(buffer);
 			break;
 		}
 	}

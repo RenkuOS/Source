@@ -106,6 +106,8 @@ virtio_gpu_init_accelerant(int device)
 		return status;
 	}
 
+	// a previous app_server may have died while reporting
+	virtio_gpu_set_damage_reporting(false);
 	return B_OK;
 }
 
@@ -172,6 +174,9 @@ virtio_gpu_uninit_accelerant(void)
 {
 	TRACE(("virtio_gpu_uninit_accelerant()\n"));
 
+	// whoever comes next must report changes before they are relied on
+	virtio_gpu_set_damage_reporting(false);
+
 	// delete accelerant instance data
 	delete_area(gInfo->mode_list_area);
 	gInfo->mode_list = NULL;
@@ -202,5 +207,24 @@ sem_id
 virtio_gpu_accelerant_retrace_semaphore()
 {
 	return -1;
+}
+
+
+/*!	The driver copies the whole frame buffer to the host when anything
+	changed, so only the fact that something did matters here.
+*/
+void
+virtio_gpu_flush_region(const fill_rect_params* rects, uint32 count)
+{
+	(void)rects;
+	if (count > 0)
+		atomic_add(&gInfo->shared_info->damage_sequence, 1);
+}
+
+
+void
+virtio_gpu_set_damage_reporting(bool complete)
+{
+	atomic_set(&gInfo->shared_info->damage_reporting, complete ? 1 : 0);
 }
 

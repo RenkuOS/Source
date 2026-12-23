@@ -38,7 +38,8 @@ RemoteEventStream::~RemoteEventStream()
 
 
 void
-RemoteEventStream::UpdateScreenBounds(BRect bounds, int32 rotation)
+RemoteEventStream::UpdateScreenBounds(BRect bounds, int32 rotation,
+	bool internalPanelOn)
 {
 }
 

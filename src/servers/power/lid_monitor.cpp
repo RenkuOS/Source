@@ -11,6 +11,8 @@
 
 #include <Accelerant.h>
 #include <FindDirectory.h>
+#include <Messenger.h>
+#include <NetServer.h>
 #include <NetworkDevice.h>
 #include <NetworkInterface.h>
 #include <NetworkRoster.h>
@@ -27,6 +29,9 @@
 #include <string.h>
 #include <syslog.h>
 #include <unistd.h>
+
+
+static const bigtime_t kNetServerSendTimeout = 100000;
 
 
 /*!	Switches the screen on or off. The daemon starts without a connection to
@@ -134,6 +139,7 @@ LidMonitor::_LidClosed()
 	set_scheduler_mode(SCHEDULER_MODE_POWER_SAVING);
 
 	fInterfacesDown.MakeEmpty();
+	BMessenger networkServer(kNetServerSignature);
 	BNetworkRoster& roster = BNetworkRoster::Default();
 	BNetworkInterface interface;
 	uint32 cookie = 0;
@@ -144,8 +150,22 @@ LidMonitor::_LidClosed()
 		BNetworkDevice device(interface.Name());
 		if (!device.IsWireless())
 			continue;
-		if (interface.SetFlags(flags
-				& ~(IFF_UP | IFF_AUTO_CONFIGURED | IFF_CONFIGURING)) == B_OK)
+
+		// Ask net_server asynchronously so a busy net_server cannot block
+		// _power_daemon_event_loop_ (which also serves the power button).
+		status_t status = B_ERROR;
+		if (networkServer.IsValid()) {
+			BMessage disable(kMsgDisableInterface);
+			if (disable.AddString("device", interface.Name()) == B_OK) {
+				status = networkServer.SendMessage(&disable, (BHandler*)NULL,
+					kNetServerSendTimeout);
+			}
+		}
+		if (status != B_OK) {
+			status = interface.SetFlags(flags
+				& ~(IFF_UP | IFF_AUTO_CONFIGURED | IFF_CONFIGURING));
+		}
+		if (status == B_OK)
 			fInterfacesDown.Add(interface.Name());
 	}
 
@@ -165,10 +185,25 @@ LidMonitor::_LidOpened()
 
 	// the network server joins the known networks again, and asks for an
 	// address, as at boot
+	BMessenger networkServer(kNetServerSignature);
 	for (int32 i = 0; i < fInterfacesDown.CountStrings(); i++) {
-		BNetworkInterface interface(fInterfacesDown.StringAt(i).String());
-		interface.SetFlags(interface.Flags() | IFF_UP);
-		interface.AutoConfigure(AF_INET);
+		const char* name = fInterfacesDown.StringAt(i).String();
+		status_t status = B_ERROR;
+		if (networkServer.IsValid()) {
+			BMessage configure(kMsgConfigureInterface);
+			BMessage address;
+			if (configure.AddString("device", name) == B_OK
+				&& address.AddInt32("family", AF_INET) == B_OK
+				&& address.AddBool("auto_config", true) == B_OK
+				&& configure.AddMessage("address", &address) == B_OK) {
+				status = networkServer.SendMessage(&configure, (BHandler*)NULL,
+					kNetServerSendTimeout);
+			}
+		}
+		if (status != B_OK) {
+			BNetworkInterface interface(name);
+			interface.SetFlags(interface.Flags() | IFF_UP);
+		}
 	}
 	fInterfacesDown.MakeEmpty();
 
