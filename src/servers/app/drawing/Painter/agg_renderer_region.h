@@ -37,6 +37,7 @@ namespace agg
 			m_ren(ren),
 			m_region(NULL),
 			m_curr_cb(0),
+			m_end_cb(0),
 			m_bounds(m_ren.xmin(), m_ren.ymin(), m_ren.xmax(), m_ren.ymax()),
 			m_offset_x(0),
 			m_offset_y(0)
@@ -70,35 +71,45 @@ namespace agg
 		int			  bounding_ymax()	  const { return m_bounds.y2; }
 
 		//--------------------------------------------------------------------
+		// Iterates over all clipping rects.
 		void first_clip_box()
 		{
 			m_curr_cb = 0;
-			if(m_region && m_region->CountRects() > 0)
-			{
-				clipping_rect cb = m_region->RectAtInt(0);
-				translate_to_base_ren(cb);
-				m_ren.clip_box_naked(
-					cb.left,
-					cb.top,
-					cb.right,
-					cb.bottom);
+			m_end_cb = m_rects.size();
+			apply_clip_box();
+		}
+
+		//--------------------------------------------------------------------
+		// Iterates only over the clipping rects that contain row y (in region
+		// coordinates, not yet translated to the base renderer); all others
+		// would clip a span on that row away completely. The rects of a
+		// BRegion are y-x banded (sorted by top, all rects of a band share
+		// top and bottom, bands don't overlap), so the bottoms never decrease
+		// and the rects containing y are one run starting at the first rect
+		// whose bottom is >= y.
+		void first_clip_box(int y)
+		{
+			unsigned low = 0;
+			unsigned high = m_rects.size();
+			while (low < high) {
+				unsigned middle = (low + high) / 2;
+				if (m_rects[middle].bottom < y)
+					low = middle + 1;
+				else
+					high = middle;
 			}
-			else
-				m_ren.clip_box_naked(0, 0, -1, -1);
+			m_curr_cb = low;
+			m_end_cb = low;
+			while (m_end_cb < m_rects.size() && m_rects[m_end_cb].top <= y)
+				m_end_cb++;
+			apply_clip_box();
 		}
 
 		//--------------------------------------------------------------------
 		bool next_clip_box()
 		{
-			if(m_region && (int)(++m_curr_cb) < m_region->CountRects())
-			{
-				clipping_rect cb = m_region->RectAtInt(m_curr_cb);
-				translate_to_base_ren(cb);
-				m_ren.clip_box_naked(
-					cb.left,
-					cb.top,
-					cb.right,
-					cb.bottom);
+			if (++m_curr_cb < m_end_cb) {
+				apply_clip_box();
 				return true;
 			}
 			return false;
@@ -109,16 +120,25 @@ namespace agg
 		{
 			m_ren.reset_clipping(visibility);
 			m_region = NULL;
+			m_rects.remove_all();
 			m_curr_cb = 0;
 			m_bounds = m_ren.clip_box();
 			translate_from_base_ren(m_bounds);
 		}
 
 		//--------------------------------------------------------------------
+		// The rects are copied: changing the region afterwards has no effect
+		// until it is set again.
 		void set_clipping_region(BRegion* region)
 		{
 			m_region = region;
+			m_rects.remove_all();
 			if (m_region) {
+				int32 count = m_region->CountRects();
+				m_rects.allocate(count);
+				for (int32 i = 0; i < count; i++)
+					m_rects[i] = m_region->RectAtInt(i);
+
 				clipping_rect r = m_region->FrameInt();
 				if (r.left <= r.right && r.top <= r.bottom) {
 					// clip rect_i to frame buffer bounds
@@ -206,9 +226,9 @@ namespace agg
 		//--------------------------------------------------------------------
 		void copy_pixel(int x, int y, const color_type& c)
 		{
+			first_clip_box(y);
 			translate_to_base_ren(x, y);
 
-			first_clip_box();
 			do
 			{
 				if(m_ren.inbox(x, y))
@@ -223,9 +243,9 @@ namespace agg
 		//--------------------------------------------------------------------
 		void blend_pixel(int x, int y, const color_type& c, cover_type cover)
 		{
+			first_clip_box(y);
 			translate_to_base_ren(x, y);
 
-			first_clip_box();
 			do
 			{
 				if(m_ren.inbox(x, y))
@@ -257,10 +277,10 @@ namespace agg
 		//--------------------------------------------------------------------
 		void copy_hline(int x1, int y, int x2, const color_type& c)
 		{
+			first_clip_box(y);
 			translate_to_base_ren(x1, y);
 			translate_to_base_ren_x(x2);
 
-			first_clip_box();
 			do
 			{
 				m_ren.copy_hline(x1, y, x2, c);
@@ -286,10 +306,10 @@ namespace agg
 		void blend_hline(int x1, int y, int x2,
 						 const color_type& c, cover_type cover)
 		{
+			first_clip_box(y);
 			translate_to_base_ren(x1, y);
 			translate_to_base_ren_x(x2);
 
-			first_clip_box();
 			do
 			{
 				m_ren.blend_hline(x1, y, x2, c, cover);
@@ -346,9 +366,9 @@ namespace agg
 		void blend_solid_hspan(int x, int y, int len,
 							   const color_type& c, const cover_type* covers)
 		{
+			first_clip_box(y);
 			translate_to_base_ren(x, y);
 
-			first_clip_box();
 			do
 			{
 				m_ren.blend_solid_hspan(x, y, len, c, covers);
@@ -360,9 +380,9 @@ namespace agg
 		void blend_solid_hspan_subpix(int x, int y, int len,
 							   const color_type& c, const cover_type* covers)
 		{
+			first_clip_box(y);
 			translate_to_base_ren(x, y);
 
-			first_clip_box();
 			do
 			{
 				m_ren.blend_solid_hspan_subpix(x, y, len, c, covers);
@@ -390,9 +410,9 @@ namespace agg
 							   const cover_type* covers,
 							   cover_type cover = cover_full)
 		{
+			first_clip_box(y);
 			translate_to_base_ren(x, y);
 
-			first_clip_box();
 			do
 			{
 				m_ren.blend_color_hspan(x, y, len, colors, covers, cover);
@@ -452,13 +472,26 @@ namespace agg
 		}
 
 	private:
+		void apply_clip_box()
+		{
+			if (m_curr_cb < m_end_cb) {
+				clipping_rect cb = m_rects[m_curr_cb];
+				translate_to_base_ren(cb);
+				m_ren.clip_box_naked(cb.left, cb.top, cb.right, cb.bottom);
+			} else
+				m_ren.clip_box_naked(0, 0, -1, -1);
+		}
+
 		renderer_region(const renderer_region<PixelFormat>&);
 		const renderer_region<PixelFormat>&
 			operator = (const renderer_region<PixelFormat>&);
 
 		base_ren_type	   m_ren;
 		BRegion*		   m_region;
+		pod_vector<clipping_rect> m_rects;
+			// the region's rects, inclusive, not translated
 		unsigned		   m_curr_cb;
+		unsigned		   m_end_cb;
 		rect_i			   m_bounds;
 
 		int				   m_offset_x;

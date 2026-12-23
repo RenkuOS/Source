@@ -84,6 +84,7 @@ public:
 	virtual						~ConnectionBase();
 
 			status_t			GetLocalAddress(PeerAddress* address);
+	inline	const PeerAddress&	GetPeerAddress() const;
 
 			void				Disconnect();
 
@@ -141,6 +142,14 @@ public:
 protected:
 						ConnectionListener(const PeerAddress& address);
 };
+
+
+inline const PeerAddress&
+ConnectionBase::GetPeerAddress() const
+{
+	return fPeerAddress;
+}
+
 
 #endif	// CONNECTION_H
 

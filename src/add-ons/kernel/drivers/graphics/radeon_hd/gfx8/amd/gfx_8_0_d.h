@@ -24,6 +24,7 @@
  */
 
 #ifndef GFX_8_0_D_H
+#define GFX_8_0_D_H
 
 #define mmCB_COLOR_CONTROL                                                      0xa202
 #define mmCB_BLEND0_CONTROL                                                     0xa1e0

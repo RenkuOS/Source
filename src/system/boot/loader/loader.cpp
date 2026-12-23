@@ -16,6 +16,7 @@
 #include <boot/platform.h>
 #include <boot/stdio.h>
 #include <boot/partitions.h>
+#include <safemode.h>
 
 #include <unistd.h>
 #include <string.h>
@@ -51,6 +52,21 @@ static const char *sAddonPaths[] = {
 	kVolumeLocalCommonKernelAddonsDirectory,
 	kVolumeLocalUserNonpackagedKernelAddonsDirectory,
 	kVolumeLocalUserKernelAddonsDirectory,
+	NULL
+};
+
+/*!	File system modules the kernel may need before it can load modules from
+	the boot volume: the boot volume's own (BFS), packagefs for /boot/system,
+	and write_overlay, which the kernel stacks on BFS when the medium is read
+	only (CD, write protected card). The loader cannot tell read only media
+	apart, see upstream commit bab060e9dd. The kernel loads all others on
+	demand once the boot volume is mounted (vfs_mount_boot_file_system()
+	calls KDiskDeviceManager::RescanDiskSystems()).
+*/
+static const char* const kBootFileSystems[] = {
+	"bfs",
+	"packagefs",
+	"write_overlay",
 	NULL
 };
 
@@ -141,8 +157,56 @@ load_kernel(stage2_args* args, BootVolume& volume)
 }
 
 
+static bool
+is_boot_file_system(const char* name)
+{
+	for (int32 i = 0; kBootFileSystems[i] != NULL; i++) {
+		if (strcmp(name, kBootFileSystems[i]) == 0)
+			return true;
+	}
+
+	return false;
+}
+
+
+/*!	Returns why every file system module has to be preloaded, or \c NULL if
+	kBootFileSystems suffice: when booting from a BFS partition that the loader
+	mounted itself, the kernel finds the boot partition by its offset and needs
+	no other file system before the boot volume is mounted.
+*/
+static const char*
+load_all_file_systems_reason(BootVolume& volume, bool bootModulesLoaded)
+{
+	if (!bootModulesLoaded)
+		return "no boot modules";
+	if (gBootParams.GetBool(BOOT_VOLUME_BOOTED_FROM_IMAGE, false))
+		return "booted from image";
+	if (gBootParams.GetInt32(BOOT_METHOD, BOOT_METHOD_DEFAULT)
+			== BOOT_METHOD_NET) {
+		return "net boot";
+	}
+
+	Partition* partition;
+	if (gRoot->GetPartitionFor(volume.RootDirectory(), &partition) != B_OK
+		|| partition->ModuleName() == NULL
+		|| strcmp(partition->ModuleName(), "file_systems/bfs/v1") != 0) {
+		return "boot volume not BFS";
+	}
+
+	if (get_safemode_boolean(B_SAFEMODE_LOAD_ALL_FILE_SYSTEMS, false))
+		return "safemode";
+
+	return NULL;
+}
+
+
+/*!	Loads the modules in \a path. If \a onlyBootFileSystems is \c true, only
+	those listed in kBootFileSystems are loaded, and the number of skipped
+	entries is added to \a _skipped.
+*/
 static status_t
-load_modules_from(BootVolume& volume, const char* path)
+load_modules_from(BootVolume& volume, const char* path,
+	bool onlyBootFileSystems = false, int32* _skipped = NULL)
 {
 	// we don't have readdir() & co. (yet?)...
 
@@ -160,6 +224,12 @@ load_modules_from(BootVolume& volume, const char* path)
 		while (modules->GetNextEntry(cookie, name, sizeof(name)) == B_OK) {
 			if (!strcmp(name, ".") || !strcmp(name, ".."))
 				continue;
+
+			if (onlyBootFileSystems && !is_boot_file_system(name)) {
+				if (_skipped != NULL)
+					(*_skipped)++;
+				continue;
+			}
 
 			status_t status = elf_load_image(modules, name);
 			if (status != B_OK)
@@ -202,10 +272,20 @@ load_modules(stage2_args* args, BootVolume& volume)
 		}
 	}
 
-	// and now load all partitioning and file system modules
+	// and now load the file system modules the boot needs, and all
+	// partitioning modules
+	const char* reason = load_all_file_systems_reason(volume, failed < i);
+	int32 skipped = 0;
 	char path[B_FILE_NAME_LENGTH];
 	snprintf(path, sizeof(path), "%s/%s", sAddonPaths[0], "file_systems");
-	load_modules_from(volume, path);
+	load_modules_from(volume, path, reason == NULL, &skipped);
+	if (reason != NULL) {
+		dprintf("load_modules: file systems: loading all (%s)\n", reason);
+	} else {
+		dprintf("load_modules: file systems: boot volume BFS, loading only "
+			"bfs, packagefs, write_overlay, skipped %" B_PRId32 " (safemode "
+			B_SAFEMODE_LOAD_ALL_FILE_SYSTEMS " loads all)\n", skipped);
+	}
 	snprintf(path, sizeof(path), "%s/%s", sAddonPaths[0], "partitioning_systems");
 	load_modules_from(volume, path);
 
