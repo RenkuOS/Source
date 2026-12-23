@@ -68,6 +68,10 @@ private:
 								fHWInterface;
 			ObjectDeleter<DrawingEngine>
 								fDriver;
+			// the last mode asked for, and the one the driver set for it
+			display_mode		fRequestedMode;
+			display_mode		fSetMode;
+			bool				fHasRequestedMode;
 };
 
 #endif	/* SCREEN_H */

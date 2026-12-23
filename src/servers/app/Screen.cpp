@@ -44,14 +44,16 @@ Screen::Screen(::HWInterface *interface, int32 id)
 	:
 	fID(id),
 	fHWInterface(interface),
-	fDriver(interface != NULL ? interface->CreateDrawingEngine() : NULL)
+	fDriver(interface != NULL ? interface->CreateDrawingEngine() : NULL),
+	fHasRequestedMode(false)
 {
 }
 
 
 Screen::Screen()
 	:
-	fID(-1)
+	fID(-1),
+	fHasRequestedMode(false)
 {
 }
 
@@ -92,10 +94,16 @@ Screen::SetMode(const display_mode& mode)
 {
 	display_mode current;
 	GetMode(current);
-	if (!memcmp(&mode, &current, sizeof(display_mode))
-		&& !fHWInterface->ModeSetPending()) {
+
+	// The driver may set a mode other than the one asked for (a panel that
+	// scales a mode runs at its own refresh rate); asking again for that
+	// mode, as a workspace switch does, changes nothing either.
+	bool unchanged = !memcmp(&mode, &current, sizeof(display_mode))
+		|| (fHasRequestedMode
+			&& !memcmp(&mode, &fRequestedMode, sizeof(display_mode))
+			&& !memcmp(&current, &fSetMode, sizeof(display_mode)));
+	if (unchanged && !fHWInterface->ModeSetPending())
 		return B_OK;
-	}
 
 	gBitmapManager->SuspendOverlays();
 
@@ -103,6 +111,12 @@ Screen::SetMode(const display_mode& mode)
 		// any attached DrawingEngines will be notified
 
 	gBitmapManager->ResumeOverlays();
+
+	fHasRequestedMode = status == B_OK;
+	if (fHasRequestedMode) {
+		fRequestedMode = mode;
+		GetMode(fSetMode);
+	}
 
 	return status;
 }
