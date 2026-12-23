@@ -6,8 +6,9 @@
 /*!	FetchFileJob against a local HTTP server that misbehaves: an error status
 	must end the download (not retry it forever), a resume the server answers
 	with the whole file or the wrong range must not corrupt the file, 307 and
-	308 redirects must be followed and other redirects must fail, and a
-	download that breaks off must be resumed.
+	308 redirects must be followed and other redirects must fail, a
+	download that breaks off must be resumed, and the progress must count
+	the whole file.
 */
 
 
@@ -171,10 +172,17 @@ test(const char* path, const char* prefix, bool expectSuccess,
 	ssize_t size = readFile.Read(content, sizeof(content) - 1);
 	content[size > 0 ? size : 0] = '\0';
 
+	// the progress counts the whole file, also after a resume
+	off_t contentLength = strlen(kContent);
 	bool ok = (result == B_OK) == expectSuccess && sRequests <= maxRequests
-		&& (expectedContent == NULL || strcmp(content, expectedContent) == 0);
-	printf("%s %s: %s, %" B_PRId32 " requests, file \"%s\"\n",
-		ok ? "ok" : "FAIL", path, strerror(result), sRequests, content);
+		&& (expectedContent == NULL || strcmp(content, expectedContent) == 0)
+		&& (!expectSuccess || (job->DownloadBytes() == contentLength
+			&& job->DownloadTotalBytes() == contentLength));
+	printf("%s %s: %s, %" B_PRId32 " requests, file \"%s\", progress %"
+		B_PRIdOFF "/%" B_PRIdOFF "\n", ok ? "ok" : "FAIL", path,
+		strerror(result), sRequests, content,
+		expectSuccess ? job->DownloadBytes() : 0,
+		expectSuccess ? job->DownloadTotalBytes() : 0);
 	if (!ok)
 		sFailures++;
 
