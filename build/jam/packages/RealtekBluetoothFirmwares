@@ -1,0 +1,42 @@
+# Copyright 2026, The RenkuOS authors.
+# Distributed under the terms of the MIT License.
+#
+# SPDX-License-Identifier: MIT
+#
+# Firmware for the Realtek RTL8852BU Bluetooth controller (USB 0bda:b853, the
+# Bluetooth part of the RTL8852BE combo), which h2generic loads when the
+# controller runs its ROM code. From linux-firmware, pinned to a commit and
+# checked against their SHA-256. rtl8852bu_fw.bin last changed in commit
+# 2f74cccbce855de867b985cb4add48390570ab9d (eco 4 patch for ROM version 3);
+# rtl8852bu_config.bin is the file rtl8761bu_config.bin, which linux-firmware
+# installs under that name too (WHENCE: Link).
+local realtekBluetoothFirmwarePackage = realtek_bluetooth_firmwares.hpkg ;
+HaikuPackage $(realtekBluetoothFirmwarePackage) ;
+
+local commit = b50f6f2c307df1b7338fae0122ba8fc37df819e7 ;
+local linuxFirmware
+	= https://gitlab.com/kernel-firmware/linux-firmware/-/raw/$(commit) ;
+
+local firmwareFiles =
+	[ DownloadFile rtl8852bu_fw.bin
+		: $(linuxFirmware)/rtl_bt/rtl8852bu_fw.bin
+		:
+		: cab2be475f16080a8ac79f054f39b4bac1f95495b04a60a65d2986b9708f50fd ]
+	[ DownloadFile rtl8852bu_config.bin
+		: $(linuxFirmware)/rtl_bt/rtl8761bu_config.bin
+		:
+		: 6c28a3f07c6a30ed208c4b64862a23f02b7d93543ea980edd24df16bab45095f ]
+	;
+local licenseFile = [ DownloadFile LICENCE.rtlwifi-firmware.txt
+	: $(linuxFirmware)/LICENSES/LICENCE.rtlwifi-firmware.txt
+	:
+	: a61351665b4f264f6c631364f85b907d8f8f41f8b369533ef4021765f9f3b62e ] ;
+
+AddFilesToPackage data firmware h2generic : $(firmwareFiles) ;
+# The same licence as realtek_rtw88_wifi_firmwares, under its own name so
+# that the two packages do not install the same file.
+AddFilesToPackage data licenses : $(licenseFile)
+	: "Realtek rtlwifi (Bluetooth firmware)" ;
+
+BuildHaikuPackage $(realtekBluetoothFirmwarePackage)
+	: realtek_bluetooth_firmwares ;
