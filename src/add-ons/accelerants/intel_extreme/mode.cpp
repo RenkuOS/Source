@@ -299,6 +299,25 @@ edid_is_high_dpi_internal_panel(Port* edidPort)
 }
 
 
+/*!	Returns whether \a panelPort is the only display. The mode set gives
+	every port in gInfo->ports (the ones found connected) the same mode, and
+	only the panel scales a smaller one; a monitor next to it would be sent
+	the nominal timings. Without the port, allow at most one display.
+*/
+static bool
+is_only_display(Port* panelPort)
+{
+	uint32 count = 0;
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] == NULL)
+			continue;
+		if (panelPort != NULL ? gInfo->ports[i] != panelPort : ++count > 1)
+			return false;
+	}
+	return true;
+}
+
+
 //! Lowest pixel clock limit (kHz) of the connected ports' sink paths, 0 if none
 static uint32
 max_port_pixel_clock()
@@ -405,7 +424,8 @@ create_mode_list(void)
 		// Otherwise return the 'real' list of modes
 		const display_mode* scaledModes = NULL;
 		uint32 scaledModeCount = 0;
-		if (edid_is_high_dpi_internal_panel(edidPort)) {
+		if (edid_is_high_dpi_internal_panel(edidPort)
+			&& is_only_display(edidPort)) {
 			scaledModes = kScaledHighDPIModes;
 			scaledModeCount = B_COUNT_OF(kScaledHighDPIModes);
 		}
