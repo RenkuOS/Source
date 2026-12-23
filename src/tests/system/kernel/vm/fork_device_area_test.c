@@ -25,12 +25,22 @@
  * (-device ivshmem-plain,memdev=...), which is found on the PCI bus through
  * poke.
  *
+ * The same is done for an area whose physical memory is not contiguous, as
+ * vm_map_physical_memory_vecs() makes it: the copy in the child and a clone
+ * must map the same page as the original for every page, not the pages that
+ * follow the first one. That area comes from the device_area_test driver
+ * (src/tests/add-ons/kernel/drivers/device_area_test), which has to be
+ * installed; this part is skipped if it is not. What the memory has is then
+ * checked through the driver, which also tells whether a page of its own
+ * that is not part of the area was written to.
+ *
  * usage: fork_device_area_test [physical-address [rounds [areas]]]
  *   physical-address  page aligned address of four pages of such memory;
  *                     0 or nothing looks for the ivshmem device
  *   rounds            number of fork() rounds per area, 20 by default
- *   areas             "mapped" or "cloned" tests only that area, "all"
- *                     (the default) both
+ *   areas             "mapped", "cloned" or "multi" tests only that area
+ *                     ("multi" needs the driver only, not poke); "all" (the
+ *                     default) all of them
  * Exit status: 0 passed, 1 failed, 2 the test could not be run.
  */
 
@@ -51,6 +61,8 @@
 
 #include <poke.h>
 
+#include "device_area_test.h"
+
 
 #define TEST_PAGES	4
 
@@ -61,6 +73,10 @@
 static int sPoke = -1;
 static phys_addr_t sPhysicalAddress;
 static int sFailures;
+
+/* set while the area with the scattered pages is tested */
+static int sMultiRange = -1;
+static device_area_test_map sMultiRangeMap;
 
 
 static void
@@ -187,10 +203,67 @@ check_pages(const char* who, const char* what, volatile uint32* memory,
 		if (value == pattern(seed, page))
 			continue;
 
-		if (wrong++ == 0) {
+		if (wrong++ != 0)
+			continue;
+
+		if (sMultiRange >= 0 && value >= DEVICE_AREA_TEST_TAG_BASE
+			&& value < DEVICE_AREA_TEST_TAG(DEVICE_AREA_TEST_RUN_PAGES)) {
+			fail("%s: %s: page %d has %#" B_PRIx32 ", expected %#" B_PRIx32
+				": it maps page %d of the driver's memory, the area has "
+				"page %d there", who, what, page, value, pattern(seed, page),
+				(int)(value - DEVICE_AREA_TEST_TAG_BASE),
+				(int)sMultiRangeMap.run_page[page]);
+		} else {
 			fail("%s: %s: page %d has %#" B_PRIx32 ", expected %#" B_PRIx32,
 				who, what, page, value, pattern(seed, page));
 		}
+	}
+
+	return wrong;
+}
+
+
+/*!	Checks through the driver what the pages of the area with the scattered
+	pages have, and that the driver's other pages were not written to.
+*/
+static int
+check_multi_range(const char* who, const char* what, uint32 seed)
+{
+	device_area_test_check check;
+	int wrong = 0;
+	int page;
+	int i;
+
+	if (ioctl(sMultiRange, DEVICE_AREA_TEST_CHECK, &check, sizeof(check))
+			< 0) {
+		fail("%s: %s: asking the driver failed: %s", who, what,
+			strerror(errno));
+		return 1;
+	}
+
+	for (i = 0; i < TEST_PAGES; i++) {
+		uint32 value = check.value[sMultiRangeMap.run_page[i]];
+		if (value == pattern(seed, i))
+			continue;
+
+		if (wrong++ == 0) {
+			fail("%s: %s: page %d has %#" B_PRIx32 ", expected %#" B_PRIx32,
+				who, what, i, value, pattern(seed, i));
+		}
+	}
+
+	for (page = 0; page < DEVICE_AREA_TEST_RUN_PAGES; page++) {
+		for (i = 0; i < TEST_PAGES; i++) {
+			if (sMultiRangeMap.run_page[i] == (uint32)page)
+				break;
+		}
+		if (i < TEST_PAGES || check.value[page] == DEVICE_AREA_TEST_TAG(page))
+			continue;
+
+		wrong++;
+		fail("%s: %s: page %d of the driver's memory, which is not part of "
+			"the area, was written to: it has %#" B_PRIx32, who, what, page,
+			check.value[page]);
 	}
 
 	return wrong;
@@ -202,9 +275,13 @@ static int
 check_device(const char* who, const char* what, uint32 seed)
 {
 	volatile uint32* witness;
-	area_id area = map_device("fork_device witness", &witness);
+	area_id area;
 	int wrong;
 
+	if (sMultiRange >= 0)
+		return check_multi_range(who, what, seed);
+
+	area = map_device("fork_device witness", &witness);
 	if (area < 0) {
 		fail("%s: %s: mapping the device again failed: %s", who, what,
 			strerror(area));
@@ -318,6 +395,84 @@ test_area(const char* who, volatile uint32* memory, int rounds)
 }
 
 
+/*!	The area whose physical memory is not contiguous, and a clone of it.
+	Returns 2 if the test could not be run.
+*/
+static int
+test_multi_range(int rounds)
+{
+	const char* path = "/dev/" DEVICE_AREA_TEST_DEVICE;
+	volatile uint32* mapped;
+	volatile uint32* clone;
+	area_id cloneArea;
+	int page;
+
+	sMultiRange = open(path, O_RDWR);
+	if (sMultiRange < 0) {
+		printf("multi-range area: SKIPPED, cannot open %s: %s\n", path,
+			strerror(errno));
+		return 2;
+	}
+
+	if (ioctl(sMultiRange, DEVICE_AREA_TEST_MAP, &sMultiRangeMap,
+			sizeof(sMultiRangeMap)) < 0) {
+		printf("multi-range area: SKIPPED, mapping it failed: %s\n",
+			strerror(errno));
+		close(sMultiRange);
+		sMultiRange = -1;
+		return 2;
+	}
+
+	mapped = (volatile uint32*)sMultiRangeMap.address;
+
+	/* the area must be what the driver says it is */
+	for (page = 0; page < TEST_PAGES; page++) {
+		uint32 value = mapped[page * (B_PAGE_SIZE / sizeof(uint32))];
+		if (value != DEVICE_AREA_TEST_TAG(sMultiRangeMap.run_page[page])) {
+			printf("multi-range area: page %d has %#" B_PRIx32 ", not page "
+				"%d of the driver's memory\n", page, value,
+				(int)sMultiRangeMap.run_page[page]);
+			close(sMultiRange);
+			sMultiRange = -1;
+			return 2;
+		}
+	}
+
+	/* the area as the driver mapped it into the team */
+	test_area("multi-range area", mapped, rounds);
+
+	/* a clone of it, which makes both shared areas */
+	cloneArea = clone_area("fork_device multi-range clone", (void**)&clone,
+		B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA, sMultiRangeMap.area);
+	if (cloneArea < 0) {
+		fail("multi-range area: clone_area() failed: %s",
+			strerror(cloneArea));
+	} else {
+		int failuresBefore = sFailures;
+
+		write_pages(mapped, 0xc10e0000);
+		check_pages("multi-range clone", "read of what was written to the "
+			"area", clone, 0xc10e0000);
+		write_pages(clone, 0xc10e0001);
+		check_pages("multi-range clone", "read through the area of what was "
+			"written to the clone", mapped, 0xc10e0001);
+		check_device("multi-range clone", "device after a write to the clone",
+			0xc10e0001);
+		printf("multi-range clone: %s in the team itself\n",
+			sFailures == failuresBefore ? "passed" : "FAILED");
+
+		test_area("multi-range clone", clone, rounds);
+		test_area("multi-range area, now shared", mapped, rounds);
+		delete_area(cloneArea);
+	}
+
+	/* closing the device deletes the area */
+	close(sMultiRange);
+	sMultiRange = -1;
+	return 0;
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -334,6 +489,15 @@ main(int argc, char** argv)
 		rounds = atoi(argv[2]);
 	if (argc > 3)
 		areas = argv[3];
+
+	if (strcmp(areas, "multi") == 0) {
+		if (test_multi_range(rounds) != 0)
+			return 2;
+
+		printf("fork_device_area_test: %s\n",
+			sFailures == 0 ? "PASSED" : "FAILED");
+		return sFailures == 0 ? 0 : 1;
+	}
 
 	sPoke = open(POKE_DEVICE_FULLNAME, O_RDWR);
 	if (sPoke < 0) {
@@ -383,6 +547,9 @@ main(int argc, char** argv)
 	}
 
 	unmap_device(mappedArea);
+
+	if (strcmp(areas, "all") == 0)
+		test_multi_range(rounds);
 
 	printf("fork_device_area_test: %s\n", sFailures == 0 ? "PASSED" : "FAILED");
 	return sFailures == 0 ? 0 : 1;

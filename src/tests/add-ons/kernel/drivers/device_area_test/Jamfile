@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons kernel drivers device_area_test ;
+
+UsePrivateKernelHeaders ;
+
+KernelAddon device_area_test :
+	device_area_test.cpp
+;

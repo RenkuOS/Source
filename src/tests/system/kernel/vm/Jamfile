@@ -22,6 +22,7 @@ SimpleTest resize_area_tests : resize_area_tests.cpp ;
 
 SimpleTest transfer_area_test : transfer_area_test.cpp ;
 SimpleTest fork-mprotect-cow : fork-mprotect-cow.c hugetlbfs-testutils.c ;
+SubDirHdrs $(HAIKU_TOP) src tests add-ons kernel drivers device_area_test ;
 SimpleTest fork_device_area_test : fork_device_area_test.c ;
 
 SimpleTest set_area_protection_test1 : set_area_protection_test1.cpp ;
