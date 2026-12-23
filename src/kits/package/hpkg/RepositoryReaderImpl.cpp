@@ -19,6 +19,7 @@
 #include <Message.h>
 
 #include <FdIO.h>
+#include <MessageAdapter.h>
 
 #include <package/hpkg/HPKGDefsPrivate.h>
 #include <package/hpkg/RepositoryContentHandler.h>
@@ -248,9 +249,14 @@ RepositoryReaderImpl::Init(BPositionIO* file, bool keepFile)
 	if (error != B_OK)
 		return error;
 
-	// unarchive repository info
+	// unarchive repository info; the writer always flattens it in the native
+	// format, and BMessage would also take the other formats (KMessage, R5,
+	// Dano), which are not meant for untrusted data
 	BMessage repositoryInfoArchive;
-	error = repositoryInfoSection.uncompressedLength < sizeof(uint32)
+	uint32 format = 0;
+	if (repositoryInfoSection.uncompressedLength >= sizeof(uint32))
+		memcpy(&format, repositoryInfoSection.data, sizeof(uint32));
+	error = format != MESSAGE_FORMAT_HAIKU
 		? B_BAD_DATA
 		: repositoryInfoArchive.Unflatten(repositoryInfoSection.data,
 			repositoryInfoSection.uncompressedLength);
