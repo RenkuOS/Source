@@ -904,6 +904,95 @@ rtwx_pci_poll_rx_ring(struct rtwx_softc* sc, int ring, uint32_t budget)
 }
 
 
+/* the error report of a halted firmware (mac.h:755-906) */
+#define RTWX_ERR_SCENARIO(err)			((err) >> 28)
+#define RTW89_RXI300_ERROR				1
+#define RTW89_WCPU_CPU_EXCEPTION		2
+#define RTW89_WCPU_ASSERTION			3
+#define MAC_AX_ERR_L0_PROMOTE_TO_L1		0x0010
+#define MAC_AX_ERR_L1_PREERR_DMAC		0x0999
+#define MAC_AX_ERR_L1_ERR_DMAC			0x1000
+#define MAC_AX_ERR_L1_PROMOTE_TO_L2		0x1010
+#define MAC_AX_ERR_L2_ERR_AH_DMA		0x2000
+#define MAC_AX_ERR_CPU_EXCEPTION		0x3000
+#define MAC_AX_ERR_ASSERTION			0x4000
+#define MAC_AX_ERR_RXI300				0x5000
+#define MAC_AX_GET_ERR_MAX				0x5001
+#define RTWX_HALT_C2H_POLL_MS			100
+
+
+/*!	Halt C2H: rtw89_mac_get_err_status() (mac.c:814-855) waits up to 100 ms
+	for the firmware to post its report in HALT_C2H_CTRL, reads the code
+	from HALT_C2H, clears HALT_C2H_CTRL (the 8852B firmware has no
+	SER_POST_RECOVER_DMAC, fw.c:966-980) and maps CPU exceptions,
+	assertions and RXI300 errors to their codes; rtw89_ser_notify()
+	(ser.c) then recovers from the L1 and L2 codes and ignores the others,
+	a poll timeout included ("SER cannot recognize error"). rtw89 recovers
+	L1 in place; here those codes restart the chip as a down and up would.
+	The L0 codes and the replies of an L1 handshake the driver did not start
+	are logged only.
+*/
+static void
+rtwx_pci_halt_c2h(struct rtwx_softc* sc)
+{
+	sc->sc_stats.halt_c2h++;
+
+	uint32_t ctrl = 0;
+	for (int i = 0; i <= RTWX_HALT_C2H_POLL_MS; i++) {
+		ctrl = rtwx_read32_data(sc, R_AX_HALT_C2H_CTRL);
+		if (ctrl != 0 || sc->sc_gone)
+			break;
+		snooze(1000);
+	}
+	if (ctrl == 0) {
+		RTWX_NOTE("interrupt: halt C2H without an error report (HALT_C2H_CTRL "
+			"0 for %d ms); ignored, as rtw89 does", RTWX_HALT_C2H_POLL_MS);
+		return;
+	}
+
+	uint32_t err = rtwx_read32_data(sc, R_AX_HALT_C2H);
+	rtwx_write32(sc, R_AX_HALT_C2H_CTRL, 0);
+	switch (RTWX_ERR_SCENARIO(err)) {
+		case RTW89_WCPU_CPU_EXCEPTION:
+			err = MAC_AX_ERR_CPU_EXCEPTION;
+			break;
+		case RTW89_WCPU_ASSERTION:
+			err = MAC_AX_ERR_ASSERTION;
+			break;
+		case RTW89_RXI300_ERROR:
+			err = MAC_AX_ERR_RXI300;
+			break;
+	}
+
+	bool recover = err == MAC_AX_ERR_L1_PREERR_DMAC
+		|| err == MAC_AX_ERR_L1_ERR_DMAC || err == MAC_AX_ERR_L0_PROMOTE_TO_L1
+		|| err == MAC_AX_ERR_L1_PROMOTE_TO_L2
+		|| (err >= MAC_AX_ERR_L2_ERR_AH_DMA && err <= MAC_AX_GET_ERR_MAX);
+	RTWX_NOTE("interrupt: halt C2H, firmware error 0x%04" B_PRIx32 "%s", err,
+		recover ? "" : "; not one rtw89 recovers from, ignored");
+	if (recover)
+		rtwx_restart_request(sc, "firmware error");
+}
+
+
+/*!	Clears the status of the interrupts the driver enables, before they are
+	unmasked: a status left from the firmware download or an earlier start
+	(HISR0's halt C2H bit, seen with HALT_C2H_CTRL 0) would otherwise be
+	taken for a new event. rtw89 does not clear them; its halt handling
+	tolerates the stale bit (rtwx_pci_halt_c2h()).
+*/
+void
+rtwx_pci_clear_intr(struct rtwx_softc* sc)
+{
+	rtwx_write32(sc, R_AX_HISR0,
+		rtwx_read32_data(sc, R_AX_HISR0) & sc->sc_intrs[0]);
+	rtwx_write32(sc, R_AX_PCIE_HISR00,
+		rtwx_read32_data(sc, R_AX_PCIE_HISR00) & sc->sc_intrs[1]);
+	rtwx_write32(sc, R_AX_PCIE_HISR10,
+		rtwx_read32_data(sc, R_AX_PCIE_HISR10) & sc->sc_intrs[2]);
+}
+
+
 /*!	rtw89_pci_interrupt_threadfn() (pci.c:951-998) and rtw89_pci_napi_poll()
 	(pci.c:4517-4543), run by the interrupt thread with the interrupts
 	masked by rtwx_pci_disable_intr(): recognizes and clears the sources,
@@ -911,8 +1000,8 @@ rtwx_pci_poll_rx_ring(struct rtwx_softc* sc, int ring, uint32_t budget)
 	NAPI polls 64 buffers and reschedules itself while there are more; this
 	polls up to RTWX_RX_POLL_ROUNDS times 64 buffers, so that one interrupt
 	does bounded work, then unmasks: buffers still filled raise the
-	interrupt again. Halt C2H means the firmware stopped; rtw89 starts its
-	error recovery (SER), which is not ported, so it is only logged.
+	interrupt again. Halt C2H means the firmware reports an error
+	(rtwx_pci_halt_c2h()).
 */
 #define RTWX_RX_POLL_BUDGET			64		// NAPI_POLL_WEIGHT
 #define RTWX_RX_POLL_ROUNDS			8
@@ -928,15 +1017,8 @@ rtwx_pci_interrupt(struct rtwx_softc* sc)
 		sc->sc_stats.rdu++;
 		rtwx_pci_isr_rxd_unavail(sc);
 	}
-	if ((isrs[0] & B_AX_HALT_C2H_INT_EN) != 0) {
-		sc->sc_stats.halt_c2h++;
-		uint32_t code = rtwx_read32_data(sc, R_AX_HALT_C2H);
-		RTWX_NOTE("interrupt: halt C2H, HALT_C2H 0x%08x: the firmware "
-			"reports an error", code);
-		// rtw89_ser_notify() runs its L1/L2 recovery; here the chip is
-		// restarted as a whole, as a down and up would
-		rtwx_restart_request(sc, "firmware halted");
-	}
+	if ((isrs[0] & B_AX_HALT_C2H_INT_EN) != 0)
+		rtwx_pci_halt_c2h(sc);
 
 	rtwx_write32(sc, R_AX_PCIE_HISR00, B_AX_RPQDMA_INT | B_AX_RPQBD_FULL_INT);
 	if (rtwx_pci_poll_rx_ring(sc, RTWX_RXCH_RPQ, RTWX_RXBD_NUM) != 0)

@@ -498,6 +498,7 @@ void		rtwx_pci_tx_submit(struct rtwx_softc* sc, int ring, uint32_t index,
 				uint32_t wdAddress, uint32_t wdLength, uint32_t wp);
 void		rtwx_pci_config_intr_mask(struct rtwx_softc* sc);
 void		rtwx_pci_enable_intr(struct rtwx_softc* sc);
+void		rtwx_pci_clear_intr(struct rtwx_softc* sc);
 void		rtwx_pci_disable_intr(struct rtwx_softc* sc);
 void		rtwx_pci_interrupt(struct rtwx_softc* sc);
 

@@ -896,6 +896,7 @@ rtwx_init_hw(struct rtwx_softc* sc)
 	sc->sc_tx_supp_index = RTWX_TX_RATE_NONE;
 	sc->sc_ra_stbc = sc->sc_ra_ldpc = false;
 	sc->sc_running = true;
+	rtwx_pci_clear_intr(sc);
 	rtwx_pci_enable_intr(sc);
 	RTWX_NOTE("up: interrupts on");
 	// Not in rtw89: the RX rings filled while the interrupts were masked
