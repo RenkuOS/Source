@@ -79,6 +79,9 @@
 #define TEGRA_CAR_RST_DEV_SET(bank)	(0x300 + (bank) * 8)
 #define TEGRA_CAR_RST_DEV_CLR(bank)	(0x304 + (bank) * 8)
 #define TEGRA_CAR_CLK_ENB_SET(bank)	(0x320 + (bank) * 8)
+// the states of the resets and the clocks, to read
+#define TEGRA_CAR_RST_DEVICES(bank)	(0x04 + (bank) * 4)
+#define TEGRA_CAR_CLK_OUT_ENB(bank)	(0x10 + (bank) * 4)
 #define TEGRA_CAR_CLK_SOURCE_I2C3	0x1b8
 #define TEGRA20_CLK_I2C3			67
 #define TEGRA20_PLLP_KHZ			216000
