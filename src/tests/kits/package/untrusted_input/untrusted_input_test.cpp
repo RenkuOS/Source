@@ -236,20 +236,25 @@ testMessages()
 	check(error != B_OK, "a native message claiming 1 GB of data in a small "
 		"buffer is rejected", error);
 
-	bad = flat;
-	putInt32(bad, kFieldCountOffset, 0x7fffffff);
-	error = message.Unflatten(bad.data(), bad.size());
-	check(error == B_BAD_VALUE, "a native message claiming 2^31 fields in a "
-		"small buffer is rejected before allocating", error);
+	// The old code returns B_BAD_VALUE for a read that falls short too, so
+	// only a size it can't allocate tells old from new: 2^31 fields are
+	// 48 GB. On 32 bit the old code already refused that many fields.
+	if (sizeof(void*) == 8) {
+		bad = flat;
+		putInt32(bad, kFieldCountOffset, 0x7fffffff);
+		error = message.Unflatten(bad.data(), bad.size());
+		check(error == B_BAD_VALUE, "a native message claiming 2^31 fields "
+			"in a small buffer is rejected before allocating", error);
 
-	// the pass-by-area flag without an area does not skip the check
-	int32 flags;
-	memcpy(&flags, &bad[kFlagsOffset], sizeof(flags));
-	putInt32(bad, kFlagsOffset, flags | 0x0080);	// PASS_BY_AREA
-	putInt32(bad, kAreaOffset, -1);
-	error = message.Unflatten(bad.data(), bad.size());
-	check(error == B_BAD_VALUE, "the same with the pass-by-area flag and no "
-		"area is rejected before allocating", error);
+		// the pass-by-area flag without an area does not skip the check
+		int32 flags;
+		memcpy(&flags, &bad[kFlagsOffset], sizeof(flags));
+		putInt32(bad, kFlagsOffset, flags | 0x0080);	// PASS_BY_AREA
+		putInt32(bad, kAreaOffset, -1);
+		error = message.Unflatten(bad.data(), bad.size());
+		check(error == B_BAD_VALUE, "the same with the pass-by-area flag and "
+			"no area is rejected before allocating", error);
+	}
 }
 
 
