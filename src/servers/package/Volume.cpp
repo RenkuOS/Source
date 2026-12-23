@@ -343,6 +343,12 @@ Volume::InitPackages(Listener* listener)
 	if (error != B_OK)
 		RETURN_ERROR(error);
 
+	// Run the post-install scripts queued by commits that could only take
+	// effect after a reboot -- unless an old state was booted, which doesn't
+	// have their packages.
+	if (fLatestState == fActiveState)
+		_RunQueuedScripts();
+
 	// First boot processing requested by a magic file left by the OS installer?
 	BEntry flagFileEntry(&adminDirectory, kFirstBootProcessingNeededFileName);
 	if (createdAdminDirectory || flagFileEntry.Exists()) {
@@ -1268,7 +1274,8 @@ Volume::_RunQueuedScripts()
 		int result = system(scriptPath.Path());
 		if (result != 0) {
 			INFORM("running post-installation script \"%s\" "
-				"failed: %d (errno: %s)\n", scriptPath.Leaf(), errno, strerror(errno));
+				"failed: %d (errno: %s)\n", scriptPath.Leaf(), result,
+				strerror(errno));
 		}
 
 		// remove the symlink, now that we've run the post-installation script

@@ -1618,10 +1618,14 @@ CommitTransactionHandler::_QueuePostInstallScripts()
 				continue;
 			}
 
-			// symlink to the script
+			// symlink to the script, named after the package as well, since
+			// scripts of different packages may have the same name
+			BString linkName;
+			linkName.SetToFormat("%s-%s",
+				package->RevisionedNameThrows().String(), scriptPath.Leaf());
 			BSymLink scriptLink;
-			scriptsDirectory.CreateSymLink(scriptPath.Leaf(),
-				scriptPath.Path(), &scriptLink);
+			scriptsDirectory.CreateSymLink(linkName, scriptPath.Path(),
+				&scriptLink);
 			if (scriptLink.InitCheck() != B_OK) {
 				ERROR("Creating symlink failed: %s\n", strerror(scriptLink.InitCheck()));
 				continue;
