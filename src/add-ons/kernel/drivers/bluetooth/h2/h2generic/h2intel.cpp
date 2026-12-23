@@ -569,9 +569,8 @@ firmware_boot_params(const uint8* data, size_t size, sfi_boot_params* params)
 }
 
 
-// Checks that the commands fill the file exactly, in groups of a multiple of
-// 4 bytes, as download_firmware() sends them. A truncated file is found here,
-// before the controller got any of it.
+// Checks that the commands fill the file exactly. A truncated file is found
+// here, before the controller got any of it.
 static bool
 firmware_file_complete(const uint8* data, size_t size)
 {
@@ -582,7 +581,7 @@ firmware_file_complete(const uint8* data, size_t size)
 	while (offset + 3 <= size)
 		offset += 3 + data[offset + 2];
 
-	return offset == size && (size - SFI_HEADER_LENGTH) % 4 == 0;
+	return offset == size;
 }
 
 
