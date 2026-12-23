@@ -1427,12 +1427,96 @@ signal_interrupt_thread(Thread* thread, bool kill)
 }
 
 
+/*!	Returns whether the action of \a team for the signal is to ignore it:
+	SIG_IGN, or SIG_DFL for a signal that handle_signals() discards by default
+	(SIGCHLD, SIGWINCH, SIGURG, SIGCONT and the realtime signals).
+
+	The caller must hold \c team->signal_lock.
+*/
+static bool
+signal_is_ignored(Team* team, uint32 number)
+{
+	if (number < 1 || number > MAX_SIGNAL_NUMBER) {
+		// kernel-internal signals
+		return false;
+	}
+
+	const struct sigaction& action = team->SignalActionFor(number);
+	if (action.sa_handler == SIG_IGN)
+		return true;
+
+	return action.sa_handler == SIG_DFL
+		&& (SIGNAL_TO_MASK(number)
+			& (DEFAULT_IGNORE_SIGNALS | SIGNAL_TO_MASK(SIGURG))) != 0;
+}
+
+
+/*!	Returns whether \a thread may still consume the signal, although the
+	team's action is to ignore it: it blocks the signal (the action can change
+	before the signal is unblocked, and sigwait() takes blocked signals), or
+	it is waiting in sigwait() or sigsuspend().
+
+	The caller must hold \c team->signal_lock.
+*/
+static bool
+thread_holds_ignored_signal(Thread* thread, uint32 number)
+{
+	return (thread->sig_block_mask & SIGNAL_TO_MASK(number)) != 0
+		|| thread->wait.type == THREAD_BLOCK_TYPE_SIGNAL;
+}
+
+
+/*!	Returns whether a signal that is about to be sent can be discarded right
+	away instead of being made pending. That is the case when the team's
+	action is to ignore it and nobody can consume it: no debugger is
+	installed (it is told about ignored signals, too), and the target thread --
+	respectively, for a signal sent to the team, every thread of the team --
+	neither blocks the signal nor waits in sigwait() or sigsuspend().
+
+	A signal discarded here never becomes pending, so it cannot make a later
+	interruptible wait of the thread fail with B_INTERRUPTED, which a pending
+	ignored signal does until the thread returns to userland and
+	handle_signals() discards it.
+
+	SIGCONT is never discarded: handle_signals() relies on it being pending
+	when a thread that is about to stop is continued, and its default action
+	updates the job control state.
+
+	The caller must hold \c team->signal_lock.
+	\param team The target team.
+	\param thread The target thread, \c NULL if the signal is sent to the team.
+	\param number The signal number.
+*/
+static bool
+signal_can_be_discarded(Team* team, Thread* thread, uint32 number)
+{
+	if (number == SIGCONT || !signal_is_ignored(team, number))
+		return false;
+
+	if ((atomic_get(&team->debug_info.flags)
+			& B_TEAM_DEBUG_DEBUGGER_INSTALLED) != 0) {
+		return false;
+	}
+
+	if (thread != NULL)
+		return !thread_holds_ignored_signal(thread, number);
+
+	for (thread = team->thread_list.First(); thread != NULL;
+			thread = team->thread_list.GetNext(thread)) {
+		if (thread_holds_ignored_signal(thread, number))
+			return false;
+	}
+
+	return true;
+}
+
+
 /*!	Returns whether the given pending signals of \a thread should interrupt it.
-	A signal whose action is to ignore it (SIG_IGN, or SIG_DFL for SIGCHLD,
-	SIGWINCH, SIGCONT and the realtime signals) is discarded on delivery, so it
-	must not make a blocking syscall fail with EINTR. Exceptions: a thread
-	waiting in sigwait() or sigsuspend() wakes up for any signal it does not
-	block, and with a debugger installed every signal is still reported.
+	A signal whose action is to ignore it is discarded on delivery, so it must
+	not make a blocking syscall fail with EINTR. Such a signal is pending only
+	if signal_can_be_discarded() had to keep it. Exceptions: a thread waiting
+	in sigwait() or sigsuspend() wakes up for any signal it does not block,
+	and with a debugger installed every signal is still reported.
 
 	The caller must hold \c team->signal_lock.
 */
@@ -1450,16 +1534,10 @@ signals_interrupt_thread(Thread* thread, sigset_t signals)
 	}
 
 	for (int32 number = 1; number <= MAX_SIGNAL_NUMBER; number++) {
-		sigset_t mask = SIGNAL_TO_MASK(number);
-		if ((signals & mask) == 0)
-			continue;
-
-		const struct sigaction& action = team->SignalActionFor(number);
-		bool ignored = action.sa_handler == SIG_IGN
-			|| (action.sa_handler == SIG_DFL
-				&& (mask & DEFAULT_IGNORE_SIGNALS) != 0);
-		if (!ignored)
+		if ((signals & SIGNAL_TO_MASK(number)) != 0
+			&& !signal_is_ignored(team, number)) {
 			return true;
+		}
 	}
 
 	// Signals beyond MAX_SIGNAL_NUMBER are kernel-internal ones.
@@ -1509,6 +1587,10 @@ send_signal_to_thread_locked(Thread* thread, uint32 signalNumber,
 		thread_continue(thread);
 		return B_OK;
 	}
+
+	// An ignored signal nobody can consume is not made pending.
+	if (signal_can_be_discarded(thread->team, thread, signalNumber))
+		return B_OK;
 
 	if (signal != NULL)
 		thread->AddPendingSignal(signal);
@@ -1760,6 +1842,10 @@ send_signal_to_team_locked(Team* team, uint32 signalNumber, Signal* signal,
 		// signals to the kernel team are not allowed
 		return EPERM;
 	}
+
+	// An ignored signal nobody can consume is not made pending.
+	if (signal_can_be_discarded(team, NULL, signalNumber))
+		return B_OK;
 
 	if (signal != NULL)
 		team->AddPendingSignal(signal);
@@ -2276,6 +2362,11 @@ sigwait_internal(const sigset_t* set, siginfo_t* info, uint32 flags,
 		// restore the original block mask
 		thread->sig_block_mask = blockedSignals;
 
+		// The wait is over. The block type would otherwise stay until the
+		// thread blocks next, and senders take it to mean that the thread
+		// consumes ignored signals.
+		thread->wait.type = THREAD_BLOCK_TYPE_OTHER;
+
 		update_current_thread_signals_flag();
 	}
 
@@ -2315,6 +2406,9 @@ sigsuspend_internal(const sigset_t* _mask)
 		thread_block();
 		locker.Lock();
 	}
+
+	// The wait is over (cf. sigwait_internal()).
+	thread->wait.type = THREAD_BLOCK_TYPE_OTHER;
 
 	// Set sigsuspend_original_unblocked_mask (guaranteed to be non-0 due to
 	// BLOCKABLE_SIGNALS). This will indicate to handle_signals() that it is
