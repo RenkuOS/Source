@@ -130,6 +130,9 @@ public:
 	virtual sem_id				RetraceSemaphore() = 0;
 	virtual status_t			WaitForRetrace(
 									bigtime_t timeout = B_INFINITE_TIMEOUT) = 0;
+	virtual status_t			GetPresentFeedback(
+									accelerant_present_feedback* feedback)
+									{ return B_NOT_SUPPORTED; }
 
 	virtual status_t			SetDPMSMode(uint32 state) = 0;
 	virtual uint32				DPMSMode() = 0;
@@ -205,6 +208,9 @@ public:
 	// The frame isn't presented after all.
 			void				CancelPendingFrame();
 	virtual	void				SetPageFlipping(bool enable) {}
+	// Whether every change to the front buffer is reported through
+	// _FrontBufferChanged() and nothing else writes it. Thread safe.
+	virtual	void				SetDamageReporting(bool complete) {}
 
 protected:
 	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);
@@ -266,6 +272,9 @@ protected:
 	// does the actual transfer and handles color space conversion
 			void				_CopyToFront(uint8* src, uint32 srcBPR, int32 x,
 									int32 y, int32 right, int32 bottom) const;
+	// the front buffer changed in the given rectangle (inclusive)
+	virtual	void				_FrontBufferChanged(int32 left, int32 top,
+									int32 right, int32 bottom) const {}
 			void				_CopyToFrontRotated(const uint8* src,
 									uint32 srcBPR, int32 x, int32 y,
 									int32 right, int32 bottom) const;

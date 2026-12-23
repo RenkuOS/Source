@@ -15,6 +15,7 @@
 
 #include "Desktop.h"
 #include "HWInterface.h"
+#include "PresentPacing.h"
 #include "RenderingBuffer.h"
 #include "ServerWindow.h"
 #include "Window.h"
@@ -331,9 +332,23 @@ Compositor::_WaitForFrame()
 	}
 
 	if (!fUsesRetrace) {
-		if (system_time() < fNextFrame)
+		bigtime_t now = system_time();
+		if (now < fNextFrame) {
 			snooze_until(fNextFrame, B_SYSTEM_TIMEBASE);
-		fNextFrame = system_time() + kFrameInterval;
+			now = system_time();
+		}
+
+		accelerant_present_feedback feedback;
+		memset(&feedback, 0, sizeof(feedback));
+		feedback.size = sizeof(feedback);
+		if (fDesktop->HWInterface()->GetPresentFeedback(&feedback) == B_OK) {
+			bigtime_t interval = present_sanitize_interval(
+				feedback.refresh_interval, kFrameInterval);
+			fNextFrame = present_next_deadline(now, feedback.flip_time,
+				interval);
+		} else {
+			fNextFrame = now + kFrameInterval;
+		}
 	}
 }
 

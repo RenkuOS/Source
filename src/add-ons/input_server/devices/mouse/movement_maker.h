@@ -52,6 +52,8 @@ protected:
 private:
 			float				fDeltaSumX;
 			float				fDeltaSumY;
+			uint8				fIdlePacketsX;
+			uint8				fIdlePacketsY;
 
 			// Synaptics units per unit of the pad, 0 if its size is unknown
 			float				fUnitScale;

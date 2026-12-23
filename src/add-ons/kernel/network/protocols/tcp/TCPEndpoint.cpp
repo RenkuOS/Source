@@ -439,6 +439,8 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fSendMax(0),
 	fSendUrgentOffset(0),
 	fSendWindow(0),
+	fSendWl1(0),
+	fSendWl2(0),
 	fSendMaxWindow(0),
 	fSendMaxSegmentSize(TCP_DEFAULT_MAX_SEGMENT_SIZE),
 	fSendMaxSegments(0),
@@ -1675,6 +1677,8 @@ void
 TCPEndpoint::_PrepareReceivePath(tcp_segment_header& segment)
 {
 	fInitialReceiveSequence = segment.sequence;
+	fSendWl1 = segment.sequence;
+	fSendWl2 = segment.acknowledge;
 	fFinishReceived = false;
 	fReceiveSizingTimestamp = 0;
 
@@ -1722,6 +1726,12 @@ TCPEndpoint::_PrepareReceivePath(tcp_segment_header& segment)
 
 	fSendMaxSegments = fCongestionWindow / fSendMaxSegmentSize;
 	fSlowStartThreshold = (uint32)segment.advertised_window << fSendWindowShift;
+
+	// The initial send window is taken from the opening segment directly
+	// (RFC 9293, 3.10.7.2/3.10.7.3): the segment may not carry an
+	// acceptable acknowledgement, so it would not pass the update check
+	// in _Receive().
+	fSendWindow = segment.AdvertisedWindow(fSendWindowShift);
 }
 
 
@@ -1919,6 +1929,9 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 
 	uint32 advertisedWindow = segment.AdvertisedWindow(fSendWindowShift);
 	size_t segmentLength = buffer->size;
+	tcp_sequence segmentSequence = segment.sequence;
+		// as received, before any trimming below - the sequence number the
+		// send window update check of RFC 9293 section 3.10.7.4 refers to
 
 	// First, handle the most common case for uni-directional data transfer
 	// (known as header prediction - the segment must not change the window,
@@ -1942,6 +1955,8 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 			&& fReceiveQueue.IsContiguous()
 			&& fReceiveQueue.Free() >= segmentLength
 			&& (fFlags & FLAG_NO_RECEIVE) == 0) {
+			fSendWl1 = segment.sequence;
+			fSendWl2 = segment.acknowledge;
 			if (_AddData(segment, buffer))
 				_NotifyReader();
 
@@ -2107,9 +2122,20 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 	// a duplicate acknowledgement must not change the window (RFC 5681)
 	const bool windowChanged = advertisedWindow != fSendWindow;
 
-	fSendWindow = advertisedWindow;
-	if (advertisedWindow > fSendMaxWindow)
-		fSendMaxWindow = advertisedWindow;
+	// Only accept the window update from a segment that is at least as new
+	// as the one that last updated the window, and whose acknowledgement
+	// is acceptable - reordered or retransmitted segments must not shrink
+	// or reopen the window with stale information (RFC 9293, 3.10.7.4).
+	if ((fSendWl1 < segmentSequence
+			|| (fSendWl1 == segmentSequence && fSendWl2 <= segment.acknowledge))
+		&& fSendUnacknowledged <= segment.acknowledge
+		&& segment.acknowledge <= fSendMax) {
+		fSendWindow = advertisedWindow;
+		fSendWl1 = segmentSequence;
+		fSendWl2 = segment.acknowledge;
+		if (advertisedWindow > fSendMaxWindow)
+			fSendMaxWindow = advertisedWindow;
+	}
 
 	// Then look at the acknowledgement for any updates
 
@@ -2369,9 +2395,49 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 }
 
 
+/*!	Maps an ICMP or ICMPv6 destination unreachable error to the error a
+	connection attempt that it ends reports, or returns B_OK for any other
+	error. The mapping follows the one UDP uses.
+*/
+static status_t
+unreachable_error_to_errno(net_error error)
+{
+	switch (error) {
+		case B_NET_ERROR_UNREACH_NET:
+		case B_NET_ERROR_UNREACH_NET_UNKNOWN:
+		case B_NET_ERROR_UNREACH_NET_TOS:
+			return ENETUNREACH;
+
+		case B_NET_ERROR_UNREACH_HOST:
+		case B_NET_ERROR_UNREACH_SOURCE_FAIL:
+		case B_NET_ERROR_UNREACH_HOST_UNKNOWN:
+		case B_NET_ERROR_UNREACH_ISOLATED:
+		case B_NET_ERROR_UNREACH_HOST_TOS:
+		case B_NET_ERROR_UNREACH_HOST_PRECEDENCE:
+		case B_NET_ERROR_UNREACH_PRECEDENCE_CUTOFF:
+		case B_NET_ERROR_UNREACH_BEYONDSCOPE:
+			return EHOSTUNREACH;
+
+		case B_NET_ERROR_UNREACH_PROTOCOL:
+		case B_NET_ERROR_UNREACH_PORT:
+		case B_NET_ERROR_UNREACH_NET_PROHIBITED:
+		case B_NET_ERROR_UNREACH_HOST_PROHIBITED:
+		case B_NET_ERROR_UNREACH_FILTER_PROHIBITED:
+			return ECONNREFUSED;
+
+		default:
+			return B_OK;
+	}
+}
+
+
+/*!	Handles an ICMP or ICMPv6 error about one of our segments. \a sequence
+	is the sequence number of that segment, as quoted in the error message.
+	Returns B_OK if the error has been dealt with.
+*/
 status_t
 TCPEndpoint::ErrorReceived(net_error error, net_error_data* errorData,
-	net_buffer* data)
+	tcp_sequence sequence)
 {
 	MutexLocker locker(fLock);
 
@@ -2384,7 +2450,38 @@ TCPEndpoint::ErrorReceived(net_error error, net_error_data* errorData,
 		return B_OK;
 	}
 
-	return B_ERROR;
+	// A destination unreachable error ends a connection that is still being
+	// established, so that connect() fails at once instead of waiting for
+	// its timeout. This includes the soft errors (network or host
+	// unreachable) that RFC 1122 4.2.3.9 says not to abort on, as Linux and
+	// RFC 5461 4.1 do: for a connection attempt, they mean the peer cannot
+	// be reached that way. Synchronized connections are left alone: they
+	// do not give up on retransmissions, and RFC 5927 recommends against
+	// letting ICMP errors reset them.
+	status_t status = unreachable_error_to_errno(error);
+	if (status == B_OK
+		|| (fState != SYNCHRONIZE_SENT && fState != SYNCHRONIZE_RECEIVED))
+		return B_ERROR;
+
+	// RFC 5927 4.1: the error must be about a segment that is still
+	// unacknowledged, here our SYN or SYN-ACK, or it may be forged.
+	if (sequence < fSendUnacknowledged || sequence >= fSendMax)
+		return B_ERROR;
+
+	TRACE("ErrorReceived(): connection attempt failed: %s", strerror(status));
+	_HandleReset(status);
+
+	if ((fFlags & (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE))
+			== (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE)) {
+		// as in SegmentReceived(): release the reference Free() acquired,
+		// our caller still holds one
+		fFlags &= ~FLAG_CLOSED;
+
+		locker.Unlock();
+		gSocketModule->release_socket(socket);
+	}
+
+	return B_OK;
 }
 
 
@@ -2746,6 +2843,24 @@ TCPEndpoint::_RetransmitSynchronizeAcknowledge()
 
 
 /*!	Sends one or more TCP segments with the data waiting in the queue. */
+/*!	Arms the retransmit timer unless some timer is already running that
+	will eventually drive _SendQueued() again. Needed when a segment could not
+	be sent at all: the data is then not counted as sent, nothing is in flight
+	for it, and no retransmit timer may be running. Without a timer the send
+	would never be retried and the connection would stall for good, see
+	issue #1140.
+*/
+void
+TCPEndpoint::_EnsureSendIsRetried()
+{
+	if (!gStackModule->is_timer_active(&fRetransmitTimer)
+		&& !gStackModule->is_timer_active(&fPersistTimer)) {
+		gStackModule->set_timer(&fRetransmitTimer, fRetransmitTimeout);
+		T(TimerSet(this, "retransmit", fRetransmitTimeout));
+	}
+}
+
+
 status_t
 TCPEndpoint::_SendQueued(bool force)
 {
@@ -2821,22 +2936,27 @@ TCPEndpoint::_SendQueued(bool force)
 		}
 
 		net_buffer *buffer = gBufferModule->create(256);
-		if (buffer == NULL)
+		if (buffer == NULL) {
+			_EnsureSendIsRetried();
 			return B_NO_MEMORY;
+		}
 
 		status_t status = B_OK;
 		if (segmentLength > 0)
 			status = fSendQueue.Get(buffer, fSendNext, segmentLength);
 		if (status < B_OK) {
 			gBufferModule->free(buffer);
+			_EnsureSendIsRetried();
 			return status;
 		}
 
 		sendWindow -= buffer->size;
 
 		status = _PrepareAndSend(segment, buffer, retransmit);
-		if (status != B_OK)
+		if (status != B_OK) {
+			_EnsureSendIsRetried();
 			return status;
+		}
 
 		if (shouldStartRetransmitTimer) {
 			TRACE("starting initial retransmit timer of: %" B_PRIdBIGTIME,
@@ -2879,8 +2999,14 @@ TCPEndpoint::_PrepareSendPath(const sockaddr* peer)
 	}
 
 	// make sure connection does not already exist
+	net_interface_address* sourceAddress
+		= gDatalinkModule->select_source_address(fRoute, peer);
+	const sockaddr* source = sourceAddress != NULL
+		? sourceAddress->local : fRoute->interface_address->local;
 	status_t status = fManager->SetConnection(this, *LocalAddress(), peer,
-		fRoute->interface_address->local);
+		source);
+	if (sourceAddress != NULL)
+		gDatalinkModule->put_interface_address(sourceAddress);
 	if (status < B_OK)
 		return status;
 

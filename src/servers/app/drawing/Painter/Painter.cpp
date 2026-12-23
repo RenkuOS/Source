@@ -373,6 +373,17 @@ Painter::ConstrainClipping(const BRegion* region)
 }
 
 
+/*!	The region passed to ConstrainClipping() was changed in place: the
+	renderer keeps a copy of its rects, so make it copy them again. The
+	rasterizer clip box (the old frame) stays as it was.
+*/
+void
+Painter::ClippingRegionChanged()
+{
+	fBaseRenderer.set_clipping_region(const_cast<BRegion*>(fClippingRegion));
+}
+
+
 void
 Painter::SetTransform(BAffineTransform transform, int32 xOffset, int32 yOffset)
 {

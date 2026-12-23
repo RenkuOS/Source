@@ -163,6 +163,8 @@ MovementMaker::MovementMaker()
 	fPreviousY(0),
 	fDeltaSumX(0),
 	fDeltaSumY(0),
+	fIdlePacketsX(0),
+	fIdlePacketsY(0),
 	fUnitScale(0),
 	fPositionX(0),
 	fPositionY(0),
@@ -223,6 +225,10 @@ MovementMaker::StartNewMovment()
 		fSettings.scroll_ystepsize = 1;
 
 	fMovementMakerStarted = true;
+	fDeltaSumX = 0;
+	fDeltaSumY = 0;
+	fIdlePacketsX = 0;
+	fIdlePacketsY = 0;
 	scrolling_x = 0;
 	scrolling_y = 0;
 }
@@ -291,8 +297,6 @@ MovementMaker::_GetRawMovement(uint32 posX, uint32 posY)
 	const float acceleration = 0.8;
 	const float translation = 12.0;
 
-	int diff;
-
 	if (fMovementMakerStarted) {
 		fMovementMakerStarted = false;
 		// init delta tracking
@@ -301,28 +305,59 @@ MovementMaker::_GetRawMovement(uint32 posX, uint32 posY)
 		// deltas are automatically reset
 	}
 
-	// accumulate delta and store current pos, reset if pos did not change
-	diff = posX - fPreviousX;
-	// lessen the effect of small diffs
-	if ((diff > -fSmallMovement && diff < -1)
-		|| (diff > 1 && diff < fSmallMovement)) {
-		diff /= 2;
-	}
-	if (diff == 0)
-		fDeltaSumX = 0;
-	else
-		fDeltaSumX += diff;
+	// Reset an axis's accumulated sub-pixel remainder if it pauses for
+	// several consecutive packets (preventing off-axis drift during long
+	// single-axis drags/scrolls) or reverses direction, while keeping
+	// remainders across short pauses on shallow diagonal moves. Note that
+	// this threshold is packet-based rather than time-based, so very shallow
+	// diagonals whose slower axis steps less often than every 4 packets still
+	// reset on high-rate touchpads.
+	const uint8 kMaxIdlePacketsBeforeReset = 4;
 
-	diff = posY - fPreviousY;
-	// lessen the effect of small diffs
-	if ((diff > -fSmallMovement && diff < -1)
-		|| (diff > 1 && diff < fSmallMovement)) {
-		diff /= 2;
+	int diffX = posX - fPreviousX;
+	if ((diffX > -fSmallMovement && diffX < -1)
+		|| (diffX > 1 && diffX < fSmallMovement)) {
+		diffX /= 2;
 	}
-	if (diff == 0)
+
+	int diffY = posY - fPreviousY;
+	if ((diffY > -fSmallMovement && diffY < -1)
+		|| (diffY > 1 && diffY < fSmallMovement)) {
+		diffY /= 2;
+	}
+
+	if (diffX == 0 && diffY == 0) {
+		fDeltaSumX = 0;
 		fDeltaSumY = 0;
-	else
-		fDeltaSumY += diff;
+		fIdlePacketsX = 0;
+		fIdlePacketsY = 0;
+	} else {
+		if (diffX == 0) {
+			if (fIdlePacketsX < kMaxIdlePacketsBeforeReset)
+				fIdlePacketsX++;
+			if (fIdlePacketsX >= kMaxIdlePacketsBeforeReset)
+				fDeltaSumX = 0;
+		} else {
+			fIdlePacketsX = 0;
+			if ((fDeltaSumX > 0 && diffX < 0) || (fDeltaSumX < 0 && diffX > 0))
+				fDeltaSumX = diffX;
+			else
+				fDeltaSumX += diffX;
+		}
+
+		if (diffY == 0) {
+			if (fIdlePacketsY < kMaxIdlePacketsBeforeReset)
+				fIdlePacketsY++;
+			if (fIdlePacketsY >= kMaxIdlePacketsBeforeReset)
+				fDeltaSumY = 0;
+		} else {
+			fIdlePacketsY = 0;
+			if ((fDeltaSumY > 0 && diffY < 0) || (fDeltaSumY < 0 && diffY > 0))
+				fDeltaSumY = diffY;
+			else
+				fDeltaSumY += diffY;
+		}
+	}
 
 	fPreviousX = posX;
 	fPreviousY = posY;

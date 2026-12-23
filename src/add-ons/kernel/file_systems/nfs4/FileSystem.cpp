@@ -187,8 +187,17 @@ FileSystem::Mount(FileSystem** _fs, RPC::Server* serv, const char* serverName, c
 	AttrValue* values;
 	uint32 count;
 	result = reply.GetAttr(&values, &count);
-	if (result != B_OK || count < 2)
+	if (result != B_OK)
 		return result;
+
+	// The first three attributes are mandatory and indexed below.
+	if (count < 3 || values[0].fAttribute != FATTR4_SUPPORTED_ATTRS
+		|| values[1].fAttribute != FATTR4_FH_EXPIRE_TYPE
+		|| values[2].fAttribute != FATTR4_FSID
+		|| values[2].fData.fPointer == NULL) {
+		delete[] values;
+		return B_BAD_DATA;
+	}
 
 	// FATTR4_SUPPORTED_ATTRS is mandatory
 	memcpy(fs->fSupAttrs, &values[0].fData.fValue64, sizeof(fs->fSupAttrs));
@@ -200,7 +209,7 @@ FileSystem::Mount(FileSystem** _fs, RPC::Server* serv, const char* serverName, c
 	FileSystemId* fsid
 		= reinterpret_cast<FileSystemId*>(values[2].fData.fPointer);
 
-	if (count == 4 && values[3].fAttribute == FATTR4_FS_LOCATIONS) {
+	if (count >= 4 && values[3].fAttribute == FATTR4_FS_LOCATIONS) {
 		FSLocations* locs
 			= reinterpret_cast<FSLocations*>(values[3].fData.fLocations);
 

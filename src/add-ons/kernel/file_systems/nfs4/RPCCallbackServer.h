@@ -28,7 +28,8 @@ struct ConnectionEntry {
 	ConnectionEntry*	fPrev;
 };
 
-union CallbackSlot {
+// fCallback is NULL in a free slot: the id comes from the network
+struct CallbackSlot {
 	Callback*	fCallback;
 	int32		fNext;
 };

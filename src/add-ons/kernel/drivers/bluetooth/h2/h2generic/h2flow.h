@@ -21,9 +21,12 @@ void	acl_flow_event(bt_usb_dev* bdev, const void* event, size_t length);
 bool	acl_flow_take(bt_usb_dev* bdev, net_buffer* nbuf);
 			// false: no room in the controller, keep it queued
 bool	acl_flow_held(bt_usb_dev* bdev, net_buffer* nbuf);
-bool	acl_flow_overtakes(bt_usb_dev* bdev, net_buffer* nbuf);
-			// L2CAP signaling, that may pass the held data of its link
 			// its link is being secured: it waits, the others may go
+bool	acl_flow_overtakes(bt_usb_dev* bdev, net_buffer* nbuf, int32* _left);
+			// L2CAP signaling, that may pass the held data of its link; _left
+			// follows how much of the held packet is still to come
+bool	acl_flow_drops(bt_usb_dev* bdev, net_buffer* nbuf, bool full);
+			// an L2CAP packet is dropped or queued as a whole
 void	acl_flow_give_back(bt_usb_dev* bdev, net_buffer* nbuf);
 			// taken, but not sent after all
 void	acl_flow_transfer_done(bt_usb_dev* bdev);
