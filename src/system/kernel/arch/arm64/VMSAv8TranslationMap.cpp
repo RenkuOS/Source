@@ -1020,7 +1020,11 @@ VMSAv8TranslationMap::ClearAccessedAndModified(
 	pinner.Unlock();
 	_modified = is_pte_dirty(oldPte);
 
-	if (FlushVAIfAccessed(oldPte, address))
+	// Decide from the old PTE: FlushVAIfAccessed() also returns false for
+	// an accessed page when the map has no ASID or the entry is global, and
+	// the PTE was left valid then.
+	FlushVAIfAccessed(oldPte, address);
+	if (is_pte_accessed(oldPte))
 		return true;
 
 	if (!unmapIfUnaccessed)

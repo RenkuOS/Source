@@ -50,6 +50,7 @@ StdBinCommands
 	renice.c
 	rescan.c
 	system_time.cpp
+	systemsleep.cpp
 	unchop.c
 	vmstat.cpp
 	: : $(haiku-utils_rsrc) ;
