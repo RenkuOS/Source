@@ -736,6 +736,149 @@ print_ggtt(int fd, const intel_xe_probe_info& info)
 }
 
 
+struct value_count {
+	uint64	value;
+	uint32	count;
+};
+
+
+static int
+compare_uint64(const void* a, const void* b)
+{
+	uint64 x = *(const uint64*)a;
+	uint64 y = *(const uint64*)b;
+	return x < y ? -1 : x > y ? 1 : 0;
+}
+
+
+//! Sorts \a values and returns the \a max most frequent values.
+static uint32
+top_values(uint64* values, uint32 count, value_count* top, uint32 max)
+{
+	qsort(values, count, sizeof(uint64), compare_uint64);
+	uint32 found = 0;
+	for (uint32 i = 0; i < count;) {
+		uint32 run = 1;
+		while (i + run < count && values[i + run] == values[i])
+			run++;
+		// insert into the descending top list
+		uint32 slot = found < max ? found : max;
+		while (slot > 0 && top[slot - 1].count < run) {
+			if (slot < max)
+				top[slot] = top[slot - 1];
+			slot--;
+		}
+		if (slot < max) {
+			top[slot].value = values[i];
+			top[slot].count = run;
+			if (found < max)
+				found++;
+		}
+		i += run;
+	}
+	return found;
+}
+
+
+static void
+print_pte_value(uint64 value)
+{
+	if (value == 0) {
+		printf("0x%016" B_PRIx64 " (zero)", value);
+		return;
+	}
+	printf("0x%016" B_PRIx64 " (%s%s page 0x%" B_PRIx64 ")", value,
+		(value & XE_GGTT_PTE_PRESENT) ? "present " : "not present ",
+		(value & XE_GGTT_PTE_DM) ? "stolen" : "system",
+		value & XE_GGTT_PTE_ADDR_MASK);
+}
+
+
+/*!	Histogram of the GGTT sample windows, and the verdict the intel_xe
+	driver would reach (find_free_pte(): one value in >= 95 % of the samples
+	outside the firmware surface and filling one whole window).
+*/
+static void
+print_ggtt_windows(int fd)
+{
+	printf("== GGTT sample windows (unused-entry value)\n");
+	intel_xe_probe_ggtt_windows* data = (intel_xe_probe_ggtt_windows*)calloc(
+		1, sizeof(intel_xe_probe_ggtt_windows));
+	uint64* all = (uint64*)malloc(sizeof(uint64) * INTEL_XE_PROBE_MAX_WINDOWS
+		* INTEL_XE_PROBE_WINDOW_PTES);
+	uint64* window = (uint64*)malloc(sizeof(uint64)
+		* INTEL_XE_PROBE_WINDOW_PTES);
+	if (data == NULL || all == NULL || window == NULL
+		|| ioctl(fd, INTEL_XE_PROBE_READ_GGTT_WINDOWS, data, sizeof(*data))
+			!= 0) {
+		printf("  not read: %s\n", strerror(errno));
+		free(data);
+		free(all);
+		free(window);
+		return;
+	}
+
+	uint64 gopStart = sGgtt.valid ? sGgtt.offset : 0;
+	uint64 gopEnd = sGgtt.valid ? gopStart + (uint64)sGgtt.count * 4096 : 0;
+	uint32 total = 0;
+	for (uint32 w = 0; w < data->window_count; w++) {
+		uint32 count = 0;
+		for (uint32 i = 0; i < INTEL_XE_PROBE_WINDOW_PTES; i++) {
+			uint64 address = data->windows[w] + (uint64)i * 4096;
+			if (address >= gopStart && address < gopEnd)
+				continue;
+			window[count++] = data->ptes[w][i];
+			all[total++] = data->ptes[w][i];
+		}
+		value_count top[3];
+		uint32 found = top_values(window, count, top, 3);
+		printf("  GGTT 0x%08" B_PRIx32 "+2M: %3" B_PRIu32 " entries%s",
+			data->windows[w], count,
+			count < INTEL_XE_PROBE_WINDOW_PTES ? " (firmware surface excluded)"
+				: "");
+		for (uint32 t = 0; t < found; t++) {
+			printf("%s %" B_PRIu32 "x ", t == 0 ? ":" : ",", top[t].count);
+			print_pte_value(top[t].value);
+		}
+		printf("\n");
+	}
+
+	value_count top[5];
+	uint32 found = top_values(all, total, top, 5);
+	printf("  overall (%" B_PRIu32 " entries):\n", total);
+	for (uint32 t = 0; t < found; t++) {
+		printf("    %5" B_PRIu32 "x ", top[t].count);
+		print_pte_value(top[t].value);
+		printf("\n");
+	}
+
+	if (found > 0) {
+		uint64 candidate = top[0].value;
+		bool fullWindow = false;
+		for (uint32 w = 0; w < data->window_count && !fullWindow; w++) {
+			bool full = data->windows[w] + INTEL_XE_PROBE_WINDOW_PTES * 4096ULL
+				<= gopStart || data->windows[w] >= gopEnd;
+			for (uint32 i = 0; i < INTEL_XE_PROBE_WINDOW_PTES && full; i++)
+				full = data->ptes[w][i] == candidate;
+			fullWindow = full;
+		}
+		bool majority = (uint64)top[0].count * 100 >= (uint64)total * 95;
+		bool sane = candidate == 0 || (candidate & XE_GGTT_PTE_PRESENT) != 0;
+		printf("  verdict: candidate ");
+		print_pte_value(candidate);
+		printf(" in %u%% of samples, full window %s -> %s\n",
+			(unsigned)((uint64)top[0].count * 100 / total), yes_no(fullWindow),
+			majority && fullWindow && sane
+				? (candidate == 0 ? "unused entries are 0: takeover possible"
+					: "scratch entry: takeover possible")
+				: "no dominant value: intel_xe would adopt");
+	}
+	free(data);
+	free(all);
+	free(window);
+}
+
+
 //	#pragma mark - OpRegion / VBT
 
 
@@ -1043,6 +1186,7 @@ main(int argc, char** argv)
 		printf("READ_DISPLAY failed: %s\n", strerror(errno));
 
 	print_ggtt(fd, info);
+	print_ggtt_windows(fd);
 
 	intel_xe_probe_opregion* opregion = (intel_xe_probe_opregion*)calloc(1,
 		sizeof(intel_xe_probe_opregion));

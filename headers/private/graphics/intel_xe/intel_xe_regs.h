@@ -28,11 +28,12 @@
 
 
 /*!	Display register offsets and fields for Intel display version 30.02
-	(Wildcat Lake), as far as the read-only probe needs them.
+	(Wildcat Lake), as far as the probe and the intel_xe driver need them.
 
 	Offsets and bit fields are taken from Linux v7.4 (87b69755cf):
 	drivers/gpu/drm/i915/display/intel_display_regs.h,
 	skl_universal_plane_regs.h, intel_backlight_regs.h, intel_pps_regs.h,
+	intel_fbc_regs.h, intel_psr_regs.h,
 	intel_dmc_regs.h, intel_dp_aux_regs.h, intel_cx0_phy_regs.h,
 	intel_vbt_defs.h, and drivers/gpu/drm/xe/regs/xe_regs.h, xe_gt_regs.h,
 	xe_gtt_defs.h. Per-pipe/port instances are expanded to the absolute
@@ -68,6 +69,16 @@
 #define XE_GGTT_PTE_PAT0			((uint64)1 << 52)
 #define XE_GGTT_PTE_PAT1			((uint64)1 << 53)
 #define XE_GGTT_PTE_ADDR_MASK		((uint64)0x000ffffffffff000)
+
+/*!	GGTT windows (2 MiB of GGTT address space = 512 entries = one page of
+	the entry array each) sampled to learn which value the firmware left in
+	unused entries (0, or a scratch page entry as xe_ggtt_clear() writes).
+*/
+static const uint32 kXeGgttSampleWindows[] = {
+	0x00000000, 0x01000000, 0x10000000, 0x40000000,
+	0x80000000, 0xc0000000, 0xfec00000, 0xffe00000
+};
+#define XE_GGTT_SAMPLE_ENTRIES		512
 
 // PCI config space (i915_pci.h / intel_opregion.c)
 #define XE_PCI_MGGC0				0x50
@@ -149,6 +160,8 @@
 #define XE_TRANS_DDI_MODE(v)		(((v) >> 24) & 0x7)
 #define XE_TRANS_DDI_BPC(v)			(((v) >> 20) & 0x7)
 #define XE_TRANS_DDI_PORT_WIDTH(v)	((((v) >> 1) & 0x7) + 1)
+#define XE_TRANS_DDI_PVSYNC			(1u << 17)
+#define XE_TRANS_DDI_PHSYNC			(1u << 16)
 #define XE_DP_TP_CTL_ENABLE			(1u << 31)
 #define XE_DP_TP_CTL_MST			(1u << 27)
 #define XE_DP_TP_CTL_TRAIN(v)		(((v) >> 8) & 0x7)
@@ -175,6 +188,8 @@
 #define XE_PLANE_CTL_DECOMPRESSION	(1u << 15)
 #define XE_PLANE_CTL_TILED(v)		(((v) >> 10) & 0x7)
 #define XE_PLANE_CTL_ROTATE(v)		((v) & 0x3)
+#define XE_PLANE_SURF_ADDR_MASK		0xfffff000u
+#define XE_PLANE_LINEAR_ALIGNMENT	(256 * 1024)	// skl_universal_plane.c
 
 // Pipe scalers (pipe A; pipe B scalers at +0x800)
 #define XE_PS_1A_CTRL				0x68180
@@ -184,6 +199,14 @@
 #define XE_PS_WIN_POS(ctrl)			((ctrl) - 0x10)
 #define XE_PS_WIN_SZ(ctrl)			((ctrl) - 0x0c)
 #define XE_PS_SCALER_EN				(1u << 31)
+
+// FBC and PSR, transcoder/FBC instance A (intel_fbc_regs.h, intel_psr_regs.h)
+#define XE_FBC_A_CONTROL			0x43208
+#define XE_FBC_CTL_EN				(1u << 31)
+#define XE_PSR_CTL_A				0x60800
+#define XE_PSR_ENABLE				(1u << 31)
+#define XE_PSR2_CTL_A				0x60900
+#define XE_PSR2_ENABLE				(1u << 31)
 
 // DDI / PHY ports A and B (Cx0, display version >= 20 remap)
 #define XE_DDI_BUF_CTL_A			0x64000

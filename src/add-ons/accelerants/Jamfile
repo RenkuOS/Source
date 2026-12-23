@@ -8,6 +8,7 @@ SubInclude HAIKU_TOP src add-ons accelerants framebuffer ;
 SubInclude HAIKU_TOP src add-ons accelerants tegra_dc ;
 SubInclude HAIKU_TOP src add-ons accelerants intel_810 ;
 SubInclude HAIKU_TOP src add-ons accelerants intel_extreme ;
+SubInclude HAIKU_TOP src add-ons accelerants intel_xe ;
 SubInclude HAIKU_TOP src add-ons accelerants matrox ;
 SubInclude HAIKU_TOP src add-ons accelerants neomagic ;
 SubInclude HAIKU_TOP src add-ons accelerants nvidia ;

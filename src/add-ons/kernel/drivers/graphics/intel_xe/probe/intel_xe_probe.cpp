@@ -36,6 +36,8 @@
 	  and reads a fixed allow-list of registers. Display registers are read
 	  only if the power well that feeds them reports "on" and DC5/DC6 are
 	  not enabled, so that no read can hit an unpowered range.
+	GGTT entries are read for the lit plane's surface and for fixed sample
+	windows (kXeGgttSampleWindows).
 	User space (xe_dump) cannot pass register offsets.
 */
 
@@ -568,6 +570,40 @@ read_ggtt(intel_xe_probe_ggtt& ggtt)
 }
 
 
+/*!	Reads the GGTT entries of the fixed sample windows, one page of the
+	entry array each, so the value of unused entries can be checked.
+*/
+static status_t
+read_ggtt_windows(intel_xe_probe_ggtt_windows& data)
+{
+	STATIC_ASSERT(B_COUNT_OF(kXeGgttSampleWindows)
+		<= INTEL_XE_PROBE_MAX_WINDOWS);
+	STATIC_ASSERT(XE_GGTT_SAMPLE_ENTRIES == INTEL_XE_PROBE_WINDOW_PTES);
+
+	status_t status = check_device_accessible();
+	if (status != B_OK)
+		return status;
+
+	for (size_t w = 0; w < B_COUNT_OF(kXeGgttSampleWindows); w++) {
+		uint32 window = kXeGgttSampleWindows[w];
+		uint64 pteOffset = (uint64)window / B_PAGE_SIZE * 8;
+			// windows are 2 MiB aligned: one whole page of entries
+
+		MmioWindow gtt;
+		status = gtt.Map(XE_GGTT_OFFSET_IN_BAR0 + pteOffset, B_PAGE_SIZE);
+		if (status != B_OK)
+			return status;
+		for (uint32 i = 0; i < INTEL_XE_PROBE_WINDOW_PTES; i++)
+			data.ptes[w][i] = gtt.Read64(i * 8);
+		data.windows[w] = window;
+	}
+	data.window_count = B_COUNT_OF(kXeGgttSampleWindows);
+	TRACE("ggtt windows: %" B_PRIu32 " x %d entries\n", data.window_count,
+		INTEL_XE_PROBE_WINDOW_PTES);
+	return B_OK;
+}
+
+
 static status_t
 copy_physical(phys_addr_t physical, size_t size, uint8* target)
 {
@@ -709,6 +745,9 @@ probe_control(void* cookie, uint32 op, void* buffer, size_t length)
 		case INTEL_XE_PROBE_READ_OPREGION:
 			return run_ioctl<intel_xe_probe_opregion>(buffer, length,
 				read_opregion);
+		case INTEL_XE_PROBE_READ_GGTT_WINDOWS:
+			return run_ioctl<intel_xe_probe_ggtt_windows>(buffer, length,
+				read_ggtt_windows);
 	}
 	return B_DEV_INVALID_IOCTL;
 }
