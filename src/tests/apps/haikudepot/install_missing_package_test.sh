@@ -5,6 +5,15 @@
 # its model. HaikuDepot must survive and run the install request queued
 # behind it.
 # Usage: install_missing_package_test.sh [path to HaikuDepot]
+#
+# This is not built or run by jam. Run it by hand in a Terminal on a booted
+# nightly image, from a writable directory, with HaikuDepot closed. It
+# drives the window with hey and needs the package and hey commands of
+# the image. Each request refreshes the repositories first, so a run takes
+# about two minutes with a network and up to ten without one. Set
+# "default_action report" in the debug_server settings beforehand:
+# with the default crash alert a crashed HaikuDepot stays around and the
+# script waits for it instead of failing.
 set -eu
 
 app=${1:-/boot/system/apps/HaikuDepot}

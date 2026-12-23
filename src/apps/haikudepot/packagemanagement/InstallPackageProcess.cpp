@@ -201,6 +201,11 @@ InstallPackageProcess::RunInternal()
 	} catch (BNothingToDoException& ex) {
 		HDINFO("Nothing to do while installing package %s: %s", packageNameString,
 			ex.Message().String());
+		// The request was already satisfied. Go back to what the model said
+		// before: it follows the package daemon, so a package installed by
+		// someone else while we are open is ACTIVATED there already. If the
+		// model had not heard of the installation, the state stays as it was
+		// until the next update of the model.
 		SetPackageState(fPackageName, state);
 		return B_OK;
 	} catch (BException& ex) {
