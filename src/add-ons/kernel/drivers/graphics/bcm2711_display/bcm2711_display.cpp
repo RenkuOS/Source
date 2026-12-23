@@ -21,8 +21,8 @@
  * off, as with dtoverlay=upstream-pi4), nothing was changed for good and the
  * open fails, so app_server uses the framebuffer driver.
  *
- * The driver implements the framebuffer driver's ioctls, so app_server uses
- * framebuffer.accelerant with it.
+ * The display mode is the monitor's preferred EDID timing; the accelerant is
+ * bcm2711_display.accelerant.
  */
 
 
@@ -41,6 +41,7 @@
 #include <util/AutoLock.h>
 #include <vm/vm.h>
 
+#include <bcm2711_display_info.h>
 #include <vesa_info.h>
 
 #include "acpi.h"
@@ -49,7 +50,6 @@
 
 
 #define DEVICE_NAME		"bcm2711_display"
-#define ACCELERANT_NAME	"framebuffer.accelerant"
 
 #define ERROR(x...)	dprintf(DEVICE_NAME ": " x)
 #define INFO(x...)	dprintf(DEVICE_NAME ": " x)
@@ -118,16 +118,21 @@ static_assert(sizeof(firmware_plane) == 60, "SET_PLANE ABI");
 struct display_info {
 	bool				shown;			// the plane shows the buffer
 	area_id				shared_area;
-	vesa_shared_info*	shared_info;
+	bcm2711_display_shared_info* shared_info;
 	area_id				buffer_area;
 	uint8*				buffer;
 	phys_addr_t			buffer_physical;
+	firmware_timing		timings[BCM2711_DISPLAY_MAX_MODES];
+	uint32				mode_count;
+	uint32				current_mode;
+		// the shared info has copies for the accelerant: userland can map it
+		// writable, so the driver never reads anything back from it
 };
 
 
 int32 api_version = B_CUR_DRIVER_API_VERSION;
 
-static const char* sDeviceNames[] = { "graphics/" DEVICE_NAME, NULL };
+static const char* sDeviceNames[] = { BCM2711_DISPLAY_DEVICE_NAME, NULL };
 static bcm2711_mailbox_module_info* sMailbox;
 static area_id sHvsArea = -1;
 static volatile uint32* sHvs;
@@ -400,13 +405,37 @@ take_over(display_info& info)
 
 	uint8 edid[256];
 	size_t edidLength = read_edid(edid);
+	bcm2711_display_shared_info& sharedInfo = *info.shared_info;
+	memcpy(sharedInfo.edid, edid, edidLength);
+	sharedInfo.edid_length = edidLength;
 	uint32 maxClock = max_pixel_clock();
-	firmware_timing timing;
-	if (!preferred_edid_timing(edid, edidLength, maxClock, timing)) {
+	if (!preferred_edid_timing(edid, edidLength, maxClock, info.timings[0])) {
 		ERROR("no EDID timing for HDMI0 up to %" B_PRIu32 " kHz\n", maxClock);
 		return B_DEV_NOT_READY;
 	}
-	timing.display = kDisplay;
+	info.mode_count = 1;
+	sharedInfo.mode_count = info.mode_count;
+	for (uint32 i = 0; i < info.mode_count; i++) {
+		firmware_timing& timing = info.timings[i];
+		timing.display = kDisplay;
+		display_mode& mode = sharedInfo.modes[i];
+		mode.timing.pixel_clock = timing.clock;
+		mode.timing.h_display = timing.hdisplay;
+		mode.timing.h_sync_start = timing.hsync_start;
+		mode.timing.h_sync_end = timing.hsync_end;
+		mode.timing.h_total = timing.htotal;
+		mode.timing.v_display = timing.vdisplay;
+		mode.timing.v_sync_start = timing.vsync_start;
+		mode.timing.v_sync_end = timing.vsync_end;
+		mode.timing.v_total = timing.vtotal;
+		mode.timing.flags = ((timing.flags & 1) != 0 ? B_POSITIVE_HSYNC : 0)
+			| ((timing.flags & 2) != 0 ? B_POSITIVE_VSYNC : 0);
+		mode.space = B_RGB32;
+		mode.virtual_width = timing.hdisplay;
+		mode.virtual_height = timing.vdisplay;
+		mode.flags = B_8_BIT_DAC | B_PARALLEL_ACCESS | B_DPMS;
+	}
+	const firmware_timing& timing = info.timings[0];
 	uint32 width = timing.hdisplay;
 	uint32 height = timing.vdisplay;
 
@@ -502,26 +531,35 @@ take_over(display_info& info)
 
 	frame_buffer_update((addr_t)info.buffer, width, height, 32, width * 4);
 
-	vesa_shared_info& sharedInfo = *info.shared_info;
-	display_mode& mode = sharedInfo.current_mode;
-	mode.timing.pixel_clock = timing.clock;
-	mode.timing.h_display = timing.hdisplay;
-	mode.timing.h_sync_start = timing.hsync_start;
-	mode.timing.h_sync_end = timing.hsync_end;
-	mode.timing.h_total = timing.htotal;
-	mode.timing.v_display = timing.vdisplay;
-	mode.timing.v_sync_start = timing.vsync_start;
-	mode.timing.v_sync_end = timing.vsync_end;
-	mode.timing.v_total = timing.vtotal;
-	mode.timing.flags = ((timing.flags & 1) != 0 ? B_POSITIVE_HSYNC : 0)
-		| ((timing.flags & 2) != 0 ? B_POSITIVE_VSYNC : 0);
-	mode.space = B_RGB32;
-	mode.virtual_width = width;
-	mode.virtual_height = height;
+	info.current_mode = 0;
+	sharedInfo.current_mode = info.current_mode;
 	sharedInfo.bytes_per_row = width * 4;
-	// No EDID for app_server yet: it would pick the framebuffer
-	// accelerant's mode closest to the EDID timing, a generic one with
-	// another refresh rate (95 Hz for a 60 Hz 1920x1080 monitor).
+	sharedInfo.frame_buffer_size = ROUND_TO_PAGE_SIZE(width * height * 4);
+	sharedInfo.dpms_mode = B_DPMS_ON;
+	return B_OK;
+}
+
+
+/*!	Anything but B_DPMS_ON turns HDMI0 off; on again, the plane is shown
+	once more.
+*/
+static status_t
+change_power(display_info& info, uint32 mode)
+{
+	if (mode != B_DPMS_ON && mode != B_DPMS_STAND_BY && mode != B_DPMS_SUSPEND
+		&& mode != B_DPMS_OFF) {
+		return B_BAD_VALUE;
+	}
+	uint32 power[2] = { kDisplay, mode == B_DPMS_ON ? 1u : 0u };
+	status_t status = sMailbox->property(kTagSetDisplayPower, power, 2);
+	if (status != B_OK)
+		return status;
+	if (mode == B_DPMS_ON) {
+		const firmware_timing& timing = info.timings[info.current_mode];
+		show_plane(info.buffer_physical, timing.hdisplay, timing.vdisplay,
+			timing.hdisplay, timing.vdisplay);
+	}
+	info.shared_info->dpms_mode = mode == B_DPMS_ON ? B_DPMS_ON : B_DPMS_OFF;
 	return B_OK;
 }
 
@@ -539,11 +577,12 @@ device_open(const char* name, uint32 flags, void** _cookie)
 	if (!sInfo.shown) {
 		sInfo.shared_area = create_area("bcm2711 display shared info",
 			(void**)&sInfo.shared_info, B_ANY_KERNEL_ADDRESS,
-			ROUND_TO_PAGE_SIZE(sizeof(vesa_shared_info)), B_FULL_LOCK,
+			ROUND_TO_PAGE_SIZE(sizeof(bcm2711_display_shared_info)),
+			B_FULL_LOCK,
 			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA);
 		if (sInfo.shared_area < 0)
 			return sInfo.shared_area;
-		memset(sInfo.shared_info, 0, sizeof(vesa_shared_info));
+		memset(sInfo.shared_info, 0, sizeof(bcm2711_display_shared_info));
 
 		status_t status = take_over(sInfo);
 		if (status != B_OK) {
@@ -580,14 +619,18 @@ device_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 
 	switch (op) {
 		case B_GET_ACCELERANT_SIGNATURE:
-			if (user_strlcpy((char*)buffer, ACCELERANT_NAME,
+			if (user_strlcpy((char*)buffer, BCM2711_DISPLAY_ACCELERANT_NAME,
 					B_FILE_NAME_LENGTH) < B_OK) {
 				return B_BAD_ADDRESS;
 			}
 			return B_OK;
 
-		case VESA_CLONE_FRAME_BUFFER:
+		case BCM2711_DISPLAY_GET_PRIVATE_DATA:
+			return user_memcpy(buffer, &info->shared_area, sizeof(area_id));
+
+		case BCM2711_DISPLAY_CLONE_FRAME_BUFFER:
 		{
+			MutexLocker locker(sLock);
 			void* address;
 			area_id area = vm_clone_area(B_CURRENT_TEAM,
 				"cloned frame buffer", &address, B_ANY_ADDRESS,
@@ -606,15 +649,18 @@ device_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			return _user_get_area_info(area, (area_info*)buffer);
 		}
 
-		case VESA_GET_PRIVATE_DATA:
-			return user_memcpy(buffer, &info->shared_area, sizeof(area_id));
-
-		case VESA_GET_DEVICE_NAME:
-			if (user_strlcpy((char*)buffer, sDeviceNames[0],
-					B_PATH_NAME_LENGTH) < B_OK) {
+		case BCM2711_DISPLAY_SET_DISPLAY_MODE:
+		case BCM2711_DISPLAY_SET_DPMS_MODE:
+		{
+			uint32 value;
+			if (user_memcpy(&value, buffer, sizeof(value)) != B_OK)
 				return B_BAD_ADDRESS;
-			}
-			return B_OK;
+			MutexLocker locker(sLock);
+			if (op == BCM2711_DISPLAY_SET_DPMS_MODE)
+				return change_power(*info, value);
+			// the one mode there is
+			return value == info->current_mode ? B_OK : B_BAD_VALUE;
+		}
 	}
 
 	return B_DEV_INVALID_IOCTL;

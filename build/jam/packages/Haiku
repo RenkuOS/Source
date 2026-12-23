@@ -450,6 +450,7 @@ AddBootModuleSymlinksToPackage
 
 # add-ons
 AddFilesToPackage add-ons accelerants :
+	bcm2711_display.accelerant@arm64
 	framebuffer.accelerant
 	tegra_dc.accelerant@arm
 	vesa.accelerant@arm64
