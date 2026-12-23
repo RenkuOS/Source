@@ -385,6 +385,7 @@ negotiate_processors(acpi_module_info* acpi, uint32 capabilities)
 		= (processor*)calloc(kMaxProcessors, sizeof(processor));
 	if (processors == NULL) {
 		dprintf("ACPI processor: no memory\n");
+		atomic_set(&sResult, X86_ACPI_PROCESSOR_NOT_TOLD);
 		return;
 	}
 

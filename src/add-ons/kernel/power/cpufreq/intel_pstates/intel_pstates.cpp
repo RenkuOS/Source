@@ -280,6 +280,8 @@ init_pstates()
 		// arch_acpi_set_proc_cap_bits(), FreeBSD PR 253288).
 		// Firmware without _OSC or _PDC on any processor has no such
 		// handover, so HWP stays possible there, as on Linux.
+		// With ACPI off nothing can be told, so HWP stays off then on
+		// purpose: slower, but it cannot freeze.
 		int32 result = x86_acpi_processor_result(NULL);
 		if (result != X86_ACPI_PROCESSOR_OSC
 			&& result != X86_ACPI_PROCESSOR_PDC
