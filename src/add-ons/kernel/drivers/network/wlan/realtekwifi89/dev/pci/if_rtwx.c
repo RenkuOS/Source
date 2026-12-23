@@ -1300,6 +1300,11 @@ rtwx_delete_key(struct ieee80211com* ic, struct ieee80211_node* ni,
 	A frame the hardware decrypted is marked IEEE80211_RXI_HWDEC; net80211
 	decrypts the others.
 */
+static void rtwx_rx_flow_record(struct rtwx_softc* sc, int flow,
+	const struct ieee80211_frame* wh);
+static void rtwx_log_flows(struct rtwx_softc* sc, const char* prefix);
+
+
 void
 rtwx_rx_deliver(struct rtwx_softc* sc, struct mbuf* m, int rssi,
 	uint8_t channel, bool hwDecrypted)
@@ -1347,10 +1352,14 @@ rtwx_rx_deliver(struct rtwx_softc* sc, struct mbuf* m, int rssi,
 		} else if (ieee80211_has_qos(wh)) {
 			// TIDs 8-15 (TSPEC) are not used without admission control
 			uint8_t tid = ieee80211_get_qos(wh) & IEEE80211_QOS_TID;
-			if (tid < nitems(sc->sc_stats.rx_tid))
+			if (tid < nitems(sc->sc_stats.rx_tid)) {
 				sc->sc_stats.rx_tid[tid]++;
-		} else
+				rtwx_rx_flow_record(sc, tid, wh);
+			}
+		} else {
 			sc->sc_stats.rx_nonqos++;
+			rtwx_rx_flow_record(sc, RTWX_RX_FLOW_NONQOS, wh);
+		}
 	}
 	if (hwDecrypted)
 		sc->sc_stats.rx_hwdec++;
@@ -1557,21 +1566,105 @@ rtwx_log_snapshot(struct rtwx_softc* sc)
 	RTWX_NOTE("snapshot: RX pending %" B_PRIu32 "%s", sc->sc_pending_count,
 		sc->sc_rx_joining ? ", a frame being joined" : "");
 	rtwx_log_stats(sc, "snapshot: ", true);
+	rtwx_log_flows(sc, "snapshot: ");
 }
 
 
-/*!	The RX stall check, once per health check in RUN: when the data frames
-	to us on TID 0 (a bulk download) fall from at least
+static const char*
+rtwx_flow_name(int flow, char* buffer, size_t size)
+{
+	if (flow == RTWX_RX_FLOW_NONQOS)
+		return "non-QoS";
+	snprintf(buffer, size, "TID %d", flow);
+	return buffer;
+}
+
+
+static uint32_t
+rtwx_flow_frames(struct rtwx_softc* sc, int flow)
+{
+	return flow == RTWX_RX_FLOW_NONQOS
+		? sc->sc_stats.rx_nonqos : sc->sc_stats.rx_tid[flow];
+}
+
+
+/*!	Records the sequence number of a data frame to us in its flow's
+	history.
+*/
+static void
+rtwx_rx_flow_record(struct rtwx_softc* sc, int flow,
+	const struct ieee80211_frame* wh)
+{
+	uint16_t seq = le16dec(wh->i_seq) >> IEEE80211_SEQ_SEQ_SHIFT;
+	if ((wh->i_fc[1] & IEEE80211_FC1_RETRY) != 0)
+		seq |= RTWX_SEQ_RETRY;
+	sc->sc_rx_flow[flow].seq[sc->sc_rx_flow[flow].seq_count++
+		% RTWX_SEQ_HISTORY] = seq;
+}
+
+
+/*!	Logs each flow that saw data: frames, the last sequence numbers (oldest
+	first, "r" for a retry), the sequence number net80211 last recorded
+	for its duplicate check, and the TID's Block Ack window.
+*/
+static void
+rtwx_log_flows(struct rtwx_softc* sc, const char* prefix)
+{
+	struct ieee80211com* ic = &sc->sc_ic;
+	struct ieee80211_node* ni = sc->sc_associated ? ic->ic_bss : NULL;
+
+	for (int flow = 0; flow < RTWX_RX_FLOWS; flow++) {
+		uint32_t count = sc->sc_rx_flow[flow].seq_count;
+		if (rtwx_flow_frames(sc, flow) == 0 && count == 0)
+			continue;
+		char seqs[96];
+		int length = 0;
+		seqs[0] = '\0';
+		uint32_t n = min_c(count, (uint32_t)RTWX_SEQ_HISTORY);
+		for (uint32_t i = count - n; i < count; i++) {
+			uint16_t seq = sc->sc_rx_flow[flow].seq[i % RTWX_SEQ_HISTORY];
+			length += snprintf(seqs + length, sizeof(seqs) - length, " %u%s",
+				seq & 0xfff, (seq & RTWX_SEQ_RETRY) != 0 ? "r" : "");
+			if (length >= (int)sizeof(seqs))
+				break;
+		}
+		char name[16];
+		char ba[96];
+		ba[0] = '\0';
+		int last = -1;
+		if (ni != NULL) {
+			last = flow == RTWX_RX_FLOW_NONQOS
+				? ni->ni_rxseq : ni->ni_qos_rxseqs[flow];
+			if (flow < RTWX_RX_FLOW_NONQOS
+				&& ni->ni_rx_ba[flow].ba_state != IEEE80211_BA_INIT) {
+				const struct ieee80211_rx_ba* rxba = &ni->ni_rx_ba[flow];
+				snprintf(ba, sizeof(ba), "; BA %s, window %u-%u (size %u), "
+					"%d buffered", rxba->ba_state == IEEE80211_BA_AGREED
+						? "agreed" : "requested", rxba->ba_winstart,
+					rxba->ba_winend, rxba->ba_winsize, rxba->ba_gapwait);
+			}
+		}
+		RTWX_NOTE("%s%s: %" B_PRIu32 " frames, last seq%s; net80211 last seq "
+			"%d%s", prefix, rtwx_flow_name(flow, name, sizeof(name)),
+			rtwx_flow_frames(sc, flow), seqs[0] != '\0' ? seqs : " -", last,
+			ba);
+	}
+}
+
+
+/*!	The RX stall check, once per health check in RUN, for every flow (TIDs
+	0-7, non-QoS): when its data frames to us fall from at least
 	RTWX_STALL_MIN_FRAMES in one window of RTWX_STALL_TICKS checks to under
 	a twentieth of that in the next, while the BSS's beacons still arrive,
-	a snapshot is logged, once until the flow is back.
+	it is logged, once until the flow is back, with one snapshot.
 */
 static void
 rtwx_check_rx_stall(struct rtwx_softc* sc)
 {
 	const uint32_t samples = 2 * RTWX_STALL_TICKS + 1;
 	uint32_t now = sc->sc_stall_samples % samples;
-	sc->sc_stall_tid0[now] = sc->sc_stats.rx_tid[0];
+	for (int flow = 0; flow < RTWX_RX_FLOWS; flow++)
+		sc->sc_stall_rx[flow][now] = rtwx_flow_frames(sc, flow);
 	sc->sc_stall_beacons[now] = sc->sc_stats.beacons;
 	if (++sc->sc_stall_samples < samples)
 		return;
@@ -1579,25 +1672,36 @@ rtwx_check_rx_stall(struct rtwx_softc* sc)
 	// with 2 * RTWX_STALL_TICKS + 1 samples, now + 1 is the oldest
 	uint32_t middle = (now + samples - RTWX_STALL_TICKS) % samples;
 	uint32_t oldest = (now + 1) % samples;
-	uint32_t recent = sc->sc_stall_tid0[now] - sc->sc_stall_tid0[middle];
-	uint32_t before = sc->sc_stall_tid0[middle] - sc->sc_stall_tid0[oldest];
 	uint32_t beacons = sc->sc_stall_beacons[now]
 		- sc->sc_stall_beacons[middle];
+	bool snapshot = false;
 
-	if (recent >= RTWX_STALL_MIN_FRAMES) {
-		sc->sc_stall_reported = false;
-		return;
+	for (int flow = 0; flow < RTWX_RX_FLOWS; flow++) {
+		const uint32_t* rx = sc->sc_stall_rx[flow];
+		uint32_t recent = rx[now] - rx[middle];
+		uint32_t before = rx[middle] - rx[oldest];
+		uint32_t bit = 1u << flow;
+
+		if (recent >= RTWX_STALL_MIN_FRAMES) {
+			sc->sc_stall_reported &= ~bit;
+			continue;
+		}
+		if ((sc->sc_stall_reported & bit) != 0
+			|| before < RTWX_STALL_MIN_FRAMES || recent * 20 >= before
+			|| beacons == 0)
+			continue;
+
+		sc->sc_stall_reported |= bit;
+		char name[16];
+		RTWX_NOTE("rx flow: %s data to us fell from %" B_PRIu32 " to %"
+			B_PRIu32 " frames per %u s with the link up (%" B_PRIu32
+			" beacons): a transfer ended or stalled",
+			rtwx_flow_name(flow, name, sizeof(name)), before, recent,
+			RTWX_STALL_TICKS * RTWX_TRACK_PERIOD_MS / 1000, beacons);
+		snapshot = true;
 	}
-	if (sc->sc_stall_reported || before < RTWX_STALL_MIN_FRAMES
-		|| recent * 20 >= before || beacons == 0)
-		return;
-
-	sc->sc_stall_reported = true;
-	RTWX_NOTE("rx flow: TID 0 data to us fell from %" B_PRIu32 " to %"
-		B_PRIu32 " frames per %u s with the link up (%" B_PRIu32 " beacons): "
-		"a transfer ended or stalled; snapshot follows", before, recent,
-		RTWX_STALL_TICKS * RTWX_TRACK_PERIOD_MS / 1000, beacons);
-	rtwx_log_snapshot(sc);
+	if (snapshot)
+		rtwx_log_snapshot(sc);
 }
 
 
@@ -1721,7 +1825,7 @@ rtwx_track_task(void* arg)
 			rtwx_log_stats(sc, "stats: ", false);
 	} else {
 		sc->sc_stall_samples = 0;
-		sc->sc_stall_reported = false;
+		sc->sc_stall_reported = 0;
 	}
 }
 

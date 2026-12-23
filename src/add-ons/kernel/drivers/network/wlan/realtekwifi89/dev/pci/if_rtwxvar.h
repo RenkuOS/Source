@@ -167,6 +167,10 @@ struct rtwx_rx_pending {
 #define RTWX_STATS_TICKS			15		// counters logged every 30 s in RUN
 #define RTWX_STALL_TICKS			5		// RX flow window of the stall check
 #define RTWX_STALL_MIN_FRAMES		500		// frames per window worth watching
+#define RTWX_RX_FLOWS				9		// TIDs 0-7, then non-QoS data
+#define RTWX_RX_FLOW_NONQOS			8
+#define RTWX_SEQ_HISTORY			8		// sequence numbers kept per flow
+#define RTWX_SEQ_RETRY				0x8000	// in the history: the retry bit
 #define RTWX_RESTART_SETTLED		300000000	// us up that reset the backoff
 
 /*!	Counters since attach; the stop line and the scan summaries log them. */
@@ -334,10 +338,16 @@ struct rtwx_softc {
 	uint8_t				sc_ra_giltf;
 	// RX stall check: samples of the TID 0 and beacon counters, one per
 	// health check, the last two windows
-	uint32_t			sc_stall_tid0[2 * RTWX_STALL_TICKS + 1];
+	uint32_t			sc_stall_rx[RTWX_RX_FLOWS][2 * RTWX_STALL_TICKS + 1];
 	uint32_t			sc_stall_beacons[2 * RTWX_STALL_TICKS + 1];
 	uint32_t			sc_stall_samples;
-	bool				sc_stall_reported;
+	uint32_t			sc_stall_reported;	// a bit per flow
+	// the data frames to us per flow (TID, non-QoS): the last sequence
+	// numbers, RTWX_SEQ_RETRY marking a retry
+	struct {
+		uint16_t		seq[RTWX_SEQ_HISTORY];
+		uint32_t		seq_count;
+	}					sc_rx_flow[RTWX_RX_FLOWS];
 	struct task			sc_restart_task;
 	struct timeout		sc_restart_to;	// the backoff before a restart
 	uint32_t			sc_rx_filter;	// R_AX_RX_FLTR_OPT bits outside a scan
