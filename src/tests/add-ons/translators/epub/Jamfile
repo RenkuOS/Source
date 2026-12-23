@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons translators epub ;
+
+local translatorDir = [ FDirName $(HAIKU_TOP) src add-ons translators epub ] ;
+SubDirHdrs $(translatorDir) ;
+
+UseBuildFeatureHeaders zlib ;
+Includes [ FGristFiles EPUBCore.cpp core_test.cpp ]
+	: [ BuildFeatureAttribute zlib : headers ] ;
+
+SimpleTest epub_core_test :
+	core_test.cpp
+	EPUBCore.cpp
+	: [ BuildFeatureAttribute zlib : library ] [ TargetLibstdc++ ]
+		[ TargetLibsupc++ ]
+;
+
+SEARCH on [ FGristFiles EPUBCore.cpp ] = $(translatorDir) ;
