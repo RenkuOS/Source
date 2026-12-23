@@ -304,6 +304,19 @@ DrawingEngine::ConstrainClippingRegion(const BRegion* region)
 }
 
 
+/*!	Call this after changing the region passed to ConstrainClippingRegion()
+	in place, so that drawing uses the changed region.
+	The DrawingEngine needs to be locked!
+*/
+void
+DrawingEngine::ClippingRegionChanged()
+{
+	ASSERT_PARALLEL_LOCKED();
+
+	fPainter->ClippingRegionChanged();
+}
+
+
 void
 DrawingEngine::SetDrawState(const DrawState* state, int32 xOffset,
 	int32 yOffset)

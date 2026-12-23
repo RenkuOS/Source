@@ -6,6 +6,8 @@ SimpleTest udp_client : udp_client.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_connect : udp_connect.cpp : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_bind_connected_test : udp_bind_connected_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest udp_disconnect_test : udp_disconnect_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_echo : udp_echo.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_server : udp_server.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_sendto_any_test : udp_sendto_any_test.cpp
@@ -13,13 +15,18 @@ SimpleTest udp_sendto_any_test : udp_sendto_any_test.cpp
 
 SimpleTest tcp_server : tcp_server.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest tcp_client : tcp_client.c : $(TARGET_NETWORK_LIBS) ;
+SimpleTest sock_nonblock_test : sock_nonblock_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest ipv46_server : ipv46_server.cpp : $(TARGET_NETWORK_LIBS) ;
 SimpleTest ipv46_client : ipv46_client.cpp : $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest getpeername : getpeername.cpp : $(TARGET_NETWORK_LIBS) ;
+SimpleTest send_copy_error_test : send_copy_error_test.c : $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest if_nameindex : if_nameindex.c : $(TARGET_NETWORK_LIBS) ;
+SimpleTest ipv6_bind_foreign_address_test
+	: ipv6_bind_foreign_address_test.c : $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest getsockopt_length_test : getsockopt_length_test.c
 	: $(TARGET_NETWORK_LIBS) ;

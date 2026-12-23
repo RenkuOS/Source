@@ -18,6 +18,7 @@ if $(TARGET_ARCH) = arm64 {
 }
 
 SimpleTest pipe_fd_table_full_test : pipe_fd_table_full_test.cpp ;
+SimpleTest exec_args_test : exec_args_test.c ;
 
 SimpleTest fibo_load_image : fibo_load_image.cpp ;
 SimpleTest fibo_fork : fibo_fork.cpp ;
@@ -29,8 +30,12 @@ SimpleTest fifo_poll_test : fifo_poll_test.cpp ;
 SimpleTest fifo_nonblocking_eof_test : fifo_nonblocking_eof_test.cpp ;
 
 SimpleTest cpu_timer_disarmed_test : cpu_timer_disarmed_test.c ;
+SimpleTest oom_killer_test : oom_killer_test.cpp : be [ TargetLibstdc++ ] ;
+Addon oom_killer_test_deskbar : oom_killer_test_deskbar.cpp : be ;
+Depends oom_killer_test : oom_killer_test_deskbar ;
 
 SimpleTest fork_thread_exit_test : fork_thread_exit_test.cpp ;
+SimpleTest wait_for_thread_exit_test : wait_for_thread_exit_test.cpp ;
 
 SimpleTest signal_fpu_test : signal_fpu_test.cpp ;
 SimpleTest signal_suspend_resume_test : signal_suspend_resume_test.cpp ;
