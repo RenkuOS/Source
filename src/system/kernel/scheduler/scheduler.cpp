@@ -801,7 +801,8 @@ scheduler_init()
 	gSleeperPenalty = get_driver_boolean_parameter(settings,
 		"scheduler_sleeper_penalty", true, true);
 	unload_driver_settings(settings);
-	dprintf("scheduler: sleeper penalty %s\n", gSleeperPenalty ? "on" : "off");
+	if (!gSleeperPenalty)
+		dprintf("scheduler: sleeper penalty off\n");
 
 	init_debug_commands();
 
