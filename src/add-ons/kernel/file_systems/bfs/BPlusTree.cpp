@@ -130,13 +130,12 @@ struct TreeCheck {
 		fLevelCount(0),
 		fFreeCount(0),
 		fNodeSize(tree->NodeSize()),
-		fMaxLevels(tree->fHeader.MaxNumberOfLevels()),
+		fMaxLevels(_LevelLimit(tree)),
 		fFoundErrors(0),
 		fVisited(tree->Stream()->Size() / tree->NodeSize()),
 		fVisitedFragment(tree->Stream()->Size() / tree->NodeSize())
 	{
-		fPreviousOffsets = (off_t*)malloc(
-			sizeof(off_t) * tree->fHeader.MaxNumberOfLevels());
+		fPreviousOffsets = (off_t*)malloc(sizeof(off_t) * fMaxLevels);
 		if (fPreviousOffsets != NULL) {
 			for (size_t i = 0; i < fMaxLevels; i++)
 				fPreviousOffsets[i] = BPLUSTREE_NULL;
@@ -146,6 +145,21 @@ struct TreeCheck {
 	~TreeCheck()
 	{
 		free(fPreviousOffsets);
+	}
+
+	// The number of levels comes from the disk; it sizes PreviousOffset() and
+	// bounds the recursion of _ValidateChildren(). A level is only added when
+	// the root is full, so each level had at least twice as many nodes as the
+	// one above it, and nodes are never given back to the stream: a tree of
+	// at most 2^53 nodes cannot have 64 levels.
+	static uint32 _LevelLimit(BPlusTree* tree)
+	{
+		return max_c(1, min_c(tree->fHeader.MaxNumberOfLevels(), 64));
+	}
+
+	uint32 LevelLimit() const
+	{
+		return fMaxLevels;
 	}
 
 	status_t InitCheck() const
@@ -449,6 +463,12 @@ CachedNode::InternalSetTo(Transaction* transaction, off_t offset)
 
 	const int32 blockOffset = (offset - fileOffset) / volume->BlockSize();
 	const off_t newBlockNumber = volume->ToBlock(run) + blockOffset;
+#if !_BOOT_MODE
+	if (!volume->IsValidBlockRange(newBlockNumber)) {
+		Unset();
+		RETURN_ERROR(B_BAD_DATA);
+	}
+#endif
 
 	uint8* block = NULL;
 	if (transaction == NULL && fBlock != NULL && fBlockNumber == newBlockNumber) {
@@ -1248,6 +1268,15 @@ BPlusTree::_InsertDuplicate(Transaction& transaction, CachedNode& cached,
 			if (duplicate == NULL)
 				return B_IO_ERROR;
 
+			if (bplustree_node::FragmentIndex(oldValue)
+					>= bplustree_node::MaxFragments(fNodeSize)) {
+				FATAL(("_InsertDuplicate: Invalid fragment index %d in %"
+					B_PRIdOFF ", inode %" B_PRIdOFF "!\n",
+					(int)bplustree_node::FragmentIndex(oldValue),
+					bplustree_node::FragmentOffset(oldValue), fStream->ID()));
+				return B_BAD_DATA;
+			}
+
 			duplicate_array* array = duplicate->FragmentAt(
 				bplustree_node::FragmentIndex(oldValue));
 			int32 arrayCount = array->Count();
@@ -1901,6 +1930,15 @@ BPlusTree::_RemoveDuplicate(Transaction& transaction,
 
 	// if it's a duplicate fragment, remove the entry from there
 	if (bplustree_node::LinkType(oldValue) == BPLUSTREE_DUPLICATE_FRAGMENT) {
+		if (bplustree_node::FragmentIndex(oldValue)
+				>= bplustree_node::MaxFragments(fNodeSize)) {
+			FATAL(("_RemoveDuplicate: Invalid fragment index %d in %"
+				B_PRIdOFF ", inode %" B_PRIdOFF "!\n",
+				(int)bplustree_node::FragmentIndex(oldValue), duplicateOffset,
+				fStream->ID()));
+			return B_BAD_DATA;
+		}
+
 		duplicate_array* array = duplicate->FragmentAt(
 			bplustree_node::FragmentIndex(oldValue));
 		int32 arrayCount = array->Count();
@@ -2111,9 +2149,11 @@ BPlusTree::_RemoveKey(bplustree_node* node, uint16 index)
 	uint16 length = 0;
 	uint8* key = node->KeyAt(index, &length);
 	if (key + length + sizeof(off_t) + sizeof(uint16) > (uint8*)node + fNodeSize
+		|| key - node->Keys() + length > node->AllKeyLength()
 		|| length > BPLUSTREE_MAX_KEY_LENGTH) {
-		FATAL(("Key length to long: %s, %u inode %" B_PRIdOFF "\n", key, length,
-			fStream->ID()));
+		FATAL(("Invalid key %u in inode %" B_PRIdOFF ": offset %ld, length %u, "
+			"length of all keys %u\n", index, fStream->ID(),
+			(long)(key - node->Keys()), length, node->AllKeyLength()));
 		fStream->GetVolume()->Panic();
 		return;
 	}
@@ -2397,7 +2437,7 @@ BPlusTree::_ValidateChildren(TreeCheck& check, uint32 level, off_t offset,
 		check.FoundError();
 		return B_OK;
 	}
-	if (level >= fHeader.MaxNumberOfLevels()) {
+	if (level >= fHeader.MaxNumberOfLevels() || level >= check.LevelLimit()) {
 		dprintf("inode %" B_PRIdOFF ": maximum level surpassed at %" B_PRIdOFF
 			"!\n", fStream->ID(), offset);
 		check.FoundError();
@@ -2487,6 +2527,15 @@ BPlusTree::_ValidateChildren(TreeCheck& check, uint32 level, off_t offset,
 				int32 minSize;
 				int32 maxSize;
 				if (isFragmentNode) {
+					if (bplustree_node::FragmentIndex(childOffset)
+							>= bplustree_node::MaxFragments(fNodeSize)) {
+						dprintf("inode %" B_PRIdOFF ": fragment index %d in %"
+							B_PRIdOFF " is invalid!\n", fStream->ID(),
+							(int)bplustree_node::FragmentIndex(childOffset),
+							duplicateOffset);
+						check.FoundError();
+						break;
+					}
 					array = node->FragmentAt(
 						bplustree_node::FragmentIndex(childOffset));
 					minSize = 2;
@@ -2973,7 +3022,13 @@ TreeIterator::Dump()
 bool
 bplustree_header::IsValid() const
 {
+	// BFS writes nodes of BPLUSTREE_NODE_SIZE bytes only, as BeOS did; a node
+	// must fit in a block. Check the sizes from the disk before dividing by
+	// them or subtracting from them (in IsValidLink()): a tree has at least
+	// the header node.
 	return Magic() == BPLUSTREE_MAGIC
+		&& NodeSize() == BPLUSTREE_NODE_SIZE
+		&& MaximumSize() >= NodeSize()
 		&& (RootNode() % NodeSize()) == 0
 		&& IsValidLink(RootNode())
 		&& IsValidLink(FreeNode());
@@ -3017,12 +3072,25 @@ bplustree_node::CountDuplicates(off_t offset, bool isFragment) const
 	// the duplicate fragment handling is currently hard-coded to a node size
 	// of 1024 bytes - with future versions of BFS, this may be a problem
 
+	// The link and the count come from the disk: DuplicateAt() may only be
+	// used for the values within the node, so a damaged array has none.
+	off_t count;
+	off_t maxCount;
 	if (isFragment) {
-		uint32 fragment = (NUM_FRAGMENT_VALUES + 1) * ((uint64)offset & 0x3ff);
+		if (FragmentIndex(offset) >= MaxFragments(BPLUSTREE_NODE_SIZE))
+			return 0;
 
-		return ((off_t*)this)[fragment];
+		uint32 fragment = (NUM_FRAGMENT_VALUES + 1) * FragmentIndex(offset);
+		count = ((off_t*)this)[fragment];
+		maxCount = NUM_FRAGMENT_VALUES;
+	} else {
+		count = OverflowLink();
+		maxCount = NUM_DUPLICATE_VALUES;
 	}
-	return OverflowLink();
+	if (count < 0 || count > maxCount)
+		return 0;
+
+	return count;
 }
 
 
@@ -3143,14 +3211,15 @@ bool
 duplicate_array::_FindInternal(off_t value, int32& index) const
 {
 	int32 min = 0, max = Count() - 1;
-	off_t cmp;
 	while (min <= max) {
 		index = (min + max) / 2;
 
-		cmp = ValueAt(index) - value;
-		if (cmp < 0)
+		// compare instead of subtracting: the difference of two values from
+		// the disk can overflow
+		off_t current = ValueAt(index);
+		if (current < value)
 			min = index + 1;
-		else if (cmp > 0)
+		else if (current > value)
 			max = index - 1;
 		else
 			return true;

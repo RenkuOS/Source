@@ -750,19 +750,16 @@ device_control(void* cookie, uint32 msg, void* params, size_t size)
 
 	switch (msg) {
 		case ISSUE_BT_COMMAND: {
-			// An HCI command is its header and at most 255 bytes of
-			// parameters. The size is the caller's: unchecked, it was the
-			// size of a copy on the kernel stack.
-			uint8 command[HCI_COMMAND_HDR_SIZE + 255];
-			if (size < HCI_COMMAND_HDR_SIZE || size > sizeof(command)) {
+			// an HCI command is at most its header and 255 bytes of
+			// parameters: the size comes from userland, and goes on the stack
+			if (size == 0 || size > HCI_COMMAND_HDR_SIZE + 255) {
 				TRACE("%s: Invalid size control\n", __func__);
 				err = B_BAD_VALUE;
 				break;
 			}
 
-			// Every error leaves through the end of the switch: the device's
-			// lock is held.
-			if (user_memcpy(command, params, size) != B_OK) {
+			void* _params = alloca(size);
+			if (user_memcpy(_params, params, size) != B_OK) {
 				err = B_BAD_ADDRESS;
 				break;
 			}
@@ -774,7 +771,7 @@ device_control(void* cookie, uint32 msg, void* params, size_t size)
 				err = B_NO_MEMORY;
 				break;
 			}
-			snb_put(snbuf, command, size);
+			snb_put(snbuf, _params, size);
 
 			// through the queue: one at a time, as the controller takes them
 			err = send_command(bdev->hdev, snbuf);

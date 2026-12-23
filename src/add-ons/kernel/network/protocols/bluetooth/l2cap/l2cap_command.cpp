@@ -75,9 +75,12 @@ make_l2cap_connection_rsp(uint8& code, uint16 dcid, uint16 scid, uint16 result, 
 }
 
 
+/*!	The options of a configuration request, or of a response that tells the
+	values that would be accepted.
+*/
 net_buffer*
-make_l2cap_configuration_req(uint8& code, uint16 dcid, uint16 flags,
-	uint16* mtu, uint16* flush_timeout, l2cap_qos* flow)
+make_l2cap_configuration_options(uint16* mtu, uint16* flush_timeout,
+	l2cap_qos* flow)
 {
 	NetBufferDeleter<> buffer(gBufferModule->create(128));
 	if (!buffer.IsSet())
@@ -130,6 +133,19 @@ make_l2cap_configuration_req(uint8& code, uint16 dcid, uint16 flags,
 		option->value.access_latency = htole32(flow->access_latency);
 		option->value.delay_variation = htole32(flow->delay_variation);
 	}
+
+	return buffer.Detach();
+}
+
+
+net_buffer*
+make_l2cap_configuration_req(uint8& code, uint16 dcid, uint16 flags,
+	uint16* mtu, uint16* flush_timeout, l2cap_qos* flow)
+{
+	NetBufferDeleter<> buffer(make_l2cap_configuration_options(mtu,
+		flush_timeout, flow));
+	if (!buffer.IsSet())
+		return NULL;
 
 	NetBufferPrepend<l2cap_configuration_req> command(buffer.Get());
 	if (command.Status() != B_OK)
@@ -247,6 +263,13 @@ make_l2cap_information_rsp(uint8& code, uint16 type, uint16 result, uint16 _mtu)
 		case l2cap_information_req::TYPE_CONNECTIONLESS_MTU: {
 			uint16 mtu = htole16(_mtu);
 			gBufferModule->append(buffer.Get(), &mtu, sizeof(mtu));
+			break;
+		}
+		case l2cap_information_req::TYPE_EXTENDED_FEATURES: {
+			// basic mode only: no retransmission, flow control or fixed
+			// channels. Required from L2CAP 1.2 on, even when empty.
+			uint32 features = htole32(0);
+			gBufferModule->append(buffer.Get(), &features, sizeof(features));
 			break;
 		}
 		}

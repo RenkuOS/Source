@@ -8,6 +8,7 @@
 
 
 #include <AutoDeleter.h>
+#include <StorageDefs.h>
 
 #include "IdMap.h"
 #include "Inode.h"
@@ -52,6 +53,10 @@ NFS4Inode::GetChangeInfo(uint64* change, bool attrDir)
 			return result;
 
 		// FATTR4_CHANGE is mandatory
+		if (count < 1 || values[0].fAttribute != FATTR4_CHANGE) {
+			delete[] values;
+			return B_BAD_DATA;
+		}
 		*change = values[0].fData.fValue64;
 		delete[] values;
 
@@ -184,6 +189,10 @@ NFS4Inode::LookUp(const char* name, uint64* change, uint64* fileID,
 			if (result != B_OK)
 				return result;
 
+			if (count < 1 || values[0].fAttribute != FATTR4_CHANGE) {
+				delete[] values;
+				return B_BAD_DATA;
+			}
 			*change = values[0].fData.fValue64;
 			delete[] values;
 		}
@@ -203,6 +212,11 @@ NFS4Inode::LookUp(const char* name, uint64* change, uint64* fileID,
 			return result;
 
 		// FATTR4_FSID is mandatory
+		if (count < 1 || values[0].fAttribute != FATTR4_FSID
+			|| values[0].fData.fPointer == NULL) {
+			delete[] values;
+			return B_BAD_DATA;
+		}
 		FileSystemId* fsid
 			= reinterpret_cast<FileSystemId*>(values[0].fData.fPointer);
 		if (*fsid != fFileSystem->FsId()) {
@@ -287,9 +301,14 @@ NFS4Inode::ReadLink(void* buffer, size_t* length)
 
 		reply.PutFH();
 
-		uint32 size;
-		result = reply.ReadLink(buffer, &size, *length);
-		*length = static_cast<size_t>(size);
+		uint32 size = 0;
+		// Longer links are refused by ReplyInterpreter::ReadLink().
+		size_t maxSize = *length;
+		if (maxSize > B_PATH_NAME_LENGTH)
+			maxSize = B_PATH_NAME_LENGTH;
+		result = reply.ReadLink(buffer, &size, static_cast<uint32>(maxSize));
+		if (result == B_OK)
+			*length = static_cast<size_t>(size);
 
 		return result;
 	} while (true);
@@ -571,7 +590,10 @@ NFS4Inode::CreateFile(const char* name, int mode, int perms, OpenState* state,
 				return result;
 			}
 
-			*fileID = values[0].fData.fValue64;
+			if (count == 0 || values[0].fAttribute != FATTR4_FILEID)
+				*fileID = fFileSystem->AllocFileId();
+			else
+				*fileID = values[0].fData.fValue64;
 
 			delete[] values;
 		} else

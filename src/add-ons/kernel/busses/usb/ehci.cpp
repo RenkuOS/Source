@@ -2746,7 +2746,12 @@ EHCI::InitQueueHead(ehci_qh *queueHead, Pipe *pipe)
 			return B_ERROR;
 	}
 
-	queueHead->endpoint_chars |= (3 << EHCI_QH_CHARS_RL_SHIFT)
+	// The NAK count reload must be 0 for full and low speed endpoints, which
+	// are reached through split transactions (EHCI 1.0, 3.6). Some
+	// controllers, like the ChipIdea core of the Tegra 2, halt the transfers
+	// right away otherwise.
+	uint32 nakReload = pipe->Speed() == USB_SPEED_HIGHSPEED ? 3 : 0;
+	queueHead->endpoint_chars |= (nakReload << EHCI_QH_CHARS_RL_SHIFT)
 		| (pipe->MaxPacketSize() << EHCI_QH_CHARS_MPL_SHIFT)
 		| (pipe->EndpointAddress() << EHCI_QH_CHARS_EPT_SHIFT)
 		| (pipe->DeviceAddress() << EHCI_QH_CHARS_DEV_SHIFT)

@@ -328,11 +328,12 @@ status_t
 Volume::ValidateBlockRun(block_run run)
 {
 	if (run.AllocationGroup() < 0
-		|| run.AllocationGroup() > (int32)AllocationGroups()
+		|| run.AllocationGroup() >= (int32)AllocationGroups()
 		|| run.Start() > (1UL << AllocationGroupShift())
 		|| run.length == 0
 		|| uint32(run.Length() + run.Start())
-				> (1UL << AllocationGroupShift())) {
+				> (1UL << AllocationGroupShift())
+		|| !IsValidBlockRange(ToBlock(run), run.Length())) {
 		Panic();
 		FATAL(("*** invalid run(%d,%d,%d)\n", (int)run.AllocationGroup(),
 			run.Start(), run.Length()));
