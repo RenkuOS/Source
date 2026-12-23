@@ -206,7 +206,11 @@ InstallPackageProcess::RunInternal()
 		// someone else while we are open is ACTIVATED there already. If the
 		// model had not heard of the installation, the state stays as it was
 		// until the next update of the model.
-		SetPackageState(fPackageName, state);
+		// The daemon may also have reported the installation after the state
+		// was saved, while the repositories were refreshed. The model is then
+		// no longer PENDING and already right: leave it alone.
+		if (PackageUtils::State(FindPackageByName(fPackageName)) == PENDING)
+			SetPackageState(fPackageName, state);
 		return B_OK;
 	} catch (BException& ex) {
 		HDERROR("Exception occurred while installing package %s: %s", packageNameString,
