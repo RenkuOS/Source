@@ -2,8 +2,8 @@
  * Copyright 2026, Ian Dumych, idumych@gmail.com.
  * SPDX-License-Identifier: MIT
  */
-#ifndef ZRAM_LZ4_H
-#define ZRAM_LZ4_H
+#ifndef KERNEL_UTIL_LZ4_H
+#define KERNEL_UTIL_LZ4_H
 
 
 /*
@@ -49,4 +49,4 @@ ssize_t lz4_decompress(const void* src, size_t srcSize, void* dst,
 	size_t dstCapacity);
 
 
-#endif	// ZRAM_LZ4_H
+#endif	// KERNEL_UTIL_LZ4_H
