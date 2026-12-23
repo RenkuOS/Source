@@ -85,6 +85,7 @@ enum {
 	/* RenkuOS extensions, kept apart from Haiku's sequential groups */
 	B_ACCELERANT_FLUSH_REGION = 0x10000000,	/* optional */
 	B_ACCELERANT_SET_DAMAGE_REPORTING,		/* optional */
+	B_ACCELERANT_GET_PRESENT_FEEDBACK = 0x10000002,	/* optional */
 
 	B_ACCELERANT_PRIVATE_START = (int)0x80000000
 };
@@ -335,6 +336,16 @@ typedef void (*accelerant_set_damage_reporting)(bool complete);
 	   frame buffer elsewhere may skip copies when nothing was reported.
 	   Until it is called with true, the driver must assume unreported
 	   writes; B_INIT_ACCELERANT starts out that way again. */
+
+typedef struct {
+	uint32		size;				/* sizeof(accelerant_present_feedback) */
+	uint64		sequence;			/* increments per completed flip */
+	bigtime_t	flip_time;			/* system_time() of last flip */
+	bigtime_t	refresh_interval;	/* nominal frame period in microseconds */
+} accelerant_present_feedback;
+
+typedef status_t (*accelerant_get_present_feedback)(
+	accelerant_present_feedback* feedback);
 
 typedef status_t (*set_cursor_shape)(uint16 width, uint16 height,
 	uint16 hotX, uint16 hotY, const uint8* andMask, const uint8* xorMask);

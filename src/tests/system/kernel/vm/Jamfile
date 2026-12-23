@@ -17,11 +17,13 @@ SimpleTest mmap_read_self_test : mmap_read_self_test.cpp ;
 SimpleTest madvise_test : madvise_test.cpp ;
 
 SimpleTest reserved_areas_test : reserved_areas_test.cpp ;
+SimpleTest reserved_area_fallback_test : reserved_area_fallback_test.cpp ;
 SimpleTest resize_area_tests : resize_area_tests.cpp ;
 
 SimpleTest transfer_area_test : transfer_area_test.cpp ;
 SimpleTest fork-mprotect-cow : fork-mprotect-cow.c hugetlbfs-testutils.c ;
 
 SimpleTest set_area_protection_test1 : set_area_protection_test1.cpp ;
+SimpleTest private_protection_cow_test : private_protection_cow_test.cpp ;
 
 SimpleTest tlb_shootdown_test : tlb_shootdown_test.cpp ;

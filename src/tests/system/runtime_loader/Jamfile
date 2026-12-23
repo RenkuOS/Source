@@ -6,3 +6,7 @@ UsePrivateSystemHeaders ;
 SimpleTest hook_test : hook_test.cpp ;
 SimpleTest runtime_loader_printf_test : runtime_loader_printf_test.cpp ;
 SimpleTest preload_missing_test : preload_missing_test.c ;
+
+# test_tls_stress.sh builds these with the native gcc, too
+SimpleTest tls_stress_test : tls_stress_test.c ;
+Addon tls_stress_module.so : tls_stress_module.c ;

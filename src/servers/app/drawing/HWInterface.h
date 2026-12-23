@@ -130,6 +130,9 @@ public:
 	virtual sem_id				RetraceSemaphore() = 0;
 	virtual status_t			WaitForRetrace(
 									bigtime_t timeout = B_INFINITE_TIMEOUT) = 0;
+	virtual status_t			GetPresentFeedback(
+									accelerant_present_feedback* feedback)
+									{ return B_NOT_SUPPORTED; }
 
 	virtual status_t			SetDPMSMode(uint32 state) = 0;
 	virtual uint32				DPMSMode() = 0;

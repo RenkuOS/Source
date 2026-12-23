@@ -345,7 +345,19 @@ Volume::InitPackages(Listener* listener)
 
 	// First boot processing requested by a magic file left by the OS installer?
 	BEntry flagFileEntry(&adminDirectory, kFirstBootProcessingNeededFileName);
-	if (createdAdminDirectory || flagFileEntry.Exists()) {
+	bool firstBootProcessing = createdAdminDirectory || flagFileEntry.Exists();
+
+	// Run the post-install scripts queued by commits that could only take
+	// effect after a reboot -- unless an old state was booted, which doesn't
+	// have their packages. First boot processing runs all post-install
+	// scripts anyway (the installer copies the queue of the system it
+	// cloned), so then the queue is just dropped.
+	if (firstBootProcessing)
+		_RunQueuedScripts(false);
+	else if (fLatestState == fActiveState)
+		_RunQueuedScripts(true);
+
+	if (firstBootProcessing) {
 		INFORM("Volume::InitPackages Requesting delayed first boot processing "
 			"for packages dir %s.\n", BPath(&packagesDirectory).Path());
 		if (flagFileEntry.Exists())
@@ -1142,14 +1154,19 @@ Volume::_InitLatestStateFromActivatedPackages()
 			RETURN_ERROR(B_BAD_DATA);
 		}
 
+		// A missing package means a commit was cut short. packagefs then
+		// activates every package in the directory, so we must assume the
+		// same, or the next activation file would leave out the packages the
+		// cut-short commit had already moved in.
 		Package* package = fLatestState->FindPackage(packageName);
-		if (package != NULL) {
-			fLatestState->SetPackageActive(package, true);
-			fChangeCount++;
-		} else {
+		if (package == NULL) {
 			WARN("Package \"%s\" from activation file not in packages "
 				"directory.\n", packageName);
+			RETURN_ERROR(B_ENTRY_NOT_FOUND);
 		}
+
+		fLatestState->SetPackageActive(package, true);
+		fChangeCount++;
 
 		packageName = packageNameEnd + 1;
 	}
@@ -1233,8 +1250,14 @@ Volume::_GetActivePackages(int fd)
 }
 
 
+/*!	Runs the queued post-install scripts, if \a run, and removes them from
+	the queue. Each is removed before it runs, so that one that hangs or
+	reboots doesn't run again at every boot. A package queued twice (e.g.
+	installed, then updated) has two links to the same script, which then
+	runs only once -- the version of the now active package.
+*/
 void
-Volume::_RunQueuedScripts()
+Volume::_RunQueuedScripts(bool run)
 {
 	BDirectory adminDirectory;
 	status_t error = _OpenPackagesSubDirectory(
@@ -1248,29 +1271,44 @@ Volume::_RunQueuedScripts()
 		return;
 
 	// enumerate all the symlinks in the queued scripts directory
+	BStringList scriptsRun;
 	BEntry scriptEntry;
 	while (scriptsDirectory.GetNextEntry(&scriptEntry, false) == B_OK) {
+		// get the path of the script the symlink points to
 		BPath scriptPath;
-		scriptEntry.GetPath(&scriptPath);
-		error = scriptPath.InitCheck();
+		error = BEntry(&scriptsDirectory, scriptEntry.Name(), true)
+			.GetPath(&scriptPath);
 		if (error != B_OK) {
-			INFORM("failed to get path of post-installation script \"%s\"\n",
-				strerror(error));
+			INFORM("failed to get path of post-installation script \"%s\": "
+				"%s\n", scriptEntry.Name(), strerror(error));
+		}
+
+		error = scriptEntry.Remove();
+		if (error != B_OK) {
+			INFORM("removing queued post-install script \"%s\" failed, not "
+				"running it: %s\n", scriptPath.Path(), strerror(error));
 			continue;
 		}
 
+		if (!run || scriptPath.InitCheck() != B_OK
+			|| scriptsRun.HasString(scriptPath.Path())) {
+			continue;
+		}
+		scriptsRun.Add(scriptPath.Path());
+
+		// Get the removal on disk before running the script, or a reset
+		// while it runs brings the link back. (Syncing the directory node
+		// wouldn't commit BFS's journal.)
+		sync();
+
+		INFORM("running queued post-installation script \"%s\"\n",
+			scriptPath.Path());
 		errno = 0;
 		int result = system(scriptPath.Path());
 		if (result != 0) {
 			INFORM("running post-installation script \"%s\" "
-				"failed: %d (errno: %s)\n", scriptPath.Leaf(), errno, strerror(errno));
-		}
-
-		// remove the symlink, now that we've run the post-installation script
-		error = scriptEntry.Remove();
-		if (error != B_OK) {
-			INFORM("removing queued post-install script failed \"%s\"\n",
-				strerror(error));
+				"failed: %d (errno: %s)\n", scriptPath.Leaf(), result,
+				strerror(errno));
 		}
 	}
 }

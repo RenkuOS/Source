@@ -12,6 +12,14 @@
 #include <SupportDefs.h>
 #include <string.h>
 
+#if defined(__aarch64__)
+	// GCC's arm_neon.h trips -Werror=narrowing in C++
+#	pragma GCC diagnostic push
+#	pragma GCC diagnostic ignored "-Wnarrowing"
+#	include <arm_neon.h>
+#	pragma GCC diagnostic pop
+#endif
+
 class BRect;
 
 
@@ -37,33 +45,45 @@ union pixel32 {
 };
 
 // blend_line32
+// Blends the color \a r, \a g, \a b with alpha \a a over \a pixels 32 bit
+// pixels in place (B_ALPHA_OVERLAY): each color channel becomes
+// ((d * (255 - a)) >> 8) + ((c * a) >> 8). The alpha byte is set to 255, as
+// in the other B_ALPHA_OVERLAY paths (BLEND16, ASSIGN_ALPHA_PO), which treat
+// the destination as opaque.
 static inline void
 blend_line32(uint8* buffer, int32 pixels, uint8 r, uint8 g, uint8 b, uint8 a)
 {
-	pixel32 p;
-
 	r = (r * a) >> 8;
 	g = (g * a) >> 8;
 	b = (b * a) >> 8;
 	a = 255 - a;
 
-	uint8 tempBuffer[pixels * 4];
-
-	uint8* t = tempBuffer;
-	uint8* s = buffer;
-
-	for (int32 i = 0; i < pixels; i++) {
-		p.data32 = *(uint32*)s;
-
-		t[0] = ((p.data8[0] * a) >> 8) + b;
-		t[1] = ((p.data8[1] * a) >> 8) + g;
-		t[2] = ((p.data8[2] * a) >> 8) + r;
-
-		t += 4;
-		s += 4;
+#if defined(__aarch64__)
+	// 8 pixels at a time, de-interleaved into B, G, R and A lanes; the same
+	// arithmetic as the loop below
+	const uint8x8_t factor = vdup_n_u8(a);
+	const uint8x8_t blue = vdup_n_u8(b);
+	const uint8x8_t green = vdup_n_u8(g);
+	const uint8x8_t red = vdup_n_u8(r);
+	const uint8x8_t opaque = vdup_n_u8(255);
+	for (; pixels >= 8; pixels -= 8) {
+		uint8x8x4_t p = vld4_u8(buffer);
+		p.val[0] = vadd_u8(vshrn_n_u16(vmull_u8(p.val[0], factor), 8), blue);
+		p.val[1] = vadd_u8(vshrn_n_u16(vmull_u8(p.val[1], factor), 8), green);
+		p.val[2] = vadd_u8(vshrn_n_u16(vmull_u8(p.val[2], factor), 8), red);
+		p.val[3] = opaque;
+		vst4_u8(buffer, p);
+		buffer += 32;
 	}
+#endif
 
-	memcpy(buffer, tempBuffer, pixels * 4);
+	for (; pixels > 0; pixels--) {
+		buffer[0] = ((buffer[0] * a) >> 8) + b;
+		buffer[1] = ((buffer[1] * a) >> 8) + g;
+		buffer[2] = ((buffer[2] * a) >> 8) + r;
+		buffer[3] = 255;
+		buffer += 4;
+	}
 }
 
 void align_rect_to_pixels(BRect* rect);

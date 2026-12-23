@@ -263,29 +263,58 @@ static const display_mode kScaledHighDPIModes[] = {
 /*!	Returns whether the EDID the mode list is built from is that of a
 	high-DPI internal panel. Only then is a smaller mode scaled by the panel
 	fitter; an external monitor would be sent the nominal timings directly.
+	\a edidPort is the port the EDID was read from, or NULL for the EDID the
+	VESA BIOS gave at boot.
 */
 static bool
-edid_is_high_dpi_internal_panel()
+edid_is_high_dpi_internal_panel(Port* edidPort)
 {
-	const display_timing& panel = gInfo->shared_info->panel_timing;
-	if (!gInfo->has_edid || !gInfo->shared_info->got_vbt
-		|| panel.h_display < 3000) {
+	if (!gInfo->has_edid)
 		return false;
-	}
 
 	// The first detailed timing is the preferred, native one.
+	const edid1_detailed_timing* native = NULL;
 	for (uint32 i = 0; i < EDID1_NUM_DETAILED_MONITOR_DESC; i++) {
 		const edid1_detailed_monitor& monitor
 			= gInfo->edid_info.detailed_monitor[i];
-		if (monitor.monitor_desc_type != EDID1_IS_DETAILED_TIMING)
-			continue;
-
-		const edid1_detailed_timing& timing = monitor.data.detailed_timing;
-		return timing.h_active == panel.h_display
-			&& timing.v_active == panel.v_display;
+		if (monitor.monitor_desc_type == EDID1_IS_DETAILED_TIMING) {
+			native = &monitor.data.detailed_timing;
+			break;
+		}
 	}
+	if (native == NULL || native->h_active < 3000)
+		return false;
 
-	return false;
+	// Ask the port, as its SetDisplayMode() does before it scales: the VBT
+	// panel timing can be a placeholder (1366x768 on a Dell XPS 15 9560 with
+	// a 3840x2160 panel).
+	if (edidPort != NULL)
+		return edidPort->IsInternalPanel();
+
+	// Without the port, the EDID is the panel's if the VBT has its size.
+	const display_timing& panel = gInfo->shared_info->panel_timing;
+	return gInfo->shared_info->got_vbt
+		&& native->h_active == panel.h_display
+		&& native->v_active == panel.v_display;
+}
+
+
+/*!	Returns whether \a panelPort is the only display. The mode set gives
+	every port in gInfo->ports (the ones found connected) the same mode, and
+	only the panel scales a smaller one; a monitor next to it would be sent
+	the nominal timings. Without the port, allow at most one display.
+*/
+static bool
+is_only_display(Port* panelPort)
+{
+	uint32 count = 0;
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] == NULL)
+			continue;
+		if (panelPort != NULL ? gInfo->ports[i] != panelPort : ++count > 1)
+			return false;
+	}
+	return true;
 }
 
 
@@ -330,6 +359,8 @@ create_mode_list(void)
 {
 	CALLED();
 
+	Port* edidPort = NULL;
+
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
 		if (gInfo->ports[i] == NULL)
 			continue;
@@ -337,6 +368,7 @@ create_mode_list(void)
 		status_t status = gInfo->ports[i]->GetEDID(&gInfo->edid_info);
 		if (status == B_OK) {
 			gInfo->has_edid = true;
+			edidPort = gInfo->ports[i];
 			break;
 		}
 	}
@@ -392,7 +424,8 @@ create_mode_list(void)
 		// Otherwise return the 'real' list of modes
 		const display_mode* scaledModes = NULL;
 		uint32 scaledModeCount = 0;
-		if (edid_is_high_dpi_internal_panel()) {
+		if (edid_is_high_dpi_internal_panel(edidPort)
+			&& is_only_display(edidPort)) {
 			scaledModes = kScaledHighDPIModes;
 			scaledModeCount = B_COUNT_OF(kScaledHighDPIModes);
 		}
@@ -986,6 +1019,40 @@ set_monitor_brightness(float brightness)
 }
 
 
+// On Lynx Point (Haswell) PCH, firmware such as Apple EFI may leave backlight
+// PWM driven by the CPU registers with BLM_PCH_OVERRIDE_ENABLE cleared, in
+// which case writes to BLC_PWM_PCH_CTL2 are ignored by the hardware. Hand off
+// the current CPU duty cycle to the PCH override register and disable the CPU
+// PWM enable bit so native PCH backlight control takes effect.
+static void
+intel_lpt_ensure_pch_override()
+{
+	if (gInfo->shared_info->pch_info != INTEL_PCH_LPT)
+		return;
+
+	uint32 pchCtl1 = read32(BLC_PWM_PCH_CTL1);
+	uint32 cpuCtl2 = read32(PCH_BLC_PWM_CTL2);
+	if ((pchCtl1 & BLM_PCH_PWM_ENABLE) != 0
+		&& (pchCtl1 & BLM_PCH_OVERRIDE_ENABLE) == 0
+		&& (cpuCtl2 & BLM_CPU_PWM_ENABLE) != 0) {
+		uint32 pchCtl2 = read32(BLC_PWM_PCH_CTL2);
+		uint32 pchPeriod = pchCtl2 >> 16;
+		if (pchPeriod == 0)
+			return;
+		uint32 cpuDuty = read32(PCH_BLC_PWM_CTL) & 0xffff;
+		if (cpuDuty > pchPeriod)
+			cpuDuty = pchPeriod;
+		TRACE("LPT backlight in CPU mode (pchCtl1=%#" B_PRIx32
+			", pchCtl2=%#" B_PRIx32 ", cpuCtl2=%#" B_PRIx32
+			", cpuDuty=%#" B_PRIx32 "), switching to PCH override\n",
+			pchCtl1, pchCtl2, cpuCtl2, cpuDuty);
+		write32(BLC_PWM_PCH_CTL2, (pchCtl2 & 0xffff0000) | cpuDuty);
+		write32(BLC_PWM_PCH_CTL1, pchCtl1 | BLM_PCH_OVERRIDE_ENABLE);
+		write32(PCH_BLC_PWM_CTL2, cpuCtl2 & ~BLM_CPU_PWM_ENABLE);
+	}
+}
+
+
 status_t
 intel_set_brightness(float brightness)
 {
@@ -1000,6 +1067,8 @@ intel_set_brightness(float brightness)
 			return set_monitor_brightness(brightness);
 	}
 
+	intel_lpt_ensure_pch_override();
+
 	// The "duty cycle" is a proportion of the period (0 = backlight off,
 	// period = maximum brightness).
 	// Additionally we don't want it to be completely 0 here, because then
@@ -1009,6 +1078,8 @@ intel_set_brightness(float brightness)
 
 	if (gInfo->shared_info->pch_info >= INTEL_PCH_CNP) {
 		uint32_t period = read32(intel_get_backlight_register(true));
+		if (period == 0)
+			return B_UNSUPPORTED;
 
 		uint32_t duty = (uint32_t)(period * brightness);
 		duty = std::max(duty, (uint32_t)gInfo->shared_info->min_brightness);
@@ -1016,6 +1087,8 @@ intel_set_brightness(float brightness)
 		write32(intel_get_backlight_register(false), duty);
 	} else if (gInfo->shared_info->pch_info >= INTEL_PCH_LPT) {
 		uint32_t period = read32(intel_get_backlight_register(true)) >> 16;
+		if (period == 0)
+			return B_UNSUPPORTED;
 
 		uint32_t duty = (uint32_t)(period * brightness) & 0xffff;
 		duty = std::max(duty, (uint32_t)gInfo->shared_info->min_brightness);
@@ -1084,6 +1157,8 @@ intel_get_brightness(float* brightness)
 		}
 	}
 
+	intel_lpt_ensure_pch_override();
+
 	uint32_t duty;
 	uint32_t period;
 
@@ -1115,6 +1190,9 @@ intel_get_brightness(float* brightness)
 			duty >>= 1;
 		}
 	}
+	if (period == 0)
+		return B_UNSUPPORTED;
+
 	*brightness = (float)duty / period;
 
 	return B_OK;
