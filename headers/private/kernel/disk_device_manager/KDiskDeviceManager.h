@@ -120,6 +120,8 @@ private:
 
 	bool _AddDevice(KDiskDevice *device);
 	bool _RemoveDevice(KDiskDevice *device);
+	bool _UnmountVolumes(KDiskDevice *device);
+		// the device must be write locked
 
 	status_t _Scan(const char *path);
 	status_t _ScanPartition(KPartition *partition, bool async,
