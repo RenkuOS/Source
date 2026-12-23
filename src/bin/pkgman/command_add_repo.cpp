@@ -8,8 +8,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <Directory.h>
 #include <Entry.h>
 #include <Errors.h>
+#include <Path.h>
 #include <StringList.h>
 #include <SupportDefs.h>
 #include <Url.h>
@@ -115,10 +117,20 @@ AddRepoCommand::Execute(int argc, const char* const* argv)
 			DIE(result, "request for adding repository \"%s\" failed",
 				repoURLs[i]);
 		}
-		BStringList existingNames;
-		result = roster.GetRepositoryNames(existingNames);
+		// the configurations already in the location written to
+		BPath configDirectoryPath;
+		result = asUserRepository
+			? roster.GetUserRepositoryConfigPath(&configDirectoryPath, true)
+			: roster.GetCommonRepositoryConfigPath(&configDirectoryPath, true);
 		if (result != B_OK)
-			DIE(result, "failed to get the list of repositories");
+			DIE(result, "failed to get the repository configuration directory");
+		BStringList existingNames;
+		BDirectory configDirectory(configDirectoryPath.Path());
+		BEntry existingEntry;
+		while (configDirectory.GetNextEntry(&existingEntry) == B_OK) {
+			if (!existingNames.Add(existingEntry.Name()))
+				DIE(B_NO_MEMORY, "failed to get the list of repositories");
+		}
 
 		AddRepositoryRequest addRequest(context, repoURLs[i], asUserRepository);
 		result = addRequest.Process(true);
@@ -145,7 +157,7 @@ AddRepoCommand::Execute(int argc, const char* const* argv)
 			// Don't leave a repository behind that has no cache. One that
 			// was overwritten has lost its old configuration already.
 			if (!existingNames.HasString(repoName)) {
-				BEntry entry(repoConfig.Entry());
+				BEntry entry(&configDirectory, repoName.String());
 				entry.Remove();
 			}
 			if (result != B_CANCELED) {
