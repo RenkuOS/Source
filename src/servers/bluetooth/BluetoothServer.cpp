@@ -36,6 +36,7 @@ static const uint32 kMsgResetDevice = 'rsDv';
 static const uint32 kMsgResetTimeout = 'rsTo';
 static const uint32 kMsgSetConnectable = 'stCn';
 static const uint32 kMsgAllowRoleSwitch = 'alRs';
+static const uint32 kMsgSetUpController = 'stUp';
 #include "Debug.h"
 #include "DeskbarReplicant.h"
 #include "LocalDeviceImpl.h"
@@ -238,6 +239,16 @@ void BluetoothServer::MessageReceived(BMessage* message)
 			TRACE_BT("BluetoothServer: HCI_Reset timed out for id=%" B_PRId32
 				", scheduling device setup\n", lDeviceImpl->GetID());
 			_ScheduleDeviceSetup(lDeviceImpl->GetID());
+			return;
+		}
+
+		case kMsgSetUpController:
+		{
+			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
+			int32 step;
+			if (lDeviceImpl != NULL
+				&& message->FindInt32("step", &step) == B_OK)
+				lDeviceImpl->SetUpController(step);
 			return;
 		}
 
@@ -504,12 +515,29 @@ BluetoothServer::_AddLocalDevice(const char* path)
 void
 BluetoothServer::_ScheduleDeviceSetup(hci_id id)
 {
+	// Steps are sent one at a time, a bit later each. Simple pairing is
+	// set up before the controller can be connected to.
+	static const int32 kSetUpSteps[] = {
+		LocalDeviceImpl::kSetUpReadVersion,
+		LocalDeviceImpl::kSetUpEventMask,
+		LocalDeviceImpl::kSetUpSimplePairing
+	};
+	bigtime_t delay = 500000;
+	for (size_t i = 0; i < B_COUNT_OF(kSetUpSteps); i++) {
+		BMessage setUp(kMsgSetUpController);
+		setUp.AddInt32("hci_id", id);
+		setUp.AddInt32("step", kSetUpSteps[i]);
+		BMessageRunner::StartSending(be_app_messenger, &setUp, delay, 1);
+		delay += 250000;
+	}
 	BMessage connectable(kMsgSetConnectable);
 	connectable.AddInt32("hci_id", id);
-	BMessageRunner::StartSending(be_app_messenger, &connectable, 500000, 1);
+	BMessageRunner::StartSending(be_app_messenger, &connectable,
+		delay + 500000, 1);
 	BMessage roleSwitch(kMsgAllowRoleSwitch);
 	roleSwitch.AddInt32("hci_id", id);
-	BMessageRunner::StartSending(be_app_messenger, &roleSwitch, 1000000, 1);
+	BMessageRunner::StartSending(be_app_messenger, &roleSwitch,
+		delay + 1000000, 1);
 }
 
 

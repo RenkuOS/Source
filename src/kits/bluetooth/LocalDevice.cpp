@@ -580,9 +580,16 @@ LocalDevice::_EnableSimplePairing()
 		B_HOST_TO_LENDIAN_INT64(0x1c7f1fffffffffffULL), NULL, fHid,
 		fMessenger);
 
-	return SingleParameterCommandRequest<struct simplePairingMode_t, uint8>
+	status_t status
+		= SingleParameterCommandRequest<struct simplePairingMode_t, uint8>
 		(OGF_CONTROL_BASEBAND, OCF_WRITE_SIMPLE_PAIRING_MODE, 1, NULL,
 		fHid, fMessenger);
+
+	// The server turns it on before devices can connect. With one
+	// connected, the controller refuses the command: simple pairing is on.
+	if (status == BT_COMMAND_DISALLOWED)
+		return B_OK;
+	return status;
 }
 
 

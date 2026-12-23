@@ -101,6 +101,14 @@ public:
 	bool		IsDiscoverable() const { return fDiscoverable; }
 	void		RequestRemoteName(ServerRemoteDevice* rd);
 	void		AllowRoleSwitch();
+
+	// steps of the set-up of a controller, a while apart from each other
+	enum {
+		kSetUpReadVersion = 0,
+		kSetUpEventMask,
+		kSetUpSimplePairing
+	};
+	void		SetUpController(int32 step);
 	void SetConnEncryption(uint16 handle, bool encryption_enabled);
 	void		UserConfirmationReply(bdaddr_t address, bool accept);
 

@@ -1820,6 +1820,73 @@ LocalDeviceImpl::SetConnectable(bool discoverable)
 }
 
 
+/*!	One step of the set-up of the controller. Secure Simple Pairing came
+	with Bluetooth 2.1 (LMP version 4), and its events have to be added to
+	the default event mask. libbluetooth's LocalDevice does the same when an
+	application uses the controller, but the controller refuses to turn on
+	simple pairing once a device is connected (Command Disallowed): it is
+	done here before the controller can be connected to.
+*/
+void
+LocalDeviceImpl::SetUpController(int32 step)
+{
+	if (step == kSetUpReadVersion) {
+		size_t size;
+		void* command = buildReadLocalVersionInformation(&size);
+		if (command == NULL)
+			return;
+
+		BMessage* request = new BMessage;
+		request->AddInt16("eventExpected", HCI_EVENT_CMD_COMPLETE);
+		request->AddInt16("opcodeExpected",
+			PACK_OPCODE(OGF_INFORMATIONAL_PARAM, OCF_READ_LOCAL_VERSION));
+		AddWantedEvent(request);
+		if (fHCIDelegate->IssueCommand(command, size) == B_ERROR)
+			ClearWantedEvent(request);
+		free(command);
+		return;
+	}
+
+	int8 lmpVersion;
+	if (fProperties->FindInt8("lmp_version", &lmpVersion) != B_OK
+		|| lmpVersion < 4) {
+		TRACE_BT("LocalDeviceImpl: %s: no simple pairing\n", __FUNCTION__);
+		return;
+	}
+
+	BMessage* request = new BMessage;
+	request->AddInt16("eventExpected", HCI_EVENT_CMD_COMPLETE);
+
+	status_t status;
+	if (step == kSetUpEventMask) {
+		// the default of the version 2.0, and the IO capability request and
+		// response, user confirmation, passkey request, remote OOB data,
+		// pairing complete, extended inquiry result, passkey notification,
+		// keypress notification and remote host features events
+		BluetoothCommand<typed_command(hci_cp_set_event_mask)>
+			command(OGF_CONTROL_BASEBAND, OCF_SET_EVENT_MASK);
+		command->mask = B_HOST_TO_LENDIAN_INT64(0x1c7f1fffffffffffULL);
+		request->AddInt16("opcodeExpected",
+			PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_SET_EVENT_MASK));
+		AddWantedEvent(request);
+		status = fHCIDelegate->IssueCommand(command.Data(), command.Size());
+	} else {
+		BluetoothCommand<typed_command(hci_cp_write_simple_pairing_mode)>
+			command(OGF_CONTROL_BASEBAND, OCF_WRITE_SIMPLE_PAIRING_MODE);
+		command->mode = 1;
+		request->AddInt16("opcodeExpected",
+			PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_WRITE_SIMPLE_PAIRING_MODE));
+		AddWantedEvent(request);
+		status = fHCIDelegate->IssueCommand(command.Data(), command.Size());
+	}
+
+	if (status == B_ERROR) {
+		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
+		ClearWantedEvent(request);
+	}
+}
+
+
 void
 LocalDeviceImpl::AllowRoleSwitch()
 {
