@@ -5,6 +5,7 @@
 
 #include "SimpleLayouter.h"
 
+#include <float.h>
 #include <math.h>
 
 #include <LayoutUtils.h>
@@ -16,6 +17,16 @@
 #ifdef HAIKU_TARGET_PLATFORM_LIBBE_TEST
 #	define lround(x)	(long)floor((x) + 0.5)
 #endif
+
+
+// Weights can come from an archive (of a group or split layout, read by any
+// team that unarchives it): one that is negative, infinite or not a number
+// counts as 0. ComplexLayouter::SetWeight() counts negative ones as 0 too.
+static double
+usable_weight(float weight)
+{
+	return weight > 0 && weight <= FLT_MAX ? weight : 0;
+}
 
 
 // ElementLayoutInfo
@@ -289,19 +300,12 @@ SimpleLayouter::_CalculateSumWeight(BList& elementInfos)
 	double scale = 0;
 	for (int32 i = 0; i < count; i++) {
 		ElementInfo* info = (ElementInfo*)elementInfos.ItemAt(i);
-		scale += info->weight;
+		scale += usable_weight(info->weight);
 	}
 
 	int64 weight = 0;
 
-	if (scale == 0) {
-		// The weight sum is 0: We assign each info a temporary weight of 1.
-		for (int32 i = 0; i < count; i++) {
-			ElementInfo* info = (ElementInfo*)elementInfos.ItemAt(i);
-			info->tempWeight = 1;
-			weight += info->tempWeight;
-		}
-	} else {
+	if (scale > 0) {
 		// We scale the weights so that their sum is about 100000. This should
 		// give us ample resolution. If possible make the scale integer, so that
 		// integer weights will produce exact results.
@@ -312,7 +316,18 @@ SimpleLayouter::_CalculateSumWeight(BList& elementInfos)
 
 		for (int32 i = 0; i < count; i++) {
 			ElementInfo* info = (ElementInfo*)elementInfos.ItemAt(i);
-			info->tempWeight = (int64)(info->weight * scale);
+			info->tempWeight = (int64)(usable_weight(info->weight) * scale);
+			weight += info->tempWeight;
+		}
+	}
+
+	if (weight == 0) {
+		// The weight sum is 0, or the weights are so small that they round
+		// to 0. The sum is a divisor: we assign each info a temporary weight
+		// of 1.
+		for (int32 i = 0; i < count; i++) {
+			ElementInfo* info = (ElementInfo*)elementInfos.ItemAt(i);
+			info->tempWeight = 1;
 			weight += info->tempWeight;
 		}
 	}

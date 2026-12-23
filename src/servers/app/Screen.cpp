@@ -92,8 +92,10 @@ Screen::SetMode(const display_mode& mode)
 {
 	display_mode current;
 	GetMode(current);
-	if (!memcmp(&mode, &current, sizeof(display_mode)))
+	if (!memcmp(&mode, &current, sizeof(display_mode))
+		&& !fHWInterface->ModeSetPending()) {
 		return B_OK;
+	}
 
 	gBitmapManager->SuspendOverlays();
 

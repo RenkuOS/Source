@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: MIT
  */
 
-/*!	Checks that app_server's B_ALPHA_COMPOSITE fast paths for FillRect(),
-	unscaled DrawBitmap() and DrawTiledBitmap() (and the B_OP_COPY bitmap
-	ones) produce the same pixels as its generic AGG path.
+/*!	Checks that app_server's B_ALPHA_COMPOSITE fast paths for FillRect()
+	(also with B_ALPHA_COMPOSITE_CLEAR), unscaled DrawBitmap() and
+	DrawTiledBitmap() (and the B_OP_COPY bitmap ones) produce the same pixels
+	as its generic AGG path.
 
 	The same random scene is drawn twice into offscreen B_RGBA32 bitmaps that
 	start with the same random pixels (random destination alpha): once with
@@ -25,6 +26,11 @@
 	Run it on an app_server without the fast paths as well: there both runs
 	use the generic path, which shows that the transforms themselves change
 	nothing. The printed hashes must also match between the two servers.
+	That comparison is what checks changes to the generic path itself: the
+	SIMD translucent solid fill (blend_hline_alpha_pc_solid()) and the
+	bilinear filter that skips taps of weight 0, which the scenes reach with
+	translucent FillRect() calls and with one pixel wide or tall bitmap
+	slices stretched along one axis (as ShadowBlur draws its edges).
 */
 
 
@@ -150,9 +156,15 @@ fill_destination(BBitmap* bitmap)
 	uint8* bits = (uint8*)bitmap->Bits();
 	for (size_t i = 0; i < bitmap->BitsLength(); i++)
 		bits[i] = (uint8)random_value();
-	// make fully opaque and fully transparent destinations common too
+	// make fully opaque and fully transparent destinations common too, in
+	// runs, so that the SIMD paths see whole groups of them
+	int32 run = 0;
+	uint32 pick = 0;
 	for (size_t i = 3; i < bitmap->BitsLength(); i += 4) {
-		uint32 pick = random_value() % 4;
+		if (run-- <= 0) {
+			run = random_range(1, 24);
+			pick = random_value() % 4;
+		}
 		if (pick == 0)
 			bits[i] = 0;
 		else if (pick == 1)
@@ -190,8 +202,10 @@ draw_ops(BView* view, BBitmap** sources, int32 count, int32 shift,
 		sOpCount++;
 		int32 left = random_range(-20, kSize + 4) - shift;
 		int32 top = random_range(-20, kSize + 4) - shift;
-		uint32 op = random_value() % 6;
-		bool copy = copyOps && op >= 2 && random_value() % 4 == 0
+		uint32 op = random_value() % 8;
+		// clears and strips stay in B_OP_ALPHA: scaled B_OP_COPY has its
+		// own bilinear path for untransformed views only
+		bool copy = copyOps && op >= 2 && op <= 5 && random_value() % 4 == 0
 			&& (op >= 4 || sCopyNonTiled);
 		if (copy)
 			view->SetDrawingMode(B_OP_COPY);
@@ -252,6 +266,56 @@ draw_ops(BView* view, BBitmap** sources, int32 count, int32 shift,
 				snprintf(sOpName, sizeof(sOpName), "DrawTiledBitmap %s %"
 					B_PRId32 "x%" B_PRId32 " phase %d,%d", mode, width, height,
 					(int)phase.x, (int)phase.y);
+				break;
+			}
+			case 6:
+			{
+				// canvas clearRect(), as WebKit sends it
+				BRect rect(left, top, left + random_range(0, 60),
+					top + random_range(0, 60));
+				// CLEAR ignores the color: transparent and translucent ones
+				// must not take a different path than opaque ones
+				rgb_color color = random_color();
+				if (random_value() % 4 == 0)
+					color.alpha = 128;
+				view->SetHighColor(color);
+				view->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_COMPOSITE_CLEAR);
+				view->FillRect(rect);
+				view->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_COMPOSITE);
+				snprintf(sOpName, sizeof(sOpName), "FillRect clear alpha %d",
+					color.alpha);
+				break;
+			}
+			case 7:
+			{
+				// a one pixel slice stretched along one axis, bilinear
+				BBitmap* source = sources[random_value() % kSourceCount];
+				BRect bounds = source->Bounds();
+				bool horizontal = (random_value() & 1) != 0;
+				BRect sourceRect;
+				BRect destination;
+				if (horizontal) {
+					int32 x = random_range(0, bounds.IntegerWidth());
+					sourceRect.Set(x, random_range(0, bounds.IntegerHeight()),
+						x, 0);
+					sourceRect.bottom = random_range((int32)sourceRect.top,
+						bounds.IntegerHeight());
+					destination.Set(left, top, left + random_range(1, 80),
+						top + sourceRect.IntegerHeight());
+				} else {
+					int32 y = random_range(0, bounds.IntegerHeight());
+					sourceRect.Set(random_range(0, bounds.IntegerWidth()), y,
+						0, y);
+					sourceRect.right = random_range((int32)sourceRect.left,
+						bounds.IntegerWidth());
+					destination.Set(left, top,
+						left + sourceRect.IntegerWidth(),
+						top + random_range(1, 80));
+				}
+				view->DrawBitmap(source, sourceRect, destination,
+					B_FILTER_BITMAP_BILINEAR);
+				snprintf(sOpName, sizeof(sOpName), "DrawBitmap %s strip %s",
+					horizontal ? "horizontal" : "vertical", mode);
 				break;
 			}
 		}
