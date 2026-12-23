@@ -1087,28 +1087,30 @@ is_empty_transaction_directory(BDirectory& directory)
 }
 
 
-/*!	Removes everything from the transaction directory \a directory that the
-	next attempt can't reuse: all but its lock file and finished downloads
-	(copies of local packages, for one). Returns whether a download is left.
+/*!	Removes what the next attempt can't reuse from the directory of
+	\a transaction, which failed before its commit: the copies of local
+	packages, and empty files. Finished downloads stay.
+	Returns whether anything but the lock file is left.
 */
 static bool
-keep_only_finished_downloads(BDirectory& directory)
+remove_unusable_files(BPackageManager::Transaction& transaction)
 {
-	bool kept = false;
+	BDirectory& directory = transaction.TransactionDirectory();
+	const BStringList& cloned = transaction.ClonedFiles();
+	for (int32 i = 0; i < cloned.CountStrings(); i++)
+		BEntry(&directory, cloned.StringAt(i)).Remove();
+
 	directory.Rewind();
 	BEntry entry;
 	while (directory.GetNextEntry(&entry) == B_OK) {
-		if (strcmp(entry.Name(), PACKAGES_DIRECTORY_TRANSACTION_LOCK_FILE)
-				== 0) {
-			continue;
-		}
-		BNode node(&entry);
-		if (node.InitCheck() == B_OK && FetchUtils::IsDownloadCompleted(node))
-			kept = true;
-		else
+		off_t size;
+		if (strcmp(entry.Name(), PACKAGES_DIRECTORY_TRANSACTION_LOCK_FILE) != 0
+			&& entry.GetSize(&size) == B_OK && size == 0) {
 			entry.Remove();
+		}
 	}
-	return kept;
+
+	return !is_empty_transaction_directory(directory);
 }
 
 
@@ -1117,7 +1119,7 @@ BPackageManager::_ApplyPackageChanges(bool fromMostSpecific,
 	bool optionalReinstalls)
 {
 	// A transaction that fails before its commit keeps its directory with the
-	// finished downloads in it: the next attempt reuses (moves) them.
+	// downloads in it: the next attempt reuses (moves) them.
 	try {
 		int32 count = fInstalledRepositories.CountItems();
 		if (fromMostSpecific) {
@@ -1133,8 +1135,7 @@ BPackageManager::_ApplyPackageChanges(bool fromMostSpecific,
 		for (int32 i = 0; Transaction* transaction = fTransactions.ItemAt(i);
 				i++) {
 			if (transaction->TransactionDirectory().InitCheck() == B_OK
-				&& !keep_only_finished_downloads(
-					transaction->TransactionDirectory())) {
+				&& !remove_unusable_files(*transaction)) {
 				transaction->RemoveDirectory();
 			}
 		}
@@ -1356,6 +1357,9 @@ retryDownload:
 				DIE("Internal error: repository %s is not a local repository",
 					package->Repository()->Name().String());
 			}
+			// recorded first, so that a copy that fails half-way goes too
+			if (!transaction->ClonedFiles().Add(fileName))
+				throw std::bad_alloc();
 			_ClonePackageFile(localRepository, package, entry);
 		}
 
