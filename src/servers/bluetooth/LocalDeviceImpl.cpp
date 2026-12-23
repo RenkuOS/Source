@@ -359,6 +359,54 @@ LocalDeviceImpl::HandleUnexpectedEvent(struct hci_event_header* event)
 			EncryptChange(JumpEventHeader<struct hci_ev_encrypt_change>(event));
 			break;
 
+		// The controller asks for these whenever a device pairs or
+		// authenticates, also when it is the device that started it: they
+		// need an answer, or the device gives up and drops the link, also
+		// when no request of ours is waiting for them.
+		case HCI_EVENT_LINK_KEY_REQ:
+			LinkKeyRequested(
+				JumpEventHeader<struct hci_ev_link_key_req>(event), NULL);
+			break;
+
+		case HCI_EVENT_LINK_KEY_NOTIFY:
+			LinkKeyNotify(
+				JumpEventHeader<struct hci_ev_link_key_notify>(event), NULL);
+			break;
+
+		case HCI_EVENT_PIN_CODE_REQ:
+			PinCodeRequest(
+				JumpEventHeader<struct hci_ev_pin_code_req>(event), NULL);
+			break;
+
+		case HCI_EVENT_IO_CAPABILITY_REQUEST:
+			IOCapabilityRequest(
+				JumpEventHeader<struct hci_ev_io_capability_request>(event),
+				NULL);
+			break;
+
+		case HCI_EVENT_IO_CAPABILITY_RESPONSE:
+			IOCapabilityResponse(
+				JumpEventHeader<struct hci_ev_io_capability_response>(event),
+				NULL);
+			break;
+
+		case HCI_EVENT_USER_CONFIRMATION_REQUEST:
+			UserConfirmationRequest(
+				JumpEventHeader<struct hci_ev_user_confirmation_request>(event),
+				NULL);
+			break;
+
+		case HCI_EVENT_SIMPLE_PAIRING_COMPLETE:
+			SimplePairingComplete(
+				JumpEventHeader<struct hci_ev_simple_pairing_complete>(event),
+				NULL);
+			break;
+
+		case HCI_EVENT_AUTH_COMPLETE:
+			AuthComplete(JumpEventHeader<struct hci_ev_auth_complete>(event),
+				NULL);
+			break;
+
 		default:
 			TRACE_BT("Couldn't handle the unexpected event with code: %x", event->ecode);
 			break;
