@@ -34,6 +34,7 @@
 
 static const uint32 kMsgMountServerNow = 'msmn';
 static const uint32 kMsgUpdateMountPoint = 'msup';
+static const uint32 kMsgMountPointEdited = 'mped';
 
 
 namespace BPrivate {
@@ -42,7 +43,9 @@ MountServerDialog::MountServerDialog()
 	:
 	BWindow(BRect(0, 0, 380, 0), B_TRANSLATE("Connect to server"),
 		B_TITLED_WINDOW, B_NOT_ZOOMABLE | B_NOT_RESIZABLE
-			| B_AUTO_UPDATE_SIZE_LIMITS | B_CLOSE_ON_ESCAPE)
+			| B_AUTO_UPDATE_SIZE_LIMITS | B_CLOSE_ON_ESCAPE),
+	fMountPointAuto(true),
+	fSettingMountPoint(false)
 {
 	fServer = new BTextControl(B_TRANSLATE("Server:"), NULL,
 		new BMessage(kMsgUpdateMountPoint));
@@ -57,6 +60,7 @@ MountServerDialog::MountServerDialog()
 	fPassword->TextView()->HideTyping(true);
 
 	fMountPoint = new BTextControl(B_TRANSLATE("Mount point:"), NULL, NULL);
+	fMountPoint->SetModificationMessage(new BMessage(kMsgMountPointEdited));
 
 	BButton* mountButton = new BButton(B_TRANSLATE("Mount"),
 		new BMessage(kMsgMountServerNow));
@@ -86,19 +90,25 @@ MountServerDialog::MountServerDialog()
 	.End();
 
 	fServer->MakeFocus(true);
+	CenterOnScreen();
 }
 
 
 void
 MountServerDialog::_UpdateMountPoint()
 {
+	// auto-fill tracks the share name only until the user types into
+	// the mount point field themselves; once they do, their value wins
+	if (!fMountPointAuto)
+		return;
+
 	BString share = fShare->Text();
-	// only auto-fill while the user has not typed a mount point
-	// themselves; once they edit it, their value wins
-	if (fMountPoint->Text()[0] != '\0')
+	if (share.Length() == 0) {
+		fSettingMountPoint = true;
+		fMountPoint->SetText("");
+		fSettingMountPoint = false;
 		return;
-	if (share.Length() == 0)
-		return;
+	}
 
 	// strip leading slashes/backslashes from the share name to
 	// derive the default mount point
@@ -108,7 +118,9 @@ MountServerDialog::_UpdateMountPoint()
 
 	BString path;
 	path.SetToFormat("/boot/home/%s", name);
+	fSettingMountPoint = true;
 	fMountPoint->SetText(path.String());
+	fSettingMountPoint = false;
 }
 
 
@@ -193,6 +205,11 @@ MountServerDialog::MessageReceived(BMessage* message)
 
 		case kMsgUpdateMountPoint:
 			_UpdateMountPoint();
+			break;
+
+		case kMsgMountPointEdited:
+			if (!fSettingMountPoint)
+				fMountPointAuto = false;
 			break;
 
 		default:

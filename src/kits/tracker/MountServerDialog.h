@@ -31,6 +31,8 @@ private:
 			BTextControl*		fUser;
 			BTextControl*		fPassword;
 			BTextControl*		fMountPoint;
+			bool				fMountPointAuto;
+			bool				fSettingMountPoint;
 };
 
 } // namespace BPrivate
