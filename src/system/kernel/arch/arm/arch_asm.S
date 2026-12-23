@@ -111,6 +111,37 @@ FUNCTION(arm_restore_fpu):
 FUNCTION_END(arm_restore_fpu)
 
 
+/* status_t arm_clean_dcache_range_pou(addr_t start, addr_t end,
+	addr_t lineSize, void (**faultHandler)(void))
+	Cleans the data cache lines from start (aligned to lineSize) up to end
+	to the point of unification (DCCMVAU). The addresses may be userland
+	ones: a fault on one returns B_ERROR. */
+FUNCTION(arm_clean_dcache_range_pou):
+	stmfd	sp!, { r4, lr }
+
+	ldr	r4, [r3]
+	ldr	lr, =.L_clean_dcache_error
+	str	lr, [r3]	/* set fault handler */
+	sub	lr, r2, #1
+	bic	r0, r0, lr	/* round start down to a line */
+1:
+	cmp	r0, r1
+	bhs	2f
+	mcr	p15, 0, r0, c7, c11, 1	/* DCCMVAU */
+	add	r0, r0, r2
+	b	1b
+2:
+	str	r4, [r3]	/* restore fault handler */
+	mov	r0, #0
+	ldmfd	sp!, { r4, pc }
+
+.L_clean_dcache_error:
+	str	r4, [r3]	/* restore fault handler */
+	mvn	r0, #0		/* B_ERROR */
+	ldmfd	sp!, { r4, pc }
+FUNCTION_END(arm_clean_dcache_range_pou)
+
+
 /* status_t arch_cpu_user_memcpy(void *to, const void *from, size_t size, addr_t *faultHandler) */
 FUNCTION(_arch_cpu_user_memcpy):
 	stmfd   sp!, { r4-r6, lr }

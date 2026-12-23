@@ -927,15 +927,14 @@ btrfs_read_attr_dir(fs_volume* _volume, fs_vnode* _node,
 	TRACE("%s()\n", __FUNCTION__);
 	AttributeIterator* iterator = (AttributeIterator*)_cookie;
 
+	*_num = 0;
 	if (bufferSize <= offsetof(struct dirent, d_name))
 		return B_BUFFER_OVERFLOW;
 
 	size_t length = bufferSize - offsetof(struct dirent, d_name);
 	status_t status = iterator->GetNext(dirent->d_name, &length);
-	if (status == B_ENTRY_NOT_FOUND) {
-		*_num = 0;
+	if (status == B_ENTRY_NOT_FOUND)
 		return B_OK;
-	}
 
 	if (status != B_OK)
 		return status;

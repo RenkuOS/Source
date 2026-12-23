@@ -7,3 +7,7 @@ SimpleTest AlphaCompositeExactTest :
 SimpleTest AlphaCompositeBenchmark :
 	AlphaCompositeBenchmark.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
+
+SimpleTest ClippedDrawingTest :
+	ClippedDrawingTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;

@@ -330,7 +330,7 @@ BSecureSocket::Private::_CreateContext()
 		goto fail;
 
 	// Setup certificate verification
-	if (SSL_CTX_set_default_verify_file(sContext) != 1)
+	if (SSL_CTX_set_default_verify_paths(sContext) != 1)
 		goto fail;
 
 	// Setup certificate callback

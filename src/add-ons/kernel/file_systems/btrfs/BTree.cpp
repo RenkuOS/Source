@@ -70,6 +70,26 @@ BTree::Node::SetTo(off_t block)
 		return;
 	}
 	fNode = (btrfs_stream*)block_cache_get(fVolume->BlockCache(), block);
+	if (fNode != NULL && !_IsHeaderValid()) {
+		ERROR("Node::SetTo(): block %" B_PRIdOFF " has a bad header\n",
+			block);
+		Unset();
+	}
+}
+
+
+/*!	The level is used as an index into the path arrays, and the items must
+	fit in the node.
+*/
+bool
+BTree::Node::_IsHeaderValid() const
+{
+	if (Level() >= BTRFS_MAX_TREE_DEPTH)
+		return false;
+
+	size_t itemSize = Level() == 0 ? sizeof(btrfs_entry) : sizeof(btrfs_index);
+	return ItemCount() <= (fVolume->BlockSize() - sizeof(btrfs_header))
+		/ itemSize;
 }
 
 
@@ -331,6 +351,8 @@ BTree::Path::~Path()
 BTree::Node*
 BTree::Path::GetNode(int level, int* _slot) const
 {
+	if (level < 0 || level >= BTRFS_MAX_TREE_DEPTH)
+		return NULL;
 	if (_slot != NULL)
 		*_slot = fSlots[level];
 	return fNodes[level];
@@ -351,6 +373,8 @@ BTree::Node*
 BTree::Path::SetNode(const Node* node, int slot)
 {
 	uint8 level = node->Level();
+	if (level >= BTRFS_MAX_TREE_DEPTH)
+		return NULL;
 	if (fNodes[level] == NULL) {
 		fNodes[level] = new Node(fTree->SystemVolume(), node->BlockNum());
 		if (fNodes[level] == NULL)
@@ -392,7 +416,14 @@ BTree::Path::GetEntry(int slot, btrfs_key* _key, void** _value, uint32* _size,
 	if (_key != NULL)
 		*_key = leaf->Item(slot)->key;
 
+	// The item data must lie inside the node
 	uint32 itemSize = leaf->Item(slot)->Size();
+	uint32 itemOffset = leaf->Item(slot)->Offset();
+	uint32 dataSpace = fTree->SystemVolume()->BlockSize()
+		- sizeof(btrfs_header);
+	if (itemOffset > dataSpace || itemSize > dataSpace - itemOffset)
+		return B_BAD_DATA;
+
 	if (_value != NULL) {
 		*_value = malloc(itemSize);
 		if (*_value == NULL)
@@ -598,6 +629,7 @@ BTree::Traverse(btree_traversing type, Path* path, const btrfs_key& key)
 		return B_IO_ERROR;
 
 	while (node.Level() != 0) {
+		uint8 parentLevel = node.Level();
 		TRACE("BTree::Traverse() level %d count %d\n", node.Level(),
 			node.ItemCount());
 		status = node.SearchSlot(key, &slot, BTREE_BACKWARD);
@@ -618,6 +650,10 @@ BTree::Traverse(btree_traversing type, Path* path, const btrfs_key& key)
 		node.SetTo(physicalBlock);
 		if (!node.IsValid())
 			return B_IO_ERROR;
+		// Each child must be exactly one level below its parent, this
+		// also keeps a corrupt tree from looping
+		if (node.Level() != parentLevel - 1)
+			return B_BAD_DATA;
 	}
 
 	TRACE("BTree::Traverse() dump count %" B_PRId32 "\n", node.ItemCount());
@@ -810,6 +846,8 @@ BTree::PreviousLeaf(Path* path) const
 		node = path->SetNode(physicalBlock, -1);
 		if (node == NULL)
 			return B_NO_MEMORY;
+		if (node->Level() != level - 1)
+			return B_BAD_DATA;
 		slot = node->ItemCount() - 1;
 		level--;
 	} while (level != 0);
@@ -850,6 +888,8 @@ BTree::NextLeaf(Path* path) const
 		node = path->SetNode(physicalBlock, 0);
 		if (node == NULL)
 			return B_NO_MEMORY;
+		if (node->Level() != level - 1)
+			return B_BAD_DATA;
 		slot = 0;
 		level--;
 	} while (level != 0);
