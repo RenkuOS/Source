@@ -190,9 +190,10 @@ FetchFileJob::DownloadProgress(BUrlRequest*, off_t bytesReceived,
 	off_t bytesTotal)
 {
 	if (bytesTotal != 0) {
-		fBytes = bytesReceived;
-		fTotalBytes = bytesTotal;
-		fDownloadProgress = (float)bytesReceived/bytesTotal;
+		// a resumed request counts only the rest of the file
+		fBytes = fResumePosition + bytesReceived;
+		fTotalBytes = fResumePosition + bytesTotal;
+		fDownloadProgress = (float)fBytes / fTotalBytes;
 		NotifyStateListeners();
 	}
 }
