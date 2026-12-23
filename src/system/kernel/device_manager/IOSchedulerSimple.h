@@ -102,6 +102,8 @@ private:
 			off_t				fMinOwnerBandwidth;
 			off_t				fMaxOwnerBandwidth;
 	volatile bool				fTerminating;
+			bool*				fNotifierDestroyed;
+				// set by the destructor when it runs on the request notifier
 };
 
 

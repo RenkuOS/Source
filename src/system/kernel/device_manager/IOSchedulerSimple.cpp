@@ -113,7 +113,8 @@ IOSchedulerSimple::IOSchedulerSimple(DMAResource* resource)
 	fRequestOwners(NULL),
 	fBlockSize(0),
 	fPendingOperations(0),
-	fTerminating(false)
+	fTerminating(false),
+	fNotifierDestroyed(NULL)
 {
 	mutex_init(&fLock, "I/O scheduler");
 	B_INITIALIZE_SPINLOCK(&fFinisherLock);
@@ -152,8 +153,20 @@ IOSchedulerSimple::~IOSchedulerSimple()
 	if (fSchedulerThread >= 0)
 		wait_for_thread(fSchedulerThread, NULL);
 
-	if (fRequestNotifierThread >= 0)
-		wait_for_thread(fRequestNotifierThread, NULL);
+	if (fRequestNotifierThread >= 0
+		&& find_thread(NULL) == fRequestNotifierThread) {
+		// We are being deleted from a request's finished callback, for
+		// example by a driver whose device was closed for the last time
+		// there. The thread cannot wait for itself; it leaves its loop once
+		// the callback returns, without touching this object again, and
+		// frees the flag. (The scheduler thread only finishes requests
+		// without callbacks, so it cannot get here.)
+		*fNotifierDestroyed = true;
+	} else {
+		if (fRequestNotifierThread >= 0)
+			wait_for_thread(fRequestNotifierThread, NULL);
+		delete fNotifierDestroyed;
+	}
 
 	// destroy our belongings
 	mutex_lock(&fLock);
@@ -224,6 +237,11 @@ IOSchedulerSimple::Init(const char* name)
 	fIterationBandwidth = fBlockSize * 8192;
 	fMinOwnerBandwidth = fBlockSize * 1024;
 	fMaxOwnerBandwidth = fBlockSize * 4096;
+
+	// see _RequestNotifier()
+	fNotifierDestroyed = new(std::nothrow) bool(false);
+	if (fNotifierDestroyed == NULL)
+		return B_NO_MEMORY;
 
 	// start threads
 	char buffer[B_OS_NAME_LENGTH];
@@ -887,6 +905,10 @@ IOSchedulerSimple::_SchedulerThread(void *_self)
 status_t
 IOSchedulerSimple::_RequestNotifier()
 {
+	// The notification below can delete this object (see the destructor);
+	// this flag outlives it.
+	bool* destroyed = fNotifierDestroyed;
+
 	while (true) {
 		MutexLocker locker(fLock);
 
@@ -913,6 +935,11 @@ IOSchedulerSimple::_RequestNotifier()
 
 		// notify the request
 		request->NotifyFinished();
+
+		if (*destroyed) {
+			delete destroyed;
+			return B_OK;
+		}
 	}
 
 	// never can get here
