@@ -339,17 +339,11 @@ FUNCTION(ppc_context_switch):
 FUNCTION_END(ppc_context_switch)
 
 
-// ppc_kernel_thread_root(): parameters in r13-r15, the functions to call
-// (in that order). The function is used when spawing threads. It usually calls
-// an initialization function, the actual thread function, and a function that
-// destroys the thread.
+// Start the common thread entry point in r13 with its argument in r14.
 FUNCTION(ppc_kernel_thread_root):
-	mtlr		%r13
-	blrl
-	mtlr		%r14
-	blrl
-	mtlr		%r15
-	blrl
+	mr			%r3, %r14
+	mtctr		%r13
+	bctrl
 
 	// We should never get here. If we do, it's time to enter the kernel
 	// debugger (without a message at the moment).

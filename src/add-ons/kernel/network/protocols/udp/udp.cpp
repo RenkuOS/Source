@@ -392,9 +392,16 @@ UdpDomainSupport::ConnectEndpoint(UdpEndpoint *endpoint,
 		if (routeToDestination) {
 			// stay bound to current local port, if any.
 			uint16 port = endpoint->LocalAddress().Port();
-			status = endpoint->LocalAddress().SetTo(
-				routeToDestination->interface_address->local);
+			net_interface_address* sourceAddress
+				= gDatalinkModule->select_source_address(routeToDestination,
+					address);
+			const sockaddr* source = sourceAddress != NULL
+				? sourceAddress->local
+				: routeToDestination->interface_address->local;
+			status = endpoint->LocalAddress().SetTo(source);
 			endpoint->LocalAddress().SetPort(port);
+			if (sourceAddress != NULL)
+				gDatalinkModule->put_interface_address(sourceAddress);
 			gDatalinkModule->put_route(fDomain, routeToDestination);
 			if (status < B_OK)
 				return status;

@@ -36,6 +36,7 @@
 #include <ksystem_info.h>
 #include <safemode.h>
 #include <smp.h>
+#include <team.h>
 #include <thread.h>
 #include <tracing.h>
 #include <vm/vm.h>
@@ -2375,7 +2376,7 @@ debug_is_debugged_team(team_id teamID)
 status_t
 _user_kernel_debugger(const char* userMessage)
 {
-	if (geteuid() != 0)
+	if (geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
 
 	char message[512];
@@ -2403,7 +2404,8 @@ _user_kernel_debugger(const char* userMessage)
 void
 _user_register_syslog_daemon(port_id port)
 {
-	if (geteuid() != 0 || !sSyslogOutputEnabled || sSyslogNotify < 0)
+	if (geteuid() != 0 || team_current_is_jailed()
+			|| !sSyslogOutputEnabled || sSyslogNotify < 0)
 		return;
 
 	sSyslogPort = port;

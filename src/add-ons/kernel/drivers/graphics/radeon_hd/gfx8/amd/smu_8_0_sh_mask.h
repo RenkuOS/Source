@@ -24,6 +24,7 @@
  */
 
 #ifndef SMU_8_0_SH_MASK_H
+#define SMU_8_0_SH_MASK_H
 
 #define SMU_MP1_SRBM2P_RESP_0__CONTENT_MASK 0xffffffff
 

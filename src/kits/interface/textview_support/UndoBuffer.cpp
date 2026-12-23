@@ -135,7 +135,8 @@ BTextView::PasteUndoBuffer::PasteUndoBuffer(BTextView* textView,
 	memcpy(fPasteText, text, fPasteTextLength);
 
 	if (runArray)
-		fPasteRunArray = BTextView::CopyRunArray(runArray);
+		fPasteRunArray = BTextView::CopyRunArray(runArray,
+			runArray->count);
 }
 
 
@@ -206,7 +207,7 @@ BTextView::DropUndoBuffer::DropUndoBuffer(BTextView* textView,
 	memcpy(fDropText, text, fDropTextLength);
 
 	if (runArray)
-		fDropRunArray = BTextView::CopyRunArray(runArray);
+		fDropRunArray = BTextView::CopyRunArray(runArray, runArray->count);
 
 	if (fInternalDrop && fDropLocation >= fEnd)
 		fDropLocation -= fDropTextLength;

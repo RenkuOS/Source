@@ -78,6 +78,10 @@ static const bigtime_t kDisplayAbortingAppTimeout = 3000000; // 3 s
 // panel.
 static const bigtime_t kIconAnimateInterval = 50000 * B_LARGE_ICON; // 0.05 s
 
+// The app_server team the registrar's GUI context is connected to; the
+// context is created by the first shutdown process and kept.
+static team_id sGUIContextAppServer = -1;
+
 // message what fields (must not clobber the registrar's message namespace)
 enum {
 	MSG_PHASE_TIMED_OUT		= 'phto',
@@ -750,9 +754,20 @@ ShutdownProcess::Init(BMessage* request)
 	// app_server's port. That is a synchronous request to ourselves, and
 	// this thread would wait for its own reply forever.
 	BMessage appServerData;
-	fHasGUI = BLaunchRoster().GetData("application/x-vnd.Haiku-app_server",
-			appServerData) == B_OK
-		&& Registrar::App()->InitGUIContext() == B_OK;
+	if (BLaunchRoster().GetData("application/x-vnd.Haiku-app_server",
+			appServerData) == B_OK) {
+		team_id appServer = appServerData.GetInt32("team", -1);
+		if (sGUIContextAppServer >= 0 && appServer != sGUIContextAppServer) {
+			// The app_server was restarted since an earlier shutdown
+			// process connected to it. Our server port is owned by us, so
+			// it outlived the old app_server: creating a window would wait
+			// for a reply that never comes. Go on without a GUI.
+			fHasGUI = false;
+		} else if (Registrar::App()->InitGUIContext() == B_OK) {
+			fHasGUI = true;
+			sGUIContextAppServer = appServer;
+		}
+	}
 
 	// start watching application quits
 	status_t error = fRoster->AddWatcher(this);
@@ -1766,8 +1781,11 @@ ShutdownProcess::_QuitBlockingApp(AppInfoList& list, team_id team,
 		if (fDebuggedTeams.Contains(team))
 			debugged = true;
 	}
-	if (!debugged)
+	if (!debugged && fHasGUI) {
+		// Without a GUI no one can see the window or press "Kill"; and after
+		// an app_server restart, asking the server would never return.
 		modal = BPrivate::is_app_showing_modal_window(team);
+	}
 
 	if (modal) {
 		// app blocks on a modal window
