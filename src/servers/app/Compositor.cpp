@@ -2940,6 +2940,11 @@ Compositor::_FillTriangle(RenderingBuffer* target, const Wobble* wobble,
 					dst[0] = values[0];
 					dst[1] = values[1];
 					dst[2] = values[2];
+					if (fUnderlayAlpha)
+						dst[3] = 255;
+				} else if (fUnderlayAlpha) {
+					composition_blend_over_premul(dst, (uint8)values[0],
+						(uint8)values[1], (uint8)values[2], alpha);
 				} else {
 					const uint32 inverse = 255 - alpha;
 					for (int32 c = 0; c < 3; c++) {
@@ -2982,15 +2987,28 @@ Compositor::_FillTriangle(RenderingBuffer* target, const Wobble* wobble,
 			}
 
 			if (give != 0) {
-				const uint32 keep = 255 - give;
-				if (wobble->isGlow) {
-					dst[0] = (dst[0] * keep + glow.blue * give + 127) / 255;
-					dst[1] = (dst[1] * keep + glow.green * give + 127) / 255;
-					dst[2] = (dst[2] * keep + glow.red * give + 127) / 255;
+				if (fUnderlayAlpha) {
+					if (wobble->isGlow) {
+						composition_blend_over_premul(dst, glow.blue,
+							glow.green, glow.red, (uint8)give);
+					} else {
+						composition_blend_over_premul(dst, 0, 0, 0,
+							(uint8)give);
+					}
 				} else {
-					dst[0] = dst[0] * keep / 255;
-					dst[1] = dst[1] * keep / 255;
-					dst[2] = dst[2] * keep / 255;
+					const uint32 keep = 255 - give;
+					if (wobble->isGlow) {
+						dst[0] = (dst[0] * keep + glow.blue * give + 127)
+							/ 255;
+						dst[1] = (dst[1] * keep + glow.green * give + 127)
+							/ 255;
+						dst[2] = (dst[2] * keep + glow.red * give + 127)
+							/ 255;
+					} else {
+						dst[0] = dst[0] * keep / 255;
+						dst[1] = dst[1] * keep / 255;
+						dst[2] = dst[2] * keep / 255;
+					}
 				}
 			}
 
@@ -3008,11 +3026,18 @@ Compositor::_FillTriangle(RenderingBuffer* target, const Wobble* wobble,
 				dst[0] = srcBlue;
 				dst[1] = srcGreen;
 				dst[2] = srcRed;
+				if (fUnderlayAlpha)
+					dst[3] = 255;
 			} else if (cover != 0) {
-				const uint32 inverse = 255 - cover;
-				dst[0] = (srcBlue * cover + dst[0] * inverse + 127) / 255;
-				dst[1] = (srcGreen * cover + dst[1] * inverse + 127) / 255;
-				dst[2] = (srcRed * cover + dst[2] * inverse + 127) / 255;
+				if (fUnderlayAlpha) {
+					composition_blend_over_premul(dst, (uint8)srcBlue,
+						(uint8)srcGreen, (uint8)srcRed, (uint8)cover);
+				} else {
+					const uint32 inverse = 255 - cover;
+					dst[0] = (srcBlue * cover + dst[0] * inverse + 127) / 255;
+					dst[1] = (srcGreen * cover + dst[1] * inverse + 127) / 255;
+					dst[2] = (srcRed * cover + dst[2] * inverse + 127) / 255;
+				}
 			}
 		}
 	}
