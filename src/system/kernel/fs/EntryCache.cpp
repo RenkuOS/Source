@@ -175,8 +175,18 @@ EntryCache::Add(ino_t dirID, const char* name, ino_t nodeID, bool missing)
 		set_node_id(entry, missing ? kMissingNodeID : nodeID);
 	}
 
+	// InsertAtomic() can't resize the table, so do it here when the load
+	// factor needs it, instead of waiting for a generation to fill up. That
+	// needs the write lock, but the size only changes by powers of two.
+	const bool resize = existingEntry == NULL && fEntries.ResizeNeeded() != 0;
+
 	readLocker.Detach();
 	_AddEntryToCurrentGeneration(entry, entry == existingEntry);
+
+	if (resize) {
+		WriteLocker writeLocker(fLock);
+		fEntries.ResizeIfNeeded();
+	}
 	return B_OK;
 }
 
