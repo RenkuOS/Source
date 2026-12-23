@@ -16,3 +16,6 @@ SimpleTest mcast_group_req_test : mcast_group_req_test.c
 
 SimpleTest multicast_loop_test : multicast_loop_test.c
 	: $(TARGET_NETWORK_LIBS) ;
+
+SimpleTest multicast_port_test : multicast_port_test.c
+	: $(TARGET_NETWORK_LIBS) ;
