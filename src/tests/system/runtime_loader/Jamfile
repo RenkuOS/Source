@@ -5,3 +5,4 @@ UsePrivateSystemHeaders ;
 
 SimpleTest hook_test : hook_test.cpp ;
 SimpleTest runtime_loader_printf_test : runtime_loader_printf_test.cpp ;
+SimpleTest preload_missing_test : preload_missing_test.c ;
