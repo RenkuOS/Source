@@ -67,6 +67,7 @@
 #define PCH_IC_RXFLR			0x78
 #define PCH_IC_SDA_HOLD			0x7c
 #define PCH_IC_TX_ABRT_SOURCE	0x80
+#define PCH_IC_TX_ABRT_SOURCE_ARB_LOST	(1 << 12)
 #define PCH_IC_DMA_CR			0x88
 #define PCH_IC_DMA_TDLR			0x8c
 #define PCH_IC_DMA_RDLR			0x90
