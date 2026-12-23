@@ -51,6 +51,10 @@ static const uint32 kMsgAddListDevice = 'aDdv';
 static const uint32 kMsgSelected = 'isLt';
 static const uint32 kMsgSecond = 'sCMs';
 static const uint32 kMsgRetrieve = 'IrEt';
+static const uint32 kMsgStartTimeout = 'InTo';
+
+// how long the controller has to confirm the start of a scan
+static const bigtime_t kStartTimeout = 5000000;
 
 
 class PanelDiscoveryListener : public DiscoveryListener {
@@ -119,6 +123,7 @@ InquiryPanel::InquiryPanel(BRect frame, LocalDevice* lDevice)
 	fMessenger(this),
  	fScanning(false),
  	fRetrieving(false),
+ 	fScanCount(0),
 	fLocalDevice(lDevice)
 
 {
@@ -208,12 +213,38 @@ InquiryPanel::MessageReceived(BMessage* message)
 			// taken away again a moment after they were shown
 			_EmptyList();
 
-			fDiscoveryAgent->StartInquiry(BT_GIAC, fDiscoveryListener, GetInquiryTime());
+			fScanCount++;
+			if (fDiscoveryAgent->StartInquiry(BT_GIAC, fDiscoveryListener,
+					GetInquiryTime()) != B_OK) {
+				fScanProgress->SetTrailingText(
+					B_TRANSLATE("The scan could not start"));
+				fScanButton->SetEnabled(true);
+				break;
+			}
+
+			{
+				// without a confirmation, the button would stay disabled
+				BMessage timeout(kMsgStartTimeout);
+				timeout.AddInt32("scan", fScanCount);
+				BMessageRunner::StartSending(fMessenger, &timeout,
+					kStartTimeout, 1);
+			}
 
 			timer = BT_BASE_INQUIRY_TIME * GetInquiryTime() + 1;
 			// does it works as expected?
 			fScanProgress->SetMaxValue(timer);
 
+		break;
+
+		case kMsgStartTimeout:
+			if (message->GetInt32("scan", -1) == fScanCount && !fScanning
+				&& !fRetrieving && !fScanButton->IsEnabled()) {
+				// it may run all the same, with its confirmation lost
+				fDiscoveryAgent->CancelInquiry(fDiscoveryListener);
+				fScanProgress->SetTrailingText(
+					B_TRANSLATE("The scan could not start"));
+				fScanButton->SetEnabled(true);
+			}
 		break;
 
 		case kMsgAddListDevice:
@@ -367,7 +398,11 @@ InquiryPanel::MessageReceived(BMessage* message)
 
 			if (fRetrieving) {
 
-				if (retrievalIndex < fDiscoveryAgent->RetrieveDevices(0).CountItems()) {
+				// The rows know their devices: the list of the kit is emptied
+				// at another moment, its places are not those of the rows.
+				DeviceListItem* row = static_cast<DeviceListItem*>(
+					fRemoteList->ItemAt(retrievalIndex));
+				if (row != NULL) {
 
 					if (!labelPlaced) {
 
@@ -375,17 +410,15 @@ InquiryPanel::MessageReceived(BMessage* message)
 						BString progressText(B_TRANSLATE("Retrieving name of '%1'"));
 
 						BString namestr;
-						namestr << bdaddrUtils::ToString(fDiscoveryAgent
-							->RetrieveDevices(0).ItemAt(retrievalIndex)
-							->GetBluetoothAddress());
+						namestr << bdaddrUtils::ToString(
+							row->Device()->GetBluetoothAddress());
 						progressText.ReplaceFirst("%1", namestr.String());
 						fScanProgress->SetTrailingText(progressText.String());
 
 					} else {
 						// Really erally expensive operation should be done in a separate thread
 						// once Haiku gets a BarberPole in API replacing the progress bar
-						((DeviceListItem*)fRemoteList->ItemAt(retrievalIndex))
-							->SetDevice(fDiscoveryAgent->RetrieveDevices(0).ItemAt(retrievalIndex));
+						row->SetDevice(row->Device());
 						fRemoteList->InvalidateItem(retrievalIndex);
 
 						retrievalIndex++;

@@ -23,8 +23,7 @@
 
 BluetoothApplication::BluetoothApplication()
 	:
-	BApplication(BLUETOOTH_APP_SIGNATURE),
-	fWindow(NULL)
+	BApplication(BLUETOOTH_APP_SIGNATURE)
 {
 }
 
@@ -75,8 +74,8 @@ BluetoothApplication::MessageReceived(BMessage* message)
 	switch (message->what) {
 		case kMsgAddToRemoteList:
 		case kMsgDeviceForgotten:
-			if (fWindow != NULL)
-				fWindow->PostMessage(message);
+			// fails when the window is not there, or not any more
+			fWindow.SendMessage(message);
 			break;
 
 		case BT_MSG_SHOW_DEVICE:
@@ -89,8 +88,10 @@ BluetoothApplication::MessageReceived(BMessage* message)
 				BMessageRunner::StartSending(be_app_messenger,
 					new BMessage('Xtmp'), 2 * 1000000, 1);
 			} else {
-				fWindow = new BluetoothWindow(BRect(100, 100, 750, 420));
-				fWindow->Show();
+				BluetoothWindow* window
+					= new BluetoothWindow(BRect(100, 100, 750, 420));
+				window->Show();
+				fWindow = BMessenger(window);
 			}
 			break;
 
@@ -111,25 +112,19 @@ BluetoothApplication::_ShowDevice(BMessage* message)
 	if (message->FindString("address", &address) != B_OK)
 		return;
 
-	DeviceWindow* window = NULL;
-	for (int32 i = 0; BWindow* existing = WindowAt(i); i++) {
-		DeviceWindow* device = dynamic_cast<DeviceWindow*>(existing);
-		if (device != NULL && device->Address() == address) {
-			window = device;
-			break;
-		}
+	// The windows are only sent messages: one may be closing, or busy.
+	BMessenger window;
+	fDeviceWindows.FindMessenger(address, &window);
+	if (window.SendMessage(kMsgShowDeviceWindow) != B_OK) {
+		DeviceWindow* deviceWindow = new DeviceWindow(address);
+		deviceWindow->Show();
+		window = BMessenger(deviceWindow);
+		fDeviceWindows.RemoveName(address);
+		fDeviceWindows.AddMessenger(address, window);
 	}
-	if (window == NULL) {
-		window = new DeviceWindow(address);
-		window->Show();
-	} else
-		window->Activate();
 
-	if (strcmp(message->GetString("action", ""), "audio output") == 0
-		&& window->Lock()) {
-		window->UseAsAudioOutput();
-		window->Unlock();
-	}
+	if (strcmp(message->GetString("action", ""), "audio output") == 0)
+		window.SendMessage(kMsgUseAsAudioOutput);
 }
 
 

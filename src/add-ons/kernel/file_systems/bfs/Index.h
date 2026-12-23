@@ -12,6 +12,7 @@
 class Transaction;
 class Volume;
 class Inode;
+class BPlusTree;
 
 
 class Index {
@@ -56,6 +57,10 @@ public:
 
 			status_t		UpdateNodeID(Transaction& transaction, const uint8* key, uint16 length,
 								off_t oldInodeID, off_t newInodeID);
+
+private:
+			status_t		_RemoveByValue(Transaction& transaction,
+								BPlusTree* tree, ino_t id);
 
 private:
 							Index(const Index& other);

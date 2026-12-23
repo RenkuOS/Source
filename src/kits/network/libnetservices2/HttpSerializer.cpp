@@ -99,7 +99,19 @@ HttpSerializer::Serialize(HttpBuffer& buffer, BDataIO* target)
 		std::optional<size_t> maxReadSize = std::nullopt;
 		if (fBodySize)
 			maxReadSize = fBodySize.value() - fTransferredBodySize;
-		buffer.ReadFrom(fBody, maxReadSize);
+		if (buffer.ReadFrom(fBody, maxReadSize) == 0
+			&& buffer.RemainingBytes() == 0
+			&& maxReadSize && maxReadSize.value() > 0) {
+			// The body ended before its declared size: it gave nothing
+			// although the buffer had room. Nothing would change any more,
+			// and this loop would never end. (With unsent data, the buffer
+			// may be full and the read may ask for 0 bytes; that is not an
+			// end.) Thrown as a request error, as a failed write is, so that
+			// callers handle it like other request failures.
+			throw BNetworkRequestError(__PRETTY_FUNCTION__,
+				BNetworkRequestError::ProtocolError,
+				"Request body is shorter than its size");
+		}
 	}
 
 	return bodyBytesWritten;

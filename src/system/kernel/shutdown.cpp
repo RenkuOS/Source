@@ -7,6 +7,7 @@
 
 #include <kernel.h>
 #include <syscalls.h>
+#include <team.h>
 
 
 status_t
@@ -40,7 +41,7 @@ system_shutdown(bool reboot)
 status_t
 _user_shutdown(bool reboot)
 {
-	if (geteuid() != 0)
+	if (geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
 	return system_shutdown(reboot);
 }

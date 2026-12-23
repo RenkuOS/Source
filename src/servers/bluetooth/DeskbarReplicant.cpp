@@ -25,9 +25,8 @@
 #include <Roster.h>
 #include <String.h>
 
-#include <bluetooth/LocalDevice.h>
-#include <bluetooth/RemoteDevice.h>
 #include <bluetooth/bdaddrUtils.h>
+#include <bluetooth/bluetooth_error.h>
 #include <bluetoothserver_p.h>
 
 
@@ -335,18 +334,13 @@ DeskbarReplicant::MessageReceived(BMessage* msg)
 		{
 			bdaddr_t address = bdaddrUtils::FromString(
 				msg->GetString("address", ""));
-			LocalDevice* local = LocalDevice::GetLocalDevice();
-			if (local == NULL)
-				break;
-			BObjectList<RemoteDevice> devices
-				= RemoteDevice::GetRemoteDevices(local);
-			for (int32 i = 0; i < devices.CountItems(); i++) {
-				if (bdaddrUtils::Compare(
-						devices.ItemAt(i)->GetBluetoothAddress(), address))
-					devices.ItemAt(i)->Disconnect(false);
-				// the list does not own them
-				delete devices.ItemAt(i);
-			}
+			// To the server directly: the kit would make a LocalDevice each
+			// time, which cannot be deleted.
+			BMessage request(BT_REQ_DISCONNECT);
+			request.AddInt32("hci_id", msg->GetInt32("hci_id", -1));
+			request.AddData("bdaddr", B_ANY_TYPE, &address, sizeof(bdaddr_t));
+			request.AddUInt8("reason", BT_REMOTE_USER_ENDED_CONNECTION);
+			BMessenger(BLUETOOTH_SIGNATURE).SendMessage(&request);
 			_AskConnectedDevices();
 			break;
 		}
@@ -422,6 +416,7 @@ DeskbarReplicant::_ShowMenu(BPoint where)
 		deviceMenu->AddSeparatorItem();
 		BMessage* disconnect = new BMessage(kMsgDeviceDisconnect);
 		disconnect->AddString("address", address);
+		disconnect->AddInt32("hci_id", fConnected.GetInt32("hci_id", i, -1));
 		deviceMenu->AddItem(new BMenuItem(B_TRANSLATE("Disconnect"),
 			disconnect));
 		deviceMenu->SetTargetForItems(this);

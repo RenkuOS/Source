@@ -419,6 +419,11 @@ NodeDirectory::Lookup(const char* name, size_t length, xfs_ino_t* ino)
 	for (int i = fFirstLeafMapIndex; i < fInode->DataExtentsCount(); i++) {
 		FillMapEntry(i, fLeafMap);
 		fCurLeafMapNumber = 2;
+		// Only the extent that maps the leaf block holds it
+		if (rightMapOffset < fLeafMap->br_startoff
+			|| rightMapOffset
+				>= fLeafMap->br_startoff + fLeafMap->br_blockcount)
+			continue;
 		status = FillBuffer(LEAF, fLeafBuffer,
 			rightMapOffset - fLeafMap->br_startoff);
 		if (status != B_OK)

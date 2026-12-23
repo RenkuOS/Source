@@ -83,6 +83,11 @@ status_t
 X86VMTranslationMapRVI::Protect(addr_t start, addr_t end, uint32 attributes,
 	uint32 memoryType)
 {
-	ASSERT_UNREACHABLE();
-	return B_ERROR;
+	// vm_soft_fault() calls this when another vCPU has just mapped the same
+	// page. As in Map(), always specify B_EXECUTE_AREA, so that the NX flag
+	// isn't set.
+	attributes |= B_EXECUTE_AREA;
+
+	return X86VMTranslationMap64Bit::Protect(start, end, attributes,
+		memoryType);
 }

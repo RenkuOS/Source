@@ -903,11 +903,12 @@ display_crtc_fb_set(uint8 crtcID, display_mode* mode)
 	Write32(OUT, regs->grphPrimarySurfaceAddr, (fbAddress & 0xFFFFFFFF));
 	Write32(OUT, regs->grphSecondarySurfaceAddr, (fbAddress & 0xFFFFFFFF));
 
-	if (info.dceMajor >= 8) {
-		// From DCE 8 on, the control register also says how the surface is
-		// laid out in memory, and the scanout of a linear surface needs the
-		// GPU's pipe and bank configuration, which the firmware has set.
-		// Keep those, and ask for a linear aligned surface.
+	if (info.dceMajor >= 4) {
+		// The control register also says how the surface is laid out in
+		// memory, and holds the GPU's tiling configuration (the banks, and
+		// from DCE 6 on the pipes), which the firmware has set. Keep that,
+		// and ask for a linear aligned surface. The array mode field is at
+		// bits 23:20 from DCE 2 (RV630 register guide, p. 176) to DCE 11.
 		uint32 control = Read32(CRT, regs->grphControl);
 		control &= ~(CAR_GRPH_CONTROL__GRPH_DEPTH_MASK
 			| CAR_GRPH_CONTROL__GRPH_FORMAT_MASK

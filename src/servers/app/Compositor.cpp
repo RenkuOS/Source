@@ -363,9 +363,9 @@ Compositor::_CompositeDamage(BRegion* present)
 			window = window->NextWindow(workspace)) {
 		if (!window->IsHidden()
 			&& window->ServerWindow()->IsDirectlyAccessing()) {
-			BRegion content;
-			window->GetContentRegion(&content);
-			direct.Include(&content);
+			// We only hold the window lock for reading: use the region
+			// SetClipping() stored, not the lazily rebuilt one.
+			direct.Include(&window->CompositeContentRegion());
 		}
 	}
 	damage.Include(&direct);

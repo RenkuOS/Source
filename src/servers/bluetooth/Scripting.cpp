@@ -22,6 +22,8 @@
 	Looking for, pairing and connecting devices go through the Bluetooth kit,
 	which talks to this server: they run in threads of their own, and the
 	reply comes when they are done.
+
+	All of them use the first controller; there is no way yet to name another.
 */
 
 
@@ -32,6 +34,7 @@
 #include <PropertyInfo.h>
 #include <Referenceable.h>
 #include <String.h>
+#include <StringList.h>
 
 #include <bluetooth/bdaddrUtils.h>
 #include <bluetooth/DiscoveryAgent.h>
@@ -99,9 +102,16 @@ public:
 	hci_id							ID() const { return fID; }
 	BObjectList<RemoteDevice, true>&	Devices() { return fDevices; }
 
+	// Connecting a device may ask it for its name again: the looper uses the
+	// names from the scan, and only one thread at a time connects.
+	BStringList&					Names() { return fNames; }
+	BLocker&						ConnectLock() { return fConnectLock; }
+
 private:
 	hci_id							fID;
 	BObjectList<RemoteDevice, true>	fDevices;
+	BStringList						fNames;
+	BLocker							fConnectLock;
 };
 
 
@@ -162,6 +172,7 @@ private:
 
 BLocker sScanLock("bluetooth scan");
 ScanResult* sLastScan = NULL;
+bool sScanning = false;
 
 
 // The kit's LocalDevice and DiscoveryAgent cannot be deleted from here,
@@ -266,8 +277,12 @@ ScanThread(void* data)
 		// 8 units of 1.28 s
 		status = agent->StartInquiry(BT_GIAC, listener, 8);
 	}
-	if (status == B_OK)
+	if (status == B_OK) {
 		status = listener->Wait(20000000);
+		// the controller would refuse the next inquiry while this one runs
+		if (status == B_TIMED_OUT)
+			agent->CancelInquiry(listener);
+	}
 
 	// stop the listener before using the devices it made
 	if (listener != NULL && listener->Lock())
@@ -280,6 +295,7 @@ ScanThread(void* data)
 			BString address = bdaddrUtils::ToString(
 				device->GetBluetoothAddress());
 			BString name = device->GetFriendlyName();
+			result->Names().Add(name);
 			BString line;
 			line << i << ": " << (name.IsEmpty() ? address : name)
 				<< " (" << address << ")";
@@ -292,6 +308,10 @@ ScanThread(void* data)
 		sLastScan = result;
 	} else if (result != NULL)
 		result->ReleaseReference();
+
+	sScanLock.Lock();
+	sScanning = false;
+	sScanLock.Unlock();
 
 	SendReply(request->message, reply, status);
 	delete request->message;
@@ -325,8 +345,13 @@ ConnectThread(void* data)
 				&request->description);
 		}
 	}
-	if (device != NULL)
+	if (device != NULL) {
+		if (request->scan != NULL)
+			request->scan->ConnectLock().Lock();
 		status = device->Connect();
+		if (request->scan != NULL)
+			request->scan->ConnectLock().Unlock();
+	}
 	if (status == B_OK)
 		reply.AddString("result", "connecting");
 
@@ -494,17 +519,23 @@ BluetoothServer::_HandleScripting(BMessage* message)
 		} else
 			reply.AddBool("result", local->IsDiscoverable());
 	} else if (name == "Scan") {
-		ScanRequest* request = new(std::nothrow) ScanRequest;
+		// one at a time: the controller does only one inquiry
+		BAutolock scanLocker(sScanLock);
+		ScanRequest* request = NULL;
+		if (!sScanning)
+			request = new(std::nothrow) ScanRequest;
 		if (request == NULL) {
-			SendReply(message, reply, B_NO_MEMORY);
+			SendReply(message, reply, sScanning ? B_BUSY : B_NO_MEMORY);
 			return true;
 		}
 		request->message = DetachCurrentMessage();
 		request->id = local->GetID();
 		thread_id thread = spawn_thread(ScanThread, "bluetooth scan",
 			B_NORMAL_PRIORITY, request);
-		if (thread >= 0 && resume_thread(thread) == B_OK)
+		if (thread >= 0 && resume_thread(thread) == B_OK) {
+			sScanning = true;
 			return true;
+		}
 		SendReply(request->message, reply, thread < 0 ? thread : B_ERROR);
 		delete request->message;
 		delete request;
@@ -524,7 +555,7 @@ BluetoothServer::_HandleScripting(BMessage* message)
 				else if (specifier.FindString("name", &wanted) == B_OK) {
 					for (int32 i = 0; i < devices.CountItems(); i++) {
 						RemoteDevice* candidate = devices.ItemAt(i);
-						if (MatchesName(candidate->GetCachedFriendlyName(),
+						if (MatchesName(sLastScan->Names().StringAt(i),
 								candidate->GetBluetoothAddress(), wanted))
 							device = candidate;
 					}

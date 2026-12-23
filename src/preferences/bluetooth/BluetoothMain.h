@@ -6,8 +6,8 @@
 #define BLUETOOTH_MAIN_H
 
 #include <Application.h>
-
-class BluetoothWindow;
+#include <Message.h>
+#include <Messenger.h>
 
 class BluetoothApplication : public BApplication
 {
@@ -21,7 +21,9 @@ private:
 	void		_ShowDevice(BMessage* message);
 
 private:
-	BluetoothWindow*	fWindow;
+	BMessenger	fWindow;
+	BMessage	fDeviceWindows;
+		// a messenger for each, by the address of its device
 };
 
 #endif

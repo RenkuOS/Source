@@ -33,11 +33,9 @@
 #include <bluetooth/LinkKeyUtils.h>
 
 #include "BluetoothServer.h"
-#include "HIDProfile.h"
-
-
 #include "Debug.h"
 #include "DeskbarReplicant.h"
+#include "HIDProfile.h"
 #include "LocalDeviceImpl.h"
 #include "Notifications.h"
 #include "SDPServer.h"
@@ -491,6 +489,7 @@ void BluetoothServer::MessageReceived(BMessage* message)
 					ServerRemoteDevice* rd = devices->ItemAt(j);
 					if (rd->conn_state != RemoteDevice::CONNECTED)
 						continue;
+					reply.AddInt32("hci_id", fLocalDevicesList.ItemAt(i)->GetID());
 					reply.AddString("name", rd->friendly_name);
 					reply.AddData("class_of_device", B_RAW_TYPE,
 						rd->classOfDevice, sizeof(rd->classOfDevice));
@@ -1058,7 +1057,7 @@ BluetoothServer::LinkSecurity(const bdaddr_t& address, bool& bonded,
 			&& device->Bonds()->IsBonded(address);
 		encrypted = rd->encryption_enabled != 0;
 		if (authenticate && bonded && !encrypted)
-			device->Authenticate(rd->handle);
+			device->Authenticate(rd->handle, true);
 		return true;
 	}
 	return false;

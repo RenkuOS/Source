@@ -17,25 +17,21 @@
 #include <Button.h>
 #include <Catalog.h>
 #include <ControlLook.h>
+#include <Invoker.h>
 #include <LayoutBuilder.h>
-#include <MediaAddOn.h>
-#include <MediaRoster.h>
 #include <MessageRunner.h>
 #include <Messenger.h>
-#include <ObjectList.h>
-#include <ParameterWeb.h>
 #include <Roster.h>
 #include <Slider.h>
 #include <StringList.h>
 #include <StringView.h>
 #include <TextView.h>
 
-#include <bluetooth/LocalDevice.h>
 #include <bluetooth/RemoteDevice.h>
-#include <bluetooth/bdaddrUtils.h>
 #include <bluetoothserver_p.h>
 
 #include "DeviceIcon.h"
+#include "DeviceWorker.h"
 #include "defs.h"
 
 
@@ -46,10 +42,10 @@
 using namespace Bluetooth;
 
 static const uint32 kMsgUpdate = 'dwUp';
-static const uint32 kMsgAudioOutput = 'dwAo';
 static const uint32 kMsgVolume = 'dwVo';
 static const uint32 kMsgConnect = 'dwCo';
 static const uint32 kMsgForget = 'dwFo';
+static const uint32 kMsgForgetConfirmed = 'dwFc';
 static const uint32 kMsgInputSettings = 'dwIn';
 
 static const char* kInputSignature = "application/x-vnd.Haiku-Input";
@@ -155,7 +151,8 @@ DeviceWindow::DeviceWindow(const char* address)
 	fPoller(NULL),
 	fRequestSent(0),
 	fInfoKnown(false),
-	fUseAsOutput(false)
+	fUseAsOutput(false),
+	fAudioAsked(false)
 {
 	fIcon = new DeviceIconView();
 	fNameView = new BStringView("name", "");
@@ -181,7 +178,8 @@ DeviceWindow::DeviceWindow(const char* address)
 
 	fAudioStatus = new BStringView("audio status", "");
 	fAudioOutputButton = new BButton("audio output",
-		B_TRANSLATE("Use as audio output"), new BMessage(kMsgAudioOutput));
+		B_TRANSLATE("Use as audio output"),
+		new BMessage(kMsgUseAsAudioOutput));
 	fVolumeSlider = new BSlider("volume", B_TRANSLATE("Speaker volume"),
 		new BMessage(kMsgVolume), 0, 100, B_HORIZONTAL);
 	fVolumeSlider->SetModificationMessage(new BMessage(kMsgVolume));
@@ -253,6 +251,10 @@ DeviceWindow::DeviceWindow(const char* address)
 			.Add(fConnectButton)
 		.End();
 
+	DeviceWorker* worker = new DeviceWorker(address, BMessenger(this));
+	worker->Run();
+	fWorker = BMessenger(worker);
+
 	_Update();
 
 	BMessage update(kMsgUpdate);
@@ -264,6 +266,8 @@ DeviceWindow::DeviceWindow(const char* address)
 DeviceWindow::~DeviceWindow()
 {
 	delete fPoller;
+	// not waited for: it may still wait for an answer
+	fWorker.SendMessage(B_QUIT_REQUESTED);
 }
 
 
@@ -280,8 +284,17 @@ DeviceWindow::MessageReceived(BMessage* message)
 			_UpdateFrom(message);
 			break;
 
-		case kMsgAudioOutput:
-			UseAsAudioOutput();
+		case kMsgShowDeviceWindow:
+			Activate();
+			break;
+
+		case kMsgUseAsAudioOutput:
+			_UseAsAudioOutput();
+			break;
+
+		case kMsgAudioInfo:
+			fAudioAsked = false;
+			_UpdateAudioFrom(message);
 			break;
 
 		case kMsgVolume:
@@ -295,6 +308,18 @@ DeviceWindow::MessageReceived(BMessage* message)
 
 		case kMsgForget:
 			_Forget();
+			break;
+
+		case kMsgForgetConfirmed:
+			if (message->GetInt32("which", 0) == 1) {
+				fForgetButton->SetEnabled(false);
+				_AskWorker(kMsgWorkForget);
+			}
+			break;
+
+		case kMsgForgetDone:
+			fForgetButton->SetEnabled(true);
+			_ForgetDone(message->GetInt32("status", B_ERROR));
 			break;
 
 		case kMsgInputSettings:
@@ -431,12 +456,12 @@ DeviceWindow::_UpdateFrom(const BMessage* reply)
 	fConnectButton->SetEnabled(true);
 	fForgetButton->SetEnabled(true);
 
-	_UpdateAudio(fConnected);
+	_UpdateAudio();
 
 	fInfoKnown = true;
 	if (fUseAsOutput) {
 		fUseAsOutput = false;
-		UseAsAudioOutput();
+		_UseAsAudioOutput();
 	}
 }
 
@@ -445,7 +470,7 @@ DeviceWindow::_UpdateFrom(const BMessage* reply)
 	audio output of the system, and their volume.
 */
 void
-DeviceWindow::_UpdateAudio(bool connected)
+DeviceWindow::_UpdateAudio()
 {
 	if (!fAudioSink) {
 		if (!fAudioBox->IsHidden())
@@ -455,9 +480,18 @@ DeviceWindow::_UpdateAudio(bool connected)
 	if (fAudioBox->IsHidden())
 		fAudioBox->Show();
 
-	media_node node;
-	BString outputName;
-	if (!_FindOutput(&node, &outputName)) {
+	// one question at a time: a media node may take long to answer
+	if (!fAudioAsked) {
+		fAudioAsked = true;
+		_AskWorker(kMsgWorkAudioInfo);
+	}
+}
+
+
+void
+DeviceWindow::_UpdateAudioFrom(const BMessage* info)
+{
+	if (!info->GetBool("found", false)) {
 		fAudioStatus->SetText(B_TRANSLATE("Not an audio output yet: restart "
 			"the media services"));
 		fAudioOutputButton->SetEnabled(false);
@@ -465,167 +499,58 @@ DeviceWindow::_UpdateAudio(bool connected)
 		return;
 	}
 
-	BMediaRoster* roster = BMediaRoster::Roster();
-	media_node current;
-	bool isOutput = roster->GetAudioOutput(&current) == B_OK
-		&& current.node == node.node;
-	roster->ReleaseNode(current);
-
+	bool isOutput = info->GetBool("current", false);
 	fAudioStatus->SetText(isOutput ? B_TRANSLATE("The audio output of the "
 		"system") : B_TRANSLATE("Not the audio output"));
 	fAudioOutputButton->SetEnabled(!isOutput);
 
 	float percent;
-	bool known = _SpeakerVolume(&percent);
+	bool known = info->FindFloat("percent", &percent) == B_OK;
 	fVolumeSlider->SetEnabled(known);
 	// not while the slider is moved: the old value would come back
 	if (known && system_time() - fVolumeTouched > 1500000)
 		fVolumeSlider->SetValue((int32)(percent + 0.5f));
-	roster->ReleaseNode(node);
-}
-
-
-/*!	The live audio output of the device: the Bluetooth audio media add-on
-	names it after the device.
-*/
-bool
-DeviceWindow::_FindOutput(media_node* node, BString* outputName)
-{
-	outputName->SetToFormat("%s (Bluetooth)", fName.String());
-	BMediaRoster* roster = BMediaRoster::Roster();
-	if (roster == NULL)
-		return false;
-
-	live_node_info live[32];
-	int32 count = 32;
-	media_format format;
-	format.type = B_MEDIA_RAW_AUDIO;
-	if (roster->GetLiveNodes(live, &count, &format, NULL, NULL,
-			B_BUFFER_CONSUMER | B_PHYSICAL_OUTPUT) != B_OK)
-		return false;
-	for (int32 i = 0; i < count; i++) {
-		if (*outputName == live[i].name)
-			return roster->GetNodeFor(live[i].node.node, node) == B_OK;
-	}
-	return false;
 }
 
 
 void
-DeviceWindow::UseAsAudioOutput()
+DeviceWindow::_UseAsAudioOutput()
 {
 	if (!fInfoKnown) {
 		// the output is named after the device: wait for its name
 		fUseAsOutput = true;
 		return;
 	}
-
-	BString outputName;
-	outputName.SetToFormat("%s (Bluetooth)", fName.String());
-	BMediaRoster* roster = BMediaRoster::Roster();
-	if (roster == NULL)
-		return;
-
-	dormant_node_info outputs[32];
-	int32 count = 32;
-	media_format format;
-	format.type = B_MEDIA_RAW_AUDIO;
-	format.u.raw_audio = media_raw_audio_format::wildcard;
-	if (roster->GetDormantNodes(outputs, &count, &format, NULL, NULL,
-			B_BUFFER_CONSUMER | B_PHYSICAL_OUTPUT) != B_OK)
-		return;
-	for (int32 i = 0; i < count; i++) {
-		if (outputName != outputs[i].name)
-			continue;
-		status_t status = roster->SetAudioOutput(outputs[i]);
-		if (status != B_OK) {
-			BString text;
-			text.SetToFormat(B_TRANSLATE("%s could not be made the audio "
-				"output: %s"), fName.String(), strerror(status));
-			(new BAlert(B_TRANSLATE("Bluetooth"), text.String(),
-				B_TRANSLATE("OK")))->Go(NULL);
-		}
-		break;
-	}
-	_Update();
-}
-
-
-static BContinuousParameter*
-SpeakerVolumeParameter(BParameterWeb* web)
-{
-	for (int32 i = 0; web != NULL && i < web->CountParameters(); i++) {
-		BContinuousParameter* parameter
-			= dynamic_cast<BContinuousParameter*>(web->ParameterAt(i));
-		if (parameter != NULL && strcmp(parameter->Kind(), B_GAIN) == 0)
-			return parameter;
-	}
-	return NULL;
-}
-
-
-bool
-DeviceWindow::_SpeakerVolume(float* percent)
-{
-	media_node node;
-	BString outputName;
-	if (!_FindOutput(&node, &outputName))
-		return false;
-	BParameterWeb* web = NULL;
-	bool found = false;
-	if (BMediaRoster::Roster()->GetParameterWebFor(node, &web) == B_OK) {
-		BContinuousParameter* parameter = SpeakerVolumeParameter(web);
-		float value;
-		size_t size = sizeof(value);
-		bigtime_t when;
-		if (parameter != NULL
-			&& parameter->GetValue(&value, &size, &when) == B_OK) {
-			*percent = value;
-			found = true;
-		}
-	}
-	delete web;
-	BMediaRoster::Roster()->ReleaseNode(node);
-	return found;
+	_AskWorker(kMsgWorkAudioOutput);
 }
 
 
 void
 DeviceWindow::_SetSpeakerVolume(float percent)
 {
-	media_node node;
-	BString outputName;
-	if (!_FindOutput(&node, &outputName))
-		return;
-	BParameterWeb* web = NULL;
-	if (BMediaRoster::Roster()->GetParameterWebFor(node, &web) == B_OK) {
-		BContinuousParameter* parameter = SpeakerVolumeParameter(web);
-		if (parameter != NULL)
-			parameter->SetValue(&percent, sizeof(percent), system_time());
-	}
-	delete web;
-	BMediaRoster::Roster()->ReleaseNode(node);
+	BMessage request(kMsgWorkVolume);
+	request.AddString("name", fName);
+	request.AddFloat("percent", percent);
+	fWorker.SendMessage(&request);
+}
+
+
+/*!	Has the worker do something with the device, or its audio output. */
+void
+DeviceWindow::_AskWorker(uint32 what)
+{
+	BMessage request(what);
+	request.AddString("name", fName);
+	fWorker.SendMessage(&request);
 }
 
 
 void
 DeviceWindow::_Connect(bool connect)
 {
-	LocalDevice* local = LocalDevice::GetLocalDevice();
-	if (local == NULL)
-		return;
-	bdaddr_t address = bdaddrUtils::FromString(fAddress.String());
-	BObjectList<RemoteDevice> devices = RemoteDevice::GetRemoteDevices(local);
-	for (int32 i = 0; i < devices.CountItems(); i++) {
-		RemoteDevice* device = devices.ItemAt(i);
-		if (!bdaddrUtils::Compare(device->GetBluetoothAddress(), address))
-			continue;
-		if (connect)
-			device->Connect();
-		else
-			device->Disconnect(false);
-		break;
-	}
+	BMessage request(kMsgWorkConnect);
+	request.AddBool("connect", connect);
+	fWorker.SendMessage(&request);
 	fStatusView->SetText(connect ? B_TRANSLATE("Connecting" B_UTF8_ELLIPSIS)
 		: B_TRANSLATE("Disconnecting" B_UTF8_ELLIPSIS));
 }
@@ -642,20 +567,24 @@ DeviceWindow::_Forget()
 		B_TRANSLATE("Cancel"), B_TRANSLATE("Forget"), NULL,
 		B_WIDTH_AS_USUAL, B_WARNING_ALERT);
 	alert->SetShortcut(0, B_ESCAPE);
-	if (alert->Go() != 1)
-		return;
+	// not waited for here: the window goes on meanwhile
+	alert->Go(new BInvoker(new BMessage(kMsgForgetConfirmed), this));
+}
 
-	LocalDevice* local = LocalDevice::GetLocalDevice();
-	if (local == NULL)
+
+void
+DeviceWindow::_ForgetDone(status_t status)
+{
+	if (status != B_OK) {
+		BString text(B_TRANSLATE("%device% could not be forgotten: %error%"));
+		text.ReplaceFirst("%device%", fName);
+		text.ReplaceFirst("%error%", strerror(status));
+		BAlert* alert = new BAlert(B_TRANSLATE("Forget the device"),
+			text.String(), B_TRANSLATE("OK"), NULL, NULL, B_WIDTH_AS_USUAL,
+			B_WARNING_ALERT);
+		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
+		alert->Go(NULL);
 		return;
-	bdaddr_t address = bdaddrUtils::FromString(fAddress.String());
-	BObjectList<RemoteDevice> devices = RemoteDevice::GetRemoteDevices(local);
-	for (int32 i = 0; i < devices.CountItems(); i++) {
-		if (bdaddrUtils::Compare(devices.ItemAt(i)->GetBluetoothAddress(),
-				address)) {
-			devices.ItemAt(i)->Disconnect(true);
-			break;
-		}
 	}
 
 	// a device without a bond leaves the list only this way

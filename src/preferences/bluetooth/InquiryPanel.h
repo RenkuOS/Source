@@ -45,6 +45,8 @@ private:
 
 	bool					fScanning;
 	bool					fRetrieving;
+	int32					fScanCount;
+		// tells the time limit of a scan from that of the next
 	Bluetooth::LocalDevice*	fLocalDevice;
 	Bluetooth::DiscoveryAgent* fDiscoveryAgent;
 	Bluetooth::DiscoveryListener* fDiscoveryListener;

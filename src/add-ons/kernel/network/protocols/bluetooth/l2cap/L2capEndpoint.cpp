@@ -533,10 +533,20 @@ L2capEndpoint::SendData(net_buffer* buffer)
 }
 
 
+/*!	On success the buffer belongs to the endpoint; on error, it is still the
+	caller's. With a \a connection, the data came on a channel: it is accepted
+	only on an open channel, and from the link the channel was opened on.
+*/
 status_t
-L2capEndpoint::ReceiveData(net_buffer* buffer)
+L2capEndpoint::ReceiveData(net_buffer* buffer, HciConnection* connection)
 {
 	CALLED();
+	if (connection != NULL) {
+		MutexLocker locker(fLock);
+		if (fState != OPEN || fConnection != connection)
+			return ENOTCONN;
+	}
+
 	// FIXME: Check address specified in net_buffer!
 	status_t status = gStackModule->fifo_enqueue_buffer(&fReceiveQueue, buffer);
 
@@ -551,43 +561,54 @@ L2capEndpoint::ReceiveData(net_buffer* buffer)
 L2capEndpoint::_ConfigTimer(net_timer* timer, void* _endpoint)
 {
 	L2capEndpoint* endpoint = (L2capEndpoint*)_endpoint;
+	net_socket* socket = endpoint->socket;
 
-	MutexLocker locker(endpoint->fLock);
-	if (!locker.IsLocked())
+	// Ending the channel unbinds it. Once its listener is closed, that
+	// binding can be the only reference left to a child not yet accepted,
+	// and the endpoint would be deleted right there, on this thread, with
+	// fLock held (the destructor locks it again). A reference of ours,
+	// released with the lock dropped, keeps it until then. It fails if the
+	// socket is already going away: its teardown waits for this timer.
+	if (!gSocketModule->acquire_socket(socket))
 		return;
 
-	if (endpoint->fState == WAIT_FOR_SECURITY) {
-		if (!endpoint->_SecurityWait()
-			|| !gSocketModule->has_parent(endpoint->socket))
-			return;
-
-		// Refused, and never accepted: nobody would ever close it, and it
-		// would keep a place of the listener's backlog. Aborted as TCP does
-		// it, taking a reference first and releasing it with the lock
-		// dropped: the parent's goes with set_aborted(), and the endpoint
-		// may be deleted with the last one.
-		net_socket* socket = endpoint->socket;
-		// the listener may be going away with its children
-		if (!gSocketModule->acquire_socket(socket))
-			return;
-		locker.Unlock();
+	// A channel the device opened, refused before it was ever accepted:
+	// nobody would close it, and it would keep a place of the listener's
+	// backlog. Aborted as TCP does it, with the lock dropped: the parent's
+	// reference goes with set_aborted().
+	if (endpoint->_ConfigTimeout() && gSocketModule->has_parent(socket))
 		gSocketModule->set_aborted(socket);
-		gSocketModule->release_socket(socket);
-		return;
-	}
-	if (endpoint->fState != CONFIGURATION)
-		return;
 
-	if (endpoint->fConfigState.out < ConfigState::SENT)
-		endpoint->_SendChannelConfig();
-	else if (endpoint->fConfigState.out == ConfigState::SENT) {
-		if (endpoint->fConfigPending)
-			endpoint->_GiveUpConfiguration("still pending after ERTX");
-		else if (endpoint->fConfigRetries++ < 3)
-			endpoint->_SendChannelConfig();
+	gSocketModule->release_socket(socket);
+}
+
+
+/*!	The work of the configuration timer, under fLock. Returns whether the
+	channel was refused for the security of its link.
+*/
+bool
+L2capEndpoint::_ConfigTimeout()
+{
+	MutexLocker locker(fLock);
+	if (!locker.IsLocked())
+		return false;
+
+	if (fState == WAIT_FOR_SECURITY)
+		return _SecurityWait();
+	if (fState != CONFIGURATION)
+		return false;
+
+	if (fConfigState.out < ConfigState::SENT)
+		_SendChannelConfig();
+	else if (fConfigState.out == ConfigState::SENT) {
+		if (fConfigPending)
+			_GiveUpConfiguration("still pending after ERTX");
+		else if (fConfigRetries++ < 3)
+			_SendChannelConfig();
 		else
-			endpoint->_GiveUpConfiguration("not answered");
+			_GiveUpConfiguration("not answered");
 	}
+	return false;
 }
 
 
@@ -689,7 +710,10 @@ L2capEndpoint::_SendQueued()
 		header->dcid = B_HOST_TO_LENDIAN_INT16(fDestinationChannelID);
 
 		buffer->type = fConnection->handle;
-		btDevices->PostACL(fConnection->ndevice->index, buffer);
+		// Hid is the device index, and is set even before the connection
+		// complete event gives the connection its ndevice
+		// PostACL() frees the buffer if it fails
+		btDevices->PostACL(fConnection->Hid, buffer);
 	}
 
 	if (noRoom)
@@ -719,6 +743,17 @@ L2capEndpoint::_DeviceHasRoom(size_t size)
 	// the HCI layer cuts it in packets of the device's size
 	int32 packets = (size + device->mtu - 1) / device->mtu;
 	return packets <= room;
+}
+
+
+/*!	Whether the channel was opened on \a connection: channel IDs are not per
+	link here, so a command from another link must not reach it.
+*/
+bool
+L2capEndpoint::IsOnConnection(HciConnection* connection)
+{
+	MutexLocker locker(fLock);
+	return fConnection != NULL && fConnection == connection;
 }
 
 

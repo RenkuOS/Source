@@ -38,6 +38,10 @@ Transfer::~Transfer()
 	if (fRequestData)
 		delete fRequestData;
 
+	// and of the isochronous data: IsochronousPipe::QueueIsochronous()
+	// allocates it for every transfer
+	delete fIsochronousData;
+
 	if (fVector && fVector != &fData)
 		delete[] fVector;
 

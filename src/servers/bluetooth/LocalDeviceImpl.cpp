@@ -780,8 +780,35 @@ LocalDeviceImpl::HandleEvent(struct hci_event_header* event)
 
 			request = FindPetition(event->ecode, commandStatus->opcode,
 				&eventIndexLocation);
-			if (request != NULL)
+			if (request != NULL) {
 				CommandStatus(commandStatus, request, eventIndexLocation);
+				break;
+			}
+
+			// A controller that will not run a command at all refuses it
+			// here, and then says nothing further about it - there will be
+			// no Command Complete. Whoever asked for one is waiting for an
+			// answer that is never coming, so hand them the refusal and let
+			// the request go. Not every controller implements every command,
+			// and one that does not should not be able to wedge its caller.
+			if (commandStatus->status != BT_OK) {
+				request = FindPetition(HCI_EVENT_CMD_COMPLETE,
+					commandStatus->opcode, &eventIndexLocation);
+
+				if (request != NULL) {
+					TRACE_BT("LocalDeviceImpl: %s refused, failing the"
+						" request waiting on it\n",
+						BluetoothCommandOpcode(commandStatus->opcode));
+
+					BMessage refusal;
+					refusal.AddUInt8("status", commandStatus->status);
+					request->SendReply(&refusal);
+
+					// answered: the request is not used any more, as after
+					// a Command Complete
+					ClearWantedEvent(request);
+				}
+			}
 
 			break;
 		}
@@ -1642,13 +1669,14 @@ LocalDeviceImpl::RemoteNameRequestComplete(
 	BMessage reply;
 
 	if (remotename->status == BT_OK) {
-		reply.AddString("friendlyname", (const char*)remotename->remote_name );
+		// the 248 byte name is not NUL terminated when it fills the field
+		BString name((const char*)remotename->remote_name,
+			sizeof(remotename->remote_name));
+		reply.AddString("friendlyname", name);
 
 		// keep it, for the list of the paired devices
 		ServerRemoteDevice* rd = RemoteDeviceByAddr(remotename->bdaddr);
 		if (rd != NULL) {
-			BString name((const char*)remotename->remote_name,
-				sizeof(remotename->remote_name));
 			if (name != rd->friendly_name) {
 				rd->friendly_name = name;
 				_RememberDevice(rd);
@@ -2169,7 +2197,7 @@ LocalDeviceImpl::SetConnEncryption(uint16 handle, bool encryption_enabled)
 
 
 void
-LocalDeviceImpl::Authenticate(uint16 handle)
+LocalDeviceImpl::Authenticate(uint16 handle, bool answerKeyRequest)
 {
 	TRACE_BT("LocalDeviceImpl: %s...\n", __FUNCTION__);
 
@@ -2192,9 +2220,11 @@ LocalDeviceImpl::Authenticate(uint16 handle)
 	newRequest->AddInt16("eventExpected", HCI_EVENT_CMD_STATUS);
 	newRequest->AddInt16("opcodeExpected", PACK_OPCODE(OGF_LINK_CONTROL, OCF_AUTH_REQUESTED));
 
-	// the controller asks for the key of the device first: when the link
-	// is authenticated long after it came up, no other request waits for it
-	newRequest->AddInt16("eventExpected", HCI_EVENT_LINK_KEY_REQ);
+	// The controller asks for the key of the device first: when the link is
+	// authenticated long after it came up, no other request waits for it. If
+	// it does not ask, the end of the authentication removes this too.
+	if (answerKeyRequest)
+		newRequest->AddInt16("eventExpected", HCI_EVENT_LINK_KEY_REQ);
 	newRequest->AddInt16("eventExpected", HCI_EVENT_AUTH_COMPLETE);
 
 	AddWantedEvent(newRequest);
@@ -2325,9 +2355,11 @@ LocalDeviceImpl::PinCodeRequest(struct hci_ev_pin_code_req* event,
 	// A legacy pairing (before Bluetooth 2.1). Headphones, speakers and game
 	// pads have no keys to type a PIN on: theirs is fixed, "0000" nearly
 	// always, as Android and the GNOME wizard assume. Offered once on their
-	// behalf; if it fails, the next pairing asks the user.
+	// behalf; if it fails, the next pairing asks the user. Only for a device
+	// the user connected: one that connects to us says what class it is, and
+	// would get a bond without anybody knowing.
 	ServerRemoteDevice* rd = RemoteDeviceByAddr(event->bdaddr);
-	if (rd != NULL && !rd->autoPinTried && _HasNoKeypad(rd)) {
+	if (rd != NULL && rd->outgoing && !rd->autoPinTried && _HasNoKeypad(rd)) {
 		rd->autoPinTried = true;
 		char pin[16] = { '0', '0', '0', '0' };
 		size_t size;
@@ -2613,14 +2645,28 @@ LocalDeviceImpl::UserConfirmationRequest(struct hci_ev_user_confirmation_request
 
 	// As Linux decides: when neither side asks for MITM protection, or the
 	// device has nothing to show a number on, there is nothing to compare
-	// (Just Works) and the pairing is confirmed here. Otherwise the user
-	// compares the numbers, the answer comes in UserConfirmationAnswer().
+	// (Just Works) and the pairing is confirmed here, if the user started it
+	// by connecting the device. A device that connected to us needs the
+	// consent of the user: anybody in range can do that. Otherwise the user
+	// compares the numbers. The answer comes in UserConfirmationAnswer().
 	ServerRemoteDevice* rd = RemoteDeviceByAddr(event->bdaddr);
-	if (rd != NULL && rd->remoteIOKnown
+	if (rd == NULL) {
+		// nobody to ask about
+		UserConfirmationAnswer(event->bdaddr, false);
+		if (request != NULL)
+			ClearWantedEvent(request);
+		return;
+	}
+
+	bool compare = rd->remoteIOKnown
 		&& rd->remoteIOCapability != HCI_IO_CAP_NO_INPUT_NO_OUTPUT
-		&& (rd->remoteAuthentication & 0x01) != 0) {
-		Notifications::ConfirmPairing(rd,
-			B_LENDIAN_TO_HOST_INT32(event->passkey), GetID());
+		&& (rd->remoteAuthentication & 0x01) != 0;
+	if (compare || !rd->outgoing) {
+		if (compare) {
+			Notifications::ConfirmPairing(rd,
+				B_LENDIAN_TO_HOST_INT32(event->passkey), GetID());
+		} else
+			Notifications::AuthorizePairing(rd, GetID());
 		if (request != NULL)
 			ClearWantedEvent(request);
 		return;

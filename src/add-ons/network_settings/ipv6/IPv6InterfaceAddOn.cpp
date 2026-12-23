@@ -73,7 +73,7 @@ IPv6InterfaceItem::IPv6InterfaceItem(const char* interface,
 
 IPv6InterfaceItem::~IPv6InterfaceItem()
 {
-	if (fView->Parent() == NULL)
+	if (fView != NULL && fView->Parent() == NULL)
 		delete fView;
 
 	delete fItem;

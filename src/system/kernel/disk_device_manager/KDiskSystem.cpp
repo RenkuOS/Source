@@ -6,6 +6,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <KernelExport.h>
 #include <util/kernel_cpp.h>
@@ -124,6 +125,9 @@ KDiskSystem::GetInfo(user_disk_system_info *info)
 {
 	if (!info)
 		return;
+
+	// clear the name tails and any padding before it reaches userland
+	memset(info, 0, sizeof(user_disk_system_info));
 
 	info->id = ID();
 	strlcpy(info->name, Name(), sizeof(info->name));

@@ -23,6 +23,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <math.h>
 
 #include <util/BitUtils.h>
@@ -55,11 +56,49 @@
 #define SYN_WIDTH				(4100)
 #define SYN_HEIGHT				(3140)
 
+// The resolution of a Synaptics touchpad, in units per millimetre: the
+// Synaptics PS/2 TouchPad Interfacing Guide (511-000275-01 Rev. B), section
+// 3.2.4, gives 85 x 94 as typical. SYN_WIDTH is about the width of such a pad.
+static const float kSynapticsUnitsPerMM = 85;
+
+// Synaptics units per pointer unit, as in _GetRawMovement()
+static const float kTranslation = 12;
+
+// A resting finger wobbles. On a pad with a known size, the position follows
+// the finger only once it is more than this away from it (0.15 mm), so that
+// the pointer does not move back and forth by a unit.
+static const float kHysteresis = kSynapticsUnitsPerMM * 0.15f;
+
 
 static int32
 make_small(float value)
 {
 	return (int32)truncf(value);
+}
+
+/*!	Returns the movement, in steps before the acceleration, that gives
+	\a steps once accelerated by _GetRawMovement().
+*/
+static inline float
+unaccelerate(float steps, float acceleration)
+{
+	if (steps > 1.0)
+		return 1.0 + (steps - 1.0) / acceleration;
+	if (steps < -1.0)
+		return -1.0 + (steps + 1.0) / acceleration;
+	return steps;
+}
+
+
+//!	Returns \a position moved towards \a finger until it is kHysteresis away.
+static float
+follow(float position, float finger)
+{
+	if (finger > position + kHysteresis)
+		return finger - kHysteresis;
+	if (finger < position - kHysteresis)
+		return finger + kHysteresis;
+	return position;
 }
 
 static inline bool
@@ -109,6 +148,32 @@ three_or_more_fingers(const touchpad_movement* event) {
 // #pragma mark -
 
 
+MovementMaker::MovementMaker()
+	:
+	xDelta(0),
+	yDelta(0),
+	scrolling_x(0),
+	scrolling_y(0),
+	fSettings(kDefaultTouchpadSettings),
+	fSpeed(1),
+	fAreaWidth(1),
+	fAreaHeight(1),
+	fMovementMakerStarted(false),
+	fPreviousX(0),
+	fPreviousY(0),
+	fDeltaSumX(0),
+	fDeltaSumY(0),
+	fIdlePacketsX(0),
+	fIdlePacketsY(0),
+	fUnitScale(0),
+	fPositionX(0),
+	fPositionY(0),
+	fSmallMovement(3)
+{
+	memset(&fSpecs, 0, sizeof(fSpecs));
+}
+
+
 void
 MovementMaker::SetSettings(const touchpad_settings& settings)
 {
@@ -135,6 +200,17 @@ MovementMaker::SetSpecs(const touchpad_specs& specs)
 	// calibrated on the synaptics touchpad; a wider pad would get speed 0
 	fSpeed = min_c(max_c(SYN_WIDTH / fAreaWidth, 1), INT8_MAX);
 	fSmallMovement = 3 / fSpeed;
+
+	// A pad that gives its physical width moves the pointer by the same
+	// distance for a millimetre as a Synaptics pad does, rather than across
+	// the screen by the same part for the same part of the pad: a large pad
+	// is not slower than a small one. The driver gives y the resolution of
+	// x.
+	fUnitScale = 0;
+	if (fSpecs.width != 0) {
+		fUnitScale = kSynapticsUnitsPerMM * fSpecs.width
+			/ (10.0f * fAreaWidth);
+	}
 }
 
 
@@ -149,6 +225,10 @@ MovementMaker::StartNewMovment()
 		fSettings.scroll_ystepsize = 1;
 
 	fMovementMakerStarted = true;
+	fDeltaSumX = 0;
+	fDeltaSumY = 0;
+	fIdlePacketsX = 0;
+	fIdlePacketsY = 0;
 	scrolling_x = 0;
 	scrolling_y = 0;
 }
@@ -205,14 +285,17 @@ MovementMaker::_GetRawMovement(uint32 posX, uint32 posY)
 {
 	CALLED();
 
+	if (fUnitScale > 0) {
+		_GetScaledMovement(posX, posY);
+		return;
+	}
+
 	// calibrated on the synaptics touchpad
 	posX = posX * SYN_WIDTH / fAreaWidth;
 	posY = posY * SYN_HEIGHT / fAreaHeight;
 
 	const float acceleration = 0.8;
 	const float translation = 12.0;
-
-	int diff;
 
 	if (fMovementMakerStarted) {
 		fMovementMakerStarted = false;
@@ -222,54 +305,128 @@ MovementMaker::_GetRawMovement(uint32 posX, uint32 posY)
 		// deltas are automatically reset
 	}
 
-	// accumulate delta and store current pos, reset if pos did not change
-	diff = posX - fPreviousX;
-	// lessen the effect of small diffs
-	if ((diff > -fSmallMovement && diff < -1)
-		|| (diff > 1 && diff < fSmallMovement)) {
-		diff /= 2;
-	}
-	if (diff == 0)
-		fDeltaSumX = 0;
-	else
-		fDeltaSumX += diff;
+	// Reset an axis's accumulated sub-pixel remainder if it pauses for
+	// several consecutive packets (preventing off-axis drift during long
+	// single-axis drags/scrolls) or reverses direction, while keeping
+	// remainders across short pauses on shallow diagonal moves. Note that
+	// this threshold is packet-based rather than time-based, so very shallow
+	// diagonals whose slower axis steps less often than every 4 packets still
+	// reset on high-rate touchpads.
+	const uint8 kMaxIdlePacketsBeforeReset = 4;
 
-	diff = posY - fPreviousY;
-	// lessen the effect of small diffs
-	if ((diff > -fSmallMovement && diff < -1)
-		|| (diff > 1 && diff < fSmallMovement)) {
-		diff /= 2;
+	int diffX = posX - fPreviousX;
+	if ((diffX > -fSmallMovement && diffX < -1)
+		|| (diffX > 1 && diffX < fSmallMovement)) {
+		diffX /= 2;
 	}
-	if (diff == 0)
+
+	int diffY = posY - fPreviousY;
+	if ((diffY > -fSmallMovement && diffY < -1)
+		|| (diffY > 1 && diffY < fSmallMovement)) {
+		diffY /= 2;
+	}
+
+	if (diffX == 0 && diffY == 0) {
+		fDeltaSumX = 0;
 		fDeltaSumY = 0;
-	else
-		fDeltaSumY += diff;
+		fIdlePacketsX = 0;
+		fIdlePacketsY = 0;
+	} else {
+		if (diffX == 0) {
+			if (fIdlePacketsX < kMaxIdlePacketsBeforeReset)
+				fIdlePacketsX++;
+			if (fIdlePacketsX >= kMaxIdlePacketsBeforeReset)
+				fDeltaSumX = 0;
+		} else {
+			fIdlePacketsX = 0;
+			if ((fDeltaSumX > 0 && diffX < 0) || (fDeltaSumX < 0 && diffX > 0))
+				fDeltaSumX = diffX;
+			else
+				fDeltaSumX += diffX;
+		}
+
+		if (diffY == 0) {
+			if (fIdlePacketsY < kMaxIdlePacketsBeforeReset)
+				fIdlePacketsY++;
+			if (fIdlePacketsY >= kMaxIdlePacketsBeforeReset)
+				fDeltaSumY = 0;
+		} else {
+			fIdlePacketsY = 0;
+			if ((fDeltaSumY > 0 && diffY < 0) || (fDeltaSumY < 0 && diffY > 0))
+				fDeltaSumY = diffY;
+			else
+				fDeltaSumY += diffY;
+		}
+	}
 
 	fPreviousX = posX;
 	fPreviousY = posY;
 
-	// compute current delta and reset accumulated delta if
-	// abs() is greater than 1
+	// compute current delta; what is left of it after the whole steps stays
+	// in the accumulated delta for the next event, so that a pad reporting
+	// often, with small steps each time, does not lose part of the movement
 	xDelta = fDeltaSumX / translation;
 	yDelta = fDeltaSumY / translation;
-	if (xDelta > 1.0) {
-		fDeltaSumX = 0.0;
+	if (xDelta > 1.0)
 		xDelta = 1.0 + (xDelta - 1.0) * acceleration;
-	} else if (xDelta < -1.0) {
-		fDeltaSumX = 0.0;
+	else if (xDelta < -1.0)
 		xDelta = -1.0 + (xDelta + 1.0) * acceleration;
-	}
 
-	if (yDelta > 1.0) {
-		fDeltaSumY = 0.0;
+	if (yDelta > 1.0)
 		yDelta = 1.0 + (yDelta - 1.0) * acceleration;
-	} else if (yDelta < -1.0) {
-		fDeltaSumY = 0.0;
+	else if (yDelta < -1.0)
 		yDelta = -1.0 + (yDelta + 1.0) * acceleration;
+
+	// the steps made are taken off in raw units, before the acceleration
+	float stepX = make_small(xDelta);
+	float stepY = make_small(yDelta);
+	fDeltaSumX -= unaccelerate(stepX, acceleration) * translation;
+	fDeltaSumY -= unaccelerate(stepY, acceleration) * translation;
+
+	xDelta = stepX;
+	yDelta = stepY;
+}
+
+
+/*!	_GetRawMovement() for a pad with a known physical size: the movement is
+	that of the finger in Synaptics units, less kHysteresis, divided by
+	kTranslation. What is left of a pointer unit is kept for the next report,
+	as _GetRawMovement() does, but also when the finger did not move on that
+	axis in this one: a pad that reports often moves one axis of a shallow
+	diagonal only in some reports, and _GetRawMovement() drops what that axis
+	gathered in the others. Nor does it halve small movements or slow down
+	large ones; the pointer moves by the same distance for a millimetre at any
+	speed.
+*/
+void
+MovementMaker::_GetScaledMovement(uint32 posX, uint32 posY)
+{
+	CALLED();
+
+	float x = posX * fUnitScale;
+	float y = posY * fUnitScale;
+
+	if (fMovementMakerStarted) {
+		fMovementMakerStarted = false;
+		fPositionX = x;
+		fPositionY = y;
+		fDeltaSumX = 0;
+		fDeltaSumY = 0;
 	}
 
-	xDelta = make_small(xDelta);
-	yDelta = make_small(yDelta);
+	x = follow(fPositionX, x);
+	y = follow(fPositionY, y);
+	fDeltaSumX += x - fPositionX;
+	fDeltaSumY += y - fPositionY;
+	fPositionX = x;
+	fPositionY = y;
+	fPreviousX = (uint32)x;
+	fPreviousY = (uint32)y;
+
+	xDelta = truncf(fDeltaSumX / kTranslation);
+	yDelta = truncf(fDeltaSumY / kTranslation);
+	fDeltaSumX -= xDelta * kTranslation;
+	fDeltaSumY -= yDelta * kTranslation;
 }
 
 
@@ -295,16 +452,37 @@ MovementMaker::_ComputeAcceleration(int8 accel_factor)
 
 #define fTapTimeOUT			200000
 
+// A pad that reports no pressure (minPressure == realMaxPressure) cannot tell
+// a light touch from a firm one, so the tap sensitivity sets the longest touch
+// that is still a tap instead: kNoPressureTapBase + kNoPressureTapStep per
+// step of the sensitivity, at most fTapTimeOUT. That is 150 ms at the default
+// of 20, 100 ms at 10, and fTapTimeOUT from 30 up.
+static const bigtime_t kNoPressureTapBase = 50000;
+static const bigtime_t kNoPressureTapStep = 5000;
+
 
 TouchpadMovement::TouchpadMovement()
+	:
+	click_speed(500000),
+	fMovementStarted(false),
+	fScrollingStarted(false),
+	fTapStarted(false),
+	fTapTime(0),
+	fTapMaxDuration(fTapTimeOUT),
+	fTapDeltaX(0),
+	fTapDeltaY(0),
+	fTapClicks(0),
+	fTapFingers(0),
+	fTapdragStarted(false),
+	fValidEdgeMotion(false),
+	fLastEdgeMotion(0),
+	fRestEdgeMotion(0),
+	fDoubleClick(false),
+	fClickLastTime(0),
+	fClickCount(0),
+	fButtonsState(0)
 {
 	CALLED();
-
-	fMovementStarted = false;
-	fScrollingStarted = false;
-	fTapStarted = false;
-	fValidEdgeMotion = false;
-	fDoubleClick = false;
 }
 
 TouchpadMovement::~TouchpadMovement() {
@@ -604,6 +782,11 @@ TouchpadMovement::_NoTouchToMovement(const touchpad_movement *event,
 		fTapClicks = 0;
 	}
 
+	if (fTapStarted && movement->timestamp - fTapTime > fTapMaxDuration) {
+		TRACE("TouchpadMovement: touch too long for a tap\n");
+		fTapStarted = false;
+	}
+
 	if (fTapStarted || fDoubleClick) {
 		TRACE("TouchpadMovement: tap gesture\n");
 		fTapClicks++;
@@ -776,15 +959,27 @@ TouchpadMovement::_CheckScrollingToMovement(const touchpad_movement *event,
 void
 TouchpadMovement::_CheckTapStarted(const touchpad_movement *event)
 {
-	// use only a fraction of pressure range, the max pressure seems to be
-	// to high
-	float pressure = 20 * (event->zPressure - fSpecs.minPressure)
-		/ (fSpecs.realMaxPressure - fSpecs.minPressure);
-	if (!fTapStarted
-		&& fSettings.tapgesture_sensibility > 0.
-		&& fSettings.tapgesture_sensibility > (20 - pressure)) {
+	bool tap;
+	bigtime_t maxDuration = fTapTimeOUT;
+	if (fSpecs.realMaxPressure <= fSpecs.minPressure) {
+		// no pressure, see kNoPressureTapBase
+		tap = fSettings.tapgesture_sensibility > 0;
+		maxDuration = min_c(kNoPressureTapBase
+			+ fSettings.tapgesture_sensibility * kNoPressureTapStep,
+			(bigtime_t)fTapTimeOUT);
+	} else {
+		// use only a fraction of pressure range, the max pressure seems to be
+		// to high
+		float pressure = 20 * (event->zPressure - fSpecs.minPressure)
+			/ (fSpecs.realMaxPressure - fSpecs.minPressure);
+		tap = fSettings.tapgesture_sensibility > 0.
+			&& fSettings.tapgesture_sensibility > (20 - pressure);
+	}
+
+	if (!fTapStarted && tap) {
 		TRACE("TouchpadMovement: tap started\n");
 		fTapStarted = true;
+		fTapMaxDuration = maxDuration;
 		fTapTime = system_time();
 		fTapDeltaX = 0;
 		fTapDeltaY = 0;

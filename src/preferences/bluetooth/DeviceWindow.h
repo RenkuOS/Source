@@ -11,10 +11,9 @@
 #define DEVICE_WINDOW_H
 
 
+#include <Messenger.h>
 #include <String.h>
 #include <Window.h>
-
-#include <MediaNode.h>
 
 
 class BBox;
@@ -26,6 +25,12 @@ class BTextView;
 class DeviceIconView;
 
 
+// to a device window: come to the front, make the device the audio output of
+// the system
+static const uint32 kMsgShowDeviceWindow = 'dwSh';
+static const uint32 kMsgUseAsAudioOutput = 'dwAo';
+
+
 class DeviceWindow : public BWindow {
 public:
 								DeviceWindow(const char* address);
@@ -33,21 +38,17 @@ public:
 
 	virtual	void				MessageReceived(BMessage* message);
 
-			const BString&		Address() const { return fAddress; }
-
-			// makes the device the audio output of the system
-			void				UseAsAudioOutput();
-
 private:
 			void				_Update();
 			void				_UpdateFrom(const BMessage* reply);
-			void				_UpdateAudio(bool connected);
-			bool				_FindOutput(media_node* node,
-									BString* outputName);
+			void				_UpdateAudio();
+			void				_UpdateAudioFrom(const BMessage* info);
+			void				_UseAsAudioOutput();
+			void				_AskWorker(uint32 what);
 			void				_SetSpeakerVolume(float percent);
-			bool				_SpeakerVolume(float* percent);
 			void				_Connect(bool connect);
 			void				_Forget();
+			void				_ForgetDone(status_t status);
 			void				_OpenInputSettings();
 
 private:
@@ -80,6 +81,8 @@ private:
 			bool				fInfoKnown;
 			bool				fUseAsOutput;
 				// asked for before the server told the name of the device
+			BMessenger			fWorker;
+			bool				fAudioAsked;
 };
 
 

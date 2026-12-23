@@ -22,6 +22,7 @@
 #include <KernelExport.h>
 
 #include <lock.h>
+#include <team.h>
 #include <net_datalink.h>
 #include <net_device.h>
 #include <ProtocolUtilities.h>
@@ -143,7 +144,7 @@ status_t
 LinkProtocol::Bind(const sockaddr* address)
 {
 	// Only root is allowed to bind to a link layer interface
-	if (address == NULL || geteuid() != 0)
+	if (address == NULL || geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
 
 	MutexLocker locker(fLock);
@@ -174,8 +175,10 @@ LinkProtocol::Bind(const sockaddr* address)
 		// based handlers!
 		status_t status = register_device_handler(boundTo->device, fBoundType,
 			&LinkProtocol::_ReceiveData, this);
-		if (status != B_OK)
+		if (status != B_OK) {
+			put_device_interface(boundTo);
 			return status;
+		}
 	} else
 		fBoundType = 0;
 
@@ -409,14 +412,17 @@ link_control(net_protocol* _protocol, int level, int option, void* value,
 				return B_BAD_ADDRESS;
 			if (config.ifc_len < 0)
 				return B_BAD_VALUE;
-			if (check_request_buffer(config.ifc_buf, config.ifc_len) != B_OK)
+
+			// ifc_len is an int, so it must not be passed as a size_t
+			size_t size = config.ifc_len;
+			if (check_request_buffer(config.ifc_buf, size) != B_OK)
 				return B_BAD_ADDRESS;
 
-			status_t result = list_device_interfaces(config.ifc_buf,
-				(size_t*)&config.ifc_len);
+			status_t result = list_device_interfaces(config.ifc_buf, &size);
 			if (result != B_OK)
 				return result;
 
+			config.ifc_len = (int)size;
 			return user_memcpy(value, &config, sizeof(struct ifconf));
 		}
 
@@ -435,7 +441,7 @@ link_control(net_protocol* _protocol, int level, int option, void* value,
 			get_device_interface_address(interface, (sockaddr*)&address);
 			put_device_interface(interface);
 
-			return user_memcpy(&((struct ifreq*)value)->ifr_addr,
+			return copy_to_request(&((struct ifreq*)value)->ifr_addr,
 				&address, address.ss_len);
 		}
 
@@ -453,7 +459,7 @@ link_control(net_protocol* _protocol, int level, int option, void* value,
 			request.ifr_flags = interface->device->flags;
 			put_device_interface(interface);
 
-			return user_memcpy(&((struct ifreq*)value)->ifr_flags,
+			return copy_to_request(&((struct ifreq*)value)->ifr_flags,
 				&request.ifr_flags, sizeof(request.ifr_flags));
 		}
 
@@ -481,7 +487,7 @@ link_control(net_protocol* _protocol, int level, int option, void* value,
 		case SIOCSPACKETCAP:
 		{
 			// Only root is allowed to capture packets
-			if (geteuid() != 0)
+			if (geteuid() != 0 || team_current_is_jailed())
 				return B_NOT_ALLOWED;
 
 			struct ifreq request;

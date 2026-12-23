@@ -138,6 +138,26 @@ ShowPairingWindow(const bdaddr_t& address, BAlert* alert, BInvoker* invoker)
 	alert->Go(invoker);
 }
 
+
+/*!	Asks whether to pair \a device; the answer goes to the server. Escape
+	and closing the window refuse.
+*/
+void
+AskPairing(const ServerRemoteDevice* device, const BString& text,
+	int32 hciId)
+{
+	BAlert* alert = new BAlert(B_TRANSLATE("Bluetooth pairing"), text.String(),
+		B_TRANSLATE("Cancel"), B_TRANSLATE("Pair"), NULL, B_WIDTH_AS_USUAL,
+		B_IDEA_ALERT);
+	alert->SetShortcut(0, B_ESCAPE);
+
+	BMessage* message = new BMessage(kMsgPairingConfirmation);
+	message->AddInt32("hci_id", hciId);
+	message->AddData("bdaddr", B_ANY_TYPE, &device->bdaddr, sizeof(bdaddr_t));
+	ShowPairingWindow(device->bdaddr, alert,
+		new BInvoker(message, be_app_messenger));
+}
+
 }	// namespace
 
 
@@ -152,17 +172,23 @@ Notifications::ConfirmPairing(const ServerRemoteDevice* device,
 		"the same number:\n\n%passkey%"));
 	text.ReplaceAll("%device%", DeviceName(device).String());
 	text.ReplaceAll("%passkey%", FormatPasskey(passkey).String());
+	AskPairing(device, text, hciId);
+}
 
-	BAlert* alert = new BAlert(B_TRANSLATE("Bluetooth pairing"), text.String(),
-		B_TRANSLATE("Cancel"), B_TRANSLATE("Pair"), NULL, B_WIDTH_AS_USUAL,
-		B_IDEA_ALERT);
-	alert->SetShortcut(0, B_ESCAPE);
 
-	BMessage* message = new BMessage(kMsgPairingConfirmation);
-	message->AddInt32("hci_id", hciId);
-	message->AddData("bdaddr", B_ANY_TYPE, &device->bdaddr, sizeof(bdaddr_t));
-	ShowPairingWindow(device->bdaddr, alert,
-		new BInvoker(message, be_app_messenger));
+void
+Notifications::AuthorizePairing(const ServerRemoteDevice* device, int32 hciId)
+{
+	if (device == NULL)
+		return;
+
+	BString text(B_TRANSLATE("%device% (%address%) connected to this computer "
+		"and wants to pair.\n\nPair it only if you started this on the "
+		"device. A paired device can act as a keyboard or a mouse."));
+	text.ReplaceAll("%device%", DeviceName(device).String());
+	text.ReplaceAll("%address%",
+		bdaddrUtils::ToString(device->bdaddr).String());
+	AskPairing(device, text, hciId);
 }
 
 

@@ -17,7 +17,6 @@
 #define UPDATE_DECORATOR 'updc'
 #define UPDATE_COLOR_SET 'upcs'
 
-#define SET_VISIBLE 		'sVis'
 #define SET_DISCOVERABLE 	'sDis'
 #define SET_AUTHENTICATION 	'sAth'
 

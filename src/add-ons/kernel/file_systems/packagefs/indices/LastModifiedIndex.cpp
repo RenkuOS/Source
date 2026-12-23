@@ -22,9 +22,15 @@
 // #pragma mark - LastModifiedIndexPrimaryKey
 
 
+/*!	The keys are 64 bit seconds on every architecture, as in BFS: the query
+	code converts a query's value to the index type and positions the index
+	with KeyLength() bytes of it, and it reads the time of a node that is not
+	in the index as a B_INT64_TYPE. With 32 bit keys, or with 64 bit keys
+	declared as B_INT32_TYPE, a query would start at a random place.
+*/
 class LastModifiedIndexPrimaryKey {
 public:
-	LastModifiedIndexPrimaryKey(Node* node, time_t modified)
+	LastModifiedIndexPrimaryKey(Node* node, int64 modified)
 		:
 		node(node),
 		modified(modified)
@@ -38,7 +44,7 @@ public:
 	{
 	}
 
-	LastModifiedIndexPrimaryKey(time_t modified)
+	LastModifiedIndexPrimaryKey(int64 modified)
 		:
 		node(NULL),
 		modified(modified)
@@ -46,7 +52,7 @@ public:
 	}
 
 	Node*	node;
-	time_t	modified;
+	int64	modified;
 };
 
 
@@ -106,7 +112,7 @@ class LastModifiedIndex::IteratorList : public SinglyLinkedList<Iterator> {};
 
 struct LastModifiedIndex::IteratorPolicy {
 	typedef LastModifiedIndex								Index;
-	typedef time_t											Value;
+	typedef int64											Value;
 	typedef LastModifiedIndex::NodeTree						NodeTree;
 	typedef GenericIndexIteratorTreePolicy<IteratorPolicy>	TreePolicy;
 
@@ -117,8 +123,8 @@ struct LastModifiedIndex::IteratorPolicy {
 
 	static void GetNodeValue(Node* node, void* buffer, size_t* _keyLength)
 	{
-		*(time_t*)buffer = node->ModifiedTime().tv_sec;
-		*_keyLength = sizeof(time_t);
+		*(int64*)buffer = node->ModifiedTime().tv_sec;
+		*_keyLength = sizeof(int64);
 	}
 };
 
@@ -158,8 +164,8 @@ LastModifiedIndex::~LastModifiedIndex()
 status_t
 LastModifiedIndex::Init(Volume* volume)
 {
-	status_t error = Index::Init(volume, "last_modified", B_INT32_TYPE, true,
-		sizeof(time_t));
+	status_t error = Index::Init(volume, "last_modified", B_INT64_TYPE, true,
+		sizeof(int64));
 	if (error != B_OK)
 		return error;
 
@@ -202,8 +208,8 @@ LastModifiedIndex::NodeChanged(Node* node, uint32 statFields,
 	IteratorList iterators;
 	iterators.TakeFrom(fIteratorsToUpdate);
 
-	time_t oldLastModified = oldAttributes.ModifiedTime().tv_sec;
-	time_t newLastModified = node->ModifiedTime().tv_sec;
+	int64 oldLastModified = oldAttributes.ModifiedTime().tv_sec;
+	int64 newLastModified = node->ModifiedTime().tv_sec;
 	if (newLastModified == oldLastModified)
 		return;
 
@@ -260,11 +266,11 @@ LastModifiedIndex::InternalGetIterator()
 AbstractIndexIterator*
 LastModifiedIndex::InternalFind(const void* key, size_t length)
 {
-	if (length != sizeof(time_t))
+	if (length != sizeof(int64))
 		return NULL;
 	Iterator* iterator = new(std::nothrow) Iterator;
 	if (iterator != NULL) {
-		if (!iterator->SetTo(this, *(const time_t*)key)) {
+		if (!iterator->SetTo(this, *(const int64*)key)) {
 			delete iterator;
 			iterator = NULL;
 		}

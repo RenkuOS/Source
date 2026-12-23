@@ -43,7 +43,9 @@ public:
 
 			ssize_t		ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer);
 			status_t	SendData(net_buffer* buffer);
-			status_t	ReceiveData(net_buffer* buffer);
+			status_t	ReceiveData(net_buffer* buffer,
+							HciConnection* connection = NULL);
+			bool		IsOnConnection(HciConnection* connection);
 			ssize_t		Sendable();
 			ssize_t		Receivable();
 
@@ -73,6 +75,7 @@ private:
 
 	static	void		_SendTimer(net_timer* timer, void* _endpoint);
 	static	void		_ConfigTimer(net_timer* timer, void* _endpoint);
+			bool		_ConfigTimeout();
 			void		_SendQueued();
 			bool		_DeviceHasRoom(size_t size);
 			void		_GiveUpConfiguration(const char* reason);

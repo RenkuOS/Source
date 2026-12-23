@@ -40,8 +40,8 @@
 
 
 #define DRIVER_NAME		"amd_acp"
-#define AMD_ACP_DRIVER_MODULE_NAME "drivers/audio/amd_acp/driver_v1"
-#define AMD_ACP_DEVICE_MODULE_NAME "drivers/audio/amd_acp/device_v1"
+#define AMD_ACP_DRIVER_MODULE_NAME "drivers/audio/hmulti/amd_acp/driver_v1"
+#define AMD_ACP_DEVICE_MODULE_NAME "drivers/audio/hmulti/amd_acp/device_v1"
 #define AMD_ACP_DEVICE_PATH "audio/hmulti/amd_acp/1"
 
 #define TRACE_ALWAYS(x...)	dprintf(DRIVER_NAME ": " x)

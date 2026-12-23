@@ -19,6 +19,9 @@
 #include <Debug.h>
 #include <HttpTime.h>
 #include <NetworkCookie.h>
+#include <NetworkCookieJar.h>
+
+#include "NetworkCookieJarPrivate.h"
 
 using namespace BPrivate::Network;
 
@@ -209,6 +212,11 @@ BNetworkCookie::ParseCookieString(const BString& string, const BUrl& url)
 	if (!_CanBeSetFromUrl(url))
 		result = B_NOT_ALLOWED;
 
+	// Only a secure connection may set a Secure cookie
+	// (draft-ietf-httpbis-rfc6265bis-22, section 5.7, step 13).
+	if (Secure() && url.Protocol() != "https")
+		result = B_NOT_ALLOWED;
+
 	if (result != B_OK)
 		_Reset();
 
@@ -387,7 +395,26 @@ BNetworkCookie::Path() const
 time_t
 BNetworkCookie::ExpirationDate() const
 {
-	return fExpiration.Time_t();
+	// fExpiration is in UTC, as SetTime_t() makes it, but Time_t() would take
+	// it as local time (mktime()). Count the seconds from the epoch here.
+	// Like Time_t(), return -1 for a session cookie (no valid date) and for
+	// a date before 1970.
+	if (!fExpiration.IsValid())
+		return -1;
+
+	int64 days = BDate(1970, 1, 1).Difference(fExpiration.Date());
+	if (days < 0)
+		return -1;
+
+	const BTime& time = fExpiration.Time();
+	int64 seconds = days * 86400 + time.Hour() * 3600 + time.Minute() * 60
+		+ time.Second();
+
+	// time_t has 32 bits on x86: keep a date after 2038 in range.
+	if (sizeof(time_t) == 4 && seconds > INT_MAX)
+		seconds = INT_MAX;
+
+	return (time_t)seconds;
 }
 
 
@@ -513,7 +540,9 @@ BNetworkCookie::IsValidForDomain(const BString& domain) const
 	if (IsHostOnly())
 		return domain == cookieDomain;
 
-	// FIXME do not do substring matching on IP addresses. The RFCs disallow it.
+	// An IP address matches only itself (RFC 6265 section 5.1.3).
+	if (cookie_host_is_ip_address(domain.String()))
+		return domain == cookieDomain;
 
 	// Otherwise, the domains must match exactly, or the domain must have a dot
 	// character just before the common suffix.
@@ -526,23 +555,22 @@ BNetworkCookie::IsValidForDomain(const BString& domain) const
 bool
 BNetworkCookie::IsValidForPath(const BString& path) const
 {
+	// RFC 6265 section 5.1.4: the request path itself is matched, not its
+	// directory, so a cookie with Path=/account is sent to /account.
 	const BString& cookiePath = Path();
-	BString normalizedPath = path;
-	int slashPos = normalizedPath.FindLast('/');
-	if (slashPos != normalizedPath.Length() - 1)
-		normalizedPath.Truncate(slashPos + 1);
+	const BString requestPath = path.IsEmpty() ? BString("/") : path;
 
-	if (normalizedPath.Length() < cookiePath.Length())
+	if (requestPath.Length() < cookiePath.Length())
 		return false;
 
 	// The cookie path must be a prefix of the path string, but only
 	// at a path boundary. For example, /foo must not match /foobar.
-	if (normalizedPath.Compare(cookiePath, cookiePath.Length()) != 0)
+	if (requestPath.Compare(cookiePath, cookiePath.Length()) != 0)
 		return false;
 
-	return normalizedPath.Length() == cookiePath.Length()
+	return requestPath.Length() == cookiePath.Length()
 		|| cookiePath.EndsWith("/")
-		|| normalizedPath[cookiePath.Length()] == '/';
+		|| requestPath[cookiePath.Length()] == '/';
 }
 
 
@@ -565,8 +593,6 @@ BNetworkCookie::_CanBeSetFromDomain(const BString& domain) const
 	// This is NOT as straightforward as relying on the last dot in the domain.
 	// Here's a list of TLD:
 	// https://github.com/rsimoes/Mozilla-PublicSuffix/blob/master/effective_tld_names.dat
-
-	// FIXME do not do substring matching on IP addresses. The RFCs disallow it.
 
 	// A cookie domain attribute is valid only for the exact host or one of
 	// its parent domains. This is the same boundary rule used when deciding

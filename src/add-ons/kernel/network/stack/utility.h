@@ -74,6 +74,7 @@ void		uninit_timers(void);
 // syscall restart
 bool		is_syscall(void);
 status_t	check_request_buffer(const void* buffer, size_t size);
+status_t	copy_to_request(void* to, const void* from, size_t size);
 bool		may_change_configuration(void);
 bool		is_restarted_syscall(void);
 bigtime_t	set_syscall_restart_timeout(bigtime_t relativeTimeout);

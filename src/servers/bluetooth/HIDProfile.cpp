@@ -45,6 +45,11 @@
 static const bigtime_t kSecureLinkTimeout = 30000000;
 static const bigtime_t kAuthenticateAfter = 2000000;
 
+// A device that opened one of its channels has this time for the other one.
+// Anybody in range can open channels, so only a few of them can wait.
+static const bigtime_t kSecondChannelTimeout = 30000000;
+static const int32 kMaxWaitingDevices = 8;
+
 namespace {
 
 
@@ -69,6 +74,7 @@ struct IncomingChannels {
 	bdaddr_t	address;
 	int			control;
 	int			interrupt;
+	bigtime_t	since;
 };
 
 
@@ -511,6 +517,29 @@ IncomingThread(void* data)
 }
 
 
+/*!	Closes the channels of the devices that never opened their other one, and
+	those of the oldest when too many wait. The lock must be held.
+*/
+void
+DropWaitingChannels()
+{
+	bigtime_t now = system_time();
+	while (!sIncoming.IsEmpty()) {
+		// the oldest are at the start
+		IncomingChannels* channels = sIncoming.ItemAt(0);
+		if (now - channels->since < kSecondChannelTimeout
+			&& sIncoming.CountItems() < kMaxWaitingDevices) {
+			break;
+		}
+		if (channels->control >= 0)
+			close(channels->control);
+		if (channels->interrupt >= 0)
+			close(channels->interrupt);
+		delete sIncoming.RemoveItemAt(0);
+	}
+}
+
+
 /*!	A device connected one of its channels to us: once both are there, a
 	thread of its own serves it.
 */
@@ -527,15 +556,17 @@ IncomingChannel(const bdaddr_t& address, uint16 psm, int fd)
 			channels = sIncoming.ItemAt(i);
 	}
 	if (channels == NULL) {
+		DropWaitingChannels();
 		channels = new(std::nothrow) IncomingChannels;
-		if (channels == NULL) {
+		if (channels == NULL || !sIncoming.AddItem(channels)) {
+			delete channels;
 			close(fd);
 			return;
 		}
 		channels->address = address;
 		channels->control = -1;
 		channels->interrupt = -1;
-		sIncoming.AddItem(channels);
+		channels->since = system_time();
 	}
 
 	int& slot = psm == HID_PSM_CONTROL ? channels->control : channels->interrupt;
@@ -605,6 +636,12 @@ ListenThread(void* data)
 			if (errno == EINTR)
 				continue;
 			TRACE_BT("HID: accept on PSM %#x: %s\n", psm, strerror(errno));
+			if (errno == ECONNABORTED || errno == EMFILE || errno == ENFILE
+				|| errno == ENOMEM || errno == ENOBUFS) {
+				// this one is lost, but not the socket
+				snooze(1000000);
+				continue;
+			}
 			break;
 		}
 		IncomingChannel(peer.l2cap_bdaddr, psm, fd);
@@ -636,6 +673,15 @@ HIDProfile::Connect(const bdaddr_t& address, const BMessage& serviceRecord)
 	SaveKnownDescriptor(address, descriptor, descriptorLength);
 	TRACE_BT("HID: report descriptor of %" B_PRIuSIZE " bytes, connecting\n",
 		descriptorLength);
+
+	// If the device has just connected to us and only its descriptor was
+	// missing, the thread that serves it goes on with the channels it opened.
+	sLock.Lock();
+	bool served = IndexOf(sIncomingServed, address) >= 0;
+	sLock.Unlock();
+	if (served)
+		return B_OK;
+
 	status = StartConnection(address, descriptor, descriptorLength);
 	return status == B_BUSY ? B_OK : status;
 }

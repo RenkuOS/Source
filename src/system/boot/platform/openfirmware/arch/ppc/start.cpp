@@ -60,6 +60,15 @@ determine_machine(void)
 			gMachine |= MACHINE_PEGASOS;
 	}
 
+	// Recent OpenBIOS versions use the emulated Mac's identity at the root.
+	intptr_t found;
+	if (gMachine == MACHINE_MAC
+		&& of_interpret("\" openbios-video-width\" $find "
+			"if drop true else 2drop false then", 0, 1, &found) == B_OK
+		&& found != 0) {
+		gMachine |= MACHINE_QEMU;
+	}
+
 	if ((length = of_getprop(root, "name", buffer, sizeof(buffer) - 1))
 		!= OF_FAILED) {
 		buffer[length] = '\0';

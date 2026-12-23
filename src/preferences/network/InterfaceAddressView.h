@@ -49,6 +49,7 @@ private:
 			void				_SetModeField(uint32 mode);
 			void				_UpdateSettings();
 			uint32				_Mode() const;
+			bool				_ValidateStaticFields();
 
 			void				_ConfigureAddress(
 									BNetworkInterfaceAddressSettings& address);
