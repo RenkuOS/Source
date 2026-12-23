@@ -230,6 +230,12 @@ DataContainer::WriteAt(off_t offset, const void *_buffer, size_t size,
 	if (error != B_OK)
 		return error;
 
+	// A write that would end beyond the largest offset: "offset + size"
+	// below would wrap, the container would not be resized, and the data
+	// would be copied to where the wrapped offset points.
+	if ((uint64)size > (uint64)INT64_MAX - (uint64)offset)
+		return B_FILE_TOO_LARGE;
+
 	// resize the container, if necessary
 	if ((offset + (off_t)size) > fSize)
 		error = Resize(offset + size);
