@@ -75,17 +75,25 @@ cleanup()
 	for repo in pkgmantest pkgmantest-broken; do
 		echo yes | quiet $PKGMAN drop-repo $repo
 	done
+	rm -f "$userConfigs/pkgmantest"
+	quiet $PKGMAN uninstall -y pkgmantest_plain
 }
 
+userConfigs=/boot/home/config/settings/package-repositories
 rm -rf "$work"
 mkdir -p "$work"
 cleanup
 
 make_package pkgmantest_needsx 1.0 'requires { pkgmantest_nonexistent }'
-make_repo r1 pkgmantest pkgmantest_needsx-1.0-1-any.hpkg
+make_package pkgmantest_needsy 1.0 'requires { pkgmantest_nonexistent }'
+make_package pkgmantest_plain 1.0
+make_repo r1 pkgmantest pkgmantest_needsx-1.0-1-any.hpkg \
+	pkgmantest_needsy-1.0-1-any.hpkg pkgmantest_plain-1.0-1-any.hpkg
 make_repo broken pkgmantest-broken pkgmantest_needsx-1.0-1-any.hpkg
-rm "$work/broken/repo" "$work/broken/repo.sha256"
-	# its refresh fails
+make_repo broken-same pkgmantest pkgmantest_needsx-1.0-1-any.hpkg
+rm "$work/broken/repo" "$work/broken/repo.sha256" \
+	"$work/broken-same/repo" "$work/broken-same/repo.sha256"
+	# their refresh fails
 
 check "add-repo" $PKGMAN add-repo "file://$work/r1"
 (sleep 60) | quiet timeout 30 $PKGMAN add-repo "file://$work/r1"
@@ -94,6 +102,17 @@ check "add-repo -y" $PKGMAN add-repo -y "file://$work/r1"
 (sleep 60) | quiet timeout 30 $PKGMAN install pkgmantest_needsx
 check "install doesn't wait on a pipe nobody writes to for a solution" \
 	[ $? -ne 124 ]
+(printf '1\n'; sleep 60) | quiet timeout 30 $PKGMAN install pkgmantest_needsx \
+	pkgmantest_needsy
+check "install doesn't wait for the answer to its second problem" \
+	[ $? -ne 124 ]
+(sleep 60) | quiet timeout 30 $PKGMAN install pkgmantest_plain
+check "nobody answering \"Continue?\" on a pipe means no" \
+	[ ! -e /boot/system/packages/pkgmantest_plain-1.0-1-any.hpkg ]
+quiet $PKGMAN add-repo -u "file://$work/broken-same"
+check "add-repo -u removes its broken config named like a system one" \
+	sh -c "[ ! -e $userConfigs/pkgmantest ] \
+		&& $PKGMAN list-repos | grep -q 'file://$work/r1'"
 check "drop-repo takes \"NO\" for no" \
 	sh -c "! (echo NO | $PKGMAN drop-repo pkgmantest 2>&1 | grep -q 'please')"
 check "drop-repo -y" $PKGMAN drop-repo -y pkgmantest
