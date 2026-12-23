@@ -42,6 +42,7 @@ struct mock_mmio {
 	int			pwPollsUntilOn;
 	bool		pwNeverOn;
 	bool		bufNeverActive;
+	bool		edpNeverStops;
 	uint32		totalDelayUs;
 };
 
@@ -115,10 +116,14 @@ mock_write32(void* ctx, addr_t reg, uint32 value)
 		else
 			slot |= DDI_BUF_IS_IDLE;
 	}
-	if ((flat & ~0x3000u) == decode_hsw_reg(INTEL_DISPLAY_A_PIPE_CONTROL)) {
+	if ((flat & ~0x3000u) == decode_hsw_reg(INTEL_DISPLAY_A_PIPE_CONTROL)
+		|| flat == decode_hsw_reg(DDI_SKL_TRANS_CONF_EDP)) {
 		if ((value & (uint32)INTEL_PIPE_ENABLED) != 0)
 			slot |= (uint32)INTEL_PIPE_STATE;
-		else
+		else if (flat == decode_hsw_reg(DDI_SKL_TRANS_CONF_EDP)
+			&& mmio.edpNeverStops) {
+			slot |= (uint32)INTEL_PIPE_STATE;
+		} else
 			slot &= ~(uint32)INTEL_PIPE_STATE;
 	}
 	if (mmio.writeCount < 128) {
@@ -348,6 +353,148 @@ test_full_hdmi_bringup_and_teardown_sequence()
 }
 
 
+static void
+test_edp_panel_fitter_input_routing()
+{
+	const addr_t kPfWinPosA = PCH_PANEL_FITTER_BASE_REGISTER
+		+ PCH_PANEL_FITTER_WINDOW_POS;
+	const addr_t kPfWinSzA = PCH_PANEL_FITTER_BASE_REGISTER
+		+ PCH_PANEL_FITTER_WINDOW_SIZE;
+	const addr_t kPfCtlA = PCH_PANEL_FITTER_BASE_REGISTER
+		+ PCH_PANEL_FITTER_CONTROL;
+
+	CHECK(hsw_edp_uses_pipe_a(0x82010006u)
+		&& hsw_edp_uses_pipe_a(0x82014006u)
+		&& !hsw_edp_uses_pipe_a(0x82015006u)
+		&& !hsw_edp_uses_pipe_a(0x82016006u));
+	CHECK(hsw_edp_func_ctl_input(0x82010006u, true) == 0x82014006u
+		&& hsw_edp_func_ctl_input(0x82014006u, false) == 0x82010006u);
+
+	mock_mmio mmio;
+	hsw_mmio_ops ops;
+	init_mock_mmio(mmio, ops);
+	reg_slot(mmio, PIPE_DDI_FUNC_CTL_EDP) = 0x82010006u;
+	reg_slot(mmio, DDI_SKL_TRANS_CONF_EDP) = 0xc0000008u;
+	reg_slot(mmio, INTEL_DISPLAY_A_CONTROL) = 0x98000000u;
+	reg_slot(mmio, INTEL_DISPLAY_A_SURFACE) = 0x00010000u;
+	reg_slot(mmio, INTEL_DISPLAY_A_PIPE_SIZE) = 0x0b3f0707u;
+
+	CHECK(hsw_configure_edp_panel_fitter(&ops, true, 0, 1080, 2880, 1800,
+		3040, 337750) == B_BAD_VALUE);
+	CHECK(hsw_configure_edp_panel_fitter(&ops, true, 1920, 1080, 0, 1800,
+		3040, 337750) == B_BAD_VALUE);
+
+	CHECK(hsw_configure_edp_panel_fitter(&ops, true, 1920, 1080, 2880, 1800,
+		3040, 337750) == B_OK);
+	CHECK((reg_slot(mmio, HSW_PWR_WELL_CTL2) & HSW_PWR_WELL_STATE_ON) != 0);
+	CHECK(reg_slot(mmio, HSW_WM_LINETIME_BASE) == 0x48u
+		&& reg_slot(mmio, INTEL_DISPLAY_A_PIPE_SIZE) == 0x077f0437u
+		&& reg_slot(mmio, kPfCtlA)
+			== ((uint32)PANEL_FITTER_ENABLED | HSW_PF_FILTER_MED_3x3)
+		&& reg_slot(mmio, kPfWinPosA) == 0
+		&& reg_slot(mmio, kPfWinSzA) == 0x0b400708u
+		&& reg_slot(mmio, PIPE_DDI_FUNC_CTL_EDP) == 0x82014006u
+		&& (reg_slot(mmio, DDI_SKL_TRANS_CONF_EDP)
+			& (uint32)INTEL_PIPE_ENABLED) != 0
+		&& (reg_slot(mmio, INTEL_DISPLAY_A_CONTROL)
+			& (uint32)DISPLAY_CONTROL_ENABLED) != 0);
+
+	int wPlaneOff = find_write(mmio, INTEL_DISPLAY_A_CONTROL,
+		(uint32)DISPLAY_CONTROL_ENABLED, 0);
+	int wTransOff = find_write(mmio, DDI_SKL_TRANS_CONF_EDP,
+		(uint32)INTEL_PIPE_ENABLED, 0);
+	int wFuncOff = find_write(mmio, PIPE_DDI_FUNC_CTL_EDP,
+		(uint32)PIPE_DDI_FUNC_CTL_ENABLE, 0);
+	int wPipeSrc = find_write(mmio, INTEL_DISPLAY_A_PIPE_SIZE);
+	int wPfCtl = find_write(mmio, kPfCtlA);
+	int wPfPos = find_write(mmio, kPfWinPosA);
+	int wPfSz = find_write(mmio, kPfWinSzA);
+	int wFuncOn = find_write(mmio, PIPE_DDI_FUNC_CTL_EDP,
+		(uint32)PIPE_DDI_FUNC_CTL_ENABLE, (uint32)PIPE_DDI_FUNC_CTL_ENABLE,
+		wFuncOff >= 0 ? (size_t)(wFuncOff + 1) : 0);
+	int wTransOn = find_write(mmio, DDI_SKL_TRANS_CONF_EDP,
+		(uint32)INTEL_PIPE_ENABLED, (uint32)INTEL_PIPE_ENABLED,
+		wTransOff >= 0 ? (size_t)(wTransOff + 1) : 0);
+	int wPlaneOn = find_write(mmio, INTEL_DISPLAY_A_CONTROL,
+		(uint32)DISPLAY_CONTROL_ENABLED, (uint32)DISPLAY_CONTROL_ENABLED,
+		wPlaneOff >= 0 ? (size_t)(wPlaneOff + 1) : 0);
+	int wLinetime = find_write(mmio, HSW_WM_LINETIME_BASE);
+
+	CHECK(wPlaneOff >= 0 && wTransOff > wPlaneOff && wFuncOff > wTransOff);
+	CHECK(wPipeSrc > wTransOff && wPfCtl > wTransOff && wPfPos > wTransOff);
+	CHECK(wPfSz > wPfCtl && wPfSz > wPfPos);
+	CHECK(wFuncOn > wPfSz && wTransOn > wFuncOn && wLinetime > wTransOn
+		&& wPlaneOn > wTransOn);
+
+	mmio.writeCount = 0;
+	CHECK(hsw_configure_edp_panel_fitter(&ops, true, 1280, 800, 2880, 1800,
+		3040, 337750) == B_OK);
+	CHECK(reg_slot(mmio, INTEL_DISPLAY_A_PIPE_SIZE) == 0x04ff031fu
+		&& find_write(mmio, DDI_SKL_TRANS_CONF_EDP,
+			(uint32)INTEL_PIPE_ENABLED, 0) >= 0);
+
+	mmio.writeCount = 0;
+	CHECK(hsw_configure_edp_panel_fitter(&ops, false, 2880, 1800, 2880, 1800,
+		3040, 337750) == B_OK);
+	CHECK(reg_slot(mmio, INTEL_DISPLAY_A_PIPE_SIZE) == 0x0b3f0707u
+		&& reg_slot(mmio, kPfCtlA) == 0 && reg_slot(mmio, kPfWinSzA) == 0
+		&& reg_slot(mmio, PIPE_DDI_FUNC_CTL_EDP) == 0x82010006u);
+
+	mmio.writeCount = 0;
+	CHECK(hsw_configure_edp_panel_fitter(&ops, false, 2880, 1800, 2880, 1800,
+		3040, 337750) == B_OK);
+	CHECK(mmio.writeCount == 0);
+
+	reg_slot(mmio, INTEL_DISPLAY_A_CONTROL) = 0x18000000u;
+	mmio.writeCount = 0;
+	CHECK(hsw_configure_edp_panel_fitter(&ops, true, 1920, 1080, 2880, 1800,
+		3040, 337750) == B_OK);
+	CHECK((reg_slot(mmio, INTEL_DISPLAY_A_CONTROL)
+		& (uint32)DISPLAY_CONTROL_ENABLED) == 0);
+
+	// If Transcoder eDP refuses to stop, return B_TIMED_OUT without touching
+	// PIPESRC_A / PF_CTL_A and restore Plane A + Transcoder eDP enable.
+	init_mock_mmio(mmio, ops);
+	mmio.edpNeverStops = true;
+	reg_slot(mmio, PIPE_DDI_FUNC_CTL_EDP) = 0x82010006u;
+	reg_slot(mmio, DDI_SKL_TRANS_CONF_EDP) = 0xc0000008u;
+	reg_slot(mmio, INTEL_DISPLAY_A_CONTROL) = 0x98000000u;
+	reg_slot(mmio, INTEL_DISPLAY_A_SURFACE) = 0x00010000u;
+	reg_slot(mmio, INTEL_DISPLAY_A_PIPE_SIZE) = 0x0b3f0707u;
+	CHECK(hsw_configure_edp_panel_fitter(&ops, true, 1920, 1080, 2880, 1800,
+		3040, 337750) == B_TIMED_OUT);
+	CHECK(reg_slot(mmio, INTEL_DISPLAY_A_PIPE_SIZE) == 0x0b3f0707u
+		&& reg_slot(mmio, kPfCtlA) == 0
+		&& (reg_slot(mmio, DDI_SKL_TRANS_CONF_EDP)
+			& (uint32)INTEL_PIPE_ENABLED) != 0
+		&& (reg_slot(mmio, INTEL_DISPLAY_A_CONTROL)
+			& (uint32)DISPLAY_CONTROL_ENABLED) != 0);
+
+	// When Transcoder eDP is fed by Pipe B or Pipe C (input select 5 or 6),
+	// refuse to touch Pipe A / Panel Fitter A registers and return B_NOT_SUPPORTED.
+	init_mock_mmio(mmio, ops);
+	reg_slot(mmio, PIPE_DDI_FUNC_CTL_EDP) = 0x82015006u;
+	reg_slot(mmio, DDI_SKL_TRANS_CONF_EDP) = 0xc0000008u;
+	reg_slot(mmio, INTEL_DISPLAY_A_CONTROL) = 0x98000000u;
+	reg_slot(mmio, INTEL_DISPLAY_A_SURFACE) = 0x00010000u;
+	reg_slot(mmio, INTEL_DISPLAY_A_PIPE_SIZE) = 0x077f0437u;
+	mmio.writeCount = 0;
+	CHECK(hsw_configure_edp_panel_fitter(&ops, true, 1920, 1080, 2880, 1800,
+		3040, 337750) == B_NOT_SUPPORTED);
+	CHECK(hsw_configure_edp_panel_fitter(&ops, false, 2880, 1800, 2880, 1800,
+		3040, 337750) == B_NOT_SUPPORTED);
+	CHECK(mmio.writeCount == 0
+		&& reg_slot(mmio, PIPE_DDI_FUNC_CTL_EDP) == 0x82015006u
+		&& reg_slot(mmio, INTEL_DISPLAY_A_PIPE_SIZE) == 0x077f0437u
+		&& reg_slot(mmio, kPfCtlA) == 0);
+
+	reg_slot(mmio, PIPE_DDI_FUNC_CTL_EDP) = 0x82016006u;
+	CHECK(hsw_configure_edp_panel_fitter(&ops, true, 1920, 1080, 2880, 1800,
+		3040, 337750) == B_NOT_SUPPORTED);
+	CHECK(mmio.writeCount == 0);
+}
+
+
 #define RUN(test) \
 	do { \
 		sTests++; \
@@ -365,6 +512,7 @@ main()
 	RUN(test_wrpll_selection);
 	RUN(test_power_well_enable_and_timeout);
 	RUN(test_full_hdmi_bringup_and_teardown_sequence);
+	RUN(test_edp_panel_fitter_input_routing);
 	printf("%d tests, %d failures\n", sTests, sFailures);
 	return sFailures == 0 ? 0 : 1;
 }

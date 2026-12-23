@@ -61,10 +61,20 @@ ReadStream::~ReadStream()
 }
 
 
+uint32
+ReadStream::BytesLeft() const
+{
+	uint32 position = _PositionToSize();
+	if (position >= fSize)
+		return 0;
+	return fSize - position;
+}
+
+
 int32
 ReadStream::GetInt()
 {
-	if (_PositionToSize() >= fSize) {
+	if (BytesLeft() < sizeof(uint32)) {
 		fEOF = true;
 		return 0;
 	}
@@ -76,7 +86,7 @@ ReadStream::GetInt()
 uint32
 ReadStream::GetUInt()
 {
-	if (_PositionToSize() >= fSize) {
+	if (BytesLeft() < sizeof(uint32)) {
 		fEOF = true;
 		return 0;
 	}
@@ -88,7 +98,7 @@ ReadStream::GetUInt()
 int64
 ReadStream::GetHyper()
 {
-	if (_PositionToSize() + sizeof(int64) > fSize) {
+	if (BytesLeft() < sizeof(int64)) {
 		fEOF = true;
 		return 0;
 	}
@@ -103,7 +113,7 @@ ReadStream::GetHyper()
 uint64
 ReadStream::GetUHyper()
 {
-	if (_PositionToSize() + sizeof(uint64) > fSize) {
+	if (BytesLeft() < sizeof(uint64)) {
 		fEOF = true;
 		return 0;
 	}
@@ -128,6 +138,11 @@ ReadStream::GetString()
 	if (ptr == NULL)
 		return NULL;
 
+	if (size > kMaxStringLength) {
+		fEOF = true;
+		return NULL;
+	}
+
 	char* str = reinterpret_cast<char*>(malloc(size + 1));
 	if (str == NULL)
 		return NULL;
@@ -150,13 +165,18 @@ ReadStream::GetOpaque(uint32* size)
 	void* ptr = NULL;
 	uint32 s = GetUInt();
 	if (s != 0) {
-		ptr = fBuffer + fPosition;
-		if (_PositionToSize() + s <= fSize)
-			fPosition += _RealSize(s) / sizeof(uint32);
-		else {
-			s = fSize - _PositionToSize();
-			fPosition = fSize;
+		// The length comes from the peer, do not trust it. A value longer
+		// than the rest of the buffer is malformed, not something to
+		// truncate.
+		if (s > BytesLeft()) {
+			fEOF = true;
+			if (size != NULL)
+				*size = 0;
+			return NULL;
 		}
+
+		ptr = fBuffer + fPosition;
+		fPosition += _RealSize(s) / sizeof(uint32);
 	}
 
 	if (size != NULL)

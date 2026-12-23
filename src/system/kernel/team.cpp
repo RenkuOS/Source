@@ -445,12 +445,14 @@ Team::Team(team_id id, bool kernel)
 	num_threads = 0;
 	state = TEAM_STATE_BIRTH;
 	flags = 0;
+	dying_reserve_pages = 0;
 	io_context = NULL;
 	user_mutex_context = NULL;
 	realtime_sem_context = NULL;
 	xsi_sem_context = NULL;
 	death_entry = NULL;
 	exec_args = NULL;
+	executable_path = NULL;
 
 	dead_children.condition_variable.Init(&dead_children, "team children");
 	dead_children.count = 0;
@@ -527,6 +529,14 @@ Team::~Team()
 	// get rid of all associated data
 	PrepareForDeletion();
 
+	if (dying_reserve_pages != 0) {
+		dprintf("team %" B_PRId32 ": its dying threads were allowed %"
+			B_PRId32 " pages of the page reserve%s\n", id,
+			dying_reserve_pages & ~TEAM_DYING_RESERVE_SPENT,
+			(dying_reserve_pages & TEAM_DYING_RESERVE_SPENT) != 0
+				? ", their whole budget" : "");
+	}
+
 	if (io_context != NULL)
 		vfs_put_io_context(io_context);
 	delete_owned_ports(this);
@@ -552,6 +562,8 @@ Team::~Team()
 
 	delete job_control_entry;
 		// usually already NULL and transferred to the parent
+
+	free(executable_path);
 
 	arch_team_delete_team_struct(this);
 
@@ -1489,6 +1501,10 @@ copy_user_process_args(const char* const* userFlatArgs, size_t flatArgsSize,
 		return B_BAD_ADDRESS;
 	}
 
+	// the aligned tail is copied to the new image's stack as well
+	memset((char*)flatArgs + flatArgsSize, 0,
+		_ALIGN(flatArgsSize) - flatArgsSize);
+
 	// check and relocate the array
 	status_t error = B_OK;
 	// the strings follow the two NULL terminated pointer arrays
@@ -1817,6 +1833,12 @@ load_image_internal(char**& _flatArgs, size_t flatArgsSize, int32 argCount,
 		// args are owned by the team_arg structure now
 
 	team->SetArgs(path, teamArgs->flat_args + 1, argCount - 1);
+	char* executablePath;
+	if (oom_killer_protects(path, &executablePath))
+		atomic_or(&team->flags, TEAM_FLAG_OOM_PROTECTED);
+	team->Lock();
+	team->executable_path = executablePath;
+	team->Unlock();
 
 	// create a new io_context for this team
 	// remove any fds that have the CLOEXEC flag set (emulating BeOS behaviour)
@@ -2039,11 +2061,24 @@ exec_team_args(struct team_arg* teamArgs)
 	team_kill_other_threads_locked(teamLocker, nubThreadID);
 
 	team->DeleteUserTimers(true);
-	team->ResetSignalsOnExec();
+	{
+		InterruptsSpinLocker signalLocker(team->signal_lock);
+		team->ResetSignalsOnExec();
+	}
 
 	teamLocker.Unlock();
 
 	team->SetArgs(path, teamArgs->flat_args + 1, teamArgs->arg_count - 1);
+	char* executablePath;
+	if (oom_killer_protects(path, &executablePath))
+		atomic_or(&team->flags, TEAM_FLAG_OOM_PROTECTED);
+	else
+		atomic_and(&team->flags, ~TEAM_FLAG_OOM_PROTECTED);
+	teamLocker.Lock();
+	char* oldExecutablePath = team->executable_path;
+	team->executable_path = executablePath;
+	teamLocker.Unlock();
+	free(oldExecutablePath);
 
 	// TODO: remove team resources if there are any left
 	// thread_atkernel_exit() might not be called at all
@@ -2236,11 +2271,19 @@ fork_team(void)
 	if (team == NULL)
 		return B_NO_MEMORY;
 
+	// Copied before the teams are locked: nothing may wait for memory with
+	// a team locked, since the OOM killer locks its victim. Only exec
+	// changes the path, and it first waits for this thread to leave.
+	char* executablePath = parentTeam->executable_path != NULL
+		? strdup(parentTeam->executable_path) : NULL;
+
 	parentTeam->LockTeamAndProcessGroup();
 	team->Lock();
 
 	team->SetName(parentTeam->Name());
 	team->SetArgs(parentTeam->Args());
+	atomic_or(&team->flags, parentTeam->flags & TEAM_FLAG_OOM_PROTECTED);
+	team->executable_path = executablePath;
 
 	team->commpage_address = parentTeam->commpage_address;
 
@@ -2250,7 +2293,10 @@ fork_team(void)
 	atomic_set(&team->jail, atomic_get(&parentTeam->jail));
 
 	// inherit signal handlers
-	team->InheritSignalActions(parentTeam);
+	{
+		InterruptsSpinLocker signalLocker(parentTeam->signal_lock);
+		team->InheritSignalActions(parentTeam);
+	}
 
 	team->Unlock();
 	parentTeam->UnlockTeamAndProcessGroup();
@@ -2714,7 +2760,7 @@ wait_for_child(pid_t child, uint32 flags, siginfo_t& _info,
 		// all our children are dead and fail with ECHILD. We check the
 		// condition at this point.
 		if (!ignoreFoundEntriesChecked) {
-			teamLocker.Lock();
+			InterruptsSpinLocker signalLocker(team->signal_lock);
 
 			struct sigaction& handler = team->SignalActionFor(SIGCHLD);
 			if ((handler.sa_flags & SA_NOCLDWAIT) != 0
@@ -2722,7 +2768,7 @@ wait_for_child(pid_t child, uint32 flags, siginfo_t& _info,
 				ignoreFoundEntries = true;
 			}
 
-			teamLocker.Unlock();
+			signalLocker.Unlock();
 
 			ignoreFoundEntriesChecked = true;
 		}
@@ -2733,6 +2779,8 @@ wait_for_child(pid_t child, uint32 flags, siginfo_t& _info,
 	// When we got here, we have a valid death entry, and already got
 	// unregistered from the team or group. Fill in the returned info.
 	memset(&_info, 0, sizeof(_info));
+	memset(&_usage_info, 0, sizeof(_usage_info));
+		// stopped and continued children have no usage info
 	_info.si_signo = SIGCHLD;
 	_info.si_pid = foundEntry.thread;
 	_info.si_uid = foundEntry.signaling_user;
@@ -3184,12 +3232,12 @@ team_set_foreground_process_group(void* tty, pid_t processGroupID)
 	// If we are a background group, we can do that unharmed only when we
 	// ignore or block SIGTTOU. Otherwise the group gets a SIGTTOU.
 	if (session->foreground_group != -1
-		&& session->foreground_group != team->group_id
-		&& team->SignalActionFor(SIGTTOU).sa_handler != SIG_IGN
-		&& (thread->sig_block_mask & SIGNAL_TO_MASK(SIGTTOU)) == 0) {
+		&& session->foreground_group != team->group_id) {
 		InterruptsSpinLocker signalLocker(team->signal_lock);
 
-		if (!is_team_signal_blocked(team, SIGTTOU)) {
+		if (team->SignalActionFor(SIGTTOU).sa_handler != SIG_IGN
+			&& (thread->sig_block_mask & SIGNAL_TO_MASK(SIGTTOU)) == 0
+			&& !is_team_signal_blocked(team, SIGTTOU)) {
 			pid_t groupID = team->group_id;
 
 			signalLocker.Unlock();
@@ -4663,6 +4711,8 @@ _user_get_team_usage_info(team_id team, int32 who, team_usage_info* userInfo,
 		return B_BAD_VALUE;
 
 	team_usage_info info;
+	memset(&info, 0, sizeof(info));
+		// it is copied out also when the call failed
 	status_t status = common_get_team_usage_info(team, who, &info,
 		B_CHECK_PERMISSION);
 

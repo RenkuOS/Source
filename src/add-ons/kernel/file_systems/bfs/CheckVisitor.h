@@ -42,6 +42,8 @@ public:
 	virtual status_t			OpenInodeFailed(status_t reason, ino_t id,
 									Inode* parent, char* treeName,
 									TreeIterator* iterator);
+	virtual status_t			OpenRemovedInodeFailed(status_t reason,
+									Inode* inode);
 	virtual status_t			OpenBPlusTreeFailed(Inode* inode);
 	virtual status_t			TreeIterationFailed(status_t reason,
 									Inode* parent);

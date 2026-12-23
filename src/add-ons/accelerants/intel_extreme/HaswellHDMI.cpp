@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: MIT
  *
  * Pure register encoding and bring-up sequencing for Haswell (Gen 7.5)
- * DDI HDMI/DVI outputs. Register bit
+ * DDI HDMI/DVI outputs and Pipe A eDP panel-fitter scaling. Register bit
  * layouts and programming sequences follow the Intel Haswell Programmer's
  * Reference Manual (Vol 2c & Vol 11) and were cross-checked against
  * MIT-licensed Linux i915; no code was taken from Linux.
@@ -19,6 +19,13 @@
 
 
 static const uint32 kWrpllEnableBit = (uint32)WRPLL_PLL_ENABLE;
+static const uint32 kPfEnableBit = (uint32)PANEL_FITTER_ENABLED;
+static const addr_t kPfWinPosA = PCH_PANEL_FITTER_BASE_REGISTER
+	+ PCH_PANEL_FITTER_WINDOW_POS;
+static const addr_t kPfWinSzA = PCH_PANEL_FITTER_BASE_REGISTER
+	+ PCH_PANEL_FITTER_WINDOW_SIZE;
+static const addr_t kPfCtlA = PCH_PANEL_FITTER_BASE_REGISTER
+	+ PCH_PANEL_FITTER_CONTROL;
 
 
 static void
@@ -224,6 +231,137 @@ hsw_select_wrpll(const hsw_mmio_ops* ops, uint32 ddi, uint32* _wrpllIndex)
 	}
 
 	return B_BUSY;
+}
+
+
+bool
+hsw_edp_uses_pipe_a(uint32 currentFuncCtl)
+{
+	uint32 input = currentFuncCtl & HSW_EDP_INPUT_MASK;
+	return input == HSW_EDP_INPUT_A_ON || input == HSW_EDP_INPUT_A_ONOFF;
+}
+
+
+uint32
+hsw_edp_func_ctl_input(uint32 currentFuncCtl, bool usePanelFitter)
+{
+	return (currentFuncCtl & ~HSW_EDP_INPUT_MASK)
+		| (usePanelFitter ? HSW_EDP_INPUT_A_ONOFF : HSW_EDP_INPUT_A_ON);
+}
+
+
+status_t
+hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops, bool usePanelFitter,
+	uint32 srcWidth, uint32 srcHeight, uint32 panelWidth, uint32 panelHeight,
+	uint32 panelHTotal, uint32 panelPixelClockKHz)
+{
+	if (ops == NULL || ops->read32 == NULL || ops->write32 == NULL
+		|| srcWidth == 0 || srcHeight == 0
+		|| srcWidth > 0x10000u || srcHeight > 0x10000u) {
+		return B_BAD_VALUE;
+	}
+	if (usePanelFitter && (panelWidth == 0 || panelHeight == 0
+			|| panelWidth > 0xffffu || panelHeight > 0xffffu)) {
+		return B_BAD_VALUE;
+	}
+
+	uint32 currentFunc = ops->read32(ops->ctx, PIPE_DDI_FUNC_CTL_EDP);
+	if (!hsw_edp_uses_pipe_a(currentFunc))
+		return B_NOT_SUPPORTED;
+
+	uint32 linetime = hsw_wm_linetime_value(panelHTotal, panelPixelClockKHz);
+	uint32 desiredFunc = hsw_edp_func_ctl_input(currentFunc, usePanelFitter);
+	uint32 desiredPipeSrc = ((srcWidth - 1) << 16) | (srcHeight - 1);
+	uint32 desiredPfCtl = usePanelFitter
+		? (kPfEnableBit | HSW_PF_FILTER_MED_3x3) : 0;
+	uint32 desiredPfWinSz = usePanelFitter
+		? ((panelWidth << 16) | panelHeight) : 0;
+
+	if (desiredFunc == currentFunc
+		&& ops->read32(ops->ctx, INTEL_DISPLAY_A_PIPE_SIZE) == desiredPipeSrc
+		&& ops->read32(ops->ctx, kPfCtlA) == desiredPfCtl
+		&& ops->read32(ops->ctx, kPfWinSzA) == desiredPfWinSz) {
+		if (linetime != 0
+			&& ops->read32(ops->ctx, HSW_WM_LINETIME_BASE) != linetime) {
+			hsw_write_posted(ops, HSW_WM_LINETIME_BASE, linetime);
+		}
+		return B_OK;
+	}
+
+	if (usePanelFitter) {
+		status_t status = hsw_enable_power_well(ops);
+		if (status != B_OK)
+			return status;
+	}
+
+	// Drain Plane A before stopping Transcoder eDP so Pipe A -> Panel Fitter A
+	// latches the new source/window state cleanly without FIFO underruns.
+	uint32 planeCtl = ops->read32(ops->ctx, INTEL_DISPLAY_A_CONTROL);
+	bool planeWasEnabled = (planeCtl & (uint32)DISPLAY_CONTROL_ENABLED) != 0;
+	if (planeWasEnabled) {
+		uint32 surface = ops->read32(ops->ctx, INTEL_DISPLAY_A_SURFACE);
+		ops->write32(ops->ctx, INTEL_DISPLAY_A_CONTROL,
+			planeCtl & ~(uint32)DISPLAY_CONTROL_ENABLED);
+		hsw_write_posted(ops, INTEL_DISPLAY_A_SURFACE, surface);
+		if (ops->delay_us != NULL)
+			ops->delay_us(ops->ctx, 20000);
+	}
+
+	uint32 edpConf = ops->read32(ops->ctx, DDI_SKL_TRANS_CONF_EDP);
+	bool transWasEnabled = (edpConf & (uint32)INTEL_PIPE_ENABLED) != 0;
+	if (transWasEnabled) {
+		ops->write32(ops->ctx, DDI_SKL_TRANS_CONF_EDP,
+			edpConf & ~(uint32)INTEL_PIPE_ENABLED);
+		if (!hsw_poll_mask(ops, DDI_SKL_TRANS_CONF_EDP,
+				(uint32)INTEL_PIPE_STATE, 0, 100, 1000)) {
+			// Restore Plane A and Transcoder eDP instead of mutating
+			// PIPESRC/PF registers while the transcoder is still running.
+			ops->write32(ops->ctx, DDI_SKL_TRANS_CONF_EDP,
+				edpConf | (uint32)INTEL_PIPE_ENABLED);
+			if (planeWasEnabled) {
+				uint32 surface = ops->read32(ops->ctx,
+					INTEL_DISPLAY_A_SURFACE);
+				ops->write32(ops->ctx, INTEL_DISPLAY_A_CONTROL,
+					planeCtl | (uint32)DISPLAY_CONTROL_ENABLED);
+				hsw_write_posted(ops, INTEL_DISPLAY_A_SURFACE, surface);
+			}
+			return B_TIMED_OUT;
+		}
+	}
+
+	hsw_write_posted(ops, PIPE_DDI_FUNC_CTL_EDP,
+		desiredFunc & ~(uint32)PIPE_DDI_FUNC_CTL_ENABLE);
+
+	// Program PIPESRC_A and Panel Fitter A while Transcoder eDP is off;
+	// writing PF_WIN_SZ_A last arms the panel fitter double-buffered state.
+	ops->write32(ops->ctx, INTEL_DISPLAY_A_PIPE_SIZE, desiredPipeSrc);
+	ops->write32(ops->ctx, kPfCtlA, desiredPfCtl);
+	ops->write32(ops->ctx, kPfWinPosA, 0);
+	hsw_write_posted(ops, kPfWinSzA, desiredPfWinSz);
+	hsw_write_posted(ops, PIPE_DDI_FUNC_CTL_EDP, desiredFunc);
+
+	status_t result = B_OK;
+	if (transWasEnabled) {
+		ops->write32(ops->ctx, DDI_SKL_TRANS_CONF_EDP,
+			edpConf | (uint32)INTEL_PIPE_ENABLED);
+		if (!hsw_poll_mask(ops, DDI_SKL_TRANS_CONF_EDP,
+				(uint32)INTEL_PIPE_STATE, (uint32)INTEL_PIPE_STATE,
+				100, 1000)) {
+			result = B_TIMED_OUT;
+		}
+	}
+
+	if (linetime != 0)
+		hsw_write_posted(ops, HSW_WM_LINETIME_BASE, linetime);
+
+	if (planeWasEnabled) {
+		uint32 surface = ops->read32(ops->ctx, INTEL_DISPLAY_A_SURFACE);
+		ops->write32(ops->ctx, INTEL_DISPLAY_A_CONTROL,
+			planeCtl | (uint32)DISPLAY_CONTROL_ENABLED);
+		hsw_write_posted(ops, INTEL_DISPLAY_A_SURFACE, surface);
+	}
+
+	return result;
 }
 
 

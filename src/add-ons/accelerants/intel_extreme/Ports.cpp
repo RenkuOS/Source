@@ -1639,10 +1639,54 @@ HDMIPort::IsConnected()
 	//  is only programmed for LVDS, DVI and VGA while we detect presence only for DP and HDMI.
 	//
 	//if ((read32(portRegister) & DISPLAY_MONITOR_PORT_DETECTED) == 0)
-	if ((read32(portRegister) & DISPLAY_MONITOR_PORT_ENABLED) == 0)
+	if (gInfo->shared_info->device_type.InGroup(INTEL_GROUP_VLV)) {
+		// The live hot plug level, so that a monitor the firmware did not
+		// light, or one plugged in later, counts too
+		if ((read32(INTEL_PORT_HOTPLUG_STATUS)
+				& PORT_HOTPLUG_LIVE_STATUS(PortIndex() - INTEL_PORT_B)) == 0) {
+			return false;
+		}
+	} else if ((read32(portRegister) & DISPLAY_MONITOR_PORT_ENABLED) == 0)
 		return false;
 
 	return HasEDID();
+}
+
+
+status_t
+HDMIPort::Power(bool enabled)
+{
+	if (!gInfo->shared_info->device_type.InGroup(INTEL_GROUP_VLV))
+		return DigitalPort::Power(enabled);
+
+	// Valleyview: the port is off while its plane is, so that a monitor
+	// sees no signal (and one that was pulled out gets none)
+	addr_t portRegister = _PortRegister();
+	if (!enabled) {
+		write32(portRegister,
+			read32(portRegister) & ~DISPLAY_MONITOR_PORT_ENABLED);
+	}
+
+	status_t status = DigitalPort::Power(enabled);
+	if (enabled && status == B_OK) {
+		write32(portRegister,
+			read32(portRegister) | DISPLAY_MONITOR_PORT_ENABLED);
+	}
+	read32(portRegister);
+	return status;
+}
+
+
+pipe_index
+HDMIPort::PipePreference()
+{
+	// Valleyview: the panel keeps pipe A, a port the firmware did not light
+	// gets pipe B
+	if (gInfo->shared_info->device_type.InGroup(INTEL_GROUP_VLV)
+		&& (read32(_PortRegister()) & DISPLAY_MONITOR_PORT_ENABLED) == 0) {
+		return INTEL_PIPE_B;
+	}
+	return DigitalPort::PipePreference();
 }
 
 
@@ -3182,9 +3226,14 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 		}
 	}
 
-	// Setup PanelFitter
+	const bool haswellEdp = _IsInternalPanel()
+		&& gInfo->shared_info->device_type.InGroup(INTEL_GROUP_HAS)
+		&& hsw_edp_uses_pipe_a(read32(PIPE_DDI_FUNC_CTL_EDP));
+
+	// Setup PanelFitter (Haswell eDP reprograms PIPESRC_A, Panel Fitter A,
+	// and TRANS_DDI_FUNC_CTL_EDP atomically while Transcoder eDP is off below).
 	PanelFitter* fitter = fPipe->PFT();
-	if (fitter != NULL)
+	if (!haswellEdp && fitter != NULL)
 		fitter->Enable(hardwareTarget);
 
 	// skip FDI as it never applies to DDI (on gen7 and 8 only for the real analog VGA port)
@@ -3248,7 +3297,25 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 	}
 
 	// Program target display mode
-	fPipe->ConfigureTimings(target, !needsScaling);
+	if (haswellEdp) {
+		hsw_mmio_ops ops;
+		init_hsw_mmio_ops(&ops);
+		status_t status = hsw_configure_edp_panel_fitter(&ops, needsScaling,
+			target->timing.h_display, target->timing.v_display,
+			hardwareTarget.h_display, hardwareTarget.v_display,
+			hardwareTarget.h_total, hardwareTarget.pixel_clock);
+		if (status != B_OK) {
+			ERROR("%s: Haswell eDP panel fitter setup failed: %s\n", __func__,
+				strerror(status));
+			// On timeout, hsw_configure_edp_panel_fitter() restored Transcoder
+			// eDP and Plane A; fPipe->Configure() already ran, leave fCurrentMode unchanged.
+			return status;
+		}
+		if (!needsScaling)
+			fPipe->ConfigureTimings(target, true);
+	} else {
+		fPipe->ConfigureTimings(target, !needsScaling);
+	}
 	_SetPortLinkGen8(hardwareTarget, pllSel);
 	if (enablePort)
 		_FinishEnablePort(transcoder);

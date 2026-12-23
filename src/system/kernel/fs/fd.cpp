@@ -146,12 +146,19 @@ insert_fd(struct io_context* context, struct file_descriptor* descriptor,
 
 	WriteLocker locker(context->lock);
 
+	// the slots below first_free_fd are known to be in use
+	const bool fromFirstFree = (uint32)firstIndex <= context->first_free_fd;
+	if (fromFirstFree)
+		firstIndex = context->first_free_fd;
+
 	for (i = firstIndex; i < context->table_size; i++) {
 		if (!context->fds[i]) {
 			fd = i;
 			break;
 		}
 	}
+	if (fromFirstFree)
+		context->first_free_fd = i;
 	if (fd < 0)
 		return B_NO_MORE_FDS;
 
@@ -384,6 +391,8 @@ remove_fd(struct io_context* context, int fd)
 		fd_set_close_on_exec(context, fd, false);
 		fd_set_close_on_fork(context, fd, false);
 		context->num_used_fds--;
+		if ((uint32)fd < context->first_free_fd)
+			context->first_free_fd = fd;
 
 		selectInfos = context->select_infos[fd];
 		context->select_infos[fd] = NULL;
@@ -1032,6 +1041,8 @@ _user_read_dir(int fd, struct dirent* userBuffer, size_t bufferSize,
 	// restrict buffer size and allocate a heap buffer
 	if (bufferSize > kMaxReadDirBufferSize)
 		bufferSize = kMaxReadDirBufferSize;
+	if (bufferSize < offsetof(struct dirent, d_name))
+		return B_BAD_VALUE;
 	struct dirent* buffer = (struct dirent*)malloc(bufferSize);
 	if (buffer == NULL)
 		return B_NO_MEMORY;
