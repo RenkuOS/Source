@@ -120,8 +120,9 @@ SizeSlider::SizeSlider(const char* name, const char* label,
 	while (size / fGranularity > kMaxSliderLimit)
 		fGranularity *= 2;
 
-	SetKeyIncrementValue(int32(1024 * 1024 * 1.0 * kMaxSliderLimit
-		/ ((MaxPartitionSize() - 1) / fGranularity) + 0.5));
+	// An arrow key moves the size by 1% of the space; exact sizes are
+	// typed into the text field next to the slider.
+	SetKeyIncrementValue(kMaxSliderLimit / 100);
 
 	char buffer[64];
 	char minString[64];
@@ -142,10 +143,17 @@ SizeSlider::~SizeSlider()
 void
 SizeSlider::SetValue(int32 value)
 {
-	BSlider::SetValue(value);
+	if (value < 0)
+		value = 0;
+	else if (value > kMaxSliderLimit)
+		value = kMaxSliderLimit;
 
-	fSize = (off_t(1.0 * (MaxPartitionSize() - 1) * Value()
+	// BSlider::SetValue() redraws the label from UpdateText(), so the size
+	// must be current before it is called.
+	fSize = (off_t(1.0 * (MaxPartitionSize() - 1) * value
 		/ kMaxSliderLimit + 0.5) / fGranularity) * fGranularity;
+
+	BSlider::SetValue(value);
 }
 
 

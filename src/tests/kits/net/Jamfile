@@ -36,6 +36,9 @@ SimpleTest http_request_timeout_test : http_request_timeout_test.cpp
 SimpleTest NetworkAddressBracketTest : NetworkAddressBracketTest.cpp
 	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be ;
 
+SimpleTest InterfaceAddressFlagsTest : InterfaceAddressFlagsTest.cpp
+	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be [ TargetLibstdc++ ] ;
+
 UseHeaders [ FDirName $(HAIKU_TOP) src kits network libnetapi ] ;
 
 SimpleTest WirelessScanSelectTest : WirelessScanSelectTest.cpp ;

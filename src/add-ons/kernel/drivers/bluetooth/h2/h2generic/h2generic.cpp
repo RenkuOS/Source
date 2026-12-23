@@ -21,6 +21,7 @@
 
 #include <btModules.h>
 
+#include <bluetooth/HCI/btHCI_command.h>
 #include "bluetooth/HCI/btHCI_transport.h"
 #include "h2cfg.h"
 #include "h2debug.h"
@@ -749,15 +750,19 @@ device_control(void* cookie, uint32 msg, void* params, size_t size)
 
 	switch (msg) {
 		case ISSUE_BT_COMMAND: {
-			if (size == 0) {
+			// an HCI command is at most its header and 255 bytes of
+			// parameters: the size comes from userland, and goes on the stack
+			if (size == 0 || size > HCI_COMMAND_HDR_SIZE + 255) {
 				TRACE("%s: Invalid size control\n", __func__);
 				err = B_BAD_VALUE;
 				break;
 			}
 
 			void* _params = alloca(size);
-			if (user_memcpy(_params, params, size) != B_OK)
-				return B_BAD_ADDRESS;
+			if (user_memcpy(_params, params, size) != B_OK) {
+				err = B_BAD_ADDRESS;
+				break;
+			}
 
 			// TODO: Reuse from some TXcompleted queue
 			// snbuf = snb_create(size);

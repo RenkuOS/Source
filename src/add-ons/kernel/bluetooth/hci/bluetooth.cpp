@@ -346,10 +346,17 @@ static mutex sSendLock = MUTEX_INITIALIZER("bluetooth send");
 status_t
 UnregisterDriver(hci_id id)
 {
-	bluetooth_device* device = FindDeviceByID(id);
+	bluetooth_device* device;
+	{
+		// found and taken out under the lock: no one finds it afterwards
+		MutexLocker _(&sListLock);
+		device = FindDeviceByIDLocked(id);
 
-	if (device == NULL)
-		return B_ERROR;
+		if (device == NULL)
+			return B_ERROR;
+
+		sDeviceList.Remove(device);
+	}
 
 	// The links of the controller go with it. Their connections point to the
 	// device, and the channels on them would wait for data forever.
@@ -418,7 +425,9 @@ PostACL(hci_id hciId, net_buffer* buffer)
 	bluetooth_device* device = FindDeviceByID(hciId);
 
 	if (device == NULL) {
+		// on every error the packet is freed here, not by the caller
 		ERROR("%s: No device 0x%" B_PRIx32 "\n", __func__, hciId);
+		gBufferModule->free(buffer);
 		return B_ERROR;
 	}
 

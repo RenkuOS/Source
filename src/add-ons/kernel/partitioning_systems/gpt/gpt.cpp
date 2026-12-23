@@ -32,7 +32,7 @@
 #include "utility.h"
 
 
-#define TRACE_EFI_GPT
+//#define TRACE_EFI_GPT
 #ifdef TRACE_EFI_GPT
 #	define TRACE(x) dprintf x
 #else

@@ -145,6 +145,8 @@ private:
 
 
 		TYPE* buffer = (TYPE*)malloc(MAX_MESSAGE_SIZE);
+		if (buffer == NULL)
+			return B_NO_MEMORY;
 
 		while ((ssizePort = port_buffer_size(*port)) != B_BAD_PORT_ID) {
 

@@ -57,8 +57,11 @@ PostEvent(bluetooth_device* ndev, void* event, size_t size)
 			HciConnection* conn = AddConnection(data->handle, BT_ACL,
 				data->bdaddr, ndev->index);
 
-			if (conn == NULL)
-				panic("no mem for conn desc");
+			if (conn == NULL) {
+				ERROR("%s: no memory for connection handle=%#x\n", __func__,
+					data->handle);
+				break;
+			}
 			conn->ndevice = ndev;
 			conn->encrypted = data->encrypt_mode != 0;
 			conn->authenticated = false;
