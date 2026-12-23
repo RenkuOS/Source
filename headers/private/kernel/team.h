@@ -26,6 +26,7 @@ status_t wait_for_team(team_id id, status_t *returnCode);
 void team_remove_team(Team *team, pid_t& _signalGroup);
 port_id team_shutdown_team(Team *team);
 void team_delete_team(Team *team, port_id debuggerPort);
+void team_exec_handed_over(void);
 
 Team *team_get_kernel_team(void);
 team_id team_get_kernel_team_id(void);
@@ -51,6 +52,8 @@ void team_set_controlling_tty(void* tty);
 void* team_get_controlling_tty();
 status_t team_set_foreground_process_group(void *tty, pid_t processGroup);
 uid_t team_geteuid(team_id id);
+bool team_is_visible(Team* team);
+bool team_current_is_jailed(void);
 
 status_t start_watching_team(team_id team, void (*hook)(team_id, void *),
 			void *data);
@@ -82,6 +85,7 @@ pid_t _user_setsid(void);
 
 status_t _user_get_team_info(team_id id, team_info *info, size_t size);
 status_t _user_get_next_team_info(int32 *cookie, team_info *info, size_t size);
+status_t _user_enter_team_jail(void);
 status_t _user_get_team_usage_info(team_id team, int32 who,
 			team_usage_info *info, size_t size);
 status_t _user_get_extended_team_info(team_id teamID, uint32 flags,

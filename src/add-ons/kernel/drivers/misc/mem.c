@@ -17,6 +17,9 @@
 
 #define DEVMNT "/dev/"
 
+/* size of the bounce buffer used between the target and the caller */
+#define BOUNCE_SIZE 256
+
 /* also publish /dev/mem */
 #define PUBLISH_DEV_MEM
 
@@ -28,6 +31,8 @@ static status_t mem_write(void*, off_t, const void*, size_t*);
 
 static area_id mem_map_target(off_t position, size_t length, uint32 protection,
 	void **virtualAddress);
+static status_t mem_copy(uint8* target, uint8* buffer, size_t length,
+	bool write);
 
 static const char* mem_name[] = {
 	DEVICE_NAME,
@@ -126,7 +131,7 @@ mem_read(void* cookie, off_t position, void* buffer, size_t* numBytes)
 		return area;
 	}
 
-	if (user_memcpy(buffer, virtualAddress, *numBytes) != B_OK)
+	if (mem_copy(virtualAddress, buffer, *numBytes, false) != B_OK)
 		status = B_BAD_ADDRESS;
 
 	delete_area(area);
@@ -153,7 +158,7 @@ mem_write(void* cookie, off_t position, const void* buffer, size_t* numBytes)
 		return area;
 	}
 
-	if (user_memcpy(virtualAddress, buffer, *numBytes) != B_OK)
+	if (mem_copy(virtualAddress, (uint8*)buffer, *numBytes, true) != B_OK)
 		status = B_BAD_ADDRESS;
 
 	delete_area(area);
@@ -189,4 +194,61 @@ mem_map_target(off_t position, size_t length, uint32 protection,
 
 	*virtualAddress = (void*)((addr_t)(*virtualAddress) + offset);
 	return area;
+}
+
+
+/*!	Copies with naturally aligned 8 byte accesses where \a to and \a from
+	allow it, and with single byte accesses otherwise.
+*/
+static void
+mem_copy_aligned(volatile uint8* to, volatile const uint8* from, size_t length)
+{
+	while (length > 0) {
+		if ((((addr_t)to | (addr_t)from) % sizeof(uint64)) == 0
+			&& length >= sizeof(uint64)) {
+			*(volatile uint64*)to = *(volatile const uint64*)from;
+			to += sizeof(uint64);
+			from += sizeof(uint64);
+			length -= sizeof(uint64);
+		} else {
+			*to++ = *from++;
+			length--;
+		}
+	}
+}
+
+
+/*!	Copies \a length bytes between the mapped \a target and the caller's
+	\a buffer. The target is mapped with the default memory type, which is
+	Device memory on arm64. Unaligned accesses fault there, and user_memcpy()
+	may make them, so the target is only accessed through mem_copy_aligned()
+	and a bounce buffer with the same alignment.
+*/
+status_t
+mem_copy(uint8* target, uint8* buffer, size_t length, bool write)
+{
+	uint64 bounceBuffer[BOUNCE_SIZE / sizeof(uint64) + 1];
+
+	/* give the bounce buffer the target's alignment */
+	uint8* bounce = (uint8*)bounceBuffer + (addr_t)target % sizeof(uint64);
+
+	while (length > 0) {
+		size_t chunk = min_c(length, BOUNCE_SIZE);
+
+		if (write) {
+			if (user_memcpy(bounce, buffer, chunk) != B_OK)
+				return B_BAD_ADDRESS;
+			mem_copy_aligned(target, bounce, chunk);
+		} else {
+			mem_copy_aligned(bounce, target, chunk);
+			if (user_memcpy(buffer, bounce, chunk) != B_OK)
+				return B_BAD_ADDRESS;
+		}
+
+		target += chunk;
+		buffer += chunk;
+		length -= chunk;
+	}
+
+	return B_OK;
 }

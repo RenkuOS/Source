@@ -88,6 +88,13 @@ ReaderImplBase::AttributeHandlerContext::ErrorOccurred()
 // #pragma mark - AttributeHandler
 
 
+ReaderImplBase::AttributeHandler::AttributeHandler()
+	:
+	fDeleting(false)
+{
+}
+
+
 ReaderImplBase::AttributeHandler::~AttributeHandler()
 {
 }
@@ -123,10 +130,7 @@ ReaderImplBase::AttributeHandler::NotifyDone(
 void*
 ReaderImplBase::AttributeHandler::operator new(size_t size, AttributeHandlerContext* context)
 {
-	AttributeHandler* handler = (AttributeHandler*)context->handlersAllocator.Allocate(size);
-	if (handler != NULL)
-		handler->fDeleting = false;
-	return handler;
+	return context->handlersAllocator.Allocate(size);
 }
 
 
@@ -935,8 +939,11 @@ ReaderImplBase::InitSection(PackageFileSection& section, uint64 endOffset,
 		return B_NOT_SUPPORTED;
 	}
 
-	// check strings subsection size/count
-	if ((stringsLength <= 1) != (stringsCount == 0) || stringsLength > length) {
+	// check strings subsection size/count; each string has at least one
+	// character and its null, so there are at most stringsLength / 2:
+	// a bigger count from the file would only size the string table
+	if ((stringsLength <= 1) != (stringsCount == 0) || stringsLength > length
+		|| stringsCount > stringsLength / 2) {
 		ErrorOutput()->PrintError("Error: strings subsection description of %s "
 			"file %s section is invalid (%" B_PRIu64 " strings, length: %"
 			B_PRIu64 ", section length: %" B_PRIu64 ")\n",
@@ -1296,7 +1303,7 @@ ReaderImplBase::ReadAttributeValue(uint8 type, uint8 encoding,
 				if (error != B_OK)
 					return error;
 
-				if (index > fCurrentSection->stringsCount) {
+				if (index >= fCurrentSection->stringsCount) {
 					fErrorOutput->PrintError("Error: Invalid %s section: "
 						"string reference (%lld) out of bounds (%lld)\n",
 						fCurrentSection->name, index,
@@ -1344,6 +1351,12 @@ ReaderImplBase::ReadUnsignedLEB128(uint64& _value)
 		if ((byte & 0x80) == 0)
 			break;
 		shift += 7;
+		if (shift > 63) {
+			// the value doesn't fit into 64 bits
+			fErrorOutput->PrintError("Error: Invalid LEB128 value: too "
+				"many bytes\n");
+			return B_BAD_DATA;
+		}
 	}
 
 	_value = result;

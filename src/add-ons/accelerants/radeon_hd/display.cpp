@@ -490,13 +490,11 @@ display_get_encoder_mode(uint32 connectorIndex)
 		case VIDEO_CONNECTOR_HDMIA:
 			// From DCE 4 on, hdmi.cpp sends the AVI infoframe that HDMI mode
 			// needs. Linux uses HDMI mode only with audio, but the infoframe
-			// is valid without it. A sink whose EDID has no extension block
-			// is a DVI device (HDMI 1.4a section 8.3.5, p. 151) and must not
-			// get data islands.
-			// TODO: also check the CEA extension for the HDMI vendor block,
-			// once the extension blocks are read.
+			// is valid without it. A sink without an HDMI vendor block in its
+			// CTA extension is a DVI device (HDMI 1.4a section 8.3.5, p. 151)
+			// and must not get data islands.
 			if (gInfo->shared_info->dceMajor >= 4 && crtcID != -1
-				&& gDisplay[crtcID]->edidData.num_sections > 0)
+				&& edid_is_hdmi_sink(&gDisplay[crtcID]->edidData))
 				return ATOM_ENCODER_MODE_HDMI;
 			return ATOM_ENCODER_MODE_DVI;
 		case VIDEO_CONNECTOR_DVID:
@@ -744,6 +742,34 @@ display_avivo_crtc_load_lut(uint8 crtcID)
 }
 
 
+/*!	The frame buffer pitch, in pixels, that the CRTC is set up with for a
+	screen \a width pixels wide.
+*/
+uint32
+display_crtc_pitch(uint32 width, uint32 bytesPerPixel)
+{
+	// TODO: Technically if chip >= RS600
+	int largeAlign = (gInfo->shared_info->dceMajor >= 2) ? 1 : 0;
+
+	uint32 pitchMask = 0;
+
+	switch (bytesPerPixel) {
+		case 1:
+			pitchMask = largeAlign ? 255 : 127;
+			break;
+		case 2:
+			pitchMask = largeAlign ? 127 : 31;
+			break;
+		case 3:
+		case 4:
+			pitchMask = largeAlign ? 63 : 15;
+			break;
+	}
+
+	return (width + pitchMask) & ~pitchMask;
+}
+
+
 void
 display_crtc_fb_set(uint8 crtcID, display_mode* mode)
 {
@@ -877,11 +903,12 @@ display_crtc_fb_set(uint8 crtcID, display_mode* mode)
 	Write32(OUT, regs->grphPrimarySurfaceAddr, (fbAddress & 0xFFFFFFFF));
 	Write32(OUT, regs->grphSecondarySurfaceAddr, (fbAddress & 0xFFFFFFFF));
 
-	if (info.dceMajor >= 8) {
-		// From DCE 8 on, the control register also says how the surface is
-		// laid out in memory, and the scanout of a linear surface needs the
-		// GPU's pipe and bank configuration, which the firmware has set.
-		// Keep those, and ask for a linear aligned surface.
+	if (info.dceMajor >= 4) {
+		// The control register also says how the surface is laid out in
+		// memory, and holds the GPU's tiling configuration (the banks, and
+		// from DCE 6 on the pipes), which the firmware has set. Keep that,
+		// and ask for a linear aligned surface. The array mode field is at
+		// bits 23:20 from DCE 2 (RV630 register guide, p. 176) to DCE 11.
 		uint32 control = Read32(CRT, regs->grphControl);
 		control &= ~(CAR_GRPH_CONTROL__GRPH_DEPTH_MASK
 			| CAR_GRPH_CONTROL__GRPH_FORMAT_MASK
@@ -896,27 +923,9 @@ display_crtc_fb_set(uint8 crtcID, display_mode* mode)
 		Write32(CRT, regs->grphSwapControl, fbSwap);
 	}
 
-	// TODO: Technically if chip >= RS600
-	int largeAlign = (info.dceMajor >= 2) ? 1 : 0;
-
 	// Align our framebuffer width
-	uint32 widthAligned = mode->virtual_width;
-	uint32 pitchMask = 0;
-
-	switch (bytesPerPixel) {
-		case 1:
-			pitchMask = largeAlign ? 255 : 127;
-			break;
-		case 2:
-			pitchMask = largeAlign ? 127 : 31;
-			break;
-		case 3:
-		case 4:
-			pitchMask = largeAlign ? 63 : 15;
-			break;
-	}
-	widthAligned += pitchMask;
-	widthAligned &= ~pitchMask;
+	uint32 widthAligned = display_crtc_pitch(mode->virtual_width,
+		bytesPerPixel);
 
 	TRACE("%s: fb: %" B_PRIu32 "x%" B_PRIu32 " (%" B_PRIu32 " bpp)\n", __func__,
 		mode->timing.h_display, mode->timing.v_display, bitsPerPixel);

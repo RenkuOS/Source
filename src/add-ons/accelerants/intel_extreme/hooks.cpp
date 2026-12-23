@@ -48,7 +48,7 @@ get_accelerant_hook(uint32 feature, void* data)
 		case B_GET_EDID_INFO:
 			return (void*)intel_get_edid_info;
 
-		/* laptop panel backlight */
+		/* laptop panel backlight, or the monitor's own brightness (DDC/CI) */
 		case B_SET_BRIGHTNESS:
 			if (gInfo->shared_info->device_type.IsMobile())
 				return (void*)intel_set_brightness;
@@ -56,6 +56,13 @@ get_accelerant_hook(uint32 feature, void* data)
 			if (gInfo->shared_info->device_type.IsMobile())
 				return (void*)intel_get_brightness;
 
+			return NULL;
+
+		case B_UPDATE_CONNECTED_DISPLAYS:
+			if (!gInfo->is_clone
+				&& gInfo->shared_info->device_type.InGroup(INTEL_GROUP_VLV)) {
+				return (void*)intel_update_connected_displays;
+			}
 			return NULL;
 #endif
 		case B_GET_FRAME_BUFFER_CONFIG:
@@ -130,7 +137,8 @@ get_accelerant_hook(uint32 feature, void* data)
 				|| gInfo->shared_info->device_type.InGroup(INTEL_GROUP_PIN)
 				|| gInfo->shared_info->device_type.InGroup(INTEL_GROUP_ILK)
 				|| gInfo->shared_info->device_type.InFamily(INTEL_FAMILY_SER5)
-				|| gInfo->shared_info->device_type.InFamily(INTEL_FAMILY_SOC0))
+				|| gInfo->shared_info->device_type.InFamily(INTEL_FAMILY_SOC0)
+				|| gInfo->shared_info->device_type.InFamily(INTEL_FAMILY_LAKE))
 				return NULL;
 
 			return (void*)intel_allocate_overlay_buffer;

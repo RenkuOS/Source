@@ -58,7 +58,7 @@
 // #pragma mark - fssh_atomic.h
 
 #define atomic_set			fssh_atomic_set
-#define atomic_get_and_Set	fssh_atomic_get_and_set
+#define atomic_get_and_set	fssh_atomic_get_and_set
 #define atomic_test_and_set	fssh_atomic_test_and_set
 #define atomic_add			fssh_atomic_add
 #define atomic_and			fssh_atomic_and
@@ -129,9 +129,6 @@
 // Private implementations
 #define __swap_double		__fssh_swap_double
 #define __swap_float		__fssh_swap_float
-#define __swap_int64		__fssh_swap_int64
-#define __swap_int32		__fssh_swap_int32
-#define __swap_int16		__fssh_swap_int16
 
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -857,6 +854,7 @@
 /* block cache */
 #define block_cache_delete				fssh_block_cache_delete
 #define block_cache_create				fssh_block_cache_create
+#define block_cache_set_num_blocks		fssh_block_cache_set_num_blocks
 #define block_cache_sync				fssh_block_cache_sync
 #define block_cache_sync_etc			fssh_block_cache_sync_etc
 #define block_cache_discard				fssh_block_cache_discard
@@ -1010,6 +1008,7 @@
 
 /* misc */
 #define user_memcpy			fssh_user_memcpy
+#define user_memset			fssh_user_memset
 
 /* primitive kernel debugging facilities */
 #define dprintf				fssh_dprintf

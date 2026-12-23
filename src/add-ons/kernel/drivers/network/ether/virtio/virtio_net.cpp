@@ -58,6 +58,15 @@ struct BufInfo : DoublyLinkedListLinkImpl<BufInfo> {
 typedef DoublyLinkedList<BufInfo> BufInfoList;
 
 
+struct virtio_net_ctrl_cmd {
+	struct virtio_net_ctrl_hdr	hdr;
+	uint8						pad1;
+	uint8						onoff;
+	uint8						pad2;
+	uint8						ack;
+} __attribute__((aligned(2)));
+
+
 typedef struct {
 	device_node*			node;
 	::virtio_device			virtio_device;
@@ -86,11 +95,15 @@ typedef struct {
 	mutex					txLock;
 
 	::virtio_queue			ctrlQueue;
+	mutex					ctrlLock;
+	virtio_net_ctrl_cmd		ctrlCmd;
+	bool					ctrlPending;
 
 	bool					nonblocking;
 	bool					promiscuous;
 	uint32					maxframesize;
 	ether_address_t			macaddr;
+	sem_id					linkStateSem;
 
 #define MAX_MULTI 128
 	uint32					multiCount;
@@ -125,6 +138,7 @@ static device_manager_info* sDeviceManager;
 static net_buffer_module_info* sBufferModule;
 
 
+static void virtio_net_configChanged(void* cookie);
 static void virtio_net_rxDone(void* driverCookie, void* cookie);
 static void virtio_net_txDone(void* driverCookie, void* cookie);
 
@@ -224,42 +238,53 @@ virtio_net_rx_enqueue_buf(virtio_net_driver_info* info, BufInfo* buf)
 static status_t
 virtio_net_ctrl_exec_cmd(virtio_net_driver_info* info, int cmd, bool value)
 {
-	struct {
-		struct virtio_net_ctrl_hdr hdr;
-		uint8 pad1;
-		uint8 onoff;
-		uint8 pad2;
-		uint8 ack;
-	} s __attribute__((aligned(2)));
+	MutexLocker locker(info->ctrlLock);
 
-	s.hdr.net_class = VIRTIO_NET_CTRL_RX;
-	s.hdr.cmd = cmd;
-	s.onoff = value;
-	s.ack = VIRTIO_NET_ERR;
-
-	physical_entry entries[3];
-	status_t status = get_memory_map(&s.hdr, sizeof(s.hdr), &entries[0], 1);
-	if (status != B_OK)
-		return status;
-	status = get_memory_map(&s.onoff, sizeof(s.onoff), &entries[1], 1);
-	if (status != B_OK)
-		return status;
-	status = get_memory_map(&s.ack, sizeof(s.ack), &entries[2], 1);
-	if (status != B_OK)
-		return status;
+	// A command that timed out earlier is still owned by the host and
+	// still points at ctrlCmd. Reclaim it before reusing the buffer.
+	if (info->ctrlPending) {
+		if (!info->virtio->queue_dequeue(info->ctrlQueue, NULL, NULL))
+			return B_BUSY;
+		info->ctrlPending = false;
+	}
 
 	if (!info->virtio->queue_is_empty(info->ctrlQueue))
 		return B_ERROR;
+
+	virtio_net_ctrl_cmd* s = &info->ctrlCmd;
+	s->hdr.net_class = VIRTIO_NET_CTRL_RX;
+	s->hdr.cmd = cmd;
+	s->onoff = value;
+	s->ack = VIRTIO_NET_ERR;
+
+	physical_entry entries[3];
+	status_t status = get_memory_map(&s->hdr, sizeof(s->hdr), &entries[0], 1);
+	if (status != B_OK)
+		return status;
+	status = get_memory_map(&s->onoff, sizeof(s->onoff), &entries[1], 1);
+	if (status != B_OK)
+		return status;
+	status = get_memory_map(&s->ack, sizeof(s->ack), &entries[2], 1);
+	if (status != B_OK)
+		return status;
 
 	status = info->virtio->queue_request_v(info->ctrlQueue, entries, 2, 1,
 		NULL);
 	if (status != B_OK)
 		return status;
 
-	while (!info->virtio->queue_dequeue(info->ctrlQueue, NULL, NULL))
+	// Give up if the host never completes the control command. The
+	// request stays queued; the next call dequeues it first.
+	bigtime_t deadline = system_time() + 100000;	// 100 ms
+	while (!info->virtio->queue_dequeue(info->ctrlQueue, NULL, NULL)) {
+		if (system_time() > deadline) {
+			info->ctrlPending = true;
+			return B_TIMED_OUT;
+		}
 		spin(10);
+	}
 
-	return s.ack == VIRTIO_NET_OK ? B_OK : B_IO_ERROR;
+	return s->ack == VIRTIO_NET_OK ? B_OK : B_IO_ERROR;
 }
 
 
@@ -327,6 +352,7 @@ virtio_net_init_device(void* _info, void** _cookie)
 		return status;
 	}
 
+	bool interruptsSetup = false;
 	char* rxBuffer;
 	char* txBuffer;
 
@@ -429,26 +455,30 @@ virtio_net_init_device(void* _info, void** _cookie)
 
 	mutex_init(&info->rxLock, "virtionet rx lock");
 	mutex_init(&info->txLock, "virtionet tx lock");
+	mutex_init(&info->ctrlLock, "virtionet ctrl lock");
+	info->ctrlPending = false;
 
 	// Setup interrupt
-	status = info->virtio->setup_interrupt(info->virtio_device, NULL, info);
+	status = info->virtio->setup_interrupt(info->virtio_device,
+		virtio_net_configChanged, info);
 	if (status != B_OK) {
 		ERROR("interrupt setup failed (%s)\n", strerror(status));
-		goto err6;
+		goto err7;
 	}
+	interruptsSetup = true;
 
 	status = info->virtio->queue_setup_interrupt(info->rxQueues[0],
 		virtio_net_rxDone, info);
 	if (status != B_OK) {
 		ERROR("queue interrupt setup failed (%s)\n", strerror(status));
-		goto err6;
+		goto err7;
 	}
 
 	status = info->virtio->queue_setup_interrupt(info->txQueues[0],
 		virtio_net_txDone, info);
 	if (status != B_OK) {
 		ERROR("queue interrupt setup failed (%s)\n", strerror(status));
-		goto err6;
+		goto err7;
 	}
 
 	if ((info->features & VIRTIO_NET_F_CTRL_VQ) != 0) {
@@ -456,13 +486,19 @@ virtio_net_init_device(void* _info, void** _cookie)
 			NULL, info);
 		if (status != B_OK) {
 			ERROR("queue interrupt setup failed (%s)\n", strerror(status));
-			goto err6;
+			goto err7;
 		}
 	}
 
 	*_cookie = info;
 	return B_OK;
 
+err7:
+	if (interruptsSetup)
+		info->virtio->free_interrupts(info->virtio_device);
+	mutex_destroy(&info->rxLock);
+	mutex_destroy(&info->txLock);
+	mutex_destroy(&info->ctrlLock);
 err6:
 	for (int i = 0; i < info->txSizes[0]; i++)
 		delete info->txBufInfos[i];
@@ -481,6 +517,7 @@ err1:
 	delete[] info->txQueues;
 	delete[] info->rxSizes;
 	delete[] info->txSizes;
+	info->virtio->free_queues(info->virtio_device);
 	return status;
 }
 
@@ -495,6 +532,7 @@ virtio_net_uninit_device(void* _cookie)
 
 	mutex_destroy(&info->rxLock);
 	mutex_destroy(&info->txLock);
+	mutex_destroy(&info->ctrlLock);
 
 	while (true) {
 		BufInfo* buf = info->txFreeList.RemoveHead();
@@ -605,6 +643,16 @@ virtio_net_free(void* cookie)
 
 
 static void
+virtio_net_configChanged(void* cookie)
+{
+	virtio_net_driver_info* info = (virtio_net_driver_info*)cookie;
+
+	if (info->linkStateSem >= 0)
+		release_sem_etc(info->linkStateSem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+static void
 virtio_net_rxDone(void* driverCookie, void* cookie)
 {
 	CALLED();
@@ -647,10 +695,17 @@ virtio_net_receive(void* cookie, net_buffer** _buffer)
 				break;
 			}
 
-			if (usedLength > sizeof(virtio_net_hdr))
-				buf->rxUsedLength = usedLength - sizeof(virtio_net_hdr);
-			else
-				buf->rxUsedLength = 0;
+			const size_t maxRxUsedLength = sizeof(virtio_net_hdr)
+				+ BUFFER_SIZE - sizeof(virtio_net_rx_hdr);
+			if (usedLength <= sizeof(virtio_net_hdr)
+					|| usedLength > maxRxUsedLength) {
+				ERROR("rx length %" B_PRIu32 " outside valid range\n",
+					usedLength);
+				virtio_net_rx_enqueue_buf(info, buf);
+				continue;
+			}
+
+			buf->rxUsedLength = usedLength - sizeof(virtio_net_hdr);
 			info->rxFullList.Add(buf);
 		}
 		TRACE("virtio_net_read: finished waiting\n");
@@ -833,7 +888,7 @@ virtio_net_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				return B_BAD_VALUE;
 			if (user_memcpy(&value, buffer, sizeof(value)) != B_OK)
 				return B_BAD_ADDRESS;
-			info->nonblocking = value == 0;
+			info->nonblocking = value != 0;
 			return B_OK;
 		}
 		case ETHER_ADDMULTI:
@@ -902,6 +957,17 @@ virtio_net_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			}
 			return B_BAD_VALUE;
 		}
+		case ETHER_SET_LINK_STATE_SEM:
+		{
+			sem_id sem;
+			if (length != sizeof(sem))
+				return B_BAD_VALUE;
+			if (user_memcpy(&sem, buffer, sizeof(sem)) != B_OK)
+				return B_BAD_ADDRESS;
+			info->linkStateSem = sem;
+			return B_OK;
+		}
+
 		case ETHER_GET_LINK_STATE:
 		{
 			TRACE("ioctl: get link state\n");
@@ -1003,6 +1069,7 @@ virtio_net_init_driver(device_node* node, void** cookie)
 	memset((void*)info, 0, sizeof(*info));
 
 	info->node = node;
+	info->linkStateSem = -1;
 
 	*cookie = info;
 	return B_OK;

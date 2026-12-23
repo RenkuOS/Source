@@ -29,6 +29,21 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			USING_LIBGCC=1
 		;
 
+		# arm64 gets memchr, memmove, strlen and strnlen from
+		# libruntime_loader_arm64.a instead.
+		local muslString
+			= <src!system!libroot!posix!musl!string!$(architecture)> ;
+		local memchrObject = $(muslString)memchr.o ;
+		local memmoveObject = $(muslString)memmove.o ;
+		local strlenObject = $(muslString)strlen.o ;
+		local strnlenObject = $(muslString)strnlen.o ;
+		if $(TARGET_ARCH) = arm64 {
+			memchrObject = ;
+			memmoveObject = ;
+			strlenObject = ;
+			strnlenObject = ;
+		}
+
 		AddResources [ MultiArchDefaultGristFiles runtime_loader ]
 			: runtime_loader.rdef ;
 
@@ -52,8 +67,8 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			<src!system!libroot!posix!locale!$(architecture)>ctype_loc_global.o
 			<src!system!libroot!posix!locale!$(architecture)>LocaleData.o
 
-			<src!system!libroot!posix!musl!string!$(architecture)>memchr.o
-			<src!system!libroot!posix!musl!string!$(architecture)>memmove.o
+			$(memchrObject)
+			$(memmoveObject)
 			<src!system!libroot!posix!musl!string!$(architecture)>stpcpy.o
 			<src!system!libroot!posix!musl!string!$(architecture)>strcat.o
 			<src!system!libroot!posix!musl!string!$(architecture)>strchr.o
@@ -62,8 +77,8 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			<src!system!libroot!posix!musl!string!$(architecture)>strcspn.o
 			<src!system!libroot!posix!musl!string!$(architecture)>strlcat.o
 			<src!system!libroot!posix!musl!string!$(architecture)>strlcpy.o
-			<src!system!libroot!posix!musl!string!$(architecture)>strlen.o
-			<src!system!libroot!posix!musl!string!$(architecture)>strnlen.o
+			$(strlenObject)
+			$(strnlenObject)
 			<src!system!libroot!posix!musl!string!$(architecture)>strpbrk.o
 			<src!system!libroot!posix!musl!string!$(architecture)>strspn.o
 			<src!system!libroot!posix!musl!string!$(architecture)>strstr.o

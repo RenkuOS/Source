@@ -1,12 +1,15 @@
 /*
  * Copyright 2008-2009, Axel Dörfler, axeld@pinc-software.de.
+ * Copyright 2026, air/OS (suspend trace and wake events).
  * Distributed under the terms of the MIT License.
  */
 
 
 #include <kdevice_manager.h>
 
+#include <algorithm>
 #include <new>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -339,13 +342,45 @@ publish_directories(const char* subPath)
 }
 
 
+/*!	Returns whether \a node is \a parent or one of its descendants.
+	The cookies of the syscall below are node and attribute pointers that
+	come back from userland: they are only used once found in the tree.
+	sLock must be held.
+*/
+static bool
+is_known_node(const device_node* parent, const device_node* node)
+{
+	if (parent == node)
+		return true;
+
+	NodeList::ConstIterator iterator = parent->Children().GetIterator();
+	while (iterator.HasNext()) {
+		if (is_known_node(iterator.Next(), node))
+			return true;
+	}
+	return false;
+}
+
+
+static device_node*
+known_node(device_node_cookie cookie)
+{
+	device_node* node = (device_node*)cookie;
+	if (node == NULL || sRootNode == NULL || !is_known_node(sRootNode, node))
+		return NULL;
+	return node;
+}
+
+
 static status_t
 control_device_manager(const char* subsystem, uint32 function, void* buffer,
 	size_t bufferSize)
 {
-	// TODO: this function passes pointers to userland, and uses pointers
-	// to device nodes that came from userland - this is completely unsafe
-	// and should be changed.
+	// The cookies are pointers to device nodes and attributes. Those coming
+	// from userland are checked against the tree, under the lock that keeps
+	// the tree from changing meanwhile.
+	RecursiveLocker locker(sLock);
+
 	switch (function) {
 		case DM_GET_ROOT:
 		{
@@ -371,7 +406,9 @@ control_device_manager(const char* subsystem, uint32 function, void* buffer,
 			if (user_memcpy(&cookie, buffer, sizeof(device_node_cookie)) < B_OK)
 				return B_BAD_ADDRESS;
 
-			device_node* node = (device_node*)cookie;
+			device_node* node = known_node(cookie);
+			if (node == NULL)
+				return B_BAD_VALUE;
 			NodeList::ConstIterator iterator = node->Children().GetIterator();
 
 			if (!iterator.HasNext()) {
@@ -395,7 +432,9 @@ control_device_manager(const char* subsystem, uint32 function, void* buffer,
 			if (user_memcpy(&cookie, buffer, sizeof(device_node_cookie)) < B_OK)
 				return B_BAD_ADDRESS;
 
-			device_node* last = (device_node*)cookie;
+			device_node* last = known_node(cookie);
+			if (last == NULL)
+				return B_BAD_VALUE;
 			if (!last->Parent())
 				return B_ENTRY_NOT_FOUND;
 
@@ -429,15 +468,22 @@ control_device_manager(const char* subsystem, uint32 function, void* buffer,
 			if (user_memcpy(&attrInfo, buffer, sizeof(device_attr_info)) < B_OK)
 				return B_BAD_ADDRESS;
 
-			device_node* node = (device_node*)attrInfo.node_cookie;
+			device_node* node = known_node(attrInfo.node_cookie);
+			if (node == NULL)
+				return B_BAD_VALUE;
 			device_attr* last = (device_attr*)attrInfo.cookie;
 			AttributeList::Iterator iterator = node->Attributes().GetIterator();
 			// skip those we already traversed
-			while (iterator.HasNext() && last != NULL) {
-				device_attr* attr = iterator.Next();
-
-				if (attr == last)
-					break;
+			if (last != NULL) {
+				bool found = false;
+				while (iterator.HasNext()) {
+					if (iterator.Next() == last) {
+						found = true;
+						break;
+					}
+				}
+				if (!found)
+					return B_BAD_VALUE;
 			}
 
 			if (!iterator.HasNext()) {
@@ -502,7 +548,7 @@ control_device_manager(const char* subsystem, uint32 function, void* buffer,
 			if (user_memcpy(&attrInfo, buffer, sizeof(device_attr_info)) < B_OK)
 				return B_BAD_ADDRESS;
 
-			device_node* node = (device_node*)attrInfo.node_cookie;
+			device_node* node = known_node(attrInfo.node_cookie);
 			if (node == NULL)
 				return B_BAD_VALUE;
 
@@ -2161,6 +2207,9 @@ device_node::UninitUnusedDriver()
 void
 device_node::DeviceRemoved()
 {
+	if ((fFlags & NODE_FLAG_DEVICE_REMOVED) != 0)
+		return;
+
 	// notify children
 	NodeList::ConstIterator iterator = Children().GetIterator();
 	while (iterator.HasNext()) {
@@ -2469,4 +2518,84 @@ recursive_lock*
 device_manager_get_lock()
 {
 	return &sLock;
+}
+
+
+// A short trace of the last suspend and resume. Kept in memory, because a
+// machine that resumed badly often cannot write its log to disk any more.
+static char sSuspendTrace[16384];
+static size_t sSuspendTraceLength;
+static spinlock sSuspendTraceLock = B_SPINLOCK_INITIALIZER;
+
+static int32 sWakeupEvents;
+
+
+void
+device_manager_suspend_trace(const char* format, ...)
+{
+	char buffer[256];
+	va_list args;
+	va_start(args, format);
+	ssize_t length = vsnprintf(buffer, sizeof(buffer), format, args);
+	va_end(args);
+	if (length <= 0)
+		return;
+	length = std::min(length, (ssize_t)sizeof(buffer) - 1);
+	if (buffer[length - 1] == '\n')
+		length--;
+
+	InterruptsSpinLocker locker(sSuspendTraceLock);
+	// the line, cut to what fits, its newline and the terminating NUL; a
+	// full trace takes no more lines
+	if (sSuspendTraceLength + 2 > sizeof(sSuspendTrace))
+		return;
+	size_t count = std::min((size_t)length,
+		sizeof(sSuspendTrace) - 2 - sSuspendTraceLength);
+	memcpy(sSuspendTrace + sSuspendTraceLength, buffer, count);
+	sSuspendTraceLength += count;
+	sSuspendTrace[sSuspendTraceLength++] = '\n';
+	sSuspendTrace[sSuspendTraceLength] = '\0';
+}
+
+
+void
+device_manager_clear_suspend_trace()
+{
+	InterruptsSpinLocker locker(sSuspendTraceLock);
+	sSuspendTraceLength = 0;
+	sSuspendTrace[0] = '\0';
+}
+
+
+size_t
+device_manager_get_suspend_trace(char* buffer, size_t size)
+{
+	if (size == 0)
+		return 0;
+
+	InterruptsSpinLocker locker(sSuspendTraceLock);
+	size_t length = std::min(size - 1, sSuspendTraceLength);
+	memcpy(buffer, sSuspendTrace, length);
+	buffer[length] = '\0';
+	return length;
+}
+
+
+/*!	Drivers report what wakes the system from a sleep: a power or sleep
+	button pressed, a lid opened. The sleeping CPU wakes up for any
+	interrupt, but the system only resumes when an event was reported
+	meanwhile. Can be called from interrupt handlers.
+*/
+void
+device_manager_wakeup_event(const char* source)
+{
+	atomic_add(&sWakeupEvents, 1);
+	device_manager_suspend_trace("wakeup event: %s", source);
+}
+
+
+int32
+device_manager_wakeup_events()
+{
+	return atomic_get(&sWakeupEvents);
 }

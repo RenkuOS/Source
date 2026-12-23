@@ -277,26 +277,28 @@ unsigned int ntfs_attr_size(const char *attr)
 
 	phead = (const SECURITY_DESCRIPTOR_RELATIVE*)attr;
 		/*
-		 * First check group, which is the last field in all descriptors
-		 * we build, and in most descriptors built by Windows
+		 * The size is the end of the part which ends last. Every
+		 * part has to be examined : the order of the parts in the
+		 * descriptor is not fixed, and a part may be located inside
+		 * another one, such as an owner SID inside the DACL.
 		 */
 	attrsz = sizeof(SECURITY_DESCRIPTOR_RELATIVE);
 	offgroup = le32_to_cpu(phead->group);
-	if (offgroup >= attrsz) {
+	if (offgroup >= sizeof(SECURITY_DESCRIPTOR_RELATIVE)) {
 			/* find end of GSID */
 		psid = (const SID*)&attr[offgroup];
 		endsid = offgroup + ntfs_sid_size(psid);
 		if (endsid > attrsz) attrsz = endsid;
 	}
 	offowner = le32_to_cpu(phead->owner);
-	if (offowner >= attrsz) {
+	if (offowner >= sizeof(SECURITY_DESCRIPTOR_RELATIVE)) {
 			/* find end of USID */
 		psid = (const SID*)&attr[offowner];
 		endsid = offowner + ntfs_sid_size(psid);
-		attrsz = endsid;
+		if (endsid > attrsz) attrsz = endsid;
 	}
 	offsacl = le32_to_cpu(phead->sacl);
-	if (offsacl >= attrsz) {
+	if (offsacl >= sizeof(SECURITY_DESCRIPTOR_RELATIVE)) {
 			/* find end of SACL */
 		psacl = (const ACL*)&attr[offsacl];
 		endacl = offsacl + le16_to_cpu(psacl->size);
@@ -307,7 +309,7 @@ unsigned int ntfs_attr_size(const char *attr)
 
 		/* find end of DACL */
 	offdacl = le32_to_cpu(phead->dacl);
-	if (offdacl >= attrsz) {
+	if (offdacl >= sizeof(SECURITY_DESCRIPTOR_RELATIVE)) {
 		pdacl = (const ACL*)&attr[offdacl];
 		endacl = offdacl + le16_to_cpu(pdacl->size);
 		if (endacl > attrsz)
@@ -554,8 +556,13 @@ static BOOL valid_acl(const ACL *pacl, unsigned int end)
 	unsigned int acesz;
 	unsigned int nace;
 	unsigned int wantsz;
+	unsigned int aclsz;
 	BOOL ok;
 
+	aclsz = le16_to_cpu(pacl->size);
+	if ((aclsz < sizeof(ACL)) || (aclsz > end))
+		return (FALSE);
+	end = aclsz;
 	ok = TRUE;
 	acecnt = le16_to_cpu(pacl->ace_count);
 	offace = sizeof(ACL);
@@ -567,7 +574,9 @@ static BOOL valid_acl(const ACL *pacl, unsigned int end)
 			pace = (const ACCESS_ALLOWED_ACE*)
 				&((const char*)pacl)[offace];
 			acesz = le16_to_cpu(pace->size);
-			switch (pace->type) {
+			if (acesz < sizeof(ACE_HEADER))
+				ok = FALSE;
+			else switch (pace->type) {
 			case ACCESS_ALLOWED_ACE_TYPE :
 			case ACCESS_DENIED_ACE_TYPE :
 				wantsz = ntfs_sid_size(&pace->sid) + 8;
@@ -600,6 +609,107 @@ static BOOL valid_acl(const ACL *pacl, unsigned int end)
 		}
 	}
 	return (ok);
+}
+
+/**
+ * sid_at_standard_offset - check whether an ACE keeps its SID where expected
+ * @pace:	the ACE to check
+ *
+ * Most ACE types keep the SID just after the header and the access mask :
+ *
+ *      | header | mask |              SID              |
+ *      |========|======|===============================|
+ *      0        4      8
+ *
+ * The object types first keep a flag word and up to two GUIDs. The flags tell
+ * which of the GUIDs are present so the SID may begin at 12 or 28 or 44 :
+ *
+ *      | header | mask | flags | object type | inherited object type | SID |
+ *      |========|======|=======|=============|=======================|=====|
+ *      0        4      8      12            28                      44
+ *
+ * So for an object type the SID cannot even be located from the type alone.
+ *
+ * The types listed below are the ones whose SID valid_acl() has checked, so
+ * for them the SID is known to lie within the ACE. The others either move the
+ * SID as shown above or are reserved with no defined layout, and for those the
+ * bytes at the standard offset are not a SID and must not be read as one.
+ *
+ * The list is the set of types in MS-DTYP section 2.4.4.1 which are neither an
+ * object type nor reserved. It has to be kept in step with valid_acl().
+ *
+ * Return TRUE if the SID is at the standard offset and FALSE otherwise.
+ */
+
+static BOOL sid_at_standard_offset(const ACCESS_ALLOWED_ACE *pace)
+{
+	BOOL standard;
+
+	switch (pace->type) {
+	case ACCESS_ALLOWED_ACE_TYPE :
+	case ACCESS_DENIED_ACE_TYPE :
+	case SYSTEM_AUDIT_ACE_TYPE :
+	case ACCESS_ALLOWED_CALLBACK_ACE_TYPE :
+	case ACCESS_DENIED_CALLBACK_ACE_TYPE :
+	case SYSTEM_AUDIT_CALLBACK_ACE_TYPE :
+	case SYSTEM_MANDATORY_LABEL_ACE_TYPE :
+	case SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE :
+	case SYSTEM_SCOPED_POLICY_ID_ACE_TYPE :
+		standard = TRUE;
+		break;
+	default :
+		standard = FALSE;
+		break;
+	}
+	return (standard);
+}
+
+/*
+ *		Check whether the parts of a security descriptor overlap
+ *
+ *	The owner and group SIDs and the ACLs have to use separate bytes.
+ *	Code which builds a new descriptor from the parts of an existing
+ *	one copies each part and sizes its buffer from the extent of the
+ *	existing descriptor so a part sharing bytes with another one
+ *	would be copied twice into a buffer counting it once.
+ *
+ */
+
+static BOOL descr_parts_overlap(const char *securattr)
+{
+	const SECURITY_DESCRIPTOR_RELATIVE *phead;
+	unsigned int start[4];
+	unsigned int end[4];
+	unsigned int off;
+	int cnt;
+	int i;
+	int j;
+
+	phead = (const SECURITY_DESCRIPTOR_RELATIVE*)securattr;
+	cnt = 0;
+	off = le32_to_cpu(phead->owner);
+	start[cnt] = off;
+	end[cnt++] = off + ntfs_sid_size((const SID*)&securattr[off]);
+	off = le32_to_cpu(phead->group);
+	start[cnt] = off;
+	end[cnt++] = off + ntfs_sid_size((const SID*)&securattr[off]);
+	off = le32_to_cpu(phead->dacl);
+	if (off) {
+		start[cnt] = off;
+		end[cnt++] = off
+			+ le16_to_cpu(((const ACL*)&securattr[off])->size);
+	}
+	off = le32_to_cpu(phead->sacl);
+	if (off) {
+		start[cnt] = off;
+		end[cnt++] = off
+			+ le16_to_cpu(((const ACL*)&securattr[off])->size);
+	}
+	for (i=0; i<cnt; i++)
+		for (j=i+1; j<cnt; j++)
+			if ((start[i] < end[j]) && (start[j] < end[i]))
+				return (TRUE);
+	return (FALSE);
 }
 
 /*
@@ -664,6 +774,25 @@ BOOL ntfs_valid_descr(const char *securattr, unsigned int attrsz)
 		&& ntfs_valid_sid((const SID*)&securattr[offowner])
 		&& ntfs_valid_sid((const SID*)&securattr[offgroup])
 			/*
+			 * Check that the owner and group SIDs, and the ACLs,
+			 * end within the allocated storage.
+			 *
+			 * The SID sizes are known sane here because
+			 * ntfs_valid_sid() has just bounded the sub authority
+			 * count, and the ACL sizes are readable because the
+			 * ACL headers were checked to be within storage.
+			 */
+		&& ((offowner + (unsigned int)ntfs_sid_size((const SID*)
+				&securattr[offowner])) <= attrsz)
+		&& ((offgroup + (unsigned int)ntfs_sid_size((const SID*)
+				&securattr[offgroup])) <= attrsz)
+		&& (!offdacl
+				|| ((offdacl + le16_to_cpu(pdacl->size)) <= attrsz))
+		&& (!offsacl
+				|| ((offsacl + le16_to_cpu(psacl->size)) <= attrsz))
+			/* the parts must not share bytes */
+		&& !descr_parts_overlap(securattr)
+			/*
 			 * if there is an ACL, as indicated by offdacl,
 			 * require SE_DACL_PRESENT
 			 * but "Dr Watson" has SE_DACL_PRESENT though no DACL
@@ -688,6 +817,87 @@ BOOL ntfs_valid_descr(const char *securattr, unsigned int attrsz)
 	return (ok);
 }
 
+/**
+ * ntfs_inherit_acl_extra_size: compute creator SID inheritance slack
+ * @acl: ACL to scan
+ * @usid: owner SID to substitute for CREATOR_OWNER
+ * @gsid: group SID to substitute for CREATOR_GROUP
+ *
+ * Walks @acl bounded by acl->size, adding slack for ALLOW and DENY ACEs
+ * whose SID matches either creator placeholder.  ntfs_inherit_acl() can
+ * replace those placeholders by @usid or @gsid and, for directories, can
+ * also keep a verbatim copy for child inheritance.  Count the worst-case
+ * extra bytes so the inherited descriptor allocation cannot be overrun.
+ *
+ * Return: extra bytes needed, or 0 if @acl is NULL or structurally rejected.
+ */
+
+int ntfs_inherit_acl_extra_size(const ACL *acl,
+			const SID *usid, const SID *gsid)
+{
+	const ACCESS_ALLOWED_ACE *ace;
+	unsigned int off;
+	unsigned int acl_size;
+	unsigned int acesz;
+	unsigned int sidsz;
+	int usidsz;
+	int gsidsz;
+	int ownersidsz;
+	int groupsidsz;
+	int oldcnt;
+	int nace;
+	int extra;
+	BOOL usid_is_group_sid;
+
+	extra = 0;
+	if (!acl || !usid || !gsid)
+		return (0);
+	acl_size = le16_to_cpu(acl->size);
+	if (acl_size < sizeof(ACL))
+		return (0);
+	oldcnt = le16_to_cpu(acl->ace_count);
+	usidsz = ntfs_sid_size(usid);
+	gsidsz = ntfs_sid_size(gsid);
+	ownersidsz = sizeof(ownersidbytes);
+	groupsidsz = sizeof(groupsidbytes);
+	usid_is_group_sid = ntfs_same_sid(usid, groupsid);
+	off = sizeof(ACL);
+	for (nace = 0; nace < oldcnt; nace++) {
+		if (off + sizeof(ACE_HEADER) > acl_size)
+			break;
+		ace = (const ACCESS_ALLOWED_ACE*)((const char*)acl + off);
+		acesz = le16_to_cpu(ace->size);
+		if (acesz < sizeof(ACE_HEADER) || acesz > acl_size - off)
+			break;
+		switch (ace->type) {
+		case ACCESS_ALLOWED_ACE_TYPE :
+		case ACCESS_DENIED_ACE_TYPE :
+			if ((acesz >= 8 + sizeof(ownersidbytes))
+					&& ntfs_valid_sid(&ace->sid)) {
+				sidsz = ntfs_sid_size(&ace->sid);
+				if (sidsz <= acesz - 8) {
+					if (ntfs_same_sid(&ace->sid, ownersid))
+					{
+						extra += usidsz	- ownersidsz +
+								20;
+						if (usid_is_group_sid)
+							extra += gsidsz	-
+								groupsidsz + 20;
+					}
+					if (ntfs_same_sid(&ace->sid, groupsid))
+						extra += gsidsz	- groupsidsz +
+								20;
+				}
+			}
+			break;
+		default :
+			break;
+		}
+		off += acesz;
+	}
+	return extra;
+}
+
 /*
  *		Copy the inheritable parts of an ACL
  *
@@ -709,6 +919,8 @@ int ntfs_inherit_acl(const ACL *oldacl, ACL *newacl,
 	int usidsz;
 	int gsidsz;
 	BOOL acceptable;
+	BOOL cancreator;
+	int withcrowner, withcrgroup;
 	const ACCESS_ALLOWED_ACE *poldace;
 	ACCESS_ALLOWED_ACE *pnewace;
 	ACCESS_ALLOWED_ACE *pauthace;
@@ -729,6 +941,7 @@ int ntfs_inherit_acl(const ACL *oldacl, ACL *newacl,
 	selection = (fordir ? CONTAINER_INHERIT_ACE : OBJECT_INHERIT_ACE);
 	newcnt = 0;
 	oldcnt = le16_to_cpu(oldacl->ace_count);
+	withcrowner = withcrgroup = 0;
 	for (nace = 0; nace < oldcnt; nace++) {
 		poldace = (const ACCESS_ALLOWED_ACE*)((const char*)oldacl + src);
 		acesz = le16_to_cpu(poldace->size);
@@ -850,6 +1063,10 @@ int ntfs_inherit_acl(const ACL *oldacl, ACL *newacl,
 			/*
 			 * Inheritance for access, specific to
 			 * creator-owner (and creator-group)
+			 * Only one ACCESS_ALLOWED_ACE_TYPE and
+			 * one ACCESS_DENIED_ACE_TYPE are allowed
+			 * and this must be checked to defend
+			 * against possible buffer overflows.
 			 */
 		if ((fordir || !inherited
 			|| (poldace->flags
@@ -863,7 +1080,12 @@ int ntfs_inherit_acl(const ACL *oldacl, ACL *newacl,
 				 * creator-group by owner and group
 				 * (but keep for further inheritance)
 				 */
-			if (ntfs_same_sid(&pnewace->sid, ownersid)) {
+			cancreator = (pnewace->type == ACCESS_ALLOWED_ACE_TYPE)
+				|| (pnewace->type == ACCESS_DENIED_ACE_TYPE);
+			if (ntfs_same_sid(&pnewace->sid, ownersid)
+				&& cancreator
+				&& !(withcrowner & (1 << pnewace->type))) {
+				withcrowner |= 1 << pnewace->type;
 				memcpy(&pnewace->sid, usid, usidsz);
 				pnewace->size = cpu_to_le16(usidsz + 8);
 					/* remove inheritance flags */
@@ -881,7 +1103,10 @@ int ntfs_inherit_acl(const ACL *oldacl, ACL *newacl,
 					newcnt++;
 				}
 			}
-			if (ntfs_same_sid(&pnewace->sid, groupsid)) {
+			if (ntfs_same_sid(&pnewace->sid, groupsid)
+				&& cancreator
+				&& !(withcrgroup & (1 << pnewace->type))) {
+				withcrgroup |= 1 << pnewace->type;
 				memcpy(&pnewace->sid, gsid, gsidsz);
 				pnewace->size = cpu_to_le16(gsidsz + 8);
 					/* remove inheritance flags */
@@ -1674,8 +1899,6 @@ static BOOL build_user_denials(ACL *pacl,
 					if (!(pset->mask & POSIX_PERM_R))
 						denials |= FILE_READ;
 				}
-				if (rootuser)
-					grants &= ~ROOT_OWNER_UNMARK;
 				pdace->type = ACCESS_DENIED_ACE_TYPE;
 				pdace->flags = flags;
 				pdace->size = cpu_to_le16(sidsz + 8);
@@ -3227,7 +3450,8 @@ static int build_std_permissions(const char *securattr,
 	}
 	for (nace = 0; nace < acecnt; nace++) {
 		pace = (const ACCESS_ALLOWED_ACE*)&securattr[offace];
-		if (!(pace->flags & INHERIT_ONLY_ACE)) {
+		if (!(pace->flags & INHERIT_ONLY_ACE)
+		   && sid_at_standard_offset(pace)) {
 			if (ntfs_same_sid(usid, &pace->sid)
 			  || ntfs_same_sid(ownersid, &pace->sid)) {
 				noown = FALSE;
@@ -3317,7 +3541,8 @@ static int build_owngrp_permissions(const char *securattr,
 	}
 	for (nace = 0; nace < acecnt; nace++) {
 		pace = (const ACCESS_ALLOWED_ACE*)&securattr[offace];
-		if (!(pace->flags & INHERIT_ONLY_ACE)) {
+		if (!(pace->flags & INHERIT_ONLY_ACE)
+		   && sid_at_standard_offset(pace)) {
 			if ((ntfs_same_sid(usid, &pace->sid)
 			   || ntfs_same_sid(ownersid, &pace->sid))
 			    && (pace->mask & WRITE_OWNER)) {
@@ -3508,7 +3733,8 @@ static int build_ownadmin_permissions(const char *securattr,
 	for (nace = 0; nace < acecnt; nace++) {
 		pace = (const ACCESS_ALLOWED_ACE*)&securattr[offace];
 		if (!(pace->flags & INHERIT_ONLY_ACE)
-		   && !(~pace->mask & (ROOT_OWNER_UNMARK | ROOT_GROUP_UNMARK))) {
+		   && !(~pace->mask & (ROOT_OWNER_UNMARK | ROOT_GROUP_UNMARK))
+		   && sid_at_standard_offset(pace)) {
 			if ((ntfs_same_sid(usid, &pace->sid)
 			   || ntfs_same_sid(ownersid, &pace->sid))
 			     && (((pace->mask & WRITE_OWNER) && firstapply))) {
@@ -3588,14 +3814,22 @@ const SID *ntfs_acl_owner(const char *securattr)
 		acecnt = le16_to_cpu(pacl->ace_count);
 		offace = offdacl + sizeof(ACL);
 		nace = 0;
-		do {
+			/*
+			 * Test the count before reading an ACE. An empty ACL
+			 * has none to read and the bytes which would hold the
+			 * first one are not part of the ACL. valid_acl() has
+			 * not checked them either because it had no ACE to
+			 * walk.
+			 */
+		while (!found && (nace < acecnt)) {
 			pace = (const ACCESS_ALLOWED_ACE*)&securattr[offace];
 			if ((pace->mask & WRITE_OWNER)
 			   && (pace->type == ACCESS_ALLOWED_ACE_TYPE)
 			   && ntfs_is_user_sid(&pace->sid))
 				found = TRUE;
 			offace += le16_to_cpu(pace->size);
-		} while (!found && (++nace < acecnt));
+			nace++;
+		}
 	}
 	if (found)
 		usid = &pace->sid;
@@ -3723,15 +3957,38 @@ struct POSIX_SECURITY *ntfs_build_permissions_posix(
 		/*
 		 * Build a raw posix security descriptor
 		 * by just translating permissions and ids
-		 * Add 2 to the count of ACE to be able to insert
-		 * a group ACE later in access and default ACLs
-		 * and add 2 more to be able to insert ACEs for owner
-		 * and 2 more for other
+		 *
+		 * The worst case number of ACE entries consists of:
+		 * - 'acecount' ACE entries from the main loop (see below)
+		 *   iterating over the 'securattr' array.
+		 * - 1 ACE entry which may be added when creating world
+		 *   permissions if none exist.
+		 * - 1 ACE entry which may be added when setting basic owner
+		 *   permissions if none exist (both lists).
+		 * - 1 ACE entry which may be added when duplicating world
+		 *   permissions as group_obj permissions if none exist.
+		 * - 'acecount + 2' ACE entries which may be added when
+		 *   duplicating world permissions as group permissions if they
+		 *   were converted to masks and the masks are not followed by a
+		 *   group entry.
+		 * - 1 ACE entry which may be added when inserting a default
+		 *   mask if none is present and there are designated users or
+		 *   groups.
+		 *
+		 * This amounts to 2*acecnt + 6 ACE entries in the worst case.
 		 */
-	alloccnt = acecnt + 6;
+	alloccnt = 2*acecnt + 6;
 	pxdesc = (struct POSIX_SECURITY*)malloc(
 				sizeof(struct POSIX_SECURITY)
 				+ alloccnt*sizeof(struct POSIX_ACE));
+	if (!pxdesc) {
+		ntfs_log_perror("Unable to allocate %zu bytes for "
+				"POSIX_SECURITY structure",
+				(size_t)(sizeof(struct POSIX_SECURITY) +
+					alloccnt*sizeof(struct POSIX_ACE)));
+		errno = ENOMEM;
+		return NULL;
+	}
 	k = 0;
 	l = alloccnt;
 	for (i=0; i<2; i++) {
@@ -3755,6 +4012,16 @@ struct POSIX_SECURITY *ntfs_build_permissions_posix(
 			pctx = &ctx[0];
 		}
 		ignore = FALSE;
+			/*
+			 * Only look for a SID at the standard offset when the
+			 * ACE type keeps one there. An ACE which does not
+			 * could never contribute to the Posix ACL below, as
+			 * that needs an allow or deny type.
+			 */
+		if (!sid_at_standard_offset(pace)) {
+			offace += le16_to_cpu(pace->size);
+			continue;
+		}
 			/*
 			 * grants for root as a designated user or group
 			 */
@@ -4167,7 +4434,7 @@ static SID *encodesid(const char *sidstr)
 	int cnt;
 	BIGSID bigsid;
 	SID *bsid;
-	u32 auth;
+	unsigned long auth;
 	const char *p;
 
 	sid = (SID*) NULL;
@@ -4176,14 +4443,20 @@ static SID *encodesid(const char *sidstr)
 		bsid->revision = SID_REVISION;
 		p = &sidstr[4];
 		auth = atoul(p);
+		if(auth > UINT32_MAX) {
+			goto out;
+		}
 		bsid->identifier_authority.high_part = const_cpu_to_be16(0);
-		bsid->identifier_authority.low_part = cpu_to_be32(auth);
+		bsid->identifier_authority.low_part = cpu_to_be32((u32)auth);
 		cnt = 0;
 		p = strchr(p, '-');
 		while (p && (cnt < 8)) {
 			p++;
 			auth = atoul(p);
-			bsid->sub_authority[cnt] = cpu_to_le32(auth);
+			if(auth > UINT32_MAX) {
+				goto out;
+			}
+			bsid->sub_authority[cnt] = cpu_to_le32((u32)auth);
 			p = strchr(p, '-');
 			cnt++;
 		}
@@ -4195,6 +4468,7 @@ static SID *encodesid(const char *sidstr)
 				memcpy(sid, bsid, 4 * cnt + 8);
 		}
 	}
+out:
 	return (sid);
 }
 

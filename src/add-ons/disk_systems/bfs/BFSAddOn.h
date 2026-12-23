@@ -41,6 +41,9 @@ public:
 
 	virtual	uint32				SupportedOperations(uint32 mask);
 
+	virtual	status_t			ValidateResize(off_t* size);
+	virtual	status_t			Resize(off_t size);
+
 	virtual	status_t			Repair(bool checkOnly);
 };
 

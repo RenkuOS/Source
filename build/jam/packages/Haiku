@@ -25,6 +25,20 @@ if broadcom43xxn in $(SYSTEM_ADD_ONS_DRIVERS_NET) {
 	AddFilesToPackage data firmware broadcom43xxn : $(broadcomFirmware) ;
 }
 
+# brcmfmac firmware, NVRAM and CLM for the Raspberry Pi 4 (BCM43455) and
+# Pi 400 (BCM43456), from RPi-Distro/firmware-nonfree 323b1ec66b69,
+# redistributed unmodified with their licences, "Cypress (wireless firmware)"
+# and "Synaptics (wireless firmware)".
+if $(TARGET_ARCH) = arm64 {
+	local brcmfmacFirmware = brcmfmac43455-sdio brcmfmac43456-sdio ;
+	brcmfmacFirmware = $(brcmfmacFirmware).bin $(brcmfmacFirmware).txt
+		$(brcmfmacFirmware).clm_blob ;
+	brcmfmacFirmware = $(brcmfmacFirmware:G=brcmfmac-firmware) ;
+	SEARCH on $(brcmfmacFirmware)
+		= [ FDirName $(HAIKU_TOP) data system data firmware brcm ] ;
+	AddFilesToPackage data firmware brcm : $(brcmfmacFirmware) ;
+}
+
 # bootloaders
 local bootTarget ;
 for bootTarget in $(HAIKU_BOOT_TARGETS) {
@@ -46,8 +60,12 @@ AddFilesToPackage add-ons kernel busses ata :
 	ide_isa@x86
 	;
 
+AddFilesToPackage add-ons kernel busses gpio :
+	tegra_gpio@arm
+	;
 AddFilesToPackage add-ons kernel busses i2c :
 	i801_smbus@x86,x86_64
+	tegra_i2c@arm
 	pch_i2c@x86,x86_64,riscv64
 	;
 AddFilesToPackage add-ons kernel busses mmc :
@@ -98,6 +116,7 @@ AddFilesToPackage add-ons kernel file_systems
 	: $(SYSTEM_ADD_ONS_FILE_SYSTEMS) ;
 AddFilesToPackage add-ons kernel generic :
 	ata_adapter
+	bcm2711_mailbox@arm64
 	bios@x86,x86_64
 	dpc
 	dw_axi_dma@riscv64
@@ -150,10 +169,11 @@ AddNewDriversToPackage disk scsi :
 	;
 AddNewDriversToPackage disk virtual :
 	ram_disk
-	virtio_block@arm,arm64,riscv64
+	virtio_block@x86_64,arm,arm64,riscv64
 	;
 AddNewDriversToPackage gpio :
 	baytrail_gpio@x86,x86_64
+	mars_status_led@riscv64
 	;
 AddNewDriversToPackage graphics :
 	hyperv_video@x86,x86_64,arm64
@@ -187,6 +207,7 @@ AddNewDriversToPackage display :
 #	display_adapter@x86
 	;
 AddNewDriversToPackage audio hmulti :
+	amd_acp@x86,x86_64
 	intel_lpe@x86,x86_64
 #	virtio_sound
 	jh7110_i2stx@riscv64
@@ -223,6 +244,10 @@ AddDriversToPackage dvb :
 	;
 AddDriversToPackage graphics
 	: $(SYSTEM_ADD_ONS_DRIVERS_GRAPHICS) ;
+AddDriversToPackage graphics : tegra_dc@arm ;
+AddDriversToPackage gpu :
+	powervr_jh7110@riscv64
+	;
 AddDriversToPackage input :
 	bluetooth_hid
 	ps2_hid
@@ -230,6 +255,7 @@ AddDriversToPackage input :
 	wacom
 	;
 AddDriversToPackage power :
+	intel_cpu_thermal@x86,x86_64
 	intel_energy@x86,x86_64
 	;
 AddDriversToPackage misc :
@@ -415,7 +441,7 @@ AddBootModuleSymlinksToPackage
 	<usb>uhci
 	<usb>xhci
 	virtio
-	virtio_block@arm,arm64,riscv64
+	virtio_block@x86_64,arm,arm64,riscv64
 	virtio_mmio@arm,arm64,riscv64
 	virtio_pci
 	virtio_scsi
@@ -424,6 +450,7 @@ AddBootModuleSymlinksToPackage
 # add-ons
 AddFilesToPackage add-ons accelerants :
 	framebuffer.accelerant
+	tegra_dc.accelerant@arm
 	vesa.accelerant@arm64
 		# hyperv_video uses it; x86 gets it from SYSTEM_ADD_ONS_ACCELERANTS
 	virtio_gpu.accelerant
@@ -492,6 +519,7 @@ AddDirectoryToPackage add-ons input_server methods ;
 
 AddFilesToPackage add-ons kernel network :
 	<net>notifications
+	<net>policy
 	stack
 	;
 AddFilesToPackage add-ons kernel network :

@@ -27,6 +27,9 @@ HciConnection::HciConnection(hci_id hid)
 {
 	mutex_init(&fLock, "HciConnection");
 	Hid = hid;
+	// a connection made by ACL data before its connection complete event
+	// has no device yet
+	ndevice = NULL;
 	fNextIdent = L2CAP_FIRST_CID;
 
 	// TODO: This doesn't really belong here...
@@ -35,6 +38,13 @@ HciConnection::HciConnection(hci_id hid)
 	interface_address.local = (struct sockaddr*)&address_dl;
 	interface_address.destination = (struct sockaddr*)&address_dest;
 	address_dl.sdl_index = Hid;
+
+	encrypted = false;
+	authenticated = false;
+	securityFailed = false;
+	authenticatingUntil = 0;
+	securityRequests = 0;
+	encryptionRequests = 0;
 }
 
 

@@ -216,7 +216,15 @@ struct dir_info {
 #define SET_CALLER(x,y)	/* nothing */
 #endif /* MALLOC_STATS */
 	u_int32_t canary2;
-};
+}
+#ifdef __HAIKU__
+/* Pools are an array, and each is written on every call: keep them apart. */
+#define DIR_INFO_SHIFT	7
+__attribute__((aligned(1 << DIR_INFO_SHIFT)))
+#else
+#define DIR_INFO_SHIFT	MALLOC_MINSHIFT
+#endif
+;
 
 static void unmap(struct dir_info *d, void *p, size_t sz, size_t clear);
 
@@ -551,22 +559,30 @@ omalloc_init(void)
 	/*
 	 * Default options
 	 */
+#ifdef __HAIKU__
+	/* 8 pools left many-threaded apps (WebKit's JIT) contending on them. */
+	mopts.malloc_mutexes = 16;
+#else
 	mopts.malloc_mutexes = 8;
-#ifndef __HAIKU__
 	mopts.def_malloc_junk = 1;
 #endif
 	mopts.def_maxcache = MALLOC_DEFAULT_CACHE;
 
-#ifndef __HAIKU__
 	for (i = 0; i < 3; i++) {
 		switch (i) {
 		case 0:
+#ifdef __HAIKU__
+			/* No vm.malloc_conf sysctl and no malloc_options: only the
+			 * environment, which __init_env() set up before __init_heap(). */
+			continue;
+#else
 			sb = sizeof(b);
 			j = sysctl(mib, 2, b, &sb, NULL, 0);
 			if (j != 0)
 				continue;
 			p = b;
 			break;
+#endif
 		case 1:
 			if (issetugid() == 0)
 				p = getenv("MALLOC_OPTIONS");
@@ -574,8 +590,12 @@ omalloc_init(void)
 				continue;
 			break;
 		case 2:
+#ifdef __HAIKU__
+			continue;
+#else
 			p = malloc_options;
 			break;
+#endif
 		default:
 			p = NULL;
 		}
@@ -598,7 +618,6 @@ omalloc_init(void)
 			}
 		}
 	}
-#endif
 
 #ifdef MALLOC_STATS
 	if (DO_STATS && (atexit(malloc_exit) == -1)) {
@@ -1483,7 +1502,7 @@ _malloc_init(int from_rthreads)
 		/*
 		 * Allocate dir_infos with a guard page on either side. Also
 		 * randomise offset inside the page at which the dir_infos
-		 * lay (subject to alignment by 1 << MALLOC_MINSHIFT)
+		 * lay (subject to alignment by 1 << DIR_INFO_SHIFT)
 		 */
 		sz = mopts.malloc_mutexes * sizeof(*d);
 		roundup_sz = (sz + MALLOC_PAGEMASK) & ~MALLOC_PAGEMASK;
@@ -1495,9 +1514,9 @@ _malloc_init(int from_rthreads)
 			wrterror(NULL, "malloc_init mprotect1 failed");
 		if (mimmutable(p, roundup_sz + 2 * MALLOC_PAGESIZE))
 			wrterror(NULL, "malloc_init mimmutable1 failed");
-		d_avail = (roundup_sz - sz) >> MALLOC_MINSHIFT;
+		d_avail = (roundup_sz - sz) >> DIR_INFO_SHIFT;
 		d = (struct dir_info *)(p + MALLOC_PAGESIZE +
-		    (arc4random_uniform(d_avail) << MALLOC_MINSHIFT));
+		    (arc4random_uniform(d_avail) << DIR_INFO_SHIFT));
 		STATS_ADD(d[1].malloc_used, roundup_sz + 2 * MALLOC_PAGESIZE);
 		for (i = 0; i < mopts.malloc_mutexes; i++)
 			mopts.malloc_pool[i] = &d[i];

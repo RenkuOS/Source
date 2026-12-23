@@ -87,6 +87,11 @@ static mutex sParentLock;
 	// guards net_socket_private::parent for readers that do not hold the
 	// parent's lock; nothing else is locked while it is held
 
+// Limits for SO_SNDBUF and SO_RCVBUF set by applications. Values outside
+// this range are clamped, and a size of zero is never stored.
+static const int32 kMinSocketBufferSize = 1024;
+static const int32 kMaxSocketBufferSize = 2 * 1024 * 1024;
+
 
 net_socket_private::net_socket_private()
 	:
@@ -198,6 +203,17 @@ net_socket_private::IsChildOf(net_socket_private* parent)
 //	#pragma mark -
 
 
+static int32
+clamp_socket_buffer_size(int32 size)
+{
+	if (size < kMinSocketBufferSize)
+		return kMinSocketBufferSize;
+	if (size > kMaxSocketBufferSize)
+		return kMaxSocketBufferSize;
+	return size;
+}
+
+
 static status_t
 create_socket(int family, int type, int protocol, net_socket_private** _socket)
 {
@@ -247,7 +263,8 @@ add_ancillary_data(net_socket* socket, ancillary_data_container* container,
 		return B_NOT_SUPPORTED;
 
 	while (true) {
-		if (header->cmsg_len < CMSG_LEN(0) || header->cmsg_len > dataLen)
+		if (dataLen < sizeof(cmsghdr) || header->cmsg_len < CMSG_LEN(0)
+			|| header->cmsg_len > dataLen)
 			return B_BAD_VALUE;
 
 		status_t status = socket->first_info->add_ancillary_data(
@@ -511,6 +528,17 @@ socket_free(net_socket* _socket)
 {
 	net_socket_private* socket = (net_socket_private*)_socket;
 	socket->first_info->free(socket->first_protocol);
+
+	// Let the lower protocols drop what they keep for the socket as well
+	// (like the IPv4 multicast memberships, that refer to the protocols
+	// above them), before any protocol of the socket is deleted.
+	net_protocol* protocol = socket->first_protocol->next;
+	while (protocol != NULL) {
+		if (protocol->module->free != NULL)
+			protocol->module->free(protocol);
+		protocol = protocol->next;
+	}
+
 	socket->ReleaseReference();
 }
 
@@ -1430,7 +1458,9 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 	else if (address == NULL)
 		return B_BAD_VALUE;
 
-	if (socket->peer.ss_len != 0) {
+	if (socket->peer.ss_len != 0 && socket->peer.ss_family != AF_UNSPEC) {
+		// (a datagram socket disconnected with an AF_UNSPEC connect() keeps
+		// an AF_UNSPEC peer address)
 		if (address != NULL)
 			return EISCONN;
 
@@ -1508,8 +1538,11 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 			if (buffer->size + bytes > socket->send.buffer_size)
 				bytes = socket->send.buffer_size - buffer->size;
 
-			if (gNetBufferModule.append(buffer, data, bytes) < B_OK) {
+			status_t status = gNetBufferModule.append(buffer, data, bytes);
+			if (status < B_OK) {
 				gNetBufferModule.free(buffer);
+				if (status == B_BAD_ADDRESS)
+					return bytesSent > 0 ? bytesSent : status;
 				return ENOBUFS;
 			}
 
@@ -1599,14 +1632,16 @@ socket_set_option(net_socket* socket, int level, int option, const void* value,
 			if (length != sizeof(uint32))
 				return B_BAD_VALUE;
 
-			socket->send.buffer_size = *(const uint32*)value;
+			socket->send.buffer_size
+				= clamp_socket_buffer_size(*(const int32*)value);
 			return B_OK;
 
 		case SO_RCVBUF:
 			if (length != sizeof(uint32))
 				return B_BAD_VALUE;
 
-			socket->receive.buffer_size = *(const uint32*)value;
+			socket->receive.buffer_size
+				= clamp_socket_buffer_size(*(const int32*)value);
 			return B_OK;
 
 		case SO_SNDLOWAT:
@@ -1695,6 +1730,15 @@ int
 socket_setsockopt(net_socket* socket, int level, int option, const void* value,
 	int length)
 {
+	// Clamp the buffer sizes before any protocol sees them, so that no
+	// protocol sizes its queues from an unchecked value.
+	int clampedSize;
+	if (level == SOL_SOCKET && (option == SO_SNDBUF || option == SO_RCVBUF)
+		&& length == (int)sizeof(int)) {
+		clampedSize = clamp_socket_buffer_size(*(const int*)value);
+		value = &clampedSize;
+	}
+
 	return socket->first_protocol->module->setsockopt(socket->first_protocol,
 		level, option, value, length);
 }
@@ -1803,6 +1847,13 @@ socket_std_ops(int32 op, ...)
 }
 
 
+static team_id
+socket_get_owner(net_socket* socket)
+{
+	return ((net_socket_private*)socket)->owner;
+}
+
+
 net_socket_module_info gNetSocketModule = {
 	{
 		NET_SOCKET_MODULE_NAME,
@@ -1854,5 +1905,7 @@ net_socket_module_info gNetSocketModule = {
 	socket_send,
 	socket_setsockopt,
 	socket_shutdown,
-	socket_socketpair
+	socket_socketpair,
+
+	socket_get_owner
 };

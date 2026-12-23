@@ -369,7 +369,8 @@ dump_symbol(int argc, char **argv)
 			}
 		} else {
 			// search standard symbol lookup table
-			for (uint32 i = 0; i < HASHTABSIZE(image); i++) {
+			for (uint32 i = 0; image->symhash != NULL && i < HASHTABSIZE(image);
+					i++) {
 				for (uint32 j = HASHBUCKETS(image)[i]; j != STN_UNDEF;
 						j = HASHCHAINS(image)[j]) {
 					elf_sym *symbol = &image->syms[j];
@@ -476,7 +477,8 @@ dump_symbols(int argc, char **argv)
 		int32 j;
 
 		// search standard symbol lookup table
-		for (i = 0; i < HASHTABSIZE(image); i++) {
+		for (i = 0; image->symhash != NULL && i < HASHTABSIZE(image);
+				i++) {
 			for (j = HASHBUCKETS(image)[i]; j != STN_UNDEF;
 					j = HASHCHAINS(image)[j]) {
 				elf_sym *symbol = &image->syms[j];
@@ -816,6 +818,35 @@ elf_find_symbol(struct elf_image_info *image, const char *name,
 	if (lookupInfo.hash == 0)
 		lookupInfo.hash = elf_hash(name);
 	return elf_find_symbol_sysv(image, lookupInfo);
+}
+
+
+/*!	Returns the number of entries in the dynamic symbol table. An image may
+	have only a DT_GNU_HASH table, and then no symhash: that table does not
+	store the count, so it is the end of the last hash chain.
+*/
+static uint32
+elf_count_symbols(struct elf_image_info *image)
+{
+	if (image->symhash != NULL)
+		return image->symhash[1];
+	if (image->gnuhash.buckets == NULL)
+		return 0;
+
+	// chain0 is set up so that chain0[symbolIndex] is the hash value of
+	// that symbol: the symbols before the first hashed one have none.
+	uint32 count = image->gnuhash.buckets + image->gnuhash.bucket_count
+		- image->gnuhash.chain0;
+	for (uint32 i = 0; i < image->gnuhash.bucket_count; i++) {
+		uint32 index = image->gnuhash.buckets[i];
+		if (index == 0)
+			continue;
+		while ((image->gnuhash.chain0[index] & 1) == 0)
+			index++;
+		if (index + 1 > count)
+			count = index + 1;
+	}
+	return count;
 }
 
 
@@ -1848,7 +1879,8 @@ elf_debug_lookup_symbol_address(addr_t address, addr_t *_baseAddress,
 
 			TRACE((" searching standard symbols...\n"));
 
-			for (i = 0; i < HASHTABSIZE(image); i++) {
+			for (i = 0; image->symhash != NULL && i < HASHTABSIZE(image);
+					i++) {
 				for (j = HASHBUCKETS(image)[i]; j != STN_UNDEF;
 						j = HASHCHAINS(image)[j]) {
 					elf_sym *symbol = &image->syms[j];
@@ -1959,7 +1991,8 @@ elf_debug_lookup_symbol(const char* searchName)
 			}
 		} else {
 			// search standard symbol lookup table
-			for (uint32 i = 0; i < HASHTABSIZE(image); i++) {
+			for (uint32 i = 0; image->symhash != NULL && i < HASHTABSIZE(image);
+					i++) {
 				for (uint32 j = HASHBUCKETS(image)[i]; j != STN_UNDEF;
 						j = HASHCHAINS(image)[j]) {
 					elf_sym *symbol = &image->syms[j];
@@ -2126,18 +2159,19 @@ elf_load_user_image(const char *path, Team *team, uint32 flags, addr_t *entry)
 
 		if (programHeaders[i].p_flags & PF_WRITE) {
 			// rw/data segment
-			size_t memUpperBound = (programHeaders[i].p_vaddr % B_PAGE_SIZE)
+			size_t memEnd = (programHeaders[i].p_vaddr % B_PAGE_SIZE)
 				+ programHeaders[i].p_memsz;
-			size_t fileUpperBound = (programHeaders[i].p_vaddr % B_PAGE_SIZE)
+			size_t fileEnd = (programHeaders[i].p_vaddr % B_PAGE_SIZE)
 				+ programHeaders[i].p_filesz;
 
-			memUpperBound = ROUNDUP(memUpperBound, B_PAGE_SIZE);
-			fileUpperBound = ROUNDUP(fileUpperBound, B_PAGE_SIZE);
+			// We want to map with the rounded-up memsz directly. Since we're
+			// using a PRIVATE mapping, it's allowed to be larger than the file.
+			size_t memUpperBound = ROUNDUP(memEnd, B_PAGE_SIZE);
 
 			snprintf(regionName, B_OS_NAME_LENGTH, "%s_seg%drw", baseName, i);
 
 			id = vm_map_file(team->id, regionName, (void **)&regionAddress,
-				addressSpec, fileUpperBound,
+				addressSpec, memUpperBound,
 				B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
 				REGION_PRIVATE_MAP, false, fd,
 				ROUNDDOWN(programHeaders[i].p_offset, B_PAGE_SIZE));
@@ -2155,35 +2189,9 @@ elf_load_user_image(const char *path, Team *team, uint32 flags, addr_t *entry)
 
 			// clean garbage brought by mmap (the region behind the file,
 			// at least parts of it are the bss and have to be zeroed)
-			addr_t start = (addr_t)regionAddress
-				+ (programHeaders[i].p_vaddr % B_PAGE_SIZE)
-				+ programHeaders[i].p_filesz;
-			size_t amount = fileUpperBound
-				- (programHeaders[i].p_vaddr % B_PAGE_SIZE)
-				- (programHeaders[i].p_filesz);
+			addr_t start = (addr_t)regionAddress + fileEnd;
+			size_t amount = memUpperBound - fileEnd;
 			memset((void *)start, 0, amount);
-
-			// Check if we need extra storage for the bss - we have to do this if
-			// the above region doesn't already comprise the memory size, too.
-
-			if (memUpperBound != fileUpperBound) {
-				size_t bssSize = memUpperBound - fileUpperBound;
-
-				snprintf(regionName, B_OS_NAME_LENGTH, "%s_bss%d", baseName, i);
-
-				regionAddress += fileUpperBound;
-				virtual_address_restrictions virtualRestrictions = {};
-				virtualRestrictions.address = regionAddress;
-				virtualRestrictions.address_specification = B_EXACT_ADDRESS;
-				physical_address_restrictions physicalRestrictions = {};
-				id = create_area_etc(team->id, regionName, bssSize, B_NO_LOCK,
-					B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0, 0, &virtualRestrictions,
-					&physicalRestrictions, (void**)&regionAddress);
-				if (id < B_OK) {
-					dprintf("error allocating bss area: %s!\n", strerror(id));
-					return B_NOT_AN_EXECUTABLE;
-				}
-			}
 		} else {
 			// assume ro/text segment
 			snprintf(regionName, B_OS_NAME_LENGTH, "%s_seg%drx", baseName, i);
@@ -2818,7 +2826,7 @@ elf_read_kernel_image_symbols(image_id id, elf_sym* symbolTable,
 		strings = image->debug_string_table;
 	} else {
 		symbols = image->syms;
-		symbolCount = image->symhash[1];
+		symbolCount = elf_count_symbols(image);
 		strings = image->strtab;
 	}
 

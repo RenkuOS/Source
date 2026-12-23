@@ -35,6 +35,8 @@ const int32 kMaxRequestBuffers = 32;
 // carry. The multi_audio add-on lists up to 128 controls (MAX_CONTROLS) and
 // requests at most 2 values at a time.
 const int32 kMaxMixValues = 128;
+const int32 kMaxMixControls = 4096;
+	// the most mix controls a caller may ask for
 // Default and maximum number of sub-buffers cycled between the driver and the
 // media server (B_MULTI_GET_BUFFERS may request fewer). Unlike a
 // PCI DMA card -- whose hardware loops over its buffers and hands each one back at

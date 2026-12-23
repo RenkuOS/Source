@@ -1110,6 +1110,11 @@ struct intel_brightness_legacy {
 #define INTEL_DIGITAL_PORT_C			(0x1160 | REGS_SOUTH_TRANSCODER_PORT)
 #define INTEL_DIGITAL_LVDS_PORT			(0x1180 | REGS_SOUTH_TRANSCODER_PORT)
 
+// G4X/Valleyview hot plug status; bits 29 to 27 are the live HPD level of
+// the HDMI ports B, C and D
+#define INTEL_PORT_HOTPLUG_STATUS		(0x1114 | REGS_SOUTH_TRANSCODER_PORT)
+#define PORT_HOTPLUG_LIVE_STATUS(port)	(1UL << (29 - (port)))
+
 #define INTEL_HDMI_PORT_B				(0x1140 | REGS_SOUTH_TRANSCODER_PORT)
 #define INTEL_HDMI_PORT_C				(0x1160 | REGS_SOUTH_TRANSCODER_PORT)
 

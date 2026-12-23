@@ -153,6 +153,7 @@ public:
         BOOL bValid = (strncmp(m_cID, "APETAGEX", 8) == 0) && 
             (m_nVersion <= CURRENT_APE_TAG_VERSION) &&
             (m_nFields <= 65536) &&
+            (GetFieldBytes() >= 0) &&
             (GetFieldBytes() <= (1024 * 1024 * 16));
         
         if (bValid && (bAllowHeader == FALSE) && GetIsHeader())

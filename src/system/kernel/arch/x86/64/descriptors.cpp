@@ -384,11 +384,16 @@ InterruptDescriptorTable::Load() const
 InterruptDescriptor
 InterruptDescriptor::Generate(unsigned index)
 {
+	// The debug exception (1) gets a stack of its own: it can be delivered
+	// at the first instruction of a syscall entry, still on the user's stack
+	// (see debug_exception_entry in interrupts.S).
 	return index == 3
 		? InterruptDescriptor(uintptr_t(isr_array + index), 0, false)
 		: (index == 8
 			? InterruptDescriptor(uintptr_t(isr_array + index), 1, true)
-			: InterruptDescriptor(uintptr_t(isr_array + index)));
+			: (index == 1
+				? InterruptDescriptor(uintptr_t(isr_array + index), 2, true)
+				: InterruptDescriptor(uintptr_t(isr_array + index))));
 }
 
 
@@ -459,6 +464,8 @@ x86_descriptors_preboot_init_percpu(kernel_args* args, int cpu)
 	size_t stackSize;
 	tss->ist1 = (addr_t)x86_get_double_fault_stack(cpu, &stackSize);
 	tss->ist1 += stackSize;
+	tss->ist2 = (addr_t)x86_get_debug_exception_stack(cpu, &stackSize);
+	tss->ist2 += stackSize;
 
 	// Set up the descriptor for this TSS.
 	auto tssIndex = sGDT.SetTSS(cpu,

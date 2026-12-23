@@ -30,7 +30,10 @@
 
 
 #define MAX_SOCKET_ADDRESS_LENGTH	(sizeof(sockaddr_storage))
-#define MAX_SOCKET_OPTION_LENGTH	128
+// Must be large enough for the largest standard socket option structure.
+// The RFC 3678 multicast group_req is 136 bytes and group_source_req is
+// 264 bytes, because sockaddr_storage is 128 bytes.
+#define MAX_SOCKET_OPTION_LENGTH	512
 #define MAX_ANCILLARY_DATA_LENGTH	1024
 
 #define GET_SOCKET_FD_OR_RETURN(fd, kernel, descriptor)	\
@@ -1069,6 +1072,9 @@ _user_recvmsg(int socket, struct msghdr *userMessage, int flags)
 	if (error != B_OK)
 		return error;
 
+	// the returned msg_namelen can be larger than the caller's buffer
+	const socklen_t userAddressLength = message.msg_namelen;
+
 	// prepare a buffer for ancillary data
 	MemoryDeleter ancillaryDeleter;
 	void* ancillary = NULL;
@@ -1100,7 +1106,7 @@ _user_recvmsg(int socket, struct msghdr *userMessage, int flags)
 	message.msg_iov = userVecs;
 	message.msg_control = userAncillary;
 	if ((userAddress != NULL && user_memcpy(userAddress, address,
-				message.msg_namelen) != B_OK)
+				min_c(message.msg_namelen, userAddressLength)) != B_OK)
 		|| (userAncillary != NULL && user_memcpy(userAncillary, ancillary,
 				message.msg_controllen) != B_OK)
 		|| user_memcpy(userMessage, &message, sizeof(msghdr)) != B_OK) {
@@ -1213,16 +1219,25 @@ _user_getsockopt(int socket, int level, int option, void *userValue,
 	if (length > MAX_SOCKET_OPTION_LENGTH)
 		return B_BAD_VALUE;
 
-	// getsockopt()
-	char value[MAX_SOCKET_OPTION_LENGTH];
+	// getsockopt(); zero the buffer first so that handlers which report
+	// success without writing the full length cannot leak uninitialized
+	// kernel stack memory to userland
+	char value[MAX_SOCKET_OPTION_LENGTH] = {};
+	const socklen_t userLength = length;
 	SyscallRestartWrapper<status_t> error;
 	error = common_getsockopt(socket, level, option, value, &length,
 		false);
 	if (error != B_OK)
 		return error;
 
-	// copy value back to userland
-	if (user_memcpy(userValue, value, length) != B_OK)
+	// copy value back to userland, not more than the caller's buffer holds
+	if (user_memcpy(userValue, value, min_c(length, userLength)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	// update the value-result length parameter, clamped to what was
+	// actually copied into the caller's buffer
+	socklen_t copiedLength = min_c(length, userLength);
+	if (user_memcpy(_length, &copiedLength, sizeof(socklen_t)) != B_OK)
 		return B_BAD_ADDRESS;
 
 	return B_OK;

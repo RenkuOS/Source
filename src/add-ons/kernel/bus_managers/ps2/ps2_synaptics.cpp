@@ -17,9 +17,9 @@
 #include <string.h>
 #include <stdlib.h>
 
-#include <driver_settings.h>
 #include <keyboard_mouse_driver.h>
 #include <synaptics_intertouch.h>
+#include <util/atomic.h>
 
 #include "ps2_service.h"
 
@@ -360,9 +360,15 @@ get_synaptics_movment(synaptics_cookie *cookie, touchpad_movement *_event, bigti
 			event_buffer[0], event_buffer[1], event_buffer[2], event_buffer[3], event_buffer[4],
 			event_buffer[5], wValue);
 
-		if (event.zPressure < MIN_PRESSURE)
+		if (event.zPressure < MIN_PRESSURE) {
+			// No finger. movement_maker takes a finger width of 0 for two
+			// fingers and 1 for three, so give a single finger's width, as
+			// for the lift reported below: with 0, lifting the finger
+			// cancelled every tap, and every press of a physical button
+			// below the pad became a right click when "Finger click" is on.
 			event.fingers = 0;
-		else if (wValue <= 1) {
+			event.fingerWidth = 4;
+		} else if (wValue <= 1) {
 			// Multiple fingers detected, report the finger count.
 			event.fingers = (1 << (2 + wValue)) - 1;
 
@@ -642,6 +648,9 @@ query_capability(ps2_dev *dev)
 
 
 static int32 sGuestDetectRetries;
+static int32 sGuestReprobePending;
+static bigtime_t sGuestReprobeDelay;
+	// only written while no re-probe is pending
 
 
 static int32
@@ -649,7 +658,8 @@ guest_reprobe_thread(void *data)
 {
 	// Delayed off the ps2 service thread, so queued hot-plug events keep
 	// being processed during the wait.
-	snooze(5000000);
+	snooze(sGuestReprobeDelay);
+	atomic_set(&sGuestReprobePending, 0);
 	ps2_service_notify_device_republish((ps2_dev*)data);
 	return 0;
 }
@@ -660,18 +670,38 @@ synaptics_guest_detect_failed(ps2_dev *dev)
 {
 	// In some boots the pad answers every guest command with the synthetic
 	// AA 00 for a while (the "bad window"). Re-probe the guest a few times;
-	// the window often passes.
+	// the window often passes. On a ThinkPad X270 it lasted over 15 s, so
+	// wait longer each time: 5, 10, 20, then 30 s, about 2 minutes in all.
+	// A failure while a re-probe is already pending is covered by it.
+	if (atomic_test_and_set(&sGuestReprobePending, 1, 0) != 0)
+		return;
 	int32 attempt = atomic_add(&sGuestDetectRetries, 1);
-	if (attempt >= 3) {
+	if (attempt >= 6) {
 		atomic_add(&sGuestDetectRetries, -1);
+		atomic_set(&sGuestReprobePending, 0);
 		return;
 	}
-	INFO("SYNAPTICS: guest detection failed, re-probe %" B_PRId32 " in 5 s\n",
-		attempt + 1);
+
+	// The pad can lose its mode without an AA 00 (a spurious reset, see
+	// synaptics_resync()); it then no longer forwards guest bytes, and only
+	// touching the pad would bring the mode back. Restore it before the
+	// re-probe.
+	ps2_dev *pad = dev->parent_dev;
+	if ((atomic_get(&pad->flags) & PS2_FLAG_OPEN) != 0 && pad->cookie != NULL
+		&& atomic_test_and_set(
+			&((synaptics_cookie*)pad->cookie)->resync_pending, 1, 0) == 0) {
+		ps2_service_notify_synaptics_resync(pad);
+	}
+
+	sGuestReprobeDelay = min_c(5000000LL << attempt, 30000000LL);
+	INFO("SYNAPTICS: guest detection failed, re-probe %" B_PRId32 " in %"
+		B_PRId64 " s\n", attempt + 1, sGuestReprobeDelay / 1000000);
 	thread_id thread = spawn_kernel_thread(guest_reprobe_thread,
 		"ps2 guest re-probe", B_LOW_PRIORITY, dev);
 	if (thread >= 0)
 		resume_thread(thread);
+	else
+		atomic_set(&sGuestReprobePending, 0);
 }
 
 
@@ -872,6 +902,10 @@ passthrough_command(ps2_dev *dev, uint8 cmd, const uint8 *out, int outCount,
 			// it the device stays dead for the session. Re-probe later.
 			synaptics_guest_detect_failed(dev);
 		}
+	} else if (cmd == PS2_CMD_ENABLE && dev->active) {
+		// The guest works: a later bad window (after a resume, say) gets
+		// its full set of re-probes again.
+		atomic_set(&sGuestDetectRetries, 0);
 	}
 
 	mutex_unlock(&sGuestCommandLock);
@@ -914,6 +948,8 @@ static const bigtime_t kInterTouchReplyTimeout = 30000000;
 // Set when the RMI4 driver could not drive the pad: from then on, the
 // probe keeps the pad on PS/2.
 static bool sInterTouchDeclined;
+static int32 sInterTouchHintLogged;
+static bool sInterTouchKnownPad;
 // The device given to the RMI4 driver, from the hand-over until it is taken
 // back. The PS/2 side then leaves it alone completely: its bytes (a pad
 // switching to SMBus may announce itself with AA 00) must not lead to a
@@ -931,14 +967,15 @@ synaptics_handed_over(ps2_dev* dev)
 static bool
 intertouch_wanted()
 {
-	bool wanted = false;
-	void* settings = load_driver_settings(SYNAPTICS_INTERTOUCH_SETTINGS);
-	if (settings != NULL) {
-		wanted = get_driver_boolean_parameter(settings,
-			SYNAPTICS_INTERTOUCH_PARAMETER, false, true);
-		unload_driver_settings(settings);
+	// by default only for touchpads whose SMBus side is known to work
+	const char* knownPad = NULL;
+	acpi_module_info* acpi;
+	if (get_module(B_ACPI_MODULE_NAME, (module_info**)&acpi) == B_OK) {
+		knownPad = synaptics_intertouch_known_pad(acpi);
+		put_module(B_ACPI_MODULE_NAME);
 	}
-	return wanted;
+	sInterTouchKnownPad = knownPad != NULL;
+	return synaptics_intertouch_wanted(sInterTouchKnownPad);
 }
 
 
@@ -1172,7 +1209,7 @@ synaptics_resync(ps2_dev *dev)
 	sLastResync = now;
 	sResyncCount++;
 
-	INFO("SYNAPTICS: pad lost its mode (%" B_PRId32 " bad bytes), restoring "
+	INFO("SYNAPTICS: restoring the pad mode (%" B_PRId32 " bad bytes) "
 		"(%" B_PRId32 ")\n", cookie->bad_bytes, sResyncCount);
 
 	// No pass-through command may run between the bytes of the mode
@@ -1269,6 +1306,18 @@ synaptics_open(const char *name, uint32 flags, void **_cookie)
 		goto err3;
 	}
 	query_capability(dev);
+	if (sTouchpadInfo.capInterTouch && !sInterTouchDeclined
+		&& atomic_or(&sInterTouchHintLogged, 1) == 0) {
+		if (sInterTouchKnownPad) {
+			INFO("SYNAPTICS: InterTouch touchpad kept on PS/2, as the "
+				SYNAPTICS_INTERTOUCH_SETTINGS " driver settings ask\n");
+		} else {
+			INFO("SYNAPTICS: InterTouch touchpad kept on PS/2, it is not "
+				"known to work on SMBus (\"" SYNAPTICS_INTERTOUCH_PARAMETER
+				" true\" in the " SYNAPTICS_INTERTOUCH_SETTINGS " driver "
+				"settings tries it)\n");
+		}
+	}
 
 	// create pass through dev
 	if (sTouchpadInfo.capPassThrough) {
@@ -1312,6 +1361,9 @@ err4:
 err3:
 	delete_packet_buffer(cookie->synaptics_ring_buffer);
 err2:
+	// don't leave the interrupt handler and the service thread a freed cookie
+	dev->handle_int = NULL;
+	dev->cookie = NULL;
 	free(cookie);
 err1:
 	atomic_and(&dev->flags, ~PS2_FLAG_OPEN);
@@ -1330,12 +1382,14 @@ synaptics_close(void *_cookie)
 	ps2_dev_command_timeout(cookie->dev, PS2_CMD_DISABLE, NULL, 0, NULL, 0,
 		150000);
 
+	// Stop the interrupt handler from using the buffer and semaphore
+	// before they are deleted.
+	atomic_and(&cookie->dev->flags, ~PS2_FLAG_ENABLED);
+	atomic_and(&cookie->dev->flags, ~PS2_FLAG_OPEN);
+
 	delete_packet_buffer(cookie->synaptics_ring_buffer);
 	cookie->synaptics_ring_buffer = NULL;
 	delete_sem(cookie->synaptics_sem);
-
-	atomic_and(&cookie->dev->flags, ~PS2_FLAG_OPEN);
-	atomic_and(&cookie->dev->flags, ~PS2_FLAG_ENABLED);
 
 	// Reset the touchpad so it generate standard ps2 packets instead of
 	// extended ones. If not, BeOS is confused with such packets when rebooting
@@ -1358,7 +1412,17 @@ synaptics_close(void *_cookie)
 status_t
 synaptics_freecookie(void *_cookie)
 {
-	free(_cookie);
+	synaptics_cookie *cookie = (synaptics_cookie*)_cookie;
+
+	// synaptics_hot_plug_is_packet_data() and the service thread find the
+	// cookie through the device. The device may have been opened again since
+	// the close, so only forget the cookie if it is still this one.
+	// handle_int is left alone for that reason as well: it is only called
+	// while the device is enabled, which the close ended.
+	atomic_pointer_test_and_set(&cookie->dev->cookie, (void*)NULL,
+		(void*)cookie);
+
+	free(cookie);
 	return B_OK;
 }
 
@@ -1396,6 +1460,8 @@ synaptics_ioctl(void *_cookie, uint32 op, void *buffer, size_t length)
 		case MS_READ_TOUCHPAD:
 		{
 			TRACE("SYNAPTICS: MS_READ get event\n");
+			// all of it is copied out, don't leak kernel stack contents
+			memset(&read, 0, sizeof(read));
 			if (user_memcpy(&read.timeout, &(((touchpad_read*)buffer)->timeout),
 					sizeof(bigtime_t)) != B_OK)
 				return B_BAD_ADDRESS;

@@ -613,6 +613,16 @@ ReaderImplBase::ParseStrings()
 		return B_OK;
 	}
 
+	// each string has at least one character and its null, so there are at
+	// most stringsLength / 2: a bigger count from the file would only size
+	// the string table
+	if (fCurrentSection->stringsCount > fCurrentSection->stringsLength / 2) {
+		fErrorOutput->PrintError("Error: Invalid %s strings section: more "
+			"strings (%llu) than fit\n", fCurrentSection->name,
+			fCurrentSection->stringsCount);
+		return B_BAD_DATA;
+	}
+
 	fCurrentSection->strings
 		= new(std::nothrow) char*[fCurrentSection->stringsCount];
 	if (fCurrentSection->strings == NULL) {
@@ -900,7 +910,7 @@ ReaderImplBase::ReadAttributeValue(uint8 type, uint8 encoding,
 				if (error != B_OK)
 					return error;
 
-				if (index > fCurrentSection->stringsCount) {
+				if (index >= fCurrentSection->stringsCount) {
 					fErrorOutput->PrintError("Error: Invalid %s section: "
 						"string reference (%lld) out of bounds (%lld)\n",
 						fCurrentSection->name, index,

@@ -1885,18 +1885,32 @@ KPPPStateMachine::SendCodeReject(net_buffer *packet, uint16 protocolNumber, uint
 	else
 		length = 4;
 
-	NetBufferHeaderReader<ppp_lcp_packet> bufferHeader(packet);
-	if (bufferHeader.Status() < B_OK)
-		return false;
-	ppp_lcp_packet &reject = bufferHeader.Data();
+	// The reject is written over the start of the packet: it must be that
+	// large, and it is written to the buffer itself, not to a header copy.
+	if (packet->size < (uint32)length) {
+		void *tail;
+		if (gBufferModule->append_size(packet, length - packet->size, &tail)
+				!= B_OK) {
+			gBufferModule->free(packet);
+			return false;
+		}
+	}
 
+	ppp_lcp_packet reject;
 	reject.code = code;
 	reject.id = NextID();
 	reject.length = htons(length);
+	status_t status = gBufferModule->write(packet, 0, &reject, sizeof(reject));
 
 	protocolNumber = htons(protocolNumber);
-	if (code == PPP_PROTOCOL_REJECT)
-		memcpy(&reject.data, &protocolNumber, sizeof(protocolNumber));
+	if (status == B_OK && code == PPP_PROTOCOL_REJECT) {
+		status = gBufferModule->write(packet, sizeof(reject), &protocolNumber,
+			sizeof(protocolNumber));
+	}
+	if (status != B_OK) {
+		gBufferModule->free(packet);
+		return false;
+	}
 
 	return LCP().Send(packet) == B_OK;
 }
@@ -1910,15 +1924,28 @@ KPPPStateMachine::SendEchoReply(net_buffer *request)
 	if (!request)
 		return false;
 
-	NetBufferHeaderReader<ppp_lcp_packet> bufferHeader(request);
-	if (bufferHeader.Status() < B_OK)
-		return false;
-	ppp_lcp_packet &reply = bufferHeader.Data();
+	// The magic number goes behind the header: an echo request has room for
+	// it, a short one is made large enough. The reply is written to the
+	// buffer itself, not to a header copy.
+	const uint32 minimumSize = sizeof(ppp_lcp_packet) + sizeof(fMagicNumber);
+	if (request->size < minimumSize) {
+		void *tail;
+		if (gBufferModule->append_size(request, minimumSize - request->size,
+				&tail) != B_OK) {
+			gBufferModule->free(request);
+			return false;
+		}
+	}
 
-	reply.code = PPP_ECHO_REPLY;
+	uint8 code = PPP_ECHO_REPLY;
 		// the request becomes a reply
-
-	memcpy(reply.data, &fMagicNumber, sizeof(fMagicNumber));
+	if (gBufferModule->write(request, 0, &code,
+			sizeof(code)) != B_OK
+		|| gBufferModule->write(request, sizeof(ppp_lcp_packet), &fMagicNumber,
+			sizeof(fMagicNumber)) != B_OK) {
+		gBufferModule->free(request);
+		return false;
+	}
 
 	return LCP().Send(request) == B_OK;
 }

@@ -1,0 +1,13 @@
+SubDir HAIKU_TOP src tests add-ons accelerants radeon_hd gpunode ;
+
+# gpunodetest: tests the render node of radeon_hd (/dev/gpu/radeon_hd/<n>)
+# through its debug allocator ioctls. --draw uses the AMD register headers
+# of the driver's gfx8 engine.
+
+UsePrivateHeaders [ FDirName graphics radeon_hd ] ;
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel drivers graphics radeon_hd gfx8 amd ;
+
+SimpleTest gpunodetest :
+	gpunodetest.cpp
+	Shaders.cpp
+	;

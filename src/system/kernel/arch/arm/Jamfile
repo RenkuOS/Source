@@ -12,6 +12,7 @@ KernelMergeObject kernel_arch_arm.o :
 	acpi_irq_routing_table.cpp
 	arch_commpage.cpp
 	arch_cpu.cpp
+	arch_l2_cache.cpp
 	arch_debug_console.cpp
 	arch_debug.cpp
 	arch_elf.cpp
@@ -41,6 +42,7 @@ KernelMergeObject kernel_arch_arm.o :
 
 	arch_int_gicv2.cpp
 	arch_timer_generic.cpp
+	arch_timer_a9_twd.cpp
 
 	# SoC minimal kernel-required support
 	# (timers, interrupts, rtc?)
@@ -48,6 +50,7 @@ KernelMergeObject kernel_arch_arm.o :
 	soc_pxa.cpp
 	soc_omap3.cpp
 	soc_sun4i.cpp
+	soc_tegra.cpp
 
 	# paging
 	arm_physical_page_mapper_large_memory.cpp
@@ -66,6 +69,7 @@ KernelMergeObject kernel_arch_arm.o :
 	kernel_fdt.a
 ;
 
+DEFINES on [ FGristFiles asm_offsets.h ] += $(TARGET_KERNEL_DEFINES) ;
 CreateAsmStructOffsetsHeader asm_offsets.h : asm_offsets.cpp : $(TARGET_KERNEL_ARCH) ;
 
 # syscall headers are generated on the fly, so we need a explicit dependency.

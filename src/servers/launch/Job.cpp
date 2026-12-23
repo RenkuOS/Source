@@ -206,7 +206,10 @@ Job::Requirements()
 void
 Job::AddRequirement(const char* requirement)
 {
-	fRequirements.Add(requirement);
+	// A job amended by a settings file gets its requirements again: listing
+	// one twice would make Init() take it for a cyclic dependency.
+	if (!fRequirements.HasString(requirement))
+		fRequirements.Add(requirement);
 }
 
 
@@ -412,7 +415,8 @@ Job::Launch()
 	}
 
 	// Launch via entry_ref
-	return _Launch(NULL, &ref, count, &args[0], &environment[0]);
+	return _Launch(NULL, &ref, count, count > 0 ? &args[0] : NULL,
+		&environment[0]);
 }
 
 

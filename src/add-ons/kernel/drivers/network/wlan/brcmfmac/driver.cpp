@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sockio.h>
+#include <unistd.h>
 
 #include <ACPI.h>
 #include "acpi.h"
@@ -545,6 +546,19 @@ brcmf_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
 				return B_BAD_ADDRESS;
 
+			// Any user can open the device node: only root may change the
+			// configuration or hand us keys, as through the network stack.
+			if (op == SIOCS80211 && geteuid() != 0)
+				return B_NOT_ALLOWED;
+
+			// i_data is chosen by the caller, and user_memcpy() alone would
+			// also accept a kernel address. The handlers only access the
+			// first i_len bytes of it.
+			if (request.i_len != 0
+				&& !is_user_address_range(request.i_data, request.i_len)) {
+				return B_BAD_ADDRESS;
+			}
+
 			status_t status;
 			if (op == SIOCG80211)
 				status = handle_get_80211(info, request);
@@ -669,6 +683,12 @@ brcmf_init_driver(device_node* node, void** _cookie)
 	info->deviceId = -1;
 	mutex_init(&info->startLock, "brcmfmac start");
 
+	status_t status = vc_mailbox_init();
+	if (status != B_OK) {
+		brcmf_free_info(info);
+		return status;
+	}
+
 	device_node* acpiNode = sDeviceManager->get_parent_node(node);
 	acpi_device_module_info* acpi;
 	acpi_device device;
@@ -677,7 +697,7 @@ brcmf_init_driver(device_node* node, void** _cookie)
 	sDeviceManager->put_node(acpiNode);
 
 	brcmf_crs crs = {};
-	status_t status = acpi->walk_resources(device, (ACPI_STRING)"_CRS",
+	status = acpi->walk_resources(device, (ACPI_STRING)"_CRS",
 		brcmf_parse_crs, &crs);
 	if (status != B_OK || crs.address == 0) {
 		ERROR("missing ACPI resources\n");
@@ -817,11 +837,25 @@ static struct device_module_info sBrcmfDevice = {
 };
 
 
+static status_t
+brcmf_driver_std_ops(int32 op, ...)
+{
+	switch (op) {
+		case B_MODULE_INIT:
+			return B_OK;
+		case B_MODULE_UNINIT:
+			vc_mailbox_uninit();
+			return B_OK;
+	}
+	return B_ERROR;
+}
+
+
 static struct driver_module_info sBrcmfDriver = {
 	{
 		BRCMF_DRIVER_MODULE_NAME,
 		0,
-		NULL
+		brcmf_driver_std_ops
 	},
 
 	brcmf_supports_device,

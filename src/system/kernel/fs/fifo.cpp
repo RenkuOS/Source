@@ -194,6 +194,7 @@ public:
 
 			void				AddReadRequest(ReadRequest& request);
 			void				RemoveReadRequest(ReadRequest& request);
+			bool				IsFirstReadRequest(ReadRequest& request);
 			status_t			WaitForReadRequest(ReadRequest& request);
 
 			void				NotifyBytesRead(bool wasFull, size_t bytes);
@@ -215,6 +216,8 @@ public:
 	static	int					Dump(int argc, char** argv);
 
 private:
+			void				_UndoOpen(int openMode);
+
 			timespec			fCreationTime;
 			timespec			fModificationTime;
 
@@ -272,7 +275,11 @@ struct file_cookie {
 
 RingBuffer::RingBuffer()
 	:
-	fBuffer(NULL)
+	fBuffer(NULL),
+	fBufferSize(0),
+	fWriteHead(0),
+	fWriteAvailable(0),
+	fReadHead(0)
 {
 	mutex_init(&fWriteLock, "fifo ring write");
 }
@@ -308,6 +315,11 @@ RingBuffer::DeleteBuffer()
 		object_cache_free(sRingBufferCache, fBuffer, 0);
 		fBuffer = NULL;
 	}
+
+	// Without a buffer there is nothing to read and no room to write; leave
+	// no stale count behind for Readable() and Writable() to report.
+	fBufferSize = fWriteAvailable = 0;
+	fReadHead = fWriteHead = 0;
 }
 
 
@@ -385,7 +397,7 @@ RingBuffer::Read(void* data, size_t length, bool isUser, bool* wasFull)
 
 		// move the read head forwards
 		if ((uint32)atomic_test_and_set((int32*)&fReadHead,
-				(readHead + length) % fBufferSize, readHead) == readHead)
+				(readHead + readable) % fBufferSize, readHead) == readHead)
 			break;
 
 		readable = 0;
@@ -601,14 +613,24 @@ Inode::ReadDataFromBuffer(void* data, size_t* _length, bool nonBlocking,
 	size_t dataSize = *_length;
 	*_length = 0;
 
-	// wait until our request is first in queue
+	// wait until our request is first in queue: RingBuffer::Read() supports
+	// only one reader at a time
 	status_t error;
-	if (fReadRequests.Head() != &request) {
+	while (!IsFirstReadRequest(request)) {
 		if (nonBlocking)
 			return B_WOULD_BLOCK;
 
 		TRACE("Inode %p::%s(): wait for request %p to become the first "
 			"request.\n", this, __FUNCTION__, &request);
+
+		// A request starts out notified, so WaitForReadRequest() would return
+		// at once. Clear that first, then check again, so that the
+		// notification sent to the new first request is not missed.
+		request.SetNotified(false);
+		if (IsFirstReadRequest(request)) {
+			request.SetNotified(true);
+			break;
+		}
 
 		error = WaitForReadRequest(request);
 		if (error != B_OK)
@@ -618,11 +640,17 @@ Inode::ReadDataFromBuffer(void* data, size_t* _length, bool nonBlocking,
 	while (dataSize > 0) {
 		// wait until data are available
 		while (fBuffer.Readable() == 0) {
+			// End of file wins over O_NONBLOCK: with no writer left there is
+			// nothing to wait for, so read() returns 0 rather than failing
+			// with EAGAIN (POSIX read(), "If no process has the pipe open for
+			// writing, read() shall return 0 to indicate end-of-file"). The
+			// same test as in fifo_read(): it holds whether or not the FIFO
+			// was ever active.
+			if (fWriterCount == 0)
+				return B_OK;
+
 			if (nonBlocking)
 				return B_WOULD_BLOCK;
-
-			if (fActive && fWriterCount == 0)
-				return B_OK;
 
 			TRACE("Inode %p::%s(): wait for data, request %p\n", this, __FUNCTION__,
 				&request);
@@ -674,6 +702,14 @@ Inode::RemoveReadRequest(ReadRequest& request)
 {
 	InterruptsSpinLocker _(fReadRequestsLock);
 	fReadRequests.Remove(&request);
+}
+
+
+bool
+Inode::IsFirstReadRequest(ReadRequest& request)
+{
+	InterruptsSpinLocker _(fReadRequestsLock);
+	return fReadRequests.Head() == &request;
 }
 
 
@@ -736,12 +772,12 @@ Inode::NotifyBytesRead(bool wasFull, size_t bytes)
 void
 Inode::NotifyReadDone()
 {
-	// notify next reader, if there's still something to be read
-	if (fBuffer.Readable() > 0) {
-		InterruptsSpinLocker _(fReadRequestsLock);
-		if (ReadRequest* request = fReadRequests.First())
-			request->Notify();
-	}
+	// Notify the next reader: it is now the first request, and waits for that
+	// in ReadDataFromBuffer() even if there is nothing to be read (it must
+	// then see that the last writer is gone, or wait for data itself).
+	InterruptsSpinLocker _(fReadRequestsLock);
+	if (ReadRequest* request = fReadRequests.First())
+		request->Notify();
 }
 
 
@@ -803,8 +839,10 @@ Inode::Open(int openMode)
 
 	bool shouldWait = false;
 	if ((openMode & O_ACCMODE) == O_WRONLY && fReaderCount == 0) {
-		if ((openMode & O_NONBLOCK) != 0)
+		if ((openMode & O_NONBLOCK) != 0) {
+			_UndoOpen(openMode);
 			return ENXIO;
+		}
 		shouldWait = true;
 	}
 	if ((openMode & O_ACCMODE) == O_RDONLY && fWriterCount == 0
@@ -817,9 +855,11 @@ Inode::Open(int openMode)
 		fActiveCondition.Add(&waitEntry);
 		locker.Unlock();
 		status_t status = waitEntry.Wait(B_CAN_INTERRUPT);
-		if (status != B_OK)
-			return status;
 		locker.Lock();
+		if (status != B_OK) {
+			_UndoOpen(openMode);
+			return status;
+		}
 	}
 
 	if (fReaderCount > 0 && fWriterCount > 0) {
@@ -833,6 +873,29 @@ Inode::Open(int openMode)
 		fActiveCondition.NotifyAll();
 	}
 	return B_OK;
+}
+
+
+/*!	Takes back the reader/writer counts a failed Open() added, as Close()
+	does for an open that succeeded. The change lock must be held.
+*/
+void
+Inode::_UndoOpen(int openMode)
+{
+	if ((openMode & O_ACCMODE) == O_WRONLY || (openMode & O_ACCMODE) == O_RDWR) {
+		if (--fWriterCount == 0 && fActive)
+			NotifyEndClosed(true);
+	}
+
+	if ((openMode & O_ACCMODE) == O_RDONLY || (openMode & O_ACCMODE) == O_RDWR) {
+		if (--fReaderCount == 0 && fActive)
+			NotifyEndClosed(false);
+	}
+
+	if (fReaderCount == 0 && fWriterCount == 0) {
+		fActive = false;
+		fBuffer.DeleteBuffer();
+	}
 }
 
 
@@ -1134,9 +1197,13 @@ fifo_read(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 
 	ReadLocker _(inode->ChangeLock());
 
-	if (inode->IsActive() && inode->WriterCount() == 0) {
-		// as long there is no writer, and the pipe is empty,
-		// we always just return 0 to indicate end of file
+	if (inode->WriterCount() == 0) {
+		// As long as there is no writer, and the pipe is empty, we always
+		// just return 0 to indicate end of file. This does not depend on the
+		// FIFO ever having been active: a reader that opened with O_NONBLOCK
+		// before any writer did must see end of file too, not EAGAIN (POSIX
+		// read(), "If no process has the pipe open for writing, read() shall
+		// return 0 to indicate end-of-file").
 		if (inode->BytesAvailable() == 0) {
 			*_length = 0;
 			return B_OK;

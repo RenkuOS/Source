@@ -67,11 +67,32 @@ Layer::Compose(const BBitmap* into, BRect area)
 	int32 left, top, right, bottom;
 	rect_to_int(r, left, top, right, bottom);
 
+	// clip to both bitmaps, they can have different origins and sizes
+	BRect srcBounds = fBitmap->Bounds();
+	BRect dstBounds = into->Bounds();
+	int32 srcLeft = (int32)floorf(srcBounds.left);
+	int32 srcTop = (int32)floorf(srcBounds.top);
+	int32 dstLeft = (int32)floorf(dstBounds.left);
+	int32 dstTop = (int32)floorf(dstBounds.top);
+	uint32 srcBpr = fBitmap->BytesPerRow();
+	uint32 bpr = into->BytesPerRow();
+	if (srcBpr == 0 || bpr == 0)
+		return B_BAD_VALUE;
+	int32 srcRight = srcLeft + srcBounds.IntegerWidth();
+	int32 dstRight = dstLeft + dstBounds.IntegerWidth();
+	int32 srcBottom = srcTop + (int32)(fBitmap->BitsLength() / srcBpr) - 1;
+	int32 dstBottom = dstTop + (int32)(into->BitsLength() / bpr) - 1;
+	left = max_c(left, max_c(srcLeft, dstLeft));
+	top = max_c(top, max_c(srcTop, dstTop));
+	right = min_c(right, min_c(srcRight, dstRight));
+	bottom = min_c(bottom, min_c(srcBottom, dstBottom));
+	if (left > right || top > bottom)
+		return B_OK;
+
 	uint8* src = (uint8*)fBitmap->Bits();
 	uint8* dst = (uint8*)into->Bits();
-	uint32 bpr = into->BytesPerRow();
-	src += 4 * left + bpr * top;
-	dst += 4 * left + bpr * top;
+	src += 4 * (left - srcLeft) + srcBpr * (top - srcTop);
+	dst += 4 * (left - dstLeft) + bpr * (top - dstTop);
 	uint8 alphaOverride = (uint8)(fAlpha * 255);
 
 	switch (fMode) {
@@ -124,7 +145,7 @@ Layer::Compose(const BBitmap* into, BRect area)
 					srcHandle += 4;
 					dstHandle += 4;
 				}
-				src += bpr;
+				src += srcBpr;
 				dst += bpr;
 			}
 			break;
@@ -151,7 +172,7 @@ Layer::Compose(const BBitmap* into, BRect area)
 					srcHandle += 4;
 					dstHandle += 4;
 				}
-				src += bpr;
+				src += srcBpr;
 				dst += bpr;
 			}
 			break;
@@ -178,7 +199,7 @@ Layer::Compose(const BBitmap* into, BRect area)
 					srcHandle += 4;
 					dstHandle += 4;
 				}
-				src += bpr;
+				src += srcBpr;
 				dst += bpr;
 			}
 			break;
@@ -197,7 +218,7 @@ Layer::Compose(const BBitmap* into, BRect area)
 					srcHandle += 4;
 					dstHandle += 4;
 				}
-				src += bpr;
+				src += srcBpr;
 				dst += bpr;
 			}
 			break;
@@ -216,7 +237,7 @@ Layer::Compose(const BBitmap* into, BRect area)
 					srcHandle += 4;
 					dstHandle += 4;
 				}
-				src += bpr;
+				src += srcBpr;
 				dst += bpr;
 			}
 			break;
@@ -235,7 +256,7 @@ Layer::Compose(const BBitmap* into, BRect area)
 					srcHandle += 4;
 					dstHandle += 4;
 				}
-				src += bpr;
+				src += srcBpr;
 				dst += bpr;
 			}
 			break;
@@ -254,7 +275,7 @@ Layer::Compose(const BBitmap* into, BRect area)
 					srcHandle += 4;
 					dstHandle += 4;
 				}
-				src += bpr;
+				src += srcBpr;
 				dst += bpr;
 			}
 			break;
@@ -273,7 +294,7 @@ Layer::Compose(const BBitmap* into, BRect area)
 					srcHandle += 4;
 					dstHandle += 4;
 				}
-				src += bpr;
+				src += srcBpr;
 				dst += bpr;
 			}
 			break;
@@ -298,7 +319,7 @@ Layer::Compose(const BBitmap* into, BRect area)
 					srcHandle += 4;
 					dstHandle += 4;
 				}
-				src += bpr;
+				src += srcBpr;
 				dst += bpr;
 			}
 			break;
@@ -331,7 +352,7 @@ Layer::Compose(const BBitmap* into, BRect area)
 					srcHandle += 4;
 					dstHandle += 4;
 				}
-				src += bpr;
+				src += srcBpr;
 				dst += bpr;
 			}
 			break;
@@ -364,7 +385,7 @@ Layer::Compose(const BBitmap* into, BRect area)
 					srcHandle += 4;
 					dstHandle += 4;
 				}
-				src += bpr;
+				src += srcBpr;
 				dst += bpr;
 			}
 			break;
@@ -381,7 +402,7 @@ Layer::Compose(const BBitmap* into, BRect area)
 						srcHandle += 4;
 						dstHandle += 4;
 					}
-					src += bpr;
+					src += srcBpr;
 					dst += bpr;
 				}
 			} else {
@@ -393,7 +414,7 @@ Layer::Compose(const BBitmap* into, BRect area)
 						srcHandle += 4;
 						dstHandle += 4;
 					}
-					src += bpr;
+					src += srcBpr;
 					dst += bpr;
 				}
 			}

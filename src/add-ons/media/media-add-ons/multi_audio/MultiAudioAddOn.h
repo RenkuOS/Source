@@ -36,6 +36,9 @@ struct MultiAudioSlot {
 	MultiAudioDevice*	device;
 	BString				path;
 	bool				present;
+	bool				pluggedIn;
+		// found by the watcher rather than at start: the node made for it
+		// asks the media server to play through it (see InstantiateNodeFor())
 };
 
 
@@ -118,7 +121,8 @@ private:
 			status_t	_RecursiveScan(const char* path, BEntry* rootEntry = NULL,
 							uint32 depth = 0);
 			MultiAudioSlot*	_SlotForPath(const char* path) const;
-			bool		_AddDevice(const char* name, const char* path);
+			bool		_AddDevice(const char* name, const char* path,
+							bool pluggedIn);
 			void		_SaveSettings();
 			void		_LoadSettings();
 

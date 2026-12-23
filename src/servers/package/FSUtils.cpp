@@ -36,6 +36,23 @@ FSUtils::ShellEscapeString(const BString& string)
 }
 
 
+/*!	Returns whether the given string can be passed to the shell after
+	escaping it with ShellEscapeString(). Control characters, in particular
+	newlines, can't be escaped with a backslash, so strings containing them
+	must not be used to build a command line.
+*/
+/*static*/ bool
+FSUtils::IsShellSafeString(const BString& string)
+{
+	for (int32 i = 0; i < string.Length(); i++) {
+		uint8 c = (uint8)string.ByteAt(i);
+		if (c < 0x20 || c == 0x7f)
+			return false;
+	}
+	return true;
+}
+
+
 /*static*/ status_t
 FSUtils::OpenSubDirectory(const BDirectory& baseDirectory,
 	const RelativePath& path, bool create, BDirectory& _directory)
@@ -212,6 +229,14 @@ FSUtils::ExtractPackageContent(const Entry& packageEntry,
 FSUtils::ExtractPackageContent(const char* packagePath, const char* contentPath,
 	const char* targetDirectoryPath)
 {
+	if (!IsShellSafeString(targetDirectoryPath)
+		|| !IsShellSafeString(packagePath)
+		|| !IsShellSafeString(contentPath)) {
+		ERROR("FSUtils::ExtractPackageContent(): refusing to pass a path "
+			"with control characters to the shell\n");
+		return B_BAD_VALUE;
+	}
+
 	std::string commandLine = std::string("package extract -C ")
 		+ ShellEscapeString(targetDirectoryPath).String()
 		+ " "

@@ -8,11 +8,19 @@
 
 #include "HttpProtocolTest.h"
 
+#include "HttpBuffer.h"
+#include "HttpParser.h"
+
 #include <cppunit/TestAssert.h>
 #include <cppunit/TestCaller.h>
 #include <cppunit/TestSuite.h>
 #include <tools/cppunit/ThreadedTestCaller.h>
 
+#include <algorithm>
+#include <memory>
+#include <vector>
+
+#include <DataIO.h>
 #include <DateTime.h>
 #include <ExclusiveBorrow.h>
 #include <HttpFields.h>
@@ -22,6 +30,7 @@
 #include <Looper.h>
 #include <NetServicesDefs.h>
 #include <Url.h>
+#include <ZlibCompressionAlgorithm.h>
 
 using BPrivate::BDateTime;
 using BPrivate::Network::BBorrow;
@@ -31,8 +40,10 @@ using BPrivate::Network::BHttpMethod;
 using BPrivate::Network::BHttpRequest;
 using BPrivate::Network::BHttpResult;
 using BPrivate::Network::BHttpSession;
+using BPrivate::Network::BHttpStatus;
 using BPrivate::Network::BHttpTime;
 using BPrivate::Network::BHttpTimeFormat;
+using BPrivate::Network::BInvalidUrl;
 using BPrivate::Network::BNetworkRequestError;
 using BPrivate::Network::format_http_time;
 using BPrivate::Network::make_exclusive_borrow;
@@ -76,11 +87,14 @@ HttpProtocolTest::HttpFieldsTest()
 		try {
 			auto validFieldValue = "VálìdF|êldValue"sv;
 			fields.AddField("Field"sv, validFieldValue);
+			// RFC 9110 section 5.5: a value may be empty and may contain HTAB
+			fields.AddField("Empty"sv, ""sv);
+			fields.AddField("Tab"sv, "a\tb"sv);
 		} catch (...) {
 			CPPUNIT_FAIL("Unexpected exception when passing valid field value");
 		}
 		try {
-			auto invalidFieldValue = "Invalid\tField\0Value";
+			auto invalidFieldValue = "Invalid\001Field";
 			fields.AddField("Field"sv, invalidFieldValue);
 			CPPUNIT_FAIL("Creating a header with an invalid value did not raise an exception");
 		} catch (const BHttpFields::InvalidInput& e) {
@@ -96,11 +110,28 @@ HttpProtocolTest::HttpFieldsTest()
 			fields.AddField(noWhiteSpace);
 			BString extraWhiteSpace("Connection:     close\t\t  \t");
 			fields.AddField(extraWhiteSpace);
+			BString emptyValue("X-Empty:");
+			fields.AddField(emptyValue);
+			bool emptySeen = false;
 			for (const auto& field: fields) {
 				std::string_view name = field.Name();
+				if (name == "X-Empty"sv) {
+					CPPUNIT_ASSERT(field.Value().empty());
+					emptySeen = true;
+					continue;
+				}
 				CPPUNIT_ASSERT_EQUAL("Connection"sv, name);
 				CPPUNIT_ASSERT_EQUAL("close"sv, field.Value());
 			}
+			CPPUNIT_ASSERT(emptySeen);
+
+			// Copying a field with an empty value keeps it empty and named.
+			const BHttpFields copy(fields);
+			auto copied = copy.FindField("X-Empty"sv);
+			CPPUNIT_ASSERT(copied != copy.end());
+			std::string_view copiedName = (*copied).Name();
+			CPPUNIT_ASSERT_EQUAL("X-Empty"sv, copiedName);
+			CPPUNIT_ASSERT((*copied).Value().empty());
 		} catch (const BHttpFields::InvalidInput& e) {
 			CPPUNIT_FAIL(e.input.String());
 			CPPUNIT_FAIL("Unexpected exception when adding a header with an valid value");
@@ -176,6 +207,15 @@ HttpProtocolTest::HttpFieldsTest()
 		CPPUNIT_ASSERT_EQUAL(copiedFields.CountFields(), 0);
 	}
 
+	// Test move assignment of a single field
+	{
+		BHttpFields::Field field("Accept"sv, "*/*"sv);
+		BHttpFields::Field moved;
+		moved = std::move(field);
+		CPPUNIT_ASSERT(moved.Name() == "Accept"sv);
+		CPPUNIT_ASSERT_EQUAL("*/*"sv, moved.Value());
+	}
+
 	// Test query and modification tools
 	{
 		BHttpFields fields = defaultFields;
@@ -222,7 +262,7 @@ HttpProtocolTest::HttpFieldsTest()
 			auto value = BString("value");
 			key << count;
 			value << count;
-			CPPUNIT_ASSERT_EQUAL(std::string_view(key.String()), field.Name());
+			CPPUNIT_ASSERT_EQUAL(std::string_view(key.String()), std::string_view(field.Name()));
 			CPPUNIT_ASSERT_EQUAL(value, BString(field.Value().data(), field.Value().length()));
 		}
 		CPPUNIT_ASSERT_EQUAL(count, 4);
@@ -292,6 +332,26 @@ HttpProtocolTest::HttpRequestTest()
 	request.SetUrl(url);
 	CPPUNIT_ASSERT(request.Url() == url);
 
+	// A host, path or query that would split the request line (set with the
+	// BUrl setters, which do not check) is refused
+	for (int i = 0; i < 3; i++) {
+		auto badUrl = BUrl("https://www.haiku-os.org/a", true);
+		const char* injected = "a HTTP/1.1\r\nX-Injected: yes";
+		if (i == 0)
+			badUrl.SetHost(injected);
+		else if (i == 1)
+			badUrl.SetPath(BString("/") << injected);
+		else
+			badUrl.SetRequest(injected);
+		try {
+			request.SetUrl(badUrl);
+			CPPUNIT_FAIL("A URL with CR LF in it was accepted");
+		} catch (const BInvalidUrl&) {
+			// Correct
+		}
+	}
+	CPPUNIT_ASSERT(request.Url() == url);
+
 	// Add Invalid HTTP fields (should throw)
 	try {
 		BHttpFields invalidField = {{"Host"sv, "haiku-os.org"sv}};
@@ -352,6 +412,182 @@ HttpProtocolTest::HttpTimeTest()
 }
 
 
+static std::string
+gzip_compressed_zeroes(size_t size)
+{
+	BMallocIO output;
+	BZlibCompressionParameters parameters(B_ZLIB_COMPRESSION_FASTEST);
+	parameters.SetGzipFormat(true);
+
+	BDataIO* stream = NULL;
+	status_t status = BZlibCompressionAlgorithm().CreateCompressingOutputStream(
+		&output, &parameters, stream);
+	CPPUNIT_ASSERT_EQUAL(B_OK, status);
+	std::unique_ptr<BDataIO> streamDeleter(stream);
+
+	std::vector<char> zeroes(std::min(size, size_t(1024 * 1024)), 0);
+	size_t remaining = size;
+	while (remaining > 0) {
+		size_t chunkSize = std::min(remaining, zeroes.size());
+		status = stream->WriteExactly(zeroes.data(), chunkSize);
+		CPPUNIT_ASSERT_EQUAL(B_OK, status);
+		remaining -= chunkSize;
+	}
+	CPPUNIT_ASSERT_EQUAL(B_OK, stream->Flush());
+	return std::string(reinterpret_cast<const char*>(output.Buffer()),
+		output.BufferLength());
+}
+
+
+static std::string
+compressed_response(const std::string& compressed)
+{
+	return "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: "
+		+ std::to_string(compressed.size()) + "\r\n\r\n" + compressed;
+}
+
+
+static void
+assert_parser_rejects_fields(const char* response)
+{
+	using BPrivate::Network::HttpBuffer;
+	using BPrivate::Network::HttpParser;
+
+	HttpBuffer buffer;
+	buffer << std::string_view(response);
+	HttpParser parser;
+	BHttpStatus status;
+	CPPUNIT_ASSERT(parser.ParseStatus(buffer, status));
+	BHttpFields fields;
+	try {
+		parser.ParseFields(buffer, fields);
+		CPPUNIT_FAIL("Expected malformed response fields to be rejected");
+	} catch (const BNetworkRequestError& e) {
+		CPPUNIT_ASSERT_EQUAL(BNetworkRequestError::ProtocolError, e.Type());
+	}
+}
+
+
+void
+HttpProtocolTest::HttpParserFramingTest()
+{
+	using BPrivate::Network::HttpBuffer;
+	using BPrivate::Network::HttpParser;
+
+	assert_parser_rejects_fields(
+		"HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\nx");
+	assert_parser_rejects_fields(
+		"HTTP/1.1 200 OK\r\nContent-Length: 1x\r\n\r\nx");
+	assert_parser_rejects_fields(
+		"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 1\r\n\r\nx");
+
+	// A status line without a status code must be rejected.
+	{
+		HttpBuffer buffer;
+		buffer << std::string_view("HTTP/1.1\r\n\r\n");
+		HttpParser parser;
+		BHttpStatus status;
+		try {
+			parser.ParseStatus(buffer, status);
+			CPPUNIT_FAIL("Expected malformed status line to be rejected");
+		} catch (const BNetworkRequestError& e) {
+			CPPUNIT_ASSERT_EQUAL(BNetworkRequestError::ProtocolError, e.Type());
+		}
+	}
+
+	// Invalid chunk-size fields must be rejected.
+	{
+		HttpBuffer buffer;
+		buffer << std::string_view(
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n0\r\n\r\n");
+		HttpParser parser;
+		BHttpStatus status;
+		CPPUNIT_ASSERT(parser.ParseStatus(buffer, status));
+		BHttpFields fields;
+		CPPUNIT_ASSERT(parser.ParseFields(buffer, fields));
+		try {
+			parser.ParseBody(buffer, [](const std::byte*, size_t size) { return size; }, true);
+			CPPUNIT_FAIL("Expected invalid chunk size to be rejected");
+		} catch (const BNetworkRequestError& e) {
+			CPPUNIT_ASSERT_EQUAL(BNetworkRequestError::ProtocolError, e.Type());
+		}
+	}
+
+	// Valid mixed-case chunked coding remains accepted. Content-Length is
+	// ignored when chunked framing is present, and whitespace before a chunk
+	// extension is part of the chunk-size grammar.
+	{
+		HttpBuffer buffer;
+		buffer << std::string_view(
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\nContent-Length: 99\r\n\r\n1 ;test=yes\r\nx\r\n0\r\n\r\n");
+		HttpParser parser;
+		BHttpStatus status;
+		CPPUNIT_ASSERT(parser.ParseStatus(buffer, status));
+		BHttpFields fields;
+		CPPUNIT_ASSERT(parser.ParseFields(buffer, fields));
+		std::string body;
+		auto result = parser.ParseBody(buffer,
+			[&body](const std::byte* data, size_t size) {
+				body.append(reinterpret_cast<const char*>(data), size);
+				return size;
+			},
+			true);
+		CPPUNIT_ASSERT_EQUAL(size_t(1), result);
+		CPPUNIT_ASSERT_EQUAL(std::string("x"), body);
+		CPPUNIT_ASSERT(parser.Complete());
+	}
+
+	// The decompression size limit guards bodies kept in memory. It must
+	// not apply to a body streamed to a caller-supplied target.
+	const size_t decompressedSize = 64 * 1024 * 1024 + 1;
+	const std::string compressed = gzip_compressed_zeroes(decompressedSize);
+	const std::string response = compressed_response(compressed);
+
+	{
+		HttpBuffer buffer(response.size());
+		buffer << std::string_view(response);
+		HttpParser parser;
+		BHttpStatus status;
+		CPPUNIT_ASSERT(parser.ParseStatus(buffer, status));
+		BHttpFields fields;
+		CPPUNIT_ASSERT(parser.ParseFields(buffer, fields));
+		size_t decompressed = 0;
+		try {
+			parser.ParseBody(buffer,
+				[&decompressed](const std::byte*, size_t size) {
+					decompressed += size;
+					return size;
+				},
+				true);
+			CPPUNIT_FAIL("Expected the in-memory decompression cap to be enforced");
+		} catch (const BNetworkRequestError& e) {
+			CPPUNIT_ASSERT_EQUAL(BNetworkRequestError::ProtocolError, e.Type());
+		}
+		CPPUNIT_ASSERT(decompressed <= decompressedSize - 1);
+	}
+
+	{
+		HttpBuffer buffer(response.size());
+		buffer << std::string_view(response);
+		HttpParser parser;
+		parser.SetLimitDecompressedBody(false);
+		BHttpStatus status;
+		CPPUNIT_ASSERT(parser.ParseStatus(buffer, status));
+		BHttpFields fields;
+		CPPUNIT_ASSERT(parser.ParseFields(buffer, fields));
+		size_t decompressed = 0;
+		parser.ParseBody(buffer,
+			[&decompressed](const std::byte*, size_t size) {
+				decompressed += size;
+				return size;
+			},
+			true);
+		CPPUNIT_ASSERT_EQUAL(decompressedSize, decompressed);
+		CPPUNIT_ASSERT(parser.Complete());
+	}
+}
+
+
 /* static */ void
 HttpProtocolTest::AddTests(BTestSuite& parent)
 {
@@ -365,6 +601,8 @@ HttpProtocolTest::AddTests(BTestSuite& parent)
 		"HttpProtocolTest::HttpRequestTest", &HttpProtocolTest::HttpRequestTest));
 	suite.addTest(new CppUnit::TestCaller<HttpProtocolTest>(
 		"HttpProtocolTest::HttpTimeTest", &HttpProtocolTest::HttpTimeTest));
+	suite.addTest(new CppUnit::TestCaller<HttpProtocolTest>(
+		"HttpProtocolTest::HttpParserFramingTest", &HttpProtocolTest::HttpParserFramingTest));
 
 	parent.addTest("HttpProtocolTest", &suite);
 }
@@ -444,6 +682,8 @@ HttpIntegrationTest::AddTests(BTestSuite& parent)
 			"HostAndNetworkFailTest", &HttpIntegrationTest::HostAndNetworkFailTest);
 		testCaller->addThread("GetTest", &HttpIntegrationTest::GetTest);
 		testCaller->addThread("GetWithBufferTest", &HttpIntegrationTest::GetWithBufferTest);
+		testCaller->addThread("GetLargeCompressedWithBufferTest",
+			&HttpIntegrationTest::GetLargeCompressedWithBufferTest);
 		testCaller->addThread("HeadTest", &HttpIntegrationTest::HeadTest);
 		testCaller->addThread("NoContentTest", &HttpIntegrationTest::NoContentTest);
 		testCaller->addThread("AutoRedirectTest", &HttpIntegrationTest::AutoRedirectTest);
@@ -451,6 +691,8 @@ HttpIntegrationTest::AddTests(BTestSuite& parent)
 		testCaller->addThread("StopOnErrorTest", &HttpIntegrationTest::StopOnErrorTest);
 		testCaller->addThread("RequestCancelTest", &HttpIntegrationTest::RequestCancelTest);
 		testCaller->addThread("PostTest", &HttpIntegrationTest::PostTest);
+		testCaller->addThread(
+			"MalformedFramingTest", &HttpIntegrationTest::MalformedFramingTest);
 
 		suite.addTest(testCaller);
 		parent.addTest("HttpIntegrationTest", &suite);
@@ -552,7 +794,7 @@ HttpIntegrationTest::GetTest()
 		}
 		auto receivedBody = result.Body().text;
 		CPPUNIT_ASSERT(receivedBody.has_value());
-		CPPUNIT_ASSERT_EQUAL(kExpectedGetBody, receivedBody.value().String());
+		CPPUNIT_ASSERT_EQUAL(kExpectedGetBody, std::string_view(receivedBody.value().String()));
 	} catch (const BPrivate::Network::BError& e) {
 		CPPUNIT_FAIL(e.DebugMessage().String());
 	}
@@ -569,9 +811,33 @@ HttpIntegrationTest::GetWithBufferTest()
 		result.Body();
 		auto bodyString
 			= std::string(reinterpret_cast<const char*>(body->Buffer()), body->BufferLength());
-		CPPUNIT_ASSERT_EQUAL(kExpectedGetBody, bodyString);
+		CPPUNIT_ASSERT_EQUAL(kExpectedGetBody, std::string_view(bodyString));
 	} catch (const BPrivate::Network::BError& e) {
 		CPPUNIT_FAIL(e.DebugMessage().String());
+	}
+}
+
+
+void
+HttpIntegrationTest::GetLargeCompressedWithBufferTest()
+{
+	const char* paths[] = {
+		"/malformed/decompression-bomb",
+		"/redirect/decompression-bomb"
+	};
+	for (const char* path : paths) {
+		auto request = BHttpRequest(BUrl(fTestServer.BaseUrl(), BString(path)));
+		auto body = make_exclusive_borrow<BMallocIO>();
+		auto result = fSession.Execute(std::move(request), BBorrow<BDataIO>(body),
+			fLoggerMessenger);
+
+		try {
+			result.Body();
+			CPPUNIT_ASSERT_EQUAL((off_t)(64 * 1024 * 1024 + 1),
+				(off_t)body->BufferLength());
+		} catch (const BPrivate::Network::BError& e) {
+			CPPUNIT_FAIL(e.DebugMessage().String());
+		}
 	}
 }
 
@@ -653,7 +919,7 @@ HttpIntegrationTest::AutoRedirectTest()
 		}
 		auto receivedBody = result.Body().text;
 		CPPUNIT_ASSERT(receivedBody.has_value());
-		CPPUNIT_ASSERT_EQUAL(kExpectedGetBody, receivedBody.value().String());
+		CPPUNIT_ASSERT_EQUAL(kExpectedGetBody, std::string_view(receivedBody.value().String()));
 	} catch (const BPrivate::Network::BError& e) {
 		CPPUNIT_FAIL(e.DebugMessage().String());
 	}
@@ -710,6 +976,54 @@ HttpIntegrationTest::RequestCancelTest()
 	} catch (const BNetworkRequestError& e) {
 		CPPUNIT_ASSERT(e.Type() == BNetworkRequestError::Canceled);
 	}
+}
+
+
+static void
+assert_malformed_response_rejected(BHttpSession& session, const BUrl& baseUrl,
+	const char* path)
+{
+	auto request = BHttpRequest(BUrl(baseUrl, BString(path)));
+	auto result = session.Execute(std::move(request));
+	try {
+		result.Body();
+		BString message = "Expected malformed response to be rejected: ";
+		message << path;
+		CPPUNIT_FAIL(message.String());
+	} catch (const BNetworkRequestError& e) {
+		CPPUNIT_ASSERT_EQUAL(BNetworkRequestError::ProtocolError, e.Type());
+	}
+}
+
+
+void
+HttpIntegrationTest::MalformedFramingTest()
+{
+	assert_malformed_response_rejected(
+		fSession, fTestServer.BaseUrl(), "/malformed/content-length-negative");
+	assert_malformed_response_rejected(
+		fSession, fTestServer.BaseUrl(), "/malformed/content-length-garbage");
+	assert_malformed_response_rejected(
+		fSession, fTestServer.BaseUrl(), "/malformed/chunk-size-invalid");
+	assert_malformed_response_rejected(
+		fSession, fTestServer.BaseUrl(), "/malformed/transfer-encoding-unsupported");
+	assert_malformed_response_rejected(
+		fSession, fTestServer.BaseUrl(), "/malformed/status-line-no-space");
+	assert_malformed_response_rejected(
+		fSession, fTestServer.BaseUrl(), "/malformed/decompression-bomb");
+
+	auto request = BHttpRequest(
+		BUrl(fTestServer.BaseUrl(), BString("/malformed/valid-chunked")));
+	auto result = fSession.Execute(std::move(request));
+	CPPUNIT_ASSERT(result.Body().text.has_value());
+	CPPUNIT_ASSERT(result.Body().text.value() == "x");
+
+	auto chunkedContentLengthRequest = BHttpRequest(
+		BUrl(fTestServer.BaseUrl(), BString("/valid/chunked-with-content-length")));
+	auto chunkedContentLengthResult
+		= fSession.Execute(std::move(chunkedContentLengthRequest));
+	CPPUNIT_ASSERT(chunkedContentLengthResult.Body().text.has_value());
+	CPPUNIT_ASSERT(chunkedContentLengthResult.Body().text.value() == "x");
 }
 
 

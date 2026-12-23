@@ -152,12 +152,12 @@ struct X86PagingMethodPAE::ToPAESwitcher {
 		TRACE("free virtual slot: %#" B_PRIxADDR ", PTE: %p\n",
 			fFreeVirtualSlot, fFreeVirtualSlotPTE);
 
-		// enable PAE on all CPUs
-		call_all_cpus_sync(&_EnablePAE, (void*)(addr_t)physicalPDPT);
-
-		// if available enable NX-bit (No eXecute)
+		// if available enable NX-bit (No eXecute) before enabling PAE
 		if (x86_check_feature(IA32_FEATURE_AMD_EXT_NX, FEATURE_EXT_AMD))
 			call_all_cpus_sync(&_EnableExecutionDisable, NULL);
+
+		// enable PAE on all CPUs
+		call_all_cpus_sync(&_EnablePAE, (void*)(addr_t)physicalPDPT);
 
 		// set return values
 		_virtualPDPT = pdpt;
@@ -175,7 +175,7 @@ private:
 	static void _EnablePAE(void* physicalPDPT, int cpu)
 	{
 		x86_write_cr3((addr_t)physicalPDPT);
-		x86_write_cr4(x86_read_cr4() | IA32_CR4_PAE | IA32_CR4_GLOBAL_PAGES);
+		x86_write_cr4(x86_read_cr4() | IA32_CR4_PAE);
 	}
 
 	static void _EnableExecutionDisable(void* dummy, int cpu)

@@ -86,6 +86,7 @@ struct team_arg {
 	uint32	flags;
 	port_id	error_port;
 	uint32	error_token;
+	sigset_t	signal_mask;
 };
 
 #define TEAM_ARGS_FLAG_NO_ASLR	0x01
@@ -166,6 +167,9 @@ static mutex sOrphanedCheckLock
 // memory (the limit is not yet enforced)
 static int32 sMaxTeams = 2048;
 static int32 sUsedTeams = 1;
+
+// ID source for team jails. 0 is never used, -1 means "not jailed".
+static int32 sNextJailID = 1;
 
 static TeamNotificationService sNotificationService;
 
@@ -433,6 +437,7 @@ Team::Team(team_id id, bool kernel)
 
 	hash_next = parent = NULL;
 	serial_number = -1;
+	scheduler_child_burst = 0;
 
 	group_id = session_id = -1;
 	group = NULL;
@@ -440,11 +445,14 @@ Team::Team(team_id id, bool kernel)
 	num_threads = 0;
 	state = TEAM_STATE_BIRTH;
 	flags = 0;
+	dying_reserve_pages = 0;
 	io_context = NULL;
 	user_mutex_context = NULL;
 	realtime_sem_context = NULL;
 	xsi_sem_context = NULL;
 	death_entry = NULL;
+	exec_args = NULL;
+	executable_path = NULL;
 
 	dead_children.condition_variable.Init(&dead_children, "team children");
 	dead_children.count = 0;
@@ -484,6 +492,7 @@ Team::Team(team_id id, bool kernel)
 	saved_set_uid = real_uid = effective_uid = -1;
 	saved_set_gid = real_gid = effective_gid = -1;
 	syscall_groups = B_SYSCALL_GROUP_ALL;
+	jail = -1;
 
 	// exit status -- setting initialized to false suffices
 	exit.initialized = false;
@@ -520,6 +529,14 @@ Team::~Team()
 	// get rid of all associated data
 	PrepareForDeletion();
 
+	if (dying_reserve_pages != 0) {
+		dprintf("team %" B_PRId32 ": its dying threads were allowed %"
+			B_PRId32 " pages of the page reserve%s\n", id,
+			dying_reserve_pages & ~TEAM_DYING_RESERVE_SPENT,
+			(dying_reserve_pages & TEAM_DYING_RESERVE_SPENT) != 0
+				? ", their whole budget" : "");
+	}
+
 	if (io_context != NULL)
 		vfs_put_io_context(io_context);
 	delete_owned_ports(this);
@@ -545,6 +562,8 @@ Team::~Team()
 
 	delete job_control_entry;
 		// usually already NULL and transferred to the parent
+
+	free(executable_path);
 
 	arch_team_delete_team_struct(this);
 
@@ -1035,8 +1054,8 @@ ProcessGroup::Get(pid_t id)
 {
 	InterruptsSpinLocker groupHashLocker(sGroupHashLock);
 	ProcessGroup* group = sGroupHash.Lookup(id);
-	if (group != NULL)
-		group->AcquireReference();
+	if (group == NULL || !group->TryAcquireReference())
+		return NULL;
 	return group;
 }
 
@@ -1235,7 +1254,8 @@ dump_teams(int argc, char** argv)
 
 	Used in the implementation of getppid (where a process can get its own
 	parent, only) as well as in user_process_info where the information is
-	available to anyone (allowing to display a tree of running processes)
+	available to any team that can see the target (allowing to display a tree
+	of running processes)
 */
 static pid_t
 _getppid(pid_t id)
@@ -1257,6 +1277,12 @@ _getppid(pid_t id)
 
 	Team* team = Team::GetAndLock(id);
 	if (team == NULL) {
+		errno = ESRCH;
+		return -1;
+	}
+
+	if (!team_is_visible(team)) {
+		team->UnlockAndReleaseReference();
 		errno = ESRCH;
 		return -1;
 	}
@@ -1475,9 +1501,14 @@ copy_user_process_args(const char* const* userFlatArgs, size_t flatArgsSize,
 		return B_BAD_ADDRESS;
 	}
 
+	// the aligned tail is copied to the new image's stack as well
+	memset((char*)flatArgs + flatArgsSize, 0,
+		_ALIGN(flatArgsSize) - flatArgsSize);
+
 	// check and relocate the array
 	status_t error = B_OK;
-	const char* stringBase = (char*)flatArgs + argCount + envCount + 2;
+	// the strings follow the two NULL terminated pointer arrays
+	const char* stringBase = (char*)(flatArgs + argCount + envCount + 2);
 	const char* stringEnd = (char*)flatArgs + flatArgsSize;
 	for (int32 i = 0; i < argCount + envCount + 2; i++) {
 		if (i == argCount || i == argCount + envCount + 1) {
@@ -1777,9 +1808,10 @@ load_image_internal(char**& _flatArgs, size_t flatArgsSize, int32 argCount,
 	parent->LockTeamAndProcessGroup();
 	team->Lock();
 
-	// inherit the parent's user/group
+	// inherit the parent's user/group and jail
 	inherit_parent_user_and_group(team, parent);
 	team->syscall_groups = atomic_get(&parent->syscall_groups);
+	atomic_set(&team->jail, atomic_get(&parent->jail));
 
 	// get a reference to the parent's I/O context -- we need it to create ours
 	parentIOContext = (parent->id == B_SYSTEM_TEAM) ? NULL : parent->io_context;
@@ -1801,6 +1833,12 @@ load_image_internal(char**& _flatArgs, size_t flatArgsSize, int32 argCount,
 		// args are owned by the team_arg structure now
 
 	team->SetArgs(path, teamArgs->flat_args + 1, argCount - 1);
+	char* executablePath;
+	if (oom_killer_protects(path, &executablePath))
+		atomic_or(&team->flags, TEAM_FLAG_OOM_PROTECTED);
+	team->Lock();
+	team->executable_path = executablePath;
+	team->Unlock();
 
 	// create a new io_context for this team
 	// remove any fds that have the CLOEXEC flag set (emulating BeOS behaviour)
@@ -1982,44 +2020,37 @@ team_kill_other_threads_locked(TeamLocker &teamLocker, thread_id threadNotBeKill
 }
 
 
-/*!	Almost shuts down the current team and loads a new image into it.
-	If successful, this function does not return and will takeover ownership of
-	the arguments provided.
-	This function may only be called in a userland team (caused by one of the
-	exec*() syscalls).
+/*!	Almost shuts down the current team and loads the image described by
+	\a teamArgs into it.
+	Must be called by the team's main thread. If successful, this function
+	does not return. It takes over ownership of \a teamArgs in either case.
 */
 static status_t
-exec_team(const char* path, char**& _flatArgs, size_t flatArgsSize,
-	int32 argCount, int32 envCount, mode_t umask)
+exec_team_args(struct team_arg* teamArgs)
 {
 	// NOTE: Since this function normally doesn't return, don't use automatic
 	// variables that need destruction in the function scope.
-	char** flatArgs = _flatArgs;
-	Team* team = thread_get_current_thread()->team;
-	struct team_arg* teamArgs;
+	Thread* currentThread = thread_get_current_thread();
+	Team* team = currentThread->team;
+	const char* path = teamArgs->path;
 	const char* threadName;
 	thread_id nubThreadID = -1;
-
-	TRACE(("exec_team(path = \"%s\", argc = %" B_PRId32 ", envCount = %"
-		B_PRId32 "): team %" B_PRId32 "\n", path, argCount, envCount,
-		team->id));
-
-	T(ExecTeam(path, argCount, flatArgs, envCount, flatArgs + argCount + 1));
-
-	// switching the kernel at run time is probably not a good idea :)
-	if (team == team_get_kernel_team())
-		return B_NOT_ALLOWED;
-
-	// we currently need to be single threaded here
-	// TODO: make the current thread the team's main thread?
-	Thread* currentThread = thread_get_current_thread();
-	if (currentThread != team->main_thread)
-		return B_NOT_ALLOWED;
+	status_t status;
 
 	// The debug nub thread, a pure kernel thread, is allowed to survive.
 	// We iterate through the thread list to make sure that there's no other
 	// thread.
 	TeamLocker teamLocker(team);
+
+	if (team->exec_args != NULL && team->exec_args != teamArgs) {
+		// Another thread has handed its exec over to us. We perform it when
+		// handling the SIGKILLTHR it has sent us on our way out of the kernel.
+		teamLocker.Unlock();
+		free_team_arg(teamArgs);
+		return B_BUSY;
+	}
+	team->exec_args = NULL;
+
 	InterruptsSpinLocker debugInfoLocker(team->debug_info.lock);
 
 	if (team->debug_info.flags & B_TEAM_DEBUG_DEBUGGER_INSTALLED)
@@ -2030,19 +2061,24 @@ exec_team(const char* path, char**& _flatArgs, size_t flatArgsSize,
 	team_kill_other_threads_locked(teamLocker, nubThreadID);
 
 	team->DeleteUserTimers(true);
-	team->ResetSignalsOnExec();
+	{
+		InterruptsSpinLocker signalLocker(team->signal_lock);
+		team->ResetSignalsOnExec();
+	}
 
 	teamLocker.Unlock();
 
-	status_t status = create_team_arg(&teamArgs, path, flatArgs, flatArgsSize,
-		argCount, envCount, umask, -1, 0);
-	if (status != B_OK)
-		return status;
-
-	_flatArgs = NULL;
-		// args are owned by the team_arg structure now
-
-	team->SetArgs(path, teamArgs->flat_args + 1, argCount - 1);
+	team->SetArgs(path, teamArgs->flat_args + 1, teamArgs->arg_count - 1);
+	char* executablePath;
+	if (oom_killer_protects(path, &executablePath))
+		atomic_or(&team->flags, TEAM_FLAG_OOM_PROTECTED);
+	else
+		atomic_and(&team->flags, ~TEAM_FLAG_OOM_PROTECTED);
+	teamLocker.Lock();
+	char* oldExecutablePath = team->executable_path;
+	team->executable_path = executablePath;
+	teamLocker.Unlock();
+	free(oldExecutablePath);
 
 	// TODO: remove team resources if there are any left
 	// thread_atkernel_exit() might not be called at all
@@ -2095,8 +2131,8 @@ exec_team(const char* path, char**& _flatArgs, size_t flatArgsSize,
 	atomic_or(&team->flags, TEAM_FLAG_EXEC_DONE);
 
 	// Update user/group according to the executable's set-user/group-id
-	// permission.
-	update_set_id_user_and_group(team, path);
+	// permission, unless the team is being debugged.
+	user_debug_update_set_id_for_exec(path);
 
 	user_debug_team_exec();
 
@@ -2127,6 +2163,77 @@ exec_team(const char* path, char**& _flatArgs, size_t flatArgsSize,
 	// We return a status here since the signal that is sent by the
 	// call above is not immediately handled.
 	return B_ERROR;
+}
+
+
+/*!	Hands the exec described by \a teamArgs over to the team's main thread
+	and makes the calling thread exit. Takes over ownership of \a teamArgs.
+*/
+static status_t
+hand_exec_to_main_thread(Team* team, struct team_arg* teamArgs)
+{
+	teamArgs->signal_mask = thread_get_current_thread()->sig_block_mask;
+
+	TeamLocker teamLocker(team);
+
+	// If the team is being shut down or exec'ed already, we are about to be
+	// killed anyway.
+	if (team->death_entry == NULL && team->exec_args == NULL) {
+		team->exec_args = teamArgs;
+		teamArgs = NULL;
+
+		Signal signal(SIGKILLTHR, SI_USER, B_OK, team->id);
+		send_signal_to_thread(team->main_thread, signal,
+			B_DO_NOT_RESCHEDULE);
+	}
+
+	teamLocker.Unlock();
+
+	if (teamArgs != NULL)
+		free_team_arg(teamArgs);
+
+	exit_thread(B_OK);
+	return B_OK;
+}
+
+
+/*!	Loads a new image into the current team.
+	If successful, this function does not return and will takeover ownership of
+	the arguments provided.
+	This function may only be called in a userland team (caused by one of the
+	exec*() syscalls).
+*/
+static status_t
+exec_team(const char* path, char**& _flatArgs, size_t flatArgsSize,
+	int32 argCount, int32 envCount, mode_t umask)
+{
+	char** flatArgs = _flatArgs;
+	Team* team = thread_get_current_thread()->team;
+	struct team_arg* teamArgs;
+
+	TRACE(("exec_team(path = \"%s\", argc = %" B_PRId32 ", envCount = %"
+		B_PRId32 "): team %" B_PRId32 "\n", path, argCount, envCount,
+		team->id));
+
+	T(ExecTeam(path, argCount, flatArgs, envCount, flatArgs + argCount + 1));
+
+	// switching the kernel at run time is probably not a good idea :)
+	if (team == team_get_kernel_team())
+		return B_NOT_ALLOWED;
+
+	status_t status = create_team_arg(&teamArgs, path, flatArgs, flatArgsSize,
+		argCount, envCount, umask, -1, 0);
+	if (status != B_OK)
+		return status;
+
+	_flatArgs = NULL;
+		// args are owned by the team_arg structure now
+
+	// Only the main thread can exec, since its ID is the team ID.
+	if (thread_get_current_thread() != team->main_thread)
+		return hand_exec_to_main_thread(team, teamArgs);
+
+	return exec_team_args(teamArgs);
 }
 
 
@@ -2164,20 +2271,32 @@ fork_team(void)
 	if (team == NULL)
 		return B_NO_MEMORY;
 
+	// Copied before the teams are locked: nothing may wait for memory with
+	// a team locked, since the OOM killer locks its victim. Only exec
+	// changes the path, and it first waits for this thread to leave.
+	char* executablePath = parentTeam->executable_path != NULL
+		? strdup(parentTeam->executable_path) : NULL;
+
 	parentTeam->LockTeamAndProcessGroup();
 	team->Lock();
 
 	team->SetName(parentTeam->Name());
 	team->SetArgs(parentTeam->Args());
+	atomic_or(&team->flags, parentTeam->flags & TEAM_FLAG_OOM_PROTECTED);
+	team->executable_path = executablePath;
 
 	team->commpage_address = parentTeam->commpage_address;
 
-	// Inherit the parent's user/group.
+	// Inherit the parent's user/group and jail.
 	inherit_parent_user_and_group(team, parentTeam);
 	team->syscall_groups = atomic_get(&parentTeam->syscall_groups);
+	atomic_set(&team->jail, atomic_get(&parentTeam->jail));
 
 	// inherit signal handlers
-	team->InheritSignalActions(parentTeam);
+	{
+		InterruptsSpinLocker signalLocker(parentTeam->signal_lock);
+		team->InheritSignalActions(parentTeam);
+	}
 
 	team->Unlock();
 	parentTeam->UnlockTeamAndProcessGroup();
@@ -2233,6 +2352,9 @@ fork_team(void)
 			area_id area = vm_copy_area(team->address_space->ID(), info.name,
 				&address, B_CLONE_ADDRESS, info.area);
 			if (area < B_OK) {
+				// skip areas deleted meanwhile, e.g. stacks of exiting threads
+				if (get_area_info(info.area, &info) != B_OK)
+					continue;
 				status = area;
 				break;
 			}
@@ -2638,7 +2760,7 @@ wait_for_child(pid_t child, uint32 flags, siginfo_t& _info,
 		// all our children are dead and fail with ECHILD. We check the
 		// condition at this point.
 		if (!ignoreFoundEntriesChecked) {
-			teamLocker.Lock();
+			InterruptsSpinLocker signalLocker(team->signal_lock);
 
 			struct sigaction& handler = team->SignalActionFor(SIGCHLD);
 			if ((handler.sa_flags & SA_NOCLDWAIT) != 0
@@ -2646,7 +2768,7 @@ wait_for_child(pid_t child, uint32 flags, siginfo_t& _info,
 				ignoreFoundEntries = true;
 			}
 
-			teamLocker.Unlock();
+			signalLocker.Unlock();
 
 			ignoreFoundEntriesChecked = true;
 		}
@@ -2657,6 +2779,8 @@ wait_for_child(pid_t child, uint32 flags, siginfo_t& _info,
 	// When we got here, we have a valid death entry, and already got
 	// unregistered from the team or group. Fill in the returned info.
 	memset(&_info, 0, sizeof(_info));
+	memset(&_usage_info, 0, sizeof(_usage_info));
+		// stopped and continued children have no usage info
 	_info.si_signo = SIGCHLD;
 	_info.si_pid = foundEntry.thread;
 	_info.si_uid = foundEntry.signaling_user;
@@ -2802,7 +2926,10 @@ orphaned_process_group_check()
 			return;
 
 		group->UnsetOrphanedCheck();
-		BReference<ProcessGroup> groupReference(group);
+
+		if (!group->TryAcquireReference())
+			continue;
+		BReference<ProcessGroup> groupReference(group, true);
 
 		orphanedCheckLocker.Unlock();
 
@@ -2836,6 +2963,9 @@ common_get_team_usage_info(team_id id, int32 who, team_usage_info* info,
 		return B_BAD_TEAM_ID;
 	BReference<Team> teamReference(team, true);
 	TeamLocker teamLocker(team, true);
+
+	if (!team_is_visible(team))
+		return B_BAD_TEAM_ID;
 
 	if ((flags & B_CHECK_PERMISSION) != 0) {
 		uid_t uid = geteuid();
@@ -3102,12 +3232,12 @@ team_set_foreground_process_group(void* tty, pid_t processGroupID)
 	// If we are a background group, we can do that unharmed only when we
 	// ignore or block SIGTTOU. Otherwise the group gets a SIGTTOU.
 	if (session->foreground_group != -1
-		&& session->foreground_group != team->group_id
-		&& team->SignalActionFor(SIGTTOU).sa_handler != SIG_IGN
-		&& (thread->sig_block_mask & SIGNAL_TO_MASK(SIGTTOU)) == 0) {
+		&& session->foreground_group != team->group_id) {
 		InterruptsSpinLocker signalLocker(team->signal_lock);
 
-		if (!is_team_signal_blocked(team, SIGTTOU)) {
+		if (team->SignalActionFor(SIGTTOU).sa_handler != SIG_IGN
+			&& (thread->sig_block_mask & SIGNAL_TO_MASK(SIGTTOU)) == 0
+			&& !is_team_signal_blocked(team, SIGTTOU)) {
 			pid_t groupID = team->group_id;
 
 			signalLocker.Unlock();
@@ -3134,6 +3264,27 @@ team_geteuid(team_id id)
 	if (team == NULL)
 		return (uid_t)-1;
 	return team->effective_uid;
+}
+
+
+/*!	Returns whether the current team may see the given team.
+
+	Unjailed teams see every team. Members of a jail only see teams in the
+	same jail.
+*/
+bool
+team_is_visible(Team* team)
+{
+	Team* current = thread_get_current_thread()->team;
+	int32 jail = atomic_get(&current->jail);
+	return jail < 0 || jail == atomic_get(&team->jail);
+}
+
+
+bool
+team_current_is_jailed(void)
+{
+	return atomic_get(&thread_get_current_thread()->team->jail) >= 0;
 }
 
 
@@ -3281,6 +3432,12 @@ team_shutdown_team(Team* team)
 	// created and debugger changes from taking place.
 	team->state = TEAM_STATE_SHUTDOWN;
 
+	// drop an exec handed over to us that we won't perform anymore
+	if (team->exec_args != NULL) {
+		free_team_arg(team->exec_args);
+		team->exec_args = NULL;
+	}
+
 	// delete all timers
 	team->DeleteUserTimers(false);
 
@@ -3295,6 +3452,31 @@ team_shutdown_team(Team* team)
 	team_kill_other_threads_locked(teamLocker);
 
 	return debuggerPort;
+}
+
+
+/*!	Called by the team's main thread when handling a SIGKILLTHR sent by
+	another thread of the team that has handed its exec over to it. Performs
+	that exec and doesn't return.
+*/
+void
+team_exec_handed_over(void)
+{
+	Thread* thread = thread_get_current_thread();
+
+	// We don't need the team lock: other threads only set exec_args while it
+	// is NULL, and only the main thread, which we are, clears it, in
+	// exec_team_args() or team_shutdown_team().
+	struct team_arg* teamArgs = thread->team->exec_args;
+
+	// the new image inherits the signal mask of the thread that called exec
+	atomic_and(&thread->flags, ~THREAD_FLAGS_OLD_SIGMASK);
+	sigprocmask(SIG_SETMASK, &teamArgs->signal_mask, NULL);
+
+	exec_team_args(teamArgs);
+
+	// the exec failed fatally and exit_thread() has been called
+	thread_exit();
 }
 
 
@@ -3861,7 +4043,7 @@ wait_for_team(team_id id, status_t* _returnCode)
 	InterruptsReadSpinLocker teamsLocker(sTeamHashLock);
 
 	Team* team = team_get_team_struct_locked(id);
-	if (team == NULL)
+	if (team == NULL || !team_is_visible(team))
 		return B_BAD_TEAM_ID;
 
 	id = team->id;
@@ -3879,7 +4061,7 @@ kill_team(team_id id)
 	InterruptsReadSpinLocker teamsLocker(sTeamHashLock);
 
 	Team* team = team_get_team_struct_locked(id);
-	if (team == NULL)
+	if (team == NULL || !team_is_visible(team))
 		return B_BAD_TEAM_ID;
 
 	id = team->id;
@@ -3904,6 +4086,9 @@ _get_team_info(team_id id, team_info* info, size_t size)
 		return B_BAD_TEAM_ID;
 	BReference<Team> teamReference(team, true);
 
+	if (!team_is_visible(team))
+		return B_BAD_TEAM_ID;
+
 	// fill in the info
 	return fill_team_info(team, info, size);
 }
@@ -3921,10 +4106,15 @@ _get_next_team_info(int32* cookie, team_info* info, size_t size)
 	team_id lastTeamID = peek_next_thread_id();
 		// TODO: This is broken, since the id can wrap around!
 
-	// get next valid team
+	// get next valid team visible to the caller
 	Team* team = NULL;
-	while (slot < lastTeamID && !(team = team_get_team_struct_locked(slot)))
+	while (slot < lastTeamID) {
+		team = team_get_team_struct_locked(slot);
+		if (team != NULL && team_is_visible(team))
+			break;
+		team = NULL;
 		slot++;
+	}
 
 	if (team == NULL)
 		return B_BAD_TEAM_ID;
@@ -3985,6 +4175,12 @@ getpgid(pid_t id)
 		return -1;
 	}
 
+	if (!team_is_visible(team)) {
+		team->UnlockAndReleaseReference();
+		errno = ESRCH;
+		return -1;
+	}
+
 	// get the team's process group ID
 	pid_t groupID = team->group_id;
 
@@ -4012,6 +4208,12 @@ getsid(pid_t id)
 	// get the team
 	Team* team = Team::GetAndLock(id);
 	if (team == NULL) {
+		errno = ESRCH;
+		return -1;
+	}
+
+	if (!team_is_visible(team)) {
+		team->UnlockAndReleaseReference();
 		errno = ESRCH;
 		return -1;
 	}
@@ -4248,7 +4450,7 @@ _user_setpgid(pid_t processID, pid_t groupID)
 		// If we created a new process group, publish it now.
 		if (newGroup) {
 			InterruptsSpinLocker groupHashLocker(sGroupHashLock);
-			if (sGroupHash.Lookup(groupID)) {
+			if (sGroupHash.Lookup(groupID) != NULL) {
 				// A group with the group ID appeared since we first checked.
 				// Back to square one.
 				continue;
@@ -4301,6 +4503,13 @@ _user_setsid(void)
 	// the team must not already be a process group leader
 	if (is_process_group_leader(team))
 		return B_NOT_ALLOWED;
+
+	// if the team created a process group before, it could still exist
+	{
+		InterruptsSpinLocker groupHashLocker(sGroupHashLock);
+		if (sGroupHash.Lookup(team->id) != NULL)
+			return B_NOT_ALLOWED;
+	}
 
 	// remove the team from the old and add it to the new process group
 	remove_team_from_group(team);
@@ -4406,6 +4615,32 @@ _user_exit_team(status_t returnValue)
 
 
 status_t
+_user_enter_team_jail(void)
+{
+	Thread* thread = thread_get_current_thread();
+	Team* team = thread->team;
+	status_t result = B_OK;
+
+	// A jail cannot be entered twice and is inherited from here on. Children
+	// created before this call are not moved into the jail.
+	team->Lock();
+	if (team->main_thread == NULL || team->main_thread != thread
+			|| atomic_get(&team->jail) >= 0) {
+		result = B_NOT_ALLOWED;
+	} else {
+		int32 jail = atomic_add(&sNextJailID, 1);
+		if (jail <= 0)
+			result = B_NO_MEMORY;
+		else
+			atomic_set(&team->jail, jail);
+	}
+	team->Unlock();
+
+	return result;
+}
+
+
+status_t
 _user_kill_team(team_id team)
 {
 	return kill_team(team);
@@ -4476,6 +4711,8 @@ _user_get_team_usage_info(team_id team, int32 who, team_usage_info* userInfo,
 		return B_BAD_VALUE;
 
 	team_usage_info info;
+	memset(&info, 0, sizeof(info));
+		// it is copied out also when the call failed
 	status_t status = common_get_team_usage_info(team, who, &info,
 		B_CHECK_PERMISSION);
 
@@ -4503,6 +4740,9 @@ _user_get_extended_team_info(team_id teamID, uint32 flags, void* buffer,
 	if (team == NULL)
 		return B_BAD_TEAM_ID;
 	BReference<Team> teamReference(team, true);
+
+	if (!team_is_visible(team))
+		return B_BAD_TEAM_ID;
 
 	uid_t uid = geteuid();
 	if (uid != 0 && uid != team->effective_uid)

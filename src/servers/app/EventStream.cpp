@@ -113,12 +113,14 @@ InputServerStream::SendQuit()
 
 
 void
-InputServerStream::UpdateScreenBounds(BRect bounds, int32 rotation)
+InputServerStream::UpdateScreenBounds(BRect bounds, int32 rotation,
+	bool internalPanelOn)
 {
 	BMessage update(IS_SCREEN_BOUNDS_UPDATED);
 	update.AddRect("screen_bounds", bounds);
 	// for the devices that give their position on the screen
 	update.AddInt32("rotation", rotation);
+	update.AddBool("internal_panel_on", internalPanelOn);
 
 	fInputServer.SendMessage(&update);
 }
@@ -274,7 +276,7 @@ InputServerStream::_MessageFromPort(BMessage** _message, bigtime_t timeout)
 		return B_OK;
 	}
 
-	status_t status = message->Unflatten((const char*)buffer);
+	status_t status = message->Unflatten(buffer, bufferSize);
 	delete[] buffer;
 
 	if (status != B_OK) {

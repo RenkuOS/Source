@@ -134,12 +134,9 @@ fd_set_close_on_fork(struct io_context* context, int fd, bool closeFD)
 }
 
 
-/*!	Searches a free slot in the FD table of the provided I/O context, and
-	inserts the specified descriptor into it.
-*/
-int
-new_fd_etc(struct io_context* context, struct file_descriptor* descriptor,
-	int firstIndex)
+static int
+insert_fd(struct io_context* context, struct file_descriptor* descriptor,
+	int firstIndex, bool duplicate)
 {
 	int fd = -1;
 	uint32 i;
@@ -149,22 +146,65 @@ new_fd_etc(struct io_context* context, struct file_descriptor* descriptor,
 
 	WriteLocker locker(context->lock);
 
+	// the slots below first_free_fd are known to be in use
+	const bool fromFirstFree = (uint32)firstIndex <= context->first_free_fd;
+	if (fromFirstFree)
+		firstIndex = context->first_free_fd;
+
 	for (i = firstIndex; i < context->table_size; i++) {
 		if (!context->fds[i]) {
 			fd = i;
 			break;
 		}
 	}
+	if (fromFirstFree)
+		context->first_free_fd = i;
 	if (fd < 0)
 		return B_NO_MORE_FDS;
+
+	if (duplicate) {
+		// The descriptor was looked up without holding the lock of its
+		// slot, so it may have been closed since: its close hook has run
+		// once its open count dropped to 0, and it must not be opened again.
+		int32 openCount;
+		do {
+			openCount = atomic_get(&descriptor->open_count);
+			if (openCount <= 0)
+				return B_FILE_ERROR;
+		} while (atomic_test_and_set(&descriptor->open_count, openCount + 1,
+			openCount) != openCount);
+	} else
+		atomic_add(&descriptor->open_count, 1);
 
 	TFD(NewFD(context, fd, descriptor));
 
 	context->fds[fd] = descriptor;
 	context->num_used_fds++;
-	atomic_add(&descriptor->open_count, 1);
 
 	return fd;
+}
+
+
+/*!	Searches a free slot in the FD table of the provided I/O context, and
+	inserts the specified descriptor into it.
+*/
+int
+new_fd_etc(struct io_context* context, struct file_descriptor* descriptor,
+	int firstIndex)
+{
+	return insert_fd(context, descriptor, firstIndex, false);
+}
+
+
+/*!	Like new_fd_etc(), for an open descriptor that is to be duplicated
+	(dup(), fcntl(F_DUPFD)): fails with \c B_FILE_ERROR if the descriptor has
+	been closed since it was looked up.
+*/
+int
+dup_fd_etc(struct io_context* context, struct file_descriptor* descriptor,
+	int firstIndex)
+{
+	return insert_fd(context, descriptor, firstIndex, true);
 }
 
 
@@ -223,11 +263,15 @@ put_fd(struct file_descriptor* descriptor)
 void
 close_fd(struct io_context* context, struct file_descriptor* descriptor)
 {
+	ASSERT(descriptor->open_count > 0);
+
 	// POSIX advisory locks need to be released when any file descriptor closes
 	if (fd_is_file(descriptor))
 		vfs_release_posix_lock(context, descriptor);
 
 	if (atomic_add(&descriptor->open_count, -1) == 1) {
+		ASSERT(atomic_test_and_set(&descriptor->open_count, INT16_MIN, 0) == 0);
+
 		vfs_unlock_vnode_if_locked(descriptor);
 
 		if (descriptor->ops != NULL && descriptor->ops->fd_close != NULL)
@@ -318,7 +362,6 @@ get_open_fd(const struct io_context* context, int fd)
 		return NULL;
 
 	atomic_add(&descriptor->open_count, 1);
-
 	return descriptor;
 }
 
@@ -348,6 +391,8 @@ remove_fd(struct io_context* context, int fd)
 		fd_set_close_on_exec(context, fd, false);
 		fd_set_close_on_fork(context, fd, false);
 		context->num_used_fds--;
+		if ((uint32)fd < context->first_free_fd)
+			context->first_free_fd = fd;
 
 		selectInfos = context->select_infos[fd];
 		context->select_infos[fd] = NULL;
@@ -375,7 +420,7 @@ dup_fd(int fd, bool kernel)
 		return B_FILE_ERROR;
 
 	// now put the fd in place
-	status = new_fd(context, descriptor);
+	status = dup_fd_etc(context, descriptor, 0);
 	if (status < 0) {
 		put_fd(descriptor);
 	} else {
@@ -481,7 +526,7 @@ dup_foreign_fd(team_id fromTeam, int fd, bool kernel)
 	FileDescriptorPutter descriptorPutter(descriptor);
 
 	// create a new FD in the target I/O context
-	int result = new_fd(get_current_io_context(kernel), descriptor);
+	int result = dup_fd_etc(get_current_io_context(kernel), descriptor, 0);
 	if (result >= 0) {
 		// the descriptor reference belongs to the slot, now
 		descriptorPutter.Detach();
@@ -875,12 +920,15 @@ common_close_range(u_int minFd, u_int maxFd, int flags, bool kernel)
 	if (maxFd < minFd)
 		return B_BAD_VALUE;
 	struct io_context* context = get_current_io_context(kernel);
-	maxFd = min_c(maxFd, context->table_size - 1);
 	if ((flags & CLOSE_RANGE_CLOEXEC) == 0) {
+		// close_fd_index() checks the index against the table under the lock
+		maxFd = min_c(maxFd, context->table_size - 1);
 		for (u_int fd = minFd; fd <= maxFd; fd++)
 			close_fd_index(context, fd);
 	} else {
 		WriteLocker locker(context->lock);
+		// the table may have been resized: take its size under the lock
+		maxFd = min_c(maxFd, context->table_size - 1);
 		for (u_int fd = minFd; fd <= maxFd; fd++) {
 			if (context->fds[fd] != NULL)
 				fd_set_close_on_exec(context, fd, true);
@@ -993,6 +1041,8 @@ _user_read_dir(int fd, struct dirent* userBuffer, size_t bufferSize,
 	// restrict buffer size and allocate a heap buffer
 	if (bufferSize > kMaxReadDirBufferSize)
 		bufferSize = kMaxReadDirBufferSize;
+	if (bufferSize < offsetof(struct dirent, d_name))
+		return B_BAD_VALUE;
 	struct dirent* buffer = (struct dirent*)malloc(bufferSize);
 	if (buffer == NULL)
 		return B_NO_MEMORY;

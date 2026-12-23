@@ -90,6 +90,9 @@ public:
 
 	static	void		ComputeQuantumLengths();
 
+	inline	bigtime_t	BurstForInheritance() const
+							{ return std::max(fBurst, fBurstHistory); }
+
 private:
 	inline	void		_IncreasePenalty();
 	inline	int32		_GetPenalty() const;
@@ -121,6 +124,11 @@ private:
 	mutable	bigtime_t	fBaseQuantum;
 
 			bigtime_t	fTimeUsed;
+
+			// CPU time used since the thread last went to sleep, and an
+			// average of those bursts (see _GetPenalty())
+			bigtime_t	fBurst;
+			bigtime_t	fBurstHistory;
 
 			bigtime_t	fMeasureAvailableActiveTime;
 			bigtime_t	fMeasureAvailableTime;
@@ -203,6 +211,12 @@ ThreadData::_IncreasePenalty()
 	if (IsIdle() || IsRealTime())
 		return;
 
+	if (gBurstScheduling) {
+		// the penalty follows the burst, which has grown
+		_ComputeEffectivePriority();
+		return;
+	}
+
 	TRACE("increasing thread %ld penalty\n", fThread->id);
 
 	int32 oldPenalty = fPriorityPenalty++;
@@ -248,8 +262,13 @@ ThreadData::CancelPenalty()
 {
 	SCHEDULER_ENTER_FUNCTION();
 
-	int32 oldPenalty = fPriorityPenalty;
+	// The additional penalty grows by one at every sleep and lowers the
+	// effective priority by its remainder, so it has to go too: otherwise a
+	// thread that sleeps a lot wakes at every priority down to 1 in turn, and
+	// then waits behind lower priority threads.
+	int32 oldPenalty = fPriorityPenalty + fAdditionalPenalty;
 	fPriorityPenalty = 0;
+	fAdditionalPenalty = 0;
 
 	if (oldPenalty != 0) {
 		TRACE("cancelling thread %ld penalty\n", fThread->id);
@@ -312,6 +331,7 @@ ThreadData::HasQuantumEnded(bool wasPreempted, bool hasYielded)
 	bigtime_t timeUsed = system_time() - fQuantumStart;
 	ASSERT(timeUsed >= 0);
 	fTimeUsed += timeUsed;
+	fBurst += timeUsed;
 
 	bigtime_t timeLeft = ComputeQuantum() - fTimeUsed;
 	timeLeft = std::max(bigtime_t(0), timeLeft);
@@ -354,6 +374,14 @@ ThreadData::GoesAway()
 
 	if (!HasQuantumEnded(false, false)) {
 		fAdditionalPenalty++;
+		_ComputeEffectivePriority();
+	}
+
+	if (gBurstScheduling) {
+		// Going to sleep ends the burst. Keep half of the history, so that
+		// one short burst doesn't make a CPU-bound thread look interactive.
+		fBurstHistory = (fBurstHistory + fBurst) / 2;
+		fBurst = 0;
 		_ComputeEffectivePriority();
 	}
 

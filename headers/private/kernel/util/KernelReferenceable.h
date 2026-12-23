@@ -7,14 +7,21 @@
 
 
 #include <Referenceable.h>
+#include <kernel/heap.h>
 
-#include <heap.h>
+#include "kernel_debug_config.h"
 
 
 namespace BKernel {
 
 
 struct KernelReferenceable : BReferenceable, DeferredDeletable {
+public:
+#if KDEBUG
+			int32				AcquireReference();
+#endif
+			bool				TryAcquireReference();
+
 protected:
 	virtual	void				LastReferenceReleased();
 };

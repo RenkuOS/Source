@@ -522,8 +522,8 @@ getstainfo_common(struct ieee80211vap *vap, struct ieee80211req *ireq,
 		    &req);
 	} else
 		get_sta_space(&req, ni);
-	if (req.space > ireq->i_len)
-		req.space = ireq->i_len;
+	if (req.space > ireq->i_len - off)
+		req.space = ireq->i_len - off;
 	if (req.space > 0) {
 		space = req.space;
 		/* XXX IEEE80211_M_WAITOK after driver lock released */

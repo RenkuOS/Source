@@ -114,6 +114,8 @@ static vint32 sTSCSyncRendezvous;
 /* Some specials for the double fault handler */
 static addr_t sDoubleFaultStacks = 0;
 static const size_t kDoubleFaultStackSize = 4096;	// size per CPU
+	// The same area also holds one debug exception stack per CPU, after the
+	// double fault stacks (see x86_get_debug_exception_stack()).
 
 static x86_cpu_module_info* sCpuModule;
 
@@ -1400,6 +1402,18 @@ x86_get_double_fault_stack(int32 cpu, size_t* _size)
 }
 
 
+/*!	Returns the stack the debug exception (vector 1) starts on. Its handler
+	leaves it at once (see debug_exception_entry in interrupts.S).
+*/
+void*
+x86_get_debug_exception_stack(int32 cpu, size_t* _size)
+{
+	*_size = kDoubleFaultStackSize;
+	return (void*)(sDoubleFaultStacks
+		+ kDoubleFaultStackSize * (smp_get_num_cpus() + cpu));
+}
+
+
 /*!	If on a double fault stack, returns the index of the current CPU.
 	Otherwise, returns -1.
 */
@@ -1426,7 +1440,7 @@ arch_cpu_preboot_init_percpu(kernel_args* args, int cpu)
 	if (cpu == 0) {
 		// We can't allocate pages at this stage in the boot process, only virtual addresses.
 		sDoubleFaultStacks = vm_allocate_early(args,
-			kDoubleFaultStackSize * smp_get_num_cpus(), 0, 0, 0);
+			kDoubleFaultStackSize * 2 * smp_get_num_cpus(), 0, 0, 0);
 	}
 
 	// On SMP system we want to synchronize the CPUs' TSCs, so system_time()
@@ -1592,28 +1606,14 @@ arch_cpu_init(kernel_args* args)
 }
 
 
+static void
+add_to_cr4(void* arg, int cpu)
+{
+	x86_write_cr4(x86_read_cr4() | (intptr_t)arg);
+}
+
+
 #ifdef __x86_64__
-static void
-enable_smap(void* dummy, int cpu)
-{
-	x86_write_cr4(x86_read_cr4() | IA32_CR4_SMAP);
-}
-
-
-static void
-enable_smep(void* dummy, int cpu)
-{
-	x86_write_cr4(x86_read_cr4() | IA32_CR4_SMEP);
-}
-
-
-static void
-enable_osxsave(void* dummy, int cpu)
-{
-	x86_write_cr4(x86_read_cr4() | IA32_CR4_OSXSAVE);
-}
-
-
 static void
 enable_xsavemask(void* dummy, int cpu)
 {
@@ -1628,7 +1628,7 @@ arch_cpu_init_post_vm(kernel_args* args)
 	// allocate the area for the double fault stacks
 	area_id stacks = create_area("double fault stacks",
 		(void**)&sDoubleFaultStacks, B_EXACT_ADDRESS,
-		kDoubleFaultStackSize * smp_get_num_cpus(),
+		kDoubleFaultStackSize * 2 * smp_get_num_cpus(),
 		B_FULL_LOCK, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
 	if (stacks < B_OK)
 		panic("failed to create double fault stacks area: %" B_PRId32, stacks);
@@ -1647,12 +1647,19 @@ arch_cpu_init_post_vm(kernel_args* args)
 		x86_init_fpu();
 	// else fpu gets set up in smp code
 
+	// enable global page feature if available
+	if (x86_check_feature(IA32_FEATURE_PGE, FEATURE_COMMON)) {
+		// this prevents kernel pages from being flushed from TLB on
+		// context-switch
+		call_all_cpus_sync(add_to_cr4, (void*)IA32_CR4_GLOBAL_PAGES);
+	}
+
 #ifdef __x86_64__
 	// if available enable SMEP (Supervisor Memory Execution Protection)
 	if (x86_check_feature(IA32_FEATURE_SMEP, FEATURE_7_EBX)) {
 		if (!get_safemode_boolean(B_SAFEMODE_DISABLE_SMEP_SMAP, false)) {
 			dprintf("enable SMEP\n");
-			call_all_cpus_sync(&enable_smep, NULL);
+			call_all_cpus_sync(add_to_cr4, (void*)IA32_CR4_SMEP);
 		} else
 			dprintf("SMEP disabled per safemode setting\n");
 	}
@@ -1661,7 +1668,7 @@ arch_cpu_init_post_vm(kernel_args* args)
 	if (x86_check_feature(IA32_FEATURE_SMAP, FEATURE_7_EBX)) {
 		if (!get_safemode_boolean(B_SAFEMODE_DISABLE_SMEP_SMAP, false)) {
 			dprintf("enable SMAP\n");
-			call_all_cpus_sync(&enable_smap, NULL);
+			call_all_cpus_sync(add_to_cr4, (void*)IA32_CR4_SMAP);
 
 			arch_altcodepatch_replace(ALTCODEPATCH_TAG_STAC, &_stac, 3);
 			arch_altcodepatch_replace(ALTCODEPATCH_TAG_CLAC, &_clac, 3);
@@ -1675,7 +1682,7 @@ arch_cpu_init_post_vm(kernel_args* args)
 		gHasXsavec = x86_check_feature(IA32_FEATURE_XSAVEC,
 			FEATURE_D_1_EAX);
 
-		call_all_cpus_sync(&enable_osxsave, NULL);
+		call_all_cpus_sync(add_to_cr4, (void*)IA32_CR4_OSXSAVE);
 		// also enable the cached boot cpu feature bit
 		gCPU[0].arch.feature[FEATURE_EXT] |= IA32_FEATURE_EXT_OSXSAVE;
 		gXsaveMask = IA32_XCR0_X87 | IA32_XCR0_SSE;
@@ -1826,8 +1833,9 @@ arch_cpu_shutdown(bool rebootSystem)
 	// try to reset the system using the keyboard controller
 	out8(0xfe, 0x64);
 
-	// Give some time to the controller to do its job (0.5s)
-	snooze(500000);
+	// Give some time to the controller to do its job (0.5s). Busy-wait:
+	// interrupts are off, and this also runs in the kernel debugger.
+	spin(500000);
 
 	// if that didn't help, try it this way
 	x86_reboot();

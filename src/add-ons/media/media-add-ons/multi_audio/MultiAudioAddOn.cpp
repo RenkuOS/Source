@@ -493,6 +493,13 @@ MultiAudioAddOn::InstantiateNodeFor(const flavor_info* info, BMessage* config,
 	MultiAudioSlot* slot = (MultiAudioSlot*)fDevices.ItemAt(info->internal_id);
 	MultiAudioDevice* device = slot != NULL && slot->present
 		? slot->device : NULL;
+	bool pluggedIn = false;
+	if (device != NULL) {
+		// Only the first node made for a device that was just plugged in
+		// takes the sound over; a node made again later does not.
+		pluggedIn = slot->pluggedIn;
+		slot->pluggedIn = false;
+	}
 	fLock.Unlock();
 		// The node constructor is heavy and may call back into us; the device
 		// itself outlives the slot's presence, so it stays safe to use here.
@@ -513,8 +520,11 @@ MultiAudioAddOn::InstantiateNodeFor(const flavor_info* info, BMessage* config,
 		device->Description().friendly_name, device, info->internal_id, config);
 	if (node == NULL)
 		*_error = B_NO_MEMORY;
-	else
+	else {
 		*_error = node->InitCheck();
+		if (pluggedIn)
+			node->SetPluggedIn();
+	}
 
 	return node;
 }
@@ -579,7 +589,7 @@ MultiAudioAddOn::DevicesChanged(const BList& paths, const char* rootPath)
 		if ((size_t)path->Length() > rootLength)
 			name += rootLength;
 
-		if (_AddDevice(name, path->String())) {
+		if (_AddDevice(name, path->String(), true)) {
 			PRINT(("MultiAudioAddOn: added device %s\n", path->String()));
 			changed = true;
 		}
@@ -635,7 +645,8 @@ MultiAudioAddOn::_SlotForPath(const char* path) const
 
 //!	Caller must hold fLock (or be the constructor, before the watcher exists).
 bool
-MultiAudioAddOn::_AddDevice(const char* name, const char* path)
+MultiAudioAddOn::_AddDevice(const char* name, const char* path,
+	bool pluggedIn)
 {
 	MultiAudioDevice* device = new (std::nothrow) MultiAudioDevice(name, path);
 	if (device == NULL)
@@ -655,6 +666,7 @@ MultiAudioAddOn::_AddDevice(const char* name, const char* path)
 	slot->device = device;
 	slot->path = path;
 	slot->present = true;
+	slot->pluggedIn = pluggedIn;
 
 	if (!fDevices.AddItem(slot)) {
 		delete device;
@@ -692,7 +704,7 @@ MultiAudioAddOn::_RecursiveScan(const char* rootPath, BEntry* rootEntry, uint32 
 			if (entry.GetPath(&path) != B_OK)
 				continue;
 
-			_AddDevice(path.Path() + strlen(rootPath), path.Path());
+			_AddDevice(path.Path() + strlen(rootPath), path.Path(), false);
 		}
 	}
 

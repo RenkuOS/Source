@@ -109,6 +109,13 @@ public:
 
 			void			SetCDDBLookupsEnabled(bool doLookup);
 
+			// Saves the disc's names and attributes now. They used to be
+			// saved only when the volume was unmounted, which a shutdown does
+			// not do: after a reboot every disc was "Audio CD" again until it
+			// was looked up, so Tracker showed that name and the mount server
+			// could not recognise the disc. Call with the lock held.
+			void			NamesChanged() { _StoreAttributes(); }
+
 	static	void			DetermineName(uint32 cddbId, int device, char* name,
 								size_t length);
 
@@ -1551,6 +1558,8 @@ cdda_write_fs_stat(fs_volume* _volume, const struct fs_info* info, uint32 mask)
 
 	if ((mask & FS_WRITE_FSINFO_NAME) != 0) {
 		status = volume->SetName(info->volume_name);
+		if (status == B_OK)
+			volume->NamesChanged();
 	}
 
 	return status;
@@ -1816,6 +1825,7 @@ cdda_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 		// user manually renamed a track or that cddblinkd (or other program)
 		// did this so we do not want to do it again.
 		volume->SetCDDBLookupsEnabled(false);
+		volume->NamesChanged();
 
 		notify_entry_moved(volume->ID(), volume->RootNode().ID(), oldName,
 			volume->RootNode().ID(), newName, inode->ID());
@@ -2156,6 +2166,7 @@ cdda_write_attr(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 
 	status_t status = attribute->WriteAt(offset, (uint8*)buffer, _length);
 	if (status == B_OK) {
+		volume->NamesChanged();
 		notify_attribute_changed(volume->ID(), -1, inode->ID(),
 			attribute->Name(), B_ATTR_CHANGED);
 	}
@@ -2202,6 +2213,7 @@ cdda_remove_attr(fs_volume* _volume, fs_vnode* _node, const char* name)
 
 	status_t status = inode->RemoveAttribute(name, true);
 	if (status == B_OK) {
+		volume->NamesChanged();
 		notify_attribute_changed(volume->ID(), -1, inode->ID(), name,
 			B_ATTR_REMOVED);
 	}

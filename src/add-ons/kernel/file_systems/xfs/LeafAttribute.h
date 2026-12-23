@@ -146,6 +146,21 @@ struct AttrRemoteHeader {
 
 #define XFS_ATTR3_RMT_CRC_OFF	offsetof(struct AttrRemoteHeader, rm_crc)
 
+#define XFS_XATTR_SIZE_MAX		(1 << 16)
+
+
+// Helpers shared by LeafAttribute and NodeAttribute, they check on-disk
+// values against the attribute leaf block before using them.
+bool		xfs_attr_leaf_count_valid(Inode* inode, uint32 count);
+bool		xfs_attr_leaf_name_valid(Inode* inode, const char* block,
+				uint32 offset, bool local);
+status_t	xfs_attr_leaf_get_name(Inode* inode, const char* block,
+				AttrLeafEntry* entry, char* name, size_t* nameLength);
+status_t	xfs_attr_read_local(AttrLeafNameLocal* local, off_t pos,
+				uint8* buffer, size_t* length);
+status_t	xfs_attr_read_remote(Inode* inode, AttrLeafNameRemote* remote,
+				off_t pos, uint8* buffer, size_t* length);
+
 
 class LeafAttribute : public Attribute {
 public:

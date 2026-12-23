@@ -590,6 +590,46 @@ out:
 }
 
 
+/*!	Removes \a vnode from \a dir if it is an empty directory.
+
+	Unpublishing a node removes only the node itself, never the directories
+	new_node() created on the way to it. So a device that was published below
+	a path leaves that path behind as an empty directory, and a device that
+	is later published at the path itself would fail with B_FILE_EXISTS. A
+	USB hub on bus 7, port 6 is published as "bus/usb/7/6/hub" and the devices
+	on it as "bus/usb/7/6/<port>". After the hub is unplugged, any other
+	device plugged into that port would be "bus/usb/7/6", and stays invisible
+	to listusb and the USB Kit until the next boot (its drivers still work).
+
+	The directory goes through the VFS like any removed node: it is gone from
+	the directory at once, with a removal notification for those watching it,
+	and is deleted when the last reference to it is put.
+*/
+static status_t
+remove_empty_directory(struct devfs* fs, struct devfs_vnode* dir,
+	struct devfs_vnode* vnode)
+{
+	ASSERT_LOCKED_RECURSIVE(&fs->lock);
+
+	if (!S_ISDIR(vnode->stream.type) || vnode->stream.u.dir.dir_head != NULL)
+		return B_FILE_EXISTS;
+
+	// remove_vnode() only finds a vnode the VFS knows; keep a reference
+	// until the node is out of the directory, so that the last put, ours or
+	// someone else's, deletes it (devfs_remove_vnode())
+	status_t status = get_vnode(fs->volume, vnode->id, NULL);
+	if (status != B_OK)
+		return status;
+
+	status = remove_vnode(fs->volume, vnode->id);
+	if (status == B_OK)
+		status = devfs_remove_from_dir(dir, vnode);
+
+	put_vnode(fs->volume, vnode->id);
+	return status;
+}
+
+
 static void
 publish_node(devfs* fs, devfs_vnode* dirNode, struct devfs_vnode* node)
 {
@@ -700,6 +740,12 @@ new_node(struct devfs* fs, const char* path, struct devfs_vnode** _node,
 
 		// we have a path component
 		vnode = devfs_find_in_dir(dir, &temp[last]);
+		if (vnode != NULL && atLeaf
+			&& remove_empty_directory(fs, dir, vnode) == B_OK) {
+			// an empty directory left behind by nodes once published below
+			// this path: the new node takes its place
+			vnode = NULL;
+		}
 		if (vnode) {
 			if (!atLeaf) {
 				// we are not at the leaf of the path, so as long as
@@ -2106,6 +2152,53 @@ devfs_unpublish_partition(const char* path)
 }
 
 
+static status_t
+rename_partition(devfs_vnode* device, const char* oldName, const char* newName)
+{
+	RecursiveLocker locker(sDeviceFileSystem->lock);
+	devfs_vnode* node = devfs_find_in_dir(device->parent, oldName);
+	if (node == NULL)
+		return B_ENTRY_NOT_FOUND;
+
+	// check if the new path already exists
+	if (devfs_find_in_dir(device->parent, newName))
+		return B_BAD_VALUE;
+
+	char* name = strdup(newName);
+	if (name == NULL)
+		return B_NO_MEMORY;
+
+	devfs_remove_from_dir(device->parent, node, false);
+
+	free(node->name);
+	node->name = name;
+
+	devfs_insert_in_dir(device->parent, node, false);
+
+	notify_entry_moved(sDeviceFileSystem->id, device->parent->id, oldName,
+		device->parent->id, newName, node->id);
+	notify_stat_changed(sDeviceFileSystem->id, get_parent_id(device->parent),
+		device->parent->id, B_STAT_MODIFICATION_TIME);
+
+	return B_OK;
+}
+
+
+static status_t
+set_partition_size(devfs_vnode* device, const char* name, off_t size)
+{
+	RecursiveLocker locker(sDeviceFileSystem->lock);
+	devfs_vnode* node = devfs_find_in_dir(device->parent, name);
+	if (node == NULL)
+		return B_ENTRY_NOT_FOUND;
+	if (!S_ISCHR(node->stream.type) || node->stream.u.dev.partition == NULL)
+		return B_BAD_VALUE;
+
+	node->stream.u.dev.partition->info.size = size;
+	return B_OK;
+}
+
+
 extern "C" status_t
 devfs_publish_partition(const char* name, const partition_info* info)
 {
@@ -2140,32 +2233,31 @@ devfs_rename_partition(const char* devicePath, const char* oldName,
 	if (status != B_OK)
 		return status;
 
-	RecursiveLocker locker(sDeviceFileSystem->lock);
-	devfs_vnode* node = devfs_find_in_dir(device->parent, oldName);
-	if (node == NULL)
-		return B_ENTRY_NOT_FOUND;
+	status = rename_partition(device, oldName, newName);
 
-	// check if the new path already exists
-	if (devfs_find_in_dir(device->parent, newName))
-		return B_BAD_VALUE;
+	// get_node_for_path() took a reference
+	put_vnode(sDeviceFileSystem->volume, device->id);
+	return status;
+}
 
-	char* name = strdup(newName);
-	if (name == NULL)
-		return B_NO_MEMORY;
 
-	devfs_remove_from_dir(device->parent, node, false);
+/*!	Changes the size of a published partition, after its partitioning
+	system resized it. Open descriptors see the new size at once, which a
+	mounted file system needs to grow into it.
+*/
+extern "C" status_t
+devfs_set_partition_size(const char* devicePath, const char* name, off_t size)
+{
+	devfs_vnode* device;
+	status_t status = get_node_for_path(sDeviceFileSystem, devicePath, &device);
+	if (status != B_OK)
+		return status;
 
-	free(node->name);
-	node->name = name;
+	status = set_partition_size(device, name, size);
 
-	devfs_insert_in_dir(device->parent, node, false);
-
-	notify_entry_moved(sDeviceFileSystem->id, device->parent->id, oldName,
-		device->parent->id, newName, node->id);
-	notify_stat_changed(sDeviceFileSystem->id, get_parent_id(device->parent),
-		device->parent->id, B_STAT_MODIFICATION_TIME);
-
-	return B_OK;
+	// get_node_for_path() took a reference
+	put_vnode(sDeviceFileSystem->volume, device->id);
+	return status;
 }
 
 
