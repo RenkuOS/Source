@@ -182,8 +182,14 @@ PackageManager::ProgressPackageDownloadStarted(const char* packageName)
 	if (fShowProgress) {
 		char percentString[32];
 		fNumberFormat.FormatPercent(percentString, sizeof(percentString), 0.0);
-		// Make sure there is enough space for '100 %' percent format
-		printf("%6s", percentString);
+		// Make sure there is enough space for '100 %' percent format. Show
+		// the name now: connecting to the server can take a while.
+		printf("%6s %s", percentString, packageName);
+		fflush(stdout);
+	} else {
+		// Without the progress bar, say what we wait for: connecting to the
+		// server can take a while.
+		printf("Downloading %s ...\n", packageName);
 	}
 }
 
@@ -287,6 +293,7 @@ void
 PackageManager::ProgressPackageChecksumStarted(const char* title)
 {
 	printf("%s...", title);
+	fflush(stdout);
 }
 
 

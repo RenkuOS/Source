@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <package/manager/Exceptions.h>
 
@@ -84,6 +85,11 @@ main(int argc, const char* const* argv)
 	CommandManager::Default()->GetCommands(command, commands);
 	if (commands.CountItems() != 1)
 		print_usage_and_exit(true);
+
+	// Print each line as it is written, also when stdout is a pipe or a file
+	// that another program shows while pkgman runs.
+	if (!isatty(STDOUT_FILENO))
+		setvbuf(stdout, NULL, _IOLBF, 0);
 
 	try {
 		return commands.ItemAt(0)->Execute(argc - 1, argv + 1);
