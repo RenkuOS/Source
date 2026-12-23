@@ -14,6 +14,7 @@
 #include <arch/debug.h>
 
 #include <arch_cpu.h>
+#include <arch_cpu_defs.h>
 #include <debug.h>
 #include <debug_heap.h>
 #include <elf.h>
@@ -460,20 +461,61 @@ arch_debug_stack_trace(void)
 }
 
 
+/*!	Only knows where exceptions interrupted the current thread, from the
+	innermost to the one that came from userland. The functions in between are
+	missing: they don't keep a frame pointer.
+*/
 int32
 arch_get_stack_trace(addr_t* returnAddresses, int32 maxCount,
 	int32 skipIframes, int32 skipFrames, uint32 flags)
 {
-	// TODO: Implement!
-	return 0;
+	Thread* thread = thread_get_current_thread();
+	if (thread == NULL)
+		return 0;
+
+	const struct iframe_stack& frames = thread->arch_info.iframes;
+	int32 count = 0;
+	bool userSeen = false;
+
+	for (int32 i = frames.index - 1; i >= 0 && !userSeen; i--) {
+		const struct iframe* frame = frames.frames[i];
+		if (frame == NULL)
+			continue;
+
+		userSeen = (frame->spsr & CPSR_MODE_MASK) == CPSR_MODE_USR;
+		if ((flags & (userSeen ? STACK_TRACE_USER : STACK_TRACE_KERNEL)) == 0)
+			continue;
+		if (skipFrames > 0) {
+			skipFrames--;
+			continue;
+		}
+		if (count < maxCount)
+			returnAddresses[count++] = frame->pc;
+	}
+
+	// interrupted in a syscall
+	if (!userSeen && thread->arch_info.userFrame != NULL
+		&& (flags & STACK_TRACE_USER) != 0 && skipFrames <= 0
+		&& count < maxCount) {
+		returnAddresses[count++] = thread->arch_info.userFrame->pc;
+	}
+
+	return count;
 }
 
 
 void*
 arch_debug_get_interrupt_pc(bool* _isSyscall)
 {
-	// TODO: Implement!
-	return NULL;
+	if (_isSyscall != NULL)
+		*_isSyscall = false;
+
+	Thread* thread = thread_get_current_thread();
+	if (thread == NULL || thread->arch_info.iframes.index == 0)
+		return NULL;
+
+	const struct iframe_stack& frames = thread->arch_info.iframes;
+	return (void*)(addr_t)frames.frames[frames.index - 1]->pc;
 }
 
 
