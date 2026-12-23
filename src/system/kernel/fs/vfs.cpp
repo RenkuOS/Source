@@ -2235,8 +2235,14 @@ lookup_dir_entry(struct vnode* dir, const char* name, struct vnode** _vnode)
 	bool missing;
 
 	if (dir->mount->entry_cache.Lookup(dir->id, name, id, missing)) {
-		return missing ? B_ENTRY_NOT_FOUND
-			: get_vnode(dir->device, id, _vnode, true, false);
+		if (missing)
+			return B_ENTRY_NOT_FOUND;
+		if (get_vnode(dir->device, id, _vnode, true, false) == B_OK)
+			return B_OK;
+
+		// The entry may have been removed, and its node deleted, after we
+		// found it in the cache (then get_vnode() fails with B_BUSY, or the
+		// file system can no longer read the node): ask the file system.
 	}
 
 	status_t status = FS_CALL(dir, lookup, name, &id);
