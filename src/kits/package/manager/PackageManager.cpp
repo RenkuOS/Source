@@ -13,6 +13,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
+#include <stdio.h>
+#include <string.h>
 #include <sys/file.h>
 #include <unistd.h>
 
@@ -1067,11 +1069,30 @@ BPackageManager::_ConfirmChanges(bool fromMostSpecific)
 }
 
 
+/*!	Returns whether there is nothing but the lock file in the transaction
+	directory \a directory.
+*/
+static bool
+is_empty_transaction_directory(BDirectory& directory)
+{
+	directory.Rewind();
+	BEntry entry;
+	while (directory.GetNextEntry(&entry) == B_OK) {
+		if (strcmp(entry.Name(), PACKAGES_DIRECTORY_TRANSACTION_LOCK_FILE)
+				!= 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+
 void
 BPackageManager::_ApplyPackageChanges(bool fromMostSpecific,
 	bool optionalReinstalls)
 {
-	int32 committed = 0;
+	// A transaction that fails before its commit keeps its directory if
+	// anything was downloaded: the next attempt reuses (moves) the files.
 	try {
 		int32 count = fInstalledRepositories.CountItems();
 		if (fromMostSpecific) {
@@ -1083,20 +1104,40 @@ BPackageManager::_ApplyPackageChanges(bool fromMostSpecific,
 				_PreparePackageChanges(*fInstalledRepositories.ItemAt(i),
 					optionalReinstalls);
 		}
-
-		for (; Transaction* transaction = fTransactions.ItemAt(committed);
-				committed++) {
-			_CommitPackageChanges(*transaction);
-		}
 	} catch (...) {
-		// Don't leave the directories of the failed transactions behind, each
-		// with a copy of every download.
-		for (int32 i = committed;
-				Transaction* transaction = fTransactions.ItemAt(i); i++) {
-			transaction->RemoveDirectory();
+		for (int32 i = 0; Transaction* transaction = fTransactions.ItemAt(i);
+				i++) {
+			if (transaction->TransactionDirectory().InitCheck() == B_OK
+				&& is_empty_transaction_directory(
+					transaction->TransactionDirectory())) {
+				transaction->RemoveDirectory();
+			}
 		}
 		throw;
 	}
+
+	for (int32 i = 0; Transaction* transaction = fTransactions.ItemAt(i); i++)
+		_CommitPackageChanges(*transaction);
+}
+
+
+/*!	Removes the transaction directory at \a path that a download was moved
+	out of, if nothing but its lock file is left in it and no transaction
+	uses it.
+*/
+static void
+remove_if_unused(const char* path)
+{
+	BDirectory directory(path);
+	if (directory.InitCheck() != B_OK
+		|| !is_empty_transaction_directory(directory)
+		|| BPackageManager::Transaction::IsDirectoryInUse(path)) {
+		return;
+	}
+
+	BEntry(&directory, PACKAGES_DIRECTORY_TRANSACTION_LOCK_FILE).Remove();
+	directory.Unset();
+	BEntry(path).Remove();
 }
 
 
@@ -1210,15 +1251,19 @@ BPackageManager::_PreparePackageChanges(
 						}
 					}
 
-					// Copy the selected file into our own transaction directory
+					// Move the selected file into our own transaction
+					// directory, so that there is only ever one copy of it
 					path.Append(fileName);
-					if (bestFile != NULL && BCopyEngine().CopyEntry(bestFile,
-						path.Path()) == B_OK) {
+					if (bestFile != NULL
+						&& rename(bestFile, path.Path()) == 0) {
 						reusingDownload = true;
 						printf("Re-using download '%s' from previous "
 							"transaction%s\n", bestFile,
 							FetchUtils::IsDownloadCompleted(
 								path.Path()) ? "" : " (partial)");
+						BPath directory;
+						if (BPath(bestFile).GetParent(&directory) == B_OK)
+							remove_if_unused(directory.Path());
 					}
 					globfree(&globbuf);
 				}
@@ -1320,10 +1365,19 @@ BPackageManager::_CommitPackageChanges(Transaction& transaction)
 	BCommitTransactionResult transactionResult;
 	status_t error = fInstallationInterface->CommitTransaction(transaction,
 		transactionResult);
-	if (error != B_OK)
-		DIE(error, "Failed to commit transaction");
-	if (transactionResult.Error() != B_TRANSACTION_OK)
+	if (error != B_OK || transactionResult.Error() != B_TRANSACTION_OK) {
+		// Keep the downloads for the next attempt when another commit just
+		// came first; otherwise they're of no further use.
+		BTransactionError transactionError = transactionResult.Error();
+		if (error != B_OK
+			|| (transactionError != B_TRANSACTION_INSTALLATION_LOCATION_BUSY
+				&& transactionError != B_TRANSACTION_CHANGE_COUNT_MISMATCH)) {
+			transaction.RemoveDirectory();
+		}
+		if (error != B_OK)
+			DIE(error, "Failed to commit transaction");
 		DIE(transactionResult);
+	}
 
 	fUserInteractionHandler->ProgressTransactionCommitted(
 		installationRepository, transactionResult);
