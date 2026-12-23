@@ -101,11 +101,17 @@ Inode::UpdateNodeFromDisk()
 	BTree::Path path(fVolume->FSTree());
 
 	btrfs_inode* node;
-	if (fVolume->FSTree()->FindExact(&path, search_key, (void**)&node)
-		!= B_OK) {
+	uint32 nodeSize;
+	if (fVolume->FSTree()->FindExact(&path, search_key, (void**)&node,
+			&nodeSize) != B_OK) {
 		ERROR("Inode::UpdateNodeFromDisk(): Couldn't find inode %"
 			B_PRIdINO "\n", fID);
 		return B_ENTRY_NOT_FOUND;
+	}
+
+	if (nodeSize < sizeof(btrfs_inode)) {
+		free(node);
+		return B_BAD_DATA;
 	}
 
 	memcpy(&fNode, node, sizeof(btrfs_inode));
@@ -181,12 +187,17 @@ Inode::FindBlock(off_t pos, off_t& physical, off_t* _length)
 	BTree::Path path(fVolume->FSTree());
 
 	btrfs_extent_data* extent_data;
+	uint32 item_size;
 	status_t status = fVolume->FSTree()->FindPrevious(&path, search_key,
-		(void**)&extent_data);
+		(void**)&extent_data, &item_size);
 	if (status != B_OK) {
 		ERROR("Inode::FindBlock(): Couldn't find extent_data 0x%" B_PRIx32
 			"\n", status);
 		return status;
+	}
+	if (item_size < sizeof(btrfs_extent_data)) {
+		free(extent_data);
+		return B_BAD_DATA;
 	}
 
 	TRACE("Inode::FindBlock(%" B_PRIdINO ") key.Offset() %" B_PRId64 "\n",
@@ -251,6 +262,9 @@ Inode::ReadAt(off_t pos, uint8* buffer, size_t* _length)
 	}
 	MemoryDeleter deleter(extent_data);
 
+	const uint32 header_size = offsetof(btrfs_extent_data, inline_data);
+	if (item_size < header_size)
+		return B_BAD_DATA;
 
 	uint8 compression = extent_data->Compression();
 
@@ -278,14 +292,24 @@ Inode::ReadAt(off_t pos, uint8* buffer, size_t* _length)
 		ERROR("unknown extent type; %d\n", extent_data->Type());
 		return B_BAD_DATA;
 	}
+	if (diff < 0)
+		return B_BAD_DATA;
 
-	*_length = min_c(extent_data->Size() - diff, *_length);
+	// Never read past the end of the file
+	if ((uint64)*_length > (uint64)(Size() - pos))
+		*_length = Size() - pos;
+
 	if (compression == BTRFS_EXTENT_COMPRESS_NONE) {
-		const uint32 header_size = offsetof(btrfs_extent_data, inline_data);
 		if (item_size <= header_size)
 			return B_BAD_DATA;
 
 		uint32 max_data_len = item_size - header_size;
+
+		// Reading at or past the end of the inline data returns nothing
+		if (diff >= (off_t)max_data_len) {
+			*_length = 0;
+			return B_OK;
+		}
 
 		size_t bytes_to_copy = min_c(*_length, (size_t)(max_data_len - diff));
 
@@ -297,68 +321,42 @@ Inode::ReadAt(off_t pos, uint8* buffer, size_t* _length)
 		*_length = bytes_to_copy;
 		return B_OK;
 	} else if (compression == BTRFS_EXTENT_COMPRESS_ZLIB) {
-		char in[2048];
-		z_stream zStream = {
-			(Bytef*)in,		// next in
-			sizeof(in),		// avail in
-			0,				// total in
-			NULL,			// next out
-			0,				// avail out
-			0,				// total out
-			0,				// msg
-			0,				// state
-			Z_NULL,			// zalloc
-			Z_NULL,			// zfree
-			Z_NULL,			// opaque
-			0,				// data type
-			0,				// adler
-			0,				// reserved
-		};
+		if (item_size <= header_size)
+			return B_BAD_DATA;
 
-		int status;
-		ssize_t offset = 0;
-		uint32 inline_size = item_size - 13;
-		bool headerRead = false;
+		uint32 inline_size = item_size - header_size;
+
+		// Inflate into a kernel buffer of the uncompressed size, and only
+		// then copy the requested part to the caller.
+		uint64 uncompressedSize = extent_data->MemoryBytes();
+		if (uncompressedSize == 0 || uncompressedSize > 65536)
+			return B_BAD_DATA;
+		if (diff >= (off_t)uncompressedSize) {
+			*_length = 0;
+			return B_OK;
+		}
+
+		uint8* tempBuffer = new(std::nothrow) uint8[uncompressedSize];
+		if (tempBuffer == NULL)
+			return B_NO_MEMORY;
+		ArrayDeleter<uint8> bufferDeleter(tempBuffer);
+
+		z_stream zStream;
+		memset(&zStream, 0, sizeof(zStream));
+		zStream.next_in = (Bytef*)extent_data->inline_data;
+		zStream.avail_in = inline_size;
+		zStream.next_out = (Bytef*)tempBuffer;
+		zStream.avail_out = uncompressedSize;
 
 		TRACE("Inode::ReadAt(%" B_PRIdINO ") diff %" B_PRIdOFF " size %"
 			B_PRIuSIZE "\n", ID(), diff, item_size);
 
-		do {
-			ssize_t bytesRead = min_c(sizeof(in), inline_size - offset);
-			if (bytesRead <= 0) {
-				status = Z_STREAM_ERROR;
-				break;
-			}
-			memcpy(in, extent_data->inline_data + offset, bytesRead);
+		int status = inflateInit2(&zStream, 15);
+		if (status != Z_OK)
+			return B_ERROR;
 
-			zStream.avail_in = bytesRead;
-			zStream.next_in = (Bytef*)in;
-
-			if (!headerRead) {
-				headerRead = true;
-
-				zStream.avail_out = length;
-				zStream.next_out = (Bytef*)buffer;
-
-				status = inflateInit2(&zStream, 15);
-				if (status != Z_OK) {
-					return B_ERROR;
-				}
-			}
-
-			status = inflate(&zStream, Z_SYNC_FLUSH);
-			offset += bytesRead;
-			if (diff > 0) {
-				zStream.next_out -= max_c(bytesRead, diff);
-				diff -= max_c(bytesRead, diff);
-			}
-
-			if (zStream.avail_in != 0 && status != Z_STREAM_END) {
-				TRACE("Inode::ReadAt() didn't read whole block: %s\n",
-					zStream.msg);
-			}
-		} while (status == Z_OK);
-
+		status = inflate(&zStream, Z_FINISH);
+		size_t inflated = zStream.total_out;
 		inflateEnd(&zStream);
 
 		if (status != Z_STREAM_END) {
@@ -366,12 +364,19 @@ Inode::ReadAt(off_t pos, uint8* buffer, size_t* _length)
 			return B_BAD_DATA;
 		}
 
-		*_length = zStream.total_out;
+		size_t bytesToCopy = 0;
+		if (diff < (off_t)inflated)
+			bytesToCopy = min_c(*_length, inflated - (size_t)diff);
+
+		if (bytesToCopy > 0
+			&& user_memcpy(buffer, tempBuffer + diff, bytesToCopy) != B_OK) {
+			return B_BAD_ADDRESS;
+		}
+
+		*_length = bytesToCopy;
 
 	} else if (compression == BTRFS_EXTENT_COMPRESS_ZSTD) {
 #ifdef ZSTD_ENABLED
-		const uint32 header_size = offsetof(btrfs_extent_data, inline_data);
-
 		if (item_size <= header_size)
 			return B_BAD_DATA;
 

@@ -187,6 +187,9 @@ NodePreloader::PreloadOne(const char* dirPath)
 			// only interrested in files
 			continue;
 
+		if (fQuitRequested)
+			return;
+
 		Model* model = new Model(&ref, true);
 		if (model->InitCheck() == B_OK && model->IconFrom() == kUnknownSource) {
 			TTracker::WatchNode(model->NodeRef(),
@@ -217,6 +220,8 @@ NodePreloader::Preload()
 	BMessenger messenger(kTrackerSignature);
 	if (!messenger.IsValid()) {
 		// put out some message here!
+		fLock.Unlock();
+			// the destructor waits for it
 		return;
 	}
 
@@ -225,7 +230,8 @@ NodePreloader::Preload()
 	if (find_directory(B_BEOS_APPS_DIRECTORY, &path) == B_OK)
 		PreloadOne(path.Path());
 
-	if (find_directory(B_BEOS_PREFERENCES_DIRECTORY, &path) == B_OK)
+	if (!fQuitRequested
+		&& find_directory(B_BEOS_PREFERENCES_DIRECTORY, &path) == B_OK)
 		PreloadOne(path.Path());
 
 	fLock.Unlock();

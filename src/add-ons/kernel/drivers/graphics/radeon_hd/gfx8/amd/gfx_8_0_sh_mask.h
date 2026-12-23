@@ -24,6 +24,7 @@
  */
 
 #ifndef GFX_8_0_SH_MASK_H
+#define GFX_8_0_SH_MASK_H
 
 #define CB_COLOR_CONTROL__MODE__SHIFT 0x4
 #define CB_COLOR_CONTROL__ROP3__SHIFT 0x10

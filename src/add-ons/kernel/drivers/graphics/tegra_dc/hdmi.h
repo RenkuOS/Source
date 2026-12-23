@@ -61,6 +61,8 @@ struct hdmi_video {
 };
 
 void hdmi_set_video(const hdmi_video& video);
+void hdmi_wait_for_video();
+void hdmi_release_buffer(uint32 physical);
 
 struct tegra_dc_hdmi_status;
 void hdmi_get_status(tegra_dc_hdmi_status& status);

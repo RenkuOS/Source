@@ -177,10 +177,10 @@ BPicture::BPicture(BMessage* data)
 		fExtent->AddPicture(picture);
 	}
 
-	if (version == 0) {
-		// TODO: For now. We'll see if it's worth to support old style data
-		debugger("old style BPicture data is not supported");
-	} else if (version == 1) {
+	// TODO: For now. We'll see if it's worth to support old style data
+	// (version 0). The archive may come from another team, so a picture
+	// with data of another version stays empty instead of stopping the team.
+	if (version == 1) {
 		fExtent->ImportData(pictureData, size);
 
 //		swap_data(fExtent->fNewData, fExtent->fNewSize);
