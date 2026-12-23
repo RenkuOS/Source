@@ -1882,8 +1882,14 @@ CommitTransactionHandler::_WriteTextFile(const RelativePath& directoryPath,
 		return error;
 	}
 
+	// A short list would leave packages out at the next boot, and the file
+	// is renamed into place right after: it must be complete and on disk.
 	ssize_t bytesWritten = file.Write(content.String(),
 		content.Length());
+	if (bytesWritten >= 0 && bytesWritten != content.Length())
+		bytesWritten = B_IO_ERROR;
+	if (bytesWritten >= 0)
+		bytesWritten = file.Sync();
 	if (bytesWritten < 0) {
 		ERROR("CommitTransactionHandler::_WriteTextFile(): failed to write "
 			"file \"%s/%s\": %s\n", directoryPath.ToString().String(), fileName,
