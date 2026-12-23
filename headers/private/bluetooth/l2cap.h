@@ -231,6 +231,9 @@ typedef union {
 	uint32 extended_features;
 } _PACKED l2cap_information_rsp_data;
 
+/* extended features mask bits */
+#define L2CAP_FEATURE_FIXED_CHANNELS	0x00000080
+
 #endif
 
 #endif /* _L2CAP_H_ */

@@ -328,8 +328,15 @@ l2cap_handle_echo_rsp(L2capEndpoint* endpoint, uint8 ident, net_buffer* buffer, 
 
 
 static status_t
-l2cap_handle_info_req(HciConnection* conn, uint8 ident, net_buffer* buffer)
+l2cap_handle_info_req(HciConnection* conn, uint8 ident, net_buffer* buffer,
+	uint16 length)
 {
+	// the buffer may hold more commands: the type has to be in this one
+	if (length < sizeof(l2cap_information_req)) {
+		return send_l2cap_command_reject(conn, ident,
+			l2cap_command_reject::REJECTED_NOT_UNDERSTOOD, 0, 0, 0);
+	}
+
 	NetBufferHeaderReader<l2cap_information_req> command(buffer);
 	if (command.Status() != B_OK)
 		return ENOBUFS;
@@ -341,15 +348,9 @@ l2cap_handle_info_req(HciConnection* conn, uint8 ident, net_buffer* buffer)
 	switch (type) {
 		case l2cap_information_req::TYPE_CONNECTIONLESS_MTU:
 		case l2cap_information_req::TYPE_EXTENDED_FEATURES:
+		case l2cap_information_req::TYPE_FIXED_CHANNELS:
 			reply = make_l2cap_information_rsp(replyCode, type,
 				l2cap_information_rsp::RESULT_SUCCESS, L2CAP_MTU_DEFAULT);
-			break;
-
-		case l2cap_information_req::TYPE_FIXED_CHANNELS:
-			// none, as the extended features tell: not supported is the
-			// answer the specification expects
-			reply = make_l2cap_information_rsp(replyCode, type,
-				l2cap_information_rsp::RESULT_NOT_SUPPORTED, 0);
 			break;
 
 	    default:
@@ -626,7 +627,7 @@ l2cap_handle_signaling_command(HciConnection* connection, net_buffer* buffer)
 				break;
 
 			case L2CAP_INFORMATION_REQ:
-				l2cap_handle_info_req(connection, ident, buffer);
+				l2cap_handle_info_req(connection, ident, buffer, length);
 				break;
 
 			case L2CAP_INFORMATION_RSP:
