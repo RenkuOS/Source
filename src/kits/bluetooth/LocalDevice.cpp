@@ -502,8 +502,11 @@ LocalDevice::_ReadLinkKeys()
 {
 	uint8 bt_status = BT_ERROR;
 
-	BluetoothCommand<> LocalFeatures(OGF_CONTROL_BASEBAND,
-		OCF_READ_STORED_LINK_KEY);
+	BluetoothCommand<typed_command(hci_read_stored_link_key)>
+		LocalFeatures(OGF_CONTROL_BASEBAND, OCF_READ_STORED_LINK_KEY);
+	// all of them: the address is not used then
+	memset(&LocalFeatures->bdaddr, 0, sizeof(bdaddr_t));
+	LocalFeatures->all_keys_flag = 1;
 
 	BMessage request(BT_MSG_HANDLE_SIMPLE_REQUEST);
 	BMessage reply;
