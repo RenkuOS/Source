@@ -1,0 +1,16 @@
+SubDir HAIKU_TOP src tests add-ons kernel drivers bluetooth ;
+
+# The Realtek firmware parser of h2generic, built and run on the build host.
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel drivers bluetooth h2 h2generic ;
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons kernel drivers bluetooth
+	h2 h2generic ] ;
+
+# for SupportDefs.h and the error codes
+USES_BE_API on <build>rtlbt_firmware_test = true ;
+
+BuildPlatformMain <build>rtlbt_firmware_test
+	:
+	rtlbt_firmware_test.cpp
+	rtlbt_firmware.cpp
+	: $(HOST_LIBSTDC++) $(HOST_LIBSUPC++)
+;
