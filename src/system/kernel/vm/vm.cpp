@@ -4941,6 +4941,13 @@ vm_try_reserve_internal(int64& pool, uint32 resource,
 	TRACE(("try to reserve %" B_PRIuSIZE " bytes, %" B_PRIdOFF " left\n", amount, pool));
 
 	const size_t reserve = kMemoryReserveForPriority[priority];
+
+	// The sums below must not overflow: they turn negative then, any pool
+	// has more than that, and the request is granted. What cannot be added
+	// to itself and the reserve is more than there will ever be.
+	if (amount < 0 || amount > (INT64_MAX - (int64)reserve) / 2)
+		return B_NO_MEMORY;
+
 	const int64 amountPlusReserve = amount + reserve;
 
 	// Try with a read-lock and atomics first, but only if there's more than double
