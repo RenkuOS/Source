@@ -13,24 +13,12 @@
 #include <algorithm>
 #include <new>
 
-#include <NaturalCompare.h>
+#include <VersionCompare.h>
 
 #include "DebugSupport.h"
 
 
 static const char* const kVersionPartPlaceholder = "_";
-
-
-static int
-compare_version_part(const String& a, const String& b)
-{
-	if (a.IsEmpty())
-		return b.IsEmpty() ? 0 : -1;
-	if (b.IsEmpty())
-		return 1;
-
-	return BPrivate::NaturalCompare(a, b);
-}
 
 
 Version::Version()
@@ -101,35 +89,12 @@ Version::Create(const char* major, const char* minor, const char* micro,
 int
 Version::Compare(const Version& other) const
 {
-	int cmp = compare_version_part(fMajor, other.fMajor);
-	if (cmp != 0)
-		return cmp;
-
-	cmp = compare_version_part(fMinor, other.fMinor);
-	if (cmp != 0)
-		return cmp;
-
-	cmp = compare_version_part(fMicro, other.fMicro);
-	if (cmp != 0)
-		return cmp;
-
-	// The pre-version works differently: The empty string is greater than any
-	// non-empty string (e.g. "R1" is newer than "R1-rc2"). So we catch the
-	// empty string cases first.
-	if (fPreRelease.IsEmpty()) {
-		if (!other.fPreRelease.IsEmpty())
-			return 1;
-	} else if (other.fPreRelease.IsEmpty()) {
-		return -1;
-	} else {
-		// both are non-null -- compare normally
-		cmp = BPrivate::NaturalCompare(fPreRelease, other.fPreRelease);
-		if (cmp != 0)
-			return cmp;
-	}
-
-	return fRevision == other.fRevision
-		? 0 : (fRevision < other.fRevision ? -1 : 1);
+	// compare like the solver, so that what it installs resolves here
+	BPackageKit::BPrivate::VersionParts a
+		= { fMajor, fMinor, fMicro, fPreRelease, fRevision };
+	BPackageKit::BPrivate::VersionParts b = { other.fMajor, other.fMinor,
+		other.fMicro, other.fPreRelease, other.fRevision };
+	return BPackageKit::BPrivate::compare_versions(a, b);
 }
 
 
