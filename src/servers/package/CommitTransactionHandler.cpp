@@ -1620,9 +1620,15 @@ CommitTransactionHandler::_QueuePostInstallScripts()
 
 			// symlink to the script, named after the package as well, since
 			// scripts of different packages may have the same name
-			BString linkName;
-			linkName.SetToFormat("%s-%s",
-				package->RevisionedNameThrows().String(), scriptPath.Leaf());
+			// (Must not throw: the activation change has been applied.)
+			BString linkName = package->RevisionedName();
+			if (!linkName.IsEmpty())
+				linkName << '-' << scriptPath.Leaf();
+			if (linkName.IsEmpty()) {
+				ERROR("Can't queue script %s: out of memory\n",
+					scriptPath.Path());
+				continue;
+			}
 			BSymLink scriptLink;
 			scriptsDirectory.CreateSymLink(linkName, scriptPath.Path(),
 				&scriptLink);
