@@ -44,7 +44,8 @@ CreateNFS4Server(RPC::Server* serv)
 // Available options:
 //	hard		- retry requests until success
 //	soft		- retry requests no more than retrans times (default)
-//  timeo=X		- request time limit before next retransmission (default: 60s)
+//  timeo=X		- request time limit before next retransmission, in tenths
+//				  of a second like on Linux (default: 600, that is 60s)
 //	retrans=X	- retry requests X times (default: 5)
 //	ac			- use metadata cache (default)
 //	noac		- do not use metadata cache
@@ -112,7 +113,8 @@ ParseArguments(const char* _args, AddressResolver** address, char** _server,
 			conf->fRetryLimit = atoi(options);
 		} else if (strncmp(options, "timeo=", 6) == 0) {
 			options += strlen("timeo=");
-			conf->fRequestTimeout = atoi(options);
+			// in tenths of a second, like on Linux
+			conf->fRequestTimeout = sSecToBigTime(atoi(options)) / 10;
 		} else if (strcmp(options, "noac") == 0)
 			conf->fCacheMetadata = false;
 		else if (strcmp(options, "xattr-emu") == 0)
