@@ -7,17 +7,19 @@
  * HDMI0 of the Raspberry Pi 4 / 400 / CM4 under the Raspberry Pi UEFI
  * firmware, through the VideoCore firmware's "firmware KMS" property tags.
  *
- * The firmware keeps driving the display hardware and its video mode. The
- * driver owns a frame buffer of the output's size and has the firmware's
- * compositor (HVS) show it as a plane (SET_PLANE), above the frame buffer
- * the UEFI firmware booted with.
+ * The firmware keeps driving the display hardware. The driver owns a frame
+ * buffer, sets the monitor's preferred EDID timing (SET_TIMING) and has the
+ * firmware's compositor (HVS) show the buffer as a plane (SET_PLANE). After
+ * SET_TIMING the firmware no longer shows the frame buffer the UEFI firmware
+ * booted with, so the driver's plane must always be shown.
  *
- * The firmware never sets the response bit of SET_PLANE, so its answer says
- * nothing. The driver checks that its plane reached the compositor: the
- * display list of the HDMI0 channel changes. The compositor's registers are
- * only read, within the range the ACPI tables give for the GPU. If the check
- * fails (firmware KMS off, as with dtoverlay=upstream-pi4), the plane is
- * removed and the open fails, so app_server uses the framebuffer driver.
+ * The firmware never sets the response bit of SET_PLANE and SET_TIMING, so
+ * their answers say nothing. Before the first SET_TIMING the driver checks
+ * that its plane reached the compositor: the display list of the HDMI0
+ * channel changes. The compositor's registers are only read, within the
+ * range the ACPI tables give for the GPU. If the check fails (firmware KMS
+ * off, as with dtoverlay=upstream-pi4), nothing was changed for good and the
+ * open fails, so app_server uses the framebuffer driver.
  *
  * The driver implements the framebuffer driver's ioctls, so app_server uses
  * framebuffer.accelerant with it.
@@ -42,6 +44,7 @@
 #include <vesa_info.h>
 
 #include "acpi.h"
+#include "edid_timing.h"
 #include "utility.h"
 
 
@@ -52,8 +55,12 @@
 #define INFO(x...)	dprintf(DEVICE_NAME ": " x)
 
 
-// property tag
+// property tags
+static const uint32 kTagGetEdidBlockDisplay = 0x00030023;
+static const uint32 kTagGetDisplayConfig = 0x00040018;
 static const uint32 kTagSetPlane = 0x00048015;
+static const uint32 kTagSetTiming = 0x00048017;
+static const uint32 kTagSetDisplayPower = 0x00048019;
 
 // the firmware's display id of HDMI0, its first plane, above the firmware's
 // own frame buffer
@@ -78,6 +85,7 @@ static const uint32 kHvsDispStat2 = 0x68;		// count 2: 19:14
 static const uint32 kHvsUsed = 0x6c;
 
 static const bigtime_t kPlaneTimeout = 150000;
+static const bigtime_t kTimingTimeout = 500000;
 
 
 struct firmware_plane {
@@ -241,7 +249,7 @@ map_compositor()
 
 
 /*!	Sends a tag that the firmware never answers with the response bit set
-	(SET_PLANE): only the message's status counts.
+	(SET_PLANE, SET_TIMING): only the message's status counts.
 */
 static status_t
 call_unanswered(uint32 tag, const void* value, uint32 size)
@@ -298,6 +306,42 @@ remove_plane()
 }
 
 
+/*!	Reads the base EDID block and, if there is one, the first extension. */
+static size_t
+read_edid(uint8* edid)
+{
+	size_t length = 0;
+	for (uint32 block = 0; block < 2; block++) {
+		// block number, status (0: read), 128 bytes
+		uint32 values[2 + 32] = { block, kDisplay };
+		if (sMailbox->property(kTagGetEdidBlockDisplay, values,
+				B_COUNT_OF(values)) != B_OK || values[1] != 0
+			|| !valid_edid_block((uint8*)&values[2], block == 0)) {
+			break;
+		}
+		memcpy(edid + block * 128, &values[2], 128);
+		length += 128;
+		if (edid[126] == 0)
+			break;
+	}
+	return length;
+}
+
+
+/*!	The highest pixel clock (kHz) HDMI0 can send, as the firmware says. */
+static uint32
+max_pixel_clock()
+{
+	// the firmware answers four words: HDMI0, HDMI1 and two unused
+	uint32 limits[4] = {};
+	if (sMailbox->property(kTagGetDisplayConfig, limits, 4) == B_OK
+		&& limits[0] >= 25000000) {
+		return limits[0] / 1000;
+	}
+	return DEFAULT_MAX_PIXEL_CLOCK;
+}
+
+
 //	#pragma mark - frame buffer
 
 
@@ -342,8 +386,8 @@ create_buffer(display_info& info, size_t size)
 }
 
 
-/*!	Takes HDMI0 over: buffer, plane, console. Fails without a change if
-	the firmware does not show the plane.
+/*!	Takes HDMI0 over: buffer, plane, the monitor's timing, the console.
+	Fails without a lasting change unless the firmware showed the plane.
 */
 static status_t
 take_over(display_info& info)
@@ -354,9 +398,17 @@ take_over(display_info& info)
 		return B_DEVICE_NOT_FOUND;
 	}
 
-	// the output's current mode
-	uint32 width, height;
-	channel_size(channel, width, height);
+	uint8 edid[256];
+	size_t edidLength = read_edid(edid);
+	uint32 maxClock = max_pixel_clock();
+	firmware_timing timing;
+	if (!preferred_edid_timing(edid, edidLength, maxClock, timing)) {
+		ERROR("no EDID timing for HDMI0 up to %" B_PRIu32 " kHz\n", maxClock);
+		return B_DEV_NOT_READY;
+	}
+	timing.display = kDisplay;
+	uint32 width = timing.hdisplay;
+	uint32 height = timing.vdisplay;
 
 	status_t status = create_buffer(info, (size_t)width * height * 4);
 	if (status != B_OK) {
@@ -365,7 +417,10 @@ take_over(display_info& info)
 		return status;
 	}
 
-	// The display list has to change, or firmware KMS is off.
+	// Show the plane over the current mode first: its display list has to
+	// change, or firmware KMS is off and the boot frame buffer stays.
+	uint32 outputWidth, outputHeight;
+	channel_size(channel, outputWidth, outputHeight);
 	uint32 list = display_list(channel);
 	wait_frames(channel, 2);
 	if (display_list(channel) != list) {
@@ -374,7 +429,8 @@ take_over(display_info& info)
 		info.buffer_area = -1;
 		return B_NOT_SUPPORTED;
 	}
-	status = show_plane(info.buffer_physical, width, height, width, height);
+	status = show_plane(info.buffer_physical, width, height, outputWidth,
+		outputHeight);
 	bigtime_t timeout = system_time() + kPlaneTimeout;
 	while (status == B_OK && display_list(channel) == list
 		&& system_time() < timeout) {
@@ -390,18 +446,82 @@ take_over(display_info& info)
 		return B_NOT_SUPPORTED;
 	}
 
+	// From here on the firmware no longer shows the boot frame buffer: the
+	// plane is all there is, so the driver stays even if a check fails.
+	bigtime_t start = system_time();
+	status = call_unanswered(kTagSetTiming, &timing, sizeof(timing));
+	bigtime_t timingTime = system_time() - start;
+	uint32 power[2] = { kDisplay, 1 };
+	if (status == B_OK
+		&& sMailbox->property(kTagSetDisplayPower, power, 2) != B_OK) {
+		ERROR("SET_DISPLAY_POWER not answered\n");
+	}
+
+	// the channel may be off for a moment while the output changes
+	timeout = system_time() + kTimingTimeout;
+	outputWidth = outputHeight = 0;
+	while (system_time() < timeout) {
+		channel = hdmi0_channel();
+		if (channel >= 0) {
+			channel_size(channel, outputWidth, outputHeight);
+			if (outputWidth == width && outputHeight == height)
+				break;
+		}
+		snooze(10000);
+	}
+	if (outputWidth != width || outputHeight != height) {
+		ERROR("SET_TIMING (%s) gave %" B_PRIu32 "x%" B_PRIu32 ", not %"
+			B_PRIu32 "x%" B_PRIu32 "\n", strerror(status), outputWidth,
+			outputHeight, width, height);
+	}
+
+	// SET_TIMING emptied the channel's display list; the plane refills it,
+	// scaled if the output did not get the size asked for
+	if (outputWidth == 0 || outputHeight == 0) {
+		outputWidth = width;
+		outputHeight = height;
+	}
+	status = show_plane(info.buffer_physical, width, height, outputWidth,
+		outputHeight);
+	timeout = system_time() + kPlaneTimeout;
+	while (status == B_OK && channel >= 0 && display_list(channel) == 0
+		&& system_time() < timeout) {
+		snooze(5000);
+	}
+	if (status != B_OK || channel < 0 || display_list(channel) == 0) {
+		ERROR("the plane is not shown after SET_TIMING: %s\n",
+			strerror(status));
+	}
 	info.shown = true;
-	INFO("HDMI0 shows a %" B_PRIu32 "x%" B_PRIu32 " plane, channel %" B_PRId32
-		"\n", width, height, channel);
+
+	INFO("HDMI0 %" B_PRIu32 "x%" B_PRIu32 " at %u Hz (%" B_PRIu32
+		" kHz, code %u, flags %#" B_PRIx32 "), SET_TIMING %" B_PRId64
+		" µs, channel %" B_PRId32 "\n", width, height, timing.vrefresh,
+		timing.clock, timing.video_id_code, timing.flags, timingTime,
+		channel);
 
 	frame_buffer_update((addr_t)info.buffer, width, height, 32, width * 4);
 
 	vesa_shared_info& sharedInfo = *info.shared_info;
 	display_mode& mode = sharedInfo.current_mode;
+	mode.timing.pixel_clock = timing.clock;
+	mode.timing.h_display = timing.hdisplay;
+	mode.timing.h_sync_start = timing.hsync_start;
+	mode.timing.h_sync_end = timing.hsync_end;
+	mode.timing.h_total = timing.htotal;
+	mode.timing.v_display = timing.vdisplay;
+	mode.timing.v_sync_start = timing.vsync_start;
+	mode.timing.v_sync_end = timing.vsync_end;
+	mode.timing.v_total = timing.vtotal;
+	mode.timing.flags = ((timing.flags & 1) != 0 ? B_POSITIVE_HSYNC : 0)
+		| ((timing.flags & 2) != 0 ? B_POSITIVE_VSYNC : 0);
 	mode.space = B_RGB32;
 	mode.virtual_width = width;
 	mode.virtual_height = height;
 	sharedInfo.bytes_per_row = width * 4;
+	// No EDID for app_server yet: it would pick the framebuffer
+	// accelerant's mode closest to the EDID timing, a generic one with
+	// another refresh rate (95 Hz for a 60 Hz 1920x1080 monitor).
 	return B_OK;
 }
 
@@ -557,11 +677,9 @@ extern "C" void
 uninit_driver(void)
 {
 	if (sInfo.shown) {
-		// back to the UEFI frame buffer, which is still shown below
-		frame_buffer_boot_info* bootInfo = (frame_buffer_boot_info*)
-			get_boot_item(FRAME_BUFFER_BOOT_INFO, NULL);
-		frame_buffer_update(bootInfo->frame_buffer, bootInfo->width,
-			bootInfo->height, bootInfo->depth, bootInfo->bytes_per_row);
+		// The firmware has nothing else to show; the screen stays black
+		// until the next driver or reboot.
+		frame_buffer_update(0, 0, 0, 0, 0);
 		remove_plane();
 		int32 channel = hdmi0_channel();
 		if (channel >= 0)
