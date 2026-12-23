@@ -11,11 +11,13 @@
 #include "MIMEManager.h"
 
 #include <stdio.h>
+#include <string.h>
 #include <string>
 
 #include <Bitmap.h>
 #include <Message.h>
 #include <Messenger.h>
+#include <MimeType.h>
 #include <Path.h>
 #include <RegistrarDefs.h>
 #include <String.h>
@@ -34,6 +36,7 @@
 using namespace std;
 using namespace BPrivate;
 using BPrivate::Storage::Mime::MimeSnifferAddonManager;
+using BPrivate::Storage::Mime::is_valid_type;
 using BPrivate::Storage::Mime::TextSnifferAddon;
 
 
@@ -111,6 +114,16 @@ MIMEManager::MessageReceived(BMessage *message)
 {
 	BMessage reply;
 	status_t err;
+
+	// The type comes from any application: check it once for all requests.
+	const char* requestType;
+	if (message->FindString("type", &requestType) == B_OK
+		&& !is_valid_type(requestType)) {
+		reply.what = B_REG_RESULT;
+		reply.AddInt32("result", B_BAD_VALUE);
+		message->SendReply(&reply, this);
+		return;
+	}
 
 	switch (message->what) {
 		case B_REG_MIME_SET_PARAM:

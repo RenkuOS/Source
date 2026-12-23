@@ -10,12 +10,25 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 	on $(architectureObject) {
 		local architecture = $(TARGET_PACKAGING_ARCH) ;
 
+		# arm64 has its own memchr, memmove (memcpy.S), strlen and strnlen
+		# in posix/string/arch/arm64.
+		local memchrSource = memchr.c ;
+		local memmoveSource = memmove.c ;
+		local strlenSource = strlen.c ;
+		local strnlenSource = strnlen.c ;
+		if $(TARGET_ARCH) = arm64 {
+			memchrSource = ;
+			memmoveSource = ;
+			strlenSource = ;
+			strnlenSource = ;
+		}
+
 		MergeObject <$(architecture)>posix_musl_string.o :
 			index.c
 			memccpy.c
-			memchr.c
+			$(memchrSource)
 			memmem.c
-			memmove.c
+			$(memmoveSource)
 			memrchr.c
 			stpcpy.c
 			stpncpy.c
@@ -26,9 +39,9 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			strcspn.c
 			strlcat.c
 			strlcpy.c
-			strlen.c
+			$(strlenSource)
 			strncat.c
-			strnlen.c
+			$(strnlenSource)
 			strpbrk.c
 			strspn.c
 			strstr.c

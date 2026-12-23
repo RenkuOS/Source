@@ -8,6 +8,21 @@
  */
 
 
+#define MULTI_MAX_BUFFER_LIST 32
+	// Fixed arrays for B_MULTI_GET_BUFFERS: the media add-on asks for at
+	// most 32 buffers.
+#define MULTI_MAX_CHANNEL_LIST 128
+	// The channel descriptions B_MULTI_GET_DESCRIPTION returns at most, as
+	// many as the media add-on asks for: the drivers copy all theirs (up to
+	// 128 for echo) if the caller asked for as many.
+#define MULTI_MAX_LIST_ITEMS 4096
+	// The most controls or mix values a caller may ask for: keeps the
+	// allocation size from overflowing on 32 bit.
+#define MULTI_MIN_CONTROL_LIST 128
+	// The drivers write all their controls (up to 128, MULTI_MAX_CONTROLS
+	// of hda) whatever control_count says.
+
+
 static status_t
 multi_audio_control_generic(cookie_type* cookie, uint32 op, void* arg, size_t len)
 {
@@ -16,33 +31,43 @@ multi_audio_control_generic(cookie_type* cookie, uint32 op, void* arg, size_t le
 		case B_MULTI_GET_DESCRIPTION:
 		{
 			multi_description description;
-			multi_channel_info channels[16];
+			multi_channel_info* channels;
 			multi_channel_info* originalChannels;
+			int32 channelCount;
 
 			if (user_memcpy(&description, arg, sizeof(multi_description))
 					!= B_OK)
 				return B_BAD_ADDRESS;
+			// The VFS only checks arg itself.
+			if (!IS_USER_ADDRESS(description.channels))
+				return B_BAD_ADDRESS;
 
 			// All request_channel_count entries are copied back, also those
-			// the driver did not fill in: they must not carry kernel stack.
-			memset(channels, 0, sizeof(channels));
+			// the driver did not fill in: they are cleared. The whole list
+			// is there, whatever the caller asked for.
+			channels = (multi_channel_info*)calloc(MULTI_MAX_CHANNEL_LIST,
+				sizeof(multi_channel_info));
+			if (channels == NULL)
+				return B_NO_MEMORY;
 			originalChannels = description.channels;
 			description.channels = channels;
 			if (description.request_channel_count < 0)
 				description.request_channel_count = 0;
-			if (description.request_channel_count > 16)
-				description.request_channel_count = 16;
+			if (description.request_channel_count > MULTI_MAX_CHANNEL_LIST)
+				description.request_channel_count = MULTI_MAX_CHANNEL_LIST;
+			channelCount = description.request_channel_count;
 
 			status = get_description(cookie, &description);
-			if (status != B_OK)
-				return status;
-
-			description.channels = originalChannels;
-			if (user_memcpy(arg, &description, sizeof(multi_description))
-					!= B_OK)
-				return B_BAD_ADDRESS;
-			return user_memcpy(originalChannels, channels,
-				sizeof(multi_channel_info) * description.request_channel_count);
+			if (status == B_OK) {
+				description.channels = originalChannels;
+				if (user_memcpy(arg, &description, sizeof(multi_description))
+						!= B_OK
+					|| user_memcpy(originalChannels, channels,
+						sizeof(multi_channel_info) * channelCount) != B_OK)
+					status = B_BAD_ADDRESS;
+			}
+			free(channels);
+			return status;
 		}
 
 		case B_MULTI_GET_ENABLED_CHANNELS:
@@ -105,14 +130,25 @@ multi_audio_control_generic(cookie_type* cookie, uint32 op, void* arg, size_t le
 			multi_mix_control_info info;
 			multi_mix_control* original_controls;
 			size_t allocSize;
+			size_t kernelCount;
+			int32 userCount;
 			multi_mix_control *controls;
 
 			if (user_memcpy(&info, arg, sizeof(multi_mix_control_info)) != B_OK)
 				return B_BAD_ADDRESS;
+			userCount = info.control_count;
+			if (userCount < 0 || userCount > MULTI_MAX_LIST_ITEMS)
+				return B_BAD_VALUE;
 
+			// The driver writes all its controls, so the kernel buffer holds
+			// at least as many as a driver has, and the caller only gets
+			// them if they fit in its own buffer.
+			kernelCount = userCount < MULTI_MIN_CONTROL_LIST
+				? MULTI_MIN_CONTROL_LIST : userCount;
 			original_controls = info.controls;
-			allocSize = sizeof(multi_mix_control) * info.control_count;
-			controls = (multi_mix_control *)malloc(allocSize);
+			allocSize = sizeof(multi_mix_control) * userCount;
+			controls = (multi_mix_control *)calloc(kernelCount,
+				sizeof(multi_mix_control));
 			if (controls == NULL)
 				return B_NO_MEMORY;
 
@@ -122,15 +158,21 @@ multi_audio_control_generic(cookie_type* cookie, uint32 op, void* arg, size_t le
 				return B_BAD_ADDRESS;
 			}
 			info.controls = controls;
+			info.control_count = kernelCount;
 
 			status = list_mix_controls(cookie, &info);
+			if (status == B_OK && (info.control_count < 0
+					|| info.control_count > userCount)) {
+				status = B_BAD_VALUE;
+			}
 			if (status != B_OK) {
 				free(controls);
 				return status;
 			}
 
 			info.controls = original_controls;
-			status = user_memcpy(info.controls, controls, allocSize);
+			status = user_memcpy(info.controls, controls,
+				sizeof(multi_mix_control) * info.control_count);
 			if (status == B_OK)
 				status = user_memcpy(arg, &info, sizeof(multi_mix_control_info));
 			if (status != B_OK)
@@ -150,6 +192,9 @@ multi_audio_control_generic(cookie_type* cookie, uint32 op, void* arg, size_t le
 
 			if (user_memcpy(&info, arg, sizeof(multi_mix_value_info)) != B_OK)
 				return B_BAD_ADDRESS;
+
+			if (info.item_count < 0 || info.item_count > MULTI_MAX_LIST_ITEMS)
+				return B_BAD_VALUE;
 
 			original_values = info.values;
 			allocSize = sizeof(multi_mix_value) * info.item_count;
@@ -189,6 +234,9 @@ multi_audio_control_generic(cookie_type* cookie, uint32 op, void* arg, size_t le
 			if (user_memcpy(&info, arg, sizeof(multi_mix_value_info)) != B_OK)
 				return B_BAD_ADDRESS;
 
+			if (info.item_count < 0 || info.item_count > MULTI_MAX_LIST_ITEMS)
+				return B_BAD_VALUE;
+
 			original_values = info.values;
 			allocSize = sizeof(multi_mix_value) * info.item_count;
 			values = (multi_mix_value *)malloc(allocSize);
@@ -225,17 +273,30 @@ multi_audio_control_generic(cookie_type* cookie, uint32 op, void* arg, size_t le
 			{
 				buffer_desc **original_playback_descs = list.playback_buffers;
 				buffer_desc **original_record_descs = list.record_buffers;
+				int32 playbackBuffers = list.request_playback_buffers;
+				int32 recordBuffers = list.request_record_buffers;
 
-				buffer_desc *playback_descs[list.request_playback_buffers];
-				buffer_desc *record_descs[list.request_record_buffers];
+				// The rows are the caller's: the drivers write to them with
+				// user_memcpy(). Some drivers fill more buffers than asked
+				// for; the rows the caller did not give stay NULL.
+				buffer_desc *playback_descs[MULTI_MAX_BUFFER_LIST];
+				buffer_desc *record_descs[MULTI_MAX_BUFFER_LIST];
+				memset(playback_descs, 0, sizeof(playback_descs));
+				memset(record_descs, 0, sizeof(record_descs));
+
+				if (playbackBuffers < 0
+					|| playbackBuffers > MULTI_MAX_BUFFER_LIST
+					|| recordBuffers < 0
+					|| recordBuffers > MULTI_MAX_BUFFER_LIST)
+					return B_BAD_VALUE;
 
 				if (!IS_USER_ADDRESS(list.playback_buffers)
 					|| user_memcpy(playback_descs, list.playback_buffers,
-						sizeof(buffer_desc*) * list.request_playback_buffers)
+						sizeof(buffer_desc*) * playbackBuffers)
 						< B_OK
 					|| !IS_USER_ADDRESS(list.record_buffers)
 					|| user_memcpy(record_descs, list.record_buffers,
-						sizeof(buffer_desc*) * list.request_record_buffers)
+						sizeof(buffer_desc*) * recordBuffers)
 						< B_OK) {
 					return B_BAD_ADDRESS;
 				}
@@ -251,10 +312,10 @@ multi_audio_control_generic(cookie_type* cookie, uint32 op, void* arg, size_t le
 
 				if (user_memcpy(arg, &list, sizeof(multi_buffer_list)) < B_OK
 					|| user_memcpy(original_playback_descs, playback_descs,
-						sizeof(buffer_desc*) * list.request_playback_buffers)
+						sizeof(buffer_desc*) * playbackBuffers)
 						< B_OK
 					|| user_memcpy(original_record_descs, record_descs,
-						sizeof(buffer_desc*) * list.request_record_buffers)
+						sizeof(buffer_desc*) * recordBuffers)
 						< B_OK) {
 					status = B_BAD_ADDRESS;
 				}

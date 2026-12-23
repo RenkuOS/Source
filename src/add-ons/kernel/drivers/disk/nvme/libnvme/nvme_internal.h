@@ -91,6 +91,18 @@
 #define NVME_QUIRK_DELAY_AFTER_RDY	0x8
 
 /*
+ * Some controllers stop completing commands after autonomous power state
+ * transitions: do not enable APST on them.
+ */
+#define NVME_QUIRK_NO_APST		0x10
+
+/*
+ * Some controllers lose completions, or hang, when their PCIe link saves power
+ * (Active State Power Management): switch that off for them.
+ */
+#define NVME_QUIRK_NO_ASPM		0x20
+
+/*
  * Queues may consist of a contiguous block of physical
  * memory or optionally a non-contiguous set of physical
  * memory pages (defined by a Physical Region Pages List)

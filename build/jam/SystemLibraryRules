@@ -238,6 +238,9 @@ rule TargetKernelLibgcc asPath
 	# Invoking with <asPath> = true will return the full library path.
 
 	if $(TARGET_PLATFORM) = haiku {
+		if $(TARGET_KERNEL_ARCH) = ppc && $(TARGET_BOOT_LIBGCC) {
+			return $(TARGET_BOOT_LIBGCC) ;
+		}
 		if $(TARGET_KERNEL_ARCH) = arm && $(TARGET_BOOT_LIBGCC) {
 			# use the libgcc.a built by the cross-compiler, the prebuilt
 			# libgcc-kernel.a requires a VFP with 32 double registers
@@ -267,6 +270,9 @@ rule TargetBootLibgcc architecture : asPath
 	# Invoking with <asPath> = true will return the full library path.
 
 	if $(TARGET_PLATFORM) = haiku {
+		if $(architecture) = ppc && $(TARGET_BOOT_LIBGCC) {
+			return $(TARGET_BOOT_LIBGCC) ;
+		}
 		if $(architecture) = x86_64 {
 			if $(TARGET_BOOT_PLATFORM) = efi {
 				# we need to use the 64-bit libgcc.a built by the cross-compiler

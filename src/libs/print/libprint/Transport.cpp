@@ -20,6 +20,11 @@
 using namespace std;
 
 
+// What a transport add-on sets the message to when it returns no stream
+// because the user cancelled, or because it has already told the user why.
+static const uint32 kTransportStatusCancel = 'canc';
+
+
 TransportException::TransportException(const string& what)
 	:
 	fWhat(what)
@@ -40,7 +45,8 @@ Transport::Transport(const PrinterData *printerData)
 	fInitTransport(0),
 	fExitTransport(0),
 	fDataStream(0),
-	fAbort(false)
+	fAbort(false),
+	fCanceled(false)
 {
 	const directory_which paths[] = {
 		B_USER_NONPACKAGED_ADDONS_DIRECTORY,
@@ -94,10 +100,11 @@ Transport::Transport(const PrinterData *printerData)
 		BMessage *msg = new BMessage('TRIN');
 		msg->AddString("printer_file", spool_path.c_str());
 		fDataStream = (*fInitTransport)(msg);
-		delete msg;
 		if (fDataStream == 0) {
 			SetLastError("init_transport failed.");
+			fCanceled = msg->what == kTransportStatusCancel;
 		}
+		delete msg;
 	}
 }
 
@@ -134,6 +141,14 @@ Transport::IsPrintToFileCanceled() const
 	// even after user filepanel cancellation!
 	BFile* file = dynamic_cast<BFile*>(fDataStream);
 	return file != NULL && file->InitCheck() != B_OK;
+}
+
+
+bool
+Transport::IsCanceled() const
+{
+	// The transport add-on has dealt with the user, there is nothing to report
+	return fCanceled;
 }
 
 

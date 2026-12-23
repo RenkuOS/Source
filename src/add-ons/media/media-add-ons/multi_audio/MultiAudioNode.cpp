@@ -373,6 +373,7 @@ MultiAudioNode::MultiAudioNode(BMediaAddOn* addon, const char* name,
 	fQuitThread(0),
 	fThread(-1),
 	fDeviceGone(0),
+	fPluggedIn(false),
 	fQuitPresence(0),
 	fPresenceThread(-1),
 	fDevice(device),
@@ -731,6 +732,9 @@ MultiAudioNode::NodeRegistered()
 
 	SetPriority(B_REAL_TIME_PRIORITY);
 	Run();
+
+	if (fPluggedIn)
+		_ReportDevicePresence(true);
 }
 
 
@@ -3251,6 +3255,11 @@ MultiAudioNode::_ReportDevicePresence(bool present)
 	BMessage info;
 	info.AddBool("device_present", present);
 	info.AddString("device_path", fDevice->Path());
+	// Headphones that are plugged in, for the first time or again, are
+	// where the user wants to hear the sound: the media server makes the
+	// device the default output, as if it had been chosen.
+	if (present && fDevice->Description().output_channel_count > 0)
+		info.AddBool("plugged_in", true);
 	ReportError(B_NODE_IN_DISTRESS, &info);
 }
 

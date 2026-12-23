@@ -39,6 +39,8 @@ public:
 
 	virtual status_t GetMaxBusDevices(int32& count) = 0;
 
+	virtual status_t GetBusRange(uint8& startBus, uint8& endBus);
+
 	virtual status_t GetRange(uint32 index, pci_resource_range* range);
 
 	virtual status_t Finalize() final;
@@ -114,6 +116,8 @@ public:
 		uint16 offset, uint8 size, uint32 value) final;
 
 	status_t GetMaxBusDevices(int32& count) final;
+
+	status_t GetBusRange(uint8& startBus, uint8& endBus) final;
 
 	status_t GetRange(uint32 index, pci_resource_range* range) final;
 

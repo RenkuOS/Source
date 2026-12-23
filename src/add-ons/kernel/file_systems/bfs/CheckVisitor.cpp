@@ -80,9 +80,16 @@ CheckVisitor::StartBitmapPass()
 	if (!GetVolume()->Indices().IsZero())
 		flags |= VISIT_INDICES;
 
-	Start(flags);
+	status_t status = Start(flags);
+	if (status != B_OK) {
+		Stop();
+		free(fCheckBitmap);
+		fCheckBitmap = NULL;
+		recursive_lock_unlock(&GetVolume()->Allocator().Lock());
+		GetVolume()->GetJournal(0)->Unlock(NULL, true);
+	}
 
-	return B_OK;
+	return status;
 }
 
 
@@ -178,7 +185,11 @@ CheckVisitor::StartIndexPass()
 		return status;
 	}
 
-	Start(VISIT_REGULAR);
+	status = Start(VISIT_REGULAR);
+	if (status != B_OK) {
+		Control().status = status;
+		return status;
+	}
 	return Next();
 }
 
@@ -349,7 +360,8 @@ CheckVisitor::OpenInodeFailed(status_t reason, ino_t id, Inode* parent,
 		strcpy(Control().name, "(node has no name)");
 
 	Control().inode = id;
-	Control().errors = BFS_COULD_NOT_OPEN;
+	Control().mode = 0;
+	Control().errors |= BFS_COULD_NOT_OPEN;
 
 	// TODO: check other error codes; B_IO_ERROR might be a temporary
 	// issue, so it should be guarded by a force mode
@@ -366,6 +378,16 @@ CheckVisitor::OpenInodeFailed(status_t reason, ino_t id, Inode* parent,
 	}
 
 	return B_OK;
+}
+
+
+status_t
+CheckVisitor::OpenRemovedInodeFailed(status_t reason, Inode* inode)
+{
+	// The thread that frees the inode waits for the journal, and frees the
+	// inode's blocks once we are done. If they were not in our bitmap, a repair
+	// would free them first, and they could be in use again by then.
+	return _CheckInodeBlocks(inode, NULL);
 }
 
 
@@ -767,6 +789,11 @@ CheckVisitor::_AddInodeToIndex(Inode* inode)
 			if (inode->ReadAttribute(index->name, B_ANY_TYPE, 0, key,
 					&keyLength) == B_OK) {
 				status = tree->Insert(transaction, key, keyLength, inode->ID());
+				if (status == B_BAD_VALUE) {
+					// Too short for this index (see
+					// BPlusTree::_IsValidKeyLength()): not indexed
+					status = B_OK;
+				}
 			}
 		}
 

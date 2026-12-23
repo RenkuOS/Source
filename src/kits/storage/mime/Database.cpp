@@ -34,6 +34,9 @@
 #include <mime/DatabaseLocation.h>
 #include <storage_support.h>
 
+#include "../sniffer/Parser.h"
+#include "../sniffer/Rule.h"
+
 
 //#define DBG(x) x
 #define DBG(x)
@@ -115,7 +118,8 @@ Database::InitCheck() const
 status_t
 Database::Install(const char *type)
 {
-	if (type == NULL)
+	// The type is used as a path in the database.
+	if (!is_valid_type(type))
 		return B_BAD_VALUE;
 
 	BEntry entry;
@@ -162,6 +166,8 @@ Database::Delete(const char *type)
 		if (directory.InitCheck() == B_OK) {
 			size_t length = strlen(type);
 			char subType[B_PATH_NAME_LENGTH];
+			if (length + 1 + B_FILE_NAME_LENGTH > sizeof(subType))
+				return B_NAME_TOO_LONG;
 			memcpy(subType, type, length);
 			subType[length++] = '/';
 
@@ -200,17 +206,20 @@ Database::_SetStringValue(const char *type, int32 what, const char* attribute,
 	if (type == NULL || value == NULL || length >= maxLength)
 		return B_BAD_VALUE;
 
+	// leave room for the terminating NUL, the attribute might lack it
 	char oldValue[maxLength];
-	status_t status = fLocation->ReadAttribute(type, attribute, oldValue,
-		maxLength, attributeType);
-	if (status >= B_OK && !strcmp(value, oldValue)) {
+	ssize_t bytesRead = fLocation->ReadAttribute(type, attribute, oldValue,
+		maxLength - 1, attributeType);
+	if (bytesRead >= 0)
+		oldValue[bytesRead] = '\0';
+	if (bytesRead >= 0 && !strcmp(value, oldValue)) {
 		// nothing has changed, no need to write back the data
 		return B_OK;
 	}
 
 	bool didCreate = false;
-	status = fLocation->WriteAttribute(type, attribute, value, length + 1,
-		attributeType, &didCreate);
+	status_t status = fLocation->WriteAttribute(type, attribute, value,
+		length + 1, attributeType, &didCreate);
 
 	if (status == B_OK) {
 		if (didCreate)
@@ -579,6 +588,14 @@ Database::SetSnifferRule(const char *type, const char *rule)
 	if (type == NULL || rule == NULL)
 		return B_BAD_VALUE;
 
+	// Don't store a rule that doesn't parse.
+	{
+		Sniffer::Rule parsedRule;
+		status_t status = Sniffer::parse(rule, &parsedRule);
+		if (status != B_OK)
+			return status;
+	}
+
 	bool didCreate = false;
 	status_t status = fLocation->WriteAttribute(type, kSnifferRuleAttr, rule,
 		strlen(rule) + 1, kSnifferRuleType, &didCreate);
@@ -618,8 +635,15 @@ Database::SetSupportedTypes(const char *type, const BMessage *types, bool fullSy
 	if (type == NULL || types == NULL)
 		return B_BAD_VALUE;
 
-	// Install the types
+	// Each supported type is installed as a path in the database: refuse the
+	// whole list if any of them can't be, before anything is written.
 	const char *supportedType;
+	for (int32 i = 0; types->FindString("types", i, &supportedType) == B_OK; i++) {
+		if (!is_valid_type(supportedType))
+			return B_BAD_VALUE;
+	}
+
+	// Install the types
 	for (int32 i = 0; types->FindString("types", i, &supportedType) == B_OK; i++) {
 		if (!fLocation->IsInstalled(supportedType)) {
 			if (Install(supportedType) != B_OK)

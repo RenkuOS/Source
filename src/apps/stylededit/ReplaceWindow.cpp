@@ -77,7 +77,7 @@ ReplaceWindow::ReplaceWindow(BRect frame, BHandler* _handler,
 
 	fReplaceButton->MakeDefault(true);
 
-	fHandler = _handler;
+	fTarget = BMessenger(_handler);
 
 	const char* searchtext = searchString->String();
 	const char* replacetext = replaceString->String();
@@ -160,8 +160,7 @@ ReplaceWindow::DispatchMessage(BMessage* message, BHandler* handler)
 bool
 ReplaceWindow::QuitRequested()
 {
-	BMessenger messenger(fHandler);
-	messenger.SendMessage(MSG_REPLACE_WINDOW_QUIT);
+	fTarget.SendMessage(MSG_REPLACE_WINDOW_QUIT);
 
 	return true;
 }
@@ -190,7 +189,7 @@ ReplaceWindow::_SendMessage(uint32 what)
 	message.AddBool("backsearch", fBackSearchBox->Value() == B_CONTROL_ON);
 	message.AddBool("allwindows", fAllWindowsBox->Value() == B_CONTROL_ON);
 
-	fHandler->Looper()->PostMessage(&message, fHandler);
+	fTarget.SendMessage(&message);
 
 	PostMessage(MSG_HIDE_WINDOW);
 }

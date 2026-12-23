@@ -2,6 +2,19 @@ SubDir HAIKU_TOP src apps codycam ;
 
 UsePrivateHeaders shared ;
 
+# The web stream can speak HTTPS when OpenSSL is there
+local sslLibraries ;
+if [ FIsBuildFeatureEnabled openssl ] {
+	SubDirC++Flags -DOPENSSL_ENABLED -DOPENSSL_API_COMPAT=30000
+		-DOPENSSL_NO_DEPRECATED=1 ;
+	UseBuildFeatureHeaders openssl ;
+	Includes [ FGristFiles WebStreamServer.cpp ]
+		: [ BuildFeatureAttribute openssl : headers ] ;
+		# Dependency needed to trigger downloading/unzipping the package
+		# before compiling the files.
+	sslLibraries = [ BuildFeatureAttribute openssl : libraries ] ;
+}
+
 Application CodyCam :
 	CodyCam.cpp
 	FileUploadClient.cpp
@@ -10,7 +23,9 @@ Application CodyCam :
 	SftpClient.cpp
 	Settings.cpp
 	VideoConsumer.cpp
+	WebStreamServer.cpp
 	: be localestub media shared translation $(TARGET_NETAPI_LIB)
+		$(TARGET_NETWORK_LIBS) $(sslLibraries)
 		[ TargetLibstdc++ ]
 	: CodyCam.rdef
 ;

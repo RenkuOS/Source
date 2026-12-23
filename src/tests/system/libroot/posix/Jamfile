@@ -10,8 +10,10 @@ TARGET_WARNING_C++FLAGS_$(TARGET_PACKAGING_ARCH)
 
 # POSIX/libc tests
 SimpleTest abort_test : abort_test.cpp ;
+SimpleTest abort_signal_test : abort_signal_test.cpp ;
 SimpleTest SyslogTest : SyslogTest.cpp ;
 SimpleTest brk_test : brk_test.c ;
+SimpleTest brk_foreign_area_test : brk_foreign_area_test.c ;
 SimpleTest calloc_test : calloc_test.c ;
 SimpleTest <test>chmod : chmod.cpp ;
 SimpleTest clearenv : clearenv.cpp ;
@@ -53,6 +55,10 @@ SimpleTest fork_signal_env_test : fork_signal_env_test.c ;
 SimpleTest heap_fork_threaded_init_test : heap_fork_threaded_init_test.cpp ;
 SimpleTest pthread_barrier_test : pthread_barrier_test.cpp ;
 SimpleTest pthread_clock_test : pthread_clock_test.cpp ;
+# libroot's private mutex (locks.h)
+SourceHdrs pthread_mutex_contention_test.cpp
+	: [ FDirName $(HAIKU_TOP) headers private shared ] ;
+SimpleTest pthread_mutex_contention_test : pthread_mutex_contention_test.cpp ;
 SimpleTest posix_spawn_test : posix_spawn_test.cpp ;
 SimpleTest posix_spawn_threads_test : posix_spawn_threads_test.c ;
 SimpleTest posix_spawn_redir_test : posix_spawn_redir_test.c ;
@@ -63,6 +69,8 @@ SimpleTest posix_spawn_pipe_err : posix_spawn_pipe_err.c ;
 SimpleTest posix_spawn_sigdef_test : posix_spawn_sigdef_test.c ;
 SimpleTest pthread_attr_stack_test : pthread_attr_stack_test.cpp ;
 SimpleTest thread_local_test : thread_local_test.cpp : [ TargetLibstdc++ ] ;
+SimpleTest posix_spawn_zombie_test : posix_spawn_zombie_test.c ;
+SimpleTest sem_post_wake_test : sem_post_wake_test.c ;
 
 # XSI tests
 SimpleTest xsi_msg_queue_test1 : xsi_msg_queue_test1.cpp ;

@@ -27,8 +27,8 @@ KernelMergeObject kernel_lib_posix_arch_$(TARGET_ARCH).o :
 	kernel_longjmp_return.c
 	kernel_setjmp_save_sigs.c
 
-	memcpy.S
-	generic_memset.c
+	arch_memcpy.S
+	arch_aeabi_memcpy.c
 
 	: $(TARGET_KERNEL_PIC_CCFLAGS)
 ;

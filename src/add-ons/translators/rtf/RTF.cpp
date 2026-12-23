@@ -153,6 +153,9 @@ Parser::Identify()
 }
 
 
+static const int32 kMaxGroupDepth = 1000;
+
+
 status_t
 Parser::Parse(Header &header)
 {
@@ -179,7 +182,10 @@ Parser::Parse(Header &header)
 
 			switch (c) {
 				case '{':
-					openBrackets++;
+					// Groups are destroyed and processed recursively, so
+					// their depth must be limited.
+					if (++openBrackets > kMaxGroupDepth)
+						throw (status_t)B_BAD_DATA;
 					parent->AddElement(element = new Group());
 					parent = static_cast<Group *>(element);
 					break;

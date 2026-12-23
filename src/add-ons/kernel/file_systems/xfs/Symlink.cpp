@@ -51,7 +51,7 @@ Symlink::_FillBuffer()
 	if (fMap.br_state != 0)
 		return B_BAD_VALUE;
 
-	int len = fInode->DirBlockSize();
+	int len = fInode->BlockSize();
 	fSymlinkBuffer = new(std::nothrow) char[len];
 	if (fSymlinkBuffer == NULL)
 		return B_NO_MEMORY;
@@ -112,6 +112,13 @@ Symlink::_ReadExtentLink(off_t pos, char* buffer, size_t* _length)
 			return B_BAD_VALUE;
 		}
 		offset += sizeof(SymlinkHeader);
+	}
+
+	// The link must fit in the block _FillBuffer() read, links spanning
+	// more than one block are not supported.
+	if ((uint64)fInode->Size() > fInode->BlockSize() - offset) {
+		ERROR("Symlink::_ReadExtentLink(): link too long for one block\n");
+		return B_BAD_DATA;
 	}
 
 	size_t lengthToRead = fInode->Size();

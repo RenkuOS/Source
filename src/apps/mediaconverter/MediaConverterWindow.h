@@ -8,8 +8,10 @@
 
 
 #include <Directory.h>
+#include <Entry.h>
 #include <MediaDefs.h>
 #include <MediaFormats.h>
+#include <String.h>
 #include <Window.h>
 
 
@@ -59,8 +61,8 @@ public:
 			void				SetEnabled(bool enabled, bool convertEnabled);
 			bool				IsEnabled();
 
-			const char*			StartDuration() const;
-			const char*			EndDuration() const;
+			bool				GetTrim(entry_ref* ref, bigtime_t* start,
+									bigtime_t* end);
 
 			int32				AudioQuality() const
 									{ return fAudioQuality; }
@@ -101,6 +103,7 @@ private:
 			BStringView*		fOutputFolder;
 			BTextControl*		fStartDurationTC;
 			BTextControl*		fEndDurationTC;
+			BString				fFullEndText;
 
 			BSlider*			fVideoQualitySlider;
 			BSlider*			fAudioQualitySlider;

@@ -581,10 +581,13 @@ parse_bpb(msdosfsmount* volume, const bootsector* bootsector, bool dos33)
 		volume->pm_HugeSectors = getulong(b710->bpbHugeSectors);
 		volume->pm_FATsecs = getulong(b710->bpbBigFATsecs);
 			// overwrite the contents of the 16-bit FATsecs BPB field, which would be 0 for FAT32
-		if ((getushort(b710->bpbExtFlags) & FATMIRROR) != 0)
+		if ((getushort(b710->bpbExtFlags) & FATMIRROR) != 0) {
 			volume->pm_curfat = getushort(b710->bpbExtFlags) & FATNUM;
-		else
+		} else {
+			// mirrored FATs: the first one is the active one
+			volume->pm_curfat = 0;
 			volume->pm_flags |= MSDOSFS_FATMIRROR;
+		}
 		volume->pm_rootdirblk = getulong(b710->bpbRootClust);
 		volume->pm_fsinfo = getushort(b710->bpbFSInfo);
 	} else {
@@ -608,6 +611,14 @@ parse_bpb(msdosfsmount* volume, const bootsector* bootsector, bool dos33)
 			INFORM("bad FAT32 filesystem\n");
 			status = B_BAD_VALUE;
 		}
+	}
+	if (volume->pm_FATsecs == 0) {
+		INFORM("FAT size of 0\n");
+		status = B_BAD_VALUE;
+	}
+	if (FAT32(volume) && volume->pm_curfat >= volume->pm_FATs) {
+		INFORM("active FAT %u out of range\n", volume->pm_curfat);
+		status = B_BAD_VALUE;
 	}
 	if ((off_t) volume->pm_HugeSectors * volume->pm_BytesPerSec < volume->pm_HugeSectors) {
 		INFORM("sectors overflow\n");

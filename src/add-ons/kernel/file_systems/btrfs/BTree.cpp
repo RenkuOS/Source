@@ -64,7 +64,32 @@ BTree::Node::SetTo(off_t block)
 {
 	Unset();
 	fBlockNumber = block;
+	// The block cache panics on blocks past the end of the device
+	if (block < 0 || block >= fVolume->NumBlocks()) {
+		ERROR("Node::SetTo(): block %" B_PRIdOFF " out of range\n", block);
+		return;
+	}
 	fNode = (btrfs_stream*)block_cache_get(fVolume->BlockCache(), block);
+	if (fNode != NULL && !_IsHeaderValid()) {
+		ERROR("Node::SetTo(): block %" B_PRIdOFF " has a bad header\n",
+			block);
+		Unset();
+	}
+}
+
+
+/*!	The level is used as an index into the path arrays, and the items must
+	fit in the node.
+*/
+bool
+BTree::Node::_IsHeaderValid() const
+{
+	if (Level() >= BTRFS_MAX_TREE_DEPTH)
+		return false;
+
+	size_t itemSize = Level() == 0 ? sizeof(btrfs_entry) : sizeof(btrfs_index);
+	return ItemCount() <= (fVolume->BlockSize() - sizeof(btrfs_header))
+		/ itemSize;
 }
 
 
@@ -74,6 +99,11 @@ BTree::Node::SetToWritable(off_t block, int32 transactionId, bool empty)
 	Unset();
 	fBlockNumber = block;
 	fWritable = true;
+	if (block < 0 || block >= fVolume->NumBlocks()) {
+		ERROR("Node::SetToWritable(): block %" B_PRIdOFF " out of range\n",
+			block);
+		return;
+	}
 	if (empty) {
 		fNode = (btrfs_stream*)block_cache_get_empty(fVolume->BlockCache(),
 			block, transactionId);
@@ -321,6 +351,8 @@ BTree::Path::~Path()
 BTree::Node*
 BTree::Path::GetNode(int level, int* _slot) const
 {
+	if (level < 0 || level >= BTRFS_MAX_TREE_DEPTH)
+		return NULL;
 	if (_slot != NULL)
 		*_slot = fSlots[level];
 	return fNodes[level];
@@ -331,6 +363,8 @@ BTree::Node*
 BTree::Path::SetNode(off_t block, int slot)
 {
 	Node node(fTree->SystemVolume(), block);
+	if (!node.IsValid())
+		return NULL;
 	return SetNode(&node, slot);
 }
 
@@ -339,12 +373,17 @@ BTree::Node*
 BTree::Path::SetNode(const Node* node, int slot)
 {
 	uint8 level = node->Level();
+	if (level >= BTRFS_MAX_TREE_DEPTH)
+		return NULL;
 	if (fNodes[level] == NULL) {
 		fNodes[level] = new Node(fTree->SystemVolume(), node->BlockNum());
 		if (fNodes[level] == NULL)
 			return NULL;
 	} else
 		fNodes[level]->SetTo(node->BlockNum());
+
+	if (!fNodes[level]->IsValid())
+		return NULL;
 
 	if (slot == -1)
 		fSlots[level] = fNodes[level]->ItemCount() - 1;
@@ -377,7 +416,14 @@ BTree::Path::GetEntry(int slot, btrfs_key* _key, void** _value, uint32* _size,
 	if (_key != NULL)
 		*_key = leaf->Item(slot)->key;
 
+	// The item data must lie inside the node
 	uint32 itemSize = leaf->Item(slot)->Size();
+	uint32 itemOffset = leaf->Item(slot)->Offset();
+	uint32 dataSpace = fTree->SystemVolume()->BlockSize()
+		- sizeof(btrfs_header);
+	if (itemOffset > dataSpace || itemSize > dataSpace - itemOffset)
+		return B_BAD_DATA;
+
 	if (_value != NULL) {
 		*_value = malloc(itemSize);
 		if (*_value == NULL)
@@ -579,8 +625,11 @@ BTree::Traverse(btree_traversing type, Path* path, const btrfs_key& key)
 	Node node(fVolume, physicalBlock);
 	int slot;
 	status_t status = B_OK;
+	if (!node.IsValid())
+		return B_IO_ERROR;
 
 	while (node.Level() != 0) {
+		uint8 parentLevel = node.Level();
 		TRACE("BTree::Traverse() level %d count %d\n", node.Level(),
 			node.ItemCount());
 		status = node.SearchSlot(key, &slot, BTREE_BACKWARD);
@@ -591,7 +640,7 @@ BTree::Traverse(btree_traversing type, Path* path, const btrfs_key& key)
 
 		TRACE("BTree::Traverse() getting index %" B_PRIu32 "\n", slot);
 
-		status = fVolume->FindBlock(node.Index(slot)->LogicalAddress(),
+		status = _FindBlock(node.Index(slot)->LogicalAddress(),
 				physicalBlock);
 		if (status != B_OK) {
 			ERROR("BTree::Traverse() unmapped block %" B_PRId64 "\n",
@@ -599,6 +648,12 @@ BTree::Traverse(btree_traversing type, Path* path, const btrfs_key& key)
 			return status;
 		}
 		node.SetTo(physicalBlock);
+		if (!node.IsValid())
+			return B_IO_ERROR;
+		// Each child must be exactly one level below its parent, this
+		// also keeps a corrupt tree from looping
+		if (node.Level() != parentLevel - 1)
+			return B_BAD_DATA;
 	}
 
 	TRACE("BTree::Traverse() dump count %" B_PRId32 "\n", node.ItemCount());
@@ -768,7 +823,7 @@ BTree::PreviousLeaf(Path* path) const
 	// iterate to the root until satisfy the condition
 	while (true) {
 		node = path->GetNode(level, &slot);
-		if (node == NULL || slot != 0)
+		if (node == NULL || slot > 0)
 			break;
 		level++;
 	}
@@ -779,10 +834,11 @@ BTree::PreviousLeaf(Path* path) const
 		return B_ENTRY_NOT_FOUND;
 
 	path->Move(level, BTREE_BACKWARD);
+	slot--;
 	fsblock_t physicalBlock;
 	// change all nodes below this level and slot to the ending
 	do {
-		status_t status = fVolume->FindBlock(
+		status_t status = _FindBlock(
 			node->Index(slot)->LogicalAddress(), physicalBlock);
 		if (status != B_OK)
 			return status;
@@ -790,6 +846,8 @@ BTree::PreviousLeaf(Path* path) const
 		node = path->SetNode(physicalBlock, -1);
 		if (node == NULL)
 			return B_NO_MEMORY;
+		if (node->Level() != level - 1)
+			return B_BAD_DATA;
 		slot = node->ItemCount() - 1;
 		level--;
 	} while (level != 0);
@@ -818,10 +876,11 @@ BTree::NextLeaf(Path* path) const
 		return B_ENTRY_NOT_FOUND;
 
 	path->Move(level, BTREE_FORWARD);
+	slot++;
 	fsblock_t physicalBlock;
 	// change all nodes below this level and slot to the beginning
 	do {
-		status_t status = fVolume->FindBlock(
+		status_t status = _FindBlock(
 			node->Index(slot)->LogicalAddress(), physicalBlock);
 		if (status != B_OK)
 			return status;
@@ -829,6 +888,8 @@ BTree::NextLeaf(Path* path) const
 		node = path->SetNode(physicalBlock, 0);
 		if (node == NULL)
 			return B_NO_MEMORY;
+		if (node->Level() != level - 1)
+			return B_BAD_DATA;
 		slot = 0;
 		level--;
 	} while (level != 0);
@@ -843,7 +904,7 @@ BTree::SetRoot(off_t logical, fsblock_t* block)
 	if (block != NULL) {
 		fRootBlock = *block;
 	} else {
-		if (fVolume->FindBlock(logical, fRootBlock) != B_OK) {
+		if (_FindBlock(logical, fRootBlock) != B_OK) {
 			ERROR("SetRoot() unmapped block %" B_PRId64 " %" B_PRId64 "\n",
 				logical, fRootBlock);
 			return B_ERROR;
@@ -865,6 +926,19 @@ BTree::SetRoot(Node* root)
 	fRootBlock = root->BlockNum();
 	fLogicalRoot = root->LogicalAddress();
 	fRootLevel = root->Level();
+}
+
+
+/*!	Translates a logical address of a node of this tree. Nodes of the chunk
+	tree are always in the system chunk; resolving them through the chunk
+	tree itself could recurse without end on a corrupt file system.
+*/
+status_t
+BTree::_FindBlock(off_t logical, fsblock_t& physical) const
+{
+	if (this == fVolume->ChunkTree())
+		return fVolume->FindSystemBlock(logical, physical);
+	return fVolume->FindBlock(logical, physical);
 }
 
 
@@ -964,8 +1038,13 @@ TreeIterator::_GetEntry(btree_traversing type, void** _value, uint32* _size,
 
 	fKey.SetObjectID(found.ObjectID());
 	fKey.SetOffset(found.Offset());
-	if (fKey.Type() != found.Type() && fKey.Type() != BTRFS_KEY_TYPE_ANY)
+	if (fKey.Type() != found.Type() && fKey.Type() != BTRFS_KEY_TYPE_ANY) {
+		if (_value != NULL) {
+			free(*_value);
+			*_value = NULL;
+		}
 		return B_ENTRY_NOT_FOUND;
+	}
 
 	return B_OK;
 }

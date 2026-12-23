@@ -1011,6 +1011,7 @@ arch_set_debug_cpu_state(const debug_cpu_state* cpuState)
 		Thread* thread = thread_get_current_thread();
 		memcpy(thread->arch_info.user_fpu_state, &cpuState->extended_registers,
 			sizeof(cpuState->extended_registers));
+		x86_64_sanitize_user_fpu_state(thread->arch_info.user_fpu_state);
 		frame->fpu = &thread->arch_info.user_fpu_state;
 #else
 		if (gHasSSE) {
@@ -1022,6 +1023,18 @@ arch_set_debug_cpu_state(const debug_cpu_state* cpuState)
 			InterruptsLocker locker;
 			memcpy(thread->arch_info.fpu_state, &cpuState->extended_registers,
 				sizeof(cpuState->extended_registers));
+			// FXRSTOR faults in kernel mode on reserved MXCSR bits. The
+			// mask of the supported bits is in the FXSAVE area of the CPU.
+			static uint32 sMxcsrMask = 0;
+			if (sMxcsrMask == 0) {
+				uint8 area[512 + 16];
+				uint8* aligned = (uint8*)(((addr_t)area + 15) & ~(addr_t)15);
+				asm volatile("fxsave (%0)" :: "r"(aligned) : "memory");
+				uint32 mask = ((new_extended_regs*)aligned)->mxcsr_mask;
+				sMxcsrMask = mask != 0 ? mask : 0xffbf;
+			}
+			((new_extended_regs*)thread->arch_info.fpu_state)->mxcsr
+				&= sMxcsrMask;
 			x86_fxrstor(thread->arch_info.fpu_state);
 		} else {
 			// TODO: Implement! We need to convert the format first.

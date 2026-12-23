@@ -64,9 +64,10 @@ BluetoothRawDataPort* BluetoothRXPort;
 status_t HciPacketHandler(void* data, int32 code, size_t size);
 
 
-bluetooth_device*
-FindDeviceByID(hci_id hid)
+static bluetooth_device*
+FindDeviceByIDLocked(hci_id hid)
 {
+	ASSERT_LOCKED_MUTEX(&sListLock);
 	bluetooth_device* device;
 
 	DoublyLinkedList<bluetooth_device>::Iterator iterator
@@ -79,6 +80,15 @@ FindDeviceByID(hci_id hid)
 	}
 
 	return NULL;
+}
+
+
+bluetooth_device*
+FindDeviceByID(hci_id hid)
+{
+	// drivers come and go while the list is walked
+	MutexLocker _(&sListLock);
+	return FindDeviceByIDLocked(hid);
 }
 
 
@@ -123,13 +133,20 @@ Assemble(bluetooth_device* bluetoothDevice, bt_packet_t type, void* data,
 						} else {
 							nbuf = gBufferModule->create(
 								bluetoothDevice->fExpectedPacketSize[type]);
+							if (nbuf == NULL) {
+								bluetoothDevice->fExpectedPacketSize[type] = 0;
+								return B_NO_MEMORY;
+							}
 							bluetoothDevice->fBuffersRx[type] = nbuf;
 
 							nbuf->protocol = type;
 						}
 
 					} else {
-						panic("EVENT frame corrupted\n");
+						// a header split over two transfers: nothing to
+						// reassemble yet, the rest of it is dropped
+						dprintf("bluetooth: split event header, %" B_PRIuSIZE
+							" bytes dropped\n", count);
 						return EILSEQ;
 					}
 					break;
@@ -141,25 +158,29 @@ Assemble(bluetooth_device* bluetoothDevice, bt_packet_t type, void* data,
 						bluetoothDevice->fExpectedPacketSize[type] = HCI_ACL_HDR_SIZE
 							+ B_LENDIAN_TO_HOST_INT16(headerPkt->alen);
 
-						// Create the buffer -> TODO: this allocation can fail
 						nbuf = gBufferModule->create(
 							bluetoothDevice->fExpectedPacketSize[type]);
+						if (nbuf == NULL) {
+							bluetoothDevice->fExpectedPacketSize[type] = 0;
+							return B_NO_MEMORY;
+						}
 						bluetoothDevice->fBuffersRx[type] = nbuf;
 
 						nbuf->protocol = type;
 					} else {
-						panic("ACL frame corrupted\n");
+						// a header split over two transfers: nothing to
+						// reassemble yet, the rest of it is dropped
+						dprintf("bluetooth: split ACL header, %" B_PRIuSIZE
+							" bytes dropped\n", count);
 						return EILSEQ;
 					}
 					break;
 
 				case BT_SCO:
-
-					break;
-
 				default:
-					panic("unknown packet type in assembly");
-					break;
+					// not reassembled: with no expected size, the loop
+					// below would never consume the data
+					return B_OK;
 			}
 
 			currentPacketLen = bluetoothDevice->fExpectedPacketSize[type];
@@ -177,11 +198,22 @@ Assemble(bluetooth_device* bluetoothDevice, bt_packet_t type, void* data,
 
 				switch (nbuf->protocol) {
 					case BT_EVENT:
-						panic("need to send full buffer to btdatacore!\n");
-						btCoreData->PostEvent(bluetoothDevice, data,
-							bluetoothDevice->fExpectedPacketSize[type]);
-
+					{
+						// the event came in pieces: post it from one piece
+						// of memory, the whole event and not the last piece
+						uint8 event[HCI_EVENT_HDR_SIZE + 255];
+						size_t eventSize = nbuf->size;
+						if (eventSize <= sizeof(event)
+							&& gBufferModule->read(nbuf, 0, event, eventSize)
+								== B_OK) {
+							btCoreData->PostEvent(bluetoothDevice, event,
+								eventSize);
+						} else {
+							dprintf("bluetooth: reassembled event dropped\n");
+						}
+						gBufferModule->free(nbuf);
 						break;
+					}
 					case BT_ACL:
 						// TODO: device descriptor has been fetched better not
 						// pass id again
@@ -218,6 +250,10 @@ HciPacketHandler(void* data, int32 code, size_t size)
 {
 	hci_id deviceId = Bluetooth::CodeHandler::Device(code);
 
+	// the code comes with the port message: the type indexes fBuffersRx
+	if ((uint32)Bluetooth::CodeHandler::Protocol(code) >= HCI_NUM_PACKET_TYPES)
+		return B_BAD_VALUE;
+
 	bluetooth_device* bluetoothDevice = FindDeviceByID(deviceId);
 
 	TRACE("%s: to assemble %" B_PRIuSIZE " bytes of 0x%" B_PRIx32 "\n",
@@ -253,6 +289,7 @@ RegisterDriver(bt_hci_transport_hooks* hooks, bluetooth_device** _device)
 
 	device->info = NULL; // not yet used
 	device->hooks = hooks;
+	device->aclRoom = -1;
 	device->supportedPacketTypes = (HCI_DM1 | HCI_DH1 | HCI_HV1);
 	device->linkMode = (HCI_LM_ACCEPT);
 	device->mtu = L2CAP_MTU_MINIMUM; // TODO: ensure specs min value
@@ -276,23 +313,34 @@ RegisterDriver(bt_hci_transport_hooks* hooks, bluetooth_device** _device)
 }
 
 
+// Held while a packet goes to a driver, and while a device goes away: the
+// fragments of one packet stay together, and a device is not deleted under
+// a sender.
+static mutex sSendLock = MUTEX_INITIALIZER("bluetooth send");
+
+
 status_t
 UnregisterDriver(hci_id id)
 {
-	bluetooth_device* device = FindDeviceByID(id);
+	bluetooth_device* device;
+	{
+		// found and taken out under the lock: no one finds it afterwards
+		MutexLocker _(&sListLock);
+		device = FindDeviceByIDLocked(id);
 
-	if (device == NULL)
-		return B_ERROR;
+		if (device == NULL)
+			return B_ERROR;
+
+		sDeviceList.Remove(device);
+	}
 
 	// The links of the controller go with it. Their connections point to the
 	// device, and the channels on them would wait for data forever.
 	if (btCoreData != NULL)
 		btCoreData->RemoveConnections(id);
 
-	if (device->GetDoublyLinkedListLink()->next != NULL
-		|| device->GetDoublyLinkedListLink()->previous != NULL
-		|| device == sDeviceList.Head())
-		sDeviceList.Remove(device);
+	// senders hold this lock while they use the device
+	MutexLocker sendLocker(sSendLock);
 
 	delete device;
 
@@ -306,6 +354,7 @@ PostCommand(hci_id hciId, net_buffer* buffer)
 	if (buffer == NULL)
 		panic("passing null buffer");
 
+	MutexLocker sendLocker(sSendLock);
 	bluetooth_device* device = FindDeviceByID(hciId);
 	if (device == NULL) {
 		ERROR("%s: No device 0x%" B_PRIx32 "\n", __func__, hciId);
@@ -331,10 +380,16 @@ PostACL(hci_id hciId, net_buffer* buffer)
 
 	uint16 handle = buffer->type; // TODO: CodeHandler
 
+	// The fragments of one packet go one after the other: L2CAP sends its
+	// data from the timer thread and its signaling from the receiving one,
+	// and fragments mixed are packets lost at the other side.
+	MutexLocker sendLocker(sSendLock);
 	bluetooth_device* device = FindDeviceByID(hciId);
 
 	if (device == NULL) {
+		// on every error the packet is freed here, not by the caller
 		ERROR("%s: No device 0x%" B_PRIx32 "\n", __func__, hciId);
+		gBufferModule->free(buffer);
 		return B_ERROR;
 	}
 
@@ -342,7 +397,6 @@ PostACL(hci_id hciId, net_buffer* buffer)
 		" bytes (flags 0x%" B_PRIx32 "):\n", __func__, device->index,
 		buffer->size, buffer->flags);
 
-	// TODO: ATOMIC! any other thread should stop here
 	do {
 		// Divide packet if big enough
 		curr_frame = next_frame;
@@ -350,8 +404,11 @@ PostACL(hci_id hciId, net_buffer* buffer)
 		if (curr_frame->size > device->mtu) {
 			next_frame = curr_frame;
 			curr_frame = gBufferModule->split(next_frame, device->mtu);
-			if (curr_frame == NULL)
+			if (curr_frame == NULL) {
+				// what is left of the packet goes nowhere
+				gBufferModule->free(next_frame);
 				return B_NO_MEMORY;
+			}
 		} else {
 			next_frame = NULL;
 		}
@@ -361,8 +418,12 @@ PostACL(hci_id hciId, net_buffer* buffer)
 			NetBufferPrepend<struct hci_acl_header> bufferHeader(curr_frame);
 			status_t status = bufferHeader.Status();
 			if (status < B_OK) {
-				// free the buffer
-				continue;
+				// the rest would reach the other side as a packet with a
+				// hole: the whole packet is dropped
+				gBufferModule->free(curr_frame);
+				if (next_frame != NULL)
+					gBufferModule->free(next_frame);
+				return status;
 			}
 
 			bufferHeader->handle = pack_acl_handle_flags(handle, flag, 0);
@@ -449,6 +510,8 @@ bluetooth_std_ops(int32 op, ...)
 
 			new (&sDeviceList) DoublyLinkedList<bluetooth_device>;
 				// static C++ objects are not initialized in the module startup
+			mutex_init(&sListLock, "bluetooth devices");
+				// before the RX thread may look for a device
 
 			BluetoothRXPort = new BluetoothRawDataPort(BT_RX_PORT_NAME,
 				(BluetoothRawDataPort::port_listener_func)&HciPacketHandler);
@@ -466,8 +529,6 @@ bluetooth_std_ops(int32 op, ...)
 				ERROR("%s: Link change semaphore failed\n", __func__);
 				return sLinkChangeSemaphore;
 			}
-
-			mutex_init(&sListLock, "bluetooth devices");
 
 			// status = InitializeAclConnectionThread();
 			ERROR("%s: Connection Thread error\n", __func__);

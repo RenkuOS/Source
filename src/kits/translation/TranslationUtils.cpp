@@ -370,7 +370,9 @@ BTranslationUtils::GetStyledText(BPositionIO* source, BTextView* intoView,
 
 	// copy the text header from the mallocIO buffer
 
-	uint32 offset = header.header.header_size + header.header.data_size;
+	// The sizes come from the data: add them in 64 bits so they can't wrap.
+	uint64 offset = (uint64)header.header.header_size
+		+ header.header.data_size;
 	const size_t kTextHeaderSize = sizeof(TranslatorStyledTextTextHeader);
 	if (mallocIO.BufferLength() < offset + kTextHeaderSize)
 		return B_BAD_DATA;
@@ -386,6 +388,8 @@ BTranslationUtils::GetStyledText(BPositionIO* source, BTextView* intoView,
 		return B_BAD_TYPE;
 
 	offset += textHeader.header.header_size;
+	if (offset > mallocIO.BufferLength())
+		return B_BAD_DATA;
 	if (mallocIO.BufferLength() < offset + textHeader.header.data_size) {
 		// text buffer misses its end; handle this gracefully
 		textHeader.header.data_size = mallocIO.BufferLength() - offset;
@@ -403,8 +407,9 @@ BTranslationUtils::GetStyledText(BPositionIO* source, BTextView* intoView,
 		const size_t kStyleHeaderSize =
 			sizeof(TranslatorStyledTextStyleHeader);
 		if (mallocIO.BufferLength() >= offset + kStyleHeaderSize) {
-			TranslatorStyledTextStyleHeader styleHeader =
-				*(reinterpret_cast<const TranslatorStyledTextStyleHeader *>(buffer + offset));
+			// Not aligned: it follows the text
+			TranslatorStyledTextStyleHeader styleHeader;
+			memcpy(&styleHeader, buffer + offset, kStyleHeaderSize);
 			swap_data(B_UINT32_TYPE, &styleHeader.header, kRecordHeaderSize, B_SWAP_BENDIAN_TO_HOST);
 			swap_data(B_UINT32_TYPE, &styleHeader.apply_offset, sizeof(uint32), B_SWAP_BENDIAN_TO_HOST);
 			swap_data(B_UINT32_TYPE, &styleHeader.apply_length, sizeof(uint32), B_SWAP_BENDIAN_TO_HOST);
@@ -418,7 +423,8 @@ BTranslationUtils::GetStyledText(BPositionIO* source, BTextView* intoView,
 
 	text_run_array *runArray = NULL;
 	if (hasStyles)
-		runArray = BTextView::UnflattenRunArray(buffer + offset);
+		runArray = BTextView::UnflattenRunArray(buffer + offset,
+			mallocIO.BufferLength() - offset, NULL);
 
 	if (runArray != NULL) {
 		intoView->Insert(intoView->TextLength(),

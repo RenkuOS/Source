@@ -927,6 +927,8 @@ BPose::CalcRect(const BPoseView* poseView) const
 			rect.right = rect.left + ceilf(textWidth);
 		}
 		rect.bottom = rect.top + ceilf(poseView->IconPoseHeight()) + 3;
+		if (widget != NULL)
+			rect.bottom += (widget->Lines() - 1) * poseView->LabelLineStep();
 	} else {
 		// mini icon mode
 		if (widget != NULL)

@@ -195,6 +195,7 @@ ShowImageView::ShowImageView(const char* name, uint32 flags)
 	fSelectionMode(false),
 	fAnimateSelection(true),
 	fHasSelection(false),
+	fReducedImage(false),
 	fShowCaption(false),
 	fShowingPopUpMenu(false),
 	fHideCursorCountDown(HIDE_CURSOR_DELAY_TIME),
@@ -368,6 +369,7 @@ ShowImageView::SetImage(const BMessage* message)
 	if (status == B_OK) {
 		fFormatDescription = message->FindString("type");
 		fMimeType = message->FindString("mime");
+		fReducedImage = message->HasInt32("fullWidth");
 	}
 
 	return status;
@@ -853,6 +855,10 @@ ShowImageView::_AddSupportedTypes(BMessage* msg, BBitmap* bitmap)
 void
 ShowImageView::_BeginDrag(BPoint sourcePoint)
 {
+	// Like Save As, a drop would get the reduced image, not the picture.
+	if (fReducedImage)
+		return;
+
 	BBitmap* bitmap = _CopySelection(128, false);
 	if (bitmap == NULL)
 		return;
@@ -1533,7 +1539,8 @@ ShowImageView::_SetHasSelection(bool hasSelection)
 void
 ShowImageView::CopySelectionToClipboard()
 {
-	if (!fHasSelection || !be_clipboard->Lock())
+	// Like Save As, this would copy the reduced image, not the picture.
+	if (!fHasSelection || fReducedImage || !be_clipboard->Lock())
 		return;
 
 	be_clipboard->Clear();

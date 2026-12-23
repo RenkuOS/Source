@@ -73,9 +73,9 @@ static int32
 release_vblank_sem(intel_info &info)
 {
 	int32 count;
-	if (get_sem_count(info.shared_info->vblank_sem, &count) == B_OK
+	if (get_sem_count(info.vblank_sem, &count) == B_OK
 		&& count < 0) {
-		release_sem_etc(info.shared_info->vblank_sem, -count,
+		release_sem_etc(info.vblank_sem, -count,
 			B_DO_NOT_RESCHEDULE);
 		return B_INVOKE_SCHEDULER;
 	}
@@ -426,8 +426,9 @@ intel_interrupt_handler(void* data)
 static void
 init_interrupt_handler(intel_info &info)
 {
-	info.shared_info->vblank_sem = create_sem(0, "intel extreme vblank");
-	if (info.shared_info->vblank_sem < B_OK)
+	info.vblank_sem = create_sem(0, "intel extreme vblank");
+	info.shared_info->vblank_sem = info.vblank_sem;
+	if (info.vblank_sem < B_OK)
 		return;
 
 	status_t status = B_OK;
@@ -437,7 +438,7 @@ init_interrupt_handler(intel_info &info)
 	thread_id thread = find_thread(NULL);
 	thread_info threadInfo;
 	if (get_thread_info(thread, &threadInfo) != B_OK
-		|| set_sem_owner(info.shared_info->vblank_sem, threadInfo.team)
+		|| set_sem_owner(info.vblank_sem, threadInfo.team)
 			!= B_OK) {
 		status = B_ERROR;
 	}
@@ -571,7 +572,8 @@ init_interrupt_handler(intel_info &info)
 	}
 
 	if (status < B_OK) {
-		delete_sem(info.shared_info->vblank_sem);
+		delete_sem(info.vblank_sem);
+		info.vblank_sem = B_ERROR;
 		info.shared_info->vblank_sem = B_ERROR;
 	}
 }
@@ -583,6 +585,12 @@ init_interrupt_handler(intel_info &info)
 status_t
 intel_free_memory(intel_info &info, addr_t base)
 {
+	// Userland may only free what it allocated, not the driver's own memory.
+	if (base == 0 || base == info.ring_buffer_base
+		|| base == info.cursor_memory_base
+		|| base == (addr_t)info.overlay_registers)
+		return B_NOT_ALLOWED;
+
 	return gGART->free_memory(info.aperture, base);
 }
 
@@ -596,10 +604,42 @@ intel_allocate_memory(intel_info &info, size_t size, size_t alignment,
 }
 
 
+/*!	Valleyview: polls the live hot plug level of the HDMI ports and logs
+	when a monitor is plugged in or out.
+	shortcut: polls every second; use the hot plug interrupt when the
+	accelerant has to react to it.
+*/
+static status_t
+vlv_hotplug_thread(void* data)
+{
+	intel_info& info = *(intel_info*)data;
+	uint32 last = 0;
+	bool first = true;
+
+	// polls once a second until intel_extreme_uninit() deletes the semaphore
+	while (acquire_sem_etc(info.hotplug_sem, 1, B_RELATIVE_TIMEOUT, 1000000)
+			== B_TIMED_OUT) {
+		uint32 live = read32(info, INTEL_PORT_HOTPLUG_STATUS)
+			& (PORT_HOTPLUG_LIVE_STATUS(0) | PORT_HOTPLUG_LIVE_STATUS(1));
+		for (int port = 0; port < 2; port++) {
+			uint32 bit = PORT_HOTPLUG_LIVE_STATUS(port);
+			if (first || ((live ^ last) & bit) != 0) {
+				ERROR("HDMI port %c: %s\n", 'B' + port,
+					(live & bit) != 0 ? "monitor plugged in" : "no monitor");
+			}
+		}
+		last = live;
+		first = false;
+	}
+	return B_OK;
+}
+
+
 status_t
 intel_extreme_init(intel_info &info)
 {
 	CALLED();
+	info.hotplug_thread = -1;
 	info.aperture = gGART->map_aperture(info.pci->bus, info.pci->device,
 		info.pci->function, 0, &info.aperture_base);
 	if (info.aperture < B_OK) {
@@ -625,6 +665,7 @@ intel_extreme_init(intel_info &info)
 		PCI_pm_state_d0);
 
 	memset((void*)info.shared_info, 0, sizeof(intel_shared_info));
+	info.vblank_sem = B_ERROR;
 
 	int mmioIndex = 1;
 	if (info.device_type.Generation() >= 3) {
@@ -735,8 +776,10 @@ intel_extreme_init(intel_info &info)
 	// write combining...
 
 	ring_buffer &primary = info.shared_info->primary_ring_buffer;
+	info.ring_buffer_base = 0;
 	if (intel_allocate_memory(info, 16 * B_PAGE_SIZE, 0, 0,
-			(addr_t*)&primary.base) == B_OK) {
+			&info.ring_buffer_base) == B_OK) {
+		primary.base = (uint8*)info.ring_buffer_base;
 		primary.register_base = INTEL_PRIMARY_RING_BUFFER;
 		primary.size = 16 * B_PAGE_SIZE;
 		primary.offset = (addr_t)primary.base - info.aperture_base;
@@ -833,6 +876,7 @@ intel_extreme_init(intel_info &info)
 
 	// setup overlay registers
 
+	info.overlay_registers = NULL;
 	status_t status = intel_allocate_memory(info, B_PAGE_SIZE, 0,
 		intel_uses_physical_overlay(*info.shared_info)
 				? B_APERTURE_NEED_PHYSICAL : 0,
@@ -859,10 +903,13 @@ intel_extreme_init(intel_info &info)
 			&info.shared_info->physical_status_page) == B_OK) {
 		// TODO: set status page
 	}
+	info.cursor_memory_base = 0;
 	if (hardwareCursor) {
-		intel_allocate_memory(info, B_PAGE_SIZE, 0, B_APERTURE_NEED_PHYSICAL,
-			(addr_t*)&info.shared_info->cursor_memory,
-			&info.shared_info->physical_cursor_memory);
+		if (intel_allocate_memory(info, B_PAGE_SIZE, 0,
+				B_APERTURE_NEED_PHYSICAL, &info.cursor_memory_base,
+				&info.shared_info->physical_cursor_memory) == B_OK) {
+			info.shared_info->cursor_memory = (uint8*)info.cursor_memory_base;
+		}
 	}
 
 	edid1_info* edidInfo = (edid1_info*)get_boot_item(VESA_EDID_BOOT_INFO,
@@ -930,6 +977,18 @@ intel_extreme_init(intel_info &info)
 	}
 	TRACE("%s: hw_cdclk: %" B_PRIu32 " kHz\n", __func__, info.shared_info->hw_cdclk);
 
+	if (info.device_type.InGroup(INTEL_GROUP_VLV)) {
+		info.hotplug_sem = create_sem(0, "intel_extreme hotplug");
+		if (info.hotplug_sem >= 0) {
+			info.hotplug_thread = spawn_kernel_thread(vlv_hotplug_thread,
+				"intel_extreme hotplug", B_LOW_PRIORITY, &info);
+			if (info.hotplug_thread >= 0)
+				resume_thread(info.hotplug_thread);
+			else
+				delete_sem(info.hotplug_sem);
+		}
+	}
+
 	TRACE("%s: completed successfully!\n", __func__);
 	return B_OK;
 }
@@ -940,7 +999,15 @@ intel_extreme_uninit(intel_info &info)
 {
 	CALLED();
 
-	if (!info.fake_interrupts && info.shared_info->vblank_sem > 0) {
+	if (info.hotplug_thread >= 0) {
+		// wakes the thread at once: acquire_sem_etc() fails
+		delete_sem(info.hotplug_sem);
+		status_t result;
+		wait_for_thread(info.hotplug_thread, &result);
+		info.hotplug_thread = -1;
+	}
+
+	if (!info.fake_interrupts && info.vblank_sem > 0) {
 		// disable interrupt generation
 		if (info.device_type.Generation() >= 8) {
 			if (info.device_type.Generation() >= 11) {

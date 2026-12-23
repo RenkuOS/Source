@@ -45,7 +45,7 @@ struct als_device_cookie {
 
 #define ACPI_NAME_ALS "ACPI0008"
 
-#define TRACE_ALS
+//#define TRACE_ALS
 #ifdef TRACE_ALS
 #	define TRACE(x...) dprintf("acpi_als: " x)
 #else

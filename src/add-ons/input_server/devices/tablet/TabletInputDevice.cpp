@@ -94,6 +94,7 @@ private:
 			mouse_settings		fSettings;
 
 			thread_id			fThread;
+			bool				fBuiltIn;
 	volatile bool				fActive;
 	volatile bool				fUpdateSettings;
 };
@@ -119,6 +120,10 @@ TabletDevice::TabletDevice(TabletInputDevice& target, const char* driverPath)
 	fUpdateSettings(false)
 {
 	CALLED();
+
+	// I2C touch screens are always built into the display
+	fBuiltIn = fPath.StartsWith("/dev/input/tablet/goodix/")
+		|| fPath.StartsWith("/dev/input/tablet/i2c/");
 
 	fDeviceRef.name = _BuildShortName();
 	fDeviceRef.type = B_POINTING_DEVICE;
@@ -404,7 +409,9 @@ TabletDevice::_BuildMouseMessage(uint32 what, uint64 when, uint32 buttons,
 		|| message->AddFloat("x", xPosition) < B_OK
 		|| message->AddFloat("y", yPosition) < B_OK
 		|| message->AddInt32("be:device_subtype",
-			B_TABLET_POINTING_DEVICE) < B_OK) {
+			B_TABLET_POINTING_DEVICE) < B_OK
+		|| (fBuiltIn && message->AddBool("be:built_in_touch_screen", true)
+			< B_OK)) {
 		delete message;
 		return NULL;
 	}

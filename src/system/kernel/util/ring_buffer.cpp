@@ -175,6 +175,11 @@ struct ring_buffer*
 create_ring_buffer_etc(void* memory, size_t size, uint32 flags)
 {
 	if (memory == NULL) {
+		// ring_buffer::size is an int32, and the allocation size must not
+		// overflow
+		if (size > (size_t)INT32_MAX)
+			return NULL;
+
 		ring_buffer* buffer = (ring_buffer*)malloc(sizeof(ring_buffer) + size);
 		if (buffer == NULL)
 			return NULL;

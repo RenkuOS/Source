@@ -28,12 +28,18 @@ SpawningUploadClient::SpawningUploadClient()
 
 SpawningUploadClient::~SpawningUploadClient()
 {
-	close(fPty);
-	kill(fCommandPid, SIGTERM);
-	kill(fCommandPid, SIGKILL);
+	if (fPty >= 0)
+		close(fPty);
 
-	status_t ret;
-	wait_for_thread(fCommandPid, &ret);
+	// kill(-1) would signal every process we may signal (on Haiku: our own
+	// team), so only when the command was started
+	if (fCommandPid >= 0) {
+		kill(fCommandPid, SIGTERM);
+		kill(fCommandPid, SIGKILL);
+
+		status_t ret;
+		wait_for_thread(fCommandPid, &ret);
+	}
 }
 
 
@@ -60,7 +66,7 @@ SpawningUploadClient::SpawnCommand()
 	const char *args[] = { "/bin/sh", "-c", NULL, NULL };
 	fPty = getpty(ptypath, ttypath);
 	if (fPty < 0)
-		return B_ERROR;
+		return false;
 
 	shellcmd << " 0<" << ttypath;
 	shellcmd << " 1>" << ttypath;

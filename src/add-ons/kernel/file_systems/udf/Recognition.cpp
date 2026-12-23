@@ -32,15 +32,16 @@ walk_anchor_volume_descriptor_sequences(int device, off_t offset, off_t length,
 
 static status_t
 walk_volume_descriptor_sequence(extent_address descriptorSequence, int device,
-	uint32 blockSize, uint32 blockShift,
+	off_t offset, uint32 blockSize, uint32 blockShift,
 	primary_volume_descriptor &primaryVolumeDescriptor,
 	logical_volume_descriptor &logicalVolumeDescriptor,
 	partition_descriptor partitionDescriptors[],
 	uint8 &partitionDescriptorCount);
 
 static status_t
-walk_integrity_sequence(int device, uint32 blockSize, uint32 blockShift,
-	extent_address descriptorSequence, uint32 sequenceNumber = 0);
+walk_integrity_sequence(int device, off_t offset, uint32 blockSize,
+	uint32 blockShift, extent_address descriptorSequence,
+	uint32 sequenceNumber = 0);
 
 //------------------------------------------------------------------------------
 // externally visible functions
@@ -87,7 +88,7 @@ udf_recognize(int device, off_t offset, off_t length, uint32 blockSize,
 	}
 	// Now walk the integrity sequence and make sure the last integrity
 	// descriptor is a closed descriptor
-	status = walk_integrity_sequence(device, blockSize, blockShift,
+	status = walk_integrity_sequence(device, offset, blockSize, blockShift,
 		logicalVolumeDescriptor.integrity_sequence_extent());
 	if (status != B_OK) {
 		TRACE_ERROR(("udf_recognize: last integrity descriptor not closed. "
@@ -125,7 +126,7 @@ walk_volume_recognition_sequence(int device, off_t offset, uint32 blockSize,
 	bool foundECMA167 = false;
 	bool foundECMA168 = false;
 	for (uint32 block = 16; true; block++) {
-		off_t address = (offset + block) << blockShift;
+		off_t address = offset + ((off_t)block << blockShift);
 		TRACE(("walk_volume_recognition_sequence: block = %" B_PRIu32 ", "
 			"address = %" B_PRIdOFF ", ", block, address));
 		ssize_t bytesRead = read_pos(device, address, chunk.Data(), blockSize);
@@ -180,12 +181,13 @@ walk_anchor_volume_descriptor_sequences(int device, off_t offset, off_t length,
 {
 	DEBUG_INIT(NULL);
 	const uint8 avds_location_count = 4;
+	const off_t blockCount = length >> blockShift;
 	const off_t avds_locations[avds_location_count]
-		= { 256, length-1-256, length-1, 512, };
+		= { 256, blockCount - 1 - 256, blockCount - 1, 512, };
 	bool found_vds = false;
 	for (int32 i = 0; i < avds_location_count; i++) {
 		off_t block = avds_locations[i];
-		off_t address = (offset + block) << blockShift;
+		off_t address = offset + (block << blockShift);
 		MemoryChunk chunk(blockSize);
 		anchor_volume_descriptor *anchor = NULL;
 
@@ -201,7 +203,7 @@ walk_anchor_volume_descriptor_sequences(int device, off_t offset, off_t length,
 		}
 		if (!anchorErr) {
 			anchor = reinterpret_cast<anchor_volume_descriptor*>(chunk.Data());
-			anchorErr = anchor->tag().init_check(block + offset);
+			anchorErr = anchor->tag().init_check(block);
 			if (anchorErr) {
 				PRINT(("block %" B_PRIdOFF ": invalid anchor\n", block));
 			} else {
@@ -214,13 +216,13 @@ walk_anchor_volume_descriptor_sequences(int device, off_t offset, off_t length,
 			// Found an avds, so try the main sequence first, then
 			// the reserve sequence if the main one fails.
 			anchorErr = walk_volume_descriptor_sequence(anchor->main_vds(),
-				device, blockSize, blockShift, primaryVolumeDescriptor,
+				device, offset, blockSize, blockShift, primaryVolumeDescriptor,
 				logicalVolumeDescriptor, partitionDescriptors,
 				partitionDescriptorCount);
 
 			if (anchorErr)
 				anchorErr = walk_volume_descriptor_sequence(anchor->reserve_vds(),
-					device,	blockSize, blockShift, primaryVolumeDescriptor,
+					device,	offset, blockSize, blockShift, primaryVolumeDescriptor,
 					logicalVolumeDescriptor, partitionDescriptors,
 					partitionDescriptorCount);
 		}
@@ -323,7 +325,7 @@ walk_tagid_partition_descriptor(descriptor_tag  *tag, off_t block,
 static
 status_t
 walk_volume_descriptor_sequence(extent_address descriptorSequence,
-	int device, uint32 blockSize, uint32 blockShift,
+	int device, off_t offset, uint32 blockSize, uint32 blockShift,
 	primary_volume_descriptor &primaryVolumeDescriptor,
 	logical_volume_descriptor &logicalVolumeDescriptor,
 	partition_descriptor partitionDescriptors[],
@@ -342,7 +344,7 @@ walk_volume_descriptor_sequence(extent_address descriptorSequence,
 
 	for (uint32 i = 0; i < count; i++) {
 		off_t block = descriptorSequence.location()+i;
-		off_t address = block << blockShift;
+		off_t address = offset + (block << blockShift);
 		MemoryChunk chunk(blockSize);
 		descriptor_tag  *tag = NULL;
 
@@ -482,8 +484,8 @@ walk_volume_descriptor_sequence(extent_address descriptorSequence,
                           closed integrity descriptor.
 */
 static status_t
-walk_integrity_sequence(int device, uint32 blockSize, uint32 blockShift,
-                        extent_address descriptorSequence, uint32 sequenceNumber)
+walk_integrity_sequence(int device, off_t offset, uint32 blockSize,
+                        uint32 blockShift, extent_address descriptorSequence, uint32 sequenceNumber)
 {
 	DEBUG_INIT_ETC(NULL,
 		("descriptorSequence.loc:%" B_PRIu32 ", "
@@ -496,7 +498,7 @@ walk_integrity_sequence(int device, uint32 blockSize, uint32 blockShift,
 	status_t error = count > 0 ? B_OK : B_ENTRY_NOT_FOUND;
 	for (uint32 i = 0; error == B_OK && i < count; i++) {
 		off_t block = descriptorSequence.location()+i;
-		off_t address = block << blockShift;
+		off_t address = offset + (block << blockShift);
 		MemoryChunk chunk(blockSize);
 		descriptor_tag *tag = NULL;
 
@@ -542,8 +544,8 @@ walk_integrity_sequence(int device, uint32 blockSize, uint32 blockShift,
 				// ends our search through this extent
 				extent_address &next = descriptor->next_integrity_extent();
 				if (next.length() > 0) {
-					status_t nextError = walk_integrity_sequence(device, blockSize, blockShift,
-						next, sequenceNumber+1);
+					status_t nextError = walk_integrity_sequence(device, offset, blockSize,
+						blockShift, next, sequenceNumber+1);
 					if (nextError && nextError != B_ENTRY_NOT_FOUND) {
 						// Continuation proved invalid
 						error = nextError;

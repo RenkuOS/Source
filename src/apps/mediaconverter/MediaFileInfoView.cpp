@@ -25,7 +25,7 @@ MediaFileInfoView::MediaFileInfoView()
 	BView("MediaFileInfoView", B_WILL_DRAW | B_SUPPORTS_LAYOUT),
 	fMinMaxValid(false),
 	fRef(),
-	fMediaFile(NULL)
+	fHasFile(false)
 {
 	SetFont(be_plain_font);
 }
@@ -47,7 +47,7 @@ MediaFileInfoView::Draw(BRect /*update*/)
 	GetFontHeight(&fh);
 	BPoint labelStart(kSpacing, fh.ascent + fh.leading + 1);
 
-	if (fMediaFile == NULL) {
+	if (!fHasFile) {
 		DrawString(B_TRANSLATE("No file selected"), labelStart);
 		return;
 	}
@@ -148,16 +148,26 @@ MediaFileInfoView::AttachedToWindow()
 
 
 void 
-MediaFileInfoView::Update(BMediaFile* file, entry_ref* ref)
+MediaFileInfoView::Update(const entry_ref* ref)
 {
-	if (fMediaFile == file)
+	if (ref != NULL ? fHasFile && fRef == *ref : !fHasFile)
 		return;
 
-	fMediaFile = file;
+	fHasFile = ref != NULL;
 
-	if (file != NULL && ref != NULL) {
+	if (ref != NULL) {
 		fRef = *ref;
-		status_t result = fInfo.LoadInfo(file);
+
+		// Read the file with a BMediaFile of our own. The one in the file
+		// list may be in use by the converter thread, and LoadInfo()
+		// releases the tracks it looks at.
+		BMediaFile file(ref);
+		status_t result = file.InitCheck();
+		if (result == B_OK)
+			result = fInfo.LoadInfo(&file);
+		else
+			fInfo.LoadInfo(NULL);
+				// clears the info of the previous file
 		if (result != B_OK) {
 			BString error(B_TRANSLATE("An error has occurred reading the "
 				"file info.\n\nError : "));
@@ -210,7 +220,7 @@ MediaFileInfoView::_ValidateMinMax()
 	bold.SetFace(B_BOLD_FACE);
 	fMinSize.Set(0, 0);
 
-	if (fMediaFile == NULL) {
+	if (!fHasFile) {
 		fMinSize.width =  fNoFileLabelWidth + kSpacing * 2;
 		fMinSize.height = fLineHeight + kSpacing;
 		return;

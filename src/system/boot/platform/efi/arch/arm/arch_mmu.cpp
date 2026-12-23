@@ -8,7 +8,6 @@
 
 #include <arm_mmu.h>
 #include <kernel.h>
-#include <arch/generic/debug_uart.h>
 #include <arch_kernel.h>
 #include <boot/platform.h>
 #include <boot/stage2.h>
@@ -31,8 +30,6 @@
 
 static constexpr bool kTraceMemoryMap = false;
 static constexpr bool kTracePageDirectory = false;
-
-extern DebugUART* gUART;
 
 
 // Ignore memory above 512GB
@@ -179,6 +176,23 @@ arch_mmu_post_efi_setup(size_t memoryMapSize,
 	build_physical_allocated_list(memoryMapSize, memoryMap,
 		descriptorSize, descriptorVersion);
 
+	// The firmware's frame buffer may live in ordinary RAM, e.g. inside an
+	// EfiBootServicesCode region (U-Boot on NVIDIA Tegra), which the kernel
+	// would otherwise reuse while the screen is still being drawn to.
+	if (gKernelArgs.frame_buffer.enabled) {
+		phys_addr_t start = ROUNDDOWN(
+			gKernelArgs.frame_buffer.physical_buffer.start, B_PAGE_SIZE);
+		phys_addr_t end = ROUNDUP(gKernelArgs.frame_buffer.physical_buffer.start
+			+ gKernelArgs.frame_buffer.physical_buffer.size, B_PAGE_SIZE);
+		for (uint32 i = 0; i < gKernelArgs.num_physical_memory_ranges; i++) {
+			const addr_range& range = gKernelArgs.physical_memory_range[i];
+			if (start < range.start + range.size && end > range.start) {
+				insert_physical_allocated_range(start, end - start);
+				break;
+			}
+		}
+	}
+
 	// Switch EFI to virtual mode, using the kernel pmap.
 	kRuntimeServices->SetVirtualAddressMap(memoryMapSize, descriptorSize,
 		descriptorVersion, memoryMap);
@@ -283,9 +297,11 @@ arch_mmu_generate_post_efi_page_tables(size_t memoryMapSize,
 			ARM_MMU_L2_FLAG_B | ARM_MMU_L2_FLAG_C | ARM_MMU_L2_FLAG_HAIKU_KERNEL_RW);
 	}
 
+	// Only the kernel gets the new virtual UART address: the boot loader keeps
+	// running on the firmware's identity mapping until arch_enter_kernel()
+	// switches the page tables, and still prints until then.
 	map_range_to_new_area(gKernelArgs.arch_args.uart.regs,
 		ARM_MMU_L2_FLAG_B | ARM_MMU_L2_FLAG_HAIKU_KERNEL_RW | ARM_MMU_L2_FLAG_XN);
-	gUART->SetBase(gKernelArgs.arch_args.uart.regs.start);
 
 	sort_address_ranges(gKernelArgs.virtual_allocated_range,
 		gKernelArgs.num_virtual_allocated_ranges);

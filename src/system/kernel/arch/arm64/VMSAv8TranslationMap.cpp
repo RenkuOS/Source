@@ -587,6 +587,9 @@ VMSAv8TranslationMap::GetMemoryAttr(uint32 attributes, uint32 memoryType, bool i
 	switch (memoryType & B_MEMORY_TYPE_MASK) {
 		case B_UNCACHED_MEMORY:
 			// TODO: This probably should be nGnRE for PCI
+			// Device memory faults on unaligned accesses and on DC ZVA, both
+			// of which memcpy(), memmove() and memset() use: access such
+			// mappings with naturally aligned loads and stores only.
 			type = MAIR_DEVICE_nGnRnE;
 			break;
 		case B_WRITE_COMBINING_MEMORY:
@@ -1017,7 +1020,11 @@ VMSAv8TranslationMap::ClearAccessedAndModified(
 	pinner.Unlock();
 	_modified = is_pte_dirty(oldPte);
 
-	if (FlushVAIfAccessed(oldPte, address))
+	// Decide from the old PTE: FlushVAIfAccessed() also returns false for
+	// an accessed page when the map has no ASID or the entry is global, and
+	// the PTE was left valid then.
+	FlushVAIfAccessed(oldPte, address);
+	if (is_pte_accessed(oldPte))
 		return true;
 
 	if (!unmapIfUnaccessed)
