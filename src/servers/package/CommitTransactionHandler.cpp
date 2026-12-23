@@ -423,10 +423,15 @@ CommitTransactionHandler::_ReadPackagesToActivate(
 					continue;
 				}
 
+				// An inactive one was left behind by a commit cut short
+				// before its activation file was in place: replace it.
 				if (fPackagesToDeactivate.find(package)
 						== fPackagesToDeactivate.end()) {
-					throw Exception(B_TRANSACTION_PACKAGE_ALREADY_EXISTS)
-						.SetPackageName(packageName);
+					if (package->IsActive()) {
+						throw Exception(B_TRANSACTION_PACKAGE_ALREADY_EXISTS)
+							.SetPackageName(packageName);
+					}
+					fPackagesToDeactivate.insert(package);
 				}
 			}
 		}
@@ -1558,6 +1563,8 @@ CommitTransactionHandler::_RunPreUninstallScripts()
 	for (PackageSet::iterator it = fPackagesToDeactivate.begin();
 		it != fPackagesToDeactivate.end(); ++it) {
 		Package* package = *it;
+		if (!package->IsActive())
+			continue;
 		fCurrentPackage = package;
 		const BStringList& scripts = package->Info().PreUninstallScripts();
 		int32 count = scripts.CountStrings();
@@ -2012,13 +2019,20 @@ CommitTransactionHandler::_ChangePackageActivationIOCtl(
 {
 	// A package replaced by a file of the same name (a reinstall) has to be
 	// reactivated: packagefs refuses to activate a name that is still active.
+	// An inactive package isn't known to packagefs: it is left out, too.
 	PackageSet packagesToReactivate;
 	PackageSet packagesReplaced;
+	for (PackageSet::iterator oldIt = packagesToDeactivate.begin();
+		 oldIt != packagesToDeactivate.end(); ++oldIt) {
+		if (!(*oldIt)->IsActive())
+			packagesReplaced.insert(*oldIt);
+	}
 	for (PackageSet::iterator it = packagesToActivate.begin();
 		 it != packagesToActivate.end(); ++it) {
 		for (PackageSet::iterator oldIt = packagesToDeactivate.begin();
 			 oldIt != packagesToDeactivate.end(); ++oldIt) {
-			if ((*it)->FileName() == (*oldIt)->FileName()) {
+			if ((*oldIt)->IsActive()
+				&& (*it)->FileName() == (*oldIt)->FileName()) {
 				packagesToReactivate.insert(*it);
 				packagesReplaced.insert(*oldIt);
 				break;
