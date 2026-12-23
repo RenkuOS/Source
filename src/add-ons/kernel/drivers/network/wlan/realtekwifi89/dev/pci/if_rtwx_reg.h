@@ -208,6 +208,9 @@
 #define B_AX_CMAC_ALLCKEN GENMASK(31, 0)
 
 /* XTAL SI registers and fields (mac.h:1690-1722) */
+#define XTAL_SI_XTAL_SC_XI 0x04
+#define XTAL_SI_XTAL_SC_XO 0x05
+#define B_AX_XTAL_SC_MASK GENMASK(6, 0)
 #define XTAL_SI_XTAL_XMD_2 0x24
 #define XTAL_SI_LDO_LPS GENMASK(6, 4)
 #define XTAL_SI_XTAL_XMD_4 0x26
@@ -1254,6 +1257,7 @@
 #define B_AX_PTA_WL_PRI_MASK_BCNQ BIT(8)	/* reg.h:3646 */
 #define B_AX_PTA_WL_TX_EN BIT(1)	/* reg.h:3658 */
 #define B_AX_PWR_REF GENMASK(27, 10)	/* reg.h:3495 */
+#define B_AX_PWR_UL_CFO_MASK GENMASK(2, 0)	/* reg.h:3510 */
 #define B_AX_PWR_UL_TB_1T_MASK GENMASK(4, 0)	/* reg.h:3537 */
 #define B_AX_PWR_UL_TB_2T_MASK GENMASK(4, 0)	/* reg.h:3541 */
 #define B_AX_PWR_UL_TB_CTRL_EN BIT(31)	/* reg.h:3535 */
@@ -1269,6 +1273,10 @@
 #define B_CHBW_MOD_PRICH GENMASK(11, 8)	/* reg.h:9715 */
 #define B_CHBW_MOD_SBW GENMASK(13, 12)	/* reg.h:9714 */
 #define B_CH_IDX_SEG0 GENMASK(23, 16)	/* reg.h:8905 */
+#define B_DCFO GENMASK(7, 0)	/* reg.h:9483 */
+#define B_DCFO_COMP_S0_MSK GENMASK(11, 0)	/* reg.h:9509 */
+#define B_DCFO_OPT_EN BIT(29)	/* reg.h:9514 */
+#define B_DCFO_WEIGHT_MSK GENMASK(27, 24)	/* reg.h:9512 */
 #define B_DPD_PWR_CW GENMASK(17, 9)	/* reg.h:9871 */
 #define B_DPD_REF GENMASK(8, 0)	/* reg.h:9872 */
 #define B_DPD_TSSI_CW GENMASK(26, 18)	/* reg.h:9870 */
@@ -1406,7 +1414,10 @@
 #define R_BTC_BT_COEX_MSK_TABLE 0xDA30	/* reg.h:3673 */
 #define R_BT_DYN_DC_EST_EN_V1 0x4420	/* reg.h:9502 */
 #define R_CHBW_MOD_V1 0x49C4	/* reg.h:9712 */
+#define R_DCFO 0x4264	/* reg.h:9482 */
+#define R_DCFO_COMP_S0 0x448C	/* reg.h:9508 */
 #define R_DCFO_OPT 0x4494	/* reg.h:9513 */
+#define R_DCFO_WEIGHT 0x4490	/* reg.h:9510 */
 #define R_FC0_BW_V1 0x49C0	/* reg.h:9702 */
 #define R_MAC_PIN_SEL 0x0734	/* reg.h:8903 */
 #define R_MAC_SEL 0x09A4	/* reg.h:8944 */

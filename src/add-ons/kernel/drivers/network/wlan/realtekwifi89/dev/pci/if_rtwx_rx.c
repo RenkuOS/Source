@@ -97,6 +97,7 @@
 #define RTW89_PHY_STS_IE00_W0_RPL		GENMASK(15, 7)
 #define RTW89_PHY_STS_IE01_W0_RSSI_AVG_FD	GENMASK(15, 8)
 #define RTW89_PHY_STS_IE01_W0_CH_IDX	GENMASK(23, 16)
+#define RTW89_PHY_STS_IE01_W1_FD_CFO	GENMASK(19, 8)	/* txrx.h:632 */
 #define RTW89_PHYSTS_IE00_CMN_CCK		0
 #define RTW89_PHYSTS_IE01_CMN_OFDM		1
 #define RTW89_CCK_PKT					11
@@ -163,6 +164,8 @@ struct rtwx_rx_phy_ppdu {
 	uint8_t		rpl_avg;
 	uint8_t		chan_idx;
 	bool		valid;
+	bool		has_cfo;
+	int16_t		cfo;		// FD CFO, 1/4 kHz
 };
 
 
@@ -307,6 +310,11 @@ rtwx_rx_process_phy_status_ie(struct rtwx_rx_phy_ppdu* phy,
 			if (phy->rate < RTW89_HW_RATE_OFDM6 || !phy->to_self)
 				break;
 			phy->rpl_avg = FIELD_GET(RTW89_PHY_STS_IE01_W0_RSSI_AVG_FD, w0);
+			// the FD CFO, S(12,2), as the 8852B has cfo_src_fd
+			// (rtw8852b.c:1068, core.c:2146-2155)
+			phy->cfo = (int16_t)(FIELD_GET(RTW89_PHY_STS_IE01_W1_FD_CFO,
+				rtwx_le32(ieHeader + 4)) << 4) >> 4;
+			phy->has_cfo = true;
 			break;
 	}
 }
@@ -415,6 +423,8 @@ rtwx_rx_ppdu_status(struct rtwx_softc* sc, const struct rtwx_rx_desc_info* desc,
 	if ((!desc->mac_info_valid || rtwx_rx_process_mac_ppdu(&phy))
 		&& rtwx_rx_process_phy_ppdu(&phy)) {
 		phy.valid = rtwx_rx_parse_phy_sts(&phy);
+		if (phy.valid && phy.has_cfo)
+			rtwx_cfo_sample(sc, phy.cfo);
 		RTWX_DPRINTF(3, "rx: ppdu %u rate 0x%03x: rssi %u/%u avg %u, ie map "
 			"%u, chan idx %u%s", desc->ppdu_cnt, desc->data_rate,
 			phy.rssi[RF_PATH_A], phy.rssi[RF_PATH_B], phy.rssi_avg, phy.ie,

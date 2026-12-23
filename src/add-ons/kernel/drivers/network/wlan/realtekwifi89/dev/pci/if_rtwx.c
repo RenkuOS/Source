@@ -835,6 +835,8 @@ rtwx_start_chip(struct rtwx_softc* sc)
 	rtwx_set_txpwr_ctrl(sc);
 	rtwx_power_trim(sc);
 	rtwx_bb_cfg_txrx_path(sc);
+	// rtw89_phy_cfo_init(), also of rtw89_phy_dm_init()
+	rtwx_cfo_init(sc);
 
 	RTWX_STEP("mac-ppdu-status", rtwx_mac_cfg_ppdu_status(sc));
 	rtwx_mac_update_rts_threshold(sc);
@@ -1525,6 +1527,7 @@ rtwx_log_stats(struct rtwx_softc* sc, const char* prefix, bool always)
 		(uint64)if_get_counter_default(&ic->ic_if, IFCOUNTER_IERRORS));
 
 	rtwx_tx_log_rings(sc, prefix);
+	rtwx_cfo_log(sc, prefix);
 	struct ifnet* ifp = &ic->ic_if;
 	RTWX_NOTE("%ssend queue: %d frames%s, stopped %" B_PRIu32 " times "
 		"(%" B_PRId64 " ms in all, longest %" B_PRId64 " ms), %" B_PRIu64
@@ -1926,6 +1929,7 @@ rtwx_track_task(void* arg)
 	sc->sc_track_ticks++;
 
 	rtwx_rf_read_thermal(sc);
+	rtwx_cfo_track(sc, sc->sc_associated && ic->ic_state == IEEE80211_S_RUN);
 
 	int stuck = rtwx_tx_check_stuck(sc);
 	if (stuck >= 0) {
@@ -2607,6 +2611,8 @@ rtwx_update_edca(struct rtwx_softc* sc)
 struct rtwx_settings rtwx_settings = {
 	.rx_ampdu = RTWX_RX_AMPDU,
 	.ba_cam_static = RTWX_BA_CAM_STATIC,
+	.cfo = true,
+	.cfo_track = true,
 };
 
 
@@ -2620,12 +2626,18 @@ rtwx_read_settings(void)
 			"rx_ampdu", rtwx_settings.rx_ampdu, true);
 		rtwx_settings.ba_cam_static = get_driver_boolean_parameter(handle,
 			"ba_cam_static", rtwx_settings.ba_cam_static, true);
+		rtwx_settings.cfo = get_driver_boolean_parameter(handle, "cfo",
+			rtwx_settings.cfo, true);
+		rtwx_settings.cfo_track = get_driver_boolean_parameter(handle,
+			"cfo_track", rtwx_settings.cfo_track, true);
 		unload_driver_settings(handle);
 	}
-	RTWX_NOTE("attach: settings (%s): rx_ampdu %s, ba_cam_static %s",
-		handle != NULL ? "from the settings file" : "defaults",
+	RTWX_NOTE("attach: settings (%s): rx_ampdu %s, ba_cam_static %s, cfo %s, "
+		"cfo_track %s", handle != NULL ? "from the settings file" : "defaults",
 		rtwx_settings.rx_ampdu ? "on" : "off",
-		rtwx_settings.ba_cam_static ? "on" : "off");
+		rtwx_settings.ba_cam_static ? "on" : "off",
+		rtwx_settings.cfo ? "on" : "off",
+		rtwx_settings.cfo_track ? "on" : "off");
 }
 
 

@@ -39,6 +39,8 @@ extern int rtwx_debug;
 struct rtwx_settings {
 	bool				rx_ampdu;		// accept the AP's RX Block Ack agreements
 	bool				ba_cam_static;	// static BA CAM entries for them
+	bool				cfo;			// the efuse crystal cap and DCFO set up
+	bool				cfo_track;		// the crystal cap and DCFO tracked
 };
 extern struct rtwx_settings rtwx_settings;
 extern bool rtwx_bringup;
@@ -378,6 +380,25 @@ struct rtwx_softc {
 	struct task			sc_restart_task;
 	struct timeout		sc_restart_to;	// the backoff before a restart
 	uint32_t			sc_rx_filter;	// R_AX_RX_FLTR_OPT bits outside a scan
+	// CFO tracking (struct rtw89_cfo_tracking_info, core.h): CFO in
+	// 1/4 kHz (S(12,2) of the PHY status)
+	struct {
+		bool			enabled;
+		uint8_t			def_cap;	// from the efuse
+		uint8_t			cap;		// as read back (XI)
+		uint8_t			cap_ub;
+		uint8_t			cap_lb;
+		bool			adjust;
+		bool			lock;
+		uint32_t		lock_count;
+		int32_t			tail;		// samples of this period
+		uint32_t		count;
+		int32_t			last_avg;	// the last period's average
+		uint32_t		last_count;
+		int32_t			last_dcfo;	// the last DCFO compensation written
+		uint32_t		adjustments;
+		uint32_t		samples;	// since attach
+	}					sc_cfo;
 	uint32_t			sc_ampdu_refused;	// TIDs whose ADDBA was declined
 	const char*			sc_restart_reason;	// a restart is pending
 	uint32_t			sc_restart_attempt;	// restarts since the chip settled
@@ -679,6 +700,10 @@ void		rtwx_phy_write32_set(struct rtwx_softc* sc, uint32_t addr,
 				uint32_t bits);
 void		rtwx_phy_write32_clr(struct rtwx_softc* sc, uint32_t addr,
 				uint32_t bits);
+void		rtwx_cfo_init(struct rtwx_softc* sc);
+void		rtwx_cfo_sample(struct rtwx_softc* sc, int16_t cfo);
+void		rtwx_cfo_track(struct rtwx_softc* sc, bool linked);
+void		rtwx_cfo_log(struct rtwx_softc* sc, const char* prefix);
 status_t	rtwx_phy_init_reg(struct rtwx_softc* sc,
 				const struct rtwx_phy_table* table, const char* name,
 				rtwx_phy_config_func config, void* context,

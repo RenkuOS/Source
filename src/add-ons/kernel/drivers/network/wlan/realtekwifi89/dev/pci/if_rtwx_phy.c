@@ -716,3 +716,218 @@ rtwx_phy_init_rf_nctl(struct rtwx_softc* sc)
 		status = B_BAD_DATA;
 	return status;
 }
+
+
+//	#pragma mark - CFO (phy.c:4974-5440)
+
+
+/* phy.h:79-87 */
+#define CFO_TRK_ENABLE_TH		(2 << 2)
+#define CFO_TRK_STOP_TH_4		(30 << 2)
+#define CFO_TRK_STOP_TH_3		(20 << 2)
+#define CFO_TRK_STOP_TH_2		(10 << 2)
+#define CFO_TRK_STOP_TH_1		(03 << 2)
+#define CFO_TRK_STOP_TH			(2 << 2)
+#define CFO_SW_COMP_FINE_TUNE	(2 << 2)
+#define CFO_PERIOD_CNT			15
+#define CFO_BOUND				64
+#define RTWX_DCFO_COMP_SFT		10		// dcfo_comp_sft, rtw8852b.c:1071
+
+
+/*!	rtw89_phy_cfo_set_crystal_cap() (phy.c:4974-5003) for the 8852B: both
+	crystal load capacitors through the XTAL SI, then the XI value read
+	back.
+*/
+static void
+rtwx_cfo_set_crystal_cap(struct rtwx_softc* sc, uint8_t cap, bool force)
+{
+	if (!force && sc->sc_cfo.cap == cap)
+		return;
+	rtwx_write_xtal_si(sc, XTAL_SI_XTAL_SC_XO, cap, 0xff);
+	rtwx_write_xtal_si(sc, XTAL_SI_XTAL_SC_XI, cap, 0xff);
+	uint8_t xi = cap;
+	if (rtwx_read_xtal_si(sc, XTAL_SI_XTAL_SC_XI, &xi) != B_OK)
+		xi = cap;
+	sc->sc_cfo.cap = xi;
+}
+
+
+/*!	rtw89_phy_cfo_init() (phy.c:5073-5099) with rtw89_dcfo_comp_init()
+	(phy.c:5052-5071): the crystal cap from the efuse, the DCFO
+	compensation enabled with weight 8, and, as the 8852B has cfo_hw_comp
+	(rtw8852b.c:1069), the uplink CFO field of PWR_UL_CTRL2 at 6. rtw89 does
+	this in rtw89_phy_dm_init(), after the TX power unit wrote that
+	register.
+*/
+void
+rtwx_cfo_init(struct rtwx_softc* sc)
+{
+	memset(&sc->sc_cfo, 0, sizeof(sc->sc_cfo));
+	if (!rtwx_settings.cfo) {
+		RTWX_LOG("cfo: off (settings); crystal cap left at its power-on "
+			"value");
+		return;
+	}
+
+	uint8_t before = 0;
+	rtwx_read_xtal_si(sc, XTAL_SI_XTAL_SC_XI, &before);
+	sc->sc_cfo.enabled = true;
+	sc->sc_cfo.def_cap = sc->sc_efuse.xtal_cap & B_AX_XTAL_SC_MASK;
+	sc->sc_cfo.cap_ub = min_c(sc->sc_cfo.def_cap + CFO_BOUND, 0x7f);
+	sc->sc_cfo.cap_lb = max_c(sc->sc_cfo.def_cap - CFO_BOUND, 0x1);
+	rtwx_cfo_set_crystal_cap(sc, sc->sc_cfo.def_cap, true);
+
+	rtwx_phy_write32_mask(sc, R_DCFO_OPT, B_DCFO_OPT_EN, 1);
+	rtwx_phy_write32_mask(sc, R_DCFO_WEIGHT, B_DCFO_WEIGHT_MSK, 8);
+	rtwx_write32_mask(sc, R_AX_PWR_UL_CTRL2, B_AX_PWR_UL_CFO_MASK, 0x6);
+	RTWX_LOG("cfo: crystal cap 0x%02x from the efuse (was 0x%02x, reads "
+		"back 0x%02x), DCFO compensation on", sc->sc_cfo.def_cap, before,
+		sc->sc_cfo.cap);
+}
+
+
+/*!	rtw89_phy_cfo_parse() (phy.c:5429-5441): one CFO sample (1/4 kHz) of
+	an OFDM PPDU to this station.
+*/
+void
+rtwx_cfo_sample(struct rtwx_softc* sc, int16_t cfo)
+{
+	if (!sc->sc_cfo.enabled)
+		return;
+	sc->sc_cfo.tail += cfo;
+	sc->sc_cfo.count++;
+	sc->sc_cfo.samples++;
+}
+
+
+/* rtw89_phy_cfo_reset() (phy.c:5006-5021): a step back to the default */
+static void
+rtwx_cfo_reset(struct rtwx_softc* sc)
+{
+	sc->sc_cfo.adjust = false;
+	if (sc->sc_cfo.cap == sc->sc_cfo.def_cap)
+		return;
+	uint8_t cap = sc->sc_cfo.cap;
+	cap += cap > sc->sc_cfo.def_cap ? -1 : 1;
+	rtwx_cfo_set_crystal_cap(sc, cap, false);
+}
+
+
+/* rtw89_phy_cfo_crystal_cap_adjust() (phy.c:5101-5141) */
+static void
+rtwx_cfo_crystal_cap_adjust(struct rtwx_softc* sc, int32_t cfo)
+{
+	if (cfo == 0)
+		return;
+	int32_t magnitude = cfo < 0 ? -cfo : cfo;
+	if (!sc->sc_cfo.adjust) {
+		if (magnitude > CFO_TRK_ENABLE_TH)
+			sc->sc_cfo.adjust = true;
+	} else if (magnitude <= CFO_TRK_STOP_TH)
+		sc->sc_cfo.adjust = false;
+	if (!sc->sc_cfo.adjust)
+		return;
+
+	int sign = cfo > 0 ? 1 : -1;
+	int cap = sc->sc_cfo.cap;
+	if (magnitude > CFO_TRK_STOP_TH_4)
+		cap += 3 * sign;
+	else if (magnitude > CFO_TRK_STOP_TH_3)
+		cap += 3 * sign;
+	else if (magnitude > CFO_TRK_STOP_TH_2)
+		cap += 1 * sign;
+	else if (magnitude > CFO_TRK_STOP_TH_1)
+		cap += 1 * sign;
+	else
+		return;
+	cap = max_c(0, min_c(cap, 127));
+	rtwx_cfo_set_crystal_cap(sc, (uint8_t)cap, false);
+}
+
+
+/*!	rtw89_dcfo_comp() (phy.c:5023-5050) with the 8852B's dcfo_comp
+	register (rtw8852b.c:153-155): the residual CFO into the DCFO
+	compensation.
+*/
+static void
+rtwx_dcfo_comp(struct rtwx_softc* sc, int32_t cfo)
+{
+	if (cfo == 0)
+		return;
+	int32_t step = (int32_t)rtwx_phy_read32_mask(sc, R_DCFO, B_DCFO);
+	int sign = cfo > 0 ? 1 : -1;
+	int32_t value = cfo / 625 + sign * step;
+	rtwx_phy_write32_mask(sc, R_DCFO_COMP_S0, B_DCFO_COMP_S0_MSK,
+		(uint32_t)value & B_DCFO_COMP_S0_MSK);
+	sc->sc_cfo.last_dcfo = value;
+}
+
+
+/*!	rtw89_phy_cfo_dm() (phy.c:5284-5344) for one associated AP (the
+	average of rtw89_phy_average_cfo_calc(), phy.c:5143-5172), once per
+	health check, as rtw89's track work runs it below the throughput of its
+	250 ms mode (rtw89_phy_cfo_track(), phy.c:5370-5427).
+*/
+void
+rtwx_cfo_track(struct rtwx_softc* sc, bool linked)
+{
+	if (!sc->sc_cfo.enabled || !rtwx_settings.cfo_track)
+		return;
+	if (!linked) {
+		rtwx_cfo_reset(sc);
+		return;
+	}
+	if (sc->sc_cfo.count == 0)
+		return;
+
+	int32_t average = sc->sc_cfo.tail / (int32_t)sc->sc_cfo.count;
+	int32_t dcfo = (int32_t)(((int64_t)sc->sc_cfo.tail << RTWX_DCFO_COMP_SFT)
+		/ (int64_t)sc->sc_cfo.count);
+	sc->sc_cfo.last_avg = average;
+	sc->sc_cfo.last_count = sc->sc_cfo.count;
+
+	if (sc->sc_cfo.lock) {
+		if (++sc->sc_cfo.lock_count > CFO_PERIOD_CNT) {
+			sc->sc_cfo.lock = false;
+			sc->sc_cfo.lock_count = 0;
+		} else
+			rtwx_cfo_reset(sc);
+		return;
+	}
+	if (sc->sc_cfo.cap >= sc->sc_cfo.cap_ub
+		|| sc->sc_cfo.cap <= sc->sc_cfo.cap_lb) {
+		sc->sc_cfo.lock = true;
+		rtwx_cfo_reset(sc);
+		return;
+	}
+
+	uint8_t before = sc->sc_cfo.cap;
+	rtwx_cfo_crystal_cap_adjust(sc, average);
+	if (sc->sc_cfo.cap != before) {
+		sc->sc_cfo.adjustments++;
+		if (dcfo > 0)
+			dcfo -= CFO_SW_COMP_FINE_TUNE << RTWX_DCFO_COMP_SFT;
+		else
+			dcfo += CFO_SW_COMP_FINE_TUNE << RTWX_DCFO_COMP_SFT;
+	}
+	rtwx_dcfo_comp(sc, dcfo);
+	sc->sc_cfo.tail = 0;
+	sc->sc_cfo.count = 0;
+}
+
+
+void
+rtwx_cfo_log(struct rtwx_softc* sc, const char* prefix)
+{
+	if (!sc->sc_cfo.enabled) {
+		RTWX_NOTE("%scfo: off (settings)", prefix);
+		return;
+	}
+	RTWX_NOTE("%scfo: crystal cap 0x%02x (efuse 0x%02x)%s, last average %"
+		B_PRId32 " Hz over %" B_PRIu32 " frames, %" B_PRIu32 " cap changes, "
+		"DCFO %" B_PRId32 ", %" B_PRIu32 " samples%s", prefix, sc->sc_cfo.cap,
+		sc->sc_cfo.def_cap, sc->sc_cfo.lock ? " (locked: out of bounds)" : "",
+		sc->sc_cfo.last_avg * 250, sc->sc_cfo.last_count,
+		sc->sc_cfo.adjustments, sc->sc_cfo.last_dcfo, sc->sc_cfo.samples,
+		rtwx_settings.cfo_track ? "" : ", tracking off (settings)");
+}
