@@ -207,6 +207,14 @@ Port::SetPipe(Pipe* pipe)
 }
 
 
+bool
+Port::ScaledTiming(const display_mode& mode, display_timing& hardware)
+{
+	hardware = mode.timing;
+	return false;
+}
+
+
 status_t
 Port::Power(bool enabled)
 {
@@ -1269,6 +1277,35 @@ LVDSPort::_PortRegister()
 }
 
 
+bool
+LVDSPort::ScaledTiming(const display_mode& mode, display_timing& hardware)
+{
+	hardware = mode.timing;
+
+	// TODO figure out how it's done (or if we need to configure something at
+	// all) for other generations
+	if (gInfo->shared_info->device_type.Generation() > 6
+		|| gInfo->shared_info->device_type.Generation() < 3
+		|| !gInfo->shared_info->got_vbt) {
+		// We don't have VBT data, try to set the requested mode directly
+		// and hope for the best
+		TRACE("Setting LVDS mode without VBT info or on unhandled hardware "
+			"generation, scaling may not work\n");
+		return false;
+	}
+
+	// At the native size, the requested timing (and refresh) is used.
+	const display_timing& panel = gInfo->shared_info->panel_timing;
+	if (panel.h_display == mode.timing.h_display
+		&& panel.v_display == mode.timing.v_display)
+		return false;
+
+	// Otherwise the panel fitter scales to the VBT's panel mode.
+	hardware = panel;
+	return true;
+}
+
+
 status_t
 LVDSPort::SetDisplayMode(display_mode* target, uint32 colorMode)
 {
@@ -1310,40 +1347,12 @@ LVDSPort::SetDisplayMode(display_mode* target, uint32 colorMode)
 	// native video mode, and let the panel fitter do the scaling. But the
 	// place where the scaling happens varies accross generations of devices.
 	display_timing hardwareTarget;
-	bool needsScaling = false;
-
-	// TODO figure out how it's done (or if we need to configure something at
-	// all) for other generations
-	if (gInfo->shared_info->device_type.Generation() <= 6
-		&& gInfo->shared_info->device_type.Generation() >= 3
-		&& gInfo->shared_info->got_vbt) {
-		// Set vbios hardware panel mode as base
-		hardwareTarget = gInfo->shared_info->panel_timing;
-
-		if (hardwareTarget.h_display == target->timing.h_display
-				&& hardwareTarget.v_display == target->timing.v_display) {
-			// We are setting the native video mode, nothing special to do
-			// Note: this means refresh and timing might vary according to requested mode.
-			hardwareTarget = target->timing;
-			TRACE("%s: Setting LVDS to native resolution at %" B_PRIu32 "Hz\n", __func__,
-				hardwareTarget.pixel_clock * 1000 / (hardwareTarget.h_total * hardwareTarget.v_total));
-		} else {
-			// We need to enable the panel fitter
-			TRACE("%s: Hardware mode will actually be %dx%d at %" B_PRIu32 "Hz\n", __func__,
-				hardwareTarget.h_display, hardwareTarget.v_display,
-				hardwareTarget.pixel_clock * 1000 / (hardwareTarget.h_total * hardwareTarget.v_total));
-
-			// FIXME we should also get the refresh frequency from the target
-			// mode, and then "sanitize" the resulting mode we made up.
-			needsScaling = true;
-		}
-	} else {
-		TRACE("Setting LVDS mode without VBT info or on unhandled hardware "
-			"generation, scaling may not work\n");
-		// We don't have VBT data, try to set the requested mode directly
-		// and hope for the best
-		hardwareTarget = target->timing;
-	}
+	bool needsScaling = ScaledTiming(*target, hardwareTarget);
+	TRACE("%s: hardware mode %dx%d at %" B_PRIu32 "Hz%s\n", __func__,
+		hardwareTarget.h_display, hardwareTarget.v_display,
+		hardwareTarget.pixel_clock * 1000
+			/ (hardwareTarget.h_total * hardwareTarget.v_total),
+		needsScaling ? ", scaled" : "");
 
 	// Setup PanelFitter and Train FDI if it exists
 	PanelFitter* fitter = fPipe->PFT();
@@ -2155,6 +2164,35 @@ DisplayPort::_SetPortLinkGen6(const display_timing& timing)
 }
 
 
+bool
+DisplayPort::ScaledTiming(const display_mode& mode, display_timing& hardware)
+{
+	hardware = mode.timing;
+
+	// note: upto/including generation 5 laptop panels are still LVDS types,
+	// handled elsewhere.
+	if (gInfo->shared_info->device_type.Generation() <= 4
+		|| PortIndex() != INTEL_PORT_A
+		|| (!gInfo->shared_info->device_type.IsMobile() && !_IsEDPPort()))
+		return false;
+
+	if (!gInfo->shared_info->got_vbt) {
+		//fixme: We should now first try for EDID info detailed timing, highest
+		//res in list: that's the native mode as well. If we also have no EDID,
+		//then fallback to setting mode directly as below.
+		TRACE("%s: Setting internal panel mode without VBT info generation, "
+			"scaling may not work\n", __func__);
+		return false;
+	}
+
+	// The internal panel gets the VBT's panel mode, also at its native size;
+	// the panel fitter scales any other size to it.
+	hardware = gInfo->shared_info->panel_timing;
+	return hardware.h_display != mode.timing.h_display
+		|| hardware.v_display != mode.timing.v_display;
+}
+
+
 status_t
 DisplayPort::SetDisplayMode(display_mode* target, uint32 colorMode)
 {
@@ -2172,38 +2210,11 @@ DisplayPort::SetDisplayMode(display_mode* target, uint32 colorMode)
 		fPipe->ConfigureTimings(target);
 		result = _SetPortLinkGen4(target->timing);
 	} else {
-		display_timing hardwareTarget = target->timing;
-		bool needsScaling = false;
-		if ((PortIndex() == INTEL_PORT_A)
-			&& (gInfo->shared_info->device_type.IsMobile() || _IsEDPPort())) {
-			// For internal panels, we may need to set the timings according to the panel
-			// native video mode, and let the panel fitter do the scaling.
-			// note: upto/including generation 5 laptop panels are still LVDS types, handled elsewhere.
-
-			if (gInfo->shared_info->got_vbt) {
-				// Set vbios hardware panel mode as base
-				hardwareTarget = gInfo->shared_info->panel_timing;
-
-				if (hardwareTarget.h_display == target->timing.h_display
-						&& hardwareTarget.v_display == target->timing.v_display) {
-					// We are feeding the native video mode, nothing to do: disable scaling
-					TRACE("%s: Requested mode is panel's native resolution: disabling scaling\n", __func__);
-				} else {
-					// We need to enable the panel fitter
-					TRACE("%s: Requested mode is not panel's native resolution: enabling scaling\n", __func__);
-					needsScaling = true;
-				}
-			} else {
-				//fixme: We should now first try for EDID info detailed timing, highest res in list: that's the
-				//native mode as well. If we also have no EDID, then fallback to setting mode directly as below.
-
-				TRACE("%s: Setting internal panel mode without VBT info generation, scaling may not work\n",
-					__func__);
-				// We don't have VBT data, try to set the requested mode directly
-				// and hope for the best
-				hardwareTarget = target->timing;
-			}
-		}
+		display_timing hardwareTarget;
+		bool needsScaling = ScaledTiming(*target, hardwareTarget);
+		TRACE("%s: hardware mode %dx%d%s\n", __func__,
+			hardwareTarget.h_display, hardwareTarget.v_display,
+			needsScaling ? ", scaled" : "");
 
 		result = B_OK;
 		if (PortIndex() != INTEL_PORT_A)
@@ -3062,6 +3073,72 @@ DigitalDisplayInterface::_SetPortLinkGen8(const display_timing& timing, uint32 p
 	return B_OK;
 }
 
+
+bool
+DigitalDisplayInterface::ScaledTiming(const display_mode& mode,
+	display_timing& hardware)
+{
+	hardware = mode.timing;
+	if (!_IsInternalPanel())
+		return false;
+
+	// For internal panels, we may need to set the timings according to the
+	// panel native video mode, and let the panel fitter do the scaling.
+	if (!gInfo->shared_info->got_vbt && !HasEDID()) {
+		TRACE("%s: Setting internal panel mode without VBT info generation, "
+			"scaling may not work\n", __func__);
+		// We don't have VBT data, try to set the requested mode directly
+		// and hope for the best
+		return false;
+	}
+
+	// Set vbios hardware panel mode as base
+	display_timing panel = gInfo->shared_info->panel_timing;
+	if (HasEDID()) {
+		// the first detailed timing supposed to be the best supported one
+		int i;
+		for (i = 0; i < EDID1_NUM_DETAILED_MONITOR_DESC; ++i) {
+			edid1_detailed_monitor *monitor = &fEDIDInfo.detailed_monitor[i];
+			if (monitor->monitor_desc_type == EDID1_IS_DETAILED_TIMING)
+				break;
+		}
+		if (i < EDID1_NUM_DETAILED_MONITOR_DESC) {
+			TRACE("%s: Using EDID detailed timing %d for the internal panel\n",
+				__func__, i);
+			const edid1_detailed_timing& timing
+				= fEDIDInfo.detailed_monitor[i].data.detailed_timing;
+			panel.pixel_clock = timing.pixel_clock * 10;
+			panel.h_display = timing.h_active;
+			panel.h_sync_start = timing.h_active + timing.h_sync_off;
+			panel.h_sync_end = panel.h_sync_start + timing.h_sync_width;
+			panel.h_total = timing.h_active + timing.h_blank;
+			panel.v_display = timing.v_active;
+			panel.v_sync_start = timing.v_active + timing.v_sync_off;
+			panel.v_sync_end = panel.v_sync_start + timing.v_sync_width;
+			panel.v_total = timing.v_active + timing.v_blank;
+			panel.flags = 0;
+			if (timing.sync == 3) {
+				if (timing.misc & 1)
+					panel.flags |= B_POSITIVE_HSYNC;
+				if (timing.misc & 2)
+					panel.flags |= B_POSITIVE_VSYNC;
+			}
+			if (timing.interlaced)
+				panel.flags |= B_TIMING_INTERLACED;
+		}
+	}
+
+	// At the native size, the requested timing (and refresh) is used.
+	if (panel.h_display == mode.timing.h_display
+		&& panel.v_display == mode.timing.v_display)
+		return false;
+
+	// Otherwise the panel fitter scales to the panel's native mode.
+	hardware = panel;
+	return true;
+}
+
+
 status_t
 DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 {
@@ -3074,73 +3151,13 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 		return B_ERROR;
 	}
 
-	display_timing hardwareTarget = target->timing;
-	bool needsScaling = false;
-	if (_IsInternalPanel()) {
-		// For internal panels, we may need to set the timings according to the panel
-		// native video mode, and let the panel fitter do the scaling.
-
-		if (gInfo->shared_info->got_vbt || HasEDID()) {
-			// Set vbios hardware panel mode as base
-			hardwareTarget = gInfo->shared_info->panel_timing;
-			if (HasEDID()) {
-				// the first detailed timing supposed to be the best supported one
-				int i;
-				for (i = 0; i < EDID1_NUM_DETAILED_MONITOR_DESC; ++i) {
-					edid1_detailed_monitor *monitor = &fEDIDInfo.detailed_monitor[i];
-					if (monitor->monitor_desc_type == EDID1_IS_DETAILED_TIMING)
-						break;
-				}
-				if (i < EDID1_NUM_DETAILED_MONITOR_DESC) {
-					TRACE("%s: Using EDID detailed timing %d for the internal panel\n",
-						__func__, i);
-					const edid1_detailed_timing& timing
-						= fEDIDInfo.detailed_monitor[i].data.detailed_timing;
-					hardwareTarget.pixel_clock = timing.pixel_clock * 10;
-					hardwareTarget.h_display = timing.h_active;
-					hardwareTarget.h_sync_start = timing.h_active + timing.h_sync_off;
-					hardwareTarget.h_sync_end = hardwareTarget.h_sync_start + timing.h_sync_width;
-					hardwareTarget.h_total = timing.h_active + timing.h_blank;
-					hardwareTarget.v_display = timing.v_active;
-					hardwareTarget.v_sync_start = timing.v_active + timing.v_sync_off;
-					hardwareTarget.v_sync_end = hardwareTarget.v_sync_start + timing.v_sync_width;
-					hardwareTarget.v_total = timing.v_active + timing.v_blank;
-					hardwareTarget.flags = 0;
-					if (timing.sync == 3) {
-						if (timing.misc & 1)
-							hardwareTarget.flags |= B_POSITIVE_HSYNC;
-						if (timing.misc & 2)
-							hardwareTarget.flags |= B_POSITIVE_VSYNC;
-					}
-					if (timing.interlaced)
-						hardwareTarget.flags |= B_TIMING_INTERLACED;
-				}
-			}
-			if (hardwareTarget.h_display == target->timing.h_display
-					&& hardwareTarget.v_display == target->timing.v_display) {
-				// We are setting the native video mode, nothing special to do
-				// Note: this means refresh and timing might vary according to requested mode.
-				hardwareTarget = target->timing;
-				TRACE("%s: Setting internal panel to native resolution at %" B_PRIu32 "Hz\n", __func__,
-					hardwareTarget.pixel_clock * 1000 / (hardwareTarget.h_total * hardwareTarget.v_total));
-			} else {
-				// We need to enable the panel fitter
-				TRACE("%s: Hardware mode will actually be %dx%d at %" B_PRIu32 "Hz\n", __func__,
-					hardwareTarget.h_display, hardwareTarget.v_display,
-					hardwareTarget.pixel_clock * 1000 / (hardwareTarget.h_total * hardwareTarget.v_total));
-
-				// FIXME we should also get the refresh frequency from the target
-				// mode, and then "sanitize" the resulting mode we made up.
-				needsScaling = true;
-			}
-		} else {
-			TRACE("%s: Setting internal panel mode without VBT info generation, scaling may not work\n",
-				__func__);
-			// We don't have VBT data, try to set the requested mode directly
-			// and hope for the best
-			hardwareTarget = target->timing;
-		}
-	}
+	display_timing hardwareTarget;
+	bool needsScaling = ScaledTiming(*target, hardwareTarget);
+	TRACE("%s: hardware mode %dx%d at %" B_PRIu32 "Hz%s\n", __func__,
+		hardwareTarget.h_display, hardwareTarget.v_display,
+		hardwareTarget.pixel_clock * 1000
+			/ (hardwareTarget.h_total * hardwareTarget.v_total),
+		needsScaling ? ", scaled" : "");
 
 	// Gen12 combo PHY: keep what the BIOS lit when possible (a TMDS port only gets a new pixel
 	// clock below, a DP link is kept if the mode fits it), else bring the port up ourselves.
