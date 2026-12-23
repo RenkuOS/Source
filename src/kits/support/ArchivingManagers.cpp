@@ -13,6 +13,7 @@
 #include <typeinfo>
 
 #include <StackOrHeapArray.h>
+#include <UnarchivingPrivate.h>
 
 
 namespace BPrivate {
@@ -377,30 +378,50 @@ BUnarchiveManager::UnarchiverLeaving(const BUnarchiver* unarchiver,
 void
 BUnarchiveManager::RelinquishOwnership(BArchivable* archivable)
 {
-	int32 token = NULL_TOKEN;
-	if (archivable)
-		token = archivable->fArchivingToken;
-
-	if (token < 0 || token >= fObjectCount
-		|| fObjects[token].archivable != archivable)
-		return;
-
-	fObjects[token].adopted = false;
+	int32 token = _IndexOf(archivable);
+	if (token != NULL_TOKEN)
+		fObjects[token].adopted = false;
 }
 
 
 void
 BUnarchiveManager::AssumeOwnership(BArchivable* archivable)
 {
-	int32 token = NULL_TOKEN;
-	if (archivable)
-		token = archivable->fArchivingToken;
+	int32 token = _IndexOf(archivable);
+	if (token != NULL_TOKEN)
+		fObjects[token].adopted = true;
+}
 
-	if (token < 0 || token >= fObjectCount
-		|| fObjects[token].archivable != archivable)
-		return;
 
-	fObjects[token].adopted = true;
+bool
+BUnarchiveManager::IsOwned(const BArchivable* archivable)
+{
+	int32 token = _IndexOf(archivable);
+	return token != NULL_TOKEN && fObjects[token].adopted;
+}
+
+
+int32
+BUnarchiveManager::_IndexOf(const BArchivable* archivable)
+{
+	if (archivable == NULL)
+		return NULL_TOKEN;
+
+	int32 token = archivable->fArchivingToken;
+	if (token >= 0 && token < fObjectCount
+		&& fObjects[token].archivable == archivable) {
+		return token;
+	}
+
+	// UnarchiverLeaving() clears the token of an object once its
+	// AllUnarchived() has run, but the objects that come after it can still
+	// take or give up ownership of it.
+	for (int32 i = 0; i < fObjectCount; i++) {
+		if (fObjects[i].archivable == archivable)
+			return i;
+	}
+
+	return NULL_TOKEN;
 }
 
 
@@ -409,4 +430,16 @@ BUnarchiveManager::Acquire()
 {
 	if (fRefCount >= 0)
 		fRefCount++;
+}
+
+
+// #pragma mark - private
+
+
+bool
+BPrivate::Archiving::IsOwned(const BMessage* archive,
+	const BArchivable* object)
+{
+	BUnarchiveManager* manager = BManagerBase::UnarchiveManager(archive);
+	return manager != NULL && manager->IsOwned(object);
 }

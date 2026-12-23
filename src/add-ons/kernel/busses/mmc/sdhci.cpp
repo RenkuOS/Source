@@ -74,6 +74,7 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll,
 	fSdioAdmaFailed(false),
 	fLastAdmaError(0),
 	fStopMode(kStopModeSingle),
+	fReportsTransferComplete(false),
 	fReference(NULL),
 	fUseDataTransferMode(false),
 	fDataTransferMode(0),
@@ -1021,7 +1022,8 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 {
 	// With ADMA2, the data may also be given as a list of physical ranges
 	// (\a vecs) instead of \a physical: one descriptor table covers them all,
-	// and the whole list is a single command.
+	// and the whole list is a single command. B_NOT_SUPPORTED means that the
+	// ranges cannot be described that way, and that the command was not sent.
 	if (vecs != NULL && dataMode != kDataModeAdma2)
 		return B_BAD_VALUE;
 
@@ -1077,12 +1079,12 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 				size_t remaining = vecs != NULL ? vecs[i].length : length;
 				if ((address & 3) != 0 || (remaining & 3) != 0
 					|| (uint64)address + remaining > 0x100000000ULL) {
-					return B_BAD_VALUE;
+					return B_NOT_SUPPORTED;
 				}
 				total += remaining;
 				while (remaining > 0) {
 					if (count >= maxDescriptors)
-						return B_BAD_VALUE;
+						return B_NOT_SUPPORTED;
 					size_t chunk = std::min(remaining, kAdma2MaxTransferLength);
 					adma2_descriptor& descriptor = fDmaDescriptors[count++];
 					descriptor.attributes = kAdma2Valid | kAdma2ActTran;
@@ -1093,7 +1095,7 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 				}
 			}
 			if (count == 0 || total != length)
-				return B_BAD_VALUE;
+				return B_NOT_SUPPORTED;
 			// The last descriptor ends the table
 			fDmaDescriptors[count - 1].attributes |= kAdma2End | kAdma2Interrupt;
 
@@ -1273,8 +1275,10 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 				status = B_IO_ERROR;
 				break;
 			}
-			if ((intStatus & SDHCI_INT_TRANS_CMP) != 0)
+			if ((intStatus & SDHCI_INT_TRANS_CMP) != 0) {
+				fReportsTransferComplete = true;
 				break;
+			}
 			if ((live & SDHCI_INT_DMA) != 0) {
 				fRegisters->interrupt_status = SDHCI_INT_DMA;
 				fRegisters->system_address = fRegisters->system_address;
@@ -1296,8 +1300,17 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 					status = B_IO_ERROR;
 					break;
 				}
-				if ((again & SDHCI_INT_TRANS_CMP) != 0)
+				if ((again & SDHCI_INT_TRANS_CMP) != 0) {
+					fReportsTransferComplete = true;
 					break;
+				}
+				if (!sawDataLineBusy && fReportsTransferComplete) {
+					// This controller does report the end of its transfers,
+					// and there was no sign of this one at all: the buffer
+					// would hold old data.
+					status = B_TIMED_OUT;
+					break;
+				}
 				if (atomic_add(&sFallbackLogCount, 1) < 5) {
 					TRACE_ALWAYS("transfer end detected from the data line "
 						"state, transfer complete status not seen (command "
@@ -1349,6 +1362,15 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 	if (_WaitDataLineIdle(timeout) != B_OK) {
 		_AbortTransfer("data line stuck busy after transfer");
 		return B_TIMED_OUT;
+	}
+
+	// ExecuteCommand() leaves a command line that stays busy alone while the
+	// data moves. Now that the transfer is over it must be free, or the next
+	// command would only wait for it and fail.
+	if (fRegisters->present_state.CommandInhibit()) {
+		ERROR("command %u: command line still busy after the transfer, "
+			"resetting it\n", command);
+		fRegisters->software_reset.ResetCommandLine();
 	}
 
 	fRegisters->interrupt_status = kDataStatusBits;
@@ -1420,18 +1442,20 @@ SdhciBus::_ResyncDevice(const char* when)
 {
 	uint32 present = fRegisters->present_state.Bits();
 	uint32 cardStatus = 0;
-	status_t status = ExecuteCommand(SEND_STATUS, fSelectedRca << 16,
-		&cardStatus);
-	uint32 state = (cardStatus >> 9) & 0xf;
-	TRACE_ALWAYS("%s: present state %08" B_PRIx32 ", card status %08" B_PRIx32
-		" (state %" B_PRIu32 ")%s\n", when, present, cardStatus, state,
-		status != B_OK ? ", CMD13 failed" : "");
+	if (fSelectedRca != 0) {
+		status_t status = ExecuteCommand(SEND_STATUS,
+			(uint32)fSelectedRca << 16, &cardStatus);
+		uint32 state = (cardStatus >> 9) & 0xf;
+		TRACE_ALWAYS("%s: present state %08" B_PRIx32 ", card status %08"
+			B_PRIx32 " (state %" B_PRIu32 ")%s\n", when, present, cardStatus,
+			state, status != B_OK ? ", CMD13 failed" : "");
 
-	// 5: data, 6: receive data. CMD12 is harmless in the transfer state.
-	if (status != B_OK || state == 5 || state == 6) {
-		uint32 response;
-		ExecuteCommand(SD_STOP_TRANSMISSION, 0, &response);
-		TRACE_ALWAYS("%s: stop transmission sent\n", when);
+		// 5: data, 6: receive data. CMD12 is harmless in the transfer state.
+		if (status != B_OK || state == 5 || state == 6) {
+			uint32 response;
+			ExecuteCommand(SD_STOP_TRANSMISSION, 0, &response);
+			TRACE_ALWAYS("%s: stop transmission sent\n", when);
+		}
 	}
 
 	// data the controller still holds for the driver to read
@@ -1445,7 +1469,7 @@ SdhciBus::_ResyncDevice(const char* when)
 		TRACE_ALWAYS("%s: %" B_PRIu32 " stale bytes drained\n", when, drained);
 
 	fRegisters->software_reset.ResetDataLine();
-	fRegisters->interrupt_status = fRegisters->interrupt_status;
+	fRegisters->interrupt_status = kClearableStatusBits;
 }
 
 
@@ -1759,6 +1783,13 @@ SdhciBus::SetTiming(int timing, uint32 flags)
 {
 	if (timing < MMC_TIMING_LEGACY || timing > MMC_TIMING_HS400)
 		return B_BAD_VALUE;
+	// The bus manager switches SD memory cards with the SCR and the CMD6
+	// switch status, which ExecuteCommand() and ReadData() cannot read yet:
+	// such cards stay at the legacy timing.
+	if (timing != MMC_TIMING_LEGACY && !_IsMMC()
+		&& fCardType != CARD_TYPE_SDIO) {
+		return B_NOT_SUPPORTED;
+	}
 	const char* name = mmc_timing_name(timing);
 
 	int kilohertz = 52000;
@@ -1887,6 +1918,12 @@ SdhciBus::DoIO(uint8_t command, IOOperation* operation, bool offsetAsSectors)
 	// We can only read complete sectors
 	ASSERT(length % kBlockSize == 0);
 
+	// The command argument is 32 bits: in bytes or in sectors, the end of
+	// the transfer must fit in it, or the address would wrap around.
+	const off_t unit = offsetAsSectors ? kBlockSize : 1;
+	if (offset < 0 || (uint64)(offset + length) / unit > ((uint64)1 << 32))
+		return B_BAD_VALUE;
+
 	_SelectTransferMode();
 
 	const generic_io_vec* vecs = operation->Vecs();
@@ -1902,10 +1939,13 @@ SdhciBus::DoIO(uint8_t command, IOOperation* operation, bool offsetAsSectors)
 			total += vecs[i].length;
 		if (vecCount > 1 && total == length && length / kBlockSize <= 0xffff) {
 			uint32 argument = offset / (offsetAsSectors ? kBlockSize : 1);
+			// One command now moves up to 32 MiB, and a slow card writes only
+			// a few MB/s: allow a second per MiB on top.
+			const bigtime_t timeout = kTransferTimeout
+				+ (bigtime_t)(length >> 20) * 1000000;
 			status_t status = _TransferBlocks(isWrite, argument,
 				offsetAsSectors ? 1 : kBlockSize, length / kBlockSize,
-				fDataMode, fStopMode, 0, NULL, kTransferTimeout, vecs,
-				vecCount);
+				fDataMode, fStopMode, 0, NULL, timeout, vecs, vecCount);
 			static int32 sGatherLogCount = 0;
 			if (atomic_add(&sGatherLogCount, 1) < 3) {
 				TRACE_ALWAYS("%s of %" B_PRIuGENADDR " bytes in %" B_PRIu32
@@ -1915,7 +1955,7 @@ SdhciBus::DoIO(uint8_t command, IOOperation* operation, bool offsetAsSectors)
 			}
 			if (status == B_OK)
 				return B_OK;
-			if (status != B_BAD_VALUE) {
+			if (status != B_NOT_SUPPORTED) {
 				ERROR("%s of %" B_PRIuGENADDR " bytes in %" B_PRIu32 " ranges at %"
 					B_PRIdOFF " failed: %s\n", isWrite ? "write" : "read",
 					length, vecCount, offset, strerror(status));

@@ -434,7 +434,17 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
 		// we are pre-registered => the app info has been filled in
 		// Check whether we need to replace the looper port with a port
 		// created by the roster.
-		if (appInfo.port >= 0 && appInfo.port != fMsgPort) {
+		// The roster gives that port to the team it launched, and exec()
+		// deletes a team's ports: an app started by a launcher script that
+		// exec()s it would adopt a dead port and spin in task_looper() on
+		// B_BAD_PORT_ID. Keep our own port then; the registrar takes
+		// whatever port CompleteRegistration() reports.
+		port_info portInfo;
+		bool rosterPortGone = appInfo.port >= 0 && appInfo.port != fMsgPort
+			&& (get_port_info(appInfo.port, &portInfo) != B_OK
+				|| portInfo.team != team);
+		if (appInfo.port >= 0 && appInfo.port != fMsgPort
+			&& !rosterPortGone) {
 			delete_port(fMsgPort);
 			fMsgPort = appInfo.port;
 		} else
@@ -445,6 +455,17 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
 		// complete the registration
 		fInitError = BRoster::Private().CompleteRegistration(team, thread,
 						appInfo.port);
+		if (fInitError == B_OK && rosterPortGone) {
+			// The launch messages the roster sent (B_ARGV_RECEIVED,
+			// B_READY_TO_RUN) went down with its port; send them ourselves,
+			// as an app that was not pre-registered does.
+			if (__libc_argc > 1) {
+				BMessage argvMessage(B_ARGV_RECEIVED);
+				fill_argv_message(argvMessage);
+				PostMessage(&argvMessage, this);
+			}
+			PostMessage(B_READY_TO_RUN, this);
+		}
 	} else if (fInitError == B_OK) {
 		// not pre-registered -- try to register the application
 		team_id otherTeam = -1;
@@ -509,6 +530,7 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
 	PostMessage(B_READY_TO_RUN, this);
 #endif	// ifndef RUN_WITHOUT_REGISTRAR
 
+	bool guiFailed = false;
 	if (fInitError == B_OK) {
 		// TODO: Not completely sure about the order, but this should be close.
 
@@ -526,8 +548,10 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
 
 #ifndef RUN_WITHOUT_APP_SERVER
 		// app server connection and IK initialization
-		if (initGUI)
+		if (initGUI) {
 			fInitError = _InitGUIContext();
+			guiFailed = fInitError != B_OK;
+		}
 #endif	// RUN_WITHOUT_APP_SERVER
 	}
 
@@ -535,9 +559,18 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
 	// has been supplied.
 	if (_error != NULL) {
 		*_error = fInitError;
+	} else if (fInitError == B_ALREADY_RUNNING) {
+		// A second instance of a single launch application: its arguments
+		// went to the running one, so this is not a failure.
+		exit(0);
 	} else if (fInitError != B_OK) {
 		DBG(OUT("BApplication::InitData() failed: %s\n", strerror(fInitError)));
-		exit(0);
+		fprintf(stderr, "%s: %s: %s\n",
+			__libc_argc > 0 ? __libc_argv[0] : "BApplication",
+			guiFailed ? "could not connect to the app_server"
+				: "could not initialize the application",
+			strerror(fInitError));
+		exit(1);
 	}
 DBG(OUT("BApplication::InitData() done\n"));
 }

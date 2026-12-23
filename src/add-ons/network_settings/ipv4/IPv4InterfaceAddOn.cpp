@@ -73,7 +73,7 @@ IPv4InterfaceItem::IPv4InterfaceItem(const char* interface,
 
 IPv4InterfaceItem::~IPv4InterfaceItem()
 {
-	if (fView->Parent() == NULL)
+	if (fView != NULL && fView->Parent() == NULL)
 		delete fView;
 
 	delete fItem;
