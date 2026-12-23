@@ -425,6 +425,11 @@ PageWriterRun::Init(uint32 maxPages)
 	fTransferCount = 0;
 	fPendingTransfers = 0;
 
+	// The writer can start the next batch while the last completion is
+	// still returning from NotifyAll() on another CPU. Reuse the condition
+	// so Add() takes its lock instead of reinitializing a held spinlock.
+	fAllFinishedCondition.Init(this, "page writer wait for I/O");
+
 	fWrappers = new(std::nothrow) PageWriteWrapper[maxPages];
 	fTransfers = new(std::nothrow) PageWriteTransfer[maxPages];
 	if (fWrappers == NULL || fTransfers == NULL)
@@ -478,7 +483,6 @@ PageWriterRun::Go(uint32& _failedPages, status_t& _error)
 
 	atomic_set(&fPendingTransfers, fTransferCount);
 
-	fAllFinishedCondition.Init(this, "page writer wait for I/O");
 	ConditionVariableEntry waitEntry;
 	fAllFinishedCondition.Add(&waitEntry);
 

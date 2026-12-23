@@ -116,7 +116,7 @@ BusManager::FreeAddress(int8 address)
 
 Device *
 BusManager::AllocateDevice(Hub *parent, int8 hubAddress, uint8 hubPort,
-	usb_speed speed)
+	uint8 parentPort, usb_speed speed)
 {
 	// Check if there is a free entry in the device map (for the device number)
 	int8 deviceAddress = AllocateAddress();

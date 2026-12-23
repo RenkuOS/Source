@@ -352,10 +352,14 @@ read_pages_and_clear_partial(file_cache_ref* ref, void* cookie, off_t offset,
 	status_t status = vfs_read_pages(ref->vnode, cookie, offset, vecs, count,
 		flags, _numBytes);
 
+	// The file may have been shortened meanwhile, even to before the offset.
+	// Nothing of what we have belongs to it then.
+	const off_t fileSize = ref->cache->virtual_end;
 	generic_size_t bytesEnd = *_numBytes;
-
-	if (offset + (off_t)bytesEnd > ref->cache->virtual_end)
-		bytesEnd = ref->cache->virtual_end - offset;
+	if (offset >= fileSize)
+		bytesEnd = 0;
+	else if (offset + (off_t)bytesEnd > fileSize)
+		bytesEnd = fileSize - offset;
 
 	if (status == B_OK && bytesEnd < bytesUntouched) {
 		// Clear out any leftovers that were not touched by the above read.
@@ -505,6 +509,16 @@ read_from_file(file_cache_ref* ref, void* cookie, off_t offset,
 	status_t status = vfs_read_pages(ref->vnode, cookie, offset + pageOffset,
 		&vec, 1, 0, &toRead);
 
+	if (status == B_OK && toRead < bufferSize) {
+		// The file got shorter since the size of the request was checked.
+		// Clear what was not read, like read_into_cache() does.
+		void* rest = (void*)(buffer + toRead);
+		if (IS_USER_ADDRESS(buffer))
+			status = user_memset(rest, 0, bufferSize - toRead);
+		else
+			memset(rest, 0, bufferSize - toRead);
+	}
+
 	if (status == B_OK)
 		reserve_pages(ref, reservation, reservePages, false);
 
@@ -571,6 +585,12 @@ write_to_cache(file_cache_ref* ref, void* cookie, off_t offset,
 
 		status = vfs_read_pages(ref->vnode, cookie, offset, &readVec, 1,
 			B_PHYSICAL_IO_REQUEST, &bytesRead);
+
+		if (status == B_OK && bytesRead < B_PAGE_SIZE) {
+			// the space beyond the file size needs to be cleaned
+			vm_memset_physical(vecs[0].base + bytesRead, 0,
+				B_PAGE_SIZE - bytesRead);
+		}
 	}
 
 	size_t lastPageOffset = (pageOffset + bufferSize) % B_PAGE_SIZE;

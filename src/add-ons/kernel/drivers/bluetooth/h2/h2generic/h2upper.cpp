@@ -55,6 +55,7 @@ tx_take_acl(bt_usb_dev* bdev)
 {
 	// the handles passed over: their later packets wait too
 	uint16 held[ACL_FLOW_HANDLES];
+	int32 left[ACL_FLOW_HANDLES];
 	int32 heldCount = 0;
 
 	mutex_lock(&bdev->txLock);
@@ -69,7 +70,7 @@ tx_take_acl(bt_usb_dev* bdev)
 		bool skip = false;
 		for (int32 i = 0; i < heldCount; i++) {
 			if (held[i] == handle)
-				skip = !acl_flow_overtakes(bdev, nbuf);
+				skip = !acl_flow_overtakes(bdev, nbuf, &left[i]);
 		}
 		if (!skip && acl_flow_held(bdev, nbuf)) {
 			if (heldCount == ACL_FLOW_HANDLES) {
@@ -77,7 +78,10 @@ tx_take_acl(bt_usb_dev* bdev)
 				nbuf = NULL;
 				break;
 			}
-			held[heldCount++] = handle;
+			held[heldCount] = handle;
+			left[heldCount] = 0;
+			acl_flow_overtakes(bdev, nbuf, &left[heldCount]);
+			heldCount++;
 			skip = true;
 		}
 		if (!skip)
@@ -89,22 +93,6 @@ tx_take_acl(bt_usb_dev* bdev)
 		list_remove_item(&bdev->nbuffersTx[BT_ACL], nbuf);
 	mutex_unlock(&bdev->txLock);
 	return nbuf;
-}
-
-
-/*!	Whether an ACL packet starts an L2CAP signaling packet (channel 1). */
-static bool
-is_l2cap_signaling(net_buffer* nbuf)
-{
-	// the ACL header: handle and flags, length; the L2CAP one: length, CID
-	uint8 header[8];
-	if (nbuf->size < sizeof(header)
-		|| nb->read(nbuf, 0, header, sizeof(header)) != B_OK)
-		return false;
-	// a continuing fragment (packet boundary 01) has no L2CAP header
-	if (((header[1] >> 4) & 0x3) == 0x1)
-		return false;
-	return (header[6] | header[7] << 8) == 0x0001;
 }
 
 
@@ -275,8 +263,8 @@ send_packet(hci_id hid, bt_packet_t type, net_buffer* nbuf)
 				// it is dropped (nobody frees a packet that was refused).
 				// L2CAP signaling never is: it is little, and a lost request
 				// or answer leaves a channel half open.
-				if (atomic_get(&bdev->aclQueued) >= kMaxQueuedAclPackets
-					&& !is_l2cap_signaling(nbuf)) {
+				if (acl_flow_drops(bdev, nbuf, atomic_get(&bdev->aclQueued)
+						>= kMaxQueuedAclPackets)) {
 					static int32 sDropped = 0;
 					int32 dropped = atomic_add(&sDropped, 1) + 1;
 					if (dropped <= 10 || dropped % 1000 == 0) {
@@ -336,8 +324,12 @@ send_command(hci_id hid, snet_buffer* snbuf)
 	bt_usb_dev* bdev = fetch_device(NULL, hid);
 	status_t err = B_OK;
 
-	if (bdev == NULL)
+	if (bdev == NULL) {
+		// the command is ours to free, as when the device is going away
+		if (snbuf != NULL)
+			snb_free(snbuf);
 		return B_ERROR;
+	}
 
 	// TODO: check if device is actually ready for this
 	// TODO: mutex

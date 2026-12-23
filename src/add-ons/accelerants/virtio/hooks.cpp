@@ -34,6 +34,8 @@ get_accelerant_hook(uint32 feature, void* data)
 			return (void*)virtio_gpu_flush_region;
 		case B_ACCELERANT_SET_DAMAGE_REPORTING:
 			return (void*)virtio_gpu_set_damage_reporting;
+		case B_ACCELERANT_GET_PRESENT_FEEDBACK:
+			return (void*)virtio_gpu_get_present_feedback;
 
 		/* mode configuration */
 		case B_ACCELERANT_MODE_COUNT:

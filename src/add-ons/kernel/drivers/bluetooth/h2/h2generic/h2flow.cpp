@@ -192,8 +192,11 @@ acl_flow_init(bt_usb_dev* bdev)
 	bdev->aclHoldUntil = 0;
 	bdev->cmdCredits = 1;
 	bdev->cmdSentAt = 0;
+	bdev->cmdTaken = false;
 	bdev->cmdRetried = NULL;
 	bdev->eventPartLength = 0;
+	bdev->eventRxErrors = 0;
+	bdev->aclRxErrors = 0;
 	bdev->aclNoCreditsSince = 0;
 	bdev->aclStarvedTold = false;
 	memset(bdev->aclLinks, 0, sizeof(bdev->aclLinks));
@@ -305,6 +308,7 @@ command_flow_take(bt_usb_dev* bdev)
 	if (take) {
 		bdev->cmdCredits--;
 		bdev->cmdSentAt = now;
+		bdev->cmdTaken = true;
 	}
 
 	release_spinlock(&bdev->aclFlowLock);
@@ -318,7 +322,11 @@ command_flow_give_back(bt_usb_dev* bdev, bool wakeUp)
 {
 	cpu_status state = disable_interrupts();
 	acquire_spinlock(&bdev->aclFlowLock);
-	bdev->cmdCredits++;
+	// If the controller told its credits meanwhile, they do not count this
+	// command: giving one back would be one more than it has.
+	if (bdev->cmdTaken)
+		bdev->cmdCredits++;
+	bdev->cmdTaken = false;
 	release_spinlock(&bdev->aclFlowLock);
 	restore_interrupts(state);
 
@@ -401,10 +409,12 @@ acl_flow_take(bt_usb_dev* bdev, net_buffer* nbuf)
 
 /*!	The data of a link waiting for its security is held, the packets behind
 	it wait their turn; L2CAP signaling goes past them, with its fragments,
-	as it is on a channel of its own.
+	as it is on a channel of its own. A continuing fragment does not tell what
+	it belongs to: \a _left, one for each link held, follows how much of the
+	last held packet is still to come, and those fragments wait with it.
 */
 bool
-acl_flow_overtakes(bt_usb_dev* bdev, net_buffer* nbuf)
+acl_flow_overtakes(bt_usb_dev* bdev, net_buffer* nbuf, int32* _left)
 {
 	uint8 header[8];
 	size_t length = min_c(sizeof(header), nbuf->size);
@@ -413,8 +423,18 @@ acl_flow_overtakes(bt_usb_dev* bdev, net_buffer* nbuf)
 	uint16 handle;
 	bool start, signaling;
 	packet_kind(header, length, &handle, &start, &signaling);
-	if (start)
-		return signaling;
+	int32 fragment = header[2] | header[3] << 8;
+	if (start) {
+		if (signaling)
+			return true;
+		*_left = length >= 8
+			? max_c(0, (header[4] | header[5] << 8) + 4 - fragment) : 0;
+		return false;
+	}
+	if (*_left > 0) {
+		*_left = max_c(0, *_left - fragment);
+		return false;
+	}
 
 	cpu_status state = disable_interrupts();
 	acquire_spinlock(&bdev->aclFlowLock);
@@ -423,6 +443,40 @@ acl_flow_overtakes(bt_usb_dev* bdev, net_buffer* nbuf)
 	release_spinlock(&bdev->aclFlowLock);
 	restore_interrupts(state);
 	return overtakes;
+}
+
+
+/*!	Whether \a nbuf is dropped, as too much waits already (\a full). Decided
+	at the first fragment of an L2CAP packet, the others follow it: a packet
+	without one of its fragments would be taken for a broken one, with those
+	of the next. L2CAP signaling is never dropped.
+*/
+bool
+acl_flow_drops(bt_usb_dev* bdev, net_buffer* nbuf, bool full)
+{
+	uint8 header[8];
+	size_t length = min_c(sizeof(header), nbuf->size);
+	if (length < 4 || nb->read(nbuf, 0, header, length) != B_OK)
+		return full;
+	uint16 handle;
+	bool start, signaling;
+	packet_kind(header, length, &handle, &start, &signaling);
+
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&bdev->aclFlowLock);
+	acl_link* link = link_by_handle(bdev, handle);
+	bool drop;
+	if (start) {
+		drop = full && !signaling;
+		if (link != NULL)
+			link->dropping = drop;
+	} else {
+		// without a link to remember it in, better one packet too many
+		drop = link != NULL && link->dropping;
+	}
+	release_spinlock(&bdev->aclFlowLock);
+	restore_interrupts(state);
+	return drop;
 }
 
 
@@ -579,6 +633,8 @@ acl_flow_one_event(bt_usb_dev* bdev, const uint8* event)
 				link->handle = handle;
 				memcpy(link->bdaddr, parameters + 3, 6);
 				link->holdUntil = 0;
+				link->signalingLeft = 0;
+				link->dropping = false;
 			}
 			break;
 		}
@@ -594,6 +650,7 @@ acl_flow_one_event(bt_usb_dev* bdev, const uint8* event)
 			break;
 		case kEventPinCodeRequest:
 		case kEventUserPasskeyRequest:
+		case kEventUserPasskeyNotification:
 			if (size >= 6)
 				hold_link(bdev, parameters, kPinCodeHold);
 			break;
@@ -643,6 +700,7 @@ acl_flow_one_event(bt_usb_dev* bdev, const uint8* event)
 			// status, number of commands, opcode
 			if (size >= 2) {
 				bdev->cmdCredits = parameters[1];
+				bdev->cmdTaken = false;
 				freed = true;
 			}
 			break;
@@ -652,6 +710,7 @@ acl_flow_one_event(bt_usb_dev* bdev, const uint8* event)
 			// number of commands, opcode, then the return parameters
 			if (size >= 1) {
 				bdev->cmdCredits = parameters[0];
+				bdev->cmdTaken = false;
 				freed = true;
 			}
 			if (size < 4)
