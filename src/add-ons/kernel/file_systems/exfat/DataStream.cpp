@@ -41,18 +41,17 @@ DataStream::~DataStream()
 status_t
 DataStream::FindBlock(off_t pos, off_t& physical, off_t *_length)
 {
-	if (pos >= fSize) {
-		TRACE("FindBlock: offset larger than size\n");
+	if (pos < 0 || pos >= fSize) {
+		TRACE("FindBlock: offset outside file\n");
 		return B_ENTRY_NOT_FOUND;
 	}
-	// a file cannot have more clusters than the volume
-	if (pos / kClusterSize >= fVolume->SuperBlock().ClusterCount())
+	uint64 clusterIndex = (uint64)pos / kClusterSize;
+	if (clusterIndex >= fVolume->SuperBlock().ClusterCount())
 		return B_BAD_DATA;
-	cluster_t clusterIndex = pos / kClusterSize;
-	uint32 offset = pos % kClusterSize;
+	uint32 offset = (uint64)pos % kClusterSize;
 
 	cluster_t cluster = fInode->StartCluster();
-	for (uint32 i = 0; i < clusterIndex; i++) {
+	for (uint64 i = 0; i < clusterIndex; i++) {
 		cluster = fInode->NextCluster(cluster);
 		if (cluster == EXFAT_CLUSTER_END)
 			return B_BAD_DATA;
@@ -77,7 +76,7 @@ DataStream::FindBlock(off_t pos, off_t& physical, off_t *_length)
 		*_length = min_c((off_t)count * kClusterSize - offset,
 			fSize - pos);
 	}
-	TRACE("inode %" B_PRIdINO ": cluster %" B_PRIu32 ", pos %" B_PRIdOFF ", %"
+	TRACE("inode %" B_PRIdINO ": cluster %" B_PRIu64 ", pos %" B_PRIdOFF ", %"
 		B_PRIdOFF "\n", fInode->ID(), clusterIndex, pos, physical);
 	return B_OK;
 }

@@ -3647,9 +3647,10 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			if (bitmap != NULL) {
 				if (Compositor* compositor = fDesktop->GetCompositor())
 					compositor->Flush();
+				bool preferBackBuffer = !fDesktop->HasDirectFrontBufferAccess();
 				if (fDesktop->GetDrawingEngine()->LockExclusiveAccess()) {
 					success = fDesktop->GetDrawingEngine()->ReadBitmap(bitmap,
-						drawCursor, bounds) == B_OK;
+						drawCursor, bounds, preferBackBuffer) == B_OK;
 					fDesktop->GetDrawingEngine()->UnlockExclusiveAccess();
 				}
 			}
@@ -3940,7 +3941,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				LockedDesktopSettings settings(fDesktop);
 				settings.SetCompositedRoundedCorners(rounded);
 			}
-			fDesktop->WindowShapesChanged();
+			fDesktop->RoundedCornersChanged();
 			break;
 		}
 		case AS_GET_COMPOSITED_ROUNDED_CORNERS:

@@ -1466,6 +1466,8 @@ static const struct phyParamType bssPhyParamForAC_BE[IEEE80211_MODE_MAX] = {
 	[IEEE80211_MODE_QUARTER]= { 3, 4, 10,  0, 0 },
 	[IEEE80211_MODE_11NA]	= { 3, 4, 10,  0, 0 },
 	[IEEE80211_MODE_11NG]	= { 3, 4, 10,  0, 0 },
+	[IEEE80211_MODE_VHT_2GHZ]	= { 3, 4, 10,  0, 0 },
+	[IEEE80211_MODE_VHT_5GHZ]	= { 3, 4, 10,  0, 0 },
 };
 static const struct phyParamType bssPhyParamForAC_VI[IEEE80211_MODE_MAX] = {
 	[IEEE80211_MODE_AUTO]	= { 2, 3, 4,  94, 0 },
@@ -1480,6 +1482,8 @@ static const struct phyParamType bssPhyParamForAC_VI[IEEE80211_MODE_MAX] = {
 	[IEEE80211_MODE_QUARTER]= { 2, 3, 4,  94, 0 },
 	[IEEE80211_MODE_11NA]	= { 2, 3, 4,  94, 0 },
 	[IEEE80211_MODE_11NG]	= { 2, 3, 4,  94, 0 },
+	[IEEE80211_MODE_VHT_2GHZ]	= { 2, 3, 4,  94, 0 },
+	[IEEE80211_MODE_VHT_5GHZ]	= { 2, 3, 4,  94, 0 },
 };
 static const struct phyParamType bssPhyParamForAC_VO[IEEE80211_MODE_MAX] = {
 	[IEEE80211_MODE_AUTO]	= { 2, 2, 3,  47, 0 },
@@ -1494,6 +1498,8 @@ static const struct phyParamType bssPhyParamForAC_VO[IEEE80211_MODE_MAX] = {
 	[IEEE80211_MODE_QUARTER]= { 2, 2, 3,  47, 0 },
 	[IEEE80211_MODE_11NA]	= { 2, 2, 3,  47, 0 },
 	[IEEE80211_MODE_11NG]	= { 2, 2, 3,  47, 0 },
+	[IEEE80211_MODE_VHT_2GHZ]	= { 2, 2, 3,  47, 0 },
+	[IEEE80211_MODE_VHT_5GHZ]	= { 2, 2, 3,  47, 0 },
 };
 
 static void

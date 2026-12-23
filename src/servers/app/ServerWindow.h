@@ -109,8 +109,7 @@ public:
 			void				ResyncDrawState();
 
 						// TODO: Change this
-	inline	void				UpdateCurrentDrawingRegion()
-									{ _UpdateCurrentDrawingRegion(); };
+			void				UpdateCurrentDrawingRegion();
 
 private:
 			bool				_HasOwnView(View* view);
@@ -138,6 +137,7 @@ private:
 			void				_DirectWindowSetFullScreen(bool set);
 
 			void				_SetCurrentView(View* view);
+			void				_SetWritesFrontBuffer(bool writes);
 			void				_UpdateDrawState(View* view);
 			void				_UpdateCurrentDrawingRegion();
 
@@ -174,6 +174,8 @@ private:
 			ObjectDeleter<DirectWindowInfo>
 								fDirectWindowInfo;
 			bool				fIsDirectlyAccessing;
+			bool				fWritesFrontBuffer;
+				// draws to the front buffer itself
 };
 
 #endif	// SERVER_WINDOW_H

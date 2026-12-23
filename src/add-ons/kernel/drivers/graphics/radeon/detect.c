@@ -487,7 +487,7 @@ bool Radeon_CardDetect(void)
 	bool		found_one = FALSE;
 
 	if (get_module(B_PCI_MODULE_NAME, (module_info **)&pci_bus) != B_OK)
-		return B_ERROR;
+		return FALSE;
 
 	while ((*pci_bus->get_nth_pci_info)(pci_index, &pcii) == B_NO_ERROR) {
 		int vendor = 0;

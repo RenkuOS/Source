@@ -19,7 +19,17 @@ if [ IsHaikuImagePackageAdded openssl3 ] {
 	HAIKU_BUILD_FEATURE_SSL = 1 ;
 }
 
-if $(HAIKU_BUILD_FEATURE_SSL) {
+if $(HAIKU_EXTERNAL_OPENSSL_DIR) && ! [ IsPackageAvailable openssl3_devel ] {
+	# An OpenSSL built elsewhere for the target (extracted package), when the
+	# repositories have none for it: the network kit gets HTTPS support, the
+	# image must then contain the package that provides libssl.so.3.
+	SetBuildFeatureAttribute openssl : headers
+		: [ FDirName $(HAIKU_EXTERNAL_OPENSSL_DIR) develop headers ] ;
+	SetBuildFeatureAttribute openssl : libraries
+		: [ FDirName $(HAIKU_EXTERNAL_OPENSSL_DIR) develop lib libcrypto.so ]
+		  [ FDirName $(HAIKU_EXTERNAL_OPENSSL_DIR) develop lib libssl.so ] ;
+	EnableBuildFeatures openssl ;
+} else if $(HAIKU_BUILD_FEATURE_SSL) {
 	if [ IsPackageAvailable openssl3_devel ] {
 		ExtractBuildFeatureArchives openssl :
 			file: base openssl3
@@ -182,7 +192,23 @@ if [ IsPackageAvailable glu_devel ] {
 
 
 # GL (GL Kit, Mesa3D)
-if [ IsPackageAvailable mesa_devel ] {
+# HAIKU_EXTERNAL_GL_DIR: Mesa (legacy, with the GL kit) and GLU built outside
+# of the package repositories, extracted to <dir>/mesa and <dir>/glu, like
+# for the Toshiba AC100 (ARM, VFPv3-D16)
+if $(HAIKU_EXTERNAL_GL_DIR) && ! [ IsPackageAvailable mesa_devel ] {
+	local glDir = $(HAIKU_EXTERNAL_GL_DIR) ;
+	SetBuildFeatureAttribute mesa : headers
+		: [ FDirName $(glDir) mesa develop headers os opengl ]
+		  [ FDirName $(glDir) mesa develop headers ] ;
+	SetBuildFeatureAttribute mesa : library
+		: [ FDirName $(glDir) mesa lib libGL.so ] ;
+	EnableBuildFeatures mesa ;
+	SetBuildFeatureAttribute glu : headers
+		: [ FDirName $(glDir) glu develop headers ] ;
+	SetBuildFeatureAttribute glu : library
+		: [ FDirName $(glDir) glu lib libGLU.so ] ;
+	EnableBuildFeatures glu ;
+} else if [ IsPackageAvailable mesa_devel ] {
 	ExtractBuildFeatureArchives mesa :
 		file: base mesa
 			runtime: lib
@@ -199,7 +225,21 @@ if [ IsPackageAvailable mesa_devel ] {
 
 
 # FFmpeg
-if [ IsPackageAvailable ffmpeg6_devel ] {
+if $(HAIKU_EXTERNAL_FFMPEG_DIR) && ! [ IsPackageAvailable ffmpeg6_devel ] {
+	# An FFmpeg built elsewhere for the target (extracted package), when the
+	# repositories have none for it.
+	local ffmpegDir = $(HAIKU_EXTERNAL_FFMPEG_DIR) ;
+	SetBuildFeatureAttribute ffmpeg : headers
+		: [ FDirName $(ffmpegDir) develop headers ] ;
+	local ffmpegLib ;
+	local ffmpegLibraries ;
+	for ffmpegLib in libavformat.so libavcodec.so libavfilter.so libswscale.so
+			libavutil.so libswresample.so {
+		ffmpegLibraries += [ FDirName $(ffmpegDir) lib $(ffmpegLib) ] ;
+	}
+	SetBuildFeatureAttribute ffmpeg : libraries : $(ffmpegLibraries) ;
+	EnableBuildFeatures ffmpeg ;
+} else if [ IsPackageAvailable ffmpeg6_devel ] {
 	local ffmpegLibs = libavformat.so libavcodec.so libavfilter.so libswscale.so
 		libavutil.so libswresample.so ;
 
@@ -220,7 +260,16 @@ if [ IsPackageAvailable ffmpeg6_devel ] {
 
 
 # Fluidlite
-if [ IsPackageAvailable fluidlite_devel ] && [ IsPackageAvailable libvorbis_devel ] {
+if $(HAIKU_EXTERNAL_FLUIDLITE_DIR) && $(HAIKU_EXTERNAL_LIBVORBIS_DIR)
+		&& ! [ IsPackageAvailable fluidlite_devel ] {
+	# built elsewhere for the target (an extracted package), when the
+	# repositories have none for it
+	SetBuildFeatureAttribute fluidlite : headers
+		: [ FDirName $(HAIKU_EXTERNAL_FLUIDLITE_DIR) develop headers ] ;
+	SetBuildFeatureAttribute fluidlite : library
+		: [ FDirName $(HAIKU_EXTERNAL_FLUIDLITE_DIR) develop lib libfluidlite-static.a ] ;
+	EnableBuildFeatures fluidlite ;
+} else if [ IsPackageAvailable fluidlite_devel ] && [ IsPackageAvailable libvorbis_devel ] {
 	ExtractBuildFeatureArchives fluidlite :
 		file: devel fluidlite_devel
 			library: $(developLibDir)/libfluidlite-static.a
@@ -234,7 +283,15 @@ if [ IsPackageAvailable fluidlite_devel ] && [ IsPackageAvailable libvorbis_deve
 
 
 # Libvorbis
-if [ IsPackageAvailable libvorbis_devel ] {
+if $(HAIKU_EXTERNAL_LIBVORBIS_DIR) && ! [ IsPackageAvailable libvorbis_devel ] {
+	# built elsewhere for the target (an extracted package), when the
+	# repositories have none for it
+	SetBuildFeatureAttribute libvorbis : headers
+		: [ FDirName $(HAIKU_EXTERNAL_LIBVORBIS_DIR) develop headers ] ;
+	SetBuildFeatureAttribute libvorbis : library
+		: [ FDirName $(HAIKU_EXTERNAL_LIBVORBIS_DIR) lib libvorbisfile.so.3 ] ;
+	EnableBuildFeatures libvorbis ;
+} else if [ IsPackageAvailable libvorbis_devel ] {
 	ExtractBuildFeatureArchives libvorbis :
 		file: base libvorbis
 			runtime: lib
@@ -267,7 +324,15 @@ if [ IsPackageAvailable freetype_devel ] {
 }
 
 # fontconfig
-if [ IsPackageAvailable fontconfig_devel ] {
+if $(HAIKU_EXTERNAL_FONTCONFIG_DIR) && ! [ IsPackageAvailable fontconfig_devel ] {
+	# built elsewhere for the target (an extracted package), when the
+	# repositories have none for it
+	SetBuildFeatureAttribute fontconfig : headers
+		: [ FDirName $(HAIKU_EXTERNAL_FONTCONFIG_DIR) develop headers ] [ FDirName $(HAIKU_EXTERNAL_FONTCONFIG_DIR) develop headers fontconfig ] ;
+	SetBuildFeatureAttribute fontconfig : library
+		: [ FDirName $(HAIKU_EXTERNAL_FONTCONFIG_DIR) lib libfontconfig.so ] ;
+	EnableBuildFeatures fontconfig ;
+} else if [ IsPackageAvailable fontconfig_devel ] {
 	ExtractBuildFeatureArchives fontconfig :
 		file: base fontconfig
 			runtime: lib
@@ -283,7 +348,15 @@ if [ IsPackageAvailable fontconfig_devel ] {
 }
 
 # Gutenprint
-if [ IsPackageAvailable gutenprint9_devel ] {
+if $(HAIKU_EXTERNAL_GUTENPRINT_DIR) && ! [ IsPackageAvailable gutenprint9_devel ] {
+	# built elsewhere for the target (an extracted package), when the
+	# repositories have none for it
+	SetBuildFeatureAttribute gutenprint : headers
+		: [ FDirName $(HAIKU_EXTERNAL_GUTENPRINT_DIR) develop headers ] [ FDirName $(HAIKU_EXTERNAL_GUTENPRINT_DIR) develop headers gutenprint ] ;
+	SetBuildFeatureAttribute gutenprint : library
+		: [ FDirName $(HAIKU_EXTERNAL_GUTENPRINT_DIR) lib libgutenprint.so ] ;
+	EnableBuildFeatures gutenprint ;
+} else if [ IsPackageAvailable gutenprint9_devel ] {
 	ExtractBuildFeatureArchives gutenprint :
 		file: base gutenprint9
 			runtime: lib
@@ -318,7 +391,15 @@ if [ IsPackageAvailable haikuwebkit_devel ] {
 
 
 # libpng
-if [ IsPackageAvailable libpng16_devel ] {
+if $(HAIKU_EXTERNAL_LIBPNG_DIR) && ! [ IsPackageAvailable libpng16_devel ] {
+	# A libpng built elsewhere for the target (extracted package), when the
+	# repositories have none for it.
+	SetBuildFeatureAttribute libpng : headers
+		: [ FDirName $(HAIKU_EXTERNAL_LIBPNG_DIR) develop headers ] ;
+	SetBuildFeatureAttribute libpng : library
+		: [ FDirName $(HAIKU_EXTERNAL_LIBPNG_DIR) lib libpng16.so ] ;
+	EnableBuildFeatures libpng ;
+} else if [ IsPackageAvailable libpng16_devel ] {
 	ExtractBuildFeatureArchives libpng :
 		file: base libpng16
 			runtime: lib
@@ -335,7 +416,15 @@ if [ IsPackageAvailable libpng16_devel ] {
 
 
 # libicns
-if [ IsPackageAvailable libicns_devel ] {
+if $(HAIKU_EXTERNAL_LIBICNS_DIR) && ! [ IsPackageAvailable libicns_devel ] {
+	# built elsewhere for the target (an extracted package), when the
+	# repositories have none for it
+	SetBuildFeatureAttribute libicns : headers
+		: [ FDirName $(HAIKU_EXTERNAL_LIBICNS_DIR) develop headers ] ;
+	SetBuildFeatureAttribute libicns : library
+		: [ FDirName $(HAIKU_EXTERNAL_LIBICNS_DIR) lib libicns.so.1 ] ;
+	EnableBuildFeatures libicns ;
+} else if [ IsPackageAvailable libicns_devel ] {
 	ExtractBuildFeatureArchives libicns :
 		file: base libicns
 			runtime: lib
@@ -352,7 +441,15 @@ if [ IsPackageAvailable libicns_devel ] {
 
 
 # Jasper
-if [ IsPackageAvailable jasper_devel ] {
+if $(HAIKU_EXTERNAL_JASPER_DIR) && ! [ IsPackageAvailable jasper_devel ] {
+	# built elsewhere for the target (an extracted package), when the
+	# repositories have none for it
+	SetBuildFeatureAttribute jasper : headers
+		: [ FDirName $(HAIKU_EXTERNAL_JASPER_DIR) develop headers ] [ FDirName $(HAIKU_EXTERNAL_JASPER_DIR) develop headers jasper ] ;
+	SetBuildFeatureAttribute jasper : library
+		: [ FDirName $(HAIKU_EXTERNAL_JASPER_DIR) lib libjasper.so.4 ] ;
+	EnableBuildFeatures jasper ;
+} else if [ IsPackageAvailable jasper_devel ] {
 	ExtractBuildFeatureArchives jasper :
 		file: base jasper
 			runtime: lib
@@ -369,7 +466,15 @@ if [ IsPackageAvailable jasper_devel ] {
 
 
 # jpeg
-if [ IsPackageAvailable libjpeg_turbo_devel ] {
+if $(HAIKU_EXTERNAL_JPEG_DIR) && ! [ IsPackageAvailable libjpeg_turbo_devel ] {
+	# A libjpeg built elsewhere for the target (extracted package), when the
+	# repositories have none for it.
+	SetBuildFeatureAttribute jpeg : headers
+		: [ FDirName $(HAIKU_EXTERNAL_JPEG_DIR) develop headers ] ;
+	SetBuildFeatureAttribute jpeg : library
+		: [ FDirName $(HAIKU_EXTERNAL_JPEG_DIR) lib libjpeg.so ] ;
+	EnableBuildFeatures jpeg ;
+} else if [ IsPackageAvailable libjpeg_turbo_devel ] {
 	ExtractBuildFeatureArchives jpeg :
 		file: base libjpeg_turbo
 			runtime: lib
@@ -408,7 +513,15 @@ if [ IsPackageAvailable zlib_devel ] {
 
 
 # libedit
-if [ IsPackageAvailable libedit_devel ] {
+if $(HAIKU_EXTERNAL_LIBEDIT_DIR) && ! [ IsPackageAvailable libedit_devel ] {
+	# built elsewhere for the target (an extracted package), when the
+	# repositories have none for it
+	SetBuildFeatureAttribute libedit : headers
+		: [ FDirName $(HAIKU_EXTERNAL_LIBEDIT_DIR) develop headers ] ;
+	SetBuildFeatureAttribute libedit : library
+		: [ FDirName $(HAIKU_EXTERNAL_LIBEDIT_DIR) lib libedit.so ] ;
+	EnableBuildFeatures libedit ;
+} else if [ IsPackageAvailable libedit_devel ] {
 	ExtractBuildFeatureArchives libedit :
 		file: base libedit
 			runtime: lib
@@ -439,7 +552,15 @@ if [ IsPackageAvailable qrencode_kdl_devel ] {
 
 
 # tiff
-if [ IsPackageAvailable tiff_devel ] {
+if $(HAIKU_EXTERNAL_TIFF_DIR) && ! [ IsPackageAvailable tiff_devel ] {
+	# built elsewhere for the target (an extracted package), when the
+	# repositories have none for it
+	SetBuildFeatureAttribute tiff : headers
+		: [ FDirName $(HAIKU_EXTERNAL_TIFF_DIR) develop headers ] ;
+	SetBuildFeatureAttribute tiff : library
+		: [ FDirName $(HAIKU_EXTERNAL_TIFF_DIR) lib libtiff.so ] ;
+	EnableBuildFeatures tiff ;
+} else if [ IsPackageAvailable tiff_devel ] {
 	ExtractBuildFeatureArchives tiff :
 		file: base tiff
 			runtime: lib
@@ -507,7 +628,15 @@ if [ IsPackageAvailable libraw_devel ] {
 
 
 # libwebp
-if [ IsPackageAvailable libwebp_devel ] {
+if $(HAIKU_EXTERNAL_LIBWEBP_DIR) && ! [ IsPackageAvailable libwebp_devel ] {
+	# built elsewhere for the target (an extracted package), when the
+	# repositories have none for it
+	SetBuildFeatureAttribute libwebp : headers
+		: [ FDirName $(HAIKU_EXTERNAL_LIBWEBP_DIR) develop headers ] [ FDirName $(HAIKU_EXTERNAL_LIBWEBP_DIR) develop headers webp ] ;
+	SetBuildFeatureAttribute libwebp : library
+		: [ FDirName $(HAIKU_EXTERNAL_LIBWEBP_DIR) lib libwebp.so.7 ] ;
+	EnableBuildFeatures libwebp ;
+} else if [ IsPackageAvailable libwebp_devel ] {
 	if $(HAIKU_PACKAGING_ARCH) = x86 && $(TARGET_PACKAGING_ARCH) = x86_gcc2 {
 		ExtractBuildFeatureArchives libwebp :
 			file: base libwebp
@@ -535,7 +664,15 @@ if [ IsPackageAvailable libwebp_devel ] {
 
 
 # libavif
-if [ IsPackageAvailable libavif1.0_devel ] {
+if $(HAIKU_EXTERNAL_LIBAVIF_DIR) && ! [ IsPackageAvailable libavif1.0_devel ] {
+	# built elsewhere for the target (an extracted package), when the
+	# repositories have none for it
+	SetBuildFeatureAttribute libavif : headers
+		: [ FDirName $(HAIKU_EXTERNAL_LIBAVIF_DIR) develop headers ] [ FDirName $(HAIKU_EXTERNAL_LIBAVIF_DIR) develop headers avif ] ;
+	SetBuildFeatureAttribute libavif : library
+		: [ FDirName $(HAIKU_EXTERNAL_LIBAVIF_DIR) lib libavif.so ] ;
+	EnableBuildFeatures libavif ;
+} else if [ IsPackageAvailable libavif1.0_devel ] {
 	ExtractBuildFeatureArchives libavif :
 		file: base libavif1.0
 			runtime: lib
@@ -547,6 +684,23 @@ if [ IsPackageAvailable libavif1.0_devel ] {
 	EnableBuildFeatures libavif ;
 } else {
 	unavailableBuildFeatures += libavif ;
+}
+
+
+# libjxl
+# HaikuPorts has no libjxl_devel package in the build repository, so the
+# headers of the same libjxl version are kept in the tree
+# (headers/private/third_party/jxl). When the libjxl package changes
+# version, update those headers and the library path below together.
+if [ IsPackageAvailable libjxl ] {
+	ExtractBuildFeatureArchives libjxl :
+		file: base libjxl
+			runtime: lib
+			library: $(libDir)/libjxl.so.0.6.1
+		;
+	EnableBuildFeatures libjxl ;
+} else {
+	unavailableBuildFeatures += libjxl ;
 }
 
 

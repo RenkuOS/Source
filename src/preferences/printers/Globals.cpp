@@ -17,10 +17,6 @@
 #include "pr_server.h"
 
 
-#undef B_TRANSLATION_CONTEXT
-#define B_TRANSLATION_CONTEXT "Globals"
-
-
 BString
 ActivePrinterName()
 {
@@ -49,20 +45,21 @@ GetPrinterServerMessenger(BMessenger& msgr)
 }
 
 
-/*!	The name of a transport add-on is what printers store to find it again,
-	so it stays as it is; this is the name shown for it.
+/*!	The name of a transport add-on is what printers store to find it again.
+	It is shown like other add-on and application names: translated as a
+	system name, if the user wants system names translated.
 */
 BString
 TransportLabel(const BString& transport)
 {
-	if (transport == "Print To File")
-		return B_TRANSLATE("Print to file");
-	if (transport == "USB Port")
-		return B_TRANSLATE("USB port");
-	if (transport == "Serial Port")
-		return B_TRANSLATE("Serial port");
-	if (transport == "Parallel Port")
-		return B_TRANSLATE("Parallel port");
+	// the bundled ones, for the catalog
+	B_TRANSLATE_MARK_SYSTEM_NAME_VOID("HP JetDirect");
+	B_TRANSLATE_MARK_SYSTEM_NAME_VOID("IPP");
+	B_TRANSLATE_MARK_SYSTEM_NAME_VOID("LPR");
+	B_TRANSLATE_MARK_SYSTEM_NAME_VOID("Parallel Port");
+	B_TRANSLATE_MARK_SYSTEM_NAME_VOID("Print To File");
+	B_TRANSLATE_MARK_SYSTEM_NAME_VOID("Serial Port");
+	B_TRANSLATE_MARK_SYSTEM_NAME_VOID("USB Port");
 
-	return transport;
+	return B_TRANSLATE_NOCOLLECT_SYSTEM_NAME(transport.String());
 }
