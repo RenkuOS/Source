@@ -18,3 +18,5 @@ UsePrivateHeaders package ;
 UseHeaders [ FDirName $(HAIKU_TOP) src libs libsolv ] : true ;
 SimpleTest packagefs_version_order_test : packagefs_version_order_test.cpp
 	: [ MultiArchDefaultGristFiles libsolv.a ] package be ;
+
+SimpleTest repo_writer_test : repo_writer_test.cpp : package be ;
