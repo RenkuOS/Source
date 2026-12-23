@@ -13,6 +13,7 @@ SEARCH_SOURCE += [ FDirName $(librootSources) os arch $(TARGET_ARCH) ] ;
 
 KernelMergeObject kernel_os_arch_$(TARGET_ARCH).o :
 	atomic.S
+	atomic64_builtins.S
 	byteorder.S
 	soft_float.c
 	system_time_asm.S

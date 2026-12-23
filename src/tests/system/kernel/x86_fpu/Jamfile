@@ -12,6 +12,14 @@ local architectureObject ;
 for architectureObject in [ MultiArchSubDirSetup x86 x86_64 ] {
 	on $(architectureObject) {
 		if $(TARGET_ARCH) = x86 {
+			SEARCH_SOURCE
+				+= [ FDirName $(HAIKU_TOP) src system kernel lib arch x86 ] ;
+			SimpleTest [ MultiArchDefaultGristFiles
+					atomic64_builtins_test ] :
+				atomic64_builtins_test.c
+				atomic64_builtins.S
+			;
+
 			# IEEE 754 double precision, not the x87 registers' extended one
 			CCFLAGS on [ FGristFiles soft_float_test.o ]
 				= -msse2 -mfpmath=sse -ffp-contract=off ;
