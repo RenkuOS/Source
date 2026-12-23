@@ -26,6 +26,7 @@
 #include "h2cfg.h"
 #include "h2debug.h"
 #include "h2intel.h"
+#include "h2realtek.h"
 #include "h2transactions.h"
 #include "h2upper.h"
 #include "h2util.h"
@@ -310,6 +311,8 @@ device_added(usb_device dev, void** cookie)
 
 	} else if (intel_needs_firmware(desc))
 		new_bt_dev->intel_firmware = true;
+	else if (realtek_needs_firmware(desc))
+		new_bt_dev->realtek_firmware = true;
 	/*
 	else if ( desc->vendor_id == YOUR_VENDOR_HERE
 		&& desc->product_id == YOUR_PRODUCT_HERE ) {
@@ -562,6 +565,13 @@ device_open(const char* name, uint32 flags, void **cookie)
 		status_t status = intel_load_firmware(bdev);
 		if (status != B_OK) {
 			ERROR("%s: Intel firmware setup failed: %s\n", __func__,
+				strerror(status));
+		}
+	}
+	if (bdev->realtek_firmware && bdev->connected) {
+		status_t status = realtek_load_firmware(bdev);
+		if (status != B_OK) {
+			ERROR("%s: Realtek firmware setup failed: %s\n", __func__,
 				strerror(status));
 		}
 	}
