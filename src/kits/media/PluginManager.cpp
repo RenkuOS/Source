@@ -45,21 +45,40 @@ public:
 	virtual	ssize_t	ReadAt(off_t position, void* buffer,
 		size_t size)
 	{
-		if (position == Position()) {
-			ssize_t ret = fDataIO->Read(buffer, size);
-			if (ret > 0)
-				fDataInputAdapter->Write(buffer, ret);
-			return ret;
-		}
-
-		off_t totalSize = 0;
-		if (GetSize(&totalSize) != B_OK)
+		// All that was read from the source is kept in the buffer, the
+		// size tells how much that is. The source itself can only go on
+		// from there.
+		off_t bufferedSize = 0;
+		if (GetSize(&bufferedSize) != B_OK)
 			return B_UNSUPPORTED;
 
-		if (position+size < (size_t)totalSize)
-			return ReadAt(position, buffer, size);
+		if (position < bufferedSize) {
+			// read before, after a seek back
+			if ((off_t)size > bufferedSize - position)
+				size = bufferedSize - position;
+			return BAdapterIO::ReadAt(position, buffer, size);
+		}
 
-		return B_NOT_SUPPORTED;
+		while (position > bufferedSize) {
+			// after a seek forward: read what is in between
+			if (size == 0)
+				return 0;
+
+			size_t toSkip = size;
+			if ((off_t)toSkip > position - bufferedSize)
+				toSkip = position - bufferedSize;
+			ssize_t skipped = fDataIO->Read(buffer, toSkip);
+			if (skipped <= 0)
+				return skipped;
+
+			fDataInputAdapter->Write(buffer, skipped);
+			bufferedSize += skipped;
+		}
+
+		ssize_t ret = fDataIO->Read(buffer, size);
+		if (ret > 0)
+			fDataInputAdapter->Write(buffer, ret);
+		return ret;
 	}
 
 	virtual	ssize_t	WriteAt(off_t position, const void* buffer,
