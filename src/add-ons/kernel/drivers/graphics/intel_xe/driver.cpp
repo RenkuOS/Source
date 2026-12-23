@@ -5,14 +5,31 @@
  */
 
 
-/*!	intel_xe: display driver for the Intel Wildcat Lake iGPU (8086:fd80),
-	milestone M1 (scanout takeover, firmware mode kept).
+/*!	intel_xe: display driver for the Intel Wildcat Lake iGPU (8086:fd80).
+	It keeps the mode the firmware set and either adopts the firmware's
+	frame buffer or takes the scanout over into a buffer of its own.
 
-	Safety gate (build-x86_64-gfx/DESIGN.md section 9): the driver publishes
-	no device unless the arm file INTEL_XE_ARM_FILE exists, so app_server
-	uses the framebuffer driver. The first open of a boot renames the arm
-	file before any register access; a hang or panic therefore leaves the
-	next boot on the framebuffer driver.
+	The driver publishes no device, so app_server uses the framebuffer
+	driver, unless one of two gates admits it:
+
+	- Settings: /boot/home/config/settings/kernel/drivers/intel_xe contains
+	  "enabled true". The driver then binds on every boot; "mode adopt",
+	  "mode takeover" or "mode auto" select the scanout mode (default adopt;
+	  takeover only runs when "takeover" or "auto" is given).
+	  The arm file is ignored and left alone.
+	- Arm file (a one-shot gate for testing new builds): INTEL_XE_ARM_FILE
+	  exists. The first open of a boot renames it before any register
+	  access, so a hang or panic leaves the next boot on the framebuffer
+	  driver. Its first word selects the mode like the "mode" setting
+	  (default adopt).
+
+	Either way every validation still applies: on any mismatch the driver
+	refuses and app_server falls back to the framebuffer driver.
+
+	Escape hatches: the boot menu's "Disable user add-ons" skips the
+	non-packaged driver directories, so this driver is not loaded at all;
+	removing the "enabled" line (or the settings file) returns to the arm
+	file gate.
 */
 
 
@@ -23,6 +40,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include <driver_settings.h>
 #include <syscalls.h>
 
 
@@ -31,7 +49,35 @@ int32 api_version = B_CUR_DRIVER_API_VERSION;
 intel_xe_info* gInfo;
 mutex gLock = MUTEX_INITIALIZER("intel_xe");
 
+bool gEnabledBySettings;
+arm_request gSettingsRequest = ARM_ADOPT;
+
 static char* sDeviceNames[2];
+static const char* const kRequestNames[] = { "auto", "adopt", "takeover" };
+
+
+//!	Reads the driver settings file; returns whether it enables the driver.
+static bool
+read_settings(arm_request* _request)
+{
+	*_request = ARM_ADOPT;
+	void* handle = load_driver_settings(DRIVER_NAME);
+	if (handle == NULL)
+		return false;
+
+	bool enabled = get_driver_boolean_parameter(handle, "enabled", false,
+		false);
+	const char* mode = get_driver_parameter(handle, "mode", "adopt", "adopt");
+	if (strcmp(mode, "takeover") == 0)
+		*_request = ARM_TAKEOVER;
+	else if (strcmp(mode, "auto") == 0)
+		*_request = ARM_AUTO;
+	else if (strcmp(mode, "adopt") != 0)
+		TRACE("settings: unknown mode \"%s\", using adopt\n", mode);
+
+	unload_driver_settings(handle);
+	return enabled;
+}
 
 
 static bool
@@ -72,8 +118,16 @@ init_hardware(void)
 	if (!found)
 		return B_ERROR;
 
+	gEnabledBySettings = read_settings(&gSettingsRequest);
+	if (gEnabledBySettings) {
+		TRACE("enabled by settings (mode %s)\n",
+			kRequestNames[gSettingsRequest]);
+		return B_OK;
+	}
+
 	if (!arm_file_exists()) {
-		TRACE("%s missing, staying inert\n", INTEL_XE_ARM_FILE);
+		TRACE("not enabled in settings and %s missing, staying inert\n",
+			INTEL_XE_ARM_FILE);
 		return B_ERROR;
 	}
 	return B_OK;
@@ -105,8 +159,9 @@ init_driver(void)
 	sDeviceNames[0] = gInfo->name;
 	sDeviceNames[1] = NULL;
 
-	TRACE("publishing %s for %04x:%04x rev %02x (armed)\n", gInfo->name,
-		gInfo->pci.vendor_id, gInfo->pci.device_id, gInfo->pci.revision);
+	TRACE("publishing %s for %04x:%04x rev %02x (%s)\n", gInfo->name,
+		gInfo->pci.vendor_id, gInfo->pci.device_id, gInfo->pci.revision,
+		gEnabledBySettings ? "enabled by settings" : "armed");
 	return B_OK;
 }
 

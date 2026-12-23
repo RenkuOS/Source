@@ -87,6 +87,12 @@ enum arm_request {
 	ARM_TAKEOVER,
 };
 
+//! Set by init_hardware() when the settings file enables the driver; the
+//! arm file is then neither required nor consumed.
+extern bool gEnabledBySettings;
+//! Scanout mode requested by the settings file (default: adopt).
+extern arm_request gSettingsRequest;
+
 status_t	intel_xe_init(intel_xe_info& info, arm_request request);
 void		intel_xe_uninit(intel_xe_info& info);
 status_t	intel_xe_takeover(intel_xe_info& info);
