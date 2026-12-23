@@ -75,9 +75,19 @@ device_open(const char* name, uint32 flags, void** _cookie)
 	mutex_lock(&gLock);
 	status_t status = B_OK;
 	if (gInfo->open_count == 0) {
-		status = consume_arm_file();
+		arm_request request;
+		if (gEnabledBySettings) {
+			// Persistent: no arm file needed, none consumed.
+			request = gSettingsRequest;
+			TRACE("admitted: enabled by settings\n");
+		} else {
+			status = consume_arm_file();
+			request = sArmRequest;
+			if (status == B_OK)
+				TRACE("admitted: arm file consumed\n");
+		}
 		if (status == B_OK)
-			status = intel_xe_init(*gInfo, sArmRequest);
+			status = intel_xe_init(*gInfo, request);
 	}
 	if (status == B_OK) {
 		gInfo->open_count++;
