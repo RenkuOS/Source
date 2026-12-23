@@ -36,6 +36,7 @@
 using namespace std;
 using namespace BPrivate;
 using BPrivate::Storage::Mime::MimeSnifferAddonManager;
+using BPrivate::Storage::Mime::is_valid_type;
 using BPrivate::Storage::Mime::TextSnifferAddon;
 
 
@@ -108,29 +109,6 @@ MIMEManager::~MIMEManager()
 		   messages.
 	\param message The message to be handled
 */
-/*!	Returns whether \a type is a valid MIME type. The type is used as a path
-	in the database, so neither part may be "." or "..".
-*/
-static bool
-is_valid_type(const char* type)
-{
-	if (!BMimeType::IsValid(type))
-		return false;
-
-	const char* slash = strchr(type, '/');
-	size_t superLength = slash != NULL ? slash - type : strlen(type);
-	if ((superLength == 1 && type[0] == '.')
-		|| (superLength == 2 && type[0] == '.' && type[1] == '.')) {
-		return false;
-	}
-	if (slash != NULL && (strcmp(slash + 1, ".") == 0
-			|| strcmp(slash + 1, "..") == 0)) {
-		return false;
-	}
-	return true;
-}
-
-
 void
 MIMEManager::MessageReceived(BMessage *message)
 {

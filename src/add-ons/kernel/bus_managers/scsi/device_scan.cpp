@@ -73,6 +73,9 @@ scsi_scan_get_inquiry(scsi_ccb *worker_req, scsi_res_inquiry *new_inquiry_data)
 	// in case not whole structure gets transferred, we set remaining data to zero
 	memset(new_inquiry_data, 0, sizeof(*new_inquiry_data));
 
+	// the CCB comes fresh from the pool: clear the bytes not set below, as
+	// SPC-3 reads byte 3 as the high byte of the allocation length
+	memset(cmd, 0, sizeof(*cmd));
 	cmd->opcode = SCSI_OP_INQUIRY;
 	cmd->lun = device->target_lun;
 	cmd->evpd = 0;
@@ -161,6 +164,7 @@ scsi_scan_lun(scsi_bus_info *bus, uchar target_id, uchar target_lun)
 	status_t res;
 	scsi_device_info *device;
 	bool found;
+	bool targetPresent;
 
 	//snooze(1000000);
 
@@ -196,7 +200,15 @@ scsi_scan_lun(scsi_bus_info *bus, uchar target_id, uchar target_lun)
 
 	// get inquiry data to be used as identification
 	// and to check whether there is a device at all
-	found = scsi_scan_get_inquiry(worker_req, &new_inquiry_data)
+	found = scsi_scan_get_inquiry(worker_req, &new_inquiry_data);
+
+	// A target that has logical units, but none at this LUN, answers with
+	// peripheral qualifier 001b and device type 1Fh (SPC-4 6.4.2), as QEMU
+	// does for LUN 0 when its disks are at other LUNs of the target.
+	targetPresent = found
+		&& new_inquiry_data.device_qualifier == scsi_periph_qual_not_connected
+		&& new_inquiry_data.device_type == scsi_dev_unknown;
+	found = found
 		&& new_inquiry_data.device_qualifier == scsi_periph_qual_connected;
 
 	// get rid of temporary device - as soon as the device is
@@ -206,6 +218,8 @@ scsi_scan_lun(scsi_bus_info *bus, uchar target_id, uchar target_lun)
 	scsi_put_forced_device(device);
 
 	if (!found) {
+		if (targetPresent)
+			return B_ENTRY_NOT_FOUND;
 		// TBD: better error code, s.a.
 		return B_NAME_NOT_FOUND;
 	}
@@ -282,8 +296,9 @@ scsi_scan_bus(scsi_bus_info *bus)
 
 			status_t status = scsi_scan_lun(bus, target_id, lun);
 
-			// if there is no device at lun 0, there's probably no device at all
-			if (lun == 0 && status != B_OK)
+			// if there is no device at lun 0, there's probably no device at
+			// all, unless the target said it has no device at that LUN only
+			if (lun == 0 && status != B_OK && status != B_ENTRY_NOT_FOUND)
 				break;
 		}
 	}

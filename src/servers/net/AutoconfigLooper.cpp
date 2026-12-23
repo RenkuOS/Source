@@ -18,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/sockio.h>
 
+#include <NetworkDevice.h>
 #include <NetworkInterface.h>
 #include <NetworkNotifications.h>
 
@@ -62,6 +63,7 @@ AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device,
 
 AutoconfigLooper::~AutoconfigLooper()
 {
+	stop_watching_network(this);
 	_RemoveClient();
 	_RemoveSLAAC();
 	_RemoveDHCPv6();
@@ -128,11 +130,7 @@ AutoconfigLooper::_ConfigureIPv4()
 		AddHandler(fCurrentClient);
 	}
 
-	// set IFF_CONFIGURING flag on interface
-
-	BNetworkInterface interface(fDevice.String());
-	int32 flags = interface.Flags() & ~IFF_AUTO_CONFIGURED;
-	interface.SetFlags(flags | IFF_CONFIGURING);
+	_SetConfiguring(AF_INET, true);
 
 	if (fCurrentClient->Start() == B_OK)
 		return;
@@ -152,9 +150,15 @@ AutoconfigLooper::_ConfigureIPv4Failed()
 	// TODO: have a look at zeroconf
 	// TODO: this could also be done add-on based
 
+	if (!_IsConfiguring(AF_INET)) {
+		// The interface got an IPv4 address in the mean time
+		return;
+	}
+
 	BNetworkInterface interface(fDevice.String());
 	if ((interface.Flags() & IFF_CONFIGURING) == 0) {
 		// Someone else configured the interface in the mean time
+		fConfiguringFamilies.erase(AF_INET);
 		return;
 	}
 
@@ -190,6 +194,53 @@ AutoconfigLooper::_ConfigureIPv4Failed()
 }
 
 
+/*!	Notes whether the address \a family is being configured. The interface
+	shows IFF_CONFIGURING as long as any family is.
+*/
+void
+AutoconfigLooper::_SetConfiguring(int family, bool configuring)
+{
+	if (configuring)
+		fConfiguringFamilies.insert(family);
+	else if (fConfiguringFamilies.erase(family) == 0)
+		return;
+
+	BNetworkInterface interface(fDevice.String());
+	int32 flags = interface.Flags();
+	if (configuring) {
+		// As before, the interface no longer counts as configured while
+		// the new configuration runs
+		flags = (flags & ~IFF_AUTO_CONFIGURED) | IFF_CONFIGURING;
+	} else if (fConfiguringFamilies.empty())
+		flags &= ~IFF_CONFIGURING;
+	else
+		return;
+
+	interface.SetFlags(flags);
+}
+
+
+bool
+AutoconfigLooper::_IsConfiguring(int family) const
+{
+	return fConfiguringFamilies.find(family) != fConfiguringFamilies.end();
+}
+
+
+void
+AutoconfigLooper::_RequestAutoJoin()
+{
+	if (fJoiningNetwork)
+		fJoinTimeout = min_c(fJoinTimeout * 2, kMaxAutoJoinTimeout);
+	fJoiningNetwork = true;
+	fJoinStarted = system_time();
+
+	BMessage message(kMsgAutoJoinNetwork);
+	message.AddString("device", fDevice);
+	fTarget.SendMessage(&message);
+}
+
+
 void
 AutoconfigLooper::_ReadyToRun()
 {
@@ -206,6 +257,20 @@ AutoconfigLooper::_ReadyToRun()
 		// Also make sure we don't spuriously try to configure again from
 		// a link changed notification that might race us.
 		fLastMediaStatus |= IFM_ACTIVE;
+	} else {
+		// If the interface already completed an initial scan before this
+		// looper started watching, inspect cached scan results immediately
+		// rather than waiting for the next periodic scan.
+		BNetworkDevice device(fDevice.String());
+		if (device.IsWireless()) {
+			wireless_network* networks = NULL;
+			uint32 count = 0;
+			if (device.GetNetworks(networks, count) == B_OK) {
+				delete[] networks;
+				if (count > 0 && !fJoiningNetwork)
+					_RequestAutoJoin();
+			}
+		}
 	}
 }
 
@@ -276,14 +341,7 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 			// One attempt in flight; if it has not produced a link within
 			// fJoinTimeout (wrong network, supplicant gave up, ...), the
 			// next scan notification retries, after a longer wait.
-			if (fJoiningNetwork)
-				fJoinTimeout = min_c(fJoinTimeout * 2, kMaxAutoJoinTimeout);
-			fJoiningNetwork = true;
-			fJoinStarted = system_time();
-
-			BMessage message(kMsgAutoJoinNetwork);
-			message.AddString("device", fDevice);
-			fTarget.SendMessage(&message);
+			_RequestAutoJoin();
 			break;
 		}
 	}
@@ -313,8 +371,20 @@ AutoconfigLooper::MessageReceived(BMessage* message)
 			break;
 
 		case kMsgInterfaceConfigured:
+		{
+			int32 family;
+			for (int32 index = 0; message->FindInt32("family", index, &family)
+					== B_OK; index++) {
+				_SetConfiguring(family, false);
+			}
+
 			fConfigured = true;
 			fJoinTimeout = kMinAutoJoinTimeout;
+			break;
+		}
+
+		case kMsgAutoJoinNotStarted:
+			fJoiningNetwork = false;
 			break;
 
 		default:

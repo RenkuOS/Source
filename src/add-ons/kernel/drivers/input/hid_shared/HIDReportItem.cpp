@@ -29,10 +29,28 @@ HIDReportItem::HIDReportItem(HIDReport *report, uint32 bitOffset,
 		fRelative(isRelative),
 		fMinimum(minimum),
 		fMaximum(maximum),
+		fPhysicalMinimum(0),
+		fPhysicalMaximum(0),
+		fUnitExponent(0),
+		fUnit(0),
 		fUsage(usage),
 		fData(0),
 		fValid(false)
 {
+}
+
+
+/*!	Sets the physical range of the item, and its unit (HID 1.11, section
+	6.2.2.7). They are only kept, the data is not scaled to them.
+*/
+void
+HIDReportItem::SetPhysical(int32 minimum, int32 maximum, uint8 unitExponent,
+	uint32 unit)
+{
+	fPhysicalMinimum = minimum;
+	fPhysicalMaximum = maximum;
+	fUnitExponent = unitExponent;
+	fUnit = unit;
 }
 
 

@@ -12,7 +12,14 @@ SimpleTest PllTest :
 	:
 	;
 
-SEARCH on [ FGristFiles pll.cpp ] = [
+SimpleTest HaswellHDMITest :
+	HaswellHDMITest.cpp
+	HaswellHDMI.cpp
+	pll.cpp
+	:
+	;
+
+SEARCH on [ FGristFiles pll.cpp HaswellHDMI.cpp ] = [
 	FDirName $(HAIKU_TOP) src add-ons accelerants intel_extreme ] ;
 
 SimpleTest intel_reg :
