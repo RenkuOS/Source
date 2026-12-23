@@ -33,6 +33,8 @@ private:
 			BTextControl*		fUser;
 			BTextControl*		fPassword;
 			BTextControl*		fMountPoint;
+			bool				fMountPointAuto;
+			BString				fLastAutoFill;
 };
 
 } // namespace BPrivate

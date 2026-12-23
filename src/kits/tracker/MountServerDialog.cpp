@@ -46,7 +46,8 @@ MountServerDialog::MountServerDialog()
 	:
 	BWindow(BRect(0, 0, 380, 0), B_TRANSLATE("Connect to server"),
 		B_TITLED_WINDOW, B_NOT_ZOOMABLE | B_NOT_RESIZABLE
-			| B_AUTO_UPDATE_SIZE_LIMITS | B_CLOSE_ON_ESCAPE)
+			| B_AUTO_UPDATE_SIZE_LIMITS | B_CLOSE_ON_ESCAPE),
+	fMountPointAuto(true)
 {
 	fServer = new BTextControl(B_TRANSLATE("Server:"), NULL,
 		new BMessage(kMsgUpdateMountPoint));
@@ -61,6 +62,7 @@ MountServerDialog::MountServerDialog()
 	fPassword->TextView()->HideTyping(true);
 
 	fMountPoint = new BTextControl(B_TRANSLATE("Mount point:"), NULL, NULL);
+	fMountPoint->SetModificationMessage(new BMessage(kMsgMountPointEdited));
 
 	fMountButton = new BButton(B_TRANSLATE("Mount"),
 		new BMessage(kMsgMountServerNow));
@@ -90,19 +92,28 @@ MountServerDialog::MountServerDialog()
 	.End();
 
 	fServer->MakeFocus(true);
+	CenterOnScreen();
 }
 
 
 void
 MountServerDialog::_UpdateMountPoint()
 {
+	// auto-fill tracks the share name only until the user types into
+	// the mount point field themselves; once they do, their value wins.
+	// What the fill writes is remembered in fLastAutoFill because
+	// SetText() notifies asynchronously: the modification message cannot
+	// be suppressed for programmatic edits, but the typed ones are told
+	// from it by content in the message handler.
+	if (!fMountPointAuto)
+		return;
+
 	BString share = fShare->Text();
-	// only auto-fill while the user has not typed a mount point
-	// themselves; once they edit it, their value wins
-	if (fMountPoint->Text()[0] != '\0')
+	if (share.Length() == 0) {
+		fMountPoint->SetText("");
+		fLastAutoFill = "";
 		return;
-	if (share.Length() == 0)
-		return;
+	}
 
 	// strip leading slashes/backslashes from the share name to
 	// derive the default mount point
@@ -113,6 +124,7 @@ MountServerDialog::_UpdateMountPoint()
 	BString path;
 	path.SetToFormat("/boot/home/%s", name);
 	fMountPoint->SetText(path.String());
+	fLastAutoFill = path;
 }
 
 
@@ -373,6 +385,15 @@ MountServerDialog::MessageReceived(BMessage* message)
 
 		case kMsgUpdateMountPoint:
 			_UpdateMountPoint();
+			break;
+
+		case kMsgMountPointEdited:
+			// SetText() notifies asynchronously, so this message arrives
+			// for programmatic fills as well as typed input. The two are
+			// told apart by content: only the user can produce a text
+			// that differs from what the last fill wrote.
+			if (fLastAutoFill != fMountPoint->Text())
+				fMountPointAuto = false;
 			break;
 
 		default:
