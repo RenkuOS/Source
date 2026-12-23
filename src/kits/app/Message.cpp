@@ -1427,6 +1427,19 @@ BMessage::Unflatten(const void* flatBuffer, size_t flatBufferSize)
 		return status == B_OK ? _ValidateMessage() : status;
 	}
 
+	// The fields and data follow the header: don't allocate them from sizes
+	// the buffer can't hold.
+	message_header header;
+	if (flatBufferSize >= sizeof(message_header)) {
+		memcpy(&header, flatBuffer, sizeof(message_header));
+		if ((header.flags & MESSAGE_FLAG_PASS_BY_AREA) == 0
+			&& (uint64)header.field_count * sizeof(field_header)
+					+ header.data_size
+				> flatBufferSize - sizeof(message_header)) {
+			return B_BAD_VALUE;
+		}
+	}
+
 	BMemoryIO io(flatBuffer, flatBufferSize);
 	return Unflatten(&io);
 }
