@@ -181,7 +181,11 @@ private:
 			uint8				_GetEndpointState(xhci_endpoint* ep);
 			bool				_MayRecoverHaltedEndpoint(
 									xhci_endpoint* endpoint);
-			void				_RecoverHaltedEndpoint(xhci_endpoint* ep);
+			void				_RecoverHaltedEndpoint(xhci_endpoint* ep,
+									xhci_td* td);
+			status_t			_SetEndpointDequeue(xhci_endpoint* endpoint,
+									phys_addr_t dequeue,
+									MutexLocker& endpointLocker);
 
 			status_t			_InsertEndpointForPipe(Pipe *pipe);
 			status_t			_RemoveEndpointForPipe(Pipe *pipe);
@@ -249,9 +253,11 @@ private:
 			status_t			EvaluateContext(uint64 inputContext,
 									uint8 slot);
 			status_t			ResetEndpoint(bool preserve, xhci_endpoint* endpoint);
-			status_t			StopEndpoint(bool suspend, xhci_endpoint* endpoint);
+			status_t			StopEndpoint(bool suspend, xhci_endpoint* endpoint,
+									bool force = false);
 			status_t			SetTRDequeue(uint64 dequeue, uint16 stream,
-									uint8 endpoint, uint8 slot);
+									uint8 endpoint, uint8 slot,
+									uint8* completionCode = NULL);
 			status_t			ResetDevice(uint8 slot);
 
 			// Operational register functions
