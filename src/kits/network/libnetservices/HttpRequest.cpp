@@ -26,6 +26,7 @@
 #include <Debug.h>
 #include <DynamicBuffer.h>
 #include <File.h>
+#include <NetworkAddressResolver.h>
 #include <ProxySecureSocket.h>
 #include <Socket.h>
 #include <SecureSocket.h>
@@ -70,12 +71,18 @@ namespace BPrivate {
 			bool			CertificateVerificationFailed(BCertificate& certificate,
 					const char* message);
 
+			// Gives up on the TCP connect after this long, when it is
+			// shorter than the timeout passed to Connect().
+			void			SetConnectTimeout(bigtime_t timeout)
+								{ fConnectTimeout = timeout; }
+
 			// Whether the TCP connection was made, so that a failed TLS
 			// handshake can be told from a host that can't be reached.
 			bool			TCPConnected() const { return fTCPConnected; }
 
 		private:
 			BHttpRequest*	fRequest;
+			bigtime_t		fConnectTimeout;
 			bool			fTCPConnected;
 	};
 
@@ -84,6 +91,7 @@ namespace BPrivate {
 		:
 		BSecureSocket(),
 		fRequest(request),
+		fConnectTimeout(B_INFINITE_TIMEOUT),
 		fTCPConnected(false)
 	{
 	}
@@ -98,10 +106,11 @@ namespace BPrivate {
 		if (status != B_OK)
 			return status;
 
-		status = BSocket::Connect(peer, timeout);
+		status = BSocket::Connect(peer, min_c(fConnectTimeout, timeout));
 		if (status != B_OK)
 			return status;
 
+		SetTimeout(timeout);
 		fTCPConnected = true;
 		return _SetupConnect(peer.HostName().String());
 	}
@@ -693,6 +702,13 @@ is_unreachable_error(status_t error)
 }
 
 
+// How long the connect to the first address may take when the host has an
+// address of the other family to try next. IPv6 that is configured but
+// doesn't reach the host usually doesn't fail: the connect hangs until it
+// times out, a minute for each download in pkgman.
+static const bigtime_t kFallbackConnectTimeout = 5000000LL;
+
+
 // Connects fSocket to fRemoteAddr. BNetworkAddress prefers IPv6, so when
 // the host cannot be reached there, this tries its first address of the
 // other family, usually IPv4: IPv6 may be configured without working (#1594).
@@ -704,6 +720,20 @@ BHttpRequest::_Connect()
 	bool canFallBack = !(fSSL && fContext->UseProxy())
 		&& !fRemoteAddr.HostName().IsEmpty();
 	BNetworkAddress address = fRemoteAddr;
+
+	// Whether the host has an address of the other family. Ask the cached
+	// resolver that resolved fRemoteAddr (_ResolveHostName()): a new lookup
+	// would query DNS on every request where it finds nothing.
+	int otherFamily = address.Family() == AF_INET6 ? AF_INET : AF_INET6;
+	if (canFallBack) {
+		BReference<const BNetworkAddressResolver> resolver
+			= BNetworkAddressResolver::Resolve(
+				fRemoteAddr.HostName().String(), fRemoteAddr.Port());
+		BNetworkAddress unused;
+		uint32 cookie = 0;
+		canFallBack = resolver.IsSet() && resolver->InitCheck() == B_OK
+			&& resolver->GetNextAddress(otherFamily, &cookie, unused) == B_OK;
+	}
 
 	while (true) {
 		delete fSocket;
@@ -725,7 +755,19 @@ BHttpRequest::_Connect()
 		_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Connection to %s (%s) on port %d.",
 			fUrl.Authority().String(), address.ToString(false).String(),
 			address.Port());
-		status_t error = fSocket->Connect(address, fTimeout);
+		bigtime_t connectTimeout = canFallBack
+			? min_c(fTimeout, kFallbackConnectTimeout) : fTimeout;
+		BPrivate::CheckedSecureSocket* secureSocket
+			= dynamic_cast<BPrivate::CheckedSecureSocket*>(fSocket);
+		status_t error;
+		if (secureSocket != NULL) {
+			secureSocket->SetConnectTimeout(connectTimeout);
+			error = fSocket->Connect(address, fTimeout);
+		} else {
+			error = fSocket->Connect(address, connectTimeout);
+			if (error == B_OK)
+				fSocket->SetTimeout(fTimeout);
+		}
 		// The socket blocks, so B_WOULD_BLOCK means that the connection
 		// timed out (SetTimeout()).
 		if (error == B_WOULD_BLOCK)
@@ -741,8 +783,6 @@ BHttpRequest::_Connect()
 
 		// Once the TCP connection was made the host can be reached: a TLS
 		// handshake that failed or stalled there would only do so again.
-		BPrivate::CheckedSecureSocket* secureSocket
-			= dynamic_cast<BPrivate::CheckedSecureSocket*>(fSocket);
 		bool connected = secureSocket != NULL && secureSocket->TCPConnected();
 
 		if (!canFallBack || fQuit || connected || !is_unreachable_error(error))
@@ -750,7 +790,6 @@ BHttpRequest::_Connect()
 		canFallBack = false;
 
 		// The host name is kept for TLS (server name and certificate).
-		int otherFamily = address.Family() == AF_INET6 ? AF_INET : AF_INET6;
 		BNetworkAddress other(otherFamily, fRemoteAddr.HostName().String(),
 			fRemoteAddr.Port());
 		if (other.InitCheck() != B_OK || other.Family() != otherFamily)
