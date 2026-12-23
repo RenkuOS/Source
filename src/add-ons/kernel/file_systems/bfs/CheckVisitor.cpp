@@ -392,6 +392,31 @@ CheckVisitor::OpenRemovedInodeFailed(status_t reason, Inode* inode)
 
 
 status_t
+CheckVisitor::DuplicateDirectoryFound(block_run run, Inode* parent,
+	const char* treeName)
+{
+	if (Pass() != BFS_CHECK_PASS_BITMAP)
+		return B_OK;
+
+	if (treeName != NULL) {
+		strlcpy(Control().name, treeName, B_FILE_NAME_LENGTH);
+		FATAL(("directory %" B_PRIdOFF " has another entry \"%s\" in inode %"
+			B_PRIdINO "\n", GetVolume()->ToBlock(run), treeName, parent->ID()));
+	} else {
+		FATAL(("attribute directory %" B_PRIdOFF " of inode %" B_PRIdINO
+			" is already in use\n", GetVolume()->ToBlock(run), parent->ID()));
+	}
+
+	// The directory is not visited a second time, so its blocks have to be
+	// reported here. If it is an attribute directory, VisitInode() follows for
+	// the inode that refers to it, and keeps this error.
+	Control().errors |= BFS_BLOCKS_ALREADY_SET;
+	Control().stats.already_set += run.Length();
+	return B_OK;
+}
+
+
+status_t
 CheckVisitor::OpenBPlusTreeFailed(Inode* inode)
 {
 	FATAL(("Could not open b+tree from inode at %" B_PRIdOFF "\n",
