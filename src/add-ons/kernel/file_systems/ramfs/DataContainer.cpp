@@ -134,6 +134,13 @@ DataContainer::Resize(off_t newSize)
 {
 //	PRINT("DataContainer::Resize(%lld), fSize: %lld\n", newSize, fSize);
 
+	// The cache rounds its size up to whole pages (VMCache::Resize()), which
+	// a size in the last page an off_t can hold does not survive. A write
+	// that would end beyond the largest offset arrives here as a negative
+	// size.
+	if (newSize < 0 || newSize > INT64_MAX - (off_t)B_PAGE_SIZE)
+		return B_FILE_TOO_LARGE;
+
 	if (_RequiresCacheMode(newSize)) {
 		if (newSize < fSize) {
 			// shrink
