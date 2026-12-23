@@ -457,6 +457,12 @@ DesktopSettingsPrivate::_Load()
 	fMenuFontSize = unscaled_size(fMenuInfo.font_size);
 	if (uiScale > 0.0f)
 		SetUIScale(uiScale, false);
+	else if (fFontSettingsLoadStatus == B_OK) {
+		// Save the migrated settings at once: if only "appearance" were saved
+		// later, its menu size would be at 100% while "fonts" still has no
+		// scale, and the next start would divide it again.
+		Save(kFontSettings | kAppearanceSettings);
+	}
 
 	return B_OK;
 }
