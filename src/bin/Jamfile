@@ -37,6 +37,7 @@ StdBinCommands
 	finddir.c
 	get_driver_settings.cpp
 	hd.c
+	kbdbacklight.cpp
 	listarea.c
 	listimage.c
 	listport.c
@@ -49,6 +50,7 @@ StdBinCommands
 	renice.c
 	rescan.c
 	system_time.cpp
+	systemsleep.cpp
 	unchop.c
 	vmstat.cpp
 	: : $(haiku-utils_rsrc) ;

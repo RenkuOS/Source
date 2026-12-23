@@ -118,6 +118,11 @@ BFileGameSound::BFileGameSound(BDataIO* data, bool looping,
 
 BFileGameSound::~BFileGameSound()
 {
+	// Stop playback before destroying fAudioStream and fBuffer so any
+	// in-flight GameProducer FillBuffer()/Load() call finishes first.
+	if (InitCheck() == B_OK)
+		BStreamingGameSound::StopPlaying();
+
 	if (fAudioStream != NULL) {
 		if (fAudioStream->stream != NULL)
 			fAudioStream->file->ReleaseTrack(fAudioStream->stream);

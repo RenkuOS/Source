@@ -44,6 +44,8 @@ public:
 	inline	uint32			FreeLogBlocks() const;
 
 			status_t		MoveLog(block_run newLog);
+			void			LogResized();
+			bool			IsEmpty();
 
 #ifdef BFS_DEBUGGER_COMMANDS
 			void			Dump();

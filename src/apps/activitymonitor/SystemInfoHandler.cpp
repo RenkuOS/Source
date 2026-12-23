@@ -224,14 +224,8 @@ SystemInfoHandler::StartWatching()
 		BMediaRoster::Roster()->StartWatching(BMessenger(this), B_MEDIA_BUFFER_DELETED);
 		// XXX: this won't survive a media_server restart...
 
-		live_node_info nodeInfo; // I just need one
-		int32 nodeCount = 1;
-		if (BMediaRoster::Roster()->GetLiveNodes(&nodeInfo, &nodeCount)) {
-			if (nodeCount > 0)
-				fMediaNodes = (uint32)nodeCount;
-			// TODO: retry with an array, and use GetNodeInput/Output
-			// to find initial connection count
-		}
+		// The roster sends the existing nodes in B_MEDIA_NODE_CREATED.
+		// TODO: use GetNodeInput/Output to find the initial connection count
 		// TODO: get initial buffer count
 	}
 

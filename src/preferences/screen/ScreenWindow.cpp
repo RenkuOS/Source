@@ -38,6 +38,7 @@
 #include <MenuBar.h>
 #include <MenuField.h>
 #include <MenuItem.h>
+#include <MessageRunner.h>
 #include <Messenger.h>
 #include <Path.h>
 #include <PopUpMenu.h>
@@ -251,10 +252,17 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
 		NULL, 0, 255, B_HORIZONTAL);
 	groupView->AddChild(fBrightnessSlider);
 
+	fBrightnessRunner = NULL;
 	if (screen.GetBrightness(&fOriginalBrightness) == B_OK) {
 		fBrightnessSlider->SetModificationMessage(
 			new BMessage(SLIDER_BRIGHTNESS_MSG));
 		fBrightnessSlider->SetValue(fOriginalBrightness * 255);
+
+		// The brightness may change elsewhere, as with the brightness keys
+		// of a laptop: keep the slider in sync
+		BMessage update(UPDATE_BRIGHTNESS_MSG);
+		fBrightnessRunner = new BMessageRunner(BMessenger(this), &update,
+			500000);
 	} else {
 		// The driver does not support changing the brightness,
 		// so hide the slider
@@ -660,6 +668,7 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
 
 ScreenWindow::~ScreenWindow()
 {
+	delete fBrightnessRunner;
 	delete fSettings;
 }
 
@@ -1424,6 +1433,18 @@ ScreenWindow::MessageReceived(BMessage* message)
 		case UPDATE_DESKTOP_COLOR_MSG:
 			PostMessage(message, fMonitorView);
 			break;
+
+		case UPDATE_BRIGHTNESS_MSG:
+		{
+			BScreen screen(this);
+			float brightness;
+			if (screen.GetBrightness(&brightness) == B_OK) {
+				int32 value = (int32)(brightness * 255 + 0.5f);
+				if (value != fBrightnessSlider->Value())
+					fBrightnessSlider->SetValue(value);
+			}
+			break;
+		}
 
 		case SLIDER_BRIGHTNESS_MSG:
 		{

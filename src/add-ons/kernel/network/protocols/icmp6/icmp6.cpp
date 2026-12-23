@@ -100,6 +100,10 @@ icmp6_to_net_error(uint8 type, uint8 code)
 				case ICMP6_DST_UNREACH_NOROUTE:
 					return B_NET_ERROR_UNREACH_NET;
 				case ICMP6_DST_UNREACH_ADMIN:
+				case ICMP6_DST_UNREACH_POLICY:
+				case ICMP6_DST_UNREACH_REJROUTE:
+					// RFC 4443 3.1: codes 5 and 6 are more informative
+					// subsets of code 1
 					return B_NET_ERROR_UNREACH_NET_PROHIBITED;
 				case ICMP6_DST_UNREACH_BEYONDSCOPE:
 					return B_NET_ERROR_UNREACH_BEYONDSCOPE;
@@ -127,6 +131,8 @@ icmp6_to_net_error(uint8 type, uint8 code)
 				default:
 					break;
 			}
+			break;
+
 		default:
 			break;
 	}
@@ -159,6 +165,11 @@ net_error_to_icmp(net_error error, uint8& type, uint8& code)
 		case B_NET_ERROR_UNREACH_BEYONDSCOPE:
 			type = ICMP6_DST_UNREACH;
 			code = ICMP6_DST_UNREACH_BEYONDSCOPE;
+			break;
+
+		case B_NET_ERROR_MESSAGE_SIZE:
+			type = ICMP6_PACKET_TOO_BIG;
+			code = 0;
 			break;
 
 		// time exceeded
@@ -489,6 +500,10 @@ icmp6_error_reply(net_protocol* protocol, net_buffer* buffer, net_error error,
 
 	TRACE("  icmp type %u, code %u\n", icmpType, icmpCode);
 
+	// there is no ICMPv6 message for this error
+	if (icmpType == 0)
+		return B_BAD_VALUE;
+
 	struct ip6_hdr header;
 	if (gBufferModule->restore_header(buffer, 0, &header, sizeof(header)) != B_OK)
 		return B_BAD_VALUE;
@@ -512,10 +527,12 @@ icmp6_error_reply(net_protocol* protocol, net_buffer* buffer, net_error error,
 
 	// RFC 4443 2.4 (e.3) (e.4):
 	// a datagram to an IP multicast or broadcast address,
-	// except for ICMP6_PACKET_TOO_BIG ICMP6_PARAM_PROB ICMP6_PARAMPROB_OPTION
+	// except for ICMP6_PACKET_TOO_BIG and ICMP6_PARAM_PROB with code
+	// ICMP6_PARAMPROB_OPTION
 	if ((buffer->msg_flags & (MSG_BCAST | MSG_MCAST)) != 0
-		&& icmpType != ICMP6_PACKET_TOO_BIG && icmpType != ICMP6_PARAM_PROB
-		&& icmpType != ICMP6_PARAMPROB_OPTION) {
+		&& icmpType != ICMP6_PACKET_TOO_BIG
+		&& (icmpType != ICMP6_PARAM_PROB
+			|| icmpCode != ICMP6_PARAMPROB_OPTION)) {
 		return B_ERROR;
 	}
 
@@ -547,10 +564,10 @@ icmp6_error_reply(net_protocol* protocol, net_buffer* buffer, net_error error,
 	if (errorData != NULL) {
 		switch (error) {
 			case B_NET_ERROR_PARAMETER_PROBLEM:
-				icmpHeader->icmp6_pptr = errorData->error_offset;
+				icmpHeader->icmp6_pptr = htonl(errorData->error_offset);
 				break;
 			case B_NET_ERROR_MESSAGE_SIZE:
-				icmpHeader->icmp6_mtu = htons(errorData->mtu);
+				icmpHeader->icmp6_mtu = htonl(errorData->mtu);
 				break;
 
 			default:

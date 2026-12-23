@@ -134,6 +134,17 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fAccSetBrightness(NULL),
 	fAccGetBrightness(NULL),
 
+	fAccUpdateConnectedDisplays(NULL),
+	fAccFlushRegion(NULL),
+	fAccSetDamageReporting(NULL),
+	fDamageReportingLock("damage reporting"),
+	fDamageReportingRequested(false),
+	fHasBackBuffer(false),
+	fDisplayThread(-1),
+	fDisplayQuitSem(-1),
+	fInternalPanelOn(true),
+	fModeSetPending(false),
+
 	// overlay hooks
 	fAccOverlayCount(NULL),
 	fAccOverlaySupportedSpaces(NULL),
@@ -213,6 +224,21 @@ AccelerantHWInterface::Initialize()
 
 			close(fCardFD);
 			// _OpenAccelerant() failed, try to open next graphics card
+		}
+
+		if (fCardFD >= 0 && fAccUpdateConnectedDisplays != NULL)
+			fDisplayQuitSem = create_sem(0, "display changes quit");
+		if (fDisplayQuitSem >= 0) {
+			fDisplayThread = spawn_thread(_DisplayThread, "display changes",
+				B_LOW_PRIORITY, this);
+			if (fDisplayThread < 0) {
+				delete_sem(fDisplayQuitSem);
+				fDisplayQuitSem = -1;
+			} else {
+				resume_thread(fDisplayThread);
+				syslog(LOG_INFO, "app_server: asks the accelerant for display "
+					"changes\n");
+			}
 		}
 
 		return fCardFD >= 0 ? B_OK : fCardFD;
@@ -424,6 +450,16 @@ AccelerantHWInterface::_SetupDefaultHooks()
 	// brightness
 	fAccGetBrightness = (get_brightness)fAccelerantHook(B_GET_BRIGHTNESS, NULL);
 	fAccSetBrightness = (set_brightness)fAccelerantHook(B_SET_BRIGHTNESS, NULL);
+	fAccUpdateConnectedDisplays = (update_connected_displays)fAccelerantHook(
+		B_UPDATE_CONNECTED_DISPLAYS, NULL);
+
+	// damage reporting
+	fAccFlushRegion = (accelerant_flush_region)fAccelerantHook(
+		B_ACCELERANT_FLUSH_REGION, NULL);
+	fAccSetDamageReporting = (accelerant_set_damage_reporting)fAccelerantHook(
+		B_ACCELERANT_SET_DAMAGE_REPORTING, NULL);
+	if (fAccFlushRegion == NULL)
+		fAccSetDamageReporting = NULL;
 
 	return B_OK;
 }
@@ -456,6 +492,15 @@ AccelerantHWInterface::_UpdateHooksAfterModeChange()
 status_t
 AccelerantHWInterface::Shutdown()
 {
+	if (fDisplayThread >= 0) {
+		delete_sem(fDisplayQuitSem);
+			// wakes the thread at once and makes it stop
+		fDisplayQuitSem = -1;
+		status_t result;
+		wait_for_thread(fDisplayThread, &result);
+		fDisplayThread = -1;
+	}
+
 	if (fAccelerantHook != NULL) {
 		uninit_accelerant uninitAccelerant
 			= (uninit_accelerant)fAccelerantHook(B_UNINIT_ACCELERANT, NULL);
@@ -569,7 +614,8 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
 	// error.
 
 	// prevent from doing the unnecessary
-	if (fModeCount > 0 && fFrontBuffer.IsSet() && fDisplayMode == mode) {
+	if (fModeCount > 0 && fFrontBuffer.IsSet() && fDisplayMode == mode
+		&& !fModeSetPending) {
 		// TODO: better comparison of display modes
 		return B_OK;
 	}
@@ -608,6 +654,8 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
 			status = fAccSetDisplayMode(&newMode);
 		}
 	}
+	if (status == B_OK)
+		fModeSetPending = false;
 	if (status != B_OK)
 		secondPage = false;
 	if (status != B_OK) {
@@ -763,6 +811,47 @@ AccelerantHWInterface::GetMode(display_mode* mode)
 }
 
 
+/*!	Asks the accelerant once a second whether a display was connected or
+	disconnected, and tells the screen's owner when one was.
+*/
+/*static*/ status_t
+AccelerantHWInterface::_DisplayThread(void* data)
+{
+	AccelerantHWInterface* interface = (AccelerantHWInterface*)data;
+	for (;;) {
+		status_t status = acquire_sem_etc(interface->fDisplayQuitSem, 1,
+			B_RELATIVE_TIMEOUT, 1000000);
+		// B_INTERRUPTED: a signal, for example from a debugger attaching
+		if (status != B_TIMED_OUT && status != B_INTERRUPTED)
+			break;
+
+		bool changed;
+		{
+			AutoWriteLocker _(interface);
+			bool panelOn = true;
+			changed = interface->fAccUpdateConnectedDisplays(&panelOn);
+			if (changed) {
+				interface->_UpdateModeList();
+				// The accelerant programs a new port only in a mode set,
+				// also when the new display gets the mode already set.
+				interface->fModeSetPending = true;
+			}
+			if (panelOn != interface->fInternalPanelOn) {
+				// also at boot, when a monitor shows the picture from the start
+				interface->fInternalPanelOn = panelOn;
+				changed = true;
+			}
+		}
+
+		if (changed) {
+			syslog(LOG_INFO, "app_server: the connected displays changed\n");
+			interface->_NotifyDisplaysChanged();
+		}
+	}
+	return B_OK;
+}
+
+
 status_t
 AccelerantHWInterface::_UpdateModeList()
 {
@@ -823,10 +912,12 @@ AccelerantHWInterface::_UpdateBackBuffer()
 		? fBackBuffer->InitCheck() : B_NO_MEMORY;
 	if (status < B_OK) {
 		fBackBuffer.Unset();
+		_SetHasBackBuffer(false);
 		return status;
 	}
 	// clear out backbuffer, alpha is 255 this way
 	memset(fBackBuffer->Bits(), 255, fBackBuffer->BitsLength());
+	_SetHasBackBuffer(true);
 	return B_OK;
 }
 
@@ -1641,6 +1732,61 @@ void
 AccelerantHWInterface::_CopyBackToFront(/*const*/ BRegion& region)
 {
 	return HWInterface::_CopyBackToFront(region);
+}
+
+
+void
+AccelerantHWInterface::SetDamageReporting(bool complete)
+{
+	BAutolock _(fDamageReportingLock);
+	fDamageReportingRequested = complete;
+	_ApplyDamageReportingLocked();
+}
+
+
+void
+AccelerantHWInterface::_SetHasBackBuffer(bool hasBackBuffer)
+{
+	BAutolock _(fDamageReportingLock);
+	if (fHasBackBuffer == hasBackBuffer)
+		return;
+
+	fHasBackBuffer = hasBackBuffer;
+	_ApplyDamageReportingLocked();
+}
+
+
+void
+AccelerantHWInterface::_ApplyDamageReportingLocked()
+{
+	// Without a back buffer, drawing writes the front buffer directly and
+	// _CopyToFront() never runs.
+	if (fAccSetDamageReporting != NULL)
+		fAccSetDamageReporting(fDamageReportingRequested && fHasBackBuffer);
+}
+
+
+void
+AccelerantHWInterface::_FrontBufferChanged(int32 left, int32 top,
+	int32 right, int32 bottom) const
+{
+	if (fAccFlushRegion == NULL)
+		return;
+
+	// fill_rect_params are 16 bit and constrained to the virtual screen
+	RenderingBuffer* front = FrontBuffer();
+	int32 maxX = std::min((int32)front->Width() - 1, (int32)UINT16_MAX);
+	int32 maxY = std::min((int32)front->Height() - 1, (int32)UINT16_MAX);
+	left = std::max(left, (int32)0);
+	top = std::max(top, (int32)0);
+	right = std::min(right, maxX);
+	bottom = std::min(bottom, maxY);
+	if (left > right || top > bottom)
+		return;
+
+	fill_rect_params rect = { (uint16)left, (uint16)top, (uint16)right,
+		(uint16)bottom };
+	fAccFlushRegion(&rect, 1);
 }
 
 
