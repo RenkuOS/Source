@@ -462,6 +462,20 @@ rule KernelArchitectureSetup architecture
 			HAIKU_KERNEL_PIC_CCFLAGS = -fno-pic ;
 			HAIKU_KERNEL_CCFLAGS += -march=pentium ;
 			HAIKU_KERNEL_C++FLAGS += -march=pentium ;
+			# The kernel does not save the x87, MMX and SSE registers when it
+			# is entered, it swaps them when it switches threads. Until then
+			# they are those of the thread that was interrupted, took a page
+			# fault or made a system call, so the kernel and its add-ons
+			# must not use them: not for floating point arithmetic, which
+			# the compiler then does with the functions in
+			# src/system/kernel/lib/arch/x86/soft_float.c, and not for
+			# 64-bit atomic loads and stores either (fildll, fistpll), which
+			# become calls of the functions in atomic64_builtins.S there.
+			# Functions return float and double in %eax and %edx:%eax.
+			# build/scripts/check_kernel_fpu_state checks the objects,
+			# assembly included.
+			HAIKU_KERNEL_CCFLAGS += -mno-80387 -mno-mmx -mno-sse ;
+			HAIKU_KERNEL_C++FLAGS += -mno-80387 -mno-mmx -mno-sse ;
 
 		case x86_64 :
 			# Kernel lives in the top 2GB of the address space, use kernel code
