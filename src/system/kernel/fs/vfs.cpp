@@ -1722,6 +1722,9 @@ advisory_lock_intersects(struct advisory_lock* lock, struct flock* flock)
 static status_t
 test_advisory_lock(struct vnode* vnode, struct flock* flock)
 {
+	// the type asked for decides what collides; F_UNLCK is the answer if
+	// nothing does
+	const bool shared = flock->l_type == F_RDLCK;
 	flock->l_type = F_UNLCK;
 
 	struct advisory_locking* locking = get_advisory_locking(vnode);
@@ -1736,7 +1739,7 @@ test_advisory_lock(struct vnode* vnode, struct flock* flock)
 
 		 if (lock->team != team && advisory_lock_intersects(lock, flock)) {
 			// locks do overlap
-			if (flock->l_type != F_RDLCK || !lock->shared) {
+			if (!shared || !lock->shared) {
 				// collision
 				flock->l_type = lock->shared ? F_RDLCK : F_WRLCK;
 				flock->l_whence = SEEK_SET;
