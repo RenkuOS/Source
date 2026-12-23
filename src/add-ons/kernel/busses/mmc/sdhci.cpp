@@ -73,6 +73,7 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 	fSdioAdmaFailed(false),
 	fLastAdmaError(0),
 	fStopMode(kStopModeSingle),
+	fReportsTransferComplete(false),
 	fReference(NULL),
 	fUseDataTransferMode(false),
 	fDataTransferMode(0),
@@ -1097,8 +1098,10 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 				status = B_IO_ERROR;
 				break;
 			}
-			if ((intStatus & SDHCI_INT_TRANS_CMP) != 0)
+			if ((intStatus & SDHCI_INT_TRANS_CMP) != 0) {
+				fReportsTransferComplete = true;
 				break;
+			}
 			if ((live & SDHCI_INT_DMA) != 0) {
 				fRegisters->interrupt_status = SDHCI_INT_DMA;
 				fRegisters->system_address = fRegisters->system_address;
@@ -1120,8 +1123,17 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 					status = B_IO_ERROR;
 					break;
 				}
-				if ((again & SDHCI_INT_TRANS_CMP) != 0)
+				if ((again & SDHCI_INT_TRANS_CMP) != 0) {
+					fReportsTransferComplete = true;
 					break;
+				}
+				if (!sawDataLineBusy && fReportsTransferComplete) {
+					// This controller does report the end of its transfers,
+					// and there was no sign of this one at all: the buffer
+					// would hold old data.
+					status = B_TIMED_OUT;
+					break;
+				}
 				if (atomic_add(&sFallbackLogCount, 1) < 5) {
 					TRACE_ALWAYS("transfer end detected from the data line "
 						"state, transfer complete status not seen (command "
@@ -1173,6 +1185,15 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 	if (_WaitDataLineIdle(timeout) != B_OK) {
 		_AbortTransfer("data line stuck busy after transfer");
 		return B_TIMED_OUT;
+	}
+
+	// ExecuteCommand() leaves a command line that stays busy alone while the
+	// data moves. Now that the transfer is over it must be free, or the next
+	// command would only wait for it and fail.
+	if (fRegisters->present_state.CommandInhibit()) {
+		ERROR("command %u: command line still busy after the transfer, "
+			"resetting it\n", command);
+		fRegisters->software_reset.ResetCommandLine();
 	}
 
 	fRegisters->interrupt_status = kDataStatusBits;
@@ -1233,18 +1254,20 @@ SdhciBus::_ResyncDevice(const char* when)
 {
 	uint32 present = fRegisters->present_state.Bits();
 	uint32 cardStatus = 0;
-	status_t status = ExecuteCommand(SEND_STATUS, fSelectedRca << 16,
-		&cardStatus);
-	uint32 state = (cardStatus >> 9) & 0xf;
-	TRACE_ALWAYS("%s: present state %08" B_PRIx32 ", card status %08" B_PRIx32
-		" (state %" B_PRIu32 ")%s\n", when, present, cardStatus, state,
-		status != B_OK ? ", CMD13 failed" : "");
+	if (fSelectedRca != 0) {
+		status_t status = ExecuteCommand(SEND_STATUS,
+			(uint32)fSelectedRca << 16, &cardStatus);
+		uint32 state = (cardStatus >> 9) & 0xf;
+		TRACE_ALWAYS("%s: present state %08" B_PRIx32 ", card status %08"
+			B_PRIx32 " (state %" B_PRIu32 ")%s\n", when, present, cardStatus,
+			state, status != B_OK ? ", CMD13 failed" : "");
 
-	// 5: data, 6: receive data. CMD12 is harmless in the transfer state.
-	if (status != B_OK || state == 5 || state == 6) {
-		uint32 response;
-		ExecuteCommand(SD_STOP_TRANSMISSION, 0, &response);
-		TRACE_ALWAYS("%s: stop transmission sent\n", when);
+		// 5: data, 6: receive data. CMD12 is harmless in the transfer state.
+		if (status != B_OK || state == 5 || state == 6) {
+			uint32 response;
+			ExecuteCommand(SD_STOP_TRANSMISSION, 0, &response);
+			TRACE_ALWAYS("%s: stop transmission sent\n", when);
+		}
 	}
 
 	// data the controller still holds for the driver to read
@@ -1258,7 +1281,7 @@ SdhciBus::_ResyncDevice(const char* when)
 		TRACE_ALWAYS("%s: %" B_PRIu32 " stale bytes drained\n", when, drained);
 
 	fRegisters->software_reset.ResetDataLine();
-	fRegisters->interrupt_status = fRegisters->interrupt_status;
+	fRegisters->interrupt_status = kClearableStatusBits;
 }
 
 

@@ -148,6 +148,7 @@ class SdhciBus {
 			bool				fSdioAdmaFailed;
 			uint32				fLastAdmaError;
 			int					fStopMode;
+			bool				fReportsTransferComplete;
 			uint8*				fReference;
 				// First two blocks of the device as read by the self test,
 				// to check transfers after a bus timing change
