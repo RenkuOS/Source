@@ -74,6 +74,17 @@ PackageManager::JobFailed(BSupportKit::BJob* job)
 }
 
 
+status_t
+PackageManager::RefreshRepository(const BRepositoryConfig& repoConfig)
+{
+	// remember the name: the downloads only have temporary file names
+	fRefreshingRepository = repoConfig.Name();
+	status_t error = BPackageManager::RefreshRepository(repoConfig);
+	fRefreshingRepository.Truncate(0);
+	return error;
+}
+
+
 void
 PackageManager::HandleProblems()
 {
@@ -178,8 +189,9 @@ PackageManager::Warn(status_t error, const char* format, ...)
 
 
 void
-PackageManager::ProgressPackageDownloadStarted(const char* packageName)
+PackageManager::ProgressPackageDownloadStarted(const char* fileName)
 {
+	BString packageName = _DownloadName(fileName);
 	fShowProgress = isatty(STDOUT_FILENO);
 	fLastBytes = 0;
 	fLastRateCalcTime = system_time();
@@ -190,13 +202,13 @@ PackageManager::ProgressPackageDownloadStarted(const char* packageName)
 		fNumberFormat.FormatPercent(percentString, sizeof(percentString), 0.0);
 		// Make sure there is enough space for '100 %' percent format. Show
 		// the name now: connecting to the server can take a while.
-		printf("%6s %s", percentString, packageName);
+		printf("%6s %s", percentString, packageName.String());
 		fflush(stdout);
 		fProgressLineOpen = true;
 	} else {
 		// Without the progress bar, say what we wait for: connecting to the
 		// server can take a while.
-		printf("Downloading %s ...\n", packageName);
+		printf("Downloading %s ...\n", packageName.String());
 	}
 }
 
@@ -238,7 +250,8 @@ PackageManager::ProgressPackageDownloadActive(const char* packageName,
 		BString dataString;
 		fNumberFormat.FormatPercent(dataString, completionPercentage);
 		// Make sure there is enough space for '100 %' percent format
-		leftStr.SetToFormat("%6s %s", dataString.String(), packageName);
+		leftStr.SetToFormat("%6s %s", dataString.String(),
+			_DownloadName(packageName).String());
 
 		char byteBuffer[32];
 		char totalBuffer[32];
@@ -291,7 +304,8 @@ PackageManager::ProgressPackageDownloadComplete(const char* packageName)
 	char percentString[32];
 	fNumberFormat.FormatPercent(percentString, sizeof(percentString), 1.0);
 	// Make sure there is enough space for '100 %' percent format
-	printf("%6s %s [%s]\n", percentString, packageName,
+	printf("%6s %s [%s]\n", percentString,
+		_DownloadName(packageName).String(),
 		string_for_size(fLastBytes, byteBuffer, sizeof(byteBuffer)));
 	fflush(stdout);
 }
@@ -300,7 +314,14 @@ PackageManager::ProgressPackageDownloadComplete(const char* packageName)
 void
 PackageManager::ProgressPackageChecksumStarted(const char* title)
 {
-	printf("%s...", title);
+	// "Validating checksum for https://.../name.hpkg": show just the file name
+	BString text(title);
+	int32 scheme = text.FindFirst("://");
+	if (scheme >= 0) {
+		int32 urlStart = text.FindLast(' ', scheme) + 1;
+		text.Remove(urlStart, text.FindLast('/') + 1 - urlStart);
+	}
+	printf("%s...", text.String());
 	fflush(stdout);
 }
 
@@ -315,7 +336,41 @@ PackageManager::ProgressPackageChecksumComplete(const char* title)
 void
 PackageManager::ProgressStartApplyingChanges(InstalledRepository& repository)
 {
-	printf("[%s] Applying changes ...\n", repository.Name().String());
+	const char* name = repository.Name().String();
+	PackageList& toActivate = repository.PackagesToActivate();
+	PackageList& toDeactivate = repository.PackagesToDeactivate();
+
+	for (int32 i = 0; BSolverPackage* package = toActivate.ItemAt(i); i++) {
+		BSolverPackage* old = NULL;
+		for (int32 j = 0; (old = toDeactivate.ItemAt(j)) != NULL; j++) {
+			if (old->Info().Name() == package->Info().Name())
+				break;
+		}
+		if (old == NULL) {
+			printf("[%s] Installing %s ...\n", name,
+				package->VersionedName().String());
+		} else if (old->Info().Version().Compare(package->Info().Version())
+				== 0) {
+			printf("[%s] Reinstalling %s ...\n", name,
+				package->VersionedName().String());
+		} else {
+			printf("[%s] Updating %s %s -> %s ...\n", name,
+				package->Info().Name().String(),
+				old->Info().Version().ToString().String(),
+				package->Info().Version().ToString().String());
+		}
+	}
+	for (int32 i = 0; BSolverPackage* package = toDeactivate.ItemAt(i); i++) {
+		bool replaced = false;
+		for (int32 j = 0; BSolverPackage* other = toActivate.ItemAt(j); j++)
+			replaced |= other->Info().Name() == package->Info().Name();
+		if (!replaced) {
+			printf("[%s] Removing %s ...\n", name,
+				package->VersionedName().String());
+		}
+	}
+
+	printf("[%s] Applying changes ...\n", name);
 }
 
 
@@ -450,4 +505,20 @@ PackageManager::_EndProgressLine()
 	printf("\x1B[0m\n");
 	fflush(stdout);
 	fProgressLineOpen = false;
+}
+
+
+/*!	The name to show for a download: the package file name, or for a
+	repository refresh, the repository's name instead of a temporary file name.
+*/
+BString
+PackageManager::_DownloadName(const char* fileName) const
+{
+	if (fRefreshingRepository.IsEmpty())
+		return fileName;
+
+	BString name(fRefreshingRepository);
+	if (strncmp(fileName, "repochecksum-", 13) == 0)
+		return name << " checksum";
+	return name << " repository";
 }

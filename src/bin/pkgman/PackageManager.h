@@ -34,6 +34,8 @@ public:
 			void				SetInteractive(bool interactive);
 
 	virtual	void				JobFailed(BSupportKit::BJob* job);
+	virtual	status_t			RefreshRepository(
+									const BRepositoryConfig& repoConfig);
 
 private:
 	// UserInteractionHandler
@@ -68,6 +70,7 @@ private:
 			void				_PrintResult(InstalledRepository&
 									installationRepository);
 			void				_EndProgressLine();
+			BString				_DownloadName(const char* fileName) const;
 
 private:
 			DecisionProvider	fDecisionProvider;
@@ -81,6 +84,7 @@ private:
 			off_t				fLastBytes;
 			bigtime_t			fLastRateCalcTime;
 			float				fDownloadRate;
+			BString				fRefreshingRepository;
 };
 
 
