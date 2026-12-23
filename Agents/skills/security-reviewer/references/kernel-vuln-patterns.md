@@ -25,32 +25,34 @@ Generated 2026-12-23, since 2024. Records: Linux HIGH+ 2404, FreeBSD SA 56, Open
 | Root-cause class | Linux HIGH+ | FreeBSD SA | OpenBSD errata | KEV (all years) |
 | :--- | ---: | ---: | ---: | ---: |
 | Use-after-free and teardown races | 40% | 25% | 33% | 20% |
-| Bounds, length and integer errors | 45% | 38% | 17% | 30% |
-| Error paths, double free and missing checks | 14% | 4% | 0% | 8% |
-| Untrusted input parsing | 4% | 25% | 0% | 11% |
-| Locking, races and TOCTOU | 25% | 27% | 11% | 7% |
+| Bounds, length and integer errors | 44% | 38% | 17% | 30% |
+| Error paths, double free and missing checks | 13% | 4% | 0% | 8% |
+| Untrusted input parsing | 3% | 25% | 0% | 11% |
+| Locking, races and TOCTOU | 22% | 25% | 11% | 7% |
 | NULL dereference | 2% | 4% | 6% | 0% |
 | Uninitialized memory and info leaks | 5% | 14% | 6% | 3% |
-| Privilege and permission checks | 2% | 14% | 0% | 18% |
+| Privilege and permission checks | 1% | 12% | 0% | 18% |
 
 | Subsystem | Linux HIGH+ | FreeBSD SA | OpenBSD errata | RenkuOS / Haiku counterpart |
 | :--- | ---: | ---: | ---: | :--- |
-| Networking | 31% | 38% | 39% | `src/add-ons/kernel/network/`, `freebsd_network`, `freebsd_wlan`, `drivers/network/` |
-| Kernel core | 3% | 29% | 11% | `src/system/kernel/` (syscalls, signals, `exec`, ports, `xsi_*` IPC, tty) |
-| File systems | 9% | 9% | 0% | `src/add-ons/kernel/file_systems/`, `src/system/kernel/fs/` |
-| USB, input, media and sound | 9% | 4% | 0% | `bus_managers/usb/`, `drivers/input/`, `drivers/audio/`, media add-ons |
-| Storage, PCI and DMA | 8% | 7% | 22% | `drivers/disk/`, `bus_managers/pci/`, `virtio` |
+| Networking | 30% | 27% | 44% | `src/add-ons/kernel/network/`, `freebsd_network`, `freebsd_wlan`, `drivers/network/` |
+| Kernel core | 4% | 34% | 28% | `src/system/kernel/` (syscalls, signals, `exec`, ports, `xsi_*` IPC, tty) |
+| File systems | 9% | 12% | 0% | `src/add-ons/kernel/file_systems/`, `src/system/kernel/fs/` |
+| USB, input, media and sound | 10% | 5% | 0% | `bus_managers/usb/`, `drivers/input/`, `drivers/audio/`, media add-ons |
+| Storage, PCI and DMA | 8% | 7% | 0% | `drivers/disk/`, `bus_managers/pci/`, `virtio` |
 | Graphics | 8% | 2% | 17% | `drivers/graphics/`, `accelerants/` |
-| Memory management | 2% | 5% | 0% | `src/system/kernel/vm/`, `src/system/kernel/cache/` |
+| Memory management | 1% | 7% | 0% | `src/system/kernel/vm/`, `src/system/kernel/cache/` |
 | Hypervisor | 1% | 2% | 0% | `drivers/nvmm/`, `src/libs/nvmm/` |
-| Other drivers and platform | 10% | 0% | 0% | other `drivers/`, `bus_managers/` |
-| Linux-only features | 9% | 0% | 11% | none (`bpf`, `io_uring`, netfilter, cgroups): discount these |
-| Other | 9% | 5% | 0% | |
+| Other drivers and platform | 12% | 0% | 0% | other `drivers/`, `bus_managers/` |
+| Linux-only features | 9% | 0% | 0% | none (`bpf`, `io_uring`, netfilter, cgroups): discount these |
+| Other | 7% | 4% | 11% | |
+
+Network file systems (NFS, SMB, Ceph) count as Networking, not as File systems: their bugs are in the code that parses what the server or client sends. USB network adapters count as USB. Patterns match whole words only; `refresh-cve-sources.py --self-test` checks them against sample titles.
 
 **What this means for an audit:**
-1. **Use-after-free, bounds and integer errors, and races lead in every source.** Start with object lifetime across teardown (interface down, device removal, descriptor close, team exit), every length or count that crosses a trust boundary, and every check that a dropped lock makes stale.
-2. **Networking is the largest subsystem in all three counted sources.** It is also the code RenkuOS shares most directly with FreeBSD.
-3. **The BSD advisories weight untrusted input parsing and info leaks far more than the scored Linux set.** Look hard at network and RPC parsers, and at every structure copied out to userland (padding and tails).
+1. **Use-after-free and bounds or integer errors lead in every source.** Races come next for Linux, FreeBSD and OpenBSD, but not among exploited bugs, where missing permission checks (18%) and input parsing (11%) rank higher. Start with object lifetime across teardown (interface down, device removal, descriptor close, team exit), every length or count that crosses a trust boundary, and every check that a dropped lock makes stale.
+2. **Networking is the largest subsystem for Linux and OpenBSD, and second for FreeBSD, after the kernel core (system calls, jails, System V IPC, credentials).** Networking is also the code RenkuOS shares most directly with FreeBSD.
+3. **The FreeBSD advisories weight untrusted input parsing (25% against 3%) and info leaks (14% against 5%) far more than the scored Linux set.** Look hard at network and RPC parsers, and at every structure copied out to userland (padding and tails). OpenBSD's 18 errata are too few to tell.
 4. **Exploited bugs need a reachable attacker.** The KEV entries are reached by an unprivileged local user, a plugged-in USB device, or the network. Rank findings by who can reach them, not by the class alone.
 
 ---
@@ -83,7 +85,7 @@ The patterns below come from an earlier pass over the 1,000 highest-numbered 202
 - **Posted-IRQ / IPI target validation:** Verify target host pCPU index is valid and online before sending an IPI (`CVE-2026-146228`).
 - **Guest table bounds & `B_INTERRUPTED` checks:** Bound every guest-restored interrupt/device ID (`CVE-2026-146227`) and check signals (`B_INTERRUPTED`) in loops walking guest-controlled tables (`CVE-2026-146225`).
 
-### B. Networking & Wireless (`src/add-ons/kernel/network/`, `freebsd_wlan`, `b43ac`/`broadcom43xxac`)
+### B. Networking & Wireless (`src/add-ons/kernel/network/`, `freebsd_wlan`, `drivers/network/wlan/`)
 *Inspired by `CVE-2026-146163`–`146221`, `CVE-2026-99978`–`99979`:*
 - **Remove from hash/lists on `ifdown` / socket teardown:** Objects freed during interface down or socket close must be unlinked from every hash table, delegated list, and address list first (`CVE-2026-99979`, `146163`, `146167`); serialize address publication with device teardown (`CVE-2026-99978`).
 - **Release locks on open/up veto paths:** Audit every early-return veto in interface `up`/`open` hooks so device locks are never left held (`CVE-2026-146205`).
