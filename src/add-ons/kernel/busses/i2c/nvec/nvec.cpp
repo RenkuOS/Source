@@ -853,7 +853,9 @@ release_repeating_key(nvec_device* device)
 	driving the backlight, if the firmware left it running. The display
 	driver sets it too (the brightness of the Screen preferences, and the
 	backlight off while the screen sleeps), so the keys start from what the
-	PWM holds, not from the level they last set.
+	PWM holds, not from the level they last set. A duty of 0 is only seen
+	while the screen sleeps: the display driver gives it back its own when it
+	wakes up, and it must not light up before.
 */
 static void
 change_backlight(nvec_device* device, int32 delta)
@@ -863,7 +865,9 @@ change_backlight(nvec_device* device, int32 delta)
 
 	uint32 pwm = *device->pwm;
 	uint32 duty = (pwm & TEGRA_PWM_DUTY_MASK) >> TEGRA_PWM_DUTY_SHIFT;
-	if ((pwm & TEGRA_PWM_ENABLE) != 0 && duty != 0)
+	if (duty == 0)
+		return;
+	if ((pwm & TEGRA_PWM_ENABLE) != 0)
 		device->backlightLevel = (duty * BACKLIGHT_LEVELS + 128) / 256;
 
 	int32 level = device->backlightLevel + delta;
@@ -1039,9 +1043,10 @@ handle_scan_code(nvec_device* device, uint8 code)
 	uint32 scancode = (code & 0x7f) | (extended ? 0x80 : 0);
 
 	// the backlight keys (Fn + the sun keys) come as F7 and F6 on the AC100
-	// (e0 39 and e0 3a on other NVEC keyboards)
-	if (scancode == 0x41 || scancode == 0x40 || scancode == 0xb9
-		|| scancode == 0xba) {
+	// (e0 39 and e0 3a on other NVEC keyboards); without a backlight to
+	// change they are keys like the others
+	if (device->pwm != NULL && (scancode == 0x41 || scancode == 0x40 || scancode == 0xb9
+		|| scancode == 0xba)) {
 		if (down) {
 			change_backlight(device,
 				scancode == 0x41 || scancode == 0xb9 ? 1 : -1);
@@ -1760,8 +1765,11 @@ rx_thread(void* data)
 
 			case NVEC_SYSTEM_EVT:
 				// the system status changed: c5 04 00 00 02 00 has the
-				// lid closed
-				if (message.size >= 6)
+				// lid closed. Should an event of the power button only have
+				// the bits that changed, it says nothing of the lid: the
+				// next system status does.
+				if (message.size >= 6
+					&& (message_uint16(&message) & PWR_BUTTON) == 0)
 					set_lid_closed(device, (message.data[4] & LID_SWITCH) != 0);
 				break;
 
@@ -1771,6 +1779,10 @@ rx_thread(void* data)
 					// lid and the power button have theirs here too
 					set_ac_online(device, (message_uint16(&message)
 						& ~(LID_SWITCH | PWR_BUTTON)) != 0);
+					// no event comes for a lid closed since before the start,
+					// and one may get lost
+					set_lid_closed(device,
+						(message_uint16(&message) & LID_SWITCH) != 0);
 					break;
 				}
 				break;
