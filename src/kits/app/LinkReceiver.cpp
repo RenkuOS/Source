@@ -19,6 +19,7 @@
 #include <string.h>
 #include <new>
 
+#include <AppMisc.h>
 #include <ServerProtocol.h>
 #include <String.h>
 #include <Region.h>
@@ -298,9 +299,15 @@ LinkReceiver::Read(void *data, ssize_t passedSize)
 		area_id sourceArea;
 		memcpy((void*)&sourceArea, fRecvBuffer + fRecvPosition, size);
 
+		// Only take an area LinkSender made and transferred to us, of the
+		// size needed.
 		area_info areaInfo;
-		if (get_area_info(sourceArea, &areaInfo) < B_OK)
+		if (get_area_info(sourceArea, &areaInfo) < B_OK
+			|| areaInfo.team != BPrivate::current_team()
+			|| strcmp(areaInfo.name, "LinkSenderArea") != 0
+			|| areaInfo.size < (size_t)passedSize) {
 			fReadError = B_BAD_VALUE;
+		}
 
 		if (fReadError >= B_OK) {
 			void* areaAddress = areaInfo.address;
@@ -449,6 +456,11 @@ status_t
 LinkReceiver::ReadRegion(BRegion* region)
 {
 	status_t status = Read(&region->fCount, sizeof(int32));
+	if (status >= B_OK && (region->fCount < 0
+			|| region->fCount > (int32)(INT32_MAX / sizeof(clipping_rect)))) {
+		region->MakeEmpty();
+		return B_BAD_DATA;
+	}
 	if (status >= B_OK)
 		status = Read(&region->fBounds, sizeof(clipping_rect));
 	if (status >= B_OK) {

@@ -262,6 +262,11 @@ efi_main(efi_handle image, efi_system_table *systemTable)
 {
 	stage2_args args;
 	memset(&args, 0, sizeof(stage2_args));
+	// The default heap of 1.5 MB holds the packagefs tree of one system
+	// package only, so the boot menu could not list a second installation.
+	// The heap is not released before the kernel starts and stays
+	// allocated, so do not make it larger than needed.
+	args.heap_size = 4 * 1024 * 1024;
 
 	kImage = image;
 	kSystemTable = systemTable;

@@ -9,8 +9,6 @@
 
 #include "Index.h"
 
-#include <file_systems/QueryParserUtils.h>
-
 #include "Debug.h"
 #include "Volume.h"
 #include "Inode.h"
@@ -91,6 +89,12 @@ Index::SetTo(const char* name)
 		FATAL(("fatal error at Index::InitCheck(), get_vnode() returned "
 			"NULL pointer\n"));
 		return B_ERROR;
+	}
+	if (fNode->Tree() == NULL) {
+		// only a damaged volume has an index without a B+tree
+		FATAL(("index \"%s\" at %" B_PRIdINO " has no B+tree\n", name, id));
+		fNode = NULL;
+		return B_BAD_DATA;
 	}
 
 	vnode.Keep();
@@ -231,14 +235,15 @@ Index::Update(Transaction& transaction, const char* name, int32 type,
 	if (type == B_MIME_STRING_TYPE)
 		type = B_STRING_TYPE;
 
-	// If the two keys are identical, don't do anything - only compare if the
-	// type has been set, until we have a real type code, we can't do much
-	// about the comparison here
+	// If the two keys are identical, don't do anything. They are compared
+	// as bytes: "type" is the new attribute type, not the index type, so
+	// comparing by it could call keys of different sizes or values equal
+	// and leave the old key in the tree.
 	if (oldLength == 0) {
 		if (newLength == 0)
 			return B_OK;
-	} else if (newLength != 0 && !QueryParser::compareKeys(type,
-			oldKey, oldLength, newKey, newLength)) {
+	} else if (newLength == oldLength
+		&& memcmp(oldKey, newKey, oldLength) == 0) {
 		return B_OK;
 	}
 
@@ -268,6 +273,20 @@ Index::Update(Transaction& transaction, const char* name, int32 type,
 		if (status == B_ENTRY_NOT_FOUND) {
 			// That's not nice, but no reason to let the whole thing fail
 			INFORM(("Could not find value in index \"%s\"!\n", name));
+
+			// The size and last_modified indices are only updated when the
+			// file is closed. After a crash while it was open, the inode can
+			// be ahead of its entry there: remove the entry by its value,
+			// or it stays in the index for good.
+			if (strcmp(name, "size") == 0
+				|| strcmp(name, "last_modified") == 0) {
+				status = _RemoveByValue(transaction, tree, inode->ID());
+				if (status != B_OK && status != B_ENTRY_NOT_FOUND)
+					return status;
+			}
+		} else if (status == B_BAD_VALUE) {
+			// Too short for this index: the tree never took it (see
+			// BPlusTree::_IsValidKeyLength()), and the new key still goes in
 		} else if (status != B_OK)
 			return status;
 	}
@@ -277,9 +296,41 @@ Index::Update(Transaction& transaction, const char* name, int32 type,
 	if (newKey != NULL) {
 		status = tree->Insert(transaction, (const uint8*)newKey, newLength,
 			inode->ID());
+		if (status == B_BAD_VALUE) {
+			// Too short for this index (see BPlusTree::_IsValidKeyLength()):
+			// not indexed, like a value of a type that has no index. The
+			// write itself must not fail for it.
+			status = B_OK;
+		}
 	}
 
 	RETURN_ERROR(status);
+}
+
+
+/*!	Removes the entry of the inode \a id from \a tree, whatever its key.
+	This goes through the whole index, so it is only meant for an entry that
+	could not be found under the key it should have.
+*/
+status_t
+Index::_RemoveByValue(Transaction& transaction, BPlusTree* tree, ino_t id)
+{
+	TreeIterator iterator(tree);
+
+	uint8 key[MAX_INDEX_KEY_LENGTH + 1];
+	uint16 length;
+	off_t value;
+	status_t status;
+	while ((status = iterator.GetNextEntry(key, &length,
+			MAX_INDEX_KEY_LENGTH + 1, &value)) == B_OK) {
+		if (value != id)
+			continue;
+
+		INFORM(("Removing stale index entry of inode %" B_PRIdINO "\n", id));
+		return tree->Remove(transaction, key, length, id);
+	}
+
+	return status;
 }
 
 

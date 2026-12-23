@@ -29,7 +29,9 @@ DirectoryIterator::GetNextEntry(char *name, uint32 *length, ino_t *id)
 	status_t status = B_OK;
 	if (fAtBeginning) {
 		TRACE(("DirectoryIterator::GetNextEntry: .\n"));
-		sprintf(name, ".");
+		if (*length < 2)
+			return B_BUFFER_OVERFLOW;
+		strcpy(name, ".");
 		*length = 1;
 		*id = Parent()->Id();
 		fAtBeginning = false;
@@ -50,14 +52,26 @@ DirectoryIterator::GetNextEntry(char *name, uint32 *length, ino_t *id)
 		// then, based on the information therein, read in the variable
 		// length tail portion as well.
 		status = Parent()->Read(offset, entry, &entryLength, &block);
+		// The tag check and the name must stay within what was read.
 		if (!status && entryLength >= sizeof(file_id_descriptor)
+			&& sizeof(descriptor_tag) + entry->tag().crc_length()
+				<= entryLength
 			&& entry->tag().init_check(block) == B_OK) {
 			PDUMP(entry);
-			offset += entry->total_length();
+			uint32 structureLength = 38
+				+ (uint32)entry->implementation_use_length()
+				+ entry->id_length();
+			if (structureLength > entryLength)
+				return B_BAD_DATA;
+
+			// computed here, as total_length() can wrap around to 0
+			offset += (structureLength + 3) & ~(uint32)3;
 
 			if (entry->is_parent()) {
 				TRACE(("DirectoryIterator::GetNextEntry: ..\n"));
-				sprintf(name, "..");
+				if (*length < 3)
+					return B_BUFFER_OVERFLOW;
+				strcpy(name, "..");
 				*length = 2;
 			} else {
 				UdfString string(entry->id(), entry->id_length());
@@ -65,10 +79,22 @@ DirectoryIterator::GetNextEntry(char *name, uint32 *length, ino_t *id)
 					"length = %" B_PRIu32 "\n", string.Utf8(),
 					string.Utf8Length()));
 				DUMP(entry->icb());
-				sprintf(name, "%s", string.Utf8());
-				*length = string.Utf8Length();
+				const char* utf8 = string.Utf8();
+				if (utf8 == NULL)
+					return B_BAD_DATA;
+				uint32 utf8Length = strlen(utf8);
+				if (utf8Length >= *length) {
+					// Skip the entry: the caller may ask for the next one.
+					fPosition = offset;
+					return B_NAME_TOO_LONG;
+				}
+				memcpy(name, utf8, utf8Length + 1);
+				*length = utf8Length;
 			}
 			*id = to_vnode_id(entry->icb());
+		} else if (!status) {
+			// the entry is broken
+			status = B_BAD_DATA;
 		}
 
 		if (!status)
@@ -574,7 +600,15 @@ Icb::Find(const char *filename, ino_t *id)
 	char name[B_FILE_NAME_LENGTH];
 
 	bool foundIt = false;
-	while (i->GetNextEntry(name, &length, &entryId) == B_OK) {
+	while (true) {
+		status = i->GetNextEntry(name, &length, &entryId);
+		// GetNextEntry() set it to the length of the name
+		length = B_FILE_NAME_LENGTH;
+		if (status == B_NAME_TOO_LONG)
+			continue;
+		if (status != B_OK)
+			break;
+
 		if (strcmp(filename, name) == 0) {
 			foundIt = true;
 			break;

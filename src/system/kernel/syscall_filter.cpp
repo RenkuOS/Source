@@ -96,13 +96,14 @@ struct SyscallGroupEntry {
 #define PROCESS		B_SYSCALL_GROUP_PROCESS
 #define PORT		B_SYSCALL_GROUP_PORT
 #define AREA_SHARE	B_SYSCALL_GROUP_AREA_SHARE
-#define DEBUG		B_SYSCALL_GROUP_DEBUG
+#define GROUP_DEBUG	B_SYSCALL_GROUP_DEBUG
 
 static const SyscallGroupEntry kSyscallGroups[] = {
 	{ "_kern_exit_thread", ALWAYS, kCheckNone },
 	{ "_kern_exit_team", ALWAYS, kCheckNone },
 	{ "_kern_restore_signal_frame", ALWAYS, kCheckNone },
 	{ "_kern_restrict_syscalls", ALWAYS, kCheckNone },
+	{ "_kern_enter_team_jail", ALWAYS, kCheckNone },
 
 	// BASIC: atomics and user mutexes
 #ifdef ATOMIC_FUNCS_ARE_SYSCALLS
@@ -179,8 +180,8 @@ static const SyscallGroupEntry kSyscallGroups[] = {
 	{ "_kern_unblock_thread", BASIC, kCheckThread },
 	{ "_kern_block_thread", BASIC, kCheckNone },
 	{ "_kern_unblock_threads", BASIC, kCheckNone },
-		// takes an array; a stray wake-up only makes the woken thread
-		// recheck its condition
+		// takes an array; user_unblock_thread() refuses threads of other
+		// teams
 	{ "_kern_thread_yield", BASIC, kCheckNone },
 	{ "_kern_snooze_etc", BASIC, kCheckNone },
 
@@ -369,14 +370,14 @@ static const SyscallGroupEntry kSyscallGroups[] = {
 	{ "_kern_transfer_area", AREA_SHARE, kCheckNone },
 
 	// DEBUG
-	{ "_kern_debugger", DEBUG, kCheckNone },
-	{ "_kern_install_default_debugger", DEBUG, kCheckNone },
-	{ "_kern_install_team_debugger", DEBUG, kCheckNone },
-	{ "_kern_remove_team_debugger", DEBUG, kCheckNone },
-	{ "_kern_debug_thread", DEBUG, kCheckNone },
-	{ "_kern_wait_for_debugger", DEBUG, kCheckNone },
-	{ "_kern_set_debugger_breakpoint", DEBUG, kCheckNone },
-	{ "_kern_clear_debugger_breakpoint", DEBUG, kCheckNone },
+	{ "_kern_debugger", GROUP_DEBUG, kCheckNone },
+	{ "_kern_install_default_debugger", GROUP_DEBUG, kCheckNone },
+	{ "_kern_install_team_debugger", GROUP_DEBUG, kCheckNone },
+	{ "_kern_remove_team_debugger", GROUP_DEBUG, kCheckNone },
+	{ "_kern_debug_thread", GROUP_DEBUG, kCheckNone },
+	{ "_kern_wait_for_debugger", GROUP_DEBUG, kCheckNone },
+	{ "_kern_set_debugger_breakpoint", GROUP_DEBUG, kCheckNone },
+	{ "_kern_clear_debugger_breakpoint", GROUP_DEBUG, kCheckNone },
 
 	// Everything else is B_SYSCALL_GROUP_SYSTEM.
 };
@@ -389,7 +390,7 @@ static const SyscallGroupEntry kSyscallGroups[] = {
 #undef PROCESS
 #undef PORT
 #undef AREA_SHARE
-#undef DEBUG
+#undef GROUP_DEBUG
 
 
 static uint16* sSyscallGroup;

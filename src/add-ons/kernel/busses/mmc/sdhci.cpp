@@ -1483,6 +1483,13 @@ SdhciBus::SetTiming(int timing, uint32 flags)
 {
 	if (timing < MMC_TIMING_LEGACY || timing > MMC_TIMING_HS400)
 		return B_BAD_VALUE;
+	// The bus manager switches SD memory cards with the SCR and the CMD6
+	// switch status, which ExecuteCommand() and ReadData() cannot read yet:
+	// such cards stay at the legacy timing.
+	if (timing != MMC_TIMING_LEGACY && !_IsMMC()
+		&& fCardType != CARD_TYPE_SDIO) {
+		return B_NOT_SUPPORTED;
+	}
 	const char* name = mmc_timing_name(timing);
 
 	int kilohertz = 52000;
@@ -1606,6 +1613,12 @@ SdhciBus::DoIO(uint8_t command, IOOperation* operation, bool offsetAsSectors)
 	ASSERT(offset % kBlockSize == 0);
 	// We can only read complete sectors
 	ASSERT(length % kBlockSize == 0);
+
+	// The command argument is 32 bits: in bytes or in sectors, the end of
+	// the transfer must fit in it, or the address would wrap around.
+	const off_t unit = offsetAsSectors ? kBlockSize : 1;
+	if (offset < 0 || (uint64)(offset + length) / unit > ((uint64)1 << 32))
+		return B_BAD_VALUE;
 
 	_SelectTransferMode();
 

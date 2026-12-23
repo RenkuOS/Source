@@ -71,6 +71,9 @@ format2size(uint32 format)
 
 #define HDA_SETTINGS "hda.settings"
 
+static const uint32 kMaxBufferFrames = 65536;
+	// the most frames per buffer a caller may ask for
+
 static struct {
 	int32 play_buffer_frames;
 	int32 play_buffer_count;
@@ -398,6 +401,10 @@ static int32
 hda_create_group_control(hda_multi *multi, uint32 *index, int32 parent,
 	enum strind_id string, const char* name)
 {
+	// The codec decides how many controls there are: no more than fit.
+	if (*index >= MULTI_MAX_CONTROLS)
+		return parent;
+
 	uint32 i = *index;
 	(*index)++;
 	multi->controls[i].mix_control.id = MULTI_CONTROL_FIRSTID + i;
@@ -419,6 +426,10 @@ hda_create_channel_control(hda_multi* multi, uint32* index, int32 parent,
 {
 	uint32 i = *index, id;
 	hda_multi_mixer_control control;
+
+	// mute and two gains at most
+	if (i + 3 > MULTI_MAX_CONTROLS)
+		return;
 
 	control.nid = widget.node_id;
 	control.input = input;
@@ -470,6 +481,20 @@ hda_create_channel_control(hda_multi* multi, uint32* index, int32 parent,
 }
 
 
+/*!	Appends " <number>" to \a name, cutting the name short when the buffer
+	of \a size bytes cannot hold both.
+*/
+static void
+hda_append_number(char* name, size_t size, uint32 number)
+{
+	char suffix[12];
+	size_t suffixLength = snprintf(suffix, sizeof(suffix), " %" B_PRIu32,
+		number);
+	size_t length = min_c(strlen(name), size - 1 - suffixLength);
+	strlcpy(name + length, suffix, size - length);
+}
+
+
 static void
 hda_create_mux_control(hda_multi *multi, uint32 *index, int32 parent,
 	hda_widget& widget)
@@ -477,6 +502,10 @@ hda_create_mux_control(hda_multi *multi, uint32 *index, int32 parent,
 	uint32 i = *index, parent2;
 	hda_multi_mixer_control control;
 	hda_audio_group *audioGroup = multi->group;
+
+	// the mux and one value per input at most
+	if ((uint64)i + 1 + widget.num_inputs > MULTI_MAX_CONTROLS)
+		return;
 
 	control.nid = widget.node_id;
 	control.input = true;
@@ -493,6 +522,7 @@ hda_create_mux_control(hda_multi *multi, uint32 *index, int32 parent,
 	strcpy(multi->controls[i].mix_control.name, "");
 	i++;
 	parent2 = control.mix_control.id;
+	uint32 first = i;
 
 	for (uint32 j = 0; j < widget.num_inputs; j++) {
 		hda_widget *input =
@@ -510,6 +540,21 @@ hda_create_mux_control(hda_multi *multi, uint32 *index, int32 parent,
 			multi->controls[i].mix_control.name,
 			sizeof(multi->controls[i].mix_control.name));
 		i++;
+	}
+
+	// Pins with identical configs (five "Speaker" on Parallels) would make
+	// entries nobody can tell apart; number them instead.
+	for (uint32 k = first; k < i; k++) {
+		char* name = multi->controls[k].mix_control.name;
+		size_t size = sizeof(multi->controls[k].mix_control.name);
+		uint32 number = 1;
+		for (uint32 j = k + 1; j < i; j++) {
+			char* other = multi->controls[j].mix_control.name;
+			if (strcmp(other, name) == 0)
+				hda_append_number(other, size, ++number);
+		}
+		if (number > 1)
+			hda_append_number(name, size, 1);
 	}
 
 	*index = i;
@@ -613,6 +658,52 @@ hda_create_record_path_controls(hda_multi* multi, uint32* index,
 
 		if (widget->type == WT_PIN_COMPLEX
 			|| (uint32)connection >= widget->num_inputs)
+			break;
+		widget = hda_audio_group_get_widget(audioGroup,
+			widget->inputs[connection]);
+	}
+}
+
+
+/*!	Publishes a "Source" menu for an ADC without an input amplifier, on the
+	first selector or mixer on its record path that can choose between at
+	least two pins, which need not be the widget right in front of the ADC.
+	The search stops at a widget that also feeds an output: choosing a source
+	there would change playback, and for a mixer set_mix() would mute every
+	other input, the DAC's too.
+*/
+static void
+hda_create_record_source_control(hda_multi* multi, uint32* index,
+	int32 parent, hda_widget& converter)
+{
+	hda_audio_group* audioGroup = multi->group;
+	hda_widget* widget = &converter;
+
+	// The bound also protects against loops in the connection lists.
+	for (uint32 depth = 0; widget != NULL && depth < 8; depth++) {
+		if (widget->type == WT_PIN_COMPLEX
+			|| (widget->flags & WIDGET_FLAG_OUTPUT_PATH) != 0)
+			break;
+		if (widget->type == WT_AUDIO_SELECTOR
+			|| widget->type == WT_AUDIO_MIXER) {
+			uint32 sources = 0;
+			for (uint32 j = 0; j < widget->num_inputs; j++) {
+				if (hda_mux_lists_input(hda_audio_group_get_widget(audioGroup,
+						widget->inputs[j])))
+					sources++;
+			}
+			if (sources >= 2) {
+				TRACE("  create record source mux for nid %" B_PRIu32 "\n",
+					widget->node_id);
+				int32 group = hda_create_group_control(multi, index, parent,
+					S_null, "Source");
+				hda_create_mux_control(multi, index, group, *widget);
+				break;
+			}
+		}
+
+		int32 connection = max_c(widget->active_input, 0);
+		if ((uint32)connection >= widget->num_inputs)
 			break;
 		widget = hda_audio_group_get_widget(audioGroup,
 			widget->inputs[connection]);
@@ -737,6 +828,18 @@ hda_create_controls_list(hda_multi* multi)
 		hda_create_mux_control(multi, &index, parent2, *mixer);
 	}
 
+	// The source menus come last: multi_audio saves mixer values by control
+	// id, and the ids of the controls above must not move.
+	for (uint32 i = 0; i < audioGroup->widget_count; i++) {
+		hda_widget& widget = audioGroup->widgets[i];
+
+		if (widget.type == WT_AUDIO_INPUT
+			&& AMP_CAP_NUM_STEPS(widget.capabilities.input_amplifier) < 1
+			&& (widget.flags & WIDGET_FLAG_INPUT_PATH) != 0) {
+			hda_create_record_source_control(multi, &index, parent, widget);
+		}
+	}
+
 	multi->control_count = index;
 	TRACE("multi->control_count %" B_PRIu32 "\n", multi->control_count);
 	return B_OK;
@@ -752,6 +855,8 @@ list_mix_controls(hda_audio_group* audioGroup, multi_mix_control_info* mmci)
 
 	if (hda_create_controls_list(audioGroup->multi) < B_OK)
 		return B_ERROR;
+	if (audioGroup->multi->control_count > (uint32)mmci->control_count)
+		return B_BAD_VALUE;
 	for (uint32 i = 0; i < audioGroup->multi->control_count; i++) {
 		mmc[i] = audioGroup->multi->controls[i].mix_control;
 	}
@@ -765,7 +870,10 @@ static status_t
 list_mix_connections(hda_audio_group* audioGroup,
 	multi_mix_connection_info* data)
 {
-	data->actual_count = 0;
+	// data points to userland
+	int32 count = 0;
+	if (user_memcpy(&data->actual_count, &count, sizeof(count)) != B_OK)
+		return B_BAD_ADDRESS;
 	return B_OK;
 }
 
@@ -1181,6 +1289,27 @@ get_buffers(hda_audio_group* audioGroup, multi_buffer_list* data)
 	   being made */
 
 	data->flags = B_MULTI_BUFFER_PLAYBACK | B_MULTI_BUFFER_RECORD;
+
+	// The channel counts come from userland and size arrays on the stack
+	// below. A stream format holds 1 to 16 channels (CHAN, bits 3:0, HDA
+	// specification 1.0a, page 61).
+	if (audioGroup->playback_stream != NULL
+		&& (data->return_playback_channels < 1
+			|| data->return_playback_channels > 16)) {
+		return B_BAD_VALUE;
+	}
+	if (audioGroup->record_stream != NULL
+		&& (data->return_record_channels < 1
+			|| data->return_record_channels > 16)) {
+		return B_BAD_VALUE;
+	}
+
+	// The buffer sizes in frames come from userland too: bounded, the
+	// stream's buffer size times the buffer count cannot wrap around.
+	if (data->return_playback_buffer_size > kMaxBufferFrames
+		|| data->return_record_buffer_size > kMaxBufferFrames) {
+		return B_BAD_VALUE;
+	}
 
 	/* Copy the settings into the streams */
 

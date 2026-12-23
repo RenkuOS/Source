@@ -80,6 +80,23 @@ ServerBitmap::ServerBitmap(BRect rect, color_space space, uint32 flags,
 }
 
 
+/*!	\brief Returns whether the size of the bitmap can be used: each row holds
+	the whole width, and the bits fit in the 32 bit sizes used to draw it.
+*/
+bool
+ServerBitmap::HasValidSize() const
+{
+	// 8 bytes is the largest pixel; above that, a row length does not fit
+	// in an int32.
+	if (fWidth <= 0 || fWidth > INT32_MAX / 8 || fHeight <= 0
+		|| fBytesPerRow < get_bytes_per_row(fSpace, fWidth)
+		|| fBytesPerRow <= 0) {
+		return false;
+	}
+	return (int64)fBytesPerRow * fHeight <= INT32_MAX;
+}
+
+
 //! Copy constructor does not copy the buffer.
 ServerBitmap::ServerBitmap(const ServerBitmap* bitmap)
 	:

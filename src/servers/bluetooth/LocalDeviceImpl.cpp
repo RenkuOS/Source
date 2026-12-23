@@ -552,8 +552,35 @@ LocalDeviceImpl::HandleEvent(struct hci_event_header* event)
 
 			request = FindPetition(event->ecode, commandStatus->opcode,
 				&eventIndexLocation);
-			if (request != NULL)
+			if (request != NULL) {
 				CommandStatus(commandStatus, request, eventIndexLocation);
+				break;
+			}
+
+			// A controller that will not run a command at all refuses it
+			// here, and then says nothing further about it - there will be
+			// no Command Complete. Whoever asked for one is waiting for an
+			// answer that is never coming, so hand them the refusal and let
+			// the request go. Not every controller implements every command,
+			// and one that does not should not be able to wedge its caller.
+			if (commandStatus->status != BT_OK) {
+				request = FindPetition(HCI_EVENT_CMD_COMPLETE,
+					commandStatus->opcode, &eventIndexLocation);
+
+				if (request != NULL) {
+					TRACE_BT("LocalDeviceImpl: %s refused, failing the"
+						" request waiting on it\n",
+						BluetoothCommandOpcode(commandStatus->opcode));
+
+					BMessage refusal;
+					refusal.AddUInt8("status", commandStatus->status);
+					request->SendReply(&refusal);
+
+					// answered: the request is not used any more, as after
+					// a Command Complete
+					ClearWantedEvent(request);
+				}
+			}
 
 			break;
 		}
@@ -1408,13 +1435,14 @@ LocalDeviceImpl::RemoteNameRequestComplete(
 	BMessage reply;
 
 	if (remotename->status == BT_OK) {
-		reply.AddString("friendlyname", (const char*)remotename->remote_name );
+		// the 248 byte name is not NUL terminated when it fills the field
+		BString name((const char*)remotename->remote_name,
+			sizeof(remotename->remote_name));
+		reply.AddString("friendlyname", name);
 
 		// keep it, for the list of the paired devices
 		ServerRemoteDevice* rd = RemoteDeviceByAddr(remotename->bdaddr);
 		if (rd != NULL) {
-			BString name((const char*)remotename->remote_name,
-				sizeof(remotename->remote_name));
 			if (name != rd->friendly_name) {
 				rd->friendly_name = name;
 				SaveRemoteDevices();
@@ -1745,7 +1773,7 @@ LocalDeviceImpl::SetConnEncryption(uint16 handle, bool encryption_enabled)
 
 
 void
-LocalDeviceImpl::Authenticate(uint16 handle)
+LocalDeviceImpl::Authenticate(uint16 handle, bool answerKeyRequest)
 {
 	TRACE_BT("LocalDeviceImpl: %s...\n", __FUNCTION__);
 
@@ -1768,9 +1796,11 @@ LocalDeviceImpl::Authenticate(uint16 handle)
 	newRequest->AddInt16("eventExpected", HCI_EVENT_CMD_STATUS);
 	newRequest->AddInt16("opcodeExpected", PACK_OPCODE(OGF_LINK_CONTROL, OCF_AUTH_REQUESTED));
 
-	// the controller asks for the key of the device first: when the link
-	// is authenticated long after it came up, no other request waits for it
-	newRequest->AddInt16("eventExpected", HCI_EVENT_LINK_KEY_REQ);
+	// The controller asks for the key of the device first: when the link is
+	// authenticated long after it came up, no other request waits for it. If
+	// it does not ask, the end of the authentication removes this too.
+	if (answerKeyRequest)
+		newRequest->AddInt16("eventExpected", HCI_EVENT_LINK_KEY_REQ);
 	newRequest->AddInt16("eventExpected", HCI_EVENT_AUTH_COMPLETE);
 
 	AddWantedEvent(newRequest);

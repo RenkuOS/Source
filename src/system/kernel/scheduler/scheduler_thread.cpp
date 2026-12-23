@@ -31,6 +31,9 @@ ThreadData::_InitBase()
 	fPriorityPenalty = 0;
 	fAdditionalPenalty = 0;
 
+	fBurst = 0;
+	fBurstHistory = 0;
+
 	fEffectivePriority = GetPriority();
 	fBaseQuantum = sQuantumLengths[GetEffectivePriority()];
 
@@ -117,6 +120,15 @@ ThreadData::Init()
 				std::max(GetPriority() - _GetMinimalPriority(), int32(0)));
 		fAdditionalPenalty = currentThreadData->fAdditionalPenalty;
 
+		if (gBurstScheduling) {
+			// Start from the bursts of the threads and teams the creating
+			// team started before, so that a build's tenth compiler doesn't
+			// start out as strong as an interactive thread.
+			fBurstHistory = currentThread->team != NULL
+				? atomic_get64(&currentThread->team->scheduler_child_burst)
+				: 0;
+		}
+
 		_ComputeEffectivePriority();
 	}
 }
@@ -146,6 +158,8 @@ ThreadData::Dump() const
 
 	kprintf("\ttime_used:\t\t%" B_PRId64 " us (quantum: %" B_PRId64 " us)\n",
 		fTimeUsed, ComputeQuantum());
+	kprintf("\tburst:\t\t\t%" B_PRId64 " us (history: %" B_PRId64 " us)\n",
+		fBurst, fBurstHistory);
 	kprintf("\tstolen_time:\t\t%" B_PRId64 " us\n", fStolenTime);
 	kprintf("\tquantum_start:\t\t%" B_PRId64 " us\n", fQuantumStart);
 	kprintf("\tneeded_load:\t\t%" B_PRId32 "%%\n", fNeededLoad / 10);
@@ -270,11 +284,34 @@ ThreadData::ComputeQuantumLengths()
 }
 
 
+/*!	With burst scheduling, a thread loses one priority level for each
+	doubling of the CPU time it uses without sleeping, beyond 1 ms (2 ms: 1,
+	4 ms: 2, ... 256 ms: 8), taking the larger of its current burst and its
+	burst history; down to the lowest priority _GetMinimalPriority() allows.
+	Threads that run briefly and sleep keep their priority and preempt those
+	that don't. The idea is BORE's (Burst-Oriented Response Enhancer, for
+	Linux), applied to this priority-based scheduler; no code was taken.
+*/
 inline int32
 ThreadData::_GetPenalty() const
 {
 	SCHEDULER_ENTER_FUNCTION();
-	return fPriorityPenalty;
+
+	if (!gBurstScheduling)
+		return fPriorityPenalty;
+
+	const int32 kBurstPenaltyOffset = 10;
+		// bits of a burst of 1 ms (1000 us)
+
+	bigtime_t burst = std::max(fBurst, fBurstHistory);
+	if (burst <= 0)
+		return 0;
+
+	int32 bits = 64 - __builtin_clzll((uint64)burst);
+	int32 penalty = std::max(bits - kBurstPenaltyOffset, int32(0));
+	int32 maxPenalty = std::max(GetPriority() - _GetMinimalPriority(),
+		int32(0));
+	return std::min(penalty, maxPenalty);
 }
 
 

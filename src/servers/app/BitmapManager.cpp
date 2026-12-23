@@ -107,6 +107,12 @@ BitmapManager::CreateBitmap(ClientMemoryAllocator* allocator,
 
 	ServerBitmap* bitmap = new(std::nothrow) ServerBitmap(bounds, space, flags,
 		bytesPerRow);
+	if (bitmap != NULL && !bitmap->HasValidSize()) {
+		// The size does not fit the 32 bit sizes and offsets used when
+		// drawing the bitmap.
+		delete bitmap;
+		bitmap = NULL;
+	}
 	if (bitmap == NULL) {
 		if (overlayToken != NULL)
 			hwInterface.ReleaseOverlayChannel(overlayToken);
@@ -189,15 +195,22 @@ BitmapManager::CreateBitmap(ClientMemoryAllocator* allocator,
 
 
 ServerBitmap*
-BitmapManager::CloneFromClient(area_id clientArea, size_t areaOffset,
-	BRect bounds, color_space space, uint32 flags, int32 bytesPerRow)
+BitmapManager::CloneFromClient(team_id clientTeam, area_id clientArea,
+	size_t areaOffset, BRect bounds, color_space space, uint32 flags,
+	int32 bytesPerRow)
 {
 	BAutolock locker(fLock);
 	if (!locker.IsLocked())
 		return NULL;
 	BReference<ServerBitmap> bitmap(new(std::nothrow) ServerBitmap(bounds, space, flags,
 		bytesPerRow), true);
-	if (bitmap == NULL)
+	if (bitmap == NULL || !bitmap->HasValidSize())
+		return NULL;
+
+	// The area must be the client's own: an area of another team, or of
+	// the app_server itself, is not the client's to hand over.
+	area_info info;
+	if (get_area_info(clientArea, &info) != B_OK || info.team != clientTeam)
 		return NULL;
 
 	ClonedAreaMemory* memory = new(std::nothrow) ClonedAreaMemory;
@@ -206,6 +219,16 @@ BitmapManager::CloneFromClient(area_id clientArea, size_t areaOffset,
 	}
 	int8* buffer = (int8*)memory->Clone(clientArea, areaOffset);
 	if (buffer == NULL) {
+		delete memory;
+		return NULL;
+	}
+
+	// The bits must lie inside the area. The size is taken from our clone,
+	// which the client cannot shrink while it is mapped here.
+	area_info clonedInfo;
+	if (get_area_info(memory->Area(), &clonedInfo) != B_OK
+		|| areaOffset > clonedInfo.size
+		|| bitmap->BitsLength() > clonedInfo.size - areaOffset) {
 		delete memory;
 		return NULL;
 	}

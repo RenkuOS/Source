@@ -168,6 +168,7 @@ ALIGN 16
 	pshufw		mm0, mm0, 00000000b	; #pW# lW lW lW lW
 	psubw		mm1, mm0			; #pW# rW rW rW rW
 	movzx	ecx, WORD [edx + eax*4] ; xWeights + x*4 -> FilterInfo[x].index
+	shl		ecx, 2	; pixel index -> offset of the 32 bit pixel
 	pxor		mm3, mm3	; clear before use
 	mov		ebx, ecx
 	; process top and bottom pixels, interleave instructions to avoid latencies

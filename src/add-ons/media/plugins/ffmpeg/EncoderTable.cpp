@@ -89,6 +89,22 @@ const EncoderDescription gEncoderTable[] = {
 	},
 
 	// Audio codecs
+	// Encoded by libmp3lame, which takes up to 48 kHz. Listed first, so that
+	// MP3 files list it first: they are offered every encoder of the MPEG
+	// family and those of any family, but can only hold MP3.
+	{
+		{
+			"MPEG Layer 3 (MP3)",
+			"mp3",
+			0,
+			AV_CODEC_ID_MP3,
+			{ 0 }
+		},
+		B_MPEG_FORMAT_FAMILY,
+		B_MEDIA_RAW_AUDIO,
+		B_MEDIA_ENCODED_AUDIO,
+		10
+	},
 	{
 		{
 			"Free Lossless Audio Codec (FLAC)",
@@ -141,6 +157,20 @@ const EncoderDescription gEncoderTable[] = {
 		B_MEDIA_ENCODED_AUDIO,
 		10
 	},
+	// FFmpeg picks libvorbis for this; its own Vorbis encoder is experimental.
+	{
+		{
+			"Vorbis",
+			"vorbis",
+			0,
+			AV_CODEC_ID_VORBIS,
+			{ 0 }
+		},
+		B_MISC_FORMAT_FAMILY,
+		B_MEDIA_RAW_AUDIO,
+		B_MEDIA_ENCODED_AUDIO,
+		10
+	},
 #if 0
 	{
 		{
@@ -161,19 +191,6 @@ const EncoderDescription gEncoderTable[] = {
 			"atrac",
 			0,
 			CODEC_ID_ATRAC3,
-			{ 0 }
-		},
-		B_ANY_FORMAT_FAMILY,
-		B_MEDIA_RAW_AUDIO,
-		B_MEDIA_ENCODED_AUDIO,
-		10
-	},
-	{
-		{
-			"MPEG Layer III (MP3)",
-			"mp3",
-			0,
-			CODEC_ID_MP3,
 			{ 0 }
 		},
 		B_ANY_FORMAT_FAMILY,
@@ -213,19 +230,6 @@ const EncoderDescription gEncoderTable[] = {
 			"wma",
 			0,
 			CODEC_ID_WMAV2,
-			{ 0 }
-		},
-		B_ANY_FORMAT_FAMILY,
-		B_MEDIA_RAW_AUDIO,
-		B_MEDIA_ENCODED_AUDIO,
-		10
-	},
-	{
-		{
-			"Vorbis audio",
-			"vorbis",
-			0,
-			CODEC_ID_VORBIS,
 			{ 0 }
 		},
 		B_ANY_FORMAT_FAMILY,
@@ -279,4 +283,27 @@ raw_audio_codec_id_for(const media_format& format)
 }
 
 
+/*!	Returns the sample format in which the encoder \a codec should be given
+	audio that comes in the packed format \a input: \a input itself if the
+	codec takes it, otherwise its planar variant if the codec takes that,
+	otherwise the first format the codec takes. Codecs that do not list their
+	formats get \a input.
+*/
+AVSampleFormat
+encoder_sample_format(const AVCodec* codec, AVSampleFormat input)
+{
+	if (codec == NULL || codec->sample_fmts == NULL)
+		return input;
 
+	AVSampleFormat planar = av_get_planar_sample_fmt(input);
+	bool takesPlanar = false;
+	for (const AVSampleFormat* format = codec->sample_fmts;
+			*format != AV_SAMPLE_FMT_NONE; format++) {
+		if (*format == input)
+			return input;
+		if (*format == planar)
+			takesPlanar = true;
+	}
+
+	return takesPlanar ? planar : codec->sample_fmts[0];
+}

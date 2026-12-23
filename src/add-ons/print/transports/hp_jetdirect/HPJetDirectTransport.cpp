@@ -38,8 +38,11 @@ HPJetDirectPort::HPJetDirectPort(BDirectory* printer, BMessage* msg)
 	if (printer->ReadAttrString("transport_address", &address) < 0
 		|| address.Length() == 0) {
 		SetupWindow *setup = new SetupWindow(printer);
-		if (setup->Go() == B_ERROR)
+		if (setup->Go() == B_ERROR) {
+			if (msg != NULL)
+				msg->what = 'canc';
 			return;
+		}
 	}
 
 	if (printer->ReadAttrString("transport_address", &address) < 0)
@@ -63,6 +66,8 @@ HPJetDirectPort::HPJetDirectPort(BDirectory* printer, BMessage* msg)
 		BAlert* alert = new BAlert("", B_TRANSLATE("Fail to create the NetEndpoint!"), kOKLabel);
 		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
 		alert->Go();
+		if (msg != NULL)
+			msg->what = 'canc';
 		delete fEndpoint;
 		fEndpoint = NULL;
 		return;
@@ -77,6 +82,8 @@ HPJetDirectPort::HPJetDirectPort(BDirectory* printer, BMessage* msg)
 			= new BAlert("", B_TRANSLATE("Can't connect to HP JetDirect printer port!"), kOKLabel);
 		alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
 		alert->Go();
+		if (msg != NULL)
+			msg->what = 'canc';
 		fReady = B_ERROR;
 	}
 }

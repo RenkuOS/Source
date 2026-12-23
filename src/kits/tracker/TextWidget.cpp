@@ -35,6 +35,8 @@ All rights reserved.
 
 #include "TextWidget.h"
 
+#include <algorithm>
+#include <math.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -62,6 +64,68 @@ All rights reserved.
 
 
 const float kWidthMargin = 20;
+const uint32 kFitHeight = 'TWfh';
+
+
+// The text view a name is edited in. Where the name wraps under its icon, the
+// box around it grows and shrinks with the lines.
+class NameTextView : public BTextView {
+public:
+	NameTextView(BRect frame, const char* name, BRect textRect, const BFont* font,
+		const rgb_color* color)
+		:
+		BTextView(frame, name, textRect, font, color, B_FOLLOW_ALL, B_WILL_DRAW)
+	{
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		if (message->what == kFitHeight)
+			_FitHeight();
+		else
+			BTextView::MessageReceived(message);
+	}
+
+protected:
+	virtual void InsertText(const char* text, int32 length, int32 offset,
+		const text_run_array* runs)
+	{
+		BTextView::InsertText(text, length, offset, runs);
+		_FitHeightSoon();
+	}
+
+	virtual void DeleteText(int32 start, int32 finish)
+	{
+		BTextView::DeleteText(start, finish);
+		_FitHeightSoon();
+	}
+
+private:
+	// the lines are only laid out after the text has changed
+	void _FitHeightSoon()
+	{
+		if (DoesWordWrap() && Window() != NULL)
+			Window()->PostMessage(kFitHeight, this);
+	}
+
+	void _FitHeight()
+	{
+		BView* box = Parent();
+		if (box == NULL || CountLines() < 1)
+			return;
+
+		float top;
+		float bottom;
+		GetInsets(NULL, &top, NULL, &bottom);
+		const float height = ceilf(TextHeight(0, CountLines() - 1) + top + bottom);
+		const float delta = height - 1 - Bounds().Height();
+		if (delta != 0) {
+			box->ResizeBy(0, delta);
+			ScrollTo(B_ORIGIN);
+			Invalidate();
+		}
+	}
+};
 
 
 //	#pragma mark - BTextWidget
@@ -123,6 +187,13 @@ BTextWidget::TextWidth(const BPoseView* pose) const
 }
 
 
+int32
+BTextWidget::Lines() const
+{
+	return fText->CurrentLines();
+}
+
+
 float
 BTextWidget::PreferredWidth(const BPoseView* pose) const
 {
@@ -152,7 +223,7 @@ BTextWidget::ColumnRect(BPoint poseLoc, const BColumn* column,
 
 BRect
 BTextWidget::CalcRectCommon(BPoint poseLoc, const BColumn* column,
-	const BPoseView* view, float textWidth)
+	const BPoseView* view, float textWidth, int32 lines)
 {
 	BRect rect;
 	float viewWidth;
@@ -211,6 +282,8 @@ BTextWidget::CalcRectCommon(BPoint poseLoc, const BColumn* column,
 
 		rect.top = rect.bottom - view->FontHeight() + 1;
 		rect.right = rect.left + viewWidth - 1;
+		// the further lines of a wrapped name go below the first
+		rect.bottom += (lines - 1) * view->LabelLineStep();
 	}
 
 	return rect;
@@ -220,14 +293,16 @@ BTextWidget::CalcRectCommon(BPoint poseLoc, const BColumn* column,
 BRect
 BTextWidget::CalcRect(BPoint poseLoc, const BColumn* column, const BPoseView* view)
 {
-	return CalcRectCommon(poseLoc, column, view, fText->Width(view));
+	const float width = fText->Width(view);
+		// (measured first: that sets the number of lines)
+	return CalcRectCommon(poseLoc, column, view, width, fText->CurrentLines());
 }
 
 
 BRect
 BTextWidget::CalcOldRect(BPoint poseLoc, const BColumn* column, const BPoseView* view)
 {
-	return CalcRectCommon(poseLoc, column, view, fText->CurrentWidth());
+	return CalcRectCommon(poseLoc, column, view, fText->CurrentWidth(), fText->CurrentLines());
 }
 
 
@@ -349,7 +424,7 @@ TextViewKeyDownFilter(BMessage* message, BHandler**, BMessageFilter* filter)
 	if (scrollView != NULL) {
 		BTextView* textView = dynamic_cast<BTextView*>(
 			scrollView->FindView("WidgetTextView"));
-		if (textView != NULL) {
+		if (textView != NULL && !textView->DoesWordWrap()) {
 			ASSERT(view->ActiveTextWidget() != NULL);
 			float maxWidth = view->ActiveTextWidget()->MaxWidth();
 			bool tooWide = textView->TextRect().Width() > maxWidth;
@@ -381,7 +456,7 @@ TextViewPasteFilter(BMessage* message, BHandler**, BMessageFilter* filter)
 	if (scrollView != NULL) {
 		BTextView* textView = dynamic_cast<BTextView*>(
 			scrollView->FindView("WidgetTextView"));
-		if (textView != NULL) {
+		if (textView != NULL && !textView->DoesWordWrap()) {
 			float textWidth = textView->TextRect().Width();
 
 			// subtract out selected text region width
@@ -470,10 +545,12 @@ BTextWidget::StartEdit(BPoseView* view, BPose* pose, BColumn* column)
 	BRect rect(CalcRect(poseLoc, column, view));
 	rect.OffsetTo(roundf(rect.left), roundf(rect.top));
 
-	BTextView* textView = new BTextView(rect.InsetByCopy(-2, -2), "WidgetTextView",
-		rect.OffsetToCopy(2, 2), be_plain_font, &initialTextColor, B_FOLLOW_ALL, B_WILL_DRAW);
+	BTextView* textView = new NameTextView(rect.InsetByCopy(-2, -2), "WidgetTextView",
+		rect.OffsetToCopy(2, 2), be_plain_font, &initialTextColor);
 
-	textView->SetWordWrap(false);
+	const float wrapWidth = view->LabelWrapWidth();
+	const bool wrap = wrapWidth > 0 && column == view->FirstColumn();
+	textView->SetWordWrap(wrap);
 	textView->SetInsets(2, 2, 2, 2);
 	DisallowMetaKeys(textView);
 	fText->SetupEditing(textView);
@@ -511,7 +588,14 @@ BTextWidget::StartEdit(BPoseView* view, BPose* pose, BColumn* column)
 	rect.right = rect.left + textView->LineWidth() - 1;
 	rect.bottom = rect.top + textView->LineHeight() - 1;
 
-	if (view->ViewMode() == kListMode) {
+	if (wrap) {
+		// the whole name, wrapped to the width it has under the icon, on as
+		// many lines as that takes
+		fMaxWidth = wrapWidth;
+		rect.left = roundf(poseLoc.x + (view->IconSizeInt() - wrapWidth) / 2);
+		rect.right = rect.left + wrapWidth;
+		textView->MoveTo(rect.left - 2, rect.top - 2);
+	} else if (view->ViewMode() == kListMode) {
 		// limit max width to column width in list mode
 		BColumn* column = view->ColumnFor(fAttrHash);
 		ASSERT(column != NULL);
@@ -551,8 +635,12 @@ BTextWidget::StartEdit(BPoseView* view, BPose* pose, BColumn* column)
 		= new BScrollView("BorderView", textView, 0, 0, false, false, B_PLAIN_BORDER);
 	view->AddChild(scrollView);
 
-	bool tooWide = textView->TextRect().Width() > fMaxWidth;
-	textView->MakeResizable(!tooWide, tooWide ? NULL : scrollView);
+	if (wrap)
+		view->Window()->PostMessage(kFitHeight, textView);
+	else {
+		bool tooWide = textView->TextRect().Width() > fMaxWidth;
+		textView->MakeResizable(!tooWide, tooWide ? NULL : scrollView);
+	}
 
 	view->SetActivePose(pose);
 		// tell view about pose
@@ -627,6 +715,7 @@ BTextWidget::CheckAndUpdate(BPoint loc, const BColumn* column, BPoseView* view, 
 		if (view->ViewMode() != kListMode)
 			invalidRect = invalidRect | oldRect;
 
+		view->LabelChanged(invalidRect);
 		view->Invalidate(invalidRect);
 	}
 }
@@ -699,11 +788,40 @@ BTextWidget::Draw(BRect eraseRect, BRect textRect, BPoseView* view, BView* drawV
 
 	// high color and drawing mode are set to draw text
 
-	BPoint location(textRect.left, roundf(textRect.top) + view->FontInfo().ascent + 1);
-		// let's determine the baseline position
-
 	const char* fittingText = fText->FittingText(view);
 
+	// a wrapped name comes with its lines separated by newlines, each centered
+	// under the icon
+	const bool wrapped = fText->CurrentLines() > 1;
+	float baseline = roundf(textRect.top) + view->FontInfo().ascent + 1;
+		// let's determine the baseline position
+	const char* nextLine = fittingText;
+	while (nextLine != NULL) {
+		const char* newline = wrapped ? strchr(nextLine, '\n') : NULL;
+		BString line;
+		if (newline != NULL)
+			line.SetTo(nextLine, newline - nextLine);
+		else
+			line = nextLine;
+		nextLine = newline != NULL ? newline + 1 : NULL;
+
+		const float lineWidth = wrapped ? view->StringWidth(line.String()) : fText->Width(view);
+		BPoint location(textRect.left, baseline);
+		if (wrapped)
+			location.x += std::max(0.0f, floorf((textRect.Width() + 1 - lineWidth) / 2));
+
+		_DrawLine(view, drawView, line.String(), location, lineWidth, textRect, drawOutlines);
+		baseline += view->LabelLineStep();
+	}
+
+	drawView->ConstrainClippingRegion(NULL);
+}
+
+
+void
+BTextWidget::_DrawLine(BPoseView* view, BView* drawView, const char* fittingText,
+	BPoint location, float lineWidth, BRect textRect, bool drawOutlines)
+{
 	// Draw text outline if enabled unless selected or column resizing.
 	if (drawOutlines) {
 		// draw a halo around the text by using the "false bold"
@@ -762,13 +880,9 @@ BTextWidget::Draw(BRect eraseRect, BRect textRect, BPoseView* view, BView* drawV
 		// TODO:
 		// this should be exported to the WidgetAttribute class, probably
 		// by having a per widget kind style
-		BRect lineRect(textRect);
-		lineRect.OffsetTo(location.x, std::min(location.y + 2, textRect.bottom));
-			// underline goes 2px under the baseline
-		lineRect.InsetBy(roundf(textRect.Width() - fText->Width(view)), 0);
-			// only underline text part
-		drawView->StrokeLine(lineRect.LeftTop(), lineRect.RightTop(), B_MIXED_COLORS);
+		// underline goes 2px under the baseline, and only under the text
+		const float y = std::min(location.y + 2, textRect.bottom);
+		drawView->StrokeLine(BPoint(location.x, y), BPoint(location.x + lineWidth - 1, y),
+			B_MIXED_COLORS);
 	}
-
-	drawView->ConstrainClippingRegion(NULL);
 }

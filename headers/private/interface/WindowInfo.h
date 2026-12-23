@@ -12,6 +12,8 @@
 #include <SupportDefs.h>
 
 
+class BBitmap;
+
 struct window_info {
 	team_id		team;
 	int32		server_token;
@@ -67,6 +69,21 @@ status_t get_window_order(int32 workspace, int32** _tokens, int32* _count);
 // button is released, as if dragged by a title tab. On any error the window
 // stays put, and the caller moves it itself.
 status_t begin_window_drag(BWindow* window);
+
+// RenkuOS: the window's contents, as the compositor has them, scaled into
+// the bitmap, which must be B_RGB32 or B_RGBA32 and known to app_server.
+enum {
+	// keep the aspect ratio and never scale up, at the left top of the bitmap
+	WINDOW_PREVIEW_FIT			= 0x01,
+	// include the tab and the border
+	WINDOW_PREVIEW_DECORATOR	= 0x02
+};
+
+status_t get_window_preview(int32 windowToken, BBitmap* bitmap,
+	uint32 flags = 0, BRect* _used = NULL);
+// RenkuOS: while this application wants it, hidden windows and windows on
+// other workspaces keep their last picture for get_window_preview().
+status_t keep_window_previews(bool keep);
 
 }	// namespace BPrivate
 

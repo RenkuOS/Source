@@ -357,6 +357,13 @@ fs_init_vnode(fs_volume* _volume, ino_t parent, ino_t nid, vnode** _vnode, bool 
 	if (ntfs_fuse_getstat(&volume->lowntfs, NULL, ni, &statbuf) != 0)
 		return errno;
 
+	if (parent == (ino_t)-1
+		&& (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) != 0) {
+		MFT_REF parentRef = ntfs_mft_get_parent_ref(ni);
+		if (parentRef != ERR_MREF(-1))
+			parent = MREF(parentRef);
+	}
+
 	node->inode = nid;
 	node->parent_inode = parent;
 	node->uid = statbuf.st_uid;
@@ -464,9 +471,11 @@ ntfs_haiku_put_close_state(struct lowntfs_context *ctx, u64 ino, u64 ghost)
 		return;
 
 	node->lowntfs_ghost = ghost;
-	if ((node->lowntfs_close_state & CLOSE_GHOST) != 0) {
+	if ((node->lowntfs_close_state & (CLOSE_GHOST | CLOSE_UNLINKED)) != 0) {
 		fs_volume* _volume = (fs_volume*)ctx->haiku_fs_volume;
 		entry_cache_remove(_volume->id, node->parent_inode, node->name);
+		if ((node->mode & S_IFDIR) != 0)
+			entry_cache_remove(_volume->id, node->inode, "..");
 		notify_entry_removed(_volume->id, node->parent_inode, node->name, node->inode);
 		remove_vnode(_volume, node->inode);
 	}
@@ -666,7 +675,7 @@ fs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat, uint
 	const uid_t euid = geteuid();
 
 	const bool isOwnerOrRoot = (euid == 0 || euid == (uid_t)node->uid);
-	const bool hasWriteAccess = fs_access(_volume, _node, W_OK);
+	const bool hasWriteAccess = fs_access(_volume, _node, W_OK) == B_OK;
 
 	if ((mask & B_STAT_SIZE) != 0 && node->size != stat->st_size) {
 		if ((node->mode & S_IFDIR) != 0)
@@ -1152,13 +1161,7 @@ static status_t
 fs_remove_dir(fs_volume* _volume, fs_vnode* _directory, const char* name)
 {
 	CALLED();
-	ino_t directory_inode = ((vnode*)_directory->private_node)->inode;
-	status_t status = fs_generic_unlink(_volume, _directory, name, RM_DIR);
-	if (status != B_OK)
-		return status;
-
-	entry_cache_remove(_volume->id, directory_inode, "..");
-	return B_OK;
+	return fs_generic_unlink(_volume, _directory, name, RM_DIR);
 }
 
 

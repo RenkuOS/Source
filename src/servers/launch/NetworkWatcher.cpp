@@ -28,6 +28,28 @@ static bool sLastNetworkAvailable;
 static bigtime_t sLastNetworkUpdate;
 
 
+/*!	Whether the interface has an address it can be reached at. net_server
+	brings an interface up before DHCP has set its IFF_CONFIGURING flag, so
+	the flags alone report the network as available before it has one.
+*/
+static bool
+has_address(BNetworkInterface& interface)
+{
+	int32 count = interface.CountAddresses();
+	for (int32 i = 0; i < count; i++) {
+		BNetworkInterfaceAddress address;
+		if (interface.GetAddressAt(i, address) != B_OK)
+			continue;
+
+		const BNetworkAddress& local = address.Address();
+		if (!local.IsEmpty() && !local.IsWildcard())
+			return true;
+	}
+
+	return false;
+}
+
+
 NetworkListener::~NetworkListener()
 {
 }
@@ -138,7 +160,8 @@ NetworkWatcher::NetworkAvailable(bool immediate)
 	while (roster.GetNextInterface(&cookie, interface) == B_OK) {
 		uint32 flags = interface.Flags();
 		if ((flags & (IFF_LOOPBACK | IFF_CONFIGURING | IFF_UP | IFF_LINK))
-				== (IFF_UP | IFF_LINK)) {
+				== (IFF_UP | IFF_LINK)
+			&& has_address(interface)) {
 			isAvailable = true;
 			break;
 		}

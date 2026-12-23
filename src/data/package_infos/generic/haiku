@@ -24,6 +24,9 @@ provides {
 #else
 	haiku=%HAIKU_VERSION% compat>=R1~beta1
 #endif
+	// The network/policy kernel module (a firewall asks it to hold
+	// connections): its interface, net_policy.h, version 1.
+	net_policy=1
 	cmd:arp
 	cmd:chop
 	cmd:clear
@@ -66,6 +69,7 @@ requires {
 #if defined(HAIKU_PACKAGING_ARCH_x86_64)
 	atheros10k_wifi_firmwares
 #endif
+	intel_bluetooth_firmwares
 	intel_wifi_firmwares
 	mediatek_wifi_firmwares
 	realtek_rtw88_wifi_firmwares

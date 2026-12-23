@@ -567,6 +567,26 @@ xhci_error_string(uint32 error)
 }
 
 
+/*!	Length of the next Normal TRB of a physical transfer, starting at
+	\a address, \a tdOffset bytes into the TD, with \a vecLeft bytes left
+	in its vector and \a fragmentLeft left in the fragment. A TRB must not
+	cross a max_burst_payload boundary of the TD (TD Fragment rule, XHCI 1.2
+	§ 4.11.7.1) nor a 64 KiB boundary in memory (§ 6.4.1.1). Once a TRB has
+	been cut short at a vector end or a 64 KiB boundary, the following ones
+	are cut at the next max_burst_payload boundary to line up again.
+*/
+static generic_size_t
+xhci_physical_trb_length(generic_addr_t address, generic_size_t tdOffset,
+	generic_size_t vecLeft, generic_size_t fragmentLeft,
+	generic_size_t maxBurstPayload)
+{
+	generic_size_t length = min_c(vecLeft, fragmentLeft);
+	length = min_c(length, maxBurstPayload - tdOffset % maxBurstPayload);
+	const generic_size_t toBoundary = 0x10000 - (address & 0xffff);
+	return min_c(length, toBoundary);
+}
+
+
 static status_t
 xhci_error_status(uint32 error, bool directionIn)
 {
@@ -664,6 +684,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		fDcbaArea(-1),
 		fCmdCompSem(-1),
 		fStopThreads(false),
+		fGone(0),
 		fRootHub(NULL),
 		fPortCount(0),
 		fSlotCount(0),
@@ -901,6 +922,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 	install_io_interrupt_handler(fIRQ, InterruptHandler, (void *)this, 0);
 
 	memset(fPortSpeeds, 0, sizeof(fPortSpeeds));
+	memset(fPortGoneChange, 0, sizeof(fPortGoneChange));
 	memset((void*)fDevices, 0, sizeof(fDevices));
 
 	fInitOK = true;
@@ -1188,6 +1210,9 @@ XHCI::SubmitTransfer(Transfer *transfer)
 	if (transfer->TransferPipe()->DeviceAddress() == 1)
 		return fRootHub->ProcessTransfer(this, transfer);
 
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
+
 	TRACE("SubmitTransfer(%p)\n", transfer);
 	Pipe *pipe = transfer->TransferPipe();
 	if ((pipe->Type() & USB_OBJECT_CONTROL_PIPE) != 0)
@@ -1290,7 +1315,10 @@ XHCI::SubmitControlRequest(Transfer *transfer)
 status_t
 XHCI::SubmitNormalRequest(Transfer *transfer)
 {
-	TRACE("SubmitNormalRequest() length %" B_PRIuSIZE "\n", transfer->FragmentLength());
+	// FragmentLength() walks every vector; the fragment does not change
+	// while the TD is built, so read it once.
+	const generic_size_t fragmentLength = transfer->FragmentLength();
+	TRACE("SubmitNormalRequest() length %" B_PRIuSIZE "\n", fragmentLength);
 
 	Pipe *pipe = transfer->TransferPipe();
 	usb_isochronous_data *isochronousData = transfer->IsochronousData();
@@ -1323,18 +1351,21 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 			return B_BAD_VALUE;
 
 		// Each isochronous packet is a separate TD and may be shorter than the
-		// endpoint's max_burst_payload or max packet size.
+		// endpoint's max_burst_payload or max packet size. It may also be
+		// longer than one packet, up to the max_burst_payload the endpoint
+		// context was configured with: a high speed endpoint moves up to
+		// three packets in a microframe.
 		trbSize = 0;
 		size_t totalLength = 0;
 		for (uint32 i = 0; i < isochronousData->packet_count; i++) {
 			size_t packetLength = isochronousData->packet_descriptors[i].request_length;
-			if (packetLength == 0 || packetLength > pipe->MaxPacketSize())
+			if (packetLength == 0 || packetLength > endpoint->max_burst_payload)
 				return B_BAD_VALUE;
 
 			totalLength += packetLength;
 			trbSize = max_c(trbSize, packetLength);
 		}
-		if (totalLength != transfer->FragmentLength())
+		if (totalLength != fragmentLength)
 			return B_BAD_VALUE;
 	}
 
@@ -1343,7 +1374,7 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 	if (isochronousData != NULL)
 		trbCount = isochronousData->packet_count;
 	else
-		trbCount = (transfer->FragmentLength() + trbSize - 1) / trbSize;
+		trbCount = (fragmentLength + trbSize - 1) / trbSize;
 
 	generic_io_vec* transferVec = transfer->Vector();
 	generic_size_t transferVecOffset = 0;
@@ -1351,15 +1382,31 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 		trbSize = 0;
 		trbCount = 0;
 
-		for (size_t i = 0; i < transfer->VectorCount(); i++) {
+		// Only this fragment goes into the TD (USB_MAX_FRAGMENT_SIZE caps
+		// it; FinishTransfers() submits the rest). Vectors already consumed
+		// by AdvanceByFragment() are left with length 0 and must be skipped.
+		// Count exactly the TRBs the loop below will build.
+		generic_size_t left = fragmentLength;
+		for (size_t i = 0; i < transfer->VectorCount() && left > 0; i++) {
 			// There's an XHCI context parameter to indicate if the controller is
 			// 64-bit capable, but for consistency we require 32-bit DMA.
 			if ((transferVec[i].base + transferVec[i].length) > UINT32_MAX)
 				return B_BAD_VALUE;
 
-			trbCount += (transferVec[i].length + endpoint->max_burst_payload - 1)
-				/ endpoint->max_burst_payload;
+			generic_size_t offset = 0;
+			while (offset < transferVec[i].length && left > 0) {
+				generic_size_t length = xhci_physical_trb_length(
+					transferVec[i].base + offset,
+					fragmentLength - left,
+					transferVec[i].length - offset, left,
+					endpoint->max_burst_payload);
+				offset += length;
+				left -= length;
+				trbCount++;
+			}
 		}
+		if (trbCount == 0)
+			return B_BAD_VALUE;
 	}
 
 	// Isochronous packets may differ in size, but WriteDescriptor() and
@@ -1370,7 +1417,7 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 	// each packet's TRB into it at its cumulative offset.
 	xhci_td* td;
 	if (isochronousData != NULL)
-		td = CreateDescriptor(trbCount, 1, transfer->FragmentLength());
+		td = CreateDescriptor(trbCount, 1, fragmentLength);
 	else
 		td = CreateDescriptor(trbCount, trbCount, trbSize);
 	if (td == NULL)
@@ -1378,7 +1425,7 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 
 	// Normal Stage
 	const size_t maxPacketSize = pipe->MaxPacketSize();
-	size_t remaining = transfer->FragmentLength();
+	size_t remaining = fragmentLength;
 	size_t isochronousOffset = 0;
 	for (int32 i = 0; i < trbCount; i++) {
 		phys_addr_t address;
@@ -1393,10 +1440,13 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 				trbLength = (remaining < trbSize) ? remaining : trbSize;
 			}
 		} else {
+			while (transferVec->length == 0)
+				transferVec++;
 			address = transferVec->base + transferVecOffset;
-			trbLength = transferVec->length - transferVecOffset;
-			if (trbLength > endpoint->max_burst_payload)
-				trbLength = endpoint->max_burst_payload;
+			trbLength = xhci_physical_trb_length(address,
+				fragmentLength - remaining,
+				transferVec->length - transferVecOffset, remaining,
+				endpoint->max_burst_payload);
 
 			transferVecOffset += trbLength;
 			if (transferVecOffset == transferVec->length) {
@@ -1631,6 +1681,9 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 
 		// We don't need to do anything else to restart the ring, as it will resume
 		// operation as normal upon the next doorbell. (XHCI 1.2 § 4.6.9 p136.)
+	} else if (atomic_get(&fGone) != 0) {
+		// The controller has left the bus and will not touch the ring again:
+		// the TDs are freed below.
 	} else {
 		// We couldn't stop the endpoint. Most likely the device has been
 		// removed and the endpoint was stopped by the hardware, or is
@@ -2746,18 +2799,7 @@ XHCI::ConfigureEndpoint(xhci_endpoint* ep, uint8 slot, uint8 number, uint8 type,
 	if ((type & USB_OBJECT_ISO_PIPE) == 0)
 		dwendpoint1 |= ENDPOINT_1_CERR(3);
 
-	// Assign maximum burst size. For USB3 devices this is passed in; for
-	// all other devices we compute it. (XHCI 1.2 § 4.8.2 p161.)
-	if (speed == USB_SPEED_HIGHSPEED && (type & (USB_OBJECT_INTERRUPT_PIPE
-			| USB_OBJECT_ISO_PIPE)) != 0) {
-		maxBurst = (maxPacketSize & 0x1800) >> 11;
-
-		// Bits 11 and 12 count the additional transactions, they are not
-		// part of the packet size. (USB 2.0 § 9.6.6.)
-		maxPacketSize &= 0x7ff;
-	} else if (speed < USB_SPEED_SUPERSPEED) {
-		maxBurst = 0;
-	}
+	// Assign maximum burst size. (XHCI 1.2 § 4.8.2 p161.)
 	dwendpoint1 |= ENDPOINT_1_MAXBURST(maxBurst);
 
 	// Assign maximum packet size, set the ring address, and set the
@@ -2794,9 +2836,20 @@ XHCI::ConfigureEndpoint(xhci_endpoint* ep, uint8 slot, uint8 number, uint8 type,
 		// for isochronous endpoints that specifies the maximum ESIT payload.
 		// We don't fetch this yet, so just fall back to the USB2 computation
 		// method if bytesPerInterval is 0.
-		if (speed >= USB_SPEED_SUPERSPEED && bytesPerInterval != 0)
-			dwendpoint4 |= ENDPOINT_4_MAXESITPAYLOAD(bytesPerInterval);
-		else if (speed >= USB_SPEED_HIGHSPEED)
+		//
+		// Full- and low-speed endpoints need it as well: left at 0, the
+		// controller may reserve no bandwidth for them. The VIA VL805 then
+		// fails every packet of a full-speed isochronous IN endpoint with
+		// "Bandwidth overrun" and sends nothing to an OUT one (a USB headset
+		// stays silent).
+		//
+		// The Mult of a SuperSpeed isochronous endpoint is not programmed
+		// yet, so one burst per service interval is all it gets: more bytes
+		// per interval would not match the context.
+		if (speed >= USB_SPEED_SUPERSPEED && bytesPerInterval != 0) {
+			dwendpoint4 |= ENDPOINT_4_MAXESITPAYLOAD(
+				min_c(bytesPerInterval, ep->max_burst_payload));
+		} else
 			dwendpoint4 |= ENDPOINT_4_MAXESITPAYLOAD((maxBurst + 1) * maxPacketSize);
 	}
 
@@ -2865,6 +2918,18 @@ XHCI::GetPortStatus(uint8 index, usb_port_status* status)
 	uint32 portStatus = ReadOpReg(XHCI_PORTSC(index));
 	TRACE("port %" B_PRId8 " status=0x%08" B_PRIx32 "\n", index, portStatus);
 
+	if (atomic_get(&fGone) != 0
+		|| (portStatus == 0xffffffff && _ControllerGone())) {
+		// All ones would read as connected, enabled and over current, with
+		// every change bit set. Report the port as empty instead, with one
+		// connection change, so that the hub removes the device on it.
+		if (fPortGoneChange[index]) {
+			fPortGoneChange[index] = false;
+			status->change = PORT_STATUS_CONNECTION;
+		}
+		return B_OK;
+	}
+
 	// build the status
 	switch (PS_SPEED_GET(portStatus)) {
 	case 3:
@@ -2921,6 +2986,8 @@ XHCI::SetPortFeature(uint8 index, uint16 feature)
 	TRACE("set port feature index %u feature %u\n", index, feature);
 	if (index >= fPortCount)
 		return B_BAD_INDEX;
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
 
 	uint32 portRegister = XHCI_PORTSC(index);
 	uint32 portStatus = ReadOpReg(portRegister) & ~PS_CLEAR;
@@ -2957,6 +3024,8 @@ XHCI::ClearPortFeature(uint8 index, uint16 feature)
 	TRACE("clear port feature index %u feature %u\n", index, feature);
 	if (index >= fPortCount)
 		return B_BAD_INDEX;
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
 
 	uint32 portRegister = XHCI_PORTSC(index);
 	uint32 portStatus = ReadOpReg(portRegister) & ~PS_CLEAR;
@@ -3048,6 +3117,33 @@ XHCI::ControllerReset()
 }
 
 
+/*!	Returns whether the controller has left the bus. A controller behind a
+	Thunderbolt bridge is powered off by the firmware when the last device is
+	unplugged from its port, and its registers then read as all ones, which
+	no real status register holds. Without this, the root hub reports all its
+	ports as connected and over current over and over, and every command and
+	transfer waits for its timeout. Once the controller is gone, the root hub
+	reports each port as disconnected once, so that the devices behind it are
+	removed, and commands and transfers fail at once.
+*/
+bool
+XHCI::_ControllerGone()
+{
+	if (atomic_get(&fGone) != 0)
+		return true;
+	if (ReadOpReg(XHCI_STS) != 0xffffffff)
+		return false;
+
+	for (uint8 i = 0; i < fPortCount; i++)
+		fPortGoneChange[i] = true;
+	if (atomic_get_and_set(&fGone, 1) == 0) {
+		TRACE_ALWAYS("controller is gone (registers read all ones), removing "
+			"its devices\n");
+	}
+	return true;
+}
+
+
 int32
 XHCI::InterruptHandler(void* data)
 {
@@ -3061,6 +3157,11 @@ XHCI::Interrupt()
 	SpinLocker _(&fSpinlock);
 
 	uint32 status = ReadOpReg(XHCI_STS);
+	if (status == 0xffffffff) {
+		// The controller has left the bus: the interrupt is not ours.
+		_ControllerGone();
+		return B_UNHANDLED_INTERRUPT;
+	}
 	uint32 temp = ReadRunReg32(XHCI_IMAN(0));
 	WriteOpReg(XHCI_STS, status);
 	WriteRunReg32(XHCI_IMAN(0), temp);
@@ -3100,6 +3201,8 @@ XHCI::Ring(uint8 slot, uint8 endpoint)
 		panic("Ring() invalid slot/endpoint combination\n");
 	if (slot > fSlotCount || endpoint >= XHCI_MAX_ENDPOINTS)
 		panic("Ring() invalid slot or endpoint\n");
+	if (atomic_get(&fGone) != 0)
+		return;
 
 	// Make sure the controller sees the TRBs before the doorbell.
 	xhci_dma_write_barrier();
@@ -3355,7 +3458,9 @@ XHCI::HandleTransferComplete(xhci_trb* trb)
 		return;
 	}
 
-	TRACE_ERROR("TRB 0x%" B_PRIxPHYSADDR " was not found in the endpoint!\n", source);
+	TRACE_ERROR("TRB 0x%" B_PRIxPHYSADDR " was not found in the endpoint"
+		" (slot %" B_PRIu8 " endpoint %" B_PRIu8 ": %s)!\n", source, slot,
+		endpointNumber, xhci_error_string(eventCompletionCode));
 }
 
 
@@ -3736,6 +3841,9 @@ XHCI::DumpRing(xhci_trb *trbs, uint32 size)
 status_t
 XHCI::DoCommand(xhci_trb* trb)
 {
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
+
 	if (!Lock()) {
 		TRACE("Unable to get lock!\n");
 		return B_ERROR;
@@ -3746,6 +3854,13 @@ XHCI::DoCommand(xhci_trb* trb)
 
 	// Begin with a 50ms timeout.
 	if (acquire_sem_etc(fCmdCompSem, 1, B_RELATIVE_TIMEOUT, 50 * 1000) != B_OK) {
+		if (_ControllerGone()) {
+			// no answer will ever come
+			fCmdAddr = 0;
+			Unlock();
+			return B_DEV_NOT_READY;
+		}
+
 		// We've hit the timeout. In some error cases, interrupts are not
 		// generated; so here we force the event ring to be polled once.
 		release_sem(fEventSem);

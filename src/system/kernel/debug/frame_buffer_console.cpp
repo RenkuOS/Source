@@ -24,6 +24,7 @@
 #include <vesa_info.h>
 #include <edid.h>
 #include <safemode.h>
+#include <team.h>
 #else
 #define mutex_lock(...)
 #define mutex_unlock(...)
@@ -492,10 +493,13 @@ frame_buffer_console_init_post_vm(kernel_args* args)
 	if (!args->frame_buffer.enabled)
 		return B_OK;
 
+	// Not the default B_UNCACHED_MEMORY: console_blit() and console_clear()
+	// use memmove() and memset(), which fault on arm64 Device memory.
 	void* frameBuffer;
 	sConsole.area = map_physical_memory("frame buffer",
 		args->frame_buffer.physical_buffer.start,
-		args->frame_buffer.physical_buffer.size, B_ANY_KERNEL_ADDRESS,
+		args->frame_buffer.physical_buffer.size,
+		B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA,
 		&frameBuffer);
 	if (sConsole.area < 0)
@@ -563,7 +567,7 @@ _user_frame_buffer_update(addr_t baseAddress, int32 width, int32 height,
 {
 	debug_stop_screen_debug_output();
 
-	if (geteuid() != 0)
+	if (geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
 	if (IS_USER_ADDRESS(baseAddress) && baseAddress != 0)
 		return B_BAD_ADDRESS;

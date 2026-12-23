@@ -2152,6 +2152,53 @@ devfs_unpublish_partition(const char* path)
 }
 
 
+static status_t
+rename_partition(devfs_vnode* device, const char* oldName, const char* newName)
+{
+	RecursiveLocker locker(sDeviceFileSystem->lock);
+	devfs_vnode* node = devfs_find_in_dir(device->parent, oldName);
+	if (node == NULL)
+		return B_ENTRY_NOT_FOUND;
+
+	// check if the new path already exists
+	if (devfs_find_in_dir(device->parent, newName))
+		return B_BAD_VALUE;
+
+	char* name = strdup(newName);
+	if (name == NULL)
+		return B_NO_MEMORY;
+
+	devfs_remove_from_dir(device->parent, node, false);
+
+	free(node->name);
+	node->name = name;
+
+	devfs_insert_in_dir(device->parent, node, false);
+
+	notify_entry_moved(sDeviceFileSystem->id, device->parent->id, oldName,
+		device->parent->id, newName, node->id);
+	notify_stat_changed(sDeviceFileSystem->id, get_parent_id(device->parent),
+		device->parent->id, B_STAT_MODIFICATION_TIME);
+
+	return B_OK;
+}
+
+
+static status_t
+set_partition_size(devfs_vnode* device, const char* name, off_t size)
+{
+	RecursiveLocker locker(sDeviceFileSystem->lock);
+	devfs_vnode* node = devfs_find_in_dir(device->parent, name);
+	if (node == NULL)
+		return B_ENTRY_NOT_FOUND;
+	if (!S_ISCHR(node->stream.type) || node->stream.u.dev.partition == NULL)
+		return B_BAD_VALUE;
+
+	node->stream.u.dev.partition->info.size = size;
+	return B_OK;
+}
+
+
 extern "C" status_t
 devfs_publish_partition(const char* name, const partition_info* info)
 {
@@ -2186,32 +2233,31 @@ devfs_rename_partition(const char* devicePath, const char* oldName,
 	if (status != B_OK)
 		return status;
 
-	RecursiveLocker locker(sDeviceFileSystem->lock);
-	devfs_vnode* node = devfs_find_in_dir(device->parent, oldName);
-	if (node == NULL)
-		return B_ENTRY_NOT_FOUND;
+	status = rename_partition(device, oldName, newName);
 
-	// check if the new path already exists
-	if (devfs_find_in_dir(device->parent, newName))
-		return B_BAD_VALUE;
+	// get_node_for_path() took a reference
+	put_vnode(sDeviceFileSystem->volume, device->id);
+	return status;
+}
 
-	char* name = strdup(newName);
-	if (name == NULL)
-		return B_NO_MEMORY;
 
-	devfs_remove_from_dir(device->parent, node, false);
+/*!	Changes the size of a published partition, after its partitioning
+	system resized it. Open descriptors see the new size at once, which a
+	mounted file system needs to grow into it.
+*/
+extern "C" status_t
+devfs_set_partition_size(const char* devicePath, const char* name, off_t size)
+{
+	devfs_vnode* device;
+	status_t status = get_node_for_path(sDeviceFileSystem, devicePath, &device);
+	if (status != B_OK)
+		return status;
 
-	free(node->name);
-	node->name = name;
+	status = set_partition_size(device, name, size);
 
-	devfs_insert_in_dir(device->parent, node, false);
-
-	notify_entry_moved(sDeviceFileSystem->id, device->parent->id, oldName,
-		device->parent->id, newName, node->id);
-	notify_stat_changed(sDeviceFileSystem->id, get_parent_id(device->parent),
-		device->parent->id, B_STAT_MODIFICATION_TIME);
-
-	return B_OK;
+	// get_node_for_path() took a reference
+	put_vnode(sDeviceFileSystem->volume, device->id);
+	return status;
 }
 
 

@@ -164,7 +164,7 @@ StyleDecorator::~StyleDecorator()
 void
 StyleDecorator::Draw(BRect updateRect)
 {
-	if (!_HasStyle() || fTabList.CountItems() == 0)
+	if (!_HasStyle() || fTabList.CountItems() == 0 || _IsRoundedPanel())
 		return;
 
 	if (_StyleHas(offsetof(decor_style, draw) + sizeof(fStyle->draw))
@@ -333,6 +333,16 @@ StyleDecorator::_DrawFrame(BRect rect)
 }
 
 
+//!	A rounded panel (B_ROUNDED_WINDOW) has no frame: its shadow shows its edge.
+bool
+StyleDecorator::_IsRoundedPanel() const
+{
+	return fTopTab != NULL
+		&& RoundedDecorator::IsRoundedPanel(
+			const_cast<StyleDecorator*>(this), fTopTab->look, fTopTab->flags);
+}
+
+
 void
 StyleDecorator::_DrawOutlineFrame(BRect rect)
 {
@@ -486,6 +496,10 @@ StyleDecorator::_SetSettings(const BMessage& settings, BRegion* updateRegion)
 		// may have again
 		if (!fWindow.tabs_slide && fTabList.CountItems() == 1) {
 			Decorator::Tab* tab = fTabList.ItemAt(i);
+			// the location comes from the application
+			if (!isfinite(location))
+				location = 0;
+			location = std::min(location, fBorderRect.Width());
 			tab->tabLocation = std::max(0.0f, floorf(location));
 			tab->tabOffset = (uint32)tab->tabLocation;
 			continue;
@@ -589,7 +603,7 @@ void
 StyleDecorator::_GetFootprint(BRegion* region)
 {
 	if (region == NULL || fTopTab == NULL
-		|| fTopTab->look == B_NO_BORDER_WINDOW_LOOK)
+		|| fTopTab->look == B_NO_BORDER_WINDOW_LOOK || _IsRoundedPanel())
 		return;
 
 	if (_HasStyle() && _StyleHas(offsetof(decor_style, footprint)
@@ -700,6 +714,10 @@ StyleDecorator::_SyncOut()
 	fTopBorder = to_rect(fWindow.top_border);
 	fRightBorder = to_rect(fWindow.right_border);
 	fBottomBorder = to_rect(fWindow.bottom_border);
+	if (_IsRoundedPanel()) {
+		fBorderWidth = 0;
+		fLeftBorder = fTopBorder = fRightBorder = fBottomBorder = BRect();
+	}
 	// Round all the borders the style has: a title bar can take the top
 	// border's place, and the sides can run past the top and the bottom.
 	// The compositor casts the window's shadow from this.
@@ -734,8 +752,11 @@ StyleDecorator::_SyncOut()
 			tab->tabLocation = styleTab.location;
 		// Saved with the window's settings: a lone tab that can't slide keeps
 		// the place it may have again, when it can.
-		if (!fWindow.tabs_slide && count == 1)
-			tab->tabOffset = (uint32)std::max(0.0f, tab->tabLocation);
+		if (!fWindow.tabs_slide && count == 1) {
+			float location = isfinite(tab->tabLocation)
+				? std::min(tab->tabLocation, fBorderRect.Width()) : 0;
+			tab->tabOffset = (uint32)std::max(0.0f, location);
+		}
 		else {
 			tab->tabOffset = tab->tabRect.IsValid() ? (uint32)std::max(0.0f,
 				tab->tabRect.left - fBorderRect.left) : 0;
@@ -785,6 +806,15 @@ void
 StyleDecorator::GetRoundedShape(std::vector<Decorator::ShapeRect>& shape) const
 {
 	GetShape(shape);
+
+	// A bordered panel that asks for it is rounded as with other decorators,
+	// whatever the style does with bordered windows.
+	if (fTopTab->look == B_BORDERED_WINDOW_LOOK
+		&& (fTopTab->flags & B_ROUNDED_WINDOW) != 0) {
+		RoundedDecorator::RoundShape(shape, fTopTab->look, fTopTab->flags,
+			const_cast<StyleDecorator*>(this)->GetDesktop(), 0, 0);
+		return;
+	}
 	if (!_HasStyle() || !_StyleHas(offsetof(decor_style, rounded_shape)
 			+ sizeof(fStyle->rounded_shape))
 		|| fStyle->rounded_shape == NULL) {

@@ -289,8 +289,10 @@ BMenuField::BMenuField(BMessage* data)
 	if (data->FindInt32("_align", &align) == B_OK)
 		SetAlignment((alignment)align);
 
-	if (!BUnarchiver::IsArchiveManaged(data))
-		_InitMenuBar(data);
+	// For a managed archive, this makes a menu bar that AllUnarchived()
+	// replaces with the archived one. The unarchiver does not call it when
+	// unarchiving fails, but instantiate_object() returns the field anyway.
+	_InitMenuBar(data);
 
 	unarchiver.Finish();
 }
@@ -378,11 +380,24 @@ BMenuField::AllUnarchived(const BMessage* from)
 {
 	BUnarchiver unarchiver(from);
 
-	status_t err = B_OK;
-	if ((err = BView::AllUnarchived(from)) != B_OK)
-		return err;
+	// Remove the menu bar the archive constructor made, with its menu, so
+	// that the archived one is found.
+	if (fMenuBar != NULL) {
+		RemoveChild(fMenuBar);
+		delete fMenuBar;
+		fMenuBar = NULL;
+		fMenu = NULL;
+		// _InitMenuBar() takes "_disable" again: SetEnabled() would not
+		// disable the new menu bar if this still said disabled
+		fEnabled = true;
+	}
 
+	// Make the menu bar even when this fails: instantiate_object() returns
+	// the menu field anyway, and most methods use it.
+	status_t err = BView::AllUnarchived(from);
 	_InitMenuBar(from);
+	if (err != B_OK)
+		return err;
 
 	if (unarchiver.IsInstantiated(kMenuBarItemField)) {
 		MenuBarLayoutItem*& menuItem = fLayoutData->menu_bar_layout_item;
@@ -1153,6 +1168,13 @@ BMenuField::_MenuTask()
 			return 0;
 
 		tracking = fMenuBar->fTracking;
+		if (!tracking && fMouseDownFilter->Looper() != NULL) {
+			// MouseUp() removes the filter only if the mouse up reaches us:
+			// after a quick click it can arrive before the menu opened, and
+			// go to the menu bar. Left there, the filter would drop every
+			// further click in the window.
+			Window()->RemoveCommonFilter(fMouseDownFilter);
+		}
 
 		UnlockLooper();
 	} while (tracking);
@@ -1244,16 +1266,30 @@ BMenuField::_InitMenuBar(const BMessage* archive)
 	if (archive->FindBool("be:fixeds", &fixed) == B_OK)
 		fFixedSizeMB = fixed;
 
-	fMenuBar = (BMenuBar*)FindView("_mc_mb_");
+	// The archive may come from another team: the view of that name may be
+	// something else than a menu bar. Only a child counts: FindView() would
+	// also find the menu bar of a menu field in a child, which that field
+	// replaces in its AllUnarchived().
+	fMenuBar = NULL;
+	for (int32 i = 0; BView* child = ChildAt(i); i++) {
+		if (child->Name() != NULL && strcmp(child->Name(), "_mc_mb_") == 0) {
+			fMenuBar = dynamic_cast<BMenuBar*>(child);
+			break;
+		}
+	}
 	if (fMenuBar == NULL) {
+		// adds the menu to the new menu bar
 		_InitMenuBar(new BMenu(""), BRect(0, 0, 100, 15), fFixedSizeMB);
 		InitObject2();
 	} else {
 		fMenuBar->AddFilter(new _BMCFilter_(this, B_MOUSE_DOWN));
 			// this is normally done in InitObject2()
-	}
 
-	_AddMenu(fMenuBar->SubmenuAt(0));
+		// the archived menu bar has its menu already
+		fMenu = fMenuBar->SubmenuAt(0);
+		if (fMenu != NULL)
+			InitMenu(fMenu);
+	}
 
 	bool disable;
 	if (archive->FindBool("_disable", &disable) == B_OK)
@@ -1416,12 +1452,19 @@ BMenuField::LabelLayoutItem::LabelLayoutItem(BMessage* from)
 	fFrame()
 {
 	from->FindRect(kFrameField, &fFrame);
+
+	// The control sets fParent in its AllUnarchived(). The archive can
+	// come from another team and name this item without its control:
+	// the items then stay hidden and take no space.
 }
 
 
 BRect
 BMenuField::LabelLayoutItem::FrameInParent() const
 {
+	if (fParent == NULL)
+		return fFrame;
+
 	return fFrame.OffsetByCopy(-fParent->Frame().left, -fParent->Frame().top);
 }
 
@@ -1429,7 +1472,7 @@ BMenuField::LabelLayoutItem::FrameInParent() const
 bool
 BMenuField::LabelLayoutItem::IsVisible()
 {
-	return !fParent->IsHidden(fParent);
+	return fParent != NULL && !fParent->IsHidden(fParent);
 }
 
 
@@ -1451,7 +1494,8 @@ void
 BMenuField::LabelLayoutItem::SetFrame(BRect frame)
 {
 	fFrame = frame;
-	fParent->_UpdateFrame();
+	if (fParent != NULL)
+		fParent->_UpdateFrame();
 }
 
 
@@ -1472,6 +1516,9 @@ BMenuField::LabelLayoutItem::View()
 BSize
 BMenuField::LabelLayoutItem::BaseMinSize()
 {
+	if (fParent == NULL)
+		return BSize(-1, -1);
+
 	fParent->_ValidateLayoutData();
 
 	if (fParent->Label() == NULL)
@@ -1554,6 +1601,9 @@ BMenuField::MenuBarLayoutItem::MenuBarLayoutItem(BMessage* from)
 BRect
 BMenuField::MenuBarLayoutItem::FrameInParent() const
 {
+	if (fParent == NULL)
+		return fFrame;
+
 	return fFrame.OffsetByCopy(-fParent->Frame().left, -fParent->Frame().top);
 }
 
@@ -1561,7 +1611,7 @@ BMenuField::MenuBarLayoutItem::FrameInParent() const
 bool
 BMenuField::MenuBarLayoutItem::IsVisible()
 {
-	return !fParent->IsHidden(fParent);
+	return fParent != NULL && !fParent->IsHidden(fParent);
 }
 
 
@@ -1583,7 +1633,8 @@ void
 BMenuField::MenuBarLayoutItem::SetFrame(BRect frame)
 {
 	fFrame = frame;
-	fParent->_UpdateFrame();
+	if (fParent != NULL)
+		fParent->_UpdateFrame();
 }
 
 
@@ -1604,6 +1655,9 @@ BMenuField::MenuBarLayoutItem::View()
 BSize
 BMenuField::MenuBarLayoutItem::BaseMinSize()
 {
+	if (fParent == NULL)
+		return BSize(-1, -1);
+
 	fParent->_ValidateLayoutData();
 
 	BSize size = fParent->fLayoutData->menu_bar_min;

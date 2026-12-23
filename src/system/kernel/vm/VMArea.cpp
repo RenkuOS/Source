@@ -140,7 +140,9 @@ VMArea::Unwire(VMAreaWiredRange* range)
 
 	Must balance a previous Wire() call. The first implicit range with matching
 	\a base, \a size, and \a writable attributes is removed and returned. It's
-	waiters are woken up as well.
+	waiters are woken up as well. A range that lock_memory_etc() is still
+	wiring is skipped: it belongs to another thread's lock_memory_etc() of the
+	same range, which still uses it. The caller's own range is complete.
 	The area's top cache must be locked.
 */
 VMAreaWiredRange*
@@ -148,8 +150,8 @@ VMArea::Unwire(addr_t base, size_t size, bool writable)
 {
 	for (VMAreaWiredRangeList::ConstIterator it = fWiredRanges.GetIterator();
 			VMAreaWiredRange* range = it.Next();) {
-		if (range->implicit && range->base == base && range->size == size
-				&& range->writable == writable) {
+		if (range->implicit && !range->wiringInProgress && range->base == base
+				&& range->size == size && range->writable == writable) {
 			Unwire(range);
 			return range;
 		}

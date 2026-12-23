@@ -10,6 +10,7 @@
 #include <util/AutoLock.h>
 #include <ByteOrder.h>
 
+#include <arpa/inet.h>
 #include <net/if_types.h>
 #include <net/if_dl.h>
 #include <net/if.h>
@@ -280,7 +281,7 @@ add_to(KPPPInterface& mainInterface, KPPPInterface *subInterface,
 	driver_parameter *settings, ppp_module_key_type type)
 {
 	if (mainInterface.Mode() != PPP_CLIENT_MODE || type != PPP_DEVICE_KEY_TYPE)
-		return B_ERROR;
+		return false;
 
 	PPPoEDevice *device;
 	bool success;
@@ -310,7 +311,7 @@ control(uint32 op, void *data, size_t length)
 
 			net_device *current = NULL; // get_interfaces();
 			for (; current; current = NULL) {
-				if (current->type == IFT_ETHER && current->name) {
+				if (current->type == IFT_ETHER) {
 					if (position + strlen(current->name) + 1 > length)
 						return B_NO_MEMORY;
 

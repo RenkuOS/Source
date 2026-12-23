@@ -422,11 +422,13 @@ public:
 			if (status == B_OK) {
 				fCache->_SwapBlockBuild(fPageIndex, fSlotIndex, 1);
 			} else {
+				// Free the slot before giving back its reservation, so that
+				// the reservation never exceeds the free slots.
+				swap_slot_dealloc(fSlotIndex, 1);
+
 				AutoLocker<VMCache> locker(fCache);
 				fCache->fAllocatedSwapSize -= B_PAGE_SIZE;
-				locker.Unlock();
-
-				swap_slot_dealloc(fSlotIndex, 1);
+				fCache->_ReleaseUnusedSwapReservation();
 			}
 		}
 
@@ -451,6 +453,31 @@ VMAnonymousCache::~VMAnonymousCache()
 	fNoSwapPages = NULL;
 
 	_FreeSwapPageRange(virtual_base, virtual_end, false);
+
+	if (fAllocatedSwapSize > 0) {
+		// Pages that were busy when the cache shrank, or whose swap write
+		// finished after they had been removed, can leave swap slots outside
+		// [virtual_base, virtual_end). Free those too, or the reservation
+		// given back below would no longer cover them.
+		WriteLocker locker(sSwapHashLock);
+		SwapHashTable::Iterator it = sSwapHashTable.GetIterator();
+		while (swap_block* swapBlock = it.Next()) {
+			if (swapBlock->key.cache != this)
+				continue;
+
+			for (uint32 i = 0; i < SWAP_BLOCK_PAGES; i++) {
+				if (swapBlock->swap_slots[i] == SWAP_SLOT_NONE)
+					continue;
+				swap_slot_dealloc(swapBlock->swap_slots[i], 1);
+				fAllocatedSwapSize -= B_PAGE_SIZE;
+			}
+
+			sSwapHashTable.RemoveUnchecked(swapBlock);
+			object_cache_free(sSwapBlockCache, swapBlock,
+				CACHE_DONT_WAIT_FOR_MEMORY | CACHE_DONT_LOCK_KERNEL_SPACE);
+		}
+	}
+
 	swap_space_unreserve(fReservedSwapSize);
 	vm_unreserve_memory_or_swap(fCommittedSize);
 }
@@ -577,6 +604,24 @@ VMAnonymousCache::_FreeSwapPageRange(off_t fromOffset, off_t toOffset,
 			swapBlock = NULL;
 		}
 	}
+
+	_ReleaseUnusedSwapReservation();
+}
+
+
+/*!	Gives the part of this cache's swap space reservation that is not backing
+	an allocated swap slot back to the global pool, so that other caches can
+	use it. Must be called whenever swap slots of this cache are freed.
+	The cache must be locked.
+*/
+void
+VMAnonymousCache::_ReleaseUnusedSwapReservation()
+{
+	if (fReservedSwapSize <= fAllocatedSwapSize)
+		return;
+
+	swap_space_unreserve(fReservedSwapSize - fAllocatedSwapSize);
+	fReservedSwapSize = fAllocatedSwapSize;
 }
 
 
@@ -837,6 +882,11 @@ VMAnonymousCache::Read(off_t offset, const generic_io_vec* vecs, size_t count,
 
 	for (uint32 i = 0, j = 0; i < count; i = j) {
 		swap_addr_t startSlotIndex = _SwapBlockGetAddress(pageIndex + i);
+		if (startSlotIndex == SWAP_SLOT_NONE) {
+			// The page has been moved to another cache (Adopt()) since the
+			// caller found it in swap.
+			return B_ENTRY_NOT_FOUND;
+		}
 		for (j = i + 1; j < count; j++) {
 			swap_addr_t slotIndex = _SwapBlockGetAddress(pageIndex + j);
 			if (slotIndex != startSlotIndex + j - i)
@@ -885,10 +935,11 @@ VMAnonymousCache::Write(off_t offset, const generic_io_vec* vecs, size_t count,
 	off_t totalSize = totalPages * B_PAGE_SIZE;
 	if ((fAllocatedSwapSize + totalSize) > fReservedSwapSize) {
 		// Reserve swap space for these pages.
-		const off_t difference = fReservedSwapSize - (fAllocatedSwapSize + totalSize);
+		const off_t difference = (fAllocatedSwapSize + totalSize) - fReservedSwapSize;
 		const off_t reserved = swap_space_reserve(difference);
 		if (reserved != difference) {
 			swap_space_unreserve(reserved);
+			_ReleaseUnusedSwapReservation();
 			return B_ERROR;
 		}
 
@@ -932,11 +983,11 @@ VMAnonymousCache::Write(off_t offset, const generic_io_vec* vecs, size_t count,
 			status_t status = vfs_write_pages(swapFile->vnode, swapFile->cookie,
 				pos, vector, 1, flags, &length);
 			if (status != B_OK) {
+				swap_slot_dealloc(slotIndex, n);
+
 				locker.Lock();
 				fAllocatedSwapSize -= (off_t)pagesLeft * B_PAGE_SIZE;
-				locker.Unlock();
-
-				swap_slot_dealloc(slotIndex, n);
+				_ReleaseUnusedSwapReservation();
 				return status;
 			}
 
@@ -993,11 +1044,11 @@ VMAnonymousCache::WriteAsync(off_t offset, const generic_io_vec* vecs,
 		: new(std::nothrow) WriteCallback(this, _callback);
 	if (callback == NULL) {
 		if (newSlot) {
+			swap_slot_dealloc(slotIndex, 1);
+
 			AutoLocker<VMCache> locker(this);
 			fAllocatedSwapSize -= B_PAGE_SIZE;
-			locker.Unlock();
-
-			swap_slot_dealloc(slotIndex, 1);
+			_ReleaseUnusedSwapReservation();
 		}
 		_callback->IOFinished(B_NO_MEMORY, true, 0);
 		return B_NO_MEMORY;
@@ -1071,9 +1122,12 @@ VMAnonymousCache::Fault(struct VMAddressSpace* aspace, off_t offset)
 				return B_BAD_HANDLER;
 
 			// try to commit additional memory
-			int priority = aspace == VMAddressSpace::Kernel()
-				? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER;
-			if (vm_try_reserve_memory_or_swap(B_PAGE_SIZE, priority, 0) != B_OK) {
+			// A user fault waits for the OOM killer to make room, as
+			// creating an area does.
+			const bool kernel = aspace == VMAddressSpace::Kernel();
+			int priority = kernel ? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER;
+			if (vm_try_reserve_memory_or_swap(B_PAGE_SIZE, priority,
+					kernel ? 0 : 1000000) != B_OK) {
 				dprintf("%p->VMAnonymousCache::Fault(): Failed to "
 					"reserve %d bytes of RAM.\n", this, (int)B_PAGE_SIZE);
 				return B_NO_MEMORY;
@@ -1369,27 +1423,41 @@ VMAnonymousCache::_MergeSwapPages(VMAnonymousCache* source)
 			// block.
 			object_cache_free(sSwapBlockCache, sourceSwapBlock,
 				CACHE_DONT_WAIT_FOR_MEMORY | CACHE_DONT_LOCK_KERNEL_SPACE);
-		} else if (swapBlock == NULL) {
-			// We need to take over some of the source's swap pages and there's
-			// no swap block in the consumer cache. Just take over the source
-			// swap block.
-			sourceSwapBlock->key.cache = this;
-			locker.Lock();
-			sSwapHashTable.InsertUnchecked(sourceSwapBlock);
-			locker.Unlock();
 		} else {
-			// We need to take over some of the source's swap pages and there's
-			// already a swap block in the consumer cache. Copy the respective
-			// swap addresses and discard the source swap block.
-			for (uint32 i = 0; i < SWAP_BLOCK_PAGES; i++) {
-				if (sourceSwapBlock->swap_slots[i] != SWAP_SLOT_NONE)
-					swapBlock->swap_slots[i] = sourceSwapBlock->swap_slots[i];
-			}
+			// We need to take over some of the source's swap pages. Look the
+			// consumer's block up again: a swap write that finished since
+			// may have created it.
+			locker.Lock();
+			swapBlock = sSwapHashTable.Lookup(key);
+			if (swapBlock == NULL) {
+				// Just take over the source swap block.
+				sourceSwapBlock->key.cache = this;
+				sSwapHashTable.InsertUnchecked(sourceSwapBlock);
+			} else {
+				// Copy the respective swap addresses and discard the source
+				// swap block. The copied slots must be counted, or the block
+				// is freed while they are still in use.
+				for (uint32 i = 0; i < SWAP_BLOCK_PAGES; i++) {
+					swap_addr_t slotIndex = sourceSwapBlock->swap_slots[i];
+					if (slotIndex == SWAP_SLOT_NONE)
+						continue;
+					if (swapBlock->swap_slots[i] != SWAP_SLOT_NONE) {
+						swap_slot_dealloc(slotIndex, 1);
+						fAllocatedSwapSize -= B_PAGE_SIZE;
+						continue;
+					}
+					swapBlock->swap_slots[i] = slotIndex;
+					swapBlock->used++;
+				}
 
-			object_cache_free(sSwapBlockCache, sourceSwapBlock,
-				CACHE_DONT_WAIT_FOR_MEMORY | CACHE_DONT_LOCK_KERNEL_SPACE);
+				object_cache_free(sSwapBlockCache, sourceSwapBlock,
+					CACHE_DONT_WAIT_FOR_MEMORY | CACHE_DONT_LOCK_KERNEL_SPACE);
+			}
+			locker.Unlock();
 		}
 	}
+
+	_ReleaseUnusedSwapReservation();
 }
 
 
@@ -1557,7 +1625,8 @@ swap_file_delete(const char* path)
 	if (swapFile->bmp->free_slots < swapFileSize)
 		return B_ERROR;
 
-	if (vm_try_reserve_memory_or_swap(swapFileSize, VM_PRIORITY_SYSTEM, 5 * 1000 * 1000) != B_OK)
+	if (vm_try_reserve_memory_or_swap(swapFileSize * B_PAGE_SIZE, VM_PRIORITY_SYSTEM,
+			5 * 1000 * 1000) != B_OK)
 		return B_NO_MEMORY;
 
 	sSwapFileList.Remove(swapFile);
@@ -1812,6 +1881,7 @@ swap_free_page_swap_space(vm_page* page)
 
 	swap_slot_dealloc(slotIndex, 1);
 	cache->fAllocatedSwapSize -= B_PAGE_SIZE;
+	cache->_ReleaseUnusedSwapReservation();
 	cache->_SwapBlockFree(page->cache_offset, 1);
 
 	return true;

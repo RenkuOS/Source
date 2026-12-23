@@ -14,10 +14,10 @@
 
 #define PCI_VERBOSE	1
 #if defined(__i386__) || defined(__x86_64__)
-// enabling it makes the pci bus_manager binary about 1MB
-// some other platforms have issues with floppy image size...
+// Enabling it adds the PCI name table and makes the pci bus_manager binary
+// about 2.5MB. The module is on the boot floppy, which has no room for it.
 // TODO: Move this define to BuildSetup?
-#define USE_PCI_HEADER 1
+#define USE_PCI_HEADER 0
 #endif
 
 #if USE_PCI_HEADER

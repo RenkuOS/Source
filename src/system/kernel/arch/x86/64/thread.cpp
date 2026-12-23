@@ -79,6 +79,11 @@ arch_thread gInitialState _ALIGNED(64);
 extern uint64 gFPUSaveLength;
 extern bool gHasXsave;
 extern bool gHasXsavec;
+extern uint64 gXsaveMask;
+
+// MXCSR bits the CPU supports, and the XSAVE header format of the kernel.
+static uint32 sMxcsrMask = 0xffbf;
+static uint64 sXcompBv = 0;
 
 
 void
@@ -572,6 +577,26 @@ arch_thread_control(const char* subsystem, uint32 function, void* buffer,
 //	#pragma mark -
 
 
+/*!	The kernel restores the user FPU state with FXRSTOR or XRSTOR, which
+	fault in kernel mode on reserved MXCSR bits and on a bad XSAVE header.
+	Keeps only what the CPU accepts in a state that came from userland.
+*/
+void
+x86_64_sanitize_user_fpu_state(void* state)
+{
+	savefpu* fpuState = (savefpu*)state;
+	fpuState->fp_fxsave.mxcsr &= sMxcsrMask;
+	if (gFPUSaveLength > offsetof(savefpu, fp_xstate)) {
+		fpuState->fp_xstate.xcomp_bv = sXcompBv;
+		fpuState->fp_xstate.bv &= gXsaveMask;
+		if (sXcompBv != 0)
+			fpuState->fp_xstate.bv &= sXcompBv;
+		memset(fpuState->fp_xstate._reserved, 0,
+			sizeof(fpuState->fp_xstate._reserved));
+	}
+}
+
+
 status_t
 arch_thread_init(kernel_args* args)
 {
@@ -609,6 +634,13 @@ arch_thread_init(kernel_args* args)
 
 	// FNINIT does not affect MXCSR or data registers, so we reset them in the state.
 	savefpu* initialState = ((savefpu*)&gInitialState.user_fpu_state);
+
+	// Remember which MXCSR bits the CPU supports (0 means the default mask)
+	// and the XSAVE header format, to check the state userland gives back.
+	sMxcsrMask = initialState->fp_fxsave.mxcsr_mask;
+	if (sMxcsrMask == 0)
+		sMxcsrMask = 0xffbf;
+	sXcompBv = initialState->fp_xstate.xcomp_bv;
 	initialState->fp_fxsave.mxcsr = 0x1F80; // __INITIAL_MXCSR__
 	memset(initialState->fp_fxsave.fp, 0, sizeof(initialState->fp_fxsave.fp));
 	memset(initialState->fp_fxsave.xmm, 0, sizeof(initialState->fp_fxsave.xmm));
@@ -826,6 +858,13 @@ arch_setup_signal_frame(Thread* thread, struct sigaction* action,
 	uint8* userStack = get_signal_stack(thread, frame, action,
 		sizeof(*signalFrameData) + sizeof(frame->ip));
 
+	// The stack pointer comes from userland, and user_memcpy() also copies
+	// to kernel addresses, so the frame must be checked to be in userland.
+	if (!is_user_address_range(userStack,
+			sizeof(*signalFrameData) + sizeof(frame->ip))) {
+		return B_BAD_ADDRESS;
+	}
+
 	signal_frame_data* userSignalFrameData
 		= (signal_frame_data*)(userStack + sizeof(frame->ip));
 
@@ -964,6 +1003,7 @@ arch_restore_signal_frame(struct signal_frame_data* signalFrameData)
 
 	memcpy(thread->arch_info.user_fpu_state,
 		(void*)&signalFrameData->context.uc_mcontext.fpu, min_c(gFPUSaveLength, sizeof(savefpu)));
+	x86_64_sanitize_user_fpu_state(thread->arch_info.user_fpu_state);
 	frame->fpu = &thread->arch_info.user_fpu_state;
 
 	// The syscall return code overwrites frame->ax with the return value of

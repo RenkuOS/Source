@@ -568,7 +568,17 @@ Journal::ReplayLog()
 {
 	// TODO: this logic won't work whenever the size of the pending transaction
 	//	equals the size of the log (happens with the original BFS only)
-	if (fVolume->LogStart() == fVolume->LogEnd())
+	// Older versions could store a log end equal to the log size (when an
+	// entry ended exactly at the end of the log), so compare positions
+	// modulo the log size.
+	if (fLogSize == 0) {
+		// Only a damaged or crafted disk has a log of zero blocks; it can
+		// neither be replayed nor written. Volume::Mount() then mounts the
+		// volume read-only.
+		return B_BAD_DATA;
+	}
+	int32 logEnd = fVolume->LogEnd() % fLogSize;
+	if ((int32)(fVolume->LogStart() % fLogSize) == logEnd)
 		return B_OK;
 
 	INFORM(("Replay log, disk was not correctly unmounted...\n"));
@@ -581,11 +591,11 @@ Journal::ReplayLog()
 	if (fVolume->IsReadOnly())
 		return B_READ_ONLY_DEVICE;
 
-	int32 start = fVolume->LogStart();
+	int32 start = fVolume->LogStart() % fLogSize;
 	int32 lastStart = -1;
 	while (true) {
 		// stop if the log is completely flushed
-		if (start == fVolume->LogEnd())
+		if (start == logEnd)
 			break;
 
 		if (start == lastStart) {
@@ -604,9 +614,16 @@ Journal::ReplayLog()
 	}
 
 	PRINT(("replaying worked fine!\n"));
-	fVolume->SuperBlock().log_start = HOST_ENDIAN_TO_BFS_INT64(
-		fVolume->LogEnd());
-	fVolume->LogStart() = HOST_ENDIAN_TO_BFS_INT64(fVolume->LogEnd());
+
+	// The replayed blocks must be on disk before the log is marked as empty,
+	// or a crash could lose them without another replay. If that call fails,
+	// we can't do anything about it anyway.
+	ioctl(fVolume->Device(), B_FLUSH_DRIVE_CACHE);
+
+	fVolume->SuperBlock().log_start = HOST_ENDIAN_TO_BFS_INT64(logEnd);
+	fVolume->SuperBlock().log_end = HOST_ENDIAN_TO_BFS_INT64(logEnd);
+	fVolume->LogStart() = logEnd;
+	fVolume->LogEnd() = logEnd;
 	fVolume->SuperBlock().flags = HOST_ENDIAN_TO_BFS_INT32(
 		SUPER_BLOCK_DISK_CLEAN);
 
@@ -630,7 +647,7 @@ Journal::CurrentTransactionSize() const
 bool
 Journal::CurrentTransactionTooLarge() const
 {
-	return CurrentTransactionSize() > fLogSize;
+	return CurrentTransactionSize() >= fLogSize;
 }
 
 
@@ -651,6 +668,15 @@ Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
 	Journal* journal = logEntry->GetJournal();
 	disk_super_block& superBlock = journal->fVolume->SuperBlock();
 	bool update = false;
+
+	// The blocks of this transaction have been written back in place, but
+	// may still sit in the drive's cache. They must be on disk before the
+	// log start moves past the entry, or a crash could leave a transaction
+	// that is neither replayed nor complete on disk. The flush is done
+	// before taking fEntriesLock, so that it does not hold up new log
+	// entries; if this entry is not the first one, the log start does not
+	// move now, and the flush of the first one covers these blocks again.
+	ioctl(journal->fVolume->Device(), B_FLUSH_DRIVE_CACHE);
 
 	// Set log_start pointer if possible...
 
@@ -673,11 +699,10 @@ Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
 
 	journal->fUsed -= logEntry->Length();
 	journal->fEntries.Remove(logEntry);
-	mutex_unlock(&journal->fEntriesLock);
-
-	delete logEntry;
 
 	// update the superblock, and change the disk's state, if necessary
+	// (still under fEntriesLock, so that this cannot interleave with
+	// _WriteTransactionToLog() publishing a new entry)
 
 	if (update) {
 		if (superBlock.log_start == superBlock.log_end)
@@ -691,6 +716,9 @@ Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
 
 		journal->fVolume->LogStart() = superBlock.LogStart();
 	}
+	mutex_unlock(&journal->fEntriesLock);
+
+	delete logEntry;
 }
 
 
@@ -732,11 +760,12 @@ Journal::_WriteTransactionToLog()
 
 	bool detached = false;
 
-	if (_TransactionSize() > fLogSize) {
-		// The current transaction won't fit into the log anymore, try to
+	if (_TransactionSize() >= fLogSize) {
+		// The current transaction won't fit into the log anymore (an entry
+		// must leave at least one block free, see below), try to
 		// detach the current sub-transaction
 		if (_HasSubTransaction() && cache_blocks_in_main_transaction(
-				fVolume->BlockCache(), fTransactionID) < (int32)fLogSize) {
+				fVolume->BlockCache(), fTransactionID) < (int32)fLogSize - 1) {
 			detached = true;
 		} else {
 			// We created a transaction larger than one we can write back to
@@ -787,10 +816,12 @@ Journal::_WriteTransactionToLog()
 	}
 
 	// If necessary, flush the log, so that we have enough space for this
-	// transaction
-	if (runArrays.LogEntryLength() > FreeLogBlocks()) {
+	// transaction. The entry must not fill the log completely: the log end
+	// would then equal the log start, which means "empty", so a crash would
+	// replay nothing, and later entries would overwrite pending ones.
+	if (runArrays.LogEntryLength() >= FreeLogBlocks()) {
 		cache_sync_transaction(fVolume->BlockCache(), fTransactionID);
-		if (runArrays.LogEntryLength() > FreeLogBlocks()) {
+		if (runArrays.LogEntryLength() >= FreeLogBlocks()) {
 			panic("no space in log after sync (%ld for %ld blocks)!",
 				(long)FreeLogBlocks(), (long)runArrays.LogEntryLength());
 		}
@@ -867,6 +898,10 @@ Journal::_WriteTransactionToLog()
 		logStart = logPosition % fLogSize;
 	}
 
+	// An entry can end exactly at the end of the log; the next one, and so
+	// the log end, then starts at the beginning of the log.
+	logPosition %= fLogSize;
+
 	LogEntry* logEntry = new(std::nothrow) LogEntry(this, fVolume->LogEnd(),
 		runArrays.LogEntryLength());
 	if (logEntry == NULL) {
@@ -878,7 +913,22 @@ Journal::_WriteTransactionToLog()
 	logEntry->SetTransactionID(fTransactionID);
 #endif
 
-	// Update the log end pointer in the superblock
+	// The log entry must be on disk before the superblock points to it,
+	// or a crash could leave a log end that covers garbage, which would then
+	// be "replayed". If that call fails, we can't do anything about it anyway.
+	ioctl(fVolume->Device(), B_FLUSH_DRIVE_CACHE);
+
+	// Update the log end pointer in the superblock. Add the entry to the
+	// list at the same time, under the lock _TransactionWritten() holds: it
+	// moves the log start to the next listed entry, or to the log end if
+	// there is none, so the entry must never be missing from the list once
+	// the log end includes it, or the log start could skip over it.
+	// Holding the lock also keeps the superblock writes from both places
+	// from overlapping.
+
+	mutex_lock(&fEntriesLock);
+	fEntries.Add(logEntry);
+	fUsed += logEntry->Length();
 
 	fVolume->SuperBlock().flags = SUPER_BLOCK_DISK_DIRTY;
 	fVolume->SuperBlock().log_end = HOST_ENDIAN_TO_BFS_INT64(logPosition);
@@ -887,26 +937,21 @@ Journal::_WriteTransactionToLog()
 
 	fVolume->LogEnd() = logPosition;
 	T(LogEntry(logEntry, fVolume->LogEnd(), true));
+	mutex_unlock(&fEntriesLock);
 
-	// We need to flush the drives own cache here to ensure
-	// disk consistency.
-	// If that call fails, we can't do anything about it anyway
+	// The superblock must be on disk before any block of this transaction
+	// is written back in place (that can start once it has ended).
 	ioctl(fVolume->Device(), B_FLUSH_DRIVE_CACHE);
 
 	// at this point, we can finally end the transaction - we're in
 	// a guaranteed valid state
-
-	mutex_lock(&fEntriesLock);
-	fEntries.Add(logEntry);
-	fUsed += logEntry->Length();
-	mutex_unlock(&fEntriesLock);
 
 	if (detached) {
 		fTransactionID = cache_detach_sub_transaction(fVolume->BlockCache(),
 			fTransactionID, _TransactionWritten, logEntry);
 		fUnwrittenTransactions = 1;
 
-		if (status == B_OK && _TransactionSize() > fLogSize) {
+		if (status == B_OK && _TransactionSize() >= fLogSize) {
 			// If the transaction is too large after writing, there is no way to
 			// recover, so let this transaction fail.
 			dprintf("transaction too large (%d blocks, log size %d)!\n",
@@ -1108,7 +1153,7 @@ Journal::_TransactionDone(bool success)
 	if (size < fMaxTransactionSize) {
 		// Flush the log from time to time, so that we have enough space
 		// for this transaction
-		if (size > FreeLogBlocks())
+		if (size >= FreeLogBlocks())
 			cache_sync_transaction(fVolume->BlockCache(), fTransactionID);
 
 		fUnwrittenTransactions++;
@@ -1116,6 +1161,28 @@ Journal::_TransactionDone(bool success)
 	}
 
 	return _WriteTransactionToLog();
+}
+
+
+/*!	Takes over the volume's new journal size; the journal must be locked
+	and empty.
+*/
+void
+Journal::LogResized()
+{
+	fLogSize = fVolume->Log().Length();
+	fMaxTransactionSize = fLogSize / 2 - 5;
+}
+
+
+/*!	Returns whether every log entry has been written back and freed, so
+	that the log holds nothing a replay would need.
+*/
+bool
+Journal::IsEmpty()
+{
+	MutexLocker _(fEntriesLock);
+	return fEntries.IsEmpty() && fVolume->LogStart() == fVolume->LogEnd();
 }
 
 

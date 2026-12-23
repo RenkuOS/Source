@@ -24,6 +24,7 @@
  */
 
 #ifndef GFX_8_0_ENUM_H
+#define GFX_8_0_ENUM_H
 
 typedef enum SurfaceNumber {
 	NUMBER_UNORM                                     = 0x0,
