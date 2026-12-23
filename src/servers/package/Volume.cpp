@@ -1142,14 +1142,19 @@ Volume::_InitLatestStateFromActivatedPackages()
 			RETURN_ERROR(B_BAD_DATA);
 		}
 
+		// A missing package means a commit was cut short. packagefs then
+		// activates every package in the directory, so we must assume the
+		// same, or the next activation file would leave out the packages the
+		// cut-short commit had already moved in.
 		Package* package = fLatestState->FindPackage(packageName);
-		if (package != NULL) {
-			fLatestState->SetPackageActive(package, true);
-			fChangeCount++;
-		} else {
+		if (package == NULL) {
 			WARN("Package \"%s\" from activation file not in packages "
 				"directory.\n", packageName);
+			RETURN_ERROR(B_ENTRY_NOT_FOUND);
 		}
+
+		fLatestState->SetPackageActive(package, true);
+		fChangeCount++;
 
 		packageName = packageNameEnd + 1;
 	}
