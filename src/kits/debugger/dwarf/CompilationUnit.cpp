@@ -7,6 +7,8 @@
 
 #include "CompilationUnit.h"
 
+#include <string.h>
+
 #include <new>
 
 #include "DebugInfoEntries.h"
@@ -16,12 +18,14 @@
 struct CompilationUnit::File {
 	BString		fileName;
 	const char*	dirName;
+	int32		canonicalIndex;
 
 
 	File(const char* fileName, const char* dirName)
 		:
 		fileName(fileName),
-		dirName(dirName)
+		dirName(dirName),
+		canonicalIndex(-1)
 	{
 	}
 };
@@ -37,7 +41,8 @@ CompilationUnit::CompilationUnit(off_t headerOffset, off_t contentOffset,
 	fAddressRanges(NULL),
 	fDirectories(10),
 	fFiles(10),
-	fLineNumberProgram(addressSize, isBigEndian)
+	fLineNumberProgram(addressSize, isBigEndian),
+	fFirstFileNumber(1)
 {
 }
 
@@ -113,6 +118,19 @@ CompilationUnit::AddFile(const char* fileName, int32 dirIndex)
 		return false;
 	}
 
+	// The first entry for the same path: a DWARF 5 table lists the unit's
+	// own source file as file 0 and may list it again, and GCC 13 lists it
+	// twice in older tables too when it is given with its directory: once
+	// with the directory in the name and once without.
+	int32 count = fFiles.CountItems();
+	file->canonicalIndex = count - 1;
+	for (int32 i = 0; i < count - 1; i++) {
+		if (_IsSameFile(fFiles.ItemAt(i), file)) {
+			file->canonicalIndex = i;
+			break;
+		}
+	}
+
 	return true;
 }
 
@@ -134,6 +152,48 @@ CompilationUnit::FileAt(int32 index, const char** _directory) const
 	}
 
 	return NULL;
+}
+
+
+const char*
+CompilationUnit::FileForNumber(int64 number, const char** _directory) const
+{
+	if (number < fFirstFileNumber
+		|| number - fFirstFileNumber >= fFiles.CountItems()) {
+		return NULL;
+	}
+
+	return FileAt(number - fFirstFileNumber, _directory);
+}
+
+
+int32
+CompilationUnit::CanonicalFileNumber(int32 number) const
+{
+	if (File* file = fFiles.ItemAt(number - fFirstFileNumber))
+		return file->canonicalIndex + fFirstFileNumber;
+
+	return number;
+}
+
+
+/*static*/ bool
+CompilationUnit::_IsSameFile(const File* a, const File* b)
+{
+	bool aAbsolute = a->fileName[0] == '/' || a->dirName == NULL;
+	bool bAbsolute = b->fileName[0] == '/' || b->dirName == NULL;
+	if (aAbsolute == bAbsolute) {
+		// the directories count only for relative names
+		return a->fileName == b->fileName
+			&& (aAbsolute || strcmp(a->dirName, b->dirName) == 0);
+	}
+
+	// one name includes the directory: compare the paths
+	const File* relative = aAbsolute ? b : a;
+	const File* absolute = aAbsolute ? a : b;
+	BString path;
+	path << relative->dirName << '/' << relative->fileName;
+	return path == absolute->fileName;
 }
 
 

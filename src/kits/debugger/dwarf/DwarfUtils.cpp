@@ -272,7 +272,7 @@ DwarfUtils::GetDeclarationLocation(DwarfFile* dwarfFile,
 		}
 	}
 
-	if (file == 0)
+	if (!fileSet)
 		return false;
 
 	// get the compilation unit
@@ -280,8 +280,9 @@ DwarfUtils::GetDeclarationLocation(DwarfFile* dwarfFile,
 	if (unit == NULL)
 		return false;
 
+	// (file number 0 is no file before DWARF 5, and the first one since)
 	const char* directoryName;
-	const char* fileName = unit->FileAt(file - 1, &directoryName);
+	const char* fileName = unit->FileForNumber(file, &directoryName);
 	if (fileName == NULL)
 		return false;
 

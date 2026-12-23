@@ -52,6 +52,30 @@ public:
 			bool				IsBigEndian() const { return fIsBigEndian; }
 			bool				IsDwarf64() const	{ return fIsDwarf64; }
 
+			uint16				Version() const		{ return fVersion; }
+			void				SetVersion(uint16 version)
+									{ fVersion = version; }
+
+			// DWARF 5: where the unit's part of .debug_str_offsets,
+			// .debug_addr, .debug_rnglists and .debug_loclists starts
+			// (DW_AT_str_offsets_base and friends). -1, if the unit entry
+			// doesn't say.
+			off_t				StringOffsetsBase() const
+									{ return fStringOffsetsBase; }
+			void				SetStringOffsetsBase(off_t base)
+									{ fStringOffsetsBase = base; }
+			off_t				AddressBase() const	{ return fAddressBase; }
+			void				SetAddressBase(off_t base)
+									{ fAddressBase = base; }
+			off_t				RangeListsBase() const
+									{ return fRangeListsBase; }
+			void				SetRangeListsBase(off_t base)
+									{ fRangeListsBase = base; }
+			off_t				LocationListsBase() const
+									{ return fLocationListsBase; }
+			void				SetLocationListsBase(off_t base)
+									{ fLocationListsBase = base; }
+
 			AbbreviationTable*	GetAbbreviationTable() const
 									{ return fAbbreviationTable; }
 			void				SetAbbreviationTable(
@@ -80,6 +104,11 @@ private:
 			const SourceLanguageInfo* fSourceLanguage;
 			Array<DebugInfoEntry*> fEntries;
 			Array<off_t>		fEntryOffsets;
+			off_t				fStringOffsetsBase;
+			off_t				fAddressBase;
+			off_t				fRangeListsBase;
+			off_t				fLocationListsBase;
+			uint16				fVersion;
 			uint8				fAddressSize;
 			bool				fIsBigEndian;
 			bool				fIsDwarf64;

@@ -148,6 +148,19 @@ public:
 		return false;
 	}
 
+	virtual bool GetIndirectAddress(uint64 index, target_addr_t& _address)
+	{
+		if (fUnit == NULL)
+			return false;
+
+		uint64 value;
+		if (fFile->_ReadAddressIndirect(fUnit, index, value) != B_OK)
+			return false;
+
+		_address = value;
+		return true;
+	}
+
 	virtual status_t GetCallTarget(uint64 offset, uint8 refType,
 		const void*& _block, off_t& _size)
 	{
@@ -496,11 +509,13 @@ DwarfFile::DwarfFile()
 	fDebugStringSection(NULL),
 	fDebugStrOffsetsSection(NULL),
 	fDebugRangesSection(NULL),
+	fDebugRangeListsSection(NULL),
 	fDebugLineSection(NULL),
 	fDebugLineStrSection(NULL),
 	fDebugFrameSection(NULL),
 	fEHFrameSection(NULL),
 	fDebugLocationSection(NULL),
+	fDebugLocationListsSection(NULL),
 	fDebugPublicTypesSection(NULL),
 	fDebugTypesSection(NULL),
 	fCompilationUnits(20),
@@ -530,11 +545,13 @@ DwarfFile::~DwarfFile()
 		debugInfoFile->PutSection(fDebugStringSection);
 		debugInfoFile->PutSection(fDebugStrOffsetsSection);
 		debugInfoFile->PutSection(fDebugRangesSection);
+		debugInfoFile->PutSection(fDebugRangeListsSection);
 		debugInfoFile->PutSection(fDebugLineSection);
 		debugInfoFile->PutSection(fDebugLineStrSection);
 		debugInfoFile->PutSection(fDebugFrameSection);
 		fElfFile->PutSection(fEHFrameSection);
 		debugInfoFile->PutSection(fDebugLocationSection);
+		debugInfoFile->PutSection(fDebugLocationListsSection);
 		debugInfoFile->PutSection(fDebugPublicTypesSection);
 		delete fElfFile;
 		delete fAlternateElfFile;
@@ -596,6 +613,7 @@ DwarfFile::Load(uint8 addressSize, bool isBigEndian, const BString& externalInfo
 	fDebugStringSection = debugInfoFile->GetSection(".debug_str");
 	fDebugStrOffsetsSection = debugInfoFile->GetSection(".debug_str_offsets");
 	fDebugRangesSection = debugInfoFile->GetSection(".debug_ranges");
+	fDebugRangeListsSection = debugInfoFile->GetSection(".debug_rnglists");
 	fDebugLineSection = debugInfoFile->GetSection(".debug_line");
 	fDebugLineStrSection = debugInfoFile->GetSection(".debug_line_str");
 	fDebugFrameSection = debugInfoFile->GetSection(".debug_frame");
@@ -623,6 +641,7 @@ DwarfFile::Load(uint8 addressSize, bool isBigEndian, const BString& externalInfo
 	}
 
 	fDebugLocationSection = debugInfoFile->GetSection(".debug_loc");
+	fDebugLocationListsSection = debugInfoFile->GetSection(".debug_loclists");
 	fDebugPublicTypesSection = debugInfoFile->GetSection(".debug_pubtypes");
 
 	if (fDebugInfoSection == NULL) {
@@ -668,8 +687,23 @@ DwarfFile::FinishLoading(uint8 addressSize, bool isBigEndian)
 	for (int32 i = 0; CompilationUnit* unit = fCompilationUnits.ItemAt(i);
 			i++) {
 		error = _FinishUnit(unit);
-		if (error != B_OK)
+		if (error == B_OK)
+			continue;
+
+		if (unit->Version() < 5 || error == B_NO_MEMORY)
 			return fFinishError = error;
+
+		// A DWARF 5 unit that uses something we don't read yet must not
+		// cost the image what it had before version 5 units were accepted:
+		// a file without compilation units, for which the functions come
+		// from the symbol table. Entries of other units may refer to
+		// entries of this one, so all units go.
+		WARNING("\"%s\": Failed to read DWARF 5 compilation unit at %"
+			B_PRIdOFF ": %s. Ignoring the debug info.\n", fName,
+			unit->HeaderOffset(), strerror(error));
+		fCompilationUnits.MakeEmpty();
+		fFinished = true;
+		return B_OK;
 	}
 
 	_ParsePublicTypesInfo(addressSize, isBigEndian);
@@ -720,7 +754,15 @@ DwarfFile::CompilationUnitForDIE(const DebugInfoEntry* entry) const
 TargetAddressRangeList*
 DwarfFile::ResolveRangeList(CompilationUnit* unit, uint64 offset) const
 {
-	if (unit == NULL || fDebugRangesSection == NULL)
+	if (unit == NULL)
+		return NULL;
+
+	// DWARF 5 units have their range lists in .debug_rnglists, in another
+	// format
+	if (unit->Version() >= 5)
+		return _ResolveRangeList5(unit, offset);
+
+	if (fDebugRangesSection == NULL)
 		return NULL;
 
 	if (offset >= (uint64)fDebugRangesSection->Size())
@@ -1055,11 +1097,24 @@ DwarfFile::_ParseDebugInfoSection(uint8 _addressSize, bool isBigEndian)
 			delete unit;
 			return B_NO_MEMORY;
 		}
+		unit->SetVersion(version);
 
 		// parse the debug info for the unit
 		status_t error = _ParseCompilationUnit(unit);
-		if (error != B_OK)
-			return error;
+		if (error != B_OK) {
+			if (version < 5 || error == B_NO_MEMORY)
+				return error;
+
+			// A DWARF 5 unit we cannot read ends the list of units, as any
+			// version 5 unit did before they were accepted. The file keeps
+			// what was read so far, and the functions of the rest come
+			// from the symbol table.
+			WARNING("\"%s\": Failed to read DWARF 5 compilation unit at %"
+				B_PRIdOFF ": %s. Ignoring it and the units after it.\n",
+				fName, unitHeaderOffset, strerror(error));
+			fCompilationUnits.RemoveItem(unit, true);
+			break;
+		}
 
 		dataReader.SeekAbsolute(unitLengthOffset + unitLength);
 	}
@@ -1552,25 +1607,34 @@ DwarfFile::_FinishUnit(BaseUnit* unit)
 status_t
 DwarfFile::_ReadStringIndirect(BaseUnit* unit, uint64 index, const char*& value) const
 {
-	if (fDebugStrOffsetsSection == NULL) {
-		WARNING("Invalid DW_FORM_strx*: no debug_str_offsets section!\n");
+	if (fDebugStrOffsetsSection == NULL || fDebugStringSection == NULL) {
+		WARNING("Invalid DW_FORM_strx*: no debug_str_offsets or debug_str "
+			"section!\n");
 		return B_BAD_DATA;
 	}
 
-	uint64 strOffsetsBase = unit->IsDwarf64() ? 16 : 8;
+	// The unit's table starts at DW_AT_str_offsets_base. Without the
+	// attribute it can only be the first table of the section, which
+	// follows the section's header.
+	uint64 strOffsetsBase = unit->StringOffsetsBase() >= 0
+		? (uint64)unit->StringOffsetsBase()
+		: (unit->IsDwarf64() ? 16 : 8);
 	uint64 offsetSize = unit->IsDwarf64() ? 8 : 4;
+	uint64 sectionSize = fDebugStrOffsetsSection->Size();
 
-	if (strOffsetsBase + index * offsetSize >= fDebugStrOffsetsSection->Size()) {
+	if (strOffsetsBase > sectionSize
+		|| index >= (sectionSize - strOffsetsBase) / offsetSize) {
 		WARNING("Invalid DW_FORM_strx* index: %" B_PRIu64 "\n", index);
 		return B_BAD_DATA;
 	}
 
-	const char *strOffsets = (const char*)fDebugStrOffsetsSection->Data() + strOffsetsBase;
+	DataReader reader((const uint8*)fDebugStrOffsetsSection->Data()
+			+ strOffsetsBase + index * offsetSize,
+		offsetSize, unit->AddressSize(), unit->IsBigEndian());
 	uint64 offset = unit->IsDwarf64()
-		? ((uint64*)strOffsets)[index]
-		: ((uint32*)strOffsets)[index];
+		? reader.Read<uint64>(0) : (uint64)reader.Read<uint32>(0);
 
-	if (offset >= fDebugStringSection->Size()) {
+	if (offset >= (uint64)fDebugStringSection->Size()) {
 		WARNING("Invalid DW_FORM_strx* offset: %" B_PRIu64 "\n", offset);
 		return B_BAD_DATA;
 	}
@@ -1588,22 +1652,153 @@ DwarfFile::_ReadAddressIndirect(BaseUnit* unit, uint64 index, uint64& value) con
 		return B_BAD_DATA;
 	}
 
-	uint64 addrBase = unit->IsDwarf64() ? 16 : 8;
+	// as for the string offsets: DW_AT_addr_base, or the first table
+	uint64 addrBase = unit->AddressBase() >= 0
+		? (uint64)unit->AddressBase() : (unit->IsDwarf64() ? 16 : 8);
+	uint64 sectionSize = fDebugAddressSection->Size();
 
-	if (addrBase + index * unit->AddressSize() >= fDebugAddressSection->Size()) {
+	if (addrBase > sectionSize
+		|| index >= (sectionSize - addrBase) / unit->AddressSize()) {
 		WARNING("Invalid DW_FORM_addrx* index: %" B_PRIu64 "\n", index);
 		return B_BAD_DATA;
 	}
 
-	const char *addrPtr = (const char*)fDebugAddressSection->Data()
-		+ addrBase + index * unit->AddressSize();
-
-	if (unit->AddressSize() == 8)
-		value = *(uint64*)addrPtr;
-	else
-		value = *(uint32*)addrPtr;
+	DataReader reader((const uint8*)fDebugAddressSection->Data()
+			+ addrBase + index * unit->AddressSize(),
+		unit->AddressSize(), unit->AddressSize(), unit->IsBigEndian());
+	value = reader.ReadAddress(0);
 
 	return B_OK;
+}
+
+
+/*!	Reads entry \a index of the offset table that follows the header of the
+	unit's part of .debug_rnglists or .debug_loclists (DW_FORM_rnglistx,
+	DW_FORM_loclistx) and returns the offset of the list in the section.
+	\a base is the unit's DW_AT_rnglists_base or DW_AT_loclists_base: it points
+	to the offset table, and the entries are relative to it.
+*/
+status_t
+DwarfFile::_ReadListOffsetIndirect(BaseUnit* unit, ElfSection* section,
+	off_t base, uint64 index, uint64& _offset) const
+{
+	if (section == NULL)
+		return B_BAD_DATA;
+
+	// Without the attribute it can only be the first table of the section,
+	// which follows the section's header.
+	uint64 tableBase = base >= 0
+		? (uint64)base : (unit->IsDwarf64() ? 20 : 12);
+	uint64 offsetSize = unit->IsDwarf64() ? 8 : 4;
+	uint64 sectionSize = section->Size();
+
+	if (tableBase > sectionSize
+		|| index >= (sectionSize - tableBase) / offsetSize) {
+		return B_BAD_DATA;
+	}
+
+	DataReader reader((const uint8*)section->Data() + tableBase
+			+ index * offsetSize,
+		offsetSize, unit->AddressSize(), unit->IsBigEndian());
+	uint64 offset = unit->IsDwarf64()
+		? reader.Read<uint64>(0) : (uint64)reader.Read<uint32>(0);
+
+	if (offset >= sectionSize - tableBase)
+		return B_BAD_DATA;
+
+	_offset = tableBase + offset;
+	return B_OK;
+}
+
+
+/*!	Reads the range list at \a offset in .debug_rnglists (DWARF 5).
+*/
+TargetAddressRangeList*
+DwarfFile::_ResolveRangeList5(CompilationUnit* unit, uint64 offset) const
+{
+	if (fDebugRangeListsSection == NULL
+		|| offset >= (uint64)fDebugRangeListsSection->Size()) {
+		return NULL;
+	}
+
+	TargetAddressRangeList* ranges = new(std::nothrow) TargetAddressRangeList;
+	if (ranges == NULL) {
+		ERROR("Out of memory.\n");
+		return NULL;
+	}
+	BReference<TargetAddressRangeList> rangesReference(ranges, true);
+
+	target_addr_t baseAddress = unit->AddressRangeBase();
+
+	DataReader dataReader((uint8*)fDebugRangeListsSection->Data() + offset,
+		fDebugRangeListsSection->Size() - offset, unit->AddressSize(),
+		unit->IsBigEndian());
+	while (true) {
+		uint8 kind = dataReader.Read<uint8>(0);
+		if (dataReader.HasOverflow())
+			return NULL;
+
+		uint64 start = 0;
+		uint64 end = 0;
+		switch (kind) {
+			case DW_RLE_end_of_list:
+				return rangesReference.Detach();
+			case DW_RLE_base_addressx:
+			{
+				uint64 base;
+				if (_ReadAddressIndirect(unit,
+						dataReader.ReadUnsignedLEB128(0), base) != B_OK) {
+					return NULL;
+				}
+				baseAddress = base;
+				continue;
+			}
+			case DW_RLE_startx_endx:
+				if (_ReadAddressIndirect(unit,
+						dataReader.ReadUnsignedLEB128(0), start) != B_OK
+					|| _ReadAddressIndirect(unit,
+						dataReader.ReadUnsignedLEB128(0), end) != B_OK) {
+					return NULL;
+				}
+				break;
+			case DW_RLE_startx_length:
+				if (_ReadAddressIndirect(unit,
+						dataReader.ReadUnsignedLEB128(0), start) != B_OK) {
+					return NULL;
+				}
+				end = start + dataReader.ReadUnsignedLEB128(0);
+				break;
+			case DW_RLE_offset_pair:
+				start = baseAddress + dataReader.ReadUnsignedLEB128(0);
+				end = baseAddress + dataReader.ReadUnsignedLEB128(0);
+				break;
+			case DW_RLE_base_address:
+				baseAddress = dataReader.ReadAddress(0);
+				continue;
+			case DW_RLE_start_end:
+				start = dataReader.ReadAddress(0);
+				end = dataReader.ReadAddress(0);
+				break;
+			case DW_RLE_start_length:
+				start = dataReader.ReadAddress(0);
+				end = start + dataReader.ReadUnsignedLEB128(0);
+				break;
+			default:
+				WARNING("Unsupported range list entry kind: %u\n", kind);
+				return NULL;
+		}
+
+		if (dataReader.HasOverflow())
+			return NULL;
+
+		if (start >= end)
+			continue;
+
+		if (!ranges->AddRange(start, end - start)) {
+			ERROR("Out of memory.\n");
+			return NULL;
+		}
+	}
 }
 
 
@@ -1722,6 +1917,8 @@ DwarfFile::_ParseEntryAttributes(DataReader& dataReader,
 			case DW_FORM_strx:
 			{
 				uint64 index = dataReader.ReadUnsignedLEB128(0);
+				if (entry == NULL)
+					break;
 				const char* strValue;
 				status_t res = _ReadStringIndirect(unit, index, strValue);
 				if (res != B_OK)
@@ -1732,9 +1929,40 @@ DwarfFile::_ParseEntryAttributes(DataReader& dataReader,
 			case DW_FORM_addrx:
 			{
 				uint64 index = dataReader.ReadUnsignedLEB128(0);
+				if (entry == NULL)
+					break;
 				status_t res = _ReadAddressIndirect(unit, index, value);
 				if (res != B_OK)
 					return res;
+				break;
+			}
+			case DW_FORM_data16:
+				// 128 bits don't fit a constant; hand them on as a block
+				blockLength = 16;
+				break;
+			case DW_FORM_loclistx:
+			case DW_FORM_rnglistx:
+			{
+				// an index into the offset table of the unit's part of
+				// .debug_loclists/.debug_rnglists; the attribute gets the
+				// offset of the list in the section, as with
+				// DW_FORM_sec_offset
+				uint64 index = dataReader.ReadUnsignedLEB128(0);
+				if (entry == NULL)
+					break;
+				bool ranges = attributeForm == DW_FORM_rnglistx;
+				status_t res = _ReadListOffsetIndirect(unit,
+					ranges
+						? fDebugRangeListsSection : fDebugLocationListsSection,
+					ranges
+						? unit->RangeListsBase() : unit->LocationListsBase(),
+					index, value);
+				if (res != B_OK) {
+					WARNING("Invalid %s index: %" B_PRIu64 "\n",
+						ranges ? "DW_FORM_rnglistx" : "DW_FORM_loclistx",
+						index);
+					return res;
+				}
 				break;
 			}
 			case DW_FORM_line_strp:
@@ -1776,6 +2004,8 @@ DwarfFile::_ParseEntryAttributes(DataReader& dataReader,
 			{
 				size_t numBytes = attributeForm - DW_FORM_strx1 + 1;
 				uint64 index = dataReader.ReadUInt(numBytes, 0);
+				if (entry == NULL)
+					break;
 				const char* strValue;
 				status_t res = _ReadStringIndirect(unit, index, strValue);
 				if (res != B_OK)
@@ -1790,6 +2020,8 @@ DwarfFile::_ParseEntryAttributes(DataReader& dataReader,
 			{
 				size_t numBytes = attributeForm - DW_FORM_addrx1 + 1;
 				uint64 index = dataReader.ReadUInt(numBytes, 0);
+				if (entry == NULL)
+					break;
 				status_t res = _ReadAddressIndirect(unit, index, value);
 				if (res != B_OK)
 					return res;
@@ -1812,7 +2044,35 @@ DwarfFile::_ParseEntryAttributes(DataReader& dataReader,
 				B_PRIx32 ") %s (%#" B_PRIx32 ")\n",
 				get_attribute_name_name(attributeName), attributeName,
 				get_attribute_form_name(attributeForm), attributeForm);
+			// the data of a block form still has to be skipped
+			if (blockLength > 0 && !dataReader.Skip(blockLength)) {
+				WARNING("Unexpected end of .debug_info section.\n");
+				return B_BAD_DATA;
+			}
 			continue;
+		}
+
+		// The first time through (without entry) is the only chance to get
+		// hold of the unit's bases before they are needed: they are
+		// attributes of the unit entry, which is the first one read, and
+		// compilers put them after attributes that use them (the unit's
+		// name, its low_pc, its ranges).
+		if (entry == NULL && unit->CountEntries() == 1
+			&& attributeForm == DW_FORM_sec_offset) {
+			switch (attributeName) {
+				case DW_AT_str_offsets_base:
+					unit->SetStringOffsetsBase(value);
+					break;
+				case DW_AT_addr_base:
+					unit->SetAddressBase(value);
+					break;
+				case DW_AT_rnglists_base:
+					unit->SetRangeListsBase(value);
+					break;
+				case DW_AT_loclists_base:
+					unit->SetLocationListsBase(value);
+					break;
+			}
 		}
 
 		// set the attribute value according to the attribute's class
@@ -2134,10 +2394,10 @@ DwarfFile::_ParseLineInfo(CompilationUnit* unit)
 		DataReader dirEntryFormatReader = dataReader.RestrictedReader(-dirEntryFormatLength,
 			dirEntryFormatLength);
 
-		uint8 dirCount = dataReader.Read<uint8>(0);
-		TRACE_LINES("  dirCount:             %u\n", dirCount);
+		uint64 dirCount = dataReader.ReadUnsignedLEB128(0);
+		TRACE_LINES("  dirCount:             %" B_PRIu64 "\n", dirCount);
 
-		for (unsigned int i = 0; i < dirCount; i++) {
+		for (uint64 i = 0; i < dirCount; i++) {
 			dirEntryFormatReader.SeekAbsolute(0);
 			for (unsigned int j = 0; j < dirEntryFormatCount; j++) {
 				uint64 content = dirEntryFormatReader.ReadUnsignedLEB128(0);
@@ -2154,11 +2414,19 @@ DwarfFile::_ParseLineInfo(CompilationUnit* unit)
 					return res;
 				TRACE_LINES("    \"%s\"\n", directory);
 
+				// Directory 0 is the compilation directory, which the unit
+				// has as its directory 0 already (from DW_AT_comp_dir).
+				if (i == 0)
+					continue;
+
 				if (!unit->AddDirectory(directory))
 					return B_NO_MEMORY;
 
 			}
 		}
+
+		// the files are numbered from 0
+		unit->SetFirstFileNumber(0);
 
 		uint8 fileNameEntryFormatCount = dataReader.Read<uint8>(0);
 		TRACE_LINES("  fileNameFormatCount:  %u\n", fileNameEntryFormatCount);
@@ -2177,10 +2445,10 @@ DwarfFile::_ParseLineInfo(CompilationUnit* unit)
 		DataReader fileNameEntryFormatReader = dataReader.RestrictedReader(-fileNameEntryFormatLength,
 			fileNameEntryFormatLength);
 
-		uint8 fileNameCount = dataReader.Read<uint8>(0);
-		TRACE_LINES("  fileNameCount:        %u\n", dirCount);
+		uint64 fileNameCount = dataReader.ReadUnsignedLEB128(0);
+		TRACE_LINES("  fileNameCount:        %" B_PRIu64 "\n", fileNameCount);
 
-		for (unsigned int i = 0; i < fileNameCount; i++) {
+		for (uint64 i = 0; i < fileNameCount; i++) {
 			const char* fileName = NULL;
 			uint64 dirIndex = 0xffffffffffffffffull;
 			uint64 modificationTime = 0;
@@ -2231,13 +2499,18 @@ DwarfFile::_ParseLineInfo(CompilationUnit* unit)
 				}
 			}
 
-			if ((fileName != NULL) && (dirIndex != 0xffffffffffffffffull)) {
-				TRACE_LINES("    \"%s\", dir index: %" B_PRIu64 "\n",
-					fileName, dirIndex);
+			// Every entry has to be added, with or without a directory:
+			// the files are referred to by their position.
+			if (fileName == NULL)
+				return B_BAD_DATA;
+			if (dirIndex == 0xffffffffffffffffull)
+				dirIndex = 0;
 
-				if (!unit->AddFile(fileName, dirIndex))
-					return B_NO_MEMORY;
-			}
+			TRACE_LINES("    \"%s\", dir index: %" B_PRIu64 "\n",
+				fileName, dirIndex);
+
+			if (!unit->AddFile(fileName, dirIndex))
+				return B_NO_MEMORY;
 		}
 	} else {
 		// include directories
@@ -3161,6 +3434,13 @@ DwarfFile::_FindLocationExpression(CompilationUnit* unit, uint64 offset,
 	if (unit == NULL)
 		return B_BAD_VALUE;
 
+	// DWARF 5 units have their location lists in .debug_loclists, in
+	// another format
+	if (unit->Version() >= 5) {
+		return _FindLocationExpression5(unit, offset, address, _expression,
+			_length);
+	}
+
 	if (fDebugLocationSection == NULL)
 		return B_ENTRY_NOT_FOUND;
 
@@ -3196,6 +3476,112 @@ DwarfFile::_FindLocationExpression(CompilationUnit* unit, uint64 offset,
 
 		start += baseAddress;
 		end += baseAddress;
+
+		if (address >= start && address < end) {
+			_expression = expression;
+			_length = expressionLength;
+			return B_OK;
+		}
+	}
+}
+
+
+/*!	Finds the location expression for \a address in the location list at
+	\a offset in .debug_loclists (DWARF 5).
+*/
+status_t
+DwarfFile::_FindLocationExpression5(CompilationUnit* unit, uint64 offset,
+	target_addr_t address, const void*& _expression, off_t& _length) const
+{
+	if (fDebugLocationListsSection == NULL)
+		return B_ENTRY_NOT_FOUND;
+
+	if (offset >= (uint64)fDebugLocationListsSection->Size())
+		return B_BAD_DATA;
+
+	target_addr_t baseAddress = unit->AddressRangeBase();
+
+	const void* defaultExpression = NULL;
+	off_t defaultLength = 0;
+
+	DataReader dataReader(
+		(uint8*)fDebugLocationListsSection->Data() + offset,
+		fDebugLocationListsSection->Size() - offset, unit->AddressSize(),
+		unit->IsBigEndian());
+	while (true) {
+		uint8 kind = dataReader.Read<uint8>(0);
+		if (dataReader.HasOverflow())
+			return B_BAD_DATA;
+
+		uint64 start = 0;
+		uint64 end = 0;
+		bool isDefault = false;
+		switch (kind) {
+			case DW_LLE_end_of_list:
+				if (defaultExpression == NULL)
+					return B_ENTRY_NOT_FOUND;
+				_expression = defaultExpression;
+				_length = defaultLength;
+				return B_OK;
+			case DW_LLE_base_addressx:
+			{
+				uint64 base;
+				if (_ReadAddressIndirect(unit,
+						dataReader.ReadUnsignedLEB128(0), base) != B_OK) {
+					return B_BAD_DATA;
+				}
+				baseAddress = base;
+				continue;
+			}
+			case DW_LLE_startx_endx:
+				if (_ReadAddressIndirect(unit,
+						dataReader.ReadUnsignedLEB128(0), start) != B_OK
+					|| _ReadAddressIndirect(unit,
+						dataReader.ReadUnsignedLEB128(0), end) != B_OK) {
+					return B_BAD_DATA;
+				}
+				break;
+			case DW_LLE_startx_length:
+				if (_ReadAddressIndirect(unit,
+						dataReader.ReadUnsignedLEB128(0), start) != B_OK) {
+					return B_BAD_DATA;
+				}
+				end = start + dataReader.ReadUnsignedLEB128(0);
+				break;
+			case DW_LLE_offset_pair:
+				start = baseAddress + dataReader.ReadUnsignedLEB128(0);
+				end = baseAddress + dataReader.ReadUnsignedLEB128(0);
+				break;
+			case DW_LLE_default_location:
+				isDefault = true;
+				break;
+			case DW_LLE_base_address:
+				baseAddress = dataReader.ReadAddress(0);
+				continue;
+			case DW_LLE_start_end:
+				start = dataReader.ReadAddress(0);
+				end = dataReader.ReadAddress(0);
+				break;
+			case DW_LLE_start_length:
+				start = dataReader.ReadAddress(0);
+				end = start + dataReader.ReadUnsignedLEB128(0);
+				break;
+			default:
+				WARNING("Unsupported location list entry kind: %u\n", kind);
+				return B_BAD_DATA;
+		}
+
+		// the location description: a length and the expression
+		uint64 expressionLength = dataReader.ReadUnsignedLEB128(0);
+		const void* expression = dataReader.Data();
+		if (dataReader.HasOverflow() || !dataReader.Skip(expressionLength))
+			return B_BAD_DATA;
+
+		if (isDefault) {
+			defaultExpression = expression;
+			defaultLength = expressionLength;
+			continue;
+		}
 
 		if (address >= start && address < end) {
 			_expression = expression;
