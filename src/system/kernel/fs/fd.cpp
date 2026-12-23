@@ -42,6 +42,10 @@
 
 static const size_t kMaxReadDirBufferSize = B_PAGE_SIZE * 2;
 
+// Set in file_descriptor::ref_count once put_fd() closes the object of a
+// disconnected descriptor. From then on, only put_fd() may use the object.
+static const int32 kObjectClosed = 0x40000000;
+
 extern object_cache* sFileDescriptorCache;
 
 
@@ -246,67 +250,98 @@ new_fd(struct io_context* context, struct file_descriptor* descriptor)
 
 /*!	Reduces the descriptor's reference counter, and frees all resources
 	when it's no longer used.
+	If the descriptor has been disconnected, and only the slots it is in still
+	refer to it, the underlying object is closed and freed early.
 */
 void
 put_fd(struct file_descriptor* descriptor)
 {
-	int32 previous = atomic_add(&descriptor->ref_count, -1);
-
 	TFD(PutFD(descriptor));
 
 	TRACE(("put_fd(descriptor = %p [ref = %" B_PRId32 ", cookie = %p])\n",
 		descriptor, descriptor->ref_count, descriptor->cookie));
 
+	// The descriptor must not be accessed anymore once our reference is gone,
+	// so whether to close it early has to be decided before that.
+	int32 refCount = atomic_get(&descriptor->ref_count);
+	while (true) {
+		const bool closeEarly = refCount > 1 && (refCount & kObjectClosed) == 0
+			&& (atomic_get(&descriptor->open_mode) & O_DISCONNECTED) != 0
+			&& refCount - 1 == atomic_get(&descriptor->open_count);
+
+		const int32 newCount = closeEarly
+			? (refCount | kObjectClosed) : refCount - 1;
+		const int32 previous = atomic_test_and_set(&descriptor->ref_count,
+			newCount, refCount);
+		if (previous != refCount) {
+			refCount = previous;
+			continue;
+		}
+
+		if (closeEarly) {
+			// The descriptor has been disconnected - it cannot be accessed
+			// anymore, let's close it (no one is currently accessing this
+			// descriptor). We still own our reference.
+			if (descriptor->ops != NULL) {
+				if (descriptor->ops->fd_close != NULL)
+					descriptor->ops->fd_close(descriptor);
+				if (descriptor->ops->fd_free != NULL)
+					descriptor->ops->fd_free(descriptor);
+			}
+
+			// prevent this descriptor from being closed/freed again
+			descriptor->ops = NULL;
+			descriptor->u.vnode = NULL;
+
+			// the file descriptor is kept intact, so that it's not
+			// reused until someone explicitly closes it
+			refCount = atomic_add(&descriptor->ref_count, -1);
+		}
+		break;
+	}
+
 	// free the descriptor if we don't need it anymore
-	if (previous == 1) {
+	if ((refCount & ~kObjectClosed) == 1) {
 		// free the underlying object
 		if (descriptor->ops != NULL && descriptor->ops->fd_free != NULL)
 			descriptor->ops->fd_free(descriptor);
 
 		mutex_destroy(&descriptor->pos_lock);
 		object_cache_free(sFileDescriptorCache, descriptor, 0);
-	} else if ((descriptor->open_mode & O_DISCONNECTED) != 0
-			&& previous - 1 == descriptor->open_count
-			&& descriptor->ops != NULL) {
-		// the descriptor has been disconnected - it cannot
-		// be accessed anymore, let's close it (no one is
-		// currently accessing this descriptor)
-
-		if (descriptor->ops->fd_close)
-			descriptor->ops->fd_close(descriptor);
-		if (descriptor->ops->fd_free)
-			descriptor->ops->fd_free(descriptor);
-
-		// prevent this descriptor from being closed/freed again
-		descriptor->ops = NULL;
-		descriptor->u.vnode = NULL;
-
-		// the file descriptor is kept intact, so that it's not
-		// reused until someone explicitly closes it
 	}
 }
 
 
 /*!	Decrements the open counter of the file descriptor and invokes
 	its close hook when appropriate.
+	The caller must own a reference, and release it with put_fd() afterwards.
 */
 void
 close_fd(struct io_context* context, struct file_descriptor* descriptor)
 {
 	ASSERT(descriptor->open_count > 0);
 
+	// The additional reference keeps put_fd() from closing the object of a
+	// disconnected descriptor while we use it.
+	const bool hasObject = inc_fd_ref_count(descriptor);
+
 	// POSIX advisory locks need to be released when any file descriptor closes
-	if (fd_is_file(descriptor))
+	if (hasObject && fd_is_file(descriptor))
 		vfs_release_posix_lock(context, descriptor);
 
 	if (atomic_add(&descriptor->open_count, -1) == 1) {
 		ASSERT(atomic_test_and_set(&descriptor->open_count, INT16_MIN, 0) == 0);
 
-		vfs_unlock_vnode_if_locked(descriptor);
+		if (hasObject) {
+			vfs_unlock_vnode_if_locked(descriptor);
 
-		if (descriptor->ops != NULL && descriptor->ops->fd_close != NULL)
-			descriptor->ops->fd_close(descriptor);
+			if (descriptor->ops != NULL && descriptor->ops->fd_close != NULL)
+				descriptor->ops->fd_close(descriptor);
+		}
 	}
+
+	atomic_add(&descriptor->ref_count, -1);
+		// never the last one, the caller still has its own
 }
 
 
@@ -335,14 +370,19 @@ close_fd_index(struct io_context* context, int fd)
 void
 disconnect_fd(struct file_descriptor* descriptor)
 {
-	descriptor->open_mode |= O_DISCONNECTED;
+	atomic_or(&descriptor->open_mode, O_DISCONNECTED);
 }
 
 
-void
+/*!	Acquires another reference to the descriptor.
+	\return \c true, if the object of the descriptor can be used as long as the
+		reference is held, \c false, if put_fd() has closed it already, because
+		the descriptor has been disconnected.
+*/
+bool
 inc_fd_ref_count(struct file_descriptor* descriptor)
 {
-	atomic_add(&descriptor->ref_count, 1);
+	return (atomic_add(&descriptor->ref_count, 1) & kObjectClosed) == 0;
 }
 
 
@@ -363,11 +403,16 @@ get_fd_locked(const struct io_context* context, int fd)
 
 	if (descriptor != NULL) {
 		// disconnected descriptors cannot be accessed anymore
-		if (descriptor->open_mode & O_DISCONNECTED)
+		if ((atomic_get(&descriptor->open_mode) & O_DISCONNECTED) != 0)
 			return NULL;
 
 		TFD(GetFD(context, fd, descriptor));
-		inc_fd_ref_count(descriptor);
+		if (!inc_fd_ref_count(descriptor)) {
+			// It has been disconnected and closed since the check above. The
+			// slot still has its reference, so this is not the last one.
+			atomic_add(&descriptor->ref_count, -1);
+			return NULL;
+		}
 	}
 
 	return descriptor;
@@ -612,13 +657,21 @@ deselect_select_infos(file_descriptor* descriptor, select_info* infos,
 {
 	TRACE(("deselect_select_infos(%p, %p)\n", descriptor, infos));
 
+	if (infos == NULL)
+		return;
+
+	// If the descriptor has been disconnected, its object may be gone already.
+	// Otherwise, the additional reference keeps it until we are done.
+	const bool hasObject = inc_fd_ref_count(descriptor);
+
 	select_info* info = infos;
 	while (info != NULL) {
 		select_sync* sync = info->sync;
 
 		// deselect the selected events
 		uint16 eventsToDeselect = info->selected_events & ~B_EVENT_INVALID;
-		if (descriptor->ops->fd_deselect != NULL && eventsToDeselect != 0) {
+		if (hasObject && eventsToDeselect != 0
+			&& descriptor->ops->fd_deselect != NULL) {
 			for (uint16 event = 1; event < 16; event++) {
 				if ((eventsToDeselect & SELECT_FLAG(event)) != 0) {
 					descriptor->ops->fd_deselect(descriptor, event,
@@ -634,6 +687,9 @@ deselect_select_infos(file_descriptor* descriptor, select_info* infos,
 		if (putSyncObjects)
 			put_select_sync(sync);
 	}
+
+	atomic_add(&descriptor->ref_count, -1);
+		// never the last one, the caller still has its own
 }
 
 
@@ -668,7 +724,10 @@ select_fd(int32 fd, struct select_info* info, bool kernel)
 
 	// We need the FD to stay open while we're doing this, so no select()/
 	// deselect() will be called on it after it is closed.
-	atomic_add(&descriptor->open_count, 1);
+	// The open count needs its own reference, or else put_fd() would not see
+	// that we are still using a disconnected descriptor.
+	inc_fd_ref_count(descriptor.Get());
+	inc_fd_open_count(descriptor.Get());
 
 	readLocker.Unlock();
 
@@ -696,6 +755,7 @@ select_fd(int32 fd, struct select_info* info, bool kernel)
 
 		// Release our open reference of the descriptor.
 		close_fd(context, descriptor.Get());
+		atomic_add(&descriptor->ref_count, -1);
 		return B_FILE_ERROR;
 	}
 
@@ -712,6 +772,7 @@ select_fd(int32 fd, struct select_info* info, bool kernel)
 	// since as long as the descriptor is associated with the slot,
 	// someone else still has it open.
 	atomic_add(&descriptor->open_count, -1);
+	atomic_add(&descriptor->ref_count, -1);
 
 	return B_OK;
 }

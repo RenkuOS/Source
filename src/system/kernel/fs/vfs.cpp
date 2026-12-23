@@ -2084,7 +2084,11 @@ disconnect_mount_or_vnode_fds(struct fs_mount* mount,
 			if (descriptor == NULL || (descriptor->open_mode & O_DISCONNECTED) != 0)
 				continue;
 
-			inc_fd_ref_count(descriptor);
+			if (!inc_fd_ref_count(descriptor)) {
+				// disconnected and closed via another team in the meantime
+				put_fd(descriptor);
+				continue;
+			}
 
 			// if this descriptor points at this mount, we
 			// need to disconnect it to be able to unmount
@@ -6637,9 +6641,11 @@ common_fcntl(int fd, int op, size_t argument, bool kernel)
 				status = B_UNSUPPORTED;
 
 			if (status == B_OK) {
-				// update this descriptor's open_mode field
-				descriptor->open_mode = (descriptor->open_mode
-					& ~modifiableFlags) | argument;
+				// update this descriptor's open_mode field, and keep the other
+				// flags: disconnect_fd() may set one at the same time
+				atomic_and(&descriptor->open_mode,
+					~modifiableFlags | (int32)argument);
+				atomic_or(&descriptor->open_mode, (int32)argument);
 			}
 
 			break;
