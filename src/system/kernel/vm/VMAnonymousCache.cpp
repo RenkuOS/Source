@@ -882,6 +882,11 @@ VMAnonymousCache::Read(off_t offset, const generic_io_vec* vecs, size_t count,
 
 	for (uint32 i = 0, j = 0; i < count; i = j) {
 		swap_addr_t startSlotIndex = _SwapBlockGetAddress(pageIndex + i);
+		if (startSlotIndex == SWAP_SLOT_NONE) {
+			// The page has been moved to another cache (Adopt()) since the
+			// caller found it in swap.
+			return B_ENTRY_NOT_FOUND;
+		}
 		for (j = i + 1; j < count; j++) {
 			swap_addr_t slotIndex = _SwapBlockGetAddress(pageIndex + j);
 			if (slotIndex != startSlotIndex + j - i)
@@ -1117,9 +1122,12 @@ VMAnonymousCache::Fault(struct VMAddressSpace* aspace, off_t offset)
 				return B_BAD_HANDLER;
 
 			// try to commit additional memory
-			int priority = aspace == VMAddressSpace::Kernel()
-				? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER;
-			if (vm_try_reserve_memory_or_swap(B_PAGE_SIZE, priority, 0) != B_OK) {
+			// A user fault waits for the OOM killer to make room, as
+			// creating an area does.
+			const bool kernel = aspace == VMAddressSpace::Kernel();
+			int priority = kernel ? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER;
+			if (vm_try_reserve_memory_or_swap(B_PAGE_SIZE, priority,
+					kernel ? 0 : 1000000) != B_OK) {
 				dprintf("%p->VMAnonymousCache::Fault(): Failed to "
 					"reserve %d bytes of RAM.\n", this, (int)B_PAGE_SIZE);
 				return B_NO_MEMORY;

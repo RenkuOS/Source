@@ -684,6 +684,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		fDcbaArea(-1),
 		fCmdCompSem(-1),
 		fStopThreads(false),
+		fGone(0),
 		fRootHub(NULL),
 		fPortCount(0),
 		fSlotCount(0),
@@ -921,6 +922,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 	install_io_interrupt_handler(fIRQ, InterruptHandler, (void *)this, 0);
 
 	memset(fPortSpeeds, 0, sizeof(fPortSpeeds));
+	memset(fPortGoneChange, 0, sizeof(fPortGoneChange));
 	memset((void*)fDevices, 0, sizeof(fDevices));
 
 	fInitOK = true;
@@ -1207,6 +1209,9 @@ XHCI::SubmitTransfer(Transfer *transfer)
 	// short circuit the root hub
 	if (transfer->TransferPipe()->DeviceAddress() == 1)
 		return fRootHub->ProcessTransfer(this, transfer);
+
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
 
 	TRACE("SubmitTransfer(%p)\n", transfer);
 	Pipe *pipe = transfer->TransferPipe();
@@ -1676,6 +1681,9 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 
 		// We don't need to do anything else to restart the ring, as it will resume
 		// operation as normal upon the next doorbell. (XHCI 1.2 § 4.6.9 p136.)
+	} else if (atomic_get(&fGone) != 0) {
+		// The controller has left the bus and will not touch the ring again:
+		// the TDs are freed below.
 	} else {
 		// We couldn't stop the endpoint. Most likely the device has been
 		// removed and the endpoint was stopped by the hardware, or is
@@ -2910,6 +2918,18 @@ XHCI::GetPortStatus(uint8 index, usb_port_status* status)
 	uint32 portStatus = ReadOpReg(XHCI_PORTSC(index));
 	TRACE("port %" B_PRId8 " status=0x%08" B_PRIx32 "\n", index, portStatus);
 
+	if (atomic_get(&fGone) != 0
+		|| (portStatus == 0xffffffff && _ControllerGone())) {
+		// All ones would read as connected, enabled and over current, with
+		// every change bit set. Report the port as empty instead, with one
+		// connection change, so that the hub removes the device on it.
+		if (fPortGoneChange[index]) {
+			fPortGoneChange[index] = false;
+			status->change = PORT_STATUS_CONNECTION;
+		}
+		return B_OK;
+	}
+
 	// build the status
 	switch (PS_SPEED_GET(portStatus)) {
 	case 3:
@@ -2966,6 +2986,8 @@ XHCI::SetPortFeature(uint8 index, uint16 feature)
 	TRACE("set port feature index %u feature %u\n", index, feature);
 	if (index >= fPortCount)
 		return B_BAD_INDEX;
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
 
 	uint32 portRegister = XHCI_PORTSC(index);
 	uint32 portStatus = ReadOpReg(portRegister) & ~PS_CLEAR;
@@ -3002,6 +3024,8 @@ XHCI::ClearPortFeature(uint8 index, uint16 feature)
 	TRACE("clear port feature index %u feature %u\n", index, feature);
 	if (index >= fPortCount)
 		return B_BAD_INDEX;
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
 
 	uint32 portRegister = XHCI_PORTSC(index);
 	uint32 portStatus = ReadOpReg(portRegister) & ~PS_CLEAR;
@@ -3093,6 +3117,33 @@ XHCI::ControllerReset()
 }
 
 
+/*!	Returns whether the controller has left the bus. A controller behind a
+	Thunderbolt bridge is powered off by the firmware when the last device is
+	unplugged from its port, and its registers then read as all ones, which
+	no real status register holds. Without this, the root hub reports all its
+	ports as connected and over current over and over, and every command and
+	transfer waits for its timeout. Once the controller is gone, the root hub
+	reports each port as disconnected once, so that the devices behind it are
+	removed, and commands and transfers fail at once.
+*/
+bool
+XHCI::_ControllerGone()
+{
+	if (atomic_get(&fGone) != 0)
+		return true;
+	if (ReadOpReg(XHCI_STS) != 0xffffffff)
+		return false;
+
+	for (uint8 i = 0; i < fPortCount; i++)
+		fPortGoneChange[i] = true;
+	if (atomic_get_and_set(&fGone, 1) == 0) {
+		TRACE_ALWAYS("controller is gone (registers read all ones), removing "
+			"its devices\n");
+	}
+	return true;
+}
+
+
 int32
 XHCI::InterruptHandler(void* data)
 {
@@ -3106,6 +3157,11 @@ XHCI::Interrupt()
 	SpinLocker _(&fSpinlock);
 
 	uint32 status = ReadOpReg(XHCI_STS);
+	if (status == 0xffffffff) {
+		// The controller has left the bus: the interrupt is not ours.
+		_ControllerGone();
+		return B_UNHANDLED_INTERRUPT;
+	}
 	uint32 temp = ReadRunReg32(XHCI_IMAN(0));
 	WriteOpReg(XHCI_STS, status);
 	WriteRunReg32(XHCI_IMAN(0), temp);
@@ -3145,6 +3201,8 @@ XHCI::Ring(uint8 slot, uint8 endpoint)
 		panic("Ring() invalid slot/endpoint combination\n");
 	if (slot > fSlotCount || endpoint >= XHCI_MAX_ENDPOINTS)
 		panic("Ring() invalid slot or endpoint\n");
+	if (atomic_get(&fGone) != 0)
+		return;
 
 	// Make sure the controller sees the TRBs before the doorbell.
 	xhci_dma_write_barrier();
@@ -3783,6 +3841,9 @@ XHCI::DumpRing(xhci_trb *trbs, uint32 size)
 status_t
 XHCI::DoCommand(xhci_trb* trb)
 {
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
+
 	if (!Lock()) {
 		TRACE("Unable to get lock!\n");
 		return B_ERROR;
@@ -3793,6 +3854,13 @@ XHCI::DoCommand(xhci_trb* trb)
 
 	// Begin with a 50ms timeout.
 	if (acquire_sem_etc(fCmdCompSem, 1, B_RELATIVE_TIMEOUT, 50 * 1000) != B_OK) {
+		if (_ControllerGone()) {
+			// no answer will ever come
+			fCmdAddr = 0;
+			Unlock();
+			return B_DEV_NOT_READY;
+		}
+
 		// We've hit the timeout. In some error cases, interrupts are not
 		// generated; so here we force the event ring to be polled once.
 		release_sem(fEventSem);

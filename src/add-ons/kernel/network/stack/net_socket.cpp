@@ -528,6 +528,17 @@ socket_free(net_socket* _socket)
 {
 	net_socket_private* socket = (net_socket_private*)_socket;
 	socket->first_info->free(socket->first_protocol);
+
+	// Let the lower protocols drop what they keep for the socket as well
+	// (like the IPv4 multicast memberships, that refer to the protocols
+	// above them), before any protocol of the socket is deleted.
+	net_protocol* protocol = socket->first_protocol->next;
+	while (protocol != NULL) {
+		if (protocol->module->free != NULL)
+			protocol->module->free(protocol);
+		protocol = protocol->next;
+	}
+
 	socket->ReleaseReference();
 }
 
@@ -1447,7 +1458,9 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 	else if (address == NULL)
 		return B_BAD_VALUE;
 
-	if (socket->peer.ss_len != 0) {
+	if (socket->peer.ss_len != 0 && socket->peer.ss_family != AF_UNSPEC) {
+		// (a datagram socket disconnected with an AF_UNSPEC connect() keeps
+		// an AF_UNSPEC peer address)
 		if (address != NULL)
 			return EISCONN;
 
@@ -1525,8 +1538,11 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 			if (buffer->size + bytes > socket->send.buffer_size)
 				bytes = socket->send.buffer_size - buffer->size;
 
-			if (gNetBufferModule.append(buffer, data, bytes) < B_OK) {
+			status_t status = gNetBufferModule.append(buffer, data, bytes);
+			if (status < B_OK) {
 				gNetBufferModule.free(buffer);
+				if (status == B_BAD_ADDRESS)
+					return bytesSent > 0 ? bytesSent : status;
 				return ENOBUFS;
 			}
 
@@ -1831,6 +1847,13 @@ socket_std_ops(int32 op, ...)
 }
 
 
+static team_id
+socket_get_owner(net_socket* socket)
+{
+	return ((net_socket_private*)socket)->owner;
+}
+
+
 net_socket_module_info gNetSocketModule = {
 	{
 		NET_SOCKET_MODULE_NAME,
@@ -1882,5 +1905,7 @@ net_socket_module_info gNetSocketModule = {
 	socket_send,
 	socket_setsockopt,
 	socket_shutdown,
-	socket_socketpair
+	socket_socketpair,
+
+	socket_get_owner
 };

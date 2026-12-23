@@ -655,9 +655,15 @@ Device::Control(uint32 op, void* buffer, size_t length)
 				return B_BAD_ADDRESS;
 			}
 
+			// The count sizes the buffer and comes from userland; the
+			// listing writes no more than that many.
+			if (info.control_count < 0 || info.control_count > kMaxMixControls)
+				return B_BAD_VALUE;
+			int32 userCount = info.control_count;
 			original_controls = info.controls;
-			allocSize = sizeof(multi_mix_control) * info.control_count;
-			controls = (multi_mix_control *)malloc(allocSize);
+			allocSize = sizeof(multi_mix_control) * userCount;
+			controls = (multi_mix_control *)calloc(max_c(userCount, 1),
+				sizeof(multi_mix_control));
 			if (controls == NULL)
 				return B_NO_MEMORY;
 
@@ -674,8 +680,13 @@ Device::Control(uint32 op, void* buffer, size_t length)
 				return status;
 			}
 
+			if (info.control_count < 0 || info.control_count > userCount) {
+				free(controls);
+				return B_BAD_VALUE;
+			}
 			info.controls = original_controls;
-			status = user_memcpy(info.controls, controls, allocSize);
+			status = user_memcpy(info.controls, controls,
+				sizeof(multi_mix_control) * info.control_count);
 			if (status == B_OK) {
 				status = user_memcpy(buffer, &info,
 					sizeof(multi_mix_control_info));
@@ -1687,7 +1698,7 @@ Device::TraceListMixControls(multi_mix_control_info* Info)
 	TRACE(MIX, "control_count:%d\n.", Info->control_count);
 
 	int32 i = 0;
-	while (Info->controls[i].id > 0) {
+	while (i < Info->control_count && Info->controls[i].id > 0) {
 		multi_mix_control &c = Info->controls[i];
 		TRACE(MIX, "id:%#08x\n",		c.id);
 		TRACE(MIX, "flags:%#08x\n",	c.flags);

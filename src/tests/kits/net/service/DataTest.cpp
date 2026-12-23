@@ -123,6 +123,10 @@ DataTest::UrlDecodeTest()
 	_RunTest("data:%", "%", 1);
 	_RunTest("data:%-1", "%-1", 3);
 	_RunTest("data:%202", " 2", 2);
+	// A NUL byte is kept, "+" is not a space, base64 may be percent-encoded
+	_RunTest("data:,a%00b", "a\0b", 3);
+	_RunTest("data:,1+1", "1+1", 3);
+	_RunTest("data:;base64,SGk%3D", "Hi", 2);
 }
 
 
@@ -131,8 +135,8 @@ DataTest::AddTests(BTestSuite& parent)
 {
 	CppUnit::TestSuite& suite = *new CppUnit::TestSuite("DataTest");
 
-//	suite.addTest(new CppUnit::TestCaller<DataTest>(
-//		"DataTest::SimpleTest", &DataTest::SimpleTest));
+	suite.addTest(new CppUnit::TestCaller<DataTest>(
+		"DataTest::SimpleTest", &DataTest::SimpleTest));
 	suite.addTest(new CppUnit::TestCaller<DataTest>(
 		"DataTest::EmptyTest", &DataTest::EmptyTest));
 	suite.addTest(new CppUnit::TestCaller<DataTest>(
@@ -141,8 +145,8 @@ DataTest::AddTests(BTestSuite& parent)
 		"DataTest::CharsetTest", &DataTest::CharsetTest));
 	suite.addTest(new CppUnit::TestCaller<DataTest>(
 		"DataTest::Base64Test", &DataTest::Base64Test));
-//	suite.addTest(new CppUnit::TestCaller<DataTest>(
-//		"DataTest::UrlDecodeTest", &DataTest::UrlDecodeTest));
+	suite.addTest(new CppUnit::TestCaller<DataTest>(
+		"DataTest::UrlDecodeTest", &DataTest::UrlDecodeTest));
 
 	parent.addTest("DataTest", &suite);
 }

@@ -373,6 +373,17 @@ Painter::ConstrainClipping(const BRegion* region)
 }
 
 
+/*!	The region passed to ConstrainClipping() was changed in place: the
+	renderer keeps a copy of its rects, so make it copy them again. The
+	rasterizer clip box (the old frame) stays as it was.
+*/
+void
+Painter::ClippingRegionChanged()
+{
+	fBaseRenderer.set_clipping_region(const_cast<BRegion*>(fClippingRegion));
+}
+
+
 void
 Painter::SetTransform(BAffineTransform transform, int32 xOffset, int32 yOffset)
 {
@@ -1012,6 +1023,34 @@ Painter::FillRect(const BRect& r) const
 			return _Clipped(rect);
 		}
 	}
+	BRect deviceRect(a, b);
+	if (fDrawingMode == B_OP_ALPHA && fAlphaSrcMode == B_PIXEL_ALPHA
+		&& (fAlphaFncMode == B_ALPHA_COMPOSITE
+			|| (fAlphaFncMode == B_ALPHA_COMPOSITE_CLEAR
+				&& !gSubpixelAntialiasing))
+		&& fMaskedUnpackedScanline == NULL && fPatternHandler.IsSolid()
+		&& _TranslateToWholePixels(deviceRect)) {
+		// The generic path covers a pixel aligned rect with whole pixel
+		// spans only, so it replaces with opaque colors and skips fully
+		// transparent ones. Partial alpha stays on the generic path.
+		// CLEAR zeroes all four channels (comp_op_rgba_clear at full
+		// cover). With subpixel anti-aliasing the generic path leaves the
+		// left column alone (AggCompOpAdapter::blend_solid_hspan_subpix()
+		// draws nothing), so that keeps the generic path.
+		if (fAlphaFncMode == B_ALPHA_COMPOSITE_CLEAR) {
+			const rgb_color transparent = { 0, 0, 0, 0 };
+			FillRect(deviceRect, transparent);
+			return _Clipped(deviceRect);
+		}
+		rgb_color c = fPatternHandler.IsSolidHigh()
+			? fPatternHandler.HighColor() : fPatternHandler.LowColor();
+		if (c.alpha == 255) {
+			FillRect(deviceRect, c);
+			return _Clipped(deviceRect);
+		}
+		if (c.alpha == 0)
+			return _Clipped(deviceRect);
+	}
 
 	// account for stricter interpretation of coordinates in AGG
 	// the rectangle ranges from the top-left (.0, .0)
@@ -1098,11 +1137,14 @@ Painter::FillRect(const BRect& r, const rgb_color& c) const
 	// fill rects, iterate over clipping boxes
 	fBaseRenderer.first_clip_box();
 	do {
-		int32 x1 = max_c(fBaseRenderer.xmin(), left);
-		int32 x2 = min_c(fBaseRenderer.xmax(), right);
+		int x1 = max_c(fBaseRenderer.xmin(), left);
+		int x2 = min_c(fBaseRenderer.xmax(), right);
 		if (x1 <= x2) {
-			int32 y1 = max_c(fBaseRenderer.ymin(), top);
-			int32 y2 = min_c(fBaseRenderer.ymax(), bottom);
+			int y1 = max_c(fBaseRenderer.ymin(), top);
+			int y2 = min_c(fBaseRenderer.ymax(), bottom);
+			// the buffer may start at a renderer offset (alpha mask canvases)
+			fBaseRenderer.translate_to_base_ren(x1, y1);
+			fBaseRenderer.translate_to_base_ren(x2, y2);
 			uint8* offset = dst + x1 * 4;
 			for (; y1 <= y2; y1++) {
 //					uint32* handle = (uint32*)(offset + y1 * bpr);
@@ -1687,6 +1729,38 @@ Painter::_Align(const BPoint& point, bool centerOffset) const
 	BPoint ret(point);
 	_Align(&ret, centerOffset);
 	return ret;
+}
+
+
+/*!	Moves \a rect, whose edges are whole pixels, into device space if the
+	transform is the identity or a translation by whole pixels, and returns
+	whether it was one of those. The generic path then covers the same
+	pixels.
+*/
+bool
+Painter::_TranslateToWholePixels(BRect& rect) const
+{
+	if (fIdentityTransform)
+		return true;
+
+	if (fTransform.sx != 1.0 || fTransform.shy != 0.0
+		|| fTransform.shx != 0.0 || fTransform.sy != 1.0
+		|| fTransform.tx != floor(fTransform.tx)
+		|| fTransform.ty != floor(fTransform.ty)) {
+		return false;
+	}
+
+	BRect moved = rect.OffsetByCopy(fTransform.tx, fTransform.ty);
+	// float sums of whole numbers are exact below 2^24
+	const float kExact = 16777216.0f;
+	if (fabs(fTransform.tx) >= kExact || fabs(fTransform.ty) >= kExact
+		|| fabs(moved.left) >= kExact || fabs(moved.top) >= kExact
+		|| fabs(moved.right) >= kExact || fabs(moved.bottom) >= kExact) {
+		return false;
+	}
+
+	rect = moved;
+	return true;
 }
 
 

@@ -37,7 +37,11 @@ ReadElement(const uint8* data, const uint8* end, uint8& type, size_t& length)
 	}
 
 	switch (sizeIndex) {
-		case 0: case 1: case 2: case 3: case 4:
+		case 0:
+		case 1:
+		case 2:
+		case 3:
+		case 4:
 			length = 1 << sizeIndex;
 			break;
 		case 5:
@@ -121,13 +125,20 @@ HIDDescriptor::FindReportDescriptor(const BMessage& record, const uint8*& descri
 HIDDescriptor::BatteryReport
 HIDDescriptor::FindBatteryReport(const uint8* descriptor, size_t length)
 {
+	// usage page Generic Device Controls, usage Battery Strength
+	const uint32 kBatteryStrength = 0x00060020;
+
 	BatteryReport battery = { -1, 0, 0, 0 };
 
-	uint32 usagePage = 0;
-	int32 reportID = 0;
-	uint32 reportSize = 0;
-	uint32 reportCount = 0;
-	int32 logicalMaximum = 0;
+	// the global items, which a descriptor can push and pop
+	struct {
+		uint32	usagePage;
+		int32	reportID;
+		uint32	reportSize;
+		uint32	reportCount;
+		int32	logicalMaximum;
+	} global = {}, saved[4];
+	int32 savedCount = 0;
 	uint32 usages[16];
 	int32 usageCount = 0;
 	// the bits used so far in every report, by report ID: the descriptor
@@ -163,20 +174,30 @@ HIDDescriptor::FindBatteryReport(const uint8* descriptor, size_t length)
 
 		switch (prefix & 0xfc) {
 			case 0x04:	// usage page
-				usagePage = data;
+				global.usagePage = data;
 				break;
 			case 0x24:	// logical maximum
-				logicalMaximum = size < 4 && signedData < 0
+				global.logicalMaximum = size < 4 && signedData < 0
 					? (int32)data : signedData;
 				break;
 			case 0x74:	// report size
-				reportSize = data;
+				global.reportSize = data;
 				break;
 			case 0x84:	// report ID
-				reportID = data & 0xff;
+				global.reportID = data & 0xff;
 				break;
 			case 0x94:	// report count
-				reportCount = data;
+				global.reportCount = data;
+				break;
+			case 0xa4:	// push
+				if (savedCount == (int32)B_COUNT_OF(saved))
+					return battery;
+				saved[savedCount++] = global;
+				break;
+			case 0xb4:	// pop
+				if (savedCount == 0)
+					return battery;
+				global = saved[--savedCount];
 				break;
 			case 0x08:	// usage
 				if (usageCount < 16)
@@ -184,25 +205,29 @@ HIDDescriptor::FindBatteryReport(const uint8* descriptor, size_t length)
 				break;
 			case 0x80:	// input
 			{
-				for (int32 u = 0; u < usageCount; u++) {
-					if (usagePage != 0x06 || usages[u] != 0x20
-						|| battery.id >= 0) {
+				uint32& used = offsets[global.reportID];
+				// there may be more usages than fields
+				for (int32 u = 0; u < usageCount
+						&& (uint32)u < global.reportCount; u++) {
+					// 32 bit usages have their page in the high half
+					uint32 usage = usages[u];
+					if ((usage >> 16) == 0)
+						usage |= global.usagePage << 16;
+					if (usage != kBatteryStrength || battery.id >= 0)
+						continue;
+					uint64 bitOffset = used + (uint64)u * global.reportSize;
+					if (global.reportSize == 0 || global.reportSize > 32
+						|| bitOffset + global.reportSize > kMaxReportBits) {
 						continue;
 					}
-					uint64 bitOffset = offsets[reportID]
-						+ (uint64)u * reportSize;
-					if (reportSize == 0 || reportSize > 32
-						|| bitOffset + reportSize > kMaxReportBits) {
-						continue;
-					}
-					battery.id = reportID;
+					battery.id = global.reportID;
 					battery.bitOffset = bitOffset;
-					battery.bitSize = reportSize;
-					battery.maximum = logicalMaximum;
+					battery.bitSize = global.reportSize;
+					battery.maximum = global.logicalMaximum;
 				}
-				uint64 offset = offsets[reportID]
-					+ (uint64)reportSize * reportCount;
-				offsets[reportID] = offset < kMaxReportBits
+				uint64 offset = used
+					+ (uint64)global.reportSize * global.reportCount;
+				used = offset < kMaxReportBits
 					? offset : kMaxReportBits;
 				usageCount = 0;
 				break;

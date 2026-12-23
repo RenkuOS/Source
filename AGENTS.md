@@ -145,7 +145,7 @@ Before opening a PR:
 - Ensure every commit has `Signed-off-by:`.
 - Check SPDX and provenance requirements.
 - Keep the change within the applicable size/scope limits.
-- Write the PR summary yourself.
+- PR summary can be written by an agent/LLM/AI bust should be reviewed by a human prior to opening the PR.
 - Include **How this was tested**.
 - Identify relevant hardware when submitting driver changes.
 
@@ -227,6 +227,10 @@ When working on RenkuOS:
 - Ask for clarification when an important architectural or policy decision is genuinely unresolved.
 
 For ambiguous policy questions, consult `PlanAndGovernance/DECISIONS.md` first.
+
+## Agent Skills
+
+Optional review skills and rules for coding agents live in `Agents/`. See `Agents/README.md` for what is there and how to install them into your tool. They are aids for the contributor, not policy: where a skill and this file or the governance documents disagree, the documents win.
 
 ## Current Project State
 

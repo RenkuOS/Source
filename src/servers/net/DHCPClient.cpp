@@ -591,22 +591,21 @@ DHCPClient::DHCPClient(BMessenger target, const char* device)
 
 	memcpy(fMAC, link.LinkLevelAddress(), sizeof(fMAC));
 
-	if ((interface.Flags() & IFF_AUTO_CONFIGURED) != 0) {
-		// Check for interface previous auto-configured address, if any.
-		BNetworkInterfaceAddress interfaceAddress;
-		int index = interface.FindFirstAddress(AF_INET);
-		if (index >= 0
-			&& interface.GetAddressAt(index, interfaceAddress) == B_OK) {
-			BNetworkAddress address = interfaceAddress.Address();
-			const sockaddr_in& addr = (sockaddr_in&)address.SockAddr();
-			fAssignedAddress = addr.sin_addr.s_addr;
+	// Check for interface previous auto-configured address, if any.
+	BNetworkInterfaceAddress interfaceAddress;
+	int index = interface.FindFirstAddress(AF_INET);
+	if (index >= 0
+		&& interface.GetAddressAt(index, interfaceAddress) == B_OK
+		&& (interfaceAddress.Flags() & IFAF_AUTO_CONFIGURED) != 0) {
+		BNetworkAddress address = interfaceAddress.Address();
+		const sockaddr_in& addr = (sockaddr_in&)address.SockAddr();
+		fAssignedAddress = addr.sin_addr.s_addr;
 
-			if ((ntohl(fAssignedAddress) & IN_CLASSB_NET) == 0xa9fe0000) {
-				// previous auto-configured address is a link-local one:
-				// there is no point asking a DHCP server to renew such
-				// server-less assigned address...
-				fAssignedAddress = 0;
-			}
+		if ((ntohl(fAssignedAddress) & IN_CLASSB_NET) == 0xa9fe0000) {
+			// previous auto-configured address is a link-local one:
+			// there is no point asking a DHCP server to renew such
+			// server-less assigned address...
+			fAssignedAddress = 0;
 		}
 	}
 }
@@ -751,21 +750,23 @@ DHCPClient::_Negotiate()
 		return status;
 	}
 
+	// If we were asked to quit, the interface is being configured anew.
+	if (fNegotiateThread == -1)
+		return status;
+
+	// Do not wait for the replies: the server may be waiting for our looper
+	// to quit, and our looper waits for this thread.
+
 	// configure interface
-	BMessage reply;
-	status = Target().SendMessage(&fConfiguration, &reply);
-	if (status == B_OK)
-		status = reply.FindInt32("status", &fStatus);
+	status = Target().SendMessage(&fConfiguration, this);
 
 	// configure resolver
-	reply.MakeEmpty();
 	fResolverConfiguration.AddString("device", Device());
 	fResolverConfiguration.AddString(kResolverFieldSource,
 		kResolverSourceDHCPv4);
 	fResolverConfiguration.AddBool(kResolverFieldActive, true);
-	status = Target().SendMessage(&fResolverConfiguration, &reply);
 	if (status == B_OK)
-		status = reply.FindInt32("status", &fStatus);
+		status = Target().SendMessage(&fResolverConfiguration, this);
 	return status;
 }
 
@@ -1239,6 +1240,10 @@ DHCPClient::MessageReceived(BMessage* message)
 	switch (message->what) {
 		case kMsgLeaseTime:
 			Start();
+			break;
+
+		case B_REPLY:
+			// the server's replies to the configuration messages
 			break;
 
 		default:

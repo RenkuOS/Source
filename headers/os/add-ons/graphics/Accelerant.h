@@ -54,6 +54,8 @@ enum {
 	B_GET_EDID_INFO,					/* optional */
 	B_SET_BRIGHTNESS,                   /* optional */
 	B_GET_BRIGHTNESS,                   /* optional */
+	B_UPDATE_CONNECTED_DISPLAYS = 0x1f0,
+		/* optional; RenkuOS, kept apart from the sequential values above */
 
 	/* cursor managment */
 	B_MOVE_CURSOR = 0x200,				/* optional */
@@ -79,6 +81,11 @@ enum {
 		NOTE: source and dest may NOT overlap */
 
 	/* 3D acceleration */
+
+	/* RenkuOS extensions, kept apart from Haiku's sequential groups */
+	B_ACCELERANT_FLUSH_REGION = 0x10000000,	/* optional */
+	B_ACCELERANT_SET_DAMAGE_REPORTING,		/* optional */
+
 	B_ACCELERANT_PRIVATE_START = (int)0x80000000
 };
 
@@ -310,8 +317,24 @@ typedef status_t (*get_monitor_info)(monitor_info* info);
 typedef status_t (*get_edid_info)(void* info, uint32 size, uint32* _version);
 typedef status_t (*set_brightness)(float brightness);
 typedef status_t (*get_brightness)(float* brightness);
+typedef bool (*update_connected_displays)(bool* internalPanelOn);
+	/* Returns true when a display was connected or disconnected since the
+	   last call; the mode list, preferred mode and EDID are new then.
+	   Sets internalPanelOn to whether the built-in panel shows the picture
+	   (its touch screen is ignored when it does not). */
 
 typedef sem_id (*accelerant_retrace_semaphore)(void);
+
+typedef void (*accelerant_flush_region)(const fill_rect_params* rects,
+	uint32 count);
+	/* The pixels in rects changed, in coordinates relative to the current
+	   write page (0..virtual_width - 1, 0..virtual_height - 1). */
+typedef void (*accelerant_set_damage_reporting)(bool complete);
+	/* While complete, every change to the frame buffer is passed to
+	   flush_region() and nothing else writes it, so a driver that copies the
+	   frame buffer elsewhere may skip copies when nothing was reported.
+	   Until it is called with true, the driver must assume unreported
+	   writes; B_INIT_ACCELERANT starts out that way again. */
 
 typedef status_t (*set_cursor_shape)(uint16 width, uint16 height,
 	uint16 hotX, uint16 hotY, const uint8* andMask, const uint8* xorMask);

@@ -59,6 +59,7 @@
 #include <sys/cdefs.h>
 #include <Drivers.h>
 #include <interrupts.h>
+#include <kernel.h>
 #include <kernel/lock.h>
 #include <SupportDefs.h>
 #include <stdlib.h>
@@ -378,8 +379,26 @@ bool os_preempt_disabled();
 #define os_copy_from_user	copyin
 #define os_copy_to_user		copyout
 #elif defined(__HAIKU__)
-#define os_copy_from_user	user_memcpy
-#define os_copy_to_user		user_memcpy
+/*
+ * copyin() and copyout() take the source first, user_memcpy() takes the
+ * destination first. user_memcpy() also accepts kernel addresses, so check
+ * that the caller's address is a user address, as copyin() and copyout() do.
+ */
+static inline int
+os_copy_from_user(const void *uaddr, void *kaddr, size_t len)
+{
+	if (!IS_USER_ADDRESS(uaddr))
+		return B_BAD_ADDRESS;
+	return user_memcpy(kaddr, uaddr, len);
+}
+
+static inline int
+os_copy_to_user(const void *kaddr, void *uaddr, size_t len)
+{
+	if (!IS_USER_ADDRESS(uaddr))
+		return B_BAD_ADDRESS;
+	return user_memcpy(uaddr, kaddr, len);
+}
 #endif
 
 /* Vmspace. */
@@ -505,6 +524,10 @@ os_ipi_kickall(void)
 	pmap_tlb_shootdown(pmap_kernel(), -1, PTE_G, TLBSHOOT_NVMM);
 }
 
+#define os_vmspace_guest_enter(vm, cpu)	/* nothing */
+#define os_vmspace_guest_leave(vm, cpu)	/* nothing */
+#define os_ipi_kick(vm)			os_ipi_kickall()
+
 #elif defined(__DragonFly__)
 
 #include <sys/thread2.h>
@@ -539,6 +562,9 @@ os_ipi_broadcast(void (*func)(void *), void *arg)
 #define curlwp_bind()		((int)0)
 #define curlwp_bindx(bound)	/* nothing */
 
+#define os_vmspace_guest_enter(vm, cpu)	/* nothing */
+#define os_vmspace_guest_leave(vm, cpu)	/* nothing */
+
 #elif defined(__HAIKU__)
 
 #include <drivers/KernelExport.h>
@@ -552,11 +578,14 @@ os_ipi_broadcast(void (*func)(void *, int), void *arg)
 	call_all_cpus_sync(func, arg);
 }
 
-static inline void
-os_ipi_kickall(void)
-{
-	os_ipi_broadcast(NULL, NULL);
-}
+/*
+ * A vCPU loop marks its CPU while it may be running the guest, with
+ * interrupts disabled from before it reads the hTLB generation until after
+ * the guest exits. os_ipi_kick() interrupts only the marked CPUs.
+ */
+void os_vmspace_guest_enter(os_vmspace_t *vm, int cpu);
+void os_vmspace_guest_leave(os_vmspace_t *vm, int cpu);
+void os_ipi_kick(os_vmspace_t *vm);
 
 int haiku_thread_pin();
 void haiku_thread_unpin();

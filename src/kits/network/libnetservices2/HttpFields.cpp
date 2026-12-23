@@ -27,6 +27,8 @@ using namespace BPrivate::Network;
 	HTAB ('\t'), SP (32), all visible ASCII characters (33-126), and all characters that
 	not control characters (in the case of a char, any value < 0)
 
+	The value may be empty (RFC 9110 section 5.5).
+
 	\note When printing out the HTTP header, sometimes the string needs to be quoted and some
 		characters need to be escaped. This function is not checking for whether the string can
 		be transmitted as is.
@@ -37,7 +39,7 @@ static inline bool
 validate_value_string(const std::string_view& string)
 {
 	for (auto it = string.cbegin(); it < string.cend(); it++) {
-		if ((*it >= 0 && *it < 32) || *it == 127 || *it == '\t')
+		if ((*it >= 0 && *it < 32 && *it != '\t') || *it == 127)
 			return false;
 	}
 	return true;
@@ -68,8 +70,11 @@ trim(std::string_view in)
 {
 	auto left = in.begin();
 	for (;; ++left) {
-		if (left == in.end())
-			return std::string_view();
+		if (left == in.end()) {
+			// An empty view that still points into the input, so that the
+			// offset of an empty field value in its raw field is defined.
+			return in.substr(in.size());
+		}
 		if (!isspace(*left))
 			break;
 	}
@@ -212,7 +217,7 @@ BHttpFields::Field::Field(const std::string_view& name, const std::string_view& 
 {
 	if (name.length() == 0 || !validate_http_token_string(name))
 		throw BHttpFields::InvalidInput(__PRETTY_FUNCTION__, BString(name.data(), name.size()));
-	if (value.length() == 0 || !validate_value_string(value))
+	if (!validate_value_string(value))
 		throw BHttpFields::InvalidInput(__PRETTY_FUNCTION__, BString(value.data(), value.length()));
 
 	BString rawField(name.data(), name.size());
@@ -238,7 +243,7 @@ BHttpFields::Field::Field(BString& field)
 
 	if (name.length() == 0 || !validate_http_token_string(name))
 		throw BHttpFields::InvalidInput(__PRETTY_FUNCTION__, BString(name.data(), name.size()));
-	if (value.length() == 0 || !validate_value_string(value))
+	if (!validate_value_string(value))
 		throw BHttpFields::InvalidInput(__PRETTY_FUNCTION__, BString(value.data(), value.length()));
 
 	fRawField = std::move(field);
@@ -302,7 +307,7 @@ BHttpFields::Field::operator=(BHttpFields::Field&& other) noexcept
 	fName = std::move(other.fName);
 	other.fName.fName = std::string_view();
 	fValue = std::move(other.fValue);
-	fValue = std::string_view();
+	other.fValue = std::string_view();
 	return *this;
 }
 

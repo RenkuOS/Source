@@ -133,7 +133,7 @@ static status_t iterative_io_get_vecs_hook(void* cookie, io_request* request, of
 static status_t iterative_io_finished_hook(void* cookie, io_request* request, status_t status,
 	bool partialTransfer, size_t bytesTransferred);
 
-static status_t _dosfs_sync(mount* volume, bool data = true);
+static status_t _dosfs_sync(mount* volume, bool data);
 static status_t _dosfs_fsync(vnode* bsdNode);
 static status_t _dosfs_read_vnode(mount* bsdVolume, const ino_t id, vnode** newNode, bool createFileCache = true);
 
@@ -384,8 +384,10 @@ dosfs_identify_partition(int fd, partition_data* partition, void** _cookie)
 		return status;
 
 	// partially set up a msdosfsmount, enough to read the volume label from the root directory
+	// cleared so that no field parse_bpb() or read_label() reads is left
+	// uninitialized, as pm_curfat once was
 	msdosfsmount dummyVolume;
-	dummyVolume.pm_mountp = NULL;
+	memset(&dummyVolume, 0, sizeof(dummyVolume));
 	switch (type) {
 		case fat12:
 			dummyVolume.pm_fatmask = FAT12_MASK;
@@ -649,15 +651,27 @@ dosfs_sync(fs_volume* volume)
 
 	FUNCTION();
 
+	// Write the file data first, without the locks below: that needs the file
+	// maps, and the page writer can hold one of them while it waits for
+	// pm_fatlock.
+	status_t dataStatus = sync_all_files(bsdVolume);
+	if (dataStatus != B_OK)
+		REPORT_ERROR(dataStatus);
+
 	MutexLocker volumeLocker(bsdVolume->mnt_mtx.haikuMutex);
 	WriteLocker fatLocker(fatVolume->pm_fatlock.haikuRW);
 
-	RETURN_ERROR(_dosfs_sync(bsdVolume));
+	status_t status = _dosfs_sync(bsdVolume, false);
+	if (status == B_OK)
+		status = dataStatus;
+
+	RETURN_ERROR(status);
 }
 
 
 /*! If data is true, include regular file data in the sync. Otherwise, only sync directories,
 	the FAT, and, if applicable, the fsinfo sector.
+	Data must be false while pm_fatlock is held: writing file data needs it.
 */
 status_t
 _dosfs_sync(struct mount* bsdVolume, bool data)
@@ -2602,14 +2616,12 @@ dosfs_mkdir(fs_volume* volume, fs_vnode* parent, const char* name, int perms)
 	perms |= S_IFDIR;
 
 	// set fatParent::de_fndoffset and de_fndcnt in preparation for createde
-	vnode* existingBsdNode;
-	status = msdosfs_lookup_ino(bsdParent, &existingBsdNode, bsdName.Data(), NULL, NULL);
-	if (status == 0) {
-		// a directory with this name already exists
-		rw_lock_write_unlock(&existingBsdNode->v_vnlock->haikuRW);
-		put_vnode(volume, (reinterpret_cast<denode*>(existingBsdNode->v_data))->de_inode);
+	daddr_t existingCluster;
+	u_long existingOffset;
+	status = msdosfs_lookup_ino(bsdParent, NULL, bsdName.Data(), &existingCluster,
+		&existingOffset);
+	if (status == 0)
 		return B_FILE_EXISTS;
-	}
 	if (status != EJUSTRETURN)
 		RETURN_ERROR(B_FROM_POSIX_ERROR(status));
 
@@ -2700,6 +2712,7 @@ dosfs_mkdir(fs_volume* volume, fs_vnode* parent, const char* name, int perms)
 	newEntry.de_FileSize = 0;
 
 	// convert newEntry into a new direntry and write it
+	const u_long createdOffset = fatParent->de_fndoffset;
 	rw_lock_write_lock(&fatVolume->pm_fatlock.haikuRW);
 		// lock FAT in case parent must be extended to hold another direntry
 	status = B_FROM_POSIX_ERROR(createde(&newEntry, fatParent, NULL, bsdName.Data()));
@@ -2711,11 +2724,20 @@ dosfs_mkdir(fs_volume* volume, fs_vnode* parent, const char* name, int perms)
 
 	// set up the actual node
 	ino_t inode = DETOI(fatVolume, newCluster, 0);
-	assign_inode(bsdVolume, &inode);
+	status = assign_inode(bsdVolume, &inode);
+	if (status != B_OK) {
+		fatParent->de_fndoffset = createdOffset;
+		if (removede(fatParent, &newEntry) == 0)
+			clusterfree(fatVolume, newCluster);
+		RETURN_ERROR(status);
+	}
 	vnode* bsdNode;
 	status = _dosfs_read_vnode(bsdVolume, inode, &bsdNode);
 	if (status != B_OK) {
-		clusterfree(fatVolume, newCluster);
+		remove_from_vcache(bsdVolume, inode);
+		fatParent->de_fndoffset = createdOffset;
+		if (removede(fatParent, &newEntry) == 0)
+			clusterfree(fatVolume, newCluster);
 		RETURN_ERROR(status);
 	}
 	// parent ino is not accessible in _dosfs_read_vnode
@@ -2723,14 +2745,21 @@ dosfs_mkdir(fs_volume* volume, fs_vnode* parent, const char* name, int perms)
 
 	status = publish_vnode(volume, inode, bsdNode, &gFATVnodeOps, S_IFDIR, 0);
 	if (status != B_OK) {
-		clusterfree(fatVolume, newCluster);
+		discard_clusters(bsdNode, 0);
+		remove_from_vcache(bsdVolume, inode);
+		free(bsdNode->v_data);
+		rw_lock_destroy(&bsdNode->v_vnlock->haikuRW);
+		free(bsdNode);
+		fatParent->de_fndoffset = createdOffset;
+		if (removede(fatParent, &newEntry) == 0)
+			clusterfree(fatVolume, newCluster);
 		RETURN_ERROR(status);
 	}
 
-	put_vnode(volume, inode);
-
 	if ((bsdVolume->mnt_flag & MNT_SYNCHRONOUS) != 0)
 		_dosfs_fsync(bsdNode);
+
+	put_vnode(volume, inode);
 
 	entry_cache_add(volume->id, fatParent->de_inode, name, inode);
 

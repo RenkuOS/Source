@@ -25,12 +25,14 @@
 
 #include <net_buffer.h>
 #include <net_datalink.h>
+#include <net_policy.h>
 #include <net_stat.h>
 #include <NetBufferUtilities.h>
 #include <NetUtilities.h>
 
 #include <lock.h>
 #include <low_resource_manager.h>
+#include <team.h>
 #include <tracing.h>
 #include <util/AutoLock.h>
 #include <util/list.h>
@@ -331,8 +333,15 @@ enum {
 	FLAG_WAS_ESTABLISHED		= 0x1000,
 		// this connection reached ESTABLISHED; only then does a send() once
 		// it is CLOSED fail with the pending error or EPIPE, not ENOTCONN
-	FLAG_DELETING				= 0x2000
+	FLAG_DELETING				= 0x2000,
+	FLAG_POLICY_PENDING			= 0x4000,
+		// connect()'s SYN waits for the connection policy to decide
+	FLAG_AUTO_SEND_BUFFER_SIZE	= 0x8000
+		// the send buffer grows with the connection (no SO_SNDBUF set)
 };
+
+static const size_t kMaxAutoSendBufferSize = 4 * 1024 * 1024;
+	// the most the send buffer grows to by itself (like Linux's tcp_wmem)
 
 
 static const int kTimestampFactor = 1000;
@@ -451,12 +460,16 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fRoundTripStartSequence(0),
 	fRetransmitTimeout(TCP_SYN_RETRANSMIT_TIMEOUT),
 	fRetransmitInitialCount(0),
+	fPolicyTeam(-1),
+	fPolicyRecheck(0),
 	fReceivedTimestamp(0),
+	fSendSizingTimestamp(0),
 	fCongestionWindow(0),
 	fSlowStartThreshold(0),
 	fState(CLOSED),
 	fFlags(FLAG_OPTION_WINDOW_SCALE | FLAG_OPTION_TIMESTAMP
-		| FLAG_OPTION_SACK_PERMITTED | FLAG_AUTO_RECEIVE_BUFFER_SIZE)
+		| FLAG_OPTION_SACK_PERMITTED | FLAG_AUTO_RECEIVE_BUFFER_SIZE
+		| FLAG_AUTO_SEND_BUFFER_SIZE)
 {
 	// TODO: to be replaced with a real read/write locking strategy!
 	mutex_init(&fLock, "tcp lock");
@@ -485,6 +498,18 @@ TCPEndpoint::~TCPEndpoint()
 	_CancelConnectionTimers();
 	gStackModule->cancel_timer(&fTimeWaitTimer);
 	T(TimerSet(this, "time-wait", -1));
+
+	// Only a connection that was never accepted can still be open here: its
+	// listening socket was closed, or had its backlog reduced. Reset it, or
+	// the peer would wait on it forever. In SYNCHRONIZE_RECEIVED, the peer may
+	// already be connected, too.
+	if (fState == SYNCHRONIZE_RECEIVED || fState == ESTABLISHED
+		|| fState == FINISH_RECEIVED) {
+		fState = CLOSED;
+		T(State(this));
+		fSendNext = fSendMax;
+		_SendReset(true);
+	}
 
 	if (fManager != NULL) {
 		fManager->Unbind(this);
@@ -613,10 +638,11 @@ TCPEndpoint::Free()
 	if (fState <= SYNCHRONIZE_SENT)
 		return;
 
-	fFlags |= FLAG_CLOSED;
 	if ((fFlags & FLAG_DELETE_ON_CLOSE) == 0) {
-		// we'll be freed later when the 2MSL timer expires
+		// we'll be freed later when the 2MSL timer expires; FLAG_CLOSED stands
+		// for this reference, whoever releases it has to clear the flag
 		gSocketModule->acquire_socket(socket);
+		fFlags |= FLAG_CLOSED;
 
 		// we are only interested in the timer, not in changing state
 		_EnterTimeWait();
@@ -680,22 +706,41 @@ TCPEndpoint::Connect(const sockaddr* address)
 	fState = SYNCHRONIZE_SENT;
 	T(State(this));
 
-	// send SYN
-	status = _SendAcknowledge();
-	if (status != B_OK) {
-		_Close();
-		return status;
-	}
+	fPolicyTeam = team_get_current_team_id();
+	switch (_CheckPolicy()) {
+		case NET_POLICY_DENY:
+			_Close();
+			return ECONNREFUSED;
 
-	// If we are running over Loopback, after _SendQueued() returns we
-	// may be in ESTABLISHED already.
-	if (fState == ESTABLISHED) {
-		TRACE("  Connect() completed after _SendQueued()");
-		return B_OK;
+		case NET_POLICY_PENDING:
+			// Not decided yet: the SYN is held back, as if it had been lost,
+			// and _Retransmit() asks again. connect() waits as it would for
+			// a slow peer, or returns EINPROGRESS on a non-blocking socket.
+			fFlags |= FLAG_POLICY_PENDING;
+			fPolicyRecheck = TCP_POLICY_RECHECK_FIRST;
+			break;
+
+		default:
+			// send SYN
+			status = _SendAcknowledge();
+			if (status != B_OK) {
+				_Close();
+				return status;
+			}
+
+			// If we are running over Loopback, after _SendQueued() returns we
+			// may be in ESTABLISHED already.
+			if (fState == ESTABLISHED) {
+				TRACE("  Connect() completed after _SendQueued()");
+				return B_OK;
+			}
+			break;
 	}
 
 	fRetransmitInitialCount = 0;
-	gStackModule->set_timer(&fRetransmitTimer, fRetransmitTimeout);
+	gStackModule->set_timer(&fRetransmitTimer,
+		(fFlags & FLAG_POLICY_PENDING) != 0
+			? fPolicyRecheck : fRetransmitTimeout);
 
 	// wait until 3-way handshake is complete (if needed)
 	bigtime_t timeout = min_c(socket->send.timeout, TCP_CONNECTION_TIMEOUT);
@@ -824,8 +869,12 @@ TCPEndpoint::Shutdown(int direction)
 	TRACE("Shutdown(%i)", direction);
 	T(APICall(this, "shutdown"));
 
-	if (direction == SHUT_RD || direction == SHUT_RDWR)
+	if (direction == SHUT_RD || direction == SHUT_RDWR) {
 		fFlags |= FLAG_NO_RECEIVE;
+		// Wake anyone waiting to read: recv() now returns the end of the
+		// stream, and select() and poll() report the socket readable.
+		_NotifyReader();
+	}
 
 	if (direction == SHUT_WR || direction == SHUT_RDWR) {
 		// TODO: That's not correct. After read/write shutting down the socket
@@ -1011,6 +1060,16 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 	// TODO: add support for urgent data (MSG_OOB)
 
 	while (true) {
+		if (fState == CLOSED) {
+			// The connection was reset while we waited: hand out what is
+			// still queued, then report the error, as on entry.
+			if (fReceiveQueue.Available() > 0)
+				break;
+			if (socket->error != B_OK)
+				return socket->error;
+			return ENOTCONN;
+		}
+
 		if (fState == CLOSING || fState == WAIT_FOR_FINISH_ACKNOWLEDGE
 			|| fState == TIME_WAIT) {
 			// ``Connection closing''.
@@ -1067,13 +1126,18 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 		socket->receive.low_water_mark = 0;
 
 	// if we opened the window, check if we should send a window update
-	if (!clone) {
+	if (!clone && fState != CLOSED) {
 		// Only send if there's less than half the window size remaining.
 		// TODO: This should use fReceiveWindow but that stays constant at present
 		// due to another TODO.
-		uint32 windowSizeRemaining = (fReceiveMaxAdvertised - fReceiveNext).Number();
-		if (fReceiveNext == (fReceiveMaxAdvertised + 1))
-			windowSizeRemaining = 0;
+		// The peer may have sent past the advertised edge (we accept what
+		// fits into the queue, and the advertised window is rounded down to
+		// the window shift), or the FIN took one more sequence number: then
+		// no window is left, instead of a wrapped-around huge one.
+		uint32 windowSizeRemaining = 0;
+		if (fReceiveNext < fReceiveMaxAdvertised)
+			windowSizeRemaining
+				= (fReceiveMaxAdvertised - fReceiveNext).Number();
 		if (windowSizeRemaining <= (fReceiveQueue.Size() / 2))
 			_SendAcknowledge();
 	}
@@ -1099,6 +1163,7 @@ TCPEndpoint::SetSendBufferSize(size_t length)
 {
 	MutexLocker _(fLock);
 	fSendQueue.SetMaxBytes(length);
+	fFlags &= ~FLAG_AUTO_SEND_BUFFER_SIZE;
 	return B_OK;
 }
 
@@ -1116,7 +1181,7 @@ TCPEndpoint::SetReceiveBufferSize(size_t length)
 status_t
 TCPEndpoint::GetOption(int option, void* _value, int* _length)
 {
-	if (*_length != sizeof(int))
+	if (*_length < (int)sizeof(int))
 		return B_BAD_VALUE;
 
 	int* value = (int*)_value;
@@ -1127,10 +1192,12 @@ TCPEndpoint::GetOption(int option, void* _value, int* _length)
 				*value = 1;
 			else
 				*value = 0;
+			*_length = sizeof(int);
 			return B_OK;
 
 		case TCP_MAXSEG:
 			*value = fReceiveMaxSegmentSize;
+			*_length = sizeof(int);
 			return B_OK;
 
 		default:
@@ -1184,6 +1251,12 @@ TCPEndpoint::DelayedAcknowledge()
 	// "SHOULD" be for at least every second full-size segment. (RFC 5681 § 4.2)
 
 	bigtime_t delay = TCP_DELAYED_ACKNOWLEDGE_TIMEOUT;
+	if (IsLocal()) {
+		// The round trip on a local route takes microseconds: holding an
+		// acknowledgement back for the full timeout only stalls a sender
+		// that waits for it, for instance on a full send buffer.
+		delay = TCP_LOCAL_DELAYED_ACKNOWLEDGE_TIMEOUT;
+	}
 	if ((fReceiveNext - fLastAcknowledgeSent) >= (fReceiveMaxSegmentSize * 2)) {
 		// Trigger an immediate timeout rather than invoking Send directly,
 		// allowing multiple invocations to be coalesced.
@@ -1193,7 +1266,7 @@ TCPEndpoint::DelayedAcknowledge()
 	}
 
 	gStackModule->set_timer(&fDelayedAcknowledgeTimer, delay);
-	T(TimerSet(this, "delayed ack", TCP_DELAYED_ACKNOWLEDGE_TIMEOUT));
+	T(TimerSet(this, "delayed ack", delay));
 	return B_OK;
 }
 
@@ -1486,6 +1559,53 @@ TCPEndpoint::_UpdateReceiveBuffer()
 }
 
 
+/*!	Grows the send buffer when it, and not the network, is what limits the
+	connection: everything that may be in flight has to stay in the send queue
+	until it is acknowledged, so with the default 64 KiB a connection never has
+	more than 64 KiB in flight, and an upload cannot go faster than 64 KiB per
+	round trip (about 26 Mbit/s at 20 ms), however fast the path is.
+
+	\a flightSize is the data that was in flight when this acknowledgment came.
+	The buffer grows (at most doubling, at most once per round trip) only when
+	that filled most of the queue while both the congestion window and the
+	peer's window would have allowed more. A larger limit costs no memory by
+	itself: the queue only holds what the application has written.
+*/
+void
+TCPEndpoint::_UpdateSendBuffer(uint32 flightSize)
+{
+	if ((fFlags & FLAG_AUTO_SEND_BUFFER_SIZE) == 0 || fSmoothedRoundTripTime <= 0)
+		return;
+
+	const size_t size = fSendQueue.Size();
+	if (size >= kMaxAutoSendBufferSize)
+		return;
+
+	// The queue limited what was in flight ...
+	if (flightSize < size - size / 4)
+		return;
+
+	// ... and neither window did.
+	if (min_c(fCongestionWindow, fSendWindow) <= flightSize)
+		return;
+
+	if (fSendSizingTimestamp != 0
+		&& tcp_diff_timestamp(fSendSizingTimestamp)
+			< (uint32)fSmoothedRoundTripTime) {
+		return;
+	}
+
+	// TODO: add low_resource hook to reduce buffer sizes.
+	if (low_resource_state(B_KERNEL_RESOURCE_MEMORY) != B_NO_LOW_RESOURCE)
+		return;
+
+	fSendSizingTimestamp = tcp_now();
+	const size_t newSize = min_c(size * 2, kMaxAutoSendBufferSize);
+	fSendQueue.SetMaxBytes(newSize);
+	TRACE("TCPEndpoint: updated send buffer size to %" B_PRIuSIZE "\n", newSize);
+}
+
+
 ssize_t
 TCPEndpoint::_AvailableData() const
 {
@@ -1499,6 +1619,10 @@ TCPEndpoint::_AvailableData() const
 
 	ssize_t availableData = fReceiveQueue.Available();
 
+	// Reading was shut down: once the queue is empty, that is the end of
+	// the stream, also on an accepted socket (which has no FLAG_CAN_NOTIFY).
+	if (availableData == 0 && (fFlags & FLAG_NO_RECEIVE) != 0)
+		return ESHUTDOWN;
 	if (availableData == 0 && !_ShouldReceive() && (fFlags & FLAG_CAN_NOTIFY) != 0)
 		return ENOTCONN;
 	if (availableData == 0 && (fState == FINISH_RECEIVED || fState == WAIT_FOR_FINISH_ACKNOWLEDGE))
@@ -1647,6 +1771,9 @@ TCPEndpoint::_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 
 	fOptions = parent->fOptions;
 	fAcceptSemaphore = parent->fAcceptSemaphore;
+	// an SO_SNDBUF set on the listening socket applies to its connections
+	fFlags = (fFlags & ~FLAG_AUTO_SEND_BUFFER_SIZE)
+		| (parent->fFlags & FLAG_AUTO_SEND_BUFFER_SIZE);
 
 	_PrepareReceivePath(segment);
 
@@ -1691,6 +1818,19 @@ TCPEndpoint::_ListenReceive(tcp_segment_header& segment, net_buffer* buffer)
 		return DROP;
 
 	// TODO: drop broadcast/multicast
+
+	if (gPolicyModule != NULL) {
+		switch (gPolicyModule->check_inbound(socket,
+				gSocketModule->get_owner(socket), buffer)) {
+			case NET_POLICY_DENY:
+				return DROP | RESET;
+			case NET_POLICY_PENDING:
+				// not decided yet: the peer sends its SYN again
+				return DROP;
+			default:
+				break;
+		}
+	}
 
 	// spawn new endpoint for accept()
 	net_socket* newSocket;
@@ -1964,6 +2104,9 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 		action |= SEND_QUEUED;
 	}
 
+	// a duplicate acknowledgement must not change the window (RFC 5681)
+	const bool windowChanged = advertisedWindow != fSendWindow;
+
 	fSendWindow = advertisedWindow;
 	if (advertisedWindow > fSendMaxWindow)
 		fSendMaxWindow = advertisedWindow;
@@ -1979,7 +2122,7 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 			return DROP | IMMEDIATE_ACKNOWLEDGE;
 
 		if (segment.acknowledge == fSendUnacknowledged) {
-			if (buffer->size == 0 && advertisedWindow == fSendWindow
+			if (buffer->size == 0 && !windowChanged
 				&& (segment.flags & TCP_FLAG_FINISH) == 0 && fSendUnacknowledged != fSendMax) {
 				TRACE("Receive(): duplicate ack!");
 				_DuplicateAcknowledge(segment);
@@ -2213,6 +2356,9 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 
 	if ((fFlags & (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE))
 			== (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE)) {
+		// release the reference Free() acquired, but only once: more segments
+		// can arrive before the endpoint is gone
+		fFlags &= ~FLAG_CLOSED;
 
 		locker.Unlock();
 		if (gSocketModule->release_socket(socket))
@@ -2432,9 +2578,10 @@ TCPEndpoint::_ShouldSendSegment(tcp_segment_header& segment, uint32 length,
 		if (fReceiveNext == (fReceiveMaxAdvertised + 1))
 			window = 0;
 
-		// if we can advertise a window larger than twice the maximum segment
-		// size, or half the maximum buffer size we send a window update
-		if (window >= (fReceiveMaxSegmentSize << 1)
+		// if the window opened by at least the maximum segment size, or half
+		// the maximum buffer size, we send a window update (RFC 1122,
+		// 4.2.3.3: min(RCV.BUFF/2, Eff.snd.MSS))
+		if (window >= fReceiveMaxSegmentSize
 			|| window >= (socket->receive.buffer_size >> 1))
 			return true;
 	}
@@ -2599,6 +2746,24 @@ TCPEndpoint::_RetransmitSynchronizeAcknowledge()
 
 
 /*!	Sends one or more TCP segments with the data waiting in the queue. */
+/*!	Arms the retransmit timer unless some timer is already running that
+	will eventually drive _SendQueued() again. Needed when a segment could not
+	be sent at all: the data is then not counted as sent, nothing is in flight
+	for it, and no retransmit timer may be running. Without a timer the send
+	would never be retried and the connection would stall for good, see
+	issue #1140.
+*/
+void
+TCPEndpoint::_EnsureSendIsRetried()
+{
+	if (!gStackModule->is_timer_active(&fRetransmitTimer)
+		&& !gStackModule->is_timer_active(&fPersistTimer)) {
+		gStackModule->set_timer(&fRetransmitTimer, fRetransmitTimeout);
+		T(TimerSet(this, "retransmit", fRetransmitTimeout));
+	}
+}
+
+
 status_t
 TCPEndpoint::_SendQueued(bool force)
 {
@@ -2674,22 +2839,27 @@ TCPEndpoint::_SendQueued(bool force)
 		}
 
 		net_buffer *buffer = gBufferModule->create(256);
-		if (buffer == NULL)
+		if (buffer == NULL) {
+			_EnsureSendIsRetried();
 			return B_NO_MEMORY;
+		}
 
 		status_t status = B_OK;
 		if (segmentLength > 0)
 			status = fSendQueue.Get(buffer, fSendNext, segmentLength);
 		if (status < B_OK) {
 			gBufferModule->free(buffer);
+			_EnsureSendIsRetried();
 			return status;
 		}
 
 		sendWindow -= buffer->size;
 
 		status = _PrepareAndSend(segment, buffer, retransmit);
-		if (status != B_OK)
+		if (status != B_OK) {
+			_EnsureSendIsRetried();
 			return status;
+		}
 
 		if (shouldStartRetransmitTimer) {
 			TRACE("starting initial retransmit timer of: %" B_PRIdBIGTIME,
@@ -2732,8 +2902,14 @@ TCPEndpoint::_PrepareSendPath(const sockaddr* peer)
 	}
 
 	// make sure connection does not already exist
+	net_interface_address* sourceAddress
+		= gDatalinkModule->select_source_address(fRoute, peer);
+	const sockaddr* source = sourceAddress != NULL
+		? sourceAddress->local : fRoute->interface_address->local;
 	status_t status = fManager->SetConnection(this, *LocalAddress(), peer,
-		fRoute->interface_address->local);
+		source);
+	if (sourceAddress != NULL)
+		gDatalinkModule->put_interface_address(sourceAddress);
 	if (status < B_OK)
 		return status;
 
@@ -2778,6 +2954,8 @@ TCPEndpoint::_Acknowledged(tcp_segment_header& segment)
 	ASSERT(fSendUnacknowledged <= segment.acknowledge);
 
 	if (fSendUnacknowledged < segment.acknowledge) {
+		const uint32 previousFlightSize
+			= (fSendMax - fSendUnacknowledged).Number();
 		fSendQueue.RemoveUntil(segment.acknowledge);
 
 		uint32 bytesAcknowledged = segment.acknowledge - fSendUnacknowledged.Number();
@@ -2843,6 +3021,8 @@ TCPEndpoint::_Acknowledged(tcp_segment_header& segment)
 			T(TimerSet(this, "retransmit", fRetransmitTimeout));
 		}
 
+		_UpdateSendBuffer(previousFlightSize);
+
 		if (is_writable(fState)) {
 			// notify threads waiting on the socket to become writable again
 			fSendCondition.NotifyAll();
@@ -2868,6 +3048,37 @@ bool
 TCPEndpoint::_Retransmit()
 {
 	TRACE("Retransmit()");
+
+	if ((fFlags & FLAG_POLICY_PENDING) != 0) {
+		if (fState != SYNCHRONIZE_SENT) {
+			// a simultaneous open got here first: nothing to hold back
+			fFlags &= ~FLAG_POLICY_PENDING;
+		} else {
+			switch (_CheckPolicy()) {
+				case NET_POLICY_PENDING:
+					// soon at first (most answers come at once), then less
+					fPolicyRecheck = min_c(fPolicyRecheck * 2,
+						TCP_POLICY_RECHECK_TIMEOUT);
+					gStackModule->set_timer(&fRetransmitTimer, fPolicyRecheck);
+					return false;
+
+				case NET_POLICY_DENY:
+					fFlags &= ~FLAG_POLICY_PENDING;
+					// Refused: reported as a reset in this state would be,
+					// holding the reference the give-up arm below explains.
+					if (!gSocketModule->acquire_socket(socket))
+						return false;
+					_HandleReset(ECONNREFUSED);
+					return true;
+
+				default:
+					// Allowed: the SYN goes out now, as a first one.
+					fFlags &= ~FLAG_POLICY_PENDING;
+					fRetransmitInitialCount = 0;
+					break;
+			}
+		}
+	}
 
 	if (fState < ESTABLISHED && fRetransmitInitialCount < 4) {
 		fRetransmitTimeout = TCP_SYN_RETRANSMIT_TIMEOUT;
@@ -2984,6 +3195,19 @@ TCPEndpoint::_ResetSlowStart()
 }
 
 
+/*!	What the connection policy says about the connection connect() starts.
+*/
+int
+TCPEndpoint::_CheckPolicy()
+{
+	if (gPolicyModule == NULL || (fFlags & FLAG_LOCAL) != 0)
+		return NET_POLICY_ALLOW;
+
+	return gPolicyModule->check_outbound(socket, fPolicyTeam,
+		*LocalAddress(), *PeerAddress(), 0);
+}
+
+
 //	#pragma mark - timer
 
 
@@ -3067,6 +3291,7 @@ TCPEndpoint::_TimeWaitTimer(net_timer* timer, void* _endpoint)
 		return;
 	}
 
+	endpoint->fFlags &= ~FLAG_CLOSED;
 	locker.Unlock();
 
 	gSocketModule->release_socket(endpoint->socket);

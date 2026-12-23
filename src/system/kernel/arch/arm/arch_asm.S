@@ -69,16 +69,27 @@ FUNCTION(arm_context_switch):
 	stmfd   sp!, { r0-r12, lr }
 	str	sp, [r0]
 	ldr	sp, [r1]
+	/* drop any exclusive access of the previous thread (ldrex/strex) */
+	clrex
 	ldmfd   sp!, { r0-r12, lr }
 	bx	lr
 FUNCTION_END(arm_context_switch)
 
 
+/* d16-d31 are only touched when gARMHasVFPD32 is set, see arch_cpu.cpp */
+.fpu vfpv3
+
 /* void arm_save_fpu(struct arch_fpu_context* context); */
 FUNCTION(arm_save_fpu):
 	fstmiad		r0!, {d0-d15}
+	ldr			r1, =gARMHasVFPD32
+	ldrb		r1, [r1]
+	cmp			r1, #0
+	beq			1f
 	fstmiad		r0!, {d16-d31}
-	vmrs		r1, fpscr
+	b			2f
+1:	add			r0, r0, #128		/* keep fpscr at its fixed offset */
+2:	vmrs		r1, fpscr
 	str			r1, [r0]
 	bx			lr
 FUNCTION_END(arm_save_fpu)
@@ -87,11 +98,48 @@ FUNCTION_END(arm_save_fpu)
 /* void arm_restore_fpu(struct arch_fpu_context* context); */
 FUNCTION(arm_restore_fpu):
 	fldmiad		r0!, {d0-d15}
+	ldr			r1, =gARMHasVFPD32
+	ldrb		r1, [r1]
+	cmp			r1, #0
+	beq			1f
 	fldmiad		r0!, {d16-d31}
-	ldr			r1, [r0]
+	b			2f
+1:	add			r0, r0, #128		/* keep fpscr at its fixed offset */
+2:	ldr			r1, [r0]
 	vmsr		fpscr, r1
 	bx			lr
 FUNCTION_END(arm_restore_fpu)
+
+
+/* status_t arm_clean_dcache_range_pou(addr_t start, addr_t end,
+	addr_t lineSize, void (**faultHandler)(void))
+	Cleans the data cache lines from start (aligned to lineSize) up to end
+	to the point of unification (DCCMVAU). The addresses may be userland
+	ones: a fault on one returns B_ERROR. */
+FUNCTION(arm_clean_dcache_range_pou):
+	stmfd	sp!, { r4, lr }
+
+	ldr	r4, [r3]
+	ldr	lr, =.L_clean_dcache_error
+	str	lr, [r3]	/* set fault handler */
+	sub	lr, r2, #1
+	bic	r0, r0, lr	/* round start down to a line */
+1:
+	cmp	r0, r1
+	bhs	2f
+	mcr	p15, 0, r0, c7, c11, 1	/* DCCMVAU */
+	add	r0, r0, r2
+	b	1b
+2:
+	str	r4, [r3]	/* restore fault handler */
+	mov	r0, #0
+	ldmfd	sp!, { r4, pc }
+
+.L_clean_dcache_error:
+	str	r4, [r3]	/* restore fault handler */
+	mvn	r0, #0		/* B_ERROR */
+	ldmfd	sp!, { r4, pc }
+FUNCTION_END(arm_clean_dcache_range_pou)
 
 
 /* status_t arch_cpu_user_memcpy(void *to, const void *from, size_t size, addr_t *faultHandler) */
@@ -250,7 +298,7 @@ FUNCTION(arch_return_to_userland):
 	mrs		ip, cpsr
 	bic		ip, ip, #(CPSR_MODE_MASK | CPSR_T | CPSR_F | CPSR_I)
 	orr		ip, ip, #(CPSR_MODE_USR | CPSR_F)
-	msr		spsr, ip
+	msr		spsr_fsxc, ip
 
 	// use system mode to load user mode SP and LR
 	ldr		r4, [r0, #IFRAME_usr_sp]
@@ -268,10 +316,16 @@ FUNCTION(arch_return_to_userland):
 	// load user mode entry point in LR
 	ldr		lr, [r0, #IFRAME_pc]
 
-	// load general purpose registers
-	mov		sp, r0
-	add		sp, sp, #4
-	ldmfd	sp!, { r0-r12 }
+	// The next exception from userland starts on the SVC stack: reset it to
+	// the top of the thread's kernel stack. The frame may sit deep inside it
+	// (exec(), fork()), and that whole call chain is dead from here on;
+	// leaving SP there leaks it on every exec() until the stack overflows.
+	mrc		p15, 0, ip, c13, c0, 4		// TPIDRPRW: current Thread*
+	ldr		sp, [ip, #THREAD_kernel_stack_top]
+
+	// load general purpose registers (base in the list, no writeback)
+	add		r0, r0, #4
+	ldmia	r0, { r0-r12 }
 
 	// jump to user mode entry point
 	movs	pc, lr

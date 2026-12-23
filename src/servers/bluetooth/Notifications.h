@@ -32,6 +32,8 @@ void	KeyRefused(const ServerRemoteDevice* device);
 // or the one to type on a keyboard. Closed when the pairing ends.
 void	ConfirmPairing(const ServerRemoteDevice* device, uint32 passkey,
 			int32 hciId);
+// a device that connected by itself and has no number to compare
+void	AuthorizePairing(const ServerRemoteDevice* device, int32 hciId);
 void	ShowPasskey(const ServerRemoteDevice* device, uint32 passkey);
 void	ClosePairingWindows(const bdaddr_t& address);
 

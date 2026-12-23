@@ -219,6 +219,14 @@ struct {
 	{0x7e7a, PCH_TIGERLAKE},
 	{0x7e7b, PCH_TIGERLAKE},
 
+	/* Wildcat Lake */
+	{0x4d50, PCH_TIGERLAKE},
+	{0x4d51, PCH_TIGERLAKE},
+	{0x4d78, PCH_TIGERLAKE},
+	{0x4d79, PCH_TIGERLAKE},
+	{0x4d7a, PCH_TIGERLAKE},
+	{0x4d7b, PCH_TIGERLAKE},
+
 	{0, PCH_NONE}
 };
 

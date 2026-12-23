@@ -78,6 +78,7 @@ class UrlTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(PathOnly);
 	CPPUNIT_TEST(RelativeUriTest);
 	CPPUNIT_TEST(IDNTest);
+	CPPUNIT_TEST(IDNAProcessingTest);
 	CPPUNIT_TEST(TestHostAndPortWithNoUserNameAndPassword);
 	CPPUNIT_TEST(TestWithUserNameAndPasswordNoHostAndPort);
 	CPPUNIT_TEST(TestHostWithNoPortOrUserNameAndPassword);
@@ -162,6 +163,46 @@ public:
 			CPPUNIT_ASSERT_EQUAL(B_OK, success);
 			CPPUNIT_ASSERT_EQUAL(url.UrlString(), idn.UrlString());
 		}
+	}
+
+	// UTS #46 as the WHATWG URL standard uses it: non-transitional, with the
+	// bidi and joiner checks, and failing on any error but the hyphen and
+	// length ones.
+	void IDNAProcessingTest()
+	{
+		struct Test {
+			const char* host;
+			const char* ascii;
+				// NULL: IDNAToAscii() must fail
+		};
+
+		Test tests[] = {
+			{ "fa\xc3\x9f.de", "xn--fa-hia.de" },
+			{ "\xce\xb2\xcf\x8c\xce\xbb\xce\xbf\xcf\x82.com",
+				"xn--nxasmm1c.com" },
+			{ "r3---sn-x.googlevideo.com", "r3---sn-x.googlevideo.com" },
+			{ "xn--a.com", NULL },
+			{ "a\xe2\x80\x8d" "b.com", NULL },
+			{ "a\xd7\x90.com", NULL },
+			{ "a\xef\xbf\xbd" "b.com", NULL },
+			{ NULL, NULL }
+		};
+
+		for (int i = 0; tests[i].host != NULL; i++) {
+			BUrl url("http://x/", true);
+			url.SetHost(tests[i].host);
+			status_t status = url.IDNAToAscii();
+			if (tests[i].ascii == NULL) {
+				CPPUNIT_ASSERT_MESSAGE(tests[i].host, status != B_OK);
+				continue;
+			}
+			CPPUNIT_ASSERT_EQUAL(B_OK, status);
+			CPPUNIT_ASSERT_EQUAL(BString(tests[i].ascii), url.Host());
+		}
+
+		BUrl url("http://xn--fa-hia.de/", true);
+		CPPUNIT_ASSERT_EQUAL(B_OK, url.IDNAToUnicode());
+		CPPUNIT_ASSERT_EQUAL(BString("fa\xc3\x9f.de"), url.Host());
 	}
 
 	void RelativeUriTest()

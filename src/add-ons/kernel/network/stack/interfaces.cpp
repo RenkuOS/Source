@@ -10,6 +10,7 @@
 #include "interfaces.h"
 
 #include <net/if_dl.h>
+#include <netinet6/in6.h>
 #include <new>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +21,7 @@
 
 #include <net_device.h>
 #include <NetUtilities.h>
+#include <team.h>
 
 #include "device_interfaces.h"
 #include "domains.h"
@@ -77,6 +79,47 @@ struct AddressHashDefinition {
 };
 
 typedef BOpenHashTable<AddressHashDefinition, true, false> AddressTable;
+
+
+static bool
+ipv6_is_unique_local(const in6_addr& address)
+{
+	return (address.s6_addr[0] & 0xfe) == 0xfc;
+}
+
+
+static bool
+ipv6_is_unspecified(const in6_addr& address)
+{
+	for (size_t i = 0; i < sizeof(address.s6_addr); i++) {
+		if (address.s6_addr[i] != 0)
+			return false;
+	}
+	return true;
+}
+
+
+static bool
+ipv6_is_loopback(const in6_addr& address)
+{
+	for (size_t i = 0; i < sizeof(address.s6_addr) - 1; i++) {
+		if (address.s6_addr[i] != 0)
+			return false;
+	}
+	return address.s6_addr[15] == 1;
+}
+
+
+static bool
+ipv6_is_global_unicast(const in6_addr& address)
+{
+	return !ipv6_is_unspecified(address)
+		&& !ipv6_is_loopback(address)
+		&& !IN6_IS_ADDR_MULTICAST(&address)
+		&& !IN6_IS_ADDR_LINKLOCAL(&address)
+		&& !IN6_IS_ADDR_SITELOCAL(&address)
+		&& !ipv6_is_unique_local(address);
+}
 
 
 static recursive_lock sLock;
@@ -213,8 +256,26 @@ InterfaceAddress::SetTo(const ifaliasreq& request)
 		status = SetDestination((const sockaddr*)&request.ifra_broadaddr);
 	if (status == B_OK)
 		status = SetMask((const sockaddr*)&request.ifra_mask);
+	if (status == B_OK)
+		SetUserFlags(request.ifra_flags);
 
 	return status;
+}
+
+
+/*!	Replaces the flags user space may change (IFAF_USER_FLAGS) with the
+	ones in \a userFlags, and returns whether they changed.
+*/
+bool
+InterfaceAddress::SetUserFlags(uint32 userFlags)
+{
+	uint32 newFlags = (flags & ~IFAF_USER_FLAGS)
+		| (userFlags & IFAF_USER_FLAGS);
+	if (newFlags == flags)
+		return false;
+
+	flags = newFlags;
+	return true;
 }
 
 
@@ -360,6 +421,7 @@ InterfaceAddress::Dump(size_t index, bool hideInterface)
 		strcpy(buffer, "-");
 	kprintf("    destination: %s\n", buffer);
 
+	kprintf("    flags:       %#" B_PRIx32 "\n", flags);
 	kprintf("    ref count:   %" B_PRId32 "\n", CountReferences());
 }
 
@@ -579,6 +641,88 @@ Interface::AddressForDestination(net_domain* domain,
 }
 
 
+/*!	Returns a reference to the most suitable local address for sending to
+	\a destination through this interface, or NULL when this family
+	has no better selection than the route's pinned interface address.
+
+	For IPv6, link-local sources are restricted to link-local destinations.
+	For global destinations, global sources are preferred over unique-local
+	and site-local sources before comparing prefix lengths, following the
+	RFC 6724 label preference. The longest matching prefix is then preferred.
+	If several otherwise eligible addresses have the same score, the preferred
+	candidate (normally the route's pinned address) wins. That preserves the
+	previous source-selection behavior for off-link routes. For other families
+	NULL is returned, so callers keep using the route's pinned interface
+	address as before.
+*/
+InterfaceAddress*
+Interface::SourceAddressForDestination(net_domain* domain,
+	const sockaddr* destination, const InterfaceAddress* preferred)
+{
+	RecursiveLocker locker(fLock);
+
+	if (domain->family != AF_INET6 || destination == NULL
+		|| destination->sa_family != AF_INET6) {
+		// only IPv6 benefits from scope-aware selection; other families
+		// must keep the route's pinned interface address, so there is no
+		// better selection to offer here
+		return NULL;
+	}
+
+	const in6_addr& destination6
+		= ((const sockaddr_in6*)destination)->sin6_addr;
+	bool destinationLinkScope = IN6_IS_ADDR_LINKLOCAL(&destination6)
+		|| IN6_IS_ADDR_MC_LINKLOCAL(&destination6);
+	bool destinationGlobalScope = !destinationLinkScope
+		&& !IN6_IS_ADDR_SITELOCAL(&destination6)
+		&& !ipv6_is_unique_local(destination6);
+
+	InterfaceAddress* fallback = NULL;
+	InterfaceAddress* best = NULL;
+	int32 bestScopeRank = -1;
+	int32 bestPrefixLength = -1;
+
+	AddressList::Iterator iterator = fAddresses.GetIterator();
+	while (InterfaceAddress* address = iterator.Next()) {
+		if (address->domain != domain || !address->LocalIsDefined())
+			continue;
+
+		if (fallback == NULL)
+			fallback = address;
+
+		const in6_addr& local6
+			= ((const sockaddr_in6*)address->local)->sin6_addr;
+		bool sourceLinkScope = IN6_IS_ADDR_LINKLOCAL(&local6);
+		if (sourceLinkScope != destinationLinkScope)
+			continue;
+
+		int32 scopeRank = destinationGlobalScope
+			&& ipv6_is_global_unicast(local6) ? 1 : 0;
+		int32 prefixLength = 0;
+		if (domain->address_module->equal_masked_addresses(address->local,
+				destination, address->mask)) {
+			prefixLength
+				= domain->address_module->first_mask_bit(address->mask);
+		}
+
+		if (best == NULL || scopeRank > bestScopeRank
+				|| (scopeRank == bestScopeRank
+					&& (prefixLength > bestPrefixLength
+						|| (prefixLength == bestPrefixLength
+							&& address == preferred)))) {
+			best = address;
+			bestScopeRank = scopeRank;
+			bestPrefixLength = prefixLength;
+		}
+	}
+
+	InterfaceAddress* selected = best != NULL ? best : fallback;
+	if (selected != NULL)
+		selected->AcquireReference();
+	return selected;
+}
+
+
 /*!	Returns a reference to the InterfaceAddress that has the specified
 	\a local address.
 */
@@ -749,7 +893,7 @@ Interface::Control(net_domain* domain, int32 option, ifreq& request,
 	switch (option) {
 		case SIOCSIFFLAGS:
 		{
-			if (geteuid() != 0)
+			if (geteuid() != 0 || team_current_is_jailed())
 				return B_NOT_ALLOWED;
 			if (length != sizeof(ifreq))
 				return B_BAD_VALUE;
@@ -785,7 +929,7 @@ Interface::Control(net_domain* domain, int32 option, ifreq& request,
 
 		case B_SOCKET_SET_ALIAS:
 		{
-			if (geteuid() != 0)
+			if (geteuid() != 0 || team_current_is_jailed())
 				return B_NOT_ALLOWED;
 			if (length != sizeof(ifaliasreq))
 				return B_BAD_VALUE;
@@ -860,7 +1004,15 @@ Interface::Control(net_domain* domain, int32 option, ifreq& request,
 					(sockaddr*)&aliasRequest.ifra_destination);
 			}
 
+			bool flagsChanged = false;
+			if (status == B_OK)
+				flagsChanged = address->SetUserFlags(aliasRequest.ifra_flags);
+
 			address->ReleaseReference();
+			locker.Unlock();
+
+			if (flagsChanged)
+				notify_interface_changed(this);
 			return status;
 		}
 
@@ -870,7 +1022,7 @@ Interface::Control(net_domain* domain, int32 option, ifreq& request,
 		case SIOCSIFDSTADDR:
 		case SIOCDIFADDR:
 		{
-			if (geteuid() != 0)
+			if (geteuid() != 0 || team_current_is_jailed())
 				return B_NOT_ALLOWED;
 			if (length != sizeof(ifreq))
 				return B_BAD_VALUE;
@@ -918,6 +1070,12 @@ Interface::Control(net_domain* domain, int32 option, ifreq& request,
 					// Note, even if setting the address failed, the empty
 					// address added here will still be added to the interface.
 				}
+			}
+
+			if (option == SIOCSIFADDR) {
+				// The request has no flags: an address set this way has not
+				// been configured automatically.
+				address->SetUserFlags(0);
 			}
 
 			return _ChangeAddress(locker, address, option,
@@ -1027,6 +1185,8 @@ Interface::CreateDomainDatalinkIfNeeded(net_domain* domain)
 		// The domain datalink can be created after the interface was already
 		// brought up for another address family. Bring it up as well.
 		status = datalink->first_info->interface_up(datalink->first_protocol);
+		if (status != B_OK)
+			put_domain_datalink_protocols(this, domain);
 	}
 	if (status == B_OK)
 		return B_OK;
@@ -1123,8 +1283,11 @@ Interface::_SetUp()
 		}
 	}
 
-	// Add default routes for the existing addresses
+	// Add default routes for the existing addresses. Hold the interface
+	// lock while setting IFF_UP so a concurrent runtime-added address
+	// cannot slip between the address walk and the flag update.
 
+	RecursiveLocker interfaceLocker(fLock);
 	AddressList::Iterator addressIterator = fAddresses.GetIterator();
 	while (InterfaceAddress* address = addressIterator.Next()) {
 		address->AddDefaultRoutes(SIOCSIFADDR);
@@ -1341,9 +1504,17 @@ add_interface_address(Interface* interface, net_domain_private* domain,
 		if (status != B_OK)
 			interface->RemoveAddress(address);
 	}
-	if (status == B_OK)
+	if (status == B_OK) {
+		// The change address chain does not handle SIOCAIFADDR, so the
+		// default routes for a runtime-added address would never be created
+		// once the interface is already up. While it is down,
+		// Interface::_SetUp() creates them instead; adding them here as well
+		// would leave routes to
+		// a down interface, and removing that interface would not clean them up.
+		if ((interface->flags & IFF_UP) != 0)
+			address->AddDefaultRoutes(SIOCSIFADDR);
 		notify_interface_changed(interface);
-	else
+	} else
 		delete address;
 
 	return status;

@@ -19,10 +19,13 @@
 #include <sys/sockio.h>
 
 #include <KernelExport.h>
+#include <kernel.h>
 
 #include <net_datalink.h>
+#include <ether_driver.h>
 #include <net_device.h>
 #include <NetUtilities.h>
+#include <team.h>
 
 #include "device_interfaces.h"
 #include "domains.h"
@@ -179,7 +182,7 @@ fill_address(const sockaddr* from, sockaddr* to, size_t maxLength)
 {
 	if (from != NULL) {
 		// Copy address over
-		return user_memcpy(to, from, min_c(from->sa_len, maxLength));
+		return copy_to_request(to, from, min_c(from->sa_len, maxLength));
 	}
 
 	// Fill in empty address
@@ -187,7 +190,7 @@ fill_address(const sockaddr* from, sockaddr* to, size_t maxLength)
 	empty.sa_len = 2;
 	empty.sa_family = AF_UNSPEC;
 
-	return user_memcpy(to, &empty, min_c(2, maxLength));
+	return copy_to_request(to, &empty, min_c(2, maxLength));
 }
 
 
@@ -227,7 +230,7 @@ datalink_control(net_domain* _domain, int32 option, void* value,
 		case SIOCAIFADDR:	/* same as B_SOCKET_ADD_ALIAS */
 		{
 			// add new interface address
-			if (geteuid() != 0)
+			if (geteuid() != 0 || team_current_is_jailed())
 				return B_NOT_ALLOWED;
 			if (*_length > 0 && *_length < sizeof(struct ifaliasreq))
 				return B_BAD_VALUE;
@@ -263,7 +266,7 @@ datalink_control(net_domain* _domain, int32 option, void* value,
 		case SIOCDIFADDR:	/* same as B_SOCKET_REMOVE_ALIAS */
 		{
 			// remove interface (address)
-			if (geteuid() != 0)
+			if (geteuid() != 0 || team_current_is_jailed())
 				return B_NOT_ALLOWED;
 
 			struct ifreq request;
@@ -415,7 +418,10 @@ datalink_send_routed_data(struct net_route* route, net_buffer* buffer)
 		return status;
 	}
 
-	if ((route->flags & RTF_GATEWAY) != 0) {
+	if ((route->flags & RTF_GATEWAY) != 0
+		&& (buffer->msg_flags & MSG_MCAST) == 0) {
+		// multicast datagrams go straight to the group on the link: the
+		// gateway's address would become the destination link address
 		TRACE("  gateway route\n");
 
 		// This route involves a gateway, we need to use the gateway address
@@ -454,12 +460,42 @@ datalink_send_data(net_protocol* protocol, net_domain* domain,
 
 	net_route* route = NULL;
 	status_t status;
+
+	// SO_BINDTODEVICE wins over IP_MULTICAST_IF, as on Linux. Otherwise the
+	// domain protocol decides on which interface multicast datagrams go out:
+	// the routing table would send them through the default route instead.
 	if (protocol != NULL && protocol->socket != NULL
 		&& protocol->socket->bound_to_device != 0) {
 		status = get_device_route(domain, protocol->socket->bound_to_device,
 			&route);
-	} else
-		status = get_buffer_route(domain, buffer, &route);
+	} else {
+		net_interface_address* multicastAddress = NULL;
+		net_protocol* domainProtocol = protocol;
+		while (domainProtocol != NULL
+			&& domainProtocol->module != domain->module)
+			domainProtocol = domainProtocol->next;
+		if (domainProtocol != NULL
+			&& domain->module->get_multicast_interface_address != NULL) {
+			status = domain->module->get_multicast_interface_address(
+				domainProtocol, buffer->destination, &multicastAddress);
+			if (status != B_OK)
+				return status;
+		}
+
+		if (multicastAddress != NULL) {
+			status = get_device_route(domain,
+				multicastAddress->interface->device->index, &route);
+			if (status == B_OK) {
+				// the direct route has no address to send from
+				status = domain->address_module->update_to(buffer->source,
+					multicastAddress->local);
+				if (status != B_OK)
+					put_route(domain, route);
+			}
+			((InterfaceAddress*)multicastAddress)->ReleaseReference();
+		} else
+			status = get_buffer_route(domain, buffer, &route);
+	}
 
 	TRACE("  route status: %s\n", strerror(status));
 
@@ -629,6 +665,19 @@ datalink_get_next_interface_address(net_interface* _interface,
 }
 
 
+static net_interface_address*
+datalink_select_source_address(net_route* route, const sockaddr* destination)
+{
+	if (route == NULL || route->interface_address == NULL)
+		return NULL;
+
+	InterfaceAddress* address = (InterfaceAddress*)route->interface_address;
+	Interface* interface = (Interface*)address->interface;
+	return interface->SourceAddressForDestination(address->domain, destination,
+		address);
+}
+
+
 static void
 datalink_put_interface_address(net_interface_address* address)
 {
@@ -782,6 +831,100 @@ interface_protocol_change_address(net_datalink_protocol* protocol,
 }
 
 
+/*!	Passes a request from user space that the stack does not handle itself
+	on to the device. Device drivers may access the argument directly, so the
+	ethernet driver requests are copied through a kernel buffer, and only
+	those that read data are open to everyone. Requests that are meant to
+	carry a user pointer (the socket ioctls, and BSD style ones as the compat
+	drivers use them) are passed on when the buffer lies in user space.
+*/
+static status_t
+device_control_from_user(interface_protocol* protocol, int32 option,
+	void* argument, size_t length)
+{
+	union {
+		ether_address_t		address;
+		uint32				frameSize;
+		ether_link_state_t	linkState;
+		int32				value;
+	} kernelBuffer;
+	size_t size = 0;
+	bool copyIn = false;
+
+	switch (option) {
+		case ETHER_GETADDR:
+			size = sizeof(ether_address_t);
+			break;
+		case ETHER_GETFRAMESIZE:
+			size = sizeof(uint32);
+			break;
+		case ETHER_GET_LINK_STATE:
+			size = sizeof(ether_link_state_t);
+			break;
+
+		case ETHER_NONBLOCK:
+		case ETHER_SETPROMISC:
+			size = sizeof(int32);
+			copyIn = true;
+			break;
+		case ETHER_ADDMULTI:
+		case ETHER_REMMULTI:
+			size = sizeof(ether_address_t);
+			copyIn = true;
+			break;
+
+		case ETHER_INIT:
+		case ETHER_SET_LINK_STATE_SEM:
+		case ETHER_SEND_NET_BUFFER:
+		case ETHER_RECEIVE_NET_BUFFER:
+			// only for the stack itself
+			return B_NOT_ALLOWED;
+
+		default:
+		{
+			bool isSocketRequest = option >= SIOCADDRT && option < SIOCEND;
+			bool isBSDRequest = (option & 0xe0000000) != 0;
+			if (!isSocketRequest && !isBSDRequest
+				&& !may_change_configuration()) {
+				return B_NOT_ALLOWED;
+			}
+
+			if (argument != NULL) {
+				size_t checkSize = 1;
+				if (isBSDRequest && ((option >> 16) & 0x1fff) != 0)
+					checkSize = (option >> 16) & 0x1fff;
+						// IOCPARM_LEN()
+				if (!is_user_address_range(argument, checkSize))
+					return B_BAD_ADDRESS;
+			}
+
+			return protocol->device_module->control(protocol->device,
+				option, argument, length);
+		}
+	}
+
+	// the ethernet driver requests
+	if (copyIn && !may_change_configuration())
+		return B_NOT_ALLOWED;
+	if (argument == NULL || !is_user_address_range(argument, size))
+		return B_BAD_ADDRESS;
+
+	memset(&kernelBuffer, 0, sizeof(kernelBuffer));
+	if (copyIn && user_memcpy(&kernelBuffer, argument, size) != B_OK)
+		return B_BAD_ADDRESS;
+
+	status_t status = protocol->device_module->control(protocol->device,
+		option, &kernelBuffer, size);
+	if (status != B_OK || copyIn)
+		return status;
+
+	if (user_memcpy(argument, &kernelBuffer, size) != B_OK)
+		return B_BAD_ADDRESS;
+
+	return B_OK;
+}
+
+
 static status_t
 interface_protocol_control(net_datalink_protocol* _protocol, int32 option,
 	void* argument, size_t length)
@@ -831,7 +974,7 @@ interface_protocol_control(net_datalink_protocol* _protocol, int32 option,
 			ifreq request;
 			request.ifr_count = interface->CountAddresses();
 
-			return user_memcpy(&((struct ifreq*)argument)->ifr_count,
+			return copy_to_request(&((struct ifreq*)argument)->ifr_count,
 				&request.ifr_count, sizeof(request.ifr_count));
 		}
 
@@ -861,7 +1004,7 @@ interface_protocol_control(net_datalink_protocol* _protocol, int32 option,
 				return B_BAD_VALUE;
 
 			// Copy index (in case none was specified)
-			status_t status = user_memcpy(
+			status_t status = copy_to_request(
 				&((struct ifaliasreq*)argument)->ifra_index,
 				&request.ifra_index, sizeof(request.ifra_index));
 
@@ -882,6 +1025,12 @@ interface_protocol_control(net_datalink_protocol* _protocol, int32 option,
 						->ifra_destination,
 					sizeof(sockaddr_storage));
 			}
+			if (status == B_OK) {
+				uint32 flags = address->flags & IFAF_USER_FLAGS;
+				status = copy_to_request(
+					&((struct ifaliasreq*)argument)->ifra_flags, &flags,
+					sizeof(flags));
+			}
 
 			address->ReleaseReference();
 
@@ -894,7 +1043,7 @@ interface_protocol_control(net_datalink_protocol* _protocol, int32 option,
 			struct ifreq request;
 			request.ifr_flags = interface->flags | interface->device->flags;
 
-			return user_memcpy(&((struct ifreq*)argument)->ifr_flags,
+			return copy_to_request(&((struct ifreq*)argument)->ifr_flags,
 				&request.ifr_flags, sizeof(request.ifr_flags));
 		}
 
@@ -912,7 +1061,7 @@ interface_protocol_control(net_datalink_protocol* _protocol, int32 option,
 				stats.collisions += deviceStats.collisions;
 			}
 
-			return user_memcpy(&((struct ifreq*)argument)->ifr_stats,
+			return copy_to_request(&((struct ifreq*)argument)->ifr_stats,
 				&stats, sizeof(struct ifreq_stats));
 		}
 
@@ -922,7 +1071,7 @@ interface_protocol_control(net_datalink_protocol* _protocol, int32 option,
 			struct ifreq request;
 			request.ifr_type = interface->type;
 
-			return user_memcpy(&((struct ifreq*)argument)->ifr_type,
+			return copy_to_request(&((struct ifreq*)argument)->ifr_type,
 				&request.ifr_type, sizeof(request.ifr_type));
 		}
 
@@ -932,7 +1081,7 @@ interface_protocol_control(net_datalink_protocol* _protocol, int32 option,
 			struct ifreq request;
 			request.ifr_mtu = interface->device->mtu;
 
-			return user_memcpy(&((struct ifreq*)argument)->ifr_mtu,
+			return copy_to_request(&((struct ifreq*)argument)->ifr_mtu,
 				&request.ifr_mtu, sizeof(request.ifr_mtu));
 		}
 		case SIOCSIFMTU:
@@ -976,6 +1125,8 @@ interface_protocol_control(net_datalink_protocol* _protocol, int32 option,
 			const size_t copylen = offsetof(ifreq, ifr_media) + sizeof(ifreq::ifr_media);
 			if (length > 0 && length < copylen)
 				return B_BAD_VALUE;
+			if (check_request_buffer(argument, copylen) != B_OK)
+				return B_BAD_ADDRESS;
 
 			struct ifreq request;
 			if (user_memcpy(&request, argument, copylen) != B_OK)
@@ -991,7 +1142,7 @@ interface_protocol_control(net_datalink_protocol* _protocol, int32 option,
 			struct ifreq request;
 			request.ifr_metric = interface->metric;
 
-			return user_memcpy(&((struct ifreq*)argument)->ifr_metric,
+			return copy_to_request(&((struct ifreq*)argument)->ifr_metric,
 				&request.ifr_metric, sizeof(request.ifr_metric));
 		}
 		case SIOCSIFMETRIC:
@@ -1011,6 +1162,11 @@ interface_protocol_control(net_datalink_protocol* _protocol, int32 option,
 			// interface related route options
 			return control_routes(interface, protocol->domain, option, argument,
 				length);
+	}
+
+	if (is_syscall()) {
+		// the argument is the user's buffer
+		return device_control_from_user(protocol, option, argument, length);
 	}
 
 	return protocol->device_module->control(protocol->device,
@@ -1071,7 +1227,8 @@ net_datalink_module_info gNetDatalinkModule = {
 	put_route,
 	register_route_info,
 	unregister_route_info,
-	update_route_info
+	update_route_info,
+	datalink_select_source_address
 };
 
 net_datalink_protocol_module_info gDatalinkInterfaceProtocolModule = {
