@@ -179,8 +179,14 @@ ThreadData::ChooseCoreAndCPU(CoreEntry*& targetCore, CPUEntry*& targetCPU)
 
 	bool rescheduleNeeded = false;
 
+	// A thread pinned to a CPU stays on it, whatever its mask says: it goes
+	// into that CPU's own run queue (see Enqueue()), so it has to keep that
+	// CPU's core, too. Given another core here, it was run by a CPU of a
+	// foreign core. reschedule() moves it according to its mask once it is
+	// no longer pinned.
 	CPUSet mask = GetCPUMask();
-	const bool useMask = !mask.IsEmpty();
+	const bool useMask = !mask.IsEmpty()
+		&& (fThread->pinned_to_cpu == 0 || targetCPU == NULL);
 
 	if (targetCore != NULL && (useMask && !targetCore->CPUMask().Matches(mask)))
 		targetCore = NULL;

@@ -417,8 +417,12 @@ reschedule(int32 nextState)
 		case B_THREAD_READY:
 			enqueueOldThread = true;
 
+			// A thread pinned to this CPU stays, whatever its mask says:
+			// it is moved when it is rescheduled after it has been
+			// unpinned.
 			oldThreadMask = oldThreadData->GetCPUMask();
-			useOldThreadMask = !oldThreadMask.IsEmpty();
+			useOldThreadMask = !oldThreadMask.IsEmpty()
+				&& oldThread->pinned_to_cpu == 0;
 
 			if (!oldThreadData->IsIdle() && (!useOldThreadMask || oldThreadMask.GetBit(thisCPU))) {
 				oldThreadData->Continues();
