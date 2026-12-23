@@ -154,6 +154,8 @@ struct bt_usb_dev {
 	void*			cmdRetried;		// the command sent again once
 	uint8			eventPart[2 + 255];	// an event cut by a transfer,
 	size_t			eventPartLength;	// waiting for the rest
+	int32			eventRxErrors;		// failed receives in a row
+	int32			aclRxErrors;
 	bigtime_t		aclNoCreditsSince;
 	bool			aclStarvedTold;		// no credits for long, told
 	int32			aclSent;		// for the syslog: ACL packets sent,
