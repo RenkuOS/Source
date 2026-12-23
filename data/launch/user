@@ -39,6 +39,16 @@ target desktop {
 		if file_exists /dev/sensor/accelerometer
 	}
 
+	# connects the paired speakers and headphones, which wait for the
+	# computer to connect them
+	job x-vnd.Haiku-bluetooth_server {
+		launch /system/servers/bluetooth_server
+		if file_exists ~/config/settings/Bluetooth_paired_devices
+		on initial_volumes_mounted
+		legacy
+		no_safemode
+	}
+
 	job user-bootscript {
 		launch /bin/sh ~/config/settings/boot/UserBootscript
 	}

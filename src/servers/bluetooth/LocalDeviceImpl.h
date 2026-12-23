@@ -21,6 +21,10 @@
 #include "HCITransportAccessor.h"
 
 
+// no link uses it: the handles go up to 0x0eff
+static const uint16 kInvalidHandle = 0xffff;
+
+
 struct ServerRemoteDevice
 {
 						ServerRemoteDevice()
@@ -29,10 +33,11 @@ struct ServerRemoteDevice
 							pscan_rep_mode(0),
 							link_type(0),
 							encryption_enabled(0),
-							handle(0),
+							handle(kInvalidHandle),
 							conn_state(RemoteDevice::DISCONNECTED),
 							outgoing(false),
-							services_running(0)
+							services_running(0),
+							connect_attempt(0)
 						{
 							memset(&bdaddr, 0, sizeof(bdaddr));
 							memset(classOfDevice, 0, sizeof(classOfDevice));
@@ -55,10 +60,14 @@ struct ServerRemoteDevice
 		// we opened the connection, rather than the device
 	int32				services_running;
 		// a services thread reads the records of the device now
+	uint32				connect_attempt;
+		// counts the Create Connection commands, so a timeout knows its own
 };
 
-// no link uses it: the handles go up to 0x0eff
-static const uint16 kInvalidHandle = 0xffff;
+static const uint32 kMsgConnectTimeout = 'cnTo';
+	// "hci_id", "bdaddr", "attempt": see LocalDeviceImpl::ConnectTimedOut()
+static const bigtime_t kConnectTimeout = 10000000;
+	// past the page timeout (5.12 s by default)
 
 typedef BObjectList<ServerRemoteDevice> RemoteDevicesList;
 
@@ -87,9 +96,13 @@ public:
 	void DisconnectAll();
 	bool HasLinks();
 	void		SetConnectable(bool discoverable = false);
+	bool		ReadBufferSize();
 	bool		IsDiscoverable() const { return fDiscoverable; }
 	void		RequestRemoteName(ServerRemoteDevice* rd);
 	void		AllowRoleSwitch();
+	bool		ReconnectAudioDevice(int32& index);
+	bool		ConnectPairedDevice(const bdaddr_t& address);
+	void		ConnectTimedOut(const bdaddr_t& address, uint32 attempt);
 	void SetConnEncryption(uint16 handle, bool encryption_enabled);
 
 	ServerRemoteDevice*	RemoteDeviceByAddr(bdaddr_t bdaddr);
@@ -108,6 +121,9 @@ private:
 
 	void _LinkUp(ServerRemoteDevice* rd, uint16 handle);
 	void _LinkDown(ServerRemoteDevice* rd);
+	bool _CanReconnect(ServerRemoteDevice* rd);
+	void _Reconnect(ServerRemoteDevice* rd);
+	void _KeepBufferSize(struct hci_ev_cmd_complete* event);
 
 	void HandleUnexpectedEvent(struct hci_event_header* event);
 	void HandleExpectedRequest(struct hci_event_header* event,
