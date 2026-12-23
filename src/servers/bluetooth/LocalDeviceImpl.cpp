@@ -20,6 +20,8 @@
 
 #include <PincodeWindow.h>
 
+#include "PairingConfirmationWindow.h"
+
 #include <Entry.h>
 #include <FindDirectory.h>
 #include <stdio.h>
@@ -2199,6 +2201,11 @@ LocalDeviceImpl::IOCapabilityResponse(struct hci_ev_io_capability_response* even
 	TRACE_BT("LocalDeviceImpl: %s for %s - Capability: 0x%02x, OOB: 0x%02x, Auth: 0x%02x\n",
 		__FUNCTION__, bdaddrUtils::ToString(event->bdaddr).String(), event->capability,
 		event->oob_data, event->authentication);
+
+	// it decides how the pairing is confirmed
+	ServerRemoteDevice* rd = RemoteDeviceByAddr(event->bdaddr);
+	if (rd != NULL)
+		rd->peer_io_capability = event->capability;
 }
 
 
@@ -2206,25 +2213,59 @@ void
 LocalDeviceImpl::UserConfirmationRequest(struct hci_ev_user_confirmation_request* event,
 	BMessage* request)
 {
-	size_t size;
-	void* command;
-
+	uint32 passkey = B_LENDIAN_TO_HOST_INT32(event->passkey);
 	TRACE_BT("LocalDeviceImpl: User Confirmation Request for %s (Passkey: %06" B_PRIu32 ")\n",
-		bdaddrUtils::ToString(event->bdaddr).String(), event->passkey);
+		bdaddrUtils::ToString(event->bdaddr).String(), passkey);
 
-	command = buildUserConfirmReply(event->bdaddr, &size);
+	// We tell DisplayYesNo. With a device that has neither display nor
+	// input, the association model is Just Works: there is no code to
+	// compare (Core specification, Vol 3, Part C, 5.2.2.6). It is accepted
+	// without asking only when we connected to the device, from the
+	// Bluetooth preferences or for its services: any device in range can
+	// claim to have no input and no display to pair with us unnoticed.
+	// Otherwise the user compares the codes, or for Just Works is asked.
+	ServerRemoteDevice* rd = RemoteDeviceByAddr(event->bdaddr);
+	uint8 peerCapability = rd != NULL
+		? rd->peer_io_capability : kUnknownIOCapability;
+	bool justWorks = peerCapability == HCI_IO_CAP_NO_INPUT_NO_OUTPUT;
+	if (justWorks && rd != NULL && rd->outgoing) {
+		TRACE_BT("LocalDeviceImpl: Just Works pairing with %s, accepted\n",
+			bdaddrUtils::ToString(event->bdaddr).String());
+		UserConfirmationReply(event->bdaddr, true);
+		return;
+	}
 
+	PairingConfirmationWindow* window = new PairingConfirmationWindow(GetID(),
+		event->bdaddr, passkey,
+		rd != NULL ? rd->friendly_name.String() : NULL, !justWorks);
+	window->Show();
+}
+
+
+/*!	Tells the controller whether the user accepted the pairing with the
+	device at \a address.
+*/
+void
+LocalDeviceImpl::UserConfirmationReply(bdaddr_t address, bool accept)
+{
+	uint16 ocf = accept ? OCF_USER_CONFIRM_REPLY : OCF_USER_CONFIRM_NEG_REPLY;
+	BluetoothCommand<typed_command(hci_cp_user_confirm_reply)>
+		command(OGF_LINK_CONTROL, ocf);
+	bdaddrUtils::Copy(command->bdaddr, address);
 
 	BMessage* newrequest = new BMessage;
 	newrequest->AddInt16("eventExpected", HCI_EVENT_CMD_COMPLETE);
-	newrequest->AddInt16("opcodeExpected", PACK_OPCODE(OGF_LINK_CONTROL, OCF_USER_CONFIRM_REPLY));
-
+	newrequest->AddInt16("opcodeExpected", PACK_OPCODE(OGF_LINK_CONTROL, ocf));
 	AddWantedEvent(newrequest);
 
-	if ((fHCIDelegate)->IssueCommand(command, size) == B_ERROR)
-		TRACE_BT("LocalDeviceImpl: Command issued error for reply %s\n", __FUNCTION__);
-	else
-		TRACE_BT("LocalDeviceImpl: Command issued in reply of  %s\n", __FUNCTION__);
+	if ((fHCIDelegate)->IssueCommand(command.Data(), command.Size()) == B_ERROR) {
+		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
+		ClearWantedEvent(newrequest);
+	} else {
+		TRACE_BT("LocalDeviceImpl: %s pairing with %s\n",
+			accept ? "Accepted" : "Rejected",
+			bdaddrUtils::ToString(address).String());
+	}
 }
 
 

@@ -21,6 +21,9 @@
 #include "HCITransportAccessor.h"
 
 
+// the IO capability of a device that has not told it yet
+static const uint8 kUnknownIOCapability = 0xff;
+
 struct ServerRemoteDevice
 {
 						ServerRemoteDevice()
@@ -32,7 +35,8 @@ struct ServerRemoteDevice
 							handle(0),
 							conn_state(RemoteDevice::DISCONNECTED),
 							outgoing(false),
-							services_running(0)
+							services_running(0),
+							peer_io_capability(kUnknownIOCapability)
 						{
 							memset(&bdaddr, 0, sizeof(bdaddr));
 							memset(classOfDevice, 0, sizeof(classOfDevice));
@@ -55,6 +59,8 @@ struct ServerRemoteDevice
 		// we opened the connection, rather than the device
 	int32				services_running;
 		// a services thread reads the records of the device now
+	uint8				peer_io_capability;
+		// told in its IO capability response, while pairing
 };
 
 // no link uses it: the handles go up to 0x0eff
@@ -96,6 +102,7 @@ public:
 	void		RequestRemoteName(ServerRemoteDevice* rd);
 	void		AllowRoleSwitch();
 	void SetConnEncryption(uint16 handle, bool encryption_enabled);
+	void		UserConfirmationReply(bdaddr_t address, bool accept);
 
 	ServerRemoteDevice*	RemoteDeviceByAddr(bdaddr_t bdaddr);
 	ServerRemoteDevice*	RemoteDeviceByHandle(uint16 handle);

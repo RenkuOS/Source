@@ -39,6 +39,7 @@ static const uint32 kMsgAllowRoleSwitch = 'alRs';
 #include "Debug.h"
 #include "DeskbarReplicant.h"
 #include "LocalDeviceImpl.h"
+#include "PairingConfirmationWindow.h"
 #include "SDPServer.h"
 #include "SDPClient.h"
 
@@ -250,6 +251,22 @@ void BluetoothServer::MessageReceived(BMessage* message)
 				lDeviceImpl->SetConnectable();
 			else
 				lDeviceImpl->AllowRoleSwitch();
+			return;
+		}
+
+		case kMsgUserConfirmationReply:
+		{
+			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
+			const bdaddr_t* address;
+			ssize_t size;
+			bool accept;
+			if (lDeviceImpl != NULL
+				&& message->FindData("bdaddr", B_ANY_TYPE,
+					(const void**)&address, &size) == B_OK
+				&& size == sizeof(bdaddr_t)
+				&& message->FindBool("accept", &accept) == B_OK) {
+				lDeviceImpl->UserConfirmationReply(*address, accept);
+			}
 			return;
 		}
 
