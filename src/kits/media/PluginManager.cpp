@@ -47,7 +47,8 @@ public:
 	{
 		if (position == Position()) {
 			ssize_t ret = fDataIO->Read(buffer, size);
-			fDataInputAdapter->Write(buffer, ret);
+			if (ret > 0)
+				fDataInputAdapter->Write(buffer, ret);
 			return ret;
 		}
 
@@ -66,7 +67,8 @@ public:
 	{
 		if (position == Position()) {
 			ssize_t ret = fDataIO->Write(buffer, size);
-			fDataInputAdapter->Write(buffer, ret);
+			if (ret > 0)
+				fDataInputAdapter->Write(buffer, ret);
 			return ret;
 		}
 
