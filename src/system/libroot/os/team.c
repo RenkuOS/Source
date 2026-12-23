@@ -45,3 +45,9 @@ _get_next_team_info(int32 *cookie, team_info *info, size_t size)
 	return _kern_get_next_team_info(cookie, info, size);
 }
 
+
+status_t
+enter_team_jail(void)
+{
+	return _kern_enter_team_jail();
+}

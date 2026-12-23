@@ -14,6 +14,12 @@
 	or old instructions left in an instruction cache, show up as a value of an
 	earlier round, a crash or an illegal instruction.
 
+	Then the same check, JIT style, in anonymous memory: one thread on each
+	CPU, pinned to it, runs the code each time it changed. A different thread
+	changes it every round, once through mprotect() (writable, then
+	executable), and once in place in writable and executable memory, made
+	visible with clear_caches() or __builtin___clear_cache() as a JIT does.
+
 	exec_coherency_test [rounds] [pages] [directory]
 */
 
@@ -31,11 +37,13 @@
 #include <unistd.h>
 
 #include <OS.h>
+#include <image.h>
 
 
 static const int kPageSize = B_PAGE_SIZE;
 
-#if defined(__arm__) || defined(__i386__) || defined(__x86_64__)
+#if defined(__arm__) || defined(__aarch64__) || defined(__i386__) \
+	|| defined(__x86_64__)
 #	define SUPPORTED_ARCHITECTURE
 #endif
 
@@ -43,14 +51,19 @@ static const int kPageSize = B_PAGE_SIZE;
 #ifdef SUPPORTED_ARCHITECTURE
 
 
-// ARM: movw r0, #value; bx lr - x86: mov eax, value; ret; padding
+// ARM: movw r0, #value; bx lr - ARM64: movz w0, #value; ret
+// x86: mov eax, value; ret; padding
 static const int kFunctionSize = 8;
 static const int kFunctionsPerPage = kPageSize / kFunctionSize;
 static const int kCalledEvery = 17;
 
-static sigjmp_buf sJump;
-static volatile int sSignal;
+static __thread sigjmp_buf sJump;
+static __thread volatile int sSignal;
 static volatile bool sStop;
+
+extern "C" int _kern_get_cpu();
+extern "C" status_t _kern_set_thread_affinity(thread_id id, const void* mask,
+	size_t size);
 
 
 static void
@@ -75,6 +88,12 @@ write_function(uint8_t* code, uint32_t value)
 	uint32_t instructions[2] = {
 		0xe3000000 | ((value & 0xf000) << 4) | (value & 0x0fff),
 		0xe12fff1e
+	};
+	memcpy(code, instructions, sizeof(instructions));
+#elif defined(__aarch64__)
+	uint32_t instructions[2] = {
+		0x52800000 | (value << 5),
+		0xd65f03c0
 	};
 	memcpy(code, instructions, sizeof(instructions));
 #else
@@ -136,6 +155,182 @@ spin(void*)
 	}
 	return NULL;
 }
+
+
+//	#pragma mark - JIT style
+
+
+struct JitTest {
+	uint8_t*			protectCode;
+		// changed between mprotect() to writable and back to executable
+	uint8_t*			flushCode;
+		// writable and executable, changed in place
+	int					rounds;
+	int					threads;
+	int32				cpus;
+	pthread_barrier_t	barrier;
+	int32				calls;
+	int32				wrong;
+	int32				crashes;
+};
+
+struct JitThread {
+	JitTest*			test;
+	int					index;
+};
+
+
+static void
+write_jit_code(uint8_t* code, int round, int step)
+{
+	for (int f = 0; f < kFunctionsPerPage; f++)
+		write_function(code + f * kFunctionSize, value_for(round, step, f));
+}
+
+
+static void
+run_jit_code(JitTest* test, const uint8_t* code, int round, int step)
+{
+	atomic_add(&test->calls, kFunctionsPerPage);
+	for (int f = 0; f < kFunctionsPerPage; f++) {
+		uint32_t (*function)() = (uint32_t (*)())(code + f * kFunctionSize);
+		uint32_t expected = value_for(round, step, f);
+		if (sigsetjmp(sJump, 1) != 0) {
+			if (atomic_add(&test->crashes, 1) < 10) {
+				printf("JIT round %d, step %d, function %d, CPU %" B_PRId32
+					": signal %d\n", round, step, f, (int32)_kern_get_cpu(),
+					sSignal);
+			}
+			continue;
+		}
+		uint32_t value = function();
+		if (value != expected && atomic_add(&test->wrong, 1) < 10) {
+			printf("JIT round %d, step %d, function %d, CPU %" B_PRId32 ": %#"
+				B_PRIx32 " instead of %#" B_PRIx32 "\n", round, step, f,
+				(int32)_kern_get_cpu(), value, expected);
+		}
+	}
+}
+
+
+/*!	Waits until every thread got here. After it, the code changed by another
+	CPU can be run: the barrier's syscalls, and on ARM64 the ISB, are the
+	context synchronization the architecture requires on this CPU.
+*/
+static void
+jit_sync(JitTest* test)
+{
+	pthread_barrier_wait(&test->barrier);
+#if defined(__aarch64__)
+	asm volatile("isb" : : : "memory");
+#endif
+}
+
+
+static void*
+jit_thread(void* data)
+{
+	JitThread* self = (JitThread*)data;
+	JitTest* test = self->test;
+
+	uint32 mask[64];
+		// more than any CPUSet: the kernel takes its size from the front
+	memset(mask, 0, sizeof(mask));
+	int32 cpu = self->index % test->cpus;
+	mask[cpu / 32] |= 1u << (cpu % 32);
+	if (_kern_set_thread_affinity(find_thread(NULL), mask, sizeof(mask))
+			!= B_OK) {
+		fprintf(stderr, "could not pin a thread to CPU %" B_PRId32 "\n", cpu);
+	}
+
+	for (int round = 0; round < test->rounds; round++) {
+		bool writer = round % test->threads == self->index;
+		if (writer) {
+			if (mprotect(test->protectCode, kPageSize, PROT_READ | PROT_WRITE)
+					!= 0) {
+				fprintf(stderr, "mprotect(): %s\n", strerror(errno));
+				exit(1);
+			}
+			write_jit_code(test->protectCode, round, 0);
+			if (mprotect(test->protectCode, kPageSize, PROT_READ | PROT_EXEC)
+					!= 0) {
+				fprintf(stderr, "mprotect(): %s\n", strerror(errno));
+				exit(1);
+			}
+		}
+		jit_sync(test);
+		run_jit_code(test, test->protectCode, round, 0);
+
+		if (writer) {
+			write_jit_code(test->flushCode, round, 1);
+			if (round % 2 == 0) {
+				clear_caches(test->flushCode, kPageSize,
+					B_FLUSH_DCACHE | B_INVALIDATE_ICACHE);
+			} else {
+				__builtin___clear_cache((char*)test->flushCode,
+					(char*)test->flushCode + kPageSize);
+			}
+		}
+		jit_sync(test);
+		run_jit_code(test, test->flushCode, round, 1);
+	}
+	return NULL;
+}
+
+
+/*!	Runs the JIT style rounds with one thread per CPU (at least two), and
+	adds the calls and failures to the counts.
+*/
+static int
+jit_test(int rounds, long& calls, long& wrong, long& crashes)
+{
+	JitTest test;
+	memset(&test, 0, sizeof(test));
+	system_info info;
+	get_system_info(&info);
+	test.cpus = info.cpu_count;
+	test.threads = test.cpus < 2 ? 2 : test.cpus;
+	test.rounds = rounds;
+
+	void* protectCode = mmap(NULL, kPageSize, PROT_READ | PROT_WRITE,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	void* flushCode = mmap(NULL, kPageSize, PROT_READ | PROT_WRITE | PROT_EXEC,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (protectCode == MAP_FAILED || flushCode == MAP_FAILED) {
+		fprintf(stderr, "could not map the JIT code: %s\n", strerror(errno));
+		return 1;
+	}
+	test.protectCode = (uint8_t*)protectCode;
+	test.flushCode = (uint8_t*)flushCode;
+	pthread_barrier_init(&test.barrier, NULL, test.threads);
+
+	pthread_t* threads = new pthread_t[test.threads];
+	JitThread* data = new JitThread[test.threads];
+	for (int i = 0; i < test.threads; i++) {
+		data[i].test = &test;
+		data[i].index = i;
+		pthread_create(&threads[i], NULL, jit_thread, &data[i]);
+	}
+	for (int i = 0; i < test.threads; i++)
+		pthread_join(threads[i], NULL);
+
+	delete[] threads;
+	delete[] data;
+	pthread_barrier_destroy(&test.barrier);
+	munmap(protectCode, kPageSize);
+	munmap(flushCode, kPageSize);
+
+	printf("JIT: %d rounds on %d threads, %" B_PRId32 " calls: %" B_PRId32
+		" wrong values, %" B_PRId32 " crashes\n", rounds, test.threads,
+		test.calls, test.wrong, test.crashes);
+	calls += test.calls;
+	wrong += test.wrong;
+	crashes += test.crashes;
+	return 0;
+}
+
+
+//	#pragma mark -
 
 
 int
@@ -213,6 +408,9 @@ main(int argc, char** argv)
 
 	printf("%d rounds of %d pages, %ld calls: %ld wrong values, %ld crashes\n",
 		rounds, pages, calls, wrong, crashes);
+
+	if (jit_test(rounds, calls, wrong, crashes) != 0)
+		return 1;
 	return wrong + crashes > 0 ? 1 : 0;
 }
 

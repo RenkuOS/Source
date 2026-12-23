@@ -24,6 +24,7 @@
  */
 
 #ifndef OSS_3_0_D_H
+#define OSS_3_0_D_H
 
 #define mmIH_RB_CNTL                                                            0xe30
 #define mmIH_RB_BASE                                                            0xe31
