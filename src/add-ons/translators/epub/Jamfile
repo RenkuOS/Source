@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons translators epub ;
+
+SubDirHdrs [ FDirName $(SUBDIR) $(DOTDOT) shared ] ;
+
+AddResources EPUBTranslator : EPUBTranslator.rdef ;
+
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup ] {
+	on $(architectureObject) {
+		UseBuildFeatureHeaders zlib ;
+
+		Includes [ FGristFiles EPUBCore.cpp ConfigView.cpp ]
+			: [ BuildFeatureAttribute zlib : headers ] ;
+
+		Translator [ MultiArchDefaultGristFiles EPUBTranslator ] :
+			EPUBMain.cpp
+			EPUBTranslator.cpp
+			EPUBCore.cpp
+			ConfigView.cpp
+			: be translation [ MultiArchDefaultGristFiles libtranslatorsutils.a ]
+				[ BuildFeatureAttribute zlib : library ]
+				[ TargetLibstdc++ ] [ TargetLibsupc++ ] localestub
+			: true
+		;
+	}
+}
+
+DoCatalogs EPUBTranslator :
+	x-vnd.Haiku-EPUBTranslator
+	:
+	EPUBMain.cpp
+	EPUBTranslator.cpp
+	ConfigView.cpp
+;
