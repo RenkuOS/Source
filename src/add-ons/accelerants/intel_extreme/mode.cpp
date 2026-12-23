@@ -342,7 +342,7 @@ static bool
 use_panel_refresh(Port* panel, display_mode& mode)
 {
 	display_timing hardware;
-	panel->ScaledTiming(mode, hardware);
+	panel->ScaledTiming(mode, hardware, true);
 
 	const uint64 hardwareTotal = (uint64)hardware.h_total * hardware.v_total;
 	if (hardwareTotal == 0)
@@ -855,10 +855,12 @@ intel_set_display_mode(display_mode* mode)
 
 	// A panel that scales the mode runs at its own timing: report the refresh
 	// rate it really has, also to the caller (app_server keeps this mode).
+	// The whole timing goes back: intel_propose_display_mode() may have
+	// changed the totals the pixel clock was computed for.
 	Port* panel = only_display();
 	if (panel != NULL && panel->IsInternalPanel()
 		&& use_panel_refresh(panel, target)) {
-		mode->timing.pixel_clock = target.timing.pixel_clock;
+		mode->timing = target.timing;
 	}
 
 	// Valleyview: the panel has pipe A without a port of its own; it shows

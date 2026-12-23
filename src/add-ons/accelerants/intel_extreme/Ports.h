@@ -70,9 +70,10 @@ virtual status_t					SetDisplayMode(display_mode* mode,
 										uint32 colorMode) { return B_ERROR; };
 
 								// the timing the port sends for the mode; true
-								// when a panel scales it from its own timing
+								// when a panel scales it from its own timing;
+								// quiet: no trace (called for each listed mode)
 virtual	bool						ScaledTiming(const display_mode& mode,
-										display_timing& hardware);
+										display_timing& hardware, bool quiet);
 
 virtual pipe_index					PipePreference();
 
@@ -153,7 +154,7 @@ virtual	bool						IsInternalPanel() { return true; }
 virtual status_t					SetDisplayMode(display_mode* mode,
 										uint32 colorMode);
 virtual	bool						ScaledTiming(const display_mode& mode,
-										display_timing& hardware);
+										display_timing& hardware, bool quiet);
 
 virtual pipe_index					PipePreference();
 
@@ -218,7 +219,7 @@ virtual	bool						IsInternalPanel();
 virtual status_t					SetDisplayMode(display_mode* mode,
 										uint32 colorMode);
 virtual	bool						ScaledTiming(const display_mode& mode,
-										display_timing& hardware);
+										display_timing& hardware, bool quiet);
 
 virtual pipe_index					PipePreference();
 
@@ -265,7 +266,7 @@ virtual	bool						IsInternalPanel() { return _IsInternalPanel(); }
 virtual status_t					SetDisplayMode(display_mode* mode,
 										uint32 colorMode);
 virtual	bool						ScaledTiming(const display_mode& mode,
-										display_timing& hardware);
+										display_timing& hardware, bool quiet);
 
 virtual	uint32						MaxPixelClock();
 virtual	bool						SupportsPixelClock(uint32 pixelClock);
