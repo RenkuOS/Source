@@ -68,6 +68,7 @@ SYSTEM_SERVERS += [ FFilterByBuildFeatures
 SYSTEM_ADD_ONS_TRANSLATORS += [ FFilterByBuildFeatures
 	AVIFTranslator@libavif
 	BMPTranslator
+	EPUBTranslator
 	GIFTranslator
 	HEICTranslator@!gcc2
 	HVIFTranslator
