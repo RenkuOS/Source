@@ -3645,6 +3645,7 @@ vm_set_area_protection(area_id areaID, uint32 newProtection,
 
 	bool changePageProtection = true;
 	bool changeTopCachePagesOnly = false;
+	bool keepLowerCachePagesReadOnly = false;
 
 	if (isWritable && !becomesWritable) {
 		// writable -> !writable
@@ -3698,6 +3699,11 @@ vm_set_area_protection(area_id areaID, uint32 newProtection,
 				changeTopCachePagesOnly = true;
 			}
 		}
+	} else if (becomesWritable && cache->source != NULL) {
+		// writable -> writable: The pages of lower caches are mapped read-only
+		// and must stay so, so that writing them faults and copies them into
+		// this cache instead of modifying the source (copy-on-write).
+		keepLowerCachePagesReadOnly = true;
 	} else {
 		// we don't have anything special to do in all other cases
 	}
@@ -3708,7 +3714,14 @@ vm_set_area_protection(area_id areaID, uint32 newProtection,
 			VMTranslationMap* map = area->address_space->TranslationMap();
 			map->Lock();
 
-			if (changeTopCachePagesOnly) {
+			if (keepLowerCachePagesReadOnly) {
+				// Apply the other protection changes to all pages, then make
+				// the top cache's pages writable below.
+				map->ProtectArea(area,
+					newProtection & ~(B_WRITE_AREA | B_KERNEL_WRITE_AREA));
+			}
+
+			if (changeTopCachePagesOnly || keepLowerCachePagesReadOnly) {
 				page_num_t firstPageOffset = area->cache_offset / B_PAGE_SIZE;
 				page_num_t lastPageOffset
 					= firstPageOffset + area->Size() / B_PAGE_SIZE;
