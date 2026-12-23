@@ -43,6 +43,16 @@ SimpleTest secure_socket_handshake_timeout_test
 	: secure_socket_handshake_timeout_test.cpp
 	: be $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) ;
 
+# Its TLS server uses OpenSSL directly.
+if [ FIsBuildFeatureEnabled openssl ] {
+	UseBuildFeatureHeaders openssl ;
+	Includes [ FGristFiles http_refuse_downgrade_test.cpp ]
+		: [ BuildFeatureAttribute openssl : headers ] ;
+	SimpleTest http_refuse_downgrade_test : http_refuse_downgrade_test.cpp
+		: be libnetservices.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
+		[ TargetLibstdc++ ] [ BuildFeatureAttribute openssl : libraries ] ;
+}
+
 UseHeaders [ FDirName $(HAIKU_TOP) src kits network libnetapi ] ;
 
 SimpleTest WirelessScanSelectTest : WirelessScanSelectTest.cpp ;
