@@ -81,6 +81,7 @@
 
 #include "if_rtwxvar.h"
 
+#include <driver_settings.h>
 #include <net/ifq.h>
 #include <net/if_types.h>
 
@@ -2585,25 +2586,47 @@ rtwx_update_edca(struct rtwx_softc* sc)
 }
 
 
-/*!	Static BA CAM entries for the RX agreements, as rtw89 programs them;
-	0 leaves every agreement to the dynamic entry the hardware creates by
-	itself (the fallback of rtw89_fw_h2c_ba_cam(), fw.c:2620-2626). A
-	diagnostic switch for the AP's retransmissions of frames already
-	received.
-*/
-#ifndef RTWX_BA_CAM_STATIC
-#	define RTWX_BA_CAM_STATIC		1
-#endif
-
-/*!	RX A-MPDU (Block Ack agreements the AP sets up); 0 declines every
-	ADDBA request: rtwx_ampdu_rx_start() fails, so net80211 answers with
-	status REFUSED (ieee80211_recv_addba_req(), ieee80211_input.c:
-	3001-3017) and the AP sends single MPDUs. No BA CAM H2C is sent. A
-	diagnostic switch for the stalls of bulk downloads.
+/*!	The defaults of the settings (struct rtwx_settings):
+	 - rx_ampdu: RX A-MPDU (Block Ack agreements the AP sets up); false
+	   declines every ADDBA request: rtwx_ampdu_rx_start() fails, so
+	   net80211 answers with status REFUSED (ieee80211_recv_addba_req(),
+	   ieee80211_input.c:3001-3017), the AP sends single MPDUs and no BA
+	   CAM H2C is sent;
+	 - ba_cam_static: static BA CAM entries for the agreements, as rtw89
+	   programs them; false leaves every agreement to the dynamic entry the
+	   hardware creates by itself (the fallback of rtw89_fw_h2c_ba_cam(),
+	   fw.c:2620-2626).
 */
 #ifndef RTWX_RX_AMPDU
 #	define RTWX_RX_AMPDU			1
 #endif
+#ifndef RTWX_BA_CAM_STATIC
+#	define RTWX_BA_CAM_STATIC		1
+#endif
+
+struct rtwx_settings rtwx_settings = {
+	.rx_ampdu = RTWX_RX_AMPDU,
+	.ba_cam_static = RTWX_BA_CAM_STATIC,
+};
+
+
+/*!	Reads the settings file and logs the switches in effect. */
+static void
+rtwx_read_settings(void)
+{
+	void* handle = load_driver_settings("realtekwifi89");
+	if (handle != NULL) {
+		rtwx_settings.rx_ampdu = get_driver_boolean_parameter(handle,
+			"rx_ampdu", rtwx_settings.rx_ampdu, true);
+		rtwx_settings.ba_cam_static = get_driver_boolean_parameter(handle,
+			"ba_cam_static", rtwx_settings.ba_cam_static, true);
+		unload_driver_settings(handle);
+	}
+	RTWX_NOTE("attach: settings (%s): rx_ampdu %s, ba_cam_static %s",
+		handle != NULL ? "from the settings file" : "defaults",
+		rtwx_settings.rx_ampdu ? "on" : "off",
+		rtwx_settings.ba_cam_static ? "on" : "off");
+}
 
 
 /*!	ic_ampdu_rx_start: the AP set up an RX Block Ack agreement. rtw89
@@ -2621,20 +2644,20 @@ rtwx_ampdu_rx_start(struct ieee80211com* ic, struct ieee80211_node* ni,
 
 	if (!sc->sc_associated || tid >= IEEE80211_NUM_TID)
 		return ENOTSUP;
-	if (!RTWX_RX_AMPDU) {
+	if (!rtwx_settings.rx_ampdu) {
 		if ((sc->sc_ampdu_refused & (1u << tid)) == 0) {
 			sc->sc_ampdu_refused |= 1u << tid;
-			RTWX_NOTE("ba: RX agreement TID %u declined (RTWX_RX_AMPDU=0)",
+			RTWX_NOTE("ba: RX agreement TID %u declined (rx_ampdu off)",
 				tid);
 		}
 		return ENOTSUP;
 	}
-	int entry = RTWX_BA_CAM_STATIC
+	int entry = rtwx_settings.ba_cam_static
 		? rtwx_ba_cam(sc, true, tid, ba->ba_winstart, ba->ba_winsize) : -1;
 	RTWX_NOTE("ba: RX agreement TID %u, SSN %u, window %u, %s", tid,
 		ba->ba_winstart, ba->ba_winsize, entry >= 0 ? "static BA CAM entry"
-			: RTWX_BA_CAM_STATIC ? "dynamic BA CAM entry"
-			: "dynamic BA CAM entry (static entries off, RTWX_BA_CAM_STATIC=0)");
+			: rtwx_settings.ba_cam_static ? "dynamic BA CAM entry"
+			: "dynamic BA CAM entry (ba_cam_static off)");
 	return 0;
 }
 
@@ -2647,7 +2670,7 @@ rtwx_ampdu_rx_stop(struct ieee80211com* ic, struct ieee80211_node* ni,
 
 	if (!sc->sc_associated || tid >= IEEE80211_NUM_TID)
 		return;
-	if (RTWX_BA_CAM_STATIC && RTWX_RX_AMPDU)
+	if (rtwx_settings.ba_cam_static && rtwx_settings.rx_ampdu)
 		rtwx_ba_cam(sc, false, tid, 0, 0);
 	RTWX_NOTE("ba: RX agreement TID %u ended", tid);
 }
@@ -3017,8 +3040,7 @@ rtwx_attach(device_t dev)
 		else
 			RTWX_NOTE("attach: interrupts established (MSI), masked");
 	}
-	if (!RTWX_RX_AMPDU)
-		RTWX_NOTE("attach: rx A-MPDU off (RTWX_RX_AMPDU=0)");
+	rtwx_read_settings();
 	rtwx_pci_config_intr_mask(sc);
 
 	if (failure == NULL && rtwx_pci_alloc_rings(sc) != B_OK)

@@ -30,6 +30,17 @@
  * The default level comes from RTWX_DEBUG_LEVEL at compile time.
  */
 extern int rtwx_debug;
+
+/*!	Switches read at attach from the driver settings file
+	(~/config/settings/kernel/drivers/realtekwifi89, load_driver_settings()):
+	one "name true|false" per line. Missing names keep the defaults, which
+	are rtw89's behaviour.
+*/
+struct rtwx_settings {
+	bool				rx_ampdu;		// accept the AP's RX Block Ack agreements
+	bool				ba_cam_static;	// static BA CAM entries for them
+};
+extern struct rtwx_settings rtwx_settings;
 extern bool rtwx_bringup;
 
 #define RTWX_NOTE(format, args...)	printf("rtwx: " format "\n", ##args)
