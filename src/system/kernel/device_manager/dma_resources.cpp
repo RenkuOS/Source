@@ -419,8 +419,11 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 	// current iteration state
 	uint32 vecIndex = request->VecIndex();
 	uint32 vecOffset = request->VecOffset();
+	// The partial begin is transferred too, like with maxOperationLength
+	// below; leaving it out would let dmaLength reach the limit before the
+	// data is done.
 	generic_size_t totalLength = min_c(request->RemainingBytes(),
-		fRestrictions.max_transfer_size);
+		fRestrictions.max_transfer_size - partialBegin);
 
 	if (maxOperationLength > 0
 		&& maxOperationLength < totalLength + partialBegin) {
@@ -579,6 +582,11 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 			length = fRestrictions.max_transfer_size - dmaLength;
 			TRACE("  vec %" B_PRIu32 ": restricting length to %lu due to transfer size "
 				"limit\n", i, length);
+			if (length == 0) {
+				// The transfer is full; a zero length would turn into one
+				// reaching the next boundary below.
+				break;
+			}
 		}
 		_RestrictBoundaryAndSegmentSize(base, length);
 
@@ -770,6 +778,18 @@ DMAResource::RecycleBuffer(DMABuffer* buffer)
 		fBounceBuffers.Add(buffer->BounceBuffer());
 		buffer->SetBounceBuffer(NULL);
 	}
+}
+
+
+/*!	How many DMA buffers and bounce buffers are not in use: for the I/O
+	scheduler's report when it cannot start anything.
+*/
+void
+DMAResource::GetFreeBufferCounts(uint32& buffers, uint32& bounceBuffers)
+{
+	MutexLocker _(fLock);
+	buffers = fDMABuffers.Count();
+	bounceBuffers = fBounceBuffers.Count();
 }
 
 

@@ -1,11 +1,17 @@
 SubDir HAIKU_TOP src tests add-ons kernel drivers power ;
 
+UsePrivateHeaders device ;
+
 SubDirHdrs $(HAIKU_TOP) src add-ons kernel drivers power acpi_battery ;
 SubDirHdrs $(HAIKU_TOP) src add-ons kernel drivers power apple_smc ;
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel drivers power acpi_sbs ;
 SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons kernel drivers power
 	acpi_battery ] ;
 SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons kernel drivers power
 	apple_smc ] ;
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons kernel drivers power
+	acpi_sbs ] ;
 
 SimpleTest ThinkPadChargeTest : ThinkPadChargeTest.cpp thinkpad_charge_logic.cpp ;
 SimpleTest AppleSmcTest : AppleSmcTest.cpp apple_smc_logic.cpp ;
+SimpleTest AcpiSbsTest : AcpiSbsTest.cpp sbs_logic.cpp ;

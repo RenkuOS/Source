@@ -47,6 +47,8 @@ public:
 									TreeIterator* iterator);
 	virtual status_t			OpenRemovedInodeFailed(status_t reason,
 									Inode* inode);
+	virtual status_t			DuplicateDirectoryFound(block_run run,
+									Inode* parent, const char* treeName);
 	virtual status_t			OpenBPlusTreeFailed(Inode* inode);
 	virtual status_t			TreeIterationFailed(status_t reason,
 									Inode* parent);
@@ -59,6 +61,8 @@ private:
 
 			void				_Push(block_run run, bool referenced);
 			void				_AcquireAndPush(block_run run);
+			status_t			_PushAttributeDirectory(Inode* inode);
+			bool				_AlreadyPushed(block_run run);
 
 private:
 			Volume*				fVolume;
@@ -68,6 +72,12 @@ private:
 			Inode*				fParent;
 			Stack<stack_node>	fStack;
 			TreeIterator*		fIterator;
+
+			// the directories pushed so far, an open addressing hash set of
+			// their block numbers + 1 (0 marks an unused slot)
+			off_t*				fPushed;
+			uint32				fPushedSlots;
+			uint32				fPushedCount;
 
 			uint32				fFlags;
 };

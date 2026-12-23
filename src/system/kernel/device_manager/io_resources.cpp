@@ -8,6 +8,7 @@
 
 #include "io_resources.h"
 
+#include <new>
 #include <stdlib.h>
 #include <string.h>
 
@@ -54,6 +55,8 @@ io_resource_private::_Init()
 status_t
 io_resource_private::Acquire(const io_resource& resource)
 {
+	if (type != 0)
+		return B_BUSY;
 	if (!_IsValid(resource))
 		return B_BAD_VALUE;
 
@@ -79,14 +82,13 @@ io_resource_private::Acquire(const io_resource& resource)
 			break;
 	}
 
+	// Compare half-open intervals. The exclusive end of the last byte of
+	// 32-bit MMIO is 4 GiB and needs one more bit than the resource base.
+	const uint64 end = (uint64)base + length;
 	ResourceTypeList::Iterator iterator = list->GetIterator();
 	while (iterator.HasNext()) {
-		io_resource* resource = iterator.Next();
-
-		// we need the "base + length - 1" trick to avoid wrap around at 4 GB
-		if (resource->base >= base
-			&& resource->base + length - 1 <= base + length - 1) {
-			// This range is already covered by someone else
+		const io_resource* other = iterator.Next();
+		if (other->base < end && base < (uint64)other->base + other->length) {
 			// TODO: we might want to ignore resources that belong to
 			// a node that isn't used.
 			_Init();
@@ -126,11 +128,12 @@ io_resource_private::_IsValid(const io_resource& resource)
 {
 	switch (resource.type) {
 		case B_IO_MEMORY:
-			return resource.base + resource.length > resource.base;
+			return resource.length != 0
+				&& resource.length - 1 <= UINT32_MAX - resource.base;
 		case B_IO_PORT:
-			return (uint16)resource.base == resource.base
-				&& (uint16)resource.length == resource.length
-				&& resource.base + resource.length > resource.base;
+			return resource.base <= UINT16_MAX && resource.length != 0
+				&& resource.length <= UINT16_MAX
+				&& resource.length - 1 <= UINT16_MAX - resource.base;
 		case B_ISA_DMA_CHANNEL:
 			return resource.base <= 8;
 
