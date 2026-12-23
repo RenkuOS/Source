@@ -6,6 +6,9 @@
 
 #include <package/hpkg/RepositoryWriterImpl.h>
 
+#include <stdlib.h>
+#include <string.h>
+
 #include <algorithm>
 #include <new>
 
@@ -278,6 +281,7 @@ status_t
 RepositoryWriterImpl::_Finish()
 {
 	hpkg_repo_header header;
+	memset(&header, 0, sizeof(header));
 
 	// write repository info
 	uint64 infoLength;
@@ -288,6 +292,12 @@ RepositoryWriterImpl::_Finish()
 	// write package attributes
 	uint64 packagesLength;
 	_WritePackageAttributes(header, packagesLength);
+	if (packagesLength > kMaxRepositoryPackagesSize) {
+		fListener->PrintError("package attributes are %" B_PRIu64 " bytes, "
+			"more than the %" B_PRIuSIZE " bytes readers accept\n",
+			packagesLength, kMaxRepositoryPackagesSize);
+		return B_BAD_DATA;
+	}
 
 	// flush the heap writer
 	result = fHeapWriter->Finish();
@@ -452,7 +462,16 @@ RepositoryWriterImpl::_WriteRepositoryInfo(hpkg_repo_header& header,
 	}
 
 	ssize_t	flattenedSize = archive.FlattenedSize();
-	char buffer[flattenedSize];
+	if ((size_t)flattenedSize > kMaxRepositoryInfoSize) {
+		fListener->PrintError("repository info is %" B_PRIdSSIZE " bytes, "
+			"more than the %" B_PRIuSIZE " bytes readers accept (are the "
+			"licenses too big?)\n", flattenedSize, kMaxRepositoryInfoSize);
+		return B_BAD_DATA;
+	}
+	char* buffer = (char*)malloc(flattenedSize);
+	if (buffer == NULL)
+		throw std::bad_alloc();
+	MemoryDeleter bufferDeleter(buffer);
 	if ((result = archive.Flatten(buffer, flattenedSize)) != B_OK) {
 		fListener->PrintError("can't flatten repository header!\n");
 		return result;
