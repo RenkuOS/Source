@@ -1594,8 +1594,10 @@ Compositor::_ShadowRow(int32 left, int32 y, int32 width,
 				uint32 value = UINT32_MAX;
 				for (int32 c = 0; c < activeCount; c++) {
 					const ShadowCorner& corner = *active[c];
-					const int32 dx = abs(left + x - corner.centerX);
-					const int32 dy = abs(y - corner.centerY);
+					const int32 dx = corner.left
+						? corner.centerX - left - x : left + x - corner.centerX;
+					const int32 dy = corner.top
+						? corner.centerY - y : y - corner.centerY;
 					const uint32 edge = dx < corner.curveSize
 							&& dy < corner.curveSize
 						? corner.curve[dy * corner.curveSize + dx] : 0;
