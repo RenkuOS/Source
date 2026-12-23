@@ -13,6 +13,11 @@
 	B_SAVE_REQUESTED message the save panel sends after "Replace", naming
 	the symbolic link.
 
+	The file that replaces the link is written under a temporary name first.
+	The second case takes the first two of these names beforehand, with a
+	symbolic link and with a file: neither may be followed, erased or
+	removed.
+
 	Usage: SymlinkSaveTest <empty scratch dir> [StyledEdit binary]
 */
 
@@ -91,6 +96,22 @@ make_file(const BString& path, const char* content)
 }
 
 
+/*!	Returns the thread of the team's window with the given title. */
+static thread_id
+window_thread(team_id team, const char* title)
+{
+	BString name("w>");
+	name << title;
+	thread_info info;
+	int32 cookie = 0;
+	while (get_next_thread_info(team, &cookie, &info) == B_OK) {
+		if (name == info.name)
+			return info.thread;
+	}
+	return -1;
+}
+
+
 static BString
 cat(const BString& base, const char* path)
 {
@@ -153,6 +174,8 @@ main(int argc, char** argv)
 		return 2;
 	}
 
+	const thread_id windowThread = window_thread(team, "new.txt");
+
 	printf("case save-as: save the document as \"link\" (a symbolic link to "
 		"master.txt)\n");
 	entry_ref dirRef;
@@ -173,6 +196,51 @@ main(int argc, char** argv)
 	check(!is_link_to(linkPath, "master.txt"), "the link is gone");
 	BDirectory directory(dir.String());
 	check(directory.CountEntries() == 3, "no other file left in the folder");
+
+	printf("case taken names: the first two temporary names exist already\n");
+	if (windowThread < 0) {
+		check(false, "found the window thread");
+	} else {
+		BString first;
+		first.SetToFormat("%s/.StyledEdit-save-%" B_PRId32 "-0", dir.String(),
+			windowThread);
+		BString second;
+		second.SetToFormat("%s/.StyledEdit-save-%" B_PRId32 "-1",
+			dir.String(), windowThread);
+		make_file(cat(dir, "/victim.txt"), "VICTIM");
+		make_file(second, "KEEP");
+		if (symlink("victim.txt", first.String()) != 0
+			|| symlink("master.txt", cat(dir, "/link2").String()) != 0) {
+			fprintf(stderr, "cannot create the links\n");
+			BMessenger(NULL, team).SendMessage(B_QUIT_REQUESTED);
+			return 2;
+		}
+
+		BMessage saveAgain(B_SAVE_REQUESTED);
+		saveAgain.AddRef("directory", &dirRef);
+		saveAgain.AddString("name", "link2");
+		window.SendMessage(&saveAgain);
+
+		BString link2Path = cat(dir, "/link2");
+		for (int i = 0; i < 50 && !is_file_with(link2Path, "EXPERIMENTAL");
+				i++) {
+			snooze(100000);
+		}
+
+		check(is_file_with(link2Path, "EXPERIMENTAL"),
+			"\"link2\" is now a file with the document");
+		check(is_file_with(cat(dir, "/master.txt"), "MASTER"),
+			"the link target master.txt is unchanged");
+		check(is_link_to(first, "victim.txt"),
+			"the link with the first temporary name is still there");
+		check(is_file_with(cat(dir, "/victim.txt"), "VICTIM"),
+			"its target victim.txt is unchanged");
+		check(is_file_with(second, "KEEP"),
+			"the file with the second temporary name is unchanged");
+		directory.Rewind();
+		check(directory.CountEntries() == 7,
+			"no other file left in the folder");
+	}
 
 	BMessenger(NULL, team).SendMessage(B_QUIT_REQUESTED);
 	printf("%d failure(s)\n", sFailures);
