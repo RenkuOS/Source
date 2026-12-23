@@ -31,6 +31,7 @@
 #include <FindDirectory.h>
 
 #include "DeskButton.h"
+#include "RemoveAction.h"
 #include "VolumeWindow.h"
 
 
@@ -136,7 +137,6 @@ main(int argc, char **argv)
 	
 	bool correctCmd = true;
 	
-	bool removePresence = false;
 	for (int32 i = 1; argv[i]!=NULL; i++) {
 		if (strcmp(argv[i], "--help") == 0)
 			break;
@@ -254,8 +254,6 @@ main(int argc, char **argv)
 				title->Truncate(index);
 				BString *action = new BString(argv[i] + 4);
 				action->Remove(0, index+1);
-				const char* lookfor = "desklink --remove";
-				if (action->FindFirst(lookfor)>-1) removePresence=true;
 				BMessage* param = new BMessage();
 				param->AddString("title",title->String());
 				param->AddString("action",action->String());
@@ -287,10 +285,22 @@ main(int argc, char **argv)
 
 		err = deskbar.AddItem(&ref);
 		if (err != B_OK) {
+			// The link gets a "Remove replicant" item, unless one of the
+			// user's actions removes this link already. An action that
+			// removes another link does not count.
+			bool removable = true;
+			for (int32 j = 0; j < actionList.CountItems(); j++) {
+				BString* action = (BString*)actionList.ItemAt(j);
+				if (action_removes_link(action->String(), ref.name)) {
+					removable = false;
+					break;
+				}
+			}
+
 			const float height = deskbar.MaxItemHeight();
 			err = deskbar.AddItem(new DeskButton(BRect(BPoint(0, 0),
 					BSize(height, height)),
-				&ref, ref.name, titleList, actionList, !removePresence));
+				&ref, ref.name, titleList, actionList, removable));
 			if (err != B_OK) {
 				printf("desklink: Deskbar refuses link to '%s': %s\n", argv[i], strerror(err));
 				return 1;
