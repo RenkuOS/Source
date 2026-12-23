@@ -2434,6 +2434,19 @@ fork_team(void)
 			parentThread->name, parentThread->priority, NULL, team->id, thread);
 		threadCreationAttributes.forkArgs = forkArgs;
 		threadCreationAttributes.flags |= THREAD_CREATION_FLAG_DEFER_SIGNALS;
+
+		// The child's only thread is a replica of the calling thread, so it
+		// keeps that thread's pthread: pthread_self() and the thread-specific
+		// data must not change to the main thread's when a thread other than
+		// the main thread forks. The address space is a copy, so the pointer
+		// is valid in the child.
+		pthread_t pthread = NULL;
+		if (user_memcpy(&pthread, &parentThread->user_thread->pthread,
+				sizeof(pthread)) != B_OK) {
+			status = B_BAD_ADDRESS;
+			goto err6;
+		}
+		threadCreationAttributes.pthread = pthread;
 		threadCreationAttributes.signal_mask = thread->sig_block_mask;
 		threadID = thread_create_thread(threadCreationAttributes, false);
 		if (threadID < 0) {
