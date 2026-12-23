@@ -105,6 +105,7 @@ void device_set_softc(device_t dev, void *softc);
 int device_printf(device_t dev, const char *, ...) __printflike(2, 3);
 void device_set_desc(device_t dev, const char *desc);
 void device_set_desc_copy(device_t dev, const char *desc);
+void device_set_descf(device_t dev, const char *format, ...) __printflike(2, 3);
 const char *device_get_desc(device_t dev);
 device_t device_get_parent(device_t dev);
 u_int32_t device_get_flags(device_t dev);
