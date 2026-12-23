@@ -1,0 +1,24 @@
+SubDir HAIKU_TOP src tests servers package ;
+
+AddSubDirSupportedPlatforms libbe_test ;
+
+UsePrivateHeaders shared storage ;
+UsePrivateSystemHeaders ;
+
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src servers package ] ;
+
+# make an index past the end of a std::vector fail the test
+SubDirC++Flags -D_GLIBCXX_ASSERTIONS ;
+
+UnitTestLib libpackage_daemontest.so :
+	PackageDaemonTestAddon.cpp
+
+	FSTransactionTest.cpp
+
+	# from the package_daemon
+	DebugSupport.cpp
+	Exception.cpp
+	FSTransaction.cpp
+
+	: be package [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
