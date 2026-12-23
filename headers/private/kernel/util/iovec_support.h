@@ -44,10 +44,11 @@ generic_memcpy(generic_addr_t dest, bool destPhysical, generic_addr_t src, bool 
 /*!
  * Copies an array of `iovec`s from userland.
  * Callers must verify vecCount <= IOV_MAX and supply their own vecs buffer.
+ * Afterwards every vector with a length has a base in userland, and an
+ * empty vector has a base in userland or a NULL base.
  */
 static inline status_t
-get_iovecs_from_user(const iovec* userVecs, size_t vecCount, iovec* vecs,
-	bool permitNull = false)
+get_iovecs_from_user(const iovec* userVecs, size_t vecCount, iovec* vecs)
 {
 	if (vecCount == 0)
 		return B_BAD_VALUE;
@@ -60,14 +61,11 @@ get_iovecs_from_user(const iovec* userVecs, size_t vecCount, iovec* vecs,
 
 	size_t total = 0;
 	for (size_t i = 0; i < vecCount; i++) {
-		if (permitNull && vecs[i].iov_base == NULL)
-			continue;
 		if (vecs[i].iov_len == 0) {
 			// Nothing is read from or written to an empty vector, so its
 			// base does not matter (POSIX, and Linux and the BSDs accept
 			// any base, NULL included). The base is not passed on unless
-			// it is a userland address, though: after this function every
-			// vector either has a NULL base or a base in userland.
+			// it is a userland address, though.
 			if (!IS_USER_ADDRESS(vecs[i].iov_base))
 				vecs[i].iov_base = NULL;
 			continue;
