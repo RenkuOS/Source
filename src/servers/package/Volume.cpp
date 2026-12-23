@@ -1290,6 +1290,11 @@ Volume::_RunQueuedScripts(bool run)
 		if (!run || scriptPath.InitCheck() != B_OK)
 			continue;
 
+		// Get the removal on disk before running the script, or a reset
+		// while it runs brings the link back. (Syncing the directory node
+		// wouldn't commit BFS's journal.)
+		sync();
+
 		INFORM("running queued post-installation script \"%s\"\n",
 			scriptPath.Path());
 		errno = 0;
