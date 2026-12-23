@@ -14,6 +14,7 @@
 #include "bluetooth/HCI/btHCI_command.h"
 
 #include <bluetooth/bdaddrUtils.h>
+#include <bluetooth/DeviceClass.h>
 #include <bluetooth/bluetooth_error.h>
 #include <bluetooth/LinkKeyUtils.h>
 #include <bluetooth/HCI/btHCI_event.h>
@@ -23,6 +24,7 @@
 #include "PairingConfirmationWindow.h"
 
 #include <Entry.h>
+#include <File.h>
 #include <FindDirectory.h>
 #include <stdio.h>
 #include <syslog.h>
@@ -1830,6 +1832,11 @@ LocalDeviceImpl::SetConnectable(bool discoverable)
 void
 LocalDeviceImpl::SetUpController(int32 step)
 {
+	if (step == kSetUpClassOfDevice) {
+		_WriteClassOfDevice();
+		return;
+	}
+
 	if (step == kSetUpReadVersion) {
 		size_t size;
 		void* command = buildReadLocalVersionInformation(&size);
@@ -1881,6 +1888,53 @@ LocalDeviceImpl::SetUpController(int32 step)
 	}
 
 	if (status == B_ERROR) {
+		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
+		ClearWantedEvent(request);
+	}
+}
+
+
+/*!	Tells what we are: the class chosen in the Bluetooth preferences, or a
+	laptop computer. The controller starts as an unknown device, which
+	devices show as such.
+*/
+void
+LocalDeviceImpl::_WriteClassOfDevice()
+{
+	// major class Computer, minor class Laptop, no service classes
+	uint32 record = 0x00010c;
+
+	BPath path;
+	BMessage settings;
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK
+		&& path.Append("Bluetooth_settings") == B_OK) {
+		BFile file(path.Path(), B_READ_ONLY);
+		const DeviceClass* stored;
+		ssize_t size;
+		if (file.InitCheck() == B_OK && settings.Unflatten(&file) == B_OK
+			&& settings.FindData("DeviceClass", B_RAW_TYPE,
+				(const void**)&stored, &size) == B_OK
+			&& size == sizeof(DeviceClass)) {
+			DeviceClass deviceClass = *stored;
+			if (!deviceClass.IsUnknownDeviceClass())
+				record = deviceClass.Record();
+		}
+	}
+
+	BluetoothCommand<typed_command(hci_write_dev_class)>
+		command(OGF_CONTROL_BASEBAND, OCF_WRITE_CLASS_OF_DEV);
+	command->dev_class[0] = record & 0xff;
+	command->dev_class[1] = (record >> 8) & 0xff;
+	command->dev_class[2] = (record >> 16) & 0xff;
+
+	BMessage* request = new BMessage;
+	request->AddInt16("eventExpected", HCI_EVENT_CMD_COMPLETE);
+	request->AddInt16("opcodeExpected",
+		PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_WRITE_CLASS_OF_DEV));
+	AddWantedEvent(request);
+
+	TRACE_BT("LocalDeviceImpl: class of device %06" B_PRIx32 "\n", record);
+	if (fHCIDelegate->IssueCommand(command.Data(), command.Size()) == B_ERROR) {
 		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
 		ClearWantedEvent(request);
 	}

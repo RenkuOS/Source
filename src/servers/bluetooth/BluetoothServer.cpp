@@ -520,7 +520,8 @@ BluetoothServer::_ScheduleDeviceSetup(hci_id id)
 	static const int32 kSetUpSteps[] = {
 		LocalDeviceImpl::kSetUpReadVersion,
 		LocalDeviceImpl::kSetUpEventMask,
-		LocalDeviceImpl::kSetUpSimplePairing
+		LocalDeviceImpl::kSetUpSimplePairing,
+		LocalDeviceImpl::kSetUpClassOfDevice
 	};
 	bigtime_t delay = 500000;
 	for (size_t i = 0; i < B_COUNT_OF(kSetUpSteps); i++) {

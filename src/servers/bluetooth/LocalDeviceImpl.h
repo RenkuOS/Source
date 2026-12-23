@@ -106,7 +106,8 @@ public:
 	enum {
 		kSetUpReadVersion = 0,
 		kSetUpEventMask,
-		kSetUpSimplePairing
+		kSetUpSimplePairing,
+		kSetUpClassOfDevice
 	};
 	void		SetUpController(int32 step);
 	void SetConnEncryption(uint16 handle, bool encryption_enabled);
@@ -125,6 +126,7 @@ private:
 	int32				fResetPending;
 
 	void SaveRemoteDevices();
+	void _WriteClassOfDevice();
 	void LoadRemoteDevices();
 
 	void _LinkUp(ServerRemoteDevice* rd, uint16 handle);
