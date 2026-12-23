@@ -439,6 +439,8 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fSendMax(0),
 	fSendUrgentOffset(0),
 	fSendWindow(0),
+	fSendWl1(0),
+	fSendWl2(0),
 	fSendMaxWindow(0),
 	fSendMaxSegmentSize(TCP_DEFAULT_MAX_SEGMENT_SIZE),
 	fSendMaxSegments(0),
@@ -1675,6 +1677,8 @@ void
 TCPEndpoint::_PrepareReceivePath(tcp_segment_header& segment)
 {
 	fInitialReceiveSequence = segment.sequence;
+	fSendWl1 = segment.sequence;
+	fSendWl2 = segment.acknowledge;
 	fFinishReceived = false;
 	fReceiveSizingTimestamp = 0;
 
@@ -1722,6 +1726,12 @@ TCPEndpoint::_PrepareReceivePath(tcp_segment_header& segment)
 
 	fSendMaxSegments = fCongestionWindow / fSendMaxSegmentSize;
 	fSlowStartThreshold = (uint32)segment.advertised_window << fSendWindowShift;
+
+	// The initial send window is taken from the opening segment directly
+	// (RFC 9293, 3.10.7.2/3.10.7.3): the segment may not carry an
+	// acceptable acknowledgement, so it would not pass the update check
+	// in _Receive().
+	fSendWindow = segment.AdvertisedWindow(fSendWindowShift);
 }
 
 
@@ -1919,6 +1929,9 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 
 	uint32 advertisedWindow = segment.AdvertisedWindow(fSendWindowShift);
 	size_t segmentLength = buffer->size;
+	tcp_sequence segmentSequence = segment.sequence;
+		// as received, before any trimming below - the sequence number the
+		// send window update check of RFC 9293 section 3.10.7.4 refers to
 
 	// First, handle the most common case for uni-directional data transfer
 	// (known as header prediction - the segment must not change the window,
@@ -1942,6 +1955,8 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 			&& fReceiveQueue.IsContiguous()
 			&& fReceiveQueue.Free() >= segmentLength
 			&& (fFlags & FLAG_NO_RECEIVE) == 0) {
+			fSendWl1 = segment.sequence;
+			fSendWl2 = segment.acknowledge;
 			if (_AddData(segment, buffer))
 				_NotifyReader();
 
@@ -2107,9 +2122,20 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 	// a duplicate acknowledgement must not change the window (RFC 5681)
 	const bool windowChanged = advertisedWindow != fSendWindow;
 
-	fSendWindow = advertisedWindow;
-	if (advertisedWindow > fSendMaxWindow)
-		fSendMaxWindow = advertisedWindow;
+	// Only accept the window update from a segment that is at least as new
+	// as the one that last updated the window, and whose acknowledgement
+	// is acceptable - reordered or retransmitted segments must not shrink
+	// or reopen the window with stale information (RFC 9293, 3.10.7.4).
+	if ((fSendWl1 < segmentSequence
+			|| (fSendWl1 == segmentSequence && fSendWl2 <= segment.acknowledge))
+		&& fSendUnacknowledged <= segment.acknowledge
+		&& segment.acknowledge <= fSendMax) {
+		fSendWindow = advertisedWindow;
+		fSendWl1 = segmentSequence;
+		fSendWl2 = segment.acknowledge;
+		if (advertisedWindow > fSendMaxWindow)
+			fSendMaxWindow = advertisedWindow;
+	}
 
 	// Then look at the acknowledgement for any updates
 

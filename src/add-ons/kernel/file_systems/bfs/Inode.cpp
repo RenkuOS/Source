@@ -628,6 +628,7 @@ Inode::_RemoveIterator(AttributeIterator* iterator)
 
 /*!	Tries to free up "bytes" space in the small_data section by moving
 	attributes to real files. Used for system attributes like the name.
+	If that is not possible, nothing is moved, and B_DEVICE_FULL is returned.
 	You need to hold the fSmallDataLock when you call this method
 */
 status_t
@@ -636,7 +637,20 @@ Inode::_MakeSpaceForSmallData(Transaction& transaction, bfs_inode* node,
 {
 	ASSERT_LOCKED_RECURSIVE(&fSmallDataLock);
 
+	// Check first if moving all attributes we may move would be enough, so
+	// that we don't move any in vain
+	int32 movable = 0;
+	for (small_data* item = node->SmallDataStart(); !item->IsLast(node);
+			item = item->Next()) {
+		if (*item->Name() != FILE_NAME_NAME && strcmp(name, item->Name()))
+			movable += item->Size();
+	}
+	if (movable < bytes)
+		return B_DEVICE_FULL;
+
 	while (bytes > 0) {
+		// Move the first attribute that is large enough, or the largest one
+		// if none is
 		small_data* item = node->SmallDataStart();
 		small_data* max = NULL;
 		int32 index = 0, maxIndex = 0;
@@ -650,14 +664,12 @@ Inode::_MakeSpaceForSmallData(Transaction& transaction, bfs_inode* node,
 				max = item;
 			}
 
-			// Remove the first one large enough to free the needed amount of
-			// bytes
 			if (bytes < (int32)item->Size())
 				break;
 		}
 
-		if (item->IsLast(node) || (int32)item->Size() < bytes || max == NULL)
-			return B_ERROR;
+		if (max == NULL)
+			return B_DEVICE_FULL;
 
 		bytes -= max->Size();
 
@@ -665,13 +677,13 @@ Inode::_MakeSpaceForSmallData(Transaction& transaction, bfs_inode* node,
 		// Luckily, this doesn't cause any index updates
 
 		Inode* attribute;
-		status_t status = CreateAttribute(transaction, item->Name(),
-			item->Type(), &attribute);
+		status_t status = CreateAttribute(transaction, max->Name(),
+			max->Type(), &attribute);
 		if (status != B_OK)
 			RETURN_ERROR(status);
 
-		size_t length = item->DataSize();
-		status = attribute->WriteAt(transaction, 0, item->Data(), &length);
+		size_t length = max->DataSize();
+		status = attribute->WriteAt(transaction, 0, max->Data(), &length);
 
 		ReleaseAttribute(attribute);
 
@@ -679,7 +691,7 @@ Inode::_MakeSpaceForSmallData(Transaction& transaction, bfs_inode* node,
 			Vnode vnode(fVolume, Attributes());
 			Inode* attributes;
 			if (vnode.Get(&attributes) < B_OK
-				|| attributes->Remove(transaction, name) < B_OK) {
+				|| attributes->Remove(transaction, max->Name()) < B_OK) {
 				FATAL(("Could not remove newly created attribute!\n"));
 			}
 
@@ -836,9 +848,10 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 					(uint32)((uint8*)node + fVolume->InodeSize()
 						- (uint8*)last);
 
-				if (_MakeSpaceForSmallData(transaction, node, name, needed)
-						!= B_OK)
-					return B_ERROR;
+				status = _MakeSpaceForSmallData(transaction, node, name,
+					needed);
+				if (status != B_OK)
+					return status;
 
 				// reset our pointers
 				item = node->SmallDataStart();
@@ -901,8 +914,10 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 			return B_DEVICE_FULL;
 
 		// make room for the new attribute
-		if (_MakeSpaceForSmallData(transaction, node, name, spaceNeeded) < B_OK)
-			return B_ERROR;
+		status = _MakeSpaceForSmallData(transaction, node, name,
+			spaceNeeded);
+		if (status != B_OK)
+			return status;
 
 		// get new last item!
 		item = node->SmallDataStart();

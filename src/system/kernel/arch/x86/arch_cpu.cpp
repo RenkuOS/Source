@@ -33,6 +33,7 @@
 
 #include <arch_system_info.h>
 #include <arch/x86/apic.h>
+#include <arch/x86/arch_acpi_processor.h>
 #include <arch/x86/timer.h>
 #include <boot/kernel_args.h>
 
@@ -1756,6 +1757,11 @@ arch_cpu_init_post_modules(kernel_args* args)
 		sCpuRendezvous = sCpuRendezvous2 = 0;
 		call_all_cpus(&init_mtrrs, NULL);
 	}
+
+	// Tell the firmware what the OS handles (processor _OSC or _PDC), before
+	// cpu.cpp loads the cpufreq module, which may enable HWP, and the cpuidle
+	// module.
+	x86_acpi_processor_handshake();
 
 	size_t threadExitLen = (addr_t)x86_end_userspace_thread_exit
 		- (addr_t)x86_userspace_thread_exit;

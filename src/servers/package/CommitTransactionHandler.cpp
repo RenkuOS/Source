@@ -1618,10 +1618,20 @@ CommitTransactionHandler::_QueuePostInstallScripts()
 				continue;
 			}
 
-			// symlink to the script
+			// symlink to the script, named after the package as well, since
+			// scripts of different packages may have the same name
+			// (Must not throw: the activation change has been applied.)
+			BString linkName = package->RevisionedName();
+			if (!linkName.IsEmpty())
+				linkName << '-' << scriptPath.Leaf();
+			if (linkName.IsEmpty()) {
+				ERROR("Can't queue script %s: out of memory\n",
+					scriptPath.Path());
+				continue;
+			}
 			BSymLink scriptLink;
-			scriptsDirectory.CreateSymLink(scriptPath.Leaf(),
-				scriptPath.Path(), &scriptLink);
+			scriptsDirectory.CreateSymLink(linkName, scriptPath.Path(),
+				&scriptLink);
 			if (scriptLink.InitCheck() != B_OK) {
 				ERROR("Creating symlink failed: %s\n", strerror(scriptLink.InitCheck()));
 				continue;
@@ -1878,8 +1888,14 @@ CommitTransactionHandler::_WriteTextFile(const RelativePath& directoryPath,
 		return error;
 	}
 
+	// A short list would leave packages out at the next boot, and the file
+	// is renamed into place right after: it must be complete and on disk.
 	ssize_t bytesWritten = file.Write(content.String(),
 		content.Length());
+	if (bytesWritten >= 0 && bytesWritten != content.Length())
+		bytesWritten = B_IO_ERROR;
+	if (bytesWritten >= 0)
+		bytesWritten = file.Sync();
 	if (bytesWritten < 0) {
 		ERROR("CommitTransactionHandler::_WriteTextFile(): failed to write "
 			"file \"%s/%s\": %s\n", directoryPath.ToString().String(), fileName,
