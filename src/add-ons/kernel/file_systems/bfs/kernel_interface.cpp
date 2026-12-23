@@ -114,7 +114,9 @@ iterative_io_finished_hook(void* cookie, io_request* request, status_t status,
 {
 	Inode* inode = (Inode*)cookie;
 	rw_lock_read_unlock(&inode->Lock());
-	put_vnode(inode->GetVolume()->FSVolume(), inode->ID());
+	// This thread reports finished I/O. Freeing a removed node could make it
+	// wait for a lock whose holder waits for that I/O.
+	put_vnode_async(inode->GetVolume()->FSVolume(), inode->ID());
 	return B_OK;
 }
 
@@ -1083,10 +1085,13 @@ bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 		status = file_cache_disable(inode->FileCache());
 	}
 
-	entry_cache_add(volume->ID(), directory->ID(), name, *_vnodeID);
-
-	if (status == B_OK)
+	// Only a successful Inode::Create() sets the ID; on failure it is the
+	// caller's uninitialized variable, and other threads could look it up
+	// until the entry is removed again below.
+	if (status == B_OK) {
+		entry_cache_add(volume->ID(), directory->ID(), name, *_vnodeID);
 		status = transaction.Done();
+	}
 
 	if (status == B_OK) {
 		// register the cookie

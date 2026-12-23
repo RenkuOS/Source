@@ -21,3 +21,7 @@ if $(TARGET_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) = 0 {
 		Depends thread_local_dlclose_test : $(module) ;
 	}
 }
+
+# test_tls_stress.sh builds these with the native gcc, too
+SimpleTest tls_stress_test : tls_stress_test.c ;
+Addon tls_stress_module.so : tls_stress_module.c ;

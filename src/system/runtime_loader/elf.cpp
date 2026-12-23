@@ -794,6 +794,11 @@ unload_library(void* handle, image_id imageID, bool addOn)
 		update_image_ids();
 	}
 
+	// Only process images made disposable by this unload_library() call.
+	// If invoked recursively from a destructor of an outer unload, leave any
+	// images already queued by the outer unload untouched.
+	image_t* prevTail = get_disposable_images().tail;
+
 	// we only check images that have been already initialized
 
 	// An image that threads still have hooks in is kept. Those that were
@@ -825,7 +830,8 @@ unload_library(void* handle, image_id imageID, bool addOn)
 
 	put_images_kept_for_threads();
 
-	while ((image = get_disposable_images().head) != NULL) {
+	while ((image = prevTail != NULL
+			? prevTail->next : get_disposable_images().head) != NULL) {
 		dequeue_disposable_image(image);
 
 		if ((image->flags & RFLAG_INITIALIZED) != 0) {
@@ -858,6 +864,8 @@ unload_library(void* handle, image_id imageID, bool addOn)
 		unmap_image(image);
 
 		image_event(image, IMAGE_EVENT_UNLOADING);
+
+		put_image_dependencies(image);
 
 		delete_image(image);
 	}
