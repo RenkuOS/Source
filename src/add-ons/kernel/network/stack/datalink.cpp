@@ -418,7 +418,10 @@ datalink_send_routed_data(struct net_route* route, net_buffer* buffer)
 		return status;
 	}
 
-	if ((route->flags & RTF_GATEWAY) != 0) {
+	if ((route->flags & RTF_GATEWAY) != 0
+		&& (buffer->msg_flags & MSG_MCAST) == 0) {
+		// multicast datagrams go straight to the group on the link: the
+		// gateway's address would become the destination link address
 		TRACE("  gateway route\n");
 
 		// This route involves a gateway, we need to use the gateway address
@@ -457,12 +460,42 @@ datalink_send_data(net_protocol* protocol, net_domain* domain,
 
 	net_route* route = NULL;
 	status_t status;
+
+	// SO_BINDTODEVICE wins over IP_MULTICAST_IF, as on Linux. Otherwise the
+	// domain protocol decides on which interface multicast datagrams go out:
+	// the routing table would send them through the default route instead.
 	if (protocol != NULL && protocol->socket != NULL
 		&& protocol->socket->bound_to_device != 0) {
 		status = get_device_route(domain, protocol->socket->bound_to_device,
 			&route);
-	} else
-		status = get_buffer_route(domain, buffer, &route);
+	} else {
+		net_interface_address* multicastAddress = NULL;
+		net_protocol* domainProtocol = protocol;
+		while (domainProtocol != NULL
+			&& domainProtocol->module != domain->module)
+			domainProtocol = domainProtocol->next;
+		if (domainProtocol != NULL
+			&& domain->module->get_multicast_interface_address != NULL) {
+			status = domain->module->get_multicast_interface_address(
+				domainProtocol, buffer->destination, &multicastAddress);
+			if (status != B_OK)
+				return status;
+		}
+
+		if (multicastAddress != NULL) {
+			status = get_device_route(domain,
+				multicastAddress->interface->device->index, &route);
+			if (status == B_OK) {
+				// the direct route has no address to send from
+				status = domain->address_module->update_to(buffer->source,
+					multicastAddress->local);
+				if (status != B_OK)
+					put_route(domain, route);
+			}
+			((InterfaceAddress*)multicastAddress)->ReleaseReference();
+		} else
+			status = get_buffer_route(domain, buffer, &route);
+	}
 
 	TRACE("  route status: %s\n", strerror(status));
 
@@ -629,6 +662,19 @@ datalink_get_next_interface_address(net_interface* _interface,
 	*_address = address;
 
 	return gotOne;
+}
+
+
+static net_interface_address*
+datalink_select_source_address(net_route* route, const sockaddr* destination)
+{
+	if (route == NULL || route->interface_address == NULL)
+		return NULL;
+
+	InterfaceAddress* address = (InterfaceAddress*)route->interface_address;
+	Interface* interface = (Interface*)address->interface;
+	return interface->SourceAddressForDestination(address->domain, destination,
+		address);
 }
 
 
@@ -979,6 +1025,12 @@ interface_protocol_control(net_datalink_protocol* _protocol, int32 option,
 						->ifra_destination,
 					sizeof(sockaddr_storage));
 			}
+			if (status == B_OK) {
+				uint32 flags = address->flags & IFAF_USER_FLAGS;
+				status = copy_to_request(
+					&((struct ifaliasreq*)argument)->ifra_flags, &flags,
+					sizeof(flags));
+			}
 
 			address->ReleaseReference();
 
@@ -1175,7 +1227,8 @@ net_datalink_module_info gNetDatalinkModule = {
 	put_route,
 	register_route_info,
 	unregister_route_info,
-	update_route_info
+	update_route_info,
+	datalink_select_source_address
 };
 
 net_datalink_protocol_module_info gDatalinkInterfaceProtocolModule = {

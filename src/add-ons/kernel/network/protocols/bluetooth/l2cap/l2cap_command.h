@@ -18,6 +18,8 @@ net_buffer*	make_l2cap_connection_req(uint8& code, uint16 psm, uint16 scid);
 net_buffer*	make_l2cap_connection_rsp(uint8& code,
 	uint16 dcid, uint16 scid, uint16 result, uint16 status);
 
+net_buffer*	make_l2cap_configuration_options(uint16* mtu,
+	uint16* flush_timeout, l2cap_qos* flow);
 net_buffer*	make_l2cap_configuration_req(uint8& code, uint16 dcid, uint16 flags,
 	uint16* mtu, uint16* flush_timeout, l2cap_qos* flow);
 net_buffer*	make_l2cap_configuration_rsp(uint8& code, uint16 scid, uint16 flags,

@@ -433,6 +433,7 @@ static status_t common_path_read_stat(int fd, char* path, bool traverseLeafLink,
 static status_t vnode_path_to_vnode(struct vnode* vnode, char* path,
 	bool traverseLeafLink, bool kernel,
 	VnodePutter& _vnode, ino_t* _parentID, char* leafName = NULL);
+static status_t check_vnode_visible(struct vnode* vnode, bool kernel);
 static status_t dir_vnode_to_path(struct vnode* vnode, char* buffer,
 	size_t bufferSize, bool kernel);
 static status_t fd_and_path_to_vnode(int fd, char* path, bool traverseLeafLink,
@@ -986,6 +987,26 @@ create_new_vnode_and_lock(dev_t mountID, ino_t vnodeID, struct vnode*& _vnode,
 }
 
 
+/*!	Frees the pages of a removed vnode that is about to be freed. They are
+	never written back, but until they are freed, its modified pages count
+	toward the device's modified page quota, and a writer can wait for that
+	while holding a lock that the file system's remove_vnode() needs.
+	The vnode must be busy, have no references, and the caller must not hold
+	the sVnodeLock, the vnode's lock or its cache's lock.
+*/
+static void
+discard_removed_vnode_pages(struct vnode* vnode)
+{
+	if (!vnode->IsRemoved() || vnode->cache == NULL)
+		return;
+
+	VMCache* cache = vnode->cache;
+	cache->Lock();
+	cache->Discard(0, cache->virtual_end);
+	cache->Unlock();
+}
+
+
 /*!	Frees the vnode and all resources it has acquired, and removes
 	it from the vnode hash as well as from its mount structure.
 	Will also make sure that any cache modifications are written back.
@@ -1024,6 +1045,9 @@ free_vnode(struct vnode* vnode, bool reenter)
 				snooze(1000);
 		}
 	}
+
+	// Free the pages of a removed node before the file system removes it.
+	discard_removed_vnode_pages(vnode);
 
 	// Note: If this vnode has a cache attached, there will still be two
 	// references to that cache at this point. The last one belongs to the vnode
@@ -1136,6 +1160,11 @@ dec_vnode_ref_count(struct vnode* vnode, bool alwaysFree, bool reenter)
 		if (alwaysFree || reenter) {
 			free_vnode(vnode, reenter);
 		} else {
+			// The undertaker frees one node at a time, and it can wait in a
+			// file system for a writer that waits for the modified page quota.
+			// Free the pages now, so that queued nodes do not count toward it.
+			discard_removed_vnode_pages(vnode);
+
 			InterruptsSpinLocker locker(sToBeFreedVnodesLock);
 			sToBeFreedVnodes.Add(vnode);
 			locker.Unlock();
@@ -2055,7 +2084,11 @@ disconnect_mount_or_vnode_fds(struct fs_mount* mount,
 			if (descriptor == NULL || (descriptor->open_mode & O_DISCONNECTED) != 0)
 				continue;
 
-			inc_fd_ref_count(descriptor);
+			if (!inc_fd_ref_count(descriptor)) {
+				// disconnected and closed via another team in the meantime
+				put_fd(descriptor);
+				continue;
+			}
 
 			// if this descriptor points at this mount, we
 			// need to disconnect it to be able to unmount
@@ -2184,6 +2217,12 @@ entry_ref_to_vnode(dev_t mountID, ino_t directoryID, const char* name,
 	if (status < 0)
 		return status;
 
+	status = check_vnode_visible(directory, kernel);
+	if (status != B_OK) {
+		put_vnode(directory);
+		return status;
+	}
+
 	return vnode_path_to_vnode(directory, clonedName, traverse, kernel,
 		_vnode, NULL);
 }
@@ -2200,8 +2239,14 @@ lookup_dir_entry(struct vnode* dir, const char* name, struct vnode** _vnode)
 	bool missing;
 
 	if (dir->mount->entry_cache.Lookup(dir->id, name, id, missing)) {
-		return missing ? B_ENTRY_NOT_FOUND
-			: get_vnode(dir->device, id, _vnode, true, false);
+		if (missing)
+			return B_ENTRY_NOT_FOUND;
+		if (get_vnode(dir->device, id, _vnode, true, false) == B_OK)
+			return B_OK;
+
+		// The entry may have been removed, and its node deleted, after we
+		// found it in the cache (then get_vnode() fails with B_BUSY, or the
+		// file system can no longer read the node): ask the file system.
 	}
 
 	status_t status = FS_CALL(dir, lookup, name, &id);
@@ -2963,6 +3008,10 @@ get_new_fd(struct fd_ops* ops, struct fs_mount* mount, struct vnode* vnode,
 			// FIFOs, and sockets specially, so we allow seeking all others.
 			default:
 				descriptor->pos = 0;
+				// A read from a character device (a terminal) may wait for a
+				// long time; it must not hold the position lock that a write
+				// to the same descriptor needs.
+				descriptor->atomic_pos = !S_ISCHR(vnode->Type());
 				break;
 		}
 	}
@@ -3082,6 +3131,69 @@ resolve_covered_parent(struct vnode* parent, dev_t* _device, ino_t* _node,
 	}
 
 	return status;
+}
+
+
+/*!	Returns whether the directory \a vnode is the calling team's root
+	directory or below it. A team that has not chroot()ed sees everything.
+	Opening by entry_ref or node_ref skips the path walk that keeps a chrooted
+	team inside its root, so those calls check with this instead.
+*/
+static bool
+is_dir_vnode_visible(struct vnode* vnode, bool kernel)
+{
+	if (kernel)
+		return true;
+
+	struct io_context* ioContext = get_current_io_context(false);
+	struct vnode* root;
+	{
+		ReadLocker locker(sIOContextRootLock);
+		root = ioContext->root;
+		if (root == sRoot)
+			return true;
+		inc_vnode_ref_count(root);
+	}
+	VnodePutter rootPutter(root);
+
+	inc_vnode_ref_count(vnode);
+	VnodePutter current(vnode);
+	for (int32 level = 0; level < 4096; level++) {
+		if (current.Get() == root)
+			return true;
+
+		if (Vnode* coveredVnode = get_covered_vnode(current.Get()))
+			current.SetTo(coveredVnode);
+
+		struct vnode* parent;
+		if (lookup_dir_entry(current.Get(), "..", &parent) != B_OK)
+			return false;
+		if (parent == current.Get()) {
+			// the global root: the node is outside the team's root
+			put_vnode(parent);
+			return false;
+		}
+		current.SetTo(parent);
+	}
+
+	return false;
+}
+
+
+/*!	Checks that \a vnode, got by device and inode as the directory of an
+	entry_ref or as a node_ref, is visible to the calling team (see
+	is_dir_vnode_visible()). Nodes that are not directories pass: they can
+	only be opened through their directory.
+	The check is made on the vnode that is then used, so that the inode
+	cannot be reused for another node in between.
+*/
+static status_t
+check_vnode_visible(struct vnode* vnode, bool kernel)
+{
+	if (S_ISDIR(vnode->Type()) && !is_dir_vnode_visible(vnode, kernel))
+		return B_ENTRY_NOT_FOUND;
+
+	return B_OK;
 }
 
 
@@ -3983,6 +4095,30 @@ put_vnode(fs_volume* volume, ino_t vnodeID)
 	}
 
 	dec_vnode_ref_count(vnode, false, true);
+	return B_OK;
+}
+
+
+/*!	Like put_vnode(), but if this was the last reference, the vnode undertaker
+	frees the node, not the calling thread. For threads that must not wait for
+	the locks of a file system, like those that report finished I/O.
+*/
+extern "C" status_t
+put_vnode_async(fs_volume* volume, ino_t vnodeID)
+{
+	struct vnode* vnode;
+
+	rw_lock_read_lock(&sVnodeLock);
+	vnode = lookup_vnode(volume->id, vnodeID);
+	rw_lock_read_unlock(&sVnodeLock);
+
+	if (vnode == NULL) {
+		KDEBUG_ONLY(panic("put_vnode_async(%p, %" B_PRIdINO "): not found!",
+			volume, vnodeID));
+		return B_BAD_VALUE;
+	}
+
+	dec_vnode_ref_count(vnode, false, false);
 	return B_OK;
 }
 
@@ -4965,6 +5101,44 @@ vfs_get_vnode_name(struct vnode* vnode, char* name, size_t nameSize)
 }
 
 
+/*!	For the node monitor: whether the calling team may watch the node, or
+	with \a node < 0, the volume \a device (all of it must be visible, as
+	for a query). With both < 0, only mounts are watched: that tells no more
+	than next_dev().
+*/
+status_t
+vfs_check_watch_visible(dev_t device, ino_t node, bool kernel)
+{
+	if (kernel || device < 0)
+		return B_OK;
+
+	struct io_context* ioContext = get_current_io_context(false);
+	{
+		ReadLocker locker(sIOContextRootLock);
+		if (ioContext->root == sRoot)
+			return B_OK;
+	}
+
+	if (node < 0) {
+		struct fs_mount* mount;
+		status_t status = get_mount(device, &mount);
+		if (status != B_OK)
+			return status;
+		bool visible = is_dir_vnode_visible(mount->root_vnode, false);
+		put_mount(mount);
+		return visible ? B_OK : B_ENTRY_NOT_FOUND;
+	}
+
+	struct vnode* temp;
+	status_t status = get_vnode(device, node, &temp, true, false);
+	if (status != B_OK)
+		return status;
+	VnodePutter vnode(temp);
+
+	return check_vnode_visible(vnode.Get(), false);
+}
+
+
 status_t
 vfs_entry_ref_to_path(dev_t device, ino_t inode, const char* leaf,
 	bool kernel, char* path, size_t pathLength)
@@ -4986,6 +5160,8 @@ vfs_entry_ref_to_path(dev_t device, ino_t inode, const char* leaf,
 		struct vnode* temp = NULL;
 		status = get_vnode(device, inode, &temp, true, false);
 		vnode.SetTo(temp);
+		if (status == B_OK)
+			status = check_vnode_visible(vnode.Get(), kernel);
 	}
 	if (status != B_OK)
 		return status;
@@ -5052,6 +5228,8 @@ vfs_exec_io_context(io_context* context)
 		if (descriptor != NULL && fd_close_on_exec(context, i)) {
 			context->fds[i] = NULL;
 			context->num_used_fds--;
+			if (i < context->first_free_fd)
+				context->first_free_fd = i;
 
 			remove = true;
 		}
@@ -5746,7 +5924,9 @@ file_create_entry_ref(dev_t mountID, ino_t directoryID, const char* name,
 	if (status != B_OK)
 		return status;
 
-	status = file_create_vnode(directory, name, openMode, perms, kernel);
+	status = check_vnode_visible(directory, kernel);
+	if (status == B_OK)
+		status = file_create_vnode(directory, name, openMode, perms, kernel);
 	put_vnode(directory);
 
 	return status;
@@ -6144,7 +6324,9 @@ dir_create_entry_ref(dev_t mountID, ino_t parentID, const char* name, int perms,
 	if (status != B_OK)
 		return status;
 
-	status = dir_create_vnode(vnode, name, perms);
+	status = check_vnode_visible(vnode, kernel);
+	if (status == B_OK)
+		status = dir_create_vnode(vnode, name, perms);
 
 	put_vnode(vnode);
 	return status;
@@ -6198,6 +6380,8 @@ dir_open_entry_ref(dev_t mountID, ino_t parentID, const char* name, bool kernel)
 		struct vnode* temp = NULL;
 		status = get_vnode(mountID, parentID, &temp, true, false);
 		vnode.SetTo(temp);
+		if (status == B_OK)
+			status = check_vnode_visible(vnode.Get(), kernel);
 	}
 	if (status != B_OK)
 		return status;
@@ -6481,9 +6665,11 @@ common_fcntl(int fd, int op, size_t argument, bool kernel)
 				status = B_UNSUPPORTED;
 
 			if (status == B_OK) {
-				// update this descriptor's open_mode field
-				descriptor->open_mode = (descriptor->open_mode
-					& ~modifiableFlags) | argument;
+				// update this descriptor's open_mode field, and keep the other
+				// flags: disconnect_fd() may set one at the same time
+				atomic_and(&descriptor->open_mode,
+					~modifiableFlags | (int32)argument);
+				atomic_or(&descriptor->open_mode, (int32)argument);
 			}
 
 			break;
@@ -6897,6 +7083,8 @@ common_write_stat(struct file_descriptor* descriptor, const struct stat* stat,
 		&& (statMask & B_STAT_SIZE) != 0) {
 		return B_BAD_VALUE;
 	}
+	if ((statMask & B_STAT_SIZE) != 0 && stat->st_size < 0)
+		return B_BAD_VALUE;
 
 	if (!HAS_FS_CALL(vnode, write_stat))
 		return B_READ_ONLY_DEVICE;
@@ -6930,6 +7118,9 @@ common_path_write_stat(int fd, char* path, bool traverseLeafLink,
 {
 	FUNCTION(("common_write_stat: fd: %d, path '%s', stat %p, stat_mask %d, "
 		"kernel %d\n", fd, path, stat, statMask, kernel));
+
+	if ((statMask & B_STAT_SIZE) != 0 && stat->st_size < 0)
+		return B_BAD_VALUE;
 
 	VnodePutter vnode;
 	status_t status = fd_and_path_to_vnode(fd, path, traverseLeafLink, vnode,
@@ -7229,6 +7420,9 @@ attr_write_stat(struct file_descriptor* descriptor, const struct stat* stat,
 
 	FUNCTION(("attr_write_stat: stat = %p, statMask %d\n", stat, statMask));
 
+	if ((statMask & B_STAT_SIZE) != 0 && stat->st_size < 0)
+		return B_BAD_VALUE;
+
 	if (!HAS_FS_CALL(vnode, write_attr_stat))
 		return B_READ_ONLY_DEVICE;
 
@@ -7509,6 +7703,12 @@ query_open(dev_t device, const char* query, uint32 flags, port_id port,
 	status_t status = get_mount(device, &mount);
 	if (status != B_OK)
 		return status;
+
+	// a query finds entries anywhere on the volume
+	if (!is_dir_vnode_visible(mount->root_vnode, kernel)) {
+		status = B_ENTRY_NOT_FOUND;
+		goto error;
+	}
 
 	if (!HAS_FS_MOUNT_CALL(mount, open_query)) {
 		status = B_UNSUPPORTED;
@@ -9651,6 +9851,9 @@ _user_read_link(int fd, const char* userPath, char* userBuffer,
 
 	char* path = pathBuffer.LockBuffer();
 	char* buffer = linkBuffer.LockBuffer();
+
+	if (bufferSize > B_PATH_NAME_LENGTH)
+		bufferSize = B_PATH_NAME_LENGTH;
 
 	if (userPath) {
 		if (!IS_USER_ADDRESS(userPath))

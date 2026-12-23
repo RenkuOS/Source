@@ -74,7 +74,8 @@ LocalDeviceImpl::CreateTransportAccessor(BPath* path)
 LocalDeviceImpl::LocalDeviceImpl(HCIDelegate* hd)
 	:
 	LocalDeviceHandler(hd),
-	fDiscoverable(false)
+	fDiscoverable(false),
+	fResetPending(0)
 {
 	LoadRemoteDevices();
 }
@@ -533,6 +534,15 @@ LocalDeviceImpl::HandleEvent(struct hci_event_header* event)
 			TRACE_BT("LocalDeviceImpl: Incoming CommandComplete(%d) for %s\n", commandComplete->ncmd,
 				BluetoothCommandOpcode(commandComplete->opcode));
 
+			if (commandComplete->opcode
+					== PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_RESET)
+				&& atomic_test_and_set(&fResetPending, 0, 1) == 1) {
+				FailPendingRequests();
+				BMessage done(kMsgResetComplete);
+				done.AddInt32("hci_id", GetID());
+				be_app_messenger.SendMessage(&done);
+			}
+
 			request = FindPetition(event->ecode, commandComplete->opcode,
 				&eventIndexLocation);
 
@@ -552,8 +562,35 @@ LocalDeviceImpl::HandleEvent(struct hci_event_header* event)
 
 			request = FindPetition(event->ecode, commandStatus->opcode,
 				&eventIndexLocation);
-			if (request != NULL)
+			if (request != NULL) {
 				CommandStatus(commandStatus, request, eventIndexLocation);
+				break;
+			}
+
+			// A controller that will not run a command at all refuses it
+			// here, and then says nothing further about it - there will be
+			// no Command Complete. Whoever asked for one is waiting for an
+			// answer that is never coming, so hand them the refusal and let
+			// the request go. Not every controller implements every command,
+			// and one that does not should not be able to wedge its caller.
+			if (commandStatus->status != BT_OK) {
+				request = FindPetition(HCI_EVENT_CMD_COMPLETE,
+					commandStatus->opcode, &eventIndexLocation);
+
+				if (request != NULL) {
+					TRACE_BT("LocalDeviceImpl: %s refused, failing the"
+						" request waiting on it\n",
+						BluetoothCommandOpcode(commandStatus->opcode));
+
+					BMessage refusal;
+					refusal.AddUInt8("status", commandStatus->status);
+					request->SendReply(&refusal);
+
+					// answered: the request is not used any more, as after
+					// a Command Complete
+					ClearWantedEvent(request);
+				}
+			}
 
 			break;
 		}
@@ -1408,13 +1445,14 @@ LocalDeviceImpl::RemoteNameRequestComplete(
 	BMessage reply;
 
 	if (remotename->status == BT_OK) {
-		reply.AddString("friendlyname", (const char*)remotename->remote_name );
+		// the 248 byte name is not NUL terminated when it fills the field
+		BString name((const char*)remotename->remote_name,
+			sizeof(remotename->remote_name));
+		reply.AddString("friendlyname", name);
 
 		// keep it, for the list of the paired devices
 		ServerRemoteDevice* rd = RemoteDeviceByAddr(remotename->bdaddr);
 		if (rd != NULL) {
-			BString name((const char*)remotename->remote_name,
-				sizeof(remotename->remote_name));
 			if (name != rd->friendly_name) {
 				rd->friendly_name = name;
 				SaveRemoteDevices();
@@ -1683,6 +1721,34 @@ LocalDeviceImpl::RequestRemoteName(ServerRemoteDevice* rd)
 		ClearWantedEvent(request);
 	}
 	free(command);
+}
+
+
+status_t
+LocalDeviceImpl::Reset()
+{
+	// Reset the controller into clean HCI state (required by Bluetooth Core
+	// Spec and exits Apple EFI HID-proxy mode on Broadcom Mac controllers).
+	BluetoothCommand<> reset(OGF_CONTROL_BASEBAND, OCF_RESET);
+	atomic_set(&fResetPending, 1);
+	status_t status = fHCIDelegate->IssueCommand(reset.Data(), reset.Size());
+	if (status != B_OK) {
+		atomic_set(&fResetPending, 0);
+		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n",
+			__FUNCTION__);
+	}
+	return status;
+}
+
+
+bool
+LocalDeviceImpl::CancelPendingReset()
+{
+	if (atomic_test_and_set(&fResetPending, 0, 1) != 1)
+		return false;
+
+	FailPendingRequests();
+	return true;
 }
 
 

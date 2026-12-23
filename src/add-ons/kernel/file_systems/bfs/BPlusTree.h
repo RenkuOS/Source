@@ -296,6 +296,8 @@ public:
 			status_t			Replace(Transaction& transaction,
 									const uint8* key, uint16 keyLength,
 									off_t value);
+
+			bool				IsValidKeyLength(uint16 keyLength) const;
 #endif // !_BOOT_MODE
 
 			status_t			Find(const uint8* key, uint16 keyLength,
@@ -320,8 +322,8 @@ private:
 			status_t			_FindKey(const bplustree_node* node,
 									const uint8* key, uint16 keyLength,
 									uint16* index = NULL, off_t* next = NULL);
+			off_t				_MaxNodes() const;
 #if !_BOOT_MODE
-			bool				_IsValidKeyLength(uint16 keyLength) const;
 			status_t			_SeekDown(Stack<node_and_key>& stack,
 									const uint8* key, uint16 keyLength);
 
@@ -351,6 +353,7 @@ private:
 			void				_UpdateIterators(off_t offset, off_t nextOffset,
 									uint16 keyIndex, uint16 splitAt,
 									int8 change);
+			void				_NodeReused();
 			void				_AddIterator(TreeIterator* iterator);
 			void				_RemoveIterator(TreeIterator* iterator);
 
@@ -431,6 +434,9 @@ private:
 			uint16				fDuplicate;
 			uint16				fNumDuplicates;
 			bool				fIsFragment;
+			off_t				fNodesVisited;
+									// since the last Goto() or Find(), or
+									// since a node has been reused
 };
 
 
