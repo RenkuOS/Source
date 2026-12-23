@@ -48,6 +48,9 @@ SimpleTest tcp_reset_recv_test : tcp_reset_recv_test.cpp
 SimpleTest tcp_shutdown_select_test : tcp_shutdown_select_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
+SimpleTest tcp_shutdown_send_test : tcp_shutdown_send_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+
 SimpleTest tcp_loopback_stall_test : tcp_loopback_stall_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 

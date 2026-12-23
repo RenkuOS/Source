@@ -880,6 +880,12 @@ TCPEndpoint::Shutdown(int direction)
 		// TODO: That's not correct. After read/write shutting down the socket
 		// one should still be able to read previously arrived data.
 		_Disconnect(false);
+
+		// Wake anyone waiting for room in the send queue: nothing more can
+		// be sent, and SendData() returns EPIPE once it sees the new state.
+		// Without this such a thread waits until the peer acknowledges
+		// something, which it may never do.
+		fSendCondition.NotifyAll();
 	}
 
 	return B_OK;
