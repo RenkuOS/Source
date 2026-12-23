@@ -1432,7 +1432,9 @@ BMessage::Unflatten(const void* flatBuffer, size_t flatBufferSize)
 	message_header header;
 	if (flatBufferSize >= sizeof(message_header)) {
 		memcpy(&header, flatBuffer, sizeof(message_header));
-		if ((header.flags & MESSAGE_FLAG_PASS_BY_AREA) == 0
+		bool passedByArea = (header.flags & MESSAGE_FLAG_PASS_BY_AREA) != 0
+			&& header.message_area >= 0;
+		if (!passedByArea
 			&& (uint64)header.field_count * sizeof(field_header)
 					+ header.data_size
 				> flatBufferSize - sizeof(message_header)) {
