@@ -12,6 +12,11 @@ local architectureObject ;
 for architectureObject in [ MultiArchSubDirSetup x86 x86_64 ] {
 	on $(architectureObject) {
 		if $(TARGET_ARCH) = x86 {
+			SimpleTest [ MultiArchDefaultGristFiles
+					x87_state_kernel_entry_test ] :
+				x87_state_kernel_entry_test.c
+			;
+
 			SEARCH_SOURCE
 				+= [ FDirName $(HAIKU_TOP) src system kernel lib arch x86 ] ;
 			SimpleTest [ MultiArchDefaultGristFiles
