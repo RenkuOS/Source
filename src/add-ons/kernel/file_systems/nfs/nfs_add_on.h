@@ -98,7 +98,7 @@ status_t init_postoffice(fs_nspace *ns);
 void shutdown_postoffice(fs_nspace *ns);
 status_t postoffice_func(fs_nspace *ns);
 
-extern uint8 *send_rpc_call(fs_nspace *ns, const struct sockaddr_in *addr, int32 prog, int32 vers, int32 proc, const struct XDROutPacket *packet);
+extern uint8 *send_rpc_call(fs_nspace *ns, const struct sockaddr_in *addr, int32 prog, int32 vers, int32 proc, const struct XDROutPacket *packet, size_t *_replyLen);
 extern bool is_successful_reply(struct XDRInPacket *reply);
 extern status_t get_remote_address(fs_nspace *ns, int32 prog, int32 vers, int32 prot, struct sockaddr_in *addr);
 extern status_t nfs_mount(fs_nspace *ns, const char *path, nfs_fhandle *fhandle);
