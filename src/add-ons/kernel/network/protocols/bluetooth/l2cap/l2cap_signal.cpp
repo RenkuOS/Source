@@ -179,8 +179,10 @@ l2cap_handle_configuration_req(HciConnection* conn, uint8 ident, net_buffer* buf
 	}
 	if (endpoint == NULL) {
 		ERROR("l2cap: unexpected configuration req: channel does not exist (cid=%d)\n", dcid);
+		// the data are the rejected request's channel IDs, ours first; a
+		// configuration request has only that one
 		send_l2cap_command_reject(conn, ident,
-			l2cap_command_reject::REJECTED_INVALID_CID, 0, 0, 0);
+			l2cap_command_reject::REJECTED_INVALID_CID, 0, dcid, 0);
 		return B_ERROR;
 	}
 
@@ -274,8 +276,10 @@ l2cap_handle_disconnection_req(HciConnection* conn, uint8 ident, net_buffer* buf
 	}
 	if (endpoint == NULL) {
 		ERROR("l2cap: unexpected disconnection req: channel does not exist (cid=%d)\n", dcid);
+		// the data are the rejected request's channel IDs, ours first
 		send_l2cap_command_reject(conn, ident,
-			l2cap_command_reject::REJECTED_INVALID_CID, 0, 0, 0);
+			l2cap_command_reject::REJECTED_INVALID_CID, 0, dcid,
+			le16toh(command->scid));
 		return B_ERROR;
 	}
 

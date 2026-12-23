@@ -1189,8 +1189,9 @@ L2capEndpoint::_HandleDisconnectionReq(uint8 ident, uint16 scid)
 	if (scid != fDestinationChannelID) {
 		ERROR("l2cap: unexpected disconnection req: invalid source channel (cid=%d, scid=%d)\n",
 			fChannelID, scid);
+		// the request's channel IDs, ours (its DCID) first
 		send_l2cap_command_reject(fConnection, ident,
-			l2cap_command_reject::REJECTED_INVALID_CID, 0, scid, fChannelID);
+			l2cap_command_reject::REJECTED_INVALID_CID, 0, fChannelID, scid);
 		return;
 	}
 
