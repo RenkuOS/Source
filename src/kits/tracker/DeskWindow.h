@@ -36,6 +36,7 @@ All rights reserved.
 
 
 #include <Shelf.h>
+#include <map>
 #include <set>
 
 #include "ContainerWindow.h"
@@ -80,9 +81,19 @@ protected:
 private:
 	void InitAddOnsList(bool);
 	void ApplyShortcutPreferences(bool);
+	void _MoveReplicantsOnScreen(BRect screen);
 
 	BShelf* fDeskShelf;
 		// shelf for replicant support
+
+	struct ReplicantPlace {
+		BPoint home;
+		BPoint placed;
+	};
+	typedef std::map<BView*, ReplicantPlace> ReplicantPlaces;
+	ReplicantPlaces fReplicantPlaces;
+		// where the user left each desktop replicant, and where it was
+		// put after a screen change
 
 	BRect fOldFrame;
 
