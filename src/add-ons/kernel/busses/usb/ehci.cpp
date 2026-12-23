@@ -299,15 +299,12 @@ tegra_ulpi_reset_gpio(fdt_device_module_info* fdt, fdt_device* fdtDevice,
 	}
 	device_node* phyNode = busModule->node_by_phandle(bus,
 		B_BENDIAN_TO_HOST_INT32(phy[0]));
-	fdt_device_module_info* phyModule;
-	fdt_device* phyDevice;
-	if (phyNode == NULL || gDeviceManager->get_driver(phyNode,
-			(driver_module_info**)&phyModule, (void**)&phyDevice) != B_OK) {
+	if (phyNode == NULL)
 		return -1;
-	}
 
-	gpio = (const uint32*)phyModule->get_prop(phyDevice,
-		"nvidia,phy-reset-gpio", &length);
+	// nothing may have initialized a driver for the PHY's node
+	gpio = (const uint32*)fdt->get_node_prop(phyNode, "nvidia,phy-reset-gpio",
+		&length);
 	if (gpio == NULL || length < 12)
 		return -1;
 	*_activeLow = (B_BENDIAN_TO_HOST_INT32(gpio[2]) & 1) != 0;
@@ -538,14 +535,20 @@ tegra20_utmi_phy_init(fdt_device_module_info* fdt, fdt_device* fdtDevice,
 	car[TEGRA_CAR_CLK_OUT_ENB(0) / 4] |= usbdBit;
 	car[TEGRA_CAR_RST_DEVICES(0) / 4] &= ~usbdBit;
 
-	// Reset the controller, with its clock running
+	// Reset the controller, with its clock running. The reset of the first
+	// one also resets the shared pads: once a PHY uses them, it would take
+	// the other controller's away.
+	static int32 sPadsInUse = 0;
 	uint32 bank = clock / 32;
 	uint32 bit = 1U << (clock % 32);
 	car[TEGRA_CAR_CLK_OUT_ENB(bank) / 4] |= bit;
-	car[TEGRA_CAR_RST_DEVICES(bank) / 4] |= bit;
-	spin(2);
-	car[TEGRA_CAR_RST_DEVICES(bank) / 4] &= ~bit;
-	spin(2);
+	if (atomic_get_and_set(&sPadsInUse, 1) == 0
+		|| clock != TEGRA_CLOCK_USBD) {
+		car[TEGRA_CAR_RST_DEVICES(bank) / 4] |= bit;
+		spin(2);
+		car[TEGRA_CAR_RST_DEVICES(bank) / 4] &= ~bit;
+		spin(2);
+	}
 
 	// Power the shared pads up
 	*(volatile uint32*)(usb1 + TEGRA_UTMIP_BIAS_CFG0)
@@ -1163,30 +1166,8 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 	if (_MapRegisters(physicalAddress, mapSize, offset) != B_OK)
 		return;
 
-	// Confirm an EHCI controller actually answers at this address before the
-	// first write, reading only the capability registers. OHCI and XHCI get
-	// this from their revision checks; EHCI had none. A defective card whose
-	// BAR 0 came up inside system RAM had USBINTR and USBCMD written into that
-	// RAM before reset failed. Every field checked here is fixed by the EHCI
-	// specification, so random memory is very unlikely to pass. The extended
-	// capability pointer is checked too, because it is used below as an
-	// offset for PCI config-space WRITES: below 0x40 it would land in the
-	// standard header (command register, BARs).
-	uint8 capLength = ReadCapReg8(EHCI_CAPLENGTH);
-	uint16 interfaceVersion = ReadCapReg16(EHCI_HCIVERSION);
-	uint32 portCount = ReadCapReg32(EHCI_HCSPARAMS) & 0x0f;
-	uint32 capPointer = (ReadCapReg32(EHCI_HCCPARAMS) >> EHCI_ECP_SHIFT)
-		& EHCI_ECP_MASK;
-	uint32 registerSpan = capLength + EHCI_PORTSC + 4 * portCount;
-	if (interfaceVersion < 0x0095 || interfaceVersion > 0x01ff
-		|| capLength < EHCI_HCSP_PORTROUTE || portCount == 0
-		|| registerSpan > fPCIInfo->u.h0.base_register_sizes[0]
-		|| (capPointer != 0 && capPointer < 0x40)) {
-		TRACE_ERROR("no EHCI controller answers at 0x%08" B_PRIx32
-			" (HCIVERSION 0x%04x, CAPLENGTH 0x%02x, ports %" B_PRIu32
-			", EECP 0x%02" B_PRIx32 ", BAR size 0x%" B_PRIx32 ")\n",
-			fPCIInfo->u.h0.base_registers[0], interfaceVersion, capLength,
-			portCount, capPointer, fPCIInfo->u.h0.base_register_sizes[0]);
+	if (_CheckCapabilities(fPCIInfo->u.h0.base_registers[0],
+			fPCIInfo->u.h0.base_register_sizes[0]) != B_OK) {
 		return;
 	}
 
@@ -1319,6 +1300,13 @@ EHCI::EHCI(phys_addr_t registers, size_t registersSize, size_t capabilityOffset,
 		return;
 	}
 
+	// a wrong "reg", or a controller whose clock is off
+	if (registersSize <= capabilityOffset
+		|| _CheckCapabilities(registers + capabilityOffset,
+			registersSize - capabilityOffset) != B_OK) {
+		return;
+	}
+
 	_ReadCapabilities();
 
 	if (_PrepareController() != B_OK)
@@ -1352,8 +1340,44 @@ EHCI::_MapRegisters(phys_addr_t physicalAddress, size_t mapSize,
 	}
 
 	fCapabilityRegisters += offset;
-	fOperationalRegisters = fCapabilityRegisters + ReadCapReg8(EHCI_CAPLENGTH);
 	TRACE("mapped capability registers: 0x%p\n", fCapabilityRegisters);
+	return B_OK;
+}
+
+
+/*!	Confirms an EHCI controller actually answers at this address before the
+	first write, reading only the capability registers. OHCI and XHCI get
+	this from their revision checks; EHCI had none. A defective card whose
+	BAR 0 came up inside system RAM had USBINTR and USBCMD written into that
+	RAM before reset failed. Every field checked here is fixed by the EHCI
+	specification, so random memory is very unlikely to pass. The extended
+	capability pointer is checked too, because on PCI it is used as an
+	offset for config-space WRITES: below 0x40 it would land in the
+	standard header (command register, BARs).
+	Only when all is well are the operational registers set: without them,
+	nothing is written to the controller, not even by the destructor.
+*/
+status_t
+EHCI::_CheckCapabilities(phys_addr_t address, size_t size)
+{
+	uint8 capLength = ReadCapReg8(EHCI_CAPLENGTH);
+	uint16 interfaceVersion = ReadCapReg16(EHCI_HCIVERSION);
+	uint32 portCount = ReadCapReg32(EHCI_HCSPARAMS) & 0x0f;
+	uint32 capPointer = (ReadCapReg32(EHCI_HCCPARAMS) >> EHCI_ECP_SHIFT)
+		& EHCI_ECP_MASK;
+	uint32 registerSpan = capLength + EHCI_PORTSC + 4 * portCount;
+	if (interfaceVersion < 0x0095 || interfaceVersion > 0x01ff
+		|| capLength < EHCI_HCSP_PORTROUTE || portCount == 0
+		|| registerSpan > size
+		|| (capPointer != 0 && capPointer < 0x40)) {
+		TRACE_ERROR("no EHCI controller answers at 0x%08" B_PRIxPHYSADDR
+			" (HCIVERSION 0x%04x, CAPLENGTH 0x%02x, ports %" B_PRIu32
+			", EECP 0x%02" B_PRIx32 ", size 0x%" B_PRIxSIZE ")\n",
+			address, interfaceVersion, capLength, portCount, capPointer, size);
+		return B_DEVICE_NOT_FOUND;
+	}
+
+	fOperationalRegisters = fCapabilityRegisters + capLength;
 	TRACE("mapped operational registers: 0x%p\n", fOperationalRegisters);
 	return B_OK;
 }
@@ -1633,8 +1657,10 @@ EHCI::~EHCI()
 {
 	TRACE("tear down EHCI host controller driver\n");
 
-	WriteOpReg(EHCI_USBCMD, 0);
-	WriteOpReg(EHCI_CONFIGFLAG, 0);
+	if (fOperationalRegisters != NULL) {
+		WriteOpReg(EHCI_USBCMD, 0);
+		WriteOpReg(EHCI_CONFIGFLAG, 0);
+	}
 	CancelAllPendingTransfers();
 
 	int32 result = 0;

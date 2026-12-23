@@ -101,6 +101,8 @@ private:
 
 		status_t					_MapRegisters(phys_addr_t physicalAddress,
 										size_t mapSize, size_t offset);
+		status_t					_CheckCapabilities(phys_addr_t address,
+										size_t size);
 		void						_ReadCapabilities();
 		status_t					_PrepareController();
 		bool						_UsePolling();
