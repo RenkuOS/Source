@@ -1211,9 +1211,20 @@ BPackageManager::_PreparePackageChanges(
 		if (remoteRepository != NULL) {
 			// nothing would check the download
 			if (package->Info().Checksum().IsEmpty()) {
-				DIE(B_BAD_DATA, "Repository %s lists no checksum for package "
-					"%s", remoteRepository->Name().String(),
-					package->Info().Name().String());
+				// an optional reinstall is skipped, as when its download fails
+				BSolverPackage* installed = optionalReinstalls
+					? reinstalled_package(package, packagesToDeactivate) : NULL;
+				if (installed == NULL) {
+					DIE(B_BAD_DATA, "Repository %s lists no checksum for "
+						"package %s", remoteRepository->Name().String(),
+						package->Info().Name().String());
+				}
+				fUserInteractionHandler->Warn(B_BAD_DATA,
+					B_TRANSLATE("No checksum for %s, keeping the installed "
+						"copy"), package->Info().Name().String());
+				if (!skippedReinstalls.Add(installed->Info().FileName()))
+					throw std::bad_alloc();
+				continue;
 			}
 
 			bool reusingDownload = false;
