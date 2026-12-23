@@ -337,8 +337,14 @@ struct hci_ev_user_confirmation_request {
 } __attribute__((packed));
 
 #define HCI_EVENT_USER_PASSKEY_REQUEST				0x34
+struct hci_ev_user_passkey_request {
+	bdaddr_t	bdaddr;
+} __attribute__((packed));
 
 #define HCI_EVENT_OOB_DATA_REQUEST					0x35
+struct hci_ev_oob_data_request {
+	bdaddr_t	bdaddr;
+} __attribute__((packed));
 
 #define HCI_EVENT_SIMPLE_PAIRING_COMPLETE			0x36
 struct hci_ev_simple_pairing_complete {

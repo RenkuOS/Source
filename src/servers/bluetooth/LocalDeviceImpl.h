@@ -183,6 +183,8 @@ private:
 	void IOCapabilityResponse(struct hci_ev_io_capability_response* event,
 		BMessage* request);
 	void UserConfirmationRequest(struct hci_ev_user_confirmation_request* event, BMessage* request);
+	void PairingDataRequest(uint8 eventCode, bdaddr_t address,
+		BMessage* request);
 	void SimplePairingComplete(struct hci_ev_simple_pairing_complete* event,
 		BMessage* request);
 	void AuthComplete(struct hci_ev_auth_complete* eventData, BMessage* request);

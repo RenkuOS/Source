@@ -411,6 +411,18 @@ LocalDeviceImpl::HandleUnexpectedEvent(struct hci_event_header* event)
 				NULL);
 			break;
 
+		case HCI_EVENT_USER_PASSKEY_REQUEST:
+			PairingDataRequest(event->ecode,
+				JumpEventHeader<struct hci_ev_user_passkey_request>(event)->bdaddr,
+				NULL);
+			break;
+
+		case HCI_EVENT_OOB_DATA_REQUEST:
+			PairingDataRequest(event->ecode,
+				JumpEventHeader<struct hci_ev_oob_data_request>(event)->bdaddr,
+				NULL);
+			break;
+
 		default:
 			TRACE_BT("Couldn't handle the unexpected event with code: %x", event->ecode);
 			break;
@@ -553,6 +565,18 @@ LocalDeviceImpl::HandleExpectedRequest(struct hci_event_header* event,
 
 		case HCI_EVENT_PIN_CODE_REQ:
 			PinCodeRequest(JumpEventHeader<struct hci_ev_pin_code_req>(event), NULL);
+			break;
+
+		case HCI_EVENT_USER_PASSKEY_REQUEST:
+			PairingDataRequest(event->ecode,
+				JumpEventHeader<struct hci_ev_user_passkey_request>(event)->bdaddr,
+				request);
+			break;
+
+		case HCI_EVENT_OOB_DATA_REQUEST:
+			PairingDataRequest(event->ecode,
+				JumpEventHeader<struct hci_ev_oob_data_request>(event)->bdaddr,
+				request);
 			break;
 	}
 }
@@ -1068,6 +1092,8 @@ LocalDeviceImpl::CommandComplete(struct hci_ev_cmd_complete* event,
 		// place here all CC that just replies a uint8 status
 		case PACK_OPCODE(OGF_LINK_CONTROL, OCF_SET_CONN_ENCRYPT):
 		case PACK_OPCODE(OGF_LINK_CONTROL, OCF_CREATE_CONN_CANCEL):
+		case PACK_OPCODE(OGF_LINK_CONTROL, OCF_USER_PASSKEY_NEG_REPLY):
+		case PACK_OPCODE(OGF_LINK_CONTROL, OCF_REMOTE_OOB_DATA_NEG_REPLY):
 		case PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_RESET):
 		case PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_SET_EVENT_MASK):
 		case PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_WRITE_SIMPLE_PAIRING_MODE):
@@ -2387,6 +2413,40 @@ LocalDeviceImpl::UserConfirmationReply(bdaddr_t address, bool accept)
 			accept ? "Accepted" : "Rejected",
 			bdaddrUtils::ToString(address).String());
 	}
+}
+
+
+/*!	A passkey to type in, or out of band data: we tell neither keyboard
+	(DisplayYesNo) nor OOB data in our IO capability, so we have none. The
+	negative reply ends the pairing at once instead of letting it time out.
+*/
+void
+LocalDeviceImpl::PairingDataRequest(uint8 eventCode, bdaddr_t address,
+	BMessage* request)
+{
+	bool passkey = eventCode == HCI_EVENT_USER_PASSKEY_REQUEST;
+	TRACE_BT("LocalDeviceImpl: %s request from %s: refused\n",
+		passkey ? "Passkey" : "OOB data",
+		bdaddrUtils::ToString(address).String());
+
+	uint16 ocf = passkey ? OCF_USER_PASSKEY_NEG_REPLY
+		: OCF_REMOTE_OOB_DATA_NEG_REPLY;
+	BluetoothCommand<typed_command(hci_cp_user_passkey_neg_reply)>
+		command(OGF_LINK_CONTROL, ocf);
+	bdaddrUtils::Copy(command->bdaddr, address);
+
+	BMessage* newrequest = new BMessage;
+	newrequest->AddInt16("eventExpected", HCI_EVENT_CMD_COMPLETE);
+	newrequest->AddInt16("opcodeExpected", PACK_OPCODE(OGF_LINK_CONTROL, ocf));
+	AddWantedEvent(newrequest);
+
+	if ((fHCIDelegate)->IssueCommand(command.Data(), command.Size()) == B_ERROR) {
+		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
+		ClearWantedEvent(newrequest);
+	}
+
+	if (request != NULL)
+		ClearWantedEvent(request, eventCode);
 }
 
 
