@@ -39,6 +39,7 @@
 #define L2X0_INV_WAY			0x77c
 #define L2X0_CLEAN_LINE_PA		0x7b0
 #define L2X0_INV_LINE_PA		0x770
+#define L2X0_CLEAN_WAY			0x7bc
 #define L2X0_LINE_SIZE			32
 
 
@@ -194,4 +195,31 @@ void
 arm_outer_cache_flush_range(phys_addr_t address, size_t size)
 {
 	outer_cache_range(address, size, true, true);
+}
+
+
+/*!	Writes back everything the outer cache holds, without discarding it. For
+	ranges that are not much smaller than the cache this is faster than going
+	through them line by line: the controller finds the dirty lines on its own.
+	No other maintenance operation may be started while it does (it would be
+	answered with an error), hence the lock is held; one way at a time, so that
+	interrupts are not held off for longer than that takes.
+*/
+void
+arm_outer_cache_clean_all(void)
+{
+	if (sL2 == NULL)
+		return;
+
+	uint32 ways = (read_reg(sL2, L2X0_AUX_CTRL) & L2X0_AUX_ASSOCIATIVITY) != 0
+		? 16 : 8;
+	asm volatile("dsb" : : : "memory");
+	for (uint32 way = 0; way < ways; way++) {
+		InterruptsSpinLocker locker(sL2Lock);
+		write_reg(sL2, L2X0_CLEAN_WAY, 1U << way);
+		while ((read_reg(sL2, L2X0_CLEAN_WAY) & (1U << way)) != 0) {
+		}
+		write_reg(sL2, L2X0_CACHE_SYNC, 0);
+		asm volatile("dsb" : : : "memory");
+	}
 }
