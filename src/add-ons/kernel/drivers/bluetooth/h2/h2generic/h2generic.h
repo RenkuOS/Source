@@ -95,6 +95,7 @@ struct bt_usb_dev {
 	uint8				driver_info;
 	uint32				state;
 	bool				intel_firmware; /* needs Intel firmware download */
+	bool				realtek_firmware; /* needs a Realtek patch download */
 
 	bt_hci_statistics	stat;
 
