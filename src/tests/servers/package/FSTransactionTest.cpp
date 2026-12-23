@@ -25,6 +25,7 @@ class FSTransactionTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(TestUnregisterLast);
 	CPPUNIT_TEST(TestUnregisterMiddle);
 	CPPUNIT_TEST(TestUnfinished);
+	CPPUNIT_TEST(TestRenumberModifiedOperation);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -96,6 +97,30 @@ public:
 		transaction.RollBack();
 		CPPUNIT_ASSERT(!_Exists("a"));
 		CPPUNIT_ASSERT(_Exists("b"));
+	}
+
+	void TestRenumberModifiedOperation()
+	{
+		// An operation whose roll back fails disables the operation it
+		// modifies; that reference must follow when an earlier operation is
+		// removed.
+		FSTransaction transaction;
+		int32 a = transaction.CreateEntry(
+			FSTransaction::Entry(fDirectory, "a"));
+		CPPUNIT_ASSERT_EQUAL(B_OK, fDirectory.CreateDirectory("a", NULL));
+		int32 b = transaction.CreateEntry(
+			FSTransaction::Entry(fDirectory, "b"));
+		CPPUNIT_ASSERT_EQUAL(B_OK, fDirectory.CreateDirectory("b", NULL));
+		// rolling this one back fails: its backup doesn't exist
+		transaction.RemoveEntry(FSTransaction::Entry(fDirectory, "x"),
+			FSTransaction::Entry(fDirectory, "missing"), b);
+
+		transaction.RemoveOperationAt(a);
+
+		transaction.RollBack();
+		CPPUNIT_ASSERT(_Exists("a"));
+		CPPUNIT_ASSERT(_Exists("b"));
+		CPPUNIT_ASSERT(!_Exists("x"));
 	}
 
 private:

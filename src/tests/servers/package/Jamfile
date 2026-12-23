@@ -7,7 +7,9 @@ UsePrivateSystemHeaders ;
 
 SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src servers package ] ;
 
-# make an index past the end of a std::vector fail the test
+# Make an index past the end of a std::vector fail the tests (as
+# FSTransaction::RemoveOperationAt() once did). Only libstdc++ checks this:
+# with gcc2 the tests still run, but can't catch that.
 SubDirC++Flags -D_GLIBCXX_ASSERTIONS ;
 
 UnitTestLib libpackage_daemontest.so :
