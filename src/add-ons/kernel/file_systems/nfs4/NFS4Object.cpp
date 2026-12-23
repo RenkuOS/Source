@@ -30,13 +30,12 @@ bool
 NFS4Object::HandleErrors(uint32& attempt, uint32 nfs4Error, RPC::Server* server,
 	OpenStateCookie* cookie, OpenState* state, uint32* sequence)
 {
-	// No request send by the client should cause any of the following errors.
-	ASSERT(nfs4Error != NFS4ERR_CLID_INUSE);
-	ASSERT(nfs4Error != NFS4ERR_BAD_STATEID);
-	ASSERT(nfs4Error != NFS4ERR_RESTOREFH);
-	ASSERT(nfs4Error != NFS4ERR_LOCKS_HELD);
-	ASSERT(nfs4Error != NFS4ERR_OP_ILLEGAL);
-
+	// No request sent by the client should cause any of the following
+	// errors — but the wire is untrusted input, and several of them
+	// (BAD_STATEID in particular) are in fact part of normal operation,
+	// for example when a delegation stateid goes stale around a recall.
+	// Panicking here turns any of them into a remote kernel crash, so
+	// they fall through to the default error handling instead.
 	attempt++;
 
 	if (cookie != NULL)
@@ -184,11 +183,10 @@ NFS4Object::HandleErrors(uint32& attempt, uint32 nfs4Error, RPC::Server* server,
 			}
 			return false;
 
-		// delegation might have just been recalled, or is about to be recalled
-		case NFS4ERR_OPENMODE:
-			if (state->fDelegation != NULL)
-				return true;
-			return false;
+		// NFS4ERR_OPENMODE has no case here on purpose: the callers that
+		// can fall back from a delegation stateid do that themselves,
+		// once, before HandleErrors() — everywhere else the error has to
+		// reach the caller instead of retrying without a limit
 
 		default:
 			return false;
