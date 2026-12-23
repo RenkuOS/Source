@@ -4626,7 +4626,11 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 			if (mappedPage == context.page) {
 				// If the page already has the protections we want (because
 				// another thread took care of it already), don't re-protect.
-				if ((flags & newProtection) != newProtection) {
+				// The area's protection can also hold flags that aren't page
+				// protection, like B_SHARED_AREA; Query() never returns them.
+				const uint32 pageProtection = newProtection
+					& (B_KERNEL_PROTECTION | B_USER_PROTECTION);
+				if ((flags & pageProtection) != pageProtection) {
 					// Note: We assume that ProtectPage() is atomic (i.e. the
 					// page isn't temporarily unmapped), otherwise we'd have
 					// to make sure it isn't wired.
