@@ -473,6 +473,12 @@ rule KernelArchitectureSetup architecture
 			# are correct.
 			HAIKU_KERNEL_CCFLAGS += -mno-red-zone -fno-omit-frame-pointer ;
 			HAIKU_KERNEL_C++FLAGS += -mno-red-zone -fno-omit-frame-pointer ;
+			# An interrupt in kernel mode saves the x87 and SSE state only
+			# (intr_bottom), so the kernel and its add-ons must not use AVX
+			# registers. build/scripts/check_kernel_vector_state checks the
+			# objects, assembly included.
+			HAIKU_KERNEL_CCFLAGS += -mno-avx ;
+			HAIKU_KERNEL_C++FLAGS += -mno-avx ;
 			HAIKU_KERNEL_PIC_LINKFLAGS += -z max-page-size=0x1000 ;
 			HAIKU_KERNEL_ADDON_LINKFLAGS += -z max-page-size=0x1000 ;
 
