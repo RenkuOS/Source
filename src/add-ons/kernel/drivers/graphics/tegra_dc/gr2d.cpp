@@ -42,7 +42,8 @@
 #define CAR_RST_DEVICES_L		0x004
 #define CAR_CLK_OUT_ENB_L		0x010
 #define CAR_CLK_SOURCE_G2D		0x15c
-#define CAR_CLK_SOURCE_PLLP		(2u << 30)	// 216 MHz, divided by 1
+// 216 MHz divided by 1.5: up to 171 MHz work with a core voltage of 1.0 V
+#define CAR_CLK_SOURCE_PLLP_144	((2u << 30) | 1)
 #define CAR_RST_DEV_L_SET		0x300
 #define CAR_RST_DEV_L_CLR		0x304
 #define CAR_CLK_ENB_L_SET		0x320
@@ -297,7 +298,7 @@ init_engine()
 
 	write_car(CAR_RST_DEV_L_SET, CAR_2D_BIT);
 	write_car(CAR_CLK_ENB_L_SET, CAR_2D_BIT);
-	write_car(CAR_CLK_SOURCE_G2D, CAR_CLK_SOURCE_PLLP);
+	write_car(CAR_CLK_SOURCE_G2D, CAR_CLK_SOURCE_PLLP_144);
 	read_car(CAR_CLK_SOURCE_G2D);
 	snooze(2000);
 	write_car(CAR_RST_DEV_L_CLR, CAR_2D_BIT);
@@ -326,13 +327,28 @@ syncpt_reached(uint32 value)
 }
 
 
+static void
+enable_syncpt_interrupt(uint32 value)
+{
+	write_host(SYNC_SYNCPT_INT_THRESH, value & 0xffff);
+	write_host(SYNC_THRESH_INT_STATUS, 1u << GR2D_SYNCPT);
+	write_host(SYNC_THRESH_INT_ENABLE, 1u << GR2D_SYNCPT);
+}
+
+
 static status_t
 wait_for_engine(uint32 value)
 {
-	status_t status = acquire_sem_etc(sEngine.done_sem, 1, B_RELATIVE_TIMEOUT,
-		kTimeout);
-	if (status == B_OK && syncpt_reached(value))
-		return B_OK;
+	const bigtime_t deadline = system_time() + kTimeout;
+	while (acquire_sem_etc(sEngine.done_sem, 1, B_ABSOLUTE_TIMEOUT, deadline)
+			== B_OK) {
+		if (syncpt_reached(value))
+			return B_OK;
+
+		// Too early: only the time says whether something is wrong
+		snooze(100);
+		enable_syncpt_interrupt(value);
+	}
 
 	write_host(SYNC_THRESH_INT_DISABLE, 1u << GR2D_SYNCPT);
 	if (syncpt_reached(value)) {
@@ -455,9 +471,7 @@ gr2d_present(phys_addr_t frameBuffer, uint32 width, uint32 height,
 	const uint32 value = read_host(SYNC_SYNCPT) + 1;
 	push(OP_INCREASING(G2_INCR_SYNCPT, 1), INCR_SYNCPT_OP_DONE | GR2D_SYNCPT);
 
-	write_host(SYNC_SYNCPT_INT_THRESH, value & 0xffff);
-	write_host(SYNC_THRESH_INT_STATUS, 1u << GR2D_SYNCPT);
-	write_host(SYNC_THRESH_INT_ENABLE, 1u << GR2D_SYNCPT);
+	enable_syncpt_interrupt(value);
 
 	// The clock only runs while there is something to do.
 	write_car(CAR_CLK_ENB_L_SET, CAR_2D_BIT);

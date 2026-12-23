@@ -177,6 +177,9 @@ struct tegra_dc_device {
 	area_id				scanout_area;
 	uint8*				scanout;
 
+	uint32				scanout_bytes_per_row;
+		// the shared info can be written by userland
+
 	area_id				shared_area;
 	tegra_dc_shared_info* shared_info;
 
@@ -371,6 +374,7 @@ program_display_mode(const display_mode& mode)
 	tegra_dc_shared_info& info = *sDevice.shared_info;
 	fill_mode(info.current_mode, (color_space)mode.space);
 	info.bytes_per_row = bytesPerRow;
+	sDevice.scanout_bytes_per_row = bytesPerRow;
 
 	// The kernel debugger writes the screen too
 	frame_buffer_update((addr_t)sDevice.scanout, PANEL_WIDTH, PANEL_HEIGHT,
@@ -876,6 +880,8 @@ init_device()
 	bool depth32 = read_dc(WIN_COLOR_DEPTH) == COLOR_DEPTH_B8G8R8A8;
 	fill_mode(info.current_mode, depth32 ? B_RGB32 : B_RGB16);
 	info.bytes_per_row = read_dc(WIN_LINE_STRIDE) & 0xffff;
+	sDevice.scanout_bytes_per_row = 0;
+		// until app_server sets a mode
 
 	edid1_info* edid = (edid1_info*)get_boot_item(VESA_EDID_BOOT_INFO, NULL);
 	if (edid != NULL) {
@@ -1089,13 +1095,10 @@ tegra_dc_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			}
 			// Without the lock: the cursor goes on moving meanwhile.
 			// app_server doesn't change the mode while it copies.
-			const tegra_dc_shared_info& info = *sDevice.shared_info;
-			if (info.current_mode.space != B_RGB32
-				&& info.current_mode.space != B_RGBA32) {
+			if (sDevice.scanout_bytes_per_row != PANEL_WIDTH * 4)
 				return B_NOT_SUPPORTED;
-			}
 			return gr2d_present(SCANOUT_BASE, PANEL_WIDTH, PANEL_HEIGHT,
-				info.bytes_per_row, rects, present.count);
+				PANEL_WIDTH * 4, rects, present.count);
 		}
 
 		case TEGRA_DC_SET_DISPLAY_MODE:
