@@ -73,7 +73,9 @@ private:
 									const BActivationTransaction& transaction);
 			void				_ApplyChanges();
 			void				_CreateOldStateDirectory();
-			void				_RemovePackagesToDeactivate();
+			void				_RemovePackagesToDeactivate(bool all);
+			void				_MovePackageToOldStateDirectory(
+									Package* package);
 			void				_AddPackagesToActivate();
 
 			void				_PreparePackageToActivate(Package* package);

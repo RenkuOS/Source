@@ -464,8 +464,12 @@ CommitTransactionHandler::_ApplyChanges()
 		// create an old state directory
 		_CreateOldStateDirectory();
 
-		// move packages to deactivate to old state directory
-		_RemovePackagesToDeactivate();
+		// The boot loader boots the system package the activation file
+		// names, so the old packages stay in the packages directory until
+		// the new activation file is in place. Only those a new package of
+		// the same file name replaces are moved to the old state directory
+		// now; _ChangePackageActivation() moves the others.
+		_RemovePackagesToDeactivate(false);
 
 		// move packages to activate to packages directory
 		_AddPackagesToActivate();
@@ -474,7 +478,7 @@ CommitTransactionHandler::_ApplyChanges()
 		_RunPreUninstallScripts();
 
 		// activate/deactivate packages and create users, groups, settings files.
-		_ChangePackageActivation(fAddedPackages, fRemovedPackages);
+		_ChangePackageActivation(fAddedPackages, fPackagesToDeactivate);
 	} else // FirstBootProcessing, skip several steps and just do package setup.
 		_PrepareFirstBootPackages();
 
@@ -581,7 +585,7 @@ CommitTransactionHandler::_CreateOldStateDirectory()
 
 
 void
-CommitTransactionHandler::_RemovePackagesToDeactivate()
+CommitTransactionHandler::_RemovePackagesToDeactivate(bool all)
 {
 	if (fPackagesToDeactivate.empty())
 		return;
@@ -594,54 +598,86 @@ CommitTransactionHandler::_RemovePackagesToDeactivate()
 		if (_IsSystemPackage(package))
 			fVolumeStateIsActive = false;
 
+		if (fRemovedPackages.find(package) != fRemovedPackages.end())
+			continue;
+
 		if (fPackagesAlreadyRemoved.find(package)
 				!= fPackagesAlreadyRemoved.end()) {
 			fRemovedPackages.insert(package);
 			continue;
 		}
 
-		// get a BEntry for the package
-		NotOwningEntryRef entryRef(package->EntryRef());
+		bool replaced = all;
+		for (int32 i = 0; !replaced && i < fPackagesToActivate.CountItems();
+				i++) {
+			replaced = fPackagesToActivate.ItemAt(i)->FileName()
+				== package->FileName();
+		}
+		if (!replaced)
+			continue;
 
-		BEntry entry;
-		status_t error = entry.SetTo(&entryRef);
-		if (error != B_OK) {
-			ERROR("Failed to get package entry for %s: %s\n",
-				package->FileName().String(), strerror(error));
-			throw Exception(B_TRANSACTION_FAILED_TO_GET_ENTRY_PATH)
-				.SetPath1(package->FileName())
-				.SetPackageName(package->FileName())
-				.SetSystemError(error);
+		if (!all) {
+			_MovePackageToOldStateDirectory(package);
+			continue;
 		}
 
-		// move entry; rolling it back undoes the move, and if that fails,
-		// keeps the old state directory, which then holds the only copy
-		FSTransaction::MoveOperation moveOperation(&fFSTransaction,
-			FSUtils::Entry(entryRef),
-			FSUtils::Entry(fOldStateDirectory, package->FileName().String()),
-			fOldStateDirectoryOperation);
-
-		fRemovedPackages.insert(package);
-
-		error = entry.MoveTo(&fOldStateDirectory);
-		if (error != B_OK) {
-			fRemovedPackages.erase(package);
-			ERROR("Failed to move old package %s from packages directory: %s\n",
-				package->FileName().String(), strerror(error));
-			throw Exception(B_TRANSACTION_FAILED_TO_MOVE_FILE)
-				.SetPath1(
-					_GetPath(FSUtils::Entry(entryRef), package->FileName()))
-				.SetPath2(_GetPath(
-					FSUtils::Entry(fOldStateDirectory),
-					fOldStateDirectoryName))
-				.SetSystemError(error);
+		// The new state is on disk already, so undoing the commit would be
+		// worse: a package that can't be moved stays in the packages
+		// directory, inactive. Try the others anyway.
+		try {
+			_MovePackageToOldStateDirectory(package);
+		} catch (...) {
+			ERROR("Failed to move old package %s to the old state "
+				"directory\n", package->FileName().String());
 		}
-		moveOperation.Finished();
-
-		fPackageFileManager->PackageFileMoved(package->File(),
-			fOldStateDirectoryRef);
-		package->File()->IncrementEntryRemovedIgnoreLevel();
 	}
+}
+
+
+void
+CommitTransactionHandler::_MovePackageToOldStateDirectory(Package* package)
+{
+	// get a BEntry for the package
+	NotOwningEntryRef entryRef(package->EntryRef());
+
+	BEntry entry;
+	status_t error = entry.SetTo(&entryRef);
+	if (error != B_OK) {
+		ERROR("Failed to get package entry for %s: %s\n",
+			package->FileName().String(), strerror(error));
+		throw Exception(B_TRANSACTION_FAILED_TO_GET_ENTRY_PATH)
+			.SetPath1(package->FileName())
+			.SetPackageName(package->FileName())
+			.SetSystemError(error);
+	}
+
+	// move entry; rolling it back undoes the move, and if that fails,
+	// keeps the old state directory, which then holds the only copy
+	FSTransaction::MoveOperation moveOperation(&fFSTransaction,
+		FSUtils::Entry(entryRef),
+		FSUtils::Entry(fOldStateDirectory, package->FileName().String()),
+		fOldStateDirectoryOperation);
+
+	fRemovedPackages.insert(package);
+
+	error = entry.MoveTo(&fOldStateDirectory);
+	if (error != B_OK) {
+		fRemovedPackages.erase(package);
+		ERROR("Failed to move old package %s from packages directory: %s\n",
+			package->FileName().String(), strerror(error));
+		throw Exception(B_TRANSACTION_FAILED_TO_MOVE_FILE)
+			.SetPath1(
+				_GetPath(FSUtils::Entry(entryRef), package->FileName()))
+			.SetPath2(_GetPath(
+				FSUtils::Entry(fOldStateDirectory),
+				fOldStateDirectoryName))
+			.SetSystemError(error);
+	}
+	moveOperation.Finished();
+
+	fPackageFileManager->PackageFileMoved(package->File(),
+		fOldStateDirectoryRef);
+	package->File()->IncrementEntryRemovedIgnoreLevel();
 }
 
 
@@ -1945,9 +1981,27 @@ CommitTransactionHandler::_ChangePackageActivation(
 // and things would be in an inconsistent state after rebooting.
 	}
 
+	// The new state is on disk now: move the other old packages to the old
+	// state directory. Don't let an exception out of here: Revert() would
+	// move the new packages out from under the new activation file.
+	try {
+		_RemovePackagesToDeactivate(true);
+	} catch (...) {
+		ERROR("CommitTransactionHandler::_ChangePackageActivation(): failed "
+			"to move the old packages to the old state directory\n");
+	}
+
+	// An old package that couldn't be moved is still in the packages
+	// directory: keep it, inactive, so a later commit can replace it.
+	for (PackageSet::const_iterator it = packagesToDeactivate.begin();
+		it != packagesToDeactivate.end(); ++it) {
+		if (fRemovedPackages.find(*it) == fRemovedPackages.end())
+			(*it)->SetActive(false);
+	}
+
 	// Update our state, i.e. remove deactivated packages and mark activated
 	// packages accordingly.
-	fVolumeState->ActivationChanged(packagesToActivate, packagesToDeactivate);
+	fVolumeState->ActivationChanged(packagesToActivate, fRemovedPackages);
 }
 
 
