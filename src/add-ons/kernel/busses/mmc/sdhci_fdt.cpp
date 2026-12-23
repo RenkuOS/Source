@@ -38,8 +38,10 @@
 // Clock and reset controller ("nvidia,tegra20-car") registers, see
 // drivers/clk/tegra/clk-tegra20.c and clk-tegra-periph.c in Linux
 #define TEGRA20_CAR_BASE				0x60006000
-#define TEGRA_CAR_RST_DEVICES(bank)		(0x04 + (bank) * 4)
-#define TEGRA_CAR_CLK_OUT_ENB(bank)		(0x10 + (bank) * 4)
+// These change single bits, so that the drivers sharing them need no lock.
+#define TEGRA_CAR_RST_DEV_SET(bank)		(0x300 + (bank) * 8)
+#define TEGRA_CAR_RST_DEV_CLR(bank)		(0x304 + (bank) * 8)
+#define TEGRA_CAR_CLK_ENB_SET(bank)		(0x320 + (bank) * 8)
 #define TEGRA_CAR_SOURCE_PLLP			(0U << 30)
 #define TEGRA_CAR_SOURCE_MASK			(3U << 30)
 #define TEGRA_CAR_DIVIDER_MASK			0xff
@@ -144,8 +146,8 @@ tegra20_setup_clock(fdt_device_module_info* module, fdt_device* dev,
 	uint32 bit = 1U << (clockId % 32);
 
 	// Hold the module in reset while the clock is changed, then release it
-	car[TEGRA_CAR_RST_DEVICES(bank) / 4] |= bit;
-	car[TEGRA_CAR_CLK_OUT_ENB(bank) / 4] |= bit;
+	car[TEGRA_CAR_RST_DEV_SET(bank) / 4] = bit;
+	car[TEGRA_CAR_CLK_ENB_SET(bank) / 4] = bit;
 
 	uint32 source = car[clock->sourceRegister / 4];
 	source &= ~(TEGRA_CAR_SOURCE_MASK | TEGRA_CAR_DIVIDER_MASK);
@@ -153,7 +155,7 @@ tegra20_setup_clock(fdt_device_module_info* module, fdt_device* dev,
 	car[clock->sourceRegister / 4] = source;
 
 	spin(2);
-	car[TEGRA_CAR_RST_DEVICES(bank) / 4] &= ~bit;
+	car[TEGRA_CAR_RST_DEV_CLR(bank) / 4] = bit;
 
 	delete_area(carArea);
 

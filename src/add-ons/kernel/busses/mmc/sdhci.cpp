@@ -952,6 +952,9 @@ SdhciBus::_AbortTransfer(const char* reason)
 	buffer, so that no dirty line is later evicted over the data the controller
 	wrote; after a read, discard them again, as they may have been fetched
 	speculatively while the transfer was running.
+	A line shared with other data would be discarded with what the CPU wrote to
+	it meanwhile. There is none: the buffers begin and end at multiples of 512
+	bytes, as the DMA alignment of the bus asks for (others are bounced).
 */
 static void
 sync_dma_buffer(phys_addr_t address, size_t size, bool isWrite)
@@ -959,6 +962,7 @@ sync_dma_buffer(phys_addr_t address, size_t size, bool isWrite)
 	uint32 ctr;
 	asm volatile ("mrc p15, 0, %0, c0, c0, 1" : "=r" (ctr));
 	const addr_t lineSize = 4 << ((ctr >> 16) & 0xf);
+	ASSERT(((address | size) & (lineSize - 1)) == 0);
 
 	const phys_addr_t end = address + size;
 	while (address < end) {
