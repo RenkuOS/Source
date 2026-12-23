@@ -474,8 +474,9 @@ rfc2047_to_utf8(char **bufp, size_t *bufLen, size_t strLen)
 		srcLen = !base64encoded ? decode_qp(src, src, srcLen, 1)
 			: decode_base64(src, src, srcLen);
 
-		// allocate space for the converted text
-		int32 dstLen = end-string + *bufLen-strLen;
+		// allocate space for the converted text; keep one byte of *bufLen
+		// free for the terminating NUL that is moved along with the rest
+		int32 dstLen = end-string + *bufLen-strLen - 1;
 		char *dst = (char*)malloc(dstLen);
 		int32 cvLen = srcLen;
 		int32 convState = 0;

@@ -248,6 +248,57 @@ mmc_disk_read_ext_csd(mmc_disk_driver_info* info, uint8* extCsd)
 }
 
 
+/*!	Reads the EXT_CSD until two reads agree on the fields that never change
+	and these make sense. The size of the device comes from it: on the
+	Toshiba AC100 the first read came back corrupted at times, with a sector
+	count of 1.96 TB for a 16 GB eMMC, and the partition scan then kept
+	reading past the end of the device, so the boot volume was never found.
+*/
+static status_t
+mmc_disk_read_ext_csd_checked(mmc_disk_driver_info* info, uint8* extCsd,
+	bool largerThan2GB)
+{
+	uint8* check = (uint8*)malloc(kExtCsdSize);
+	if (check == NULL)
+		return B_NO_MEMORY;
+
+	status_t error = B_ERROR;
+	for (int attempt = 0; attempt < 5; attempt++) {
+		if (attempt > 0)
+			snooze(10000);
+
+		error = mmc_disk_read_ext_csd(info, extCsd);
+		if (error != B_OK)
+			continue;
+		error = mmc_disk_read_ext_csd(info, check);
+		if (error != B_OK)
+			continue;
+
+		// EXT_CSD_STRUCTURE is at most 2 and EXT_CSD_REV at most 8 (eMMC
+		// 5.1); a device larger than 2GB has its size in SEC_COUNT only
+		uint32 sectors = ext_csd_sector_count(extCsd);
+		bool plausible = extCsd[kExtCsdStructure] <= 2
+			&& extCsd[kExtCsdRevision] <= 8
+			&& (!largerThan2GB
+				|| (uint64)sectors * kBlockSize > 2LL * 1024 * 1024 * 1024);
+		if (plausible && ext_csd_same_device(extCsd, check)) {
+			free(check);
+			return B_OK;
+		}
+
+		ERROR("EXT_CSD read %d not usable: sectors %" B_PRIu32 " and %"
+			B_PRIu32 ", revision %u and %u, structure %u and %u\n", attempt,
+			sectors, ext_csd_sector_count(check), extCsd[kExtCsdRevision],
+			check[kExtCsdRevision], extCsd[kExtCsdStructure],
+			check[kExtCsdStructure]);
+		error = B_IO_ERROR;
+	}
+
+	free(check);
+	return error;
+}
+
+
 /*!	Polls CMD13 (SEND_STATUS) until the device is back in the transfer state
 	and ready for data, for example after the busy phase of CMD6.
 */
@@ -682,6 +733,28 @@ mmc_disk_select_speed(mmc_disk_driver_info* info, const uint8* extCsd)
 }
 
 
+/*!	A card that takes byte offsets has a 32 bit address: what is beyond 4 GB
+	cannot be reached, and would wrap around to the start of the card.
+*/
+static void
+mmc_disk_cap_byte_addressed(mmc_disk_driver_info* info,
+	device_geometry* geometry)
+{
+	if ((info->flags & kIoCommandOffsetAsSectors) != 0)
+		return;
+
+	const uint64 kMaxSize = (uint64)1 << 32;
+	uint64 cylinderSize = (uint64)geometry->bytes_per_sector
+		* geometry->sectors_per_track * geometry->head_count;
+	if (cylinderSize == 0
+		|| cylinderSize * geometry->cylinder_count <= kMaxSize)
+		return;
+
+	ERROR("byte addressed card larger than 4 GB, only 4 GB are used\n");
+	geometry->cylinder_count = kMaxSize / cylinderSize;
+}
+
+
 static status_t
 mmc_disk_get_emmc_geometry(mmc_disk_driver_info* info, mmc_disk_csd& csd,
 	device_geometry* geometry)
@@ -693,7 +766,11 @@ mmc_disk_get_emmc_geometry(mmc_disk_driver_info* info, mmc_disk_csd& csd,
 		return B_NO_MEMORY;
 
 	memset(extCsd, 0, kExtCsdSize);
-	status_t error = mmc_disk_read_ext_csd(info, extCsd);
+	// C_SIZE 0xFFF in the CSD: the device is larger than 2GB
+	bool largerThan2GB = ((csd.bits[0] >> 54) & 0x3FF)
+		== 0x3FF && (csd.bits[1] & 0x3) == 0x3;
+	status_t error = mmc_disk_read_ext_csd_checked(info, extCsd,
+		largerThan2GB);
 	if (error == B_OK) {
 		sectorCount = ext_csd_sector_count(extCsd);
 		TRACE("EXT_CSD: revision %u, structure %u, device type %02x, "
@@ -739,6 +816,8 @@ mmc_disk_get_emmc_geometry(mmc_disk_driver_info* info, mmc_disk_csd& csd,
 	geometry->read_only = info->readOnly;
 	geometry->write_once = false;
 
+	mmc_disk_cap_byte_addressed(info, geometry);
+
 	TRACE_ALWAYS("%" B_PRIu64 " sectors of %" B_PRIu32 " bytes, %d-bit bus, "
 		"%s, %s\n", sectorCount, kBlockSize, info->busWidth,
 		mmc_timing_name(info->timing),
@@ -768,8 +847,10 @@ mmc_block_get_geometry(mmc_disk_driver_info* info, device_geometry* geometry)
 	}
 
 	// SD cards: unchanged from before
-	if (csd.structure_version() >= 3) {
-		TRACE("unknown CSD version %d\n", csd.structure_version());
+	// CSD version 3.0 (structure 2) is SDUC: more than 2 TB, which 32 bit
+	// sector addresses do not reach
+	if (csd.structure_version() >= 2) {
+		TRACE("unsupported CSD version %d\n", csd.structure_version());
 		return B_NOT_SUPPORTED;
 	}
 
@@ -781,6 +862,8 @@ mmc_block_get_geometry(mmc_disk_driver_info* info, device_geometry* geometry)
 	geometry->removable = true;
 	geometry->read_only = false; // TODO check write protect switch?
 	geometry->write_once = false;
+
+	mmc_disk_cap_byte_addressed(info, geometry);
 
 	// This function will be called before all data transfers, so we use this
 	// opportunity to switch the card to 4-bit data transfers (instead of the

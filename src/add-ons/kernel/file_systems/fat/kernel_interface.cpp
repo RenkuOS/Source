@@ -133,7 +133,7 @@ static status_t iterative_io_get_vecs_hook(void* cookie, io_request* request, of
 static status_t iterative_io_finished_hook(void* cookie, io_request* request, status_t status,
 	bool partialTransfer, size_t bytesTransferred);
 
-static status_t _dosfs_sync(mount* volume, bool data = true);
+static status_t _dosfs_sync(mount* volume, bool data);
 static status_t _dosfs_fsync(vnode* bsdNode);
 static status_t _dosfs_read_vnode(mount* bsdVolume, const ino_t id, vnode** newNode, bool createFileCache = true);
 
@@ -384,8 +384,10 @@ dosfs_identify_partition(int fd, partition_data* partition, void** _cookie)
 		return status;
 
 	// partially set up a msdosfsmount, enough to read the volume label from the root directory
+	// cleared so that no field parse_bpb() or read_label() reads is left
+	// uninitialized, as pm_curfat once was
 	msdosfsmount dummyVolume;
-	dummyVolume.pm_mountp = NULL;
+	memset(&dummyVolume, 0, sizeof(dummyVolume));
 	switch (type) {
 		case fat12:
 			dummyVolume.pm_fatmask = FAT12_MASK;
@@ -649,15 +651,27 @@ dosfs_sync(fs_volume* volume)
 
 	FUNCTION();
 
+	// Write the file data first, without the locks below: that needs the file
+	// maps, and the page writer can hold one of them while it waits for
+	// pm_fatlock.
+	status_t dataStatus = sync_all_files(bsdVolume);
+	if (dataStatus != B_OK)
+		REPORT_ERROR(dataStatus);
+
 	MutexLocker volumeLocker(bsdVolume->mnt_mtx.haikuMutex);
 	WriteLocker fatLocker(fatVolume->pm_fatlock.haikuRW);
 
-	RETURN_ERROR(_dosfs_sync(bsdVolume));
+	status_t status = _dosfs_sync(bsdVolume, false);
+	if (status == B_OK)
+		status = dataStatus;
+
+	RETURN_ERROR(status);
 }
 
 
 /*! If data is true, include regular file data in the sync. Otherwise, only sync directories,
 	the FAT, and, if applicable, the fsinfo sector.
+	Data must be false while pm_fatlock is held: writing file data needs it.
 */
 status_t
 _dosfs_sync(struct mount* bsdVolume, bool data)

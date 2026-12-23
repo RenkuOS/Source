@@ -14,6 +14,7 @@ Application DriveSetup :
 	InitParametersPanel.cpp
 	MainWindow.cpp
 	PartitionList.cpp
+	ResizeParametersPanel.cpp
 	Support.cpp
 
 	: be localestub libcolumnlistview.a shared tracker
@@ -32,6 +33,7 @@ DoCatalogs DriveSetup :
 	InitParametersPanel.cpp
 	MainWindow.cpp
 	PartitionList.cpp
+	ResizeParametersPanel.cpp
 	Support.cpp
 ;
 

@@ -499,6 +499,18 @@ TCPEndpoint::~TCPEndpoint()
 	gStackModule->cancel_timer(&fTimeWaitTimer);
 	T(TimerSet(this, "time-wait", -1));
 
+	// Only a connection that was never accepted can still be open here: its
+	// listening socket was closed, or had its backlog reduced. Reset it, or
+	// the peer would wait on it forever. In SYNCHRONIZE_RECEIVED, the peer may
+	// already be connected, too.
+	if (fState == SYNCHRONIZE_RECEIVED || fState == ESTABLISHED
+		|| fState == FINISH_RECEIVED) {
+		fState = CLOSED;
+		T(State(this));
+		fSendNext = fSendMax;
+		_SendReset(true);
+	}
+
 	if (fManager != NULL) {
 		fManager->Unbind(this);
 		put_endpoint_manager(fManager);
@@ -626,10 +638,11 @@ TCPEndpoint::Free()
 	if (fState <= SYNCHRONIZE_SENT)
 		return;
 
-	fFlags |= FLAG_CLOSED;
 	if ((fFlags & FLAG_DELETE_ON_CLOSE) == 0) {
-		// we'll be freed later when the 2MSL timer expires
+		// we'll be freed later when the 2MSL timer expires; FLAG_CLOSED stands
+		// for this reference, whoever releases it has to clear the flag
 		gSocketModule->acquire_socket(socket);
+		fFlags |= FLAG_CLOSED;
 
 		// we are only interested in the timer, not in changing state
 		_EnterTimeWait();
@@ -2343,6 +2356,9 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 
 	if ((fFlags & (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE))
 			== (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE)) {
+		// release the reference Free() acquired, but only once: more segments
+		// can arrive before the endpoint is gone
+		fFlags &= ~FLAG_CLOSED;
 
 		locker.Unlock();
 		if (gSocketModule->release_socket(socket))
@@ -2730,6 +2746,24 @@ TCPEndpoint::_RetransmitSynchronizeAcknowledge()
 
 
 /*!	Sends one or more TCP segments with the data waiting in the queue. */
+/*!	Arms the retransmit timer unless some timer is already running that
+	will eventually drive _SendQueued() again. Needed when a segment could not
+	be sent at all: the data is then not counted as sent, nothing is in flight
+	for it, and no retransmit timer may be running. Without a timer the send
+	would never be retried and the connection would stall for good, see
+	issue #1140.
+*/
+void
+TCPEndpoint::_EnsureSendIsRetried()
+{
+	if (!gStackModule->is_timer_active(&fRetransmitTimer)
+		&& !gStackModule->is_timer_active(&fPersistTimer)) {
+		gStackModule->set_timer(&fRetransmitTimer, fRetransmitTimeout);
+		T(TimerSet(this, "retransmit", fRetransmitTimeout));
+	}
+}
+
+
 status_t
 TCPEndpoint::_SendQueued(bool force)
 {
@@ -2805,22 +2839,27 @@ TCPEndpoint::_SendQueued(bool force)
 		}
 
 		net_buffer *buffer = gBufferModule->create(256);
-		if (buffer == NULL)
+		if (buffer == NULL) {
+			_EnsureSendIsRetried();
 			return B_NO_MEMORY;
+		}
 
 		status_t status = B_OK;
 		if (segmentLength > 0)
 			status = fSendQueue.Get(buffer, fSendNext, segmentLength);
 		if (status < B_OK) {
 			gBufferModule->free(buffer);
+			_EnsureSendIsRetried();
 			return status;
 		}
 
 		sendWindow -= buffer->size;
 
 		status = _PrepareAndSend(segment, buffer, retransmit);
-		if (status != B_OK)
+		if (status != B_OK) {
+			_EnsureSendIsRetried();
 			return status;
+		}
 
 		if (shouldStartRetransmitTimer) {
 			TRACE("starting initial retransmit timer of: %" B_PRIdBIGTIME,
@@ -2863,8 +2902,14 @@ TCPEndpoint::_PrepareSendPath(const sockaddr* peer)
 	}
 
 	// make sure connection does not already exist
+	net_interface_address* sourceAddress
+		= gDatalinkModule->select_source_address(fRoute, peer);
+	const sockaddr* source = sourceAddress != NULL
+		? sourceAddress->local : fRoute->interface_address->local;
 	status_t status = fManager->SetConnection(this, *LocalAddress(), peer,
-		fRoute->interface_address->local);
+		source);
+	if (sourceAddress != NULL)
+		gDatalinkModule->put_interface_address(sourceAddress);
 	if (status < B_OK)
 		return status;
 
@@ -3246,6 +3291,7 @@ TCPEndpoint::_TimeWaitTimer(net_timer* timer, void* _endpoint)
 		return;
 	}
 
+	endpoint->fFlags &= ~FLAG_CLOSED;
 	locker.Unlock();
 
 	gSocketModule->release_socket(endpoint->socket);

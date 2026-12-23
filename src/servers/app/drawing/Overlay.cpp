@@ -120,7 +120,7 @@ Overlay::Resume(ServerBitmap* bitmap)
 	if (status < B_OK)
 		return status;
 
-	fClientData->buffer = (uint8*)fOverlayBuffer->buffer;
+	_UpdateClientData();
 	return B_OK;
 }
 
@@ -137,6 +137,7 @@ Overlay::Suspend(ServerBitmap* bitmap, bool needTemporary)
 
 	_FreeBuffer();
 	fClientData->buffer = NULL;
+	fClientData->area = -1;
 
 	return B_OK;
 }
@@ -167,7 +168,31 @@ Overlay::SetClientData(overlay_client_data* clientData)
 {
 	fClientData = clientData;
 	fClientData->lock = fSemaphore;
+	fClientData->client_area = -1;
+	fClientData->client_source = -1;
+	fClientData->client_base = NULL;
+	_UpdateClientData();
+}
+
+
+/*!	The buffer address is only valid in app_server: the client gets the
+	buffer's area to clone as well, if it can be cloned.
+*/
+void
+Overlay::_UpdateClientData()
+{
 	fClientData->buffer = (uint8*)fOverlayBuffer->buffer;
+	fClientData->area = -1;
+	fClientData->offset = 0;
+
+	area_info info;
+	area_id area = area_for(fOverlayBuffer->buffer);
+	if (area >= 0 && get_area_info(area, &info) == B_OK
+		&& (info.protection & B_CLONEABLE_AREA) != 0) {
+		fClientData->area = area;
+		fClientData->offset = (addr_t)fOverlayBuffer->buffer
+			- (addr_t)info.address;
+	}
 }
 
 

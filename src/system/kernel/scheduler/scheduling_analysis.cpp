@@ -381,7 +381,7 @@ public:
 		strlcpy(waitObject->name, name, sizeof(waitObject->name));
 		waitObject->referenced_object = referencedObject;
 
-		return B_OK;
+		return true;
 	}
 
 	status_t AddThreadWaitObject(Thread* thread, uint32 type, void* object)

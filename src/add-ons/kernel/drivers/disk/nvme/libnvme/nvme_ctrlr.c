@@ -1195,6 +1195,14 @@ int nvme_ctrlr_reset_hung(struct nvme_ctrlr *ctrlr)
 }
 
 /*
+ * Read a register, to get pending writes of the controller to memory.
+ */
+void nvme_ctrlr_flush_posted_writes(struct nvme_ctrlr *ctrlr)
+{
+	nvme_reg_mmio_read_4(ctrlr, csts.raw);
+}
+
+/*
  * Get a controller feature.
  */
 int nvme_ctrlr_get_feature(struct nvme_ctrlr *ctrlr,
