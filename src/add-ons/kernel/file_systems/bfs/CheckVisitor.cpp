@@ -786,14 +786,12 @@ CheckVisitor::_AddInodeToIndex(Inode* inode)
 		} else {
 			uint8 key[MAX_INDEX_KEY_LENGTH];
 			size_t keyLength = sizeof(key);
+			// A value too short for this index is not indexed (see
+			// BPlusTree::IsValidKeyLength())
 			if (inode->ReadAttribute(index->name, B_ANY_TYPE, 0, key,
-					&keyLength) == B_OK) {
+					&keyLength) == B_OK
+				&& tree->IsValidKeyLength(keyLength)) {
 				status = tree->Insert(transaction, key, keyLength, inode->ID());
-				if (status == B_BAD_VALUE) {
-					// Too short for this index (see
-					// BPlusTree::_IsValidKeyLength()): not indexed
-					status = B_OK;
-				}
 			}
 		}
 

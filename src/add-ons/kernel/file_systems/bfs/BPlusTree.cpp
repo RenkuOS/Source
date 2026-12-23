@@ -1740,7 +1740,7 @@ BPlusTree::_SplitNode(bplustree_node* node, off_t nodeOffset,
 	have, so they stay allowed.
 */
 bool
-BPlusTree::_IsValidKeyLength(uint16 keyLength) const
+BPlusTree::IsValidKeyLength(uint16 keyLength) const
 {
 	if (keyLength < BPLUSTREE_MIN_KEY_LENGTH
 		|| keyLength > BPLUSTREE_MAX_KEY_LENGTH)
@@ -1768,7 +1768,7 @@ status_t
 BPlusTree::Insert(Transaction& transaction, const uint8* key, uint16 keyLength,
 	off_t value)
 {
-	if (!_IsValidKeyLength(keyLength))
+	if (!IsValidKeyLength(keyLength))
 		RETURN_ERROR(B_BAD_VALUE);
 #ifdef DEBUG
 	if (value < 0)
@@ -2198,7 +2198,7 @@ status_t
 BPlusTree::Remove(Transaction& transaction, const uint8* key, uint16 keyLength,
 	off_t value)
 {
-	if (!_IsValidKeyLength(keyLength))
+	if (!IsValidKeyLength(keyLength))
 		RETURN_ERROR(B_BAD_VALUE);
 
 	ASSERT_WRITE_LOCKED_INODE(fStream);
@@ -2463,7 +2463,7 @@ BPlusTree::_ValidateChildren(TreeCheck& check, uint32 level, off_t offset,
 	for (uint32 i = 0; i < count; i++) {
 		uint16 keyLength;
 		uint8* key = parent->KeyAt(i, &keyLength);
-		if (!_IsValidKeyLength(keyLength)) {
+		if (!IsValidKeyLength(keyLength)) {
 			// e.g. a short key that went in before Insert() refused them
 			dprintf("inode %" B_PRIdOFF ": node %" B_PRIdOFF " key %"
 				B_PRIu32 " has invalid length %" B_PRIu16 "!\n",

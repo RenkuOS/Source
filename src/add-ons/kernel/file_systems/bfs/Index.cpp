@@ -267,7 +267,12 @@ Index::Update(Transaction& transaction, const char* name, int32 type,
 
 	status_t status = B_OK;
 
-	if (oldKey != NULL) {
+	// A key that is too short for this index (see
+	// BPlusTree::IsValidKeyLength()) is never in the tree: such a value is
+	// not indexed, like a value of a type that has no index. The write
+	// itself must not fail for it.
+
+	if (oldKey != NULL && tree->IsValidKeyLength(oldLength)) {
 		status = tree->Remove(transaction, (const uint8*)oldKey, oldLength,
 			inode->ID());
 		if (status == B_ENTRY_NOT_FOUND) {
@@ -284,9 +289,6 @@ Index::Update(Transaction& transaction, const char* name, int32 type,
 				if (status != B_OK && status != B_ENTRY_NOT_FOUND)
 					return status;
 			}
-		} else if (status == B_BAD_VALUE) {
-			// Too short for this index: the tree never took it (see
-			// BPlusTree::_IsValidKeyLength()), and the new key still goes in
 		} else if (status != B_OK)
 			return status;
 	}
@@ -294,14 +296,11 @@ Index::Update(Transaction& transaction, const char* name, int32 type,
 	// add the new key to the tree
 
 	if (newKey != NULL) {
-		status = tree->Insert(transaction, (const uint8*)newKey, newLength,
-			inode->ID());
-		if (status == B_BAD_VALUE) {
-			// Too short for this index (see BPlusTree::_IsValidKeyLength()):
-			// not indexed, like a value of a type that has no index. The
-			// write itself must not fail for it.
+		if (tree->IsValidKeyLength(newLength)) {
+			status = tree->Insert(transaction, (const uint8*)newKey,
+				newLength, inode->ID());
+		} else
 			status = B_OK;
-		}
 	}
 
 	RETURN_ERROR(status);
