@@ -1493,6 +1493,135 @@ Compositor::_BlendEdges(RenderingBuffer* target, Window* window,
 }
 
 
+/*!	A corner of a window's shadow, see _DrawShadow(). */
+struct Compositor::ShadowCorner {
+	size_t			rect;
+	int32			radius;
+	int32			centerX;
+	int32			centerY;
+	bool			left;
+	bool			top;
+	uint32			edgeAtRadius;
+	const uint8*	curve;
+	int32			curveSize;
+};
+
+
+static const int32 kMaxShadowCorners = 16;
+
+
+/*!	Multiplies the colors of a row of pixels by \a keeps / 255, rounded down;
+	red and blue in one go. The alpha channel stays.
+*/
+static void
+darken_row(uint32* pixels, const uint8* keeps, int32 count)
+{
+	for (int32 i = 0; i < count; i++) {
+		const uint32 keep = keeps[i];
+		if (keep == 255)
+			continue;
+
+		// value / 255 is (value + 1 + value / 256) / 256 for up to 255 * 255
+		const uint32 pixel = pixels[i];
+		uint32 redBlue = (pixel & 0xff00ff) * keep;
+		redBlue = ((redBlue + 0x10001 + ((redBlue >> 8) & 0xff00ff)) >> 8)
+			& 0xff00ff;
+		uint32 green = ((pixel >> 8) & 0xff) * keep;
+		green = (green + 1 + (green >> 8)) & 0xff00;
+		pixels[i] = (pixel & 0xff000000) | redBlue | green;
+	}
+}
+
+
+/*!	Works out what the shadow leaves of each pixel of the row \a y, from
+	\a left on.
+*/
+/*static*/ void
+Compositor::_ShadowRow(int32 left, int32 y, int32 width,
+	const std::vector<BRect>& rects, const uint8* columns,
+	const uint8* profile, const ShadowCorner* corners,
+	const int32* rowCorners, int32 rowCornerCount, const uint8* keepFor,
+	uint8* keeps)
+{
+	const int32 margin = WindowShape::ShadowMargin();
+
+	#define EDGE(distance) ((distance) < -margin ? 0 : (distance) > margin \
+		? 255 : profile[(distance) + margin])
+
+	// The darkest of the shadows of the rectangles
+	memset(keeps, 0, width);
+	for (size_t k = 0; k < rects.size(); k++) {
+		const int32 top = (int32)rects[k].top;
+		const int32 bottom = (int32)rects[k].bottom;
+		const uint32 rowValue = EDGE(y - top) * EDGE(bottom - y) / 255;
+		if (rowValue == 0)
+			continue;
+
+		const uint8* column = columns + k * width;
+		for (int32 x = 0; x < width;) {
+			// The corners this pixel is in the quarter of, and where that
+			// changes next
+			const int32 px = left + x;
+			const ShadowCorner* active[kMaxShadowCorners];
+			int32 activeCount = 0;
+			int32 end = left + width;
+			for (int32 c = 0; c < rowCornerCount; c++) {
+				const ShadowCorner& corner = corners[rowCorners[c]];
+				if (corner.rect != k)
+					continue;
+				if (corner.left) {
+					if (px <= corner.centerX) {
+						active[activeCount++] = &corner;
+						end = min_c(end, corner.centerX + 1);
+					}
+				} else if (px >= corner.centerX)
+					active[activeCount++] = &corner;
+				else
+					end = min_c(end, corner.centerX);
+			}
+			end -= left;
+
+			if (activeCount == 0) {
+				for (; x < end; x++) {
+					const uint8 value = column[x] * rowValue / 255;
+					if (value > keeps[x])
+						keeps[x] = value;
+				}
+				continue;
+			}
+
+			for (; x < end; x++) {
+				uint32 value = UINT32_MAX;
+				for (int32 c = 0; c < activeCount; c++) {
+					const ShadowCorner& corner = *active[c];
+					const int32 dx = abs(left + x - corner.centerX);
+					const int32 dy = abs(y - corner.centerY);
+					const uint32 edge = dx < corner.curveSize
+							&& dy < corner.curveSize
+						? corner.curve[dy * corner.curveSize + dx] : 0;
+					const int32 alongX = corner.left
+						? (int32)rects[k].right - left - x
+						: left + x - (int32)rects[k].left;
+					const int32 alongY = corner.top ? bottom - y : y - top;
+					const uint32 cornerValue
+						= corner.edgeAtRadius * EDGE(alongX) / 255
+						* (edge * EDGE(alongY) / 255);
+					value = min_c(value, cornerValue);
+				}
+				value /= 255;
+				if (value > keeps[x])
+					keeps[x] = value;
+			}
+		}
+	}
+
+	#undef EDGE
+
+	for (int32 x = 0; x < width; x++)
+		keeps[x] = keepFor[keeps[x]];
+}
+
+
 /*!	Darkens what has been drawn behind a window. Each rectangle of the window's
 	shape casts a shadow, and each pixel gets the darkest one of them.
 */
@@ -1522,16 +1651,6 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 	// is taken at the distance from the curve instead, and the other at the
 	// radius, which is what the edge along that side is where the quarter
 	// begins: the shadow rounds off without a seam.
-	struct ShadowCorner {
-		size_t	rect;
-		int32	radius;
-		int32	centerX;
-		int32	centerY;
-		bool	left;
-		bool	top;
-		uint32	edgeAtRadius;
-	};
-	const int32 kMaxShadowCorners = 16;
 	ShadowCorner shadowCorners[kMaxShadowCorners];
 	int32 shadowCornerCount = 0;
 
@@ -1551,6 +1670,8 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 			|| corner.kind == WindowShape::RIGHT_TOP;
 		shadowCorner.radius = corner.radius;
 		shadowCorner.edgeAtRadius = EDGE(corner.radius);
+		shadowCorner.curve = WindowShape::ShadowCurveFor(corner.radius,
+			shadowCorner.curveSize);
 
 		// The shadow of the rectangle the corner belongs to
 		BRect frame = corner.frame.OffsetByCopy(0, offset);
@@ -1576,13 +1697,19 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 		}
 	}
 
+	// What is left of what is behind, by how dark the shadow is
+	uint8 keepFor[256];
+	for (uint32 value = 0; value < 256; value++)
+		keepFor[value] = 255 - value * strength / 255;
+
 	int32 count = region.CountRects();
 	for (int32 i = 0; i < count; i++) {
 		clipping_rect rect = region.RectAtInt(i);
 		int32 width = rect.right - rect.left + 1;
 
-		// Columns only need to be worked out once for the whole rectangle
-		columns.resize((size_t)width * rects.size());
+		// Columns only need to be worked out once for the whole rectangle. The
+		// last one takes what is kept of each pixel of a row.
+		columns.resize((size_t)width * (rects.size() + 1));
 		for (size_t k = 0; k < rects.size(); k++) {
 			int32 left = (int32)rects[k].left;
 			int32 right = (int32)rects[k].right;
@@ -1592,6 +1719,8 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 				column[x] = EDGE(position - left) * EDGE(right - position) / 255;
 			}
 		}
+		uint8* keeps = &columns[rects.size() * width];
+		bool keepsValid = false;
 
 		for (int32 y = rect.top; y <= rect.bottom; y++) {
 			// The corners whose quarter this row goes through
@@ -1603,67 +1732,34 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 					rowCorners[rowCornerCount++] = c;
 			}
 
+			// Most rows of a window are beside its straight sides, and are
+			// all the same.
+			bool straight = rowCornerCount == 0;
+			for (size_t k = 0; k < rects.size() && straight; k++) {
+				straight = y - (int32)rects[k].top > margin
+					&& (int32)rects[k].bottom - y > margin;
+			}
+			if (!straight || !keepsValid) {
+				_ShadowRow(rect.left, y, width, rects, &columns[0], profile,
+					shadowCorners, rowCorners, rowCornerCount, keepFor, keeps);
+				keepsValid = straight;
+			}
+
 			uint8* dst = bits + y * bytesPerRow + rect.left * 4;
-			for (int32 x = 0; x < width; x++) {
-				const int32 px = rect.left + x;
-				uint32 alpha = 0;
-				for (size_t k = 0; k < rects.size(); k++) {
-					int32 top = (int32)rects[k].top;
-					int32 bottom = (int32)rects[k].bottom;
-					uint32 rowValue = EDGE(y - top) * EDGE(bottom - y) / 255;
-					uint32 value = columns[k * width + x] * rowValue;
-
-					bool rounded = false;
-					for (int32 c = 0; c < rowCornerCount; c++) {
-						const ShadowCorner& corner
-							= shadowCorners[rowCorners[c]];
-						int32 dx = corner.left
-							? corner.centerX - px : px - corner.centerX;
-						if (corner.rect != k || dx < 0)
-							continue;
-
-						int32 dy = corner.top
-							? corner.centerY - y : y - corner.centerY;
-						// Between two steps of the profile, or the curve
-						// would come out in steps.
-						float distance = corner.radius
-							- sqrtf((float)(dx * dx + dy * dy));
-						int32 below = (int32)floorf(distance);
-						uint32 fraction = (uint32)((distance - below) * 256);
-						uint32 edge = (EDGE(below) * (256 - fraction)
-							+ EDGE(below + 1) * fraction) >> 8;
-						int32 alongX = corner.left
-							? (int32)rects[k].right - px
-							: px - (int32)rects[k].left;
-						int32 alongY = corner.top
-							? bottom - y : y - top;
-						uint32 cornerValue
-							= corner.edgeAtRadius * EDGE(alongX) / 255
-							* (edge * EDGE(alongY) / 255);
-						if (!rounded || cornerValue < value)
-							value = cornerValue;
-						rounded = true;
-					}
-
-					if (value > alpha)
-						alpha = value;
-				}
-
-				uint32 keep = 255 - (alpha / 255) * strength / 255;
-				if (isGlow) {
-					// Rounded, or the faint end of it comes out darker than
-					// what is behind it.
+			if (isGlow) {
+				// Rounded, or the faint end of it comes out darker than what
+				// is behind it.
+				for (int32 x = 0; x < width; x++, dst += 4) {
+					const uint32 keep = keeps[x];
 					const uint32 give = 255 - keep;
+					if (give == 0)
+						continue;
 					dst[0] = (dst[0] * keep + glow.blue * give + 127) / 255;
 					dst[1] = (dst[1] * keep + glow.green * give + 127) / 255;
 					dst[2] = (dst[2] * keep + glow.red * give + 127) / 255;
-				} else {
-					dst[0] = dst[0] * keep / 255;
-					dst[1] = dst[1] * keep / 255;
-					dst[2] = dst[2] * keep / 255;
 				}
-				dst += 4;
-			}
+			} else
+				darken_row((uint32*)dst, keeps, width);
 		}
 	}
 
