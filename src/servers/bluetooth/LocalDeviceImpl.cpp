@@ -1545,10 +1545,13 @@ LocalDeviceImpl::RemoteNameRequestComplete(
 		bdaddrUtils::ToString(remotename->bdaddr).String(),
 		BluetoothError(remotename->status));
 
-	status_t status = request->SendReply(&reply);
-	if (status < B_OK)
-		printf("%s: Error sending reply to BMessage request: %s!\n",
-			__func__, strerror(status));
+	// RequestRemoteName() asks for it to keep the name, nobody waits
+	if (request->IsSourceWaiting()) {
+		status_t status = request->SendReply(&reply);
+		if (status < B_OK)
+			printf("%s: Error sending reply to BMessage request: %s!\n",
+				__func__, strerror(status));
+	}
 
 	// This request is not gonna be used anymore
 	ClearWantedEvent(request);
