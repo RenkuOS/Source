@@ -22,7 +22,8 @@ for test in \
 	dlopen_resolve_order4	\
 	dlopen_resolve_order5	\
 	dlopen_resolve_order6	\
-	dlopen_resolve_order7
+	dlopen_resolve_order7	\
+	dlclose_nested1
 do
 	echo -n "$test ... "
 	testdir=testdir ./$test
