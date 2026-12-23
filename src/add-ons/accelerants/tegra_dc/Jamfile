@@ -11,5 +11,6 @@ Addon tegra_dc.accelerant :
 	hooks.cpp
 	mode.cpp
 	power.cpp
+	present.cpp
 	: libaccelerantscommon.a
 ;

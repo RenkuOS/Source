@@ -43,6 +43,7 @@
 #include <gpio/tegra.h>
 #include <libfdt.h>
 
+#include "gr2d.h"
 #include "tegra_dc_info.h"
 
 
@@ -943,8 +944,10 @@ static status_t
 tegra_dc_free(void* cookie)
 {
 	MutexLocker locker(sDevice.lock);
-	if (--sDevice.open_count == 0)
+	if (--sDevice.open_count == 0) {
+		gr2d_uninit();
 		uninit_device();
+	}
 	return B_OK;
 }
 
@@ -1047,6 +1050,52 @@ tegra_dc_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			if (sDevice.cursor_ready)
 				update_cursor_window();
 			return B_OK;
+		}
+
+		case TEGRA_DC_ALLOCATE_BACK_BUFFER:
+		{
+			tegra_dc_back_buffer back;
+			if (length < sizeof(back)
+				|| user_memcpy(&back, buffer, sizeof(back)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			if (back.height != PANEL_HEIGHT
+				|| back.bytes_per_row != PANEL_WIDTH * 4) {
+				return B_BAD_VALUE;
+			}
+			status_t status = gr2d_allocate_back_buffer(back.height,
+				back.bytes_per_row, back.area);
+			if (status != B_OK)
+				return status;
+			return user_memcpy(buffer, &back, sizeof(back));
+		}
+
+		case TEGRA_DC_PRESENT:
+		{
+			tegra_dc_present present;
+			fill_rect_params rects[TEGRA_DC_MAX_PRESENT_RECTS];
+			if (length < sizeof(present)
+				|| user_memcpy(&present, buffer, sizeof(present)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			if (present.count == 0
+				|| present.count > TEGRA_DC_MAX_PRESENT_RECTS) {
+				return B_BAD_VALUE;
+			}
+			if (!IS_USER_ADDRESS(present.rects)
+				|| user_memcpy(rects, present.rects,
+					present.count * sizeof(fill_rect_params)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			// Without the lock: the cursor goes on moving meanwhile.
+			// app_server doesn't change the mode while it copies.
+			const tegra_dc_shared_info& info = *sDevice.shared_info;
+			if (info.current_mode.space != B_RGB32
+				&& info.current_mode.space != B_RGBA32) {
+				return B_NOT_SUPPORTED;
+			}
+			return gr2d_present(SCANOUT_BASE, PANEL_WIDTH, PANEL_HEIGHT,
+				info.bytes_per_row, rects, present.count);
 		}
 
 		case TEGRA_DC_SET_DISPLAY_MODE:
