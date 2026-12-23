@@ -102,6 +102,8 @@ SimpleTest port_wakeup_test_9 : port_wakeup_test_9.cpp ;
 
 SimpleTest null_poll_test : null_poll_test.cpp ;
 
+SimpleTest dprintf_device_write_test : dprintf_device_write_test.cpp ;
+
 SimpleTest runtime_loader_stderr_test : runtime_loader_stderr_test.cpp ;
 
 SimpleTest select_check : select_check.cpp ;

@@ -70,50 +70,42 @@ dprintf_read(void *cookie, off_t pos, void *buffer, size_t *length)
 static status_t
 dprintf_write(void *cookie, off_t pos, const void *buffer, size_t *_length)
 {
-	const char *str = (const char*)buffer;
+	// The buffer usually belongs to a userland caller: nothing in it may
+	// be touched directly, and it does not have to be null-terminated. So
+	// every piece is copied into a local buffer first, and only that copy
+	// is handed to the debug output.
+	const char *source = (const char*)buffer;
+	size_t bytesLeft = *_length;
+	size_t bytesWritten = 0;
 
-	int bytesLeft = *_length;
 	while (bytesLeft > 0) {
-		ssize_t size = user_strlcpy(NULL, str, 0);
-			// there's no user_strnlen()
-		if (size < 0)
-			return 0;
-		int chunkSize = min_c(bytesLeft, (int)size);
-		// int chunkSize = strnlen(str, bytesLeft);
+		char localBuffer[512];
+		size_t chunkSize = min_c(bytesLeft, sizeof(localBuffer) - 1);
 
-		if (chunkSize == 0) {
-			// null bytes -- skip
-			str++;
-			bytesLeft--;
-			continue;
+		if (user_memcpy(localBuffer, source, chunkSize) != B_OK)
+			break;
+		localBuffer[chunkSize] = '\0';
+
+		// The chunk may contain null bytes: print the strings between
+		// them, and skip the null bytes themselves.
+		size_t offset = 0;
+		while (offset < chunkSize) {
+			size_t length = strlen(localBuffer + offset);
+			if (length > 0)
+				debug_puts(localBuffer + offset, length);
+			offset += length + 1;
 		}
 
-		if (chunkSize == bytesLeft) {
-			// no null-byte in the remainder of the buffer
-			// we need to copy to a local buffer and null-terminate
-			while (bytesLeft > 0) {
-				chunkSize = bytesLeft;
-
-				char localBuffer[512];
-				if (bytesLeft > (int)sizeof(localBuffer) - 1)
-					chunkSize = (int)sizeof(localBuffer) - 1;
-				if (user_memcpy(localBuffer, str, chunkSize) < B_OK)
-					return B_BAD_ADDRESS;
-				localBuffer[chunkSize] = '\0';
-
-				debug_puts(localBuffer, chunkSize);
-
-				str += chunkSize;
-				bytesLeft -= chunkSize;
-			}
-		} else {
-			// null-terminated chunk -- just write it
-			debug_puts(str, chunkSize);
-
-			str += chunkSize + 1;
-			bytesLeft -= chunkSize + 1;
-		}
+		source += chunkSize;
+		bytesLeft -= chunkSize;
+		bytesWritten += chunkSize;
 	}
+
+	*_length = bytesWritten;
+
+	// Report a short write if only part of the buffer could be read.
+	if (bytesLeft > 0 && bytesWritten == 0)
+		return B_BAD_ADDRESS;
 
 	return B_OK;
 }
