@@ -81,9 +81,14 @@ read_temperatures(int32* _local, int32* _remote, uint8* _status)
 	if (result != B_OK)
 		return result;
 
-	int32 offset = (config & ADT7461_CONFIG_EXTENDED) != 0 ? 64 * 4 : 0;
-	*_local = local * 4 - offset;
-	*_remote = ((high << 2) | (low >> 6)) - offset;
+	// two's complement, or in the extended range unsigned from -64 degrees on
+	if ((config & ADT7461_CONFIG_EXTENDED) != 0) {
+		*_local = (local - 64) * 4;
+		*_remote = (high - 64) * 4 + (low >> 6);
+	} else {
+		*_local = (int8)local * 4;
+		*_remote = (int8)high * 4 + (low >> 6);
+	}
 	*_status = status;
 	return B_OK;
 }
