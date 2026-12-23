@@ -318,6 +318,91 @@ is_only_display(Port* panelPort)
 }
 
 
+//! The only display, or NULL if there is none or more than one.
+static Port*
+only_display()
+{
+	Port* display = NULL;
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] == NULL)
+			continue;
+		if (display != NULL)
+			return NULL;
+		display = gInfo->ports[i];
+	}
+	return display;
+}
+
+
+/*!	Gives \a mode the refresh rate of the timing \a panel really sends for
+	it: a panel that scales a mode runs at its own timing. Only the pixel
+	clock changes. Returns whether it changed.
+*/
+static bool
+use_panel_refresh(Port* panel, display_mode& mode)
+{
+	display_timing hardware;
+	panel->ScaledTiming(mode, hardware);
+
+	const uint64 hardwareTotal = (uint64)hardware.h_total * hardware.v_total;
+	if (hardwareTotal == 0)
+		return false;
+
+	const uint32 pixelClock = ((uint64)hardware.pixel_clock
+		* mode.timing.h_total * mode.timing.v_total + hardwareTotal / 2)
+		/ hardwareTotal;
+	if (pixelClock == mode.timing.pixel_clock)
+		return false;
+
+	mode.timing.pixel_clock = pixelClock;
+	return true;
+}
+
+
+//! Refresh rate of \a mode in tenths of a Hz.
+static uint32
+refresh_tenths(const display_mode& mode)
+{
+	const uint64 total = (uint64)mode.timing.h_total * mode.timing.v_total;
+	if (total == 0)
+		return 0;
+	return ((uint64)mode.timing.pixel_clock * 10000 + total / 2) / total;
+}
+
+
+/*!	When an internal panel is the only display, lists every mode with the
+	refresh rate the panel really runs it at, and each such mode once.
+	Returns the new mode count.
+*/
+static uint32
+list_panel_refresh(display_mode* list, uint32 count)
+{
+	Port* panel = only_display();
+	if (panel == NULL || !panel->IsInternalPanel())
+		return count;
+
+	uint32 kept = 0;
+	for (uint32 i = 0; i < count; i++) {
+		display_mode mode = list[i];
+		use_panel_refresh(panel, mode);
+
+		bool duplicate = false;
+		for (uint32 j = 0; j < kept && !duplicate; j++) {
+			const display_mode& other = list[j];
+			duplicate = other.timing.h_display == mode.timing.h_display
+				&& other.timing.v_display == mode.timing.v_display
+				&& other.virtual_width == mode.virtual_width
+				&& other.virtual_height == mode.virtual_height
+				&& other.space == mode.space
+				&& refresh_tenths(other) == refresh_tenths(mode);
+		}
+		if (!duplicate)
+			list[kept++] = mode;
+	}
+	return kept;
+}
+
+
 //! Lowest pixel clock limit (kHz) of the connected ports' sink paths, 0 if none
 static uint32
 max_port_pixel_clock()
@@ -439,6 +524,8 @@ create_mode_list(void)
 
 	if (gInfo->mode_list_area < B_OK)
 		return gInfo->mode_list_area;
+
+	count = list_panel_refresh(list, count);
 
 	if (combine_capable()) {
 		// Offer every mode a second time with both screens side by side (same timing on both).
@@ -764,6 +851,14 @@ intel_set_display_mode(display_mode* mode)
 		status_t status = gInfo->ports[i]->SetDisplayMode(&target, colorMode);
 		if (status != B_OK)
 			ERROR("%s: Unable to set display mode!\n", __func__);
+	}
+
+	// A panel that scales the mode runs at its own timing: report the refresh
+	// rate it really has, also to the caller (app_server keeps this mode).
+	Port* panel = only_display();
+	if (panel != NULL && panel->IsInternalPanel()
+		&& use_panel_refresh(panel, target)) {
+		mode->timing.pixel_clock = target.timing.pixel_clock;
 	}
 
 	// Valleyview: the panel has pipe A without a port of its own; it shows
