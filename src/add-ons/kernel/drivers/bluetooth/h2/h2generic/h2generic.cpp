@@ -271,13 +271,16 @@ device_added(usb_device dev, void** cookie)
 	TRACE("%s: found %" B_PRIuSIZE " alt interfaces.\n", __func__,
 		config->interface->alt_count);
 
-	// set first interface
+	// set first interface; with a single alternate setting it is already
+	// the active one, and a device may stall the request then (USB 2.0
+	// 9.4.10), as the Realtek RTL8852BU does
 	interface = &config->interface->alt[0];
-	err = usb->set_alt_interface(new_bt_dev->dev, interface);
-
-	if (err != B_OK) {
-		ERROR("%s: set_alt_interface() error.\n", __func__);
-		goto bail;
+	if (config->interface->alt_count > 1) {
+		err = usb->set_alt_interface(new_bt_dev->dev, interface);
+		if (err != B_OK) {
+			ERROR("%s: set_alt_interface() error.\n", __func__);
+			goto bail;
+		}
 	}
 
 	// SCO needs an alternate setting of interface 1 with bandwidth and a
