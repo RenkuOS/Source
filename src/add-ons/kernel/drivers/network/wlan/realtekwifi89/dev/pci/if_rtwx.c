@@ -2029,6 +2029,7 @@ rtwx_stop(struct ifnet* ifp)
 	sc->sc_scanning = false;
 	sc->sc_joined = sc->sc_associated = false;
 	rtwx_ba_reset(sc);
+	sc->sc_ampdu_refused = 0;
 	rtwx_hw_keys_reset(sc);
 
 	ifp->if_timer = 0;
@@ -2594,6 +2595,16 @@ rtwx_update_edca(struct rtwx_softc* sc)
 #	define RTWX_BA_CAM_STATIC		1
 #endif
 
+/*!	RX A-MPDU (Block Ack agreements the AP sets up); 0 declines every
+	ADDBA request: rtwx_ampdu_rx_start() fails, so net80211 answers with
+	status REFUSED (ieee80211_recv_addba_req(), ieee80211_input.c:
+	3001-3017) and the AP sends single MPDUs. No BA CAM H2C is sent. A
+	diagnostic switch for the stalls of bulk downloads.
+*/
+#ifndef RTWX_RX_AMPDU
+#	define RTWX_RX_AMPDU			1
+#endif
+
 
 /*!	ic_ampdu_rx_start: the AP set up an RX Block Ack agreement. rtw89
 	gives it a BA CAM entry (IEEE80211_AMPDU_RX_START in
@@ -2610,6 +2621,14 @@ rtwx_ampdu_rx_start(struct ieee80211com* ic, struct ieee80211_node* ni,
 
 	if (!sc->sc_associated || tid >= IEEE80211_NUM_TID)
 		return ENOTSUP;
+	if (!RTWX_RX_AMPDU) {
+		if ((sc->sc_ampdu_refused & (1u << tid)) == 0) {
+			sc->sc_ampdu_refused |= 1u << tid;
+			RTWX_NOTE("ba: RX agreement TID %u declined (RTWX_RX_AMPDU=0)",
+				tid);
+		}
+		return ENOTSUP;
+	}
 	int entry = RTWX_BA_CAM_STATIC
 		? rtwx_ba_cam(sc, true, tid, ba->ba_winstart, ba->ba_winsize) : -1;
 	RTWX_NOTE("ba: RX agreement TID %u, SSN %u, window %u, %s", tid,
@@ -2628,7 +2647,7 @@ rtwx_ampdu_rx_stop(struct ieee80211com* ic, struct ieee80211_node* ni,
 
 	if (!sc->sc_associated || tid >= IEEE80211_NUM_TID)
 		return;
-	if (RTWX_BA_CAM_STATIC)
+	if (RTWX_BA_CAM_STATIC && RTWX_RX_AMPDU)
 		rtwx_ba_cam(sc, false, tid, 0, 0);
 	RTWX_NOTE("ba: RX agreement TID %u ended", tid);
 }
@@ -2662,6 +2681,7 @@ rtwx_leave_bss(struct rtwx_softc* sc)
 			status == B_OK ? "" : strerror(status));
 		sc->sc_associated = false;
 		rtwx_ba_reset(sc);
+		sc->sc_ampdu_refused = 0;
 		sc->sc_tx_basic_index = RTWX_TX_RATE_NONE;
 		sc->sc_tx_supp_index = RTWX_TX_RATE_NONE;
 		sc->sc_ra_stbc = sc->sc_ra_ldpc = false;
@@ -2997,6 +3017,8 @@ rtwx_attach(device_t dev)
 		else
 			RTWX_NOTE("attach: interrupts established (MSI), masked");
 	}
+	if (!RTWX_RX_AMPDU)
+		RTWX_NOTE("attach: rx A-MPDU off (RTWX_RX_AMPDU=0)");
 	rtwx_pci_config_intr_mask(sc);
 
 	if (failure == NULL && rtwx_pci_alloc_rings(sc) != B_OK)
