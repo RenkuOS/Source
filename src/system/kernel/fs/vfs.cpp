@@ -3845,11 +3845,12 @@ free_io_context(io_context* context)
 
 	rw_lock_write_lock(&context->lock);
 
+	// close_fd_index() also takes off the select infos still registered for
+	// a descriptor (an event queue keeps them after the syscall), and with
+	// them the references they hold
 	for (uint32 i = 0; i < context->table_size; i++) {
-		if (struct file_descriptor* descriptor = context->fds[i]) {
-			close_fd(context, descriptor);
-			put_fd(descriptor);
-		}
+		if (context->fds[i] != NULL)
+			close_fd_index(context, i);
 	}
 
 	rw_lock_destroy(&context->lock);
@@ -5229,26 +5230,14 @@ void
 vfs_exec_io_context(io_context* context)
 {
 	for (uint32 i = 0; i < context->table_size; i++) {
-		rw_lock_write_lock(&context->lock);
+		rw_lock_read_lock(&context->lock);
+		bool remove = context->fds[i] != NULL && fd_close_on_exec(context, i);
+		rw_lock_read_unlock(&context->lock);
 
-		struct file_descriptor* descriptor = context->fds[i];
-		bool remove = false;
-
-		if (descriptor != NULL && fd_close_on_exec(context, i)) {
-			context->fds[i] = NULL;
-			context->num_used_fds--;
-			if (i < context->first_free_fd)
-				context->first_free_fd = i;
-
-			remove = true;
-		}
-
-		rw_lock_write_unlock(&context->lock);
-
-		if (remove) {
-			close_fd(context, descriptor);
-			put_fd(descriptor);
-		}
+		// close_fd_index() also takes off the descriptor's select infos, so
+		// that the next descriptor in this slot does not inherit them
+		if (remove)
+			close_fd_index(context, i);
 	}
 }
 
