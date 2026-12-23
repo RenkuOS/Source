@@ -30,6 +30,7 @@
 #include "xhci_jh7110.h"
 #endif
 #include "xhci_isochronous.h"
+#include "xhci_route.h"
 
 
 #define CALLED(x...)	TRACE_MODULE("CALLED %s\n", __PRETTY_FUNCTION__)
@@ -2033,10 +2034,29 @@ XHCI::ReadDescriptor(xhci_td *descriptor, generic_io_vec *vector, size_t vectorC
 
 Device *
 XHCI::AllocateDevice(Hub *parent, int8 hubAddress, uint8 hubPort,
-	usb_speed speed)
+	uint8 parentPort, usb_speed speed)
 {
-	TRACE("AllocateDevice hubAddress %d hubPort %d speed %d\n", hubAddress,
-		hubPort, speed);
+	TRACE("AllocateDevice hubAddress %d hubPort %d parentPort %d speed %d\n",
+		hubAddress, hubPort, parentPort, speed);
+
+	// The route string names the port of every hub on the way from the root
+	// hub port to the device. hubAddress and hubPort cannot be used for it:
+	// behind a full or low speed hub they are those of the hub that holds
+	// the transaction translator, and not the hub and port the device is
+	// attached to.
+	uint8 rhPort = parentPort;
+	uint32 route = 0;
+	if (parent->Parent() != RootObject()) {
+		struct xhci_device *parentDevice
+			= (struct xhci_device *)parent->ControllerCookie();
+		if (parentDevice == NULL
+			|| !xhci_child_route(parentDevice->route, parentPort, &route)) {
+			TRACE_ERROR("AllocateDevice: no route to port %d of hub %d\n",
+				parentPort, parent->DeviceAddress());
+			return NULL;
+		}
+		rhPort = parentDevice->rh_port;
+	}
 
 	uint8 slot = XHCI_MAX_SLOTS;
 	status_t status = EnableSlot(&slot);
@@ -2076,27 +2096,15 @@ XHCI::AllocateDevice(Hub *parent, int8 hubAddress, uint8 hubPort,
 	_WriteContext(&device->input_ctx->input.dropFlags, 0);
 	_WriteContext(&device->input_ctx->input.addFlags, 3);
 
-	uint8 rhPort = hubPort;
-	uint32 route = 0;
-	for (Device *hubDevice = parent; hubDevice != RootObject();
-			hubDevice = (Device *)hubDevice->Parent()) {
-		if (hubDevice->Parent() == RootObject())
-			break;
-
-		if (rhPort > 15)
-			rhPort = 15;
-		route = route << 4;
-		route |= rhPort;
-
-		rhPort = hubDevice->HubPort();
-	}
+	device->rh_port = rhPort;
+	device->route = route;
 
 	uint32 dwslot0 = SLOT_0_NUM_ENTRIES(1) | SLOT_0_ROUTE(route);
 
 	// Get speed of port, only if device connected to root hub port
 	// else we have to rely on value reported by the Hub Explore thread
 	if (route == 0) {
-		GetPortSpeed(hubPort - 1, &speed);
+		GetPortSpeed(rhPort - 1, &speed);
 		TRACE("speed updated %d\n", speed);
 	}
 
