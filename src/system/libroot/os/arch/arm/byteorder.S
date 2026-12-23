@@ -65,16 +65,30 @@ FUNCTION_END(__swap_int64)
 /* float __swap_float(float value)
  */
 FUNCTION(__swap_float):
+#ifdef __ARM_PCS_VFP
+		/* the hard-float ABI passes and returns floats in s0 */
+		vmov	r0, s0
+		rev		r0, r0
+		vmov	s0, r0
+		mov		pc, lr
+#else
 		b		__swap_int32
-		//rts
+#endif
 FUNCTION_END(__swap_float)
 
 
 /* double __swap_double(double value)
  */
 FUNCTION(__swap_double):
-		b		__swap_int32
-		//rts
-#warning M68K: XXX:check sizeof(double)
+#ifdef __ARM_PCS_VFP
+		/* the hard-float ABI passes and returns doubles in d0 */
+		vmov	r0, r1, d0
+		rev		r2, r0
+		rev		r0, r1
+		vmov	d0, r0, r2
+		mov		pc, lr
+#else
+		b		__swap_int64
+#endif
 FUNCTION_END(__swap_double)
 

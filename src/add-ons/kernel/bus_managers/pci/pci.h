@@ -66,6 +66,8 @@ struct PCIDev {
 };
 
 
+struct bridge_bus_windows;
+
 struct domain_data {
 	~domain_data()
 	{
@@ -83,6 +85,8 @@ struct domain_data {
 
 	// All the rest is set in PCI::InitDomainData
 	int					max_bus_devices;
+	uint8				start_bus;
+	uint8				end_bus;
 	Vector<pci_resource_range> ranges;
 
 #if !(defined(__i386__) || defined(__x86_64__))
@@ -171,7 +175,10 @@ public:
 
 private:
 			void			_EnumerateBus(uint8 domain, uint8 bus,
-								uint8 *subordinateBus = NULL);
+								uint8 *subordinateBus = NULL, uint8 depth = 0,
+								uint8 maxBus = 0xff);
+			bool			_ScanBridgeTopology(uint8 domain, uint8 bus,
+								bool assignInvalid, bridge_bus_windows *windows);
 
 			void			_FixupDevices(uint8 domain, uint8 bus);
 
