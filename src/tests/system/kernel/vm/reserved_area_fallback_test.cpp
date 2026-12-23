@@ -20,6 +20,12 @@
  * found by area_for(), must be writable, and must not use the base of the
  * range.
  *
+ * Last, the range is filled completely: as many one page areas as it has
+ * pages are created and kept, so that the last one exactly fills what is
+ * left of the range and the range is gone. After each new area all areas
+ * created so far are checked again: found by address, distinct, inside the
+ * range, and holding the pattern written to them.
+ *
  *   reserved_area_fallback_test [rounds]
  */
 
@@ -96,6 +102,90 @@ test_unreserve()
 }
 
 
+/*!	Fills a reserved range of \a pages pages at \a rangeBase with one page
+	areas and checks all of them after each one. The range must be reserved
+	(and nothing else free) when this is called; it is reserved again
+	afterwards. Returns the number of failed checks, -1 if the range could
+	not be restored. Must not allocate memory.
+*/
+static int
+fill_range(addr_t rangeBase, int pages)
+{
+	static const int kMaxPages = 8;
+	area_id areas[kMaxPages];
+	void* addresses[kMaxPages];
+	int errors = 0;
+	int count = 0;
+
+	for (; count < pages && count < kMaxPages; count++) {
+		addresses[count] = NULL;
+		areas[count] = create_area("reserved area fill", &addresses[count],
+			B_RANDOMIZED_ANY_ADDRESS, B_PAGE_SIZE, B_NO_LOCK,
+			B_READ_AREA | B_WRITE_AREA);
+		if (areas[count] < 0) {
+			errors++;
+			break;
+		}
+
+		addr_t address = (addr_t)addresses[count];
+		if (address < rangeBase
+			|| address >= rangeBase + pages * B_PAGE_SIZE) {
+			errors++;
+		}
+		if (area_for(addresses[count]) == areas[count])
+			memset(addresses[count], 0x40 + count, B_PAGE_SIZE);
+
+		// all areas so far, the new one included
+		for (int i = 0; i <= count; i++) {
+			if (area_for(addresses[i]) != areas[i]
+				|| area_for((char*)addresses[i] + B_PAGE_SIZE - 1)
+					!= areas[i]) {
+				errors++;
+				continue;
+			}
+
+			area_info info;
+			if (get_area_info(areas[i], &info) != B_OK
+				|| info.address != addresses[i]
+				|| info.size != B_PAGE_SIZE) {
+				errors++;
+			}
+
+			const uint8* data = (const uint8*)addresses[i];
+			if (data[0] != 0x40 + i || data[B_PAGE_SIZE - 1] != 0x40 + i)
+				errors++;
+
+			for (int j = 0; j < i; j++) {
+				if (addresses[j] == addresses[i])
+					errors++;
+			}
+		}
+	}
+
+	// The range is full now, so nothing of it may be reserved any more: an
+	// area at any of its pages must be one of ours.
+	if (count == pages) {
+		for (int page = 0; page < pages; page++) {
+			area_id found = area_for((void*)(rangeBase + page * B_PAGE_SIZE));
+			bool ours = false;
+			for (int i = 0; i < count; i++)
+				ours |= found == areas[i];
+			if (!ours)
+				errors++;
+		}
+	}
+
+	for (int i = 0; i < count; i++)
+		delete_area(areas[i]);
+
+	_kern_unreserve_address_range(rangeBase, pages * B_PAGE_SIZE);
+	if (!reserve_exactly(rangeBase, pages * B_PAGE_SIZE))
+		return -1;
+
+	return errors;
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -164,6 +254,37 @@ main(int argc, char** argv)
 		}
 	}
 
+	// Fill the range of two pages completely (the second area exactly fills
+	// what the first one left), then one of four pages.
+	int fillRounds = 0, fillErrors = 0, fill4Rounds = 0, fill4Errors = 0;
+	bool fillBroken = failed != 0;
+	for (; setup && !fillBroken && fillRounds < rounds; fillRounds++) {
+		int errors = fill_range(rangeBase, 2);
+		if (errors < 0) {
+			fillBroken = true;
+			break;
+		}
+		fillErrors += errors;
+	}
+
+	if (setup && !fillBroken && sSizes[lowest] >= 4 * B_PAGE_SIZE) {
+		// Split the lowest range again, into four pages and the rest.
+		const size_t rangeSize = sSizes[lowest];
+		_kern_unreserve_address_range(rangeBase, rangeSize);
+		fillBroken = !reserve_exactly(rangeBase, 4 * B_PAGE_SIZE)
+			|| (rangeSize > 4 * B_PAGE_SIZE
+				&& !reserve_exactly(rangeBase + 4 * B_PAGE_SIZE,
+					rangeSize - 4 * B_PAGE_SIZE));
+		for (; !fillBroken && fill4Rounds < rounds; fill4Rounds++) {
+			int errors = fill_range(rangeBase, 4);
+			if (errors < 0) {
+				fillBroken = true;
+				break;
+			}
+			fill4Errors += errors;
+		}
+	}
+
 	unreserve_all();
 
 	if (!setup) {
@@ -176,8 +297,13 @@ main(int argc, char** argv)
 		"%d not found by address, %d at the base of the range, "
 		"%d outside of it, %d failures\n", done, sRangeCount, notFound, atBase,
 		outside, failed);
+	printf("%d times a range of two pages filled with two areas: %d failed "
+		"checks; %d times a range of four pages filled with four areas: "
+		"%d failed checks%s\n", fillRounds, fillErrors, fill4Rounds,
+		fill4Errors, fillBroken ? "; the range could not be restored" : "");
 	bool ok = done == rounds && notFound == 0 && atBase == 0 && outside == 0
-		&& failed == 0;
+		&& failed == 0 && !fillBroken && fillRounds == rounds
+		&& fillErrors == 0 && fill4Rounds == rounds && fill4Errors == 0;
 	printf("%s\n", ok ? "PASS" : "FAIL");
 	return ok ? 0 : 1;
 }
