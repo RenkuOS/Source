@@ -8,7 +8,8 @@
 	publishes them in /dev/misc/led/<name>, writing "1" or "0" switches one
 	on or off. For now there is one rule: an LED named for Wi-Fi ("wifi",
 	"wlan") is on while a wireless interface is connected to a network.
-	Without such LEDs the server quits at once.
+	Without such LEDs the server has nothing to do, but stays: the launch
+	daemon would only start it again.
 */
 
 
@@ -80,11 +81,8 @@ LEDServer::ReadyToRun()
 		}
 	}
 
-	if (fWifiLEDs.IsEmpty()) {
-		// nothing to drive on this machine
-		Quit();
+	if (fWifiLEDs.IsEmpty())
 		return;
-	}
 
 	start_watching_network(B_WATCH_NETWORK_INTERFACE_CHANGES
 		| B_WATCH_NETWORK_LINK_CHANGES | B_WATCH_NETWORK_WLAN_CHANGES, this);

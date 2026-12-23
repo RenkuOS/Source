@@ -38,7 +38,7 @@ service x-vnd.Haiku-midi_server {
 }
 
 service x-vnd.RenkuOS-led_server {
-	# the LEDs of the machine (gpio_leds driver); quits without any
+	# the LEDs of the machine (gpio_leds driver)
 	launch /system/servers/led_server
 	if file_exists /system/servers/led_server
 	no_safemode

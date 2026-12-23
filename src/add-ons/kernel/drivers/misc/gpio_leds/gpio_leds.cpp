@@ -136,6 +136,8 @@ gpio_leds_register_device(device_node* parent)
 {
 	device_attr attrs[] = {
 		{ B_DEVICE_PRETTY_NAME, B_STRING_TYPE, { .string = "GPIO LED" }},
+		// uninitializing the driver switches the LED off
+		{ B_DEVICE_FLAGS, B_UINT32_TYPE, { .ui32 = B_KEEP_DRIVER_LOADED }},
 		{}
 	};
 
@@ -169,16 +171,16 @@ gpio_leds_init_driver(device_node* node, void** _cookie)
 		return B_NOT_SUPPORTED;
 	}
 
-	if (sTegraGPIO == NULL) {
-		status = get_module(TEGRA_GPIO_MODULE_NAME,
-			(module_info**)&sTegraGPIO);
-		if (status != B_OK)
-			return status;
-	}
+	// one reference for each LED
+	status = get_module(TEGRA_GPIO_MODULE_NAME, (module_info**)&sTegraGPIO);
+	if (status != B_OK)
+		return status;
 
 	gpio_led* led = new(std::nothrow) gpio_led;
-	if (led == NULL)
+	if (led == NULL) {
+		put_module(TEGRA_GPIO_MODULE_NAME);
 		return B_NO_MEMORY;
+	}
 	led->node = node;
 	led->pin = B_BENDIAN_TO_HOST_INT32(cells[1]);
 	led->activeLow
@@ -189,6 +191,7 @@ gpio_leds_init_driver(device_node* node, void** _cookie)
 	if (status != B_OK) {
 		TRACE_LEDS("%s: pin %" B_PRIu32 " is taken\n", led->name, led->pin);
 		delete led;
+		put_module(TEGRA_GPIO_MODULE_NAME);
 		return status;
 	}
 
@@ -204,6 +207,7 @@ gpio_leds_init_driver(device_node* node, void** _cookie)
 	if (status != B_OK) {
 		sTegraGPIO->release(led->pin, "gpio-leds");
 		delete led;
+		put_module(TEGRA_GPIO_MODULE_NAME);
 		return status;
 	}
 	led->on = on;
@@ -227,6 +231,7 @@ gpio_leds_uninit_driver(void* cookie)
 	set_led(led, false);
 	sTegraGPIO->release(led->pin, "gpio-leds");
 	delete led;
+	put_module(TEGRA_GPIO_MODULE_NAME);
 }
 
 
