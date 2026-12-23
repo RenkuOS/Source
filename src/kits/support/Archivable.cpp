@@ -489,7 +489,12 @@ status_t
 BUnarchiver::GetObject<BArchivable>(int32 token,
 	ownership_policy owning, BArchivable*& object)
 {
-	_CallDebuggerIfManagerNull();
+	// An archive without the managed field has no manager, and it may come
+	// from another team (a replicant sent to a shelf): no objects then.
+	if (fManager == NULL) {
+		object = NULL;
+		return B_BAD_DATA;
+	}
 	return fManager->GetArchivableForToken(token, owning, object);
 }
 
@@ -512,7 +517,8 @@ BUnarchiver::FindObject<BArchivable>(const char* name,
 bool
 BUnarchiver::IsInstantiated(int32 token)
 {
-	_CallDebuggerIfManagerNull();
+	if (fManager == NULL)
+		return false;
 	return fManager->IsInstantiated(token);
 }
 
@@ -552,7 +558,8 @@ BUnarchiver::ArchiveMessage() const
 void
 BUnarchiver::AssumeOwnership(BArchivable* archivable)
 {
-	_CallDebuggerIfManagerNull();
+	if (fManager == NULL)
+		return;
 	fManager->AssumeOwnership(archivable);
 }
 
@@ -560,7 +567,8 @@ BUnarchiver::AssumeOwnership(BArchivable* archivable)
 void
 BUnarchiver::RelinquishOwnership(BArchivable* archivable)
 {
-	_CallDebuggerIfManagerNull();
+	if (fManager == NULL)
+		return;
 	fManager->RelinquishOwnership(archivable);
 }
 

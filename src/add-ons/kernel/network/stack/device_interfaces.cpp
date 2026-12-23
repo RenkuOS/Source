@@ -93,11 +93,36 @@ device_reader_thread(void* _interface)
 }
 
 
+/*!	Calls the handler without holding the receive lock: the handler may need
+	the locks of the interfaces, and those are held when handlers are
+	registered, and when the device is brought up.
+	The handler stays in the list until it returned, even if it is unregistered
+	in the meantime.
+	You need to hold the receive lock (once) when calling this function.
+*/
+static status_t
+run_device_handler(net_device_interface* interface, net_device_handler* handler,
+	net_buffer* buffer)
+{
+	ASSERT_LOCKED_RECURSIVE(&interface->receive_lock);
+
+	interface->running_handler = handler;
+	recursive_lock_unlock(&interface->receive_lock);
+
+	status_t status = handler->func(handler->cookie, interface->device, buffer);
+
+	recursive_lock_lock(&interface->receive_lock);
+	interface->running_handler = NULL;
+	interface->handler_done.NotifyAll();
+
+	return status;
+}
+
+
 static status_t
 device_consumer_thread(void* _interface)
 {
 	net_device_interface* interface = (net_device_interface*)_interface;
-	net_device* device = interface->device;
 	net_buffer* buffer;
 
 	while (atomic_get(&interface->ref_count) > 0) {
@@ -128,17 +153,22 @@ device_consumer_thread(void* _interface)
 
 			RecursiveLocker locker(interface->receive_lock);
 
-			DeviceHandlerList::Iterator iterator
-				= interface->receive_funcs.GetIterator();
-			while (buffer != NULL && iterator.HasNext()) {
-				net_device_handler* handler = iterator.Next();
-
+			net_device_handler* handler = interface->receive_funcs.First();
+			while (buffer != NULL && handler != NULL) {
 				// If the handler returns B_OK, it consumed the buffer - first
 				// handler wins.
 				if ((handler->type == genericType
 						|| handler->type == specificType)
-					&& handler->func(handler->cookie, device, buffer) == B_OK)
+					&& run_device_handler(interface, handler, buffer) == B_OK)
 					buffer = NULL;
+
+				net_device_handler* next
+					= interface->receive_funcs.GetNext(handler);
+				if (handler->removed) {
+					interface->receive_funcs.Remove(handler);
+					delete handler;
+				}
+				handler = next;
 			}
 		}
 
@@ -186,6 +216,8 @@ allocate_device_interface(net_device* device, net_device_module_info* module)
 
 	recursive_lock_init(&interface->receive_lock, "device interface receive");
 	recursive_lock_init(&interface->monitor_lock, "device interface monitors");
+	interface->running_handler = NULL;
+	interface->handler_done.Init(interface, "device handler");
 
 	char name[128];
 	snprintf(name, sizeof(name), "%s receive queue", device->name);
@@ -674,7 +706,7 @@ register_device_handler(struct net_device* device, int32 type,
 	DeviceHandlerList::Iterator iterator
 		= interface->receive_funcs.GetIterator();
 	while (net_device_handler* handler = iterator.Next()) {
-		if (handler->type == type)
+		if (handler->type == type && !handler->removed)
 			return B_ERROR;
 	}
 
@@ -687,12 +719,16 @@ register_device_handler(struct net_device* device, int32 type,
 	handler->func = receiveFunc;
 	handler->type = type;
 	handler->cookie = cookie;
+	handler->removed = false;
 	interface->receive_funcs.Add(handler);
 	return B_OK;
 }
 
 
-/*!	Unregisters a previously registered device handler. */
+/*!	Unregisters a previously registered device handler.
+	If the handler is running, this waits until it returned, so that its cookie
+	can be freed afterwards.
+*/
 status_t
 unregister_device_handler(struct net_device* device, int32 type)
 {
@@ -703,17 +739,32 @@ unregister_device_handler(struct net_device* device, int32 type)
 	if (interface == NULL)
 		return B_DEVICE_NOT_FOUND;
 
-	RecursiveLocker _(interface->receive_lock);
+	RecursiveLocker receiveLocker(interface->receive_lock);
 
 	// search for the handler
 
 	DeviceHandlerList::Iterator iterator
 		= interface->receive_funcs.GetIterator();
 	while (net_device_handler* handler = iterator.Next()) {
-		if (handler->type == type) {
+		if (handler->type == type && !handler->removed) {
 			// found it
-			iterator.Remove();
-			delete handler;
+			if (handler != interface->running_handler) {
+				iterator.Remove();
+				delete handler;
+				return B_OK;
+			}
+
+			// The consumer thread deletes it once it returned
+			handler->removed = true;
+			if (find_thread(NULL) == interface->consumer_thread)
+				return B_OK;
+
+			ConditionVariableEntry entry;
+			interface->handler_done.Add(&entry);
+			receiveLocker.Unlock();
+			locker.Unlock();
+
+			entry.Wait();
 			return B_OK;
 		}
 	}

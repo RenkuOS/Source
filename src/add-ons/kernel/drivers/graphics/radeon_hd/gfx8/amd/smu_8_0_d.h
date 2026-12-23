@@ -24,6 +24,7 @@
  */
 
 #ifndef SMU_8_0_D_H
+#define SMU_8_0_D_H
 
 #define mmMP0PUB_IND_INDEX                                                      0x180
 #define mmMP0PUB_IND_DATA                                                       0x181

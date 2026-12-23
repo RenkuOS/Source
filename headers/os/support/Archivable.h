@@ -186,19 +186,12 @@ BUnarchiver::FindObject(const char* name, int32 index,
 {
 	object = NULL;
 
-	BArchivable* interim;
-	status_t err = FindObject(name, index, owning, interim);
+	int32 token;
+	status_t err = fArchive->FindInt32(name, index, &token);
+	if (err != B_OK)
+		return err;
 
-	if (err == B_OK && interim) {
-		object = dynamic_cast<T*>(interim);
-		if (!object) {
-			err = B_BAD_TYPE;
-			// we will not be deleting this item, but it must be deleted
-			if (owning == B_ASSUME_OWNERSHIP)
-				RelinquishOwnership(interim);
-		}
-	}
-	return err;
+	return GetObject(token, owning, object);
 }
 
 
@@ -214,16 +207,19 @@ BUnarchiver::GetObject(int32 token, ownership_policy owning, T*& object)
 {
 	object = NULL;
 
+	// Take ownership only of an object of the right type: the archive may
+	// name one that is already owned elsewhere, which must stay so.
 	BArchivable* interim;
-	status_t err = GetObject(token, owning, interim);
+	status_t err = GetObject(token, B_DONT_ASSUME_OWNERSHIP, interim);
 
 	if (err == B_OK && interim) {
 		object = dynamic_cast<T*>(interim);
-		if (!object) {
+		if (!object)
 			err = B_BAD_TYPE;
-			// we will not be deleting this item, but it must be deleted
-			if (owning == B_ASSUME_OWNERSHIP)
-				RelinquishOwnership(interim);
+		else if (owning == B_ASSUME_OWNERSHIP) {
+			// by token: AssumeOwnership() finds the object by the token it
+			// keeps, which is gone once its AllUnarchived() has run
+			err = GetObject(token, B_ASSUME_OWNERSHIP, interim);
 		}
 	}
 	return err;

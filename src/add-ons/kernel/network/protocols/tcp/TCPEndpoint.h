@@ -84,6 +84,7 @@ private:
 							bool isRetransmit);
 			status_t	_SendAcknowledge(bool force = false);
 			status_t	_SendReset(bool force = false);
+			void		_EnsureSendIsRetried();
 			status_t	_SendQueued(bool force = false);
 			status_t	_RetransmitSynchronizeAcknowledge();
 
