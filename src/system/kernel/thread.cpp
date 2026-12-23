@@ -292,6 +292,7 @@ Thread::Thread(const char* name, thread_id threadID, struct cpu_ent* cpu)
 	user_stack_base(0),
 	user_local_storage(0),
 	kernel_errno(0),
+	foreign_address_space_locks(0),
 	user_time(0),
 	kernel_time(0),
 	last_time(0),
@@ -1276,6 +1277,9 @@ send_data_etc(thread_id id, int32 code, const void *buffer, size_t bufferSize,
 	if (target == NULL)
 		return B_BAD_THREAD_ID;
 	BReference<Thread> targetReference(target, true);
+
+	if (!team_is_visible(target->team))
+		return B_BAD_THREAD_ID;
 
 	// get the write semaphore
 	ThreadLocker targetLocker(target);
@@ -2657,18 +2661,24 @@ wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeout,
 
 	Thread* thread = Thread::GetAndLock(id);
 	if (thread != NULL) {
-		// remember the semaphore we have to wait on and place our death entry
-		exitSem = thread->exit.sem;
-		if (exitSem >= 0)
-			thread->exit.waiters.Add(&death, false);
+		// thread_exit() moves the thread to the kernel team, which a jailed
+		// team can't see. Such a thread is handled like one that is gone.
+		if (team_is_visible(thread->team)) {
+			// remember the semaphore we have to wait on and place our death
+			// entry
+			exitSem = thread->exit.sem;
+			if (exitSem >= 0)
+				thread->exit.waiters.Add(&death, false);
+		}
 
 		thread->UnlockAndReleaseReference();
+	}
 
-		if (exitSem < 0)
-			return B_BAD_THREAD_ID;
-	} else {
-		// we couldn't find this thread -- maybe it's already gone, and we'll
-		// find its death entry in our team
+	if (exitSem < 0) {
+		// We couldn't find this thread, or it is exiting and no longer accepts
+		// waiters. Either way it is gone or about to be, and if it is one of
+		// our threads or a child team's main thread, thread_exit() has
+		// already put its death entry into our team.
 		Team* team = thread_get_current_thread()->team;
 		TeamLocker teamLocker(team);
 
@@ -3202,6 +3212,9 @@ thread_check_permissions(const Thread* currentThread, const Thread* thread,
 	if (thread->team->id == team_get_kernel_team_id())
 		return false;
 
+	if (!team_is_visible(thread->team))
+		return false;
+
 	if (thread->team == currentThread->team
 			|| currentThread->team->effective_uid == 0
 			|| thread->team->real_uid == currentThread->team->real_uid)
@@ -3338,6 +3351,9 @@ has_data(thread_id thread)
 static void
 fill_thread_info(Thread *thread, thread_info *info, size_t size)
 {
+	// clear the name tail and any padding before it reaches userland
+	memset(info, 0, sizeof(thread_info));
+
 	info->thread = thread->id;
 	info->team = thread->team->id;
 
@@ -3401,6 +3417,9 @@ _get_thread_info(thread_id id, thread_info *info, size_t size)
 	BReference<Thread> threadReference(thread, true);
 	ThreadLocker threadLocker(thread, true);
 
+	if (!team_is_visible(thread->team))
+		return B_BAD_THREAD_ID;
+
 	// fill the info -- also requires the scheduler lock to be held
 	InterruptsSpinLocker locker(thread->scheduler_lock);
 
@@ -3425,6 +3444,9 @@ _get_next_thread_info(team_id teamID, int32 *_cookie, thread_info *info,
 		return B_BAD_VALUE;
 	BReference<Team> teamReference(team, true);
 	TeamLocker teamLocker(team, true);
+
+	if (!team_is_visible(team))
+		return B_BAD_VALUE;
 
 	Thread* thread = NULL;
 
@@ -3488,7 +3510,7 @@ find_thread(const char* name)
 
 	for (ThreadHashTable::Iterator it = sThreadHash.GetIterator();
 			Thread* thread = it.Next();) {
-		if (!thread->visible)
+		if (!thread->visible || !team_is_visible(thread->team))
 			continue;
 
 		if (strcmp(thread->name, name) == 0)
@@ -3545,6 +3567,9 @@ thread_set_thread_priority(thread_id id, int32 priority, bool kernel)
 		return B_BAD_THREAD_ID;
 	BReference<Thread> threadReference(thread, true);
 	ThreadLocker threadLocker(thread, true);
+
+	if (!team_is_visible(thread->team))
+		return B_BAD_THREAD_ID;
 
 	// check whether the change is allowed
 	if (thread_is_idle_thread(thread) || !thread_check_permissions(
@@ -4153,6 +4178,8 @@ _user_get_thread_affinity(thread_id id, void* userMask, size_t userMaskSize)
 
 		if (thread->team == team_get_kernel_team())
 			return B_NOT_ALLOWED;
+		if (!team_is_visible(thread->team))
+			return B_BAD_THREAD_ID;
 		if (thread->team != thread_get_current_thread()->team && geteuid() != 0)
 			return B_NOT_ALLOWED;
 
@@ -4204,6 +4231,8 @@ _user_set_thread_affinity(thread_id id, const void* userMask, size_t size)
 
 	if (thread->team == team_get_kernel_team())
 		return B_NOT_ALLOWED;
+	if (!team_is_visible(thread->team))
+		return B_BAD_THREAD_ID;
 	if (thread->team != thread_get_current_thread()->team && geteuid() != 0)
 		return B_NOT_ALLOWED;
 

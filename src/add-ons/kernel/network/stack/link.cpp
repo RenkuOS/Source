@@ -22,6 +22,7 @@
 #include <KernelExport.h>
 
 #include <lock.h>
+#include <team.h>
 #include <net_datalink.h>
 #include <net_device.h>
 #include <ProtocolUtilities.h>
@@ -143,7 +144,7 @@ status_t
 LinkProtocol::Bind(const sockaddr* address)
 {
 	// Only root is allowed to bind to a link layer interface
-	if (address == NULL || geteuid() != 0)
+	if (address == NULL || geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
 
 	MutexLocker locker(fLock);
@@ -486,7 +487,7 @@ link_control(net_protocol* _protocol, int level, int option, void* value,
 		case SIOCSPACKETCAP:
 		{
 			// Only root is allowed to capture packets
-			if (geteuid() != 0)
+			if (geteuid() != 0 || team_current_is_jailed())
 				return B_NOT_ALLOWED;
 
 			struct ifreq request;

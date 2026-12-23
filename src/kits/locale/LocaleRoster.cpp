@@ -463,7 +463,7 @@ BLocaleRoster::IsFilesystemTranslationPreferred() const
 {
 	BAutolock lock(fData->fLock);
 	if (!lock.IsLocked())
-		return B_ERROR;
+		return false;
 
 	return fData->fIsFilesystemTranslationPreferred;
 }

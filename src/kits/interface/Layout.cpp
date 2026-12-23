@@ -481,6 +481,40 @@ BLayout::AllUnarchived(const BMessage* from)
 		if (err != B_OK)
 			return err;
 
+		// The archive may come from another team: it may name no item, an
+		// item of another layout, a layout of a view, or this layout or one
+		// above it. Each would be deleted twice, or make a loop of layouts.
+		if (item == NULL || item->Layout() != NULL)
+			return B_BAD_DATA;
+		BLayout* itemLayout = dynamic_cast<BLayout*>(item);
+		if (itemLayout != NULL && itemLayout->Owner() != NULL)
+			return B_BAD_DATA;
+		for (BLayoutItem* layout = this; layout != NULL;
+				layout = layout->Layout()) {
+			if (layout == item)
+				return B_BAD_DATA;
+		}
+
+		// A view item whose view token names no view has no view; its own
+		// AllUnarchived() fails, but only after the layout has used it.
+		if (dynamic_cast<BViewLayoutItem*>(item) != NULL
+			&& item->View() == NULL) {
+			return B_BAD_DATA;
+		}
+
+		// A view item for the view that owns this layout, or for a view
+		// above it, would make the layout ask itself for its size forever.
+		if (dynamic_cast<BViewLayoutItem*>(item) != NULL) {
+			BLayout* topLayout = this;
+			while (topLayout->Layout() != NULL)
+				topLayout = topLayout->Layout();
+			for (BView* view = topLayout->Owner(); view != NULL;
+					view = view->Parent()) {
+				if (view == item->View())
+					return B_BAD_DATA;
+			}
+		}
+
 		if (!fItems.AddItem(item, i) || !ItemAdded(item, i)) {
 			fItems.RemoveItem(i);
 			return B_ERROR;

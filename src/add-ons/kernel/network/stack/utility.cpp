@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <net_buffer.h>
 #include <syscall_restart.h>
+#include <team.h>
 #include <util/AutoLock.h>
 
 #include "stack_private.h"
@@ -619,7 +620,7 @@ copy_to_request(void* to, const void* from, size_t size)
 bool
 may_change_configuration(void)
 {
-	return !is_syscall() || geteuid() == 0;
+	return !is_syscall() || (geteuid() == 0 && !team_current_is_jailed());
 }
 
 

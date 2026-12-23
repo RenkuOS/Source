@@ -101,7 +101,17 @@ Inode::CreateInode(FileSystem* fs, const FileInfo& fi, Inode** _inode)
 		} else
 			inode->fInfo.fFileId = fi.fFileId;
 
-		// FATTR4_TYPE is mandatory
+		// FATTR4_TYPE, CHANGE, SIZE and FSID are mandatory
+		if (count < 4 || values[0].fAttribute != FATTR4_TYPE
+			|| values[1].fAttribute != FATTR4_CHANGE
+			|| values[2].fAttribute != FATTR4_SIZE
+			|| values[3].fAttribute != FATTR4_FSID
+			|| values[3].fData.fPointer == NULL) {
+			delete[] values;
+			delete inode;
+			return B_BAD_DATA;
+		}
+
 		inode->fType = values[0].fData.fValue32;
 
 		if (inode->fType == NF4DIR)
@@ -580,19 +590,19 @@ Inode::GetStat(struct stat* st, OpenAttrCookie* attr)
 
 	uint32 next = 1;
 	st->st_mode = Type();
-	if (count >= next && values[next].fAttribute == FATTR4_MODE) {
+	if (count > next && values[next].fAttribute == FATTR4_MODE) {
 		st->st_mode |= values[next].fData.fValue32;
 		next++;
 	} else
 		st->st_mode = 777;
 
-	if (count >= next && values[next].fAttribute == FATTR4_NUMLINKS) {
+	if (count > next && values[next].fAttribute == FATTR4_NUMLINKS) {
 		st->st_nlink = values[next].fData.fValue32;
 		next++;
 	} else
 		st->st_nlink = 1;
 
-	if (count >= next && values[next].fAttribute == FATTR4_OWNER) {
+	if (count > next && values[next].fAttribute == FATTR4_OWNER) {
 		char* owner = reinterpret_cast<char*>(values[next].fData.fPointer);
 		if (owner != NULL && isdigit(owner[0]))
 			st->st_uid = atoi(owner);
@@ -602,7 +612,7 @@ Inode::GetStat(struct stat* st, OpenAttrCookie* attr)
 	} else
 		st->st_uid = 0;
 
-	if (count >= next && values[next].fAttribute == FATTR4_OWNER_GROUP) {
+	if (count > next && values[next].fAttribute == FATTR4_OWNER_GROUP) {
 		char* group = reinterpret_cast<char*>(values[next].fData.fPointer);
 		if (group != NULL && isdigit(group[0]))
 			st->st_gid = atoi(group);
@@ -612,28 +622,28 @@ Inode::GetStat(struct stat* st, OpenAttrCookie* attr)
 	} else
 		st->st_gid = 0;
 
-	if (count >= next && values[next].fAttribute == FATTR4_TIME_ACCESS) {
+	if (count > next && values[next].fAttribute == FATTR4_TIME_ACCESS) {
 		memcpy(&st->st_atim, values[next].fData.fPointer,
 			sizeof(timespec));
 		next++;
 	} else
 		memset(&st->st_atim, 0, sizeof(timespec));
 
-	if (count >= next && values[next].fAttribute == FATTR4_TIME_CREATE) {
+	if (count > next && values[next].fAttribute == FATTR4_TIME_CREATE) {
 		memcpy(&st->st_crtim, values[next].fData.fPointer,
 			sizeof(timespec));
 		next++;
 	} else
 		memset(&st->st_crtim, 0, sizeof(timespec));
 
-	if (count >= next && values[next].fAttribute == FATTR4_TIME_METADATA) {
+	if (count > next && values[next].fAttribute == FATTR4_TIME_METADATA) {
 		memcpy(&st->st_ctim, values[next].fData.fPointer,
 			sizeof(timespec));
 		next++;
 	} else
 		memset(&st->st_ctim, 0, sizeof(timespec));
 
-	if (count >= next && values[next].fAttribute == FATTR4_TIME_MODIFY) {
+	if (count > next && values[next].fAttribute == FATTR4_TIME_MODIFY) {
 		memcpy(&st->st_mtim, values[next].fData.fPointer,
 			sizeof(timespec));
 		next++;

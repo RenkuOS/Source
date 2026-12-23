@@ -24,6 +24,7 @@
 #include <vesa_info.h>
 #include <edid.h>
 #include <safemode.h>
+#include <team.h>
 #else
 #define mutex_lock(...)
 #define mutex_unlock(...)
@@ -566,7 +567,7 @@ _user_frame_buffer_update(addr_t baseAddress, int32 width, int32 height,
 {
 	debug_stop_screen_debug_output();
 
-	if (geteuid() != 0)
+	if (geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
 	if (IS_USER_ADDRESS(baseAddress) && baseAddress != 0)
 		return B_BAD_ADDRESS;

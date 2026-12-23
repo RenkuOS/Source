@@ -939,8 +939,11 @@ ReaderImplBase::InitSection(PackageFileSection& section, uint64 endOffset,
 		return B_NOT_SUPPORTED;
 	}
 
-	// check strings subsection size/count
-	if ((stringsLength <= 1) != (stringsCount == 0) || stringsLength > length) {
+	// check strings subsection size/count; each string has at least one
+	// character and its null, so there are at most stringsLength / 2:
+	// a bigger count from the file would only size the string table
+	if ((stringsLength <= 1) != (stringsCount == 0) || stringsLength > length
+		|| stringsCount > stringsLength / 2) {
 		ErrorOutput()->PrintError("Error: strings subsection description of %s "
 			"file %s section is invalid (%" B_PRIu64 " strings, length: %"
 			B_PRIu64 ", section length: %" B_PRIu64 ")\n",

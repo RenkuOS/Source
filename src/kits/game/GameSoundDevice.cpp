@@ -229,16 +229,10 @@ BGameSoundDevice::StartPlaying(gs_id sound)
 status_t
 BGameSoundDevice::StopPlaying(gs_id sound)
 {
-	if (sound <= 0)
+	if (sound <= 0 || sound > fSoundCount || fSounds[sound - 1] == NULL)
 		return B_BAD_VALUE;
 
-	if (fSounds[sound - 1]->IsPlaying()) {
-		// Tell the producer to stop play this sound
-		fSounds[sound - 1]->Reset();
-		return fSounds[sound - 1]->StopPlaying();
-	}
-
-	return EALREADY;
+	return fSounds[sound - 1]->StopPlaying();
 }
 
 

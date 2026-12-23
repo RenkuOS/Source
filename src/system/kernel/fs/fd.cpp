@@ -146,12 +146,19 @@ insert_fd(struct io_context* context, struct file_descriptor* descriptor,
 
 	WriteLocker locker(context->lock);
 
+	// the slots below first_free_fd are known to be in use
+	const bool fromFirstFree = (uint32)firstIndex <= context->first_free_fd;
+	if (fromFirstFree)
+		firstIndex = context->first_free_fd;
+
 	for (i = firstIndex; i < context->table_size; i++) {
 		if (!context->fds[i]) {
 			fd = i;
 			break;
 		}
 	}
+	if (fromFirstFree)
+		context->first_free_fd = i;
 	if (fd < 0)
 		return B_NO_MORE_FDS;
 
@@ -256,11 +263,15 @@ put_fd(struct file_descriptor* descriptor)
 void
 close_fd(struct io_context* context, struct file_descriptor* descriptor)
 {
+	ASSERT(descriptor->open_count > 0);
+
 	// POSIX advisory locks need to be released when any file descriptor closes
 	if (fd_is_file(descriptor))
 		vfs_release_posix_lock(context, descriptor);
 
 	if (atomic_add(&descriptor->open_count, -1) == 1) {
+		ASSERT(atomic_test_and_set(&descriptor->open_count, INT16_MIN, 0) == 0);
+
 		vfs_unlock_vnode_if_locked(descriptor);
 
 		if (descriptor->ops != NULL && descriptor->ops->fd_close != NULL)
@@ -351,7 +362,6 @@ get_open_fd(const struct io_context* context, int fd)
 		return NULL;
 
 	atomic_add(&descriptor->open_count, 1);
-
 	return descriptor;
 }
 
@@ -381,6 +391,8 @@ remove_fd(struct io_context* context, int fd)
 		fd_set_close_on_exec(context, fd, false);
 		fd_set_close_on_fork(context, fd, false);
 		context->num_used_fds--;
+		if ((uint32)fd < context->first_free_fd)
+			context->first_free_fd = fd;
 
 		selectInfos = context->select_infos[fd];
 		context->select_infos[fd] = NULL;
@@ -1013,6 +1025,7 @@ _user_read_dir(int fd, struct dirent* userBuffer, size_t bufferSize,
 
 	if (maxCount == 0)
 		return 0;
+
 	if (userBuffer == NULL || !IS_USER_ADDRESS(userBuffer))
 		return B_BAD_ADDRESS;
 	if (bufferSize < sizeof(struct dirent))
@@ -1030,6 +1043,8 @@ _user_read_dir(int fd, struct dirent* userBuffer, size_t bufferSize,
 	// restrict buffer size and allocate a heap buffer
 	if (bufferSize > kMaxReadDirBufferSize)
 		bufferSize = kMaxReadDirBufferSize;
+	if (bufferSize < offsetof(struct dirent, d_name))
+		return B_BAD_VALUE;
 	struct dirent* buffer = (struct dirent*)malloc(bufferSize);
 	if (buffer == NULL)
 		return B_NO_MEMORY;

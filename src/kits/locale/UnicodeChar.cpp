@@ -11,6 +11,8 @@
 
 #include <UnicodeChar.h>
 
+#include <string.h>
+
 #include <unicode/uchar.h>
 #include <unicode/utf8.h>
 
@@ -233,12 +235,23 @@ BUnicodeChar::ToUTF8(uint32 c, char** out)
 uint32
 BUnicodeChar::FromUTF8(const char** in)
 {
-	int i = 0;
-	uint32 c = 0;
-	U8_NEXT_UNSAFE(*in, i, c);
+	// The string may not be valid UTF-8 (a menu label from an archive, a
+	// file name): never read past a byte that does not continue the
+	// character, such as the terminating null. A character that is not
+	// valid gives U+FFFD, and only its bytes are skipped.
+	if (**in == '\0') {
+		*in += 1;
+		return 0;
+	}
+
+	const uint8_t* string = (const uint8_t*)*in;
+	int32_t length = (int32_t)strnlen(*in, U8_MAX_LENGTH);
+	int32_t i = 0;
+	UChar32 c;
+	U8_NEXT(string, i, length, c);
 	*in += i;
 
-	return c;
+	return c < 0 ? 0xfffd : (uint32)c;
 }
 
 
