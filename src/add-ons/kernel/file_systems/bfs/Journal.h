@@ -72,6 +72,7 @@ private:
 			void			_RetireWrittenEntries();
 			void			_KeepAppliedFrees();
 			status_t		_WriteTransactionToLog(bool* _flushed = NULL);
+			status_t		_Fail(status_t status);
 			status_t		_CheckRunArray(const run_array* array);
 			status_t		_ReplayRunArray(int32* start);
 			status_t		_TransactionDone(bool success);
@@ -115,6 +116,8 @@ private:
 			int32			fRetireRequested;
 			int32			fFlushRequested;
 				// work for the log flusher thread (atomic)
+
+			bool			fFailed;
 
 			thread_id		fLogFlusher;
 			sem_id			fLogFlusherSem;
