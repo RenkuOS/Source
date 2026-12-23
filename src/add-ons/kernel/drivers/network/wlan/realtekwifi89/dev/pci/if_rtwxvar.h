@@ -167,7 +167,7 @@ struct rtwx_rx_pending {
 #define RTWX_STATS_TICKS			15		// counters logged every 30 s in RUN
 #define RTWX_STALL_TICKS			5		// RX flow window of the stall check
 #define RTWX_STALL_MIN_FRAMES		500		// frames per window worth watching
-#define RTWX_RESTART_MIN_INTERVAL	30000000	// us between two restarts
+#define RTWX_RESTART_SETTLED		300000000	// us up that reset the backoff
 
 /*!	Counters since attach; the stop line and the scan summaries log them. */
 #define RTWX_C2H_TYPES				8
@@ -339,7 +339,9 @@ struct rtwx_softc {
 	uint32_t			sc_stall_samples;
 	bool				sc_stall_reported;
 	struct task			sc_restart_task;
-	const char*			sc_restart_reason;
+	struct timeout		sc_restart_to;	// the backoff before a restart
+	const char*			sc_restart_reason;	// a restart is pending
+	uint32_t			sc_restart_attempt;	// restarts since the chip settled
 	bigtime_t			sc_last_restart;
 	bigtime_t			sc_scan_start;
 	uint32_t			sc_scan_passes;

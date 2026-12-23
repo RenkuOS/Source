@@ -1600,10 +1600,18 @@ rtwx_check_rx_stall(struct rtwx_softc* sc)
 }
 
 
-/*!	Asks for the chip to be restarted from a task (a down and an up), for
-	a halted firmware or a stuck TX ring; net80211 then scans and joins
+/* the waits before consecutive restarts, in seconds; the last repeats */
+static const uint32_t kRestartDelays[] = { 1, 5, 30, 120, 300 };
+
+
+/*!	Asks for the chip to be restarted (a down and an up, from a task), for
+	a firmware error or a stuck TX ring; net80211 then scans and joins
 	again. rtw89's SER recovers a halted firmware in place (L1/L2); that
-	is not ported.
+	is not ported. Restarts back off (kRestartDelays) while they follow
+	each other within RTWX_RESTART_SETTLED, and never stop while the
+	interface is up: a restart that fails asks for the next one. One
+	request is pending at a time. Called with Giant held (the interrupt
+	thread, the tasks).
 */
 void
 rtwx_restart_request(struct rtwx_softc* sc, const char* reason)
@@ -1611,12 +1619,30 @@ rtwx_restart_request(struct rtwx_softc* sc, const char* reason)
 	if (sc->sc_restart_reason != NULL)
 		return;
 	sc->sc_restart_reason = reason;
+
+	if (sc->sc_last_restart == 0
+		|| system_time() - sc->sc_last_restart >= RTWX_RESTART_SETTLED)
+		sc->sc_restart_attempt = 0;
+	uint32_t index = min_c(sc->sc_restart_attempt,
+		(uint32_t)nitems(kRestartDelays) - 1);
+	RTWX_NOTE("ser: %s; restarting the chip in %" B_PRIu32 " s (attempt %"
+		B_PRIu32 ")", reason, kRestartDelays[index],
+		sc->sc_restart_attempt + 1);
+	timeout_add_msec(&sc->sc_restart_to, kRestartDelays[index] * 1000);
+}
+
+
+static void
+rtwx_restart_timeout(void* arg)
+{
+	struct rtwx_softc* sc = arg;
 	task_add(systq, &sc->sc_restart_task);
 }
 
 
-/*!	The restart, with Giant held. Two restarts within
-	RTWX_RESTART_MIN_INTERVAL leave the interface down instead of looping.
+/*!	The restart, with Giant held like if_ioctl, init and stop, so it never
+	runs at the same time as they do. Nothing happens if the interface was
+	taken down meanwhile.
 */
 static void
 rtwx_restart_task(void* arg)
@@ -1625,25 +1651,27 @@ rtwx_restart_task(void* arg)
 	struct ifnet* ifp = &sc->sc_ic.ic_if;
 	const char* reason = sc->sc_restart_reason;
 
-	sc->sc_restart_reason = NULL;
-	if (reason == NULL || (ifp->if_flags & IFF_RUNNING) == 0)
+	if (reason == NULL)
 		return;
-
-	bigtime_t now = system_time();
-	if (sc->sc_last_restart != 0
-		&& now - sc->sc_last_restart < RTWX_RESTART_MIN_INTERVAL) {
-		RTWX_NOTE("ser: %s again within %u s of the last restart; the "
-			"interface stays down", reason,
-			(unsigned)(RTWX_RESTART_MIN_INTERVAL / 1000000));
-		rtwx_stop(ifp);
+	sc->sc_restart_reason = NULL;
+	if ((ifp->if_flags & IFF_UP) == 0 || sc->sc_gone) {
+		RTWX_NOTE("ser: %s: the interface is down, no restart", reason);
+		sc->sc_restart_attempt = 0;
 		return;
 	}
-	sc->sc_last_restart = now;
 
-	RTWX_NOTE("ser: %s, restarting the chip", reason);
+	sc->sc_last_restart = system_time();
+	sc->sc_restart_attempt++;
+	RTWX_NOTE("ser: %s, restarting the chip (attempt %" B_PRIu32 ")", reason,
+		sc->sc_restart_attempt);
 	rtwx_stop(ifp);
 	int error = rtwx_init(ifp);
-	RTWX_NOTE("ser: restart %s", error == 0 ? "done" : strerror(error));
+	if (error != 0) {
+		RTWX_NOTE("ser: restart failed: %s", strerror(error));
+		rtwx_restart_request(sc, "restart failed");
+		return;
+	}
+	RTWX_NOTE("ser: restart done; net80211 scans and joins again");
 }
 
 
@@ -2571,6 +2599,7 @@ rtwx_release(struct rtwx_softc* sc, bool interfaceAttached)
 		callout_drain(&sc->sc_scan_to.c);
 		callout_drain(&sc->sc_track_to.c);
 		taskqueue_drain(taskqueue_fast, &sc->sc_track_task);
+		callout_drain(&sc->sc_restart_to.c);
 		task_del(systq, &sc->sc_restart_task);
 		taskqueue_drain(taskqueue_fast, &sc->sc_restart_task);
 	}
@@ -2766,6 +2795,7 @@ rtwx_attach(device_t dev)
 	task_set(&sc->sc_newstate_task, rtwx_newstate_task, sc);
 	timeout_set(&sc->sc_scan_to, rtwx_scan_timeout, sc);
 	timeout_set(&sc->sc_track_to, rtwx_track_timeout, sc);
+	timeout_set(&sc->sc_restart_to, rtwx_restart_timeout, sc);
 	task_set(&sc->sc_track_task, rtwx_track_task, sc);
 	task_set(&sc->sc_restart_task, rtwx_restart_task, sc);
 
