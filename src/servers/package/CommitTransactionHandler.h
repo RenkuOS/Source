@@ -176,6 +176,7 @@ private:
 			BDirectory			fOldStateDirectory;
 			node_ref			fOldStateDirectoryRef;
 			BString				fOldStateDirectoryName;
+			int32				fOldStateDirectoryOperation;
 			node_ref			fTransactionDirectoryRef;
 			bool				fFirstBootProcessing;
 			BDirectory			fWritableFilesDirectory;

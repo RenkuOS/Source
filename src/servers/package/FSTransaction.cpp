@@ -110,7 +110,8 @@ public:
 					return error;
 				}
 
-				error = entry.Rename(fFromPath.c_str(), true);
+				// don't clobber: whatever is there now may be the only copy
+				error = entry.Rename(fFromPath.c_str(), false);
 				if (error != B_OK) {
 					ERROR("Failed to move \"%s\" to \"%s\": %s\n",
 						fToPath.c_str(), fFromPath.c_str(), strerror(error));
