@@ -33,6 +33,7 @@ SECTIONS
   {
    . = ALIGN(0x4);
    __ctor_list = .;
+   *(.init_array)
    *(.ctors)
    __ctor_end = .;
    _data = .;
@@ -60,6 +61,7 @@ SECTIONS
   .rela :
   {
     *(.rela.data*)
+    *(.rela.init_array)
     *(.rela.ctors)
     *(.rela.got)
     *(.rela.stab)
