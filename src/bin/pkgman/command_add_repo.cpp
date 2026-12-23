@@ -144,8 +144,11 @@ AddRepoCommand::Execute(int argc, const char* const* argv)
 
 		// now refresh the repo-cache of the new repository
 		BString repoName = addRequest.RepositoryName();
+		// the configuration just written, not one of the same name that
+		// GetRepositoryConfig() might prefer (the user's over the system's)
 		BRepositoryConfig repoConfig;
-		result = roster.GetRepositoryConfig(repoName, &repoConfig);
+		BEntry writtenEntry(&configDirectory, repoName.String());
+		result = repoConfig.SetTo(writtenEntry);
 		if (result != B_OK) {
 			DIE(result, "failed to get the configuration of repository \"%s\"",
 				repoName.String());
