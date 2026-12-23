@@ -115,6 +115,10 @@ ReleaseDevice(bluetooth_device* device)
 
 static int32 sDroppedPackets = 0;
 
+// in the handler part of a receive port code: transfers of that type were
+// dropped right before this one
+static const uint16 kAfterGap = 1;
+
 
 /*!	Called by the transport drivers, from wherever their data arrives: for
 	USB radios that is the host controller's completion thread, which
@@ -122,16 +126,37 @@ static int32 sDroppedPackets = 0;
 	wait. When the port is full the receive thread is not keeping up (it
 	waits for a bluetooth_server that does not read its own port), and the
 	packet is dropped.
+	The next one that fits tells the receive thread of the gap, in the handler
+	part of the code: what was gathered before it will never be completed. The
+	transfers already queued are from before the gap, so a flag in the device
+	alone would come too early for them.
 */
 status_t
 PostTransportPacket(hci_id hid, bt_packet_t type, void* data, size_t count)
 {
+	if ((uint32)type >= HCI_NUM_PACKET_TYPES)
+		return B_BAD_VALUE;
+
+	bluetooth_device* device = AcquireDevice(hid);
+	if (device == NULL)
+		return B_ERROR;
+
 	uint32 code = 0;
 
 	Bluetooth::CodeHandler::SetDevice(&code, hid);
 	Bluetooth::CodeHandler::SetProtocol(&code, type);
 
+	const int32 typeFlag = 1 << type;
+	const bool afterGap = (atomic_and(&device->rxGaps, ~typeFlag) & typeFlag)
+		!= 0;
+	if (afterGap)
+		Bluetooth::CodeHandler::SetHandler(&code, kAfterGap);
+
 	status_t status = BluetoothRXPort->Trigger(code, data, count, 0);
+	if (status != B_OK)
+		atomic_or(&device->rxGaps, typeFlag);
+	ReleaseDevice(device);
+
 	if (status == B_WOULD_BLOCK || status == B_TIMED_OUT) {
 		int32 dropped = atomic_add(&sDroppedPackets, 1) + 1;
 		if ((dropped & (dropped - 1)) == 0) {
@@ -287,8 +312,17 @@ HciPacketHandler(void* data, int32 code, size_t size)
 		return B_OK;
 	}
 
-	status_t status = Assemble(bluetoothDevice,
-		Bluetooth::CodeHandler::Protocol(code), data, size);
+	const bt_packet_t type = Bluetooth::CodeHandler::Protocol(code);
+	if ((uint32)type >= HCI_NUM_PACKET_TYPES) {
+		// the code comes with the port message: the type indexes fBuffersRx
+		ReleaseDevice(bluetoothDevice);
+		return B_BAD_VALUE;
+	}
+
+	if (Bluetooth::CodeHandler::Handler(code) == kAfterGap)
+		ResetAssembly(bluetoothDevice, type);
+
+	status_t status = Assemble(bluetoothDevice, type, data, size);
 	ReleaseDevice(bluetoothDevice);
 	return status;
 }
@@ -317,6 +351,7 @@ RegisterDriver(bt_hci_transport_hooks* hooks, bluetooth_device** _device)
 	device->linkMode = (HCI_LM_ACCEPT);
 	device->mtu = L2CAP_MTU_MINIMUM; // TODO: ensure specs min value
 	device->references = 0;
+	device->rxGaps = 0;
 
 	MutexLocker _(&sListLock);
 
@@ -349,8 +384,8 @@ UnregisterDriver(hci_id id)
 	bluetooth_device* device;
 	{
 		// found and taken out under the lock: no one finds it afterwards
-		MutexLocker _(&sListLock);
-		device = FindDeviceByIDLocked(id);
+		MutexLocker _(sListLock);
+		device = FindDeviceLocked(id);
 
 		if (device == NULL)
 			return B_ERROR;
@@ -358,24 +393,18 @@ UnregisterDriver(hci_id id)
 		sDeviceList.Remove(device);
 	}
 
+	// The receive thread may still be working on it (it may wait a moment for
+	// the bluetooth_server). It uses the connections and may add one, so they
+	// can only go once it is done.
+	while (atomic_get(&device->references) > 0)
+		snooze(1000);
+
 	// The links of the controller go with it. Their connections point to the
 	// device, and the channels on them would wait for data forever.
 	if (btCoreData != NULL)
 		btCoreData->RemoveConnections(id);
 
-	{
-		MutexLocker listLocker(sListLock);
-		if (FindDeviceLocked(id) != device)
-			return B_ERROR;
-		sDeviceList.Remove(device);
-	}
-
-	// No one finds it any more. The receive thread may still be working on
-	// it (it may wait a moment for the bluetooth_server), as may a thread
-	// sending through it (they hold sSendLock).
-	while (atomic_get(&device->references) > 0)
-		snooze(1000);
-
+	// senders hold this lock while they use the device
 	MutexLocker sendLocker(sSendLock);
 	for (int index = 0; index < HCI_NUM_PACKET_TYPES; index++)
 		ResetAssembly(device, (bt_packet_t)index);

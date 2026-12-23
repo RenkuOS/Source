@@ -204,10 +204,12 @@ PostEvent(bluetooth_device* ndev, void* event, size_t size)
 		// The HCI receive thread calls this, and ACL data (keyboards, mice,
 		// audio) waits behind it. A server that is busy for a moment gets
 		// a little time; one that does not read at all (stopped, hung, in
-		// a crash alert) none, until it reads again.
+		// a crash alert) much less, until it reads again. Not none: once it
+		// does, its port is still full for a moment, and an event lost then
+		// may be the one a pairing waits for.
 		static int32 sServerStalled = 0;
 		const bigtime_t timeout = atomic_get(&sServerStalled) != 0
-			? 0 : 100000;
+			? 10000 : 100000;
 
 		err = write_port_etc(port, PACK_PORTCODE(BT_EVENT, ndev->index, -1),
 			event, size, B_RELATIVE_TIMEOUT, timeout);
