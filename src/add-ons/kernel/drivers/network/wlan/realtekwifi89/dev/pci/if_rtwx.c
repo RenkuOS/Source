@@ -1675,6 +1675,16 @@ rtwx_rx_predict_drop(struct rtwx_softc* sc, struct ieee80211_node* ni,
 	}
 
 	if (why == NULL) {
+		if (f->run > 0) {
+			static const uint32_t kLimits[] = { 1, 7, 15, 31, 63 };
+			int bucket = 0;
+			while (bucket < 5 && f->run > kLimits[bucket])
+				bucket++;
+			f->run_length[bucket]++;
+			f->runs++;
+			if (f->run_hole)
+				f->runs_hole++;
+		}
 		if (f->run >= RTWX_DROP_RUN) {
 			char name[16];
 			RTWX_NOTE("rx drop: %s: a frame passes again after %" B_PRIu32
@@ -1685,7 +1695,8 @@ rtwx_rx_predict_drop(struct rtwx_softc* sc, struct ieee80211_node* ni,
 		return;
 	}
 
-	f->run++;
+	if (f->run++ == 0)
+		f->run_hole = ba != NULL && ba->ba_gapwait > 0;
 	bigtime_t now = system_time();
 	if (f->run >= RTWX_DROP_RUN
 		&& now - f->logged >= RTWX_DROP_LOG_INTERVAL) {
@@ -1752,6 +1763,17 @@ rtwx_log_flows(struct rtwx_softc* sc, const char* prefix)
 			rtwx_flow_frames(sc, flow), seqs[0] != '\0' ? seqs : " -", last,
 			ba, sc->sc_rx_flow[flow].below, sc->sc_rx_flow[flow].inside,
 			sc->sc_rx_flow[flow].above, sc->sc_rx_flow[flow].dup);
+		const struct rtwx_rx_flow* f = &sc->sc_rx_flow[flow];
+		if (f->runs != 0) {
+			RTWX_NOTE("%s%s: %" B_PRIu32 " runs of drops, %" B_PRIu32 " begun "
+				"with a hole in the window; lengths 1: %" B_PRIu32 ", 2-7: %"
+				B_PRIu32 ", 8-15: %" B_PRIu32 ", 16-31: %" B_PRIu32 ", 32-63: %"
+				B_PRIu32 ", 64+: %" B_PRIu32, prefix,
+				rtwx_flow_name(flow, name, sizeof(name)), f->runs,
+				f->runs_hole, f->run_length[0], f->run_length[1],
+				f->run_length[2], f->run_length[3], f->run_length[4],
+				f->run_length[5]);
+		}
 	}
 }
 
@@ -2562,6 +2584,17 @@ rtwx_update_edca(struct rtwx_softc* sc)
 }
 
 
+/*!	Static BA CAM entries for the RX agreements, as rtw89 programs them;
+	0 leaves every agreement to the dynamic entry the hardware creates by
+	itself (the fallback of rtw89_fw_h2c_ba_cam(), fw.c:2620-2626). A
+	diagnostic switch for the AP's retransmissions of frames already
+	received.
+*/
+#ifndef RTWX_BA_CAM_STATIC
+#	define RTWX_BA_CAM_STATIC		1
+#endif
+
+
 /*!	ic_ampdu_rx_start: the AP set up an RX Block Ack agreement. rtw89
 	gives it a BA CAM entry (IEEE80211_AMPDU_RX_START in
 	rtw89_ops_ampdu_action(), mac80211.c:1062-1065), so the hardware
@@ -2577,10 +2610,12 @@ rtwx_ampdu_rx_start(struct ieee80211com* ic, struct ieee80211_node* ni,
 
 	if (!sc->sc_associated || tid >= IEEE80211_NUM_TID)
 		return ENOTSUP;
-	int entry = rtwx_ba_cam(sc, true, tid, ba->ba_winstart, ba->ba_winsize);
+	int entry = RTWX_BA_CAM_STATIC
+		? rtwx_ba_cam(sc, true, tid, ba->ba_winstart, ba->ba_winsize) : -1;
 	RTWX_NOTE("ba: RX agreement TID %u, SSN %u, window %u, %s", tid,
 		ba->ba_winstart, ba->ba_winsize, entry >= 0 ? "static BA CAM entry"
-			: "dynamic BA CAM entry");
+			: RTWX_BA_CAM_STATIC ? "dynamic BA CAM entry"
+			: "dynamic BA CAM entry (static entries off, RTWX_BA_CAM_STATIC=0)");
 	return 0;
 }
 
@@ -2593,7 +2628,8 @@ rtwx_ampdu_rx_stop(struct ieee80211com* ic, struct ieee80211_node* ni,
 
 	if (!sc->sc_associated || tid >= IEEE80211_NUM_TID)
 		return;
-	rtwx_ba_cam(sc, false, tid, 0, 0);
+	if (RTWX_BA_CAM_STATIC)
+		rtwx_ba_cam(sc, false, tid, 0, 0);
 	RTWX_NOTE("ba: RX agreement TID %u ended", tid);
 }
 

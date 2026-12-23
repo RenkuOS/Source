@@ -356,6 +356,13 @@ struct rtwx_softc {
 		uint32_t		dup;		// a retry of the last sequence number
 		uint32_t		run;		// drops in a row
 		bigtime_t		logged;		// the last run line
+		// the runs of drops: how many began with a hole in the window
+		// (frames buffered behind a missing one), and their lengths: 1,
+		// 2-7, 8-15, 16-31, 32-63, 64 and more
+		uint32_t		runs;
+		uint32_t		runs_hole;
+		uint32_t		run_length[6];
+		bool			run_hole;
 	}					sc_rx_flow[RTWX_RX_FLOWS];
 	struct task			sc_restart_task;
 	struct timeout		sc_restart_to;	// the backoff before a restart
