@@ -180,6 +180,7 @@ struct nvec_device {
 	uint32				keyHead;
 	uint32				keyTail;
 	sem_id				keySem;
+	int32				keyboardOpenCount;
 	uint32				repeatKey;
 	bigtime_t			repeatDelay;
 	bigtime_t			repeatRate;
@@ -636,6 +637,9 @@ nvec_write(nvec_device* device, const uint8* data, uint32 size)
 }
 
 
+static void release_repeating_key(nvec_device* device);
+
+
 /*!	Sends the queued messages one after the other: asks the EC to read, and
 	waits for its answer before going on.
 */
@@ -658,8 +662,10 @@ tx_thread(void* data)
 			status_t status = acquire_sem_etc(device->transferSem, 1,
 				B_RELATIVE_TIMEOUT, 2000000);
 
-			if (status != B_OK)
+			if (status != B_OK) {
 				restart_controller(device);
+				release_repeating_key(device);
+			}
 
 			InterruptsSpinLocker locker(device->lock);
 			device->txSent = false;
@@ -691,12 +697,20 @@ tx_thread(void* data)
 //	#pragma mark - keyboard
 
 
+/*!	Queues a key for the input server. When the queue is full, a key-down is
+	dropped, but never a key-up, which would leave the key repeating: it takes
+	the place of the oldest entry.
+*/
 static void
 put_key(nvec_device* device, uint32 keycode, bool down)
 {
 	InterruptsSpinLocker locker(device->keyLock);
-	if (device->keyHead - device->keyTail >= NVEC_KEY_COUNT)
-		return;
+	bool full = device->keyHead - device->keyTail >= NVEC_KEY_COUNT;
+	if (full) {
+		if (down)
+			return;
+		device->keyTail++;
+	}
 
 	raw_key_info& info = device->keys[device->keyHead % NVEC_KEY_COUNT];
 	info.timestamp = system_time();
@@ -705,7 +719,21 @@ put_key(nvec_device* device, uint32 keycode, bool down)
 	device->keyHead++;
 	locker.Unlock();
 
-	release_sem_etc(device->keySem, 1, B_DO_NOT_RESCHEDULE);
+	// a full queue keeps its count: the oldest entry made room
+	if (!full)
+		release_sem_etc(device->keySem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+/*!	Releases the key that repeats, if any: the EC lost events, and the one
+	that said it was released may be among them.
+*/
+static void
+release_repeating_key(nvec_device* device)
+{
+	uint32 key = device->repeatKey;
+	if (key != 0)
+		put_key(device, key, false);
 }
 
 
@@ -849,6 +877,7 @@ check_stalled_transfer(nvec_device* device)
 		return;
 
 	restart_controller(device);
+	release_repeating_key(device);
 	// the message the EC may have been about to read is still ours to send
 	if (sending)
 		set_request(device, true);
@@ -866,6 +895,8 @@ enable_input_again(nvec_device* device)
 {
 	static const uint8 kGlobalEvents[] = { NVEC_SLEEP, GLOBAL_EVENTS, 1 };
 	static const uint8 kKeyboardEnable[] = { NVEC_KBD, KBD_ENABLE };
+
+	release_repeating_key(device);
 
 	nvec_write(device, kGlobalEvents, sizeof(kGlobalEvents));
 	snooze(50000);
@@ -1023,6 +1054,16 @@ nvec_open(void* cookie, const char* path, int openMode, void** _cookie)
 		handle->kind = NVEC_KEYBOARD;
 	else
 		handle->kind = NVEC_POWER_BUTTON;
+
+	if (handle->kind == NVEC_KEYBOARD
+		&& atomic_add(&handle->device->keyboardOpenCount, 1) == 0) {
+		// what was typed while no one was reading is of no use anymore; the
+		// count left in the semaphore does no harm, see read_key()
+		InterruptsSpinLocker locker(handle->device->keyLock);
+		handle->device->keyTail = handle->device->keyHead;
+		handle->device->repeatKey = 0;
+	}
+
 	*_cookie = handle;
 	return B_OK;
 }
@@ -1038,7 +1079,10 @@ nvec_close(void* cookie)
 static status_t
 nvec_free(void* cookie)
 {
-	delete (nvec_handle*)cookie;
+	nvec_handle* handle = (nvec_handle*)cookie;
+	if (handle->kind == NVEC_KEYBOARD)
+		atomic_add(&handle->device->keyboardOpenCount, -1);
+	delete handle;
 	return B_OK;
 }
 
@@ -1118,7 +1162,7 @@ read_key(nvec_device* device, void* buffer)
 				: B_INFINITE_TIMEOUT);
 
 		raw_key_info info;
-		if (status == B_TIMED_OUT) {
+		if (status == B_TIMED_OUT || status == B_WOULD_BLOCK) {
 			// the EC does not repeat keys itself
 			if (device->repeatKey == 0)
 				continue;
@@ -1205,10 +1249,17 @@ nvec_control(void* cookie, uint32 op, void* buffer, size_t length)
 			}
 
 			case KB_SET_KEY_REPEAT_DELAY:
-				if (!IS_USER_ADDRESS(buffer))
+			{
+				bigtime_t delay;
+				if (!IS_USER_ADDRESS(buffer)
+					|| user_memcpy(&delay, buffer, sizeof(delay)) != B_OK) {
 					return B_BAD_ADDRESS;
-				return user_memcpy(&device->repeatDelay, buffer,
-					sizeof(bigtime_t));
+				}
+				if (delay <= 0)
+					return B_BAD_VALUE;
+				device->repeatDelay = delay;
+				return B_OK;
+			}
 
 			case KB_GET_KEY_REPEAT_DELAY:
 				if (!IS_USER_ADDRESS(buffer))
@@ -1383,7 +1434,6 @@ nvec_uninit_driver(void* cookie)
 
 	device->stopping = true;
 	remove_io_interrupt_handler(device->irq, nvec_interrupt, device);
-	mutex_destroy(&device->powerButtonLock);
 	delete_sem(device->rxSem);
 	delete_sem(device->txSem);
 	delete_sem(device->transferSem);
@@ -1392,6 +1442,7 @@ nvec_uninit_driver(void* cookie)
 	wait_for_thread(device->rxThread, &result);
 	wait_for_thread(device->txThread, &result);
 	wait_for_thread(device->pollThread, &result);
+	mutex_destroy(&device->powerButtonLock);
 	delete_area(device->registersArea);
 	release_request_gpio(device);
 	delete device;
