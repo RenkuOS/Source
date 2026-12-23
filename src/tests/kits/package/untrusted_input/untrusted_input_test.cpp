@@ -221,12 +221,35 @@ testMessages()
 	error = message.Unflatten(flat.data(), flat.size());
 	check(error == B_OK, "a native message is unflattened", error);
 
-	// data_size follows format, what, flags, target, current_specifier,
-	// message_area, reply_port, reply_target and reply_team
-	putInt32(flat, 9 * sizeof(int32), 0x40000000);
-	error = message.Unflatten(flat.data(), flat.size());
+	// The header starts with format, what, flags, target,
+	// current_specifier, message_area, reply_port, reply_target, reply_team,
+	// data_size and field_count, all 32 bit. Without the check the sizes
+	// below are allocated before the read fails (B_NO_MEMORY when that
+	// fails); with it they are refused as B_BAD_VALUE.
+	const size_t kFlagsOffset = 2 * sizeof(int32);
+	const size_t kAreaOffset = 5 * sizeof(int32);
+	const size_t kDataSizeOffset = 9 * sizeof(int32);
+	const size_t kFieldCountOffset = 10 * sizeof(int32);
+	Bytes bad = flat;
+	putInt32(bad, kDataSizeOffset, 0x40000000);
+	error = message.Unflatten(bad.data(), bad.size());
 	check(error != B_OK, "a native message claiming 1 GB of data in a small "
 		"buffer is rejected", error);
+
+	bad = flat;
+	putInt32(bad, kFieldCountOffset, 0x7fffffff);
+	error = message.Unflatten(bad.data(), bad.size());
+	check(error == B_BAD_VALUE, "a native message claiming 2^31 fields in a "
+		"small buffer is rejected before allocating", error);
+
+	// the pass-by-area flag without an area does not skip the check
+	int32 flags;
+	memcpy(&flags, &bad[kFlagsOffset], sizeof(flags));
+	putInt32(bad, kFlagsOffset, flags | 0x0080);	// PASS_BY_AREA
+	putInt32(bad, kAreaOffset, -1);
+	error = message.Unflatten(bad.data(), bad.size());
+	check(error == B_BAD_VALUE, "the same with the pass-by-area flag and no "
+		"area is rejected before allocating", error);
 }
 
 
@@ -364,6 +387,17 @@ testRepositories()
 	status_t error = readRepository(writeRepository("native.hpkr", native));
 	check(error == B_OK, "a repository with a native info archive is read",
 		error);
+
+	// the same info marked as passed by area (with no area: a real area id
+	// would make Unflatten() take over that area)
+	Bytes byArea = native;
+	int32 flags;
+	memcpy(&flags, &byArea[2 * sizeof(int32)], sizeof(flags));
+	putInt32(byArea, 2 * sizeof(int32), flags | 0x0080);	// PASS_BY_AREA
+	putInt32(byArea, 5 * sizeof(int32), -1);		// message_area
+	error = readRepository(writeRepository("by_area.hpkr", byArea));
+	check(error != B_OK, "a repository info marked as passed by area is "
+		"rejected", error);
 
 	// the same info as a KMessage
 	KMessage kMessage;
