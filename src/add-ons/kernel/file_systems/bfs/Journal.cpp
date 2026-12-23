@@ -409,6 +409,8 @@ Journal::Journal(Volume* volume)
 	fHasSubtransaction(false),
 	fSeparateSubTransactions(false)
 {
+	_WrapLogPositions();
+
 	recursive_lock_init(&fLock, "bfs journal");
 	mutex_init(&fEntriesLock, "bfs journal entries");
 
@@ -1172,6 +1174,22 @@ Journal::LogResized()
 {
 	fLogSize = fVolume->Log().Length();
 	fMaxTransactionSize = fLogSize / 2 - 5;
+	_WrapLogPositions();
+}
+
+
+/*!	The super block may have the log's first block as log start and end, or a
+	position past the log, see disk_super_block::IsValid(). FreeLogBlocks()
+	needs positions within the log.
+*/
+void
+Journal::_WrapLogPositions()
+{
+	if (fLogSize == 0)
+		return;
+
+	fVolume->LogStart() = fVolume->LogStart() % fLogSize;
+	fVolume->LogEnd() = fVolume->LogEnd() % fLogSize;
 }
 
 
