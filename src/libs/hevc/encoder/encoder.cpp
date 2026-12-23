@@ -52,12 +52,13 @@ subsampling(Chroma chroma, int& subW, int& subH)
 
 
 // general_level_idc: the lowest level of Table A.8 whose MaxLumaPs holds
-// the picture.
+// the coded picture, and Sqrt(MaxLumaPs * 8) its width and height (A.4.1).
+// 0 if there is none; the levels from 6.0 up share one limit.
 uint8_t
-level_idc(int samples)
+level_idc(int64_t width, int64_t height)
 {
 	static const struct {
-		int samples;
+		int64_t samples;
 		uint8_t idc;
 	} kLevels[] = {
 		{ 36864, 30 }, { 122880, 60 }, { 245760, 63 }, { 552960, 90 },
@@ -65,10 +66,13 @@ level_idc(int samples)
 		{ 35651584, 180 },
 	};
 	for (const auto& level : kLevels) {
-		if (samples <= level.samples)
+		if (width * height <= level.samples
+			&& width * width <= level.samples * 8
+			&& height * height <= level.samples * 8) {
 			return level.idc;
+		}
 	}
-	return 186;
+	return 0;
 }
 
 
@@ -93,7 +97,7 @@ struct Headers {
 		cropBottom(height - o.height),
 		chromaFormat(chroma_format_idc(o.chroma)),
 		bitDepth(std::max(o.bitDepth, 8)),
-		level(level_idc(width * height)),
+		level(level_idc(width, height)),
 		color(o.color),
 		wavefront(sync)
 	{
@@ -272,8 +276,7 @@ valid(const Options& o)
 	return o.width > 0 && o.height > 0 && o.width % subW == 0
 		&& o.height % subH == 0 && o.qp >= 1 && o.qp <= 51
 		&& o.bitDepth >= 8 && o.bitDepth <= 12
-		&& static_cast<int64_t>(coded_size(o.width)) * coded_size(o.height)
-			<= kMaxLumaSamples
+		&& fits_level(o.width, o.height)
 		&& o.color.primaries <= 255 && o.color.transfer <= 255
 		&& o.color.matrix <= 255;
 }
@@ -338,6 +341,13 @@ encode_planes(const Options& o, const P* const planes[3], int strideY,
 }
 
 }	// namespace
+
+
+bool
+fits_level(int width, int height)
+{
+	return level_idc(coded_size(width), coded_size(height)) != 0;
+}
 
 
 bool

@@ -545,10 +545,9 @@ encode_heic(const uint8* bits, uint32 width, uint32 height, size_t rowBytes,
 	enc::Frame frame;
 	status_t status;
 
-	// A picture too large for any level is written as a grid of tiles, as is
-	// one wider or higher than the levels allow (sqrt(8 * MaxLumaPs), A.4.1).
-	int64 coded = (int64)((sw + 15) & ~15) * ((sh + 15) & ~15);
-	if (coded <= enc::kMaxLumaSamples && sw <= 16888 && sh <= 16888) {
+	// A picture too large, too wide or too high for any level is written as
+	// a grid of tiles.
+	if (enc::fits_level(sw, sh)) {
 		options.width = alphaOptions.width = sw;
 		options.height = alphaOptions.height = sh;
 		frame.y = planes.y.data();
