@@ -1,0 +1,24 @@
+SubDir HAIKU_TOP src tests system kernel x86_fpu ;
+
+# Tests for the 32-bit x86 kernel, which has to keep the x87 registers of
+# userland untouched and computes floating point numbers in integer code.
+# Unlike the other kernel tests they are also built when the primary
+# architecture is x86_gcc2, for the x86 architecture of the hybrid.
+
+UsePrivateSystemHeaders ;
+SubDirHdrs [ FDirName $(HAIKU_TOP) src system kernel lib arch x86 ] ;
+
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup x86 x86_64 ] {
+	on $(architectureObject) {
+		if $(TARGET_ARCH) = x86 {
+			# IEEE 754 double precision, not the x87 registers' extended one
+			CCFLAGS on [ FGristFiles soft_float_test.o ]
+				= -msse2 -mfpmath=sse -ffp-contract=off ;
+		}
+
+		SimpleTest [ MultiArchDefaultGristFiles soft_float_test ] :
+			soft_float_test.c
+		;
+	}
+}
