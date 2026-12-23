@@ -205,6 +205,7 @@ static uint32 sTWDBaseFrequency;	// the private timer rate at sBaseKHz
 static uint32 sBaseKHz;
 static enum scheduler_mode sSchedulerMode = SCHEDULER_MODE_LOW_LATENCY;
 static int32 sCurrent;					// index into sPoints
+static int32 sHighest;					// the last one the core supply allows
 
 // governor
 #define GOVERNOR_INTERVAL			50000
@@ -418,6 +419,23 @@ set_cpu_millivolts(uint32 millivolts)
 }
 
 
+/*!	The core supply must stay above the CPU supply: finds the highest
+	operating point it leaves room for.
+*/
+static void
+update_highest_point()
+{
+	sHighest = sPointCount - 1;
+	uint32 core;
+	if (read_millivolts(TPS6586X_SM0V1, TPS6586X_VCC1_SM0_V2, &core) != B_OK)
+		return;
+	while (sHighest > 0
+		&& sPoints[sHighest].millivolts + CORE_OVER_CPU_MV > core) {
+		sHighest--;
+	}
+}
+
+
 //	#pragma mark - CPU clock
 
 
@@ -579,6 +597,8 @@ set_point_locked(uint32 mhz)
 			sCurrent = now;
 			set_cpu_millivolts(sPoints[now].millivolts);
 		}
+		if (status == B_NOT_ALLOWED)
+			update_highest_point();
 		return status;
 	}
 
@@ -770,12 +790,11 @@ governor_thread(void*)
 			floor = max_c(floor, index_at_least(powerSaving
 				? REAL_TIME_POWER_SAVING_MHZ : REAL_TIME_FLOOR_MHZ));
 		}
-		int32 highest = sPointCount - 1;
 
 		int32 target = sCurrent;
 		if (load > HIGH_LOAD) {
 			lowSamples = 0;
-			target = powerSaving ? sCurrent + 1 : highest;
+			target = powerSaving ? sCurrent + 1 : sHighest;
 		} else if (load < LOW_LOAD) {
 			if (++lowSamples >= LOW_LOAD_SAMPLES) {
 				lowSamples = 0;
@@ -784,7 +803,7 @@ governor_thread(void*)
 		} else
 			lowSamples = 0;
 
-		target = max_c(floor, min_c(target, highest));
+		target = min_c(max_c(floor, target), sHighest);
 		if (target != sCurrent)
 			set_point_locked(sPoints[target].mhz);
 	}
@@ -883,11 +902,13 @@ init()
 	sBaseKHz = khz;
 	sTWDBaseFrequency = tegra_twd_frequency();
 	sCurrent = find_index(khz / 1000);
+	update_highest_point();
 	arm_set_cpu_frequency((uint64)khz * 1000);
 	start_governor();
 
 	TRACE_ALWAYS("CPU at %" B_PRIu32 " MHz, %" B_PRIu32 " mV; %" B_PRId32
-		" operating points\n", khz / 1000, millivolts, sPointCount);
+		" operating points, the core supply allows %" B_PRIu32 " MHz\n",
+		khz / 1000, millivolts, sPointCount, sPoints[sHighest].mhz);
 	return B_OK;
 }
 
