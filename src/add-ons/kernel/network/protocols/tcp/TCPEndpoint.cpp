@@ -1922,13 +1922,18 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 
 	// First, handle the most common case for uni-directional data transfer
 	// (known as header prediction - the segment must not change the window,
-	// and must be the expected sequence, and contain no control flags)
+	// and must be the expected sequence, and contain no control flags).
+	// Not after three duplicate acknowledgements: fast recovery is left, and
+	// the congestion window deflated, in the standard processing below. An
+	// acknowledgement taking this path would leave the endpoint in recovery,
+	// where _Acknowledged() sends one segment per acknowledgement.
 
 	if (fState == ESTABLISHED
 		&& segment.AcknowledgeOnly()
 		&& fReceiveNext == segment.sequence
 		&& advertisedWindow > 0 && advertisedWindow == fSendWindow
-		&& fSendNext == fSendMax) {
+		&& fSendNext == fSendMax
+		&& fDuplicateAcknowledgeCount < 3) {
 		_UpdateTimestamps(segment, segmentLength);
 
 		if (segmentLength == 0) {
