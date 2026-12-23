@@ -100,6 +100,7 @@ make_package pkgmantest_foo 1.0
 make_package pkgmantest_foo2 1.0 'replaces { pkgmantest_foo }'
 make_package pkgmantest_gone 1.0
 make_package pkgmantest_a_kept 1.0
+make_package pkgmantest_local 1.0
 	# downloaded before pkgmantest_gone
 make_repo r1 pkgmantest pkgmantest_foo-1.0-1-any.hpkg \
 	pkgmantest_gone-1.0-1-any.hpkg pkgmantest_a_kept-1.0-1-any.hpkg
@@ -113,6 +114,12 @@ before=$(transaction_count)
 quiet $PKGMAN install -y pkgmantest_gone
 check "a failed install fails" [ $? -ne 0 ]
 check "a failed install with nothing downloaded leaves no directory" \
+	[ "$(transaction_count)" -eq "$before" ]
+for i in 1 2; do
+	quiet $PKGMAN install -y "$work/pkgmantest_local-1.0-1-any.hpkg" \
+		pkgmantest_gone
+done
+check "failed installs leave no copies of a local package" \
 	[ "$(transaction_count)" -eq "$before" ]
 for i in 1 2 3; do
 	quiet $PKGMAN install -y pkgmantest_a_kept pkgmantest_gone
