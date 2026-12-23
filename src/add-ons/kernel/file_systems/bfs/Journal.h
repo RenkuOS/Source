@@ -74,6 +74,7 @@ private:
 			void			_KeepAppliedFrees();
 			status_t		_WriteTransactionToLog(bool* _flushed = NULL);
 			status_t		_WriteLogEntry(bool* _flushed, bool* _moreFrees);
+			status_t		_Fail(status_t status);
 			status_t		_CheckRunArray(const run_array* array);
 			status_t		_ReplayRunArray(int32* start);
 			status_t		_TransactionDone(bool success);
@@ -98,6 +99,7 @@ private:
 			int32			fTransactionID;
 			bool			fHasSubtransaction;
 			bool			fSeparateSubTransactions;
+			bool			fFailed;
 			int32			fPendingFreesAtStart;
 				// pending block allocator frees when the current
 				// (sub-)transaction started; an abort discards the rest

@@ -46,6 +46,7 @@ public:
 			bool			IsValidBlockRange(off_t block, off_t count = 1)
 								const;
 			bool			IsReadOnly() const;
+			void			SetReadOnly() { fFlags |= VOLUME_READ_ONLY; }
 			void			Panic();
 			mutex&			Lock();
 
