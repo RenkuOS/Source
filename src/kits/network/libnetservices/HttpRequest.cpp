@@ -65,19 +65,45 @@ namespace BPrivate {
 		public:
 			CheckedSecureSocket(BHttpRequest* request);
 
+			status_t		Connect(const BNetworkAddress& peer,
+					bigtime_t timeout = B_INFINITE_TIMEOUT);
 			bool			CertificateVerificationFailed(BCertificate& certificate,
 					const char* message);
 
+			// Whether the TCP connection was made, so that a failed TLS
+			// handshake can be told from a host that can't be reached.
+			bool			TCPConnected() const { return fTCPConnected; }
+
 		private:
 			BHttpRequest*	fRequest;
+			bool			fTCPConnected;
 	};
 
 
 	CheckedSecureSocket::CheckedSecureSocket(BHttpRequest* request)
 		:
 		BSecureSocket(),
-		fRequest(request)
+		fRequest(request),
+		fTCPConnected(false)
 	{
+	}
+
+
+	// BSecureSocket::Connect(), noting when the TCP connection is up.
+	status_t
+	CheckedSecureSocket::Connect(const BNetworkAddress& peer,
+		bigtime_t timeout)
+	{
+		status_t status = InitCheck();
+		if (status != B_OK)
+			return status;
+
+		status = BSocket::Connect(peer, timeout);
+		if (status != B_OK)
+			return status;
+
+		fTCPConnected = true;
+		return _SetupConnect(peer.HostName().String());
 	}
 
 
@@ -646,8 +672,8 @@ get_codings(const BHttpHeaders& headers, const char* name,
 
 
 // Whether a failed Connect() is worth retrying with another address of the
-// host: the host could not be reached at this one. TLS errors, such as a
-// rejected certificate, are not.
+// host: the host could not be reached at this one. Errors after the TCP
+// connection is up, in the TLS handshake, are not (see _Connect()).
 static bool
 is_unreachable_error(status_t error)
 {
@@ -713,7 +739,13 @@ BHttpRequest::_Connect()
 		_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR, "Socket connection error %s",
 			strerror(error));
 
-		if (!canFallBack || fQuit || !is_unreachable_error(error))
+		// Once the TCP connection was made the host can be reached: a TLS
+		// handshake that failed or stalled there would only do so again.
+		BPrivate::CheckedSecureSocket* secureSocket
+			= dynamic_cast<BPrivate::CheckedSecureSocket*>(fSocket);
+		bool connected = secureSocket != NULL && secureSocket->TCPConnected();
+
+		if (!canFallBack || fQuit || connected || !is_unreachable_error(error))
 			return error;
 		canFallBack = false;
 
