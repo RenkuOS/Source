@@ -18,8 +18,11 @@
 //
 //	--pdf-read <page, from 1> <dpi> all|header|data
 //		PDF to the number of pages (int32), then a Be bitmap
+//	--pdf-write <dpi>
+//		Be bitmap to PDF
 
 #define PDF_HELPER_READ		"--pdf-read"
+#define PDF_HELPER_WRITE	"--pdf-write"
 #define PDF_READ_ALL		"all"
 #define PDF_READ_HEADER		"header"
 #define PDF_READ_DATA		"data"

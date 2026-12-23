@@ -21,13 +21,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <fpdf_edit.h>
 #include <fpdf_formfill.h>
+#include <fpdf_save.h>
 #include <fpdfview.h>
 
 
 static const double kMaxPixels = 64 * 1024 * 1024;
 static const double kMaxSide = 65536;
 static const int kMaxPages = 10000;
+// PDF pages may not be larger than this many points (200 inches)
+static const double kMaxPageSide = 14400;
 
 static const uint64 kMaxMemory = 1536 * 1024 * 1024;
 static const bigtime_t kMaxTime = 60 * 1000000LL;
@@ -94,6 +98,13 @@ get_block(void*, unsigned long position, unsigned char* buffer,
 	unsigned long size)
 {
 	return read_all_at(position, buffer, size);
+}
+
+
+static int
+write_block(FPDF_FILEWRITE*, const void* data, unsigned long size)
+{
+	return write_all(data, size);
 }
 
 
@@ -194,10 +205,80 @@ read_pdf(int32 pageNumber, int32 dpi, const char* mode)
 }
 
 
+static int
+write_pdf(int32 dpi)
+{
+	TranslatorBitmap header;
+	if (!read_all_at(0, &header, sizeof(header)))
+		return 1;
+	swap_data(B_UINT32_TYPE, &header, sizeof(header), B_SWAP_BENDIAN_TO_HOST);
+
+	// B_RGB32 has no alpha: its fourth byte is not defined
+	const bool hasAlpha = header.colors == B_RGBA32;
+	if (header.magic != B_TRANSLATOR_BITMAP
+		|| (!hasAlpha && header.colors != B_RGB32)) {
+		return 1;
+	}
+	const double widthInHeader = floor(header.bounds.Width()) + 1;
+	const double heightInHeader = floor(header.bounds.Height()) + 1;
+	if (!(widthInHeader >= 1 && widthInHeader <= kMaxSide)
+		|| !(heightInHeader >= 1 && heightInHeader <= kMaxSide)
+		|| widthInHeader * heightInHeader > kMaxPixels) {
+		return 1;
+	}
+	const int32 width = (int32)widthInHeader;
+	const int32 height = (int32)heightInHeader;
+	const size_t rowSize = width * 4;
+	if (header.rowBytes < rowSize
+		|| (uint64)header.rowBytes * height > header.dataSize) {
+		return 1;
+	}
+
+	uint8* bits = (uint8*)malloc(rowSize * height);
+	if (bits == NULL)
+		return 1;
+	for (int32 y = 0; y < height; y++) {
+		if (!read_all_at(sizeof(header) + (off_t)header.rowBytes * y,
+				bits + rowSize * y, rowSize)) {
+			return 1;
+		}
+	}
+
+	const double pointsPerPixel = std::min(72.0 / dpi,
+		kMaxPageSide / std::max(width, height));
+	const double pageWidth = width * pointsPerPixel;
+	const double pageHeight = height * pointsPerPixel;
+
+	FPDF_DOCUMENT document = FPDF_CreateNewDocument();
+	FPDF_PAGE page = FPDFPage_New(document, 0, pageWidth, pageHeight);
+	FPDF_PAGEOBJECT image = FPDFPageObj_NewImageObj(document);
+	FPDF_BITMAP bitmap = FPDFBitmap_CreateEx(width, height,
+		hasAlpha ? FPDFBitmap_BGRA : FPDFBitmap_BGRx, bits, rowSize);
+	if (page == NULL || image == NULL || bitmap == NULL
+		|| !FPDFImageObj_SetBitmap(&page, 1, image, bitmap)) {
+		return 1;
+	}
+	// a rounding error that makes the image wider than the page would add a
+	// column of pixels, and so resample the image, when it is drawn again
+	const double shrink = 1 - 1e-6;
+	FPDFPageObj_Transform(image, pageWidth * shrink, 0, 0,
+		pageHeight * shrink, 0, 0);
+	FPDFPage_InsertObject(page, image);
+	if (!FPDFPage_GenerateContent(page))
+		return 1;
+
+	FPDF_FILEWRITE output = {};
+	output.version = 1;
+	output.WriteBlock = &write_block;
+	return FPDF_SaveAsCopy(document, &output, 0) ? 0 : 1;
+}
+
+
 bool
 is_pdf_helper(int argc, char** argv)
 {
-	return argc > 1 && strcmp(argv[1], PDF_HELPER_READ) == 0;
+	return argc > 1 && (strcmp(argv[1], PDF_HELPER_READ) == 0
+		|| strcmp(argv[1], PDF_HELPER_WRITE) == 0);
 }
 
 
@@ -215,7 +296,9 @@ pdf_helper_main(int argc, char** argv)
 		return 1;
 
 	init_pdfium();
-	if (argc != 5)
-		return 1;
-	return read_pdf(atoi(argv[2]), atoi(argv[3]), argv[4]);
+	if (argc == 5 && strcmp(argv[1], PDF_HELPER_READ) == 0)
+		return read_pdf(atoi(argv[2]), atoi(argv[3]), argv[4]);
+	if (argc == 3 && strcmp(argv[1], PDF_HELPER_WRITE) == 0)
+		return write_pdf(atoi(argv[2]));
+	return 1;
 }

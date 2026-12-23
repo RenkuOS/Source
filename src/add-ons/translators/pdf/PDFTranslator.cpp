@@ -32,12 +32,16 @@
 
 static const translation_format sInputFormats[] = {
 	{ PDF_FORMAT, B_TRANSLATOR_BITMAP, 0.6f, 0.6f,
-		"application/pdf", "PDF document" }
+		"application/pdf", "PDF document" },
+	{ B_TRANSLATOR_BITMAP, B_TRANSLATOR_BITMAP, 0.6f, 0.6f,
+		"image/x-be-bitmap", "Be Bitmap Format (PDFTranslator)" }
 };
 
 static const translation_format sOutputFormats[] = {
 	{ B_TRANSLATOR_BITMAP, B_TRANSLATOR_BITMAP, 0.6f, 0.6f,
-		"image/x-be-bitmap", "Be Bitmap Format (PDFTranslator)" }
+		"image/x-be-bitmap", "Be Bitmap Format (PDFTranslator)" },
+	{ PDF_FORMAT, B_TRANSLATOR_BITMAP, 0.6f, 0.6f,
+		"application/pdf", "PDF document" }
 };
 
 static const TranSetting sDefaultSettings[] = {
@@ -107,9 +111,9 @@ read_pipe(int fd, void* data, size_t size)
 }
 
 
-/*!	Runs the helper on \a input and writes its output, without the number of
-	pages at its start, to \a target. The first of the \a arguments is filled in
-	here.
+/*!	Runs the helper on \a input and writes its output to \a target. The first
+	of the \a arguments is filled in here. With \a _pageCount, the output starts
+	with the number of pages.
 */
 static status_t
 run_helper(const char** arguments, int input, BPositionIO* target,
@@ -140,8 +144,10 @@ run_helper(const char** arguments, int input, BPositionIO* target,
 	}
 
 	// The helper limits its own time and memory, so this ends.
-	if (!read_pipe(output[0], _pageCount, sizeof(*_pageCount)))
+	if (_pageCount != NULL
+		&& !read_pipe(output[0], _pageCount, sizeof(*_pageCount))) {
 		status = B_BAD_DATA;
+	}
 	char buffer[65536];
 	while (status == B_OK) {
 		ssize_t bytesRead = read(output[0], buffer, sizeof(buffer));
@@ -215,7 +221,8 @@ PDFTranslator::DerivedTranslate(BPositionIO* source,
 	const translator_info* /*info*/, BMessage* extension, uint32 outType,
 	BPositionIO* target, int32 baseType)
 {
-	if (baseType != 0 || outType != B_TRANSLATOR_BITMAP)
+	const bool reading = baseType == 0 && outType == B_TRANSLATOR_BITMAP;
+	if (!reading && (baseType != 1 || outType != PDF_FORMAT))
 		return B_NO_TRANSLATOR;
 
 	int32 index = 1;
@@ -233,26 +240,32 @@ PDFTranslator::DerivedTranslate(BPositionIO* source,
 	snprintf(dpi, sizeof(dpi), "%" B_PRId32,
 		std::min(std::max(fSettings->SetGetInt32(PDF_SETTING_DPI),
 			(int32)PDF_MIN_DPI), (int32)PDF_MAX_DPI));
-	const char* arguments[] = { NULL, PDF_HELPER_READ, page, dpi, mode, NULL };
+	const char* readArguments[] = { NULL, PDF_HELPER_READ, page, dpi, mode,
+		NULL };
+	const char* writeArguments[] = { NULL, PDF_HELPER_WRITE, dpi, NULL };
+	const char** arguments = reading ? readArguments : writeArguments;
 
 	int32 pageCount = 0;
+	int32* pageCountPointer = reading ? &pageCount : NULL;
 	status_t status;
 	BFile* file = dynamic_cast<BFile*>(source);
 	int input = file != NULL && file->Position() == 0 ? file->Dup() : -1;
 	if (input >= 0) {
-		status = run_helper(arguments, input, target, &pageCount);
+		status = run_helper(arguments, input, target, pageCountPointer);
 		close(input);
 	} else {
 		FILE* copy = tmpfile();
 		if (copy == NULL)
 			return errno;
 		status = copy_to_file(source, copy);
-		if (status == B_OK)
-			status = run_helper(arguments, fileno(copy), target, &pageCount);
+		if (status == B_OK) {
+			status = run_helper(arguments, fileno(copy), target,
+				pageCountPointer);
+		}
 		fclose(copy);
 	}
 
-	if (status == B_OK && extension != NULL) {
+	if (status == B_OK && reading && extension != NULL) {
 		extension->RemoveName(B_TRANSLATOR_EXT_DOCUMENT_COUNT);
 		extension->AddInt32(B_TRANSLATOR_EXT_DOCUMENT_COUNT, pageCount);
 	}

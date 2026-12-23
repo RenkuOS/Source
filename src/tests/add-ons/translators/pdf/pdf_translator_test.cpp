@@ -15,9 +15,12 @@
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 
+
+static const uint32 kPDFFormat = 'PDF ';
 
 static int sFailures = 0;
 
@@ -130,6 +133,43 @@ test_pages()
 
 
 static void
+test_write()
+{
+	BBitmap* bitmap = new BBitmap(BRect(0, 0, 200, 100), B_RGB32);
+	uint8* bits = (uint8*)bitmap->Bits();
+	for (size_t i = 0; i < (size_t)bitmap->BitsLength(); i++)
+		bits[i] = rand();
+	BMallocIO original;
+	original.Write(bits, bitmap->BitsLength());
+
+	BBitmapStream input(bitmap);
+	BMallocIO output;
+	check(BTranslatorRoster::Default()->Translate(&input, NULL, NULL, &output,
+		kPDFFormat) == B_OK, "bitmap written as PDF");
+
+	BMemoryIO file(output.Buffer(), output.BufferLength());
+	BBitmapStream stream;
+	BBitmap* result = NULL;
+	check(BTranslatorRoster::Default()->Translate(&file, NULL, NULL, &stream,
+			B_TRANSLATOR_BITMAP) == B_OK
+		&& stream.DetachBitmap(&result) == B_OK
+		&& result->Bounds() == BRect(0, 0, 200, 100), "PDF read back");
+	if (result == NULL)
+		return;
+	int32 different = 0;
+	const uint8* expected = (const uint8*)original.Buffer();
+	const uint8* actual = (const uint8*)result->Bits();
+	for (size_t i = 0; i < (size_t)result->BitsLength(); i++) {
+		// the fourth byte of B_RGB32 is not defined
+		if (i % 4 != 3 && expected[i] != actual[i])
+			different++;
+	}
+	check(different == 0, "same pixels");
+	delete result;
+}
+
+
+static void
 test_false_claims()
 {
 	BString pdf("%PDF-1.7\n");
@@ -191,6 +231,7 @@ main()
 
 	test_pages();
 	test_false_claims();
+	test_write();
 	test_nested_forms();
 
 	return sFailures == 0 ? 0 : 1;
