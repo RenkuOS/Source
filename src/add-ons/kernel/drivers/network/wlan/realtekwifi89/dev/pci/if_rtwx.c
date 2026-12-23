@@ -1847,12 +1847,15 @@ static const uint32_t kRestartDelays[] = { 1, 5, 30, 120, 300 };
 	is not ported. Restarts back off (kRestartDelays) while they follow
 	each other within RTWX_RESTART_SETTLED, and never stop while the
 	interface is up: a restart that fails asks for the next one. One
-	request is pending at a time. Called with Giant held (the interrupt
-	thread, the tasks).
+	request is pending at a time; none is taken while the interface is down
+	or the device gone, and rtwx_stop() drops a pending one. Called with
+	Giant held (the interrupt thread, the tasks).
 */
 void
 rtwx_restart_request(struct rtwx_softc* sc, const char* reason)
 {
+	if ((sc->sc_ic.ic_if.if_flags & IFF_UP) == 0 || sc->sc_gone)
+		return;
 	if (sc->sc_restart_reason != NULL)
 		return;
 	sc->sc_restart_reason = reason;
@@ -2033,6 +2036,10 @@ rtwx_stop(struct ifnet* ifp)
 	timeout_del(&sc->sc_scan_to);
 	timeout_del(&sc->sc_track_to);
 	task_del(systq, &sc->sc_track_task);
+	// a pending restart would restart the interface after a later up; a
+	// restart task already queued finds no reason and returns
+	timeout_del(&sc->sc_restart_to);
+	sc->sc_restart_reason = NULL;
 	sc->sc_scanning = false;
 	sc->sc_joined = sc->sc_associated = false;
 	rtwx_ba_reset(sc);
