@@ -3016,6 +3016,10 @@ vm_clone_area(team_id team, const char* name, void** address,
 				ASSERT_ALWAYS(status == B_OK);
 			}
 		} else {
+			// the same memory must not be mapped with different types
+			const uint32 memoryType = sourceArea->MemoryType();
+			newArea->SetMemoryType(memoryType);
+
 			VMTranslationMap* map = targetAddressSpace->TranslationMap();
 			size_t reservePages = map->MaxPagesNeededToMap(
 				newArea->Base(), newArea->Base() + (newArea->Size() - 1));
@@ -3040,6 +3044,25 @@ vm_clone_area(team_id team, const char* name, void** address,
 			// ensuring that!
 
 			vm_page_unreserve_pages(&reservation);
+
+			if (memoryType != 0) {
+				// Only physically contiguous areas have a memory type, see
+				// vm_set_area_memory_type().
+				phys_addr_t physicalAddress;
+				uint32 oldProtection;
+				map = sourceArea->address_space->TranslationMap();
+				map->Lock();
+				map->Query(sourceArea->Base(), &physicalAddress,
+					&oldProtection);
+				map->Unlock();
+
+				status = arch_vm_set_memory_type(newArea, physicalAddress,
+					memoryType, NULL);
+
+				// Resetting the same memory type on the same physical memory
+				// should always succeed.
+				ASSERT_ALWAYS(status == B_OK);
+			}
 		}
 	}
 
