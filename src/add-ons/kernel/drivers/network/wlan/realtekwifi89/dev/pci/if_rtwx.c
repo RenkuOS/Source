@@ -816,7 +816,7 @@ rtwx_start_chip(struct rtwx_softc* sc)
 	RTWX_STEP("rf-table-b", rtwx_phy_init_rf_reg(sc, 1));
 
 	// rtw89_btc_ntfy_init() (core.c:6683), Wi-Fi only
-	RTWX_STEP("coex", rtwx_coex_init_wl_only(sc));
+	RTWX_STEP("coex", rtwx_coex_init(sc));
 
 	// of rtw89_phy_dm_init() (phy.c:8235-8261): the BB settings, the NCTL
 	// table, the RF calibrations of rtw8852b_rfk_init() (rtw8852b.c:
@@ -926,6 +926,8 @@ rtwx_stop_chip(struct rtwx_softc* sc)
 	status_t status = B_OK;
 
 	sc->sc_running = false;
+	if (!sc->sc_gone && sc->sc_chip_up)
+		rtwx_coex_wl_off(sc);
 	if (!sc->sc_gone)
 		rtwx_pci_disable_intr(sc);
 	rtwx_rx_flush_pending(sc, false);
@@ -2613,7 +2615,24 @@ struct rtwx_settings rtwx_settings = {
 	.ba_cam_static = RTWX_BA_CAM_STATIC,
 	.cfo = true,
 	.cfo_track = true,
+	.bt_coex = false,
+	.bt_coex_wl_ms = 50,
+	.bt_coex_bt_ms = 50,
 };
+
+
+/* a number of milliseconds from the settings, within 5 to 250 */
+static uint32_t
+rtwx_settings_ms(void* handle, const char* name, uint32_t value)
+{
+	const char* text = get_driver_parameter(handle, name, NULL, NULL);
+	if (text == NULL || *text < '0' || *text > '9')
+		return value;
+	uint32_t parsed = 0;
+	for (; *text >= '0' && *text <= '9' && parsed <= 1000; text++)
+		parsed = parsed * 10 + (uint32_t)(*text - '0');
+	return parsed >= 5 && parsed <= 250 ? parsed : value;
+}
 
 
 /*!	Reads the settings file and logs the switches in effect. */
@@ -2630,14 +2649,23 @@ rtwx_read_settings(void)
 			rtwx_settings.cfo, true);
 		rtwx_settings.cfo_track = get_driver_boolean_parameter(handle,
 			"cfo_track", rtwx_settings.cfo_track, true);
+		rtwx_settings.bt_coex = get_driver_boolean_parameter(handle,
+			"bt_coex", rtwx_settings.bt_coex, true);
+		rtwx_settings.bt_coex_wl_ms = rtwx_settings_ms(handle,
+			"bt_coex_wl_ms", rtwx_settings.bt_coex_wl_ms);
+		rtwx_settings.bt_coex_bt_ms = rtwx_settings_ms(handle,
+			"bt_coex_bt_ms", rtwx_settings.bt_coex_bt_ms);
 		unload_driver_settings(handle);
 	}
 	RTWX_NOTE("attach: settings (%s): rx_ampdu %s, ba_cam_static %s, cfo %s, "
-		"cfo_track %s", handle != NULL ? "from the settings file" : "defaults",
+		"cfo_track %s, bt_coex %s (TDMA %" B_PRIu32 "/%" B_PRIu32 " ms)",
+		handle != NULL ? "from the settings file" : "defaults",
 		rtwx_settings.rx_ampdu ? "on" : "off",
 		rtwx_settings.ba_cam_static ? "on" : "off",
 		rtwx_settings.cfo ? "on" : "off",
-		rtwx_settings.cfo_track ? "on" : "off");
+		rtwx_settings.cfo_track ? "on" : "off",
+		rtwx_settings.bt_coex ? "on" : "off", rtwx_settings.bt_coex_wl_ms,
+		rtwx_settings.bt_coex_bt_ms);
 }
 
 

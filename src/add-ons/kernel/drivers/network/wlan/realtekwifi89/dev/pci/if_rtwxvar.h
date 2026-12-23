@@ -41,6 +41,9 @@ struct rtwx_settings {
 	bool				ba_cam_static;	// static BA CAM entries for them
 	bool				cfo;			// the efuse crystal cap and DCFO set up
 	bool				cfo_track;		// the crystal cap and DCFO tracked
+	bool				bt_coex;		// BT gets airtime (PTA + firmware TDMA)
+	uint32_t			bt_coex_wl_ms;	// TDMA Wi-Fi slot
+	uint32_t			bt_coex_bt_ms;	// TDMA BT slot
 };
 extern struct rtwx_settings rtwx_settings;
 extern bool rtwx_bringup;
@@ -744,7 +747,8 @@ void		rtwx_set_txpwr_ctrl(struct rtwx_softc* sc);
 void		rtwx_init_txpwr_unit(struct rtwx_softc* sc);
 
 /* if_rtwx_coex.c */
-status_t	rtwx_coex_init_wl_only(struct rtwx_softc* sc);
+status_t	rtwx_coex_init(struct rtwx_softc* sc);
+void		rtwx_coex_wl_off(struct rtwx_softc* sc);
 
 /* if_rtwx_efuse.c */
 status_t	rtwx_efuse_read_fw_secure(struct rtwx_softc* sc);

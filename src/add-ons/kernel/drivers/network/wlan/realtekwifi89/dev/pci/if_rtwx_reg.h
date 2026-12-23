@@ -97,6 +97,10 @@
 #define SW_LPS_OPTION 0x0001A0B2
 
 #define R_AX_SCOREBOARD 0x00AC
+#define B_AX_TOGGLE BIT(31)
+#define B_MAC_AX_SB_FW_MASK GENMASK(30, 24)
+#define B_MAC_AX_SB_DRV_MASK GENMASK(23, 0)
+#define B_MAC_AX_BTGS1_NOTIFY BIT(0)
 #define MAC_AX_NOTIFY_TP_MAJOR 0x81
 #define MAC_AX_NOTIFY_PWR_MAJOR 0x80
 
@@ -1242,10 +1246,14 @@
 #define B_AX_CHECK_CCK_EN BIT(0)	/* reg.h:2596 */
 #define B_AX_ENBT BIT(5)	/* reg.h:98 */
 #define B_AX_GNT_BT_BB_S0_SW_CTRL BIT(10)	/* reg.h:3792 */
+#define B_AX_GNT_BT_BB_S0_SW_VAL BIT(11)	/* reg.h:3791 */
 #define B_AX_GNT_BT_BB_S1_SW_CTRL BIT(26)	/* reg.h:3780 */
+#define B_AX_GNT_BT_BB_S1_SW_VAL BIT(27)	/* reg.h:3779 */
 #define B_AX_GNT_BT_POLARITY BIT(8)	/* reg.h:3680 */
 #define B_AX_GNT_BT_RFC_S0_SW_CTRL BIT(14)	/* reg.h:3788 */
+#define B_AX_GNT_BT_RFC_S0_SW_VAL BIT(15)	/* reg.h:3787 */
 #define B_AX_GNT_BT_RFC_S1_SW_CTRL BIT(30)	/* reg.h:3776 */
+#define B_AX_GNT_BT_RFC_S1_SW_VAL BIT(31)	/* reg.h:3775 */
 #define B_AX_GNT_WL_BB_S0_SW_CTRL BIT(8)	/* reg.h:3794 */
 #define B_AX_GNT_WL_BB_S0_SW_VAL BIT(9)	/* reg.h:3793 */
 #define B_AX_GNT_WL_BB_S1_SW_CTRL BIT(24)	/* reg.h:3782 */
@@ -1254,6 +1262,7 @@
 #define B_AX_GNT_WL_RFC_S0_SW_VAL BIT(13)	/* reg.h:3789 */
 #define B_AX_GNT_WL_RFC_S1_SW_CTRL BIT(28)	/* reg.h:3778 */
 #define B_AX_GNT_WL_RFC_S1_SW_VAL BIT(29)	/* reg.h:3777 */
+#define B_AX_PLT_EN BIT(8)	/* reg.h:2627 */
 #define B_AX_PTA_WL_PRI_MASK_BCNQ BIT(8)	/* reg.h:3646 */
 #define B_AX_PTA_WL_TX_EN BIT(1)	/* reg.h:3658 */
 #define B_AX_PWR_REF GENMASK(27, 10)	/* reg.h:3495 */
@@ -1263,7 +1272,9 @@
 #define B_AX_PWR_UL_TB_CTRL_EN BIT(31)	/* reg.h:3535 */
 #define B_AX_RTK_BT_ENABLE BIT(0)	/* reg.h:3754 */
 #define B_AX_RTS_LIMIT_IN_OFDM6 BIT(1)	/* reg.h:2595 */
+#define B_AX_RX_PLT_GNT_WL BIT(4)	/* reg.h:2631 */
 #define B_AX_STATIS_BT_EN BIT(2)	/* reg.h:3694 */
+#define B_AX_TX_PLT_GNT_WL BIT(0)	/* reg.h:2635 */
 #define B_AX_WL_ACT_MSK BIT(3)	/* reg.h:3693 */
 #define B_AX_WL_RX_CTRL BIT(8)	/* reg.h:3803 */
 #define B_AX_WMAC_RFMOD_MASK GENMASK(1, 0)	/* reg.h:2172 */
@@ -1386,6 +1397,7 @@
 #define R_AX_BTC_FUNC_EN 0xDA20	/* reg.h:3656 */
 #define R_AX_BT_COEX_CFG_2 0xDA34	/* reg.h:3677 */
 #define R_AX_BT_COEX_CFG_5 0xDA6C	/* reg.h:3756 */
+#define R_AX_BT_PLT 0xC67C	/* reg.h:2623 */
 #define R_AX_CSR_MODE 0xDA40	/* reg.h:3684 */
 #define R_AX_GPIO_MUXCFG 0x0040	/* reg.h:81 */
 #define R_AX_LTE_CTRL 0xDAF0	/* reg.h:3762 */
