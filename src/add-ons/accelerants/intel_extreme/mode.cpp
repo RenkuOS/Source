@@ -263,29 +263,39 @@ static const display_mode kScaledHighDPIModes[] = {
 /*!	Returns whether the EDID the mode list is built from is that of a
 	high-DPI internal panel. Only then is a smaller mode scaled by the panel
 	fitter; an external monitor would be sent the nominal timings directly.
+	\a edidPort is the port the EDID was read from, or NULL for the EDID the
+	VESA BIOS gave at boot.
 */
 static bool
-edid_is_high_dpi_internal_panel()
+edid_is_high_dpi_internal_panel(Port* edidPort)
 {
-	const display_timing& panel = gInfo->shared_info->panel_timing;
-	if (!gInfo->has_edid || !gInfo->shared_info->got_vbt
-		|| panel.h_display < 3000) {
+	if (!gInfo->has_edid)
 		return false;
-	}
 
 	// The first detailed timing is the preferred, native one.
+	const edid1_detailed_timing* native = NULL;
 	for (uint32 i = 0; i < EDID1_NUM_DETAILED_MONITOR_DESC; i++) {
 		const edid1_detailed_monitor& monitor
 			= gInfo->edid_info.detailed_monitor[i];
-		if (monitor.monitor_desc_type != EDID1_IS_DETAILED_TIMING)
-			continue;
-
-		const edid1_detailed_timing& timing = monitor.data.detailed_timing;
-		return timing.h_active == panel.h_display
-			&& timing.v_active == panel.v_display;
+		if (monitor.monitor_desc_type == EDID1_IS_DETAILED_TIMING) {
+			native = &monitor.data.detailed_timing;
+			break;
+		}
 	}
+	if (native == NULL || native->h_active < 3000)
+		return false;
 
-	return false;
+	// Ask the port, as its SetDisplayMode() does before it scales: the VBT
+	// panel timing can be a placeholder (1366x768 on a Dell XPS 15 9560 with
+	// a 3840x2160 panel).
+	if (edidPort != NULL)
+		return edidPort->IsInternalPanel();
+
+	// Without the port, the EDID is the panel's if the VBT has its size.
+	const display_timing& panel = gInfo->shared_info->panel_timing;
+	return gInfo->shared_info->got_vbt
+		&& native->h_active == panel.h_display
+		&& native->v_active == panel.v_display;
 }
 
 
@@ -330,6 +340,8 @@ create_mode_list(void)
 {
 	CALLED();
 
+	Port* edidPort = NULL;
+
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
 		if (gInfo->ports[i] == NULL)
 			continue;
@@ -337,6 +349,7 @@ create_mode_list(void)
 		status_t status = gInfo->ports[i]->GetEDID(&gInfo->edid_info);
 		if (status == B_OK) {
 			gInfo->has_edid = true;
+			edidPort = gInfo->ports[i];
 			break;
 		}
 	}
@@ -392,7 +405,7 @@ create_mode_list(void)
 		// Otherwise return the 'real' list of modes
 		const display_mode* scaledModes = NULL;
 		uint32 scaledModeCount = 0;
-		if (edid_is_high_dpi_internal_panel()) {
+		if (edid_is_high_dpi_internal_panel(edidPort)) {
 			scaledModes = kScaledHighDPIModes;
 			scaledModeCount = B_COUNT_OF(kScaledHighDPIModes);
 		}
