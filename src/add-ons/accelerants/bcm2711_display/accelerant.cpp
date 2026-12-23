@@ -9,7 +9,8 @@
 /*!	Accelerant for HDMI0 of the Raspberry Pi 4 (bcm2711_display). The
 	kernel driver owns the display and the frame buffer; the modes are the
 	monitor's EDID timings it can send, the monitor's preferred one first.
-	No acceleration.
+	The cursor is a plane the firmware puts over the frame buffer. No
+	acceleration.
 */
 
 
@@ -315,6 +316,74 @@ bcm2711_get_pixel_clock_limits(display_mode* mode, uint32* _low,
 }
 
 
+//	#pragma mark - cursor
+
+
+/*!	Cursors up to BCM2711_DISPLAY_CURSOR_SIZE pixels a side; app_server
+	draws others itself.
+*/
+static status_t
+bcm2711_set_cursor_bitmap(uint16 width, uint16 height, uint16 hotX,
+	uint16 hotY, color_space colorSpace, uint16 bytesPerRow,
+	const uint8* bitmapData)
+{
+	if (colorSpace != B_RGBA32)
+		return B_NOT_SUPPORTED;
+	bcm2711_display_cursor_bitmap bitmap = { width, height, hotX, hotY,
+		bytesPerRow, bitmapData };
+	if (ioctl(gInfo->device, BCM2711_DISPLAY_SET_CURSOR_BITMAP, &bitmap,
+			sizeof(bitmap)) != 0) {
+		return errno;
+	}
+	return B_OK;
+}
+
+
+/*!	A BeOS cursor: an AND and an XOR mask, one bit a pixel. A plane cannot
+	invert what is under it, so inverted pixels come out black.
+*/
+static status_t
+bcm2711_set_cursor_shape(uint16 width, uint16 height, uint16 hotX,
+	uint16 hotY, const uint8* andMask, const uint8* xorMask)
+{
+	const uint32 size = BCM2711_DISPLAY_CURSOR_SIZE;
+	if (width == 0 || width > size || height == 0 || height > size)
+		return B_BAD_VALUE;
+
+	uint32 bits[size * size];
+	uint32 maskBytesPerRow = (width + 7) / 8;
+	for (uint32 y = 0; y < height; y++) {
+		for (uint32 x = 0; x < width; x++) {
+			uint32 byte = y * maskBytesPerRow + x / 8;
+			uint8 bit = 0x80 >> (x % 8);
+			bool transparent = (andMask[byte] & bit) != 0;
+			bool black = (xorMask[byte] & bit) != 0;
+			bits[y * width + x] = black ? 0xff000000
+				: transparent ? 0 : 0xffffffff;
+		}
+	}
+	return bcm2711_set_cursor_bitmap(width, height, hotX, hotY, B_RGBA32,
+		width * 4, (const uint8*)bits);
+}
+
+
+static void
+bcm2711_move_cursor(uint16 x, uint16 y)
+{
+	uint16 position[2] = { x, y };
+	ioctl(gInfo->device, BCM2711_DISPLAY_MOVE_CURSOR, position,
+		sizeof(position));
+}
+
+
+static void
+bcm2711_show_cursor(bool visible)
+{
+	uint32 value = visible ? 1 : 0;
+	ioctl(gInfo->device, BCM2711_DISPLAY_SHOW_CURSOR, &value, sizeof(value));
+}
+
+
 //	#pragma mark - display power
 
 
@@ -385,6 +454,16 @@ get_accelerant_hook(uint32 feature, void* data)
 			return (void*)bcm2711_get_frame_buffer_config;
 		case B_GET_PIXEL_CLOCK_LIMITS:
 			return (void*)bcm2711_get_pixel_clock_limits;
+
+		// cursor
+		case B_SET_CURSOR_SHAPE:
+			return (void*)bcm2711_set_cursor_shape;
+		case B_SET_CURSOR_BITMAP:
+			return (void*)bcm2711_set_cursor_bitmap;
+		case B_MOVE_CURSOR:
+			return (void*)bcm2711_move_cursor;
+		case B_SHOW_CURSOR:
+			return (void*)bcm2711_show_cursor;
 
 		// display power
 		case B_DPMS_CAPABILITIES:

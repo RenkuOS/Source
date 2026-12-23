@@ -47,6 +47,26 @@ enum {
 		// uint32, index into the shared info's modes
 	BCM2711_DISPLAY_SET_DPMS_MODE,
 		// uint32, B_DPMS_*: anything but B_DPMS_ON turns HDMI0 off
+	BCM2711_DISPLAY_SET_CURSOR_BITMAP,
+		// bcm2711_display_cursor_bitmap
+	BCM2711_DISPLAY_MOVE_CURSOR,
+		// uint16[2], x and y of the hot spot
+	BCM2711_DISPLAY_SHOW_CURSOR,
+		// uint32, 0 hides, 1 shows
+};
+
+
+#define BCM2711_DISPLAY_CURSOR_SIZE		64
+
+struct bcm2711_display_cursor_bitmap {
+	uint16			width;			// at most BCM2711_DISPLAY_CURSOR_SIZE
+	uint16			height;
+	uint16			hot_x;
+	uint16			hot_y;
+	uint32			bytes_per_row;
+	const void*		bits;
+		// B_RGBA32, premultiplied as app_server keeps its cursors, in the
+		// caller's address space
 };
 
 

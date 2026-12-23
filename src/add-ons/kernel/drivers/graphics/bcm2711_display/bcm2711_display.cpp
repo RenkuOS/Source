@@ -37,6 +37,7 @@
 #include <bcm2711_mailbox.h>
 #include <boot_item.h>
 #include <frame_buffer_console.h>
+#include <kernel.h>
 #include <lock.h>
 #include <util/AutoLock.h>
 #include <vm/vm.h>
@@ -68,6 +69,13 @@ static const uint8 kDisplay = 2;
 static const uint8 kPlane = 0;
 static const int8 kPlaneLayer = 1;
 static const uint8 kImageXrgb8888 = 44;
+
+// the cursor's plane, above the frame buffer's (as air/OS numbers them)
+static const uint8 kCursorPlane = 7;
+static const int8 kCursorLayer = 2;
+static const uint8 kImageArgb8888 = 43;
+static const uint32 kCursorBytes
+	= BCM2711_DISPLAY_CURSOR_SIZE * BCM2711_DISPLAY_CURSOR_SIZE * 4;
 
 // The VideoCore sees the ARM's first GB at this bus address.
 static const uint32 kVideoCoreBusAlias = 0xc0000000;
@@ -122,6 +130,19 @@ struct frame_buffer {
 	size_t				size;
 };
 
+struct cursor_info {
+	frame_buffer		buffer;
+		// two images: one is shown while the other one is written
+	uint32				image;			// the one shown
+	bool				defined;
+	bool				visible;
+	int32				x;				// the hot spot
+	int32				y;
+	uint16				hot_x;
+	uint16				hot_y;
+	firmware_plane		plane;			// as last sent
+};
+
 struct display_info {
 	bool				shown;			// the plane shows the buffer
 	area_id				shared_area;
@@ -132,6 +153,7 @@ struct display_info {
 	uint32				current_mode;
 		// the shared info has copies for the accelerant: userland can map it
 		// writable, so the driver never reads anything back from it
+	cursor_info			cursor;
 };
 
 
@@ -402,6 +424,109 @@ create_buffer(frame_buffer& buffer, size_t size)
 }
 
 
+//	#pragma mark - cursor
+
+
+/*!	Puts the cursor's plane where its hot spot is, cut to what the mode
+	shows of it, or takes it away while it is hidden or off the screen. The
+	firmware only gets a plane that changed, unless \a force says the
+	display list was emptied.
+*/
+static void
+update_cursor(display_info& info, bool force)
+{
+	const cursor_info& cursor = info.cursor;
+	const firmware_timing& timing = info.timings[info.current_mode];
+	const int32 size = BCM2711_DISPLAY_CURSOR_SIZE;
+	int32 left = cursor.x - cursor.hot_x;
+	int32 top = cursor.y - cursor.hot_y;
+	int32 cutLeft = max_c(-left, 0);
+	int32 cutTop = max_c(-top, 0);
+	int32 width = min_c(size, (int32)timing.hdisplay - left) - cutLeft;
+	int32 height = min_c(size, (int32)timing.vdisplay - top) - cutTop;
+
+	firmware_plane plane = {};
+	plane.display = kDisplay;
+	plane.plane_id = kCursorPlane;
+	if (cursor.defined && cursor.visible && width > 0 && height > 0) {
+		// the firmware takes cursor planes as wide as their pitch, the
+		// part shown is the source rectangle
+		plane.image_type = kImageArgb8888;
+		plane.layer = kCursorLayer;
+		plane.width = size;
+		plane.height = size;
+		plane.pitch = size * 4;
+		plane.src_x = cutLeft << 16;
+		plane.src_y = cutTop << 16;
+		plane.src_w = width << 16;
+		plane.src_h = height << 16;
+		plane.dst_x = left + cutLeft;
+		plane.dst_y = top + cutTop;
+		plane.dst_w = width;
+		plane.dst_h = height;
+		plane.alpha = 0xff;
+		plane.num_planes = 1;
+		plane.planes[0] = (uint32)(cursor.buffer.physical
+			+ cursor.image * kCursorBytes) | kVideoCoreBusAlias;
+	}
+	if (!force && memcmp(&plane, &cursor.plane, sizeof(plane)) == 0)
+		return;
+	info.cursor.plane = plane;
+	call_unanswered(kTagSetPlane, &plane, sizeof(plane));
+}
+
+
+/*!	Copies the caller's cursor into the image that is not shown and shows
+	that one. The firmware blends ARGB planes as premultiplied, as
+	app_server keeps its cursors (checked against app_server's own cursor
+	on the Raspberry Pi 4).
+*/
+static status_t
+define_cursor(display_info& info,
+	const bcm2711_display_cursor_bitmap& bitmap)
+{
+	const uint32 size = BCM2711_DISPLAY_CURSOR_SIZE;
+	if (bitmap.width == 0 || bitmap.width > size || bitmap.height == 0
+		|| bitmap.height > size || bitmap.hot_x >= bitmap.width
+		|| bitmap.hot_y >= bitmap.height
+		|| bitmap.bytes_per_row < bitmap.width * 4u
+		|| bitmap.bytes_per_row > size * 64) {
+		return B_BAD_VALUE;
+	}
+	if (!is_user_address_range(bitmap.bits,
+			(bitmap.height - 1) * bitmap.bytes_per_row + bitmap.width * 4)) {
+		return B_BAD_ADDRESS;
+	}
+
+	cursor_info& cursor = info.cursor;
+	if (cursor.buffer.address == NULL) {
+		status_t status = create_buffer(cursor.buffer, 2 * kCursorBytes);
+		if (status != B_OK) {
+			cursor.buffer.address = NULL;
+			return status;
+		}
+	}
+	uint32 image = cursor.image ^ 1;
+	uint32* target = (uint32*)(cursor.buffer.address + image * kCursorBytes);
+	for (uint32 y = 0; y < size; y++) {
+		// B, G, R, A in memory: the firmware's ARGB8888
+		uint32 row[size] = {};
+		if (y < bitmap.height && user_memcpy(row,
+				(const uint8*)bitmap.bits + y * bitmap.bytes_per_row,
+				bitmap.width * 4) != B_OK) {
+			return B_BAD_ADDRESS;
+		}
+		memcpy(target + y * size, row, sizeof(row));
+	}
+	cursor.image = image;
+	cursor.hot_x = bitmap.hot_x;
+	cursor.hot_y = bitmap.hot_y;
+	cursor.defined = true;
+	update_cursor(info, false);
+	return B_OK;
+}
+
+
 /*!	Sets \a timing on HDMI0 and shows \a buffer at its size: SET_TIMING
 	empties the channel's display list. Fails if the output did not get the
 	size or the plane is not shown; the plane is shown in any case, scaled
@@ -565,6 +690,7 @@ change_mode(display_info& info, uint32 index)
 		buffer.area == info.buffer.area);
 	if (status != B_OK) {
 		set_timing(info.timings[info.current_mode], info.buffer, false);
+		update_cursor(info, true);
 		if (buffer.area != info.buffer.area) {
 			wait_frames(hdmi0_channel(), 2);
 			delete_area(buffer.area);
@@ -583,6 +709,7 @@ change_mode(display_info& info, uint32 index)
 		delete_area(old.area);
 	} else
 		update_mode(info, index);
+	update_cursor(info, true);
 	return B_OK;
 }
 
@@ -605,6 +732,7 @@ change_power(display_info& info, uint32 mode)
 		const firmware_timing& timing = info.timings[info.current_mode];
 		show_plane(info.buffer.physical, timing.hdisplay, timing.vdisplay,
 			timing.hdisplay, timing.vdisplay);
+		update_cursor(info, true);
 	}
 	info.shared_info->dpms_mode = mode == B_DPMS_ON ? B_DPMS_ON : B_DPMS_OFF;
 	return B_OK;
@@ -654,7 +782,8 @@ take_over(display_info& info)
 		mode.space = B_RGB32;
 		mode.virtual_width = timing.hdisplay;
 		mode.virtual_height = timing.vdisplay;
-		mode.flags = B_8_BIT_DAC | B_PARALLEL_ACCESS | B_DPMS;
+		mode.flags = B_8_BIT_DAC | B_PARALLEL_ACCESS | B_DPMS
+			| B_HARDWARE_CURSOR;
 	}
 	uint32 first;
 	status_t status = create_mode_buffer(info, first);
@@ -800,6 +929,40 @@ device_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				return change_power(*info, value);
 			return change_mode(*info, value);
 		}
+
+		case BCM2711_DISPLAY_SET_CURSOR_BITMAP:
+		{
+			bcm2711_display_cursor_bitmap bitmap;
+			if (user_memcpy(&bitmap, buffer, sizeof(bitmap)) != B_OK)
+				return B_BAD_ADDRESS;
+			MutexLocker locker(sLock);
+			return define_cursor(*info, bitmap);
+		}
+
+		case BCM2711_DISPLAY_MOVE_CURSOR:
+		{
+			uint16 position[2];
+			if (user_memcpy(position, buffer, sizeof(position)) != B_OK)
+				return B_BAD_ADDRESS;
+			MutexLocker locker(sLock);
+			info->cursor.x = position[0];
+			info->cursor.y = position[1];
+			update_cursor(*info, false);
+			return B_OK;
+		}
+
+		case BCM2711_DISPLAY_SHOW_CURSOR:
+		{
+			uint32 visible;
+			if (user_memcpy(&visible, buffer, sizeof(visible)) != B_OK)
+				return B_BAD_ADDRESS;
+			if (visible > 1)
+				return B_BAD_VALUE;
+			MutexLocker locker(sLock);
+			info->cursor.visible = visible != 0;
+			update_cursor(*info, false);
+			return B_OK;
+		}
 	}
 
 	return B_DEV_INVALID_IOCTL;
@@ -865,12 +1028,16 @@ uninit_driver(void)
 		// The firmware has nothing else to show; the screen stays black
 		// until the next driver or reboot.
 		frame_buffer_update(0, 0, 0, 0, 0);
+		sInfo.cursor.visible = false;
+		update_cursor(sInfo, true);
 		remove_plane();
 		int32 channel = hdmi0_channel();
 		if (channel >= 0)
 			wait_frames(channel, 2);
 		else
 			snooze(100000);
+		if (sInfo.cursor.buffer.address != NULL)
+			delete_area(sInfo.cursor.buffer.area);
 		delete_area(sInfo.buffer.area);
 		delete_area(sInfo.shared_area);
 		sInfo.shown = false;
