@@ -80,6 +80,7 @@ cleanup()
 }
 
 userConfigs=/boot/home/config/settings/package-repositories
+systemConfigs=/boot/system/settings/package-repositories
 rm -rf "$work"
 mkdir -p "$work"
 cleanup
@@ -116,6 +117,10 @@ check "add-repo -u removes its broken config named like a system one" \
 check "drop-repo takes \"NO\" for no" \
 	sh -c "! (echo NO | $PKGMAN drop-repo pkgmantest 2>&1 | grep -q 'please')"
 check "drop-repo -y" $PKGMAN drop-repo -y pkgmantest
+quiet $PKGMAN add-repo -u "file://$work/r1"
+quiet $PKGMAN add-repo "file://$work/broken-same"
+check "add-repo refreshes the system config it wrote, not the user's" \
+	sh -c "[ ! -e $systemConfigs/pkgmantest -a -e $userConfigs/pkgmantest ]"
 quiet $PKGMAN add-repo "file://$work/broken"
 check "add-repo removes a repository whose refresh failed" \
 	sh -c "! $PKGMAN list-repos | grep -q pkgmantest-broken"
