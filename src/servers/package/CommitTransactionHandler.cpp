@@ -213,6 +213,13 @@ CommitTransactionHandler::HandleRequest(BMessage* request)
 		throw Exception(B_TRANSACTION_BAD_REQUEST);
 	}
 
+	// First boot processing reruns every package's setup: only the daemon
+	// itself does that (see Volume::HandleCommitTransactionRequest()).
+	if (transaction.FirstBootProcessing()) {
+		WARN("Bad package activation request: first boot processing\n");
+		throw Exception(B_TRANSACTION_BAD_REQUEST);
+	}
+
 	HandleRequest(transaction);
 }
 
