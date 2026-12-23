@@ -1,6 +1,8 @@
 /*
  * Copyright 2026, Haiku, Inc. All Rights Reserved.
  * Distributed under the terms of the MIT License.
+ *
+ * SPDX-License-Identifier: MIT
  */
 
 
@@ -81,6 +83,7 @@ struct tegra_gpio {
 	spinlock			interruptLock;
 	tegra_gpio_interrupt_handler handlers[TEGRA_GPIO_PIN_COUNT];
 	void*				handlerData[TEGRA_GPIO_PIN_COUNT];
+	int32				runningHandlers[TEGRA_GPIO_BANK_COUNT];
 };
 
 // The GIC interrupt of each bank, as in the device tree (GIC_SPI 32, 33, 34,
@@ -139,7 +142,8 @@ is_owner(tegra_gpio* gpio, uint32 pin, const char* owner)
 
 
 /*!	Disables the interrupt of \a pin, drops a pending event and forgets the
-	handler. Called with the controller lock held.
+	handler. It does not run anymore afterwards, on no CPU: its data may be
+	freed. Called with the controller lock held.
 */
 static void
 disable_pin_interrupt(tegra_gpio* gpio, uint32 pin)
@@ -153,6 +157,10 @@ disable_pin_interrupt(tegra_gpio* gpio, uint32 pin)
 	InterruptsSpinLocker handlerLocker(gpio->interruptLock);
 	gpio->handlers[pin] = NULL;
 	gpio->handlerData[pin] = NULL;
+	handlerLocker.Unlock();
+
+	while (atomic_get(&gpio->runningHandlers[pin / 32]) > 0)
+		spin(1);
 }
 
 
@@ -215,7 +223,7 @@ static status_t
 read_device_tree(phys_addr_t* _base, size_t* _size, uint32* irqs)
 {
 	if (gFDT == NULL)
-		return B_OK;
+		return B_DEVICE_NOT_FOUND;
 	int node = fdt_node_offset_by_compatible(gFDT, -1, "nvidia,tegra20-gpio");
 	if (node < 0) {
 		// a device tree without the controller: this is no Tegra 2
@@ -329,8 +337,10 @@ ensure_controller()
 static status_t
 tegra_gpio_acquire(uint32 pin, const char* owner)
 {
-	if (pin >= TEGRA_GPIO_PIN_COUNT || owner == NULL || owner[0] == '\0')
+	if (pin >= TEGRA_GPIO_PIN_COUNT || owner == NULL || owner[0] == '\0'
+		|| strlen(owner) >= TEGRA_GPIO_OWNER_LENGTH) {
 		return B_BAD_VALUE;
+	}
 
 	status_t status = ensure_controller();
 	if (status != B_OK)
@@ -507,10 +517,13 @@ tegra_gpio_interrupt(void* data)
 			acquire_spinlock(&gpio->interruptLock);
 			tegra_gpio_interrupt_handler handler = gpio->handlers[pin];
 			void* handlerData = gpio->handlerData[pin];
+			// disable_pin_interrupt() waits for it
+			atomic_add(&gpio->runningHandlers[bank], 1);
 			release_spinlock(&gpio->interruptLock);
 
 			if (handler != NULL)
 				handler(pin, handlerData);
+			atomic_add(&gpio->runningHandlers[bank], -1);
 			handled = true;
 		}
 	}
@@ -639,7 +652,8 @@ static tegra_gpio_interface sInterface = {
 	{
 		{
 			TEGRA_GPIO_MODULE_NAME,
-			0,
+			B_KEEP_LOADED,
+				// the interrupt handlers of the banks stay installed
 			NULL
 		},
 		NULL
