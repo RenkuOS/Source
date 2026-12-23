@@ -8,6 +8,8 @@
 // Firmware loader for Intel Bluetooth controllers with the secure boot
 // loader that report their version in the legacy format: hardware variants
 // 0x0b and 0x0c (8260, 8265) and 0x11 to 0x14 (9260, 9560, AX200, AX201).
+// Only the devices in kIntelDevices use it: of the second group that is the
+// AX201, the others have not been tested and are not enabled yet.
 // After power-on, these controllers run a boot loader that accepts only a
 // few vendor commands. The host sends the operational firmware from an .sfi
 // file, boots it, and then sends the device configuration from a .ddc file.
@@ -29,6 +31,7 @@
 #include <bluetooth/HCI/btHCI.h>
 #include <bluetooth/HCI/btHCI_event.h>
 #include <lock.h>
+#include <util/AutoLock.h>
 
 #include "h2debug.h"
 
@@ -152,6 +155,9 @@ struct intel_loader {
 	// Set from vendor events
 	int32			downloadResult;
 	bool			booted;
+
+	// The running firmware was kept, although it differs from its file
+	bool			resetRefused;
 };
 
 
@@ -563,6 +569,23 @@ firmware_boot_params(const uint8* data, size_t size, sfi_boot_params* params)
 }
 
 
+// Checks that the commands fill the file exactly, in groups of a multiple of
+// 4 bytes, as download_firmware() sends them. A truncated file is found here,
+// before the controller got any of it.
+static bool
+firmware_file_complete(const uint8* data, size_t size)
+{
+	if (size < SFI_HEADER_LENGTH)
+		return false;
+
+	size_t offset = SFI_HEADER_LENGTH;
+	while (offset + 3 <= size)
+		offset += 3 + data[offset + 2];
+
+	return offset == size && (size - SFI_HEADER_LENGTH) % 4 == 0;
+}
+
+
 static status_t
 download_firmware(intel_loader* loader, const uint8* data, size_t size)
 {
@@ -640,10 +663,16 @@ struct intel_shared_state {
 };
 
 
+static mutex sSharedStateLock = MUTEX_INITIALIZER("h2generic intel state");
+
+
 static intel_shared_state*
 shared_state(bool create)
 {
 	static const char* kAreaName = "h2generic intel state";
+
+	// two controllers must not create an area each
+	MutexLocker locker(sSharedStateLock);
 
 	void* address;
 	area_id area = find_area(kAreaName);
@@ -683,8 +712,12 @@ static bool
 reset_to_bootloader(intel_loader* loader)
 {
 	intel_shared_state* state = shared_state(true);
-	if (state == NULL
-		|| atomic_add(&state->recoveryResets, 1) >= kMaxRecoveryResets) {
+	if (state == NULL) {
+		ERROR("intel: cannot count the resets, not resetting the "
+			"controller\n");
+		return false;
+	}
+	if (atomic_add(&state->recoveryResets, 1) >= kMaxRecoveryResets) {
 		ERROR("intel: firmware setup failed %" B_PRId32 " times in a row, "
 			"not resetting the controller again\n", kMaxRecoveryResets);
 		return false;
@@ -784,8 +817,10 @@ check_running_firmware(intel_loader* loader, const intel_version& version)
 		"firmware\n", name, params.build_num, params.build_ww,
 		2000 + params.build_yy);
 	// Without the reset, the running firmware still works.
-	if (!reset_to_bootloader(loader))
+	if (!reset_to_bootloader(loader)) {
+		loader->resetRefused = true;
 		return B_OK;
+	}
 
 	return B_BUSY;
 }
@@ -849,7 +884,9 @@ setup_controller(intel_loader* loader)
 	status = read_firmware_file(name, &firmware, &size);
 	if (status != B_OK)
 		return status;
-	if (size < SFI_HEADER_LENGTH) {
+	if (!firmware_file_complete(firmware, size)) {
+		// a reset and another try would not help
+		ERROR("intel: %s is damaged\n", name);
 		free(firmware);
 		return B_BAD_DATA;
 	}
@@ -984,9 +1021,12 @@ intel_load_firmware(bt_usb_dev* bdev)
 	if (status == B_OK)
 		status = setup_controller(loader);
 	if (status == B_OK) {
-		intel_shared_state* state = shared_state(false);
-		if (state != NULL)
-			atomic_set(&state->recoveryResets, 0);
+		// Otherwise the next open would start resetting it again
+		if (!loader->resetRefused) {
+			intel_shared_state* state = shared_state(false);
+			if (state != NULL)
+				atomic_set(&state->recoveryResets, 0);
+		}
 		set_event_mask(loader);
 	}
 
