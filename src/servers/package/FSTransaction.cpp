@@ -205,7 +205,7 @@ FSTransaction::RemoveOperationAt(int32 index)
 
 	fOperations.erase(fOperations.begin() + index);
 
-	for (int32 i = index; i < count; i++) {
+	for (int32 i = index; i < count - 1; i++) {
 		int32 modifiedOperation = fOperations[i].ModifiedOperation();
 		if (modifiedOperation == index)
 			fOperations[i].SetModifiedOperation(-1);

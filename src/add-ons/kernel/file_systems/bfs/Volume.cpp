@@ -41,19 +41,90 @@ disk_super_block::IsMagicValid() const
 }
 
 
+/*!	Returns the first block of a run that is_run_in_volume() accepted. */
+static off_t
+run_block(const disk_super_block& superBlock, const block_run& run)
+{
+	return ((off_t)run.AllocationGroup() << superBlock.AllocationGroupShift())
+		+ run.Start();
+}
+
+
+/*!	Returns whether the run lies within the volume the super block describes.
+	The super block's own values must have been checked before.
+	\param withinGroup Whether the run must also end in its allocation group.
+		The log need not: Volume::Initialize() puts it right after the block
+		bitmap, and lets it run on into the next group.
+*/
+static bool
+is_run_in_volume(const disk_super_block& superBlock, const block_run& run,
+	bool withinGroup = true)
+{
+	int32 shift = superBlock.AllocationGroupShift();
+	uint32 end = (uint32)run.Start() + (withinGroup ? run.Length() : 1);
+	return run.AllocationGroup() >= 0
+		&& run.AllocationGroup() < superBlock.AllocationGroups()
+		&& end <= (1UL << shift)
+		&& run_block(superBlock, run) + run.Length()
+			<= superBlock.NumBlocks();
+}
+
+
 bool
 disk_super_block::IsValid() const
 {
+	// The values are checked before they are used to shift or divide: they
+	// come from the disk. A block holds at least one B+tree node (1024
+	// bytes), and a block_run's start has 16 bits, so an allocation group
+	// cannot have more than 65536 blocks.
 	if (!IsMagicValid()
 		|| (int32)block_size != inode_size
 		|| ByteOrder() != SUPER_BLOCK_FS_LENDIAN
+		|| BlockShift() < 10 || BlockShift() > 16
 		|| (1UL << BlockShift()) != BlockSize()
 		|| AllocationGroups() < 1
 		|| AllocationGroupShift() < 1
-		|| BlocksPerAllocationGroup() < 1
+		|| AllocationGroupShift() > 16
 		|| NumBlocks() < 10
+		|| NumBlocks() > (INT64_MAX >> BlockShift())
 		|| AllocationGroups() != divide_roundup(NumBlocks(),
 			1L << AllocationGroupShift()))
+		return false;
+
+	// the bitmap blocks of a group cover the group's blocks, and no more
+	int32 bitmapBlocksPerGroup = 1;
+	if (AllocationGroupShift() > (int32)BlockShift() + 3)
+		bitmapBlocksPerGroup
+			= 1 << (AllocationGroupShift() - BlockShift() - 3);
+	if (BlocksPerAllocationGroup() < 1
+		|| BlocksPerAllocationGroup() > bitmapBlocksPerGroup)
+		return false;
+
+	// the log and the root and index directories must be on the volume
+	if (!is_run_in_volume(*this, log_blocks, false)
+		|| !is_run_in_volume(*this, root_dir)
+		|| !is_run_in_volume(*this, indices))
+		return false;
+
+	// The block bitmap starts at block 1, and the log follows it: the journal
+	// writes its entries there, past the block cache. The allocator reserves
+	// all blocks up to the end of the log, so the root and index directories
+	// come after it. A volume made with "noindex" has no index directory, and
+	// Volume::Initialize() checks the super block before it creates the root
+	// directory.
+	off_t bitmapBlocks = divide_roundup(NumBlocks(), (int32)BlockSize() * 8);
+	off_t logStart = run_block(*this, log_blocks);
+	off_t logEnd = logStart + log_blocks.Length();
+	if (logStart < 1 + bitmapBlocks
+		|| (!root_dir.IsZero() && run_block(*this, root_dir) < logEnd)
+		|| (!indices.IsZero() && run_block(*this, indices) < logEnd))
+		return false;
+
+	// The journal takes log_start and log_end modulo the log size: it stores
+	// positions in the log, Volume::Initialize() the log's first block. Any
+	// value past the log is damage.
+	if (LogStart() < 0 || LogStart() > logEnd
+		|| LogEnd() < 0 || LogEnd() > logEnd)
 		return false;
 
 	return true;
@@ -328,11 +399,12 @@ status_t
 Volume::ValidateBlockRun(block_run run)
 {
 	if (run.AllocationGroup() < 0
-		|| run.AllocationGroup() > (int32)AllocationGroups()
+		|| run.AllocationGroup() >= (int32)AllocationGroups()
 		|| run.Start() > (1UL << AllocationGroupShift())
 		|| run.length == 0
 		|| uint32(run.Length() + run.Start())
-				> (1UL << AllocationGroupShift())) {
+				> (1UL << AllocationGroupShift())
+		|| !IsValidBlockRange(ToBlock(run), run.Length())) {
 		Panic();
 		FATAL(("*** invalid run(%d,%d,%d)\n", (int)run.AllocationGroup(),
 			run.Start(), run.Length()));

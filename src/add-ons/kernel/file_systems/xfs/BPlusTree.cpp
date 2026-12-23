@@ -21,7 +21,7 @@ TreeDirectory::TreeDirectory(Inode* inode)
 	fOffsetOfSingleDirBlock(-1),
 	fCurMapIndex(0),
 	fOffset(0),
-	fCurBlockNumber(0)
+	fCurBlockNumber((uint32)-1)
 {
 	for (int i = 0; i < MAX_TREE_DEPTH; i++) {
 		fPathForLeaves[i].type = 0;
@@ -291,6 +291,9 @@ status_t
 TreeDirectory::GetAllExtents()
 {
 	xfs_extnum_t noOfExtents = fInode->DataExtentsCount();
+	if (noOfExtents <= 0)
+		return B_BAD_DATA;
+	fCountOfFilledExtents = 0;
 
 	ExtentMapUnwrap* extentsWrapped
 		= new(std::nothrow) ExtentMapUnwrap[noOfExtents];
@@ -311,19 +314,36 @@ TreeDirectory::GetAllExtents()
 	// We should be at the left most leaf node.
 	// This could be a multilevel node type directory
 	uint64 fileSystemBlockNo;
+	// Records that fit in one B+Tree leaf block
+	uint32 maxRecs = (volume->BlockSize() - fInode->SizeOfLongBlock())
+		/ sizeof(ExtentMapUnwrap);
+	// Every leaf holds at least one record, so a longer sibling chain
+	// means the tree is corrupt (or loops).
+	uint32 leavesLeft = noOfExtents + 1;
 	while (1) {
+		if (leavesLeft-- == 0) {
+			fCountOfFilledExtents = 0;
+			return B_BAD_DATA;
+		}
+
 		// Run till you have leaf blocks to checkout
 		char* leafBuffer = fSingleDirBlock;
 		if (!VerifyHeader<LongBlock>((LongBlock*)leafBuffer, leafBuffer, fInode,
 				0, NULL, XFS_BTREE)) {
 			TRACE("Invalid Long Block");
+			fCountOfFilledExtents = 0;
 			return B_BAD_VALUE;
 		}
 
 		uint32 offset = fInode->SizeOfLongBlock();
-		int numRecs = ((LongBlock*)leafBuffer)->NumRecs();
+		uint32 numRecs = ((LongBlock*)leafBuffer)->NumRecs();
+		if (numRecs > maxRecs
+			|| numRecs > (uint32)noOfExtents - fCountOfFilledExtents) {
+			fCountOfFilledExtents = 0;
+			return B_BAD_DATA;
+		}
 
-		for (int i = 0; i < numRecs; i++) {
+		for (uint32 i = 0; i < numRecs; i++) {
 			extentsWrapped[fCountOfFilledExtents].first =
 				*(uint64*)(leafBuffer + offset);
 			extentsWrapped[fCountOfFilledExtents].second =
@@ -340,6 +360,7 @@ TreeDirectory::GetAllExtents()
 		if (read_pos(volume->Device(), readPos, fSingleDirBlock, len)
 				!= len) {
 				ERROR("Extent::FillBlockBuffer(): IO Error");
+				fCountOfFilledExtents = 0;
 				return B_IO_ERROR;
 		}
 	}
@@ -473,7 +494,7 @@ TreeDirectory::Rewind()
 	// Keep the gathered extents, they are still valid
 	fCurMapIndex = 0;
 	fOffset = 0;
-	fCurBlockNumber = 0;
+	fCurBlockNumber = (uint32)-1;
 	return B_OK;
 }
 

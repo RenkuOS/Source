@@ -367,7 +367,9 @@ BFSPartitionHandle::Repair(bool checkOnly)
 				putchar('\n');
 			}
 
-			if ((result.mode & (S_INDEX_DIR | 0777)) == S_INDEX_DIR)
+			if ((result.errors & BFS_COULD_NOT_OPEN) != 0) {
+				// its type is unknown, so it is not counted
+			} else if ((result.mode & (S_INDEX_DIR | 0777)) == S_INDEX_DIR)
 				indices++;
 			else if (result.mode & S_ATTR_DIR)
 				attributeDirectories++;

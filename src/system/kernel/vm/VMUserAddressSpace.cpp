@@ -399,10 +399,12 @@ VMUserAddressSpace::UnreserveAddressRange(addr_t address, size_t size,
 	if (area == NULL)
 		return B_OK;
 
+	// GetIterator() starts behind the area it is given: Next() returns the
+	// area after it.
 	addr_t endAddress = address + size - 1;
 	for (VMUserAreaTree::Iterator it = fAreas.GetIterator(area);
-		(area = it.Next()) != NULL
-			&& area->Base() + area->Size() - 1 <= endAddress;) {
+		area != NULL && area->Base() + area->Size() - 1 <= endAddress;
+		area = it.Next()) {
 
 		if (area->id == RESERVED_AREA_ID) {
 			// remove reserved range
@@ -754,15 +756,27 @@ second_chance:
 						break;
 					}
 
+					const addr_t reservedLimit
+						= std::min(next->Base() + next->Size() - 1, end);
 					if (is_valid_spot(next->Base(), alignedBase, size,
-							std::min(next->Base() + next->Size() - 1, end))) {
+							reservedLimit)) {
 						// The new area will be placed at the end of the
 						// reserved area, and the reserved area will be resized
 						// to make space
 
+						// Keep the base of the reserved area free, as
+						// RESERVED_AVOID_BASE asks, if the area fits behind
+						// it.
+						addr_t lowestBase = align_address(next->Base(),
+							alignment);
+						if (lowestBase == next->Base()
+							&& is_valid_spot(next->Base(),
+								lowestBase + alignment, size, reservedLimit)) {
+							lowestBase += alignment;
+						}
+
 						if (_IsRandomized(addressSpec)) {
-							addr_t alignedNextBase = align_address(next->Base(),
-								alignment);
+							addr_t alignedNextBase = lowestBase;
 
 							addr_t startRange = next->Base() + next->Size();
 							// Unsigned, and kMaxRandomize is 8 MB on 32-bit:
@@ -772,7 +786,7 @@ second_chance:
 							// is then called with a start above its end. The
 							// clamp below is the right answer in that case --
 							// alignedNextBase is a valid start, by the
-							// is_valid_spot() test that guards this branch.
+							// is_valid_spot() tests above.
 							if (startRange < size + kMaxRandomize)
 								startRange = alignedNextBase;
 							else
@@ -791,7 +805,15 @@ second_chance:
 						}
 
 						foundSpot = true;
-						next->SetSize(alignedBase - next->Base());
+						if (alignedBase == next->Base()) {
+							// The area only fits at the base: the rest of the
+							// reserved area follows it. Resizing the reserved
+							// area to 0 would leave it at the base of the new
+							// area, which LookupArea() would then not find.
+							next->SetBase(alignedBase + size);
+							next->SetSize(next->Size() - size);
+						} else
+							next->SetSize(alignedBase - next->Base());
 						area->SetBase(alignedBase);
 						break;
 					}

@@ -651,6 +651,7 @@ DHCPv6Client::_HandleReply(const uint8* packet, ssize_t bytes, uint32 ifIndex)
 			BNetworkInterfaceAddress slot;
 			slot.SetAddress(address);
 			slot.SetMask(mask);
+			slot.SetFlags(IFAF_AUTO_CONFIGURED);
 			status_t status = interface.AddAddress(slot);
 			if (status != B_OK) {
 				syslog(LOG_ERR, "dhcpv6 %s: add address failed: %s\n",

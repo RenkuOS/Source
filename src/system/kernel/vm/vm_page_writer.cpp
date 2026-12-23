@@ -53,6 +53,16 @@
 	// assumed time to write a page (in microseconds) until a device's write
 	// speed has been measured (about 4 MB/s): before that, the quota would not
 	// limit its modified pages at all
+#define PAGE_WRITER_IDLE_PASS_BREAK				250000
+	// how long the page writer rests after it went through its whole queue
+	// and found nothing it can write
+
+// When every write of a queue has failed for this long, those who wait for its
+// quota get an error. The page writer then rests this long between its tries.
+#define PAGE_WRITER_FAILING_LIMIT				(5 * 1000 * 1000)
+#define PAGE_WRITER_FAILING_BREAK				(100 * 1000)
+// The page writer prints failed writes at most this often.
+#define PAGE_WRITER_LOG_INTERVAL				(10 * 1000 * 1000)
 
 ConditionVariable ModifiedPageQueue::sUnderQuotaCondition;
 int64 ModifiedPageQueue::sGlobalModifiedCount = 0;
@@ -105,7 +115,7 @@ public:
 
 	void PrepareNextRun();
 	void AddPage(vm_page* page);
-	uint32 Go();
+	uint32 Go(uint32& _failedPages, status_t& _error);
 
 	void PageWritten(PageWriteTransfer* transfer, status_t status,
 		bool partialTransfer, size_t bytesTransferred);
@@ -269,9 +279,6 @@ PageWriteWrapper::Done(status_t result)
 		// keep trying to write it over and over again. We keep
 		// non-temporary pages in the modified queue, though, so they don't
 		// get lost in the inactive queue.
-		dprintf("PageWriteWrapper: Failed to write page %p: %s\n", fPage,
-			strerror(result));
-
 		fPage->modified = true;
 		if (!fCache->temporary)
 			vm_page_set_state(fPage, PAGE_STATE_MODIFIED);
@@ -395,7 +402,7 @@ PageWriteTransfer::SetStatus(status_t status, size_t transferred)
 	// only succeed if all pages up to the last one have been written fully
 	// and the last page has at least been written partially
 	if (status == B_OK && transferred <= (fPageCount - 1) * B_PAGE_SIZE)
-		status = B_ERROR;
+		status = B_PARTIAL_WRITE;
 
 	fStatus = status;
 }
@@ -417,6 +424,11 @@ PageWriterRun::Init(uint32 maxPages)
 	fWrapperCount = 0;
 	fTransferCount = 0;
 	fPendingTransfers = 0;
+
+	// The writer can start the next batch while the last completion is
+	// still returning from NotifyAll() on another CPU. Reuse the condition
+	// so Add() takes its lock instead of reinitializing a held spinlock.
+	fAllFinishedCondition.Init(this, "page writer wait for I/O");
 
 	fWrappers = new(std::nothrow) PageWriteWrapper[maxPages];
 	fTransfers = new(std::nothrow) PageWriteTransfer[maxPages];
@@ -458,14 +470,19 @@ PageWriterRun::AddPage(vm_page* page)
 
 
 /*!	Writes all pages previously added.
+	\param _failedPages Set to the number of pages whose write failed. Pages
+		of a short write are not counted: the file was cut after we took them.
+	\param _error Set to the error of the last such page.
 	\return The number of pages that could not be written or otherwise handled.
 */
 uint32
-PageWriterRun::Go()
+PageWriterRun::Go(uint32& _failedPages, status_t& _error)
 {
+	_failedPages = 0;
+	_error = B_OK;
+
 	atomic_set(&fPendingTransfers, fTransferCount);
 
-	fAllFinishedCondition.Init(this, "page writer wait for I/O");
 	ConditionVariableEntry waitEntry;
 	fAllFinishedCondition.Add(&waitEntry);
 
@@ -478,15 +495,21 @@ PageWriterRun::Go()
 
 	// mark pages depending on whether they could be written or not
 
-	uint32 failedPages = 0;
+	uint32 unwrittenPages = 0;
 	uint32 wrapperIndex = 0;
 	for (uint32 i = 0; i < fTransferCount; i++) {
 		PageWriteTransfer& transfer = fTransfers[i];
+		const status_t status = transfer.Status();
 		transfer.Cache()->Lock();
 
 		for (uint32 j = 0; j < transfer.PageCount(); j++) {
-			if (!fWrappers[wrapperIndex++].Done(transfer.Status()))
-				failedPages++;
+			if (!fWrappers[wrapperIndex++].Done(status)) {
+				unwrittenPages++;
+				if (status != B_PARTIAL_WRITE) {
+					_failedPages++;
+					_error = status;
+				}
+			}
 		}
 
 		transfer.Cache()->Unlock();
@@ -507,7 +530,7 @@ PageWriterRun::Go()
 		}
 	}
 
-	return failedPages;
+	return unwrittenPages;
 }
 
 
@@ -567,6 +590,10 @@ ModifiedPageQueue::_PageWriter()
 	}
 
 	page_num_t pagesSinceLastSuccessfulWrite = 0;
+	page_num_t failedPagesInARow = 0;
+	uint32 unloggedFailedPages = 0;
+	status_t lastError = B_OK;
+	bigtime_t lastFailureLog = -PAGE_WRITER_LOG_INTERVAL;
 
 	while (fWriterThread >= 0) {
 		if (queue.Count() < kNumPages && sUnderQuotaCondition.EntriesCount() == 0) {
@@ -576,7 +603,25 @@ ModifiedPageQueue::_PageWriter()
 		}
 
 		page_num_t modifiedPages = queue.Count();
+
+		// Print every failed write, also those of runs that wrote some of
+		// their pages (a few bad blocks), but not more than one line every
+		// PAGE_WRITER_LOG_INTERVAL: a disk that is gone fails again and again,
+		// also when writers that cut their files empty the queue in between.
+		// The wait above ends at least every PAGES_FLUSH_DURATION_LOCAL_QUOTA,
+		// so the rest is printed even when no run comes.
+		if (unloggedFailedPages != 0
+			&& system_time() - lastFailureLog >= PAGE_WRITER_LOG_INTERVAL) {
+			dprintf("page writer: failed to write %" B_PRIu32 " pages: %s\n",
+				unloggedFailedPages, strerror(lastError));
+			unloggedFailedPages = 0;
+			lastFailureLog = system_time();
+		}
+
 		if (modifiedPages == 0) {
+			_SetUnwritablePages(0);
+			failedPagesInARow = 0;
+			_SetFailedPages(0);
 			if (!IsOverQuota()) {
 				// If write_modified_page_range() wrote out pages, or if
 				// modified pages were discarded, there could be waiters.
@@ -619,6 +664,10 @@ ModifiedPageQueue::_PageWriter()
 #endif
 
 		page_num_t maxPagesToSee = modifiedPages;
+
+		// pages we cannot write as long as their vnode is on its way out
+		page_num_t unwritablePages = 0;
+		VMCache* unwritableCache = NULL;
 
 		while (numPages < kNumPages && maxPagesToSee > 0) {
 			vm_page *page = next_modified_page(queue, maxPagesToSee);
@@ -676,11 +725,15 @@ ModifiedPageQueue::_PageWriter()
 			}
 
 			// We need our own reference to the store, as it might currently be
-			// destroyed.
-			if (cache->AcquireUnreferencedStoreRef() != B_OK) {
+			// destroyed. Then the page stays where it is: whoever frees the
+			// vnode writes the page or drops it. That can take as long as a
+			// file system lock is waited for, so such pages are counted (and
+			// their vnode is asked for once only in a row of them).
+			if (cache == unwritableCache
+				|| cache->AcquireUnreferencedStoreRef() != B_OK) {
 				DEBUG_PAGE_ACCESS_END(page);
-				cacheLocker.Unlock();
-				thread_yield();
+				unwritableCache = cache;
+				unwritablePages++;
 				continue;
 			}
 
@@ -719,12 +772,31 @@ ModifiedPageQueue::_PageWriter()
 #ifdef TRACE_VM_PAGE_WRITER
 		pageCollectionTime += system_time();
 #endif
-		if (numPages == 0)
+		// What cannot be written does not count against the quota. (A run
+		// that got full did not see the whole queue: then this is the least
+		// there is.)
+		_SetUnwritablePages(unwritablePages);
+
+		if (numPages == 0) {
+			// Through the whole queue, and no page in it can be written now:
+			// they are busy (being written by someone else) or belong to
+			// vnodes that are being freed. With kNumPages or more of them we
+			// would be back here at once, and go round at full speed for as
+			// long as that takes. That is forever if what keeps the pages
+			// waits for someone who waits for the quota, and the page writers
+			// keep the CPUs from the threads that could end it. Tell those
+			// who wait for the quota, and rest.
+			if (!IsOverQuota())
+				sUnderQuotaCondition.NotifyAll();
+			snooze(PAGE_WRITER_IDLE_PASS_BREAK);
 			continue;
+		}
 
 		// write pages to disk and do all the cleanup
 		bigtime_t runStart = system_time();
-		uint32 failedPages = run.Go();
+		uint32 failedPages;
+		status_t error;
+		uint32 unwrittenPages = run.Go(failedPages, error);
 
 #ifdef TRACE_VM_PAGE_WRITER
 		// debug output only...
@@ -744,20 +816,42 @@ ModifiedPageQueue::_PageWriter()
 		}
 #endif
 
-		if (failedPages == numPages)
+		if (unwrittenPages == numPages)
 			pagesSinceLastSuccessfulWrite += modifiedPages - maxPagesToSee;
 		else
 			pagesSinceLastSuccessfulWrite = 0;
 
-		if (failedPages == 0 && numPages >= 8) {
+		if (unwrittenPages == 0 && numPages >= 8) {
 			// At least 1 us: a device writing into its cache could measure
 			// 0, and a queue with an estimate of 0 would never wait
 			fLastAveragePageWriteDuration
 				= max_c((system_time() - runStart) / numPages, 1);
 		}
 
-		if (!IsOverQuota())
+		// (printed at the top of the loop)
+		if (failedPages != 0) {
+			unloggedFailedPages += failedPages;
+			lastError = error;
+		}
+
+		if (failedPages != 0 && unwrittenPages == numPages) {
+			// (the same pages may fail again and again: count them once)
+			failedPagesInARow = min_c(failedPagesInARow + failedPages,
+				max_c(modifiedPages, numPages));
+		} else {
+			// Something was written, or nothing failed (the short writes
+			// of a file that was cut): the device works.
+			failedPagesInARow = 0;
+		}
+		_SetFailedPages(failedPagesInARow);
+
+		const bool failing = _IsFailing();
+		if (failing || !IsOverQuota())
 			sUnderQuotaCondition.NotifyAll();
+
+		// The device may be gone for good: don't keep a CPU busy with it.
+		if (failing)
+			snooze(PAGE_WRITER_FAILING_BREAK);
 	}
 
 	return B_OK;
@@ -813,6 +907,8 @@ vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 
 	int32 nextWrapper = 0;
 	int32 usedWrappers = 0;
+	uint32 failedPages = 0;
+	status_t error = B_OK;
 
 	PageWriteTransfer transfer;
 	bool transferEmpty = true;
@@ -872,8 +968,14 @@ vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 		status_t status = transfer.Schedule(0);
 		cache->Lock();
 
-		for (int32 i = 0; i < usedWrappers; i++)
-			wrappers[i]->Done(status);
+		for (int32 i = 0; i < usedWrappers; i++) {
+			// (a short write is no error of the disk: the file was cut after we
+			// took its pages, and those behind its new end are about to go)
+			if (!wrappers[i]->Done(status) && status != B_PARTIAL_WRITE) {
+				failedPages++;
+				error = status;
+			}
+		}
 
 		usedWrappers = 0;
 
@@ -899,6 +1001,11 @@ vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 		// in the cache any more (no cache, maybe freed) would be written
 		// next. Look the position up again.
 		it = cache->pages.GetIterator(nextOffset, true, true);
+	}
+
+	if (failedPages != 0) {
+		dprintf("vm_page_write_modified_page_range: failed to write %" B_PRIu32
+			" pages of cache %p: %s\n", failedPages, cache, strerror(error));
 	}
 
 	if (wrapperPool != stackWrappersPool) {
@@ -979,7 +1086,7 @@ ModifiedPageQueue::~ModifiedPageQueue()
 	atomic_add64(&sGlobalModifiedCount, -fLastReportedModifiedCount);
 	atomic_add64(&sGlobalEstimatedWriteDuration,
 		-fLastReportedEstimatedWriteDuration);
-	if (fLastReportedModifiedCount != 0)
+	if (fLastReportedEstimatedWriteDuration != 0)
 		atomic_add(&sActiveQueueCount, -1);
 	fLastReportedModifiedCount = 0;
 	fLastReportedEstimatedWriteDuration = 0;
@@ -1008,16 +1115,50 @@ ModifiedPageQueue::StartWriter(const char* name)
 }
 
 
+void
+ModifiedPageQueue::_SetUnwritablePages(page_num_t count)
+{
+	InterruptsSpinLocker _(fLock);
+	fUnwritablePages = count;
+}
+
+
+/*!	Whether writing out the queue's pages, and \a additionalPages more, is
+	estimated to take longer than the quota allows.
+
+	Only pages the page writer can write count: those it found it cannot
+	(their vnode is being freed) leave the queue when someone else is done
+	with them, and that someone may be waiting, directly or not, for a thread
+	that waits for the quota with a file system lock held.
+
+	For the same reason a queue with nothing it can write is never over the
+	quota, whatever \a additionalPages come to: it holds no share of what
+	can be written, and waiting would not make its writer write anything.
+*/
 bool
 ModifiedPageQueue::IsOverQuota(page_num_t additionalPages)
 {
 	InterruptsSpinLocker _(fLock);
 
-	bigtime_t estimatedWriteDuration = (fCount * fLastAveragePageWriteDuration);
+	// (fUnwritablePages is from the page writer's last pass: since then
+	// pages it could not write may have left the queue and new ones come in.
+	// Until its next pass, up to fCount pages count as unwritable, which can
+	// include new ones it could write in place of ones that left.)
+	if (fUnwritablePages > fCount)
+		fUnwritablePages = fCount;
+	const page_num_t writablePages = fCount - fUnwritablePages;
+
+	// (fLastAveragePageWriteDuration is at least 1: the estimate is 0 only
+	// when there is nothing to write)
+	bigtime_t estimatedWriteDuration
+		= writablePages * fLastAveragePageWriteDuration;
 	if ((int64)fCount != fLastReportedModifiedCount
 			|| estimatedWriteDuration != fLastReportedEstimatedWriteDuration) {
-		if ((fCount == 0) != (fLastReportedModifiedCount == 0))
-			atomic_add(&sActiveQueueCount, fCount != 0 ? 1 : -1);
+		if ((estimatedWriteDuration == 0)
+				!= (fLastReportedEstimatedWriteDuration == 0)) {
+			atomic_add(&sActiveQueueCount,
+				estimatedWriteDuration != 0 ? 1 : -1);
+		}
 		atomic_add64(&sGlobalModifiedCount, fCount - fLastReportedModifiedCount);
 		fLastReportedModifiedCount = fCount;
 
@@ -1025,6 +1166,9 @@ ModifiedPageQueue::IsOverQuota(page_num_t additionalPages)
 			estimatedWriteDuration - fLastReportedEstimatedWriteDuration);
 		fLastReportedEstimatedWriteDuration = estimatedWriteDuration;
 	}
+
+	if (writablePages == 0)
+		return false;
 
 	bigtime_t additionalPagesDuration = fLastAveragePageWriteDuration * additionalPages;
 	if ((estimatedWriteDuration + additionalPagesDuration)
@@ -1042,6 +1186,35 @@ ModifiedPageQueue::IsOverQuota(page_num_t additionalPages)
 	int32 activeQueues = max_c(atomic_get(&sActiveQueueCount), 1);
 	return (estimatedWriteDuration + additionalPagesDuration) * activeQueues
 		>= globalDuration;
+}
+
+
+/*!	Sets how many pages could not be written since the last one that could.
+*/
+void
+ModifiedPageQueue::_SetFailedPages(page_num_t count)
+{
+	InterruptsSpinLocker _(fLock);
+
+	if (count != 0 && fFailedPages == 0)
+		fFailingSince = system_time();
+	fFailedPages = count;
+}
+
+
+/*!	Returns whether the queue cannot be written back: nothing could be
+	written for a while, and that is true for most of its pages. A few bad
+	pages that were there alone must not fail the writes of the many that
+	follow them.
+*/
+bool
+ModifiedPageQueue::_IsFailing()
+{
+	InterruptsSpinLocker _(fLock);
+	// (pages that are not even tried cannot fail, see _SetUnwritablePages())
+	const page_num_t triedPages = fCount - min_c(fUnwritablePages, fCount);
+	return fFailedPages != 0 && fFailedPages >= triedPages / 2
+		&& system_time() - fFailingSince >= PAGE_WRITER_FAILING_LIMIT;
 }
 
 
@@ -1063,6 +1236,12 @@ ModifiedPageQueue::WaitIfOverQuota(page_num_t additionalPages,
 			return B_OK;
 
 		fPageWriterCondition.WakeUp();
+
+		// The queue will not shrink as long as no page can be written (its
+		// device was unplugged, for example). Waiting for it would never end.
+		if (_IsFailing())
+			return B_IO_ERROR;
+
 		status_t status = waitEntry.Wait(flags, timeout);
 		if (status != B_OK)
 			return status;

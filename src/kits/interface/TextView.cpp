@@ -3070,13 +3070,19 @@ text_run_array*
 BTextView::UnflattenRunArray(const void* data, size_t dataSize, int32* _size)
 {
 	CALLED();
-	flattened_text_run_array* array = (flattened_text_run_array*)data;
+	// The data need not be aligned: in a STXT stream the runs follow the
+	// text, at any offset. Copy each part out before reading it, as some
+	// CPUs (ARM) fault on unaligned float and multiple-word loads.
+	const uint8* bytes = (const uint8*)data;
 	const size_t headerSize = sizeof(flattened_text_run_array)
 		- sizeof(flattened_text_run);
+	flattened_text_run_array array;
+	if (dataSize >= headerSize)
+		memcpy(&array, bytes, headerSize);
 
 	if (dataSize < headerSize
-		|| B_BENDIAN_TO_HOST_INT32(array->magic) != kFlattenedTextRunArrayMagic
-		|| B_BENDIAN_TO_HOST_INT32(array->version)
+		|| B_BENDIAN_TO_HOST_INT32(array.magic) != kFlattenedTextRunArrayMagic
+		|| B_BENDIAN_TO_HOST_INT32(array.version)
 			!= kFlattenedTextRunArrayVersion) {
 		if (_size)
 			*_size = 0;
@@ -3084,7 +3090,7 @@ BTextView::UnflattenRunArray(const void* data, size_t dataSize, int32* _size)
 		return NULL;
 	}
 
-	int32 count = B_BENDIAN_TO_HOST_INT32(array->count);
+	int32 count = B_BENDIAN_TO_HOST_INT32(array.count);
 	if (count < 0 || (size_t)count
 			> (dataSize - headerSize) / sizeof(flattened_text_run)) {
 		if (_size)
@@ -3098,15 +3104,18 @@ BTextView::UnflattenRunArray(const void* data, size_t dataSize, int32* _size)
 		return NULL;
 
 	for (int32 i = 0; i < count; i++) {
-		runArray->runs[i].offset = B_BENDIAN_TO_HOST_INT32(
-			array->styles[i].offset);
+		flattened_text_run run;
+		memcpy(&run, bytes + headerSize + i * sizeof(flattened_text_run),
+			sizeof(flattened_text_run));
+
+		runArray->runs[i].offset = B_BENDIAN_TO_HOST_INT32(run.offset);
 
 		// The names in the data might not be terminated.
 		font_family family;
 		font_style style;
-		memcpy(family, array->styles[i].family, sizeof(family));
+		memcpy(family, run.family, sizeof(family));
 		family[sizeof(family) - 1] = '\0';
-		memcpy(style, array->styles[i].style, sizeof(style));
+		memcpy(style, run.style, sizeof(style));
 		style[sizeof(style) - 1] = '\0';
 
 		// Set family and style independently from each other, so that
@@ -3115,20 +3124,20 @@ BTextView::UnflattenRunArray(const void* data, size_t dataSize, int32* _size)
 		runArray->runs[i].font.SetFamilyAndStyle(NULL, style);
 
 		runArray->runs[i].font.SetSize(B_BENDIAN_TO_HOST_FLOAT(
-			array->styles[i].size));
+			run.size));
 		runArray->runs[i].font.SetShear(B_BENDIAN_TO_HOST_FLOAT(
-			array->styles[i].shear));
+			run.shear));
 
-		uint16 face = B_BENDIAN_TO_HOST_INT16(array->styles[i].face);
+		uint16 face = B_BENDIAN_TO_HOST_INT16(run.face);
 		if (face != B_REGULAR_FACE) {
 			// Be's version doesn't seem to set this correctly
 			runArray->runs[i].font.SetFace(face);
 		}
 
-		runArray->runs[i].color.red = array->styles[i].red;
-		runArray->runs[i].color.green = array->styles[i].green;
-		runArray->runs[i].color.blue = array->styles[i].blue;
-		runArray->runs[i].color.alpha = array->styles[i].alpha;
+		runArray->runs[i].color.red = run.red;
+		runArray->runs[i].color.green = run.green;
+		runArray->runs[i].color.blue = run.blue;
+		runArray->runs[i].color.alpha = run.alpha;
 	}
 
 	return runArray;

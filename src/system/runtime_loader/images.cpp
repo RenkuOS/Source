@@ -273,22 +273,28 @@ delete_image(image_t* image)
 void
 put_image(image_t* image)
 {
-	// If all references to the image are gone, add it to the disposable list
-	// and remove all dependencies
-
+	// If all references to the image are gone, move it to the disposable list.
+	// Dependencies are released by put_image_dependencies() after the image's
+	// termination functions have run so they stay mapped during teardown.
 	if (atomic_add(&image->ref_count, -1) == 1) {
 		dequeue_image(&sLoadedImages, image);
 		enqueue_image(&sDisposableImages, image);
 		sLoadedImageCount--;
+	}
+}
 
-		// If the image wasn't fully loaded, its NEEDED may be incomplete.
-		if (image->needed == NULL)
-			image->num_needed = 0;
-		for (size_t i = 0; i < image->num_needed; i++) {
-			if (image->needed[i] == NULL)
-				continue;
-			put_image(image->needed[i]);
-		}
+
+void
+put_image_dependencies(image_t* image)
+{
+	// If the image wasn't fully loaded, its NEEDED may be incomplete.
+	if (image->needed == NULL)
+		return;
+
+	for (size_t i = 0; i < image->num_needed; i++) {
+		if (image->needed[i] == NULL)
+			continue;
+		put_image(image->needed[i]);
 	}
 }
 

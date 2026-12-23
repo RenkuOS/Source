@@ -30,12 +30,42 @@
 #define FLOW(x...)
 //#define FLOW(x...) dprintf(x)
 
+#define PCI_MAX_ENUMERATION_DEPTH 16
+
 
 PCI *gPCI;
 
 #if defined(__i386__) || defined(__x86_64__)
 static spinlock sEarlyConfigAccessLock = B_SPINLOCK_INITIALIZER;
 #endif
+
+
+static inline bool
+bus_number_used(const uint32 *usedBuses, uint32 bus)
+{
+	return (usedBuses[bus / 32] & (1UL << (bus % 32))) != 0;
+}
+
+
+static inline void
+mark_bus_number_used(uint32 *usedBuses, uint32 bus)
+{
+	usedBuses[bus / 32] |= 1UL << (bus % 32);
+}
+
+
+struct bridge_bus_windows {
+	bool present[256];
+	uint8 subordinate[256];
+};
+
+
+static bool
+is_valid_bridge_bus_window(uint8 bus, uint8 secondaryBus,
+	uint8 subordinateBus)
+{
+	return secondaryBus > bus && secondaryBus <= subordinateBus;
+}
 
 
 // #pragma mark bus manager exports
@@ -604,7 +634,15 @@ void
 PCI::InitBus(PCIBus *bus)
 {
 	if (fBusEnumeration) {
-		_EnumerateBus(bus->domain, 0);
+		_EnumerateBus(bus->domain, 0, NULL, 0,
+			_GetDomainData(bus->domain)->end_bus);
+	} else {
+		bridge_bus_windows windows = {};
+		if (_ScanBridgeTopology(bus->domain, 0, false, &windows)) {
+			dprintf("PCI: firmware left PCI bridges unassigned or circular, "
+				"repairing bus assignments\n");
+			_ScanBridgeTopology(bus->domain, 0, true, &windows);
+		}
 	}
 
 	if (1) {
@@ -785,6 +823,14 @@ PCI::InitDomainData(domain_data &data)
 
 	status = ctrl->get_max_bus_devices(ctrlCookie, &count);
 	data.max_bus_devices = (status == B_OK) ? count : 0;
+	data.start_bus = 0;
+	data.end_bus = 0xff;
+	if (ctrl->get_bus_range != NULL
+		&& ctrl->get_bus_range(ctrlCookie, &data.start_bus, &data.end_bus) == B_OK
+		&& data.start_bus > data.end_bus) {
+		data.start_bus = 0;
+		data.end_bus = 0xff;
+	}
 
 	pci_resource_range range;
 	for (uint32 j = 0; ctrl->get_range(ctrlCookie, j, &range) >= B_OK; j++)
@@ -867,8 +913,173 @@ PCI::_GetNthInfo(PCIBus *bus, long *currentIndex, long wantIndex,
 }
 
 
+bool
+PCI::_ScanBridgeTopology(uint8 domain, uint8 bus, bool assignInvalid,
+	bridge_bus_windows *windows)
+{
+	uint8 busQueue[256];
+	uint8 parentBus[256];
+	uint8 parentDevice[256];
+	uint8 parentFunction[256];
+	bool hasParent[256] = {};
+	uint32 queuedBuses[8] = {};
+	int queueHead = 0;
+	int queueTail = 0;
+	bool invalidTopology = false;
+
+	busQueue[queueTail++] = bus;
+	mark_bus_number_used(queuedBuses, bus);
+
+	while (queueHead < queueTail) {
+		uint8 currentBus = busQueue[queueHead++];
+		int maxBusDevices = _GetDomainData(domain)->max_bus_devices;
+
+		for (int dev = 0; dev < maxBusDevices; dev++) {
+			uint16 vendorID = ReadConfig(domain, currentBus, dev, 0,
+				PCI_vendor_id, 2);
+			if (vendorID == 0xffff)
+				continue;
+
+			int numFunctions = _NumFunctions(domain, currentBus, dev);
+			for (int function = 0; function < numFunctions; function++) {
+				uint16 deviceID = ReadConfig(domain, currentBus, dev, function,
+					PCI_device_id, 2);
+				if (deviceID == 0xffff)
+					continue;
+
+				uint8 baseClass = ReadConfig(domain, currentBus, dev, function,
+					PCI_class_base, 1);
+				uint8 subClass = ReadConfig(domain, currentBus, dev, function,
+					PCI_class_sub, 1);
+				uint8 headerType = ReadConfig(domain, currentBus, dev, function,
+					PCI_header_type, 1) & PCI_header_type_mask;
+				if (baseClass != PCI_bridge || subClass != PCI_pci
+					|| headerType != PCI_header_type_PCI_to_PCI_bridge) {
+					continue;
+				}
+
+				uint8 secondaryBus = ReadConfig(domain, currentBus, dev,
+					function, PCI_secondary_bus, 1);
+				uint8 subordinateBus = ReadConfig(domain, currentBus, dev,
+					function, PCI_subordinate_bus, 1);
+				bool valid = is_valid_bridge_bus_window(currentBus,
+					secondaryBus, subordinateBus);
+				bool duplicate = bus_number_used(queuedBuses, secondaryBus);
+				if (valid && duplicate)
+					valid = false;
+
+				if (!valid) {
+					invalidTopology = true;
+					if (!assignInvalid) {
+						dprintf("PCI: bridge %u:%u:%u has invalid bus window "
+							"[%u-%u] on bus %u\n", currentBus, dev, function,
+							secondaryBus, subordinateBus, currentBus);
+						continue;
+					}
+
+					uint8 limit = _GetDomainData(domain)->end_bus;
+					uint8 walkBus = currentBus;
+					for (int level = 0; level < 256 && hasParent[walkBus];
+							level++) {
+						uint8 ancestorSubordinate = ReadConfig(domain,
+							parentBus[walkBus], parentDevice[walkBus],
+							parentFunction[walkBus], PCI_subordinate_bus, 1);
+						if (ancestorSubordinate < limit)
+							limit = ancestorSubordinate;
+						walkBus = parentBus[walkBus];
+					}
+
+					uint32 unavailableBuses[8] = {};
+					if (windows != NULL) {
+						for (uint32 secondary = 1; secondary < 256;
+								secondary++) {
+							if (!windows->present[secondary])
+								continue;
+							uint8 end = windows->subordinate[secondary];
+							if (secondary <= currentBus && currentBus <= end)
+								continue;
+							for (uint32 number = secondary; number <= end;
+									number++) {
+								mark_bus_number_used(unavailableBuses, number);
+							}
+						}
+					}
+
+					uint32 childBusNumber = (uint32)currentBus + 1;
+					while (childBusNumber <= limit
+							&& bus_number_used(unavailableBuses, childBusNumber)) {
+						childBusNumber++;
+					}
+
+					uint32 availableEnd = childBusNumber;
+					while (availableEnd < limit
+							&& !bus_number_used(unavailableBuses, availableEnd + 1)) {
+						availableEnd++;
+					}
+
+					if (childBusNumber > limit || childBusNumber > 0xff) {
+						dprintf("PCI: no unused bus number inside bridge ancestors "
+							"for bridge %u:%u:%u\n", currentBus, dev, function);
+						continue;
+					}
+
+					uint8 childBus = (uint8)childBusNumber;
+					uint16 command = ReadConfig(domain, currentBus, dev,
+						function, PCI_command, 2);
+					WriteConfig(domain, currentBus, dev, function, PCI_command,
+						2, command & ~(PCI_command_io | PCI_command_memory
+							| PCI_command_master));
+					WriteConfig(domain, currentBus, dev, function,
+						PCI_primary_bus, 1, currentBus);
+					WriteConfig(domain, currentBus, dev, function,
+						PCI_secondary_bus, 1, childBus);
+					WriteConfig(domain, currentBus, dev, function,
+						PCI_subordinate_bus, 1, (uint8)availableEnd);
+					WriteConfig(domain, currentBus, dev, function, PCI_command,
+						2, command);
+
+					uint8 lastUsedBus = childBus;
+					_EnumerateBus(domain, childBus, &lastUsedBus, 0,
+						(uint8)availableEnd);
+					WriteConfig(domain, currentBus, dev, function,
+						PCI_subordinate_bus, 1, lastUsedBus);
+
+					if (windows != NULL) {
+						windows->present[childBus] = true;
+						windows->subordinate[childBus] = lastUsedBus;
+					}
+
+					dprintf("PCI: assigned bus window [%u-%u] to bridge "
+						"%u:%u:%u within available range [%u-%u]\n", childBus,
+						lastUsedBus, currentBus, dev, function, childBus,
+						(uint8)availableEnd);
+					continue;
+				}
+
+				if (windows != NULL) {
+					windows->present[secondaryBus] = true;
+					windows->subordinate[secondaryBus] = subordinateBus;
+				}
+
+				if (queueTail >= 256)
+					return true;
+				mark_bus_number_used(queuedBuses, secondaryBus);
+				busQueue[queueTail++] = secondaryBus;
+				parentBus[secondaryBus] = currentBus;
+				parentDevice[secondaryBus] = dev;
+				parentFunction[secondaryBus] = function;
+				hasParent[secondaryBus] = true;
+			}
+		}
+	}
+
+	return invalidTopology;
+}
+
+
 void
-PCI::_EnumerateBus(uint8 domain, uint8 bus, uint8 *subordinateBus)
+PCI::_EnumerateBus(uint8 domain, uint8 bus, uint8 *subordinateBus,
+	uint8 depth, uint8 maxBus)
 {
 	TRACE(("PCI: EnumerateBus: domain %u, bus %u\n", domain, bus));
 
@@ -963,17 +1174,24 @@ PCI::_EnumerateBus(uint8 domain, uint8 bus, uint8 *subordinateBus)
 			TRACE(("PCI: configuring PCI-PCI bridge: domain %u, bus %u, dev %u, func %u\n",
 				domain, bus, dev, function));
 
+			if (lastUsedBusNumber == 0xff || lastUsedBusNumber >= maxBus) {
+				dprintf("PCI: no bus number available for bridge %u:%u:%u\n",
+					bus, dev, function);
+				continue;
+			}
+
+			if (depth >= PCI_MAX_ENUMERATION_DEPTH) {
+				dprintf("PCI: enumeration depth limit reached at bridge %u:%u:%u\n",
+					bus, dev, function);
+				continue;
+			}
+
 			// open Scheunentor for enumerating the bus behind the bridge
 			WriteConfig(domain, bus, dev, function, PCI_primary_bus, 1, bus);
 			WriteConfig(domain, bus, dev, function, PCI_secondary_bus, 1,
 				lastUsedBusNumber + 1);
-			WriteConfig(domain, bus, dev, function, PCI_subordinate_bus, 1, 255);
-
-			// enable decoding (too early here?)
-			uint16 pcicmd;
-			pcicmd = ReadConfig(domain, bus, dev, function, PCI_command, 2);
-			pcicmd |= PCI_command_io | PCI_command_memory | PCI_command_master;
-			WriteConfig(domain, bus, dev, function, PCI_command, 2, pcicmd);
+			WriteConfig(domain, bus, dev, function, PCI_subordinate_bus, 1,
+				maxBus);
 
 			TRACE(("PCI: probing settings: pcicmd %04" B_PRIx32 ", primary-bus "
 				"%" B_PRIu32 ", secondary-bus %" B_PRIu32 ", subordinate-bus "
@@ -984,7 +1202,8 @@ PCI::_EnumerateBus(uint8 domain, uint8 bus, uint8 *subordinateBus)
 				ReadConfig(domain, bus, dev, function, PCI_subordinate_bus, 1)));
 
 			// enumerate bus
-			_EnumerateBus(domain, lastUsedBusNumber + 1, &lastUsedBusNumber);
+			_EnumerateBus(domain, lastUsedBusNumber + 1, &lastUsedBusNumber,
+				depth + 1, maxBus);
 
 			// close Scheunentor
 			WriteConfig(domain, bus, dev, function, PCI_subordinate_bus, 1, lastUsedBusNumber);
@@ -1058,6 +1277,15 @@ PCI::_FixupDevices(uint8 domain, uint8 bus)
 
 			int busBehindBridge = ReadConfig(domain, bus, dev, function,
 				PCI_secondary_bus, 1);
+			int subordinateBus = ReadConfig(domain, bus, dev, function,
+				PCI_subordinate_bus, 1);
+			if (!is_valid_bridge_bus_window(bus, busBehindBridge,
+					subordinateBus)) {
+				dprintf("PCI: FixupDevices: ignoring bridge %u:%u:%u with invalid "
+					"bus window [%u-%u]\n", bus, dev, function, busBehindBridge,
+					subordinateBus);
+				continue;
+			}
 
 			TRACE(("PCI: FixupDevices: checking bus %d behind %04x:%04x\n",
 				busBehindBridge, vendorId, deviceId));
@@ -1178,6 +1406,39 @@ PCI::ClearDeviceStatus(PCIBus *bus, bool dumpStatus)
 }
 
 
+static bool
+bridge_memory_window_empty(const PCIDev* dev)
+{
+	uint32 base = (uint32)(dev->info.u.h1.memory_base & 0xfff0) << 16;
+	uint32 limit = (uint32)(dev->info.u.h1.memory_limit & 0xfff0) << 16;
+	return base == 0 || base > limit;
+}
+
+
+static bool
+bridge_prefetchable_memory_window_empty(const PCIDev* dev)
+{
+	uint64 base = (((uint64)dev->info.u.h1.prefetchable_memory_base
+			& 0xfff0) << 16)
+		| (((uint64)dev->info.u.h1.prefetchable_memory_base_upper32) << 32);
+	uint64 limit = (((uint64)dev->info.u.h1.prefetchable_memory_limit
+			& 0xfff0) << 16)
+		| ((uint64)dev->info.u.h1.prefetchable_memory_limit_upper32 << 32);
+	return base == 0 || base > limit;
+}
+
+
+static bool
+bridge_io_window_empty(const PCIDev* dev)
+{
+	uint32 base = (((uint32)(dev->info.u.h1.io_base & 0xf0)) << 8)
+		| (((uint32)dev->info.u.h1.io_base_upper16) << 16);
+	uint32 limit = (((uint32)(dev->info.u.h1.io_limit & 0xf0)) << 8)
+		| (((uint32)dev->info.u.h1.io_limit_upper16) << 16);
+	return base == 0 || base > limit;
+}
+
+
 void
 PCI::_ReserveBARs(PCIBus *bus)
 {
@@ -1238,10 +1499,10 @@ PCI::_ReserveBARs(PCIBus *bus)
 				| (((uint32)dev->info.u.h1.io_limit_upper16) << 16)))
 				+ 0xfff;
 			uint32 ioSize = ioLimit + 1 - ioBase;
-			// base > limit means the register was not programmed (no memory
-			// was assigned by system firmware), so there is nothing to reserve.
-			// Same for memory and prefetchable memory below.
-			if (ioLimit > ioBase) {
+			// Unprogrammed windows either have base > limit or remain zeroed.
+			// Use the same emptiness test as the window-assignment path, so
+			// a zeroed window is not both reserved here and replaced later.
+			if (!bridge_io_window_empty(dev)) {
 				pci_resource_range range = {};
 				if (dev->parent->io_window.ReserveResource(ioBase, ioSize, range) == B_OK)
 					dev->child->io_window.FreeResource(range);
@@ -1251,30 +1512,330 @@ PCI::_ReserveBARs(PCIBus *bus)
 			uint32 memLimit = (((uint32)(dev->info.u.h1.memory_limit & 0xfff0)) << 16)
 				+ 0xfffff;
 			uint32 memSize = memLimit + 1 - memBase;
-			if (memLimit > memBase) {
+			if (!bridge_memory_window_empty(dev)) {
 				pci_resource_range range = {};
 				if (dev->parent->memory_window.ReserveResource(
-						memBase, memSize, range) == B_OK)
+						memBase, memSize, range) == B_OK) {
+					range.address_type &= ~PCI_address_prefetchable;
 					dev->child->memory_window.FreeResource(range);
+				}
 			}
 
-			uint64 prefetchBase = (((uint64)dev->info.u.h1.prefetchable_memory_base & 0xfff0) << 16)
+			uint64 prefetchBase = (((uint64)dev->info.u.h1.prefetchable_memory_base
+					& 0xfff0) << 16)
 				| (((uint64)dev->info.u.h1.prefetchable_memory_base_upper32) << 32);
-			uint64 prefetchLimit =
-				((((uint64)dev->info.u.h1.prefetchable_memory_limit & 0xfff0) << 16)
+			uint64 prefetchLimit = ((((uint64)dev->info.u.h1.prefetchable_memory_limit
+					& 0xfff0) << 16)
 				| ((uint64)dev->info.u.h1.prefetchable_memory_limit_upper32 << 32))
 				+ 0xfffff;
 			uint64 prefetchSize = prefetchLimit + 1 - prefetchBase;
-			if (prefetchLimit > prefetchBase) {
+			if (!bridge_prefetchable_memory_window_empty(dev)) {
 				pci_resource_range range = {};
 				if (dev->parent->memory_window.ReserveResource(
-						prefetchBase, prefetchSize, range) == B_OK)
+						prefetchBase, prefetchSize, range) == B_OK) {
+					range.address_type |= PCI_address_prefetchable;
 					dev->child->memory_window.FreeResource(range);
+				}
 			}
 
 			_ReserveBARs(dev->child);
 		}
 	}
+}
+
+
+static const uint64 kBridgeMemoryAlignment = 1ULL << 20;
+static const uint64 kBridgeIOAlignment = 1ULL << 12;
+
+
+static void
+add_bridge_requirement(uint64 &totalSize, uint64 &maxAlignment, uint64 size,
+	uint64 alignment, bool &overflow)
+{
+	if (overflow)
+		return;
+
+	uint64 mask = alignment - 1;
+	uint64 padding = (alignment - (totalSize & mask)) & mask;
+	if (~0ULL - totalSize < padding
+		|| ~0ULL - totalSize - padding < size) {
+		overflow = true;
+		totalSize = ~0ULL;
+		return;
+	}
+
+	totalSize += padding + size;
+	if (alignment > maxAlignment)
+		maxAlignment = alignment;
+}
+
+
+static bool
+round_up_to_alignment(uint64 value, uint64 alignment, uint64 &result)
+{
+	uint64 mask = alignment - 1;
+	if (~0ULL - value < mask)
+		return false;
+
+	result = (value + mask) & ~mask;
+	return true;
+}
+
+
+// Compute the bridge window size and base alignment needed for all
+// unassigned BARs below a bus. Resources are laid out in the same preorder
+// in which _AssignBARs() will later allocate them. Nested bridge windows
+// are included as single naturally aligned resources.
+void
+PCI::_ComputeBridgeRequirements(PCIBus *bus,
+	PCIBridgeResourceRequirements &requirements)
+{
+	requirements.memorySize = 0;
+	requirements.memoryAlignment = kBridgeMemoryAlignment;
+	requirements.ioSize = 0;
+	requirements.ioAlignment = kBridgeIOAlignment;
+	requirements.overflow = false;
+
+	for (PCIDev* dev = bus->child; dev; dev = dev->next) {
+		if (dev->child != NULL) {
+			PCIBridgeResourceRequirements childRequirements;
+			_ComputeBridgeRequirements(dev->child, childRequirements);
+			if (childRequirements.overflow)
+				requirements.overflow = true;
+
+			if (childRequirements.memorySize != 0
+				&& bridge_memory_window_empty(dev)) {
+				uint64 windowSize;
+				if (!round_up_to_alignment(childRequirements.memorySize,
+						kBridgeMemoryAlignment, windowSize)) {
+					requirements.overflow = true;
+				} else {
+					add_bridge_requirement(requirements.memorySize,
+						requirements.memoryAlignment, windowSize,
+						childRequirements.memoryAlignment,
+						requirements.overflow);
+				}
+			}
+
+			if (childRequirements.ioSize != 0
+				&& bridge_io_window_empty(dev)) {
+				uint64 windowSize;
+				if (!round_up_to_alignment(childRequirements.ioSize,
+						kBridgeIOAlignment, windowSize)) {
+					requirements.overflow = true;
+				} else {
+					add_bridge_requirement(requirements.ioSize,
+						requirements.ioAlignment, windowSize,
+						childRequirements.ioAlignment,
+						requirements.overflow);
+				}
+			}
+			continue;
+		}
+
+		if ((dev->info.header_type & PCI_header_type_mask)
+				!= PCI_header_type_generic) {
+			// Only type-0 headers use the six h0 BARs. A CardBus bridge
+			// without a discovered child bus must not be read through them.
+			continue;
+		}
+
+		for (int i = 0, next = 1; i < 6; i = next, next++) {
+			uint32 flags = dev->info.u.h0.base_register_flags[i];
+			uint64 address = dev->info.u.h0.base_registers_pci[i];
+			uint64 size = dev->info.u.h0.base_register_sizes[i];
+
+			if ((flags & PCI_address_type) == PCI_address_type_64) {
+				if (i + 1 >= 6)
+					continue;
+				address |= (uint64)dev->info.u.h0.base_registers_pci[i + 1] << 32;
+				size |= (uint64)dev->info.u.h0.base_register_sizes[i + 1] << 32;
+				next++;
+			}
+
+			if (dev->bar[i].type != 0 || size == 0 || address != 0)
+				continue;
+
+			if ((flags & PCI_address_space) == 1) {
+				add_bridge_requirement(requirements.ioSize,
+					requirements.ioAlignment, size, size,
+					requirements.overflow);
+			} else {
+				add_bridge_requirement(requirements.memorySize,
+					requirements.memoryAlignment, size, size,
+					requirements.overflow);
+			}
+		}
+	}
+}
+
+
+void
+PCI::_AssignBridgeWindows(PCIDev *dev)
+{
+	PCIBridgeResourceRequirements requirements;
+	_ComputeBridgeRequirements(dev->child, requirements);
+	if (requirements.overflow) {
+		dprintf("PCI: bridge %02x:%02x.%u resource requirements overflow\n",
+			dev->bus, dev->device, dev->function);
+		return;
+	}
+
+	uint64 memoryWindowSize = 0;
+	uint64 ioWindowSize = 0;
+	if (requirements.memorySize != 0
+		&& bridge_memory_window_empty(dev)
+		&& !round_up_to_alignment(requirements.memorySize,
+			kBridgeMemoryAlignment, memoryWindowSize)) {
+		requirements.memorySize = 0;
+	}
+	if (requirements.ioSize != 0
+		&& bridge_io_window_empty(dev)
+		&& !round_up_to_alignment(requirements.ioSize,
+			kBridgeIOAlignment, ioWindowSize)) {
+		requirements.ioSize = 0;
+	}
+
+	// Allocate only a non-prefetchable memory window. Prefetchable memory
+	// remains usable through it, while the reverse is not true. Programming
+	// a separate prefetchable window is an optimization that requires a
+	// two-pass resource assignment.
+	pci_resource_range memoryRange = {};
+	bool memoryAllocated = false;
+	if (requirements.memorySize != 0
+		&& bridge_memory_window_empty(dev)) {
+		memoryAllocated = dev->parent->memory_window.AllocateResource(
+			memoryWindowSize, requirements.memoryAlignment, memoryRange, 0) == B_OK;
+		if (memoryAllocated) {
+			uint64 end = memoryRange.pci_address + memoryRange.size - 1;
+			if (end > 0xffffffff) {
+				dev->parent->memory_window.FreeResource(memoryRange);
+				memoryAllocated = false;
+			}
+		}
+		if (!memoryAllocated) {
+			dprintf("PCI: could not allocate %" B_PRIu64 " bytes for memory "
+				"window of bridge %02x:%02x.%u\n", memoryWindowSize,
+				dev->bus, dev->device, dev->function);
+		}
+	}
+
+	pci_resource_range ioRange = {};
+	bool ioAllocated = false;
+	if (requirements.ioSize != 0
+		&& bridge_io_window_empty(dev)) {
+		ioAllocated = dev->parent->io_window.AllocateResource(
+			ioWindowSize, requirements.ioAlignment, ioRange, 0) == B_OK;
+		if (ioAllocated) {
+			uint64 end = ioRange.pci_address + ioRange.size - 1;
+			uint64 maximumEnd = (ReadConfig(dev, PCI_io_base, 1) & 0x0f) == 1
+				? 0xffffffff : 0xffff;
+			if (end > maximumEnd) {
+				dev->parent->io_window.FreeResource(ioRange);
+				ioAllocated = false;
+			}
+		}
+		if (!ioAllocated) {
+			dprintf("PCI: could not allocate %" B_PRIu64 " bytes for I/O "
+				"window of bridge %02x:%02x.%u\n", ioWindowSize,
+				dev->bus, dev->device, dev->function);
+		}
+	}
+
+	// Every empty window is written below, either with an allocated range
+	// or with a base > limit disable pattern. When all windows are
+	// firmware-configured nothing is written at all, so the decode bits are
+	// left untouched as well: briefly turning off decoding on a working
+	// bridge would disturb whatever sits behind it, such as a boot
+	// framebuffer.
+	bool writesWindow = bridge_memory_window_empty(dev)
+		|| bridge_prefetchable_memory_window_empty(dev)
+		|| bridge_io_window_empty(dev);
+
+	uint16 command = ReadConfig(dev, PCI_command, 2);
+	if (writesWindow) {
+		WriteConfig(dev, PCI_command, 2,
+			command & ~(PCI_command_io | PCI_command_memory));
+	}
+
+	if (!memoryAllocated && bridge_memory_window_empty(dev)) {
+		// A base equal to the limit is not a disabled type-1 window: once
+		// decoding is enabled it matches a window at zero. Write base > limit
+		// instead, as other operating systems do for unused bridge windows.
+		WriteConfig(dev, PCI_memory_base, 2, 0xfff0);
+		WriteConfig(dev, PCI_memory_limit, 2, 0x0000);
+	}
+
+	if (bridge_prefetchable_memory_window_empty(dev)) {
+		uint8 baseType = ReadConfig(dev, PCI_prefetchable_memory_base, 1) & 0x0f;
+		WriteConfig(dev, PCI_prefetchable_memory_base, 2, 0xfff0 | baseType);
+		WriteConfig(dev, PCI_prefetchable_memory_limit, 2, baseType);
+		if (baseType == 1) {
+			WriteConfig(dev, PCI_prefetchable_memory_base_upper32, 4, 0);
+			WriteConfig(dev, PCI_prefetchable_memory_limit_upper32, 4, 0);
+		}
+	}
+
+	if (!ioAllocated && bridge_io_window_empty(dev)) {
+		uint8 baseType = ReadConfig(dev, PCI_io_base, 1) & 0x0f;
+		WriteConfig(dev, PCI_io_base, 1, 0xf0 | baseType);
+		WriteConfig(dev, PCI_io_limit, 1, baseType);
+		WriteConfig(dev, PCI_io_base_upper16, 2, 0);
+		WriteConfig(dev, PCI_io_limit_upper16, 2, 0);
+	}
+
+	bool ioWindowAssigned = false;
+
+	if (memoryAllocated) {
+		uint64 end = memoryRange.pci_address + memoryRange.size - 1;
+		WriteConfig(dev, PCI_memory_base, 2,
+			(memoryRange.pci_address >> 16) & 0xfff0);
+		WriteConfig(dev, PCI_memory_limit, 2, (end >> 16) & 0xfff0);
+		dev->child->memory_window.FreeResource(memoryRange);
+		dprintf("PCI: assigned memory window 0x%" B_PRIx64 "-0x%" B_PRIx64
+			" to bridge %02x:%02x.%u\n", memoryRange.pci_address, end,
+			dev->bus, dev->device, dev->function);
+	}
+
+	if (ioAllocated) {
+		uint64 end = ioRange.pci_address + ioRange.size - 1;
+		uint8 baseType = ReadConfig(dev, PCI_io_base, 1) & 0x0f;
+		uint8 limitType = ReadConfig(dev, PCI_io_limit, 1) & 0x0f;
+		uint8 baseValue = ((ioRange.pci_address >> 8) & 0xf0) | baseType;
+		uint8 limitValue = ((end >> 8) & 0xf0) | limitType;
+		uint16 baseUpperValue = (uint16)(ioRange.pci_address >> 16);
+		uint16 limitUpperValue = (uint16)(end >> 16);
+		WriteConfig(dev, PCI_io_base, 1, baseValue);
+		WriteConfig(dev, PCI_io_limit, 1, limitValue);
+		WriteConfig(dev, PCI_io_base_upper16, 2, baseUpperValue);
+		WriteConfig(dev, PCI_io_limit_upper16, 2, limitUpperValue);
+
+		if (ReadConfig(dev, PCI_io_base, 1) == baseValue
+			&& ReadConfig(dev, PCI_io_limit, 1) == limitValue
+			&& ReadConfig(dev, PCI_io_base_upper16, 2) == baseUpperValue
+			&& ReadConfig(dev, PCI_io_limit_upper16, 2) == limitUpperValue) {
+			ioWindowAssigned = true;
+			dev->child->io_window.FreeResource(ioRange);
+			dprintf("PCI: assigned I/O window 0x%" B_PRIx64 "-0x%" B_PRIx64
+				" to bridge %02x:%02x.%u\n", ioRange.pci_address, end,
+				dev->bus, dev->device, dev->function);
+		} else {
+			dev->parent->io_window.FreeResource(ioRange);
+			dprintf("PCI: bridge %02x:%02x.%u does not implement an I/O "
+				"window\n", dev->bus, dev->device, dev->function);
+		}
+	}
+
+	// Firmware may never have enabled decoding on an unassigned bridge.
+	// Enable the decoder for every window this function actually programmed,
+	// while preserving the other original command bits.
+	uint16 newCommand = command;
+	if (memoryAllocated)
+		newCommand |= PCI_command_memory;
+	if (ioWindowAssigned)
+		newCommand |= PCI_command_io;
+	if (writesWindow)
+		WriteConfig(dev, PCI_command, 2, newCommand);
 }
 
 
@@ -1286,7 +1847,13 @@ PCI::_AssignBARs(PCIBus *bus)
 			// This is a bridge. We don't currently try to allocate
 			// resources for the bridge itself, so continue on
 			// to the bridge's children.
+			_AssignBridgeWindows(dev);
 			_AssignBARs(dev->child);
+			continue;
+		}
+
+		if ((dev->info.header_type & PCI_header_type_mask)
+				!= PCI_header_type_generic) {
 			continue;
 		}
 
@@ -1297,6 +1864,8 @@ PCI::_AssignBARs(PCIBus *bus)
 			pci_resource_range& resource = dev->bar[i];
 
 			if ((flags & PCI_address_type) == PCI_address_type_64) {
+				if (i + 1 >= 6)
+					continue;
 				address |= (uint64)dev->info.u.h0.base_registers_pci[i + 1] << 32;
 				size |= (uint64)dev->info.u.h0.base_register_sizes[i + 1] << 32;
 				next++;
@@ -1396,6 +1965,15 @@ PCI::_DiscoverDevice(PCIBus *bus, uint8 dev, uint8 function)
 		&& headerType == PCI_header_type_PCI_to_PCI_bridge) {
 		uint8 secondaryBus = ReadConfig(bus->domain, bus->bus, dev, function,
 			PCI_secondary_bus, 1);
+		uint8 subordinateBus = ReadConfig(bus->domain, bus->bus, dev, function,
+			PCI_subordinate_bus, 1);
+		if (!is_valid_bridge_bus_window(bus->bus, secondaryBus,
+				subordinateBus)) {
+			dprintf("PCI: DiscoverDevice: ignoring bridge %u:%u:%u with invalid "
+				"bus window [%u-%u]\n", bus->bus, dev, function, secondaryBus,
+				subordinateBus);
+			return;
+		}
 		PCIBus *newBus = _CreateBus(newDev, bus->domain, secondaryBus);
 		_DiscoverBus(newBus);
 	}
@@ -2711,17 +3289,25 @@ status_t
 PCIResourceWindow::AllocateResource(uint64 size, uint64 alignment,
 	pci_resource_range& newResource, uint8 flags)
 {
+	if (alignment == 0 || (alignment & (alignment - 1)) != 0)
+		return B_BAD_VALUE;
+
 	// Find an appropriately sized free range in this window
 	// that matches the requested prefetchability and
 	// is within the 32-bit address space (if required)
 	for (int i = 0; i < fResources.Count(); i++) {
-		uint64 resourceAddrAligned = (fResources[i].pci_address + alignment - 1)
-			& ~(alignment - 1);
+		uint64 alignmentMask = alignment - 1;
+		if (~0ULL - fResources[i].pci_address < alignmentMask)
+			continue;
+		uint64 resourceAddrAligned = (fResources[i].pci_address + alignmentMask)
+			& ~alignmentMask;
 		uint64 resourcePaddingSize = resourceAddrAligned - fResources[i].pci_address;
 		uint64 resourceUsableSize = fResources[i].size - resourcePaddingSize;
 		if (fResources[i].size > resourcePaddingSize
 			&& resourceUsableSize >= size
-			&& ((flags & PCI_address_type_64) || fResources[i].pci_address < 0x100000000)
+			&& ((flags & PCI_address_type_64) != 0
+				|| (resourceAddrAligned < 0x100000000
+					&& size <= 0x100000000 - resourceAddrAligned))
 			&& ((flags & PCI_address_prefetchable)
 				== (fResources[i].address_type & PCI_address_prefetchable)))
 			return ReserveResource(resourceAddrAligned, size, newResource);

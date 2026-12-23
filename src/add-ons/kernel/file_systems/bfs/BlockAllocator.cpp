@@ -206,6 +206,10 @@ public:
 	uint32 NumBitmapBlocks() const { return fNumBitmapBlocks; }
 	int32 Start() const { return fStart; }
 
+	void SaveState(AllocationGroup*& savedGroups);
+	void RestoreState();
+	AllocationGroup* ForgetState();
+
 private:
 	friend class BlockAllocator;
 
@@ -218,6 +222,15 @@ private:
 	int32	fLargestStart;
 	int32	fLargestLength;
 	bool	fLargestValid;
+
+	// as they were before the last transaction changed the group
+	bool	fSaved;
+	bool	fSavedLargestValid;
+	int32	fSavedFirstFree;
+	int32	fSavedFreeBits;
+	int32	fSavedLargestStart;
+	int32	fSavedLargestLength;
+	AllocationGroup* fNextSaved;
 };
 
 
@@ -370,8 +383,56 @@ AllocationGroup::AllocationGroup()
 	:
 	fFirstFree(-1),
 	fFreeBits(0),
-	fLargestValid(false)
+	fLargestValid(false),
+	fSaved(false),
+	fNextSaved(NULL)
 {
+}
+
+
+/*!	Remembers the allocation group info, unless the last transaction has
+	already changed it, and adds the group to the \a savedGroups list.
+*/
+void
+AllocationGroup::SaveState(AllocationGroup*& savedGroups)
+{
+	if (fSaved)
+		return;
+
+	fSavedFirstFree = fFirstFree;
+	fSavedFreeBits = fFreeBits;
+	fSavedLargestStart = fLargestStart;
+	fSavedLargestLength = fLargestLength;
+	fSavedLargestValid = fLargestValid;
+
+	fSaved = true;
+	fNextSaved = savedGroups;
+	savedGroups = this;
+}
+
+
+/*!	Brings back the remembered allocation group info. */
+void
+AllocationGroup::RestoreState()
+{
+	fFirstFree = fSavedFirstFree;
+	fFreeBits = fSavedFreeBits;
+	fLargestStart = fSavedLargestStart;
+	fLargestLength = fSavedLargestLength;
+	fLargestValid = fSavedLargestValid;
+}
+
+
+/*!	Forgets the remembered allocation group info, and returns the next group in
+	the list.
+*/
+AllocationGroup*
+AllocationGroup::ForgetState()
+{
+	AllocationGroup* next = fNextSaved;
+	fSaved = false;
+	fNextSaved = NULL;
+	return next;
 }
 
 
@@ -406,7 +467,7 @@ AllocationGroup::Allocate(Transaction& transaction, uint16 start, int32 length)
 	ASSERT(start + length <= (int32)fNumBits);
 
 	// Update the allocation group info
-	// TODO: this info will be incorrect if something goes wrong later
+	transaction.GetVolume()->Allocator().SaveGroup(*this);
 	// Note, the fFirstFree block doesn't have to be really free
 	if (start == fFirstFree)
 		fFirstFree = start + length;
@@ -475,7 +536,7 @@ AllocationGroup::Free(Transaction& transaction, uint16 start, int32 length)
 	ASSERT(start + length <= (int32)fNumBits);
 
 	// Update the allocation group info
-	// TODO: this info will be incorrect if something goes wrong later
+	transaction.GetVolume()->Allocator().SaveGroup(*this);
 	if (fFirstFree > start)
 		fFirstFree = start;
 	fFreeBits += length;
@@ -530,6 +591,8 @@ BlockAllocator::BlockAllocator(Volume* volume)
 	:
 	fVolume(volume),
 	fGroups(NULL),
+	fSavedGroups(NULL),
+	fSavedUsedBlocks(0),
 	fAllowedBeginBlock(0),
 	fAllowedEndBlock(0)
 {
@@ -650,6 +713,9 @@ BlockAllocator::Reinitialize()
 	recursive_lock_lock(&fLock);
 		// the lock will be unlocked by _Initialize()
 
+	TransactionStarted();
+		// the groups in the list are about to be deleted
+
 	fVolume->GetJournal(0)->Unlock(NULL, true);
 		// unlock the journal here: we only need to make sure that no one
 		// starts a transaction before we get the allocator lock, as that
@@ -743,7 +809,45 @@ BlockAllocator::_Initialize(BlockAllocator* allocator)
 				"(volume is mounted read-only)!\n"));
 		} else {
 			Transaction transaction(volume, 0);
-			if (groups[0].Allocate(transaction, 0, reservedBlocks) != B_OK) {
+
+			// Allocate only the blocks that are marked free: allocating a
+			// used one again would count it twice (and panics under KDEBUG).
+			uint32 groupShift = volume->AllocationGroupShift();
+			off_t block = 0;
+			status_t status = B_OK;
+			while (block < reservedBlocks) {
+				off_t freeStart = block;
+				status = allocator->CheckBlocks(block, reservedBlocks - block,
+					true, &freeStart);
+				if (status != B_BAD_DATA)
+					break;
+
+				off_t freeEnd = reservedBlocks;
+				status = allocator->CheckBlocks(freeStart,
+					reservedBlocks - freeStart, false, &freeEnd);
+				if (status != B_OK && status != B_BAD_DATA)
+					break;
+				status = B_OK;
+
+				// the run may span allocation groups
+				for (block = freeStart; block < freeEnd && status == B_OK;) {
+					int32 group = block >> groupShift;
+					off_t groupStart = block - ((off_t)group << groupShift);
+					int32 length = min_c(freeEnd - block,
+						((off_t)1 << groupShift) - groupStart);
+
+					status = groups[group].Allocate(transaction, groupStart,
+						length);
+					if (status == B_OK) {
+						freeBlocks -= length;
+						block += length;
+					}
+				}
+				if (status != B_OK)
+					break;
+			}
+
+			if (status != B_OK) {
 				FATAL(("Could not allocate reserved space for block "
 					"bitmap/log!\n"));
 				volume->Panic();
@@ -1063,6 +1167,54 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 
 	T(Allocate(run));
 	return B_OK;
+}
+
+
+/*!	Called by AllocationGroup before a transaction changes its info. The count
+	of used blocks is only changed after that, too.
+*/
+void
+BlockAllocator::SaveGroup(AllocationGroup& group)
+{
+	if (fSavedGroups == NULL)
+		fSavedUsedBlocks = fVolume->UsedBlocks();
+
+	group.SaveState(fSavedGroups);
+}
+
+
+/*!	Called by the journal when a (sub) transaction has been started in the block
+	cache, which is what an abort goes back to from now on.
+	Only the owner of the journal lock changes the list of saved groups.
+*/
+void
+BlockAllocator::TransactionStarted()
+{
+	while (fSavedGroups != NULL)
+		fSavedGroups = fSavedGroups->ForgetState();
+}
+
+
+/*!	Called by the journal when a transaction has been aborted: the block bitmap
+	is back to what it was when the transaction was started, so the info of the
+	allocation groups and the count of used blocks in the super block, which are
+	not in the block cache, have to follow.
+*/
+void
+BlockAllocator::TransactionAborted()
+{
+	if (fSavedGroups == NULL)
+		return;
+
+	RecursiveLocker lock(fLock);
+
+	fVolume->SuperBlock().used_blocks
+		= HOST_ENDIAN_TO_BFS_INT64(fSavedUsedBlocks);
+
+	while (fSavedGroups != NULL) {
+		fSavedGroups->RestoreState();
+		fSavedGroups = fSavedGroups->ForgetState();
+	}
 }
 
 
@@ -1389,7 +1541,9 @@ BlockAllocator::Trim(uint64 offset, uint64 size, uint64& trimmedSize)
 		AllocationGroup& group = fGroups[groupIndex];
 
 		for (uint32 block = firstBlock; block < group.NumBitmapBlocks(); block++) {
-			cached.SetTo(group, block);
+			status_t setStatus = cached.SetTo(group, block);
+			if (setStatus != B_OK)
+				return setStatus;
 
 			for (uint32 i = firstBit; i < cached.NumBlockBits(); i++) {
 				if (cached.IsUsed(i)) {
@@ -1453,7 +1607,9 @@ BlockAllocator::CheckBlocks(off_t start, off_t length, bool allocated,
 
 	AllocationBlock cached(fVolume);
 
-	while (groupBlock < fGroups[group].NumBitmapBlocks() && length > 0) {
+	// group is fNumGroups after the last bitmap block of the last group
+	while (length > 0 && group < fNumGroups
+		&& groupBlock < fGroups[group].NumBitmapBlocks()) {
 		if (cached.SetTo(fGroups[group], groupBlock) != B_OK)
 			RETURN_ERROR(B_IO_ERROR);
 
