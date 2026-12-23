@@ -895,7 +895,7 @@ _user_estimate_max_scheduling_latency(thread_id id)
 	ThreadData* threadData = thread->scheduler_data;
 	CoreEntry* core = threadData->Core();
 	if (core == NULL)
-		core = &gCoreEntries[get_random<int32>() % gCoreCount];
+		core = &gCoreEntries[get_random<uint32>() % (uint32)gCoreCount];
 
 	int32 threadCount = core->ThreadCount();
 	if (core->CPUCount() > 0)
@@ -918,6 +918,8 @@ _user_set_scheduler_mode(int32 mode)
 	// The scheduler mode is system-wide, so a jail must not change it.
 	if (team_current_is_jailed())
 		return B_NOT_ALLOWED;
+	if (geteuid() != 0)
+		return B_PERMISSION_DENIED;
 
 	scheduler_mode schedulerMode = static_cast<scheduler_mode>(mode);
 	status_t error = scheduler_set_operation_mode(schedulerMode);

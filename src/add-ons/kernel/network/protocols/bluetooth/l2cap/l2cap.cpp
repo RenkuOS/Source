@@ -235,8 +235,7 @@ l2cap_receive_data(net_buffer* buffer)
 		return EMSGSIZE;
 	}
 
-	// The buffer is ours from here on: the ACL layer forgets it whatever
-	// comes back. Every path below passes it on or frees it.
+	// the buffer is ours from here on: it is freed on every error
 	NetBufferHeaderReader<l2cap_basic_header> bufferHeader(buffer);
 	if (bufferHeader.Status() != B_OK) {
 		gBufferModule->free(buffer);
@@ -279,7 +278,7 @@ l2cap_receive_data(net_buffer* buffer)
 			NetBufferHeaderReader<l2cap_connectionless_header> connlessHeader(buffer);
 			if (connlessHeader.Status() != B_OK) {
 				gBufferModule->free(buffer);
-				return EMSGSIZE;
+				return ENOBUFS;
 			}
 			const uint16 psm = le16toh(connlessHeader->psm);
 			L2capEndpoint* endpoint = gL2capEndpointManager.GetForPSM(psm);
@@ -292,43 +291,30 @@ l2cap_receive_data(net_buffer* buffer)
 			buffer->interface_address = NULL;
 
 			status = endpoint->ReceiveData(buffer);
+			gSocketModule->release_socket(endpoint->socket);
 			if (status != B_OK)
 				gBufferModule->free(buffer);
-			gSocketModule->release_socket(endpoint->socket);
 			break;
 		}
 
 		default:
 		{
-			// The channel numbers are handed out for the whole machine, but
-			// a channel belongs to the link it was opened on: what another
-			// device sends with its number is not this channel's data.
-			HciConnection* connection = connection_for(buffer);
-			L2capEndpoint* endpoint = gL2capEndpointManager.GetForChannel(dcid);
+			// channel IDs are global here: the channel must be open, and
+			// on the link the data came on
+			struct HciConnection* connection = connection_for(buffer);
+			L2capEndpoint* endpoint = NULL;
+			if (connection != NULL)
+				endpoint = gL2capEndpointManager.GetForChannel(dcid);
 			if (endpoint == NULL) {
 				gBufferModule->free(buffer);
 				return ECONNRESET;
 			}
-			if (connection == NULL || !endpoint->IsOnConnection(connection)) {
-				static bigtime_t sComplainedAt = 0;
-				bigtime_t now = system_time();
-				if (now - sComplainedAt > 5000000) {
-					sComplainedAt = now;
-					dprintf("l2cap: data for channel %#x from a link (handle "
-						"%#x) that is not the channel's, dropped\n", dcid,
-						connection != NULL ? connection->handle : 0);
-				}
-				gSocketModule->release_socket(endpoint->socket);
-				gBufferModule->free(buffer);
-				return ECONNRESET;
-			}
 
-			// it points into the link, which may go before the data is read
 			buffer->interface_address = NULL;
-			status = endpoint->ReceiveData(buffer);
+			status = endpoint->ReceiveData(buffer, connection);
+			gSocketModule->release_socket(endpoint->socket);
 			if (status != B_OK)
 				gBufferModule->free(buffer);
-			gSocketModule->release_socket(endpoint->socket);
 			break;
 		}
 	}

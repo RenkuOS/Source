@@ -733,6 +733,14 @@ intel_set_display_mode(display_mode* mode)
 			ERROR("%s: Unable to set display mode!\n", __func__);
 	}
 
+	// Valleyview: the panel has pipe A without a port of its own; it shows
+	// nothing while a monitor runs on another pipe. Its backlight stays on:
+	// a duty cycle of 0 outlives a crash and a warm restart.
+	if (sharedInfo.device_type.InGroup(INTEL_GROUP_VLV) && gInfo->port_count > 0
+		&& port_on_pipe(INTEL_PIPE_A) == NULL) {
+		gInfo->pipes[0]->Enable(false);
+	}
+
 	TRACE("%s: Port configuration completed successfully!\n", __func__);
 
 	// We set the same color mode across all pipes
@@ -774,6 +782,9 @@ intel_set_display_mode(display_mode* mode)
 	set_frame_buffer_base();
 		// triggers writing back double-buffered registers
 		// which is INTEL_DISPLAY_X_BYTES_PER_ROW only apparantly
+
+	if (sharedInfo.device_type.InGroup(INTEL_GROUP_VLV))
+		vlv_update_cursor_b();
 
 	// Second register dump
 	//dump_registers();

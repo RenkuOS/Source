@@ -26,6 +26,13 @@ public:
 		uint32					Minimum() { return fMinimum; }
 		uint32					Maximum() { return fMaximum; }
 
+		void					SetPhysical(int32 minimum, int32 maximum,
+									uint8 unitExponent, uint32 unit);
+		int32					PhysicalMinimum() { return fPhysicalMinimum; }
+		int32					PhysicalMaximum() { return fPhysicalMaximum; }
+		uint8					UnitExponent() { return fUnitExponent; }
+		uint32					Unit() { return fUnit; }
+
 		uint16					UsagePage();
 		uint16					UsageID();
 
@@ -56,6 +63,10 @@ private:
 		bool					fRelative;
 		uint32					fMinimum;
 		uint32					fMaximum;
+		int32					fPhysicalMinimum;
+		int32					fPhysicalMaximum;
+		uint8					fUnitExponent;
+		uint32					fUnit;
 		uint32					fUsage;
 
 		uint32					fData;
