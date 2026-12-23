@@ -14,7 +14,7 @@ SYSTEM_BIN += [ FFilterByBuildFeatures
 	dpms
 	fatfixname
 	FirstBootPrompt
-	<bin>i2c@x86,x86_64,riscv64
+	<bin>i2c@x86,x86_64,arm,riscv64
 	installsound
 	kbdbacklight
 	mail
