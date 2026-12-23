@@ -443,6 +443,49 @@ test_write(const char* name, uint32 width, uint32 height, bool white)
 }
 
 
+// A long, narrow picture gets a level that allows its width, and is a grid
+// when its coded width, a multiple of 16, is too large for every level.
+static void
+test_levels()
+{
+	static const struct {
+		uint32 width;
+		uint32 height;
+		uint32 type;
+		uint8 level;
+	} kCases[] = {
+		{ 540, 40, HEIF_FOURCC('h', 'v', 'c', '1'), 60 },
+		{ 6000, 40, HEIF_FOURCC('h', 'v', 'c', '1'), 150 },
+		{ 40, 6000, HEIF_FOURCC('h', 'v', 'c', '1'), 150 },
+		{ 16880, 16, HEIF_FOURCC('h', 'v', 'c', '1'), 180 },
+		{ 16882, 16, HEIF_FOURCC('g', 'r', 'i', 'd'), 0 },
+		{ 16888, 16, HEIF_FOURCC('g', 'r', 'i', 'd'), 0 },
+	};
+
+	printf("levels\n");
+	for (const auto& test : kCases) {
+		std::vector<uint8> bits(test.width * test.height * 4, 128);
+		std::vector<uint8> file;
+		CHECK(encode_heic(bits.data(), test.width, test.height,
+			test.width * 4, false, 60, false, file) == B_OK);
+		HEIFReader reader;
+		CHECK(reader.Parse(file.data(), file.size()) == B_OK);
+		const HEIFItem* item = reader.FindItem(reader.PrimaryItemID());
+		CHECK(item != NULL && item->type == test.type);
+		if (item != NULL && test.level != 0) {
+			// general_level_idc of the hvcC record
+			const HEIFProperty* hvcC = reader.FindProperty(item,
+				HEIF_FOURCC('h', 'v', 'c', 'C'));
+			CHECK(hvcC != NULL && hvcC->size > 12
+				&& hvcC->data[12] == test.level);
+		}
+		HEICImage image;
+		CHECK(decode_heic(file.data(), file.size(), image) == B_OK);
+		CHECK(image.width == test.width && image.height == test.height);
+	}
+}
+
+
 // The synthetic frame of the golden test: a wrapping ramp with noise, the
 // same as in the tool that wrote the frames for the Go encoder.
 static uint16
@@ -733,6 +776,7 @@ main()
 	test_write("gradient 61x37", 61, 37, false);
 	test_write("gradient 320x200", 320, 200, false);
 	test_write("white 64x48", 64, 48, true);
+	test_levels();
 	test_golden();
 	test_stream();
 

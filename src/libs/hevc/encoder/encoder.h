@@ -19,10 +19,6 @@ namespace hevc::encoder {
 
 enum class Chroma { k420, k422, k444, kMono };
 
-// MaxLumaPs of Table A.8, which every level from 6.0 up shares. A larger
-// picture has no level, so a caller with one splits it over a grid.
-constexpr int kMaxLumaSamples = 35651584;
-
 // The colour description of E.2.1, written in the VUI unless all zero.
 struct ColorDescription {
 	uint16_t primaries = 0;
@@ -74,6 +70,11 @@ struct NalUnit {
 	uint8_t type;
 	std::vector<uint8_t> rbsp;
 };
+
+// Whether a picture of this size, rounded up to whole coding blocks, fits a
+// level of Table A.8. One that does not cannot be coded; a caller splits it
+// over a grid.
+bool fits_level(int width, int height);
 
 // Codes one picture as its parameter sets (VPS, SPS, PPS) and the IDR slice.
 // False if the options or the frame cannot be coded.
