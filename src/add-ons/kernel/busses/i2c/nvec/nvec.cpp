@@ -131,6 +131,8 @@ struct nvec_msg {
 	uint8	data[NVEC_MSG_SIZE];
 	uint32	size;
 	uint32	pos;
+	bool	isAnswer;	// received: the answer to the message sent as
+	uint32	request;	// number "request" (txHead)
 };
 
 
@@ -180,8 +182,8 @@ struct nvec_device {
 	// ec_request(): one request at a time, waiting for its reply
 	mutex				requestLock;
 	sem_id				requestSem;
-	volatile int32		requestClass;	// -1 when no request is waiting
-	volatile int32		requestSubCommand;
+	bool				requestWaiting;	// these are under the lock above
+	uint32				requestIndex;	// its number in txMessages
 	nvec_msg			reply;
 
 	// keyboard
@@ -514,6 +516,8 @@ rx_completed(nvec_device* device)
 	}
 
 	message->size = message->pos;
+	message->isAnswer = !is_event(message) && device->txSent;
+	message->request = device->txHead;
 	device->rxHead++;
 	if (is_event(message))
 		device->events++;
@@ -656,9 +660,12 @@ nvec_interrupt(void* data)
 }
 
 
-/*!	Queues a message for the EC; \a data starts with the message type. */
+/*!	Queues a message for the EC; \a data starts with the message type.
+	\a waiting is for ec_request(), which waits for the answer.
+*/
 static status_t
-nvec_write(nvec_device* device, const uint8* data, uint32 size)
+nvec_write(nvec_device* device, const uint8* data, uint32 size,
+	bool waiting = false)
 {
 	if (size + 1 > NVEC_MSG_SIZE)
 		return B_BAD_VALUE;
@@ -672,6 +679,10 @@ nvec_write(nvec_device* device, const uint8* data, uint32 size)
 	memcpy(message->data + 1, data, size);
 	message->size = size + 1;
 	message->pos = 0;
+	if (waiting) {
+		device->requestWaiting = true;
+		device->requestIndex = device->txTail;
+	}
 	device->txTail++;
 	locker.Unlock();
 
@@ -1336,7 +1347,7 @@ poll_thread(void* data)
 
 	while (!device->stopping) {
 		// About 30 seconds without any event: wake the input up again
-		if (device->events != lastEvents) {
+		if (device->events != lastEvents || device->settingUp) {
 			lastEvents = device->events;
 			quietRounds = 0;
 		} else if (++quietRounds >= 6) {
@@ -1377,15 +1388,20 @@ rx_thread(void* data)
 				continue;
 			message = device->rxMessages[device->rxTail % NVEC_RX_COUNT];
 			device->rxTail++;
-		}
 
-		if (!is_event(&message) && device->requestClass >= 0
-			&& (message.data[0] & 0x8f) == device->requestClass
-			&& message.size >= 3
-			&& message.data[2] == device->requestSubCommand) {
-			device->reply = message;
-			device->requestClass = -1;
-			release_sem(device->requestSem);
+			if (device->requestWaiting && message.isAnswer
+				&& message.request == device->requestIndex) {
+				const uint8* request = device->txMessages[
+					message.request % NVEC_TX_COUNT].data + 1;
+				if (message.size >= 3
+					&& (message.data[0] & 0x8f) == request[0]
+					&& message.data[2] == request[1]) {
+					device->reply = message;
+					device->requestWaiting = false;
+					release_sem_etc(device->requestSem, 1,
+						B_DO_NOT_RESCHEDULE);
+				}
+			}
 		}
 
 		switch (message.data[0] & 0x8f) {
@@ -1458,15 +1474,24 @@ ec_request(nvec_device* device, const uint8* request, uint32 size,
 	while (acquire_sem_etc(device->requestSem, 1, B_RELATIVE_TIMEOUT, 0)
 			== B_OK) {
 	}
-	device->requestSubCommand = request[1];
-	device->requestClass = request[0];
 
-	status_t status = nvec_write(device, request, size);
-	if (status == B_OK) {
+	status_t status = nvec_write(device, request, size, true);
+	if (status != B_OK)
+		return status;
+
+	// tx_thread() may still be sending it, for up to three times: given up
+	// on before, its answer would be taken for that of the next request
+	bool sending;
+	do {
 		status = acquire_sem_etc(device->requestSem, 1, B_RELATIVE_TIMEOUT,
 			1000000);
-	}
-	device->requestClass = -1;
+
+		InterruptsSpinLocker spinLocker(device->lock);
+		sending = (int32)(device->txHead - device->requestIndex) <= 0;
+		if (status != B_TIMED_OUT || !sending)
+			device->requestWaiting = false;
+	} while (status == B_TIMED_OUT && sending);
+
 	if (status == B_OK && reply != NULL)
 		*reply = device->reply;
 	return status;
@@ -1603,13 +1628,14 @@ setup_absolute_mode(nvec_device* device)
 		return B_ERROR;
 
 	// the sliced query changed the resolution: back to the defaults
-	uint8 value;
-	if (touchpad_command(device, 0xf6) != B_OK
-		|| elantech_write_register(device, 0x10, 0x0b) != B_OK
-		|| elantech_read_register(device, 0x10, &value) != B_OK) {
+	if (touchpad_command(device, 0xf6) != B_OK)
 		return B_ERROR;
-	}
-	if (value != 0x0b) {
+	uint8 value = 0;
+	if (elantech_write_register(device, 0x10, 0x0b) != B_OK
+		|| elantech_read_register(device, 0x10, &value) != B_OK
+		|| value != 0x0b) {
+		// It may have taken it all the same, but would be read as in
+		// relative mode: put it back
 		TRACE_ALWAYS("the touchpad did not take the absolute mode (%#x)\n",
 			value);
 		elantech_write_register(device, 0x10, 0);
@@ -1905,6 +1931,8 @@ static status_t
 read_touchpad(nvec_device* device, void* buffer)
 {
 	touchpad_read read;
+	memset(&read, 0, sizeof(read));
+		// don't leak kernel stack contents
 	if (!IS_USER_ADDRESS(buffer)
 		|| user_memcpy(&read.timeout, &((touchpad_read*)buffer)->timeout,
 			sizeof(read.timeout)) != B_OK) {
@@ -2109,7 +2137,6 @@ nvec_init_driver(device_node* node, void** _cookie)
 	mutex_init(&device->powerButtonLock, "nvec power button");
 	mutex_init(&device->requestLock, "nvec request");
 	device->requestSem = -1;
-	device->requestClass = -1;
 	device->registersArea = -1;
 	device->rxSem = device->txSem = device->transferSem = device->keySem
 		= device->mouseSem = -1;
@@ -2183,11 +2210,16 @@ nvec_init_driver(device_node* node, void** _cookie)
 
 	load_touchpad_settings();
 	start_ec(device);
-	start_touchpad(device);
 
+	// the poll thread gets the EC going again should it stall meanwhile
+	device->settingUp = true;
 	device->pollThread = spawn_kernel_thread(poll_thread, "nvec poll",
 		B_LOW_PRIORITY, device);
 	resume_thread(device->pollThread);
+
+	// here and not in the poll thread: what it finds decides which device is
+	// published
+	start_touchpad(device);
 
 	sPowerOffDevice = device;
 	gArmPowerOffHook = &nvec_power_off;
@@ -2233,6 +2265,7 @@ nvec_uninit_driver(void* cookie)
 	wait_for_thread(device->txThread, &result);
 	wait_for_thread(device->pollThread, &result);
 	mutex_destroy(&device->powerButtonLock);
+	mutex_destroy(&device->requestLock);
 	delete_area(device->registersArea);
 	release_request_gpio(device);
 	delete device;
