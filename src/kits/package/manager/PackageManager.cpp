@@ -1250,6 +1250,10 @@ BPackageManager::_PreparePackageChanges(
 						"copy"), package->Info().Name().String());
 				if (!skippedReinstalls.Add(installed->Info().FileName()))
 					throw std::bad_alloc();
+				// drop it from the repository's changes, which the progress
+				// handler can list
+				packagesToActivate.RemoveItemAt(i--);
+				packagesToDeactivate.RemoveItem(installed);
 				continue;
 			}
 
