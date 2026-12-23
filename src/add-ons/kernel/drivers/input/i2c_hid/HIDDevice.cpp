@@ -41,6 +41,7 @@ HIDDevice::HIDDevice(uint16 descriptorAddress, i2c_device_interface* i2c,
 	:	fStatus(B_NO_INIT),
 		fTransferLastschedule(0),
 		fTransferScheduled(0),
+		fFetchErrors(0),
 		fTransferBufferSize(0),
 		fTransferBuffer(NULL),
 		fInputReady(inputReady),
@@ -379,7 +380,9 @@ HIDDevice::_FetchInput()
 		fInputReady->EndRead();
 	if (status != B_OK) {
 		atomic_set(&fTransferScheduled, 0);
-		ERROR("failed to fetch HID report\n");
+		// a failed bus fails each read: log the first ones only
+		if (atomic_add(&fFetchErrors, 1) < 10)
+			ERROR("failed to fetch HID report: %s\n", strerror(status));
 		return status;
 	}
 

@@ -28,7 +28,8 @@ MouseProtocolHandler::MouseProtocolHandler(HIDCollection &collection,
 	:
 	ProtocolHandler(report.Device(), "input/mouse/" DEVICE_PATH_SUFFIX "/", 0),
 	fReport(report),
-	fDecoder(collection, report)
+	fDecoder(collection, report),
+	fReadErrors(0)
 {
 	TRACE("mouse device, report id: %u\n", report.ID());
 }
@@ -180,8 +181,14 @@ MouseProtocolHandler::_ReadReport(void *buffer, uint32 *cookie)
 
 		if (result != B_BUSY) {
 			// "busy" happens when other reports come in on the same input as
-			// ours
-			TRACE_ALWAYS("error waiting for report: %s\n", strerror(result));
+			// ours. Anything else is an error that is likely to repeat at
+			// once, like a failed bus: do not log it each time, and do not
+			// let the reader retry at once.
+			if (fReadErrors++ < 10) {
+				TRACE_ALWAYS("error waiting for report: %s\n",
+					strerror(result));
+			}
+			snooze(10000);
 		}
 
 		// signal that we simply want to try again

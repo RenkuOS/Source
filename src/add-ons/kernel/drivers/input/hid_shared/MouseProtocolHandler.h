@@ -33,6 +33,7 @@ private:
 
 			HIDReport &			fReport;
 			MouseReportDecoder	fDecoder;
+			int32				fReadErrors;
 };
 
 #endif // USB_MOUSE_PROTOCOL_HANDLER_H
