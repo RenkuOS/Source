@@ -16,6 +16,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <Alert.h>
 #include <Application.h>
@@ -52,28 +53,49 @@ our_image(image_info& image)
 	return B_ERROR;
 }
 
+/*!	Appends \a arg to \a outStr as one word of a shell command line.
+	Deskbar runs the saved command line through the shell when it restores
+	the links, and an argument can be a file name with any character in it.
+*/
 static void
 EscapeArgument(const char* arg, BString& outStr)
 {
 	if (arg == NULL)
 		return;
 
-	BString temp(arg);
-	
-	// Controlla se servono le virgolette (spazi, parentesi, ecc.)
-	bool needsQuotes = (temp.FindFirst(' ') != B_ERROR 
-		|| temp.FindFirst('(') != B_ERROR 
-		|| temp.FindFirst(')') != B_ERROR
-		|| temp.FindFirst('"') != B_ERROR);
+	// Nothing in it that the shell treats specially: leave it as it is.
+	static const char* const kPlainCharacters = "abcdefghijklmnopqrstuvwxyz"
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-+=./:,@";
+	if (arg[0] != '\0' && strspn(arg, kPlainCharacters) == strlen(arg)) {
+		outStr << arg;
+		return;
+	}
 
-	if (needsQuotes) {
-		// Escape di eventuali virgolette doppie esistenti all'interno dell'argomento
+	// Between single quotes the shell takes every character literally. A
+	// single quote itself has to be written outside of them.
+	BString quoted(arg);
+	quoted.ReplaceAll("'", "'\\''");
+	outStr << "'" << quoted << "'";
+}
+
+
+/*!	The way arguments were quoted before EscapeArgument() did it right. Only
+	used to recognize a command line that was saved back then, so that its
+	link is not saved a second time.
+*/
+static void
+OldEscapeArgument(const char* arg, BString& outStr)
+{
+	BString temp(arg);
+	if (temp.FindFirst(' ') != B_ERROR || temp.FindFirst('(') != B_ERROR
+		|| temp.FindFirst(')') != B_ERROR || temp.FindFirst('"') != B_ERROR) {
 		temp.ReplaceAll("\"", "\\\"");
 		outStr << "\"" << temp << "\"";
-	} else {
+	} else
 		outStr << temp;
-	}
 }
+
+
 int
 main(int argc, char **argv)
 {
@@ -99,11 +121,15 @@ main(int argc, char **argv)
 	BMessage* appToSave = new BMessage();
 	// TODO: caricare il vecchio persistMsg flattenizzato su disco
 	BString completeCmd;
+	BString oldCompleteCmd;
 	for (int32 i = 1; argv[i] != NULL; i++) {
 		EscapeArgument(argv[i], completeCmd);
+		OldEscapeArgument(argv[i], oldCompleteCmd);
 
-		if (argv[i + 1] != NULL)
+		if (argv[i + 1] != NULL) {
 			completeCmd << " ";
+			oldCompleteCmd << " ";
+		}
 	}
 
 	appToSave->AddString("completeCmd", completeCmd);
@@ -257,14 +283,6 @@ main(int argc, char **argv)
 			return 1;
 		}
 		
-		if (!removePresence) {
-			//aggiungiamo sempre una rimozione
-			BString *remtitle = new BString("Remove replicant");
-			BString *remaction = new BString("desklink --remove=");
-			remaction->Append(ref.name);
-			titleList.AddItem(remtitle);
-			actionList.AddItem(remaction);
-		}
 		appToSave->AddString("refname", ref.name);
 
 		err = deskbar.AddItem(&ref);
@@ -272,7 +290,7 @@ main(int argc, char **argv)
 			const float height = deskbar.MaxItemHeight();
 			err = deskbar.AddItem(new DeskButton(BRect(BPoint(0, 0),
 					BSize(height, height)),
-				&ref, ref.name, titleList, actionList));
+				&ref, ref.name, titleList, actionList, !removePresence));
 			if (err != B_OK) {
 				printf("desklink: Deskbar refuses link to '%s': %s\n", argv[i], strerror(err));
 				return 1;
@@ -289,7 +307,9 @@ main(int argc, char **argv)
 					if (persistMsg.FindMessage("app",v, &fApp)==B_OK) {
 						const char* savedCmd;
 						if (fApp.FindString("completeCmd", &savedCmd)==B_OK){
-							if (strcmp(savedCmd, completeCmd.String()) == 0){
+							if (strcmp(savedCmd, completeCmd.String()) == 0
+								|| strcmp(savedCmd,
+									oldCompleteCmd.String()) == 0) {
 								tosave = false;
 								printf("This app is already persistent\n");
 							}
