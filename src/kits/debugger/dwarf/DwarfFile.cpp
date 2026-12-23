@@ -1406,17 +1406,19 @@ DwarfFile::_ParseDebugInfoEntry(DataReader& dataReader,
 		return error;
 	}
 
-	ObjectDeleter<DebugInfoEntry> entryDeleter(entry);
-
 	TRACE_DIE("%*sentry %p at %" B_PRIdOFF ": %" B_PRIu32 ", tag: %s (%"
 		B_PRIu32 "), children: %d\n", level * 2, "", entry, entryOffset,
 		abbreviationEntry.Code(), get_entry_tag_name(abbreviationEntry.Tag()),
 		abbreviationEntry.Tag(), abbreviationEntry.HasChildren());
 
 	error = unit->AddDebugInfoEntry(entry, entryOffset);
-
-	if (error != B_OK)
+	if (error != B_OK) {
+		delete entry;
 		return error;
+	}
+
+	// From here on the entry belongs to the unit, which deletes it with all
+	// its other entries, also when reading the unit fails below.
 
 	// parse the attributes (supply NULL entry to avoid adding them yet)
 	error = _ParseEntryAttributes(dataReader, unit, NULL, abbreviationEntry);
@@ -1435,21 +1437,16 @@ DwarfFile::_ParseDebugInfoEntry(DataReader& dataReader,
 
 			// add the child to our entry
 			if (childEntry != NULL) {
-				if (entry != NULL) {
-					error = entry->AddChild(childEntry);
-					if (error == B_OK) {
-						childEntry->SetParent(entry);
-					} else if (error == ENTRY_NOT_HANDLED) {
-						error = B_OK;
-						TRACE_DIE("%*s  -> child unhandled\n", level * 2, "");
-					}
+				error = entry->AddChild(childEntry);
+				if (error == B_OK) {
+					childEntry->SetParent(entry);
+				} else if (error == ENTRY_NOT_HANDLED) {
+					error = B_OK;
+					TRACE_DIE("%*s  -> child unhandled\n", level * 2, "");
+				}
 
-					if (error != B_OK) {
-						delete childEntry;
-						return error;
-					}
-				} else
-					delete childEntry;
+				if (error != B_OK)
+					return error;
 			}
 
 			if (endOfEntryList)
@@ -1457,7 +1454,6 @@ DwarfFile::_ParseDebugInfoEntry(DataReader& dataReader,
 		}
 	}
 
-	entryDeleter.Detach();
 	_entry = entry;
 	_endOfEntryList = false;
 	return B_OK;
