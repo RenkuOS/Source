@@ -1087,12 +1087,37 @@ is_empty_transaction_directory(BDirectory& directory)
 }
 
 
+/*!	Removes everything from the transaction directory \a directory that the
+	next attempt can't reuse: all but its lock file and finished downloads
+	(copies of local packages, for one). Returns whether a download is left.
+*/
+static bool
+keep_only_finished_downloads(BDirectory& directory)
+{
+	bool kept = false;
+	directory.Rewind();
+	BEntry entry;
+	while (directory.GetNextEntry(&entry) == B_OK) {
+		if (strcmp(entry.Name(), PACKAGES_DIRECTORY_TRANSACTION_LOCK_FILE)
+				== 0) {
+			continue;
+		}
+		BNode node(&entry);
+		if (node.InitCheck() == B_OK && FetchUtils::IsDownloadCompleted(node))
+			kept = true;
+		else
+			entry.Remove();
+	}
+	return kept;
+}
+
+
 void
 BPackageManager::_ApplyPackageChanges(bool fromMostSpecific,
 	bool optionalReinstalls)
 {
-	// A transaction that fails before its commit keeps its directory if
-	// anything was downloaded: the next attempt reuses (moves) the files.
+	// A transaction that fails before its commit keeps its directory with the
+	// finished downloads in it: the next attempt reuses (moves) them.
 	try {
 		int32 count = fInstalledRepositories.CountItems();
 		if (fromMostSpecific) {
@@ -1108,7 +1133,7 @@ BPackageManager::_ApplyPackageChanges(bool fromMostSpecific,
 		for (int32 i = 0; Transaction* transaction = fTransactions.ItemAt(i);
 				i++) {
 			if (transaction->TransactionDirectory().InitCheck() == B_OK
-				&& is_empty_transaction_directory(
+				&& !keep_only_finished_downloads(
 					transaction->TransactionDirectory())) {
 				transaction->RemoveDirectory();
 			}
