@@ -1302,6 +1302,8 @@ rtwx_delete_key(struct ieee80211com* ic, struct ieee80211_node* ni,
 */
 static void rtwx_rx_flow_record(struct rtwx_softc* sc, int flow,
 	const struct ieee80211_frame* wh);
+static void rtwx_rx_predict_drop(struct rtwx_softc* sc,
+	struct ieee80211_node* ni, const struct ieee80211_frame* wh);
 static void rtwx_log_flows(struct rtwx_softc* sc, const char* prefix);
 
 
@@ -1378,6 +1380,9 @@ rtwx_rx_deliver(struct rtwx_softc* sc, struct mbuf* m, int rssi,
 		rtwx_log_handshake(sc, true);
 
 	struct ieee80211_node* ni = ieee80211_find_rxnode(ic, wh);
+	if (type == IEEE80211_FC0_TYPE_DATA && sc->sc_associated
+		&& IEEE80211_ADDR_EQ(wh->i_addr1, ic->ic_myaddr))
+		rtwx_rx_predict_drop(sc, ni, wh);
 	ieee80211_input(ifp, m, ni, &rxi);
 	ieee80211_release_node(ic, ni);
 	rtwx_check_port(sc);
@@ -1537,22 +1542,24 @@ rtwx_log_stats(struct rtwx_softc* sc, const char* prefix, bool always)
 			sc->sc_ra_rate & 0xf, sc->sc_ra_bw, sc->sc_ra_giltf);
 	}
 
-	if (!sc->sc_associated || ic->ic_bss == NULL)
-		return;
-	char line[256];
-	int length = 0;
-	for (int tid = 0; tid < IEEE80211_NUM_TID; tid++) {
-		const struct ieee80211_rx_ba* ba = &ic->ic_bss->ni_rx_ba[tid];
-		if (ba->ba_state == IEEE80211_BA_INIT)
-			continue;
-		length += snprintf(line + length, sizeof(line) - length,
-			"%sTID %d %s start %u size %u buffered %d", length == 0 ? "" : "; ",
-			tid, ba->ba_state == IEEE80211_BA_AGREED ? "agreed" : "requested",
-			ba->ba_winstart, ba->ba_winsize, ba->ba_gapwait);
-		if (length >= (int)sizeof(line))
-			break;
+	if (sc->sc_associated && ic->ic_bss != NULL) {
+		char line[256];
+		int length = 0;
+		for (int tid = 0; tid < IEEE80211_NUM_TID; tid++) {
+			const struct ieee80211_rx_ba* ba = &ic->ic_bss->ni_rx_ba[tid];
+			if (ba->ba_state == IEEE80211_BA_INIT)
+				continue;
+			length += snprintf(line + length, sizeof(line) - length,
+				"%sTID %d %s start %u size %u buffered %d",
+				length == 0 ? "" : "; ", tid,
+				ba->ba_state == IEEE80211_BA_AGREED ? "agreed" : "requested",
+				ba->ba_winstart, ba->ba_winsize, ba->ba_gapwait);
+			if (length >= (int)sizeof(line))
+				break;
+		}
+		RTWX_NOTE("%sba: %s", prefix, length != 0 ? line : "no RX agreement");
 	}
-	RTWX_NOTE("%sba: %s", prefix, length != 0 ? line : "no RX agreement");
+	rtwx_log_flows(sc, prefix);
 }
 
 
@@ -1566,7 +1573,6 @@ rtwx_log_snapshot(struct rtwx_softc* sc)
 	RTWX_NOTE("snapshot: RX pending %" B_PRIu32 "%s", sc->sc_pending_count,
 		sc->sc_rx_joining ? ", a frame being joined" : "");
 	rtwx_log_stats(sc, "snapshot: ", true);
-	rtwx_log_flows(sc, "snapshot: ");
 }
 
 
@@ -1600,6 +1606,100 @@ rtwx_rx_flow_record(struct rtwx_softc* sc, int flow,
 		seq |= RTWX_SEQ_RETRY;
 	sc->sc_rx_flow[flow].seq[sc->sc_rx_flow[flow].seq_count++
 		% RTWX_SEQ_HISTORY] = seq;
+}
+
+
+/* SEQ_LT() of ieee80211_priv.h, which drivers do not include */
+#define RTWX_SEQ_LT(a, b) \
+	((((uint16_t)(a) - (uint16_t)(b)) & 0xfff) > 2048)
+
+
+/*!	Which of net80211's discards this data frame to us is about to meet,
+	read from net80211's state before the frame is handed on. With a Block
+	Ack agreement, ieee80211_input_ba() drops a sequence number below the
+	window (with no recovery), one whose reorder slot is already filled,
+	and one more than a window above it while fewer than
+	IEEE80211_BA_MAX_WINMISS consecutive ones were seen; without one, the
+	duplicate check of ieee80211_inputm() drops a retry of the last
+	sequence number. Counted per flow; a run of RTWX_DROP_RUN or more is
+	logged, at most every RTWX_DROP_LOG_INTERVAL.
+*/
+static void
+rtwx_rx_predict_drop(struct rtwx_softc* sc, struct ieee80211_node* ni,
+	const struct ieee80211_frame* wh)
+{
+	struct ieee80211com* ic = &sc->sc_ic;
+	if (ic->ic_state != IEEE80211_S_RUN || ni == NULL)
+		return;
+
+	bool qos = ieee80211_has_qos(wh);
+	int flow = RTWX_RX_FLOW_NONQOS;
+	uint16_t qosField = 0;
+	if (qos) {
+		qosField = ieee80211_get_qos(wh);
+		flow = qosField & IEEE80211_QOS_TID;
+		if (flow >= RTWX_RX_FLOW_NONQOS)
+			return;
+	}
+	uint16_t sn = le16dec(wh->i_seq) >> IEEE80211_SEQ_SEQ_SHIFT;
+	bool retry = (wh->i_fc[1] & IEEE80211_FC1_RETRY) != 0;
+	bool nodata = (wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_NODATA) != 0;
+	uint16_t policy = qosField & IEEE80211_QOS_ACK_POLICY_MASK;
+	const struct ieee80211_rx_ba* ba = qos ? &ni->ni_rx_ba[flow] : NULL;
+	const char* why = NULL;
+	struct rtwx_rx_flow* f = &sc->sc_rx_flow[flow];
+
+	if (ba != NULL && !nodata && ba->ba_state == IEEE80211_BA_AGREED
+		&& (policy == IEEE80211_QOS_ACK_POLICY_BA
+			|| policy == IEEE80211_QOS_ACK_POLICY_NORMAL)) {
+		if (RTWX_SEQ_LT(sn, ba->ba_winstart)) {
+			f->below++;
+			why = "below the Block Ack window";
+		} else if (RTWX_SEQ_LT(ba->ba_winend, sn)) {
+			if (((sn - ba->ba_winend) & 0xfff) > ba->ba_winsize
+				&& ba->ba_winmiss < IEEE80211_BA_MAX_WINMISS) {
+				f->above++;
+				why = "far above the Block Ack window";
+			}
+		} else if (ba->ba_buf != NULL) {
+			int index = (ba->ba_head + ((sn - ba->ba_winstart) & 0xfff))
+				% IEEE80211_BA_MAX_WINSZ;
+			if (ba->ba_buf[index].m != NULL) {
+				f->inside++;
+				why = "a duplicate inside the Block Ack window";
+			}
+		}
+	} else if (retry && sn == (qos ? ni->ni_qos_rxseqs[flow] : ni->ni_rxseq)) {
+		f->dup++;
+		why = "a duplicate (retry of the last sequence number)";
+	}
+
+	if (why == NULL) {
+		if (f->run >= RTWX_DROP_RUN) {
+			char name[16];
+			RTWX_NOTE("rx drop: %s: a frame passes again after %" B_PRIu32
+				" dropped in a row (seq %u)",
+				rtwx_flow_name(flow, name, sizeof(name)), f->run, sn);
+		}
+		f->run = 0;
+		return;
+	}
+
+	f->run++;
+	bigtime_t now = system_time();
+	if (f->run >= RTWX_DROP_RUN
+		&& now - f->logged >= RTWX_DROP_LOG_INTERVAL) {
+		f->logged = now;
+		char name[16];
+		RTWX_NOTE("rx drop: %s: %" B_PRIu32 " frames in a row dropped by "
+			"net80211, this one %s: seq %u%s; window %u-%u (size %u, %d "
+			"buffered), net80211 last seq %u",
+			rtwx_flow_name(flow, name, sizeof(name)), f->run, why, sn,
+			retry ? " (retry)" : "",
+			ba != NULL ? ba->ba_winstart : 0, ba != NULL ? ba->ba_winend : 0,
+			ba != NULL ? ba->ba_winsize : 0, ba != NULL ? ba->ba_gapwait : 0,
+			qos ? ni->ni_qos_rxseqs[flow] : ni->ni_rxseq);
+	}
 }
 
 
@@ -1645,9 +1745,13 @@ rtwx_log_flows(struct rtwx_softc* sc, const char* prefix)
 			}
 		}
 		RTWX_NOTE("%s%s: %" B_PRIu32 " frames, last seq%s; net80211 last seq "
-			"%d%s", prefix, rtwx_flow_name(flow, name, sizeof(name)),
+			"%d%s; net80211 drops: %" B_PRIu32 " below the window, %" B_PRIu32
+			" duplicates inside, %" B_PRIu32 " far above, %" B_PRIu32
+			" retries of the last seq", prefix,
+			rtwx_flow_name(flow, name, sizeof(name)),
 			rtwx_flow_frames(sc, flow), seqs[0] != '\0' ? seqs : " -", last,
-			ba);
+			ba, sc->sc_rx_flow[flow].below, sc->sc_rx_flow[flow].inside,
+			sc->sc_rx_flow[flow].above, sc->sc_rx_flow[flow].dup);
 	}
 }
 

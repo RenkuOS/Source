@@ -171,6 +171,8 @@ struct rtwx_rx_pending {
 #define RTWX_RX_FLOW_NONQOS			8
 #define RTWX_SEQ_HISTORY			8		// sequence numbers kept per flow
 #define RTWX_SEQ_RETRY				0x8000	// in the history: the retry bit
+#define RTWX_DROP_RUN				8		// drops in a row that are logged
+#define RTWX_DROP_LOG_INTERVAL		10000000	// us between two such lines
 #define RTWX_RESTART_SETTLED		300000000	// us up that reset the backoff
 
 /*!	Counters since attach; the stop line and the scan summaries log them. */
@@ -344,9 +346,16 @@ struct rtwx_softc {
 	uint32_t			sc_stall_reported;	// a bit per flow
 	// the data frames to us per flow (TID, non-QoS): the last sequence
 	// numbers, RTWX_SEQ_RETRY marking a retry
-	struct {
+	struct rtwx_rx_flow {
 		uint16_t		seq[RTWX_SEQ_HISTORY];
 		uint32_t		seq_count;
+		// the frames net80211 is about to drop (rtwx_rx_predict_drop())
+		uint32_t		below;		// below the Block Ack window
+		uint32_t		inside;		// a duplicate inside the window
+		uint32_t		above;		// far above the window
+		uint32_t		dup;		// a retry of the last sequence number
+		uint32_t		run;		// drops in a row
+		bigtime_t		logged;		// the last run line
 	}					sc_rx_flow[RTWX_RX_FLOWS];
 	struct task			sc_restart_task;
 	struct timeout		sc_restart_to;	// the backoff before a restart
