@@ -79,6 +79,8 @@
 #define PCH_IC_COMP_PARAM1_TX(x)	(1 + (((x) >> 16) & 0xff))
 #define PCH_IC_COMP_VERSION		0xf8
 #define PCH_IC_COMP_VERSION_MIN	0x3131312a
+#define PCH_IC_COMP_TYPE		0xfc
+#define PCH_IC_COMP_TYPE_VALUE		0x44570140
 
 #define PCH_SUP_RESETS			0x204
 #define PCH_SUP_RESETS_FUNC				0x3
