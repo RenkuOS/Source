@@ -19,6 +19,7 @@ resource app_flags B_SINGLE_LAUNCH;
 
 resource file_types message {
 	"types" = "image",
+	"types" = "application/pdf",
 	"types" = "application/x-vnd.haiku-icon"
 };
 
