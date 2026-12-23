@@ -1,6 +1,8 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ *
+ * SPDX-License-Identifier: MIT
  */
 
 
@@ -54,8 +56,11 @@
 
 // clock and reset controller
 #define CAR_BASE					0x60006000
-#define CAR_RST_DEVICES(bank)		(0x04 + (bank) * 4)
-#define CAR_CLK_OUT_ENB(bank)		(0x10 + (bank) * 4)
+// These change single bits, so that the drivers sharing them need no lock.
+#define CAR_RST_DEV_SET(bank)		(0x300 + (bank) * 8)
+#define CAR_RST_DEV_CLR(bank)		(0x304 + (bank) * 8)
+#define CAR_CLK_ENB_SET(bank)		(0x320 + (bank) * 8)
+#define CAR_CLK_ENB_CLR(bank)		(0x324 + (bank) * 8)
 #define CAR_PLLP_OUTA				0xa4
 #define CAR_PLLA_BASE				0xb0
 #define CAR_PLLA_OUT				0xb4
@@ -660,20 +665,18 @@ i2s_clock_source(uint32 value, uint32 source, uint32 divisor)
 static void
 set_clock(tegra_audio* audio, uint32 clock, bool enable)
 {
-	uint32 offset = CAR_CLK_OUT_ENB(clock / 32);
-	uint32 bit = 1U << (clock % 32);
-	uint32 value = read32(audio->car, offset);
-	write32(audio->car, offset, enable ? value | bit : value & ~bit);
+	uint32 bank = clock / 32;
+	write32(audio->car, enable ? CAR_CLK_ENB_SET(bank) : CAR_CLK_ENB_CLR(bank),
+		1U << (clock % 32));
 }
 
 
 static void
 set_reset(tegra_audio* audio, uint32 clock, bool reset)
 {
-	uint32 offset = CAR_RST_DEVICES(clock / 32);
-	uint32 bit = 1U << (clock % 32);
-	uint32 value = read32(audio->car, offset);
-	write32(audio->car, offset, reset ? value | bit : value & ~bit);
+	uint32 bank = clock / 32;
+	write32(audio->car, reset ? CAR_RST_DEV_SET(bank) : CAR_RST_DEV_CLR(bank),
+		1U << (clock % 32));
 }
 
 
@@ -1496,6 +1499,10 @@ get_buffers(tegra_audio* audio, multi_buffer_list* data)
 	multi_buffer_list list;
 	if (user_memcpy(&list, data, sizeof(list)) != B_OK)
 		return B_BAD_ADDRESS;
+	if (list.request_playback_buffers < BUFFER_COUNT
+		|| list.request_playback_channels < 2) {
+		return B_BAD_VALUE;
+	}
 
 	uint32 frames = list.request_playback_buffer_size;
 	if (frames == 0 || frames > MAX_BUFFER_FRAMES)
@@ -1509,7 +1516,9 @@ get_buffers(tegra_audio* audio, multi_buffer_list* data)
 	if (status != B_OK)
 		return status;
 
-	bool record = audio->recordInterruptInstalled;
+	bool record = audio->recordInterruptInstalled
+		&& list.request_record_buffers >= BUFFER_COUNT
+		&& list.request_record_channels >= 2;
 	list.flags = B_MULTI_BUFFER_PLAYBACK | (record ? B_MULTI_BUFFER_RECORD : 0);
 	list.return_playback_buffers = BUFFER_COUNT;
 	list.return_playback_channels = 2;
