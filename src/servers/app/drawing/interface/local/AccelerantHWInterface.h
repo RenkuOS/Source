@@ -115,6 +115,7 @@ private:
 			status_t			_UpdateModeList();
 			status_t			_UpdateFrameBufferConfig();
 			status_t			_UpdateBackBuffer();
+			bool				_PresentWithAccelerant(/*const*/ BRegion& region);
 			void				_SetHasBackBuffer(bool hasBackBuffer);
 			void				_ApplyDamageReportingLocked();
 			BRect				_DrawingBounds() const;
@@ -176,6 +177,12 @@ private:
 			bool				fDamageReportingRequested;
 			bool				fHasBackBuffer;
 			accelerant_get_present_feedback fAccGetPresentFeedback;
+
+			// copying from the back buffer to the screen
+			accelerant_allocate_back_buffer fAccAllocateBackBuffer;
+			accelerant_present_back_buffer fAccPresentBackBuffer;
+			bool				fAccHasBackBuffer;
+				// fBackBuffer is memory of the accelerant
 			thread_id			fDisplayThread;
 			sem_id				fDisplayQuitSem;
 			bool				fInternalPanelOn;

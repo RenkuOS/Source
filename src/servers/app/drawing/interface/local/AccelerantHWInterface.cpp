@@ -97,6 +97,44 @@ use_fail_safe_video_mode()
 }
 
 
+//	#pragma mark - AreaBuffer
+
+
+/*!	A back buffer in memory the accelerant gave us. */
+class AreaBuffer : public RenderingBuffer {
+public:
+	AreaBuffer(const accelerant_back_buffer& buffer, uint32 width,
+			uint32 height)
+		:
+		fArea(buffer.area),
+		fBits(buffer.bits),
+		fBytesPerRow(buffer.bytes_per_row),
+		fWidth(width),
+		fHeight(height)
+	{
+	}
+
+	virtual ~AreaBuffer()
+	{
+		delete_area(fArea);
+	}
+
+	virtual status_t InitCheck() const { return B_OK; }
+	virtual color_space ColorSpace() const { return B_RGBA32; }
+	virtual void* Bits() const { return fBits; }
+	virtual uint32 BytesPerRow() const { return fBytesPerRow; }
+	virtual uint32 Width() const { return fWidth; }
+	virtual uint32 Height() const { return fHeight; }
+
+private:
+	area_id	fArea;
+	void*	fBits;
+	uint32	fBytesPerRow;
+	uint32	fWidth;
+	uint32	fHeight;
+};
+
+
 //	#pragma mark - AccelerantHWInterface
 
 
@@ -142,6 +180,9 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fDamageReportingRequested(false),
 	fHasBackBuffer(false),
 	fAccGetPresentFeedback(NULL),
+	fAccAllocateBackBuffer(NULL),
+	fAccPresentBackBuffer(NULL),
+	fAccHasBackBuffer(false),
 	fDisplayThread(-1),
 	fDisplayQuitSem(-1),
 	fInternalPanelOn(true),
@@ -466,6 +507,14 @@ AccelerantHWInterface::_SetupDefaultHooks()
 	if (fAccFlushRegion == NULL)
 		fAccSetDamageReporting = NULL;
 
+	// copying to the screen
+	fAccAllocateBackBuffer = (accelerant_allocate_back_buffer)fAccelerantHook(
+		B_ACCELERANT_ALLOCATE_BACK_BUFFER, NULL);
+	fAccPresentBackBuffer = (accelerant_present_back_buffer)fAccelerantHook(
+		B_ACCELERANT_PRESENT_BACK_BUFFER, NULL);
+	if (fAccPresentBackBuffer == NULL)
+		fAccAllocateBackBuffer = NULL;
+
 	return B_OK;
 }
 
@@ -513,6 +562,7 @@ AccelerantHWInterface::Shutdown()
 			uninitAccelerant();
 
 		fAccelerantHook = NULL;
+		fAccHasBackBuffer = false;
 	}
 
 	if (fAccelerantImage >= 0) {
@@ -910,8 +960,23 @@ AccelerantHWInterface::_UpdateBackBuffer()
 	}
 
 	fBackBuffer.Unset();
+	fAccHasBackBuffer = false;
 
-	fBackBuffer.SetTo(new(nothrow) MallocBuffer(width, height));
+	// Memory the accelerant can copy to the screen itself, if it has any
+	if (fAccAllocateBackBuffer != NULL && fRotation == 0) {
+		accelerant_back_buffer buffer = {};
+		buffer.size = sizeof(buffer);
+		if (fAccAllocateBackBuffer(width, height, &buffer) == B_OK) {
+			fBackBuffer.SetTo(new(nothrow) AreaBuffer(buffer, width, height));
+			if (fBackBuffer.IsSet())
+				fAccHasBackBuffer = true;
+			else
+				delete_area(buffer.area);
+		}
+	}
+
+	if (!fBackBuffer.IsSet())
+		fBackBuffer.SetTo(new(nothrow) MallocBuffer(width, height));
 
 	status_t status = fBackBuffer.IsSet()
 		? fBackBuffer->InitCheck() : B_NO_MEMORY;
@@ -1752,7 +1817,47 @@ AccelerantHWInterface::IsDoubleBuffered() const
 void
 AccelerantHWInterface::_CopyBackToFront(/*const*/ BRegion& region)
 {
+	if (_PresentWithAccelerant(region))
+		return;
+
 	return HWInterface::_CopyBackToFront(region);
+}
+
+
+/*!	Has the accelerant copy \a region from the back buffer to the screen.
+	Returns false if that is left to the CPU.
+*/
+bool
+AccelerantHWInterface::_PresentWithAccelerant(/*const*/ BRegion& region)
+{
+	// The copy goes to the page at the start of the frame buffer, as it is.
+	if (!fAccHasBackBuffer || fRotation != 0 || fWritePage != 0)
+		return false;
+
+	const color_space space = fFrontBuffer->ColorSpace();
+	const int32 count = region.CountRects();
+	if ((space != B_RGB32 && space != B_RGBA32) || count == 0
+		|| count > kDefaultParamsCount) {
+		return false;
+	}
+
+	fill_rect_params rects[kDefaultParamsCount];
+	for (int32 i = 0; i < count; i++) {
+		const clipping_rect rect = region.RectAtInt(i);
+		rects[i].left = (uint16)rect.left;
+		rects[i].top = (uint16)rect.top;
+		rects[i].right = (uint16)rect.right;
+		rects[i].bottom = (uint16)rect.bottom;
+	}
+
+	if (fAccPresentBackBuffer(rects, count) != B_OK)
+		return false;
+
+	for (int32 i = 0; i < count; i++) {
+		_FrontBufferChanged(rects[i].left, rects[i].top, rects[i].right,
+			rects[i].bottom);
+	}
+	return true;
 }
 
 

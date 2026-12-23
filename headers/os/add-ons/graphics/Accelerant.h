@@ -86,6 +86,8 @@ enum {
 	B_ACCELERANT_FLUSH_REGION = 0x10000000,	/* optional */
 	B_ACCELERANT_SET_DAMAGE_REPORTING,		/* optional */
 	B_ACCELERANT_GET_PRESENT_FEEDBACK = 0x10000002,	/* optional */
+	B_ACCELERANT_ALLOCATE_BACK_BUFFER = 0x10000010,	/* optional */
+	B_ACCELERANT_PRESENT_BACK_BUFFER,				/* optional */
 
 	B_ACCELERANT_PRIVATE_START = (int)0x80000000
 };
@@ -346,6 +348,24 @@ typedef struct {
 
 typedef status_t (*accelerant_get_present_feedback)(
 	accelerant_present_feedback* feedback);
+
+typedef struct {
+	uint32		size;			/* sizeof(accelerant_back_buffer) */
+	area_id		area;			/* belongs to the caller, who deletes it */
+	void*		bits;			/* B_RGB32, cached: fast to read, too */
+	uint32		bytes_per_row;
+} accelerant_back_buffer;
+
+typedef status_t (*accelerant_allocate_back_buffer)(uint32 width,
+	uint32 height, accelerant_back_buffer* buffer);
+	/* Memory to draw to that present_back_buffer() can copy to the frame
+	   buffer. It takes the place of the one allocated before. Any error means
+	   that the caller uses memory of its own. */
+typedef status_t (*accelerant_present_back_buffer)(
+	const fill_rect_params* rects, uint32 count);
+	/* Copies the rectangles to the same place in the frame buffer, and returns
+	   once they are there. With any error, e.g. as it would take longer than
+	   with the CPU, nothing is assumed to be copied, and the caller does it. */
 
 typedef status_t (*set_cursor_shape)(uint16 width, uint16 height,
 	uint16 hotX, uint16 hotY, const uint8* andMask, const uint8* xorMask);
