@@ -225,6 +225,8 @@ ShortcutsWindow::ShortcutsWindow()
 		_AddNewSpec("/bin/setvolume -T", (B_HID_USAGE_PAGE_TELEPHONY << 16) | B_HID_UID_TEL_PHONE_MUTE);
 		_AddNewSpec("/bin/screenmode -b +0.1", (B_HID_USAGE_PAGE_CONSUMER << 16) | B_HID_UID_CON_DISPLAY_BRIGHTNESS_INCREMENT);
 		_AddNewSpec("/bin/screenmode -b -0.1", (B_HID_USAGE_PAGE_CONSUMER << 16) | B_HID_UID_CON_DISPLAY_BRIGHTNESS_DECREMENT);
+		_AddNewSpec("/bin/kbdbacklight +25", (B_HID_USAGE_PAGE_CONSUMER << 16) | B_HID_UID_CON_KEYBOARD_BRIGHTNESS_INCREMENT);
+		_AddNewSpec("/bin/kbdbacklight -25", (B_HID_USAGE_PAGE_CONSUMER << 16) | B_HID_UID_CON_KEYBOARD_BRIGHTNESS_DECREMENT);
 		fLastSaved = BEntry(&keySetRef);
 		PostMessage(SAVE_KEYSET);
 	}

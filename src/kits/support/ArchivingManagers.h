@@ -147,10 +147,12 @@ public:
 
 			void				RelinquishOwnership(BArchivable* archivable);
 			void				AssumeOwnership(BArchivable* archivable);
+			bool				IsOwned(const BArchivable* archivable);
 private:
 								~BUnarchiveManager();
 
 			status_t			_ExtractArchiveAt(int32 index);
+			int32				_IndexOf(const BArchivable* archivable);
 
 			struct ArchiveInfo;
 

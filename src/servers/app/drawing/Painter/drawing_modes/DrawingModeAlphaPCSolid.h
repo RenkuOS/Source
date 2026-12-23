@@ -10,6 +10,7 @@
 #ifndef DRAWING_MODE_ALPHA_PC_SOLID_H
 #define DRAWING_MODE_ALPHA_PC_SOLID_H
 
+#include "CompositeRow.h"
 #include "DrawingMode.h"
 
 
@@ -60,10 +61,8 @@ blend_hline_alpha_pc_solid(int x, int y, unsigned len,
 		return;
 	}
 
-	do {
-		BLEND_ALPHA_PC(p, color.r, color.g, color.b, alpha);
-		p += 4;
-	} while(--len);
+	// BLEND_COMPOSITE16 divides by 255 the same way: partial covers are exact
+	composite_solid_row(p, color.r, color.g, color.b, alpha / 255, len);
 }
 
 

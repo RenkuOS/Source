@@ -1,6 +1,8 @@
 /*
  * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ *
+ * SPDX-License-Identifier: MIT
  */
 
 
@@ -153,6 +155,7 @@ struct nvec_device {
 	uint32				txHead;		// being sent
 	uint32				txTail;		// next free one
 	nvec_msg			txNoOp;
+	bool				txSent;		// txHead was read, not yet answered
 	uint32				protocolErrors;
 	uint32				interrupts;
 	uint32				lostInterrupts;
@@ -327,28 +330,20 @@ setup_hardware(nvec_device* device)
 	*tristate &= ~(1U << 12);
 	delete_area(area);
 
-	// the request line, not asserted: the EC is asked to read when it
-	// goes low
-	// (setup_hardware() runs again when the controller is restarted)
-	if (sTegraGPIO == NULL) {
-		status = get_module(TEGRA_GPIO_MODULE_NAME,
-			(module_info**)&sTegraGPIO);
-		if (status != B_OK) {
-			sTegraGPIO = NULL;
-			return status;
-		}
+	// the request line, not asserted: low asks the EC to read
+	status = get_module(TEGRA_GPIO_MODULE_NAME, (module_info**)&sTegraGPIO);
+	if (status != B_OK) {
+		sTegraGPIO = NULL;
+		return status;
 	}
-	if (!device->requestGPIOAcquired) {
-		status = sTegraGPIO->acquire(device->requestGPIO, "nvec");
-		if (status != B_OK)
-			return status;
-		device->requestGPIOAcquired = true;
-	}
+	status = sTegraGPIO->acquire(device->requestGPIO, "nvec");
+	if (status != B_OK)
+		return status;
+	device->requestGPIOAcquired = true;
 	status = sTegraGPIO->configure_output(device->requestGPIO,
 		!device->requestActiveLow);
 	if (status != B_OK)
 		return status;
-
 
 	setup_slave(device);
 	return B_OK;
@@ -441,6 +436,19 @@ start_tx(nvec_device* device)
 }
 
 
+/*!	Called with the lock held. Only once the EC has read the message at txHead
+	is this its answer, and not a late one to a message given up on.
+*/
+static void
+answer_received(nvec_device* device)
+{
+	if (!device->txSent)
+		return;
+	device->txSent = false;
+	release_sem_etc(device->transferSem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
 //! Called with the lock held.
 static void
 rx_completed(nvec_device* device)
@@ -457,7 +465,7 @@ rx_completed(nvec_device* device)
 		}
 		// the battery answers are often incomplete, still count them
 		if (message->data[0] == NVEC_BAT)
-			release_sem_etc(device->transferSem, 1, B_DO_NOT_RESCHEDULE);
+			answer_received(device);
 		return;
 	}
 
@@ -465,8 +473,8 @@ rx_completed(nvec_device* device)
 	device->rxHead++;
 	if (is_event(message))
 		device->events++;
-	if (!is_event(message))
-		release_sem_etc(device->transferSem, 1, B_DO_NOT_RESCHEDULE);
+	else
+		answer_received(device);
 	release_sem_etc(device->rxSem, 1, B_DO_NOT_RESCHEDULE);
 }
 
@@ -558,6 +566,10 @@ nvec_interrupt(void* data)
 				protocol_error(device, status, true);
 			} else if (device->tx->pos < device->tx->size) {
 				toSend = device->tx->data[device->tx->pos++];
+				if (device->tx->pos == device->tx->size
+					&& device->tx != &device->txNoOp) {
+					device->txSent = true;
+				}
 			} else {
 				protocol_error(device, status, true);
 			}
@@ -650,6 +662,13 @@ tx_thread(void* data)
 				restart_controller(device);
 
 			InterruptsSpinLocker locker(device->lock);
+			device->txSent = false;
+			if (status != B_OK) {
+				// an answer that came just now is too late
+				locker.Unlock();
+				acquire_sem_etc(device->transferSem, 1, B_RELATIVE_TIMEOUT, 0);
+				locker.Lock();
+			}
 			if (status == B_OK || ++tries >= 3) {
 				if (status != B_OK) {
 					TRACE_ALWAYS("no answer to message %#x, dropping it\n",
@@ -915,11 +934,7 @@ rx_thread(void* data)
 					TRACE_ALWAYS("EC firmware version %02x.%02x.%02x / %02x\n",
 						message.data[4], message.data[5], message.data[6],
 						message.data[7]);
-					break;
 				}
-				// fall through
-
-			default:
 				break;
 		}
 	}

@@ -573,7 +573,8 @@ ieee80211_sta_tim_notify(struct ieee80211vap *vap, int set)
 		ieee80211_new_state_locked(vap, IEEE80211_S_RUN, 0);
 		IEEE80211_DPRINTF(vap, IEEE80211_MSG_POWER,
 		    "%s: TIM=%d; wakeup\n", __func__, set);
-	} else if ((set == 1) && (ic->ic_flags_ext & IEEE80211_FEXT_BGSCAN)) {
+	} else if ((set == 1) && (ic->ic_flags_ext & IEEE80211_FEXT_BGSCAN) &&
+	    (ic->ic_flags & IEEE80211_F_SCAN) == 0) {
 		/*
 		 * XXX only do this if we're in RUN state?
 		 */
@@ -583,7 +584,10 @@ ieee80211_sta_tim_notify(struct ieee80211vap *vap, int set)
 		/*
 		 * We may be in BGSCAN mode - this means the VAP is in STA
 		 * mode powersave.  If it is, we need to wake it up so we
-		 * can process outbound traffic.
+		 * can process outbound traffic, but never while an active
+		 * off-channel scan is still in progress (otherwise receiving
+		 * our AP's beacon on its primary channel at 20 MHz sends PS=0
+		 * right before hopping away to the next scan channel).
 		 */
 		vap->iv_sta_ps(vap, 0);
 	}
