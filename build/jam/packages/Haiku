@@ -245,6 +245,7 @@ AddDriversToPackage dvb :
 AddDriversToPackage graphics
 	: $(SYSTEM_ADD_ONS_DRIVERS_GRAPHICS) ;
 AddDriversToPackage graphics : tegra_dc@arm ;
+AddDriversToPackage graphics : bcm2711_display@arm64 ;
 AddDriversToPackage gpu :
 	powervr_jh7110@riscv64
 	;
