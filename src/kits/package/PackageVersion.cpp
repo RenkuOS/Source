@@ -175,18 +175,27 @@ BPackageVersion::Revision() const
 }
 
 
+//! Joins the parts as ToString() does.
+static BString
+MainVersion(const BString& major, const BString& minor, const BString& micro)
+{
+	BString version = major;
+	if (minor.Length() > 0) {
+		version << '.' << minor;
+		if (micro.Length() > 0)
+			version << '.' << micro;
+	}
+	return version;
+}
+
+
 int
 BPackageVersion::Compare(const BPackageVersion& other) const
 {
-	int diff = CompareVersionPart(fMajor.String(), other.fMajor.String());
-	if (diff != 0)
-		return diff;
-
-	diff = CompareVersionPart(fMinor.String(), other.fMinor.String());
-	if (diff != 0)
-		return diff;
-
-	diff = CompareVersionPart(fMicro.String(), other.fMicro.String());
+	// libsolv compares "major.minor.micro" in one go, separators included
+	int diff = CompareVersionPart(
+		MainVersion(fMajor, fMinor, fMicro).String(),
+		MainVersion(other.fMajor, other.fMinor, other.fMicro).String());
 	if (diff != 0)
 		return diff;
 
