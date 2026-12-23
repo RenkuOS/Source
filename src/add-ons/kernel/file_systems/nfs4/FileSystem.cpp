@@ -641,7 +641,7 @@ FileSystem::_DumpLocked(void (*xprintf)(const char*, ...), bool dumpDelegations,
 {
 	xprintf("\tRootInode at %p\n", fRoot);
 
-	xprintf("\tfOpenFiles\n", fOpenFiles);
+	xprintf("\tfOpenFiles\n");
 	if (dumpOpenFiles) {
 		uint64 entries = 0;
 		for (DoublyLinkedList<OpenState>::ConstIterator it = fOpenFiles.GetIterator();

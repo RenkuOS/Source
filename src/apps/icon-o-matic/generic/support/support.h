@@ -24,6 +24,7 @@ constrain(float& value, float min, float max)
 		value = max;
 }
 
+#if defined(__i386__) || defined(__x86_64__)
 // constrain_int32_0_255_asm
 inline int32
 constrain_int32_0_255_asm(int32 value) {
@@ -39,12 +40,17 @@ constrain_int32_0_255_asm(int32 value) {
     return value;
 }
 
+#define constrain_int32_0_255 constrain_int32_0_255_asm
+#endif
+
 inline int32
 constrain_int32_0_255_c(int32 value) {
     return max_c(0, min_c(255, value));
 }
 
-#define constrain_int32_0_255 constrain_int32_0_255_asm
+#ifndef constrain_int32_0_255
+#define constrain_int32_0_255 constrain_int32_0_255_c
+#endif
 
 // rect_to_int
 inline void
