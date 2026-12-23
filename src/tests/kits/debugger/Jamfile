@@ -3,6 +3,7 @@ SubDir HAIKU_TOP src tests kits debugger ;
 
 UsePrivateHeaders debugger ;
 UsePrivateHeaders [ FDirName debugger arch ] ;
+UsePrivateHeaders [ FDirName debugger elf ] ;
 UsePrivateHeaders [ FDirName debugger types ] ;
 UsePrivateHeaders [ FDirName debugger util ] ;
 UsePrivateHeaders kernel shared ;
@@ -14,9 +15,26 @@ SimpleTest DebuggerDwarfVersionTest :
 	: libdebugger.so be [ TargetLibsupc++ ]
 ;
 
-# The samples DebuggerDwarfVersionTest reads, one per DWARF version.
-ObjectCcFlags DwarfSample4.c : -gdwarf-4 -O0 ;
-ObjectCcFlags DwarfSample5.c : -gdwarf-5 -O0 ;
+# The samples DebuggerDwarfVersionTest reads: the same two source files, built
+# with DWARF 4 and DWARF 5, without and with optimization.
+rule DwarfSample name : flags
+{
+	local objects ;
+	local source ;
+	for source in DwarfSampleMain.cpp DwarfSampleOther.cpp {
+		local object = [ FGristFiles $(source:B)-$(name)$(SUFOBJ) ] ;
+		Object $(object) : [ FGristFiles $(source) ] ;
+		C++FLAGS on $(object) = [ on $(object) return $(C++FLAGS) ] $(flags) ;
+		objects += $(object) ;
+	}
 
-SimpleTest DebuggerDwarf4Sample : DwarfSample4.c ;
-SimpleTest DebuggerDwarf5Sample : DwarfSample5.c ;
+	SimpleTest $(name) : $(objects) : [ TargetLibsupc++ ] ;
+}
+
+# (GCC 2 writes neither version.)
+if $(TARGET_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) = 0 {
+	DwarfSample DebuggerDwarf4Sample : -gdwarf-4 -O0 ;
+	DwarfSample DebuggerDwarf5Sample : -gdwarf-5 -O0 ;
+	DwarfSample DebuggerDwarf4SampleO2 : -gdwarf-4 -O2 ;
+	DwarfSample DebuggerDwarf5SampleO2 : -gdwarf-5 -O2 ;
+}
