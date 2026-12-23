@@ -37,6 +37,10 @@ SimpleTest http_address_fallback_test : http_address_fallback_test.cpp
 	: be libnetservices.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
 	[ TargetLibstdc++ ] ;
 
+SimpleTest http_tls_stall_fallback_test : http_tls_stall_fallback_test.cpp
+	: be libnetservices.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
+	[ TargetLibstdc++ ] ;
+
 SimpleTest NetworkAddressBracketTest : NetworkAddressBracketTest.cpp
 	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be ;
 
