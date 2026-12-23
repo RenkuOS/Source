@@ -1252,7 +1252,9 @@ Volume::_GetActivePackages(int fd)
 
 /*!	Runs the queued post-install scripts, if \a run, and removes them from
 	the queue. Each is removed before it runs, so that one that hangs or
-	reboots doesn't run again at every boot.
+	reboots doesn't run again at every boot. A package queued twice (e.g.
+	installed, then updated) has two links to the same script, which then
+	runs only once -- the version of the now active package.
 */
 void
 Volume::_RunQueuedScripts(bool run)
@@ -1269,6 +1271,7 @@ Volume::_RunQueuedScripts(bool run)
 		return;
 
 	// enumerate all the symlinks in the queued scripts directory
+	BStringList scriptsRun;
 	BEntry scriptEntry;
 	while (scriptsDirectory.GetNextEntry(&scriptEntry, false) == B_OK) {
 		// get the path of the script the symlink points to
@@ -1287,8 +1290,11 @@ Volume::_RunQueuedScripts(bool run)
 			continue;
 		}
 
-		if (!run || scriptPath.InitCheck() != B_OK)
+		if (!run || scriptPath.InitCheck() != B_OK
+			|| scriptsRun.HasString(scriptPath.Path())) {
 			continue;
+		}
+		scriptsRun.Add(scriptPath.Path());
 
 		// Get the removal on disk before running the script, or a reset
 		// while it runs brings the link back. (Syncing the directory node
