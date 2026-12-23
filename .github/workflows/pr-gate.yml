@@ -318,6 +318,57 @@ jobs:
             echo "| Disk free after build | ${{ steps.iso.outputs.disk_left || 'n/a' }} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # Adds the 32-bit EFI loader from the x86_gcc2h image to the x86_64 image,
+  # so the uploaded and boot-checked image also starts on 32-bit UEFI.
+  hybrid:
+    name: add 32-bit EFI loader
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    outputs:
+      added: ${{ steps.add.outputs.added }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: renku-x86_64-pr${{ github.event.pull_request.number }}
+          path: x64
+
+      - uses: actions/download-artifact@v4
+        # The 32-bit image may not have been built.
+        continue-on-error: true
+        with:
+          name: renku-x86_gcc2h-pr${{ github.event.pull_request.number }}
+          path: x86
+
+      - name: Add BOOTIA32.EFI
+        id: add
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mtools xorriso
+          dst=(x64/*.iso)
+          src=(x86/*.iso)
+          if [ ! -f "${src[0]}" ]; then
+            echo "::warning::no x86_gcc2h image; not adding BOOTIA32.EFI"
+            exit 0
+          fi
+          sh .github/scripts/add-ia32.sh "${dst[0]}" "${src[0]}" ia32.iso
+          mv ia32.iso "${dst[0]}"
+          echo "added=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: renku-x86_64-pr${{ github.event.pull_request.number }}
+          path: x64/*.iso
+          overwrite: true
+          retention-days: 7
+          compression-level: 0
+
   # ---------------------------------------------------------------------------
   # Boots the image that was just built and asserts on the serial console.
   #
@@ -337,13 +388,14 @@ jobs:
   boot:
     name: boot ${{ matrix.arch }}
     continue-on-error: ${{ matrix.tier2 }}
-    needs: build
+    needs: [build, hybrid]
     # needs: waits for every build leg, and a job skipped for a failed need
     # counts as passing a required check. Without this, one arch's build
     # failure would skip the other arch's boot and leave its image unbooted.
     # An arch whose build failed still fails here, at the download.
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    # ovmf-ia32 (32-bit UEFI firmware) is installable on 24.04, not on latest.
+    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     timeout-minutes: ${{ matrix.minutes }}
     # Blocking for the Tier 1 architectures: their continue-on-error is false.
     # Two runs put the kernel banner at 5s under emulation, so the
@@ -378,6 +430,21 @@ jobs:
             tier2: true
 
     steps:
+      # A failed hybrid job must fail this check. Skipping boot instead would
+      # count as passing a required check.
+      - name: Require the 32-bit loader step
+        if: matrix.arch == 'x86_64' && needs.hybrid.result == 'failure'
+        run: |
+          echo "::error::Adding BOOTIA32.EFI failed; see the hybrid job."
+          exit 1
+
+      # For the boot check script. Before the download, because checkout
+      # empties the workspace.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
           name: renku-${{ matrix.arch }}-pr${{ github.event.pull_request.number }}
@@ -480,6 +547,25 @@ jobs:
             elapsed=$(( elapsed + 5 ))
           done
 
+      # The normal x86 boot goes through BIOS, so it never runs BOOTIA32.EFI.
+      # REQUIRE proves that the 32-bit loader is what started the kernel.
+      - name: Boot from 32-bit UEFI
+        if: ${{ !cancelled() && matrix.arch == 'x86_64' && needs.hybrid.outputs.added == 'true' }}
+        env:
+          BANNER_TIMEOUT: 240
+          SETTLE_SECONDS: 60
+          REQUIRE: Starting a 64-bit kernel from a 32-bit loader
+        run: |
+          set -uo pipefail
+          sudo apt-get install -y -qq ovmf-ia32
+          IMG="$(find . -maxdepth 2 -name 'RenkuOS-*.iso' | head -1)"
+          cp /usr/share/OVMF/OVMF32_VARS_4M.fd vars32.fd
+          .github/scripts/boot-check.sh serial-uefi32.log qemu-system-x86_64 \
+            -machine q35 -cpu qemu64 -accel tcg,thread=multi -smp "$(nproc)" -m 2048 \
+            -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF32_CODE_4M.fd \
+            -drive if=pflash,format=raw,file=vars32.fd \
+            -cdrom "${IMG}" -display none -no-reboot
+
       # Always upload it: on failure it is the only evidence, and on success it
       # is how the timeouts above get tuned into something worth blocking on.
       - name: Upload serial log
@@ -487,7 +573,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: serial-${{ matrix.arch }}-pr${{ github.event.pull_request.number }}
-          path: serial.log
+          path: serial*.log
           retention-days: 7
 
       - name: Summary
