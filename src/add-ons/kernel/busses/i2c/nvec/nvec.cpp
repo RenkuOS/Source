@@ -1773,15 +1773,14 @@ rx_thread(void* data)
 				break;
 
 			case NVEC_SYS:
-				if (message.size >= 6 && message.data[2] == GET_SYSTEM_STATUS) {
-					// Linux takes any bit of it for the AC adapter, but the
-					// lid and the power button have theirs here too
-					set_ac_online(device, (message_uint16(&message)
-						& ~(LID_SWITCH | PWR_BUTTON)) != 0);
+				// the state follows as bits 23-16, 31-24, 7-0 and 15-8:
+				// 01 06 00 00 01 00 02 00 has the lid closed. Linux takes any
+				// of the upper bits for the AC adapter
+				if (message.size >= 8 && message.data[2] == GET_SYSTEM_STATUS) {
+					set_ac_online(device, message_uint16(&message) != 0);
 					// no event comes for a lid closed since before the start,
 					// and one may get lost
-					set_lid_closed(device,
-						(message_uint16(&message) & LID_SWITCH) != 0);
+					set_lid_closed(device, (message.data[6] & LID_SWITCH) != 0);
 					break;
 				}
 				break;
