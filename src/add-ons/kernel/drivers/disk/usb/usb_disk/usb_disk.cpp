@@ -14,6 +14,7 @@
 #include <StackOrHeapArray.h>
 #include <Drivers.h>
 #include <device/scsi.h>
+#include <io_requests.h>
 #include <bus/USB.h>
 
 #include <stdio.h>
@@ -2618,17 +2619,23 @@ usb_disk_io(void *cookie, io_request *request)
 
 	MutexLocker deviceLocker(lun->device->lock);
 
+	status_t status;
 	if (lun->device->removed)
-		return B_DEV_NOT_READY;
-	if (!lun->media_present)
-		return B_DEV_NO_MEDIA;
-
-	if (lun->io_scheduler == NULL) {
+		status = B_DEV_NOT_READY;
+	else if (!lun->media_present)
+		status = B_DEV_NO_MEDIA;
+	else if (lun->io_scheduler == NULL) {
 		// We must be in the middle of a media change.
-		return B_BUSY;
-	}
+		status = B_BUSY;
+	} else
+		return lun->io_scheduler->ScheduleRequest(request);
 
-	return lun->io_scheduler->ScheduleRequest(request);
+	// Like every io() hook, finish the request when failing it, or whoever
+	// waits for it (a file system reading through the file cache, say) waits
+	// for ever. Not under the lock: finishing it can run callbacks.
+	deviceLocker.Unlock();
+	notify_io_request(request, status);
+	return status;
 }
 
 
