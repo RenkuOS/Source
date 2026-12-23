@@ -222,6 +222,11 @@ struct nvec_device {
 	mutex				powerButtonLock;
 	uint8				powerButtonPressed;
 	select_sync_pool*	powerButtonSelectPool;
+	// the AC adapter, watched by the power_daemon as an ACPI one: protected
+	// by powerButtonLock too
+	bool				acOnline;
+	bool				acChanged;		// not read since it changed
+	select_sync_pool*	acSelectPool;
 
 	// touchpad
 	spinlock			mouseLock;
@@ -257,7 +262,7 @@ struct nvec_device {
 
 	// battery and power supply, polled
 	spinlock			batteryLock;
-	bool				acOnline;
+	uint32				batteryValues;	// a bit for each BAT_* value we got
 	bool				batteryPresent;
 	uint32				batteryState;
 	uint32				batteryPercent;
@@ -277,6 +282,7 @@ enum nvec_device_kind {
 	NVEC_KEYBOARD,
 	NVEC_MOUSE,
 	NVEC_BATTERY,
+	NVEC_AC,
 	NVEC_POWER_BUTTON,
 };
 
@@ -1302,16 +1308,54 @@ message_string(const nvec_msg* message, char* string)
 }
 
 
+// what does not change while a battery is in
+static const uint8 kDetails[] = { BAT_LAST_FULL_CHARGE_CAPACITY,
+	BAT_DESIGN_CAPACITY, BAT_CRITICAL_CAPACITY, BAT_MANUFACTURER, BAT_MODEL,
+	BAT_TYPE };
+
+
 static void
 request_battery_details(nvec_device* device)
 {
-	static const uint8 kDetails[] = { BAT_LAST_FULL_CHARGE_CAPACITY,
-		BAT_DESIGN_CAPACITY, BAT_CRITICAL_CAPACITY, BAT_MANUFACTURER,
-		BAT_MODEL, BAT_TYPE };
 	for (size_t i = 0; i < B_COUNT_OF(kDetails); i++) {
 		uint8 request[] = { NVEC_BAT, kDetails[i] };
 		nvec_write(device, request, sizeof(request));
 	}
+}
+
+
+/*!	The EC's answers are often incomplete: asks for one of the details that
+	did not come yet. Returns whether there was one.
+*/
+static bool
+request_missing_detail(nvec_device* device)
+{
+	InterruptsSpinLocker locker(device->batteryLock);
+	bool present = device->batteryPresent;
+	uint32 values = device->batteryValues;
+	locker.Unlock();
+
+	for (size_t i = 0; present && i < B_COUNT_OF(kDetails); i++) {
+		if ((values & (1 << kDetails[i])) == 0) {
+			uint8 request[] = { NVEC_BAT, kDetails[i] };
+			nvec_write(device, request, sizeof(request));
+			return true;
+		}
+	}
+	return false;
+}
+
+
+static void
+set_ac_online(nvec_device* device, bool online)
+{
+	MutexLocker locker(device->powerButtonLock);
+	if (online == device->acOnline)
+		return;
+	device->acOnline = online;
+	device->acChanged = true;
+	if (device->acSelectPool != NULL)
+		notify_select_event_pool(device->acSelectPool, B_SELECT_READ);
 }
 
 
@@ -1334,6 +1378,8 @@ handle_battery_message(nvec_device* device, const nvec_msg* message)
 			uint8 status = message->data[4];
 			bool present = (status & 1) != 0;
 			requestDetails = present && !device->batteryPresent;
+			if (requestDetails)
+				device->batteryValues = 0;
 			device->batteryPresent = present;
 			switch ((status >> 1) & 3) {
 				case 0:
@@ -1380,6 +1426,8 @@ handle_battery_message(nvec_device* device, const nvec_msg* message)
 			message_string(message, device->type);
 			break;
 	}
+	if (message->data[2] < 32)
+		device->batteryValues |= 1 << message->data[2];
 	locker.Unlock();
 
 	if (requestDetails)
@@ -1482,6 +1530,7 @@ poll_thread(void* data)
 	static const uint8 kBatteryValues[] = { BAT_SLOT_STATUS, BAT_VOLTAGE,
 		BAT_CURRENT, BAT_CAPACITY_REMAINING };
 	uint32 next = 0;
+	int32 detailRequests = 0;
 	uint32 lastEvents = 0;
 	int32 quietRounds = 0;
 	int32 reenabled = 0;
@@ -1498,13 +1547,26 @@ poll_thread(void* data)
 			enable_input_again(device);
 		}
 
-		static const uint8 kSystemStatus[] = { NVEC_SYS, GET_SYSTEM_STATUS };
-		nvec_write(device, kSystemStatus, sizeof(kSystemStatus));
-		snooze(100000);
+		// Not while others are still waiting to be sent: an EC that does not
+		// answer them takes longer for each than we wait here.
+		InterruptsSpinLocker locker(device->lock);
+		bool idle = device->txHead == device->txTail;
+		locker.Unlock();
+		if (idle && !device->settingUp) {
+			static const uint8 kSystemStatus[] = { NVEC_SYS,
+				GET_SYSTEM_STATUS };
+			nvec_write(device, kSystemStatus, sizeof(kSystemStatus));
+			snooze(100000);
 
-		uint8 request[] = { NVEC_BAT,
-			kBatteryValues[next++ % B_COUNT_OF(kBatteryValues)] };
-		nvec_write(device, request, sizeof(request));
+			uint8 request[] = { NVEC_BAT,
+				kBatteryValues[next++ % B_COUNT_OF(kBatteryValues)] };
+			nvec_write(device, request, sizeof(request));
+			snooze(100000);
+
+			// some batteries may not have all of them: not for ever
+			if (detailRequests < 60 && request_missing_detail(device))
+				detailRequests++;
+		}
 
 		for (int32 i = 0; i < 50 && !device->stopping; i++) {
 			snooze(100000);
@@ -1571,7 +1633,10 @@ rx_thread(void* data)
 
 			case NVEC_SYS:
 				if (message.size >= 6 && message.data[2] == GET_SYSTEM_STATUS) {
-					device->acOnline = message_uint16(&message) != 0;
+					// Linux takes any bit of it for the AC adapter, but the
+					// lid and the power button have theirs here too
+					set_ac_online(device, (message_uint16(&message)
+						& ~(LID_SWITCH | PWR_BUTTON)) != 0);
 					break;
 				}
 				break;
@@ -1920,6 +1985,8 @@ nvec_open(void* cookie, const char* path, int openMode, void** _cookie)
 		handle->kind = NVEC_MOUSE;
 	else if (strstr(path, "button") != NULL)
 		handle->kind = NVEC_POWER_BUTTON;
+	else if (strstr(path, "acpi_ac") != NULL)
+		handle->kind = NVEC_AC;
 	else
 		handle->kind = NVEC_BATTERY;
 
@@ -1955,24 +2022,46 @@ nvec_free(void* cookie)
 }
 
 
+/*!	The select pool of the devices that can be read, NULL for the others. */
+static select_sync_pool**
+select_pool(nvec_handle* handle)
+{
+	switch (handle->kind) {
+		case NVEC_POWER_BUTTON:
+			return &handle->device->powerButtonSelectPool;
+		case NVEC_AC:
+			return &handle->device->acSelectPool;
+		default:
+			return NULL;
+	}
+}
+
+
 static status_t
 nvec_read(void* cookie, off_t position, void* buffer, size_t* _length)
 {
 	nvec_handle* handle = (nvec_handle*)cookie;
-	if (handle->kind != NVEC_POWER_BUTTON || *_length < 1) {
+	if (select_pool(handle) == NULL || *_length < 1) {
 		*_length = 0;
 		return B_NOT_ALLOWED;
 	}
 
-	// 1 if the button was pressed since the last read
+	// the button: 1 if it was pressed since the last read; the AC adapter: 1
+	// while it is connected, as the ACPI one
 	nvec_device* device = handle->device;
 	MutexLocker locker(device->powerButtonLock);
-	uint8 pressed = device->powerButtonPressed;
-	device->powerButtonPressed = 0;
+	uint8 value;
+	if (handle->kind == NVEC_AC) {
+		value = device->acOnline ? 1 : 0;
+		device->acChanged = false;
+	} else {
+		value = device->powerButtonPressed;
+		device->powerButtonPressed = 0;
+	}
 	locker.Unlock();
 
 	if (!IS_USER_ADDRESS(buffer)
-		|| user_memcpy(buffer, &pressed, sizeof(pressed)) != B_OK) {
+		|| user_memcpy(buffer, &value, sizeof(value)) != B_OK) {
 		return B_BAD_ADDRESS;
 	}
 	*_length = 1;
@@ -1984,14 +2073,16 @@ static status_t
 nvec_select(void* cookie, uint8 event, selectsync* sync)
 {
 	nvec_handle* handle = (nvec_handle*)cookie;
-	if (handle->kind != NVEC_POWER_BUTTON || event != B_SELECT_READ)
+	select_sync_pool** pool = select_pool(handle);
+	if (pool == NULL || event != B_SELECT_READ)
 		return B_BAD_VALUE;
 
 	nvec_device* device = handle->device;
 	MutexLocker locker(device->powerButtonLock);
-	status_t status = add_select_sync_pool_entry(
-		&device->powerButtonSelectPool, sync, event);
-	if (status == B_OK && device->powerButtonPressed != 0)
+	status_t status = add_select_sync_pool_entry(pool, sync, event);
+	bool readable = handle->kind == NVEC_AC ? device->acChanged
+		: device->powerButtonPressed != 0;
+	if (status == B_OK && readable)
 		notify_select_event(sync, event);
 	return status;
 }
@@ -2001,13 +2092,12 @@ static status_t
 nvec_deselect(void* cookie, uint8 event, selectsync* sync)
 {
 	nvec_handle* handle = (nvec_handle*)cookie;
-	if (handle->kind != NVEC_POWER_BUTTON || event != B_SELECT_READ)
+	select_sync_pool** pool = select_pool(handle);
+	if (pool == NULL || event != B_SELECT_READ)
 		return B_BAD_VALUE;
 
-	nvec_device* device = handle->device;
-	MutexLocker locker(device->powerButtonLock);
-	return remove_select_sync_pool_entry(&device->powerButtonSelectPool,
-		sync, event);
+	MutexLocker locker(handle->device->powerButtonLock);
+	return remove_select_sync_pool_entry(pool, sync, event);
 }
 
 
@@ -2145,7 +2235,10 @@ battery_control(nvec_device* device, uint32 op, void* buffer)
 			InterruptsSpinLocker locker(device->batteryLock);
 			if (device->batteryPresent) {
 				info.state = device->batteryState;
+				// not before the charge is known: it is asked for last
 				if (device->critical != 0
+					&& (device->batteryValues & (1 << BAT_CAPACITY_REMAINING))
+						!= 0
 					&& device->remaining <= device->critical) {
 					info.state |= BATTERY_CRITICAL_STATE;
 				}
@@ -2520,6 +2613,11 @@ nvec_register_child_devices(void* cookie)
 	if (status == B_OK) {
 		status = gDeviceManager->publish_device(device->node,
 			"power/nvec_battery/0", NVEC_DEVICE_MODULE_NAME);
+	}
+	if (status == B_OK) {
+		// where the power_daemon looks for it; there is no ACPI here
+		status = gDeviceManager->publish_device(device->node,
+			"power/acpi_ac/0", NVEC_DEVICE_MODULE_NAME);
 	}
 	if (status == B_OK) {
 		status = gDeviceManager->publish_device(device->node,
