@@ -75,8 +75,10 @@ typedef struct {
 #define AHB_PREFETCH_MST_ID_MASK		(0x1fU << 26)
 #define AHB_PREFETCH_ADDR_BNDRY(x)		((uint32)(x) << 21)
 #define AHB_PREFETCH_INACTIVITY_TIMEOUT(x)	((uint32)(x) & 0xffff)
-#define TEGRA_CAR_RST_DEVICES(bank)		(0x04 + (bank) * 4)
-#define TEGRA_CAR_CLK_OUT_ENB(bank)		(0x10 + (bank) * 4)
+// these change single bits: other drivers use the same registers
+#define TEGRA_CAR_RST_DEV_SET(bank)		(0x300 + (bank) * 8)
+#define TEGRA_CAR_RST_DEV_CLR(bank)		(0x304 + (bank) * 8)
+#define TEGRA_CAR_CLK_ENB_SET(bank)		(0x320 + (bank) * 8)
 #define TEGRA_CAR_OSC_CTRL				0x50
 #define TEGRA_CLOCK_USBD				22
 	// the first controller, which also holds the shared UTMI pad registers
@@ -395,10 +397,10 @@ tegra20_ulpi_phy_init(fdt_device_module_info* fdt, fdt_device* fdtDevice,
 	// Reset the controller, with its clock running
 	uint32 bank = clock / 32;
 	uint32 bit = 1U << (clock % 32);
-	car[TEGRA_CAR_CLK_OUT_ENB(bank) / 4] |= bit;
-	car[TEGRA_CAR_RST_DEVICES(bank) / 4] |= bit;
+	car[TEGRA_CAR_CLK_ENB_SET(bank) / 4] = bit;
+	car[TEGRA_CAR_RST_DEV_SET(bank) / 4] = bit;
 	spin(2);
-	car[TEGRA_CAR_RST_DEVICES(bank) / 4] &= ~bit;
+	car[TEGRA_CAR_RST_DEV_CLR(bank) / 4] = bit;
 	spin(2);
 
 	// Hold the PHY in reset while its clock starts
@@ -413,7 +415,7 @@ tegra20_ulpi_phy_init(fdt_device_module_info* fdt, fdt_device* fdtDevice,
 			= (gpioBit << 8) | gpioBit;
 	}
 	uint32 cdev2 = 1U << (TEGRA_CLOCK_CDEV2 % 32);
-	car[TEGRA_CAR_CLK_OUT_ENB(TEGRA_CLOCK_CDEV2 / 32) / 4] |= cdev2;
+	car[TEGRA_CAR_CLK_ENB_SET(TEGRA_CLOCK_CDEV2 / 32) / 4] = cdev2;
 	snooze(5000);
 	if (resetGPIO >= 0) {
 		*GPIO_REG(TEGRA_GPIO_REG(resetGPIO, TEGRA_GPIO_MSK_OUT))
@@ -532,8 +534,8 @@ tegra20_utmi_phy_init(fdt_device_module_info* fdt, fdt_device* fdtDevice,
 	// The shared UTMI pads are controlled through the first controller,
 	// whose clock must be running
 	uint32 usbdBit = 1U << TEGRA_CLOCK_USBD;
-	car[TEGRA_CAR_CLK_OUT_ENB(0) / 4] |= usbdBit;
-	car[TEGRA_CAR_RST_DEVICES(0) / 4] &= ~usbdBit;
+	car[TEGRA_CAR_CLK_ENB_SET(0) / 4] = usbdBit;
+	car[TEGRA_CAR_RST_DEV_CLR(0) / 4] = usbdBit;
 
 	// Reset the controller, with its clock running. The reset of the first
 	// one also resets the shared pads: once a PHY uses them, it would take
@@ -541,12 +543,12 @@ tegra20_utmi_phy_init(fdt_device_module_info* fdt, fdt_device* fdtDevice,
 	static int32 sPadsInUse = 0;
 	uint32 bank = clock / 32;
 	uint32 bit = 1U << (clock % 32);
-	car[TEGRA_CAR_CLK_OUT_ENB(bank) / 4] |= bit;
+	car[TEGRA_CAR_CLK_ENB_SET(bank) / 4] = bit;
 	if (atomic_get_and_set(&sPadsInUse, 1) == 0
 		|| clock != TEGRA_CLOCK_USBD) {
-		car[TEGRA_CAR_RST_DEVICES(bank) / 4] |= bit;
+		car[TEGRA_CAR_RST_DEV_SET(bank) / 4] = bit;
 		spin(2);
-		car[TEGRA_CAR_RST_DEVICES(bank) / 4] &= ~bit;
+		car[TEGRA_CAR_RST_DEV_CLR(bank) / 4] = bit;
 		spin(2);
 	}
 
