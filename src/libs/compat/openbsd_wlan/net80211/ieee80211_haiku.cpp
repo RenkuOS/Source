@@ -38,6 +38,7 @@ void ieee80211_node2req(struct ieee80211com*, const struct ieee80211_node*,
 	struct ieee80211_nodereq*);
 }
 
+#include <kernel.h>
 #include <shared.h>
 
 #include <ether_driver.h>
@@ -184,6 +185,9 @@ wlan_control(void* cookie, uint32 op, void* arg, size_t length)
 
 	struct ieee80211req ireq;
 	if (user_memcpy(&ireq, arg, sizeof(struct ieee80211req)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (IS_USER_ADDRESS(arg) && ireq.i_data != NULL
+			&& !IS_USER_ADDRESS(ireq.i_data))
 		return B_BAD_ADDRESS;
 
 	// Any user can open the device node: only those who may manage the

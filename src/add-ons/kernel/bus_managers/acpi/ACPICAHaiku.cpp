@@ -188,8 +188,10 @@ extern void *gNotifyDPCHandle;
 extern FILE *AcpiGbl_DebugFile;
 FILE *AcpiGbl_OutputFile;
 
-static ACPI_PHYSICAL_ADDRESS sACPIRoot = 0;
+ACPI_PHYSICAL_ADDRESS gACPIRoot = 0;
 static void *sInterruptHandlerData[32];
+
+intptr_t gOverrideREV = -1;
 
 
 /******************************************************************************
@@ -240,12 +242,12 @@ AcpiOsGetRootPointer()
 {
 #ifdef _KERNEL_MODE
 	DEBUG_FUNCTION();
-	if (sACPIRoot == 0) {
+	if (gACPIRoot == 0) {
 		phys_addr_t* acpiRootPointer = (phys_addr_t*)get_boot_item("ACPI_ROOT_POINTER", NULL);
 		if (acpiRootPointer != NULL)
-			sACPIRoot = *acpiRootPointer;
+			gACPIRoot = *acpiRootPointer;
 	}
-	return sACPIRoot;
+	return gACPIRoot;
 #else
 	return AeLocalGetRootPointer();
 #endif
@@ -272,6 +274,12 @@ AcpiOsPredefinedOverride(const ACPI_PREDEFINED_NAMES *initVal,
 	DEBUG_FUNCTION();
 	if (!initVal || !newVal)
 		return AE_BAD_PARAMETER;
+
+	if (gOverrideREV >= 0 && strcmp(initVal->Name, "_REV") == 0) {
+		dprintf("ACPI: Overriding _REV to %" PRIdPTR "\n", gOverrideREV);
+		*newVal = ACPI_CAST_PTR(char, gOverrideREV);
+		return AE_OK;
+	}
 
 	*newVal = NULL;
 	return AE_OK;

@@ -326,7 +326,7 @@ pthread_rwlock_init(pthread_rwlock_t* lock, const pthread_rwlockattr_t* _attr)
 int
 pthread_rwlock_destroy(pthread_rwlock_t* lock)
 {
-	if ((lock->flags & RWLOCK_FLAG_SHARED) != 0)
+	if ((lock->_flags & RWLOCK_FLAG_SHARED) != 0)
 		return ((SharedRWLock*)lock)->Destroy();
 	else
 		return ((LocalRWLock*)lock)->Destroy();
@@ -336,7 +336,7 @@ pthread_rwlock_destroy(pthread_rwlock_t* lock)
 int
 pthread_rwlock_rdlock(pthread_rwlock_t* lock)
 {
-	if ((lock->flags & RWLOCK_FLAG_SHARED) != 0)
+	if ((lock->_flags & RWLOCK_FLAG_SHARED) != 0)
 		return ((SharedRWLock*)lock)->ReadLock(0, B_INFINITE_TIMEOUT);
 	else
 		return ((LocalRWLock*)lock)->ReadLock(0, B_INFINITE_TIMEOUT);
@@ -347,7 +347,7 @@ int
 pthread_rwlock_tryrdlock(pthread_rwlock_t* lock)
 {
 	status_t error;
-	if ((lock->flags & RWLOCK_FLAG_SHARED) != 0)
+	if ((lock->_flags & RWLOCK_FLAG_SHARED) != 0)
 		error = ((SharedRWLock*)lock)->ReadLock(B_ABSOLUTE_REAL_TIME_TIMEOUT, 0);
 	else
 		error = ((LocalRWLock*)lock)->ReadLock(B_ABSOLUTE_REAL_TIME_TIMEOUT, 0);
@@ -380,7 +380,7 @@ pthread_rwlock_clockrdlock(pthread_rwlock_t* lock, clockid_t clock_id,
 	}
 
 	status_t error;
-	if ((lock->flags & RWLOCK_FLAG_SHARED) != 0)
+	if ((lock->_flags & RWLOCK_FLAG_SHARED) != 0)
 		error = ((SharedRWLock*)lock)->ReadLock(flags, timeout);
 	else
 		error = ((LocalRWLock*)lock)->ReadLock(flags, timeout);
@@ -402,7 +402,7 @@ pthread_rwlock_timedrdlock(pthread_rwlock_t* lock,
 int
 pthread_rwlock_wrlock(pthread_rwlock_t* lock)
 {
-	if ((lock->flags & RWLOCK_FLAG_SHARED) != 0)
+	if ((lock->_flags & RWLOCK_FLAG_SHARED) != 0)
 		return ((SharedRWLock*)lock)->WriteLock(0, B_INFINITE_TIMEOUT);
 	else
 		return ((LocalRWLock*)lock)->WriteLock(0, B_INFINITE_TIMEOUT);
@@ -413,7 +413,7 @@ int
 pthread_rwlock_trywrlock(pthread_rwlock_t* lock)
 {
 	status_t error;
-	if ((lock->flags & RWLOCK_FLAG_SHARED) != 0)
+	if ((lock->_flags & RWLOCK_FLAG_SHARED) != 0)
 		error = ((SharedRWLock*)lock)->WriteLock(B_ABSOLUTE_REAL_TIME_TIMEOUT, 0);
 	else
 		error = ((LocalRWLock*)lock)->WriteLock(B_ABSOLUTE_REAL_TIME_TIMEOUT, 0);
@@ -446,7 +446,7 @@ pthread_rwlock_clockwrlock(pthread_rwlock_t* lock, clockid_t clock_id,
 	}
 
 	status_t error;
-	if ((lock->flags & RWLOCK_FLAG_SHARED) != 0)
+	if ((lock->_flags & RWLOCK_FLAG_SHARED) != 0)
 		error = ((SharedRWLock*)lock)->WriteLock(flags, timeout);
 	else
 		error = ((LocalRWLock*)lock)->WriteLock(flags, timeout);
@@ -468,7 +468,7 @@ pthread_rwlock_timedwrlock(pthread_rwlock_t* lock,
 int
 pthread_rwlock_unlock(pthread_rwlock_t* lock)
 {
-	if ((lock->flags & RWLOCK_FLAG_SHARED) != 0)
+	if ((lock->_flags & RWLOCK_FLAG_SHARED) != 0)
 		return ((SharedRWLock*)lock)->Unlock();
 	else
 		return ((LocalRWLock*)lock)->Unlock();

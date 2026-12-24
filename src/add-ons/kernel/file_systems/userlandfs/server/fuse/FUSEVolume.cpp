@@ -444,15 +444,15 @@ struct FUSEVolume::LockIterator {
 			// node is locked -- we need to unlock the volume and wait for
 			// the lock
 			volume->fLock.Unlock();
-			status_t error = volume->fLockManager.GenericLock(
+			bool locked = volume->fLockManager.GenericLock(
 				nextNode == firstNode && writeLock, nextNode);
 			volume->fLock.Lock();
 
 			*_volumeUnlocked = false;
 
-			if (error != B_OK) {
+			if (!locked) {
 				volume->_PutNode(nextNode);
-				return error;
+				return B_ERROR;
 			}
 		}
 
@@ -1504,10 +1504,10 @@ FUSEVolume::ReadStat(void* _node, struct stat* st)
 	if (nodeLocker.Status() != B_OK)
 		RETURN_ERROR(nodeLocker.Status());
 
+	memset(st, 0, sizeof(struct stat));
 	st->st_dev = GetID();
 	st->st_ino = node->id;
 	st->st_blksize = 2048;
-	st->st_type = 0;
 
 	int fuseError;
 	if (fOps != NULL) {
