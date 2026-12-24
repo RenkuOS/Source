@@ -358,6 +358,8 @@ status_t
 DataContainer::_DoCacheIO(off_t offset, uint8* buffer, ssize_t length,
 	size_t* bytesProcessed, bool isWrite, bool retriesAllowed)
 {
+	const off_t originalOffset = offset;
+	uint8* const originalBuffer = buffer;
 	const size_t originalLength = length;
 	const bool user = IS_USER_ADDRESS(buffer);
 
@@ -411,19 +413,29 @@ DataContainer::_DoCacheIO(off_t offset, uint8* buffer, ssize_t length,
 	thread_get_current_thread()->page_fault_waits_allowed++;
 	cache_put_pages(fCache, rounded_offset, rounded_len, pages, error == B_OK);
 
-	if (error == B_BUSY && retriesAllowed) {
-		// See comment in the file_cache's cache_io() routine.
-		if (user) {
-			error = user_memset(buffer, 0, length);
-		} else {
-			memset(buffer, 0, length);
-			error = B_OK;
+	if ((error == B_BUSY || error == B_BAD_ADDRESS) && retriesAllowed) {
+		// See comment in the file_cache's cache_io() routine: fault the rest
+		// of the buffer in, and try again. For a write, the buffer is the
+		// source, and must not be changed.
+		// The second try starts from the beginning: cache_put_pages() has
+		// just freed the pages this write had added, with what was copied
+		// into them, so going on behind them would leave zeros there.
+		error = B_OK;
+		const addr_t end = (addr_t)buffer + length;
+		for (addr_t address = (addr_t)buffer; address < end && error == B_OK;
+				address = ROUNDDOWN(address, B_PAGE_SIZE) + B_PAGE_SIZE) {
+			uint8 value;
+			error = user_memcpy(&value, (void*)address, 1);
+			if (error == B_OK && !isWrite)
+				error = user_memcpy((void*)address, &value, 1);
 		}
 		if (error == B_OK) {
-			size_t processed;
-			error = _DoCacheIO(offset, buffer, length, &processed, isWrite, false);
-			length -= processed;
-		}
+			size_t processed = 0;
+			error = _DoCacheIO(originalOffset, originalBuffer, originalLength,
+				&processed, isWrite, false);
+			length = originalLength - processed;
+		} else
+			length = originalLength;
 	}
 
 	if (bytesProcessed != NULL)
