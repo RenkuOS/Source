@@ -91,25 +91,23 @@ public:
 		event.zPressure = pressure;
 		event.fingers = B_ONE_FINGER;
 		event.fingerWidth = 5;
-		return _Send(event);
+		return Send(event);
 	}
 
 	mouse_movement Lift()
 	{
 		touchpad_movement event = {};
 		event.fingerWidth = 4;
-		return _Send(event);
+		return Send(event);
 	}
 
-private:
-	mouse_movement _Send(const touchpad_movement& event)
+	mouse_movement Send(const touchpad_movement& event)
 	{
 		mouse_movement result;
 		fMovement->EventToMovement(&event, &result, fRepeatTimeout);
 		return result;
 	}
 
-public:
 	bigtime_t fRepeatTimeout;
 private:
 
@@ -189,6 +187,56 @@ test_legacy_unchanged()
 			"legacy mapping unchanged", "%s: moved %d, %d, expected %d, %d",
 			kCases[i].name, totals.x, totals.y, kCases[i].x, kCases[i].y);
 	}
+}
+
+
+static void
+test_cancel_tap()
+{
+	TestPad pad(synaptics_specs(), 20);
+	touchpad_movement touch = {};
+	touch.xPosition = touch.yPosition = 3000;
+	touch.zPressure = 40;
+	touch.fingers = 3; // slots 0 and 1
+	touch.fingerWidth = 0;
+	pad.Send(touch);
+
+	// A lost position can look like a lift. A timed out read can
+	// repeat the last event, so the cancellation has to survive replay.
+	touchpad_movement edgeSample = {};
+	edgeSample.fingerWidth = B_TOUCHPAD_CANCEL_TAP | 4;
+	mouse_movement first = pad.Send(edgeSample);
+	mouse_movement repeat = pad.Send(edgeSample);
+	check(first.buttons == 0 && repeat.buttons == 0
+		&& pad.fRepeatTimeout == B_INFINITE_TIMEOUT, "edge contact",
+		"buttons %d, %d", first.buttons, repeat.buttons);
+	pad.Send(touch);
+	check(pad.Lift().buttons == kRightButton, "tap after edge contact",
+		"a fresh two-finger tap still clicks");
+
+	// A press with no position can be followed by a valid position
+	// on release. The position must not arm another tap.
+	TestPad edge(synaptics_specs(), 20);
+	edgeSample.buttons = kLeftButton;
+	check(edge.Send(edgeSample).buttons == kLeftButton, "physical click",
+		"edge contact passed the press");
+	touch.fingers = B_ONE_FINGER;
+	touch.fingerWidth = B_TOUCHPAD_CANCEL_TAP | 5;
+	mouse_movement release = edge.Send(touch);
+	check(release.buttons == 0 && edge.Lift().buttons == 0,
+		"physical release", "lifting after a release did not click again");
+
+	// The width still describes a moving finger when the button comes up.
+	TestPad drag(synaptics_specs(), 20);
+	touch.buttons = kLeftButton;
+	touch.fingerWidth = 5;
+	drag.Send(touch);
+	touch.xPosition += 160;
+	touch.buttons = 0;
+	touch.fingerWidth |= B_TOUCHPAD_CANCEL_TAP;
+	release = drag.Send(touch);
+	check(release.buttons == 0 && release.xdelta > 0, "drag release",
+		"buttons %d, last motion %d", release.buttons, release.xdelta);
 }
 
 
@@ -508,6 +556,7 @@ main()
 {
 	test_legacy_unchanged();
 	test_legacy_tap_unchanged();
+	test_cancel_tap();
 	test_physical_mapping();
 	test_physical_vertical();
 	test_zero_delta_frames();

@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+# Jamfile for native input report tests. No driver installation is needed.
+
+SubDir HAIKU_TOP src tests add-ons kernel drivers input ;
+
+SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons kernel drivers input i2c_elan ] ;
+SimpleTest elan_report_test : elan_report_test.cpp ;
+
+# end of Jamfile
