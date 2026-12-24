@@ -190,7 +190,7 @@ nt_hash(const char* password, uint8 out[16])
 	uint8 unicode[512];
 	size_t length = to_utf16le(password, unicode, sizeof(unicode));
 	md4(unicode, length, out);
-	secure_zero(unicode, sizeof(unicode));
+	memset(unicode, 0, sizeof(unicode));
 }
 
 
@@ -203,7 +203,7 @@ v2_response_key(const uint8 ntHash[16], const char* user, const char* domain,
 	size_t length = to_utf16le_upper(user, concat, sizeof(concat) - 256);
 	length += to_utf16le(domain, concat + length, sizeof(concat) - length);
 	hmac_md5(ntHash, 16, concat, length, out);
-	secure_zero(concat, sizeof(concat));
+	memset(concat, 0, sizeof(concat));
 }
 
 
@@ -309,10 +309,8 @@ ntlm_build_authenticate(const NTLMChallenge& challenge, const char* user,
 	// an overflow, only report one
 	size_t needed = 72 + lmResponseLength + ntResponseLength + domainLength
 		+ userLength + workstationLength;
-	if (size < needed) {
-		secure_zero(sessionBaseKey, sizeof(sessionBaseKey));
+	if (size < needed)
 		return B_BUFFER_OVERFLOW;
-	}
 
 	// --- assemble the message
 	memset(buffer, 0, 72);
@@ -352,7 +350,7 @@ ntlm_build_authenticate(const NTLMChallenge& challenge, const char* user,
 
 	// without key exchange the exported session key is the session base key
 	memcpy(exportedSessionKey, sessionBaseKey, 16);
-	secure_zero(sessionBaseKey, sizeof(sessionBaseKey));
+	memset(sessionBaseKey, 0, 16);
 
 	outLength = payloadOffset;
 	return B_OK;
