@@ -836,11 +836,15 @@ StyledEditWindow::Save(BMessage* message)
 	BDirectory dir(&dirRef);
 	BEntry entry(&dir, name);
 
-	// The entry the user chose may be a symbolic link (the save panel asked
-	// whether to replace it). Replace the link itself: write a new file next
-	// to it and move that over the link. Opening the link would follow it
-	// and overwrite the file it points to.
-	const bool replaceLink = entry.InitCheck() == B_OK && entry.IsSymLink();
+	// The entry the user chose in the save panel may be a symbolic link (the
+	// panel asked whether to replace it). Replace the link itself: write a
+	// new file next to it and move that over the link. Opening the link
+	// would follow it and overwrite the file it points to.
+	// A plain "Save" has no such confirmation. If the document's own name
+	// has become a link in the meantime, the link is followed, as it was
+	// before links were replaced at all.
+	const bool replaceLink = message != fSaveMessage
+		&& entry.InitCheck() == B_OK && entry.IsSymLink();
 	bool tempCreated = false;
 
 	status_t status = B_ERROR;
