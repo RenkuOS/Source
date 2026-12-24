@@ -25,6 +25,9 @@
  * change is a SET_TIMING and the plane shown again at the new size. When a
  * monitor is connected (HDMI0's hot plug level), the timing and the planes
  * are set again, and a monitor with another EDID gets its own modes.
+ *
+ * A monitor on HDMI1 shows a copy: HDMI1 runs at its monitor's preferred
+ * timing and shows the page HDMI0 shows, scaled to fit, with the cursor.
  */
 
 
@@ -81,6 +84,13 @@ static const uint8 kImageArgb8888 = 43;
 static const uint32 kCursorBytes
 	= BCM2711_DISPLAY_CURSOR_SIZE * BCM2711_DISPLAY_CURSOR_SIZE * 4;
 
+// HDMI1 shows a copy: the firmware's display id, the planes of the second
+// display (air/OS's numbering: three a display, the cursor eight a display
+// and 7)
+static const uint8 kCloneDisplay = 7;
+static const uint8 kClonePlane = 3;
+static const uint8 kCloneCursorPlane = 15;
+
 // The VideoCore sees the ARM's first GB at this bus address.
 static const uint32 kVideoCoreBusAlias = 0xc0000000;
 static const phys_addr_t kVideoCoreLimit = 0x40000000;
@@ -89,6 +99,7 @@ static const phys_addr_t kVideoCoreLimit = 0x40000000;
 // mux says; per channel: display list start, control (enable bit 31, width
 // 28:16, height 12:0) and a frame count.
 static const phys_addr_t kHvsBase = 0xfe400000;
+static const uint32 kHvsDispDither = 0x14;		// HDMI1's mux: 31:30
 static const uint32 kHvsDispEoln = 0x18;		// HDMI0's mux: 31:30
 static const uint32 kHvsDispList0 = 0x20;
 static const uint32 kHvsDispCtrl0 = 0x40;
@@ -106,6 +117,7 @@ static const uint32 kHvsUsed = 0x6c;
 // firmware drives it, and never while DPMS is off. Otherwise the firmware
 // is asked for the monitor's EDID every kEdidProbePolls polls instead.
 static const phys_addr_t kHdmi0Base = 0xfef00000;
+static const phys_addr_t kHdmi1Base = 0xfef05000;
 static const uint32 kHdmiHotplug = 0x8a8;
 static const uint32 kEdidProbePolls = 10;
 
@@ -175,6 +187,16 @@ struct hotplug_info {
 	bool				connected;		// two samples in a row agreed
 };
 
+struct clone_info {
+	bool				shown;			// HDMI1 shows what HDMI0 shows
+	firmware_timing		timing;			// HDMI1's
+	int32				x;				// where the picture is on HDMI1
+	int32				y;
+	uint32				width;
+	uint32				height;
+	hotplug_info		hotplug;
+};
+
 struct display_info {
 	bool				shown;			// the plane shows the buffer
 	area_id				shared_area;
@@ -192,6 +214,7 @@ struct display_info {
 	thread_id			retrace_thread;
 	bool				retrace_quit;
 	hotplug_info		hotplug;
+	clone_info			clone;
 };
 
 
@@ -235,6 +258,13 @@ static int32
 hdmi0_channel()
 {
 	return output_channel(kHvsDispEoln);
+}
+
+
+static int32
+hdmi1_channel()
+{
+	return output_channel(kHvsDispDither);
 }
 
 
@@ -355,16 +385,17 @@ call_unanswered(uint32 tag, const void* value, uint32 size)
 }
 
 
-/*!	Shows \a width x \a height pixels at \a physical, scaled to the
-	\a outputWidth x \a outputHeight of the output.
+/*!	Shows \a width x \a height pixels at \a physical as plane \a planeId of
+	\a display, scaled to \a dstWidth x \a dstHeight at \a dstX, \a dstY.
 */
 static status_t
-show_plane(phys_addr_t physical, uint32 width, uint32 height,
-	uint32 outputWidth, uint32 outputHeight)
+show_plane_at(uint8 display, uint8 planeId, phys_addr_t physical,
+	uint32 width, uint32 height, int32 dstX, int32 dstY, uint32 dstWidth,
+	uint32 dstHeight)
 {
 	firmware_plane plane = {};
-	plane.display = kDisplay;
-	plane.plane_id = kPlane;
+	plane.display = display;
+	plane.plane_id = planeId;
 	plane.image_type = kImageXrgb8888;
 	plane.layer = kPlaneLayer;
 	plane.width = width;
@@ -373,8 +404,10 @@ show_plane(phys_addr_t physical, uint32 width, uint32 height,
 	plane.vpitch = 1;
 	plane.src_w = width << 16;
 	plane.src_h = height << 16;
-	plane.dst_w = outputWidth;
-	plane.dst_h = outputHeight;
+	plane.dst_x = dstX;
+	plane.dst_y = dstY;
+	plane.dst_w = dstWidth;
+	plane.dst_h = dstHeight;
 	plane.alpha = 0xff;
 	plane.num_planes = 1;
 	plane.planes[0] = (uint32)physical | kVideoCoreBusAlias;
@@ -382,24 +415,38 @@ show_plane(phys_addr_t physical, uint32 width, uint32 height,
 }
 
 
+/*!	Shows \a width x \a height pixels at \a physical on HDMI0, scaled to
+	the \a outputWidth x \a outputHeight of the output.
+*/
+static status_t
+show_plane(phys_addr_t physical, uint32 width, uint32 height,
+	uint32 outputWidth, uint32 outputHeight)
+{
+	return show_plane_at(kDisplay, kPlane, physical, width, height, 0, 0,
+		outputWidth, outputHeight);
+}
+
+
 static void
-remove_plane()
+remove_plane(uint8 display = kDisplay, uint8 planeId = kPlane)
 {
 	firmware_plane plane = {};
-	plane.display = kDisplay;
-	plane.plane_id = kPlane;
+	plane.display = display;
+	plane.plane_id = planeId;
 	call_unanswered(kTagSetPlane, &plane, sizeof(plane));
 }
 
 
-/*!	Reads the base EDID block and, if there is one, the first extension. */
+/*!	Reads the base EDID block and, if there is one, the first extension, of
+	the monitor on \a display.
+*/
 static size_t
-read_edid(uint8* edid)
+read_edid(uint8* edid, uint8 display = kDisplay)
 {
 	size_t length = 0;
 	for (uint32 block = 0; block < 2; block++) {
 		// block number, status (0: read), 128 bytes
-		uint32 values[2 + 32] = { block, kDisplay };
+		uint32 values[2 + 32] = { block, display };
 		if (sMailbox->property(kTagGetEdidBlockDisplay, values,
 				B_COUNT_OF(values)) != B_OK || values[1] != 0
 			|| !valid_edid_block((uint8*)&values[2], block == 0)) {
@@ -427,15 +474,17 @@ has_edid(uint8 display)
 }
 
 
-/*!	The highest pixel clock (kHz) HDMI0 can send, as the firmware says. */
+/*!	The highest pixel clock (kHz) HDMI0, or HDMI1 with \a output 1, can
+	send, as the firmware says.
+*/
 static uint32
-max_pixel_clock()
+max_pixel_clock(uint32 output = 0)
 {
 	// the firmware answers four words: HDMI0, HDMI1 and two unused
 	uint32 limits[4] = {};
 	if (sMailbox->property(kTagGetDisplayConfig, limits, 4) == B_OK
-		&& limits[0] >= 25000000) {
-		return limits[0] / 1000;
+		&& limits[output] >= 25000000) {
+		return limits[output] / 1000;
 	}
 	return DEFAULT_MAX_PIXEL_CLOCK;
 }
@@ -535,6 +584,22 @@ update_cursor(display_info& info, bool force)
 	if (!force && memcmp(&plane, &cursor.plane, sizeof(plane)) == 0)
 		return;
 	info.cursor.plane = plane;
+	call_unanswered(kTagSetPlane, &plane, sizeof(plane));
+
+	// on HDMI1 where it is on HDMI0, scaled as the picture
+	const clone_info& clone = info.clone;
+	if (!clone.shown)
+		return;
+	plane.display = kCloneDisplay;
+	plane.plane_id = kCloneCursorPlane;
+	if (plane.num_planes != 0) {
+		plane.dst_x = clone.x + plane.dst_x * (int32)clone.width
+			/ timing.hdisplay;
+		plane.dst_y = clone.y + plane.dst_y * (int32)clone.height
+			/ timing.vdisplay;
+		plane.dst_w = max_c(1u, plane.dst_w * clone.width / timing.hdisplay);
+		plane.dst_h = max_c(1u, plane.dst_h * clone.height / timing.vdisplay);
+	}
 	call_unanswered(kTagSetPlane, &plane, sizeof(plane));
 }
 
@@ -661,6 +726,37 @@ set_timing(const firmware_timing& timing, const frame_buffer& buffer,
 }
 
 
+/*!	Shows the page HDMI0 shows on HDMI1 too, as large as it fits, centred. */
+static void
+show_clone_page(display_info& info)
+{
+	clone_info& clone = info.clone;
+	if (!clone.shown)
+		return;
+	const firmware_timing& timing = info.timings[info.current_mode];
+	uint32 outputWidth = clone.timing.hdisplay;
+	uint32 outputHeight = clone.timing.vdisplay;
+	uint32 width = outputWidth;
+	uint32 height = (uint64)timing.vdisplay * outputWidth / timing.hdisplay;
+	if (height > outputHeight) {
+		height = outputHeight;
+		width = (uint64)timing.hdisplay * outputHeight / timing.vdisplay;
+	}
+	// a pixel of rounding is not worth a border
+	if (outputWidth - width <= 2)
+		width = outputWidth;
+	if (outputHeight - height <= 2)
+		height = outputHeight;
+	clone.x = (outputWidth - width) / 2;
+	clone.y = (outputHeight - height) / 2;
+	clone.width = width;
+	clone.height = height;
+	show_plane_at(kCloneDisplay, kClonePlane, info.buffer.physical
+			+ (phys_addr_t)info.display_start * timing.hdisplay * 4,
+		timing.hdisplay, timing.vdisplay, clone.x, clone.y, width, height);
+}
+
+
 /*!	The frame buffer a mode needs, with a second page and a row to flip
 	to or without.
 */
@@ -710,7 +806,7 @@ create_mode_buffer(display_info& info, uint32& _first)
 
 
 /*!	The current mode as the accelerant and the console see it; set_timing()
-	turned HDMI0 on.
+	turned HDMI0 on. HDMI1 gets the picture at its new size.
 */
 static void
 update_mode(display_info& info, uint32 index, uint32 virtualHeight)
@@ -726,17 +822,22 @@ update_mode(display_info& info, uint32 index, uint32 virtualHeight)
 	sharedInfo.frame_buffer_size = info.buffer.size;
 	frame_buffer_update((addr_t)info.buffer.address, timing.hdisplay,
 		timing.vdisplay, 32, timing.hdisplay * 4);
+	show_clone_page(info);
 }
 
 
-/*!	Shows the page of the frame buffer that starts at the display start. */
+/*!	Shows the page of the frame buffer that starts at the display start, on
+	HDMI0 and its copy on HDMI1.
+*/
 static status_t
 show_page(display_info& info)
 {
 	const firmware_timing& timing = info.timings[info.current_mode];
-	return show_plane(info.buffer.physical
+	status_t status = show_plane(info.buffer.physical
 			+ (phys_addr_t)info.display_start * timing.hdisplay * 4,
 		timing.hdisplay, timing.vdisplay, timing.hdisplay, timing.vdisplay);
+	show_clone_page(info);
+	return status;
 }
 
 
@@ -805,6 +906,8 @@ change_mode(display_info& info, uint32 index, uint32 virtualHeight)
 		update_mode(info, index, virtualHeight);
 		sharedInfo.frame_buffer_generation++;
 		wait_frames(hdmi0_channel(), 2);
+		if (info.clone.shown)
+			wait_frames(hdmi1_channel(), 2);
 		delete_area(old.area);
 	} else
 		update_mode(info, index, virtualHeight);
@@ -917,8 +1020,8 @@ retrace_semaphore(display_info& info, sem_id& _sem)
 }
 
 
-/*!	Anything but B_DPMS_ON turns HDMI0 off; on again, the plane is shown
-	once more.
+/*!	Anything but B_DPMS_ON turns HDMI0 and its copy off; on again, the
+	planes are shown once more.
 */
 static status_t
 change_power(display_info& info, uint32 mode)
@@ -931,6 +1034,11 @@ change_power(display_info& info, uint32 mode)
 	status_t status = sMailbox->property(kTagSetDisplayPower, power, 2);
 	if (status != B_OK)
 		return status;
+	if (info.clone.shown) {
+		uint32 clonePower[2] = { kCloneDisplay, power[1] };
+		if (sMailbox->property(kTagSetDisplayPower, clonePower, 2) != B_OK)
+			ERROR("HDMI1: SET_DISPLAY_POWER not answered\n");
+	}
 	if (mode == B_DPMS_ON) {
 		show_page(info);
 		update_cursor(info, true);
@@ -988,6 +1096,7 @@ set_mode_list(display_info& info, const firmware_timing* timings,
 
 static void map_hotplug(hotplug_info& hotplug, phys_addr_t base,
 	uint32 muxRegister, uint8 display, const char* name);
+static void connect_clone(display_info& info);
 
 
 /*!	Takes HDMI0 over: buffer, plane, the monitor's timing, the console.
@@ -1057,6 +1166,13 @@ take_over(display_info& info)
 	info.shown = true;
 	update_mode(info, first, timing.vdisplay);
 	map_hotplug(info.hotplug, kHdmi0Base, kHvsDispEoln, kDisplay, "HDMI0");
+	// Without its hot plug level, HDMI1 gets a copy if it has an EDID.
+	map_hotplug(info.clone.hotplug, kHdmi1Base, kHvsDispDither,
+		kCloneDisplay, "HDMI1");
+	if (info.clone.hotplug.level_register == NULL
+		|| info.clone.hotplug.connected) {
+		connect_clone(info);
+	}
 	return B_OK;
 }
 
@@ -1140,20 +1256,90 @@ hotplug_changed(hotplug_info& hotplug)
 }
 
 
+/*!	Has HDMI1 show what HDMI0 shows, at the preferred timing of its
+	monitor, scaled to fit. HDMI1 is not one of app_server's screens.
+*/
+static void
+connect_clone(display_info& info)
+{
+	uint8 edid[256];
+	size_t length = read_edid(edid, kCloneDisplay);
+	firmware_timing timings[BCM2711_DISPLAY_MAX_MODES] = {};
+	if (edid_timings(edid, length, max_pixel_clock(1), timings,
+			B_COUNT_OF(timings)) == 0) {
+		ERROR("HDMI1: no EDID timing (%" B_PRIuSIZE " bytes of EDID), no "
+			"copy\n", length);
+		return;
+	}
+	firmware_timing& timing = timings[0];
+	timing.display = kCloneDisplay;
+	status_t status = call_unanswered(kTagSetTiming, &timing, sizeof(timing));
+	uint32 power[2] = { kCloneDisplay, 1 };
+	if (status == B_OK)
+		status = sMailbox->property(kTagSetDisplayPower, power, 2);
+
+	// the channel may be off for a moment while the output changes
+	bigtime_t timeout = system_time() + kTimingTimeout;
+	int32 channel = -1;
+	uint32 width = 0, height = 0;
+	while (system_time() < timeout) {
+		channel = hdmi1_channel();
+		if (channel >= 0) {
+			channel_size(channel, width, height);
+			if (width == timing.hdisplay && height == timing.vdisplay)
+				break;
+		}
+		snooze(10000);
+	}
+
+	clone_info& clone = info.clone;
+	clone.timing = timing;
+	clone.shown = true;
+	show_clone_page(info);
+	update_cursor(info, true);
+	INFO("HDMI1: %ux%u at %u Hz (%" B_PRIu32 " kHz, %s, channel %" B_PRId32
+		" at %" B_PRIu32 "x%" B_PRIu32 "), HDMI0's picture at %" B_PRId32
+		",%" B_PRId32 " %" B_PRIu32 "x%" B_PRIu32 "\n", timing.hdisplay,
+		timing.vdisplay, timing.vrefresh, timing.clock, strerror(status),
+		channel, width, height, clone.x, clone.y, clone.width, clone.height);
+}
+
+
+static void
+disconnect_clone(display_info& info)
+{
+	if (!info.clone.shown)
+		return;
+	info.clone.shown = false;
+	remove_plane(kCloneDisplay, kClonePlane);
+	remove_plane(kCloneDisplay, kCloneCursorPlane);
+}
+
+
 /*!	Follows HDMI0's hot plug level; app_server asks once a second. When a
 	monitor is connected, HDMI0 gets its timing and planes again, as the
 	firmware may have reset the output. If the monitor's EDID differs, its
 	modes become the list and \a changed is set: app_server then sets the
 	mode stored for the monitor, or its preferred one. The mode shown stays
-	in the list until then. While HDMI0 is off (DPMS), the register is not
-	read.
+	in the list until then. HDMI1 gets a copy while a monitor is connected
+	to it. While the outputs are off (DPMS), the registers are not read.
 */
 static void
 update_displays(display_info& info, bool& changed)
 {
 	changed = false;
 	bcm2711_display_shared_info& sharedInfo = *info.shared_info;
-	if (sharedInfo.dpms_mode != B_DPMS_ON || !hotplug_changed(info.hotplug))
+	if (sharedInfo.dpms_mode != B_DPMS_ON)
+		return;
+	if (hotplug_changed(info.clone.hotplug)) {
+		INFO("HDMI1: monitor %s\n",
+			info.clone.hotplug.connected ? "connected" : "disconnected");
+		if (info.clone.hotplug.connected)
+			connect_clone(info);
+		else
+			disconnect_clone(info);
+	}
+	if (!hotplug_changed(info.hotplug))
 		return;
 	if (!info.hotplug.connected) {
 		INFO("HDMI0: monitor disconnected\n");
@@ -1447,11 +1633,15 @@ uninit_driver(void)
 		sInfo.cursor.visible = false;
 		update_cursor(sInfo, true);
 		remove_plane();
+		bool cloned = sInfo.clone.shown;
+		disconnect_clone(sInfo);
 		int32 channel = hdmi0_channel();
 		if (channel >= 0)
 			wait_frames(channel, 2);
 		else
 			snooze(100000);
+		if (cloned)
+			wait_frames(hdmi1_channel(), 2);
 		if (sInfo.cursor.buffer.address != NULL)
 			delete_area(sInfo.cursor.buffer.area);
 		delete_area(sInfo.buffer.area);
@@ -1460,6 +1650,8 @@ uninit_driver(void)
 	}
 	if (sInfo.hotplug.level_register != NULL)
 		delete_area(sInfo.hotplug.area);
+	if (sInfo.clone.hotplug.level_register != NULL)
+		delete_area(sInfo.clone.hotplug.area);
 	delete_area(sHvsArea);
 	put_module(BCM2711_MAILBOX_MODULE_NAME);
 }
