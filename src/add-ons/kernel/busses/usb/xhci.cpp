@@ -1712,8 +1712,18 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 	}
 
 	xhci_td* td;
-	while ((td = tdList.RemoveHead()) != NULL)
+	while ((td = tdList.RemoveHead()) != NULL) {
+		// A TD linked while the endpoint was unlocked above still has its
+		// transfer (it isn't in transfers[]). Nothing else will finish it once
+		// its TD is gone, so cancel it like the others.
+		if (td->transfer != NULL) {
+			if (!force)
+				td->transfer->Finished(B_CANCELED, 0);
+			delete td->transfer;
+			td->transfer = NULL;
+		}
 		FreeDescriptor(td);
+	}
 
 	return B_OK;
 }
@@ -3746,8 +3756,9 @@ XHCI::ProcessRecoveryRequests()
 
 			Transfer* transfers[XHCI_MAX_TRANSFERS];
 			int32 transfersCount = 0;
+			DoublyLinkedList<xhci_td> freedTDs;
 			status_t status = RecoverEndpoint(endpoint, transfers,
-				&transfersCount);
+				&transfersCount, freedTDs);
 
 			// Quarantine while the endpoint is still protected from pipe
 			// teardown; after clearing fRecoveryRunning it must not be touched.
@@ -3765,6 +3776,18 @@ XHCI::ProcessRecoveryRequests()
 				transfers[i]->Finished(B_CANCELED, 0);
 				delete transfers[i];
 			}
+
+			// TDs linked while RecoverEndpoint() had the endpoint unlocked
+			// still have their transfers; cancel those as well.
+			xhci_td* td;
+			while ((td = freedTDs.RemoveHead()) != NULL) {
+				if (td->transfer != NULL) {
+					td->transfer->Finished(B_CANCELED, 0);
+					delete td->transfer;
+					td->transfer = NULL;
+				}
+				FreeDescriptor(td);
+			}
 		}
 	}
 }
@@ -3772,10 +3795,16 @@ XHCI::ProcessRecoveryRequests()
 
 /*! Like CancelQueuedTransfers(), but the transfer callbacks are left to the
 	caller, and failures of the dequeue command are reported.
+
+	\param transfers Receives the transfers queued when recovery started; it
+		must have room for XHCI_MAX_TRANSFERS.
+	\param freedTDs Receives the TDs taken off the endpoint, for the caller
+		to free. Those linked while the endpoint was unlocked for the
+		commands still have their transfers, which the caller must cancel.
 */
 status_t
 XHCI::RecoverEndpoint(xhci_endpoint* endpoint, Transfer** transfers,
-	int32* transfersCount)
+	int32* transfersCount, DoublyLinkedList<xhci_td>& freedTDs)
 {
 	if (endpoint->trbs == NULL || endpoint->device == NULL)
 		return B_NO_INIT;
@@ -3802,8 +3831,7 @@ XHCI::RecoverEndpoint(xhci_endpoint* endpoint, Transfer** transfers,
 
 	endpointLocker.Lock();
 
-	DoublyLinkedList<xhci_td> tdList;
-	tdList.TakeFrom(&endpoint->td_list);
+	freedTDs.TakeFrom(&endpoint->td_list);
 
 	if (status == B_OK) {
 		memset(endpoint->trbs, 0, sizeof(xhci_trb) * XHCI_ENDPOINT_RING_SIZE);
@@ -3814,14 +3842,8 @@ XHCI::RecoverEndpoint(xhci_endpoint* endpoint, Transfer** transfers,
 			endpoint->device->slot);
 	} else {
 		// Hardware may still reference these TDs; keep them.
-		endpoint->td_list.TakeFrom(&tdList);
+		endpoint->td_list.TakeFrom(&freedTDs);
 	}
-
-	endpointLocker.Unlock();
-
-	xhci_td* td;
-	while ((td = tdList.RemoveHead()) != NULL)
-		FreeDescriptor(td);
 
 	return status;
 }

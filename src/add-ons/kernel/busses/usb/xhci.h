@@ -199,7 +199,8 @@ private:
 			void				QueueEndpointRecovery(xhci_endpoint* endpoint);
 			void				PurgeEndpointRecovery(xhci_endpoint* endpoint);
 			status_t			RecoverEndpoint(xhci_endpoint* endpoint,
-									Transfer** transfers, int32* transfersCount);
+									Transfer** transfers, int32* transfersCount,
+									DoublyLinkedList<xhci_td>& freedTDs);
 			bool				_IsRecoveryPending(xhci_endpoint* endpoint);
 			void				_StartEndpointRecovery(xhci_endpoint* endpoint,
 									MutexLocker& locker, phys_addr_t source);
