@@ -156,7 +156,16 @@ static int msi_disable = 0;
 TUNABLE_INT("hw.msk.msi_disable", &msi_disable);
 static int legacy_intr = 0;
 TUNABLE_INT("hw.msk.legacy_intr", &legacy_intr);
+#ifdef __HAIKU__
+/*
+ * The network stack asks for the largest MTU a device can do, but uses 1500.
+ * Jumbo buffers are not contiguous in memory here, so each packet, however
+ * small, would cost a copy of all 9 KB from a bounce buffer.
+ */
+static int jumbo_disable = 1;
+#else
 static int jumbo_disable = 0;
+#endif
 TUNABLE_INT("hw.msk.jumbo_disable", &jumbo_disable);
 
 #define MSK_CSUM_FEATURES	(CSUM_TCP | CSUM_UDP)
