@@ -4,6 +4,8 @@ UsePublicHeaders locale ;
 UsePrivateHeaders locale ;
 UsePrivateHeaders shared ;
 
+# collectcatkeys.cpp and linkcatkeys.cpp are shared with the target tools
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src bin locale ] ;
 SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src kits locale ] ;
 SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src kits tracker ] ;
 

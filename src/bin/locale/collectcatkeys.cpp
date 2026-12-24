@@ -19,9 +19,9 @@
 #include <StorageDefs.h>
 #include <String.h>
 
-#include <EditableCatalog.h>
+#include <PlainTextCatalog.h>
 
-using BPrivate::EditableCatalog;
+using BPrivate::PlainTextCatalog;
 
 
 bool showKeys = false;
@@ -38,7 +38,7 @@ bool haveID;
 int32 id;
 
 
-EditableCatalog *catalog = NULL;
+PlainTextCatalog *catalog = NULL;
 
 
 void
@@ -153,13 +153,17 @@ fetchKey(const char *&in)
 	if (*in == ',') {
 		in++;
 		// fetch context:
-		if (!fetchStr(in, ctx, false))
+		if (!fetchStr(in, ctx, false)) {
+			fprintf(stderr, "Context parsing error\n");
 			return false;
+		}
 		if (*in == ',') {
 			in++;
 			// fetch comment:
-			if (!fetchStr(in, cmt, false))
+			if (!fetchStr(in, cmt, false)) {
+				fprintf(stderr, "Comment parsing error\n");
 				return false;
+			}
 		}
 	}
 	return true;
@@ -284,12 +288,13 @@ main(int argc, char **argv)
 		char *buf = inputStr.LockBuffer(sz);
 		off_t rsz = inFile.Read(buf, sz);
 		if (rsz < sz) {
-			fprintf(stderr, "couldn't read %" B_PRId64 " bytes from %s (got "
-				"only %" B_PRId64 ")\n", sz, inputFile, rsz);
+			fprintf(stderr, "couldn't read %" B_PRIdOFF " bytes from %s (got "
+				"only %" B_PRIdOFF ")\n", sz, inputFile, rsz);
 			exit(-1);
 		}
 		inputStr.UnlockBuffer(rsz);
-		catalog = new EditableCatalog("plaintext", catalogSig, catalogLang);
+		catalog = new PlainTextCatalog(outputFile.String(), catalogSig,
+			catalogLang);
 		collectAllCatalogKeys(inputStr);
 		res = catalog->WriteToFile(outputFile.String());
 		if (res != B_OK) {
