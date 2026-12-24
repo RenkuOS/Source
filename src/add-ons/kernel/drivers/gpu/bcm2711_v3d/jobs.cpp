@@ -399,6 +399,10 @@ v3d_submit_job(v3d_file* file, v3d_job* job, const uint32* handles,
 	file->lastJob = job->seqno;
 	for (uint32 i = 0; i < job->bufferCount; i++) {
 		v3d_bo* buffer = job->buffers[i];
+		if (buffer->cacheable) {
+			v3d_clean_dirty_range(buffer);
+			buffer->cpuOwned = false;
+		}
 		buffer->lastJob = job->seqno;
 	}
 	for (uint32 i = 0; i < outSyncCount; i++)

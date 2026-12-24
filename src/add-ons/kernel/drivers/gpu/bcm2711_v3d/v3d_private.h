@@ -53,6 +53,11 @@ struct v3d_bo {
 	team_id		owner;		// the team it belongs to; -1: none
 	uint64		lastJob;
 	v3d_bo*		chain;		// the quarantine, or a job's overflow buffers
+	bool		cacheable;
+	bool		cpuOwned;
+	bool		cpuDirty;
+	size_t		dirtyStart;	// what the CPU may have written, while cpuDirty
+	size_t		dirtyEnd;
 };
 
 struct v3d_job {
@@ -199,13 +204,17 @@ int32		v3d_interrupt(void* data);
 // buffers.cpp
 status_t	v3d_make_uncached(area_id area, void* address, size_t size);
 status_t	v3d_create_buffer(v3d_info* info, size_t size, team_id owner,
-				v3d_bo*& _buffer);
+				v3d_bo*& _buffer, bool cacheable = false);
 void		v3d_put_buffer(v3d_info* info, v3d_bo* buffer);
 void		v3d_free_quarantine(v3d_info* info);
 v3d_bo*		v3d_lookup_buffer(v3d_file* file, uint32 handle);
 status_t	v3d_add_handle(v3d_file* file, v3d_bo* buffer, uint32& _handle);
 void		v3d_sync_cache_lines(addr_t start, addr_t end,
 				bool invalidateOnly);
+void		v3d_sync_cache_range(v3d_bo* buffer, size_t from, size_t to,
+				bool invalidateOnly);
+void		v3d_clean_dirty_range(v3d_bo* buffer);
+void		v3d_mark_dirty(v3d_bo* buffer, size_t from, size_t to);
 
 // jobs.cpp
 status_t	v3d_executor_thread(void* data);

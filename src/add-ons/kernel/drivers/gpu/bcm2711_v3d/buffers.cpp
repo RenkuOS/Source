@@ -7,7 +7,8 @@
 
 
 /*!	Buffer objects: areas of locked RAM with a range of the GPU's address
-	space, and their handles.
+	space, their handles, and the CPU cache maintenance of the cacheable
+	ones.
 */
 
 
@@ -52,6 +53,48 @@ v3d_sync_cache_lines(addr_t start, addr_t end, bool invalidateOnly)
 		else
 			asm volatile("dc civac, %0" : : "r"(line) : "memory");
 	}
+}
+
+
+void
+v3d_sync_cache_range(v3d_bo* buffer, size_t from, size_t to,
+	bool invalidateOnly)
+{
+	addr_t base = (addr_t)buffer->address;
+	v3d_sync_cache_lines(base + from, base + std::min(to, buffer->size),
+		invalidateOnly);
+	memory_full_barrier();
+}
+
+
+/*!	Before a job: writes back what the CPU wrote into a cacheable buffer
+	during its interval. Device locked.
+*/
+void
+v3d_clean_dirty_range(v3d_bo* buffer)
+{
+	if (!buffer->cpuDirty)
+		return;
+	if (buffer->dirtyEnd > buffer->dirtyStart) {
+		v3d_sync_cache_range(buffer, buffer->dirtyStart, buffer->dirtyEnd,
+			false);
+	}
+	buffer->cpuDirty = false;
+	buffer->dirtyStart = buffer->dirtyEnd = 0;
+}
+
+
+void
+v3d_mark_dirty(v3d_bo* buffer, size_t from, size_t to)
+{
+	if (!buffer->cpuDirty || buffer->dirtyEnd <= buffer->dirtyStart) {
+		buffer->dirtyStart = from;
+		buffer->dirtyEnd = to;
+	} else {
+		buffer->dirtyStart = std::min(buffer->dirtyStart, from);
+		buffer->dirtyEnd = std::max(buffer->dirtyEnd, to);
+	}
+	buffer->cpuDirty = true;
 }
 
 
@@ -265,7 +308,7 @@ v3d_free_quarantine(v3d_info* info)
 */
 status_t
 v3d_create_buffer(v3d_info* info, size_t size, team_id owner,
-	v3d_bo*& _buffer)
+	v3d_bo*& _buffer, bool cacheable)
 {
 	size = ROUNDUP(size, B_PAGE_SIZE);
 	if (size == 0 || size > kMaxBufferSize)
@@ -281,6 +324,10 @@ v3d_create_buffer(v3d_info* info, size_t size, team_id owner,
 	buffer->pageCount = size >> kV3dPageShift;
 	buffer->references = 1;
 	buffer->owner = owner;
+	buffer->cacheable = cacheable;
+	buffer->cpuOwned = cacheable;
+	if (cacheable)
+		v3d_mark_dirty(buffer, 0, size);
 
 	v3d_bo** link;
 	buffer->page = v3d_find_free_pages(&info->buffers, buffer->pageCount,
@@ -309,7 +356,7 @@ v3d_create_buffer(v3d_info* info, size_t size, team_id owner,
 	*link = buffer;
 
 	status = map_buffer_pages(info, buffer);
-	if (status == B_OK)
+	if (status == B_OK && !cacheable)
 		status = v3d_make_uncached(buffer->area, buffer->address, size);
 	if (status != B_OK) {
 		release(info, buffer);

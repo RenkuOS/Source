@@ -555,6 +555,8 @@ get_param(v3d_file* file, drm_v3d_get_param& request)
 			request.value = 1;
 			return B_OK;
 		case V3D_HAIKU_PARAM_CACHEABLE_BO:
+			request.value = 2;
+			return B_OK;
 		case V3D_HAIKU_PARAM_IMPORT_BO:
 		case DRM_V3D_PARAM_SUPPORTS_PERFMON:
 		case DRM_V3D_PARAM_SUPPORTS_CPU_QUEUE:
@@ -608,14 +610,15 @@ create_bo(v3d_file* file, void* buffer, size_t length)
 	status_t status = copy_in(request, buffer, length);
 	if (status != B_OK)
 		return status;
-	if (request.flags != 0)
+	if ((request.flags & ~V3D_HAIKU_BO_CACHEABLE) != 0)
 		return B_BAD_VALUE;
 
 	// charged to the team: the limit covers all its files, and buffers
 	// that only its queued jobs still hold
 	MutexLocker locker(info->lock);
 	v3d_bo* bo;
-	status = v3d_create_buffer(info, request.size, file->team, bo);
+	status = v3d_create_buffer(info, request.size, file->team, bo,
+		(request.flags & V3D_HAIKU_BO_CACHEABLE) != 0);
 	if (status != B_OK)
 		return status;
 	status = v3d_add_handle(file, bo, request.handle);
@@ -652,6 +655,7 @@ mmap_bo(v3d_file* file, void* buffer, size_t length)
 	if (bo == NULL)
 		return B_BAD_VALUE;
 	area_id source = bo->area;
+	bool cacheable = bo->cacheable;
 	locker.Unlock();
 
 	void* address = NULL;
@@ -666,7 +670,8 @@ mmap_bo(v3d_file* file, void* buffer, size_t length)
 	// CPU's cache would hide what the GPU reads and writes. (Until the type
 	// is changed, other threads of the team could already store through the
 	// clone, cached; that affects only the caller's own buffer.)
-	status = vm_set_area_memory_type(area, 0, B_WRITE_COMBINING_MEMORY);
+	status = cacheable ? B_OK
+		: vm_set_area_memory_type(area, 0, B_WRITE_COMBINING_MEMORY);
 	if (status == B_OK) {
 		request.offset = (addr_t)address;
 		status = user_memcpy(buffer, &request, sizeof(request));
@@ -737,6 +742,135 @@ close_bo(v3d_file* file, void* buffer, size_t length)
 	file->buffers[request.handle - 1] = NULL;
 	v3d_put_buffer(info, bo);
 	return B_OK;
+}
+
+
+/*!	Waits until no job uses \a bo any more. Device locked; the lock is
+	dropped while waiting, and the caller holds a reference to \a bo.
+*/
+static status_t
+wait_for_gpu(v3d_info* info, v3d_bo* bo, MutexLocker& locker)
+{
+	while (bo->lastJob > info->completed) {
+		uint64 seqno = bo->lastJob;
+		locker.Unlock();
+		status_t status = v3d_wait_for_job(info, seqno, -1);
+		locker.Lock();
+		if (status != B_OK)
+			return status;
+	}
+	return B_OK;
+}
+
+
+static status_t
+cpu_prepare(v3d_file* file, void* buffer, size_t length)
+{
+	v3d_info* info = file->device;
+	v3d_haiku_handle request;
+	status_t status = copy_in(request, buffer, length);
+	if (status != B_OK)
+		return status;
+	if ((request.pad & ~V3D_HAIKU_CPU_READ_ONLY) != 0)
+		return B_BAD_VALUE;
+
+	MutexLocker locker(info->lock);
+	v3d_bo* bo = v3d_lookup_buffer(file, request.handle);
+	if (bo == NULL || !bo->cacheable)
+		return B_BAD_VALUE;
+
+	// the handle may be closed while the lock is dropped
+	bo->references++;
+	status = wait_for_gpu(info, bo, locker);
+	if (status == B_OK && !bo->cpuOwned) {
+		// Never invalidate twice in one CPU interval: the first caller may
+		// have written data the next job needs already, and so may the
+		// ranges CPU_PREPARE_RANGES gave out for writing.
+		v3d_sync_cache_range(bo, 0, bo->size, !bo->cpuDirty);
+		bo->cpuOwned = true;
+	}
+	if (status == B_OK && (request.pad & V3D_HAIKU_CPU_READ_ONLY) == 0)
+		v3d_mark_dirty(bo, 0, bo->size);
+	v3d_put_buffer(info, bo);
+	return status;
+}
+
+
+static status_t
+cpu_prepare_ranges(v3d_file* file, void* buffer, size_t length)
+{
+	v3d_info* info = file->device;
+	v3d_haiku_cpu_ranges request;
+	status_t status = copy_in(request, buffer, length);
+	if (status != B_OK)
+		return status;
+	if ((request.flags & ~V3D_HAIKU_CPU_READ_ONLY) != 0 || request.pad != 0
+		|| request.count == 0 || request.count > V3D_HAIKU_MAX_RANGES) {
+		return B_BAD_VALUE;
+	}
+
+	v3d_haiku_range* ranges = (v3d_haiku_range*)malloc(
+		request.count * sizeof(v3d_haiku_range));
+	if (ranges == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter rangesDeleter(ranges);
+	if (v3d_copy_from_user(ranges, request.ranges,
+			request.count * sizeof(v3d_haiku_range)) != B_OK) {
+		return B_BAD_ADDRESS;
+	}
+
+	MutexLocker locker(info->lock);
+	v3d_bo* bo = v3d_lookup_buffer(file, request.handle);
+	if (bo == NULL)
+		return B_BAD_VALUE;
+
+	// the bytes the ranges cover, checked against the buffer
+	uint64 first = UINT64_MAX, end = 0;
+	for (uint32 i = 0; i < request.count; i++) {
+		const v3d_haiku_range& range = ranges[i];
+		uint64 rows = std::max(range.rows, (uint32)1);
+		uint64 last = range.offset + (rows - 1) * range.stride + range.bytes;
+		if (range.bytes == 0 || range.pad != 0 || range.offset >= bo->size
+			|| (rows > 1 && range.stride < range.bytes) || last > bo->size) {
+			return B_BAD_VALUE;
+		}
+		first = std::min(first, range.offset);
+		end = std::max(end, last);
+	}
+
+	bo->references++;
+	status = wait_for_gpu(info, bo, locker);
+
+	// Lines are cleaned and invalidated: a second prepare in the same
+	// interval then loses nothing the CPU wrote after the first.
+	bool maintain = bo->cacheable && !bo->cpuOwned;
+	if (status == B_OK && bo->cacheable
+		&& (request.flags & V3D_HAIKU_CPU_READ_ONLY) == 0) {
+		v3d_mark_dirty(bo, first, end);
+	}
+	if (status == B_OK && maintain) {
+		// unlocked: the reference keeps the buffer
+		locker.Unlock();
+		addr_t base = (addr_t)bo->address;
+		for (uint32 i = 0; i < request.count; i++) {
+			const v3d_haiku_range& range = ranges[i];
+			uint32 rows = std::max(range.rows, (uint32)1);
+			addr_t start = base + range.offset;
+			if (rows == 1 || range.stride == range.bytes) {
+				v3d_sync_cache_lines(start,
+					start + (size_t)rows * range.bytes, false);
+				continue;
+			}
+			for (uint32 row = 0; row < rows; row++) {
+				addr_t from = start + (size_t)row * range.stride;
+				v3d_sync_cache_lines(from, from + range.bytes, false);
+			}
+		}
+		memory_full_barrier();
+		locker.Lock();
+	}
+	v3d_put_buffer(info, bo);
+	return status;
 }
 
 
@@ -1070,6 +1204,10 @@ v3d_control(void* cookie, uint32 op, void* buffer, size_t length)
 			return wait_bo(file, buffer, length);
 		case V3D_HAIKU_CLOSE_BO:
 			return close_bo(file, buffer, length);
+		case V3D_HAIKU_CPU_PREPARE:
+			return cpu_prepare(file, buffer, length);
+		case V3D_HAIKU_CPU_PREPARE_RANGES:
+			return cpu_prepare_ranges(file, buffer, length);
 
 		case V3D_HAIKU_SUBMIT_CL:
 			return submit_cl(file, buffer, length);
