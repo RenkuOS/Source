@@ -16,6 +16,12 @@
 	Every fifth page is random and can't be compressed: zram refuses those,
 	and the system must carry on with them in RAM.
 
+	The pages are read back by 64 threads at once, each taking every 64th
+	page, so that many swap-ins reach zram at the same time: more than it
+	has buffers for. On a small machine the OOM killer may take that for
+	thrashing and kill the test; "oom_killer false" in the kernel settings
+	turns it off for the run.
+
 	Usage: zram_test [MiB]  (default: the free RAM and half of zram, as far
 	as the free memory allows, which counts the zram device as swap; a
 	tenth of it, at most 64 MiB, is kept free)
@@ -37,6 +43,7 @@
 
 
 static const size_t kPageSize = B_PAGE_SIZE;
+static const int32 kCheckThreads = 64;
 
 
 static bool
@@ -97,6 +104,31 @@ fill_page(uint8* page, uint64 number)
 		page[i] = kWords[(i + (state >> 59)) % (sizeof(kWords) - 1)];
 	}
 	memcpy(page, &number, sizeof(number));
+}
+
+
+struct check_job {
+	uint8*	memory;
+	uint64	pageCount;
+	int32	index;
+	int32*	bad;
+};
+
+
+// Checks every kCheckThreads-th page from the job's index on.
+static status_t
+check_pages(void* data)
+{
+	check_job& job = *(check_job*)data;
+	uint8 expected[B_PAGE_SIZE];
+	for (uint64 i = job.index; i < job.pageCount; i += kCheckThreads) {
+		fill_page(expected, i);
+		if (memcmp(job.memory + i * kPageSize, expected, kPageSize) != 0) {
+			if (atomic_add(job.bad, 1) < 5)
+				printf("page %llu differs\n", (unsigned long long)i);
+		}
+	}
+	return B_OK;
 }
 
 
@@ -164,15 +196,30 @@ main(int argc, char** argv)
 	printf("%llu of our pages are out of RAM\n",
 		(unsigned long long)swappedOut);
 
-	uint8 expected[B_PAGE_SIZE];
-	uint64 bad = 0;
-	for (uint64 i = 0; i < pageCount; i++) {
-		fill_page(expected, i);
-		if (memcmp(memory + i * kPageSize, expected, kPageSize) != 0) {
-			if (bad++ < 5)
-				printf("page %llu differs\n", (unsigned long long)i);
+	// A swap-in that zram fails is a memory fault in that thread, which
+	// ends the test.
+	int32 badPages = 0;
+	check_job jobs[kCheckThreads];
+	thread_id threads[kCheckThreads];
+	for (int32 i = 0; i < kCheckThreads; i++) {
+		jobs[i].memory = memory;
+		jobs[i].pageCount = pageCount;
+		jobs[i].index = i;
+		jobs[i].bad = &badPages;
+		threads[i] = spawn_thread(check_pages, "zram test check",
+			B_NORMAL_PRIORITY, &jobs[i]);
+		if (threads[i] < 0) {
+			printf("FAIL: could not start a checking thread\n");
+			return 1;
 		}
 	}
+	for (int32 i = 0; i < kCheckThreads; i++)
+		resume_thread(threads[i]);
+	for (int32 i = 0; i < kCheckThreads; i++) {
+		status_t result;
+		wait_for_thread(threads[i], &result);
+	}
+	const uint64 bad = badPages;
 	printf("checked in %d s\n", (int)((system_time() - start) / 1000000));
 	print_info("checked");
 

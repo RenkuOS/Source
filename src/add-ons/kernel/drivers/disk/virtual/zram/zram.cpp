@@ -157,6 +157,8 @@ private:
 			area_id				fBuffersArea;
 			int32				fBufferCount;
 			DMAResource*		fDMAResource;
+			sem_id				fDMABuffersSem;
+				// one count for each DMA buffer
 
 			// what is stored, for Dump()
 			page_num_t			fFilledPages;
@@ -182,6 +184,7 @@ ZramDevice::ZramDevice(device_node* node)
 	fBuffersArea(-1),
 	fBufferCount(0),
 	fDMAResource(NULL),
+	fDMABuffersSem(-1),
 	fFilledPages(0),
 	fCompressedPages(0),
 	fStoredBytes(0),
@@ -206,6 +209,8 @@ ZramDevice::~ZramDevice()
 	delete_area(fPagesArea);
 	delete_area(fBuffersArea);
 	delete fDMAResource;
+	if (fDMABuffersSem >= 0)
+		delete_sem(fDMABuffersSem);
 	mutex_destroy(&fLock);
 }
 
@@ -238,6 +243,10 @@ ZramDevice::Init(off_t size)
 	for (int32 i = 0; i < fBufferCount; i++)
 		mutex_init(&fBuffers[i].lock, "zram buffers");
 
+	fDMABuffersSem = create_sem(kDMAResourceBufferCount, "zram buffers");
+	if (fDMABuffersSem < 0)
+		return fDMABuffersSem;
+
 	dma_restrictions restrictions;
 	memset(&restrictions, 0, sizeof(restrictions));
 	fDMAResource = new(std::nothrow) DMAResource;
@@ -251,47 +260,55 @@ ZramDevice::Init(off_t size)
 status_t
 ZramDevice::DoIO(IORequest* request)
 {
-	IOOperation* operation = new(std::nothrow) IOOperation;
-	if (operation == NULL)
-		return B_NO_MEMORY;
-	ObjectDeleter<IOOperation> operationDeleter(operation);
+	// A request holds one DMA buffer at a time, and only while it has one of
+	// the semaphore's counts, so TranslateNext() always finds one free. Too
+	// many requests at once wait here instead of failing, which for a
+	// swap-in would fail the page fault. This waits for other I/O to finish,
+	// never for memory.
+	status_t status = acquire_sem(fDMABuffersSem);
+	if (status != B_OK) {
+		request->SetStatusAndNotify(status);
+		return status;
+	}
 
+	// The request must be finished on every error: the page writer waits
+	// for it. Refusing a page is an ordinary error here.
 	while (!request->IsFinished() || request->RemainingBytes() > 0) {
 		IOBuffer* buffer = request->Buffer();
 		if (!buffer->IsMemoryLocked() && buffer->IsVirtual()) {
-			status_t status = buffer->LockMemory(request->TeamID(),
+			status = buffer->LockMemory(request->TeamID(),
 				request->IsWrite());
-			if (status != B_OK) {
-				request->SetStatusAndNotify(status);
-				return status;
-			}
+			if (status != B_OK)
+				break;
 		}
 
-		// The request must be finished on every error: the page writer
-		// waits for it. Refusing a page is an ordinary error here.
-		status_t status = fDMAResource->TranslateNext(request, operation,
+		// On the stack: storing a page allocates nothing but the result.
+		IOOperation operation;
+		status = fDMAResource->TranslateNext(request, &operation,
 			B_PAGE_SIZE * 16);
-		if (status != B_OK) {
-			request->SetStatusAndNotify(status);
-			return status;
+		if (status != B_OK)
+			break;
+
+		status = _DoIO(&operation);
+		while (status == B_OK && !operation.Finish()) {
+			operation.SetStatus(operation.Status(), 0);
+			status = _DoIO(&operation);
 		}
 
-		status = _DoIO(operation);
-		while (status == B_OK && !operation->Finish()) {
-			operation->SetStatus(operation->Status(), 0);
-			status = _DoIO(operation);
-		}
+		// On an error the operation carries it to the request.
+		request->OperationFinished(&operation);
+		fDMAResource->RecycleBuffer(operation.Buffer());
 		if (status != B_OK) {
-			// The operation carries the error to the request.
-			request->OperationFinished(operation);
-			fDMAResource->RecycleBuffer(operation->Buffer());
+			release_sem(fDMABuffersSem);
 			request->NotifyFinished();
 			return status;
 		}
+	}
 
-		request->OperationFinished(operation);
-		fDMAResource->RecycleBuffer(operation->Buffer());
-		operation->SetParent(NULL);
+	release_sem(fDMABuffersSem);
+	if (status != B_OK) {
+		request->SetStatusAndNotify(status);
+		return status;
 	}
 
 	request->NotifyFinished();
