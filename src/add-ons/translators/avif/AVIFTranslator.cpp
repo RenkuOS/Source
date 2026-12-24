@@ -414,6 +414,10 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 	CObjectDeleter<avifDecoder, void, avifDecoderDestroy>
 		decoderDeleter(decoder);
 
+	system_info info;
+	if (get_system_info(&info) == B_OK)
+		decoder->maxThreads = min_c((int32)info.cpu_count, 8);
+
 	avifResult setIOMemoryResult = avifDecoderSetIOMemory(decoder,
 		reinterpret_cast<const uint8_t *>(streamData), streamSize);
 	if (setIOMemoryResult != AVIF_RESULT_OK)
@@ -444,6 +448,7 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 	avifRGBImageSetDefaults(&rgb, image);
 	rgb.depth = 8;
 	rgb.format = AVIF_RGB_FORMAT_BGRA;
+	rgb.maxThreads = decoder->maxThreads;
 	if (avifRGBImageAllocatePixels(&rgb) != AVIF_RESULT_OK)
 		return B_NO_MEMORY;
 	if (avifImageYUVToRGB(image, &rgb) != AVIF_RESULT_OK)
