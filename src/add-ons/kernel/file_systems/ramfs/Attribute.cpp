@@ -108,13 +108,17 @@ Attribute::WriteAt(off_t offset, const void *buffer, size_t size, size_t *bytesW
 	size_t oldLength = kMaxIndexKeyLength;
 	GetKey(oldKey, &oldLength);
 
+	const off_t oldSize = DataContainer::GetSize();
+
 	// write the new value
 	status_t error = DataContainer::WriteAt(offset, buffer, size, bytesWritten);
 	if (error != B_OK)
 		return error;
 
-	// update index and send notifications
-	_Changed(oldKey, oldLength, offset, size);
+	// Update index and send notifications. The change begins where the
+	// attribute ended, if that is in front of the write: what lies between
+	// is new as well, and the key and the size are different then.
+	_Changed(oldKey, oldLength, offset < oldSize ? offset : oldSize, size);
 	return B_OK;
 }
 
