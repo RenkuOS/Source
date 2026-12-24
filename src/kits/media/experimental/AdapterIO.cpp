@@ -99,9 +99,19 @@ public:
 		bigtime_t totalTimeOut = 0;
 
 		while (bufferSize < position + size) {
+			// Read before fetching the size, so data that arrives, and the
+			// request that completes, in the gap between the two is not
+			// missed: GetSize() below still picks it up even if fOwner
+			// stopped running right after.
+			bool running = fOwner->IsRunning();
+
+			GetSize(&bufferSize);
+			if (bufferSize >= position + size)
+				break;
+
 			// We are not running, no luck to receive
 			// more data, let's return and avoid locking.
-			if (!fOwner->IsRunning())
+			if (!running)
 				return B_NOT_SUPPORTED;
 
 			if (fTimeout != B_INFINITE_TIMEOUT && totalTimeOut >= fTimeout)
@@ -110,7 +120,6 @@ public:
 			snooze(TIMEOUT_QUANTA);
 
 			totalTimeOut += TIMEOUT_QUANTA;
-			GetSize(&bufferSize);
 		}
 		return B_OK;
 	}
