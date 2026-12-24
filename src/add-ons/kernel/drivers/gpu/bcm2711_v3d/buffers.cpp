@@ -101,6 +101,78 @@ map_buffer_pages(v3d_info* info, v3d_bo* buffer)
 }
 
 
+// #pragma mark - limits
+
+
+/*!	What \a team is charged for its buffers' memory; created (at 0) if
+	\a create. Device locked.
+*/
+static v3d_team_usage*
+team_usage(v3d_info* info, team_id team, bool create)
+{
+	for (v3d_team_usage* usage = info->teams; usage != NULL;
+			usage = usage->next) {
+		if (usage->team == team)
+			return usage;
+	}
+	if (!create)
+		return NULL;
+
+	v3d_team_usage* usage = (v3d_team_usage*)calloc(1, sizeof(*usage));
+	if (usage == NULL)
+		return NULL;
+	usage->team = team;
+	usage->next = info->teams;
+	info->teams = usage;
+	return usage;
+}
+
+
+/*!	Takes \a size bytes for \a team (none if negative) out of the limits,
+	or refuses. Device locked.
+*/
+static status_t
+charge(v3d_info* info, team_id team, size_t size)
+{
+	if (!v3d_fits_limit(info->lockedBytes, size, info->maxLockedBytes))
+		return B_NO_MEMORY;
+	if (team >= 0) {
+		v3d_team_usage* usage = team_usage(info, team, false);
+		if (!v3d_fits_limit(usage != NULL ? usage->bytes : 0, size,
+				info->maxTeamBytes)) {
+			return B_NO_MEMORY;
+		}
+		if (usage == NULL && (usage = team_usage(info, team, true)) == NULL)
+			return B_NO_MEMORY;
+		usage->bytes += size;
+	}
+	info->lockedBytes += size;
+	return B_OK;
+}
+
+
+static void
+uncharge(v3d_info* info, team_id team, size_t size)
+{
+	info->lockedBytes -= size;
+	v3d_team_usage* usage = team >= 0 ? team_usage(info, team, false) : NULL;
+	if (usage == NULL)
+		return;
+	usage->bytes -= size;
+	if (usage->bytes != 0)
+		return;
+
+	for (v3d_team_usage** link = &info->teams; *link != NULL;
+			link = &(*link)->next) {
+		if (*link == usage) {
+			*link = usage->next;
+			break;
+		}
+	}
+	free(usage);
+}
+
+
 /*!	Frees the pages of a buffer the GPU can no longer reach, and the
 	buffer. Device locked.
 */
@@ -108,6 +180,7 @@ static void
 free_pages(v3d_info* info, v3d_bo* buffer)
 {
 	delete_area(buffer->area);
+	uncharge(info, buffer->owner, buffer->size);
 	free(buffer);
 }
 
@@ -138,8 +211,12 @@ unlink_buffer(v3d_info* info, v3d_bo* buffer)
 }
 
 
-/*!	Unmaps \a buffer and frees it, but keeps it (pages and GPU range) when
-	the MMU flush fails, and its pages when the core is wedged (spec 2.5).
+/*!	Takes the pages of \a buffer out of the GPU's address space and frees
+	them unless the GPU may still reach them (spec 2.5). When the MMU flush
+	fails, the buffer, and its GPU range, wait in the quarantine until the
+	executor has reset the core (only the executor resets: it owns the
+	registers while a job runs); the pages of a wedged core are kept. An
+	unpowered core reaches nothing. Device locked.
 */
 static void
 release(v3d_info* info, v3d_bo* buffer)
@@ -148,8 +225,12 @@ release(v3d_info* info, v3d_bo* buffer)
 	memory_full_barrier();
 	if (v3d_mmu_flush(info) != B_OK && info->powered) {
 		// the MMU may still translate its range: not given out again yet
-		V3D_TRACE("keeping %" B_PRIuSIZE " bytes and their GPU range\n",
-			buffer->size);
+		buffer->chain = info->quarantine;
+		info->quarantine = buffer;
+		if (!info->needsReset) {
+			info->needsReset = true;
+			release_sem_etc(info->jobSemaphore, 1, B_DO_NOT_RESCHEDULE);
+		}
 		return;
 	}
 	unlink_buffer(info, buffer);
@@ -157,6 +238,24 @@ release(v3d_info* info, v3d_bo* buffer)
 		keep_pages(info, buffer);
 	else
 		free_pages(info, buffer);
+}
+
+
+/*!	After the executor's reset: frees the buffers whose MMU flush failed,
+	unless the core is wedged now. Device locked.
+*/
+void
+v3d_free_quarantine(v3d_info* info)
+{
+	while (info->quarantine != NULL) {
+		v3d_bo* buffer = info->quarantine;
+		info->quarantine = buffer->chain;
+		unlink_buffer(info, buffer);
+		if (info->wedged)
+			keep_pages(info, buffer);
+		else
+			free_pages(info, buffer);
+	}
 }
 
 
@@ -186,7 +285,8 @@ v3d_create_buffer(v3d_info* info, size_t size, team_id owner,
 	v3d_bo** link;
 	buffer->page = v3d_find_free_pages(&info->buffers, buffer->pageCount,
 		link);
-	status_t status = buffer->page != 0 ? B_OK : B_NO_MEMORY;
+	status_t status = buffer->page != 0 ? charge(info, owner, size)
+		: B_NO_MEMORY;
 	if (status != B_OK) {
 		free(buffer);
 		return status;
@@ -200,6 +300,7 @@ v3d_create_buffer(v3d_info* info, size_t size, team_id owner,
 		(void**)&buffer->address);
 	if (buffer->area < 0) {
 		status = buffer->area;
+		uncharge(info, owner, size);
 		free(buffer);
 		return status;
 	}

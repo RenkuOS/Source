@@ -29,6 +29,9 @@
 
 
 static const bigtime_t kTfuTimeout = 3000000;
+static const uint32 kMaxFileJobs = 64;
+static const uint32 kMaxJobs = 256;
+	// queued or running, per file and in all
 
 
 /*!	Waits until \a deadline (absolute) for one of the events in \a mask;
@@ -111,12 +114,19 @@ v3d_executor_thread(void* data)
 			break;
 
 		MutexLocker locker(info->lock);
+		if (info->needsReset) {
+			// an MMU flush failed while freeing buffers (see release())
+			info->needsReset = false;
+			v3d_reset(info, true);
+			v3d_free_quarantine(info);
+		}
 		v3d_job* job = info->firstJob;
 		if (job == NULL)
 			continue;
 		info->firstJob = job->next;
 		if (info->firstJob == NULL)
 			info->lastJob = NULL;
+		info->runningJob = job;
 		bool powered = info->powered;
 		locker.Unlock();
 
@@ -139,13 +149,23 @@ v3d_executor_thread(void* data)
 					strerror(status), failed);
 			}
 			v3d_report_fault(info, verbose);
+			if (powered && job->file != NULL)
+				job->file->resets++;
 			v3d_reset(info, verbose);
 				// does nothing unless powered now
+			// a pending quarantine needs no reset of its own now
+			info->needsReset = false;
+			v3d_free_quarantine(info);
 		}
 
 		for (uint32 i = 0; i < job->bufferCount; i++)
 			v3d_put_buffer(info, job->buffers[i]);
 		info->completed = job->seqno;
+		// a closed file has detached its jobs (job->file = NULL)
+		if (job->file != NULL)
+			job->file->jobsInFlight--;
+		info->jobsInFlight--;
+		info->runningJob = NULL;
 		locker.Unlock();
 
 		info->completedCondition.NotifyAll();
@@ -191,11 +211,12 @@ v3d_wait_for_job(v3d_info* info, uint64 seqno, int64 timeout,
 
 
 /*!	Queues \a job with the buffers that \a handles name (0 entries are
-	skipped). Takes over \a job in any case.
+	skipped), and gives its sequence number to the sync objects
+	\a outSyncs. Takes over \a job in any case.
 */
 status_t
 v3d_submit_job(v3d_file* file, v3d_job* job, const uint32* handles,
-	uint32 count)
+	uint32 count, const uint32* outSyncs, uint32 outSyncCount)
 {
 	v3d_info* info = file->device;
 
@@ -212,6 +233,21 @@ v3d_submit_job(v3d_file* file, v3d_job* job, const uint32* handles,
 		free(job->buffers);
 		free(job);
 		return B_DEVICE_NOT_FOUND;
+	}
+	if (file->jobsInFlight >= kMaxFileJobs || info->jobsInFlight >= kMaxJobs) {
+		// the caller may wait for one of its jobs and try again
+		free(job->buffers);
+		free(job);
+		return B_WOULD_BLOCK;
+	}
+
+	for (uint32 i = 0; i < outSyncCount; i++) {
+		if (outSyncs[i] == 0 || outSyncs[i] > file->syncCount
+			|| file->syncs[outSyncs[i] - 1] == 0) {
+			free(job->buffers);
+			free(job);
+			return B_BAD_VALUE;
+		}
 	}
 
 	for (uint32 i = 0; i < count; i++) {
@@ -230,11 +266,16 @@ v3d_submit_job(v3d_file* file, v3d_job* job, const uint32* handles,
 	}
 
 	job->seqno = ++info->submitted;
+	job->file = file;
+	file->jobsInFlight++;
+	info->jobsInFlight++;
 	file->lastJob = job->seqno;
 	for (uint32 i = 0; i < job->bufferCount; i++) {
 		v3d_bo* buffer = job->buffers[i];
 		buffer->lastJob = job->seqno;
 	}
+	for (uint32 i = 0; i < outSyncCount; i++)
+		file->syncs[outSyncs[i] - 1] = job->seqno + 1;
 
 	job->next = NULL;
 	if (info->lastJob != NULL)

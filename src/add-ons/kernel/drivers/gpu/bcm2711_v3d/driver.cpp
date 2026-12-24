@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <new>
 
 #include <ACPI.h>
@@ -74,8 +75,28 @@ static const size_t kPftfWrongLength = 0x1000;
 static const uint32 kPftfWrongInterrupt = 42;
 static const uint32 kTagGetBoardRevision = 0x00010002;
 
+// A sync object holds the sequence number + 1 of the job it stands for,
+// and is signalled once that job is done; "job 0" is always done. One that
+// waits for a job or to be signalled by hand holds kSyncUnsignaled.
+static const uint64 kSyncUnsignaled = UINT64_MAX;
+static const uint64 kSyncSignaled = 1;
+static const uint32 kMaxSyncs = 65536;
+	// per file
+
 static device_manager_info* sDeviceManager;
 bcm2711_mailbox_module_info* gMailbox;
+
+
+static inline status_t
+v3d_copy_from_user(void* to, uint64 address, size_t size)
+{
+	if (!IS_USER_ADDRESS(address))
+		return B_BAD_ADDRESS;
+	return user_memcpy(to, (void*)(addr_t)address, size);
+}
+
+#include "v3d_out_syncs.h"
+	// read_out_syncs(), MAX_OUT_SYNCS
 
 
 // #pragma mark - ACPI resources
@@ -326,6 +347,11 @@ initialize_device(v3d_info* info)
 	if (status != B_OK)
 		return status;
 
+	// how much memory buffer objects may lock (see v3d_haiku.h)
+	system_info system;
+	get_system_info(&system);
+	info->maxLockedBytes = (uint64)system.max_pages * B_PAGE_SIZE / 2;
+	info->maxTeamBytes = info->maxLockedBytes / 2;
 
 	// the page table: one entry per page of the 4 GB, and the page that
 	// faulting accesses go to
@@ -391,6 +417,7 @@ uninitialize_device(v3d_info* info)
 		remove_io_interrupt_handler(info->interrupt, v3d_interrupt, info);
 	if (info->powered)
 		v3d_power_down(info);
+	v3d_free_quarantine(info);
 
 	// a wedged core may still read the page table and write the scratch
 	// page: they are kept
@@ -403,6 +430,11 @@ uninitialize_device(v3d_info* info)
 	for (area_id area : areas) {
 		if (area >= 0)
 			delete_area(area);
+	}
+	while (info->teams != NULL) {
+		v3d_team_usage* usage = info->teams;
+		info->teams = usage->next;
+		free(usage);
 	}
 	mutex_destroy(&info->lock);
 }
@@ -447,8 +479,15 @@ v3d_free(void* cookie)
 	v3d_info* info = file->device;
 
 	// Jobs still queued or running hold references of their own to their
-	// buffers.
+	// buffers; they only forget the file (for its counters), so closing
+	// never waits for them.
 	MutexLocker locker(info->lock);
+	for (v3d_job* job = info->firstJob; job != NULL; job = job->next) {
+		if (job->file == file)
+			job->file = NULL;
+	}
+	if (info->runningJob != NULL && info->runningJob->file == file)
+		info->runningJob->file = NULL;
 	for (uint32 i = 0; i < file->bufferCount; i++) {
 		if (file->buffers[i] != NULL)
 			v3d_put_buffer(info, file->buffers[i]);
@@ -456,6 +495,7 @@ v3d_free(void* cookie)
 	locker.Unlock();
 
 	free(file->buffers);
+	free(file->syncs);
 	free(file);
 	return B_OK;
 }
@@ -508,23 +548,29 @@ get_param(v3d_file* file, drm_v3d_get_param& request)
 			offset = kCoreIdent2;
 			break;
 		case DRM_V3D_PARAM_SUPPORTS_TFU:
+		case DRM_V3D_PARAM_SUPPORTS_MULTISYNC_EXT:
 			request.value = 1;
 			return B_OK;
 		case DRM_V3D_PARAM_SUPPORTS_CSD:
 		case DRM_V3D_PARAM_SUPPORTS_CACHE_FLUSH:
-		case DRM_V3D_PARAM_SUPPORTS_MULTISYNC_EXT:
 		case V3D_HAIKU_PARAM_CACHEABLE_BO:
 		case V3D_HAIKU_PARAM_IMPORT_BO:
 		case DRM_V3D_PARAM_SUPPORTS_PERFMON:
 		case DRM_V3D_PARAM_SUPPORTS_CPU_QUEUE:
 		case DRM_V3D_PARAM_MAX_PERF_COUNTERS:
 		case DRM_V3D_PARAM_SUPPORTS_SUPER_PAGES:
-		case DRM_V3D_PARAM_CONTEXT_RESET_COUNTER:
 			request.value = 0;
 			return B_OK;
 		case DRM_V3D_PARAM_GLOBAL_RESET_COUNTER:
 			request.value = info->resets;
 			return B_OK;
+		case DRM_V3D_PARAM_CONTEXT_RESET_COUNTER:
+		{
+			// the resets this file's jobs caused
+			MutexLocker locker(info->lock);
+			request.value = file->resets;
+			return B_OK;
+		}
 		default:
 			return B_BAD_VALUE;
 	}
@@ -534,6 +580,18 @@ get_param(v3d_file* file, drm_v3d_get_param& request)
 	if (!info->powered)
 		return B_DEVICE_NOT_FOUND;
 	request.value = v3d_read(base, offset);
+	return B_OK;
+}
+
+
+static status_t
+sync_index(v3d_file* file, uint32 handle, uint32& _index)
+{
+	if (handle == 0 || handle > file->syncCount
+		|| file->syncs[handle - 1] == 0) {
+		return B_BAD_VALUE;
+	}
+	_index = handle - 1;
 	return B_OK;
 }
 
@@ -552,6 +610,8 @@ create_bo(v3d_file* file, void* buffer, size_t length)
 	if (request.flags != 0)
 		return B_BAD_VALUE;
 
+	// charged to the team: the limit covers all its files, and buffers
+	// that only its queued jobs still hold
 	MutexLocker locker(info->lock);
 	v3d_bo* bo;
 	status = v3d_create_buffer(info, request.size, file->team, bo);
@@ -636,6 +696,29 @@ get_bo_offset(v3d_file* file, void* buffer, size_t length)
 
 
 static status_t
+wait_bo(v3d_file* file, void* buffer, size_t length)
+{
+	v3d_info* info = file->device;
+	drm_v3d_wait_bo request;
+	status_t status = copy_in(request, buffer, length);
+	if (status != B_OK)
+		return status;
+	if (request.pad != 0)
+		return B_BAD_VALUE;
+
+	MutexLocker locker(info->lock);
+	v3d_bo* bo = v3d_lookup_buffer(file, request.handle);
+	if (bo == NULL)
+		return B_BAD_VALUE;
+	uint64 seqno = bo->lastJob;
+	locker.Unlock();
+
+	status = v3d_wait_for_job(info, seqno, request.timeout_ns);
+	return status == B_WOULD_BLOCK ? B_TIMED_OUT : status;
+}
+
+
+static status_t
 close_bo(v3d_file* file, void* buffer, size_t length)
 {
 	v3d_info* info = file->device;
@@ -673,16 +756,200 @@ submit_tfu(v3d_file* file, void* buffer, size_t length)
 		&& (job->tfu.flags & ~(uint32)DRM_V3D_SUBMIT_EXTENSION) != 0) {
 		status = B_BAD_VALUE;
 	}
-	if (status == B_OK && (job->tfu.flags != 0 || job->tfu.out_sync != 0)) {
-		// sync objects are not there yet
-		status = B_NOT_SUPPORTED;
+
+	uint32 outSyncs[MAX_OUT_SYNCS];
+	uint32 outSyncCount = 0;
+	if (status == B_OK) {
+		status = read_out_syncs(job->tfu.flags, job->tfu.extensions,
+			job->tfu.out_sync, outSyncs, outSyncCount);
 	}
 	if (status != B_OK)
 		return status;
 
 	uint32 handles[4];
 	memcpy(handles, job->tfu.bo_handles, sizeof(handles));
-	return v3d_submit_job(file, (v3d_job*)jobDeleter.Detach(), handles, 4);
+	return v3d_submit_job(file, (v3d_job*)jobDeleter.Detach(), handles, 4,
+		outSyncs, outSyncCount);
+}
+
+
+// #pragma mark - requests: sync objects
+
+
+static status_t
+sync_create(v3d_file* file, void* buffer, size_t length)
+{
+	v3d_info* info = file->device;
+	v3d_haiku_handle request;
+	status_t status = copy_in(request, buffer, length);
+	if (status != B_OK)
+		return status;
+	if (request.handle != 0
+		|| (request.pad & ~(uint32)V3D_HAIKU_SYNC_UNSIGNALED) != 0) {
+		return B_BAD_VALUE;
+	}
+
+	MutexLocker locker(info->lock);
+	uint32 index = 0;
+	while (index < file->syncCount && file->syncs[index] != 0)
+		index++;
+	if (index == file->syncCount) {
+		if (file->syncCount >= kMaxSyncs)
+			return B_NO_MEMORY;
+		uint32 count = std::min(std::max(file->syncCount * 2, (uint32)16),
+			kMaxSyncs);
+		uint64* table = (uint64*)realloc(file->syncs, count * sizeof(uint64));
+		if (table == NULL)
+			return B_NO_MEMORY;
+		memset(table + file->syncCount, 0,
+			(count - file->syncCount) * sizeof(uint64));
+		file->syncs = table;
+		file->syncCount = count;
+	}
+
+	// in use; signalled unless asked otherwise
+	file->syncs[index] = (request.pad & V3D_HAIKU_SYNC_UNSIGNALED) != 0
+		? kSyncUnsignaled : kSyncSignaled;
+	locker.Unlock();
+
+	v3d_haiku_handle reply = { index + 1, 0 };
+	status = user_memcpy(buffer, &reply, sizeof(reply));
+	if (status != B_OK) {
+		locker.Lock();
+		file->syncs[index] = 0;
+	}
+	return status;
+}
+
+
+/*!	SYNC_WAIT, SYNC_GET, SEQNO_WAIT. */
+static status_t
+sync_wait(v3d_file* file, uint32 op, void* buffer, size_t length)
+{
+	v3d_info* info = file->device;
+	v3d_haiku_sync request;
+	status_t status = copy_in(request, buffer, length);
+	if (status != B_OK)
+		return status;
+	// Only SYNC_WAIT has a flag (wait for the sync object to get a job);
+	// seqno is an input to SEQNO_WAIT only, and SYNC_GET has no timeout.
+	uint32 flags = op == V3D_HAIKU_SYNC_WAIT
+		? (uint32)V3D_HAIKU_SYNC_WAIT_FOR_SUBMIT : 0;
+	if ((request.pad & ~flags) != 0
+		|| (op != V3D_HAIKU_SEQNO_WAIT && request.seqno != 0)
+		|| (op == V3D_HAIKU_SYNC_GET && request.timeout_ns != 0)
+		|| (op == V3D_HAIKU_SEQNO_WAIT && request.handle != 0
+			&& request.handle != V3D_HAIKU_TOKEN)) {
+		return B_BAD_VALUE;
+	}
+
+	if (op == V3D_HAIKU_SEQNO_WAIT && request.handle == 0) {
+		// one of the caller's own jobs
+		MutexLocker locker(info->lock);
+		if (request.seqno > file->lastJob)
+			return B_BAD_VALUE;
+	} else if (op == V3D_HAIKU_SEQNO_WAIT) {
+		// a fence token: the low 31 bits of the sequence number of a job
+		// that has been submitted
+		MutexLocker locker(info->lock);
+		uint64 seqno = (info->submitted & ~(uint64)0x7fffffff)
+			| (request.seqno & 0x7fffffff);
+		if (seqno > info->submitted)
+			seqno -= (uint64)1 << 31;
+		request.seqno = seqno;
+	} else if (op != V3D_HAIKU_SEQNO_WAIT) {
+		// A sync object without a job yet: wait for it to get one (or to
+		// be signalled) if asked to, in small steps.
+		bigtime_t end = request.timeout_ns < 0 ? B_INFINITE_TIMEOUT
+			: system_time() + request.timeout_ns / 1000;
+		while (true) {
+			MutexLocker locker(info->lock);
+			uint32 index;
+			if (sync_index(file, request.handle, index) != B_OK)
+				return B_BAD_VALUE;
+			uint64 state = file->syncs[index];
+			if (state != kSyncUnsignaled) {
+				request.seqno = state - 1;
+				break;
+			}
+			locker.Unlock();
+
+			if (op == V3D_HAIKU_SYNC_GET
+				|| (request.pad & V3D_HAIKU_SYNC_WAIT_FOR_SUBMIT) == 0) {
+				return B_BAD_VALUE;
+			}
+			if (system_time() >= end)
+				return B_TIMED_OUT;
+			status = snooze_etc(500, B_SYSTEM_TIMEBASE, B_CAN_INTERRUPT);
+			if (status == B_INTERRUPTED)
+				return status;
+		}
+		if (request.timeout_ns >= 0) {
+			bigtime_t now = system_time();
+			request.timeout_ns = now >= end ? 0 : (end - now) * 1000;
+		}
+	}
+
+	if (op == V3D_HAIKU_SYNC_GET)
+		return user_memcpy(buffer, &request, sizeof(request));
+
+	status = v3d_wait_for_job(info, request.seqno, request.timeout_ns);
+	return status == B_WOULD_BLOCK ? B_TIMED_OUT : status;
+}
+
+
+/*!	SYNC_DESTROY (a v3d_haiku_handle), SYNC_RESET, SYNC_SIGNAL and
+	SYNC_TRANSFER (a v3d_haiku_sync).
+*/
+static status_t
+sync_set(v3d_file* file, uint32 op, void* buffer, size_t length)
+{
+	v3d_info* info = file->device;
+	v3d_haiku_sync request = {};
+	status_t status;
+	if (op == V3D_HAIKU_SYNC_DESTROY) {
+		v3d_haiku_handle handle;
+		status = copy_in(handle, buffer, length);
+		request.handle = handle.handle;
+		request.pad = handle.pad;
+	} else
+		status = copy_in(request, buffer, length);
+	if (status != B_OK)
+		return status;
+	// only TRANSFER uses seqno (the source sync object), none the timeout
+	if (request.pad != 0 || request.timeout_ns != 0
+		|| (op != V3D_HAIKU_SYNC_TRANSFER && request.seqno != 0)) {
+		return B_BAD_VALUE;
+	}
+
+	MutexLocker locker(info->lock);
+	uint32 index;
+	if (sync_index(file, request.handle, index) != B_OK)
+		return B_BAD_VALUE;
+
+	switch (op) {
+		case V3D_HAIKU_SYNC_DESTROY:
+			file->syncs[index] = 0;
+			break;
+		case V3D_HAIKU_SYNC_RESET:
+			file->syncs[index] = kSyncUnsignaled;
+			break;
+		case V3D_HAIKU_SYNC_SIGNAL:
+			file->syncs[index] = kSyncSignaled;
+			break;
+		default:
+		{
+			// "seqno" names the sync object whose state is taken over
+			uint32 source;
+			if (request.seqno > UINT32_MAX
+				|| sync_index(file, (uint32)request.seqno, source) != B_OK) {
+				return B_BAD_VALUE;
+			}
+			file->syncs[index] = file->syncs[source];
+			break;
+		}
+	}
+	return B_OK;
 }
 
 
@@ -718,11 +985,25 @@ v3d_control(void* cookie, uint32 op, void* buffer, size_t length)
 			return mmap_bo(file, buffer, length);
 		case V3D_HAIKU_GET_BO_OFFSET:
 			return get_bo_offset(file, buffer, length);
+		case V3D_HAIKU_WAIT_BO:
+			return wait_bo(file, buffer, length);
 		case V3D_HAIKU_CLOSE_BO:
 			return close_bo(file, buffer, length);
 
 		case V3D_HAIKU_SUBMIT_TFU:
 			return submit_tfu(file, buffer, length);
+
+		case V3D_HAIKU_SYNC_CREATE:
+			return sync_create(file, buffer, length);
+		case V3D_HAIKU_SYNC_WAIT:
+		case V3D_HAIKU_SYNC_GET:
+		case V3D_HAIKU_SEQNO_WAIT:
+			return sync_wait(file, op, buffer, length);
+		case V3D_HAIKU_SYNC_DESTROY:
+		case V3D_HAIKU_SYNC_RESET:
+		case V3D_HAIKU_SYNC_SIGNAL:
+		case V3D_HAIKU_SYNC_TRANSFER:
+			return sync_set(file, op, buffer, length);
 	}
 
 	return B_DEV_INVALID_IOCTL;

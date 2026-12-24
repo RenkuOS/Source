@@ -34,6 +34,7 @@ enum {
 
 
 struct v3d_file;
+struct v3d_team_usage;
 
 struct v3d_bo {
 	v3d_bo*		next;		// in the device's list, sorted by page
@@ -45,6 +46,7 @@ struct v3d_bo {
 	int32		references;	// handles and jobs
 	team_id		owner;		// the team it belongs to; -1: none
 	uint64		lastJob;
+	v3d_bo*		chain;		// the quarantine, or a job's overflow buffers
 };
 
 struct v3d_job {
@@ -56,6 +58,7 @@ struct v3d_job {
 	v3d_bo**	buffers;
 	uint32		bufferCount;
 	uint64		seqno;
+	v3d_file*	file;	// which submitted it; NULL once that is closed
 };
 
 struct v3d_info {
@@ -93,6 +96,10 @@ struct v3d_info {
 	area_id			scratchArea;
 	phys_addr_t		scratchAddress;
 	v3d_bo*			buffers;
+	uint64			lockedBytes;		// of all buffer objects
+	uint64			maxLockedBytes;		// half of the RAM
+	uint64			maxTeamBytes;		// a quarter of it, per team
+	v3d_team_usage*	teams;				// what each team is charged
 
 	v3d_job*		firstJob;
 	v3d_job*		lastJob;
@@ -107,6 +114,12 @@ struct v3d_info {
 	ConditionVariable eventCondition;
 	uint32			resets;
 	uint32			failedJobs;
+	bool			needsReset;
+		// an MMU flush failed: the executor resets the core (it owns the
+		// registers while a job runs) and then frees the quarantine
+	v3d_bo*			quarantine;		// buffers waiting for that reset
+	uint32			jobsInFlight;	// queued or running, all files
+	v3d_job*		runningJob;
 
 	// what the interrupt handler saw of the last MMU fault or protection
 	// violation, for the executor to report
@@ -121,11 +134,30 @@ struct v3d_file {
 	team_id			team;
 	v3d_bo**		buffers;	// handle - 1 is the index
 	uint32			bufferCount;
+	uint64*			syncs;		// sequence number + 1; 0: free
+	uint32			syncCount;
 	uint64			lastJob;	// the last one submitted through this file
+	uint32			resets;		// caused by this file's jobs
+	uint32			jobsInFlight;	// queued or running
 };
 
 
 extern bcm2711_mailbox_module_info* gMailbox;
+
+
+struct v3d_team_usage {
+	v3d_team_usage*	next;
+	team_id			team;
+	uint64			bytes;
+};
+
+
+/*!	Whether \a size more bytes than \a used stay within \a limit. */
+static inline bool
+v3d_fits_limit(uint64 used, uint64 size, uint64 limit)
+{
+	return size <= limit && used <= limit - size;
+}
 
 
 static inline uint32
@@ -159,6 +191,7 @@ status_t	v3d_make_uncached(area_id area, void* address, size_t size);
 status_t	v3d_create_buffer(v3d_info* info, size_t size, team_id owner,
 				v3d_bo*& _buffer);
 void		v3d_put_buffer(v3d_info* info, v3d_bo* buffer);
+void		v3d_free_quarantine(v3d_info* info);
 v3d_bo*		v3d_lookup_buffer(v3d_file* file, uint32 handle);
 status_t	v3d_add_handle(v3d_file* file, v3d_bo* buffer, uint32& _handle);
 void		v3d_sync_cache_lines(addr_t start, addr_t end,
@@ -169,7 +202,8 @@ status_t	v3d_executor_thread(void* data);
 status_t	v3d_wait_for_job(v3d_info* info, uint64 seqno, int64 timeout,
 				bool interruptible = true);
 status_t	v3d_submit_job(v3d_file* file, v3d_job* job,
-				const uint32* handles, uint32 count);
+				const uint32* handles, uint32 count, const uint32* outSyncs,
+				uint32 outSyncCount);
 
 
 #endif	// V3D_PRIVATE_H
