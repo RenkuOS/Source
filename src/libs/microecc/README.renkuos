@@ -1,0 +1,24 @@
+SPDX-License-Identifier: BSD-2-Clause
+
+micro-ecc, a small ECDH and ECDSA implementation by Kenneth MacKay.
+
+Source:   https://github.com/kmackay/micro-ecc
+Version:  v1.2 (commit 541b3a78026420a3e369c4c9281c396b5e531113)
+Licence:  BSD 2-clause, see LICENSE.txt
+
+Only the C sources are kept (uECC.c, uECC.h, uECC_vli.h, types.h,
+curve-specific.inc, platform-specific.inc); the assembly files are for
+32-bit ARM and AVR. The only change: a first line
+"/* SPDX-License-Identifier: BSD-2-Clause */" in uECC.c, uECC.h,
+uECC_vli.h and types.h, which the RenkuOS licence check requires of every
+source file. Otherwise they are byte-identical to the upstream commit
+above, and to the copy air/OS vendors (airos-works/haiku, branch
+ble-sc-pairing-112, src/libs/microecc).
+
+Used by bluetooth_server for LE Secure Connections pairing (P-256 ECDH):
+src/servers/bluetooth/le/LEP256.c includes uECC.c with only secp256r1
+enabled and its symbols hidden, and uses getentropy() as the random number
+source. micro-ecc's ECDH does not check the peer's point; LEP256.c refuses a
+point that is not on the curve (CVE-2018-5383). The results are checked
+against the Bluetooth Core specification's sample data by
+src/tests/servers/bluetooth/le_pairing_test.
