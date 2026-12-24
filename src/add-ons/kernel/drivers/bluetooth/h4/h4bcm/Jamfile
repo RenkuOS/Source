@@ -9,5 +9,6 @@ SubDirHdrs $(HAIKU_TOP) src add-ons kernel bus_managers acpi acpica include
 	platform ;
 
 KernelAddon h4bcm :
+	h4bcm.cpp
 	mini_uart.cpp
 	;
