@@ -717,17 +717,11 @@ init_bus(device_node* node, void** bus_cookie)
 	}
 
 	// init bus
-	uint32 version = read32(bus->registers + PCH_IC_COMP_VERSION);
-	TRACE_ALWAYS("version 0x%" B_PRIx32 "\n", version);
-	if (version == 0xffffffff) {
-		// Nothing decodes this address: the controller is off, hidden, or
-		// the firmware gave a stale address. Do not program it.
-		status = B_DEVICE_NOT_FOUND;
-		ERROR("init_bus() no controller at 0x%" B_PRIxPHYSADDR "\n",
-			bus->base_addr);
-		goto err;
-	}
+	uint32 version;
 
+	// The firmware may leave the controller held in reset, where its version
+	// can not be read: release it first. An address that nothing decodes
+	// reads as all ones and fails the type check.
 	if (bus->version >= PCH_SKYLAKE) {
 		bus->capabilities = read32(bus->registers + PCH_SUP_CAPABLITIES);
 		TRACE_ALWAYS("init_bus() 0x%" B_PRIx32 " (0x%" B_PRIx32 ")\n",
@@ -742,6 +736,17 @@ init_bus(device_node* node, void** bus_cookie)
 
 		write32(bus->registers + PCH_SUP_RESETS, 0);
 		write32(bus->registers + PCH_SUP_RESETS, PCH_SUP_RESETS_FUNC | PCH_SUP_RESETS_IDMA);
+	}
+
+	version = read32(bus->registers + PCH_IC_COMP_VERSION);
+	TRACE_ALWAYS("version 0x%" B_PRIx32 "\n", version);
+	if (version == 0xffffffff) {
+		// Nothing decodes this address: the controller is off, hidden, or
+		// the firmware gave a stale address. Do not program it.
+		status = B_DEVICE_NOT_FOUND;
+		ERROR("init_bus() no controller at 0x%" B_PRIxPHYSADDR "\n",
+			bus->base_addr);
+		goto err;
 	}
 
 	if (bus->ss_hcnt == 0)

@@ -592,6 +592,7 @@ CachedNode::Allocate(Transaction& transaction, bplustree_node** _node,
 		// set new free node pointer
 		header->free_node_pointer = fNode->left_link;
 		fNode->Initialize();
+		fTree->_NodeReused();
 		return B_OK;
 	}
 
@@ -1051,6 +1052,21 @@ BPlusTree::_AddIterator(TreeIterator* iterator)
 }
 
 
+/*!	Called when a node from the free list is used again: an iterator that has
+	already visited it may rightly come across it once more.
+*/
+void
+BPlusTree::_NodeReused()
+{
+	MutexLocker _(fIteratorLock);
+
+	SinglyLinkedList<TreeIterator>::ConstIterator iterator
+		= fIterators.GetIterator();
+	while (iterator.HasNext())
+		iterator.Next()->fNodesVisited = 0;
+}
+
+
 void
 BPlusTree::_RemoveIterator(TreeIterator* iterator)
 {
@@ -1089,6 +1105,25 @@ BPlusTree::_CompareKeys(const void* key1, int keyLength1, const void* key2,
 	    	break;
 	}
 	return QueryParser::compareKeys(type, key1, keyLength1, key2, keyLength2);
+}
+
+
+/*!	Returns how many nodes the tree can have: a node lies below the maximum
+	size, where the stream has blocks. No walk through the tree visits more
+	of them, unless the links of a damaged tree form a cycle.
+*/
+off_t
+BPlusTree::_MaxNodes() const
+{
+#if _BOOT_MODE
+	const data_stream& data = fStream->data;
+#else
+	const data_stream& data = fStream->Node().data;
+#endif
+	off_t allocated = max_c(data.MaxDirectRange(),
+		max_c(data.MaxIndirectRange(), data.MaxDoubleIndirectRange()));
+
+	return min_c(fHeader.MaximumSize(), allocated) / fNodeSize;
 }
 
 
@@ -1185,7 +1220,8 @@ BPlusTree::_SeekDown(Stack<node_and_key>& stack, const uint8* key,
 		if (status == B_ENTRY_NOT_FOUND && nextOffset == nodeAndKey.nodeOffset)
 			RETURN_ERROR(B_ERROR);
 
-		if ((uint32)stack.CountItems() > fHeader.MaxNumberOfLevels()) {
+		if ((uint32)stack.CountItems() > fHeader.MaxNumberOfLevels()
+			|| stack.CountItems() > _MaxNodes()) {
 			dprintf("BPlusTree::_SeekDown() node walked too deep.\n");
 			break;
 		}
@@ -1349,7 +1385,13 @@ BPlusTree::_InsertDuplicate(Transaction& transaction, CachedNode& cached,
 		int32 arrayCount;
 		const bplustree_node* duplicate;
 		off_t duplicateOffset;
+		off_t nodesVisited = 0;
 		do {
+			if (++nodesVisited > _MaxNodes()) {
+				// the links of a damaged tree form a cycle
+				RETURN_ERROR(B_BAD_DATA);
+			}
+
 			duplicateOffset = bplustree_node::FragmentOffset(oldValue);
 			duplicate = cachedDuplicate.SetTo(duplicateOffset, false);
 			if (duplicate == NULL)
@@ -1740,7 +1782,7 @@ BPlusTree::_SplitNode(bplustree_node* node, off_t nodeOffset,
 	have, so they stay allowed.
 */
 bool
-BPlusTree::_IsValidKeyLength(uint16 keyLength) const
+BPlusTree::IsValidKeyLength(uint16 keyLength) const
 {
 	if (keyLength < BPLUSTREE_MIN_KEY_LENGTH
 		|| keyLength > BPLUSTREE_MAX_KEY_LENGTH)
@@ -1768,7 +1810,7 @@ status_t
 BPlusTree::Insert(Transaction& transaction, const uint8* key, uint16 keyLength,
 	off_t value)
 {
-	if (!_IsValidKeyLength(keyLength))
+	if (!IsValidKeyLength(keyLength))
 		RETURN_ERROR(B_BAD_VALUE);
 #ifdef DEBUG
 	if (value < 0)
@@ -1990,7 +2032,13 @@ BPlusTree::_RemoveDuplicate(Transaction& transaction,
 	}
 
 	// Search the duplicate nodes until the entry could be found (and removed)
+	off_t nodesVisited = 0;
 	while (duplicate != NULL) {
+		if (++nodesVisited > _MaxNodes()) {
+			// the links of a damaged tree form a cycle
+			RETURN_ERROR(B_BAD_DATA);
+		}
+
 		array = duplicate->DuplicateArray();
 		arrayCount = array->Count();
 
@@ -2198,7 +2246,7 @@ status_t
 BPlusTree::Remove(Transaction& transaction, const uint8* key, uint16 keyLength,
 	off_t value)
 {
-	if (!_IsValidKeyLength(keyLength))
+	if (!IsValidKeyLength(keyLength))
 		RETURN_ERROR(B_BAD_VALUE);
 
 	ASSERT_WRITE_LOCKED_INODE(fStream);
@@ -2331,6 +2379,7 @@ BPlusTree::Replace(Transaction& transaction, const uint8* key, uint16 keyLength,
 	ASSERT_WRITE_LOCKED_INODE(fStream);
 
 	off_t nodeOffset = fHeader.RootNode();
+	off_t nodesVisited = 0;
 	CachedNode cached(this);
 	const bplustree_node* node;
 
@@ -2351,7 +2400,7 @@ BPlusTree::Replace(Transaction& transaction, const uint8* key, uint16 keyLength,
 			}
 
 			return status;
-		} else if (nextOffset == nodeOffset)
+		} else if (nextOffset == nodeOffset || ++nodesVisited > _MaxNodes())
 			RETURN_ERROR(B_ERROR);
 
 		nodeOffset = nextOffset;
@@ -2389,6 +2438,7 @@ BPlusTree::Find(const uint8* key, uint16 keyLength, off_t* _value)
 #endif
 
 	off_t nodeOffset = fHeader.RootNode();
+	off_t nodesVisited = 0;
 	CachedNode cached(this);
 	const bplustree_node* node;
 
@@ -2414,7 +2464,7 @@ BPlusTree::Find(const uint8* key, uint16 keyLength, off_t* _value)
 				DEBUGGER(("levels don't match"));
 #endif
 			return status;
-		} else if (nextOffset == nodeOffset)
+		} else if (nextOffset == nodeOffset || ++nodesVisited > _MaxNodes())
 			RETURN_ERROR(B_ERROR);
 
 		nodeOffset = nextOffset;
@@ -2463,7 +2513,7 @@ BPlusTree::_ValidateChildren(TreeCheck& check, uint32 level, off_t offset,
 	for (uint32 i = 0; i < count; i++) {
 		uint16 keyLength;
 		uint8* key = parent->KeyAt(i, &keyLength);
-		if (!_IsValidKeyLength(keyLength)) {
+		if (!IsValidKeyLength(keyLength)) {
 			// e.g. a short key that went in before Insert() refused them
 			dprintf("inode %" B_PRIdOFF ": node %" B_PRIdOFF " key %"
 				B_PRIu32 " has invalid length %" B_PRIu16 "!\n",
@@ -2674,7 +2724,8 @@ BPlusTree::_ValidateChild(TreeCheck& check, CachedNode& cached, uint32 level,
 TreeIterator::TreeIterator(BPlusTree* tree)
 	:
 	fTree(tree),
-	fCurrentNodeOffset(BPLUSTREE_NULL)
+	fCurrentNodeOffset(BPLUSTREE_NULL),
+	fNodesVisited(0)
 {
 #if !_BOOT_MODE
 	tree->_AddIterator(this);
@@ -2712,6 +2763,7 @@ TreeIterator::Goto(int8 to)
 			fCurrentNodeOffset = nodeOffset;
 			fCurrentKey = to == BPLUSTREE_BEGIN ? -1 : node->NumKeys();
 			fDuplicateNode = BPLUSTREE_NULL;
+			fNodesVisited = 0;
 
 			return B_OK;
 		}
@@ -2729,7 +2781,8 @@ TreeIterator::Goto(int8 to)
 
 			nextOffset = BFS_ENDIAN_TO_HOST_INT64(node->Values()[0]);
 		}
-		if (nextOffset == nodeOffset)
+		if (nextOffset == nodeOffset
+			|| ++fNodesVisited > fTree->_MaxNodes())
 			break;
 
 		nodeOffset = nextOffset;
@@ -2793,6 +2846,12 @@ TreeIterator::Traverse(int8 direction, void* key, uint16* keyLength,
 				// one
 				fDuplicateNode = node->RightLink();
 				if (fDuplicateNode != BPLUSTREE_NULL
+					&& ++fNodesVisited > fTree->_MaxNodes()) {
+					// the links of a damaged tree form a cycle
+					fDuplicateNode = BPLUSTREE_NULL;
+					RETURN_ERROR(B_BAD_DATA);
+				}
+				if (fDuplicateNode != BPLUSTREE_NULL
 					&& (node = cached.SetTo(fDuplicateNode, false)) != NULL) {
 					fNumDuplicates = node->CountDuplicates(fDuplicateNode,
 						false);
@@ -2828,6 +2887,12 @@ TreeIterator::Traverse(int8 direction, void* key, uint16* keyLength,
 
 		// are there any more nodes?
 		if (fCurrentNodeOffset != BPLUSTREE_NULL) {
+			if (++fNodesVisited > fTree->_MaxNodes()) {
+				// the links of a damaged tree form a cycle
+				fCurrentNodeOffset = savedNodeOffset;
+				fCurrentKey = savedKey;
+				RETURN_ERROR(B_BAD_DATA);
+			}
 			node = cached.SetTo(fCurrentNodeOffset);
 			if (!node)
 				RETURN_ERROR(B_ERROR);
@@ -2948,9 +3013,11 @@ TreeIterator::Find(const uint8* key, uint16 keyLength)
 			fCurrentNodeOffset = nodeOffset;
 			fCurrentKey = keyIndex - 1;
 			fDuplicateNode = BPLUSTREE_NULL;
+			fNodesVisited = 0;
 
 			return status;
-		} else if (nextOffset == nodeOffset)
+		} else if (nextOffset == nodeOffset
+			|| ++fNodesVisited > fTree->_MaxNodes())
 			RETURN_ERROR(B_ERROR);
 
 		nodeOffset = nextOffset;
@@ -2975,6 +3042,8 @@ TreeIterator::Update(off_t offset, off_t nextOffset, uint16 keyIndex,
 
 	if (nextOffset != BPLUSTREE_NULL) {
 		fCurrentNodeOffset = nextOffset;
+		// the iterator may now pass nodes it has already passed
+		fNodesVisited = 0;
 		if (splitAt <= fCurrentKey) {
 			fCurrentKey -= splitAt;
 			keyIndex -= splitAt;

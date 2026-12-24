@@ -62,6 +62,9 @@ static const uint16 kInvalidHandle = 0xffff;
 
 typedef BObjectList<ServerRemoteDevice> RemoteDevicesList;
 
+static const uint32 kMsgResetComplete = 'rsCm';
+
+
 class LocalDeviceImpl : public LocalDeviceHandler {
 
 private:
@@ -86,6 +89,8 @@ public:
 	void Disconnect(BMessage* message);
 	void DisconnectAll();
 	bool HasLinks();
+	status_t	Reset();
+	bool		CancelPendingReset();
 	void		SetConnectable(bool discoverable = false);
 	bool		IsDiscoverable() const { return fDiscoverable; }
 	void		RequestRemoteName(ServerRemoteDevice* rd);
@@ -102,6 +107,7 @@ private:
 
 	RemoteDevicesList	fRemoteDevicesList;
 	bool				fDiscoverable;
+	int32				fResetPending;
 
 	void SaveRemoteDevices();
 	void LoadRemoteDevices();

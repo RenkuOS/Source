@@ -125,6 +125,10 @@ private:
 				kRequestTrailingHeadersReceived
 			}					fRequestStatus;
 
+			// Whether fOptUsername and fOptPassword may be sent to fUrl: only
+			// while it has the origin the request started with.
+			bool				fSendCredentials;
+
 
 	// Protocol options
 			uint8				fOptMaxRedirs;

@@ -19,7 +19,10 @@
 FileSystemVisitor::FileSystemVisitor(Volume* volume)
 	:
 	fVolume(volume),
-	fIterator(NULL)
+	fIterator(NULL),
+	fPushed(NULL),
+	fPushedSlots(0),
+	fPushedCount(0)
 {
 }
 
@@ -135,11 +138,10 @@ FileSystemVisitor::Next()
 			vnode.SetTo(fVolume, id);
 			status = vnode.Get(&inode);
 			if (status != B_OK) {
-				status = OpenInodeFailed(status, id, fParent, treeName,
+				// Return to the caller even if traversal goes on, so that it
+				// can report the error before the next entry is visited.
+				return OpenInodeFailed(status, id, fParent, treeName,
 					fIterator);
-				if (status == B_OK)
-					continue;
-				return status;
 			}
 
 			status = VisitDirectoryEntry(inode, fParent, treeName);
@@ -147,9 +149,20 @@ FileSystemVisitor::Next()
 				return status;
 
 			if (inode->IsContainer() && !inode->IsIndex()) {
+				if (_AlreadyPushed(inode->BlockRun())) {
+					// Only one entry may refer to a directory; another one
+					// is damage, and may even be a cycle that would keep us
+					// here forever. The directory is (or was) visited
+					// through the entry we found first.
+					return DuplicateDirectoryFound(inode->BlockRun(), fParent,
+						treeName);
+				}
+
 				// push the directory on the stack, it will be visited after
 				// its children
-				_Push(inode->BlockRun(), true);
+				status = _Push(inode->BlockRun(), true);
+				if (status != B_OK)
+					return status;
 
 				// the inode may be deleted behind our back, we keep a
 				// reference so we can check for this
@@ -164,7 +177,9 @@ FileSystemVisitor::Next()
 		// push it on the stack
 		if ((fFlags & VISIT_ATTRIBUTE_DIRECTORIES)
 				&& !inode->Attributes().IsZero()) {
-			_AcquireAndPush(inode->Attributes());
+			status = _PushAttributeDirectory(inode);
+			if (status != B_OK)
+				return status;
 		}
 
 		bool visitingCurrentDirectory = inode->BlockRun() == fCurrent;
@@ -206,12 +221,19 @@ FileSystemVisitor::Start(uint32 flags)
 		if (vnode.InitCheck() != B_OK)
 			return vnode.InitCheck();
 
+		status_t status = _Push(fVolume->Root(), true);
+		if (status != B_OK)
+			return status;
 		vnode.Keep();
-		_Push(fVolume->Root(), true);
+		_AlreadyPushed(fVolume->Root());
 	}
 
-	if (fFlags & VISIT_INDICES)
-		_AcquireAndPush(fVolume->Indices());
+	if (fFlags & VISIT_INDICES) {
+		status_t status = _AcquireAndPush(fVolume->Indices());
+		if (status != B_OK)
+			return status;
+		_AlreadyPushed(fVolume->Indices());
+	}
 
 	if (fFlags & VISIT_REMOVED) {
 		// Put removed vnodes to the stack -- they are not reachable by
@@ -220,8 +242,10 @@ FileSystemVisitor::Start(uint32 flags)
 		while (Inode* inode = iterator.Next()) {
 			Vnode vnode(fVolume, inode->ID());
 			if (vnode.InitCheck() == B_OK) {
+				status_t status = _Push(inode->BlockRun(), true);
+				if (status != B_OK)
+					return status;
 				vnode.Keep();
-				_Push(inode->BlockRun(), true);
 				continue;
 			}
 
@@ -234,7 +258,9 @@ FileSystemVisitor::Start(uint32 flags)
 
 			if ((fFlags & VISIT_ATTRIBUTE_DIRECTORIES) != 0
 				&& !inode->Attributes().IsZero()) {
-				_AcquireAndPush(inode->Attributes());
+				status = _PushAttributeDirectory(inode);
+				if (status != B_OK)
+					return status;
 			}
 		}
 	}
@@ -262,6 +288,55 @@ FileSystemVisitor::Stop()
 		if (node.referenced)
 			put_vnode(fVolume->FSVolume(), fVolume->ToVnode(node.run));
 	}
+
+	free(fPushed);
+	fPushed = NULL;
+	fPushedSlots = 0;
+	fPushedCount = 0;
+}
+
+
+/*!	Remembers that the directory at \a run is pushed on the stack, and
+	returns whether it had been already during this traversal. If memory
+	runs out, it returns \c false, and traversal goes on as if every
+	directory had only one entry.
+*/
+bool
+FileSystemVisitor::_AlreadyPushed(block_run run)
+{
+	if (fPushedCount >= fPushedSlots / 2) {
+		// grow the table, keep it at most half full
+		uint32 slots = fPushedSlots == 0 ? 64 : fPushedSlots * 2;
+		off_t* pushed = (off_t*)calloc(slots, sizeof(off_t));
+		if (pushed == NULL)
+			return false;
+
+		for (uint32 i = 0; i < fPushedSlots; i++) {
+			if (fPushed[i] == 0)
+				continue;
+
+			uint32 index = (uint32)fPushed[i] & (slots - 1);
+			while (pushed[index] != 0)
+				index = (index + 1) & (slots - 1);
+			pushed[index] = fPushed[i];
+		}
+
+		free(fPushed);
+		fPushed = pushed;
+		fPushedSlots = slots;
+	}
+
+	off_t key = fVolume->ToBlock(run) + 1;
+	uint32 index = (uint32)key & (fPushedSlots - 1);
+	while (fPushed[index] != 0) {
+		if (fPushed[index] == key)
+			return true;
+		index = (index + 1) & (fPushedSlots - 1);
+	}
+
+	fPushed[index] = key;
+	fPushedCount++;
+	return false;
 }
 
 
@@ -310,7 +385,9 @@ FileSystemVisitor::VisitInode(Inode* inode, const char* treeName)
 	will be provided. Otherwise, they will be \c NULL.
 
 	\return
-	- \c B_OK : The traversal continues to the next inode
+	- \c B_OK : The traversal continues with the next inode. If the inode
+	  was a directory entry, Next() returns \c B_OK right away, so that the
+	  caller can report the failure; VisitInode() is not called for it.
 	- Other : The traversal stops and the error code is propagated to the
 	  caller of Next().
 */
@@ -328,6 +405,26 @@ FileSystemVisitor::OpenInodeFailed(status_t reason, ino_t id, Inode* parent,
 */
 status_t
 FileSystemVisitor::OpenRemovedInodeFailed(status_t reason, Inode* inode)
+{
+	return B_OK;
+}
+
+
+/*!	Called when a directory is found that another directory entry or inode
+	refers to already. It is visited only once.
+	For a directory entry, \a treeName is its name in \a parent, and Next()
+	returns to its caller afterwards, without calling VisitInode(). For an
+	attribute directory, \a parent is the inode that refers to it, and
+	\a treeName is \c NULL.
+
+	\return
+	- \c B_OK : The traversal continues
+	- Other : The traversal stops and the error code is propagated to the
+	  caller of Next().
+*/
+status_t
+FileSystemVisitor::DuplicateDirectoryFound(block_run run, Inode* parent,
+	const char* treeName)
 {
 	return B_OK;
 }
@@ -365,15 +462,17 @@ FileSystemVisitor::TreeIterationFailed(status_t reason, Inode* parent)
 
 
 /*!	Pushes \a run on the stack. \a referenced tells whether the caller has
-	acquired a reference to the vnode, which the stack then owns.
+	acquired a reference to the vnode, which the stack then owns if this
+	succeeds. If it fails, the traversal must stop, as it would miss a whole
+	directory; the caller keeps its reference then.
 */
-void
+status_t
 FileSystemVisitor::_Push(block_run run, bool referenced)
 {
 	stack_node node;
 	node.run = run;
 	node.referenced = referenced;
-	fStack.Push(node);
+	return fStack.Push(node);
 }
 
 
@@ -381,11 +480,25 @@ FileSystemVisitor::_Push(block_run run, bool referenced)
 	be opened, it is pushed without one: Next() then tries again, and calls
 	OpenInodeFailed() if that fails as well.
 */
-void
+status_t
 FileSystemVisitor::_AcquireAndPush(block_run run)
 {
 	Vnode vnode(fVolume, run);
 	bool referenced = vnode.InitCheck() == B_OK;
-	vnode.Keep();
-	_Push(run, referenced);
+	status_t status = _Push(run, referenced);
+	if (status == B_OK)
+		vnode.Keep();
+
+	return status;
+}
+
+
+status_t
+FileSystemVisitor::_PushAttributeDirectory(Inode* inode)
+{
+	// another inode may have referred to it already
+	if (_AlreadyPushed(inode->Attributes()))
+		return DuplicateDirectoryFound(inode->Attributes(), inode, NULL);
+
+	return _AcquireAndPush(inode->Attributes());
 }

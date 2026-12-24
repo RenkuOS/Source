@@ -130,6 +130,9 @@ public:
 	virtual sem_id				RetraceSemaphore() = 0;
 	virtual status_t			WaitForRetrace(
 									bigtime_t timeout = B_INFINITE_TIMEOUT) = 0;
+	virtual status_t			GetPresentFeedback(
+									accelerant_present_feedback* feedback)
+									{ return B_NOT_SUPPORTED; }
 
 	virtual status_t			SetDPMSMode(uint32 state) = 0;
 	virtual uint32				DPMSMode() = 0;
@@ -182,6 +185,19 @@ public:
 
 	virtual void				ConfigureOverlay(Overlay* overlay);
 	virtual void				HideOverlay(Overlay* overlay);
+
+	// composition layers (atomic external buffer planes)
+	virtual status_t			GetLayerCapabilities(
+									accelerant_layer_capabilities* caps)
+									{ return B_NOT_SUPPORTED; }
+	virtual status_t			ValidateLayerBuffer(
+									accelerant_buffer_handle buffer,
+									team_id ownerTeam)
+									{ return B_NOT_SUPPORTED; }
+	virtual status_t			CommitLayers(const accelerant_layer* layers,
+									const team_id* ownerTeams, uint32 count,
+									uint64* _sequence = NULL)
+									{ return B_NOT_SUPPORTED; }
 
 	// frame buffer access (you need to ReadLock!)
 			RenderingBuffer*	DrawingBuffer() const;

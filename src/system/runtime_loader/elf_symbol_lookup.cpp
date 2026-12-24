@@ -71,6 +71,43 @@ elf_gnuhash(const char* _name)
 }
 
 
+/*!	Returns the number of entries in \a image's dynamic symbol table.
+
+	ELF has no field for it. The SysV hash table has it as its chain count.
+	Images with only a GNU hash table (--hash-style=gnu) need it computed: the
+	hashed symbols follow the unhashed ones (symoffset of them), and the
+	chain of the highest bucket ends at the last symbol, at the first value
+	with bit 0 set.
+*/
+uint32
+dynamic_symbol_count(const image_t* image)
+{
+	if (image->symhash != NULL)
+		return image->symhash[1];
+	if (image->gnuhash.buckets == NULL)
+		return 0;
+
+	const uint32 bucketCount = image->gnuhash.bucket_count;
+	const uint32* chain0 = image->gnuhash.chain0;
+	uint32 lastBucket = 0;
+	for (uint32 i = 0; i < bucketCount; i++) {
+		if (image->gnuhash.buckets[i] > lastBucket)
+			lastBucket = image->gnuhash.buckets[i];
+	}
+	if (lastBucket == 0) {
+		// No hashed symbols, so symoffset is all there is. lld writes the
+		// symbol count there, GNU ld may write 1. A count that is too small
+		// only means that the symbols beyond it aren't cached.
+		return image->gnuhash.buckets + bucketCount - chain0;
+	}
+
+	uint32 symIndex = lastBucket;
+	while ((chain0[symIndex] & 1) == 0)
+		symIndex++;
+	return symIndex + 1;
+}
+
+
 struct match_result {
 	elf_sym* symbol;
 	elf_sym* versioned_symbol;

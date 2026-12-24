@@ -53,6 +53,9 @@ struct file_cache_ref {
 		//	write vs. read)
 	int32			last_access_index;
 	uint16			disabled_count;
+	bool			write_throttled;
+		// writes wait for the modified page quota, see
+		// file_cache_set_write_throttled()
 
 	inline void SetLastAccess(int32 index, off_t access, bool isWrite)
 	{
@@ -352,10 +355,14 @@ read_pages_and_clear_partial(file_cache_ref* ref, void* cookie, off_t offset,
 	status_t status = vfs_read_pages(ref->vnode, cookie, offset, vecs, count,
 		flags, _numBytes);
 
+	// The file may have been shortened meanwhile, even to before the offset.
+	// Nothing of what we have belongs to it then.
+	const off_t fileSize = ref->cache->virtual_end;
 	generic_size_t bytesEnd = *_numBytes;
-
-	if (offset + (off_t)bytesEnd > ref->cache->virtual_end)
-		bytesEnd = ref->cache->virtual_end - offset;
+	if (offset >= fileSize)
+		bytesEnd = 0;
+	else if (offset + (off_t)bytesEnd > fileSize)
+		bytesEnd = fileSize - offset;
 
 	if (status == B_OK && bytesEnd < bytesUntouched) {
 		// Clear out any leftovers that were not touched by the above read.
@@ -505,6 +512,16 @@ read_from_file(file_cache_ref* ref, void* cookie, off_t offset,
 	status_t status = vfs_read_pages(ref->vnode, cookie, offset + pageOffset,
 		&vec, 1, 0, &toRead);
 
+	if (status == B_OK && toRead < bufferSize) {
+		// The file got shorter since the size of the request was checked.
+		// Clear what was not read, like read_into_cache() does.
+		void* rest = (void*)(buffer + toRead);
+		if (IS_USER_ADDRESS(buffer))
+			status = user_memset(rest, 0, bufferSize - toRead);
+		else
+			memset(rest, 0, bufferSize - toRead);
+	}
+
 	if (status == B_OK)
 		reserve_pages(ref, reservation, reservePages, false);
 
@@ -571,6 +588,12 @@ write_to_cache(file_cache_ref* ref, void* cookie, off_t offset,
 
 		status = vfs_read_pages(ref->vnode, cookie, offset, &readVec, 1,
 			B_PHYSICAL_IO_REQUEST, &bytesRead);
+
+		if (status == B_OK && bytesRead < B_PAGE_SIZE) {
+			// the space beyond the file size needs to be cleaned
+			vm_memset_physical(vecs[0].base + bytesRead, 0,
+				B_PAGE_SIZE - bytesRead);
+		}
 	}
 
 	size_t lastPageOffset = (pageOffset + bufferSize) % B_PAGE_SIZE;
@@ -840,7 +863,7 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 			} else
 				function = doWrite ? write_to_cache : read_into_cache;
 
-			if (doWrite) {
+			if (doWrite && ref->write_throttled) {
 				// Make sure there's enough space in the modified queue for the
 				// next set of pages. The situation can change while we have locks
 				// released, but since the modified quota is "best effort" anyway
@@ -1350,6 +1373,7 @@ file_cache_create(dev_t mountID, ino_t vnodeID, off_t size)
 	memset(ref->last_access, 0, sizeof(ref->last_access));
 	ref->last_access_index = 0;
 	ref->disabled_count = 0;
+	ref->write_throttled = true;
 
 	// TODO: delay VMCache creation until data is
 	//	requested/written for the first time? Listing lots of
@@ -1468,6 +1492,32 @@ file_cache_set_size(void* _cacheRef, off_t newSize)
 		// Note, the priority doesn't really matter, since this cache doesn't
 		// reserve any memory.
 	return status;
+}
+
+
+/*!	Sets whether file_cache_write() waits until the device has few enough
+	modified pages before it adds to them (the default), or never does.
+
+	The wait is for the page writer, which needs what the file system's
+	write hooks need for every file it writes back: in most file systems a
+	lock of the node. A file system that calls file_cache_write() with such
+	a lock held, of any node that may have modified pages, cannot wait: the
+	page writer would wait for the lock in turn, and neither would get
+	anywhere. If it cannot avoid that for some of its files (those it writes
+	in a transaction that has locked other nodes, say), it turns the wait
+	off for them. Their writes are then not held back when the device cannot
+	keep up, so this is for files that are written rarely, or in small
+	amounts.
+*/
+extern "C" void
+file_cache_set_write_throttled(void* _cacheRef, bool throttled)
+{
+	file_cache_ref* ref = (file_cache_ref*)_cacheRef;
+	if (ref == NULL)
+		return;
+
+	AutoLocker<VMCache> _(ref->cache);
+	ref->write_throttled = throttled;
 }
 
 

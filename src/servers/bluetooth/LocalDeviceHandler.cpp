@@ -6,6 +6,8 @@
 
 #include "LocalDeviceHandler.h"
 
+#include <bluetooth/bluetooth_error.h>
+
 
 LocalDeviceHandler::LocalDeviceHandler(HCIDelegate* hd)
 {
@@ -76,6 +78,23 @@ LocalDeviceHandler::ClearWantedEvent(BMessage* msg)
 {
 	fEventsWanted.Lock();
 	fEventsWanted.RemoveMessage(msg);
+	fEventsWanted.Unlock();
+}
+
+
+void
+LocalDeviceHandler::FailPendingRequests()
+{
+	fEventsWanted.Lock();
+	BMessage* request;
+	while ((request = fEventsWanted.NextMessage()) != NULL) {
+		if (request->IsSourceWaiting()) {
+			BMessage reply(B_ERROR);
+			reply.AddUInt8("status", BT_ERROR);
+			request->SendReply(&reply);
+		}
+		delete request;
+	}
 	fEventsWanted.Unlock();
 }
 

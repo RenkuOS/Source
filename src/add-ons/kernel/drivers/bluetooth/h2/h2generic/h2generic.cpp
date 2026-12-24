@@ -750,9 +750,10 @@ device_control(void* cookie, uint32 msg, void* params, size_t size)
 
 	switch (msg) {
 		case ISSUE_BT_COMMAND: {
-			// an HCI command is at most its header and 255 bytes of
+			// an HCI command is its header and at most 255 bytes of
 			// parameters: the size comes from userland, and goes on the stack
-			if (size == 0 || size > HCI_COMMAND_HDR_SIZE + 255) {
+			if (size < HCI_COMMAND_HDR_SIZE
+				|| size > HCI_COMMAND_HDR_SIZE + 255) {
 				TRACE("%s: Invalid size control\n", __func__);
 				err = B_BAD_VALUE;
 				break;
@@ -761,6 +762,14 @@ device_control(void* cookie, uint32 msg, void* params, size_t size)
 			void* _params = alloca(size);
 			if (user_memcpy(_params, params, size) != B_OK) {
 				err = B_BAD_ADDRESS;
+				break;
+			}
+
+			// a controller would wait for the parameters the header promises
+			if (((hci_command_header*)_params)->clen
+					!= size - HCI_COMMAND_HDR_SIZE) {
+				TRACE("%s: Invalid command length\n", __func__);
+				err = B_BAD_VALUE;
 				break;
 			}
 

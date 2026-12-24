@@ -55,6 +55,8 @@ public:
 	virtual sem_id				RetraceSemaphore();
 	virtual status_t			WaitForRetrace(
 									bigtime_t timeout = B_INFINITE_TIMEOUT);
+	virtual status_t			GetPresentFeedback(
+									accelerant_present_feedback* feedback);
 
 	virtual status_t			SetDPMSMode(uint32 state);
 	virtual uint32				DPMSMode();
@@ -80,6 +82,16 @@ public:
 
 	virtual void				ConfigureOverlay(Overlay* overlay);
 	virtual void				HideOverlay(Overlay* overlay);
+
+	// composition layers
+	virtual status_t			GetLayerCapabilities(
+									accelerant_layer_capabilities* caps);
+	virtual status_t			ValidateLayerBuffer(
+									accelerant_buffer_handle buffer,
+									team_id ownerTeam);
+	virtual status_t			CommitLayers(const accelerant_layer* layers,
+									const team_id* ownerTeams, uint32 count,
+									uint64* _sequence = NULL);
 
 	// cursor handling
 	virtual	void				SetCursor(ServerCursor* cursor);
@@ -173,6 +185,7 @@ private:
 			BLocker				fDamageReportingLock;
 			bool				fDamageReportingRequested;
 			bool				fHasBackBuffer;
+			accelerant_get_present_feedback fAccGetPresentFeedback;
 			thread_id			fDisplayThread;
 			sem_id				fDisplayQuitSem;
 			bool				fInternalPanelOn;
@@ -188,6 +201,12 @@ private:
 			allocate_overlay			fAccAllocateOverlay;
 			release_overlay				fAccReleaseOverlay;
 			configure_overlay			fAccConfigureOverlay;
+
+			// composition layer hooks
+			accelerant_get_layer_capabilities fAccGetLayerCapabilities;
+			accelerant_validate_layer_buffer fAccValidateLayerBuffer;
+			accelerant_commit_layers	fAccCommitLayers;
+			accelerant_layer_capabilities fLayerCaps;
 
 			frame_buffer_config	fFrameBufferConfig;
 			int					fModeCount;

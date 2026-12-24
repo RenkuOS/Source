@@ -1,0 +1,20 @@
+/*
+ * Copyright (c) 2026 Johan Wagenheim <johan@dospuntos.no>
+ * Modifications Copyright 2026 Akakor. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
+ */
+
+resource app_signature "application/x-vnd.Haiku-QOITranslator";
+
+resource app_version {
+	major  = 0,
+	middle = 2,
+	minor  = 0,
+
+	variety = B_APPV_FINAL,
+	internal = 0,
+
+	short_info = "0.2.0",
+	long_info  = "Haiku QOITranslator Add-On"
+};
