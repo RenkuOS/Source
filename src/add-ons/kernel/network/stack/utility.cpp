@@ -36,6 +36,9 @@
 // list scanned in full on every wake-up before made thousands of timers
 // (connections in TIME_WAIT) slow down every other timer of the stack
 // (airos-works/haiku#121).
+// The O(log n) is amortized: timers added one by one in due order all become
+// children of the root, and the first removal after that pairs all of them,
+// with sTimerLock held. The removals after it are cheap again.
 static net_timer* sTimerHeap;
 static mutex sTimerLock;
 static sem_id sTimerWaitSem;
