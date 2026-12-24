@@ -2591,6 +2591,62 @@ Desktop::Redraw()
 }
 
 
+status_t
+Desktop::SetDisplaySuspended(bool suspended)
+{
+	{
+		AutoWriteLocker windowLocker(fWindowLock);
+
+		if (suspended) {
+			_SuspendDirectFrameBufferAccess();
+
+			AutoWriteLocker screenLocker(fScreenLock);
+			status_t status = HWInterface()->Suspend();
+			if (status != B_OK) {
+				screenLocker.Unlock();
+				_ResumeDirectFrameBufferAccess();
+			}
+			return status;
+		}
+
+		_SuspendDirectFrameBufferAccess();
+
+		AutoWriteLocker screenLocker(fScreenLock);
+		status_t status = HWInterface()->Resume();
+		if (status != B_OK) {
+			screenLocker.Unlock();
+			_ResumeDirectFrameBufferAccess();
+			return status;
+		}
+
+		if (HWInterface()->ModeSetPending()) {
+			for (int32 i = 0; i < fVirtualScreen.CountScreens(); i++) {
+				Screen* screen = fVirtualScreen.ScreenAt(i);
+				if (screen == NULL || screen->HWInterface() != HWInterface())
+					continue;
+
+				display_mode mode;
+				screen->GetMode(mode);
+				status_t modeStatus = screen->SetMode(mode);
+				if (modeStatus != B_OK) {
+					status = modeStatus;
+					break;
+				}
+				_ScreenChanged(screen);
+			}
+		}
+
+		screenLocker.Unlock();
+		_ResumeDirectFrameBufferAccess();
+		if (status != B_OK)
+			return status;
+	}
+
+	Redraw();
+	return B_OK;
+}
+
+
 /*!	The windows' shadows or rounded corners have been switched on or off. The
 	windows on other workspaces follow when their clipping is rebuilt.
 */

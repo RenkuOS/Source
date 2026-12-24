@@ -3550,13 +3550,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			status_t status = B_PERMISSION_DENIED;
 			if (get_team_info(fClientTeam, &teamInfo) == B_OK
 				&& teamInfo.uid == 0) {
-				if (suspended) {
-					status = fDesktop->HWInterface()->Suspend();
-				} else {
-					status = fDesktop->HWInterface()->Resume();
-					if (status == B_OK)
-						fDesktop->Redraw();
-				}
+				status = fDesktop->SetDisplaySuspended(suspended);
 			}
 
 			fLink.StartMessage(status);

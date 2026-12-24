@@ -7,6 +7,11 @@ SimpleTest app_server_debug :
 	: be
 ;
 
+UseHeaders [ FDirName $(HAIKU_TOP) src servers app drawing ] ;
+SimpleTest DisplayPowerStateTest :
+	DisplayPowerStateTest.cpp
+;
+
 SetSubDirSupportedPlatforms libbe_test ;
 
 # No need to define any of those targets, when not building for libbe_test

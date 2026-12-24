@@ -180,7 +180,7 @@ private:
 			// power hooks
 			accelerant_suspend	fAccSuspend;
 			accelerant_resume	fAccResume;
-			display_power_state	fPowerState;
+			DisplayPowerState	fPowerState;
 
 			// brightness hooks
 			set_brightness		fAccSetBrightness;

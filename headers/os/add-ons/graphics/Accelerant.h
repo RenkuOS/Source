@@ -354,9 +354,10 @@ typedef status_t (*accelerant_get_present_feedback)(
 
 typedef status_t (*accelerant_suspend)(void);
 typedef status_t (*accelerant_resume)(void);
-	/* app_server calls suspend before system sleep and resume after wake-up,
-	   then re-applies the active display mode. Both hooks must be provided
-	   together. */
+	/* Called by app_server when power_daemon suspends or resumes the display
+	   (for example on lid close and open). Resume must restore panel power or
+	   DPMS state so app_server can re-apply the active display mode. Both
+	   hooks must be provided together. */
 
 typedef uint64 accelerant_buffer_handle;
 	/* Opaque handle issued by the driver's client library; 0 is invalid. */

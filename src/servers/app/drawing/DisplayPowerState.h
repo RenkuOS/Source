@@ -6,75 +6,72 @@
 #define DISPLAY_POWER_STATE_H
 
 
-#ifndef __cplusplus
-#	include <stdbool.h>
-#endif
-#include <stddef.h>
+class DisplayPowerState {
+public:
+	DisplayPowerState()
+		:
+		fSuspended(false),
+		fHadMode(false)
+	{
+	}
 
+	/*!	Both suspend and resume hooks must be present together so app_server
+		never suspends a display that cannot be resumed.
+	*/
+	static bool HooksUsable(bool hasSuspend, bool hasResume)
+	{
+		return hasSuspend && hasResume;
+	}
 
-typedef struct {
-	bool	suspended;
-	bool	had_mode;
-} display_power_state;
+	/*!	Returns true if a suspend transition should invoke the accelerant's
+		suspend hook (false if already suspended — idempotent).
+	*/
+	bool ShouldSuspend() const
+	{
+		return !fSuspended;
+	}
 
+	/*!	Records the result of the accelerant's suspend hook. */
+	void RecordSuspend(bool succeeded, bool hasActiveMode)
+	{
+		if (!succeeded)
+			return;
 
-/*!	Both suspend and resume hooks must be present together so app_server
-	never suspends a display that cannot be resumed.
-*/
-static inline bool
-display_power_hooks_usable(bool hasSuspend, bool hasResume)
-{
-	return hasSuspend && hasResume;
-}
+		fSuspended = true;
+		fHadMode = hasActiveMode;
+	}
 
+	/*!	Returns true if a resume transition should invoke the accelerant's
+		resume hook (false if not currently suspended — idempotent).
+	*/
+	bool ShouldResume() const
+	{
+		return fSuspended;
+	}
 
-/*!	Returns true if a suspend transition should invoke the accelerant's
-	suspend hook (false if already suspended — idempotent).
-*/
-static inline bool
-display_power_should_suspend(const display_power_state* state)
-{
-	return state != NULL && !state->suspended;
-}
+	/*!	Records the result of the accelerant's resume hook and returns true if
+		app_server should re-apply the saved display mode.
+	*/
+	bool RecordResume(bool succeeded)
+	{
+		if (!succeeded || !fSuspended)
+			return false;
 
+		bool restoreMode = fHadMode;
+		fSuspended = false;
+		fHadMode = false;
+		return restoreMode;
+	}
 
-/*!	Records the result of the accelerant's suspend hook. */
-static inline void
-display_power_record_suspend(display_power_state* state, bool succeeded,
-	bool hasActiveMode)
-{
-	if (state == NULL || !succeeded)
-		return;
+	bool IsSuspended() const
+	{
+		return fSuspended;
+	}
 
-	state->suspended = true;
-	state->had_mode = hasActiveMode;
-}
-
-
-/*!	Returns true if a resume transition should invoke the accelerant's
-	resume hook (false if not currently suspended — idempotent).
-*/
-static inline bool
-display_power_should_resume(const display_power_state* state)
-{
-	return state != NULL && state->suspended;
-}
-
-
-/*!	Records the result of the accelerant's resume hook and returns true if
-	app_server should re-apply the saved display mode.
-*/
-static inline bool
-display_power_record_resume(display_power_state* state, bool succeeded)
-{
-	if (state == NULL || !succeeded || !state->suspended)
-		return false;
-
-	bool restoreMode = state->had_mode;
-	state->suspended = false;
-	state->had_mode = false;
-	return restoreMode;
-}
+private:
+	bool	fSuspended;
+	bool	fHadMode;
+};
 
 
 #endif	// DISPLAY_POWER_STATE_H

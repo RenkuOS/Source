@@ -37,72 +37,72 @@ static int sChecks = 0;
 static void
 TestHookPairRequirement()
 {
-	CHECK(!display_power_hooks_usable(false, false));
-	CHECK(!display_power_hooks_usable(true, false));
-	CHECK(!display_power_hooks_usable(false, true));
-	CHECK(display_power_hooks_usable(true, true));
+	CHECK(!DisplayPowerState::HooksUsable(false, false));
+	CHECK(!DisplayPowerState::HooksUsable(true, false));
+	CHECK(!DisplayPowerState::HooksUsable(false, true));
+	CHECK(DisplayPowerState::HooksUsable(true, true));
 }
 
 
 static void
 TestNormalSuspendResumeCycle()
 {
-	display_power_state st = { false, false };
+	DisplayPowerState state;
 
-	CHECK(!display_power_should_resume(&st));
-	CHECK(display_power_should_suspend(&st));
+	CHECK(!state.ShouldResume());
+	CHECK(state.ShouldSuspend());
 
-	display_power_record_suspend(&st, true, true);
-	CHECK(st.suspended);
-	CHECK(!display_power_should_suspend(&st));
-	CHECK(display_power_should_resume(&st));
+	state.RecordSuspend(true, true);
+	CHECK(state.IsSuspended());
+	CHECK(!state.ShouldSuspend());
+	CHECK(state.ShouldResume());
 
-	bool restoreMode = display_power_record_resume(&st, true);
-	CHECK(!st.suspended);
+	bool restoreMode = state.RecordResume(true);
+	CHECK(!state.IsSuspended());
 	CHECK(restoreMode);
-	CHECK(!display_power_should_resume(&st));
-	CHECK(display_power_should_suspend(&st));
+	CHECK(!state.ShouldResume());
+	CHECK(state.ShouldSuspend());
 }
 
 
 static void
 TestSuspendFailureLeavesActive()
 {
-	display_power_state st = { false, false };
-	CHECK(display_power_should_suspend(&st));
-	display_power_record_suspend(&st, false, true);
-	CHECK(!st.suspended);
-	CHECK(display_power_should_suspend(&st));
-	CHECK(!display_power_should_resume(&st));
+	DisplayPowerState state;
+	CHECK(state.ShouldSuspend());
+	state.RecordSuspend(false, true);
+	CHECK(!state.IsSuspended());
+	CHECK(state.ShouldSuspend());
+	CHECK(!state.ShouldResume());
 }
 
 
 static void
 TestResumeFailureStaysSuspendedForRetry()
 {
-	display_power_state st = { false, false };
-	display_power_record_suspend(&st, true, true);
-	CHECK(st.suspended);
+	DisplayPowerState state;
+	state.RecordSuspend(true, true);
+	CHECK(state.IsSuspended());
 
 	// First resume fails -> stay suspended so caller can retry.
-	CHECK(!display_power_record_resume(&st, false));
-	CHECK(st.suspended);
-	CHECK(display_power_should_resume(&st));
+	CHECK(!state.RecordResume(false));
+	CHECK(state.IsSuspended());
+	CHECK(state.ShouldResume());
 
 	// Retry succeeds -> transitions back to active and restores mode.
-	CHECK(display_power_record_resume(&st, true));
-	CHECK(!st.suspended);
+	CHECK(state.RecordResume(true));
+	CHECK(!state.IsSuspended());
 }
 
 
 static void
 TestNoModeRestoreIfNoActiveModeBeforeSuspend()
 {
-	display_power_state st = { false, false };
-	display_power_record_suspend(&st, true, false);
-	CHECK(st.suspended);
-	CHECK(!display_power_record_resume(&st, true));
-	CHECK(!st.suspended);
+	DisplayPowerState state;
+	state.RecordSuspend(true, false);
+	CHECK(state.IsSuspended());
+	CHECK(!state.RecordResume(true));
+	CHECK(!state.IsSuspended());
 }
 
 

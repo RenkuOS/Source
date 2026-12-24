@@ -200,8 +200,6 @@ AccelerantHWInterface::AccelerantHWInterface()
 	//fSyncToken.engine_id = 0;
 	memset(&fSyncToken, 0, sizeof(sync_token));
 	memset(&fLayerCaps, 0, sizeof(fLayerCaps));
-	fPowerState.suspended = false;
-	fPowerState.had_mode = false;
 }
 
 
@@ -467,7 +465,8 @@ AccelerantHWInterface::_SetupDefaultHooks()
 		B_ACCELERANT_SUSPEND, NULL);
 	fAccResume = (accelerant_resume)fAccelerantHook(
 		B_ACCELERANT_RESUME, NULL);
-	if (!display_power_hooks_usable(fAccSuspend != NULL, fAccResume != NULL)) {
+	if (!DisplayPowerState::HooksUsable(fAccSuspend != NULL,
+			fAccResume != NULL)) {
 		fAccSuspend = NULL;
 		fAccResume = NULL;
 	}
@@ -1335,15 +1334,17 @@ AccelerantHWInterface::Suspend()
 {
 	AutoWriteLocker _(this);
 
-	if (!display_power_hooks_usable(fAccSuspend != NULL, fAccResume != NULL))
+	if (!DisplayPowerState::HooksUsable(fAccSuspend != NULL,
+			fAccResume != NULL)) {
 		return B_NOT_SUPPORTED;
-	if (!display_power_should_suspend(&fPowerState))
+	}
+	if (!fPowerState.ShouldSuspend())
 		return B_OK;
 
 	status_t status = fAccSuspend();
 	bool hasMode = fDisplayMode.virtual_width > 0
 		&& fDisplayMode.virtual_height > 0;
-	display_power_record_suspend(&fPowerState, status == B_OK, hasMode);
+	fPowerState.RecordSuspend(status == B_OK, hasMode);
 	return status;
 }
 
@@ -1351,43 +1352,24 @@ AccelerantHWInterface::Suspend()
 status_t
 AccelerantHWInterface::Resume()
 {
-	display_mode modeToRestore;
-	bool restoreMode = false;
+	AutoWriteLocker _(this);
 
-	{
-		AutoWriteLocker _(this);
-
-		if (!display_power_hooks_usable(fAccSuspend != NULL,
-				fAccResume != NULL)) {
-			return B_NOT_SUPPORTED;
-		}
-		if (!display_power_should_resume(&fPowerState))
-			return B_NO_INIT;
-
-		status_t status = fAccResume();
-		restoreMode = display_power_record_resume(&fPowerState,
-			status == B_OK);
-		if (status != B_OK)
-			return status;
-
-		if (restoreMode) {
-			modeToRestore = fDisplayMode;
-			// Force SetMode() to re-program hardware even for the same mode.
-			fDisplayMode.virtual_width = 0;
-			fDisplayMode.virtual_height = 0;
-		}
+	if (!DisplayPowerState::HooksUsable(fAccSuspend != NULL,
+			fAccResume != NULL)) {
+		return B_NOT_SUPPORTED;
 	}
+	if (!fPowerState.ShouldResume())
+		return B_NO_INIT;
+
+	status_t status = fAccResume();
+	bool restoreMode = fPowerState.RecordResume(status == B_OK);
+	if (status != B_OK)
+		return status;
 
 	if (restoreMode) {
-		status_t modeStatus = SetMode(modeToRestore);
-		if (modeStatus != B_OK) {
-			AutoWriteLocker _(this);
-			if (fDisplayMode.virtual_width == 0
-				&& fDisplayMode.virtual_height == 0) {
-				fDisplayMode = modeToRestore;
-			}
-		}
-		return modeStatus;
+		// Force Desktop/Screen to re-program hardware on the active mode
+		// without clearing fDisplayMode or releasing the write lock.
+		fModeSetPending = true;
 	}
 	return B_OK;
 }
