@@ -1099,6 +1099,11 @@ Journal::_WriteTransactionToLog(bool* _flushed)
 			if (id >= B_OK) {
 				fTransactionID = id;
 				fUnwrittenTransactions = 1;
+				// The changes that freed the remaining runs are in the log
+				// already: if this entry fails, they must stay pending.
+				fPendingFreesAtStart
+					= fVolume->Allocator().CountPendingFrees();
+				fPendingFreesAtBatchStart = fPendingFreesAtStart;
 				return _WriteTransactionToLog();
 			}
 		}
@@ -1323,10 +1328,6 @@ Journal::_TransactionSize() const
 }
 
 
-/*!	Returns whether the current transaction can grow by \a blocks. If it is
-	not written to the log right away (\a forLog), there must be enough room
-	left for the rest of it.
-*/
 /*!	The pending frees applied so far stay applied (see
 	BlockAllocator::KeepAppliedFrees()). They are taken off the start of the
 	allocator's list, so the positions remembered for an abort move down.
@@ -1340,6 +1341,10 @@ Journal::_KeepAppliedFrees()
 }
 
 
+/*!	Returns whether the current transaction can grow by \a blocks. If it is
+	not written to the log right away (\a forLog), there must be enough room
+	left for the rest of it.
+*/
 bool
 Journal::HasRoomFor(uint32 blocks, bool forLog) const
 {
