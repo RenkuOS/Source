@@ -26,6 +26,8 @@
 #include <bus/FDT.h>
 #include <device_manager.h>
 #include <kernel.h>
+#include <lock.h>
+#include <util/AutoLock.h>
 
 #include <gpio/tegra.h>
 
@@ -45,6 +47,7 @@ struct gpio_led {
 	device_node*	node;
 	uint32			pin;
 	bool			activeLow;
+	mutex			lock;		// keeps "on" and the pin the same
 	bool			on;
 	char			name[LED_NAME_LENGTH];
 };
@@ -57,6 +60,7 @@ static tegra_gpio_interface* sTegraGPIO;
 static status_t
 set_led(gpio_led* led, bool on)
 {
+	MutexLocker locker(led->lock);
 	status_t status = sTegraGPIO->write(led->pin, on != led->activeLow);
 	if (status == B_OK)
 		led->on = on;
@@ -210,6 +214,7 @@ gpio_leds_init_driver(device_node* node, void** _cookie)
 		put_module(TEGRA_GPIO_MODULE_NAME);
 		return status;
 	}
+	mutex_init(&led->lock, "gpio led");
 	led->on = on;
 
 	// what the LED is meant to show: userland decides, by its name
@@ -230,6 +235,7 @@ gpio_leds_uninit_driver(void* cookie)
 	gpio_led* led = (gpio_led*)cookie;
 	set_led(led, false);
 	sTegraGPIO->release(led->pin, "gpio-leds");
+	mutex_destroy(&led->lock);
 	delete led;
 	put_module(TEGRA_GPIO_MODULE_NAME);
 }
@@ -241,8 +247,18 @@ gpio_leds_register_child_devices(void* cookie)
 	gpio_led* led = (gpio_led*)cookie;
 	char path[64];
 	snprintf(path, sizeof(path), "misc/led/%s", led->name);
-	return sDeviceManager->publish_device(led->node, path,
+	status_t status = sDeviceManager->publish_device(led->node, path,
 		GPIO_LEDS_DEVICE_MODULE_NAME);
+	if (status != B_OK) {
+		// two LEDs may have the same label, but not the same pin
+		snprintf(path, sizeof(path), "misc/led/%s-%" B_PRIu32, led->name,
+			led->pin);
+		status = sDeviceManager->publish_device(led->node, path,
+			GPIO_LEDS_DEVICE_MODULE_NAME);
+	}
+	if (status != B_OK)
+		TRACE_LEDS("cannot publish %s: %s\n", path, strerror(status));
+	return status;
 }
 
 

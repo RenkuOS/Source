@@ -48,7 +48,7 @@ public:
 private:
 			void				_Update();
 			bool				_WirelessConnected();
-			void				_Set(const char* path, bool on);
+			bool				_Set(const char* path, bool on);
 
 			BObjectList<BString, true> fWifiLEDs;
 			int32				fWifiState;
@@ -111,10 +111,14 @@ LEDServer::_Update()
 	bool connected = _WirelessConnected();
 	if ((int32)connected == fWifiState)
 		return;
-	fWifiState = connected;
 
-	for (int32 i = 0; i < fWifiLEDs.CountItems(); i++)
-		_Set(fWifiLEDs.ItemAt(i)->String(), connected);
+	bool allSet = true;
+	for (int32 i = 0; i < fWifiLEDs.CountItems(); i++) {
+		if (!_Set(fWifiLEDs.ItemAt(i)->String(), connected))
+			allSet = false;
+	}
+	// else try again at the next change of the network
+	fWifiState = allSet ? (int32)connected : -1;
 }
 
 
@@ -140,20 +144,22 @@ LEDServer::_WirelessConnected()
 }
 
 
-void
+bool
 LEDServer::_Set(const char* path, bool on)
 {
 	int fd = open(path, O_WRONLY);
 	if (fd < 0) {
 		syslog(LOG_WARNING, "led_server: cannot open %s: %s\n", path,
 			strerror(errno));
-		return;
+		return false;
 	}
-	if (write(fd, on ? "1" : "0", 1) != 1) {
+	bool written = write(fd, on ? "1" : "0", 1) == 1;
+	if (!written) {
 		syslog(LOG_WARNING, "led_server: cannot set %s: %s\n", path,
 			strerror(errno));
 	}
 	close(fd);
+	return written;
 }
 
 
