@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons print save_as_pdf ;
+
+UsePrivateHeaders print ;
+
+# Prints with the "Save as PDF" driver of the running system.
+SimpleTest save_as_pdf_test :
+	save_as_pdf_test.cpp
+	: be translation $(TARGET_NETWORK_LIBS) [ TargetLibsupc++ ]
+;
