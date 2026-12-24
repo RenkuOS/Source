@@ -192,8 +192,13 @@ usb_disk_get_max_lun(disk_device *device)
 
 
 static void
-usb_disk_clear_halt(usb_pipe pipe)
+usb_disk_clear_halt(disk_device *device, usb_pipe pipe)
 {
+	// A removed device would not answer the request, see
+	// usb_disk_check_removed().
+	if (device->removed)
+		return;
+
 	gUSBModule->cancel_queued_transfers(pipe);
 	gUSBModule->clear_feature(pipe, USB_FEATURE_ENDPOINT_HALT);
 }
@@ -209,13 +214,27 @@ usb_disk_reset_recovery(disk_device *device, err_act *_action)
 		return;
 
 	usb_disk_mass_storage_reset(device);
-	usb_disk_clear_halt(device->bulk_in);
-	usb_disk_clear_halt(device->bulk_out);
+	usb_disk_clear_halt(device, device->bulk_in);
+	usb_disk_clear_halt(device, device->bulk_out);
 	if (device->is_ufi)
-		usb_disk_clear_halt(device->interrupt);
+		usb_disk_clear_halt(device, device->interrupt);
 
 	if (_action != NULL)
 		*_action = err_act_retry;
+}
+
+
+/*!	An operation waits for each of its stages without the device lock, so
+	that usb_disk_device_removed() can cancel the transfer. The next stage
+	must not be queued after that: on a device that is gone, its transfer
+	never completes, the caller waits for the whole command timeout, and the
+	pipe's teardown waits for the transfer in vain. The device lock must be
+	held; usb_disk_device_removed() sets "removed" with it held.
+*/
+static inline status_t
+usb_disk_check_removed(disk_device *device)
+{
+	return device->removed ? B_DEV_NOT_READY : B_OK;
 }
 
 
@@ -232,7 +251,10 @@ struct transfer_data {
 static status_t
 usb_disk_transfer_data(disk_device *device, bool directionIn, const transfer_data& data)
 {
-	status_t result;
+	status_t result = usb_disk_check_removed(device);
+	if (result != B_OK)
+		return result;
+
 	if (data.physical) {
 		result = gUSBModule->queue_bulk_v_physical(
 			directionIn ? device->bulk_in : device->bulk_out,
@@ -298,8 +320,12 @@ static status_t
 usb_disk_send_command_and_receive(disk_device *device,
 	usb_massbulk_command_block_wrapper *command, const transfer_data& data)
 {
+	status_t result = usb_disk_check_removed(device);
+	if (result != B_OK)
+		return result;
+
 	device->command_done = false;
-	status_t result = gUSBModule->queue_bulk(device->bulk_out, command,
+	result = gUSBModule->queue_bulk(device->bulk_out, command,
 		sizeof(usb_massbulk_command_block_wrapper), usb_disk_command_callback,
 		device);
 	if (result != B_OK) {
@@ -400,7 +426,11 @@ receive_csw_interrupt(disk_device *device,
 {
 	TRACE("Waiting for result...\n");
 
-	status_t result = gUSBModule->queue_interrupt(device->interrupt,
+	status_t result = usb_disk_check_removed(device);
+	if (result != B_OK)
+		return result;
+
+	result = gUSBModule->queue_interrupt(device->interrupt,
 		device->interruptBuffer, 2, callback_interrupt, device);
 	if (result != B_OK) {
 		TRACE_ALWAYS("failed to queue the status interrupt: %s\n",
@@ -479,8 +509,12 @@ usb_disk_operation_interrupt(device_lun *lun, uint8* operation,
 	disk_device* device = lun->device;
 
 	// Step 1 : send the SCSI operation as a class specific request
+	status_t result = usb_disk_check_removed(device);
+	if (result != B_OK)
+		return result;
+
 	size_t actualLength = 12;
-	status_t result = gUSBModule->send_request(device->device,
+	result = gUSBModule->send_request(device->device,
 		USB_REQTYPE_CLASS | USB_REQTYPE_INTERFACE_OUT, 0 /*request*/,
 		0/*value*/, device->interface/*index*/, 12, operation, &actualLength);
 
@@ -511,7 +545,8 @@ usb_disk_operation_interrupt(device_lun *lun, uint8* operation,
 			// sending or receiving of the data failed
 			if (device->status == B_DEV_STALLED) {
 				TRACE("stall while transfering data\n");
-				usb_disk_clear_halt(directionIn ? device->bulk_in : device->bulk_out);
+				usb_disk_clear_halt(device,
+					directionIn ? device->bulk_in : device->bulk_out);
 				// let the caller know how much data actually arrived
 				if (transferedData < *dataLength)
 					*dataLength = transferedData;
@@ -532,7 +567,7 @@ usb_disk_operation_interrupt(device_lun *lun, uint8* operation,
 			// REQUEST SENSE, which decides the result. The status bytes are
 			// not used.
 			TRACE("stall on the status interrupt\n");
-			usb_disk_clear_halt(device->interrupt);
+			usb_disk_clear_halt(device, device->interrupt);
 			result = B_OK;
 		}
 
@@ -643,7 +678,8 @@ usb_disk_operation_bulk(device_lun *lun, uint8 *operation, size_t operationLengt
 			// sending or receiving of the data failed
 			if (device->status == B_DEV_STALLED) {
 				TRACE("stall while transfering data\n");
-				usb_disk_clear_halt(directionIn ? device->bulk_in : device->bulk_out);
+				usb_disk_clear_halt(device,
+					directionIn ? device->bulk_in : device->bulk_out);
 			} else if (device->status == B_OK) {
 				// The device ended the data stage early with a short packet.
 				// The Bulk-Only Transport allows this (see the Hi/Ho cases in
@@ -668,7 +704,7 @@ usb_disk_operation_bulk(device_lun *lun, uint8 *operation, size_t operationLengt
 	result = receive_csw_bulk(device, &status);
 	if (result != B_OK) {
 		// in case of a stall or error clear the stall and try again
-		usb_disk_clear_halt(device->bulk_in);
+		usb_disk_clear_halt(device, device->bulk_in);
 		result = receive_csw_bulk(device, &status);
 	}
 
