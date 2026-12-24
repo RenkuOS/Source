@@ -401,8 +401,9 @@ Inode::Inode(Volume* volume, ino_t id)
 	rw_lock_init(&fGapLock, "bfs inode gap");
 	recursive_lock_init(&fSmallDataLock, "bfs inode small data");
 
+	memset(&fNode, 0, sizeof(fNode));
 	if (UpdateNodeFromDisk() != B_OK) {
-		// TODO: the error code gets eaten
+		// TODO: the error code gets eaten; InitCheck() notices the empty node
 		return;
 	}
 
@@ -487,7 +488,14 @@ Inode::InitCheck(bool checkNode) const
 {
 	// test inode magic and flags
 	if (checkNode) {
-		status_t status = Node().InitCheck(fVolume);
+		// Check the inode in its block: fNode does not have the small_data
+		// section. It is empty if the constructor could not read the block.
+		NodeGetter node(fVolume);
+		status_t status = B_BAD_DATA;
+		if (Node().Magic1() == INODE_MAGIC1)
+			status = node.SetTo(this);
+		if (status == B_OK)
+			status = node.Node()->InitCheck(fVolume);
 		if (status == B_BUSY)
 			return B_BUSY;
 
@@ -1029,6 +1037,9 @@ Inode::FindSmallData(const bfs_inode* node, const char* name) const
 
 /*!	Returns a pointer to the node's name if present in the small data
 	section, NULL otherwise.
+	A name that is not terminated is treated as missing: such an inode must
+	still be accessible, so that checkfs can restore its name from the parent
+	directory.
 	You need to hold the fSmallDataLock when you call this method
 */
 const char*
@@ -1039,8 +1050,11 @@ Inode::Name(const bfs_inode* node) const
 	small_data* smallData = NULL;
 	while (_GetNextSmallData((bfs_inode*)node, &smallData) == B_OK) {
 		if (*smallData->Name() == FILE_NAME_NAME
-			&& smallData->NameSize() == FILE_NAME_NAME_LENGTH)
+			&& smallData->NameSize() == FILE_NAME_NAME_LENGTH) {
+			if (smallData->Data()[smallData->DataSize()] != '\0')
+				return NULL;
 			return (const char*)smallData->Data();
+		}
 	}
 	return NULL;
 }
