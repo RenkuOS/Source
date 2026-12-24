@@ -28,6 +28,11 @@
  *
  * A monitor on HDMI1 shows a copy: HDMI1 runs at its monitor's preferred
  * timing and shows the page HDMI0 shows, scaled to fit, with the cursor.
+ * While it has a monitor, each mode is also offered twice as wide, the way
+ * the Screen preferences combine displays horizontally: one frame buffer,
+ * whose left half HDMI0 shows and right half HDMI1 (or the other way
+ * around, "swap displays"), each head a plane of its own and the cursor on
+ * the head it is on.
  */
 
 
@@ -194,6 +199,7 @@ struct clone_info {
 	int32				y;
 	uint32				width;
 	uint32				height;
+	firmware_plane		cursor;			// as last sent
 	hotplug_info		hotplug;
 };
 
@@ -204,7 +210,9 @@ struct display_info {
 	frame_buffer		buffer;
 	firmware_timing		timings[BCM2711_DISPLAY_MAX_MODES];
 	uint32				mode_count;
-	uint32				current_mode;
+	uint32				current_mode;	// into timings
+	bool				combined;		// across both heads, twice as wide
+	bool				swap_heads;		// HDMI1 shows the left half
 	uint32				virtual_height;
 	uint32				display_start;
 		// the shared info has copies for the accelerant: userland can map it
@@ -385,23 +393,25 @@ call_unanswered(uint32 tag, const void* value, uint32 size)
 }
 
 
-/*!	Shows \a width x \a height pixels at \a physical as plane \a planeId of
-	\a display, scaled to \a dstWidth x \a dstHeight at \a dstX, \a dstY.
+/*!	Shows \a width x \a height pixels from column \a column of the image at
+	\a physical, \a pitch bytes a row, as plane \a planeId of \a display,
+	scaled to \a dstWidth x \a dstHeight at \a dstX, \a dstY.
 */
 static status_t
 show_plane_at(uint8 display, uint8 planeId, phys_addr_t physical,
-	uint32 width, uint32 height, int32 dstX, int32 dstY, uint32 dstWidth,
-	uint32 dstHeight)
+	uint32 column, uint32 width, uint32 height, uint32 pitch, int32 dstX,
+	int32 dstY, uint32 dstWidth, uint32 dstHeight)
 {
 	firmware_plane plane = {};
 	plane.display = display;
 	plane.plane_id = planeId;
 	plane.image_type = kImageXrgb8888;
 	plane.layer = kPlaneLayer;
-	plane.width = width;
+	plane.width = column + width;
 	plane.height = height;
-	plane.pitch = width * 4;
+	plane.pitch = pitch;
 	plane.vpitch = 1;
+	plane.src_x = column << 16;
 	plane.src_w = width << 16;
 	plane.src_h = height << 16;
 	plane.dst_x = dstX;
@@ -422,8 +432,8 @@ static status_t
 show_plane(phys_addr_t physical, uint32 width, uint32 height,
 	uint32 outputWidth, uint32 outputHeight)
 {
-	return show_plane_at(kDisplay, kPlane, physical, width, height, 0, 0,
-		outputWidth, outputHeight);
+	return show_plane_at(kDisplay, kPlane, physical, 0, width, height,
+		width * 4, 0, 0, outputWidth, outputHeight);
 }
 
 
@@ -536,21 +546,41 @@ create_buffer(frame_buffer& buffer, size_t size)
 }
 
 
+/*!	The frame buffer's width: the mode's, twice that across both heads. */
+static uint32
+buffer_width(const display_info& info)
+{
+	return info.timings[info.current_mode].hdisplay * (info.combined ? 2 : 1);
+}
+
+
+/*!	The first frame buffer column \a head (0: HDMI0, 1: HDMI1) shows: its
+	half across both heads, otherwise the first; HDMI1 shows a copy then.
+*/
+static int32
+head_column(const display_info& info, uint32 head)
+{
+	if (!info.combined || (head == 1) == info.swap_heads)
+		return 0;
+	return info.timings[info.current_mode].hdisplay;
+}
+
+
 //	#pragma mark - cursor
 
 
-/*!	Puts the cursor's plane where its hot spot is, cut to what the mode
-	shows of it, or takes it away while it is hidden or off the screen. The
-	firmware only gets a plane that changed, unless \a force says the
-	display list was emptied.
+/*!	The cursor's plane on a head that shows the frame buffer from column
+	\a column: where its hot spot is, cut to what the head shows of it, or
+	no plane while it is hidden or off that head.
 */
-static void
-update_cursor(display_info& info, bool force)
+static firmware_plane
+cursor_plane(const display_info& info, uint8 display, uint8 planeId,
+	int32 column)
 {
 	const cursor_info& cursor = info.cursor;
 	const firmware_timing& timing = info.timings[info.current_mode];
 	const int32 size = BCM2711_DISPLAY_CURSOR_SIZE;
-	int32 left = cursor.x - cursor.hot_x;
+	int32 left = cursor.x - cursor.hot_x - column;
 	int32 top = cursor.y - cursor.hot_y;
 	int32 cutLeft = max_c(-left, 0);
 	int32 cutTop = max_c(-top, 0);
@@ -558,8 +588,8 @@ update_cursor(display_info& info, bool force)
 	int32 height = min_c(size, (int32)timing.vdisplay - top) - cutTop;
 
 	firmware_plane plane = {};
-	plane.display = kDisplay;
-	plane.plane_id = kCursorPlane;
+	plane.display = display;
+	plane.plane_id = planeId;
 	if (cursor.defined && cursor.visible && width > 0 && height > 0) {
 		// the firmware takes cursor planes as wide as their pitch, the
 		// part shown is the source rectangle
@@ -581,17 +611,31 @@ update_cursor(display_info& info, bool force)
 		plane.planes[0] = (uint32)(cursor.buffer.physical
 			+ cursor.image * kCursorBytes) | kVideoCoreBusAlias;
 	}
-	if (!force && memcmp(&plane, &cursor.plane, sizeof(plane)) == 0)
-		return;
-	info.cursor.plane = plane;
-	call_unanswered(kTagSetPlane, &plane, sizeof(plane));
+	return plane;
+}
 
-	// on HDMI1 where it is on HDMI0, scaled as the picture
-	const clone_info& clone = info.clone;
+
+/*!	Puts the cursor's plane on each head where the hot spot is, scaled on
+	HDMI1 as its picture, or takes it away while it is hidden or off that
+	head. The firmware only gets a plane that changed, unless \a force says
+	the display list was emptied.
+*/
+static void
+update_cursor(display_info& info, bool force)
+{
+	firmware_plane plane = cursor_plane(info, kDisplay, kCursorPlane,
+		head_column(info, 0));
+	if (force || memcmp(&plane, &info.cursor.plane, sizeof(plane)) != 0) {
+		info.cursor.plane = plane;
+		call_unanswered(kTagSetPlane, &plane, sizeof(plane));
+	}
+
+	clone_info& clone = info.clone;
 	if (!clone.shown)
 		return;
-	plane.display = kCloneDisplay;
-	plane.plane_id = kCloneCursorPlane;
+	const firmware_timing& timing = info.timings[info.current_mode];
+	plane = cursor_plane(info, kCloneDisplay, kCloneCursorPlane,
+		head_column(info, 1));
 	if (plane.num_planes != 0) {
 		plane.dst_x = clone.x + plane.dst_x * (int32)clone.width
 			/ timing.hdisplay;
@@ -600,7 +644,10 @@ update_cursor(display_info& info, bool force)
 		plane.dst_w = max_c(1u, plane.dst_w * clone.width / timing.hdisplay);
 		plane.dst_h = max_c(1u, plane.dst_h * clone.height / timing.vdisplay);
 	}
-	call_unanswered(kTagSetPlane, &plane, sizeof(plane));
+	if (force || memcmp(&plane, &clone.cursor, sizeof(plane)) != 0) {
+		clone.cursor = plane;
+		call_unanswered(kTagSetPlane, &plane, sizeof(plane));
+	}
 }
 
 
@@ -726,7 +773,9 @@ set_timing(const firmware_timing& timing, const frame_buffer& buffer,
 }
 
 
-/*!	Shows the page HDMI0 shows on HDMI1 too, as large as it fits, centred. */
+/*!	Shows HDMI1's part of the page, a copy of HDMI0's or the other half
+	across both, as large as it fits, centred.
+*/
 static void
 show_clone_page(display_info& info)
 {
@@ -751,19 +800,25 @@ show_clone_page(display_info& info)
 	clone.y = (outputHeight - height) / 2;
 	clone.width = width;
 	clone.height = height;
+	uint32 pitch = buffer_width(info) * 4;
 	show_plane_at(kCloneDisplay, kClonePlane, info.buffer.physical
-			+ (phys_addr_t)info.display_start * timing.hdisplay * 4,
-		timing.hdisplay, timing.vdisplay, clone.x, clone.y, width, height);
+			+ (phys_addr_t)info.display_start * pitch, head_column(info, 1),
+		timing.hdisplay, timing.vdisplay, pitch, clone.x, clone.y, width,
+		height);
 }
 
 
+static status_t show_page(display_info& info);
+
+
 /*!	The frame buffer a mode needs, with a second page and a row to flip
-	to or without.
+	to or without. Across both heads, twice as wide.
 */
 static size_t
-mode_buffer_size(const firmware_timing& timing, bool flipping)
+mode_buffer_size(const firmware_timing& timing, bool flipping,
+	bool combined = false)
 {
-	return (size_t)timing.hdisplay
+	return (size_t)timing.hdisplay * (combined ? 2 : 1)
 		* (flipping ? 2u * timing.vdisplay + 1 : timing.vdisplay) * 4;
 }
 
@@ -774,20 +829,22 @@ mode_buffer_size(const firmware_timing& timing, bool flipping)
 	With less memory it is smaller, down to the smallest mode's, so that
 	HDMI0 shows a picture (also after a driver that showed one is gone,
 	when the firmware no longer shows the boot frame buffer).
-	A mode's size: two pages and a row.
+	A mode's size: two pages and a row, across both heads.
 	Returns the first mode that fits.
 */
 static status_t
 create_mode_buffer(display_info& info, uint32& _first)
 {
-	size_t largest = 0, smallest = ~(size_t)0;
+	size_t combined = 0, largest = 0, smallest = ~(size_t)0;
 	for (uint32 i = 0; i < info.mode_count; i++) {
+		combined = max_c(combined,
+			mode_buffer_size(info.timings[i], true, true));
 		largest = max_c(largest, mode_buffer_size(info.timings[i], true));
 		smallest = min_c(smallest, mode_buffer_size(info.timings[i], false));
 	}
 	size_t preferred = mode_buffer_size(info.timings[0], true);
 	size_t single = mode_buffer_size(info.timings[0], false);
-	const size_t sizes[] = { largest, preferred, single, smallest };
+	const size_t sizes[] = { combined, largest, preferred, single, smallest };
 	status_t status = B_NO_MEMORY;
 	for (size_t i = 0; i < B_COUNT_OF(sizes) && status != B_OK; i++) {
 		if (i == 0 || sizes[i] < sizes[i - 1])
@@ -806,51 +863,60 @@ create_mode_buffer(display_info& info, uint32& _first)
 
 
 /*!	The current mode as the accelerant and the console see it; set_timing()
-	turned HDMI0 on. HDMI1 gets the picture at its new size.
+	turned HDMI0 on. Both heads get their part of the first page.
 */
 static void
-update_mode(display_info& info, uint32 index, uint32 virtualHeight)
+update_mode(display_info& info, uint32 index, bool combined,
+	uint32 virtualHeight)
 {
 	const firmware_timing& timing = info.timings[index];
 	bcm2711_display_shared_info& sharedInfo = *info.shared_info;
 	sharedInfo.dpms_mode = B_DPMS_ON;
 	info.current_mode = index;
-	sharedInfo.current_mode = index;
+	info.combined = combined;
+	sharedInfo.current_mode = index + (combined ? info.mode_count : 0);
 	info.virtual_height = sharedInfo.virtual_height = virtualHeight;
 	info.display_start = sharedInfo.display_start = 0;
-	sharedInfo.bytes_per_row = timing.hdisplay * 4;
+	sharedInfo.bytes_per_row = buffer_width(info) * 4;
 	sharedInfo.frame_buffer_size = info.buffer.size;
 	frame_buffer_update((addr_t)info.buffer.address, timing.hdisplay,
-		timing.vdisplay, 32, timing.hdisplay * 4);
-	show_clone_page(info);
+		timing.vdisplay, 32, buffer_width(info) * 4);
+	show_page(info);
 }
 
 
 /*!	Shows the page of the frame buffer that starts at the display start, on
-	HDMI0 and its copy on HDMI1.
+	HDMI0 and HDMI1.
 */
 static status_t
 show_page(display_info& info)
 {
 	const firmware_timing& timing = info.timings[info.current_mode];
-	status_t status = show_plane(info.buffer.physical
-			+ (phys_addr_t)info.display_start * timing.hdisplay * 4,
-		timing.hdisplay, timing.vdisplay, timing.hdisplay, timing.vdisplay);
+	uint32 pitch = buffer_width(info) * 4;
+	status_t status = show_plane_at(kDisplay, kPlane, info.buffer.physical
+			+ (phys_addr_t)info.display_start * pitch, head_column(info, 0),
+		timing.hdisplay, timing.vdisplay, pitch, 0, 0, timing.hdisplay,
+		timing.vdisplay);
 	show_clone_page(info);
 	return status;
 }
 
 
-/*!	Switches HDMI0 to the mode \a index with \a virtualHeight rows of frame
-	buffer: up to two pages and a row, to flip between. The buffer is
-	replaced by a larger one if the mode needs it; if the mode does not
-	come up, the previous one is set again. Only the rows changing needs no
-	new timing: the page shown is kept, moved to the top.
+/*!	Switches HDMI0 to the mode \a index of the shared list with
+	\a virtualHeight rows of frame buffer: up to two pages and a row, to
+	flip between. An index of the second half of the list (while HDMI1 has
+	a monitor) is the same timing across both heads, twice as wide. The
+	buffer is replaced by a larger one if the mode needs it; if the mode
+	does not come up, the previous one is set again. Only the rows changing
+	needs no new timing: the page shown is kept, moved to the top.
 */
 static status_t
 change_mode(display_info& info, uint32 index, uint32 virtualHeight)
 {
 	bcm2711_display_shared_info& sharedInfo = *info.shared_info;
+	bool combined = index >= info.mode_count;
+	if (combined && info.clone.shown)
+		index -= info.mode_count;
 	if (index >= info.mode_count)
 		return B_BAD_VALUE;
 	const firmware_timing& timing = info.timings[index];
@@ -859,29 +925,33 @@ change_mode(display_info& info, uint32 index, uint32 virtualHeight)
 		return B_BAD_VALUE;
 	}
 	bool sameTiming = index == info.current_mode;
-	if (sameTiming && virtualHeight == info.virtual_height)
+	bool sameLayout = sameTiming && combined == info.combined;
+	if (sameLayout && virtualHeight == info.virtual_height)
 		return B_OK;
 
-	size_t pageSize = (size_t)timing.hdisplay * timing.vdisplay * 4;
-	size_t size = (size_t)timing.hdisplay * virtualHeight * 4;
+	uint32 width = timing.hdisplay * (combined ? 2 : 1);
+	size_t pageSize = (size_t)width * timing.vdisplay * 4;
+	size_t size = (size_t)width * virtualHeight * 4;
 	frame_buffer buffer = info.buffer;
 	if (size > info.buffer.size) {
 		status_t status = create_buffer(buffer, size);
 		if (status != B_OK) {
-			ERROR("no frame buffer for %ux%u: %s\n", timing.hdisplay,
-				virtualHeight, strerror(status));
+			ERROR("no frame buffer for %" B_PRIu32 "x%" B_PRIu32 ": %s\n",
+				width, virtualHeight, strerror(status));
 			return status;
 		}
 	}
 
 	status_t status;
 	if (sameTiming) {
+		// the planes follow in update_mode(); a new layout is redrawn
 		uint8* shown = info.buffer.address + pageSize / timing.vdisplay
 			* info.display_start;
-		if (buffer.address != shown)
+		if (!sameLayout)
+			memset(buffer.address, 0, pageSize);
+		else if (buffer.address != shown)
 			memmove(buffer.address, shown, pageSize);
-		status = show_plane(buffer.physical, timing.hdisplay,
-			timing.vdisplay, timing.hdisplay, timing.vdisplay);
+		status = B_OK;
 	} else {
 		status = set_timing(timing, buffer, buffer.area == info.buffer.area);
 		if (status != B_OK) {
@@ -903,14 +973,14 @@ change_mode(display_info& info, uint32 index, uint32 virtualHeight)
 		// buffer for a frame. A clone in a team keeps its pages.
 		frame_buffer old = info.buffer;
 		info.buffer = buffer;
-		update_mode(info, index, virtualHeight);
+		update_mode(info, index, combined, virtualHeight);
 		sharedInfo.frame_buffer_generation++;
 		wait_frames(hdmi0_channel(), 2);
 		if (info.clone.shown)
 			wait_frames(hdmi1_channel(), 2);
 		delete_area(old.area);
 	} else
-		update_mode(info, index, virtualHeight);
+		update_mode(info, index, combined, virtualHeight);
 	update_cursor(info, true);
 	return B_OK;
 }
@@ -1062,7 +1132,19 @@ edid_modes(const uint8* edid, size_t length, firmware_timing* timings)
 }
 
 
-/*!	Takes \a count timings as the modes, and \a edid as the monitor's. */
+/*!	Lists the modes across both heads while HDMI1 has a monitor. */
+static void
+update_heads(display_info& info)
+{
+	bcm2711_display_shared_info& sharedInfo = *info.shared_info;
+	sharedInfo.heads = info.clone.shown ? 2 : 1;
+	sharedInfo.mode_count = info.mode_count * sharedInfo.heads;
+}
+
+
+/*!	Takes \a count timings as the modes, and \a edid as the monitor's. Each
+	is also a mode twice as wide, across both heads.
+*/
 static void
 set_mode_list(display_info& info, const firmware_timing* timings,
 	uint32 count, const uint8* edid, size_t edidLength)
@@ -1089,8 +1171,11 @@ set_mode_list(display_info& info, const firmware_timing* timings,
 		mode.virtual_height = timing.vdisplay;
 		mode.flags = B_8_BIT_DAC | B_PARALLEL_ACCESS | B_DPMS
 			| B_HARDWARE_CURSOR | B_SCROLL;
+		display_mode& combined = sharedInfo.modes[count + i] = mode;
+		combined.virtual_width = 2 * timing.hdisplay;
 	}
-	info.mode_count = sharedInfo.mode_count = count;
+	info.mode_count = count;
+	update_heads(info);
 }
 
 
@@ -1164,7 +1249,7 @@ take_over(display_info& info)
 	// plane is all there is, so the driver stays even if a check fails.
 	set_timing(timing, info.buffer, false);
 	info.shown = true;
-	update_mode(info, first, timing.vdisplay);
+	update_mode(info, first, false, timing.vdisplay);
 	map_hotplug(info.hotplug, kHdmi0Base, kHvsDispEoln, kDisplay, "HDMI0");
 	// Without its hot plug level, HDMI1 gets a copy if it has an EDID.
 	map_hotplug(info.clone.hotplug, kHdmi1Base, kHvsDispDither,
@@ -1295,6 +1380,7 @@ connect_clone(display_info& info)
 	clone_info& clone = info.clone;
 	clone.timing = timing;
 	clone.shown = true;
+	update_heads(info);
 	show_clone_page(info);
 	update_cursor(info, true);
 	INFO("HDMI1: %ux%u at %u Hz (%" B_PRIu32 " kHz, %s, channel %" B_PRId32
@@ -1311,6 +1397,7 @@ disconnect_clone(display_info& info)
 	if (!info.clone.shown)
 		return;
 	info.clone.shown = false;
+	update_heads(info);
 	remove_plane(kCloneDisplay, kClonePlane);
 	remove_plane(kCloneDisplay, kCloneCursorPlane);
 }
@@ -1322,7 +1409,9 @@ disconnect_clone(display_info& info)
 	modes become the list and \a changed is set: app_server then sets the
 	mode stored for the monitor, or its preferred one. The mode shown stays
 	in the list until then. HDMI1 gets a copy while a monitor is connected
-	to it. While the outputs are off (DPMS), the registers are not read.
+	to it, and the modes across both heads are listed then: its monitor
+	coming or going sets \a changed too, so that app_server falls back to
+	one head. While the outputs are off (DPMS), the registers are not read.
 */
 static void
 update_displays(display_info& info, bool& changed)
@@ -1332,6 +1421,8 @@ update_displays(display_info& info, bool& changed)
 	if (sharedInfo.dpms_mode != B_DPMS_ON)
 		return;
 	if (hotplug_changed(info.clone.hotplug)) {
+		// the modes across both heads come or go
+		changed = true;
 		INFO("HDMI1: monitor %s\n",
 			info.clone.hotplug.connected ? "connected" : "disconnected");
 		if (info.clone.hotplug.connected)
@@ -1378,7 +1469,8 @@ update_displays(display_info& info, bool& changed)
 		timings[count++] = current;
 	}
 	set_mode_list(info, timings, count, edid, length);
-	info.current_mode = sharedInfo.current_mode = index;
+	info.current_mode = index;
+	sharedInfo.current_mode = index + (info.combined ? count : 0);
 	INFO("HDMI0: a new monitor, %" B_PRIu32 " modes, preferred %ux%u at %u "
 		"Hz\n", count, timings[0].hdisplay, timings[0].vdisplay,
 		timings[0].vrefresh);
@@ -1551,6 +1643,21 @@ device_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			}
 			uint32 value = changed ? 1 : 0;
 			return user_memcpy(buffer, &value, sizeof(value));
+		}
+
+		case BCM2711_DISPLAY_SET_SWAP_HEADS:
+		{
+			uint32 swap;
+			if (user_memcpy(&swap, buffer, sizeof(swap)) != B_OK)
+				return B_BAD_ADDRESS;
+			if (swap > 1)
+				return B_BAD_VALUE;
+			MutexLocker locker(sLock);
+			info->swap_heads = swap != 0;
+			info->shared_info->swap_heads = swap;
+			show_page(*info);
+			update_cursor(*info, true);
+			return B_OK;
 		}
 	}
 

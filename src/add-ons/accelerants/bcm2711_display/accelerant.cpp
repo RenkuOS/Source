@@ -9,7 +9,9 @@
 /*!	Accelerant for HDMI0 of the Raspberry Pi 4 (bcm2711_display). The
 	kernel driver owns the display and the frame buffer; the modes are the
 	monitor's EDID timings it can send, the monitor's preferred one first.
-	The cursor is a plane the firmware puts over the frame buffer. No
+	The cursor is a plane the firmware puts over the frame buffer. While
+	HDMI1 has a monitor, the Screen preferences can combine both into one
+	desktop (modes twice as wide, the multi-monitor settings tunnel). No
 	acceleration.
 */
 
@@ -23,6 +25,7 @@
 #include <Accelerant.h>
 #include <OS.h>
 
+#include <accelerant_ext.h>
 #include <bcm2711_display_info.h>
 #include <edid.h>
 
@@ -235,10 +238,60 @@ bcm2711_get_mode_list(display_mode* modes)
 }
 
 
+/*!	The Screen preferences' multi-monitor settings tunnel
+	(preferences/screen/multimon.cpp), as intel_extreme and nvidia answer
+	it: the probe only while HDMI1 has a monitor, which shows the combine
+	options, and "swap displays" as the one setting. Returns false for a
+	normal proposal.
+*/
+static bool
+multimon_tunnel(display_mode* target, const display_mode* low,
+	const display_mode* high, status_t& result)
+{
+	const bcm2711_display_shared_info& info = *gInfo->shared_info;
+	if ((target->timing.flags & RADEON_MODE_MULTIMON_REQUEST) != 0
+		&& (target->timing.flags & RADEON_MODE_MULTIMON_REPLY) == 0) {
+		if (info.heads < 2)
+			return false;
+		target->timing.flags &= ~RADEON_MODE_MULTIMON_REQUEST;
+		target->timing.flags |= RADEON_MODE_MULTIMON_REPLY;
+		result = B_OK;
+		return true;
+	}
+
+	if (target->space != 0 || low->space != 0 || high->space != 0
+		|| low->virtual_width != 0xffff || low->virtual_height != 0xffff
+		|| high->virtual_width != 0 || high->virtual_height != 0
+		|| target->timing.pixel_clock != 0
+		|| low->timing.pixel_clock != 'TKTK'
+		|| high->timing.pixel_clock != 'KTKT') {
+		return false;
+	}
+
+	// no laptop panel, no TV
+	result = B_ERROR;
+	if (info.heads < 2 || target->h_display_start != ms_swap)
+		return true;
+	if (target->v_display_start == 0) {
+		target->timing.flags = info.swap_heads;
+		result = B_OK;
+	} else if (target->v_display_start == 1) {
+		uint32 swap = target->timing.flags != 0 ? 1 : 0;
+		result = ioctl(gInfo->device, BCM2711_DISPLAY_SET_SWAP_HEADS, &swap,
+			sizeof(swap)) == 0 ? B_OK : errno;
+	}
+	return true;
+}
+
+
 static status_t
 bcm2711_propose_display_mode(display_mode* target, const display_mode* low,
 	const display_mode* high)
 {
+	status_t tunnelResult;
+	if (multimon_tunnel(target, low, high, tunnelResult))
+		return tunnelResult;
+
 	int32 index = find_mode(*target);
 	if (index < 0)
 		return B_BAD_VALUE;
@@ -288,7 +341,8 @@ bcm2711_get_preferred_display_mode(display_mode* mode)
 
 /*!	app_server asks once a second. True when a monitor with another EDID
 	was connected: the mode list, the preferred mode and the EDID are new.
-	There is no built-in panel.
+	There is no built-in panel. HDMI1 coming or going makes a new list too:
+	the modes across both heads are only there while it has a monitor.
 */
 static bool
 bcm2711_update_connected_displays(bool* internalPanelOn)

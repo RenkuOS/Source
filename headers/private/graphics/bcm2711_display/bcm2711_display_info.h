@@ -22,10 +22,14 @@
 */
 struct bcm2711_display_shared_info {
 	// what HDMI0 can show of the monitor's EDID timings, B_RGB32; the
-	// monitor's preferred one first
+	// monitor's preferred one first. While HDMI1 has a monitor (heads 2),
+	// each follows a second time twice as wide, with B_SCROLL: the desktop
+	// across both, as the Screen preferences combine displays.
 	uint32			mode_count;
-	display_mode	modes[BCM2711_DISPLAY_MAX_MODES];
+	display_mode	modes[2 * BCM2711_DISPLAY_MAX_MODES];
 	uint32			current_mode;		// index into modes
+	uint32			heads;
+	uint32			swap_heads;			// HDMI1 shows the left half
 	uint32			virtual_height;		// rows: the mode's, or two pages
 	uint32			display_start;		// first row shown
 
@@ -60,8 +64,10 @@ enum {
 	BCM2711_DISPLAY_GET_RETRACE_SEMAPHORE,
 		// sem_id, released at the end of every frame of HDMI0
 	BCM2711_DISPLAY_UPDATE_DISPLAYS,
-		// uint32, set to 1 when a monitor was connected whose EDID differs:
-		// the mode list and the EDID are new
+		// uint32, set to 1 when the mode list changed: a monitor with
+		// another EDID on HDMI0, or one connected to or gone from HDMI1
+	BCM2711_DISPLAY_SET_SWAP_HEADS,
+		// uint32, 1 puts HDMI1 on the left of a desktop across both
 };
 
 
