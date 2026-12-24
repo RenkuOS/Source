@@ -463,11 +463,12 @@ arch_debug_stack_trace(void)
 
 /*!	Only knows where exceptions interrupted the current thread, from the
 	innermost to the one that came from userland. The functions in between are
-	missing: they don't keep a frame pointer.
+	missing: they don't keep a frame pointer. So is what skipFrames is for, the
+	functions next to the caller: nothing has to be skipped for it.
 */
 int32
 arch_get_stack_trace(addr_t* returnAddresses, int32 maxCount,
-	int32 skipIframes, int32 skipFrames, uint32 flags)
+	int32 /*skipIframes*/, int32 /*skipFrames*/, uint32 flags)
 {
 	Thread* thread = thread_get_current_thread();
 	if (thread == NULL)
@@ -485,18 +486,13 @@ arch_get_stack_trace(addr_t* returnAddresses, int32 maxCount,
 		userSeen = (frame->spsr & CPSR_MODE_MASK) == CPSR_MODE_USR;
 		if ((flags & (userSeen ? STACK_TRACE_USER : STACK_TRACE_KERNEL)) == 0)
 			continue;
-		if (skipFrames > 0) {
-			skipFrames--;
-			continue;
-		}
 		if (count < maxCount)
 			returnAddresses[count++] = frame->pc;
 	}
 
 	// interrupted in a syscall
 	if (!userSeen && thread->arch_info.userFrame != NULL
-		&& (flags & STACK_TRACE_USER) != 0 && skipFrames <= 0
-		&& count < maxCount) {
+		&& (flags & STACK_TRACE_USER) != 0 && count < maxCount) {
 		returnAddresses[count++] = thread->arch_info.userFrame->pc;
 	}
 
@@ -507,10 +503,12 @@ arch_get_stack_trace(addr_t* returnAddresses, int32 maxCount,
 void*
 arch_debug_get_interrupt_pc(bool* _isSyscall)
 {
+	// Not told apart: it only matters with software breakpoints, which ARM
+	// doesn't have yet.
 	if (_isSyscall != NULL)
 		*_isSyscall = false;
 
-	Thread* thread = thread_get_current_thread();
+	Thread* thread = debug_get_debugged_thread();
 	if (thread == NULL || thread->arch_info.iframes.index == 0)
 		return NULL;
 
