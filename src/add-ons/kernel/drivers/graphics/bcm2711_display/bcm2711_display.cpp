@@ -22,7 +22,9 @@
  * open fails, so app_server uses the framebuffer driver.
  *
  * The monitor's EDID timings HDMI0 can send are the display modes; a mode
- * change is a SET_TIMING and the plane shown again at the new size.
+ * change is a SET_TIMING and the plane shown again at the new size. When a
+ * monitor is connected (HDMI0's hot plug level), the timing and the planes
+ * are set again, and a monitor with another EDID gets its own modes.
  */
 
 
@@ -30,6 +32,7 @@
 
 #include <ACPI.h>
 #include <Drivers.h>
+#include <driver_settings.h>
 #include <graphic_driver.h>
 #include <KernelExport.h>
 #include <OS.h>
@@ -93,6 +96,19 @@ static const uint32 kHvsDispStat1 = 0x58;		// counts 0: 25:20, 1: 19:14
 static const uint32 kHvsDispStat2 = 0x68;		// count 2: 19:14
 static const uint32 kHvsUsed = 0x6c;
 
+// The HDMI blocks' HDMI_HOTPLUG register, read only: bit 0 is the hot plug
+// level (the blocks from Linux's bcm2711.dtsi, the register from
+// vc4_hdmi_regs.h). The ACPI tables do not describe the HDMI blocks, and a
+// block whose clock the firmware has not set up stalls the CPU when it is
+// read (Linux's vc4_hdmi_runtime_resume(); the firmware leaves an output
+// without a monitor at boot so unless config.txt forces it). It is read
+// only while a compositor channel feeds the output, that is while the
+// firmware drives it, and never while DPMS is off. Otherwise the firmware
+// is asked for the monitor's EDID every kEdidProbePolls polls instead.
+static const phys_addr_t kHdmi0Base = 0xfef00000;
+static const uint32 kHdmiHotplug = 0x8a8;
+static const uint32 kEdidProbePolls = 10;
+
 static const bigtime_t kPlaneTimeout = 150000;
 static const bigtime_t kTimingTimeout = 500000;
 
@@ -149,6 +165,16 @@ struct cursor_info {
 	firmware_plane		plane;			// as last sent
 };
 
+struct hotplug_info {
+	area_id				area;
+	volatile uint32*	level_register;	// NULL: not followed
+	uint32				mux_register;	// of the channel feeding the output
+	uint8				display;		// the firmware's display id
+	uint32				polls;
+	bool				level;			// the last sample
+	bool				connected;		// two samples in a row agreed
+};
+
 struct display_info {
 	bool				shown;			// the plane shows the buffer
 	area_id				shared_area;
@@ -165,6 +191,7 @@ struct display_info {
 	sem_id				retrace_sem;
 	thread_id			retrace_thread;
 	bool				retrace_quit;
+	hotplug_info		hotplug;
 };
 
 
@@ -177,6 +204,8 @@ static volatile uint32* sHvs;
 static mutex sLock = MUTEX_INITIALIZER(DEVICE_NAME);
 static display_info sInfo = { false, -1, NULL, { -1, NULL, 0, 0 } };
 	// retrace_sem and retrace_thread start out as 0: not there
+static bool sFollowHotplug = true;
+	// "hot_plug false" in the driver's settings turns it off
 
 
 //	#pragma mark - compositor (read only)
@@ -189,14 +218,23 @@ hvs_read(uint32 offset)
 }
 
 
-/*!	The compositor channel that feeds HDMI0, or -1 if none does. */
+/*!	The compositor channel the mux in \a muxRegister gives an output, or -1
+	if none feeds it.
+*/
 static int32
-hdmi0_channel()
+output_channel(uint32 muxRegister)
 {
-	uint32 channel = hvs_read(kHvsDispEoln) >> 30;
+	uint32 channel = hvs_read(muxRegister) >> 30;
 	if (channel > 2 || (hvs_read(kHvsDispCtrl0 + channel * 0x10) >> 31) == 0)
 		return -1;
 	return channel;
+}
+
+
+static int32
+hdmi0_channel()
+{
+	return output_channel(kHvsDispEoln);
 }
 
 
@@ -373,6 +411,19 @@ read_edid(uint8* edid)
 			break;
 	}
 	return length;
+}
+
+
+/*!	Whether the firmware has a valid EDID base block for the monitor on
+	\a display: a mailbox request, no access to the HDMI block.
+*/
+static bool
+has_edid(uint8 display)
+{
+	uint32 values[2 + 32] = { 0, display };
+	return sMailbox->property(kTagGetEdidBlockDisplay, values,
+			B_COUNT_OF(values)) == B_OK && values[1] == 0
+		&& valid_edid_block((uint8*)&values[2], true);
 }
 
 
@@ -801,8 +852,12 @@ retrace_thread(void* data)
 		// when the next frame ends; 0 while that is not known
 	while (!info.retrace_quit) {
 		const firmware_timing& timing = info.timings[info.current_mode];
-		bigtime_t period = (bigtime_t)timing.htotal * timing.vtotal * 1000
-			/ timing.clock;
+		bigtime_t period = timing.clock == 0 ? 0
+			: (bigtime_t)timing.htotal * timing.vtotal * 1000 / timing.clock;
+		if (period <= 0) {
+			// the mode list is being made again (hot plug)
+			period = 16667;
+		}
 		if (due != 0)
 			snooze_until(due - kRetraceMargin, B_SYSTEM_TIMEBASE);
 
@@ -885,34 +940,30 @@ change_power(display_info& info, uint32 mode)
 }
 
 
-/*!	Takes HDMI0 over: buffer, plane, the monitor's timing, the console.
-	Fails without a lasting change unless the firmware showed the plane.
+/*!	The timings of \a edid HDMI0 can send into \a timings, the monitor's
+	preferred one first; returns how many.
 */
-static status_t
-take_over(display_info& info)
+static uint32
+edid_modes(const uint8* edid, size_t length, firmware_timing* timings)
 {
-	int32 channel = hdmi0_channel();
-	if (channel < 0) {
-		ERROR("HDMI0 has no compositor channel\n");
-		return B_DEVICE_NOT_FOUND;
-	}
+	uint32 count = edid_timings(edid, length, max_pixel_clock(), timings,
+		BCM2711_DISPLAY_MAX_MODES);
+	for (uint32 i = 0; i < count; i++)
+		timings[i].display = kDisplay;
+	return count;
+}
 
-	uint8 edid[256];
-	size_t edidLength = read_edid(edid);
+
+/*!	Takes \a count timings as the modes, and \a edid as the monitor's. */
+static void
+set_mode_list(display_info& info, const firmware_timing* timings,
+	uint32 count, const uint8* edid, size_t edidLength)
+{
 	bcm2711_display_shared_info& sharedInfo = *info.shared_info;
 	memcpy(sharedInfo.edid, edid, edidLength);
 	sharedInfo.edid_length = edidLength;
-	uint32 maxClock = max_pixel_clock();
-	info.mode_count = edid_timings(edid, edidLength, maxClock, info.timings,
-		B_COUNT_OF(info.timings));
-	sharedInfo.mode_count = info.mode_count;
-	if (info.mode_count == 0) {
-		ERROR("no EDID timing for HDMI0 up to %" B_PRIu32 " kHz\n", maxClock);
-		return B_DEV_NOT_READY;
-	}
-	for (uint32 i = 0; i < info.mode_count; i++) {
-		firmware_timing& timing = info.timings[i];
-		timing.display = kDisplay;
+	for (uint32 i = 0; i < count; i++) {
+		const firmware_timing& timing = info.timings[i] = timings[i];
 		display_mode& mode = sharedInfo.modes[i];
 		mode.timing.pixel_clock = timing.clock;
 		mode.timing.h_display = timing.hdisplay;
@@ -931,6 +982,36 @@ take_over(display_info& info)
 		mode.flags = B_8_BIT_DAC | B_PARALLEL_ACCESS | B_DPMS
 			| B_HARDWARE_CURSOR | B_SCROLL;
 	}
+	info.mode_count = sharedInfo.mode_count = count;
+}
+
+
+static void map_hotplug(hotplug_info& hotplug, phys_addr_t base,
+	uint32 muxRegister, uint8 display, const char* name);
+
+
+/*!	Takes HDMI0 over: buffer, plane, the monitor's timing, the console.
+	Fails without a lasting change unless the firmware showed the plane.
+*/
+static status_t
+take_over(display_info& info)
+{
+	int32 channel = hdmi0_channel();
+	if (channel < 0) {
+		ERROR("HDMI0 has no compositor channel\n");
+		return B_DEVICE_NOT_FOUND;
+	}
+
+	uint8 edid[256];
+	size_t edidLength = read_edid(edid);
+	firmware_timing timings[BCM2711_DISPLAY_MAX_MODES] = {};
+	uint32 count = edid_modes(edid, edidLength, timings);
+	if (count == 0) {
+		ERROR("no EDID timing for HDMI0 up to %" B_PRIu32 " kHz\n",
+			max_pixel_clock());
+		return B_DEV_NOT_READY;
+	}
+	set_mode_list(info, timings, count, edid, edidLength);
 	uint32 first;
 	status_t status = create_mode_buffer(info, first);
 	if (status != B_OK) {
@@ -975,7 +1056,147 @@ take_over(display_info& info)
 	set_timing(timing, info.buffer, false);
 	info.shown = true;
 	update_mode(info, first, timing.vdisplay);
+	map_hotplug(info.hotplug, kHdmi0Base, kHvsDispEoln, kDisplay, "HDMI0");
 	return B_OK;
+}
+
+
+//	#pragma mark - hot plug
+
+
+/*!	Samples whether a monitor is connected to an output. While a compositor
+	channel feeds the output, the firmware drives it and the HDMI block's
+	clock runs: its hot plug level is read. Without a channel the block may
+	be off and is not touched; every kEdidProbePolls polls the firmware is
+	asked whether it has an EDID for the monitor instead (it keeps one after
+	unplugging, so this sees monitors come rather than go). False when there
+	is no sample this time.
+*/
+static bool
+sample_hotplug(hotplug_info& hotplug, bool& level)
+{
+	if (output_channel(hotplug.mux_register) >= 0) {
+		level = (*hotplug.level_register & 1) != 0;
+		return true;
+	}
+	if (hotplug.polls++ % kEdidProbePolls != 0)
+		return false;
+	level = has_edid(hotplug.display);
+	return true;
+}
+
+
+/*!	Maps the hot plug register of the HDMI block at \a base, unless the
+	settings say no, and takes a first sample as the connection. Mapping
+	does not touch the block.
+*/
+static void
+map_hotplug(hotplug_info& hotplug, phys_addr_t base, uint32 muxRegister,
+	uint8 display, const char* name)
+{
+	if (!sFollowHotplug) {
+		INFO("%s hot plug not followed (settings)\n", name);
+		return;
+	}
+	void* registers;
+	hotplug.area = map_physical_memory("bcm2711 display hdmi", base,
+		B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS | B_UNCACHED_MEMORY,
+		B_KERNEL_READ_AREA, &registers);
+	if (hotplug.area < 0) {
+		ERROR("cannot map %s's hot plug register: %s\n", name,
+			strerror(hotplug.area));
+		return;
+	}
+	hotplug.level_register
+		= (volatile uint32*)((uint8*)registers + kHdmiHotplug);
+	hotplug.mux_register = muxRegister;
+	hotplug.display = display;
+	bool fed = output_channel(muxRegister) >= 0;
+	bigtime_t start = system_time();
+	sample_hotplug(hotplug, hotplug.level);
+	hotplug.connected = hotplug.level;
+	INFO("%s %s, from the %s in %" B_PRId64 " µs\n", name,
+		hotplug.connected ? "connected" : "not connected",
+		fed ? "hot plug level" : "firmware's EDID (no channel)",
+		system_time() - start);
+}
+
+
+/*!	Samples the connection; true when it changed: two samples in a row
+	agree on a new state.
+*/
+static bool
+hotplug_changed(hotplug_info& hotplug)
+{
+	bool level;
+	if (hotplug.level_register == NULL || !sample_hotplug(hotplug, level))
+		return false;
+	bool stable = level == hotplug.level;
+	hotplug.level = level;
+	if (!stable || level == hotplug.connected)
+		return false;
+	hotplug.connected = level;
+	return true;
+}
+
+
+/*!	Follows HDMI0's hot plug level; app_server asks once a second. When a
+	monitor is connected, HDMI0 gets its timing and planes again, as the
+	firmware may have reset the output. If the monitor's EDID differs, its
+	modes become the list and \a changed is set: app_server then sets the
+	mode stored for the monitor, or its preferred one. The mode shown stays
+	in the list until then. While HDMI0 is off (DPMS), the register is not
+	read.
+*/
+static void
+update_displays(display_info& info, bool& changed)
+{
+	changed = false;
+	bcm2711_display_shared_info& sharedInfo = *info.shared_info;
+	if (sharedInfo.dpms_mode != B_DPMS_ON || !hotplug_changed(info.hotplug))
+		return;
+	if (!info.hotplug.connected) {
+		INFO("HDMI0: monitor disconnected\n");
+		return;
+	}
+
+	uint8 edid[256];
+	bigtime_t start = system_time();
+	size_t length = read_edid(edid);
+	INFO("HDMI0: monitor connected, %" B_PRIuSIZE " bytes of EDID in %"
+		B_PRId64 " µs\n", length, system_time() - start);
+	set_timing(info.timings[info.current_mode], info.buffer, false);
+	show_page(info);
+	update_cursor(info, true);
+	if (length == 0 || (length == sharedInfo.edid_length
+			&& memcmp(edid, sharedInfo.edid, length) == 0)) {
+		return;
+	}
+
+	firmware_timing timings[BCM2711_DISPLAY_MAX_MODES] = {};
+	uint32 count = edid_modes(edid, length, timings);
+	if (count == 0) {
+		ERROR("HDMI0: no timing in the new EDID, the modes stay\n");
+		return;
+	}
+	const firmware_timing current = info.timings[info.current_mode];
+	uint32 index = 0;
+	while (index < count
+		&& memcmp(&timings[index], &current, sizeof(current)) != 0) {
+		index++;
+	}
+	if (index == count) {
+		if (count == B_COUNT_OF(timings))
+			count--;
+		index = count;
+		timings[count++] = current;
+	}
+	set_mode_list(info, timings, count, edid, length);
+	info.current_mode = sharedInfo.current_mode = index;
+	INFO("HDMI0: a new monitor, %" B_PRIu32 " modes, preferred %ux%u at %u "
+		"Hz\n", count, timings[0].hdisplay, timings[0].vdisplay,
+		timings[0].vrefresh);
+	changed = true;
 }
 
 
@@ -1134,6 +1355,17 @@ device_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			update_cursor(*info, false);
 			return B_OK;
 		}
+
+		case BCM2711_DISPLAY_UPDATE_DISPLAYS:
+		{
+			bool changed;
+			{
+				MutexLocker locker(sLock);
+				update_displays(*info, changed);
+			}
+			uint32 value = changed ? 1 : 0;
+			return user_memcpy(buffer, &value, sizeof(value));
+		}
 	}
 
 	return B_DEV_INVALID_IOCTL;
@@ -1187,8 +1419,14 @@ init_driver(void)
 	if (status != B_OK) {
 		ERROR("no compositor in the ACPI tables: %s\n", strerror(status));
 		put_module(BCM2711_MAILBOX_MODULE_NAME);
+		return status;
 	}
-	return status;
+
+	void* settings = load_driver_settings(DEVICE_NAME);
+	sFollowHotplug = get_driver_boolean_parameter(settings, "hot_plug", true,
+		true);
+	unload_driver_settings(settings);
+	return B_OK;
 }
 
 
@@ -1220,6 +1458,8 @@ uninit_driver(void)
 		delete_area(sInfo.shared_area);
 		sInfo.shown = false;
 	}
+	if (sInfo.hotplug.level_register != NULL)
+		delete_area(sInfo.hotplug.area);
 	delete_area(sHvsArea);
 	put_module(BCM2711_MAILBOX_MODULE_NAME);
 }

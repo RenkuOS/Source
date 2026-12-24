@@ -59,6 +59,9 @@ enum {
 		// uint16[2], the first column and row of the frame buffer shown
 	BCM2711_DISPLAY_GET_RETRACE_SEMAPHORE,
 		// sem_id, released at the end of every frame of HDMI0
+	BCM2711_DISPLAY_UPDATE_DISPLAYS,
+		// uint32, set to 1 when a monitor was connected whose EDID differs:
+		// the mode list and the EDID are new
 };
 
 

@@ -286,6 +286,23 @@ bcm2711_get_preferred_display_mode(display_mode* mode)
 }
 
 
+/*!	app_server asks once a second. True when a monitor with another EDID
+	was connected: the mode list, the preferred mode and the EDID are new.
+	There is no built-in panel.
+*/
+static bool
+bcm2711_update_connected_displays(bool* internalPanelOn)
+{
+	*internalPanelOn = true;
+	uint32 changed;
+	if (ioctl(gInfo->device, BCM2711_DISPLAY_UPDATE_DISPLAYS, &changed,
+			sizeof(changed)) != 0) {
+		return false;
+	}
+	return changed != 0;
+}
+
+
 static status_t
 bcm2711_get_edid_info(void* info, size_t size, uint32* _version)
 {
@@ -481,6 +498,8 @@ get_accelerant_hook(uint32 feature, void* data)
 			return (void*)bcm2711_get_preferred_display_mode;
 		case B_GET_EDID_INFO:
 			return (void*)bcm2711_get_edid_info;
+		case B_UPDATE_CONNECTED_DISPLAYS:
+			return (void*)bcm2711_update_connected_displays;
 		case B_GET_FRAME_BUFFER_CONFIG:
 			return (void*)bcm2711_get_frame_buffer_config;
 		case B_GET_PIXEL_CLOCK_LIMITS:
