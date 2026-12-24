@@ -971,6 +971,10 @@ virtio_net_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 		}
 		case ETHER_SET_LINK_STATE_SEM:
 		{
+			// only for the network stack: the driver releases this semaphore
+			if (IS_USER_ADDRESS(buffer))
+				return B_NOT_ALLOWED;
+
 			sem_id sem;
 			if (length != sizeof(sem))
 				return B_BAD_VALUE;
