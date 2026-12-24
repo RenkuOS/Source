@@ -66,20 +66,12 @@ ssize_t
 BTimeFormat::Format(char* string, size_t maxSize, time_t time,
 	BTimeFormatStyle style) const
 {
-	ObjectDeleter<DateFormat> timeFormatter(_CreateTimeFormatter(style));
-	if (!timeFormatter.IsSet())
-		return B_NO_MEMORY;
+	BString fullString;
+	status_t status = Format(fullString, time, style);
+	if (status != B_OK)
+		return status;
 
-	UnicodeString icuString;
-	timeFormatter->format((UDate)time * 1000, icuString);
-
-	CheckedArrayByteSink stringConverter(string, maxSize);
-	icuString.toUTF8(stringConverter);
-
-	if (stringConverter.Overflowed())
-		return B_BAD_VALUE;
-
-	return stringConverter.NumberOfBytesWritten();
+	return CopyToBuffer(fullString, string, maxSize);
 }
 
 
