@@ -434,58 +434,28 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 	avifImage* image = decoder->image;
 	int width = image->width;
 	int height = image->height;
-	avifRGBFormat format;
-	uint8_t* pixels;
-	uint32_t rowBytes;
-	color_space colors;
 
+	// libavif converts every kind of image, gray ones and those with more than
+	// 8 bits too. Not to B_RGB24: it puts no padding at the end of a row, and
+	// a BBitmap needs rows of a multiple of four bytes.
 	avifRGBImage rgb = {};
 	CObjectDeleter<avifRGBImage, void, avifRGBImageFreePixels>
 		rgbDeleter(&rgb);
-	bool convertToRGB = true;
-	if (image->alphaPlane) {
-		format = AVIF_RGB_FORMAT_BGRA;
-		colors = B_RGBA32;
-	} else if (image->yuvFormat == AVIF_PIXEL_FORMAT_YUV400) {
-		colors = B_GRAY8;
-		convertToRGB = false;
-	} else {
-		format = AVIF_RGB_FORMAT_BGR;
-		colors = B_RGB24;
-	}
+	avifRGBImageSetDefaults(&rgb, image);
+	rgb.depth = 8;
+	rgb.format = AVIF_RGB_FORMAT_BGRA;
+	if (avifRGBImageAllocatePixels(&rgb) != AVIF_RESULT_OK)
+		return B_NO_MEMORY;
+	if (avifImageYUVToRGB(image, &rgb) != AVIF_RESULT_OK)
+		return B_ILLEGAL_DATA;
 
-	if (convertToRGB) {
-		avifRGBImageSetDefaults(&rgb, image);
-		rgb.depth = 8;
-		rgb.format = format;
-
-		if (avifRGBImageAllocatePixels(&rgb) != AVIF_RESULT_OK)
-			return B_NO_MEMORY;
-		avifResult conversionResult = avifImageYUVToRGB(image, &rgb);
-		if (conversionResult != AVIF_RESULT_OK)
-			return B_ILLEGAL_DATA;
-
-		pixels = rgb.pixels;
-		rowBytes = rgb.rowBytes;
-	} else {
-		// TODO: Add a downsampling (with dithering?) path here, or
-		// alternatively add support for higher bit depth to Haiku
-		// bitmaps, possibly with HDR too.
-		if (image->depth > 8)
-			return B_ILLEGAL_DATA;
-
-		// TODO: Add support for more than just the luma plane.
-		pixels = image->yuvPlanes[0];
-		rowBytes = image->yuvRowBytes[0];
-	}
-
-	uint32 dataSize = rowBytes * height;
+	uint32 dataSize = rgb.rowBytes * height;
 
 	TranslatorBitmap bitmapHeader;
 	bitmapHeader.magic = B_TRANSLATOR_BITMAP;
 	bitmapHeader.bounds.Set(0, 0, width - 1, height - 1);
-	bitmapHeader.rowBytes = rowBytes;
-	bitmapHeader.colors = colors;
+	bitmapHeader.rowBytes = rgb.rowBytes;
+	bitmapHeader.colors = image->alphaPlane != NULL ? B_RGBA32 : B_RGB32;
 	bitmapHeader.dataSize = dataSize;
 
 	// write out Be's Bitmap header
@@ -507,7 +477,7 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 	if (headerOnly)
 		return B_OK;
 
-	bytesWritten = target->Write(pixels, dataSize);
+	bytesWritten = target->Write(rgb.pixels, dataSize);
 	if (bytesWritten < B_OK)
 		return bytesWritten;
 	return B_OK;
