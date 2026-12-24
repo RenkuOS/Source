@@ -182,6 +182,28 @@ add_to_iovec(iovec* vecs, int32& index, int32 max, const void* address,
 }
 
 
+/*!	Writes \a vecs to the log area at \a offset. A write that stops early
+	counts as failed: writev_pos() then only reports the bytes written.
+*/
+static status_t
+write_log_vecs(int device, off_t offset, const iovec* vecs, int32 count,
+	size_t length)
+{
+	ssize_t written = writev_pos(device, offset, vecs, count);
+	if (written < 0) {
+		// writev_pos() returns -1 and sets errno, also in the kernel;
+		// any other negative value is the error itself
+		if (written == -1 && errno != 0)
+			return errno;
+		return (status_t)written;
+	}
+	if ((size_t)written != length)
+		return B_IO_ERROR;
+
+	return B_OK;
+}
+
+
 //	#pragma mark - LogEntry
 
 
@@ -987,10 +1009,13 @@ Journal::_WriteTransactionToLog(bool* _flushed)
 				if (count >= wrap) {
 					// We need to write back the first half of the entry
 					// directly as the log wraps around
-					if (writev_pos(fVolume->Device(), logOffset
-							+ (logStart << blockShift), vecs, index) < 0) {
-						FATAL(("could not write log area!\n"));
-						logStatus = B_IO_ERROR;
+					status_t writeStatus = write_log_vecs(fVolume->Device(),
+						logOffset + (logStart << blockShift), vecs, index,
+						(size_t)count << blockShift);
+					if (writeStatus != B_OK) {
+						FATAL(("could not write log area: %s!\n",
+							strerror(writeStatus)));
+						logStatus = writeStatus;
 					}
 
 					logPosition = logStart + count;
@@ -1014,10 +1039,13 @@ Journal::_WriteTransactionToLog(bool* _flushed)
 		// write back the rest of the log entry
 		if (count > 0) {
 			logPosition = logStart + count;
-			if (writev_pos(fVolume->Device(), logOffset
-					+ (logStart << blockShift), vecs, index) < 0) {
-				FATAL(("could not write log area: %s!\n", strerror(errno)));
-				logStatus = B_IO_ERROR;
+			status_t writeStatus = write_log_vecs(fVolume->Device(),
+				logOffset + (logStart << blockShift), vecs, index,
+				(size_t)count << blockShift);
+			if (writeStatus != B_OK) {
+				FATAL(("could not write log area: %s!\n",
+					strerror(writeStatus)));
+				logStatus = writeStatus;
 			}
 		}
 
