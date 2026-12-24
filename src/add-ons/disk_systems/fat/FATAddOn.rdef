@@ -11,5 +11,5 @@ resource app_version {
 	variety = 0,
 	internal = 0,
 	short_info = "0.0.1",
-	long_info = "Haiku FAT disk add-on."
+	long_info = "RenkuOS FAT disk add-on."
 };

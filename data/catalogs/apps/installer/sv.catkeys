@@ -2,7 +2,6 @@
 Performing installation.	InstallProgress		Verkställer installationen.
 Please close the DriveSetup window before closing the Installer window.	InstallerWindow		Var god stäng Diskhanteringsfönstret innan du stänger fönstret för Installeraren.
 No optional packages available.	PackagesView		Inga installationspaket fanns att välja.
-This operating system has to be installed on a partition that uses the Be File System, but there are currently no such partitions available on your system.	InstallerWindow		Det här operativsystemet måste installeras på en partition som använder Be File System, men det finns för närvarande inga sådana partitioner tillgängliga på ditt system.
 The mount point could not be retrieved.	InstallProgress		Monteringspunkt kunde inte läsas av.
 <none>	InstallerWindow	No partition available	<ingen>
 Installation completed. Boot sector has been written to '%s'. Press 'Restart' to restart the computer or choose a new target volume to perform another installation.	InstallerWindow		Installationen slutförd. Bootsektorn har skrivits till '%s'. Tryck på "Starta om" för att starta om datorn eller välj en ny målvolym för att utföra ytterligare en installation.
