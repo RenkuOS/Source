@@ -112,9 +112,11 @@ CheckVisitor::WriteBackCheckBitmap()
 	if (GetVolume()->IsReadOnly())
 		return B_OK;
 
+	off_t unappliedBlocks = _MarkUnappliedFrees();
+
 	// calculate the number of used blocks in the check bitmap
 	size_t size = _BitmapSize();
-	off_t usedBlocks = 0LL;
+	off_t usedBlocks = -unappliedBlocks;
 
 	// TODO: update the allocation groups used blocks info
 	for (uint32 i = size >> 2; i-- > 0;) {
@@ -552,6 +554,35 @@ CheckVisitor::_SetCheckBitmapAt(off_t block)
 		return;
 
 	fCheckBitmap[index] |= HOST_ENDIAN_TO_BFS_INT32(1UL << (block & 0x1f));
+}
+
+
+/*!	Marks the blocks freed since the last log write that the bitmap still
+	shows as used (see BlockAllocator::Free()) as used in the check bitmap.
+	No file refers to them anymore, but writing them back as free would let
+	them be allocated again before the change that freed them is in the log;
+	BlockAllocator::ApplyPendingFrees() then frees them under their new owner.
+	Returns how many blocks it marked: they do not count as used blocks, as
+	the super block's used_blocks does not count them either.
+	The caller holds the block allocator lock.
+*/
+off_t
+CheckVisitor::_MarkUnappliedFrees()
+{
+	BlockAllocator& allocator = GetVolume()->Allocator();
+	off_t marked = 0;
+
+	for (int32 i = 0; i < allocator.CountUnappliedFrees(); i++) {
+		block_run run = allocator.UnappliedFreeAt(i);
+		off_t start = GetVolume()->ToBlock(run);
+		for (off_t block = start; block < start + run.Length(); block++) {
+			if (!_CheckBitmapIsUsedAt(block)) {
+				_SetCheckBitmapAt(block);
+				marked++;
+			}
+		}
+	}
+	return marked;
 }
 
 

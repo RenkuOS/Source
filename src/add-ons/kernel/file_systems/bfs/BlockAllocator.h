@@ -63,6 +63,9 @@ public:
 								{ return fNumPendingFrees; }
 			bool			HasUnappliedFrees() const
 								{ return fNumPendingFrees > fNumAppliedFrees; }
+			int32			CountUnappliedFrees() const
+								{ return fNumPendingFrees - fNumAppliedFrees; }
+			block_run		UnappliedFreeAt(int32 index) const;
 			void			DiscardPendingFrees(int32 keep);
 			void			ForgetBatchAllocations();
 			void			AssignBusyRuns(uint32 sequence);

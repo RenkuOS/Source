@@ -1634,6 +1634,18 @@ BlockAllocator::KeepAppliedFrees()
 	The runs applied in it are pending again, since the abort restores their
 	bits in the bitmap; the runs freed in it are still in use.
 */
+/*!	Returns the run at \a index of those that are freed but not marked free
+	in the bitmap yet; \a index goes up to CountUnappliedFrees(). The caller
+	holds the lock.
+*/
+block_run
+BlockAllocator::UnappliedFreeAt(int32 index) const
+{
+	ASSERT(index >= 0 && index < CountUnappliedFrees());
+	return fPendingFrees[fNumAppliedFrees + index];
+}
+
+
 void
 BlockAllocator::DiscardPendingFrees(int32 keep)
 {
