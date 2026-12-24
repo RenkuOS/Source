@@ -349,7 +349,7 @@ probe_keyboard(void)
 	// the keyboard device. Read #7973 #6313 for more details.
 	// So check the command byte now and re-enable the keyboard if it is the case.
 	uint8 cmdbyte = 0;
-	status = ps2_command(PS2_CTRL_READ_CMD, NULL, 0, &cmdbyte, 1);
+	status = ps2_read_command_byte(&cmdbyte);
 
 	if (status != B_OK) {
 		ERROR("ps2: cannot read CMD byte on kbd probe:%#08" B_PRIx32 "\n",
