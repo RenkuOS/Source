@@ -30,6 +30,7 @@ Application bluetooth_server
 
 	# le/
 	LEAes.c
+	LEAttributeClient.cpp
 	LEBonds.cpp
 	LEDispatcher.cpp
 	LELegacyPairingCrypto.cpp
