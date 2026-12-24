@@ -36,7 +36,7 @@ public:
 							 size_t *bytesWritten);
 
 private:
-	inline bool _RequiresCacheMode(size_t size);
+	inline bool _RequiresCacheMode(off_t size);
 	inline bool _IsCacheMode() const;
 	status_t _SwitchToCacheMode();
 	status_t _DoCacheIO(off_t offset, uint8* buffer, ssize_t length,

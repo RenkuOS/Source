@@ -194,7 +194,8 @@ DataContainer::ReadAt(off_t offset, void *_buffer, size_t size,
 
 	// read not more than we have to offer
 	offset = min(offset, fSize);
-	size = min(size, size_t(fSize - offset));
+	if ((uint64)size > (uint64)(fSize - offset))
+		size = fSize - offset;
 
 	if (!_IsCacheMode()) {
 		// in non-cache mode, use the "small buffer"
@@ -276,8 +277,11 @@ DataContainer::GetCommittedSize() const
 
 
 inline bool
-DataContainer::_RequiresCacheMode(size_t size)
+DataContainer::_RequiresCacheMode(off_t size)
 {
+	// The size must not be narrowed on the way here: where a size_t has 32
+	// bits, 4 GiB and a few bytes would look like a few bytes, and the
+	// container would stay with a small buffer that is far too small.
 	// we cannot back out of cache mode after entering it,
 	// as there may be other consumers of our VMCache
 	return _IsCacheMode() || (size > kMaximumSmallBufferSize);
