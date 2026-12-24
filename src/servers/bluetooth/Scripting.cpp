@@ -7,7 +7,7 @@
 /*!	Scripting of the Bluetooth server, for hey and the like:
 
 	count Device, get Device <index|name|address>, delete Device <…>
-		the paired devices; delete forgets one
+		the known devices, paired or not; delete forgets one
 	get Connected
 		the names of the connected devices
 	get Discoverable, set Discoverable to <bool>
@@ -17,7 +17,7 @@
 	do Pair <index|name|address>
 		pairs a device found by the last scan
 	do Connect <…>, do Disconnect <…>
-		connects or disconnects a paired device
+		connects or disconnects a known device
 
 	Looking for, pairing and connecting devices go through the Bluetooth kit,
 	which talks to this server: they run in threads of their own, and the
@@ -56,14 +56,14 @@ using Bluetooth::RemoteDevice;
 
 static property_info sProperties[] = {
 	{ "Device", { B_COUNT_PROPERTIES, 0 }, { B_DIRECT_SPECIFIER, 0 },
-		"Returns the count of paired devices.", 0, { B_INT32_TYPE } },
+		"Returns the count of known devices.", 0, { B_INT32_TYPE } },
 	{ "Device", { B_GET_PROPERTY, 0 },
 		{ B_INDEX_SPECIFIER, B_NAME_SPECIFIER, 0 },
-		"Returns the name, address, kind, state and battery of a paired "
+		"Returns the name, address, kind, state and battery of a known "
 		"device, by index, name or address.", 0, { B_MESSAGE_TYPE } },
 	{ "Device", { B_DELETE_PROPERTY, 0 },
 		{ B_INDEX_SPECIFIER, B_NAME_SPECIFIER, 0 },
-		"Disconnects and forgets a paired device.", 0, {} },
+		"Disconnects and forgets a known device.", 0, {} },
 	{ "Connected", { B_GET_PROPERTY, 0 }, { B_DIRECT_SPECIFIER, 0 },
 		"Returns the names of the connected devices.", 0, { B_STRING_TYPE } },
 	{ "Discoverable", { B_GET_PROPERTY, B_SET_PROPERTY, 0 },
@@ -79,10 +79,10 @@ static property_info sProperties[] = {
 		0, {} },
 	{ "Connect", { B_EXECUTE_PROPERTY, 0 },
 		{ B_INDEX_SPECIFIER, B_NAME_SPECIFIER, 0 },
-		"Connects a paired device.", 0, {} },
+		"Connects a known device.", 0, {} },
 	{ "Disconnect", { B_EXECUTE_PROPERTY, 0 },
 		{ B_INDEX_SPECIFIER, B_NAME_SPECIFIER, 0 },
-		"Disconnects a paired device.", 0, {} },
+		"Disconnects a known device.", 0, {} },
 	{ 0 }
 };
 
@@ -178,6 +178,8 @@ bool sScanning = false;
 // The kit's LocalDevice and DiscoveryAgent cannot be deleted from here,
 // their destructors are private, and the devices found by a scan point to
 // the LocalDevice: one of each is kept, and replaced when the controller is.
+// The agent remembers the listener of its last inquiry, which is on the stack
+// of the thread that scanned: do not call RetrieveDevices(), it uses that.
 BLocker sLocalDeviceLock("bluetooth scripting");
 LocalDevice* sLocalDevice = NULL;
 DiscoveryAgent* sDiscoveryAgent = NULL;

@@ -29,6 +29,8 @@
 
 status_t create_mode_list(void);
 bool is_mode_supported(display_mode* mode);
+bool is_combine_mode(const display_mode* mode);
+uint16 display_x_offset(uint8 crtcID, const display_mode* mode);
 status_t is_mode_sane(display_mode* mode);
 uint32 radeon_dpms_capabilities(void);
 uint32 radeon_dpms_mode(void);

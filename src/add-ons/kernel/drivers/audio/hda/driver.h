@@ -13,6 +13,7 @@
 #include <Drivers.h>
 #include <PCI.h>
 #include <debug.h>
+#include <lock.h>
 
 #include <string.h>
 #include <stdlib.h>
@@ -74,10 +75,16 @@ struct hda_controller {
 	uint32			rirb_length;
 	uint32			rirb_read_pos;
 	uint32			corb_write_pos;
+	mutex			verb_lock;		// hda_send_verbs(), as the CORB is shared
 	area_id			corb_rirb_pos_area;
 	corb_t*			corb;
 	rirb_t*			rirb;
 	uint32*			stream_positions;
+
+	bool			pio_commands;
+		// verbs go through the immediate command registers, not the CORB
+	mutex			pio_lock;
+		// serializes immediate commands; initialized in init_driver()
 
 	hda_codec*		codecs[HDA_MAX_CODECS + 1];
 	hda_codec*		active_codec;

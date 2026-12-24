@@ -550,13 +550,14 @@ IncomingChannel(const bdaddr_t& address, uint16 psm, int fd)
 	TRACE_BT("HID: %s opened PSM %#x\n", name.String(), psm);
 
 	BAutolock locker(sLock);
+	DropWaitingChannels();
+
 	IncomingChannels* channels = NULL;
 	for (int32 i = 0; i < sIncoming.CountItems(); i++) {
 		if (bdaddrUtils::Compare(sIncoming.ItemAt(i)->address, address))
 			channels = sIncoming.ItemAt(i);
 	}
 	if (channels == NULL) {
-		DropWaitingChannels();
 		channels = new(std::nothrow) IncomingChannels;
 		if (channels == NULL || !sIncoming.AddItem(channels)) {
 			delete channels;
@@ -622,9 +623,10 @@ ListenThread(void* data)
 	address.l2cap_bdaddr = BDADDR_ANY;
 	if (bind(server, (sockaddr*)&address, sizeof(address)) < 0
 		|| listen(server, 4) < 0) {
-		TRACE_BT("HID: cannot listen on PSM %#x: %s\n", psm, strerror(errno));
+		status_t status = errno;
+		TRACE_BT("HID: cannot listen on PSM %#x: %s\n", psm, strerror(status));
 		close(server);
-		return errno;
+		return status;
 	}
 
 	while (true) {

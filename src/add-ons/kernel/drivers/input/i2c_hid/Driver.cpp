@@ -282,9 +282,11 @@ i2c_hid_support(device_node *parent)
 	const char *name;
 	if (sDeviceManager->get_attr_string(parent, ACPI_DEVICE_HID_ITEM, &name,
 			false) == B_OK && name != NULL
-		&& (strncmp(name, "GDIX", 4) == 0 || strcmp(name, "GODX0911") == 0)) {
-		// Goodix controllers claim PNP0C50, but only speak their own
-		// protocol; i2c_goodix handles them.
+		&& (strncmp(name, "GDIX100", 7) == 0
+			|| strcmp(name, "GODX0911") == 0)) {
+		// These Goodix touch screens claim PNP0C50, but only speak their own
+		// protocol; i2c_goodix handles them. Others, like the GDIX0000
+		// touchpad of the Dell Chromebook 3110, do speak HID over I2C.
 		TRACE("i2c_hid_support found a Goodix device\n");
 		return 0.0;
 	}

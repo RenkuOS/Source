@@ -58,6 +58,7 @@ private:
 			status_t		_FlushLog(bool canWait, bool flushBlocks,
 								bool alreadyLocked = false);
 			uint32			_TransactionSize() const;
+			void			_WrapLogPositions();
 			status_t		_WriteTransactionToLog();
 			status_t		_CheckRunArray(const run_array* array);
 			status_t		_ReplayRunArray(int32* start);

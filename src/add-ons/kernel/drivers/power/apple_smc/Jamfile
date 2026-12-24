@@ -9,4 +9,5 @@ SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers acpi acpica i
 
 KernelAddon apple_smc :
 	apple_smc.cpp
+	apple_smc_logic.cpp
 ;

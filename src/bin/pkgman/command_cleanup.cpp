@@ -19,6 +19,7 @@
 
 #include "Command.h"
 #include "DecisionProvider.h"
+#include "JobStateListener.h"
 #include "pkgman.h"
 
 
@@ -98,7 +99,8 @@ CleanupCommand::Execute(int argc, const char* const* argv)
 	status_t status = BPackageRoster().GetInstallationLocationInfo(location, info);
 	if (status == B_OK) {
 		DecisionProvider decisionProvider(interactive);
-		BSupportKit::BJobStateListener listener;
+		// report the error, but come back to set the exit status
+		JobStateListener listener(0);
 		BContext context(decisionProvider, listener);
 
 		time_t before = time(NULL) - kCleanUpKeepDays * 24 * 60 * 60;
@@ -106,5 +108,9 @@ CleanupCommand::Execute(int argc, const char* const* argv)
 		status = request.Process();
 	}
 
-	return status;
+	if (status != B_OK) {
+		ERROR(status, "cleaning up the administrative directory failed");
+		return 1;
+	}
+	return 0;
 }

@@ -44,6 +44,13 @@ void scheduler_reschedule(int32 next_state);
 */
 int32 scheduler_set_thread_priority(Thread* thread, int32 priority);
 
+/*!	Sets the given thread's CPU mask (an empty one allows all CPUs).
+	A thread that is running on a CPU the mask excludes leaves it, and one in
+	the ready-to-run queue is queued again for a CPU of the mask.
+	Interrupts must be enabled.
+*/
+void scheduler_set_thread_affinity(Thread* thread, const CPUSet& mask);
+
 /*!	Called when the Thread structure is first created.
 	Per-thread housekeeping resources can be allocated.
 	Interrupts must be enabled.

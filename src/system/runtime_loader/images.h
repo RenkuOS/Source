@@ -50,6 +50,7 @@ image_t*	create_image(const char* name, const char* path, int regionCount);
 void		delete_image_struct(image_t* image);
 void		delete_image(image_t* image);
 void		put_image(image_t* image);
+void		put_image_dependencies(image_t* image);
 
 status_t	map_image(int fd, char const* path, image_t* image, bool fixed);
 void		unmap_image(image_t* image);

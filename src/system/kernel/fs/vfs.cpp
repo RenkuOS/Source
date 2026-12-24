@@ -987,6 +987,26 @@ create_new_vnode_and_lock(dev_t mountID, ino_t vnodeID, struct vnode*& _vnode,
 }
 
 
+/*!	Frees the pages of a removed vnode that is about to be freed. They are
+	never written back, but until they are freed, its modified pages count
+	toward the device's modified page quota, and a writer can wait for that
+	while holding a lock that the file system's remove_vnode() needs.
+	The vnode must be busy, have no references, and the caller must not hold
+	the sVnodeLock, the vnode's lock or its cache's lock.
+*/
+static void
+discard_removed_vnode_pages(struct vnode* vnode)
+{
+	if (!vnode->IsRemoved() || vnode->cache == NULL)
+		return;
+
+	VMCache* cache = vnode->cache;
+	cache->Lock();
+	cache->Discard(0, cache->virtual_end);
+	cache->Unlock();
+}
+
+
 /*!	Frees the vnode and all resources it has acquired, and removes
 	it from the vnode hash as well as from its mount structure.
 	Will also make sure that any cache modifications are written back.
@@ -1025,6 +1045,9 @@ free_vnode(struct vnode* vnode, bool reenter)
 				snooze(1000);
 		}
 	}
+
+	// Free the pages of a removed node before the file system removes it.
+	discard_removed_vnode_pages(vnode);
 
 	// Note: If this vnode has a cache attached, there will still be two
 	// references to that cache at this point. The last one belongs to the vnode
@@ -1137,6 +1160,11 @@ dec_vnode_ref_count(struct vnode* vnode, bool alwaysFree, bool reenter)
 		if (alwaysFree || reenter) {
 			free_vnode(vnode, reenter);
 		} else {
+			// The undertaker frees one node at a time, and it can wait in a
+			// file system for a writer that waits for the modified page quota.
+			// Free the pages now, so that queued nodes do not count toward it.
+			discard_removed_vnode_pages(vnode);
+
 			InterruptsSpinLocker locker(sToBeFreedVnodesLock);
 			sToBeFreedVnodes.Add(vnode);
 			locker.Unlock();
@@ -1694,6 +1722,9 @@ advisory_lock_intersects(struct advisory_lock* lock, struct flock* flock)
 static status_t
 test_advisory_lock(struct vnode* vnode, struct flock* flock)
 {
+	// the type asked for decides what collides; F_UNLCK is the answer if
+	// nothing does
+	const bool shared = flock->l_type == F_RDLCK;
 	flock->l_type = F_UNLCK;
 
 	struct advisory_locking* locking = get_advisory_locking(vnode);
@@ -1708,7 +1739,7 @@ test_advisory_lock(struct vnode* vnode, struct flock* flock)
 
 		 if (lock->team != team && advisory_lock_intersects(lock, flock)) {
 			// locks do overlap
-			if (flock->l_type != F_RDLCK || !lock->shared) {
+			if (!shared || !lock->shared) {
 				// collision
 				flock->l_type = lock->shared ? F_RDLCK : F_WRLCK;
 				flock->l_whence = SEEK_SET;
@@ -1777,15 +1808,16 @@ release_advisory_lock(struct vnode* vnode, struct io_context* context,
 					return B_NO_MEMORY;
 				}
 
-				lock->end = flock->l_start - 1;
-
 				secondLock->bound_to = context;
 				secondLock->team = lock->team;
 				secondLock->session = lock->session;
 				// values must already be normalized when getting here
 				secondLock->start = flock->l_start + flock->l_len;
+				// the second part keeps the old end, so take it before the cut
 				secondLock->end = lock->end;
 				secondLock->shared = lock->shared;
+
+				lock->end = flock->l_start - 1;
 
 				locking->locks.Add(secondLock);
 			}
@@ -2053,20 +2085,33 @@ disconnect_mount_or_vnode_fds(struct fs_mount* mount,
 
 		for (uint32 i = 0; i < context->table_size; i++) {
 			struct file_descriptor* descriptor = context->fds[i];
-			if (descriptor == NULL || (descriptor->open_mode & O_DISCONNECTED) != 0)
+			if (descriptor == NULL)
 				continue;
 
-			inc_fd_ref_count(descriptor);
+			if ((atomic_get(&descriptor->open_mode) & O_DISCONNECTED) != 0) {
+				// Disconnected through another slot or team that shares it
+				// (dup(), fork()): the select infos of this slot still have
+				// to be deselected.
+				if (context->select_infos[i] != NULL)
+					disconnect_fd(context, i, descriptor);
+				continue;
+			}
+
+			if (!inc_fd_ref_count(descriptor)) {
+				// disconnected and closed via another team in the meantime
+				put_fd(descriptor);
+				continue;
+			}
 
 			// if this descriptor points at this mount, we
 			// need to disconnect it to be able to unmount
 			struct vnode* vnode = fd_vnode(descriptor);
 			if (vnodeToDisconnect != NULL) {
 				if (vnode == vnodeToDisconnect)
-					disconnect_fd(descriptor);
+					disconnect_fd(context, i, descriptor);
 			} else if ((vnode != NULL && vnode->mount == mount)
 				|| (vnode == NULL && descriptor->u.mount == mount))
-				disconnect_fd(descriptor);
+				disconnect_fd(context, i, descriptor);
 
 			put_fd(descriptor);
 		}
@@ -2207,8 +2252,14 @@ lookup_dir_entry(struct vnode* dir, const char* name, struct vnode** _vnode)
 	bool missing;
 
 	if (dir->mount->entry_cache.Lookup(dir->id, name, id, missing)) {
-		return missing ? B_ENTRY_NOT_FOUND
-			: get_vnode(dir->device, id, _vnode, true, false);
+		if (missing)
+			return B_ENTRY_NOT_FOUND;
+		if (get_vnode(dir->device, id, _vnode, true, false) == B_OK)
+			return B_OK;
+
+		// The entry may have been removed, and its node deleted, after we
+		// found it in the cache (then get_vnode() fails with B_BUSY, or the
+		// file system can no longer read the node): ask the file system.
 	}
 
 	status_t status = FS_CALL(dir, lookup, name, &id);
@@ -2970,6 +3021,10 @@ get_new_fd(struct fd_ops* ops, struct fs_mount* mount, struct vnode* vnode,
 			// FIFOs, and sockets specially, so we allow seeking all others.
 			default:
 				descriptor->pos = 0;
+				// A read from a character device (a terminal) may wait for a
+				// long time; it must not hold the position lock that a write
+				// to the same descriptor needs.
+				descriptor->atomic_pos = !S_ISCHR(vnode->Type());
 				break;
 		}
 	}
@@ -3794,11 +3849,12 @@ free_io_context(io_context* context)
 
 	rw_lock_write_lock(&context->lock);
 
+	// close_fd_index() also takes off the select infos still registered for
+	// a descriptor (an event queue keeps them after the syscall), and with
+	// them the references they hold
 	for (uint32 i = 0; i < context->table_size; i++) {
-		if (struct file_descriptor* descriptor = context->fds[i]) {
-			close_fd(context, descriptor);
-			put_fd(descriptor);
-		}
+		if (context->fds[i] != NULL)
+			close_fd_index(context, i);
 	}
 
 	rw_lock_destroy(&context->lock);
@@ -4053,6 +4109,30 @@ put_vnode(fs_volume* volume, ino_t vnodeID)
 	}
 
 	dec_vnode_ref_count(vnode, false, true);
+	return B_OK;
+}
+
+
+/*!	Like put_vnode(), but if this was the last reference, the vnode undertaker
+	frees the node, not the calling thread. For threads that must not wait for
+	the locks of a file system, like those that report finished I/O.
+*/
+extern "C" status_t
+put_vnode_async(fs_volume* volume, ino_t vnodeID)
+{
+	struct vnode* vnode;
+
+	rw_lock_read_lock(&sVnodeLock);
+	vnode = lookup_vnode(volume->id, vnodeID);
+	rw_lock_read_unlock(&sVnodeLock);
+
+	if (vnode == NULL) {
+		KDEBUG_ONLY(panic("put_vnode_async(%p, %" B_PRIdINO "): not found!",
+			volume, vnodeID));
+		return B_BAD_VALUE;
+	}
+
+	dec_vnode_ref_count(vnode, false, false);
 	return B_OK;
 }
 
@@ -4867,7 +4947,8 @@ vfs_read_pages(struct vnode* vnode, void* cookie, off_t pos,
 		if (status == B_OK)
 			status = request.Wait();
 		*_numBytes = request.TransferredBytes();
-	}
+	} else
+		*_numBytes = 0;
 
 	TPIO(ReadPages(vnode, cookie, pos, vecs, count, flags, bytesRequested,
 		status, *_numBytes));
@@ -4895,7 +4976,8 @@ vfs_write_pages(struct vnode* vnode, void* cookie, off_t pos,
 		if (status == B_OK)
 			status = request.Wait();
 		*_numBytes = request.TransferredBytes();
-	}
+	} else
+		*_numBytes = 0;
 
 	TPIO(WritePages(vnode, cookie, pos, vecs, count, flags, bytesRequested,
 		status, *_numBytes));
@@ -5154,26 +5236,14 @@ void
 vfs_exec_io_context(io_context* context)
 {
 	for (uint32 i = 0; i < context->table_size; i++) {
-		rw_lock_write_lock(&context->lock);
+		rw_lock_read_lock(&context->lock);
+		bool remove = context->fds[i] != NULL && fd_close_on_exec(context, i);
+		rw_lock_read_unlock(&context->lock);
 
-		struct file_descriptor* descriptor = context->fds[i];
-		bool remove = false;
-
-		if (descriptor != NULL && fd_close_on_exec(context, i)) {
-			context->fds[i] = NULL;
-			context->num_used_fds--;
-			if (i < context->first_free_fd)
-				context->first_free_fd = i;
-
-			remove = true;
-		}
-
-		rw_lock_write_unlock(&context->lock);
-
-		if (remove) {
-			close_fd(context, descriptor);
-			put_fd(descriptor);
-		}
+		// close_fd_index() also takes off the descriptor's select infos, so
+		// that the next descriptor in this slot does not inherit them
+		if (remove)
+			close_fd_index(context, i);
 	}
 }
 
@@ -6045,15 +6115,28 @@ file_vector_io(struct file_descriptor* descriptor, off_t pos,
 	if (!iovecs.IsValid())
 		return B_NO_MEMORY;
 
+	// Leave out the vectors nothing is transferred to or from: the empty
+	// ones, whose base may be any address, and the ones with a NULL base,
+	// which common_vector_io() skips as well. The I/O request decides by the
+	// base of its first vector whether the memory is userland's, so neither
+	// kind may get there.
 	generic_size_t length = 0;
+	int ioCount = 0;
 	for (int i = 0; i < count; i++) {
-		iovecs[i].base = (generic_addr_t)vecs[i].iov_base;
-		iovecs[i].length = vecs[i].iov_len;
+		if (vecs[i].iov_base == NULL || vecs[i].iov_len == 0)
+			continue;
+
+		iovecs[ioCount].base = (generic_addr_t)vecs[i].iov_base;
+		iovecs[ioCount].length = vecs[i].iov_len;
 		length += vecs[i].iov_len;
+		ioCount++;
 	}
 
+	if (ioCount == 0)
+		return 0;
+
 	status_t status = (write ? vfs_write_pages : vfs_read_pages)(vnode,
-		descriptor->cookie, pos, iovecs, count, 0, &length);
+		descriptor->cookie, pos, iovecs, ioCount, 0, &length);
 	if (length > 0)
 		return length;
 	return status;
@@ -6599,9 +6682,11 @@ common_fcntl(int fd, int op, size_t argument, bool kernel)
 				status = B_UNSUPPORTED;
 
 			if (status == B_OK) {
-				// update this descriptor's open_mode field
-				descriptor->open_mode = (descriptor->open_mode
-					& ~modifiableFlags) | argument;
+				// update this descriptor's open_mode field, and keep the other
+				// flags: disconnect_fd() may set one at the same time
+				atomic_and(&descriptor->open_mode,
+					~modifiableFlags | (int32)argument);
+				atomic_or(&descriptor->open_mode, (int32)argument);
 			}
 
 			break;
@@ -7015,6 +7100,8 @@ common_write_stat(struct file_descriptor* descriptor, const struct stat* stat,
 		&& (statMask & B_STAT_SIZE) != 0) {
 		return B_BAD_VALUE;
 	}
+	if ((statMask & B_STAT_SIZE) != 0 && stat->st_size < 0)
+		return B_BAD_VALUE;
 
 	if (!HAS_FS_CALL(vnode, write_stat))
 		return B_READ_ONLY_DEVICE;
@@ -7048,6 +7135,9 @@ common_path_write_stat(int fd, char* path, bool traverseLeafLink,
 {
 	FUNCTION(("common_write_stat: fd: %d, path '%s', stat %p, stat_mask %d, "
 		"kernel %d\n", fd, path, stat, statMask, kernel));
+
+	if ((statMask & B_STAT_SIZE) != 0 && stat->st_size < 0)
+		return B_BAD_VALUE;
 
 	VnodePutter vnode;
 	status_t status = fd_and_path_to_vnode(fd, path, traverseLeafLink, vnode,
@@ -7346,6 +7436,9 @@ attr_write_stat(struct file_descriptor* descriptor, const struct stat* stat,
 	struct vnode* vnode = descriptor->u.vnode;
 
 	FUNCTION(("attr_write_stat: stat = %p, statMask %d\n", stat, statMask));
+
+	if ((statMask & B_STAT_SIZE) != 0 && stat->st_size < 0)
+		return B_BAD_VALUE;
 
 	if (!HAS_FS_CALL(vnode, write_attr_stat))
 		return B_READ_ONLY_DEVICE;

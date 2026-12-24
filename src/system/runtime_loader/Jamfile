@@ -29,7 +29,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			USING_LIBGCC=1
 		;
 
-		# arm64 gets memchr, memmove, strlen and strnlen from
+		# arm64 gets memchr, memmove, strcmp, strlen, strncmp and strnlen from
 		# libruntime_loader_arm64.a instead.
 		local muslString
 			= <src!system!libroot!posix!musl!string!$(architecture)> ;
@@ -37,11 +37,17 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 		local memmoveObject = $(muslString)memmove.o ;
 		local strlenObject = $(muslString)strlen.o ;
 		local strnlenObject = $(muslString)strnlen.o ;
+		local strcmpObject
+			= <src!system!libroot!posix!string!$(architecture)>strcmp.o ;
+		local strncmpObject
+			= <src!system!libroot!posix!string!$(architecture)>strncmp.o ;
 		if $(TARGET_ARCH) = arm64 {
 			memchrObject = ;
 			memmoveObject = ;
 			strlenObject = ;
 			strnlenObject = ;
+			strcmpObject = ;
+			strncmpObject = ;
 		}
 
 		AddResources [ MultiArchDefaultGristFiles runtime_loader ]
@@ -85,10 +91,10 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 
 			<src!system!libroot!posix!string!$(architecture)>memcmp.o
 			<src!system!libroot!posix!string!$(architecture)>strcasecmp.o
-			<src!system!libroot!posix!string!$(architecture)>strcmp.o
+			$(strcmpObject)
 			<src!system!libroot!posix!string!$(architecture)>strdup.o
 			<src!system!libroot!posix!string!$(architecture)>strerror.o
-			<src!system!libroot!posix!string!$(architecture)>strncmp.o
+			$(strncmpObject)
 			<src!system!libroot!posix!string!$(architecture)>strrchr.o
 		;
 

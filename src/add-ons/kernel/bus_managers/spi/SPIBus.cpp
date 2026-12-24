@@ -17,6 +17,8 @@ SPIBus::SPIBus(device_node* node, uint8 id)
 	fCookie(NULL)
 {
 	CALLED();
+	recursive_lock_init(&fLock, "spi bus");
+
 	device_node* parent = gDeviceManager->get_parent_node(node);
 	fStatus = gDeviceManager->get_driver(parent,
 		(driver_module_info**)&fController, &fCookie);
@@ -34,6 +36,12 @@ SPIBus::SPIBus(device_node* node, uint8 id)
 }
 
 
+SPIBus::~SPIBus()
+{
+	recursive_lock_destroy(&fLock);
+}
+
+
 status_t
 SPIBus::Transfer(const spi_device_config* config,
 	const spi_transfer* transfers, size_t count)
@@ -43,7 +51,17 @@ SPIBus::Transfer(const spi_device_config* config,
 	if (status != B_OK)
 		return status;
 
-	return fController->transfer(fCookie, config, transfers, count);
+	// Hold the bus for the whole message, so that messages to different
+	// peripherals on this controller never interleave, whether or not the
+	// peripheral driver acquired the bus itself.
+	status = AcquireBus();
+	if (status != B_OK)
+		return status;
+
+	status = fController->transfer(fCookie, config, transfers, count);
+
+	ReleaseBus();
+	return status;
 }
 
 
@@ -109,20 +127,35 @@ SPIBus::Scan()
 }
 
 
+// The bus lock is recursive, so a peripheral driver may hold the bus across
+// several messages and still call Transfer(), which takes it again. The
+// controller's own hooks are only called on the outermost acquire and
+// release.
 status_t
 SPIBus::AcquireBus()
 {
-	if (fController->acquire_bus != NULL)
-		return fController->acquire_bus(fCookie);
-	return B_OK;
+	status_t status = recursive_lock_lock(&fLock);
+	if (status != B_OK)
+		return status;
+
+	if (recursive_lock_get_recursion(&fLock) == 1
+		&& fController->acquire_bus != NULL) {
+		status = fController->acquire_bus(fCookie);
+		if (status != B_OK)
+			recursive_lock_unlock(&fLock);
+	}
+	return status;
 }
 
 
 void
 SPIBus::ReleaseBus()
 {
-	if (fController->release_bus != NULL)
+	if (recursive_lock_get_recursion(&fLock) == 1
+		&& fController->release_bus != NULL) {
 		fController->release_bus(fCookie);
+	}
+	recursive_lock_unlock(&fLock);
 }
 
 

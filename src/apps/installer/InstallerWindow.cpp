@@ -825,22 +825,13 @@ InstallerWindow::_UpdateControls()
 		statusText.SetToFormat(B_TRANSLATE("Press the 'Begin' button to install "
 			"from '%1s' onto '%2s'."), srcItem->Name(), dstItem->Name());
 	} else if (srcItem != NULL) {
-		BString partitionRequiredHaiku = B_TRANSLATE(
+		BString partitionRequired = B_TRANSLATE(
 			"RenkuOS has to be installed on a partition that uses "
 			"the Be File System, but there are currently no such "
 			"partitions available on your system.");
 
-		BString partitionRequiredDebranded = B_TRANSLATE(
-			"This operating system has to be installed on a partition "
-			"that uses the Be File System, but there are currently "
-			"no such partitions available on your system.");
-
 		if (!foundOneSuitableTarget) {
-#ifdef HAIKU_DISTRO_COMPATIBILITY_OFFICIAL
-			statusText.Append(partitionRequiredHaiku);
-#else
-			statusText.Append(partitionRequiredDebranded);
-#endif
+			statusText.Append(partitionRequired);
 			statusText.Append(" ");
 			statusText.Append(B_TRANSLATE(
 				"Click on 'Set up partitions" B_UTF8_ELLIPSIS

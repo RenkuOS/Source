@@ -75,6 +75,8 @@ L2capEndpoint::L2capEndpoint(net_socket* socket)
 	fConfigPending = false;
 	fSecurityDeadline = 0;
 	fSecurityAskAt = 0;
+	fSecuring = false;
+	fSecuringAborted = false;
 	fPendingIdent = L2CAP_NULL_IDENT;
 
 	gStackModule->init_fifo(&fReceiveQueue, "l2cap recv", L2CAP_MTU_MAXIMUM);
@@ -138,7 +140,11 @@ L2capEndpoint::Shutdown()
 	MutexLocker locker(fLock);
 
 	if (fState == CLOSED) {
-		// Nothing to do.
+		// Nothing to do, unless a connect() still waits for its link.
+		if (fSecuring) {
+			fSecuringAborted = true;
+			fCommandWait.NotifyAll();
+		}
 		return B_OK;
 	}
 	if (fState == LISTEN) {
@@ -239,7 +245,7 @@ L2capEndpoint::Bind(const struct sockaddr* _address)
 	CALLED();
 	MutexLocker _(fLock);
 
-	if (fState != CLOSED)
+	if (fState != CLOSED || fSecuring)
 		return EISCONN;
 
 	status_t status = gL2capEndpointManager.Bind(this, *address);
@@ -325,7 +331,7 @@ L2capEndpoint::Connect(const struct sockaddr* _address)
 		return EINVAL;
 	if (fState == OPEN)
 		return EISCONN;
-	if (fState != CLOSED)
+	if (fState != CLOSED || fSecuring)
 		return EALREADY;
 
 	// Set up route.
@@ -359,12 +365,18 @@ L2capEndpoint::Connect(const struct sockaddr* _address)
 		ERROR("l2cap: connecting to PSM %d waits for the link to be "
 			"secured\n", address->l2cap_psm);
 		_StartSecurity();
+		// the lock is released while waiting: nobody else may connect or
+		// bind this socket, and closing it ends the wait
+		fSecuring = true;
+		fSecuringAborted = false;
 		while (true) {
-			link_security security = _LinkSecurity();
-			if (security == LINK_SECURE)
-				break;
 			status_t error = B_OK;
-			if (security == LINK_NOT_SECURE) {
+			link_security security = _LinkSecurity();
+			if (fSecuringAborted)
+				error = ECONNABORTED;
+			else if (security == LINK_SECURE)
+				break;
+			else if (security == LINK_NOT_SECURE) {
 				ERROR("l2cap: link not secured, channel to PSM %d refused\n",
 					address->l2cap_psm);
 				error = EACCES;
@@ -382,11 +394,13 @@ L2capEndpoint::Connect(const struct sockaddr* _address)
 			if (error != B_OK) {
 				// the channel is not to be: its identifier is free again,
 				// unless the link went away meanwhile and LinkLost() did it
+				fSecuring = false;
 				if (fChannelID != 0)
 					gL2capEndpointManager.UnbindFromChannel(this);
 				return error;
 			}
 		}
+		fSecuring = false;
 	}
 
 	uint8 ident = btCoreData->allocate_command_ident(fConnection, this);
