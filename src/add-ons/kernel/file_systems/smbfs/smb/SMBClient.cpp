@@ -605,3 +605,652 @@ SMBSession::_SessionSetup(const char* user, const char* domain,
 	}
 	return B_ERROR;
 }
+
+
+status_t
+SMBSession::TreeConnect(const char* share)
+{
+	// path: \\server\share in UTF-16 - server part is ignored by most
+	// servers; use the placeholder from the negotiation or a generic name
+	char path[512];
+	snprintf(path, sizeof(path), "\\\\x\\%s", share);
+	uint8 path16[512 + 4];
+	size_t pathLength = 0;
+	status_t pathStatus = _PathToUTF16(path, path16, sizeof(path16),
+		pathLength);
+	if (pathStatus != B_OK)
+		return pathStatus;
+
+	uint8* body = fSendBuffer + SMB2_HEADER_SIZE;
+	memset(body, 0, 8);
+	put_le16(body, 9);
+	put_le16(body + 2, 0);
+		// flags: none (3.1.1 cluster bits unused)
+	put_le16(body + 4, SMB2_HEADER_SIZE + 8);
+		// path offset from start of the smb2 header
+	put_le16(body + 6, pathLength);
+	memcpy(body + 8, path16, pathLength);
+
+	uint32 savedTreeID = fTreeID;
+	fTreeID = 0;
+		// tree connect goes to tree id 0 (MS-SMB2 3.2.4.3)
+	status_t status = _SendAndReceive(SMB2_TREE_CONNECT, 8 + pathLength,
+		fSigningActive);
+	if (status != B_OK) {
+		fTreeID = savedTreeID;
+		return status;
+	}
+	uint32 newTreeID = get_le32(fReceiveBuffer + 36);
+	SMBDEBUG("treeconnect sendrecv: %x status %lx treeid %lx\n",
+		(int)status, (long)fLastStatus, (long)newTreeID);
+	if (fLastStatus != NT_STATUS_SUCCESS) {
+		fTreeID = savedTreeID;
+		return B_ERROR;
+	}
+
+	const uint8* response = fReceiveBuffer + SMB2_HEADER_SIZE;
+	SMBDEBUG("treeconnect resp structsize %x sharetype %x\n",
+		(int)get_le16(response), (int)response[2]);
+	if (get_le16(response) != 16) {
+		fTreeID = savedTreeID;
+		return B_ERROR;
+	}
+	if (response[2] != SMB2_TREE_CONNECT_FLAG_SHARE_TYPE_DISK) {
+		fTreeID = savedTreeID;
+		return B_ERROR;
+		// only disk shares are mountable
+	}
+	fTreeID = newTreeID;
+	return B_OK;
+}
+
+
+status_t
+SMBSession::TreeDisconnect()
+{
+	uint8* body = fSendBuffer + SMB2_HEADER_SIZE;
+	put_le16(body, 4);
+	put_le16(body + 2, 0);
+	status_t status = _SendAndReceive(SMB2_TREE_DISCONNECT, 4, fSigningActive);
+	fTreeID = 0;
+	return status;
+}
+
+
+status_t
+SMBSession::Echo()
+{
+	uint8* body = fSendBuffer + SMB2_HEADER_SIZE;
+	put_le16(body, 4);
+	put_le16(body + 2, 0);
+	status_t status = _SendAndReceive(SMB2_ECHO, 4, fSigningActive);
+	if (status != B_OK)
+		return status;
+	return fLastStatus == NT_STATUS_SUCCESS ? B_OK : B_ERROR;
+}
+
+
+/*!	UTF-8 path to UTF-16LE with backslash separators. ASCII and Latin-1
+	convert exactly; multi-byte UTF-8 sequences are converted properly,
+	including characters outside the basic multilingual plane, which
+	become surrogate pairs. Returns B_NAME_TOO_LONG when the input does
+	not fit: a truncated path would reach the server as the prefix of
+	the intended one, so open/rename/delete could act on the wrong file.
+*/
+status_t
+SMBSession::_PathToUTF16(const char* path, uint8* out, size_t size,
+	size_t& outLength)
+{
+	size_t count = 0;
+	while (*path != 0) {
+		uint32 cp;
+		uint8 c = (uint8)*path++;
+		if (c < 0x80) {
+			cp = c;
+		} else if ((c & 0xe0) == 0xc0 && (path[0] & 0xc0) == 0x80) {
+			cp = ((c & 0x1f) << 6) | (path[0] & 0x3f);
+			path++;
+		} else if ((c & 0xf0) == 0xe0 && (path[0] & 0xc0) == 0x80
+			&& (path[1] & 0xc0) == 0x80) {
+			cp = ((c & 0x0f) << 12) | ((path[0] & 0x3f) << 6) | (path[1] & 0x3f);
+			path += 2;
+		} else if ((c & 0xf8) == 0xf0 && (path[0] & 0xc0) == 0x80
+			&& (path[1] & 0xc0) == 0x80 && (path[2] & 0xc0) == 0x80) {
+			cp = ((c & 0x07) << 18) | ((path[0] & 0x3f) << 12)
+				| ((path[1] & 0x3f) << 6) | (path[2] & 0x3f);
+			path += 3;
+		} else {
+			cp = c;
+				// pass through; lossy but harmless for exotic input
+		}
+		if (cp == '/')
+			cp = '\\';
+		if (cp > 0xffff) {
+			// encode as a surrogate pair
+			if (count + 4 > size)
+				return B_NAME_TOO_LONG;
+			uint32 v = cp - 0x10000;
+			uint16 high = 0xd800 + (v >> 10);
+			uint16 low = 0xdc00 + (v & 0x3ff);
+			out[count++] = high & 0xff;
+			out[count++] = (high >> 8) & 0xff;
+			out[count++] = low & 0xff;
+			out[count++] = (low >> 8) & 0xff;
+		} else {
+			if (count + 2 > size)
+				return B_NAME_TOO_LONG;
+			out[count++] = cp & 0xff;
+			out[count++] = (cp >> 8) & 0xff;
+		}
+	}
+	outLength = count;
+	return B_OK;
+}
+
+
+/*!	UTF-16LE to UTF-8. Surrogate pairs are combined into their code
+	point, so non-BMP characters become proper 4 byte UTF-8 sequences;
+	lone surrogates become the replacement character. Returns false when
+	the output did not fit whole: a truncated name is worthless because
+	it cannot be opened and can collide with another truncated name.
+*/
+bool
+SMBSession::_UTF16ToUTF8(const uint8* in, size_t byteLength, char* out,
+	size_t outSize)
+{
+	size_t count = 0;
+	for (size_t i = 0; i + 1 < byteLength; i += 2) {
+		uint32 cp = in[i] | (in[i + 1] << 8);
+		if (cp >= 0xd800 && cp <= 0xdbff && i + 3 < byteLength) {
+			uint32 low = in[i + 2] | (in[i + 3] << 8);
+			if (low >= 0xdc00 && low <= 0xdfff) {
+				cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+				i += 2;
+			} else {
+				cp = 0xfffd;
+			}
+		} else if (cp >= 0xd800 && cp <= 0xdfff) {
+			cp = 0xfffd;
+		}
+		size_t needed;
+		if (cp < 0x80)
+			needed = 1;
+		else if (cp < 0x800)
+			needed = 2;
+		else if (cp < 0x10000)
+			needed = 3;
+		else
+			needed = 4;
+		if (count + needed + 1 > outSize) {
+			out[count] = 0;
+			return false;
+		}
+		if (cp < 0x80) {
+			out[count++] = cp;
+		} else if (cp < 0x800) {
+			out[count++] = 0xc0 | (cp >> 6);
+			out[count++] = 0x80 | (cp & 0x3f);
+		} else if (cp < 0x10000) {
+			out[count++] = 0xe0 | (cp >> 12);
+			out[count++] = 0x80 | ((cp >> 6) & 0x3f);
+			out[count++] = 0x80 | (cp & 0x3f);
+		} else {
+			out[count++] = 0xf0 | (cp >> 18);
+			out[count++] = 0x80 | ((cp >> 12) & 0x3f);
+			out[count++] = 0x80 | ((cp >> 6) & 0x3f);
+			out[count++] = 0x80 | (cp & 0x3f);
+		}
+	}
+	out[count] = 0;
+	return true;
+}
+
+
+/*!	MS-SMB2 2.2.13 CREATE. Opens or creates path (relative to the tree
+	root; "" or "." refer to the root directory itself).
+*/
+status_t
+SMBSession::Open(const char* path, uint32 desiredAccess,
+	uint32 createDisposition, uint32 createOptions, uint32 fileAttributes,
+	SMBFileID& fileID, SMBFileInfo* info)
+{
+	uint8 path16[1024];
+	size_t pathLength = 0;
+	if (path[0] != 0 && strcmp(path, ".") != 0) {
+		status_t pathStatus = _PathToUTF16(path, path16, sizeof(path16),
+			pathLength);
+		if (pathStatus != B_OK)
+			return pathStatus;
+	}
+
+	uint8* body = fSendBuffer + SMB2_HEADER_SIZE;
+	memset(body, 0, 57);
+	put_le16(body, 57);
+	body[2] = 0;
+		// security flags
+	body[3] = SMB2_OPLOCK_LEVEL_NONE;
+	put_le32(body + 4, 2);
+		// impersonation level: Impersonation
+	put_le64(body + 8, 0);
+		// create flags (SMB1 legacy, zero)
+	put_le64(body + 16, 0);
+		// reserved
+	put_le32(body + 24, desiredAccess);
+	put_le32(body + 28, fileAttributes);
+	put_le32(body + 32, SMB2_FILE_SHARE_READ | SMB2_FILE_SHARE_WRITE
+		| SMB2_FILE_SHARE_DELETE);
+	put_le32(body + 36, createDisposition);
+	put_le32(body + 40, createOptions);
+	put_le16(body + 44, SMB2_HEADER_SIZE + 56);
+		// name offset, counted from the start of the smb2 header:
+		// the fixed part is 56 bytes, StructureSize 57 already counts
+		// the first byte of the variable-length name buffer
+		// (MS-SMB2 2.2.13), so the name itself starts at 56
+	put_le16(body + 46, pathLength);
+	put_le32(body + 48, 0);
+	put_le32(body + 52, 0);
+		// no create contexts
+	memcpy(body + 56, path16, pathLength);
+
+	status_t status = _SendAndReceive(SMB2_CREATE,
+		56 + (pathLength != 0 ? pathLength : 1), fSigningActive);
+	if (status != B_OK)
+		return status;
+	if (fLastStatus != NT_STATUS_SUCCESS)
+		return B_ERROR;
+
+	const uint8* response = fReceiveBuffer + SMB2_HEADER_SIZE;
+	if (get_le16(response) != 89)
+		return B_ERROR;
+	fileID.persistent = get_le64(response + 64);
+	fileID.volatileID = get_le64(response + 72);
+	if (info != NULL) {
+		info->creationTime = get_le64(response + 8);
+		info->lastAccessTime = get_le64(response + 16);
+		info->lastWriteTime = get_le64(response + 24);
+		info->changeTime = get_le64(response + 32);
+		info->allocationSize = get_le64(response + 40);
+		info->endOfFile = get_le64(response + 48);
+		info->attributes = get_le32(response + 56);
+		info->fileIndex = 0;
+	}
+	return B_OK;
+}
+
+
+status_t
+SMBSession::Close(SMBFileID& fileID)
+{
+	uint8* body = fSendBuffer + SMB2_HEADER_SIZE;
+	memset(body, 0, 24);
+	put_le16(body, 24);
+	put_le16(body + 2, 0);
+		// flags: no postquery attributes
+	put_le32(body + 4, 0);
+	put_le64(body + 8, fileID.persistent);
+	put_le64(body + 16, fileID.volatileID);
+
+	status_t status = _SendAndReceive(SMB2_CLOSE, 24, fSigningActive);
+	if (status != B_OK)
+		return status;
+	if (fLastStatus != NT_STATUS_SUCCESS)
+		return B_ERROR;
+	return B_OK;
+}
+
+
+/*!	MS-SMB2 2.2.19 READ. One synchronous read; the caller loops for more. */
+status_t
+SMBSession::Read(SMBFileID& fileID, uint64 offset, void* buffer, size_t size,
+	size_t& bytesRead)
+{
+	bytesRead = 0;
+	if (size > fMaxReadSize)
+		size = fMaxReadSize;
+
+	uint8* body = fSendBuffer + SMB2_HEADER_SIZE;
+	memset(body, 0, 49);
+	put_le16(body, 49);
+	body[2] = 0x50;
+		// padding/response data offset hint
+	put_le16(body + 3, 0);
+	put_le32(body + 4, size);
+	put_le64(body + 8, offset);
+	put_le64(body + 16, fileID.persistent);
+	put_le64(body + 24, fileID.volatileID);
+	put_le32(body + 32, 0);
+		// minimum count 0: any amount is fine
+	put_le32(body + 36, 0);
+		// channel: none
+	put_le32(body + 40, 0);
+		// remaining bytes: informational
+	put_le16(body + 44, 0);
+	put_le16(body + 46, 0);
+	body[48] = 0;
+
+	status_t status = _SendAndReceive(SMB2_READ, 49, fSigningActive);
+	if (status != B_OK)
+		return status;
+	if (fLastStatus == NT_STATUS_END_OF_FILE)
+		return B_OK;
+		// zero bytes read
+	if (fLastStatus != NT_STATUS_SUCCESS)
+		return B_ERROR;
+
+	const uint8* response = fReceiveBuffer + SMB2_HEADER_SIZE;
+	if (get_le16(response) != 17)
+		return B_ERROR;
+	uint8 dataOffset = response[2];
+	uint32 dataLength = get_le32(response + 4);
+	if ((size_t)dataOffset > fReceiveLength
+		|| (size_t)dataLength > fReceiveLength - dataOffset
+		|| dataLength > size)
+		return B_ERROR;
+	memcpy(buffer, fReceiveBuffer + dataOffset, dataLength);
+	bytesRead = dataLength;
+	return B_OK;
+}
+
+
+/*!	MS-SMB2 2.2.21 WRITE. */
+status_t
+SMBSession::Write(SMBFileID& fileID, uint64 offset, const void* data,
+	size_t size, size_t& bytesWritten)
+{
+	bytesWritten = 0;
+	if (size > fMaxWriteSize)
+		size = fMaxWriteSize;
+
+	uint8* body = fSendBuffer + SMB2_HEADER_SIZE;
+	memset(body, 0, 49);
+	put_le16(body, 49);
+	put_le16(body + 2, SMB2_HEADER_SIZE + 48);
+		// data offset from start of smb2 header: fixed part is 48 bytes
+	put_le32(body + 4, size);
+	put_le64(body + 8, offset);
+	put_le64(body + 16, fileID.persistent);
+	put_le64(body + 24, fileID.volatileID);
+	put_le32(body + 32, 0);
+		// channel
+	put_le32(body + 36, 0);
+		// remaining bytes
+	put_le16(body + 40, 0);
+	put_le16(body + 42, 0);
+		// channel info offset/length
+	memcpy(body + 48, data, size);
+
+	status_t status = _SendAndReceive(SMB2_WRITE, 48 + size, fSigningActive);
+	if (status != B_OK)
+		return status;
+	if (fLastStatus != NT_STATUS_SUCCESS)
+		return B_ERROR;
+
+	const uint8* response = fReceiveBuffer + SMB2_HEADER_SIZE;
+	if (get_le16(response) != 17)
+		return B_ERROR;
+	bytesWritten = get_le32(response + 4);
+	return B_OK;
+		// a short write is not a failure: the caller sees the real
+		// count and loops for the rest, as with short reads
+}
+
+
+/*!	Fills SMBFileInfo from a FileAllInformation (MS-FSCC 2.4.1) blob. */
+static void
+parse_file_all_info(const uint8* data, size_t length, SMBFileInfo& info)
+{
+	memset(&info, 0, sizeof(info));
+	if (length < 72)
+		return;
+	info.creationTime = get_le64(data);
+	info.lastAccessTime = get_le64(data + 8);
+	info.lastWriteTime = get_le64(data + 16);
+	info.changeTime = get_le64(data + 24);
+	info.attributes = get_le32(data + 32);
+	// standard information starts at 40 (after 8 reserved bytes)
+	info.allocationSize = get_le64(data + 40);
+	info.endOfFile = get_le64(data + 48);
+	info.fileIndex = length >= 72 ? get_le64(data + 64) : 0;
+}
+
+
+status_t
+SMBSession::QueryInfo(SMBFileID& fileID, SMBFileInfo& info)
+{
+	uint8* body = fSendBuffer + SMB2_HEADER_SIZE;
+	memset(body, 0, 41);
+	put_le16(body, 41);
+	body[2] = SMB2_0_INFO_FILE;
+	body[3] = 18;
+		// FileAllInformation (MS-FSCC 2.4)
+	put_le32(body + 4, 512);
+		// output buffer length
+	put_le16(body + 8, 0);
+	put_le16(body + 10, 0);
+	put_le32(body + 12, 0);
+	put_le32(body + 16, 0);
+	put_le32(body + 20, 0);
+	put_le64(body + 24, fileID.persistent);
+	put_le64(body + 32, fileID.volatileID);
+
+	status_t status = _SendAndReceive(SMB2_QUERY_INFO, 40, fSigningActive);
+	if (status != B_OK)
+		return status;
+	// FileAllInformation ends with the variable-length file name, which
+	// this client never uses. STATUS_BUFFER_OVERFLOW therefore still
+	// means the fixed-size part is complete (MS-FSCC 2.4.1) and usable;
+	// asking for the fixed-size classes instead would cost three round
+	// trips for the same fields.
+	if (fLastStatus != NT_STATUS_SUCCESS
+		&& fLastStatus != NT_STATUS_BUFFER_OVERFLOW)
+		return B_ERROR;
+
+	const uint8* response = fReceiveBuffer + SMB2_HEADER_SIZE;
+	if (get_le16(response) != 9)
+		return B_ERROR;
+	uint16 outputOffset = get_le16(response + 2);
+	uint32 outputLength = get_le32(response + 4);
+	if ((size_t)outputOffset > fReceiveLength
+		|| (size_t)outputLength > fReceiveLength - outputOffset)
+		return B_ERROR;
+	if (outputLength < 72)
+		return B_ERROR;
+		// everything parse_file_all_info reads lives in the first
+		// 72 bytes; less means the information is not there at all
+	parse_file_all_info(fReceiveBuffer + outputOffset, outputLength, info);
+	return B_OK;
+}
+
+
+status_t
+SMBSession::_SetInfo(uint8 infoClass, const uint8* data, size_t dataLength,
+	SMBFileID& fileID)
+{
+	uint8* body = fSendBuffer + SMB2_HEADER_SIZE;
+	memset(body, 0, 33);
+	put_le16(body, 33);
+	body[2] = SMB2_0_INFO_FILE;
+	body[3] = infoClass;
+	put_le32(body + 4, dataLength);
+	put_le16(body + 8, SMB2_HEADER_SIZE + 32);
+		// buffer offset: fixed part is 32 bytes
+	put_le16(body + 10, 0);
+	put_le32(body + 12, 0);
+	put_le64(body + 16, fileID.persistent);
+	put_le64(body + 24, fileID.volatileID);
+	memcpy(body + 32, data, dataLength);
+
+	status_t status = _SendAndReceive(SMB2_SET_INFO, 32 + dataLength,
+		fSigningActive);
+	SMBDEBUG("setinfo class %x sendrecv: %lx status %lx\n", infoClass,
+		(long)status, (long)fLastStatus);
+	if (status != B_OK)
+		return status;
+	return fLastStatus == NT_STATUS_SUCCESS ? B_OK : B_ERROR;
+}
+
+
+status_t
+SMBSession::SetEndOfFile(SMBFileID& fileID, uint64 size)
+{
+	uint8 data[8];
+	put_le64(data, size);
+	return _SetInfo(SMB2_FILE_END_OF_FILE_INFORMATION, data, 8, fileID);
+}
+
+
+status_t
+SMBSession::SetDispositionDelete(SMBFileID& fileID)
+{
+	uint8 data[1] = { 1 };
+	return _SetInfo(SMB2_FILE_DISPOSITION_INFORMATION, data, 1, fileID);
+}
+
+
+status_t
+SMBSession::SetBasicInfo(SMBFileID& fileID, const SMBFileInfo& info,
+	bool setAttributes, bool setTimes)
+{
+	uint8 data[40];
+	memset(data, 0, sizeof(data));
+	if (setTimes) {
+		put_le64(data, info.creationTime);
+		put_le64(data + 8, info.lastAccessTime);
+		put_le64(data + 16, info.lastWriteTime);
+		put_le64(data + 24, info.changeTime);
+	}
+	put_le32(data + 32, setAttributes ? info.attributes : 0);
+		// zero means "do not change" for times (0 means don't change) and
+		// attributes (MS-FSCC 2.4.7)
+	return _SetInfo(SMB2_FILE_BASIC_INFORMATION, data, 40, fileID);
+}
+
+
+status_t
+SMBSession::Rename(SMBFileID& fileID, const char* newPath, bool replaceIfExists)
+{
+	uint8 path16[1024];
+	size_t pathLength = 0;
+	status_t pathStatus = _PathToUTF16(newPath, path16, sizeof(path16),
+		pathLength);
+	if (pathStatus != B_OK)
+		return pathStatus;
+
+	uint8 data[20 + 1024];
+	memset(data, 0, 20);
+	data[0] = replaceIfExists ? 1 : 0;
+	// root directory handle zero: path relative to tree root
+	put_le32(data + 16, pathLength);
+	memcpy(data + 20, path16, pathLength);
+	return _SetInfo(SMB2_FILE_RENAME_INFORMATION, data, 20 + pathLength, fileID);
+}
+
+
+/*!	MS-SMB2 2.2.33 QUERY_DIRECTORY with FileBothDirectoryInformation.
+
+	Entries are fetched one per round trip with SMB2_RETURN_SINGLE_ENTRY.
+	A batched response can hold more entries than the caller asked for,
+	and the server-side scan position advances past all of them: without
+	client-side caching the excess would never appear in the listing.
+	One-entry responses are the only simple way to never lose entries.
+*/
+status_t
+SMBSession::QueryDirectory(SMBFileID& fileID, const char* pattern,
+	bool restartScan, SMBDirEntry* entries, int maxEntries, int& entriesRead,
+	bool& endOfScan)
+{
+	entriesRead = 0;
+	endOfScan = false;
+
+	uint8 pattern16[512];
+	size_t patternLength = 0;
+	status_t status = _PathToUTF16(pattern != NULL ? pattern : "*",
+		pattern16, sizeof(pattern16), patternLength);
+	if (status != B_OK)
+		return status;
+
+	// the output length must stay within what a single credit covers:
+	// this client never sets CreditCharge, so anything above 64 KiB is
+	// rejected with STATUS_INVALID_PARAMETER by multi-credit servers
+	// (MS-SMB2 3.3.5.2.5), and anything above MaxTransactSize by every
+	// spec-conforming server (MS-SMB2 3.3.5.18)
+	uint32 outputBufferLength = fMaxTransactSize;
+	if (outputBufferLength > 65536)
+		outputBufferLength = 65536;
+	uint32 receiveCapacity = kBufferSize - SMB2_HEADER_SIZE;
+	if (outputBufferLength > receiveCapacity)
+		outputBufferLength = receiveCapacity;
+
+	bool first = true;
+	while (entriesRead < maxEntries) {
+		uint8* body = fSendBuffer + SMB2_HEADER_SIZE;
+		memset(body, 0, 33);
+		put_le16(body, 33);
+		body[2] = SMB2_FILE_BOTH_DIRECTORY_INFORMATION;
+		body[3] = SMB2_RETURN_SINGLE_ENTRY;
+		if (restartScan && first)
+			body[3] |= SMB2_RESTART_SCANS;
+		put_le32(body + 4, 0);
+			// file index: only used with SMB2_INDEX_SPECIFIED
+		put_le64(body + 8, fileID.persistent);
+		put_le64(body + 16, fileID.volatileID);
+		put_le16(body + 24, SMB2_HEADER_SIZE + 32);
+		put_le16(body + 26, patternLength);
+		put_le32(body + 28, outputBufferLength);
+		memcpy(body + 32, pattern16, patternLength);
+
+		status = _SendAndReceive(SMB2_QUERY_DIRECTORY, 32 + patternLength,
+			fSigningActive);
+		if (status != B_OK)
+			return status;
+		first = false;
+		if (fLastStatus == NT_STATUS_NO_MORE_FILES) {
+			endOfScan = true;
+			return B_OK;
+		}
+		if (fLastStatus != NT_STATUS_SUCCESS)
+			return B_ERROR;
+
+		const uint8* response = fReceiveBuffer + SMB2_HEADER_SIZE;
+		if (get_le16(response) != 9)
+			return B_ERROR;
+		uint16 outputOffset = get_le16(response + 2);
+		uint32 outputLength = get_le32(response + 4);
+		// validate with subtraction only: server-controlled values must
+		// never be added into a potentially wrapping sum
+		if ((size_t)outputOffset > fReceiveLength
+			|| (size_t)outputLength > fReceiveLength - outputOffset)
+			return B_ERROR;
+
+		// FileBothDirectoryInformation (MS-FSCC 2.4.8). At most one entry
+		// comes back per request, but the chain is server-controlled, so
+		// every step is still bounds-checked against the buffer end.
+		const uint8* entry = fReceiveBuffer + outputOffset;
+		const uint8* end = entry + outputLength;
+		if ((size_t)(end - entry) < 94) {
+			endOfScan = true;
+			return B_OK;
+		}
+		uint32 nameLength = get_le32(entry + 60);
+		if ((size_t)(end - entry) - 94 < nameLength)
+			return B_ERROR;
+			// a truncated first entry means the server is not playing
+			// by the single-entry rule at all
+
+		SMBDirEntry& out = entries[entriesRead];
+		if (_UTF16ToUTF8(entry + 94, nameLength, out.name, sizeof(out.name))) {
+			out.creationTime = get_le64(entry + 8);
+			out.lastWriteTime = get_le64(entry + 24);
+			out.size = get_le64(entry + 40);
+			out.allocationSize = get_le64(entry + 48);
+			out.attributes = get_le32(entry + 56);
+			out.fileIndex = 0;
+			entriesRead++;
+		}
+		// a name that does not fit is skipped whole rather than
+		// truncated: a cut-off name cannot be opened and could collide
+		// with another cut-off name
+	}
+	return B_OK;
+}
+
