@@ -223,13 +223,13 @@ SYSTEM_ADD_ONS_MEDIA += [ FFilterByBuildFeatures
 	cortex_logging_consumer.media_addon
 	dvb.media_addon@x86
 	equalizer.media_addon
+	hdmi.media_addon@arm
 	hmulti_audio.media_addon
 	#legacy.media_addon
 	mixer.media_addon
 	opensound.media_addon
 	tone_producer_demo.media_addon
 	usb_webcam.media_addon
-	hdmi.media_addon@arm
 	video_mixer.media_addon
 	video_producer_demo.media_addon
 	video_window_demo.media_addon

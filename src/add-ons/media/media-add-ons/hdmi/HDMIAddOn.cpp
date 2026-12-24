@@ -53,6 +53,17 @@ enum {
 // the "hdmi_mode" values, in the order of the resolution parameter
 static const char* kModeValues[] = { NULL, "preferred", "720p" };
 
+// for producers that leave the size to this node
+static const uint32 kDefaultWidth = 640;
+static const uint32 kDefaultHeight = 480;
+
+
+static bool
+is_valid_size(uint32 width, uint32 height)
+{
+	return width >= 2 && height >= 2 && width <= 2048 && height <= 2048;
+}
+
 
 /*!	Whether the display driver has an HDMI output, and it is not left off
 	with "hdmi false" in the driver's settings.
@@ -339,6 +350,16 @@ HDMINode::AcceptFormat(const media_destination& destination,
 		space = B_YCbCr422;
 	if (space != B_YCbCr422 && space != B_RGB32 && space != B_RGBA32)
 		return B_MEDIA_BAD_FORMAT;
+
+	// any size, but Connected() needs to know it
+	uint32& width = format->u.raw_video.display.line_width;
+	uint32& height = format->u.raw_video.display.line_count;
+	if (width == media_raw_video_format::wildcard.display.line_width)
+		width = kDefaultWidth;
+	if (height == media_raw_video_format::wildcard.display.line_count)
+		height = kDefaultHeight;
+	if (!is_valid_size(width, height))
+		return B_MEDIA_BAD_FORMAT;
 	return B_OK;
 }
 
@@ -457,10 +478,8 @@ HDMINode::_CreateBuffers(const media_format& format)
 	uint32 bytesPerPixel = fSpace == B_YCbCr422 ? 2 : 4;
 	fWidth = video.display.line_width;
 	fHeight = video.display.line_count;
-	if (fDevice < 0 || fWidth < 2 || fHeight < 2 || fWidth > 2048
-		|| fHeight > 2048) {
+	if (fDevice < 0 || !is_valid_size(fWidth, fHeight))
 		return B_MEDIA_BAD_FORMAT;
-	}
 	fSourceBytesPerRow = video.display.bytes_per_row != 0
 		? video.display.bytes_per_row : fWidth * bytesPerPixel;
 	fBytesPerRow = (fWidth * bytesPerPixel + 63) & ~63u;
