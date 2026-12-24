@@ -41,6 +41,7 @@ public:
 			void				SetDisableListener(bool disable);
 			void				SetAutoReferrer(bool enable);
 			void				SetStopOnError(bool stop);
+			void				SetRefuseDowngrade(bool refuse);
 			void				SetUserName(const BString& name);
 			void				SetPassword(const BString& password);
 			void				SetRangeStart(off_t position);
@@ -148,6 +149,7 @@ private:
 			bool				fOptDisableListener : 1;
 			bool				fOptAutoReferer : 1;
 			bool				fOptStopOnError : 1;
+			bool				fOptRefuseDowngrade : 1;
 };
 
 // Request method
@@ -206,7 +208,9 @@ enum http_status_code {
 	B_HTTP_STATUS_SEE_OTHER,
 	B_HTTP_STATUS_NOT_MODIFIED,
 	B_HTTP_STATUS_USE_PROXY,
-	B_HTTP_STATUS_TEMPORARY_REDIRECT,
+	B_HTTP_STATUS_TEMPORARY_REDIRECT = 307,
+		// 306 is unused
+	B_HTTP_STATUS_PERMANENT_REDIRECT,
 	B_HTTP_STATUS__REDIRECTION_END,
 
 	// Client error status codes

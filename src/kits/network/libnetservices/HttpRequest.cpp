@@ -262,6 +262,15 @@ BHttpRequest::SetStopOnError(bool stop)
 }
 
 
+/*!	Refuse to follow a redirect from https to plain http, at any hop.
+*/
+void
+BHttpRequest::SetRefuseDowngrade(bool refuse)
+{
+	fOptRefuseDowngrade = refuse;
+}
+
+
 void
 BHttpRequest::SetUserName(const BString& name)
 {
@@ -434,6 +443,7 @@ BHttpRequest::_ResetOptions()
 	fOptSetCookies = true;
 	fOptDiscardData = false;
 	fOptStopOnError = false;
+	fOptRefuseDowngrade = false;
 	fOptDisableListener = false;
 	fOptAutoReferer = true;
 }
@@ -539,7 +549,8 @@ BHttpRequest::_ProtocolLoop()
 				if (code == B_HTTP_STATUS_MOVED_PERMANENTLY
 					|| code == B_HTTP_STATUS_FOUND
 					|| code == B_HTTP_STATUS_SEE_OTHER
-					|| code == B_HTTP_STATUS_TEMPORARY_REDIRECT) {
+					|| code == B_HTTP_STATUS_TEMPORARY_REDIRECT
+					|| code == B_HTTP_STATUS_PERMANENT_REDIRECT) {
 					BString locationUrl = fHeaders["Location"];
 
 					fUrl = BUrl(fUrl, locationUrl);
@@ -565,6 +576,14 @@ BHttpRequest::_ProtocolLoop()
 					if (--maxRedirs > 0) {
 						newRequest = true;
 						credentialsSent = false;
+
+						if (fOptRefuseDowngrade && fSSL
+							&& fUrl.Protocol() != "https") {
+							_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR,
+								"Refusing redirect from https to %s",
+								fUrl.UrlString().String());
+							return B_NOT_ALLOWED;
+						}
 
 						// Redirections may need a switch from http to https.
 						if (fUrl.Protocol() == "https")
