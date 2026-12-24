@@ -19,6 +19,8 @@ trap 'rm -rf "$work"' EXIT
 cc=${CC:-cc}
 cxx=${CXX:-c++}
 flags="-g -O1 -Wall -Wno-multichar -fsanitize=address,undefined -fno-omit-frame-pointer"
+# getentropy() is in <sys/random.h> on Linux and macOS, in <unistd.h> on Haiku
+[ "$(uname)" != Haiku ] && host="-include sys/random.h"
 
 $cc $flags -c -I"$top/src/libs/microecc" -o "$work/LEP256.o" "$le/LEP256.c"
 $cc $flags -c -I"$le/compat" -o "$work/LEAes.o" "$le/LEAes.c"
@@ -31,7 +33,7 @@ $cxx -std=c++17 $flags -I"$le" -include stdint.h -Duint8=uint8_t \
 
 if [ -f "$here/smp_initiator_test.cpp" ]; then
 	$cxx -std=c++17 $flags -I"$here/stub" -I"$le" \
-		-include "$here/stub/SupportDefs.h" \
+		-include "$here/stub/SupportDefs.h" $host \
 		-o "$work/smp_initiator_test" "$here/smp_initiator_test.cpp" \
 		"$le/LESMPInitiator.cpp" "$le/LESMPChannel.cpp" $crypto -lpthread
 	"$work/smp_initiator_test"
