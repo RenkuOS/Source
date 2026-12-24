@@ -27,8 +27,6 @@ class DefaultCatalog : public HashMapCatalog {
 		DefaultCatalog(const entry_ref &catalogOwner, const char *language,
 			uint32 fingerprint);
 				// constructor for normal use
-		DefaultCatalog(entry_ref *appOrAddOnRef);
-				// constructor for embedded catalog
 		DefaultCatalog(const char *path, const char *signature,
 			const char *language);
 				// constructor for editor-app

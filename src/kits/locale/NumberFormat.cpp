@@ -200,13 +200,6 @@ BNumberFormat::BNumberFormat(const BLocale* locale)
 }
 
 
-BNumberFormat::BNumberFormat(const BNumberFormat &other)
-	: BFormat(other)
-{
-	fPrivateData = new BNumberFormatImpl(*other.fPrivateData);
-}
-
-
 BNumberFormat::~BNumberFormat()
 {
 	delete fPrivateData;

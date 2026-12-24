@@ -135,7 +135,8 @@ LocaleRosterData::LocaleRosterData(const BLanguage& language,
 	fIsFilesystemTranslationPreferred(true),
 	fAreResourcesLoaded(false)
 {
-	fInitStatus = _Initialize();
+	if (_InitializeCatalogAddOns() == B_OK)
+		Refresh();
 }
 
 
@@ -144,13 +145,6 @@ LocaleRosterData::~LocaleRosterData()
 	BAutolock lock(fLock);
 
 	_CleanupCatalogAddOns();
-}
-
-
-status_t
-LocaleRosterData::InitCheck() const
-{
-	return fAreResourcesLoaded ? B_OK : B_NO_INIT;
 }
 
 
@@ -298,21 +292,6 @@ LocaleRosterData::GetResources(BResources** resources)
 	}
 
 	*resources = &fResources;
-	return B_OK;
-}
-
-
-status_t
-LocaleRosterData::_Initialize()
-{
-	status_t result = _InitializeCatalogAddOns();
-	if (result != B_OK)
-		return result;
-
-	if ((result = Refresh()) != B_OK)
-		return result;
-
-	fInitStatus = B_OK;
 	return B_OK;
 }
 
