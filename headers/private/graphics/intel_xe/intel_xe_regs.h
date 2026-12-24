@@ -297,4 +297,75 @@ static const uint32 kXeGgttSampleWindows[] = {
 #define XE_BDB_BACKLIGHT_TYPE_PWM	2
 
 
+// Panel bring-up (intel_display_regs.h, intel_pps_regs.h, intel_cx0_phy_regs.h,
+// skl_universal_plane_regs.h, intel_backlight_regs.h); used by bringup.cpp
+#define XE_TRANS_VSYNCSHIFT			0x60028
+#define XE_TRANS_SET_CONTEXT_LATENCY	0x6007c
+#define XE_TRANS_DP_MIN_HBLANK_CTL	0x600ac
+#define XE_TRANS_MSA_MISC			0x60410
+#define XE_PIPE_MISC_A				0x70030
+#define XE_PIPE_MISC_ALLOW_DB_DISABLE	(1u << 24)	// Intel PRM DG1
+#define XE_PIPE_MISC_HDR_PRECISION	(1u << 23)
+#define XE_PIPE_MISC_ROUNDING_TRUNC	(1u << 8)
+#define XE_PIPE_MISC_BPC_8			(0u << 5)
+#define XE_PIPE_MISC_BPC_10			(1u << 5)
+#define XE_PIPE_MISC_BPC_6			(2u << 5)
+#define XE_PIPE_MISC_DITHER			((1u << 4) | (0u << 2))
+#define XE_PLANE_CTL_FORMAT_XRGB8888	(4u << 24)
+#define XE_PLANE_CTL_ALLOW_DB_DISABLE	(1u << 3)	// Intel PRM DG1
+#define XE_TRANS_DDI_SELECT_PORT(port)	(((port) + 1u) << 27)
+#define XE_TRANS_DDI_MODE_DP_SST	(2u << 24)
+#define XE_TRANS_DDI_BPC_8			(0u << 20)
+#define XE_TRANS_DDI_BPC_10			(1u << 20)
+#define XE_TRANS_DDI_BPC_6			(2u << 20)
+#define XE_DDI_BUF_D2D_LINK_ENABLE	(1u << 29)	// display >= 20
+#define XE_DDI_BUF_D2D_LINK_STATE	(1u << 28)
+#define XE_DP_TP_CTL_ENHANCED_FRAME	(1u << 18)
+#define XE_DP_TP_CTL_ALTERNATE_SR	(1u << 6)	// eDP ASSR (Intel PRM DG1)
+#define XE_DP_TP_CTL_TRAIN_PAT1		(0u << 8)
+#define XE_DP_TP_CTL_TRAIN_PAT2		(1u << 8)
+#define XE_DP_TP_CTL_TRAIN_PAT3		(4u << 8)
+#define XE_DP_TP_CTL_TRAIN_NORMAL	(3u << 8)
+#define XE_PORT_BUF_CTL2_A			0x16fa04
+#define XE_PORT_WIDTH_MASK			(7u << 1)
+#define XE_PORT_DATA_WIDTH_MASK		(3u << 18)	// 0 = 10 bit
+#define XE_PORT_CLOCK_PLL_REQUEST(l)	(1u << (31 - (l) * 4))
+#define XE_PORT_CLOCK_PLL_ACK(l)	(1u << (30 - (l) * 4))
+#define XE_PORT_CLOCK_REFCLK_REQUEST(l)	(1u << (29 - (l) * 4))
+#define XE_PORT_CLOCK_REFCLK_ACK(l)	(1u << (28 - (l) * 4))
+#define XE_PORT_CLOCK_SELECT_MASK	(0x1fu << 12)	// display >= 30
+#define XE_PORT_CLOCK_SELECT_MAXPCLK	(0x8u << 12)
+#define XE_PORT_FORWARD_CLOCK_UNGATE	(1u << 10)
+#define XE_PORT_LANE1_CLOCK_SELECT	(1u << 8)
+#define XE_PORT_SSC_ENABLE_PLLA		(1u << 1)
+#define XE_PORT_SSC_ENABLE_PLLB		(1u << 0)
+#define XE_PP_CONTROL_RESET			(1u << 1)
+#define XE_PP_CYCLE_DELAY_SHIFT		4
+#define XE_PP_CYCLE_DELAY_MASK		(0x1fu << 4)
+#define XE_CDCLK_SQUASH_ENABLE		(1u << 31)
+#define XE_CDCLK_SQUASH_WINDOW(x)	((uint32)(x) << 24)
+#define XE_CDCLK_MDCLK_CDCLK_PLL	(1u << 25)	// display >= 20
+#define XE_CDCLK_CD2X_DIV_1			(0u << 22)
+#define XE_CDCLK_CD2X_DIV_1_5		(1u << 22)
+#define XE_CDCLK_CD2X_DIV_2			(2u << 22)
+#define XE_CDCLK_CD2X_DIV_4			(3u << 22)
+#define XE_PMDEMAND_REQUEST_0		0x45230
+#define XE_PMDEMAND_REQUEST_1		0x45234
+#define XE_PMDEMAND_QCLK_GV_BW_MASK	(0xffffu << 16)
+#define XE_PMDEMAND_VOLTAGE_SHIFT	12
+#define XE_PMDEMAND_QCLK_INDEX_SHIFT	8
+#define XE3_PMDEMAND_PIPES_SHIFT	4		// bits 7:4 on display 30
+#define XE_PMDEMAND_PHYS_SHIFT		0
+#define XE_PMDEMAND_REQ_ENABLE		(1u << 31)
+#define XE_PMDEMAND_CDCLK_SHIFT		20
+#define XE_PMDEMAND_DDICLK_SHIFT	8
+#define XE_PMDEMAND_PLLS_SHIFT		0
+
+// C10 PHY registers (message bus addresses, intel_cx0_phy_regs.h)
+#define XE_C10_VDR_PLL(i)			(0xc00 + (i))
+#define XE_C10_VDR_CMN(i)			(0xc20 + (i))
+#define XE_C10_VDR_TX(i)			(0xc30 + (i))
+#define XE_C10_VDR_CUSTOM_WIDTH		0xd02
+
+
 #endif	/* INTEL_XE_REGS_H */

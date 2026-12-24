@@ -9,3 +9,13 @@ Application xe_dump :
 Application xe_pattern :
 	xe_pattern.cpp
 	;
+
+# bringup.cpp lives with the driver (a future writer will use it there); the
+# rehearsal only computes and compares.
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons kernel drivers graphics
+	intel_xe ] ;
+
+Application xe_rehearse :
+	xe_rehearse.cpp
+	bringup.cpp
+	;
