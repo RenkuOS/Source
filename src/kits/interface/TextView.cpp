@@ -4919,6 +4919,14 @@ BTextView::_PerformMouseMoved(BPoint where, uint32 code)
 	if (fTrackingMouse == NULL)
 		return false;
 
+	// The text may have changed since the mouse went down (SetText() or
+	// Delete() while the user drags): keep the anchor inside the text.
+	int32 textLength = TextLength();
+	if (fTrackingMouse->anchor > textLength)
+		fTrackingMouse->anchor = textLength;
+	if (fTrackingMouse->clickOffset > textLength)
+		fTrackingMouse->clickOffset = textLength;
+
 	int32 currentOffset = OffsetAt(where);
 	if (fTrackingMouse->selectionRect.IsValid()) {
 		// we are tracking the mouse for drag action, if the mouse has moved

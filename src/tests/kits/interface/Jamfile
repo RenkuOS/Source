@@ -98,6 +98,11 @@ SimpleTest ListViewTest :
 	: be [ TargetLibsupc++ ]
 	;
 
+SimpleTest TextViewTrackAfterSetTextTest :
+	TextViewTrackAfterSetTextTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SimpleTest ScreenTest :
 	ScreenTest.cpp
 	: be
