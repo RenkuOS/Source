@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <File.h>
 #include <PlainTextCatalog.h>
 
 #include <TestSuiteAddon.h>
@@ -24,6 +25,8 @@ static const char* kSignature = "x-vnd.test-catkeys";
 class PlainTextCatalogTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST_SUITE(PlainTextCatalogTest);
 	CPPUNIT_TEST(WriteRead_IDKeys_KeepsEveryID);
+	CPPUNIT_TEST(ReadFromFile_NoFinalNewline_Loads);
+	CPPUNIT_TEST(ReadFromFile_HeaderWithoutNewline_Loads);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -61,6 +64,47 @@ public:
 			BString(catalog.GetString((uint32)678)));
 		CPPUNIT_ASSERT_EQUAL(BString("Haus"),
 			BString(catalog.GetString("house", "ctx")));
+	}
+
+	void ReadFromFile_NoFinalNewline_Loads()
+	{
+		{
+			PlainTextCatalog catalog(fPath, kSignature, "de");
+			CPPUNIT_ASSERT_EQUAL(B_OK,
+				catalog.SetString("house", "Haus", "ctx"));
+			CPPUNIT_ASSERT_EQUAL(B_OK, catalog.WriteToFile());
+		}
+		_RemoveFinalNewline();
+
+		PlainTextCatalog catalog(fPath, kSignature, "de");
+		CPPUNIT_ASSERT_EQUAL(B_OK, catalog.ReadFromFile());
+		CPPUNIT_ASSERT_EQUAL(BString("Haus"),
+			BString(catalog.GetString("house", "ctx")));
+	}
+
+	void ReadFromFile_HeaderWithoutNewline_Loads()
+	{
+		{
+			PlainTextCatalog catalog(fPath, kSignature, "de");
+			CPPUNIT_ASSERT_EQUAL(B_OK, catalog.WriteToFile());
+		}
+		_RemoveFinalNewline();
+
+		PlainTextCatalog catalog(fPath, kSignature, "de");
+		CPPUNIT_ASSERT_EQUAL(B_OK, catalog.ReadFromFile());
+		CPPUNIT_ASSERT_EQUAL((int32)0, catalog.CountItems());
+	}
+
+private:
+	void _RemoveFinalNewline()
+	{
+		BFile file(fPath, B_READ_WRITE);
+		off_t size;
+		CPPUNIT_ASSERT_EQUAL(B_OK, file.GetSize(&size));
+		char last;
+		CPPUNIT_ASSERT_EQUAL((ssize_t)1, file.ReadAt(size - 1, &last, 1));
+		CPPUNIT_ASSERT_EQUAL('\n', last);
+		CPPUNIT_ASSERT_EQUAL(B_OK, file.SetSize(size - 1));
 	}
 
 private:
