@@ -22,6 +22,10 @@
 #define uECC_SUPPORTS_secp256k1 0
 #define uECC_SUPPORT_COMPRESSED_POINT 0
 
+// micro-ecc's platform code includes <fcntl.h> inside the hidden block
+// below when __unix__ is defined, as clang does for Haiku: declared here
+// first, open() keeps its default visibility and binds to libroot.
+#include <fcntl.h>
 #include <unistd.h>
 #ifndef __HAIKU__
 #include <sys/random.h>
