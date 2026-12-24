@@ -75,6 +75,7 @@ struct hda_controller {
 	uint32			rirb_length;
 	uint32			rirb_read_pos;
 	uint32			corb_write_pos;
+	mutex			verb_lock;		// hda_send_verbs(), as the CORB is shared
 	area_id			corb_rirb_pos_area;
 	corb_t*			corb;
 	rirb_t*			rirb;

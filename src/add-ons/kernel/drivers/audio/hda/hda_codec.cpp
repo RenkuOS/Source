@@ -11,6 +11,7 @@
 
 #include "driver.h"
 #include "hda_codec_defs.h"
+#include "hda_cs8409.h"
 
 
 #undef TRACE
@@ -1363,6 +1364,11 @@ hda_audio_group_switch_init(hda_audio_group* audioGroup)
 static void
 hda_audio_group_check_sense(hda_audio_group* audioGroup, bool disable)
 {
+	// That codec's jack is not sensed through its pin; it switches outputs
+	// itself.
+	if (hda_cs8409_is_apple(audioGroup->codec))
+		return;
+
 	for (uint32 i = 0; i < audioGroup->widget_count; i++) {
 		hda_widget& widget = audioGroup->widgets[i];
 
@@ -1557,6 +1563,17 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 			i++) {
 		hda_widget& widget = audioGroup->widgets[i];
 
+		if (stream->type == STREAM_PLAYBACK
+			&& !hda_cs8409_use_playback_widget(audioGroup->codec,
+				widget.node_id)) {
+			continue;
+		}
+		if (stream->type == STREAM_RECORD
+			&& !hda_cs8409_use_record_widget(audioGroup->codec,
+				widget.node_id)) {
+			continue;
+		}
+
 		if ((widget.flags & flags) != 0) {
 			if (widget.type == WT_PIN_COMPLEX) {
 				stream->pin_widget = widget.node_id;
@@ -1653,6 +1670,13 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 
 	if (count == 0)
 		return B_ENTRY_NOT_FOUND;
+
+	if (hda_cs8409_is_apple(audioGroup->codec)) {
+		// The amplifiers are set up for 44.1 kHz, 24 bit only, and the
+		// bridge's clocks with them.
+		stream->sample_format &= B_FMT_24BIT;
+		stream->sample_rate &= B_SR_44100;
+	}
 
 	stream->num_io_widgets = count;
 	return B_OK;
@@ -1806,6 +1830,8 @@ hda_codec_new(hda_controller* controller, uint32 codecAddress)
 		// an audio group
 		goto err;
 	}
+
+	hda_cs8409_init(codec);
 
 	codec->unsol_response_thread = spawn_kernel_thread(
 		(status_t(*)(void*))hda_codec_switch_handler,
