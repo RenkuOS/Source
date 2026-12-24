@@ -489,10 +489,44 @@ struct hci_command_header {
 		uint8		filter_duplicates;
 	} __attribute__ ((packed));
 
+	#define OCF_LE_CREATE_CONN			0x000D
+	struct hci_cp_le_create_conn {
+		uint16		scan_interval;	/* 0.625 ms units */
+		uint16		scan_window;
+		uint8		filter_policy;	/* 0: the peer address below */
+		uint8		peer_address_type;
+		bdaddr_t	peer_address;
+		uint8		own_address_type;
+		uint16		interval_min;	/* 1.25 ms units */
+		uint16		interval_max;
+		uint16		latency;
+		uint16		supervision_timeout;	/* 10 ms units */
+		uint16		min_ce_length;
+		uint16		max_ce_length;
+	} __attribute__ ((packed));
+
+	#define OCF_LE_CREATE_CONN_CANCEL	0x000E
+
 	#define OCF_LE_READ_ACCEPT_LIST_SIZE	0x000F
 	struct hci_rp_le_read_accept_list_size {
 		uint8		status;
 		uint8		size;
+	} __attribute__ ((packed));
+
+	#define OCF_LE_CLEAR_ACCEPT_LIST	0x0010
+
+	#define OCF_LE_ADD_TO_ACCEPT_LIST	0x0011
+	struct hci_cp_le_add_to_accept_list {
+		uint8		address_type;
+		bdaddr_t	address;
+	} __attribute__ ((packed));
+
+	#define OCF_LE_START_ENCRYPTION		0x0019
+	struct hci_cp_le_start_encryption {
+		uint16		handle;
+		uint8		rand[8];
+		uint16		ediv;
+		uint8		ltk[16];
 	} __attribute__ ((packed));
 
 	#define OCF_LE_CONNECTION_UPDATE	0x0013

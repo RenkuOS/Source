@@ -39,6 +39,20 @@ LEPassesToLink(uint16 cid, const uint8* pdu, size_t length, bool encrypted)
 }
 
 
+/*!	Whether a link is encrypted after an Encryption Change, or with
+	\a keyRefresh an Encryption Key Refresh Complete, with these parameters
+	(status, handle, and whether it is enabled in the first). Encryption that
+	failed, also when it was to start again with another key, leaves none.
+*/
+static inline bool
+LEEncryptedAfter(bool keyRefresh, const uint8* parameters, size_t length)
+{
+	if (length < 3 || parameters[0] != 0)
+		return false;
+	return keyRefresh || (length >= 4 && parameters[3] != 0);
+}
+
+
 } // namespace Bluetooth
 
 

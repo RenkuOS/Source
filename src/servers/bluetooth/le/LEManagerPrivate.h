@@ -23,7 +23,33 @@
 	Bluetooth::LELog(level, "manager", format, ##args)
 
 
+static const bigtime_t kEncryptTimeout = 10000000;
+static const bigtime_t kStopTimeout = 35000000;
+	// longer than anything a worker waits for: the SMP timeout is 30 s
+static const bigtime_t kListenerTimeout = 1000000;
+	// a program that asked for news and does not read gets no more
 static const size_t kMaximumPDU = 1024;
+//! what a link asks for: 30 to 50 ms, no latency, 5 s supervision; the
+//! device may ask for its own afterwards (the kernel accepts it)
+static const uint16 kIntervalMin = 0x0018;
+static const uint16 kIntervalMax = 0x0028;
+static const uint16 kSupervisionTimeout = 0x01f4;
+//! accept list scanning of the bonded devices: 60 ms every 1.28 s, little
+//! air time next to Wi-Fi
+static const uint16 kAutoScanInterval = 0x0800;
+static const uint16 kAutoScanWindow = 0x0060;
+static const uint8 kNoStatus = 0xff;
+static const uint8 kAuthenticationFailure = 0x05;
+static const uint8 kRemoteUserTerminated = 0x13;
+static const uint8 kUnknownConnection = 0x02;
+
+
+//! what a worker thread for a link is given
+struct ServeJob {
+	LEManager*	manager;
+	LELink*		link;
+	bool		asked;
+};
 
 
 /*!	An LE link of a controller. Its sockets pairs exist while a worker
@@ -40,9 +66,15 @@ struct LELink {
 
 			int					smp[2];
 			int					att[2];
+			bool				served;
+			bool				asked;
+				// a Security Request of the device was taken up
 
 			bool				gone;
 			uint8				reason;
+			bool				encrypting;
+			uint8				encryptStatus;
+			bool				encrypted;
 			sem_id				changed;
 				// released at every change of the above
 
@@ -57,8 +89,13 @@ LELink::LELink()
 	handle(0),
 	addressType(0),
 	role(0),
+	served(false),
+	asked(false),
 	gone(false),
 	reason(0),
+	encrypting(false),
+	encryptStatus(kNoStatus),
+	encrypted(false),
 	changed(-1),
 	references(1)
 {
