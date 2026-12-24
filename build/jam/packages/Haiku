@@ -255,6 +255,7 @@ AddDriversToPackage input :
 	wacom
 	;
 AddDriversToPackage power :
+	bcm2711_thermal@arm64
 	intel_cpu_thermal@x86,x86_64
 	intel_energy@x86,x86_64
 	;
