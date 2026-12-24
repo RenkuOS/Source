@@ -954,6 +954,7 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 					DEBUG_PAGE_ACCESS_START(page);
 
 					page->modified = true;
+					page->icache_synced = false;
 
 					if (page->State() != PAGE_STATE_MODIFIED)
 						vm_page_set_state(page, PAGE_STATE_MODIFIED);
