@@ -10,6 +10,8 @@
 #include <unicode/uversion.h>
 #include <DateFormat.h>
 
+#include <math.h>
+
 #include <AutoDeleter.h>
 #include <Autolock.h>
 #include <FormattingConventionsPrivate.h>
@@ -391,9 +393,11 @@ BDateFormat::Parse(BString source, BDateFormatStyle style, BDate& output)
 	ParsePosition p(0);
 	UDate date = dateFormatter->parse(UnicodeString::fromUTF8(source.String()),
 		p);
+	if (p.getErrorIndex() >= 0 || p.getIndex() == 0)
+		return B_BAD_DATA;
 
 	output.SetDate(1970, 1, 1);
-	output.AddDays(date / U_MILLIS_PER_DAY + 0.5);
+	output.AddDays((int32)floor(date / U_MILLIS_PER_DAY + 0.5));
 
 	return B_OK;
 }
