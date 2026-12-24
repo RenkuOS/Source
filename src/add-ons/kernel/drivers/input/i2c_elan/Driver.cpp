@@ -306,7 +306,8 @@ i2c_elan_init_driver(device_node *node, void **driverCookie)
 			&handlePointer, false) == B_OK) {
 		inputReady = new(std::nothrow) InputReadyLine;
 		if (inputReady != NULL
-			&& inputReady->Init(sACPI, (acpi_handle)handlePointer) != B_OK) {
+			&& inputReady->Init(sACPI, (acpi_handle)handlePointer, true)
+				!= B_OK) {
 			delete inputReady;
 			inputReady = NULL;
 		}

@@ -2,7 +2,6 @@
 Performing installation.	InstallProgress		执行安装。
 Please close the DriveSetup window before closing the Installer window.	InstallerWindow		请在关闭系统安装器前关闭磁盘管理器。
 No optional packages available.	PackagesView		无可用附加软件包。
-This operating system has to be installed on a partition that uses the Be File System, but there are currently no such partitions available on your system.	InstallerWindow		此操作系统必须安装在使用 Be 文件系统的分区上，但目前您的系统上没有这样的分区。
 The mount point could not be retrieved.	InstallProgress		挂载点无法恢复。
 <none>	InstallerWindow	No partition available	<无>
 Installation completed. Boot sector has been written to '%s'. Press 'Restart' to restart the computer or choose a new target volume to perform another installation.	InstallerWindow		安装完成。 引导扇区已写入“%s”。 按“重启系统”以重新启动计算机或选择新的目标卷以执行另一次安装。

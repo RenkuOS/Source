@@ -28,11 +28,6 @@
 // don't separate parameters from addon, device and sensor
 #define SINGLE_PARAMETER_GROUP 1
 
-// CodyCam and eXposer prefer 320x240
-#define FORCE_320_240 1
-//#define FORCE_160_120 1
-//#define FORCE_MAX_FRAME 1
-
 #define TOUCH(x) ((void)(x))
 
 #define PRINTF(a,b) \
@@ -81,6 +76,9 @@ VideoProducer::VideoProducer(
 	fRunning = false;
 	fConnected = false;
 	fEnabled = false;
+
+	// read before the first connection is made, in Connect()
+	fConnectedFormat = media_raw_video_format::wildcard;
 
 	fOutput.destination = media_destination::null;
 
@@ -217,7 +215,8 @@ VideoProducer::NodeRegistered()
 	fOutput.format.u.raw_video = media_raw_video_format::wildcard;
 	fOutput.format.u.raw_video.interlace = 1;
 	fOutput.format.u.raw_video.display.format = B_RGB32;
-	fOutput.format.u.raw_video.field_rate = FIELD_RATE; // XXX: mmu
+	// the field rate stays a wildcard: the camera decides at connection
+	// time, and a consumer may ask for a rate of its own
 
 	/* Start the BMediaEventLooper control loop running */
 	Run();
@@ -341,12 +340,14 @@ VideoProducer::FormatSuggestionRequested(
 			format->u.raw_video.display.line_count));
 
 	*format = fOutput.format;
+	format->u.raw_video.field_rate = FIELD_RATE;
 	uint32 width, height;
 	if (fCamDevice && fCamDevice->SuggestVideoFrame(width, height) == B_OK) {
 		format->u.raw_video.display.line_width = width;
 		format->u.raw_video.display.line_count = height;
+		if (fCamDevice->FrameRate() > 0)
+			format->u.raw_video.field_rate = fCamDevice->FrameRate();
 	}
-	format->u.raw_video.field_rate = FIELD_RATE;
 	return B_OK;
 }
 
@@ -371,8 +372,12 @@ VideoProducer::FormatProposal(const media_source &output, media_format *format)
 
 	uint32 width = format->u.raw_video.display.line_width;
 	uint32 height = format->u.raw_video.display.line_count;
+	float fieldRate = format->u.raw_video.field_rate;
 
 	*format = fOutput.format;
+	// what the consumer asked for stays in the proposal; the camera
+	// specializes it at PrepareToConnect()
+	format->u.raw_video.field_rate = fieldRate;
 
 	if (err == B_OK && fCamDevice) {
 		err = fCamDevice->AcceptVideoFrame(width, height);
@@ -487,19 +492,11 @@ VideoProducer::PrepareToConnect(const media_source &source,
 		return B_MEDIA_BAD_FORMAT;
 	}
 
-//XXX:FIXME
-#if 0
-//	if (format->u.raw_video.display.line_width == 0)
-		format->u.raw_video.display.line_width = 352;//320;
-		format->u.raw_video.display.line_width = 320;
-//	if (format->u.raw_video.display.line_count == 0)
-		format->u.raw_video.display.line_count = 288;//240;
-		format->u.raw_video.display.line_count = 240;
-#endif
-
-#ifdef FORCE_320_240
-	{
-		// unless a size was chosen through the resolution parameter
+	// a consumer that asked for a size gets it; only wildcards go to the
+	// default: the size chosen through the resolution parameter, or 320x240,
+	// which old applications such as CodyCam expect
+	if (format->u.raw_video.display.line_width == 0
+		|| format->u.raw_video.display.line_count == 0) {
 		uint32 width = 320;
 		uint32 height = 240;
 		if (fCamDevice != NULL)
@@ -507,20 +504,11 @@ VideoProducer::PrepareToConnect(const media_source &source,
 		format->u.raw_video.display.line_width = width;
 		format->u.raw_video.display.line_count = height;
 	}
-#endif
-#ifdef FORCE_160_120
-	{
-		format->u.raw_video.display.line_width = 160;
-		format->u.raw_video.display.line_count = 120;
-	}
-#endif
-#ifdef FORCE_MAX_FRAME
-	{
-		format->u.raw_video.display.line_width = 0;
-		format->u.raw_video.display.line_count = 0;
-	}
-#endif
+
 	if (fCamDevice) {
+		// the camera takes the rate the consumer asked for (0: its fastest),
+		// and answers with the rate it will really send
+		fCamDevice->SetFrameRate(format->u.raw_video.field_rate);
 		err = fCamDevice->AcceptVideoFrame(
 			format->u.raw_video.display.line_width,
 			format->u.raw_video.display.line_count);
@@ -528,8 +516,13 @@ VideoProducer::PrepareToConnect(const media_source &source,
 			return err;
 	}
 
-	if (format->u.raw_video.field_rate == 0)
+	if (fCamDevice != NULL && fCamDevice->FrameRate() > 0) {
+		format->u.raw_video.field_rate = fCamDevice->FrameRate();
+	} else {
+		// a device without rate control sends at FIELD_RATE, whatever the
+		// consumer asked for: promise what will really happen
 		format->u.raw_video.field_rate = FIELD_RATE;
+	}
 
 	*out_source = fOutput.source;
 	strcpy(out_name, fOutput.name);
@@ -569,15 +562,19 @@ VideoProducer::Connect(status_t error, const media_source &source,
 	fOutput.destination = destination;
 	strcpy(io_name, fOutput.name);
 
-	if (fOutput.format.u.raw_video.field_rate != 0.0f) {
+	// frames so far were produced at the previous connection's rate; on a
+	// first connect this is still 0, set in the constructor
+	if (fConnectedFormat.field_rate != 0.0f) {
 		fPerformanceTimeBase = fPerformanceTimeBase +
 				(bigtime_t)
 					((fFrame - fFrameBase) *
-					(1000000 / fOutput.format.u.raw_video.field_rate));
+					(1000000 / fConnectedFormat.field_rate));
 		fFrameBase = fFrame;
 	}
 
 	fConnectedFormat = format.u.raw_video;
+	// so that media_output reports what this connection really does
+	fOutput.format.u.raw_video = fConnectedFormat;
 
 	/* get the latency */
 	bigtime_t latency = 0;
@@ -640,6 +637,13 @@ VideoProducer::Disconnect(const media_source &source,
 
 	fEnabled = false;
 	fOutput.destination = media_destination::null;
+
+	// back to the format offered to new consumers: wildcards except for
+	// what NodeRegistered() pinned down, and no leftover rate wish
+	fOutput.format.u.raw_video = media_raw_video_format::wildcard;
+	fOutput.format.u.raw_video.interlace = 1;
+	fOutput.format.u.raw_video.display.format = B_RGB32;
+	fCamDevice->SetFrameRate(0);
 
 	fLock.Lock();
 		delete fBufferGroup;

@@ -15,6 +15,8 @@
 #include <stdio.h>
 #include <sys/wait.h>
 
+#include <OS.h>
+
 #include <Path.h>
 
 #ifdef HAIKU_TARGET_PLATFORM_HAIKU
@@ -37,8 +39,10 @@ namespace BPrivate {
 // Give up on a connection when the server sends nothing for this long, so
 // that a stalled download can't hang pkgman forever.
 static const bigtime_t kInactivityTimeout = 60000000LL;
-// How often a download that went quiet is resumed.
+// How often a download that went quiet or broke off is resumed.
 static const int32 kMaxStallRetries = 5;
+// How long to wait before resuming it.
+static const bigtime_t kRetryDelay = 1000000LL;
 
 
 FetchFileJob::FetchFileJob(const BContext& context, const BString& title,
@@ -49,13 +53,20 @@ FetchFileJob::FetchFileJob(const BContext& context, const BString& title,
 	fTargetEntry(targetEntry),
 	fTargetFile(&targetEntry, B_CREATE_FILE | B_WRITE_ONLY),
 	fError(B_ERROR),
-	fDownloadProgress(0.0)
+	fDownloadProgress(0.0),
+	fBytes(0),
+	fTotalBytes(0),
+	fResumePosition(0),
+	fHttpError(false),
+	fBadRange(false),
+	fUrlRequest(NULL)
 {
 }
 
 
 FetchFileJob::~FetchFileJob()
 {
+	delete fUrlRequest;
 }
 
 
@@ -111,6 +122,7 @@ FetchFileJob::Execute()
 	int32 stallRetries = 0;
 	bool retry;
 	do {
+		delete fUrlRequest;
 		fUrlRequest = BUrlProtocolRoster::MakeRequest(fFileURL.String(),
 			&fTargetFile, this);
 		if (fUrlRequest == NULL)
@@ -119,38 +131,46 @@ FetchFileJob::Execute()
 		fUrlRequest->SetTimeout(kInactivityTimeout);
 
 		// Try to resume the download where we left off
-		off_t currentPosition = 0;
+		fResumePosition = 0;
+		fHttpError = false;
+		fBadRange = false;
 		BHttpRequest* http = dynamic_cast<BHttpRequest*>(fUrlRequest);
-		if (http != NULL && fTargetFile.GetSize(&currentPosition) == B_OK
-			&& currentPosition > 0) {
-			http->SetRangeStart(currentPosition);
+		// Don't let a redirect, at any hop, take an https download to
+		// plain http.
+		if (http != NULL)
+			http->SetRefuseDowngrade(true);
+		if (http != NULL && fTargetFile.GetSize(&fResumePosition) == B_OK
+			&& fResumePosition > 0) {
+			http->SetRangeStart(fResumePosition);
 			fTargetFile.Seek(0, SEEK_END);
-		}
+		} else
+			fResumePosition = 0;
 
 		thread_id thread = fUrlRequest->Run();
 		wait_for_thread(thread, NULL);
 
-		// The connection went quiet: resume where it stopped, but only a
-		// few times, and only when the attempt got some data, or a dead
-		// server would have us retry forever.
+		// The connection went quiet or broke off: resume where it stopped,
+		// but only a few times, and only when the attempt got some data, or
+		// a dead server would have us retry forever. An error answer from
+		// the server is not retried: it would only send it again.
 		off_t newPosition;
-		bool stalled = fError == B_TIMED_OUT;
+		bool transient = !fHttpError && (fError == B_TIMED_OUT
+			|| fError == B_IO_ERROR || fError == B_DEV_TIMEOUT);
 		bool progressed = fTargetFile.GetSize(&newPosition) == B_OK
-			&& newPosition > currentPosition
-			&& stallRetries < kMaxStallRetries;
-		if (stalled && progressed)
-			stallRetries++;
+			&& newPosition > fResumePosition;
+		retry = transient && progressed && stallRetries < kMaxStallRetries;
 
-		if (fError != B_IO_ERROR && fError != B_DEV_TIMEOUT && fError != B_OK
-			&& !(stalled && progressed)) {
-			// Something went wrong with the download and it's not just a
-			// timeout. Remove whatever we wrote to the file, since the content
-			// returned by the server was probably not part of the file.
-			fTargetFile.SetSize(currentPosition);
+		if (fError != B_OK && !retry) {
+			// Something went wrong with the download. Remove whatever we
+			// wrote to the file, since the content returned by the server was
+			// probably not part of the file.
+			fTargetFile.SetSize(fResumePosition);
 		}
 
-		retry = fError == B_IO_ERROR || fError == B_DEV_TIMEOUT
-			|| (stalled && progressed);
+		if (retry) {
+			stallRetries++;
+			snooze(kRetryDelay);
+		}
 	} while (retry);
 
 	if (fError == B_OK) {
@@ -170,10 +190,41 @@ FetchFileJob::DownloadProgress(BUrlRequest*, off_t bytesReceived,
 	off_t bytesTotal)
 {
 	if (bytesTotal != 0) {
-		fBytes = bytesReceived;
-		fTotalBytes = bytesTotal;
-		fDownloadProgress = (float)bytesReceived/bytesTotal;
+		// a resumed request counts only the rest of the file
+		fBytes = fResumePosition + bytesReceived;
+		fTotalBytes = fResumePosition + bytesTotal;
+		fDownloadProgress = (float)fBytes / fTotalBytes;
 		NotifyStateListeners();
+	}
+}
+
+
+void
+FetchFileJob::HeadersReceived(BUrlRequest* request)
+{
+	if (fResumePosition == 0)
+		return;
+
+	const BHttpResult* httpResult = dynamic_cast<const BHttpResult*>
+		(&request->Result());
+	if (httpResult == NULL)
+		return;
+
+	if (httpResult->StatusCode() == B_HTTP_STATUS_OK) {
+		// The server ignored the Range header and sends the whole file:
+		// start over instead of appending it to what we have.
+		fTargetFile.SetSize(0);
+		fTargetFile.Seek(0, SEEK_SET);
+		fResumePosition = 0;
+	} else if (httpResult->StatusCode() == B_HTTP_STATUS_PARTIAL_CONTENT) {
+		// "Content-Range: bytes <first>-<last>/<length>" must start where
+		// the file ends.
+		off_t start = -1;
+		const char* range = httpResult->Headers()["Content-Range"];
+		if (range == NULL
+			|| sscanf(range, "bytes %" B_SCNdOFF "-", &start) != 1
+			|| start != fResumePosition)
+			fBadRange = true;
 	}
 }
 
@@ -194,9 +245,18 @@ FetchFileJob::RequestCompleted(BUrlRequest* request, bool success)
 				case B_HTTP_STATUS_CLASS_CLIENT_ERROR:
 				case B_HTTP_STATUS_CLASS_SERVER_ERROR:
 					fError = B_IO_ERROR;
+					fHttpError = true;
+					break;
+				case B_HTTP_STATUS_CLASS_REDIRECTION:
+					// A redirect that wasn't followed: there is no file.
+					fError = B_NOT_SUPPORTED;
+					break;
+				case B_HTTP_STATUS_CLASS_SUCCESS:
+					fError = B_OK;
 					break;
 				default:
-					fError = B_OK;
+					// No answer at all, or not one we understand.
+					fError = B_BAD_DATA;
 					break;
 			}
 			switch (code) {
@@ -234,8 +294,12 @@ FetchFileJob::RequestCompleted(BUrlRequest* request, bool success)
 				default:
 					break;
 			}
+
+			if (fError == B_OK && fBadRange)
+				fError = B_BAD_DATA;
 		}
 	}
+
 }
 
 
@@ -250,6 +314,8 @@ FetchFileJob::Cleanup(status_t jobResult)
 status_t
 FetchFileJob::Stop()
 {
+	if (fUrlRequest == NULL)
+		return B_BAD_VALUE;
 	return fUrlRequest->Stop();
 }
 
@@ -264,7 +330,9 @@ FetchFileJob::FetchFileJob(const BContext& context, const BString& title,
 	fFileURL(fileURL),
 	fTargetEntry(targetEntry),
 	fTargetFile(&targetEntry, B_CREATE_FILE | B_WRITE_ONLY),
-	fDownloadProgress(0.0)
+	fDownloadProgress(0.0),
+	fBytes(0),
+	fTotalBytes(0)
 {
 }
 

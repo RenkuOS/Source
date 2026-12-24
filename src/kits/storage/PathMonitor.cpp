@@ -1465,8 +1465,11 @@ PathHandler::_EntryCreated(const NotOwningEntryRef& entryRef,
 			if (Entry* nodeEntry = directoryNode->FirstNodeEntry()) {
 				// remove the entry that is in the way and re-add the proper
 				// entry
-				NotOwningEntryRef directoryEntryRef = nodeEntry->EntryRef();
+				// The entry is deleted below, so the entry_ref must not point
+				// to its name.
 				BString directoryName = nodeEntry->Name();
+				NotOwningEntryRef directoryEntryRef(
+					nodeEntry->EntryRef().DirectoryNodeRef(), directoryName);
 				_DeleteEntry(nodeEntry, true);
 				_EntryCreated(directoryEntryRef, entryRef.DirectoryNodeRef(),
 					true, false, notify, NULL);
@@ -1806,6 +1809,8 @@ PathHandler::_DeleteEntryAlreadyRemovedFromParent(Entry* entry, bool notify)
 	Node* node = entry->Node();
 	if (node->IsOnlyNodeEntry(entry))
 		_DeleteNode(node, notify && _WatchFilesOnly());
+	else
+		node->RemoveNodeEntry(entry);
 
 	delete entry;
 }

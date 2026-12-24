@@ -7,6 +7,7 @@ Application desklink :
 	DeskButton.cpp
 	MediaReplicant.cpp
 	MixerControl.cpp
+	RemoveAction.cpp
 	VolumeControl.cpp
 	VolumeWindow.cpp
 

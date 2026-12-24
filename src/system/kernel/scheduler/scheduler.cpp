@@ -222,6 +222,65 @@ scheduler_set_thread_priority(Thread *thread, int32 priority)
 }
 
 
+/*!	Makes \a cpu run the scheduler, now if it is another CPU, and when the
+	current interrupt or system call returns if it is this one.
+*/
+static void
+request_reschedule(int32 cpu)
+{
+	if (cpu == smp_get_current_cpu()) {
+		gCPU[cpu].invoke_scheduler = true;
+	} else if (atomic_get_and_set(&gCPU[cpu].invoke_scheduler, true) != true) {
+		smp_send_ici(cpu, SMP_MSG_RESCHEDULE, 0, 0, 0, NULL,
+			SMP_MSG_FLAG_ASYNC);
+	}
+}
+
+
+void
+scheduler_set_thread_affinity(Thread* thread, const CPUSet& mask)
+{
+	ASSERT(are_interrupts_enabled());
+
+	// The scheduler reads the mask more than once while it chooses a CPU
+	// for the thread (ChooseCoreAndCPU(), then _ChooseCPU()), with this lock
+	// held: a mask that changed in between left it with a core none of
+	// whose CPUs the thread may use, and a NULL CPU.
+	InterruptsSpinLocker schedulerLocker(thread->scheduler_lock);
+	SchedulerModeLocker modeLocker;
+
+	SCHEDULER_ENTER_FUNCTION();
+
+	thread->cpumask = mask;
+
+	ThreadData* threadData = thread->scheduler_data;
+	if (thread->state == B_THREAD_RUNNING) {
+		// A thread running on a CPU it may no longer use leaves it at once:
+		// reschedule() moves it. That may be another CPU of the same core.
+		if (thread->cpu == NULL || threadData->MayRunOn(thread->cpu->cpu_num))
+			return;
+
+		if (thread == thread_get_current_thread()) {
+			modeLocker.Unlock();
+			scheduler_reschedule(B_THREAD_READY);
+		} else
+			request_reschedule(thread->cpu->cpu_num);
+	} else if (thread->state == B_THREAD_READY && thread->pinned_to_cpu == 0
+		&& threadData->Core() != NULL && threadData->IsEnqueued()) {
+		// The thread waits in the run queue of a core. Only the CPU that was
+		// chosen for it has been told, and neither that CPU nor the core may
+		// be in the new mask: choose again. (A thread that is pinned stays
+		// where it is, and one that sleeps is placed when it wakes up.)
+		T(RemoveThread(thread));
+		NotifySchedulerListeners(&SchedulerListener::ThreadRemovedFromRunQueue,
+			thread);
+
+		if (threadData->Dequeue())
+			enqueue(thread, true);
+	}
+}
+
+
 void
 scheduler_reschedule_ici()
 {
@@ -358,8 +417,12 @@ reschedule(int32 nextState)
 		case B_THREAD_READY:
 			enqueueOldThread = true;
 
+			// A thread pinned to this CPU stays, whatever its mask says:
+			// it is moved when it is rescheduled after it has been
+			// unpinned.
 			oldThreadMask = oldThreadData->GetCPUMask();
-			useOldThreadMask = !oldThreadMask.IsEmpty();
+			useOldThreadMask = !oldThreadMask.IsEmpty()
+				&& oldThread->pinned_to_cpu == 0;
 
 			if (!oldThreadData->IsIdle() && (!useOldThreadMask || oldThreadMask.GetBit(thisCPU))) {
 				oldThreadData->Continues();
@@ -412,8 +475,9 @@ reschedule(int32 nextState)
 		// put into a run queue: it would be run again before anything woke
 		// it up, and return from thread_block() with its wait still pending
 		// (#137). It is placed according to its mask when it wakes up.
-		// (A core's threads run on any of its CPUs, so with SMT a thread
-		// that may only use one of them runs on the others, too.)
+		// (It may go to another CPU of this core: the CPUs of a core share
+		// its run queue, and each leaves the threads it must not run to the
+		// others, see CoreEntry::PeekThread().)
 		bool oldThreadShouldMigrate = enqueueOldThread && useOldThreadMask
 			&& !oldThreadMask.GetBit(thisCPU);
 		if (oldThreadShouldMigrate)
@@ -635,7 +699,21 @@ scheduler_set_cpu_enabled(int32 cpuID, bool enabled)
 	else
 		gCPUEnabled.ClearBitAtomic(cpuID);
 
-	if (!enabled) {
+	if (enabled) {
+		// Threads that may use no other CPU of the core can be waiting in
+		// its run queue, left there by the other CPUs since this one is in
+		// their mask again.
+		request_reschedule(cpuID);
+	} else {
+		// The threads in the run queue of the core stay there for its other
+		// CPUs. Those have to look: a thread may have been put there for
+		// this CPU, which no longer takes any, while the others are idle.
+		const CPUSet otherCPUs = core->CPUMask();
+		for (int32 i = 0; i < smp_get_num_cpus(); i++) {
+			if (otherCPUs.GetBit(i))
+				request_reschedule(i);
+		}
+
 		cpu->Stop();
 
 		// don't wait until the thread quantum ends

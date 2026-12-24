@@ -45,6 +45,15 @@
 
 // PNG Translator Settings
 #define PNG_SETTING_INTERLACE "png /interlace"
+	// int32, zlib compression level from 0 (none, fastest) to 9 (smallest);
+	// -1 is the libpng default (6)
+#define PNG_SETTING_COMPRESSION "png /compression"
+	// int32, the libpng row filters to choose from (PNG_FILTER_NONE 0x08,
+	// SUB 0x10, UP 0x20, AVG 0x40, PAETH 0x80, ORed together); -1 is the
+	// libpng default, all of them. Screenshots and other flat, synthetic
+	// pictures are often both smaller and much faster to write with
+	// PNG_FILTER_NONE alone.
+#define PNG_SETTING_FILTER "png /filter"
 
 #define PNG_TRANSLATOR_VERSION B_TRANSLATION_MAKE_VERSION(1,0,0)
 

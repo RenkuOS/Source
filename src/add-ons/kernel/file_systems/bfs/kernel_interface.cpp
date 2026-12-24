@@ -785,9 +785,24 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 					// tells StopChecking() that we finished the pass
 
 				if (checker->Pass() == BFS_CHECK_PASS_BITMAP) {
-					if (checker->WriteBackCheckBitmap() == B_OK)
+					status_t writeStatus = checker->WriteBackCheckBitmap();
+					if (writeStatus == B_OK) {
+						// this also visits the first node of the index pass
 						status = checker->StartIndexPass();
+					} else
+						checker->Control().status = writeStatus;
 				}
+
+				if (status == B_ENTRY_NOT_FOUND
+					&& checker->IncompleteStatus() != B_OK) {
+					// a rebuilt index may lack an inode
+					checker->Control().status = checker->IncompleteStatus();
+				}
+			}
+
+			if (status != B_OK && status != B_ENTRY_NOT_FOUND) {
+				// the traversal stopped before it was complete
+				checker->Control().status = status;
 			}
 
 			if (status == B_OK) {
@@ -965,8 +980,13 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 			// We must not keep the inode locked during a write operation,
 			// or else we might deadlock.
 			rw_lock_write_unlock(&inode->Lock());
-			inode->FillGapWithZeros(oldSize, inode->Size());
+			status = inode->FillGapWithZeros(oldSize, inode->Size());
 			rw_lock_write_lock(&inode->Lock());
+
+			// Blocks that were not zeroed would show what they held
+			// before: fail, and the aborted transaction takes the size back
+			if (status != B_OK)
+				return status;
 		}
 
 		if (!inode->IsDeleted()) {
@@ -1458,6 +1478,12 @@ bfs_open(fs_volume* _volume, fs_vnode* _node, int openMode, void** _cookie)
 	if ((openMode & O_TRUNC) != 0) {
 		if ((openMode & O_RWMASK) == O_RDONLY)
 			return B_NOT_ALLOWED;
+
+		// Like a size change through bfs_write_stat(), this waits for the
+		// writes in progress: one that is cut while it copies its data into
+		// the file cache returns a short count. It comes before the
+		// transaction.
+		WriteLocker gapLocker(inode->GapLock());
 
 		Transaction transaction(volume, inode->BlockNumber());
 		inode->WriteLockInTransaction(transaction);

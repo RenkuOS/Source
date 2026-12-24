@@ -401,8 +401,9 @@ Inode::Inode(Volume* volume, ino_t id)
 	rw_lock_init(&fGapLock, "bfs inode gap");
 	recursive_lock_init(&fSmallDataLock, "bfs inode small data");
 
+	memset(&fNode, 0, sizeof(fNode));
 	if (UpdateNodeFromDisk() != B_OK) {
-		// TODO: the error code gets eaten
+		// TODO: the error code gets eaten; InitCheck() notices the empty node
 		return;
 	}
 
@@ -487,7 +488,14 @@ Inode::InitCheck(bool checkNode) const
 {
 	// test inode magic and flags
 	if (checkNode) {
-		status_t status = Node().InitCheck(fVolume);
+		// Check the inode in its block: fNode does not have the small_data
+		// section. It is empty if the constructor could not read the block.
+		NodeGetter node(fVolume);
+		status_t status = B_BAD_DATA;
+		if (Node().Magic1() == INODE_MAGIC1)
+			status = node.SetTo(this);
+		if (status == B_OK)
+			status = node.Node()->InitCheck(fVolume);
 		if (status == B_BUSY)
 			return B_BUSY;
 
@@ -521,6 +529,25 @@ Inode::InitCheck(bool checkNode) const
 		return B_NO_MEMORY;
 
 	return B_OK;
+}
+
+
+void
+Inode::SetFileCache(void* cache)
+{
+	fCache = cache;
+
+	// The data of an attribute is always written in a transaction that may
+	// have write locked inodes with modified pages: the file the attribute
+	// belongs to (when its attribute directory is created, or by a rename
+	// that moves an attribute out of the small_data section), a file the
+	// rename replaces, and the attribute itself when it is new. The page
+	// writer needs the read lock of an inode to write its pages (see
+	// bfs_io()), so the write must not wait for it to get the device under
+	// its modified page quota. A regular file's data is written before its
+	// inode is locked in the transaction (see WriteAt()).
+	if (cache != NULL && IsAttribute())
+		file_cache_set_write_throttled(cache, false);
 }
 
 
@@ -1010,6 +1037,9 @@ Inode::FindSmallData(const bfs_inode* node, const char* name) const
 
 /*!	Returns a pointer to the node's name if present in the small data
 	section, NULL otherwise.
+	A name that is not terminated is treated as missing: such an inode must
+	still be accessible, so that checkfs can restore its name from the parent
+	directory.
 	You need to hold the fSmallDataLock when you call this method
 */
 const char*
@@ -1020,8 +1050,11 @@ Inode::Name(const bfs_inode* node) const
 	small_data* smallData = NULL;
 	while (_GetNextSmallData((bfs_inode*)node, &smallData) == B_OK) {
 		if (*smallData->Name() == FILE_NAME_NAME
-			&& smallData->NameSize() == FILE_NAME_NAME_LENGTH)
+			&& smallData->NameSize() == FILE_NAME_NAME_LENGTH) {
+			if (smallData->Data()[smallData->DataSize()] != '\0')
+				return NULL;
 			return (const char*)smallData->Data();
+		}
 	}
 	return NULL;
 }
@@ -1768,6 +1801,7 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	off_t oldSize = Size();
 	status_t status = B_OK;
 
+	bool grown = false;
 	if ((uint64)pos + (uint64)length > (uint64)oldSize) {
 		// let's grow the data stream to the size needed
 		status = SetFileSize(transaction, pos + length);
@@ -1775,6 +1809,8 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 			*_length = 0;
 			writeLocker.Unlock();
 		} else {
+			grown = true;
+
 			// TODO: In theory we would need to update the file size
 			// index here as part of the current transaction - this might
 			// just be a bit too expensive, but worth a try.
@@ -1796,6 +1832,26 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 		// just have changed the file size using the position parameter)
 		if (status == B_OK && length != 0)
 			status = file_cache_write(FileCache(), NULL, pos, buffer, _length);
+	}
+
+	// A growing write that did not get all its data into the file must not
+	// keep the new size: the part it did not write would read what its new
+	// blocks held before, data of deleted files, for example. Take the size
+	// back to the end of what was written, or to the old size on an error
+	// (the caller aborts the transaction then, but readers must not see the
+	// new size until it has), while fGapLock still keeps other writers out.
+	if (grown) {
+		off_t keepSize = status == B_OK
+			? max_c(oldSize, pos + (off_t)*_length) : oldSize;
+		if (keepSize < pos + (off_t)length) {
+			writeLocker.Lock();
+			if (Size() > keepSize) {
+				status_t shrinkStatus = SetFileSize(transaction, keepSize);
+				if (status == B_OK)
+					status = shrinkStatus;
+			}
+			writeLocker.Unlock();
+		}
 	}
 
 	if (gapLockedExclusively)

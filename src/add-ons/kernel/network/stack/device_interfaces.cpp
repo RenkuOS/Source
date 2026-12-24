@@ -433,8 +433,13 @@ put_device_interface(struct net_device_interface* interface)
 	sInterfaces.Remove(interface);
 	locker.Unlock();
 
-	uninit_fifo(&interface->receive_queue);
+	// Stop the consumer thread before the queue goes away: deleting the
+	// semaphore wakes it, but a consumer that has just taken the semaphore
+	// still locks the queue and may find a buffer in it.
+	delete_sem(interface->receive_queue.notify);
 	wait_for_thread(interface->consumer_thread, NULL);
+	clear_fifo(&interface->receive_queue);
+	mutex_destroy(&interface->receive_queue.lock);
 
 	net_device* device = interface->device;
 	const char* moduleName = device->module->info.name;

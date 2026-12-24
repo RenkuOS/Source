@@ -55,6 +55,7 @@ All rights reserved.
 
 #include <fcntl.h>
 #include <unistd.h>
+#include <vector>
 
 #include "Attributes.h"
 #include "AutoLock.h"
@@ -517,6 +518,111 @@ BDeskWindow::ScreenChanged(BRect frame, color_space space)
 	PoseView()->CheckPoseVisibility(frameChanged ? &frame : 0);
 		// if frame changed, pass new frame so that icons can
 		// get rearranged based on old pose info for the frame
+
+	if (frameChanged)
+		_MoveReplicantsOnScreen(frame.OffsetToCopy(B_ORIGIN));
+}
+
+
+void
+BDeskWindow::_MoveReplicantsOnScreen(BRect screen)
+{
+	// Move the replicants on the desktop shelf that the new screen frame
+	// cuts off back inside it, as CheckPoseVisibility() does for icons.
+	// Replicants that touch move together, so that a stack of them keeps
+	// its layout, and each one goes back to where it was once the screen
+	// is large enough again.
+	if (fDeskShelf == NULL)
+		return;
+
+	// The view on the desktop is the replicant, or the dragger that holds it.
+	std::vector<BView*> views;
+	for (int32 index = 0; index < fDeskShelf->CountReplicants(); index++) {
+		BView* view = NULL;
+		fDeskShelf->ReplicantAt(index, &view);
+		if (view == NULL)
+			continue;
+
+		while (view->Parent() != NULL && view->Parent() != PoseView())
+			view = view->Parent();
+		if (view->Parent() != NULL)
+			views.push_back(view);
+	}
+
+	// Forget the replicants that are gone. A replicant that is no longer
+	// where it was put was moved by the user: that is its new place.
+	ReplicantPlaces places;
+	std::vector<BRect> homes(views.size());
+	for (size_t i = 0; i < views.size(); i++) {
+		BPoint current = views[i]->Frame().LeftTop();
+		ReplicantPlace place = { current, current };
+		ReplicantPlaces::iterator found = fReplicantPlaces.find(views[i]);
+		if (found != fReplicantPlaces.end() && found->second.placed == current)
+			place = found->second;
+
+		places[views[i]] = place;
+		homes[i] = views[i]->Frame().OffsetToCopy(place.home);
+	}
+
+	// Group the replicants that touch or nearly touch at their places.
+	const float kGap = 8;
+	std::vector<size_t> group(views.size());
+	for (size_t i = 0; i < views.size(); i++)
+		group[i] = i;
+
+	for (size_t i = 0; i < views.size(); i++) {
+		for (size_t j = i + 1; j < views.size(); j++) {
+			if (group[i] == group[j]
+				|| !homes[i].InsetByCopy(-kGap, -kGap).Intersects(homes[j])) {
+				continue;
+			}
+
+			size_t from = group[j];
+			for (size_t k = 0; k < views.size(); k++) {
+				if (group[k] == from)
+					group[k] = group[i];
+			}
+		}
+	}
+
+	// Move each group by the smallest offset that puts it on the screen,
+	// keeping its top left corner on the screen when it is larger.
+	for (size_t g = 0; g < views.size(); g++) {
+		BRect bounds;
+		bool found = false;
+		for (size_t i = 0; i < views.size(); i++) {
+			if (group[i] != g)
+				continue;
+
+			bounds = found ? (bounds | homes[i]) : homes[i];
+			found = true;
+		}
+		if (!found)
+			continue;
+
+		float x = 0;
+		float y = 0;
+		if (bounds.right > screen.right)
+			x = screen.right - bounds.right;
+		if (bounds.left + x < screen.left)
+			x = screen.left - bounds.left;
+		if (bounds.bottom > screen.bottom)
+			y = screen.bottom - bounds.bottom;
+		if (bounds.top + y < screen.top)
+			y = screen.top - bounds.top;
+
+		for (size_t i = 0; i < views.size(); i++) {
+			if (group[i] != g)
+				continue;
+
+			BPoint target = homes[i].LeftTop() + BPoint(x, y);
+			if (views[i]->Frame().LeftTop() != target)
+				views[i]->MoveTo(target);
+			places[views[i]].placed = target;
+		}
+	}
+
+	fReplicantPlaces = places;
 }
 
 

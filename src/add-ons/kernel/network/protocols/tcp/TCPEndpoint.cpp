@@ -882,6 +882,12 @@ TCPEndpoint::Shutdown(int direction)
 		// TODO: That's not correct. After read/write shutting down the socket
 		// one should still be able to read previously arrived data.
 		_Disconnect(false);
+
+		// Wake anyone waiting for room in the send queue: nothing more can
+		// be sent, and SendData() returns EPIPE once it sees the new state.
+		// Without this such a thread waits until the peer acknowledges
+		// something, which it may never do.
+		fSendCondition.NotifyAll();
 	}
 
 	return B_OK;
@@ -1935,13 +1941,18 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 
 	// First, handle the most common case for uni-directional data transfer
 	// (known as header prediction - the segment must not change the window,
-	// and must be the expected sequence, and contain no control flags)
+	// and must be the expected sequence, and contain no control flags).
+	// Not after three duplicate acknowledgements: fast recovery is left, and
+	// the congestion window deflated, in the standard processing below. An
+	// acknowledgement taking this path would leave the endpoint in recovery,
+	// where _Acknowledged() sends one segment per acknowledgement.
 
 	if (fState == ESTABLISHED
 		&& segment.AcknowledgeOnly()
 		&& fReceiveNext == segment.sequence
 		&& advertisedWindow > 0 && advertisedWindow == fSendWindow
-		&& fSendNext == fSendMax) {
+		&& fSendNext == fSendMax
+		&& fDuplicateAcknowledgeCount < 3) {
 		_UpdateTimestamps(segment, segmentLength);
 
 		if (segmentLength == 0) {

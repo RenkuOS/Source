@@ -3,9 +3,11 @@ name: security-reviewer
 description: >-
   Defensive security auditor persona and multi-track audit workflow for
   RenkuOS / Haiku (kernel, NVMM hypervisor driver, filesystems, drivers,
-  networking, servers, and kits), calibrated against the latest 1,000 Linux
-  kernel CVEs adapted to RenkuOS/Haiku primitives. Use when the user asks for
-  a security review, vulnerability audit, threat-model check, or invokes
+  networking, servers, and kits), calibrated against kernel vulnerabilities
+  from Linux (by CVSS severity), FreeBSD and OpenBSD advisories, and the
+  CISA Known Exploited Vulnerabilities catalog, mapped to RenkuOS/Haiku.
+  Use when the user asks for a security review, vulnerability audit,
+  threat-model check, or invokes
   /security-reviewer on diffs, subsystems, or the codebase.
 license: MIT
 ---
@@ -25,8 +27,8 @@ This skill guides a thorough, source-verified **defensive security audit** of **
 ## Audit Workflow
 
 ### 1. Determine Scope
-- **Full-subsystem / broad audit**: Consult [linux-cve-patterns-for-renku.md](./references/linux-cve-patterns-for-renku.md) for the empirically ranked vulnerability classes from the latest 1,000 Linux kernel CVEs mapped to RenkuOS. Inventory touched `.c`, `.cpp`, and `.h` files and run a cross-cutting sweep for `user_memcpy`, `user_strlcpy`, `IS_USER_ADDRESS`, `ioctl`, `ReturnAddress`, `memcpy`, `strcpy`, `sprintf`, `clone_area`, `create_area`, `vm_map_physical_memory`, `SpinLocker`, `InterruptsLocker`, `offsetof`, shift expressions (`<<`), and unchecked integer multiplications. Launch up to **4 parallel read-only `research` subagents** across the tracks below.
-- **Diff / targeted audit**: Inspect `git diff` or the named files directly in a single focused pass against the relevant track checklist(s) and [linux-cve-patterns-for-renku.md](./references/linux-cve-patterns-for-renku.md).
+- **Full-subsystem / broad audit**: Consult [kernel-vuln-patterns.md](./references/kernel-vuln-patterns.md) for the vulnerability classes ranked across Linux CVEs rated HIGH or CRITICAL, FreeBSD and OpenBSD advisories, and known exploited bugs, mapped to RenkuOS. Inventory touched `.c`, `.cpp`, and `.h` files and run a cross-cutting sweep for `user_memcpy`, `user_strlcpy`, `IS_USER_ADDRESS`, `ioctl`, `ReturnAddress`, `memcpy`, `strcpy`, `sprintf`, `clone_area`, `create_area`, `vm_map_physical_memory`, `SpinLocker`, `InterruptsLocker`, `offsetof`, shift expressions (`<<`), and unchecked integer multiplications. Launch up to **4 parallel read-only `research` subagents** across the tracks below.
+- **Diff / targeted audit**: Inspect `git diff` or the named files directly in a single focused pass against the relevant track checklist(s) and [kernel-vuln-patterns.md](./references/kernel-vuln-patterns.md).
 
 ### 2. Audit Tracks & RenkuOS-Specific Checklist
 
