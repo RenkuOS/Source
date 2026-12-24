@@ -95,6 +95,14 @@ bool BluetoothServer::QuitRequested(void)
 	// does not end keeps the manager (it would use it after deletion).
 	if (fLEManager != NULL && !fLEManager->Stop())
 		fLEManager = NULL;
+	// held program commands will not go any more
+	while (fLEWaitingRequests.CountItems() > 0) {
+		BMessage* request = fLEWaitingRequests.RemoveItemAt(0);
+		BMessage reply;
+		reply.AddInt32("status", B_ERROR);
+		request->SendReply(&reply);
+		delete request;
+	}
 
 	// Close the links ourselves: the devices learn at once that we are
 	// gone, and the controller is left without any.
@@ -312,6 +320,36 @@ void BluetoothServer::MessageReceived(BMessage* message)
 				&& size == sizeof(bdaddr_t)
 				&& message->FindBool("accept", &accept) == B_OK) {
 				lDeviceImpl->UserConfirmationReply(*address, accept);
+			}
+			return;
+		}
+
+		case kMsgLEControllerFree:
+		{
+			// the held program commands may go, unless one waits again
+			if (fLEManager == NULL
+				|| !fLEManager->ControllerFree(
+					message->GetInt32("generation", 0),
+					message->GetBool("timed_out", false)))
+				return;
+			while (fLEWaitingRequests.CountItems() > 0) {
+				BMessage* request = fLEWaitingRequests.ItemAt(0);
+				const void* data;
+				ssize_t dataSize;
+				LocalDeviceImpl* lDeviceImpl
+					= LocateDelegateFromMessage(request);
+				if (!request->GetBool("le checked", false)
+					&& lDeviceImpl != NULL
+					&& request->FindData("raw command", B_ANY_TYPE, &data,
+						&dataSize) == B_OK
+					&& fLEManager->BeforeProgramCommand(lDeviceImpl->GetID(),
+						(const uint8*)data, dataSize)) {
+					// it waits now; the rest after it
+					request->AddBool("le checked", true);
+					break;
+				}
+				fLEWaitingRequests.RemoveItemAt(0);
+				_IssueProgramCommand(request);
 			}
 			return;
 		}
@@ -895,14 +933,75 @@ BluetoothServer::HandleSimpleRequest(BMessage* message, BMessage* reply)
 		}
 	}
 
+	// A program's raw command: an LE scan or connection of its own waits
+	// until the LE manager has the controller free (the reconnection of
+	// the bonded devices paused); it is held, not waited for, as the end of
+	// that comes on the event thread, which needs the devices lock this
+	// looper holds. Held commands go in order.
+	const void* data;
+	ssize_t dataSize;
+	if (fLEManager != NULL
+		&& message->FindData("raw command", B_ANY_TYPE, &data, &dataSize)
+			== B_OK) {
+		BMessage* request = DetachCurrentMessage();
+		if (fLEWaitingRequests.CountItems() > 0) {
+			fLEWaitingRequests.AddItem(request);
+			return B_WOULD_BLOCK;
+		}
+		if (fLEManager->BeforeProgramCommand(lDeviceImpl->GetID(),
+				(const uint8*)data, dataSize)) {
+			request->AddBool("le checked", true);
+			fLEWaitingRequests.AddItem(request);
+			return B_WOULD_BLOCK;
+		}
+		_IssueProgramCommand(request);
+		return B_WOULD_BLOCK;
+	}
+
 	// we are gonna need issue the command ...
-	if (lDeviceImpl->ProcessSimpleRequest(DetachCurrentMessage()) == B_OK)
+	status_t status = lDeviceImpl->ProcessSimpleRequest(DetachCurrentMessage());
+	if (status == B_OK)
 		return B_WOULD_BLOCK;
 	else {
 		lDeviceImpl->Unregister();
 		return B_ERROR;
 	}
 
+}
+
+
+/*!	Issues a program's raw command (\a request, detached: taken) and tells
+	the LE manager it went; on failure the program gets the error.
+*/
+void
+BluetoothServer::_IssueProgramCommand(BMessage* request)
+{
+	uint8 raw[HCI_COMMAND_HDR_SIZE + 255];
+	size_t rawSize = 0;
+	const void* data;
+	ssize_t dataSize;
+	if (request->FindData("raw command", B_ANY_TYPE, &data, &dataSize)
+			== B_OK
+		&& dataSize > 0 && (size_t)dataSize <= sizeof(raw)) {
+		// a copy: once issued, the request is the event thread's
+		memcpy(raw, data, dataSize);
+		rawSize = dataSize;
+	}
+
+	LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(request);
+	hci_id hid = lDeviceImpl != NULL ? lDeviceImpl->GetID() : -1;
+	status_t status = lDeviceImpl != NULL
+		? lDeviceImpl->ProcessSimpleRequest(request) : B_ERROR;
+	if (rawSize > 0 && fLEManager != NULL)
+		fLEManager->AfterProgramCommand(hid, raw, rawSize, status);
+	if (status != B_OK) {
+		if (lDeviceImpl != NULL)
+			lDeviceImpl->Unregister();
+		BMessage reply;
+		reply.AddInt32("status", B_ERROR);
+		request->SendReply(&reply);
+		delete request;
+	}
 }
 
 

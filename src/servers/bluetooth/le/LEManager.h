@@ -23,6 +23,11 @@
 struct LELink;
 
 
+// to the looper: a program's command that waited for the controller may go
+// ("hci_id" int32, "generation" int32, "timed_out" bool)
+static const uint32 kMsgLEControllerFree = 'leFr';
+
+
 /*!	The LE links of bluetooth_server: the bonds, encrypting the link again
 	when a bonded device comes back, and what runs on a secured link.
 
@@ -56,6 +61,19 @@ public:
 			void				ControllerGone(hci_id hid);
 			void				HandleEvent(hci_id hid,
 									const struct hci_event_header* event);
+
+	// from the looper, around a raw HCI command of a program: a scan or a
+	// connection of its own needs the controller, so the connection to the
+	// bonded devices waits meanwhile. Never waits: when Before...() returns
+	// true, the command is held until kMsgLEControllerFree, and
+	// ControllerFree() says whether it may go now
+			bool				BeforeProgramCommand(hci_id hid,
+									const uint8* command, size_t size);
+			void				AfterProgramCommand(hci_id hid,
+									const uint8* command, size_t size,
+									status_t sent);
+			bool				ControllerFree(int32 generation,
+									bool timedOut);
 
 private:
 	static	status_t			_DispatcherThread(void* data);
@@ -92,6 +110,8 @@ private:
 			void				_PauseAutoConnect(hci_id hid);
 			void				_ResumeAutoConnect(hci_id hid);
 			void				_CancelInitiating(hci_id hid);
+			void				_ForgetPrograms();
+			void				_InitiatingEnded();
 			status_t			_Command(hci_id hid, uint16 opcode,
 									const void* parameters, uint8 length);
 			bool				_LocalAddress(hci_id hid, bdaddr_t& _address);
@@ -118,7 +138,15 @@ private:
 				// started again once its cancel completes, with the bonds
 				// as they are then
 			int32				fAutoConnectPauses;
-				// what needs the controller without it meanwhile
+				// what needs the controller without it meanwhile: a scan or
+				// a connection of a program, a pairing
+			bool				fProgramScanning;
+			bool				fProgramConnecting;
+			bool				fProgramWaiting;
+				// a program's command waits for the end of the cancelled
+				// accept list connection
+			hci_id				fProgramWaitingHid;
+			int32				fProgramWaitGeneration;
 
 			struct Controller {
 				hci_id			hid;

@@ -13,6 +13,7 @@
 
 #include <Application.h>
 #include <Autolock.h>
+#include <MessageRunner.h>
 
 #include <bluetooth/bdaddrUtils.h>
 #include <bluetooth/bluetooth_error.h>
@@ -67,6 +68,11 @@ LEManager::LEManager()
 	fAutoConnecting(false),
 	fRestartAutoConnect(false),
 	fAutoConnectPauses(0),
+	fProgramScanning(false),
+	fProgramConnecting(false),
+	fProgramWaiting(false),
+	fProgramWaitingHid(-1),
+	fProgramWaitGeneration(0),
 	fControllers(2)
 {
 	fWakeUp[0] = fWakeUp[1] = -1;
@@ -235,6 +241,7 @@ LEManager::ControllerReady(hci_id hid)
 		fInitiating = false;
 		fAutoConnecting = false;
 		fRestartAutoConnect = false;
+		_ForgetPrograms();
 	}
 	// the answer comes as a Command Complete (HandleEvent())
 	_Command(hid, PACK_OPCODE(OGF_INFORMATIONAL_PARAM, OCF_READ_BD_ADDR),
@@ -261,6 +268,7 @@ LEManager::ControllerGone(hci_id hid)
 	fInitiating = false;
 	fAutoConnecting = false;
 	fRestartAutoConnect = false;
+	_ForgetPrograms();
 	_WakeUp();
 }
 
@@ -286,6 +294,7 @@ LEManager::HandleEvent(hci_id hid, const struct hci_event_header* event)
 					"nothing pending", data[3]);
 				fInitiating = false;
 				fAutoConnecting = false;
+				_InitiatingEnded();
 				bool restart = fRestartAutoConnect;
 				fRestartAutoConnect = false;
 				fLock.Unlock();
@@ -329,14 +338,21 @@ LEManager::HandleEvent(hci_id hid, const struct hci_event_header* event)
 			if (opcode == PACK_OPCODE(OGF_LE_CONTROL, OCF_LE_CREATE_CONN)) {
 				if (data[0] == BT_OK) {
 					fInitiating = true;
-					LOG(LE_LOG_INFO, "LE Create Connection pending%s",
-						fAutoConnecting ? " (the bonded devices)" : "");
+					LOG(LE_LOG_INFO, "LE Create Connection pending (%s)",
+						fAutoConnecting ? "the bonded devices"
+							: fProgramConnecting ? "a program" : "a pairing");
 					break;
 				}
 				LOG(LE_LOG_INFO, "LE Create Connection refused: 0x%02x",
 					data[0]);
 				fInitiating = false;
 				fAutoConnecting = false;
+				_InitiatingEnded();
+				if (fProgramConnecting) {
+					fProgramConnecting = false;
+					locker.Unlock();
+					_ResumeAutoConnect(hid);
+				}
 			} else if (data[0] != BT_OK && opcode
 					== PACK_OPCODE(OGF_LE_CONTROL, OCF_LE_START_ENCRYPTION)) {
 				for (int32 i = 0; i < fLinks.CountItems(); i++) {
@@ -420,17 +436,22 @@ LEManager::_LinkUp(hci_id hid, const uint8* complete, bool enhanced)
 	bool wasAutoConnecting = fAutoConnecting;
 	fInitiating = false;
 	fAutoConnecting = false;
+	_InitiatingEnded();
 	bool restart = fRestartAutoConnect
 		|| (wasAutoConnecting && event->status == BT_OK);
 		// the other bonded devices may still come back
 	fRestartAutoConnect = false;
+	bool resume = fProgramConnecting;
+	fProgramConnecting = false;
 
 	if (event->status != BT_OK) {
 		LOG(LE_LOG_INFO, "LE connection %s: status 0x%02x%s", address,
 			event->status, event->status == kUnknownConnection
 				? " (cancelled)" : "");
 		locker.Unlock();
-		if (restart)
+		if (resume)
+			_ResumeAutoConnect(hid);
+		else if (restart)
 			_StartAutoConnect(hid);
 		return;
 	}
@@ -460,7 +481,9 @@ LEManager::_LinkUp(hci_id hid, const uint8* complete, bool enhanced)
 	(void)enhanced;
 
 	locker.Unlock();
-	if (restart)
+	if (resume)
+		_ResumeAutoConnect(hid);
+	else if (restart)
 		_StartAutoConnect(hid);
 }
 
@@ -742,6 +765,164 @@ LEManager::_CancelInitiating(hci_id hid)
 	LOG(LE_LOG_ERROR, "the pending LE Create Connection did not end in 2 s");
 	fInitiating = false;
 	fAutoConnecting = false;
+}
+
+
+/*!	A program's scan or connection that a reset or the controller's going
+	away ended; a command that waited may go. Called with fLock held.
+*/
+void
+LEManager::_ForgetPrograms()
+{
+	if (fProgramScanning && fAutoConnectPauses > 0)
+		fAutoConnectPauses--;
+	if (fProgramConnecting && fAutoConnectPauses > 0)
+		fAutoConnectPauses--;
+	fProgramScanning = false;
+	fProgramConnecting = false;
+	_InitiatingEnded();
+}
+
+
+/*!	The controller ended an LE Create Connection: a program's command that
+	waited for it goes, from the looper (it holds the devices lock, which
+	this thread, the event thread, holds now). Called with fLock held;
+	never waits.
+*/
+void
+LEManager::_InitiatingEnded()
+{
+	if (!fProgramWaiting)
+		return;
+	fProgramWaiting = false;
+	BMessage free(kMsgLEControllerFree);
+	free.AddInt32("hci_id", fProgramWaitingHid);
+	free.AddInt32("generation", fProgramWaitGeneration);
+	free.AddBool("timed_out", false);
+	be_app_messenger.SendMessage(&free, (BHandler*)NULL, 0);
+		// lost when the looper's port is full: the timeout comes anyway
+}
+
+
+/*!	A program sends \a command (raw, header first): a scan it enables, or
+	a connection it creates, needs the controller without the accept list
+	connection (the RTL8852BU, for one, gives no advertising reports while
+	it is pending, though it accepts the scan). When that is pending, it is
+	cancelled and true returned: the command must wait for
+	kMsgLEControllerFree, which comes when the controller has ended it, or
+	after kProgramWaitTimeout. Called on the looper, with the devices lock
+	held: waiting here would keep the event thread, and so the end of the
+	attempt, out.
+*/
+bool
+LEManager::BeforeProgramCommand(hci_id hid, const uint8* command,
+	size_t size)
+{
+	if (size < HCI_COMMAND_HDR_SIZE)
+		return false;
+	uint16 opcode = command[0] | command[1] << 8;
+	const uint8* parameters = command + HCI_COMMAND_HDR_SIZE;
+	size_t length = size - HCI_COMMAND_HDR_SIZE;
+
+	bool pause = false;
+	bool wait = false;
+	int32 generation = 0;
+	{
+		BAutolock locker(fLock);
+		if (opcode == PACK_OPCODE(OGF_LE_CONTROL, OCF_LE_SET_SCAN_ENABLE)
+			&& length >= 1 && parameters[0] != 0 && !fProgramScanning) {
+			fProgramScanning = true;
+			pause = true;
+		} else if (opcode == PACK_OPCODE(OGF_LE_CONTROL, OCF_LE_CREATE_CONN)
+			&& !fProgramConnecting) {
+			fProgramConnecting = true;
+			pause = true;
+		}
+		if (pause) {
+			fAutoConnectPauses++;
+			fRestartAutoConnect = false;
+			if (fAutoConnecting && fInitiating) {
+				wait = true;
+				fProgramWaiting = true;
+				fProgramWaitingHid = hid;
+				generation = ++fProgramWaitGeneration;
+			}
+		}
+	}
+	if (!pause)
+		return false;
+
+	LOG(LE_LOG_INFO, "a program %s: the bonded devices wait",
+		opcode == PACK_OPCODE(OGF_LE_CONTROL, OCF_LE_CREATE_CONN)
+			? "connects" : "scans");
+	if (!wait)
+		return false;
+
+	LOG(LE_LOG_INFO, "cancelling the pending LE Create Connection; the "
+		"program's command waits for its end");
+	_Command(hid, PACK_OPCODE(OGF_LE_CONTROL, OCF_LE_CREATE_CONN_CANCEL),
+		NULL, 0);
+	BMessage timeout(kMsgLEControllerFree);
+	timeout.AddInt32("hci_id", hid);
+	timeout.AddInt32("generation", generation);
+	timeout.AddBool("timed_out", true);
+	BMessageRunner::StartSending(be_app_messenger, &timeout,
+		kProgramWaitTimeout, 1);
+	return true;
+}
+
+
+/*!	After a program's \a command went out (\a sent): its scan ended, or
+	its command could not be sent. Its connection ends with LE Connection
+	Complete (_LinkUp()).
+*/
+void
+LEManager::AfterProgramCommand(hci_id hid, const uint8* command, size_t size,
+	status_t sent)
+{
+	if (size < HCI_COMMAND_HDR_SIZE)
+		return;
+	uint16 opcode = command[0] | command[1] << 8;
+	const uint8* parameters = command + HCI_COMMAND_HDR_SIZE;
+	size_t length = size - HCI_COMMAND_HDR_SIZE;
+
+	bool resume = false;
+	{
+		BAutolock locker(fLock);
+		if (opcode == PACK_OPCODE(OGF_LE_CONTROL, OCF_LE_SET_SCAN_ENABLE)
+			&& length >= 1 && fProgramScanning
+			&& (parameters[0] == 0 || sent != B_OK)) {
+			fProgramScanning = false;
+			resume = true;
+		} else if (opcode == PACK_OPCODE(OGF_LE_CONTROL, OCF_LE_CREATE_CONN)
+			&& fProgramConnecting && sent != B_OK) {
+			fProgramConnecting = false;
+			resume = true;
+		}
+	}
+	if (resume)
+		_ResumeAutoConnect(hid);
+}
+
+
+/*!	kMsgLEControllerFree came (on the looper): whether the program's
+	commands that wait may go. A timeout of a wait that already ended, or
+	of an earlier one, changes nothing.
+*/
+bool
+LEManager::ControllerFree(int32 generation, bool timedOut)
+{
+	BAutolock locker(fLock);
+	if (timedOut && fProgramWaiting
+		&& generation == fProgramWaitGeneration) {
+		LOG(LE_LOG_ERROR, "the pending LE Create Connection did not end in "
+			"%d s; the program's command goes anyway",
+			(int)(kProgramWaitTimeout / 1000000));
+		fProgramWaiting = false;
+		fInitiating = false;
+		fAutoConnecting = false;
+	}
+	return !fProgramWaiting;
 }
 
 
