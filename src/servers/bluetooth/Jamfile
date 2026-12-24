@@ -30,6 +30,7 @@ Application bluetooth_server
 
 	# le/
 	LEAes.c
+	LEBonds.cpp
 	LELegacyPairingCrypto.cpp
 	LELog.cpp
 	LEP256.c
