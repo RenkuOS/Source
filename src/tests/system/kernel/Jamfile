@@ -124,6 +124,9 @@ SimpleTest syscall_restart_test : syscall_restart_test.cpp
 
 SimpleTest syscall_time : syscall_time.cpp ;
 
+SimpleTest vector_io_empty_first_test : vector_io_empty_first_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
+
 SimpleTest wait_test_1 : wait_test_1.c ;
 SimpleTest wait_test_2 : wait_test_2.cpp ;
 SimpleTest wait_test_3 : wait_test_3.cpp ;

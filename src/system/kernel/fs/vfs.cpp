@@ -4933,7 +4933,8 @@ vfs_read_pages(struct vnode* vnode, void* cookie, off_t pos,
 		if (status == B_OK)
 			status = request.Wait();
 		*_numBytes = request.TransferredBytes();
-	}
+	} else
+		*_numBytes = 0;
 
 	TPIO(ReadPages(vnode, cookie, pos, vecs, count, flags, bytesRequested,
 		status, *_numBytes));
@@ -4961,7 +4962,8 @@ vfs_write_pages(struct vnode* vnode, void* cookie, off_t pos,
 		if (status == B_OK)
 			status = request.Wait();
 		*_numBytes = request.TransferredBytes();
-	}
+	} else
+		*_numBytes = 0;
 
 	TPIO(WritePages(vnode, cookie, pos, vecs, count, flags, bytesRequested,
 		status, *_numBytes));
@@ -6111,15 +6113,28 @@ file_vector_io(struct file_descriptor* descriptor, off_t pos,
 	if (!iovecs.IsValid())
 		return B_NO_MEMORY;
 
+	// Leave out the vectors nothing is transferred to or from: the empty
+	// ones, whose base may be any address, and the ones with a NULL base,
+	// which common_vector_io() skips as well. The I/O request decides by the
+	// base of its first vector whether the memory is userland's, so neither
+	// kind may get there.
 	generic_size_t length = 0;
+	int ioCount = 0;
 	for (int i = 0; i < count; i++) {
-		iovecs[i].base = (generic_addr_t)vecs[i].iov_base;
-		iovecs[i].length = vecs[i].iov_len;
+		if (vecs[i].iov_base == NULL || vecs[i].iov_len == 0)
+			continue;
+
+		iovecs[ioCount].base = (generic_addr_t)vecs[i].iov_base;
+		iovecs[ioCount].length = vecs[i].iov_len;
 		length += vecs[i].iov_len;
+		ioCount++;
 	}
 
+	if (ioCount == 0)
+		return 0;
+
 	status_t status = (write ? vfs_write_pages : vfs_read_pages)(vnode,
-		descriptor->cookie, pos, iovecs, count, 0, &length);
+		descriptor->cookie, pos, iovecs, ioCount, 0, &length);
 	if (length > 0)
 		return length;
 	return status;

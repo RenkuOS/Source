@@ -869,7 +869,12 @@ common_vector_io(int fd, off_t pos, const iovec* vecs, size_t count, bool write,
 		return B_BAD_VALUE;
 	}
 
-	if (!movePosition && count > 1 && (write ? descriptor->ops->fd_writev != NULL
+	// A single vector is transferred by the loop below, unless it is an
+	// empty one to be written: that is passed on as a list as well, so that
+	// it is one write of no bytes (an empty datagram on a socket) whatever
+	// its base is.
+	bool asList = count > 1 || (write && count == 1 && vecs[0].iov_len == 0);
+	if (!movePosition && asList && (write ? descriptor->ops->fd_writev != NULL
 			: descriptor->ops->fd_readv != NULL)) {
 		ssize_t result;
 		if (write) {
@@ -989,7 +994,7 @@ common_user_vector_io(int fd, off_t pos, const iovec* userVecs, size_t count,
 	if (!vecs.IsValid())
 		return B_NO_MEMORY;
 
-	status_t error = get_iovecs_from_user(userVecs, count, vecs, true);
+	status_t error = get_iovecs_from_user(userVecs, count, vecs);
 	if (error != B_OK)
 		return error;
 
