@@ -50,7 +50,8 @@ refresh_rate(const display_mode& mode)
 
 /*!	The mode of the list that has the size and color space of \a mode and
 	the closest refresh rate, or -1. Screen preferences ask for refresh rates
-	by changing the pixel clock.
+	by changing the pixel clock. The frame buffer may have room for a second
+	page below the first, and a row.
 */
 static int32
 find_mode(const display_mode& mode)
@@ -68,7 +69,8 @@ find_mode(const display_mode& mode)
 		if (candidate.timing.h_display != mode.timing.h_display
 			|| candidate.timing.v_display != mode.timing.v_display
 			|| candidate.virtual_width != mode.virtual_width
-			|| candidate.virtual_height != mode.virtual_height) {
+			|| mode.virtual_height < candidate.virtual_height
+			|| mode.virtual_height > 2 * candidate.virtual_height + 1) {
 			continue;
 		}
 		float diff = fabsf(refresh_rate(candidate) - refresh_rate(mode));
@@ -199,10 +201,18 @@ bcm2711_get_accelerant_device_info(accelerant_device_info* info)
 }
 
 
+/*!	Released at the end of every frame; app_server's, which it gives to
+	its clients.
+*/
 static sem_id
 bcm2711_accelerant_retrace_semaphore()
 {
-	return -1;
+	sem_id semaphore;
+	if (ioctl(gInfo->device, BCM2711_DISPLAY_GET_RETRACE_SEMAPHORE,
+			&semaphore, sizeof(semaphore)) != 0) {
+		return -1;
+	}
+	return semaphore;
 }
 
 
@@ -232,7 +242,9 @@ bcm2711_propose_display_mode(display_mode* target, const display_mode* low,
 	int32 index = find_mode(*target);
 	if (index < 0)
 		return B_BAD_VALUE;
+	uint16 virtualHeight = target->virtual_height;
 	*target = gInfo->shared_info->modes[index];
+	target->virtual_height = virtualHeight;
 	return B_OK;
 }
 
@@ -244,12 +256,13 @@ bcm2711_set_display_mode(display_mode* mode)
 	int32 index = find_mode(*mode);
 	if (index < 0)
 		return B_BAD_VALUE;
-	uint32 value = index;
-	if (ioctl(gInfo->device, BCM2711_DISPLAY_SET_DISPLAY_MODE, &value,
-			sizeof(value)) != 0) {
+	bcm2711_display_set_mode request = { (uint32)index, mode->virtual_height };
+	if (ioctl(gInfo->device, BCM2711_DISPLAY_SET_DISPLAY_MODE, &request,
+			sizeof(request)) != 0) {
 		return errno;
 	}
 	*mode = gInfo->shared_info->modes[index];
+	mode->virtual_height = request.virtual_height;
 	return B_OK;
 }
 
@@ -257,7 +270,10 @@ bcm2711_set_display_mode(display_mode* mode)
 static status_t
 bcm2711_get_display_mode(display_mode* mode)
 {
-	*mode = gInfo->shared_info->modes[gInfo->shared_info->current_mode];
+	const bcm2711_display_shared_info& info = *gInfo->shared_info;
+	*mode = info.modes[info.current_mode];
+	mode->virtual_height = info.virtual_height;
+	mode->v_display_start = info.display_start;
 	return B_OK;
 }
 
@@ -312,6 +328,21 @@ bcm2711_get_pixel_clock_limits(display_mode* mode, uint32* _low,
 	if (index < 0)
 		return B_BAD_VALUE;
 	*_low = *_high = gInfo->shared_info->modes[index].timing.pixel_clock;
+	return B_OK;
+}
+
+
+/*!	Flips to the page starting at row \a y: the firmware shows it from the
+	next frame on.
+*/
+static status_t
+bcm2711_move_display(uint16 x, uint16 y)
+{
+	uint16 start[2] = { x, y };
+	if (ioctl(gInfo->device, BCM2711_DISPLAY_MOVE_DISPLAY, start,
+			sizeof(start)) != 0) {
+		return errno;
+	}
 	return B_OK;
 }
 
@@ -454,6 +485,8 @@ get_accelerant_hook(uint32 feature, void* data)
 			return (void*)bcm2711_get_frame_buffer_config;
 		case B_GET_PIXEL_CLOCK_LIMITS:
 			return (void*)bcm2711_get_pixel_clock_limits;
+		case B_MOVE_DISPLAY:
+			return (void*)bcm2711_move_display;
 
 		// cursor
 		case B_SET_CURSOR_SHAPE:

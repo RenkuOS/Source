@@ -26,6 +26,8 @@ struct bcm2711_display_shared_info {
 	uint32			mode_count;
 	display_mode	modes[BCM2711_DISPLAY_MAX_MODES];
 	uint32			current_mode;		// index into modes
+	uint32			virtual_height;		// rows: the mode's, or two pages
+	uint32			display_start;		// first row shown
 
 	uint32			bytes_per_row;
 	uint32			frame_buffer_size;
@@ -44,7 +46,7 @@ enum {
 	BCM2711_DISPLAY_CLONE_FRAME_BUFFER,
 		// area_info of a clone of the frame buffer in the caller's team
 	BCM2711_DISPLAY_SET_DISPLAY_MODE,
-		// uint32, index into the shared info's modes
+		// bcm2711_display_set_mode
 	BCM2711_DISPLAY_SET_DPMS_MODE,
 		// uint32, B_DPMS_*: anything but B_DPMS_ON turns HDMI0 off
 	BCM2711_DISPLAY_SET_CURSOR_BITMAP,
@@ -53,6 +55,18 @@ enum {
 		// uint16[2], x and y of the hot spot
 	BCM2711_DISPLAY_SHOW_CURSOR,
 		// uint32, 0 hides, 1 shows
+	BCM2711_DISPLAY_MOVE_DISPLAY,
+		// uint16[2], the first column and row of the frame buffer shown
+	BCM2711_DISPLAY_GET_RETRACE_SEMAPHORE,
+		// sem_id, released at the end of every frame of HDMI0
+};
+
+
+struct bcm2711_display_set_mode {
+	uint32			index;				// into the shared info's modes
+	uint32			virtual_height;
+		// the mode's height up to twice that and one row: a second page
+		// to flip to
 };
 
 
