@@ -177,6 +177,12 @@ DataContainer::Resize(off_t newSize)
 		fSmallBuffer = (uint8*)newBuffer;
 	}
 
+	// What a container grows by reads as zeros. The cache sees to that
+	// itself; the small buffer holds whatever the heap had there, or what
+	// the container held before it was shrunk.
+	if (!_IsCacheMode() && newSize > fSize)
+		memset(fSmallBuffer + fSize, 0, newSize - fSize);
+
 	fSize = newSize;
 	return B_OK;
 }
