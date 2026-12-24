@@ -961,7 +961,9 @@ display_crtc_fb_set(uint8 crtcID, display_mode* mode)
 	uint32 viewportWidth = mode->timing.h_display;
 	uint32 viewportHeight = (mode->timing.v_display + 1) & ~1;
 
-	Write32(CRT, regs->viewportStart, 0);
+	// With combined displays, each one shows its half of the frame buffer
+	Write32(CRT, regs->viewportStart,
+		(uint32)display_x_offset(crtcID, mode) << 16);
 	Write32(CRT, regs->viewportSize,
 		(viewportWidth << 16) | viewportHeight);
 

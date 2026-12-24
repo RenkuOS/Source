@@ -91,6 +91,10 @@ struct accelerant_info {
 	sem_id			retraceSemaphore;
 	thread_id		retraceThread;
 	volatile bool	retraceQuit;
+
+	bool			swapDisplays;
+		// Screen preferences "swap displays": with combined displays,
+		// display 0 shows the right half of the frame buffer
 };
 
 
