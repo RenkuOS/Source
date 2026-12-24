@@ -1511,7 +1511,7 @@ static const int32 kMaxShadowCorners = 16;
 
 
 /*!	Multiplies the colors of a row of pixels by \a keeps / 255, rounded down;
-	red and blue in one go. The alpha channel stays.
+	red and blue in one go. The alpha channel stays. Only for little endian.
 */
 static void
 darken_row(uint32* pixels, const uint8* keeps, int32 count)
@@ -1730,16 +1730,24 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 			int32 rowCornerCount = 0;
 			for (int32 c = 0; c < shadowCornerCount; c++) {
 				const ShadowCorner& corner = shadowCorners[c];
+				if (y - (int32)rects[corner.rect].top < -margin
+					|| (int32)rects[corner.rect].bottom - y < -margin) {
+					// too far away to throw a shadow here
+					continue;
+				}
 				if (corner.top ? y <= corner.centerY : y >= corner.centerY)
 					rowCorners[rowCornerCount++] = c;
 			}
 
 			// Most rows of a window are beside its straight sides, and are
-			// all the same.
+			// all the same. A rectangle that is too far away, like the tab
+			// from most of them, makes no difference.
 			bool straight = rowCornerCount == 0;
 			for (size_t k = 0; k < rects.size() && straight; k++) {
-				straight = y - (int32)rects[k].top > margin
-					&& (int32)rects[k].bottom - y > margin;
+				const int32 fromTop = y - (int32)rects[k].top;
+				const int32 fromBottom = (int32)rects[k].bottom - y;
+				straight = (fromTop > margin && fromBottom > margin)
+					|| fromTop < -margin || fromBottom < -margin;
 			}
 			if (!straight || !keepsValid) {
 				_ShadowRow(rect.left, y, width, rects, &columns[0], profile,
