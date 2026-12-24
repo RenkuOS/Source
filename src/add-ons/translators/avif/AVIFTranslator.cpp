@@ -19,6 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <AutoDeleter.h>
+
 #include "avif/avif.h"
 
 #include "ConfigView.h"
@@ -401,39 +403,31 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 	void* streamData = malloc(streamSize);
 	if (streamData == NULL)
 		return B_NO_MEMORY;
+	MemoryDeleter streamDataDeleter(streamData);
 
-	if (stream->Read(streamData, streamSize) != streamSize) {
-		free(streamData);
+	if (stream->Read(streamData, streamSize) != streamSize)
 		return B_IO_ERROR;
-	}
 
 	avifDecoder* decoder = avifDecoderCreate();
-	if (decoder == NULL) {
-		free(streamData);
+	if (decoder == NULL)
 		return B_NO_MEMORY;
-	}
+	CObjectDeleter<avifDecoder, void, avifDecoderDestroy>
+		decoderDeleter(decoder);
 
 	avifResult setIOMemoryResult = avifDecoderSetIOMemory(decoder,
 		reinterpret_cast<const uint8_t *>(streamData), streamSize);
-	if (setIOMemoryResult != AVIF_RESULT_OK) {
-		free(streamData);
+	if (setIOMemoryResult != AVIF_RESULT_OK)
 		return B_NO_MEMORY;
-	}
 
 	avifResult decodeResult = avifDecoderParse(decoder);
-	if (decodeResult != AVIF_RESULT_OK) {
-		free(streamData);
+	if (decodeResult != AVIF_RESULT_OK)
 		return B_ILLEGAL_DATA;
-	}
 
 	// We don’t support animations yet.
-	if (decoder->imageCount != 1) {
-		free(streamData);
+	if (decoder->imageCount != 1)
 		return B_ILLEGAL_DATA;
-	}
 
 	avifResult nextImageResult = avifDecoderNextImage(decoder);
-	free(streamData);
 	if (nextImageResult != AVIF_RESULT_OK)
 		return B_ILLEGAL_DATA;
 
@@ -445,6 +439,9 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 	uint32_t rowBytes;
 	color_space colors;
 
+	avifRGBImage rgb = {};
+	CObjectDeleter<avifRGBImage, void, avifRGBImageFreePixels>
+		rgbDeleter(&rgb);
 	bool convertToRGB = true;
 	if (image->alphaPlane) {
 		format = AVIF_RGB_FORMAT_BGRA;
@@ -458,12 +455,12 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 	}
 
 	if (convertToRGB) {
-		avifRGBImage rgb;
 		avifRGBImageSetDefaults(&rgb, image);
 		rgb.depth = 8;
 		rgb.format = format;
 
-		avifRGBImageAllocatePixels(&rgb);
+		if (avifRGBImageAllocatePixels(&rgb) != AVIF_RESULT_OK)
+			return B_NO_MEMORY;
 		avifResult conversionResult = avifImageYUVToRGB(image, &rgb);
 		if (conversionResult != AVIF_RESULT_OK)
 			return B_ILLEGAL_DATA;

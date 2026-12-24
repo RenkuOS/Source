@@ -1,6 +1,7 @@
 SubDir HAIKU_TOP src add-ons translators avif ;
 
 SubDirHdrs [ FDirName $(SUBDIR) $(DOTDOT) shared ] ;
+UsePrivateHeaders shared ;
 
 AddResources AVIFTranslator : AVIFTranslator.rdef ;
 
