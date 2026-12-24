@@ -189,7 +189,7 @@ PlainTextCatalog::ReadFromFile(const char *path)
 		return B_ERROR;
 	}
 
-	if (std::getline(catalogFile, currentItem).good()) {
+	if (std::getline(catalogFile, currentItem)) {
 		// Get the fingerprint
 		std::istringstream ss(currentItem);
 		uint32 foundFingerprint;
@@ -235,7 +235,7 @@ PlainTextCatalog::ReadFromFile(const char *path)
 			return B_ERROR;
 		}
 
-		if (!std::getline(catalogFile, translated).good()) {
+		if (!std::getline(catalogFile, translated)) {
 			fprintf(stderr,
 				"Unable to get translated text for string %s from %s\n",
 				originalString.c_str(), path);
