@@ -524,6 +524,25 @@ Inode::InitCheck(bool checkNode) const
 }
 
 
+void
+Inode::SetFileCache(void* cache)
+{
+	fCache = cache;
+
+	// The data of an attribute is always written in a transaction that may
+	// have write locked inodes with modified pages: the file the attribute
+	// belongs to (when its attribute directory is created, or by a rename
+	// that moves an attribute out of the small_data section), a file the
+	// rename replaces, and the attribute itself when it is new. The page
+	// writer needs the read lock of an inode to write its pages (see
+	// bfs_io()), so the write must not wait for it to get the device under
+	// its modified page quota. A regular file's data is written before its
+	// inode is locked in the transaction (see WriteAt()).
+	if (cache != NULL && IsAttribute())
+		file_cache_set_write_throttled(cache, false);
+}
+
+
 /*!	Adds this inode to the specified transaction. This means that the inode will
 	be write locked until the transaction ended.
 	To ensure that the inode will stay valid until that point, an extra reference

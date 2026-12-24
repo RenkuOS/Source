@@ -191,7 +191,7 @@ public:
 
 			// file cache
 			void*				FileCache() const { return fCache; }
-			void				SetFileCache(void* cache) { fCache = cache; }
+			void				SetFileCache(void* cache);
 			void*				Map() const { return fMap; }
 			void				SetMap(void* map) { fMap = map; }
 
