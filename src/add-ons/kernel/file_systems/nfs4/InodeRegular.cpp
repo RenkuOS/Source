@@ -11,6 +11,8 @@
 
 #include <string.h>
 
+#include <kernel.h>
+
 #include <AutoDeleter.h>
 #include <fs_cache.h>
 #include <NodeMonitor.h>
@@ -322,14 +324,38 @@ Inode::ReadDirect(OpenStateCookie* cookie, off_t pos, void* buffer,
 	uint32 ioSize = fFileSystem->Root()->IOSize();
 	*_length = min_c(ioSize, *_length);
 
+	// the caller's buffer can be a userland address for read() calls:
+	// the memcpy() of the RPC payload in the reply interpreter would
+	// fault in the kernel with no fault handler. Direct io therefore
+	// bounces through kernel memory and copies out with user_memcpy().
+	bool userBuffer = !IS_KERNEL_ADDRESS(buffer);
+	if (userBuffer && !IS_USER_ADDRESS(buffer)) {
+		*_length = 0;
+		return B_BAD_ADDRESS;
+	}
+
+	void* ioBuffer = buffer;
+	if (userBuffer) {
+		ioBuffer = malloc(ioSize);
+		if (ioBuffer == NULL) {
+			*_length = 0;
+			return B_NO_MEMORY;
+		}
+	}
+	MemoryDeleter ioBufferDeleter(userBuffer ? ioBuffer : NULL);
+
 	status_t result;
 	OpenState* state = cookie != NULL ? cookie->fOpenState : fOpenState;
 	ReadLocker delegationLocker(fDelegationLock);
 	ASSERT(state->fDelegation == fDelegation);
 	while (size < *_length && !*eof) {
 		uint32 len = *_length - size;
-		result = ReadFile(cookie, state, pos + size, &len,
-			reinterpret_cast<char*>(buffer) + size, eof);
+		result = ReadFile(cookie, state, pos + size, &len, ioBuffer, eof);
+		if (result == B_OK && len != 0 && userBuffer
+			&& user_memcpy(reinterpret_cast<char*>(buffer) + size, ioBuffer,
+				len) != B_OK) {
+			result = B_BAD_ADDRESS;
+		}
 		if (result != B_OK) {
 			if (size == 0)
 				return result;
@@ -376,6 +402,25 @@ Inode::WriteDirect(OpenStateCookie* cookie, off_t pos, const void* _buffer,
 	uint32 ioSize = fFileSystem->Root()->IOSize();
 	*_length = min_c(ioSize, *_length);
 
+	// see ReadDirect: the request builder memcpy()s the payload, so a
+	// userland source buffer has to be copied in with user_memcpy()
+	// first, through a kernel bounce buffer.
+	bool userBuffer = !IS_KERNEL_ADDRESS(buffer);
+	if (userBuffer && !IS_USER_ADDRESS(buffer)) {
+		*_length = 0;
+		return B_BAD_ADDRESS;
+	}
+
+	void* ioBuffer = const_cast<char*>(buffer);
+	if (userBuffer) {
+		ioBuffer = malloc(ioSize);
+		if (ioBuffer == NULL) {
+			*_length = 0;
+			return B_NO_MEMORY;
+		}
+	}
+	MemoryDeleter ioBufferDeleter(userBuffer ? ioBuffer : NULL);
+
 	bool attribute = false;
 	OpenState* state = fOpenState;
 	if (cookie != NULL) {
@@ -392,8 +437,17 @@ Inode::WriteDirect(OpenStateCookie* cookie, off_t pos, const void* _buffer,
 	ASSERT(state->fDelegation == fDelegation);
 	while (size < *_length) {
 		uint32 len = *_length - size;
+		if (userBuffer
+			&& user_memcpy(ioBuffer, buffer + size, len) != B_OK) {
+			if (size == 0) {
+				*_length = 0;
+				return B_BAD_ADDRESS;
+			}
+			break;
+		}
+		const void* data = userBuffer ? ioBuffer : buffer + size;
 		status_t result = WriteFile(cookie, state, pos + size, &len,
-			buffer + size, attribute);
+			data, attribute);
 		if (result != B_OK) {
 			if (size == 0)
 				return result;
