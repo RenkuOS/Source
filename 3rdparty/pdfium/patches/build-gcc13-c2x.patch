@@ -1,3 +1,5 @@
+SPDX-License-Identifier: MIT
+
 diff --git a/config/compiler/BUILD.gn b/config/compiler/BUILD.gn
 index 91780b4..ec86415 100644
 --- a/config/compiler/BUILD.gn

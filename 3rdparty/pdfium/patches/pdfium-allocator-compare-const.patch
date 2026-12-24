@@ -1,3 +1,5 @@
+SPDX-License-Identifier: MIT
+
 diff --git a/core/fxcrt/fx_memory_wrappers.h b/core/fxcrt/fx_memory_wrappers.h
 index 0bd5e5f..5266835 100644
 --- a/core/fxcrt/fx_memory_wrappers.h

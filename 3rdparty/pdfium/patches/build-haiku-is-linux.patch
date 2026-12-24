@@ -1,3 +1,5 @@
+SPDX-License-Identifier: MIT
+
 diff --git a/build_config.h b/build_config.h
 index 0e3bcb4..9e54f98 100644
 --- a/build_config.h

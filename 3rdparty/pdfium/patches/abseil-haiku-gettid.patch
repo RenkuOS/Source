@@ -1,3 +1,5 @@
+SPDX-License-Identifier: MIT
+
 diff --git a/absl/base/internal/sysinfo.cc b/absl/base/internal/sysinfo.cc
 index 19fef81..45f3842 100644
 --- a/absl/base/internal/sysinfo.cc
