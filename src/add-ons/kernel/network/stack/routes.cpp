@@ -434,8 +434,10 @@ control_routes(struct net_interface* _interface, net_domain* domain,
 					!= B_OK)
 				return status;
 
+			// The address gives the source of what the route sends: an
+			// unconfigured first address would make it 0.0.0.0.
 			InterfaceAddress* address
-				= interface->FirstForFamily(domain->family);
+				= interface->AddressForRoute(domain, route.gateway);
 
 			route.mtu = entry.mtu;
 			route.flags = entry.flags;
@@ -445,6 +447,20 @@ control_routes(struct net_interface* _interface, net_domain* domain,
 				status = add_route(domain, &route);
 			else
 				status = remove_route(domain, &route);
+
+			// The addresses may have changed since the route was added, so
+			// it may have another address of this interface.
+			for (size_t i = 0; option == SIOCDELRT
+					&& status == B_ENTRY_NOT_FOUND; i++) {
+				InterfaceAddress* other = interface->AddressAt(i);
+				if (other == NULL)
+					break;
+				if (other != address && other->domain == domain) {
+					route.interface_address = other;
+					status = remove_route(domain, &route);
+				}
+				other->ReleaseReference();
+			}
 
 			if (address != NULL)
 				address->ReleaseReference();
