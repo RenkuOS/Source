@@ -312,6 +312,10 @@ init_engine()
 }
 
 
+/*!	Works by set and way: a line that moves to the other CPU's cache while both
+	do this can be missed. That would show a few old pixels until the next
+	copy, which is not worth stopping the other CPU for.
+*/
 static void
 clean_level_1(void* /*cookie*/, int /*cpu*/)
 {
@@ -348,6 +352,12 @@ wait_for_engine(uint32 value)
 		// Too early: only the time says whether something is wrong
 		snooze(100);
 		enable_syncpt_interrupt(value);
+
+		// If it got done just before that, its interrupt was cleared.
+		if (syncpt_reached(value)) {
+			write_host(SYNC_THRESH_INT_DISABLE, 1u << GR2D_SYNCPT);
+			return B_OK;
+		}
 	}
 
 	write_host(SYNC_THRESH_INT_DISABLE, 1u << GR2D_SYNCPT);
