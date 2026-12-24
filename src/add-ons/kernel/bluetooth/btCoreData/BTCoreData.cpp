@@ -51,7 +51,7 @@ PostEvent(bluetooth_device* ndev, void* event, size_t size)
 				= (struct hci_ev_conn_complete*)(outgoingEvent + 1);
 
 			// TODO: XXX parse handle field
-			if (data->status != BT_OK)
+			if (outgoingEvent->elen < sizeof(*data) || data->status != BT_OK)
 				break;
 
 			HciConnection* conn = AddConnection(data->handle, BT_ACL,
