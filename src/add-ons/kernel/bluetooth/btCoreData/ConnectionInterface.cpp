@@ -45,6 +45,7 @@ HciConnection::HciConnection(hci_id hid)
 	authenticatingUntil = 0;
 	securityRequests = 0;
 	encryptionRequests = 0;
+	addressType = 0;
 }
 
 
@@ -249,6 +250,27 @@ ConnectionByHandle(uint16 handle, hci_id hid)
 	}
 
 	return NULL;
+}
+
+
+/*!	The type of the link of \a handle, read under the list lock: the HCI
+	layer picks the packet boundary flag by it, and must not read a
+	connection that goes away meanwhile.
+*/
+int
+LinkType(uint16 handle, hci_id hid)
+{
+	MutexLocker _(&sConnectionListLock);
+
+	DoublyLinkedList<HciConnection>::Iterator iterator
+		= sConnectionList.GetIterator();
+	while (iterator.HasNext()) {
+		HciConnection* conn = iterator.Next();
+		if (conn->Hid == hid && conn->handle == handle)
+			return conn->type;
+	}
+
+	return -1;
 }
 
 
