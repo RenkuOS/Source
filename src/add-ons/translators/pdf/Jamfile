@@ -22,19 +22,10 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 				ConfigView.cpp
 				: be translation
 					[ MultiArchDefaultGristFiles libtranslatorsutils.a ]
-					[ BuildFeatureAttribute pdfium : library ]
-					[ BuildFeatureAttribute freetype : library ]
-					[ BuildFeatureAttribute icu : libraries ]
-					[ BuildFeatureAttribute jpeg : library ]
-					[ BuildFeatureAttribute libpng : library ]
-					[ BuildFeatureAttribute zlib : library ]
+					[ MultiArchDefaultGristFiles libpdfium.so ]
 					[ TargetLibstdc++ ] localestub
 				: true
 			;
-
-			# An application may have its own copies of the libraries in PDFium.
-			LINKFLAGS on [ MultiArchDefaultGristFiles PDFTranslator ]
-				+= -Wl,--exclude-libs,libpdfium.a -Wl,--gc-sections ;
 		}
 	}
 }

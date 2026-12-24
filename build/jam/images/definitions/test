@@ -46,6 +46,7 @@ rule HaikuImageGetSystemLibs
 			libmidi2.so
 			libnetwork.so
 			libpackage.so
+			libpdfium.so@pdfium
 			libscreensaver.so
 			libtextencoding.so
 			libtracker.so

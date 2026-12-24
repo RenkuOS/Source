@@ -707,7 +707,7 @@ if [ IsPackageAvailable libjxl ] {
 # PDFium
 if $(architecture) = x86_64 && $(HAIKU_NO_DOWNLOADS) != 1
 	&& $(HAIKU_IS_BOOTSTRAP) != 1 {
-	# A static library, only linked into the PDF translator. No package
+	# A static library, only linked into libpdfium.so. No package
 	# repository has it: 3rdparty/pdfium builds the package. A new build gets a
 	# new revision, so a new file name and a new hash.
 	local package = pdfium_devel-8206.0-2-x86_64.hpkg ;
