@@ -978,18 +978,30 @@ bfs_read_stat(fs_volume* _volume, fs_vnode* _node, struct stat* stat)
 }
 
 
-static status_t
-bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
-	uint32 mask)
+/*!	Returns whether an operation that failed with \a status should be done
+	again. Blocks freed recently are only used for file data once the log no
+	longer holds a copy of their old contents (see BlockAllocator::Free()).
+	PrepareDataAllocation() makes them available before the operation, but
+	other threads can use up the space in between. So when the operation ran
+	out of space while such blocks are held back, this writes back the log
+	and all blocks, once (\a attempt counts the tries so far).
+	The caller must not be in a transaction.
+*/
+static bool
+retry_after_delayed_frees(Volume* volume, status_t status, int32 attempt)
 {
-	FUNCTION();
+	if (status != B_DEVICE_FULL || attempt > 0
+		|| !volume->Allocator().HasDelayedFrees())
+		return false;
 
-	Volume* volume = (Volume*)_volume->private_volume;
-	Inode* inode = (Inode*)_node->private_node;
+	volume->GetJournal(0)->FlushLogAndBlocks();
+	return true;
+}
 
-	if (volume->IsReadOnly())
-		return B_READ_ONLY_DEVICE;
 
+static status_t
+write_stat(Volume* volume, Inode* inode, const struct stat* stat, uint32 mask)
+{
 	// TODO: we should definitely check a bit more if the new stats are
 	//	valid - or even better, the VFS should check this before calling us
 
@@ -1118,6 +1130,29 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 }
 
 
+static status_t
+bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
+	uint32 mask)
+{
+	FUNCTION();
+
+	Volume* volume = (Volume*)_volume->private_volume;
+	Inode* inode = (Inode*)_node->private_node;
+
+	if (volume->IsReadOnly())
+		return B_READ_ONLY_DEVICE;
+
+	status_t status;
+	for (int32 attempt = 0; ; attempt++) {
+		status = write_stat(volume, inode, stat, mask);
+		if (!retry_after_delayed_frees(volume, status, attempt))
+			break;
+	}
+
+	return status;
+}
+
+
 status_t
 bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 	int openMode, int mode, void** _cookie, ino_t* _vnodeID)
@@ -1189,24 +1224,9 @@ bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 
 
 static status_t
-bfs_create_symlink(fs_volume* _volume, fs_vnode* _directory, const char* name,
-	const char* path, int mode)
+create_symlink(Volume* volume, Inode* directory, const char* name,
+	const char* path)
 {
-	FUNCTION_START(("name = \"%s\", path = \"%s\"\n", name, path));
-
-	Volume* volume = (Volume*)_volume->private_volume;
-	Inode* directory = (Inode*)_directory->private_node;
-
-	if (volume->IsReadOnly())
-		return B_READ_ONLY_DEVICE;
-
-	if (!directory->IsDirectory())
-		RETURN_ERROR(B_BAD_TYPE);
-
-	status_t status = directory->CheckPermissions(W_OK);
-	if (status < B_OK)
-		RETURN_ERROR(status);
-
 	if (strlen(path) >= SHORT_SYMLINK_NAME_LENGTH) {
 		volume->Allocator().PrepareDataAllocation(
 			strlen(path) >> volume->BlockShift());
@@ -1216,8 +1236,8 @@ bfs_create_symlink(fs_volume* _volume, fs_vnode* _directory, const char* name,
 
 	Inode* link;
 	off_t id;
-	status = Inode::Create(transaction, directory, name, S_SYMLINK | 0777,
-		0, 0, NULL, &id, &link);
+	status_t status = Inode::Create(transaction, directory, name,
+		S_SYMLINK | 0777, 0, 0, NULL, &id, &link);
 	if (status < B_OK)
 		RETURN_ERROR(status);
 
@@ -1253,6 +1273,35 @@ bfs_create_symlink(fs_volume* _volume, fs_vnode* _directory, const char* name,
 			notify_entry_created(volume->ID(), directory->ID(), name, id);
 		else
 			entry_cache_remove(volume->ID(), directory->ID(), name);
+	}
+
+	return status;
+}
+
+
+static status_t
+bfs_create_symlink(fs_volume* _volume, fs_vnode* _directory, const char* name,
+	const char* path, int mode)
+{
+	FUNCTION_START(("name = \"%s\", path = \"%s\"\n", name, path));
+
+	Volume* volume = (Volume*)_volume->private_volume;
+	Inode* directory = (Inode*)_directory->private_node;
+
+	if (volume->IsReadOnly())
+		return B_READ_ONLY_DEVICE;
+
+	if (!directory->IsDirectory())
+		RETURN_ERROR(B_BAD_TYPE);
+
+	status_t status = directory->CheckPermissions(W_OK);
+	if (status < B_OK)
+		RETURN_ERROR(status);
+
+	for (int32 attempt = 0; ; attempt++) {
+		status = create_symlink(volume, directory, name, path);
+		if (!retry_after_delayed_frees(volume, status, attempt))
+			break;
 	}
 
 	return status;
@@ -1628,15 +1677,8 @@ bfs_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 			if (status == B_OK)
 				status = transaction.Done();
 		}
-		if (status != B_DEVICE_FULL || attempt > 0
-			|| !volume->Allocator().HasDelayedFrees())
+		if (!retry_after_delayed_frees(volume, status, attempt))
 			break;
-
-		// Blocks freed recently are only used for file data once the log
-		// no longer holds a copy of their old contents (see
-		// BlockAllocator::Free()). Writing back the log and all blocks
-		// makes them available.
-		volume->GetJournal(0)->FlushLogAndBlocks();
 	}
 	if (status == B_OK) {
 		InodeReadLocker locker(inode);
@@ -2172,24 +2214,32 @@ bfs_write_attr(fs_volume* _volume, fs_vnode* _file, void* _cookie,
 	Volume* volume = (Volume*)_volume->private_volume;
 	Inode* inode = (Inode*)_file->private_node;
 
-	volume->Allocator().PrepareDataAllocation(
-		*_length >> volume->BlockShift());
+	status_t status;
+	bool created = false;
+	size_t length = *_length;
+	for (int32 attempt = 0; ; attempt++) {
+		volume->Allocator().PrepareDataAllocation(
+			length >> volume->BlockShift());
 
-	Transaction transaction(volume, inode->BlockNumber());
-	Attribute attribute(inode, cookie);
+		{
+			Transaction transaction(volume, inode->BlockNumber());
+			Attribute attribute(inode, cookie);
 
-	bool created;
-	status_t status = attribute.Write(transaction, cookie, pos,
-		(const uint8*)buffer, _length, &created);
-	if (status == B_OK) {
-		status = transaction.Done();
-		if (status == B_OK) {
-			notify_attribute_changed(volume->ID(), inode->ParentID(),
-				inode->ID(), cookie->name,
-				created ? B_ATTR_CREATED : B_ATTR_CHANGED);
-			notify_stat_changed(volume->ID(), inode->ParentID(), inode->ID(),
-				B_STAT_CHANGE_TIME);
+			*_length = length;
+			status = attribute.Write(transaction, cookie, pos,
+				(const uint8*)buffer, _length, &created);
+			if (status == B_OK)
+				status = transaction.Done();
 		}
+		if (!retry_after_delayed_frees(volume, status, attempt))
+			break;
+	}
+	if (status == B_OK) {
+		notify_attribute_changed(volume->ID(), inode->ParentID(),
+			inode->ID(), cookie->name,
+			created ? B_ATTR_CREATED : B_ATTR_CHANGED);
+		notify_stat_changed(volume->ID(), inode->ParentID(), inode->ID(),
+			B_STAT_CHANGE_TIME);
 	}
 
 	return status;

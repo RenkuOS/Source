@@ -1957,8 +1957,10 @@ BlockAllocator::HasDelayedFrees()
 
 
 /*!	Makes sure that \a blocks can be allocated for file data if there is
-	enough free space. Must not be called from inside a transaction. This is
-	for callers that cannot abort their transaction and try again.
+	enough free space. Must not be called from inside a transaction. Other
+	threads can still use up the space before the caller allocates it, so
+	the caller also flushes the log and tries again once when it runs out
+	of space (see retry_after_delayed_frees() in kernel_interface.cpp).
 */
 void
 BlockAllocator::PrepareDataAllocation(off_t blocks)
