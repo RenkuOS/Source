@@ -26,3 +26,9 @@ SimpleTest v3d_probe :
 SimpleTest v3d_limits_test :
 	v3d_limits_test.cpp
 ;
+
+# v3d_reset_test: jobs that make the driver reset the core (an MMU fault, a
+# timeout), on the Raspberry Pi 4 itself
+SimpleTest v3d_reset_test :
+	v3d_reset_test.cpp
+;
