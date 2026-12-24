@@ -1233,7 +1233,9 @@ Journal::_FlushLog(bool canWait, bool flushBlocks, bool alreadyLocked,
 			FATAL(("writing current log entry failed: %s\n", strerror(status)));
 		if (fFailed && fUnwrittenTransactions != 0) {
 			// nobody owns the open transaction, so it is aborted here, see
-			// _Fail()
+			// _Fail(). As in _TransactionDone(), the blocks freed by the
+			// aborted changes stay in use, which keeps used_blocks right.
+			fVolume->Allocator().DiscardPendingFrees(fPendingFreesAtBatchStart);
 			cache_abort_transaction(fVolume->BlockCache(), fTransactionID);
 			fUnwrittenTransactions = 0;
 			fHasSubtransaction = false;
