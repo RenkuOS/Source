@@ -123,8 +123,10 @@ measure_pstate(CPUEntry* entry)
 	if (mperf == 0 || mperf == entry->fPrevMperf)
 		return sMinPState;
 
-	int oldPState = sMaxPState * (aperf - entry->fPrevAperf)
-		/ (mperf - entry->fPrevMperf);
+	// Round to the nearest P-state, the ratio is often slightly too low.
+	uint64 mperfDelta = mperf - entry->fPrevMperf;
+	int oldPState = (sMaxPState * (aperf - entry->fPrevAperf) + mperfDelta / 2)
+		/ mperfDelta;
 	oldPState = min_c(max_c(oldPState, sMinPState), sBoostPState);
 	entry->fPrevAperf = aperf;
 	entry->fPrevMperf = mperf;
@@ -270,6 +272,18 @@ update_pstate()
 }
 
 
+/*!	Returns how many of the \a range P-states to move for \a delta.
+	This is rounded up: with only a few P-states, the last ones before the
+	limit would otherwise never be reached.
+*/
+static inline int
+pstate_step(int range, int delta)
+{
+	return (range * delta + kCPUPerformanceScaleMax - 1)
+		/ kCPUPerformanceScaleMax;
+}
+
+
 static status_t
 pstates_increase_performance(int delta)
 {
@@ -287,7 +301,7 @@ pstates_increase_performance(int delta)
 		return B_OK;
 
 	int pState = measure_pstate(entry);
-	pState += (sBoostPState - pState) * delta / kCPUPerformanceScaleMax;
+	pState += pstate_step(sBoostPState - pState, delta);
 
 	if (sAvoidBoost && pState < (sMaxPState + sBoostPState) / 2)
 		pState = min_c(pState, sMaxPState);
@@ -323,7 +337,7 @@ pstates_decrease_performance(int delta)
 		return B_OK;
 
 	int pState = measure_pstate(entry);
-	pState -= (pState - sMinPState) * delta / kCPUPerformanceScaleMax;
+	pState -= pstate_step(pState - sMinPState, delta);
 
 	set_pstate(pState);
 	return B_OK;
