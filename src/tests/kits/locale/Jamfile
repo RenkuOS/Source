@@ -6,6 +6,9 @@ UseBuildFeatureHeaders icu ;
 
 AddSubDirSupportedPlatforms libbe_test ;
 
+# for the plaintext catalog add-on used by PlainTextCatalogTest
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons locale catalogs plaintext ] ;
+
 # Pseudo target to build all locale kit tests
 NotFile LocaleKitTests ;
 Depends LocaleKitTests
@@ -54,10 +57,13 @@ UnitTestLib liblocaletest.so :
 	DurationFormatTest.cpp
 	LanguageTest.cpp
 	NumberFormatTest.cpp
+	PlainTextCatalogTest.cpp
 	RelativeDateTimeFormatTest.cpp
 	StringFormatTest.cpp
 	TimeFormatTest.cpp
 	UnicodeCharTest.cpp
+
+	Catalog.cpp
 
 	: be [ TargetLibstdc++ ]
 	;
