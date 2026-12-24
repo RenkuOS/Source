@@ -36,6 +36,14 @@
 // 60 Hz, for screens where the driver can't tell
 static const bigtime_t kFrameInterval = 16667;
 
+// A frame is built this long before the retrace, on top of what the slowest
+// recent build took.
+static const bigtime_t kBuildMargin = 2000;
+
+// A window drawing again is left as the screen showed it for at most this
+// many frames in a row; see _Composite().
+static const int32 kMaxHeldFrames = 3;
+
 // Drawing is shared out between at most this many threads, in about twice as
 // many bands, so that one that takes longer doesn't hold the others up. Waking
 // them up costs more than drawing less than kMinBandedPixels.
@@ -128,6 +136,11 @@ Compositor::Compositor(Desktop* desktop)
 	fQuit(false),
 	fNextFrame(0),
 	fUsesRetrace(false),
+	fRetraceSeen(false),
+	fLastRetrace(0),
+	fMeasuredInterval(0),
+	fBuildTime(0),
+	fMaxHeld(0),
 	fReportedPacing(false),
 	fHelpSem(create_sem(0, "compositor help")),
 	fHelpDoneSem(create_sem(0, "compositor help done")),
@@ -298,6 +311,20 @@ Compositor::_Run()
 		// screen in the vertical blank. Building it takes longer than the
 		// blank lasts, so building it after the retrace left the top of the
 		// screen to tear; the copy alone runs ahead of the scanout.
+		// It is built as late as the slowest recent build allows. Built as
+		// soon as anything changed, damage coming in a moment later waited
+		// for the next frame, and a window that draws right after the
+		// retrace was always in the middle of it, and never shown. A frame
+		// that isn't done in time waits for the retrace after, as before.
+		bigtime_t interval = _RefreshInterval();
+		fMaxHeld = kMaxHeldFrames * interval;
+		bigtime_t now = system_time();
+		bigtime_t buildAt = present_build_deadline(now, fLastRetrace,
+			interval, fBuildTime, kBuildMargin);
+		if (buildAt > now)
+			snooze_until(buildAt, B_SYSTEM_TIMEBASE);
+
+		bigtime_t buildStart = system_time();
 		BRegion present;
 		bool wobbling = false;
 		if (fDesktop->LockSingleWindow()) {
@@ -305,7 +332,19 @@ Compositor::_Run()
 			_CompositeDamage(&present);
 			fDesktop->UnlockSingleWindow();
 		}
+		fBuildTime = present_build_estimate(fBuildTime,
+			system_time() - buildStart, interval);
+
 		_WaitForFrame();
+		if (fRetraceSeen) {
+			now = system_time();
+			if (fLastRetrace > 0) {
+				fMeasuredInterval = present_measure_interval(
+					fMeasuredInterval, now - fLastRetrace, interval);
+			}
+			fLastRetrace = now;
+		} else
+			fLastRetrace = 0;
 		_Present(present);
 
 		if (wobbling)
@@ -324,6 +363,7 @@ Compositor::_WaitForFrame()
 {
 	status_t status = fDesktop->HWInterface()->WaitForRetrace(kFrameInterval);
 	fUsesRetrace = status == B_OK || status == B_TIMED_OUT;
+	fRetraceSeen = status == B_OK;
 
 	if (!fReportedPacing) {
 		debug_printf("app_server: compositor paced by %s\n",
@@ -350,6 +390,35 @@ Compositor::_WaitForFrame()
 			fNextFrame = now + kFrameInterval;
 		}
 	}
+}
+
+
+/*!	How long a frame lasts: as the driver says, as measured between the
+	retraces, or as the display mode says.
+*/
+bigtime_t
+Compositor::_RefreshInterval()
+{
+	::HWInterface* interface = fDesktop->HWInterface();
+	accelerant_present_feedback feedback;
+	memset(&feedback, 0, sizeof(feedback));
+	feedback.size = sizeof(feedback);
+	if (interface->GetPresentFeedback(&feedback) == B_OK) {
+		bigtime_t interval = present_sanitize_interval(
+			feedback.refresh_interval, 0);
+		if (interval > 0)
+			return interval;
+	}
+	if (fMeasuredInterval > 0)
+		return fMeasuredInterval;
+
+	display_mode mode;
+	interface->GetMode(&mode);
+	uint64 total = (uint64)mode.timing.h_total * mode.timing.v_total;
+	if (total == 0 || mode.timing.pixel_clock == 0)
+		return kFrameInterval;
+	return present_sanitize_interval(
+		total * 1000 / mode.timing.pixel_clock, kFrameInterval);
 }
 
 
@@ -547,7 +616,10 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 		// isn't kept either.
 		if (wobble == NULL && window->CompositeAlpha() == 255
 			&& !window->IsTransparent()) {
-			window->GetUpdatingRegion(&updating);
+			// Built for the retrace, a window drawing in step with it would
+			// be held in every frame; it is shown after a few.
+			window->GetUpdatingRegion(&updating,
+				present != NULL ? fMaxHeld : 0);
 			if (updating.CountRects() > 0) {
 				updating.Exclude(&moved);
 				updating.IntersectWith(&remaining);
