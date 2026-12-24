@@ -2968,6 +2968,7 @@ vm_page_allocate_page(vm_page_reservation* reservation, uint32 flags)
 	page->busy_io = false;
 	page->accessed = false;
 	page->modified = false;
+	page->swap_refused = false;
 	page->usage_count = 0;
 
 	locker.Unlock();
@@ -3087,6 +3088,7 @@ allocate_page_run(page_num_t start, page_num_t length, uint32 flags,
 			page.busy_io = false;
 			page.accessed = false;
 			page.modified = false;
+			page.swap_refused = false;
 			page.usage_count = 0;
 		}
 	}
@@ -3131,6 +3133,7 @@ allocate_page_run(page_num_t start, page_num_t length, uint32 flags,
 			page.busy_io = false;
 			page.accessed = false;
 			page.modified = false;
+			page.swap_refused = false;
 			page.usage_count = 0;
 
 			freePages.InsertBefore(freePage, &page);
