@@ -90,6 +90,8 @@ PackageManager::HandleProblems()
 {
 	printf("Encountered problems:\n");
 
+	bool interactive = fInteractive;
+
 	int32 problemCount = fSolver->CountProblems();
 	for (int32 i = 0; i < problemCount; i++) {
 		// print problem and possible solutions
@@ -109,7 +111,7 @@ PackageManager::HandleProblems()
 			}
 		}
 
-		if (!fInteractive)
+		if (!interactive)
 			continue;
 
 		// let the user choose a solution
@@ -119,6 +121,13 @@ PackageManager::HandleProblems()
 				printf("select [1...%" B_PRId32 "/s/q]: ", solutionCount);
 			else
 				printf("select [1/s/q]: ");
+
+			// Without an answer, list the remaining problems and quit.
+			if (!stdin_has_answer()) {
+				printf("\n");
+				interactive = false;
+				break;
+			}
 
 			char buffer[32];
 			if (fgets(buffer, sizeof(buffer), stdin) == NULL
@@ -145,7 +154,7 @@ PackageManager::HandleProblems()
 		}
 	}
 
-	if (problemCount > 0 && !fInteractive)
+	if (problemCount > 0 && !interactive)
 		exit(1);
 }
 

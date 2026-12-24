@@ -26,4 +26,7 @@ private:
 };
 
 
+bool	stdin_has_answer();
+
+
 #endif	// DECISION_PROVIDER_H
