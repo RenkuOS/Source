@@ -2,7 +2,6 @@
 Performing installation.	InstallProgress		Es fa la instal·lació.
 Please close the DriveSetup window before closing the Installer window.	InstallerWindow		Si us plau, tanqueu la finestra del Gestor de discs abans de tancar la finestra de l'instal·lador.
 No optional packages available.	PackagesView		No hi ha paquets opcionals disponibles.
-This operating system has to be installed on a partition that uses the Be File System, but there are currently no such partitions available on your system.	InstallerWindow		Aquest sistema operatiu s'ha d'instal·lar en una partició que usi el sistema de fitxers Be, però actualment no n'hi ha cap de disponible al sistema.
 The mount point could not be retrieved.	InstallProgress		No se n'ha pogut obtenir el punt de muntatge.
 <none>	InstallerWindow	No partition available	<cap>
 Installation completed. Boot sector has been written to '%s'. Press 'Restart' to restart the computer or choose a new target volume to perform another installation.	InstallerWindow		Instal·lació completada. El sector d'arrencada s'ha escrit a %s. Premeu Reinicia per reiniciar l'ordinador o trieu un volum nou de destinació per fer-ne una altra instal·lació.

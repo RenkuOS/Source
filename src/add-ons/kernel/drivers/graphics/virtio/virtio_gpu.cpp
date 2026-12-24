@@ -422,6 +422,8 @@ virtio_update_thread(void *arg)
 	virtio_gpu_shared_info* shared = info->sharedInfo;
 	virtio_gpu_damage_state damage = { atomic_get(&shared->damage_sequence),
 		false };
+	const bigtime_t kRefreshInterval = 20000;
+	shared->refresh_interval = kRefreshInterval;
 
 	while (info->updateThreadRunning) {
 		bigtime_t start = system_time();
@@ -430,12 +432,18 @@ virtio_update_thread(void *arg)
 			MutexLocker commandLocker(&info->commandLock);
 			virtio_gpu_transfer_to_host_2d(info, info->displayResourceId,
 				info->displayWidth, info->displayHeight);
-			virtio_gpu_flush_resource(info, info->displayResourceId,
-				info->displayWidth, info->displayHeight);
+			if (virtio_gpu_flush_resource(info, info->displayResourceId,
+					info->displayWidth, info->displayHeight) == B_OK) {
+				bigtime_t flipTime = system_time();
+				atomic_add(&shared->present_gen, 1);
+				shared->present_sequence++;
+				shared->present_time = flipTime;
+				atomic_add(&shared->present_gen, 1);
+			}
 		}
 		bigtime_t delay = system_time() - start;
-		if (delay < 20000)
-			snooze(20000 - delay);
+		if (delay < kRefreshInterval)
+			snooze(kRefreshInterval - delay);
 	}
 	return B_OK;
 }

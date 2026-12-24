@@ -49,7 +49,9 @@ CamRoster::DeviceAdded(BUSBDevice* _device)
 		PRINT((CH ": found camera %s:%s!" CT, cam->BrandName(), cam->ModelName()));
 		err = cam->InitCheck();
 		if (err >= B_OK) {
+			fLocker.Lock();
 			fCameras.AddItem(cam);
+			fLocker.Unlock();
 			fAddon->CameraAdded(cam);
 			return B_OK;
 		}
@@ -63,17 +65,24 @@ void
 CamRoster::DeviceRemoved(BUSBDevice* _device)
 {
 	PRINT((CH "()" CT));
+	CamDevice* cam = NULL;
+	fLocker.Lock();
 	for (int32 i = 0; i < fCameras.CountItems(); ++i) {
-		CamDevice* cam = (CamDevice *)fCameras.ItemAt(i);
-		if (cam->Matches(_device)) {
-			PRINT((CH ": camera %s:%s removed" CT, cam->BrandName(), cam->ModelName()));
+		CamDevice* item = (CamDevice *)fCameras.ItemAt(i);
+		if (item->Matches(_device)) {
+			PRINT((CH ": camera %s:%s removed" CT, item->BrandName(),
+				item->ModelName()));
 			fCameras.RemoveItem(i);
-			fAddon->CameraRemoved(cam);
-			// XXX: B_DONT_DO_THAT!
-			//delete cam;
-			cam->Unplugged();
-			return;
+			cam = item;
+			break;
 		}
+	}
+	fLocker.Unlock();
+	if (cam != NULL) {
+		fAddon->CameraRemoved(cam);
+		// XXX: B_DONT_DO_THAT!
+		//delete cam;
+		cam->Unplugged();
 	}
 }
 

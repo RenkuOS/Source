@@ -65,7 +65,7 @@ public:
 			int32		SegmentReceived(tcp_segment_header& segment,
 							net_buffer* buffer);
 			status_t	ErrorReceived(net_error error, net_error_data* errorData,
-							net_buffer* data);
+							tcp_sequence sequence);
 
 			void		Dump() const;
 
@@ -157,6 +157,10 @@ private:
 	tcp_sequence	fSendMax;
 	tcp_sequence	fSendUrgentOffset;
 	uint32			fSendWindow;
+	tcp_sequence	fSendWl1;
+		// sequence number of the segment that last updated fSendWindow
+	tcp_sequence	fSendWl2;
+		// acknowledgement number of that segment (RFC 9293, 3.10.7.4)
 	uint32			fSendMaxWindow;
 	uint32			fSendMaxSegmentSize;
 	uint32			fSendMaxSegments;

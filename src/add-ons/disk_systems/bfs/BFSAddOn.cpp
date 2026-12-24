@@ -12,6 +12,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <new>
+#include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 #include <Directory.h>
@@ -367,7 +369,9 @@ BFSPartitionHandle::Repair(bool checkOnly)
 				putchar('\n');
 			}
 
-			if ((result.mode & (S_INDEX_DIR | 0777)) == S_INDEX_DIR)
+			if ((result.errors & BFS_COULD_NOT_OPEN) != 0) {
+				// its type is unknown, so it is not counted
+			} else if ((result.mode & (S_INDEX_DIR | 0777)) == S_INDEX_DIR)
 				indices++;
 			else if (result.mode & S_ATTR_DIR)
 				attributeDirectories++;
@@ -416,6 +420,20 @@ BFSPartitionHandle::Repair(bool checkOnly)
 	// TODO: this is currently not maintained correctly
 	//printf("\tpartial block runs\t%" B_PRIu64 "\n",
 	//	result.stats.partial_block_runs);
+
+	if (result.status != B_OK && result.status != B_ENTRY_NOT_FOUND) {
+		if (result.pass == BFS_CHECK_PASS_BITMAP) {
+			printf("\nThe check could not be completed: %s\n"
+				"The number of blocks that could be freed is not known%s.\n",
+				strerror(result.status),
+				checkOnly ? "" : ", and the block bitmap was not "
+					"repaired completely");
+		} else {
+			printf("\nThe broken indices could not be rebuilt "
+				"completely: %s\nThey may lack some entries.\n",
+				strerror(result.status));
+		}
+	}
 
 	if (result.status == B_ENTRY_NOT_FOUND)
 		result.status = B_OK;

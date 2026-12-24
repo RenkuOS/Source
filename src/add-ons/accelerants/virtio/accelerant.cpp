@@ -228,3 +228,32 @@ virtio_gpu_set_damage_reporting(bool complete)
 	atomic_set(&gInfo->shared_info->damage_reporting, complete ? 1 : 0);
 }
 
+
+status_t
+virtio_gpu_get_present_feedback(accelerant_present_feedback *feedback)
+{
+	if (feedback == NULL || feedback->size < sizeof(accelerant_present_feedback))
+		return B_BAD_VALUE;
+
+	virtio_gpu_shared_info *shared = gInfo->shared_info;
+	for (int attempt = 0; attempt < 16; attempt++) {
+		int32 gen1 = atomic_get(&shared->present_gen);
+		if ((gen1 & 1) != 0)
+			continue;
+
+		uint64 seq = shared->present_sequence;
+		bigtime_t flipTime = shared->present_time;
+		bigtime_t interval = shared->refresh_interval;
+
+		int32 gen2 = atomic_get(&shared->present_gen);
+		if (gen1 == gen2) {
+			feedback->sequence = seq;
+			feedback->flip_time = flipTime;
+			feedback->refresh_interval = interval;
+			return B_OK;
+		}
+	}
+
+	return B_BUSY;
+}
+

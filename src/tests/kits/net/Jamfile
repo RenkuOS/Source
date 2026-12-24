@@ -33,11 +33,33 @@ SimpleTest http_request_timeout_test : http_request_timeout_test.cpp
 	: be libnetservices.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
 	[ TargetLibstdc++ ] ;
 
+SimpleTest http_address_fallback_test : http_address_fallback_test.cpp
+	: be libnetservices.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
+	[ TargetLibstdc++ ] ;
+
+SimpleTest http_tls_stall_fallback_test : http_tls_stall_fallback_test.cpp
+	: be libnetservices.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
+	[ TargetLibstdc++ ] ;
+
 SimpleTest NetworkAddressBracketTest : NetworkAddressBracketTest.cpp
 	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be ;
 
 SimpleTest InterfaceAddressFlagsTest : InterfaceAddressFlagsTest.cpp
 	: $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) be [ TargetLibstdc++ ] ;
+
+SimpleTest secure_socket_handshake_timeout_test
+	: secure_socket_handshake_timeout_test.cpp
+	: be $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) ;
+
+# Its TLS server uses OpenSSL directly.
+if [ FIsBuildFeatureEnabled openssl ] {
+	UseBuildFeatureHeaders openssl ;
+	Includes [ FGristFiles http_refuse_downgrade_test.cpp ]
+		: [ BuildFeatureAttribute openssl : headers ] ;
+	SimpleTest http_refuse_downgrade_test : http_refuse_downgrade_test.cpp
+		: be libnetservices.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
+		[ TargetLibstdc++ ] [ BuildFeatureAttribute openssl : libraries ] ;
+}
 
 UseHeaders [ FDirName $(HAIKU_TOP) src kits network libnetapi ] ;
 

@@ -84,10 +84,15 @@ BBufferIO::ReadAt(off_t pos, void* buffer, size_t size)
 			return sizeRead;
 
 		fBufferUsed = sizeRead;
-		if (fBufferUsed > 0) {
-			// The data is buffered starting from this offset
-			fBufferStart = pos;
+		if (fBufferUsed == 0) {
+			// Nothing there, at the end of the stream or behind it. The
+			// buffer may not be used with the old start, as pos lies
+			// outside of it.
+			return 0;
 		}
+
+		// The data is buffered starting from this offset
+		fBufferStart = pos;
 	}
 
 	// position in buffer

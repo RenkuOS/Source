@@ -725,6 +725,21 @@ unmap_pages(VMArea* area, addr_t base, size_t size)
 }
 
 
+/*!	Frees the page tables of the range that map nothing anymore, once the
+	range was unmapped for good (the area left it). The address space must be
+	write-locked.
+*/
+static inline void
+free_unused_paging_structures(VMArea* area, addr_t base, size_t size)
+{
+	if (size == 0)
+		return;
+
+	area->address_space->TranslationMap()->FreeUnusedPagingStructures(base,
+		base + (size - 1));
+}
+
+
 static inline bool
 intersect_area(VMArea* area, addr_t& address, addr_t& size, addr_t& offset)
 {
@@ -896,6 +911,7 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 
 		// unmap pages
 		unmap_pages(area, address, size);
+		free_unused_paging_structures(area, address, size);
 
 		if (onlyCacheUser) {
 			// Since VMCache::Resize() can temporarily drop the lock, we must
@@ -952,6 +968,7 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 
 		// unmap pages
 		unmap_pages(area, address, size);
+		free_unused_paging_structures(area, address, size);
 
 		if (onlyCacheUser) {
 			// Since VMCache::Rebase() can temporarily drop the lock, we must
@@ -1024,6 +1041,7 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 	// the second area below: an I/O may have them wired (lock_memory_etc())
 	// and find them through the page tables while it runs.
 	unmap_pages(area, address, size);
+	free_unused_paging_structures(area, address, size);
 
 	// resize the area
 	status_t error = addressSpace->ResizeArea(area, firstNewSize,
@@ -3182,6 +3200,10 @@ delete_area(VMAddressSpace* addressSpace, VMArea* area,
 			deletingAddressSpace, ignoreTopCachePageFlags);
 	}
 
+	// The address space is deleted as a whole otherwise, with all its tables.
+	if (!deletingAddressSpace)
+		free_unused_paging_structures(area, area->Base(), area->Size());
+
 	if (!area->cache->temporary) {
 		// UnmapArea() has moved the area's modified flags to its pages, so
 		// write back only the area's range, and only the pages marked
@@ -3645,6 +3667,7 @@ vm_set_area_protection(area_id areaID, uint32 newProtection,
 
 	bool changePageProtection = true;
 	bool changeTopCachePagesOnly = false;
+	bool keepLowerCachePagesReadOnly = false;
 
 	if (isWritable && !becomesWritable) {
 		// writable -> !writable
@@ -3698,6 +3721,11 @@ vm_set_area_protection(area_id areaID, uint32 newProtection,
 				changeTopCachePagesOnly = true;
 			}
 		}
+	} else if (becomesWritable && cache->source != NULL) {
+		// writable -> writable: The pages of lower caches are mapped read-only
+		// and must stay so, so that writing them faults and copies them into
+		// this cache instead of modifying the source (copy-on-write).
+		keepLowerCachePagesReadOnly = true;
 	} else {
 		// we don't have anything special to do in all other cases
 	}
@@ -3708,7 +3736,14 @@ vm_set_area_protection(area_id areaID, uint32 newProtection,
 			VMTranslationMap* map = area->address_space->TranslationMap();
 			map->Lock();
 
-			if (changeTopCachePagesOnly) {
+			if (keepLowerCachePagesReadOnly) {
+				// Apply the other protection changes to all pages, then make
+				// the top cache's pages writable below.
+				map->ProtectArea(area,
+					newProtection & ~(B_WRITE_AREA | B_KERNEL_WRITE_AREA));
+			}
+
+			if (changeTopCachePagesOnly || keepLowerCachePagesReadOnly) {
 				page_num_t firstPageOffset = area->cache_offset / B_PAGE_SIZE;
 				page_num_t lastPageOffset
 					= firstPageOffset + area->Size() / B_PAGE_SIZE;
@@ -4624,10 +4659,18 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 			// Yep there's already a page. If it's ours, we can simply adjust
 			// its protection. Otherwise we have to unmap it.
 			if (mappedPage == context.page) {
-				context.map->ProtectPage(area, address, newProtection);
-					// Note: We assume that ProtectPage() is atomic (i.e.
-					// the page isn't temporarily unmapped), otherwise we'd have
+				// If the page already has the protections we want (because
+				// another thread took care of it already), don't re-protect.
+				// The area's protection can also hold flags that aren't page
+				// protection, like B_SHARED_AREA; Query() never returns them.
+				const uint32 pageProtection = newProtection
+					& (B_KERNEL_PROTECTION | B_USER_PROTECTION);
+				if ((flags & pageProtection) != pageProtection) {
+					// Note: We assume that ProtectPage() is atomic (i.e. the
+					// page isn't temporarily unmapped), otherwise we'd have
 					// to make sure it isn't wired.
+					context.map->ProtectPage(area, address, newProtection);
+				}
 				mapPage = false;
 			} else
 				unmapPage = true;
@@ -5264,6 +5307,8 @@ vm_resize_area(area_id areaID, size_t newSize, bool kernel)
 
 			unmap_pages(current, current->Base() + newSize,
 				oldSize - newSize);
+			free_unused_paging_structures(current, current->Base() + newSize,
+				oldSize - newSize);
 
 			cacheChainLocker.Unlock(cache);
 		}
@@ -5689,11 +5734,11 @@ lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 		// iterate through the pages and wire them
 		for (; nextAddress != areaEnd; nextAddress += B_PAGE_SIZE) {
 			phys_addr_t physicalAddress;
-			uint32 flags;
+			uint32 pageFlags;
 
 			vm_page* page;
-			if (map->Query(nextAddress, &physicalAddress, &flags) == B_OK
-				&& (flags & requiredProtection) == requiredProtection
+			if (map->Query(nextAddress, &physicalAddress, &pageFlags) == B_OK
+				&& (pageFlags & requiredProtection) == requiredProtection
 				&& (page = vm_lookup_page(physicalAddress / B_PAGE_SIZE))
 					!= NULL) {
 				// Already mapped with the correct permissions -- just increment
@@ -5861,13 +5906,12 @@ unlock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 		// iterate through the pages and unwire them
 		for (; nextAddress != areaEnd; nextAddress += B_PAGE_SIZE) {
 			phys_addr_t physicalAddress;
-			uint32 flags;
+			uint32 pageFlags;
 
 			vm_page* page;
-			if (map->Query(nextAddress, &physicalAddress, &flags) == B_OK
-				&& (flags & PAGE_PRESENT) != 0
-				&& (page = vm_lookup_page(physicalAddress / B_PAGE_SIZE))
-					!= NULL) {
+			if (map->Query(nextAddress, &physicalAddress, &pageFlags) == B_OK
+				&& (pageFlags & PAGE_PRESENT) != 0
+				&& (page = vm_lookup_page(physicalAddress / B_PAGE_SIZE)) != NULL) {
 				// Already mapped with the correct permissions -- just increment
 				// the page's wired count.
 				decrement_page_wired_count(page);
@@ -5877,6 +5921,12 @@ unlock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 					nextAddress);
 				error = B_BAD_VALUE;
 				break;
+			}
+
+			if (writable && (flags & B_DMA_IO) != 0) {
+				// DMA writes to physical memory likely won't have marked
+				// pages as modified, so we need to do that here.
+				page->modified = true;
 			}
 		}
 

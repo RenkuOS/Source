@@ -133,6 +133,10 @@ private:
 	bigtime_t		fSecurityDeadline;
 	bigtime_t		fSecurityAskAt;
 		// when to ask for the security, if nobody did by then
+	bool			fSecuring;
+		// connect() waits for the link to be secured, still CLOSED
+	bool			fSecuringAborted;
+		// the socket was closed or shut down meanwhile
 	uint8			fPendingIdent;
 		// of the connection request answered "pending"
 		// the other side answered "pending": the ERTX timer runs

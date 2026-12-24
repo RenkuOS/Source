@@ -231,6 +231,14 @@ put_vnode(fs_volume *_volume, ino_t vnodeID)
 }
 
 
+// put_vnode_async
+status_t
+put_vnode_async(fs_volume *_volume, ino_t vnodeID)
+{
+	return put_vnode(_volume, vnodeID);
+}
+
+
 // acquire_vnode
 status_t
 acquire_vnode(fs_volume *_volume, ino_t vnodeID)
