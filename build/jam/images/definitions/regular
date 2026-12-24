@@ -255,6 +255,7 @@ SYSTEM_ADD_ONS_PRINT += [ FFilterByBuildFeatures
 	PCL6\ Compatible
 	PS\ Compatible
 	Preview
+	Save\ as\ PDF@pdfium
 ] ;
 
 SYSTEM_ADD_ONS_PRINT_TRANSPORT +=
