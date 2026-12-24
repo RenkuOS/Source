@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+
+NAME="RenkuOS"
+ID=renkuos
+ID_LIKE=haiku
+PRETTY_NAME="RenkuOS"
+HOME_URL="https://github.com/RenkuOS"
