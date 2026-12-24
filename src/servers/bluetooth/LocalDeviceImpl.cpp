@@ -2219,7 +2219,17 @@ LocalDeviceImpl::_LowEnergyStepAnswered(uint16 opcode,
 		next.AddInt32("step", step + 1);
 		next.AddInt32("attempt", 0);
 		be_app_messenger.SendMessage(&next);
+	} else if (LEManager::Default() != NULL) {
+		// set up: the LE manager reconnects the bonded devices
+		LEManager::Default()->ControllerReady(GetID());
 	}
+}
+
+
+status_t
+LocalDeviceImpl::IssueRawCommand(const void* command, size_t size)
+{
+	return fHCIDelegate->IssueCommand((raw_command)command, size);
 }
 
 

@@ -515,6 +515,22 @@ struct hci_command_header {
 		uint8		size;
 	} __attribute__ ((packed));
 
+	#define OCF_LE_CLEAR_ACCEPT_LIST	0x0010
+
+	#define OCF_LE_ADD_TO_ACCEPT_LIST	0x0011
+	struct hci_cp_le_add_to_accept_list {
+		uint8		address_type;
+		bdaddr_t	address;
+	} __attribute__ ((packed));
+
+	#define OCF_LE_START_ENCRYPTION		0x0019
+	struct hci_cp_le_start_encryption {
+		uint16		handle;
+		uint8		rand[8];
+		uint16		ediv;
+		uint8		ltk[16];
+	} __attribute__ ((packed));
+
 	#define OCF_LE_CONNECTION_UPDATE	0x0013
 	struct hci_cp_le_connection_update {
 		uint16		handle;

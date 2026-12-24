@@ -91,9 +91,10 @@ BluetoothServer::BluetoothServer()
 
 bool BluetoothServer::QuitRequested(void)
 {
-	// the LE links first: their workers end with them
-	if (fLEManager != NULL)
-		fLEManager->Stop();
+	// the LE links first: their workers end with them. A worker that
+	// does not end keeps the manager (it would use it after deletion).
+	if (fLEManager != NULL && !fLEManager->Stop())
+		fLEManager = NULL;
 
 	// Close the links ourselves: the devices learn at once that we are
 	// gone, and the controller is left without any.

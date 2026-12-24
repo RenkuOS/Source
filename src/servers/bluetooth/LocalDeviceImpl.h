@@ -127,6 +127,8 @@ public:
 	};
 	void		SetUpLowEnergy(int32 step, int32 attempt);
 	void		LowEnergyStepTimedOut(int32 step, int32 attempt);
+	status_t	IssueRawCommand(const void* command, size_t size);
+		// for the LE manager
 	void SetConnEncryption(uint16 handle, bool encryption_enabled);
 	void		UserConfirmationReply(bdaddr_t address, bool accept);
 
