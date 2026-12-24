@@ -49,6 +49,8 @@ public:
 	virtual status_t			OpenBPlusTreeFailed(Inode* inode);
 	virtual status_t			TreeIterationFailed(status_t reason,
 									Inode* parent);
+			status_t			IncompleteStatus() const
+									{ return fIncompleteStatus; }
 
 private:
 			status_t			_RemoveInvalidNode(Inode* parent,
@@ -74,6 +76,9 @@ private:
 			IndexStack			indices;
 
 			uint32*				fCheckBitmap;
+			status_t			fIncompleteStatus;
+									// why fCheckBitmap lacks blocks in use,
+									// or B_OK
 };
 
 
